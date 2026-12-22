@@ -357,6 +357,7 @@ impl<'a> CatalogTxn<'a> {
             fk: None,
             check,
             parent: 0,
+            triggers: Vec::new(),
         };
         self.put(CatalogObject::Constraint(con))?;
         self.record_created(ObjectAddress::constraint(oid));

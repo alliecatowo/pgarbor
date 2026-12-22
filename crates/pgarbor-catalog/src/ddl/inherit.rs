@@ -602,6 +602,7 @@ impl<'a> CatalogTxn<'a> {
                         fk: None,
                         check: Some(expr),
                         parent: 0,
+                        triggers: Vec::new(),
                     };
                     self.put(CatalogObject::Constraint(con))?;
                     self.record_created(ObjectAddress::constraint(oid));
@@ -663,6 +664,7 @@ impl<'a> CatalogTxn<'a> {
                         fk: None,
                         check: None,
                         parent: 0,
+                        triggers: Vec::new(),
                     };
                     self.put(CatalogObject::Constraint(con))?;
                     let a = *attnum;

@@ -254,6 +254,7 @@ impl<'a> CatalogTxn<'a> {
                 is_local: false,
                 inh_count: 1,
                 no_inherit: false,
+                triggers: self.trigger_oids(p)?,
                 ..p.clone()
             });
         }

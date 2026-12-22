@@ -16,7 +16,7 @@ use crate::after::AfterEvent;
 use crate::context::ExecContext;
 use crate::runtime::{Executor, Runtime};
 use crate::tabledesc::{table_desc, TableDesc};
-use crate::trigger_stats::Fired;
+use crate::trigger_stats::{Fired, FiredFor};
 
 /// What one query did to one table with one kind of statement (PG `AfterTriggersTableData`): the rows
 /// its triggers' transition tables show, and whether its BEFORE STATEMENT triggers have run. Parts of
@@ -211,7 +211,12 @@ fn run_trigger(
     };
     let started = Instant::now();
     let done = call_function(cx, trigger, td, event, old, new, updated, tables);
-    stats.count(td.oid, Fired::Trigger(trigger.oid), started.elapsed());
+    let fired_for = match trigger.timing {
+        TriggerTiming::After => FiredFor::After,
+        TriggerTiming::Before | TriggerTiming::InsteadOf if trigger.row => FiredFor::Row,
+        TriggerTiming::Before | TriggerTiming::InsteadOf => FiredFor::Statement,
+    };
+    stats.count(td.oid, Fired::Trigger(trigger.oid), fired_for, started.elapsed());
     cx.stmt.trigger_stats = Some(stats);
     done
 }

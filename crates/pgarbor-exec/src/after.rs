@@ -29,7 +29,7 @@ use pgarbor_types::Datum;
 use crate::context::ExecContext;
 use crate::runtime::{Executor, Runtime};
 use crate::tabledesc::TableDesc;
-use crate::trigger_stats::Fired;
+use crate::trigger_stats::{Fired, FiredFor};
 use crate::{fk, index_maint};
 
 /// One postponed row event.
@@ -326,7 +326,7 @@ fn fire(ex: &mut Executor, event: AfterEvent) -> Result<()> {
     let Some(mut stats) = ex.cx.stmt.trigger_stats.take() else { return fire_uncounted(ex, event) };
     let (table, trigger, started) = (event.table(), event.trigger(), Instant::now());
     let done = fire_uncounted(ex, event);
-    stats.count(table, trigger, started.elapsed());
+    stats.count(table, trigger, FiredFor::After, started.elapsed());
     ex.cx.stmt.trigger_stats = Some(stats);
     done
 }

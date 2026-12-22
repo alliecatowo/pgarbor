@@ -23,6 +23,7 @@ use pgarbor_plan::explain_fmt::NodeActual;
 use pgarbor_plan::plan::{CteBodyPlan, CteDef, NodeKind, Plan, PlanKind, PlanNode};
 use pgarbor_types::TypeId;
 
+use crate::trigger_stats::TriggerStats;
 use crate::context::ExecContext;
 use crate::runtime::{Executor, Instrumented, PlanStream, RowSource, Runtime, SubPlanRt};
 use crate::store_space::{NodeStores, SharedStore, StoreSpace};
@@ -47,12 +48,14 @@ pub struct BuildCtx<'p, 'c, 'a> {
     pub locks_rows: bool,
     /// The parent reads the result of the next node more than once (PG `EXEC_FLAG_REWIND`, `EXEC_FLAG_MARK`).
     rewinds: bool,
+    /// Operators built so far that change a table.
+    pub(crate) changes: usize,
 }
 
 impl<'p, 'c, 'a> BuildCtx<'p, 'c, 'a> {
     pub fn new(plan: &'p Plan, cx: &'c ExecContext<'a>) -> BuildCtx<'p, 'c, 'a> {
         let stats = if cx.se.options.collect_stats { Some(Rc::new(RefCell::new(Vec::new()))) } else { None };
-        BuildCtx { plan, cx, stats, counter: 0, stores: Vec::new(), cte_stores: Vec::new(), locks_rows: false, rewinds: false }
+        BuildCtx { plan, cx, stats, counter: 0, stores: Vec::new(), cte_stores: Vec::new(), locks_rows: false, rewinds: false, changes: 0 }
     }
 
     /// Cached table description (`tabledesc::table_desc`).
@@ -236,6 +239,7 @@ pub fn open_plan(plan: &Plan, cx: &mut ExecContext) -> Result<PlanStream> {
     };
     let view = if reads_after_writes || stable_triggers { cx.txn.open_read_view() } else { None };
     let mut stream = PlanStream::from_parts(root, rt, plan.kind, plan.output.clone());
+    stream.trigger_stats = stream.rt.stats.is_some().then(|| TriggerStats::new(cx.se.env.snapshot(), plan));
     stream.view = view;
     stream.locks_rows = locks_rows;
     stream.writes = modify_ctes

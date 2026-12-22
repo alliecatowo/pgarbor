@@ -436,7 +436,7 @@ pub struct PlanStream {
     /// Set for a cursor's query: the positions before the first row, then those of each row.
     pub(crate) positions: Option<Vec<Vec<RowPosition>>>,
     /// The triggers it fires; `None` unless statistics are collected.
-    trigger_stats: Option<TriggerStats>,
+    pub(crate) trigger_stats: Option<TriggerStats>,
     /// Such a plan has run: its row events are due although rows may still be waiting.
     ran: bool,
 }
@@ -461,8 +461,7 @@ impl RowSource for Completed {
 
 impl PlanStream {
     pub(crate) fn from_parts(root: Box<dyn RowSource>, rt: Runtime, kind: PlanKind, desc: Vec<ColumnDesc>) -> PlanStream {
-        let trigger_stats = rt.stats.is_some().then(TriggerStats::default);
-        PlanStream { root, rt, trigger_stats, kind, desc, done: false, returned: 0, affected: None, view: None, positions: None, after: Vec::new(), changes: Vec::new(), writes: false, locks_rows: false, ran: false }
+        PlanStream { root, rt, trigger_stats: None, kind, desc, done: false, returned: 0, affected: None, view: None, positions: None, after: Vec::new(), changes: Vec::new(), writes: false, locks_rows: false, ran: false }
     }
 
     /// Fetch up to `max_rows` rows (`None` = all). Sets `is_done()` when the operator returned
@@ -603,9 +602,9 @@ impl PlanStream {
         }
     }
 
-    /// The triggers fired so far by this stream of `plan`, if they are counted.
-    pub(crate) fn fired_triggers(&self, snap: &CatalogSnapshot, plan: &Plan) -> TriggerReport {
-        self.trigger_stats.as_ref().map(|s| s.report(snap, plan)).unwrap_or_default()
+    /// The triggers fired so far, if they are counted.
+    pub(crate) fn fired_triggers(&self, snap: &CatalogSnapshot) -> TriggerReport {
+        self.trigger_stats.as_ref().map(|s| s.report(snap)).unwrap_or_default()
     }
 
     /// EXPLAIN ANALYZE actuals gathered so far (None unless `collect_stats` was on at open).
