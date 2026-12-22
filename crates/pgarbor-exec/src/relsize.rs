@@ -6,7 +6,8 @@
 //! free-space and visibility maps are therefore never counted.
 //!
 //! Every call reads the relation. The indexes of the system catalogs are not stored: asking for the size
-//! of one is 0A000, and `pg_database_size` leaves them out.
+//! of one is 0A000, and `pg_database_size` leaves them out, as it does the catalogs that are not
+//! materialized.
 use pgarbor_catalog::errors::database_does_not_exist;
 use pgarbor_catalog::model::RelKind;
 use pgarbor_catalog::vrel::{self, ScanContext, ScanRequest};
@@ -202,7 +203,11 @@ fn database_size(ex: &mut Executor, args: &[Datum]) -> Result<Datum> {
     // Sequences take one page each.
     let mut total = data.sequences.len() as u64;
     let tables = data.relations.values().filter(|r| matches!(r.kind, RelKind::Table | RelKind::MatView)).map(|r| r.oid);
-    let catalogs = builtin::SYSTEM_RELS.iter().filter(|r| r.kind == b'r').map(|r| r.oid);
+    // Catalogs PGArbor does not materialize hold no rows here; asking for one of them alone is 0A000.
+    let catalogs = builtin::SYSTEM_RELS
+        .iter()
+        .filter(|r| r.kind == b'r' && vrel::unsupported::UNSUPPORTED_RELATIONS.iter().all(|u| u.0 != r.oid))
+        .map(|r| r.oid);
     for oid in tables.chain(catalogs) {
         let t = table_pages(ex, oid)?;
         total += u64::from(t.heap) + u64::from(t.toast) + u64::from(t.index_total());

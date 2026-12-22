@@ -223,6 +223,7 @@ EXTERNAL = [
     r'^pg_available_extension', r'^pg_options_to_table$', r'^aclexplode$', r'^pg_get_expr', r'^to_reg(class|proc|procedure|oper|operator|namespace|role|collation)$',
     r'^text_regclass$', r'^pg_jit_available$', r'^pg_export_snapshot$', r'^txid_', r'^pg_last_committed_xact$',
     r'^pg_blocking_pids$', r'^pg_input_is_valid$', r'^pg_input_error_info$',
+    r'^pg_reload_conf$', r'^pg_filenode_relation$', r'^(makeaclitem|aclcontains|aclitemeq|hash_aclitem|aclinsert|aclremove)$',
 ]
 # Catalog-backed text-search functions (their regconfig/regdictionary arguments are lookups).
 TEXT_SEARCH_NAMES = {'ts_lexize', 'ts_parse', 'ts_token_type', 'ts_debug', 'get_current_ts_config'}
