@@ -1047,6 +1047,11 @@ fn cmd_alter_column_type(
     }
     let new_ty = rt.id;
     let scope = ev.scope_cols();
+    let (collate, using) = split_type_collation(using);
+    let new_collation = match &collate {
+        Some(name) => Some(bind_collation(b, name, new_ty)?),
+        None => None,
+    };
 
     // The USING expression (bound against the table) or the implicit conversion of the old value.
     let (using_bound, plain): (Option<BoundExpr>, bool) = match using {
@@ -1153,13 +1158,36 @@ fn cmd_alter_column_type(
     out.push(AlterTableCmd::AlterColumnType {
         column: col.to_string(),
         new_type: new_ty,
-        new_collation: None,
+        new_collation,
         new_ndims: rt.ndims,
         using: Some(coerced),
         new_default,
         needs_rewrite,
     });
     Ok(new_ty)
+}
+
+/// Separate the `COLLATE` name the parser folded into USING (`parser::ALTER_TYPE_COLLATE_MARKER`)
+/// from the written USING expression.
+fn split_type_collation(using: Option<&Expr>) -> (Option<ObjectName>, Option<&Expr>) {
+    use sqlparser::ast::{FunctionArg, FunctionArgExpr, FunctionArguments};
+    let Some(Expr::Function(f)) = using else { return (None, using) };
+    let marked = f.name.0.len() == 1
+        && f.name.0[0].as_ident().is_some_and(|i| i.value == crate::parser::ALTER_TYPE_COLLATE_MARKER);
+    let FunctionArguments::List(list) = &f.args else { return (None, using) };
+    if !marked {
+        return (None, using);
+    }
+    let mut args = list.args.iter().filter_map(|a| match a {
+        FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Some(e),
+        _ => None,
+    });
+    let name = args.next().and_then(|e| match e {
+        Expr::Identifier(i) => Some(ObjectName::from(vec![i.clone()])),
+        Expr::CompoundIdentifier(parts) => Some(ObjectName::from(parts.clone())),
+        _ => None,
+    });
+    (name, args.next())
 }
 
 /// Whether the ALTER TYPE rewrites the table (PG `ATColumnChangeRequiresRewrite`, simplified).

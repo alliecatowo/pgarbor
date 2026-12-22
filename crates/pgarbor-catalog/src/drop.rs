@@ -776,6 +776,7 @@ mod tests {
             partition_key: None,
             partition_of: None,
             of_type: None,
+            access_method: 0,
             inherits: Vec::new(),
         }
     }

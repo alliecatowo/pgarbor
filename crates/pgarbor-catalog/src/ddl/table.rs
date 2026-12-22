@@ -130,6 +130,12 @@ fn validate_constraint_list(table: &str, columns: &[ColumnSpec], constraints: &[
             }
             ConstraintSpecKind::Check { .. } => {}
             ConstraintSpecKind::Exclusion { .. } => {}
+            ConstraintSpecKind::UsingIndex { .. } => {
+                return Err(PgError::new(
+                    SqlState::FEATURE_NOT_SUPPORTED,
+                    "cannot use an existing index in CREATE TABLE",
+                ));
+            }
         }
         if let Some(n) = &c.name {
             if !names.insert(n.as_str()) {
@@ -320,6 +326,11 @@ impl<'a> CatalogTxn<'a> {
             columns.push(col);
         }
 
+        let access_method = match &spec.extra.access_method {
+            None => 0,
+            Some(name) => self.table_access_method(name)?,
+        };
+
         // 4. the relation row. NOT NULL flags are set by the constraint creator (and re-asserted below).
         self.put(CatalogObject::Relation(Relation {
             oid: table_oid,
@@ -344,6 +355,7 @@ impl<'a> CatalogTxn<'a> {
             partition_key: None,
             partition_of: None,
             of_type: spec.extra.of_type,
+            access_method: access_method,
             inherits: Vec::new(),
         }))?;
         self.record_created(ObjectAddress::relation(table_oid));

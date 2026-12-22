@@ -1027,6 +1027,9 @@ pub enum MaintenanceKind {
     Reindex,
     /// `REINDEX ... CONCURRENTLY`: same work as `Reindex`, but forbidden inside a transaction block.
     ReindexConcurrently,
+    /// `REINDEX SCHEMA | DATABASE | SYSTEM`: like `Reindex`, but forbidden inside a transaction
+    /// block under the given command name.
+    ReindexMultiple(&'static str),
     Cluster,
     Checkpoint,
 }
@@ -1229,7 +1232,9 @@ impl BoundStatement {
             BoundStatement::RefreshMatView { .. } => "REFRESH MATERIALIZED VIEW".into(),
             BoundStatement::Vacuum(v) => (if v.vacuum { "VACUUM" } else { "ANALYZE" }).to_string(),
             BoundStatement::Maintenance { kind, .. } => match kind {
-                MaintenanceKind::Reindex | MaintenanceKind::ReindexConcurrently => "REINDEX",
+                MaintenanceKind::Reindex
+                | MaintenanceKind::ReindexConcurrently
+                | MaintenanceKind::ReindexMultiple(_) => "REINDEX",
                 MaintenanceKind::Cluster => "CLUSTER",
                 MaintenanceKind::Checkpoint => "CHECKPOINT",
             }

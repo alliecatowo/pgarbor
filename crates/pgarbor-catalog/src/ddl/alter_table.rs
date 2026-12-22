@@ -936,11 +936,15 @@ impl<'a> CatalogTxn<'a> {
         for (ix_oid, positions) in index_updates {
             let classes: Vec<(usize, Oid)> =
                 new_opclasses.iter().filter(|(i, _, _)| *i == ix_oid).map(|(_, p, o)| (*p, *o)).collect();
+            let old_collation = old_col.collation;
             self.update_index(ix_oid, move |ix| {
                 for p in positions {
                     if let Some(k) = ix.keys.get_mut(p) {
                         k.type_id = tid;
-                        k.collation = collation;
+                        // A key written with its own COLLATE keeps it.
+                        if k.collation == old_collation || collation == 0 {
+                            k.collation = collation;
+                        }
                         if let Some((_, o)) = classes.iter().find(|(at, _)| *at == p) {
                             k.opclass = *o;
                         }

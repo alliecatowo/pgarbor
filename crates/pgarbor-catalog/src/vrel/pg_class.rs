@@ -462,7 +462,10 @@ fn relation_class_cols(snap: &CatalogSnapshot, rel: &Relation) -> ClassCols {
     let storage = matches!(rel.kind, RelKind::Table | RelKind::MatView);
     let mut c = ClassCols::new(rel.oid, &rel.name, rel.namespace, rel.owner, rel.kind.as_char());
     c.reltype = rel.rowtype;
-    c.relam = if storage { HEAP_AM } else { 0 };
+    c.relam = match rel.access_method {
+        0 if storage => HEAP_AM,
+        am => am,
+    };
     if let Some(stats) = snap.relation_stats(rel.oid) {
         c.relpages = stats.pages;
         c.reltuples = stats.tuples;
@@ -739,6 +742,7 @@ mod tests {
             partition_key: None,
             partition_of: None,
             of_type: None,
+            access_method: 0,
             inherits: Vec::new(),
         }
     }

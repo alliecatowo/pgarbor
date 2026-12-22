@@ -210,7 +210,7 @@ pub fn exec_maintenance(
             require_checkpoint_privilege(cx)?;
             Ok(ExecResult::command("CHECKPOINT"))
         }
-        MaintenanceKind::Reindex => reindex(cx, targets, false),
+        MaintenanceKind::Reindex | MaintenanceKind::ReindexMultiple(_) => reindex(cx, targets, false),
         MaintenanceKind::ReindexConcurrently => reindex(cx, targets, true),
     }
 }

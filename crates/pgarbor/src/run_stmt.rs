@@ -299,6 +299,9 @@ impl Session {
             BoundStatement::Maintenance { kind: MaintenanceKind::ReindexConcurrently, .. } => {
                 self.prevent_in_transaction_block("REINDEX CONCURRENTLY")?
             }
+            BoundStatement::Maintenance { kind: MaintenanceKind::ReindexMultiple(command), .. } => {
+                self.prevent_in_transaction_block(command)?
+            }
             BoundStatement::Maintenance { kind: MaintenanceKind::Reindex, targets, .. } => {
                 let env = self.refresh_env()?;
                 pgarbor_exec::utility::check_partitioned_reindex(env.snapshot(), targets, |command| {
@@ -548,7 +551,7 @@ fn drop_command(kind: DropKind) -> &'static str {
 
 fn maintenance_command(kind: &MaintenanceKind) -> &'static str {
     match kind {
-        MaintenanceKind::Reindex | MaintenanceKind::ReindexConcurrently => "REINDEX",
+        MaintenanceKind::Reindex | MaintenanceKind::ReindexConcurrently | MaintenanceKind::ReindexMultiple(_) => "REINDEX",
         MaintenanceKind::Cluster => "CLUSTER",
         MaintenanceKind::Checkpoint => "CHECKPOINT",
     }
