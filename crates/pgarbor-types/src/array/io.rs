@@ -623,7 +623,13 @@ pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
             return Err(PgError::new(SqlState::INVALID_BINARY_REPRESENTATION, "insufficient data left in message"));
         }
         let end = pos + itemlen as usize;
-        items.push(tio::recv(ctx, elem_ty, &buf[pos..end])?);
+        items.push(tio::recv(ctx, elem_ty, &buf[pos..end]).map_err(|e| {
+            if e.sqlstate == SqlState::INVALID_BINARY_REPRESENTATION && e.message == "incorrect binary data format" {
+                PgError::new(e.sqlstate, format!("improper binary format in array element {}", items.len() + 1))
+            } else {
+                e
+            }
+        })?);
         pos = end;
     }
     if pos != buf.len() {

@@ -362,6 +362,9 @@ pub fn recv(ty: TypeId, buf: &[u8]) -> Result<Datum> {
             Geo::Line { a, b, c }
         }
         oids::PATH => {
+            if input.buf.is_empty() {
+                return Err(crate::io::no_data_left());
+            }
             let closed = input.take::<1>()? != [0];
             Geo::Path { closed, points: input.points(name)? }
         }

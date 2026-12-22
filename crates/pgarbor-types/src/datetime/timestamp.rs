@@ -584,7 +584,7 @@ pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
 pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
     let _ = ctx;
     let with_tz = tz_flag(ty)?;
-    let bytes = <[u8; 8]>::try_from(buf).map_err(|_| invalid_binary(""))?;
+    let bytes = crate::io::fixed::<8>(buf)?;
     let v = i64::from_be_bytes(bytes);
     if is_finite_ts(v) && !is_valid_ts(v) {
         return Err(out_of_range_ts());

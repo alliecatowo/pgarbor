@@ -169,7 +169,11 @@ impl Session {
         let mut values: Vec<Datum> = Vec::with_capacity(params.len());
         for (index, (ty, bytes)) in ps.param_types.iter().zip(params.iter()).enumerate() {
             let format = param_format(param_formats, index);
-            let value = self.decode_param(*ty, bytes.as_deref(), format).map_err(|error| {
+            let value = self.decode_param(*ty, bytes.as_deref(), format).map_err(|mut error| {
+                // PG `exec_bind_message` names the parameter whose value was not used up.
+                if format == FormatCode::Binary && error.message == "incorrect binary data format" {
+                    error.message = format!("incorrect binary data format in bind parameter {}", index + 1);
+                }
                 let text = bytes.as_deref().filter(|_| format == FormatCode::Text);
                 self.parameter_context(error, portal, index, text)
             })?;

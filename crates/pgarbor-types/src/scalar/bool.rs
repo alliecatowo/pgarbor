@@ -99,10 +99,8 @@ pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
 /// `boolrecv`: exactly 1 byte.
 #[allow(unused_variables)]
 pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
-    match buf {
-        [b] => Ok(Datum::Bool(*b != 0)),
-        _ => Err(crate::io::invalid_binary("")),
-    }
+    let [b] = crate::io::bytes::<1>(buf)?;
+    Ok(Datum::Bool(b != 0))
 }
 
 /// `boolsend`: `[1]` / `[0]`.

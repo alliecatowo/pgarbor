@@ -720,7 +720,7 @@ pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
 }
 
 fn read_be_exact<const N: usize>(buf: &[u8]) -> Result<[u8; N]> {
-    <[u8; N]>::try_from(buf).map_err(|_| invalid_binary(""))
+    crate::io::fixed(buf)
 }
 
 fn read_i32_be(buf: &[u8], pos: &mut usize) -> Option<i32> {
@@ -735,27 +735,28 @@ fn vector_recv(ty: TypeId, buf: &[u8]) -> Result<Datum> {
     let elem = vector_elem(ty.oid);
     let esz = vector_elem_size(ty.oid);
     let bad = || PgError::new(SqlState::INVALID_BINARY_REPRESENTATION, format!("invalid {} data", vector_name(ty.oid)));
+    let short = || PgError::new(SqlState::PROTOCOL_VIOLATION, "insufficient data left in message");
     let mut pos = 0usize;
-    let ndim = read_i32_be(buf, &mut pos).ok_or_else(bad)?;
-    let has_nulls = read_i32_be(buf, &mut pos).ok_or_else(bad)?;
-    let elem_oid = read_i32_be(buf, &mut pos).ok_or_else(bad)? as u32;
+    let ndim = read_i32_be(buf, &mut pos).ok_or_else(short)?;
+    let has_nulls = read_i32_be(buf, &mut pos).ok_or_else(short)?;
+    let elem_oid = read_i32_be(buf, &mut pos).ok_or_else(short)? as u32;
     if ndim != 1 || has_nulls != 0 || elem_oid != elem {
         return Err(bad());
     }
-    let dim = read_i32_be(buf, &mut pos).ok_or_else(bad)?;
-    let lbound = read_i32_be(buf, &mut pos).ok_or_else(bad)?;
+    let dim = read_i32_be(buf, &mut pos).ok_or_else(short)?;
+    let lbound = read_i32_be(buf, &mut pos).ok_or_else(short)?;
     if lbound != 0 {
         return Err(bad());
     }
     let n = usize::try_from(dim).map_err(|_| bad())?;
     let mut items = Vec::with_capacity(n.min(buf.len() / esz.max(1)));
     for _ in 0..n {
-        let len = read_i32_be(buf, &mut pos).ok_or_else(bad)?;
+        let len = read_i32_be(buf, &mut pos).ok_or_else(short)?;
         if len != esz as i32 {
             return Err(bad());
         }
         let end = pos.checked_add(esz).ok_or_else(bad)?;
-        let bytes = buf.get(pos..end).ok_or_else(bad)?;
+        let bytes = buf.get(pos..end).ok_or_else(short)?;
         pos = end;
         items.push(if esz == 2 {
             Datum::Int2(i16::from_be_bytes([bytes[0], bytes[1]]))

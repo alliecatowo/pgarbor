@@ -328,7 +328,7 @@ pub(crate) fn inet_recv(buf: &[u8], cidr: bool) -> Result<Datum> {
         )
     };
     let &[family, bits, _, len, ref address @ ..] = buf else {
-        return Err(invalid_binary(""));
+        return Err(crate::io::no_data_left());
     };
     if family != AF_INET && family != AF_INET6 {
         return Err(bad("address family"));
@@ -336,8 +336,14 @@ pub(crate) fn inet_recv(buf: &[u8], cidr: bool) -> Result<Datum> {
     if bits > if family == AF_INET { 32 } else { 128 } {
         return Err(bad("bits"));
     }
-    if address.len() != usize::from(len) {
+    if usize::from(len) != if family == AF_INET { 4 } else { 16 } {
         return Err(bad("length"));
+    }
+    if address.len() < usize::from(len) {
+        return Err(crate::io::no_data_left());
+    }
+    if address.len() > usize::from(len) {
+        return Err(invalid_binary(""));
     }
     let value = Inet::from_parts(family, bits, address).ok_or_else(|| bad("length"))?;
     if cidr && value.has_host_bits() {

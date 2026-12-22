@@ -205,7 +205,10 @@ impl<'a> Message<'a> {
     }
 
     fn finish(&self) -> Result<()> {
-        if self.0.is_empty() { Ok(()) } else { Err(tio::invalid_binary("")) }
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        Err(PgError::new(SqlState::PROTOCOL_VIOLATION, "invalid message format"))
     }
 }
 
@@ -214,7 +217,7 @@ pub(crate) fn range_recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
     let subtype = TypeId::new(range_info(ctx.env, ty.oid)?.subtype, ty.typmod);
     let mut msg = Message(buf);
     // PostgreSQL ignores flag bits it does not know.
-    let flags = msg.take(1)?[0];
+    let flags = msg.take(1).map_err(|_| tio::no_data_left())?[0];
     let range = Range::from_flags(ty.oid, flags, || tio::recv(ctx, subtype, msg.field()?))?;
     msg.finish()?;
     let range = match range.bounds {
@@ -315,6 +318,17 @@ pub(crate) fn multirange_recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Dat
     let range_ty = TypeId::new(range_of_multirange(ctx.env, ty.oid)?, ty.typmod);
     let mut msg = Message(buf);
     let count = msg.int4()?;
+    // PostgreSQL allocates one pointer per announced range before it reads any of them.
+    let size = 8 * i64::from(count);
+    if count < 0 {
+        return Err(PgError::new(
+            SqlState::PROGRAM_LIMIT_EXCEEDED,
+            format!("invalid memory allocation request size 8 * {}", i64::from(count) as u64),
+        ));
+    }
+    if size > 0x3fff_ffff {
+        return Err(PgError::internal(format!("invalid memory alloc request size {size}")));
+    }
     let mut ranges = Vec::new();
     for _ in 0..count {
         if let Datum::Range(r) = range_recv(ctx, range_ty, msg.field()?)? {
