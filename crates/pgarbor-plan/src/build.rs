@@ -898,6 +898,8 @@ fn wrap_lock_rows(mut plan: LogicalPlan, sel: &BoundSelect, q: &BoundQuery) -> R
             let secured = secured_table(entry, rt_index)?.map(|(table, _)| table);
             match &secured.as_ref().unwrap_or(entry).kind {
                 RangeKind::Relation { oid, .. } => tables.push((*oid, rt_index)),
+                // A sub-select without a table: nothing to lock.
+                RangeKind::Values { .. } => {}
                 _ if clause.of.is_empty() => {}
                 _ => return Err(PgError::unimplemented("PLN-01", "FOR UPDATE/SHARE on a subquery or function in FROM")),
             }

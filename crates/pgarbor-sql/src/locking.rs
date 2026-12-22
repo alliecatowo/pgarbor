@@ -12,9 +12,46 @@ use sqlparser::tokenizer::{Token, TokenWithSpan, Word};
 use crate::diag;
 use crate::ir::LockStrength;
 use crate::source::SourceMap;
+use crate::names::fold_ident;
 use crate::strict_check::colid;
+use crate::syntax_error::token_problem;
 
 const MARKER: &str = "\0pgarbor lock ";
+/// Stands for a listed name with a schema. PostgreSQL refuses it only after the checks of the query.
+const QUALIFIED: &str = "\0pgarbor qualified";
+
+/// Whether the clause lists this name with a schema.
+pub(crate) fn is_qualified(name: &Ident) -> bool {
+    name.value == QUALIFIED
+}
+
+/// The rest of a `qualified_name` from the period at `sig[i]` on. Returns the index after it; more than three
+/// parts are an error of the grammar.
+fn qualified_rest(sig: &[&TokenWithSpan], first: usize, src: &SourceMap) -> Result<usize> {
+    let mut parts = Vec::new();
+    let mut i = first;
+    loop {
+        match sig.get(i).map(|t| &t.token) {
+            Some(Token::Word(w)) => parts.push(fold_ident(&Ident { value: w.value.clone(), quote_style: w.quote_style, span: sig[i].span })),
+            Some(Token::Mul) => return Err(token_or_end(sig, i + 1, src)),
+            _ => return Err(token_or_end(sig, i, src)),
+        }
+        i += 1;
+        if !sig.get(i).is_some_and(|t| t.token == Token::Period) {
+            break;
+        }
+        i += 1;
+    }
+    if parts.len() > 3 {
+        let message = format!("improper qualified name (too many dotted names): {}", parts.join("."));
+        return Err(diag::syntax(message, src.char_pos(sig[first].span.start)));
+    }
+    Ok(i)
+}
+
+fn token_or_end(sig: &[&TokenWithSpan], i: usize, src: &SourceMap) -> PgError {
+    sig.get(i).map_or_else(|| diag::syntax_error_eof(src.end_pos()), |t| token_problem(t, src))
+}
 
 /// `FOR UPDATE` etc., as PostgreSQL writes the clause in messages.
 pub(crate) fn clause_name(strength: LockStrength) -> &'static str {
@@ -59,23 +96,27 @@ pub(crate) fn rewrite(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<T
             continue;
         };
         let mut end = i + 1 + len;
-        let mut names: Vec<&TokenWithSpan> = Vec::new();
+        let mut names: Vec<TokenWithSpan> = Vec::new();
+        let mut qualified = false;
         if words.get(end).is_some_and(|w| w == "OF") {
             loop {
                 let name = end + 1;
                 end = colid(&sig, name, src)?;
-                if matches!(sig[end].token, Token::Period) {
-                    let msg = format!("{} must specify unqualified relation names", clause_name(strength));
-                    return Err(diag::syntax(msg, src.char_pos(sig[name].span.start)));
+                if sig.get(end).is_some_and(|t| t.token == Token::Period) {
+                    end = qualified_rest(&sig, name, src)?;
+                    qualified = true;
+                    let marker = Word { value: QUALIFIED.to_string(), quote_style: Some('"'), keyword: Keyword::NoKeyword };
+                    names.push(TokenWithSpan::new(Token::Word(marker), sig[name].span));
+                } else {
+                    names.push(sig[name].clone());
                 }
-                names.push(sig[name]);
-                if !matches!(sig[end].token, Token::Comma) {
+                if !sig.get(end).is_some_and(|t| t.token == Token::Comma) {
                     break;
                 }
             }
         }
         let plain = matches!(strength, LockStrength::Update | LockStrength::Share);
-        if !plain || names.len() > 1 {
+        if !plain || qualified || names.len() > 1 {
             let span = sig[i + len].span;
             let word = |value: &str, quote_style: Option<char>, keyword: Keyword| {
                 TokenWithSpan::new(Token::Word(Word { value: value.to_string(), quote_style, keyword }), span)
@@ -89,9 +130,9 @@ pub(crate) fn rewrite(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<T
             out.push(word(&format!("{MARKER}{}", clause_name(strength)), Some('"'), Keyword::NoKeyword));
             for name in names {
                 out.push(TokenWithSpan::new(Token::Period, name.span));
-                out.push(name.clone());
+                out.push(name);
             }
-            copied = index[end];
+            copied = index.get(end).copied().unwrap_or(toks.len());
         }
         i = end;
     }

@@ -5,6 +5,7 @@ mod support;
 
 mod after_trigger_role;
 mod key_share_locks;
+mod locking_clauses;
 mod session_state;
 mod snapshot_export;
 mod function_scan_rescan;

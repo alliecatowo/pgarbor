@@ -143,7 +143,7 @@ pub(super) fn wrap_in_select(query: &mut BoundQuery) -> Result<()> {
 fn bind_child(b: &mut Binder, set: &SetExpr) -> Result<BoundQuery> {
     match set {
         SetExpr::Select(sel) => {
-            let block = select::bind_select_block(b, sel, &[], true)?;
+            let block = select::bind_select_block(b, sel, &[], true, &[])?;
             Ok(plain_query(QueryBody::Select(Box::new(block.select)), block.output))
         }
         SetExpr::Values(v) => {
@@ -154,7 +154,10 @@ fn bind_child(b: &mut Binder, set: &SetExpr) -> Result<BoundQuery> {
         SetExpr::SetOperation { op, set_quantifier, left, right } => {
             bind_set_operation(b, op, set_quantifier, left, right, &child_ctx())
         }
-        SetExpr::Query(q) => select::bind_query_in_parens(b, q, &child_ctx()),
+        SetExpr::Query(q) => {
+            select::refuse_locks_in_set_operation(&q.locks)?;
+            select::bind_query_in_parens(b, q, &child_ctx())
+        }
         other => select::bind_query(b, &synth_query(other), &child_ctx()),
     }
 }
