@@ -7,3 +7,6 @@
   one, also where PostgreSQL would write to disk.
 * Grouping sets and aggregates whose state has no size known here show no line.
 * An aggregate with HAVING reports the groups it removed.
+* It models PostgreSQL's memory for `EXPLAIN` and says nothing about PGArbor's own. The first size of the table comes
+  from the planner's estimate of the groups, which does not use column statistics, so after `ANALYZE` the figure can
+  differ from PostgreSQL's (`cost::estimate_distinct` for DISTINCT).
