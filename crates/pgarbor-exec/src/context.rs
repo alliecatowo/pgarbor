@@ -26,7 +26,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use pgarbor_common::time::{SystemTime, UNIX_EPOCH};
 
-use pgarbor_catalog::session::{ActivityRow, BranchOp, BranchTable, BranchRow, CursorRow, LockRow, PreparedStatementRow, SettingRow, SizeKind};
+use pgarbor_catalog::session::{ActivityRow, BranchOp, BranchTable, BranchRow, CursorRow, LockRow, PreparedStatementRow, SettingRow};
 use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{Oid, PgError, Result, Severity};
 use pgarbor_types::context::{IoConfig, IoCtx};
@@ -193,13 +193,6 @@ pub trait EngineServices {
     /// Text of the top-level statement being executed (`current_query()`).
     fn current_query(&self) -> Option<String> {
         None
-    }
-    /// `pg_relation_size` & friends; default 0A000 (catalog `SessionInfo` default wording).
-    fn relation_size(&self, _oid: Oid, _kind: SizeKind) -> Result<i64> {
-        Err(PgError::new(
-            pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED,
-            "relation sizes are not available in this session",
-        ))
     }
     /// `pg_cancel_backend(pid)` (`terminate = false`) / `pg_terminate_backend(pid)` (`true`).
     /// Returns false when no such backend.

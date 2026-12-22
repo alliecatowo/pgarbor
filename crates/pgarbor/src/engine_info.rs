@@ -18,11 +18,10 @@
 //!   the session's current role).
 //! * `notify(channel, payload)`: `listen.queue_notify(..)` (delivered at commit).
 //!   `listening_channels()`: `notify.listening(pid)` including channels with pending LISTEN ops.
-//! * `relation_size(oid, kind)`: not available in v1 (inherits the 0A000 default).
 use std::cell::RefCell;
 
 use pgarbor_types::Datum;
-use pgarbor_catalog::session::{ActivityRow, BranchOp, BranchTable, BranchRow, CursorRow, LockRow, PreparedStatementRow, SizeKind};
+use pgarbor_catalog::session::{ActivityRow, BranchOp, BranchTable, BranchRow, CursorRow, LockRow, PreparedStatementRow};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_branches::{BranchRef, ResetTarget};
 use pgarbor_core::{diag, Engine, SessionId, SessionShared};
@@ -329,13 +328,6 @@ impl EngineServices for SessionServices<'_> {
     }
     fn current_query(&self) -> Option<String> {
         Some(self.shared.activity().query)
-    }
-    #[allow(unused_variables)]
-    fn relation_size(&self, oid: Oid, kind: SizeKind) -> Result<i64> {
-        Err(PgError::new(
-            pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED,
-            "relation sizes are not available in this session",
-        ))
     }
     fn cancel_backend(&self, pid: i32, terminate: bool) -> Result<bool> {
         let engine: &Engine = self.db.engine();

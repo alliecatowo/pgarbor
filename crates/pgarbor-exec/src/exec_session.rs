@@ -162,7 +162,7 @@ impl pgarbor_catalog::SessionInfo for ExecSessionInfo<'_, '_> {
         Ok(Some(seq_state_row(st, start_value)))
     }
     fn relation_size(&self, oid: Oid, kind: SizeKind) -> Result<i64> {
-        self.se.services.relation_size(oid, kind)
+        crate::relsize::relation_size(self.se, self.txn, oid, kind)
     }
     fn pretty_viewdef(&self, env: &CatalogEnv, rel: Oid, wrap_column: usize) -> Result<Option<String>> {
         pgarbor_sql::rewrite::pretty_viewdef(env, rel, wrap_column)

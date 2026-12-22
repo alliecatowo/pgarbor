@@ -18,6 +18,7 @@ mod enum_uncommitted_label;
 mod hash_record_array;
 mod large_objects;
 mod pretty_viewdef;
+mod relation_size;
 mod rename_stored_text;
 mod shared_catalog_ddl;
 mod sql_analyze_statistics;

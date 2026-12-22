@@ -15,6 +15,7 @@ use crate::datum::{Datum, TypeId};
 use crate::geometry::Geo;
 use crate::json::Jsonb;
 use crate::numeric::Numeric;
+use crate::oids;
 use crate::range::{range_info, range_of_multirange, Range};
 use crate::tsearch::query::Node;
 use pgarbor_common::{Oid, PgError, Result};
@@ -247,6 +248,12 @@ fn tuple_size_untoasted(env: &dyn TypeEnv, types: &[TypeId], row: &[Datum]) -> R
 /// Length of the heap tuple of `row` (`t_len`), after moving the widest values out of line while it is
 /// over the TOAST threshold. A dropped column must be NULL in `row`; its type is not looked at.
 pub fn tuple_size(env: &dyn TypeEnv, types: &[TypeId], row: &[Datum]) -> Result<usize> {
+    toasted_size(env, types, row).map(|(size, _)| size)
+}
+
+/// [`tuple_size`], and the sizes of the values it moved out of line.
+pub fn toasted_size(env: &dyn TypeEnv, types: &[TypeId], row: &[Datum]) -> Result<(usize, Vec<usize>)> {
+    let mut moved = Vec::new();
     let mut attrs = measure(env, types, row)?;
     let header = header_size(row);
     while header + data_size(&attrs) > TOAST_THRESHOLD {
@@ -256,11 +263,67 @@ pub fn tuple_size(env: &dyn TypeEnv, types: &[TypeId], row: &[Datum]) -> Result<
             .filter(|(s, size)| s.len == -1 && s.storage != b'p' && *size > max_align(TOAST_POINTER))
             .max_by_key(|(_, size)| *size);
         match widest {
-            Some((_, size)) => *size = TOAST_POINTER,
+            Some((_, size)) => moved.push(std::mem::replace(size, TOAST_POINTER)),
             None => break,
         }
     }
-    Ok(header + data_size(&attrs))
+    Ok((header + data_size(&attrs), moved))
+}
+
+/// Longest value of a type with this modifier (`type_maximum_size`, UTF-8), `None` when unbounded.
+fn maximum_size(ty: TypeId) -> Option<usize> {
+    const VARLENA_HEADER: usize = 4;
+    let typmod = usize::try_from(ty.typmod).ok()?;
+    match ty.oid {
+        oids::BPCHAR | oids::VARCHAR => Some(typmod.saturating_sub(VARLENA_HEADER) * 4 + VARLENA_HEADER),
+        oids::BIT | oids::VARBIT => Some(typmod.div_ceil(8) + 2 * VARLENA_HEADER),
+        oids::NUMERIC => {
+            let precision = (typmod.saturating_sub(VARLENA_HEADER) >> 16) & 0xffff;
+            Some(VARLENA_HEADER + 4 + (precision + 6) / 4 * 2)
+        }
+        _ => None,
+    }
+}
+
+/// Whether PostgreSQL gives a table with these stored columns a TOAST table: some value can move out of
+/// line and the widest possible row does not fit under the threshold. The second half of each column is
+/// its `SET STORAGE` override.
+pub fn needs_toast_table(env: &dyn TypeEnv, natts: usize, columns: &[(TypeId, Option<u8>)]) -> Result<bool> {
+    let (mut width, mut unbounded, mut toastable) = (0, false, false);
+    for (ty, storage) in columns {
+        let s = shape(env, ty.oid)?;
+        width = align_up(width, s.align);
+        match usize::try_from(s.len) {
+            Ok(len) => width += len,
+            Err(_) => {
+                match maximum_size(*ty) {
+                    Some(max) => width += max,
+                    None => unbounded = true,
+                }
+                toastable |= storage.unwrap_or(s.storage) != b'p';
+            }
+        }
+    }
+    let header = max_align(TUPLE_HEADER + natts.div_ceil(8));
+    Ok(toastable && (unbounded || header + max_align(width) > TOAST_THRESHOLD))
+}
+
+/// Pages of the TOAST table (its index included) holding values of these sizes, uncompressed.
+pub fn toast_pages(values: &[usize]) -> u64 {
+    // A chunk row is the header, `chunk_id`, `chunk_seq` and up to `TOAST_MAX_CHUNK_SIZE` bytes.
+    const CHUNK: usize = 1996;
+    let mut heap = HeapLayout::new(100);
+    let mut chunks = 0u64;
+    for value in values {
+        let mut left = *value;
+        while left > 0 {
+            let part = left.min(CHUNK);
+            heap.place(max_align(TUPLE_HEADER) + 12 + part);
+            left -= part;
+            chunks += 1;
+        }
+    }
+    u64::from(heap.pages()) + u64::from(btree_pages(chunks, 8))
 }
 
 /// Assigns heap positions to rows inserted one after the other (`RelationPutHeapTuple` with the free

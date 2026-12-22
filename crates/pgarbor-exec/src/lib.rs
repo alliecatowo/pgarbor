@@ -91,6 +91,7 @@ pub mod perm;
 pub mod plfunc;
 mod rel_locks;
 pub mod plpgsql;
+pub mod relsize;
 pub mod result;
 pub mod role_password;
 pub mod rowstore;
