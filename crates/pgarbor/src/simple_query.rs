@@ -680,7 +680,7 @@ mod row_trigger_tests {
     }
 
     #[test]
-    fn unsupported_trigger_definitions_fail_before_catalog_write() {
+    fn invalid_trigger_definitions_fail_before_catalog_write() {
         let db = Database::in_memory().unwrap();
         let mut s = db.session("main", SessionOptions::default()).unwrap();
         s.simple_query("
@@ -688,9 +688,9 @@ mod row_trigger_tests {
             CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
         ").unwrap();
         for definition in [
-            "CREATE TRIGGER bad AFTER INSERT ON t REFERENCING NEW TABLE AS n FOR EACH STATEMENT EXECUTE FUNCTION f()",
+            "CREATE TRIGGER bad BEFORE INSERT ON t REFERENCING NEW TABLE AS n FOR EACH STATEMENT EXECUTE FUNCTION f()",
         ] {
-            assert_eq!(s.simple_query(definition).unwrap_err().sqlstate.code(), "0A000", "{definition}");
+            assert_eq!(s.simple_query(definition).unwrap_err().sqlstate.code(), "42P17", "{definition}");
         }
         assert_eq!(s.simple_query("DROP TRIGGER bad ON t").unwrap_err().sqlstate.code(), "42704");
         s.simple_query("CREATE TRIGGER bad BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f()").unwrap();

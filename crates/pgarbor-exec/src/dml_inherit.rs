@@ -104,6 +104,7 @@ pub fn update_member(
             return Err(partition::partition_constraint_error(ex, &mtd, &new_member));
         }
         // Cross-partition UPDATE: delete here, insert through the target's routing.
+        let events = ex.cx.stmt.after.len();
         if !dml_delete::apply_delete(ex, &mtd, rowid, &old_member, "deleted")? {
             return Ok(None);
         }
@@ -114,6 +115,10 @@ pub fn update_member(
         // A BEFORE INSERT trigger of the destination may have changed the row.
         crate::constraints::check_rls_wco(ex, &leaf, &leaf_row, pgarbor_sql::ir::WcoKind::RlsUpdate)?;
         dml_insert::insert_row(ex, &leaf, leaf_row.clone())?;
+        let root = table_desc(&*ex.cx, td.oid)?;
+        let old_root = partition::convert_row(&mtd, &root, &old_member);
+        let new_root = partition::convert_row(&leaf, &root, &leaf_row);
+        crate::fk::requeue_moved_row(ex, &root, events, &old_root, &new_root)?;
         return Ok(Some((member, old_parent, leaf.oid, partition::convert_row(&leaf, td, &leaf_row))));
     }
     let hint = if has_trigger { None } else { Some(updated.as_slice()) };

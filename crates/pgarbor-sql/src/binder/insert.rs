@@ -418,8 +418,12 @@ fn bind_query_source(
     overriding: Option<Overriding>,
 ) -> Result<(InsertSource, Vec<i16>)> {
     set_entry_visible(b, target_rt, false)?;
+    // PG adds the target to the namespace only after binding the source, so the source cannot see
+    // its columns even as outer references.
+    let namespace = std::mem::take(&mut b.scope_mut()?.namespace);
     let qctx = QueryCtx { keep_unknown_outputs: true, ..QueryCtx::default() };
     let bound = select::bind_query(b, query, &qctx);
+    b.scope_mut()?.namespace = namespace;
     set_entry_visible(b, target_rt, true)?;
     let mut q: BoundQuery = bound?;
 

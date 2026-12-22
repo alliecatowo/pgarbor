@@ -322,14 +322,13 @@ fn any_all_values(
     if left.is_null() && op.strict {
         return Ok(Datum::Null);
     }
-    let handle = resolve_handle(ex, op.proc, &op.name)?;
     let types = [left_ty, TypeId::of(arr.elem)];
     let mut saw_null = false;
     let mut ticks: u32 = 0;
     for item in arr.items.iter() {
         ex.tick(&mut ticks)?;
         let args = [left.clone(), item.clone()];
-        match invoke(ex, &handle, op.strict, &args, &types, TypeId::BOOL)? {
+        match call_operator(ex, op, &args, &types, TypeId::BOOL)? {
             // ANY: first TRUE decides. ALL: first FALSE decides.
             Datum::Bool(b) => {
                 if b == use_or {
@@ -371,21 +370,18 @@ fn row_compare_with(
         let op = &r.ops[i];
         if i + 1 == n {
             // The last pair decides with its own comparison operator (NULL allowed).
-            let h = resolve_handle(ex, op.proc, &op.name)?;
-            return invoke(ex, &h, op.strict, &[lv, rv], &types, TypeId::BOOL);
+            return call_operator(ex, op, &[lv, rv], &types, TypeId::BOOL);
         }
         let eq = r
             .eq_ops
             .get(i)
             .ok_or_else(|| PgError::internal("row comparison is missing an equality operator"))?;
-        let eq_h = resolve_handle(ex, eq.proc, &eq.name)?;
-        match invoke(ex, &eq_h, eq.strict, &[lv.clone(), rv.clone()], &types, TypeId::BOOL)? {
+        match call_operator(ex, eq, &[lv.clone(), rv.clone()], &types, TypeId::BOOL)? {
             // Equal so far: continue with the next column pair.
             Datum::Bool(true) => {}
             // First unequal pair decides with the column's ordering operator.
             Datum::Bool(false) => {
-                let h = resolve_handle(ex, op.proc, &op.name)?;
-                return invoke(ex, &h, op.strict, &[lv, rv], &types, TypeId::BOOL);
+                return call_operator(ex, op, &[lv, rv], &types, TypeId::BOOL);
             }
             // Undecided at this column: the whole comparison is NULL.
             Datum::Null => return Ok(Datum::Null),

@@ -861,6 +861,10 @@ fn fix_node(node: &mut PlanNode) -> Result<()> {
         NodeKind::BitmapHeapScan(s) => Some(scan_info(&s.table, &node.out)),
         NodeKind::BitmapIndexScan(s) => Some(scan_info(&s.table, &[])),
         NodeKind::VirtualScan(s) => Some(scan_info(&s.table, &node.out)),
+        NodeKind::TransitionScan(s) => Some(ScanInfo {
+            oid: s.table.relation,
+            cols: node.out.iter().map(|o| ScanCol { ty: o.ty, name: o.name.clone() }).collect(),
+        }),
         _ => None,
     };
 

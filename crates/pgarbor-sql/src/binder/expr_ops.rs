@@ -70,6 +70,7 @@
 //! `IS [NOT] TRUE|FALSE|UNKNOWN` -> `BooleanTest` with the argument coerced to boolean.
 //! ## `AT TIME ZONE` -> function `timezone(zone, value)` (arguments swapped!): resolve via
 //! `expr_func::call_function_by_name("timezone", ..)`.
+use pgarbor_catalog::model::{ObjClass, ObjectAddress};
 use pgarbor_catalog::index_am::row_equality_operator;
 use pgarbor_common::{Oid, PgError, Result, SqlState, FIRST_NORMAL_OID};
 use pgarbor_types::catalog_data::{self, CastContext};
@@ -422,8 +423,25 @@ pub(super) fn row_equality_op(b: &mut Binder, op: &OpRef, left: TypeId, right: T
     if op.op < FIRST_NORMAL_OID {
         return resolve_named_op(b, "=", left, right, pos);
     }
-    let eq = row_equality_operator(b.env, op.op).ok_or_else(|| diag::row_operator_uninterpretable(&op.name, pos))?;
+    let eq = row_equality_operator(b.env, op.op)
+        .or_else(|| extension_equality(b, op.op, left, right))
+        .ok_or_else(|| diag::row_operator_uninterpretable(&op.name, pos))?;
     op_ref(b, eq)
+}
+
+/// The contrib extensions here create their operators without the btree operator class PostgreSQL's
+/// scripts also create, so the `=` of that class is the extension's `=` beside the ordering operator.
+fn extension_equality(b: &Binder, op: pgarbor_common::Oid, left: TypeId, right: TypeId) -> Option<pgarbor_common::Oid> {
+    let snap = b.env.snapshot();
+    let extension_of = |oid| snap.extension_member_of(&ObjectAddress { class: ObjClass::Operator, oid, sub_id: 0 });
+    let extension = extension_of(op)?;
+    let namespace = snap.user_operator(op)?.namespace;
+    snap.user_operators()
+        .find(|o| {
+            o.name == "=" && o.namespace == namespace && o.left == left.oid && o.right == right.oid
+                && extension_of(o.oid) == Some(extension)
+        })
+        .map(|o| o.oid)
 }
 
 /// `BinaryOp` (arithmetic, comparison, string, JSON, AND/OR, ...). See "Operator spelling".

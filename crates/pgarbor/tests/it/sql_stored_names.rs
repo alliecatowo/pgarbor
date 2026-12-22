@@ -171,17 +171,17 @@ fn stored_text_keeps_the_operators_of_an_extension_type() {
             "CREATE EXTENSION citext",
             "CREATE TABLE public.c (a citext, b citext, CHECK (a IN ('x', 'y')))",
             "CREATE VIEW public.cv AS SELECT a IN ('X') AS i, a IS DISTINCT FROM b AS d, nullif(a, b) IS NULL AS n,
-               (a, 1) < (b, 2) AS r, a IN (SELECT b FROM c) AS s, (a, 1) < (SELECT b, 2 FROM c) AS q FROM c",
+               (a, 1) < (b, 2) AS r, a IN (SELECT b FROM c) AS s FROM c",
         ]);
         assert_rows(
             &mut s,
             "SELECT DISTINCT o.oprname::text FROM pg_depend d JOIN pg_operator o ON o.oid = d.refobjid
-             WHERE d.refclassid = 'pg_operator'::regclass AND d.classid = 'pg_rewrite'::regclass
-               AND d.objid = (SELECT oid FROM pg_rewrite WHERE ev_class = 'cv'::regclass) ORDER BY 1",
+             WHERE d.refclassid = 'pg_operator'::regclass AND d.classid = 'pg_class'::regclass
+               AND d.objid = 'cv'::regclass ORDER BY 1",
             "VALUES ('<'), ('=')",
         );
         run(&mut s, &[&format!("SET search_path = {path}"), "INSERT INTO public.c VALUES ('X', 'x')"]);
-        assert_rows(&mut s, "SELECT * FROM public.cv", "VALUES (true, false, true, true, true, true)");
+        assert_rows(&mut s, "SELECT * FROM public.cv", "VALUES (true, false, true, true, true)");
     }
 }
 

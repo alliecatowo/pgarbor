@@ -721,6 +721,13 @@ fn whole_row_type(b: &Binder, entry: &RangeEntry, pos: Option<u32>) -> Result<Ty
                 .ok_or_else(|| PgError::internal(format!("binder: relation {oid} missing from catalog snapshot")))?;
             Ok(TypeId::of(rel.rowtype))
         }
+        // A transition table has the rowtype of the table it was recorded for.
+        RangeKind::Transition { table, .. } => b
+            .env
+            .snapshot()
+            .relation(table.relation)
+            .map(|rel| TypeId::of(rel.rowtype))
+            .ok_or_else(|| PgError::internal(format!("binder: relation {} missing from catalog snapshot", table.relation))),
         _ => Ok(TypeId::RECORD),
     }
 }

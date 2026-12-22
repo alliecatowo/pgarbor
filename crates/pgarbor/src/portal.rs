@@ -460,9 +460,13 @@ impl Session {
         notices.extend(side.notices);
         let encoded = self.encode_portal_rows(portal, &rows)?;
         if stream.is_done() {
-            let tag = stream.command_tag();
-            let status = status_for(&tag);
-            Ok((PortalState::Done { tag }, portal_output(encoded, status, notices, param_status)))
+            // PG `PortalRunSelect`: a SELECT is tagged with the rows of this Execute only, and running
+            // a finished portal again returns none.
+            let (tag, done) = match stream.kind {
+                PlanKind::Select => (format!("SELECT {}", rows.len()), "SELECT 0".to_string()),
+                _ => (stream.command_tag(), stream.command_tag()),
+            };
+            Ok((PortalState::Done { tag: done }, portal_output(encoded, status_for(&tag), notices, param_status)))
         } else {
             Ok((
                 PortalState::Streaming(stream),

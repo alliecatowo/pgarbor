@@ -64,25 +64,7 @@ use crate::tabledesc::{
 /// None = DELETE.
 pub fn queue_events(ex: &mut Executor, td: &TableDesc, rowid: u64, old: Option<&[Datum]>, new: Option<&[Datum]>) -> Result<()> {
     if let Some(old) = old {
-        for (i, fk) in td.fks_in.iter().enumerate() {
-            // One event per constraint: firing it visits every referencing partition.
-            if td.fks_in.iter().take(i).any(|f| f.oid == fk.oid) {
-                continue;
-            }
-            if !triggers_fire(ex, fk.oid, false) {
-                continue;
-            }
-            let old_key = key_vals(old, &fk.ref_cols)?;
-            if old_key.iter().any(Datum::is_null) {
-                continue;
-            }
-            let new_key = match new {
-                Some(new) if !cols_changed(&ex.cx.se.env, td, &fk.ref_cols, old, new)? => continue,
-                Some(new) => Some(key_vals(new, &fk.ref_cols)?),
-                None => None,
-            };
-            ex.cx.stmt.after.push(AfterEvent::FkAction { fk: fk.oid, table: td.oid, old_key, new_key });
-        }
+        queue_referenced(ex, td, old, new)?;
     }
     let Some(new) = new else { return Ok(()) };
     for fk in &td.fks_out {
@@ -97,6 +79,54 @@ pub fn queue_events(ex: &mut Executor, td: &TableDesc, rowid: u64, old: Option<&
         ex.cx.stmt.after.push(AfterEvent::FkCheck { fk: fk.oid, table: td.oid, rowid });
     }
     Ok(())
+}
+
+/// The referenced-side events of one row change of `td`.
+fn queue_referenced(ex: &mut Executor, td: &TableDesc, old: &[Datum], new: Option<&[Datum]>) -> Result<()> {
+    for (i, fk) in td.fks_in.iter().enumerate() {
+        // One event per constraint: firing it visits every referencing partition.
+        if td.fks_in.iter().take(i).any(|f| f.oid == fk.oid) {
+            continue;
+        }
+        if !triggers_fire(ex, fk.oid, false) {
+            continue;
+        }
+        let old_key = key_vals(old, &fk.ref_cols)?;
+        if old_key.iter().any(Datum::is_null) {
+            continue;
+        }
+        let new_key = match new {
+            Some(new) if !cols_changed(&ex.cx.se.env, td, &fk.ref_cols, old, new)? => continue,
+            Some(new) => Some(key_vals(new, &fk.ref_cols)?),
+            None => None,
+        };
+        ex.cx.stmt.after.push(AfterEvent::FkAction { fk: fk.oid, table: td.oid, old_key, new_key });
+    }
+    Ok(())
+}
+
+/// A cross-partition UPDATE of a row referenced through `root` is an UPDATE of `root` to its foreign
+/// keys (PG `ExecCrossPartitionUpdateForeignKey`): replace the delete actions that moving the row out
+/// of its partition queued (from event `since` on) for the keys cloned from `root`'s. `old` and `new`
+/// are in `root`'s layout.
+pub fn requeue_moved_row(ex: &mut Executor, root: &TableDesc, since: usize, old: &[Datum], new: &[Datum]) -> Result<()> {
+    let snapshot = ex.cx.se.env.snapshot();
+    let cloned_from_root = |mut fk: Oid| {
+        while fk != 0 {
+            if root.fks_in.iter().any(|f| f.oid == fk) {
+                return true;
+            }
+            fk = snapshot.constraint(fk).map_or(0, |c| c.parent);
+        }
+        false
+    };
+    let queued = ex.cx.stmt.after.split_off(since.min(ex.cx.stmt.after.len()));
+    let kept: Vec<AfterEvent> = queued
+        .into_iter()
+        .filter(|e| !matches!(e, AfterEvent::FkAction { fk, new_key: None, .. } if cloned_from_root(*fk)))
+        .collect();
+    ex.cx.stmt.after.extend(kept);
+    queue_referenced(ex, root, old, Some(new))
 }
 
 /// Whether `ALTER TABLE .. DISABLE TRIGGER` or `session_replication_role` leaves the key's triggers
@@ -514,13 +544,26 @@ fn referenced_row_exists(
 fn check_parent_gone(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, old_key: &[Datum]) -> Result<()> {
     let ref_td = table_desc(&*ex.cx, fk.ref_table)?;
     let ref_types = col_types(&ref_td, &fk.ref_cols)?;
-    let idx = ref_td.index(fk.ref_index).ok_or_else(|| {
-        PgError::internal(format!("unique index {} of relation {} does not exist", fk.ref_index, ref_td.oid))
-    })?;
-    let pos = index_order(idx, &fk.ref_cols)?;
-    let probe = reorder(old_key, &pos)?;
-    if with_latest_read(ex, |ex| index_maint::lookup_unique(ex, idx, &probe))?.is_some() {
-        return Ok(());
+    // A partitioned referenced table (the target of a cross-partition UPDATE) stores its keys in
+    // its leaves' partitions of the index.
+    let mut sides = Vec::new();
+    if ref_td.kind == RelKind::PartitionedTable {
+        for leaf in leaf_partitions(ex.cx.se.env.snapshot(), fk.ref_table)? {
+            let mut on_leaf = fk.clone();
+            move_referenced_side(ex.cx.se.env.snapshot(), &mut on_leaf, leaf)?;
+            sides.push((table_desc(&*ex.cx, leaf)?, on_leaf));
+        }
+    } else {
+        sides.push((ref_td, fk.clone()));
+    }
+    for (side_td, side) in &sides {
+        let idx = side_td.index(side.ref_index).ok_or_else(|| {
+            PgError::internal(format!("unique index {} of relation {} does not exist", side.ref_index, side_td.oid))
+        })?;
+        let probe = reorder(old_key, &index_order(idx, &side.ref_cols)?)?;
+        if with_latest_read(ex, |ex| index_maint::lookup_unique(ex, idx, &probe))?.is_some() {
+            return Ok(());
+        }
     }
     let fk_types = col_types(fk_td, &fk.cols)?;
     let fk_key = cast_all(ex, old_key, &ref_types, &fk_types)?;
