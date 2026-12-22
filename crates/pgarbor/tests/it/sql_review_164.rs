@@ -56,6 +56,24 @@ fn jsonb_subscripts_use_container_kind_and_builtins() {
 }
 
 #[test]
+fn null_container_skips_subscript_evaluation() {
+    let (_db, mut s) = setup();
+    execute(&mut s, "CREATE SEQUENCE n");
+    assert_eq!(rows(&mut s, "SELECT (NULL::jsonb)[nextval('n')::int], (NULL::int[])[nextval('n')::int]"),
+        vec![vec![Datum::Null, Datum::Null]]);
+    assert_eq!(rows(&mut s, "SELECT is_called FROM n"), vec![vec![Datum::Bool(false)]]);
+    // A missing member or a NULL subscript still evaluates the rest of the chain.
+    rows(&mut s, "SELECT ('{}'::jsonb)['a'][nextval('n')::int], (ARRAY[1])[NULL::int][nextval('n')::int]");
+    assert_eq!(rows(&mut s, "SELECT last_value FROM n"), vec![vec![Datum::Int8(2)]]);
+    execute(&mut s, "CREATE TABLE d(j jsonb)");
+    execute(&mut s, "CREATE VIEW v AS SELECT j['a'][0] AS x FROM d");
+    execute(&mut s, "INSERT INTO d VALUES ('{\"a\":[7]}')");
+    assert_eq!(rows(&mut s, "SELECT x::text FROM v"), vec![vec![Datum::Text("7".into())]]);
+    let error = s.simple_query("INSERT INTO d(j['a']) VALUES ('1')").expect_err("jsonb element insert");
+    assert_eq!(error.sqlstate.code(), "0A000");
+}
+
+#[test]
 fn constraint_options_need_closing_parenthesis_and_type_names_are_qualified() {
     let (_db, mut s) = setup();
     execute(&mut s, "CREATE TABLE t(id int)");
