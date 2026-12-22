@@ -217,7 +217,7 @@ pub(crate) fn store_expr_as(
         }
         true
     });
-    Ok(StoredExpr { sql, bound: None, depends_on, casts })
+    Ok(StoredExpr { sql, bound: None, depends_on, casts, null_const: false })
 }
 
 /// Add the conversions `plan` makes that a later CREATE or DROP CAST could change: those without a
@@ -400,7 +400,8 @@ fn bind_ddl_expr_impl(
             columns_ref.push(r.attnum);
         }
     }
-    let stored = store_expr(b, &bound, table, column_names)?;
+    let mut stored = store_expr(b, &bound, table, column_names)?;
+    stored.null_const = matches!(bound.kind, ExprKind::Const(Datum::Null));
     Ok((bound, stored))
 }
 
@@ -592,6 +593,7 @@ mod tests {
                 strict: true,
                 is_cast_call: false,
                 sql_extract: false,
+                sql_normalize: false,
                 input_collation: 0,
             })),
             TypeId::INT4,

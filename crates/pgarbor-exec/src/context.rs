@@ -28,7 +28,7 @@ use pgarbor_common::time::{SystemTime, UNIX_EPOCH};
 
 use pgarbor_catalog::session::{ActivityRow, BranchOp, BranchTable, BranchRow, CursorRow, LockRow, PreparedStatementRow, SettingRow, SizeKind};
 use pgarbor_catalog::CatalogEnv;
-use pgarbor_common::{Oid, PgError, Result};
+use pgarbor_common::{Oid, PgError, Result, Severity};
 use pgarbor_types::context::{IoConfig, IoCtx};
 use pgarbor_types::{Datum, TypeId};
 
@@ -42,6 +42,10 @@ pub trait GucAccess {
     /// Current value in `SHOW` text form (`"ISO, MDY"`, `on`, `4MB`), `None` for an unknown name.
     /// Name matching is case-insensitive.
     fn get(&self, name: &str) -> Option<String>;
+    /// The seed of a `SET seed` not yet applied to the session PRNG.
+    fn take_seed(&self) -> Option<f64> {
+        None
+    }
     /// `set_config(name, value, is_local)`: apply a SET (validation errors as for `SET`), return the
     /// new value in SHOW form.
     fn set(&self, name: &str, value: &str, is_local: bool) -> Result<String>;
@@ -245,11 +249,35 @@ pub struct SessionEnv<'a> {
     pub statement_ts: i64,
     /// `transaction_timestamp()` / `now()`.
     pub txn_ts: i64,
-    /// Session PRNG state (xorshift64*; non-zero), shared across statements so `setseed` persists.
-    pub rng: &'a Cell<u64>,
+    /// Session PRNG state (`pgarbor_types::prng`), shared across statements so `setseed` persists.
+    pub rng: &'a Cell<u128>,
     /// Notices raised during execution, in order.
     pub notices: RefCell<Vec<PgError>>,
     pub options: ExecOptions,
+}
+
+/// Whether a message of `severity` is sent to a client whose `client_min_messages` is `min`. INFO always
+/// is.
+pub fn reaches_client(severity: Severity, min: &str) -> bool {
+    let level = match severity {
+        Severity::Info => return true,
+        Severity::Debug => 5,
+        Severity::Log => 6,
+        Severity::Notice => 7,
+        _ => 8,
+    };
+    let min = match min {
+        "debug5" => 1,
+        "debug4" => 2,
+        "debug3" => 3,
+        "debug2" => 4,
+        "debug1" => 5,
+        "log" => 6,
+        "notice" => 7,
+        "warning" => 8,
+        _ => 9,
+    };
+    level >= min
 }
 
 impl<'a> SessionEnv<'a> {
@@ -259,7 +287,7 @@ impl<'a> SessionEnv<'a> {
         io: IoConfig,
         guc: &'a dyn GucAccess,
         services: &'a dyn EngineServices,
-        rng: &'a Cell<u64>,
+        rng: &'a Cell<u128>,
         statement_ts: i64,
         txn_ts: i64,
     ) -> SessionEnv<'a> {
@@ -302,18 +330,17 @@ impl<'a> SessionEnv<'a> {
         std::mem::take(&mut *self.notices.borrow_mut())
     }
 
-    /// Next uniform f64 in [0,1) from the session PRNG (xorshift64*).
+    /// `setseed` / `SET seed`: restart the PRNG from `seed` (in [-1, 1]).
+    pub fn reseed(&self, seed: f64) {
+        self.rng.set(pgarbor_types::prng::seeded_from_f64(seed));
+    }
+
+    /// Next uniform f64 in [0,1) from the session PRNG.
     pub fn next_random(&self) -> f64 {
-        let mut x = self.rng.get();
-        if x == 0 {
-            x = 0x9E37_79B9_7F4A_7C15;
+        if let Some(seed) = self.guc.take_seed() {
+            self.reseed(seed);
         }
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.rng.set(x);
-        let r = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
-        (r >> 11) as f64 / (1u64 << 53) as f64
+        pgarbor_types::prng::next_f64(self.rng)
     }
 
     /// Wall clock as timestamptz µs since 2000-01-01 UTC (`clock_timestamp()`).

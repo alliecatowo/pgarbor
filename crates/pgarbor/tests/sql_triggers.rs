@@ -112,3 +112,36 @@ fn suppress_redundant_updates_keeps_columns_after_a_dropped_one_in_place() {
     );
     assert_eq!(rows(&mut s, "SELECT a, b FROM d"), vec![vec![Datum::Int4(3), Datum::Int4(2)]]);
 }
+
+#[test]
+fn suppress_redundant_updates_keeps_columns_aligned_after_a_drop() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(
+        &mut s,
+        "CREATE TABLE d(gone int, a int, b int);
+         ALTER TABLE d DROP COLUMN gone;
+         CREATE TRIGGER quiet BEFORE UPDATE ON d FOR EACH ROW
+           EXECUTE FUNCTION suppress_redundant_updates_trigger();
+         INSERT INTO d VALUES (1, 2);
+         UPDATE d SET b = 3",
+    );
+    assert_eq!(rows(&mut s, "SELECT a, b FROM d"), vec![vec![Datum::Int4(1), Datum::Int4(3)]]);
+}
+
+#[test]
+fn tsvector_update_trigger_rebuilds_after_a_dropped_column() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(
+        &mut s,
+        "CREATE TABLE m(gone int, body text, tsv tsvector);
+         ALTER TABLE m DROP COLUMN gone;
+         CREATE TRIGGER idx BEFORE INSERT OR UPDATE ON m FOR EACH ROW
+           EXECUTE FUNCTION tsvector_update_trigger(tsv, 'pg_catalog.simple', body);
+         INSERT INTO m(body) VALUES ('a');
+         UPDATE m SET body = 'b c'",
+    );
+    let found = rows(&mut s, "SELECT body, tsv::text FROM m");
+    assert_eq!(found, vec![vec![Datum::Text("b c".into()), Datum::Text("'b':1 'c':2".into())]]);
+}

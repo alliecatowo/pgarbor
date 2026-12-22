@@ -82,6 +82,58 @@ fn shared_keys_live_in_the_shared_tree() {
 }
 
 #[test]
+fn a_transaction_moves_only_the_roots_it_changed() {
+    let engine = engine();
+    let other = session(&engine, OTHER);
+    let roots = || {
+        let record = engine.branches().get(&BranchRef::name("main")).unwrap();
+        (record.data_root, record.database_root(OTHER).unwrap())
+    };
+    let start = roots();
+
+    let mut txn = begin(&engine, &other);
+    txn.kv("CREATE ROLE").put(ROLE, b"r").unwrap();
+    txn.kv("CREATE TABLE").put(TABLE, b"t").unwrap();
+    txn.rollback().unwrap();
+    assert_eq!(roots(), start);
+
+    let mut txn = begin(&engine, &other);
+    txn.kv("CREATE TABLE").put(TABLE, b"t").unwrap();
+    txn.commit().unwrap();
+    let local = roots();
+    assert_eq!(local.0, start.0);
+    assert_ne!(local.1, start.1);
+
+    let mut txn = begin(&engine, &other);
+    txn.kv("CREATE ROLE").put(ROLE, b"r").unwrap();
+    txn.commit().unwrap();
+    let shared = roots();
+    assert_ne!(shared.0, local.0);
+    assert_eq!(shared.1, local.1);
+}
+
+#[test]
+fn latest_and_frozen_reads_see_the_shared_tree() {
+    let engine = engine();
+    let (main, other) = (session(&engine, POSTGRES_DATABASE_OID), session(&engine, OTHER));
+    let bounds = (Bound::Included(&[0, 0, 0, 1][..]), Bound::Excluded(&[0, 0, 0, 2][..]));
+    let mut reader = begin(&engine, &other);
+    let frozen = reader.kv("SELECT").freeze().unwrap();
+
+    let mut writer = begin(&engine, &main);
+    writer.kv("CREATE ROLE").put(ROLE, b"r").unwrap();
+    writer.commit().unwrap();
+    assert_eq!(reader.scan_latest(bounds.0, bounds.1, 10).unwrap(), [(ROLE.to_vec(), b"r".to_vec())]);
+    assert!(!reader.snapshot_matches_head(Some(&[TABLE, ROLE])).unwrap());
+    assert!(reader.snapshot_matches_head(Some(&[TABLE])).unwrap());
+
+    reader.begin_statement().unwrap();
+    assert!(reader.kv("SELECT").scan_frozen(&frozen, bounds.0, bounds.1).unwrap().is_empty());
+    let frozen = reader.kv("SELECT").freeze().unwrap();
+    assert_eq!(reader.kv("SELECT").scan_frozen(&frozen, bounds.0, bounds.1).unwrap(), [(ROLE.to_vec(), b"r".to_vec())]);
+}
+
+#[test]
 fn shared_keys_lock_across_databases() {
     let engine = engine();
     let (main, other) = (session(&engine, POSTGRES_DATABASE_OID), session(&engine, OTHER));

@@ -109,8 +109,20 @@ impl Session {
     /// ParameterStatus changes. Errors are NOT cleaned up here: the caller applies
     /// `abort_after_error`.
     pub(crate) fn run_statement(&mut self, raw: &RawStatement, params: &ParamValues) -> Result<StatementOutput> {
+        self.run_statement_started(raw, params, now_unix_ms())
+    }
+
+    /// `run_statement` for a statement whose start time is `started` (unix ms). A simple Query
+    /// string shares one start time across its statements: PostgreSQL sets the statement start
+    /// once per message, so `statement_timestamp()` agrees with the transaction start that the
+    /// same message began.
+    pub(crate) fn run_statement_started(
+        &mut self,
+        raw: &RawStatement,
+        params: &ParamValues,
+        started: u64,
+    ) -> Result<StatementOutput> {
         let shared = Arc::clone(self.handle.shared());
-        let started = now_unix_ms();
         let text = raw.source.text().to_string();
         shared.update_activity(|a| {
             a.state = BackendState::Active;
@@ -139,28 +151,8 @@ impl Session {
 
     /// Drop the notices below `client_min_messages` (INFO is always sent).
     pub(crate) fn filter_client_notices(&self, notices: &mut Vec<PgError>) {
-        let rank = |name: &str| match name {
-            "debug5" => 1,
-            "debug4" => 2,
-            "debug3" => 3,
-            "debug2" => 4,
-            "debug1" => 5,
-            "log" => 6,
-            "notice" => 7,
-            "warning" => 8,
-            _ => 9,
-        };
-        let min = rank(self.guc.show("client_min_messages").unwrap_or_default().as_str());
-        notices.retain(|n| {
-            let r = match n.severity {
-                pgarbor_common::Severity::Info => return true,
-                pgarbor_common::Severity::Debug => 5,
-                pgarbor_common::Severity::Log => 6,
-                pgarbor_common::Severity::Notice => 7,
-                _ => 8,
-            };
-            r >= min
-        });
+        let min = self.guc.show("client_min_messages").unwrap_or_default();
+        notices.retain(|n| pgarbor_exec::context::reaches_client(n.severity, &min));
     }
 
     /// Bind `raw` against the current env with `declared` parameter types (module docs step 4).
@@ -204,9 +196,12 @@ impl Session {
         let mut notices: Vec<PgError> = Vec::new();
         let mut attempt: u32 = 0;
         self.mid_statement_commit = false;
+        let queued = self.pending_notices.len();
         let result = loop {
             attempt += 1;
+            // Only the last attempt's notices are reported.
             notices.clear();
+            self.pending_notices.truncate(queued);
             match self.run_attempt(raw, params, &mut notices) {
                 Ok(result) => break result,
                 Err(e)
@@ -336,6 +331,20 @@ impl Session {
             },
             _ => None,
         };
+        // CREATE TABLE AS EXECUTE: the prepared statement supplies the query and the columns.
+        if let BoundStatement::CreateTableAs(ctas) = &mut statement {
+            if let Some(execute) = ctas.execute.take() {
+                let (exe, aliases) = *execute;
+                let (inner, vals, ptypes, _) = self.explain_execute_parts(&exe, raw)?;
+                let BoundStatement::Query(query) = inner else {
+                    return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, "prepared statement is not a SELECT"));
+                };
+                ctas.table.columns = pgarbor_sql::binder::ddl_table::ctas_columns(&query, &aliases)?;
+                ctas.query = query;
+                values = vals;
+                types = ptypes;
+            }
+        }
         let mut generic_explain = false;
         if let Some((explain_stmt, vals, ptypes, generic)) = substituted {
             statement = explain_stmt;
@@ -353,13 +362,23 @@ impl Session {
             .clone()
             .ok_or_else(|| PgError::internal("statement executed without a catalog environment"))?;
         let command = command_name(&statement);
+        // COPY sends data while it runs, so it also gets the notices that come before that data.
+        let mut earlier: Vec<PgError> = Vec::new();
+        if matches!(statement, BoundStatement::Copy(_)) {
+            earlier.append(notices);
+            earlier.append(&mut self.pending_notices);
+        }
         let mut channel = self.copy_channel.take();
-        let executed = self.with_exec(command, &env, values, types.clone(), |cx| match channel.as_deref_mut() {
-            Some(chan) => execute_with_channel(&statement, plan.as_ref(), cx, chan),
-            None => execute_with_channel(&statement, plan.as_ref(), cx, &mut NoCopyChannel),
+        let executed = self.with_exec(command, &env, values, types.clone(), |cx| {
+            cx.se.notices.borrow_mut().append(&mut earlier);
+            match channel.as_deref_mut() {
+                Some(chan) => execute_with_channel(&statement, plan.as_ref(), cx, chan),
+                None => execute_with_channel(&statement, plan.as_ref(), cx, &mut NoCopyChannel),
+            }
         });
         // Put the COPY channel back on success and on error alike.
         self.copy_channel = channel;
+        notices.append(&mut earlier);
         let (exec_result, side) = executed?;
         notices.extend(side.notices);
 
@@ -624,11 +643,8 @@ mod tests {
             &[],
         )?;
         assert_eq!(empty.rows(), &[vec![Datum::Int8(-1), Datum::Null]]);
-        assert_eq!(
-            session.query("SELECT resetting_total(x) OVER () FROM (VALUES (7::bigint)) AS v(x)", &[])
-                .unwrap_err().sqlstate,
-            SqlState::FEATURE_NOT_SUPPORTED,
-        );
+        let window = session.query("SELECT resetting_total(x) OVER () FROM (VALUES (7::bigint)) AS v(x)", &[])?;
+        assert_eq!(window.rows(), &[vec![Datum::Int8(7)]]);
         Ok(())
     }
 

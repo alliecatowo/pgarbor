@@ -526,7 +526,15 @@ fn check_replace(env: &CatalogEnv, old: &Function, new: &Function) -> Result<()>
 pub(super) fn find_language(env: &CatalogEnv, name: &str) -> Result<Language> {
     env.snapshot()
         .language_by_name(name)
-        .ok_or_else(|| PgError::new(SqlState::UNDEFINED_OBJECT, format!("language \"{name}\" does not exist")))
+        .ok_or_else(|| {
+            let e = PgError::new(SqlState::UNDEFINED_OBJECT, format!("language \"{name}\" does not exist"));
+            // PG hints when an extension of that name can be installed (`extension_file_exists`).
+            if name == "plpgsql" {
+                e.with_hint("Use CREATE EXTENSION to load the language into the database.")
+            } else {
+                e
+            }
+        })
 }
 
 /// Planner trust in a LEAKPROOF function is a superuser's decision.
@@ -865,7 +873,7 @@ fn standard_body(b: &mut Binder<'_>, f: &mut Function, body: &RoutineBody) -> Re
             }
         }
     }
-    f.sql_body = Some(StoredExpr { sql, bound: None, depends_on, casts });
+    f.sql_body = Some(StoredExpr { sql, bound: None, depends_on, casts, null_const: false });
     Ok(stmts.into_iter().map(|(s, _)| s).collect())
 }
 

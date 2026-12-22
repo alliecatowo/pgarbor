@@ -27,3 +27,8 @@ its own.
 `crates/pgarbor-cli/tests/help_descriptions.rs` walks the whole clap command
 tree and fails if a subcommand has no description, an empty description, or
 shares a description with a sibling.
+
+Descriptions are unique across the whole command tree, not only among siblings, and are one paragraph
+each. `branch resolve` replaces the shared `--db` text with its own through `mut_arg`, because clap
+ignores a doc comment on a flattened field. The shell's `\?` lists every supported backslash command.
+The argv grammar is unchanged.

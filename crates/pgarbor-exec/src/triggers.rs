@@ -102,11 +102,11 @@ fn run_trigger(
     new: Option<&[Datum]>,
     updated: &[i16],
 ) -> Result<Option<Vec<Datum>>> {
-    if let Some(variant) = crate::triggers_tsvector::Variant::of(trigger.function) {
-        return crate::triggers_tsvector::update(cx, variant, trigger, td, event, new, updated);
-    }
     if trigger.function == SUPPRESS_REDUNDANT_UPDATES_TRIGGER {
         return suppress_redundant_updates(trigger, td, event, old, new);
+    }
+    if let Some(config) = crate::tsvector_trigger::ConfigSource::of(trigger.function) {
+        return crate::tsvector_trigger::run(cx, config, trigger, td, event, new, updated);
     }
     crate::plpgsql::call_trigger(cx, trigger, td, event, old, new)
 }

@@ -31,7 +31,7 @@
 mod analyze;
 pub mod after;
 mod triggers;
-mod triggers_tsvector;
+mod tsvector_trigger;
 pub mod build;
 pub mod constraints;
 pub mod context;

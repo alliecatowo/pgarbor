@@ -158,17 +158,14 @@ fn check_option_of(entries: &[(String, String)]) -> Option<String> {
     entries.iter().find(|(n, _)| n.as_str() == "check_option").map(|(_, v)| v.clone())
 }
 
-/// Options and check option of a new VIEW (matviews accept no options in this catalog).
+/// Options and check option of a new VIEW or materialized view.
 fn view_options(spec: &ViewSpec) -> Result<(Vec<String>, Option<String>)> {
     if spec.materialized {
-        if let Some(first) = spec.options.first() {
-            let (name, _) = split_option(first);
-            return Err(errors::unrecognized_parameter(name));
-        }
+        // A materialized view takes heap storage parameters, which the binder has validated.
         if spec.check_option.is_some() {
             return Err(errors::unrecognized_parameter("check_option"));
         }
-        return Ok((Vec::new(), None));
+        return Ok((spec.options.clone(), None));
     }
     let mut entries = parse_view_options(&spec.options)?;
     if let Some(co) = &spec.check_option {

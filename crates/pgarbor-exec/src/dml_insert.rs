@@ -274,7 +274,7 @@ mod tests {
     fn with_executor<T>(f: impl FnOnce(&mut Executor<'_, '_, '_>) -> T) -> T {
         let (_kv, env) = pgarbor_catalog::testing::bootstrapped().unwrap();
         let mut txn = MemTxn::new();
-        let cell = Cell::new(1u64);
+        let cell = Cell::new(1u128);
         let guc = NoGuc;
         let services = NoServices;
         let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &cell, 0, 0);

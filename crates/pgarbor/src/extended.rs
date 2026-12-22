@@ -249,7 +249,8 @@ impl Session {
             if !s.portals.contains(portal) {
                 return Err(no_portal(portal));
             }
-            let output = s.run_portal(portal, max_rows)?;
+            let mut output = s.run_portal(portal, max_rows)?;
+            s.filter_client_notices(&mut output.notices);
             // PG pipelining: after the first Execute the implicit transaction lasts until Sync.
             if s.block == BlockState::Started {
                 s.begin_implicit_block();

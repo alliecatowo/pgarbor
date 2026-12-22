@@ -382,6 +382,9 @@ pub struct BoundCreateTableAs {
     pub query: Box<BoundQuery>,
     /// `WITH NO DATA` = false.
     pub with_data: bool,
+    /// `AS EXECUTE`: the session replaces `query` and the table's columns with those of the prepared
+    /// statement before planning.
+    pub execute: Option<Box<(BoundExecute, Vec<String>)>>,
 }
 
 /// CREATE [MATERIALIZED] VIEW.
@@ -432,6 +435,8 @@ pub enum AlterTableCmd {
         new_ndims: i32,
         using: Option<BoundExpr>,
         new_default: Option<Option<StoredExpr>>,
+        /// The own default of each inheritor that has one, converted to the new type.
+        inheritor_defaults: Vec<(Oid, StoredExpr)>,
         needs_rewrite: bool,
     },
     /// `set_column_default(table, column, expr)` (`None` = DROP DEFAULT).
@@ -878,6 +883,14 @@ pub enum ExplainFormat {
     Yaml,
 }
 
+/// `SERIALIZE` output format: which wire representation EXPLAIN ANALYZE measures.
+// CONTRACT
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExplainSerialize {
+    Text,
+    Binary,
+}
+
 /// EXPLAIN options (PG defaults: COSTS on, others off).
 // CONTRACT
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -890,6 +903,8 @@ pub struct ExplainOptions {
     pub summary: bool,
     pub settings: bool,
     pub wal: bool,
+    /// `None` is `SERIALIZE NONE`.
+    pub serialize: Option<ExplainSerialize>,
     pub format: ExplainFormat,
 }
 
@@ -904,6 +919,7 @@ impl Default for ExplainOptions {
             summary: false,
             settings: false,
             wal: false,
+            serialize: None,
             format: ExplainFormat::Text,
         }
     }
