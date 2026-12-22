@@ -90,6 +90,8 @@ pub fn update_member(
             }
         }
     }
+    // The member's own generation expressions apply, not those of the statement's target.
+    crate::triggers::recompute_stored(ex.cx, &mtd, &mut new_member)?;
     let event = pgarbor_catalog::model::object::TriggerEvent::Update;
     let has_trigger = crate::triggers::has_row_before(ex.cx, member, event);
     let updated = dml_update::updated_columns(&modified, &mtd.stored_generated, has_trigger);
