@@ -19,12 +19,14 @@
 //!
 //! ## Resolution (`resolve_search_path`)
 //! Walk the items in order and build `explicit`:
+//! - a schema on which the current user has no USAGE is skipped like a nonexistent one, so an
+//!   unqualified name never finds an object in it (PG `preprocessNamespacePath`);
 //! - `CurrentUser` → the schema named exactly like the current role, if it exists;
 //! - `Name("pg_temp")` → the session temp schema if one exists (`temp_namespace`), else skipped
 //!   (PG would create it lazily on first temp object; later work);
 //! - `Name(n)` → the schema `n` if it exists; nonexistent schemas are silently skipped;
 //! - duplicates are skipped (first occurrence wins).
-//! (Privilege checks — USAGE on the schema — are later work; v1 treats every schema as usable.)
+//! The implicit `pg_catalog` and temp schema below are searched without a privilege check.
 //! `creation_namespace` = the first element of `explicit` (PG `firstNS = linitial(oidlist)`). It CAN
 //! be pg_catalog when listed first; creating there then fails with 42501
 //! `permission denied to create "pg_catalog.x"`. If `pg_temp` is first, the temp schema is the creation
@@ -35,8 +37,10 @@
 //! schema implicitly, PG `activeTempCreationPending` rules).
 //! `current_schemas(false)` = `explicit` names; `current_schemas(true)` = `effective` names
 //! (PG 18: `SELECT current_schemas(true)` with default path → `{pg_catalog,public}`).
+use crate::acl::SchemaRights;
 use crate::builtin::PG_CATALOG_NAMESPACE;
 use crate::errors;
+use crate::model::acl_mode;
 use crate::snapshot::CatalogSnapshot;
 use pgarbor_common::{Oid, Result};
 
@@ -244,21 +248,29 @@ impl ResolvedSearchPath {
     }
 }
 
-/// Resolve `path` for `current_user_name` (see module docs).
+/// Resolve `path` for `current_user` connected to `database` (see module docs).
 // CONTRACT
 pub fn resolve_search_path(
     snapshot: &CatalogSnapshot,
     path: &SearchPath,
-    current_user_name: &str,
+    current_user: Oid,
+    database: Oid,
     temp_namespace: Option<Oid>,
-) -> Result<ResolvedSearchPath> {
-    // explicit: items in order; missing schemas skipped; duplicates dropped (first wins).
+) -> ResolvedSearchPath {
+    let rights = SchemaRights::new(snapshot, database, current_user);
+    let usable = |name: &str| {
+        snapshot
+            .namespace_by_name(name)
+            .filter(|ns| Some(ns.oid) == temp_namespace || rights.allow(ns, acl_mode::USAGE))
+            .map(|ns| ns.oid)
+    };
+    // explicit: items in order; missing and forbidden schemas skipped; duplicates dropped (first wins).
     let mut explicit: Vec<Oid> = Vec::with_capacity(path.items.len());
     for item in &path.items {
         let found: Option<Oid> = match item {
-            SearchPathItem::CurrentUser => snapshot.namespace_by_name(current_user_name).map(|ns| ns.oid),
+            SearchPathItem::CurrentUser => snapshot.role_name(current_user).and_then(usable),
             SearchPathItem::Name(name) if name == TEMP_ITEM => temp_namespace,
-            SearchPathItem::Name(name) => snapshot.namespace_by_name(name).map(|ns| ns.oid),
+            SearchPathItem::Name(name) => usable(name),
         };
         if let Some(oid) = found {
             if !explicit.contains(&oid) {
@@ -287,13 +299,16 @@ pub fn resolve_search_path(
     // PG `firstNS = linitial(oidlist)`: the first explicit schema, which may be pg_catalog.
     let creation_namespace = explicit.first().copied();
 
-    Ok(ResolvedSearchPath { explicit, effective, effective_for_relations, creation_namespace, temp_namespace })
+    ResolvedSearchPath { explicit, effective, effective_for_relations, creation_namespace, temp_namespace }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing;
+    use crate::builtin::{BOOTSTRAP_SUPERUSER, POSTGRES_DATABASE};
+    use crate::ddl::spec::CreateRoleSpec;
+    use crate::model::{DropBehavior, ObjClass, ObjectAddress};
+    use crate::{testing, CatalogEnv};
 
     fn items(value: &str) -> Vec<SearchPathItem> {
         SearchPath::parse(value).expect("valid search_path").items
@@ -301,6 +316,11 @@ mod tests {
 
     fn name(s: &str) -> SearchPathItem {
         SearchPathItem::Name(s.to_string())
+    }
+
+    /// `path` as the bootstrap superuser.
+    fn resolve(env: &CatalogEnv, path: &SearchPath, temp: Option<Oid>) -> ResolvedSearchPath {
+        resolve_search_path(env.snapshot(), path, BOOTSTRAP_SUPERUSER, POSTGRES_DATABASE, temp)
     }
 
     #[test]
@@ -362,7 +382,7 @@ mod tests {
     #[test]
     fn resolve_default_path_on_bootstrapped_snapshot() {
         let (_kv, env) = testing::bootstrapped().expect("bootstrap");
-        let r = resolve_search_path(env.snapshot(), &SearchPath::default(), "postgres", None).expect("resolve");
+        let r = resolve(&env, &SearchPath::default(), None);
         // `$user` names no schema for role postgres, so only public remains.
         assert_eq!(r.explicit, vec![2200]);
         assert_eq!(r.effective, vec![PG_CATALOG_NAMESPACE, 2200]);
@@ -373,17 +393,50 @@ mod tests {
 
     #[test]
     fn current_user_maps_to_same_named_schema() {
-        let (_kv, env) = testing::bootstrapped().expect("bootstrap");
-        let r = resolve_search_path(env.snapshot(), &SearchPath::parse("$user").expect("p"), "public", None)
-            .expect("resolve");
-        assert_eq!(r.explicit, vec![2200]);
+        let (mut kv, env) = testing::bootstrapped().expect("bootstrap");
+        let own = SearchPath::parse("$user").expect("p");
+        assert!(resolve(&env, &own, None).explicit.is_empty());
+        let (_, env) = testing::run(&mut kv, &env, |t| t.create_schema("postgres", 10, false).map(|_| ())).expect("create schema");
+        let ns = env.namespace_oid("postgres").expect("schema");
+        assert_eq!(resolve(&env, &own, None).explicit, vec![ns]);
+    }
+
+    #[test]
+    fn schemas_without_usage_are_skipped() {
+        let (mut kv, env) = testing::bootstrapped().expect("bootstrap");
+        let mut ids = (0, 0, 0);
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            let user = t.create_role(&CreateRoleSpec::new("u"))?;
+            let hidden = t.create_schema("hidden", BOOTSTRAP_SUPERUSER, false)?;
+            let own = t.create_schema("u", user, false)?;
+            ids = (user, hidden.unwrap_or(0), own.unwrap_or(0));
+            Ok(())
+        })
+        .expect("setup");
+        let (user, hidden, own) = ids;
+        let path = SearchPath::parse("hidden, $user, public").expect("p");
+        assert_eq!(resolve(&env, &path, None).explicit, vec![hidden, 2200]);
+        let r = resolve_search_path(env.snapshot(), &path, user, POSTGRES_DATABASE, None);
+        assert_eq!(r.explicit, vec![own, 2200]);
+        assert_eq!(r.effective, vec![PG_CATALOG_NAMESPACE, own, 2200]);
+        assert_eq!(r.creation_namespace, Some(own));
+        // The session may always use its own temporary schema.
+        let r = resolve_search_path(env.snapshot(), &path, user, POSTGRES_DATABASE, Some(hidden));
+        assert_eq!(r.explicit, vec![hidden, own, 2200]);
+        // An environment follows its user and its catalog.
+        let env = env.with_current_user(user, &path).expect("env");
+        assert_eq!(env.path().explicit, vec![own, 2200]);
+        let (_, env) = testing::run(&mut kv, &env.with_current_user(BOOTSTRAP_SUPERUSER, &path).expect("env"), |t| {
+            t.drop_objects(&[ObjectAddress::new(ObjClass::Namespace, hidden)], DropBehavior::Restrict)
+        })
+        .expect("drop");
+        assert_eq!(env.path().explicit, vec![2200]);
     }
 
     #[test]
     fn empty_path_has_no_creation_namespace() {
         let (_kv, env) = testing::bootstrapped().expect("bootstrap");
-        let r = resolve_search_path(env.snapshot(), &SearchPath::parse("").expect("p"), "postgres", None)
-            .expect("resolve");
+        let r = resolve(&env, &SearchPath::parse("").expect("p"), None);
         assert!(r.explicit.is_empty());
         assert_eq!(r.effective, vec![PG_CATALOG_NAMESPACE]);
         assert_eq!(r.creation_namespace, None);
@@ -393,7 +446,7 @@ mod tests {
     fn missing_and_duplicate_schemas_are_dropped() {
         let (_kv, env) = testing::bootstrapped().expect("bootstrap");
         let p = SearchPath::parse("nope, public, public, pg_catalog, missing").expect("p");
-        let r = resolve_search_path(env.snapshot(), &p, "postgres", None).expect("resolve");
+        let r = resolve(&env, &p, None);
         assert_eq!(r.explicit, vec![2200, PG_CATALOG_NAMESPACE]);
         // pg_catalog is listed, so it is not prepended again.
         assert_eq!(r.effective, vec![2200, PG_CATALOG_NAMESPACE]);
@@ -404,7 +457,7 @@ mod tests {
     fn pg_catalog_first_is_creation_namespace() {
         let (_kv, env) = testing::bootstrapped().expect("bootstrap");
         let p = SearchPath::parse("pg_catalog, public").expect("p");
-        let r = resolve_search_path(env.snapshot(), &p, "postgres", None).expect("resolve");
+        let r = resolve(&env, &p, None);
         assert_eq!(r.creation_namespace, Some(PG_CATALOG_NAMESPACE));
         assert_eq!(r.effective, vec![PG_CATALOG_NAMESPACE, 2200]);
     }
@@ -416,7 +469,7 @@ mod tests {
 
         // Listed first: temp is the creation namespace and is not added again for relations.
         let p = SearchPath::parse("pg_temp, public").expect("p");
-        let r = resolve_search_path(env.snapshot(), &p, "postgres", Some(temp)).expect("resolve");
+        let r = resolve(&env, &p, Some(temp));
         assert_eq!(r.explicit, vec![temp, 2200]);
         assert_eq!(r.creation_namespace, Some(temp));
         assert_eq!(r.effective, vec![PG_CATALOG_NAMESPACE, temp, 2200]);
@@ -425,7 +478,7 @@ mod tests {
 
         // Not listed: temp is searched first for relations only.
         let p = SearchPath::parse("public").expect("p");
-        let r = resolve_search_path(env.snapshot(), &p, "postgres", Some(temp)).expect("resolve");
+        let r = resolve(&env, &p, Some(temp));
         assert_eq!(r.explicit, vec![2200]);
         assert_eq!(r.effective, vec![PG_CATALOG_NAMESPACE, 2200]);
         assert_eq!(r.effective_for_relations, vec![temp, PG_CATALOG_NAMESPACE, 2200]);
@@ -436,7 +489,7 @@ mod tests {
     fn pg_temp_skipped_when_no_temp_schema() {
         let (_kv, env) = testing::bootstrapped().expect("bootstrap");
         let p = SearchPath::parse("pg_temp, public").expect("p");
-        let r = resolve_search_path(env.snapshot(), &p, "postgres", None).expect("resolve");
+        let r = resolve(&env, &p, None);
         assert_eq!(r.explicit, vec![2200]);
         assert_eq!(r.creation_namespace, Some(2200));
         assert_eq!(r.temp_namespace, None);

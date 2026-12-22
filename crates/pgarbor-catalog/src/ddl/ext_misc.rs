@@ -379,7 +379,10 @@ impl<'a> CatalogTxn<'a> {
             }
             let found = match class {
                 ObjClass::Conversion => env.lookup_conversion(n.schema.as_deref(), &n.name)?,
-                _ => env.collation_oid(n.schema.as_deref(), &n.name).ok(),
+                _ => match env.collation_oid(n.schema.as_deref(), &n.name) {
+                    Err(e) if e.sqlstate == SqlState::UNDEFINED_OBJECT => None,
+                    found => Some(found?),
+                },
             };
             match found {
                 Some(o) => {

@@ -968,19 +968,25 @@ fn rewrite_view(sql: &str, change: &NameChange, env: &CatalogEnv, deps: &[Object
     let scan = scan_from(&sig);
     let regclass = |s: &str| regclass_value(s, change, env);
     apply_common_rules(&sig, change, &regclass, &mut repl)?;
-    apply_view_rules(&sig, &scan, change, env, &mut repl)?;
+    apply_view_rules(&sig, &scan, change, &names_env(sql, env, deps), &mut repl)?;
     let new_sql = lx.render(&repl)?;
     bind_view(&new_sql, &old_names, env, deps)
 }
 
+/// The environment that resolves the names in a stored view query: the text means what its
+/// dependencies say, whatever the renaming session's search_path. A definition stored without any
+/// recorded dependencies has only that path to go by.
+fn names_env(sql: &str, env: &CatalogEnv, deps: &[ObjectAddress]) -> CatalogEnv {
+    if deps.is_empty() {
+        env.clone()
+    } else {
+        env.for_stored_text(sql, deps)
+    }
+}
+
 /// Parse, bind and deparse a rewritten view query.
 fn bind_view(sql: &str, old_names: &[Option<String>], env: &CatalogEnv, deps: &[ObjectAddress]) -> Result<String> {
-    // The text means what its dependencies say, whatever the renaming session's search_path. A
-    // definition stored without any recorded dependencies has only that path to go by.
-    if deps.is_empty() {
-        return bind_view_with(sql, old_names, env, env);
-    }
-    bind_view_with(sql, old_names, env, &env.for_stored_text(sql, deps))
+    bind_view_with(sql, old_names, env, &names_env(sql, env, deps))
 }
 
 fn bind_view_with(sql: &str, old_names: &[Option<String>], env: &CatalogEnv, names: &CatalogEnv) -> Result<String> {

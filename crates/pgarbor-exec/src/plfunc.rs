@@ -473,6 +473,9 @@ pub fn call_sql_function(
         let analysis = |e: PgError| if inline { inlining_context(e, f) } else { sql_fn_context(e, f, i + 1, Some(&raw.text)) };
         let step = (|| -> Result<spi::SpiResult> {
             let bound = {
+                // A SQL-standard body keeps the objects it was created with, whatever the caller's
+                // search_path reaches; a string body is read again by its names.
+                let _names = f.sql_body.as_ref().map(|body| cx.se.env.enter_stored(&body.sql, &body.depends_on));
                 let _casts = f.sql_body.as_ref().map(|body| cx.se.env.enter_stored_casts(&body.casts));
                 let transform = spi::transform_null_equals(cx);
                 spi::analyze(cx, raw, arg_types, Some(Rc::clone(&hook)), transform).map_err(analysis)?

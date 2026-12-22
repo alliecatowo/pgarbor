@@ -424,8 +424,7 @@ impl<'a> CatalogTxn<'a> {
             can_merge,
             can_hash,
         )?;
-        let ns_name = env.snapshot().namespace(ns).map(|n| n.name.clone()).unwrap_or_default();
-        let existing = env.lookup_operator_opt(Some(&ns_name), &name.name, left, right);
+        let existing = env.operator_in_namespace(ns, &name.name, left, right);
         let existing_info = existing.and_then(|o| env.operator_info(o));
         if let Some(info) = &existing_info {
             if info.proc != 0 {

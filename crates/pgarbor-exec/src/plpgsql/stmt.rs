@@ -1270,7 +1270,10 @@ pub fn resolve_type_name(cx: &mut ExecContext, text: &str) -> Result<TypeId> {
 
 /// Resolve a relation name (for `%ROWTYPE` / `table.col%TYPE`) to its row type OID.
 fn resolve_relation(cx: &mut ExecContext, text: &str) -> Result<pgarbor_common::Oid> {
-    let ty = resolve_type_name(cx, text).map_err(|_| {
+    let ty = resolve_type_name(cx, text).map_err(|e| {
+        if e.sqlstate == SqlState::INSUFFICIENT_PRIVILEGE {
+            return e;
+        }
         PgError::new(SqlState::UNDEFINED_TABLE, format!("relation \"{text}\" does not exist"))
     })?;
     Ok(ty.oid)

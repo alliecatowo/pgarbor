@@ -633,8 +633,7 @@ impl CatalogEnv {
     fn searched_namespaces(&self, schema: Option<&str>) -> Result<Vec<(Oid, u32)>> {
         Ok(match schema {
             Some(s) => {
-                let ns = self.explicit_namespace(s).ok_or_else(|| crate::errors::schema_does_not_exist(s))?;
-                vec![(ns, 0)]
+                vec![(self.namespace_for_use(s)?, 0)]
             }
             None => self.path().routine_path().enumerate().map(|(i, ns)| (ns, i as u32)).collect(),
         })
@@ -736,16 +735,16 @@ impl CatalogEnv {
             }
         }
         for (ns, _) in self.searched_namespaces(schema)? {
-            if let Some(o) = self.operators_in_ns(ns, name).into_iter().find(|o| o.left == left && o.right == right) {
-                return Ok(Some(o.oid));
+            if let Some(oid) = self.operator_in_namespace(ns, name, left, right) {
+                return Ok(Some(oid));
             }
         }
         Ok(None)
     }
 
-    /// Exact lookup that does not fail on a missing schema (returns `None`).
-    pub fn lookup_operator_opt(&self, schema: Option<&str>, name: &str, left: Oid, right: Oid) -> Option<Oid> {
-        self.lookup_operator(schema, name, left, right).ok().flatten()
+    /// The operator with exactly this name and signature in the namespace with OID `ns` (PG `OperatorGet`).
+    pub fn operator_in_namespace(&self, ns: Oid, name: &str, left: Oid, right: Oid) -> Option<Oid> {
+        self.operators_in_ns(ns, name).into_iter().find(|o| o.left == left && o.right == right).map(|o| o.oid)
     }
 
     /// PG `OperatorIsVisible`.

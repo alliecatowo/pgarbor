@@ -1051,7 +1051,14 @@ fn check_plpgsql_type_anchors(b: &Binder<'_>, block: &crate::plpgsql::PlBlock, p
                         _ => (None, "", ""),
                     };
                     if !table.is_empty() {
-                        if let Ok(rel) = b.env.resolve_relation(schema, table) {
+                        let found = b.env.resolve_relation(schema, table);
+                        if let Err(e) = &found {
+                            if e.sqlstate == SqlState::INSUFFICIENT_PRIVILEGE {
+                                let line = format!("compilation of PL/pgSQL function \"{fname}\" near line {line}");
+                                return Err(e.clone().with_context_line(line));
+                            }
+                        }
+                        if let Ok(rel) = found {
                             if rel.column_by_name(column).is_none() {
                                 return Err(PgError::new(
                                     SqlState::UNDEFINED_COLUMN,
@@ -1219,7 +1226,7 @@ fn bind_call_function(b: &mut Binder<'_>, func: &sqlparser::ast::Function) -> Re
         arg_names: names.clone(),
         variadic_keyword: variadic_kw,
     };
-    let all = env.function_candidates(qn.schema.as_deref(), &qn.name)?;
+    let all = env.function_candidates(qn.schema.as_deref(), &qn.name).map_err(|e| at(e, name_pos))?;
     let all_procs: Vec<FuncCandidate> = all.iter().filter(|c| matches!(c.kind, ProcKind::Procedure)).cloned().collect();
     // Procedures with OUT parameters only match calls that pass their OUT arguments (second pass).
     let procs: Vec<FuncCandidate> = all_procs.iter().filter(|c| !has_out_params(env, c)).cloned().collect();

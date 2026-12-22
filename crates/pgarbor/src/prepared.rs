@@ -19,7 +19,8 @@
 //! Called before every execution: refresh the env (`refresh_env`); if the snapshot differs from the one
 //! the statement was bound against AND `catalog::invalidation::plan_is_stale(deps, &inv, old, new)` (deps =
 //! the cached plan's `Plan::deps`, or all-true if no plan) re-bind from `raw` (same declared types) and drop
-//! the cached plan. If the new result columns differ in count or type from the old ones:
+//! the cached plan. The same happens when the resolved search path changed (`SET search_path`, `SET ROLE`,
+//! a schema or a grant came or went), as names may now mean something else. If the new result columns differ in count or type from the old ones:
 //! 0A000 `cached plan must not change result type` (only if the client already received a
 //! RowDescription, i.e. always for protocol statements; SQL PREPARE statements re-describe silently).
 //! Plan choice: the first 5 executions use CUSTOM plans (`param_values = Some(values)`), then the GENERIC
@@ -38,7 +39,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use pgarbor_catalog::{invalidation, CatalogEnv, CatalogSnapshot, CatalogVersion};
+use pgarbor_catalog::{invalidation, CatalogEnv, CatalogSnapshot, CatalogVersion, ResolvedSearchPath};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_exec::execute::NoCopyChannel;
 use pgarbor_exec::context::{PlAnalysis, PlStatementKey};
@@ -79,6 +80,8 @@ pub struct PreparedStatement {
     pub prepare_time: i64,
     pub generic_plans: i64,
     pub custom_plans: i64,
+    /// Search path the statement was last bound with (PG `CachedPlanSource.search_path`).
+    pub(crate) bound_path: ResolvedSearchPath,
     /// Catalog snapshot the statement was last bound against: the old side of
     /// `invalidation::diff` in `ensure_current`. Maintained only by this module.
     pub(crate) bound_snapshot: Option<CatalogSnapshot>,
@@ -265,6 +268,7 @@ impl Session {
         self.pending_notices.extend(notices);
         let catalog_version = env.snapshot().version();
         let bound_snapshot = Some(env.snapshot().clone());
+        let bound_path = env.path().clone();
         let prepare_time = self.statement_timestamp()?;
         self.prepared.put(PreparedStatement {
             name: name.to_string(),
@@ -280,6 +284,7 @@ impl Session {
             prepare_time,
             generic_plans: 0,
             custom_plans: 0,
+            bound_path,
             bound_snapshot,
         });
         Ok(())
@@ -306,8 +311,9 @@ impl Session {
         let rebound: Option<Rebound> = {
             let ps = self.prepared.get(name).ok_or_else(|| missing_statement(name))?;
             let version_changed = ps.catalog_version != new_version;
+            let path_changed = ps.bound_path != *env.path();
             match ps.raw.as_ref() {
-                Some(raw) if version_changed && needs_rebind(ps, snap) => {
+                Some(raw) if path_changed || version_changed && needs_rebind(ps, snap) => {
                     let mut out = {
                         let ctx = self.bind_context(&env, ps.declared.clone())?;
                         pgarbor_sql::bind(raw, &ctx)?
@@ -338,6 +344,7 @@ impl Session {
         let ps = self.prepared.get_mut(name).ok_or_else(|| missing_statement(name))?;
         ps.catalog_version = new_version;
         ps.bound_snapshot = Some(snap.clone());
+        ps.bound_path = env.path().clone();
         if let Some(r) = rebound {
             ps.bound = Some(r.bound);
             ps.param_types = r.param_types;
@@ -447,6 +454,7 @@ impl Session {
         let columns = self.describe_columns(&env, &p.statement)?;
         let catalog_version = env.snapshot().version();
         let bound_snapshot = Some(env.snapshot().clone());
+        let bound_path = env.path().clone();
         let prepare_time = self.statement_timestamp()?;
         self.prepared.put(PreparedStatement {
             name: p.name.clone(),
@@ -462,6 +470,7 @@ impl Session {
             prepare_time,
             generic_plans: 0,
             custom_plans: 0,
+            bound_path,
             bound_snapshot,
         });
         Ok(StatementResult::Command { tag: "PREPARE".to_string() })
@@ -604,6 +613,7 @@ mod tests {
             prepare_time: 0,
             generic_plans: 0,
             custom_plans: 0,
+            bound_path: ResolvedSearchPath::default(),
             bound_snapshot: None,
         }
     }

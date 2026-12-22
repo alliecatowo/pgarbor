@@ -382,6 +382,9 @@ struct Owned {
 
 impl Owned {
     fn check(&self, graph: &RoleGraph, user: Oid, mask: PrivMask) -> Result<bool> {
+        if self.kind == AclObject::Schema && mask.plain & acl_mode::USAGE != 0 && graph.uses_every_schema(user) {
+            return Ok(true);
+        }
         let eff = acl::effective_acl(self.kind, self.owner, self.acl.as_ref())?;
         mask_any(graph, user, self.owner, &eff, mask)
     }

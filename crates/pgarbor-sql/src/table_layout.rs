@@ -30,6 +30,11 @@ pub struct LikeOptions {
 }
 
 impl LikeOptions {
+    /// PG `expandTableLikeClause`: these are copied after the new table exists.
+    pub fn copied_later(&self) -> bool {
+        self.defaults || self.generated || self.constraints || self.indexes || self.statistics
+    }
+
     fn slot(&mut self, word: &str) -> Option<&mut bool> {
         Some(match word {
             "COMMENTS" => &mut self.comments,
