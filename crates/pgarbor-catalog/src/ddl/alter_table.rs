@@ -851,7 +851,7 @@ impl<'a> CatalogTxn<'a> {
         }
 
         // Plain index keys on the column, and expression keys that derive their collation from it.
-        let mut index_updates: Vec<(Oid, Vec<usize>, Vec<usize>)> = Vec::new();
+        let mut index_updates: Vec<(Oid, Vec<usize>, Vec<usize>, bool)> = Vec::new();
         for ix in snap.indexes_of(table) {
             let positions: Vec<usize> =
                 ix.keys.iter().enumerate().filter(|(_, k)| k.column == Some(attnum)).map(|(i, _)| i).collect();
@@ -869,15 +869,21 @@ impl<'a> CatalogTxn<'a> {
             };
             let followers: Vec<usize> =
                 ix.keys.iter().enumerate().filter(|(_, k)| follows(k)).map(|(i, _)| i).collect();
-            if !positions.is_empty() || !followers.is_empty() {
-                index_updates.push((ix.oid, positions, followers));
+            // Another collation can change what an expression or predicate over the column says of a row,
+            // even where the entries stay in the same order (`a = 'x'`).
+            let reads = |e: &StoredExpr| e.depends_on.contains(&addr);
+            let reevaluate = collation != old_col.collation
+                && (ix.predicate.as_ref().is_some_and(reads)
+                    || ix.keys.iter().any(|k| k.expr.as_ref().is_some_and(reads)));
+            if !positions.is_empty() || !followers.is_empty() || reevaluate {
+                index_updates.push((ix.oid, positions, followers, reevaluate));
             }
         }
         // Each index is rebuilt for the new type, under its own access method (PG `ResolveOpClass`
         // over the definition `pg_get_indexdef` prints, which omits a default operator class).
         let tid = TypeId::new(new_type.oid, new_type.typmod);
         let mut new_opclasses: Vec<(Oid, usize, Oid)> = Vec::new();
-        for (ix_oid, positions, _) in &index_updates {
+        for (ix_oid, positions, ..) in &index_updates {
             let Some(ix) = snap.index(*ix_oid) else { continue };
             for &p in positions.iter().filter(|p| **p < ix.n_key_columns as usize) {
                 let Some(key) = ix.keys.get(p) else { continue };
@@ -929,7 +935,7 @@ impl<'a> CatalogTxn<'a> {
         };
 
         // ---- writes ----
-        for (ix_oid, positions, followers) in index_updates {
+        for (ix_oid, positions, followers, reevaluate) in index_updates {
             let classes: Vec<(usize, Oid)> =
                 new_opclasses.iter().filter(|(i, _, _)| *i == ix_oid).map(|(_, p, o)| (*p, *o)).collect();
             let old_collation = old_col.collation;
@@ -955,9 +961,9 @@ impl<'a> CatalogTxn<'a> {
                     }
                 }
             }
-            // The entries are in another order than before: write them again (a rewrite does it anyway).
+            // The entries are no longer right or in order: write them again (a rewrite does it anyway).
             let stale = |ix: &Index| ix.keys.iter().zip(&entry_collations).any(|(k, c)| k.entry_collation != *c);
-            if !needs_rewrite && rel.kind.has_storage() && self.data.indexes.get(&ix_oid).is_some_and(stale) {
+            if !needs_rewrite && rel.kind.has_storage() && self.data.indexes.get(&ix_oid).is_some_and(|ix| reevaluate || stale(ix)) {
                 self.follow_up(FollowUp::DropRelationData { relation: ix_oid });
                 self.follow_up(FollowUp::BuildIndex { index: ix_oid, table });
             }

@@ -518,3 +518,22 @@ fn a_join_operand_keeps_its_own_collation_under_that_of_the_join() {
         assert_eq!(lines(&mut s, sql), ["a"], "{method}");
     }
 }
+
+#[test]
+fn another_collation_evaluates_index_expressions_and_predicates_again() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, SETUP);
+    for index in ["((a = 'x'))", "(b) WHERE a = 'x'"] {
+        execute(
+            &mut s,
+            &format!(
+                "CREATE TABLE r(a text COLLATE \"C\", b int); CREATE UNIQUE INDEX ON r {index};
+                 INSERT INTO r VALUES ('x', 1), ('X', 1)"
+            ),
+        );
+        let altered = s.simple_query("ALTER TABLE r ALTER a TYPE text COLLATE ci");
+        assert!(altered.is_err_and(|e| e.sqlstate.code() == "23505"), "{index}");
+        execute(&mut s, "DROP TABLE r");
+    }
+}
