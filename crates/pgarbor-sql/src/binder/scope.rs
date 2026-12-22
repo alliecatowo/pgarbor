@@ -47,7 +47,7 @@ use pgarbor_types::anon_record::record_type;
 use pgarbor_types::cast::{CastContext, CastPlan, CastStep};
 use pgarbor_types::TypeId;
 
-use super::context::Binder;
+use super::context::{Binder, ExprCtx};
 use super::stored::virtual_generation_exprs;
 use crate::diag;
 use crate::ir::{AccessNeeded, BoundExpr, CastExpr, CoercionForm, ColumnRef, ExprKind, PseudoRelation, RangeEntry, RangeKind, WindowDef};
@@ -152,6 +152,10 @@ pub struct QueryScope {
     /// A sub-select in this level's FROM clause is being bound: an aggregate of this level met there
     /// is misplaced.
     pub in_from_subquery: bool,
+    /// While a sub-select inside an expression of this level is being bound: the context of that
+    /// expression and `Binder::agg_depth` there. An aggregate of this level written in the sub-select
+    /// is placed by them (PG reads the owning `ParseState`'s `p_expr_kind`).
+    pub sublink_ctx: Option<(ExprCtx, u32)>,
     /// Expansions of VIRTUAL generated columns, with the stored column they stand for (result
     /// metadata `table_oid`/`column_attnum`, see `target::origin_of`).
     pub virtual_origins: Vec<(BoundExpr, crate::ir::ColumnOrigin)>,
@@ -177,6 +181,7 @@ impl QueryScope {
             aggs_allowed_here: false,
             from_depth: 0,
             in_from_subquery: false,
+            sublink_ctx: None,
             virtual_origins: Vec::new(),
             cte_origins: Vec::new(),
         }

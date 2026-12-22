@@ -135,11 +135,12 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
     if grouped || !sel.windows.is_empty() {
         // Aggregate and window calls are collected from the target list and matched structurally
         // against the final projection, so both must see the same (simplified) expressions.
-        let simplified = simplify_select_exprs(st, sel)?;
+        let mut simplified = simplify_select_exprs(st, sel)?;
+        let lifted = if sel.has_aggs { agg::lift_outer_aggregates(st, &mut simplified)? } else { Vec::new() };
         let sel = &simplified;
         if grouped {
             plan = expand_grouped_srfs(st, plan, sel)?;
-            plan = agg::build_aggregate(st, plan, sel)?;
+            plan = agg::build_aggregate(st, plan, sel, lifted)?;
         }
         if !sel.windows.is_empty() {
             plan = window::build_windows(st, plan, sel)?;
@@ -546,6 +547,8 @@ fn build_values_block(st: &mut PlannerState, bv: &BoundValues, q: &BoundQuery) -
 
 fn build_setop_block(st: &mut PlannerState, body: &SetOpBody, q: &BoundQuery) -> Result<LogicalPlan> {
     in_level(st, Vec::new(), |st| {
+        let level = st.current_level();
+        st.setop_levels.push(level);
         let mut plan = setop::build_setop(st, body)?;
         // The set-operation node itself belongs to this block (its children carry their own levels).
         plan.level = st.current_level();
