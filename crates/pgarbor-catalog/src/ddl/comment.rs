@@ -401,12 +401,13 @@ impl<'a> CatalogTxn<'a> {
             }
         }
 
-        // 3. Role memberships the roles hold or granted (the roles themselves stay).
+        // 3. Memberships the roles granted (as grantor) are revoked. Memberships they hold are kept,
+        // as PG `shdepDropOwned` only removes ACL-style grants made by the role.
         let memberships: Vec<Oid> = self
             .data()
             .memberships
             .values()
-            .filter(|m| roles.contains(&m.member) || roles.contains(&m.grantor))
+            .filter(|m| roles.contains(&m.grantor))
             .map(|m| m.oid)
             .collect();
         for oid in memberships {
