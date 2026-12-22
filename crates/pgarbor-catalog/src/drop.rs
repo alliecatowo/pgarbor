@@ -779,6 +779,7 @@ mod tests {
             .map(|i| Column::new(i, if i == 1 { "a" } else { "b" }, TypeId::INT4, 0))
             .collect::<Vec<_>>();
         Relation {
+            had_subclass: false, had_index: false,
             oid,
             name: name.to_string(),
             namespace: NS,

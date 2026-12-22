@@ -718,6 +718,7 @@ mod tests {
 
     fn relation(oid: Oid, name: &str, kind: RelKind, ncols: i16) -> Relation {
         Relation {
+            had_subclass: false, had_index: false,
             oid,
             name: name.to_string(),
             namespace: 2200,

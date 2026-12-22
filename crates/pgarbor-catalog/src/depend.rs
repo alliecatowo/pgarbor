@@ -871,6 +871,7 @@ mod derive_tests {
 
     fn rel(oid: Oid, name: &str, cols: Vec<Column>) -> Relation {
         Relation {
+            had_subclass: false, had_index: false,
             oid,
             name: name.into(),
             namespace: NS,
