@@ -155,3 +155,28 @@ fn rejected_multi_statement_copy_aborts_explicit_transaction() {
     assert!(rows.results[0].rows.is_empty());
     server.shutdown().expect("shutdown");
 }
+
+#[test]
+fn copy_skips_routed_rows_suppressed_by_leaf_trigger() {
+    let (server, addr) = server();
+    let mut client = WireClient::connect_tcp(addr, "postgres", "postgres", None).expect("connect");
+    let created = client.simple_query("create table p(a int) partition by range(a);
+        create table leaf partition of p for values from (0) to (10);
+        create function keep() returns trigger language plpgsql as $$
+          begin if new.a = 1 then return null; end if; return new; end $$;
+        create trigger z before insert on leaf for each row execute function keep()").expect("create");
+    assert!(created.error.is_none(), "{:?}", created.error);
+
+    client.send_raw(&query_frame("copy p from stdin")).expect("send");
+    let (tag, _) = client.read_message().expect("read").expect("CopyInResponse");
+    assert_eq!(tag, b'G');
+    client.send_raw(&frame(b'd', b"1\n2\n")).expect("data");
+    client.send_raw(&frame(b'c', &[])).expect("done");
+    let messages = read_cycle(&mut client);
+    assert_eq!(tags(&messages), b"CZ".to_vec());
+    assert_eq!(messages[0].1, b"COPY 1\0".to_vec());
+    let read = client.simple_query("select a from p order by a").expect("select");
+    assert_eq!(read.results[0].rows[0][0].as_deref(), Some(&b"2"[..]));
+    assert_eq!(read.results[0].rows.len(), 1);
+    server.shutdown().expect("shutdown");
+}

@@ -168,6 +168,8 @@ pub struct TableDesc {
     /// NOT NULL VIRTUAL generated columns as (slot, generation expression over the full row): stored
     /// as NULL, so NOT NULL is enforced against the computed value (PG `ExecConstraints`).
     pub virtual_not_null: Vec<(usize, BoundExpr)>,
+    /// Stored generation expressions of this storage relation, indexed by attribute number.
+    pub stored_generated: Vec<(i16, BoundExpr)>,
     /// FKs where this table is the referencing side.
     pub fks_out: Vec<FkDesc>,
     /// FKs where this table is the referenced side.
@@ -271,6 +273,25 @@ pub fn build_table_desc(se: &SessionEnv, oid: Oid) -> Result<TableDesc> {
             virtual_not_null.push((slot, columns_to_input_refs(expand_virtual_columns(se, snap, oid, g)?)?));
         }
     }
+    let mut stored_generated = Vec::new();
+    for c in &rel.columns {
+        if c.dropped || c.generated != Some(GeneratedKind::Stored) {
+            continue;
+        }
+        if let Some(d) = c.default.as_ref() {
+            let g = bind_column_default_text(se, &d.expr, oid, &c.name, c.type_id)?;
+            let g = expand_virtual_columns(se, snap, oid, g)?;
+            let g = g.transform(&mut |node: BoundExpr| -> Result<BoundExpr> {
+                if matches!(&node.kind, ExprKind::Column(c)
+                    if c.levels_up == 0 && c.rt_index == 1 && c.attnum == -6)
+                {
+                    return Ok(BoundExpr::new(ExprKind::Const(Datum::Oid(oid)), node.ty));
+                }
+                Ok(node)
+            })?;
+            stored_generated.push((c.attnum, columns_to_input_refs(g)?));
+        }
+    }
     let fks_out = if partitioned { Vec::new() } else { outgoing_fks(snap, oid)? };
     let fks_in = incoming_fks(snap, oid)?;
     Ok(TableDesc {
@@ -282,6 +303,7 @@ pub fn build_table_desc(se: &SessionEnv, oid: Oid) -> Result<TableDesc> {
         indexes,
         checks,
         virtual_not_null,
+        stored_generated,
         fks_out,
         fks_in,
     })

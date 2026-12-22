@@ -162,3 +162,15 @@ fn validated_check_cannot_merge_with_child_not_valid_check() {
     fails(&mut s, "ALTER TABLE p ADD CONSTRAINT chk CHECK(a>0)", "42P17",
         "constraint \"chk\" conflicts with NOT VALID constraint on relation \"c\"");
 }
+
+#[test]
+fn routed_insert_generates_tableoid_of_storage_partition() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE p(a int, generated oid GENERATED ALWAYS AS (tableoid) STORED) PARTITION BY RANGE(a);
+        CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10);
+        CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (10) TO (20)");
+    execute(&mut s, "INSERT INTO p(a) VALUES (1),(11)");
+    assert_eq!(rows(&mut s, "SELECT generated = tableoid FROM p ORDER BY a"),
+        vec![vec![Datum::Bool(true)], vec![Datum::Bool(true)]]);
+}

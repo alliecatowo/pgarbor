@@ -89,22 +89,27 @@ pub fn assemble_row(ex: &mut Executor, td: &TableDesc, spec: &InsertSpec, input:
         }
     }
     // Stored generated columns see the full row built so far (attnum order).
-    for (attnum, expr) in spec.generated.iter() {
-        let slot = slot_index(td, *attnum)?;
-        let value = eval::eval(ex, expr, &row)?;
-        row[slot] = value;
+    if td.kind != pgarbor_catalog::model::RelKind::PartitionedTable {
+        for (attnum, expr) in spec.generated.iter() {
+            let slot = slot_index(td, *attnum)?;
+            let value = eval::eval(ex, expr, &row)?;
+            row[slot] = value;
+        }
     }
     Ok(row)
 }
 
 /// The BEFORE ROW INSERT triggers of the partition a row was routed to, which may not move it.
 pub(crate) fn before_routed_insert(ex: &mut Executor, leaf: &TableDesc, row: Vec<Datum>) -> Result<Option<Vec<Datum>>> {
-    if !crate::triggers::has_row_before(ex.cx, leaf.oid, TriggerEvent::Insert) {
-        return Ok(Some(row));
-    }
-    let Some(row) = crate::triggers::before_row(ex.cx, leaf, TriggerEvent::Insert, None, row, &[])? else {
-        return Ok(None);
+    let mut row = if crate::triggers::has_row_before(ex.cx, leaf.oid, TriggerEvent::Insert) {
+        let Some(row) = crate::triggers::before_row(ex.cx, leaf, TriggerEvent::Insert, None, row, &[])? else {
+            return Ok(None);
+        };
+        row
+    } else {
+        row
     };
+    crate::dml_update::recompute_generated(ex, &leaf.stored_generated, &mut row)?;
     if !crate::partition::check_partition_constraint(ex, leaf, &row)? {
         return Err(PgError::new(
             pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED,
@@ -116,15 +121,6 @@ pub(crate) fn before_routed_insert(ex: &mut Executor, leaf: &TableDesc, row: Vec
 
 /// Shared insert pipeline over a borrowed row (see [`insert_row`]).
 fn insert_row_ref(ex: &mut Executor, td: &TableDesc, row: &[Datum]) -> Result<u64> {
-    if td.kind == pgarbor_catalog::model::RelKind::PartitionedTable {
-        // Callers route first (`insert_routed`); a partitioned table stores no rows itself.
-        let rtd = crate::tabledesc::table_desc(&*ex.cx, td.oid)?;
-        let (leaf, leaf_row) = crate::partition::route(ex, rtd, row.to_vec())?;
-        return match before_routed_insert(ex, &leaf, leaf_row)? {
-            Some(leaf_row) => insert_row_ref(ex, &leaf, &leaf_row),
-            None => Err(crate::ddl_objects::unsupported_trigger("skipping a routed row in COPY or CREATE TABLE AS")),
-        };
-    }
     constraints::enforce(ex, td, row, WcoKind::RlsInsert)?;
     crate::partition::check_direct_insert(ex, td, row)?;
     let rowid = rowstore::insert_heap(ex, td, row)?;
@@ -136,7 +132,22 @@ fn insert_row_ref(ex: &mut Executor, td: &TableDesc, row: &[Datum]) -> Result<u6
 
 /// constraints -> heap -> index entries -> FK hooks; returns the new rowid.
 pub fn insert_row(ex: &mut Executor, td: &TableDesc, row: Vec<Datum>) -> Result<u64> {
-    insert_row_ref(ex, td, &row)
+    insert_row_maybe(ex, td, row)?.ok_or_else(|| {
+        PgError::internal("unexpected skipped row in insert that requires a rowid")
+    })
+}
+
+/// Insert a row, routing partitioned targets and allowing a leaf BEFORE trigger to skip the row.
+pub fn insert_row_maybe(ex: &mut Executor, td: &TableDesc, row: Vec<Datum>) -> Result<Option<u64>> {
+    if td.kind == pgarbor_catalog::model::RelKind::PartitionedTable {
+        let rtd = crate::tabledesc::table_desc(&*ex.cx, td.oid)?;
+        let (leaf, leaf_row) = crate::partition::route(ex, rtd, row)?;
+        return match before_routed_insert(ex, &leaf, leaf_row)? {
+            Some(leaf_row) => insert_row_ref(ex, &leaf, &leaf_row).map(Some),
+            None => Ok(None),
+        };
+    }
+    insert_row_ref(ex, td, &row).map(Some)
 }
 
 /// ON CONFLICT of a partitioned target names the parent's arbiter indexes: translate them to the
@@ -250,6 +261,7 @@ mod tests {
             indexes: Vec::new(),
             checks: Vec::new(),
             virtual_not_null: Vec::new(),
+            stored_generated: Vec::new(),
             fks_out: Vec::new(),
             fks_in: Vec::new(),
         }

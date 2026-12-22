@@ -1285,8 +1285,7 @@ impl CopyFrom<'_> {
         }
         let event = pgarbor_catalog::model::object::TriggerEvent::Insert;
         let Some(row) = crate::triggers::before_row(ex.cx, self.td, event, None, row, &[])? else { return Ok(false) };
-        dml_insert::insert_row(ex, self.td, row)?;
-        Ok(true)
+        Ok(dml_insert::insert_row_maybe(ex, self.td, row)?.is_some())
     }
 
     fn run(&mut self, cx: &mut ExecContext, input: &mut dyn CopyChannel) -> Result<u64> {
