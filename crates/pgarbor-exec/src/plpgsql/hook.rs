@@ -307,7 +307,7 @@ impl Interp {
 
     /// Run a static SQL statement of the body (variables bound); errors and notices get the
     /// `SQL statement "<text>"` line (or `internal_query` when positioned).
-    pub fn run_sql(&mut self, cx: &mut ExecContext, text: &str, check: &dyn Fn(&BoundStatement) -> Result<()>) -> Result<SpiResult> {
+    pub fn run_sql(&mut self, cx: &mut ExecContext, text: &str, site: usize, check: &dyn Fn(&BoundStatement) -> Result<()>) -> Result<SpiResult> {
         let qt = text.to_string();
         let decorate = move |mut err: PgError, _add: bool| -> PgError {
             if let Some(p) = err.position.take() {
@@ -318,7 +318,7 @@ impl Interp {
             err.with_context_line(format!("SQL statement \"{}\"", qt))
         };
         let mark = cx.se.notices.borrow().len();
-        let r = self.run_bound_text(cx, text, 0, &decorate, check);
+        let r = self.run_bound_text(cx, text, site, &decorate, check);
         annotate_notices(cx, mark, &format!("SQL statement \"{}\"", text));
         Ok(r?.0)
     }
@@ -326,7 +326,8 @@ impl Interp {
     /// CALL inside PL/pgSQL: bind the statement and return, in declared order, the variable that
     /// receives each OUT / INOUT argument. An argument that is not a variable is 42601 (PG
     /// `make_callstmt_target`); this is checked before the procedure runs.
-    pub fn call_targets(&mut self, cx: &mut ExecContext, text: &str) -> Result<Vec<VarRef>> {
+    pub fn call_targets(&mut self, cx: &mut ExecContext, sql: &PlSql) -> Result<Vec<VarRef>> {
+        let text = sql.text.as_str();
         let qt = text.to_string();
         let decorate = move |mut err: PgError| -> PgError {
             if let Some(p) = err.position.take() {
@@ -343,7 +344,7 @@ impl Interp {
         let hook = self.make_hook();
         let (ptypes, _) = self.param_values();
         let dynhook: Rc<dyn PlVarHook> = hook.clone();
-        let bound = self.bind_cached(cx, raw, text, 0, &ptypes, dynhook).map_err(&decorate)?;
+        let bound = self.bind_cached(cx, raw, text, sql.offset, &ptypes, dynhook).map_err(&decorate)?;
         let BoundStatement::Call(call) = &bound.statement else {
             return Err(PgError::internal("CALL target is not a CALL statement"));
         };
