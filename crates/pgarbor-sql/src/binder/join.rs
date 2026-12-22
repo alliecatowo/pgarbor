@@ -90,7 +90,14 @@ pub fn bind_join(b: &mut Binder, left: FromItem, join: &Join) -> Result<FromItem
     let lateral_ok_left = matches!(kind, JoinKind::Inner | JoinKind::Left);
     set_lateral_state(b, &left_set, true, lateral_ok_left)?;
 
-    let right = from::bind_table_factor(b, &join.relation, relation_is_lateral(&join.relation))?;
+    let blocked_base = b.lateral_join_blocked.len();
+    if !lateral_ok_left && relation_is_lateral(&join.relation) {
+        let level = b.scopes.len().saturating_sub(1);
+        b.lateral_join_blocked.extend(left_set.iter().map(|&i| (level, i)));
+    }
+    let right = from::bind_table_factor(b, &join.relation, relation_is_lateral(&join.relation));
+    b.lateral_join_blocked.truncate(blocked_base);
+    let right = right?;
     let right_idx = last_ns_index(b)?;
     if right_idx == left_idx {
         return Err(PgError::internal("binder: JOIN right side added no namespace item"));

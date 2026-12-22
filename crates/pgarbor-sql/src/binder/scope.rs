@@ -910,6 +910,9 @@ fn error_missing_rte(b: &Binder, schema: Option<&str>, name: &str, pos: Option<u
             return diag::invalid_from_reference_alias(name, &entry.alias, pos);
         }
     }
+    if blocked_by_join(b, name) {
+        return lateral_join_reference(name, pos);
+    }
     let exists = b.scopes.iter().any(|scope| scope.range_table.iter().any(|entry| entry.alias == name));
     if exists {
         let error = diag::invalid_from_reference(name, pos);
@@ -921,6 +924,25 @@ fn error_missing_rte(b: &Binder, schema: Option<&str>, name: &str, pos: Option<u
     } else {
         diag::missing_from_entry(name, pos)
     }
+}
+
+/// Is `alias` on the left of a RIGHT or FULL join whose LATERAL right side is being bound?
+fn blocked_by_join(b: &Binder, alias: &str) -> bool {
+    b.lateral_join_blocked.iter().any(|&(level, index)| {
+        b.scopes
+            .get(level)
+            .and_then(|scope| scope.namespace.get(index))
+            .is_some_and(|item| item.alias.as_deref() == Some(alias))
+    })
+}
+
+/// PG `check_lateral_ref_ok`.
+fn lateral_join_reference(table: &str, pos: Option<u32>) -> PgError {
+    diag::with_position(
+        PgError::new(SqlState::INVALID_COLUMN_REFERENCE, format!("invalid reference to FROM-clause entry for table \"{table}\""))
+            .with_detail("The combining JOIN type must be INNER or LEFT for a LATERAL reference."),
+        pos,
+    )
 }
 
 fn lateral_hint_applies(b: &Binder, schema: Option<&str>, name: &str) -> bool {
@@ -1059,6 +1081,9 @@ fn fuzzy_search(b: &Binder, qualifier: Option<&str>, name: &str) -> FuzzyState {
 /// PG `errorMissingColumn`: 42703 with the DETAIL/HINT PG would print.
 fn error_missing_column(b: &Binder, qualifier: Option<&str>, name: &str, pos: Option<u32>) -> PgError {
     let st = fuzzy_search(b, qualifier, name);
+    if let Some((alias, _)) = st.exact1.as_ref().filter(|(alias, _)| qualifier.is_none() && blocked_by_join(b, alias)) {
+        return lateral_join_reference(alias, pos);
+    }
     let base = diag::undefined_column(qualifier, name, pos);
     if let Some((alias, _)) = &st.exact1 {
         return if st.exact2.is_some() {
