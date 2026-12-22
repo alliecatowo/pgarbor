@@ -1589,6 +1589,10 @@ fn bind_collation(b: &mut Binder, cname: &ObjectName, type_id: TypeId) -> Result
 /// which PGArbor does not have.
 pub fn bind_alter_type_attributes(b: &mut Binder, name: &ObjectName, actions: &[AttributeAction]) -> Result<BoundStatement> {
     let qn = qualify(b, name)?;
+    // The type name resolves through its namespace first: an unknown schema is 3F000, not 42P01.
+    if let Some(schema) = qn.schema_str() {
+        b.env.namespace_oid(schema)?;
+    }
     let (oid, kind) = match lookup_target(b, &qn)? {
         Some(found) => found,
         None => return Err(errors::relation_does_not_exist(qn.schema_str(), &qn.name)),

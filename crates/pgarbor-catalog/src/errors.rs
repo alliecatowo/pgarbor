@@ -654,9 +654,9 @@ pub fn not_a_domain(name: &str) -> PgError {
     PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("{name} is not a domain"))
 }
 
-/// 42809 `"t" is not an enum` (ALTER TYPE ADD VALUE on a non-enum).
+/// 42809 `t is not an enum` (ALTER TYPE ADD VALUE on a non-enum; oracle: NO quotes).
 pub fn not_an_enum(name: &str) -> PgError {
-    PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("\"{name}\" is not an enum"))
+    PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("{name} is not an enum"))
 }
 
 /// 42809 `constraint "c" of relation "t" is not a foreign key constraint`.
