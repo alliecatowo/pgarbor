@@ -761,6 +761,15 @@ mod tests {
     use super::*;
     use crate::registry::builtin_env;
 
+    #[test]
+    fn type_string_syntax_error_reports_token_offset_and_context() {
+        let env = builtin_env();
+        let e = parse_type_string(env, "syntax error ((").expect_err("syntax error expected");
+        assert_eq!(e.sqlstate, SqlState::SYNTAX_ERROR);
+        assert_eq!(e.position, Some(8));
+        assert_eq!(e.context.as_deref(), Some("invalid type name \"syntax error ((\""));
+    }
+
     fn tn(name: &str, mods: &[i32]) -> TypeName {
         TypeName { name: name.to_string(), typmods: mods.to_vec(), ..Default::default() }
     }
