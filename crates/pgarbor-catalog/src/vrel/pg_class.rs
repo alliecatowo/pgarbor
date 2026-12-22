@@ -26,7 +26,7 @@
 //! | relpages / reltuples | tables, matviews: 0 / -1.0; indexes: 1 / 0.0 (partitioned: 0 / 0.0); sequences: 1 / 1.0; views, composite: 0 / -1.0 (`Float4`) |
 //! | relallvisible, relallfrozen | 0 |
 //! | reltoastrelid | the catalog-only TOAST table (`Relation::toast`); 0 for temporary tables and system catalogs, where PG has one |
-//! | relhasindex | `!snapshot.indexes_of(oid).is_empty()` for tables (partitioned too) and matviews; false otherwise (system tables: false - system indexes are not linked to tables here) |
+//! | relhasindex | `!snapshot.indexes_of(oid).is_empty()` for tables (partitioned too) and matviews; false otherwise. System catalogs: `system_objects::has_index` |
 //! | relisshared | true only for the shared catalogs `pg_authid, pg_auth_members, pg_database, pg_tablespace, pg_shdepend, pg_shdescription, pg_db_role_setting, pg_replication_origin, pg_subscription, pg_parameter_acl, pg_shseclabel` and their indexes (not detectable: false) |
 //! | relpersistence | `Persistence::as_char`; system 'p' |
 //! | relkind | `RelKind::as_char` (r i S v m c f p I t) |
@@ -438,7 +438,9 @@ fn system_class_cols(r: &SystemRel) -> ClassCols {
     c.relhasrules = r.kind == b'v';
     // Only the shared catalogs themselves are flagged; their indexes are not detectable (false).
     c.relisshared = r.kind == b'r' && SHARED_CATALOGS.contains(&r.oid);
-    c.relreplident = if r.kind == b'r' { b'd' } else { b'n' };
+    // Only the information_schema tables have the default replica identity.
+    c.relreplident = if r.kind == b'r' && r.namespace != 11 { b'd' } else { b'n' };
+    c.relhasindex = crate::system_objects::has_index(r.oid);
     if r.kind == b'r' {
         c.relfrozenxid = FIRST_NORMAL_XID;
         c.relminmxid = FIRST_MULTIXACT_ID;

@@ -73,6 +73,8 @@
 //! - `viewdef`: `ViewDef::query.sql` verbatim for user views/matviews; system views: the stored
 //!   `builtin::system_view_def`. Non-views -> None (`pg_get_viewdef` returns NULL? PG raises
 //!   `"t" is not a view` 42809 for tables: return `Err(errors::not_a(name, "view"))`).
+use crate::builtin::SYSTEM_RELS;
+use crate::system_objects;
 use crate::builtin;
 use crate::env::CatalogEnv;
 use crate::errors;
@@ -337,6 +339,10 @@ fn qualified_relation_name(env: &CatalogEnv, oid: Oid) -> Result<String> {
 
 /// Current name of column `attnum` of `table` (PG `get_attname`).
 fn column_name(env: &CatalogEnv, table: Oid, attnum: i16) -> Result<String> {
+    let system = SYSTEM_RELS.iter().find(|r| r.oid == table);
+    if let Some(column) = system.and_then(|r| r.columns.iter().find(|c| c.attnum == attnum)) {
+        return Ok(column.name.to_string());
+    }
     env.snapshot()
         .relation(table)
         .and_then(|r| r.column(attnum))
@@ -543,7 +549,7 @@ fn build_indexdef(
 /// `pg_get_indexdef` (module docs). `Ok(None)` for an unknown OID.
 // CONTRACT
 pub fn indexdef(env: &CatalogEnv, index: Oid, column: Option<usize>, pretty: bool) -> Result<Option<String>> {
-    match env.snapshot().index(index) {
+    match env.snapshot().index(index).or_else(|| system_objects::index(index)) {
         Some(idx) => build_indexdef(env, idx, column.unwrap_or(0), pretty, None).map(Some),
         None => Ok(None),
     }
@@ -556,7 +562,7 @@ pub fn indexdef(env: &CatalogEnv, index: Oid, column: Option<usize>, pretty: boo
 #[allow(unused_variables)]
 pub fn constraintdef(env: &CatalogEnv, constraint: Oid, pretty: bool) -> Result<Option<String>> {
     let snap = env.snapshot();
-    let Some(c) = snap.constraint(constraint) else {
+    let Some(c) = snap.constraint(constraint).or_else(|| system_objects::system_constraint(constraint)) else {
         return Ok(None);
     };
     let mut buf = String::new();
@@ -594,7 +600,7 @@ pub fn constraintdef(env: &CatalogEnv, constraint: Oid, pretty: bool) -> Result<
         }
         ConstraintKind::PrimaryKey | ConstraintKind::Unique => {
             buf.push_str(if c.kind == ConstraintKind::PrimaryKey { "PRIMARY KEY " } else { "UNIQUE " });
-            let idx = snap.index(c.index).ok_or_else(|| errors::cache_lookup_failed("index", c.index))?;
+            let idx = snap.index(c.index).or_else(|| system_objects::index(c.index)).ok_or_else(|| errors::cache_lookup_failed("index", c.index))?;
             if c.kind == ConstraintKind::Unique && idx.nulls_not_distinct {
                 buf.push_str("NULLS NOT DISTINCT ");
             }
@@ -648,7 +654,7 @@ pub fn constraintdef(env: &CatalogEnv, constraint: Oid, pretty: bool) -> Result<
         }
         ConstraintKind::Trigger => buf.push_str("TRIGGER"),
         ConstraintKind::Exclusion => {
-            let idx = snap.index(c.index).ok_or_else(|| errors::cache_lookup_failed("index", c.index))?;
+            let idx = snap.index(c.index).or_else(|| system_objects::index(c.index)).ok_or_else(|| errors::cache_lookup_failed("index", c.index))?;
             buf.push_str(&build_indexdef(env, idx, 0, pretty, Some(&c.exclusion_ops))?);
         }
     }
