@@ -443,6 +443,8 @@ pub enum MatViewCmd {
     Column { column: Ident, action: ColumnAttrAction },
     /// `CLUSTER ON index` (`Some`) / `SET WITHOUT CLUSTER` (`None`).
     ClusterOn(Option<Ident>),
+    /// `SET ACCESS METHOD name` (`Some`) / `SET ACCESS METHOD DEFAULT` (`None`).
+    AccessMethod(Option<Ident>),
 }
 
 /// The column-level subcommands of `ALTER MATERIALIZED VIEW ... ALTER [COLUMN] c` (PG `AT_SetStatistics`,

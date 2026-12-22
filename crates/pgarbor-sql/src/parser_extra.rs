@@ -2214,7 +2214,9 @@ fn matview_item(cx: &mut Cx<'_>) -> Result<MatViewItem> {
         return Ok(MatViewItem::Cmd(MatViewCmd::ClusterOn(None)));
     }
     if cx.word("ACCESS") {
-        return Ok(MatViewItem::Unsupported("ALTER MATERIALIZED VIEW ... SET ACCESS METHOD"));
+        cx.expect_word("METHOD")?;
+        let name = if cx.word("DEFAULT") { None } else { Some(cx.ident()?) };
+        return Ok(MatViewItem::Cmd(MatViewCmd::AccessMethod(name)));
     }
     if cx.word("TABLESPACE") {
         return Ok(MatViewItem::Unsupported("ALTER MATERIALIZED VIEW ... SET TABLESPACE"));
@@ -3455,8 +3457,12 @@ mod tests {
             }
         );
         assert_eq!(
-            ok("ALTER MATERIALIZED VIEW v SET ACCESS METHOD heap"),
-            ExtraStatement::Unsupported { feature: "ALTER MATERIALIZED VIEW ... SET ACCESS METHOD".into() }
+            ok("ALTER MATERIALIZED VIEW v SET ACCESS METHOD DEFAULT"),
+            ExtraStatement::AlterMaterializedViewCmds {
+                if_exists: false,
+                name: name(&["v"]),
+                cmds: vec![MatViewCmd::AccessMethod(None)],
+            }
         );
         assert_eq!(
             ok("ALTER MATERIALIZED VIEW v CLUSTER ON i, ALTER COLUMN a SET STATISTICS -1, ALTER a SET COMPRESSION DEFAULT"),
