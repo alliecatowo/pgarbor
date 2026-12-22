@@ -433,7 +433,7 @@ fn bind_table_options(opts: &CreateTableOptions) -> Result<Vec<String>> {
 
 /// One storage parameter. Only `fillfactor` exists for heap tables in this engine (reloptions.c
 /// messages: 22023 `unrecognized parameter`, `invalid value for integer option`, `value N out of bounds`).
-fn storage_option(opt: &SqlOption) -> Result<String> {
+pub(super) fn storage_option(opt: &SqlOption) -> Result<String> {
     let SqlOption::KeyValue { key, value } = opt else {
         return Err(syntax_near(&opt.to_string(), None));
     };
