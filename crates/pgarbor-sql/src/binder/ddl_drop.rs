@@ -246,30 +246,28 @@ pub fn bind_drop(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> {
 }
 
 /// Resolve one TRUNCATE target to a table OID (PG `RangeVarCallbackForTruncate` + `truncate_check_rel`).
+/// PG attaches no error position to these lookup and relkind errors.
 fn truncate_target(env: &CatalogEnv, q: &QualName) -> Result<Oid> {
     let schema = q.schema.as_deref();
     let class = env.lookup_class(schema, &q.name).map_err(|e| at(e, q.pos))?;
     let oid = match class {
-        None => return Err(at(errors::relation_does_not_exist(schema, &q.name), q.pos)),
+        None => return Err(errors::relation_does_not_exist(schema, &q.name)),
         Some(ClassRef::Relation(oid)) => oid,
         // Indexes and sequences are not tables (PG checks the relkind after the lookup).
-        Some(_) => return Err(at(errors::not_a(&q.name, "table"), q.pos)),
+        Some(_) => return Err(errors::not_a(&q.name, "table")),
     };
     let snap = env.snapshot();
-    let rel = snap.relation(oid).ok_or_else(|| at(errors::cache_lookup_failed("relation", oid), q.pos))?;
+    let rel = snap.relation(oid).ok_or_else(|| errors::cache_lookup_failed("relation", oid))?;
     match rel.kind {
         RelKind::Table | RelKind::PartitionedTable => {}
         RelKind::ForeignTable => {
             // PGArbor has no foreign data wrappers, so no FDW supports TRUNCATE.
-            return Err(at(
-                PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("cannot truncate foreign table \"{}\"", q.name)),
-                q.pos,
-            ));
+            return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("cannot truncate foreign table \"{}\"", q.name)));
         }
-        _ => return Err(at(errors::not_a(&q.name, "table"), q.pos)),
+        _ => return Err(errors::not_a(&q.name, "table")),
     }
     if rel.namespace == builtin::PG_CATALOG_NAMESPACE || rel.namespace == builtin::INFORMATION_SCHEMA_NAMESPACE {
-        return Err(at(errors::system_catalog_permission(&q.name), q.pos));
+        return Err(errors::system_catalog_permission(&q.name));
     }
     Ok(oid)
 }
