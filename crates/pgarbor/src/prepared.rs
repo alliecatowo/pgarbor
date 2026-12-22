@@ -46,9 +46,9 @@ use pgarbor_sql::ir::{BoundExecute, BoundPrepare, BoundStatement};
 use pgarbor_sql::{RawStatement, SourceMap};
 use pgarbor_types::{Datum, TypeId};
 
-use crate::run_stmt::ParamValues;
+use crate::run_stmt::{statement_needs_snapshot, ParamValues};
 use crate::session::Session;
-use crate::txn_block::BlockState;
+use crate::txn_block::{allowed_in_failed_block, BlockState};
 use crate::types::{ColumnInfo, StatementDescription, StatementResult};
 
 /// PG `plancache.c` `choose_custom_plan`: auto mode builds custom plans for the first 5 executions.
@@ -234,8 +234,15 @@ impl Session {
             return Err(duplicate_statement(name));
         }
         let raw = parse_prepared_text(text)?;
-        if let Some(txn) = self.txn.as_mut() {
-            txn.begin_statement()?;
+        if self.block == BlockState::Failed {
+            // PG checks the failed block before analysis: only the exit statements get through.
+            if !self.failed_block_accepts(raw.as_ref(), declared)? {
+                return Err(pgarbor_core::error::in_failed_transaction());
+            }
+        } else if let Some(txn) = self.txn.as_mut() {
+            if raw.as_ref().is_some_and(statement_needs_snapshot) {
+                txn.begin_statement()?;
+            }
         }
         let env = self.refresh_env()?;
         let (bound, param_types, columns, notices) = match raw.as_ref() {
@@ -270,6 +277,18 @@ impl Session {
             bound_snapshot,
         });
         Ok(())
+    }
+
+    /// True when a Parse in a failed block may proceed: the text binds to COMMIT, ROLLBACK or ROLLBACK TO
+    /// SAVEPOINT (or is empty). A bind error counts as not accepted, so the failed-block error wins, as in
+    /// PG, which does not analyze the text of a rejected statement.
+    fn failed_block_accepts(&mut self, raw: Option<&RawStatement>, declared: &[TypeId]) -> Result<bool> {
+        let Some(raw) = raw else {
+            return Ok(true);
+        };
+        let env = self.refresh_env()?;
+        let bound = self.bind_context(&env, declared.to_vec()).and_then(|ctx| pgarbor_sql::bind(raw, &ctx));
+        Ok(bound.is_ok_and(|out| allowed_in_failed_block(&out.statement)))
     }
 
     /// Revalidate/re-bind `name` after catalog changes and return a clone of the current statement

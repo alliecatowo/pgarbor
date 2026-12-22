@@ -1,26 +1,26 @@
-# pgarbor-cli: branch list works while the database is served
+# pgarbor-cli: branch list shows AGE and SERVED
 
 Status: accepted with the feat-cli lane.
 
 ## Problem
 
-`pgarbor branch list` opened the file exclusively, so it failed with exit 4 whenever
-`pgarbor serve` held the database. The human table also had no age and no served state.
+The human table of `branch list` showed no age and no served state. Users could not see which
+branches a running `pgarbor serve` was answering for, or how old a branch was.
 
 ## Change
 
-* While a live `pgarbor serve` owns the file and `--space` is not given, `branch list` asks the
-  serve control socket for the branch rows (`{"op":"branches","all":bool}`). The serving process
-  answers from its own open handle. `--space` still needs the opened file and still fails with exit 4.
-* `BranchRow` gains `served: Option<bool>` (JSON key `served`, omitted when unset). `branch list`
-  sets it from the serve listeners: true when a listener is on that branch. Other branch commands
-  leave it unset.
-* The human table of `branch list` becomes `NAME | PARENT | DEFAULT | STATE | SERVED | HEAD |
-  SNAPSHOTS | AGE | UPDATED`. `AGE` is the time since creation in one unit (`45s`, `12m`, `3h`, `5d`,
-  `-` when unknown).
-* The control socket protocol gains the `branches` op (documented in `control.rs`).
+* The table of `branch list` becomes `NAME | PARENT | DEFAULT | STATE | SERVED | HEAD | SNAPSHOTS |
+  AGE | UPDATED`, with `SIZE | EXCLUSIVE` after them under `--space`.
+* `SERVED` is `yes` when a live `pgarbor serve` has a listener on that branch, `no` otherwise. The
+  list is read from the serve registry of the file (`serve_registry::read_info`), so it is correct
+  both when the listing runs in the serving process (forwarded through `branch_ops`) and when the
+  file is opened directly (no live serve, so `no`).
+* `AGE` is the time since the branch was created, in one compact unit: `45s`, `12m`, `3h`, `5d`
+  (`-` when the creation time is unknown). It is computed by `humanize::age`.
+* `BranchRow` gains `served: Option<bool>` (JSON key `served`). `branch list` sets it; other branch
+  commands leave it unset and the key is omitted from their JSON.
 
 ## Unchanged
 
-Without a serve process, `branch list` opens the file as before. Exit codes and error messages of
-the other branch commands do not change.
+JSON of `branch list` keeps every existing key. Exit codes and messages of the other branch
+commands do not change.

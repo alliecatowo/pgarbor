@@ -3,9 +3,7 @@
 //! what is being served. Unix only (`#[cfg(unix)]`; on other targets `start` returns `0A000`).
 //!
 //! The socket uses newline-delimited JSON. A successful `listen` connection remains open for the
-//! lifetime of the lease; closing it releases the listener reference. `{"op":"branches","all":bool}`
-//! answers `{"ok":true,"branches":[BranchRow...]}` from the serving process's own handle (used by
-//! `branch list` while the file is locked).
+//! lifetime of the lease; closing it releases the listener reference.
 #[cfg(not(unix))]
 use pgarbor_common::PgError;
 #[cfg(unix)]
@@ -71,9 +69,9 @@ struct Request {
     op: String,
     #[serde(default)]
     branch: Option<String>,
-    /// `branches` only: include deleted branches.
+    /// Payload of the `branch` op.
     #[serde(default)]
-    all: bool,
+    request: Option<crate::branch_ops::Forwarded>,
 }
 
 #[cfg(unix)]
@@ -301,6 +299,32 @@ fn rewrite_info(info: &std::sync::Arc<std::sync::Mutex<crate::reports::ServeInfo
     }
 }
 
+/// Run a forwarded branch command on the served database.
+#[cfg(unix)]
+fn run_branch_op(
+    state: &UnixState,
+    forwarded: &crate::branch_ops::Forwarded,
+) -> serde_json::Value {
+    // Held across the operation so that no listener can start on a branch while it changes.
+    let Ok(entries) = state.entries.lock() else {
+        return error_response("control server unavailable", 1);
+    };
+    // Listeners address their branch by name: renaming or deleting that name would leave a listener
+    // that could later serve a different branch.
+    if let Some(name) = forwarded.op.removes_name() {
+        if name == state.cfg.primary_branch || entries.contains_key(name) {
+            return crate::branch_ops::reply(
+                Vec::new(),
+                Err(CliError::refused(format!("branch \"{name}\" has a listener in the serving process"))
+                    .with_hint("stop pgarbor serve, or wait for branch exec on this branch to finish")),
+            );
+        }
+    }
+    let response = crate::branch_ops::serve(&state.db, forwarded);
+    drop(entries);
+    response
+}
+
 #[cfg(unix)]
 fn serve_connection(
     mut stream: std::os::unix::net::UnixStream,
@@ -374,18 +398,9 @@ fn serve_connection(
             Ok(i) => serde_json::json!({"ok":true,"info":&*i}),
             Err(_) => error_response("control server unavailable", 1),
         },
-        "branches" => match state.db.list_branches(req.all) {
-            Ok(list) => {
-                let rows = list
-                    .iter()
-                    .map(|b| serde_json::to_value(crate::cmd::branch::row_from_info(b, None)))
-                    .collect::<Result<Vec<_>, _>>();
-                match rows {
-                    Ok(rows) => serde_json::json!({"ok":true,"branches":rows}),
-                    Err(e) => error_response(&e.to_string(), 1),
-                }
-            }
-            Err(e) => error_response(&e.message, crate::exit::classify(&e).code()),
+        "branch" => match req.request {
+            Some(forwarded) => run_branch_op(&state, &forwarded),
+            None => error_response("bad request", 1),
         },
         "listen" => {
             let branch = match req.branch {

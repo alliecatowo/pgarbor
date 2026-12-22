@@ -61,8 +61,11 @@ fn branch_list_answers_while_served_and_marks_the_served_branch() {
     assert!(text.lines().next().unwrap_or_default().contains("SERVED"), "{text}");
     assert!(text.lines().next().unwrap_or_default().contains("AGE"), "{text}");
 
-    // Space accounting needs the opened file, so it still refuses while served.
-    code(&c.run(&["branch", "list", "--space", "--db", path(&c.db)]), 4);
+    // Space accounting is computed by the serving process too, so it works while served.
+    let space = c.run(&["branch", "list", "--space", "--db", path(&c.db)]);
+    code(&space, 0);
+    let space_text = String::from_utf8_lossy(&space.stdout).into_owned();
+    assert!(space_text.lines().next().unwrap_or_default().contains("EXCLUSIVE"), "{space_text}");
 
     drop(serving);
     let after = json_ok(c.run(&["--json", "branch", "list", "--db", path(&c.db)]));
