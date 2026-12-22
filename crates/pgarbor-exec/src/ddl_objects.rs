@@ -402,13 +402,6 @@ pub(crate) fn exec_trigger(cx: &mut ExecContext, command: &TriggerCommand) -> Re
             ddl_command(cx, tag, |ddl| {
                 if let Some(f) = ddl.env()?.snapshot().function(t.function) {
                     validate_trigger_function(f)?;
-                    // They must see the pre-statement snapshot and may not write, which plpgsql does
-                    // not enforce yet.
-                    if f.volatility != pgarbor_catalog::model::FuncVolatility::Volatile
-                        && !(t.row && t.timing != TriggerTiming::After)
-                    {
-                        return Err(unsupported_trigger("non-volatile trigger functions"));
-                    }
                 } else if t.function != crate::triggers::SUPPRESS_REDUNDANT_UPDATES_TRIGGER
                     && crate::triggers_tsvector::Variant::of(t.function).is_none()
                 {

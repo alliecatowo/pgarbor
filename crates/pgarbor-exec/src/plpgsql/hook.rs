@@ -156,6 +156,23 @@ impl Interp {
         (t, v)
     }
 
+    /// A STABLE or IMMUTABLE function may only run read-only statements (PG `CommandIsReadOnly`).
+    fn check_read_only(&self, stmt: &BoundStatement) -> Result<()> {
+        if !self.read_only {
+            return Ok(());
+        }
+        let read_only = match stmt {
+            BoundStatement::Query(q) => {
+                q.locking.is_empty() && !q.ctes.iter().any(|c| matches!(c.body, pgarbor_sql::ir::CteBody::Modify(_)))
+            }
+            _ => false,
+        };
+        if read_only {
+            return Ok(());
+        }
+        Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("{} is not allowed in a non-volatile function", stmt.tag())))
+    }
+
     /// Bind (with variables), plan and execute one statement; `decorate` labels errors.
     /// Returns the result and whether the statement was a simple expression.
     fn run_bound_text(
@@ -179,6 +196,7 @@ impl Interp {
             return Err(spi::unsupported_transaction_command());
         }
         check(&bound.statement).map_err(|e| decorate(e, true))?;
+        self.check_read_only(&bound.statement).map_err(|e| decorate(e, true))?;
         self.last_refs = hook.referenced();
         let simple = is_simple(&bound.statement);
         let mut types = spi::merged_types(&ptypes, &bound.param_types);
@@ -381,6 +399,7 @@ impl Interp {
                 }
             }
             check(&bound.statement).map_err(decorate)?;
+            self.check_read_only(&bound.statement).map_err(decorate)?;
             let ptypes = spi::merged_types(&types, &bound.param_types);
             let mut vals = values.clone();
             vals.resize(ptypes.len().max(vals.len()), Datum::Null);
