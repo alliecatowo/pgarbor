@@ -232,7 +232,7 @@ mod tests {
     #[test]
     fn query_summary_truncates_after_80_characters() {
         let query = format!("{}\0", "x".repeat(81));
-        assert_eq!(summarize(&entry("Query", Some(b'Q'), query.as_bytes())).unwrap(), format!("#3 S2C Query '{}'", format!("{}...", "x".repeat(80))));
+        assert_eq!(summarize(&entry("Query", Some(b'Q'), query.as_bytes())).unwrap(), format!("#3 S2C Query '{}...'", "x".repeat(80)));
     }
 
     #[test]

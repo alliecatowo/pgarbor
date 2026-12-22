@@ -243,7 +243,7 @@ pub struct PublishedFile {
 /// 4. Re-check `dest` existence vs `opts.overwrite` (race) → `destination_exists`.
 /// 5. Atomically publish with no-replace unless overwrite=true; if `opts.sync == Full`,
 ///    `vfs.sync_dir(parent_dir(dest))` (`fsync_failed`).
-/// On any error before the rename: remove `tmp` best-effort and return the error.
+///    On any error before the rename: remove `tmp` best-effort and return the error.
 pub fn verify_and_publish(
     vfs: &std::sync::Arc<dyn Vfs>,
     tmp: &Path,

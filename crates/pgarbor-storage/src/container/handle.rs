@@ -347,7 +347,7 @@ mod tests {
         let o = Container::open_with(vfs, path, &OpenOptions { read_only: true, sync: SyncMode::Off, ..OpenOptions::default() })
             .unwrap();
         assert!(o.is_read_only());
-        let e = o.begin_write().err().expect("write must be refused");
+        let e = o.begin_write().expect_err("write must be refused");
         assert_eq!(e.sqlstate.code(), "25006");
     }
 
