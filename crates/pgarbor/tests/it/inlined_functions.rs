@@ -246,3 +246,30 @@ fn a_built_in_function_written_in_sql_is_replaced_too() {
         assert_eq!(lines, ["Index Scan using bt_i on bt", "  Index Cond: (round(n, 0) = '3'::numeric)"], "{cond}");
     }
 }
+
+#[test]
+fn a_body_compares_with_the_collation_of_the_call() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    s.simple_query(
+        "CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+         CREATE TABLE ct(t text COLLATE ci, u text);
+         INSERT INTO ct VALUES ('Abc', 'abc'), ('b', 'B');
+         CREATE FUNCTION eq(text, text) RETURNS bool LANGUAGE sql AS 'select $1 = $2';
+         CREATE FUNCTION eqv(text, text) RETURNS bool LANGUAGE sql AS 'select $1 = $2 limit 1';
+         CREATE FUNCTION ap(text) RETURNS text LANGUAGE sql AS $$select $1 || 'x'$$;
+         CREATE FUNCTION idt(text) RETURNS text LANGUAGE sql AS 'select $1';
+         CREATE FUNCTION cnt(text) RETURNS bigint LANGUAGE sql AS 'select count(*) from ct where u = $1'",
+    )
+    .expect("setup");
+    let query = "SELECT eq(t, 'ABC'), eq(u, 'ABC'), eqv(t, 'ABC'), eqv(u, 'ABC'), eq(u, 'ABC' COLLATE ci), ap(t) = 'ABCX',
+                        ap(u) = 'ABCX', idt(t) = 'ABC', cnt(t) FROM ct WHERE u = 'abc'";
+    let expected = [true, false, true, false, true, true, false, true].map(Datum::Bool);
+    let [row] = &rows(&mut s, query)[..] else { panic!("one row") };
+    assert_eq!(row[..8], expected);
+    assert_eq!(row[8], Datum::Int8(1));
+    assert_eq!(
+        plan(&mut s, "VERBOSE, ", "SELECT eq(t, 'ABC'), eqv(t, 'ABC'), ap(t) = 'ABCX', ap(u) = 'ABCX', idt(t) FROM ct")[1],
+        "  Output: (t = 'ABC'::text), eqv(t, 'ABC'::text), ((t || 'x'::text) = 'ABCX'::text), ((u || 'x'::text) = 'ABCX'::text), t"
+    );
+}

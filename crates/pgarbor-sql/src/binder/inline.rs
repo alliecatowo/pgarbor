@@ -9,7 +9,7 @@ use pgarbor_types::{oids, TypeId};
 
 use super::coerce;
 use super::context::{BindContext, Binder, BoundArg};
-use super::routine::bind_body_statement;
+use super::routine::bind_called_statement;
 use super::rule_walk::walk_query;
 use super::scope::shift_levels;
 use crate::ir::{
@@ -134,7 +134,9 @@ fn analyze_statement(b: &mut Binder, f: &Function, call: &FuncCallExpr) -> Resul
     let _stored = f.sql_body.as_ref().map(|body| {
         (env.enter_stored(&body.sql, &body.depends_on), env.enter_stored_casts(body))
     });
-    bind_body_statement(b, &actual, statement, false).map(Some)
+    // PG gives a call whose arguments conflict no collation: its parameters have that of their type.
+    let collation = if call.input_collation == oids::INDETERMINATE_COLLATION { 0 } else { call.input_collation };
+    bind_called_statement(b, &actual, statement, false, collation).map(Some)
 }
 
 /// The type the body's value must have: the declared result, or its own type when that is polymorphic.
@@ -179,27 +181,24 @@ pub struct InlinedBody {
     pub notices: Vec<PgError>,
 }
 
-/// The body that replaces `call` of `f`, whose result has type `result`. `ctx` is the context of the calling
+/// The body that replaces `call` of `f`, whose result has type `result` and collation `collation`. `ctx` is the context of the calling
 /// statement.
 pub fn inlined_body(
     ctx: &BindContext,
     f: &Function,
     call: &FuncCallExpr,
     result: TypeId,
+    collation: Oid,
     purpose: Purpose,
 ) -> Result<Option<InlinedBody>> {
     if !is_candidate(f) || !may_execute(ctx, f)? {
-        return Ok(None);
-    }
-    // The body would have to be analyzed with the collation of the call.
-    if !matches!(call.input_collation, 0 | oids::DEFAULT_COLLATION) {
         return Ok(None);
     }
     let source = SourceMap::new(&f.body);
     let mut b = Binder::new(ctx, &source);
     let Some(value) = body_value(&mut b, f, call, purpose)? else { return Ok(None) };
     // The result of a call has the collation of the call, not one the body names.
-    if value.ty.oid != result.oid || value.collation != 0 || value.explicit_result_collation().is_some() {
+    if value.ty.oid != result.oid || value.collation != collation || value.explicit_result_collation().is_some() {
         return Ok(None);
     }
     // Positions in the body mean nothing in the calling statement.

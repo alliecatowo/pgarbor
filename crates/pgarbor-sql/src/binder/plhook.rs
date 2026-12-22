@@ -16,7 +16,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use pgarbor_common::{PgError, Result, SqlState};
+use pgarbor_common::{Oid, PgError, Result, SqlState};
 
 use super::context::{BindContext, BindOutput};
 use crate::ir::{BoundExpr, TransitionTable};
@@ -42,6 +42,11 @@ pub trait PlVarHook {
     /// Number of `$n` parameters; a higher number is 42P02 `there is no parameter $n`. `None`: no limit.
     fn param_count(&self) -> Option<u32> {
         None
+    }
+    /// Collation of the call, which the collatable parameters have instead of that of their type (PG
+    /// `sql_fn_make_param`). 0: none.
+    fn call_collation(&self) -> Oid {
+        0
     }
     /// The statement is bound to be stored as text (see `Binder::storing_definition`).
     fn storing_definition(&self) -> bool {
@@ -149,6 +154,11 @@ pub fn resolve_with_hook(
 /// `$n` limit of the routine whose statement has source `src` ([`PlVarHook::param_count`]).
 pub fn param_limit(src: &SourceMap) -> Option<u32> {
     with_hook(src, |h| Ok(h.param_count())).ok().flatten()
+}
+
+/// Collation of the call that runs the statement with source `src` ([`PlVarHook::call_collation`]).
+pub fn call_collation(src: &SourceMap) -> Oid {
+    with_hook(src, |h| Ok(Some(h.call_collation()))).ok().flatten().unwrap_or(0)
 }
 
 /// Whether the statement with source `src` is bound to be stored ([`PlVarHook::storing_definition`]).

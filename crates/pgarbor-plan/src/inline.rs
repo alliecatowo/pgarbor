@@ -62,7 +62,7 @@ impl<'a> FunctionInlining<'a> {
 }
 
 /// What replaces an operator whose function is written in SQL (`text || anynonarray`), as [`simplify_call`] does.
-pub(crate) fn simplify_operator(ctx: &PlanContext, op: &OpExpr, result: TypeId) -> Result<Option<BoundExpr>> {
+pub(crate) fn simplify_operator(ctx: &PlanContext, op: &OpExpr, result: TypeId, collation: Oid) -> Result<Option<BoundExpr>> {
     if !is_builtin_with_body(op.op.proc) {
         return Ok(None);
     }
@@ -81,18 +81,18 @@ pub(crate) fn simplify_operator(ctx: &PlanContext, op: &OpExpr, result: TypeId) 
         input_collation: op.op.collation,
         packed_arg: false,
     };
-    simplify_call(ctx, &call, result)
+    simplify_call(ctx, &call, result, collation)
 }
 
 /// What replaces a call of a function written in SQL with simplified arguments, simplified itself.
-pub(crate) fn simplify_call(ctx: &PlanContext, call: &FuncCallExpr, result: TypeId) -> Result<Option<BoundExpr>> {
+pub(crate) fn simplify_call(ctx: &PlanContext, call: &FuncCallExpr, result: TypeId, collation: Oid) -> Result<Option<BoundExpr>> {
     if call.retset || result.oid == oids::RECORD {
         return Ok(None);
     }
     if call.func < FIRST_NORMAL_OID {
         // Those of constants are computed by now, natively.
         let wanted = is_builtin_with_body(call.func);
-        return if wanted { inline(ctx, call, result, Purpose::Inline) } else { Ok(None) };
+        return if wanted { inline(ctx, call, result, collation, Purpose::Inline) } else { Ok(None) };
     }
     if call.strict && call.args.iter().any(|a| matches!(a.as_const(), Some(Datum::Null))) {
         return Ok(Some(BoundExpr::constant(Datum::Null, result)));
@@ -100,9 +100,9 @@ pub(crate) fn simplify_call(ctx: &PlanContext, call: &FuncCallExpr, result: Type
     // PostgreSQL runs an IMMUTABLE function on constants while it plans. A body that does not give a constant here is
     // left to the executor.
     if call.volatility == Volatility::Immutable && call.args.iter().all(|a| a.as_const().is_some()) {
-        return Ok(inline(ctx, call, result, Purpose::Evaluate)?.filter(|e| e.as_const().is_some()));
+        return Ok(inline(ctx, call, result, collation, Purpose::Evaluate)?.filter(|e| e.as_const().is_some()));
     }
-    inline(ctx, call, result, Purpose::Inline)
+    inline(ctx, call, result, collation, Purpose::Inline)
 }
 
 fn bind_context<'c>(ctx: &'c PlanContext, settings: BodySettings) -> BindContext<'c> {
@@ -149,7 +149,13 @@ pub(crate) fn plan_range_function(st: &mut PlannerState, funcs: &[RangeFunction]
     planned.map(Some)
 }
 
-fn inline(ctx: &PlanContext, call: &FuncCallExpr, result: TypeId, purpose: Purpose) -> Result<Option<BoundExpr>> {
+fn inline(
+    ctx: &PlanContext,
+    call: &FuncCallExpr,
+    result: TypeId,
+    collation: Oid,
+    purpose: Purpose,
+) -> Result<Option<BoundExpr>> {
     let Some(settings) = &ctx.functions.settings else { return Ok(None) };
     if ctx.functions.recursive.borrow().contains(call) {
         return Ok(None);
@@ -161,12 +167,16 @@ fn inline(ctx: &PlanContext, call: &FuncCallExpr, result: TypeId, purpose: Purpo
     let builtin = builtin_with_body(ctx.env, call.func);
     let Some(f) = builtin.as_ref().or_else(|| ctx.env.snapshot().function(call.func)) else { return Ok(None) };
     let bind = bind_context(ctx, settings()?);
-    let Some(body) = inlined_body(&bind, f, call, result, purpose)? else { return Ok(None) };
+    let Some(body) = inlined_body(&bind, f, call, result, collation, purpose)? else { return Ok(None) };
     if !arguments_fit(ctx, &body.value, &call.args) {
         return Ok(None);
     }
-    ctx.notices.borrow_mut().extend(body.notices);
     let value = put_arguments(body.value, &call.args)?;
+    // The body can be an argument alone, with a collation of its own.
+    if value.collation != collation {
+        return Ok(None);
+    }
+    ctx.notices.borrow_mut().extend(body.notices);
     ctx.functions.active.borrow_mut().push(call.func);
     let simplified = simplify_node(ctx, value);
     ctx.functions.active.borrow_mut().pop();
