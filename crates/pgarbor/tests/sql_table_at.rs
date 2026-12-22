@@ -36,7 +36,7 @@ fn reads_the_other_branch_with_its_columns() {
     let joined = rows(&mut main, "SELECT t.id FROM t LEFT JOIN pgarbor_table_at('dev', 'public.t') d USING (id) WHERE d.id IS NULL");
     assert_eq!(joined, vec![vec![int(2)]]);
     assert_eq!(rows(&mut main, "SELECT count(m) FROM pgarbor_table_at('dev', 't')"), vec![vec![Datum::Int8(1)]]);
-    // Uncommitted work on the other branch is not visible, and more rows than one batch arrive.
+    // Uncommitted work on the other branch is not visible, and many rows arrive.
     execute(&mut dev, "BEGIN");
     execute(&mut dev, "INSERT INTO t SELECT g, 'ok' FROM generate_series(10, 2500) g");
     assert_eq!(rows(&mut main, "SELECT count(*) FROM pgarbor_table_at('dev', 't')"), vec![vec![Datum::Int8(1)]]);
@@ -278,4 +278,14 @@ fn a_row_limit_stops_the_branch_reader() {
     execute(&mut main, "COMMIT");
     execute(&mut dev, "CREATE VIEW v AS SELECT 10 / (id - 2000) AS x FROM t");
     fails(&mut main, "SELECT count(*) FROM pgarbor_table_at('dev', 'v')", "22012", "division by zero");
+}
+
+#[test]
+fn an_error_on_a_later_row_waits_until_that_row_is_asked_for() {
+    let (db, mut main) = setup();
+    let mut dev = session(&db, "dev");
+    execute(&mut dev, "CREATE VIEW v AS SELECT 10 / (2 - id) AS x FROM t");
+    execute(&mut main, "CREATE VIEW v AS SELECT 0 AS x");
+    assert_eq!(rows(&mut main, "SELECT * FROM pgarbor_table_at('dev', 'v') LIMIT 1"), vec![vec![int(10)]]);
+    fails(&mut main, "SELECT * FROM pgarbor_table_at('dev', 'v') LIMIT 2", "22012", "division by zero");
 }

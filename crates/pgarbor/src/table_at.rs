@@ -30,9 +30,6 @@ impl BranchCatalogs for Catalogs {
     }
 }
 
-/// Rows fetched between checks for a cancel request.
-const BATCH: usize = 1000;
-
 pub(crate) fn read(
     db: &Database,
     settings: Vec<(String, String)>,
@@ -60,7 +57,7 @@ pub(crate) fn read(
     // The caller waits for the reader from here on, which a lock cycle may run through.
     let serving = Serving::new(db, reader.handle.shared().id, caller.id);
     declare(&mut reader, request)?;
-    Ok(Box::new(Rows { reader: Some(reader), _serving: serving, caller: Arc::clone(caller), batch: Vec::new().into_iter() }))
+    Ok(Box::new(Rows { reader: Some(reader), _serving: serving, caller: Arc::clone(caller) }))
 }
 
 /// Keeps the reader and its caller one process to deadlock detection while this lives.
@@ -88,19 +85,19 @@ struct Rows {
     reader: Option<Session>,
     _serving: Serving,
     caller: Arc<pgarbor_core::SessionShared>,
-    batch: std::vec::IntoIter<Vec<Datum>>,
 }
 
 impl Rows {
-    fn refill(&mut self) -> Result<()> {
-        let Some(reader) = self.reader.as_mut() else { return Ok(()) };
+    /// Run the reader as far as its next row and no further (PG's demand-driven executor): an error,
+    /// a delay or any other effect of a later row waits until that row is asked for.
+    fn pull(&mut self) -> Result<Option<Vec<Datum>>> {
+        let Some(reader) = self.reader.as_mut() else { return Ok(None) };
         self.caller.interrupts.check()?;
-        let (rows, done) = reader.portal_rows("", BATCH)?;
-        self.batch = rows.into_iter();
+        let (rows, done) = reader.portal_rows("", 1)?;
         if done {
             self.reader = None;
         }
-        Ok(())
+        Ok(rows.into_iter().next())
     }
 }
 
@@ -108,14 +105,11 @@ impl Iterator for Rows {
     type Item = Result<Datum>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if let Some(row) = self.batch.next() {
-                return Some(Ok(Datum::Record(row)));
-            }
-            self.reader.as_ref()?;
-            if let Err(error) = self.refill() {
+        match self.pull() {
+            Ok(row) => row.map(|row| Ok(Datum::Record(row))),
+            Err(error) => {
                 self.reader = None;
-                return Some(Err(error));
+                Some(Err(error))
             }
         }
     }
