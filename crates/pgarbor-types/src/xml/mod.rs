@@ -256,6 +256,23 @@ pub fn map_name(ident: &str, fully_escaped: bool, escape_period: bool) -> String
     out
 }
 
+/// PG `map_xml_name_to_sql_identifier`: each `_xHHHH_` becomes its character, the rest is copied.
+pub fn unmap_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut rest = name;
+    while let Some(c) = rest.chars().next() {
+        let escaped = rest
+            .strip_prefix("_x")
+            .and_then(|r| Some((r.get(..4)?, r.get(4..)?.strip_prefix('_')?)))
+            .filter(|(hex, _)| hex.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|(hex, tail)| Some((char::from_u32(u32::from_str_radix(hex, 16).ok()?)?, tail)));
+        let (c, tail) = escaped.unwrap_or_else(|| (c, &rest[c.len_utf8()..]));
+        out.push(c);
+        rest = tail;
+    }
+    out
+}
+
 /// `xmlcomment(text)`.
 pub fn comment(text: &str) -> Result<String> {
     if text.contains("--") || text.ends_with('-') {

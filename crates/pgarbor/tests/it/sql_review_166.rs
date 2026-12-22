@@ -190,3 +190,16 @@ fn xml_names_holding_control_characters_keep_their_fields_apart() {
     let table=format!("SELECT {name} FROM XMLTABLE('/r' PASSING ('<r/>'::xml) COLUMNS {name} int PATH 'none' DEFAULT 3)");
     assert_eq!(rows(&mut s,&table),vec![vec![Datum::Int4(3)]]);
 }
+
+#[test]
+fn deparsed_xml_names_are_the_sql_labels() {
+    let (_db,mut s)=setup();
+    execute(&mut s,"CREATE VIEW v AS SELECT XMLELEMENT(NAME \"a b\", XMLATTRIBUTES(1 AS \"c d\", 2 AS _xml), 'z') e, XMLFOREST(1 AS \"e f\", 2 AS x_x0041_) f, XMLPI(NAME \"_x0041_\") p");
+    let definition=rows(&mut s,"SELECT pg_get_viewdef('v')");
+    let Datum::Text(definition)=&definition[0][0] else { panic!("expected view text") };
+    for label in ["NAME \"a b\"","1 AS \"c d\", 2 AS _xml","1 AS \"e f\", 2 AS x_x0041_","NAME _x0041_"] {
+        assert!(definition.contains(label),"{label}: {definition}");
+    }
+    execute(&mut s,&format!("CREATE VIEW restored AS {definition}"));
+    assert_eq!(rows(&mut s,"SELECT e::text,f::text,p::text FROM restored"),rows(&mut s,"SELECT e::text,f::text,p::text FROM v"));
+}
