@@ -79,6 +79,29 @@ pub fn check(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
             }
         }
     }
+    // gram.y `into_clause` / `insert_target`: the relation name after `INTO [TEMP] [TABLE]` is a
+    // qualified name, which a reserved word cannot begin (`MERGE INTO ONLY t` is the exception).
+    for i in 0..sig.len() {
+        if word(i) != "INTO" {
+            continue;
+        }
+        let mut k = i + 1;
+        while matches!(word(k).as_str(), "TEMP" | "TEMPORARY" | "LOCAL" | "GLOBAL" | "UNLOGGED" | "TABLE") {
+            k += 1;
+        }
+        let name = word(k);
+        if !name.is_empty() && name != "ONLY" && is_reserved(&name.to_ascii_lowercase()) {
+            return Err(at_token(sig[k], src));
+        }
+    }
+    // gram.y `CreateMatViewStmt` is `CREATE OptNoLog MATERIALIZED VIEW`: no TEMP, no OR REPLACE.
+    if word(0) == "CREATE" {
+        if let Some(m) = (1..5).find(|&i| word(i) == "MATERIALIZED" && word(i + 1) == "VIEW") {
+            if (1..m).any(|i| matches!(word(i).as_str(), "TEMP" | "TEMPORARY")) {
+                return Err(at_token(sig[m], src));
+            }
+        }
+    }
     // PostgreSQL gram.y does not have the SQL-standard window null-treatment clause.
     for i in 0..sig.len().saturating_sub(1) {
         // `SELECT select`, `SELECT where`, ...: a reserved word that cannot begin a target list.
@@ -483,6 +506,8 @@ mod tests {
 
     #[test]
     fn reserved_keyword_channel_is_syntax_error() {
+        assert_eq!(reject("SELECT 1 AS x INTO UNION SELECT 2"), ("syntax error at or near \"UNION\"".into(), Some(20)));
+        assert_eq!(reject("CREATE TEMP MATERIALIZED VIEW m AS SELECT 1"), ("syntax error at or near \"MATERIALIZED\"".into(), Some(13)));
         assert_eq!(reject("LISTEN select"), ("syntax error at or near \"select\"".into(), Some(8)));
         assert_eq!(reject("NOTIFY select"), ("syntax error at or near \"select\"".into(), Some(8)));
         assert_eq!(reject("UNLISTEN select"), ("syntax error at or near \"select\"".into(), Some(10)));
