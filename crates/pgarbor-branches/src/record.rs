@@ -1,11 +1,11 @@
 //! `BranchRecord`: the value stored under directory key `B` + branch_id (ARCHITECTURE §6).
 //! Lease BR-01 (`encode`, `decode`). Everything else here is implemented.
 //!
-//! # Byte format v1 (CONTRACT, little-endian, no padding)
+//! # Byte format (CONTRACT, little-endian, no padding)
 //!
 //! ```text
 //! off  len  field
-//! 0    1    record_version = 1 (RECORD_FORMAT_VERSION)
+//! 0    1    record_version: 1, or 2 when the fork section below is present
 //! 1    16   id
 //! 17   1    state: 0 = Active, 1 = Deleted
 //! 18   1    flags: bit0 = has_parent, bit1 = roots_retained (Deleted only; see below); other bits 0
@@ -23,16 +23,28 @@
 //!             2 label_len (u16) | label bytes | 8 root | 8 created_seq | 8 created_unix_ms | 1 kind
 //! ..   4    database_count (u32), then per extra database:
 //!             4 db_oid (u32) | 8 root
+//! ..        version 2 only: the fork point of the branch, then one per snapshot (snapshot order), each:
+//!             1 tag: 0 = not recorded, 1 = retained, 2 = released
+//!             tags 1 and 2: 16 source branch id | 8 seq | 8 unix_ms
+//!             tag 1: 8 root | 4 database_count (u32) | per extra database: 4 db_oid | 8 root
+//!             tag 2: 8 released_unix_ms
 //! end       no trailing bytes allowed
 //! ```
 //!
+//! Version 2 is version 1 plus the fork section (amendment pgarbor-branches-04). `encode` writes
+//! version 1 whenever no fork point is recorded, so a file without branches is unchanged and both
+//! versions are read forever. Binaries that know only version 1 refuse a version 2 record, which
+//! they must: their `compact` would drop the pages of a fork point they cannot see.
+//!
 //! Decoding rules (each violation → XX001 via `error::directory_corrupt("<reason>")`, never panic):
-//! 1. empty input → "empty branch record"; version != 1 → `error::unsupported_record_format(v)`;
+//! 1. empty input → "empty branch record"; version not 1 or 2 → `error::unsupported_record_format(v)`;
 //! 2. truncated anywhere → "truncated branch record";
 //! 3. state byte > 1, unknown flag bits, has_parent=0 with non-zero parent bytes,
 //!    snapshot kind > 2, non-UTF-8 name/label, trailing bytes → "invalid branch record: <what>";
 //! 4. Active with deleted_at_seq != 0, or roots_retained set while Active → invalid;
-//! 5. extra database oid == 5 (`POSTGRES_DATABASE_OID`) or duplicated oid → invalid;
+//! 5. extra database oid == 5 (`POSTGRES_DATABASE_OID`) or duplicated oid → invalid, also inside a
+//!    fork point; an unknown fork tag, a fork point without a parent, or a retained fork point on a
+//!    tombstone whose roots were dropped → invalid;
 //! 6. `decode(encode(r)) == r` for every record satisfying `BranchRecord::validate`.
 //!
 //! Deleted branches: `roots_retained = true` means the tombstone still holds its roots (restorable;
@@ -47,8 +59,10 @@
 use crate::error;
 use pgarbor_common::{BranchId, CommitSeq, Oid, PageId, PgError, Result};
 
-/// Current record format version byte.
-pub const RECORD_FORMAT_VERSION: u8 = 1;
+/// Record format version without fork points; still written for records that have none.
+pub const RECORD_FORMAT_VERSION_V1: u8 = 1;
+/// Current (highest) record format version: version 1 plus the fork section.
+pub const RECORD_FORMAT_VERSION: u8 = 2;
 /// PostgreSQL's `postgres` database OID (pg_database.oid in a fresh PG18 cluster).
 pub const POSTGRES_DATABASE_OID: Oid = 5;
 /// Per-branch named snapshot limit (54000 beyond it).
@@ -114,6 +128,9 @@ pub struct NamedSnapshot {
     pub created_seq: CommitSeq,
     pub created_unix_ms: u64,
     pub kind: SnapshotKind,
+    /// Fork point of the branch when the snapshot was taken, so that resetting to the snapshot also
+    /// brings back the state its changes are measured from. `None` when it was not known.
+    pub fork: Option<ForkPoint>,
 }
 
 // CONTRACT
@@ -125,9 +142,84 @@ pub struct DatabaseRoot {
 }
 
 // CONTRACT
+/// The state a branch started from (amendment pgarbor-branches-04): what "changed since the fork" is
+/// measured against. Set when the branch is created and again when it is reset to its parent or to
+/// another branch.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ForkPoint {
+    /// The branch the state was taken from (the parent, except after a reset to another branch).
+    pub source: BranchId,
+    /// Commit that made the fork. Nothing the source committed after it is part of the fork point.
+    pub seq: CommitSeq,
+    pub unix_ms: u64,
+    pub base: ForkBase,
+}
+
+// CONTRACT
+/// Whether the data of a [`ForkPoint`] is still in the file.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForkBase {
+    /// The roots are kept alive by the branch and can be read.
+    Retained { root: PageId, databases: Vec<DatabaseRoot> },
+    /// The user gave the space back (`ops::release_fork`); only the facts of the fork remain.
+    Released { released_unix_ms: u64 },
+}
+
+// CONTRACT
+/// What is known about where a branch was forked ([`BranchRecord::fork_status`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ForkStatus {
+    /// The branch has no parent.
+    NoParent,
+    /// The branch was first changed by a PGArbor version that did not record fork points.
+    NotRecorded,
+    /// Recorded; `ForkPoint::base` says whether the data is still there.
+    Recorded(ForkPoint),
+}
+
+impl ForkPoint {
+    /// Root of logical database `db_oid` at the fork; `None` when released or when the database did
+    /// not exist.
+    pub fn database_root(&self, db_oid: Oid) -> Option<PageId> {
+        match &self.base {
+            ForkBase::Retained { root, .. } if db_oid == POSTGRES_DATABASE_OID => Some(*root),
+            ForkBase::Retained { databases, .. } => databases.iter().find(|d| d.db_oid == db_oid).map(|d| d.root),
+            ForkBase::Released { .. } => None,
+        }
+    }
+
+    pub fn is_retained(&self) -> bool {
+        matches!(self.base, ForkBase::Retained { .. })
+    }
+
+    /// Every root the fork point holds, for `BranchRootResolver::remap` (`live_roots` order).
+    pub(crate) fn roots_mut(&mut self) -> Vec<&mut PageId> {
+        match &mut self.base {
+            ForkBase::Retained { root, databases } => {
+                std::iter::once(root).chain(databases.iter_mut().map(|d| &mut d.root)).collect()
+            }
+            ForkBase::Released { .. } => Vec::new(),
+        }
+    }
+
+    /// Append the non-NONE roots with their GC labels (`<prefix> fork point[ database <oid>]`).
+    fn push_live_roots(&self, prefix: &str, out: &mut Vec<(String, PageId)>) {
+        if let ForkBase::Retained { root, databases } = &self.base {
+            if !root.is_none() {
+                out.push((format!("{prefix} fork point"), *root));
+            }
+            for d in databases.iter().filter(|d| !d.root.is_none()) {
+                out.push((format!("{prefix} fork point database {}", d.db_oid), d.root));
+            }
+        }
+    }
+}
+
+// CONTRACT
 /// One branch (ARCHITECTURE §6 field list plus the amendment `pgarbor-branches-01` fields:
 /// `updated_unix_ms`, `generation`, `deleted_at_seq`, `deleted_unix_ms`, `roots_retained`,
-/// `extra_databases`, typed snapshots).
+/// `extra_databases`, typed snapshots; and `pgarbor-branches-04`: `fork`).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct BranchRecord {
     pub id: BranchId,
@@ -147,10 +239,13 @@ pub struct BranchRecord {
     pub roots_retained: bool,
     pub snapshots: Vec<NamedSnapshot>,
     pub extra_databases: Vec<DatabaseRoot>,
+    /// The stored fork point. Read it through [`BranchRecord::fork_status`], which also covers
+    /// records of older files.
+    pub fork: Option<ForkPoint>,
 }
 
 impl BranchRecord {
-    /// A fresh active record (generation 1, no snapshots, no extra databases).
+    /// A fresh active record (generation 1, no snapshots, no extra databases, no fork point).
     pub fn new_active(
         id: BranchId,
         name: &str,
@@ -175,6 +270,35 @@ impl BranchRecord {
             roots_retained: false,
             snapshots: Vec::new(),
             extra_databases: Vec::new(),
+            fork: None,
+        }
+    }
+
+    /// Where this branch was forked. A record of an older file has no stored fork point, but as long
+    /// as nothing was committed to the branch since it was created, its own roots still are the fork
+    /// point.
+    pub fn fork_status(&self) -> ForkStatus {
+        let Some(parent) = self.parent else { return ForkStatus::NoParent };
+        if let Some(f) = &self.fork {
+            return ForkStatus::Recorded(f.clone());
+        }
+        if !self.holds_roots() || self.head_seq != self.created_at_seq {
+            return ForkStatus::NotRecorded;
+        }
+        ForkStatus::Recorded(ForkPoint {
+            source: parent,
+            seq: self.created_at_seq,
+            unix_ms: self.created_unix_ms,
+            base: ForkBase::Retained { root: self.data_root, databases: self.extra_databases.clone() },
+        })
+    }
+
+    /// The fork point of [`BranchRecord::fork_status`], if there is one. Everything that is about to
+    /// replace the roots stores this first, so an older record keeps its fork point from then on.
+    pub fn known_fork(&self) -> Option<ForkPoint> {
+        match self.fork_status() {
+            ForkStatus::Recorded(f) => Some(f),
+            ForkStatus::NoParent | ForkStatus::NotRecorded => None,
         }
     }
 
@@ -211,19 +335,35 @@ impl BranchRecord {
     }
 
     /// Every non-NONE root this record keeps alive, with GC labels:
-    /// `branch <name>`, `branch <name> database <oid>`, `branch <name> snapshot <label>`;
+    /// `branch <name>`, `branch <name> database <oid>`, `branch <name> snapshot <label>`, then the
+    /// retained fork points (`branch <name> fork point`, `branch <name> snapshot <label> fork point`);
     /// for a retained tombstone the prefix is `deleted branch <name> (<id>)` instead of
     /// `branch <name>`. Dropped tombstones yield nothing.
     pub fn live_roots(&self) -> Vec<(String, PageId)> {
-        if !self.is_active() && !self.roots_retained {
-            return Vec::new();
-        }
-        let prefix = if self.is_active() {
+        let mut out = self.data_roots();
+        out.extend(self.fork_roots());
+        out
+    }
+
+    fn holds_roots(&self) -> bool {
+        self.is_active() || self.roots_retained
+    }
+
+    fn root_label(&self) -> String {
+        if self.is_active() {
             format!("branch {}", self.name)
         } else {
             format!("deleted branch {} ({})", self.name, self.id)
-        };
+        }
+    }
+
+    /// The part of `live_roots` that is the branch's data: databases and snapshots.
+    pub(crate) fn data_roots(&self) -> Vec<(String, PageId)> {
         let mut out = Vec::new();
+        if !self.holds_roots() {
+            return out;
+        }
+        let prefix = self.root_label();
         if !self.data_root.is_none() {
             out.push((prefix.clone(), self.data_root));
         }
@@ -240,6 +380,25 @@ impl BranchRecord {
         out
     }
 
+    /// The part of `live_roots` that is kept only to answer "what changed since the fork"
+    /// (`ops::release_fork` gives it up).
+    pub(crate) fn fork_roots(&self) -> Vec<(String, PageId)> {
+        let mut out = Vec::new();
+        if !self.holds_roots() {
+            return out;
+        }
+        let prefix = self.root_label();
+        if let Some(f) = &self.fork {
+            f.push_live_roots(&prefix, &mut out);
+        }
+        for s in &self.snapshots {
+            if let Some(f) = &s.fork {
+                f.push_live_roots(&format!("{prefix} snapshot {}", s.label), &mut out);
+            }
+        }
+        out
+    }
+
     /// Structural invariants (the ones `decode` enforces) as an error message, `None` if valid.
     pub fn validate(&self) -> Option<String> {
         if self.name.len() > u16::MAX as usize {
@@ -248,16 +407,27 @@ impl BranchRecord {
         if self.is_active() && (self.deleted_at_seq.0 != 0 || self.roots_retained) {
             return Some("active record with deletion fields".into());
         }
-        let mut seen = std::collections::HashSet::new();
-        for d in &self.extra_databases {
-            if d.db_oid == POSTGRES_DATABASE_OID || !seen.insert(d.db_oid) {
-                return Some(format!("bad extra database oid {}", d.db_oid));
+        if let Some(msg) = bad_database_list(&self.extra_databases) {
+            return Some(msg);
+        }
+        for f in self.fork.iter().chain(self.snapshots.iter().filter_map(|s| s.fork.as_ref())) {
+            if self.parent.is_none() {
+                return Some("fork point without a parent".into());
+            }
+            if let ForkBase::Retained { databases, .. } = &f.base {
+                if !self.is_active() && !self.roots_retained {
+                    return Some("retained fork point on a dropped branch".into());
+                }
+                if let Some(msg) = bad_database_list(databases) {
+                    return Some(msg);
+                }
             }
         }
         None
     }
 
-    /// Serialize per the v1 byte format in the module docs.
+    /// Serialize per the byte format in the module docs: version 2 when a fork point is recorded,
+    /// else version 1.
     /// Errors: `validate()` failure → `PgError::internal("invalid branch record: <msg>")`.
     pub fn encode(&self) -> Result<Vec<u8>> {
         if let Some(msg) = self.validate() {
@@ -279,7 +449,8 @@ impl BranchRecord {
                 + 4
                 + self.extra_databases.len() * DATABASE_ENTRY_LEN,
         );
-        out.push(RECORD_FORMAT_VERSION);
+        let has_forks = self.fork.is_some() || self.snapshots.iter().any(|s| s.fork.is_some());
+        out.push(if has_forks { RECORD_FORMAT_VERSION } else { RECORD_FORMAT_VERSION_V1 });
         out.extend_from_slice(&self.id.0);
         out.push(match self.state {
             BranchState::Active => 0,
@@ -320,20 +491,22 @@ impl BranchRecord {
             out.push(s.kind.to_byte());
         }
 
-        out.extend_from_slice(&database_count.to_le_bytes());
-        for d in &self.extra_databases {
-            out.extend_from_slice(&d.db_oid.to_le_bytes());
-            out.extend_from_slice(&d.root.0.to_le_bytes());
+        encode_databases(&mut out, database_count, &self.extra_databases);
+        if has_forks {
+            encode_fork(&mut out, self.fork.as_ref())?;
+            for s in &self.snapshots {
+                encode_fork(&mut out, s.fork.as_ref())?;
+            }
         }
         Ok(out)
     }
 
-    /// Parse per the v1 byte format and decoding rules in the module docs.
+    /// Parse per the byte format and decoding rules in the module docs.
     pub fn decode(bytes: &[u8]) -> Result<BranchRecord> {
         let Some(&version) = bytes.first() else {
             return Err(corrupt("empty branch record"));
         };
-        if version != RECORD_FORMAT_VERSION {
+        if version != RECORD_FORMAT_VERSION_V1 && version != RECORD_FORMAT_VERSION {
             return Err(error::unsupported_record_format(version));
         }
         let mut c = Cursor::new(bytes);
@@ -381,15 +554,16 @@ impl BranchRecord {
             let kind_byte = c.u8()?;
             let kind = SnapshotKind::from_byte(kind_byte)
                 .ok_or_else(|| invalid_record(format!("unknown snapshot kind {kind_byte}")))?;
-            snapshots.push(NamedSnapshot { label, root, created_seq, created_unix_ms, kind });
+            snapshots.push(NamedSnapshot { label, root, created_seq, created_unix_ms, kind, fork: None });
         }
 
-        let database_count = usize::try_from(c.u32()?).unwrap_or(usize::MAX);
-        let mut extra_databases = Vec::with_capacity(database_count.min(c.remaining() / DATABASE_ENTRY_LEN));
-        for _ in 0..database_count {
-            let db_oid = c.u32()?;
-            let root = PageId(c.u64()?);
-            extra_databases.push(DatabaseRoot { db_oid, root });
+        let extra_databases = decode_databases(&mut c)?;
+        let mut fork = None;
+        if version == RECORD_FORMAT_VERSION {
+            fork = decode_fork(&mut c)?;
+            for s in snapshots.iter_mut() {
+                s.fork = decode_fork(&mut c)?;
+            }
         }
 
         if c.remaining() != 0 {
@@ -412,8 +586,9 @@ impl BranchRecord {
             roots_retained,
             snapshots,
             extra_databases,
+            fork,
         };
-        // Rules 4 and 5 (active-with-deletion fields, bad or duplicate extra database oids).
+        // Rules 4 and 5 (active-with-deletion fields, bad database lists, misplaced fork points).
         if let Some(msg) = record.validate() {
             return Err(invalid_record(msg));
         }
@@ -426,7 +601,79 @@ pub fn corrupt(what: impl AsRef<str>) -> PgError {
     error::directory_corrupt(what)
 }
 
-/// Fixed-size prefix of a v1 record up to and excluding `name_len` (version..deleted_unix_ms).
+const FORK_NOT_RECORDED: u8 = 0;
+const FORK_RETAINED: u8 = 1;
+const FORK_RELEASED: u8 = 2;
+
+/// Why a database list is invalid (rule 5), `None` if it is fine.
+fn bad_database_list(databases: &[DatabaseRoot]) -> Option<String> {
+    let mut seen = std::collections::HashSet::new();
+    databases
+        .iter()
+        .find(|d| d.db_oid == POSTGRES_DATABASE_OID || !seen.insert(d.db_oid))
+        .map(|d| format!("bad extra database oid {}", d.db_oid))
+}
+
+fn encode_databases(out: &mut Vec<u8>, count: u32, databases: &[DatabaseRoot]) {
+    out.extend_from_slice(&count.to_le_bytes());
+    for d in databases {
+        out.extend_from_slice(&d.db_oid.to_le_bytes());
+        out.extend_from_slice(&d.root.0.to_le_bytes());
+    }
+}
+
+fn decode_databases(c: &mut Cursor<'_>) -> Result<Vec<DatabaseRoot>> {
+    let count = usize::try_from(c.u32()?).unwrap_or(usize::MAX);
+    let mut out = Vec::with_capacity(count.min(c.remaining() / DATABASE_ENTRY_LEN));
+    for _ in 0..count {
+        let db_oid = c.u32()?;
+        let root = PageId(c.u64()?);
+        out.push(DatabaseRoot { db_oid, root });
+    }
+    Ok(out)
+}
+
+fn encode_fork(out: &mut Vec<u8>, fork: Option<&ForkPoint>) -> Result<()> {
+    let Some(f) = fork else {
+        out.push(FORK_NOT_RECORDED);
+        return Ok(());
+    };
+    out.push(if f.is_retained() { FORK_RETAINED } else { FORK_RELEASED });
+    out.extend_from_slice(&f.source.0);
+    out.extend_from_slice(&f.seq.0.to_le_bytes());
+    out.extend_from_slice(&f.unix_ms.to_le_bytes());
+    match &f.base {
+        ForkBase::Retained { root, databases } => {
+            let count = u32::try_from(databases.len())
+                .map_err(|_| PgError::internal("invalid branch record: too many databases"))?;
+            out.extend_from_slice(&root.0.to_le_bytes());
+            encode_databases(out, count, databases);
+        }
+        ForkBase::Released { released_unix_ms } => out.extend_from_slice(&released_unix_ms.to_le_bytes()),
+    }
+    Ok(())
+}
+
+fn decode_fork(c: &mut Cursor<'_>) -> Result<Option<ForkPoint>> {
+    let tag = c.u8()?;
+    if tag == FORK_NOT_RECORDED {
+        return Ok(None);
+    }
+    if tag != FORK_RETAINED && tag != FORK_RELEASED {
+        return Err(invalid_record(format!("unknown fork point tag {tag}")));
+    }
+    let source = BranchId(c.array()?);
+    let seq = CommitSeq(c.u64()?);
+    let unix_ms = c.u64()?;
+    let base = if tag == FORK_RETAINED {
+        ForkBase::Retained { root: PageId(c.u64()?), databases: decode_databases(c)? }
+    } else {
+        ForkBase::Released { released_unix_ms: c.u64()? }
+    };
+    Ok(Some(ForkPoint { source, seq, unix_ms, base }))
+}
+
+/// Fixed-size prefix of a record up to and excluding `name_len` (version..deleted_unix_ms).
 const FIXED_PREFIX_LEN: usize = 99;
 /// Smallest possible snapshot entry: label_len(2) + root(8) + created_seq(8) + created_unix_ms(8) + kind(1).
 const MIN_SNAPSHOT_LEN: usize = 27;
@@ -517,6 +764,7 @@ mod tests {
                 created_seq: CommitSeq(6),
                 created_unix_ms: 1100,
                 kind: SnapshotKind::User,
+                fork: None,
             },
             NamedSnapshot {
                 label: "reset.1".into(),
@@ -524,6 +772,7 @@ mod tests {
                 created_seq: CommitSeq(7),
                 created_unix_ms: 1200,
                 kind: SnapshotKind::ResetRecovery,
+                fork: None,
             },
             NamedSnapshot {
                 label: "inherit/é".into(),
@@ -531,6 +780,7 @@ mod tests {
                 created_seq: CommitSeq(8),
                 created_unix_ms: 1300,
                 kind: SnapshotKind::Inherited,
+                fork: None,
             },
         ];
         r.extra_databases = vec![
@@ -618,10 +868,131 @@ mod tests {
     #[test]
     fn wrong_version_message() {
         let mut b = minimal_record().encode().expect("encode");
-        b[0] = 2;
-        let err = BranchRecord::decode(&b).expect_err("version 2");
+        b[0] = 3;
+        let err = BranchRecord::decode(&b).expect_err("version 3");
         assert_eq!(err.sqlstate, SqlState::DATA_CORRUPTED);
-        assert_eq!(err.message, "unsupported branch record format version 2");
+        assert_eq!(err.message, "unsupported branch record format version 3");
+        assert_eq!(err.hint.as_deref(), Some("This file was written by a newer PGArbor."));
+    }
+
+    fn retained(root: u64) -> ForkPoint {
+        ForkPoint {
+            source: bid(9),
+            seq: CommitSeq(5),
+            unix_ms: 1000,
+            base: ForkBase::Retained {
+                root: PageId(root),
+                databases: vec![DatabaseRoot { db_oid: 16384, root: PageId(root + 1) }],
+            },
+        }
+    }
+
+    fn released() -> ForkPoint {
+        ForkPoint { base: ForkBase::Released { released_unix_ms: 1700 }, ..retained(0) }
+    }
+
+    /// `full_record` with a fork point on the branch and a different one on two of its snapshots.
+    fn forked_record() -> BranchRecord {
+        let mut r = full_record();
+        r.fork = Some(retained(30));
+        r.snapshots[0].fork = Some(retained(40));
+        r.snapshots[2].fork = Some(released());
+        r
+    }
+
+    #[test]
+    fn records_without_a_fork_point_keep_the_version_1_bytes() {
+        // `full_record` laid out by hand from the version 1 table in the module docs.
+        const V1: &str = concat!(
+            "01010101010101010101010101010101010001090909090909090909090909090909092a0000000000000005000000000000",
+            "000c00000000000000e803000000000000dc050000000000000400000000000000000000000000000000000000000000000b",
+            "00666561747572652f782d310300000006006265666f72650a0000000000000006000000000000004c040000000000000007",
+            "0072657365742e310b000000000000000700000000000000b004000000000000010a00696e68657269742fc3a90c00000000",
+            "000000080000000000000014050000000000000202000000004000001400000000000000014000000000000000000000",
+        );
+        let b = full_record().encode().expect("encode");
+        let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+        assert_eq!(hex, V1);
+        assert_eq!(BranchRecord::decode(&b).expect("decode"), full_record());
+    }
+
+    #[test]
+    fn roundtrip_fork_points() {
+        let r = forked_record();
+        let b = r.encode().expect("encode");
+        assert_eq!(b[0], 2);
+        roundtrip(&r);
+        // The part before the fork section is the version 1 record, apart from the version byte.
+        let v1 = full_record().encode().expect("encode v1");
+        assert_eq!(&b[1..v1.len()], &v1[1..]);
+
+        let mut r = full_record();
+        r.fork = Some(released());
+        roundtrip(&r);
+        for len in 0..b.len() {
+            let err = BranchRecord::decode(&b[..len]).expect_err("prefix must not decode");
+            assert_eq!(err.sqlstate, SqlState::DATA_CORRUPTED, "prefix length {len}");
+        }
+        let mut long = b.clone();
+        long.push(0);
+        assert_eq!(BranchRecord::decode(&long).expect_err("trailing").sqlstate, SqlState::DATA_CORRUPTED);
+        let mut bad_tag = b;
+        bad_tag[v1.len()] = 3;
+        let err = BranchRecord::decode(&bad_tag).expect_err("tag");
+        assert_eq!(err.message, "branch directory is corrupt: invalid branch record: unknown fork point tag 3");
+    }
+
+    #[test]
+    fn misplaced_fork_points_are_invalid() {
+        let mut r = minimal_record();
+        r.fork = Some(retained(30));
+        assert_eq!(r.validate().as_deref(), Some("fork point without a parent"));
+        let mut r = deleted_dropped_record();
+        r.fork = Some(retained(30));
+        assert_eq!(r.validate().as_deref(), Some("retained fork point on a dropped branch"));
+        let mut r = full_record();
+        let mut f = retained(30);
+        f.base = ForkBase::Retained {
+            root: PageId(1),
+            databases: vec![DatabaseRoot { db_oid: POSTGRES_DATABASE_OID, root: PageId(2) }],
+        };
+        r.fork = Some(f);
+        assert_eq!(r.validate().as_deref(), Some("bad extra database oid 5"));
+    }
+
+    #[test]
+    fn fork_status_of_older_records() {
+        assert_eq!(minimal_record().fork_status(), ForkStatus::NoParent);
+        // Written to since it was created: the fork point is gone.
+        assert_eq!(full_record().fork_status(), ForkStatus::NotRecorded);
+        // Untouched since it was created: the branch still is its fork point.
+        let r = BranchRecord::new_active(bid(1), "f", Some(bid(9)), PageId(42), CommitSeq(5), 1000);
+        match r.fork_status() {
+            ForkStatus::Recorded(f) => {
+                assert_eq!((f.source, f.seq, f.unix_ms), (bid(9), CommitSeq(5), 1000));
+                assert_eq!(f.database_root(POSTGRES_DATABASE_OID), Some(PageId(42)));
+            }
+            other => panic!("{other:?}"),
+        }
+        let mut dropped = r;
+        dropped.state = BranchState::Deleted;
+        dropped.data_root = PageId::NONE;
+        assert_eq!(dropped.fork_status(), ForkStatus::NotRecorded);
+    }
+
+    #[test]
+    fn retained_fork_points_are_live_roots() {
+        let roots = forked_record().live_roots();
+        let tail: Vec<(&str, u64)> = roots[5..].iter().map(|(l, r)| (l.as_str(), r.0)).collect();
+        assert_eq!(
+            tail,
+            vec![
+                ("branch feature/x-1 fork point", 30),
+                ("branch feature/x-1 fork point database 16384", 31),
+                ("branch feature/x-1 snapshot before fork point", 40),
+                ("branch feature/x-1 snapshot before fork point database 16384", 41),
+            ]
+        );
     }
 
     #[test]
@@ -676,6 +1047,7 @@ mod tests {
             created_seq: CommitSeq(3),
             created_unix_ms: 1,
             kind: SnapshotKind::User,
+            fork: None,
         });
         let mut b = r.encode().expect("encode");
         // kind byte is the 5th byte from the end (no extra databases follow the count of 0 at the end).

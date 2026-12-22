@@ -26,7 +26,7 @@ use crate::context::ExecContext;
 use crate::runtime::{Executor, Instrumented, PlanStream, RowSource, Runtime, SubPlanRt};
 use crate::tabledesc::{table_desc, TableDesc};
 use crate::{
-    modify, node_agg, node_basic, node_cte, node_func, node_hashjoin, node_join, node_lock, node_mergejoin, node_scan,
+    modify, node_agg, node_basic, node_bitmap, node_cte, node_func, node_hashjoin, node_join, node_lock, node_mergejoin, node_scan,
     node_setops, node_sort, node_window,
 };
 
@@ -73,6 +73,9 @@ pub fn build_node(b: &mut BuildCtx, node: &PlanNode) -> Result<Box<dyn RowSource
         NodeKind::Result(n) => node_scan::build_result(node, n, b),
         NodeKind::SeqScan(n) => node_scan::build_seq_scan(node, n, b),
         NodeKind::IndexScan(n) => node_scan::build_index_scan(node, n, b),
+        NodeKind::BitmapHeapScan(n) => node_bitmap::build_bitmap_heap_scan(n, b),
+        NodeKind::BitmapIndexScan(n) => node_bitmap::build_bitmap_index_scan(n, b),
+        NodeKind::BitmapOr(inputs) => node_bitmap::build_bitmap_or(inputs, b),
         NodeKind::VirtualScan(n) => node_scan::build_virtual_scan(node, n, b),
         NodeKind::ValuesScan(n) => node_scan::build_values_scan(node, n, b),
         NodeKind::FunctionScan(n) => node_func::build_function_scan(node, n, b),

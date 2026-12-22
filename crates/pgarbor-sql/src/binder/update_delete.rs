@@ -57,6 +57,7 @@ use super::context::{Binder, ExprCtx};
 use super::expr::{bind_arg, bind_boolean};
 use super::expr_sublink::bind_nested_query;
 use super::from::bind_from_clause;
+use super::returning::{bind_returning, BoundReturning};
 use super::scope::{mark_access, AccessKind, QueryScope, ScopeKind};
 use super::target::bind_target_list;
 use super::target_table::{open_target_table, DmlKind};
@@ -134,10 +135,18 @@ pub fn bind_delete(b: &mut Binder, d: &Delete) -> Result<BoundStatement> {
 pub fn bind_assignments(b: &mut Binder, assignments: &[Assignment], target: &TargetTable, target_rt: u32) -> Result<Vec<BoundAssignment>> {
     let mut seen: Vec<i16> = Vec::with_capacity(assignments.len());
     let mut out: Vec<BoundAssignment> = Vec::with_capacity(assignments.len());
+    // Columns assigned element by element: (attnum, position of its assignment in `out`).
+    let mut subscripted: Vec<(i16, usize)> = Vec::new();
     for a in assignments {
         match &a.target {
+            AssignmentTarget::ColumnName(name) if is_subscript_target(name) => {
+                let at = subscripted.len();
+                super::subscript_assign::bind(b, name, &a.value, target, target_rt, &mut seen, &mut subscripted, &mut out)?;
+                if let Some(&(attnum, _)) = subscripted.get(at) {
+                    mark_update(b, target_rt, attnum)?;
+                }
+            }
             AssignmentTarget::ColumnName(name) => {
-                reject_indirected_target(name)?;
                 let col = resolve_set_column(b, target, target_rt, name)?;
                 claim(&mut seen, &col)?;
                 let is_default = is_default_keyword(&a.value);
@@ -149,6 +158,7 @@ pub fn bind_assignments(b: &mut Binder, assignments: &[Assignment], target: &Tar
             AssignmentTarget::Tuple(names) => {
                 let mut cols: Vec<SetCol> = Vec::with_capacity(names.len());
                 for n in names {
+                    reject_indirected_target(n)?;
                     let col = resolve_set_column(b, target, target_rt, n)?;
                     claim(&mut seen, &col)?;
                     cols.push(col);
@@ -161,34 +171,8 @@ pub fn bind_assignments(b: &mut Binder, assignments: &[Assignment], target: &Tar
             }
         }
     }
+    super::subscript_assign::finish(b, &subscripted, target, &mut out)?;
     Ok(out)
-}
-
-/// Bind a RETURNING list in the current (DML) scope.
-pub fn bind_returning(b: &mut Binder, items: Option<&[SelectItem]>) -> Result<Vec<TargetEntry>> {
-    let items = match items {
-        Some(items) => items,
-        None => return Ok(Vec::new()),
-    };
-    let srf_before = b.scope()?.has_target_srfs;
-    let entries = bind_target_list(b, items, ExprCtx::returning(), false).map_err(returning_old_new)?;
-    if !srf_before && b.scope()?.has_target_srfs {
-        return Err(diag::srf_not_allowed(ExprClause::Other("RETURNING"), None));
-    }
-    Ok(entries)
-}
-
-/// PG 18 RETURNING may name the OLD and NEW row versions, which this binder does not provide yet
-/// (no such range entries). Their missing-FROM-entry error becomes a leased 0A000 instead.
-fn returning_old_new(e: PgError) -> PgError {
-    let named = e.sqlstate == SqlState::UNDEFINED_TABLE
-        && (e.message == "missing FROM-clause entry for table \"old\""
-            || e.message == "missing FROM-clause entry for table \"new\"");
-    if named {
-        PgError::unimplemented("SQL-28", "RETURNING OLD and NEW row references")
-    } else {
-        e
-    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -208,9 +192,11 @@ fn bind_update_in_scope(b: &mut Binder, u: &Update, name: &ObjectName, alias: Op
         Some(e) => Some(bind_boolean(b, e, ExprCtx::where_(), "WHERE")?),
         None => None,
     };
-    let returning = bind_returning(b, u.returning.as_deref())?;
+    let returning = bind_returning(b, u.returning.as_deref(), target_rt)?;
     let range_table = std::mem::take(&mut b.scope_mut()?.range_table);
-    let mut upd = BoundUpdate { target, target_rt, range_table, ctes: Vec::new(), from, assignments, where_, returning };
+    let BoundReturning { items: returning, old_rt, new_rt } = returning;
+    let mut upd =
+        BoundUpdate { target, target_rt, range_table, ctes: Vec::new(), from, assignments, where_, returning, old_rt, new_rt };
     if upd.target.kind == pgarbor_catalog::model::RelKind::View {
         let env = b.env;
         if !env.snapshot().relation(upd.target.oid).is_some_and(|r| super::rule_rewrite::has_instead_rule(r, DmlKind::Update)) {
@@ -232,9 +218,10 @@ fn bind_delete_in_scope(b: &mut Binder, d: &Delete, name: &ObjectName, alias: Op
         Some(e) => Some(bind_boolean(b, e, ExprCtx::where_(), "WHERE")?),
         None => None,
     };
-    let returning = bind_returning(b, d.returning.as_deref())?;
+    let returning = bind_returning(b, d.returning.as_deref(), target_rt)?;
     let range_table = std::mem::take(&mut b.scope_mut()?.range_table);
-    let mut del = BoundDelete { target, target_rt, range_table, ctes: Vec::new(), using, where_, returning };
+    let BoundReturning { items: returning, old_rt, new_rt } = returning;
+    let mut del = BoundDelete { target, target_rt, range_table, ctes: Vec::new(), using, where_, returning, old_rt, new_rt };
     if del.target.kind == pgarbor_catalog::model::RelKind::View {
         let env = b.env;
         if !env.snapshot().relation(del.target.oid).is_some_and(|r| super::rule_rewrite::has_instead_rule(r, DmlKind::Delete)) {
@@ -306,10 +293,10 @@ fn apply_rls(
 
 /// A resolved SET target column (non-dropped column of the DML target).
 #[derive(Clone, Debug)]
-struct SetCol {
-    attnum: i16,
-    name: String,
-    ty: TypeId,
+pub(super) struct SetCol {
+    pub(super) attnum: i16,
+    pub(super) name: String,
+    pub(super) ty: TypeId,
     /// `GENERATED ALWAYS AS (..) STORED` column: only DEFAULT may be assigned.
     generated: bool,
     /// `GENERATED ALWAYS AS IDENTITY` column: only DEFAULT may be assigned.
@@ -327,20 +314,23 @@ impl SetCol {
         }
     }
 
-    fn assign_target(&self) -> AssignTarget {
+    pub(super) fn assign_target(&self) -> AssignTarget {
         AssignTarget { attnum: self.attnum, name: self.name.clone(), ty: self.ty }
     }
+}
+
+fn is_subscript_target(name: &ObjectName) -> bool {
+    matches!(
+        name.0.last(),
+        Some(ObjectNamePart::Identifier(id)) if id.value == crate::parser::SUBSCRIPT_TARGET_MARKER
+    )
 }
 
 /// `SET a[2] = ..` / `SET c.f = ..`: the parser rewrites the indirection of a SET target into a trailing
 /// [`crate::parser::SUBSCRIPT_TARGET_MARKER`] part. Assigning into a subscript or field is not executed yet
 /// (amendment pgarbor-sql-01), so it fails here with 0A000 instead of resolving a qualified column name.
 fn reject_indirected_target(name: &ObjectName) -> Result<()> {
-    let marked = matches!(
-        name.0.last(),
-        Some(ObjectNamePart::Identifier(id)) if id.value == crate::parser::SUBSCRIPT_TARGET_MARKER
-    );
-    if marked {
+    if is_subscript_target(name) {
         return Err(PgError::unimplemented("SQL-28", "subscript or field assignment in UPDATE"));
     }
     Ok(())
@@ -349,7 +339,7 @@ fn reject_indirected_target(name: &ObjectName) -> Result<()> {
 /// Resolve one SET target name against the DML target (PG `transformUpdateTargetList`).
 /// The first identifier is the column; further identifiers are indirection (`SET t.c = 1` names
 /// column `t`, which does not exist: 42703 with the qualified-name HINT when `t` is the target alias).
-fn resolve_set_column(b: &mut Binder, target: &TargetTable, target_rt: u32, name: &ObjectName) -> Result<SetCol> {
+pub(super) fn resolve_set_column(b: &mut Binder, target: &TargetTable, target_rt: u32, name: &ObjectName) -> Result<SetCol> {
     let pos = b.pos(name);
     let mut idents: Vec<&Ident> = Vec::with_capacity(name.0.len());
     for part in &name.0 {
@@ -388,7 +378,7 @@ fn resolve_set_column(b: &mut Binder, target: &TargetTable, target_rt: u32, name
 }
 
 /// Record that `col` is assigned by this statement; a second assignment is 42601.
-fn claim(seen: &mut Vec<i16>, col: &SetCol) -> Result<()> {
+pub(super) fn claim(seen: &mut Vec<i16>, col: &SetCol) -> Result<()> {
     if seen.contains(&col.attnum) {
         return Err(diag::multiple_assignments(&col.name, None));
     }
@@ -397,13 +387,13 @@ fn claim(seen: &mut Vec<i16>, col: &SetCol) -> Result<()> {
 }
 
 /// `DEFAULT` as the whole source expression. sqlparser yields an unquoted `default` identifier.
-fn is_default_keyword(e: &Expr) -> bool {
+pub(super) fn is_default_keyword(e: &Expr) -> bool {
     matches!(e, Expr::Identifier(id) if id.quote_style.is_none() && id.value.eq_ignore_ascii_case("default"))
 }
 
 /// Generated and identity-ALWAYS columns accept only DEFAULT (PG `rewriteTargetListIU`; identity
 /// is checked first, as in PG). These errors carry no position.
-fn check_default_only(col: &SetCol, is_default: bool) -> Result<()> {
+pub(super) fn check_default_only(col: &SetCol, is_default: bool) -> Result<()> {
     if is_default {
         return Ok(());
     }

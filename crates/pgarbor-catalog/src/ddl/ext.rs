@@ -18,6 +18,7 @@ use crate::builtin;
 use crate::ddl::schema::check_can_set_role;
 use crate::errors;
 use crate::model::*;
+use crate::snapshot::{CatalogSnapshot, UserTypeRef};
 use crate::txn::CatalogTxn;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 
@@ -55,6 +56,47 @@ impl<'a> CatalogTxn<'a> {
         }
     }
 
+    /// USAGE on a type for the current user (42501 `permission denied for type t`). Builtin types and
+    /// rowtypes have no stored ACL, and the default grants USAGE to PUBLIC.
+    pub(crate) fn require_type_usage(&mut self, oid: Oid) -> Result<()> {
+        let snap = self.snapshot()?;
+        let oid = match snap.user_type(oid) {
+            Some(UserTypeRef::TypeArray(elem)) => elem,
+            _ => oid,
+        };
+        let Some(t) = snap.type_obj(oid) else { return Ok(()) };
+        self.require_acl(&snap, AclObject::Type, t.owner, t.acl.as_ref(), acl_mode::USAGE, &t.name)
+    }
+
+    /// EXECUTE on a function for the current user (42501 `permission denied for function f`).
+    pub(crate) fn require_function_execute(&mut self, oid: Oid) -> Result<()> {
+        let snap = self.snapshot()?;
+        let Some(f) = snap.function(oid) else { return Ok(()) };
+        self.require_acl(&snap, AclObject::Function, f.owner, f.acl.as_ref(), acl_mode::EXECUTE, &f.name)
+    }
+
+    fn require_acl(
+        &mut self,
+        snap: &CatalogSnapshot,
+        kind: AclObject,
+        owner: Oid,
+        acl: Option<&Acl>,
+        privilege: u32,
+        name: &str,
+    ) -> Result<()> {
+        let cur = self.current_user();
+        if self.is_superuser(cur)? {
+            return Ok(());
+        }
+        let eff = acl::effective_acl(kind, owner, acl)?;
+        let graph = RoleGraph::build(snap, self.env()?.database())?;
+        if acl::has_privilege(&graph, cur, owner, &eff, privilege)? {
+            Ok(())
+        } else {
+            Err(errors::permission_denied_for(kind.word(), name))
+        }
+    }
+
     fn schema_name(&mut self, ns: Oid) -> Result<String> {
         let snap = self.snapshot()?;
         Ok(snap.namespace(ns).map(|n| n.name.clone()).unwrap_or_else(|| ns.to_string()))
@@ -70,6 +112,7 @@ impl<'a> CatalogTxn<'a> {
             Some(ExtObject::Collation(c)) => Ok((c.namespace, c.owner)),
             Some(ExtObject::Extension(e)) => Ok((e.namespace, e.owner)),
             Some(ExtObject::TsConfig(c)) => Ok((c.namespace, c.owner)),
+            Some(ExtObject::TsDict(d)) => Ok((d.namespace, d.owner)),
             _ => Err(errors::cache_lookup_failed("object", addr.oid)),
         }
     }
@@ -134,6 +177,13 @@ impl<'a> CatalogTxn<'a> {
                     )));
                 }
             }
+            Some(ExtObject::TsDict(d)) => {
+                if env.ts_dict_in_namespace(ns, name).is_some_and(|other| other.oid != d.oid) {
+                    return Err(PgError::new(SqlState::DUPLICATE_OBJECT, format!(
+                        "text search dictionary \"{name}\" already exists in schema \"{ns_name}\"",
+                    )));
+                }
+            }
             Some(ExtObject::Operator(o)) => {
                 if env.lookup_operator_opt(Some(&ns_name), name, o.left, o.right).is_some_and(|f| f != o.oid) {
                     return Err(PgError::new(
@@ -179,6 +229,7 @@ impl<'a> CatalogTxn<'a> {
             ExtObject::Collation(c) => c.owner = new_owner,
             ExtObject::Extension(e) => e.owner = new_owner,
             ExtObject::TsConfig(c) => c.owner = new_owner,
+            ExtObject::TsDict(d) => d.owner = new_owner,
             _ => return Err(PgError::internal("ALTER OWNER on an object without owner")),
         }
         self.put_ext(obj)
@@ -203,6 +254,7 @@ impl<'a> CatalogTxn<'a> {
             ExtObject::Collation(c) => c.name = new_name.to_string(),
             ExtObject::Extension(e) => e.name = new_name.to_string(),
             ExtObject::TsConfig(c) => c.name = new_name.to_string(),
+            ExtObject::TsDict(d) => d.name = new_name.to_string(),
             ExtObject::Operator(o) => o.name = new_name.to_string(),
             _ => return Err(PgError::internal("RENAME on an object without a name")),
         }
@@ -229,6 +281,7 @@ impl<'a> CatalogTxn<'a> {
             Some(ExtObject::Conversion(c)) => c.name.clone(),
             Some(ExtObject::Collation(c)) => c.name.clone(),
             Some(ExtObject::TsConfig(c)) => c.name.clone(),
+            Some(ExtObject::TsDict(d)) => d.name.clone(),
             _ => return Err(errors::cache_lookup_failed("object", addr.oid)),
         };
         self.check_ext_name_free(addr, &name, new_ns)?;
@@ -242,6 +295,7 @@ impl<'a> CatalogTxn<'a> {
             ExtObject::Conversion(c) => c.namespace = new_ns,
             ExtObject::Collation(c) => c.namespace = new_ns,
             ExtObject::TsConfig(c) => c.namespace = new_ns,
+            ExtObject::TsDict(d) => d.namespace = new_ns,
             _ => return Err(PgError::internal("SET SCHEMA on an object without schema")),
         }
         self.put_ext(obj)

@@ -1,6 +1,6 @@
 # pgarbor-fault — crate contract v1
 
-Status: RATIFIED skeleton. Leases: `contracts/leases/pgarbor-fault.json` (FLT-01..FLT-10).
+Status: RATIFIED skeleton. Feature ids: (FLT-01..FLT-10).
 Depends on: pgarbor-common, pgarbor-storage (`FileIo`, `Vfs`, `Container`, ...).
 
 ## Purpose

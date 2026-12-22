@@ -8,6 +8,7 @@
 //! overlap checks and constraint inheritance are the catalog's job (`ddl::inherit`,
 //! `ddl::partitioned`). Child expressions are bound over `local columns ++ inherited-only columns`
 //! (partitions: the parent's visible columns), see `pgarbor_catalog::ddl::inherit`.
+use pgarbor_catalog::model::index::IndexMethod;
 use pgarbor_catalog::ddl::common::is_system_column_name;
 use pgarbor_catalog::ddl::spec::{
     ColumnSpec, OnCommitAction, PartitionKeyItemSpec, PartitionKeySpec, PartitionOfSpec,
@@ -209,7 +210,7 @@ pub(super) fn bind_partition_by(
             "cannot use \"list\" partition strategy with more than one column",
         ));
     }
-    let method = if strategy == b'h' { "hash" } else { "btree" };
+    let method = if strategy == b'h' { IndexMethod::Hash } else { IndexMethod::Btree };
     let invalid = |msg: String| PgError::new(SqlState::INVALID_OBJECT_DEFINITION, msg);
     let mut items = Vec::with_capacity(args.len());
     for (i, a) in args.into_iter().enumerate() {

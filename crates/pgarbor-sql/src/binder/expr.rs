@@ -110,6 +110,9 @@ fn dispatch(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
         Expr::IsUnknown(x) => expr_ops::bind_is_test(b, x, "unknown", false, ec),
         Expr::IsNotUnknown(x) => expr_ops::bind_is_test(b, x, "unknown", true, ec),
         Expr::IsDistinctFrom(l, r) => {
+            if let Some(e) = super::expr_sqljson::bind_is_json(b, l, r, ec)? {
+                return Ok(e);
+            }
             let op_pos = binary_op_pos(b.src, l);
             expr_ops::bind_distinct_from(b, l, r, false, op_pos, ec)
         }
@@ -241,10 +244,7 @@ pub fn bind_column_ref(b: &mut Binder, parts: &[Ident], pos: Option<u32>, ec: Ex
         let name = b.ident(part);
         names.push(name);
     }
-    if let Some(column) = names.last() {
-        system_column_in_table_clause(column, ec.clause, pos)?;
-    }
-    match names.len() {
+    let resolved = match names.len() {
         1 => resolve_name(b, &names[..0], &names[0], pos),
         2 => resolve_name(b, &names[..1], &names[1], pos),
         3 => resolve_name(b, &names[..2], &names[2], pos),
@@ -259,20 +259,31 @@ pub fn bind_column_ref(b: &mut Binder, parts: &[Ident], pos: Option<u32>, ec: Ex
             format!("improper qualified name (too many dotted names): {}", names.join(".")),
             pos,
         )),
-    }
+    };
+    resolved.map_err(|e| clause_system_column_error(ec, names.last().map(String::as_str), e, pos))
 }
 
-/// CHECK constraints and generation expressions may name no system column but `tableoid`.
-fn system_column_in_table_clause(name: &str, clause: ExprClause, pos: Option<u32>) -> Result<()> {
-    if name == "tableoid" || !pgarbor_catalog::ddl::common::is_system_column_name(name) {
-        return Ok(());
+/// A system column reference in a CHECK constraint or a generation expression is rejected by PG
+/// (`transformColumnRef` / `checkExprClause`) with 42P10 before any value is needed. The scope lookup
+/// raises the generic 0A000 for system columns PGArbor does not read yet; this replaces that error
+/// only for those two clauses. Any other error, and `tableoid` (supported), pass through unchanged.
+fn clause_system_column_error(ec: ExprCtx, name: Option<&str>, e: PgError, pos: Option<u32>) -> PgError {
+    let Some(name) = name else { return e };
+    if e.sqlstate != SqlState::FEATURE_NOT_SUPPORTED || e.message != format!("system column \"{name}\" is not supported by PGArbor yet") {
+        return e;
     }
-    let message = match clause {
-        ExprClause::CheckConstraint => format!("system column \"{name}\" reference in check constraint is invalid"),
-        ExprClause::GeneratedColumn => format!("cannot use system column \"{name}\" in column generation expression"),
-        _ => return Ok(()),
-    };
-    Err(diag::with_position(PgError::new(SqlState::INVALID_COLUMN_REFERENCE, message), pos))
+    // The CHECK error carries the column position; the generation-expression error carries none
+    // (recorded from PostgreSQL 18.6).
+    match ec.clause {
+        ExprClause::CheckConstraint => diag::with_position(
+            PgError::new(SqlState::INVALID_COLUMN_REFERENCE, format!("system column \"{name}\" reference in check constraint is invalid")),
+            pos,
+        ),
+        ExprClause::GeneratedColumn => {
+            PgError::new(SqlState::INVALID_COLUMN_REFERENCE, format!("cannot use system column \"{name}\" in column generation expression"))
+        }
+        _ => e,
+    }
 }
 
 /// Resolve `qualifier.name` with the probe-then-final-error protocol described on
@@ -688,6 +699,22 @@ mod tests {
             let err = bind_expr(b, &sets, ExprCtx::select_list()).err().expect("grouping sets are rejected");
             assert!(err.sqlstate == SqlState::SYNTAX_ERROR);
         });
+    }
+
+    #[test]
+    fn system_column_clause_errors_match_pg() {
+        let unsupported = || PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "system column \"xmin\" is not supported by PGArbor yet");
+        let check = clause_system_column_error(ExprCtx::check(), Some("xmin"), unsupported(), Some(32));
+        assert!(check.sqlstate == SqlState::INVALID_COLUMN_REFERENCE);
+        assert_eq!(check.message, "system column \"xmin\" reference in check constraint is invalid");
+        assert_eq!(check.position, Some(32));
+        let generated = clause_system_column_error(ExprCtx::generated(), Some("xmin"), unsupported(), Some(54));
+        assert!(generated.sqlstate == SqlState::INVALID_COLUMN_REFERENCE);
+        assert_eq!(generated.message, "cannot use system column \"xmin\" in column generation expression");
+        assert_eq!(generated.position, None);
+        let select = clause_system_column_error(ExprCtx::where_(), Some("xmin"), unsupported(), Some(8));
+        assert!(select.sqlstate == SqlState::FEATURE_NOT_SUPPORTED);
+        assert_eq!(select.message, "system column \"xmin\" is not supported by PGArbor yet");
     }
 
     #[test]

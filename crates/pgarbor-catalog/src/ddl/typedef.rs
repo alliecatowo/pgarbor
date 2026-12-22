@@ -162,7 +162,7 @@ fn compute_enum_slot(labels: &[EnumLabelDef], position: &EnumPosition) -> Result
 }
 
 /// `Some(name)` only when `chosen` differs from the canonical array type name of `type_name`.
-fn non_canonical_array_name(type_name: &str, chosen: String) -> Option<String> {
+pub(super) fn non_canonical_array_name(type_name: &str, chosen: String) -> Option<String> {
     if chosen == naming::array_type_name(type_name) {
         None
     } else {
@@ -252,7 +252,7 @@ impl<'a> CatalogTxn<'a> {
     /// `resolve_type_name_clash` as used by CREATE TYPE/DOMAIN: PG's `DefineEnum`/`DefineDomain`/
     /// `DefineCompositeType` raise a plain `type "x" already exists` (the relation HINT belongs to
     /// `heap_create_with_catalog` only).
-    fn check_type_name_free(&mut self, ns: Oid, name: &str) -> Result<()> {
+    pub(super) fn check_type_name_free(&mut self, ns: Oid, name: &str) -> Result<()> {
         self.resolve_type_name_clash(ns, name).map_err(|mut e| {
             if e.sqlstate == SqlState::DUPLICATE_OBJECT {
                 e.hint = None;
@@ -976,6 +976,7 @@ impl<'a> CatalogTxn<'a> {
             }
             Alterable::Obj(t) => {
                 self.require_owner(&ObjectAddress::type_(ty))?;
+                self.require_no_rule_names(super::rule::Renamed::Object(ObjectAddress::type_(ty)))?;
                 let ns = t.namespace;
                 let old_array_name =
                     t.array_type_name.clone().unwrap_or_else(|| naming::array_type_name(&t.name));
@@ -1029,6 +1030,7 @@ impl<'a> CatalogTxn<'a> {
             }
             Alterable::Obj(t) => {
                 self.require_owner(&ObjectAddress::type_(ty))?;
+                self.require_no_rule_names(super::rule::Renamed::Object(ObjectAddress::type_(ty)))?;
                 if t.namespace == new_schema {
                     return Ok(());
                 }

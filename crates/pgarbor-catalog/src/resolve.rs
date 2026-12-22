@@ -153,6 +153,18 @@ impl CatalogEnv {
     /// `permission denied for schema <name>`. Lets the binder raise the error with a source position
     /// (PG `RangeVarGetAndCheckCreationNamespace`); the catalog transaction re-checks at execution.
     pub fn check_schema_create(&self, ns: Oid) -> Result<()> {
+        self.check_schema_privilege(ns, crate::model::acl_mode::CREATE)
+    }
+
+    /// Schema named explicitly in a reference to an object inside it (PG `LookupExplicitNamespace`):
+    /// 3F000 when it does not exist, 42501 without USAGE on it.
+    pub fn namespace_for_use(&self, name: &str) -> Result<Oid> {
+        let ns = self.explicit_namespace(name).ok_or_else(|| crate::errors::schema_does_not_exist(name))?;
+        self.check_schema_privilege(ns, crate::model::acl_mode::USAGE)?;
+        Ok(ns)
+    }
+
+    fn check_schema_privilege(&self, ns: Oid, mode: u32) -> Result<()> {
         let cur = self.current_user();
         let snap = self.snapshot();
         if cur == builtin::BOOTSTRAP_SUPERUSER || snap.role(cur).is_some_and(|r| r.superuser) {
@@ -163,7 +175,7 @@ impl CatalogEnv {
         };
         let eff = crate::acl::effective_acl(crate::acl::AclObject::Schema, schema.owner, schema.acl.as_ref())?;
         let graph = crate::acl::RoleGraph::build(snap, self.database())?;
-        if crate::acl::has_privilege(&graph, cur, schema.owner, &eff, crate::model::acl_mode::CREATE)? {
+        if crate::acl::has_privilege(&graph, cur, schema.owner, &eff, mode)? {
             Ok(())
         } else {
             Err(crate::errors::permission_denied_for("schema", &schema.name))

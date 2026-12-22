@@ -110,7 +110,15 @@ fn run_schema_elements(cx: &mut ExecContext, name: &str, owner: Oid, elements: &
     Ok(())
 }
 
+/// CREATE INDEX reads the table once, so no writer may be active while it does and every committed
+/// row must be visible to it: PG `DefineIndex` takes the same `ShareLock`.
 pub fn exec_create_index(cx: &mut ExecContext, spec: &IndexSpec) -> Result<ExecResult> {
+    use pgarbor_core::{locks::LockMode, WaitPolicy};
+    if !cx.txn.lock_relation(spec.table, LockMode::Share, WaitPolicy::Block)? {
+        return Err(crate::error::relation_lock_not_available(&spec.table.to_string()));
+    }
+    cx.txn.ensure_rewrite_snapshot()?;
+    crate::after::check_no_pending_events(cx, cx.se.env.snapshot(), spec.table, "CREATE INDEX")?;
     ddl_command(cx, "CREATE INDEX", |ddl| ddl.create_index(spec))
 }
 
