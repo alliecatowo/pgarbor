@@ -54,6 +54,10 @@ pub trait Vfs: Send + Sync + fmt::Debug {
         }
     }
     fn remove_file(&self, path: &Path) -> io::Result<()>;
+    /// The host's name for `path`, or `None` if files of this VFS are not files of the host.
+    fn host_path(&self, _path: &Path) -> Option<PathBuf> {
+        None
+    }
     fn sync_dir(&self, dir: &Path) -> io::Result<()>;
 }
 

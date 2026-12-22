@@ -389,6 +389,9 @@ impl EngineServices for SessionServices<'_> {
         let engine: &Engine = self.db.engine();
         diag::blocking_pids(engine, SessionId(pid))
     }
+    fn database_file(&self) -> Option<std::path::PathBuf> {
+        self.db.engine().container().host_path()
+    }
     fn server_start_time(&self) -> i64 {
         self.db.inner.start_time_us
     }

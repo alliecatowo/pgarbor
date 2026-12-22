@@ -212,6 +212,10 @@ impl Container {
     pub fn path(&self) -> &Path {
         &self.inner.path
     }
+    /// Absolute host path of the file; `None` for a database that is not a host file (in memory).
+    pub fn host_path(&self) -> Option<std::path::PathBuf> {
+        self.inner.vfs.host_path(&self.inner.path)
+    }
     pub fn vfs(&self) -> &Arc<dyn Vfs> {
         &self.inner.vfs
     }

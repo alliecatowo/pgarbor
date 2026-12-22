@@ -309,6 +309,11 @@ pub trait EngineServices {
     fn blocking_pids(&self, _pid: i32) -> Result<Vec<i32>> {
         Ok(Vec::new())
     }
+    /// Host path of the database file, whose directory is the data directory of server-side file names;
+    /// `None` without a host file (amendment exec-large-object-files).
+    fn database_file(&self) -> Option<std::path::PathBuf> {
+        None
+    }
     /// timestamptz µs since 2000-01-01.
     fn server_start_time(&self) -> i64 {
         0
