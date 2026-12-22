@@ -1222,9 +1222,9 @@ mod tests {
     fn arg_default_edge_cases() {
         let (_kv, env) = testing::bootstrapped().unwrap();
         let p = catalog_data::procs_named("pg_get_userbyid").next().unwrap();
-        assert_eq!(function_arg_default(&env, p.oid, 1), None);
-        assert_eq!(function_arg_default(&env, p.oid, 0), None);
-        assert_eq!(function_arg_default(&env, 0xFFFF_FF00, 1), None);
+        assert_eq!(function_arg_default(&env, p.oid, 1).expect("printed"), None);
+        assert_eq!(function_arg_default(&env, p.oid, 0).expect("printed"), None);
+        assert_eq!(function_arg_default(&env, 0xFFFF_FF00, 1).expect("printed"), None);
     }
 
     #[test]

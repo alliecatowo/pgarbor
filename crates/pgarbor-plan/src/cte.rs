@@ -515,9 +515,10 @@ fn contain_volatile(q: &BoundQuery) -> bool {
 /// Whether `q` reads a column of a query around it.
 fn reads_outer(q: &BoundQuery) -> bool {
     let mut outer = false;
-    let walked = rule_walk::walk_query(&mut q.clone(), 0, &mut |e, depth| {
+    // At depth 1 the queries of its own WITH list count as deep as `q`, which is how they are bound.
+    let walked = rule_walk::walk_query(&mut q.clone(), 1, &mut |e, depth| {
         if let ExprKind::Column(c) = &e.kind {
-            outer |= c.levels_up > depth;
+            outer |= c.levels_up >= depth;
         }
         Ok(false)
     });

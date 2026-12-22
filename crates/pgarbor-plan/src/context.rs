@@ -214,17 +214,21 @@ impl<'a> PlannerState<'a> {
         }
         Some(at)
     }
-    /// How many levels `level` is below `root` (`None` when it is not below it).
-    pub fn levels_below(&self, level: u32, root: u32) -> Option<u32> {
-        let (mut at, mut depth) = (level, 0);
-        while at != root {
-            let parent = self.level_parents.get(at as usize).copied().flatten()?;
-            if !self.setop_levels.contains(&parent) {
-                depth += 1;
+    /// How many levels deeper `level` is than `root`, whose plan holds it. A WITH query put in the place of its reader is
+    /// not below `root` when that is the query with the WITH clause, but beside it: the levels are then counted from the
+    /// query around both. The members of a set operation are as deep as the set operation.
+    pub fn levels_below(&self, level: u32, root: u32) -> u32 {
+        // The levels from `from` outwards with their distance; the last one is what is around the statement.
+        let outwards = |from: u32| {
+            let next = |(at, depth): &(Option<u32>, u32)| (*at).map(|l| (self.level_parent(l), depth + 1));
+            std::iter::successors(Some((Some(from), 0u32)), next)
+        };
+        for (at, depth) in outwards(level) {
+            if let Some((_, above)) = outwards(root).find(|(l, _)| *l == at) {
+                return depth.saturating_sub(above);
             }
-            at = parent;
         }
-        Some(depth)
+        0
     }
     fn level_parent(&self, level: u32) -> Option<u32> {
         let mut parent = self.level_parents.get(level as usize).copied().flatten()?;

@@ -263,11 +263,16 @@ impl Default for Correlation {
 /// Rewrite every outer `Column` of the sub-plan tree `root` into a parameter (module docs, step 2).
 /// The trees of a body that has two share `corr`.
 pub(crate) fn correlate_body(st: &PlannerState, root: &mut PlanNode, corr: &mut Correlation) -> Result<()> {
-    let Correlation { keys, args, volatility } = corr;
     let root_level = root.level;
+    // Levels of derived tables and WITH queries inside the sub-query itself are not outer levels.
+    correlate_tree(root, &|level| st.levels_below(level, root_level), corr)
+}
+
+/// [`correlate_body`]; `below` tells how many query levels a node's level is under the root's.
+fn correlate_tree(root: &mut PlanNode, below: &dyn Fn(u32) -> u32, corr: &mut Correlation) -> Result<()> {
+    let Correlation { keys, args, volatility } = corr;
     visit_node_exprs_mut(root, 0, &mut |x: &mut BoundExpr, level: u32, loops: u32| -> Result<()> {
-        // Levels of derived tables and WITH queries inside the sub-query itself are not outer levels.
-        let below = st.levels_below(level, root_level).unwrap_or(0);
+        let below = below(level);
         let taken = std::mem::replace(x, BoundExpr::bool_const(false));
         let rewritten = taken.transform(&mut |n: BoundExpr| -> Result<BoundExpr> { correlate_column(n, below, loops, keys, args) })?;
         let v = rewritten.volatility();
@@ -589,7 +594,8 @@ mod tests {
     #[test]
     fn outer_columns_become_parameters() -> PgResult<()> {
         let mut root = result_node(vec![col(1, 1, 2), col(2, 3, 1), col(1, 1, 2), col(0, 1, 1)]);
-        let corr = correlate_body(&mut root, &|_| 0)?;
+        let mut corr = Correlation::default();
+        correlate_tree(&mut root, &|_| 0, &mut corr)?;
         assert_eq!(corr.args, vec![col(0, 1, 2), col(1, 3, 1)]);
         assert_eq!(corr.volatility, Volatility::Immutable);
         let exprs = result_exprs(&root);
@@ -614,7 +620,8 @@ mod tests {
         };
         let scan = |attnum| result_node(vec![col(1, 1, attnum)]);
         let mut root = nested_loop(scan(1), nested_loop(scan(2), scan(1)));
-        let corr = correlate_body(&mut root, &|_| 0)?;
+        let mut corr = Correlation::default();
+        correlate_tree(&mut root, &|_| 0, &mut corr)?;
         assert_eq!(corr.args, vec![col(0, 1, 1), col(0, 1, 2)]);
         let NodeKind::NestedLoop(top) = &root.kind else { return Err(PgError::internal("not a nested loop")) };
         let NodeKind::NestedLoop(low) = &top.inner.kind else { return Err(PgError::internal("not a nested loop")) };
@@ -641,7 +648,8 @@ mod tests {
             TypeId::BOOL,
         );
         let mut root = result_node(vec![nested]);
-        let corr = correlate_body(&mut root, &|_| 0)?;
+        let mut corr = Correlation::default();
+        correlate_tree(&mut root, &|_| 0, &mut corr)?;
         assert_eq!(corr.args, vec![col(1, 5, 3)]);
         let exprs = result_exprs(&root);
         match &exprs[0].kind {
@@ -656,7 +664,8 @@ mod tests {
     #[test]
     fn plain_expressions_are_untouched() -> PgResult<()> {
         let mut root = result_node(vec![BoundExpr::constant(pgarbor_types::Datum::Null, INT4)]);
-        let corr = correlate_body(&mut root, &|_| 0)?;
+        let mut corr = Correlation::default();
+        correlate_tree(&mut root, &|_| 0, &mut corr)?;
         assert!(corr.args.is_empty());
         assert_eq!(result_exprs(&root)[0].kind, ExprKind::Const(pgarbor_types::Datum::Null));
         Ok(())

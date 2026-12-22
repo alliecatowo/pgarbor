@@ -8,7 +8,7 @@ use pgarbor_types::Datum;
 use support::{execute, rows, session};
 
 fn setup(db: &Database) -> Session {
-    let mut s = session(db);
+    let mut s = session(db, "main");
     for sql in [
         "CREATE TABLE t1 (a int, b int, c int)",
         "CREATE TABLE t2 (a int, b int, d int)",
@@ -56,6 +56,41 @@ fn materialized_ctes_read_outer_columns() {
         ("SELECT a, (WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < x.a) SELECT sum(n) FROM r) FROM t1 x", "1 3 6 10 15 21 28 36"),
         // A volatile body returns the same rows to all its readers.
         ("SELECT a, (WITH q AS (SELECT random() AS r, x.a) SELECT count(*) FROM q q1, q q2 WHERE q1.r = q2.r AND q1.a = x.a) FROM t1 x", "1 1 1 1 1 1 1 1"),
+    ] {
+        check(&mut s, sql, expected);
+    }
+}
+
+#[test]
+fn with_queries_put_in_place_keep_their_outer_columns() {
+    let db = Database::in_memory().expect("create");
+    let mut s = setup(&db);
+    for (sql, expected) in [
+        // The column reaches a derived table inside the WITH query.
+        ("SELECT a, (SELECT count(*) FROM t1 y WHERE y.a NOT IN (WITH q(p) AS NOT MATERIALIZED (SELECT z.a FROM (SELECT a, b FROM t2 LIMIT 100) z WHERE z.b = x.b) SELECT q.p FROM q)) FROM t1 x", "5 7 6 5 7 6 5 7"),
+        // A WITH query of a WITH query, below LATERAL.
+        ("SELECT x.a, z.q FROM t1 x, LATERAL (WITH a(p, q) AS (WITH b(p) AS NOT MATERIALIZED (SELECT min(1) FROM t2 y WHERE x.a = y.a) SELECT b.p, 0 FROM b WHERE 1 <= b.p) SELECT a.q FROM a) z", "0 0 0 0 0"),
+        // The outer query reads the column that the WITH query does.
+        ("SELECT x.a, (WITH q(p) AS MATERIALIZED (SELECT min(1) FROM t1 y HAVING x.b <= x.a) SELECT x.a FROM q) FROM t1 x", "1 2 3 4 5 6 7 8"),
+    ] {
+        check(&mut s, sql, expected);
+    }
+}
+
+#[test]
+fn sub_selects_in_calls_and_keys() {
+    let db = Database::in_memory().expect("create");
+    let mut s = setup(&db);
+    for (sql, expected) in [
+        ("SELECT 1, max((SELECT x.a)) + max((SELECT x.a)) * 2 FROM t1 x", "24"),
+        ("SELECT x.a, (SELECT max((SELECT x.a) + z.a) FROM t3 z) FROM t1 x", "7 8 9 10 11 12 13 14"),
+        ("SELECT x.a, (SELECT count(*) FILTER (WHERE (SELECT x.a) > z.a) FROM t3 z) FROM t1 x", "0 1 2 3 4 5 6 6"),
+        ("SELECT 1, array_agg((SELECT x.a) ORDER BY (SELECT -x.a)) FROM t1 x", "{8,7,6,5,4,3,2,1}"),
+        ("SELECT (SELECT x.a / 3), count(*) FROM t1 x GROUP BY (SELECT x.a / 3)", "2 3 3"),
+        ("SELECT count(*), max((SELECT x.a)) FROM t1 x HAVING max((SELECT x.a)) > 3 AND (SELECT 1) = 1", "8"),
+        ("SELECT a, sum((SELECT x.a)) OVER (PARTITION BY (SELECT x.b) ORDER BY (SELECT -x.a)) FROM t1 x", "12 15 9 11 13 6 7 8"),
+        ("SELECT a, count(*) FILTER (WHERE (SELECT x.a) > 3) OVER (ORDER BY (SELECT x.a) ROWS BETWEEN (SELECT 1) PRECEDING AND CURRENT ROW) FROM t1 x", "0 0 0 1 2 2 2 2"),
+        ("SELECT b, max(max((SELECT x.a))) OVER (ORDER BY (SELECT x.b)) FROM t1 x GROUP BY b", "6 7 8"),
     ] {
         check(&mut s, sql, expected);
     }

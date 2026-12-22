@@ -517,7 +517,7 @@ fn plan_subquery_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalSca
 
     // Quals pushed onto the sub-query scan (outer WHERE on its columns) apply on top of the projection.
     // The filter carries the sub-query's level, so its outer references count from there.
-    let below = st.levels_below(child_lp.level, lp.level).unwrap_or(0);
+    let below = st.levels_below(child_lp.level, lp.level);
     let mut quals = subplan::process_sublinks_in(st, scan.quals.clone())?;
     for q in &mut quals {
         *q = std::mem::replace(q, BoundExpr::bool_const(true)).transform(&mut |mut e: BoundExpr| {

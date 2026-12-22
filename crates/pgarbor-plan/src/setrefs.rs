@@ -497,11 +497,8 @@ fn for_each_expr_mut(kind: &mut NodeKind, f: &mut ExprFn<'_>) -> Result<()> {
         NodeKind::Filter(n) => f(&mut n.predicate, Scope::Input)?,
         NodeKind::Project(n) => each_vec(&mut n.exprs, Scope::Input, f)?,
         NodeKind::ProjectSet(n) => each_vec(&mut n.exprs, Scope::Input, f)?,
-        NodeKind::BindCtes(n) => {
-            for bind in &mut n.binds {
-                each_vec(&mut bind.params, Scope::Input, f)?;
-            }
-        }
+        // Its parameters are read before there is an input row, and are values from around the level.
+        NodeKind::BindCtes(_) => {}
         NodeKind::NestedLoop(n) => {
             each_opt(&mut n.qual, Scope::Input, f)?;
             each_vec(&mut n.inner_params, Scope::Outer, f)?;
