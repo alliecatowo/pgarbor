@@ -751,6 +751,7 @@ mod derive_tests {
             kind: RelKind::Table,
             owner: 16384,
             persistence: Persistence::Permanent,
+            on_commit: Default::default(),
             columns: cols,
             rowtype: oid + 1,
             array_type: 0,

@@ -93,6 +93,7 @@ pub mod runtime;
 pub mod session_fns;
 pub mod sortutil;
 pub mod spi;
+pub mod temp;
 pub mod subplan;
 pub mod tabledesc;
 pub mod txn;

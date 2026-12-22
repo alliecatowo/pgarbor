@@ -5,7 +5,7 @@
 //!
 //! `bind_create_view(b, stmt)` (`Statement::CreateView { or_replace, materialized, name, columns,
 //! query, options, with_no_schema_binding, if_not_exists, temporary, to, params, .. }`):
-//! * name/namespace as CREATE TABLE (`creation_namespace_for`); `TEMP` views 0A000; `WITH
+//! * name/namespace as CREATE TABLE (`creation_namespace_for`); `TEMP` views go to `pg_temp`; `WITH
 //!   NO SCHEMA BINDING`, `TO` (ClickHouse), `ON CLUSTER`, `cluster_by`, `secure`: 42601.
 //! * The query is bound with `select::bind_query` (top_level false): parameters in a view are an error
 //!   (42P02 `there is no parameter $1`, oracle); unknown-typed output columns resolve to `text`
@@ -32,6 +32,7 @@
 //! materialized view.`) — checked by the executor; `WITH NO DATA` + CONCURRENTLY 0A000.
 use std::collections::HashSet;
 
+use pgarbor_catalog::model::Persistence;
 use pgarbor_catalog::ddl::spec::{ColumnSpec, ViewSpec};
 use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_catalog::{ObjClass, ObjectAddress, RelKind, StoredExpr};
@@ -194,7 +195,19 @@ pub fn bind_create_view(b: &mut Binder, stmt: &Statement) -> Result<BoundStateme
         }
     }
 
-    let namespace = b.env.creation_namespace_for(qn.schema_str(), &qn.name)?;
+    // A view over a temporary relation is itself temporary (PG `DefineView`, `isQueryUsingTempRelation`).
+    let uses_temp = deps.iter().any(|d| {
+        d.class == ObjClass::Relation
+            && b.env.snapshot().relation(d.oid).is_some_and(|r| r.persistence == Persistence::Temp)
+    });
+    if uses_temp && cv.materialized {
+        return Err(feature_not_supported("materialized views must not use temporary tables or views"));
+    }
+    if uses_temp && !cv.temporary {
+        b.notice(PgError::notice(format!("view \"{}\" will be a temporary view", qn.name)));
+    }
+    let persistence = if cv.temporary || uses_temp { Persistence::Temp } else { Persistence::Permanent };
+    let (namespace, _) = b.env.relation_creation_target(qn.schema_str(), &qn.name, persistence)?;
     let spec = ViewSpec {
         namespace,
         name: qn.name.clone(),
@@ -264,8 +277,8 @@ fn feature_not_supported(msg: &str) -> PgError {
 
 /// Clauses that the grammar of PostgreSQL does not have (or that PGArbor does not implement).
 fn reject_unsupported_syntax(cv: &CreateView) -> Result<()> {
-    if cv.temporary {
-        return Err(diag::unsupported_construct("temporary views", None));
+    if cv.temporary && cv.materialized {
+        return Err(diag::syntax_error_near("MATERIALIZED", None));
     }
     if cv.or_alter {
         return Err(diag::syntax_error_near("ALTER", None));
@@ -546,11 +559,6 @@ mod tests {
         assert_eq!(parse_pg_bool("o"), None);
         assert_eq!(parse_pg_bool("maybe"), None);
         assert_eq!(parse_pg_bool(""), None);
-    }
-
-    #[test]
-    fn temporary_view_is_unsupported() {
-        assert_eq!(error_state("create temp view v as select 1"), Some(SqlState::FEATURE_NOT_SUPPORTED));
     }
 
     #[test]

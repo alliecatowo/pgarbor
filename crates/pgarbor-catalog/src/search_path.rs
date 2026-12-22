@@ -48,6 +48,15 @@ const TEMP_ITEM: &str = "pg_temp";
 
 /// One parsed search_path element.
 // CONTRACT
+/// First OID of the range reserved for per-session temporary namespaces. The namespace of backend
+/// `pid` has a fixed OID, so names resolve to it before the first temporary object creates it.
+pub const TEMP_NAMESPACE_BASE: Oid = 0x8000_0000;
+
+/// OID of the temporary namespace of the backend `pid`.
+pub fn temp_namespace_oid(pid: i32) -> Oid {
+    TEMP_NAMESPACE_BASE.wrapping_add(pid.unsigned_abs())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SearchPathItem {
     /// `$user`
@@ -223,6 +232,12 @@ impl ResolvedSearchPath {
         }
     }
     /// Position of `ns` in `effective` (used as `FuncCandidate::path_pos`), None if not searched.
+    /// Search order for functions and operators: PG never looks them up in the temporary
+    /// namespace unless the call is schema-qualified (`FuncnameGetCandidates`).
+    pub fn routine_path(&self) -> impl Iterator<Item = Oid> + '_ {
+        self.effective.iter().copied().filter(|ns| Some(*ns) != self.temp_namespace)
+    }
+
     pub fn position(&self, ns: Oid) -> Option<u32> {
         self.effective.iter().position(|n| *n == ns).map(|p| p as u32)
     }

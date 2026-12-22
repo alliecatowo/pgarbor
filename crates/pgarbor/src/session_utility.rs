@@ -211,6 +211,7 @@ impl Session {
     fn rebuild_env(&mut self, base: &CatalogEnv, current: Oid, session: Oid) -> Result<()> {
         let path = SearchPath::parse(&self.guc.show("search_path")?)?;
         let env = CatalogEnv::new(base.snapshot().clone(), &path, current)?
+            .with_temp_namespace(self.temp_namespace_oid(), &path)?
             .with_session(session, self.database_oid)
             .with_row_security(crate::guc_derive::row_security(&self.guc)?)
             .with_check_function_bodies(crate::guc_derive::check_function_bodies(&self.guc)?)
@@ -284,6 +285,7 @@ impl Session {
             let (_, snapshot) = crate::bootstrap::read_catalog(&self.db, &self.branch_name())?;
             let path = SearchPath::parse(&self.guc.show("search_path")?)?;
             CatalogEnv::new(snapshot, &path, current)?
+                .with_temp_namespace(self.temp_namespace_oid(), &path)?
                 .with_session(session, self.database_oid)
                 .with_row_security(crate::guc_derive::row_security(&self.guc)?)
                 .with_check_function_bodies(crate::guc_derive::check_function_bodies(&self.guc)?)
@@ -495,6 +497,7 @@ impl Session {
             kv.advisory_unlock_all()?;
         }
         self.reset_sequence_state();
+        self.run_temp_action("DISCARD ALL", pgarbor_exec::temp::drop_temp_objects)?;
         self.set_session_auth_impl(None, GucScope::Session)
     }
 
@@ -580,8 +583,7 @@ impl Session {
         Ok(command("SET"))
     }
 
-    /// `DISCARD ALL | PLANS | SEQUENCES | TEMP`. `TEMP` has nothing to discard because PGArbor has no
-    /// temp schemas (contract non-goal), so it only reports its tag.
+    /// `DISCARD ALL | PLANS | SEQUENCES | TEMP`.
     pub(crate) fn exec_discard(&mut self, kind: DiscardKind) -> Result<StatementResult> {
         let tag = match kind {
             DiscardKind::All => {
@@ -596,7 +598,11 @@ impl Session {
                 self.reset_sequence_state();
                 "DISCARD SEQUENCES"
             }
-            DiscardKind::Temp => "DISCARD TEMP",
+            DiscardKind::Temp => {
+                self.ensure_txn()?;
+                self.run_temp_action("DISCARD TEMP", pgarbor_exec::temp::drop_temp_objects)?;
+                "DISCARD TEMP"
+            }
         };
         Ok(command(tag))
     }
