@@ -1180,8 +1180,8 @@ fn check_argument_collations(b: &Binder, f: &Function, args: &[BoundArg]) -> Res
         }
         let msg = format!(
             "collation mismatch between explicit collations \"{}\" and \"{}\"",
-            builtin_collation_name(prev)?,
-            builtin_collation_name(coll)?
+            collation_name(b, prev)?,
+            collation_name(b, coll)?
         );
         let pos = collate_clause_pos(b, f, i).or(arg.pos);
         return Err(diag::with_position(PgError::new(SqlState::COLLATION_MISMATCH, msg), pos));
@@ -1189,11 +1189,10 @@ fn check_argument_collations(b: &Binder, f: &Function, args: &[BoundArg]) -> Res
     Ok(())
 }
 
-/// Name of a builtin collation OID for diagnostics.
-pub(super) fn builtin_collation_name(oid: Oid) -> Result<&'static str> {
-    pgarbor_catalog::builtin::builtin_collation(oid)
-        .map(|c| c.name)
-        .ok_or_else(|| PgError::unimplemented("SQL-12", "collation name display for this collation"))
+/// Name of a collation for diagnostics (PG `get_collation_name`).
+pub(super) fn collation_name(b: &Binder, oid: Oid) -> Result<String> {
+    let info = b.env.collation_info(oid);
+    info.map(|c| c.name).ok_or_else(|| PgError::internal(format!("cache lookup failed for collation {oid}")))
 }
 
 /// Position of the `COLLATE` clause of call argument `index`, when that argument is written

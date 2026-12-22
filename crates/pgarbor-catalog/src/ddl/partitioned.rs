@@ -36,6 +36,8 @@ pub(crate) fn has_default_opclass(env: &dyn TypeEnv, ty: Oid, am: Oid) -> bool {
         b'A' => lookup(2277),
         b'R' => lookup(3831),
         b'C' => lookup(2249),
+        // cidr is binary-coercible to inet.
+        _ if ty == 650 => lookup(869),
         _ => false,
     }
 }
@@ -97,7 +99,7 @@ impl<'a> CatalogTxn<'a> {
                 }
             };
             let (am, am_name) = if key.strategy == b'h' { (405, "hash") } else { (403, "btree") };
-            if !has_default_opclass(&env, ty.oid, am) {
+            if item.opclass.is_none() && !has_default_opclass(&env, ty.oid, am) {
                 let t = format_type(&env, ty.oid, -1)?;
                 return Err(PgError::new(
                     SqlState::UNDEFINED_OBJECT,
@@ -118,26 +120,31 @@ impl<'a> CatalogTxn<'a> {
             let mut columns = Vec::with_capacity(key.items.len());
             let mut exprs = Vec::new();
             let mut expr_types = Vec::new();
-            let mut collations = Vec::with_capacity(key.items.len());
-            let env = self.env()?;
+            let mut expr_collations = Vec::new();
             for item in &key.items {
                 match (&item.column, &item.expr) {
                     (Some(name), _) => {
                         let col = rel.column_by_name(name).ok_or_else(|| errors::column_does_not_exist(name))?;
                         columns.push(col.attnum);
-                        collations.push(item.collation.unwrap_or(col.collation));
                     }
                     (None, Some(e)) => {
                         columns.push(0);
                         exprs.push(Self::bind_self_deps(e, table));
-                        let ty = item.expr_type.unwrap_or(pgarbor_types::TypeId::TEXT);
-                        expr_types.push(ty);
-                        collations.push(item.collation.unwrap_or_else(|| env.type_info(ty.oid).map_or(0, |t| t.collation)));
+                        expr_types.push(item.expr_type.unwrap_or(pgarbor_types::TypeId::TEXT));
+                        expr_collations.push(item.expr_collation);
                     }
                     (None, None) => return Err(PgError::internal("empty partition key item")),
                 }
             }
-            let pk = PartitionKey { strategy: key.strategy, columns, exprs, expr_types, collations };
+            let pk = PartitionKey {
+                strategy: key.strategy,
+                columns,
+                exprs,
+                expr_types,
+                expr_collations,
+                collations: key.items.iter().map(|i| i.collation.unwrap_or(0)).collect(),
+                opclasses: key.items.iter().map(|i| i.opclass.unwrap_or(0)).collect(),
+            };
             self.update_relation(table, |r| {
                 r.partition_key = Some(pk);
                 Ok(())
@@ -595,12 +602,7 @@ mod tests {
     use pgarbor_types::TypeId;
 
     fn table(name: &str, kind: RelKind) -> CreateTableSpec {
-        let key = PartitionKeyItemSpec {
-            column: Some("a".into()),
-            expr: None,
-            expr_type: None,
-            collation: None,
-        };
+        let key = PartitionKeyItemSpec::column("a".into());
         CreateTableSpec {
             namespace: 2200,
             name: name.into(),

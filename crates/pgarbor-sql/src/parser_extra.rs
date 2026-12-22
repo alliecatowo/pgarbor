@@ -128,6 +128,7 @@ pub fn parse_extra(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<ExtraS
             Known::SetConstraints => parse_set_constraints(&mut cx),
             Known::Do => parse_do(&mut cx),
             Known::DropOwned => parse_drop_owned(&mut cx),
+            Known::DropDatabase => parse_drop_database(&mut cx),
             Known::ReassignOwned => parse_reassign_owned(&mut cx),
             Known::AlterSequence => parse_alter_sequence(&mut cx),
             Known::AlterOperator => parse_alter_operator(&mut cx),
@@ -137,6 +138,7 @@ pub fn parse_extra(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<ExtraS
             Known::AlterDomain => parse_alter_domain(&mut cx),
             Known::AlterDefaultPrivileges => parse_alter_default_privileges(&mut cx),
             Known::AlterDatabase => parse_alter_database(&mut cx),
+            Known::CreateDatabase => parse_create_database(&mut cx),
             Known::AlterMaterializedView => parse_alter_matview(&mut cx),
             Known::AlterIndex => parse_alter_index(&mut cx),
             Known::AlterView => parse_alter_view(&mut cx),
@@ -177,6 +179,7 @@ enum Known {
     SetConstraints,
     Do,
     DropOwned,
+    DropDatabase,
     ReassignOwned,
     AlterSequence,
     AlterDomain,
@@ -226,6 +229,7 @@ enum Known {
     /// `COMMENT ON CONSTRAINT`: sqlparser does not parse the object kind.
     CommentConstraint,
     Rule,
+    CreateDatabase,
     /// `ALTER LARGE OBJECT` and `COMMENT ON LARGE OBJECT` (not in sqlparser).
     LargeObject,
 }
@@ -246,6 +250,8 @@ const KNOWN_HEADS: &[(&[&str], Known)] = &[
     (&["SET", "CONSTRAINTS"], Known::SetConstraints),
     (&["DO"], Known::Do),
     (&["DROP", "OWNED"], Known::DropOwned),
+    (&["DROP", "DATABASE"], Known::DropDatabase),
+    (&["CREATE", "DATABASE"], Known::CreateDatabase),
     (&["REASSIGN", "OWNED"], Known::ReassignOwned),
     (&["ALTER", "SEQUENCE"], Known::AlterSequence),
     (&["ALTER", "DOMAIN"], Known::AlterDomain),
@@ -1600,6 +1606,28 @@ fn parse_drop_owned(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     Ok(ExtraStatement::DropOwned { roles, cascade })
 }
 
+/// PG `DropdbStmt`: `DROP DATABASE [IF EXISTS] name [[WITH] (FORCE [, ...])]`.
+fn parse_drop_database(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
+    cx.expect_word("DROP")?;
+    cx.expect_word("DATABASE")?;
+    let if_exists = cx.word("IF");
+    if if_exists {
+        cx.expect_word("EXISTS")?;
+    }
+    let name = cx.ident()?;
+    let with = cx.word("WITH");
+    let mut force = false;
+    if cx.token(&Token::LParen) {
+        cx.comma_list(|cx| cx.expect_word("FORCE"))?;
+        cx.expect_token(&Token::RParen)?;
+        force = true;
+    } else if with {
+        return Err(cx.fail_here());
+    }
+    cx.finish()?;
+    Ok(ExtraStatement::DropDatabase { name, if_exists, force })
+}
+
 /// PG `ReassignOwnedStmt`: `REASSIGN OWNED BY role_list TO RoleSpec`.
 fn parse_reassign_owned(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     cx.expect_word("REASSIGN")?;
@@ -2043,6 +2071,48 @@ fn database_session_word(cx: &Cx<'_>) -> Option<&'static str> {
         }
     }
     None
+}
+
+/// PG `CreatedbStmt`: any identifier is an option name (the binder rejects unknown ones).
+fn parse_create_database(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
+    cx.expect_word("CREATE")?;
+    cx.expect_word("DATABASE")?;
+    let name = cx.ident()?;
+    cx.word("WITH");
+    let mut options: Vec<(String, Option<String>)> = Vec::new();
+    while !is_eof(&cx.peek()) {
+        let t = cx.peek();
+        let option = if cx.word("CONNECTION") {
+            cx.expect_word("LIMIT")?;
+            "connection_limit".to_string()
+        } else {
+            let id = cx.ident()?;
+            if id.quote_style.is_some() { id.value } else { id.value.to_ascii_lowercase() }
+        };
+        if options.iter().any(|(o, _)| *o == option) {
+            return Err(conflicting(cx, &t));
+        }
+        cx.token(&Token::Eq);
+        let value = if cx.word("DEFAULT") {
+            None
+        } else {
+            let v = cx.peek();
+            match &v.token {
+                Token::Word(w) => {
+                    let text = if w.quote_style.is_some() { w.value.clone() } else { w.value.to_ascii_lowercase() };
+                    cx.p.next_token();
+                    Some(text)
+                }
+                Token::Number(..) | Token::Minus | Token::Plus => Some(cx.signed_int()?.to_string()),
+                _ => match cx.string_const() {
+                    Some(s) => Some(s),
+                    None => return Err(cx.fail_at(&v)),
+                },
+            }
+        };
+        options.push((option, value));
+    }
+    Ok(ExtraStatement::CreateDatabase { name, options })
 }
 
 /// PG `AlterDatabaseStmt` (RENAME TO is `RenameStmt`, OWNER TO is `AlterOwnerStmt`), the
@@ -3393,6 +3463,17 @@ mod tests {
         let e = err("DO");
         assert_eq!(e.message, "syntax error at end of input");
         assert_eq!(e.position, Some(3));
+    }
+
+    #[test]
+    fn drop_database_options() {
+        let force = |sql: &str| match ok(sql) {
+            ExtraStatement::DropDatabase { force, .. } => force,
+            other => panic!("unexpected {other:?}"),
+        };
+        assert!(!force("DROP DATABASE d"));
+        assert!(force("DROP DATABASE IF EXISTS d WITH (FORCE)"));
+        assert!(force("DROP DATABASE d (force, force)"));
     }
 
     #[test]

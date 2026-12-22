@@ -143,6 +143,18 @@ impl ExecTxn for MemTxn {
     fn lock_ddl(&mut self) -> Result<()> {
         Ok(())
     }
+    fn create_database(&mut self, _oid: Oid, _source: pgarbor_core::txn::DatabaseSource) -> Result<()> {
+        Err(PgError::unimplemented("BS-6", "CREATE DATABASE on an in-memory transaction"))
+    }
+
+    fn other_database_session_roles(&self, _oid: Oid) -> Vec<Oid> {
+        Vec::new()
+    }
+
+    fn drop_database(&mut self, _oid: Oid, _name: &str, _force: bool) -> Result<()> {
+        Err(PgError::unimplemented("BS-6", "DROP DATABASE on an in-memory transaction"))
+    }
+
     fn lock_shared_ddl(&mut self) -> Result<()> {
         Ok(())
     }

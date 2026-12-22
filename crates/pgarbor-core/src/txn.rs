@@ -41,6 +41,7 @@
 //! # Write tracking
 //! First successful write (TxnKv put/delete) sets `wrote = true` and the session activity
 //! `backend_xid = Some(id)`.
+pub use pgarbor_storage::WriteBatch;
 use crate::engine::Engine;
 use crate::error;
 use crate::locks::mode::LockMode;
@@ -153,6 +154,32 @@ mod xid_snapshot_tests {
     }
 }
 
+/// Where the tree of a new database comes from.
+// CONTRACT
+#[derive(Debug)]
+pub enum DatabaseSource {
+    /// Share the tree of another database (copy on write).
+    Copy(Oid),
+    /// Build an empty tree from these entries.
+    Fresh(WriteBatch),
+}
+
+// CONTRACT
+#[derive(Debug)]
+pub(crate) enum DatabaseOp {
+    Create { oid: Oid, source: DatabaseSource },
+    Drop { oid: Oid },
+}
+
+fn database_in_use(message: String, sessions: usize) -> pgarbor_common::PgError {
+    let detail = if sessions == 1 {
+        "There is 1 other session using the database.".to_string()
+    } else {
+        format!("There are {sessions} other sessions using the database.")
+    };
+    pgarbor_common::PgError::new(pgarbor_common::SqlState(*b"55006"), message).with_detail(detail)
+}
+
 // CONTRACT
 #[derive(Debug)]
 pub struct Txn {
@@ -173,9 +200,13 @@ pub struct Txn {
     pub(crate) state: TxnState,
     /// None until the first `begin_statement` (PG "FirstSnapshotSet").
     pub(crate) snapshot: Option<TxnSnapshot>,
+    /// Data snapshot a utility statement took before it waited for locks ([`Txn::pin_snapshot`]).
+    pub(crate) pinned_snapshot: Option<TxnSnapshot>,
     /// Statements that took a snapshot so far.
     pub(crate) statements: u64,
     pub(crate) overlay: Overlay,
+    /// Database trees to create or drop with the commit.
+    pub(crate) database_ops: Vec<DatabaseOp>,
     /// Private sequence states after [`Txn::detach_sequences`].
     pub(crate) detached_sequences: Option<HashMap<RelId, SequenceState>>,
     pub(crate) savepoints: Vec<Savepoint>,
@@ -241,7 +272,9 @@ impl Txn {
             deferrable: opts.deferrable,
             state: TxnState::InProgress,
             snapshot: None,
+            pinned_snapshot: None,
             statements: 0,
+            database_ops: Vec::new(),
             detached_sequences: None,
             overlay: Overlay::new(),
             savepoints: Vec::new(),
@@ -301,6 +334,70 @@ impl Txn {
     pub fn branch_name(&self) -> &str {
         &self.branch_name
     }
+    /// Add the data tree of database `oid` when this transaction commits.
+    // CONTRACT
+    pub fn create_database(&mut self, oid: Oid, source: DatabaseSource) -> Result<()> {
+        self.prevent_in_subtransaction("CREATE DATABASE")?;
+        if let DatabaseSource::Copy(template) = source {
+            // Closed until this transaction ends, so that the copy holds no later write.
+            let others = self.close_database(template);
+            if !others.is_empty() {
+                let name = others.first().map(|s| s.database_name.clone()).unwrap_or_default();
+                self.reopen_database(template);
+                return Err(database_in_use(
+                    format!("source database \"{name}\" is being accessed by other users"),
+                    others.len(),
+                ));
+            }
+        }
+        self.database_ops.push(DatabaseOp::Create { oid, source });
+        Ok(())
+    }
+
+    /// Remove the data tree of database `oid` when this transaction commits. `force` terminates
+    /// the other sessions connected to it.
+    // CONTRACT
+    pub fn drop_database(&mut self, oid: Oid, name: &str, force: bool) -> Result<()> {
+        self.prevent_in_subtransaction("DROP DATABASE")?;
+        // Closed before looking, so that nobody connects between this check and the commit.
+        let others = self.close_database(oid);
+        if !others.is_empty() {
+            if !force {
+                self.reopen_database(oid);
+                return Err(database_in_use(format!("database \"{name}\" is being accessed by other users"), others.len()));
+            }
+            self.engine.terminate_sessions(&others);
+        }
+        self.database_ops.push(DatabaseOp::Drop { oid });
+        Ok(())
+    }
+
+    /// Authenticated roles of the other sessions connected to database `oid` (who a forced drop would terminate).
+    /// Closes the database to new sessions until this transaction ends, so the list stays complete.
+    // CONTRACT
+    pub fn other_database_session_roles(&self, oid: Oid) -> Vec<Oid> {
+        self.close_database(oid).iter().map(|s| s.authenticated_role).collect()
+    }
+
+    /// The queued database operations are not undone by `ROLLBACK TO`, so none is taken inside a
+    /// savepoint (xact.c PreventInTransactionBlock).
+    fn prevent_in_subtransaction(&self, command: &str) -> Result<()> {
+        if self.savepoints.is_empty() {
+            return Ok(());
+        }
+        Err(error::cannot_run_in_subtransaction(command))
+    }
+
+    fn close_database(&self, oid: Oid) -> Vec<Arc<SessionShared>> {
+        self.engine.sessions().close_database(self.id, self.branch, oid, self.session.id)
+    }
+
+    /// Undo one `close_database`: a failed operation gives up only the gate it took itself, so those
+    /// of the operations already queued stay closed.
+    fn reopen_database(&self, oid: Oid) {
+        self.engine.sessions().reopen_one(self.id, self.branch, oid);
+    }
+
     pub fn database(&self) -> Oid {
         self.database
     }
@@ -463,6 +560,30 @@ impl Txn {
         }
         self.statements += 1;
         Ok(())
+    }
+
+    /// Keep the current data snapshot across restarts of this statement. PostgreSQL takes a utility
+    /// statement's snapshot before the statement locks anything, so a lock wait must not move it.
+    /// The first pin wins until [`Txn::unpin_snapshot`].
+    pub fn pin_snapshot(&mut self) {
+        if self.pinned_snapshot.is_none() {
+            self.pinned_snapshot = self.snapshot.clone();
+        }
+    }
+
+    /// Swap the pinned and the current data snapshot (call again to swap back). False without both.
+    pub fn exchange_pinned_snapshot(&mut self) -> bool {
+        match (self.snapshot.as_mut(), self.pinned_snapshot.as_mut()) {
+            (Some(current), Some(pinned)) => {
+                std::mem::swap(current, pinned);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn unpin_snapshot(&mut self) {
+        self.pinned_snapshot = None;
     }
 
     /// `SET TRANSACTION ISOLATION LEVEL` (variable.c check_transaction_isolation): same level → Ok;
@@ -696,6 +817,7 @@ impl Txn {
         self.forget_announced(SubXactId::TOP);
         self.announced_keys.clear();
         let res = self.engine.locks().release_txn(self.session.id, self.id);
+        self.engine.sessions().reopen(self.id);
         self.finished = true;
         res
     }

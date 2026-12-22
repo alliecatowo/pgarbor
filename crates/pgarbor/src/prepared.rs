@@ -386,7 +386,7 @@ impl Session {
     /// are not plannable. Counts the plan kind used and caches the generic plan in the store.
     pub(crate) fn plan_for(&mut self, ps: &PreparedStatement, values: &[Datum]) -> Result<Option<Rc<Plan>>> {
         let stmt = match ps.bound.as_ref() {
-            Some(s) if s.is_plannable() => s,
+            Some(s) if s.starts_query() => s,
             _ => return Ok(None),
         };
         let mode = self.guc.show("plan_cache_mode")?;
@@ -577,11 +577,26 @@ impl Session {
         if let Some(result) = self.exec_session_statement(stmt, ps.raw.as_ref())? {
             return Ok(result);
         }
-        let plan = self.plan_for(&ps, &params.values)?;
+        // CREATE TABLE AS EXECUTE runs another prepared statement's query, with that one's parameters.
+        let resolved = match (stmt, ps.raw.as_ref()) {
+            (BoundStatement::CreateTableAs(ctas), Some(raw)) if ctas.execute.is_some() => {
+                let mut ctas = ctas.clone();
+                // The other statement's arguments are evaluated and its query planned before execution.
+                self.live_txn()?.begin_statement()?;
+                self.resolve_ctas_execute(&mut ctas, raw)?.map(|run_with| (BoundStatement::CreateTableAs(ctas), run_with))
+            }
+            _ => None,
+        };
+        let (stmt, plan, values, types) = match &resolved {
+            Some((inner, (values, types))) => {
+                (inner, self.plan_statement(inner, types, values)?.map(Rc::new), values.clone(), types.clone())
+            }
+            None => (stmt, self.plan_for(&ps, &params.values)?, params.values.clone(), ps.param_types.clone()),
+        };
         let env = self.refresh_env()?;
         let command = command_name(stmt);
         let mut chan = self.copy_channel.take();
-        let run = self.with_exec(command, &env, params.values.clone(), ps.param_types.clone(), |cx| {
+        let run = self.with_exec(command, &env, values, types, |cx| {
             match chan.as_deref_mut() {
                 Some(c) => pgarbor_exec::execute_with_channel(stmt, plan.as_deref(), cx, c),
                 None => pgarbor_exec::execute_with_channel(stmt, plan.as_deref(), cx, &mut NoCopyChannel),

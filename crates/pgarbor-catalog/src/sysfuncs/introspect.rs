@@ -21,7 +21,7 @@
 //! | `pg_collation_actual_version(oid)` | NULL for builtin collations |
 //! | `pg_input_is_valid(text, text)`, `pg_input_error_info(text, text)` | parse the type name with `names::parse_type_string`, call `io::input`; `is_valid` -> bool; `error_info` -> record `(message, detail, hint, sql_error_code)` (all NULL when valid); type-name errors still raise |
 //! | `_pg_truetypid(attribute record, type oid)`, `_pg_truetypmod(...)` | base type OID / typmod through domains (used by information_schema: arguments arrive as (atttypid, atttypmod)-derived values per `information_schema.sql`; implement `registry::base_type_and_typmod`) |
-//! | `pg_partition_tree`, `pg_partition_ancestors`, `pg_partition_root` | over the partition edges; empty / NULL unless the argument is partitioned or a partition |
+//! | `pg_partition_tree`, `pg_partition_ancestors`, `pg_partition_root` | over the partition edges; tables and indexes; empty / NULL unless the argument is partitioned or a partition |
 //! | `pg_get_catalog_foreign_keys()` (SRF) | `Err(unimplemented)` |
 use super::CatalogCallCtx;
 use crate::acl::{acldefault, AclObject};
@@ -147,27 +147,36 @@ pub fn call_set(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Res
     }
 }
 
-/// The argument, if it is a partitioned table or a partition (PG `check_rel_can_be_partition`).
+/// The argument, if it is a partitioned table or index, or a partition of one (PG
+/// `check_rel_can_be_partition`).
 fn partition_member(ctx: &CatalogCallCtx, args: &[Datum]) -> Option<Oid> {
-    let rel = ctx.env.snapshot().relation(oid_arg(args, 0)?)?;
-    (rel.partition_of.is_some() || rel.partition_key.is_some()).then_some(rel.oid)
+    let snap = ctx.env.snapshot();
+    let rel = oid_arg(args, 0)?;
+    (snap.partition_parent(rel).is_some() || snap.is_partitioned(rel)).then_some(rel)
 }
 
-/// `pg_partition_tree` rows `(relid, parentrelid, isleaf, level)`, breadth first from `root`.
+/// `pg_partition_tree` rows `(relid, parentrelid, isleaf, level)`: breadth first from `root`, the
+/// partitions of one parent in OID order (PG `find_all_inheritors`).
 fn partition_tree_rows(ctx: &CatalogCallCtx, root: Oid) -> Vec<Datum> {
     let snap = ctx.env.snapshot();
-    snap.inheritance_tree(root)
-        .into_iter()
-        .filter_map(|rel| {
-            let relation = snap.relation(rel)?;
-            let ancestors = snap.partition_ancestors(rel);
-            let level = ancestors.iter().position(|a| *a == root).map_or(0, |i| i + 1);
-            Some(Datum::Record(vec![
+    let mut tree = vec![(root, snap.partition_parent(root), 0i32)];
+    let mut next = 0;
+    while let Some(&(parent, _, level)) = tree.get(next) {
+        for child in snap.partition_children(parent) {
+            if !tree.iter().any(|(rel, ..)| *rel == child) {
+                tree.push((child, Some(parent), level.saturating_add(1)));
+            }
+        }
+        next += 1;
+    }
+    tree.into_iter()
+        .map(|(rel, parent, level)| {
+            Datum::Record(vec![
                 Datum::Oid(rel),
-                ancestors.first().copied().map_or(Datum::Null, Datum::Oid),
-                Datum::Bool(relation.partition_key.is_none()),
-                Datum::Int4(i32::try_from(level).unwrap_or(i32::MAX)),
-            ]))
+                parent.map_or(Datum::Null, Datum::Oid),
+                Datum::Bool(!snap.is_partitioned(rel)),
+                Datum::Int4(level),
+            ])
         })
         .collect()
 }

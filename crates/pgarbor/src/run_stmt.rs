@@ -61,7 +61,7 @@ use pgarbor_exec::{execute_with_channel, vacuum_relation, vacuum_work_list, Exec
 use pgarbor_plan::Plan;
 use pgarbor_sql::classify::{classify_parsed, StmtClass, StmtFamily};
 use pgarbor_sql::extra_stmt::ExtraStatement;
-use pgarbor_sql::ir::{BoundDrop, BoundExecute, BoundExplain, BoundStatement, BoundVacuum, CopyTarget, MaintenanceKind};
+use pgarbor_sql::ir::{BoundCreateTableAs, BoundDrop, BoundExecute, BoundExplain, BoundStatement, BoundVacuum, CopyTarget, MaintenanceKind};
 use pgarbor_sql::{BindOutput, RawStatement};
 use pgarbor_types::{Datum, TypeId};
 
@@ -226,6 +226,9 @@ impl Session {
                         && self.read_committed()
                         && !self.mid_statement_commit => continue,
                 Err(e) => {
+                    if let Some(txn) = self.txn.as_mut() {
+                        txn.unpin_snapshot();
+                    }
                     // Notices raised before the failure stay queued for the caller (sent before the error).
                     self.pending_notices.append(&mut notices);
                     // The cached catalog may predate what a procedure committed before failing.
@@ -236,6 +239,10 @@ impl Session {
                 }
             }
         };
+
+        if let Some(txn) = self.txn.as_mut() {
+            txn.unpin_snapshot();
+        }
 
         // Notices in wire order: bind and executor notices (already in `notices`), then the notices the
         // transaction-control layer queued while running this statement.
@@ -375,14 +382,7 @@ impl Session {
             _ => None,
         };
         if let Some(ctas) = ctas {
-            if let Some(execute) = ctas.execute.take() {
-                let (exe, aliases) = *execute;
-                let (inner, vals, ptypes, _) = self.explain_execute_parts(&exe, raw)?;
-                let BoundStatement::Query(query) = inner else {
-                    return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, "prepared statement is not a SELECT"));
-                };
-                ctas.table.columns = pgarbor_sql::binder::ddl_table::ctas_columns(&query, &aliases)?;
-                ctas.query = query;
+            if let Some((vals, ptypes)) = self.resolve_ctas_execute(ctas, raw)? {
                 values = vals;
                 types = ptypes;
             }
@@ -489,7 +489,7 @@ impl Session {
 
     /// Plan `statement` when it reads data (module docs, step 5): plannable statements, and the query
     /// of `COPY (query) TO`. `None` for everything the executor runs without a plan.
-    fn plan_statement(&mut self, statement: &BoundStatement, types: &[TypeId], values: &[Datum]) -> Result<Option<Plan>> {
+    pub(crate) fn plan_statement(&mut self, statement: &BoundStatement, types: &[TypeId], values: &[Datum]) -> Result<Option<Plan>> {
         let copy_query: Option<&BoundStatement> = match statement {
             BoundStatement::Copy(copy) => match &copy.target {
                 CopyTarget::Query(q) => Some(q),
@@ -499,7 +499,7 @@ impl Session {
         };
         let to_plan: &BoundStatement = match copy_query {
             Some(q) => q,
-            None if statement.is_plannable() => statement,
+            None if statement.starts_query() => statement,
             None => return Ok(None),
         };
         let env = self
@@ -512,6 +512,25 @@ impl Session {
         let notices = ctx.notices.take();
         self.pending_notices.extend(notices);
         Ok(Some(plan))
+    }
+
+    /// `CREATE TABLE AS EXECUTE`: give `ctas` the query and columns of its prepared statement and return
+    /// the argument values and parameter types that query runs with. `None` for a plain query.
+    pub(crate) fn resolve_ctas_execute(
+        &mut self,
+        ctas: &mut BoundCreateTableAs,
+        raw: &RawStatement,
+    ) -> Result<Option<(Vec<Datum>, Vec<TypeId>)>> {
+        let Some(execute) = ctas.execute.take() else { return Ok(None) };
+        let (exe, aliases) = *execute;
+        let (inner, values, types, _) = self.explain_execute_parts(&exe, raw)?;
+        let BoundStatement::Query(query) = inner else {
+            return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, "prepared statement is not a SELECT"));
+        };
+        ctas.table.columns = pgarbor_sql::binder::ddl_table::ctas_columns(&query, &aliases)?;
+        ctas.query = query;
+        ctas.from_execute = true;
+        Ok(Some((values, types)))
     }
 
     /// For `EXPLAIN EXECUTE name (args)`: the prepared statement's bound inner statement, the evaluated
@@ -556,7 +575,7 @@ impl Session {
     }
 
     /// The live core transaction (present whenever a statement runs; `ensure_txn` made it).
-    fn live_txn(&mut self) -> Result<&mut Txn> {
+    pub(crate) fn live_txn(&mut self) -> Result<&mut Txn> {
         self.txn.as_mut().ok_or_else(|| PgError::internal("statement started without a transaction"))
     }
 

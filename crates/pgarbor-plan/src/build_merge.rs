@@ -52,11 +52,36 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
         scan.quals = quals.into_iter().map(|q| subplan::process_sublinks(st, q)).collect::<Result<_>>()?;
     }
     let target_lp = build::scan_to_plan(st, &m.range_table, scan)?;
-    let source_lp = build::build_from_item(st, &m.range_table, &m.source, &[])?;
+    let mut join_quals: Vec<&BoundExpr> = vec![&m.join_condition];
+    join_quals.extend(&m.target_quals);
+    let ctids = build::ctid_refs(&m.range_table, std::slice::from_ref(&m.source), &join_quals)?;
+    build::check_ctid_scans(st, &target_lp, &ctids)?;
+    // The WHEN conditions, actions and RETURNING read the source's `ctid` from the joined row too. The target's own
+    // there is that of a row version, which the source scan does not provide.
+    let mut read: Vec<&BoundExpr> = join_quals;
+    for w in &m.whens {
+        read.extend(&w.condition);
+        match &w.action {
+            MergeActionKind::Update { assignments } => read.extend(assignments.iter().map(|a| &a.value)),
+            MergeActionKind::Insert { values, .. } => read.extend(values),
+            MergeActionKind::Delete | MergeActionKind::DoNothing => {}
+        }
+    }
+    read.extend(m.returning.iter().map(|t| &t.expr));
+    let source_ctids: Vec<u32> = build::ctid_refs(&m.range_table, std::slice::from_ref(&m.source), &read)?
+        .into_iter()
+        .filter(|rt| *rt != m.target_rt)
+        .collect();
+    let source_lp = build::build_from_item(st, &m.range_table, &m.source, &source_ctids)?;
+    build::check_ctid_scans(st, &source_lp, &source_ctids)?;
     let marker = BoundExpr::bool_const(true);
     let mut src_vars = source_lp.vars.clone();
-    src_vars.push(marker.clone());
     let mut src_out = source_lp.out.clone();
+    for &rt in &source_ctids {
+        src_vars.push(BoundExpr::column(0, rt, planner::CTID_ATTNUM, TypeId::TID));
+        src_out.push(OutCol { name: "ctid".to_string(), ty: TypeId::TID });
+    }
+    src_vars.push(marker.clone());
     src_out.push(OutCol { name: "?merge_source?".to_string(), ty: TypeId::BOOL });
     let src_rels = source_lp.rels.clone();
     let level = st.current_level();

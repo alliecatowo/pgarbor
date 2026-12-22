@@ -634,26 +634,28 @@ fn partkeydef(env: &CatalogEnv, rel: Oid) -> Result<Option<String>> {
         other => return Err(PgError::internal(format!("unexpected partition strategy: {other}"))),
     };
     let mut exprs = pk.exprs.iter();
+    let method = crate::partition::key_method(pk);
     let mut parts = Vec::with_capacity(pk.columns.len());
-    for (i, &attnum) in pk.columns.iter().enumerate() {
-        if attnum != 0 {
+    for (&attnum, item) in pk.columns.iter().zip(crate::partition::key_items(env, r)) {
+        let mut part = if attnum != 0 {
             let col = r
                 .column(attnum)
                 .ok_or_else(|| PgError::internal(format!("cache lookup failed for attribute {attnum} of relation {rel}")))?;
-            let mut part = qi(&col.name)?;
-            if let Some(&collation) = pk.collations.get(i).filter(|c| **c != 0 && **c != col.collation) {
-                let name = env.format_collation(collation).ok_or_else(|| crate::errors::cache_lookup_failed("collation", collation))?;
-                part = format!("{part} COLLATE {name}");
-            }
-            parts.push(part);
+            qi(&col.name)?
         } else {
             let e = exprs.next().ok_or_else(|| PgError::internal("too few entries in partexprs list"))?;
             if looks_like_function(&e.sql) {
-                parts.push(e.sql.clone());
+                e.sql.clone()
             } else {
-                parts.push(format!("({})", e.sql));
+                format!("({})", e.sql)
             }
+        };
+        if item.collation != 0 && item.collation != item.type_collation {
+            part.push_str(" COLLATE ");
+            part.push_str(&crate::deparse::collation_name(env, item.collation)?);
         }
+        crate::deparse::append_opclass(env, item.opclass, item.ty.oid, method, &mut part)?;
+        parts.push(part);
     }
     Ok(Some(format!("{strat} ({})", parts.join(", "))))
 }
@@ -1098,5 +1100,54 @@ mod tests {
     fn missing_type_words() {
         assert_eq!(missing_type_word(ObjClass::Relation), "relation");
         assert_eq!(missing_type_word(ObjClass::Namespace), "schema");
+    }
+
+    #[test]
+    fn partkeydef_of_an_older_expression_key_has_one_collate_clause() -> Result<()> {
+        use crate::model::relation::PartitionKey;
+        use crate::model::StoredExpr;
+        use crate::ddl::spec::{ColumnSpec, CreateTableSpec};
+        use crate::model::relation::{Persistence, RelKind};
+        let (mut kv, env) = testing::bootstrapped()?;
+        let mut oid = 0;
+        let spec = CreateTableSpec {
+            namespace: 2200,
+            name: "t".into(),
+            owner: 10,
+            kind: RelKind::Table,
+            persistence: Persistence::Permanent,
+            columns: vec![ColumnSpec::new("b", pgarbor_types::TypeId::TEXT)],
+            constraints: Vec::new(),
+            options: Vec::new(),
+            if_not_exists: false,
+            inherits: Vec::new(),
+            extra: Default::default(),
+        };
+        let (_, mut env) = testing::run(&mut kv, &env, |t| {
+            oid = t.create_table(&spec)?.ok_or_else(|| PgError::internal("no table"))?.table;
+            Ok(())
+        })?;
+        let c = 950;
+        // As written before `expr_collations`: the expression's collation is in `collations`.
+        for sql in ["(lower(b) COLLATE \"C\")", "lower(b)"] {
+            let (_, next) = testing::run(&mut kv, &env, |t| {
+                t.update_relation(oid, |r| {
+                    r.partition_key = Some(PartitionKey {
+                        strategy: b'r',
+                        columns: vec![0],
+                        exprs: vec![StoredExpr::new(sql)],
+                        expr_types: vec![pgarbor_types::TypeId::TEXT],
+                        expr_collations: Vec::new(),
+                        collations: vec![c],
+                        opclasses: Vec::new(),
+                    });
+                    Ok(())
+                })
+            })?;
+            let expected = if sql.contains("COLLATE") { format!("RANGE (({sql}))") } else { format!("RANGE ({sql})") };
+            assert_eq!(partkeydef(&next, oid)?, Some(expected));
+            env = next;
+        }
+        Ok(())
     }
 }

@@ -17,10 +17,11 @@ use pgarbor_types::compare::cmp_datums;
 use pgarbor_types::context::{IoConfig, IoCtx};
 use pgarbor_types::names::format_type;
 use pgarbor_types::text::format::quote_identifier;
-use pgarbor_types::{io, Datum, TypeEnv, TypeId};
+use pgarbor_types::{io, oids, Datum, TypeEnv, TypeId};
 
 use crate::env::CatalogEnv;
-use crate::model::{PartitionKey, Relation};
+use crate::index_am;
+use crate::model::{IndexMethod, PartitionKey, Relation};
 use crate::snapshot::CatalogSnapshot;
 
 /// PG `HASH_PARTITION_SEED`.
@@ -417,6 +418,76 @@ pub fn key_types_of(rel: &Relation, key: &PartitionKey) -> Vec<TypeId> {
         .collect()
 }
 
+/// One item of a partition key as `pg_partitioned_table` describes it.
+#[derive(Clone, Copy, Debug)]
+pub struct KeyItem {
+    pub ty: TypeId,
+    /// Collation of the column or expression itself.
+    pub type_collation: Oid,
+    /// `partcollation`: the written `COLLATE`, else `type_collation`.
+    pub collation: Oid,
+    /// `partclass`.
+    pub opclass: Oid,
+}
+
+/// The access method whose operator classes order or hash the key.
+pub fn key_method(key: &PartitionKey) -> IndexMethod {
+    if key.strategy == b'h' {
+        IndexMethod::Hash
+    } else {
+        IndexMethod::Btree
+    }
+}
+
+/// `bttext_pattern_cmp` and `btbpchar_pattern_cmp`: byte order, which is also the order of
+/// `text_ops` and `bpchar_ops` here (`pgarbor_types::compare`).
+const PATTERN_COMPARE: [Oid; 2] = [2166, 2180];
+
+/// Whether `opclass` orders (or hashes) `ty` the way partition bounds are compared: with the
+/// comparison or extended hash function of the type's default class.
+pub fn supports_opclass(env: &CatalogEnv, ty: Oid, opclass: Oid, method: IndexMethod) -> bool {
+    let number = if method == IndexMethod::Hash { 2 } else { 1 };
+    let support = |class: Oid| {
+        let input = index_am::opclass_input_type(env, class)?;
+        env.family_procs(index_am::opclass_family(env, class)?)
+            .into_iter()
+            .find(|p| p.lefttype == input && p.righttype == input && p.procnum == number)
+            .map(|p| p.proc)
+    };
+    let Some(proc) = support(opclass) else { return false };
+    PATTERN_COMPARE.contains(&proc) || index_am::default_opclass(env, ty, method).and_then(support) == Some(proc)
+}
+
+/// Collations and operator classes of the items of `rel`'s partition key.
+pub fn key_items(env: &CatalogEnv, rel: &Relation) -> Vec<KeyItem> {
+    let Some(key) = &rel.partition_key else { return Vec::new() };
+    let method = key_method(key);
+    let written = |list: &[Oid], i: usize| list.get(i).copied().filter(|oid| *oid != 0);
+    let mut expr_collations = key.expr_collations.iter();
+    key.columns
+        .iter()
+        .zip(key_types(rel))
+        .enumerate()
+        .map(|(i, (attnum, ty))| {
+            let declared = match rel.column(*attnum).filter(|_| *attnum > 0) {
+                Some(column) => Some(column.collation),
+                // A catalog written before `expr_collations` has the expression's own collation in
+                // `collations`, its text holding any `COLLATE` that was written.
+                None => expr_collations.next().copied().or_else(|| written(&key.collations, i)),
+            };
+            let type_collation = declared.unwrap_or_else(|| env.type_info(ty.oid).map_or(0, |t| t.collation));
+            KeyItem {
+                ty,
+                type_collation,
+                collation: written(&key.collations, i).unwrap_or(type_collation),
+                opclass: written(&key.opclasses, i)
+                    .or_else(|| index_am::default_opclass(env, ty.oid, method))
+                    .unwrap_or(0),
+            }
+        })
+        .collect()
+}
+
 /// Display names of the key items (column names; expression text for expressions).
 pub fn key_names(rel: &Relation) -> Vec<String> {
     let Some(key) = &rel.partition_key else { return Vec::new() };
@@ -498,10 +569,60 @@ fn joined(mut terms: Vec<String>, op: &str) -> String {
 /// A key item as it appears in a deparsed constraint.
 struct KeyText {
     ty: TypeId,
+    collation: Oid,
+    opclass: Oid,
     /// The column or expression.
     name: String,
-    /// `name`, relabelled when the operator class takes another type (varchar -> text).
+    /// The type of `operand`.
+    operand_type: Oid,
+    /// `name`, relabelled when the operator class takes another type (varchar -> text) or the key has
+    /// a collation of its own.
     operand: String,
+}
+
+impl KeyText {
+    /// PG `get_partition_operator` and `make_partition_op_expr`: the left operand of a comparison.
+    fn new(env: &CatalogEnv, item: KeyItem, name: String) -> Result<KeyText> {
+        let input = index_am::opclass_input_type(env, item.opclass).unwrap_or(item.ty.oid);
+        let generic = input == oids::RECORD || pgarbor_types::registry::is_polymorphic(input);
+        let relabel = (item.ty.oid != input && !generic) || item.collation != item.type_collation;
+        let operand = if relabel { format!("({name})::{}", format_type(env, input, -1)?) } else { name.clone() };
+        let operand_type = if relabel { input } else { item.ty.oid };
+        Ok(KeyText { ty: item.ty, collation: item.collation, opclass: item.opclass, name, operand_type, operand })
+    }
+
+    /// The operator class's comparison for btree `strategy` (1 `<`, 2 `<=`, 3 `=`, 4 `>=`, 5 `>`).
+    /// Written as PG `generate_operator_name` does: bare when the name finds the same operator for
+    /// these operands on the search path, else `OPERATOR(schema.name)`.
+    fn operator(&self, env: &CatalogEnv, strategy: i16) -> Result<String> {
+        let op = index_am::strategy_operator(env, self.opclass, strategy)
+            .and_then(|oid| env.operator_info(oid))
+            .ok_or_else(|| PgError::internal(format!("missing operator {strategy} in partition operator class {}", self.opclass)))?;
+        let visible = env
+            .operator_candidates(None, &op.name)
+            .and_then(|cands| pgarbor_types::ops::resolve_operator(env, &op.name, Some(self.operand_type), self.ty.oid, &cands))
+            .is_ok_and(|found| found.oid == op.oid);
+        if visible {
+            return Ok(op.name);
+        }
+        let schema = env
+            .snapshot()
+            .namespace(op.namespace)
+            .map(|n| n.name.clone())
+            .or_else(|| crate::builtin::builtin_namespace(op.namespace).map(|n| n.name.to_string()))
+            .ok_or_else(|| crate::errors::cache_lookup_failed("schema", op.namespace))?;
+        Ok(format!("OPERATOR({}.{})", quote_identifier(&schema).unwrap_or(schema), op.name))
+    }
+
+    /// A stored bound value of this key as a deparsed constant.
+    fn constant(&self, env: &CatalogEnv, v: &str) -> Result<String> {
+        let mut out = const_sql(env, self.ty, v)?;
+        if self.collation != 0 && Some(self.collation) != env.type_info(self.ty.oid).map(|t| t.collation) {
+            out.push_str(" COLLATE ");
+            out.push_str(&crate::deparse::collation_name(env, self.collation)?);
+        }
+        Ok(out)
+    }
 }
 
 /// A stored bound value as a deparsed constant (PG `get_const_expr`).
@@ -523,10 +644,11 @@ fn const_sql(env: &CatalogEnv, ty: TypeId, v: &str) -> Result<String> {
 
 /// The test that key item `k` equals one of the non-null list values.
 fn list_match(env: &CatalogEnv, k: &KeyText, values: &[&str]) -> Result<String> {
-    let consts = values.iter().map(|v| const_sql(env, k.ty, v)).collect::<Result<Vec<_>>>()?;
+    let consts = values.iter().map(|v| k.constant(env, v)).collect::<Result<Vec<_>>>()?;
+    let eq = k.operator(env, 3)?;
     Ok(match consts.as_slice() {
-        [one] => format!("({} = {one})", k.operand),
-        _ => format!("({} = ANY (ARRAY[{}]))", k.operand, consts.join(", ")),
+        [one] => format!("({} {eq} {one})", k.operand),
+        _ => format!("({} {eq} ANY (ARRAY[{}]))", k.operand, consts.join(", ")),
     })
 }
 
@@ -541,9 +663,9 @@ fn list_terms(env: &CatalogEnv, k: &KeyText, values: &[&str], has_null: bool) ->
 
 /// The comparisons of one range partition (PG `get_qual_for_range`, without the null tests).
 fn range_terms(env: &CatalogEnv, keys: &[KeyText], lower: &[RangeValue], upper: &[RangeValue]) -> Result<Vec<String>> {
-    let cmp = |i: usize, op: &str, v: &str| -> Result<String> {
+    let cmp = |i: usize, strategy: i16, v: &str| -> Result<String> {
         let k = keys.get(i).ok_or_else(|| PgError::internal("range bound longer than partition key"))?;
-        Ok(format!("({} {op} {})", k.operand, const_sql(env, k.ty, v)?))
+        Ok(format!("({} {} {})", k.operand, k.operator(env, strategy)?, k.constant(env, v)?))
     };
     let mut terms = Vec::new();
     // Leading columns with equal bounds are plain equalities.
@@ -552,7 +674,7 @@ fn range_terms(env: &CatalogEnv, keys: &[KeyText], lower: &[RangeValue], upper: 
         if l != u || first + 1 >= keys.len() {
             break;
         }
-        terms.push(cmp(first, "=", l)?);
+        terms.push(cmp(first, 3, l)?);
         first += 1;
     }
     for (bound, is_lower) in [(lower, true), (upper, false)] {
@@ -567,15 +689,15 @@ fn range_terms(env: &CatalogEnv, keys: &[KeyText], lower: &[RangeValue], upper: 
                 matches!(next, Some(RangeValue::MaxValue))
             };
             let op = match (is_lower, inclusive) {
-                (true, true) => ">=",
-                (true, false) => ">",
-                (false, true) => "<=",
-                (false, false) => "<",
+                (true, true) => 4,
+                (true, false) => 5,
+                (false, true) => 2,
+                (false, false) => 1,
             };
             let mut arm = Vec::new();
             for (i, prefix) in bound.iter().enumerate().take(last).skip(first) {
                 if let RangeValue::Value(p) = prefix {
-                    arm.push(cmp(i, "=", p)?);
+                    arm.push(cmp(i, 3, p)?);
                 }
             }
             arm.push(cmp(last, op, v)?);
@@ -602,7 +724,7 @@ fn partition_terms(env: &CatalogEnv, parent: Oid, child: Oid, out: &mut Vec<Stri
     let bound = PartitionBound::parse(text)?;
     let mut exprs = key.exprs.iter();
     let mut keys = Vec::new();
-    for (attnum, ty) in key.columns.iter().zip(key_types(prel)) {
+    for (attnum, item) in key.columns.iter().zip(key_items(env, prel)) {
         let name = match prel.column(*attnum) {
             Some(column) => quote_identifier(&column.name)?,
             None => {
@@ -614,12 +736,7 @@ fn partition_terms(env: &CatalogEnv, parent: Oid, child: Oid, out: &mut Vec<Stri
                 }
             }
         };
-        let operand = match ty.oid {
-            1043 => format!("({name})::text"),
-            650 => format!("({name})::inet"),
-            _ => name.clone(),
-        };
-        keys.push(KeyText { ty, name, operand });
+        keys.push(KeyText::new(env, item, name)?);
     }
     let not_null: Vec<String> = keys.iter().map(|k| format!("({} IS NOT NULL)", k.name)).collect();
     match bound {
@@ -1064,7 +1181,7 @@ mod tests {
     #[test]
     fn range_constraint_terms_match_oracle() {
         let (_kv, env) = crate::testing::bootstrapped().expect("env");
-        let key = |name: &str| KeyText { ty: TypeId::INT4, name: name.into(), operand: name.into() };
+        let key = |name: &str| KeyText { ty: TypeId::INT4, collation: 0, opclass: 1978, name: name.into(), operand_type: 23, operand: name.into() };
         let v = |s: &str| RangeValue::Value(s.into());
         let terms = range_terms(&env, &[key("a"), key("b")], &[v("1"), v("2")], &[v("1"), v("5")]).expect("terms");
         assert_eq!(terms, ["(a = 1)", "(b >= 2)", "(b < 5)"]);

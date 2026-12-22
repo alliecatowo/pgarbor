@@ -302,6 +302,8 @@ pub enum LargeObjectAction {
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExtraStatement {
+    /// `DROP DATABASE [IF EXISTS] name [[WITH] (FORCE, ...)]`.
+    DropDatabase { name: Ident, if_exists: bool, force: bool },
     /// `COPY`.
     Copy(Box<CopyStmt>),
     /// Extensibility statements (operators, aggregates, operator classes/families, casts,
@@ -359,6 +361,8 @@ pub enum ExtraStatement {
     AlterSequence { if_exists: bool, name: ObjectName, action: AlterSequenceAction },
     /// `ALTER DOMAIN name action`.
     AlterDomain { name: ObjectName, action: AlterDomainAction },
+    /// `CREATE DATABASE name [WITH] option ...`; `None` values are `DEFAULT`.
+    CreateDatabase { name: Ident, options: Vec<(String, Option<String>)> },
     /// `ALTER DATABASE name action`.
     AlterDatabase { name: Ident, action: AlterDatabaseAction },
     /// `DROP OWNED BY role, ... [CASCADE|RESTRICT]`.

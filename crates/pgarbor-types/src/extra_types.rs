@@ -19,9 +19,10 @@
 //! - `bit` and `varbit` share packed bit strings and PostgreSQL text and binary I/O.
 //! - `txid_snapshot` text I/O and the `xmin`/`xmax`/`xip`/visibility accessors live in
 //!   `crate::txid_snapshot` (values held as canonical `Datum::Text`).
+//! - `tid` I/O, comparison and hashing live in `crate::tid`.
 //!
 //! Everything else is 0A000 via `PgError::unimplemented("TYP-42", ...)` naming the type or function
-//! (e.g. `type tid is not supported by PGArbor yet`). Most of these need new `Datum` variants: see
+//! (e.g. `type gtsvector is not supported by PGArbor yet`). Most of these need new `Datum` variants: see
 //! amendment request `contracts/amendments/pgarbor-types-03-datum-variants.md`.
 use crate::array;
 use crate::catalog_data::{BuiltinAggregate, BuiltinProc};
@@ -125,7 +126,8 @@ pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
         "aclitemin" => aclitem_in(ctx, s),
         "tsvectorin" => Ok(Datum::TsVector(Box::new(TsVector::parse(s)?))),
         "tsqueryin" => Ok(Datum::TsQuery(Box::new(TsQuery::parse(s)?))),
-        "txid_snapshot_in" => crate::txid_snapshot::input(s),
+        "tidin" => crate::tid::input(s),
+        "txid_snapshot_in" | "pg_snapshot_in" => crate::txid_snapshot::input(s),
         // PG `mcv.c`: a multivariate MCV list exists only in `pg_statistic_ext_data`.
         "pg_mcv_list_in" => Err(pseudo_error(&type_name(ctx, ty), "accept")),
         _ if info.typtype == PSEUDO_TYPTYPE => Err(pseudo_error(&type_name(ctx, ty), "accept")),
@@ -143,7 +145,8 @@ pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
         },
         "bit_out" | "varbit_out" => bit_output(d),
         "cash_out" => money_out(d),
-        "txid_snapshot_out" => crate::txid_snapshot::output(d),
+        "tidout" => crate::tid::output(d),
+        "txid_snapshot_out" | "pg_snapshot_out" => crate::txid_snapshot::output(d),
         "point_out" | "line_out" | "lseg_out" | "box_out" | "path_out" | "poly_out" | "circle_out" => {
             geometry::output(ctx, d)
         }
@@ -184,6 +187,7 @@ pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
     match info.receive {
         "jsonpath_recv" => crate::jsonpath::funcs::recv(buf),
         "bit_recv" | "varbit_recv" => bit_recv(ty, buf),
+        "tidrecv" => crate::tid::recv(buf),
         "cash_recv" => money_recv(buf),
         "tsvectorrecv" => {
             let vector = TsVector::recv(buf).ok_or_else(|| pg_io::invalid_binary(""))?;
@@ -221,6 +225,7 @@ pub fn send(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
     match info.send {
         "jsonpath_send" => crate::jsonpath::funcs::send(d),
         "bit_send" | "varbit_send" => bit_send(d),
+        "tidsend" => crate::tid::send(d),
         "cash_send" => money_send(d),
         "tsvectorsend" => match d {
             Datum::TsVector(v) => Ok(v.send()),
@@ -310,6 +315,7 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
             .or_else(|| crate::money::lookup(proc))
             .or_else(|| crate::pg_lsn::lookup(proc))
             .or_else(|| network::lookup(proc))
+            .or_else(|| crate::tid::lookup(proc))
             .or_else(|| crate::txid_snapshot::lookup(proc))
             .or_else(|| crate::range::funcs::lookup(proc)),
     };
@@ -1006,7 +1012,7 @@ mod tests {
 
     const MONEY: TypeId = TypeId::of(790);
     const ACLITEM: TypeId = TypeId::of(1033);
-    const TID: TypeId = TypeId::of(27);
+    const GTSVECTOR: TypeId = TypeId::of(3642);
     const ANYELEMENT: TypeId = TypeId::of(2283);
     const ANYARRAY: TypeId = TypeId::of(2277);
 
@@ -1251,9 +1257,9 @@ mod tests {
     #[test]
     fn unsupported_types_keep_the_lease_error() {
         with_ctx(|ctx| {
-            let e = err_of(pg_io::input(ctx, TID, "(1,2)"));
+            let e = err_of(pg_io::input(ctx, GTSVECTOR, "x"));
             assert!(e.sqlstate == SqlState::FEATURE_NOT_SUPPORTED);
-            assert_eq!(e.message, "type tid is not supported by PGArbor yet");
+            assert_eq!(e.message, "type gtsvector is not supported by PGArbor yet");
             assert_eq!(e.detail.as_deref(), Some("pgarbor-unimplemented: TYP-42"));
         });
     }

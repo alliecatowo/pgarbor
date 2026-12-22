@@ -532,6 +532,7 @@ impl<'a> CatalogTxn<'a> {
     /// ALTER TABLE/VIEW/TYPE RENAME COLUMN (module docs).
     // CONTRACT
     pub fn rename_column(&mut self, rel: Oid, old: &str, new: &str, rewriter: &dyn ExprRewriter) -> Result<()> {
+        let before = self.env()?;
         let snap = self.snapshot()?;
         let class = snap.class(rel).ok_or_else(|| errors::cache_lookup_failed("relation", rel))?;
         if matches!(class, ClassRef::Index(_)) {
@@ -579,7 +580,6 @@ impl<'a> CatalogTxn<'a> {
             return Err(errors::column_conflicts_with_system_column(new));
         }
 
-        self.require_no_rule_names(super::rule::Renamed::Column { table: rel, attnum })?;
 
         let before = self.env()?;
         let idx = (attnum - 1) as usize;
@@ -684,22 +684,12 @@ impl<'a> CatalogTxn<'a> {
             }
         }
 
-        for f in self.data.functions.values() {
-            if let Some(b) = &f.sql_body {
-                if let Some(n) = rewrite_if(b, false, &addr, &change, rewriter, &env)? {
-                    let mut nf = f.clone();
-                    nf.sql_body = Some(n);
-                    puts.push(CatalogObject::Function(nf));
-                }
-            }
-        }
-
         for o in puts {
             self.put(o)?;
         }
         // A query over a view depends on the view as a whole.
-        let depends = |owner, e: &StoredExpr| {
-            owner == rel || e.depends_on.contains(&addr) || e.depends_on.contains(&ObjectAddress::relation(rel))
+        let depends = |owner, on: &[ObjectAddress]| {
+            owner == rel || on.contains(&addr) || on.contains(&ObjectAddress::relation(rel))
         };
         self.rewrite_dependent_queries(&before, &depends, rewriter)?;
         self.rewrite_trigger_conditions(&|e| e.depends_on.contains(&addr), &change, rewriter, &env)

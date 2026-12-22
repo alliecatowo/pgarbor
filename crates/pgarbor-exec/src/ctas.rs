@@ -11,7 +11,8 @@
 //!    NOT NULL implied by nothing), counting rows. Plan output columns map 1:1 to the table's columns
 //!    (attnum order).
 //! 3. Tag `SELECT n` when the query ran (PG tags CTAS as `SELECT n`); `WITH NO DATA` keeps the
-//!    `CREATE TABLE AS` tag because the query never runs.
+//!    `CREATE TABLE AS` tag because the query never starts. `AS EXECUTE ... WITH NO DATA` does start
+//!    the prepared query (privileges are checked) and fetches nothing from it: tag `SELECT 0`.
 //! `SELECT ... INTO t` arrives as the same node.
 //!
 //! ## `populate_matview(cx, relation)` / `exec_refresh_matview_data`
@@ -26,6 +27,7 @@
 //! `refresh_matview`. Unique index violations surface as 23505.
 use pgarbor_catalog::model::IndexMethod;
 use std::collections::{HashMap, HashSet};
+use std::io::{BufReader, Read, Seek, Write};
 
 use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_catalog::search_path::SearchPath;
@@ -37,9 +39,11 @@ use pgarbor_plan::explain_fmt::NodeActual;
 use pgarbor_plan::plan::Plan;
 use pgarbor_sql::ir::BoundCreateTableAs;
 use pgarbor_sql::{BindContext, BindSession};
-use pgarbor_types::{Datum, TypeId};
+use pgarbor_types::{tuple, Datum, TypeId};
+use tempfile::SpooledTempFile;
 
 use crate::build::open_plan;
+use crate::analyze::sizes::BuiltIndex;
 use crate::context::ExecContext;
 use crate::ddl_table;
 use crate::dml_insert;
@@ -51,12 +55,21 @@ use crate::tabledesc::{self, TableDesc};
 /// Rows fetched from the query per batch (module docs).
 const FETCH_BATCH: usize = 1000;
 
+/// Encoded bytes a [`RowSpool`] keeps in memory (PG's default `work_mem`).
+const SPOOL_MEMORY: usize =
+    spool_memory(!cfg!(all(target_family = "wasm", target_os = "unknown")));
+
+/// A target with no filesystem has nowhere to spill to, so there the rows all stay in memory.
+const fn spool_memory(has_filesystem: bool) -> usize {
+    if has_filesystem { 4 * 1024 * 1024 } else { usize::MAX }
+}
+
 /// Interrupt poll interval in inserted rows (`ExecTxn::check_interrupts` contract: at least once per
 /// 1024 rows in every long loop).
 const INTERRUPT_EVERY: u64 = 1024;
 
 /// `CREATE TABLE AS` / `SELECT INTO` (module docs). Tag `SELECT n` when the query ran, or
-/// `CREATE TABLE AS` for `WITH NO DATA` (the query never runs; oracle-verified). The `IF NOT EXISTS` skip returns tag `CREATE TABLE AS` and never runs the query
+/// `CREATE TABLE AS` for a plain query `WITH NO DATA` (it never starts; oracle-verified). The `IF NOT EXISTS` skip returns tag `CREATE TABLE AS` and never runs the query
 /// (module docs; `BoundCreateTableAs` does not say whether the statement was `SELECT INTO`, so the
 /// skip tag is always the CTAS one).
 pub fn exec_create_table_as(cx: &mut ExecContext, bound: &BoundCreateTableAs, plan: Option<&Plan>) -> Result<ExecResult> {
@@ -67,7 +80,7 @@ pub fn exec_create_table_as(cx: &mut ExecContext, bound: &BoundCreateTableAs, pl
     }
     crate::temp::check_temp_creation(cx, bound.table.persistence)?;
     let spec = &bound.table;
-    if bound.with_data && plan.is_none() {
+    if (bound.with_data || bound.from_execute) && plan.is_none() {
         return Err(PgError::internal("CREATE TABLE AS requires a plan"));
     }
     let existed = cx.se.env.snapshot().class_in_namespace(spec.namespace, &spec.name).is_some();
@@ -77,9 +90,13 @@ pub fn exec_create_table_as(cx: &mut ExecContext, bound: &BoundCreateTableAs, pl
     if existed {
         return Ok(ExecResult::command("CREATE TABLE AS"));
     }
-    // PG 18 tags `WITH NO DATA` as the utility itself (no rows are produced), `SELECT n` otherwise.
+    // PG 18 tags `WITH NO DATA` as the utility itself, unless the query is a prepared statement's.
     let plan = match plan {
         Some(p) if bound.with_data => p,
+        Some(p) if bound.from_execute => {
+            open_plan(p, cx)?;
+            return Ok(ExecResult::command("SELECT 0"));
+        }
         _ => return Ok(ExecResult::command("CREATE TABLE AS")),
     };
     let oid = match cx.se.env.snapshot().class_in_namespace(spec.namespace, &spec.name) {
@@ -91,8 +108,9 @@ pub fn exec_create_table_as(cx: &mut ExecContext, bound: &BoundCreateTableAs, pl
     Ok(ExecResult::command(format!("SELECT {n}")))
 }
 
-/// `EXPLAIN ANALYZE` of `CREATE TABLE AS ... WITH DATA` (PG: `ExplainOneUtility` hands the query to
-/// `ExplainOnePlan` with the INTO clause, so the table is created and filled while the plan runs). The
+/// `EXPLAIN ANALYZE` of `CREATE TABLE AS` (PG: `ExplainOneUtility` hands the query to `ExplainOnePlan`
+/// with the INTO clause, so the table is created and filled while the plan runs; `WITH NO DATA` creates
+/// it and starts the plan without fetching, so every node reads `(never executed)`). The
 /// caller has set `collect_stats`. Returns `None` when `IF NOT EXISTS` skipped the table (PG prints no
 /// plan for it), else the actuals of the query plan.
 pub fn analyze_create_table_as(
@@ -113,26 +131,35 @@ pub fn analyze_create_table_as(
         Some(ClassRef::Relation(oid)) => oid,
         _ => return Err(PgError::internal(format!("table \"{}\" was not created", spec.name))),
     };
-    let td = tabledesc::table_desc(&*cx, oid)?;
-    match insert_query_rows(&mut *cx, plan, &td, None)? {
-        (_, Some(actuals)) => Ok(Some(actuals)),
-        (_, None) => Err(PgError::internal("EXPLAIN ANALYZE: operator statistics were not collected for the plan")),
-    }
+    let actuals = if bound.with_data {
+        let td = tabledesc::table_desc(&*cx, oid)?;
+        insert_query_rows(&mut *cx, plan, &td, None)?.1
+    } else {
+        open_plan(plan, cx)?.actuals()
+    };
+    actuals
+        .map(Some)
+        .ok_or_else(|| PgError::internal("EXPLAIN ANALYZE: operator statistics were not collected for the plan"))
 }
 
 /// `REFRESH MATERIALIZED VIEW` data step and the population after `CREATE MATERIALIZED VIEW ... WITH
 /// DATA` (module docs). Returns the number of rows stored.
 pub fn populate_matview(cx: &mut ExecContext, relation: Oid) -> Result<u64> {
-    populate(cx, relation, false)
+    populate(cx, relation, false).map(|(n, _)| n)
+}
+
+/// [`populate_matview`] for a plain `REFRESH`, which also returns what the index builds counted.
+pub(crate) fn refresh_matview_data(cx: &mut ExecContext, relation: Oid) -> Result<Vec<BuiltIndex>> {
+    populate(cx, relation, false).map(|(_, built)| built)
 }
 
 /// [`populate_matview`] for `REFRESH ... CONCURRENTLY`, which also refuses new data holding two equal
 /// rows without null columns (PG `refresh_by_match_merge`).
 pub(crate) fn populate_matview_concurrently(cx: &mut ExecContext, relation: Oid) -> Result<u64> {
-    populate(cx, relation, true)
+    populate(cx, relation, true).map(|(n, _)| n)
 }
 
-fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<u64> {
+fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<(u64, Vec<BuiltIndex>)> {
     let query = {
         let snap = cx.se.env.snapshot();
         let rel = match snap.relation(relation) {
@@ -196,6 +223,17 @@ fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<u
             plan
         };
 
+        // The query reads the pinned snapshot (see `exec_refresh_matview`); the old contents are
+        // removed and the new rows written against the current one.
+        // They are spooled, to disk past `SPOOL_MEMORY`, so that the refresh runs in bounded memory.
+        let pinned_rows = if cx.txn.exchange_pinned_snapshot() {
+            let rows = spool_query_rows(cx, &plan);
+            cx.txn.exchange_pinned_snapshot();
+            Some(rows?)
+        } else {
+            None
+        };
+
         // Remove the old contents: heap rows, then the entries of every index of the matview.
         {
             let mut rt = Runtime::default();
@@ -206,22 +244,31 @@ fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<u
             }
         }
 
+        // Btree indexes are filled row by row. The other methods are built from the finished rows, as
+        // PG's rebuild does, so that predicates and expressions run once and the build counts the
+        // entries. CONCURRENTLY changes rows in place instead and keeps those indexes up to date,
+        // except that BRIN summarizes ranges of finished rows.
+        let mut load = (*td).clone();
+        load.indexes.retain(|i| concurrently || i.method == IndexMethod::Btree);
         let distinct = concurrently.then(HashSet::new);
-        let (n, _) = insert_query_rows(cx, &plan, &td, distinct)?;
-        // The other methods were filled row by row; BRIN summarizes ranges of finished rows.
-        for idx in td.indexes.iter().filter(|i| i.method == IndexMethod::Brin) {
+        let (n, _) = match pinned_rows {
+            Some(mut rows) => insert_batches(cx, &load, distinct, |_| rows.next_batch(FETCH_BATCH)).map(|n| (n, None))?,
+            None => insert_query_rows(cx, &plan, &load, distinct)?,
+        };
+        let mut built = Vec::new();
+        let finished = |m| m == IndexMethod::Brin || (!concurrently && m != IndexMethod::Btree);
+        for idx in td.indexes.iter().filter(|i| finished(i.method)) {
             let mut rt = Runtime::default();
-            crate::index_maint::build_index(&mut Executor::new(&mut rt, &mut *cx), &td, idx)?;
+            built.push(crate::index_maint::build_index(&mut Executor::new(&mut rt, &mut *cx), &td, idx)?);
         }
-        Ok(n)
+        Ok((n, built))
     })
 }
 
 /// Run `f` with search_path `pg_catalog, pg_temp` (PG `RestrictSearchPath`), as PG does for
 /// maintenance operations and index builds. `security_restricted` also marks the statement as a
-/// security-restricted operation (PG `SECURITY_RESTRICTED_OPERATION`, used by materialized view and
-/// table-population maintenance; index builds only restrict the path). Stored expression text keeps
-/// binding with the caller's env (`SessionEnv::stored_env`).
+/// security-restricted operation (PG `SECURITY_RESTRICTED_OPERATION`, used by materialized view
+/// maintenance, index builds, VACUUM and ANALYZE). Stored expression text keeps binding with the caller's env (`SessionEnv::stored_env`).
 pub(crate) fn with_restricted_search_path<T>(
     cx: &mut ExecContext,
     owner: Oid,
@@ -285,16 +332,90 @@ fn insert_query_rows(
     cx: &mut ExecContext,
     plan: &Plan,
     td: &TableDesc,
-    mut distinct: Option<HashSet<Vec<u8>>>,
+    distinct: Option<HashSet<Vec<u8>>>,
 ) -> Result<(u64, Option<Vec<NodeActual>>)> {
     let mut stream = open_plan(plan, &mut *cx)?;
+    let inserted = insert_batches(cx, td, distinct, |cx| stream.fetch(cx, Some(FETCH_BATCH)))?;
+    Ok((inserted, stream.actuals()))
+}
+
+/// Every output row of `plan`, spooled.
+fn spool_query_rows(cx: &mut ExecContext, plan: &Plan) -> Result<RowSpool> {
+    let mut stream = open_plan(plan, &mut *cx)?;
+    let mut spool = RowSpool::new(SPOOL_MEMORY);
+    loop {
+        let batch = stream.fetch(&mut *cx, Some(FETCH_BATCH))?;
+        if batch.is_empty() {
+            spool.rewind()?;
+            return Ok(spool);
+        }
+        cx.check_interrupts()?;
+        for row in &batch {
+            spool.push(row)?;
+        }
+    }
+}
+
+/// Rows written once and then read back in order, in memory up to a limit and in an unnamed temporary
+/// file past it. A record is a `u32` length and the row's storage encoding.
+struct RowSpool {
+    file: BufReader<SpooledTempFile>,
+    unread: u64,
+}
+
+impl RowSpool {
+    fn new(memory: usize) -> Self {
+        RowSpool { file: BufReader::new(SpooledTempFile::new(memory)), unread: 0 }
+    }
+
+    fn push(&mut self, row: &[Datum]) -> Result<()> {
+        let bytes = tuple::encode_row(row)?;
+        let len = u32::try_from(bytes.len()).map_err(|_| PgError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, "row is too big"))?;
+        let file = self.file.get_mut();
+        file.write_all(&len.to_le_bytes()).and_then(|()| file.write_all(&bytes)).map_err(spool_error)?;
+        self.unread += 1;
+        Ok(())
+    }
+
+    /// End writing: reading starts at the first row.
+    fn rewind(&mut self) -> Result<()> {
+        self.file.rewind().map_err(spool_error)
+    }
+
+    /// The next `max` rows at most; empty after the last one.
+    fn next_batch(&mut self, max: usize) -> Result<Vec<Vec<Datum>>> {
+        let mut rows = Vec::new();
+        let mut bytes = Vec::new();
+        while self.unread > 0 && rows.len() < max {
+            let mut len = [0; 4];
+            self.file.read_exact(&mut len).map_err(spool_error)?;
+            bytes.resize(u32::from_le_bytes(len) as usize, 0);
+            self.file.read_exact(&mut bytes).map_err(spool_error)?;
+            rows.push(tuple::decode_row(&bytes)?);
+            self.unread -= 1;
+        }
+        Ok(rows)
+    }
+}
+
+fn spool_error(e: std::io::Error) -> PgError {
+    PgError::io("could not use temporary file", &e)
+}
+
+/// Insert the rows `fetch` returns, batch by batch, until it returns an empty one.
+fn insert_batches(
+    cx: &mut ExecContext,
+    td: &TableDesc,
+    mut distinct: Option<HashSet<Vec<u8>>>,
+    mut fetch: impl FnMut(&mut ExecContext) -> Result<Vec<Vec<Datum>>>,
+) -> Result<u64> {
     let dropped = live_mask(td);
     let mut rt = Runtime::default();
     let mut inserted: u64 = 0;
     // With a duplicate check, every row is checked before any reaches an index, as PG does.
     let mut staged = Vec::new();
     loop {
-        let batch = stream.fetch(&mut *cx, Some(FETCH_BATCH))?;
+        let batch = fetch(&mut *cx)?;
         if batch.is_empty() {
             break;
         }
@@ -324,7 +445,7 @@ fn insert_query_rows(
         insert_output_row(cx, &mut rt, td, &dropped, inserted, row)?;
         inserted += 1;
     }
-    Ok((inserted, stream.actuals()))
+    Ok(inserted)
 }
 
 fn insert_output_row(
@@ -380,6 +501,35 @@ mod tests {
 
     fn int(v: i32) -> Datum {
         Datum::Int4(v)
+    }
+
+    #[test]
+    fn row_spool_returns_rows_in_order_from_memory_and_from_disk() {
+        for memory in [1 << 20, 16] {
+            let mut spool = RowSpool::new(memory);
+            let rows: Vec<Vec<Datum>> = (0..5).map(|i| vec![int(i), Datum::Null]).collect();
+            for row in &rows {
+                spool.push(row).unwrap();
+            }
+            assert_eq!(spool.file.get_ref().is_rolled(), memory == 16);
+            spool.rewind().unwrap();
+            assert_eq!(spool.next_batch(3).unwrap(), rows[..3]);
+            assert_eq!(spool.next_batch(3).unwrap(), rows[3..]);
+            assert!(spool.next_batch(3).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn row_spool_stays_in_memory_without_a_filesystem() {
+        let mut spool = RowSpool::new(spool_memory(false));
+        let row = vec![Datum::Text("x".repeat(1 << 20).into())];
+        let count = spool_memory(true) / (1 << 20) + 1;
+        for _ in 0..count {
+            spool.push(&row).unwrap();
+        }
+        assert!(!spool.file.get_ref().is_rolled());
+        spool.rewind().unwrap();
+        assert_eq!(spool.next_batch(count + 1).unwrap().len(), count);
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! record the statistics in the catalog.
 mod column;
 mod extended;
+pub(crate) mod sizes;
 
 use std::collections::HashSet;
 use rand::rngs::StdRng;
@@ -14,7 +15,7 @@ use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use pgarbor_sql::ir::{BoundExpr, BoundVacuum, VacuumTarget};
-use pgarbor_types::physical::{btree_pages, tuple_size, value_size, HeapLayout};
+use pgarbor_types::physical::{tuple_size, value_size, HeapLayout};
 use pgarbor_types::{Datum, TypeEnv, TypeId};
 
 use self::column::{column_stats, ColumnSpec};
@@ -379,6 +380,23 @@ fn evaluate(cx: &mut ExecContext, e: &BoundExpr, rows: &[Vec<Datum>]) -> Result<
         .collect()
 }
 
+/// A sample of the rows of `td` that satisfy `predicate`, and how many do. The rows are read one at
+/// a time: a rebuild must not need memory in proportion to the table.
+fn matching_rows(cx: &mut ExecContext, td: &TableDesc, predicate: &BoundExpr) -> Result<(Vec<Vec<Datum>>, usize)> {
+    let mut rt = Runtime::default();
+    let mut ex = Executor::new(&mut rt, cx);
+    let mut sampler = Sampler::new(SAMPLE_ROWS, u64::from(td.oid));
+    let mut cursor = HeapCursor::new(td.oid);
+    let mut ticks = 0u32;
+    while let Some((_, row)) = cursor.next(&mut ex, td, None)? {
+        ex.tick(&mut ticks)?;
+        if eval::eval(&mut ex, predicate, &row)? == Datum::Bool(true) {
+            sampler.push(row, None);
+        }
+    }
+    Ok(sampler.finish())
+}
+
 /// Rows sampled where no statistics target asks for more (PG `default_statistics_target` 100).
 const SAMPLE_ROWS: usize = 30_000;
 
@@ -390,12 +408,15 @@ enum Scope {
     /// VACUUM: the sampled rows for an index with an entry for every row, else what is stored of the
     /// index. Expressions and predicates are not evaluated again.
     Entries,
+    /// The index was just rebuilt: as [`Scope::Entries`], but the methods without one B-tree entry
+    /// for each row are measured by evaluating them.
+    Rebuilt,
 }
 
 impl Scope {
     /// Whether an index is measured by the rows of its table, outside of ANALYZE.
     fn reads_rows(self, idx: &IndexDesc) -> bool {
-        is_plain(idx)
+        is_plain(idx) || (self == Scope::Rebuilt && idx.method != IndexMethod::Btree)
     }
 
     /// How many rows [`own_rows`] must keep for this scope, outside of ANALYZE.
@@ -425,21 +446,27 @@ fn index_stats(
         // statistics (PG `compute_index_stats`); without one it has nothing to count.
         let from_rows = match scope {
             Scope::Sample => idx.predicate.is_some() || !(rows.is_empty() || (target.is_none() && has_expr)),
-            Scope::Entries => scope.reads_rows(idx) && (own.total == 0 || !rows.is_empty()),
+            Scope::Entries | Scope::Rebuilt => scope.reads_rows(idx) && (own.total == 0 || !rows.is_empty()),
         };
         if !from_rows {
             out.push(stored_index_stats(cx, td.oid, own, idx)?);
             continue;
         }
-        let mut kept = Vec::new();
-        match &idx.predicate {
+        // A rebuilt partial index holds an exact number of entries, which no sample tells.
+        let (kept, matching) = match &idx.predicate {
+            Some(p) if scope == Scope::Rebuilt => {
+                let (kept, matching) = matching_rows(cx, td, p)?;
+                (kept, Some(matching))
+            }
             Some(p) => {
                 let verdicts = evaluate(cx, p, rows)?;
-                kept.extend(rows.iter().zip(verdicts).filter(|(_, v)| *v == Datum::Bool(true)).map(|(r, _)| r.clone()));
+                let kept = rows.iter().zip(verdicts).filter(|(_, v)| *v == Datum::Bool(true)).map(|(r, _)| r.clone());
+                (kept.collect(), None)
             }
-            None => kept.extend_from_slice(rows),
-        }
-        let entries = (kept.len() as f64 * own.total as f64 / rows.len().max(1) as f64).ceil() as usize;
+            None => (rows.clone(), None),
+        };
+        let entries = matching
+            .unwrap_or_else(|| (kept.len() as f64 * own.total as f64 / rows.len().max(1) as f64).ceil() as usize);
         // No rows, or expression keys that are not to be evaluated: only the count is new.
         if scope == Scope::Sample && (rows.is_empty() || (target.is_none() && has_expr)) {
             let stats = stored_index_stats(cx, td.oid, own, idx)?;
@@ -465,15 +492,17 @@ fn index_stats(
                 columns.push(column_stats(&cx.se.env, &spec, &values, entries as f64)?);
             }
         }
-        // Methods without one B-tree entry for each row keep their known page count.
-        let pages = if idx.method == IndexMethod::Btree {
-            i32::try_from(btree_pages(entries as u64, key_size)).unwrap_or(i32::MAX)
-        } else {
-            cx.se.env.snapshot().relation_stats(td.oid).and_then(|s| s.index(idx.oid)).map_or(1, |s| s.pages)
-        };
+        for attnum in idx.include.iter().filter_map(|k| k.column) {
+            let mut widths = 0;
+            for v in kept.iter().map(|r| slot(r, attnum)).filter(|v| !v.is_null()) {
+                let ty = td.col(attnum).map_or(0, |c| c.ty.oid);
+                widths += value_size(&cx.se.env, ty, &v)?;
+            }
+            key_size += widths / kept.len().max(1);
+        }
         out.push(IndexStats {
             index: idx.oid,
-            pages,
+            pages: index_pages(idx.method, entries as u64, key_size),
             tuples: entries as f32,
             columns,
         });
@@ -487,7 +516,7 @@ fn stored_index_stats(cx: &ExecContext, table: Oid, own: &Rows, idx: &IndexDesc)
     let (pages, tuples) = if idx.method != IndexMethod::Btree {
         let snap = cx.se.env.snapshot();
         let old = snap.relation_stats(table).and_then(|s| s.index(idx.oid));
-        let pages = old.map_or(1, |s| s.pages);
+        let pages = old.map_or_else(|| index_pages(idx.method, 0, 0), |s| s.pages);
         let tuples = if idx.predicate.is_none() { own.total as f32 } else { old.map_or(0.0, |s| s.tuples) };
         (pages, tuples)
     } else {
@@ -498,8 +527,7 @@ fn stored_index_stats(cx: &ExecContext, table: Oid, own: &Rows, idx: &IndexDesc)
             bytes += key.len().saturating_sub(if idx.unique { 4 } else { 12 });
             entries += 1;
         }
-        let pages = btree_pages(entries as u64, bytes / entries.max(1));
-        (i32::try_from(pages).unwrap_or(i32::MAX), entries as f32)
+        (index_pages(idx.method, entries as u64, bytes / entries.max(1)), entries as f32)
     };
     Ok(IndexStats { index: idx.oid, pages, tuples, columns: Vec::new() })
 }
@@ -567,10 +595,14 @@ fn collect(
     // Partial index predicates need a sample even with no column to analyze: PG never samples
     // fewer than 100 rows.
     let predicate_want = if td.indexes.iter().any(|idx| idx.predicate.is_some()) { 100 } else { 0 };
-    let scope = if v.analyze { Scope::Sample } else { Scope::Entries };
+    let scope = match (v.analyze, v.vacuum && v.full) {
+        (true, _) => Scope::Sample,
+        (false, true) => Scope::Rebuilt,
+        (false, false) => Scope::Entries,
+    };
     let own_want = match scope {
         Scope::Sample => sample_size(cx, &td, &specs, expression_target).max(predicate_want),
-        Scope::Entries => scope.want(&td),
+        Scope::Entries | Scope::Rebuilt => scope.want(&td),
     };
     let tree_want = if v.analyze { sample_size(cx, &td, &inherited_specs, None) } else { 0 };
     let (own, tree) = {
@@ -590,6 +622,9 @@ fn collect(
             stats.all_visible = if v.full { 0 } else { stats.pages };
         }
         let mut indexes = index_stats(cx, &td, &own, expression_target, scope)?;
+        if scope == Scope::Rebuilt {
+            sizes::as_rebuilt(&td, own.pages, &mut indexes);
+        }
         for index in &mut indexes {
             if let Some(old) = stats.index(index.index) {
                 for column in &old.columns {

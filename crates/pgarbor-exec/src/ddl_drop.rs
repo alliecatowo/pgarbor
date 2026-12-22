@@ -21,8 +21,8 @@
 //!   Tag `TRUNCATE TABLE`.
 //! * [`exec_drop_owned`] / [`exec_reassign_owned`]: `drop_owned(roles, behavior)`, `reassign_owned(old,
 //!   new)` (tags `DROP OWNED`, `REASSIGN OWNED`) followed by follow-ups.
-//! * [`exec_drop_database`]: 0A000 `DROP DATABASE` (single database per branch) except for `IF EXISTS`
-//!   on a database that does not exist -> NOTICE `database "x" does not exist, skipping`.
+//! * [`exec_drop_database`]: removes the `pg_database` row and the database's tree at commit.
+use pgarbor_catalog::acl::RoleGraph;
 use pgarbor_catalog::model::IndexMethod;
 use pgarbor_catalog::ddl::drop_stmt::DropKind;
 use pgarbor_catalog::model::acl_mode;
@@ -201,6 +201,8 @@ pub fn exec_truncate(cx: &mut ExecContext, t: &BoundTruncate) -> Result<ExecResu
         check_fk_restrict(snap, &rels)?;
     }
 
+    // Before anything is written: this may take the catalog lock.
+    crate::analyze::sizes::before_truncate(cx, &rels)?;
     for &oid in &rels {
         crate::triggers::before_statement(cx, oid, TriggerEvent::Truncate, &[])?;
     }
@@ -243,31 +245,50 @@ pub fn exec_reassign_owned(cx: &mut ExecContext, old_roles: &[Oid], new_owner: O
 }
 
 pub fn exec_drop_database(cx: &mut ExecContext, name: &str, if_exists: bool, force: bool) -> Result<ExecResult> {
-    // FORCE only matters for terminating other sessions of a database that can be dropped; a branch
-    // hosts one database, which is either the current one (refused below) or does not exist.
-    let _ = force;
     cx.txn.check_writable("DROP DATABASE")?;
-    let env = cx.se.env.clone();
-    match env.snapshot().database_by_name(name) {
-        None => {
-            if if_exists {
-                cx.notice(notice(format!("database \"{name}\" does not exist, skipping")));
-                Ok(ExecResult::command("DROP DATABASE"))
-            } else {
-                Err(PgError::new(SqlState::INVALID_CATALOG_NAME, format!("database \"{name}\" does not exist")))
-            }
+    if cx.se.env.snapshot().database_by_name(name).is_none() {
+        if if_exists {
+            cx.notice(notice(format!("database \"{name}\" does not exist, skipping")));
+            return Ok(ExecResult::command("DROP DATABASE"));
         }
-        Some(db) => {
-            if db.oid == env.database() {
-                Err(PgError::new(SqlState::OBJECT_IN_USE, "cannot drop the currently open database"))
-            } else {
-                Err(PgError::new(
-                    SqlState::FEATURE_NOT_SUPPORTED,
-                    "DROP DATABASE is not supported: a PGArbor branch hosts a single database",
-                ))
+        return Err(PgError::new(SqlState::INVALID_CATALOG_NAME, format!("database \"{name}\" does not exist")));
+    }
+    let mut dropped = None;
+    let result = crate::ddl_objects::ddl_command(cx, "DROP DATABASE", |ddl| {
+        dropped = ddl.drop_database(name)?;
+        Ok(())
+    })?;
+    if let Some(oid) = dropped {
+        if force {
+            check_may_terminate(cx, &cx.txn.other_database_session_roles(oid))?;
+        }
+        cx.txn.drop_database(oid, name, force)?;
+    }
+    Ok(result)
+}
+
+/// PG `TerminateOtherDBBackends`: forcing a drop needs the right to signal every backend it ends.
+fn check_may_terminate(cx: &ExecContext, targets: &[Oid]) -> Result<()> {
+    const PG_SIGNAL_BACKEND: Oid = 4200;
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let graph = RoleGraph::build(cx.se.env.snapshot(), cx.se.env.database())?;
+    let me = cx.se.env.current_user();
+    let denied = |detail: &str| {
+        Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, "permission denied to terminate process").with_detail(detail))
+    };
+    if !graph.is_superuser(me) && targets.iter().any(|role| graph.is_superuser(*role)) {
+        return denied("Only roles with the SUPERUSER attribute may terminate processes of roles with the SUPERUSER attribute.");
+    }
+    if !graph.has_privs_of_role(me, PG_SIGNAL_BACKEND)? {
+        for role in targets {
+            if !graph.has_privs_of_role(me, *role)? {
+                return denied("Only roles with privileges of the role whose process is being terminated or with privileges of the \"pg_signal_backend\" role may terminate this process.");
             }
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]

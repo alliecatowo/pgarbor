@@ -338,6 +338,38 @@ fn deparse_qual(env: &CatalogEnv, rows: &[String], qual: &BoundExpr) -> Result<S
     nesting::readable(deparse_expr(&ctx, qual)?, parse_expr_text)
 }
 
+/// The stored texts of `rule` on relation `table` after a rename: bound against `old`, where the old
+/// names resolve, and printed against `new`.
+pub(crate) fn reprint_rule(old: &CatalogEnv, new: &CatalogEnv, table: Oid, rule: &Rule) -> Result<Rule> {
+    let missing = || PgError::internal(format!("relation {table} not found while rewriting a rule"));
+    let rel = old.snapshot().relation(table).ok_or_else(missing)?;
+    let row_names: Vec<String> =
+        new.snapshot().relation(table).ok_or_else(missing)?.columns.iter().map(|c| c.name.clone()).collect();
+    let qualified = new.with_current_user(new.current_user(), &SearchPath { items: Vec::new() })?;
+    let ctx = BindContext {
+        env: old,
+        session: crate::binder::context::BindSession { database: String::new() },
+        io_config: pgarbor_types::context::IoConfig::default(),
+        statement_timestamp: 0,
+        declared_params: Vec::new(),
+        transform_null_equals: false,
+    };
+    let mut out = rule.clone();
+    if let Some(text) = &rule.exec_qual {
+        let part = bind_qual(&ctx, rel, None, text)?;
+        out.qual = Some(deparse_qual(new, &row_names, &part.bound)?);
+        out.exec_qual = Some(deparse_qual(&qualified, &row_names, &part.bound)?);
+    }
+    out.actions.clear();
+    out.exec_actions.clear();
+    for text in &rule.exec_actions {
+        let part = bind_action(&ctx, rel, text, true)?;
+        out.actions.push(deparse_rule_action(new, &part.bound.stmt, &row_names)?);
+        out.exec_actions.push(deparse_rule_action(&qualified, &part.bound.stmt, &row_names)?);
+    }
+    Ok(out)
+}
+
 /// Bind one rule command.
 pub fn bind_rule(b: &mut Binder, rule: &RuleSyntax) -> Result<BoundStatement> {
     match rule {

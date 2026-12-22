@@ -166,9 +166,10 @@ impl<'e> Printer<'e> {
         if *only {
             self.buf.push_str("ONLY ");
         }
-        let rel = if self.opts.qualify_non_visible { self.env.qualified_class_name(*oid)? } else { quote_identifier(name)? };
+        let now = current_name(self.env, *oid, name).to_string();
+        let rel = if self.opts.qualify_non_visible { self.env.qualified_class_name(*oid)? } else { quote_identifier(&now)? };
         self.buf.push_str(&rel);
-        if refname != current_name(self.env, *oid, name) {
+        if *refname != now {
             if as_word {
                 self.buf.push_str(" AS");
             }

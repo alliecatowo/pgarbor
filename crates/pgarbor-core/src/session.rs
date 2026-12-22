@@ -15,7 +15,7 @@ use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 use pgarbor_common::time::{Instant, SystemTime, UNIX_EPOCH};
 
 // CONTRACT
@@ -168,6 +168,8 @@ pub struct SessionShared {
     pub database_oid: Oid,
     pub database_name: String,
     pub user: String,
+    /// `SessionRequest::authenticated_role`.
+    pub authenticated_role: Oid,
     /// `SessionRequest::internal`.
     pub internal: bool,
     pub application_name: Mutex<String>,
@@ -202,18 +204,29 @@ pub struct SessionRegistry {
     pub(crate) sessions: RwLock<HashMap<SessionId, Arc<SessionShared>>>,
     /// Next pid candidate.
     pub(crate) next_pid: Mutex<i32>,
+    /// Databases being dropped or copied from, which admit no session until that transaction ends
+    /// (PG's lock on the database object). Locked before `sessions`.
+    closed: Mutex<Vec<(TxnId, BranchId, Oid)>>,
+    reopened: Condvar,
 }
 
 impl SessionRegistry {
     pub fn new() -> SessionRegistry {
-        SessionRegistry { sessions: RwLock::new(HashMap::new()), next_pid: Mutex::new(FIRST_PID) }
+        SessionRegistry {
+            sessions: RwLock::new(HashMap::new()),
+            next_pid: Mutex::new(FIRST_PID),
+            closed: Mutex::new(Vec::new()),
+            reopened: Condvar::new(),
+        }
     }
 
     /// Register a session bound to `branch` (already resolved by the engine).
     /// - more than `max_sessions` live sessions → FATAL 53300 `sorry, too many clients already`;
     /// - pid: take `next_pid`, skip pids in use, wrap from `i32::MAX` back to `FIRST_PID`;
     /// - cancel key: `key_len` bytes (clamped to 4..=256) from `random_bytes`;
-    /// - activity: state Idle, empty query, `state_change_ms = backend_start_ms = now`.
+    /// - activity: state Idle, empty query, `state_change_ms = backend_start_ms = now`;
+    /// - waits while the database is closed by a drop or a copy. The caller then checks that it still
+    ///   exists.
     #[allow(clippy::too_many_arguments)]
     pub fn register(
         &self,
@@ -223,6 +236,11 @@ impl SessionRegistry {
         max_sessions: usize,
         now_ms: u64,
     ) -> Result<Arc<SessionShared>> {
+        let mut closed = self.closed.lock().unwrap_or_else(|e| e.into_inner());
+        while closed.iter().any(|(_, b, db)| *b == branch && *db == req.database_oid) {
+            closed = self.reopened.wait(closed).unwrap_or_else(|e| e.into_inner());
+        }
+        // `closed` stays locked until the session is listed, so a drop or copy either sees it or blocks it.
         let mut sessions = self.sessions.write().unwrap_or_else(|e| e.into_inner());
         if sessions.len() >= max_sessions {
             return Err(PgError::new(SqlState::TOO_MANY_CONNECTIONS, "sorry, too many clients already")
@@ -257,6 +275,7 @@ impl SessionRegistry {
             database_oid: req.database_oid,
             database_name: req.database_name.clone(),
             user: req.user.clone(),
+            authenticated_role: req.authenticated_role,
             internal: req.internal,
             application_name: Mutex::new(req.application_name.clone()),
             client_addr: req.client_addr.clone(),
@@ -282,6 +301,35 @@ impl SessionRegistry {
     }
 
     /// Remove a session; returns whether it was registered.
+    /// Admit no new session to `database` of `branch` until `reopen(owner)`, and return the
+    /// sessions connected to it other than `except`.
+    pub(crate) fn close_database(&self, owner: TxnId, branch: BranchId, database: Oid, except: SessionId) -> Vec<Arc<SessionShared>> {
+        let mut closed = self.closed.lock().unwrap_or_else(|e| e.into_inner());
+        closed.push((owner, branch, database));
+        let mut others = self.on_branch(&branch, Some(except));
+        others.retain(|s| s.database_oid == database);
+        others
+    }
+
+    /// Take back one `close_database` of `owner`. The database stays closed while another one holds.
+    pub(crate) fn reopen_one(&self, owner: TxnId, branch: BranchId, database: Oid) {
+        let mut closed = self.closed.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = closed.iter().rposition(|gate| *gate == (owner, branch, database)) {
+            closed.remove(at);
+            self.reopened.notify_all();
+        }
+    }
+
+    /// Admit sessions again to the databases `owner` closed.
+    pub(crate) fn reopen(&self, owner: TxnId) {
+        let mut closed = self.closed.lock().unwrap_or_else(|e| e.into_inner());
+        let before = closed.len();
+        closed.retain(|(txn, _, _)| *txn != owner);
+        if closed.len() != before {
+            self.reopened.notify_all();
+        }
+    }
+
     pub fn unregister(&self, id: SessionId) -> Result<bool> {
         let mut sessions = self.sessions.write().unwrap_or_else(|e| e.into_inner());
         Ok(sessions.remove(&id).is_some())

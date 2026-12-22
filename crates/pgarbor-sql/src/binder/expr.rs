@@ -384,7 +384,35 @@ pub fn bind_column_ref(b: &mut Binder, parts: &[Ident], pos: Option<u32>, ec: Ex
         }
         other => other,
     };
-    resolved.map_err(|e| clause_system_column_error(ec, names.last().map(String::as_str), e, pos))
+    resolved.and_then(|e| reject_stored_ctid(ec, e, pos)).map_err(|e| clause_system_column_error(ec, names.last().map(String::as_str), e, pos))
+}
+
+/// `ctid` is readable in queries. The clauses DDL stores or evaluates apart from a scan have no row
+/// identity, so there it stays the unread-system-column error their callers translate to PG's.
+/// A MERGE WHEN condition may only read it through a sub-select (`scanNSItemForColumn`).
+fn reject_stored_ctid(ec: ExprCtx, e: BoundExpr, pos: Option<u32>) -> Result<BoundExpr> {
+    let stored = matches!(
+        ec.clause,
+        ExprClause::CheckConstraint
+            | ExprClause::DomainCheck
+            | ExprClause::GeneratedColumn
+            | ExprClause::IndexExpression
+            | ExprClause::IndexPredicate
+            | ExprClause::StatisticsExpression
+            | ExprClause::PolicyExpression
+            | ExprClause::TriggerWhen
+            | ExprClause::CopyWhere
+            | ExprClause::ConflictTarget
+            | ExprClause::AlterColumnType
+            | ExprClause::Other(super::merge::WHEN_CONDITIONS)
+    );
+    if stored && matches!(&e.kind, ExprKind::Column(c) if c.attnum == super::scope::CTID_ATTNUM) {
+        return Err(diag::with_position(
+            PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "system column \"ctid\" is not supported by PGArbor yet"),
+            pos,
+        ));
+    }
+    Ok(e)
 }
 
 /// PG `ParseFuncOrColumn` on a missing column: `rel.f` is `f(rel.*)` when such a function exists
@@ -400,7 +428,7 @@ fn attribute_as_function(b: &mut Binder, names: &[String], ec: ExprCtx) -> Optio
 /// A system column reference in a CHECK constraint or a generation expression is rejected by PG
 /// (`transformColumnRef` / `checkExprClause`) with 42P10 before any value is needed. The scope lookup
 /// raises the generic 0A000 for system columns PGArbor does not read yet; this replaces that error
-/// only for those two clauses. Any other error, and `tableoid` (supported), pass through unchanged.
+/// only for those clauses and MERGE WHEN conditions. Any other error, and `tableoid` (supported), pass through unchanged.
 fn clause_system_column_error(ec: ExprCtx, name: Option<&str>, e: PgError, pos: Option<u32>) -> PgError {
     let Some(name) = name else { return e };
     if e.sqlstate != SqlState::FEATURE_NOT_SUPPORTED || e.message != format!("system column \"{name}\" is not supported by PGArbor yet") {
@@ -415,6 +443,10 @@ fn clause_system_column_error(ec: ExprCtx, name: Option<&str>, e: PgError, pos: 
         ),
         ExprClause::GeneratedColumn => diag::with_position(
             PgError::new(SqlState::INVALID_COLUMN_REFERENCE, format!("cannot use system column \"{name}\" in column generation expression")),
+            pos,
+        ),
+        ExprClause::Other(super::merge::WHEN_CONDITIONS) => diag::with_position(
+            PgError::new(SqlState::INVALID_COLUMN_REFERENCE, format!("cannot use system column \"{name}\" in MERGE WHEN condition")),
             pos,
         ),
         _ => e,

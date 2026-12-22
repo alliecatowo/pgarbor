@@ -265,8 +265,36 @@ pub(crate) fn require_function_privilege_as(
     if privilege_mask(&graph, user, f.owner, &acl, acl_mode::EXECUTE, false)? != 0 {
         return Ok(());
     }
-    let word = if f.kind == pgarbor_catalog::model::FuncKind::Procedure { "procedure" } else { "function" };
+    let word = match f.kind {
+        pgarbor_catalog::model::FuncKind::Procedure => "procedure",
+        pgarbor_catalog::model::FuncKind::Aggregate => "aggregate",
+        _ => "function",
+    };
     Err(permission_denied_for(word, &f.name))
+}
+
+/// Require `EXECUTE` on the built-in routine `oid` for the current user. Nearly every built-in routine has the
+/// default ACL, which lets everyone call it.
+pub(crate) fn require_builtin_privilege(se: &SessionEnv, oid: Oid) -> Result<()> {
+    require_builtin_privilege_as(se, oid, se.env.current_user())
+}
+
+pub(crate) fn require_builtin_privilege_as(se: &SessionEnv, oid: Oid, user: Oid) -> Result<()> {
+    let snap = se.env.snapshot();
+    let Some(acl) = snap.builtin_routine_acl(oid) else { return Ok(()) };
+    let graph = RoleGraph::build(snap, se.env.database())?;
+    let owner = pgarbor_catalog::builtin::BOOTSTRAP_SUPERUSER;
+    if graph.is_superuser(user) || privilege_mask(&graph, user, owner, &acl, acl_mode::EXECUTE, false)? != 0 {
+        return Ok(());
+    }
+    let proc = pgarbor_types::catalog_data::builtin_proc(oid)
+        .ok_or_else(|| PgError::internal(format!("cache lookup failed for function {oid}")))?;
+    let word = match proc.kind {
+        pgarbor_types::catalog_data::ProcKind::Procedure => "procedure",
+        pgarbor_types::catalog_data::ProcKind::Aggregate => "aggregate",
+        _ => "function",
+    };
+    Err(permission_denied_for(word, proc.name))
 }
 
 #[cfg(test)]

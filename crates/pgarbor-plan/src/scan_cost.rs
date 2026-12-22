@@ -6,7 +6,7 @@ use pgarbor_sql::ir::{BoundExpr, ExprKind};
 use crate::cost::{CPU_INDEX_TUPLE_COST, CPU_OPERATOR_COST, CPU_TUPLE_COST, RANDOM_PAGE_COST};
 use crate::index::IndexMatch;
 use crate::plan::KeyEq;
-use crate::predicate::implied_by;
+use pgarbor_sql::predicate::implied_by;
 use crate::relstats::{clamp_rows, RelEstimate, UNKNOWN_ARRAY_LENGTH};
 
 const SEQ_PAGE_COST: f64 = 1.0;

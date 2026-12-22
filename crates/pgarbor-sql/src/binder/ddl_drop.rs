@@ -799,6 +799,10 @@ pub(super) fn owned_role_oid(b: &mut Binder, id: &Ident) -> Result<Oid> {
 /// `ExtraStatement::DropOwned` / `ReassignOwned`.
 pub fn bind_owned(b: &mut Binder, stmt: &ExtraStatement) -> Result<BoundStatement> {
     match stmt {
+        ExtraStatement::DropDatabase { name, if_exists, force } => {
+            let name = plain_name(b, &ObjectName::from(vec![name.clone()]))?.name;
+            Ok(BoundStatement::DropDatabase { name, if_exists: *if_exists, force: *force })
+        }
         ExtraStatement::DropOwned { roles, cascade } => {
             let mut oids = Vec::with_capacity(roles.len());
             for role in roles {
@@ -859,7 +863,7 @@ mod tests {
             extra: CreateTableExtra {
                 partition_key: (kind == RelKind::PartitionedTable).then(|| PartitionKeySpec {
                     strategy: b'r',
-                    items: vec![PartitionKeyItemSpec { column: Some("a".to_string()), expr: None, expr_type: None, collation: None }],
+                    items: vec![PartitionKeyItemSpec::column("a".to_string())],
                 }),
                 ..Default::default()
             },

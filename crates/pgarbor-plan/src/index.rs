@@ -15,7 +15,11 @@
 //! * shape `key OP value` or `value OP key` (commute with the operator's commutator for the second form),
 //!   `OP` one of `=`, `<`, `<=`, `>`, `>=` (by operator name AND being a btree comparison operator of
 //!   the key's type family), also `key = ANY(array)` / `key IN (...)` (ScalarArrayOp `use_or`, any array-valued expression, so parameters too), `key IS
-//!   NULL`/`IS NOT NULL` are NOT used (NULLs are indexed but keep it simple: skip);
+//!   NULL` (`IS NOT NULL` is not used);
+//! * range operators must be those of the key's operator class (`~<~` and friends for
+//!   `*_pattern_ops`), and the comparison collation must be the index collation;
+//! * `LIKE`, `^@` and anchored regex prefixes give bounds under a pattern class or the C collation,
+//!   with the pattern kept as a filter;
 //! * `key` is exactly `Column{levels_up: 0, rt_index == scan.rt_index, attnum == I.keys[k].column}`
 //!   (relabel-only implicit casts allowed), or for an expression key the stored expression bound and
 //!   simplified like the quals;
@@ -50,10 +54,11 @@
 //! (for the equality-prefix columns the remaining order columns) so `sort_limit` can skip a Sort.
 use pgarbor_catalog::model::{IndexKey, IndexMethod};
 use pgarbor_catalog::{CatalogEnv, Index};
-use pgarbor_common::{Oid, PgError, Result};
-use pgarbor_sql::ir::{BoundExpr, CastExpr, CoercionForm, ExprKind};
+use pgarbor_common::{Oid, PgError, Result, FIRST_NORMAL_OID};
+use pgarbor_sql::predicate::{implied_by, strip_relabel};
+use pgarbor_sql::ir::{BoundExpr, CastExpr, CoercionForm, ExprKind, OpExpr, OpRef};
 use pgarbor_types::cast::{plan_cast, CastPlan};
-use pgarbor_types::catalog_data::{CastContext, Volatility};
+use pgarbor_types::catalog_data::{operators_named, CastContext, Volatility};
 use pgarbor_types::registry::element_type_of;
 use pgarbor_types::{oids, Datum, TypeId};
 
@@ -65,7 +70,6 @@ use crate::plan::{
     BitmapHeapScan, BitmapIndexScan, Estimate, IndexBounds, IndexKeyRef, IndexRef, IndexScan, KeyEq, NodeKind, OutCol, PlanNode, RangeEnd,
     ScanDirection, SeqScan, SortKeySpec, TableRef, VirtualScan,
 };
-use crate::predicate::implied_by;
 use crate::relstats::RelEstimate;
 use crate::scan_cost::{self, Cost, IndexSearch};
 use crate::simplify::{make_and, split_conjuncts};
@@ -88,16 +92,18 @@ enum Cmp {
     Ge,
     /// `key = ANY (array)`.
     AnyEq,
+    /// `key IS NULL`.
+    IsNull,
 }
 
 impl Cmp {
     fn from_op(name: &str) -> Option<Cmp> {
         match name {
             "=" => Some(Cmp::Eq),
-            "<" => Some(Cmp::Lt),
-            "<=" => Some(Cmp::Le),
-            ">" => Some(Cmp::Gt),
-            ">=" => Some(Cmp::Ge),
+            "<" | "~<~" => Some(Cmp::Lt),
+            "<=" | "~<=~" => Some(Cmp::Le),
+            ">" | "~>~" => Some(Cmp::Gt),
+            ">=" | "~>=~" => Some(Cmp::Ge),
             _ => None,
         }
     }
@@ -133,6 +139,130 @@ struct QualInfo {
     cmp: Cmp,
     /// The value side (for `AnyEq`: the array expression), not yet coerced to the key type.
     value: BoundExpr,
+    /// The operator is one of the `*_pattern_ops` comparisons (`~<~` and friends).
+    pattern_op: bool,
+    /// An explicit `COLLATE` on the value side, which decides the comparison's collation.
+    collation: Option<Oid>,
+}
+
+/// `text_pattern_ops`, `varchar_pattern_ops`, `bpchar_pattern_ops` of btree.
+const PATTERN_OPCLASSES: [Oid; 3] = [4217, 4218, 4219];
+/// The `C` and `POSIX` collations.
+const C_COLLATIONS: [Oid; 2] = [950, 951];
+
+/// Whether the operator of `q` belongs to the operator family of `key` and compares under its
+/// collation (PG `match_opclause_to_indexcol`, `IndexCollMatchesExprColl`).
+fn key_serves(q: &QualInfo, key: &IndexKey, column_collation: Option<Oid>) -> bool {
+    if q.cmp == Cmp::IsNull {
+        return true;
+    }
+    let range = matches!(q.cmp, Cmp::Lt | Cmp::Le | Cmp::Gt | Cmp::Ge);
+    if range && q.pattern_op != PATTERN_OPCLASSES.contains(&key.opclass) {
+        return false;
+    }
+    key.collation == 0 || q.collation.or(column_collation).is_none_or(|c| c == key.collation)
+}
+
+fn explicit_collation(e: &BoundExpr) -> Option<Oid> {
+    match &strip_relabel(e).kind {
+        ExprKind::Collate(c) => Some(c.collation),
+        _ => None,
+    }
+}
+
+/// The fixed prefix every string matching the pattern qual starts with, and whether the pattern
+/// matches that string only (PG `like_support.c`).
+fn pattern_prefix(op: &str, pattern: &str) -> Option<(String, bool)> {
+    let mut prefix = String::new();
+    let mut chars = pattern.chars();
+    let exact = match op {
+        "^@" => {
+            prefix.push_str(pattern);
+            false
+        }
+        "~~" => loop {
+            match chars.next() {
+                None => break true,
+                Some('%' | '_') => break false,
+                Some('\\') => prefix.push(chars.next()?),
+                Some(c) => prefix.push(c),
+            }
+        },
+        "~" => {
+            if chars.next() != Some('^') || pattern.contains('|') {
+                return None;
+            }
+            loop {
+                match chars.next() {
+                    None => break false,
+                    Some('$') => break chars.next().is_none(),
+                    // The preceding character may be repeated zero times.
+                    Some('*' | '?' | '{') => {
+                        prefix.pop();
+                        break false;
+                    }
+                    Some('.' | '+' | '(' | ')' | '[' | ']' | '\\' | '^') => break false,
+                    Some(c) => prefix.push(c),
+                }
+            }
+        }
+        _ => return None,
+    };
+    (exact || !prefix.is_empty()).then_some((prefix, exact))
+}
+
+/// The smallest string greater than every string starting with `prefix`, in code point order.
+fn prefix_upper_bound(prefix: &str) -> Option<String> {
+    let mut chars: Vec<char> = prefix.chars().collect();
+    while let Some(last) = chars.pop() {
+        let next = match u32::from(last) + 1 {
+            0xD800 => 0xE000,
+            n => n,
+        };
+        if let Some(c) = char::from_u32(next) {
+            chars.push(c);
+            return Some(chars.into_iter().collect());
+        }
+    }
+    None
+}
+
+/// Index bounds derived from a `LIKE`, `^@` or anchored regex qual on a key.
+struct PrefixBounds {
+    /// The column or expression side of the pattern qual.
+    key: BoundExpr,
+    prefix: String,
+    exact: bool,
+}
+
+/// Only a pattern operator class or the C collation orders strings by their prefixes.
+fn prefix_bounds(quals: &[BoundExpr], key: &IndexKey, key_of: &KeyOf<'_>) -> Option<PrefixBounds> {
+    if !PATTERN_OPCLASSES.contains(&key.opclass) && !C_COLLATIONS.contains(&key.collation) {
+        return None;
+    }
+    quals.iter().find_map(|q| {
+        let ExprKind::Op(o) = &q.kind else { return None };
+        let [l, r] = o.args.as_slice() else { return None };
+        let (_, key_ty) = key_of(l)?;
+        if !matches!(key_ty.oid, oids::TEXT | oids::VARCHAR) {
+            return None;
+        }
+        let ExprKind::Const(Datum::Text(pattern)) = &strip_relabel(r).kind else { return None };
+        // Only PostgreSQL's own operators mean what their names say.
+        if o.op.op >= FIRST_NORMAL_OID {
+            return None;
+        }
+        let (prefix, exact) = pattern_prefix(&o.op.name, pattern)?;
+        Some(PrefixBounds { key: l.clone(), prefix, exact })
+    })
+}
+
+/// `key OP 'value'`, the derived condition as EXPLAIN shows it in `Index Cond`.
+fn prefix_cond(key: &BoundExpr, name: &str, value: &str, bool_ty: TypeId) -> Option<BoundExpr> {
+    let op = operators_named(name).find(|o| o.left == oids::TEXT && o.right == oids::TEXT)?;
+    let value = BoundExpr::constant(Datum::Text(value.into()), TypeId::of(oids::TEXT));
+    let op = OpRef { op: op.oid, proc: 0, name: name.to_string(), volatility: Volatility::Immutable, strict: true };
+    Some(BoundExpr { kind: ExprKind::Op(Box::new(OpExpr { op, args: vec![key.clone(), value] })), ty: bool_ty })
 }
 
 /// Interesting type families for cross-type comparisons (same family, implicit cast of the value).
@@ -154,18 +284,6 @@ fn family(oid: Oid) -> Option<Family> {
         oids::NUMERIC => Some(Family::Numeric),
         _ => None,
     }
-}
-
-/// Strip relabel-only casts (`CastPlan::is_noop`) around an expression.
-pub(crate) fn strip_relabel(e: &BoundExpr) -> &BoundExpr {
-    let mut cur = e;
-    while let ExprKind::Cast(c) = &cur.kind {
-        if !c.plan.is_noop() {
-            break;
-        }
-        cur = &c.arg;
-    }
-    cur
 }
 
 /// Recognizes a key of the index being matched by column or expression position.
@@ -221,13 +339,17 @@ fn classify(
                 if !value_ok(r, rt, allow_other_rels) {
                     return None;
                 }
-                return Some(QualInfo { pos, key, key_ty, operator: o.op.op, cmp, value: r.clone() });
+                let pattern_op = o.op.name.starts_with('~');
+                let collation = explicit_collation(l).or(explicit_collation(r));
+                return Some(QualInfo { pos, key, key_ty, operator: o.op.op, cmp, value: r.clone(), pattern_op, collation });
             }
             if let Some((key, key_ty)) = key_of(r) {
                 if !value_ok(l, rt, allow_other_rels) {
                     return None;
                 }
-                return Some(QualInfo { pos, key, key_ty, operator: o.op.op, cmp: cmp.commute(), value: l.clone() });
+                let pattern_op = o.op.name.starts_with('~');
+                let collation = explicit_collation(r).or(explicit_collation(l));
+                return Some(QualInfo { pos, key, key_ty, operator: o.op.op, cmp: cmp.commute(), value: l.clone(), pattern_op, collation });
             }
             None
         }
@@ -243,7 +365,14 @@ fn classify(
             if !comparable || !value_ok(&s.right, rt, allow_other_rels) {
                 return None;
             }
-            Some(QualInfo { pos, key, key_ty, operator: s.op.op, cmp: Cmp::AnyEq, value: s.right.clone() })
+            let collation = explicit_collation(&s.right);
+            let value = s.right.clone();
+            Some(QualInfo { pos, key, key_ty, operator: s.op.op, cmp: Cmp::AnyEq, value, pattern_op: false, collation })
+        }
+        ExprKind::NullTest(t) if t.is_null && !t.row_semantics => {
+            let (key, key_ty) = key_of(&t.arg)?;
+            let value = BoundExpr::constant(Datum::Null, key_ty);
+            Some(QualInfo { pos, key, key_ty, operator: 0, cmp: Cmp::IsNull, value, pattern_op: false, collation: None })
         }
         _ => None,
     }
@@ -395,6 +524,30 @@ fn build_match(
         };
         infos.extend(quals.iter().enumerate().filter_map(|(i, q)| classify(env, q, rt, i, allow_other_rels, &key_of)));
     }
+    let column_collation = |key: KeyIdentity| {
+        let KeyIdentity::Column(attnum) = key else { return None };
+        let rel = env.snapshot().relation(idx.table)?;
+        rel.columns.get(usize::try_from(attnum - 1).ok()?).map(|c| c.collation)
+    };
+    infos.retain(|q| {
+        ids.iter()
+            .position(|id| *id == q.key)
+            .is_some_and(|k| key_serves(q, &keys[k], column_collation(q.key)))
+    });
+    let prefix_of = |k: usize| {
+        let identity = ids[k];
+        match &usable.exprs[k] {
+            Some(expr) => prefix_bounds(quals, &keys[k], &|e: &BoundExpr| {
+                let inner = strip_relabel(e);
+                (inner == strip_relabel(expr)).then_some((identity, inner.ty))
+            }),
+            None => prefix_bounds(quals, &keys[k], &|e: &BoundExpr| {
+                scan_column(e, rt).map(|(a, ty)| (KeyIdentity::Column(a), ty)).filter(|(a, _)| *a == identity)
+            }),
+        }
+    };
+    let bool_ty = TypeId::of(oids::BOOL);
+    let mut derived: Vec<BoundExpr> = Vec::new();
     let mut used: Vec<usize> = Vec::new();
     let mut eq: Vec<KeyEq> = Vec::new();
 
@@ -411,6 +564,10 @@ fn build_match(
                         break;
                     }
                 }
+                Cmp::IsNull => {
+                    hit = Some((q.pos, KeyEq::IsNull));
+                    break;
+                }
                 Cmp::AnyEq => {
                     let family = env.opclass_info(key.opclass)?.family;
                     if env.family_operators(family).iter().any(|m| m.operator == q.operator && m.strategy == 3 && m.purpose == b's') {
@@ -426,7 +583,14 @@ fn build_match(
                 used.push(pos);
                 eq.push(ke);
             }
-            None => break,
+            None => {
+                // A pattern without wildcards pins the key to one value.
+                let Some(p) = prefix_of(k).filter(|p| p.exact) else { break };
+                let Some(cond) = prefix_cond(&p.key, "=", &p.prefix, bool_ty) else { break };
+                derived.push(cond);
+                let ty = TypeId::of(oids::TEXT);
+                eq.push(KeyEq::Value(BoundExpr::constant(Datum::Text(p.prefix.into()), ty)));
+            }
         }
     }
 
@@ -455,12 +619,33 @@ fn build_match(
         }
     }
 
+    // The pattern qual itself stays a filter.
+    let k = eq.len();
+    if lower.is_none() && upper.is_none() && k < ids.len() {
+        if let Some(p) = prefix_of(k).filter(|p| !p.exact) {
+            let pattern = PATTERN_OPCLASSES.contains(&keys[k].opclass);
+            let (ge, lt) = if pattern { ("~>=~", "~<~") } else { (">=", "<") };
+            let text = |s: &str| BoundExpr::constant(Datum::Text(s.into()), TypeId::of(oids::TEXT));
+            if let Some(cond) = prefix_cond(&p.key, ge, &p.prefix, bool_ty) {
+                derived.push(cond);
+                lower = Some(RangeEnd { value: text(&p.prefix), inclusive: true });
+            }
+            if let Some(end) = prefix_upper_bound(&p.prefix) {
+                if let Some(cond) = prefix_cond(&p.key, lt, &end, bool_ty) {
+                    derived.push(cond);
+                    upper = Some(RangeEnd { value: text(&end), inclusive: false });
+                }
+            }
+        }
+    }
+
     if eq.is_empty() && lower.is_none() && upper.is_none() {
         return None;
     }
 
     used.sort_unstable();
-    let consumed: Vec<BoundExpr> = used.iter().filter_map(|&p| quals.get(p).cloned()).collect();
+    let mut consumed: Vec<BoundExpr> = used.iter().filter_map(|&p| quals.get(p).cloned()).collect();
+    consumed.append(&mut derived);
     let remaining: Vec<BoundExpr> = quals
         .iter()
         .enumerate()
@@ -912,7 +1097,9 @@ fn choose(
             Some(x) => &x.eq,
             None => &[],
         };
-        let dir = wanted_direction(keys, eq, rt, wanted_order);
+        // A pattern operator class does not order rows as the sort operators do.
+        let dir = wanted_direction(keys, eq, rt, wanted_order)
+            .filter(|_| !keys.iter().any(|k| PATTERN_OPCLASSES.contains(&k.opclass)));
         let rank: u8 = match &m {
             Some(x) if x.unique_point => 3,
             Some(_) => 2,
@@ -1062,6 +1249,19 @@ pub fn find_param_index(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pattern_prefixes_and_their_bounds() {
+        let prefix = |op, pattern| super::pattern_prefix(op, pattern);
+        assert_eq!(prefix("~~", "ab%"), Some(("ab".to_string(), false)));
+        assert_eq!(prefix("~~", "a\\%b"), Some(("a%b".to_string(), true)));
+        assert_eq!(prefix("~~", "%ab"), None);
+        assert_eq!(prefix("~", "^abc*"), Some(("ab".to_string(), false)));
+        assert_eq!(prefix("~", "^ab$"), Some(("ab".to_string(), true)));
+        assert_eq!(prefix("~", "^ab|cd"), None);
+        assert_eq!(super::prefix_upper_bound("ab"), Some("ac".to_string()));
+        assert_eq!(super::prefix_upper_bound("a\u{10FFFF}"), Some("b".to_string()));
+    }
+
     use super::*;
     use crate::context::PlanContext;
     use crate::context::PlanOptions;

@@ -161,3 +161,19 @@ fn a_failed_definer_routine_leaves_neither_its_changes_nor_its_identity() {
     assert_eq!(error(&mut s, "SELECT id FROM secret").0, "42501");
     assert_eq!(error(&mut admin, "SELECT * FROM made").0, "42P01");
 }
+
+#[test]
+fn create_conversion_needs_execute_on_its_function() {
+    let db = Database::in_memory().expect("create");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let proc = "utf8_to_iso8859_1(integer, integer, cstring, internal, integer, boolean)";
+    execute(&mut s, "CREATE ROLE r; CREATE SCHEMA cs; GRANT CREATE ON SCHEMA cs TO r");
+    execute(&mut s, &format!("REVOKE EXECUTE ON FUNCTION {proc} FROM PUBLIC; SET ROLE r"));
+    let create = "CREATE CONVERSION cs.c FOR 'UTF8' TO 'LATIN1' FROM utf8_to_iso8859_1";
+    assert_eq!(
+        error(&mut s, create),
+        ("42501".into(), "permission denied for function utf8_to_iso8859_1".into())
+    );
+    execute(&mut s, &format!("RESET ROLE; GRANT EXECUTE ON FUNCTION {proc} TO r; SET ROLE r"));
+    execute(&mut s, create);
+}
