@@ -40,6 +40,10 @@
 //! of that heap row (via `rowstore::lock_row`), and keep the probe locks. No entries are written.
 //! A probe that holds exclusion constraint locks never waits for a key or a writer: it gives its
 //! locks up, waits and starts over.
+//! An insert must not wait either while it holds the arbitration of an exclusion constraint: once the
+//! arbiters are clear, [`find_conflict`] takes the keys of the other unique indexes and looks at the
+//! other exclusion constraints, so any waiting happens before a row or entry is written, and
+//! arbitrates again afterwards. A conflict found there is left for the insert to report.
 //! The caller (`dml_conflict`) then either skips the row (DO NOTHING) or updates the existing row.
 //!
 //! ## Building (`build_index`, FollowUp::BuildIndex)
@@ -298,23 +302,94 @@ pub fn update_entries(
 
 /// Find a live row conflicting with `row` on a unique index (module docs, "ON CONFLICT probing").
 pub fn find_conflict(ex: &mut Executor, td: &TableDesc, row: &[Datum], arbiters: Option<&[Oid]>) -> Result<Option<ConflictRow>> {
+    let excluding = td.indexes.iter().any(|i| !i.exclusion.is_empty() && is_arbiter(i, arbiters));
     let mut ticks = 0u32;
     loop {
         ex.tick(&mut ticks)?;
         crate::exclusion::lock_all(ex, td, row)?;
         let mut probed = Vec::new();
-        match probe_arbiters(ex, td, row, arbiters, &mut probed)? {
+        let blocker = match probe_arbiters(ex, td, row, arbiters, &mut probed)? {
+            Probe::Done(None) if excluding => match blocked_insert(ex, td, row, arbiters)? {
+                Some(blocker) => blocker,
+                None => return Ok(None),
+            },
             Probe::Done(found) => return Ok(found),
-            Probe::Wait(writer) => {
-                // The writer may need any lock this probe took before it can finish.
-                crate::exclusion::release_all(ex, td)?;
-                for key in probed {
-                    ex.txn().release_key(&key)?;
-                }
+            Probe::Wait(writer) => Blocker::Writer(writer),
+        };
+        // The other transaction may need any lock this probe took before it can finish.
+        crate::exclusion::release_all(ex, td)?;
+        for key in probed {
+            ex.txn().release_key(&key)?;
+        }
+        match blocker {
+            Blocker::Writer(writer) => {
                 ex.txn().wait_for_key(&writer, WaitPolicy::Block)?;
+            }
+            Blocker::UniqueKey(key) => {
+                // A key that is now taken fails the insert (PG does not arbitrate again).
+                if let LatestRead::Locked { value: Some(_), .. } =
+                    ex.txn().lock_and_read_latest(&key, LockMode::ForUpdate, WaitPolicy::Block)?
+                {
+                    return Ok(None);
+                }
+                ex.txn().release_key(&key)?;
+            }
+            Blocker::Exclusion(idx, mut writer) => loop {
+                ex.tick(&mut ticks)?;
+                ex.txn().wait_for_key(&writer, WaitPolicy::Block)?;
+                let look = crate::exclusion::look(ex, td, idx, None, row, false)?;
+                crate::exclusion::release_all(ex, td)?;
+                match look {
+                    crate::exclusion::Look::Wait(next) => writer = next,
+                    // The insert fails on this constraint.
+                    crate::exclusion::Look::Conflict(_) => return Ok(None),
+                    crate::exclusion::Look::Clear => break,
+                }
+            },
+        }
+    }
+}
+
+fn is_arbiter(idx: &IndexDesc, arbiters: Option<&[Oid]>) -> bool {
+    (idx.unique || !idx.exclusion.is_empty()) && arbiters.is_none_or(|list| list.contains(&idx.oid))
+}
+
+/// What an insert whose arbiters are clear would have to wait for.
+enum Blocker<'a> {
+    /// The unfinished writer of an arbiter's row.
+    Writer(Vec<u8>),
+    /// A key of another unique index.
+    UniqueKey(Vec<u8>),
+    /// The unfinished writer of a row of another exclusion constraint.
+    Exclusion(&'a IndexDesc, Vec<u8>),
+}
+
+/// Go through the indexes that do not arbitrate, in the order the insert will: take their unique
+/// keys, so that the insert does not wait for one, and find the first thing it would wait for. Stops
+/// at a conflict, which the insert reports.
+fn blocked_insert<'a>(
+    ex: &mut Executor,
+    td: &'a TableDesc,
+    row: &[Datum],
+    arbiters: Option<&[Oid]>,
+) -> Result<Option<Blocker<'a>>> {
+    for idx in td.indexes.iter().filter(|i| !i.deferrable && !is_arbiter(i, arbiters)) {
+        if !idx.exclusion.is_empty() {
+            match crate::exclusion::look(ex, td, idx, None, row, false)? {
+                crate::exclusion::Look::Clear => {}
+                crate::exclusion::Look::Wait(writer) => return Ok(Some(Blocker::Exclusion(idx, writer))),
+                crate::exclusion::Look::Conflict(_) => return Ok(None),
+            }
+        } else if idx.unique {
+            let Some(probe) = index_key::make_entry(ex, idx, 0, row)?.and_then(|e| e.probe) else { continue };
+            match ex.txn().lock_and_read_latest(&probe, LockMode::ForUpdate, WaitPolicy::NoWait)? {
+                LatestRead::Locked { value: None, .. } => {}
+                LatestRead::Locked { value: Some(_), .. } => return Ok(None),
+                LatestRead::NotAvailable => return Ok(Some(Blocker::UniqueKey(probe))),
             }
         }
     }
+    Ok(None)
 }
 
 enum Probe {
@@ -332,12 +407,7 @@ fn probe_arbiters(
     probed: &mut Vec<Vec<u8>>,
 ) -> Result<Probe> {
     let excluding = td.indexes.iter().any(|i| !i.exclusion.is_empty());
-    for idx in td.indexes.iter().filter(|i| i.unique || !i.exclusion.is_empty()) {
-        if let Some(list) = arbiters {
-            if !list.contains(&idx.oid) {
-                continue;
-            }
-        }
+    for idx in td.indexes.iter().filter(|i| is_arbiter(i, arbiters)) {
         if idx.deferrable {
             return Err(PgError::new(
                 SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,

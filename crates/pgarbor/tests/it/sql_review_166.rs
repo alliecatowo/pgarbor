@@ -560,6 +560,34 @@ fn exclusion_on_conflict_probe_holds_no_lock_while_it_waits() {
 }
 
 #[test]
+fn exclusion_on_conflict_arbitrates_again_after_the_insert_would_wait() {
+    // The arbiter comes after the index the insert has to wait on.
+    let keyed = "CREATE TABLE t(a int, b int UNIQUE, CONSTRAINT arb EXCLUDE USING btree (a WITH =))";
+    let excluded = "CREATE TABLE t(a int, b int, EXCLUDE USING btree (b WITH =), CONSTRAINT arb EXCLUDE USING btree (a WITH =))";
+    for (table, pending, meanwhile) in [(keyed, "(1, 1)", "(2, 3)"), (excluded, "(1, 1)", "(2, 2)")] {
+        let (db, mut a) = setup();
+        let mut c = session(&db, "main");
+        execute(&mut a, table);
+        execute(&mut a, "BEGIN");
+        execute(&mut a, &format!("INSERT INTO t VALUES {pending}"));
+        std::thread::scope(|scope| {
+            let db = &db;
+            let insert = scope.spawn(move || {
+                let mut b = session(db, "main");
+                execute(&mut b, "SET lock_timeout = '2s'");
+                execute(&mut b, "INSERT INTO t VALUES (2, 1) ON CONFLICT ON CONSTRAINT arb DO NOTHING");
+            });
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(!insert.is_finished(), "{table}: did not wait");
+            execute(&mut c, &format!("INSERT INTO t VALUES {meanwhile}"));
+            execute(&mut a, "ROLLBACK");
+            insert.join().expect("insert thread");
+        });
+        assert_eq!(rows(&mut a, "SELECT a FROM t"), vec![vec![Datum::Int4(2)]], "{table}");
+    }
+}
+
+#[test]
 fn reindex_concurrently_rebuilds_temporary_exclusion_indexes() {
     let (_db,mut s)=setup();
     execute(&mut s,"CREATE TEMP TABLE t(k int, CONSTRAINT t_ex EXCLUDE USING btree (k WITH =))");
