@@ -898,43 +898,42 @@ pub(super) fn whole_row_qualified(b: &mut Binder, schema: Option<&str>, name: &s
 /// PG `errorMissingRTE`: a table name that exists but is not visible here is 42P01 "invalid
 /// reference"; otherwise "missing FROM-clause entry".
 fn error_missing_rte(b: &Binder, schema: Option<&str>, name: &str, pos: Option<u32>) -> PgError {
+    // An unqualified name is a WITH query first.
+    let with = if schema.is_none() { super::cte::visible_cte(b, name) } else { None };
+    let oid = if with.is_none() { named_relation(b, schema, name) } else { None };
+    let is_named = |up: usize, entry: &RangeEntry| match (&entry.kind, with) {
+        (RangeKind::Cte { cte_index, levels_up, .. }, Some((frame, index))) => {
+            *cte_index as usize == index && frame + up + *levels_up as usize + 1 == b.cte_frames.len()
+        }
+        _ => oid.is_some() && entry.relation_oid() == oid,
+    };
     // The first entry, innermost level first, that is this relation or has its name.
-    let oid = named_relation(b, schema, name);
-    let found = b
-        .scopes
-        .iter()
-        .rev()
-        .flat_map(|scope| scope.range_table.iter())
-        .find(|entry| entry.alias == name || (oid.is_some() && entry.relation_oid() == oid));
-    if let Some(entry) = found.filter(|entry| entry.alias != name) {
-        // The relation is in FROM under an alias (`FROM colref AS c ... colref.y`).
-        let alias_visible = b
-            .scopes
-            .iter()
-            .any(|scope| scope.namespace.iter().any(|item| item.alias.as_deref() == Some(entry.alias.as_str())));
-        if alias_visible {
-            return diag::invalid_from_reference_alias(name, &entry.alias, pos);
-        }
+    let found = b.scopes.iter().enumerate().rev().find_map(|(level, scope)| {
+        let up = b.scopes.len() - 1 - level;
+        let at = scope.range_table.iter().position(|entry| entry.alias == name || is_named(up, entry))?;
+        Some((level, at as u32 + 1, &scope.range_table[at].alias))
+    });
+    let Some((level, rt, alias)) = found else { return diag::missing_from_entry(name, pos) };
+    // The relation is in FROM under an alias (`FROM colref AS c ... colref.y`).
+    let sees_alias = || match find_rel_item(b, None, alias, None) {
+        Ok(Some((l, item))) => l == level && b.scopes[l].namespace[item].rt_index == Some(rt),
+        _ => false,
+    };
+    if alias != name && sees_alias() {
+        return diag::invalid_from_reference_alias(name, alias, pos);
     }
-    if let Some(entry) = found {
-        let error = diag::invalid_from_reference(name, &entry.alias, pos);
-        if lateral_hint_applies(b, schema, name) {
-            error.with_hint("To reference that table, you must mark this subquery with LATERAL.")
-        } else {
-            error
-        }
+    let error = diag::invalid_from_reference(name, alias, pos);
+    if lateral_hint_applies(b, alias) {
+        error.with_hint("To reference that table, you must mark this subquery with LATERAL.")
     } else {
-        diag::missing_from_entry(name, pos)
+        error
     }
 }
 
-fn lateral_hint_applies(b: &Binder, schema: Option<&str>, name: &str) -> bool {
+fn lateral_hint_applies(b: &Binder, alias: &str) -> bool {
     for (level, scope) in b.scopes.iter().enumerate().rev() {
-        let mut matches = scope.namespace.iter().enumerate().filter(|(_, item)| {
-            item.rel_visible
-                && item.alias.as_deref() == Some(name)
-                && schema.is_none_or(|schema| item_in_schema(b, scope, item, schema, name))
-        });
+        let mut matches =
+            scope.namespace.iter().enumerate().filter(|(_, item)| item.rel_visible && item.alias.as_deref() == Some(alias));
         if let Some((index, item)) = matches.next() {
             return lateral_hidden(item)
                 && matches.next().is_none()
