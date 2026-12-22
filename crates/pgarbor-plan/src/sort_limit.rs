@@ -45,6 +45,25 @@ use crate::context::PlannerState;
 use crate::logical::{LogicalDistinct, LogicalLimit, LogicalNode, LogicalPlan, LogicalProject, LogicalSort};
 use crate::plan::{DistinctNode, DistinctStrategy, LimitNode, NodeKind, PlanNode, SortKeySpec, SortNode};
 use crate::planner::plan_logical;
+use crate::pushdown::is_volatile;
+
+/// A locking SELECT sorts before it locks (PG: `Limit -> LockRows -> Sort`), so that LIMIT locks
+/// only the rows it pulls. A sort key that cannot be evaluated a second time, by the projection
+/// above, keeps the sort on top.
+pub(crate) fn sorts_below_lock(sel: &BoundSelect, q: &BoundQuery) -> bool {
+    !q.locking.is_empty()
+        && !q.order_by.is_empty()
+        && !sel.has_target_srfs
+        && q.order_by.iter().all(|k| {
+            sel.target_list.get(k.target_idx).is_some_and(|t| !t.expr.contains_sublink() && !is_volatile(&t.expr))
+        })
+}
+
+/// The sort of [`sorts_below_lock`], over the rows of the FROM/WHERE tree.
+pub(crate) fn sort_below_lock(input: LogicalPlan, sel: &BoundSelect, q: &BoundQuery) -> Result<LogicalPlan> {
+    let targets: Vec<BoundExpr> = sel.target_list.iter().map(|t| t.expr.clone()).collect();
+    Ok(wrap_sort(input, sort_key_specs(&q.order_by, &targets)?))
+}
 
 /// Append Distinct/Sort/Limit (and the junk-stripping projection) above `projected` (module docs).
 pub fn build_sort_limit_distinct(st: &mut PlannerState, projected: LogicalPlan, sel: Option<&BoundSelect>, q: &BoundQuery) -> Result<LogicalPlan> {
@@ -84,6 +103,8 @@ pub fn build_sort_limit_distinct(st: &mut PlannerState, projected: LogicalPlan, 
             }
             cur = wrap_distinct(cur, key_slots, true);
         }
+        // Already sorted below `LockRows`.
+        _ if sel.is_some_and(|s| sorts_below_lock(s, q)) => {}
         _ => {
             let keys = sort_key_specs(&q.order_by, &cur.vars)?;
             if !keys.is_empty() {

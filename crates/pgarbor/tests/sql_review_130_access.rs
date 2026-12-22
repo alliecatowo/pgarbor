@@ -140,3 +140,17 @@ fn a_record_function_must_return_its_column_definition_list() {
     let got = rows(&mut s, "SELECT * FROM f() AS x(a int, b int)");
     assert_eq!(got, vec![vec![Datum::Int4(1), Datum::Int4(2)]]);
 }
+
+#[test]
+fn skip_locked_with_order_and_limit_locks_only_the_rows_returned() {
+    let db = Database::in_memory().expect("database");
+    let mut a = session(&db, "main");
+    let mut b = session(&db, "main");
+    execute(&mut a, "CREATE TABLE q(id int)");
+    execute(&mut a, "INSERT INTO q VALUES (3), (1), (2)");
+    let take = "SELECT id FROM q ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED";
+    for (s, id) in [(&mut a, 1), (&mut b, 2)] {
+        execute(s, "BEGIN");
+        assert_eq!(rows(s, take), vec![vec![Datum::Int4(id)]]);
+    }
+}
