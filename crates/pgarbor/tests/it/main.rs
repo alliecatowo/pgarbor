@@ -8,6 +8,7 @@ mod branch_fork_point;
 mod branch_live_contract;
 mod branch_reset_recovery;
 mod branch_since_fork;
+mod copy_encoding;
 mod create_table_like;
 mod cte_scope_contract;
 mod enum_array_hash;

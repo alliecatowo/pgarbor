@@ -205,9 +205,40 @@ fn need_more(eof: bool) -> Result<Parse> {
 }
 
 fn utf8_error(bytes: &[u8], e: std::str::Utf8Error) -> PgError {
-    let at = e.valid_up_to();
-    let b = bytes.get(at).copied().unwrap_or(0);
-    PgError::new(SqlState::CHARACTER_NOT_IN_REPERTOIRE, format!("invalid byte sequence for encoding \"UTF8\": 0x{b:02x}"))
+    encoding_error(bytes.get(e.valid_up_to()..).unwrap_or_default())
+}
+
+/// PG `report_invalid_encoding`: the bytes of the offending character, as far as they are there.
+fn encoding_error(at: &[u8]) -> PgError {
+    let len = match at.first() {
+        Some(0xc0..=0xdf) => 2,
+        Some(0xe0..=0xef) => 3,
+        Some(0xf0..=0xf7) => 4,
+        _ => 1,
+    };
+    let shown: Vec<String> = at.iter().take(len).map(|b| format!("0x{b:02x}")).collect();
+    PgError::new(SqlState::CHARACTER_NOT_IN_REPERTOIRE, format!("invalid byte sequence for encoding \"UTF8\": {}", shown.join(" ")))
+}
+
+/// PG `pg_verifymbstr`: valid UTF-8 without NUL bytes.
+fn verify_encoding(bytes: &[u8]) -> Result<()> {
+    let (valid, bad) = match std::str::from_utf8(bytes) {
+        Ok(_) => (bytes.len(), None),
+        Err(e) => (e.valid_up_to(), Some(e)),
+    };
+    if let Some(nul) = bytes.iter().take(valid).position(|b| *b == 0) {
+        return Err(encoding_error(bytes.get(nul..).unwrap_or_default()));
+    }
+    bad.map_or(Ok(()), |e| Err(utf8_error(bytes, e)))
+}
+
+/// Text escapes can produce any byte, so decoded fields are verified again (PG
+/// `CopyReadAttributesText`). Such an error aborts COPY even under `ON_ERROR ignore`.
+fn verify_fields(fmt: &Fmt, fields: &[RawField]) -> Result<()> {
+    if fmt.format != CopyFormat::Text {
+        return Ok(());
+    }
+    fields.iter().filter(|f| !f.null_candidate && !f.default_marker).try_for_each(|f| verify_encoding(&f.bytes))
 }
 
 /// Column of a table by attnum; dropped or missing columns are an executor bug.
@@ -390,6 +421,9 @@ impl Reader {
                     let ending = term.map_or(0, |t| if t == Eol::CrLf { 2 } else { 1 });
                     let text = self.buf[self.pos..self.pos + used - ending].to_vec();
                     // Line breaks inside quoted CSV fields count as lines.
+                    // The input itself must be valid before it is split into fields (PG converts it
+                    // first, so the error carries no line data).
+                    verify_encoding(&text)?;
                     let newline = if self.eol == Some(Eol::Cr) { b'\r' } else { b'\n' };
                     self.line += text.iter().filter(|b| **b == newline).count() as u64;
                     self.record = Some(text);
@@ -1319,14 +1353,16 @@ impl CopyFrom<'_> {
                 Ok(Some(Parsed::Row(fields))) if header => {
                     header = false;
                     if self.fmt.opts.header_match {
-                        check_header(self.td, self.attnums, self.fmt, &fields).map(|()| false)
+                        verify_fields(self.fmt, &fields)
+                            .and_then(|()| check_header(self.td, self.attnums, self.fmt, &fields))
+                            .map(|()| false)
                     } else {
                         Ok(false)
                     }
                 }
                 Ok(Some(Parsed::Row(fields))) => {
                     ex.tick(&mut ticks)?;
-                    self.copy_row(&mut ex, &fields, &mut place).map(|inserted| {
+                    verify_fields(self.fmt, &fields).and_then(|()| self.copy_row(&mut ex, &fields, &mut place)).map(|inserted| {
                         count += u64::from(inserted);
                         false
                     })
