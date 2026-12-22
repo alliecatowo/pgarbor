@@ -76,6 +76,8 @@ pub struct Session {
     /// Constraint checks the current transaction postponed to its commit, and its `SET CONSTRAINTS`
     /// modes. Lent to each statement (`ctx_build::run_exec`), empty between transactions.
     pub(crate) deferred: pgarbor_exec::after::DeferredState,
+    /// The running statement committed or rolled back from procedural code.
+    pub(crate) mid_statement_commit: bool,
 }
 
 impl Session {

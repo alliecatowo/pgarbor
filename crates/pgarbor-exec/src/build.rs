@@ -149,7 +149,15 @@ pub fn open_plan(plan: &Plan, cx: &mut ExecContext) -> Result<PlanStream> {
         || (matches!(plan.kind, PlanKind::Insert | PlanKind::Update | PlanKind::Delete | PlanKind::Merge)
             && !(plan.subplans.is_empty() && plan.ctes.is_empty()))
         || nested_writes_possible(plan, cx);
-    let view = if reads_after_writes { cx.txn.open_read_view() } else { None };
+    // A STABLE or IMMUTABLE trigger function reads the data as it was before the statement. The
+    // writes can reach other tables (partitions, referential actions), so any such trigger counts.
+    let stable_triggers = matches!(plan.kind, PlanKind::Insert | PlanKind::Update | PlanKind::Delete | PlanKind::Merge) && {
+        let snapshot = cx.se.env.snapshot();
+        snapshot.all_triggers().any(|t| {
+            snapshot.function(t.function).is_some_and(|f| f.volatility != pgarbor_catalog::model::FuncVolatility::Volatile)
+        })
+    };
+    let view = if reads_after_writes || stable_triggers { cx.txn.open_read_view() } else { None };
     let mut stream = PlanStream::from_parts(root, rt, plan.kind, plan.output.clone());
     stream.view = view;
     stream.writes = modify_ctes

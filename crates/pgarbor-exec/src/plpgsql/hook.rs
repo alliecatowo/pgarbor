@@ -156,6 +156,23 @@ impl Interp {
         (t, v)
     }
 
+    /// A STABLE or IMMUTABLE function may only run read-only statements (PG `CommandIsReadOnly`).
+    fn check_read_only(&self, stmt: &BoundStatement) -> Result<()> {
+        if !self.read_only {
+            return Ok(());
+        }
+        let read_only = match stmt {
+            BoundStatement::Query(q) => {
+                q.locking.is_empty() && !q.ctes.iter().any(|c| matches!(c.body, pgarbor_sql::ir::CteBody::Modify(_)))
+            }
+            _ => false,
+        };
+        if read_only {
+            return Ok(());
+        }
+        Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("{} is not allowed in a non-volatile function", stmt.tag())))
+    }
+
     /// Bind (with variables), plan and execute one statement; `decorate` labels errors.
     /// Returns the result and whether the statement was a simple expression.
     fn run_bound_text(
@@ -179,6 +196,7 @@ impl Interp {
             return Err(spi::unsupported_transaction_command());
         }
         check(&bound.statement).map_err(|e| decorate(e, true))?;
+        self.check_read_only(&bound.statement).map_err(|e| decorate(e, true))?;
         self.last_refs = hook.referenced();
         let simple = is_simple(&bound.statement);
         let mut types = spi::merged_types(&ptypes, &bound.param_types);
@@ -384,12 +402,10 @@ impl Interp {
                     BoundStatement::CreateTable(_) | BoundStatement::AlterTable(_) | BoundStatement::CreateIndex(_) | BoundStatement::CreateView(_)
                 )
             {
-                bound = spi::bind(cx, raw, &[], None).map_err(decorate)?;
-                if !bound.param_types.is_empty() {
-                    return Err(decorate(PgError::new(SqlState::UNDEFINED_PARAMETER, "there is no parameter $1")));
-                }
+                bound = spi::bind(cx, raw, &[], Some(Rc::new(NoParams))).map_err(decorate)?;
             }
             check(&bound.statement).map_err(decorate)?;
+            self.check_read_only(&bound.statement).map_err(decorate)?;
             let ptypes = spi::merged_types(&types, &bound.param_types);
             let mut vals = values.clone();
             vals.resize(ptypes.len().max(vals.len()), Datum::Null);
@@ -427,5 +443,20 @@ pub fn annotate_notices(cx: &ExecContext, from: usize, line: &str) {
     for item in n.iter_mut().take(len).skip(from) {
         let old = std::mem::replace(item, PgError::notice(""));
         *item = old.with_context_line(line.to_string());
+    }
+}
+
+/// Binds a statement that may not refer to any `$n`: each one is 42P02 at its position.
+struct NoParams;
+
+impl PlVarHook for NoParams {
+    fn resolve(&self, _qualifier: &[String], _name: &str, _pos: Option<u32>) -> Result<Option<BoundExpr>> {
+        Ok(None)
+    }
+    fn conflict(&self) -> PlConflict {
+        PlConflict::Error
+    }
+    fn param_count(&self) -> Option<u32> {
+        Some(0)
     }
 }

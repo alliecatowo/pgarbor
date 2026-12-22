@@ -238,6 +238,35 @@ impl Txn {
         })
     }
 
+    /// End this transaction and continue in a new one in place: `COMMIT` / `ROLLBACK` inside a
+    /// procedure. `after_end` runs once the old transaction has ended (argument: it committed) and
+    /// returns the new characteristics, or `None` to keep the old ones (`AND CHAIN`). The new
+    /// transaction has its statement snapshot.
+    pub fn end_and_restart(
+        &mut self,
+        commit: bool,
+        after_end: &mut dyn FnMut(bool) -> Result<Option<TxnOptions>>,
+    ) -> Result<()> {
+        let chained = TxnOptions {
+            kind: self.kind,
+            isolation: self.isolation,
+            read_only: self.read_only,
+            deferrable: self.deferrable,
+        };
+        let mut next = Txn::begin(Arc::clone(&self.engine), Arc::clone(&self.session), &chained)?;
+        next.limits = self.limits;
+        let old = std::mem::replace(self, next);
+        let ended = if commit { old.commit().map(drop) } else { old.rollback() };
+        let opts = after_end(commit && ended.is_ok());
+        ended?;
+        if let Some(opts) = opts? {
+            self.isolation = opts.isolation;
+            self.read_only = opts.read_only || self.engine.is_read_only();
+            self.deferrable = opts.deferrable;
+        }
+        self.begin_statement()
+    }
+
     pub fn id(&self) -> TxnId {
         self.id
     }

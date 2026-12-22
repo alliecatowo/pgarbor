@@ -523,6 +523,11 @@ impl pgarbor_exec::GucAccess for GucTable {
         let level = inner.levels.len();
         inner.saved.iter().any(|e| e.level == level && !e.local && e.name.eq_ignore_ascii_case(name))
     }
+    fn transaction_boundary(&self, committed: bool) -> Result<pgarbor_core::types::TxnOptions> {
+        self.at_txn_end(committed)?;
+        self.at_txn_start()?;
+        crate::guc_derive::txn_defaults(self)
+    }
     fn push_nest(&self) -> Result<()> {
         self.at_savepoint(NEST_LEVEL)
     }
