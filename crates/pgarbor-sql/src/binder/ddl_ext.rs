@@ -232,6 +232,11 @@ fn comment_address(b: &mut Binder, o: &ObjectRef) -> Result<ObjectAddress> {
                     .lookup_ts_config(&q)?
                     .map(|c| ObjectAddress::new(ObjClass::TsConfig, c.oid))
                     .ok_or_else(|| undefined(format!("text search configuration \"{shown}\" does not exist"))),
+                "LANGUAGE" => env
+                    .snapshot()
+                    .language_by_name(&q.name)
+                    .map(|l| ObjectAddress::new(ObjClass::Language, l.oid))
+                    .ok_or_else(|| undefined(format!("language \"{shown}\" does not exist"))),
                 // PGArbor cannot create these, so none exists.
                 "SERVER" => Err(undefined(format!("server \"{shown}\" does not exist"))),
                 "FOREIGN DATA WRAPPER" => Err(undefined(format!("foreign-data wrapper \"{shown}\" does not exist"))),
@@ -240,6 +245,17 @@ fn comment_address(b: &mut Binder, o: &ObjectRef) -> Result<ObjectAddress> {
         }
         _ => Err(PgError::internal("comment_address: unexpected object kind")),
     }
+}
+
+/// The error of `COMMENT ON FOREIGN TABLE`: PGArbor cannot create foreign tables, so the name is
+/// either missing (42P01) or another kind of relation (42809).
+fn comment_foreign_table(b: &mut Binder, name: &ObjectName) -> Result<PgError> {
+    let q = qname(b, name)?;
+    let env = b.env;
+    Ok(match env.lookup_class(q.schema.as_deref(), &q.name)? {
+        Some(_) => PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("\"{}\" is not a foreign table", q.name)),
+        None => super::ddl_drop::drop_comment_position(env.missing_relation(q.schema.as_deref(), &q.name)),
+    })
 }
 
 fn ext_obj_ref(b: &mut Binder, o: &ObjectRef) -> Result<Option<ExtObjRef>> {
@@ -742,6 +758,9 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
                 _ => None,
             };
             let resolved = match object {
+                ObjectRef::Relation { keyword, name } if keyword == "FOREIGN TABLE" => {
+                    return Err(comment_foreign_table(b, name)?);
+                }
                 ObjectRef::Policy { .. } | ObjectRef::Named { .. } => {
                     Some(ExtObjRef::Address(comment_address(b, object)?))
                 }
