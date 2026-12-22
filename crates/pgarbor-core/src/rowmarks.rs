@@ -38,8 +38,26 @@ pub struct RowMark {
 struct Run {
     last: u64,
     mark: RowMark,
-    /// Row lock of `mark.xmax`. None: the version was deleted or replaced, or `xmax` names a group.
-    lock: Option<LockMode>,
+    holder: Holder,
+}
+
+/// What `mark.xmax` of a run names. Group ids and transaction ids are both small numbers, so the number alone
+/// does not tell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Holder {
+    /// The transaction, which holds this row lock.
+    Lock(LockMode),
+    /// The transaction, which deleted or replaced the version.
+    Ended,
+    /// A group of lockers, with or without a command that ended the version.
+    Group,
+}
+
+/// Transactions that lock one row together, and the number of runs naming them.
+#[derive(Debug)]
+struct Group {
+    members: Vec<(u64, LockMode)>,
+    runs: usize,
 }
 
 #[derive(Debug, Default)]
@@ -49,7 +67,9 @@ struct Inner {
     /// Transactions with marks that have not finished.
     running: HashSet<u64>,
     /// Groups of transactions that lock one row together (PG MultiXact), by group id.
-    groups: HashMap<u64, Vec<(u64, LockMode)>>,
+    groups: HashMap<u64, Group>,
+    /// The id of each group in `groups`.
+    group_ids: HashMap<Vec<(u64, LockMode)>, u64>,
     next_group: u64,
     /// Ended versions of committed transactions: (first transaction id that cannot see them, where).
     dead: VecDeque<(u64, Vec<EndedRun>)>,
@@ -76,24 +96,54 @@ impl Inner {
         (run.last >= slot).then_some(*run)
     }
 
-    fn set(&mut self, key: StorageKey, slot: u64, mark: RowMark, lock: Option<LockMode>) {
+    fn set(&mut self, key: StorageKey, slot: u64, mark: RowMark, holder: Holder) {
+        let new = Run { last: slot, mark, holder };
+        // Before the old mark goes, which may name the same group.
+        self.acquire(&new);
         self.clear(&key, slot, slot);
         let rows = self.rows.entry(key).or_default();
-        let (mut first, mut run) = (slot, Run { last: slot, mark, lock });
-        let same = |other: &Run| other.mark == mark && other.lock == lock;
+        let (mut first, mut run) = (slot, new);
+        let same = |other: &Run| other.mark == mark && other.holder == holder;
+        let mut merged = Vec::new();
         let before = rows.range(..slot).next_back().map(|(k, r)| (*k, *r));
         if let Some((start, _)) = before.filter(|(_, r)| r.last + 1 == slot && same(r)) {
-            rows.remove(&start);
+            merged.extend(rows.remove(&start));
             self.runs -= 1;
             first = start;
         }
         if let Some(next) = slot.checked_add(1).and_then(|s| rows.get(&s).copied().map(|r| (s, r))).filter(|(_, r)| same(r)) {
-            rows.remove(&next.0);
+            merged.extend(rows.remove(&next.0));
             self.runs -= 1;
             run.last = next.1.last;
         }
         rows.insert(first, run);
         self.runs += 1;
+        for gone in &merged {
+            self.release(gone);
+        }
+    }
+
+    /// One more run names the group of `run`, if it names one.
+    fn acquire(&mut self, run: &Run) {
+        if run.holder == Holder::Group {
+            if let Some(group) = self.groups.get_mut(&run.mark.xmax) {
+                group.runs += 1;
+            }
+        }
+    }
+
+    /// `run` is gone. A group no run names any more goes with it.
+    fn release(&mut self, run: &Run) {
+        if run.holder != Holder::Group {
+            return;
+        }
+        let Some(group) = self.groups.get_mut(&run.mark.xmax) else { return };
+        group.runs -= 1;
+        if group.runs == 0 {
+            if let Some(group) = self.groups.remove(&run.mark.xmax) {
+                self.group_ids.remove(&group.members);
+            }
+        }
     }
 
     /// Drop the marks of the slots `first..=last`.
@@ -101,29 +151,40 @@ impl Inner {
         let Some(rows) = self.rows.get_mut(key) else { return };
         let start = rows.range(..=first).next_back().filter(|(_, r)| r.last >= first).map_or(first, |(k, _)| *k);
         let hit: Vec<(u64, Run)> = rows.range(start..=last).map(|(k, r)| (*k, *r)).collect();
-        for (from, run) in hit {
+        let mut kept = Vec::new();
+        for &(from, run) in &hit {
             rows.remove(&from);
             self.runs -= 1;
             if from < first {
-                rows.insert(from, Run { last: first - 1, ..run });
-                self.runs += 1;
+                let head = Run { last: first - 1, ..run };
+                rows.insert(from, head);
+                kept.push(head);
             }
             if run.last > last {
                 rows.insert(last + 1, run);
-                self.runs += 1;
+                kept.push(run);
             }
         }
+        self.runs += kept.len();
         if rows.is_empty() {
             self.rows.remove(key);
+        }
+        for piece in &kept {
+            self.acquire(piece);
+        }
+        for (_, gone) in &hit {
+            self.release(gone);
         }
     }
 
     /// Row locks other transactions still hold on the version, from its mark.
     fn holders(&self, run: Option<Run>) -> Vec<(u64, LockMode)> {
         let Some(run) = run else { return Vec::new() };
-        let mut held = match (run.lock, self.groups.get(&run.mark.xmax)) {
-            (Some(mode), _) => vec![(run.mark.xmax, mode)],
-            (None, Some(group)) if run.mark.cid.is_none() => group.clone(),
+        let mut held = match run.holder {
+            Holder::Lock(mode) => vec![(run.mark.xmax, mode)],
+            Holder::Group if run.mark.cid.is_none() => {
+                self.groups.get(&run.mark.xmax).map_or_else(Vec::new, |g| g.members.clone())
+            }
             _ => Vec::new(),
         };
         held.retain(|(xid, _)| self.running.contains(xid));
@@ -131,11 +192,12 @@ impl Inner {
     }
 
     fn group(&mut self, members: Vec<(u64, LockMode)>) -> u64 {
-        if let Some((id, _)) = self.groups.iter().find(|(_, m)| **m == members) {
+        if let Some(id) = self.group_ids.get(&members) {
             return *id;
         }
         self.next_group += 1;
-        self.groups.insert(self.next_group, members);
+        self.group_ids.insert(members.clone(), self.next_group);
+        self.groups.insert(self.next_group, Group { members, runs: 0 });
         self.next_group
     }
 
@@ -146,16 +208,36 @@ impl Inner {
         }
         let (running, groups) = (&self.running, &self.groups);
         let live = |r: &Run| {
-            running.contains(&r.mark.xmax)
-                || (r.lock.is_none() && groups.get(&r.mark.xmax).is_some_and(|g| g.iter().any(|(x, _)| running.contains(x))))
+            running.contains(&r.mark.xmax) && r.holder != Holder::Group
+                || (r.holder == Holder::Group
+                    && groups.get(&r.mark.xmax).is_some_and(|g| g.members.iter().any(|(x, _)| running.contains(x))))
         };
+        let mut gone = Vec::new();
         for rows in self.rows.values_mut() {
-            rows.retain(|_, r| live(r));
+            rows.retain(|_, r| {
+                let keep = live(r);
+                if !keep {
+                    gone.push(*r);
+                }
+                keep
+            });
         }
         self.rows.retain(|_, rows| !rows.is_empty());
-        self.runs = self.rows.values().map(BTreeMap::len).sum();
-        let used: HashSet<u64> = self.rows.values().flat_map(|rows| rows.values().map(|r| r.mark.xmax)).collect();
-        self.groups.retain(|id, _| used.contains(id));
+        self.runs -= gone.len();
+        for run in &gone {
+            self.release(run);
+        }
+    }
+
+    /// Drop every mark of the storages `gone` picks.
+    fn forget(&mut self, gone: impl Fn(&StorageKey) -> bool) {
+        let keys: Vec<StorageKey> = self.rows.keys().filter(|k| gone(k)).copied().collect();
+        for key in keys {
+            for run in self.rows.remove(&key).into_iter().flat_map(BTreeMap::into_values) {
+                self.runs -= 1;
+                self.release(&run);
+            }
+        }
     }
 }
 
@@ -186,12 +268,12 @@ impl RowMarks {
         held.retain(|(x, _)| *x != xid);
         inner.running.insert(xid);
         if held.is_empty() {
-            return inner.set(key, slot, RowMark { xmax: xid, cid: None }, Some(mode));
+            return inner.set(key, slot, RowMark { xmax: xid, cid: None }, Holder::Lock(mode));
         }
         held.push((xid, mode));
         held.sort_unstable_by_key(|(x, _)| *x);
         let group = inner.group(held);
-        inner.set(key, slot, RowMark { xmax: group, cid: None }, None);
+        inner.set(key, slot, RowMark { xmax: group, cid: None }, Holder::Group);
     }
 
     /// Command `cid` of `xid` deleted or replaced the version. Returns the `xmax` its replacement
@@ -208,14 +290,14 @@ impl RowMarks {
         };
         inner.running.insert(xid);
         held.retain(|(x, _)| *x != xid);
-        let xmax = if held.is_empty() {
-            xid
+        let (xmax, holder) = if held.is_empty() {
+            (xid, Holder::Ended)
         } else {
             held.push((xid, LockMode::ForNoKeyUpdate));
             held.sort_unstable_by_key(|(x, _)| *x);
-            inner.group(held)
+            (inner.group(held), Holder::Group)
         };
-        inner.set(key, slot, RowMark { xmax, cid: Some(cid) }, None);
+        inner.set(key, slot, RowMark { xmax, cid: Some(cid) }, holder);
         inherited
     }
 
@@ -248,16 +330,11 @@ impl RowMarks {
 
     /// The storage no longer exists.
     pub(crate) fn forget_storage(&self, key: &StorageKey) {
-        let mut inner = self.lock();
-        if let Some(rows) = inner.rows.remove(key) {
-            inner.runs -= rows.len();
-        }
+        self.lock().forget(|k| k == key);
     }
 
     pub(crate) fn forget_branch(&self, branch: &BranchId) {
-        let mut inner = self.lock();
-        inner.rows.retain(|k, _| k.branch != *branch);
-        inner.runs = inner.rows.values().map(BTreeMap::len).sum();
+        self.lock().forget(|k| k.branch == *branch);
     }
 }
 
@@ -311,6 +388,33 @@ mod tests {
         marks.finish(&[10, 11], 12, Vec::new());
         marks.lock_version(KEY, 1, 0, 12, &|x| x == 12, LockMode::ForShare);
         assert_eq!(marks.get(&KEY, 1), mark(12, None));
+    }
+
+    #[test]
+    fn a_group_goes_once_no_row_names_it() {
+        let marks = RowMarks::default();
+        let lock = |slot, xid: u64| marks.lock_version(KEY, slot, 0, xid, &|x| x == xid, LockMode::ForShare);
+        lock(1, 10);
+        for xid in 11..100 {
+            lock(1, xid);
+            marks.finish(&[xid], xid + 1, Vec::new());
+        }
+        // One guard: two lock() calls in one expression wait for each other.
+        let count = || {
+            let inner = marks.lock();
+            (inner.groups.len(), inner.group_ids.len())
+        };
+        assert_eq!(count(), (1, 1));
+        // Two rows name one group: it stays until both have moved on.
+        lock(2, 10);
+        lock(1, 100);
+        lock(2, 100);
+        assert_eq!(count(), (1, 1));
+        lock(1, 101);
+        assert_eq!(count(), (2, 2));
+        marks.forget_storage(&KEY);
+        assert_eq!(count(), (0, 0));
+        assert_eq!(marks.lock().runs, 0);
     }
 
     #[test]
