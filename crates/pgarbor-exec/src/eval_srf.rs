@@ -40,6 +40,17 @@ pub type SrfIter = Box<dyn Iterator<Item = Result<Datum>>>;
 
 /// Evaluate arguments and start a SRF (module docs). `result_type` is the call's static type.
 pub fn open_srf(ex: &mut Executor, call: &FuncCallExpr, result_type: TypeId, row: &[Datum]) -> Result<SrfIter> {
+    open_srf_desc(ex, call, result_type, row, None)
+}
+
+/// `open_srf` for a FROM item: `record_desc` is the column definition list of a `record` function.
+pub fn open_srf_desc(
+    ex: &mut Executor,
+    call: &FuncCallExpr,
+    result_type: TypeId,
+    row: &[Datum],
+    record_desc: Option<&[TypeId]>,
+) -> Result<SrfIter> {
     let mut args: Vec<Datum> = Vec::with_capacity(call.args.len());
     let mut arg_types: Vec<TypeId> = Vec::with_capacity(call.args.len());
     for a in &call.args {
@@ -48,8 +59,11 @@ pub fn open_srf(ex: &mut Executor, call: &FuncCallExpr, result_type: TypeId, row
     }
 
     if call.func >= crate::plfunc::FIRST_USER_OID {
-        let out = crate::plfunc::call_user_function(&mut *ex.cx, call.func, args, arg_types, result_type, call.retset)?;
-        return Ok(values_iter(out.into_set()));
+        ex.cx.stmt.record_desc = record_desc.map(<[TypeId]>::to_vec);
+        let out = crate::plfunc::call_user_function(&mut *ex.cx, call.func, args, arg_types, result_type, call.retset);
+        // Not every language reads it, and it must not reach a later call.
+        ex.cx.stmt.record_desc = None;
+        return Ok(values_iter(out?.into_set()));
     }
     let handle = eval_call::resolve_handle(ex, call.func, &call.name)?;
     let proc = handle.proc;
