@@ -211,3 +211,23 @@ fn turkic_lower_case_looks_past_marks_for_the_dot() {
         assert_eq!(got, [wanted], "{input:?}");
     }
 }
+
+#[test]
+fn initcap_titlecases_in_the_language_of_the_collation() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    for (name, locale) in [("tr", "tr-TR"), ("az", "az"), ("nl", "nl-NL"), ("en", "en-US")] {
+        execute(&mut s, &format!("CREATE COLLATION {name} (provider = icu, locale = '{locale}')"));
+    }
+    // PostgreSQL 18.6.
+    let cases = [
+        ("tr", "ISTANBUL izmir iI Ii 1istanbul i9I", "Istanbul \u{130}zmir \u{130}\u{131} Ii 1istanbul \u{130}9\u{131}"),
+        ("az", "istanbul", "\u{130}stanbul"),
+        ("nl", "ijssel iJ Ij IJ aij 1ij ij1", "IJssel IJ IJ IJ Aij 1ij IJ1"),
+        ("en", "istanbul ijssel", "Istanbul Ijssel"),
+    ];
+    for (collation, input, wanted) in cases {
+        let got = lines(&mut s, &format!("SELECT initcap('{input}' COLLATE {collation})"));
+        assert_eq!(got, [wanted], "{collation} {input}");
+    }
+}
