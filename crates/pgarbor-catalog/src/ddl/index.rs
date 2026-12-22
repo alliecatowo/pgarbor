@@ -612,6 +612,13 @@ fn resolve_index_keys(env: &CatalogEnv, rel: &Relation, spec: &IndexSpec) -> Res
     for ks in &spec.keys {
         let key = resolve_key(env, rel, ks, am)?;
         index_am::require_key_rule(env, key.opclass, key.type_id)?;
+        // An access method without an order has no use for ASC/DESC or NULLS FIRST/LAST, even when they
+        // name the default. PG says so only after the key and its operator class are found.
+        if !spec.method.can_order() && (ks.sort_written || ks.nulls_first.is_some()) {
+            let what = if ks.sort_written { "ASC/DESC options" } else { "NULLS FIRST/LAST options" };
+            let name = env.access_method_display_name(am).ok_or_else(|| errors::cache_lookup_failed("access method", am))?;
+            return Err(index_am::unsupported(&name, what));
+        }
         pre.push(key);
     }
     for name in &spec.include {
@@ -674,6 +681,7 @@ mod tests {
             opclass: None,
             collation: None,
             descending: false,
+            sort_written: false,
             nulls_first: None,
         }
     }

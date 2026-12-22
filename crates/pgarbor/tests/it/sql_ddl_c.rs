@@ -57,3 +57,20 @@ fn index_and_identity_errors_name_what_postgresql_names() {
     );
     fails("CREATE TABLE t(a int)", "ALTER TABLE t ADD PRIMARY KEY (zz)", "42703", "column \"zz\" of relation \"t\" does not exist");
 }
+
+#[test]
+fn an_unordered_index_checks_options_and_operator_class_before_sort_order() {
+    fails(
+        "CREATE TABLE t(a int)",
+        "CREATE INDEX ON t USING gist (a DESC)",
+        "42704",
+        "data type integer has no default operator class for access method \"gist\"",
+    );
+    fails(
+        "CREATE TABLE t(a int)",
+        "CREATE INDEX ON t USING brin (a DESC) WITH (fillfactor=50)",
+        "22023",
+        "unrecognized parameter \"fillfactor\"",
+    );
+    fails("CREATE TABLE t(a int)", "CREATE INDEX ON t USING brin (a ASC)", "0A000", "access method \"brin\" does not support ASC/DESC options");
+}

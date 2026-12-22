@@ -237,6 +237,7 @@ fn clone_index(b: &Binder, rel: &Relation, ix: &Index, scope: &[(String, TypeId)
             opclass: Some(k.opclass),
             collation: (k.collation != 0).then_some(k.collation),
             descending: k.descending,
+            sort_written: false,
             nulls_first: Some(k.nulls_first),
         });
     }

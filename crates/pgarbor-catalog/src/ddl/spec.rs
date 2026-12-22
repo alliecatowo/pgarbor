@@ -433,6 +433,8 @@ pub struct IndexKeySpec {
     /// Explicit `COLLATE`; None = column's / expression's collation.
     pub collation: Option<Oid>,
     pub descending: bool,
+    /// `ASC` or `DESC` was written: an access method without an order refuses even the default.
+    pub sort_written: bool,
     /// `NULLS FIRST`/`LAST` explicitly given; None = PG default (NULLS LAST for ASC, FIRST for DESC).
     pub nulls_first: Option<bool>,
 }

@@ -238,6 +238,7 @@ fn exclusion_parts(
             opclass,
             collation,
             descending: matches!(options.sort, Some(OrderBySort::Desc)),
+            sort_written: false,
             nulls_first: options.nulls_first,
         });
         operators.push(applied.op.op);
