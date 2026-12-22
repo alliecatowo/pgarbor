@@ -287,8 +287,21 @@ pub fn default_abbrevs_at(utc_ts: i64) -> Result<Vec<ZoneListing>> {
 pub fn abbrev_at_utc(setting: &TimeZoneSetting, utc_ts: i64) -> Result<String> {
     match setting {
         TimeZoneSetting::Utc => Ok("UTC".to_string()),
-        TimeZoneSetting::Fixed { secs_east, .. } => Ok(abbrev_text(i64::from(*secs_east))),
+        TimeZoneSetting::Fixed { name, secs_east } => Ok(fixed_abbrev(name, i64::from(*secs_east))),
         TimeZoneSetting::Named(name) => Ok(session_zone(name)?.at(unix_seconds(utc_ts)).abbrev.clone()),
+    }
+}
+
+/// The abbreviation of a fixed zone is the one its POSIX spec carries: `<-03>+03` → `-03`,
+/// `UTC+4` → `UTC`, and none at all for a bare offset such as `+05:30`.
+fn fixed_abbrev(name: &str, secs_east: i64) -> String {
+    // `Etc/GMT+3` is a zone file, whose abbreviation is its numeric offset.
+    if name.starts_with("Etc/") {
+        return abbrev_text(secs_east);
+    }
+    match name.strip_prefix('<') {
+        Some(quoted) => quoted.chars().take_while(|c| *c != '>').collect(),
+        None => name.chars().take_while(char::is_ascii_alphabetic).collect(),
     }
 }
 
@@ -728,7 +741,9 @@ mod tests {
         assert_eq!(fixed_offset_setting(-28800).expect("fixed"), fixed("<-08>+08", -28800));
         assert_eq!(fixed_offset_setting(19800).expect("fixed"), fixed("<+05:30>-05:30", 19800));
         assert_eq!(offset_at_utc(&fixed("x", -28800), 0).expect("offset"), -28800);
-        assert_eq!(abbrev_at_utc(&fixed("x", -28800), 0).expect("abbrev"), "-08");
+        assert_eq!(abbrev_at_utc(&fixed("<-08>+08", -28800), 0).expect("abbrev"), "-08");
+        assert_eq!(abbrev_at_utc(&fixed("UTC+4", -14400), 0).expect("abbrev"), "UTC");
+        assert_eq!(abbrev_at_utc(&fixed("+05:30", -19800), 0).expect("abbrev"), "");
         assert_eq!(abbrev_at_utc(&TimeZoneSetting::Utc, 0).expect("abbrev"), "UTC");
     }
 
