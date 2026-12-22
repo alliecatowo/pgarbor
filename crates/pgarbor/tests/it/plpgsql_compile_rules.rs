@@ -91,3 +91,15 @@ fn notices_of_a_statement_that_fails_to_bind_precede_its_error() {
     let notices: Vec<&str> = out.error_notices.iter().map(|n| n.message.as_str()).collect();
     assert_eq!(notices, ["type reference t.a%TYPE converted to integer"]);
 }
+
+#[test]
+fn a_call_inside_an_exception_block_is_atomic() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE PROCEDURE pr() LANGUAGE plpgsql AS $$ BEGIN COMMIT; END $$");
+    for inner in ["CALL pr()", "DO $i$ BEGIN COMMIT; END $i$"] {
+        let sql = format!("DO $$ BEGIN BEGIN {inner}; EXCEPTION WHEN division_by_zero THEN NULL; END; END $$");
+        let err = s.simple_query(&sql).expect_err(inner);
+        assert_eq!((err.sqlstate.code(), err.message.as_str()), ("2D000", "invalid transaction termination"), "{inner}");
+    }
+}
