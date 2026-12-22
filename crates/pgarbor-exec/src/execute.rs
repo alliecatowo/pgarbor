@@ -136,7 +136,7 @@ fn dispatch(
         S::RefreshMatView { view, with_data, concurrently } => {
             ddl_objects::exec_refresh_matview(cx, *view, *with_data, *concurrently)
         }
-        S::Maintenance { kind, targets } => utility::exec_maintenance(cx, *kind, targets),
+        S::Maintenance { kind, targets, locking } => utility::exec_maintenance(cx, *kind, targets, *locking),
         S::Lock(l) => utility::exec_lock(cx, l),
         S::SetConstraints(set) => {
             crate::after::set_constraints(cx, set)?;

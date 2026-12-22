@@ -61,7 +61,7 @@ use crate::diag;
 use crate::extra_stmt::{ExtraStatement, MaintenanceOption, MaintenanceTable, ReindexKind};
 use crate::ir::{
     BoundExecute, BoundExplain, BoundExpr, BoundLock, BoundPrepare, BoundStatement, CoercionForm, ExplainFormat,
-    ExplainOptions, ExprKind, LockMode, MaintenanceKind,
+    ExplainOptions, ExprKind, LockMode, MaintenanceKind, MaintenanceLocking,
 };
 use crate::names::QualName;
 
@@ -718,7 +718,7 @@ pub fn bind_maintenance(b: &mut Binder, stmt: Option<&Statement>, extra: Option<
         }
         Some(ExtraStatement::Cluster { table, index }) => bind_cluster(b, table.as_ref(), index.as_ref()),
         Some(ExtraStatement::Checkpoint) => {
-            Ok(BoundStatement::Maintenance { kind: MaintenanceKind::Checkpoint, targets: Vec::new() })
+            Ok(BoundStatement::Maintenance { kind: MaintenanceKind::Checkpoint, targets: Vec::new(), locking: Default::default() })
         }
         _ => Err(PgError::internal("bind_maintenance called with an unexpected statement")),
     }
@@ -757,7 +757,7 @@ fn bind_vacuum(b: &mut Binder, v: &VacuumStatement) -> Result<BoundStatement> {
             skip_warning(b, &rel.name, "vacuum");
         }
     }
-    Ok(BoundStatement::Maintenance { kind: MaintenanceKind::Vacuum, targets })
+    Ok(BoundStatement::Maintenance { kind: MaintenanceKind::Vacuum, targets, locking: Default::default() })
 }
 
 /// `ANALYZE [table [(column, ...)]]`.
@@ -799,7 +799,7 @@ fn bind_analyze(b: &mut Binder, a: &Analyze) -> Result<BoundStatement> {
             skip_warning(b, &rel.name, "analyze");
         }
     }
-    Ok(BoundStatement::Maintenance { kind: MaintenanceKind::Analyze, targets })
+    Ok(BoundStatement::Maintenance { kind: MaintenanceKind::Analyze, targets, locking: Default::default() })
 }
 
 /// Options of `ANALYZE (...)` and `VACUUM (...)` accepted by PG's `ExecVacuum` (names are upper-cased).
@@ -826,7 +826,7 @@ const VACUUM_OPTIONS: &[&str] = &[
 /// values (42601), then the column lists. Maintenance has no physical effect in PGArbor, so an option changes
 /// the result only where it would change what the statement does: `VERBOSE` writes one INFO line per table
 /// (the statistics lines PG adds after it are not produced), `VACUUM ANALYZE` runs as VACUUM, and
-/// `SKIP_LOCKED` is not implemented (0A000, EXE-39).
+/// `SKIP_LOCKED` travels to the executor, which takes the table locks.
 pub fn bind_maintenance_options(
     b: &mut Binder,
     vacuum: bool,
@@ -954,13 +954,8 @@ pub fn bind_maintenance_options(
             skip_warning(b, &rel.name, if vacuum { "vacuum" } else { "analyze" });
         }
     }
-    // Unimplemented locking options come after the table and column lookups, as PG's vacuum() does them after
-    // ExecVacuum has checked the option values; a missing relation is still reported as 42P01.
-    if skip_locked {
-        return Err(PgError::unimplemented("SQL-41", "SKIP_LOCKED"));
-    }
     let kind = if vacuum { MaintenanceKind::Vacuum } else { MaintenanceKind::Analyze };
-    Ok(BoundStatement::Maintenance { kind, targets })
+    Ok(BoundStatement::Maintenance { kind, targets, locking: MaintenanceLocking { full, skip_locked } })
 }
 
 /// `PARALLEL n` (PG `ExecVacuum`): a value is required, read as an integer (`defGetInt32`) and must lie in
@@ -1122,7 +1117,7 @@ fn bind_reindex(b: &mut Binder, kind: ReindexKind, name: Option<&ObjectName>, co
         }
     };
     let kind = if concurrently { MaintenanceKind::ReindexConcurrently } else { MaintenanceKind::Reindex };
-    Ok(BoundStatement::Maintenance { kind, targets })
+    Ok(BoundStatement::Maintenance { kind, targets, locking: Default::default() })
 }
 
 /// CLUSTER [table [USING index]]. Plain `CLUSTER table` needs a previously clustered index
@@ -1179,7 +1174,7 @@ fn bind_cluster(b: &mut Binder, table: Option<&ObjectName>, index: Option<&Ident
             }
         }
     }
-    Ok(BoundStatement::Maintenance { kind: MaintenanceKind::Cluster, targets })
+    Ok(BoundStatement::Maintenance { kind: MaintenanceKind::Cluster, targets, locking: Default::default() })
 }
 
 // ---------------------------------------------------------------------------------------------

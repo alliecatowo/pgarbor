@@ -24,7 +24,7 @@ use pgarbor_catalog::snapshot::{CatalogSnapshot, ClassRef};
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
 use pgarbor_types::{Datum, TypeId};
 use pgarbor_core::{LockMode as CoreLockMode, WaitPolicy};
-use pgarbor_sql::ir::{BoundCall, BoundDo, BoundLock, LockMode, MaintenanceKind};
+use pgarbor_sql::ir::{BoundCall, BoundDo, BoundLock, LockMode, MaintenanceKind, MaintenanceLocking};
 
 use crate::index_method::brin;
 use crate::context::ExecContext;
@@ -190,17 +190,17 @@ pub fn procedure_txn_control(cx: &mut ExecContext, commit: bool, chain: bool) ->
     Err(PgError::unimplemented("EXE-39", "transaction control inside procedures"))
 }
 
-pub fn exec_maintenance(cx: &mut ExecContext, kind: MaintenanceKind, targets: &[Oid]) -> Result<ExecResult> {
-    // PG: ANALYZE and VACUUM take SHARE UPDATE EXCLUSIVE, CLUSTER ACCESS EXCLUSIVE.
-    let mode = match kind {
-        MaintenanceKind::Vacuum | MaintenanceKind::Analyze => Some(CoreLockMode::ShareUpdateExclusive),
-        MaintenanceKind::Cluster => Some(CoreLockMode::AccessExclusive),
-        _ => None,
-    };
-    if let Some(mode) = mode {
-        for &oid in targets {
-            crate::rel_locks::lock_relation(cx, oid, mode)?;
-        }
+pub fn exec_maintenance(
+    cx: &mut ExecContext,
+    kind: MaintenanceKind,
+    targets: &[Oid],
+    locking: MaintenanceLocking,
+) -> Result<ExecResult> {
+    let targets = &lock_targets(cx, kind, targets, locking)?;
+    // Every named table was skipped: an empty list must not mean "every table".
+    if targets.is_empty() && locking.skip_locked {
+        let tag = if kind == MaintenanceKind::Analyze { "ANALYZE" } else { "VACUUM" };
+        return Ok(ExecResult::command(tag));
     }
     match kind {
         MaintenanceKind::Vacuum => vacuum(cx, targets),
@@ -212,6 +212,39 @@ pub fn exec_maintenance(cx: &mut ExecContext, kind: MaintenanceKind, targets: &[
         }
         MaintenanceKind::Reindex | MaintenanceKind::ReindexConcurrently => reindex(cx, targets),
     }
+}
+
+/// The table locks of a maintenance command: ANALYZE and VACUUM take SHARE UPDATE EXCLUSIVE,
+/// VACUUM FULL and CLUSTER ACCESS EXCLUSIVE. Returns the targets to work on: with `SKIP_LOCKED`
+/// (PG `vacuum_open_relation`) a table that cannot be locked at once is dropped with a warning.
+fn lock_targets(
+    cx: &mut ExecContext,
+    kind: MaintenanceKind,
+    targets: &[Oid],
+    locking: MaintenanceLocking,
+) -> Result<Vec<Oid>> {
+    let (mode, verb) = match kind {
+        MaintenanceKind::Vacuum if locking.full => (CoreLockMode::AccessExclusive, "vacuum"),
+        MaintenanceKind::Vacuum => (CoreLockMode::ShareUpdateExclusive, "vacuum"),
+        MaintenanceKind::Analyze => (CoreLockMode::ShareUpdateExclusive, "analyze"),
+        MaintenanceKind::Cluster => (CoreLockMode::AccessExclusive, "cluster"),
+        _ => return Ok(targets.to_vec()),
+    };
+    let mut locked = Vec::with_capacity(targets.len());
+    for &oid in targets {
+        if !locking.skip_locked {
+            crate::rel_locks::lock_relation(cx, oid, mode)?;
+        } else if !cx.txn.lock_relation(oid, mode, WaitPolicy::NoWait)? {
+            let name = cx.se.env.snapshot().relation(oid).map(|r| r.name.clone()).unwrap_or_default();
+            cx.notice(
+                PgError::new(SqlState::LOCK_NOT_AVAILABLE, format!("skipping {verb} of \"{name}\" --- lock not available"))
+                    .with_severity(Severity::Warning),
+            );
+            continue;
+        }
+        locked.push(oid);
+    }
+    Ok(locked)
 }
 
 /// VACUUM: there are no dead rows to remove (core reclaims old versions), so what is left is
@@ -602,10 +635,10 @@ mod tests {
         let s = NoServices;
         let se = SessionEnv::new(env, IoConfig::default(), &g, &s, &cell, 0, 0);
         let mut cx = ExecContext::new(&mut txn, se);
-        assert_eq!(exec_maintenance(&mut cx, MaintenanceKind::Vacuum, &[]).unwrap().tag(), "VACUUM");
-        assert_eq!(exec_maintenance(&mut cx, MaintenanceKind::Analyze, &[]).unwrap().tag(), "ANALYZE");
-        assert_eq!(exec_maintenance(&mut cx, MaintenanceKind::Cluster, &[]).unwrap().tag(), "CLUSTER");
-        assert_eq!(exec_maintenance(&mut cx, MaintenanceKind::Checkpoint, &[]).unwrap().tag(), "CHECKPOINT");
+        assert_eq!(exec_maintenance(&mut cx, MaintenanceKind::Vacuum, &[], Default::default()).unwrap().tag(), "VACUUM");
+        assert_eq!(exec_maintenance(&mut cx, MaintenanceKind::Analyze, &[], Default::default()).unwrap().tag(), "ANALYZE");
+        assert_eq!(exec_maintenance(&mut cx, MaintenanceKind::Cluster, &[], Default::default()).unwrap().tag(), "CLUSTER");
+        assert_eq!(exec_maintenance(&mut cx, MaintenanceKind::Checkpoint, &[], Default::default()).unwrap().tag(), "CHECKPOINT");
     }
 
     #[test]
@@ -617,7 +650,7 @@ mod tests {
         let s = NoServices;
         let se = SessionEnv::new(env, IoConfig::default(), &g, &s, &cell, 0, 0);
         let mut cx = ExecContext::new(&mut txn, se);
-        assert_eq!(exec_maintenance(&mut cx, MaintenanceKind::Reindex, &[]).unwrap().tag(), "REINDEX");
+        assert_eq!(exec_maintenance(&mut cx, MaintenanceKind::Reindex, &[], Default::default()).unwrap().tag(), "REINDEX");
     }
 
     #[test]
@@ -629,7 +662,7 @@ mod tests {
         let s = NoServices;
         let se = SessionEnv::new(env, IoConfig::default(), &g, &s, &cell, 0, 0);
         let mut cx = ExecContext::new(&mut txn, se);
-        assert!(exec_maintenance(&mut cx, MaintenanceKind::Reindex, &[999_999]).is_err());
+        assert!(exec_maintenance(&mut cx, MaintenanceKind::Reindex, &[999_999], Default::default()).is_err());
     }
 
     #[test]

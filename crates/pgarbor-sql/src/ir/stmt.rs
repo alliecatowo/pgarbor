@@ -899,6 +899,16 @@ pub struct BoundCall {
     pub args: Vec<BoundExpr>,
 }
 
+/// The options of VACUUM / ANALYZE that change which table lock is taken and how.
+// CONTRACT
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MaintenanceLocking {
+    /// `VACUUM (FULL)`: ACCESS EXCLUSIVE instead of SHARE UPDATE EXCLUSIVE.
+    pub full: bool,
+    /// `SKIP_LOCKED`: a table whose lock is taken is left out with a warning.
+    pub skip_locked: bool,
+}
+
 /// Maintenance commands PGArbor accepts without doing physical work.
 // CONTRACT
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -979,7 +989,7 @@ pub enum BoundStatement {
     ReassignOwned { old_roles: Vec<Oid>, new_owner: Oid },
     DropOwned { roles: Vec<Oid>, cascade: bool },
     RefreshMatView { view: Oid, with_data: bool, concurrently: bool },
-    Maintenance { kind: MaintenanceKind, targets: Vec<Oid> },
+    Maintenance { kind: MaintenanceKind, targets: Vec<Oid>, locking: MaintenanceLocking },
 
     // --- session / transaction / utility ---
     Transaction(TransactionStmt),
