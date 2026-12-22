@@ -174,6 +174,10 @@ impl Interp {
         let (ptypes, pvalues) = self.param_values();
         let dynhook: Rc<dyn PlVarHook> = hook.clone();
         let bound = spi::bind(cx, &raws[0], &ptypes, Some(dynhook)).map_err(|e| decorate(e, true))?;
+        // A transaction statement is refused before it runs, so the error carries no `SQL statement` line.
+        if matches!(bound.statement, BoundStatement::Transaction(_)) {
+            return Err(spi::unsupported_transaction_command());
+        }
         check(&bound.statement).map_err(|e| decorate(e, true))?;
         self.last_refs = hook.referenced();
         let simple = is_simple(&bound.statement);
