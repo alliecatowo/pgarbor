@@ -36,8 +36,9 @@ use pgarbor_types::physical::{
 use pgarbor_types::Datum;
 
 use crate::context::ExecContext;
-use crate::runtime::Executor;
-use crate::tabledesc::{IndexDesc, TableDesc};
+use crate::rowstore::HeapCursor;
+use crate::runtime::{Executor, Runtime};
+use crate::tabledesc::{self, IndexDesc, TableDesc};
 use crate::txn::kv_scan_vec;
 
 const PREFIX: &[u8; 8] = b"\0\0\0\x03spc:";
@@ -222,7 +223,7 @@ impl SpaceMap {
     }
 }
 
-/// An index that has more pages than its entries need.
+/// An index that may have more pages than its entries need.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct IndexSpace {
     pages: u32,
@@ -902,15 +903,30 @@ pub(crate) fn forget(cx: &mut ExecContext, relation: Oid, latest: bool) -> Resul
     }
 }
 
-/// `index` was just built from the live rows of `table`: it has no entries of rows that are dead now.
-pub(crate) fn index_built(cx: &mut ExecContext, table: Oid, index: Oid) -> Result<()> {
-    let mut dead = DeadRows::new(table);
-    let mut missing = 0u64;
-    while let Some((_, row)) = dead.next(cx)? {
-        // An update that needed no entry when it ran counts too: `Survey` may place it on another page.
-        missing = missing.saturating_add(row.entries.max(u64::from(row.versions > 0)).saturating_add(row.left));
+/// The dead entries the size of an index of `table` counts now. An index built now has none of them.
+pub(crate) fn dead_entries(cx: &mut ExecContext, table: Oid) -> Result<u64> {
+    if DeadRows::new(table).peek(cx)?.is_none() {
+        return Ok(0);
     }
-    IndexSpace { pages: 0, missing }.write(cx, index)
+    // Which rows left an entry depends on where the rows are: replay the table, as a measurement does.
+    let td = tabledesc::build_table_desc(&cx.se, table)?;
+    let columns = stored_columns(&td);
+    let mut rt = Runtime::default();
+    let mut ex = Executor::new(&mut rt, cx);
+    let mut survey = Survey::open(ex.cx, &td)?;
+    let mut cursor = HeapCursor::new(table);
+    let mut ticks = 0u32;
+    while let Some((rowid, row)) = cursor.next(&mut ex, &td, None)? {
+        ex.tick(&mut ticks)?;
+        let (size, chunks) = stored_row(&ex.se().env, &columns, &row)?;
+        survey.row(ex.cx, rowid, size, chunks)?;
+    }
+    Ok(survey.finish(ex.cx)?.found.dead_entries)
+}
+
+/// `index` was just built from the live rows, in `pages` pages, when the table had `missing` dead entries.
+pub(crate) fn index_built(cx: &mut ExecContext, index: Oid, pages: u32, missing: u64) -> Result<()> {
+    IndexSpace { pages, missing }.write(cx, index)
 }
 
 fn fillfactor(options: &[String]) -> u32 {

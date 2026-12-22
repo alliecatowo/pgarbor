@@ -584,6 +584,16 @@ impl<'a> CatalogTxn<'a> {
                 let db = d.databases.get(&addr.oid)?;
                 (db.owner, AclObject::Database, db.name.clone(), db.acl.clone())
             }
+            ObjClass::Language | ObjClass::ForeignDataWrapper | ObjClass::ForeignServer => {
+                match d.ext.get(&addr.oid)? {
+                    ExtObject::Language(l) => (l.owner, AclObject::Language, l.name.clone(), l.acl.clone()),
+                    ExtObject::ForeignDataWrapper(w) => {
+                        (w.owner, AclObject::ForeignDataWrapper, w.name.clone(), w.acl.clone())
+                    }
+                    ExtObject::ForeignServer(s) => (s.owner, AclObject::ForeignServer, s.name.clone(), s.acl.clone()),
+                    _ => return None,
+                }
+            }
             ObjClass::ParameterAcl => {
                 let p = d.parameter_acls.get(&addr.oid)?;
                 (builtin::BOOTSTRAP_SUPERUSER, AclObject::Parameter, p.name.clone(), Some(p.acl.clone()))
@@ -625,6 +635,19 @@ impl<'a> CatalogTxn<'a> {
                 d.acl = acl;
                 Ok(())
             }),
+            ObjClass::Language | ObjClass::ForeignDataWrapper | ObjClass::ForeignServer => {
+                let mut object = self.data().ext.get(&addr.oid).cloned();
+                match &mut object {
+                    Some(ExtObject::Language(l)) => l.acl = acl,
+                    Some(ExtObject::ForeignDataWrapper(w)) => w.acl = acl,
+                    Some(ExtObject::ForeignServer(s)) => s.acl = acl,
+                    _ => return Err(errors::cache_lookup_failed("object", addr.oid)),
+                }
+                match object {
+                    Some(object) => self.put_ext(object),
+                    None => Ok(()),
+                }
+            }
             ObjClass::ParameterAcl => {
                 let name = self.data().parameter_acls.get(&addr.oid).map(|p| p.name.clone());
                 let name = name.ok_or_else(|| errors::cache_lookup_failed("parameter ACL", addr.oid))?;

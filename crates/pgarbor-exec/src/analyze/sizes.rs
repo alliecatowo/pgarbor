@@ -132,7 +132,16 @@ fn change(cx: &mut ExecContext, table: Oid, f: impl FnOnce(&mut RelationStats)) 
 /// Indexes of `table` were built; its own estimates stay (PG leaves them alone with autovacuum off).
 pub(crate) fn record_builds(cx: &mut ExecContext, table: Oid, built: &[BuiltIndex], origin: Origin) -> Result<()> {
     change(cx, table, |s| built.iter().for_each(|b| put_built(s, b, origin)))?;
-    built.iter().try_for_each(|b| heap_space::index_built(cx, table, b.index))
+    let missing = heap_space::dead_entries(cx, table)?;
+    built.iter().try_for_each(|b| {
+        // A btree keeps the pages of its build until it is built again.
+        let pages = match b.method {
+            IndexMethod::Brin => 0,
+            _ if b.entries == 0 => 0,
+            _ => u32::try_from(index_pages(b.method, b.entries, b.key_size)).unwrap_or(0),
+        };
+        heap_space::index_built(cx, b.index, pages, missing)
+    })
 }
 
 /// ALTER TABLE gave `table` new storage, whose rows were not counted, and rebuilt its indexes.

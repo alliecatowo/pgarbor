@@ -581,6 +581,14 @@ fn token_bytes(src: &SourceMap, span: &Span) -> Result<(usize, usize)> {
     }
 }
 
+/// `toast` in any case, or quoted as exactly that.
+fn is_toast_namespace(t: &Token) -> bool {
+    matches!(t, Token::Word(w) if match w.quote_style {
+        None => w.value.eq_ignore_ascii_case("toast"),
+        Some(quote) => quote == '"' && w.value == "toast",
+    })
+}
+
 /// The storage parameters `toast.name` of CREATE TABLE's `WITH (..)` and of ALTER TABLE's `SET (..)` and
 /// `RESET (..)` actions (not of a parenthesis after those words in a query or an expression):
 /// sqlparser 0.63 takes only a plain name there, so the three tokens become one quoted name.
@@ -621,7 +629,7 @@ fn toast_storage_parameters(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
                     list_depth = None;
                 }
             }
-            Token::Period if list_depth == Some(depth) && k > 1 && word(k - 1).as_deref() == Some("TOAST") => {
+            Token::Period if list_depth == Some(depth) && k > 1 && is_toast_namespace(&toks[sig[k - 1]].token) => {
                 let starts_item = matches!(toks[sig[k - 2]].token, Token::LParen | Token::Comma);
                 if let (true, Some(&next)) = (starts_item, sig.get(k + 1)) {
                     if let Token::Word(name) = &toks[next].token {

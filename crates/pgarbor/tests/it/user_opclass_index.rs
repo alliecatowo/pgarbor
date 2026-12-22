@@ -1,5 +1,9 @@
 //! Indexes on user operator classes: the comparison or hash function of the class decides what the
 //! index finds, in which order, and what a unique index refuses.
+use std::sync::{mpsc, Arc};
+use std::thread;
+use std::time::Duration;
+
 use pgarbor::{Database, Session, SessionOptions, StatementResult};
 
 fn session(db: &Database) -> Session {
@@ -156,4 +160,263 @@ fn a_built_in_key_beside_a_user_class_keeps_its_collation() {
     let plan = column(&mut s, "EXPLAIN (COSTS OFF) SELECT s FROM u WHERE v |=| 1");
     assert!(plan.starts_with("Index Scan using u_i on u"), "{plan}");
     assert_eq!(column(&mut s, "SELECT s FROM u WHERE v |=| 1"), "a A b B");
+}
+
+/// Run `insert` while another transaction holds the row it conflicts with, then let that transaction run
+/// `meanwhile` and commit.
+fn insert_against_a_locked_row(meanwhile: &str, insert: &'static str) -> String {
+    let db = Arc::new(Database::in_memory().expect("database"));
+    let mut a = session(&db);
+    run(&mut a, ABS_CLASS);
+    run(&mut a, "DELETE FROM t WHERE id = 6; CREATE UNIQUE INDEX t_abs ON t (v abs_ops); SET lock_timeout = '10s'");
+    run(&mut a, "BEGIN; SELECT * FROM t WHERE id = 1 FOR UPDATE");
+    let (done, finished) = mpsc::channel();
+    let writer = db.clone();
+    let b = thread::spawn(move || {
+        let mut b = session(&writer);
+        run(&mut b, "SET lock_timeout = '10s'");
+        run(&mut b, insert);
+        done.send(()).expect("receiver");
+    });
+    assert!(finished.recv_timeout(Duration::from_millis(500)).is_err(), "the insert must wait for the row");
+    run(&mut a, meanwhile);
+    run(&mut a, "COMMIT");
+    b.join().expect("the waiting insert");
+    column(&mut a, "SELECT id::text || ':' || v::text FROM t WHERE abs(v) IN (3, 100) ORDER BY id")
+}
+
+/// The wait for the conflicting row must not keep other writers out of the index. Results from
+/// PostgreSQL 18.6.
+#[test]
+fn on_conflict_waits_for_the_row_without_the_index_lock() {
+    let update = "INSERT INTO t VALUES (50, -3) ON CONFLICT (v) DO UPDATE SET id = t.id + 100";
+    assert_eq!(insert_against_a_locked_row("INSERT INTO t VALUES (9, 100)", update), "9:100 101:3");
+    assert_eq!(insert_against_a_locked_row("DELETE FROM t WHERE id = 1", update), "50:-3");
+    // A new key frees the old one.
+    assert_eq!(insert_against_a_locked_row("UPDATE t SET v = 100 WHERE id = 1", update), "1:100 50:-3");
+    let nothing = "INSERT INTO t VALUES (50, -3) ON CONFLICT DO NOTHING";
+    assert_eq!(insert_against_a_locked_row("INSERT INTO t VALUES (9, 100)", nothing), "1:3 9:100");
+}
+
+/// An insert that waits for the writer removing a key of one unique index must not keep other writers
+/// out of the compared indexes it found free before. Results from PostgreSQL 18.6.
+#[test]
+fn a_blocked_insert_waits_without_the_locks_of_earlier_indexes() {
+    let db = Database::in_memory().expect("database");
+    let mut a = session(&db);
+    run(&mut a, ABS_CLASS);
+    run(&mut a, "DROP TABLE t; CREATE TABLE t (a int, b int, c int, CONSTRAINT t_c EXCLUDE USING btree (c WITH =));
+        CREATE UNIQUE INDEX t_a ON t (a abs_ops); CREATE UNIQUE INDEX t_b ON t (b abs_ops);
+        INSERT INTO t VALUES (1, 1, 1); SET lock_timeout = '10s'");
+    run(&mut a, "BEGIN; DELETE FROM t WHERE abs(b) = 1");
+    let insert = "INSERT INTO t VALUES (5, -1, 5) ON CONFLICT ON CONSTRAINT t_c DO NOTHING";
+    // A session stays on its thread, so the insert that waits has one of its own.
+    thread::scope(|threads| {
+        let waiting = threads.spawn(|| {
+            let mut b = session(&db);
+            run(&mut b, "SET lock_timeout = '10s'");
+            run(&mut b, insert);
+        });
+        thread::sleep(Duration::from_millis(500));
+        assert!(!waiting.is_finished(), "the insert must wait for the delete");
+        run(&mut a, "INSERT INTO t VALUES (7, 9, 9)");
+        run(&mut a, "COMMIT");
+        waiting.join().expect("the waiting insert");
+    });
+    assert_eq!(column(&mut a, "SELECT a::text FROM t ORDER BY a"), "5 7");
+}
+
+/// citext has a key encoding of its own, which a class with another equality must not use.
+#[test]
+fn a_hash_class_on_an_extension_type_hashes_with_its_function() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db);
+    run(
+        &mut s,
+        "CREATE EXTENSION citext;
+         CREATE FUNCTION ns_eq(citext, citext) RETURNS bool LANGUAGE plpgsql IMMUTABLE STRICT
+           AS $$ BEGIN RETURN replace($1::text, ' ', '') = replace($2::text, ' ', ''); END $$;
+         CREATE FUNCTION ns_hash(citext) RETURNS int4 LANGUAGE sql IMMUTABLE STRICT
+           AS $$ SELECT hashtext(replace($1::text, ' ', '')) $$;
+         CREATE OPERATOR === (leftarg = citext, rightarg = citext, procedure = ns_eq, commutator = ===);
+         CREATE OPERATOR CLASS ns_ops FOR TYPE citext USING hash AS OPERATOR 1 ===, FUNCTION 1 ns_hash(citext);
+         CREATE TABLE c (v citext);
+         INSERT INTO c VALUES ('a b'), ('ab'), ('AB'), ('c');
+         CREATE INDEX c_ns ON c USING hash (v ns_ops);
+         CREATE INDEX c_default ON c USING hash (v);
+         SET enable_seqscan = off",
+    );
+    // PostgreSQL 18.6: the class compares as text does, the default one of citext without case.
+    assert_eq!(column(&mut s, "SELECT v::text FROM c WHERE v === 'ab' ORDER BY v::text COLLATE \"C\""), "a b ab");
+    assert_eq!(column(&mut s, "SELECT v::text FROM c WHERE v = 'Ab' ORDER BY v::text COLLATE \"C\""), "AB ab");
+}
+
+/// PostgreSQL calls the comparison function with the collation of the index key, which the body of a
+/// user-defined function cannot learn here: such an index is refused, not built in another order.
+#[test]
+fn a_comparison_function_of_the_user_is_refused_under_an_icu_collation() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db);
+    run(
+        &mut s,
+        "CREATE FUNCTION my_cmp(text, text) RETURNS int4 LANGUAGE sql IMMUTABLE STRICT
+             AS 'SELECT CASE WHEN $1 < $2 THEN -1 WHEN $1 = $2 THEN 0 ELSE 1 END';
+         CREATE OPERATOR CLASS my_text_ops FOR TYPE text USING btree AS OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =,
+             OPERATOR 4 >=, OPERATOR 5 >, FUNCTION 1 my_cmp(text, text);
+         CREATE TABLE t (s text);
+         INSERT INTO t VALUES ('b'), ('a'), ('B')",
+    );
+    let (code, message) = failure(&mut s, "CREATE INDEX t_s ON t (s COLLATE \"en-x-icu\" my_text_ops)");
+    assert_eq!(code, "0A000", "{message}");
+    // The refused index leaves nothing behind, and code point order needs no collation.
+    run(&mut s, "CREATE INDEX t_s ON t (s COLLATE \"C\" my_text_ops); SET enable_seqscan = off");
+    assert_eq!(column(&mut s, "SELECT s FROM t ORDER BY s COLLATE \"C\""), "B a b");
+}
+
+/// A default class of an enum is not the builtin enum order under another name: the index is ordered by
+/// its comparison function. Results from PostgreSQL 18.6.
+#[test]
+fn a_default_enum_class_orders_the_index_with_its_own_function() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db);
+    run(&mut s, "
+        CREATE TYPE mood AS ENUM ('a', 'b', 'c');
+        CREATE FUNCTION rcmp(mood, mood) RETURNS int4 LANGUAGE sql IMMUTABLE STRICT AS 'SELECT enum_cmp($2, $1)';
+        CREATE FUNCTION rlt(mood, mood) RETURNS bool LANGUAGE sql IMMUTABLE STRICT AS 'SELECT enum_gt($1, $2)';
+        CREATE FUNCTION req(mood, mood) RETURNS bool LANGUAGE sql IMMUTABLE STRICT AS 'SELECT enum_eq($1, $2)';
+        CREATE FUNCTION rgt(mood, mood) RETURNS bool LANGUAGE sql IMMUTABLE STRICT AS 'SELECT enum_lt($1, $2)';
+        CREATE OPERATOR <<< (leftarg = mood, rightarg = mood, procedure = rlt, commutator = >>>);
+        CREATE OPERATOR === (leftarg = mood, rightarg = mood, procedure = req, commutator = ===);
+        CREATE OPERATOR >>> (leftarg = mood, rightarg = mood, procedure = rgt, commutator = <<<);
+        CREATE OPERATOR CLASS rmood DEFAULT FOR TYPE mood USING btree AS
+            OPERATOR 1 <<<, OPERATOR 3 ===, OPERATOR 5 >>>, FUNCTION 1 rcmp(mood, mood);
+        CREATE TABLE t (m mood);
+        INSERT INTO t VALUES ('b'), ('c'), ('a');
+        CREATE INDEX t_m ON t (m);
+        SET enable_seqscan = off; SET enable_bitmapscan = off");
+    assert_eq!(column(&mut s, "SELECT m::text AS s FROM t ORDER BY m USING <<<"), "c b a");
+    assert_eq!(column(&mut s, "SELECT m::text FROM t WHERE m >>> 'c'"), "b a");
+    // Range values compare in enum order, which this class does not have.
+    assert_eq!(failure(&mut s, "CREATE TYPE mood_range AS RANGE (subtype = mood)").0, "0A000");
+}
+
+/// The bytes of two equal keys differ, so no key lock keeps a writer of the second apart from the
+/// remover of the first: the check waits for the remover. Results from PostgreSQL 18.6.
+#[test]
+fn a_unique_check_waits_for_the_writer_that_removes_the_equal_key() {
+    for (remove, end, taken) in [
+        ("DELETE FROM t", "COMMIT", false),
+        ("DELETE FROM t", "ROLLBACK", true),
+        ("UPDATE t SET v = 7", "COMMIT", false),
+    ] {
+        for arbitrate in ["", " ON CONFLICT DO NOTHING"] {
+            let db = Database::in_memory().expect("database");
+            let mut a = session(&db);
+            run(&mut a, ABS_CLASS);
+            run(&mut a, "DELETE FROM t; INSERT INTO t VALUES (1, 1); CREATE UNIQUE INDEX t_abs ON t (v abs_ops)");
+            run(&mut a, &format!("BEGIN; {remove}"));
+            let mut b = session(&db);
+            let insert = format!("INSERT INTO t VALUES (2, -1){arbitrate}");
+            run(&mut b, "SET lock_timeout = '50ms'");
+            assert_eq!(failure(&mut b, &insert).0, "55P03", "{remove} {arbitrate}");
+            // A session stays on its thread, so the writer that is let wait has one of its own.
+            let outcome = std::thread::scope(|threads| {
+                let writer = threads.spawn(|| session(&db).simple_query(&insert).map(drop).map_err(|e| e.sqlstate.code().to_string()));
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                run(&mut a, end);
+                writer.join().expect("writer")
+            });
+            let expected = if taken && arbitrate.is_empty() { Err("23505".to_string()) } else { Ok(()) };
+            assert_eq!(outcome, expected, "{remove} {end} {arbitrate}");
+            let rows = column(&mut a, "SELECT id::text FROM t ORDER BY id");
+            assert_eq!(rows.contains('2'), !taken, "{remove} {end} {arbitrate}: {rows}");
+        }
+    }
+}
+
+/// A write calls the comparison function on the new key. Results from PostgreSQL 18.6.
+#[test]
+fn a_write_fails_when_the_comparison_function_rejects_the_key() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db);
+    run(&mut s, "CREATE FUNCTION num_lt(text, text) RETURNS bool LANGUAGE sql IMMUTABLE STRICT AS 'SELECT $1::int4 < $2::int4';
+        CREATE FUNCTION num_cmp(text, text) RETURNS int4 LANGUAGE sql IMMUTABLE STRICT AS 'SELECT $1::int4 - $2::int4';
+        CREATE OPERATOR |<| (leftarg = text, rightarg = text, procedure = num_lt);
+        CREATE OPERATOR CLASS num_ops FOR TYPE text USING btree AS OPERATOR 1 |<|, FUNCTION 1 num_cmp(text, text);
+        CREATE TABLE n (v text); CREATE INDEX ON n (v num_ops); INSERT INTO n VALUES (NULL), ('1')");
+    for sql in ["INSERT INTO n VALUES ('x')", "UPDATE n SET v = 'x' WHERE v = '1'"] {
+        assert_eq!(failure(&mut s, sql).0, "22P02", "{sql}");
+    }
+    assert_eq!(column(&mut s, "SELECT v FROM n"), "NULL 1");
+}
+
+/// A column that is a key twice is compared by the class of each key. Results from PostgreSQL 18.6.
+#[test]
+fn a_repeated_column_is_matched_by_the_class_of_each_key() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db);
+    run(&mut s, "CREATE FUNCTION rev_cmp(int4, int4) RETURNS int4 LANGUAGE sql IMMUTABLE STRICT AS 'SELECT btint4cmp($2, $1)';
+        CREATE OPERATOR CLASS rev_ops FOR TYPE int4 USING btree AS
+            OPERATOR 1 >, OPERATOR 2 >=, OPERATOR 3 =, OPERATOR 4 <=, OPERATOR 5 <, FUNCTION 1 rev_cmp(int4, int4);
+        CREATE TABLE r (a int4); INSERT INTO r VALUES (5), (10); CREATE INDEX ON r (a, a rev_ops);
+        SET enable_seqscan = off; SET enable_bitmapscan = off");
+    assert_eq!(column(&mut s, "SELECT a::text FROM r WHERE a = 5 AND a < 10"), "5");
+    assert_eq!(column(&mut s, "SELECT a::text FROM r WHERE a = 10 AND a > 5"), "10");
+}
+
+/// A unique index keeps apart only the writers of equal keys: an insert that waits for the writer
+/// removing an equal key keeps none of its writer's earlier keys from blocking anyone else. Results
+/// from PostgreSQL 18.6.
+#[test]
+fn an_uncommitted_insert_holds_only_its_own_key() {
+    let db = Database::in_memory().expect("database");
+    let mut b = session(&db);
+    run(&mut b, ABS_CLASS);
+    run(&mut b, "DELETE FROM t; INSERT INTO t VALUES (1, 1); CREATE UNIQUE INDEX t_abs ON t (v abs_ops)");
+    run(&mut b, "SET lock_timeout = '10s'; BEGIN; DELETE FROM t WHERE id = 1");
+    let (inserted, first) = mpsc::channel();
+    // A session stays on its thread, so the insert that waits has one of its own.
+    thread::scope(|threads| {
+        let waiting = threads.spawn(|| {
+            let mut a = session(&db);
+            run(&mut a, "SET lock_timeout = '10s'; BEGIN; INSERT INTO t VALUES (10, 10)");
+            inserted.send(()).expect("receiver");
+            run(&mut a, "INSERT INTO t VALUES (2, -1)");
+            run(&mut a, "COMMIT");
+        });
+        first.recv_timeout(Duration::from_secs(5)).expect("the first insert");
+        thread::sleep(Duration::from_millis(500));
+        assert!(!waiting.is_finished(), "the insert must wait for the delete");
+        let mut c = session(&db);
+        run(&mut c, "SET lock_timeout = '50ms'");
+        assert_eq!(failure(&mut c, "INSERT INTO t VALUES (3, -10)").0, "55P03");
+        run(&mut b, "INSERT INTO t VALUES (20, 20)");
+        run(&mut b, "COMMIT");
+        waiting.join().expect("the waiting insert");
+    });
+    assert_eq!(column(&mut b, "SELECT v::text FROM t ORDER BY v"), "-1 10 20");
+}
+
+/// A key written but not committed keeps a writer of an equal one waiting, until the subtransaction
+/// that wrote it is rolled back or the transaction ends. Results from PostgreSQL 18.6.
+#[test]
+fn a_writer_of_an_equal_key_waits_for_the_uncommitted_one() {
+    let db = Database::in_memory().expect("database");
+    let mut a = session(&db);
+    run(&mut a, ABS_CLASS);
+    run(&mut a, "DELETE FROM t; CREATE UNIQUE INDEX t_abs ON t (v abs_ops)");
+    run(&mut a, "BEGIN; INSERT INTO t VALUES (1, 1); SAVEPOINT s; INSERT INTO t VALUES (2, 2)");
+    let mut b = session(&db);
+    run(&mut b, "SET lock_timeout = '50ms'");
+    for arbitrate in ["", " ON CONFLICT DO NOTHING", " ON CONFLICT (v) DO UPDATE SET id = 9"] {
+        for v in [-1, -2] {
+            assert_eq!(failure(&mut b, &format!("INSERT INTO t VALUES (3, {v}){arbitrate}")).0, "55P03", "{v}{arbitrate}");
+        }
+    }
+    run(&mut a, "ROLLBACK TO s");
+    run(&mut b, "INSERT INTO t VALUES (4, -2)");
+    assert_eq!(failure(&mut b, "INSERT INTO t VALUES (3, -1)").0, "55P03");
+    run(&mut a, "COMMIT");
+    assert_eq!(failure(&mut b, "INSERT INTO t VALUES (3, -1)").0, "23505");
+    assert_eq!(column(&mut b, "SELECT id::text FROM t ORDER BY id"), "1 4");
 }

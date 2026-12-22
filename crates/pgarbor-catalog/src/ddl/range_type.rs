@@ -10,7 +10,7 @@
 //! and the constructors depend INTERNALly on the type they serve (`depend.rs`).
 use super::ext_operator::{def_qname, def_typename, func_rettype, func_signature, lookup_func_exact, resolve_tn};
 use super::ext_spec::{DefItem, QName};
-use crate::index_am::{builtin_default, default_opclass, equivalent_btree_opclass};
+use crate::index_am::{default_opclass, support_proc, type_opclass};
 use crate::builtin::LANG_INTERNAL;
 use crate::env::CatalogEnv;
 use crate::errors;
@@ -133,7 +133,9 @@ fn range_opclass(env: &CatalogEnv, written: Option<&DefItem>, subtype: Oid) -> R
 /// the subtype's default btree order. Text compares by code point under every collation, so the
 /// `*_pattern_ops` classes agree with it.
 fn check_opclass_order(env: &CatalogEnv, opclass: Oid, subtype: Oid) -> Result<()> {
-    if equivalent_btree_opclass(env, opclass).is_some_and(|c| builtin_default(env, subtype, BTREE_AM) == Some(c)) {
+    let compare = |class: Oid| support_proc(env, class, 1);
+    let own = type_opclass(env, subtype, BTREE_AM);
+    if own.is_some_and(|own| own == opclass || compare(own).is_some() && compare(own) == compare(opclass)) {
         return Ok(());
     }
     let info = env.opclass_info(opclass);

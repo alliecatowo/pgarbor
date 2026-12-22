@@ -60,7 +60,7 @@ use crate::session_fns;
 const LEASE: &str = "EXE-06";
 
 /// First OID handed out to user-created objects; smaller OIDs are catalog builtins.
-const FIRST_USER_OID: u32 = 16384;
+pub(crate) const FIRST_USER_OID: u32 = 16384;
 
 /// Resolve (and cache in `ex.rt.funcs`) the builtin `pg_proc` implementation. User functions
 /// (`oid >= 16384`) -> 0A000 via `error::user_function_unsupported`. The first use by each effective role

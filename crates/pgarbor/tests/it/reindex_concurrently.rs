@@ -83,12 +83,16 @@ fn a_drop_of_the_original_waits_for_the_whole_rebuild() {
     execute(&mut writer, "CREATE INDEX y_a ON y (a)");
     execute(&mut writer, "BEGIN");
     execute(&mut writer, "INSERT INTO y VALUES (1)");
+    // Does not panic: the scope below joins threads that wait for the writer, which must commit first.
     let mut until_waiting = |n: i64| {
         let start = Instant::now();
         while rows(&mut watcher, "SELECT count(*) FROM pg_locks WHERE NOT granted") != [[Datum::Int8(n)]] {
-            assert!(start.elapsed() < Duration::from_secs(20), "{n} waiters never appeared");
+            if start.elapsed() >= Duration::from_secs(20) {
+                return false;
+            }
             std::thread::sleep(Duration::from_millis(5));
         }
+        true
     };
     std::thread::scope(|scope| {
         let run = |sql: &'static str| {
@@ -96,10 +100,12 @@ fn a_drop_of_the_original_waits_for_the_whole_rebuild() {
             scope.spawn(move || session(db, "main").simple_query(sql).map(|_| ()).map_err(|e| e.message))
         };
         let reindex = run("REINDEX INDEX CONCURRENTLY y_a");
-        until_waiting(1);
+        let reindex_waited = until_waiting(1);
         let drop = run("DROP INDEX y_a");
-        until_waiting(2);
+        let drop_waited = reindex_waited && until_waiting(2);
         execute(&mut writer, "COMMIT");
+        assert!(reindex_waited, "REINDEX did not wait for the writer");
+        assert!(drop_waited, "DROP INDEX did not wait behind REINDEX");
         assert_eq!(reindex.join().expect("reindex thread"), Ok(()));
         assert_eq!(drop.join().expect("drop thread"), Ok(()));
     });

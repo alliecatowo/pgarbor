@@ -171,3 +171,32 @@ fn truncate_resets_the_indexes_of_an_unanalyzed_table() {
     execute(&mut s, "TRUNCATE nv");
     assert_eq!(sizes(&mut s, "nv"), "nv 0 -1, nv_h 0 -1, nv_pkey 0 -1");
 }
+
+/// VACUUM counts what a partial index in the order of a user function still holds, as for any btree.
+/// Values recorded from PostgreSQL 18.6 with `autovacuum = off`.
+#[test]
+fn vacuum_counts_a_partial_compared_index() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE FUNCTION cv_cmp(int, int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT btint4cmp($2, $1)'",
+        "CREATE OPERATOR CLASS cv_ops FOR TYPE int USING btree AS OPERATOR 3 =, FUNCTION 1 cv_cmp(int, int)",
+        "CREATE TABLE cv (a int)",
+        "INSERT INTO cv SELECT generate_series(1, 1000)",
+        "CREATE INDEX cv_b ON cv (a) WHERE a <= 800",
+        "CREATE INDEX cv_c ON cv (a cv_ops) WHERE a <= 800",
+    ] {
+        execute(&mut s, sql);
+    }
+    let counts = "SELECT reltuples FROM pg_class WHERE starts_with(relname, 'cv_') ORDER BY relname";
+    let both = |n: f32| [[Datum::Float4(n)], [Datum::Float4(n)]];
+    assert_eq!(rows(&mut s, counts), both(800.0));
+    for (delete, expected) in [
+        ("DELETE FROM cv WHERE a > 300", 300.0),
+        ("DELETE FROM cv", 0.0),
+    ] {
+        execute(&mut s, delete);
+        execute(&mut s, "VACUUM (INDEX_CLEANUP ON) cv");
+        assert_eq!(rows(&mut s, counts), both(expected), "after {delete}");
+    }
+}
