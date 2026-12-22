@@ -401,17 +401,15 @@ fn insert_batches(
     let dropped = live_mask(td);
     let mut rt = Runtime::default();
     let mut inserted: u64 = 0;
+    // With a duplicate check, every row is checked before any reaches an index, as PG does.
+    let mut staged = Vec::new();
     loop {
         let batch = fetch(&mut *cx)?;
         if batch.is_empty() {
             break;
         }
         for row in batch {
-            if inserted % INTERRUPT_EVERY == 0 {
-                cx.check_interrupts()?;
-            }
-            // Checked before the insert, so it wins over the unique index's own violation. The text
-            // output tells apart values that are equal but differ in image, as PG's `*=` does.
+            // The text output tells apart values that are equal but differ in image, as PG's `*=` does.
             if let Some(seen) = distinct.as_mut().filter(|_| !row.iter().any(Datum::is_null)) {
                 let types: Vec<TypeId> = td.cols.iter().filter(|c| !c.dropped).map(|c| c.ty).collect();
                 let text = pgarbor_types::record::output_record(&cx.se.io_ctx(), &types, &row)?;
@@ -424,13 +422,36 @@ fn insert_batches(
                 }
                 seen.insert(text);
             }
-            let full = expand_row(&dropped, &td.name, row)?;
-            let mut ex = Executor::new(&mut rt, &mut *cx);
-            dml_insert::insert_row(&mut ex, td, full)?;
+            if distinct.is_some() {
+                staged.push(row);
+                continue;
+            }
+            insert_output_row(cx, &mut rt, td, &dropped, inserted, row)?;
             inserted += 1;
         }
     }
+    for row in staged {
+        insert_output_row(cx, &mut rt, td, &dropped, inserted, row)?;
+        inserted += 1;
+    }
     Ok(inserted)
+}
+
+fn insert_output_row(
+    cx: &mut ExecContext,
+    rt: &mut Runtime,
+    td: &TableDesc,
+    dropped: &[bool],
+    inserted: u64,
+    row: Vec<Datum>,
+) -> Result<()> {
+    if inserted % INTERRUPT_EVERY == 0 {
+        cx.check_interrupts()?;
+    }
+    let full = expand_row(dropped, &td.name, row)?;
+    let mut ex = Executor::new(rt, cx);
+    dml_insert::insert_row(&mut ex, td, full)?;
+    Ok(())
 }
 
 /// `dropped[i]` for every stored column slot of `td` (attnum order).
@@ -578,6 +599,19 @@ mod tests {
             let tag = run_sql(cx, "REFRESH MATERIALIZED VIEW mv_t")?.tag().to_string();
             assert_eq!(tag, "REFRESH MATERIALIZED VIEW");
             assert_eq!(run_sql(cx, "SELECT a FROM mv_t")?.row_count(), 2);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn concurrent_refresh_checks_all_rows_for_duplicates_before_indexing() -> Result<()> {
+        with_session(|cx| {
+            run_sql(cx, "CREATE TABLE t_base (id int, v int)")?;
+            run_sql(cx, "CREATE MATERIALIZED VIEW mv_t AS SELECT id, v FROM t_base")?;
+            run_sql(cx, "CREATE UNIQUE INDEX ON mv_t (id)")?;
+            run_sql(cx, "INSERT INTO t_base VALUES (1, 1), (1, 2), (1, 1)")?;
+            let err = run_sql(cx, "REFRESH MATERIALIZED VIEW CONCURRENTLY mv_t").err().expect("duplicate rows");
+            assert_eq!(err.sqlstate, SqlState::CARDINALITY_VIOLATION);
             Ok(())
         })
     }

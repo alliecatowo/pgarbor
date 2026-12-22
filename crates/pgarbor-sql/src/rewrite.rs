@@ -42,32 +42,33 @@
 //!   is named with its OLD name, so the old text binds to the same attnum. The deparser then prints the
 //!   NEW name. Relation, schema, type and function names are rewritten at the token level, and
 //!   `regclass` string literals are re-qualified. Owner-table detection is described on [`owner_table`].
-//! * **View queries** are rewritten at the token level with a scan of the FROM clause (table items,
-//!   aliases, subqueries, parenthesised join groups). The rewritten text is re-parsed and bound with
-//!   `binder::select::bind_subselect`. The view's column names come from the OLD text's projection list
-//!   (explicit alias, or the column/function name), so `bb AS b` keeps the old name.
-//! * **Known limits** are reported as `PgError::unimplemented("SQL-45", ..)` when they can change the
-//!   meaning of a stored expression, for example an unqualified column that could belong to several FROM
-//!   items when a subquery is present. Unqualified column names that provably belong to something else
-//!   are left unchanged.
+//! * **View queries, policy conditions and SQL-standard routine bodies** after a relation or column was
+//!   renamed or moved are bound in the catalog as it was before the change and printed with the names of the
+//!   one after it ([`reprint`]): only that way does each name keep its object when the new name is also
+//!   used elsewhere in the query. The view's column names come from its relation, so `bb AS b` keeps the
+//!   old name.
+//! * After a schema, type or function change those texts are rewritten at the token level, re-parsed and bound.
+//!   The view's column names then come from the OLD text's projection list.
+//! * **Text of older versions** is brought up to date by [`qualify_stored_definitions`].
 use pgarbor_catalog::ddl::spec::{ExprRewriter, NameChange};
-use pgarbor_catalog::model::{Function, Rule};
+use pgarbor_catalog::model::{Function, Relation, Rule};
+use pgarbor_catalog::snapshot::CatalogSnapshot;
 use pgarbor_catalog::{CatalogEnv, ObjClass, ObjectAddress, StoredExpr};
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_types::context::IoConfig;
 use pgarbor_types::text::format::quote_identifier;
 use pgarbor_types::TypeId;
-use sqlparser::ast::{Expr, ObjectNamePart, SelectItem, SetExpr, Statement};
+use sqlparser::ast::{Expr, ObjectNamePart, Query, SelectItem, SetExpr, Statement};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
 
 use crate::binder::context::{BindContext, BindSession, Binder, ExprCtx};
+use crate::binder::ddl_policy::policy_ctx;
 use crate::binder::ddl_trigger::reprint_condition;
 use crate::binder::expr::bind_expr;
 use crate::binder::routine::reprint_body;
 use crate::binder::rule_ddl::reprint_rule;
 use crate::binder::select::bind_subselect;
-use crate::binder::ddl_policy::policy_ctx;
 use crate::binder::stored::{bind_stored_expr, row_type_of, store_expr, table_row_scope};
 use crate::deparse::expr::deparse_expr;
 use crate::deparse::query::deparse_viewdef;
@@ -85,6 +86,24 @@ impl ExprRewriter for SqlExprRewriter {
         rewrite_stored_expr(expr, change, env)
     }
 
+    fn rewrite_query(&self, owner: Oid, expr: &StoredExpr, old: &CatalogEnv, new: &CatalogEnv) -> Result<StoredExpr> {
+        let (sql, _) = reprint(owner, expr, old, new, false)?;
+        Ok(StoredExpr { sql, bound: None, ..expr.clone() })
+    }
+
+    fn rewrite_routine_body(
+        &self,
+        function: &Function,
+        body: &StoredExpr,
+        old: &CatalogEnv,
+        new: &CatalogEnv,
+    ) -> Result<StoredExpr> {
+        let names = stored_names(old, &body.sql, &body.depends_on);
+        let _casts = names.enter_stored_casts(body);
+        let sql = with_binder(&names, &body.sql, |b| reprint_body(b, new, function, body))?;
+        Ok(StoredExpr { sql, bound: None, ..body.clone() })
+    }
+
     fn rewrite_trigger_condition(&self, expr: &StoredExpr, change: &NameChange, env: &CatalogEnv) -> Result<StoredExpr> {
         if !mentions(&expr.sql, &needle_of(change, env)?) {
             return Ok(expr.clone());
@@ -100,57 +119,104 @@ impl ExprRewriter for SqlExprRewriter {
             NameChange::Column { attnum, old, .. } => Some((*attnum, old.as_str())),
             _ => None,
         };
-        let sql = with_binder(&stored_names_env(&text, env, &expr.depends_on), &text, |b| {
+        let sql = with_binder(&stored_names(env, &text, &expr.depends_on), &text, |b| {
             reprint_condition(b, env, &text, rel, renamed)
         })?;
         Ok(StoredExpr { sql, ..expr.clone() })
     }
 
-    fn rewrite_routine_body(
-        &self,
-        body: &StoredExpr,
-        function: &Function,
-        old_name: &str,
-        old: &CatalogEnv,
-        new: &CatalogEnv,
-    ) -> Result<StoredExpr> {
-        if !mentions(&body.sql, old_name) {
-            return Ok(body.clone());
-        }
-        let names = old.for_stored_text(&body.sql, &body.depends_on);
-        let sql = with_binder(&names, &body.sql, |b| reprint_body(b, new, function, body))?;
-        Ok(StoredExpr { sql, bound: None, ..body.clone() })
-    }
-
-    fn rewrite_policy_condition(
-        &self,
-        table: Oid,
-        expr: &StoredExpr,
-        old_name: &str,
-        old: &CatalogEnv,
-        new: &CatalogEnv,
-    ) -> Result<StoredExpr> {
-        let lx = lex(&expr.sql)?;
-        if !mentions(&expr.sql, old_name) || !lx.significant().iter().any(|(_, t)| is_kw(Some(t), &["select"])) {
-            return Ok(expr.clone());
-        }
-        let rel = new
-            .snapshot()
-            .relation(table)
-            .ok_or_else(|| PgError::internal(format!("relation {table} not found while rewriting a policy")))?;
-        let column = |attnum: i16| rel.columns.iter().find(|c| c.attnum == attnum).map(|c| c.name.clone());
-        with_binder(old, &expr.sql, |b| {
-            let bound = bind_stored_expr(b, expr, table, policy_ctx())?;
-            with_binder(new, &expr.sql, |printer| store_expr(printer, &bound, Some(table), &column))
-        })
-    }
-
-    fn rewrite_rule(&self, table: Oid, rule: &Rule, old_name: &str, old: &CatalogEnv, new: &CatalogEnv) -> Result<Rule> {
-        if !rule.exec_qual.iter().chain(&rule.exec_actions).any(|text| mentions(text, old_name)) {
-            return Ok(rule.clone());
-        }
+    fn rewrite_rule(&self, table: Oid, rule: &Rule, old: &CatalogEnv, new: &CatalogEnv) -> Result<Rule> {
         reprint_rule(old, new, table, rule, DeparseOptions::default())
     }
+}
+
+/// The view query or policy condition `stored` of relation `owner`, bound in `old` and printed with the names
+/// its objects have in `new`. With `bare_outer`, an unqualified name in a nested query is a column of the
+/// outermost level ([`Binder::bare_outer`]); the second result says whether there was one.
+fn reprint(
+    owner: Oid,
+    stored: &StoredExpr,
+    old: &CatalogEnv,
+    new: &CatalogEnv,
+    bare_outer: bool,
+) -> Result<(String, bool)> {
+    let rel = new
+        .snapshot()
+        .relation(owner)
+        .ok_or_else(|| PgError::internal(format!("relation {owner} not found while rewriting its definition")))?;
+    let column = |attnum: i16| rel.columns.iter().find(|c| c.attnum == attnum).map(|c| c.name.clone());
+    let view_names = stored_names(old, &stored.sql, &stored.depends_on);
+    // `bind_stored_expr` resolves a policy's names itself.
+    let names = if rel.view.is_some() { &view_names } else { old };
+    with_binder(names, &stored.sql, |b| {
+        b.storing_definition = true;
+        b.bare_outer = bare_outer.then_some(false);
+        let sql = if rel.view.is_some() {
+            let query = stored_query(&stored.sql)?;
+            let _casts = names.enter_stored_casts(stored);
+            b.keep_virtual_columns = true;
+            let bound = bind_subselect(b, &query, &[])?;
+            let names: Vec<String> = rel.columns.iter().filter(|c| !c.dropped).map(|c| c.name.clone()).collect();
+            deparse_viewdef(new, &bound, &names, DeparseOptions::default())?
+        } else {
+            let bound = bind_stored_expr(b, stored, owner, policy_ctx())?;
+            with_binder(new, &stored.sql, |printer| store_expr(printer, &bound, Some(owner), &column))?.sql
+        };
+        Ok((sql, b.bare_outer == Some(true)))
+    })
+}
+
+/// The env in which stored text binds: its names mean what its dependencies say, whatever the search_path. A
+/// definition stored without any recorded dependencies has only that path to go by.
+fn stored_names(env: &CatalogEnv, sql: &str, deps: &[ObjectAddress]) -> CatalogEnv {
+    if deps.is_empty() {
+        env.clone()
+    } else {
+        env.for_stored_text(sql, deps)
+    }
+}
+
+/// The query of a stored view definition.
+fn stored_query(sql: &str) -> Result<Box<Query>> {
+    if let Parsed::Ast(stmt) = parse_one(sql)?.parsed {
+        if let Statement::Query(query) = *stmt {
+            return Ok(query);
+        }
+    }
+    Err(PgError::internal("a stored view definition is not a query"))
+}
+
+/// Definitions stored before nested queries qualified their references to the outermost level (amendment
+/// pgarbor-sql-10-outer-column-names), printed again with the qualifiers. `checked` is a snapshot that went
+/// through here before: text it holds too needs no second look.
+pub fn qualify_stored_definitions(
+    snapshot: CatalogSnapshot,
+    checked: Option<&CatalogSnapshot>,
+) -> Result<CatalogSnapshot> {
+    let mut fixed: Vec<Relation> = Vec::new();
+    let env = CatalogEnv::with_default_path(snapshot.clone());
+    for rel in snapshot.data().relations.values().filter(|r| r.view.is_some() || !r.policies.is_empty()) {
+        if checked.and_then(|s| s.relation(rel.oid)).is_some_and(|r| r.view == rel.view && r.policies == rel.policies) {
+            continue;
+        }
+        let mut changed = rel.clone();
+        let policies = changed.policies.iter_mut().flat_map(|p| [&mut p.using, &mut p.with_check]).flatten();
+        for expr in changed.view.iter_mut().map(|v| &mut v.query).chain(policies) {
+            // A definition that no longer binds stays as it is; using it reports why.
+            if let Ok((sql, true)) = reprint(rel.oid, expr, &env, &env, true) {
+                expr.sql = sql;
+            }
+        }
+        if changed != *rel {
+            fixed.push(changed);
+        }
+    }
+    if fixed.is_empty() {
+        return Ok(snapshot);
+    }
+    let mut data = snapshot.data().clone();
+    data.relations.extend(fixed.into_iter().map(|r| (r.oid, r)));
+    CatalogSnapshot::build(snapshot.version(), data)
 }
 
 /// Worker body (module docs). Kept as a free function so tests can call it directly.
@@ -197,52 +263,6 @@ fn is_view_query(sql: &str) -> bool {
 }
 
 const QUERY_START: &[&str] = &["SELECT", "VALUES", "WITH"];
-const CLAUSE_END: &[&str] = &[
-    "WHERE",
-    "GROUP",
-    "HAVING",
-    "ORDER",
-    "LIMIT",
-    "OFFSET",
-    "FETCH",
-    "WINDOW",
-    "UNION",
-    "EXCEPT",
-    "INTERSECT",
-    "RETURNING",
-];
-/// Keywords that can follow a relation name in a FROM item and therefore are not an alias.
-const NOT_ALIAS: &[&str] = &[
-    "ON",
-    "USING",
-    "WHERE",
-    "JOIN",
-    "LEFT",
-    "RIGHT",
-    "FULL",
-    "INNER",
-    "CROSS",
-    "NATURAL",
-    "ORDER",
-    "GROUP",
-    "HAVING",
-    "LIMIT",
-    "OFFSET",
-    "FETCH",
-    "WINDOW",
-    "UNION",
-    "EXCEPT",
-    "INTERSECT",
-    "FOR",
-    "TABLESAMPLE",
-    "LATERAL",
-    "FROM",
-    "SELECT",
-    "VALUES",
-    "WITH",
-    "AS",
-];
-
 // ---------------------------------------------------------------------------------------------
 // Catalog lookups (all failures are internal: the snapshot must contain the renamed objects)
 // ---------------------------------------------------------------------------------------------
@@ -629,13 +649,9 @@ fn rewrite_expression(sql: &str, change: &NameChange, env: &CatalogEnv, depends_
     if owner.is_none() && sig.iter().any(|(_, t)| matches!(t, Token::Word(w) if w.quote_style.is_none() && w.value == "VALUE")) {
         return Ok(new_sql);
     }
-    // Only a policy holds sublinks: `rewrite_policy_condition` binds and prints those again.
-    if sig.iter().any(|(_, t)| is_kw(Some(t), &["select"])) {
-        return Ok(sql.to_string());
-    }
     let (owner_name, scope, post_names) = table_scope(env, owner, change)?;
     let ast = parse_expr_text(&new_sql)?;
-    let bound = with_binder(&stored_names_env(&new_sql, env, depends_on), &new_sql, |b| {
+    let bound = with_binder(&stored_names(env, &new_sql, depends_on), &new_sql, |b| {
         let row = owner.and_then(|oid| row_type_of(b, oid));
         table_row_scope(b, &stored_table_name(owner, change, &owner_name), &scope, row)?;
         let bound = bind_expr(b, &ast, ExprCtx::check());
@@ -725,320 +741,6 @@ fn stored_table_name(owner: Option<Oid>, change: &NameChange, current: &str) -> 
 // View queries
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Bare {
-    /// Rename bare column references.
-    Rename,
-    /// Bare references belong to another FROM item; leave them.
-    Keep,
-    /// Cannot decide without a full name resolver; error when a candidate exists.
-    Unknown,
-}
-
-/// One FROM item (table or function), with sig indices of its tokens.
-struct FromItem {
-    schema_j: Option<usize>,
-    name_j: usize,
-    schema: Option<String>,
-    name: String,
-    alias: Option<String>,
-    is_rel: bool,
-}
-
-impl FromItem {
-    /// The name column references use: the alias if present, else the relation name.
-    fn refname(&self) -> String {
-        self.alias.clone().unwrap_or_else(|| self.name.clone())
-    }
-}
-
-struct FromScan {
-    items: Vec<FromItem>,
-    /// FROM items that are not plain relations (subqueries, function calls).
-    unknown: usize,
-    /// Sig indices that are table, schema or alias names (never column references).
-    excluded: Vec<bool>,
-}
-
-#[derive(Clone, Copy)]
-struct Frame {
-    /// The parenthesis opens a query (`SELECT`/`VALUES`/`WITH`) or a join group.
-    query: bool,
-    /// Inside a FROM clause at this level.
-    from_active: bool,
-    /// The next token starts a FROM item.
-    expect_item: bool,
-}
-
-/// Scan every FROM clause of the query, nested ones included (canonical view text gives them
-/// unique reference names).
-fn scan_from(sig: &Sig<'_>) -> FromScan {
-    let mut scan = FromScan { items: Vec::new(), unknown: 0, excluded: vec![false; sig.len()] };
-    let mut stack = vec![Frame { query: true, from_active: false, expect_item: false }];
-    let mut j = 0usize;
-    while j < sig.len() {
-        let top = stack.len() - 1;
-        let tok = sig[j].1;
-        let mut next = j + 1;
-        match tok {
-            Token::LParen => {
-                let query = is_kw(at(sig, j + 1), QUERY_START);
-                if stack[top].expect_item {
-                    stack[top].expect_item = false;
-                    if query {
-                        scan.unknown += 1;
-                        stack.push(Frame { query: true, from_active: false, expect_item: false });
-                    } else {
-                        stack.push(Frame { query: true, from_active: true, expect_item: true });
-                    }
-                } else {
-                    stack.push(Frame { query, from_active: false, expect_item: false });
-                }
-            }
-            Token::RParen => {
-                if stack.len() > 1 {
-                    stack.pop();
-                }
-            }
-            Token::Comma => {
-                if stack[top].from_active {
-                    stack[top].expect_item = true;
-                }
-            }
-            Token::Word(w) => {
-                let up = if w.quote_style.is_none() { w.value.to_ascii_uppercase() } else { String::new() };
-                match up.as_str() {
-                    "FROM" => {
-                        if stack[top].query {
-                            stack[top].from_active = true;
-                            stack[top].expect_item = true;
-                        }
-                    }
-                    "JOIN" => {
-                        if stack[top].from_active {
-                            stack[top].expect_item = true;
-                        }
-                    }
-                    "ON" | "USING" => stack[top].expect_item = false,
-                    _ if CLAUSE_END.contains(&up.as_str()) => {
-                        stack[top].from_active = false;
-                        stack[top].expect_item = false;
-                    }
-                    _ if stack[top].expect_item && !is_kw(Some(tok), &["LATERAL", "ONLY"]) => {
-                        let (schema_j, name_j) =
-                            if matches!(at(sig, j + 1), Some(Token::Period)) && word_of(at(sig, j + 2)).is_some() {
-                                (Some(j), j + 2)
-                            } else {
-                                (None, j)
-                            };
-                        let schema = schema_j.and_then(|sj| word_of(at(sig, sj)).map(|(v, _)| v.to_string()));
-                        let name = word_of(at(sig, name_j)).map(|(v, _)| v.to_string()).unwrap_or_default();
-                        let mut k = name_j + 1;
-                        let is_func = matches!(at(sig, k), Some(Token::LParen));
-                        let mut alias: Option<String> = None;
-                        let mut alias_j: Option<usize> = None;
-                        if !is_func {
-                            let explicit = is_kw(at(sig, k), &["AS"]);
-                            if explicit {
-                                k += 1;
-                            }
-                            if let Some((v, _)) = word_of(at(sig, k)) {
-                                if explicit || !is_kw(at(sig, k), NOT_ALIAS) {
-                                    alias = Some(v.to_string());
-                                    alias_j = Some(k);
-                                    k += 1;
-                                }
-                            }
-                        }
-                        if let Some(sj) = schema_j {
-                            scan.excluded[sj] = true;
-                        }
-                        scan.excluded[name_j] = true;
-                        if let Some(aj) = alias_j {
-                            scan.excluded[aj] = true;
-                        }
-                        if is_func {
-                            scan.unknown += 1;
-                        } else {
-                            scan.items.push(FromItem { schema_j, name_j, schema, name, alias, is_rel: true });
-                        }
-                        stack[top].expect_item = false;
-                        next = k;
-                    }
-                    _ => {}
-                }
-            }
-            _ => {}
-        }
-        j = next;
-    }
-    scan
-}
-
-/// A bare column reference position: not qualified, not a cast target, not an output alias, not a
-/// call.
-fn is_column_position(sig: &Sig<'_>, j: usize) -> bool {
-    !matches!(before(sig, j), Some(Token::Period) | Some(Token::DoubleColon))
-        && !is_kw(before(sig, j), &["AS"])
-        && !matches!(at(sig, j + 1), Some(Token::Period) | Some(Token::LParen))
-}
-
-/// Dispatch the view-only rules by change kind.
-fn apply_view_rules(sig: &Sig<'_>, scan: &FromScan, change: &NameChange, env: &CatalogEnv, repl: &mut [Option<String>]) -> Result<()> {
-    match change {
-        NameChange::Column { table, old, new, .. } => column_view_rules(sig, scan, *table, old, new, env, repl),
-        NameChange::Relation { oid, old, new } => relation_view_rules(sig, scan, *oid, old, new, env, repl),
-        NameChange::RelationSchema { oid, old_schema, new_schema } => {
-            relation_schema_view_rules(sig, scan, *oid, *old_schema, *new_schema, env, repl)
-        }
-        NameChange::Schema { .. }
-        | NameChange::Type { .. }
-        | NameChange::RegObject { .. }
-        | NameChange::Function { .. } => Ok(()),
-    }
-}
-
-/// Renames of column `old` (of `table`) inside a view query.
-fn column_view_rules(
-    sig: &Sig<'_>,
-    scan: &FromScan,
-    table: Oid,
-    old: &str,
-    new: &str,
-    env: &CatalogEnv,
-    repl: &mut [Option<String>],
-) -> Result<()> {
-    let relname = relation_name(env, table)?;
-    let ns_name = schema_name_of_relation(env, table)?;
-    let changed: Vec<usize> = scan
-        .items
-        .iter()
-        .enumerate()
-        .filter(|(_, it)| it.is_rel && it.name == relname && qualifier_is(it.schema.as_deref(), &ns_name))
-        .map(|(k, _)| k)
-        .collect();
-    let refnames: Vec<String> = changed.iter().map(|&k| scan.items[k].refname()).collect();
-    let mode = bare_mode(scan, &changed, old, env);
-    for j in 0..sig.len() {
-        if scan.excluded[j] || !name_is(Some(sig[j].1), old) {
-            continue;
-        }
-        if matches!(before(sig, j), Some(Token::Period)) {
-            // Qualified reference: `ref.old`.
-            let qualifier = j.checked_sub(2).and_then(|k| word_of(at(sig, k))).map(|(v, _)| v);
-            if let Some(q) = qualifier {
-                if refnames.iter().any(|r| r.as_str() == q) {
-                    repl[sig[j].0] = Some(quote_identifier(new)?);
-                }
-            }
-            continue;
-        }
-        if is_column_position(sig, j) {
-            match mode {
-                Bare::Rename => repl[sig[j].0] = Some(quote_identifier(new)?),
-                Bare::Keep => {}
-                Bare::Unknown => {
-                    return Err(PgError::unimplemented(
-                        "SQL-45",
-                        format!("renaming unqualified column \"{old}\" in a view whose FROM clause has subqueries or several relations"),
-                    ))
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Whether an unqualified column named `old` belongs to the changed table.
-fn bare_mode(scan: &FromScan, changed: &[usize], old: &str, env: &CatalogEnv) -> Bare {
-    if scan.unknown > 0 {
-        return Bare::Unknown;
-    }
-    match changed {
-        [] => Bare::Keep,
-        [only] => {
-            for (k, it) in scan.items.iter().enumerate() {
-                if k == *only {
-                    continue;
-                }
-                match env.resolve_relation(it.schema.as_deref(), &it.name) {
-                    Ok(rel) => {
-                        if rel.columns.iter().any(|c| !c.dropped && c.name.as_str() == old) {
-                            return Bare::Unknown;
-                        }
-                    }
-                    Err(_) => return Bare::Unknown,
-                }
-            }
-            Bare::Rename
-        }
-        _ => Bare::Unknown,
-    }
-}
-
-/// Renames of relation `old` (now `new`) inside a view query.
-fn relation_view_rules(
-    sig: &Sig<'_>,
-    scan: &FromScan,
-    oid: Oid,
-    old: &str,
-    new: &str,
-    env: &CatalogEnv,
-    repl: &mut [Option<String>],
-) -> Result<()> {
-    let ns_name = schema_name_of_relation(env, oid)?;
-    let mut unaliased = false;
-    for it in &scan.items {
-        if it.is_rel && it.name.as_str() == old && qualifier_is(it.schema.as_deref(), &ns_name) {
-            repl[sig[it.name_j].0] = Some(quote_identifier(new)?);
-            if it.alias.is_none() {
-                unaliased = true;
-            }
-        }
-    }
-    if unaliased {
-        // Column qualifiers `old.col` now refer to the new reference name.
-        for j in 0..sig.len() {
-            if scan.excluded[j] || !name_is(Some(sig[j].1), old) {
-                continue;
-            }
-            let qualifier = matches!(at(sig, j + 1), Some(Token::Period))
-                && !matches!(before(sig, j), Some(Token::Period));
-            if qualifier {
-                repl[sig[j].0] = Some(quote_identifier(new)?);
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Renames of a relation moved to another schema inside a view query.
-fn relation_schema_view_rules(
-    sig: &Sig<'_>,
-    scan: &FromScan,
-    oid: Oid,
-    old_schema: Oid,
-    new_schema: Oid,
-    env: &CatalogEnv,
-    repl: &mut [Option<String>],
-) -> Result<()> {
-    let relname = relation_name(env, oid)?;
-    let old_name = namespace_name(env, old_schema)?;
-    let new_name = namespace_name(env, new_schema)?;
-    for it in &scan.items {
-        if it.is_rel && it.name == relname && qualifier_is(it.schema.as_deref(), &old_name) {
-            match it.schema_j {
-                Some(sj) => repl[sig[sj].0] = Some(quote_identifier(&new_name)?),
-                None => {
-                    repl[sig[it.name_j].0] =
-                        Some(format!("{}.{}", quote_identifier(&new_name)?, quote_identifier(&relname)?))
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Output names of the OLD view query, one per projection item (`None` when the name depends on
 /// the expression and is taken from the bound query instead).
 fn old_view_names(sql: &str) -> Result<Vec<Option<String>>> {
@@ -1090,27 +792,15 @@ fn rewrite_view(sql: &str, change: &NameChange, env: &CatalogEnv, deps: &[Object
     let lx = lex(sql)?;
     let sig = lx.significant();
     let mut repl = lx.blank();
-    let scan = scan_from(&sig);
     let regclass = |s: &str| regclass_value(s, change, env);
     apply_common_rules(&sig, change, &regclass, &mut repl)?;
-    apply_view_rules(&sig, &scan, change, &stored_names_env(sql, env, deps), &mut repl)?;
     let new_sql = lx.render(&repl)?;
     bind_view(&new_sql, &old_names, env, deps)
 }
 
 /// Parse, bind and deparse a rewritten view query.
 fn bind_view(sql: &str, old_names: &[Option<String>], env: &CatalogEnv, deps: &[ObjectAddress]) -> Result<String> {
-    bind_view_with(sql, old_names, env, &stored_names_env(sql, env, deps), DeparseOptions::default())
-}
-
-/// The env that binds stored text: it means what its dependencies say, whatever the renaming session's
-/// search_path. A definition stored without any recorded dependencies has only that path to go by.
-fn stored_names_env(sql: &str, env: &CatalogEnv, deps: &[ObjectAddress]) -> CatalogEnv {
-    if deps.is_empty() {
-        env.clone()
-    } else {
-        env.for_stored_text(sql, deps)
-    }
+    bind_view_with(sql, old_names, env, deps, DeparseOptions::default())
 }
 
 /// `rule` of relation `table` with the texts `pg_get_ruledef(oid, true)` prints.
@@ -1128,32 +818,20 @@ pub fn pretty_viewdef(env: &CatalogEnv, rel: Oid, wrap_column: usize) -> Result<
     let names: Vec<Option<String>> =
         relation.columns.iter().filter(|c| !c.dropped).map(|c| Some(c.name.clone())).collect();
     let opts = DeparseOptions { pretty_paren: true, wrap_column, ..DeparseOptions::default() };
-    let (sql, deps) = (&view.query.sql, &view.query.depends_on);
-    let text = if deps.is_empty() {
-        bind_view_with(sql, &names, env, env, opts)?
-    } else {
-        bind_view_with(sql, &names, env, &env.for_stored_text(sql, deps), opts)?
-    };
-    Ok(Some(text))
+    bind_view_with(&view.query.sql, &names, env, &view.query.depends_on, opts).map(Some)
 }
 
 fn bind_view_with(
     sql: &str,
     old_names: &[Option<String>],
     env: &CatalogEnv,
-    names: &CatalogEnv,
+    deps: &[ObjectAddress],
     opts: DeparseOptions,
 ) -> Result<String> {
-    let raw = parse_one(sql)?;
-    let query = match raw.parsed {
-        Parsed::Ast(stmt) => match *stmt {
-            Statement::Query(q) => q,
-            _ => return Err(PgError::internal("could not bind a rewritten view query")),
-        },
-        Parsed::Extra(_) => return Err(PgError::internal("could not bind a rewritten view query")),
-    };
+    let names = stored_names(env, sql, deps);
+    let query = stored_query(sql)?;
     let ctx = BindContext {
-        env: names,
+        env: &names,
         session: BindSession { database: String::new() },
         io_config: IoConfig::default(),
         statement_timestamp: 0,
@@ -1162,6 +840,8 @@ fn bind_view_with(
     };
     let src = SourceMap::new(sql);
     let mut b = Binder::new(&ctx, &src);
+    // A definition names a virtual generated column; reading the view expands it.
+    b.keep_virtual_columns = true;
     let bq = bind_subselect(&mut b, &query, &[])?;
     let names: Vec<String> = if old_names.is_empty() {
         bq.output.iter().map(|c| c.name.clone()).collect()
@@ -1197,6 +877,42 @@ mod tests {
         let mut repl = lx.blank();
         apply_common_rules(&sig, change, &no_regclass, &mut repl)?;
         lx.render(&repl)
+    }
+
+    /// [`qualify_stored_definitions`] runs on each load, so it would hide a printer that leaves a qualifier out:
+    /// what is printed now must not need it, and must mean the same when it is read back.
+    #[test]
+    fn printed_queries_need_no_repair() {
+        let tables: &[(&str, &[(&str, Oid)])] = &[("t", &[("id", 23), ("v", 23)]), ("other", &[("id", 23), ("k", 23)])];
+        let (env, _) = pgarbor_catalog::testing::with_tables(tables).unwrap();
+        let print = |sql: &str, bare_outer: Option<bool>| {
+            with_binder(&env, sql, |b| {
+                b.storing_definition = true;
+                b.bare_outer = bare_outer;
+                let bound = bind_subselect(b, &*stored_query(sql)?, &[])?;
+                let names: Vec<String> = bound.output.iter().map(|c| c.name.clone()).collect();
+                Ok((deparse_viewdef(&env, &bound, &names, DeparseOptions::default())?, b.bare_outer))
+            })
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"))
+        };
+        for (sql, part) in [
+            ("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM other WHERE other.id = t.id)", "(other.id = t.id)"),
+            ("SELECT id FROM t WHERE id IN (SELECT t.id FROM other WHERE other.id = t.id)", "(other.id = t.id)"),
+            ("SELECT id, (SELECT max(k) FROM other WHERE other.id = t.id) AS m FROM t", "(other.id = t.id)"),
+            ("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM other WHERE other.id = (t.*).id)", "(other.id = t.id)"),
+            ("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM t i WHERE i.id = t.id)", "(i.id = t.id)"),
+            ("SELECT -id AS id FROM t ORDER BY t.id", "ORDER BY t.id"),
+            ("SELECT -id AS id FROM t ORDER BY (t).id", "ORDER BY t.id"),
+            ("SELECT -id AS id FROM t ORDER BY (t.*).id", "ORDER BY t.id"),
+            ("SELECT -id AS id FROM t ORDER BY (t::t).id", "ORDER BY t.id"),
+            ("SELECT DISTINCT ON ((t.*).id) -id AS id FROM t", "DISTINCT ON (t.id)"),
+            ("SELECT (t.*).id FROM t ORDER BY (t.*).id", " SELECT id\n   FROM t\n  ORDER BY id"),
+        ] {
+            let (text, _) = print(sql, None);
+            assert!(text.contains(part), "{sql}: {text}");
+            assert_eq!(print(&text, None).0, text, "read back: {sql}");
+            assert_eq!(print(&text, Some(false)), (text.clone(), Some(false)), "repaired: {sql}");
+        }
     }
 
     #[test]
@@ -1288,18 +1004,6 @@ mod tests {
         };
         assert_eq!(common("a.f() + two.f()", &moved)?, "b.f() + two.f()");
         assert_eq!(common("f() + 1", &moved)?, "b.f() + 1");
-        Ok(())
-    }
-
-    #[test]
-    fn from_scan_finds_items_aliases_and_subqueries() -> Result<()> {
-        let text = " SELECT a,\n    x.n\n   FROM (scr_tmp.t\n     LEFT JOIN ( SELECT u.a AS n\n           FROM scr_tmp.u) x ON ((x.n = t.a))),\n     scr_tmp.u uu\n  WHERE (uu.d = 1);";
-        let lx = lex(text)?;
-        let sig = lx.significant();
-        let scan = scan_from(&sig);
-        assert_eq!(scan.unknown, 1);
-        assert!(scan.items.iter().any(|i| i.name == "t" && i.alias.is_none()));
-        assert!(scan.items.iter().any(|i| i.name == "u" && i.alias.as_deref() == Some("uu")));
         Ok(())
     }
 

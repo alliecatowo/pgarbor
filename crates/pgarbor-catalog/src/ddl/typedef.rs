@@ -642,7 +642,7 @@ impl<'a> CatalogTxn<'a> {
     pub fn create_domain(&mut self, spec: &CreateDomainSpec) -> Result<Oid> {
         let ns = spec.namespace;
         self.require_schema_create(ns)?;
-        self.check_creatable_namespace(ns, &spec.name)?;
+        self.check_creatable_object_namespace(ns, &spec.name)?;
         self.check_type_name_free(ns, &spec.name)?;
 
         let env = self.env()?;

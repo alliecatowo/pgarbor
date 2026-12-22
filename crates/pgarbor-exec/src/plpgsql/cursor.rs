@@ -1,13 +1,15 @@
 //! PL/pgSQL cursors: OPEN / FETCH / MOVE / CLOSE and FOR over a bound cursor (PG `exec_stmt_open`,
 //! `exec_stmt_fetch`, `exec_stmt_close`, `exec_stmt_forc`) over [`crate::cursors`] portals.
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use pgarbor_common::{PgError, Result, SqlState};
+use pgarbor_sql::ir::BoundStatement;
 use pgarbor_sql::plpgsql::{FetchDirection, PlQuery, PlSql, PlStmt, PlTarget};
 use pgarbor_types::{oids, Datum, TypeId};
 
 use super::state::{Flow, Interp, VarRef};
+use super::stmt::modifies;
 use crate::context::ExecContext;
 use crate::cursors::{self, Direction, Portal};
 use crate::spi::SpiResult;
@@ -45,7 +47,7 @@ impl Interp {
     }
 
     /// Run a bound cursor's query with its arguments bound as variables.
-    fn bound_cursor_rows(&mut self, cx: &mut ExecContext, idx: usize, args: Option<&PlSql>) -> Result<(SpiResult, Option<bool>, String)> {
+    fn bound_cursor_rows(&mut self, cx: &mut ExecContext, idx: usize, args: Option<&PlSql>, observe: &dyn Fn(&BoundStatement)) -> Result<(SpiResult, Option<bool>, String)> {
         let decl = self.vars.borrow()[idx].cursor.clone().ok_or_else(|| PgError::internal("cursor variable without a query"))?;
         let cname = self.vars.borrow()[idx].name.clone();
         let given: Vec<String> = match args {
@@ -113,7 +115,10 @@ impl Interp {
                 self.assign_var(cx, i, val, t)?;
             }
             self.opening_cursor = true;
-            self.run_sql(cx, &decl.query.text, decl.query.offset, &|_| Ok(()))
+            self.run_sql(cx, &decl.query.text, decl.query.offset, &|stmt| {
+                observe(stmt);
+                Ok(())
+            })
         })();
         self.opening_cursor = false;
         self.pop_scope();
@@ -166,7 +171,7 @@ impl Interp {
                 (rows?, scroll, text)
             }
             None => {
-                let (r, s, t) = self.bound_cursor_rows(cx, idx, args)?;
+                let (r, s, t) = self.bound_cursor_rows(cx, idx, args, &|_| {})?;
                 check_scroll_for_update(s, &t)?;
                 (r, s, t)
             }
@@ -262,7 +267,8 @@ impl Interp {
         if cursors::exists(pid(cx), txn, &name) {
             return Err(PgError::new(SqlState::from_code("42P03").unwrap_or(SqlState::DUPLICATE_OBJECT), format!("cursor \"{name}\" already in use")));
         }
-        let (rows, scroll, text) = self.bound_cursor_rows(cx, idx, args)?;
+        let writes = Cell::new(false);
+        let (rows, scroll, text) = self.bound_cursor_rows(cx, idx, args, &|stmt| writes.set(modifies(stmt)))?;
         let types: Vec<TypeId> = rows.columns.iter().map(|c| c.type_id).collect();
         let names: Vec<String> = rows.columns.iter().map(|c| c.name.clone()).collect();
         self.open_portal(cx, &name, rows, scroll, text)?;
@@ -282,7 +288,10 @@ impl Interp {
                 let (mut rows, _) = cursors::with_portal(pid(cx), txn, &name, |p| p.fetch(Direction::Forward, 1, true))?;
                 Ok(rows.pop())
             };
-            self.loop_over(cx, label, &[t], &types, &names, &mut next, body)
+            cx.stmt.writable_loops += u32::from(writes.get());
+            let flow = self.loop_over(cx, label, &[t], &types, &names, &mut next, body);
+            cx.stmt.writable_loops -= u32::from(writes.get());
+            flow
         })();
         self.pop_scope();
         cursors::close(pid(cx), txn, &name);

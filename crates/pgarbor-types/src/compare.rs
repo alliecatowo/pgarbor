@@ -158,8 +158,9 @@ fn field_kind(env: &dyn TypeEnv, ty: TypeId) -> Result<Kind> {
 }
 
 /// PG `record_cmp` and `record_eq` look up the column's comparison function, which `unknown` lacks.
-fn unknown_err(_eq: bool) -> PgError {
-    PgError::new(SqlState::UNDEFINED_FUNCTION, "could not identify a comparison function for type unknown")
+fn unknown_err(eq: bool) -> PgError {
+    let what = if eq { "an equality operator" } else { "a comparison function" };
+    PgError::new(SqlState::UNDEFINED_FUNCTION, format!("could not identify {what} for type unknown"))
 }
 
 fn unknown_hash_err() -> PgError {
@@ -323,7 +324,7 @@ fn cmp_kind(env: &dyn TypeEnv, kind: &Kind, a: &Datum, b: &Datum, eq: bool) -> R
         Kind::Unknown => return Err(unknown_err(eq)),
         Kind::Extension(order) => {
             return match (a, b) {
-                (Datum::Text(x), Datum::Text(y)) => order.compare(env.database_text().ctype, x, y),
+                (Datum::Text(x), Datum::Text(y)) => order.compare(env, x, y),
                 _ => Err(PgError::internal("value of an extension type is not text")),
             };
         }
@@ -861,24 +862,32 @@ pub fn is_orderable(env: &dyn TypeEnv, ty: TypeId) -> Result<bool> {
 /// Whether [`cmp_datums`] is a total order for `ty`. The comparison of an extension type need not be:
 /// cubes with different numbers of dimensions can form a cycle.
 pub fn has_total_order(env: &dyn TypeEnv, ty: TypeId) -> Result<bool> {
-    fn total(env: &dyn TypeEnv, kind: &Kind) -> Result<bool> {
-        Ok(match kind {
-            Kind::Extension(order) => order.has_sort_key(),
-            Kind::Array(k) => total(env, k)?,
-            Kind::Composite(oid) => {
-                for f in env.composite_fields(*oid).unwrap_or_default().iter().filter(|f| !f.dropped) {
-                    if !total(env, &classify(env, f.type_id.oid)?)? {
-                        return Ok(false);
-                    }
+    // Ranges and records name the types of their values themselves, so nothing is known of them here.
+    kind_has_keys(env, &kind_of(env, ty)?, false)
+}
+
+/// Whether equal values of `ty` have equal keys, so that they can be matched by hashing. Not so for cube,
+/// for which PostgreSQL has no hash operator class: a NaN coordinate equals every number.
+pub fn has_equality_key(env: &dyn TypeEnv, ty: TypeId) -> Result<bool> {
+    kind_has_keys(env, &kind_of(env, ty)?, true)
+}
+
+/// `opaque` is the answer for a kind that does not tell what it holds.
+fn kind_has_keys(env: &dyn TypeEnv, kind: &Kind, opaque: bool) -> Result<bool> {
+    Ok(match kind {
+        Kind::Extension(order) => order.has_sort_key(),
+        Kind::Array(k) => kind_has_keys(env, k, opaque)?,
+        Kind::Composite(oid) => {
+            for f in env.composite_fields(*oid).unwrap_or_default().iter().filter(|f| !f.dropped) {
+                if !kind_has_keys(env, &classify(env, f.type_id.oid)?, opaque)? {
+                    return Ok(false);
                 }
-                true
             }
-            // Their values name their own types.
-            Kind::Range | Kind::Record => false,
-            _ => true,
-        })
-    }
-    total(env, &kind_of(env, ty)?)
+            true
+        }
+        Kind::Range | Kind::Record => opaque,
+        _ => true,
+    })
 }
 
 /// Stable sort that ends at the first comparison error and, unlike `sort_by`, never panics when `cmp`
@@ -1085,8 +1094,10 @@ mod tests {
         let ty = crate::anon_record::record_type(env(), [TypeId::INT4, TypeId::of(oids::UNKNOWN)]).unwrap();
         let row = |n: i32| Datum::Record(vec![Datum::Int4(n), Datum::text("a")]);
         assert_eq!(cmp_datums(env(), ty, &row(1), &row(2)).unwrap(), Ordering::Less);
-        assert!(cmp_datums(env(), ty, &row(1), &row(1)).is_err());
-        assert!(sql_eq(env(), ty, &row(1), &row(1)).is_err());
+        let e = cmp_datums(env(), ty, &row(1), &row(1)).unwrap_err();
+        assert_eq!(e.message, "could not identify a comparison function for type unknown");
+        let e = sql_eq(env(), ty, &row(1), &row(1)).unwrap_err();
+        assert_eq!(e.message, "could not identify an equality operator for type unknown");
     }
 
     #[test]

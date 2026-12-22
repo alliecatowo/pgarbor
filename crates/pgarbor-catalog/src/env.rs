@@ -13,6 +13,8 @@ use std::sync::Arc;
 #[derive(Clone, Debug)]
 pub struct CatalogEnv {
     snapshot: CatalogSnapshot,
+    /// The `search_path` setting behind `path`; `None` when the caller fixed the path itself.
+    setting: Option<Arc<SearchPath>>,
     path: Arc<ResolvedSearchPath>,
     /// What stored text sees instead of `path`: `pg_catalog` alone.
     stored_path: Arc<ResolvedSearchPath>,
@@ -85,9 +87,26 @@ impl CatalogEnv {
     /// Resolve `search_path` for `current_user` (its name looked up in the snapshot; an unknown
     /// role resolves `$user` to nothing) and build the env. Database = `postgres` (5).
     pub fn new(snapshot: CatalogSnapshot, search_path: &SearchPath, current_user: Oid) -> Result<CatalogEnv> {
-        let user_name = snapshot.role_name(current_user).unwrap_or("").to_string();
-        let resolved = resolve_search_path(&snapshot, search_path, &user_name, None)?;
-        Ok(CatalogEnv::with_resolved(snapshot, resolved, current_user))
+        let resolved = ResolvedSearchPath::default();
+        Ok(CatalogEnv::with_resolved(snapshot, resolved, current_user).with_setting(search_path))
+    }
+
+    fn with_setting(mut self, search_path: &SearchPath) -> CatalogEnv {
+        self.setting = Some(Arc::new(search_path.clone()));
+        self.resolve_path();
+        self
+    }
+
+    /// Resolve the setting again: which schemas it reaches depends on the catalog, the current user
+    /// and its privileges, the database and the temporary namespace (PG `recomputeNamespacePath`).
+    fn resolve_path(&mut self) {
+        if let Some(setting) = &self.setting {
+            let temp = self.path.temp_namespace;
+            let resolved = resolve_search_path(&self.snapshot, setting, self.current_user, self.database, temp);
+            if *self.path != resolved {
+                self.path = Arc::new(resolved);
+            }
+        }
     }
 
     pub fn with_branch_catalogs(mut self, catalogs: crate::branch_read::BranchCatalogsRef) -> CatalogEnv {
@@ -110,6 +129,7 @@ impl CatalogEnv {
         };
         CatalogEnv {
             snapshot,
+            setting: None,
             stored_path: Arc::new(stored_path),
             path: Arc::new(path),
             current_user,
@@ -136,29 +156,26 @@ impl CatalogEnv {
         CatalogEnv::with_resolved(snapshot, ResolvedSearchPath::builtin_default(), crate::builtin::BOOTSTRAP_SUPERUSER)
     }
 
-    /// Same session context over a different snapshot (after DDL / invalidation). The search path is
-    /// NOT re-resolved; callers that changed schemas must call `new` again (PG recomputes the path
-    /// on every namespace invalidation; pgarbor does it per statement in the session layer).
+    /// Same session context over a different snapshot (after DDL / invalidation). The search path
+    /// follows the schemas, roles and privileges of the new snapshot, as in PG.
     pub fn with_snapshot(&self, snapshot: CatalogSnapshot) -> CatalogEnv {
-        CatalogEnv { snapshot, ..self.clone() }
+        let mut env = CatalogEnv { snapshot, ..self.clone() };
+        env.resolve_path();
+        env
     }
 
     /// Same env acting as `user`: everything else is kept, and `path` is resolved again because
     /// `$user` and schema USAGE depend on the user.
     pub fn with_current_user(&self, user: Oid, path: &SearchPath) -> Result<CatalogEnv> {
-        let user_name = self.snapshot.role_name(user).unwrap_or("");
-        let resolved = resolve_search_path(&self.snapshot, path, user_name, self.path.temp_namespace)?;
-        Ok(CatalogEnv { path: Arc::new(resolved), current_user: user, ..self.clone() })
+        Ok(CatalogEnv { current_user: user, ..self.clone() }.with_setting(path))
     }
 
     /// Same env for the session whose temporary namespace is `temp` (the namespace need not exist
     /// yet); `path` is the setting this env was resolved from.
     pub fn with_temp_namespace(mut self, temp: Oid, path: &SearchPath) -> Result<CatalogEnv> {
-        let user_name = self.snapshot.role_name(self.current_user).unwrap_or("");
-        let resolved = resolve_search_path(&self.snapshot, path, user_name, Some(temp))?;
         self.stored_path = Arc::new(ResolvedSearchPath { temp_namespace: Some(temp), ..(*self.stored_path).clone() });
-        self.path = Arc::new(resolved);
-        Ok(self)
+        self.path = Arc::new(ResolvedSearchPath { temp_namespace: Some(temp), ..(*self.path).clone() });
+        Ok(self.with_setting(path))
     }
 
     /// The session's temporary namespace, when it has been created.
@@ -166,11 +183,18 @@ impl CatalogEnv {
         self.path.temp_namespace.filter(|t| self.snapshot.namespace(*t).is_some())
     }
 
+    /// Whether the search path comes from this setting.
+    pub fn follows(&self, search_path: &SearchPath) -> bool {
+        self.setting.as_deref() == Some(search_path)
+    }
+
     /// Same env with explicit session user / database.
     pub fn with_session(mut self, session_user: Oid, database: Oid) -> CatalogEnv {
         self.session_user = session_user;
         self.database = database;
         self.collations = Default::default();
+        // The owner of the database holds the privileges of `pg_database_owner`.
+        self.resolve_path();
         self
     }
 

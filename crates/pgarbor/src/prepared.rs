@@ -19,7 +19,8 @@
 //! Called before every execution: refresh the env (`refresh_env`); if the snapshot differs from the one
 //! the statement was bound against AND `catalog::invalidation::plan_is_stale(deps, &inv, old, new)` (deps =
 //! the cached plan's `Plan::deps`, or all-true if no plan) re-bind from `raw` (same declared types) and drop
-//! the cached plan. If the new result columns differ in count or type from the old ones:
+//! the cached plan. The same happens when the resolved search path changed (`SET search_path`, `SET ROLE`,
+//! a schema or a grant came or went), as names may now mean something else. If the new result columns differ in count or type from the old ones:
 //! 0A000 `cached plan must not change result type` (only if the client already received a
 //! RowDescription, i.e. always for protocol statements; SQL PREPARE statements re-describe silently).
 //! Plan choice: the first 5 executions use CUSTOM plans (`param_values = Some(values)`), then the GENERIC
@@ -39,14 +40,14 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use pgarbor_plan::context::PlannedSizes;
-use pgarbor_catalog::{invalidation, CatalogEnv, CatalogSnapshot, CatalogVersion};
-use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_catalog::{invalidation, CatalogEnv, CatalogSnapshot, CatalogVersion, ResolvedSearchPath};
+use pgarbor_common::{stack, Oid, PgError, Result, SqlState};
 use pgarbor_exec::execute::NoCopyChannel;
 use pgarbor_exec::context::{PlAnalysis, PlStatementKey};
 use pgarbor_exec::ExecResult;
 use pgarbor_plan::plan::{ColumnDesc, Plan};
 use pgarbor_sql::ir::{BoundExecute, BoundPrepare, BoundStatement};
-use pgarbor_sql::parser::cursor::{parse_simple, SimpleStatement};
+use pgarbor_sql::parser::cursor::{parse_simple_client, SimpleStatement};
 use pgarbor_sql::{Lexing, RawStatement, SourceMap};
 use pgarbor_types::{Datum, TypeId};
 
@@ -74,6 +75,8 @@ pub struct PreparedStatement {
     pub text: String,
     /// `None` for an empty query.
     pub raw: Option<RawStatement>,
+    /// A cursor command as read at Parse time, under the lexing settings of that moment.
+    pub(crate) cursor: Option<Rc<SimpleStatement>>,
     /// Parameter types declared by the client (`unknown` / OID 0 entries are inferred).
     pub declared: Vec<TypeId>,
     /// Final parameter types.
@@ -88,6 +91,8 @@ pub struct PreparedStatement {
     pub prepare_time: i64,
     pub generic_plans: i64,
     pub custom_plans: i64,
+    /// Search path the statement was last bound with (PG `CachedPlanSource.search_path`).
+    pub(crate) bound_path: ResolvedSearchPath,
     /// Catalog snapshot the statement was last bound against: the old side of
     /// `invalidation::diff` in `ensure_current`. Maintained only by this module.
     pub(crate) bound_snapshot: Option<CatalogSnapshot>,
@@ -185,7 +190,7 @@ pub(crate) fn duplicate_statement(name: &str) -> PgError {
 }
 
 /// Parse the text of a statement to prepare: none = empty query (`None`), one = `Some`, more = 42601.
-fn parse_prepared_text(text: &str, lexing: Lexing, warnings: &mut Vec<PgError>) -> Result<Option<RawStatement>> {
+pub(crate) fn parse_prepared_text(text: &str, lexing: Lexing, warnings: &mut Vec<PgError>) -> Result<Option<RawStatement>> {
     let mut stmts = pgarbor_sql::parse_client(text, lexing, warnings)?;
     if stmts.len() > 1 {
         return Err(PgError::new(SqlState::SYNTAX_ERROR, "cannot insert multiple commands into a prepared statement"));
@@ -195,11 +200,11 @@ fn parse_prepared_text(text: &str, lexing: Lexing, warnings: &mut Vec<PgError>) 
 
 /// The cursor command `text` consists of (DECLARE, FETCH, MOVE, CLOSE), which the session runs itself
 /// rather than through the binder.
-pub(crate) fn cursor_command(text: &str) -> Result<Option<SimpleStatement>> {
+pub(crate) fn cursor_command(text: &str, lexing: Lexing, warnings: &mut Vec<PgError>) -> Result<Option<SimpleStatement>> {
     if !starts_cursor_command(text) {
         return Ok(None);
     }
-    let mut statements = parse_simple(text)?;
+    let mut statements = parse_simple_client(text, lexing, warnings)?;
     if statements.len() > 1 {
         return Err(PgError::new(SqlState::SYNTAX_ERROR, "cannot insert multiple commands into a prepared statement"));
     }
@@ -302,10 +307,14 @@ impl Session {
         if !name.is_empty() && self.prepared.get(name).is_some() {
             return Err(duplicate_statement(name));
         }
-        if let Some(command) = cursor_command(text)? {
-            return self.prepare_cursor_command(name, text, &command, declared, from_sql);
-        }
         let mut warnings = Vec::new();
+        let command = cursor_command(text, self.lexing(), &mut warnings);
+        if !from_sql {
+            self.pending_notices.append(&mut warnings);
+        }
+        if let Some(command) = command? {
+            return self.prepare_cursor_command(name, text, command, declared, from_sql);
+        }
         let raw = parse_prepared_text(text, self.lexing(), &mut warnings);
         // SQL PREPARE's text was already lexed, and warned about, with its query string.
         if !from_sql {
@@ -337,11 +346,13 @@ impl Session {
         self.pending_notices.extend(notices);
         let catalog_version = env.snapshot().version();
         let bound_snapshot = Some(env.snapshot().clone());
+        let bound_path = env.path().clone();
         let prepare_time = self.statement_timestamp()?;
         self.prepared.put(PreparedStatement {
             name: name.to_string(),
             text: text.to_string(),
             raw,
+            cursor: None,
             declared: declared.to_vec(),
             param_types,
             columns,
@@ -352,6 +363,7 @@ impl Session {
             prepare_time,
             generic_plans: 0,
             custom_plans: 0,
+            bound_path,
             bound_snapshot,
         });
         Ok(())
@@ -363,7 +375,7 @@ impl Session {
         &mut self,
         name: &str,
         text: &str,
-        command: &SimpleStatement,
+        command: SimpleStatement,
         declared: &[TypeId],
         from_sql: bool,
     ) -> Result<()> {
@@ -372,7 +384,7 @@ impl Session {
         }
         let mut param_types = declared.to_vec();
         let mut columns = None;
-        match command {
+        match &command {
             SimpleStatement::Declare { query, .. } => {
                 if let Some(txn) = self.txn.as_mut() {
                     txn.begin_statement()?;
@@ -390,6 +402,7 @@ impl Session {
             name: name.to_string(),
             text: text.to_string(),
             raw: None,
+            cursor: Some(Rc::new(command)),
             declared: declared.to_vec(),
             param_types,
             columns,
@@ -400,6 +413,7 @@ impl Session {
             prepare_time,
             generic_plans: 0,
             custom_plans: 0,
+            bound_path: env.path().clone(),
             bound_snapshot: Some(env.snapshot().clone()),
         });
         Ok(())
@@ -426,8 +440,9 @@ impl Session {
         let rebound: Option<Rebound> = {
             let ps = self.prepared.get(name).ok_or_else(|| missing_statement(name))?;
             let version_changed = ps.catalog_version != new_version;
+            let path_changed = ps.bound_path != *env.path();
             match ps.raw.as_ref() {
-                Some(raw) if version_changed && needs_rebind(ps, snap) => {
+                Some(raw) if path_changed || version_changed && needs_rebind(ps, snap) => {
                     let mut out = {
                         let ctx = self.bind_context(&env, ps.declared.clone())?;
                         pgarbor_sql::bind(raw, &ctx)?
@@ -458,6 +473,7 @@ impl Session {
         let ps = self.prepared.get_mut(name).ok_or_else(|| missing_statement(name))?;
         ps.catalog_version = new_version;
         ps.bound_snapshot = Some(snap.clone());
+        ps.bound_path = env.path().clone();
         if let Some(r) = rebound {
             ps.bound = Some(r.bound);
             ps.param_types = r.param_types;
@@ -588,22 +604,25 @@ impl Session {
         }
     }
 
-    /// SQL `PREPARE`.
-    pub(crate) fn exec_sql_prepare(&mut self, p: &BoundPrepare) -> Result<StatementResult> {
+    /// SQL `PREPARE`. `raw` is the PREPARE statement as parsed when its query string arrived: its text
+    /// is not lexed again, so a later `SET standard_conforming_strings` does not reread it.
+    pub(crate) fn exec_sql_prepare(&mut self, p: &BoundPrepare, raw: Option<&RawStatement>) -> Result<StatementResult> {
         if self.prepared.get(&p.name).is_some() {
             return Err(duplicate_statement(&p.name));
         }
-        let raw = parse_prepared_text(&p.text, self.lexing(), &mut Vec::new())?;
+        let raw = raw.cloned().ok_or_else(|| PgError::internal("PREPARE run without its parsed statement"))?;
         let env = self.refresh_env()?;
         // The binder already bound the inner statement with the final parameter types: reuse it.
         let columns = self.describe_columns(&env, &p.statement)?;
         let catalog_version = env.snapshot().version();
         let bound_snapshot = Some(env.snapshot().clone());
+        let bound_path = env.path().clone();
         let prepare_time = self.statement_timestamp()?;
         self.prepared.put(PreparedStatement {
             name: p.name.clone(),
             text: p.query_string.clone(),
-            raw,
+            raw: Some(raw),
+            cursor: None,
             declared: p.param_types.clone(),
             param_types: p.param_types.clone(),
             columns,
@@ -614,6 +633,7 @@ impl Session {
             prepare_time,
             generic_plans: 0,
             custom_plans: 0,
+            bound_path,
             bound_snapshot,
         });
         Ok(StatementResult::Command { tag: "PREPARE".to_string() })
@@ -685,7 +705,7 @@ impl Session {
                 ),
             ));
         }
-        if let Some(command) = cursor_command(&ps.text)? {
+        if let Some(command) = ps.cursor.clone() {
             let out = self.run_cursor_with(&command, &params)?;
             self.pending_notices.extend(out.notices);
             return Ok(out.result);
@@ -694,7 +714,7 @@ impl Session {
             Some(s) => s,
             None => return Ok(StatementResult::Empty),
         };
-        if let Some(result) = self.exec_session_statement(stmt)? {
+        if let Some(result) = self.exec_session_statement(stmt, ps.raw.as_ref())? {
             return Ok(result);
         }
         // CREATE TABLE AS EXECUTE runs another prepared statement's query, with that one's parameters.
@@ -737,6 +757,10 @@ impl Session {
 
     /// Embedded convenience: `PREPARE` over the extended path, returning the description.
     pub fn prepare(&mut self, name: &str, sql: &str, param_types: &[Oid]) -> Result<StatementDescription> {
+        stack::deep(|| self.prepare_deep(name, sql, param_types))
+    }
+
+    fn prepare_deep(&mut self, name: &str, sql: &str, param_types: &[Oid]) -> Result<StatementDescription> {
         let declared: Vec<TypeId> = param_types.iter().map(|oid| TypeId::of(*oid)).collect();
         self.run_in_implicit_txn(|s| {
             let sql = s.database_text(sql)?;
@@ -751,8 +775,10 @@ impl Session {
 
     /// Embedded convenience: execute a prepared statement with typed values.
     pub fn execute_prepared(&mut self, name: &str, params: &[Datum]) -> Result<StatementResult> {
-        let values = self.database_values(params)?;
-        self.run_in_implicit_txn(|s| s.run_prepared(name, ParamValues { types: Vec::new(), values }))
+        stack::deep(|| {
+            let values = self.database_values(params)?;
+            self.run_in_implicit_txn(|s| s.run_prepared(name, ParamValues { types: Vec::new(), values }))
+        })
     }
 }
 
@@ -767,6 +793,7 @@ mod tests {
             name: name.to_string(),
             text: format!("SELECT {name}"),
             raw: None,
+            cursor: None,
             declared: Vec::new(),
             param_types: Vec::new(),
             columns: None,
@@ -777,6 +804,7 @@ mod tests {
             prepare_time: 0,
             generic_plans: 0,
             custom_plans: 0,
+            bound_path: ResolvedSearchPath::default(),
             bound_snapshot: None,
         }
     }
@@ -862,7 +890,20 @@ mod tests {
         let described = s.prepare("f", "-- next\nfetch c", &[]).unwrap();
         assert_eq!(described.columns.map(|c| c.len()), Some(1));
         assert_eq!(s.execute_prepared("f", &[]).unwrap().rows().len(), 1);
-        assert!(cursor_command("SELECT 1").unwrap().is_none());
+        assert!(cursor_command("SELECT 1", Lexing::default(), &mut Vec::new()).unwrap().is_none());
+    }
+
+    #[test]
+    fn cursor_commands_are_lexed_once_under_the_settings_at_parse_time() {
+        let db = Database::in_memory().unwrap();
+        let mut s = db.session("main", SessionOptions::default()).unwrap();
+        s.simple_query("SET standard_conforming_strings = off; SET escape_string_warning = off; BEGIN").unwrap();
+        s.prepare("d", r"DECLARE c CURSOR FOR SELECT 'a\'b'", &[]).unwrap();
+        // Bind and Execute run what Parse read, whatever the settings are by then.
+        s.simple_query("SET standard_conforming_strings = on").unwrap();
+        s.execute_prepared("d", &[]).unwrap();
+        s.prepare("f", "FETCH c", &[]).unwrap();
+        assert_eq!(s.execute_prepared("f", &[]).unwrap().rows()[0][0], Datum::text("a'b"));
     }
 
     #[test]

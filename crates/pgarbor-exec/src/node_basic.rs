@@ -60,6 +60,11 @@ impl RowSource for FilterOp {
     }
 }
 
+/// Wraps `input` so that only the rows for which `predicate` is TRUE pass, evaluated on every pass.
+pub(crate) fn filter(input: Box<dyn RowSource>, predicate: BoundExpr) -> Box<dyn RowSource> {
+    Box::new(FilterOp { input, predicate, ticks: 0 })
+}
+
 /// Project operator: each output row is the list of expressions evaluated over one input row.
 struct ProjectOp {
     input: Box<dyn RowSource>,

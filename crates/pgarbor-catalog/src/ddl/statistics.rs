@@ -65,7 +65,7 @@ impl CatalogEnv {
     pub fn lookup_statistic(&self, name: &QName) -> Result<Option<Oid>> {
         let snap = self.snapshot();
         if let Some(schema) = &name.schema {
-            let ns = self.explicit_namespace_oid(schema)?;
+            let ns = self.namespace_for_use(schema)?;
             return Ok(snap.statistic_in_namespace(ns, &name.name).map(|s| s.oid));
         }
         let temp = self.path().temp_namespace;

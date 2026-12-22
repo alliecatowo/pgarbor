@@ -6,6 +6,8 @@
 //! A `COLLATE` clause is explicit, everything else that has a collation (a column, a literal, the result of a
 //! sub-query) is implicit. An operator or function merges its inputs; its result, if collatable, takes the merged
 //! collation along.
+use std::sync::Arc;
+
 use pgarbor_common::ids::FIRST_NORMAL_OID;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::AggKind;
@@ -155,6 +157,19 @@ impl Assign<'_, '_> {
         relation.map_or_else(Vec::new, |r| r.columns.iter().map(|c| c.collation).collect())
     }
 
+    /// The collation attribute `field` of the composite type `ty`, or of a domain over one, was
+    /// declared with.
+    fn attribute_collation(&self, mut ty: Oid, field: i16) -> Option<Oid> {
+        let mut info = TypeEnv::type_info(self.b.env, ty)?;
+        while info.basetype != 0 && info.basetype != ty {
+            ty = info.basetype;
+            info = TypeEnv::type_info(self.b.env, ty)?;
+        }
+        let relation = self.b.env.snapshot().relation(info.relid)?;
+        let attribute = relation.columns.iter().find(|c| c.attnum == field)?;
+        Some(attribute.collation)
+    }
+
     /// The query level `levels_up` levels out.
     fn level(&self, levels_up: u32) -> Option<&Level> {
         self.levels.iter().rev().nth(levels_up as usize)
@@ -256,7 +271,8 @@ impl Assign<'_, '_> {
             }
             ExprKind::FieldSelect(f) => {
                 self.expr(&mut f.arg)?;
-                State::implicit(own)
+                let declared = self.attribute_collation(f.arg.ty.oid, f.field);
+                State::implicit(declared.filter(|c| *c != 0).unwrap_or(own))
             }
             ExprKind::Row(r) => {
                 self.apart(&mut r.args)?;
@@ -377,7 +393,7 @@ impl Assign<'_, '_> {
 
     /// The test of `x IN (SELECT ...)` compares each field of `x` with the column in its place.
     fn sublink(&mut self, link: &mut SubLink) -> Result<State> {
-        let columns = self.query(&mut link.subquery)?;
+        let columns = self.query(Arc::make_mut(&mut link.subquery))?;
         let columns = columns.into_iter().map(|c| State::implicit(c.collation()));
         if matches!(link.kind, SubLinkKind::Scalar | SubLinkKind::Array) {
             self.apart(link.test.as_deref_mut())?;
@@ -415,6 +431,7 @@ impl Assign<'_, '_> {
         for (i, cte) in ctes.iter_mut().enumerate() {
             let columns = match &mut cte.body {
                 CteBody::Query(q) => {
+                    let q = Arc::make_mut(q);
                     // The columns of a recursive query are those of its first arm.
                     if let (true, QueryBody::SetOp(s)) = (cte.recursive, &mut q.body) {
                         let first = self.nested(|a| a.query(&mut s.left))?;

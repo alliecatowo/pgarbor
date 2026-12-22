@@ -93,6 +93,33 @@ fn copy_respects_policies() {
 }
 
 #[test]
+fn merge_checks_an_inheritance_childs_old_row_before_its_triggers() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE ROLE u",
+        "CREATE TABLE p(id int, v int)",
+        "CREATE TABLE c() INHERITS (p)",
+        "INSERT INTO c VALUES (1, 10)",
+        "CREATE FUNCTION skip() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'",
+        "CREATE TRIGGER skip BEFORE UPDATE OR DELETE ON c FOR EACH ROW EXECUTE FUNCTION skip()",
+        "GRANT SELECT, UPDATE, DELETE ON p TO u",
+        "ALTER TABLE p ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY s ON p FOR SELECT USING (true)",
+        "CREATE POLICY w ON p FOR UPDATE USING (false)",
+        "CREATE POLICY d ON p FOR DELETE USING (false)",
+        "SET ROLE u",
+    ] {
+        execute(&mut s, sql);
+    }
+    let denied = "target row violates row-level security policy (USING expression) for table \"p\"";
+    for action in ["UPDATE SET v = 1", "DELETE"] {
+        let sql = format!("MERGE INTO p USING (VALUES (1)) x(id) ON p.id = x.id WHEN MATCHED THEN {action}");
+        assert_eq!(error(&mut s, &sql), ("42501".into(), denied.into()), "{sql}");
+    }
+}
+
+#[test]
 fn a_column_grant_reads_through_policies() {
     let db = Database::in_memory().expect("create");
     let mut s = session(&db, "main");

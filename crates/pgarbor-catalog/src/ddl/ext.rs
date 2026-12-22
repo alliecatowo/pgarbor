@@ -216,7 +216,7 @@ impl<'a> CatalogTxn<'a> {
                 }
             }
             Some(ExtObject::Operator(o)) => {
-                if env.lookup_operator_opt(Some(&ns_name), name, o.left, o.right).is_some_and(|f| f != o.oid) {
+                if env.operator_in_namespace(ns, name, o.left, o.right).is_some_and(|f| f != o.oid) {
                     return Err(PgError::new(
                         SqlState::UNIQUE_VIOLATION,
                         "duplicate key value violates unique constraint \"pg_operator_oprname_l_r_n_index\"",

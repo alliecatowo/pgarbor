@@ -75,3 +75,57 @@ fn copied_and_generated_expressions_refuse_it() {
     assert_eq!(error.message, "cannot use whole-row variable in column generation expression");
     assert_eq!(error.position, sql.find("g::text").map(|i| i as u32 + 1));
 }
+
+#[test]
+fn a_child_binds_the_check_again() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    run(&mut s, &[
+        "CREATE TABLE parent (a int)",
+        "CREATE TABLE child (parent int) INHERITS (parent)",
+        "CREATE TABLE grandchild () INHERITS (child)",
+        "ALTER TABLE parent ADD CONSTRAINT c CHECK (parent IS NOT NULL)",
+        "INSERT INTO child VALUES (NULL, 1)",
+    ]);
+    violation(&mut s, "INSERT INTO parent VALUES (NULL)");
+    violation(&mut s, "INSERT INTO child VALUES (1, NULL)");
+    violation(&mut s, "INSERT INTO grandchild VALUES (1, NULL)");
+    assert_rows(
+        &mut s,
+        "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'parent'::regclass",
+        "VALUES ('CHECK ((parent.* IS NOT NULL))')",
+    );
+    for table in ["child", "grandchild"] {
+        assert_rows(
+            &mut s,
+            &format!("SELECT pg_get_constraintdef(oid), conkey::text FROM pg_constraint WHERE conrelid = '{table}'::regclass"),
+            "VALUES ('CHECK ((parent IS NOT NULL))', '{2}')",
+        );
+    }
+    run(&mut s, &["CREATE TABLE q (a int)", "CREATE TABLE r () INHERITS (q)"]);
+    for (sql, code, message) in [
+        ("ALTER TABLE q ADD CHECK (q IS NOT NULL)", "42703", "column \"q\" does not exist"),
+        ("ALTER TABLE q ADD CHECK (q.* IS NOT NULL)", "42P01", "missing FROM-clause entry for table \"q\""),
+    ] {
+        let error = s.simple_query(sql).expect_err(sql);
+        assert_eq!((error.sqlstate.to_string().as_str(), error.message.as_str()), (code, message), "{sql}");
+    }
+}
+
+#[test]
+fn null_tests_skip_dropped_attributes_and_not_columns_named_like_them() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    run(&mut s, &[
+        "CREATE TABLE t (\"........pg.dropped.keep\" int, g int GENERATED ALWAYS AS (NULL::int) VIRTUAL)",
+        "INSERT INTO t VALUES (1)",
+        "CREATE TABLE u (a int, b int)",
+        "INSERT INTO u VALUES (1, NULL)",
+        "ALTER TABLE u DROP COLUMN b",
+        "CREATE TABLE w (x u)",
+        "INSERT INTO w SELECT u FROM u",
+    ]);
+    assert_rows(&mut s, "SELECT t IS NULL, t IS NOT NULL FROM t", "VALUES (false, false)");
+    assert_rows(&mut s, "SELECT u IS NULL, u IS NOT NULL FROM u", "VALUES (false, true)");
+    assert_rows(&mut s, "SELECT x IS NULL, x IS NOT NULL FROM w", "VALUES (false, true)");
+}

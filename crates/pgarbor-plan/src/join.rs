@@ -42,9 +42,11 @@
 //! 4. Output `vars = left.vars ++ right.vars` (Semi/Anti: left only), `out` accordingly, `ordering`:
 //!    NestedLoop/HashJoin(probe order) keep the outer ordering; MergeJoin: its key order.
 //! 5. `Plan` estimates via `cost::join_rows` etc.
+use std::borrow::Cow;
+
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_sql::ir::{BoundExpr, ColumnRef, ExprKind, OpExpr, OpRef, OuterRef};
-use pgarbor_types::compare::is_orderable;
+use pgarbor_types::compare::{has_equality_key, is_orderable};
 use pgarbor_types::{oids, TypeId};
 
 use crate::context::PlannerState;
@@ -180,34 +182,35 @@ fn disabled(st: &PlannerState, node: &PlanNode) -> u32 {
 }
 
 /// Make the sub-queries in the conditions of a table scan plans, once for all the ways to plan the scan.
-fn settle(st: &mut PlannerState, side: &mut LogicalPlan) -> Result<()> {
-    if let LogicalNode::Scan(scan) = &mut side.node
-        && matches!(scan.source, ScanSource::Table { is_virtual: false, .. })
-    {
+fn settle<'a>(st: &mut PlannerState, side: &'a LogicalPlan) -> Result<Cow<'a, LogicalPlan>> {
+    if !matches!(&side.node, LogicalNode::Scan(scan) if matches!(scan.source, ScanSource::Table { is_virtual: false, .. })) {
+        return Ok(Cow::Borrowed(side));
+    }
+    let mut side = side.clone();
+    if let LogicalNode::Scan(scan) = &mut side.node {
         (scan.policies, scan.quals) = planner::scan_conditions(st, scan)?;
     }
-    Ok(())
+    Ok(Cow::Owned(side))
 }
 
 /// Physical plan of a logical join (module docs step 1-5), of which `share` of the rows are read.
 pub fn plan_join(st: &mut PlannerState, j: &LogicalJoin, share: Share) -> Result<PlanNode> {
-    let mut lowered = j.clone();
-    lowered.quals = crate::subplan::process_sublinks_in(st, lowered.quals)?;
-    if lowered.lateral {
-        return plan_lateral_join(st, &lowered);
+    // Only the quals and the table scans are copied: `j` holds the whole join tree below, once per level.
+    let quals = crate::subplan::process_sublinks_in(st, j.quals.clone())?;
+    if j.lateral {
+        return plan_lateral_join(st, j, quals);
     }
-    settle(st, &mut lowered.left)?;
-    settle(st, &mut lowered.right)?;
-    let j = &lowered;
-    let (keys, residual) = extract_equi_keys(st, &j.quals, &j.left.rels, &j.right.rels)?;
+    let left_side = settle(st, &j.left)?;
+    let right_side = settle(st, &j.right)?;
+    let (keys, residual) = extract_equi_keys(st, &quals, &j.left.rels, &j.right.rels)?;
     // PG `select_mergejoin_clauses` disregards constant clauses, so `FULL JOIN .. ON TRUE` or `ON FALSE` is a join
     // without keys: a hash join with one bucket does it.
     let full = j.join_type == JoinType::Full;
     if full && keys.is_empty() && !residual.iter().all(|q| matches!(q.kind, ExprKind::Const(_))) {
         return Err(full_join_error());
     }
-    let left = planner::plan_logical(st, &j.left)?;
-    let right = planner::plan_logical(st, &j.right)?;
+    let left = planner::plan_logical(st, &left_side)?;
+    let right = planner::plan_logical(st, &right_side)?;
 
     let options = &st.ctx.options;
     let (hash_on, merge_on) = (options.enable_hashjoin, options.enable_mergejoin);
@@ -235,8 +238,8 @@ pub fn plan_join(st: &mut PlannerState, j: &LogicalJoin, share: Share) -> Result
     let cheaper = |a: (u32, f64), b: (u32, f64)| a.0 < b.0 || (a.0 == b.0 && a.1 < b.1);
     let mut pairs = None;
     for &swapped in sides {
-        let (outer, inner, inner_node) = if swapped { (&right, &j.left, &left) } else { (&left, &j.right, &right) };
-        let Some(lookup) = look_up(st, inner, inner_node, &j.quals, outer.est.rows)? else { continue };
+        let (outer, inner, inner_node) = if swapped { (&right, &*left_side, &left) } else { (&left, &*right_side, &right) };
+        let Some(lookup) = look_up(st, inner, inner_node, &quals, outer.est.rows)? else { continue };
         let (outer_in, inner_in) = (Input::of(outer), Input::of(&lookup.inner));
         let filter = operators(st, &lookup.rest);
         let found = outer_in.rows * inner_in.rows * sel(&lookup.rest)?;
@@ -425,6 +428,10 @@ fn equi_candidate(st: &PlannerState, q: &BoundExpr, left_rels: &[u32], right_rel
     // Hash and merge joins compare key bytes, which follow a record's declared column types. A
     // join compares records with their `=` operator instead, in a nested loop.
     if a.ty.oid == oids::RECORD {
+        return Ok(None);
+    }
+    // Such values (cube) match only by their `=` operator.
+    if !has_equality_key(st.ctx.env, a.ty)? {
         return Ok(None);
     }
     if is_volatile(a) || is_volatile(b) {
@@ -789,7 +796,7 @@ fn mark_column(x: BoundExpr) -> BoundExpr {
 }
 
 /// LATERAL join: nested loop whose inner side is parameterized by the outer columns it references.
-fn plan_lateral_join(st: &mut PlannerState, j: &LogicalJoin) -> Result<PlanNode> {
+fn plan_lateral_join(st: &mut PlannerState, j: &LogicalJoin, quals: Vec<BoundExpr>) -> Result<PlanNode> {
     if matches!(j.join_type, JoinType::Right | JoinType::Full) {
         return Err(PgError::new(
             SqlState::FEATURE_NOT_SUPPORTED,
@@ -804,8 +811,8 @@ fn plan_lateral_join(st: &mut PlannerState, j: &LogicalJoin) -> Result<PlanNode>
         .iter()
         .map(|(c, ty)| BoundExpr::new(ExprKind::Column(*c), *ty))
         .collect();
-    let nother = j.quals.len();
-    let qual = crate::qual_order::filter(st, j.quals.clone());
+    let nother = quals.len();
+    let qual = crate::qual_order::filter(st, quals);
     let inner = if param_exprs.is_empty() { maybe_materialize(st, right)? } else { right };
     let node = build_nested_loop(st, j.join_type, left, inner, qual, param_exprs, 0, nother)?;
     Ok(node)

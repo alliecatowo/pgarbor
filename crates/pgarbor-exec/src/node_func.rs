@@ -357,24 +357,30 @@ pub fn build_function_scan(node: &PlanNode, n: &FunctionScan, b: &mut BuildCtx) 
         _ => false,
     });
     let store = if table { b.store(node.out_types()) } else { None };
-    // PG keeps a function scan's rows and replays them on rescan unless a parameter it reads changed,
-    // so volatile functions do not run again. Other functions give the same rows when re-run, so
-    // they are not buffered.
-    let exprs = || n.funcs.iter().map(|f| &f.expr).chain(n.filter.iter());
-    let volatile = exprs().any(pgarbor_plan::pushdown::is_volatile);
+    // PG keeps the rows the functions returned and replays them on rescan unless a parameter the
+    // functions read changed, so volatile functions do not run again. The filter is evaluated above
+    // the kept rows, on every pass. Other functions give the same rows when re-run.
+    let volatile = n.funcs.iter().any(|f| pgarbor_plan::pushdown::is_volatile(&f.expr));
     let param_free =
-        !exprs().any(|e| e.any(&mut |x| matches!(x.kind, ExprKind::OuterRef(_) | ExprKind::SubPlan(_))));
+        !n.funcs.iter().any(|f| f.expr.any(&mut |x| matches!(x.kind, ExprKind::OuterRef(_) | ExprKind::SubPlan(_))));
     let scan: Box<dyn RowSource> = Box::new(FunctionScanOp {
         funcs: n.funcs.clone(),
         with_ordinality: n.with_ordinality,
-        filter: n.filter.clone(),
+        filter: if volatile { None } else { n.filter.clone() },
         iters: None,
         done: false,
         ordinal: 0,
         ticks: 0,
         store,
     });
-    Ok(if volatile { crate::node_basic::materialize(scan, param_free, None) } else { scan })
+    if !volatile {
+        return Ok(scan);
+    }
+    let kept = crate::node_basic::materialize(scan, param_free, None);
+    Ok(match &n.filter {
+        Some(predicate) => crate::node_basic::filter(kept, predicate.clone()),
+        None => kept,
+    })
 }
 
 pub fn build_project_set(node: &PlanNode, n: &ProjectSetNode, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {

@@ -16,7 +16,6 @@ use pgarbor_types::json::Jsonb;
 use pgarbor_types::numeric::Numeric;
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::keywords::Keyword;
-use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, TokenWithSpan, Word};
 
 use crate::source::SourceMap;
@@ -27,8 +26,6 @@ pub const SQLJSON_MARKER: &str = "\0sqljson";
 pub const IS_JSON_MARKER: &str = "\0isjson";
 /// Function name standing for `JSON(x ...)` with `WITH UNIQUE KEYS`.
 pub const JSON_CTOR_UNIQUE_MARKER: &str = "\0jsonunique";
-
-const MAX_NESTING: u32 = 64;
 
 /// Rewrite the SQL/JSON syntax of a statement; `None` when it has none.
 pub(crate) fn rewrite(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Option<Vec<TokenWithSpan>>> {
@@ -43,7 +40,7 @@ pub(crate) fn rewrite(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Option<
         return Ok(None);
     }
     let sig: Vec<TokenWithSpan> = toks.iter().filter(|t| !matches!(t.token, Token::Whitespace(_))).cloned().collect();
-    Rewriter { src, depth: 0 }.expand(&sig).map(Some)
+    Rewriter { src }.expand(&sig).map(Some)
 }
 
 fn word(t: &TokenWithSpan) -> Option<String> {
@@ -222,7 +219,6 @@ struct Args {
 
 struct Rewriter<'s> {
     src: &'s SourceMap,
-    depth: u32,
 }
 
 fn synth(token: Token, like: &TokenWithSpan) -> TokenWithSpan {
@@ -260,11 +256,9 @@ impl Rewriter<'_> {
     }
 
     fn expand(&mut self, toks: &[TokenWithSpan]) -> Result<Vec<TokenWithSpan>> {
-        self.depth += 1;
-        if self.depth > MAX_NESTING {
-            return Err(PgError::new(pgarbor_common::SqlState::STATEMENT_TOO_COMPLEX, "stack depth limit exceeded"));
-        }
-        let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len());
+        pgarbor_common::stack::check()?;
+        // Not sized for all of `toks`: every level of a nest would reserve room for the levels below.
+        let mut out: Vec<TokenWithSpan> = Vec::new();
         let mut cte_names = HashSet::new();
         let mut i = 0;
         while i < toks.len() {
@@ -331,7 +325,6 @@ impl Rewriter<'_> {
             out.push(t.clone());
             i += 1;
         }
-        self.depth -= 1;
         Ok(out)
     }
 
@@ -708,8 +701,7 @@ fn object_key_separator(toks: &[TokenWithSpan], start: usize) -> Option<usize> {
     let mut c = Cursor { toks, at: start };
     let pair = c.until(|c| matches!(c.peek(), Some(Token::Comma)));
     let dialect = PostgreSqlDialect {};
-    let mut parser = Parser::new(&dialect).with_recursion_limit(crate::parser::RECURSION_LIMIT)
-        .with_tokens_with_locations(pair.to_vec());
+    let mut parser = crate::nesting::parser(&dialect, pair.to_vec()).ok()?;
     parser.parse_expr().ok()?;
     let sep = parser.next_token();
     (matches!(sep.token, Token::Colon) || word(&sep).as_deref() == Some("VALUE"))

@@ -133,6 +133,36 @@ fn a_user_validator_runs_before_the_row_is_stored() {
 }
 
 #[test]
+fn altering_table_options_validates_only_the_lists_it_changes() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db);
+    run(
+        &mut s,
+        "CREATE TABLE calls (n serial, line text);
+         CREATE FUNCTION uval(text[], oid) RETURNS void LANGUAGE plpgsql AS $$ BEGIN
+           INSERT INTO calls (line) VALUES ($1::text || ' ' || $2::regclass::text);
+         END $$;
+         CREATE FOREIGN DATA WRAPPER uw;
+         CREATE SERVER us FOREIGN DATA WRAPPER uw;
+         CREATE FOREIGN TABLE t (a int OPTIONS (x '1'), b int OPTIONS (y '2')) SERVER us OPTIONS (tb '1');
+         ALTER FOREIGN DATA WRAPPER uw VALIDATOR uval;
+         ALTER FOREIGN TABLE t ALTER COLUMN a OPTIONS (DROP x);
+         ALTER FOREIGN TABLE t OPTIONS (DROP tb);
+         ALTER FOREIGN TABLE t ALTER COLUMN b OPTIONS (ADD z '1'), OPTIONS (ADD q '1'), ALTER COLUMN b OPTIONS (DROP z)",
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT line FROM calls ORDER BY n"),
+        [
+            "{} pg_attribute",
+            "{} pg_foreign_table",
+            "{y=2,z=1} pg_attribute",
+            "{q=1} pg_foreign_table",
+            "{y=2} pg_attribute",
+        ]
+    );
+}
+
+#[test]
 fn owners_and_usage_decide_who_may_change_what() {
     let db = Database::in_memory().expect("database");
     let mut s = session(&db);
@@ -280,4 +310,40 @@ fn foreign_tables_take_part_in_hierarchies_and_refuse_keys() {
     expect(&mut s, "ALTER FOREIGN TABLE plain ADD COLUMN c int", "42809", "\"plain\" is not a foreign table");
     expect(&mut s, "ALTER TABLE plain OPTIONS (a 'b')", "42809", "ALTER action OPTIONS cannot be performed on relation \"plain\"");
     expect(&mut s, "DROP FOREIGN TABLE plain", "42809", "\"plain\" is not a foreign table");
+}
+
+#[test]
+fn table_names_that_read_like_clauses() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db);
+    run(&mut s, "CREATE FOREIGN DATA WRAPPER w; CREATE SERVER server FOREIGN DATA WRAPPER w");
+    run(&mut s, "CREATE FOREIGN TABLE public.server (id int) SERVER server");
+    run(&mut s, "DROP FOREIGN TABLE server");
+    run(&mut s, "CREATE FOREIGN TABLE IF NOT EXISTS inherits (id int OPTIONS (a 'b')) SERVER server");
+    run(&mut s, "CREATE TABLE server (id int) PARTITION BY LIST (id)");
+    run(&mut s, "CREATE FOREIGN TABLE p1 PARTITION OF public.server DEFAULT SERVER server");
+    assert_eq!(
+        rows(&mut s, "SELECT attfdwoptions::text FROM pg_attribute WHERE attrelid = 'inherits'::regclass AND attname = 'id'"),
+        ["{a=b}"]
+    );
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_foreign_table"), ["2"]);
+}
+
+#[test]
+fn a_function_named_options_is_not_an_options_action() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db);
+    run(&mut s, "CREATE FUNCTION options(int) RETURNS int LANGUAGE sql AS 'select $1'");
+    run(&mut s, "CREATE TABLE t (c int, d int)");
+    run(&mut s, "ALTER TABLE t ALTER COLUMN c SET DEFAULT options(1)");
+    run(&mut s, "ALTER TABLE IF EXISTS ONLY t ALTER d SET DEFAULT 1 + options(2)");
+    run(&mut s, "INSERT INTO t DEFAULT VALUES");
+    run(&mut s, "ALTER TABLE t ALTER c TYPE int USING options(c)");
+    assert_eq!(rows(&mut s, "SELECT c, d FROM t"), ["1|3"]);
+    for (sql, action) in [
+        ("ALTER TABLE t OPTIONS (a 'b')", "OPTIONS"),
+        ("ALTER TABLE public.t * ALTER COLUMN c OPTIONS (a 'b')", "ALTER COLUMN ... OPTIONS"),
+    ] {
+        expect(&mut s, sql, "42809", &format!("ALTER action {action} cannot be performed on relation \"t\""));
+    }
 }

@@ -113,6 +113,23 @@ fn collations_of_columns_and_conflicts() {
 }
 
 #[test]
+fn collation_for_a_subquery() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, SETUP);
+    for (argument, wanted) in [
+        ("(SELECT 'a' COLLATE ci)", "ci"),
+        ("lower((SELECT 'a' COLLATE ci))", "ci"),
+        ("ARRAY(SELECT 'a' COLLATE ci)", "ci"),
+        ("(SELECT 1::text COLLATE \"C\")", "\"C\""),
+        ("(SELECT 'a')", "\"default\""),
+        ("EXISTS (SELECT 'a' COLLATE ci)::text", "\"default\""),
+    ] {
+        assert_eq!(lines(&mut s, &format!("SELECT COLLATION FOR ({argument})")), [wanted], "{argument}");
+    }
+}
+
+#[test]
 fn custom_rules_sort() {
     let db = Database::in_memory().unwrap();
     let mut s = session(&db, "main");
@@ -150,4 +167,82 @@ fn refresh_version_takes_the_actual_version() {
     assert_eq!(lines(&mut s, version), ["1.2.3.4|f"]);
     execute(&mut s, "ALTER COLLATION old REFRESH VERSION");
     assert_eq!(lines(&mut s, version), ["153.128|t"]);
+}
+
+#[test]
+fn exclusion_operators_compare_under_the_key_collation() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, SETUP);
+    execute(&mut s, "CREATE TABLE t (v text COLLATE ci, EXCLUDE USING btree (v WITH =))");
+    execute(&mut s, "INSERT INTO t VALUES ('a'), ('b')");
+    let e = s.simple_query("INSERT INTO t VALUES ('A')").expect_err("equal under the key's collation");
+    assert_eq!(e.sqlstate.code(), "23P01");
+}
+
+#[test]
+fn a_composite_field_keeps_its_declared_collation() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, SETUP);
+    execute(&mut s, "CREATE TYPE ct AS (x text COLLATE ci); CREATE DOMAIN dct AS ct");
+    execute(&mut s, "CREATE TABLE p(payload ct, d dct); INSERT INTO p VALUES (ROW('a'), ROW('a'))");
+    let sql = "SELECT concat_ws('|', (payload).x = 'A', (d).x = 'A', (ROW('a')::ct).x = 'A', pg_collation_for((payload).x)) FROM p";
+    assert_eq!(lines(&mut s, sql), ["t|t|t|ci"]);
+}
+
+#[test]
+fn turkic_lower_case_looks_past_marks_for_the_dot() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE COLLATION tr (provider = icu, locale = 'tr-TR')");
+    // PostgreSQL 18.6: the dot above belongs to the I across a cedilla or a mark below, not across an acute.
+    let cases = [
+        ("I\u{307}", "i"),
+        ("I\u{327}\u{307}", "i\u{327}"),
+        ("I\u{596}\u{307}", "i\u{596}"),
+        ("I\u{301}\u{307}", "\u{131}\u{301}\u{307}"),
+        ("Ix\u{307}", "\u{131}x\u{307}"),
+        ("\u{130}\u{307}", "i\u{307}"),
+        ("I\u{327}\u{307}\u{307}I", "i\u{327}\u{307}\u{131}"),
+    ];
+    for (input, wanted) in cases {
+        let got = lines(&mut s, &format!("SELECT lower('{input}' COLLATE tr)"));
+        assert_eq!(got, [wanted], "{input:?}");
+    }
+}
+
+#[test]
+fn initcap_titlecases_in_the_language_of_the_collation() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    for (name, locale) in [("tr", "tr-TR"), ("az", "az"), ("nl", "nl-NL"), ("en", "en-US")] {
+        execute(&mut s, &format!("CREATE COLLATION {name} (provider = icu, locale = '{locale}')"));
+    }
+    // PostgreSQL 18.6.
+    let cases = [
+        ("tr", "ISTANBUL izmir iI Ii 1istanbul i9I", "Istanbul \u{130}zmir \u{130}\u{131} Ii 1istanbul \u{130}9\u{131}"),
+        ("az", "istanbul", "\u{130}stanbul"),
+        ("nl", "ijssel iJ Ij IJ aij 1ij ij1", "IJssel IJ IJ IJ Aij 1ij IJ1"),
+        ("en", "istanbul ijssel", "Istanbul Ijssel"),
+    ];
+    for (collation, input, wanted) in cases {
+        let got = lines(&mut s, &format!("SELECT initcap('{input}' COLLATE {collation})"));
+        assert_eq!(got, [wanted], "{collation} {input}");
+    }
+}
+
+#[test]
+fn primary_additions_follow_every_string_that_starts_with_the_anchor() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE COLLATION r (provider = icu, locale = 'und', rules = '&a < x')");
+    // PostgreSQL 18.6, with U+FFFF, the greatest weight there is.
+    let words = [
+        "a", "azzz", "a\u{10fffd}", "a\u{fffd}", "a\u{ffff}", "a\u{ffff}a", "a\u{ffff}b", "a\u{ffff}\u{20000}",
+        "a\u{ffff}\u{3134a}", "a\u{ffff}\u{ffff}", "a\u{ffff}\u{ffff}\u{ffff}", "x", "xa", "b",
+    ];
+    let rows_of: Vec<String> = words.iter().rev().map(|w| format!("('{w}')")).collect();
+    let sql = format!("SELECT w FROM (VALUES {}) v(w) ORDER BY w COLLATE r", rows_of.join(","));
+    assert_eq!(lines(&mut s, &sql), words);
 }

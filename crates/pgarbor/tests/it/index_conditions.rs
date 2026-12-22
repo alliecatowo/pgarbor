@@ -28,3 +28,17 @@ fn arbiter_predicate_need_only_imply_the_index_predicate() {
     execute(&mut s, "INSERT INTO t VALUES (1, 20) ON CONFLICT (a) WHERE b > 5 DO UPDATE SET b = excluded.b");
     assert_eq!(rows(&mut s, "SELECT b FROM t"), [[Datum::Int4(20)]]);
 }
+
+#[test]
+fn a_user_operator_named_like_a_pattern_match_bounds_no_index_scan() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t(a text COLLATE \"C\")");
+    execute(&mut s, "INSERT INTO t VALUES ('abc'), ('xyz')");
+    execute(&mut s, "CREATE INDEX ON t(a)");
+    execute(&mut s, "CREATE SCHEMA own");
+    execute(&mut s, "CREATE FUNCTION own.yes(text, text) RETURNS bool LANGUAGE sql IMMUTABLE AS 'select true'");
+    execute(&mut s, "CREATE OPERATOR own.~ (LEFTARG = text, RIGHTARG = text, FUNCTION = own.yes)");
+    execute(&mut s, "SET enable_seqscan = off");
+    assert_eq!(rows(&mut s, "SELECT a FROM t WHERE a OPERATOR(own.~) '^ab'").len(), 2);
+}

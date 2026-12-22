@@ -452,6 +452,19 @@ fn recursive_search_and_cycle_clauses_add_their_columns() {
 }
 
 #[test]
+fn search_and_cycle_names_and_values_may_hold_the_marker_separators() {
+    let (_db, mut s) = setup();
+    let ordered = "WITH RECURSIVE w(\"i\x1fd\") AS (SELECT 1 UNION ALL SELECT \"i\x1fd\" + 1 FROM w WHERE \"i\x1fd\" < 2)
+                   SEARCH DEPTH FIRST BY \"i\x1fd\" SET \"a\x1f\x1eb\x1b1\" SELECT \"i\x1fd\" FROM w ORDER BY \"a\x1f\x1eb\x1b1\"";
+    assert_eq!(rows(&mut s, ordered), vec![vec![Datum::Int4(1)], vec![Datum::Int4(2)]]);
+    let walk = "WITH RECURSIVE w(id) AS (SELECT 1 UNION ALL SELECT 3 - id FROM w)
+                CYCLE id SET \"m\x1fk\" TO '\x1fy' DEFAULT '\x1en' USING \"p\x1eh\"
+                SELECT \"m\x1fk\" FROM w ORDER BY cardinality(\"p\x1eh\")";
+    let marks: Vec<_> = ["\x1en", "\x1en", "\x1fy"].iter().map(|m| vec![Datum::text(*m)]).collect();
+    assert_eq!(rows(&mut s, walk), marks);
+}
+
+#[test]
 fn statement_trigger_replacement_keeps_partition_row_clones_like_postgres() {
     let (_db, mut s) = setup();
     execute(&mut s, "CREATE TABLE p(v int) PARTITION BY RANGE(v);

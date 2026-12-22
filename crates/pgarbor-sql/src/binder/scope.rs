@@ -109,6 +109,9 @@ pub struct NsItem {
     /// The item is the view a DML statement modifies: `columns` are the view's, while the range entry is the
     /// view's base table.
     pub view: Option<ViewRow>,
+    /// The item is a `USING .. AS x` alias. No range entry goes by that name, so where it cannot be
+    /// referenced it does not exist.
+    pub using_alias: bool,
 }
 
 /// The view behind a DML target item.
@@ -247,7 +250,7 @@ pub fn add_namespace_for_range(b: &mut Binder, rt_index: u32, rel_visible: bool,
                 .scope()?
                 .namespace
                 .iter()
-                .any(|ns| ns.rel_visible && ns.cols_visible && ns.alias.as_deref() == Some(alias));
+                .any(|ns| ns.rel_visible && (ns.cols_visible || ns.using_alias) && ns.alias.as_deref() == Some(alias));
             if clash {
                 return Err(diag::duplicate_alias(alias, None));
             }
@@ -286,6 +289,9 @@ pub fn resolve_column(
     match qualifier {
         [] => {
             if let Some(found) = search_unqualified(b, name, pos)? {
+                if b.bare_outer.is_some() && b.scopes.len() > 1 && found.level == 0 {
+                    b.bare_outer = Some(true);
+                }
                 return finalize(b, found, pos).map(Some);
             }
             // PG transformColumnRef: a bare name that is not a column may name a relation (whole row).
@@ -520,6 +526,7 @@ fn range_nsitem(scope: &QueryScope, rt_index: u32, rel_visible: bool, cols_visib
         lateral_only: false,
         lateral_ok: false,
         view: None,
+        using_alias: false,
     })
 }
 
@@ -647,12 +654,16 @@ fn item_column(b: &Binder, scope: &QueryScope, level: usize, item: &NsItem, name
     Ok(None)
 }
 
-/// Unqualified lookup: innermost level first; more than one match on a level is 42702.
+/// Unqualified lookup: innermost level first; more than one match on a level is 42702. Stored text always
+/// qualified a nested query's own columns, so [`Binder::bare_outer`] passes over them.
 fn search_unqualified(b: &Binder, name: &str, pos: Option<u32>) -> Result<Option<Found>> {
     for (level, scope) in b.scopes.iter().enumerate().rev() {
         let mut hit: Option<Found> = None;
         for item in &scope.namespace {
             if !item.cols_visible || lateral_hidden(item) {
+                continue;
+            }
+            if b.bare_outer.is_some() && level > 0 && item.rt_index.is_some() {
                 continue;
             }
             if let Some(found) = item_column(b, scope, level, item, name, pos)? {

@@ -10,7 +10,7 @@ repository.workspace = true
 pgarbor-common = { workspace = true }
 pgarbor-types = { workspace = true }
 pgarbor-catalog = { workspace = true }
-sqlparser = { workspace = true }
+sqlparser = { workspace = true, features = ["visitor"] }
 
 [dev-dependencies]
 

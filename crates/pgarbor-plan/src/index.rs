@@ -314,6 +314,10 @@ fn prefix_bounds(env: &CatalogEnv, quals: &[BoundExpr], key: &IndexKey, key_of: 
             return None;
         }
         let ExprKind::Const(Datum::Text(pattern)) = &strip_relabel(r).kind else { return None };
+        // Only PostgreSQL's own operators mean what their names say.
+        if o.op.op >= pgarbor_common::FIRST_NORMAL_OID {
+            return None;
+        }
         let (mut prefix, mut exact) = pattern_prefix(&o.op.name, pattern)?;
         // The upper bound follows code points, so only the part that every encoding orders alike can use it.
         if matches!(env.text_order(), TextOrder::Bytes(_)) {
@@ -546,7 +550,7 @@ fn classify(
                 exact: true,
             })
         }
-        ExprKind::ScalarArrayOp(s) if s.use_or && s.op.name == "=" => {
+        ExprKind::ScalarArrayOp(s) if s.use_or && s.op.name == "=" && s.op.op < pgarbor_common::FIRST_NORMAL_OID => {
             let (key, key_ty) = key_of(&s.left)?;
             // Any array-valued expression (literal, parameter, outer reference), expanded at run time.
             let elem_type = match &s.right.kind {

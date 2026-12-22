@@ -1,5 +1,7 @@
 //! Mutable traversal of a bound statement: every expression, with the number of query levels between
 //! it and the statement's own level. A `Column` at depth `d` refers to the level `d - levels_up`.
+use std::sync::Arc;
+
 use pgarbor_common::Result;
 
 use crate::ir::{
@@ -22,7 +24,7 @@ pub fn walk_expr(e: &mut BoundExpr, depth: u32, f: &mut Visit<'_>) -> Result<()>
     });
     out?;
     if let ExprKind::SubLink(link) = &mut e.kind {
-        walk_query(&mut link.subquery, depth + 1, f)?;
+        walk_query(Arc::make_mut(&mut link.subquery), depth + 1, f)?;
     }
     Ok(())
 }
@@ -99,7 +101,7 @@ pub fn walk_query(q: &mut BoundQuery, depth: u32, f: &mut Visit<'_>) -> Result<(
     let cte_depth = depth.max(1);
     for cte in &mut q.ctes {
         match &mut cte.body {
-            CteBody::Query(q) => walk_query(q, cte_depth, f)?,
+            CteBody::Query(q) => walk_query(Arc::make_mut(q), cte_depth, f)?,
             CteBody::Modify(s) => walk_stmt(s, cte_depth, f)?,
         }
     }
@@ -125,7 +127,7 @@ fn walk_insert(i: &mut BoundInsert, depth: u32, f: &mut Visit<'_>) -> Result<()>
     walk_range(&mut i.range_table, depth, f)?;
     for cte in &mut i.ctes {
         match &mut cte.body {
-            CteBody::Query(q) => walk_query(q, depth + 1, f)?,
+            CteBody::Query(q) => walk_query(Arc::make_mut(q), depth + 1, f)?,
             CteBody::Modify(s) => walk_stmt(s, depth + 1, f)?,
         }
     }
@@ -158,7 +160,7 @@ fn walk_update(u: &mut BoundUpdate, depth: u32, f: &mut Visit<'_>) -> Result<()>
     walk_range(&mut u.range_table, depth, f)?;
     for cte in &mut u.ctes {
         match &mut cte.body {
-            CteBody::Query(q) => walk_query(q, depth + 1, f)?,
+            CteBody::Query(q) => walk_query(Arc::make_mut(q), depth + 1, f)?,
             CteBody::Modify(s) => walk_stmt(s, depth + 1, f)?,
         }
     }
@@ -181,7 +183,7 @@ fn walk_delete(d: &mut BoundDelete, depth: u32, f: &mut Visit<'_>) -> Result<()>
     walk_range(&mut d.range_table, depth, f)?;
     for cte in &mut d.ctes {
         match &mut cte.body {
-            CteBody::Query(q) => walk_query(q, depth + 1, f)?,
+            CteBody::Query(q) => walk_query(Arc::make_mut(q), depth + 1, f)?,
             CteBody::Modify(s) => walk_stmt(s, depth + 1, f)?,
         }
     }

@@ -51,6 +51,7 @@ pub mod simplify;
 pub mod sort_limit;
 pub mod subplan;
 mod tid;
+mod unscanned;
 pub mod wanted;
 pub mod window;
 

@@ -27,8 +27,7 @@
 //!    `SourceMap::byte_offset(span.start)` / `span.end`), `text = slice`, `pos = char_pos(first.start)`.
 //!    Append a `Token::EOF` token (location = end of the chunk's last token) and run:
 //!    * if `parser_extra::is_extra_statement(&tokens)?` -> `Parsed::Extra(parser_extra::parse_extra(..)?)`;
-//!    * else `Parser::new(&PostgreSqlDialect {}).with_recursion_limit(RECURSION_LIMIT)
-//!      .with_tokens_with_locations(tokens).parse_statement()`. After it returns `Ok`, the next
+//!    * else `nesting::parser(&PostgreSqlDialect {}, tokens)?.parse_statement()`. After it returns `Ok`, the next
 //!      token must be `EOF`; otherwise raise a syntax error AT that token (`select 1 2`).
 //!    * a `ParserError` is translated by `syntax_error::translate_parser_error(err, &src, &tokens)`.
 //!    * `Parsed::Ast(Box<Statement>)` on success. Then run `classify::check_supported(stmt, pos)`:
@@ -56,6 +55,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use pgarbor_common::stack::borrowed;
 use pgarbor_common::{PgError, Result};
 use pgarbor_types::text::encoding::{unicode_to_server, UTF8};
 use crate::binder::literal::decode_escape_string;
@@ -74,15 +74,11 @@ use crate::identity_opts::{self, IdentityGroup};
 use crate::parser_extra;
 use crate::schema_elements;
 use crate::table_layout::{self, TableLayout};
+use crate::nesting;
 use crate::source::SourceMap;
 use crate::strict_check;
 use crate::syntax_error;
 use crate::view_trailer_opts::{self, ViewTrailer};
-
-/// Maximum expression/subquery nesting accepted by the parser (sqlparser recursion counter). PG's
-/// limit is `max_stack_depth` (54001 `stack depth limit exceeded`); sqlparser reports
-/// `RecursionLimitExceeded`, which `syntax_error` maps to 54001.
-pub const RECURSION_LIMIT: usize = 400;
 
 /// A parsed statement: a `sqlparser` AST or one of the hand-parsed extras.
 // CONTRACT
@@ -185,9 +181,11 @@ mod copy_stmt;
 /// Errors: 42601 syntax errors / unterminated literals (see `syntax_error`), 0A000 for recognized
 /// but unsupported statements (`classify`), 54001 nesting too deep.
 pub fn parse(sql: &str) -> Result<Vec<RawStatement>> {
-    let src = Arc::new(SourceMap::new(sql));
-    let tokens = tokenize_batch(sql, &src)?;
-    parse_ranges(src, &tokens, split_statements(&tokens))
+    borrowed(|| {
+        let src = Arc::new(SourceMap::new(sql));
+        let tokens = tokenize_batch(sql, &src)?;
+        parse_ranges(src, &tokens, split_statements(&tokens))
+    })
 }
 
 /// The session settings that change how a client's query string is lexed. Stored definitions are
@@ -248,10 +246,12 @@ pub(crate) fn tokenize_client(
 /// The statements of a stored SQL-standard routine body (`RETURN expr` or `BEGIN ATOMIC ... END`,
 /// written by `deparse_routine_body`), ready to bind.
 pub fn parse_routine_body(sql: &str) -> Result<Vec<RawStatement>> {
-    let (body, src) = parse_routine_body_form(sql)?;
-    Ok(match body {
-        RoutineBody::Return(stmt) => vec![stmt.to_raw(&src)],
-        RoutineBody::Atomic(stmts) => stmts.iter().map(|s| s.to_raw(&src)).collect(),
+    borrowed(|| {
+        let (body, src) = parse_routine_body_form(sql)?;
+        Ok(match body {
+            RoutineBody::Return(stmt) => vec![stmt.to_raw(&src)],
+            RoutineBody::Atomic(stmts) => stmts.iter().map(|s| s.to_raw(&src)).collect(),
+        })
     })
 }
 
@@ -288,15 +288,11 @@ fn decode_masked_strings(tokens: &mut [TokenWithSpan], masked: &str, src: &Sourc
 }
 
 fn tokenize_batch(sql: &str, src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
-    let dialect = PostgreSqlDialect {};
     let masked = crate::legacy_strings::mask_continued_escapes(sql);
     let sql = masked.as_deref().unwrap_or(sql);
     // Step 2: tokenize the whole string once; locations are absolute in `sql`.
     let tokenize = |text: &str| -> Result<Vec<TokenWithSpan>> {
-        let mut tokens = match Tokenizer::new(&dialect, text).tokenize_with_location() {
-            Ok(t) => t,
-            Err(e) => return Err(syntax_error::translate_tokenizer_error(&e.message, e.location, src)?),
-        };
+        let mut tokens = crate::operator_cuts::tokenize(text, src)?;
         if masked.is_some() {
             decode_masked_strings(&mut tokens, sql, src)?;
         }
@@ -333,59 +329,22 @@ fn tokenize_batch(sql: &str, src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
     scan_operators(tokenize(&patch(&operators))?, src)
 }
 
-/// scan.l's `{operator}` rules, which the tokenizer does not apply: a comment opener inside a run of operator
-/// characters ends the operator there, and an operator of `NAMEDATALEN` or more characters is an error.
-fn scan_operators(mut tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
-    let mut i = 0;
-    while i < tokens.len() {
-        let t = &tokens[i];
+/// scan.l refuses an operator of `NAMEDATALEN` or more characters, which the tokenizer does not.
+/// (The other `{operator}` rule, that a comment opener ends an operator, is `operator_cuts`.)
+fn scan_operators(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
+    // Before the passes over the tokens, whose work grows with the depth.
+    nesting::check_tokens(&tokens)?;
+    for t in &tokens {
         if matches!(t.token, Token::Whitespace(_) | Token::EOF) {
-            i += 1;
             continue;
         }
         let (start, end) = token_bytes(src, &t.span)?;
         let text = src.slice(start, end);
-        if text.is_empty() || !text.bytes().all(|c| b"~!@#^&|`?+-*/%<>=".contains(&c)) {
-            i += 1;
-            continue;
+        if text.len() >= 64 && text.bytes().all(|c| b"~!@#^&|`?+-*/%<>=".contains(&c)) {
+            return Err(diag::unterminated("operator too long", text, Some(src.pos_of_byte(start))));
         }
-        let comment = [text.find("/*"), text.find("--")].into_iter().flatten().min().filter(|&k| k > 0);
-        let len = comment.unwrap_or(text.len());
-        if len >= 64 {
-            return Err(diag::unterminated("operator too long", &text[..len], Some(src.pos_of_byte(start))));
-        }
-        let Some(cut) = comment else {
-            i += 1;
-            continue;
-        };
-        // Tokenize the operator and everything after the cut again, then move the locations back.
-        let origin = t.span.start;
-        let mut tail = retokenize(&text[..cut], origin, src)?;
-        let rest = sqlparser::tokenizer::Location { line: origin.line, column: origin.column + cut as u64 };
-        tail.extend(retokenize(src.slice(start + cut, src.text().len()), rest, src)?);
-        tokens.truncate(i);
-        tokens.extend(tail);
-        // The prefix holds no comment opener, so the next pass moves past it.
     }
     Ok(tokens)
-}
-
-/// Tokenize `sql`, a part of the query text that begins at `origin`.
-fn retokenize(sql: &str, origin: sqlparser::tokenizer::Location, src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
-    let shift = |l: sqlparser::tokenizer::Location| match l.line {
-        0 => l,
-        1 => sqlparser::tokenizer::Location { line: origin.line, column: origin.column + l.column - 1 },
-        n => sqlparser::tokenizer::Location { line: origin.line + n - 1, column: l.column },
-    };
-    match Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize_with_location() {
-        Ok(mut tokens) => {
-            for t in &mut tokens {
-                t.span = Span::new(shift(t.span.start), shift(t.span.end));
-            }
-            Ok(tokens)
-        }
-        Err(e) => Err(syntax_error::translate_tokenizer_error(&e.message, shift(e.location), src)?),
-    }
 }
 
 fn parse_ranges(
@@ -664,7 +623,8 @@ fn token_bytes(src: &SourceMap, span: &Span) -> Result<(usize, usize)> {
     }
 }
 
-/// The storage parameters `toast.name` of a table's `WITH (..)`, `SET (..)` and `RESET (..)` lists:
+/// The storage parameters `toast.name` of CREATE TABLE's `WITH (..)` and of ALTER TABLE's `SET (..)` and
+/// `RESET (..)` actions (not of a parenthesis after those words in a query or an expression):
 /// sqlparser 0.63 takes only a plain name there, so the three tokens become one quoted name.
 fn toast_storage_parameters(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
@@ -673,17 +633,30 @@ fn toast_storage_parameters(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     {
         return toks;
     }
+    let create = word(0).as_deref() == Some("CREATE");
+    let first_action = crate::foreign_table::first_alter_action(&toks, &sig);
     let mut merged = Vec::new();
     let mut list_depth = None;
     let mut depth = 0usize;
     for k in 0..sig.len() {
         match &toks[sig[k]].token {
             Token::LParen => {
+                let opens_list = depth == 0
+                    && k > 0
+                    && match word(k - 1).as_deref() {
+                        Some("WITH") => create,
+                        Some("SET" | "RESET") => {
+                            !create && (k - 1 == first_action || matches!(toks[sig[k - 2]].token, Token::Comma))
+                        }
+                        _ => false,
+                    };
                 depth += 1;
-                if k > 0 && matches!(word(k - 1).as_deref(), Some("WITH" | "SET" | "RESET")) {
+                if opens_list {
                     list_depth = Some(depth);
                 }
             }
+            // The query of CREATE TABLE AS has no storage parameters.
+            Token::Word(_) if create && depth == 0 && word(k).as_deref() == Some("AS") => break,
             Token::RParen => {
                 depth = depth.saturating_sub(1);
                 if list_depth.is_some_and(|d| depth < d) {
@@ -1825,11 +1798,16 @@ fn bare_word(t: &Token) -> Option<String> {
 
 /// PostgreSQL accepts a signed constant as the length of `bit` and `varbit`, then rejects it with
 /// 22023 `length for type bit must be at least 1`. sqlparser 0.63 takes only an unsigned one, so a
-/// negative length becomes 0, which the type rejects with the same error.
-fn mark_negative_bit_length(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
+/// negative length becomes 0, which the type rejects with the same error. A schema-qualified name before
+/// `(-1)` may also call a function, so those are rewritten only when `qualified` is set.
+fn mark_negative_bit_length(toks: &[TokenWithSpan], qualified: bool) -> Vec<TokenWithSpan> {
     let mut out = toks.to_vec();
     for (i, t) in toks.iter().enumerate() {
         if !matches!(bare_word(&t.token).as_deref(), Some("BIT" | "VARBIT" | "VARYING")) {
+            continue;
+        }
+        let before = toks[..i].iter().rev().find(|t| !matches!(t.token, Token::Whitespace(_)));
+        if !qualified && before.is_some_and(|t| t.token == Token::Period) {
             continue;
         }
         let mut previous = i;
@@ -3400,7 +3378,7 @@ fn unnamed_param_at(toks: &[TokenWithSpan], item: &[usize]) -> Option<usize> {
     let mut parts: Vec<TokenWithSpan> = type_toks.iter().map(|&i| toks[i].clone()).collect();
     parts.push(TokenWithSpan::new(Token::EOF, Span::new(toks[last].span.end, toks[last].span.end)));
     let dialect = PostgreSqlDialect {};
-    let mut p = Parser::new(&dialect).with_tokens_with_locations(parts);
+    let mut p = nesting::parser(&dialect, parts).ok()?;
     let is_type_only = p.parse_data_type().is_ok() && matches!(p.peek_token().token, Token::EOF);
     if is_type_only {
         Some(first)
@@ -4565,7 +4543,7 @@ fn conflict_element(
     elem_toks.push(TokenWithSpan::new(Token::EOF, Span::new(toks[last].span.end, toks[last].span.end)));
     let elem_toks_len = elem_toks.len() - 1;
     check_conflict_element_form(&elem_toks, src)?;
-    let mut parser = Parser::new(&dialect).with_tokens_with_locations(elem_toks);
+    let mut parser = nesting::parser(&dialect, elem_toks)?;
     if parser.parse_expr().is_err() {
         return Ok(());
     }
@@ -6182,7 +6160,13 @@ fn unnamed_column_definition_alias(mut toks: Vec<TokenWithSpan>) -> Vec<TokenWit
     // Matching `(` of every `)`, by significant-token number.
     let mut open = Vec::new();
     let mut opener = std::collections::HashMap::new();
+    // The innermost `(` around each significant token. The members of `ROWS FROM (..)` take a
+    // column definition list without an alias name, so none is written directly inside its parens.
+    let mut enclosing = Vec::with_capacity(sig.len());
+    let rows_from: std::collections::HashSet<usize> =
+        (0..toks.len()).filter_map(|i| rows_from_at(&toks, i)).map(|(open, _)| open).collect();
     for n in 0..sig.len() {
+        enclosing.push(open.last().copied());
         match toks[sig[n]].token {
             Token::LParen => open.push(n),
             Token::RParen => {
@@ -6214,6 +6198,7 @@ fn unnamed_column_definition_alias(mut toks: Vec<TokenWithSpan>) -> Vec<TokenWit
             first -= 2;
         }
         let in_from = first > 0
+            && !enclosing[first].is_some_and(|p| rows_from.contains(&sig[p]))
             && (toks[sig[first - 1]].token == Token::Comma
                 || word_at(first - 1).is_some_and(|w| matches!(w.keyword, Keyword::FROM | Keyword::JOIN | Keyword::LATERAL)));
         if in_from {
@@ -6664,18 +6649,29 @@ fn unexpected_token(toks: &[TokenWithSpan], at: usize, src: &SourceMap) -> PgErr
 /// before it (see [`mark_cte_search_cycle`]; folded back by `binder::cte_search`).
 pub const CTE_SEARCH_CYCLE_MARKER: &str = "\0pgarbor search cycle";
 
+/// Remove the `SEARCH` / `CYCLE` marker separators `\x1e` and `\x1f` from a field, reversibly.
+fn escape_marker_field(field: &str) -> String {
+    field.replace('\x1b', "\x1b0").replace('\x1e', "\x1b1").replace('\x1f', "\x1b2")
+}
+
+/// The inverse of [`escape_marker_field`].
+pub(crate) fn unescape_marker_field(field: &str) -> String {
+    field.replace("\x1b1", "\x1e").replace("\x1b2", "\x1f").replace("\x1b0", "\x1b")
+}
+
 /// `WITH [RECURSIVE] q AS (...) SEARCH {BREADTH|DEPTH} FIRST BY cols SET col` and `... CYCLE cols SET col
 /// [TO v DEFAULT d] USING path` (gram.y `opt_search_clause`, `opt_cycle_clause`). sqlparser has neither, so
 /// the clauses become an extra item `, "name" AS (SELECT 1)`, the name holding their parts: separated by `\x1f`, a
 /// `search` record is (`S`, position, `B`|`D`, column, columns..) and a `cycle` record is (`C`, position,
-/// mark, path, `TO` text, `DEFAULT` text, columns..), records separated by `\x1e`. Anything else is left for
-/// the parser to reject.
+/// mark, path, `TO` text, `DEFAULT` text, columns..), records separated by `\x1e`. Names and texts are escaped
+/// ([`escape_marker_field`]), since quoted names and literals may hold either separator. Anything else is left
+/// for the parser to reject.
 fn mark_cte_search_cycle(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Vec<TokenWithSpan> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_) | Token::EOF)).collect();
     let tok = |k: usize| sig.get(k).map(|&i| &toks[i].token);
     let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
     let is = |k: usize, w: &str| word(k).as_deref() == Some(w);
-    let name = |k: usize| tok(k).and_then(ident_text);
+    let name = |k: usize| tok(k).and_then(ident_text).map(|n| escape_marker_field(&n));
     let pos = |k: usize| sig.get(k).and_then(|&i| src.char_pos(toks[i].span.start)).unwrap_or(0);
     // `a, b, c SET`: the names and the index of `SET`.
     let names_then_set = |mut k: usize| -> Option<(Vec<String>, usize)> {
@@ -6689,7 +6685,10 @@ fn mark_cte_search_cycle(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Vec<Token
             }
         }
     };
-    let text = |from: usize, to: usize| -> String { sig[from..to].iter().map(|&i| format!("{} ", toks[i].token)).collect() };
+    let text = |from: usize, to: usize| -> String {
+        let written: String = sig[from..to].iter().map(|&i| format!("{} ", toks[i].token)).collect();
+        escape_marker_field(&written)
+    };
     let search = |k: usize| -> Option<(String, usize)> {
         let order = match word(k + 1).as_deref() {
             Some("BREADTH") => "B",
@@ -6945,7 +6944,12 @@ fn mark_set_access_method(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len());
     let mut copied = 0usize;
     for k in 2..sig.len() {
-        if word(k).as_deref() != Some("SET") || word(k + 1).as_deref() != Some("ACCESS") || word(k + 2).as_deref() != Some("METHOD") {
+        // A method named `set` belongs to the clause before it and starts no clause of its own.
+        if sig[k] < copied
+            || word(k).as_deref() != Some("SET")
+            || word(k + 1).as_deref() != Some("ACCESS")
+            || word(k + 2).as_deref() != Some("METHOD")
+        {
             continue;
         }
         let Some(&name_at) = sig.get(k + 3) else { continue };
@@ -7245,13 +7249,18 @@ fn is_alias_prone_type(name: &str) -> bool {
 }
 
 /// Parse one chunk (tokens end with EOF) with sqlparser; the whole chunk must be one statement. A chunk that
-/// fails as written is retried with its typed literals rewritten ([`typed_literal_as_cast`]); the retry is used
-/// only when it parses, otherwise the original error is returned.
+/// fails as written is retried with signed lengths of qualified `bit` types marked
+/// ([`mark_negative_bit_length`]), then with its typed literals rewritten ([`typed_literal_as_cast`]); a retry is
+/// used only when it parses, otherwise the original error is returned.
 fn parse_ast_chunk(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement> {
     let err = match parse_ast_tokens(toks, src) {
         Ok(stmt) => return Ok(stmt),
         Err(err) => err,
     };
+    let toks = &mark_negative_bit_length(toks, true);
+    if let Ok(stmt) = parse_ast_tokens(toks, src) {
+        return Ok(stmt);
+    }
     let typed = typed_literal_as_cast(toks, |_| true);
     let nested = cast_collate_as_nested(typed.as_deref().unwrap_or(toks));
     let Some(rewritten) = nested.or(typed) else {
@@ -7505,7 +7514,7 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
         Some((at, _)) => keyword_as_schema(toks, at),
         None => toks,
     };
-    let toks = mark_negative_bit_length(&toks);
+    let toks = mark_negative_bit_length(&toks, false);
     let toks = mark_json_unique_keys(&toks);
     let toks = crate::parser_sqljson::rewrite(&toks, src)?.unwrap_or(toks);
     let toks = mark_rows_from(&toks);
@@ -7533,9 +7542,7 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
     let table_select = table_statement_as_select(&toks);
     let toks = table_select.as_deref().unwrap_or(toks.as_slice());
     let dialect = PostgreSqlDialect {};
-    let mut parser = Parser::new(&dialect)
-        .with_recursion_limit(RECURSION_LIMIT)
-        .with_tokens_with_locations(toks.to_vec());
+    let mut parser = nesting::parser(&dialect, toks.to_vec())?;
     let head: Vec<_> = toks.iter().filter_map(|t| bare_word(&t.token)).take(3).collect();
     let is_sequence = matches!(head.as_slice(), [a,b,..] if a == "CREATE" && b == "SEQUENCE")
         || matches!(head.as_slice(), [a,b,c] if a == "CREATE" && matches!(b.as_str(), "TEMP" | "TEMPORARY") && c == "SEQUENCE");
@@ -7553,6 +7560,7 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
         let near = src.slice(s, e).to_string();
         return Err(diag::syntax_error_near(&near, src.char_pos(next.span.start)));
     }
+    nesting::limit(&mut stmt)?;
     if let Some(names) = ctas_names {
         attach_ctas_column_names(&mut stmt, names);
     }
@@ -7636,19 +7644,27 @@ pub fn parse_one(sql: &str) -> Result<RawStatement> {
 /// Algorithm: `Parser::new(&PostgreSqlDialect{}).try_with_sql(sql)?.parse_expr()`, then require
 /// `EOF`; errors -> `XX000 could not parse stored expression "<sql>"`.
 pub fn parse_expr_text(sql: &str) -> Result<Expr> {
+    borrowed(|| parse_expr_on_stack(sql))
+}
+
+fn parse_expr_on_stack(sql: &str) -> Result<Expr> {
     let dialect = PostgreSqlDialect {};
     let fail = || PgError::internal(format!("could not parse stored expression \"{sql}\""));
     // Operators are spelled as in a statement, so a stored `a !<! b` reads back as one operator.
     let src = SourceMap::new(sql);
-    let tokens = tokenize_batch(sql, &src).map_err(|_| fail())?;
+    let tokens = tokenize_batch(sql, &src).map_err(|e| if e.sqlstate == pgarbor_common::SqlState::STATEMENT_TOO_COMPLEX { e } else { fail() })?;
     let tokens = prefix_qualified_operators(spell_operator_runs(tokens, &src)?, &src);
     let tokens = mark_variadic_args(&tokens);
     let tokens = mark_quantified_operator(&tokens, &SourceMap::new(sql));
     let tokens = mark_json_unique_keys(&tokens);
     let tokens = crate::parser_sqljson::rewrite(&tokens, &SourceMap::new(sql))?.unwrap_or(tokens);
     let tokens = crate::parser_xml::rewrite(&tokens, &SourceMap::new(sql))?.unwrap_or(tokens);
-    let mut parser = Parser::new(&dialect).with_tokens_with_locations(tokens);
-    let expr = parser.parse_expr().map_err(|_| fail())?;
+    let mut parser = nesting::parser(&dialect, tokens)?;
+    let mut expr = parser.parse_expr().map_err(|e| match e {
+        sqlparser::parser::ParserError::RecursionLimitExceeded => pgarbor_common::stack::depth_error(),
+        _ => fail(),
+    })?;
+    nesting::limit(&mut expr)?;
     if !matches!(parser.peek_token().token, Token::EOF) {
         return Err(fail());
     }
@@ -7674,6 +7690,14 @@ mod tests {
                 (src.slice(b0, b1).to_string(), pos)
             })
             .collect()
+    }
+
+    #[test]
+    fn set_access_method_named_set_starts_no_second_clause() {
+        let err = parse("ALTER TABLE t SET ACCESS METHOD set ACCESS METHOD heap").expect_err("syntax error");
+        assert_eq!(err.sqlstate, pgarbor_common::SqlState::SYNTAX_ERROR);
+        assert_eq!(err.message, "syntax error at or near \"ACCESS\"");
+        assert!(parse("ALTER TABLE t SET ACCESS METHOD set").is_ok());
     }
 
     #[test]
@@ -8622,6 +8646,24 @@ mod operator_scan_tests {
         let err = tokenize_batch(sql, &SourceMap::new(sql)).unwrap_err();
         assert_eq!(err.message, "unterminated /* comment at or near \"/* x\"");
         assert_eq!(err.position, Some(11));
+    }
+
+    #[test]
+    fn every_comment_after_an_operator_is_split() {
+        // Quotes in such a comment are not literals, and literals keep their text.
+        for (sql, statements) in [
+            ("select ~/*'*/ 1", 1),
+            ("select 1 +--'\n2", 1),
+            ("select 1 +/* /* ' */ */ 2, 3 -/*x*/- 4", 1),
+            ("select a$$+/*'*/1 from (select 1 a$$) s", 1),
+            ("select '~/*', \"+/*\", $q$ +/* $q$, e'\\' +/*'; select 2", 2),
+        ] {
+            assert_eq!(parse(sql).unwrap_or_else(|e| panic!("{sql}: {}", e.message)).len(), statements, "{sql}");
+        }
+        assert_eq!(parse(&"select ~/* x */ 1;".repeat(20_000)).expect("long batch").len(), 20_000);
+        let sql = "select 1;\nselect é +/*y*/ 'z";
+        let err = tokenize_batch(sql, &SourceMap::new(sql)).unwrap_err();
+        assert_eq!(err.position, Some(27));
     }
 }
 

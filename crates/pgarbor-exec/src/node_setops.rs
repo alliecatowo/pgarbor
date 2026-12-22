@@ -32,6 +32,8 @@ use crate::build::BuildCtx;
 use crate::hash_memory::HashMemory;
 use crate::runtime::{Executor, Row, RowSource};
 use crate::sortutil::row_key_bytes;
+use pgarbor_types::compare::{has_equality_key, not_distinct};
+use pgarbor_types::text::collate::with_collation;
 
 /// The slots that form a row key, with their types (`types[i]` is the type of `slots[i]`).
 /// Keys are compared with `row_key_bytes`, so equal bytes <=> NULLs-equal SQL equality.
@@ -46,13 +48,22 @@ impl KeySpec {
         row_key_bytes(ex, &self.types, &self.collations, &self.slots, row)
     }
 
-    /// Whether two rows have equal keys, stopping at the first column that differs as PG does.
-    fn same(&self, ex: &Executor, a: &[Datum], b: &[Datum]) -> Result<bool> {
-        for (ty, &slot) in self.types.iter().zip(&self.slots) {
+    /// `IS NOT DISTINCT FROM` over the key slots of two rows, stopping at the first column that differs
+    /// as PG does. Anonymous records are compared by their ordering, which is what PG deduplicates them by.
+    fn not_distinct(&self, ex: &Executor, a: &[Datum], b: &[Datum]) -> Result<bool> {
+        for (i, (&slot, &ty)) in self.slots.iter().zip(&self.types).enumerate() {
+            let collation = self.collations.get(i).copied().unwrap_or(0);
             let (Some(x), Some(y)) = (a.get(slot), b.get(slot)) else {
-                return Err(PgError::internal("row key: slot index out of range"));
+                return Err(PgError::internal("DISTINCT key slot out of range"));
             };
-            if cmp_sort(&ex.se().env, *ty, x, y, false, false)? != Ordering::Equal {
+            let equal = with_collation(&ex.se().env, collation, |env| {
+                if ty.oid == oids::RECORD {
+                    Ok(cmp_sort(env, ty, x, y, false, false)? == Ordering::Equal)
+                } else {
+                    not_distinct(env, ty, x, y)
+                }
+            })?;
+            if !equal {
                 return Ok(false);
             }
         }
@@ -70,11 +81,28 @@ struct DistinctOp {
     seen: HashSet<Vec<u8>>,
     /// Sorted mode: key of the previous input row.
     last: Option<Vec<u8>>,
-    /// Sorted mode over anonymous records: the previous input row, compared value by value.
-    last_row: Option<Row>,
+    /// Sorted mode over a type whose keys do not tell which values are equal (cube) or anonymous
+    /// records: the row last returned, which the next one is compared with as PG's `Unique` does.
+    emitted: Option<Row>,
+    /// Whether the key types are such; looked up at the first row.
+    by_comparison: Option<bool>,
     counter: u32,
     /// Memory of the hash table, when statistics are collected.
     memory: Option<HashMemory>,
+}
+
+impl DistinctOp {
+    fn compares_rows(&mut self, ex: &Executor) -> Result<bool> {
+        if let Some(known) = self.by_comparison {
+            return Ok(known);
+        }
+        let mut found = false;
+        for &ty in &self.key.types {
+            found |= ty.oid == oids::RECORD || !has_equality_key(&ex.se().env, ty)?;
+        }
+        self.by_comparison = Some(found);
+        Ok(found)
+    }
 }
 
 impl RowSource for DistinctOp {
@@ -85,16 +113,14 @@ impl RowSource for DistinctOp {
                 None => return Ok(None),
             };
             ex.tick(&mut self.counter)?;
-            if !self.hashed && self.key.types.iter().any(|t| t.oid == oids::RECORD) {
-                let fresh = match &self.last_row {
-                    Some(last) => !self.key.same(ex, last, &row)?,
-                    None => true,
-                };
-                self.last_row = Some(row.clone());
-                if fresh {
-                    return Ok(Some(row));
+            if !self.hashed && self.compares_rows(ex)? {
+                if let Some(last) = &self.emitted {
+                    if self.key.not_distinct(ex, last, &row)? {
+                        continue;
+                    }
                 }
-                continue;
+                self.emitted = Some(row.clone());
+                return Ok(Some(row));
             }
             let key = self.key.key(ex, &row)?;
             if self.hashed {
@@ -122,7 +148,7 @@ impl RowSource for DistinctOp {
         self.input.rescan(ex, params)?;
         self.seen.clear();
         self.last = None;
-        self.last_row = None;
+        self.emitted = None;
         if let Some(memory) = &mut self.memory {
             memory.clear();
         }
@@ -245,7 +271,8 @@ pub fn build_distinct(node: &PlanNode, n: &DistinctNode, b: &mut BuildCtx) -> Re
         key: KeySpec { types, collations: n.collations.clone(), slots },
         seen: HashSet::new(),
         last: None,
-        last_row: None,
+        emitted: None,
+        by_comparison: None,
         counter: 0,
         memory,
     }))
@@ -342,7 +369,8 @@ mod tests {
             key: key1(),
             seen: HashSet::new(),
             last: None,
-            last_row: None,
+            emitted: None,
+            by_comparison: None,
             counter: 0,
             memory: None,
         }

@@ -176,11 +176,12 @@ fn eval_null_test(ex: &mut Executor, n: &NullTest, row: &[Datum]) -> Result<Datu
     } else {
         match &v {
             Datum::Record(fields) => {
-                // A table's whole row keeps a NULL slot for each dropped column, which the test skips.
-                let dropped = |i: usize| match &n.arg.kind {
-                    ExprKind::Row(r) => r.names.get(i).is_some_and(|name| name.starts_with("........pg.dropped.")),
-                    _ => false,
-                };
+                // A composite value keeps a slot for each dropped attribute of its type, which the
+                // test skips. The names of those slots are ordinary names, so ask the catalog.
+                let env = &ex.cx.se.env;
+                let ty = pgarbor_types::registry::base_type(env, n.arg.ty.oid);
+                let attrs = pgarbor_types::TypeEnv::composite_fields(env, ty);
+                let dropped = |i: usize| attrs.as_ref().and_then(|a| a.get(i)).is_some_and(|a| a.dropped);
                 let mut live = fields.iter().enumerate().filter(|(i, _)| !dropped(*i)).map(|(_, f)| f);
                 if n.is_null {
                     live.all(|f| f.is_null())
@@ -327,6 +328,7 @@ fn eval_grouping(_ex: &mut Executor, g: &GroupingExpr, row: &[Datum]) -> Result<
 
 /// A sub-plan reference is only meaningful inside a plan whose runtime holds the sub-plan.
 fn eval_sub_plan(ex: &mut Executor, sp: &SubPlanRef, row: &[Datum]) -> Result<Datum> {
+    pgarbor_common::stack::check()?;
     if sp.plan_id as usize >= ex.rt.subplans.len() {
         return Err(PgError::internal(format!("sub-plan {} is not available in this expression", sp.plan_id)));
     }

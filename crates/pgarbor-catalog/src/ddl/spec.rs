@@ -212,7 +212,13 @@ pub struct ConstraintSpec {
     pub enforced: bool,
     /// `USING INDEX TABLESPACE` etc. are ignored; `WITH (fillfactor=..)` for the backing index.
     pub index_options: Vec<String>,
+    /// For a CHECK that reads the whole row: the expression as written, bound again in each descendant of the
+    /// table (oid, stored expression and referenced columns, or why it does not bind there).
+    pub child_checks: Vec<ChildCheck>,
 }
+
+/// One entry of `ConstraintSpec::child_checks`.
+pub type ChildCheck = (Oid, Result<(StoredExpr, Vec<String>), pgarbor_common::PgError>);
 
 impl ConstraintSpec {
     /// An unnamed, immediate, validated, enforced constraint.
@@ -225,6 +231,7 @@ impl ConstraintSpec {
             not_valid: false,
             enforced: true,
             index_options: Vec::new(),
+            child_checks: Vec::new(),
         }
     }
 }
@@ -758,6 +765,26 @@ pub trait ExprRewriter {
         env: &crate::env::CatalogEnv,
     ) -> pgarbor_common::Result<StoredExpr>;
 
+    /// The view query (`owner` is the view) or policy condition (`owner` is its table) `expr` after a relation
+    /// or column was renamed or moved. `old` is the catalog before the change, in which the text still
+    /// binds; the result names the same objects as `new` does.
+    fn rewrite_query(
+        &self,
+        owner: Oid,
+        expr: &StoredExpr,
+        old: &crate::env::CatalogEnv,
+        new: &crate::env::CatalogEnv,
+    ) -> pgarbor_common::Result<StoredExpr>;
+
+    /// [`ExprRewriter::rewrite_query`] for the SQL-standard body of `function`.
+    fn rewrite_routine_body(
+        &self,
+        function: &Function,
+        body: &StoredExpr,
+        old: &crate::env::CatalogEnv,
+        new: &crate::env::CatalogEnv,
+    ) -> pgarbor_common::Result<StoredExpr>;
+
     /// [`ExprRewriter::rewrite`] for a trigger's WHEN condition, whose columns are written `old.x` and
     /// `new.x`.
     fn rewrite_trigger_condition(
@@ -767,33 +794,11 @@ pub trait ExprRewriter {
         env: &crate::env::CatalogEnv,
     ) -> pgarbor_common::Result<StoredExpr>;
 
-    /// A SQL-standard body of `function` after the object named `old_name` was renamed or moved: bound
-    /// against `old` (before the change) and printed against `new`.
-    fn rewrite_routine_body(
-        &self,
-        body: &StoredExpr,
-        function: &crate::model::Function,
-        old_name: &str,
-        old: &crate::env::CatalogEnv,
-        new: &crate::env::CatalogEnv,
-    ) -> pgarbor_common::Result<StoredExpr>;
-
-    /// The same for a policy condition of `table` that holds a sublink.
-    fn rewrite_policy_condition(
-        &self,
-        table: Oid,
-        expr: &StoredExpr,
-        old_name: &str,
-        old: &crate::env::CatalogEnv,
-        new: &crate::env::CatalogEnv,
-    ) -> pgarbor_common::Result<StoredExpr>;
-
-    /// The same for a rule of relation `table`.
+    /// [`ExprRewriter::rewrite_query`] for the condition and actions of a rule of relation `table`.
     fn rewrite_rule(
         &self,
         table: Oid,
         rule: &crate::model::Rule,
-        old_name: &str,
         old: &crate::env::CatalogEnv,
         new: &crate::env::CatalogEnv,
     ) -> pgarbor_common::Result<crate::model::Rule>;
@@ -813,6 +818,26 @@ impl ExprRewriter for NoRewrite {
         Ok(expr.clone())
     }
 
+    fn rewrite_query(
+        &self,
+        _owner: Oid,
+        expr: &StoredExpr,
+        _old: &crate::env::CatalogEnv,
+        _new: &crate::env::CatalogEnv,
+    ) -> pgarbor_common::Result<StoredExpr> {
+        Ok(expr.clone())
+    }
+
+    fn rewrite_routine_body(
+        &self,
+        _function: &Function,
+        body: &StoredExpr,
+        _old: &crate::env::CatalogEnv,
+        _new: &crate::env::CatalogEnv,
+    ) -> pgarbor_common::Result<StoredExpr> {
+        Ok(body.clone())
+    }
+
     fn rewrite_trigger_condition(
         &self,
         expr: &StoredExpr,
@@ -822,33 +847,10 @@ impl ExprRewriter for NoRewrite {
         Ok(expr.clone())
     }
 
-    fn rewrite_routine_body(
-        &self,
-        body: &StoredExpr,
-        _function: &crate::model::Function,
-        _old_name: &str,
-        _old: &crate::env::CatalogEnv,
-        _new: &crate::env::CatalogEnv,
-    ) -> pgarbor_common::Result<StoredExpr> {
-        Ok(body.clone())
-    }
-
-    fn rewrite_policy_condition(
-        &self,
-        _table: Oid,
-        expr: &StoredExpr,
-        _old_name: &str,
-        _old: &crate::env::CatalogEnv,
-        _new: &crate::env::CatalogEnv,
-    ) -> pgarbor_common::Result<StoredExpr> {
-        Ok(expr.clone())
-    }
-
     fn rewrite_rule(
         &self,
         _table: Oid,
         rule: &crate::model::Rule,
-        _old_name: &str,
         _old: &crate::env::CatalogEnv,
         _new: &crate::env::CatalogEnv,
     ) -> pgarbor_common::Result<crate::model::Rule> {

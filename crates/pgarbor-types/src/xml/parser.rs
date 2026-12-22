@@ -110,6 +110,8 @@ pub struct Options {
 
 struct Parser<'a> {
     s: &'a str,
+    /// Where `s` has its newlines, so that a line number costs no rescan.
+    newlines: Vec<usize>,
     pos: usize,
     opts: Options,
     errors: Vec<String>,
@@ -216,7 +218,7 @@ impl<'a> Parser<'a> {
     }
 
     fn line_at(&self, pos: usize) -> usize {
-        1 + self.s.as_bytes().iter().take(pos).filter(|&&b| b == b'\n').count()
+        1 + self.newlines.partition_point(|&newline| newline < pos)
     }
 
     fn error_at(&mut self, pos: usize, message: impl AsRef<str>) {
@@ -585,7 +587,7 @@ impl<'a> Parser<'a> {
                                 Some(p) => {
                                     if p.is_none() && is_relative_uri(&value) {
                                         let message = format!("xmlns: URI {value} is not absolute");
-                                        let line = 1 + self.s.get(..self.pos).map_or(0, |s| s.matches('\n').count());
+                                        let line = self.line_at(self.pos);
                                         let warning = format_error(self.s, self.pos, line, &message);
                                         self.doc.namespace_warnings.push(warning);
                                     }
@@ -783,7 +785,7 @@ impl<'a> Parser<'a> {
             Some(v) if v == "1.0" => {}
             Some(v) if v.starts_with("1.") => {
                 let message = format!("Unsupported version '{v}'");
-                let line = 1 + self.s.get(..self.pos).map_or(0, |s| s.matches('\n').count());
+                let line = self.line_at(self.pos);
                 self.doc.version_warning = Some(format_error(self.s, self.pos, line, &message));
             }
             Some(v) => {
@@ -1025,6 +1027,7 @@ fn known_encoding(name: &str) -> bool {
 pub fn parse(text: &str, opts: Options) -> Result<Doc, String> {
     let mut p = Parser {
         s: text,
+        newlines: text.match_indices('\n').map(|(i, _)| i).collect(),
         pos: 0,
         opts,
         errors: Vec::new(),
@@ -1042,5 +1045,22 @@ pub fn parse(text: &str, opts: Options) -> Result<Doc, String> {
         Ok(p.doc)
     } else {
         Err(p.errors.join("\n"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A line number must not cost a rescan of the document: many elements stay linear.
+    #[test]
+    fn line_numbers_of_many_elements() {
+        let count = 200_000;
+        let body = "<x xmlns=\"relative\"/>\n".repeat(count);
+        let text = format!("<r>\n{body}</r>");
+        let doc = parse(&text, Options { document: true, drop_blanks: false, strict_namespaces: false }).expect("well formed");
+        assert_eq!(doc.namespace_warnings.len(), count);
+        assert!(doc.namespace_warnings[0].starts_with("line 2: xmlns: URI relative is not absolute\n"));
+        assert!(doc.namespace_warnings[count - 1].starts_with(&format!("line {}: ", count + 1)));
     }
 }

@@ -32,6 +32,23 @@ pub trait ColumnNamer {
     /// Text for a bind-time column reference (quoted per `quote_identifier` rules, qualified or not as
     /// the namer decides).
     fn column(&self, col: &ColumnRef) -> Option<String>;
+    /// Text for a reference made inside a query nested in this level, where `col.levels_up` counts from
+    /// this level. PostgreSQL always qualifies these: the bare name could be a column of the nested query
+    /// (amendment pgarbor-sql-10-outer-column-names).
+    fn outer_column(&self, col: &ColumnRef) -> Option<String> {
+        let _ = col;
+        None
+    }
+    /// The unqualified, unquoted column name [`ColumnNamer::outer_column`] ends in, which an output column
+    /// takes when it has no alias.
+    fn column_name(&self, col: &ColumnRef) -> Option<String> {
+        let _ = col;
+        None
+    }
+    /// The relation names of this level and the ones around it, which a nested query may not reuse.
+    fn refnames(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// Text for a plan-time input slot (`a`, `t.a`, or `INNER_VAR.col`-style for join outputs).
     fn input_ref(&self, index: u32) -> Option<String>;
     /// The text of a window function call, for callers that know the window names (EXPLAIN).
@@ -141,24 +158,47 @@ pub struct RangeColumns {
     pub qualify: bool,
 }
 
-impl ColumnNamer for RangeColumns {
-    fn column(&self, col: &ColumnRef) -> Option<String> {
+impl RangeColumns {
+    /// The alias of the range table entry `col` is in, and the unquoted name of its column.
+    fn entry(&self, col: &ColumnRef) -> Option<(&str, &str)> {
         let level = self.scopes.len().checked_sub(1 + col.levels_up as usize)?;
         let rt = self.scopes.get(level)?;
-        let (alias, cols) = rt.get(col.rt_index as usize - 1)?;
-        if col.attnum == 0 {
-            // The whole row (`old.*` in a rule) is qualified whatever `qualify` says.
-            return Some(format!("{}.*", pgarbor_types::text::format::quote_identifier(alias).ok()?));
-        }
+        let (alias, cols) = rt.get((col.rt_index as usize).checked_sub(1)?)?;
         let name = match system_column_name(col.attnum) {
-            Some(system) => system.to_string(),
-            None => pgarbor_types::text::format::quote_identifier(cols.get(usize::try_from(col.attnum).ok()?.checked_sub(1)?)?).ok()?,
+            Some(system) => system,
+            None => cols.get(usize::try_from(col.attnum).ok()?.checked_sub(1)?)?.as_str(),
         };
-        if self.qualify {
-            Some(format!("{}.{}", pgarbor_types::text::format::quote_identifier(alias).ok()?, name))
-        } else {
-            Some(name)
+        Some((alias.as_str(), name))
+    }
+
+    /// `alias.*`: a whole row is qualified whatever `qualify` says (`old.*` in a rule).
+    fn whole_row(&self, col: &ColumnRef) -> Option<String> {
+        let level = self.scopes.len().checked_sub(1 + col.levels_up as usize)?;
+        let (alias, _) = self.scopes.get(level)?.get((col.rt_index as usize).checked_sub(1)?)?;
+        Some(format!("{}.*", pgarbor_types::text::format::quote_identifier(alias).ok()?))
+    }
+}
+
+impl ColumnNamer for RangeColumns {
+    fn column(&self, col: &ColumnRef) -> Option<String> {
+        if self.qualify || col.attnum == 0 {
+            return self.outer_column(col);
         }
+        pgarbor_types::text::format::quote_identifier(self.entry(col)?.1).ok()
+    }
+    fn outer_column(&self, col: &ColumnRef) -> Option<String> {
+        use pgarbor_types::text::format::quote_identifier;
+        if col.attnum == 0 {
+            return self.whole_row(col);
+        }
+        let (alias, name) = self.entry(col)?;
+        Some(format!("{}.{}", quote_identifier(alias).ok()?, quote_identifier(name).ok()?))
+    }
+    fn column_name(&self, col: &ColumnRef) -> Option<String> {
+        self.entry(col).map(|(_, name)| name.to_string())
+    }
+    fn refnames(&self) -> Vec<String> {
+        self.scopes.iter().flatten().map(|(alias, _)| alias.clone()).collect()
     }
     fn input_ref(&self, _index: u32) -> Option<String> {
         None

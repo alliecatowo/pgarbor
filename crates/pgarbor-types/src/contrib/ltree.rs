@@ -6,7 +6,7 @@ use crate::compare::{pg_hash_bytes, pg_hash_bytes_extended};
 use crate::text::encoding::server_bytes;
 use crate::datum::Datum;
 use crate::text::funcs::simple_lower;
-use pgarbor_common::{PgError, Result, SqlState};
+use pgarbor_common::{stack, PgError, Result, SqlState};
 use std::cmp::Ordering;
 
 const MAX_LEVELS: usize = 65535;
@@ -487,7 +487,8 @@ struct SearchParser<'a> {
 }
 
 impl SearchParser<'_> {
-    const MAX_DEPTH: usize = 1000;
+    /// Levels allowed where the stack cannot be measured (WebAssembly).
+    const MAX_UNCHECKED_DEPTH: usize = 1000;
 
     fn peek(&self) -> Option<char> {
         self.rest.clone().next()
@@ -528,9 +529,12 @@ impl SearchParser<'_> {
         while self.peek().is_some_and(char::is_whitespace) {
             self.rest.next();
         }
-        if self.depth + negations > Self::MAX_DEPTH {
-            return Err(PgError::new(SqlState(*b"54001"), "stack depth limit exceeded"));
+        // Only the stack limits the nesting. A value is stored as its text, which parenthesises a long
+        // OR chain once per term, and matching parses that text again.
+        if cfg!(target_family = "wasm") && self.depth + negations > Self::MAX_UNCHECKED_DEPTH {
+            return Err(stack::depth_error());
         }
+        stack::check()?;
         match self.peek() {
             Some('!') => {
                 self.rest.next();

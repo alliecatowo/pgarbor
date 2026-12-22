@@ -253,9 +253,10 @@ fn soft_reg(ctx: &CatalogCallCtx, kind: RegKind, args: &[Datum]) -> Result<Datum
 }
 
 /// Which `reg_lookup_impl` errors a `to_reg*` call re-raises. Only name-resolution/syntax classes
-/// (42xxx, 3F000) are swallowed; 42725 (ambiguous name) and every other class propagate.
+/// (42xxx, 3F000) are swallowed; 42725 (ambiguous name), 42501 (no USAGE on the schema) and every
+/// other class propagate.
 fn keeps_error(e: &PgError) -> bool {
-    if e.sqlstate == SqlState::AMBIGUOUS_FUNCTION {
+    if e.sqlstate == SqlState::AMBIGUOUS_FUNCTION || e.sqlstate == SqlState::INSUFFICIENT_PRIVILEGE {
         return true;
     }
     let code = e.sqlstate.code();

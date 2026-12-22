@@ -124,18 +124,18 @@ pub(crate) fn require_relation_privilege_as(
 }
 
 /// The `SELECT` check of a table scan: the columns the statement references (`TableRef::select_cols`),
-/// not the columns the scan decodes. A query that reads rows but no column (`count(*)`) needs
-/// `SELECT` on the table or on any one column (PG `ExecCheckOneRelPerms`).
+/// not the columns the scan decodes.
 pub(crate) fn require_scan_select(se: &SessionEnv, table: &TableRef) -> Result<()> {
     let Some(rel) = table.select_acl else { return Ok(()) };
     require_select(se, rel, &table.select_cols, table.check_as)
 }
 
-/// `SELECT` on `rel` for the referenced `columns` (empty: the table or any one column).
-pub(crate) fn require_select(se: &SessionEnv, rel: Oid, columns: &[i16], check_as: Option<Oid>) -> Result<()> {
+/// `SELECT` on the columns a statement references. A query that reads rows but no column
+/// (`count(*)`) needs `SELECT` on the table or on any one column (PG `ExecCheckOneRelPerms`).
+pub(crate) fn require_select(se: &SessionEnv, rel: Oid, referenced: &[i16], check_as: Option<Oid>) -> Result<()> {
     let check = |columns: &[i16]| require_relation_privilege_as(se, rel, acl_mode::SELECT, columns, check_as);
-    if !columns.is_empty() || rel < FIRST_NORMAL_OID {
-        return check(columns);
+    if !referenced.is_empty() || rel < FIRST_NORMAL_OID {
+        return check(referenced);
     }
     let Err(denied) = check(&[]) else { return Ok(()) };
     let columns = se.env.snapshot().relation(rel).map(|r| r.columns.iter().filter(|c| !c.dropped));

@@ -409,11 +409,13 @@ impl ExtensionPlan {
             let oid = env.extension_oid(dep)?;
             env.snapshot().user_extension(oid).map(|e| e.namespace)
         });
+        let required = required.filter(|&namespace| namespace != builtin::PG_CATALOG_NAMESPACE);
         let mut items: Vec<SearchPathItem> = Vec::new();
+        // The target comes first even when it is pg_catalog: it is where the script creates.
         for namespace in std::iter::once(self.namespace).chain(required) {
             let Some(schema) = env.snapshot().namespace(namespace) else { continue };
             let item = SearchPathItem::Name(schema.name.clone());
-            if namespace != builtin::PG_CATALOG_NAMESPACE && !items.contains(&item) {
+            if !items.contains(&item) {
                 items.push(item);
             }
         }

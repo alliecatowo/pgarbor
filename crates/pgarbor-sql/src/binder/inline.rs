@@ -74,6 +74,7 @@ pub fn inlinable_value<'s>(f: &Function, statement: &'s BoundStatement) -> Optio
         && select.group_by.sets.is_none()
         && select.having.is_none()
         && matches!(select.distinct, DistinctSpec::None)
+        && select.windows.is_empty()
         && !select.has_aggs
         && !select.has_windows
         && !select.has_target_srfs

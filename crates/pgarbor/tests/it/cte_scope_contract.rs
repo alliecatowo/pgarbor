@@ -65,3 +65,24 @@ fn recursion_only_evaluates_demanded_seed_rows() {
         other => panic!("{other:?}"),
     }
 }
+
+#[test]
+fn search_and_cycle_pass_on_repeated_column_names_they_do_not_name() {
+    for clause in ["SEARCH DEPTH FIRST BY n SET ord", "SEARCH BREADTH FIRST BY n SET ord", "CYCLE n SET c USING p"] {
+        let r = rows(&format!(
+            "WITH RECURSIVE t(n, x, x) AS (VALUES (1, 10, 20) UNION ALL SELECT n + 1, 11, 21 FROM t WHERE n < 2) \
+             {clause} SELECT * FROM t"
+        ));
+        let got: Vec<_> = r.iter().map(|row| row[..3].to_vec()).collect();
+        let int = |v| Datum::Int4(v);
+        assert_eq!(got, [[int(1), int(10), int(20)], [int(2), int(11), int(21)]], "{clause}");
+    }
+    let db = Database::in_memory().expect("create");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let out = s.simple_query(
+        "WITH RECURSIVE t(n, x, x) AS (VALUES (1, 10, 20) UNION ALL SELECT n + 1, 10, 20 FROM t WHERE n < 2) \
+         SEARCH DEPTH FIRST BY x SET ord SELECT * FROM t",
+    );
+    let failed = format!("{out:?}");
+    assert!(failed.contains("column reference \\\"x\\\" is ambiguous"), "{failed}");
+}

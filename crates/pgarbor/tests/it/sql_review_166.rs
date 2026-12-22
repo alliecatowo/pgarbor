@@ -1153,3 +1153,49 @@ fn plpgsql_analysis_is_redone_after_ddl_invalidates_the_statement() {
     execute(&mut s,"CREATE SCHEMA other");
     assert_eq!(rows(&mut s,"SELECT * FROM calls"),answers(["true","true","true","true","true"]));
 }
+
+/// A MERGE that waited for a non-key UPDATE and then chooses DELETE over the newer row must still
+/// wait for a FOR KEY SHARE holder before its row trigger, which here skips the row: the delete's
+/// own write, which would also wait, never happens.
+#[test]
+fn merge_restarted_into_delete_upgrades_its_row_lock() {
+    let (db, mut a) = setup();
+    let mut c = session(&db, "main");
+    execute(&mut a, "CREATE TABLE t(id int PRIMARY KEY, v int)");
+    execute(&mut a, "INSERT INTO t VALUES (1, 0)");
+    execute(&mut a, "CREATE FUNCTION skip() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'");
+    execute(&mut a, "CREATE TRIGGER skip BEFORE DELETE ON t FOR EACH ROW EXECUTE FUNCTION skip()");
+    execute(&mut c, "BEGIN");
+    execute(&mut c, "SELECT * FROM t WHERE id = 1 FOR KEY SHARE");
+    execute(&mut a, "BEGIN");
+    execute(&mut a, "UPDATE t SET v = 1 WHERE id = 1");
+    std::thread::scope(|scope| {
+        let merge = scope.spawn(|| {
+            session(&db, "main").simple_query(
+                "MERGE INTO t USING (VALUES (1)) x(id) ON t.id = x.id \
+                 WHEN MATCHED AND t.v = 0 THEN UPDATE SET v = 2 WHEN MATCHED THEN DELETE",
+            )
+            .map(|_| ())
+        });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!merge.is_finished(), "did not wait for the update");
+        execute(&mut a, "COMMIT");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let waited = !merge.is_finished();
+        execute(&mut c, "COMMIT");
+        merge.join().expect("merge thread").expect("merge");
+        assert!(waited, "did not take the FOR UPDATE lock");
+    });
+    assert_eq!(rows(&mut a, "SELECT v FROM t"), vec![vec![pgarbor_types::Datum::Int4(1)]]);
+}
+
+#[test]
+fn column_definitions_inside_rows_from_take_no_alias_name() {
+    let (_db,mut s)=setup();
+    let row=vec![vec![Datum::Int4(1),Datum::Int4(2)]];
+    let got=rows(&mut s,"SELECT * FROM ROWS FROM (json_to_record('{\"a\":1}') AS (a int), json_to_record('{\"b\":2}') AS (b int))");
+    assert_eq!(got,row);
+    // After the list, a comma separates FROM items again.
+    let got=rows(&mut s,"SELECT * FROM ROWS FROM (generate_series(1,1), generate_series(2,2)), json_to_record('{\"c\":3}') AS (c int)");
+    assert_eq!(got,vec![vec![Datum::Int4(1),Datum::Int4(2),Datum::Int4(3)]]);
+}

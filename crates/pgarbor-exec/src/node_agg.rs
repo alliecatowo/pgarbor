@@ -27,7 +27,8 @@
 //! For every `AggCall` of a group keep an `AggInstance`:
 //! * created when the group is created with `agg::make_aggregate(&AggSpec{agg_oid: call.agg,
 //!   arg_types: call.arg_types, result_type: call.result_type, direct_args}, &FuncCtx)`, where
-//!   `direct_args` are `call.direct_args` evaluated over the group's FIRST input row.
+//!   `direct_args` are `call.direct_args` evaluated over the group's FIRST input row. A call with
+//!   direct arguments evaluates them, and creates a built-in state, only at finalization;
 //!   Catalog aggregates instead use the transition type, initial value and support functions
 //!   from the statement's catalog snapshot;
 //! * per input row: skip if `call.filter` evaluates to anything but TRUE; evaluate `call.args` over the
@@ -129,11 +130,15 @@ struct AggInstance {
     seen: HashSet<Vec<u8>>,
     /// ORDER BY inside the aggregate: rows waiting to be sorted and fed at finalization.
     buf: Vec<SortItem>,
+    /// The group's first input row, kept for direct arguments; empty without them.
+    direct_row: Vec<Datum>,
 }
 
 enum GroupState {
     Builtin(Box<dyn AggState>),
-    Catalog { value: Datum, no_transition_value: bool, direct: Vec<Datum> },
+    Catalog { value: Datum, no_transition_value: bool },
+    /// A built-in with direct arguments, built from them at finalization.
+    Deferred,
 }
 
 /// Support routines are resolved by OID in the same statement snapshot as the aggregate.
@@ -262,6 +267,7 @@ impl AggInstance {
             GroupState::Builtin(state) => {
                 with_collated_ctx(&*ex.cx, c.collation, &c.call.arg_types, c.call.result_type, |fc| state.transition(args, fc))
             }
+            GroupState::Deferred => Err(PgError::internal("aggregate with direct arguments has no sort keys")),
             GroupState::Catalog { value, no_transition_value, .. } => {
                 let catalog = c.catalog.as_ref().ok_or_else(|| PgError::internal("missing aggregate definition"))?;
                 // nodeAgg.c: a strict transition can seed from its first input if INITCOND
@@ -595,37 +601,40 @@ fn make_set(members: &[usize], keys: &[BoundExpr]) -> Result<SetDef> {
     Ok(SetDef { members: members.to_vec(), key_cols, mask: mask as i64 })
 }
 
-/// Fresh states for every aggregate call of a new group. Direct arguments are evaluated over `row`,
-/// the group's first input row (`&[]` for the empty set without input).
+/// Fresh states for every aggregate call of a new group. Direct arguments are evaluated only at
+/// finalization, over `row`, the group's first input row (`&[]` for the empty set without input).
 fn new_instances(ex: &mut Executor, calls: &[AggCallRt], row: &[Datum]) -> Result<Vec<AggInstance>> {
     let mut out = Vec::with_capacity(calls.len());
     for c in calls {
         let state = if let Some(catalog) = &c.catalog {
-            GroupState::Catalog {
-                direct: eval_exprs(ex, &c.call.direct_args, row)?,
-                value: catalog.initial.clone(),
-                no_transition_value: catalog.initial.is_null(),
-            }
+            GroupState::Catalog { value: catalog.initial.clone(), no_transition_value: catalog.initial.is_null() }
+        } else if c.call.direct_args.is_empty() {
+            builtin_state(ex, c, Vec::new())?
         } else {
-            let spec = AggSpec {
-                agg_oid: c.call.agg,
-                arg_types: c.call.arg_types.clone(),
-                result_type: c.call.result_type,
-                direct_args: eval_exprs(ex, &c.call.direct_args, row)?,
-                sort_orders: c
-                    .call
-                    .order_by
-                    .iter()
-                    .map(|k| SortOrder { descending: k.descending, nulls_first: k.nulls_first })
-                    .collect(),
-            };
-            GroupState::Builtin(with_collated_ctx(&*ex.cx, c.collation, &c.call.arg_types, c.call.result_type, |fc| {
-                make_aggregate(&spec, fc)
-            })?)
+            GroupState::Deferred
         };
-        out.push(AggInstance { state, seen: HashSet::new(), buf: Vec::new() });
+        let direct_row = if c.call.direct_args.is_empty() { Vec::new() } else { row.to_vec() };
+        out.push(AggInstance { state, seen: HashSet::new(), buf: Vec::new(), direct_row });
     }
     Ok(out)
+}
+
+fn builtin_state(ex: &mut Executor, c: &AggCallRt, direct_args: Vec<Datum>) -> Result<GroupState> {
+    let spec = AggSpec {
+        agg_oid: c.call.agg,
+        arg_types: c.call.arg_types.clone(),
+        result_type: c.call.result_type,
+        direct_args,
+        sort_orders: c
+            .call
+            .order_by
+            .iter()
+            .map(|k| SortOrder { descending: k.descending, nulls_first: k.nulls_first })
+            .collect(),
+    };
+    Ok(GroupState::Builtin(with_collated_ctx(&*ex.cx, c.collation, &c.call.arg_types, c.call.result_type, |fc| {
+        make_aggregate(&spec, fc)
+    })?))
 }
 
 /// The transition value of an aggregate call.
@@ -635,6 +644,8 @@ fn state_value(ex: &Executor, c: &AggCallRt, inst: &AggInstance) -> Result<Datum
             with_collated_ctx(&*ex.cx, c.collation, &c.call.arg_types, c.call.result_type, |fc| state.finalize(fc))
         }
         GroupState::Catalog { value, .. } => Ok(value.clone()),
+        // Built at finalization: there is no state while rows are read.
+        GroupState::Deferred => Ok(Datum::Null),
     }
 }
 
@@ -729,6 +740,10 @@ fn sort_items(ex: &mut Executor, keys: &[SortKeyRt], mut items: Vec<SortItem>) -
 /// Finalize one aggregate call of a group: sort and feed the buffered rows when it has sort keys,
 /// then produce the result.
 fn finish_instance(ex: &mut Executor, c: &AggCallRt, inst: &mut AggInstance) -> Result<Datum> {
+    if matches!(inst.state, GroupState::Deferred) {
+        let direct = eval_exprs(ex, &c.call.direct_args, &inst.direct_row)?;
+        inst.state = builtin_state(ex, c, direct)?;
+    }
     if !c.sort_keys.is_empty() {
         let items = std::mem::take(&mut inst.buf);
         let sorted = sort_items(ex, &c.sort_keys, items)?;
@@ -740,10 +755,12 @@ fn finish_instance(ex: &mut Executor, c: &AggCallRt, inst: &mut AggInstance) -> 
         GroupState::Builtin(state) => {
             with_collated_ctx(&*ex.cx, c.collation, &c.call.arg_types, c.call.result_type, |fc| state.finalize(fc))
         }
-        GroupState::Catalog { value, direct, .. } => {
+        GroupState::Catalog { value, .. } => {
             let catalog = c.catalog.as_ref().ok_or_else(|| PgError::internal("missing aggregate definition"))?;
-            catalog.finish(ex, value, direct)
+            let direct = eval_exprs(ex, &c.call.direct_args, &inst.direct_row)?;
+            catalog.finish(ex, value, &direct)
         }
+        GroupState::Deferred => Err(PgError::internal("aggregate state was not built"))
     }
 }
 

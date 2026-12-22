@@ -289,6 +289,8 @@ impl<'a> CatalogTxn<'a> {
         if self.is_superuser(cur)? {
             return Ok(());
         }
+        // PG `pg_namespace_aclmask`: a session holds CREATE on its temporary schema exactly while it
+        // holds TEMPORARY on the database.
         let env = self.env()?;
         if env.path().temp_namespace == Some(ns) {
             return env.check_temp_create(cur, ns);
@@ -403,6 +405,16 @@ impl<'a> CatalogTxn<'a> {
             }
             _ => Ok(()),
         }
+    }
+
+    /// [`check_creatable_namespace`](Self::check_creatable_namespace) for a function, operator or
+    /// domain, which a superuser may also create in `pg_catalog`.
+    pub fn check_creatable_object_namespace(&mut self, ns: Oid, name: &str) -> Result<()> {
+        let cur = self.current_user();
+        if ns == PG_CATALOG_NAMESPACE && self.is_superuser(cur)? {
+            return Ok(());
+        }
+        self.check_creatable_namespace(ns, name)
     }
 
     /// Owner OID of any object address (relations/indexes/sequences/types/functions/schemas/

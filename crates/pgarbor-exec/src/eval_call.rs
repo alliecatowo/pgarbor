@@ -63,17 +63,19 @@ const LEASE: &str = "EXE-06";
 const FIRST_USER_OID: u32 = 16384;
 
 /// Resolve (and cache in `ex.rt.funcs`) the builtin `pg_proc` implementation. User functions
-/// (`oid >= 16384`) -> 0A000 via `error::user_function_unsupported`. The first use checks EXECUTE.
+/// (`oid >= 16384`) -> 0A000 via `error::user_function_unsupported`. The first use by each effective role
+/// checks EXECUTE: one executor can serve several (REINDEX builds each index as its table's owner).
 pub fn resolve_handle(ex: &mut Executor, proc_oid: u32, name: &str) -> Result<FuncHandle> {
     if proc_oid >= FIRST_USER_OID {
         return Err(error::user_function_unsupported(LEASE, name));
     }
-    if let Some(h) = ex.rt.funcs.get(&proc_oid) {
+    let key = (ex.cx.se.env.current_user(), proc_oid);
+    if let Some(h) = ex.rt.funcs.get(&key) {
         return Ok(*h);
     }
     crate::perm::require_builtin_privilege(&ex.cx.se, proc_oid)?;
     let h = func::implementation(proc_oid)?;
-    ex.rt.funcs.insert(proc_oid, h);
+    ex.rt.funcs.insert(key, h);
     Ok(h)
 }
 

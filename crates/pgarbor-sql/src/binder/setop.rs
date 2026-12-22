@@ -32,7 +32,7 @@ use pgarbor_types::TypeId;
 use sqlparser::ast::{Query, SetExpr, SetOperator, SetQuantifier};
 
 use super::coerce;
-use super::context::{Binder, BoundArg};
+use super::context::{Binder, BoundArg, SET_OPERATION_FRAME};
 use super::order;
 use super::rule_walk;
 use super::scope::ScopeKind;
@@ -154,7 +154,7 @@ fn bind_child(b: &mut Binder, set: &SetExpr) -> Result<BoundQuery> {
         SetExpr::SetOperation { op, set_quantifier, left, right } => {
             bind_set_operation(b, op, set_quantifier, left, right, &child_ctx())
         }
-        SetExpr::Query(q) => select::bind_query(b, q, &child_ctx()),
+        SetExpr::Query(q) => select::bind_query_in_parens(b, q, &child_ctx()),
         other => select::bind_query(b, &synth_query(other), &child_ctx()),
     }
 }
@@ -331,9 +331,9 @@ pub fn bind_set_operation(
     let (kind, word) = operator_kind(op)?;
     let all = quantifier_all(quantifier)?;
 
-    b.enter()?;
+    b.enter(SET_OPERATION_FRAME)?;
     let bound = bind_children(b, left, right);
-    b.leave();
+    b.leave(SET_OPERATION_FRAME);
     let (l, r) = bound?;
 
     let width = l.width();

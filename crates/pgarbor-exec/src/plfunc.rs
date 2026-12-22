@@ -3,7 +3,7 @@
 //!
 //! * [`call_user_function`] looks the function up in the statement's catalog snapshot, applies
 //!   strictness (`proisstrict`: a NULL argument returns NULL / no rows without running the body), guards
-//!   the recursion depth (54001 like PG's `max_stack_depth` check) and dispatches on `prolang`:
+//!   the recursion depth (54001 where PG's `max_stack_depth` check gives it) and dispatches on `prolang`:
 //!   `sql` (14) -> [`call_sql_function`], `plpgsql` (13647) -> `crate::plpgsql`, anything else 0A000.
 //! * SQL functions (PG `functions.c`): the body is split into statements; each statement is bound just
 //!   before it runs (so earlier DDL is visible), with `$n` and the parameter names (column names win
@@ -18,7 +18,7 @@ use std::rc::Rc;
 
 use pgarbor_catalog::ext::LanguageEngine;
 use pgarbor_catalog::model::{ArgMode, FuncKind, FuncVolatility, Function};
-use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_common::{stack, Oid, PgError, Result, SqlState};
 use pgarbor_sql::binder::inline::{body_error, inlinable_value, Purpose};
 use pgarbor_sql::binder::plhook::{PlConflict, PlVarHook};
 use pgarbor_sql::ir::{BoundExpr, BoundStatement, ExprKind, QueryBody};
@@ -38,33 +38,39 @@ pub const LANG_C: Oid = 13;
 pub const LANG_SQL: Oid = 14;
 pub const LANG_PLPGSQL: Oid = 13647;
 
-/// Maximum nesting of user routine calls before 54001 (PG hits `max_stack_depth` = 2MB at a few
-/// hundred PL/pgSQL frames; the exact depth is not observable).
-const MAX_CALL_DEPTH: u32 = 160;
+/// Stack PG 18.6 uses for one level of recursion through each kind of routine call, in bytes: 2MB
+/// (`max_stack_depth`) / the depth the simplest such recursion reaches.
+pub const SQL_FRAME: u32 = 272;
+pub const PLPGSQL_FRAME: u32 = 2614;
+pub const TRIGGER_FRAME: u32 = 3880;
+pub const CALL_FRAME: u32 = 4348;
 
 thread_local! {
+    /// Stack PG would have used for the routine calls in progress.
     static DEPTH: Cell<u32> = const { Cell::new(0) };
 }
 
-/// Decrements the call depth when a call frame ends.
-pub struct DepthGuard;
+/// A routine call in progress; takes its frame off the depth when it ends.
+pub struct DepthGuard {
+    frame: u32,
+}
 
 impl DepthGuard {
-    pub fn enter() -> Result<DepthGuard> {
-        let d = DEPTH.with(|c| c.get());
-        if d >= MAX_CALL_DEPTH {
-            return Err(PgError::new(SqlState::STATEMENT_TOO_COMPLEX, "stack depth limit exceeded").with_hint(
-                "Increase the configuration parameter \"max_stack_depth\" (currently 2048kB), after ensuring the platform's stack depth limit is adequate.",
-            ));
+    /// Enter a call for which PG would use `frame` bytes of stack; 54001 when calls nest too deeply.
+    pub fn enter(frame: u32) -> Result<DepthGuard> {
+        let depth = DEPTH.with(|c| c.get()).saturating_add(frame);
+        if depth > stack::PG_STACK_BYTES {
+            return Err(stack::depth_error());
         }
-        DEPTH.with(|c| c.set(d + 1));
-        Ok(DepthGuard)
+        stack::check()?;
+        DEPTH.with(|c| c.set(depth));
+        Ok(DepthGuard { frame })
     }
 }
 
 impl Drop for DepthGuard {
     fn drop(&mut self) {
-        DEPTH.with(|c| c.set(c.get().saturating_sub(1)));
+        DEPTH.with(|c| c.set(c.get().saturating_sub(self.frame)));
     }
 }
 
@@ -188,7 +194,7 @@ pub(crate) fn call_checked_function(
     if f.strict && args.iter().any(|a| a.is_null()) {
         return Ok(if want_set || f.retset { CallOutput::Set(Vec::new()) } else { CallOutput::Scalar(Datum::Null) });
     }
-    let _guard = DepthGuard::enter()?;
+    let _guard = DepthGuard::enter(if f.language == LANG_PLPGSQL { PLPGSQL_FRAME } else { SQL_FRAME })?;
     cx.check_interrupts()?;
     // A function's own statements decide for themselves whether they write a temporary relation.
     let temp_writes = cx.txn.set_temp_writes(false);

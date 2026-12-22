@@ -51,9 +51,13 @@
 //!   PUBLIC, to `role`, and to every role `role` inherits from (`has_privs_of_role`), plus
 //!   ownership (owner and members-with-privs-of-owner get ALL applicable privileges) and superuser
 //!   (all). `has_grant_option` variant for `has_*_privilege(..., 'SELECT WITH GRANT OPTION')`.
+//! - [`SchemaRights`]: the same for schemas, where `pg_read_all_data` and `pg_write_all_data` also
+//!   give USAGE. Name lookup asks it, for the search path and for schemas named explicitly.
+use crate::builtin::BOOTSTRAP_SUPERUSER;
 use crate::model::*;
 use crate::snapshot::CatalogSnapshot;
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
+use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap};
 
 /// Object kind for ACL defaults and applicable-privilege masks (PG `ObjectType` subset).
@@ -177,6 +181,10 @@ pub fn has_parameter_privilege(snap: &CatalogSnapshot, graph: &RoleGraph, role: 
 /// PG `acldefault` (module docs table).
 // CONTRACT
 pub fn acldefault(kind: AclObject, owner: Oid) -> Result<Acl> {
+    Ok(default_acl(kind, owner))
+}
+
+fn default_acl(kind: AclObject, owner: Oid) -> Acl {
     use acl_mode::*;
     // (PUBLIC privileges, owner privileges); PUBLIC item first, as PG `acldefault` builds it.
     let (public, owner_privs): (u32, u32) = match kind {
@@ -200,7 +208,7 @@ pub fn acldefault(kind: AclObject, owner: Oid) -> Result<Acl> {
     if owner_privs != 0 {
         acl.push(AclItem { grantee: owner, grantor: owner, privileges: owner_privs, grant_options: 0 });
     }
-    Ok(acl)
+    acl
 }
 
 /// The object's effective ACL: `acl` or its default.
@@ -640,6 +648,10 @@ impl RoleGraph {
     /// `snapshot.database(db)`).
     // CONTRACT
     pub fn build(snapshot: &CatalogSnapshot, database: Oid) -> Result<RoleGraph> {
+        Ok(RoleGraph::of(snapshot, database))
+    }
+
+    fn of(snapshot: &CatalogSnapshot, database: Oid) -> RoleGraph {
         let mut edges: HashMap<Oid, Vec<(Oid, bool, bool)>> = HashMap::new();
         for m in snapshot.data().memberships.values() {
             edges.entry(m.member).or_default().push((m.role, m.inherit_option, m.set_option));
@@ -647,7 +659,7 @@ impl RoleGraph {
         let superusers: BTreeSet<Oid> =
             snapshot.indexes().roles.values().filter(|r| r.superuser).map(|r| r.oid).collect();
         let database_owner = snapshot.database(database).map(|d| d.owner).unwrap_or(0);
-        Ok(RoleGraph { edges, superusers, database_owner })
+        RoleGraph { edges, superusers, database_owner }
     }
 
     /// Roles reachable from `start` (including `start` first) in discovery order.
@@ -700,6 +712,11 @@ impl RoleGraph {
         }
         Ok(self.closure(member, Recurse::SetRole).contains(&role))
     }
+    /// `pg_read_all_data` and `pg_write_all_data` have USAGE on every schema (PG `pg_namespace_aclmask_ext`).
+    pub fn uses_every_schema(&self, role: Oid) -> bool {
+        let roles = self.closure(role, Recurse::Privs);
+        roles.contains(&PG_READ_ALL_DATA) || roles.contains(&PG_WRITE_ALL_DATA)
+    }
     /// True if `role` is a superuser.
     pub fn is_superuser(&self, role: Oid) -> bool {
         self.superusers.contains(&role)
@@ -723,11 +740,6 @@ impl RoleGraph {
     }
 }
 
-/// Members of `pg_read_all_data` and `pg_write_all_data` hold `USAGE` on every schema.
-pub fn data_role_uses_schemas(graph: &RoleGraph, role: Oid) -> Result<bool> {
-    Ok(graph.has_privs_of_role(role, PG_READ_ALL_DATA)? || graph.has_privs_of_role(role, PG_WRITE_ALL_DATA)?)
-}
-
 const PG_READ_ALL_DATA: Oid = 6181;
 const PG_WRITE_ALL_DATA: Oid = 6182;
 const PG_MAINTAIN: Oid = 6337;
@@ -748,15 +760,26 @@ pub fn privilege_mask(
     mask: u32,
     with_grant_option: bool,
 ) -> Result<u32> {
+    Ok(held_privileges(graph, role, owner, acl, mask, with_grant_option))
+}
+
+fn held_privileges(
+    graph: &RoleGraph,
+    role: Oid,
+    owner: Oid,
+    acl: &[AclItem],
+    mask: u32,
+    with_grant_option: bool,
+) -> u32 {
     if mask == 0 {
-        return Ok(0);
+        return 0;
     }
     if graph.is_superuser(role) {
-        return Ok(mask);
+        return mask;
     }
     let roles = graph.closure(role, Recurse::Privs);
     if with_grant_option && roles.contains(&owner) {
-        return Ok(mask);
+        return mask;
     }
     let bits = |it: &AclItem| if with_grant_option { it.grant_options } else { it.privileges };
     // PG `pg_class_aclmask_ext`: the data roles hold these on every relation and sequence; no other
@@ -768,7 +791,7 @@ pub fn privilege_mask(
             (PG_WRITE_ALL_DATA, acl_mode::INSERT | acl_mode::UPDATE | acl_mode::DELETE),
             (PG_MAINTAIN, acl_mode::MAINTAIN),
         ] {
-            if mask & held != 0 && graph.has_privs_of_role(role, data_role)? {
+            if mask & held != 0 && roles.contains(&data_role) {
                 result |= mask & held;
             }
         }
@@ -779,7 +802,7 @@ pub fn privilege_mask(
         }
     }
     if result == mask {
-        return Ok(result);
+        return result;
     }
     for it in acl {
         if it.grantee == 0 || it.grantee == role {
@@ -792,12 +815,58 @@ pub fn privilege_mask(
             }
         }
     }
-    Ok(result)
+    result
 }
 
 /// Does `role` hold ALL bits of `mode` (ANY semantic is `privilege_mask(..) != 0`)?
 pub fn has_privilege(graph: &RoleGraph, role: Oid, owner: Oid, acl: &Acl, mode: u32) -> Result<bool> {
     Ok(privilege_mask(graph, role, owner, acl, mode, false)? == mode)
+}
+
+/// Schema privileges of one role in one database (PG `pg_namespace_aclmask_ext`).
+pub struct SchemaRights<'a> {
+    snapshot: &'a CatalogSnapshot,
+    database: Oid,
+    role: Oid,
+    superuser: bool,
+    /// Built when a schema needs it: most grant USAGE to PUBLIC or to the role itself.
+    graph: OnceCell<RoleGraph>,
+}
+
+impl<'a> SchemaRights<'a> {
+    pub fn new(snapshot: &'a CatalogSnapshot, database: Oid, role: Oid) -> SchemaRights<'a> {
+        let superuser = role == BOOTSTRAP_SUPERUSER || snapshot.role(role).is_some_and(|r| r.superuser);
+        SchemaRights { snapshot, database, role, superuser, graph: OnceCell::new() }
+    }
+
+    /// Does the role hold ALL bits of `mode` on `schema`? The session's own temporary namespace is
+    /// the caller's business: PG lets everybody use it.
+    pub fn allow(&self, schema: &Namespace, mode: u32) -> bool {
+        if self.superuser {
+            return true;
+        }
+        let default;
+        let acl: &[AclItem] = match &schema.acl {
+            Some(acl) => acl,
+            None => {
+                default = default_acl(AclObject::Schema, schema.owner);
+                &default
+            }
+        };
+        let direct = acl
+            .iter()
+            .filter(|item| item.grantee == 0 || item.grantee == self.role)
+            .fold(0, |held, item| held | item.privileges);
+        if direct & mode == mode {
+            return true;
+        }
+        let graph = self.graph.get_or_init(|| RoleGraph::of(self.snapshot, self.database));
+        let mut held = held_privileges(graph, self.role, schema.owner, acl, mode, false);
+        if graph.uses_every_schema(self.role) {
+            held |= mode & acl_mode::USAGE;
+        }
+        held == mode
+    }
 }
 
 #[cfg(test)]

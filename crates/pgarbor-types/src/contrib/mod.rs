@@ -138,9 +138,13 @@ impl Order {
         })
     }
 
-    pub fn compare(self, ctype: Ctype, a: &str, b: &str) -> Result<Ordering> {
+    /// citext orders by the collation `env` carries.
+    pub fn compare(self, env: &dyn TypeEnv, a: &str, b: &str) -> Result<Ordering> {
         Ok(match self {
-            Order::Citext => citext::fold(ctype, a).cmp(&citext::fold(ctype, b)),
+            Order::Citext => {
+                let ctype = env.database_text().ctype;
+                citext::compare(env, &citext::fold(ctype, a), &citext::fold(ctype, b))?
+            }
             Order::Cube => cube::Cube::parse(a)?.compare(&cube::Cube::parse(b)?),
             Order::Hstore => hstore::Hstore::parse(a)?.sort_key().cmp(&hstore::Hstore::parse(b)?.sort_key()),
             Order::Ltree => ltree::compare(a, b),
@@ -153,7 +157,8 @@ impl Order {
         !matches!(self, Order::Cube)
     }
 
-    /// Bytes that are equal exactly for equal values (see [`Self::has_sort_key`]).
+    /// Bytes that are equal exactly for equal values (see [`Self::has_sort_key`]). For citext they do
+    /// not depend on the collation, so `keycodec` puts its sort key in front of them.
     pub fn key(self, ctype: Ctype, value: &str) -> Result<Vec<u8>> {
         Ok(match self {
             Order::Citext => citext::fold(ctype, value).into_bytes(),

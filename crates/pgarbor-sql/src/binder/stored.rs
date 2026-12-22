@@ -51,6 +51,7 @@ use crate::deparse::expr::deparse_expr;
 use crate::deparse::query::{node_operators, reg_constant_dependency, sublink_dependencies, xml_name_list, xml_name_record};
 use crate::deparse::{ColumnNamer, DeparseCtx, DeparseOptions};
 use crate::ir::{AccessNeeded, BoundExpr, ColumnRef, ExprKind, OuterRef, RangeColumn, RangeEntry, RangeKind, RowExpr};
+use crate::nesting;
 use crate::parser::parse_expr_text;
 
 /// Bind catalog expression text in the scope of an existing relation (`rel_oid`): opens a
@@ -249,12 +250,10 @@ pub fn row_type_of(b: &Binder, oid: Oid) -> Option<TypeId> {
 /// Deparse + dependencies -> `StoredExpr` (module docs, direction 1). `table`: OID of the owning table
 /// when it exists (ALTER), `None` for CREATE TABLE (catalog supplies those edges).
 pub fn store_expr(b: &mut Binder, bound: &BoundExpr, table: Option<Oid>, column_names: &dyn Fn(i16) -> Option<String>) -> Result<StoredExpr> {
+    let table_name = table.and_then(|oid| b.env.snapshot().relation(oid)).map(|r| r.name.as_str());
     let row = b.scopes.last().filter(|s| s.kind == ScopeKind::TableExpr).and_then(|s| s.range_table.first());
-    let env = b.env;
-    // A policy is bound over the relation itself, whose whole row is written with its name.
-    let name = row.map(|entry| entry.alias.as_str()).or_else(|| table.and_then(|oid| env.snapshot().relation(oid)).map(|r| r.name.as_str()));
-    let row = name.map(quote_identifier).transpose()?;
-    store_expr_as(b, bound, table, &StoredColumnNamer { names: column_names, row })
+    let row = row.map(|entry| entry.alias.as_str()).or(table_name).map(quote_identifier).transpose()?;
+    store_expr_as(b, bound, table, &StoredColumnNamer { table: table_name, names: column_names, row })
 }
 
 /// [`store_expr`] with the caller's names for the columns.
@@ -265,7 +264,7 @@ pub(crate) fn store_expr_as(
     namer: &dyn ColumnNamer,
 ) -> Result<StoredExpr> {
     let ctx = DeparseCtx { env: b.env as &dyn TypeEnv, catalog: b.env, namer, opts: DeparseOptions::default() };
-    let sql = deparse_expr(&ctx, bound)?;
+    let sql = nesting::readable(deparse_expr(&ctx, bound)?, parse_expr_text)?;
     let depends_on = collect_dependencies(b, bound, table)?;
     let mut casts = Vec::new();
     let mut xml = Vec::new();
@@ -533,13 +532,15 @@ pub(crate) fn deparse_domain_check(b: &Binder, bound: &BoundExpr) -> Result<Stri
         }
     }
     let ctx = DeparseCtx { env: b.env as &dyn TypeEnv, catalog: b.env, namer: &DomainValue, opts: DeparseOptions::default() };
-    deparse_expr(&ctx, bound)
+    nesting::readable(deparse_expr(&ctx, bound)?, parse_expr_text)
 }
 
 /// Renders `Column{levels_up 0, rt 1, attnum}` as the quoted name the caller provides. Anything else
 /// (outer levels, other range entries, system columns, plan-time nodes) is not representable in a
 /// stored table expression and yields `None`, which makes the deparser fail with XX000.
 struct StoredColumnNamer<'n> {
+    /// The table, which qualifies its columns in the sub-selects of a policy.
+    table: Option<&'n str>,
     names: &'n dyn Fn(i16) -> Option<String>,
     /// Quoted name of the table, for its whole row.
     row: Option<String>,
@@ -563,6 +564,21 @@ impl ColumnNamer for StoredColumnNamer<'_> {
         }
         let name = (self.names)(col.attnum)?;
         quote_identifier(&name).ok()
+    }
+    fn outer_column(&self, col: &ColumnRef) -> Option<String> {
+        if col.attnum == 0 {
+            return self.column(col);
+        }
+        Some(format!("{}.{}", quote_identifier(self.table?).ok()?, self.column(col)?))
+    }
+    fn column_name(&self, col: &ColumnRef) -> Option<String> {
+        if col.attnum == -6 {
+            return Some("tableoid".to_string());
+        }
+        (self.names)(col.attnum)
+    }
+    fn refnames(&self) -> Vec<String> {
+        self.table.map(str::to_string).into_iter().collect()
     }
     fn input_ref(&self, _index: u32) -> Option<String> {
         None

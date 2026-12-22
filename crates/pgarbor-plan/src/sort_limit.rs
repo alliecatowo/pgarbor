@@ -205,6 +205,17 @@ pub fn plan_limit(st: &mut PlannerState, l: &LogicalLimit) -> Result<PlanNode> {
     Ok(node)
 }
 
+/// Whether rows can be told apart by hashing these keys. PG has no hashing for anonymous records: they are
+/// deduplicated by comparison alone, so a field type without a comparison raises only if two rows get as far as
+/// that field.
+fn hashable(st: &PlannerState, keys: &[BoundExpr]) -> Result<bool> {
+    let mut hashable = true;
+    for key in keys {
+        hashable &= key.ty.oid != pgarbor_types::oids::RECORD && pgarbor_types::compare::has_equality_key(st.ctx.env, key.ty)?;
+    }
+    Ok(hashable)
+}
+
 /// Physical `Distinct`.
 pub fn plan_distinct(st: &mut PlannerState, d: &LogicalDistinct) -> Result<PlanNode> {
     let share = st.wanted.take().map_or_else(Share::default, |w| w.share());
@@ -220,7 +231,6 @@ pub fn plan_distinct(st: &mut PlannerState, d: &LogicalDistinct) -> Result<PlanN
     };
     // PG has no hashing for anonymous records: they are deduplicated by comparison alone, so a
     // field type without a comparison raises only if two rows get as far as that field.
-    let hashable = |keys: &[BoundExpr]| !d.on && keys.iter().all(|e| e.ty.oid != pgarbor_types::oids::RECORD);
     if !matches!(d.input.node, LogicalNode::Sort(_)) {
         let exprs = keys_in(&d.input.vars)?;
         let keys: Vec<SortKeySpec> = equal.distinct(&exprs).into_iter().cloned().map(asc_key).collect();
@@ -228,7 +238,7 @@ pub fn plan_distinct(st: &mut PlannerState, d: &LogicalDistinct) -> Result<PlanN
             attnums: columns_of(&exprs),
             transitions: 0.0,
             aggregates: false,
-            hashes: hashable(&exprs),
+            hashes: !d.on && hashable(st, &exprs)?,
             hash_disabled: !st.ctx.options.enable_hashagg,
             order: Vec::new(),
             share,
@@ -246,7 +256,7 @@ pub fn plan_distinct(st: &mut PlannerState, d: &LogicalDistinct) -> Result<PlanN
     }
     let (input, strategy) = if ordering_covers_set(&child.ordering, &needed) {
         (child, DistinctStrategy::Sorted)
-    } else if hashable(&key_exprs) && st.ctx.options.enable_hashagg {
+    } else if !d.on && st.ctx.options.enable_hashagg && hashable(st, &key_exprs)? {
         (child, DistinctStrategy::Hashed)
     } else {
         let keys: Vec<SortKeySpec> = needed.into_iter().map(asc_key).collect();

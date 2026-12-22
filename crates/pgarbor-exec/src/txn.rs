@@ -53,12 +53,14 @@ pub trait ExecTxn: KvWrite {
     // ---- identity / state --------------------------------------------------------------------
     /// In-process transaction id (diagnostics, `txid_current()`, catalog stamps).
     fn txn_id(&self) -> u64;
-    /// Whether the transaction has an id assigned yet (a write or `txid_current()` assigns it).
-    fn xid_assigned(&self) -> bool {
-        false
+    /// The SQL-visible transaction id, once a write or `txid_current()` has assigned one.
+    fn xid(&self) -> Option<u64> {
+        None
     }
-    /// Assign the transaction id now without a write (`txid_current()`).
-    fn request_xid(&mut self) {}
+    /// The SQL-visible transaction id, assigning it now if there is none (`txid_current()`).
+    fn request_xid(&mut self) -> u64 {
+        self.txn_id()
+    }
     /// `(xmin, xmax, running ids)` of the current snapshot (`pg_current_snapshot`).
     fn xid_snapshot(&self) -> (u64, u64, Vec<u64>) {
         (self.txn_id(), self.txn_id(), Vec::new())
@@ -287,6 +289,10 @@ pub trait ExecTxn: KvWrite {
     /// Release one successful `lock_relation` of this statement before the transaction ends
     /// (PG `UnlockRelationOid`).
     fn unlock_relation(&mut self, relid: RelId, mode: LockMode) -> Result<()>;
+    /// A table lock that outlives the transaction, for a statement that commits and goes on. Waits for
+    /// conflicting holders; the statement gives it back with `unlock_relation_session`, on failure too.
+    fn lock_relation_session(&mut self, relid: RelId, mode: LockMode) -> Result<()>;
+    fn unlock_relation_session(&mut self, relid: RelId, mode: LockMode) -> Result<()>;
     /// Take the per-branch catalog write lock (`pgarbor_catalog::ddl_lock_key()`), protocol step 1 of
     /// the catalog contract. If another transaction committed catalog changes after this statement's
     /// snapshot, fails with [`crate::error::catalog_retry`] (the session re-snapshots and re-binds
@@ -412,11 +418,11 @@ impl ExecTxn for TxnKv<'_> {
     fn txn_id(&self) -> u64 {
         self.txn().id().0
     }
-    fn xid_assigned(&self) -> bool {
-        self.txn().xid_assigned()
+    fn xid(&self) -> Option<u64> {
+        self.txn().xid().map(|x| x.0)
     }
-    fn request_xid(&mut self) {
-        self.txn_mut().request_xid();
+    fn request_xid(&mut self) -> u64 {
+        self.txn_mut().request_xid().0
     }
     fn xid_snapshot(&self) -> (u64, u64, Vec<u64>) {
         let s = self.txn().xid_snapshot();
@@ -637,6 +643,15 @@ impl ExecTxn for TxnKv<'_> {
 
     fn unlock_relation(&mut self, relid: RelId, mode: LockMode) -> Result<()> {
         self.txn_mut().unlock_relation(relid, mode)
+    }
+
+    fn lock_relation_session(&mut self, relid: RelId, mode: LockMode) -> Result<()> {
+        self.txn_mut().lock_relation_session(relid, mode, WaitPolicy::Block)?;
+        Ok(())
+    }
+
+    fn unlock_relation_session(&mut self, relid: RelId, mode: LockMode) -> Result<()> {
+        self.txn_mut().unlock_relation_session(relid, mode)
     }
 
     fn lock_relation(&mut self, relid: RelId, mode: LockMode, policy: WaitPolicy) -> Result<bool> {

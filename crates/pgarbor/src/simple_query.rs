@@ -31,7 +31,7 @@
 //! `simple_query(sql)` = `simple_query_raw(sql).into_result()`. `query(sql, params)` runs ONE statement
 //! with typed parameters through the extended path (`prepare` + `execute_prepared` on the unnamed
 //! statement) and returns its `StatementResult`.
-use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
+use pgarbor_common::{stack, Oid, PgError, Result, Severity, SqlState};
 use pgarbor_core::BackendState;
 use pgarbor_sql::parser::cursor::{parse_simple_client, SimpleStatement};
 use pgarbor_types::{oids, Datum};
@@ -110,13 +110,15 @@ impl Session {
     /// Output errors become the statement ErrorResponse, matching wire query behavior.
     pub fn simple_query_raw_with<F>(&mut self, sql: &str, mut check_output: F) -> SimpleQueryOutput
     where F: FnMut(&Session, &StatementResult) -> Result<()> {
-        let mut statements = Vec::new();
-        let mut out = self.run_simple_string(sql, &mut |session, output| check_output(session, &output.result), &mut |_, output| {
-            statements.push(output);
-            Ok(())
-        });
-        out.statements = statements;
-        out
+        stack::deep(|| {
+            let mut statements = Vec::new();
+            let mut out = self.run_simple_string(sql, &mut |session, output| check_output(session, &output.result), &mut |_, output| {
+                statements.push(output);
+                Ok(())
+            });
+            out.statements = statements;
+            out
+        })
     }
 
     /// Provide each statement's provisional output to a fallible consumer before implicit commit.
@@ -125,14 +127,25 @@ impl Session {
     /// separate check and emit callbacks in [`Session::simple_query_streaming_checked`].
     pub fn simple_query_streaming<F>(&mut self, sql: &str, mut consume: F) -> SimpleQueryOutput
     where F: FnMut(&Session, StatementOutput) -> Result<()> {
-        self.run_simple_string(sql, &mut |session, output| consume(session, output.clone()), &mut |_, _| Ok(()))
+        stack::deep(|| {
+            self.run_simple_string(sql, &mut |session, output| consume(session, output.clone()), &mut |_, _| Ok(()))
+        })
+    }
+
+    /// [`Session::simple_query_streaming_checked`] for a consumer that encodes rows before commit and
+    /// so also needs their result formats (a BINARY cursor's FETCH).
+    pub fn simple_query_streaming_checked_output<C, F>(&mut self, sql: &str, mut check: C, mut emit: F) -> SimpleQueryOutput
+    where C: FnMut(&Session, &StatementOutput) -> Result<()>, F: FnMut(&Session, StatementOutput) -> Result<()> {
+        stack::deep(|| self.run_simple_string(sql, &mut check, &mut emit))
     }
 
     /// Check each result before commit and emit the completed statement only afterwards. The emit
     /// callback is for delivery (transport failure can stop the query string after a commit).
     pub fn simple_query_streaming_checked<C, F>(&mut self, sql: &str, mut check: C, mut emit: F) -> SimpleQueryOutput
-    where C: FnMut(&Session, &StatementOutput) -> Result<()>, F: FnMut(&Session, StatementOutput) -> Result<()> {
-        self.run_simple_string(sql, &mut check, &mut emit)
+    where C: FnMut(&Session, &StatementResult) -> Result<()>, F: FnMut(&Session, StatementOutput) -> Result<()> {
+        stack::deep(|| {
+            self.run_simple_string(sql, &mut |session, output| check(session, &output.result), &mut emit)
+        })
     }
 
     fn run_simple_string(
@@ -318,6 +331,10 @@ impl Session {
     /// bound with the Datum types' OIDs inferred from the values only when the statement leaves them
     /// undetermined: pass explicit casts for ambiguous cases).
     pub fn query(&mut self, sql: &str, params: &[Datum]) -> Result<StatementResult> {
+        stack::deep(|| self.query_deep(sql, params))
+    }
+
+    fn query_deep(&mut self, sql: &str, params: &[Datum]) -> Result<StatementResult> {
         let mut param_oids = Vec::with_capacity(params.len());
         for value in params {
             param_oids.push(param_type_oid(value)?);

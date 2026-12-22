@@ -41,3 +41,39 @@ fn failed_multirow_unique_statement_leaves_no_partial_rows() {
     let output=s.simple_query("SELECT id FROM t").expect("recover");
     assert!(matches!(&output[0].result,StatementResult::Rows {rows,..} if rows.is_empty()));
 }
+
+/// PostgreSQL 18.6: a target row that a concurrent update moved off the join is NOT MATCHED BY
+/// SOURCE, and then the source row is NOT MATCHED BY TARGET.
+#[test]
+fn merge_handles_a_target_row_that_stops_joining() {
+    let update = "WHEN MATCHED THEN UPDATE SET v='upd'";
+    let insert = "WHEN NOT MATCHED THEN INSERT VALUES(2,s.k,'ins')";
+    let by_source = "WHEN NOT MATCHED BY SOURCE AND t.k=9 THEN UPDATE SET v='bysrc'";
+    let cases: [(String, &[&str]); 3] = [
+        (format!("{update} {insert}"), &["INSERT,2,1,ins"]),
+        (format!("{update} {insert} {by_source}"), &["UPDATE,1,9,bysrc", "INSERT,2,1,ins"]),
+        (format!("{update} {by_source}"), &["UPDATE,1,9,bysrc"]),
+    ];
+    for (clauses, expected) in cases {
+        let db=Database::in_memory().expect("database");
+        let mut a=db.session("main",SessionOptions::default()).expect("session a");
+        a.simple_query("CREATE TABLE t(id int,k int,v text); CREATE TABLE s(k int); INSERT INTO t VALUES(1,1,'a'); INSERT INTO s VALUES(1)").expect("setup");
+        a.simple_query("BEGIN; UPDATE t SET k=9 WHERE id=1").expect("concurrent update");
+        let got = std::thread::scope(|scope| {
+            let merge = scope.spawn(|| {
+                let mut b=db.session("main",SessionOptions::default()).expect("session b");
+                let sql=format!("MERGE INTO t USING s ON t.k=s.k {clauses} RETURNING concat_ws(',',merge_action(),t.id,t.k,t.v)");
+                let output=b.simple_query(&sql).expect("merge");
+                match &output[0].result {
+                    StatementResult::Rows {rows,..} => rows.iter().map(|r| match &r[0] {Datum::Text(v)=>v.clone(),_=>panic!("wrong type")}).collect::<Vec<_>>(),
+                    other=>panic!("wrong result: {other:?}"),
+                }
+            });
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(!merge.is_finished(), "{clauses}: did not wait");
+            a.simple_query("COMMIT").expect("commit");
+            merge.join().expect("merge thread")
+        });
+        assert_eq!(got, expected, "{clauses}");
+    }
+}

@@ -20,9 +20,14 @@ pub fn missing_rule(name: &str, table: &str) -> PgError {
     PgError::new(SqlState::UNDEFINED_OBJECT, format!("rule \"{name}\" for relation \"{table}\" does not exist"))
 }
 
+/// Whether stored `text` may name an object called `name`, quoted or not.
+fn mentions(text: &str, name: &str) -> bool {
+    text.contains(name) || text.contains(&name.replace('"', "\"\""))
+}
+
 impl<'a> CatalogTxn<'a> {
-    /// Rules, policy sublinks and SQL-standard routine bodies are stored as whole statements. After an object named
-    /// `old_name` was renamed or moved, has `rewriter` bind each with `old` (the catalog before the
+    /// Rules, policies and SQL-standard routine bodies are stored as whole statements. After a function, type
+    /// or schema named `old_name` was renamed or moved, has `rewriter` bind each with `old` (the catalog before the
     /// change) and print it again with the current one, so the text keeps following the same objects.
     pub(crate) fn rewrite_statement_texts(
         &mut self,
@@ -33,8 +38,8 @@ impl<'a> CatalogTxn<'a> {
         let new = self.env()?;
         let mut updates = Vec::new();
         for f in self.data.functions.values() {
-            let Some(body) = &f.sql_body else { continue };
-            let text = rewriter.rewrite_routine_body(body, f, old_name, old, &new)?;
+            let Some(body) = f.sql_body.as_ref().filter(|body| mentions(&body.sql, old_name)) else { continue };
+            let text = rewriter.rewrite_routine_body(f, body, old, &new)?;
             if text != *body {
                 let mut changed = f.clone();
                 changed.sql_body = Some(text);
@@ -45,11 +50,15 @@ impl<'a> CatalogTxn<'a> {
             let mut changed = rel.clone();
             for policy in &mut changed.policies {
                 for expr in [&mut policy.using, &mut policy.with_check].into_iter().flatten() {
-                    *expr = rewriter.rewrite_policy_condition(rel.oid, expr, old_name, old, &new)?;
+                    if mentions(&expr.sql, old_name) {
+                        *expr = rewriter.rewrite_query(rel.oid, expr, old, &new)?;
+                    }
                 }
             }
             for rule in &mut changed.rules {
-                *rule = rewriter.rewrite_rule(rel.oid, rule, old_name, old, &new)?;
+                if rule.exec_qual.iter().chain(&rule.exec_actions).any(|text| mentions(text, old_name)) {
+                    *rule = rewriter.rewrite_rule(rel.oid, rule, old, &new)?;
+                }
             }
             if changed.rules != rel.rules || changed.policies != rel.policies {
                 updates.push(CatalogObject::Relation(changed));

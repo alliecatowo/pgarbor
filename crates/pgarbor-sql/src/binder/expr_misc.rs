@@ -72,7 +72,7 @@ use super::literal::bind_typed_string;
 use crate::diag;
 use crate::ir::{
     QueryBody, RangeKind,
-    ArrayExpr, BoundExpr, CaseArm, CaseExpr, CoercionForm, CollateExpr, ExprKind, FieldSelect, MinMaxExpr,
+    ColumnRef, ArrayExpr, BoundExpr, CaseArm, CaseExpr, CoercionForm, CollateExpr, ExprKind, FieldSelect, MinMaxExpr,
     NullIfExpr, OpExpr, RowExpr, SubscriptExpr, SubscriptItem,
 };
 
@@ -162,7 +162,7 @@ pub fn bind_case(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
 }
 
 /// `coalesce(args)`.
-pub fn bind_coalesce(b: &mut Binder, args: &[Expr], pos: Option<u32>, ec: ExprCtx) -> Result<BoundExpr> {
+pub fn bind_coalesce(b: &mut Binder, args: &[&Expr], pos: Option<u32>, ec: ExprCtx) -> Result<BoundExpr> {
     if args.is_empty() {
         return Err(diag::syntax_error_near(")", pos));
     }
@@ -173,14 +173,14 @@ pub fn bind_coalesce(b: &mut Binder, args: &[Expr], pos: Option<u32>, ec: ExprCt
 
 /// `nullif(a, b)` (exactly two args; any other count is a grammar error, oracle `select nullif(1)`: 42601 syntax
 /// error from the grammar; use 42601 `syntax error at or near ")"`-style via `diag::syntax`).
-pub fn bind_nullif(b: &mut Binder, args: &[Expr], pos: Option<u32>, ec: ExprCtx) -> Result<BoundExpr> {
+pub fn bind_nullif(b: &mut Binder, args: &[&Expr], pos: Option<u32>, ec: ExprCtx) -> Result<BoundExpr> {
     if args.len() != 2 {
         // PG grammar: NULLIF '(' a_expr ',' a_expr ')'. Too few args stop at ")", too many at ",".
         let token = if args.len() > 2 { "," } else { ")" };
         return Err(diag::syntax_error_near(token, pos));
     }
-    let left = bind_arg(b, &args[0], ec)?;
-    let right = bind_arg(b, &args[1], ec)?;
+    let left = bind_arg(b, args[0], ec)?;
+    let right = bind_arg(b, args[1], ec)?;
     // PG transformAExprNullIf: make_op("=") coerces both operands; the result type is the first operand's.
     let eq = make_op(b, "=", Some(left), right, pos)?;
     match eq.kind {
@@ -203,7 +203,7 @@ pub fn bind_nullif(b: &mut Binder, args: &[Expr], pos: Option<u32>, ec: ExprCtx)
 }
 
 /// `greatest(args)` / `least(args)`.
-pub fn bind_minmax(b: &mut Binder, greatest: bool, args: &[Expr], pos: Option<u32>, ec: ExprCtx) -> Result<BoundExpr> {
+pub fn bind_minmax(b: &mut Binder, greatest: bool, args: &[&Expr], pos: Option<u32>, ec: ExprCtx) -> Result<BoundExpr> {
     if args.is_empty() {
         return Err(diag::syntax_error_near(")", pos));
     }
@@ -225,29 +225,35 @@ pub fn bind_array(b: &mut Binder, elems: &[Expr], pos: Option<u32>, ec: ExprCtx)
 }
 
 /// `ARRAY[..]::T[]` (PG `transformTypeCast` / `transformArrayExpr` with a target type): every element is
-/// coerced to `T` on its own instead of first finding a common type. A sub-array keeps the array type.
+/// coerced on its own instead of first finding a common type. It is coerced to `T`, or to the array
+/// type when the constructor holds any sub-array and so builds a multidimensional array.
 pub fn bind_array_as(b: &mut Binder, elems: &[Expr], target: TypeId, elem_type: TypeId, pos: Option<u32>, ec: ExprCtx) -> Result<BoundExpr> {
-    let mut exprs = Vec::with_capacity(elems.len());
+    let mut args = Vec::with_capacity(elems.len());
+    let mut multidims = false;
     for e in elems {
-        let expr = match e {
+        let arg = match e {
             Expr::Array(inner) if !inner.named => {
                 let inner_pos = b.pos(e);
-                bind_array_as(b, &inner.elem, target, elem_type, inner_pos, ec)?
+                multidims = true;
+                BoundArg::new(bind_array_as(b, &inner.elem, target, elem_type, inner_pos, ec)?, inner_pos)
             }
             _ => {
                 let arg = bind_arg(b, e, ec)?;
-                let is_array = arg.ty().oid != elem_type.oid
-                    && registry::element_type_of(b.env as &dyn TypeEnv, arg.ty().oid).is_some();
-                let to = if is_array { target } else { elem_type };
-                match coerce::try_coerce(b, &arg, to, CastContext::Explicit, CoercionForm::Explicit)? {
-                    Some(expr) => expr,
-                    None => return Err(diag::cannot_cast(&b.type_name(arg.ty()), &b.type_name(to), arg.pos)),
-                }
+                multidims |= registry::element_type_of(b.env as &dyn TypeEnv, arg.ty().oid).is_some();
+                arg
             }
         };
-        exprs.push(expr);
+        args.push(arg);
     }
-    build_array(b, exprs, elem_type, pos)
+    let to = if multidims { target } else { elem_type };
+    let mut exprs = Vec::with_capacity(args.len());
+    for arg in args {
+        match coerce::try_coerce(b, &arg, to, CastContext::Explicit, CoercionForm::Explicit)? {
+            Some(expr) => exprs.push(expr),
+            None => return Err(diag::cannot_cast(&b.type_name(arg.ty()), &b.type_name(to), arg.pos)),
+        }
+    }
+    build_array(b, exprs, to, pos)
 }
 
 /// Elements of `ARRAY[..]`. A nested `[..]` element (`ARRAY[[1,2],[3,4]]`) is an array constructor without
@@ -426,10 +432,7 @@ pub fn select_field(b: &mut Binder, arg: BoundExpr, field: &Ident, pos: Option<u
             let ty = attrs[i].ty;
             let number = field_number(i)?;
             record_field_dependency(b, arg.ty.oid, number);
-            Ok(BoundExpr::new(
-                ExprKind::FieldSelect(Box::new(FieldSelect { arg, field: number, field_name: name })),
-                ty,
-            ))
+            Ok(field_of(arg, number, name, ty))
         }
         None => {
             let msg = if arg.ty.oid == oids::RECORD {
@@ -474,14 +477,7 @@ pub fn expand_composite(b: &mut Binder, arg: BoundExpr, pos: Option<u32>) -> Res
         }
         let number = field_number(i)?;
         record_field_dependency(b, arg.ty.oid, number);
-        let expr = BoundExpr::new(
-            ExprKind::FieldSelect(Box::new(FieldSelect {
-                arg: arg.clone(),
-                field: number,
-                field_name: attr.name.clone(),
-            })),
-            attr.ty,
-        );
+        let expr = field_of(arg.clone(), number, attr.name.clone(), attr.ty);
         out.push((attr.name.clone(), expr));
     }
     Ok(out)
@@ -562,7 +558,8 @@ pub fn bind_collation_for(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<Bound
     }
     let collation = match &arg.expr.kind {
         ExprKind::Collate(c) => c.collation,
-        _ if arg.expr.any(&mut |x| matches!(x.kind, ExprKind::Collate(_) | ExprKind::Column(_))) => {
+        // A subquery's output may have a collation of its own.
+        _ if arg.expr.any(&mut |x| matches!(x.kind, ExprKind::Collate(_) | ExprKind::Column(_) | ExprKind::SubLink(_))) => {
             // Known once the whole statement is bound (`collation.rs`).
             return Ok(BoundExpr::new(ExprKind::FuncCall(Box::new(collation_for_call(arg.expr))), TypeId::TEXT));
         }
@@ -608,7 +605,7 @@ pub fn bind_interval(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr>
 // Helpers
 // ---------------------------------------------------------------------------------------------
 
-fn bind_args(b: &mut Binder, args: &[Expr], ec: ExprCtx) -> Result<Vec<BoundArg>> {
+fn bind_args(b: &mut Binder, args: &[&Expr], ec: ExprCtx) -> Result<Vec<BoundArg>> {
     let mut out: Vec<BoundArg> = Vec::with_capacity(args.len());
     for a in args {
         out.push(bind_arg(b, a, ec)?);
@@ -622,6 +619,22 @@ fn empty_array_error(pos: Option<u32>) -> PgError {
         "Explicitly cast to the desired type, for example ARRAY[]::integer[].",
     );
     diag::with_position(e, pos)
+}
+
+/// Whether a parenthesis that follows `previous` only groups an expression, rather than belonging to a
+/// function call, `ANY`, `IN`, `ROW` or the like.
+fn groups(previous: Option<&Token>) -> bool {
+    const BEFORE_EXPRESSION: [&str; 17] = [
+        "select", "distinct", "where", "and", "or", "not", "when", "then", "else", "case", "having", "on", "by",
+        "returning", "between", "like", "from",
+    ];
+    match previous {
+        Some(Token::Word(w)) => {
+            w.quote_style.is_none() && BEFORE_EXPRESSION.iter().any(|k| w.value.eq_ignore_ascii_case(k))
+        }
+        Some(Token::RParen | Token::RBracket) => false,
+        _ => true,
+    }
 }
 
 /// Position of the first `ARRAY[]` of the statement that no cast names a type for, which is the one PG
@@ -638,17 +651,19 @@ fn uncast_empty_array_pos(src: &SourceMap) -> Option<u32> {
             if !is(k, "array") || !matches!(at(k + 1), Some(Token::LBracket)) || !matches!(at(k + 2), Some(Token::RBracket)) {
                 return false;
             }
-            // `ARRAY[]::t`, `(ARRAY[])::t` and `CAST(ARRAY[] AS t)` are typed.
-            let mut after = k + 3;
-            while matches!(at(after), Some(Token::RParen)) {
-                after += 1;
+            // `ARRAY[]::t`, `(ARRAY[])::t` and `CAST(ARRAY[] AS t)` are typed. Only parentheses that wrap
+            // the constructor alone are looked through: in `f(ARRAY[])::t` the cast types the call.
+            let (mut open, mut close) = (k, k + 3);
+            while open > 0
+                && matches!(at(open - 1), Some(Token::LParen))
+                && matches!(at(close), Some(Token::RParen))
+                && groups(at(open.wrapping_sub(2)))
+            {
+                open -= 1;
+                close += 1;
             }
-            let mut before = k;
-            while before > 0 && matches!(at(before - 1), Some(Token::LParen)) {
-                before -= 1;
-            }
-            let in_cast = before < k && before > 0 && is(before - 1, "cast") && is(k + 3, "as");
-            !matches!(at(after), Some(Token::DoubleColon)) && !in_cast
+            let in_cast = open > 1 && matches!(at(open - 1), Some(Token::LParen)) && is(open - 2, "cast") && is(close, "as");
+            !matches!(at(close), Some(Token::DoubleColon)) && !in_cast
         })
         .and_then(|k| src.char_pos(sig[k].span.start))
 }
@@ -806,6 +821,17 @@ fn composite_attrs(b: &Binder<'_>, arg: &BoundExpr, what: &str, pos: Option<u32>
         .iter()
         .map(|f| CompositeAttr { name: f.name.clone(), ty: f.type_id, dropped: f.dropped })
         .collect())
+}
+
+/// Field `field` of a composite value. A field of a whole-row reference is the column itself (PG
+/// `ParseComplexProjection`), so `(t.*).id` and `t.id` are one expression.
+fn field_of(arg: BoundExpr, field: i16, field_name: String, ty: TypeId) -> BoundExpr {
+    match arg.kind {
+        ExprKind::Column(row) if row.attnum == 0 => {
+            BoundExpr::new(ExprKind::Column(ColumnRef { attnum: field, ..row }), ty)
+        }
+        _ => BoundExpr::new(ExprKind::FieldSelect(Box::new(FieldSelect { arg, field, field_name })), ty),
+    }
 }
 
 /// 1-based attribute number of the `i`-th (0-based) attribute, as `FieldSelect::field` stores it.

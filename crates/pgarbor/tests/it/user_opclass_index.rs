@@ -241,3 +241,15 @@ fn a_method_of_the_wrong_kind_is_refused() {
     }
     run(&mut s, "SET default_table_access_method = heap2");
 }
+
+#[test]
+fn a_built_in_key_beside_a_user_class_keeps_its_collation() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db);
+    run(&mut s, ABS_CLASS);
+    run(&mut s, "CREATE TABLE u (v int4, s text); INSERT INTO u VALUES (1, 'b'), (1, 'A'), (1, 'a'), (1, 'B');
+        CREATE INDEX u_i ON u (v abs_ops, s COLLATE \"en-US-x-icu\"); SET enable_seqscan = off; SET enable_bitmapscan = off");
+    let plan = column(&mut s, "EXPLAIN (COSTS OFF) SELECT s FROM u WHERE v |=| 1");
+    assert!(plan.starts_with("Index Scan using u_i on u"), "{plan}");
+    assert_eq!(column(&mut s, "SELECT s FROM u WHERE v |=| 1"), "a A b B");
+}

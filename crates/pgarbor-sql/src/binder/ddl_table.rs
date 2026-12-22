@@ -63,7 +63,7 @@ use pgarbor_catalog::model::{GeneratedKind, IdentityKind, Persistence, RelKind};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::Volatility;
 use pgarbor_types::{oids, TypeEnv, TypeId};
-use sqlparser::ast::{Statement, 
+use sqlparser::ast::{Statement,
     ArrayElemTypeDef, ColumnDef, ColumnOption, ColumnOptionDef, CreateTable, CreateTableOptions, DataType, Expr,
     GeneratedAs, GeneratedExpressionMode, Ident, ObjectNamePart, Query, SelectInto, SetExpr,
     SequenceOptions as AstSequenceOption, SqlOption, TableConstraint, UnaryOperator,
@@ -317,7 +317,23 @@ fn bind_create_table_plain(b: &mut Binder, ct: &CreateTable) -> Result<BoundStat
     spec.columns = columns;
     spec.constraints = constraints;
     spec.inherits = hierarchy.parent_oids();
+    if let Some(schema) = qn.schema.as_deref() {
+        if likes.iter().any(|like| like.options.copied_later()) || has_follow_up(&spec) {
+            b.env.namespace_for_use(schema)?;
+        }
+    }
     Ok(BoundStatement::CreateTable(Box::new(spec)))
+}
+
+/// Does PG finish this table with further statements (keys, foreign keys, sequences, comments)? Those
+/// look the new table up by name, which takes USAGE on its schema where creating it takes only CREATE.
+fn has_follow_up(spec: &CreateTableSpec) -> bool {
+    let in_place = |c: &ConstraintSpec| {
+        matches!(c.kind, ConstraintSpecKind::Check { .. } | ConstraintSpecKind::NotNull { .. })
+    };
+    !spec.constraints.iter().all(in_place)
+        || spec.columns.iter().any(|c| c.serial.is_some() || c.identity.is_some())
+        || !spec.extra.comments.is_empty()
 }
 
 /// The local columns of the table being created.

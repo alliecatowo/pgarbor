@@ -111,6 +111,15 @@ fn keys_compare_the_partition_key_under_its_collation() {
         "unique constraint on partitioned table must include all partitioning columns",
     );
     execute(s, "CREATE UNIQUE INDEX ON u (t text_pattern_ops)");
+    // The key's own collation counts, not the column's.
+    execute(s, "CREATE TABLE k(t text) PARTITION BY RANGE (t COLLATE \"C\")");
+    fails(
+        s,
+        "CREATE UNIQUE INDEX ON k (t)",
+        "0A000",
+        "unique constraint on partitioned table must include all partitioning columns",
+    );
+    execute(s, "CREATE UNIQUE INDEX ON k (t COLLATE \"C\")");
     execute(s, "CREATE TABLE r(r int4range) PARTITION BY LIST (r)");
     fails(
         s,
@@ -263,4 +272,75 @@ fn routed_upsert_updates_columns_by_name_in_a_reordered_leaf() {
         row("A", "AB2")
     );
     assert_eq!(rows(&mut s, "SELECT id, a, b FROM l"), row("A", "AB2"));
+}
+
+#[test]
+fn a_nulls_not_distinct_index_backs_unique_but_not_a_primary_key() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TABLE a (i int NOT NULL)");
+    execute(s, "CREATE UNIQUE INDEX a_i ON a (i) NULLS NOT DISTINCT");
+    fails(s, "ALTER TABLE a ADD PRIMARY KEY USING INDEX a_i", "42P16", "primary keys cannot use NULLS NOT DISTINCT indexes");
+    execute(s, "ALTER TABLE a ADD UNIQUE USING INDEX a_i");
+}
+
+#[test]
+fn a_permanent_table_cannot_inherit_from_a_temporary_one() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TEMP TABLE tp (i int)");
+    execute(s, "CREATE TEMP TABLE tc (i int)");
+    execute(s, "CREATE TABLE permanent (i int)");
+    execute(s, "CREATE UNLOGGED TABLE unlogged (i int)");
+    for child in ["permanent", "unlogged"] {
+        let sql = format!("ALTER TABLE {child} INHERIT tp");
+        fails(s, &sql, "42809", "cannot inherit from temporary relation \"tp\"");
+    }
+    execute(s, "ALTER TABLE tc INHERIT tp");
+    execute(s, "ALTER TABLE tc NO INHERIT tp");
+    execute(s, "ALTER TABLE tc INHERIT permanent");
+}
+
+#[test]
+fn attach_partition_rejects_child_constraints_weaker_than_the_parents() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TABLE p (i int CHECK (i > 0)) PARTITION BY LIST (i)");
+    for (child, constraint, what) in [
+        ("c1", "", "NOT VALID"),
+        ("c2", "CHECK (i > 0) NO INHERIT", "non-inherited"),
+        ("c3", "CHECK (i > 0) NOT ENFORCED", "NOT ENFORCED"),
+    ] {
+        execute(s, &format!("CREATE TABLE {child} (i int)"));
+        execute(s, &format!("INSERT INTO {child} VALUES (-1)"));
+        let constraint = if constraint.is_empty() { "CHECK (i > 0) NOT VALID" } else { constraint };
+        if what == "non-inherited" {
+            execute(s, &format!("DELETE FROM {child}"));
+        }
+        execute(s, &format!("ALTER TABLE {child} ADD CONSTRAINT p_i_check {constraint}"));
+        let message = format!("constraint \"p_i_check\" conflicts with {what} constraint on child table \"{child}\"");
+        fails(s, &format!("ALTER TABLE p ATTACH PARTITION {child} FOR VALUES IN (-1)"), "42P17", &message);
+    }
+    assert!(rows(s, "SELECT i FROM p").is_empty());
+    execute(s, "CREATE TABLE c4 (i int CONSTRAINT p_i_check CHECK (i > 0))");
+    execute(s, "ALTER TABLE p ATTACH PARTITION c4 FOR VALUES IN (1)");
+    let inherited = "SELECT conislocal::text || ' ' || coninhcount::text FROM pg_constraint WHERE conrelid = 'c4'::regclass";
+    assert_eq!(texts(s, inherited), [["false 1"]]);
+}
+
+#[test]
+fn detach_partition_unlinks_constraints_from_the_parents() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TABLE p (i int PRIMARY KEY) PARTITION BY LIST (i)");
+    execute(s, "CREATE TABLE c PARTITION OF p FOR VALUES IN (1)");
+    let links = "SELECT conname::text, (conparentid <> 0)::text, conislocal::text, coninhcount::text \
+                 FROM pg_constraint WHERE conrelid = 'c'::regclass AND contype = 'p'";
+    assert_eq!(texts(s, links), [["c_pkey", "true", "false", "1"]]);
+    execute(s, "ALTER TABLE p DETACH PARTITION c");
+    assert_eq!(texts(s, links), [["c_pkey", "false", "true", "0"]]);
 }

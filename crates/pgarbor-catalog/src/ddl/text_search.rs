@@ -207,8 +207,7 @@ impl CatalogEnv {
     /// Qualified name or first match on the non-relation search path.
     pub fn lookup_ts_config(&self, name: &QName) -> Result<Option<TsConfig>> {
         if let Some(schema) = &name.schema {
-            let ns = self.explicit_namespace_oid(schema)?;
-            self.check_ts_schema_usage(ns)?;
+            let ns = self.namespace_for_use(schema)?;
             return Ok(self.ts_config_in_namespace(ns, &name.name));
         }
         let recorded = self.stored_ts_object(ObjClass::TsConfig, &name.name, NameUse::TsConfig, |oid| {
@@ -218,10 +217,8 @@ impl CatalogEnv {
             return Ok(self.ts_config_by_oid(oid));
         }
         for ns in self.ts_search_path() {
-            if self.has_ts_schema_usage(*ns)? {
-                if let Some(config) = self.ts_config_in_namespace(*ns, &name.name) {
-                    return Ok(Some(config));
-                }
+            if let Some(config) = self.ts_config_in_namespace(*ns, &name.name) {
+                return Ok(Some(config));
             }
         }
         Ok(None)
@@ -252,8 +249,7 @@ impl CatalogEnv {
     /// Qualified name or first match on the non-relation search path.
     pub fn lookup_ts_dict(&self, name: &QName) -> Result<Option<TsDict>> {
         if let Some(schema) = &name.schema {
-            let ns = self.explicit_namespace_oid(schema)?;
-            self.check_ts_schema_usage(ns)?;
+            let ns = self.namespace_for_use(schema)?;
             return Ok(self.ts_dict_in_namespace(ns, &name.name));
         }
         let recorded = self.stored_ts_object(ObjClass::TsDictionary, &name.name, NameUse::TsDict, |oid| {
@@ -263,10 +259,8 @@ impl CatalogEnv {
             return Ok(self.ts_dict_by_oid(oid));
         }
         for ns in self.ts_search_path() {
-            if self.has_ts_schema_usage(*ns)? {
-                if let Some(dict) = self.ts_dict_in_namespace(*ns, &name.name) {
-                    return Ok(Some(dict));
-                }
+            if let Some(dict) = self.ts_dict_in_namespace(*ns, &name.name) {
+                return Ok(Some(dict));
             }
         }
         Ok(None)
@@ -371,39 +365,11 @@ impl CatalogEnv {
         Ok(analyzer)
     }
 
-    fn check_ts_schema_usage(&self, ns: Oid) -> Result<()> {
-        if self.has_ts_schema_usage(ns)? {
-            return Ok(());
-        }
-        let schema = self
-            .snapshot()
-            .namespace(ns)
-            .ok_or_else(|| crate::errors::cache_lookup_failed("schema", ns))?;
-        Err(crate::errors::permission_denied_for("schema", &schema.name))
-    }
-
-    fn has_ts_schema_usage(&self, ns: Oid) -> Result<bool> {
-        let Some(schema) = self.snapshot().namespace(ns) else {
-            return Ok(false);
-        };
-        let graph = crate::acl::RoleGraph::build(self.snapshot(), self.database())?;
-        let acl = crate::acl::effective_acl(crate::acl::AclObject::Schema, schema.owner, schema.acl.as_ref())?;
-        crate::acl::has_privilege(
-            &graph,
-            self.current_user(),
-            schema.owner,
-            &acl,
-            crate::model::acl_mode::USAGE,
-        )
-    }
-
     fn ts_builtin_namespace(&self, name: &QName) -> Result<bool> {
-        if let Some(schema) = &name.schema {
-            let ns = self.explicit_namespace_oid(schema)?;
-            self.check_ts_schema_usage(ns)?;
-            return Ok(ns == PG_CATALOG_NAMESPACE);
+        match &name.schema {
+            Some(schema) => Ok(self.namespace_for_use(schema)? == PG_CATALOG_NAMESPACE),
+            None => Ok(true),
         }
-        self.has_ts_schema_usage(PG_CATALOG_NAMESPACE)
     }
 
     fn resolve_ts_parser(&self, name: &QName) -> Result<Oid> {

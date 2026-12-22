@@ -84,6 +84,7 @@ fn internal(message: impl Into<String>) -> PgError {
 
 /// Build the logical plan of a complete query (module docs).
 pub fn build_query(st: &mut PlannerState, q: &BoundQuery) -> Result<LogicalPlan> {
+    pgarbor_common::stack::check()?;
     // The binder opens a CTE frame only for query levels that have a WITH clause, so
     // `levels_up` of a CTE reference counts WITH levels only: mirror that here.
     let has_with = !q.ctes.is_empty();
@@ -108,6 +109,7 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
     // whatever the input holds, so FROM and WHERE are never evaluated.
     let one_group;
     let sel = if sel.having.is_some() && !sel.has_aggs && sel.group_by.exprs.is_empty() && sel.group_by.sets.is_none() {
+        crate::unscanned::require_from_and_where(st, sel)?;
         one_group = BoundSelect { from: Vec::new(), where_: None, ..sel.clone() };
         &one_group
     } else {

@@ -790,25 +790,61 @@ impl<'a> CatalogTxn<'a> {
             )
             .with_detail(format!("This operation is not supported for {}.", super::alter_table::kind_plural(rel.kind))));
         };
-        for (column, changes) in changes {
-            match column {
-                None => row.options = apply_option_changes(&row.options, changes)?,
-                Some(name) => {
-                    let attnum = foreign_column(&snap, oid, name)?;
-                    let old = row.columns.remove(&attnum).unwrap_or_default();
-                    let new = apply_option_changes(&old, changes)?;
-                    if !new.is_empty() {
-                        row.columns.insert(attnum, new);
-                    }
-                }
-            }
-        }
+        change_table_options(&env, &snap, oid, &mut row, changes)?;
         self.update_relation(oid, |r| {
             r.foreign = Some(row);
             Ok(())
-        })?;
-        foreign_table_checks(&self.env()?, oid).map(|_| ())
+        })
     }
+}
+
+/// The `OPTIONS` actions of one ALTER TABLE, applied to `row` in order. As PG `ATExecGenericOptions` and
+/// `ATExecAlterColumnGenericOptions`, each action validates the one list it produces, even an empty one, and no
+/// other. Returns the calls of a user-defined validator.
+fn change_table_options(
+    env: &CatalogEnv,
+    snap: &CatalogSnapshot,
+    table: Oid,
+    row: &mut ForeignTable,
+    changes: &[(Option<String>, Vec<OptionChange>)],
+) -> Result<Vec<OptionCheck>> {
+    let validator = snap.foreign_server(row.server).and_then(|s| snap.foreign_wrapper(s.wrapper)).map_or(0, |w| w.validator);
+    let mut checks = Vec::new();
+    for (column, changes) in changes {
+        let check = match column {
+            None => {
+                row.options = apply_option_changes(&row.options, changes)?;
+                check_options(env, validator, &row.options, class_oid::PG_FOREIGN_TABLE)?
+            }
+            Some(name) => {
+                let attnum = foreign_column(snap, table, name)?;
+                let old = row.columns.remove(&attnum).unwrap_or_default();
+                let new = apply_option_changes(&old, changes)?;
+                let check = check_options(env, validator, &new, class_oid::PG_ATTRIBUTE)?;
+                if !new.is_empty() {
+                    row.columns.insert(attnum, new);
+                }
+                check
+            }
+        };
+        checks.extend(check);
+    }
+    Ok(checks)
+}
+
+/// The calls of a user-defined validator that altering the options of `table` makes. `env` is the catalog as it
+/// was before the statement.
+pub fn altered_option_checks(
+    env: &CatalogEnv,
+    table: &QName,
+    changes: &[(Option<String>, Vec<OptionChange>)],
+) -> Result<Vec<OptionCheck>> {
+    let Some(ClassRef::Relation(oid)) = env.lookup_class(table.schema.as_deref(), &table.name)? else {
+        return Ok(Vec::new());
+    };
+    let snap = env.snapshot();
+    let Some(mut row) = snap.relation(oid).and_then(|r| r.foreign.clone()) else { return Ok(Vec::new()) };
+    change_table_options(env, &snap, oid, &mut row, changes)
 }
 
 fn foreign_column(snap: &CatalogSnapshot, table: Oid, name: &str) -> Result<i16> {

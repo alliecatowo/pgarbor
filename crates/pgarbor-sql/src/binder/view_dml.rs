@@ -483,6 +483,7 @@ pub fn open_view_target(
         lateral_only: false,
         lateral_ok: false,
         view: Some(ViewRow { oid: rel.oid, rowtype: rel.rowtype }),
+        using_alias: false,
     });
     let target = build_target_table(b, rel, bind_defaults)?;
     Ok((target, rt))

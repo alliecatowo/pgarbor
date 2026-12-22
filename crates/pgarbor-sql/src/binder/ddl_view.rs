@@ -47,6 +47,8 @@ use crate::deparse::DeparseOptions;
 use crate::diag;
 use crate::ir::{BoundCreateView, BoundQuery, BoundStatement, DistinctSpec, ExprKind, FromItem, QueryBody, RangeKind};
 use crate::names::{fold_ident, QualName};
+use crate::nesting;
+use crate::parser::parse;
 
 /// Reloption names PostgreSQL accepts for views (`view_reloptions` in `access/common/reloptions.c`).
 const VIEW_OPTIONS: [&str; 3] = ["security_barrier", "security_invoker", "check_option"];
@@ -191,7 +193,7 @@ pub fn bind_create_view(b: &mut Binder, stmt: &Statement) -> Result<BoundStateme
     }
 
     let names: Vec<String> = bq.output.iter().map(|c| c.name.clone()).collect();
-    let sql = deparse_viewdef(b.env, &bq, &names, DeparseOptions::default())?;
+    let sql = nesting::readable(deparse_viewdef(b.env, &bq, &names, DeparseOptions::default())?, parse)?;
 
     let mut deps = view_dependencies(b.env, &bq, &b.views)?;
     for dep in b.deps.split_off(dep_mark) {

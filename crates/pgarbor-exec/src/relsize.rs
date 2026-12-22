@@ -78,7 +78,11 @@ pub(crate) fn call(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datu
         RelKind::Index if name != "pg_indexes_size" => index_pages(ex, oid)?,
         RelKind::Sequence if name != "pg_indexes_size" => 1,
         RelKind::Table | RelKind::MatView => {
-            let t = table_pages(ex, oid)?;
+            let indexes = match name {
+                "pg_relation_size" | "pg_table_size" => Indexes::None,
+                _ => Indexes::All,
+            };
+            let t = table_pages(ex, oid, indexes)?;
             match name {
                 "pg_relation_size" => t.heap,
                 "pg_table_size" => t.heap.saturating_add(t.toast_total()),
@@ -114,7 +118,7 @@ fn index_pages(ex: &mut Executor, oid: Oid) -> Result<u32> {
     if ex.cx.se.env.snapshot().relation(table).is_some_and(|r| r.kind == RelKind::Toast) {
         return Ok(toast_owner_pages(ex, table)?.1);
     }
-    let pages = table_pages(ex, table)?;
+    let pages = table_pages(ex, table, Indexes::One(oid))?;
     pages
         .indexes
         .iter()
@@ -126,7 +130,7 @@ fn index_pages(ex: &mut Executor, oid: Oid) -> Result<u32> {
 fn toast_owner_pages(ex: &mut Executor, toast: Oid) -> Result<(u32, u32)> {
     let owner = ex.cx.se.env.snapshot().toast_owner(toast).map(|r| r.oid);
     let owner = owner.ok_or_else(|| PgError::internal(format!("TOAST table {toast} has no owner")))?;
-    Ok(table_pages(ex, owner)?.toast)
+    Ok(table_pages(ex, owner, Indexes::None)?.toast)
 }
 
 /// Whether the table has a TOAST table. One made before those were recorded, or a temporary one, still
@@ -139,7 +143,15 @@ pub(crate) fn has_toast_table(se: &SessionEnv, td: &TableDesc) -> Result<bool> {
     needs_toast_table(&se.env, &live.map(StoredColumn::from).collect::<Vec<_>>())
 }
 
-fn table_pages(ex: &mut Executor, oid: Oid) -> Result<Pages> {
+/// The indexes a size includes. Only those are measured: that evaluates their expressions and predicates.
+#[derive(Clone, Copy)]
+enum Indexes {
+    None,
+    One(Oid),
+    All,
+}
+
+fn table_pages(ex: &mut Executor, oid: Oid, indexes: Indexes) -> Result<Pages> {
     if builtin::system_rel(oid).is_some() {
         return catalog_pages(ex, oid);
     }
@@ -147,8 +159,15 @@ fn table_pages(ex: &mut Executor, oid: Oid) -> Result<Pages> {
     let columns = stored_columns(&td);
     let has_toast = has_toast_table(ex.se(), &td)?;
     let mut survey = Survey::open(ex.cx, &td)?;
-    // Entries and total key bytes of each index.
-    let mut keys = vec![(0u64, 0u64); td.indexes.len()];
+    let measured: Vec<usize> = (0..td.indexes.len())
+        .filter(|&i| match indexes {
+            Indexes::None => false,
+            Indexes::One(index) => td.indexes[i].oid == index,
+            Indexes::All => true,
+        })
+        .collect();
+    // Entries and total key bytes of each measured index.
+    let mut keys = vec![(0u64, 0u64); measured.len()];
     let mut cursor = HeapCursor::by_rowid(oid);
     let mut ticks = 0u32;
     while let Some((rowid, row)) = cursor.next(ex, &td, None)? {
@@ -156,14 +175,15 @@ fn table_pages(ex: &mut Executor, oid: Oid) -> Result<Pages> {
         let written = crate::toast::columns_as_written(&columns, &cursor.long_values);
         let (size, external) = stored_row(&ex.se().env, &written, &row)?;
         survey.row(ex.cx, rowid, size, &external)?;
-        for (i, total) in keys.iter_mut().enumerate() {
+        for (&i, total) in measured.iter().zip(&mut keys) {
             if let Some(size) = entry_size(ex, &td, i, &row)? {
                 *total = (total.0 + 1, total.1 + size);
             }
         }
     }
     let space = survey.finish(ex.cx)?;
-    let indexes = td.indexes.iter().zip(&keys).map(|(idx, (entries, size))| {
+    let indexes = measured.iter().zip(&keys).map(|(&i, (entries, size))| {
+        let idx = &td.indexes[i];
         let average = usize::try_from(size / (*entries).max(1)).unwrap_or(usize::MAX);
         Ok((idx.oid, space.index_pages(ex.cx, idx, *entries, average)?))
     });
@@ -245,7 +265,7 @@ fn tablespace_size(ex: &mut Executor, args: &[Datum]) -> Result<Datum> {
             // The cluster-wide catalogs live there.
             let mut total = 0u64;
             for &oid in vrel::pg_class::SHARED_CATALOGS {
-                let t = table_pages(ex, oid)?;
+                let t = table_pages(ex, oid, Indexes::All)?;
                 total += u64::from(t.heap) + u64::from(t.toast_total()) + u64::from(t.index_total());
             }
             Ok(bytes(total))
@@ -293,7 +313,7 @@ fn database_size(ex: &mut Executor, args: &[Datum]) -> Result<Datum> {
         .filter(|r| r.kind == b'r' && vrel::unsupported::UNSUPPORTED_RELATIONS.iter().all(|u| u.0 != r.oid))
         .map(|r| r.oid);
     for oid in tables.chain(catalogs) {
-        let t = table_pages(ex, oid)?;
+        let t = table_pages(ex, oid, Indexes::All)?;
         total += u64::from(t.heap) + u64::from(t.toast_total()) + u64::from(t.index_total());
     }
     Ok(bytes(total))

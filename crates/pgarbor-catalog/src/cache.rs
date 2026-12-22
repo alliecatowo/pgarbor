@@ -26,11 +26,16 @@ use std::sync::Mutex;
 /// Default number of cached snapshots (committed heads of live branches + a few in-flight txns).
 pub const DEFAULT_CAPACITY: usize = 16;
 
+/// Brings a snapshot read from storage up to date with how definitions are stored now. The second argument
+/// is the most recently used cached snapshot, which went through the same function.
+pub type Upgrade = fn(CatalogSnapshot, Option<&CatalogSnapshot>) -> Result<CatalogSnapshot>;
+
 /// Thread-safe LRU of snapshots by version. Cheap to share behind an `Arc`.
 // CONTRACT
 #[derive(Debug)]
 pub struct CatalogCache {
     capacity: usize,
+    upgrade: Option<Upgrade>,
     /// Most recently used LAST.
     entries: Mutex<Vec<(CatalogVersion, CatalogSnapshot)>>,
 }
@@ -43,7 +48,12 @@ impl Default for CatalogCache {
 
 impl CatalogCache {
     pub fn with_capacity(capacity: usize) -> CatalogCache {
-        CatalogCache { capacity: capacity.max(1), entries: Mutex::new(Vec::new()) }
+        CatalogCache { capacity: capacity.max(1), upgrade: None, entries: Mutex::new(Vec::new()) }
+    }
+
+    /// Pass every snapshot read from storage through `upgrade`.
+    pub fn with_upgrade(self, upgrade: Upgrade) -> CatalogCache {
+        CatalogCache { upgrade: Some(upgrade), ..self }
     }
 
     /// Snapshot of the catalog visible through `kv` (module docs, step 1).
@@ -54,7 +64,11 @@ impl CatalogCache {
                 return Ok(s);
             }
         }
-        let snap = CatalogSnapshot::load(kv)?;
+        let mut snap = CatalogSnapshot::load(kv)?;
+        if let Some(upgrade) = self.upgrade {
+            let latest = self.entries.lock().unwrap_or_else(|p| p.into_inner()).last().map(|(_, s)| s.clone());
+            snap = upgrade(snap, latest.as_ref())?;
+        }
         if snap.version() != CatalogVersion::ZERO {
             self.insert(snap.clone());
         }

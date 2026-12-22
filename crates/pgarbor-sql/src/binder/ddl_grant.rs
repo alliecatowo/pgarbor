@@ -1040,10 +1040,10 @@ fn all_routines_in_schema(b: &mut Binder, env: &CatalogEnv, schema: &ObjectName,
     Ok(())
 }
 
-/// Schema for an `ALL ... IN SCHEMA` target: (name, OID), 3F000 when missing.
+/// Schema for an `ALL ... IN SCHEMA` target: (name, OID), 3F000 when missing, 42501 without USAGE.
 fn schema_target(b: &mut Binder, env: &CatalogEnv, name: &ObjectName) -> Result<(String, Oid)> {
     let schema = single_name(b, name)?;
-    let oid = env.explicit_namespace_oid(&schema)?;
+    let oid = env.namespace_for_use(&schema)?;
     Ok((schema, oid))
 }
 

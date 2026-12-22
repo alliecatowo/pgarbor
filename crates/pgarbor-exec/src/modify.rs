@@ -369,7 +369,7 @@ impl ModifyTableOp {
                         dml_update::update_one(ex, &p.td, &self.target, spec, &self.policy, input_row, rowid)?
                             .map(|(old, new)| (oid, old, oid, new))
                     } else {
-                        crate::dml_inherit::update_member(ex, &p.td, &self.target, spec, input_row, member, rowid)?
+                        crate::dml_inherit::update_member(ex, &p.td, &self.target, spec, input_row, member, rowid, None)?
                     };
                     if let Some((was_in, old_row, stored_in, new_row)) = updated
                     {
@@ -397,7 +397,7 @@ impl ModifyTableOp {
                     let deleted = if member == oid {
                         dml_delete::delete_one(ex, &p.td, &self.policy, input_row, rowid)?.map(|r| (oid, r))
                     } else {
-                        crate::dml_inherit::delete_member(ex, &p.td, member, rowid)?
+                        crate::dml_inherit::delete_member(ex, &p.td, member, rowid, None)?
                     };
                     if let Some((stored_in, deleted)) = deleted {
                         p.count += 1;
@@ -597,8 +597,11 @@ fn run_merge(
         ex.rt.versions.next_change();
         // Set when EvalPlanQual restarts this input row with the latest target image.
         let mut restarted: Option<Row> = None;
-        // The latest target image once this input row's target row has been locked by a restart path.
-        let mut pinned: Option<Vec<Datum>> = None;
+        // The latest target image once this input row's target row has been locked by a restart path,
+        // with the strongest mode it was locked in.
+        let mut pinned: Option<(LockMode, Vec<Datum>)> = None;
+        // Set once a concurrent update made the target row stop joining this source row.
+        let mut unjoined = false;
         'row: loop {
             let input_row: &[Datum] = restarted.as_deref().unwrap_or(source_row);
             // A row of an inheritance child is identified by its relation as well as its rowid.
@@ -611,7 +614,8 @@ fn run_merge(
             let member = identity.map_or(td.oid, |(member, _)| member);
             let has_source = input_row.get(marker).is_some_and(|d| !d.is_null());
             let kind = match (rowid.is_some(), has_source) {
-                (true, true) => MergeMatchKind::Matched,
+                (true, true) if !unjoined => MergeMatchKind::Matched,
+                (true, true) => MergeMatchKind::NotMatchedBySource,
                 (true, false) => MergeMatchKind::NotMatchedBySource,
                 (false, true) => MergeMatchKind::NotMatchedByTarget,
                 (false, false) => break 'row,
@@ -654,8 +658,7 @@ fn run_merge(
                         }
                         if member != td.oid {
                             touched.insert((member, rowid));
-                            if let Some((_, old, stored_in, new_row)) = crate::dml_inherit::update_member(ex, td, target, u, input_row, member, rowid)? {
-                                crate::constraints::check_rls_wco(ex, td, &old, pgarbor_sql::ir::WcoKind::RlsMergeUpdate)?;
+                            if let Some((_, old, stored_in, new_row)) = crate::dml_inherit::update_member(ex, td, target, u, input_row, member, rowid, Some(pgarbor_sql::ir::WcoKind::RlsMergeUpdate))? {
                                 count += 1;
                                 crate::triggers::record_change(ex.cx, td, TriggerEvent::Update, Some(&old), Some(&new_row));
                                 ex.rt.modified_rows.insert((member, rowid));
@@ -675,7 +678,11 @@ fn run_merge(
                                 restarted = Some(next);
                                 continue 'row;
                             }
-                            TargetLock::Skip => break 'row,
+                            TargetLock::Unjoined(latest) => {
+                                restarted = Some(latest);
+                                unjoined = true;
+                                continue 'row;
+                            }
                         };
                         touched.insert((member, rowid));
                         crate::constraints::check_rls_wco(ex, td, &old, pgarbor_sql::ir::WcoKind::RlsMergeUpdate)?;
@@ -695,8 +702,7 @@ fn run_merge(
                         }
                         if member != td.oid {
                             touched.insert((member, rowid));
-                            if let Some((_, old)) = crate::dml_inherit::delete_member(ex, td, member, rowid)? {
-                                crate::constraints::check_rls_wco(ex, td, &old, pgarbor_sql::ir::WcoKind::RlsMergeDelete)?;
+                            if let Some((_, old)) = crate::dml_inherit::delete_member(ex, td, member, rowid, Some(pgarbor_sql::ir::WcoKind::RlsMergeDelete))? {
                                 count += 1;
                                 crate::triggers::record_change(ex.cx, td, TriggerEvent::Delete, Some(&old), None);
                                 ex.rt.modified_rows.insert((member, rowid));
@@ -713,7 +719,11 @@ fn run_merge(
                                 restarted = Some(next);
                                 continue 'row;
                             }
-                            TargetLock::Skip => break 'row,
+                            TargetLock::Unjoined(latest) => {
+                                restarted = Some(latest);
+                                unjoined = true;
+                                continue 'row;
+                            }
                         };
                         touched.insert((member, rowid));
                         crate::constraints::check_rls_wco(ex, td, &existing, pgarbor_sql::ir::WcoKind::RlsMergeDelete)?;
@@ -741,6 +751,28 @@ fn run_merge(
             }
             break 'row;
         }
+        // PG `ExecMerge`: after the target row's NOT MATCHED BY SOURCE action, the source row is
+        // NOT MATCHED BY TARGET.
+        if unjoined {
+            let input_row = null_target(spec, rowid_slot, target_system, restarted.as_deref().unwrap_or(source_row))?;
+            for a in spec.actions.iter().filter(|a| a.match_kind == MergeMatchKind::NotMatchedByTarget) {
+                if let Some(c) = &a.condition {
+                    if !eval::eval_qual(ex, c, &input_row)? {
+                        continue;
+                    }
+                }
+                if let MergePlanActionKind::Insert { values, spec: ins } = &a.kind {
+                    let vals = eval::eval_exprs(ex, values, &input_row)?;
+                    if let Some(inserted) = dml_insert::insert_input_row(ex, td, ins, &vals, &mut conflict)? {
+                        count += 1;
+                        if want_returning {
+                            kept.push(ret_row(&inserted.row, &nulls, &inserted.row, &input_row, "INSERT", td.oid));
+                        }
+                    }
+                }
+                break;
+            }
+        }
     }
     Ok(count)
 }
@@ -751,12 +783,13 @@ enum TargetLock {
     Current(Vec<Datum>),
     /// Run this input row again from the start (the target changed or vanished).
     Restart(Row),
-    /// The join no longer holds for the latest target version: the source row takes no action.
-    Skip,
+    /// Locked, but the latest target version (in this input row) no longer joins the source row.
+    Unjoined(Row),
 }
 
 /// Lock the target row `rowid` for a WHEN action and classify the outcome under READ COMMITTED.
-/// `pinned` holds the latest image once a restart has locked the row, so the lock is not taken again.
+/// `pinned` holds the latest image once a restart has locked the row, so that lock is not taken again;
+/// an action that needs a stronger one (a DELETE after a non-key UPDATE) still upgrades it.
 /// REPEATABLE READ / SERIALIZABLE raise the 40001 error inside `lock_row`.
 #[allow(clippy::too_many_arguments)]
 fn lock_merge_target(
@@ -769,9 +802,9 @@ fn lock_merge_target(
     rowid: u64,
     has_source: bool,
     mode: LockMode,
-    pinned: &mut Option<Vec<Datum>>,
+    pinned: &mut Option<(LockMode, Vec<Datum>)>,
 ) -> Result<TargetLock> {
-    if let Some(img) = pinned {
+    if let Some((_, img)) = pinned.as_ref().filter(|(held, _)| *held >= mode) {
         return Ok(TargetLock::Current(img.clone()));
     }
     match rowstore::lock_row(ex, td, rowid, mode, WaitPolicy::Block)? {
@@ -779,14 +812,7 @@ fn lock_merge_target(
         RowLock::NotAvailable => Err(error::row_lock_not_available(&td.name)),
         // Deleted concurrently: the source row is NOT MATCHED BY TARGET (PG `TM_Deleted`).
         RowLock::Gone => {
-            let mut row = input_row.to_vec();
-            if let Some(slot) = rowid_slot {
-                *input_slot_mut(&mut row, slot)? = Datum::Null;
-            }
-            for slot in spec.target_slots.iter().flatten().chain(target_system.iter().map(|(slot, _)| slot)) {
-                *input_slot_mut(&mut row, *slot)? = Datum::Null;
-            }
-            Ok(TargetLock::Restart(row))
+            Ok(TargetLock::Restart(null_target(spec, rowid_slot, target_system, input_row)?))
         }
         RowLock::Changed(latest) => {
             if latest.len() != td.ncols() {
@@ -809,14 +835,25 @@ fn lock_merge_target(
             if has_source {
                 if let Some(on) = &spec.on_condition {
                     if !eval::eval_qual(ex, on, &row)? {
-                        return Ok(TargetLock::Skip);
+                        *pinned = Some((mode, latest));
+                        return Ok(TargetLock::Unjoined(row));
                     }
                 }
             }
-            *pinned = Some(latest);
+            *pinned = Some((mode, latest));
             Ok(TargetLock::Restart(row))
         }
     }
+}
+
+/// `input_row` without its target row: what a source row NOT MATCHED BY TARGET looks like.
+fn null_target(spec: &MergeSpec, rowid_slot: Option<u32>, target_system: &[(u32, i16)], input_row: &[Datum]) -> Result<Row> {
+    let mut row = input_row.to_vec();
+    let system = target_system.iter().map(|(slot, _)| slot);
+    for slot in rowid_slot.iter().chain(spec.target_slots.iter().flatten()).chain(system) {
+        *input_slot_mut(&mut row, *slot)? = Datum::Null;
+    }
+    Ok(row)
 }
 
 /// Mutable input slot `slot`, or an internal error when the planner's slot is out of range.

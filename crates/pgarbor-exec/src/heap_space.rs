@@ -132,6 +132,10 @@ struct DeadRow {
     /// TOAST chunks of dead versions, and the bytes they and their line pointers take.
     chunks: u64,
     chunk_bytes: u64,
+    /// Index entries of versions that VACUUM left behind on a page the row has since moved off, and
+    /// that page. Their line pointers are all that is left there.
+    left: u64,
+    left_page: u64,
 }
 
 /// Bytes a row of a TOAST table takes on its page.
@@ -141,7 +145,8 @@ const fn chunk_space(tuple: usize) -> u64 {
 
 impl DeadRow {
     fn encode(&self) -> Vec<u8> {
-        encode([self.xid, self.versions, self.bytes, self.hole, self.stubs, self.entries, self.chunks, self.chunk_bytes])
+        let Self { xid, versions, bytes, hole, stubs, entries, chunks, chunk_bytes, left, left_page } = *self;
+        encode([xid, versions, bytes, hole, stubs, entries, chunks, left, left_page, chunk_bytes])
     }
 
     fn decode(value: &[u8]) -> Result<DeadRow> {
@@ -155,11 +160,23 @@ impl DeadRow {
             entries: n.next()?,
             chunks: n.next()?,
             chunk_bytes: 0,
+            left: 0,
+            left_page: 0,
         };
-        // Records of older files end here; their chunks count as full ones.
+        // Records of older files end here or after one of the two later additions.
+        let rest = n.0.iter().filter(|&&byte| byte & 0x80 == 0).count();
+        if rest >= 2 {
+            row.left = n.next()?;
+            row.left_page = n.next()?;
+        }
         row.chunk_bytes = if n.0.is_empty() { row.chunks.saturating_mul(chunk_space(FULL_CHUNK_TUPLE)) } else { n.next()? };
         n.end()?;
         Ok(row)
+    }
+
+    /// Only what stays on the page the row moved off.
+    fn left_behind(&self) -> DeadRow {
+        DeadRow { left: self.left, left_page: self.left_page, ..DeadRow::default() }
     }
 
     fn is_empty(&self) -> bool {
@@ -174,6 +191,8 @@ struct ToastSpace {
     /// Pages up to the last one with a live chunk.
     used: u32,
     index: u32,
+    /// Pages up to the last one with a dead line pointer that VACUUM left for the TOAST index.
+    dead: u32,
 }
 
 /// Where VACUUM left the rows of a table.
@@ -190,7 +209,7 @@ struct SpaceMap {
 impl SpaceMap {
     fn encode(&self) -> Vec<u8> {
         let t = &self.toast;
-        let head = [u64::from(self.pages), self.horizon, t.heap.into(), t.used.into(), t.index.into(), self.runs.len() as u64];
+        let head = [u64::from(self.pages), self.horizon, t.heap.into(), t.used.into(), t.index.into(), t.dead.into(), self.runs.len() as u64];
         let mut before = 0;
         let runs = self.runs.iter().flat_map(|&(rowid, page)| {
             let step = rowid.wrapping_sub(before);
@@ -203,7 +222,7 @@ impl SpaceMap {
     fn decode(value: &[u8]) -> Result<SpaceMap> {
         let mut n = Numbers(value);
         let (pages, horizon) = (n.next_u32()?, n.next()?);
-        let toast = ToastSpace { heap: n.next_u32()?, used: n.next_u32()?, index: n.next_u32()? };
+        let toast = ToastSpace { heap: n.next_u32()?, used: n.next_u32()?, index: n.next_u32()?, dead: n.next_u32()? };
         let count = n.next()?;
         let mut runs = Vec::new();
         let mut rowid = 0u64;
@@ -455,6 +474,9 @@ pub(crate) struct Survey {
     /// (`RelationStats::visible_below`), and the pages that changed since.
     visible_below: u64,
     changed: Vec<bool>,
+    /// Rows whose dead version needs an index entry only because the row moved off its page, and
+    /// that page, in row id order.
+    moved: Vec<(u64, u32)>,
     /// Pages of the live rows ([`SpaceMap::runs`]). A run also starts after each row in `later`.
     runs: Vec<(u64, u32)>,
     after_gap: bool,
@@ -479,6 +501,8 @@ struct Found {
     dead_entries: u64,
     live_chunks: u64,
     chunks: u64,
+    /// Pages of the TOAST table up to the last dead chunk.
+    dead_toast_end: u32,
 }
 
 impl Survey {
@@ -505,6 +529,7 @@ impl Survey {
             referenced: Vec::new(),
             visible_below,
             changed: Vec::new(),
+            moved: Vec::new(),
             runs: Vec::new(),
             after_gap: false,
             last_live: None,
@@ -593,7 +618,21 @@ impl Survey {
             bytes = bytes.saturating_sub(space);
             self.toast.place((space as usize).saturating_sub(LINE_POINTER));
         }
+        if dead.chunks > 0 {
+            self.found.dead_toast_end = self.toast.pages();
+        }
         self.last_rowid = self.last_rowid.max(rowid);
+        if dead.left > 0 {
+            let page = u32::try_from(dead.left_page).unwrap_or(u32::MAX);
+            let pointers = usize::try_from(dead.left).unwrap_or(CAPACITY).saturating_mul(LINE_POINTER);
+            // A page that VACUUM has since truncated holds nothing.
+            if self.pages.try_on(page, pointers.min(CAPACITY)) {
+                self.found.dead_rows += dead.left;
+                self.found.dead_entries += dead.left;
+                flag(&mut self.referenced, page);
+                flag(&mut self.changed, page);
+            }
+        }
         if dead.versions + dead.stubs + dead.hole == 0 {
             return None;
         }
@@ -628,6 +667,7 @@ impl Survey {
                     // On another page the version needs index entries of its own.
                     self.found.dead_entries += 1;
                     flag(&mut self.referenced, l.home);
+                    self.moved.push((l.rowid, l.home));
                 }
             }
         }
@@ -643,6 +683,7 @@ impl Survey {
             referenced: self.referenced,
             visible_below: self.visible_below,
             changed: self.changed,
+            moved: self.moved,
             compact: self.is_compact.then(|| self.compact.pages()),
             compact_pages: self.compact.pages(),
             horizon: self.last_rowid.saturating_add(1),
@@ -650,11 +691,13 @@ impl Survey {
                 heap: old.heap.max(self.toast.pages()),
                 used: if found.live_chunks == 0 { 0 } else { old.used.max(self.toast_used) },
                 index: old.index.max(btree_pages(found.chunks, 8)),
+                dead: old.dead,
             },
             compact_toast: ToastSpace {
                 heap: self.compact_toast.pages(),
                 used: self.compact_toast.pages(),
                 index: btree_pages(found.live_chunks, 8),
+                dead: 0,
             },
             found,
             map: self.map,
@@ -715,6 +758,7 @@ pub(crate) struct HeapSpace {
     referenced: Vec<bool>,
     visible_below: u64,
     changed: Vec<bool>,
+    moved: Vec<(u64, u32)>,
     /// First row id no row of the table has had.
     pub horizon: u64,
     toast: ToastSpace,
@@ -744,8 +788,17 @@ impl HeapSpace {
         (self.toast.heap, self.toast.index)
     }
 
-    pub(crate) fn has_dead_chunks(&self) -> bool {
-        self.found.chunks > self.found.live_chunks
+    /// Whether this VACUUM leaves the dead line pointers of the TOAST table, and its index entries.
+    fn keeps_dead_chunks(&self, cleanup: IndexCleanup) -> bool {
+        let dead = self.found.chunks - self.found.live_chunks;
+        match cleanup {
+            IndexCleanup::On => false,
+            IndexCleanup::Off => true,
+            // How many pages hold the pointers an earlier VACUUM left is not recorded: they go.
+            IndexCleanup::Auto => {
+                self.toast.dead == 0 && (dead.div_ceil(4) as f64) < f64::from(self.toast.heap) * BYPASS_FRACTION
+            }
+        }
     }
 
     /// TOAST chunks of the live rows.
@@ -782,10 +835,13 @@ pub(crate) struct Cleanup {
     /// Clean the table itself, its TOAST table.
     pub main: bool,
     pub toast: bool,
+    /// VACUUM FULL of the TOAST table alone: it is left as small as its live chunks need.
+    pub rewrite_toast: bool,
     /// Return empty pages at the end of either.
     pub truncate: bool,
     pub truncate_toast: bool,
     pub indexes: IndexCleanup,
+    pub toast_indexes: IndexCleanup,
 }
 
 /// `BYPASS_THRESHOLD_PAGES`: with dead line pointers on fewer pages than this share, their removal waits.
@@ -807,6 +863,8 @@ pub(crate) struct Vacuumed {
     pub dead_rows: u64,
     /// Pages of the TOAST table afterwards.
     pub toast_pages: u32,
+    /// Entries of dead chunks were removed from the TOAST index.
+    pub removed_chunks: bool,
     /// Entries were removed from the indexes; those without any were looked at.
     pub removed_entries: bool,
     pub scanned_indexes: bool,
@@ -814,6 +872,7 @@ pub(crate) struct Vacuumed {
     toast: bool,
     /// Dead line pointers and index entries stay.
     keep_entries: bool,
+    moved: Vec<(u64, u32)>,
     records: bool,
     map: Option<SpaceMap>,
 }
@@ -839,14 +898,24 @@ impl HeapSpace {
         }
         let old = self.map.clone().unwrap_or_default();
         let mut toast_pages = self.toast.heap;
-        let toast = if what.toast {
-            let heap = if what.truncate_toast && worth_truncating(self.toast.heap, self.toast.used) {
-                self.toast.used
+        let dead_chunks = self.found.chunks > self.found.live_chunks || self.toast.dead > 0;
+        // A rewrite drops the dead chunks whatever INDEX_CLEANUP says.
+        let rewrite = what.toast && what.rewrite_toast;
+        let keep_chunks = dead_chunks && what.toast && !rewrite && self.keeps_dead_chunks(what.toast_indexes);
+        let toast = if rewrite {
+            toast_pages = self.compact_toast.heap;
+            ToastSpace::default()
+        } else if what.toast {
+            let dead = if keep_chunks { self.toast.dead.max(self.found.dead_toast_end) } else { 0 };
+            // A page with a dead line pointer is not empty.
+            let used = self.toast.used.max(dead);
+            let heap = if what.truncate_toast && worth_truncating(self.toast.heap, used) {
+                used
             } else {
                 self.toast.heap
             };
             toast_pages = heap;
-            let after = ToastSpace { heap, ..self.toast };
+            let after = ToastSpace { heap, dead, ..self.toast };
             // The default stands for what the live chunks need.
             if after == self.compact_toast { ToastSpace::default() } else { after }
         } else {
@@ -866,11 +935,13 @@ impl HeapSpace {
             all_visible: pages.saturating_sub(Pages::page(dead_pages)),
             dead_rows: if keep_entries { self.found.dead_entries } else { 0 },
             toast_pages,
+            removed_chunks: dead_chunks && what.toast && !keep_chunks,
             removed_entries: referenced > 0 && !keep_entries,
             scanned_indexes: what.indexes != IndexCleanup::Off,
             main: what.main,
             toast: what.toast,
             keep_entries,
+            moved: self.moved.clone(),
             records: self.found.records > 0,
             map: (map != SpaceMap::default()).then_some(map),
         })
@@ -910,7 +981,17 @@ impl Vacuumed {
             let left = match (self.main, self.keep_entries) {
                 (false, _) => DeadRow { chunks, chunk_bytes, ..row },
                 (true, true) => {
-                    DeadRow { xid: row.xid, stubs: row.entries, entries: row.entries, chunks, chunk_bytes, ..DeadRow::default() }
+                    let (xid, entries) = (row.xid, row.entries);
+                    let mut kept = DeadRow { xid, stubs: entries, entries, chunks, chunk_bytes, ..row.left_behind() };
+                    let moved = self.moved.binary_search_by_key(&rowid, |m| m.0).ok().and_then(|i| self.moved.get(i));
+                    if let Some(&(_, page)) = moved {
+                        // A later move counts on the page of the first.
+                        if kept.left == 0 {
+                            kept.left_page = page.into();
+                        }
+                        kept.left += 1;
+                    }
+                    kept
                 }
                 (true, false) => DeadRow { xid: row.xid, chunks, chunk_bytes, ..DeadRow::default() },
             };
@@ -939,7 +1020,7 @@ pub(crate) fn index_built(cx: &mut ExecContext, table: Oid, index: Oid) -> Resul
     let mut missing = 0u64;
     while let Some((_, row)) = dead.next(cx)? {
         // An update that needed no entry when it ran counts too: `Survey` may place it on another page.
-        missing = missing.saturating_add(row.entries.max(u64::from(row.versions > 0)));
+        missing = missing.saturating_add(row.entries.max(u64::from(row.versions > 0)).saturating_add(row.left));
     }
     IndexSpace { pages: 0, missing }.write(cx, index)
 }

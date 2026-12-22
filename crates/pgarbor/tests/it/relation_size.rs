@@ -240,3 +240,75 @@ fn a_plain_column_needs_no_toast_table() {
         assert_eq!(text(&mut s, toast), ["true"], "after {storage}");
     }
 }
+
+#[test]
+fn column_storage_decides_what_is_compressed_or_moved_out() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    // PostgreSQL's heap sizes; its table sizes also hold the free space and visibility maps, not counted here.
+    // plain_t keeps the TOAST table (an empty index page) it was created with.
+    for (storage, heap, table) in [("plain", 81920, 90112), ("main", 8192, 16384), ("external", 8192, 106_496)] {
+        execute(&mut s, &format!("CREATE TABLE {storage}_t(a text)"));
+        execute(&mut s, &format!("ALTER TABLE {storage}_t ALTER a SET STORAGE {storage}"));
+        execute(&mut s, &format!("INSERT INTO {storage}_t SELECT repeat('x', 3000) FROM generate_series(1, 20)"));
+        let got = sizes(&mut s, &format!("{storage}_t"));
+        assert_eq!(got[..2], [heap, table], "{storage}");
+    }
+}
+
+#[test]
+fn sizes_without_indexes_do_not_evaluate_index_expressions() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    let function = "CREATE OR REPLACE FUNCTION ix(int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS";
+    execute(&mut s, &format!("{function} $$ BEGIN RETURN $1; END $$"));
+    execute(&mut s, "CREATE TABLE h(a int); CREATE INDEX h_ix ON h(ix(a)); CREATE INDEX h_a ON h(a)");
+    execute(&mut s, "INSERT INTO h VALUES (1)");
+    execute(&mut s, &format!("{function} $$ BEGIN RAISE 'boom'; END $$"));
+    let got = rows(&mut s, "SELECT pg_relation_size('h'), pg_table_size('h'), pg_relation_size('h_a')");
+    assert_eq!(got, vec![vec![Datum::Int8(8192), Datum::Int8(8192), Datum::Int8(16384)]]);
+}
+
+#[test]
+fn index_cleanup_off_keeps_the_dead_line_pointers_of_the_toast_table() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    let fill = "SELECT g, repeat('x', 19960) FROM generate_series(1, 20) g";
+    for (table, options, vacuum, want) in [
+        ("kept", "", "VACUUM (INDEX_CLEANUP off) kept", 409600),
+        ("own", "WITH (toast.vacuum_index_cleanup = off)", "VACUUM own", 409600),
+        ("owner", "WITH (vacuum_index_cleanup = off)", "VACUUM owner", 0),
+        ("forced", "WITH (toast.vacuum_index_cleanup = off)", "VACUUM (INDEX_CLEANUP on) forced", 0),
+    ] {
+        execute(&mut s, &format!("CREATE TABLE {table} (id int PRIMARY KEY, v text) {options}"));
+        execute(&mut s, &format!("ALTER TABLE {table} ALTER v SET STORAGE EXTERNAL"));
+        execute(&mut s, &format!("INSERT INTO {table} {fill}"));
+        execute(&mut s, &format!("DELETE FROM {table}"));
+        let toast = format!("SELECT pg_relation_size(reltoastrelid) FROM pg_class WHERE relname = '{table}'");
+        for _ in 0..2 {
+            execute(&mut s, vacuum);
+            assert_eq!(rows(&mut s, &toast), [[Datum::Int8(want)]], "{vacuum}");
+        }
+    }
+    // The space of the dead chunks is used again, and a cleanup of the index frees the pages.
+    execute(&mut s, &format!("INSERT INTO kept {fill}"));
+    let toast = "SELECT pg_relation_size(reltoastrelid) FROM pg_class WHERE relname = 'kept'";
+    assert_eq!(rows(&mut s, toast), [[Datum::Int8(409600)]]);
+    execute(&mut s, "DELETE FROM kept");
+    execute(&mut s, "VACUUM kept");
+    assert_eq!(rows(&mut s, toast), [[Datum::Int8(0)]]);
+}
+
+#[test]
+fn index_cleanup_off_remembers_the_dead_entry_of_a_row_that_moved() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE s (id int PRIMARY KEY, v text)");
+    execute(&mut s, "INSERT INTO s SELECT g, repeat('x', 1900) FROM generate_series(1, 8) g");
+    execute(&mut s, "UPDATE s SET v = repeat('y', 1900) WHERE id = 1");
+    let pages = "SELECT relpages || ' ' || relallvisible FROM pg_class WHERE relname = 's'";
+    for (cleanup, want) in [("off", "3 2"), ("off", "3 2"), ("on", "3 3")] {
+        execute(&mut s, &format!("VACUUM (INDEX_CLEANUP {cleanup}) s"));
+        assert_eq!(text(&mut s, pages), [want], "INDEX_CLEANUP {cleanup}");
+    }
+}
