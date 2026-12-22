@@ -35,7 +35,7 @@ impl<'a> CatalogTxn<'a> {
         };
         let exclusion_ops = self.exclusion_operators(index);
         let key_method = if key.strategy == b'h' { IndexMethod::Hash } else { IndexMethod::Btree };
-        for attnum in &key.columns {
+        for (position, attnum) in key.columns.iter().enumerate() {
             if *attnum == 0 {
                 return Err(PgError::new(
                     SqlState::FEATURE_NOT_SUPPORTED,
@@ -46,9 +46,11 @@ impl<'a> CatalogTxn<'a> {
             let column = rel.column(*attnum).ok_or_else(|| errors::cache_lookup_failed("attribute", rel.oid))?;
             let key_class = index_am::default_opclass(&env, column.type_id.oid, key_method);
             let key_equality = key_class.and_then(|c| index_am::equality_operator(&env, c));
+            // Catalogs written before the key stored collations used the column's.
+            let collation = key.collations.get(position).copied().unwrap_or(column.collation);
             let mut found = false;
             for (i, k) in index.key_columns().iter().enumerate() {
-                if k.column != Some(*attnum) || k.collation != column.collation {
+                if k.column != Some(*attnum) || k.collation != collation {
                     continue;
                 }
                 let operator = if index.exclusion {
