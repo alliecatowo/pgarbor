@@ -396,11 +396,15 @@ fn level(
         }
     };
     let mut columns = Vec::new();
+    // As PG `transformJsonTableColumns`: a level's own columns come before those of its nested
+    // paths, wherever NESTED was written.
+    let mut nested_columns = Vec::new();
+    let mut nested_out = Vec::new();
     for column in list(spec, "columns") {
         let kind = text(column, "k").ok_or_else(broken)?;
         if kind == "nested" {
-            let nested = level(b, call, column, names, generated, out)?;
-            columns.push(JsonTableColumn::Nested(Box::new(nested)));
+            let nested = level(b, call, column, names, generated, &mut nested_out)?;
+            nested_columns.push(JsonTableColumn::Nested(Box::new(nested)));
             continue;
         }
         let name = text(column, "name").ok_or_else(broken)?.to_string();
@@ -448,6 +452,8 @@ fn level(
         };
         columns.push(JsonTableColumn::Value { expr: Box::new(expr), ty, format_json });
     }
+    columns.append(&mut nested_columns);
+    out.append(&mut nested_out);
     Ok(JsonTableLevel { path, path_name, columns })
 }
 

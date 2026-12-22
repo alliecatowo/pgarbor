@@ -215,9 +215,11 @@ fn rewrite_one(
         _ => {}
     }
 
-    // The stored text is fully qualified, so it binds under an empty search path. Its relations,
-    // and their row security, are the rule owner's to use.
-    let bare = env.with_current_user(rel.owner, &SearchPath { items: Vec::new() })?;
+    // The rule text is fully qualified, so it binds under an empty search path. The stored text it
+    // reaches (defaults, CHECKs, views) was not necessarily written that way: a stored-text env
+    // resolves each of those by its own recorded dependencies. Its relations, and their row
+    // security, are the rule owner's to use.
+    let bare = env.with_current_user(rel.owner, &SearchPath { items: Vec::new() })?.for_stored_text("", &[]);
     let ctx = BindContext {
         env: &bare,
         session: b.ctx.session.clone(),

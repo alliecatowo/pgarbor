@@ -56,6 +56,7 @@ use crate::parser::parse_expr_text;
 /// text with `ec`, pops the scope. The caller applies the final coercion to the column type
 /// (`coerce::coerce_assignment`).
 pub fn bind_stored_expr(b: &mut Binder, stored: &StoredExpr, rel_oid: Oid, ec: ExprCtx) -> Result<BoundExpr> {
+    let _stored = b.env.enter_stored(&stored.sql, &stored.depends_on);
     let _casts = b.env.enter_stored_casts(&stored.casts);
     with_relation_scope(b, rel_oid, |b| bind_text_in_scope(b, &stored.sql, ec))
 }

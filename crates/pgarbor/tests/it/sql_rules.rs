@@ -151,3 +151,81 @@ fn rule_actions_use_the_owners_privileges_and_the_statement_the_invokers() {
     assert_eq!(rows(&mut s, "SELECT a FROM secret"), vec![vec![Datum::Int4(500)]]);
     assert_eq!(rows(&mut s, "SELECT a FROM deeper"), vec![vec![Datum::Int4(500)]]);
 }
+
+#[test]
+fn a_rule_action_reaches_stored_text_with_unqualified_names() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE SEQUENCE myseq");
+    execute(&mut s, "CREATE FUNCTION myf() RETURNS int LANGUAGE sql AS 'SELECT 7'");
+    execute(&mut s, "CREATE TYPE color AS ENUM ('red', 'blue')");
+    execute(&mut s, "CREATE TABLE priv (p int)");
+    execute(&mut s, "INSERT INTO priv VALUES (1), (2)");
+    execute(&mut s, "CREATE VIEW pv AS SELECT * FROM priv");
+    execute(&mut s, "CREATE TABLE t (a int)");
+    execute(
+        &mut s,
+        "CREATE TABLE log (seq serial, a int CHECK (myf() > a), n bigint DEFAULT nextval('myseq'), \
+         f int DEFAULT myf(), c color DEFAULT 'blue', k bigint)",
+    );
+    execute(&mut s, "CREATE RULE r AS ON INSERT TO t DO ALSO INSERT INTO log (a, k) VALUES (new.a, (SELECT count(*) FROM pv))");
+    execute(&mut s, "INSERT INTO t VALUES (1)");
+    assert_eq!(
+        rows(&mut s, "SELECT seq::text, a::text, n::text, f::text, c::text, k::text FROM log"),
+        vec![["1", "1", "1", "7", "blue", "2"].map(|v| Datum::Text(v.to_string())).to_vec()]
+    );
+    let error = s.simple_query("INSERT INTO t VALUES (9)").expect_err("check constraint");
+    assert_eq!(error.sqlstate.code(), "23514", "{error:?}");
+}
+
+#[test]
+fn json_table_puts_nested_columns_after_the_levels_own() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE out (id text, a text, e text, b text, c text)");
+    execute(
+        &mut s,
+        r#"INSERT INTO out SELECT id::text, a::text, e::text, b, c FROM json_table('[{"a":1,"b":["x"]}]', '$[*]'
+           COLUMNS (id FOR ORDINALITY, a int PATH '$.a',
+                    NESTED PATH '$.b[*]' COLUMNS (NESTED PATH '$' COLUMNS (c text PATH '$'), b text PATH '$'),
+                    e bool EXISTS PATH '$.zz')) AS jt"#,
+    );
+    execute(
+        &mut s,
+        r#"INSERT INTO out SELECT * FROM (SELECT id::text, a::text, e::text, b, c FROM json_table('[{"a":1,"b":["x"]}]', '$[*]'
+           COLUMNS (id FOR ORDINALITY, NESTED PATH '$.b[*]' COLUMNS (b text PATH '$', c text PATH '$'),
+                    a int PATH '$.a', e bool EXISTS PATH '$.zz'))) q"#,
+    );
+    // `SELECT *` follows the same order.
+    assert_eq!(
+        rows(
+            &mut s,
+            r#"SELECT jt::text FROM json_table('{"a":1,"b":["x"]}', '$'
+               COLUMNS (NESTED PATH '$.b[*]' COLUMNS (b text PATH '$'), a text PATH '$.a')) AS jt"#
+        ),
+        vec![vec![Datum::Text("(1,x)".to_string())]]
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT id, a, e, b, c FROM out"),
+        vec![["1", "1", "false", "x", "x"].map(|v| Datum::Text(v.to_string())).to_vec(); 2]
+    );
+}
+
+#[test]
+fn a_rule_action_reaches_domain_generated_and_argument_default_text() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE FUNCTION myf() RETURNS int LANGUAGE sql AS 'SELECT 7'");
+    execute(&mut s, "CREATE FUNCTION plus(x int, y int DEFAULT myf()) RETURNS int LANGUAGE sql AS 'SELECT x + y'");
+    execute(&mut s, "CREATE DOMAIN small AS int CHECK (VALUE < myf())");
+    execute(&mut s, "CREATE TABLE t (a int)");
+    execute(&mut s, "CREATE TABLE log (a small, g int GENERATED ALWAYS AS (a * 2) STORED, p int DEFAULT plus(1))");
+    execute(&mut s, "CREATE RULE r AS ON INSERT TO t DO ALSO INSERT INTO log (a) VALUES (new.a)");
+    execute(&mut s, "INSERT INTO t VALUES (1)");
+    assert_eq!(
+        rows(&mut s, "SELECT a::int::text, g::text, p::text FROM log"),
+        vec![["1", "2", "8"].map(|v| Datum::Text(v.to_string())).to_vec()]
+    );
+    let error = s.simple_query("INSERT INTO t VALUES (9)").expect_err("domain check");
+    assert_eq!(error.sqlstate.code(), "23514", "{error:?}");
+}
