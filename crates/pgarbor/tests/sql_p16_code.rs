@@ -19,3 +19,21 @@ fn conditional_expressions_refuse_set_returning_arguments() {
     }
     execute(&mut s, "SELECT coalesce((SELECT srf(1)), 0)");
 }
+
+#[test]
+fn deferred_trigger_notices_travel_with_the_committing_statement() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE p (k int)");
+    execute(
+        &mut s,
+        "CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS $$ begin raise notice 'fired'; return null; end $$",
+    );
+    execute(
+        &mut s,
+        "CREATE CONSTRAINT TRIGGER c AFTER INSERT ON p DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION tf()",
+    );
+    let out = s.simple_query("INSERT INTO p VALUES (1)").unwrap();
+    let notices: Vec<_> = out.iter().flat_map(|st| &st.notices).map(|n| n.message.as_str()).collect();
+    assert_eq!(notices, ["fired"]);
+}
