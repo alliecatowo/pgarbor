@@ -40,6 +40,7 @@
 //! per `kind`); if all earlier pairs are equal and the last pair decides with `ops[n-1]`. All pairs
 //! equal: `Le`/`Ge` -> TRUE, `Lt`/`Gt` -> FALSE. A NULL in a pair examined before a decisive result
 //! yields NULL.
+use pgarbor_types::tsearch::funcs;
 use pgarbor_catalog::sysfuncs;
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_sql::ir::{BoundExpr, FuncCallExpr, OpExpr, OpRef, RowCompare, RowCompareKind, ScalarArrayOp};
@@ -124,6 +125,11 @@ fn invoke(
     if (strict || proc.strict) && args.iter().any(|a| a.is_null()) {
         return Ok(Datum::Null);
     }
+    if funcs::takes_query(proc) {
+        let (types, rows) = crate::spi::query_rows(ex.cx, text_arg(args, 1)?)?;
+        let base = args.first().ok_or_else(|| PgError::internal("ts_rewrite without a query"))?;
+        return funcs::ts_rewrite_rows(base, &types, &rows);
+    }
     if let FuncImpl::External = handle.imp {
         if session_fns::handles(proc) {
             return session_fns::call(ex, proc, args, arg_types);
@@ -136,6 +142,11 @@ fn invoke(
         }
     }
     with_func_ctx(&*ex.cx, arg_types, result_type, |ctx| handle.call(args, ctx))
+}
+
+/// A text argument of a strict function.
+pub(crate) fn text_arg(args: &[Datum], i: usize) -> Result<&str> {
+    args.get(i).and_then(Datum::as_str).ok_or_else(|| PgError::internal("missing text argument"))
 }
 
 /// Evaluate expressions left to right, collecting their values and static types.

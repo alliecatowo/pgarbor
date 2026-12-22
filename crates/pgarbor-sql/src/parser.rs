@@ -422,9 +422,17 @@ fn gist_siglen_params(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<T
                     }
                     let Some(end) = end else { return Ok(toks) };
                     let using = (on + 1..lp).find(|&m| word(m).as_deref() == Some("USING")).and_then(|m| word(m + 1));
-                    let no_opt_am = matches!(using.as_deref(), None | Some("BTREE") | Some("HASH"));
+                    let tsvector_gist = gist && word(k - 1).as_deref() == Some("TSVECTOR_OPS");
+                    // Only the GiST tsvector_ops class has an options support procedure among the
+                    // built-in classes; btree, hash and GIN classes have none, and neither does
+                    // the GiST tsquery_ops class.
+                    let no_opt_am = match using.as_deref() {
+                        None | Some("BTREE") | Some("HASH") | Some("GIN") => true,
+                        Some("GIST") => !tsvector_gist,
+                        _ => false,
+                    };
                     if no_opt_am && end > k + 1 {
-                        // index_opclass_options: btree/hash have no options support procedure.
+                        // index_opclass_options: the access method's opclass has no options support procedure.
                         if let Token::Word(w) = &toks[sig[k - 1]].token {
                             return Err(PgError::new(
                                 pgarbor_common::SqlState::INVALID_PARAMETER_VALUE,
@@ -6085,6 +6093,10 @@ mod tests {
         assert_eq!(code("CREATE INDEX i ON d USING GIST (tsv tsvector_ops (siglen = 'abc'))").as_deref(), Some("22023"));
         assert_eq!(code("CREATE INDEX i ON d USING GIST (tsv DEFAULT (siglen = 100))").as_deref(), Some("42601"));
         assert!(parse("CREATE INDEX i ON d USING GIST (tsv tsvector_ops (siglen = 2024))").is_ok());
+        // Opclasses without an options support procedure reject any parameter list: GIN classes,
+        // and the GiST tsquery_ops class.
+        assert_eq!(code("CREATE INDEX i ON d USING GIN (tsv tsvector_ops (siglen = 10))").as_deref(), Some("22023"));
+        assert_eq!(code("CREATE INDEX i ON d USING GIST (q tsquery_ops (siglen = 50))").as_deref(), Some("22023"));
     }
 
     /// SQL/JSON parse-analysis errors: WITH WRAPPER + OMIT QUOTES, bad top-level ON ERROR, double ORDINALITY.

@@ -58,8 +58,11 @@ pub fn exec_explain(cx: &mut ExecContext, explain: &BoundExplain) -> Result<Exec
             param_values: if cx.se.params.is_empty() { None } else { Some(cx.se.params.clone()) },
             options: PlanOptions { for_explain: true, verbose: opts.verbose, ..Default::default() },
             table_rows: Default::default(),
+            notices: Default::default()
         };
-        pgarbor_plan::plan(&explain.statement, &pctx)?
+        let plan = pgarbor_plan::plan(&explain.statement, &pctx)?;
+        pctx.notices.take().into_iter().for_each(|n| cx.se.notice(n));
+        plan
     };
     let planning_ms = elapsed_ms(t_plan);
 
