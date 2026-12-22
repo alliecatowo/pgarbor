@@ -176,6 +176,10 @@ struct ViewChain {
 /// PG `relation_is_updatable` (rewriteHandler.c) for a view: the events it supports, as
 /// `1 << CmdType` bits. `column` restricts the question to one view column.
 pub fn view_updatable_events(ctx: &BindContext, view: Oid, include_triggers: bool, column: Option<i16>) -> Result<i32> {
+    // System views are virtual relations without a definition to analyze.
+    if view < super::expr_func::FIRST_USER_OID {
+        return Ok(0);
+    }
     let Some(rel) = ctx.env.snapshot().relation(view).cloned() else {
         return Ok(0);
     };
