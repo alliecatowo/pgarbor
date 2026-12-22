@@ -45,3 +45,26 @@ fn having_without_grouping_still_checks_select_privileges() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// Each CTE names the one before twice: walking every reference path would never finish.
+#[test]
+fn having_privilege_walk_visits_each_cte_once() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    for sql in ["CREATE ROLE r", "CREATE TABLE t(a int)", "SET ROLE r"] {
+        execute(&mut s, sql);
+    }
+    let mut sql = String::from("WITH c0 AS MATERIALIZED (SELECT a FROM t)");
+    for i in 1..=40 {
+        let p = i - 1;
+        sql.push_str(&format!(", c{i} AS MATERIALIZED (SELECT x.a FROM c{p} x, c{p} y)"));
+    }
+    sql.push_str(" SELECT 1 FROM c40 HAVING true");
+    let error = s.simple_query(&sql).expect_err("no SELECT on t");
+    assert_eq!((error.sqlstate.code(), error.message.as_str()), ("42501", "permission denied for table t"));
+    execute(&mut s, "RESET ROLE");
+    execute(&mut s, "GRANT SELECT ON t TO r");
+    execute(&mut s, "SET ROLE r");
+    execute(&mut s, &sql);
+}
+

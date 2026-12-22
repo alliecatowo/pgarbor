@@ -1,5 +1,7 @@
 //! `SELECT` privileges on relations named in a part of a query that the plan drops. PostgreSQL checks
 //! the range table of the whole statement, whether or not a relation is scanned.
+use std::collections::HashSet;
+
 use pgarbor_catalog::model::acl_mode;
 use pgarbor_common::{stack, Result};
 use pgarbor_sql::ir::{
@@ -12,7 +14,8 @@ use crate::context::PlannerState;
 /// Record what the FROM and WHERE of `sel`, which will not be planned, require.
 pub(crate) fn require_from_and_where(st: &mut PlannerState, sel: &BoundSelect) -> Result<()> {
     let outer = st.cte_scopes.clone();
-    let mut walk = Walk { st, scopes: outer.iter().map(|s| s.ctes.as_slice()).collect() };
+    let scopes = outer.iter().map(|s| s.ctes.as_slice()).collect();
+    let mut walk = Walk { st, scopes, walked: HashSet::new() };
     walk.input(sel)
 }
 
@@ -20,6 +23,9 @@ struct Walk<'s, 'c, 'q> {
     st: &'s mut PlannerState<'c>,
     /// The WITH lists in scope, innermost last (`levels_up` of a CTE reference counts these).
     scopes: Vec<&'q [BoundCte]>,
+    /// CTE bodies already recorded: one that is named twice requires nothing new, and walking
+    /// every reference path of a chain of them is exponential.
+    walked: HashSet<*const BoundQuery>,
 }
 
 impl<'q> Walk<'_, '_, 'q> {
@@ -66,6 +72,9 @@ impl<'q> Walk<'_, '_, 'q> {
         let Some(depth) = self.scopes.len().checked_sub(1 + levels_up) else { return Ok(()) };
         let scope: &'q [BoundCte] = self.scopes[depth];
         let Some(CteBody::Query(body)) = scope.get(index).map(|c| &c.body) else { return Ok(()) };
+        if !self.walked.insert(std::ptr::from_ref::<BoundQuery>(body)) {
+            return Ok(());
+        }
         // The body sees the scopes of its own level and outward.
         let inner = self.scopes.split_off(depth + 1);
         let result = self.query(body);
