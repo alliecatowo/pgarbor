@@ -317,8 +317,10 @@ pub fn bind_function_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<B
     let resolved = match resolve_with(b, &cands, &name, arg_oids.clone(), names.clone(), variadic_kw, pos) {
         Ok(r) => r,
         Err(e) if e.sqlstate == SqlState::UNDEFINED_FUNCTION => {
-            if let Some(field) = complex_projection(b, f, &args, &names, &name, pos)? {
-                return Ok(field);
+            if schema.is_none() {
+                if let Some(field) = complex_projection(b, f, &args, &names, &name, pos)? {
+                    return Ok(field);
+                }
             }
             return Err(misplaced_order_by(e, f));
         }

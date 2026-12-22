@@ -199,12 +199,12 @@ fn bind_insert_in_scope(b: &mut Binder, ins: &Insert) -> Result<BoundInsert> {
     // sqlparser 0.63 has no OVERRIDING clause in its `Insert` node; the parser strips it and passes it here.
     let overriding: Option<Overriding> = b.overriding.take();
 
-    let (source, columns) = match ins.source.as_deref() {
+    let (source, columns, source_coercion) = match ins.source.as_deref() {
         None => {
             if explicit.is_some() {
                 return Err(diag::syntax_error_near("DEFAULT", b.pos(ins)));
             }
-            (InsertSource::DefaultValues, Vec::new())
+            (InsertSource::DefaultValues, Vec::new(), false)
         }
         Some(query) => {
             let cols: Vec<InsertCol> = match &explicit {
@@ -244,6 +244,7 @@ fn bind_insert_in_scope(b: &mut Binder, ins: &Insert) -> Result<BoundInsert> {
         ctes: Vec::new(),
         columns,
         source,
+        source_coercion,
         overriding,
         on_conflict,
         returning: returning.items,
@@ -289,7 +290,7 @@ fn bind_source(
     cols: &[InsertCol],
     explicit: bool,
     overriding: Option<Overriding>,
-) -> Result<(InsertSource, Vec<i16>)> {
+) -> Result<(InsertSource, Vec<i16>, bool)> {
     let plain = query.with.is_none()
         && query.order_by.is_none()
         && query.limit_clause.is_none()
@@ -318,7 +319,7 @@ fn bind_source(
                 ns.cols_visible = cv;
             }
         }
-        return r;
+        return r.map(|(source, columns)| (source, columns, false));
     }
     bind_query_source(b, query, target, target_rt, cols, explicit, overriding)
 }
@@ -485,7 +486,7 @@ fn bind_query_source(
     cols: &[InsertCol],
     explicit: bool,
     overriding: Option<Overriding>,
-) -> Result<(InsertSource, Vec<i16>)> {
+) -> Result<(InsertSource, Vec<i16>, bool)> {
     set_entry_visible(b, target_rt, false)?;
     let qctx = QueryCtx { keep_unknown_outputs: true, ..QueryCtx::default() };
     let bound = select::bind_query(b, query, &qctx);
@@ -546,7 +547,7 @@ fn bind_query_source(
         }
     }
     let q = if needs_wrap { coercing_projection(b, q, target, used, &attnums, &positions)? } else { q };
-    Ok((InsertSource::Query(Box::new(q)), attnums))
+    Ok((InsertSource::Query(Box::new(q)), attnums, needs_wrap))
 }
 
 /// Projection over a query source with one output per target column (`attnums`). Each source output

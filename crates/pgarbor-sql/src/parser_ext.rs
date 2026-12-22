@@ -1499,11 +1499,15 @@ fn stats_relation(cx: &mut Cx<'_>) -> Result<StatsFromAst> {
             p.consume_token(&Token::Mul);
         }
         let explicit = p.parse_keyword(sqlparser::keywords::Keyword::AS);
-        let alias = match &p.peek_token().token {
-            Token::Word(w) if explicit || !JOIN_WORDS.contains(&w.value.to_ascii_uppercase().as_str()) => {
-                Some(p.parse_identifier()?)
+        let alias = if explicit {
+            Some(p.parse_identifier()?)
+        } else {
+            match &p.peek_token().token {
+                Token::Word(w) if w.quote_style.is_some() || !JOIN_WORDS.contains(&w.value.to_ascii_uppercase().as_str()) => {
+                    Some(p.parse_identifier()?)
+                }
+                _ => None,
             }
-            _ => None,
         };
         match p.peek_token().token {
             Token::Comma | Token::EOF => Ok((name, alias)),

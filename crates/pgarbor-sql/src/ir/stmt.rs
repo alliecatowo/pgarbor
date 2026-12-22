@@ -234,6 +234,8 @@ pub struct BoundInsert {
     /// attnum order; for `DefaultValues` empty).
     pub columns: Vec<i16>,
     pub source: InsertSource,
+    /// Whether the binder wrapped the query source in a column-coercion projection.
+    pub source_coercion: bool,
     pub overriding: Option<Overriding>,
     pub on_conflict: Option<BoundOnConflict>,
     pub returning: Vec<TargetEntry>,

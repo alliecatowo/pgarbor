@@ -45,7 +45,7 @@ use super::stored::{bind_relation_expr, bind_stored_expr};
 use super::update_delete::bind_assignments;
 use crate::diag;
 use crate::ir::{Arbiter, ArbiterSpec, BoundExpr, BoundOnConflict, ConflictAction, ExprKind, PseudoRelation, RangeKind, TargetTable};
-use crate::parser::{parse_expr_text, CONFLICT_EXPR_MARKER, CONFLICT_NO_TARGET_MARKER, CONFLICT_WHERE_MARKER};
+use crate::parser::{parse_expr_text, CONFLICT_EXPR_MARKER, CONFLICT_NO_TARGET_MARKER, CONFLICT_TARGET_MARKER, CONFLICT_WHERE_MARKER};
 
 /// Range-table index of the DML target in the INSERT scope (`open_target_table` registers the
 /// target first, so it is always entry 1).
@@ -123,6 +123,10 @@ fn infer_by_columns(b: &mut Binder, idents: &[Ident], target: &TargetTable) -> R
     let mut exprs: Vec<BoundExpr> = Vec::new();
     let mut predicate: Option<BoundExpr> = None;
     let mut elements: Vec<BoundExpr> = Vec::with_capacity(idents.len());
+    let (pos, idents) = match idents.split_first() {
+        Some((marker, rest)) if marker.value == CONFLICT_TARGET_MARKER => (b.pos_span(marker.span), rest),
+        _ => (None, idents),
+    };
     for id in idents {
         if let Some(text) = id.value.strip_prefix(CONFLICT_WHERE_MARKER) {
             predicate = Some(bind_inference_expr(b, text, id, target)?);
@@ -151,7 +155,6 @@ fn infer_by_columns(b: &mut Binder, idents: &[Ident], target: &TargetTable) -> R
             continue;
         }
         let name = b.ident(id);
-        let pos = conflict_target_paren(b, b.pos_span(id.span));
         let attnum = match target.live_columns().find(|c| c.name == name) {
             Some(c) => {
                 elements.push(BoundExpr::column(0, TARGET_RT, c.attnum, c.ty));
@@ -336,17 +339,6 @@ fn on_conflict_position(b: &Binder) -> Option<u32> {
         }
     }
     found.map(|start| b.src.pos_of_byte(start))
-}
-
-/// Position of the `(` that opens a conflict target. PG reports an unknown column at the target's
-/// location, not at the column: the nearest `(` before the identifier at char position `ident_pos`.
-fn conflict_target_paren(b: &Binder, ident_pos: Option<u32>) -> Option<u32> {
-    let text = b.src.text();
-    let end = match ident_pos {
-        Some(p) => text.char_indices().nth((p as usize).saturating_sub(1)).map_or(text.len(), |(i, _)| i),
-        None => return None,
-    };
-    text[..end].rfind('(').map(|i| b.src.pos_of_byte(i))
 }
 
 fn rebase_position(e: PgError, start: Option<u32>) -> PgError {

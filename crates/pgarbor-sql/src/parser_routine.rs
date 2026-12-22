@@ -493,6 +493,9 @@ pub fn routine_body(raw: &[TokenWithSpan], src: &SourceMap) -> Result<RoutineBod
     if is_word(first, "RETURN") {
         return Ok(RoutineBody::Return(return_stmt(&toks, None, src)?));
     }
+    if !is_word(first, "BEGIN") {
+        return Err(fail_at_token(first, src));
+    }
     match toks.get(1) {
         Some(t) if is_word(t, "ATOMIC") => {}
         Some(t) => return Err(fail_at_token(t, src)),

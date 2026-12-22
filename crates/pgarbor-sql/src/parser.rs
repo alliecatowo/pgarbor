@@ -3467,6 +3467,39 @@ fn mark_conflict_without_target(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
     out
 }
 
+/// Marks the opening of a nonempty inference list. sqlparser has no span for ConflictTarget.
+pub const CONFLICT_TARGET_MARKER: &str = "\0pgarbor conflict target\0";
+
+fn mark_conflict_target_positions(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
+    let mut sites = Vec::new();
+    for on in 0..toks.len() {
+        if bare_word(&toks[on].token).as_deref() != Some("ON") {
+            continue;
+        }
+        let Some(conflict) = next_significant(toks, on + 1) else { continue };
+        if bare_word(&toks[conflict].token).as_deref() != Some("CONFLICT") {
+            continue;
+        }
+        let Some(open) = next_significant(toks, conflict + 1) else { continue };
+        if matches!(toks[open].token, Token::LParen)
+            && next_significant(toks, open + 1).is_some_and(|first| !matches!(toks[first].token, Token::RParen | Token::EOF))
+        {
+            sites.push(open);
+        }
+    }
+    let mut out = Vec::with_capacity(toks.len() + 2 * sites.len());
+    let mut at = 0;
+    for open in sites {
+        let span = toks[open].span;
+        out.extend_from_slice(&toks[at..=open]);
+        out.push(TokenWithSpan::new(Token::make_word(CONFLICT_TARGET_MARKER, Some('"')), span));
+        out.push(TokenWithSpan::new(Token::Comma, span));
+        at = open + 1;
+    }
+    out.extend_from_slice(&toks[at..]);
+    out
+}
+
 /// Rewrite the expression elements of the `ON CONFLICT (elem, ..)` inference lists of an INSERT into
 /// [`CONFLICT_EXPR_MARKER`] identifiers. A plain identifier element is left alone, and so is an element
 /// sqlparser does not read as one expression (its syntax error is reported as before). An element with
@@ -5814,6 +5847,7 @@ fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement
     let toks = signed_connection_limit(&toks);
     let toks = mark_subscript_targets(&toks, src)?;
     let toks = mark_conflict_expressions(&toks, src)?;
+    let toks = mark_conflict_target_positions(&toks);
     let toks = mark_conflict_without_target(&toks);
     let toks = mark_conflict_where(&toks, src)?;
     let toks = substring_similar_args(&toks);

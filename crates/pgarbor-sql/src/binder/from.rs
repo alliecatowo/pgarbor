@@ -578,8 +578,8 @@ fn bind_function_factor(
     let qn = b.qual(name)?;
     check_database(b, &qn)?;
     let table_alias: Option<String> = alias.map(|a| b.ident(&a.name));
-    if args.len() > 1 && qn.name == "unnest" {
-        return bind_multi_unnest(b, name, args, with_ordinality, table_alias, alias);
+    if args.len() > 1 && qn.name == "unnest" && qn.schema.is_none() {
+        return bind_multi_unnest(b, args, with_ordinality, table_alias, alias);
     }
 
     let func = Function {
@@ -709,7 +709,6 @@ fn bind_json_table(b: &mut Binder, args: &[FunctionArg], with_ordinality: bool, 
 /// per argument. The function scan zips them and pads the shorter ones with NULL.
 fn bind_multi_unnest(
     b: &mut Binder,
-    name: &ObjectName,
     args: Vec<FunctionArg>,
     with_ordinality: bool,
     table_alias: Option<String>,
@@ -718,7 +717,7 @@ fn bind_multi_unnest(
     let mut calls: Vec<BoundExpr> = Vec::with_capacity(args.len());
     for arg in args {
         let func = Function {
-            name: name.clone(),
+            name: builtin_unnest_name(),
             uses_odbc_syntax: false,
             parameters: FunctionArguments::None,
             args: FunctionArguments::List(FunctionArgumentList {
@@ -894,19 +893,17 @@ fn is_marker_name(name: &ObjectName, marker: &str) -> bool {
 fn multi_array_unnest_members(name: &ObjectName, args: &[FunctionArg]) -> Option<Vec<FunctionArg>> {
     let parts = &name.0;
     let last = parts.last()?.as_ident()?;
-    let qualified_ok = match parts.len() {
-        1 => true,
-        2 => parts[0].as_ident().is_some_and(|i| i.value == "pg_catalog"),
-        _ => false,
+    let matches = |id: &Ident, name: &str| {
+        if id.quote_style.is_some() { id.value == name } else { id.value.eq_ignore_ascii_case(name) }
     };
-    if args.len() < 2 || last.value != "unnest" || !qualified_ok {
+    if args.len() < 2 || !matches(last, "unnest") || parts.len() != 1 {
         return None;
     }
     let mut members = Vec::with_capacity(args.len());
     for arg in args {
         let FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) = arg else { return None };
         let func = Function {
-            name: name.clone(),
+            name: builtin_unnest_name(),
             uses_odbc_syntax: false,
             parameters: FunctionArguments::None,
             args: FunctionArguments::List(FunctionArgumentList {
@@ -922,6 +919,10 @@ fn multi_array_unnest_members(name: &ObjectName, args: &[FunctionArg]) -> Option
         members.push(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Function(func))));
     }
     Some(members)
+}
+
+fn builtin_unnest_name() -> ObjectName {
+    ObjectName(vec![ObjectNamePart::Identifier(Ident::new("pg_catalog")), ObjectNamePart::Identifier(Ident::new("unnest"))])
 }
 
 /// One member of `ROWS FROM (..)`: the call and its optional column definition list (the parser wraps a

@@ -188,7 +188,7 @@ impl<'e> Printer<'e> {
                     self.values_rows(&values, scope)?;
                 }
             },
-            InsertSource::Query(q) => self.query_def(uncoerced_source(q), Some(scope), enc, true, None, false)?,
+            InsertSource::Query(q) => self.query_def(uncoerced_source(q, ins.source_coercion), Some(scope), enc, true, None, false)?,
         }
         if let Some(oc) = &ins.on_conflict {
             self.on_conflict(oc, scope)?;
@@ -393,10 +393,10 @@ impl<'e> Printer<'e> {
 
 /// The query of `INSERT ... query` as written: without the projection that the binder puts around it to
 /// convert its columns (`binder::insert::coercing_projection`).
-fn uncoerced_source(q: &BoundQuery) -> &BoundQuery {
-    if let QueryBody::Select(sel) = &q.body {
-        if let [RangeEntry { kind: RangeKind::Subquery { query }, alias, .. }] = sel.range_table.as_slice() {
-            if alias == crate::ir::COERCED_SOURCE_ALIAS {
+fn uncoerced_source(q: &BoundQuery, source_coercion: bool) -> &BoundQuery {
+    if source_coercion {
+        if let QueryBody::Select(sel) = &q.body {
+            if let [RangeEntry { kind: RangeKind::Subquery { query }, .. }] = sel.range_table.as_slice() {
                 return query;
             }
         }
@@ -458,7 +458,7 @@ fn collect_dml<'q>(
                         collect_expr(e, stack, d)?;
                     }
                 }
-                InsertSource::Query(q) => collect_query(uncoerced_source(q), stack, d)?,
+                InsertSource::Query(q) => collect_query(uncoerced_source(q, i.source_coercion), stack, d)?,
                 InsertSource::DefaultValues => {}
             }
             if let Some(oc) = &i.on_conflict {

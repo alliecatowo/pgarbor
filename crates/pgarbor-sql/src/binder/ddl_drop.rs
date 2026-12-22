@@ -687,12 +687,13 @@ pub fn bind_comment_constraint(
         _ => return Err(errors::relation_does_not_exist(q.schema.as_deref(), &q.name)),
     };
     let snap = env.snapshot();
-    let con = snap.constraints_of(rel_oid).into_iter().find(|c| c.name == name.value);
+    let name = b.ident(name);
+    let con = snap.constraints_of(rel_oid).into_iter().find(|c| c.name == name);
     let Some(con) = con else {
         let rel_name = snap.relation(rel_oid).map(|r| r.name.clone()).unwrap_or_else(|| q.name.clone());
         return Err(PgError::new(
             SqlState::UNDEFINED_OBJECT,
-            format!("constraint \"{}\" for table \"{rel_name}\" does not exist", name.value),
+            format!("constraint \"{name}\" for table \"{rel_name}\" does not exist"),
         ));
     };
     Ok(BoundStatement::Comment { addr: ObjectAddress::constraint(con.oid), text })
