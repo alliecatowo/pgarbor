@@ -466,12 +466,13 @@ impl Session {
         let src = SourceMap::new("");
         let args = {
             let ctx = self.bind_context(&env, Vec::new())?;
-            pgarbor_sql::binder::utility::coerce_execute_args(
+            pgarbor_sql::binder::utility::coerce_execute_args_at(
                 &ctx,
                 &src,
                 &e.name,
                 e.args.clone(),
                 &ps.param_types,
+                &e.arg_positions,
             )?
         };
         let (values, effects) = self.with_exec("EXECUTE", &env, Vec::new(), ps.param_types.clone(), |cx| {
