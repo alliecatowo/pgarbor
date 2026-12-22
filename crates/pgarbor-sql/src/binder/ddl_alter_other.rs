@@ -454,11 +454,11 @@ pub fn bind_alter_domain(b: &mut Binder, name: &ObjectName, action: &AlterDomain
         }
         AlterDomainAction::RenameTo(id) => {
             let new_name = b.ident(id);
-            Ok(alter(AlterAction::RenameType { ty, new_name }))
+            Ok(domain_tagged(AlterAction::RenameType { ty, new_name }))
         }
         AlterDomainAction::OwnerTo(id) => {
             let new_owner = ident_role(b, id)?;
-            Ok(alter(AlterAction::TypeOwner { ty, new_owner }))
+            Ok(domain_tagged(AlterAction::TypeOwner { ty, new_owner }))
         }
         AlterDomainAction::SetSchema(id) => {
             let s = b.ident(id);
@@ -466,6 +466,12 @@ pub fn bind_alter_domain(b: &mut Binder, name: &ObjectName, action: &AlterDomain
             Ok(alter(AlterAction::SetDomainSchema { ty, new_schema }))
         }
     }
+}
+
+/// Reports `ALTER DOMAIN` as the command tag for a rename or owner change on a domain (PG reports the
+/// object kind, not `ALTER TYPE`). The action itself is the shared type action.
+fn domain_tagged(inner: AlterAction) -> BoundStatement {
+    alter(AlterAction::Routine { tag: "ALTER DOMAIN", inner: Box::new(inner) })
 }
 
 /// `ExtraStatement::AlterTypeSetSchema`: `ALTER TYPE name SET SCHEMA new` for enums, domains and
