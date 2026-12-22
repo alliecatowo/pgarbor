@@ -8,7 +8,7 @@ use pgarbor_sql::ir::BoundStatement;
 use pgarbor_sql::plpgsql::{FetchDirection, PlQuery, PlSql, PlStmt, PlTarget};
 use pgarbor_types::{oids, Datum, TypeId};
 
-use super::state::{Flow, Interp, Opening, VarRef};
+use super::state::{Flow, Interp, VarRef};
 use super::stmt::modifies;
 use crate::context::ExecContext;
 use crate::cursors::{self, Direction, Portal};
@@ -114,13 +114,13 @@ impl Interp {
                 let i = self.declare_var(cx, &n, ty, Datum::Null)?;
                 self.assign_var(cx, i, val, t)?;
             }
-            self.opening = Opening::Cursor;
+            self.opening_cursor = true;
             self.run_sql(cx, &decl.query.text, decl.query.offset, &|stmt| {
                 observe(stmt);
                 Ok(())
             })
         })();
-        self.opening = Opening::Nothing;
+        self.opening_cursor = false;
         self.pop_scope();
         {
             let mut scopes = self.scopes.borrow_mut();
@@ -165,9 +165,9 @@ impl Interp {
                 if let PlQuery::Static(s) = q {
                     check_scroll_for_update(scroll, &s.text)?;
                 }
-                self.opening = Opening::Cursor;
+                self.opening_cursor = true;
                 let rows = self.open_query(cx, q);
-                self.opening = Opening::Nothing;
+                self.opening_cursor = false;
                 (rows?, scroll, text)
             }
             None => {
@@ -272,10 +272,6 @@ impl Interp {
         let types: Vec<TypeId> = rows.columns.iter().map(|c| c.type_id).collect();
         let names: Vec<String> = rows.columns.iter().map(|c| c.name.clone()).collect();
         self.open_portal(cx, &name, rows, scroll, text)?;
-        cursors::with_portal(pid(cx), txn, &name, |p| {
-            p.pinned = true;
-            Ok(())
-        })?;
         // The cursor variable names the portal while the loop runs.
         let unnamed = self.var_value(idx).is_null();
         if unnamed {
@@ -289,7 +285,7 @@ impl Interp {
             // One row at a time, so that `WHERE CURRENT OF` means the loop's row.
             let mut next = |cx: &mut ExecContext| {
                 cursors::advance(cx, &name, Direction::Forward, 1)?;
-                let (mut rows, _) = cursors::with_portal(pid(cx), cx.txn.txn_id(), &name, |p| p.fetch(Direction::Forward, 1, true))?;
+                let (mut rows, _) = cursors::with_portal(pid(cx), txn, &name, |p| p.fetch(Direction::Forward, 1, true))?;
                 Ok(rows.pop())
             };
             cx.stmt.writable_loops += u32::from(writes.get());
@@ -298,7 +294,7 @@ impl Interp {
             flow
         })();
         self.pop_scope();
-        cursors::close(pid(cx), cx.txn.txn_id(), &name);
+        cursors::close(pid(cx), txn, &name);
         if unnamed {
             self.vars.borrow_mut()[idx].value = Datum::Null;
         }

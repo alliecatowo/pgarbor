@@ -30,12 +30,9 @@ use crate::{ctas, ddl_alter, ddl_drop, ddl_objects, ddl_table, explain_exec, uti
 /// RETURNING (tag from the stream), `Command` for DML without RETURNING.
 pub fn execute_plan(plan: &Plan, cx: &mut ExecContext) -> Result<ExecResult> {
     let for_cursor = std::mem::take(&mut cx.stmt.for_cursor);
-    let for_loop = std::mem::take(&mut cx.stmt.for_loop);
     let mut stream = open_plan(plan, cx)?;
-    crate::perm::require_plan_functions(&cx.se, plan)?;
-    let writes = stream.writes;
-    if for_cursor && !writes {
-        // PG runs a cursor's query as its rows are fetched: under the role and the settings of the FETCH.
+    if for_cursor && stream.locks_rows {
+        // PG locks a row when it is fetched, not when the cursor opens.
         cx.stmt.positions = vec![stream.suspend(plan, cx)?];
         let tag = stream.command_tag();
         cx.stmt.unfetched = Some(crate::cursors::Unfetched::new(stream, cx));
@@ -45,9 +42,6 @@ pub fn execute_plan(plan: &Plan, cx: &mut ExecContext) -> Result<ExecResult> {
     let rows = stream.fetch(cx, None)?;
     if let Some(positions) = stream.positions.take() {
         cx.stmt.positions = positions;
-    }
-    if for_loop && !writes {
-        cx.stmt.opened_loop = stream.in_use.take();
     }
     let tag = stream.command_tag();
     let has_result = matches!(plan.kind, PlanKind::Select) || !plan.output.is_empty();

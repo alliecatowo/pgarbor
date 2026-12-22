@@ -202,7 +202,7 @@ pub fn exec_create_index(cx: &mut ExecContext, spec: &IndexSpec) -> Result<ExecR
     if !concurrently {
         cx.txn.ensure_rewrite_snapshot()?;
     }
-    crate::after::check_not_in_use(cx, cx.se.env.snapshot(), spec.table, "CREATE INDEX")?;
+    crate::after::check_no_pending_events(cx, cx.se.env.snapshot(), spec.table, "CREATE INDEX")?;
     if concurrently {
         return crate::concurrent_index::create(cx, spec);
     }
@@ -492,7 +492,6 @@ pub fn exec_refresh_matview(cx: &mut ExecContext, view: Oid, with_data: bool, co
     // The new contents are computed with the snapshot taken before any lock wait.
     cx.txn.pin_snapshot();
     lock_for_refresh(cx, view, with_data, concurrently)?;
-    crate::after::check_not_in_use(cx, cx.se.env.snapshot(), view, "REFRESH MATERIALIZED VIEW")?;
     let (_, outcome) = run_ddl(cx, |ddl| {
         if concurrently {
             // PG (`ExecRefreshMatView`): not-populated is checked first, then the option conflict (42601),

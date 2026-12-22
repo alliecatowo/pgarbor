@@ -168,7 +168,6 @@ mod lock_partitioned_rows;
 mod secured_system_columns;
 mod lock_sub_selects;
 mod joined_whole_rows;
-mod cursor_execution;
 mod barrier_view_writes;
 mod schema_create_rights;
 mod object_rights;

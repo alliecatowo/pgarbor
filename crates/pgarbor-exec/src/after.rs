@@ -481,20 +481,15 @@ fn find_constraints(cx: &ExecContext, qual: &QualName, deferred: bool, out: &mut
     Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("constraint \"{name}\" does not exist")))
 }
 
-/// 55006 when a running query or an open cursor uses `table` (described by `snap`; or an index to drop), or when it has events
-/// that have not fired yet: DDL would change what they refer to (PG `CheckTableNotInUse`).
-pub fn check_not_in_use(cx: &ExecContext, snap: &CatalogSnapshot, table: Oid, command: &str) -> Result<()> {
-    let why = if crate::in_use::is_used(cx.se.services.backend_pid(), table) {
-        "it is being used by active queries in this session"
-    } else if cx.stmt.deferred.pending_on(table) {
-        "it has pending trigger events"
-    } else {
+/// 55006 when `table` (described by `snap`) has events that have not fired yet: DDL would change what
+/// they refer to (PG `CheckTableNotInUse`).
+pub fn check_no_pending_events(cx: &ExecContext, snap: &CatalogSnapshot, table: Oid, command: &str) -> Result<()> {
+    if !cx.stmt.deferred.pending_on(table) {
         return Ok(());
-    };
-    let (command, name) = match (snap.relation(table), snap.index(table)) {
-        (Some(relation), _) => (command, relation.name.as_str()),
-        (None, Some(index)) => ("DROP INDEX", index.name.as_str()),
-        (None, None) => (command, ""),
-    };
-    Err(PgError::new(SqlState::OBJECT_IN_USE, format!("cannot {command} \"{name}\" because {why}")))
+    }
+    let name = snap.relation(table).map(|r| r.name.as_str()).unwrap_or_default();
+    Err(PgError::new(
+        SqlState::OBJECT_IN_USE,
+        format!("cannot {command} \"{name}\" because it has pending trigger events"),
+    ))
 }

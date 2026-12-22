@@ -72,17 +72,6 @@ pub enum Flow {
     Return,
 }
 
-/// The construct whose query runs next ([`Interp::opening`]).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum Opening {
-    #[default]
-    Nothing,
-    /// A cursor: the query runs as it is fetched.
-    Cursor,
-    /// A `FOR` loop over a query: its tables stay in use until the loop ends.
-    Loop,
-}
-
 /// The state of one PL/pgSQL call frame.
 pub struct Interp {
     /// Identifies this frame in the thread's active-frame stack.
@@ -112,8 +101,8 @@ pub struct Interp {
     pub atomic: bool,
     /// Bound statements of the function, looked up on first use.
     pub statements: std::cell::OnceCell<Rc<super::hook::KeptStatements>>,
-    /// What the query that runs next is for.
-    pub(super) opening: Opening,
+    /// The query that runs next is a cursor's: note its row positions for `WHERE CURRENT OF`.
+    pub opening_cursor: bool,
     pub retval: Option<(Datum, TypeId)>,
     /// The columns of the row variable `retval` was read from, when RETURN named one.
     pub retval_fields: Option<Vec<(String, TypeId)>>,
@@ -180,7 +169,7 @@ impl Interp {
             is_inline: false,
             atomic: true,
             statements: std::cell::OnceCell::new(),
-            opening: Opening::Nothing,
+            opening_cursor: false,
             retval: None,
             retval_fields: None,
             returned: false,

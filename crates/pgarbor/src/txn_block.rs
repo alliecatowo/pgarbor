@@ -62,7 +62,7 @@
 //! `VACUUM`/`DISCARD ALL`/`CREATE DATABASE` use `prevent_in_transaction_block`.
 //! Statements other than ROLLBACK / ROLLBACK TO / COMMIT / END / ABORT in `Failed` fail with 25P02 BEFORE
 //! they are bound (`check_statement_allowed`).
-use pgarbor_exec::{cursors, large_object};
+use pgarbor_exec::large_object;
 use pgarbor_common::{PgError, Result, Severity, SqlState};
 use pgarbor_core::{CommitOutcome, IsolationLevel, Txn, TxnKind, TxnOptions};
 use pgarbor_exec::after;
@@ -191,14 +191,14 @@ impl Session {
     /// postponed constraint checks, and is a rollback if one fails. The block becomes `Idle` before
     /// anything else can fail.
     pub(crate) fn end_transaction(&mut self, commit: bool) -> Result<CommitOutcome> {
-        let checked = if commit { self.prepare_commit() } else { Ok(()) };
+        let checked = if commit { self.run_deferred().and_then(|()| self.run_on_commit()) } else { Ok(()) };
         let ended = self.end_core_transaction(commit && checked.is_ok(), &[]);
         checked?;
         ended.map(|(outcome, _)| outcome)
     }
 
     pub(crate) fn commit_branch_apply(&mut self, merges: &[pgarbor_core::sequence::SequenceMerge]) -> Result<u64> {
-        let checked = self.prepare_commit();
+        let checked = self.run_deferred().and_then(|()| self.run_on_commit());
         let ended = self.end_core_transaction(checked.is_ok(), merges);
         checked?;
         let (outcome, merged) = ended?;
@@ -206,24 +206,6 @@ impl Session {
             CommitOutcome::Committed { .. } => Ok(merged),
             CommitOutcome::RolledBack => Err(PgError::internal("branch apply transaction rolled back")),
         }
-    }
-
-    /// What a transaction still has to do before it commits. The query of a held cursor may cause more
-    /// deferred events. A failed block has nothing to do: its commit is a rollback.
-    fn prepare_commit(&mut self) -> Result<()> {
-        if self.block == BlockState::Failed {
-            return Ok(());
-        }
-        loop {
-            self.run_deferred()?;
-            if !self.hold_cursors()? {
-                break;
-            }
-        }
-        // Nothing uses the tables that ON COMMIT empties or drops any more.
-        self.portals.close_for_commit();
-        cursors::end_transaction(self.pid());
-        self.run_on_commit()
     }
 
     /// Fire the events the transaction postponed to its commit (xact.c `CommitTransaction`,
@@ -321,7 +303,6 @@ impl Session {
         self.env = self.env.take().map(|env| env.with_committed(None));
         let pid = self.pid();
         large_object::end_transaction(pid);
-        cursors::end_transaction(pid);
         {
             let mut listen = self.listen.borrow_mut();
             if committed {
@@ -367,7 +348,7 @@ impl Session {
     }
 
     /// The core transaction of the current state, for statements that need it.
-    pub(crate) fn current_txn_mut(&mut self) -> Result<&mut Txn> {
+    fn current_txn_mut(&mut self) -> Result<&mut Txn> {
         self.txn.as_mut().ok_or_else(no_txn_err)
     }
 
@@ -487,7 +468,7 @@ impl Session {
         self.current_txn_mut()?.savepoint(name)?;
         self.guc.at_savepoint(name)?;
         self.deferred.savepoint(name);
-        self.portals.cursor_savepoints.push((name.to_owned(), cursors::mark()));
+        self.portals.cursor_savepoints.push(name.to_owned());
         large_object::savepoint(self.pid(), name);
         Ok(command("SAVEPOINT"))
     }
@@ -496,7 +477,7 @@ impl Session {
     fn release_statement(&mut self, name: &str) -> Result<StatementResult> {
         self.require_transaction_block("RELEASE SAVEPOINT")?;
         self.current_txn_mut()?.release_savepoint(name)?;
-        self.portals.unwind_cursors(self.handle.id().0, name, false);
+        self.portals.unwind_cursors(name, false);
         self.deferred.release_savepoint(name);
         large_object::release(self.pid(), name);
         self.guc.at_release(name)?;
@@ -508,7 +489,7 @@ impl Session {
         self.require_transaction_block("ROLLBACK TO SAVEPOINT")?;
         let wrote = self.current_txn_mut()?.has_written();
         self.current_txn_mut()?.rollback_to_savepoint(name)?;
-        self.portals.unwind_cursors(self.handle.id().0, name, true);
+        self.portals.unwind_cursors(name, true);
         self.deferred.rollback_to_savepoint(name);
         large_object::rollback_to(self.pid(), name);
         self.block = BlockState::InBlock;

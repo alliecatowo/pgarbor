@@ -1,6 +1,6 @@
 //! Cursors (portals opened by SQL `DECLARE` or PL/pgSQL `OPEN`), shared by both so a refcursor returned
-//! from a function can be fetched with SQL `FETCH`. A query runs only as far as its cursor has been read
-//! ([`Unfetched`]), and the rows read so far are kept for going back; positioning follows PG `PortalRunFetch` / `PortalRunSelect` exactly (`atStart` / `atEnd` / current
+//! from a function can be fetched with SQL `FETCH`. Results are materialized when the cursor opens, but for a
+//! query that locks rows ([`Unfetched`]); positioning follows PG `PortalRunFetch` / `PortalRunSelect` exactly (`atStart` / `atEnd` / current
 //! row), including the NO SCROLL rule (`cursor can only scan forward`, 55000).
 //!
 //! The registry is per backend (`EngineServices::backend_pid`). A cursor belongs to the transaction
@@ -31,15 +31,10 @@ pub struct Portal {
     pub cur: usize,
     pub no_scroll: bool,
     pub scroll: bool,
-    /// All its rows have been read, and it outlives the transaction that opened it.
-    pub held: bool,
-    /// A PL/pgSQL loop reads it: it is held when a procedure ends the transaction inside the loop.
-    pub pinned: bool,
+    pub holdable: bool,
     pub binary: bool,
     /// Transaction that created the cursor.
     pub txn_id: u64,
-    /// Position in the order of opening ([`mark`]).
-    serial: u64,
     /// Source text (`pg_cursors.statement`).
     pub statement: String,
     pub creation_ms: i64,
@@ -48,11 +43,9 @@ pub struct Portal {
     pub rest: Rc<RefCell<Rest>>,
 }
 
-/// The query of an open cursor, which runs only as far as the cursor has been read. It keeps the snapshot
-/// it was opened with, but each FETCH runs it under the role and the settings of that moment, so a row
-/// security policy that names `current_user` means the role that fetches. The rows of a locking clause are
-/// locked as they are fetched too: until then others may lock, change or delete them, and a row its own
-/// transaction rewrites is passed over.
+/// The query of a cursor with a locking clause. PostgreSQL locks its rows as they are fetched: until then
+/// others may lock, change or delete them, and a row its own transaction rewrites is passed over. So the
+/// query runs only as far as the cursor has been read. Such a cursor cannot go back or be held.
 pub struct Unfetched {
     stream: PlanStream,
     params: Vec<Datum>,
@@ -96,7 +89,6 @@ pub struct Fetched {
 pub enum Rest {
     #[default]
     Nothing,
-    /// Kept when it has ended too: until the cursor is closed, its tables are in use ([`crate::in_use`]).
     Query(Unfetched),
     /// The query failed, or is running (PG `PORTAL_FAILED`, `PORTAL_ACTIVE`).
     Unusable,
@@ -105,15 +97,6 @@ pub enum Rest {
 impl Rest {
     pub fn new(query: Option<Unfetched>) -> Rest {
         query.map_or(Rest::Nothing, Rest::Query)
-    }
-
-    /// All rows have been read.
-    pub fn has_ended(&self) -> bool {
-        match self {
-            Rest::Nothing => true,
-            Rest::Query(query) => query.stream.is_done(),
-            Rest::Unusable => false,
-        }
     }
 
     /// Read the next `n` rows of cursor `name`. While its query runs, and for good if it fails, the cursor
@@ -129,7 +112,7 @@ impl Rest {
             }
             Rest::Query(mut query) => {
                 let fetched = if n == 0 { Fetched::default() } else { query.next(cx, n)? };
-                rest.replace(Rest::Query(query));
+                rest.replace(if query.stream.is_done() { Rest::Nothing } else { Rest::Query(query) });
                 Ok(fetched)
             }
         }
@@ -150,25 +133,6 @@ pub fn advance(cx: &mut ExecContext, name: &str, dir: Direction, count: i64) -> 
         Rc::make_mut(&mut p.positions).0.extend(fetched.positions);
         Ok(())
     })
-}
-
-/// Before a procedure ends its transaction: read the rest of the cursors its loops are reading, which go on
-/// in the next one (PG `HoldPinnedPortals`).
-pub(crate) fn hold_pinned(cx: &mut ExecContext) -> Result<()> {
-    let (pid, txn_id) = (cx.se.services.backend_pid(), cx.txn.txn_id());
-    prune(pid, txn_id);
-    let pinned = |(at, name): &(i32, String), p: &Portal| (*at == pid && p.pinned && !p.held).then(|| name.clone());
-    let mut names: Vec<String> = REGISTRY.with(|r| r.borrow().iter().filter_map(|(key, p)| pinned(key, p)).collect());
-    names.sort_unstable();
-    for name in names {
-        advance(cx, &name, Direction::Forward, ALL)?;
-        with_portal(pid, txn_id, &name, |p| {
-            p.held = true;
-            p.rest.replace(Rest::Nothing);
-            Ok(())
-        })?;
-    }
-    Ok(())
 }
 
 /// The table rows behind each row of a cursor, for `WHERE CURRENT OF`: entry 0 is the state before
@@ -221,21 +185,14 @@ pub fn current_row(ex: &mut Executor, args: &[BoundExpr]) -> Result<Option<u64>>
     let table_name = ex.cx.se.env.snapshot().relation(table).map(|r| r.name.to_string()).unwrap_or_default();
     let (pid, txn_id) = (ex.cx.se.services.backend_pid(), ex.cx.txn.txn_id());
     if exists(pid, txn_id, &name) {
-        return with_portal(pid, txn_id, &name, |p| match p.held {
-            true => Err(held_over(&name)),
-            false => p.positions.row_of(&name, p.cur, table, &table_name),
-        });
+        return with_portal(pid, txn_id, &name, |p| p.positions.row_of(&name, p.cur, table, &table_name));
     }
     let place = PLACES.with(|p| p.borrow().get(&(pid, name.clone())).and_then(Weak::upgrade));
     let place = place.ok_or_else(|| missing(&name))?;
     if place.held.get() {
-        return Err(held_over(&name));
+        return Err(cursor_state(format!("cursor \"{name}\" is held from a previous transaction")));
     }
     place.positions.borrow().row_of(&name, place.cur.get(), table, &table_name)
-}
-
-fn held_over(name: &str) -> PgError {
-    cursor_state(format!("cursor \"{name}\" is held from a previous transaction"))
 }
 
 fn cursor_state(message: String) -> PgError {
@@ -278,11 +235,9 @@ impl Portal {
             cur: 0,
             no_scroll: false,
             scroll: false,
-            held: false,
-            pinned: false,
+            holdable: false,
             binary: false,
             txn_id,
-            serial: 0,
             statement: String::new(),
             creation_ms: 0,
             positions: Rc::default(),
@@ -474,14 +429,13 @@ pub enum Direction {
 
 thread_local! {
     static REGISTRY: RefCell<HashMap<(i32, String), Portal>> = RefCell::new(HashMap::new());
-    static OPENED: Cell<u64> = const { Cell::new(0) };
     static UNNAMED: RefCell<HashMap<i32, u32>> = RefCell::new(HashMap::new());
 }
 
 /// Drop the cursors of `pid` that do not survive into transaction `txn_id`.
 fn prune(pid: i32, txn_id: u64) {
     REGISTRY.with(|r| {
-        r.borrow_mut().retain(|(p, _), portal| *p != pid || portal.held || portal.txn_id == txn_id);
+        r.borrow_mut().retain(|(p, _), portal| *p != pid || portal.holdable || portal.txn_id == txn_id);
     });
 }
 
@@ -492,7 +446,7 @@ pub fn exists(pid: i32, txn_id: u64, name: &str) -> bool {
 }
 
 /// Register a new cursor; `in_use_msg` = PL/pgSQL wording (`already in use`) else SQL (`already exists`).
-pub fn open(pid: i32, txn_id: u64, mut portal: Portal, in_use_msg: bool) -> Result<()> {
+pub fn open(pid: i32, txn_id: u64, portal: Portal, in_use_msg: bool) -> Result<()> {
     prune(pid, txn_id);
     REGISTRY.with(|r| {
         let mut m = r.borrow_mut();
@@ -505,10 +459,6 @@ pub fn open(pid: i32, txn_id: u64, mut portal: Portal, in_use_msg: bool) -> Resu
             };
             return Err(PgError::new(SqlState::from_code("42P03").unwrap_or(SqlState::DUPLICATE_OBJECT), msg));
         }
-        portal.serial = OPENED.with(|n| {
-            n.set(n.get() + 1);
-            n.get()
-        });
         m.insert(key, portal);
         Ok(())
     })
@@ -541,19 +491,25 @@ pub fn close_all(pid: i32) {
     REGISTRY.with(|r| r.borrow_mut().retain(|(p, _), _| *p != pid));
 }
 
-/// The transaction of `pid` ends: only cursors that are held stay open.
-pub fn end_transaction(pid: i32) {
-    REGISTRY.with(|r| r.borrow_mut().retain(|(p, _), portal| *p != pid || portal.held));
+/// Transaction end: non-holdable cursors go; an abort also drops holdable cursors created in it.
+pub fn end_transaction(pid: i32, txn_id: u64, committed: bool) {
+    REGISTRY.with(|r| {
+        r.borrow_mut().retain(|(p, _), portal| {
+            if *p != pid {
+                return true;
+            }
+            if !portal.holdable {
+                return false;
+            }
+            committed || portal.txn_id != txn_id
+        })
+    });
 }
 
-/// The last cursor opened so far, for [`unwind`].
-pub fn mark() -> u64 {
-    OPENED.with(Cell::get)
-}
-
-/// A subtransaction that began at `mark` has rolled back: the cursors opened in it are gone.
-pub fn unwind(pid: i32, mark: u64) {
-    REGISTRY.with(|r| r.borrow_mut().retain(|(p, _), portal| *p != pid || portal.serial <= mark));
+/// Make holdable cursors independent of their transaction after it committed.
+pub fn list(pid: i32, txn_id: u64) -> Vec<Portal> {
+    prune(pid, txn_id);
+    REGISTRY.with(|r| r.borrow().iter().filter(|((p, _), _)| *p == pid).map(|(_, v)| v.clone()).collect())
 }
 
 /// Next `<unnamed portal N>` name of this backend.

@@ -33,7 +33,7 @@ use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use pgarbor_sql::ir::{BoundDrop, BoundTruncate};
 
-use crate::after::check_not_in_use;
+use crate::after::check_no_pending_events;
 use crate::context::ExecContext;
 use crate::ddl_driver::{run_ddl, run_shared_ddl};
 use crate::ddl_followup::run_followups;
@@ -169,7 +169,7 @@ pub fn exec_truncate(cx: &mut ExecContext, t: &BoundTruncate) -> Result<ExecResu
         let name = relation_name(snap, oid)?;
         lock_for_truncate(cx, &name, oid)?;
         truncate_perm(cx, oid)?;
-        check_not_in_use(cx, snap, oid, "TRUNCATE")?;
+        check_no_pending_events(cx, snap, oid, "TRUNCATE")?;
         rels.push(oid);
     }
 
@@ -193,7 +193,7 @@ pub fn exec_truncate(cx: &mut ExecContext, t: &BoundTruncate) -> Result<ExecResu
                 lock_for_truncate(cx, &name, child)?;
                 cx.notice(notice(format!("truncate cascades to table \"{name}\"")));
                 truncate_perm(cx, child)?;
-                check_not_in_use(cx, snap, child, "TRUNCATE")?;
+                check_no_pending_events(cx, snap, child, "TRUNCATE")?;
                 rels.push(child);
             }
         }
