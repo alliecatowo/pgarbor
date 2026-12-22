@@ -199,6 +199,20 @@ fn alter_column_type_tree(
             "type of inherited column \"{column}\" must be changed in child tables too"
         )));
     }
+    // A child column that is also inherited from a parent outside this tree keeps that parent's type.
+    for child in &below {
+        let Some(rel) = snap.relation(*child) else { continue };
+        let parents_here = std::iter::once(&table)
+            .chain(&below)
+            .filter(|p| snap.inheritance_children(**p).contains(child))
+            .count();
+        if rel.column_by_name(column).is_some_and(|c| usize::try_from(c.inh_count).is_ok_and(|n| n > parents_here)) {
+            return Err(invalid_table_definition(format!(
+                "cannot alter inherited column \"{column}\" of relation \"{}\"",
+                rel.name
+            )));
+        }
+    }
     // The bound USING expression reads rows in the parent's column layout.
     if *needs_rewrite && using.is_some() {
         if let Some(parent) = snap.relation(table) {
