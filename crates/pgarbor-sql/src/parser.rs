@@ -1935,8 +1935,24 @@ fn operator_name_follows(out: &[TokenWithSpan]) -> bool {
 fn values_subqueries(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     let word = |i: usize, w: &str| bare_word(&toks[i].token).as_deref() == Some(w);
     let significant: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
-    let mut opens = Vec::new();
-    let mut closes = Vec::new();
+    // The matching `)` of every `(`, and the parentheses to rewrite, all indexed by token: a statement
+    // may hold thousands of these subqueries.
+    let mut close_of = vec![None; toks.len()];
+    let mut unclosed = Vec::new();
+    for (i, t) in toks.iter().enumerate() {
+        match t.token {
+            Token::LParen => unclosed.push(i),
+            Token::RParen => {
+                if let Some(open) = unclosed.pop() {
+                    close_of[open] = Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut opens = vec![false; toks.len()];
+    let mut closes = vec![false; toks.len()];
+    let mut rewrites = 0usize;
     for w in significant.windows(4) {
         let (before, open, first, row) = (w[0], w[1], w[2], w[3]);
         let expression_position = matches!(
@@ -1948,34 +1964,26 @@ fn values_subqueries(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
         if !expression_position || !matches!(toks[open].token, Token::LParen) || !values {
             continue;
         }
-        let mut depth = 0usize;
-        let close = (open..toks.len()).find(|&i| {
-            match toks[i].token {
-                Token::LParen => depth += 1,
-                Token::RParen => depth -= 1,
-                _ => {}
-            }
-            depth == 0
-        });
-        if let Some(close) = close {
-            opens.push(open);
-            closes.push(close);
+        if let Some(close) = close_of[open] {
+            opens[open] = true;
+            closes[close] = true;
+            rewrites += 1;
         }
     }
-    if opens.is_empty() {
+    if rewrites == 0 {
         return toks;
     }
-    let mut out = Vec::with_capacity(toks.len() + opens.len() * 16);
+    let mut out = Vec::with_capacity(toks.len() + rewrites * 16);
     for (i, t) in toks.iter().enumerate() {
         let span = t.span;
         let at = |token| TokenWithSpan::new(token, span);
         let space = || at(Token::Whitespace(sqlparser::tokenizer::Whitespace::Space));
-        if closes.contains(&i) {
+        if closes[i] {
             out.extend([at(Token::RParen), space(), at(Token::make_keyword("AS")), space()]);
             out.push(at(Token::make_word("*VALUES*", Some('"'))));
         }
         out.push(t.clone());
-        if opens.contains(&i) {
+        if opens[i] {
             out.extend([at(Token::make_keyword("SELECT")), space(), at(Token::Mul), space()]);
             out.extend([at(Token::make_keyword("FROM")), space(), at(Token::LParen)]);
         }
@@ -7135,6 +7143,18 @@ mod tests {
         let stmts = parse("SELECT (1, 2) < ANY (VALUES (1, 3), (0, 9)) AS ra, (1, 2) = ALL (VALUES (1, NULL::int)) AS rd")
             .expect("parse");
         assert_eq!(stmts.len(), 1);
+    }
+
+    #[test]
+    fn scalar_values_rewrite_is_linear_in_wide_statements() {
+        let rows = 40_000;
+        let sql = format!("VALUES {}", vec!["(1 + (VALUES (1 + (VALUES (2)))))"; rows].join(", "));
+        let toks = Tokenizer::new(&PostgreSqlDialect {}, &sql).tokenize_with_location().expect("tokens");
+        let started = std::time::Instant::now();
+        let out = values_subqueries(toks);
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
+        let added = out.iter().filter(|t| bare_word(&t.token).as_deref() == Some("FROM")).count();
+        assert_eq!(added, rows * 2);
     }
 
     #[test]
