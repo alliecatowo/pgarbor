@@ -381,19 +381,23 @@ fn check_recursive_clauses(q: &Query, pos: Option<u32>) -> Result<()> {
 }
 
 /// Bind a `WITH` clause: pushes a `CteFrame` on `b.cte_frames` (the caller pops it with
-/// [`pop_with`] after the main body is bound), analyzes every CTE in dependency order for
-/// RECURSIVE, and returns the bound CTEs in written order. `top_level` is true when the owning
+/// [`pop_with`] after the main body is bound), analyzes every CTE and returns the bound CTEs in written
+/// order; for RECURSIVE each comes after those it reads, as PG sorts them (`TopologicalSort`). `top_level` is true when the owning
 /// statement is the outermost one (data-modifying CTEs allowed). Uses `select::bind_query` for
 /// query bodies and `dispatch::bind_inner_statement` for DML bodies.
 pub fn bind_with(b: &mut Binder, with: &With, top_level: bool) -> Result<Vec<BoundCte>> {
     let folded = cte_search::fold(with);
-    let with: &With = &folded;
-    let names = bind_names(b, with)?;
-    let n = with.cte_tables.len();
-    let mut order: Vec<usize> = (0..n).collect();
-    let max_restarts = n.saturating_mul(n).saturating_add(1);
-    let mut restarts = 0usize;
+    let written: &With = &folded;
+    let written_names = bind_names(b, written)?;
+    let n = written.cte_tables.len();
+    // `(reader, read)`: found when a reader is analyzed before what it reads.
+    let mut reads: Vec<(usize, usize)> = Vec::new();
     loop {
+        let order = dependency_order(n, &reads).map_err(|stuck| {
+            not_impl("mutual recursion between WITH items", b.pos_span(written.cte_tables[stuck].alias.name.span))
+        })?;
+        let with = &With { cte_tables: order.iter().map(|&i| written.cte_tables[i].clone()).collect(), ..written.clone() };
+        let names: Vec<String> = order.iter().map(|&i| written_names[i].clone()).collect();
         let mark = take_mark(b);
         b.cte_frames.push(CteFrame { names: names.clone(), ..CteFrame::default() });
         let frame = b.cte_frames.len() - 1;
@@ -404,7 +408,7 @@ pub fn bind_with(b: &mut Binder, with: &With, top_level: bool) -> Result<Vec<Bou
                 }
             }
         }
-        match analyze_all(b, with, top_level, &names, &order, frame) {
+        match analyze_all(b, with, top_level, &names, frame) {
             Ok(bound) => return Ok(bound),
             Err(Attempt::Fail(e)) => {
                 rewind(b, &mark);
@@ -412,35 +416,27 @@ pub fn bind_with(b: &mut Binder, with: &With, top_level: bool) -> Result<Vec<Bou
             }
             Err(Attempt::Need { current, needed }) => {
                 rewind(b, &mark);
-                restarts += 1;
-                if restarts > max_restarts {
-                    let pos = b.pos_span(with.cte_tables[current].alias.name.span);
-                    return Err(not_impl("mutual recursion between WITH items", pos));
-                }
-                if !move_before(&mut order, needed, current) {
+                let found = (order[current], order[needed]);
+                if reads.contains(&found) {
                     return Err(PgError::internal("cte: cannot order WITH items"));
                 }
+                reads.push(found);
             }
         }
     }
 }
 
-/// Move `item` (currently after `before`) in front of `before`.
-fn move_before(order: &mut Vec<usize>, item: usize, before: usize) -> bool {
-    let from = match order.iter().position(|&x| x == item) {
-        Some(p) => p,
-        None => return false,
-    };
-    let to = match order.iter().position(|&x| x == before) {
-        Some(p) => p,
-        None => return false,
-    };
-    if from <= to {
-        return false;
+/// The WITH items `0..n` so that each comes after those it reads: the first one that can come next trades places
+/// with the one that stands there. `Err` is an item in whose place none can come.
+fn dependency_order(n: usize, reads: &[(usize, usize)]) -> std::result::Result<Vec<usize>, usize> {
+    let mut order: Vec<usize> = (0..n).collect();
+    for at in 0..n {
+        let rest = &order[at..];
+        let next = rest.iter().position(|item| !reads.iter().any(|(reader, read)| reader == item && rest.contains(read)));
+        let next = at + next.ok_or(order[at])?;
+        order.swap(at, next);
     }
-    let v = order.remove(from);
-    order.insert(to, v);
-    true
+    Ok(order)
 }
 
 /// Consume the pending-sibling request if it is for the frame at index `frame`.
@@ -460,34 +456,18 @@ fn analyze_all(
     with: &With,
     top_level: bool,
     names: &[String],
-    order: &[usize],
     frame: usize,
 ) -> std::result::Result<Vec<BoundCte>, Attempt> {
-    let n = with.cte_tables.len();
-    let mut slots: Vec<Option<BoundCte>> = Vec::with_capacity(n);
-    for _ in 0..n {
-        slots.push(None);
-    }
-    for &i in order {
+    let mut out = Vec::with_capacity(with.cte_tables.len());
+    for i in 0..with.cte_tables.len() {
         match analyze_one(b, with, top_level, names, i) {
-            Ok(bc) => {
-                if let Some(slot) = slots.get_mut(i) {
-                    *slot = Some(bc);
-                }
-            }
+            Ok(bound) => out.push(bound),
             Err(e) => {
                 return Err(match take_need(b, frame) {
                     Some(needed) => Attempt::Need { current: i, needed },
                     None => Attempt::Fail(e),
                 });
             }
-        }
-    }
-    let mut out = Vec::with_capacity(n);
-    for slot in slots {
-        match slot {
-            Some(bc) => out.push(bc),
-            None => return Err(Attempt::Fail(PgError::internal("cte: WITH item was not analyzed"))),
         }
     }
     Ok(out)
