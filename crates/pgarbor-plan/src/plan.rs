@@ -299,6 +299,13 @@ impl PlanNode {
             NodeKind::ModifyTable(n) => vec![&mut n.input],
         }
     }
+    /// [`PlanNode::children_mut`], each with the number of nested loops whose inner side holds it when
+    /// `loops` of them hold this node. That is the `levels_up` of an `OuterRef` that must skip them all.
+    pub(crate) fn children_mut_in_loops(&mut self, loops: u32) -> impl Iterator<Item = (&mut PlanNode, u32)> {
+        let is_loop = matches!(self.kind, NodeKind::NestedLoop(_));
+        let deeper = move |i: usize| loops + u32::from(is_loop && i == 1);
+        self.children_mut().into_iter().enumerate().map(move |(i, child)| (child, deeper(i)))
+    }
 }
 
 /// Node variants (module docs for the row layout of each).
