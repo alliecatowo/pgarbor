@@ -38,9 +38,10 @@ use pgarbor_catalog::ddl::spec::{ColumnSpec, ConstraintSpecKind, CreateTableSpec
 use pgarbor_catalog::model::acl_mode;
 use pgarbor_catalog::model::constraint::ConstraintKind;
 use pgarbor_catalog::model::relation::{GeneratedKind, Persistence, RelKind};
-use pgarbor_catalog::{CatalogTxn, DropBehavior, FollowUp};
+use pgarbor_catalog::{CatalogTxn, DropBehavior, FollowUp, StoredExpr};
 use pgarbor_common::{Oid, PgError, Result};
-use pgarbor_sql::ir::{AlterRelKeyword, AlterTableCmd, BoundAlterTable};
+use pgarbor_plan::inherit::{attribute_map, map_columns};
+use pgarbor_sql::ir::{AlterRelKeyword, AlterTableCmd, BoundAlterTable, BoundExpr, ExprKind};
 
 use crate::after::check_no_pending_events;
 use crate::context::ExecContext;
@@ -177,55 +178,71 @@ fn alter_column_type_tree(
     only: bool,
     rewrites: &mut Vec<(Oid, ColumnRewrite)>,
 ) -> Result<()> {
-    let AlterTableCmd::AlterColumnType { column, using, needs_rewrite, .. } = cmd else {
+    let AlterTableCmd::AlterColumnType { column, using, needs_rewrite, new_default, inheritor_defaults, .. } = cmd else {
         return Err(PgError::internal("not an ALTER COLUMN TYPE command"));
     };
-    let snap = ddl.snapshot()?;
-    let below = snap.inheritance_tree(table).into_iter().skip(1).collect::<Vec<_>>();
+    let below = ddl.inheritors_with_parents(table)?;
     if only && !below.is_empty() {
         return Err(invalid_table_definition(format!(
             "type of inherited column \"{column}\" must be changed in child tables too"
         )));
     }
-    // The bound USING expression reads rows in the parent's column layout.
-    if *needs_rewrite && using.is_some() {
-        if let Some(parent) = snap.relation(table) {
-            let differs = below.iter().filter_map(|c| snap.relation(*c)).any(|child| {
-                parent.columns.iter().any(|p| {
-                    !p.dropped && child.column_by_name(&p.name).is_none_or(|c| c.attnum != p.attnum)
-                })
-            });
-            if differs {
-                return Err(PgError::unimplemented(
-                    "EXE-33",
-                    "ALTER COLUMN TYPE on inheritors whose column order differs from the parent",
-                ));
-            }
+    let snap = ddl.snapshot()?;
+    let using = using.as_ref().filter(|_| *needs_rewrite);
+    let mut children = Vec::with_capacity(below.len());
+    for (child, parents) in below {
+        let (Some(parent), Some(rel)) = (snap.relation(table), snap.relation(child)) else {
+            return Err(PgError::internal(format!("relation {child} missing during ALTER TABLE")));
+        };
+        let sources = rel.column_by_name(column).map_or(0, |c| usize::try_from(c.inh_count).unwrap_or(0));
+        if sources > parents {
+            return Err(invalid_table_definition(format!(
+                "cannot alter inherited column \"{column}\" of relation \"{}\"",
+                rel.name
+            )));
         }
+        // The bound USING expression reads rows in the parent's column layout.
+        let expr = match using {
+            Some(e) => Some(using_for_inheritor(e, &attribute_map(parent, rel))?),
+            None => None,
+        };
+        let default = inheritor_defaults.iter().find(|(oid, _)| *oid == child).map(|(_, d)| Some(d.clone()));
+        children.push((child, expr, default));
     }
-    alter_column_type_one(ddl, table, cmd, rewrites)?;
-    for child in below {
-        alter_column_type_one(ddl, child, cmd, rewrites)?;
+    alter_column_type_one(ddl, table, cmd, using.cloned(), new_default.clone(), rewrites)?;
+    for (child, expr, default) in children {
+        alter_column_type_one(ddl, child, cmd, expr, default, rewrites)?;
     }
     Ok(())
+}
+
+/// The USING expression of the parent over the rows of an inheritor. A whole-row reference has the
+/// parent's row type, which the inheritor's rows do not have.
+fn using_for_inheritor(using: &BoundExpr, map: &[Option<i16>]) -> Result<BoundExpr> {
+    let mut whole_row = false;
+    let mapped = map_columns(using.clone(), 1, map)?.transform(&mut |e: BoundExpr| -> Result<BoundExpr> {
+        whole_row |= matches!(&e.kind, ExprKind::Column(c) if c.levels_up == 0 && c.attnum == 0);
+        Ok(e)
+    })?;
+    if whole_row {
+        return Err(PgError::new(
+            pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED,
+            "cannot convert whole-row table reference",
+        )
+        .with_detail("USING expression contains a whole-row table reference."));
+    }
+    Ok(mapped)
 }
 
 fn alter_column_type_one(
     ddl: &mut CatalogTxn<'_>,
     table: Oid,
     cmd: &AlterTableCmd,
+    using: Option<BoundExpr>,
+    default: Option<Option<StoredExpr>>,
     rewrites: &mut Vec<(Oid, ColumnRewrite)>,
 ) -> Result<()> {
-    let AlterTableCmd::AlterColumnType {
-        column,
-        new_type,
-        new_collation,
-        new_ndims,
-        using,
-        new_default,
-        needs_rewrite,
-    } = cmd
-    else {
+    let AlterTableCmd::AlterColumnType { column, new_type, new_collation, new_ndims, needs_rewrite, .. } = cmd else {
         return Err(PgError::internal("not an ALTER COLUMN TYPE command"));
     };
     let old_missing = if *needs_rewrite {
@@ -236,12 +253,11 @@ fn alter_column_type_one(
     } else {
         None
     };
-    ddl.alter_column_type(table, column, *new_type, *new_collation, *new_ndims, new_default.clone(), *needs_rewrite)?;
+    ddl.alter_column_type(table, column, *new_type, *new_collation, *new_ndims, default, *needs_rewrite)?;
     if *needs_rewrite {
         let (attnum, _) = column_info(ddl, table, column)?;
-        let expr = using
-            .clone()
-            .ok_or_else(|| PgError::internal("ALTER COLUMN TYPE needs a row rewrite but has no USING expression"))?;
+        let expr =
+            using.ok_or_else(|| PgError::internal("ALTER COLUMN TYPE needs a row rewrite but has no USING expression"))?;
         rewrites.push((table, ColumnRewrite::Using { attnum, expr, old_missing }));
     }
     Ok(())
@@ -416,7 +432,7 @@ mod tests {
     use crate::context::{NoGuc, NoServices, SessionEnv};
     use crate::memtxn::MemTxn;
     use pgarbor_catalog::ddl::spec::{ConstraintSpec, ConstraintSpecKind};
-    use pgarbor_catalog::{testing, CatalogEnv, RelKind, StoredExpr};
+    use pgarbor_catalog::{testing, CatalogEnv, RelKind};
     use pgarbor_common::SqlState;
     use pgarbor_types::context::IoConfig;
     use pgarbor_types::TypeId;
@@ -612,6 +628,7 @@ mod tests {
                 new_ndims: 0,
                 using: None,
                 new_default: None,
+                inheritor_defaults: Vec::new(),
                 needs_rewrite: false,
             }],
         );

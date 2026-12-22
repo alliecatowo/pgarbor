@@ -432,6 +432,8 @@ pub enum AlterTableCmd {
         new_ndims: i32,
         using: Option<BoundExpr>,
         new_default: Option<Option<StoredExpr>>,
+        /// The own default of each inheritor that has one, converted to the new type.
+        inheritor_defaults: Vec<(Oid, StoredExpr)>,
         needs_rewrite: bool,
     },
     /// `set_column_default(table, column, expr)` (`None` = DROP DEFAULT).
