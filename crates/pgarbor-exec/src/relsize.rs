@@ -14,7 +14,8 @@ use pgarbor_catalog::vrel::{self, ScanContext, ScanRequest};
 use pgarbor_catalog::{builtin, CatalogEnv};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::physical::{
-    btree_pages, needs_toast_table, toast_chunks, toast_pages, tuple_size, value_size, HeapLayout, PAGE_SIZE,
+    btree_pages, needs_toast_table, toast_chunks, toast_pages, tuple_size, value_size, HeapLayout,
+    StoredColumn, PAGE_SIZE,
 };
 use pgarbor_types::{Datum, TypeId};
 
@@ -100,8 +101,9 @@ fn table_pages(ex: &mut Executor, oid: Oid) -> Result<Pages> {
         return catalog_pages(ex, oid);
     }
     let td = tabledesc::build_table_desc(ex.se(), oid)?;
-    let types: Vec<TypeId> = td.cols.iter().map(|c| c.ty).collect();
-    let live: Vec<TypeId> = td.cols.iter().filter(|c| !c.dropped).map(|c| c.ty).collect();
+    // Each column's `attstorage` decides what may be compressed or moved out of the row.
+    let columns: Vec<StoredColumn> = td.cols.iter().map(StoredColumn::from).collect();
+    let live: Vec<StoredColumn> = td.cols.iter().filter(|c| !c.dropped).map(StoredColumn::from).collect();
     let has_toast = needs_toast_table(&ex.se().env, &live)?;
     let fillfactor = ex.se().env.snapshot().relation(oid).map_or(100, |r| fillfactor(&r.options));
     let mut layout = HeapLayout::new(fillfactor);
@@ -112,9 +114,9 @@ fn table_pages(ex: &mut Executor, oid: Oid) -> Result<Pages> {
     let mut ticks = 0u32;
     while let Some((_, row)) = cursor.next(ex, &td, None)? {
         ex.tick(&mut ticks)?;
-        layout.place(tuple_size(&ex.se().env, &types, &row)?);
+        layout.place(tuple_size(&ex.se().env, &columns, &row)?);
         if has_toast {
-            chunks += toast_chunks(&ex.se().env, &types, &row)?;
+            chunks += toast_chunks(&ex.se().env, &columns, &row)?;
         }
         for (i, total) in keys.iter_mut().enumerate() {
             if let Some(size) = entry_size(ex, &td, i, &row)? {
