@@ -435,7 +435,7 @@ pub struct IndexSpec {
     pub predicate: Option<StoredExpr>,
     pub options: Vec<String>,
     pub if_not_exists: bool,
-    /// Accepted and ignored (`CREATE INDEX CONCURRENTLY` behaves as a plain build).
+    /// Refused for partitioned tables; the executor commits the index before it builds it.
     pub concurrently: bool,
     /// `ON ONLY table`: do not create the index on the partitions of a partitioned table.
     pub only: bool,

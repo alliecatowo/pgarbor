@@ -233,6 +233,9 @@ impl<'a> CatalogTxn<'a> {
                     return Err(not_grantable(&i.name, "an index"));
                 }
                 if let Some(r) = snap.relation(oid) {
+                    if r.kind == RelKind::Toast {
+                        return Err(PgError::unimplemented("CAT-49", "privileges on a TOAST table"));
+                    }
                     return Err(errors::system_catalog_permission(&r.name));
                 }
                 if let Some(s) = snap.sequence(oid) {

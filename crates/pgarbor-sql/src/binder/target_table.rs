@@ -163,7 +163,10 @@ pub fn open_target_table(
             };
             return Err(reject(SqlState::FEATURE_NOT_SUPPORTED, msg, pos));
         }
-        RelKind::Index | RelKind::PartitionedIndex | RelKind::Sequence | RelKind::CompositeType | RelKind::Toast => {
+        RelKind::Toast => {
+            return Err(reject(SqlState::WRONG_OBJECT_TYPE, format!("cannot change TOAST relation \"{}\"", rel.name), pos));
+        }
+        RelKind::Index | RelKind::PartitionedIndex | RelKind::Sequence | RelKind::CompositeType => {
             return Err(reject(SqlState::WRONG_OBJECT_TYPE, format!("\"{}\" is not a table", rel.name), pos));
         }
     }

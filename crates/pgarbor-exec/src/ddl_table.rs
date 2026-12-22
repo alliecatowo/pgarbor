@@ -68,6 +68,7 @@ pub fn exec_create_table(cx: &mut ExecContext, spec: &CreateTableSpec) -> Result
     let (created, outcome) = run_ddl(cx, |ddl| ddl.create_table(spec))?;
     let mut follow_ups = outcome.follow_ups;
     if let Some(created) = &created {
+        cx.txn.note_new_storage(created.table, true);
         for seq in &created.sequences {
             let present = follow_ups
                 .iter()
@@ -110,6 +111,12 @@ pub fn exec_alter_table(cx: &mut ExecContext, alter: &BoundAlterTable) -> Result
                 ddl.set_access_method(table, method.as_deref(), default)?;
             } else {
                 apply_command(ddl, table, cmd, alter.only, &mut rewrites)?;
+            }
+        }
+        let widens = |c: &AlterTableCmd| matches!(c, AlterTableCmd::AddColumn { .. } | AlterTableCmd::AlterColumnType { .. });
+        if alter.commands.iter().any(widens) {
+            for member in ddl.snapshot()?.inheritance_tree(table) {
+                ddl.ensure_toast(member)?;
             }
         }
         Ok(())

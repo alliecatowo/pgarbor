@@ -201,6 +201,7 @@ pub struct Txn {
     /// Database trees to create or drop with the commit.
     pub(crate) database_ops: Vec<DatabaseOp>,
     pub(crate) savepoints: Vec<Savepoint>,
+    pub(crate) new_storage: crate::savepoint::NewStorage,
     /// Last subxact id handed out (ids start at 1; 0 = top level).
     pub(crate) last_subxact: u32,
     pub(crate) held_keys: HashMap<Vec<u8>, HeldKey>,
@@ -263,6 +264,7 @@ impl Txn {
             database_ops: Vec::new(),
             overlay: Overlay::new(),
             savepoints: Vec::new(),
+            new_storage: Default::default(),
             last_subxact: 0,
             held_keys: HashMap::new(),
             limits: WaitLimits::default(),

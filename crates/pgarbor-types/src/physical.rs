@@ -323,6 +323,11 @@ pub fn tuple_size(env: &dyn TypeEnv, types: &[TypeId], row: &[Datum]) -> Result<
     toast(env, types, row).map(|(size, _)| size)
 }
 
+/// [`tuple_size`] and [`toast_chunks`] of one row.
+pub fn stored_row(env: &dyn TypeEnv, types: &[TypeId], row: &[Datum]) -> Result<(usize, u64)> {
+    toast(env, types, row)
+}
+
 /// The size of the heap tuple of `row`, and the TOAST chunks of the values moved out of it.
 fn toast(env: &dyn TypeEnv, types: &[TypeId], row: &[Datum]) -> Result<(usize, u64)> {
     /// `TOAST_MAX_CHUNK_SIZE`.

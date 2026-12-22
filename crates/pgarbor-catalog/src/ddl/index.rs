@@ -68,6 +68,8 @@ const TID: Oid = 27;
 const XID: Oid = 28;
 const CID: Oid = 29;
 const OID_TYPE: Oid = 26;
+/// `pg_class`, the catalog a comment on an index belongs to.
+const PG_CLASS: Oid = 1259;
 /// PG INDEX_MAX_KEYS.
 const INDEX_MAX_KEYS: usize = 32;
 
@@ -106,6 +108,7 @@ impl<'a> CatalogTxn<'a> {
                 ));
             }
             RelKind::PartitionedTable => {}
+            RelKind::Toast => return Err(errors::system_catalog_permission(&rel.name)),
             other => {
                 return Err(errors::operation_not_supported_for(
                     &format!("cannot create index on relation \"{}\"", rel.name),
@@ -161,6 +164,66 @@ impl<'a> CatalogTxn<'a> {
             i.valid = valid;
             Ok(())
         })
+    }
+
+    /// First step of REINDEX CONCURRENTLY (PG `index_concurrently_create_copy`): an invalid index like
+    /// `index`, named after it with the suffix `_ccnew`. It backs no constraint.
+    pub fn copy_index(&mut self, index: Oid) -> Result<Oid> {
+        let env = self.env()?;
+        let source = index_of(&env, index)?;
+        let name = naming::choose_relation_name(env.snapshot(), source.namespace, &source.name, None, "ccnew", &[])?;
+        let oid = self.new_oid()?;
+        self.put(CatalogObject::Index(Index {
+            oid,
+            name,
+            primary: false,
+            exclusion: false,
+            immediate: true,
+            clustered: false,
+            valid: false,
+            replident: false,
+            constraint: None,
+            parent: 0,
+            ..source
+        }))?;
+        Ok(oid)
+    }
+
+    /// Last step of REINDEX CONCURRENTLY (PG `index_concurrently_swap` and the drop of the old index):
+    /// `copy` takes the name, the constraint and everything else recorded for `index`, which is removed.
+    pub fn replace_index(&mut self, index: Oid, copy: Oid) -> Result<()> {
+        let env = self.env()?;
+        let source = index_of(&env, index)?;
+        let table = source.table;
+        self.remove(ObjKind::Index, index)?;
+        self.put(CatalogObject::Index(Index { oid: copy, valid: true, ..source }))?;
+        // The constraint of the index, and the foreign keys that use it.
+        let users: Vec<Oid> = self.data().constraints.values().filter(|c| c.index == index).map(|c| c.oid).collect();
+        for constraint in users {
+            self.update_constraint(constraint, |c| {
+                c.index = copy;
+                Ok(())
+            })?;
+        }
+        let comments: Vec<(DescriptionKey, String)> = self
+            .data()
+            .descriptions
+            .iter()
+            .filter(|(k, _)| k.classoid == PG_CLASS && k.objoid == index)
+            .map(|(k, text)| (*k, text.clone()))
+            .collect();
+        for (key, text) in comments {
+            self.set_description(key, None)?;
+            self.set_description(DescriptionKey { objoid: copy, ..key }, Some(&text))?;
+        }
+        self.replace_dependent(&ObjectAddress::relation(index), &ObjectAddress::relation(copy))?;
+        if self.data().stats.contains_key(&table) {
+            self.update_stats(table, |s| {
+                s.indexes.retain(|i| i.index != copy);
+                s.indexes.iter_mut().filter(|i| i.index == index).for_each(|i| i.index = copy);
+            })?;
+        }
+        Ok(())
     }
 
     /// Lower-level index creation shared with constraints: `spec` is a fully validated

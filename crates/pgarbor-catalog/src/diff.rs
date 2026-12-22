@@ -1012,6 +1012,7 @@ mod tests {
             replica_identity: ReplicaIdentity::Default,
             row_security: false,
             force_row_security: false,
+            toast: None,
             policies: Vec::new(),
             rules: Vec::new(),
             foreign: None,

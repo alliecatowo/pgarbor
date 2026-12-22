@@ -58,8 +58,9 @@ impl<'a> RelEstimate<'a> {
         Some(RelEstimate { env, params: st.ctx.param_values.as_deref(), table, pages, tuples, stats })
     }
 
+    /// Pages and entries of an index; `None` when nothing has counted them since it was built.
     pub fn index_size(&self, index: Oid) -> Option<(f64, f64)> {
-        let s = self.stats?.index(index)?;
+        let s = self.stats?.index(index).filter(|s| s.tuples >= 0.0)?;
         Some((f64::from(s.pages.max(1)), f64::from(s.tuples)))
     }
 

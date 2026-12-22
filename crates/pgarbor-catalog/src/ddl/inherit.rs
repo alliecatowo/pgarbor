@@ -677,7 +677,7 @@ impl<'a> CatalogTxn<'a> {
             None => return Err(errors::cache_lookup_failed("relation", oid)),
         };
         self.require_owner(&ObjectAddress::relation(oid))?;
-        if oid < FIRST_NORMAL_OID {
+        if self.is_system_class(oid) {
             return Err(errors::system_catalog_permission(&name));
         }
         match snap.relation(oid) {

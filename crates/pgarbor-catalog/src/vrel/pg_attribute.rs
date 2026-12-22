@@ -205,6 +205,8 @@ fn candidate_relids(snap: &CatalogSnapshot, only: Option<Oid>) -> Vec<Oid> {
         .map(|r| r.oid)
         .collect();
     oids.extend(data.relations.keys().copied());
+    oids.extend(snap.toast_tables().map(|r| r.oid));
+    oids.extend(snap.toast_indexes().map(|i| i.oid));
     oids.extend(data.indexes.keys().copied());
     oids.extend(data.sequences.keys().copied());
     oids.sort_unstable();

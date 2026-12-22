@@ -227,6 +227,13 @@ impl<'a> CatalogTxn<'a> {
     }
 
     /// Modify a persisted relation in place (clone, mutate, write back).
+    /// Whether an existing pg_class entry is built in or belongs to a TOAST table (PG `IsSystemClass`): the
+    /// working data holds every other one.
+    pub(crate) fn is_system_class(&self, oid: Oid) -> bool {
+        let d = &self.data;
+        !(d.relations.contains_key(&oid) || d.indexes.contains_key(&oid) || d.sequences.contains_key(&oid))
+    }
+
     pub fn update_relation(&mut self, oid: Oid, f: impl FnOnce(&mut Relation) -> Result<()>) -> Result<()> {
         let mut r = self
             .data
