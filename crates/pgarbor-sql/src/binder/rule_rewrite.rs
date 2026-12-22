@@ -14,8 +14,8 @@ use super::rule_ddl::{bind_action, bind_qual, NEW_RT, OLD_RT};
 use super::rule_walk::{walk_expr, walk_stmt};
 use super::target_table::DmlKind;
 use crate::ir::{
-    AccessNeeded, Assignment, BoolExpr, BoolOp, BoolTestKind, BooleanTest, BoundExpr, BoundInsert, BoundMerge, BoundQuery,
-    BoundRewritten, BoundSelect, BoundStatement, BoundValues, ColumnOrigin, ExprKind, FromItem, InsertSource,
+    AccessNeeded, Assignment, BoolExpr, BoolOp, BoolTestKind, BooleanTest, BoundCte, BoundExpr, BoundInsert, BoundMerge, BoundQuery,
+    BoundRewritten, BoundSelect, BoundStatement, BoundValues, ColumnOrigin, CteBody, ExprKind, FromItem, InsertSource,
     MergeActionKind, OutputColumn, Overriding, QueryBody, RangeColumn, RangeEntry, RangeKind, RulePrivilege,
     TargetEntry, TargetTable,
 };
@@ -336,12 +336,12 @@ fn check_on_conflict(stmt: &BoundStatement, rel: &Relation) -> Result<()> {
 }
 
 /// The WITH list of a data-modifying statement.
-fn has_with(stmt: &BoundStatement) -> bool {
+fn ctes_of(stmt: &BoundStatement) -> &[BoundCte] {
     match stmt {
-        BoundStatement::Insert(i) => !i.ctes.is_empty(),
-        BoundStatement::Update(u) => !u.ctes.is_empty(),
-        BoundStatement::Delete(d) => !d.ctes.is_empty(),
-        _ => false,
+        BoundStatement::Insert(i) => &i.ctes,
+        BoundStatement::Update(u) => &u.ctes,
+        BoundStatement::Delete(d) => &d.ctes,
+        _ => &[],
     }
 }
 
@@ -497,13 +497,16 @@ fn rewrite_one(
     if !rewritten.is_empty() || !unconditional {
         requires.splice(requires_at..requires_at, needs);
     }
-    if has_with(&stmt) {
+    if !ctes_of(&stmt).is_empty() {
         // Every query would need the WITH list, which must run only once.
         let kept = usize::from(keeps_original && !unconditional);
         if rewritten.len() + kept > 1 {
             return Err(feature("WITH cannot be used in a query that is rewritten by rules into multiple queries"));
         }
-        if added > 0 || (kept > 0 && !conditions.is_empty()) {
+        // A single action carries the list along with the rows it reads. A data-modifying CTE must run
+        // at the top level, whether or not the action reads those rows.
+        let modifies = ctes_of(&stmt).iter().any(|c| matches!(c.body, CteBody::Modify(_)));
+        if (added > 0 && modifies) || (kept > 0 && !conditions.is_empty()) {
             return Err(unsupported("WITH on a statement that rules rewrite"));
         }
     }
@@ -661,8 +664,12 @@ impl Source {
             .map(|t| OutputColumn { name: t.name.clone(), ty: t.expr.ty, origin: None })
             .collect();
         let columns = output.iter().map(|c| RangeColumn { name: c.name.clone(), ty: c.ty, dropped: false }).collect();
+        // The statement's WITH list goes with the rows it produces: references from `sel` keep their
+        // level, and the action that reads the rows runs each CTE once.
+        let mut rows = query_of(QueryBody::Select(Box::new(sel)), output);
+        rows.ctes = ctes_of(stmt).to_vec();
         let entry = RangeEntry {
-            kind: RangeKind::Subquery { query: Box::new(query_of(QueryBody::Select(Box::new(sel)), output)) },
+            kind: RangeKind::Subquery { query: Box::new(rows) },
             alias: "*rule_rows*".to_string(),
             columns,
             lateral: false,
