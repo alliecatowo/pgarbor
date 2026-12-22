@@ -488,6 +488,8 @@ impl CatalogTxn<'_> {
             }
         }
         updated.exprs = exprs.into_iter().map(|(e, _)| e).collect();
+        // The object is made again from its definition, which carries no statistics target.
+        updated.target = None;
         self.put_ext(ExtObject::Statistic(updated))
     }
 

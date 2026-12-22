@@ -188,7 +188,7 @@ fn constraint_row(rel: &'static SystemRel, c: &Constraint, partitioned: bool) ->
     // The constraint a partition got from its parent's index is inheritable; one it had before is not.
     let no_inherit = c.no_inherit
         || match c.kind {
-            ConstraintKind::PrimaryKey | ConstraintKind::Unique | ConstraintKind::Exclusion => c.parent == 0,
+            ConstraintKind::PrimaryKey | ConstraintKind::Unique | ConstraintKind::Exclusion => c.parent == 0 && !c.detached,
             // Foreign keys pass to partitions, never to inheritance children.
             ConstraintKind::ForeignKey => c.parent == 0 && !partitioned,
             _ => false,

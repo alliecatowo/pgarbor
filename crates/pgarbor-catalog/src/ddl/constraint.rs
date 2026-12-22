@@ -408,6 +408,13 @@ impl<'a> CatalogTxn<'a> {
                         )
                         .with_detail(format!("A not-null constraint named \"{}\" already exists for this column.", con.name)));
                     }
+                    // Declared on this table too, an inherited constraint becomes a local one as well.
+                    if !con.is_local {
+                        self.update_constraint(con.oid, |c| {
+                            c.is_local = true;
+                            Ok(())
+                        })?;
+                    }
                 }
                 let (oid, created) =
                     self.ensure_not_null(table, attnum, spec.name.as_deref(), !creating && !not_valid)?;
@@ -689,6 +696,7 @@ impl<'a> CatalogTxn<'a> {
             is_local: true,
             inh_count: 0,
             exclusion_ops: Vec::new(),
+            detached: false,
             no_inherit: true,
             period: false,
             fk: None,
@@ -798,6 +806,7 @@ impl<'a> CatalogTxn<'a> {
             is_local: true,
             inh_count: 0,
             exclusion_ops: p.operators.to_vec(),
+            detached: false,
             no_inherit: true,
             period: false,
             fk: None,
@@ -883,6 +892,7 @@ impl<'a> CatalogTxn<'a> {
             is_local: true,
             inh_count: 0,
             exclusion_ops: Vec::new(),
+            detached: false,
             no_inherit,
             period: false,
             fk: None,
@@ -1136,6 +1146,7 @@ impl<'a> CatalogTxn<'a> {
             is_local: true,
             inh_count: 0,
             exclusion_ops: Vec::new(),
+            detached: false,
             no_inherit: false,
             period: false,
             fk: Some(ForeignKey {
@@ -1315,6 +1326,7 @@ impl<'a> CatalogTxn<'a> {
             is_local: true,
             inh_count: 0,
             exclusion_ops: Vec::new(),
+            detached: false,
             no_inherit: false,
             period: false,
             fk: None,

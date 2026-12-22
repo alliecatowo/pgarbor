@@ -149,3 +149,30 @@ fn a_null_default_under_a_length_conversion_is_stored() {
         vec![vec![text("NULL::character varying[]")], vec![Datum::Null]]
     );
 }
+
+#[test]
+fn domain_view_and_inheritance_catalog_values() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE DOMAIN d AS int[]");
+    execute(&mut s, "CREATE TABLE t (b text COLLATE \"C\", a int NOT NULL)");
+    execute(&mut s, "CREATE VIEW v AS SELECT b FROM t");
+    execute(&mut s, "CREATE TABLE h () INHERITS (t)");
+    execute(&mut s, "ALTER TABLE h ADD NOT NULL a NOT VALID");
+    execute(&mut s, "CREATE STATISTICS st ON a, b FROM t");
+    execute(&mut s, "ALTER STATISTICS st SET STATISTICS 0");
+    execute(&mut s, "ALTER TABLE t ALTER COLUMN a TYPE bigint");
+    assert_eq!(
+        rows(&mut s, "SELECT data_type::text FROM information_schema.domains WHERE domain_name = 'd'"),
+        vec![vec![text("integer[]")]]
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT collation_name::text FROM information_schema.columns WHERE table_name = 'v'"),
+        vec![vec![text("C")]]
+    );
+    assert_eq!(
+        rows(&mut s, "SELECT conislocal FROM pg_constraint WHERE conrelid = 'h'::regclass"),
+        vec![vec![Datum::Bool(true)]]
+    );
+    assert_eq!(rows(&mut s, "SELECT stxstattarget IS NULL FROM pg_statistic_ext"), vec![vec![Datum::Bool(true)]]);
+}

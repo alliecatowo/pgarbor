@@ -645,7 +645,15 @@ impl VirtualRelation for IsDomains {
                 continue;
             }
             let info = registry::type_info(cx.env, dom.oid)?;
-            let t = describe_type_for_info_schema(cx.env, dom.oid, -1)?;
+            let mut t = describe_type_for_info_schema(cx.env, dom.oid, -1)?;
+            // A domain has no element type of its own, so it is never `ARRAY`: PG names a pg_catalog
+            // base type and calls any other USER-DEFINED.
+            let base = registry::type_info(cx.env, info.basetype)?;
+            t.data_type = if base.namespace == oids::PG_CATALOG_NAMESPACE {
+                names::display_name(cx.env, info.basetype)
+            } else {
+                "USER-DEFINED".to_string()
+            };
             let mut b = RowBuilder::new(schema);
             b.set("domain_catalog", d::text(&cx.db))
                 .set("domain_schema", d::text(cx.ns(dom.namespace)?))
@@ -1315,6 +1323,7 @@ mod tests {
                 is_local: true,
                 inh_count: 0,
                 exclusion_ops: Vec::new(),
+                detached: false,
                 no_inherit: false,
                 period: false,
                 fk: None,

@@ -187,9 +187,12 @@ pub fn bind_create_view(b: &mut Binder, stmt: &Statement) -> Result<BoundStateme
     // Unknown-typed output columns resolve to text (PG 10+). The binder normally resolves them
     // already; this is the defensive equivalent for the stored column type.
     let mut columns: Vec<ColumnSpec> = Vec::with_capacity(bq.output.len());
-    for out in &bq.output {
+    let collations = super::order::output_collations(b, &bq);
+    for (out, collation) in bq.output.iter().zip(collations) {
         let ty = if out.ty.oid == oids::UNKNOWN { TypeId::TEXT } else { out.ty };
-        columns.push(ColumnSpec::new(out.name.clone(), ty));
+        let mut column = ColumnSpec::new(out.name.clone(), ty);
+        column.collation = (collation != 0 && collation != oids::INDETERMINATE_COLLATION).then_some(collation);
+        columns.push(column);
     }
 
     let names: Vec<String> = bq.output.iter().map(|c| c.name.clone()).collect();
