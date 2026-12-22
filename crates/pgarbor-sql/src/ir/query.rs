@@ -469,6 +469,33 @@ pub struct BoundCte {
     pub materialized: Option<bool>,
     /// Number of references (>1 forces materialization when unspecified; 0 allowed for DML CTEs).
     pub ref_count: u32,
+    /// The `SEARCH` / `CYCLE` clauses already rewritten into `body`, kept so that a stored definition
+    /// prints as written.
+    pub search_cycle: Option<Box<SearchCycle>>,
+}
+
+/// The `SEARCH` / `CYCLE` clauses of a recursive WITH item. PG `CTESearchClause` / `CTECycleClause`.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub struct SearchCycle {
+    pub search: Option<SearchClause>,
+    pub cycle: Option<CycleClause>,
+}
+
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub struct SearchClause {
+    pub breadth: bool,
+    pub columns: Vec<String>,
+    pub sequence: String,
+}
+
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub struct CycleClause {
+    pub columns: Vec<String>,
+    pub mark: String,
+    pub path: String,
 }
 
 /// A complete query expression (what appears in parentheses, in a view, in INSERT ... SELECT).

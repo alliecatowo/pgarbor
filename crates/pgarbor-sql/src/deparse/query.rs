@@ -144,7 +144,7 @@ use super::expr::{deparse_expr, sort_key, type_display_name};
 use super::{ColumnNamer, DeparseCtx, DeparseOptions, RangeColumns};
 use crate::binder::stored::record_casts;
 use crate::ir::{XmlOp,
-    BoundCte, BoundExpr, BoundQuery, BoundSelect, BoundStatement, BoundValues, CaseExpr, ColumnRef, CteBody, DistinctSpec,
+    BoundCte, BoundExpr, BoundQuery, BoundSelect, BoundStatement, BoundValues, CaseExpr, ColumnRef, CteBody, SearchCycle, DistinctSpec,
     ExprKind, FrameBound, FrameExclusion, FrameUnits, FromItem, JoinItem, JoinKind, LockStrength,
     LockWait, OpRef, OuterRef, PseudoRelation, QueryBody, RangeColumn, RangeEntry, RangeKind, SetOpBody, SetOpKind, WindowDef,
 };
@@ -773,19 +773,30 @@ impl<'e> Printer<'e> {
             self.buf.push_str(sep);
             let qname = quote_identifier(&cte.name)?;
             self.buf.push_str(&qname);
-            let needs_list = match &cte.body {
-                CteBody::Query(bq) => {
+            let written = match (&cte.body, &cte.search_cycle) {
+                (CteBody::Query(bq), Some(spec)) => Some(without_search_cycle(bq, spec)?),
+                _ => None,
+            };
+            let body = match (&written, &cte.body) {
+                (Some(w), _) => Some(&w.query),
+                (None, CteBody::Query(bq)) => Some(bq.as_ref()),
+                _ => None,
+            };
+            let needs_list = match body {
+                Some(bq) => {
                     // The binder renames `bq.output` with the alias list, so compare against the
                     // names the body itself produces.
                     let natural = natural_output_names(bq);
-                    !cte.columns.is_empty()
-                        && (cte.columns.len() != natural.len()
-                            || cte.columns.iter().zip(natural.iter()).any(|(a, b)| a.name != *b))
+                    let own = &cte.columns[..cte.columns.len().min(natural.len())];
+                    !own.is_empty()
+                        && (own.len() != natural.len() || own.iter().zip(natural.iter()).any(|(a, b)| a.name != *b))
                 }
-                CteBody::Modify(_) => false,
+                None => false,
             };
             if needs_list {
-                let names: Vec<String> = cte.columns.iter().map(|c| c.name.clone()).collect();
+                let added = written.as_ref().map_or(0, |w| w.added);
+                let own = cte.columns.len().saturating_sub(added);
+                let names: Vec<String> = cte.columns.iter().take(own).map(|c| c.name.clone()).collect();
                 self.push_col_list(&names)?;
             }
             self.buf.push_str(" AS ");
@@ -798,14 +809,18 @@ impl<'e> Printer<'e> {
             if self.pretty {
                 self.keyword("", 0, 0, 0);
             }
-            match &cte.body {
-                CteBody::Query(bq) => self.query_def(bq, outer, enc, true, None, true)?,
-                CteBody::Modify(stmt) => self.statement(stmt, outer, enc)?,
+            match (body, &cte.body) {
+                (Some(bq), _) => self.query_def(bq, outer, enc, true, None, true)?,
+                (None, CteBody::Modify(stmt)) => self.statement(stmt, outer, enc)?,
+                (None, CteBody::Query(_)) => {}
             }
             if self.pretty {
                 self.keyword("", 0, 0, 0);
             }
             self.buf.push(')');
+            if let (Some(w), Some(spec)) = (&written, &cte.search_cycle) {
+                self.search_cycle_clauses(spec, w, outer)?;
+            }
             sep = ", ";
         }
         if self.pretty {
@@ -813,6 +828,46 @@ impl<'e> Printer<'e> {
             self.keyword("", 0, 0, 0);
         } else {
             self.buf.push(' ');
+        }
+        Ok(())
+    }
+
+    /// The `SEARCH` and `CYCLE` clauses after a WITH item's body.
+    fn search_cycle_clauses(
+        &mut self,
+        spec: &SearchCycle,
+        written: &WrittenCte,
+        outer: Option<&dyn ColumnNamer>,
+    ) -> Result<()> {
+        let list = |names: &[String]| -> Result<String> {
+            Ok(names.iter().map(|n| quote_identifier(n)).collect::<Result<Vec<_>>>()?.join(", "))
+        };
+        if let Some(s) = &spec.search {
+            let order = if s.breadth { "BREADTH" } else { "DEPTH" };
+            self.buf.push_str(&format!(
+                " SEARCH {order} FIRST BY {} SET {}",
+                list(&s.columns)?,
+                quote_identifier(&s.sequence)?
+            ));
+        }
+        if let Some(c) = &spec.cycle {
+            self.buf.push_str(&format!(" CYCLE {} SET {}", list(&c.columns)?, quote_identifier(&c.mark)?));
+            if let Some((to, default)) = &written.mark_values {
+                let booleans = matches!(to.kind, ExprKind::Const(pgarbor_types::Datum::Bool(true)))
+                    && matches!(default.kind, ExprKind::Const(pgarbor_types::Datum::Bool(false)));
+                if !booleans {
+                    let namer = RangeColumns::default();
+                    let ctx = DeparseCtx {
+                        env: self.env,
+                        catalog: self.env,
+                        namer: outer.unwrap_or(&namer),
+                        opts: self.opts,
+                    };
+                    let (to, default) = (deparse_expr(&ctx, to)?, deparse_expr(&ctx, default)?);
+                    self.buf.push_str(&format!(" TO {to} DEFAULT {default}"));
+                }
+            }
+            self.buf.push_str(&format!(" USING {}", quote_identifier(&c.path)?));
         }
         Ok(())
     }
@@ -1916,6 +1971,66 @@ fn collect_query_parts<'q>(
     Ok(())
 }
 
+/// A recursive WITH item as written, recovered from its `SEARCH` / `CYCLE` rewrite.
+struct WrittenCte {
+    query: BoundQuery,
+    /// Columns the clauses added after the item's own.
+    added: usize,
+    /// The `TO` and `DEFAULT` values of the cycle mark.
+    mark_values: Option<(BoundExpr, BoundExpr)>,
+}
+
+/// Undoes `binder::cte_search::Clauses::rewrite`: each term is the sub-query of its wrapper, and the
+/// recursive one loses the passed-out previous values and the cycle condition.
+fn without_search_cycle(bq: &BoundQuery, spec: &SearchCycle) -> Result<WrittenCte> {
+    fn shape() -> PgError {
+        PgError::internal("unexpected shape of a SEARCH or CYCLE query")
+    }
+    fn term(wrapper: &BoundQuery) -> Result<&BoundQuery> {
+        let QueryBody::Select(sel) = &wrapper.body else { return Err(shape()) };
+        match sel.range_table.first().map(|r| &r.kind) {
+            Some(RangeKind::Subquery { query }) => Ok(query),
+            _ => Err(shape()),
+        }
+    }
+    let mut query = bq.clone();
+    let QueryBody::SetOp(set) = &mut query.body else { return Err(shape()) };
+    let added = usize::from(spec.search.is_some()) + 2 * usize::from(spec.cycle.is_some());
+    let mut mark_values = None;
+    if spec.cycle.is_some() {
+        // The recursive wrapper ends `..., CASE .. THEN to ELSE default END AS mark, path`.
+        let QueryBody::Select(sel) = &set.right.body else { return Err(shape()) };
+        let mark = sel.target_list.len().checked_sub(2).and_then(|i| sel.target_list.get(i));
+        let Some(ExprKind::Case(case)) = mark.map(|t| &t.expr.kind) else { return Err(shape()) };
+        let (Some(arm), Some(default)) = (case.arms.first(), &case.default) else { return Err(shape()) };
+        mark_values = Some((arm.result.clone(), (**default).clone()));
+    }
+    let left = term(&set.left)?.clone();
+    let mut right = term(&set.right)?.clone();
+    let QueryBody::Select(sel) = &mut right.body else { return Err(shape()) };
+    let own = sel.target_list.len().checked_sub(added).ok_or_else(shape)?;
+    sel.target_list.truncate(own);
+    right.output.truncate(own);
+    if spec.cycle.is_some() {
+        sel.where_ = match sel.where_.take() {
+            Some(mut cond) if matches!(&cond.kind, ExprKind::Bool(b) if b.op == crate::ir::BoolOp::And) => {
+                let ExprKind::Bool(and) = &mut cond.kind else { return Err(shape()) };
+                and.args.pop();
+                if and.args.len() > 1 {
+                    Some(cond)
+                } else {
+                    and.args.pop()
+                }
+            }
+            _ => None,
+        };
+    }
+    set.left = Box::new(left);
+    set.right = Box::new(right);
+    query.output.truncate(query.output.len().saturating_sub(added));
+    Ok(WrittenCte { query, added, mark_values })
+}
+
 fn collect_cte<'q>(cte: &'q BoundCte, stack: &mut Vec<&'q [RangeEntry]>, d: &mut DepCollector) -> Result<()> {
     match &cte.body {
         CteBody::Query(bq) => collect_query(bq, stack, d),
@@ -2430,6 +2545,7 @@ mod tests {
                 origin: None,
             }],
             body: CteBody::Query(Box::new(cte_query)),
+            search_cycle: None,
             recursive: false,
             materialized: None,
             ref_count: 1,

@@ -524,3 +524,27 @@ fn a_rule_action_may_use_the_whole_old_or_new_row() {
         vec![vec![Datum::Text("(1,x)".into())], vec![Datum::Text("(2,x)".into())]]
     );
 }
+
+#[test]
+fn search_and_cycle_work_in_a_view_and_with_a_wildcard_self_reference() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(
+        &mut s,
+        "CREATE VIEW v AS WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT t.n + 1 FROM t WHERE n < 3) \
+         SEARCH DEPTH FIRST BY n SET seq CYCLE n SET looped USING path SELECT n, looped FROM t",
+    );
+    assert_eq!(rows(&mut s, "SELECT n FROM v ORDER BY n").len(), 3);
+    let def = rows(&mut s, "SELECT pg_get_viewdef('v')");
+    let Some(Datum::Text(def)) = def.first().and_then(|r| r.first()) else { panic!("no definition") };
+    assert!(def.contains("SEARCH DEPTH FIRST BY n SET seq CYCLE n SET looped USING path"), "{def}");
+    assert_eq!(
+        rows(
+            &mut s,
+            "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT t.* FROM t WHERE n < 1) \
+             SEARCH BREADTH FIRST BY n SET seq SELECT n FROM t",
+        )
+        .len(),
+        1
+    );
+}
