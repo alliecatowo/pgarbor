@@ -93,7 +93,13 @@ pub(crate) fn run_followups_by_table(
     // every column change: rewrite each table once (tablecmds.c phase 3), or the USING expressions
     // would be applied again to already converted rows.
     let mut rewritten: Vec<Oid> = Vec::new();
-    for fu in follow_ups {
+    // Every new sequence starts before the first rewrite: the one rewrite of a table draws from the
+    // sequences of all sub-commands (`ADD k serial, ADD l serial`).
+    let creates = |f: &&FollowUp| matches!(f, FollowUp::CreateSequenceState { .. });
+    for fu in follow_ups.iter().filter(creates) {
+        with_executor(&mut *cx, |ex| run_one(ex, fu))?;
+    }
+    for fu in follow_ups.iter().filter(|f| !creates(f)) {
         match fu {
             // These two take the `ExecContext` itself, so they run outside an `Executor`.
             FollowUp::PopulateMatView { relation } => {

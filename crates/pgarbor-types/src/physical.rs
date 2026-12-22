@@ -255,11 +255,13 @@ pub struct StoredColumn {
     pub storage: Option<u8>,
     /// How a value of the row is compressed if it has to be.
     pub compression: Compression,
+    /// The value of the row arrives compressed, from the row version it is copied from.
+    pub compressed: bool,
 }
 
 impl From<TypeId> for StoredColumn {
     fn from(ty: TypeId) -> StoredColumn {
-        StoredColumn { ty, storage: None, compression: Compression::default() }
+        StoredColumn { ty, storage: None, compression: Compression::default(), compressed: false }
     }
 }
 
@@ -276,6 +278,16 @@ struct MeasuredAttr {
 }
 
 impl MeasuredAttr {
+    /// Compress the value in the row, if that makes it smaller.
+    fn compress(&mut self, env: &dyn TypeEnv, value: &Datum) -> Result<()> {
+        if let Some(compressed) = varlena::content(env, value)?.and_then(|c| self.compression.compress(&c)) {
+            self.size = compressed.len() + VARHDRSZ;
+            self.packed = false;
+            self.compressed = Some(compressed);
+        }
+        Ok(())
+    }
+
     /// Move the value to the TOAST table and leave a pointer in the row.
     fn move_out(&mut self, before: usize) {
         self.external = Some((self.size - if self.packed { 1 } else { VARHDRSZ }, before));
@@ -328,13 +340,17 @@ fn measure(env: &dyn TypeEnv, columns: &[impl Copy + Into<StoredColumn>], row: &
     columns.iter().zip(row).map(|(column, d)| match d {
         Datum::Null => Ok(None),
         d => {
-            let StoredColumn { ty, storage, compression } = (*column).into();
+            let StoredColumn { ty, storage, compression, compressed: arrives_compressed } = (*column).into();
             let mut shape = shape(env, ty.oid)?;
             let size = stored_size(env, ty.oid, d)?;
             // The header follows the type: a query forms the row before it knows the column.
             let packed = shape.len == -1 && size <= MAX_SHORT + 1 && shape.storage != b'p';
             shape.storage = storage.unwrap_or(shape.storage);
-            Ok(Some(MeasuredAttr { shape, compression, size, packed, compressed: None, external: None }))
+            let mut attr = MeasuredAttr { shape, compression, size, packed, compressed: None, external: None };
+            if arrives_compressed {
+                attr.compress(env, d)?;
+            }
+            Ok(Some(attr))
         }
     }).collect()
 }
@@ -354,12 +370,9 @@ fn compress_attrs(env: &dyn TypeEnv, attrs: &mut [Option<MeasuredAttr>], row: &[
         attempted[i] = true;
         let moved = moved_out(attrs);
         let Some(attr) = attrs[i].as_mut() else { continue };
-        if attr.shape.storage != b'e' {
-            let content = row.get(i).map_or(Ok(None), |d| varlena::content(env, d))?;
-            if let Some(compressed) = content.and_then(|c| attr.compression.compress(&c)) {
-                attr.size = compressed.len() + VARHDRSZ;
-                attr.packed = false;
-                attr.compressed = Some(compressed);
+        if attr.shape.storage != b'e' && attr.compressed.is_none() {
+            if let Some(d) = row.get(i) {
+                attr.compress(env, d)?;
             }
         }
         if !main && attr.size > TOAST_THRESHOLD.saturating_sub(header) {
@@ -549,6 +562,34 @@ impl HeapLayout {
     }
 }
 
+/// Assigns heap positions as inserts with a free space map do (`RelationGetBufferForTuple`): a row that
+/// does not fit the page in use goes to the first page left earlier with room for it. TOAST tables.
+#[derive(Clone, Debug, Default)]
+pub struct FreeSpaceLayout {
+    /// Free bytes and rows of each page.
+    pages: Vec<(usize, u16)>,
+    current: usize,
+}
+
+impl FreeSpaceLayout {
+    /// `(block, offset number)` of the next row.
+    pub fn place(&mut self, tuple_size: usize) -> (u32, u16) {
+        let need = max_align(tuple_size) + LINE_POINTER;
+        if self.pages.get(self.current).is_none_or(|(free, _)| *free < need) {
+            // The map records free space in steps of 32 bytes, without room for a line pointer.
+            let wanted = max_align(tuple_size).div_ceil(32);
+            self.current = self.pages.iter().position(|(free, _)| free.saturating_sub(LINE_POINTER) / 32 >= wanted).unwrap_or_else(|| {
+                self.pages.push((PAGE_SIZE - PAGE_HEADER, 0));
+                self.pages.len() - 1
+            });
+        }
+        let Some((free, offset)) = self.pages.get_mut(self.current) else { return (0, 0) };
+        *free = free.saturating_sub(need);
+        *offset += 1;
+        (u32::try_from(self.current).unwrap_or(u32::MAX), *offset)
+    }
+}
+
 /// Estimated pages of a btree over `entries` keys of `key_size` bytes each: the metapage, leaves filled to
 /// 90 %, and the levels above. An empty index has only the metapage.
 pub fn btree_pages(entries: u64, key_size: usize) -> u32 {
@@ -650,7 +691,7 @@ mod tests {
     }
 
     #[test]
-    fn main_storage_stays_inline_until_the_larger_toast_target() {
+    fn main_storage_is_compressed_and_stays_inline() {
         let env = builtin_env();
         let cfg = IoConfig::default();
         let ty = TypeId::of(1700);
@@ -658,9 +699,11 @@ mod tests {
         let inline = stored_size(env, ty.oid, &numeric).expect("size");
         assert!(inline > TOAST_THRESHOLD);
         assert!(inline < TOAST_TARGET_MAIN);
-        assert_eq!(tuple_size(env, &[ty], &[numeric.clone()]).expect("tuple"), 24 + inline);
+        // PostgreSQL 18.6: `pg_column_size` of the stored value is 52, of its row 76.
+        assert_eq!(tuple_size(env, &[ty], &[numeric.clone()]).expect("tuple"), 76);
+        // A long text beside it moves out of line and leaves a pointer.
         let text = Datum::Text(incompressible_text(5000));
-        assert_eq!(tuple_size(env, &[ty, TypeId::TEXT], &[numeric, text]).expect("tuple"), 24 + inline + TOAST_POINTER);
+        assert_eq!(tuple_size(env, &[ty, TypeId::TEXT], &[numeric, text]).expect("tuple"), 76 + TOAST_POINTER);
     }
 
     /// PostgreSQL 18.6 `lp_len`: a value too wide on its own leaves the row before another is tried.

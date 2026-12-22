@@ -220,13 +220,7 @@ impl ColumnNamer for ScopeNamer<'_> {
             let alias = quote_identifier(self.names.get(idx)?).ok()?;
             let sys = match col.attnum {
                 0 => return Some(format!("{alias}.*")),
-                -1 => "ctid",
-                -2 => "xmin",
-                -3 => "cmin",
-                -4 => "xmax",
-                -5 => "cmax",
-                -6 => "tableoid",
-                _ => return None,
+                n => super::system_column_name(n)?,
             };
             return Some(if self.qualify { format!("{alias}.{sys}") } else { sys.to_string() });
         }

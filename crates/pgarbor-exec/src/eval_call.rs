@@ -306,6 +306,13 @@ pub fn eval_func_call(ex: &mut Executor, f: &FuncCallExpr, result_type: TypeId, 
             _ => {}
         }
     }
+    if f.func == 1269 && f.packed_arg {
+        let varlena = arg_types.first().is_some_and(|t| ex.se().env.type_info(t.oid).is_some_and(|i| i.len == -1));
+        if let (true, Some(value), Some(ty)) = (varlena, args.first().filter(|v| !v.is_null()), arg_types.first()) {
+            let size = pgarbor_types::physical::stored_size(&ex.se().env, ty.oid, value)?;
+            return Ok(Datum::Int4(i32::try_from(size).unwrap_or(i32::MAX)));
+        }
+    }
     if f.variadic && handle.proc.variadic == pgarbor_types::oids::ANY {
         // `f(VARIADIC arr)` on a `VARIADIC "any"` proc: PG hands the array over with funcvariadic set
         // and the proc unpacks it. The builtins here take the elements one by one, so unpack first.

@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use pgarbor_common::{LongValue, Oid, PgError, Result, RowHeader, SqlState, FIRST_NORMAL_OID};
 use pgarbor_plan::plan::VirtualScan;
 use pgarbor_sql::ir::BoundExpr;
-use pgarbor_types::physical::{chunk_tuples, movable_columns, stored_values, HeapLayout, StoredColumn, StoredValue, TOAST_CHUNK};
+use pgarbor_types::physical::{chunk_tuples, movable_columns, stored_values, FreeSpaceLayout, StoredColumn, StoredValue, TOAST_CHUNK};
 use pgarbor_types::varlena::{self, Compression};
 use pgarbor_types::{Datum, TypeEnv};
 
@@ -43,7 +43,8 @@ pub(crate) fn long_values(
         if !values.is_empty() {
             let before = rowstore::decode_row(td, &old, None)?;
             let same = |v: &LongValue| (v.attnum as usize).checked_sub(1).is_some_and(|i| before.get(i) == row.get(i));
-            kept = values.into_iter().filter(same).collect();
+            let stays = compressed_attnums(ex, td, &before, &values)?;
+            kept = values.into_iter().filter(same).map(|v| LongValue { compressed: stays.contains(&v.attnum), ..v }).collect();
         }
     }
     with_kept_values(ex, td, row, kept)
@@ -63,7 +64,9 @@ pub(crate) fn moved_values(
         return Ok(Vec::new());
     }
     let columns = stored_columns(td);
+    let stays = compressed_attnums(ex, td, row, &old)?;
     for v in &mut old {
+        v.compressed = stays.contains(&v.attnum);
         let Some(i) = (v.attnum as usize).checked_sub(1).filter(|i| *i < columns.len()) else { continue };
         if v.storage == b'e' {
             v.lz4 = method_of(ex, td, i) == Compression::Lz4;
@@ -71,6 +74,16 @@ pub(crate) fn moved_values(
         v.storage = storage_of(ex, &columns[i]);
     }
     with_kept_values(ex, td, row, old)
+}
+
+/// The columns whose values a stored row holds compressed.
+fn compressed_attnums(ex: &Executor, td: &TableDesc, row: &[Datum], values: &[LongValue]) -> Result<Vec<u16>> {
+    let (_, forms) = stored_values(&ex.se().env, &columns_as_written(&stored_columns(td), values), row)?;
+    let compressed = |v: &&LongValue| {
+        let form = (v.attnum as usize).checked_sub(1).and_then(|i| forms.get(i));
+        form.and_then(Option::as_ref).is_some_and(|f| f.compressed.is_some())
+    };
+    Ok(values.iter().filter(compressed).map(|v| v.attnum).collect())
 }
 
 fn with_kept_values(ex: &mut Executor, td: &TableDesc, row: &[Datum], kept: Vec<LongValue>) -> Result<Vec<LongValue>> {
@@ -92,7 +105,7 @@ fn with_kept_values(ex: &mut Executor, td: &TableDesc, row: &[Datum], kept: Vec<
         let id = ids.next().and_then(|n| u32::try_from(n).ok()).and_then(|n| n.checked_add(FIRST_NORMAL_OID - 1));
         let (Some(id), Ok(attnum)) = (id, u16::try_from(i + 1)) else { return Err(too_many_values(td)) };
         let lz4 = method_of(ex, td, i) == Compression::Lz4;
-        values.push(LongValue { attnum, id, storage: storage_of(ex, &columns[i]), lz4 });
+        values.push(LongValue { attnum, id, storage: storage_of(ex, &columns[i]), lz4, compressed: false });
     }
     if !values.is_empty() {
         ex.txn().note_long_values();
@@ -125,6 +138,7 @@ pub(crate) fn columns_as_written(columns: &[StoredColumn], values: &[LongValue])
         if let Some(c) = (v.attnum as usize).checked_sub(1).and_then(|i| columns.get_mut(i)) {
             c.storage = Some(v.storage);
             c.compression = if v.lz4 { Compression::Lz4 } else { Compression::Pglz };
+            c.compressed = v.compressed;
         }
     }
     columns
@@ -155,7 +169,7 @@ struct ToastScan {
     td: Option<TableDesc>,
     cursor: HeapCursor,
     /// Places the chunks on pages.
-    layout: HeapLayout,
+    layout: FreeSpaceLayout,
     system: Vec<i16>,
     filter: Option<BoundExpr>,
     chunks: VecDeque<Row>,
@@ -180,7 +194,7 @@ pub(crate) fn build_scan(n: &VirtualScan, b: &BuildCtx) -> Result<Option<Box<dyn
         owner,
         td: None,
         cursor: HeapCursor::for_query(owner),
-        layout: HeapLayout::new(100),
+        layout: FreeSpaceLayout::default(),
         system: n.system.clone(),
         filter: n.filter.clone(),
         chunks: VecDeque::new(),
@@ -254,7 +268,7 @@ impl RowSource for ToastScan {
     fn rescan(&mut self, _ex: &mut Executor, _params: &[Datum]) -> Result<()> {
         self.cursor.reset();
         self.chunks.clear();
-        self.layout = HeapLayout::new(100);
+        self.layout = FreeSpaceLayout::default();
         Ok(())
     }
 }

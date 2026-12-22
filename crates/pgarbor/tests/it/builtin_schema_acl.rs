@@ -19,7 +19,7 @@ fn denied(s: &mut Session, sql: &str, message: &str) {
 fn privileges_on_builtin_schemas_are_stored_and_enforced() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("acl.pga");
-    let db = Database::open(&path, OpenOptions::default()).unwrap();
+    let db = Database::create(&path, OpenOptions::default()).unwrap();
     let mut s = session(&db, "main");
     execute(&mut s, "CREATE ROLE a; CREATE ROLE b; GRANT CREATE ON SCHEMA pg_catalog TO a WITH GRANT OPTION");
     assert_eq!(acl(&mut s, "pg_catalog"), Datum::text("{postgres=UC/postgres,=U/postgres,a=C*/postgres}"));

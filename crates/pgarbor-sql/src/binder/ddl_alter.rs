@@ -1489,6 +1489,11 @@ fn cmd_alter_expression(
             out.push(AlterTableCmd::SetColumnAttribute { column: col.to_string(), attr: ColumnAttribute::Storage(code) });
             Ok(())
         }
+        (crate::parser::SET_COMPRESSION_MARKER, Some(value)) => {
+            let code = super::ddl_alter_other::compression_code(&option_value_text(value)?)?;
+            out.push(AlterTableCmd::SetColumnAttribute { column: col.to_string(), attr: ColumnAttribute::Compression(code) });
+            Ok(())
+        }
         (crate::parser::SET_EXPRESSION_MARKER, Some(value)) => {
             let ty = ev.cols[idx].type_id;
             let oid = ev.oid;

@@ -146,5 +146,5 @@ fn sequences_have_one_frozen_row_and_views_have_no_system_columns() {
         let error = s.simple_query(sql).expect_err(sql);
         assert_eq!((error.sqlstate.code(), error.message.as_str()), ("42703", "column \"ctid\" does not exist"), "{sql}");
     }
-    assert_eq!(text(&mut s, "SELECT min(ctid)::text FROM information_schema.sql_parts"), "(0,1)");
+    assert_eq!(text(&mut s, "SELECT min(ctid)::text FROM pg_am"), "(0,1)");
 }

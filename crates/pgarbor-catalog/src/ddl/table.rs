@@ -579,7 +579,9 @@ impl<'a> CatalogTxn<'a> {
                     let rel = snap.relation(table).ok_or_else(|| errors::cache_lookup_failed("relation", table))?;
                     ix.name =
                         Some(naming::choose_index_name(&snap, rel.namespace, &rel.name, &names, false, false, &[])?);
-                    Some(ObjectAddress::relation(self.create_index_internal(ix, None, false, true)?))
+                    let index = self.create_index_internal(ix, None, false, true)?;
+                    self.con_record_index_created(index);
+                    Some(ObjectAddress::relation(index))
                 }
             };
             if let (Some(addr), Some(text)) = (commented, &o.comment) {

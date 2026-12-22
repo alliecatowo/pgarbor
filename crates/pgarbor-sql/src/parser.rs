@@ -4483,6 +4483,35 @@ fn scan_conflict_elements(
     Ok(())
 }
 
+/// gram.y `index_elem`: an element is a column, a function call or a parenthesized expression. Anything
+/// else is a syntax error at the first token that does not fit.
+fn check_conflict_element_form(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
+    let dialect = PostgreSqlDialect {};
+    let mut parser = Parser::new(&dialect).with_tokens_with_locations(toks.to_vec());
+    let Ok(prefix) = parser.parse_prefix() else { return Ok(()) };
+    let wrong = match &prefix {
+        Expr::BinaryOp { .. } | Expr::UnaryOp { .. } | Expr::Value(_) | Expr::Case { .. } | Expr::Exists { .. } => {
+            Some(0)
+        }
+        // A function call may end in clauses of its own; what follows it is an option word.
+        _ => {
+            let next = parser.peek_token();
+            let infix = match &next.token {
+                Token::EOF => false,
+                Token::Word(w) => matches!(w.value.to_ascii_uppercase().as_str(), "AND" | "OR" | "NOT" | "IS" | "IN" | "LIKE" | "BETWEEN" | "AT"),
+                _ => true,
+            };
+            infix.then(|| toks.iter().position(|t| t.span == next.span)).flatten()
+        }
+    };
+    let Some(at) = wrong else { return Ok(()) };
+    let err = PgError::new(pgarbor_common::SqlState::SYNTAX_ERROR, format!("syntax error at or near \"{}\"", toks[at].token));
+    Err(match src.char_pos(toks[at].span.start) {
+        Some(pos) => err.with_position(pos),
+        None => err,
+    })
+}
+
 /// One inference element spanning tokens `first..=last`: a plain identifier is kept; anything else must
 /// parse as one expression and is recorded for replacement by a [`CONFLICT_EXPR_MARKER`] identifier.
 fn conflict_element(
@@ -4499,6 +4528,7 @@ fn conflict_element(
     let mut elem_toks: Vec<TokenWithSpan> = toks[first..=last].to_vec();
     elem_toks.push(TokenWithSpan::new(Token::EOF, Span::new(toks[last].span.end, toks[last].span.end)));
     let elem_toks_len = elem_toks.len() - 1;
+    check_conflict_element_form(&elem_toks, src)?;
     let mut parser = Parser::new(&dialect).with_tokens_with_locations(elem_toks);
     if parser.parse_expr().is_err() {
         return Ok(());
@@ -5639,6 +5669,8 @@ pub const SET_STATISTICS_MARKER: &str = "\0pgarbor set statistics";
 /// Marker of the call that stands for `ALTER COLUMN c SET STORAGE {PLAIN|EXTERNAL|EXTENDED|MAIN}`; the
 /// one argument is the storage mode as a string literal (sqlparser 0.63 has no storage subcommand).
 pub const SET_STORAGE_MARKER: &str = "\0pgarbor set storage";
+/// Marker of the call that stands for `ALTER COLUMN c SET COMPRESSION method`.
+pub const SET_COMPRESSION_MARKER: &str = "\0pgarbor set compression";
 /// Marker of the call that stands for the identity items of `ALTER COLUMN c SET GENERATED ...`,
 /// `SET <sequence option>` and `RESTART [WITH n]` (PG `alter_identity_column_option_list`). Its
 /// arguments are one call per item, named [`IDENTITY_OPTION_PREFIX`] plus the item key (see
@@ -5886,6 +5918,24 @@ fn expression_alter_at(toks: &[TokenWithSpan], i: usize) -> Option<(usize, Vec<T
             TokenWithSpan::new(Token::RParen, span),
         ];
         return Some((mode, prefixed(replacement)));
+    }
+    if word(verb, "SET") && word(object, "COMPRESSION") {
+        // `SET COMPRESSION ColId | DEFAULT`: the binder checks the name.
+        let method = next_significant(toks, object + 1)?;
+        let name = match &toks[method].token {
+            Token::Word(w) if w.quote_style.is_some() => w.value.clone(),
+            Token::Word(w) => w.value.to_ascii_lowercase(),
+            _ => return None,
+        };
+        let replacement = vec![
+            TokenWithSpan::new(Token::make_keyword("SET"), span),
+            TokenWithSpan::new(Token::make_keyword("DEFAULT"), span),
+            marker(SET_COMPRESSION_MARKER),
+            TokenWithSpan::new(Token::LParen, span),
+            TokenWithSpan::new(Token::SingleQuotedString(name), span),
+            TokenWithSpan::new(Token::RParen, span),
+        ];
+        return Some((method, prefixed(replacement)));
     }
     if word(verb, "SET") && word(object, "EXPRESSION") {
         let as_kw = next_significant(toks, object + 1)?;
@@ -7714,13 +7764,15 @@ mod tests {
         assert!(cast_collate_as_nested(&lex("SELECT a::text FROM t ORDER BY b COLLATE \"C\"")).is_none());
     }
 
-    /// Expression elements of an ON CONFLICT inference list parse; trailing index options are 0A000.
+    /// Expression elements of an ON CONFLICT inference list parse as gram.y's `index_elem` allows.
     #[test]
     fn conflict_expression_elements_parse() {
         assert!(parse("insert into t values (21, 'QUINCE') on conflict (lower(fruit)) do update set fruit = excluded.fruit").is_ok());
         assert!(parse("insert into t values (1, 2) on conflict ((a + 1), b) do nothing").is_ok());
+        // Ordering is left to analysis (42P10); an expression needs its parentheses.
+        assert!(parse("insert into t values (1) on conflict ((a + 1) desc) do nothing").is_ok());
         let err = parse("insert into t values (1) on conflict (a + 1 desc) do nothing").err().expect("rejected");
-        assert_eq!(err.sqlstate, pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED);
+        assert_eq!((err.sqlstate.code(), err.message.as_str()), ("42601", "syntax error at or near \"+\""));
     }
 
     /// GiST `tsvector_ops (siglen = n)`: range errors are 22023, `DEFAULT (..)` is a syntax error.

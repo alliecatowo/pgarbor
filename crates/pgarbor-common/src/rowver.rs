@@ -32,6 +32,9 @@ pub struct LongValue {
     pub storage: u8,
     /// Compressed with LZ4 if at all, not with PGLZ.
     pub lz4: bool,
+    /// The row was handed this value compressed, and it stays so (PostgreSQL copies the compressed
+    /// bytes of an unchanged value).
+    pub compressed: bool,
 }
 
 const STORAGES: [u8; 3] = [b'x', b'e', b'm'];
@@ -87,7 +90,7 @@ impl RowHeader {
             for v in values {
                 let storage = STORAGES.iter().position(|s| *s == v.storage).unwrap_or(0) as u64;
                 put_varint(out, u64::from(v.attnum));
-                put_varint(out, u64::from(v.id) << 3 | storage << 1 | u64::from(v.lz4));
+                put_varint(out, u64::from(v.id) << 4 | u64::from(v.compressed) << 3 | storage << 1 | u64::from(v.lz4));
             }
         }
     }
@@ -109,9 +112,9 @@ impl RowHeader {
         for _ in 0..long {
             let attnum = u16::try_from(take_varint(&mut rest)?).map_err(|_| bad())?;
             let packed = take_varint(&mut rest)?;
-            let id = u32::try_from(packed >> 3).map_err(|_| bad())?;
+            let id = u32::try_from(packed >> 4).map_err(|_| bad())?;
             let storage = *STORAGES.get((packed >> 1 & 3) as usize).ok_or_else(bad)?;
-            values.push(LongValue { attnum, id, storage, lz4: packed & 1 != 0 });
+            values.push(LongValue { attnum, id, storage, lz4: packed & 1 != 0, compressed: packed & 8 != 0 });
         }
         Ok(values)
     }
@@ -204,9 +207,9 @@ mod tests {
     fn long_values_follow_the_header() -> Result<()> {
         let header = RowHeader { xmin: 3, cid: 1, xmax: 0, slot: 9 };
         let values = [
-            LongValue { attnum: 2, id: 16384, storage: b'x', lz4: false },
-            LongValue { attnum: 1600, id: u32::MAX, storage: b'm', lz4: true },
-            LongValue { attnum: 3, id: 1, storage: b'e', lz4: false },
+            LongValue { attnum: 2, id: 16384, storage: b'x', lz4: false, compressed: false },
+            LongValue { attnum: 1600, id: u32::MAX, storage: b'm', lz4: true, compressed: true },
+            LongValue { attnum: 3, id: 1, storage: b'e', lz4: false, compressed: false },
         ];
         let mut stored = Vec::new();
         header.encode_with(7, &values, &mut stored);

@@ -283,9 +283,6 @@ pub fn resolve_column(
     pos: Option<u32>,
     want_error: bool,
 ) -> Result<Option<ResolvedColumn>> {
-    if b.scopes.is_empty() {
-        return Err(PgError::internal("binder: column reference outside any query scope"));
-    }
     match qualifier {
         [] => {
             if let Some(found) = search_unqualified(b, name, pos)? {

@@ -17,7 +17,7 @@ fn relative_names_start_beside_the_database_file() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("sub")).unwrap();
     let path = dir.path().join("lo.pga");
-    let db = Database::open(&path, OpenOptions::default()).unwrap();
+    let db = Database::create(&path, OpenOptions::default()).unwrap();
     let mut s = session(&db, "main");
     execute(&mut s, "SELECT lo_from_bytea(9100, 'abc')");
     execute(&mut s, "SELECT lo_export(9100, 'sub/../out.bin')");

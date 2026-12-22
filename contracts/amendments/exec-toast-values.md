@@ -5,7 +5,9 @@
   (`pgarbor_types::physical::stored_values`, `pgarbor_types::varlena`).
 * A row longer than the TOAST threshold has a header with marker `0xB8 | flags` instead of `0xA8 | flags`. After the
   fields of the header (amendment `pgarbor-common-row-versions`) it has the number of long values and for each its
-  `attnum` and `chunk_id << 3 | storage << 1 | lz4` (LEB128; storage 0 `x`, 1 `e`, 2 `m`): `LongValue`.
+  `attnum` and `chunk_id << 4 | compressed << 3 | storage << 1 | lz4` (LEB128; storage 0 `x`, 1 `e`, 2 `m`): `LongValue`.
+  * `compressed` marks a value the row was handed compressed (an unchanged one, or CLUSTER and VACUUM FULL); it
+    is compressed before any other step of toasting.
   * `chunk_id`s come from the row numbers of the TOAST table. An UPDATE that leaves a value alone keeps its
     entry. CLUSTER and VACUUM FULL keep `chunk_id` and method and take the present storage of the column; a
     rewrite by ALTER TABLE makes new entries.
