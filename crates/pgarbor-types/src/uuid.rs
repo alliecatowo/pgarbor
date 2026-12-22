@@ -677,7 +677,7 @@ mod tests {
         assert_eq!(uuid_ne(&args, &ctx).unwrap(), Datum::Bool(true));
         assert_eq!(uuid_le(&args, &ctx).unwrap(), Datum::Bool(true));
         assert_eq!(uuid_ge(&args, &ctx).unwrap(), Datum::Bool(false));
-        assert_eq!(uuid_cmp(&args, &ctx).unwrap(), Datum::Int4(0xa0 - 0xff));
+        assert_eq!(uuid_cmp(&args, &ctx).unwrap(), Datum::Int4(-1));
         let same = [Datum::Uuid(SAMPLE), Datum::Uuid(SAMPLE)];
         assert_eq!(uuid_cmp(&same, &ctx).unwrap(), Datum::Int4(0));
         assert_eq!(uuid_eq(&same, &ctx).unwrap(), Datum::Bool(true));
