@@ -53,7 +53,7 @@ use pgarbor_catalog::{index_am, CatalogEnv};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::{oids, registry, Datum, TypeEnv, TypeId};
 use sqlparser::ast::{
-    Distinct, Expr, Fetch, LimitClause, ObjectName, ObjectNamePart, OrderByExpr, OrderBySort, SelectItem, UnaryOperator, Value,
+    Distinct, Expr, Fetch, FunctionArg, FunctionArgExpr, FunctionArguments, LimitClause, ObjectName, ObjectNamePart, OrderByExpr, OrderBySort, SelectItem, UnaryOperator, Value,
 };
 
 use super::context::{Binder, BoundArg, ExprCtx};
@@ -422,6 +422,7 @@ pub fn bind_limit_clause(
 ) -> Result<(Option<BoundExpr>, Option<BoundExpr>, bool)> {
     let mut limit: Option<BoundExpr> = None;
     let mut offset: Option<BoundExpr> = None;
+    let mut with_ties = false;
     if let Some(clause) = limit_clause {
         match clause {
             LimitClause::LimitOffset { limit: limit_expr, offset: offset_clause, limit_by } => {
@@ -436,7 +437,12 @@ pub fn bind_limit_clause(
                     offset = bind_count_expr(b, &off.value, ctx, "OFFSET")?;
                 }
                 if let Some(e) = limit_expr {
-                    limit = bind_count_expr(b, e, ExprCtx::limit(), "LIMIT")?;
+                    let tied = fetch_ties_count(e);
+                    if tied.is_some_and(is_null_literal) {
+                        return Err(with_ties_null_error());
+                    }
+                    with_ties = tied.is_some();
+                    limit = bind_count_expr(b, tied.unwrap_or(e), ExprCtx::limit(), "LIMIT")?;
                 }
             }
             LimitClause::OffsetCommaLimit { .. } => return Err(diag::syntax_error_near(",", None)),
@@ -457,7 +463,19 @@ pub fn bind_limit_clause(
         };
         return Ok((fetch_limit, offset, f.with_ties));
     }
-    Ok((limit, offset, false))
+    Ok((limit, offset, with_ties))
+}
+
+/// The count inside the parser's marker for `FETCH FIRST (..) ROWS WITH TIES`.
+fn fetch_ties_count(e: &Expr) -> Option<&Expr> {
+    let Expr::Function(call) = e else { return None };
+    let marked = matches!(call.name.0.as_slice(),
+        [ObjectNamePart::Identifier(name)] if name.value == crate::parser::FETCH_TIES_MARKER);
+    let FunctionArguments::List(list) = &call.args else { return None };
+    match list.args.as_slice() {
+        [FunctionArg::Unnamed(FunctionArgExpr::Expr(count))] if marked => Some(count),
+        _ => None,
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

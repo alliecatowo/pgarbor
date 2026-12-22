@@ -477,7 +477,7 @@ fn stage_tokens(
         let toks = strip_legacy_operator_options(toks);
         let toks = interval_precision_literals(toks);
         let toks = function_cost_attrs(toks);
-        let toks = strip_frame_exclusion(parenthesize_frame_strings(mark_group_quantifier(toks)));
+        let toks = strip_frame_exclusion(parenthesize_frame_strings(mark_group_quantifier(rewrite_fetch_expression(toks))));
         let toks = create_table_oids(toks);
         let toks = flatten_nested_grouping_sets(toks);
         let toks = gist_siglen_params(toks, src)?;
@@ -1133,6 +1133,69 @@ fn mark_group_quantifier(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
             }
             Some((_, false)) => {}
             None => out.push(t),
+        }
+    }
+    out
+}
+
+/// Name of the marker call that stands for the count of `FETCH FIRST (c_expr) ROWS WITH TIES`.
+pub const FETCH_TIES_MARKER: &str = "\0pgarbor fetch with ties\0";
+
+/// gram.y `select_fetch_first_value` is any `c_expr`, sqlparser reads only a literal. The
+/// parenthesized spelling (which view definitions print) becomes `LIMIT (..)`, the count of a
+/// `WITH TIES` clause inside a marker call.
+fn rewrite_fetch_expression(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
+    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
+    // (FETCH, FIRST, open paren, close paren, last token of the clause, with ties)
+    let mut found: Vec<(usize, usize, usize, usize, usize, bool)> = Vec::new();
+    for k in 0..sig.len() {
+        if word(k).as_deref() != Some("FETCH")
+            || !matches!(word(k + 1).as_deref(), Some("FIRST" | "NEXT"))
+            || !sig.get(k + 2).is_some_and(|&i| matches!(toks[i].token, Token::LParen))
+        {
+            continue;
+        }
+        let mut depth = 0usize;
+        let close = (k + 2..sig.len()).find(|&j| {
+            match toks[sig[j]].token {
+                Token::LParen => depth += 1,
+                Token::RParen => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            depth == 0
+        });
+        let Some(close) = close.filter(|&c| matches!(word(c + 1).as_deref(), Some("ROW" | "ROWS"))) else { continue };
+        let (end, ties) = match (word(close + 2).as_deref(), word(close + 3).as_deref()) {
+            (Some("ONLY"), _) => (close + 2, false),
+            (Some("WITH"), Some("TIES")) => (close + 3, true),
+            _ => continue,
+        };
+        found.push((sig[k], sig[k + 1], sig[k + 2], sig[close], sig[end], ties));
+    }
+    if found.is_empty() {
+        return toks;
+    }
+    let mut out = Vec::with_capacity(toks.len() + 2 * found.len());
+    for (i, t) in toks.into_iter().enumerate() {
+        let span = t.span;
+        let word_token = |s: &str, keyword| {
+            TokenWithSpan::new(Token::Word(Word { value: s.to_string(), quote_style: None, keyword }), span)
+        };
+        match found.iter().find(|f| f.0 <= i && i <= f.4) {
+            None => out.push(t),
+            Some(&(fetch, _, open, close, _, ties)) => {
+                if i == fetch {
+                    out.push(word_token("LIMIT", Keyword::LIMIT));
+                } else if i >= open && i <= close {
+                    if i == open && ties {
+                        out.push(TokenWithSpan::new(Token::make_word(FETCH_TIES_MARKER, Some('"')), span));
+                    }
+                    out.push(t);
+                } else if matches!(t.token, Token::Whitespace(_)) {
+                    out.push(t);
+                }
+            }
         }
     }
     out
@@ -7921,6 +7984,20 @@ mod tests {
     }
 
     /// Expression elements of an ON CONFLICT inference list parse as gram.y's `index_elem` allows.
+    #[test]
+    fn clauses_sqlparser_cannot_read_parse() {
+        for sql in [
+            "select a from t group by distinct rollup(a), rollup(a)",
+            "select a from t group by all a",
+            "select a from t order by a fetch first (1 + 1) rows with ties",
+            "select a from t offset 1 fetch next (2) rows only",
+            "select sum(a) over (order by a range between '1' preceding and '1'::int following) from t",
+            "with w as (select 1) insert into m(id) values (1) on conflict (id) where v > 0 do nothing",
+        ] {
+            assert!(parse(sql).is_ok(), "{sql}");
+        }
+    }
+
     #[test]
     fn conflict_expression_elements_parse() {
         assert!(parse("insert into t values (21, 'QUINCE') on conflict (lower(fruit)) do update set fruit = excluded.fruit").is_ok());
