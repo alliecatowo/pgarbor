@@ -40,7 +40,7 @@ use pgarbor_types::catalog_data::CastContext;
 use pgarbor_types::io;
 use pgarbor_types::oids;
 use pgarbor_types::registry::{base_type_and_typmod, contains_domain, is_polymorphic};
-use pgarbor_types::resolve::coerce::{select_common_type, select_common_typmod, verify_common_type};
+use pgarbor_types::resolve::coerce::{select_common_type_at, select_common_typmod, verify_common_type};
 use pgarbor_types::{Datum, TypeEnv, TypeId};
 
 use super::context::{Binder, BoundArg};
@@ -176,7 +176,15 @@ pub fn coerce_to_common(b: &mut Binder, args: Vec<BoundArg>, context: &str) -> R
     let env: &dyn TypeEnv = b.env;
     let oids_in: Vec<Oid> = args.iter().map(|a| a.ty().oid).collect();
     let types_in: Vec<TypeId> = args.iter().map(|a| a.ty()).collect();
-    let common = select_common_type(env, &oids_in, context)?;
+    // A `cannot be matched` failure is reported at the expression whose type could not be merged
+    // (PG `select_common_type` error location), when the input has a source position.
+    let common = select_common_type_at(env, &oids_in, context).map_err(|(e, failed_at)| match failed_at {
+        Some(idx) => match args.get(idx).and_then(|a| a.pos) {
+            Some(p) => e.with_position(p),
+            None => e,
+        },
+        None => e,
+    })?;
     let typmod = select_common_typmod(&types_in, common)?;
     verify_common_type(env, &oids_in, common, context)?;
     let target = TypeId::new(common, typmod);
