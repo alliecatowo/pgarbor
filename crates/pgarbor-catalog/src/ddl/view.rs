@@ -43,7 +43,7 @@
 //! requires a unique index (55000 `cannot refresh materialized view "public.mv" concurrently` HINT
 //! `Create a unique index with no WHERE clause on one or more columns of the materialized view.`)
 //! and a populated matview (55000 `CONCURRENTLY cannot be used when the materialized view is not
-//! populated`) - checked by `check_refresh_concurrently`.
+//! populated`) - checked by `check_refresh_concurrently`. The MAINTAIN right is the caller's to check.
 //!
 //! Column defaults on views (`ALTER VIEW v ALTER COLUMN c SET DEFAULT`, used by auto-updatable
 //! views) go through `alter_column::set_column_default`, which accepts views.
@@ -453,7 +453,6 @@ impl<'a> CatalogTxn<'a> {
         let rel = snap.relation(matview).ok_or_else(|| errors::cache_lookup_failed("relation", matview))?;
         matview_kind_check(rel)?;
         let index_oids: Vec<Oid> = snap.indexes_of(matview).iter().map(|ix| ix.oid).collect();
-        self.env()?.check_relation_privilege(rel, acl_mode::MAINTAIN)?;
 
         self.update_relation(matview, move |r| set_populated(r, with_data))?;
         if with_data {
