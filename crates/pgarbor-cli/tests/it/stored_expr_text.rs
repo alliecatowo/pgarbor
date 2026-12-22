@@ -14,3 +14,12 @@ fn stored_row_casts_and_inferred_xml_names_survive_rebinding() {
     json_ok(c.sql("main", "CREATE VIEW v AS SELECT xmlforest(\"p:a\")::text AS x FROM (SELECT 1 AS \"p:a\") s"));
     assert_eq!(c.rows("main", "SELECT x FROM v"), json!([["<p_x003A_a>1</p_x003A_a>"]]));
 }
+
+#[test]
+fn function_body_is_checked_under_its_own_search_path() {
+    let c = Cli::new();
+    c.init();
+    json_ok(c.sql("main", "CREATE SCHEMA s; CREATE TABLE s.t(a int); INSERT INTO s.t VALUES (7)"));
+    json_ok(c.sql("main", "CREATE FUNCTION f() RETURNS int LANGUAGE sql SET search_path = s AS 'SELECT a FROM t'"));
+    assert_eq!(c.rows("main", "SELECT f()"), json!([[7]]));
+}
