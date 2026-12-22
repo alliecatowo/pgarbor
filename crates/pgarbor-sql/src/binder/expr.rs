@@ -122,7 +122,7 @@ fn dispatch(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
         }
         Expr::InList { expr, list, negated } => expr_ops::bind_in_list(b, expr, list, *negated, ec),
         Expr::InSubquery { expr, subquery, negated } => {
-            check_sublink(ec, pos)?;
+            check_sublink(ec, in_keyword_pos(b.src, expr, *negated).or(pos))?;
             expr_sublink::bind_in_subquery(b, expr, subquery, *negated, ec)
         }
         Expr::Between { expr, negated, low, high } => expr_ops::bind_between(b, expr, *negated, low, high, ec),
@@ -451,6 +451,46 @@ fn binary_op_pos(src: &SourceMap, left: &Expr) -> Option<u32> {
     Some(src.pos_of_byte(i))
 }
 
+/// Position of the `IN` keyword of `left IN (subquery)` (PG `SubLink.location` for IN is the keyword;
+/// `NOT IN` reports the `NOT` token). Scans the text after the left operand, outside parentheses, for
+/// the first whole word `in`, so a cast suffix on the operand is stepped over. `None` when not found.
+fn in_keyword_pos(src: &SourceMap, left: &Expr, negated: bool) -> Option<u32> {
+    let bytes = src.text().as_bytes();
+    let is_word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut i = byte_after_end(src, left)?;
+    let mut depth = 0i32;
+    while i + 1 < bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            b'i' | b'I'
+                if depth == 0
+                    && matches!(bytes[i + 1], b'n' | b'N')
+                    && (i == 0 || !is_word(bytes[i - 1]))
+                    && bytes.get(i + 2).is_none_or(|c| !is_word(*c)) =>
+            {
+                let mut at = i;
+                if negated {
+                    let mut j = i;
+                    while j > 0 && is_blank(bytes[j - 1]) {
+                        j -= 1;
+                    }
+                    if j >= 3
+                        && bytes[j - 3..j].eq_ignore_ascii_case(b"not")
+                        && (j == 3 || !is_word(bytes[j - 4]))
+                    {
+                        at = j - 3;
+                    }
+                }
+                return Some(src.pos_of_byte(at));
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Position of a prefix operator token: the run of non-blank text that ends just before the
 /// operand (skipping blanks and opening parentheses).
 fn unary_op_pos(src: &SourceMap, operand: &Expr) -> Option<u32> {
@@ -745,6 +785,19 @@ mod tests {
         match parse("NOT x") {
             Expr::UnaryOp { expr, .. } => assert_eq!(unary_op_pos(&src, &expr), Some(1)),
             _ => unreachable!("test input is a unary operation"),
+        }
+    }
+
+    #[test]
+    fn in_subquery_position_is_the_in_keyword() {
+        for (sql, want) in [("id IN (SELECT 1)", 4), ("id NOT IN (SELECT 1)", 4), ("id::int IN (SELECT 1)", 9)] {
+            let src = SourceMap::new(sql);
+            match parse(sql) {
+                Expr::InSubquery { expr, negated, .. } => {
+                    assert_eq!(in_keyword_pos(&src, &expr, negated), Some(want), "{sql}")
+                }
+                _ => unreachable!("test input is an IN subquery"),
+            }
         }
     }
 
