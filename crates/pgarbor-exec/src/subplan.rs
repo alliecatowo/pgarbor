@@ -37,11 +37,11 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use pgarbor_common::{PgError, Result};
-use pgarbor_sql::ir::{OpRef, SubLinkKind, SubPlanRef};
+use pgarbor_sql::ir::{ExprKind, OpRef, SubLinkKind, SubPlanRef};
 use pgarbor_types::catalog_data::Volatility;
 use pgarbor_types::keycodec::{encode_key_vec, KeyColumn};
 use pgarbor_types::logic::and3;
-use pgarbor_types::{Array, Datum, TypeId};
+use pgarbor_types::{oids, Array, Datum, TypeId};
 
 use crate::error;
 use crate::eval;
@@ -247,7 +247,14 @@ fn to_tv(d: &Datum) -> Result<Option<bool>> {
 /// Compare the test values with one sub-plan row: AND over columns of `ops[i](test_i, row_i)`
 /// (three-valued). A NULL on either side of a column gives NULL for that column (the comparison
 /// operators are strict), and the operator is not called for it.
-fn row_matches(ex: &mut Executor, ops: &[OpRef], tys: &[TypeId], test: &[Datum], r: &[Datum]) -> Result<Option<bool>> {
+fn row_matches(
+    ex: &mut Executor,
+    sp: &SubPlanRef,
+    tys: &[TypeId],
+    test: &[Datum],
+    r: &[Datum],
+) -> Result<Option<bool>> {
+    let ops = &sp.ops;
     let n = ops.len();
     if tys.len() < n || test.len() < n || r.len() < n {
         return Err(PgError::internal("ANY/ALL sub-plan row width does not match its comparison operators"));
@@ -258,7 +265,7 @@ fn row_matches(ex: &mut Executor, ops: &[OpRef], tys: &[TypeId], test: &[Datum],
             None
         } else {
             let args = [test[i].clone(), r[i].clone()];
-            let arg_types = [tys[i], tys[i]];
+            let arg_types = [tested_type(sp, i, tys[i]), tys[i]];
             let d = eval_call::call_operator(ex, &ops[i], &args, &arg_types, TypeId::BOOL)?;
             to_tv(&d)?
         };
@@ -268,6 +275,19 @@ fn row_matches(ex: &mut Executor, ops: &[OpRef], tys: &[TypeId], test: &[Datum],
         }
     }
     Ok(acc)
+}
+
+/// Type of the tested value compared with column `i` of type `col`. Two anonymous records can have
+/// different shapes, which the operator must see; otherwise the column type describes both sides.
+fn tested_type(sp: &SubPlanRef, i: usize, col: TypeId) -> TypeId {
+    let tested = sp.test.as_deref().and_then(|test| match &test.kind {
+        ExprKind::Row(row) if sp.ops.len() > 1 => row.args.get(i).map(|arg| arg.ty),
+        _ => Some(test.ty),
+    });
+    match tested {
+        Some(ty) if ty.oid == oids::RECORD && col.oid == oids::RECORD => ty,
+        _ => col,
+    }
 }
 
 /// Running state of an ANY/ALL probe.
@@ -290,7 +310,7 @@ fn quant_step(
     st: &mut QState,
 ) -> Result<bool> {
     st.any_row = true;
-    match row_matches(ex, &sp.ops, tys, test, r)? {
+    match row_matches(ex, sp, tys, test, r)? {
         Some(b) if b != is_all => {
             st.decided = Some(b);
             Ok(false)

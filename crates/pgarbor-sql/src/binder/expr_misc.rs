@@ -245,14 +245,17 @@ pub fn bind_row_keep_unknown(b: &mut Binder, elems: &[Expr], ec: ExprCtx) -> Res
 }
 
 /// A `ROW` constructor over already bound arguments (unknown literals resolve to text).
+///
+/// The record shape comes from the types before that resolution: PG keeps such a field `unknown` and
+/// cannot compare it, so a row holding one has no shape.
 pub fn row_from_args(b: &mut Binder, bound: Vec<BoundArg>) -> Result<BoundExpr> {
+    let ty = record_type(b.env, bound.iter().map(BoundArg::ty))?;
     let mut args: Vec<BoundExpr> = Vec::with_capacity(bound.len());
     for a in bound {
         let expr = if a.ty().oid == oids::UNKNOWN { coerce::resolve_unknown_output(b, &a)? } else { a.expr };
         args.push(expr);
     }
     let names: Vec<String> = (1..=args.len()).map(|i| format!("f{i}")).collect();
-    let ty = record_type(b.env, args.iter().map(|a| a.ty))?;
     Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names })), ty))
 }
 

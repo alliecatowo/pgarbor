@@ -61,6 +61,8 @@ use super::context::Binder;
 use super::dispatch;
 use super::select;
 use super::setop;
+use pgarbor_types::{oids, TypeId};
+
 use crate::diag;
 use crate::ir::{
     BoundCte, BoundExpr, BoundQuery, BoundSelect, BoundStatement, CteBody, ExprKind, FromItem, JoinKind, OutputColumn,
@@ -689,12 +691,20 @@ fn analyze_recursive_union(
     apply_aliases(&mut nr.output, aliases, name, def_pos)?;
 
     // Recursive term: the self reference takes the columns of the non-recursive term.
+    let rec_notices_mark = b.notices.len();
     let saved = (scratch_get(b, KEY_DEF_POS), scratch_get(b, KEY_SELFREF_POS));
     scratch_set_num(b, KEY_DEF_POS, def_pos.map(|p| p as usize));
     scratch_set_num(b, KEY_SELFREF_POS, None);
-    set_state(b, i, true, true, nr.output.clone())?;
     let rq = sub_query(&cte.query, right);
-    let rt = select::bind_subselect(b, &rq, &[])?;
+    let rt = loop {
+        set_state(b, i, true, true, nr.output.clone())?;
+        let rt = select::bind_subselect(b, &rq, &[])?;
+        if !drop_unstable_shapes(&mut nr.output, &rt.output) {
+            break rt;
+        }
+        // The self reference was bound with a shape that later rows need not have.
+        b.notices.truncate(rec_notices_mark);
+    };
     let selfrefs = self_ref_count(b, i)?;
     let self_pos = scratch_num(b, KEY_SELFREF_POS).map(|p| p as u32);
     scratch_restore(b, KEY_DEF_POS, saved.0);
@@ -713,6 +723,20 @@ fn analyze_recursive_union(
     check_rt_context(&rt, name, self_pos)?;
     let bq = setop::bind_recursive_union(b, name, nr, rt, all)?;
     finish_query(b, i, name, bq, true, materialized)
+}
+
+/// A record column of a recursive item keeps the shape of the non-recursive term only if the
+/// recursive term produces that very shape; otherwise rows of both shapes share the column, which
+/// then has none. Returns whether a column lost its shape, which the self reference must then see.
+fn drop_unstable_shapes(columns: &mut [OutputColumn], recursive: &[OutputColumn]) -> bool {
+    let mut dropped = false;
+    for (col, rec) in columns.iter_mut().zip(recursive) {
+        if col.ty.oid == oids::RECORD && col.ty.typmod >= 0 && rec.ty.oid == oids::RECORD && rec.ty != col.ty {
+            col.ty = TypeId::RECORD;
+            dropped = true;
+        }
+    }
+    dropped
 }
 
 /// Post-bind check of the bound recursive term for the contexts that are not visible while
