@@ -585,6 +585,7 @@ fn command_name(stmt: &BoundStatement) -> &'static str {
         S::CreateTableAs(_) => "CREATE TABLE AS",
         S::Truncate(_) => "TRUNCATE",
         S::CreateSchema { .. } => "CREATE SCHEMA",
+        S::CreateTable(t) if t.kind == pgarbor_catalog::model::RelKind::ForeignTable => "CREATE FOREIGN TABLE",
         S::CreateTable(_) => "CREATE TABLE",
         S::CreateIndex(_) => "CREATE INDEX",
         S::CreateView(_) => "CREATE VIEW",

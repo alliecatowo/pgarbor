@@ -309,6 +309,7 @@ fn relation_word(kind: RelKind) -> &'static str {
     match kind {
         RelKind::View => "view",
         RelKind::MatView => "materialized view",
+        RelKind::ForeignTable => "foreign table",
         RelKind::CompositeType => "type",
         RelKind::Sequence => "sequence",
         RelKind::Index | RelKind::PartitionedIndex => "index",
@@ -656,6 +657,19 @@ fn diff_relations(sa: Side, sb: Side, out: &mut Vec<Entry>) -> Result<()> {
         change(&mut d, "persistence", persistence_word(ra.persistence), persistence_word(rb.persistence));
         owner_change(&mut d, sa, ra.owner, sb, rb.owner);
         change(&mut d, "options", list_text(&ra.options), list_text(&rb.options));
+        if let (Some(fa), Some(fb)) = (&ra.foreign, &rb.foreign) {
+            let server = |s: Side, f: &ForeignTable| s.snap.foreign_server(f.server).map(|x| x.name.clone()).unwrap_or_default();
+            change(&mut d, "server", server(sa, fa), server(sb, fb));
+            let texts = |options: &GenericOptions| list_text(&crate::ddl::foreign::option_texts(options));
+            change(&mut d, "foreign options", texts(&fa.options), texts(&fb.options));
+            let columns = |r: &Relation, f: &ForeignTable| -> BTreeMap<String, GenericOptions> {
+                let live = r.columns.iter().filter(|c| !c.dropped);
+                live.filter_map(|c| f.columns.get(&c.attnum).map(|o| (c.name.clone(), o.clone()))).collect()
+            };
+            if columns(ra, fa) != columns(rb, fb) {
+                d.push("column options changed".to_string());
+            }
+        }
         if let (Some(va), Some(vb)) = (&ra.view, &rb.view) {
             if va.query.sql != vb.query.sql {
                 d.push("query changed".to_string());
