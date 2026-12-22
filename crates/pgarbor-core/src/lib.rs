@@ -21,6 +21,7 @@
 //! engine.create_branch("feature", &pgarbor_branches::CreateSource::branch("main"), &Default::default())?;
 //! ```
 
+mod announce;
 pub mod alloc;
 pub mod commit;
 pub mod diag;
