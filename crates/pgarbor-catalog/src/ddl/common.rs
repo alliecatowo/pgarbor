@@ -277,8 +277,14 @@ impl<'a> CatalogTxn<'a> {
     // CONTRACT
     pub fn require_schema_create(&mut self, ns: Oid) -> Result<()> {
         let cur = self.current_user();
-        if self.is_superuser(cur)? || self.env()?.path().temp_namespace == Some(ns) {
+        if self.is_superuser(cur)? {
             return Ok(());
+        }
+        // PG `pg_namespace_aclmask`: a session holds CREATE on its temporary schema exactly while it
+        // holds TEMPORARY on the database.
+        let env = self.env()?;
+        if env.path().temp_namespace == Some(ns) {
+            return env.check_temp_create(cur, ns);
         }
         let snap = self.snapshot()?;
         let schema = snap.namespace(ns).ok_or_else(|| errors::cache_lookup_failed("schema", ns))?;
@@ -365,6 +371,7 @@ impl<'a> CatalogTxn<'a> {
         if self.env()?.path().temp_namespace != Some(ns) || self.data().namespaces.contains_key(&ns) {
             return Ok(());
         }
+        self.env()?.check_temp_create(self.current_user(), ns)?;
         let name = format!("pg_temp_{}", ns.wrapping_sub(crate::search_path::TEMP_NAMESPACE_BASE));
         self.put(CatalogObject::Namespace(Namespace { oid: ns, name, owner: BOOTSTRAP_SUPERUSER, acl: None }))
     }
