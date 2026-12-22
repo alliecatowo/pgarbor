@@ -46,8 +46,53 @@ const QUERY_PLAN_COLUMN: &str = "QUERY PLAN";
 const EXPLAIN_TAG: &str = "EXPLAIN";
 
 pub fn exec_explain(cx: &mut ExecContext, explain: &BoundExplain) -> Result<ExecResult> {
-    ensure_plannable(&explain.statement)?;
     let opts = &explain.options;
+    let lines = match explain.statement.as_ref() {
+        BoundStatement::Rewritten(rewritten) => {
+            crate::rewritten::check_privileges(cx, rewritten)?;
+            let mut documents = Vec::with_capacity(rewritten.queries.len());
+            for query in &rewritten.queries {
+                documents.push(explain_lines(cx, query, opts)?);
+            }
+            merge_documents(opts.format, documents)
+        }
+        stmt => explain_lines(cx, stmt, opts)?,
+    };
+
+    // Step 4: shape the result.
+    let desc = vec![output_column(opts.format)];
+    let rows = output_rows(opts.format, lines);
+    Ok(ExecResult::Rows { desc, rows, tag: EXPLAIN_TAG.to_string() })
+}
+
+/// One document for the queries a statement was rewritten into by rules, from the document of each (PG
+/// `standard_ExplainOneQuery` for every query between one `ExplainBeginOutput` and `ExplainEndOutput`).
+fn merge_documents(format: ExplainFormat, documents: Vec<Vec<String>>) -> Vec<String> {
+    let (open, close) = match format {
+        ExplainFormat::Text if documents.is_empty() => return vec!["Query rewrites to nothing".to_string()],
+        // A blank line separates the plans.
+        ExplainFormat::Text => return documents.join(&String::new()),
+        ExplainFormat::Yaml => return documents.concat(),
+        ExplainFormat::Json => ("[", "]"),
+        ExplainFormat::Xml => ("<explain xmlns=\"http://www.postgresql.org/2009/explain\">", "</explain>"),
+    };
+    let mut merged = vec![open.to_string()];
+    for mut document in documents {
+        document.retain(|line| line != open && line != close);
+        if format == ExplainFormat::Json && merged.len() > 1 {
+            if let Some(last) = merged.last_mut() {
+                last.push(',');
+            }
+        }
+        merged.append(&mut document);
+    }
+    merged.push(close.to_string());
+    merged
+}
+
+/// Plan `stmt`, run it when ANALYZE asks for that, and render its plan.
+fn explain_lines(cx: &mut ExecContext, stmt: &BoundStatement, opts: &ExplainOptions) -> Result<Vec<String>> {
+    ensure_plannable(stmt)?;
 
     // Step 2: plan the inner statement, timing the planner for EXPLAIN ANALYZE.
     let t_plan = Instant::now();
@@ -60,23 +105,18 @@ pub fn exec_explain(cx: &mut ExecContext, explain: &BoundExplain) -> Result<Exec
             table_rows: Default::default(),
             notices: Default::default()
         };
-        let plan = pgarbor_plan::plan(&explain.statement, &pctx)?;
+        let plan = pgarbor_plan::plan(stmt, &pctx)?;
         pctx.notices.take().into_iter().for_each(|n| cx.se.notice(n));
         plan
     };
     let planning_ms = elapsed_ms(t_plan);
 
     // Step 3: render, running the plan first when ANALYZE was requested.
-    let lines: Vec<String> = if opts.analyze && executes_query(&explain.statement) {
-        analyze_lines(cx, &explain.statement, &plan, opts, planning_ms)?
+    if opts.analyze && executes_query(stmt) {
+        analyze_lines(cx, stmt, &plan, opts, planning_ms)
     } else {
-        pgarbor_plan::explain_plan(&plan, opts)?
-    };
-
-    // Step 4: shape the result.
-    let desc = vec![output_column(opts.format)];
-    let rows = output_rows(opts.format, lines);
-    Ok(ExecResult::Rows { desc, rows, tag: EXPLAIN_TAG.to_string() })
+        pgarbor_plan::explain_plan(&plan, opts)
+    }
 }
 
 /// Step 1: only statements that read or write relation data can be explained (PG: every statement
@@ -243,6 +283,18 @@ mod tests {
         assert_eq!(desc.type_id, TypeId::TEXT);
         let rows = output_rows(ExplainFormat::Yaml, lines);
         assert_eq!(rows, vec![vec![Datum::Text("- Plan: \n    Node Type: \"Seq Scan\"".to_string())]]);
+    }
+
+    #[test]
+    fn documents_of_a_rewritten_statement_become_one() {
+        let doc = |lines: &[&str]| lines.iter().map(|l| l.to_string()).collect::<Vec<String>>();
+        let json = vec![doc(&["[", "  {", "  }", "]"]); 2];
+        assert_eq!(merge_documents(ExplainFormat::Json, json), doc(&["[", "  {", "  },", "  {", "  }", "]"]));
+        assert_eq!(merge_documents(ExplainFormat::Json, Vec::new()), doc(&["[", "]"]));
+        let text = vec![doc(&["Insert on t"]), doc(&["Insert on l"])];
+        assert_eq!(merge_documents(ExplainFormat::Text, text), doc(&["Insert on t", "", "Insert on l"]));
+        assert_eq!(merge_documents(ExplainFormat::Text, Vec::new()), doc(&["Query rewrites to nothing"]));
+        assert_eq!(merge_documents(ExplainFormat::Yaml, Vec::new()), Vec::<String>::new());
     }
 
     #[test]
