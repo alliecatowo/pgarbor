@@ -41,15 +41,31 @@ pub fn parse(text: &str) -> Result<Vec<RawStatement>> {
     pgarbor_sql::parse(text)
 }
 
+/// The session's `transform_null_equals`.
+pub fn transform_null_equals(cx: &ExecContext) -> bool {
+    cx.se.guc.get("transform_null_equals").is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "on" | "true" | "yes" | "1"))
+}
+
 /// Bind one statement against the current environment. `declared` = types of `$1..$n`.
 pub fn bind(cx: &ExecContext, raw: &RawStatement, declared: &[TypeId], hook: Option<Rc<dyn PlVarHook>>) -> Result<BindOutput> {
+    bind_with_null_equals(cx, raw, declared, hook, transform_null_equals(cx))
+}
+
+/// [`bind`] under a `transform_null_equals` remembered from an earlier analysis.
+pub(crate) fn bind_with_null_equals(
+    cx: &ExecContext,
+    raw: &RawStatement,
+    declared: &[TypeId],
+    hook: Option<Rc<dyn PlVarHook>>,
+    transform_null_equals: bool,
+) -> Result<BindOutput> {
     let ctx = BindContext {
         env: &cx.se.env,
         session: BindSession { database: cx.se.services.database_name() },
         io_config: cx.se.io.clone(),
         statement_timestamp: cx.se.txn_ts,
         declared_params: declared.to_vec(),
-        transform_null_equals: cx.se.guc.get("transform_null_equals").is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "on" | "true" | "yes" | "1")),
+        transform_null_equals,
     };
     match hook {
         Some(h) => bind_with_hook(raw, &ctx, h),

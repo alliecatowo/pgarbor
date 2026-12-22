@@ -26,6 +26,7 @@ use pgarbor_catalog::session::{ActivityRow, BranchOp, BranchRows, BranchTable, B
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_branches::{BranchRef, ResetTarget};
 use pgarbor_core::{diag, Engine, SessionId, SessionShared};
+use pgarbor_exec::context::PlStatementKey;
 use pgarbor_exec::EngineServices;
 use std::sync::Arc;
 
@@ -179,6 +180,14 @@ fn signal_denied_role(terminate: bool) -> PgError {
 }
 
 impl EngineServices for SessionServices<'_> {
+    fn plpgsql_transform_null_equals(&self, key: PlStatementKey, search_path: &str, current: bool) -> bool {
+        let mut seen = self.prepared.plpgsql.borrow_mut();
+        let entry = seen.entry(key).or_insert_with(|| (search_path.to_string(), current));
+        if entry.0 != search_path {
+            *entry = (search_path.to_string(), current);
+        }
+        entry.1
+    }
     fn backend_pid(&self) -> i32 {
         self.shared.id.0
     }
