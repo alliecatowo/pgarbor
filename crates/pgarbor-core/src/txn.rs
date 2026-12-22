@@ -41,6 +41,7 @@
 //! # Write tracking
 //! First successful write (TxnKv put/delete) sets `wrote = true` and the session activity
 //! `backend_xid = Some(id)`.
+pub use pgarbor_storage::WriteBatch;
 use crate::engine::Engine;
 use crate::error;
 use crate::locks::mode::LockMode;
@@ -146,6 +147,32 @@ mod xid_snapshot_tests {
     }
 }
 
+/// Where the tree of a new database comes from.
+// CONTRACT
+#[derive(Debug)]
+pub enum DatabaseSource {
+    /// Share the tree of another database (copy on write).
+    Copy(Oid),
+    /// Build an empty tree from these entries.
+    Fresh(WriteBatch),
+}
+
+// CONTRACT
+#[derive(Debug)]
+pub(crate) enum DatabaseOp {
+    Create { oid: Oid, source: DatabaseSource },
+    Drop { oid: Oid },
+}
+
+fn database_in_use(message: String, sessions: usize) -> pgarbor_common::PgError {
+    let detail = if sessions == 1 {
+        "There is 1 other session using the database.".to_string()
+    } else {
+        format!("There are {sessions} other sessions using the database.")
+    };
+    pgarbor_common::PgError::new(pgarbor_common::SqlState(*b"55006"), message).with_detail(detail)
+}
+
 // CONTRACT
 #[derive(Debug)]
 pub struct Txn {
@@ -167,6 +194,8 @@ pub struct Txn {
     /// Statements that took a snapshot so far.
     pub(crate) statements: u64,
     pub(crate) overlay: Overlay,
+    /// Database trees to create or drop with the commit.
+    pub(crate) database_ops: Vec<DatabaseOp>,
     pub(crate) savepoints: Vec<Savepoint>,
     /// Last subxact id handed out (ids start at 1; 0 = top level).
     pub(crate) last_subxact: u32,
@@ -225,6 +254,7 @@ impl Txn {
             state: TxnState::InProgress,
             snapshot: None,
             statements: 0,
+            database_ops: Vec::new(),
             overlay: Overlay::new(),
             savepoints: Vec::new(),
             last_subxact: 0,
@@ -282,6 +312,44 @@ impl Txn {
     pub fn branch_name(&self) -> &str {
         &self.branch_name
     }
+    /// Add the data tree of database `oid` when this transaction commits.
+    // CONTRACT
+    pub fn create_database(&mut self, oid: Oid, source: DatabaseSource) -> Result<()> {
+        if let DatabaseSource::Copy(template) = source {
+            let others = self.other_database_sessions(template);
+            if !others.is_empty() {
+                let name = others.first().map(|s| s.database_name.clone()).unwrap_or_default();
+                return Err(database_in_use(
+                    format!("source database \"{name}\" is being accessed by other users"),
+                    others.len(),
+                ));
+            }
+        }
+        self.database_ops.push(DatabaseOp::Create { oid, source });
+        Ok(())
+    }
+
+    /// Remove the data tree of database `oid` when this transaction commits. `force` terminates
+    /// the other sessions connected to it.
+    // CONTRACT
+    pub fn drop_database(&mut self, oid: Oid, name: &str, force: bool) -> Result<()> {
+        let others = self.other_database_sessions(oid);
+        if !others.is_empty() {
+            if !force {
+                return Err(database_in_use(format!("database \"{name}\" is being accessed by other users"), others.len()));
+            }
+            self.engine.terminate_sessions(&others);
+        }
+        self.database_ops.push(DatabaseOp::Drop { oid });
+        Ok(())
+    }
+
+    fn other_database_sessions(&self, oid: Oid) -> Vec<Arc<SessionShared>> {
+        let mut sessions = self.engine.sessions().on_branch(&self.branch, None);
+        sessions.retain(|s| s.database_oid == oid && s.id != self.session.id);
+        sessions
+    }
+
     pub fn database(&self) -> Oid {
         self.database
     }

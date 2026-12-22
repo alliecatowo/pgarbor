@@ -13,6 +13,7 @@ use crate::keys;
 use crate::name;
 use crate::options::{BranchRef, CreateOptions, CreateSource, DeleteOptions, PurgeFilter};
 use crate::record::{
+    DatabaseRoot,
     BranchRecord, BranchState, ForkBase, ForkPoint, ForkStatus, NamedSnapshot, SnapshotKind, MAX_SNAPSHOTS_PER_BRANCH,
 };
 use pgarbor_common::{BranchId, CommitSeq, KvWrite, Oid, PageId, PgError, Result, SqlState};
@@ -378,6 +379,29 @@ pub fn exists_error(name: &str) -> PgError {
 /// Re-exported for callers that already hold a directory reader.
 pub fn resolve_active(dir: &dyn pgarbor_common::KvRead, b: &BranchRef) -> Result<BranchRecord> {
     directory::resolve(dir, b)
+}
+
+/// Register the tree of a new logical database on `id`. Run after [`advance_head`] in the same
+/// write, which has checked the generation and stored the fork point.
+// CONTRACT
+pub fn add_database(dir: &mut dyn KvWrite, id: &BranchId, db_oid: Oid, root: PageId) -> Result<()> {
+    let mut rec = directory::load_record(&*dir, id)?.ok_or_else(|| error::branch_id_not_found(id))?;
+    if rec.database_root(db_oid).is_some() {
+        return Err(PgError::internal(format!("database with OID {db_oid} already has a tree")));
+    }
+    rec.extra_databases.push(DatabaseRoot { db_oid, root });
+    rec.extra_databases.sort_by_key(|d| d.db_oid);
+    precheck(&rec)?;
+    directory::store_record(dir, &rec)
+}
+
+/// Drop the tree of a logical database from `id`. Other branches keep their own references.
+// CONTRACT
+pub fn remove_database(dir: &mut dyn KvWrite, id: &BranchId, db_oid: Oid) -> Result<()> {
+    let mut rec = directory::load_record(&*dir, id)?.ok_or_else(|| error::branch_id_not_found(id))?;
+    rec.extra_databases.retain(|d| d.db_oid != db_oid);
+    precheck(&rec)?;
+    directory::store_record(dir, &rec)
 }
 
 #[cfg(test)]

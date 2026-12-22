@@ -703,14 +703,19 @@ pub struct BoundDrop {
 #[derive(Clone, Debug, PartialEq)]
 pub struct BoundCreateDatabase {
     pub name: String,
-    pub owner: Oid,
+    /// `OWNER` role name; `None` is the current user.
+    pub owner: Option<String>,
     pub template: Option<String>,
     pub encoding: Option<String>,
+    /// `LOCALE`; `lc_collate` and `lc_ctype` override it.
     pub locale: Option<String>,
+    pub lc_collate: Option<String>,
+    pub lc_ctype: Option<String>,
     pub connection_limit: i32,
     pub is_template: bool,
     pub allow_connections: bool,
-    pub if_not_exists: bool,
+    pub tablespace: Option<String>,
+    pub oid: Option<Oid>,
 }
 
 // ---------------------------------------------------------------------------------------------

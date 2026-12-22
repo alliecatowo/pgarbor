@@ -13,7 +13,7 @@
 //! | `exec_create_enum/domain/composite` | `create_enum`, `create_domain`, `create_composite` | - |
 //! | `exec_create_function(f)` | `create_function(&f.function, f.or_replace)` | stored, never executed in v1 |
 //! | `exec_create_role(spec)` | `create_role(&spec)` | - |
-//! | `exec_create_database(d)` | 0A000 `CREATE DATABASE` (core amendment 02: single database per branch) | - |
+//! | `exec_create_database(d)` | `pg_database` row and the new data tree | 42501, 42P04, 3D000 |
 //! | `exec_comment(addr, text)` | `comment_on(&addr, text.as_deref())` (tag `COMMENT`) | - |
 //! | `exec_grant(specs, revoke)` | `grant_object_privileges(spec, revoke)` per spec, ONE run_ddl (tag `GRANT`/`REVOKE`) | - |
 //! | `exec_grant_role(specs)` / `exec_revoke_role(specs, admin_only, cascade)` | `grant_role` / `revoke_role` per spec (tags `GRANT ROLE` / `REVOKE ROLE`) | - |
@@ -35,6 +35,12 @@ use pgarbor_catalog::model::FuncKind;
 use pgarbor_catalog::{CatalogTxn, ObjectAddress};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_catalog::search_path::{SearchPath, SearchPathItem};
+use pgarbor_catalog::persist;
+use pgarbor_common::shared_keys::is_shared_key;
+use pgarbor_common::{KvRead, MemKv};
+use pgarbor_core::txn::WriteBatch;
+use pgarbor_core::txn::DatabaseSource;
+use std::ops::Bound;
 use pgarbor_sql::ir::{ConfigChange, TriggerCommand, BoundCreateDatabase, BoundCreateFunction, BoundCreateView};
 use pgarbor_sql::RawStatement;
 
@@ -203,10 +209,50 @@ pub fn exec_create_role(cx: &mut ExecContext, spec: &CreateRoleSpec) -> Result<E
     ddl_command(cx, "CREATE ROLE", |ddl| ddl.create_role(&spec))
 }
 
-#[allow(unused_variables)]
 pub fn exec_create_database(cx: &mut ExecContext, d: &BoundCreateDatabase) -> Result<ExecResult> {
-    // Core amendment 02: one logical database per branch; CREATE DATABASE stays unimplemented (0A000).
-    Err(PgError::unimplemented("EXE-35", "CREATE DATABASE"))
+    cx.txn.check_writable("CREATE DATABASE")?;
+    let new = pgarbor_catalog::ddl::schema::NewDatabase {
+        name: &d.name,
+        owner: d.owner.as_deref(),
+        template: d.template.as_deref(),
+        encoding: d.encoding.as_deref(),
+        locale: d.locale.as_deref(),
+        lc_collate: d.lc_collate.as_deref(),
+        lc_ctype: d.lc_ctype.as_deref(),
+        connection_limit: d.connection_limit,
+        is_template: d.is_template,
+        allow_connections: d.allow_connections,
+        tablespace: d.tablespace.as_deref(),
+        oid: d.oid,
+    };
+    let mut made = None;
+    let result = ddl_command(cx, "CREATE DATABASE", |ddl| {
+        made = Some(ddl.create_database(&new)?);
+        Ok(())
+    })?;
+    let (oid, template) = made.ok_or_else(|| PgError::internal("CREATE DATABASE made no row"))?;
+    let source = match template {
+        Some(t) => DatabaseSource::Copy(t),
+        None => DatabaseSource::Fresh(pristine_database(oid)?),
+    };
+    cx.txn.create_database(oid, source)?;
+    Ok(result)
+}
+
+/// The local entries of a freshly bootstrapped database (shared catalog rows live elsewhere).
+fn pristine_database(oid: Oid) -> Result<WriteBatch> {
+    let mut kv = MemKv::default();
+    persist::bootstrap(&mut kv)?;
+    // A stamp no DDL uses, so cached snapshots of other databases are never taken for this one.
+    persist::bump_version(&mut kv, (1 << 63) | u64::from(oid))?;
+    let mut entries = std::collections::BTreeMap::new();
+    for item in kv.scan(Bound::Unbounded, Bound::Unbounded)? {
+        let (key, value) = item?;
+        if !is_shared_key(&key) {
+            entries.insert(key.to_vec(), Some(value.to_vec()));
+        }
+    }
+    Ok(WriteBatch::from_map(entries))
 }
 
 pub fn exec_comment(cx: &mut ExecContext, addr: &ObjectAddress, text: Option<&str>) -> Result<ExecResult> {
@@ -327,17 +373,20 @@ mod tests {
         let mut cx = ExecContext::new(&mut txn, se);
         let d = BoundCreateDatabase {
             name: "other".to_string(),
-            owner: 10,
+            owner: None,
             template: None,
             encoding: None,
             locale: None,
             connection_limit: -1,
             is_template: false,
             allow_connections: true,
-            if_not_exists: false,
+            lc_collate: None,
+            lc_ctype: None,
+            tablespace: None,
+            oid: None,
         };
         match exec_create_database(&mut cx, &d) {
-            Ok(_) => panic!("CREATE DATABASE must not succeed"),
+            Ok(_) => panic!("an in-memory transaction has no database trees"),
             Err(e) => assert!(e.sqlstate == SqlState::FEATURE_NOT_SUPPORTED),
         }
     }
