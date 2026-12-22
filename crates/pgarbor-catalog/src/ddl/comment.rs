@@ -271,7 +271,7 @@ impl<'a> CatalogTxn<'a> {
             self.alter_database_owner(&name, new_owner)?;
         }
 
-        // Statistics objects follow below; casts, transforms and access methods have no owner.
+        // Aggregates belong to their functions; casts and transforms have no owner.
         let owned: Vec<ExtObject> = self
             .data()
             .ext
@@ -290,9 +290,7 @@ impl<'a> CatalogTxn<'a> {
                     ExtObject::EventTrigger(t) => t.owner,
                     ExtObject::Aggregate(_)
                     | ExtObject::Cast(_)
-                    | ExtObject::Statistic(_)
-                    | ExtObject::Transform(_)
-                    | ExtObject::AccessMethod(_) => return false,
+                    | ExtObject::Transform(_) => return false,
                 };
                 old_roles.contains(&owner)
             })

@@ -250,10 +250,16 @@ pub fn reject_regrole_constants(e: &BoundExpr) -> Result<()> {
 
 /// Dependency list of a bound expression (module docs).
 pub fn collect_dependencies(b: &Binder, e: &BoundExpr, table: Option<Oid>) -> Result<Vec<ObjectAddress>> {
-    // Classification depends only on the bound tree and OIDs, not on the catalog snapshot.
-    let _ = b;
     let mut out: Vec<ObjectAddress> = Vec::new();
     visit_deps(e, table, &mut out);
+    e.walk(&mut |node| {
+        if let ExprKind::FieldSelect(f) = &node.kind {
+            if let Some(dep) = super::expr_misc::field_dependency(b.env, f.arg.ty.oid, f.field) {
+                push_dep(&mut out, dep);
+            }
+        }
+        true
+    });
     Ok(out)
 }
 
