@@ -58,7 +58,7 @@ use super::context::{BindContext, Binder, BoundArg, ExprCtx};
 use super::params::ParamTable;
 use super::{coerce, dispatch, expr, params, types};
 use crate::diag;
-use crate::extra_stmt::{ExtraStatement, MaintenanceOption, ReindexKind};
+use crate::extra_stmt::{ExtraStatement, MaintenanceOption, MaintenanceTable, ReindexKind};
 use crate::ir::{
     BoundExecute, BoundExplain, BoundExpr, BoundLock, BoundPrepare, BoundStatement, CoercionForm, ExplainFormat,
     ExplainOptions, ExprKind, LockMode, MaintenanceKind,
@@ -734,7 +734,11 @@ fn bind_vacuum(b: &mut Binder, v: &VacuumStatement) -> Result<BoundStatement> {
     }
     let mut targets: Vec<Oid> = Vec::new();
     if let Some(name) = &v.table_name {
-        let (rel, _pos) = resolve_relation(b, name)?;
+        // PG ExecVacuum reports a missing relation without a cursor position.
+        let (rel, _pos) = resolve_relation(b, name).map_err(|mut e| {
+            e.position = None;
+            e
+        })?;
         if is_table_like(rel.kind) {
             targets.push(rel.oid);
         } else {
@@ -805,17 +809,17 @@ const VACUUM_OPTIONS: &[&str] = &[
     "BUFFER_USAGE_LIMIT",
 ];
 
-/// `VACUUM` / `ANALYZE` with an option list or legacy keywords (`ExtraStatement::Maintenance`). Checked the
-/// way PG's `ExecVacuum` checks them: option names (42601), `BUFFER_USAGE_LIMIT` (22023), boolean values
-/// (42601), then the column list. Maintenance has no physical effect in PGArbor, so an option changes the
-/// result only where it would change what the statement does: statistics collection (`ANALYZE` of VACUUM),
-/// `VERBOSE` output and `SKIP_LOCKED` are not implemented and are 0A000 (EXE-39).
+/// `VACUUM` / `ANALYZE` with an option list, legacy keywords or a table list (`ExtraStatement::Maintenance`).
+/// Checked the way PG's `ExecVacuum` checks them: option names (42601), `BUFFER_USAGE_LIMIT` (22023), boolean
+/// values (42601), then the column lists. Maintenance has no physical effect in PGArbor, so an option changes
+/// the result only where it would change what the statement does: `VERBOSE` writes one INFO line per table
+/// (the statistics lines PG adds after it are not produced), `VACUUM ANALYZE` runs as VACUUM, and
+/// `SKIP_LOCKED` is not implemented (0A000, EXE-39).
 pub fn bind_maintenance_options(
     b: &mut Binder,
     vacuum: bool,
     options: &[MaintenanceOption],
-    table: Option<&ObjectName>,
-    columns: &[Ident],
+    tables: &[MaintenanceTable],
 ) -> Result<BoundStatement> {
     let word = if vacuum { "VACUUM" } else { "ANALYZE" };
     let allowed = if vacuum { VACUUM_OPTIONS } else { ANALYZE_OPTIONS };
@@ -885,7 +889,7 @@ pub fn bind_maintenance_options(
     // PG ExecVacuum, ONLY_DATABASE_STATS: no table work, so no table list and no option that changes the
     // table work (ANALYZE, FULL, FREEZE, SKIP_LOCKED, SKIP_DATABASE_STATS). VERBOSE and PROCESS_MAIN/TOAST pass.
     if only_database_stats {
-        if table.is_some() {
+        if !tables.is_empty() {
             return Err(PgError::new(
                 SqlState::FEATURE_NOT_SUPPORTED,
                 "ONLY_DATABASE_STATS cannot be specified with a list of tables",
@@ -898,41 +902,50 @@ pub fn bind_maintenance_options(
             ));
         }
     }
-    if !analyze && !columns.is_empty() {
+    if !analyze && tables.iter().any(|t| !t.columns.is_empty()) {
         return Err(PgError::new(
             SqlState::FEATURE_NOT_SUPPORTED,
             "ANALYZE option must be specified when a column list is provided",
         ));
     }
     let mut targets: Vec<Oid> = Vec::new();
-    if let Some(name) = table {
+    for t in tables {
         // PG ExecVacuum reports a missing relation or column without a cursor position.
-        let (rel, _pos) = resolve_relation(b, name).map_err(|mut e| {
+        let (rel, _pos) = resolve_relation(b, &t.name).map_err(|mut e| {
             e.position = None;
             e
         })?;
         if is_table_like(rel.kind) {
-            for id in columns {
+            for id in &t.columns {
                 let col = b.ident(id);
                 if !rel.columns.iter().any(|c| c.name == col) {
                     return Err(diag::column_of_relation_missing(&col, &rel.name, None));
                 }
+            }
+            if vacuum && t.only && rel.kind == RelKind::PartitionedTable {
+                // PG ExecVacuum: ONLY has nothing to process for a partitioned table.
+                let msg = format!("VACUUM ONLY of partitioned table \"{}\" has no effect", rel.name);
+                b.notice(PgError::new(SqlState::WARNING, msg).with_severity(Severity::Warning));
+            }
+            if verbose {
+                // PG vacuum.c / analyze.c: INFO with the qualified name, before the work of the table.
+                let schema = b.env.snapshot().namespace(rel.namespace).map(|n| n.name.clone()).unwrap_or_default();
+                let line = if vacuum {
+                    format!("vacuuming \"{}.{}.{}\"", b.ctx.session.database, schema, rel.name)
+                } else {
+                    format!("analyzing \"{schema}.{}\"", rel.name)
+                };
+                b.notice(PgError::notice(line).with_severity(Severity::Info));
             }
             targets.push(rel.oid);
         } else {
             skip_warning(b, &rel.name, if vacuum { "vacuum" } else { "analyze" });
         }
     }
-    // Unimplemented output and locking options come after the table and column lookups, as PG's vacuum() does
-    // them after ExecVacuum has checked the option values; a missing relation is still reported as 42P01.
-    if verbose && !only_database_stats {
-        return Err(PgError::unimplemented("SQL-41", "VERBOSE output of VACUUM / ANALYZE"));
-    }
+    // Unimplemented locking options come after the table and column lookups, as PG's vacuum() does them after
+    // ExecVacuum has checked the option values; a missing relation is still reported as 42P01.
     if skip_locked {
         return Err(PgError::unimplemented("SQL-41", "SKIP_LOCKED"));
-    }
-    if vacuum && analyze {
-        return Err(PgError::unimplemented("SQL-41", "VACUUM ANALYZE (column statistics collection)"));
     }
     let kind = if vacuum { MaintenanceKind::Vacuum } else { MaintenanceKind::Analyze };
     Ok(BoundStatement::Maintenance { kind, targets })
