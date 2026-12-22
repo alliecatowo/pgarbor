@@ -636,14 +636,15 @@ fn bind_column_clauses(
                     let mut refs: Vec<i16> = Vec::new();
                     let ty = columns[i].type_id.clone();
                     let (bound_default, stored_default) =
-                        stored::bind_ddl_expr_with_source(
+                        stored::bind_ddl_column_default(
                             b,
                             expr,
-                            ExprCtx::column_default(),
-                            Some(ty),
+                            ty,
                             None,
+                            &col_name,
                             &mut refs,
                             &names_fn,
+                            false,
                         )?;
                     stored::reject_regrole_constants(&bound_default)?;
                     columns[i].default = Some(stored_default);
