@@ -3276,15 +3276,15 @@ fn num_processor_from_char(nodes: &[Node], num: &mut NumDesc, input: &[u8]) -> R
 // Number to_char / to_number SQL functions
 // ---------------------------------------------------------------------------------------------
 
-/// C `%.{prec}f` of a double (glibc spelling of the non-finite values).
+/// PG's own `%.{prec}f` of a double (`src/port/snprintf.c` spells the non-finite values).
 fn c_fixed(v: f64, prec: usize) -> String {
     if v.is_nan() {
-        "nan".to_string()
+        "NaN".to_string()
     } else if v.is_infinite() {
         if v < 0.0 {
-            "-inf".to_string()
+            "-Infinity".to_string()
         } else {
-            "inf".to_string()
+            "Infinity".to_string()
         }
     } else {
         format!("{v:.prec$}")
