@@ -9,7 +9,7 @@ use sqlparser::ast::{Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgum
 use super::coerce;
 use crate::diag;
 use super::context::{Binder, BoundArg, ExprCtx};
-use super::expr::bind_arg;
+use super::expr::{bare_value_function, bind_arg};
 use crate::ir::{BoundExpr, ExprKind, RangeColumn, XmlColumn, XmlExpr, XmlOp};
 use crate::parser_xml::{decode_spec, IS_DOCUMENT_MARKER, XML_MARKER};
 
@@ -71,7 +71,7 @@ fn value_name(label: &str, e: &Expr, what: &str) -> Result<String> {
         e = inner;
     }
     let column = match e {
-        Expr::Identifier(id) => Some(id),
+        Expr::Identifier(id) => Some(id).filter(|id| bare_value_function(id).is_none()),
         Expr::CompoundIdentifier(ids) => ids.last(),
         _ => None,
     };

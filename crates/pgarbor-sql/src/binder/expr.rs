@@ -279,6 +279,20 @@ pub fn bind_boolean(b: &mut Binder, e: &Expr, ec: ExprCtx, what: &str) -> Result
     coerce::coerce_to_boolean(b, &arg, what)
 }
 
+/// The SQL value function a lone identifier stands for. `current_catalog` and `current_schema` are
+/// keywords in PostgreSQL: unquoted, they are the value functions (no parentheses), never a column
+/// reference.
+pub(super) fn bare_value_function(id: &Ident) -> Option<SqlValueOp> {
+    if id.quote_style.is_some() {
+        return None;
+    }
+    match id.value.to_ascii_lowercase().as_str() {
+        "current_catalog" => Some(SqlValueOp::CurrentCatalog),
+        "current_schema" => Some(SqlValueOp::CurrentSchema),
+        _ => None,
+    }
+}
+
 /// Column reference (module docs). `pos` is the position of the first identifier.
 ///
 /// Candidate order follows PG `transformColumnRef`: `c` is a column (any level) or a whole-row
@@ -287,18 +301,9 @@ pub fn bind_boolean(b: &mut Binder, e: &Expr, ec: ExprCtx, what: &str) -> Result
 /// nothing matches, the same lookup is repeated with `want_error = true` so that the error is the
 /// one of the whole-name interpretation (42703 / 42P01 / 42702 as produced by `scope`).
 pub fn bind_column_ref(b: &mut Binder, parts: &[Ident], pos: Option<u32>, ec: ExprCtx) -> Result<BoundExpr> {
-    // `current_catalog` and `current_schema` are keywords in PostgreSQL: unquoted, they are the
-    // SQL value functions (no parentheses), never a column reference.
     if let [part] = parts {
-        if part.quote_style.is_none() {
-            let op = match part.value.to_ascii_lowercase().as_str() {
-                "current_catalog" => Some(SqlValueOp::CurrentCatalog),
-                "current_schema" => Some(SqlValueOp::CurrentSchema),
-                _ => None,
-            };
-            if let Some(op) = op {
-                return expr_func::bind_sql_value_function(b, op, None, pos);
-            }
+        if let Some(op) = bare_value_function(part) {
+            return expr_func::bind_sql_value_function(b, op, None, pos);
         }
     }
     if !ec.columns_ok && ec.clause == ExprClause::ColumnDefault {

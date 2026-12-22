@@ -703,3 +703,18 @@ fn plpgsql_analysis_that_failed_does_not_keep_its_transform_null_equals() {
     execute(&mut s,"CREATE FUNCTION h() RETURNS text LANGUAGE plpgsql AS $$DECLARE r record; v int; out text := ''; BEGIN FOR i IN 1..2 LOOP BEGIN SELECT count(*) INTO v FROM t WHERE x = NULL AND r.a IS NULL; out := out || v; EXCEPTION WHEN others THEN out := out || SQLSTATE || ' '; SELECT NULL::int AS a INTO r; PERFORM set_config('transform_null_equals','on',true); END; END LOOP; RETURN out; END$$");
     assert_eq!(rows(&mut s,"SELECT h()"),vec![vec![Datum::Text("55000 1".to_string())]]);
 }
+
+#[test]
+fn xml_labels_are_not_inferred_from_sql_value_functions() {
+    let (_db,mut s)=setup();
+    for sql in [
+        "SELECT XMLFOREST(CURRENT_SCHEMA)",
+        "SELECT XMLFOREST((current_catalog))",
+        "SELECT XMLFOREST(CURRENT_USER)",
+        "SELECT XMLELEMENT(NAME a, XMLATTRIBUTES(current_schema))",
+    ] {
+        assert_eq!(s.simple_query(sql).expect_err(sql).sqlstate.code(),"42601","{sql}");
+    }
+    assert_eq!(rows(&mut s,"SELECT XMLFOREST(\"current_schema\")::text, XMLFOREST(t.current_catalog)::text FROM (SELECT 1 AS \"current_schema\", 2 AS current_catalog) t"),
+        vec![vec![Datum::Text("<current_schema>1</current_schema>".into()),Datum::Text("<current_catalog>2</current_catalog>".into())]]);
+}
