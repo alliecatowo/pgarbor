@@ -2,7 +2,7 @@
 //! `ExecCheckIndexConstraints`), `execIndexing.c` (`ExecCheckIndexConstraints`). Spec: plan.rs
 //! `ConflictSpec` / `ConflictPlanAction`.
 //!
-//! ## `insert_or_resolve(ex, td, conflict, full_row, state)`
+//! ## `insert_or_resolve(ex, td, conflict, full_row, generated, state)`
 //! 1. Loop (at most 8 attempts; a concurrent inserter can win the race between probe and write):
 //!    `index_maint::find_conflict(ex, td, &full_row, arbiters)` where `arbiters = None` if
 //!    `conflict.any_unique` else `Some(&conflict.arbiter_indexes)`.
@@ -22,9 +22,9 @@
 //!    * `dml_update::apply_update(ex, td, rowid, &existing, new_row, modified_cols)` (constraints,
 //!      heap write, index update, FK hooks); `state.touched.insert(rowid)`; result `Updated`.
 //! The row lock taken by `find_conflict` is released only at transaction end (PG keeps it too).
-use pgarbor_catalog::model::GeneratedKind;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_plan::plan::{ConflictPlanAction, ConflictSpec};
+use pgarbor_sql::ir::BoundExpr;
 use pgarbor_types::Datum;
 use std::collections::HashSet;
 
@@ -62,13 +62,14 @@ pub fn insert_or_resolve(
     td: &TableDesc,
     conflict: &ConflictSpec,
     full_row: Vec<Datum>,
+    generated: &[(i16, BoundExpr)],
     state: &mut ConflictState,
 ) -> Result<ConflictOutcome> {
     let arbiters: Option<&[Oid]> = if conflict.any_unique { None } else { Some(conflict.arbiter_indexes.as_slice()) };
     let mut last_violation: Option<PgError> = None;
     for _ in 0..MAX_ATTEMPTS {
         if let Some(found) = index_maint::find_conflict(ex, td, &full_row, arbiters)? {
-            return resolve_conflict(ex, td, conflict, &full_row, found, state);
+            return resolve_conflict(ex, td, conflict, &full_row, found, generated, state);
         }
         match dml_insert::insert_row(ex, td, full_row.clone()) {
             Ok(rowid) => {
@@ -91,6 +92,7 @@ fn resolve_conflict(
     conflict: &ConflictSpec,
     full_row: &[Datum],
     found: ConflictRow,
+    generated: &[(i16, BoundExpr)],
     state: &mut ConflictState,
 ) -> Result<ConflictOutcome> {
     let (assignments, where_) = match &conflict.action {
@@ -116,22 +118,18 @@ fn resolve_conflict(
         }
     }
     crate::constraints::check_rls_wco(ex, td, &existing, pgarbor_sql::ir::WcoKind::RlsConflict)?;
-    // The conflict spec carries no generated-column expressions, so stored generated columns cannot
-    // be recomputed here. Fail explicitly rather than store stale generated values.
-    if has_stored_generated(td) {
-        return Err(PgError::unimplemented(
-            "EXE-30",
-            "ON CONFLICT DO UPDATE on a table with stored generated columns",
-        ));
-    }
     let mut new_row = existing.clone();
-    let mut modified: Vec<i16> = Vec::with_capacity(assignments.len());
+    let mut modified: Vec<i16> = Vec::with_capacity(assignments.len() + generated.len());
     for (attnum, expr) in assignments.iter() {
         let value = eval::eval(ex, expr, &eval_row)?;
         let slot = slot_index(ncols, *attnum)?;
         new_row[slot] = value;
         modified.push(*attnum);
     }
+    // Stored generated columns are recomputed over the new row; their values change, so they count as
+    // modified for index maintenance.
+    dml_update::recompute_generated(ex, generated, &mut new_row)?;
+    modified.extend(generated.iter().map(|(attnum, _)| *attnum));
     let updated = dml_update::apply_update(ex, td, rowid, &existing, new_row, Some(modified.as_slice()))?;
     state.touched.insert(rowid);
     Ok(ConflictOutcome::Updated { rowid, old: existing, row: updated })
@@ -152,10 +150,6 @@ fn slot_index(ncols: usize, attnum: i16) -> Result<usize> {
         .and_then(|a| a.checked_sub(1))
         .filter(|&i| i < ncols)
         .ok_or_else(|| PgError::internal(format!("ON CONFLICT assignment targets invalid attribute number {attnum}")))
-}
-
-fn has_stored_generated(td: &TableDesc) -> bool {
-    td.cols.iter().any(|c| !c.dropped && matches!(c.generated, Some(GeneratedKind::Stored)))
 }
 
 #[cfg(test)]
