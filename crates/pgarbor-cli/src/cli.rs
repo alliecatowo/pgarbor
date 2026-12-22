@@ -342,6 +342,8 @@ pub enum BranchCommand {
     Delete(BranchDeleteArgs),
     Reset(BranchResetArgs),
     Compare(BranchCompareArgs),
+    /// Give up a branch's fork point so that compaction can reclaim the pages it holds.
+    ReleaseFork(BranchReleaseForkArgs),
     /// Produce an independent standalone `.pga` for a branch (reflink when possible).
     Detach(BranchDetachArgs),
     /// Streaming compact export of a branch into a new standalone `.pga`.
@@ -495,6 +497,9 @@ pub struct BranchResetArgs {
     pub to_branch: Option<String>,
     #[arg(long)]
     pub to_parent: bool,
+    /// Undo this branch's own changes: go back to the state it was forked from.
+    #[arg(long)]
+    pub to_fork: bool,
     /// Save the current head under this snapshot label first.
     #[arg(long, value_name = "LABEL")]
     pub recovery_snapshot: Option<String>,
@@ -518,6 +523,19 @@ pub struct BranchCompareArgs {
     /// Skip the page-level shared/exclusive trace (faster on large files).
     #[arg(long)]
     pub no_pages: bool,
+    /// Report what each branch changed since one was forked from the other.
+    #[arg(long, conflicts_with = "no_pages")]
+    pub since_fork: bool,
+    #[command(flatten)]
+    pub db: DbFlag,
+}
+
+// CONTRACT
+#[derive(Args, Debug)]
+pub struct BranchReleaseForkArgs {
+    pub name: String,
+    #[arg(short = 'y', long)]
+    pub yes: bool,
     #[command(flatten)]
     pub db: DbFlag,
 }
