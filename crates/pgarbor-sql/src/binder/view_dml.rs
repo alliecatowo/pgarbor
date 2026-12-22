@@ -640,6 +640,21 @@ fn map_assignments(info: &ViewInfo, assignments: &mut [Assignment]) -> Result<()
     Ok(())
 }
 
+/// Resolve `SET column = DEFAULT` against the view itself: unlike an INSERT, which leaves an omitted column to
+/// the relation underneath, an UPDATE sets a view column without a default of its own to NULL (PG
+/// `rewriteTargetListIU`).
+fn resolve_update_defaults(view_tt: &TargetTable, assignments: &mut [Assignment]) -> Result<()> {
+    for a in assignments.iter_mut() {
+        let v = std::mem::replace(&mut a.value, BoundExpr::bool_const(false));
+        a.value = v.transform(&mut |x: BoundExpr| -> Result<BoundExpr> {
+            let ExprKind::SetToDefault { attnum } = &x.kind else { return Ok(x) };
+            let default = view_tt.column(*attnum).and_then(|c| c.default.clone());
+            Ok(default.unwrap_or_else(|| BoundExpr::null(x.ty)))
+        })?;
+    }
+    Ok(())
+}
+
 /// UPDATE of a view (module docs).
 pub fn rewrite_update(b: &mut Binder, upd: &mut BoundUpdate) -> Result<()> {
     let view = view_relation(b, upd.target.oid)?.clone();
@@ -649,6 +664,7 @@ pub fn rewrite_update(b: &mut Binder, upd: &mut BoundUpdate) -> Result<()> {
     check_updatable(&info, &[DmlKind::Update], false, &modified)?;
     let mut tt = base_target(b, &info, &upd.target, true)?;
     tt.wco = view_wcos(&info);
+    resolve_update_defaults(&upd.target, &mut upd.assignments)?;
     map_assignments(&info, &mut upd.assignments)?;
     let mut parts: Vec<BoundExpr> = upd.where_.take().into_iter().collect();
     parts.extend(view_quals(&info, upd.target_rt)?);
@@ -708,7 +724,10 @@ pub fn rewrite_merge(b: &mut Binder, m: &mut crate::ir::BoundMerge) -> Result<()
     tt.wco = view_wcos(&info);
     for w in m.whens.iter_mut() {
         match &mut w.action {
-            MergeActionKind::Update { assignments } => map_assignments(&info, assignments)?,
+            MergeActionKind::Update { assignments } => {
+                resolve_update_defaults(&m.target, assignments)?;
+                map_assignments(&info, assignments)?;
+            }
             MergeActionKind::Insert { columns, values, .. } => {
                 for a in columns.iter_mut() {
                     *a = map_attnum(&info, *a)?;

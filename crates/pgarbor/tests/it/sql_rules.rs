@@ -454,3 +454,18 @@ fn rules_read_the_values_of_a_multiple_column_assignment() {
     execute(&mut s, "UPDATE m SET (a, b) = (9, 9)");
     assert_eq!(rows(&mut s, "SELECT a, b FROM m"), vec![vec![int(7), int(8)]]);
 }
+
+#[test]
+fn update_to_default_through_a_view_uses_the_default_of_the_view() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE g (a int, b int DEFAULT 7, c int GENERATED ALWAYS AS (a * 2) STORED)");
+    execute(&mut s, "CREATE VIEW g1 AS SELECT * FROM g");
+    let int = Datum::Int4;
+    assert_eq!(rows(&mut s, "INSERT INTO g1 (a) VALUES (1) RETURNING b"), vec![vec![int(7)]]);
+    assert_eq!(rows(&mut s, "UPDATE g1 SET b = DEFAULT RETURNING b"), vec![vec![Datum::Null]]);
+    execute(&mut s, "ALTER VIEW g1 ALTER b SET DEFAULT 11");
+    assert_eq!(rows(&mut s, "UPDATE g1 SET (b, a) = (DEFAULT, 5) RETURNING a, b"), vec![vec![int(5), int(11)]]);
+    let error = s.simple_query("UPDATE g1 SET c = DEFAULT").expect_err("generated column");
+    assert_eq!(error.message, "column \"c\" can only be updated to DEFAULT");
+}
