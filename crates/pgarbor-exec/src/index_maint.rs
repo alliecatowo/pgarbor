@@ -343,8 +343,17 @@ pub fn lookup_unique(ex: &mut Executor, idx: &IndexDesc, values: &[Datum]) -> Re
 }
 
 /// Populate a NEW index from the table's rows (module docs, "Building"). Returns the number of
-/// entries written.
+/// entries written. The build runs under `pg_catalog, pg_temp` (PG `RestrictSearchPath` in
+/// `DefineIndex` and `reindex_index`), so expression index functions see that search_path.
 pub fn build_index(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<u64> {
+    let owner = ex.cx.se.env.current_user();
+    let rt = &mut *ex.rt;
+    let cx = &mut *ex.cx;
+    crate::ctas::with_restricted_search_path(cx, owner, false, |cx| build_index_in(&mut Executor::new(rt, cx), td, idx))
+}
+
+/// The index build itself, with the search_path already restricted by [].
+fn build_index_in(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<u64> {
     if idx.method != IndexMethod::Btree {
         return index_method::build(ex, td, idx);
     }
