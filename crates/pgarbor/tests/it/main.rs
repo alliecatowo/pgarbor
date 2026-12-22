@@ -25,6 +25,7 @@ mod enum_uncommitted_label;
 mod hash_record_array;
 mod large_objects;
 mod explain_settings;
+mod locking_cursor;
 mod pretty_viewdef;
 mod relation_size;
 mod timezone_views;
