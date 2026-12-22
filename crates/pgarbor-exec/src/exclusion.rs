@@ -4,11 +4,13 @@
 //!
 //! Writers of one constraint are serialized by a key lock on the index prefix, held to the end of the
 //! transaction; after it is granted the latest committed rows are read, not the statement snapshot's.
+//! A DELETE or UPDATE does not take that lock: it marks the row ([`mark_writer`]), and a conflict with a
+//! marked row waits for the writer to finish before it is judged again.
 //! The search is a scan of the heap, not of the index.
 use std::ops::Bound;
 
 use pgarbor_common::kv::prefix_upper_bound;
-use pgarbor_common::{PgError, Result, SqlState};
+use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use pgarbor_types::{Datum, TypeId};
@@ -49,6 +51,20 @@ pub(crate) struct Conflict {
     new_values: Vec<Datum>,
 }
 
+/// Held by a transaction that deletes or updates row `rowid`, until it ends.
+fn writer_key(index: Oid, rowid: u64) -> Vec<u8> {
+    let mut key = index_key::index_prefix(index).to_vec();
+    key.push(0xff);
+    key.extend_from_slice(&rowid.to_be_bytes());
+    key
+}
+
+/// Called before row `rowid` is deleted from, or updated in, the exclusion constraint of `idx`.
+pub(crate) fn mark_writer(ex: &mut Executor, idx: &IndexDesc, rowid: u64) -> Result<()> {
+    ex.txn().lock_and_read_latest(&writer_key(idx.oid, rowid), LockMode::ForUpdate, WaitPolicy::Block)?;
+    Ok(())
+}
+
 /// Lock the constraint and look for a row other than `own` that conflicts with `row`.
 pub(crate) fn find(
     ex: &mut Executor,
@@ -58,7 +74,37 @@ pub(crate) fn find(
     row: &[Datum],
 ) -> Result<Option<Conflict>> {
     let Some(new_values) = values_of(ex, idx, row)? else { return Ok(None) };
-    ex.txn().lock_and_read_latest(&index_key::index_prefix(idx.oid), LockMode::ForUpdate, WaitPolicy::Block)?;
+    let constraint_key = index_key::index_prefix(idx.oid);
+    loop {
+        let held = ex.txn().holds_key(&constraint_key);
+        ex.txn().lock_and_read_latest(&constraint_key, LockMode::ForUpdate, WaitPolicy::Block)?;
+        let Some((conflict, image)) = search(ex, td, idx, own, &new_values)? else { return Ok(None) };
+        let writer = writer_key(idx.oid, conflict.rowid);
+        if ex.txn().wait_for_key(&writer, WaitPolicy::NoWait)? {
+            // The writer may have committed between the search and the check.
+            let key = rowstore::row_key(td.oid, conflict.rowid);
+            let range = (Bound::Included(key.as_slice()), Bound::Included(key.as_slice()));
+            if ex.txn().latest_scan_vec(range.0, range.1, 1)?.first().is_some_and(|(_, now)| *now == image) {
+                return Ok(Some(conflict));
+            }
+        } else {
+            // The writer may need the constraint lock before it can finish.
+            if !held {
+                ex.txn().release_key(&constraint_key)?;
+            }
+            ex.txn().wait_for_key(&writer, WaitPolicy::Block)?;
+        }
+    }
+}
+
+/// The first latest-committed row other than `own` that conflicts, with its stored bytes.
+fn search(
+    ex: &mut Executor,
+    td: &TableDesc,
+    idx: &IndexDesc,
+    own: Option<u64>,
+    new_values: &[Datum],
+) -> Result<Option<(Conflict, Vec<u8>)>> {
     let prefix = rowstore::row_key(td.oid, 0)[..4].to_vec();
     let upper = prefix_upper_bound(&prefix);
     let mut last: Option<Vec<u8>> = None;
@@ -77,8 +123,9 @@ pub(crate) fn find(
             }
             let other = rowstore::decode_row(td, value, None)?;
             let Some(values) = values_of(ex, idx, &other)? else { continue };
-            if conflicts(ex, idx, &values, &new_values)? {
-                return Ok(Some(Conflict { rowid, row: other, values, new_values }));
+            if conflicts(ex, idx, &values, new_values)? {
+                let conflict = Conflict { rowid, row: other, values, new_values: new_values.to_vec() };
+                return Ok(Some((conflict, value.clone())));
             }
         }
         if batch.len() < SCAN_BATCH {

@@ -146,6 +146,19 @@ pub trait ExecTxn: KvWrite {
     /// with own writes (see [`LatestRead`]). Waits for conflicting holders under `WaitPolicy::Block`
     /// subject to lock_timeout / deadlock detection / cancel.
     fn lock_and_read_latest(&mut self, key: &[u8], mode: LockMode, policy: WaitPolicy) -> Result<LatestRead>;
+    /// Whether this transaction already holds a lock on `key`.
+    fn holds_key(&self, _key: &[u8]) -> bool {
+        true
+    }
+    /// Release a lock that protects nothing read or written yet.
+    fn release_key(&mut self, _key: &[u8]) -> Result<()> {
+        Ok(())
+    }
+    /// Wait until no other transaction holds a write lock on `key`, keeping no lock on it. False
+    /// when `policy` does not block and there is such a writer.
+    fn wait_for_key(&mut self, _key: &[u8], _policy: WaitPolicy) -> Result<bool> {
+        Ok(true)
+    }
     /// Table-level lock (DML: `RowExclusive`/`AccessShare`; DDL: `AccessExclusive`; LOCK TABLE: any).
     /// Returns false only for `NoWait`/`SkipLocked` when the lock is not available.
     fn lock_relation(&mut self, relid: RelId, mode: LockMode, policy: WaitPolicy) -> Result<bool>;
@@ -314,6 +327,18 @@ impl ExecTxn for TxnKv<'_> {
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         self.txn().scan_latest(lower, upper, limit)
+    }
+
+    fn holds_key(&self, key: &[u8]) -> bool {
+        self.txn().holds_key(key)
+    }
+
+    fn release_key(&mut self, key: &[u8]) -> Result<()> {
+        self.txn_mut().release_key(key)
+    }
+
+    fn wait_for_key(&mut self, key: &[u8], policy: WaitPolicy) -> Result<bool> {
+        self.txn_mut().wait_for_key(key, policy)
     }
 
     fn lock_and_read_latest(&mut self, key: &[u8], mode: LockMode, policy: WaitPolicy) -> Result<LatestRead> {
