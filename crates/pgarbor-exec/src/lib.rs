@@ -97,6 +97,7 @@ pub mod role_password;
 pub mod rowstore;
 pub mod runtime;
 pub mod session_fns;
+mod xml_map;
 pub mod sortutil;
 pub mod spi;
 pub mod temp;
