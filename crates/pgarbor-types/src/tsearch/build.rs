@@ -52,9 +52,17 @@ fn algorithm(language: &str) -> Option<Algorithm> {
     })
 }
 
+/// Languages `rust-stemmers` lacks whose stemmer in `tslex` agrees with PostgreSQL. Its Hindi and
+/// Nepali stemmers do not, so those stay unsupported here.
+const TSLEX_LANGUAGES: &[&str] =
+    &["armenian", "basque", "catalan", "estonian", "indonesian", "irish", "lithuanian", "serbian", "yiddish"];
+
 fn stem(language: &str, word: &str) -> TsResult<String> {
-    let algorithm = algorithm(language)
-        .ok_or_else(|| PgError::unimplemented(LEASE, format!("the {language} stemmer")))?;
+    let unsupported = || PgError::unimplemented(LEASE, format!("the {language} stemmer"));
+    if TSLEX_LANGUAGES.contains(&language) {
+        return crate::tslex::snowball_stem(language, word).ok_or_else(unsupported);
+    }
+    let algorithm = algorithm(language).ok_or_else(unsupported)?;
     let mut stem = Stemmer::create(algorithm).stem(word).into_owned();
     // Snowball 2.2, which PostgreSQL ships, keeps the double consonant of short stems such as
     // "added" and "egging"; the Rust port predates that rule.

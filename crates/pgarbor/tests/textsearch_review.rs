@@ -13,6 +13,20 @@ fn textsearch_builtin_dictionary_and_phrase_gap() {
 }
 
 #[test]
+fn textsearch_snowball_languages_rust_stemmers_lacks() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    for (config, text, vector) in [
+        ("armenian", "տուն տներում գրքերի", "'գրքերի':3 'տներ':2 'տուն':1"),
+        ("basque", "etxeetan", "'etxe':1"),
+        ("irish", "bhfuinneoga", "'fuinneoga':1"),
+    ] {
+        let sql = format!("SELECT to_tsvector('{config}'::regconfig,'{text}'::text)::text");
+        assert_eq!(rows(&mut s, &sql), vec![vec![Datum::text(vector)]], "{config}");
+    }
+}
+
+#[test]
 fn ts_rewrite_empty_query_and_inner_notice() {
     let db = Database::in_memory().unwrap();
     let mut s = session(&db, "main");

@@ -227,6 +227,11 @@ fn algorithm(language: &str) -> Option<Algorithm> {
     LANGUAGES.iter().find(|(name, _)| name.eq_ignore_ascii_case(language)).map(|(_, a)| *a)
 }
 
+/// Stem a lower-cased word with the Snowball stemmer of `language`; `None` if there is none.
+pub(crate) fn snowball_stem(language: &str, word: &str) -> Option<String> {
+    algorithm(language).map(|algorithm| stem(algorithm, word))
+}
+
 /// Stem a lower-cased word. An empty stem leaves the word as it was.
 fn stem(algorithm: Algorithm, word: &str) -> String {
     let stemmed = match algorithm {
