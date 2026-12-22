@@ -203,3 +203,12 @@ fn deparsed_xml_names_are_the_sql_labels() {
     execute(&mut s,&format!("CREATE VIEW restored AS {definition}"));
     assert_eq!(rows(&mut s,"SELECT e::text,f::text,p::text FROM restored"),rows(&mut s,"SELECT e::text,f::text,p::text FROM v"));
 }
+
+#[test]
+fn xmltable_refuses_undeclared_namespace_prefixes() {
+    let (_db,mut s)=setup();
+    for document in ["<r><p:a/></r>","<r p:a=\"1\"/>"] {
+        let sql=format!("SELECT * FROM XMLTABLE('/r' PASSING ('{document}'::xml) COLUMNS n int PATH '1')");
+        assert_eq!(s.simple_query(&sql).expect_err(&sql).sqlstate.code(),"2200M","{sql}");
+    }
+}

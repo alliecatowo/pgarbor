@@ -105,22 +105,25 @@ fn evaluate(
         return Err(PgError::new(SqlState(*b"10608"), "empty XPath expression"));
     }
     let data = text(args, 1)?;
-    // Namespace errors, which `xml_in` accepts, are fatal here.
-    let options = Options { document: true, drop_blanks: false, strict_namespaces: true };
-    let doc = match parse_value(data, true, false).and_then(|_| {
-        parser::parse(data, options).map_err(|detail| PgError::internal("namespace error").with_detail(detail))
-    }) {
-        Ok(doc) => doc,
-        Err(e) => {
-            let mut out = PgError::new(SqlState(*b"2200M"), "could not parse XML document");
-            out.detail = e.detail;
-            return Err(out);
-        }
-    };
+    let doc = parse_document(data)?;
     let path = xpath::compile(expression).map_err(xpath_error)?;
     let evaluator = Evaluator { doc: &doc, namespaces: &namespaces };
     let value = evaluator.evaluate(&path, NodeRef::node(0)).map_err(xpath_error)?;
     finish(&doc, value)
+}
+
+/// The document `xpath()` and `XMLTABLE` query. Namespace errors, which `xml_in` accepts, are fatal.
+fn parse_document(data: &str) -> Result<Doc> {
+    let options = Options { document: true, drop_blanks: false, strict_namespaces: true };
+    parse_value(data, true, false)
+        .and_then(|_| {
+            parser::parse(data, options).map_err(|detail| PgError::internal("namespace error").with_detail(detail))
+        })
+        .map_err(|e| {
+            let mut out = PgError::new(SqlState(*b"2200M"), "could not parse XML document");
+            out.detail = e.detail;
+            out
+        })
 }
 
 /// An XMLTABLE XPath result, retaining booleans until the SQL destination type is known.
@@ -138,7 +141,7 @@ pub fn table(
     row_path: &str,
     columns: &[Option<(String, bool)>],
 ) -> Result<Vec<Vec<Option<TableValue>>>> {
-    let doc = parse_value(document, true, false)?.doc;
+    let doc = parse_document(document)?;
     let compile = |path: &str| xpath::compile(path).map_err(xpath_error);
     let row_path = compile(row_path)?;
     let paths = columns
