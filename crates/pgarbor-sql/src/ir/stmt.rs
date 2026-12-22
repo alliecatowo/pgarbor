@@ -536,6 +536,8 @@ pub enum AlterAction {
     RelationOwner { rel: Oid, new_owner: Oid, keyword: AlterRelKeyword },
     /// `alter_index_options(index, set, reset)`.
     IndexOptions { index: Oid, set: Vec<String>, reset: Vec<String> },
+    /// `ALTER INDEX ... ALTER COLUMN ... SET STATISTICS`.
+    IndexStatistics { index: Oid, column: pgarbor_catalog::ddl::spec::IndexColumnSpec, target: i32 },
     /// `set_view_options(view, set, reset)`.
     ViewOptions { view: Oid, set: Vec<String>, reset: Vec<String> },
     /// `alter_sequence(seq, &options, owned_by)`.
@@ -625,7 +627,7 @@ impl AlterAction {
             AlterAction::RenameRelation { keyword, .. }
             | AlterAction::SetRelationSchema { keyword, .. }
             | AlterAction::RelationOwner { keyword, .. } => kw(keyword),
-            AlterAction::IndexOptions { .. } => "ALTER INDEX",
+            AlterAction::IndexOptions { .. } | AlterAction::IndexStatistics { .. } => "ALTER INDEX",
             AlterAction::ViewOptions { .. } => "ALTER VIEW",
             AlterAction::Sequence { .. } => "ALTER SEQUENCE",
             AlterAction::RenameSchema { .. } | AlterAction::SchemaOwner { .. } => "ALTER SCHEMA",

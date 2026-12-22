@@ -2005,6 +2005,29 @@ pub fn bind_alter_index_column_options(
     }
 }
 
+/// `ExtraStatement::AlterIndexColumnStatistics`.
+pub fn bind_alter_index_column_statistics(
+    b: &mut Binder,
+    if_exists: bool,
+    name: &ObjectName,
+    column: &pgarbor_catalog::ddl::spec::IndexColumnSpec,
+    target: i32,
+) -> Result<BoundStatement> {
+    let qn = qualify(b, name)?;
+    let index = match lookup_target(b, &qn)? {
+        Some((oid, RelKind::Index)) | Some((oid, RelKind::PartitionedIndex)) => oid,
+        Some(_) => return Err(errors::not_a(&qn.name, "index")),
+        None if if_exists => {
+            return Ok(BoundStatement::Noop {
+                tag: "ALTER INDEX".to_string(),
+                notices: vec![errors::kind_does_not_exist_skipping("relation", None, &qn.name)],
+            })
+        }
+        None => return Err(b.env.missing_relation(qn.schema_str(), &qn.name)),
+    };
+    Ok(BoundStatement::Alter(Box::new(AlterAction::IndexStatistics { index, column: column.clone(), target })))
+}
+
 /// `ExtraStatement::AlterIndex`: `ALTER INDEX [IF EXISTS] i SET (..) | RESET (..) | SET TABLESPACE t`,
 /// comma-separated. PG applies the subcommands in order; the catalog takes one reset list and one set
 /// list and applies the resets first, so a RESET after a SET in the same statement is 0A000 here.

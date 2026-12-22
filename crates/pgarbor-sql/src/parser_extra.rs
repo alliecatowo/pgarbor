@@ -29,6 +29,7 @@ mod trigger;
 pub mod routine;
 
 use crate::diag;
+use pgarbor_catalog::ddl::spec::IndexColumnSpec;
 use crate::extra_stmt::{
     AlterDatabaseAction, AlterDefaultPrivileges, AlterDomainAction, AlterMatViewAction, AlterSequenceAction,
     ColumnAttrAction, DefaultAclObject, ExtraStatement, MaintenanceOption, MaintenanceTarget, MatViewCmd,
@@ -2563,10 +2564,21 @@ fn parse_alter_index_column(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     cx.word("COLUMN");
     // The grammar takes a bare column number only for SET STATISTICS.
     let numbered = matches!(cx.peek().token, Token::Number(..));
-    if numbered {
-        cx.numeric()?;
+    let column = if numbered {
+        let token = cx.peek();
+        let text = cx.numeric()?;
+        if !text.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(cx.fail_at(&token));
+        }
+        match text.parse::<i16>() {
+            Ok(n) if n > 0 => IndexColumnSpec::Number(n),
+            _ => {
+                let e = PgError::new(SqlState::INVALID_PARAMETER_VALUE, "column number must be in range from 1 to 32767");
+                return Err(diag::with_position(e, cx.src.pos_of_span(token.span.clone())));
+            }
+        }
     } else {
-        cx.ident()?;
+        let column = cx.ident()?;
         if cx.word("RESET") {
             cx.expect_token(&Token::LParen)?;
             cx.comma_list(|c| dotted_name(c))?;
@@ -2574,7 +2586,8 @@ fn parse_alter_index_column(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
             cx.finish()?;
             return Ok(ExtraStatement::AlterIndexColumnOptions { if_exists, name, set: false });
         }
-    }
+        IndexColumnSpec::Name(if column.quote_style.is_some() { column.value } else { column.value.to_ascii_lowercase() })
+    };
     cx.expect_word("SET")?;
     if !numbered && matches!(cx.peek().token, Token::LParen) {
         cx.expect_token(&Token::LParen)?;
@@ -2584,9 +2597,9 @@ fn parse_alter_index_column(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
         return Ok(ExtraStatement::AlterIndexColumnOptions { if_exists, name, set: true });
     }
     cx.expect_word("STATISTICS")?;
-    cx.signed_int()?;
+    let target = if cx.word("DEFAULT") { -1 } else { cx.signed_int()? };
     cx.finish()?;
-    Ok(unsupported("ALTER INDEX ... ALTER COLUMN SET STATISTICS"))
+    Ok(ExtraStatement::AlterIndexColumnStatistics { if_exists, name, column, target })
 }
 
 /// `ALTER INDEX IF EXISTS name RENAME TO new` (PG `RenameStmt`, `OBJECT_INDEX`, `missing_ok`).
@@ -2991,10 +3004,11 @@ mod tests {
         assert!(is_extra("ALTER TYPE compfoo ALTER ATTRIBUTE f1 TYPE text, ADD ATTRIBUTE f4 int, DROP ATTRIBUTE f2"));
         assert_eq!(err("ALTER TEXT SEARCH CONFIGURATION c SET (x = 1)").sqlstate, SqlState::SYNTAX_ERROR);
         assert!(!is_extra("ALTER TYPE t ADD VALUE 'x'"));
-        assert_eq!(
-            ok("ALTER INDEX coord_idx ALTER COLUMN 3 SET STATISTICS -1"),
-            ExtraStatement::Unsupported { feature: "ALTER INDEX ... ALTER COLUMN SET STATISTICS".into() }
-        );
+        assert!(matches!(
+            ok("ALTER INDEX coord_idx ALTER COLUMN 3 SET STATISTICS DEFAULT"),
+            ExtraStatement::AlterIndexColumnStatistics { column: IndexColumnSpec::Number(3), target: -1, .. }
+        ));
+        assert_eq!(err("ALTER INDEX i ALTER COLUMN 0 SET STATISTICS 1").sqlstate, SqlState::INVALID_PARAMETER_VALUE);
         assert!(matches!(
             ok("ALTER TYPE compfoo ALTER ATTRIBUTE f4 SET DATA TYPE bigint"),
             ExtraStatement::Ext(crate::ext_stmt::ExtStmt::AlterTypeAttributes { .. })

@@ -59,7 +59,9 @@ fn lock_altered(cx: &mut ExecContext, action: &AlterAction) -> Result<()> {
         AlterAction::RenameRelation { rel, .. }
         | AlterAction::SetRelationSchema { rel, .. }
         | AlterAction::RelationOwner { rel, .. } => (*rel, LockMode::AccessExclusive),
-        AlterAction::IndexOptions { index, .. } => (*index, LockMode::ShareUpdateExclusive),
+        AlterAction::IndexOptions { index, .. } | AlterAction::IndexStatistics { index, .. } => {
+            (*index, LockMode::ShareUpdateExclusive)
+        }
         AlterAction::ViewOptions { view, .. } => (*view, LockMode::AccessExclusive),
         AlterAction::Sequence { sequence, .. } => (*sequence, LockMode::ShareRowExclusive),
         _ => return Ok(()),
@@ -95,6 +97,10 @@ pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResu
         AlterAction::IndexOptions { index, set, reset } => {
             let index = *index;
             run_plain(cx, |d| d.alter_index_options(index, set, reset))?;
+        }
+        AlterAction::IndexStatistics { index, column, target } => {
+            let (index, target) = (*index, *target);
+            run_plain(cx, |d| d.set_index_statistics(index, column, target))?;
         }
         AlterAction::ViewOptions { view, set, reset } => {
             let view = *view;

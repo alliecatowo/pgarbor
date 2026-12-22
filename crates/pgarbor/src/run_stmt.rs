@@ -285,6 +285,14 @@ impl Session {
             BoundStatement::Maintenance { kind: MaintenanceKind::Cluster, targets, .. } if targets.is_empty() => {
                 self.prevent_in_transaction_block("CLUSTER")?
             }
+            // A partitioned table is clustered one partition per transaction.
+            BoundStatement::Maintenance { kind: MaintenanceKind::Cluster, targets, .. } => {
+                let env = self.refresh_env()?;
+                let kind = targets.first().and_then(|t| env.snapshot().relation(*t)).map(|r| r.kind);
+                if kind == Some(pgarbor_catalog::model::RelKind::PartitionedTable) {
+                    self.prevent_in_transaction_block("CLUSTER")?
+                }
+            }
             BoundStatement::Vacuum(v) if v.vacuum => {
                 self.prevent_in_transaction_block("VACUUM")?
             }

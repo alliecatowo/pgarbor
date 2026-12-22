@@ -371,6 +371,13 @@ pub enum ExtraStatement {
     /// `ALTER INDEX [IF EXISTS] name ALTER COLUMN column SET (..)` (`set`) or `RESET (..)`: PG refuses
     /// these for every index (`AT_SetOptions` / `AT_ResetOptions`, SQLSTATE 42809).
     AlterIndexColumnOptions { if_exists: bool, name: ObjectName, set: bool },
+    /// `ALTER INDEX [IF EXISTS] i ALTER [COLUMN] c SET STATISTICS n`; -1 is `DEFAULT`.
+    AlterIndexColumnStatistics {
+        if_exists: bool,
+        name: ObjectName,
+        column: pgarbor_catalog::ddl::spec::IndexColumnSpec,
+        target: i32,
+    },
     /// `ALTER INDEX ALL IN TABLESPACE from SET TABLESPACE to [NOWAIT]`.
     AlterIndexAllInTablespace { from: Ident, to: Ident },
     /// `ALTER INDEX IF EXISTS name RENAME TO new` (the form without `IF EXISTS` stays with sqlparser).

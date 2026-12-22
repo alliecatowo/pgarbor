@@ -8,7 +8,7 @@ use pgarbor_common::{Oid, PgError, Result, SqlState};
 use crate::ddl::inherit::remap_expr;
 use crate::ddl::spec::FollowUp;
 use crate::errors;
-use crate::model::{CatalogObject, Constraint, ConstraintKind, Index, ObjectAddress, RelKind, Relation, StoredExpr};
+use crate::model::{CatalogObject, Constraint, ConstraintKind, Index, IndexKey, ObjectAddress, RelKind, Relation, StoredExpr};
 use crate::naming;
 use crate::partition;
 use crate::txn::CatalogTxn;
@@ -117,7 +117,11 @@ impl<'a> CatalogTxn<'a> {
             .filter(|i| i.table == child && i.parent == 0 && i.oid != parent_index)
             .filter(|i| {
                 i.method == wanted.method
-                    && i.keys == wanted.keys
+                    // Statistics targets do not make two indexes differ.
+                    && i.keys.len() == wanted.keys.len()
+                    && i.keys.iter().zip(&wanted.keys).all(|(a, b)| {
+                        IndexKey { stat_target: None, ..a.clone() } == IndexKey { stat_target: None, ..b.clone() }
+                    })
                     && i.n_key_columns == wanted.n_key_columns
                     && i.unique == wanted.unique
                     && i.nulls_not_distinct == wanted.nulls_not_distinct

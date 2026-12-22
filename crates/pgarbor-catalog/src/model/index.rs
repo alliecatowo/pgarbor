@@ -87,6 +87,9 @@ pub struct IndexKey {
     /// NULLS FIRST (default: true iff DESC, as PG).
     #[serde(default)]
     pub nulls_first: bool,
+    /// `attstattarget` of an expression key (None = default).
+    #[serde(default)]
+    pub stat_target: Option<i16>,
 }
 
 impl IndexKey {

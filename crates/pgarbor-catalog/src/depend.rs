@@ -901,6 +901,7 @@ mod derive_tests {
                     opclass: 1978,
                     descending: false,
                     nulls_first: false,
+                    stat_target: None,
                 }],
                 n_key_columns: 1,
                 unique: true,
