@@ -3,9 +3,9 @@
 //! `ConflictSpec` / `ConflictPlanAction`.
 //!
 //! ## `insert_or_resolve(ex, td, root, conflict, full_row, state)`
-//! 1. `index_maint::find_conflict(ex, td, &full_row, arbiters)` where `arbiters = None` if
+//! 1. `dml_insert::check_new_row`, then `index_maint::find_conflict(ex, td, &full_row, arbiters)` where `arbiters = None` if
 //!    `conflict.any_unique` else `Some(&conflict.arbiter_indexes)`. It locks the arbiter probe keys.
-//! 2. No conflict: `dml_insert::insert_row`; a 23505 from it propagates (no retry: the partial write of
+//! 2. No conflict: `dml_insert::store_new_row`; a 23505 from it propagates (no retry: the partial write of
 //!    a failed attempt would stay in the heap); success -> `Inserted`. Record the new rowid in
 //!    `state.touched`.
 //! 3. Conflict + `DoNothing` -> `Skipped` (not counted, no RETURNING row); under READ COMMITTED the row
@@ -77,10 +77,12 @@ pub fn insert_or_resolve(
     // row lock is what raises 40001 for a row another transaction changed.
     let lock_row = !matches!(conflict.action, ConflictPlanAction::DoNothing)
         || matches!(ex.txn().isolation(), IsolationLevel::RepeatableRead | IsolationLevel::Serializable);
+    // The row must be valid even when it will not be stored (PG `ExecInsert`: `ExecConstraints` first).
+    dml_insert::check_new_row(ex, td, &full_row)?;
     if let Some(found) = index_maint::find_conflict(ex, td, &full_row, arbiters, lock_row)? {
         return resolve_conflict(ex, td, root, conflict, &full_row, found, state);
     }
-    let rowid = dml_insert::insert_row(ex, td, full_row.clone())?;
+    let rowid = dml_insert::store_new_row(ex, td, &full_row)?;
     state.touched.insert((td.oid, rowid));
     Ok(ConflictOutcome::Inserted { rowid, row: full_row })
 }

@@ -145,3 +145,4 @@ mod wal_positions;
 mod large_object_files;
 mod builtin_schema_acl;
 mod sql_grouped_queries;
+mod sql_conflict_row_checks;

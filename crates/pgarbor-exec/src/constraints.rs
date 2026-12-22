@@ -91,16 +91,14 @@ pub fn check_constraints(ex: &mut Executor, td: &TableDesc, row: &[Datum]) -> Re
 }
 
 /// NOT NULL then CHECK, the order PG uses for INSERT and UPDATE (module docs). Row-security WITH
-/// CHECKs of the statement's target run first and view check options last (PG `ExecInsert`/`ExecUpdate`
-/// order: `WCO_RLS_*` before `ExecConstraints`, `WCO_VIEW_CHECK` after the row is stored).
+/// CHECKs of the statement's target run first; view check options wait until the row and its index entries
+/// are stored (PG `ExecInsert`/`ExecUpdate`: `WCO_RLS_*` before `ExecConstraints`, `WCO_VIEW_CHECK` last).
 /// `rls` names the write being done (`RlsInsert` / `RlsUpdate`): MERGE and `ON CONFLICT DO UPDATE`
 /// carry both sets.
 pub fn enforce(ex: &mut Executor, td: &TableDesc, row: &[Datum], rls: WcoKind) -> Result<()> {
-    let wco = statement_wco(ex, td)?;
-    wco.check(ex, td, row, rls)?;
+    check_rls_wco(ex, td, row, rls)?;
     check_not_null(ex, td, row)?;
-    check_constraints(ex, td, row)?;
-    wco.check(ex, td, row, WcoKind::ViewCheck)
+    check_constraints(ex, td, row)
 }
 
 /// The running statement's WITH CHECK OPTIONs as they apply to rows of one relation.
@@ -148,10 +146,9 @@ fn statement_wco(ex: &Executor, td: &TableDesc) -> Result<StatementWco> {
     Ok(none)
 }
 
-/// The statement's checks of one kind, for a write that does not go through [`enforce`] or must be
-/// checked before it: an INSERT's proposed row (PG checks it before the speculative insertion of
-/// `INSERT ... ON CONFLICT`, so a conflicting row is still rejected), the new row of an UPDATE that
-/// moves to another partition, or the existing row a MERGE / `ON CONFLICT DO UPDATE` is about to change.
+/// The statement's checks of one kind, where [`enforce`] does not make them: the view check options of a
+/// stored row, the new row of an UPDATE that moves to another partition, or the existing row a MERGE /
+/// `ON CONFLICT DO UPDATE` is about to change.
 pub fn check_rls_wco(ex: &mut Executor, td: &TableDesc, row: &[Datum], kind: WcoKind) -> Result<()> {
     statement_wco(ex, td)?.check(ex, td, row, kind)
 }
