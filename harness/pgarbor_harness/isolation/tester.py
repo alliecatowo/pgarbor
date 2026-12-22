@@ -66,7 +66,7 @@ from __future__ import annotations
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Optional
 
@@ -284,7 +284,9 @@ class _Run:
 
     # -- connections -----------------------------------------------------------------------
     def connect_all(self) -> None:
-        # The isolation suite is run by pg_regress too: libpq reads the same settings from here.
+        # The isolation suite is run by pg_regress too: libpq reads its settings from here, and the
+        # settings of the differential corpus, which would win over them, do not belong here.
+        self.endpoint = replace(self.endpoint, gucs=())
         os.environ.update({k: config.REGRESS_ENV[k] for k in ("PGTZ", "PGDATESTYLE", "PGOPTIONS")})
         try:
             self.ctrl = Session(self.endpoint, "control connection", self.max_wait)
