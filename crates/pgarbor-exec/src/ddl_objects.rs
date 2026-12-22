@@ -390,7 +390,8 @@ pub(crate) fn exec_drop_trigger(cx: &mut ExecContext, relation: Option<Oid>, tab
             None => {
                 let msg = format!("trigger \"{name}\" for table \"{}\" does not exist", rel.name);
                 if if_exists {
-                    ddl.notice(PgError::notice(format!("{msg}, skipping")));
+                    // The skip NOTICE says `relation` where the error says `table` (PG trigger.c).
+                    ddl.notice(PgError::notice(format!("trigger \"{name}\" for relation \"{}\" does not exist, skipping", rel.name)));
                     Ok(())
                 } else {
                     Err(PgError::new(SqlState::UNDEFINED_OBJECT, msg))

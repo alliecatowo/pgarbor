@@ -635,7 +635,7 @@ fn bind_column_clauses(
                 }
                 ColumnOption::Default(expr) => {
                     if saw_default || columns[i].serial.is_some() {
-                        return Err(column_error("multiple default values specified", &col_name, table));
+                        return Err(diag::with_position(column_error("multiple default values specified", &col_name, table), clause_pos));
                     }
                     saw_default = true;
                     let mut refs: Vec<i16> = Vec::new();
@@ -675,7 +675,10 @@ fn bind_column_clauses(
                     match generation_expr {
                         Some(gen_expr) => {
                             if saw_generated {
-                                return Err(column_error("multiple generation clauses specified", &col_name, table));
+                                return Err(diag::with_position(
+                                    column_error("multiple generation clauses specified", &col_name, table),
+                                    clause_pos,
+                                ));
                             }
                             saw_generated = true;
                             let ty = columns[i].type_id.clone();
