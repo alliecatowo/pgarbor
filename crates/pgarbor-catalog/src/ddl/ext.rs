@@ -112,6 +112,7 @@ impl<'a> CatalogTxn<'a> {
             Some(ExtObject::Collation(c)) => Ok((c.namespace, c.owner)),
             Some(ExtObject::Extension(e)) => Ok((e.namespace, e.owner)),
             Some(ExtObject::TsConfig(c)) => Ok((c.namespace, c.owner)),
+            Some(ExtObject::Statistic(s)) => Ok((s.namespace, s.owner)),
             Some(ExtObject::TsDict(d)) => Ok((d.namespace, d.owner)),
             _ => Err(errors::cache_lookup_failed("object", addr.oid)),
         }
@@ -177,6 +178,15 @@ impl<'a> CatalogTxn<'a> {
                     )));
                 }
             }
+            Some(ExtObject::Statistic(_)) => {
+                // PG `IsThereStatisticInNamespace`-style check: the object itself counts too.
+                if env.snapshot().statistic_in_namespace(ns, name).is_some() {
+                    return Err(PgError::new(
+                        SqlState::DUPLICATE_OBJECT,
+                        format!("statistics object \"{name}\" already exists in schema \"{ns_name}\""),
+                    ));
+                }
+            }
             Some(ExtObject::TsDict(d)) => {
                 if env.ts_dict_in_namespace(ns, name).is_some_and(|other| other.oid != d.oid) {
                     return Err(PgError::new(SqlState::DUPLICATE_OBJECT, format!(
@@ -229,6 +239,7 @@ impl<'a> CatalogTxn<'a> {
             ExtObject::Collation(c) => c.owner = new_owner,
             ExtObject::Extension(e) => e.owner = new_owner,
             ExtObject::TsConfig(c) => c.owner = new_owner,
+            ExtObject::Statistic(s) => s.owner = new_owner,
             ExtObject::TsDict(d) => d.owner = new_owner,
             _ => return Err(PgError::internal("ALTER OWNER on an object without owner")),
         }
@@ -254,6 +265,7 @@ impl<'a> CatalogTxn<'a> {
             ExtObject::Collation(c) => c.name = new_name.to_string(),
             ExtObject::Extension(e) => e.name = new_name.to_string(),
             ExtObject::TsConfig(c) => c.name = new_name.to_string(),
+            ExtObject::Statistic(s) => s.name = new_name.to_string(),
             ExtObject::TsDict(d) => d.name = new_name.to_string(),
             ExtObject::Operator(o) => o.name = new_name.to_string(),
             _ => return Err(PgError::internal("RENAME on an object without a name")),
@@ -281,6 +293,7 @@ impl<'a> CatalogTxn<'a> {
             Some(ExtObject::Conversion(c)) => c.name.clone(),
             Some(ExtObject::Collation(c)) => c.name.clone(),
             Some(ExtObject::TsConfig(c)) => c.name.clone(),
+            Some(ExtObject::Statistic(s)) => s.name.clone(),
             Some(ExtObject::TsDict(d)) => d.name.clone(),
             _ => return Err(errors::cache_lookup_failed("object", addr.oid)),
         };
@@ -295,6 +308,7 @@ impl<'a> CatalogTxn<'a> {
             ExtObject::Conversion(c) => c.namespace = new_ns,
             ExtObject::Collation(c) => c.namespace = new_ns,
             ExtObject::TsConfig(c) => c.namespace = new_ns,
+            ExtObject::Statistic(s) => s.namespace = new_ns,
             ExtObject::TsDict(d) => d.namespace = new_ns,
             _ => return Err(PgError::internal("SET SCHEMA on an object without schema")),
         }
@@ -355,6 +369,9 @@ impl<'a> CatalogTxn<'a> {
                 }
                 self.put_ext(ExtObject::Operator(p))?;
             }
+        }
+        if a.class == ObjClass::Statistic {
+            self.forget_statistic_data(a.oid)?;
         }
         self.remove(ObjKind::Ext, a.oid)?;
         self.clear_descriptions(a.class.classid(), a.oid)?;

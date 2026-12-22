@@ -13,6 +13,7 @@
 //! | role membership | [`RoleMembership`] | `b'm'` |
 //! | database | [`Database`] | `b'd'` |
 //! | description (COMMENT ON) | `String` | `b'D'` (key = `DescriptionKey`) |
+//! | planner statistics of a relation | [`RelationStats`] | `b's'` (key = the relation's OID) |
 //! | operator / aggregate def / opfamily / opclass / cast / conversion / collation / extension | [`ExtObject`] | `b'x'` |
 pub mod common;
 pub mod constraint;
@@ -23,6 +24,7 @@ pub mod namespace;
 pub mod object;
 pub mod relation;
 pub mod sequence;
+pub mod stats;
 pub mod types;
 
 pub use common::{
@@ -44,4 +46,7 @@ pub use relation::{
     ReplicaIdentity, Rule, ViewDef,
 };
 pub use sequence::Sequence;
+pub use stats::{
+    ColumnStats, DependencyItem, ExtendedStats, IndexStats, McvItem, NDistinctItem, RelationStats, StatSlot, StatisticExt,
+};
 pub use types::{BaseTypeDef, RangeTypeDef, EnumLabelDef, TypeDef, TypeObj};

@@ -5,14 +5,18 @@
 use pgarbor_catalog::ddl::drop_stmt::{DropKind, DropTarget};
 use pgarbor_catalog::ddl::ext_aggregate::lookup_aggregate;
 use pgarbor_catalog::ddl::ext_spec::*;
+use pgarbor_catalog::ddl::statistics::wrong_relation_kind;
+use pgarbor_catalog::model::RelKind;
+use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::names::TypeName;
-use sqlparser::ast::{ArgMode, DataType, Ident, ObjectName, ObjectNamePart, OperateFunctionArg};
+use sqlparser::ast::{ArgMode, DataType, Expr, Ident, ObjectName, ObjectNamePart, OperateFunctionArg};
 
-use super::context::Binder;
+use super::context::{Binder, ExprCtx};
+use super::stored;
 use super::types::data_type_to_type_name;
 use crate::ext_stmt::*;
-use crate::ir::{AlterAction, BoundDrop, BoundStatement};
+use crate::ir::{AlterAction, BoundDrop, BoundStatement, ExprKind};
 
 fn ext(d: ExtDdl) -> BoundStatement {
     BoundStatement::Ext(Box::new(d))
@@ -192,8 +196,72 @@ fn ext_obj_ref(b: &mut Binder, o: &ObjectRef) -> Result<Option<ExtObjRef>> {
         ObjectRef::EventTrigger(n) => ExtObjRef::EventTrigger(b.ident(n)),
         ObjectRef::Collation(n) => ExtObjRef::Collation(qname(b, n)?),
         ObjectRef::Extension(n) => ExtObjRef::Extension(b.ident(n)),
+        ObjectRef::Statistics(n) => ExtObjRef::Statistic(qname(b, n)?),
         _ => return Ok(None),
     }))
+}
+
+/// CREATE STATISTICS (PG `ProcessUtilitySlow` and `transformStatsStmt`): exactly one plain relation, whose
+/// columns the expressions may read. Everything else is checked by the catalog.
+fn create_statistics(
+    b: &mut Binder,
+    if_not_exists: bool,
+    name: Option<&ObjectName>,
+    kinds: &[Ident],
+    keys: &[StatsKeyAst],
+    from: &[StatsFromAst],
+) -> Result<BoundStatement> {
+    let unsupported = |m: &str| PgError::new(SqlState::FEATURE_NOT_SUPPORTED, m);
+    let table = match from {
+        [StatsFromAst::Relation { name, .. }] => qname(b, name)?,
+        [StatsFromAst::Other] => {
+            return Err(unsupported("CREATE STATISTICS only supports relation names in the FROM clause"))
+        }
+        _ => return Err(unsupported("only a single relation is allowed in CREATE STATISTICS")),
+    };
+    let relation = match b.env.lookup_class(table.schema.as_deref(), &table.name)? {
+        Some(ClassRef::Relation(oid)) => oid,
+        Some(ClassRef::Index(_) | ClassRef::SystemIndex(_)) => {
+            return Err(wrong_relation_kind(&table.name, RelKind::Index))
+        }
+        Some(ClassRef::Sequence(_)) => return Err(wrong_relation_kind(&table.name, RelKind::Sequence)),
+        None => {
+            let message = format!("relation \"{}\" does not exist", table.display());
+            return Err(PgError::new(SqlState::UNDEFINED_TABLE, message));
+        }
+    };
+    let name = name.map(|n| qname(b, n)).transpose()?;
+    let kinds = kinds.iter().map(|k| b.ident(k)).collect();
+    let mut bound = Vec::with_capacity(keys.len());
+    for key in keys {
+        bound.push(match key {
+            StatsKeyAst::Column(c) => StatisticsKey::Name(b.ident(c)),
+            StatsKeyAst::Expr(e) => statistics_expression(b, relation, e)?,
+        });
+    }
+    Ok(ext(ExtDdl::CreateStatistics(StatisticsSpec { if_not_exists, name, kinds, keys: bound, relation })))
+}
+
+fn statistics_expression(b: &mut Binder, relation: Oid, e: &Expr) -> Result<StatisticsKey> {
+    let bound = stored::bind_relation_expr(b, e, relation, ExprCtx::statistics_expr())?;
+    let mut refs = Vec::new();
+    bound.collect_columns(0, &mut refs);
+    if refs.iter().any(|r| r.attnum <= 0) {
+        return Err(PgError::new(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            "statistics creation on system columns is not supported",
+        ));
+    }
+    if let ExprKind::Column(c) = &bound.kind {
+        return Ok(StatisticsKey::Column(c.attnum));
+    }
+    let mut columns: Vec<i16> = refs.iter().map(|r| r.attnum).collect();
+    columns.sort_unstable();
+    columns.dedup();
+    let env = b.env;
+    let names = |a: i16| env.snapshot().relation(relation).and_then(|r| r.column(a)).map(|c| c.name.clone());
+    let expr = stored::store_expr(b, &bound, Some(relation), &names)?;
+    Ok(StatisticsKey::Expr { expr, ty: bound.ty, columns })
 }
 
 fn ts_args(b: &mut Binder, defs: &[DefElem]) -> Vec<(String, Option<TsArg>)> {
@@ -216,6 +284,22 @@ fn ts_args(b: &mut Binder, defs: &[DefElem]) -> Vec<(String, Option<TsArg>)> {
 /// `ExtraStatement::Ext`.
 pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
     match stmt {
+        ExtStmt::CreateStatistics { if_not_exists, name, kinds, keys, from } => {
+            create_statistics(b, *if_not_exists, name.as_ref(), kinds, keys, from)
+        }
+        ExtStmt::AlterStatistics { name, action } => {
+            Ok(ext(ExtDdl::AlterStatistics { name: qname(b, name)?, action: alter_ext(b, action)? }))
+        }
+        ExtStmt::SetStatisticsTarget { name, if_exists, target } => Ok(ext(ExtDdl::SetStatisticsTarget {
+            name: qname(b, name)?,
+            if_exists: *if_exists,
+            target: *target,
+        })),
+        ExtStmt::DropStatistics { names, if_exists, cascade } => Ok(ext(ExtDdl::DropStatistics {
+            names: names.iter().map(|n| qname(b, n)).collect::<Result<_>>()?,
+            if_exists: *if_exists,
+            cascade: *cascade,
+        })),
         ExtStmt::CreateTsConfig { name, defs } => {
             let name = qname(b, name)?;
             let defs = defs.iter().map(|def| {

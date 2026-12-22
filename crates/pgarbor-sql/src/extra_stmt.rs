@@ -34,6 +34,14 @@ pub enum TxnCommandKind {
     SetSessionCharacteristics,
 }
 
+/// One relation of `VACUUM` / `ANALYZE` (PG `VacuumRelation`): `[ONLY] name [*] [(column, ...)]`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MaintenanceTarget {
+    pub table: ObjectName,
+    pub only: bool,
+    pub columns: Vec<Ident>,
+}
+
 /// One option of `VACUUM` / `ANALYZE` (PG `DefElem` in `VacuumStmt.options`). `name` is upper-cased.
 /// `value` is the value as written (a boolean word, a number with its sign, or a string's contents);
 /// `None` when the option has no value.
@@ -220,11 +228,9 @@ pub enum ExtraStatement {
     Cluster { table: Option<ObjectName>, index: Option<Ident> },
     /// `CHECKPOINT`.
     Checkpoint,
-    /// `VACUUM` (`vacuum` true) or `ANALYZE` written with an option list `(...)`, a legacy option
-    /// keyword (`VACUUM FULL|FREEZE|VERBOSE|ANALYZE`, `ANALYZE VERBOSE`), or a table list (commas, `ONLY`
-    /// or `*`), then `[table_and_columns [, ...]]`. Legacy keywords become options without a value, as PG's
-    /// grammar does.
-    Maintenance { vacuum: bool, options: Vec<MaintenanceOption>, tables: Vec<MaintenanceTable> },
+    /// Every form of `VACUUM` (`vacuum` true) and `ANALYZE`. Legacy keywords become options without a
+    /// value, as PG's grammar does. No targets = every table.
+    Maintenance { vacuum: bool, options: Vec<MaintenanceOption>, targets: Vec<MaintenanceTarget> },
     /// `COMMENT ON {FUNCTION|PROCEDURE|ROUTINE} name [(argument list)] IS {'text' | NULL}`. `args` is
     /// `None` when the argument list was omitted; argument modes and names are kept (the binder ignores
     /// them for identity).

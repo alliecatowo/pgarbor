@@ -131,15 +131,44 @@ pub enum ExtObjRef {
     EventTrigger(String),
     Collation(QName),
     Extension(String),
+    Statistic(QName),
     Language(String),
     Transform { for_type: TypeName, language: String },
     /// Already resolved by the binder.
     Address(crate::model::ObjectAddress),
 }
 
+/// CREATE STATISTICS with its table resolved and its expressions bound.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StatisticsSpec {
+    pub if_not_exists: bool,
+    /// `None`: PG derives the name from the table and the keys.
+    pub name: Option<QName>,
+    /// Kinds as written (folded).
+    pub kinds: Vec<String>,
+    pub keys: Vec<StatisticsKey>,
+    pub relation: Oid,
+}
+
+/// One entry of the ON list.
+#[derive(Clone, Debug, PartialEq)]
+pub enum StatisticsKey {
+    /// A column by (folded) name.
+    Name(String),
+    /// A parenthesized expression that is just a column.
+    Column(i16),
+    /// An expression with its type and the columns it reads.
+    Expr { expr: crate::model::StoredExpr, ty: pgarbor_types::TypeId, columns: Vec<i16> },
+}
+
 /// One extensibility statement.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExtDdl {
+    CreateStatistics(StatisticsSpec),
+    AlterStatistics { name: QName, action: AlterExt },
+    /// `ALTER STATISTICS .. SET STATISTICS n`; `None` = DEFAULT.
+    SetStatisticsTarget { name: QName, if_exists: bool, target: Option<i32> },
+    DropStatistics { names: Vec<QName>, if_exists: bool, cascade: bool },
     CreateTsConfig { name: QName, defs: Vec<(String, TsOptionValue)> },
     AlterTsConfig { name: QName, action: AlterExt },
     MapTsConfig { name: QName, tokens: Vec<String>, action: TsMapping },
@@ -262,6 +291,9 @@ impl ExtDdl {
     pub fn tag(&self) -> &'static str {
         use ExtDdl::*;
         match self {
+            CreateStatistics(_) => "CREATE STATISTICS",
+            AlterStatistics { .. } | SetStatisticsTarget { .. } => "ALTER STATISTICS",
+            DropStatistics { .. } => "DROP STATISTICS",
             CreateTsConfig { .. } => "CREATE TEXT SEARCH CONFIGURATION",
             CreateType { .. } => "CREATE TYPE",
             AlterTypeSet { .. } => "ALTER TYPE",
