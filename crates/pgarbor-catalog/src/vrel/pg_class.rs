@@ -703,6 +703,7 @@ mod tests {
             kind,
             owner: 10,
             persistence: Persistence::Permanent,
+            on_commit: Default::default(),
             columns: (1..=ncols).map(|n| column(n, &format!("c{n}"))).collect(),
             rowtype: 0,
             array_type: 0,

@@ -373,16 +373,9 @@ fn truncate_identifier(mut s: String) -> String {
 
 // ---------------------------------------------------------------- current_schema(s)
 
-/// Name of a namespace OID. Builtin/user schemas come from the snapshot. A session temp schema is not
-/// in the snapshot; it is named `pg_temp_<oid>` here (PGArbor does not model backend ids in names).
+/// Name of a namespace OID; `None` for a temporary namespace not created yet.
 fn namespace_name(ctx: &CatalogCallCtx, ns: Oid) -> Option<String> {
-    if let Some(n) = ctx.env.snapshot().namespace(ns) {
-        return Some(n.name.clone());
-    }
-    if ctx.env.path().temp_namespace == Some(ns) {
-        return Some(format!("pg_temp_{}", ns.wrapping_sub(crate::search_path::TEMP_NAMESPACE_BASE)));
-    }
-    None
+    ctx.env.snapshot().namespace(ns).map(|n| n.name.clone())
 }
 
 /// `current_schema()`: name of the creation target (first explicit search_path schema), NULL if none.

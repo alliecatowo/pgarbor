@@ -722,6 +722,7 @@ mod tests {
             kind,
             owner: 10,
             persistence: Persistence::Permanent,
+            on_commit: Default::default(),
             columns,
             rowtype: oid + 1,
             array_type: oid + 2,
