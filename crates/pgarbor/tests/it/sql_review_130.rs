@@ -726,3 +726,27 @@ fn prepare_keeps_the_lexing_of_its_query_string() {
     execute(&mut s, "ALTER TABLE t ADD b int");
     assert_eq!(rows(&mut s, "EXECUTE q"), [[Datum::text(r"x\")]]);
 }
+
+#[test]
+fn whole_rows_in_on_conflict_on_a_view_have_the_view_shape() {
+    let db = pgarbor::Database::in_memory().expect("database");
+    let mut s = crate::support::session(&db, "main");
+    crate::support::execute(
+        &mut s,
+        "CREATE TABLE b(id int PRIMARY KEY, extra int DEFAULT 7, observed text, note text DEFAULT 'x');
+         CREATE VIEW v AS SELECT observed, note AS n2, id, id * 10 AS ten FROM b;
+         INSERT INTO v(id) VALUES (1)",
+    );
+    for (value, want) in [
+        ("row_to_json(excluded)::text", r#"{"observed":null,"n2":"p","id":1,"ten":10}"#),
+        ("(excluded)::text || pg_typeof(excluded)::text", "(,p,1,10)v"),
+        ("(SELECT (excluded).n2 || (excluded).ten)", "p10"),
+    ] {
+        crate::support::execute(
+            &mut s,
+            &format!("INSERT INTO v(id, n2) VALUES (1, 'p') ON CONFLICT (id) DO UPDATE SET observed = {value}"),
+        );
+        let got = crate::support::rows(&mut s, "SELECT observed FROM b");
+        assert_eq!(got, vec![vec![pgarbor_types::Datum::text(want)]], "{value}");
+    }
+}
