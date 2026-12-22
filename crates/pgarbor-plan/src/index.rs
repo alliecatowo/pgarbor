@@ -211,7 +211,8 @@ fn classify(
 ) -> Option<QualInfo> {
     match &e.kind {
         ExprKind::Op(o) if o.args.len() == 2 => {
-            let cmp = Cmp::from_op(&o.op.name)?;
+            let op = o.op.op;
+            let cmp = Cmp::from_op(&o.op.name).filter(|_| op < pgarbor_common::FIRST_NORMAL_OID)?;
             let l = &o.args[0];
             let r = &o.args[1];
             if let Some((key, key_ty)) = key_of(l) {
@@ -228,7 +229,7 @@ fn classify(
             }
             None
         }
-        ExprKind::ScalarArrayOp(s) if s.use_or && s.op.name == "=" => {
+        ExprKind::ScalarArrayOp(s) if s.use_or && s.op.name == "=" && s.op.op < pgarbor_common::FIRST_NORMAL_OID => {
             let (key, key_ty) = key_of(&s.left)?;
             // Any array-valued expression (literal, parameter, outer reference), expanded at run time.
             let elem_type = match &s.right.kind {
