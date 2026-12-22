@@ -366,6 +366,12 @@ impl Txn {
         Ok(())
     }
 
+    /// Roles of the other sessions connected to database `oid` (who a forced drop would terminate).
+    // CONTRACT
+    pub fn other_database_session_users(&self, oid: Oid) -> Vec<String> {
+        self.other_database_sessions(oid).iter().map(|s| s.user.clone()).collect()
+    }
+
     fn other_database_sessions(&self, oid: Oid) -> Vec<Arc<SessionShared>> {
         let mut sessions = self.engine.sessions().on_branch(&self.branch, None);
         sessions.retain(|s| s.database_oid == oid && s.id != self.session.id);

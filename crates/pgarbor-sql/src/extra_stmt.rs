@@ -302,6 +302,8 @@ pub enum LargeObjectAction {
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExtraStatement {
+    /// `DROP DATABASE [IF EXISTS] name [[WITH] (FORCE, ...)]`.
+    DropDatabase { name: Ident, if_exists: bool, force: bool },
     /// `COPY`.
     Copy(Box<CopyStmt>),
     /// Extensibility statements (operators, aggregates, operator classes/families, casts,
