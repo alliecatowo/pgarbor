@@ -65,3 +65,16 @@ fn retyping_a_column_reports_why_its_check_no_longer_parses() {
     json_ok(c.sql("main", "CREATE TABLE t(g int CHECK (abs(g) < 1000))"));
     sqlstate(c.sql("main", "ALTER TABLE t ALTER COLUMN g TYPE varchar(20)"), "42883");
 }
+
+#[test]
+fn a_partitions_own_index_constraint_can_be_renamed() {
+    let c = Cli::new();
+    c.init();
+    json_ok(c.sql(
+        "main",
+        "CREATE TABLE p(a int UNIQUE, b int CHECK (b > 0)) PARTITION BY RANGE (a); \
+         CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10); ALTER TABLE p1 RENAME CONSTRAINT p1_a_key TO k",
+    ));
+    assert_eq!(c.rows("main", "SELECT indexname FROM pg_indexes WHERE tablename = 'p1'"), json!([["k"]]));
+    sqlstate(c.sql("main", "ALTER TABLE p1 RENAME CONSTRAINT p_b_check TO z"), "42P16");
+}
