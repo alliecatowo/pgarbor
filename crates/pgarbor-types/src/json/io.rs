@@ -21,8 +21,9 @@ use crate::context::IoCtx;
 use crate::datum::{Datum, TypeId};
 use crate::numeric::io::format_numeric;
 use crate::oids;
+use crate::text::encoding::{from_client, to_client};
 use pgarbor_common::{PgError, Result, SqlState};
-use std::str::Utf8Error;
+use std::borrow::Cow;
 
 /// jsonb binary format version byte (`JSONB_VERSION` in PG `jsonb.h`).
 const JSONB_VERSION: u8 = 1;
@@ -125,7 +126,7 @@ pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
             parse::validate_json(s)?;
             Ok(Datum::Json(s.to_string()))
         }
-        oids::JSONB => Ok(Datum::Jsonb(parse::parse_jsonb(s)?)),
+        oids::JSONB => Ok(Datum::Jsonb(parse::parse_jsonb_in(ctx.env.database_text().encoding, s)?)),
         other => Err(PgError::internal(format!("json input called for type oid {other}"))),
     }
 }
@@ -140,38 +141,9 @@ pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
     }
 }
 
-/// Byte span of the first invalid UTF-8 sequence (PG reports these bytes).
-fn utf8_error_span(buf: &[u8], e: &Utf8Error) -> (usize, usize) {
-    let start = e.valid_up_to();
-    let end = match e.error_len() {
-        Some(n) => start + n,
-        None => buf.len(),
-    };
-    (start, end)
-}
-
-/// Client-to-server text conversion for binary input (`pq_getmsgtext` under UTF8): the buffer must be
-/// valid UTF-8 with no NUL bytes. Violations are 22021 `invalid byte sequence for encoding "UTF8": 0xNN ...`.
-fn utf8_text(buf: &[u8]) -> Result<&str> {
-    let utf = std::str::from_utf8(buf);
-    let nul = buf.iter().position(|&b| b == 0);
-    let (start, end) = match (utf, nul) {
-        (Ok(s), None) => return Ok(s),
-        (Ok(_), Some(p)) => (p, p + 1),
-        (Err(e), None) => utf8_error_span(buf, &e),
-        (Err(e), Some(p)) => {
-            if p < e.valid_up_to() {
-                (p, p + 1)
-            } else {
-                utf8_error_span(buf, &e)
-            }
-        }
-    };
-    let bytes: Vec<String> = buf[start..end].iter().map(|b| format!("0x{:02x}", b)).collect();
-    Err(PgError::new(
-        SqlState::CHARACTER_NOT_IN_REPERTOIRE,
-        format!("invalid byte sequence for encoding \"UTF8\": {}", bytes.join(" ")),
-    ))
+/// Client-to-server text conversion for binary input (`pq_getmsgtext`): 22021 for bytes that are not text.
+fn client_text<'b>(ctx: &IoCtx, buf: &'b [u8]) -> Result<Cow<'b, str>> {
+    from_client(buf, ctx.config.client_encoding, ctx.env.database_text().encoding)
 }
 
 /// `json_recv` / `jsonb_recv`.
@@ -179,7 +151,7 @@ fn utf8_text(buf: &[u8]) -> Result<&str> {
 pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
     match ty.oid {
         oids::JSON => {
-            let s = utf8_text(buf)?;
+            let s = &*client_text(ctx, buf)?;
             parse::validate_json(s)?;
             Ok(Datum::Json(s.to_string()))
         }
@@ -190,8 +162,8 @@ pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
             if version != JSONB_VERSION {
                 return Err(PgError::internal(format!("unsupported jsonb version number {version}")));
             }
-            let s = utf8_text(rest)?;
-            Ok(Datum::Jsonb(parse::parse_jsonb(s)?))
+            let s = client_text(ctx, rest)?;
+            Ok(Datum::Jsonb(parse::parse_jsonb_in(ctx.env.database_text().encoding, &s)?))
         }
         other => Err(PgError::internal(format!("json binary input called for type oid {other}"))),
     }
@@ -200,13 +172,15 @@ pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
 /// `json_send` / `jsonb_send`.
 #[allow(unused_variables)]
 pub fn send(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
+    let server = ctx.env.database_text().encoding;
+    let sent = |s: &str| to_client(s, server, ctx.config.client_encoding).map(Cow::into_owned);
     match (ty.oid, d) {
-        (oids::JSON, Datum::Json(s)) => Ok(s.as_bytes().to_vec()),
+        (oids::JSON, Datum::Json(s)) => sent(s),
         (oids::JSONB, Datum::Jsonb(j)) => {
             let text = format_jsonb(j)?;
             let mut out = Vec::with_capacity(text.len() + 1);
             out.push(JSONB_VERSION);
-            out.extend_from_slice(text.as_bytes());
+            out.extend(sent(&text)?);
             Ok(out)
         }
         _ => Err(mismatch("json binary output", ty, d)),

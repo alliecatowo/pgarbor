@@ -61,6 +61,7 @@ pub fn lexing(cx: &ExecContext) -> pgarbor_sql::Lexing {
         standard_conforming_strings: on("standard_conforming_strings"),
         escape_string_warning: on("escape_string_warning"),
         backslash_quote: on("backslash_quote"),
+        encoding: cx.se.env.database_encoding(),
     }
 }
 

@@ -246,6 +246,7 @@ impl Session {
             .with_session(session, self.database_oid)
             .with_row_security(crate::guc_derive::row_security(&self.guc)?)
             .with_check_function_bodies(crate::guc_derive::check_function_bodies(&self.guc)?)
+            .with_icu_validation_level(crate::guc_derive::icu_validation_level(&self.guc)?)
             .with_branch_catalogs(crate::table_at::catalogs(&self.db, &path, current, self.database_oid))
             .with_record_shapes(self.record_shapes.clone());
         self.env = Some(env);
@@ -321,6 +322,7 @@ impl Session {
                 .with_session(session, self.database_oid)
                 .with_row_security(crate::guc_derive::row_security(&self.guc)?)
                 .with_check_function_bodies(crate::guc_derive::check_function_bodies(&self.guc)?)
+                .with_icu_validation_level(crate::guc_derive::icu_validation_level(&self.guc)?)
                 .with_record_shapes(self.record_shapes.clone())
         };
         let graph = RoleGraph::build(env.snapshot(), env.database())?;

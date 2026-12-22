@@ -9,7 +9,7 @@ use pgarbor_types::{oids, Datum};
 
 use super::CatalogCallCtx;
 use crate::ddl::text_search::DEFAULT_PARSER_ROW;
-use pgarbor_types::context::RegKind;
+use pgarbor_types::context::{RegKind, TypeEnv};
 
 pub const NAMES: &[&str] = &["ts_lexize", "ts_parse", "ts_token_type", "ts_debug", "get_current_ts_config"];
 pub const SET_NAMES: &[&str] = &["ts_parse", "ts_token_type", "ts_debug"];
@@ -73,7 +73,7 @@ fn check_parser(ctx: &CatalogCallCtx, parser: &Datum) -> Result<()> {
 }
 
 fn lexemes(ctx: &CatalogCallCtx, dictionary: Oid, token: &str) -> Result<Option<Vec<Datum>>> {
-    let found = ctx.env.ts_dictionary(dictionary)?.lexize(token);
+    let found = ctx.env.ts_dictionary(dictionary)?.lexize(TypeEnv::database_text(ctx.env).ctype, token);
     Ok(found.map(|list| list.into_iter().map(|l| Datum::Text(l.text)).collect()))
 }
 

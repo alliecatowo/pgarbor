@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
 use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_types::context::TypeEnv;
 use pgarbor_types::tslex::{self, Analyzer, DictOption, Dictionary, OptionValue, Template};
 
 use crate::acl::RoleGraph;
@@ -351,7 +352,7 @@ impl CatalogEnv {
             return Err(PgError::unimplemented("CAT-EXT-TS", "custom text search parsers"));
         }
         let mut built: BTreeMap<Oid, Arc<Dictionary>> = BTreeMap::new();
-        let mut analyzer = Analyzer::default();
+        let mut analyzer = Analyzer { ctype: TypeEnv::database_text(self).ctype, ..Analyzer::default() };
         for (token, chain) in &config.mappings {
             let mut dictionaries = Vec::with_capacity(chain.len());
             for oid in chain {

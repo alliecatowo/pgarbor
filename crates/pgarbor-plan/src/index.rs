@@ -62,7 +62,8 @@ use pgarbor_types::cast::{plan_cast, CastPlan};
 use pgarbor_types::catalog_data::{builtin_proc, operators_named, CastContext, Volatility};
 use pgarbor_types::array::subscript::construct;
 use pgarbor_types::registry::{array_type_of, element_type_of};
-use pgarbor_types::{oids, Datum, TypeId};
+use pgarbor_types::text::collate::TextOrder;
+use pgarbor_types::{oids, Datum, TypeEnv, TypeId};
 
 use crate::bitmap::{commuted as commuted_op, key_expr};
 use crate::bitmap_paths::{self, Path};
@@ -311,7 +312,17 @@ fn prefix_bounds(env: &CatalogEnv, quals: &[BoundExpr], key: &IndexKey, key_of: 
             return None;
         }
         let ExprKind::Const(Datum::Text(pattern)) = &strip_relabel(r).kind else { return None };
-        let (prefix, exact) = pattern_prefix(&o.op.name, pattern)?;
+        let (mut prefix, mut exact) = pattern_prefix(&o.op.name, pattern)?;
+        // The upper bound follows code points, so only the part that every encoding orders alike can use it.
+        if matches!(env.text_order(), TextOrder::Bytes(_)) {
+            if let Some(end) = prefix.find(|c: char| !c.is_ascii()) {
+                prefix.truncate(end);
+                exact = false;
+            }
+            if prefix.is_empty() {
+                return None;
+            }
+        }
         Some(PrefixBounds { pos, key: l.clone(), prefix, exact })
     };
     quals.iter().enumerate().filter_map(bounds).collect()

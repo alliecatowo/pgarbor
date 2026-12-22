@@ -174,7 +174,8 @@ pub fn run(ctx: &mut SessionCtx<'_>, session: &mut Session) -> WireResult<()> {
                 if matches!(error.severity, Severity::Fatal | Severity::Panic) {
                     return Err(WireError::Pg(error));
                 }
-                let extended = ctx.skipping_until_sync;
+                let extended = ctx.skipping_until_sync || ctx.io.borrow().extended;
+                let error = if ctx.skipping_until_sync { error } else { session.reject_message(error) };
                 {
                     let mut io = ctx.io.borrow_mut();
                     result_encode::send_error_cycle(&mut io, &mut ctx.reporter, &[], &error, &[])?;

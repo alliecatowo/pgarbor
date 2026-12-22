@@ -140,16 +140,17 @@ impl<'a> CatalogTxn<'a> {
         let ns_name = self.schema_name(ns)?;
         match self.data().ext.get(&addr.oid).cloned() {
             Some(ExtObject::Collation(_)) => {
-                let utf8 = |c: i32| c == builtin::UTF8_ENCODING;
+                let encoding = env.database_encoding();
+                let own = |c: i32| c == encoding;
                 let in_ns = |enc_ok: &dyn Fn(i32) -> bool| -> bool {
                     (ns == builtin::PG_CATALOG_NAMESPACE
                         && env.snapshot().builtin_collations().any(|c| c.name == name && enc_ok(c.encoding)))
                         || env.snapshot().user_collations().any(|c| c.namespace == ns && c.name == name && enc_ok(c.encoding))
                 };
-                if in_ns(&utf8) {
+                if in_ns(&own) {
                     return Err(PgError::new(
                         SqlState::DUPLICATE_OBJECT,
-                        format!("collation \"{name}\" for encoding \"UTF8\" already exists in schema \"{ns_name}\""),
+                        format!("collation \"{name}\" for encoding \"{}\" already exists in schema \"{ns_name}\"", crate::ext::encoding_name(encoding)),
                     ));
                 }
                 if in_ns(&|c| c == -1) {

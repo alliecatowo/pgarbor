@@ -40,7 +40,10 @@ const BASE64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopq
 // CONTRACT
 #[allow(unused_variables)]
 pub fn parse_bytea(s: &str) -> Result<Vec<u8>> {
-    let b = s.as_bytes();
+    parse_bytes(s.as_bytes())
+}
+
+fn parse_bytes(b: &[u8]) -> Result<Vec<u8>> {
     // PG's byteain matches a lowercase 'x' only.
     if b.len() >= 2 && b[0] == b'\\' && b[1] == b'x' {
         hex_decode(&b[2..])
@@ -81,7 +84,8 @@ pub fn format_bytea(b: &[u8], hex: bool) -> Result<String> {
 /// `byteain`.
 #[allow(unused_variables)]
 pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
-    Ok(Datum::Bytea(parse_bytea(s)?))
+    let encoding = ctx.env.database_text().encoding;
+    Ok(Datum::Bytea(parse_bytes(&crate::text::encoding::server_bytes(encoding, s))?))
 }
 
 /// `byteaout` (uses `ctx.config.bytea_output`).
@@ -723,13 +727,13 @@ fn f_encode(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
 }
 
 /// `binary_decode(text, text)`.
-fn f_decode(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn f_decode(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let data = arg_text(arg(args, 0)?)?.as_bytes();
     let name = arg_text(arg(args, 1)?)?;
     let out = match find_format(name)? {
         BinFormat::Hex => hex_decode(data)?,
         BinFormat::Base64 => base64_decode(data)?,
-        BinFormat::Escape => escape_decode(data)?,
+        BinFormat::Escape => escape_decode(&ctx.server_bytes(arg_text(arg(args, 0)?)?))?,
     };
     Ok(Datum::Bytea(out))
 }

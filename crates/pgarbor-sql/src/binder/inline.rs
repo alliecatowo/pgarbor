@@ -106,7 +106,7 @@ fn analyze_body(b: &mut Binder, f: &Function, call: &FuncCallExpr) -> Result<Opt
     let env = b.env;
     // A SQL-standard body keeps the objects it named when the function was created.
     let _stored = f.sql_body.as_ref().map(|body| {
-        (env.enter_stored(&body.sql, &body.depends_on), env.enter_stored_casts(&body.casts))
+        (env.enter_stored(&body.sql, &body.depends_on), env.enter_stored_casts(body))
     });
     let bound = bind_body_statement(b, &actual, statement, false)?;
     let Some(value) = inlinable_value(f, &bound) else { return Ok(None) };

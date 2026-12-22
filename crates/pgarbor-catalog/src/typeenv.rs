@@ -67,7 +67,9 @@ use pgarbor_types::context::{CompositeField, EnumLabel, RegKind, TypeEnv};
 use pgarbor_types::names::{display_name, parse_type_string};
 use pgarbor_types::range::{Canonical, RangeInfo};
 use pgarbor_types::registry::{self, TypeInfo};
-use pgarbor_types::text::collate::TextCollation;
+use pgarbor_types::text::collate::{TextCollation, TextOrder};
+use pgarbor_types::text::encoding::{LATIN1, SQL_ASCII, UTF8};
+use pgarbor_types::text::locale::{Ctype, DatabaseText};
 use pgarbor_types::text::format::quote_identifier;
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -825,15 +827,63 @@ impl CatalogEnv {
         let info = self
             .collation_info(oid)
             .ok_or_else(|| PgError::internal(format!("cache lookup failed for collation {oid}")))?;
-        if info.provider != b'i' {
-            return Ok(None);
+        let (locale, rules) = match info.provider {
+            b'i' => (info.locale, info.icu_rules),
+            b'd' => match self.snapshot().database(self.database()) {
+                Some(db) if db.locale_provider == b'i' => (db.locale.clone(), db.icu_rules.clone()),
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        let locale = locale.ok_or_else(|| PgError::internal("ICU collation without a locale"))?;
+        TextCollation::open(&locale, rules.as_deref(), info.deterministic).map(Some)
+    }
+
+    pub(crate) fn read_database_text(&self) -> DatabaseText {
+        match self.snapshot().database(self.database()) {
+            Some(db) => DatabaseText {
+                encoding: db.encoding,
+                ctype: provider_ctype(db.locale_provider, db.locale.as_deref(), Some(&db.ctype)),
+                icu: db.locale_provider == b'i',
+            },
+            None => DatabaseText::default(),
         }
-        let locale = info.locale.as_deref().ok_or_else(|| PgError::internal("ICU collation without a locale"))?;
-        TextCollation::open(locale, info.icu_rules.as_deref(), info.deterministic).map(Some)
+    }
+
+    /// Whether `collation` orders text by an ICU locale. Every other collation is in code point order.
+    pub fn is_icu_collation(&self, collation: Oid) -> bool {
+        match collation {
+            0 => false,
+            pgarbor_types::oids::DEFAULT_COLLATION => self.database_text().icu,
+            c => self.collation_info(c).is_some_and(|c| c.provider == b'i'),
+        }
+    }
+}
+
+/// How a collation of `provider` with these names classifies characters.
+fn provider_ctype(provider: u8, locale: Option<&str>, ctype: Option<&str>) -> Ctype {
+    match (provider, locale, ctype) {
+        (b'i', ..) | (b'b', Some("PG_UNICODE_FAST"), _) => Ctype::UnicodeFull,
+        (b'b', Some("C"), _) | (b'c', _, Some("C" | "POSIX")) => Ctype::Ascii,
+        _ => Ctype::Unicode,
     }
 }
 
 impl TypeEnv for CatalogEnv {
+    fn text_order(&self) -> TextOrder<'_> {
+        match self.database_text().encoding {
+            // The order of the code points is the order of the bytes.
+            UTF8 | LATIN1 | SQL_ASCII => TextOrder::CodePoint,
+            encoding => TextOrder::Bytes(encoding),
+        }
+    }
+    fn database_text(&self) -> DatabaseText {
+        self.collations.database_text(|| self.read_database_text())
+    }
+    fn collation_ctype(&self, oid: Oid) -> Ctype {
+        let info = self.collation_info(oid);
+        info.map_or(Ctype::Unicode, |c| provider_ctype(c.provider, c.locale.as_deref(), c.ctype.as_deref()))
+    }
     fn open_collation(&self, oid: Oid) -> Result<Option<Arc<TextCollation>>> {
         self.collations.get(oid, || self.open_collation_uncached(oid))
     }

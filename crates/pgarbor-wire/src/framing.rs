@@ -222,7 +222,7 @@ impl FrameWriter {
     /// Encoding errors (`54000`) are returned as `WireError::Pg` and leave the buffer unchanged.
     pub fn push(&mut self, msg: &Backend) -> WireResult<()> {
         let mut encoded = Vec::new();
-        crate::backend::encode_backend(msg, &mut encoded)?;
+        crate::backend::encode_backend(msg, Default::default(), &mut encoded)?;
         self.buf.extend_from_slice(&encoded);
         if self.buf.len() > AUTO_FLUSH_BYTES {
             self.flush()?;

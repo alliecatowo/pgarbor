@@ -24,7 +24,7 @@ use std::time::{Duration};
 use pgarbor_common::time::{Instant};
 
 use pgarbor_catalog::SearchPath;
-use pgarbor_common::{PgError, Result, SqlState};
+use pgarbor_common::{PgError, Result, Severity, SqlState};
 use pgarbor_core::{IsolationLevel, TxnKind, TxnOptions, WaitLimits};
 use pgarbor_plan::PlanOptions;
 use pgarbor_types::context::{ByteaOutput, DateOrder, DateStyle, IntervalStyle, TimeZoneSetting};
@@ -53,6 +53,7 @@ pub fn io_config(g: &GucTable) -> Result<IoConfig> {
         time_zone,
         xml_option_document,
         xml_binary_hex,
+        client_encoding: g.text_codec()?.client,
     })
 }
 
@@ -112,6 +113,18 @@ pub fn row_security(g: &GucTable) -> Result<bool> {
 /// `check_function_bodies`.
 pub fn check_function_bodies(g: &GucTable) -> Result<bool> {
     bool_setting(g, "check_function_bodies")
+}
+
+/// `icu_validation_level`: how to report a doubtful ICU locale, `None` = not at all.
+pub fn icu_validation_level(g: &GucTable) -> Result<Option<Severity>> {
+    Ok(match g.show("icu_validation_level")?.as_str() {
+        "disabled" => None,
+        "error" => Some(Severity::Error),
+        "warning" => Some(Severity::Warning),
+        "notice" => Some(Severity::Notice),
+        "log" => Some(Severity::Log),
+        _ => Some(Severity::Debug),
+    })
 }
 
 /// `idle_in_transaction_session_timeout` in milliseconds (0 = disabled).

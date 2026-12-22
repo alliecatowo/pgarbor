@@ -5,6 +5,7 @@ use pgarbor_sql::ir::{
     BoundExpr, IsJsonExpr, IsJsonKind, JsonBehavior, JsonCtorExpr, JsonCtorKind, JsonTableColumn, JsonTableExpr, JsonTableLevel,
     JsonWrapper, SqlJsonExpr, SqlJsonOp,
 };
+use pgarbor_types::text::encoding::{TextCodec, UTF8};
 use pgarbor_types::json::parse::{self, JsonValue};
 use pgarbor_types::json::Jsonb;
 use pgarbor_types::jsonpath::datetime::{Dt, Zone};
@@ -402,13 +403,15 @@ fn level_rows(
     Ok(())
 }
 
-fn utf8(bytes: Vec<u8>) -> Result<String> {
-    String::from_utf8(bytes).map_err(|_| PgError::new(SqlState(*b"22021"), "invalid byte sequence for encoding \"UTF8\""))
+/// `FORMAT JSON ENCODING UTF8`: UTF-8 bytes as text of the database.
+fn utf8(ex: &Executor, bytes: &[u8]) -> Result<String> {
+    let server = ex.se().io_ctx().env.database_text().encoding;
+    TextCodec { client: UTF8, server }.decode(bytes).map(|text| text.into_owned())
 }
 
 pub fn eval_is_json(ex: &mut Executor, e: &IsJsonExpr, row: &[Datum]) -> Result<Datum> {
     let value = match eval(ex, &e.arg, row)? {
-        Datum::Bytea(bytes) => Datum::Text(utf8(bytes)?),
+        Datum::Bytea(bytes) => Datum::Text(utf8(ex, &bytes)?),
         other => other,
     };
     let parsed = match &value {
@@ -484,7 +487,7 @@ pub fn eval_json_ctor(ex: &mut Executor, e: &JsonCtorExpr, ty: TypeId, row: &[Da
         JsonCtorKind::Decode => {
             return match args.pop() {
                 Some(Datum::Bytea(bytes)) => {
-                    let text = utf8(bytes)?;
+                    let text = utf8(ex, &bytes)?;
                     parse::validate_json(&text)?;
                     Ok(Datum::Json(text))
                 }

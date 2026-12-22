@@ -138,14 +138,13 @@ pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
 /// `enum_recv`.
 // CONTRACT
 pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
-    let s = std::str::from_utf8(buf).map_err(|_| crate::io::invalid_binary(""))?;
-    input(ctx, ty, s)
+    input(ctx, ty, &ctx.codec().decode(buf)?)
 }
 
 /// `enum_send`.
 // CONTRACT
 pub fn send(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
-    Ok(output(ctx, ty, d)?.into_bytes())
+    Ok(ctx.codec().encode(&output(ctx, ty, d)?)?.into_owned())
 }
 
 /// Deepest domain/array/composite nesting followed by [`rename_stored_label`].

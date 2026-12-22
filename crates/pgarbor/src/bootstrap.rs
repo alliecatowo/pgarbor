@@ -41,6 +41,7 @@ use pgarbor_common::{BranchId, Oid, PgError, Result, Severity, SqlState};
 use pgarbor_core::session::random_bytes;
 use pgarbor_core::{SessionHandle, SessionRequest, TxnKind, TxnOptions};
 use pgarbor_exec::context::{GucAccess, ParameterRights};
+use pgarbor_types::text::encoding::name_of;
 
 use crate::database::Database;
 use crate::guc::{GucSource, GucTable};
@@ -298,6 +299,11 @@ fn apply_startup_gucs(
         (GucSource::User, role.config.iter().map(|e| (e, role.superuser_config.contains(e))).collect()),
         (GucSource::DatabaseUser, held(role.oid, database.oid)),
     ];
+    let encoding = name_of(database.encoding);
+    guc.set_connection_value("server_encoding", encoding, GucSource::Override)?;
+    if opts.converts_text {
+        guc.set_connection_value("client_encoding", encoding, GucSource::Default)?;
+    }
     let mut warnings = Vec::new();
     for (source, entries) in levels {
         let mut of_level = Vec::new();

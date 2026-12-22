@@ -28,6 +28,7 @@
 //! trailing escape: `'x' LIKE 'a\'` is simply false, `'ab\' LIKE 'ab\'` errors (oracle-verified).
 use super::collate::{refuse_nondeterministic, TextOrder};
 use super::funcs::simple_lower;
+use super::locale::Ctype;
 use crate::catalog_data::BuiltinProc;
 use crate::context::FuncCtx;
 use crate::datum::{type_mismatch, Datum};
@@ -393,7 +394,10 @@ fn collated_ilike(args: &[Datum], ctx: &FuncCtx) -> Result<bool> {
     match ctx.env.text_order() {
         TextOrder::Icu(c) => like(&c.lower(s)?, &c.lower(p)?),
         TextOrder::Indeterminate => Err(indeterminate_for("ILIKE")),
-        TextOrder::CodePoint => ilike(s, p),
+        TextOrder::CodePoint | TextOrder::Bytes(_) => match ctx.ctype() {
+            Ctype::Unicode => ilike(s, p),
+            ctype => like(&ctype.lower(s), &ctype.lower(p)),
+        },
     }
 }
 

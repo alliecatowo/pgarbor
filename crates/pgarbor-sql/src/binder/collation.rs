@@ -9,6 +9,7 @@
 use pgarbor_common::ids::FIRST_NORMAL_OID;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::AggKind;
+use pgarbor_types::text::locale;
 use pgarbor_types::{oids, Datum, TypeEnv};
 
 use super::context::Binder;
@@ -103,6 +104,15 @@ pub(super) fn assign_over_relation(b: &Binder, relation: Oid, e: &mut BoundExpr)
     Ok(())
 }
 
+/// Whether the built-in `routine` maps the case of characters or asks for their class.
+fn uses_ctype(routine: Oid) -> bool {
+    const PREFIXES: [&str; 8] =
+        ["regexp_", "textregex", "texticregex", "nameregex", "nameicregex", "texticlike", "texticnlike", "nameic"];
+    pgarbor_types::catalog_data::builtin_proc(routine).is_some_and(|p| {
+        matches!(p.prosrc, "lower" | "upper" | "initcap" | "casefold") || PREFIXES.iter().any(|x| p.prosrc.starts_with(x))
+    })
+}
+
 impl Assign<'_, '_> {
     /// PG `merge_collation_state`.
     fn merge(&self, a: State, b: State) -> Result<State> {
@@ -130,9 +140,8 @@ impl Assign<'_, '_> {
     fn stored(&self, state: State) -> Oid {
         let collation = state.collation();
         let special = match collation {
-            0 | oids::DEFAULT_COLLATION => false,
             oids::INDETERMINATE_COLLATION => true,
-            c => self.b.env.collation_info(c).is_some_and(|c| c.provider == b'i'),
+            c => self.b.env.is_icu_collation(c),
         };
         if special { collation } else { 0 }
     }
@@ -168,14 +177,33 @@ impl Assign<'_, '_> {
     /// The strings a user-defined routine compares follow the collation of its call, which its body does not
     /// know here.
     fn check_routine(&self, routine: Oid, inputs: State) -> Result<()> {
-        if routine < FIRST_NORMAL_OID || matches!(self.stored(inputs), 0 | oids::INDETERMINATE_COLLATION) {
+        // The body takes its arguments to have the default collation, whatever that is.
+        let known = matches!(self.stored(inputs), 0 | oids::DEFAULT_COLLATION | oids::INDETERMINATE_COLLATION);
+        if routine < FIRST_NORMAL_OID || known {
             return Ok(());
         }
         Err(PgError::unimplemented("SQL-14", "user-defined functions and operators with ICU collations"))
     }
 
     fn operator(&self, op: &mut OpRef, inputs: State) {
-        op.collation = self.stored(inputs);
+        op.collation = self.input_collation(op.proc, inputs);
+    }
+
+    /// The input collation of a call of `routine`: what [`stored`](Self::stored) keeps, and for the routines
+    /// that look at the class or case of characters also a collation in code point order that classifies them
+    /// differently than the default one (`C` against `C.UTF-8`).
+    fn input_collation(&self, routine: Oid, inputs: State) -> Oid {
+        match (self.stored(inputs), inputs.collation()) {
+            (0, c) if c != 0 && c != oids::DEFAULT_COLLATION && uses_ctype(routine) => {
+                let ctype = match locale::builtin_ctype(c) {
+                    Some(ctype) => ctype,
+                    None if c < FIRST_NORMAL_OID => locale::Ctype::Unicode,
+                    None => TypeEnv::collation_ctype(self.b.env, c),
+                };
+                if ctype == TypeEnv::database_text(self.b.env).ctype { 0 } else { c }
+            }
+            (stored, _) => stored,
+        }
     }
 
     /// PG `assign_collations_walker`.
@@ -297,7 +325,7 @@ impl Assign<'_, '_> {
             ExprKind::FuncCall(f) => {
                 let inputs = self.all(&mut f.args)?;
                 self.check_routine(f.func, inputs)?;
-                match self.stored(inputs) {
+                match self.input_collation(f.func, inputs) {
                     0 => {}
                     c => f.input_collation = c,
                 }

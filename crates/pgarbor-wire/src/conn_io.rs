@@ -16,6 +16,8 @@
 //! measured from `ConnIo::new`.
 use std::time::{Duration, Instant};
 
+use pgarbor_types::text::encoding::TextCodec;
+
 use crate::backend::{encode_backend, Backend};
 use crate::config::ServerConfig;
 use crate::consts::{CANCEL_REQUEST_CODE, GSSENC_REQUEST_CODE, MAX_STARTUP_PACKET_LEN, SSL_REQUEST_CODE};
@@ -35,6 +37,10 @@ pub struct ConnIo {
     pub(crate) seq: u64,
     pub(crate) started: Instant,
     pub(crate) transcript: Option<TranscriptHandle>,
+    /// Between the client's encoding and the database's; the session loop keeps it current.
+    pub(crate) codec: TextCodec,
+    /// The last message read belongs to the extended protocol.
+    pub(crate) extended: bool,
 }
 
 impl ConnIo {
@@ -54,6 +60,8 @@ impl ConnIo {
             seq: 0,
             started: Instant::now(),
             transcript: cfg.transcript.clone(),
+            codec: TextCodec::default(),
+            extended: false,
         })
     }
 
@@ -74,7 +82,7 @@ impl ConnIo {
     /// `FrameWriter::push_raw`-style append and auto-flush past `AUTO_FLUSH_BYTES`.
     pub fn send(&mut self, msg: &Backend) -> WireResult<()> {
         let mut bytes = Vec::new();
-        encode_backend(msg, &mut bytes)?;
+        encode_backend(msg, self.codec, &mut bytes)?;
         self.record(TranscriptDirection::ServerToClient, Some(msg.tag()), msg.name(), &bytes[5..]);
         self.writer.push_raw(&bytes);
         if self.writer.pending() > crate::framing::AUTO_FLUSH_BYTES {
@@ -97,7 +105,7 @@ impl ConnIo {
     /// Wait up to `timeout` for one decoded frontend message (module docs). `Eof` = clean close.
     pub fn poll(&mut self, timeout: Option<Duration>) -> WireResult<Polled<Frontend>> {
         match self.poll_raw(timeout)? {
-            Polled::Ready(frame) => crate::frontend::decode_frontend(frame.tag, &frame.body)
+            Polled::Ready(frame) => crate::frontend::decode_frontend(frame.tag, &frame.body, self.codec)
                 .map(Polled::Ready).map_err(WireError::Pg),
             Polled::TimedOut => Ok(Polled::TimedOut),
             Polled::Eof => Ok(Polled::Eof),
@@ -121,7 +129,8 @@ impl ConnIo {
         }
         match self.reader.poll_frame(timeout)? {
             Polled::Ready(frame) => {
-                let name = match crate::frontend::decode_frontend(frame.tag, &frame.body) {
+                self.extended = matches!(frame.tag, b'P' | b'B' | b'D' | b'E' | b'C' | b'H');
+                let name = match crate::frontend::decode_frontend(frame.tag, &frame.body, self.codec) {
                     Ok(frontend) => frontend.name(),
                     Err(_) => "Invalid",
                 };

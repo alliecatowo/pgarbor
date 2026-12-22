@@ -153,7 +153,7 @@ fn literal(
             mask_pairs(b, quote, body_end, out);
             if closed {
                 let at = Some(src.pos_of_byte(quote + 1 + slash));
-                let value = decode_escape_string(body, at).map_err(|mut e| {
+                let value = decode_escape_string(body, src.encoding(), at).map_err(|mut e| {
                     if e.sqlstate == SqlState::CHARACTER_NOT_IN_REPERTOIRE {
                         e.position = None;
                     }

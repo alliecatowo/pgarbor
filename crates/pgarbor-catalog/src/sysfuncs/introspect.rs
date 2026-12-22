@@ -566,7 +566,7 @@ fn collation_actual_version(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datu
     }
     match ctx.env.collation_info(oid) {
         Some(c) => {
-            let version = crate::ddl::ext_misc::actual_collation_version(c.provider, c.collate.as_deref(), c.locale.as_deref());
+            let version = crate::ddl::locale::actual_collation_version(c.provider, c.collate.as_deref(), c.locale.as_deref());
             Ok(version.map_or(Datum::Null, Datum::Text))
         }
         None => Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("collation with OID {oid} does not exist"))),
@@ -582,7 +582,7 @@ fn database_collation_actual_version(ctx: &CatalogCallCtx, args: &[Datum]) -> Re
         return Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("database with OID {oid} does not exist")));
     };
     let locale = db.locale.as_deref();
-    let version = crate::ddl::ext_misc::actual_collation_version(db.locale_provider, Some(&db.collate), locale);
+    let version = crate::ddl::locale::actual_collation_version(db.locale_provider, Some(&db.collate), locale);
     Ok(version.map_or(Datum::Null, Datum::Text))
 }
 

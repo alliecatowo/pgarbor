@@ -160,7 +160,7 @@ impl WireCopyChannel {
                 }
                 Polled::Ready(Frame { tag: F_COPY_FAIL, body }) => {
                     let mut reader = MsgReader::new(&body);
-                    let message = reader.read_cstr()?.to_owned();
+                    let message = reader.read_text(self.io.borrow().codec)?;
                     return Err(PgError::new(SqlState::QUERY_CANCELED, format!("COPY from stdin failed: {message}")));
                 }
                 Polled::Ready(Frame { tag: b'H' | b'S', .. }) => continue,

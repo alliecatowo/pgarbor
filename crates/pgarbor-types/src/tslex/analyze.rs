@@ -1,6 +1,7 @@
 //! Run a configuration over a document (`ts_parse.c`): parse, send each token down the
 //! dictionary chain of its type, and number the positions.
 
+use crate::text::locale::Ctype;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -15,6 +16,8 @@ const MAX_TOKEN_BYTES: usize = 2047;
 /// The dictionary chains of one configuration, by token type.
 #[derive(Debug, Default)]
 pub struct Analyzer {
+    /// Of the default collation of the database.
+    pub ctype: Ctype,
     pub chains: BTreeMap<i32, Vec<Arc<Dictionary>>>,
 }
 
@@ -85,10 +88,10 @@ impl Analyzer {
                     .iter()
                     .take_while(|t| self.chain(t).is_some_and(|c| c.iter().any(|d| Arc::ptr_eq(d, dictionary))))
                     .map(|t| t.text);
-                if let Some((used, found)) = thesaurus.longest(words) {
+                if let Some((used, found)) = thesaurus.longest(self.ctype, words) {
                     return (used, Some(found));
                 }
-            } else if let Some(found) = dictionary.lexize(first.text) {
+            } else if let Some(found) = dictionary.lexize(self.ctype, first.text) {
                 return (1, Some(found));
             }
         }
