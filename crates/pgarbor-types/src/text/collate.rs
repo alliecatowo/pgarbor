@@ -16,6 +16,7 @@ use icu_collator::options::{AlternateHandling, CaseLevel, CollatorOptions, MaxVa
 use icu_collator::{Collator, CollatorBorrowed};
 use icu_locale_core::Locale;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
+use unicode_normalization::char::canonical_combining_class;
 
 use super::like::escape_end_error;
 use crate::catalog_data::{BuiltinCast, Volatility};
@@ -146,7 +147,7 @@ impl TextCollation {
     pub fn lower(&self, s: &str) -> Result<String> {
         self.check_case_rules(s)?;
         Ok(if self.dotless_i() {
-            s.replace("I\u{307}", "i").replace('\u{130}', "i").replace('I', "\u{131}").to_lowercase()
+            turkic_i(s).to_lowercase()
         } else {
             s.to_lowercase()
         })
@@ -173,6 +174,30 @@ impl TextCollation {
     pub fn sort_key(&self, s: &str) -> Vec<u8> {
         self.icu.sort_key(s)
     }
+}
+
+/// The I's of `s` mapped to lower case the Turkic way (`SpecialCasing.txt`, `Before_Dot` and `After_I`): a dot
+/// above that follows `I` makes it `i` and disappears, unless a starter or another mark above comes between them.
+fn turkic_i(s: &str) -> String {
+    let blocks = |c: char| matches!(canonical_combining_class(c), 0 | 230);
+    let mut out = String::with_capacity(s.len());
+    let mut after_i = false;
+    for (at, c) in s.char_indices() {
+        if after_i && c == '\u{307}' {
+            after_i = false;
+            continue;
+        }
+        after_i &= !blocks(c);
+        match c {
+            'I' => {
+                after_i = s[at + 1..].chars().find(|&next| blocks(next)) == Some('\u{307}');
+                out.push(if after_i { 'i' } else { '\u{131}' });
+            }
+            '\u{130}' => out.push('i'),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// The text order of `env` when it is a nondeterministic collation.
