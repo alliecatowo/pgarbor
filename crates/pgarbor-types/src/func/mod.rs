@@ -255,6 +255,10 @@ pub const TRIGGER_PROCS: &[&str] =
 /// The event trigger listings read the executor's record of the firing command.
 pub const EVENT_TRIGGER_LISTING_PROCS: &[&str] = &["pg_event_trigger_dropped_objects", "pg_event_trigger_ddl_commands"];
 
+/// What a `table_rewrite` event trigger function reads about the rewrite.
+pub const EVENT_TRIGGER_REWRITE_PROCS: &[&str] =
+    &["pg_event_trigger_table_rewrite_oid", "pg_event_trigger_table_rewrite_reason"];
+
 fn module_lookup(p: &BuiltinProc) -> Option<FuncImpl> {
     match p.module {
         ImplModule::Bool => scalar::bool::lookup(p),
@@ -299,6 +303,7 @@ fn module_lookup(p: &BuiltinProc) -> Option<FuncImpl> {
             .or_else(|| LARGE_OBJECT_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| TRIGGER_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| EVENT_TRIGGER_LISTING_PROCS.contains(&p.name).then_some(FuncImpl::External))
+            .or_else(|| EVENT_TRIGGER_REWRITE_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| SESSION_STATE_SRCS.contains(&p.prosrc).then_some(FuncImpl::External))
             .or_else(|| extra_types::lookup(p))
             .or_else(|| io_procs::lookup(p)),

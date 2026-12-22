@@ -443,7 +443,7 @@ impl<'e> Printer<'e> {
                 let q = quote_identifier(name)?;
                 self.buf.push_str(&format!(" ON CONSTRAINT {q}"));
             }
-            ArbiterSpec::Inferred { elements, predicate } => {
+            ArbiterSpec::Inferred { elements, predicate, quals } => {
                 // The inference elements are always about the target, so PG prints them unqualified.
                 let bare = ScopeNamer {
                     outer: scope.outer,
@@ -455,7 +455,23 @@ impl<'e> Printer<'e> {
                     merge_action_rt: 0,
                 };
                 self.buf.push('(');
-                self.expr_list(elements, &bare)?;
+                for (i, element) in elements.iter().enumerate() {
+                    if i > 0 {
+                        self.buf.push_str(", ");
+                    }
+                    let t = self.toplevel_expr(&bare, element)?;
+                    self.buf.push_str(&t);
+                    for qual in quals.iter().filter(|q| q.element == i) {
+                        if qual.collation != 0 {
+                            let name = self.env.format_collation(qual.collation);
+                            let name = name.ok_or_else(|| PgError::internal("collation not found"))?;
+                            self.buf.push_str(&format!(" COLLATE {name}"));
+                        }
+                        if qual.opclass != 0 {
+                            pgarbor_catalog::deparse::append_opclass(self.env, qual.opclass, 0, 403, &mut self.buf)?;
+                        }
+                    }
+                }
                 self.buf.push(')');
                 self.where_clause(predicate.as_ref(), &bare)?;
             }
@@ -555,7 +571,7 @@ fn collect_dml<'q>(
                 match &oc.arbiter.spec {
                     ArbiterSpec::Any => {},
                     ArbiterSpec::Constraint { oid, .. } => d.add(ObjAddr::new(ObjClass::Constraint, *oid)),
-                    ArbiterSpec::Inferred { elements, predicate } => {
+                    ArbiterSpec::Inferred { elements, predicate, .. } => {
                         for e in elements.iter().chain(predicate) {
                             collect_expr(e, stack, d)?;
                         }

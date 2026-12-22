@@ -1172,12 +1172,30 @@ fn bind_rows_from(
     }
     let nfuncs = members.len();
     for (func, defs) in members {
-        let qn = b.qual(&func.name)?;
-        check_database(b, &qn)?;
+        let wrapped = match &func.args {
+            FunctionArguments::List(list) if is_marker_name(&func.name, crate::parser_from_expr::FROM_EXPR_MARKER) => {
+                match list.args.as_slice() {
+                    [FunctionArg::Unnamed(FunctionArgExpr::Expr(e))] => Some(e),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let (name, mut call) = match wrapped {
+            // `CAST`, `TRIM`, .. as a member: named as for a lone item of that form.
+            Some(e) => {
+                let name = super::target::figure_colname(b, e)?;
+                (name, super::expr::bind_expr(b, e, ExprCtx::function_in_from())?)
+            }
+            None => {
+                let qn = b.qual(&func.name)?;
+                check_database(b, &qn)?;
+                (qn.name, expr_func::bind_function_call(b, &func, ExprCtx::function_in_from())?)
+            }
+        };
         if first_name.is_none() {
-            first_name = Some(qn.name.clone());
+            first_name = Some(name.clone());
         }
-        let mut call = expr_func::bind_function_call(b, &func, ExprCtx::function_in_from())?;
         let func_oid = match &call.kind {
             ExprKind::FuncCall(fc) => Some(fc.func),
             _ => None,
@@ -1204,7 +1222,7 @@ fn bind_rows_from(
                 let ty = types::resolve_data_type(b, dt, None)?.id;
                 cols.push(RangeColumn { name: col_name, ty, dropped: false });
             }
-            describe_json_record(b, &qn.name, &mut call, &cols)?;
+            describe_json_record(b, &name, &mut call, &cols)?;
             cols
         } else if composite {
             if !defs.is_empty() {
@@ -1224,7 +1242,7 @@ fn bind_rows_from(
             }
             let col_name = single_out_name(b, func_oid).unwrap_or_else(|| match (&table_alias, nfuncs) {
                 (Some(a), 1) => a.clone(),
-                _ => qn.name.clone(),
+                _ => name.clone(),
             });
             vec![RangeColumn { name: col_name, ty: ret, dropped: false }]
         };
