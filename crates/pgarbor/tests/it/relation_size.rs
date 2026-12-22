@@ -245,8 +245,9 @@ fn a_plain_column_needs_no_toast_table() {
 fn column_storage_decides_what_is_compressed_or_moved_out() {
     let db = Database::in_memory().expect("create");
     let mut s = session(&db, "main");
-    // PostgreSQL's heap sizes; its table sizes add the free space and visibility maps, not counted here.
-    for (storage, heap, table) in [("plain", 81920, 81920), ("main", 8192, 16384), ("external", 8192, 106_496)] {
+    // PostgreSQL's heap sizes; its table sizes also hold the free space and visibility maps, not counted here.
+    // plain_t keeps the TOAST table (an empty index page) it was created with.
+    for (storage, heap, table) in [("plain", 81920, 90112), ("main", 8192, 16384), ("external", 8192, 106_496)] {
         execute(&mut s, &format!("CREATE TABLE {storage}_t(a text)"));
         execute(&mut s, &format!("ALTER TABLE {storage}_t ALTER a SET STORAGE {storage}"));
         execute(&mut s, &format!("INSERT INTO {storage}_t SELECT repeat('x', 3000) FROM generate_series(1, 20)"));
