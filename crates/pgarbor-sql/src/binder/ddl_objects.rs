@@ -724,8 +724,7 @@ pub fn bind_create_type(
 }
 
 /// CHECK expression of a domain: bound in a one-column scope `VALUE` of the base type (module docs).
-/// The stored text names the column `value` (unquoted, so it re-parses to the same column; a quoted
-/// `"VALUE"` would not match the folded `value` scope column), as `ALTER DOMAIN ... ADD CHECK` does.
+/// The stored text writes it as `VALUE`, as PostgreSQL does.
 fn bind_domain_check(b: &mut Binder, e: &Expr, base: TypeId, domain_name: &str) -> Result<StoredExpr> {
     let columns = [("value".to_string(), base)];
     stored::table_expr_scope(b, domain_name, &columns)?;
@@ -735,7 +734,7 @@ fn bind_domain_check(b: &mut Binder, e: &Expr, base: TypeId, domain_name: &str) 
     // position (DEFAULT, by contrast, keeps one).
     let result = stored::bind_ddl_expr(b, e, ExprCtx::check(), None, None, &mut refs, &names);
     b.scopes.pop();
-    let (bound, stored_expr) = result.map_err(|mut err| {
+    let (bound, mut stored_expr) = result.map_err(|mut err| {
         err.position = None;
         err
     })?;
@@ -743,6 +742,7 @@ fn bind_domain_check(b: &mut Binder, e: &Expr, base: TypeId, domain_name: &str) 
         let shown = b.type_name(bound.ty);
         return Err(diag::not_boolean("CHECK", &shown, None));
     }
+    stored_expr.sql = stored::deparse_domain_check(b, &bound)?;
     Ok(stored_expr)
 }
 
@@ -1242,7 +1242,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "bug: domain CHECK deparses as lowercase value; PostgreSQL 18 writes VALUE"]
     fn domain_check_text() {
         match bind_sql("create domain d as int check (value > 0)").unwrap() {
             BoundStatement::CreateDomain(spec) => {
