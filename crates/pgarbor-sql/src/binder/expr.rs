@@ -319,7 +319,23 @@ pub fn bind_column_ref(b: &mut Binder, parts: &[Ident], pos: Option<u32>, ec: Ex
             pos,
         )),
     };
+    let resolved = match resolved {
+        Err(e) if e.sqlstate == SqlState::UNDEFINED_COLUMN && matches!(names.len(), 2 | 3) => {
+            attribute_as_function(b, &names, ec).ok_or(e)
+        }
+        other => other,
+    };
     resolved.map_err(|e| clause_system_column_error(ec, names.last().map(String::as_str), e, pos))
+}
+
+/// PG `ParseFuncOrColumn` on a missing column: `rel.f` is `f(rel.*)` when such a function exists
+/// (a computed field). `None` when it does not resolve, so the caller reports the missing column.
+fn attribute_as_function(b: &mut Binder, names: &[String], ec: ExprCtx) -> Option<BoundExpr> {
+    let quote = |s: &String| format!("\"{}\"", s.replace('"', "\"\""));
+    let (name, qualifier) = names.split_last()?;
+    let row = qualifier.iter().map(quote).collect::<Vec<_>>().join(".");
+    let call = crate::parser::parse_expr_text(&format!("{}({row}.*)", quote(name))).ok()?;
+    bind_arg(b, &call, ec).ok().map(|arg| arg.expr)
 }
 
 /// A system column reference in a CHECK constraint or a generation expression is rejected by PG
