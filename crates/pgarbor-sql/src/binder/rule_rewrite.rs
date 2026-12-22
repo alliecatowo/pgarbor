@@ -52,6 +52,13 @@ pub fn has_instead_rule(rel: &Relation, kind: DmlKind) -> bool {
     firing(rel, kind).iter().any(|r| r.instead && r.qual.is_none())
 }
 
+/// Whether `rel` (a view) has a conditional INSTEAD rule for `kind` and no unconditional one. PG
+/// never rewrites such a statement automatically, so it is refused rather than run on the base table.
+pub fn has_conditional_instead_rule(rel: &Relation, kind: DmlKind) -> bool {
+    let rules = firing(rel, kind);
+    rules.iter().any(|r| r.instead && r.qual.is_some()) && !rules.iter().any(|r| r.instead && r.qual.is_none())
+}
+
 fn target_of(stmt: &BoundStatement) -> Option<(&TargetTable, DmlKind)> {
     match stmt {
         BoundStatement::Insert(i) => Some((&i.target, DmlKind::Insert)),

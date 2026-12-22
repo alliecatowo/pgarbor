@@ -105,7 +105,9 @@ fn dispatch(
         S::Query(_) | S::Insert(_) | S::Update(_) | S::Delete(_) | S::Merge(_) => execute_plan(need_plan(plan, &stmt.tag())?, cx),
         S::CreateTableAs(b) => ctas::exec_create_table_as(cx, b, plan),
         S::Truncate(t) => ddl_drop::exec_truncate(cx, t),
-        S::CreateSchema { name, owner, if_not_exists } => ddl_objects::exec_create_schema(cx, name, *owner, *if_not_exists),
+        S::CreateSchema { name, owner, if_not_exists, elements } => {
+            ddl_objects::exec_create_schema(cx, name, *owner, *if_not_exists, elements)
+        }
         S::CreateTable(spec) => ddl_table::exec_create_table(cx, spec),
         S::CreateIndex(spec) => ddl_objects::exec_create_index(cx, spec),
         S::CreateView(v) => ddl_objects::exec_create_view(cx, v),

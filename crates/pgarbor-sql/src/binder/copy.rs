@@ -269,7 +269,7 @@ fn lookup_copy_relation<'a>(
             }
             text.push('.');
             text.push_str(&qn.name);
-            return Err(diag::cross_database(&text, pos));
+            return Err(diag::cross_database_relation(&text, pos));
         }
     }
     let schema = qn.schema.as_deref();

@@ -43,7 +43,7 @@ pub(crate) struct Merged {
 }
 
 /// Rewrite column dependencies of `expr` on relation `from` through `map` and retarget them to `to`.
-pub(crate) fn remap_expr(expr: &StoredExpr, from: Oid, to: Oid, map: &dyn Fn(i16) -> Option<i16>) -> StoredExpr {
+pub fn remap_expr(expr: &StoredExpr, from: Oid, to: Oid, map: &dyn Fn(i16) -> Option<i16>) -> StoredExpr {
     let mut e = expr.clone();
     for d in e.depends_on.iter_mut() {
         if d.class == ObjClass::Relation && d.oid == from {
