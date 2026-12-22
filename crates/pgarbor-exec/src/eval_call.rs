@@ -284,6 +284,12 @@ pub fn eval_op(ex: &mut Executor, o: &OpExpr, result_type: TypeId, row: &[Datum]
     }
     let handle = resolve_handle(ex, o.op.proc, &o.op.name)?;
     let (args, arg_types) = eval_args(ex, &o.args, row)?;
+    // The builtin collations are deterministic.
+    if let Some(collation) = o.explicit_collation().filter(|c| *c >= FIRST_USER_OID) {
+        if let Some(result) = crate::collated_match::call_match(&*ex.cx, collation, handle.proc, &args)? {
+            return Ok(result);
+        }
+    }
     invoke(ex, &handle, o.op.strict, &args, &arg_types, result_type)
 }
 

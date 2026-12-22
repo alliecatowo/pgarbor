@@ -20,12 +20,15 @@ thread_local! {
     static PARSE_CACHE: RefCell<HashMap<String, Rc<Vec<RawStatement>>>> = RefCell::new(HashMap::new());
 }
 
-/// Parse SQL text with a small per-thread cache (parsing is pure).
-pub fn parse_cached(text: &str) -> Result<Rc<Vec<RawStatement>>> {
+/// Parse SQL text with a small per-thread cache (parsing is pure under the standard literal settings).
+pub fn parse_cached(cx: &ExecContext, text: &str) -> Result<Rc<Vec<RawStatement>>> {
+    if !spi::lex_settings(cx).is_standard() {
+        return spi::parse(cx, text).map(Rc::new);
+    }
     if let Some(p) = PARSE_CACHE.with(|c| c.borrow().get(text).cloned()) {
         return Ok(p);
     }
-    let parsed = Rc::new(spi::parse(text)?);
+    let parsed = Rc::new(spi::parse(cx, text)?);
     PARSE_CACHE.with(|c| {
         let mut m = c.borrow_mut();
         if m.len() > 4096 {
@@ -182,7 +185,7 @@ impl Interp {
         decorate: &dyn Fn(PgError, bool) -> PgError,
         check: &dyn Fn(&BoundStatement) -> Result<()>,
     ) -> Result<(SpiResult, bool)> {
-        let raws = parse_cached(text).map_err(|e| decorate(e, true))?;
+        let raws = parse_cached(cx, text).map_err(|e| decorate(e, true))?;
         if raws.len() != 1 {
             let e = PgError::new(SqlState::SYNTAX_ERROR, "cannot insert multiple commands into a prepared statement");
             return Err(decorate(e, true));
@@ -326,7 +329,7 @@ impl Interp {
             }
             err.with_context_line(format!("SQL statement \"{}\"", qt))
         };
-        let raws = parse_cached(text).map_err(&decorate)?;
+        let raws = parse_cached(cx, text).map_err(&decorate)?;
         let [raw] = raws.as_slice() else {
             return Err(decorate(PgError::new(SqlState::SYNTAX_ERROR, "cannot insert multiple commands into a prepared statement")));
         };
@@ -387,7 +390,7 @@ impl Interp {
         let types: Vec<TypeId> = using.iter().map(|(_, t)| *t).collect();
         let values: Vec<Datum> = using.iter().map(|(v, _)| v.clone()).collect();
         let r = (|| -> Result<SpiResult> {
-            let raws = parse_cached(text).map_err(decorate)?;
+            let raws = parse_cached(cx, text).map_err(decorate)?;
             if raws.len() > 1 {
                 return Err(decorate(PgError::new(SqlState::SYNTAX_ERROR, "cannot insert multiple commands into a prepared statement")));
             }

@@ -45,7 +45,7 @@ use crate::extra_stmt::{
     RoutineSetting, RoutineStmt, RoutineString,
 };
 use crate::ir::{BoundCreateFunction, BoundExpr, BoundStatement, ConfigChange, ExprKind, QueryBody, TargetEntry};
-use crate::parser::{parse, RawStatement};
+use crate::parser::{parse_with, RawStatement};
 use crate::source::SourceMap;
 
 /// `pg_language` OIDs (builtin::LANGUAGES).
@@ -785,7 +785,12 @@ fn validate_sql(
         (None, None) => return Ok(()),
         (None, Some(_)) if !b.env.check_function_bodies() => return Ok(()),
         (None, Some(source)) => {
-            let raw = parse(&source.text).map_err(|e| source.transpose(e, &context))?;
+            let mut warnings = Vec::new();
+            let parsed = parse_with(&source.text, b.src.settings(), &mut warnings);
+            for warning in warnings {
+                b.notice(source.transpose(warning, &context));
+            }
+            let raw = parsed.map_err(|e| source.transpose(e, &context))?;
             // With a polymorphic argument the body can be analyzed only for actual argument types.
             if in_types.iter().any(|t| is_polymorphic(*t)) {
                 return Ok(());
@@ -855,7 +860,7 @@ fn standard_body(b: &mut Binder<'_>, f: &mut Function, body: &RoutineBody) -> Re
         RoutineBody::Return(stmt) => (false, std::slice::from_ref(stmt)),
         RoutineBody::Atomic(stmts) => (true, stmts.as_slice()),
     };
-    let source = Arc::new(SourceMap::new(b.src.text()));
+    let source = Arc::new(b.src.clone());
     let mut stmts: Vec<(BoundStatement, bool)> = Vec::with_capacity(written.len());
     for w in written {
         let raw = w.to_raw(&source);

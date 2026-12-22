@@ -898,7 +898,7 @@ pub(super) fn check_plpgsql_body(b: &Binder<'_>, f: &Function, src: &BodySource,
     let Some(open) = plpgsql_unterminated_comment(text) else {
         check_plpgsql_compile(src, text, &names)?;
     // The real parser has the last word (EXIT / CONTINUE label rules and whatever the scans above miss).
-    let parsed = crate::plpgsql::parse_body(text);
+    let parsed = crate::plpgsql::parse_body_with(text, b.src.settings().standard_conforming_strings);
     if let Ok(parsed_fn) = &parsed {
         check_plpgsql_type_anchors(b, &parsed_fn.block, &names, &f.name)?;
     }

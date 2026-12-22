@@ -73,6 +73,7 @@ use crate::schema_elements;
 use crate::table_layout::{self, TableLayout};
 use crate::source::SourceMap;
 use crate::strict_check;
+use crate::string_mode::{self, LexSettings};
 use crate::syntax_error;
 use crate::view_trailer_opts::{self, ViewTrailer};
 
@@ -180,9 +181,29 @@ mod copy_stmt;
 /// Errors: 42601 syntax errors / unterminated literals (see `syntax_error`), 0A000 for recognized
 /// but unsupported statements (`classify`), 54001 nesting too deep.
 pub fn parse(sql: &str) -> Result<Vec<RawStatement>> {
-    let src = Arc::new(SourceMap::new(sql));
-    let tokens = tokenize_batch(sql, &src)?;
-    parse_ranges(src, &tokens, split_statements(&tokens))
+    parse_source(Arc::new(SourceMap::new(sql)))
+}
+
+/// [`parse`] under the session's string literal settings (see `string_mode`). The scanner's warnings are
+/// added to `warnings`, also when the text has a syntax error after them.
+pub fn parse_with(sql: &str, settings: &LexSettings, warnings: &mut Vec<PgError>) -> Result<Vec<RawStatement>> {
+    with_settings(sql, settings, warnings, parse_source)
+}
+
+fn parse_source(src: Arc<SourceMap>) -> Result<Vec<RawStatement>> {
+    let tokens = tokenize_batch(src.text(), &src)?;
+    parse_ranges(Arc::clone(&src), &tokens, split_statements(&tokens))
+}
+
+fn with_settings<T>(
+    sql: &str,
+    settings: &LexSettings,
+    warnings: &mut Vec<PgError>,
+    parse: impl FnOnce(Arc<SourceMap>) -> Result<T>,
+) -> Result<T> {
+    let before = warnings.len();
+    let src = string_mode::apply(sql, settings, warnings)?;
+    parse(Arc::new(src)).inspect_err(|e| string_mode::keep_scanned(warnings, before, e))
 }
 
 /// The statements of a stored SQL-standard routine body (`RETURN expr` or `BEGIN ATOMIC ... END`,
@@ -2057,7 +2078,7 @@ fn unicode_escapes(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<Toke
             let Token::SingleQuotedString(text) = &toks[q].token else {
                 let (from, to) = token_bytes(src, &toks[q].span)?;
                 let msg = "UESCAPE must be followed by a simple string literal";
-                return Err(diag::unterminated(msg, src.slice(from, to), src.char_pos(toks[q].span.start)));
+                return Err(diag::unterminated(msg, src.submitted(from, to), src.char_pos(toks[q].span.start)));
             };
             let mut chars = text.chars();
             match (chars.next(), chars.next()) {
@@ -2068,7 +2089,7 @@ fn unicode_escapes(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<Toke
                 _ => {
                     let (from, to) = token_bytes(src, &toks[q].span)?;
                     let msg = "invalid Unicode escape character";
-                    return Err(diag::unterminated(msg, src.slice(from, to), src.char_pos(toks[q].span.start)));
+                    return Err(diag::unterminated(msg, src.submitted(from, to), src.char_pos(toks[q].span.start)));
                 }
             }
         } else if is_string {
@@ -6238,7 +6259,7 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
     let next = parser.peek_token();
     if !matches!(next.token, Token::EOF) {
         let (s, e) = token_bytes(src, &next.span)?;
-        let near = src.slice(s, e).to_string();
+        let near = src.submitted(s, e).to_string();
         return Err(diag::syntax_error_near(&near, src.char_pos(next.span.start)));
     }
     if let Some(names) = ctas_names {

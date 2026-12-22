@@ -33,7 +33,7 @@
 //! statement) and returns its `StatementResult`.
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
 use pgarbor_core::BackendState;
-use pgarbor_sql::parser::cursor::{parse_simple, SimpleStatement};
+use pgarbor_sql::parser::cursor::{parse_simple_with, SimpleStatement};
 use pgarbor_types::{oids, Datum};
 
 use crate::txn_block::BlockState;
@@ -143,7 +143,8 @@ impl Session {
             status: TxnStatus::Idle,
         };
 
-        match parse_simple(sql) {
+        let settings = self.lex_settings();
+        match parse_simple_with(sql, &settings, &mut self.pending_notices) {
             // Step 2: a syntax error fails the whole string before any statement runs.
             Err(error) => self.fail_query(&mut out, StepFailure { error, notices: Vec::new() }),
             // Step 3: no statements -> one EmptyQueryResponse.

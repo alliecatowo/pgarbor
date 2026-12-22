@@ -54,6 +54,8 @@ sha2 = "0.10"
 hmac = "0.12"
 base64 = "0.22"
 md-5 = "0.10"
+icu_collator = { version = "=2.4.1", default-features = false, features = ["compiled_data"] }
+icu_locale_core = { version = "=2.4.0", default-features = false, features = ["alloc"] }
 unicode-normalization = { version = "=0.1.25", default-features = false }
 pbkdf2 = "0.12"
 libc = "0.2"
