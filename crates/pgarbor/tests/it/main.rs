@@ -58,6 +58,8 @@ mod group_by_row;
 mod case_collation;
 mod nondeterministic_match;
 mod string_literal_settings;
+mod ctas_no_data;
 mod plpgsql_call_targets;
+mod plpgsql_compiled_names;
 mod record_shape_paths;
 mod record_shape_reassign;

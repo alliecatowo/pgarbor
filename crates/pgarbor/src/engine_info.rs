@@ -26,6 +26,7 @@ use pgarbor_catalog::session::{ActivityRow, BranchOp, BranchTable, BranchRow, Cu
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_branches::{BranchRef, ResetTarget};
 use pgarbor_core::{diag, Engine, SessionId, SessionShared};
+use pgarbor_exec::plpgsql::compiled::CompiledRoutines;
 use pgarbor_exec::EngineServices;
 use std::sync::Arc;
 
@@ -41,6 +42,7 @@ pub struct SessionServices<'a> {
     pub shared: &'a Arc<SessionShared>,
     pub prepared: &'a PreparedStore,
     pub listen: &'a RefCell<ListenState>,
+    pub compiled_routines: &'a CompiledRoutines,
     pub database_name: String,
     /// The statement runs inside a transaction block (explicit or implicit).
     pub in_block: bool,
@@ -190,6 +192,9 @@ impl EngineServices for SessionServices<'_> {
     }
     fn backend_pid(&self) -> i32 {
         self.shared.id.0
+    }
+    fn compiled_routines(&self) -> Option<&CompiledRoutines> {
+        Some(self.compiled_routines)
     }
     fn activity(&self) -> Result<Vec<ActivityRow>> {
         let engine: &Engine = self.db.engine();
@@ -410,6 +415,7 @@ mod tests {
             shared: &shared,
             prepared: &s.prepared,
             listen: &s.listen,
+            compiled_routines: &s.compiled_routines,
             database_name: "postgres".to_string(),
             in_block: false,
             read_only: false,
