@@ -294,16 +294,7 @@ impl Database {
         // The branch already made its sequence calls, which are merged below. Replaying its rows can
         // evaluate defaults again (ON DELETE SET DEFAULT, for one), which must not move the parent's.
         target.txn.as_mut().ok_or_else(|| PgError::internal("branch apply has no transaction"))?.detach_sequences();
-        write(&mut target, &changed, &mut report)?;
-        target.simple_query("SET CONSTRAINTS ALL IMMEDIATE")?;
-        for (table, shape, rows) in expected.values() {
-            if read(&mut target, table, shape)? != *rows {
-                report.conflicts.push(format!(
-                    "applying the changes would also change other rows of table {} (a referential action, for example)",
-                    table.name
-                ));
-            }
-        }
+        replay(&mut target, &changed, &expected, &mut report)?;
         report.sequences = sequence_count;
         if dry_run || !report.conflicts.is_empty() {
             target.simple_query("ROLLBACK")?;
@@ -771,8 +762,54 @@ fn replace_together(pending: &[Pending]) -> Option<String> {
 /// progress, each table's INSERT is split into `insert_groups`, so that a row waiting for another
 /// table does not hold back the rest; when nothing is left to split, the remaining changes run as
 /// one statement; if that fails too, the error is reported.
-fn write(target: &mut Session, changed: &[TableChanges], report: &mut ApplyReport) -> Result<()> {
+/// Write the branch's changes to the parent and compare its rows with `expected`, adding a conflict
+/// for each table that differs. Deletes run first, freeing the values that other changes take. A
+/// delete's referential action can then remove or rewrite a row the branch had already moved away,
+/// so if that order fails, the changes are replayed with the deletes held back.
+fn replay(
+    target: &mut Session,
+    changed: &[TableChanges],
+    expected: &BTreeMap<u32, (Table, Shape, Rows)>,
+    report: &mut ApplyReport,
+) -> Result<()> {
+    let mut run = |target: &mut Session, deletes_last| -> Result<ApplyReport> {
+        let mut outcome = report.clone();
+        write(target, changed, &mut outcome, deletes_last)?;
+        target.simple_query("SET CONSTRAINTS ALL IMMEDIATE")?;
+        for (table, shape, rows) in expected.values() {
+            if read(target, table, shape)? != *rows {
+                outcome.conflicts.push(format!(
+                    "applying the changes would also change other rows of table {} (a referential action, for example)",
+                    table.name
+                ));
+            }
+        }
+        Ok(outcome)
+    };
+    target.simple_query("SAVEPOINT pgarbor_replay")?;
+    let mut outcome = run(target, false);
+    let retry = match &outcome {
+        Ok(first) => !first.conflicts.is_empty(),
+        Err(e) => e.sqlstate.0.starts_with(b"23"),
+    };
+    if retry {
+        target.simple_query("ROLLBACK TO SAVEPOINT pgarbor_replay")?;
+        match run(target, true) {
+            Ok(second) if second.conflicts.is_empty() => outcome = Ok(second),
+            // Neither order works: report what the first one found.
+            Ok(_) => {}
+            Err(e) if e.sqlstate.0.starts_with(b"23") => {}
+            Err(e) => return Err(e),
+        }
+    }
+    *report = outcome?;
+    Ok(())
+}
+
+fn write(target: &mut Session, changed: &[TableChanges], report: &mut ApplyReport, deletes_last: bool) -> Result<()> {
     let mut pending = Vec::new();
+    // Deletes held back until nothing else makes progress.
+    let mut held = Vec::new();
     let order: [fn(&RowChange) -> bool; 2] =
         [|c| c.after.is_none(), |c| c.before.is_some() && c.after.is_some()];
     for (pass, wanted) in order.iter().enumerate() {
@@ -786,8 +823,13 @@ fn write(target: &mut Session, changed: &[TableChanges], report: &mut ApplyRepor
                 } else {
                     statement(t, change)?
                 };
-                pending.push(p);
-                if pass == 0 { report.deleted += 1; } else { report.updated += 1; }
+                if pass == 0 {
+                    report.deleted += 1;
+                    if deletes_last { held.push(p) } else { pending.push(p) }
+                } else {
+                    report.updated += 1;
+                    pending.push(p);
+                }
             }
         }
     }
@@ -803,7 +845,10 @@ fn write(target: &mut Session, changed: &[TableChanges], report: &mut ApplyRepor
             pending.extend(inserted.iter().map(|row| insert(insert_statement(t, &[*row]))));
         }
     }
-    while !pending.is_empty() {
+    while !pending.is_empty() || !held.is_empty() {
+        if pending.is_empty() {
+            pending.append(&mut held);
+        }
         let before = pending.len();
         let mut failed = Vec::new();
         let mut first_error = None;
@@ -835,6 +880,10 @@ fn write(target: &mut Session, changed: &[TableChanges], report: &mut ApplyRepor
             }
         }
         if !split {
+            if !held.is_empty() {
+                pending.append(&mut held);
+                continue;
+            }
             let together = match replace_together(&pending) {
                 Some(sql) => attempt(target, &sql)?.is_ok(),
                 None => false,

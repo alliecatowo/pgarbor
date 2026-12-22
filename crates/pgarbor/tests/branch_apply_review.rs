@@ -233,3 +233,25 @@ fn apply_drops_values_reserved_by_parent_sessions() {
     execute(&mut main, "INSERT INTO t(v) VALUES(3)");
     assert_eq!(rows(&mut main, "SELECT id FROM t ORDER BY id"), vec![vec![Datum::Int8(1)], vec![Datum::Int8(2)], vec![Datum::Int8(11)]]);
 }
+
+#[test]
+fn a_child_moved_off_a_deleted_parent_survives_the_cascade() {
+    // The second case needs the new parent inserted before the child can move to it.
+    for (on_branch, parent) in [("", 2), ("INSERT INTO p VALUES(3); ", 3)] {
+        for action in ["CASCADE", "SET NULL"] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = Database::create(dir.path().join("apply.pga"), OpenOptions::default()).unwrap();
+            let mut main = session(&db, "main");
+            execute(&mut main, &format!("CREATE TABLE p(id int PRIMARY KEY); CREATE TABLE c(id int PRIMARY KEY, p int REFERENCES p ON DELETE {action}); CREATE TABLE g(id int PRIMARY KEY, c int REFERENCES c ON DELETE CASCADE); INSERT INTO p VALUES(1),(2); INSERT INTO c VALUES(10,1),(11,1); INSERT INTO g VALUES(100,10)"));
+            db.create_branch("feat", "main").unwrap();
+            execute(&mut session(&db, "feat"), &format!("{on_branch}UPDATE c SET p={parent} WHERE id=10; DELETE FROM c WHERE id=11; DELETE FROM p WHERE id=1"));
+            for dry_run in [true, false] {
+                let report = db.apply_branch("feat", dry_run).unwrap();
+                assert!(report.conflicts.is_empty(), "{action} {parent}: {:?}", report.conflicts);
+                assert_eq!((report.updated, report.deleted), (1, 2), "{action} {parent}");
+            }
+            assert_eq!(rows(&mut main, "SELECT id, p FROM c"), vec![vec![Datum::Int4(10), Datum::Int4(parent)]], "{action}");
+            assert_eq!(rows(&mut main, "SELECT c FROM g"), vec![vec![Datum::Int4(10)]], "{action}");
+        }
+    }
+}
