@@ -199,8 +199,10 @@ fn tuple_items(e: &Expr) -> Option<&[Expr]> {
     }
 }
 
+/// A `ROW(..)` operand compared field by field. A row coerced to a composite type (`ROW(..)::t`)
+/// is a composite value instead: PG compares it with the record operators, not row-wise.
 fn is_row(e: &BoundExpr) -> bool {
-    matches!(e.kind, ExprKind::Row(_))
+    matches!(e.kind, ExprKind::Row(_)) && e.ty.oid == oids::RECORD
 }
 
 /// Field expressions of a bound row constructor.
@@ -286,7 +288,7 @@ fn bind_cmp_operand(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundArg> {
 fn finish_row_operand(b: &mut Binder, arg: BoundArg) -> Result<BoundArg> {
     let pos = arg.pos;
     let needs = match &arg.expr.kind {
-        ExprKind::Row(row) => row.args.iter().any(|a| a.ty.oid == oids::UNKNOWN),
+        ExprKind::Row(row) => arg.expr.ty.oid == oids::RECORD && row.args.iter().any(|a| a.ty.oid == oids::UNKNOWN),
         _ => false,
     };
     if !needs {
