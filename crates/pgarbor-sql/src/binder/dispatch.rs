@@ -58,8 +58,7 @@ use crate::diag;
 use crate::extra_stmt::ExtraStatement;
 use crate::ir::BoundStatement;
 use crate::parser::{
-    grant_routine_text, is_alter_procedure_text, is_alter_routine_text, is_create_procedure_text, is_drop_domain_text,
-    is_drop_routine_text, Parsed, RawStatement,
+    grant_routine_text, is_drop_domain_text, is_drop_routine_text, Parsed, RawStatement,
 };
 
 /// Key under which [`bind_statement`] stores the statement text in `Binder::scratch` (read by PREPARE).
@@ -69,85 +68,6 @@ const STMT_TEXT_KEY: &str = "statement text";
 /// first token after the EXPLAIN option header (decimal text). sqlparser gives some inner statements
 /// (e.g. `DROP`) no span, so `utility::bind_explain` reads the position from here for its 42601.
 pub(super) const EXPLAIN_BODY_POS_KEY: &str = "explain body pos";
-
-/// `Binder::scratch` key set for `ALTER PROCEDURE` (the parser turns it into `Statement::AlterFunction`,
-/// see `parser::alter_procedure_as_function`); read by `ddl_alter_other::bind_alter_function`.
-pub(super) const ALTER_PROCEDURE_KEY: &str = "alter procedure";
-
-/// `Binder::scratch` key set with ALTER PROCEDURE: comma-separated 1-based positions of each action
-/// clause (for errors that point at one action).
-pub(super) const ALTER_ACTION_POS_KEY: &str = "alter action positions";
-
-/// Byte offsets (inside `text`) of the action clauses of `ALTER PROCEDURE name(args) action ...`:
-/// top-level words that start an alter-function action, after the argument list.
-fn alter_action_starts(text: &str) -> Vec<usize> {
-    let bytes = text.as_bytes();
-    let mut out = Vec::new();
-    let (mut i, mut depth, mut words, mut after_args) = (0usize, 0i32, 0usize, false);
-    let mut prev = String::new();
-    while i < bytes.len() {
-        let c = bytes[i];
-        if c == b'\'' || c == b'"' {
-            i += 1;
-            while i < bytes.len() && bytes[i] != c {
-                i += 1;
-            }
-            i += 1;
-            if depth == 0 {
-                words += 1;
-                prev.clear();
-            }
-            continue;
-        }
-        if c == b'(' {
-            depth += 1;
-            i += 1;
-            continue;
-        }
-        if c == b')' {
-            depth -= 1;
-            if depth == 0 {
-                after_args = true;
-            }
-            i += 1;
-            continue;
-        }
-        if c.is_ascii_alphanumeric() || c == b'_' || c == b'.' {
-            let st = i;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.') {
-                i += 1;
-            }
-            if depth == 0 {
-                words += 1;
-                let w = text[st..i].to_ascii_lowercase();
-                if after_args || words > 3 {
-                    let starter = matches!(
-                        w.as_str(),
-                        "immutable" | "stable" | "volatile" | "strict" | "called" | "returns" | "not" | "external"
-                            | "parallel" | "cost" | "rows" | "support" | "set" | "reset"
-                    ) || (w == "leakproof" && prev != "not")
-                        || (w == "security" && prev != "external");
-                    if starter {
-                        out.push(st);
-                    }
-                }
-                prev = w;
-            }
-            continue;
-        }
-        i += 1;
-    }
-    out
-}
-
-/// `Binder::scratch` key set for `ALTER ROUTINE` (same parser rewrite as `ALTER PROCEDURE`); the name
-/// then resolves to a function, procedure or aggregate. Read by `ddl_alter_other::bind_alter_function`.
-pub(super) const ALTER_ROUTINE_KEY: &str = "alter routine";
-
-/// `Binder::scratch` key set for `CREATE [OR REPLACE] PROCEDURE` (the parser turns it into
-/// `Statement::CreateFunction`, see `parser::create_procedure_as_function`); read by
-/// `ddl_function::create_function`.
-pub(super) const CREATE_PROCEDURE_KEY: &str = "create procedure";
 
 /// `Binder::scratch` key set for a GRANT/REVOKE whose object keyword is `ROUTINE` (`"routine"`) or
 /// `ALL ROUTINES IN SCHEMA` (`"all routines"`); the parser rewrites both to the sqlparser FUNCTION forms
@@ -170,6 +90,7 @@ pub fn bind_statement(stmt: &RawStatement, ctx: &BindContext) -> Result<BindOutp
     b.fk_set_groups = stmt.fk_set_groups.clone();
     b.view_trailer = stmt.view_trailer.clone();
     b.overriding = stmt.overriding;
+    b.storing_definition = super::plhook::is_storing(&stmt.source);
     classify::check_supported(&stmt.parsed, first_token(&stmt.text), Some(stmt.pos))?;
     if let Parsed::Ast(ast) = &stmt.parsed {
         if matches!(&**ast, Statement::Prepare { .. }) {
@@ -180,25 +101,11 @@ pub fn bind_statement(stmt: &RawStatement, ctx: &BindContext) -> Result<BindOutp
                 b.scratch.insert(EXPLAIN_BODY_POS_KEY, pos.to_string());
             }
         }
-        if matches!(&**ast, Statement::AlterFunction(_)) && is_alter_procedure_text(&stmt.text) {
-            b.scratch.insert(ALTER_PROCEDURE_KEY, "procedure".to_string());
-            let starts: Vec<String> = alter_action_starts(&stmt.text)
-                .into_iter()
-                .map(|off| stmt.source.pos_of_byte(stmt.byte_start + off).to_string())
-                .collect();
-            b.scratch.insert(ALTER_ACTION_POS_KEY, starts.join(","));
-        }
-        if matches!(&**ast, Statement::AlterFunction(_)) && is_alter_routine_text(&stmt.text) {
-            b.scratch.insert(ALTER_ROUTINE_KEY, "routine".to_string());
-        }
         if matches!(&**ast, Statement::DropFunction(_)) && is_drop_routine_text(&stmt.text) {
             b.scratch.insert(DROP_ROUTINE_KEY, "routine".to_string());
         }
         if matches!(&**ast, Statement::Drop { .. }) && is_drop_domain_text(&stmt.text) {
             b.scratch.insert(DROP_DOMAIN_KEY, "domain".to_string());
-        }
-        if matches!(&**ast, Statement::CreateFunction(_)) && is_create_procedure_text(&stmt.text) {
-            b.scratch.insert(CREATE_PROCEDURE_KEY, "procedure".to_string());
         }
         if matches!(&**ast, Statement::Grant(_) | Statement::Revoke(_)) {
             if let Some(kind) = grant_routine_text(&stmt.text) {
@@ -247,14 +154,12 @@ pub fn bind_inner_statement(b: &mut Binder, stmt: &Statement, top_level: bool) -
         Statement::CreateDatabase { .. } => ddl_objects::bind_create_database(b, stmt),
         Statement::CreateTrigger(t) => bind_create_trigger(b, t),
         Statement::DropTrigger(t) => bind_drop_trigger(b, t),
-        Statement::CreateFunction(_) | Statement::CreateProcedure { .. } => ddl_function::bind_create_function(b, stmt),
 
         // --- ALTER ---
         Statement::AlterTable(at) => ddl_alter::bind_alter_table(b, at),
         Statement::AlterIndex { .. } => ddl_alter::bind_alter_index(b, stmt),
         Statement::AlterView { .. } => ddl_alter::bind_alter_view(b, stmt),
         Statement::AlterSchema(_) => ddl_alter_other::bind_alter_schema(b, stmt),
-        Statement::AlterFunction(_) => ddl_alter_other::bind_alter_function(b, stmt),
         Statement::AlterType(_) => ddl_alter_other::bind_alter_type(b, stmt),
         Statement::AlterRole { .. } | Statement::AlterUser(_) => ddl_alter_other::bind_alter_role(b, stmt),
 
@@ -321,6 +226,8 @@ pub fn bind_extra_statement(b: &mut Binder, stmt: &ExtraStatement) -> Result<Bou
         ExtraStatement::TransactionModes { kind, isolation, read_only, deferrable } => {
             utility_session::bind_transaction_modes(*kind, *isolation, *read_only, *deferrable)
         }
+        ExtraStatement::CreateRoutine(cr) => super::routine::bind_create_routine(b, cr),
+        ExtraStatement::AlterRoutine(ar) => super::routine_alter::bind_alter_routine(b, ar),
         ExtraStatement::Do { language, code } => ddl_function::bind_do(b, language.as_ref(), code),
         ExtraStatement::AlterSequence { if_exists, name, action } => {
             ddl_alter_other::bind_alter_sequence(b, *if_exists, name, action)
@@ -337,6 +244,9 @@ pub fn bind_extra_statement(b: &mut Binder, stmt: &ExtraStatement) -> Result<Bou
         }
         ExtraStatement::AlterIndex { if_exists, name, actions } => {
             ddl_alter::bind_alter_index_options(b, *if_exists, name, actions)
+        }
+        ExtraStatement::AlterIndexColumnOptions { if_exists, name, set } => {
+            ddl_alter::bind_alter_index_column_options(b, *if_exists, name, *set)
         }
         ExtraStatement::AlterIndexAllInTablespace { from, to } => ddl_alter::bind_alter_index_all_tablespace(b, from, to),
         ExtraStatement::AlterIndexRename { if_exists, name, new_name } => {
@@ -377,11 +287,12 @@ pub fn bind_extra_statement(b: &mut Binder, stmt: &ExtraStatement) -> Result<Bou
             ddl_alter_other::bind_alter_type_rename_attribute(b, name, old, new, *cascade)
         }
         ExtraStatement::DropOwned { .. } | ExtraStatement::ReassignOwned { .. } => ddl_drop::bind_owned(b, stmt),
-        ExtraStatement::Maintenance { vacuum, options, tables } => {
-            utility::bind_maintenance_options(b, *vacuum, options, tables)
-        }
+        ExtraStatement::Maintenance { vacuum, options, targets } => utility::bind_vacuum(b, *vacuum, options, targets),
         ExtraStatement::CommentRoutine { kind, name, args, comment } => {
             ddl_drop::bind_comment_routine(b, *kind, name, args.as_deref(), comment.as_deref())
+        }
+        ExtraStatement::CommentConstraint { name, table, domain, comment } => {
+            ddl_drop::bind_comment_constraint(b, name, table, *domain, comment.as_deref())
         }
         ExtraStatement::LargeObject { oid, action } => ddl_alter_other::bind_large_object(b, oid, action),
         ExtraStatement::Unsupported { feature } => Err(diag::unsupported_construct(feature, None)),
@@ -436,7 +347,7 @@ mod tests {
     use sqlparser::dialect::PostgreSqlDialect;
     use sqlparser::parser::Parser;
 
-    use super::{alter_action_starts, bind_extra_statement, bind_inner_statement};
+    use super::{bind_extra_statement, bind_inner_statement};
     use crate::binder::context::{BindContext, BindSession, Binder};
     use crate::binder::bind;
     use crate::extra_stmt::ExtraStatement;
@@ -554,12 +465,6 @@ mod tests {
         assert_eq!(out.statement.tag(), "SHOW");
     }
 
-    #[test]
-    fn alter_action_starts_finds_each_clause() {
-        let t = "ALTER PROCEDURE p(integer) SECURITY DEFINER NOT LEAKPROOF EXTERNAL SECURITY INVOKER COST 10";
-        let got: Vec<&str> = alter_action_starts(t).into_iter().map(|o| &t[o..o + 4]).collect();
-        assert_eq!(got, vec!["SECU", "NOT ", "EXTE", "COST"]);
-    }
 }
 
 fn trigger_name(b: &mut Binder<'_>, name: &sqlparser::ast::ObjectName) -> Result<String> {

@@ -348,11 +348,10 @@ fn non_utf8_error(path: &Path) -> PgError {
 
 /// The `db_path_hint` for a handle at `handle_path` pointing at `db_path`.
 fn db_path_hint(handle_path: &Path, db_path: &Path, absolute: bool) -> Result<String> {
-    if !absolute {
-        if let Some(rel) = relative_path(&parent_dir(handle_path), db_path)? {
+    if !absolute
+        && let Some(rel) = relative_path(&parent_dir(handle_path), db_path)? {
             return hint_from_relative(&rel);
         }
-    }
     let abs = absolutize(db_path)?;
     match abs.to_str() {
         Some(s) => Ok(s.to_string()),

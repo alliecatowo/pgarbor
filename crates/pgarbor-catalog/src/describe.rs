@@ -108,6 +108,7 @@ pub fn describe(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<String>
         | ObjClass::TsDictionary
         | ObjClass::Language
         | ObjClass::Transform
+        | ObjClass::Statistic
         | ObjClass::EventTrigger => {
             Ok(crate::ext::describe_ext(env, addr)?.flatten())
         }
@@ -182,6 +183,7 @@ pub fn type_description(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option
         | ObjClass::Cast
         | ObjClass::Extension
         | ObjClass::TsConfig
+        | ObjClass::Statistic
         | ObjClass::TsDictionary
         | ObjClass::OpClass
         | ObjClass::OpFamily

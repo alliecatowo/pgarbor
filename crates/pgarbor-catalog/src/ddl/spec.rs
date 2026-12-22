@@ -610,8 +610,10 @@ pub enum FollowUp {
     /// composite type: PG allows it only when the table holds no rows (its
     /// `find_composite_type_dependencies` skips empty tables; oracle-verified). The executor raises
     /// 0A000 `cannot alter type "c" because column "u.c" uses it` (`errors::cannot_alter_type_column_uses_it`)
-    /// when the table is not empty.
-    RequireEmptyTable { table: Oid, attnum: i16, type_oid: Oid },
+    /// when the table is not empty. `origin_table` is true when the change was ALTER TABLE on the
+    /// table whose row type is `type_oid` (ADD COLUMN that rewrites), which raises 0A000
+    /// `cannot alter table "t" because column "u.c" uses its row type` (`errors::cannot_alter_table_column_uses_row_type`).
+    RequireEmptyTable { table: Oid, attnum: i16, type_oid: Oid, origin_table: bool },
     /// Partitioning (amendment pgarbor-catalog-09): every row of `table` (and of its partitions,
     /// when partitioned) must satisfy `table`'s partition constraint as the catalog now describes it.
     /// Violation -> 23514 `updated partition constraint for default partition "t" would be

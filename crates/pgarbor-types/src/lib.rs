@@ -43,6 +43,7 @@ pub mod network;
 pub mod names;
 pub mod numeric;
 pub mod oids;
+pub mod physical;
 pub mod range;
 pub mod pg_lsn;
 pub mod record;

@@ -40,6 +40,8 @@ pub enum ObjKind {
     /// Extensibility objects (`ExtObject`, amendment pgarbor-catalog-09).
     Ext,
     Trigger,
+    /// Planner statistics; the key OID is the relation's (amendment pgarbor-catalog-statistics).
+    Stats,
 }
 
 impl ObjKind {
@@ -59,6 +61,7 @@ impl ObjKind {
             ObjKind::Description => b'D',
             ObjKind::Ext => b'x',
             ObjKind::Trigger => b'g',
+            ObjKind::Stats => b's',
         }
     }
     pub fn from_byte(b: u8) -> Option<ObjKind> {
@@ -76,11 +79,12 @@ impl ObjKind {
             b'D' => ObjKind::Description,
             b'x' => ObjKind::Ext,
             b'g' => ObjKind::Trigger,
+            b's' => ObjKind::Stats,
             _ => return None,
         })
     }
     /// All OID-keyed kinds (everything but Description).
-    pub const OID_KINDS: [ObjKind; 12] = [
+    pub const OID_KINDS: [ObjKind; 13] = [
         ObjKind::Namespace,
         ObjKind::Relation,
         ObjKind::Index,
@@ -93,6 +97,7 @@ impl ObjKind {
         ObjKind::Database,
         ObjKind::Ext,
         ObjKind::Trigger,
+        ObjKind::Stats,
     ];
 }
 
@@ -112,6 +117,8 @@ pub enum CatalogObject {
     Database(Database),
     Ext(ExtObject),
     Trigger(Trigger),
+    /// Shared: a DDL statement copies the catalog data, and collected statistics can be large.
+    Stats(std::sync::Arc<RelationStats>),
 }
 
 impl CatalogObject {
@@ -128,6 +135,7 @@ impl CatalogObject {
             CatalogObject::RoleMembership(_) => ObjKind::RoleMembership,
             CatalogObject::Database(_) => ObjKind::Database,
             CatalogObject::Trigger(_) => ObjKind::Trigger,
+            CatalogObject::Stats(_) => ObjKind::Stats,
             CatalogObject::Ext(_) => ObjKind::Ext,
         }
     }
@@ -144,6 +152,7 @@ impl CatalogObject {
             CatalogObject::RoleMembership(o) => o.oid,
             CatalogObject::Database(o) => o.oid,
             CatalogObject::Trigger(o) => o.oid,
+            CatalogObject::Stats(o) => o.relation,
             CatalogObject::Ext(o) => o.oid(),
         }
     }

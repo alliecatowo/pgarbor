@@ -23,11 +23,12 @@ use sqlparser::tokenizer::{Token, TokenWithSpan};
 
 #[path = "parser_ext.rs"]
 mod ext;
+#[path = "parser_routine.rs"]
+pub mod routine;
 
 use crate::diag;
 use crate::extra_stmt::{
-    AlterDatabaseAction, AlterDomainAction, AlterMatViewAction, AlterSequenceAction, ExtraStatement, MaintenanceOption,
-    MaintenanceTable,
+    AlterDatabaseAction, AlterDomainAction, AlterMatViewAction, AlterSequenceAction, ExtraStatement, MaintenanceOption, MaintenanceTarget,
     ReindexKind, RelOptionAction, RoleOptionAst, RoleOptionItem, RoleStmtKind, RoutineKind, SequenceOptionAst,
     TxnCommandKind,
 };
@@ -143,6 +144,7 @@ pub fn parse_extra(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<ExtraS
             Known::AlterIndexRename => parse_alter_index_rename(&mut cx),
             Known::AlterPartitionCmd => parse_alter_partition_cmd(&mut cx),
             Known::CommentRoutine => parse_comment_routine(&mut cx),
+            Known::CommentConstraint => parse_comment_constraint(&mut cx),
             Known::Rule => crate::rule_syntax::parse(&cx.tokens, cx.src).map(|r| ExtraStatement::Rule(Box::new(r))),
             Known::LargeObject => parse_large_object(&mut cx),
         },
@@ -210,6 +212,8 @@ enum Known {
     /// `COMMENT ON {FUNCTION|PROCEDURE|ROUTINE} name [(argument list)] IS ...` (sqlparser has no
     /// argument list for COMMENT, and no ROUTINE object kind).
     CommentRoutine,
+    /// `COMMENT ON CONSTRAINT`: sqlparser does not parse the object kind.
+    CommentConstraint,
     Rule,
     /// `ALTER LARGE OBJECT` and `COMMENT ON LARGE OBJECT` (not in sqlparser).
     LargeObject,
@@ -239,6 +243,7 @@ const KNOWN_HEADS: &[(&[&str], Known)] = &[
     (&["COMMENT", "ON", "FUNCTION"], Known::CommentRoutine),
     (&["COMMENT", "ON", "PROCEDURE"], Known::CommentRoutine),
     (&["COMMENT", "ON", "ROUTINE"], Known::CommentRoutine),
+    (&["COMMENT", "ON", "CONSTRAINT"], Known::CommentConstraint),
     (&["CREATE", "RULE"], Known::Rule),
     (&["ALTER", "RULE"], Known::Rule),
     (&["DROP", "RULE"], Known::Rule),
@@ -258,7 +263,6 @@ const UNSUPPORTED_HEADS: &[(&[&str], &str)] = &[
     (&["CREATE", "SERVER"], "CREATE SERVER"),
     (&["CREATE", "PUBLICATION"], "CREATE PUBLICATION"),
     (&["CREATE", "SUBSCRIPTION"], "CREATE SUBSCRIPTION"),
-    (&["CREATE", "STATISTICS"], "CREATE STATISTICS"),
     (&["CREATE", "ACCESS", "METHOD"], "CREATE ACCESS METHOD"),
     (&["CREATE", "AGGREGATE"], "CREATE AGGREGATE"),
     (&["CREATE", "CONVERSION"], "CREATE CONVERSION"),
@@ -275,7 +279,6 @@ const UNSUPPORTED_HEADS: &[(&[&str], &str)] = &[
     (&["ALTER", "FOREIGN", "DATA", "WRAPPER"], "ALTER FOREIGN DATA WRAPPER"),
     (&["ALTER", "SERVER"], "ALTER SERVER"),
     (&["ALTER", "EVENT", "TRIGGER"], "ALTER EVENT TRIGGER"),
-    (&["ALTER", "STATISTICS"], "ALTER STATISTICS"),
     (&["ALTER", "ACCESS", "METHOD"], "ALTER ACCESS METHOD"),
     (&["ALTER", "CONVERSION"], "ALTER CONVERSION"),
     (&["ALTER", "USER", "MAPPING"], "ALTER USER MAPPING"),
@@ -287,13 +290,10 @@ const UNSUPPORTED_HEADS: &[(&[&str], &str)] = &[
     (&["DROP", "SERVER"], "DROP SERVER"),
     (&["DROP", "PUBLICATION"], "DROP PUBLICATION"),
     (&["DROP", "SUBSCRIPTION"], "DROP SUBSCRIPTION"),
-    (&["DROP", "STATISTICS"], "DROP STATISTICS"),
     (&["DROP", "ACCESS", "METHOD"], "DROP ACCESS METHOD"),
     (&["DROP", "CONVERSION"], "DROP CONVERSION"),
     (&["DROP", "AGGREGATE"], "DROP AGGREGATE"),
     (&["DROP", "USER", "MAPPING"], "DROP USER MAPPING"),
-    (&["COMMENT", "ON", "CONSTRAINT"], "COMMENT ON CONSTRAINT"),
-    (&["COMMENT", "ON", "STATISTICS"], "COMMENT ON STATISTICS"),
     (&["IMPORT", "FOREIGN", "SCHEMA"], "IMPORT FOREIGN SCHEMA"),
     (&["PREPARE", "TRANSACTION"], "PREPARE TRANSACTION"),
     (&["COMMIT", "PREPARED"], "COMMIT PREPARED"),
@@ -855,30 +855,25 @@ fn parse_cluster(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     Ok(ExtraStatement::Cluster { table: Some(table), index })
 }
 
-/// `VACUUM` or `ANALYZE` in a form `sqlparser` cannot express: an option list `(...)` right after the
-/// keyword, or (VACUUM) one of the legacy keywords FULL, FREEZE, VERBOSE, ANALYZE, or (ANALYZE) VERBOSE.
-/// Returns `Some(true)` for VACUUM. Plain forms (`ANALYZE t`, `VACUUM SORT ONLY t`, ...) stay with sqlparser.
+/// Does the chunk start with `VACUUM` (`Some(true)`) or `ANALYZE` / `ANALYSE` (`Some(false)`)?
 fn maintenance_kind(tokens: &[TokenWithSpan]) -> Option<bool> {
-    let mut sig = tokens.iter().filter(|t| !matches!(t.token, Token::Whitespace(_)));
-    let first = sig.next()?;
-    let second = sig.next()?;
-    // A column list, a table list (commas), `ONLY` or `*` is not expressible in sqlparser's VACUUM and ANALYZE.
-    let list_form = tokens.iter().any(|t| matches!(t.token, Token::LParen | Token::Comma | Token::Mul) || is_word(t, "ONLY"));
+    let first = tokens.iter().find(|t| !matches!(t.token, Token::Whitespace(_)))?;
     if is_word(first, "VACUUM") {
-        let legacy = ["FULL", "FREEZE", "VERBOSE", "ANALYZE"].iter().any(|kw| is_word(second, kw));
-        return (matches!(second.token, Token::LParen) || legacy || list_form).then_some(true);
+        return Some(true);
     }
-    if is_word(first, "ANALYZE") {
-        return (matches!(second.token, Token::LParen) || is_word(second, "VERBOSE") || list_form).then_some(false);
-    }
-    None
+    is_analyze(first).then_some(false)
 }
 
-/// PG `VacuumStmt` / `AnalyzeStmt` (gram.y): `VACUUM|ANALYZE ( option [value], ... ) [table [(column, ...)]]`.
-/// `VACUUM` also takes the keywords FULL, FREEZE, VERBOSE and ANALYZE before the table, and `ANALYZE` takes
-/// VERBOSE; PG turns those keywords into options without a value, and so does this parser.
+/// PG `analyze_keyword`.
+fn is_analyze(t: &TokenWithSpan) -> bool {
+    is_word(t, "ANALYZE") || is_word(t, "ANALYSE")
+}
+
+/// PG `VacuumStmt` / `AnalyzeStmt` (gram.y): `VACUUM|ANALYZE (option [value], ...) [relation, ...]`, or the
+/// legacy keywords FULL, FREEZE, VERBOSE, ANALYZE in exactly this order (ANALYZE: VERBOSE only), which PG
+/// turns into options without a value.
 fn parse_maintenance(cx: &mut Cx<'_>, vacuum: bool) -> Result<ExtraStatement> {
-    cx.expect_word(if vacuum { "VACUUM" } else { "ANALYZE" })?;
+    cx.p.next_token();
     let mut options = Vec::new();
     if cx.token(&Token::LParen) {
         options = cx.comma_list(maintenance_option)?;
@@ -889,46 +884,43 @@ fn parse_maintenance(cx: &mut Cx<'_>, vacuum: bool) -> Result<ExtraStatement> {
         let keywords: &[&str] = if vacuum { &["FULL", "FREEZE", "VERBOSE", "ANALYZE"] } else { &["VERBOSE"] };
         for kw in keywords {
             let t = cx.peek();
-            if is_word(&t, kw) {
+            if is_word(&t, kw) || (*kw == "ANALYZE" && is_analyze(&t)) {
                 cx.p.next_token();
-                options.push(MaintenanceOption { name: kw.to_string(), value: None, pos: cx.src.pos_of_span(t.span.clone()) });
+                let pos = cx.src.pos_of_span(t.span.clone());
+                options.push(MaintenanceOption { name: kw.to_string(), value: None, pos });
             }
         }
-        let t = cx.peek();
-        if keywords.iter().any(|kw| is_word(&t, kw)) {
-            return Err(cx.fail_at(&t));
-        }
     }
-    let mut tables = Vec::new();
-    if !is_eof(&cx.peek()) {
-        tables = cx.comma_list(maintenance_table)?;
-    }
+    let targets = if is_eof(&cx.peek()) { Vec::new() } else { cx.comma_list(maintenance_target)? };
     cx.finish()?;
-    Ok(ExtraStatement::Maintenance { vacuum, options, tables })
+    Ok(ExtraStatement::Maintenance { vacuum, options, targets })
 }
 
-/// One entry of a `VACUUM` / `ANALYZE` table list (PG `relation_expr` and `opt_name_list`): `ONLY name`,
-/// `ONLY (name)`, or `name [*]`, then an optional column list. `ONLY` and `*` do not combine, so `*` after
-/// `ONLY name` is left for the caller to reject.
-fn maintenance_table(cx: &mut Cx<'_>) -> Result<MaintenanceTable> {
+/// PG `vacuum_relation`: `relation_expr opt_name_list`.
+fn maintenance_target(cx: &mut Cx<'_>) -> Result<MaintenanceTarget> {
+    // Keywords that belong before the relation list cannot name a relation (they are reserved for types
+    // and functions, or fully reserved).
+    let t = cx.peek();
+    if ["FULL", "FREEZE", "VERBOSE"].iter().any(|kw| is_word(&t, kw)) || is_analyze(&t) {
+        return Err(cx.fail_at(&t));
+    }
     let only = cx.word("ONLY");
-    let name = if only && cx.token(&Token::LParen) {
+    let table = if only && cx.token(&Token::LParen) {
         let name = cx.object_name()?;
         cx.expect_token(&Token::RParen)?;
         name
     } else {
-        let name = cx.object_name()?;
-        if !only {
-            cx.token(&Token::Mul);
-        }
-        name
+        cx.object_name()?
     };
+    if !only {
+        cx.token(&Token::Mul);
+    }
     let mut columns = Vec::new();
     if cx.token(&Token::LParen) {
         columns = cx.comma_list(|c| c.ident())?;
         cx.expect_token(&Token::RParen)?;
     }
-    Ok(MaintenanceTable { name, only, columns })
+    Ok(MaintenanceTarget { table, only, columns })
 }
 
 /// One entry of a `VACUUM` / `ANALYZE` option list (PG `utility_option_elem`): `name [value]`. The name is
@@ -937,6 +929,7 @@ fn maintenance_table(cx: &mut Cx<'_>) -> Result<MaintenanceTable> {
 fn maintenance_option(cx: &mut Cx<'_>) -> Result<MaintenanceOption> {
     let t = cx.peek();
     let name = match &t.token {
+        Token::Word(_) if is_analyze(&t) => "ANALYZE".to_string(),
         Token::Word(w) => w.value.to_ascii_uppercase(),
         _ => return Err(cx.fail_at(&t)),
     };
@@ -966,6 +959,28 @@ fn maintenance_option(cx: &mut Cx<'_>) -> Result<MaintenanceOption> {
 
 /// PG `CommentStmt` for routines (gram.y): `COMMENT ON {FUNCTION|PROCEDURE|ROUTINE} function_with_argtypes
 /// IS {Sconst|NULL}`, where the name may be followed by `( [arg, ...] )`.
+/// `COMMENT ON CONSTRAINT name ON [DOMAIN] any_name IS {'text' | NULL}`.
+fn parse_comment_constraint(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
+    cx.expect_word("COMMENT")?;
+    cx.expect_word("ON")?;
+    cx.expect_word("CONSTRAINT")?;
+    let name = cx.ident()?;
+    cx.expect_word("ON")?;
+    let domain = cx.word("DOMAIN");
+    let table = cx.object_name()?;
+    cx.expect_word("IS")?;
+    let comment = if cx.word("NULL") {
+        None
+    } else {
+        match cx.string_const() {
+            Some(s) => Some(s),
+            None => return Err(cx.fail_here()),
+        }
+    };
+    cx.finish()?;
+    Ok(ExtraStatement::CommentConstraint { name, table, domain, comment })
+}
+
 fn parse_comment_routine(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     cx.expect_word("COMMENT")?;
     cx.expect_word("ON")?;
@@ -2316,21 +2331,39 @@ fn parse_alter_type_rename_attribute(cx: &mut Cx<'_>) -> Result<ExtraStatement> 
     Ok(ExtraStatement::AlterTypeRenameAttribute { name, old, new, cascade })
 }
 
-/// `ALTER INDEX [IF EXISTS] name ALTER [COLUMN] {column|n} SET STATISTICS n` (PG `AT_SetStatistics`).
-/// Parsed for its syntax; the per-column statistics target is not stored yet, so the statement is 0A000.
+/// `ALTER INDEX [IF EXISTS] name ALTER [COLUMN] {column|n} SET STATISTICS n` (PG `AT_SetStatistics`),
+/// and `ALTER INDEX [IF EXISTS] name ALTER [COLUMN] column {SET | RESET} (opts)` (PG `AT_SetOptions`,
+/// `AT_ResetOptions`). The statistics target is not stored yet, so that form is 0A000; the option forms
+/// are refused for every index by the binder.
 fn parse_alter_index_column(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     cx.expect_word("ALTER")?;
     cx.expect_word("INDEX")?;
-    parse_if_exists(cx)?;
-    cx.object_name()?;
+    let if_exists = parse_if_exists(cx)?;
+    let name = cx.object_name()?;
     cx.expect_word("ALTER")?;
     cx.word("COLUMN");
-    if matches!(cx.peek().token, Token::Number(..)) {
+    // The grammar takes a bare column number only for SET STATISTICS.
+    let numbered = matches!(cx.peek().token, Token::Number(..));
+    if numbered {
         cx.numeric()?;
     } else {
         cx.ident()?;
+        if cx.word("RESET") {
+            cx.expect_token(&Token::LParen)?;
+            cx.comma_list(|c| dotted_name(c))?;
+            cx.expect_token(&Token::RParen)?;
+            cx.finish()?;
+            return Ok(ExtraStatement::AlterIndexColumnOptions { if_exists, name, set: false });
+        }
     }
     cx.expect_word("SET")?;
+    if !numbered && matches!(cx.peek().token, Token::LParen) {
+        cx.expect_token(&Token::LParen)?;
+        cx.comma_list(|c| reloption_def(c))?;
+        cx.expect_token(&Token::RParen)?;
+        cx.finish()?;
+        return Ok(ExtraStatement::AlterIndexColumnOptions { if_exists, name, set: true });
+    }
     cx.expect_word("STATISTICS")?;
     cx.signed_int()?;
     cx.finish()?;
@@ -2837,37 +2870,29 @@ mod tests {
 
     #[test]
     fn maintenance_option_lists_and_routine_comment_args() {
-        let ExtraStatement::Maintenance { vacuum, options, tables } = ok("VACUUM (ANALYZE, verbose off) vst (v, w)")
-        else {
-            panic!("VACUUM option list parses as Maintenance");
+        let maintenance = |sql: &str| match ok(sql) {
+            ExtraStatement::Maintenance { vacuum, options, targets } => (vacuum, options, targets),
+            other => panic!("{sql} parses as {other:?}"),
         };
+        let (vacuum, options, targets) = maintenance("VACUUM (ANALYZE, verbose off) vst (v, w), ONLY s.p, q *");
         assert!(vacuum);
         let shown: Vec<(&str, Option<&str>)> = options.iter().map(|o| (o.name.as_str(), o.value.as_deref())).collect();
         assert_eq!(shown, vec![("ANALYZE", None), ("VERBOSE", Some("off"))]);
-        assert_eq!(tables.len(), 1);
-        assert_eq!(tables[0].name, name(&["vst"]));
-        assert!(!tables[0].only);
-        assert_eq!(tables[0].columns, vec![ident("v"), ident("w")]);
-
-        let ExtraStatement::Maintenance { vacuum, options, tables } = ok("analyze verbose") else {
-            panic!("ANALYZE VERBOSE parses as Maintenance");
-        };
-        assert!(!vacuum);
-        assert_eq!(options.len(), 1);
-        assert!(tables.is_empty());
-        // Plain forms stay with sqlparser.
-        assert!(!is_extra("ANALYZE an_b"));
-        assert!(is_extra("VACUUM t (a)"));
-        assert!(err("VACUUM ANALYZE FULL t").position.is_some());
-        // Table lists, ONLY and * are parsed here, as PG's grammar accepts them.
-        let ExtraStatement::Maintenance { tables, .. } = ok("VACUUM ONLY a, b (x), c *") else {
-            panic!("VACUUM table list parses as Maintenance");
-        };
-        let shown: Vec<(bool, Vec<Ident>)> = tables.iter().map(|t| (t.only, t.columns.clone())).collect();
-        assert_eq!(shown, vec![(true, vec![]), (false, vec![ident("x")]), (false, vec![])]);
-        assert!(is_extra("VACUUM SORT ONLY t"));
-        // PG rejects `*` after `ONLY name`, at the `*`.
-        assert_eq!(err("VACUUM ONLY a, ONLY b *").position, Some(23));
+        let target = |table, only, columns| MaintenanceTarget { table, only, columns };
+        assert_eq!(
+            targets,
+            vec![
+                target(name(&["vst"]), false, vec![ident("v"), ident("w")]),
+                target(name(&["s", "p"]), true, vec![]),
+                target(name(&["q"]), false, vec![]),
+            ]
+        );
+        let (vacuum, options, targets) = maintenance("analyse verbose");
+        assert_eq!((vacuum, options.len(), targets.len()), (false, 1, 0));
+        // The legacy keywords have a fixed order.
+        assert_eq!(maintenance("VACUUM FULL FREEZE ANALYZE t").1.len(), 3);
+        assert_eq!(err("VACUUM ANALYZE FULL t").position, Some(16));
+        assert_eq!(err("VACUUM SORT ONLY t").position, Some(13));
 
         let ExtraStatement::CommentRoutine { kind, args, comment, .. } =
             ok("COMMENT ON ROUTINE cmt(x int, OUT text) IS NULL")

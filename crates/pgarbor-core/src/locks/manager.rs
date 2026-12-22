@@ -14,9 +14,9 @@
 //! 2. M conflicts with no mode requested by a waiter already queued on T, EXCEPT when S already
 //!    holds a granted lock on T that conflicts with that waiter's mode (then S would deadlock the
 //!    waiter by queueing behind it; PG inserts ahead — we grant immediately if (1) holds).
-//! Same-session grants never conflict. Re-requesting an already held (session, scope, mode)
-//! increments `count` and returns `Acquired{newly:false}` immediately.
-//! A row mode on a non-Key tag or a table mode on a Key tag → XX000 internal error.
+//!    Same-session grants never conflict. Re-requesting an already held (session, scope, mode)
+//!    increments `count` and returns `Acquired{newly:false}` immediately.
+//!    A row mode on a non-Key tag or a table mode on a Key tag → XX000 internal error.
 //!
 //! # acquire (policy Block)
 //! 1. Lock table. Grantable → push/increment `Grant`, update `held_by`, return Acquired.
@@ -31,10 +31,10 @@
 //!    c. `limits.lock_timeout_ms > 0` and waited >= it → cancel_wait, `error::lock_timeout()`.
 //!    d. deadline passed → cancel_wait, `error::statement_timeout()`.
 //!    e. waited >= `deadlock_timeout_ms` and the check has not run yet for this wait: lock table,
-//!       `deadlock::wait_for_edges(&table)` + `deadlock::find_cycle(&edges, S)`; Some(cycle) →
-//!       remove own waiter, unlock, return `deadlock::deadlock_error(&cycle)` (the session whose
-//!       timer fires first aborts itself — PG semantics; oracle: the earlier waiter is the victim).
-//!       Run the check once per wait (PG reruns only on new waits).
+//!    `deadlock::wait_for_edges(&table)` + `deadlock::find_cycle(&edges, S)`; Some(cycle) →
+//!    remove own waiter, unlock, return `deadlock::deadlock_error(&cycle)` (the session whose
+//!    timer fires first aborts itself — PG semantics; oracle: the earlier waiter is the victim).
+//!    Run the check once per wait (PG reruns only on new waits).
 //!    `cancel_wait`: lock table; if the slot became Granted meanwhile, the grant stands — release
 //!    it immediately (decrement / remove) so the caller's error leaves no lock; else remove the
 //!    waiter; then run `grant_waiters(tag)` (removing a waiter can unblock later ones).
@@ -142,14 +142,13 @@ fn add_grant(table: &mut LockTable, tag: &LockTag, session: SessionId, scope: Lo
 /// Drop `tag` from `held_by[session]` when the session no longer has a grant on it.
 fn forget_held_if_none(table: &mut LockTable, tag: &LockTag, session: SessionId) {
     let still = table.entries.get(tag).map(|e| e.granted.iter().any(|g| g.session == session)).unwrap_or(false);
-    if !still {
-        if let Some(s) = table.held_by.get_mut(&session) {
+    if !still
+        && let Some(s) = table.held_by.get_mut(&session) {
             s.remove(tag);
             if s.is_empty() {
                 table.held_by.remove(&session);
             }
         }
-    }
 }
 
 /// Drop one count of (session, scope, mode); returns whether such a grant existed. The caller runs
@@ -312,14 +311,13 @@ impl LockManager {
             let mut guard = self.lock();
             let t: &mut LockTable = &mut guard;
             // Re-entrant request for an identical grant.
-            if let Some(entry) = t.entries.get_mut(tag) {
-                if let Some(g) =
+            if let Some(entry) = t.entries.get_mut(tag)
+                && let Some(g) =
                     entry.granted.iter_mut().find(|g| g.session == sid && g.scope == scope && g.mode == mode)
                 {
                     g.count = g.count.saturating_add(1);
                     return Ok(AcquireResult::Acquired { newly: false });
                 }
-            }
             let ok = match t.entries.get(tag) {
                 Some(e) => grantable(&e.granted, e.waiters.iter(), sid, mode)?,
                 None => true,
@@ -521,12 +519,11 @@ impl LockManager {
                 if g.session != session {
                     continue;
                 }
-                if let LockScope::Transaction { txn: x, subxact } = g.scope {
-                    if x == txn && subxact >= from && subxact != into {
+                if let LockScope::Transaction { txn: x, subxact } = g.scope
+                    && x == txn && subxact >= from && subxact != into {
                         g.scope = LockScope::Transaction { txn, subxact: into };
                         changed = true;
                     }
-                }
             }
             if !changed {
                 continue;

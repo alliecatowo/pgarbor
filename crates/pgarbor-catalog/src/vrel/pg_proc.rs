@@ -56,7 +56,7 @@ use pgarbor_common::{Oid, Result};
 use pgarbor_types::catalog_data::{
     self, AggKind, BuiltinAggregate, BuiltinCast, BuiltinOperator, BuiltinProc, CastContext, CastMethod, OprKind,
 };
-use pgarbor_types::Datum;
+use pgarbor_types::{registry, Datum};
 
 /// `proowner` / `oprowner` / `lanowner` of every builtin object (the bootstrap superuser).
 const BOOTSTRAP_SUPERUSER: Oid = 10;
@@ -319,8 +319,7 @@ fn user_variadic_elem(f: &Function) -> Oid {
     f.args
         .iter()
         .find(|a| a.mode == ArgMode::Variadic)
-        .and_then(|a| catalog_data::builtin_type(a.type_oid))
-        .map(|t| t.elem)
+        .and_then(|a| registry::polymorphic_variadic_element(a.type_oid).or_else(|| catalog_data::builtin_type(a.type_oid).map(|t| t.elem)))
         .unwrap_or(0)
 }
 
@@ -554,6 +553,7 @@ mod tests {
             rows: 0.0,
             body: "select 1".to_string(),
             sql_body: None,
+            extensions: Vec::new(),
             config: Vec::new(),
             acl: None,
             depends_on: Vec::new(),

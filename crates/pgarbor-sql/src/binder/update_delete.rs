@@ -49,7 +49,7 @@ use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::{oids, TypeId};
 use sqlparser::ast::{
     Assignment, AssignmentTarget, Delete, Expr, FromTable, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
-    Ident, ObjectName, ObjectNamePart, Query, TableFactor, Update, UpdateTableFromKind,
+    Ident, ObjectName, ObjectNamePart, Query, Spanned, TableFactor, Update, UpdateTableFromKind,
 };
 
 use super::coerce::coerce_assignment;
@@ -72,19 +72,19 @@ const GENERATED_ALWAYS: SqlState = SqlState(*b"428C9");
 /// Bind an UPDATE statement (module docs).
 pub fn bind_update(b: &mut Binder, u: &Update) -> Result<BoundStatement> {
     if u.or.is_some() {
-        return Err(syntax_at("OR"));
+        return Err(clause_error(b, b.pos(u), "OR"));
     }
     if !u.order_by.is_empty() {
-        return Err(syntax_at("ORDER"));
+        return Err(clause_error(b, b.pos(u), "ORDER"));
     }
     if u.limit.is_some() {
-        return Err(syntax_at("LIMIT"));
+        return Err(clause_error(b, b.pos(u), "LIMIT"));
     }
     if u.output.is_some() {
-        return Err(syntax_at("OUTPUT"));
+        return Err(clause_error(b, b.pos(u), "OUTPUT"));
     }
     if !u.table.joins.is_empty() {
-        return Err(syntax_at("JOIN"));
+        return Err(clause_error(b, b.pos(u), "JOIN"));
     }
     if let Some(UpdateTableFromKind::BeforeSet(_)) = &u.from {
         return Err(syntax_at("FROM"));
@@ -111,16 +111,16 @@ pub fn bind_delete(b: &mut Binder, d: &Delete) -> Result<BoundStatement> {
         [] => return Err(syntax_at("FROM")),
     };
     if !only.joins.is_empty() {
-        return Err(syntax_at("JOIN"));
+        return Err(clause_error(b, b.pos(d), "JOIN"));
     }
     if !d.order_by.is_empty() {
-        return Err(syntax_at("ORDER"));
+        return Err(clause_error(b, b.pos(d), "ORDER"));
     }
     if d.limit.is_some() {
-        return Err(syntax_at("LIMIT"));
+        return Err(clause_error(b, b.pos(d), "LIMIT"));
     }
     if d.output.is_some() {
-        return Err(syntax_at("OUTPUT"));
+        return Err(clause_error(b, b.pos(d), "OUTPUT"));
     }
     let (name, alias) = plain_table_target(&only.relation)?;
     b.scopes.push(QueryScope::new(ScopeKind::Delete));
@@ -196,6 +196,9 @@ fn bind_update_in_scope(b: &mut Binder, u: &Update, name: &ObjectName, alias: Op
     let BoundReturning { items: returning, old_rt, new_rt } = returning;
     let mut upd =
         BoundUpdate { target, target_rt, range_table, ctes: Vec::new(), from, assignments, where_, returning, old_rt, new_rt };
+    if b.storing_definition {
+        return Ok(BoundStatement::Update(Box::new(upd)));
+    }
     if upd.target.kind == pgarbor_catalog::model::RelKind::View {
         let env = b.env;
         if !env.snapshot().relation(upd.target.oid).is_some_and(|r| super::rule_rewrite::has_instead_rule(r, DmlKind::Update)) {
@@ -221,6 +224,9 @@ fn bind_delete_in_scope(b: &mut Binder, d: &Delete, name: &ObjectName, alias: Op
     let range_table = std::mem::take(&mut b.scope_mut()?.range_table);
     let BoundReturning { items: returning, old_rt, new_rt } = returning;
     let mut del = BoundDelete { target, target_rt, range_table, ctes: Vec::new(), using, where_, returning, old_rt, new_rt };
+    if b.storing_definition {
+        return Ok(BoundStatement::Delete(Box::new(del)));
+    }
     if del.target.kind == pgarbor_catalog::model::RelKind::View {
         let env = b.env;
         if !env.snapshot().relation(del.target.oid).is_some_and(|r| super::rule_rewrite::has_instead_rule(r, DmlKind::Delete)) {
@@ -535,6 +541,67 @@ fn target_alias(b: &Binder, target_rt: u32) -> Result<String> {
 // ---------------------------------------------------------------------------------------------
 
 /// 42601 `syntax error at or near "tok"` for constructs PGArbor rejects (MySQL/SQLite/MSSQL extras).
+/// PG's error for a clause keyword the grammar does not take here. The clause has no span of its own, so
+/// its position is the first top-level occurrence of the keyword after the statement start `from`.
+fn clause_error(b: &Binder, from: Option<u32>, word: &str) -> PgError {
+    match top_level_keyword(b, from, word) {
+        Some((pos, text)) => diag::syntax_error_near(&text, Some(pos)),
+        None => syntax_at(word),
+    }
+}
+
+/// The first bare `word` (case-insensitive) outside parentheses, quotes and comments, from char position
+/// `from` (or the text start) up to the statement's `;`: its position and source spelling.
+fn top_level_keyword(b: &Binder, from: Option<u32>, word: &str) -> Option<(u32, String)> {
+    let text = b.src.text();
+    let bytes = text.as_bytes();
+    let mut i = match from {
+        Some(p) => text.char_indices().nth((p as usize).saturating_sub(1)).map_or(text.len(), |(i, _)| i),
+        None => 0,
+    };
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        let c = bytes[i];
+        match c {
+            b'\'' | b'"' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != c {
+                    i += 1;
+                }
+            }
+            b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i += 1;
+            }
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b';' if depth == 0 => return None,
+            _ if c.is_ascii_alphabetic() || c == b'_' => {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$') {
+                    i += 1;
+                }
+                let spelled = &text[start..i];
+                if depth == 0 && spelled.eq_ignore_ascii_case(word) {
+                    return Some((b.src.pos_of_byte(start), spelled.to_string()));
+                }
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 fn syntax_at(token: &str) -> PgError {
     diag::syntax_error_near(token, None)
 }

@@ -13,7 +13,7 @@
 //!    `lock_key` first and decide). Keys in space 2 (sequences) skip locking (non-transactional
 //!    state, see sequence/store.rs).
 //! 3. `overlay.put/delete`; `txn.wrote = true`; session `backend_xid = Some(txn.id)` on first write.
-//! `delete` returns whether the key was visible in the merged view before deleting.
+//!    `delete` returns whether the key was visible in the merged view before deleting.
 //!
 //! `put_fresh`: insert of a key whose uniqueness is guaranteed by construction (a table row key
 //! built from a rowid just returned by `alloc::next_rowid` for this txn) — skips step 2 (no lock

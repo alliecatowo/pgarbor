@@ -1589,6 +1589,10 @@ fn bind_collation(b: &mut Binder, cname: &ObjectName, type_id: TypeId) -> Result
 /// which PGArbor does not have.
 pub fn bind_alter_type_attributes(b: &mut Binder, name: &ObjectName, actions: &[AttributeAction]) -> Result<BoundStatement> {
     let qn = qualify(b, name)?;
+    // The type name resolves through its namespace first: an unknown schema is 3F000, not 42P01.
+    if let Some(schema) = qn.schema_str() {
+        b.env.namespace_oid(schema)?;
+    }
     let (oid, kind) = match lookup_target(b, &qn)? {
         Some(found) => found,
         None => return Err(errors::relation_does_not_exist(qn.schema_str(), &qn.name)),
@@ -1870,6 +1874,34 @@ fn check_index_tablespace(b: &mut Binder, id: &Ident) -> Result<()> {
             "only shared relations can be placed in pg_global tablespace",
         )),
         _ => Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("tablespace \"{name}\" does not exist"))),
+    }
+}
+
+/// `ExtraStatement::AlterIndexColumnOptions`: `ALTER INDEX [IF EXISTS] i ALTER COLUMN c SET (..)` /
+/// `RESET (..)`. PG checks the relation first, then refuses the subcommand for every index (SQLSTATE
+/// 42809, detail "This operation is not supported for indexes."); the column is not looked up.
+pub fn bind_alter_index_column_options(
+    b: &mut Binder,
+    if_exists: bool,
+    name: &ObjectName,
+    set: bool,
+) -> Result<BoundStatement> {
+    let qn = qualify(b, name)?;
+    match lookup_target(b, &qn)? {
+        Some((_, RelKind::Index)) | Some((_, RelKind::PartitionedIndex)) => {
+            let verb = if set { "SET" } else { "RESET" };
+            Err(PgError::new(
+                SqlState::WRONG_OBJECT_TYPE,
+                format!("ALTER action ALTER COLUMN ... {verb} cannot be performed on relation \"{}\"", qn.name),
+            )
+            .with_detail("This operation is not supported for indexes."))
+        }
+        Some(_) => Err(errors::not_a(&qn.name, "index")),
+        None if if_exists => Ok(BoundStatement::Noop {
+            tag: "ALTER INDEX".to_string(),
+            notices: vec![errors::kind_does_not_exist_skipping("relation", qn.schema_str(), &qn.name)],
+        }),
+        None => Err(errors::relation_does_not_exist(qn.schema_str(), &qn.name)),
     }
 }
 

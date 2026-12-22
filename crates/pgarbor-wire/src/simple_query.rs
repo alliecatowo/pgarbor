@@ -66,8 +66,8 @@ pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, sql: &str) -> Wir
         }
     }
 
-    if !encoding_error {
-        if let Some(err) = &out.error {
+    if !encoding_error
+        && let Some(err) = &out.error {
             let mut io = ctx.io.borrow_mut();
             crate::result_encode::send_error_cycle(
                 &mut io,
@@ -80,7 +80,6 @@ pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, sql: &str) -> Wir
                 return Err(WireError::Pg(err.clone()));
             }
         }
-    }
 
     let mut io = ctx.io.borrow_mut();
     crate::result_encode::finish_cycle(&mut io, &mut ctx.reporter, out.status)

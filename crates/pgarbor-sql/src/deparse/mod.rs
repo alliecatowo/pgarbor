@@ -40,6 +40,13 @@ pub trait ColumnNamer {
         let _ = plan_id;
         None
     }
+    /// Text for parameter `n` of the routine whose body is printed; `qualified` when PostgreSQL would
+    /// prefix the parameter with the routine's name. `None` prints `$n` (amendment
+    /// pgarbor-sql-routine-statements).
+    fn param(&self, n: u32, qualified: bool) -> Option<String> {
+        let _ = (n, qualified);
+        None
+    }
 }
 
 /// Deparse flags.

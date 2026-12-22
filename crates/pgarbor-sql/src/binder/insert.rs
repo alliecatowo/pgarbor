@@ -82,6 +82,9 @@ pub fn bind_insert(b: &mut Binder, ins: &Insert) -> Result<BoundStatement> {
     let mut bound = bound?;
     let scope = scope.ok_or_else(|| PgError::internal("binder: INSERT scope missing"))?;
     bound.range_table = scope.range_table;
+    if b.storing_definition {
+        return Ok(BoundStatement::Insert(Box::new(bound)));
+    }
     if bound.target.kind == pgarbor_catalog::model::RelKind::View {
         let env = b.env;
         let by_rule = env.snapshot().relation(bound.target.oid).is_some_and(|r| super::rule_rewrite::has_instead_rule(r, DmlKind::Insert));
@@ -343,6 +346,7 @@ fn bind_values_source(
             name: col.name.clone(),
             ty: entry.value_ty(col.ty),
             indirect: entry.indirect(),
+            pos: entry.pos,
         });
     }
     let bound = values::bind_values_body(b, vals, Some(targets.as_slice()))?;
@@ -589,7 +593,7 @@ fn coercing_projection(
     }
     let entry = RangeEntry {
         kind: RangeKind::Subquery { query: Box::new(inner) },
-        alias: "*SELECT*".to_string(),
+        alias: crate::ir::COERCED_SOURCE_ALIAS.to_string(),
         columns: range_columns,
         lateral: false,
         visible: true,

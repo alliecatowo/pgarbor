@@ -260,7 +260,9 @@ impl CatalogEnv {
                     if a.type_oid == ANY_OID {
                         ANY_OID
                     } else {
-                        registry::element_type_of(self, a.type_oid).unwrap_or(0)
+                        registry::polymorphic_variadic_element(a.type_oid)
+                            .or_else(|| registry::element_type_of(self, a.type_oid))
+                            .unwrap_or(0)
                     }
                 })
                 .unwrap_or(0);

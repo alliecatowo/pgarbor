@@ -34,7 +34,7 @@ use pgarbor_catalog::ddl::spec::{
 use pgarbor_catalog::model::FuncKind;
 use pgarbor_catalog::{CatalogTxn, ObjectAddress};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
-use pgarbor_sql::ir::{BoundCreateDatabase, BoundCreateFunction, BoundCreateView};
+use pgarbor_sql::ir::{ConfigChange, BoundCreateDatabase, BoundCreateFunction, BoundCreateView};
 
 use crate::context::ExecContext;
 use crate::ddl_driver::run_ddl;
@@ -120,7 +120,44 @@ pub fn exec_create_composite(cx: &mut ExecContext, spec: &CreateCompositeSpec) -
 }
 
 pub fn exec_create_function(cx: &mut ExecContext, f: &BoundCreateFunction) -> Result<ExecResult> {
-    ddl_command(cx, function_tag(&f.function.kind), |ddl| ddl.create_function(&f.function, f.or_replace))
+    let mut function = f.function.clone();
+    function.config = routine_config(cx, Vec::new(), &f.config)?;
+    ddl_command(cx, function_tag(&function.kind), |ddl| ddl.create_function(&function, f.or_replace))
+}
+
+/// The `proconfig` list after applying the `SET` / `RESET` clauses, in order, to `config` (PG
+/// `update_proconfig_value`).
+pub(crate) fn routine_config(cx: &ExecContext, mut config: Vec<String>, changes: &[ConfigChange]) -> Result<Vec<String>> {
+    fn named(entry: &str, name: &str) -> bool {
+        entry.split_once('=').is_some_and(|(n, _)| n.eq_ignore_ascii_case(name))
+    }
+    fn put(config: &mut Vec<String>, entry: String) {
+        let name = entry.split_once('=').map_or(entry.as_str(), |(n, _)| n).to_string();
+        match config.iter_mut().find(|c| named(c, &name)) {
+            Some(slot) => *slot = entry,
+            None => config.push(entry),
+        }
+    }
+    for change in changes {
+        match change {
+            ConfigChange::Set { name, values } => put(&mut config, cx.se.guc.routine_setting(name, values)?),
+            ConfigChange::FromCurrent { name } => {
+                // The current value is already in stored form, so it must not be quoted again.
+                let Some(value) = cx.se.guc.get(name) else {
+                    return Err(PgError::new(
+                        SqlState::UNDEFINED_OBJECT,
+                        format!("unrecognized configuration parameter \"{name}\""),
+                    ));
+                };
+                let checked = cx.se.guc.routine_setting(name, std::slice::from_ref(&value))?;
+                let canonical = checked.split_once('=').map_or(name.as_str(), |(n, _)| n);
+                put(&mut config, format!("{canonical}={value}"));
+            }
+            ConfigChange::Reset { name } => config.retain(|c| !named(c, name)),
+            ConfigChange::ResetAll => config.clear(),
+        }
+    }
+    Ok(config)
 }
 
 pub fn exec_create_role(cx: &mut ExecContext, spec: &CreateRoleSpec) -> Result<ExecResult> {

@@ -290,6 +290,7 @@ impl<'a> CatalogTxn<'a> {
                     ExtObject::EventTrigger(t) => t.owner,
                     ExtObject::Aggregate(_)
                     | ExtObject::Cast(_)
+                    | ExtObject::Statistic(_)
                     | ExtObject::Transform(_) => return false,
                 };
                 old_roles.contains(&owner)
@@ -320,6 +321,12 @@ impl<'a> CatalogTxn<'a> {
                 _ => continue,
             };
             self.alter_ext_owner(&ObjectAddress::new(class, oid), new_owner)?;
+        }
+        let statistics: Vec<_> =
+            self.data().statistics_objects().filter(|s| old_roles.contains(&s.owner)).cloned().collect();
+        for mut s in statistics {
+            s.owner = new_owner;
+            self.put_ext(ExtObject::Statistic(s))?;
         }
 
         for oid in self.large_objects_owned_by(old_roles)? {

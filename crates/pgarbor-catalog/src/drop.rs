@@ -337,6 +337,20 @@ pub fn plan_drop(env: &CatalogEnv, targets: &[ObjectAddress], behavior: DropBeha
 }
 
 /// `plan_drop` over an explicit graph (unit tests inject hand-built edges).
+/// Description of a DROP target in dependency errors. PG drops a composite type through its
+/// pg_type address (`type fc`), so a composite relation reached that way is described by its
+/// rowtype; the relation is still what gets removed.
+fn describe_drop_target(env: &CatalogEnv, addr: &ObjectAddress) -> Result<String> {
+    if addr.class == ObjClass::Relation && addr.sub_id == 0 {
+        if let Some(rel) = env.snapshot().relation(addr.oid) {
+            if rel.kind == RelKind::CompositeType && rel.rowtype != 0 {
+                return describe_existing(env, &ObjectAddress::type_(rel.rowtype));
+            }
+        }
+    }
+    describe_existing(env, addr)
+}
+
 fn plan_with_graph(
     env: &CatalogEnv,
     graph: &DepGraph,
@@ -388,7 +402,7 @@ fn plan_with_graph(
         }
     }
     if !ok {
-        let mut e = errors::dependent_objects_still_exist(&describe_existing(env, &targets[0])?, &lines);
+        let mut e = errors::dependent_objects_still_exist(&describe_drop_target(env, &targets[0])?, &lines);
         if targets.len() != 1 {
             e.message = "cannot drop desired object(s) because other objects depend on them".to_string();
         }
@@ -559,6 +573,7 @@ impl<'a> CatalogTxn<'a> {
                 | ObjClass::Cast
                 | ObjClass::Extension
                 | ObjClass::TsConfig
+                | ObjClass::Statistic
                 | ObjClass::TsDictionary
                 | ObjClass::OpClass
                 | ObjClass::OpFamily
@@ -587,6 +602,7 @@ impl<'a> CatalogTxn<'a> {
     fn drop_pg_class(&mut self, oid: Oid) -> Result<()> {
         if let Some((kind, rowtype, array)) = self.data.relations.get(&oid).map(|r| (r.kind, r.rowtype, r.array_type)) {
             self.remove(ObjKind::Relation, oid)?;
+            self.forget_relation_stats(oid)?;
             if matches!(kind, RelKind::Table | RelKind::MatView) {
                 self.follow_up(FollowUp::DropRelationData { relation: oid });
             }
@@ -595,8 +611,9 @@ impl<'a> CatalogTxn<'a> {
                     self.clear_descriptions(class_oid::PG_TYPE, ty)?;
                 }
             }
-        } else if self.data.indexes.contains_key(&oid) {
+        } else if let Some(table) = self.data.indexes.get(&oid).map(|i| i.table) {
             self.remove(ObjKind::Index, oid)?;
+            self.forget_index_stats(table, oid)?;
             self.follow_up(FollowUp::DropRelationData { relation: oid });
         } else if self.data.sequences.contains_key(&oid) {
             self.remove(ObjKind::Sequence, oid)?;
@@ -635,6 +652,7 @@ impl<'a> CatalogTxn<'a> {
             c.dropped = true;
             Ok(())
         })?;
+        self.forget_column_stats(rel, attnum)?;
         let key = DescriptionKey { objoid: rel, classoid: class_oid::PG_CLASS, objsubid: attnum as i32 };
         if self.data.descriptions.contains_key(&key) {
             self.set_description(key, None)?;
@@ -792,6 +810,7 @@ mod tests {
             constraint: Some(UQ),
             options: Vec::new(),
             persistence: Persistence::Permanent,
+            parent: 0,
         }
     }
 

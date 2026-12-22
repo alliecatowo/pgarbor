@@ -118,6 +118,7 @@ pub fn open_target_table(
 
     match rel.kind {
         RelKind::Table | RelKind::PartitionedTable => {}
+        RelKind::View if b.storing_definition => {}
         RelKind::View => {
             if kind == DmlKind::Copy {
                 return Err(with_position(PgError::unimplemented("SQL-25", "COPY into a view"), pos));
@@ -127,6 +128,9 @@ pub fn open_target_table(
             // Auto-updatable views (amendment pgarbor-sql-rewrite-rls-merge): the statement binds against the base
             // table; `view_dml::rewrite_*` finishes the rewrite after the statement is bound.
             if !super::rule_rewrite::has_instead_rule(rel, kind) {
+                if super::rule_rewrite::has_conditional_instead_rule(rel, kind) {
+                    return Err(super::view_dml::conditional_rule_error(kind, &rel.name));
+                }
                 return super::view_dml::open_view_target(b, rel, alias, kind, bind_defaults);
             }
         }
