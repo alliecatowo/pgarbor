@@ -98,3 +98,11 @@ fn whole_rows_group_by_every_supported_range_entry() {
         assert_eq!(rows(&mut s, &sql), want, "{sql}");
     }
 }
+
+#[test]
+fn a_rows_from_member_takes_a_column_definition_list() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    let got = rows(&mut s, "SELECT * FROM ROWS FROM (json_to_record('{\"a\":1}') AS (a int), generate_series(2,2))");
+    assert_eq!(got, vec![vec![Datum::Int4(1), Datum::Int4(2)]]);
+}
