@@ -54,6 +54,7 @@
 //! types; `CAST(... FORMAT ...)`/`TRY_CAST`/`SAFE_CAST` -> 42601/0A000.
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::catalog_data::CastContext;
+use pgarbor_types::catalog_data::ProcKind;
 use sqlparser::ast::{BinaryOperator, CastKind, DataType, Expr, Ident, Spanned};
 
 use super::context::{Binder, BoundArg, ExprCtx};
@@ -319,7 +320,43 @@ pub fn bind_column_ref(b: &mut Binder, parts: &[Ident], pos: Option<u32>, ec: Ex
             pos,
         )),
     };
+    let resolved = match resolved {
+        Err(e) if e.sqlstate == SqlState::UNDEFINED_COLUMN && names.len() == 2 => {
+            match whole_row_function(b, &names[0], &names[1], pos, ec)? {
+                Some(call) => Ok(call),
+                None => Err(e),
+            }
+        }
+        other => other,
+    };
     resolved.map_err(|e| clause_system_column_error(ec, names.last().map(String::as_str), e, pos))
+}
+
+/// Attribute notation for a function of a row (PG `transformColumnRef` falling back to
+/// `ParseFuncOrColumn`): `rel.name` with no such column is `name(rel.*)`. Only plain functions
+/// qualify; `None` keeps the undefined-column error.
+fn whole_row_function(
+    b: &mut Binder,
+    rel: &str,
+    name: &str,
+    pos: Option<u32>,
+    ec: ExprCtx,
+) -> Result<Option<BoundExpr>> {
+    if !scope::names_relation(b, rel, pos)? || scope::names_column(b, rel, pos)? {
+        return Ok(None);
+    }
+    if !b.env.function_candidates(None, name)?.iter().any(|c| matches!(c.kind, ProcKind::Function)) {
+        return Ok(None);
+    }
+    let Some(row) = scope::resolve_column(b, &[], rel, pos, false)? else {
+        return Ok(None);
+    };
+    let args = vec![BoundArg::new(row.expr, pos)];
+    match expr_func::resolve_and_build_call(b, None, name, args, vec![None], false, pos, ec) {
+        Ok(call) => Ok(Some(call)),
+        Err(e) if e.sqlstate == SqlState::UNDEFINED_FUNCTION => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// A system column reference in a CHECK constraint or a generation expression is rejected by PG
