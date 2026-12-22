@@ -15,10 +15,13 @@
 //!
 //! ## list
 //! `db.list_branches(args.all)`; `--space`: `db.engine().branches().space()` -> match rows by branch id
-//! (`BranchSpace.id.to_hyphenated()`). Human: aligned table `NAME | PARENT | DEFAULT | STATE | HEAD |
-//! SNAPSHOTS | UPDATED` (`*` in DEFAULT; UPDATED via `humanize::timestamp`; with `--space` add
-//! `SIZE | EXCLUSIVE` via `humanize::bytes`). `--json`: [`crate::reports::BranchListReport`]. Sorted as
-//! returned (active by name, then deleted).
+//! (`BranchSpace.id.to_hyphenated()`). While a live `serve` holds the file (and no `--space`), the rows
+//! come from its control socket (`op: branches`, see `control_client::request_branches`) instead of
+//! opening the file. `SERVED` = a serve listener is on the branch. Human: aligned table `NAME | PARENT |
+//! DEFAULT | STATE | SERVED | HEAD | SNAPSHOTS | AGE | UPDATED` (`*` in DEFAULT; AGE = time since
+//! creation via `humanize::age`; UPDATED via `humanize::timestamp`; with `--space` add `SIZE | EXCLUSIVE`
+//! via `humanize::bytes`). `--json`: [`crate::reports::BranchListReport`]. Sorted as returned (active by
+//! name, then deleted).
 //!
 //! ## rename / set-default
 //! `db.rename_branch(old, new)` / `db.set_default_branch(name)`; print the resulting row. A handle file
@@ -119,35 +122,65 @@ pub fn create(ctx: &mut Ctx, args: &BranchCreateArgs) -> CliResult<Exit> {
 }
 
 pub fn list(ctx: &mut Ctx, args: &BranchListArgs) -> CliResult<Exit> {
-    with_db(&args.db, |db, path| {
-        let branches = db.list_branches(args.all).map_err(CliError::from)?;
-        let spaces = if args.space {
-            Some(db.engine().branches().space().map_err(CliError::from)?.0)
-        } else { None };
-        let rows = branches.iter().map(|b| {
-            let space = spaces.as_ref().and_then(|all| all.iter().find(|s| s.id.to_hyphenated() == b.id));
-            row_from_info(b, space)
-        }).collect::<Vec<_>>();
-        if ctx.json {
-            ctx.emit_json(&BranchListReport { db_path: path.display().to_string(), branches: rows })?;
-        } else {
-            let mut headers = vec!["NAME".to_string(), "PARENT".into(), "DEFAULT".into(), "STATE".into(), "HEAD".into(), "SNAPSHOTS".into(), "UPDATED".into()];
-            if args.space { headers.extend(["SIZE".into(), "EXCLUSIVE".into()]); }
-            let mut cells = Vec::with_capacity(rows.len());
-            for row in &rows {
-                let updated = crate::humanize::timestamp(row.updated_unix_ms)?;
-                let mut line = vec![Some(row.name.clone()), row.parent.clone(), Some(if row.is_default { "*".into() } else { String::new() }), Some(row.state.clone()), Some(row.head_seq.to_string()), Some(row.snapshots.join(", ")), Some(updated)];
-                if let Some(s) = &row.space {
-                    line.push(Some(crate::humanize::bytes(s.bytes)?));
-                    line.push(Some(crate::humanize::bytes(s.exclusive_bytes)?));
-                }
-                cells.push(line);
-            }
-            let rendered = table::render_aligned(&Table { headers, rows: cells, right_align: vec![] }, false)?;
-            if !rendered.is_empty() { ctx.out_line(&rendered); }
+    let path = paths::resolve_db(None, args.db.db.as_deref())?;
+    // A live `serve` holds the file lock, so its control socket answers instead (`--space` needs the
+    // engine's space accounting, which only the opened file has).
+    let serving = crate::serve_registry::read_info(&path)?;
+    let served: Vec<String> = serving
+        .as_ref()
+        .map(|info| info.listeners.iter().map(|l| l.branch.clone()).collect())
+        .unwrap_or_default();
+    let mut rows = match &serving {
+        Some(info) if info.control.is_some() && !args.space => {
+            crate::control_client::request_branches(info, args.all)?
         }
-        Ok(Exit::OK)
-    })
+        _ => with_db(&args.db, |db, _| {
+            let branches = db.list_branches(args.all).map_err(CliError::from)?;
+            let spaces = if args.space {
+                Some(db.engine().branches().space().map_err(CliError::from)?.0)
+            } else { None };
+            Ok(branches.iter().map(|b| {
+                let space = spaces.as_ref().and_then(|all| all.iter().find(|s| s.id.to_hyphenated() == b.id));
+                row_from_info(b, space)
+            }).collect::<Vec<_>>())
+        })?,
+    };
+    for row in &mut rows {
+        row.served = Some(served.contains(&row.name));
+    }
+    if ctx.json {
+        ctx.emit_json(&BranchListReport { db_path: path.display().to_string(), branches: rows })?;
+    } else {
+        let now = crate::humanize::now_unix_ms();
+        let mut headers = vec![
+            "NAME".to_string(), "PARENT".into(), "DEFAULT".into(), "STATE".into(), "SERVED".into(),
+            "HEAD".into(), "SNAPSHOTS".into(), "AGE".into(), "UPDATED".into(),
+        ];
+        if args.space { headers.extend(["SIZE".into(), "EXCLUSIVE".into()]); }
+        let mut cells = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let updated = crate::humanize::timestamp(row.updated_unix_ms)?;
+            let mut line = vec![
+                Some(row.name.clone()),
+                row.parent.clone(),
+                Some(if row.is_default { "*".into() } else { String::new() }),
+                Some(row.state.clone()),
+                Some(if row.served == Some(true) { "yes".into() } else { "no".into() }),
+                Some(row.head_seq.to_string()),
+                Some(row.snapshots.join(", ")),
+                Some(crate::humanize::age(row.created_unix_ms, now)),
+                Some(updated),
+            ];
+            if let Some(s) = &row.space {
+                line.push(Some(crate::humanize::bytes(s.bytes)?));
+                line.push(Some(crate::humanize::bytes(s.exclusive_bytes)?));
+            }
+            cells.push(line);
+        }
+        let rendered = table::render_aligned(&Table { headers, rows: cells, right_align: vec![] }, false)?;
+        if !rendered.is_empty() { ctx.out_line(&rendered); }
+    }
+    Ok(Exit::OK)
 }
 
 pub fn rename(ctx: &mut Ctx, args: &BranchRenameArgs) -> CliResult<Exit> {

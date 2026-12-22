@@ -1,0 +1,70 @@
+//! `branch list` while `pgarbor serve` holds the database: answered by the control socket, with the
+//! SERVED column set from the serve listeners; back to the file-based listing after the server stops.
+#[path = "process_support/mod.rs"]
+mod support;
+use std::process::{Child, Stdio};
+use std::time::{Duration, Instant};
+use support::*;
+
+struct Serving(Child);
+
+impl Drop for Serving {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// The registry is written before the control socket is up and rewritten with its endpoint after,
+/// so wait for the endpoint (`unix_path`) itself.
+fn wait_for_registry(db: &str) {
+    let registry = format!("{db}.serve.json");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !std::fs::read_to_string(&registry).unwrap_or_default().contains("unix_path") {
+        assert!(Instant::now() < deadline, "serve did not write {registry}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn served_by_name(list: &serde_json::Value) -> Vec<(String, serde_json::Value)> {
+    list["branches"]
+        .as_array()
+        .map(|rows| rows.iter().map(|r| (r["name"].as_str().unwrap_or_default().to_owned(), r["served"].clone())).collect())
+        .unwrap_or_default()
+}
+
+#[test]
+fn branch_list_answers_while_served_and_marks_the_served_branch() {
+    let c = Cli::new();
+    c.init();
+    json_ok(c.sql("main", "CREATE TABLE t(v int)"));
+    ok(c.run(&["branch", "create", "feature", "--from", "main", "--db", path(&c.db)]));
+
+    let child = c
+        .command()
+        .args(["serve", path(&c.db), "--branch", "main", "--host", "127.0.0.1", "--port", "0", "--auth", "trust"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn pgarbor serve");
+    let serving = Serving(child);
+    wait_for_registry(path(&c.db));
+
+    let list = json_ok(c.run(&["--json", "branch", "list", "--db", path(&c.db)]));
+    let rows = served_by_name(&list);
+    assert!(rows.contains(&("main".to_owned(), serde_json::json!(true))), "{rows:?}");
+    assert!(rows.contains(&("feature".to_owned(), serde_json::json!(false))), "{rows:?}");
+
+    let table = c.run(&["branch", "list", "--db", path(&c.db)]);
+    code(&table, 0);
+    let text = String::from_utf8_lossy(&table.stdout).into_owned();
+    assert!(text.lines().next().unwrap_or_default().contains("SERVED"), "{text}");
+    assert!(text.lines().next().unwrap_or_default().contains("AGE"), "{text}");
+
+    // Space accounting needs the opened file, so it still refuses while served.
+    code(&c.run(&["branch", "list", "--space", "--db", path(&c.db)]), 4);
+
+    drop(serving);
+    let after = json_ok(c.run(&["--json", "branch", "list", "--db", path(&c.db)]));
+    assert!(served_by_name(&after).iter().all(|(_, served)| served == &serde_json::json!(false)), "{after}");
+}

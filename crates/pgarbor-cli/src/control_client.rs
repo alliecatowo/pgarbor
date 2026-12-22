@@ -13,7 +13,7 @@
 //! Non-unix targets: exit 8 unsupported.
 use crate::ctx::CliError;
 use crate::exit::Exit;
-use crate::reports::ServeInfo;
+use crate::reports::{BranchRow, ServeInfo};
 
 /// A granted listener; the TCP endpoint to put into the URL.
 pub struct ListenLease {
@@ -30,7 +30,43 @@ pub struct ListenLease {
 pub fn request_listener(info: &ServeInfo, branch: &str) -> Result<ListenLease, CliError> {
     #[cfg(unix)]
     {
-        use std::io::{BufRead, BufReader, Write};
+        let mut stream = connect(info)?;
+        let response_line = round_trip(&mut stream, &serde_json::json!({"op": "listen", "branch": branch}))?;
+        parse_listener_response(&response_line).map(|(host, port, on_demand)| ListenLease {
+            host,
+            port,
+            branch: branch.to_owned(),
+            on_demand,
+            _conn: Box::new(stream),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (info, branch);
+        Err(CliError::new(Exit::UNSUPPORTED, "control sockets are not supported on this platform"))
+    }
+}
+
+/// Branch rows of a served database (`op: branches`, protocol in `control.rs`). The serving process
+/// answers from its own open handle, so `branch list` works while the file is locked by `serve`.
+/// `served` is left unset; the caller fills it from the listeners in `info`.
+pub fn request_branches(info: &ServeInfo, include_deleted: bool) -> Result<Vec<BranchRow>, CliError> {
+    #[cfg(unix)]
+    {
+        let mut stream = connect(info)?;
+        let response_line = round_trip(&mut stream, &serde_json::json!({"op": "branches", "all": include_deleted}))?;
+        parse_branch_rows(&response_line)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (info, include_deleted);
+        Err(CliError::new(Exit::UNSUPPORTED, "control sockets are not supported on this platform"))
+    }
+}
+
+#[cfg(unix)]
+fn connect(info: &ServeInfo) -> Result<std::os::unix::net::UnixStream, CliError> {
+    {
         use std::os::unix::net::UnixStream;
         use std::time::Duration;
 
@@ -52,38 +88,28 @@ pub fn request_listener(info: &ServeInfo, branch: &str) -> Result<ListenLease, C
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))
             .map_err(|error| CliError::new(Exit::FAILURE, format!("could not set control socket timeout: {error}")))?;
-
-        let request = serde_json::json!({"op": "listen", "branch": branch});
-        writeln!(stream, "{request}")
-            .map_err(|error| CliError::new(Exit::FAILURE, format!("could not write serve control request: {error}")))?;
-
-        let mut response_line = String::new();
-        let read_result = {
-            let mut reader = BufReader::new(&mut stream);
-            reader.read_line(&mut response_line)
-        };
-        read_result.map_err(|_| invalid_response())?;
-        parse_listener_response(&response_line).map(|(host, port, on_demand)| ListenLease {
-            host,
-            port,
-            branch: branch.to_owned(),
-            on_demand,
-            _conn: Box::new(stream),
-        })
+        Ok(stream)
     }
-    #[cfg(not(unix))]
-    {
-        let _ = (info, branch);
-        Err(CliError::new(Exit::UNSUPPORTED, "control sockets are not supported on this platform"))
-    }
+}
+
+/// Writes one request line and reads one response line.
+#[cfg(unix)]
+fn round_trip(stream: &mut std::os::unix::net::UnixStream, request: &serde_json::Value) -> Result<String, CliError> {
+    use std::io::{BufRead, BufReader, Write};
+
+    writeln!(stream, "{request}")
+        .map_err(|error| CliError::new(Exit::FAILURE, format!("could not write serve control request: {error}")))?;
+    let mut response_line = String::new();
+    BufReader::new(&mut *stream).read_line(&mut response_line).map_err(|_| invalid_response())?;
+    Ok(response_line)
 }
 
 fn invalid_response() -> CliError {
     CliError::new(Exit::FAILURE, "invalid response from serve control socket")
 }
 
-fn parse_listener_response(line: &str) -> Result<(String, u16, bool), CliError> {
-    let value: serde_json::Value = serde_json::from_str(line).map_err(|_| invalid_response())?;
+/// `{"ok":false,...}` -> the server's message and exit code; anything but `ok: true` is invalid.
+fn check_ok(value: &serde_json::Value) -> Result<(), CliError> {
     if value.get("ok").and_then(serde_json::Value::as_bool) == Some(false) {
         let message = value
             .get("error")
@@ -100,6 +126,12 @@ fn parse_listener_response(line: &str) -> Result<(String, u16, bool), CliError> 
     if value.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
         return Err(invalid_response());
     }
+    Ok(())
+}
+
+fn parse_listener_response(line: &str) -> Result<(String, u16, bool), CliError> {
+    let value: serde_json::Value = serde_json::from_str(line).map_err(|_| invalid_response())?;
+    check_ok(&value)?;
     let host = value
         .get("host")
         .and_then(serde_json::Value::as_str)
@@ -116,6 +148,45 @@ fn parse_listener_response(line: &str) -> Result<(String, u16, bool), CliError> 
         .and_then(serde_json::Value::as_bool)
         .ok_or_else(invalid_response)?;
     Ok((host, port, on_demand))
+}
+
+fn parse_branch_rows(line: &str) -> Result<Vec<BranchRow>, CliError> {
+    let value: serde_json::Value = serde_json::from_str(line).map_err(|_| invalid_response())?;
+    check_ok(&value)?;
+    value
+        .get("branches")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(invalid_response)?
+        .iter()
+        .map(branch_row_from_json)
+        .collect()
+}
+
+/// One element of a `branches` response: the fields of `reports::BranchRow` as the server serializes them.
+fn branch_row_from_json(item: &serde_json::Value) -> Result<BranchRow, CliError> {
+    use serde_json::Value;
+    let text = |key: &str| item.get(key).and_then(Value::as_str).map(str::to_owned).ok_or_else(invalid_response);
+    let number = |key: &str| item.get(key).and_then(Value::as_u64).ok_or_else(invalid_response);
+    let snapshots = item
+        .get("snapshots")
+        .and_then(Value::as_array)
+        .ok_or_else(invalid_response)?
+        .iter()
+        .map(|label| label.as_str().map(str::to_owned).ok_or_else(invalid_response))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(BranchRow {
+        name: text("name")?,
+        id: text("id")?,
+        parent: item.get("parent").and_then(Value::as_str).map(str::to_owned),
+        is_default: item.get("is_default").and_then(Value::as_bool).ok_or_else(invalid_response)?,
+        state: text("state")?,
+        created_unix_ms: number("created_unix_ms")?,
+        updated_unix_ms: number("updated_unix_ms")?,
+        head_seq: number("head_seq")?,
+        snapshots,
+        space: None,
+        served: None,
+    })
 }
 
 #[cfg(test)]
@@ -140,5 +211,18 @@ mod tests {
     fn rejects_malformed_success_response() {
         let parsed = parse_listener_response(r#"{"ok":true,"host":"localhost"}"#);
         assert_eq!(parsed.err().map(|error| error.message), Some("invalid response from serve control socket".to_owned()));
+    }
+
+    #[test]
+    fn parses_branch_rows_and_rejects_missing_fields() {
+        let line = r#"{"ok":true,"branches":[{"name":"main","id":"0-1","parent":null,"is_default":true,"state":"active","created_unix_ms":5,"updated_unix_ms":6,"head_seq":7,"snapshots":["s1"],"space":null}]}"#;
+        let rows = parse_branch_rows(line).unwrap_or_default();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].name.as_str(), rows[0].parent.clone(), rows[0].is_default, rows[0].head_seq), ("main", None, true, 7));
+        assert_eq!(rows[0].snapshots, vec!["s1".to_owned()]);
+        let broken = parse_branch_rows(r#"{"ok":true,"branches":[{"name":"main"}]}"#);
+        assert_eq!(broken.err().map(|error| error.message), Some("invalid response from serve control socket".to_owned()));
+        let refused = parse_branch_rows(r#"{"ok":false,"error":"database is busy","exit":4}"#);
+        assert!(matches!(refused, Err(error) if error.exit == Exit::LOCKED && error.message == "database is busy"));
     }
 }

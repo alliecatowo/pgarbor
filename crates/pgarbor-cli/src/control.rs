@@ -3,7 +3,9 @@
 //! what is being served. Unix only (`#[cfg(unix)]`; on other targets `start` returns `0A000`).
 //!
 //! The socket uses newline-delimited JSON. A successful `listen` connection remains open for the
-//! lifetime of the lease; closing it releases the listener reference.
+//! lifetime of the lease; closing it releases the listener reference. `{"op":"branches","all":bool}`
+//! answers `{"ok":true,"branches":[BranchRow...]}` from the serving process's own handle (used by
+//! `branch list` while the file is locked).
 #[cfg(not(unix))]
 use pgarbor_common::PgError;
 #[cfg(unix)]
@@ -69,6 +71,9 @@ struct Request {
     op: String,
     #[serde(default)]
     branch: Option<String>,
+    /// `branches` only: include deleted branches.
+    #[serde(default)]
+    all: bool,
 }
 
 #[cfg(unix)]
@@ -368,6 +373,19 @@ fn serve_connection(
         "status" => match info.lock() {
             Ok(i) => serde_json::json!({"ok":true,"info":&*i}),
             Err(_) => error_response("control server unavailable", 1),
+        },
+        "branches" => match state.db.list_branches(req.all) {
+            Ok(list) => {
+                let rows = list
+                    .iter()
+                    .map(|b| serde_json::to_value(crate::cmd::branch::row_from_info(b, None)))
+                    .collect::<Result<Vec<_>, _>>();
+                match rows {
+                    Ok(rows) => serde_json::json!({"ok":true,"branches":rows}),
+                    Err(e) => error_response(&e.to_string(), 1),
+                }
+            }
+            Err(e) => error_response(&e.message, crate::exit::classify(&e).code()),
         },
         "listen" => {
             let branch = match req.branch {
