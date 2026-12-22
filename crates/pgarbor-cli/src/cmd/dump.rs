@@ -205,8 +205,90 @@ fn sequence_position(s: &mut pgarbor::Session, sequence: &SequenceDef) -> CliRes
 // The supported inventory is deliberately checked before publishing any bytes. A database
 // containing unsupported objects gets 0A000, never a deceptively successful partial dump.
 // Blockers are collected across the whole inventory so one refusal lists all of them.
-/// One piece of table DDL, held back until the identity sequences it needs exist.
-struct DumpStep {needs:Vec<String>,creates:Option<String>,ddl:String}
+/// One column of a `CREATE TABLE`, with what must exist before it can be declared.
+struct ColumnDdl {
+    def: String,
+    attnum: i32,
+    /// Identity sequences the generation expression uses.
+    needs: Vec<String>,
+    /// Columns of the same table the generation expression reads.
+    reads: Vec<i32>,
+    /// Oid of the column's identity sequence and the statement that creates it.
+    identity: Option<(String, String)>,
+}
+struct TableDdl {
+    qualified: String,
+    columns: Vec<ColumnDdl>,
+}
+
+/// Emit table DDL so that everything a generated column uses exists before it. A table is created
+/// whole when possible, since only `CREATE TABLE` accepts a generated column that reads a later
+/// one. A table waiting on identity sequences that depend on its own is created up to such a
+/// column and completed with `ADD COLUMN`, which keeps the column order. Tables for which neither
+/// works are returned.
+fn schedule_tables(tables: &[TableDdl], text: &mut String) -> Vec<String> {
+    let mut created = std::collections::HashSet::<&str>::new();
+    let ready = |c: &ColumnDdl, created: &std::collections::HashSet<&str>| {
+        c.needs.iter().all(|oid| created.contains(oid.as_str()))
+    };
+    // Number of columns of each table emitted so far; `None` until the table exists.
+    let mut emitted: Vec<Option<usize>> = vec![None; tables.len()];
+    let create = |table: &TableDdl, count: usize, text: &mut String| {
+        let columns = &table.columns[..count];
+        let defs = columns.iter().map(|c| c.def.as_str()).collect::<Vec<_>>().join(", ");
+        text.push_str(&format!("CREATE TABLE {} ({defs});\n", table.qualified));
+        for (_, ddl) in columns.iter().filter_map(|c| c.identity.as_ref()) {
+            text.push_str(ddl);
+        }
+    };
+    loop {
+        let mut progressed = false;
+        for (table, done) in tables.iter().zip(&mut emitted) {
+            match done {
+                None if table.columns.iter().all(|c| ready(c, &created)) => {
+                    create(table, table.columns.len(), text);
+                    created.extend(table.columns.iter().filter_map(|c| c.identity.as_ref()).map(|i| i.0.as_str()));
+                    *done = Some(table.columns.len());
+                    progressed = true;
+                }
+                None => {}
+                Some(count) => {
+                    while let Some(column) = table.columns.get(*count).filter(|c| ready(c, &created)) {
+                        text.push_str(&format!("ALTER TABLE {} ADD COLUMN {};\n", table.qualified, column.def));
+                        if let Some((oid, ddl)) = &column.identity {
+                            text.push_str(ddl);
+                            created.insert(oid);
+                        }
+                        *count += 1;
+                        progressed = true;
+                    }
+                }
+            }
+        }
+        if progressed {
+            continue;
+        }
+        // Nothing can be created whole: split one table to make its first identity sequences.
+        let split = tables.iter().zip(&emitted).enumerate().find_map(|(index, (table, done))| {
+            if done.is_some() {
+                return None;
+            }
+            let columns = &table.columns;
+            let count = (1..columns.len()).rev().find(|&count| {
+                let (head, tail) = columns.split_at(count);
+                head.iter().any(|c| c.identity.is_some())
+                    && head.iter().all(|c| ready(c, &created) && c.reads.iter().all(|read| head.iter().any(|h| h.attnum == *read)))
+                    && tail.iter().all(|c| c.reads.iter().all(|read| *read <= c.attnum))
+            })?;
+            Some((index, count))
+        });
+        let Some((index, count)) = split else { break };
+        create(&tables[index], count, text);
+        created.extend(tables[index].columns[..count].iter().filter_map(|c| c.identity.as_ref()).map(|i| i.0.as_str()));
+        emitted[index] = Some(count);
+    }
+    tables.iter().zip(emitted).filter(|(table, done)| *done != Some(table.columns.len())).map(|(table, _)| table.qualified.clone()).collect()
+}
 
 fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,usize,u64)> {
     let relations=text_rows(s,"SELECT c.oid, n.nspname, c.relname, c.relkind, c.relrowsecurity, c.relforcerowsecurity, c.relacl, c.relowner, c.relpersistence, c.reloptions, c.relreplident FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg_toast%' ORDER BY c.oid")?;
@@ -258,36 +340,39 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
     }}
     // Defaults that depend on identity sequences must follow the ADD ... AS IDENTITY commands. So
     // must generated columns, which cannot be moved to the end without changing column order.
-    let dependencies=text_rows(s,"SELECT d.objid, d.refobjid FROM pg_depend d WHERE d.classid=2604 AND d.refclassid=1259")?;
+    let dependencies=text_rows(s,"SELECT d.objid, d.refobjid, d.refobjsubid, a.adrelid, a.adnum FROM pg_depend d JOIN pg_attrdef a ON a.oid=d.objid WHERE d.classid=2604 AND d.refclassid=1259")?;
+    // Per column default: the other columns of its table that it reads.
+    let mut column_reads=std::collections::HashMap::<String,Vec<i32>>::new();
     let mut identity_needs=std::collections::HashMap::<String,Vec<String>>::new();
     for row in &dependencies {
         let referenced=required(row,1)?;
         if sequences.iter().any(|q|q.oid==referenced && q.owner.as_ref().is_some_and(|o|o.identity)) {
             identity_needs.entry(required(row,0)?.to_owned()).or_default().push(referenced.to_owned());
         }
+        let column=required(row,2)?;
+        if referenced==required(row,3)? && column!="0" && column!=required(row,4)? {
+            column_reads.entry(required(row,0)?.to_owned()).or_default().push(column.parse().map_err(|_|CliError::internal("invalid column number"))?);
+        }
     }
     let mut delayed_defaults=Vec::new();
-    let mut steps=Vec::new();let mut owned=Vec::new();let mut tables=Vec::new();let mut constraints=Vec::new();let mut foreign_keys=Vec::new();let mut indexes=Vec::new();
+    let mut table_ddl=Vec::new();let mut owned=Vec::new();let mut tables=Vec::new();let mut constraints=Vec::new();let mut foreign_keys=Vec::new();let mut indexes=Vec::new();
     for r in &relations {
         if required(r,3)?!="r" {continue;}
         let oid=required(r,0)?.parse::<u32>().map_err(|_|CliError::internal("invalid relation oid"))?;
         let schema=required(r,1)?.to_owned();let name=required(r,2)?.to_owned();
         let qualified=format!("{}.{}",quote_ident(&schema)?,quote_ident(&name)?);
         let constraint_rows=text_rows(s,&format!("SELECT conname, pg_get_constraintdef(oid), condeferrable, condeferred, convalidated, contype, conenforced FROM pg_constraint WHERE conrelid={oid} ORDER BY oid"))?;
-        let columns=text_rows(s,&format!("SELECT a.attname, format_type(a.atttypid,a.atttypmod), a.attnotnull, pg_get_expr(d.adbin,d.adrelid), a.attidentity, a.attgenerated, d.oid FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum WHERE a.attrelid={oid} AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum"))?;
-        let mut defs=Vec::new();let mut names=Vec::new();let mut identity_always=Vec::new();
-        // Statements in column order. Columns from the first generated one that needs an identity
-        // sequence are added one by one, once that sequence exists.
-        let mut table_steps=std::collections::VecDeque::new();let mut identities=Vec::new();let mut split=false;
+        let columns=text_rows(s,&format!("SELECT a.attname, format_type(a.atttypid,a.atttypmod), a.attnotnull, pg_get_expr(d.adbin,d.adrelid), a.attidentity, a.attgenerated, d.oid, a.attnum FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum WHERE a.attrelid={oid} AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum"))?;
+        let mut ddl_columns=Vec::new();let mut names=Vec::new();let mut identity_always=Vec::new();
         for col in columns {
             let name=required(&col,0)?.to_owned();
             let identity=match required(&col,4)? {"a"=>Some("ALWAYS"),"d"=>Some("BY DEFAULT"),_=>None};
             let generated=match required(&col,5)? {"s"=>Some("STORED"),"v"=>Some("VIRTUAL"),_=>None};
             let mut def=format!("{} {}",quote_ident(&name)?,required(&col,1)?);
             let expression=col.get(3).and_then(|v|v.as_deref());
-            let needs=col.get(6).and_then(|v|v.as_deref()).and_then(|oid|identity_needs.get(oid));
+            let default_oid=col.get(6).and_then(|v|v.as_deref());
+            let needs=default_oid.and_then(|oid|identity_needs.get(oid));
             if let Some(kind)=generated {
-                split|=needs.is_some();
                 let expression=expression.ok_or_else(||CliError::internal("generated column without an expression"))?;
                 def.push_str(&format!(" GENERATED ALWAYS AS ({expression}) {kind}"));
             } else if let Some(default)=expression {
@@ -295,10 +380,11 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
                     delayed_defaults.push(format!("ALTER TABLE {qualified} ALTER COLUMN {} SET DEFAULT {default};\n",quote_ident(&name)?));
                 } else {def.push_str(" DEFAULT ");def.push_str(default);}
             }
+            let mut identity_ddl=None;
             if let Some(kind)=identity {
                 let sequence=sequences.iter().find(|q|q.owner.as_ref().is_some_and(|o|o.identity && o.table_oid==oid.to_string() && o.column==name))
                     .ok_or_else(||CliError::internal("identity column without a sequence"))?;
-                identities.push(DumpStep {needs:Vec::new(),creates:Some(sequence.oid.clone()),ddl:format!("ALTER TABLE {qualified} ALTER COLUMN {} ADD GENERATED {kind} AS IDENTITY (SEQUENCE NAME {} {});\n",quote_ident(&name)?,sequence.qualified,sequence.options)});
+                identity_ddl=Some((sequence.oid.clone(),format!("ALTER TABLE {qualified} ALTER COLUMN {} ADD GENERATED {kind} AS IDENTITY (SEQUENCE NAME {} {});\n",quote_ident(&name)?,sequence.qualified,sequence.options)));
                 if kind=="ALWAYS" {identity_always.push(name.clone());}
             }
             if required(&col,2)?=="t" {
@@ -309,16 +395,16 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
                 else {def.push_str(" NOT NULL");}
             }
             if generated.is_none() {names.push(name);}
-            if split {
-                let needs=if generated.is_some() {needs.cloned().unwrap_or_default()} else {Vec::new()};
-                table_steps.push_back(DumpStep {needs,creates:None,ddl:format!("ALTER TABLE {qualified} ADD COLUMN {def};\n")});
-                if identity.is_some() {table_steps.extend(identities.pop());}
-            } else {defs.push(def);}
+            let attnum=required(&col,7)?.parse().map_err(|_|CliError::internal("invalid column number"))?;
+            let (needs,reads)=match default_oid.filter(|_|generated.is_some()) {
+                Some(oid)=>(needs.cloned().unwrap_or_default(),column_reads.get(oid).cloned().unwrap_or_default()),
+                None=>Default::default(),
+            };
+            ddl_columns.push(ColumnDdl {def,attnum,needs,reads,identity:identity_ddl.filter(|_|!args.data_only)});
         }
+        let zero_columns=ddl_columns.is_empty();
         if !args.data_only {
-            for step in identities.into_iter().rev() {table_steps.push_front(step);}
-            table_steps.push_front(DumpStep {needs:Vec::new(),creates:None,ddl:format!("CREATE TABLE {qualified} ({});\n",defs.join(", "))});
-            steps.push((qualified.clone(),table_steps));
+            table_ddl.push(TableDdl {qualified:qualified.clone(),columns:ddl_columns});
             for q in &sequences {
                 if let Some(owner)=q.owner.as_ref().filter(|o|!o.identity && o.table_oid==oid.to_string()) {
                     owned.push(format!("ALTER SEQUENCE {} OWNED BY {qualified}.{};\n",q.qualified,quote_ident(&owner.column)?));
@@ -339,25 +425,13 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
         }
         for i in text_rows(s,&format!("SELECT pg_get_indexdef(i.indexrelid) FROM pg_index i LEFT JOIN pg_constraint c ON c.conindid=i.indexrelid WHERE i.indrelid={oid} AND c.oid IS NULL ORDER BY i.indexrelid"))? {indexes.push(format!("{};\n",required(&i,0)?));}
         if names.is_empty() {
-            let what=if defs.is_empty() && !split {"zero-column table"} else {"table with only generated columns"};
+            let what=if zero_columns {"zero-column table"} else {"table with only generated columns"};
             blockers.push(format!("{qualified} (table): {what}"));continue;
         }
         tables.push(super::dump_data::TableRef {schema,name,columns:names,identity_always});
     }
-    // Table order, except that a generated column waits for the identity sequences it uses.
-    let mut created=std::collections::HashSet::new();
-    loop {
-        let mut progressed=false;
-        for (_,queue) in &mut steps {
-            while let Some(step)=queue.pop_front() {
-                if !step.needs.iter().all(|oid|created.contains(oid)) {queue.push_front(step);break;}
-                text.push_str(&step.ddl);created.extend(step.creates);progressed=true;
-            }
-        }
-        if !progressed {break;}
-    }
-    for (qualified,queue) in &steps {
-        if !queue.is_empty() {blockers.push(format!("{qualified} (table): generated column using an identity sequence that cannot be created before it"));}
+    for qualified in schedule_tables(&table_ddl,&mut text) {
+        blockers.push(format!("{qualified} (table): generated columns that cannot be declared after what they use"));
     }
     if !blockers.is_empty() {
         let mut seen=std::collections::HashSet::new();
