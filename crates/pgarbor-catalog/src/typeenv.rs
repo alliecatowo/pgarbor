@@ -83,7 +83,7 @@ fn trim_end_space(s: &str) -> &str {
 }
 
 /// PG `SplitIdentifierString(s, '.')` + `stringToQualifiedNameList`: `None` = invalid syntax.
-pub fn split_qualified(s: &str) -> Option<Vec<String>> {
+pub fn split_qualified(s: &str, encoding: i32) -> Option<Vec<String>> {
     let b = s.as_bytes();
     let n = b.len();
     let mut i = 0;
@@ -121,7 +121,7 @@ pub fn split_qualified(s: &str) -> Option<Vec<String>> {
             while i < n && b[i] != b'.' && !is_space(b[i]) {
                 i += 1;
             }
-            ident = crate::naming::truncate_identifier(&s[start..i].to_ascii_lowercase());
+            ident = pgarbor_types::text::encoding::clip_identifier(encoding, &s[start..i].to_ascii_lowercase()).to_string();
         }
         if ident.is_empty() {
             return None;
@@ -147,8 +147,8 @@ fn invalid_name_syntax() -> PgError {
     PgError::new(SqlState::INVALID_NAME, "invalid name syntax")
 }
 
-pub(crate) fn parse_names(s: &str) -> Result<Vec<String>> {
-    split_qualified(s).ok_or_else(invalid_name_syntax)
+pub(crate) fn parse_names(s: &str, encoding: i32) -> Result<Vec<String>> {
+    split_qualified(s, encoding).ok_or_else(invalid_name_syntax)
 }
 
 fn too_many_dotted(names: &[String]) -> PgError {
@@ -172,7 +172,7 @@ fn bad_text_repr(msg: &str) -> PgError {
 }
 
 /// PG `parseNameAndArgTypes`: `name(type, type, ...)`; `None` entries are `NONE` (when allowed).
-fn split_name_and_args(s: &str, allow_none: bool) -> Result<(Vec<String>, Vec<Option<String>>)> {
+fn split_name_and_args(s: &str, allow_none: bool, encoding: i32) -> Result<(Vec<String>, Vec<Option<String>>)> {
     let b = s.as_bytes();
     let mut in_quote = false;
     let mut lp = None;
@@ -185,7 +185,7 @@ fn split_name_and_args(s: &str, allow_none: bool) -> Result<(Vec<String>, Vec<Op
         }
     }
     let lp = lp.ok_or_else(|| bad_text_repr("expected a left parenthesis"))?;
-    let names = parse_names(&s[..lp])?;
+    let names = parse_names(&s[..lp], encoding)?;
     let rest = trim_end_space(&s[lp + 1..]);
     let inner = match rest.strip_suffix(')') {
         Some(x) => x,
@@ -576,7 +576,7 @@ impl CatalogEnv {
     pub fn reg_lookup_impl(&self, kind: RegKind, name: &str) -> Result<Option<Oid>> {
         match kind {
             RegKind::Class => {
-                let names = parse_names(name)?;
+                let names = parse_names(name, self.database_text().encoding)?;
                 let (schema, rel) = match names.len() {
                     1 | 2 => schema_and_name(&names)?,
                     3 => {
@@ -604,7 +604,7 @@ impl CatalogEnv {
                 Err(e) => Err(e),
             },
             RegKind::Proc => {
-                let names = parse_names(name)?;
+                let names = parse_names(name, self.database_text().encoding)?;
                 let (schema, f) = schema_and_name(&names)?;
                 let cands = match self.function_candidates(schema, f) {
                     Ok(c) => c,
@@ -621,7 +621,7 @@ impl CatalogEnv {
                 }
             }
             RegKind::Procedure => {
-                let (names, args) = split_name_and_args(name, false)?;
+                let (names, args) = split_name_and_args(name, false, self.database_text().encoding)?;
                 let (schema, f) = schema_and_name(&names)?;
                 let mut argtypes: Vec<Oid> = Vec::with_capacity(args.len());
                 for a in args.iter().flatten() {
@@ -635,7 +635,7 @@ impl CatalogEnv {
                 Ok(cands.iter().filter(|c| c.arg_types == argtypes).min_by_key(|c| c.path_pos).map(|c| c.oid))
             }
             RegKind::Oper => {
-                let names = parse_names(name)?;
+                let names = parse_names(name, self.database_text().encoding)?;
                 let (schema, op) = schema_and_name(&names)?;
                 // Builtin and user operators along the path (amendment pgarbor-catalog-09).
                 let found: Vec<Oid> = match self.operator_candidates(schema, op) {
@@ -653,7 +653,7 @@ impl CatalogEnv {
                 }
             }
             RegKind::Operator => {
-                let (names, args) = split_name_and_args(name, true)?;
+                let (names, args) = split_name_and_args(name, true, self.database_text().encoding)?;
                 let (schema, op) = schema_and_name(&names)?;
                 if args.len() != 2 {
                     return Err(PgError::new(SqlState(*b"42P02"), "missing argument")
@@ -672,21 +672,21 @@ impl CatalogEnv {
                 }
             }
             RegKind::Namespace => {
-                let names = parse_names(name)?;
+                let names = parse_names(name, self.database_text().encoding)?;
                 if names.len() != 1 {
                     return Err(invalid_name_syntax());
                 }
                 Ok(self.lookup_namespace(&names[0]))
             }
             RegKind::Role => {
-                let names = parse_names(name)?;
+                let names = parse_names(name, self.database_text().encoding)?;
                 if names.len() != 1 {
                     return Err(invalid_name_syntax());
                 }
                 Ok(self.snapshot().role_by_name(&names[0]).map(|r| r.oid))
             }
             RegKind::Collation => {
-                let names = parse_names(name)?;
+                let names = parse_names(name, self.database_text().encoding)?;
                 let (schema, c) = schema_and_name(&names)?;
                 match self.collation_oid(schema, c) {
                     Ok(o) => Ok(Some(o)),
@@ -697,7 +697,7 @@ impl CatalogEnv {
                 }
             }
             RegKind::Config | RegKind::Dictionary => {
-                let names = parse_names(name)?;
+                let names = parse_names(name, self.database_text().encoding)?;
                 let (schema, object) = match names.as_slice() {
                     [database, schema, object] => {
                         let current = self.snapshot().database(self.database()).map(|db| db.name.as_str());
@@ -1045,28 +1045,28 @@ mod tests {
 
     #[test]
     fn split_names() {
-        assert_eq!(split_qualified("public.t").unwrap(), vec!["public", "t"]);
-        assert_eq!(split_qualified("\"Mixed\"").unwrap(), vec!["Mixed"]);
-        assert_eq!(split_qualified("  A . \"b.c\" ").unwrap(), vec!["a", "b.c"]);
-        assert_eq!(split_qualified("\"a\"\"b\"").unwrap(), vec!["a\"b"]);
-        assert!(split_qualified("").is_none());
-        assert!(split_qualified("a.").is_none());
-        assert!(split_qualified(".a").is_none());
-        assert!(split_qualified("\"abc").is_none());
-        assert!(split_qualified("a b").is_none());
+        assert_eq!(split_qualified("public.t", 6).unwrap(), vec!["public", "t"]);
+        assert_eq!(split_qualified("\"Mixed\"", 6).unwrap(), vec!["Mixed"]);
+        assert_eq!(split_qualified("  A . \"b.c\" ", 6).unwrap(), vec!["a", "b.c"]);
+        assert_eq!(split_qualified("\"a\"\"b\"", 6).unwrap(), vec!["a\"b"]);
+        assert!(split_qualified("", 6).is_none());
+        assert!(split_qualified("a.", 6).is_none());
+        assert!(split_qualified(".a", 6).is_none());
+        assert!(split_qualified("\"abc", 6).is_none());
+        assert!(split_qualified("a b", 6).is_none());
     }
 
     #[test]
     fn name_and_args() {
-        let (n, a) = split_name_and_args("f(integer, numeric(10,2), text[])", false).unwrap();
+        let (n, a) = split_name_and_args("f(integer, numeric(10,2), text[])", false, 6).unwrap();
         assert_eq!(n, vec!["f"]);
         assert_eq!(a.len(), 3);
         assert_eq!(a[1].as_deref(), Some("numeric(10,2)"));
-        let (_, a) = split_name_and_args("-(NONE,integer)", true).unwrap();
+        let (_, a) = split_name_and_args("-(NONE,integer)", true, 6).unwrap();
         assert_eq!(a[0], None);
-        assert!(split_name_and_args("f", false).is_err());
-        assert!(split_name_and_args("f(integer", false).is_err());
-        assert!(split_name_and_args("f(integer,)", false).is_err());
+        assert!(split_name_and_args("f", false, 6).is_err());
+        assert!(split_name_and_args("f(integer", false, 6).is_err());
+        assert!(split_name_and_args("f(integer,)", false, 6).is_err());
     }
 
     #[test]

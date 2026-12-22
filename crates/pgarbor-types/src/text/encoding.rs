@@ -128,6 +128,22 @@ pub fn server_length(encoding: i32, text: &str) -> usize {
     if encoding == UTF8 { text.len() } else { text.chars().count() }
 }
 
+/// `name` cut to the length of an identifier, which is 63 bytes of the database encoding, on a character
+/// boundary (PG `truncate_identifier`).
+pub fn clip_identifier(encoding: i32, name: &str) -> &str {
+    let end = if encoding == UTF8 {
+        let mut end = name.len().min(63);
+        while !name.is_char_boundary(end) {
+            end -= 1;
+        }
+        end
+    } else {
+        // A character of the other encodings kept here is one byte.
+        name.char_indices().nth(63).map_or(name.len(), |(i, _)| i)
+    };
+    &name[..end]
+}
+
 /// The string for `bytes`, which must be valid in the database encoding `encoding` (22021 if not).
 pub fn server_text(encoding: i32, bytes: &[u8]) -> Result<Cow<'_, str>> {
     verify(bytes, encoding)?;
@@ -443,6 +459,14 @@ mod tests {
 
     fn id(name: &str) -> i32 {
         encoding_id(name).unwrap()
+    }
+
+    #[test]
+    fn identifiers_are_cut_at_63_bytes_of_the_database_encoding() {
+        // PostgreSQL 18.6: a LATIN1 database keeps 63 of 70 "\u{e9}", a UTF8 one 31.
+        let name = "\u{e9}".repeat(70);
+        assert_eq!(clip_identifier(LATIN1, &name).chars().count(), 63);
+        assert_eq!(clip_identifier(UTF8, &name).chars().count(), 31);
     }
 
     #[test]

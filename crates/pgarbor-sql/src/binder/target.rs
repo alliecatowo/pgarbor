@@ -139,7 +139,8 @@ fn star_marker_target(e: &Expr) -> Option<Expr> {
 /// Default output column name of an expression (table above). Pure over the AST; `Binder` is only
 /// needed to fold identifiers. Returns `"?column?"` when the rules give no name.
 pub fn figure_colname(b: &mut Binder, e: &Expr) -> Result<String> {
-    Ok(figure_inner(b, e, None)?.1.unwrap_or_else(|| "?column?".to_string()))
+    let name = figure_inner(b, e, None)?.1.unwrap_or_else(|| "?column?".to_string());
+    Ok(truncate_ident(&name, pgarbor_types::TypeEnv::database_text(b.env).encoding).unwrap_or(name))
 }
 
 /// Origin of a bound expression (module docs).
@@ -374,11 +375,10 @@ fn named(s: &str) -> Fig {
     (2, Some(s.to_string()))
 }
 
-/// Identifier as PG stores it: folded, then truncated to the name length limit (no NOTICE here;
-/// the NOTICE is raised when the expression itself was bound).
+/// Identifier as PG stores it: folded. [`figure_colname`] truncates the name it settles on (no NOTICE
+/// here; the NOTICE is raised when the expression itself was bound).
 fn plain_name(id: &Ident) -> String {
-    let folded = fold_ident(id);
-    truncate_ident(&folded).unwrap_or(folded)
+    fold_ident(id)
 }
 
 /// PG `TypeName` last name for a cast or typed literal: the canonical `pg_type.typname` (`int` ->
