@@ -211,7 +211,13 @@ pub struct ConstraintSpec {
     pub enforced: bool,
     /// `USING INDEX TABLESPACE` etc. are ignored; `WITH (fillfactor=..)` for the backing index.
     pub index_options: Vec<String>,
+    /// For a CHECK that reads the whole row: the expression as written, bound again in each descendant of the
+    /// table (oid, stored expression and referenced columns, or why it does not bind there).
+    pub child_checks: Vec<ChildCheck>,
 }
+
+/// One entry of `ConstraintSpec::child_checks`.
+pub type ChildCheck = (Oid, Result<(StoredExpr, Vec<String>), pgarbor_common::PgError>);
 
 impl ConstraintSpec {
     /// An unnamed, immediate, validated, enforced constraint.
@@ -224,6 +230,7 @@ impl ConstraintSpec {
             not_valid: false,
             enforced: true,
             index_options: Vec::new(),
+            child_checks: Vec::new(),
         }
     }
 }
