@@ -412,6 +412,9 @@ impl Session {
         }
         let mut channel = self.copy_channel.take();
         let for_cursor = self.cursor_positions.is_some();
+        if for_cursor {
+            self.cursor_backward = plan.as_ref().is_some_and(|p| p.root.supports_backward_scan());
+        }
         let mut positions = Vec::new();
         let executed = self.with_exec(command, &env, values, types.clone(), |cx| {
             cx.stmt.for_cursor = for_cursor;

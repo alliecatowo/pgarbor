@@ -210,6 +210,28 @@ impl PlanNode {
     }
     /// Direct children in execution order (outer/probe/left first). Sub-plans and CTEs are NOT
     /// children (they are reached through `Plan::subplans` / `Plan::ctes`).
+    /// PG `ExecSupportsBackwardScan`: a `DECLARE` without `[NO] SCROLL` is scrollable only then.
+    pub fn supports_backward_scan(&self) -> bool {
+        let children = self.children();
+        match &self.kind {
+            NodeKind::SeqScan(_)
+            | NodeKind::IndexScan(_)
+            | NodeKind::VirtualScan(_)
+            | NodeKind::ValuesScan(_)
+            | NodeKind::FunctionScan(_)
+            | NodeKind::CteScan(_)
+            | NodeKind::WorkTableScan(_)
+            | NodeKind::TransitionScan(_)
+            | NodeKind::Sort(_)
+            | NodeKind::Materialize(_) => true,
+            // These pass the question to their input; a `Result` without one cannot go back.
+            NodeKind::Result(_) | NodeKind::Filter(_) | NodeKind::Project(_) | NodeKind::Limit(_) | NodeKind::Append(_) => {
+                !children.is_empty() && children.iter().all(|c| c.supports_backward_scan())
+            }
+            _ => false,
+        }
+    }
+
     pub fn children(&self) -> Vec<&PlanNode> {
         match &self.kind {
             NodeKind::Result(_)
