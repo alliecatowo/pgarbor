@@ -85,10 +85,9 @@ fn other_rules_stop_a_view_from_updating_itself() {
     assert!(outcome.contains("conditional DO INSTEAD rules"), "{outcome}");
     let outcome = format!("{:?}", s.simple_query("MERGE INTO v USING (VALUES (1)) s(a) ON v.a = s.a WHEN NOT MATCHED THEN INSERT VALUES (s.a)"));
     assert!(outcome.contains("cannot execute MERGE on relation"), "{outcome}");
-    // A DO ALSO rule is refused rather than silently skipped.
+    // A DO ALSO rule fires beside the automatic update.
     execute(&mut s, "CREATE RULE also AS ON DELETE TO v DO ALSO SELECT 1");
-    let outcome = format!("{:?}", s.simple_query("DELETE FROM v"));
-    assert!(outcome.contains("DO ALSO rules"), "{outcome}");
+    execute(&mut s, "DELETE FROM v");
     assert_eq!(rows(&mut s, "SELECT count(*) FROM t"), rows(&mut s, "SELECT 0::bigint"));
 }
 
