@@ -873,9 +873,9 @@ mod tests {
                 return None;
             }
             Some(Arc::from(vec![
-                CompositeField { name: "a".to_string(), type_id: TypeId::of(oids::INT4), dropped: false },
-                CompositeField { name: "gone".to_string(), type_id: TypeId::of(oids::INT4), dropped: true },
-                CompositeField { name: "b".to_string(), type_id: TypeId::of(oids::TEXT), dropped: false },
+                CompositeField { name: "a".to_string(), type_id: TypeId::of(oids::INT4), dropped: false, collation: 0 },
+                CompositeField { name: "gone".to_string(), type_id: TypeId::of(oids::INT4), dropped: true, collation: 0 },
+                CompositeField { name: "b".to_string(), type_id: TypeId::of(oids::TEXT), dropped: false, collation: 0 },
             ]))
         }
     }

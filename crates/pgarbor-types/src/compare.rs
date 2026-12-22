@@ -43,7 +43,7 @@ use crate::numeric::Numeric;
 use crate::oids;
 use crate::range;
 use crate::registry;
-use crate::text::collate::{indeterminate, TextOrder};
+use crate::text::collate::{indeterminate, with_collation, TextOrder};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -418,8 +418,9 @@ fn array_cmp(env: &dyn TypeEnv, elem: &Kind, x: &Array, y: &Array, eq: bool) -> 
     Ok(Ordering::Equal)
 }
 
-/// Live (non-dropped) field type OIDs of composite `oid`, paired with the matching values.
-fn composite_pairs<'a>(env: &dyn TypeEnv, oid: Oid, vals: &'a [Datum]) -> Result<Vec<(Oid, &'a Datum)>> {
+/// The type and declared collation of each live (non-dropped) field of composite `oid`, paired with the
+/// matching values.
+fn composite_pairs<'a>(env: &dyn TypeEnv, oid: Oid, vals: &'a [Datum]) -> Result<Vec<((Oid, Oid), &'a Datum)>> {
     let fields = env
         .composite_fields(oid)
         .ok_or_else(|| PgError::internal(format!("cache lookup failed for composite type {oid}")))?;
@@ -428,12 +429,12 @@ fn composite_pairs<'a>(env: &dyn TypeEnv, oid: Oid, vals: &'a [Datum]) -> Result
     if vals.len() == fields.len() {
         for (f, v) in fields.iter().zip(vals.iter()) {
             if !f.dropped {
-                out.push((f.type_id.oid, v));
+                out.push(((f.type_id.oid, f.collation), v));
             }
         }
     } else if vals.len() == live {
         for (f, v) in fields.iter().filter(|f| !f.dropped).zip(vals.iter()) {
-            out.push((f.type_id.oid, v));
+            out.push(((f.type_id.oid, f.collation), v));
         }
     } else {
         return Err(PgError::internal(format!(
@@ -504,14 +505,14 @@ fn record_cmp(env: &dyn TypeEnv, kind: &Kind, x: &[Datum], y: &[Datum], eq: bool
     if let Kind::Composite(oid) = kind {
         let px = composite_pairs(env, *oid, x)?;
         let py = composite_pairs(env, *oid, y)?;
-        for (column, ((toid, a), (_, b))) in px.iter().zip(py.iter()).enumerate() {
+        for (column, (((toid, collation), a), (_, b))) in px.iter().zip(py.iter()).enumerate() {
             if a.is_null() && b.is_null() {
                 continue;
             }
             // The other side can be an anonymous row kept as it is, with its own column types.
             check_similar_columns(a, b, column)?;
             let k = classify(env, *toid)?;
-            let o = cmp_nullable(env, &k, a, b, eq)?;
+            let o = with_collation(env, *collation, |env| cmp_nullable(env, &k, a, b, eq))?;
             if o != Ordering::Equal {
                 return Ok(o);
             }
@@ -760,9 +761,9 @@ fn hash_kind(env: &dyn TypeEnv, kind: &Kind, d: &Datum, state: &mut dyn Hasher) 
             Kind::Composite(oid) => {
                 let pairs = composite_pairs(env, *oid, vals)?;
                 state.write_usize(pairs.len());
-                for (toid, v) in pairs {
+                for ((toid, collation), v) in pairs {
                     let k = classify(env, toid)?;
-                    hash_nullable(env, &k, v, state)?;
+                    with_collation(env, collation, |env| hash_nullable(env, &k, v, state))?;
                 }
             }
             Kind::Row(kinds) if kinds.len() == vals.len() => {

@@ -42,7 +42,7 @@
 //!   BODY ascending), then end marker `0x01`, then ndims (u8), then per dim length and lower bound as
 //!   i32 BE sign-flipped. (Matches btarraycmp: elements first, then count, then dims.)
 //! - record/composite: each field encoded as a full column (tag + body, NULLS LAST, ascending) using
-//!   `env.composite_fields` types.
+//!   `env.composite_fields` types, each under the collation its field declares.
 //! - range: empty `0x00`; otherwise `0x01`, then the lower bound (unbounded `0x00`, else `0x01` + subtype
 //!   BODY + `0x00` inclusive / `0x01` exclusive), then the upper bound (`0x01` + subtype BODY + `0x00`
 //!   exclusive / `0x01` inclusive, else unbounded `0x02`).
@@ -660,7 +660,9 @@ fn put_record(
             continue;
         }
         // Composite keys outside an anonymous record are persisted: their encoding must not change.
-        encode_typed_value(env, &KeyColumn::asc(def.type_id), v, declared_elems, out)?;
+        with_collation(env, def.collation, |env| {
+            encode_typed_value(env, &KeyColumn::asc(def.type_id), v, declared_elems, out)
+        })?;
     }
     Ok(())
 }

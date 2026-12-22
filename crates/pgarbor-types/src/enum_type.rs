@@ -581,8 +581,8 @@ mod tests {
         fn composite_fields(&self, ty: Oid) -> Option<Arc<[crate::context::CompositeField]>> {
             use crate::context::CompositeField;
             (ty == 4_000_000_002).then(|| vec![
-                CompositeField { name: "gone".into(), type_id: TypeId::of(crate::oids::TEXT), dropped: true },
-                CompositeField { name: "m".into(), type_id: TypeId::of(MOOD), dropped: false },
+                CompositeField { name: "gone".into(), type_id: TypeId::of(crate::oids::TEXT), dropped: true, collation: 0 },
+                CompositeField { name: "m".into(), type_id: TypeId::of(MOOD), dropped: false, collation: 0 },
             ].into())
         }
         fn type_info(&self, oid: Oid) -> Option<registry::TypeInfo> {

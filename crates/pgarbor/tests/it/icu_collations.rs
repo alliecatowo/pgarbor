@@ -438,3 +438,20 @@ fn a_function_scan_keeps_the_declared_collations_of_a_row_type() {
         assert_eq!(lines(&mut s, &sql), ["ci|t"], "{sql}");
     }
 }
+
+#[test]
+fn composite_values_compare_their_fields_under_the_declared_collations() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, SETUP);
+    execute(&mut s, "CREATE TYPE ct AS (x text COLLATE ci); CREATE TYPE outer_ct AS (i ct, a text[])");
+    execute(&mut s, "CREATE TABLE u(c ct UNIQUE, o outer_ct UNIQUE); INSERT INTO u VALUES (ROW('a'), ROW(ROW('a'), '{b}'))");
+    for sql in ["INSERT INTO u(c) VALUES (ROW('A'))", "INSERT INTO u(o) VALUES (ROW(ROW('A'), '{b}'))"] {
+        let refused = s.simple_query(sql);
+        assert!(refused.is_err_and(|e| e.sqlstate.code() == "23505"), "{sql}");
+    }
+    let sql = "SELECT concat_ws('|', ROW('a')::ct = ROW('A')::ct, ROW('a')::ct < ROW('B')::ct,
+        (SELECT count(*) FROM u WHERE c = ROW('A')::ct),
+        (SELECT count(DISTINCT v) FROM (VALUES (ROW('a')::ct), (ROW('A')::ct)) t(v)))";
+    assert_eq!(lines(&mut s, sql), ["t|t|1|1"]);
+}
