@@ -147,6 +147,15 @@ impl Order {
         })
     }
 
+    /// [`Self::compare`] where only equality matters. The `=` of citext looks at the folded bytes alone,
+    /// while its order can call different ones equal under a nondeterministic collation.
+    pub fn compare_equality(self, env: &dyn TypeEnv, a: &str, b: &str) -> Result<Ordering> {
+        match self {
+            Order::Citext => Ok(citext::fold(a).cmp(&citext::fold(b))),
+            _ => self.compare(env, a, b),
+        }
+    }
+
     /// Whether [`Self::key`] sorts as [`Self::compare`] does. The order of cubes with different numbers of
     /// dimensions is not transitive, so no key can express it.
     pub fn has_sort_key(self) -> bool {

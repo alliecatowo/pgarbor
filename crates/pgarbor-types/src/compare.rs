@@ -324,6 +324,7 @@ fn cmp_kind(env: &dyn TypeEnv, kind: &Kind, a: &Datum, b: &Datum, eq: bool) -> R
         Kind::Unknown => return Err(unknown_err(eq)),
         Kind::Extension(order) => {
             return match (a, b) {
+                (Datum::Text(x), Datum::Text(y)) if eq => order.compare_equality(env, x, y),
                 (Datum::Text(x), Datum::Text(y)) => order.compare(env, x, y),
                 _ => Err(PgError::internal("value of an extension type is not text")),
             };

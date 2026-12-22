@@ -281,3 +281,20 @@ fn user_operators_reject_an_icu_collation_in_every_comparison_form() {
     }
     assert_eq!(rows(&mut s, "SELECT 'a' === ANY (ARRAY['a'])"), [[Datum::Bool(true)]]);
 }
+
+#[test]
+fn citext_equality_ignores_the_collation() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE EXTENSION citext;
+        CREATE COLLATION ai (provider = icu, locale = 'und-u-ks-level1', deterministic = false)");
+    let sql = "SELECT concat_ws('|',
+            array['e'::citext COLLATE ai] = array['é'::citext],
+            array['e'::citext COLLATE ai] IS DISTINCT FROM array['é'::citext],
+            array_position(array['é'::citext COLLATE ai], 'e'::citext) IS NULL,
+            array['e'::citext COLLATE ai] = array['E'::citext])";
+    assert_eq!(lines(&mut s, sql), ["f|t|t|t"]);
+    let hashed = "SELECT count(*)::text FROM (SELECT DISTINCT array[v::citext COLLATE ai]
+        FROM (VALUES ('e'), ('é'), ('E')) x(v)) d";
+    assert_eq!(lines(&mut s, hashed), ["2"]);
+}
