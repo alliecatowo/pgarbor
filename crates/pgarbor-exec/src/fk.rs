@@ -57,6 +57,7 @@ use crate::index_maint;
 use crate::rowstore::{self, HeapCursor, RowLock};
 use crate::runtime::Executor;
 use crate::tabledesc::{
+    bind_column_default_text,
     bind_stored_text, columns_to_input_refs, leaf_partitions, move_referenced_side, table_desc, FkDesc, IndexDesc, TableDesc,
 };
 
@@ -691,23 +692,21 @@ fn lock_matching(
 
 /// The default value of column `attnum` of the FK table, evaluated for `row` (NULL when none).
 fn column_default(ex: &mut Executor, fk_td: &TableDesc, attnum: i16, row: &[Datum]) -> Result<Datum> {
-    let default: Option<StoredExpr> = ex
+    let default: Option<(StoredExpr, String)> = ex
         .cx
         .se
         .env
         .snapshot()
         .relation(fk_td.oid)
         .and_then(|rel| rel.columns.iter().find(|c| c.attnum == attnum))
-        .and_then(|c| c.default.as_ref())
-        .map(|d| d.expr.clone());
-    let Some(stored) = default else {
+        .and_then(|c| c.default.as_ref().map(|d| (d.expr.clone(), c.name.clone())));
+    let Some((stored, name)) = default else {
         return Ok(Datum::Null);
     };
-    let bound = bind_stored_text(&ex.cx.se, &stored, fk_td.oid)?;
+    // Bound as an INSERT binds it: assignment-coerced to the column (or domain) type.
+    let bound = bind_column_default_text(&ex.cx.se, &stored, fk_td.oid, &name, col_type(fk_td, attnum)?)?;
     let expr = columns_to_input_refs(bound)?;
-    let value = eval(ex, &expr, row)?;
-    let col_ty = col_type(fk_td, attnum)?;
-    cast_value(ex, &value, expr.ty, col_ty)
+    eval(ex, &expr, row)
 }
 
 /// CASCADE / SET NULL / SET DEFAULT over every referencing row (module docs). PostgreSQL runs the
