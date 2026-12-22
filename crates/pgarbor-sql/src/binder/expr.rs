@@ -71,7 +71,7 @@ pub fn bind_expr(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
 }
 
 /// Unquoted reserved keywords (PG `c_expr` cannot start with them): a bare one is a syntax error at
-/// the keyword, not a column reference (`SELECT DEFAULT` -> 42601 `syntax error at or near "DEFAULT"`).
+/// the keyword, not a column reference (DEFAULT alone has its own message, below).
 const RESERVED_BARE_WORDS: &[&str] = &[
     "all", "analyse", "analyze", "and", "any", "array", "as", "asc", "asymmetric", "both", "case", "cast", "check",
     "collate", "column", "constraint", "create", "current_catalog", "current_date", "current_role", "current_time",
@@ -102,6 +102,10 @@ fn dispatch(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
                 }
             }
             if id.quote_style.is_none() && RESERVED_BARE_WORDS.contains(&id.value.to_ascii_lowercase().as_str()) {
+                // gram.y makes DEFAULT an `a_expr`; parse analysis rejects it outside VALUES/SET.
+                if id.value.eq_ignore_ascii_case("default") {
+                    return Err(diag::syntax("DEFAULT is not allowed in this context", p));
+                }
                 return Err(diag::syntax_error_near(&id.value, p));
             }
             bind_column_ref(b, std::slice::from_ref(id), p, ec)
