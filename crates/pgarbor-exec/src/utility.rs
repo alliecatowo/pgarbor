@@ -1099,8 +1099,8 @@ mod tests {
         let s = NoServices;
         let se = SessionEnv::new(env, IoConfig::default(), &g, &s, &cell, 0, 0);
         let mut cx = ExecContext::new(&mut txn, se);
-        assert_eq!(exec_maintenance(&mut cx, MaintenanceKind::Cluster { verbose: false }, &[]).unwrap().tag(), "CLUSTER");
-        assert_eq!(exec_maintenance(&mut cx, MaintenanceKind::Checkpoint, &[]).unwrap().tag(), "CHECKPOINT");
+        assert_eq!(exec_maintenance(&mut cx, MaintenanceKind::Cluster { verbose: false }, &[], None).unwrap().tag(), "CLUSTER");
+        assert_eq!(exec_maintenance(&mut cx, MaintenanceKind::Checkpoint, &[], None).unwrap().tag(), "CHECKPOINT");
     }
 
     #[test]

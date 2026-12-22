@@ -464,6 +464,7 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
     // Anything else the dump cannot reproduce: refuse rather than silently drop it.
     for (sql,what) in [
         ("SELECT inhrelid FROM pg_inherits","table inheritance or partitioning"),
+        ("SELECT oid FROM pg_tablespace WHERE oid >= 16384","tablespaces"),
         ("SELECT oid FROM pg_policy","row-level security policies"),
         ("SELECT oid FROM pg_event_trigger","event triggers"),
         ("SELECT oid FROM pg_rewrite WHERE ev_class >= 16384","user-defined rules"),

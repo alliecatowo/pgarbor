@@ -2755,7 +2755,7 @@ fn ident_text(t: &Token) -> Option<String> {
 /// VIEW` (gram.y `OptAccessMethod`, `OptTableSpace`). sqlparser reads neither on these statements, so they are
 /// removed, and the names travel as leading parts of the table name. The built-in index methods are refused
 /// here: 55000 `access method "btree" is not of type TABLE`.
-fn table_storage_clauses(toks: &[TokenWithSpan]) -> Result<Vec<TokenWithSpan>> {
+fn table_storage_clauses(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
     let words: Vec<String> = sig.iter().take(8).map(|&i| bare_word(&toks[i].token).unwrap_or_default()).collect();
     let mut k = 1;
@@ -2803,6 +2803,8 @@ fn table_storage_clauses(toks: &[TokenWithSpan]) -> Result<Vec<TokenWithSpan>> {
                         remove.push(i);
                         remove.push(sig[n + 1]);
                         n += 1;
+                    } else if let (true, Some(&at)) = (n > k + 1, sig.get(n + 1)) {
+                        return Err(unexpected_token(toks, at, src));
                     }
                 }
                 _ => {}
@@ -2840,14 +2842,14 @@ fn insert_name_part(toks: &mut Vec<TokenWithSpan>, at: usize, part: &str) {
 
 /// The `TABLESPACE name` of `CREATE INDEX`, which sqlparser does not read: removed, and carried as a part of the
 /// table name.
-fn index_tablespace_clause(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+fn index_tablespace_clause(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_) | Token::EOF)).collect();
     let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
     let index_at = if word(1).as_deref() == Some("UNIQUE") { 2 } else { 1 };
     if word(0).as_deref() != Some("CREATE") || word(index_at).as_deref() != Some("INDEX") {
-        return toks;
+        return Ok(toks);
     }
-    let Some(on) = (index_at + 1..sig.len()).find(|&k| word(k).as_deref() == Some("ON")) else { return toks };
+    let Some(on) = (index_at + 1..sig.len()).find(|&k| word(k).as_deref() == Some("ON")) else { return Ok(toks) };
     let table = if word(on + 1).as_deref() == Some("ONLY") { on + 2 } else { on + 1 };
     let mut k = table;
     let mut seen_keys = false;
@@ -2864,17 +2866,19 @@ fn index_tablespace_clause(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
         match word(k).as_deref() {
             Some("WHERE") if seen_keys => break,
             Some("TABLESPACE") if seen_keys => {
-                let Some(name) = sig.get(k + 1).and_then(|&i| ident_text(&toks[i].token)) else { break };
+                let Some(name) = sig.get(k + 1).and_then(|&i| ident_text(&toks[i].token)) else {
+                    return Err(unexpected_token(&toks, sig.get(k + 1).copied().unwrap_or(toks.len() - 1), src));
+                };
                 let mut out = toks.clone();
                 out.drain(sig[k]..=sig[k + 1]);
                 insert_name_part(&mut out, sig[table], &format!("{TABLESPACE_MARKER}{name}"));
-                return out;
+                return Ok(out);
             }
             _ => {}
         }
         k += 1;
     }
-    toks
+    Ok(toks)
 }
 
 /// Prefix of the marker name part that carries the `TABLESPACE name` clause of a CREATE statement.
@@ -6969,11 +6973,11 @@ pub const SET_TABLESPACE_MARKER: &str = "\0pgarbor set tablespace:";
 
 /// `ALTER TABLE t SET ACCESS METHOD { name | DEFAULT }` (gram.y `AT_SetAccessMethod`) and `SET TABLESPACE name`.
 /// sqlparser lacks them, so the item becomes `VALIDATE CONSTRAINT "<marker>name"`.
-fn mark_set_access_method(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+fn mark_set_access_method(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_) | Token::EOF)).collect();
     let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
     if word(0).as_deref() != Some("ALTER") || word(1).as_deref() != Some("TABLE") {
-        return toks;
+        return Ok(toks);
     }
     let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len());
     let mut copied = 0usize;
@@ -6987,7 +6991,12 @@ fn mark_set_access_method(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
             (Some("TABLESPACE"), _) => (SET_TABLESPACE_MARKER, k + 2),
             _ => continue,
         };
-        let Some(&name_at) = sig.get(name_k) else { continue };
+        let Some(&name_at) = sig.get(name_k) else {
+            if marker == SET_TABLESPACE_MARKER {
+                return Err(unexpected_token(&toks, toks.len() - 1, src));
+            }
+            continue;
+        };
         let name = if marker == SET_ACCESS_METHOD_MARKER && word(name_k).as_deref() == Some("DEFAULT") {
             String::new()
         } else {
@@ -7006,7 +7015,7 @@ fn mark_set_access_method(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
         copied = name_at + 1;
     }
     out.extend_from_slice(&toks[copied..]);
-    out
+    Ok(out)
 }
 
 /// PostgreSQL takes no indirection after an `ARRAY[..]` constructor (gram.y `ARRAY array_expr` is a `c_expr`
@@ -7507,7 +7516,7 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
     let toks = set_scoped_session_authorization(&toks);
     let toks = set_schema_and_xml_option(&toks);
     let toks = notify_dollar_payload(&toks);
-    let toks = index_tablespace_clause(table_storage_clauses(&toks)?);
+    let toks = index_tablespace_clause(table_storage_clauses(&toks, src)?, src)?;
     let toks = alter_column_type_collation(toks);
     let toks = collation_for_as_function(&toks);
     let toks = drop_domain_list_as_type(&toks);
@@ -7565,7 +7574,7 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
     let toks = mark_cte_search_cycle(toks, src);
     let toks = mark_alter_constraint(toks, src)?;
     let toks = mark_table_not_null(toks);
-    let toks = mark_set_access_method(toks);
+    let toks = mark_set_access_method(toks, src)?;
     reject_array_constructor_subscript(&toks, src)?;
     let toks = values_quantified_operand(&toks);
     let toks = mark_parenthesized_set_operand(&toks);
