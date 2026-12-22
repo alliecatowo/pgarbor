@@ -148,8 +148,37 @@ pub fn highlight(line: &str, state: &SplitState, keywords: &[String]) -> String 
     out
 }
 
-fn is_word_char(c: char) -> bool {
-    c.is_alphanumeric() || matches!(c, '_' | '$' | '.' | '"')
+/// Where the possibly qualified name ending at the end of `head` starts. Quoted identifiers are
+/// single tokens, so the spaces and dots inside them stay part of the name.
+fn name_start(head: &str, state: &SplitState) -> usize {
+    let mut start = head.len();
+    for (range, kind) in line_spans(head, state).into_iter().rev() {
+        let part = match kind {
+            LexKind::Word | LexKind::QuotedIdent | LexKind::Number => true,
+            LexKind::Punct => head.get(range.clone()) == Some("."),
+            _ => false,
+        };
+        if !part || range.end != start {
+            break;
+        }
+        start = range.start;
+    }
+    start
+}
+
+/// Split a typed name at its last dot outside double quotes.
+fn split_qualifier(word: &str) -> Option<(&str, &str)> {
+    let mut quoted = false;
+    let mut dot = None;
+    for (i, c) in word.char_indices() {
+        match c {
+            '"' => quoted = !quoted,
+            '.' if !quoted => dot = Some(i),
+            _ => {}
+        }
+    }
+    let dot = dot?;
+    Some((word.get(..dot)?, word.get(dot + 1..)?))
 }
 
 /// Completion at byte `pos` of `line`: where the replaced text starts, and the replacements.
@@ -175,13 +204,13 @@ pub fn complete(line: &str, pos: usize, state: &SplitState, names: &Catalog) -> 
     if inside_text {
         return (pos, Vec::new());
     }
-    let start = head.char_indices().rev().take_while(|(_, c)| is_word_char(*c)).last().map_or(pos, |(i, _)| i);
+    let start = name_start(head, state);
     let word = head.get(start..).unwrap_or("");
     let before = head.get(..start).unwrap_or("").trim_end();
     let previous = before.rsplit(|c: char| c.is_whitespace() || c == '(').next().unwrap_or("").to_ascii_lowercase();
 
     // `qualifier.rest`: relations of a schema, else columns of a relation.
-    if let Some((qualifier, rest)) = word.rsplit_once('.') {
+    if let Some((qualifier, rest)) = split_qualifier(word) {
         let in_schema = names.relations.iter().filter(|(s, _, _)| same(s, qualifier)).map(|(_, r, _)| r);
         let of_relation = names.columns.iter().filter(|(r, _)| same(r, qualifier)).map(|(_, c)| c);
         let found = matching(in_schema.chain(of_relation), rest).map(|name| format!("{qualifier}.{name}"));
@@ -332,6 +361,30 @@ mod tests {
         assert_eq!(at("\\dt"), ["\\dt"]);
         assert!(at("select 'sel").is_empty());
         assert!(at("select 1 -- sel").is_empty());
+    }
+
+    #[test]
+    fn completes_quoted_identifiers_holding_spaces_and_dots() {
+        let s = String::from;
+        let names = Catalog {
+            schemas: vec![s("\"My.Shop\"")],
+            relations: vec![(s("\"My.Shop\""), s("\"Sales Orders\""), true)],
+            columns: vec![(s("\"Sales Orders\""), s("\"Order Id\""))],
+            ..Catalog::default()
+        };
+        let at = |line: &str| {
+            let (start, found) = complete(line, line.len(), &SplitState::Empty, &names);
+            (line[start..].to_string(), found)
+        };
+        assert_eq!(at("select * from \"Sales O"), (s("\"Sales O"), vec![s("\"Sales Orders\"")]));
+        assert_eq!(
+            at("select * from \"My.Shop\".\"Sales "),
+            (s("\"My.Shop\".\"Sales "), vec![s("\"My.Shop\".\"Sales Orders\"")])
+        );
+        assert_eq!(
+            at("select \"Sales Orders\".\"Order "),
+            (s("\"Sales Orders\".\"Order "), vec![s("\"Sales Orders\".\"Order Id\"")])
+        );
     }
 
     #[test]
