@@ -45,3 +45,21 @@ fn update_assigns_through_fields_and_subscripts() {
            ASSERT (SELECT l::text FROM u1) = '{\"(,3)\"}';
          END $$");
 }
+
+#[test]
+fn posix_and_linked_time_zone_names() {
+    run("SET timezone = 'UTC';
+         DO $$ BEGIN
+           ASSERT '2024-01-01 12:00 EST5EDT'::timestamptz = '2024-01-01 17:00+00'::timestamptz;
+           ASSERT '2024-01-02 03:04 UTC+4'::timestamptz = '2024-01-02 07:04+00'::timestamptz;
+         END $$;
+         SET timezone = 'localtime';
+         DO $$ BEGIN
+           ASSERT current_setting('timezone') = 'localtime';
+           BEGIN
+             PERFORM set_config('timezone', 'default', false);
+             ASSERT false;
+           EXCEPTION WHEN invalid_parameter_value THEN NULL;
+           END;
+         END $$");
+}

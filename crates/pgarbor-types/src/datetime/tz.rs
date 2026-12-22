@@ -105,6 +105,13 @@ pub fn lookup_zone(name: &str) -> Result<std::result::Result<ZoneSpec, DtErr>> {
             None => ZoneSpec::Region(canon.to_string()),
         }));
     }
+    // A POSIX TZ string (`est5edt`, `utc+4`), as `pg_tzset` takes where there is no zone file.
+    if let Some(rules) = Zone::posix(name) {
+        return Ok(Ok(match rules.fixed_east() {
+            Some(secs_east) => ZoneSpec::Fixed { secs_east, abbrev: None },
+            None => ZoneSpec::Region(name.to_string()),
+        }));
+    }
     Ok(Err(DtErr::BadTimezone(name.to_string())))
 }
 
