@@ -22,6 +22,7 @@ use pgarbor_types::text::icu_rules::{self, RuleCheck};
 use crate::ddl::spec::ExprRewriter;
 use crate::ext::{encoding_name, encoding_number};
 use crate::model::*;
+use crate::ownership::Written;
 use crate::txn::CatalogTxn;
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState, FIRST_NORMAL_OID};
 use pgarbor_types::context::TypeEnv;
@@ -321,9 +322,7 @@ impl<'a> CatalogTxn<'a> {
             match found {
                 Some(o) => {
                     let addr = ObjectAddress::new(class, o);
-                    if !addr.is_pinned() {
-                        self.require_owner(&addr)?;
-                    }
+                    self.require_drop(&addr, Written::as_named(&n.display()))?;
                     targets.push(addr);
                 }
                 None => {
@@ -716,7 +715,10 @@ impl<'a> CatalogTxn<'a> {
                 let relation = env.resolve_relation(table.schema.as_deref(), &table.name)?.oid;
                 self.require_owner(&ObjectAddress::relation(relation))?;
             }
-            _ => self.require_owner(&target)?,
+            _ => match object.written() {
+                Some((word, name)) => self.require_owner_of(&target, Written { word, name: &name })?,
+                None => self.require_owner(&target)?,
+            },
         }
         let Some(oid) = env.extension_oid(name) else {
             return Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("extension \"{name}\" does not exist")));

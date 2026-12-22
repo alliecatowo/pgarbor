@@ -62,11 +62,13 @@ use crate::ddl::function::format_signature;
 use crate::env::CatalogEnv;
 use crate::errors;
 use crate::model::*;
+use crate::ownership::Written;
 use crate::snapshot::{ClassRef, UserTypeRef};
 use crate::txn::CatalogTxn;
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState, FIRST_NORMAL_OID};
 use pgarbor_types::catalog_data::{builtin_type, ProcKind};
-use pgarbor_types::names::format_type;
+use pgarbor_types::context::TypeEnv;
+use pgarbor_types::names::{display_name, format_type};
 use pgarbor_types::resolve::func::{signature_string, FuncCandidate};
 use std::collections::HashSet;
 
@@ -357,7 +359,7 @@ impl<'a> CatalogTxn<'a> {
         let snap = env.snapshot();
         let oid = check_drop_relation_kind(snap, kind, class, &t.name)?;
         let addr = ObjectAddress::relation(oid);
-        self.require_owner(&addr)?;
+        self.require_drop(&addr, Written::as_named(&t.name))?;
         let (namespace, _, _) =
             snap.class_identity(oid).ok_or_else(|| errors::cache_lookup_failed("relation", oid))?;
         if namespace == PG_CATALOG_NAMESPACE || namespace == INFORMATION_SCHEMA_NAMESPACE {
@@ -411,12 +413,8 @@ impl<'a> CatalogTxn<'a> {
             }
             _ => ObjectAddress::type_(oid),
         };
-        if addr.is_pinned() {
-            // Built-in types: the pinned check in `plan_drop` reports them (2BP01); they have no
-            // owner row in the snapshot to check against.
-            return Ok(Some(addr));
-        }
-        self.require_owner(&addr)?;
+        let shown = pgarbor_types::names::display_name(env as &dyn pgarbor_types::context::TypeEnv, oid);
+        self.require_drop(&addr, Written { word: Some("type"), name: &shown })?;
         Ok(Some(addr))
     }
 
@@ -528,13 +526,7 @@ impl<'a> CatalogTxn<'a> {
         };
         check_routine_kind(kind, cand, &qualified, &sig)?;
         let addr = ObjectAddress::proc(cand.oid);
-        self.require_owner(&addr).map_err(|e| {
-            if cand.oid < FIRST_NORMAL_OID && e.sqlstate == SqlState::INSUFFICIENT_PRIVILEGE {
-                errors::must_be_owner("function", &qualified)
-            } else {
-                e
-            }
-        })?;
+        self.require_drop(&addr, Written { word: Some(routine_word(kind)), name: &qualified })?;
         if cand.oid < FIRST_NORMAL_OID {
             // Built-in routines are pinned: PG's dependency check names the routine (format_procedure) and
             // refuses with 2BP01 before any other drop work.

@@ -347,13 +347,10 @@ impl<'a> CatalogTxn<'a> {
         let Some(builtin) = crate::builtin::builtin_relation(oid) else { return self.update_relation(oid, apply) };
         let mut r = builtin.clone();
         if let Some(crate::model::ExtObject::BuiltinRelationAcl(a)) = self.data.ext.get(&oid) {
-            r.acl = a.acl.clone();
-            for column in &mut r.columns {
-                column.acl = a.columns.iter().find(|(n, _)| *n == column.attnum).map(|(_, acl)| acl.clone());
-            }
+            a.apply_to(&mut r);
         }
         apply(&mut r)?;
-        let columns = r.columns.iter().filter_map(|c| c.acl.clone().map(|acl| (c.attnum, acl))).collect();
+        let columns = r.column_acls().map(|(attnum, acl)| (attnum, acl.clone())).collect();
         let stored = crate::model::BuiltinRelationAcl { oid, acl: r.acl, columns };
         self.put(CatalogObject::Ext(crate::model::ExtObject::BuiltinRelationAcl(stored)))
     }
@@ -363,6 +360,22 @@ impl<'a> CatalogTxn<'a> {
         let mut r = self.data.indexes.get(&oid).cloned().ok_or_else(|| crate::errors::cache_lookup_failed("index", oid))?;
         f(&mut r)?;
         self.put(CatalogObject::Index(r))
+    }
+
+    /// Give a table or an index whose storage was rewritten a new `relfilenode`.
+    pub fn new_filenode(&mut self, oid: Oid) -> Result<()> {
+        let filenode = self.new_oid()?;
+        if self.data.indexes.contains_key(&oid) {
+            self.update_index(oid, |i| {
+                i.filenode = filenode;
+                Ok(())
+            })
+        } else {
+            self.update_relation(oid, |r| {
+                r.filenode = filenode;
+                Ok(())
+            })
+        }
     }
 
     /// Modify a persisted sequence.

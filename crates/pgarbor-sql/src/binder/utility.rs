@@ -48,8 +48,10 @@
 //! physical effect; targets resolved so missing tables still error 42P01). `VACUUM` cannot run inside
 //! a transaction block (25001, session).
 use pgarbor_catalog::acl::RoleGraph;
+use pgarbor_catalog::errors;
+use pgarbor_catalog::model::acl_mode;
 use pgarbor_catalog::snapshot::ClassRef;
-use pgarbor_catalog::{CatalogEnv, Relation, RelKind};
+use pgarbor_catalog::{ownership, CatalogEnv, ObjClass, ObjectAddress, Relation, RelKind};
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
 use pgarbor_types::catalog_data::CastContext;
 use pgarbor_types::TypeId;
@@ -57,6 +59,7 @@ use sqlparser::ast::{Analyze, DescribeAlias, Expr, Ident, LockTableMode, ObjectN
 
 use super::context::{BindContext, Binder, BoundArg, ExprCtx};
 use super::params::ParamTable;
+use super::rights::require_maintain;
 use super::{coerce, dispatch, expr, params, types};
 use crate::diag;
 use crate::extra_stmt::{ExtraStatement, MaintenanceOption, MaintenanceTarget, ReindexKind};
@@ -1037,16 +1040,45 @@ fn buffer_usage_limit_kb(text: &str) -> Option<i64> {
 }
 
 /// Index named by `REINDEX INDEX` (42809 when the name is not an index).
+/// The index REINDEX names. Its table decides who may maintain it (PG `RangeVarCallbackForReindexIndex`).
 fn index_oid(b: &mut Binder, name: &ObjectName) -> Result<Oid> {
     let qn = b.qual(name)?;
     check_database(b, &qn)?;
     let env: &CatalogEnv = b.env;
     match env.resolve_class(qn.schema.as_deref(), &qn.name) {
-        Ok(ClassRef::Index(oid)) | Ok(ClassRef::SystemIndex(oid)) => Ok(oid),
+        Ok(ClassRef::Index(oid)) | Ok(ClassRef::SystemIndex(oid)) => {
+            const PG_CLASS: Oid = 1259;
+            let snap = env.snapshot();
+            // The system catalogs have one owner: any of them stands for the table of a system index.
+            match snap.relation(snap.index(oid).map_or(PG_CLASS, |index| index.table)) {
+                Some(table) if !env.has_relation_privilege(table, acl_mode::MAINTAIN)? => {
+                    Err(errors::permission_denied_for("index", &qn.name))
+                }
+                _ => Ok(oid),
+            }
+        }
         // ExecReindex errors carry no parse position (RangeVar locations are not reported).
         Ok(_) => Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("\"{}\" is not an index", qn.name))),
         Err(e) => Err(e),
     }
+}
+
+/// What a REINDEX that cannot run inside a transaction block is called there.
+fn reindex_command(command: &'static str, concurrently: bool) -> &'static str {
+    if concurrently { "REINDEX CONCURRENTLY" } else { command }
+}
+
+/// Whether the current user may reindex a whole schema or database of `owner` (PG `ReindexMultipleTables`):
+/// its owner or a member of pg_maintain.
+fn may_reindex_all(env: &CatalogEnv, owner: Option<Oid>) -> Result<bool> {
+    let user = env.current_user();
+    let roles = RoleGraph::build(env.snapshot(), env.database())?;
+    Ok(roles.is_superuser(user)
+        || roles.has_privs_of_role(user, PG_MAINTAIN)?
+        || match owner {
+            Some(owner) => roles.has_privs_of_role(user, owner)?,
+            None => false,
+        })
 }
 
 /// REINDEX {INDEX|TABLE|SCHEMA|DATABASE|SYSTEM}. Accepted with no physical effect.
@@ -1072,7 +1104,9 @@ fn bind_reindex(
     let targets: Vec<Oid> = match kind {
         ReindexKind::Index => {
             let name = name.ok_or_else(|| diag::syntax_error_near(";", None))?;
-            vec![index_oid(b, name)?]
+            let index = index_oid(b, name)?;
+            b.env.check_index_maintain(index)?;
+            vec![index]
         }
         ReindexKind::Table => {
             let name = name.ok_or_else(|| diag::syntax_error_near(";", None))?;
@@ -1092,6 +1126,7 @@ fn bind_reindex(
             if !is_table_like(rel.kind) && rel.kind != RelKind::Toast {
                 return Err(not_table(&rel.name));
             }
+            env.check_relation_privilege(rel, acl_mode::MAINTAIN)?;
             vec![rel.oid]
         }
         ReindexKind::Schema => {
@@ -1101,19 +1136,9 @@ fn bind_reindex(
             // schema here to its tables and materialized views, in OID order (indexcmds.c
             // `ReindexMultipleTables`). A schema without any such relation is a no-op.
             let ns = b.env.namespace_oid(&qn.name)?;
-            // indexcmds.c `ReindexMultipleTables`: the schema's owner or a member of pg_maintain.
-            let snap = b.env.snapshot();
-            let owner = snap.namespace(ns).map(|n| n.owner);
-            let user = b.env.current_user();
-            let roles = RoleGraph::build(snap, b.env.database())?;
-            let allowed = roles.is_superuser(user)
-                || roles.has_privs_of_role(user, PG_MAINTAIN)?
-                || match owner {
-                    Some(owner) => roles.has_privs_of_role(user, owner)?,
-                    None => false,
-                };
-            if !allowed {
-                let kind = MaintenanceKind::ReindexNotOwner { schema: ns, concurrently };
+            let owner = b.env.snapshot().namespace(ns).map(|n| n.owner);
+            if !may_reindex_all(b.env, owner)? {
+                let kind = MaintenanceKind::ReindexNotOwner { schema: Some(ns), command: reindex_command("REINDEX SCHEMA", concurrently) };
                 return Ok(BoundStatement::Maintenance { kind, targets: Vec::new(), tablespace });
             }
             let mut tables: Vec<Oid> = b
@@ -1143,6 +1168,13 @@ fn bind_reindex(
                         "can only reindex the currently open database",
                     ));
                 }
+            }
+            let database = b.env.database();
+            let owner = b.env.snapshot().database(database).map(|d| d.owner);
+            if !may_reindex_all(b.env, owner)? {
+                let command = if kind == ReindexKind::System { "REINDEX SYSTEM" } else { "REINDEX DATABASE" };
+                let kind = MaintenanceKind::ReindexNotOwner { schema: None, command: reindex_command(command, concurrently) };
+                return Ok(BoundStatement::Maintenance { kind, targets: Vec::new(), tablespace });
             }
             Vec::new()
         }
@@ -1256,13 +1288,18 @@ fn bind_cluster(
             let qn = b.qual(name)?;
             check_database(b, &qn)?;
             let env: &CatalogEnv = b.env;
+            let not_table = || {
+                let message = format!("\"{}\" is not a table or materialized view", qn.name);
+                PgError::new(SqlState::WRONG_OBJECT_TYPE, message)
+            };
+            if !matches!(env.resolve_class(qn.schema.as_deref(), &qn.name)?, ClassRef::Relation(_)) {
+                return Err(not_table());
+            }
             let rel = env.resolve_relation(qn.schema.as_deref(), &qn.name)?.clone();
             if !is_table_like(rel.kind) {
-                return Err(PgError::new(
-                    SqlState::WRONG_OBJECT_TYPE,
-                    format!("\"{}\" is not a table or materialized view", rel.name),
-                ));
+                return Err(not_table());
             }
+            env.check_relation_privilege(&rel, acl_mode::MAINTAIN)?;
             targets.push(rel.oid);
             match index {
                 Some(idx) => {

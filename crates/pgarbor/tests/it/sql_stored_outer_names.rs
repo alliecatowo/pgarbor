@@ -132,7 +132,7 @@ fn policies_hide_rows_before_and_after_renames() {
     execute(&mut s, "ALTER POLICY p ON t USING (EXISTS (SELECT 1 FROM s.t WHERE id = key))");
     assert_eq!(visible(&mut s, "t"), [[1, 1]]);
     let qual = text(&mut s, "SELECT qual FROM pg_policies");
-    assert!(qual.contains("FROM s.t t_1 WHERE (t_1.id = t.key)"), "{qual}");
+    assert_eq!(qual, "(EXISTS ( SELECT 1\n   FROM s.t t_1\n  WHERE (t_1.id = t.key)))");
 }
 
 #[test]

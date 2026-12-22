@@ -27,6 +27,7 @@ use crate::datetime::calendar::{
 use crate::datetime::date::date_to_timestamp;
 use crate::datetime::timestamp::{timestamp_add_interval, tz_add_interval};
 use crate::datetime::tz::{self, ZoneSpec};
+use crate::datetime::zone::Zone;
 use crate::datetime::{
     interval, out_of_range, DtErr, Itm, Tm, MIN_TIMESTAMP, END_TIMESTAMP, POSTGRES_EPOCH_JDATE,
     TIMESTAMP_END_JULIAN, UNIX_EPOCH_JDATE, USECS_PER_DAY, USECS_PER_HOUR, USECS_PER_MINUTE, USECS_PER_SEC,

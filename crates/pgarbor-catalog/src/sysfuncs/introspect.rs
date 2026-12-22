@@ -10,7 +10,7 @@
 //! | `pg_sequence_parameters(oid)` | record `(start_value, minimum_value, maximum_value, increment, cycle_option, cache_size, data_type)` (`Int8`..., `Bool`, `Int8`, `Oid`) from `Sequence` |
 //! | `pg_sequence_last_value(oid)`, `pg_get_sequence_data(oid)` | from `session.sequence_state` (NULL when never called) |
 //! | `pg_relation_is_updatable(oid, bool)` / `pg_column_is_updatable(oid, int2, bool)` | bitmask of UPDATE 4 + INSERT 8 + DELETE 16: all for tables, the auto-updatability analysis for views, 0 otherwise; column variant needs UPDATE and DELETE |
-//! | `pg_relation_filenode(oid)` | the relation's OID for relkinds with storage, NULL otherwise |
+//! | `pg_relation_filenode(oid)` | the relation's file node (its OID until rewritten), NULL without storage |
 //! | `pg_relation_filepath(regclass)` | the path PostgreSQL would use for that filenode |
 //! | `pg_filenode_relation(oid, oid)` | the relation with that filenode in that tablespace, else NULL |
 //! | `aclcontains`, `aclitemeq`, `hash_aclitem` | over parsed items; `aclinsert`/`aclremove` raise 0A000 as in PostgreSQL |
@@ -313,7 +313,7 @@ fn relation_filenode(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
         return Ok(Datum::Null);
     };
     if kind.has_storage() {
-        Ok(Datum::Oid(oid))
+        Ok(Datum::Oid(ctx.env.snapshot().filenode_of(oid)))
     } else {
         Ok(Datum::Null)
     }
@@ -327,9 +327,22 @@ fn filenode_relation(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
     };
     let snap = ctx.env.snapshot();
     let tablespace = if tablespace == 0 { snap.default_tablespace_of(ctx.env.database()) } else { tablespace };
-    let stored = snap.class_identity(filenode).is_some_and(|(_, _, kind)| kind.has_storage());
-    let found = stored && tablespace == relation_tablespace(ctx.env, filenode);
-    Ok(if found { Datum::Oid(filenode) } else { Datum::Null })
+    // A rewritten object is found by the file node it got; its OID names no file any more.
+    let rewritten = || {
+        snap.user_relations().find_map(|r| {
+            if r.filenode == filenode {
+                return Some(r.oid);
+            }
+            snap.indexes_of(r.oid).iter().find(|i| i.filenode == filenode).map(|i| i.oid)
+        })
+    };
+    let first = snap.filenode_of(filenode) == filenode
+        && snap.class_identity(filenode).is_some_and(|(_, _, kind)| kind.has_storage());
+    let owner = if first { Some(filenode) } else { rewritten().filter(|_| filenode != 0) };
+    Ok(match owner {
+        Some(oid) if tablespace == relation_tablespace(ctx.env, oid) => Datum::Oid(oid),
+        _ => Datum::Null,
+    })
 }
 
 /// The tablespace that holds the relation or index `oid`.

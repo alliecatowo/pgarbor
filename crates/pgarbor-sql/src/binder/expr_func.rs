@@ -320,7 +320,9 @@ pub fn bind_function_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<B
             return Ok(cast);
         }
     }
-    let resolved = match resolve_with(b, &cands, &name, arg_oids.clone(), names.clone(), variadic_kw, pos) {
+    // PG names a function it cannot resolve the way the call did, schema included.
+    let shown = schema.map_or_else(|| name.to_string(), |s| format!("{s}.{name}"));
+    let resolved = match resolve_with(b, &cands, &shown, arg_oids.clone(), names.clone(), variadic_kw, pos) {
         Ok(r) => r,
         Err(e) if e.sqlstate == SqlState::UNDEFINED_FUNCTION => {
             if schema.is_none() && !variadic_kw {
@@ -346,7 +348,7 @@ pub fn bind_function_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<B
     }
     match resolved.kind {
         ProcKind::Procedure => {
-            let sig = func::signature_string(b.env, &name, &arg_oids)?;
+            let sig = func::signature_string(b.env, &shown, &arg_oids)?;
             return Err(diag::with_position(
                 PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("{sig} is a procedure"))
                     .with_hint("To call a procedure, use CALL."),

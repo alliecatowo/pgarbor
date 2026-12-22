@@ -28,12 +28,12 @@
 use crate::extra_stmt::{AlterTablespaceAction, ExtraStatement, LargeObjectAction, RoutineSetting};
 use crate::ir::{BoundCreateTablespace, LargeObjectChange, MoveAllInTablespace};
 use pgarbor_catalog::ddl::tablespace::MovedKind;
-use pgarbor_catalog::model::{ObjClass, ObjectAddress};
+use pgarbor_catalog::model::ObjClass;
 use pgarbor_catalog::ddl::alter_column::ColumnAttribute;
 use pgarbor_catalog::ddl::function::FunctionChanges;
 use pgarbor_catalog::ddl::spec::{DomainConstraintSpec, RoleChanges, SeqBound, SequenceOptions};
 use pgarbor_catalog::ddl::typedef::EnumPosition;
-use pgarbor_catalog::model::{FuncKind, FuncVolatility, RelKind, TypeDef};
+use pgarbor_catalog::model::{FuncKind, FuncVolatility, ObjectAddress, RelKind, TypeDef};
 use pgarbor_catalog::snapshot::{ClassRef, UserTypeRef};
 use pgarbor_catalog::{errors, CatalogEnv, StoredExpr};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
@@ -50,6 +50,7 @@ use sqlparser::tokenizer::Span;
 
 use super::context::{Binder, ExprCtx};
 use super::ddl_objects::bind_sequence_options;
+use super::rights::require_owner;
 use super::stored;
 use super::types::resolve_data_type;
 use crate::diag;
@@ -779,6 +780,7 @@ fn lookup_matview(b: &mut Binder, if_exists: bool, name: &ObjectName) -> Result<
             if !matches!(r.kind, RelKind::MatView) {
                 return Err(errors::not_a(&qn.name, "materialized view"));
             }
+            require_owner(b, &ObjectAddress::relation(oid), None)?;
             Ok(Ok(oid))
         }
         Some(_) => Err(errors::not_a(&qn.name, "materialized view")),

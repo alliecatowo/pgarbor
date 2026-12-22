@@ -9,6 +9,7 @@ use pgarbor_types::catalog_data::ProcKind;
 use pgarbor_types::context::TypeEnv;
 use pgarbor_types::names::display_name;
 use crate::model::*;
+use crate::ownership::Written;
 use crate::txn::CatalogTxn;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 
@@ -47,7 +48,9 @@ impl<'a> CatalogTxn<'a> {
                 let env = self.env()?;
                 let addr = resolve_ext_object(&env, object, false)?
                     .ok_or_else(|| PgError::internal("COMMENT target not resolved"))?;
-                self.comment_on_ext(&addr, text.as_deref())
+                let written = object.written();
+                let written = written.as_ref().map(|(word, name)| Written { word: *word, name });
+                self.comment_on_ext(&addr, written, text.as_deref())
             }
             CreateOpFamily { name, method } => self.create_opfamily(name, method).map(|_| ()),
             AlterOpFamilyAdd { name, method, items } => self.alter_opfamily_add(name, method, items),
@@ -116,7 +119,10 @@ impl<'a> CatalogTxn<'a> {
 
     /// COMMENT ON for any address (extensibility kinds included): ownership as PG
     /// `check_object_ownership` (casts: owner of the source or target type).
-    pub fn comment_on_ext(&mut self, addr: &ObjectAddress, text: Option<&str>) -> Result<()> {
+    fn comment_on_ext(&mut self, addr: &ObjectAddress, written: Option<Written>, text: Option<&str>) -> Result<()> {
+        if let Some(written) = written {
+            self.require_owner_of(addr, written)?;
+        }
         match addr.class {
             ObjClass::Operator
             | ObjClass::OpClass
@@ -128,13 +134,7 @@ impl<'a> CatalogTxn<'a> {
             | ObjClass::ForeignDataWrapper
             | ObjClass::ForeignServer
             | ObjClass::Extension => {
-                if !addr.is_pinned() {
-                    self.require_owner(addr)?;
-                } else if !self.current_is_superuser_ext()? {
-                    let env = self.env()?;
-                    let (_, word, name) = env.ext_owner_word_name(addr).unwrap_or((0, "object", addr.oid.to_string()));
-                    return Err(crate::errors::must_be_owner(word, &name));
-                }
+                self.require_owner(addr)?;
                 let key = DescriptionKey { objoid: addr.oid, classoid: addr.class.classid(), objsubid: 0 };
                 self.set_description(key, text)
             }

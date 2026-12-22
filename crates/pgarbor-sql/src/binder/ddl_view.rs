@@ -32,7 +32,7 @@
 //! materialized view.`) — checked by the executor; `WITH NO DATA` + CONCURRENTLY 0A000.
 use std::collections::HashSet;
 
-use pgarbor_catalog::model::Persistence;
+use pgarbor_catalog::model::{acl_mode, Persistence};
 use pgarbor_catalog::ddl::spec::{ColumnSpec, ViewSpec};
 use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_catalog::{ObjClass, ObjectAddress, RelKind, StoredExpr};
@@ -41,6 +41,7 @@ use pgarbor_types::{oids, TypeId};
 use sqlparser::ast::{CreateTableOptions, CreateView, Expr, ObjectName, Query, SetExpr, SqlOption, Statement, Value};
 
 use super::context::Binder;
+use super::rights::require_maintain;
 use super::select::bind_subselect;
 use crate::deparse::query::{deparse_viewdef, query_casts, query_xml_names, view_dependencies};
 use crate::deparse::DeparseOptions;
@@ -290,21 +291,16 @@ pub fn bind_refresh_matview(b: &mut Binder, name: &ObjectName, concurrently: boo
         .snapshot()
         .relation(oid)
         .ok_or_else(|| PgError::internal("ddl_view: relation missing from catalog snapshot"))?;
-    match rel.kind {
-        RelKind::MatView => {}
-        // A table passes the callback and fails in ExecRefreshMatView (0A000 in PG 18.6).
-        RelKind::Table | RelKind::PartitionedTable => {
-            return Err(PgError::new(
-                SqlState::FEATURE_NOT_SUPPORTED,
-                format!("\"{}\" is not a materialized view", rel.name),
-            ))
-        }
-        _ => {
-            return Err(PgError::new(
-                SqlState::WRONG_OBJECT_TYPE,
-                format!("\"{}\" is not a table or materialized view", rel.name),
-            ))
-        }
+    if !matches!(rel.kind, RelKind::MatView | RelKind::Table | RelKind::PartitionedTable) {
+        return Err(PgError::new(
+            SqlState::WRONG_OBJECT_TYPE,
+            format!("\"{}\" is not a table or materialized view", rel.name),
+        ));
+    }
+    b.env.check_relation_privilege(rel, acl_mode::MAINTAIN)?;
+    // A table passes the callback and fails in ExecRefreshMatView (0A000 in PG 18.6).
+    if rel.kind != RelKind::MatView {
+        return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("\"{}\" is not a materialized view", rel.name)));
     }
     if concurrently && !with_data {
         return Err(PgError::new(

@@ -37,10 +37,10 @@
 //! Every object whose owner is in `old_roles` gets `new_owner`, in this order: schemas, relations
 //! (+ their indexes and owned sequences, which follow the table), types, functions, databases;
 //! each owner change rewrites that object's own ACL (`acl::aclnewowner`). Grants to or by
-//! `old_roles` on objects they do not own, and their default privileges, stay. Permission: superuser, or the privileges of both `old_roles` and `new_owner`
-//! (42501 `permission denied to reassign objects` DETAIL `Only roles with privileges of role "r"
-//! may reassign objects owned by it.`). Roles that own nothing are skipped. Pinned/builtin objects
-//! are never reassigned (owner `postgres` rows of system catalogs are not persisted).
+//! `old_roles` on objects they do not own, and their default privileges, stay. Permission: the privileges of
+//! `old_roles` and of `new_owner` (42501 `permission denied to reassign objects` DETAIL `Only roles with
+//! privileges of role "r" may reassign objects owned by it.`). Roles that own nothing are skipped. The objects of
+//! `postgres` and of the predefined roles belong to the system: naming such a role is 2BP01.
 //!
 //! ## DROP OWNED BY roles [CASCADE]
 //! Drops every object owned by the roles (through `drop_objects` with the given behavior, so dependent
@@ -48,6 +48,7 @@
 //! roles (`acl::revoke_privileges` per object, always cascading) and
 //! removes memberships they hold/granted (not the roles themselves). Owned schemas ARE dropped (as PG
 //! does); the database itself is never dropped. Permission as REASSIGN.
+use crate::ownership;
 use crate::acl::{aclnewowner, revoke_privileges, AclObject, AclRequest, RoleGraph};
 use crate::builtin;
 use crate::depend::{self, SharedDepKind};
@@ -66,18 +67,6 @@ struct AclSlot {
     kind: AclObject,
     name: String,
     acl: Option<Acl>,
-}
-
-/// PG `get_relkind_objtype` words used in ownership messages.
-fn relkind_word(kind: RelKind) -> &'static str {
-    match kind {
-        RelKind::Table | RelKind::PartitionedTable | RelKind::ForeignTable | RelKind::Toast => "table",
-        RelKind::View => "view",
-        RelKind::MatView => "materialized view",
-        RelKind::Index | RelKind::PartitionedIndex => "index",
-        RelKind::Sequence => "sequence",
-        RelKind::CompositeType => "type",
-    }
 }
 
 /// Name of a role for messages (XX000 when the OID is unknown).
@@ -122,30 +111,6 @@ fn ensure_column_live(snap: &CatalogSnapshot, addr: &ObjectAddress) -> Result<()
     }
 }
 
-/// 42501 `must be owner of <kind> <name>` for an address (used for the system-object rule).
-fn owner_error(snap: &CatalogSnapshot, addr: &ObjectAddress) -> PgError {
-    let (word, name): (&str, String) = match addr.class {
-        ObjClass::Relation => match snap.class_identity(addr.oid) {
-            Some((_, n, k)) => (relkind_word(k), n.to_string()),
-            None => ("table", addr.oid.to_string()),
-        },
-        ObjClass::Type => ("type", snap.type_obj(addr.oid).map(|t| t.name.clone()).unwrap_or_else(|| addr.oid.to_string())),
-        ObjClass::Namespace => {
-            ("schema", snap.namespace(addr.oid).map(|n| n.name.clone()).unwrap_or_else(|| addr.oid.to_string()))
-        }
-        ObjClass::Proc => ("function", snap.function(addr.oid).map(|f| f.name.clone()).unwrap_or_else(|| addr.oid.to_string())),
-        ObjClass::Database => {
-            ("database", snap.database(addr.oid).map(|d| d.name.clone()).unwrap_or_else(|| addr.oid.to_string()))
-        }
-        ObjClass::Tablespace => {
-            ("tablespace", snap.tablespace(addr.oid).map(|t| t.name.clone()).unwrap_or_else(|| addr.oid.to_string()))
-        }
-        ObjClass::Role => ("role", snap.role_name(addr.oid).map(str::to_string).unwrap_or_else(|| addr.oid.to_string())),
-        _ => ("object", addr.oid.to_string()),
-    };
-    errors::must_be_owner(word, &name)
-}
-
 impl<'a> CatalogTxn<'a> {
     /// COMMENT ON (module docs).
     // CONTRACT
@@ -158,8 +123,9 @@ impl<'a> CatalogTxn<'a> {
             ensure_column_live(&snap, addr)?;
         }
         self.require_owner(addr)?;
-        if addr.is_pinned() && !self.current_is_superuser(&snap) {
-            return Err(owner_error(&snap, addr));
+        // Roles have their own rule, which holds for predefined roles too.
+        if addr.is_pinned() && addr.class != ObjClass::Role && !self.current_is_superuser(&snap) {
+            return Err(ownership::not_owner(&self.env()?, addr, None)?);
         }
         // Empty text deletes the row (handled by set_description).
         self.set_description(key, text)
@@ -314,6 +280,7 @@ impl<'a> CatalogTxn<'a> {
                     | ExtObject::BuiltinRoutineAcl(_)
                     | ExtObject::BuiltinRelationAcl(_)
                     | ExtObject::BuiltinSchemaAcl(_)
+                    | ExtObject::BuiltinObjectAcl(_)
                     | ExtObject::DroppedBuiltin(_)
                     | ExtObject::TypeAcl(_)
                     | ExtObject::DefaultAcl(_)
@@ -465,6 +432,7 @@ impl<'a> CatalogTxn<'a> {
                     caller: item.grantor,
                     grantor: item.grantor,
                     privileges: item.privileges,
+                    all: true,
                     grantees: std::slice::from_ref(&item.grantee),
                     grant_option: false,
                     // Also under RESTRICT (PG `RemoveRoleFromObjectACL`).
@@ -474,11 +442,9 @@ impl<'a> CatalogTxn<'a> {
             }
             if working.as_ref() != Some(&original) {
                 if slot.addr.is_column() {
-                    let attnum = slot.addr.sub_id;
-                    self.update_relation(slot.addr.oid, |r| {
-                        if let Some(c) = r.columns.iter_mut().find(|c| i32::from(c.attnum) == attnum) {
-                            c.acl = working;
-                        }
+                    let attnum = slot.addr.sub_id as i16;
+                    self.update_relation_acl(slot.addr.oid, |r| {
+                        r.set_column_acl(attnum, working);
                         Ok(())
                     })?;
                 } else {
@@ -519,29 +485,38 @@ impl<'a> CatalogTxn<'a> {
             .or_else(|| d.indexes.get(&oid).map(|i| i.owner))
     }
 
-    /// Permission for REASSIGN OWNED (`new_owner = Some`) and DROP OWNED (`None`): superuser, or the
-    /// current role has the privileges of every old role and of the new owner.
+    /// Permission for REASSIGN OWNED (`new_owner = Some`) and DROP OWNED (`None`): the current role has the
+    /// privileges of every old role and of the new owner.
+    ///
+    /// The objects of the bootstrap superuser and of the predefined roles belong to the system.
     fn check_reassign_permission(&mut self, old_roles: &[Oid], new_owner: Option<Oid>) -> Result<()> {
         let env = self.env()?;
         let snap = env.snapshot();
         let cur = self.current_user();
         let graph = RoleGraph::build(snap, env.database())?;
-        if graph.is_superuser(cur) {
-            return Ok(());
-        }
+        let verb = if new_owner.is_some() { "reassign" } else { "drop" };
+        let denied = |detail: String| {
+            Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("permission denied to {verb} objects")).with_detail(detail))
+        };
         for &old in old_roles {
             if !graph.has_privs_of_role(cur, old)? {
                 let name = role_name(snap, old)?;
-                let verb = if new_owner.is_some() { "reassign" } else { "drop" };
-                return Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("permission denied to {verb} objects"))
-                    .with_detail(format!("Only roles with privileges of role \"{name}\" may {verb} objects owned by it.")));
+                return denied(format!("Only roles with privileges of role \"{name}\" may {verb} objects owned by it."));
             }
         }
         if let Some(new) = new_owner {
             if !graph.has_privs_of_role(cur, new)? {
                 let name = role_name(snap, new)?;
-                return Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, "permission denied to reassign objects")
-                    .with_detail(format!("Only roles with privileges of role \"{name}\" may reassign objects to it.")));
+                return denied(format!("Only roles with privileges of role \"{name}\" may reassign objects to it."));
+            }
+        }
+        for &old in old_roles {
+            if ObjectAddress::new(ObjClass::Role, old).is_pinned() {
+                let verb = if new_owner.is_some() { "reassign ownership of" } else { "drop" };
+                return Err(PgError::new(
+                    SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+                    format!("cannot {verb} objects owned by role {} because they are required by the database system", role_name(snap, old)?),
+                ));
             }
         }
         Ok(())
@@ -569,8 +544,8 @@ impl<'a> CatalogTxn<'a> {
     fn column_acl_slot(&self, snap: &CatalogSnapshot, addr: &ObjectAddress) -> Option<AclSlot> {
         let stored = self.data().relations.get(&addr.oid);
         let r = stored.or_else(|| snap.relation(addr.oid))?;
-        let c = r.columns.iter().find(|c| i32::from(c.attnum) == addr.sub_id && !c.dropped)?;
-        Some(AclSlot { addr: *addr, owner: r.owner, kind: AclObject::Column, name: c.name.clone(), acl: c.acl.clone() })
+        let (name, acl) = r.column_acl(addr.sub_id as i16)?;
+        Some(AclSlot { addr: *addr, owner: r.owner, kind: AclObject::Column, name: name.to_string(), acl: acl.cloned() })
     }
 
     fn acl_slot(&self, snap: &CatalogSnapshot, addr: &ObjectAddress) -> Option<AclSlot> {
@@ -604,10 +579,24 @@ impl<'a> CatalogTxn<'a> {
                 let db = d.databases.get(&addr.oid)?;
                 (db.owner, AclObject::Database, db.name.clone(), db.acl.clone())
             }
+            ObjClass::Language => {
+                let l = snap.language(addr.oid)?;
+                (l.owner, AclObject::Language, l.name, l.acl)
+            }
             ObjClass::Tablespace => {
                 let t = snap.tablespace(addr.oid)?;
                 (t.owner, AclObject::Tablespace, t.name.clone(), t.acl.clone())
             }
+            ObjClass::ForeignDataWrapper => match d.ext.get(&addr.oid)? {
+                ExtObject::ForeignDataWrapper(w) => {
+                    (w.owner, AclObject::ForeignDataWrapper, w.name.clone(), w.acl.clone())
+                }
+                _ => return None,
+            },
+            ObjClass::ForeignServer => match d.ext.get(&addr.oid)? {
+                ExtObject::ForeignServer(s) => (s.owner, AclObject::ForeignServer, s.name.clone(), s.acl.clone()),
+                _ => return None,
+            },
             ObjClass::ParameterAcl => {
                 let p = d.parameter_acls.get(&addr.oid)?;
                 (builtin::BOOTSTRAP_SUPERUSER, AclObject::Parameter, p.name.clone(), Some(p.acl.clone()))
@@ -656,6 +645,12 @@ impl<'a> CatalogTxn<'a> {
                 d.acl = acl;
                 Ok(())
             }),
+            ObjClass::Language => {
+                let language = self.snapshot()?.language(addr.oid);
+                let mut language = language.ok_or_else(|| errors::cache_lookup_failed("language", addr.oid))?;
+                language.acl = acl;
+                self.put_ext(ExtObject::Language(language))
+            }
             ObjClass::Tablespace => self.update_tablespace(addr.oid, |t| {
                 t.acl = acl;
                 Ok(())
@@ -664,6 +659,18 @@ impl<'a> CatalogTxn<'a> {
                 let name = self.data().parameter_acls.get(&addr.oid).map(|p| p.name.clone());
                 let name = name.ok_or_else(|| errors::cache_lookup_failed("parameter ACL", addr.oid))?;
                 self.store_parameter_acl(Some(addr.oid), name, acl)
+            }
+            ObjClass::Language | ObjClass::Tablespace | ObjClass::ForeignDataWrapper | ObjClass::ForeignServer => {
+                match self.ext_object(addr.oid) {
+                    Some(ExtObject::Language(l)) => self.put_ext(ExtObject::Language(Language { acl, ..l })),
+                    Some(ExtObject::ForeignDataWrapper(w)) => {
+                        self.put_ext(ExtObject::ForeignDataWrapper(ForeignDataWrapper { acl, ..w }))
+                    }
+                    Some(ExtObject::ForeignServer(s)) => {
+                        self.put_ext(ExtObject::ForeignServer(ForeignServer { acl, ..s }))
+                    }
+                    _ => self.store_builtin_object_acl(addr.class, addr.oid, acl),
+                }
             }
             _ => Ok(()),
         }

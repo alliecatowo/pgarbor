@@ -8,12 +8,14 @@ use pgarbor_catalog::ddl::ext_spec::*;
 use pgarbor_catalog::ddl::foreign::{ForeignDdl, ForeignKind, MappingUser, OptionChange};
 use pgarbor_catalog::ddl::statistics::wrong_relation_kind;
 use pgarbor_catalog::model::{ObjClass, ObjectAddress, RelKind};
+use pgarbor_catalog::ownership::Written;
 use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::names::TypeName;
 use sqlparser::ast::{ArgMode, DataType, Expr, Ident, ObjectName, ObjectNamePart, OperateFunctionArg};
 
 use super::context::{Binder, ExprCtx};
+use super::rights::require_owner;
 use super::stored;
 use super::types::data_type_to_type_name;
 use crate::ext_stmt::*;
@@ -883,8 +885,14 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
                 ObjectRef::Relation { keyword, name } if keyword == "FOREIGN TABLE" => {
                     return Err(comment_foreign_table(b, name)?);
                 }
-                ObjectRef::Policy { .. } | ObjectRef::Named { .. } => {
-                    Some(ExtObjRef::Address(comment_address(b, object)?))
+                ObjectRef::Policy { .. } => Some(ExtObjRef::Address(comment_address(b, object)?)),
+                ObjectRef::Named { name, .. } => {
+                    let addr = comment_address(b, object)?;
+                    if matches!(addr.class, ObjClass::TsConfig | ObjClass::TsDictionary) {
+                        let written = qname(b, name)?.display();
+                        require_owner(b, &addr, Some(Written::as_named(&written)))?;
+                    }
+                    Some(ExtObjRef::Address(addr))
                 }
                 // PostgreSQL reports no cursor position for the objects COMMENT ON looks up.
                 _ => ext_obj_ref(b, object).map_err(super::ddl_drop::drop_comment_position)?,

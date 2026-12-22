@@ -49,7 +49,7 @@
 use crate::builtin;
 use crate::ddl::function::format_signature;
 use crate::env::CatalogEnv;
-use crate::model::{ObjClass, ObjectAddress, RelKind};
+use crate::model::{ObjClass, ObjectAddress, RelKind, SYSTEM_COLUMNS};
 use pgarbor_common::{Oid, Result};
 use pgarbor_types::catalog_data::{self, ProcKind};
 use pgarbor_types::names::format_type;
@@ -262,15 +262,7 @@ fn column_word(kind: RelKind) -> &'static str {
 
 /// PG system attribute names (`SelfItemPointerAttributeNumber` etc.).
 fn system_column_name(attnum: i16) -> Option<&'static str> {
-    match attnum {
-        -1 => Some("ctid"),
-        -2 => Some("xmin"),
-        -3 => Some("cmin"),
-        -4 => Some("xmax"),
-        -5 => Some("cmax"),
-        -7 => Some("tableoid"),
-        _ => None,
-    }
+    SYSTEM_COLUMNS.iter().find(|(n, _)| *n == attnum).map(|(_, name)| *name)
 }
 
 /// `get_attname`: the name of a live column (or index column) of `rel`; None for dropped or

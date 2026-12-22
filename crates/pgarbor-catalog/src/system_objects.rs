@@ -42,7 +42,7 @@ static INDEXES: LazyLock<Vec<Index>> = LazyLock::new(|| {
                     })
                 })
                 .collect::<Vec<_>>();
-            Some(Index {
+            Some(Index { filenode: 0,
                 oid: system.oid,
                 name: index.name.to_string(),
                 namespace: PG_CATALOG,

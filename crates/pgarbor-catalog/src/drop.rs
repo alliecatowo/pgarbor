@@ -804,9 +804,9 @@ mod tests {
         let columns = (1..=ncols)
             .map(|i| Column::new(i, if i == 1 { "a" } else { "b" }, TypeId::INT4, 0))
             .collect::<Vec<_>>();
-        Relation {
+        Relation { filenode: 0,
             tablespace: 0,
-            had_subclass: false, had_index: false, had_trigger: false,
+            had_subclass: false, had_index: false, had_trigger: false, system_acls: Vec::new(),
             oid,
             name: name.to_string(),
             namespace: NS,
@@ -870,7 +870,7 @@ mod tests {
     }
 
     fn index() -> Index {
-        Index {
+        Index { filenode: 0,
             tablespace: 0,
             oid: IDX,
             name: "t_a_key".to_string(),

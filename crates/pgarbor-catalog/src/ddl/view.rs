@@ -43,7 +43,7 @@
 //! requires a unique index (55000 `cannot refresh materialized view "public.mv" concurrently` HINT
 //! `Create a unique index with no WHERE clause on one or more columns of the materialized view.`)
 //! and a populated matview (55000 `CONCURRENTLY cannot be used when the materialized view is not
-//! populated`) - checked by `check_refresh_concurrently`.
+//! populated`) - checked by `check_refresh_concurrently`. The MAINTAIN right is the caller's to check.
 //!
 //! Column defaults on views (`ALTER VIEW v ALTER COLUMN c SET DEFAULT`, used by auto-updatable
 //! views) go through `alter_column::set_column_default`, which accepts views.
@@ -54,6 +54,7 @@ use crate::env::CatalogEnv;
 use crate::errors;
 use crate::model::*;
 use crate::naming;
+use crate::ownership;
 use crate::snapshot::ClassRef;
 use crate::txn::CatalogTxn;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
@@ -357,8 +358,8 @@ impl<'a> CatalogTxn<'a> {
         let array_type_name = if array_name == naming::array_type_name(&spec.name) { None } else { Some(array_name) };
 
         let kind = if spec.materialized { RelKind::MatView } else { RelKind::View };
-        let relation = Relation {
-    had_subclass: false, had_index: false, had_trigger: false,
+        let relation = Relation { filenode: 0,
+    had_subclass: false, had_index: false, had_trigger: false, system_acls: Vec::new(),
             oid,
             name: spec.name.clone(),
             namespace: spec.namespace,
@@ -448,7 +449,7 @@ impl<'a> CatalogTxn<'a> {
         let rel = snap.relation(matview).ok_or_else(|| errors::cache_lookup_failed("relation", matview))?;
         matview_kind_check(rel)?;
         let index_oids: Vec<Oid> = snap.indexes_of(matview).iter().map(|ix| ix.oid).collect();
-        self.require_owner(&ObjectAddress::relation(matview))?;
+        ownership::require_maintain(&self.env()?, matview)?;
 
         self.update_relation(matview, move |r| set_populated(r, with_data))?;
         if with_data {

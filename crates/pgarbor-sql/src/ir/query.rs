@@ -196,6 +196,38 @@ pub struct RangeEntry {
     pub access: AccessNeeded,
 }
 
+impl RangeEntry {
+    /// The table that a sub-select put in its place for row-level security stands for, under the same attribute
+    /// numbers; the entry itself otherwise. References to its columns bind as references to the table.
+    pub fn table(&self) -> &RangeEntry {
+        match &self.kind {
+            RangeKind::Subquery { query } if self.access.rls_wrapper => match &query.body {
+                QueryBody::Select(sel) => sel.range_table.first().unwrap_or(self),
+                _ => self,
+            },
+            _ => self,
+        }
+    }
+
+    /// The stored relation whose rows these are. With row security a sub-select stands for it, whose columns are
+    /// those of the table.
+    pub fn table_oid(&self) -> Option<pgarbor_common::Oid> {
+        match &self.kind {
+            RangeKind::Relation { oid, .. } => Some(*oid),
+            RangeKind::Subquery { query } if self.access.rls_wrapper => match &query.body {
+                QueryBody::Select(sel) => sel.range_table.first().and_then(RangeEntry::table_oid),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The table, view or sequence that the statement names here.
+    pub fn relation_oid(&self) -> Option<pgarbor_common::Oid> {
+        self.access.view.or_else(|| self.table_oid()).filter(|oid| *oid != 0)
+    }
+}
+
 /// Built-in tablesample methods.
 // CONTRACT
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

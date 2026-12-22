@@ -167,6 +167,10 @@ pub struct Index {
     /// `reltablespace`; 0 = the default tablespace of the database.
     #[serde(default, skip_serializing_if = "super::relation::no_tablespace")]
     pub tablespace: Oid,
+    /// `relfilenode` of storage a rewrite has replaced (REINDEX, CLUSTER, VACUUM FULL); 0 while the
+    /// first one, which is the OID, remains.
+    #[serde(default, skip_serializing_if = "crate::model::no_filenode")]
+    pub filenode: Oid,
 }
 
 /// The stages of an index that queries cannot use: a concurrent build or removal is at work on it, or

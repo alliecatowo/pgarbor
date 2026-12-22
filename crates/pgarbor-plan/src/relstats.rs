@@ -354,6 +354,77 @@ impl<'a> RelEstimate<'a> {
         })
     }
 
+    /// `get_variable_numdistinct` for a join key, and whether the number is only the default.
+    fn key_distinct(&self, attnum: i16) -> (f64, bool) {
+        let counted = self.known_distinct(attnum).is_some() || self.tuples < DEFAULT_DISTINCT;
+        (self.distinct(attnum), !counted)
+    }
+
+    /// Whether a unique index leaves at most one row for given values of `columns`
+    /// (`relation_has_unique_index_for`).
+    pub fn allows_one_row(&self, columns: &[i16]) -> bool {
+        self.env.snapshot().indexes_of(self.table).iter().any(|i| {
+            let covered = |k: &pgarbor_catalog::model::IndexKey| k.column.is_some_and(|c| columns.contains(&c));
+            i.unique && i.valid && i.immediate && i.predicate.is_none() && i.key_columns().iter().all(covered)
+        })
+    }
+
+    /// The share of the rows in the bucket of a value of `attnum`, for a table hashed into `buckets` buckets by it
+    /// (`estimate_hash_bucket_stats`). `rows` of the table's rows are left by its own conditions.
+    pub fn bucket_share(&self, attnum: i16, rows: f64, buckets: f64) -> f64 {
+        let stats = self.column(attnum);
+        let most = stats.and_then(|s| s.slot(KIND_MCV)).and_then(|s| s.numbers.first()).map_or(0.0, |f| f64::from(*f));
+        let (distinct, default) = self.key_distinct(attnum);
+        if default {
+            return most.max(0.1);
+        }
+        let present = 1.0 - stats.map_or(0.0, |s| f64::from(s.null_frac));
+        let average = present / distinct;
+        let left = clamp_rows(distinct * rows / self.tuples.max(1.0));
+        let share = 1.0 / left.min(buckets);
+        let share = if average > 0.0 && most > average { share * most / average } else { share };
+        share.clamp(1.0e-6, 1.0)
+    }
+
+    /// Selectivity of `self.a = other.b` (`eqjoinsel_inner`).
+    pub fn join_selectivity(&self, a: i16, other: &RelEstimate, b: i16) -> f64 {
+        let ((da, _), (db, _)) = (self.key_distinct(a), other.key_distinct(b));
+        let (sa, sb) = (self.column(a), other.column(b));
+        let nulls = |s: Option<&ColumnStats>| s.map_or(0.0, |s| f64::from(s.null_frac));
+        let (na, nb) = (nulls(sa), nulls(sb));
+        let (Some(ma), Some(mb)) = (sa.and_then(|s| s.slot(KIND_MCV)), sb.and_then(|s| s.slot(KIND_MCV))) else {
+            return ((1.0 - na) * (1.0 - nb) / da.max(db)).clamp(0.0, 1.0);
+        };
+        // Match the most common values with each other, and spread the rest.
+        let mut taken = vec![false; mb.numbers.len().min(mb.values.len())];
+        let (mut both, mut matched_a, mut matched_b, mut unmatched_a, mut matches) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        for (value, share) in ma.values.iter().zip(&ma.numbers) {
+            let share = f64::from(*share);
+            let at = (0..taken.len()).find(|i| !taken[*i] && order(value, &mb.values[*i]) == Some(Ordering::Equal));
+            let Some(i) = at else {
+                unmatched_a += share;
+                continue;
+            };
+            taken[i] = true;
+            matches += 1.0;
+            matched_a += share;
+            matched_b += f64::from(mb.numbers[i]);
+            both += share * f64::from(mb.numbers[i]);
+        }
+        let unmatched_b: f64 = (0..taken.len()).filter(|i| !taken[*i]).map(|i| f64::from(mb.numbers[i])).sum();
+        let other_a = (1.0 - na - matched_a - unmatched_a).clamp(0.0, 1.0);
+        let other_b = (1.0 - nb - matched_b - unmatched_b).clamp(0.0, 1.0);
+        let one_way = |unmatched: f64, rest: f64, d: f64, common: usize, their_unmatched: f64, their_rest: f64| {
+            let common = common as f64;
+            let first = if d > common { unmatched * their_rest / (d - common) } else { 0.0 };
+            let second = if d > matches { rest * (their_rest + their_unmatched) / (d - matches) } else { 0.0 };
+            both + first + second
+        };
+        let from_a = one_way(unmatched_a, other_a, db, taken.len(), unmatched_b, other_b);
+        let from_b = one_way(unmatched_b, other_b, da, ma.numbers.len(), unmatched_a, other_a);
+        from_a.min(from_b).clamp(0.0, 1.0)
+    }
+
     /// Selectivity of `column = value` (`var_eq_const`, `var_eq_non_const` when the value is not known).
     fn equal(&self, attnum: i16, value: Option<&Datum>) -> f64 {
         if value.is_some_and(Datum::is_null) {

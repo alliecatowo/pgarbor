@@ -473,7 +473,11 @@ fn relation_class_cols(snap: &CatalogSnapshot, rel: &Relation) -> ClassCols {
         c.reltuples = stats.tuples;
         c.relallvisible = stats.all_visible;
     }
-    c.relfilenode = if rel.kind.has_storage() { rel.oid } else { 0 };
+    c.relfilenode = match rel.kind.has_storage() {
+        false => 0,
+        true if rel.filenode != 0 => rel.filenode,
+        true => rel.oid,
+    };
     c.relpersistence = rel.persistence.as_char();
     c.reltablespace = rel.tablespace;
     c.relnatts = count16(rel.columns.len());
@@ -522,7 +526,7 @@ fn index_class_cols(snap: &CatalogSnapshot, idx: &Index) -> ClassCols {
     c.relhassubclass = partitioned && !snap.partition_children(idx.oid).is_empty();
     c.relam = idx.am_oid();
     // A partitioned index has no storage.
-    c.relfilenode = if partitioned { 0 } else { idx.oid };
+    c.relfilenode = if partitioned { 0 } else { snap.filenode_of(idx.oid) };
     // An index created on an empty table has its first pages.
     c.relpages = if partitioned { 0 } else { index_pages(idx.method, 0, 0) };
     c.reltuples = if idx.method == IndexMethod::Brin && !partitioned { 1.0 } else { 0.0 };
@@ -740,9 +744,9 @@ mod tests {
     }
 
     fn relation(oid: Oid, name: &str, kind: RelKind, ncols: i16) -> Relation {
-        Relation {
+        Relation { filenode: 0,
             tablespace: 0,
-            had_subclass: false, had_index: false, had_trigger: false,
+            had_subclass: false, had_index: false, had_trigger: false, system_acls: Vec::new(),
             oid,
             name: name.to_string(),
             namespace: 2200,
@@ -806,7 +810,7 @@ mod tests {
         });
         let mut unlogged = relation(16387, "u", RelKind::Table, 1);
         unlogged.persistence = Persistence::Unlogged;
-        let index = Index {
+        let index = Index { filenode: 0,
             tablespace: 0,
             oid: 16388,
             name: "t_c1_idx".to_string(),

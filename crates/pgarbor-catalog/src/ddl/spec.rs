@@ -695,6 +695,14 @@ pub struct MembershipSpec {
     pub set_option: Option<bool>,
 }
 
+/// The option a `REVOKE <option> OPTION FOR role FROM member` clears. The membership itself stays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MembershipOption {
+    Admin,
+    Inherit,
+    Set,
+}
+
 /// What to do about stored data, reported to the executor after DDL (`DdlOutcome::follow_ups`).
 /// The catalog never touches relation data keys or sequence state (spaces it does not own).
 // CONTRACT

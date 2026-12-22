@@ -137,6 +137,13 @@ fn lookup_agg_function(env: &CatalogEnv, name: &QName, input: &[Oid], variadic: 
 }
 
 impl<'a> CatalogTxn<'a> {
+    /// A support function of a new aggregate, which its creator must be able to execute.
+    fn lookup_agg_function(&mut self, env: &CatalogEnv, name: &QName, input: &[Oid], variadic: Oid) -> Result<(Oid, Oid)> {
+        let found = lookup_agg_function(env, name, input, variadic)?;
+        self.require_function_execute(found.0)?;
+        Ok(found)
+    }
+
     /// CREATE [OR REPLACE] AGGREGATE (`DefineAggregate` + `AggregateCreate`).
     pub fn create_aggregate(
         &mut self,
@@ -405,7 +412,7 @@ impl<'a> CatalogTxn<'a> {
         } else {
             fn_args.extend_from_slice(&arg_types);
         }
-        let (transfn_oid, rettype) = lookup_agg_function(&env, &transfn, &fn_args, variadic)?;
+        let (transfn_oid, rettype) = self.lookup_agg_function(&env, &transfn, &fn_args, variadic)?;
         if rettype != trans {
             return Err(PgError::new(
                 SqlState::DATATYPE_MISMATCH,
@@ -426,7 +433,7 @@ impl<'a> CatalogTxn<'a> {
         if let Some(m) = &mtransfn {
             let mut a = fn_args.clone();
             a[0] = mtrans;
-            let (o, r) = lookup_agg_function(&env, m, &a, variadic)?;
+            let (o, r) = self.lookup_agg_function(&env, m, &a, variadic)?;
             if r != mtrans {
                 return Err(PgError::new(
                     SqlState::DATATYPE_MISMATCH,
@@ -449,7 +456,7 @@ impl<'a> CatalogTxn<'a> {
         if let Some(m) = &minvtransfn {
             let mut a = fn_args.clone();
             a[0] = mtrans;
-            let (o, r) = lookup_agg_function(&env, m, &a, variadic)?;
+            let (o, r) = self.lookup_agg_function(&env, m, &a, variadic)?;
             if r != mtrans {
                 return Err(PgError::new(
                     SqlState::DATATYPE_MISMATCH,
@@ -477,7 +484,7 @@ impl<'a> CatalogTxn<'a> {
         let finaltype = match &finalfn {
             Some(f) => {
                 let (a, v) = final_args(trans, finalextra);
-                let (o, r) = lookup_agg_function(&env, f, &a, v)?;
+                let (o, r) = self.lookup_agg_function(&env, f, &a, v)?;
                 if finalextra && func_is_strict(&env, o) {
                     return e("final function with extra arguments must not be declared STRICT");
                 }
@@ -488,7 +495,7 @@ impl<'a> CatalogTxn<'a> {
         };
         let mut combinefn_oid = 0;
         if let Some(c) = &combinefn {
-            let (o, r) = lookup_agg_function(&env, c, &[trans, trans], 0)?;
+            let (o, r) = self.lookup_agg_function(&env, c, &[trans, trans], 0)?;
             if r != trans {
                 return Err(PgError::new(
                     SqlState::DATATYPE_MISMATCH,
@@ -502,7 +509,7 @@ impl<'a> CatalogTxn<'a> {
         }
         let mut serialfn_oid = 0;
         if let Some(s) = &serialfn {
-            let (o, r) = lookup_agg_function(&env, s, &[oids::INTERNAL], 0)?;
+            let (o, r) = self.lookup_agg_function(&env, s, &[oids::INTERNAL], 0)?;
             if r != BYTEA {
                 return Err(PgError::new(
                     SqlState::DATATYPE_MISMATCH,
@@ -513,7 +520,7 @@ impl<'a> CatalogTxn<'a> {
         }
         let mut deserialfn_oid = 0;
         if let Some(s) = &deserialfn {
-            let (o, r) = lookup_agg_function(&env, s, &[BYTEA, oids::INTERNAL], 0)?;
+            let (o, r) = self.lookup_agg_function(&env, s, &[BYTEA, oids::INTERNAL], 0)?;
             if r != oids::INTERNAL {
                 return Err(PgError::new(
                     SqlState::DATATYPE_MISMATCH,
@@ -534,7 +541,7 @@ impl<'a> CatalogTxn<'a> {
             let r = match &mfinalfn {
                 Some(f) => {
                     let (a, v) = final_args(mtrans, mfinalextra);
-                    let (o, r) = lookup_agg_function(&env, f, &a, v)?;
+                    let (o, r) = self.lookup_agg_function(&env, f, &a, v)?;
                     if mfinalextra && func_is_strict(&env, o) {
                         return e("final function with extra arguments must not be declared STRICT");
                     }

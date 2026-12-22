@@ -13,6 +13,7 @@
 //!
 //! Plain data. New fields must be `#[serde(default)]`.
 use super::common::{Acl, ObjectAddress};
+use super::relation::Relation;
 use pgarbor_common::Oid;
 use serde::{Deserialize, Serialize};
 
@@ -352,6 +353,19 @@ pub struct BuiltinRelationAcl {
     pub columns: Vec<(i16, Acl)>,
 }
 
+impl BuiltinRelationAcl {
+    /// Replace the ACLs that `relation` has from initdb.
+    pub fn apply_to(&self, relation: &mut Relation) {
+        relation.acl = self.acl.clone();
+        for column in &mut relation.columns {
+            column.acl = None;
+        }
+        for (attnum, acl) in &self.columns {
+            relation.set_column_acl(*attnum, Some(acl.clone()));
+        }
+    }
+}
+
 /// `typacl` of a type without a stored `pg_type` row: a built-in type, or the row type of a relation (composite
 /// types included). There is no entry while the ACL is the default one.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -366,6 +380,16 @@ pub struct TypeAcl {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuiltinSchemaAcl {
     /// The schema's `pg_namespace` OID.
+    pub oid: Oid,
+    pub acl: Acl,
+}
+
+/// `lanacl` or `spcacl` of a built-in language or tablespace that GRANT or REVOKE changed. The rest of its
+/// row stays compiled in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuiltinObjectAcl {
+    /// `Language` or `Tablespace`.
+    pub class: super::ObjClass,
     pub oid: Oid,
     pub acl: Acl,
 }
@@ -421,6 +445,8 @@ pub enum ExtObject {
     // Appended last (persisted encoding).
     BuiltinRelationAcl(BuiltinRelationAcl),
     BuiltinSchemaAcl(BuiltinSchemaAcl),
+    // Appended after BuiltinSchemaAcl (persisted encoding).
+    BuiltinObjectAcl(BuiltinObjectAcl),
 }
 
 /// The `pg_db_role_setting` rows that neither a role nor a database holds: all roles in all
@@ -466,6 +492,7 @@ impl ExtObject {
             ExtObject::BuiltinNamed(b) => b.oid,
             ExtObject::BuiltinRelationAcl(a) => a.oid,
             ExtObject::BuiltinSchemaAcl(a) => a.oid,
+            ExtObject::BuiltinObjectAcl(a) => a.oid,
         }
     }
     /// The object that the value describes; `None` for entries that are not objects of their own.
@@ -478,6 +505,7 @@ impl ExtObject {
             // Keyed by the OID of the built-in routine whose ACL it replaces.
             ExtObject::BuiltinRoutineAcl(_) => ObjClass::Proc,
             ExtObject::BuiltinSchemaAcl(_) => ObjClass::Namespace,
+            ExtObject::BuiltinObjectAcl(a) => a.class,
             ExtObject::TypeAcl(_) => ObjClass::Type,
             ExtObject::OpFamily(_) => ObjClass::OpFamily,
             ExtObject::BuiltinNamed(b) if b.family => ObjClass::OpFamily,

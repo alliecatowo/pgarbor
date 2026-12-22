@@ -206,9 +206,6 @@ fn shdepend_rows(snapshot: &CatalogSnapshot, schema: &'static SystemRel) -> Resu
             continue;
         }
         for dep in depend::role_dependencies(snapshot, role)? {
-            if dep.object.is_pinned() {
-                continue;
-            }
             let (objsubid, deptype) = match dep.kind {
                 SharedDepKind::Owner => (0, b'o'),
                 SharedDepKind::Acl => (dep.object.sub_id, b'a'),
