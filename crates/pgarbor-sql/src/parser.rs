@@ -5579,6 +5579,10 @@ pub const RESET_COLUMN_OPTIONS_MARKER: &str = "\0pgarbor alter reset options";
 /// "<marker>"`; for the former `q` or `u` (the name was quoted or not) and the index name follow.
 pub const CLUSTER_MARKER: &str = "\0pgarbor cluster";
 
+/// `[NO] INHERIT parent` inside a subcommand list, written the same way; `i` (inherit) or `n` (no
+/// inherit) and the parent's name follow.
+pub const INHERIT_MARKER: &str = "\0pgarbor inherit";
+
 fn alter_marker(name: &str, span: Span) -> TokenWithSpan {
     TokenWithSpan::new(Token::Word(Word { value: name.to_string(), quote_style: Some('"'), keyword: Keyword::NoKeyword }), span)
 }
@@ -5657,6 +5661,67 @@ fn cluster_alter_at(toks: &[TokenWithSpan], i: usize) -> Option<(usize, Vec<Toke
     Some((last, out))
 }
 
+/// `[NO] INHERIT parent` as a whole subcommand of a list, starting at token `i`.
+fn inherit_alter_at(toks: &[TokenWithSpan], i: usize) -> Option<(usize, Vec<TokenWithSpan>)> {
+    let word = |k: usize, w: &str| toks.get(k).and_then(|t| bare_word(&t.token)).as_deref() == Some(w);
+    let no = word(i, "NO");
+    let keyword = if no { next_significant(toks, i + 1)? } else { i };
+    if !word(keyword, "INHERIT") {
+        return None;
+    }
+    // A subcommand starts after a comma or after the table's name.
+    let before: Vec<usize> = (0..i).filter(|&k| !matches!(toks[k].token, Token::Whitespace(_))).collect();
+    let starts_list = || {
+        let mut k = 2;
+        if before.get(k).is_some_and(|&t| word(t, "IF")) {
+            k += 2;
+        }
+        if before.get(k).is_some_and(|&t| word(t, "ONLY")) {
+            k += 1;
+        }
+        k += 1;
+        while before.get(k).is_some_and(|&t| matches!(toks[t].token, Token::Period)) {
+            k += 2;
+        }
+        if before.get(k).is_some_and(|&t| matches!(toks[t].token, Token::Mul)) {
+            k += 1;
+        }
+        k == before.len()
+    };
+    if !before.last().is_some_and(|&t| matches!(toks[t].token, Token::Comma)) && !starts_list() {
+        return None;
+    }
+    let mut last = next_significant(toks, keyword + 1)?;
+    let mut parent = String::new();
+    loop {
+        let Token::Word(w) = &toks.get(last)?.token else { return None };
+        parent.push_str(&w.to_string());
+        match next_significant(toks, last + 1).filter(|&k| matches!(toks.get(k).map(|t| &t.token), Some(Token::Period))) {
+            Some(dot) => {
+                parent.push('.');
+                last = next_significant(toks, dot + 1)?;
+            }
+            None => break,
+        }
+    }
+    let ends = next_significant(toks, last + 1)
+        .and_then(|k| toks.get(k))
+        .is_none_or(|t| matches!(t.token, Token::Comma | Token::SemiColon | Token::EOF));
+    if !ends {
+        return None;
+    }
+    let span = toks[i].span;
+    let space = || TokenWithSpan::new(Token::Whitespace(sqlparser::tokenizer::Whitespace::Space), span);
+    let out = vec![
+        TokenWithSpan::new(Token::make_keyword("VALIDATE"), span),
+        space(),
+        TokenWithSpan::new(Token::make_keyword("CONSTRAINT"), span),
+        space(),
+        alter_marker(&format!("{INHERIT_MARKER}{}{parent}", if no { 'n' } else { 'i' }), span),
+    ];
+    Some((last, out))
+}
+
 /// Rewrite the expression subcommands of `ALTER TABLE` (see the marker constants) into
 /// `SET DEFAULT <marker>(e)` and `SET DEFAULT <marker>()`. Every other statement is unchanged.
 fn mark_expression_alters(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
@@ -5669,7 +5734,7 @@ fn mark_expression_alters(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec
     while i < toks.len() {
         let marked = match column_options_at(toks, i, src)? {
             Some(marked) => Some(marked),
-            None => expression_alter_at(toks, i).or_else(|| cluster_alter_at(toks, i)).or_else(|| identity_alter_at(toks, i)),
+            None => expression_alter_at(toks, i).or_else(|| cluster_alter_at(toks, i)).or_else(|| inherit_alter_at(toks, i)).or_else(|| identity_alter_at(toks, i)),
         };
         match marked {
             Some((last, replacement)) => {

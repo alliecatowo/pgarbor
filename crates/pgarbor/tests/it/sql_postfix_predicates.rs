@@ -94,3 +94,20 @@ fn conflict_targets_take_operator_classes_and_collations() {
         assert_eq!(err.sqlstate.code(), code, "{target}");
     }
 }
+
+#[test]
+fn inherit_is_a_subcommand_like_any_other() {
+    let (_db, mut s) = setup();
+    for sql in [
+        "CREATE TABLE p(a int)",
+        "CREATE TABLE c(a int)",
+        "ALTER TABLE c * INHERIT p",
+        "ALTER TABLE c NO INHERIT p, ADD COLUMN inherit int",
+        "ALTER TABLE ONLY c ADD COLUMN b int, INHERIT public.p",
+        "ALTER TABLE c * NO INHERIT p",
+        "ALTER TABLE c INHERIT p, ADD CHECK (a > 0) NO INHERIT",
+    ] {
+        execute(&mut s, sql);
+    }
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_inherits"), vec![vec![Datum::Int8(1)]]);
+}
