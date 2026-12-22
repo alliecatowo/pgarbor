@@ -131,12 +131,12 @@ impl VirtualRelation for PgPartitionedTable {
             let types = crate::partition::key_types(rel);
             let mut classes = Vec::with_capacity(types.len());
             let mut collations = Vec::with_capacity(types.len());
-            for (attnum, ty) in key.columns.iter().zip(&types) {
+            for (i, (attnum, ty)) in key.columns.iter().zip(&types).enumerate() {
                 classes.push(crate::index_am::default_opclass(ctx.env, ty.oid, method).unwrap_or(0));
-                collations.push(match rel.column(*attnum) {
+                collations.push(key.collations.get(i).copied().unwrap_or_else(|| match rel.column(*attnum) {
                     Some(column) => column.collation,
                     None => ctx.env.type_info(ty.oid).map_or(0, |t| t.collation),
-                });
+                }));
             }
             let mut default = 0;
             for (child, bound) in crate::partition::partitions_of(snap, rel.oid)? {

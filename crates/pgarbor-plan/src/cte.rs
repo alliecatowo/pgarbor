@@ -355,9 +355,24 @@ fn collect_sublinks<'a>(e: &'a BoundExpr, out: &mut Vec<&'a BoundQuery>) {
 
 /// Is there a data-modifying statement (or a locking clause) anywhere in the query tree?
 fn contain_dml(q: &BoundQuery) -> bool {
-    !q.locking.is_empty()
-        || q.ctes.iter().any(|c| matches!(c.body, CteBody::Modify(_)))
-        || child_queries(q).into_iter().any(contain_dml)
+    read_only_violation(q).is_some()
+}
+
+/// SQL command name that prevents a SELECT query from running in a read-only SPI cursor.
+pub fn read_only_violation(q: &BoundQuery) -> Option<&'static str> {
+    use pgarbor_sql::ir::LockStrength;
+    if let Some(lock) = q.locking.first() {
+        return Some(match lock.strength {
+            LockStrength::Update => "SELECT FOR UPDATE",
+            LockStrength::NoKeyUpdate => "SELECT FOR NO KEY UPDATE",
+            LockStrength::Share => "SELECT FOR SHARE",
+            LockStrength::KeyShare => "SELECT FOR KEY SHARE",
+        });
+    }
+    if q.ctes.iter().any(|c| matches!(c.body, CteBody::Modify(_))) {
+        return Some("SELECT");
+    }
+    child_queries(q).into_iter().find_map(read_only_violation)
 }
 
 /// Does a single expression call a volatile function or operator? Sub-links are not volatile by

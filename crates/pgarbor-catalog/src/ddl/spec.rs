@@ -256,6 +256,8 @@ pub struct PartitionKeyItemSpec {
     /// Expression key (canonical text + dependencies) and its type.
     pub expr: Option<StoredExpr>,
     pub expr_type: Option<TypeId>,
+    /// Effective collation when bound; plain columns fall back to their declared collation.
+    pub collation: Option<Oid>,
 }
 
 /// `PARTITION BY RANGE|LIST|HASH (...)`.

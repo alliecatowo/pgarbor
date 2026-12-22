@@ -10,10 +10,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use pgarbor_branches::{BranchRef, CompareOptions, CreateOptions, CreateSource, ForkStatus, SpaceKind};
 use pgarbor_catalog::diff::{diff_schemas, ChangeKind, SchemaChange};
-use pgarbor_catalog::{CatalogSnapshot, model::ObjClass};
+use pgarbor_catalog::{CatalogSnapshot, model::{ObjClass, RelKind, Persistence}};
 use pgarbor_core::sequence::{SequenceMerge, SequenceParams};
 use pgarbor_common::{PgError, Result, SqlState};
-use pgarbor_types::Datum;
+use pgarbor_types::{Datum, TypeId};
+use pgarbor_types::keycodec::{self, KeyColumn};
 
 use crate::database::Database;
 use crate::session::Session;
@@ -36,8 +37,14 @@ pub struct ApplyReport {
 
 /// A row as the text output of its columns.
 type Row = Vec<Option<String>>;
-/// Rows by identity (primary key values, or the whole row) with the rows sharing that identity.
-type Rows = BTreeMap<Row, Vec<Row>>;
+/// Pair primary keys by the same typed encoding the unique index uses. Tables without a key
+/// still compare whole rows, as their changes cannot be replayed safely.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum RowIdentity {
+    Primary(Vec<u8>),
+    WholeRow(Row),
+}
+type Rows = BTreeMap<RowIdentity, Vec<Row>>;
 
 #[derive(Clone, Debug)]
 struct Table {
@@ -60,7 +67,8 @@ struct Shape {
 
 #[derive(Debug)]
 struct RowChange {
-    key: Row,
+    key: RowIdentity,
+    key_values: Row,
     before: Option<Row>,
     after: Option<Row>,
 }
@@ -150,7 +158,7 @@ impl Database {
                 let shape = shape(&mut head_session, table)?;
                 let before = read(&mut base_session, table, &shape)?;
                 let after = read(&mut head_session, table, &shape)?;
-                let changes = changes(&before, &after);
+                let changes = changes(&before, &after, &shape);
                 if !changes.is_empty() {
                     if shape.key.is_empty() {
                         report.conflicts.push(format!("table {} has no primary key to identify its rows", table.name));
@@ -175,6 +183,15 @@ impl Database {
             return Err(PgError::new(SqlState::SERIALIZATION_FAILURE, "parent schema changed during branch apply"));
         }
         let parent_catalog = crate::bootstrap::read_catalog(self, &parent.name)?.1;
+        // Table discovery preceded locking. Under the DDL lock revalidate the set before replay;
+        // a newly created referencing table must never be omitted from the final comparison.
+        let listed: BTreeSet<_> = locked.iter().map(|t| t.oid).collect();
+        let current: BTreeSet<_> = parent_catalog.user_relations()
+            .filter(|r| r.kind == RelKind::Table && r.persistence != Persistence::Temp)
+            .map(|r| r.oid).collect();
+        if listed != current {
+            return Err(PgError::new(SqlState::SERIALIZATION_FAILURE, "parent relation set changed during branch apply"));
+        }
         let theirs = diff_schemas(&base_catalog, &parent_catalog)?;
         schema_conflicts(&ours, &theirs, &changed, &base_catalog, &parent_catalog, &mut report.conflicts);
 
@@ -239,7 +256,7 @@ impl Database {
                 if current.get(&change.key) != before_fork.get(&change.key) {
                     report.conflicts.push(format!(
                         "row ({}) of table {} changed on both sides",
-                        describe_key(&t.shape, &change.key),
+                        describe_key(&t.shape, &change.key_values),
                         t.table.name
                     ));
                     continue;
@@ -435,17 +452,33 @@ fn shape(session: &mut Session, table: &Table) -> Result<Shape> {
 }
 
 fn read(session: &mut Session, table: &Table, shape: &Shape) -> Result<Rows> {
-    // format() uses the type's output function; num_nulls sees only a null value itself.
-    let columns: Vec<String> = shape
-        .columns
-        .iter()
+    // Keep text for faithfully replaying values, alongside the original typed PK datums for identity.
+    let mut columns: Vec<String> = shape.columns.iter()
         .map(|c| format!("CASE WHEN pg_catalog.num_nulls({c}) = 0 THEN pg_catalog.format('%s', {c}) END"))
         .collect();
+    columns.extend(shape.key.iter().map(|i| shape.columns[*i].clone()));
+    let sql = format!("SELECT {} FROM ONLY {}", columns.join(", "), table.sql);
+    let Some(StatementResult::Rows { rows: result, columns: desc, .. }) = session.simple_query(&sql)?.pop().map(|o| o.result) else {
+        return Err(PgError::internal("query returned no rows result"));
+    };
+    let key_cols: Vec<KeyColumn> = desc.iter().skip(shape.columns.len())
+        .map(|c| KeyColumn::asc(TypeId::new(c.type_oid, c.type_mod))).collect();
+    let env = session.env.as_ref().ok_or_else(|| PgError::internal("branch apply query has no catalog environment"))?;
     let mut rows = Rows::new();
-    for row in query(session, &format!("SELECT {} FROM ONLY {}", columns.join(", "), table.sql))? {
-        let key = match shape.key.is_empty() {
-            true => row.clone(),
-            false => shape.key.iter().filter_map(|&i| row.get(i).cloned()).collect(),
+    for mut data in result {
+        if data.len() != shape.columns.len() + shape.key.len() {
+            return Err(PgError::internal("branch apply query has unexpected row width"));
+        }
+        let keys = data.split_off(shape.columns.len());
+        let row: Row = data.into_iter().map(|value| match value {
+            Datum::Null => Ok(None),
+            Datum::Text(text) => Ok(Some(text)),
+            _ => Err(PgError::internal("expected a text column")),
+        }).collect::<Result<_>>()?;
+        let key = if shape.key.is_empty() {
+            RowIdentity::WholeRow(row.clone())
+        } else {
+            RowIdentity::Primary(keycodec::encode_key_vec(env, &key_cols, &keys)?)
         };
         rows.entry(key).or_default().push(row);
     }
@@ -453,16 +486,16 @@ fn read(session: &mut Session, table: &Table, shape: &Shape) -> Result<Rows> {
     Ok(rows)
 }
 
-fn changes(before: &Rows, after: &Rows) -> Vec<RowChange> {
-    let keys: BTreeSet<&Row> = before.keys().chain(after.keys()).collect();
-    keys.into_iter()
-        .filter(|key| before.get(*key) != after.get(*key))
-        .map(|key| RowChange {
-            key: key.clone(),
-            before: before.get(key).and_then(|rows| rows.first().cloned()),
-            after: after.get(key).and_then(|rows| rows.first().cloned()),
-        })
-        .collect()
+fn changes(before: &Rows, after: &Rows, shape: &Shape) -> Vec<RowChange> {
+    let keys: BTreeSet<&RowIdentity> = before.keys().chain(after.keys()).collect();
+    keys.into_iter().filter(|key| before.get(*key) != after.get(*key)).map(|key| {
+        let before = before.get(key).and_then(|rows| rows.first().cloned());
+        let after = after.get(key).and_then(|rows| rows.first().cloned());
+        let key_values = before.as_ref().or(after.as_ref()).map_or_else(Vec::new, |row| {
+            shape.key.iter().filter_map(|i| row.get(*i).cloned()).collect()
+        });
+        RowChange { key: key.clone(), key_values, before, after }
+    }).collect()
 }
 
 fn describe_key(shape: &Shape, key: &Row) -> String {
@@ -534,7 +567,7 @@ fn insert_statement(t: &TableChanges, after: &[&Row]) -> String {
 fn statement(t: &TableChanges, change: &RowChange) -> Result<String> {
     let columns = &t.shape.columns;
     let matching = || {
-        let terms: Vec<String> = t.shape.key.iter().zip(&change.key)
+        let terms: Vec<String> = t.shape.key.iter().zip(&change.key_values)
             .filter_map(|(&i, v)| columns.get(i).map(|c| format!("{c} = {}", literal(v)))).collect();
         terms.join(" AND ")
     };

@@ -25,7 +25,7 @@ impl<'a> CatalogTxn<'a> {
         let partition_eq_strategy = if key.strategy == b'h' { 1 } else { 3 };
         let what = if index.primary { "PRIMARY KEY" } else { "UNIQUE" };
         let key_columns = index.keys.iter().take(usize::from(index.n_key_columns));
-        for attnum in &key.columns {
+        for (i, attnum) in key.columns.iter().enumerate() {
             if *attnum == 0 {
                 return Err(PgError::new(
                     SqlState::FEATURE_NOT_SUPPORTED,
@@ -42,7 +42,7 @@ impl<'a> CatalogTxn<'a> {
                 }).map(|r| r.6)
             });
             if !key_columns.clone().any(|k| {
-                k.column == Some(*attnum) && k.collation == column.collation
+                k.column == Some(*attnum) && k.collation == key.collations.get(i).copied().unwrap_or(column.collation)
                     && equality.is_some_and(|eq| search_strategy(k.opclass, eq) == Some(3))
             }) {
                 let column = &column.name;

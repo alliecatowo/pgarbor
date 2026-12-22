@@ -60,3 +60,17 @@ fn deferred_constraints_are_checked_before_sequences_are_advanced() {
         assert_eq!(rows(&mut main, "SELECT id FROM t"), vec![vec![Datum::Int4(2)]]);
     }
 }
+
+#[test]
+fn numeric_primary_key_representation_is_an_update() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create(dir.path().join("apply.pga"), OpenOptions::default()).unwrap();
+    let mut main = session(&db, "main");
+    execute(&mut main, "CREATE TABLE t(id numeric PRIMARY KEY); CREATE TABLE ref(id numeric REFERENCES t(id)); INSERT INTO t VALUES(1); INSERT INTO ref VALUES(1)");
+    db.create_branch("feat", "main").unwrap();
+    execute(&mut session(&db, "feat"), "UPDATE t SET id=1.0");
+    let report = db.apply_branch("feat", false).unwrap();
+    assert!(report.applied, "{:?}", report.conflicts);
+    assert_eq!((report.updated, report.inserted, report.deleted), (1,0,0));
+    assert_eq!(rows(&mut main, "SELECT id::text FROM t"), vec![vec![Datum::text("1.0")]]);
+}

@@ -45,3 +45,22 @@ fn headline_preserves_postgresql_fragment_end_behavior() {
     let sql = "SELECT ts_headline('simple','alpha beta+123','alpha & beta & ''+123'''::tsquery,'MaxFragments=1,MinWords=1,MaxWords=2')";
     assert_eq!(rows(&mut s, sql), vec![vec![Datum::text("<b>alpha</b> <b>beta</b><b>+123</b>")]]);
 }
+
+#[test]
+fn headline_preserves_and_cover_inside_or_branch() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let sql = "SELECT ts_headline('simple','one two three four five six seven alpha beta','(alpha & beta) | gamma'::tsquery,'MaxFragments=1,MinWords=1,MaxWords=2')";
+    assert_eq!(rows(&mut s, sql), vec![vec![Datum::text("<b>alpha</b> <b>beta</b>")]]);
+    assert_eq!(rows(&mut s, "SELECT length(ts_headline('simple',repeat('x',2100),'x'::tsquery,'HighlightAll=true'))"), vec![vec![Datum::Int4(0)]]);
+}
+
+#[test]
+fn textsearch_query_rejects_locking_select() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE docs(doc tsvector); INSERT INTO docs VALUES('word')");
+    let err = s.simple_query("SELECT * FROM ts_stat('SELECT doc FROM docs FOR SHARE')").unwrap_err();
+    assert_eq!(err.sqlstate.code(), "0A000");
+    assert!(err.message.contains("SELECT FOR SHARE"), "{err:?}");
+}

@@ -111,7 +111,7 @@ impl Session {
     pub fn simple_query_raw_with<F>(&mut self, sql: &str, mut check_output: F) -> SimpleQueryOutput
     where F: FnMut(&Session, &StatementResult) -> Result<()> {
         let mut statements = Vec::new();
-        let mut out = self.run_simple_string(sql, &mut check_output, &mut |_, output| {
+        let mut out = self.run_simple_string(sql, &mut |session, output| check_output(session, &output.result), &mut |_, output| {
             statements.push(output);
             Ok(())
         });
@@ -119,19 +119,26 @@ impl Session {
         out
     }
 
-    /// Like [`Session::simple_query_raw`], but hand each statement's output to `emit` as soon as that
-    /// statement has finished and before the next one runs, so output can be ordered against data
-    /// that moves during execution (COPY). An `emit` error is that statement's error. The returned
-    /// `statements` is empty.
-    pub fn simple_query_streaming<F>(&mut self, sql: &str, mut emit: F) -> SimpleQueryOutput
+    /// Provide each statement's provisional output to a fallible consumer before implicit commit.
+    /// A consumer error rolls the statement back. The returned SimpleQueryOutput reports commit or
+    /// failure; its `statements` list is empty. To publish completion only after commit, use the
+    /// separate check and emit callbacks in [`Session::simple_query_streaming_checked`].
+    pub fn simple_query_streaming<F>(&mut self, sql: &str, mut consume: F) -> SimpleQueryOutput
     where F: FnMut(&Session, StatementOutput) -> Result<()> {
-        self.run_simple_string(sql, &mut |_, _| Ok(()), &mut emit)
+        self.run_simple_string(sql, &mut |session, output| consume(session, output.clone()), &mut |_, _| Ok(()))
+    }
+
+    /// Check each result before commit and emit the completed statement only afterwards. The emit
+    /// callback is for delivery (transport failure can stop the query string after a commit).
+    pub fn simple_query_streaming_checked<C, F>(&mut self, sql: &str, mut check: C, mut emit: F) -> SimpleQueryOutput
+    where C: FnMut(&Session, &StatementResult) -> Result<()>, F: FnMut(&Session, StatementOutput) -> Result<()> {
+        self.run_simple_string(sql, &mut |session, output| check(session, &output.result), &mut emit)
     }
 
     fn run_simple_string(
         &mut self,
         sql: &str,
-        check_output: &mut impl FnMut(&Session, &StatementResult) -> Result<()>,
+        check_output: &mut impl FnMut(&Session, &StatementOutput) -> Result<()>,
         emit: &mut impl FnMut(&Session, StatementOutput) -> Result<()>,
     ) -> SimpleQueryOutput {
         let started = self.set_activity(BackendState::Active, Some(sql));
@@ -148,11 +155,10 @@ impl Session {
             Err(error) => self.fail_query(&mut out, StepFailure { error, notices: Vec::new() }),
             // Step 3: no statements -> one EmptyQueryResponse.
             Ok(statements) if statements.is_empty() => {
-                let notices = self.take_notices();
-                let param_status = self.guc.take_reported_changes();
-                if let Err(error) = check_output(self, &StatementResult::Empty) {
-                    self.fail_query(&mut out, StepFailure { error, notices });
-                } else if let Err(error) = emit(self, StatementOutput { result: StatementResult::Empty, notices, param_status }) {
+                let output = StatementOutput { result: StatementResult::Empty, notices: self.take_notices(), param_status: self.guc.take_reported_changes() };
+                if let Err(error) = check_output(self, &output) {
+                    self.fail_query(&mut out, StepFailure { error, notices: output.notices });
+                } else if let Err(error) = emit(self, output) {
                     self.fail_query(&mut out, StepFailure { error, notices: Vec::new() });
                 }
             }
@@ -189,7 +195,7 @@ impl Session {
         started: u64,
         implicit: bool,
         last: bool,
-        check_output: &mut impl FnMut(&Session, &StatementResult) -> Result<()>,
+        check_output: &mut impl FnMut(&Session, &StatementOutput) -> Result<()>,
     ) -> std::result::Result<StatementOutput, StepFailure> {
         // 4b: Idle -> Started.
         let begins = self.block == BlockState::Idle;
@@ -215,7 +221,7 @@ impl Session {
             Err(error) => return Err(StepFailure { error, notices: Vec::new() }),
         };
         // Validate output while the statement is active, before commit and before later statements run.
-        if let Err(error) = check_output(self, &output.result) {
+        if let Err(error) = check_output(self, &output) {
             let notices = std::mem::take(&mut output.notices);
             return Err(StepFailure { error, notices });
         }

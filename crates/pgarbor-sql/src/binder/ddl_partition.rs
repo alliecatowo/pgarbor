@@ -248,9 +248,9 @@ pub(super) fn bind_partition_by(
                     pos,
                 ));
             }
-            PartitionKeyItemSpec { column: Some(name), expr: None, expr_type: None }
+            PartitionKeyItemSpec { column: Some(name), expr: None, expr_type: None, collation: None }
         } else {
-            bind_partition_expr(b, a, scope).map_err(|mut e| {
+            bind_partition_expr(b, a, scope, columns).map_err(|mut e| {
                 e.position = None;
                 e
             })?
@@ -270,7 +270,7 @@ pub(super) fn bind_partition_by(
 }
 
 /// A partition key expression over the columns `scope`.
-fn bind_partition_expr(b: &mut Binder, e: &Expr, scope: &[(String, TypeId)]) -> Result<PartitionKeyItemSpec> {
+fn bind_partition_expr(b: &mut Binder, e: &Expr, scope: &[(String, TypeId)], columns: &[ColumnSpec]) -> Result<PartitionKeyItemSpec> {
     let invalid = |msg: &str| PgError::new(SqlState::INVALID_OBJECT_DEFINITION, msg);
     let names = |attnum: i16| -> Option<String> {
         usize::try_from(attnum).ok()?.checked_sub(1).and_then(|i| scope.get(i)).map(|(n, _)| n.clone())
@@ -282,9 +282,13 @@ fn bind_partition_expr(b: &mut Binder, e: &Expr, scope: &[(String, TypeId)]) -> 
     }
     let table = Some(pgarbor_catalog::ddl::spec::SELF_REL);
     let stored_expr = stored::store_expr(b, &bound, table, &names)?;
-    if let ExprKind::Column(c) = &bound.kind {
+    let (column_expr, explicit) = match &bound.kind {
+        ExprKind::Collate(c) => (&c.arg, Some(c.collation)),
+        _ => (&bound, None),
+    };
+    if let ExprKind::Column(c) = &column_expr.kind {
         if let Some(name) = names(c.attnum) {
-            return Ok(PartitionKeyItemSpec { column: Some(name), expr: None, expr_type: None });
+            return Ok(PartitionKeyItemSpec { column: Some(name), expr: None, expr_type: None, collation: explicit });
         }
     }
     if bound.volatility() != Volatility::Immutable {
@@ -293,7 +297,26 @@ fn bind_partition_expr(b: &mut Binder, e: &Expr, scope: &[(String, TypeId)]) -> 
     if matches!(bound.kind, ExprKind::Const(_)) {
         return Err(invalid("cannot use constant expression as partition key"));
     }
-    Ok(PartitionKeyItemSpec { column: None, expr: Some(stored_expr), expr_type: Some(bound.ty) })
+    let default = b.env.type_info(bound.ty.oid).map_or(0, |t| t.collation);
+    let mut explicit = explicit;
+    let mut implicit = default;
+    if default != 0 {
+        bound.walk(&mut |expr| {
+            match &expr.kind {
+                ExprKind::Collate(c) => { explicit.get_or_insert(c.collation); }
+                ExprKind::Column(c) => {
+                    if let Some(name) = names(c.attnum) {
+                        if let Some(collation) = columns.iter().find(|col| col.name == name).and_then(|col| col.collation) {
+                            if collation != 0 && collation != default { implicit = collation; }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            true
+        });
+    }
+    Ok(PartitionKeyItemSpec { column: None, expr: Some(stored_expr), expr_type: Some(bound.ty), collation: Some(explicit.unwrap_or(implicit)) })
 }
 
 /// Text of a datum in the bound's canonical (ISO, DateStyle-independent) form.

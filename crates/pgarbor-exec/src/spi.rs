@@ -156,8 +156,13 @@ pub fn query_rows(cx: &mut ExecContext, text: &str) -> Result<(Vec<Oid>, Vec<Vec
         return Err(PgError::new(SqlState(*b"42P11"), "cannot open multi-query plan as cursor"));
     };
     let bound = bind(cx, raw, &[], None)?;
-    if !matches!(bound.statement, BoundStatement::Query(_)) {
+    let BoundStatement::Query(query) = &bound.statement else {
         return Err(PgError::new(SqlState(*b"42P11"), "cannot open non-SELECT query as cursor"));
+    };
+    if let Some(command) = pgarbor_plan::cte::read_only_violation(query) {
+        return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED,
+            format!("{command} is not allowed in a non-volatile function"))
+            .with_context_line(format!("SQL statement \"{text}\"")));
     }
     let types = merged_types(&[], &bound.param_types);
     for notice in bound.notices {
