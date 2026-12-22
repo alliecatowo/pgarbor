@@ -24,6 +24,7 @@ use std::rc::Rc;
 use pgarbor_catalog::model::object::{Trigger, TriggerEvent};
 use pgarbor_catalog::model::{ArgMode, FuncKind, Function};
 use pgarbor_common::{PgError, Result, SqlState};
+use pgarbor_types::context::TypeEnv;
 use pgarbor_sql::plpgsql::{parse_body, PlBlock, PlFunction, PlSql, PlStmt, PlStmtKind};
 use pgarbor_types::{oids, Datum, TypeId};
 
@@ -351,6 +352,20 @@ pub(crate) fn call_trigger(
     crate::ddl_objects::validate_trigger_function(f)?;
     let _depth = plfunc::DepthGuard::enter()?;
     cx.check_interrupts()?;
+    plfunc::with_function_context(cx, f, |cx| run_trigger_function(cx, f, trigger, td, rowtype, event, old, new))
+}
+
+/// The body of [`call_trigger`], inside the function's `SECURITY DEFINER` / `SET` context.
+fn run_trigger_function(
+    cx: &mut ExecContext,
+    f: &Function,
+    trigger: &Trigger,
+    td: &TableDesc,
+    rowtype: TypeId,
+    event: TriggerEvent,
+    old: Option<&[Datum]>,
+    new: Option<&[Datum]>,
+) -> Result<Option<Vec<Datum>>> {
     let ast = compile(&f.body, &f.name, None)?;
     let mut interp = Interp::new(plfunc::signature(cx, f), f.name.clone(), f.oid, ast.options);
     interp.ret_type = TypeId::of(oids::TRIGGER);
@@ -399,37 +414,82 @@ pub(crate) fn call_trigger(
     match interp.retval.take() {
         None => Err(PgError::new(SqlState(*b"2F005"), "control reached end of trigger procedure without RETURN")),
         Some((Datum::Null, _)) => Ok(None),
+        // A statement-level trigger's result is ignored, whatever its shape.
+        Some(_) if !trigger.row => Ok(None),
         Some((Datum::Record(values), ty)) => {
-            let expected = td.live_cols().count();
-            if ty == rowtype && values.len() == expected {
-                return Ok(Some(values));
-            }
-            // Named composites can carry slots for dropped attributes.
-            let returned = plfunc::composite_fields(cx, ty.oid)
-                .map_or(values.len(), |fields| fields.len());
-            if returned != expected {
-                return Err(PgError::new(
-                    SqlState::DATATYPE_MISMATCH,
-                    "returned row structure does not match the structure of the triggering table",
-                )
-                .with_detail(format!(
-                    "Number of returned columns ({returned}) does not match expected column count ({expected})."
-                ))
-                .with_context_line(format!("PL/pgSQL function {}() during function exit", f.name)));
-            }
-            Err(crate::ddl_objects::unsupported_trigger("trigger return value of a different row type"))
+            returned_trigger_row(cx, td, rowtype, values, ty)
+                .map(Some)
+                .map_err(|e| e.with_context_line(format!("PL/pgSQL function {}() during function exit", f.name)))
         }
-        Some(_) => Err(PgError::new(SqlState::DATATYPE_MISMATCH, "returned row structure does not match the structure of the triggering table")),
+        // `exec_return` accepts rows and NULL only.
+        Some(_) => Err(PgError::internal("trigger function returned a scalar")),
     }
+}
+
+/// The row a trigger returned as the table's live columns. A row of another type is matched by
+/// position and must have exactly the table's column types (PG `convert_tuples_by_position`).
+fn returned_trigger_row(
+    cx: &ExecContext,
+    td: &TableDesc,
+    rowtype: TypeId,
+    mut values: Vec<Datum>,
+    ty: TypeId,
+) -> Result<Vec<Datum>> {
+    let expected: Vec<&crate::tabledesc::ColDesc> = td.live_cols().collect();
+    if ty == rowtype && values.len() == expected.len() {
+        return Ok(values);
+    }
+    let types: Vec<TypeId> = if let Some(fields) = cx.se.env.composite_fields(ty.oid) {
+        // Named composites can carry slots for dropped attributes.
+        if values.len() == fields.len() {
+            values = values.into_iter().zip(fields.iter()).filter(|(_, f)| !f.dropped).map(|(v, _)| v).collect();
+        }
+        fields.iter().filter(|f| !f.dropped).map(|f| f.type_id).collect()
+    } else if let Some(types) = pgarbor_types::anon_record::field_types(&cx.se.env, ty) {
+        types.to_vec()
+    } else {
+        values.iter().map(|v| TypeId::of(state::datum_type(v))).collect()
+    };
+    let mismatch = |detail: String| {
+        PgError::new(
+            SqlState::DATATYPE_MISMATCH,
+            "returned row structure does not match the structure of the triggering table",
+        )
+        .with_detail(detail)
+    };
+    for (i, (got, want)) in types.iter().zip(&expected).enumerate() {
+        if got.oid != want.ty.oid || (got.typmod != want.ty.typmod && want.ty.typmod >= 0) {
+            let name = |t: TypeId| pgarbor_types::names::format_type(&cx.se.env, t.oid, t.typmod);
+            return Err(mismatch(format!(
+                "Returned type {} does not match expected type {} in column \"{}\" (position {}).",
+                name(*got)?,
+                name(want.ty)?,
+                want.name,
+                i + 1
+            )));
+        }
+    }
+    if types.len() != expected.len() || values.len() != expected.len() {
+        return Err(mismatch(format!(
+            "Number of returned columns ({}) does not match expected column count ({}).",
+            types.len(),
+            expected.len()
+        )));
+    }
+    Ok(values)
 }
 
 /// Run one event trigger function with `tg_event` and `tg_tag`; it returns no value.
 pub(crate) fn call_event_trigger(cx: &mut ExecContext, f: &Function, event: &str, tag: &str) -> Result<()> {
-    if f.language != plfunc::LANG_PLPGSQL || f.security_definer || !f.config.is_empty() {
+    if f.language != plfunc::LANG_PLPGSQL {
         return Err(PgError::unimplemented("EXE-35", "event trigger function variant"));
     }
     let _depth = plfunc::DepthGuard::enter()?;
     cx.check_interrupts()?;
+    plfunc::with_function_context(cx, f, |cx| run_event_trigger_function(cx, f, event, tag))
+}
+
+fn run_event_trigger_function(cx: &mut ExecContext, f: &Function, event: &str, tag: &str) -> Result<()> {
     let ast = compile(&f.body, &f.name, None)?;
     let mut interp = Interp::new(plfunc::signature(cx, f), f.name.clone(), f.oid, ast.options);
     interp.ret_type = TypeId::of(oids::EVENT_TRIGGER);
