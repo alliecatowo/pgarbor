@@ -2,16 +2,10 @@
 //! `protocol.sgml` "Simple Query".
 //!
 //! [`handle`] runs one `Q` message:
-//! 1. `let out = session.simple_query_raw(sql)` (never fails; semantics - whole-string parse, implicit
-//!    transaction block for multi-statement strings, error handling - live in `pgarbor`);
-//!    COPY: if `ctx.copy` is `Some(h)`, call `h.finish_statement(true)` right after `simple_query_raw`
-//!    returns and BEFORE step 2 (queues `CopyDone` when a COPY TO STDOUT streamed data; nothing
-//!    otherwise); on a failing statement call `h.finish_statement(false)` (no CopyDone, PG sends the
-//!    ErrorResponse straight after the last CopyData);
-//! 2. for each `out.statements[i]`: `result_encode::send_statement_output(io, session, reporter, st)`.
-//!    If it fails with a row-encoding error `e`: queue `send_error_cycle(.., &[], &e, &[])` and treat the
-//!    remaining statements as skipped (the statement's effects already happened; PG would have raised
-//!    the error during execution - documented gap);
+//! 1. `simple_query_streaming_checked` encodes result rows while the statement still belongs to
+//!    its transaction. A row-encoding error rolls back the statement.
+//! 2. On successful statement completion, finish COPY and send the prepared rows and command tag.
+//!    On failure, do not emit CopyDone or CommandComplete.
 //! 3. if `out.error` is `Some(e)`: `send_error_cycle(io, reporter, &out.error_notices, e,
 //!    &out.error_param_status)`. A FATAL error (severity Fatal/Panic, e.g. 57P01 from
 //!    `CancelToken::terminate`) is flushed and returned as `Err(WireError::Pg(e))` WITHOUT
@@ -22,9 +16,8 @@
 //! ReadyForQuery (PG behavior). Multi-statement strings produce one CommandComplete (and RowDescription
 //! block) per statement, in order.
 //!
-//! Known gap (documented in `contracts/crates/pgarbor-wire.md`): the session returns all results after
-//! the whole string ran, so `COPY` inside a multi-statement string cannot interleave correctly (see
-//! amendment pgarbor-wire-01).
+//! Each statement's messages are queued as soon as it finishes, before the next statement runs, so the
+//! COPY messages a later statement writes during execution follow the earlier results.
 use pgarbor::{PgError, Session, Severity};
 
 use crate::error::{WireError, WireResult};
@@ -32,54 +25,55 @@ use crate::session_loop::SessionCtx;
 
 /// Handle one Query message (module docs).
 pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, sql: &str) -> WireResult<()> {
-    // COPY data is written during execution, so it cannot follow the results of earlier statements in
-    // the same string yet (amendment pgarbor-wire-01). Refuse before anything runs.
-    let out = if pgarbor::copy_in_multi_statement(sql) {
-        let error = PgError::unimplemented("WIR-13", "COPY in a multi-statement query string (needs amendment pgarbor-wire-01)");
-        session.reject_simple_query(sql, error)
-    } else {
-        session.simple_query_raw(sql)
-    };
-
-    // COPY shares the connection I/O through its channel. Never retain a RefCell borrow while
-    // invoking the session, which may itself write COPY data.
-    if let Some(copy) = &ctx.copy {
-        let io = ctx.io.clone();
-        copy.finish_statement(out.error.is_none(), &io)?;
-    }
-
-    let mut encoding_error = false;
-    for statement in &out.statements {
-        let result = {
-            let mut io = ctx.io.borrow_mut();
-            crate::result_encode::send_statement_output(&mut io, session, &mut ctx.reporter, statement)
-        };
-        match result {
-            Ok(()) => {}
-            Err(WireError::Pg(e)) => {
-                let mut io = ctx.io.borrow_mut();
-                crate::result_encode::send_error_cycle(&mut io, &mut ctx.reporter, &[], &e, &[])?;
-                encoding_error = true;
-                break;
+    // COPY shares the connection I/O through its channel. Never retain a RefCell borrow while the
+    // session executes; the sink below runs only between statements.
+    let io = ctx.io.clone();
+    let copy = ctx.copy.clone();
+    let reporter = &mut ctx.reporter;
+    let mut transport_error = None;
+    let prepared = std::cell::RefCell::new(None);
+    let out = session.simple_query_streaming_checked(sql, |session, result| {
+        *prepared.borrow_mut() = Some(crate::result_encode::prepare_statement_rows(session, result)?);
+        Ok(())
+    }, |_, statement| {
+        let sent = (|| {
+            if let Some(copy) = &copy {
+                copy.finish_statement(true, &io)?;
             }
-            Err(e) => return Err(e),
-        }
-    }
-
-    if !encoding_error
-        && let Some(err) = &out.error {
-            let mut io = ctx.io.borrow_mut();
-            crate::result_encode::send_error_cycle(
-                &mut io,
-                &mut ctx.reporter,
-                &out.error_notices,
-                err,
-                &out.error_param_status,
-            )?;
-            if matches!(err.severity, Severity::Fatal | Severity::Panic) {
-                return Err(WireError::Pg(err.clone()));
+            let rows = prepared.borrow_mut().take().ok_or_else(|| WireError::Pg(PgError::internal("missing checked result")))?;
+            crate::result_encode::send_prepared_statement_output(&mut io.borrow_mut(), reporter, &statement, rows)
+        })();
+        match sent {
+            Ok(()) => Ok(()),
+            // A protocol-level error stops the query string.
+            Err(WireError::Pg(e)) => Err(e),
+            // The connection is unusable: stop the string; the transport error is returned below.
+            Err(e) => {
+                transport_error = Some(e);
+                Err(PgError::internal("could not send query results"))
             }
         }
+    });
+    if let Some(e) = transport_error {
+        return Err(e);
+    }
+    if let Some(copy) = &copy {
+        copy.finish_statement(false, &io)?;
+    }
+
+    if let Some(err) = &out.error {
+        let mut io = ctx.io.borrow_mut();
+        crate::result_encode::send_error_cycle(
+            &mut io,
+            &mut ctx.reporter,
+            &out.error_notices,
+            err,
+            &out.error_param_status,
+        )?;
+        if matches!(err.severity, Severity::Fatal | Severity::Panic) {
+            return Err(WireError::Pg(err.clone()));
+        }
+    }
 
     let mut io = ctx.io.borrow_mut();
     crate::result_encode::finish_cycle(&mut io, &mut ctx.reporter, out.status)

@@ -20,7 +20,7 @@ use crate::syntax_error::token_problem;
 
 /// Reserved and type_func_name keywords of PostgreSQL 18 (`src/include/parser/kwlist.h`), lower case.
 /// These are not valid unquoted `ColId`s.
-const NON_COLID_KEYWORDS: &[&str] = &[
+pub(crate) const NON_COLID_KEYWORDS: &[&str] = &[
     "all", "analyse", "analyze", "and", "any", "array", "as", "asc", "asymmetric", "authorization",
     "binary", "both", "case", "cast", "check", "collate", "collation", "column", "concurrently",
     "constraint", "create", "cross", "current_catalog", "current_date", "current_role",
@@ -38,6 +38,8 @@ const NON_COLID_KEYWORDS: &[&str] = &[
 /// Run the checks for one statement chunk (`toks` ends with `Token::EOF`).
 pub fn check(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
     numeric_junk(toks, src)?;
+    param_junk(toks, src)?;
+    string_after_operand(toks, src)?;
     let sig: Vec<&TokenWithSpan> = toks.iter().filter(|t| !matches!(t.token, Token::Whitespace(_))).collect();
     let word = |i: usize| -> String {
         match sig.get(i).map(|t| &t.token) {
@@ -272,6 +274,69 @@ fn numeric_junk(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
     Ok(())
 }
 
+/// scan.l `param_junk` (`\$[0-9]+{ident_start}`): a parameter run straight into an identifier
+/// character is one bad token, `trailing junk after parameter`, whatever the grammar would say.
+fn param_junk(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
+    for t in toks {
+        let Token::Placeholder(text) = &t.token else { continue };
+        let digits = match text.strip_prefix('$') {
+            Some(rest) => rest.chars().take_while(|c| c.is_ascii_digit()).count(),
+            None => 0,
+        };
+        if digits == 0 {
+            continue;
+        }
+        if text.chars().nth(digits + 1).is_some_and(is_ident_start) {
+            let near: String = text.chars().take(digits + 2).collect();
+            return Err(diag::syntax(format!("trailing junk after parameter at or near \"{near}\""), src.char_pos(t.span.start)));
+        }
+    }
+    Ok(())
+}
+
+/// gram.y has no production where a string constant is a column label, and an operand (constant,
+/// `)`, `]`, parameter) is never directly followed by another string constant, except in `DO`
+/// (`dostmt_opt_list`). sqlparser reads `'a' 'b'` as `'a' AS 'b'` and then fails at a later string,
+/// so the error is raised here at the second string. Only statements whose operands are expressions
+/// are checked, so `DO LANGUAGE 'x' 'body'` keeps working. A `)` that closes `name(...)` is left to
+/// the parser: `varchar(3) 'abc'` and `func_name(args) 'str'` are typed literals.
+fn string_after_operand(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
+    let sig: Vec<&TokenWithSpan> = toks.iter().filter(|t| !matches!(t.token, Token::Whitespace(_))).collect();
+    let expr_statement = match sig.first().map(|t| &t.token) {
+        Some(Token::Word(w)) if w.quote_style.is_none() => matches!(
+            w.value.to_ascii_uppercase().as_str(),
+            "SELECT" | "VALUES" | "TABLE" | "WITH" | "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "PREPARE" | "EXPLAIN" | "DECLARE"
+        ),
+        _ => false,
+    };
+    if !expr_statement {
+        return Ok(());
+    }
+    // For each open `(`, whether it follows a word other than the statement's leading keyword, so it
+    // may start a type modifier or a call's argument list. A stack keeps the whole check linear.
+    let mut named = Vec::new();
+    for (i, pair) in sig.windows(2).enumerate() {
+        match pair[0].token {
+            Token::LParen => named.push(i > 1 && matches!(sig[i - 1].token, Token::Word(_))),
+            Token::RParen if named.pop() == Some(true) => continue,
+            _ => {}
+        }
+        // Empty brackets (`int4[] 'x'`) already fail at the `]`, which the parser reports.
+        if pair[0].token == Token::RBracket && i > 0 && sig[i - 1].token == Token::LBracket {
+            continue;
+        }
+        if matches!(pair[1].token, Token::SingleQuotedString(_))
+            && matches!(
+                pair[0].token,
+                Token::SingleQuotedString(_) | Token::Number(..) | Token::RParen | Token::RBracket | Token::Placeholder(_)
+            )
+        {
+            return Err(at_token(pair[1], src));
+        }
+    }
+    Ok(())
+}
+
 /// Identifier start characters of PostgreSQL's scanner (`ident_start`).
 fn is_ident_start(c: char) -> bool {
     c.is_ascii_alphabetic() || c == '_' || !c.is_ascii()
@@ -462,12 +527,27 @@ fn at_token(t: &TokenWithSpan, src: &SourceMap) -> pgarbor_common::PgError {
 #[cfg(test)]
 mod tests {
     use crate::parser::parse;
+    use sqlparser::dialect::PostgreSqlDialect;
+    use sqlparser::tokenizer::Tokenizer;
 
     /// PG error text and position for input that must be rejected.
     fn reject(sql: &str) -> (String, Option<u32>) {
         let e = parse(sql).expect_err(sql);
         assert_eq!(e.sqlstate.code(), "42601", "{sql}");
         (e.message.clone(), e.position)
+    }
+
+    #[test]
+    fn string_after_a_parenthesis_depends_on_what_opened_it() {
+        for sql in ["SELECT ((1)) 'a'", "SELECT f((1) 'a')", "SELECT (f(1)) 'a'"] {
+            assert_eq!(reject(sql).0, "syntax error at or near \"'a'\"", "{sql}");
+        }
+        assert!(parse("SELECT varchar((3)) 'a'").is_ok());
+        // Linear in the nesting depth: no rescan of the prefix at every `)`.
+        let deep = format!("SELECT {}1{}", "(".repeat(100_000), ")".repeat(100_000));
+        let src = crate::source::SourceMap::new(&deep);
+        let tokens = Tokenizer::new(&PostgreSqlDialect {}, &deep).tokenize_with_location().expect("tokens");
+        assert!(super::string_after_operand(&tokens, &src).is_ok());
     }
 
     #[test]
@@ -567,6 +647,20 @@ mod tests {
         assert!(parse("CREATE SCHEMA s").is_ok());
         assert!(parse("CREATE SCHEMA IF NOT EXISTS s").is_ok());
         assert!(parse("CREATE SCHEMA AUTHORIZATION CURRENT_ROLE").is_ok());
+    }
+
+    #[test]
+    fn parameter_junk_and_string_after_operand_are_syntax_errors() {
+        assert_eq!(reject("PREPARE p1 AS SELECT $1a"), ("trailing junk after parameter at or near \"$1a\"".into(), Some(22)));
+        assert_eq!(reject("SELECT 'a' 'b'"), ("syntax error at or near \"'b'\"".into(), Some(12)));
+        assert_eq!(reject("SELECT 1 'x'"), ("syntax error at or near \"'x'\"".into(), Some(10)));
+        assert_eq!(reject("SELECT ('a') 'b'"), ("syntax error at or near \"'b'\"".into(), Some(14)));
+        assert_eq!(reject("SELECT int4[] '{1}'"), ("syntax error at or near \"]\"".into(), Some(13)));
+        // A typmod before a string is a typed literal, not a second operand.
+        let message = parse("SELECT varchar(3) 'abc'").err().map(|e| e.message);
+        assert!(!message.is_some_and(|m| m.contains("'abc'")));
+        // `DO LANGUAGE 'plpgsql' 'body'` is valid (dostmt_opt_list), so the check must not fire there.
+        assert!(parse("DO LANGUAGE 'plpgsql' 'BEGIN END'").is_ok());
     }
 
     #[test]

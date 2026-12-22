@@ -88,3 +88,37 @@ fn policy_sub_selects_record_and_keep_their_relations() {
     assert!(stored.depends_on.iter().any(|dep| dep.class == pgarbor_catalog::model::ObjClass::Relation
         && dep.oid == allowed.oid()), "policy dependencies: {:?}", stored.depends_on);
 }
+
+#[test]
+fn updatable_views_and_security_definer_functions_keep_their_objects() {
+    for path in ["decoy", "''"] {
+        let db = Database::in_memory().unwrap();
+        let mut s = session(&db, "main");
+        setup(&mut s, "public");
+        run(&mut s, &[
+            "CREATE VIEW public.w AS SELECT a FROM src WHERE f(a) = 2",
+            "CREATE FUNCTION public.add() RETURNS void LANGUAGE sql SECURITY DEFINER SET search_path = ''
+               AS 'INSERT INTO public.t (s) VALUES (3)'",
+            &format!("SET search_path = {path}"),
+            "UPDATE public.w SET a = 1",
+            "SELECT public.add()",
+        ]);
+        assert_rows(&mut s, "SELECT * FROM public.w", "VALUES (1)");
+        assert_rows(&mut s, "SELECT id, a, g FROM public.t", "VALUES (1, 2, 3)");
+    }
+}
+
+#[test]
+fn on_conflict_update_follows_a_partitions_own_column_order() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    run(&mut s, &[
+        "CREATE TABLE p (x int, k int PRIMARY KEY, a int, b int, g int GENERATED ALWAYS AS (a + 1) STORED)
+           PARTITION BY LIST (k)",
+        "ALTER TABLE p DROP COLUMN x",
+        "CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1)",
+        "INSERT INTO p (k, a, b) VALUES (1, 10, 100)",
+        "INSERT INTO p (k, a, b) VALUES (1, 20, 200) ON CONFLICT (k) DO UPDATE SET a = p.a + excluded.a WHERE p.b = 100",
+    ]);
+    assert_rows(&mut s, "SELECT k, a, b, g FROM p", "VALUES (1, 30, 100, 31)");
+}

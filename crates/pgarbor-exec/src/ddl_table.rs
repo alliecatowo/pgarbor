@@ -51,15 +51,11 @@ use crate::after::check_no_pending_events;
 use crate::context::ExecContext;
 use crate::ddl_driver::run_ddl;
 use crate::ddl_followup::{run_followups, ColumnRewrite};
-use crate::perm::require_relation_privilege;
 use crate::result::ExecResult;
 
 /// CREATE TABLE (module docs). The catalog queues `CreateSequenceState` for serial/identity
 /// sequences; any created sequence without one gets it added here so its state always exists.
 pub fn exec_create_table(cx: &mut ExecContext, spec: &CreateTableSpec) -> Result<ExecResult> {
-    for &source in &spec.extra.like.sources {
-        require_like_source_privilege(cx, source)?;
-    }
     let (created, outcome) = run_ddl(cx, |ddl| ddl.create_table(spec))?;
     let mut follow_ups = outcome.follow_ups;
     if let Some(created) = &created {
@@ -78,20 +74,23 @@ pub fn exec_create_table(cx: &mut ExecContext, spec: &CreateTableSpec) -> Result
     Ok(ExecResult::command("CREATE TABLE"))
 }
 
-/// PG `transformTableLikeClause`: reading a source's definition needs SELECT on it (USAGE for a
-/// composite type).
-fn require_like_source_privilege(cx: &ExecContext, source: Oid) -> Result<()> {
-    let snap = cx.se.env.snapshot();
-    // The catalog checks USAGE on a composite type.
-    if snap.relation(source).is_some_and(|rel| rel.kind == RelKind::CompositeType) {
-        return Ok(());
-    }
-    require_relation_privilege(&cx.se, source, acl_mode::SELECT, &[])
-}
-
 /// ALTER TABLE (module docs): one catalog statement for all sub-commands, then the data follow-ups.
 pub fn exec_alter_table(cx: &mut ExecContext, alter: &BoundAlterTable) -> Result<ExecResult> {
-    let table = alter.relation;
+    alter_relation(cx, alter.relation, alter)?;
+    // ALTER TYPE on a composite type goes on to its typed tables; the binder has required CASCADE.
+    if alter.keyword == AlterRelKeyword::Type {
+        for table in cx.se.env.snapshot().typed_tables_of(alter.relation) {
+            if alter.commands.iter().any(|c| matches!(c, AlterTableCmd::AlterColumnType { .. })) {
+                return Err(PgError::unimplemented("EXE-33", "changing an attribute type of a typed table"));
+            }
+            alter_relation(cx, table, alter)?;
+        }
+    }
+    Ok(ExecResult::command(alter_tag(alter.keyword)))
+}
+
+/// The sub-commands of `alter` applied to one relation.
+fn alter_relation(cx: &mut ExecContext, table: Oid, alter: &BoundAlterTable) -> Result<()> {
     // Renaming changes nothing a pending event refers to.
     let renames = |c: &AlterTableCmd| matches!(c, AlterTableCmd::RenameColumn { .. } | AlterTableCmd::RenameConstraint { .. });
     if !alter.commands.iter().all(renames) {
@@ -110,7 +109,7 @@ pub fn exec_alter_table(cx: &mut ExecContext, alter: &BoundAlterTable) -> Result
     if !outcome.follow_ups.is_empty() {
         run_followups(cx, &outcome.follow_ups, Some(table), &rewrites)?;
     }
-    Ok(ExecResult::command(alter_tag(alter.keyword)))
+    Ok(())
 }
 
 /// Rebind the extended statistics over the columns whose type `commands` changed. A definition that

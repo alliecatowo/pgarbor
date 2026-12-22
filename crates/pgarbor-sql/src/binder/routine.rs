@@ -18,17 +18,17 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
+use pgarbor_catalog::builtin::{INTERNAL_VALIDATOR, PLPGSQL_VALIDATOR, SQL_VALIDATOR};
 use pgarbor_catalog::ddl::function::output_row;
 use pgarbor_catalog::acl::RoleGraph;
-use pgarbor_catalog::builtin::{self, BuiltinLanguage};
-use pgarbor_catalog::model::{ArgMode, FuncArg, FuncKind, FuncVolatility, Function};
+use pgarbor_catalog::ext::LanguageEngine;
+use pgarbor_catalog::model::{ArgMode, FuncArg, FuncKind, FuncVolatility, Function, Language};
 use pgarbor_catalog::{CatalogEnv, StoredExpr};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::CastContext;
 use pgarbor_types::oids;
 use pgarbor_types::registry::{is_array_type, is_polymorphic};
 use pgarbor_types::resolve::coerce::can_coerce_type;
-use pgarbor_types::resolve::func::signature_string;
 use pgarbor_types::resolve::polymorphic::undetermined_result_detail;
 use pgarbor_types::TypeId;
 use sqlparser::ast::DataType;
@@ -39,7 +39,7 @@ use super::ddl_function::{check_plpgsql_body, invalid_fn_def, with_empty_scope, 
 use super::expr::bind_expr;
 use super::plhook::{bind_with_hook, PlConflict, PlVarHook};
 use super::stored::store_expr;
-use super::types::resolve_data_type;
+use super::types::{lookup_data_type, resolve_data_type};
 use crate::deparse::query::{deparse_routine_body, statement_references};
 use crate::diag;
 use crate::extra_stmt::{
@@ -316,10 +316,38 @@ fn def_error(msg: impl Into<String>, pos: Option<u32>) -> PgError {
     e
 }
 
+/// PG refuses a shell type in the signature of a SQL function (42P13), whether or not bodies are checked;
+/// every other language gets a notice.
+fn check_shell(b: &mut Binder<'_>, ty: Oid, dt: &DataType, lang: Oid, side: ShellSide, pos: Option<u32>) -> Result<()> {
+    if !pgarbor_types::TypeEnv::type_info(b.env, ty).is_some_and(|t| t.is_shell()) {
+        return Ok(());
+    }
+    let (verb, noun) = match side {
+        ShellSide::Argument => ("accept", "argument"),
+        ShellSide::Return => ("return", "return"),
+    };
+    let name = type_name_text(dt);
+    if lang == LANG_SQL {
+        return Err(def_error(format!("SQL function cannot {verb} shell type {name}"), pos));
+    }
+    let mut notice = PgError::notice(format!("{noun} type {name} is only a shell"));
+    notice.sqlstate = SqlState::WRONG_OBJECT_TYPE;
+    notice.position = pos;
+    b.notice(notice);
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum ShellSide {
+    Argument,
+    Return,
+}
+
 /// The type of a parameter. PG prints an unknown parameter type unquoted, unlike a result type, and points at
 /// it.
 fn param_type(b: &mut Binder<'_>, dt: &DataType, pos: Option<u32>) -> Result<Oid> {
-    resolve_data_type(b, dt, None).map(|r| r.id.oid).map_err(|mut e| {
+    // PG looks parameter types up with `LookupTypeName`, which accepts a shell type.
+    lookup_data_type(b, dt, None).map(|r| r.id.oid).map_err(|mut e| {
         if e.sqlstate == SqlState::UNDEFINED_OBJECT && e.message.starts_with("type \"") {
             e.message = format!("type {} does not exist", type_name_text(dt));
         }
@@ -357,6 +385,7 @@ fn interpret_params(
     b: &mut Binder<'_>,
     written: &[(&RoutineParam, ArgMode)],
     is_procedure: bool,
+    lang: Oid,
 ) -> Result<(Vec<Param>, Option<Oid>)> {
     let env = b.env;
     let mut out: Vec<Param> = Vec::with_capacity(written.len());
@@ -364,6 +393,7 @@ fn interpret_params(
     let (mut n_out, mut have_variadic, mut have_defaults) = (0usize, false, false);
     for &(p, mode) in written {
         let ty = param_type(b, &p.data_type, p.type_pos)?;
+        check_shell(b, ty, &p.data_type, lang, ShellSide::Argument, p.type_pos)?;
         if p.setof {
             let what = if is_procedure { "procedures" } else { "functions" };
             return Err(def_error(format!("{what} cannot accept set arguments"), p.pos));
@@ -426,16 +456,18 @@ fn interpret_params(
 }
 
 /// `(result type, returns a set)`.
-fn result_type(b: &mut Binder<'_>, cr: &CreateRoutine, required: Option<Oid>) -> Result<(Oid, bool)> {
+fn result_type(b: &mut Binder<'_>, cr: &CreateRoutine, required: Option<Oid>, lang: Oid) -> Result<(Oid, bool)> {
     match (&cr.returns, required) {
         (Some(RoutineReturns::Type { data_type, setof }), _) => {
-            let ret = resolve_data_type(b, data_type, None)
+            // PG `compute_return_type`.
+            let ret = lookup_data_type(b, data_type, None)
                 .map_err(|mut e| {
                     e.position = None;
                     e
                 })?
                 .id
                 .oid;
+            check_shell(b, ret, data_type, lang, ShellSide::Return, None)?;
             match required {
                 Some(req) if req != ret => Err(invalid_fn_def(format!(
                     "function result type must be {} because of OUT parameters",
@@ -476,7 +508,7 @@ fn check_replace(env: &CatalogEnv, old: &Function, new: &Function) -> Result<()>
         return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, "cannot change routine kind").with_detail(detail));
     }
     let drop_word = if new.kind == FuncKind::Procedure { "PROCEDURE" } else { "FUNCTION" };
-    let hint = format!("Use DROP {drop_word} {} first.", signature_string(env, name, &new.in_arg_types())?);
+    let hint = format!("Use DROP {drop_word} {} first.", pgarbor_catalog::ddl::function::format_signature(env, old.namespace, name, &new.in_arg_types(), false)?);
     let fail = |msg: String| Err(invalid_fn_def(msg).with_hint(hint.clone()));
     if old.ret != new.ret || old.retset != new.retset {
         return fail(if new.kind == FuncKind::Procedure {
@@ -504,19 +536,11 @@ fn check_replace(env: &CatalogEnv, old: &Function, new: &Function) -> Result<()>
 
 // ---------------------------------------------------------------- CREATE
 
-/// The language the catalog calls `name`, which ALTER LANGUAGE may have changed: 42704
-/// `language "x" does not exist`. The result is the built-in implementation behind it; nothing runs
-/// routines in a language made with `CREATE LANGUAGE` yet.
-pub(super) fn find_language(b: &Binder<'_>, name: &str) -> Result<&'static BuiltinLanguage> {
-    let lang = b
-        .env
-        .snapshot()
+/// Language by (folded) name, builtin or made by CREATE LANGUAGE: 42704 `language "x" does not exist`.
+pub(super) fn find_language(env: &CatalogEnv, name: &str) -> Result<Language> {
+    env.snapshot()
         .language_by_name(name)
-        .ok_or_else(|| PgError::new(SqlState::UNDEFINED_OBJECT, format!("language \"{name}\" does not exist")))?;
-    builtin::LANGUAGES
-        .iter()
-        .find(|l| l.oid == lang.oid)
-        .ok_or_else(|| PgError::unimplemented("SQL-37", "functions in user-defined languages"))
+        .ok_or_else(|| PgError::new(SqlState::UNDEFINED_OBJECT, format!("language \"{name}\" does not exist")))
 }
 
 /// Planner trust in a LEAKPROOF function is a superuser's decision.
@@ -555,7 +579,12 @@ pub fn bind_create_routine(b: &mut Binder<'_>, cr: &CreateRoutine) -> Result<Bou
         None if cr.body.is_some() => "sql".to_string(),
         None => return Err(invalid_fn_def("no language specified")),
     };
-    let lang = find_language(b, &lang_name)?;
+    let lang = find_language(env, &lang_name)?;
+    // PG calls the language's handler, so a language whose handler is PL/pgSQL's is checked and run
+    // as PL/pgSQL. `c` needs loadable object files and other handlers have no engine.
+    if lang.engine() == LanguageEngine::Unknown {
+        return Err(PgError::unimplemented("SQL-37", format!("functions in language \"{lang_name}\"")));
+    }
     let leakproof = attrs.leakproof.unwrap_or(false);
     if leakproof {
         require_leakproof_right(b)?;
@@ -574,8 +603,8 @@ pub fn bind_create_routine(b: &mut Binder<'_>, cr: &CreateRoutine) -> Result<Bou
 
     let mut written: Vec<(&RoutineParam, ArgMode)> = cr.params.iter().map(|p| (p, mode_of(p.mode))).collect();
     written.extend(table_columns.iter().map(|c| (c, ArgMode::Table)));
-    let (params, required) = interpret_params(b, &written, cr.is_procedure)?;
-    let (ret, retset) = result_type(b, cr, required)?;
+    let (params, required) = interpret_params(b, &written, cr.is_procedure, lang.oid)?;
+    let (ret, retset) = result_type(b, cr, required, lang.oid)?;
 
     let mut function = Function {
         oid: 0,
@@ -666,33 +695,49 @@ pub fn bind_create_routine(b: &mut Binder<'_>, cr: &CreateRoutine) -> Result<Bou
         }
         check_replace(env, old, &function)?;
     }
-    validate(b, &function, lang, source.as_ref(), analyzed)?;
+    validate(b, &function, &lang, source.as_ref(), analyzed)?;
     Ok(BoundStatement::CreateFunction(Box::new(BoundCreateFunction { function, or_replace: cr.or_replace, config })))
 }
 
-/// The language validator (`fmgr_internal_validator`, `fmgr_sql_validator`, `plpgsql_validator`).
+/// The language validator (`fmgr_internal_validator`, `fmgr_sql_validator`, `plpgsql_validator`), chosen
+/// by the language's `lanvalidator` whatever handler runs the function.
 /// `analyzed` holds the statements of a SQL-standard body.
 fn validate(
     b: &mut Binder<'_>,
     f: &Function,
-    lang: &BuiltinLanguage,
+    lang: &Language,
     source: Option<&BodySource>,
     analyzed: Option<Vec<BoundStatement>>,
 ) -> Result<()> {
-    if lang.oid == LANG_INTERNAL {
-        if !pgarbor_types::catalog_data::PROCS.iter().any(|p| !p.prosrc.is_empty() && p.prosrc == f.body) {
-            return Err(PgError::new(
-                SqlState::UNDEFINED_FUNCTION,
-                format!("there is no built-in function named \"{}\"", f.body),
-            ));
+    match lang.validator {
+        // `ProcedureCreate` checks nothing for a `NO VALIDATOR` language.
+        0 => return Ok(()),
+        INTERNAL_VALIDATOR => {
+            if !pgarbor_types::catalog_data::PROCS.iter().any(|p| !p.prosrc.is_empty() && p.prosrc == f.body) {
+                return Err(PgError::new(
+                    SqlState::UNDEFINED_FUNCTION,
+                    format!("there is no built-in function named \"{}\"", f.body),
+                ));
+            }
+            return Ok(());
         }
-        return Ok(());
-    }
-    if lang.oid == LANG_SQL {
-        return validate_sql(b, f, source, analyzed);
+        SQL_VALIDATOR => return validate_sql(b, f, source, analyzed),
+        PLPGSQL_VALIDATOR => {}
+        other => return Err(PgError::unimplemented("SQL-37", format!("language validator function with OID {other}"))),
     }
     let Some(source) = source else { return Ok(()) };
-    if lang.name == "plpgsql" && f.ret == oids::TRIGGER && !f.in_arg_types().is_empty() {
+    // `plpgsql_validator` refuses a shell type, a pseudo-type, even when bodies are not checked.
+    let shell = |ty: Oid| pgarbor_types::TypeEnv::type_info(b.env, ty).is_some_and(|t| t.is_shell());
+    let refused = if shell(f.ret) {
+        Some(("return", f.ret))
+    } else {
+        f.args.iter().find(|a| shell(a.type_oid)).map(|a| ("accept", a.type_oid))
+    };
+    if let Some((verb, ty)) = refused {
+        let name = b.type_name(TypeId::of(ty));
+        return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("PL/pgSQL functions cannot {verb} type {name}")));
+    }
+    if f.ret == oids::TRIGGER && !f.in_arg_types().is_empty() {
         return Err(invalid_fn_def("trigger functions cannot have declared arguments")
             .with_hint("The arguments of the trigger can be accessed through TG_NARGS and TG_ARGV instead.")
             .with_context_line(format!("compilation of PL/pgSQL function \"{}\" near line 1", f.name)));
@@ -700,7 +745,7 @@ fn validate(
     if !b.env.check_function_bodies() {
         return Ok(());
     }
-    if lang.name == "plpgsql" && f.ret == oids::EVENT_TRIGGER && !f.in_arg_types().is_empty() {
+    if f.ret == oids::EVENT_TRIGGER && !f.in_arg_types().is_empty() {
         return Err(invalid_fn_def("event trigger functions cannot have declared arguments")
             .with_context_line(format!("compilation of PL/pgSQL function \"{}\" near line 1", f.name)));
     }
@@ -857,7 +902,10 @@ impl RoutineStmt {
             identity_groups: Vec::new(),
             fk_set_groups: Vec::new(),
             view_trailer: None,
+            table_layout: None,
+            schema_elements: Vec::new(),
             overriding: self.overriding,
+            cte_overriding: self.cte_overriding.clone(),
             byte_start: self.byte_start,
             byte_end: self.byte_start + self.text.len(),
             pos: source.pos_of_byte(self.byte_start),

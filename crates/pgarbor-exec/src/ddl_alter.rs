@@ -217,8 +217,28 @@ pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResu
         AlterAction::DatabaseConfig { name, guc, value } => {
             if let Some(v) = value {
                 cx.se.guc.check_setting(guc, v)?;
+            } else {
+                cx.se.guc.check_reset(guc)?;
             }
             run_plain(cx, |d| d.set_database_config(name, guc, value.as_deref()))?;
+            if value.is_some() {
+                cx.se.guc.define_placeholder(guc)?;
+            }
+        }
+        AlterAction::DatabaseConfigFromCurrent { name, guc } => {
+            // PG stores the session's current value (GetConfigOptionByName) as the database default.
+            let value = cx.se.guc.get(guc).ok_or_else(|| {
+                PgError::new(SqlState::UNDEFINED_OBJECT, format!("unrecognized configuration parameter \"{guc}\""))
+            })?;
+            cx.se.guc.check_setting(guc, &value)?;
+            run_plain(cx, |d| d.set_database_config(name, guc, Some(&value)))?;
+        }
+        AlterAction::DatabaseResetAll { name } => {
+            let guc = cx.se.guc;
+            run_plain(cx, |d| d.reset_database_config_all(name, |setting| guc.check_reset(setting).is_ok()))?;
+        }
+        AlterAction::DatabaseTablespace { name, tablespace } => {
+            run_plain(cx, |d| d.alter_database_tablespace(name, tablespace))?;
         }
         AlterAction::DatabaseOptions { name, allow_conn, conn_limit, is_template } => {
             let (allow_conn, conn_limit, is_template) = (*allow_conn, *conn_limit, *is_template);

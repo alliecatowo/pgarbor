@@ -266,21 +266,64 @@ impl<'a> CatalogTxn<'a> {
     /// superuser required.
     // CONTRACT
     pub fn set_database_config(&mut self, name: &str, guc: &str, value: Option<&str>) -> Result<()> {
+        let oid = self.database_config_target(name, "ALTER DATABASE SET")?;
+        self.update_database(oid, |d| {
+            apply_guc(&mut d.config, guc, value);
+            Ok(())
+        })
+    }
+
+    /// `ALTER DATABASE db RESET ALL` (owner or superuser). A superuser removes every database-level
+    /// setting; anyone else only those `may_reset` allows, the rest stay (PG `GUCArrayReset`).
+    pub fn reset_database_config_all(&mut self, name: &str, may_reset: impl Fn(&str) -> bool) -> Result<()> {
+        let oid = self.database_config_target(name, "ALTER DATABASE RESET ALL")?;
+        let superuser = self.snapshot()?.role(self.current_user()).is_some_and(|r| r.superuser);
+        self.update_database(oid, |d| {
+            d.config.retain(|e| !superuser && !e.split_once('=').is_some_and(|(guc, _)| may_reset(guc)));
+            Ok(())
+        })
+    }
+
+    /// Lookup and privilege check shared by the database-level `SET` / `RESET` forms: unknown database
+    /// 3D000, builtin template 0A000, not owner 42501. Returns the database oid.
+    fn database_config_target(&mut self, name: &str, what: &str) -> Result<Oid> {
         let snap = self.snapshot()?;
         let current = self.current_user();
         let session_db = self.session_database()?;
 
         let db = snap.database_by_name(name).ok_or_else(|| crate::errors::database_does_not_exist(name))?;
         if !self.data.databases.contains_key(&db.oid) {
-            return Err(PgError::unimplemented("CAT-09", "ALTER DATABASE SET on a builtin template database"));
+            return Err(PgError::unimplemented("CAT-09", format!("{what} on a builtin template database")));
         }
         let graph = RoleGraph::build(&snap, session_db)?;
         check_database_owner(&graph, db, current)?;
-        let oid = db.oid;
-        self.update_database(oid, |d| {
-            apply_guc(&mut d.config, guc, value);
-            Ok(())
-        })
+        Ok(db.oid)
+    }
+
+    /// `ALTER DATABASE db SET TABLESPACE t` in PG `movedb` order: the database (3D000), its
+    /// ownership, not the open one (55006), the tablespace (42704), CREATE on it (42501) and not
+    /// `pg_global` (22023). Every database is in `pg_default`, so what remains changes nothing.
+    pub fn alter_database_tablespace(&mut self, name: &str, tablespace: &str) -> Result<()> {
+        let snap = self.snapshot()?;
+        let current = self.current_user();
+        let session_db = self.session_database()?;
+        let db = snap.database_by_name(name).ok_or_else(|| crate::errors::database_does_not_exist(name))?;
+        let graph = RoleGraph::build(&snap, session_db)?;
+        check_database_owner(&graph, db, current)?;
+        if db.oid == session_db {
+            return Err(PgError::new(SqlState::OBJECT_IN_USE, "cannot change the tablespace of the currently open database"));
+        }
+        let target = crate::builtin::TABLESPACES.iter().find(|t| t.name == tablespace).ok_or_else(|| {
+            PgError::new(SqlState::UNDEFINED_OBJECT, format!("tablespace \"{tablespace}\" does not exist"))
+        })?;
+        // GRANT on a tablespace is unsupported, so only its owner and superusers have CREATE.
+        if !graph.is_superuser(current) && !graph.has_privs_of_role(current, target.owner)? {
+            return Err(crate::errors::permission_denied_for("tablespace", tablespace));
+        }
+        if target.name == "pg_global" {
+            return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "pg_global cannot be used as default tablespace"));
+        }
+        Ok(())
     }
 
     /// ALTER DATABASE ... ALLOW_CONNECTIONS / CONNECTION LIMIT / IS_TEMPLATE.

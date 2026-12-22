@@ -102,6 +102,8 @@ pub enum GucSource {
     Session,
     /// Internally forced (`override`).
     Override,
+    /// Written by `initdb` (`configuration file`).
+    ConfigurationFile,
 }
 
 impl GucSource {
@@ -109,6 +111,7 @@ impl GucSource {
     pub fn as_str(self) -> &'static str {
         match self {
             GucSource::Default => "default",
+            GucSource::ConfigurationFile => "configuration file",
             GucSource::Client => "client",
             GucSource::Database => "database",
             GucSource::User => "user",
@@ -217,9 +220,13 @@ impl GucTable {
         }
         // What `initdb` writes into postgresql.conf for an English locale: the built-in value stays
         // `pg_catalog.simple`, but sessions start (and RESET returns) with `english`.
-        if let Some(slot) = inner.slots.iter_mut().find(|s| s.def.name == "default_text_search_config") {
+        // What `initdb` writes to postgresql.conf for an English locale; `boot_val` stays `simple`.
+        if let Some(idx) = inner.slots.iter().position(|s| s.def.name == "default_text_search_config") {
+            let slot = &mut inner.slots[idx];
             slot.value = "pg_catalog.english".to_string();
             slot.reset_val = slot.value.clone();
+            slot.source = GucSource::ConfigurationFile;
+            slot.reset_source = GucSource::ConfigurationFile;
         }
         GucTable { inner: RefCell::new(inner) }
     }
@@ -553,6 +560,16 @@ impl pgarbor_exec::GucAccess for GucTable {
         Ok(format!("{}={text}", def.name))
     }
 
+    fn define_placeholder(&self, name: &str) -> Result<()> {
+        if is_placeholder_name(name) {
+            check_custom_name(name)?;
+            let mut guard = self.inner.borrow_mut();
+            let inner: &mut GucInner = &mut guard;
+            inner.placeholders.entry(name.to_ascii_lowercase()).or_default();
+        }
+        Ok(())
+    }
+
     fn check_setting(&self, name: &str, value: &str) -> Result<()> {
         let guard = self.inner.borrow();
         let inner: &GucInner = &guard;
@@ -561,9 +578,24 @@ impl pgarbor_exec::GucAccess for GucTable {
         }
         let idx = lookup(inner, name)?;
         let def = inner.slots[idx].def;
+        check_settable(inner, def, true)?;
         let text = guc_value::join_set_values(def, &[value.to_string()])?;
         validate_value(def, &inner.slots[idx].value, &text)?;
         Ok(())
+    }
+
+    fn check_reset(&self, name: &str) -> Result<()> {
+        let guard = self.inner.borrow();
+        let inner: &GucInner = &guard;
+        if is_placeholder_name(name) {
+            check_custom_name(name)?;
+            return if inner.superuser {
+                Ok(())
+            } else {
+                Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("permission denied to set parameter \"{name}\"")))
+            };
+        }
+        check_settable(inner, inner.slots[lookup(inner, name)?].def, false)
     }
 }
 

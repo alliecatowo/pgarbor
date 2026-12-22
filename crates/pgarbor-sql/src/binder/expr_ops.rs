@@ -726,7 +726,12 @@ pub fn bind_unary_op(
         UnaryOperator::Minus => {
             // `-5` is a negative constant (PG `doNegate`), not a call to the prefix `-` operator.
             if let Expr::Value(v) = strip_nested(operand) {
-                if matches!(v.value, Value::Number(..)) {
+                let numeric = match &v.value {
+                    Value::Number(..) => true,
+                    Value::HexStringLiteral(_) => literal::is_hex_integer(b.src, v),
+                    _ => false,
+                };
+                if numeric {
                     return literal::bind_value(b, v, true);
                 }
             }
@@ -735,7 +740,7 @@ pub fn bind_unary_op(
         UnaryOperator::BangNot | UnaryOperator::PGPostfixFactorial => {
             Err(diag::syntax_error_near("!", op_pos))
         }
-        UnaryOperator::PGPrefixFactorial => Err(diag::syntax_error_near("!!", op_pos)),
+        UnaryOperator::PGPrefixFactorial => prefix_op(b, "!!", operand, op_pos, ec),
         other => match unary_op_name(other) {
             Some(name) => prefix_op(b, name, operand, op_pos, ec),
             None => Err(diag::syntax_error_near(&other.to_string(), op_pos)),

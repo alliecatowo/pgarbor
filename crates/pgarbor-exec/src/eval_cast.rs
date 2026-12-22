@@ -338,15 +338,31 @@ pub fn eval_field_select(ex: &mut Executor, f: &FieldSelect, row: &[Datum]) -> R
 pub fn eval_subscript(ex: &mut Executor, s: &SubscriptExpr, result_type: TypeId, row: &[Datum]) -> Result<Datum> {
     let _ = result_type;
     let array = eval(ex, &s.array, row)?;
+    // PG's subscript fetch is strict in the container: the subscripts of a NULL one are not evaluated.
+    if array.is_null() {
+        return Ok(Datum::Null);
+    }
+    if let Datum::Jsonb(j) = &array {
+        let mut keys = Vec::with_capacity(s.subscripts.len());
+        for item in &s.subscripts {
+            let key = item.lower.as_ref().ok_or_else(|| PgError::internal("jsonb subscript without a key"))?;
+            keys.push(eval(ex, key, row)?);
+        }
+        return pgarbor_types::json::ops::jsonb_subscript(j, &keys);
+    }
+    // Every subscript is evaluated, even after one that is NULL.
     let mut subs: Vec<Option<Subscript>> = Vec::with_capacity(s.subscripts.len());
+    let mut any_null = false;
     for item in &s.subscripts {
         match subscript_position(ex, item, s.is_slice, row)? {
             Some(sub) => subs.push(Some(sub)),
-            None => return Ok(Datum::Null),
+            None => any_null = true,
         }
     }
+    if any_null {
+        return Ok(Datum::Null);
+    }
     let arr = match array {
-        Datum::Null => return Ok(Datum::Null),
         Datum::Array(a) => a,
         // Fixed-length geometric arrays take exactly one zero-based subscript.
         Datum::Geo(geo) => {

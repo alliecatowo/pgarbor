@@ -164,6 +164,7 @@ impl WireCopyChannel {
             let mut state = self.shared.borrow_mut();
             state.started = true;
             state.direction_out = outbound;
+            state.finished = false;
         }
         let mut conn = self.io.borrow_mut();
         conn.send(&message).map_err(wire_to_pg)?;

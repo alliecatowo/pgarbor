@@ -326,7 +326,7 @@ fn reject_query_forms(q: &Query) -> Result<()> {
 fn check_catalog_qualifier(b: &Binder, qn: &QualName) -> Result<()> {
     match &qn.catalog {
         Some(cat) if cat.as_str() != b.ctx.session.database.as_str() => {
-            Err(diag::cross_database(&format!("{}.{}", cat, qn.display()), qn.pos))
+            Err(diag::cross_database_relation(&format!("{}.{}", cat, qn.display()), qn.pos))
         }
         _ => Ok(()),
     }
@@ -356,11 +356,8 @@ fn bind_view_options(b: &mut Binder, opts: &CreateTableOptions, materialized: bo
             SqlOption::Ident(id) => (b.ident(id), None),
             _ => return Err(diag::syntax("syntax error in WITH options", None)),
         };
-        if materialized {
-            if VIEW_OPTIONS.contains(&name.as_str()) {
-                return Err(diag::invalid_parameter_value(format!("unrecognized parameter \"{name}\""), None));
-            }
-            return Err(diag::unsupported_construct(&format!("storage parameter \"{name}\""), None));
+        if materialized && VIEW_OPTIONS.contains(&name.as_str()) {
+            return Err(diag::invalid_parameter_value(format!("unrecognized parameter \"{name}\""), None));
         }
         if seen.iter().any(|s| *s == name) {
             return Err(diag::invalid_parameter_value(
@@ -369,6 +366,11 @@ fn bind_view_options(b: &mut Binder, opts: &CreateTableOptions, materialized: bo
             ));
         }
         seen.push(name.clone());
+        if materialized {
+            // A materialized view has heap storage parameters, validated as for CREATE TABLE (reloptions.c).
+            stored.extend(super::ddl_table::storage_option(opt)?);
+            continue;
+        }
         match name.as_str() {
             "security_barrier" | "security_invoker" => {
                 // A bare name means `true` (reloptions: a missing value is the boolean true).

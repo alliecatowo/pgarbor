@@ -90,6 +90,9 @@ pub fn bind_statement(stmt: &RawStatement, ctx: &BindContext) -> Result<BindOutp
     b.fk_set_groups = stmt.fk_set_groups.clone();
     b.view_trailer = stmt.view_trailer.clone();
     b.overriding = stmt.overriding;
+    b.cte_overriding = stmt.cte_overriding.clone();
+    b.table_layout = stmt.table_layout.clone();
+    b.schema_elements = stmt.schema_elements.clone();
     b.storing_definition = super::plhook::is_storing(&stmt.source);
     classify::check_supported(&stmt.parsed, first_token(&stmt.text), Some(stmt.pos))?;
     if let Parsed::Ast(ast) = &stmt.parsed {
@@ -242,6 +245,9 @@ pub fn bind_extra_statement(b: &mut Binder, stmt: &ExtraStatement) -> Result<Bou
         ExtraStatement::AlterMaterializedView { if_exists, name, action } => {
             ddl_alter_other::bind_alter_matview(b, *if_exists, name, action)
         }
+        ExtraStatement::AlterMaterializedViewCmds { if_exists, name, cmds } => {
+            ddl_alter_other::bind_alter_matview_cmds(b, *if_exists, name, cmds)
+        }
         ExtraStatement::AlterIndex { if_exists, name, actions } => {
             ddl_alter::bind_alter_index_options(b, *if_exists, name, actions)
         }
@@ -369,6 +375,9 @@ mod tests {
             fk_set_groups: Vec::new(),
             view_trailer: None,
             overriding: None,
+            cte_overriding: Vec::new(),
+            table_layout: None,
+            schema_elements: Vec::new(),
             text: sql.to_string(),
             byte_start: 0,
             byte_end: sql.len(),

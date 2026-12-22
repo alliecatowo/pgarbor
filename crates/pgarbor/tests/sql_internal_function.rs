@@ -63,7 +63,11 @@ fn user_languages_and_transforms() {
     let (_db, mut s) = open();
     execute(&mut s, "CREATE TRUSTED LANGUAGE lx HANDLER plpgsql_call_handler NO VALIDATOR");
     assert_eq!(rows(&mut s, "SELECT 1 FROM pg_language WHERE lanname = 'lx'").len(), 1);
-    assert_eq!(error(&mut s, "CREATE FUNCTION g() RETURNS int LANGUAGE lx AS 'x'").0, "0A000");
+    // NO VALIDATOR: the body is not checked until the function runs.
+    execute(&mut s, "CREATE FUNCTION g() RETURNS int LANGUAGE lx AS 'x'");
+    assert_eq!(error(&mut s, "SELECT g()").0, "42601");
+    assert_eq!(error(&mut s, "DROP LANGUAGE lx").0, "2BP01");
+    execute(&mut s, "DROP FUNCTION g()");
     execute(&mut s, "DROP LANGUAGE lx");
     assert_eq!(error(&mut s, "DROP LANGUAGE lx").0, "42704");
 

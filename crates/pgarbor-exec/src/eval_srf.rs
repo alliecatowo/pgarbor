@@ -21,6 +21,7 @@
 //! (`FunctionItem::columns.len() > 1`, `Datum::Record`) is EXPANDED by [`expand_record`] into one
 //! value per column; a NULL record expands to NULLs. `columns.len() == 1` with a record-typed column
 //! is NOT expanded (`SELECT * FROM unnest(array[row(1,2)])` keeps one column).
+use pgarbor_types::tsearch::funcs;
 use pgarbor_catalog::sysfuncs::{self, CatalogCallCtx};
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_sql::ir::{BoundExpr, ExprKind, FuncCallExpr};
@@ -75,6 +76,15 @@ pub fn open_srf(ex: &mut Executor, call: &FuncCallExpr, result_type: TypeId, row
     if !proc.retset {
         let v = eval_call::call_function(ex, &handle, &args, &arg_types, result_type)?;
         return Ok(Box::new(std::iter::once(Ok::<Datum, PgError>(v))));
+    }
+
+    if funcs::takes_query(proc) {
+        if args.iter().any(|a| a.is_null()) {
+            return Ok(Box::new(std::iter::empty::<Result<Datum>>()));
+        }
+        let (types, rows) = crate::spi::query_rows(ex.cx, eval_call::text_arg(&args, 0)?)?;
+        let weights = args.get(1).and_then(Datum::as_str);
+        return Ok(values_iter(funcs::ts_stat(&types, &rows, weights)?));
     }
 
     match handle.imp {
@@ -206,6 +216,7 @@ mod tests {
             volatility: Volatility::Immutable,
             strict: true,
             is_cast_call: false,
+            packed_arg: false,
         }
     }
 

@@ -12,6 +12,7 @@
 //! locales; ICU 76 versions `153.128[.x]`).
 use crate::builtin;
 use crate::ddl::ext_operator::{def_bool, def_string, func_rettype, lookup_func_exact, lookup_func_ref, resolve_tn};
+use crate::ddl::ext_run::resolve_ext_object;
 use crate::ddl::ext_spec::*;
 use crate::env::CatalogEnv;
 use crate::errors;
@@ -80,6 +81,19 @@ fn icu_language_tag(loc: &str) -> String {
         "und".to_string()
     } else {
         tag
+    }
+}
+
+/// `get_collation_actual_version`: the version a collation with these names has now. CREATE
+/// COLLATION records it and `pg_collation_actual_version` reports it for user collations.
+pub fn actual_collation_version(provider: u8, collate: Option<&str>, locale: Option<&str>) -> Option<String> {
+    match provider {
+        b'c' => collate.and_then(libc_version),
+        b'b' => match locale {
+            Some("C") | None => None,
+            Some(_) => Some("1".to_string()),
+        },
+        _ => locale.map(icu_version),
     }
 }
 
@@ -419,7 +433,9 @@ impl<'a> CatalogTxn<'a> {
                         .with_detail("FROM cannot be specified together with any other options."))
                 }
                 other => {
-                    return Err(PgError::new(SqlState::SYNTAX_ERROR, format!("collation attribute \"{other}\" not recognized")))
+                    let mut e = PgError::new(SqlState::SYNTAX_ERROR, format!("collation attribute \"{other}\" not recognized"));
+                    e.position = d.pos;
+                    return Err(e);
                 }
             };
             if slot.is_some() {
@@ -502,7 +518,7 @@ impl<'a> CatalogTxn<'a> {
                         "PG_UNICODE_FAST" => "PG_UNICODE_FAST",
                         _ => {
                             return Err(PgError::new(
-                                SqlState::INVALID_PARAMETER_VALUE,
+                                SqlState::WRONG_OBJECT_TYPE,
                                 format!("invalid locale name \"{l}\" for builtin provider"),
                             ))
                         }
@@ -560,14 +576,7 @@ impl<'a> CatalogTxn<'a> {
             rules = r;
         }
         if version.is_none() {
-            version = match provider {
-                b'c' => collate.as_deref().and_then(libc_version),
-                b'b' => match locale.as_deref() {
-                    Some("C") | None => None,
-                    Some(_) => Some("1".to_string()),
-                },
-                _ => locale.as_deref().map(icu_version),
-            };
+            version = actual_collation_version(provider, collate.as_deref(), locale.as_deref());
         }
         // CollationCreate: name clash (same encoding, then the any-encoding / database-encoding shadow).
         let env = self.env()?;
@@ -591,7 +600,7 @@ impl<'a> CatalogTxn<'a> {
         let other = if encoding == -1 { builtin::UTF8_ENCODING } else { -1 };
         if clash(other) {
             if if_not_exists {
-                self.notice(PgError::notice(format!("collation \"{}\" already exists, skipping", name.name)));
+                self.notice(PgError::new(SqlState::DUPLICATE_OBJECT, format!("collation \"{}\" already exists, skipping", name.name)).with_severity(Severity::Notice));
                 return Ok(None);
             }
             return Err(PgError::new(SqlState::DUPLICATE_OBJECT, format!("collation \"{}\" already exists", name.name)));
@@ -699,6 +708,72 @@ impl<'a> CatalogTxn<'a> {
         self.drop_objects(&targets, if cascade { DropBehavior::Cascade } else { DropBehavior::Restrict })
     }
 
+    /// ALTER EXTENSION name ADD|DROP object (PG `ExecAlterExtensionContentsStmt`): the caller must own
+    /// the extension; membership is the extension's `members` list (the `pg_depend` deptype `e` rows).
+    /// Only user extensions keep a member list, so a built-in extension has no member changes here.
+    pub fn alter_extension_member(&mut self, name: &str, add: bool, object: &ExtObjRef) -> Result<()> {
+        let env = self.env()?;
+        let Some(oid) = env.extension_oid(name) else {
+            return Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("extension \"{name}\" does not exist")));
+        };
+        let ext_addr = ObjectAddress::new(ObjClass::Extension, oid);
+        if self.require_owner(&ext_addr).is_err() {
+            return Err(errors::must_be_owner("extension", name));
+        }
+        let addr = match resolve_ext_object(&env, object, false)? {
+            Some(a) => a,
+            None => return Err(PgError::internal("ALTER EXTENSION member target not resolved")),
+        };
+        let Some(mut ext) = env.snapshot().user_extension(oid).cloned() else {
+            return Err(PgError::unimplemented("CAT-EXT-08", "ALTER EXTENSION ADD/DROP on a built-in extension"));
+        };
+        match addr.class {
+            ObjClass::Cast => {
+                let cast = env.cast_info(addr.oid).ok_or_else(|| errors::cache_lookup_failed("cast", addr.oid))?;
+                self.require_cast_owner(cast.source, cast.target)?;
+            }
+            ObjClass::Transform => {
+                let transform = env.snapshot().transform(addr.oid).ok_or_else(|| errors::cache_lookup_failed("transform", addr.oid))?;
+                self.require_owner(&ObjectAddress::type_(transform.type_oid))?;
+            }
+            _ => self.require_owner(&addr)?,
+        }
+        // The array, row and multirange types created with the object follow it (PG
+        // `ExecAlterExtensionContentsRecurse`). All are checked before the member list changes.
+        for addr in with_subsidiary_types(&env, addr) {
+            let desc = crate::describe::describe_existing(&env, &addr)?;
+            let member = addr.whole();
+            let current = env.snapshot().extension_member_of(&addr);
+            if add {
+                if addr.class == ObjClass::Namespace && addr.oid == ext.namespace {
+                    let schema = env.snapshot().namespace(addr.oid)
+                        .ok_or_else(|| errors::cache_lookup_failed("namespace", addr.oid))?;
+                    return Err(PgError::new(
+                        SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                        format!("cannot add schema \"{}\" to extension \"{name}\" because the schema contains the extension", schema.name),
+                    ));
+                }
+                if let Some(other) = current {
+                    let other_name = env.extension_name(other).unwrap_or_default();
+                    return Err(PgError::new(
+                        SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                        format!("{desc} is already a member of extension \"{other_name}\""),
+                    ));
+                }
+                ext.members.push(member);
+            } else {
+                if current != Some(oid) {
+                    return Err(PgError::new(
+                        SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                        format!("{desc} is not a member of extension \"{name}\""),
+                    ));
+                }
+                ext.members.retain(|m| *m != member);
+            }
+        }
+        self.put_ext(ExtObject::Extension(ext))
+    }
+
     /// ALTER EXTENSION name UPDATE [TO version] / SET SCHEMA.
     pub fn alter_extension(&mut self, name: &str, version: Option<&str>, schema: Option<&str>) -> Result<()> {
         let env = self.env()?;
@@ -741,7 +816,133 @@ impl<'a> CatalogTxn<'a> {
     }
 }
 
+/// `object` followed by the types that exist because of it: a relation's row type, a range's
+/// multirange, and the array type of each.
+fn with_subsidiary_types(env: &CatalogEnv, object: ObjectAddress) -> Vec<ObjectAddress> {
+    let mut objects = vec![object];
+    let mut next = 0;
+    while let Some(&current) = objects.get(next) {
+        next += 1;
+        let mut types = Vec::new();
+        match current.class {
+            ObjClass::Relation => types.extend(env.snapshot().relation(current.oid).map(|r| r.rowtype)),
+            ObjClass::Type => {
+                types.extend(env.type_info(current.oid).map(|t| t.array));
+                types.extend(env.range_info(current.oid).map(|r| r.multirange));
+            }
+            _ => {}
+        }
+        objects.extend(types.into_iter().filter(|&t| t != 0).map(ObjectAddress::type_));
+    }
+    objects
+}
+
 /// `IsBinaryCoercibleWithCast`: binary-coercible, ignoring the cast OID.
 fn binary_coercible_with_cast(env: &CatalogEnv, s: Oid, t: Oid) -> Result<bool> {
     pgarbor_types::cast::lookup::is_binary_coercible(env, s, t)
+}
+
+#[cfg(test)]
+mod ownership_tests {
+    use super::*;
+    use crate::ddl::spec::{ColumnSpec, CreateRoleSpec, CreateTableSpec};
+    use crate::model::{Persistence, RelKind};
+    use crate::search_path::SearchPath;
+    use crate::testing;
+    use pgarbor_types::TypeId;
+
+    #[test]
+    fn extension_cannot_adopt_its_own_schema() -> Result<()> {
+        let (mut kv, env) = testing::bootstrapped()?;
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            let oid = t.new_oid()?;
+            t.put_ext(ExtObject::Extension(crate::model::ext::Extension {
+                oid, name: "test_ext".into(), namespace: 2200, owner: 10,
+                version: "1".into(), relocatable: true, members: Vec::new(),
+                auto_dependents: Vec::new(), requires: Vec::new(),
+            }))
+        })?;
+        let schema = ObjectAddress::new(ObjClass::Namespace, 2200);
+        let mut txn = CatalogTxn::begin(&mut kv, &env)?;
+        let error = txn.alter_extension_member("test_ext", true, &ExtObjRef::Address(schema)).expect_err("extension's schema");
+        assert_eq!(error.sqlstate.code(), "55000");
+        assert!(txn.env()?.snapshot().extension_member_of(&schema).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn extension_membership_follows_row_and_array_types() -> Result<()> {
+        let (mut kv, env) = testing::bootstrapped()?;
+        let spec = CreateTableSpec {
+            namespace: 2200, name: "member_table".into(), owner: 10,
+            kind: RelKind::Table, persistence: Persistence::Permanent,
+            columns: vec![ColumnSpec::new("id", TypeId::INT4)], constraints: Vec::new(),
+            options: Vec::new(), if_not_exists: false, inherits: Vec::new(), extra: Default::default(),
+        };
+        let (_, env) = testing::run(&mut kv, &env, |t| t.create_table(&spec).map(|_| ()))?;
+        let table = env.resolve_relation(None, "member_table")?.oid;
+        let (rowtype, array) = env.snapshot().relation(table).map(|r| (r.rowtype, r.array_type)).expect("table");
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            let oid = t.new_oid()?;
+            t.put_ext(ExtObject::Extension(crate::model::ext::Extension {
+                oid, name: "test_ext".into(), namespace: 2200, owner: 10, version: "1".into(), relocatable: true,
+                members: Vec::new(), auto_dependents: Vec::new(), requires: Vec::new(),
+            }))
+        })?;
+        let object = ExtObjRef::Address(ObjectAddress::relation(table));
+        let members = [ObjectAddress::relation(table), ObjectAddress::type_(rowtype), ObjectAddress::type_(array)];
+        let (_, env) = testing::run(&mut kv, &env, |t| t.alter_extension_member("test_ext", true, &object))?;
+        assert!(members.iter().all(|m| env.snapshot().extension_member_of(m).is_some()));
+        let (_, env) = testing::run(&mut kv, &env, |t| t.alter_extension_member("test_ext", false, &object))?;
+        assert!(members.iter().all(|m| env.snapshot().extension_member_of(m).is_none()));
+
+        // A subsidiary type that is already a member refuses the whole change.
+        let array_object = ExtObjRef::Address(ObjectAddress::type_(array));
+        let (_, env) = testing::run(&mut kv, &env, |t| t.alter_extension_member("test_ext", true, &array_object))?;
+        let mut txn = CatalogTxn::begin(&mut kv, &env)?;
+        let error = txn.alter_extension_member("test_ext", true, &object).expect_err("array type is a member");
+        assert_eq!(error.sqlstate.code(), "55000");
+        assert!(txn.env()?.snapshot().extension_member_of(&ObjectAddress::relation(table)).is_none());
+        drop(txn);
+
+        // DROP EXTENSION takes the member and its types with it.
+        let (_, dropped) = testing::run(&mut kv, &env, |t| {
+            t.alter_extension_member("test_ext", false, &array_object)?;
+            t.alter_extension_member("test_ext", true, &object)?;
+            t.drop_extensions(false, &["test_ext".into()], false)
+        })?;
+        assert!(dropped.snapshot().relation(table).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn extension_owner_cannot_adopt_another_roles_table() -> Result<()> {
+        let (mut kv, env) = testing::bootstrapped()?;
+        let mut owner = 0;
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            owner = t.create_role(&CreateRoleSpec::new("ext_owner"))?;
+            Ok(())
+        })?;
+        let spec = CreateTableSpec {
+            namespace: 2200, name: "other_table".into(), owner: 10,
+            kind: RelKind::Table, persistence: Persistence::Permanent,
+            columns: vec![ColumnSpec::new("id", TypeId::INT4)], constraints: Vec::new(),
+            options: Vec::new(), if_not_exists: false, inherits: Vec::new(), extra: Default::default(),
+        };
+        let (_, env) = testing::run(&mut kv, &env, |t| t.create_table(&spec).map(|_| ()))?;
+        let table = env.resolve_relation(None, "other_table")?.oid;
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            let oid = t.new_oid()?;
+            t.put_ext(ExtObject::Extension(crate::model::ext::Extension {
+                oid, name: "test_ext".into(), namespace: 2200, owner, version: "1".into(), relocatable: true,
+                members: Vec::new(), auto_dependents: Vec::new(), requires: Vec::new(),
+            }))
+        })?;
+        let env = env.with_current_user(owner, &SearchPath::default())?;
+        let mut txn = CatalogTxn::begin(&mut kv, &env)?;
+        let error = txn.alter_extension_member("test_ext", true, &ExtObjRef::Address(ObjectAddress::relation(table))).expect_err("must own member");
+        assert_eq!(error.sqlstate.code(), "42501");
+        assert!(txn.env()?.snapshot().extension_member_of(&ObjectAddress::relation(table)).is_none());
+        Ok(())
+    }
 }

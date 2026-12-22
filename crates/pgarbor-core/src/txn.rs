@@ -48,13 +48,16 @@ use crate::locks::table::LockScope;
 use crate::locks::tag::LockTag;
 use crate::overlay::Overlay;
 use crate::savepoint::Savepoint;
+use crate::sequence::state::SequenceState;
 use crate::session::SessionShared;
+use crate::shared_keys;
 use crate::types::{
     AcquireResult, IsolationLevel, LockOutcome, SubXactId, TxnKind, TxnOptions, TxnState, WaitLimits, WaitPolicy,
 };
-use pgarbor_common::{BranchId, CommitSeq, KvRead, Oid, RelId, Result, TxnId};
+use pgarbor_common::{BranchId, CommitSeq, KvIter, KvRead, Oid, RelId, Result, TxnId};
 use pgarbor_storage::TreeSnapshot;
 use std::collections::HashMap;
+use std::ops::Bound;
 use std::sync::Arc;
 
 // CONTRACT
@@ -71,7 +74,31 @@ pub struct HeldKey {
 pub struct TxnSnapshot {
     /// Tree of the transaction's database as of `commit_seq`.
     pub tree: TreeSnapshot,
+    /// Tree of the shared rows, from the same storage snapshot; None on the database that holds
+    /// them (amendment pgarbor-core-05).
+    pub shared: Option<TreeSnapshot>,
     pub commit_seq: CommitSeq,
+}
+
+impl TxnSnapshot {
+    /// Committed value of `key`, from the tree that owns it.
+    pub(crate) fn base_get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        base_get(&self.tree, self.shared.as_ref(), key)
+    }
+
+    pub(crate) fn base_scan<'a>(&'a self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<KvIter<'a>> {
+        match &self.shared {
+            Some(shared) => shared_keys::scan(&self.tree, shared, lower, upper),
+            None => self.tree.scan(lower, upper),
+        }
+    }
+}
+
+fn base_get(tree: &TreeSnapshot, shared: Option<&TreeSnapshot>, key: &[u8]) -> Result<Option<Vec<u8>>> {
+    match shared {
+        Some(shared) if shared_keys::is_shared_key(key) => shared.get(key),
+        _ => tree.get(key),
+    }
 }
 
 // CONTRACT
@@ -95,12 +122,16 @@ pub struct Txn {
     /// Statements that took a snapshot so far.
     pub(crate) statements: u64,
     pub(crate) overlay: Overlay,
+    /// Private sequence states after [`Txn::detach_sequences`].
+    pub(crate) detached_sequences: Option<HashMap<RelId, SequenceState>>,
     pub(crate) savepoints: Vec<Savepoint>,
     /// Last subxact id handed out (ids start at 1; 0 = top level).
     pub(crate) last_subxact: u32,
     pub(crate) held_keys: HashMap<Vec<u8>, HeldKey>,
     pub(crate) limits: WaitLimits,
     pub(crate) wrote: bool,
+    /// Set by `txid_current()`-style calls that assign the transaction id without a write (PG GetTopTransactionId).
+    pub(crate) xid_requested: bool,
     pub(crate) started_unix_ms: u64,
     /// Set by commit/rollback; `Drop` releases locks only when false.
     pub(crate) finished: bool,
@@ -149,12 +180,14 @@ impl Txn {
             state: TxnState::InProgress,
             snapshot: None,
             statements: 0,
+            detached_sequences: None,
             overlay: Overlay::new(),
             savepoints: Vec::new(),
             last_subxact: 0,
             held_keys: HashMap::new(),
             limits: WaitLimits::default(),
             wrote: false,
+            xid_requested: false,
             started_unix_ms: now,
             finished: false,
         })
@@ -195,6 +228,14 @@ impl Txn {
     }
     pub fn has_written(&self) -> bool {
         self.wrote
+    }
+    /// PG `TransactionIdIsValid(GetTopTransactionIdIfAny())`: true once a write or an explicit xid request assigned one.
+    pub fn xid_assigned(&self) -> bool {
+        self.wrote || self.xid_requested
+    }
+    /// PG `GetTopTransactionId()`: assign the top-level transaction id now, without a write.
+    pub fn request_xid(&mut self) {
+        self.xid_requested = true;
     }
     /// Whether a snapshot has been taken (PG FirstSnapshotSet).
     pub fn has_snapshot(&self) -> bool {
@@ -259,7 +300,7 @@ impl Txn {
         if self.isolation.uses_statement_snapshot() || self.snapshot.is_none() {
             let take = || {
                 let head = fresh_head(self)?;
-                Ok(TxnSnapshot { tree: head.tree, commit_seq: head.snapshot.commit_seq() })
+                Ok(TxnSnapshot { tree: head.tree, shared: head.shared, commit_seq: head.snapshot.commit_seq() })
             };
             let snapshot = if self.isolation == IsolationLevel::Serializable {
                 self.engine.ssi().begin(self, take)?
@@ -335,7 +376,7 @@ impl Txn {
             return Ok(true);
         }
         match key {
-            Some(key) => Ok(head.tree.get(key)? == snapshot.tree.get(key)?),
+            Some(key) => Ok(base_get(&head.tree, head.shared.as_ref(), key)? == snapshot.base_get(key)?),
             None => Ok(false),
         }
     }
@@ -345,7 +386,10 @@ impl Txn {
         let already_held = self.held_keys.get(key).is_some_and(|h| strength(h.mode) >= strength(mode));
         if !already_held {
             let subxact = self.current_subxact();
-            let tag = LockTag::Key { branch: self.branch, database: self.database, key: key.to_vec() };
+            // A shared row is one object for every database: lock it under one tag.
+            let database =
+                if shared_keys::is_shared_key(key) { shared_keys::SHARED_DATABASE_OID } else { self.database };
+            let tag = LockTag::Key { branch: self.branch, database, key: key.to_vec() };
             let scope = LockScope::Transaction { txn: self.id, subxact };
             let res = self.engine.locks().acquire(&self.session, scope, &tag, mode, policy, &self.limits)?;
             if res == AcquireResult::NotAvailable {
@@ -364,8 +408,8 @@ impl Txn {
         if head.snapshot.commit_seq() == snap.commit_seq {
             return Ok(LockOutcome::Unchanged);
         }
-        let latest = head.tree.get(key)?;
-        let mine = snap.tree.get(key)?;
+        let latest = base_get(&head.tree, head.shared.as_ref(), key)?;
+        let mine = snap.base_get(key)?;
         if latest == mine {
             Ok(LockOutcome::Unchanged)
         } else {

@@ -87,8 +87,9 @@ pub fn assemble_row(ex: &mut Executor, td: &TableDesc, spec: &InsertSpec, input:
             row[slot] = Datum::Null;
         }
     }
-    // Stored generated columns see the full row built so far (attnum order).
-    for (attnum, expr) in spec.generated.iter() {
+    // For routed INSERT, the destination partition supplies the generated expressions.
+    let generated = if td.kind == pgarbor_catalog::model::RelKind::PartitionedTable { &[] } else { spec.generated.as_slice() };
+    for (attnum, expr) in generated {
         let slot = slot_index(td, *attnum)?;
         let value = eval::eval(ex, expr, &row)?;
         row[slot] = value;
@@ -146,7 +147,9 @@ pub fn insert_input_row(
     // Tuple routing (partitioned target): store into the leaf, report the row in the target layout.
     if td.kind == pgarbor_catalog::model::RelKind::PartitionedTable {
         let rtd = crate::tabledesc::table_desc(&*ex.cx, td.oid)?;
-        let (leaf, leaf_row) = crate::partition::route(ex, rtd, row)?;
+        let (leaf, mut leaf_row) = crate::partition::route(ex, rtd, row)?;
+        let leaf_generated = dml_conflict::partition_generated(ex, &leaf)?;
+        crate::dml_update::recompute_generated(ex, &leaf_generated, &mut leaf_row)?;
         if crate::plpgsql::has_before_trigger(ex.cx, leaf.oid, pgarbor_catalog::model::object::TriggerEvent::Insert) {
             return Err(crate::ddl_objects::unsupported_trigger("row triggers on partition-routed INSERT"));
         }
@@ -155,10 +158,11 @@ pub fn insert_input_row(
             Some(conflict) => match dml_conflict::insert_or_resolve(
                 ex,
                 &leaf,
+                td,
                 &leaf_conflict(ex, &leaf, conflict),
                 leaf_row,
+                &leaf_generated,
                 conflict_state,
-                Some(td),
             )? {
                 ConflictOutcome::Inserted { rowid, row } => {
                     Ok(Some(InsertedRow { table: leaf.oid, rowid, old: None, row: back(&row) }))
@@ -182,7 +186,7 @@ pub fn insert_input_row(
         crate::constraints::check_rls_wco(ex, td, &row, WcoKind::RlsInsert)?;
     }
     match &spec.on_conflict {
-        Some(conflict) => match dml_conflict::insert_or_resolve(ex, td, conflict, row, conflict_state, None)? {
+        Some(conflict) => match dml_conflict::insert_or_resolve(ex, td, td, conflict, row, &spec.generated, conflict_state)? {
             ConflictOutcome::Inserted { rowid, row } => Ok(Some(InsertedRow { table: td.oid, rowid, old: None, row })),
             ConflictOutcome::Updated { rowid, old, row } => {
                 Ok(Some(InsertedRow { table: td.oid, rowid, old: Some(old), row }))

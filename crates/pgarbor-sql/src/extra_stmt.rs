@@ -201,6 +201,10 @@ pub enum AlterDatabaseAction {
     Options { allow_connections: Option<bool>, connection_limit: Option<i32>, is_template: Option<bool> },
     /// `SET guc { TO | = } value | FROM CURRENT` (`value` None) or `RESET guc` (`reset = true`).
     Set { name: String, value: Option<Vec<String>>, reset: bool },
+    /// `RESET ALL`: drops every database-level setting of the database.
+    ResetAll,
+    /// `SET TABLESPACE name`: moves the database; parsed so its syntax and transaction checks run first.
+    SetTablespace(Ident),
 }
 
 /// The action of a large-object statement.
@@ -272,6 +276,10 @@ pub enum ExtraStatement {
     /// `ALTER MATERIALIZED VIEW [IF EXISTS] name RENAME TO new` / `SET SCHEMA` / `OWNER TO` (the only
     /// forms bound in v1); other actions are `Unsupported`.
     AlterMaterializedView { if_exists: bool, name: ObjectName, action: AlterMatViewAction },
+    /// `ALTER MATERIALIZED VIEW [IF EXISTS] name cmd [, cmd ...]` for the subcommands that are not a
+    /// single standalone action (storage parameters, column attributes, CLUSTER). All commands apply
+    /// together or not at all (PG runs one `ATController` pass per statement).
+    AlterMaterializedViewCmds { if_exists: bool, name: ObjectName, cmds: Vec<MatViewCmd> },
     /// `ALTER INDEX [IF EXISTS] name action [, action ...]` for the storage-parameter and tablespace
     /// subcommands (`SET (..)`, `RESET (..)`, `SET TABLESPACE`). `RENAME TO` stays with sqlparser.
     AlterIndex { if_exists: bool, name: ObjectName, actions: Vec<RelOptionAction> },
@@ -331,6 +339,37 @@ pub enum AlterMatViewAction {
     OwnerTo(Ident),
     /// `RENAME [COLUMN] old TO new`.
     RenameColumn { old: Ident, new: Ident },
+}
+
+/// One subcommand of a comma-separated `ALTER MATERIALIZED VIEW` list (PG `alter_table_cmd` forms that
+/// apply to a materialized view). Standalone forms (`RENAME`, `SET SCHEMA`, `OWNER TO`) reach the
+/// binder as [`AlterMatViewAction`] instead.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub enum MatViewCmd {
+    /// `SET (name [= value], ...)` / `RESET (name, ...)` storage parameters of the relation.
+    Options(RelOptionAction),
+    /// `ALTER [COLUMN] c SET STATISTICS n | SET STORAGE s | SET COMPRESSION m | SET (..) | RESET (..)`.
+    Column { column: Ident, action: ColumnAttrAction },
+    /// `CLUSTER ON index` (`Some`) / `SET WITHOUT CLUSTER` (`None`).
+    ClusterOn(Option<Ident>),
+}
+
+/// The column-level subcommands of `ALTER MATERIALIZED VIEW ... ALTER [COLUMN] c` (PG `AT_SetStatistics`,
+/// `AT_SetStorage`, `AT_SetCompression`, `AT_SetOptions`, `AT_ResetOptions`).
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub enum ColumnAttrAction {
+    /// `SET STATISTICS n` (signed, as PG `SignedIconst`; the range is checked by the catalog).
+    Statistics(i32),
+    /// `SET STORAGE name` (`plain`, `external`, `extended`, `main`; checked by the binder).
+    Storage(Ident),
+    /// `SET COMPRESSION name` (`pglz`, `lz4`, `default`; checked by the binder).
+    Compression(Ident),
+    /// `SET (name = value, ...)` on the column (attribute options, as `name=value` strings).
+    Options(Vec<String>),
+    /// `RESET (name, ...)` on the column.
+    ResetOptions(Vec<String>),
 }
 
 /// One subcommand of `ALTER INDEX` / `ALTER VIEW` (PG `alter_table_cmds` subset), in source order.
@@ -437,6 +476,8 @@ pub struct RoutineStmt {
     pub is_return: bool,
     pub parsed: Parsed,
     pub overriding: Option<Overriding>,
+    /// The clause of the `INSERT`s that are CTE bodies.
+    pub(crate) cte_overriding: crate::parser::CteOverriding,
     /// Source text, and where it starts in the submitted string (bytes).
     pub text: String,
     pub byte_start: usize,

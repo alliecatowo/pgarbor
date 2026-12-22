@@ -52,8 +52,9 @@ use sqlparser::ast::{
 
 use super::context::Binder;
 use super::dispatch::{DROP_DOMAIN_KEY, DROP_ROUTINE_KEY};
-use super::types::resolve_data_type;
+use super::types::{data_type_to_type_name, resolve_data_type};
 use crate::diag;
+use crate::ext_stmt::ObjectRef;
 use crate::extra_stmt::{ExtraStatement, RoutineKind};
 use crate::ir::{BoundDrop, BoundStatement, BoundTruncate};
 use crate::names::QualName;
@@ -107,7 +108,7 @@ fn plain_name(b: &mut Binder, name: &ObjectName) -> Result<QualName> {
 /// The DROP target of a schema-qualifiable name without arguments (tables, types, domains, ...).
 fn plain_target(b: &mut Binder, name: &ObjectName) -> Result<DropTarget> {
     let q = name_of(b, name)?;
-    Ok(DropTarget { schema: q.schema, name: q.name, args: None, all_args_lookup: false })
+    Ok(DropTarget { schema: q.schema, name: q.name, args: None, all_args_lookup: false, arg_spellings: None })
 }
 
 /// `ObjectType` -> `DropKind` for the object types that go through `drop_by_names`.
@@ -137,11 +138,24 @@ fn drop_targets(b: &mut Binder, kind: DropKind, names: &[ObjectName]) -> Result<
         let target = match kind {
             DropKind::Schema | DropKind::Role => {
                 let q = plain_name(b, name)?;
-                DropTarget { schema: None, name: q.name, args: None, all_args_lookup: false }
+                DropTarget { schema: None, name: q.name, args: None, all_args_lookup: false, arg_spellings: None }
             }
             _ => plain_target(b, name)?,
         };
         out.push(target);
+    }
+    Ok(out)
+}
+
+/// The IN-argument types of a routine's written argument list as PG `TypeNameToString` spells them,
+/// for the IF EXISTS NOTICE (`int4` stays `int4`, `integer` is `pg_catalog.int4`).
+fn arg_type_spellings(b: &mut Binder, list: &[OperateFunctionArg], pos: Option<u32>) -> Result<Vec<String>> {
+    let mut out = Vec::with_capacity(list.len());
+    for arg in list {
+        if matches!(arg.mode, Some(ArgMode::Out)) {
+            continue;
+        }
+        out.push(data_type_to_type_name(b, &arg.data_type, pos)?.grammar_text());
     }
     Ok(out)
 }
@@ -166,13 +180,13 @@ fn routine_targets(b: &mut Binder, descs: &[FunctionDesc]) -> Result<Vec<DropTar
     let mut out = Vec::with_capacity(descs.len());
     for desc in descs {
         let q = name_of(b, &desc.name)?;
-        let args = match &desc.args {
-            None => None,
-            Some(list) => Some(arg_type_oids(b, list, q.pos)?),
+        let (args, arg_spellings) = match &desc.args {
+            None => (None, None),
+            Some(list) => (Some(arg_type_oids(b, list, q.pos)?), Some(arg_type_spellings(b, list, q.pos)?)),
         };
         // PG `LookupFuncWithArgs`: a non-empty list with no parameter mode at all (no IN/OUT/INOUT/VARIADIC).
         let all_args_lookup = desc.args.as_ref().is_some_and(|list| !list.is_empty() && list.iter().all(|a| a.mode.is_none()));
-        out.push(DropTarget { schema: q.schema, name: q.name, args, all_args_lookup });
+        out.push(DropTarget { schema: q.schema, name: q.name, args, all_args_lookup, arg_spellings });
     }
     Ok(out)
 }
@@ -403,7 +417,7 @@ fn comment_column(b: &mut Binder, name: &ObjectName, if_exists: bool) -> Result<
         [cat, s, t, c] => {
             if *cat != b.ctx.session.database {
                 let full = format!("{cat}.{s}.{t}");
-                return Err(at(diag::cross_database(&full, pos), pos));
+                return Err(at(diag::cross_database_relation(&full, pos), pos));
             }
             (Some(s.as_str()), t.as_str(), c.as_str())
         }
@@ -642,6 +656,41 @@ fn bind_comment_inner(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement
     })
 }
 
+/// The member object of ALTER EXTENSION ADD|DROP for the kinds the catalog does not look up itself
+/// (relations, routines, schemas): the same lookups COMMENT ON uses. `None` for other kinds.
+pub(super) fn extension_member_address(b: &mut Binder, object: &ObjectRef) -> Result<Option<ObjectAddress>> {
+    let resolved = match object {
+        ObjectRef::Relation { keyword, name } => {
+            let want = match keyword.as_str() {
+                "TABLE" => RelWant::Table,
+                "VIEW" => RelWant::View,
+                "MATERIALIZED VIEW" => RelWant::MatView,
+                "INDEX" => RelWant::Index,
+                "SEQUENCE" => RelWant::Sequence,
+                _ => return Ok(None),
+            };
+            comment_relation(b, name, want, false)?
+        }
+        ObjectRef::Routine { keyword, name, args } => {
+            let kind = match keyword.as_str() {
+                "PROCEDURE" => RoutineKind::Procedure,
+                "FUNCTION" => RoutineKind::Function,
+                _ => RoutineKind::Routine,
+            };
+            comment_routine(b, name, args.as_deref(), kind, false)?
+        }
+        ObjectRef::Schema(name) => {
+            let name = ObjectName(vec![ObjectNamePart::Identifier(name.clone())]);
+            comment_schema(b, &name, false)?
+        }
+        _ => return Ok(None),
+    };
+    match resolved {
+        Resolved::Addr(addr) => Ok(Some(addr)),
+        Resolved::Skip(_) => Err(PgError::internal("extension member lookup skipped without IF EXISTS")),
+    }
+}
+
 /// `ExtraStatement::CommentRoutine`: COMMENT ON FUNCTION / PROCEDURE / ROUTINE with an optional argument list.
 pub fn bind_comment_routine(
     b: &mut Binder,
@@ -776,7 +825,7 @@ mod tests {
             extra: CreateTableExtra {
                 partition_key: (kind == RelKind::PartitionedTable).then(|| PartitionKeySpec {
                     strategy: b'r',
-                    items: vec![PartitionKeyItemSpec { column: Some("a".to_string()), expr: None, expr_type: None }],
+                    items: vec![PartitionKeyItemSpec { column: Some("a".to_string()), expr: None, expr_type: None, collation: None }],
                 }),
                 ..Default::default()
             },

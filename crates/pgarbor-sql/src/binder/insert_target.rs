@@ -221,6 +221,9 @@ fn subscript_step(b: &mut Binder, cur: TypeId, run: &[AccessExpr], pos: Option<u
         return Err(PgError::unimplemented("SQL-28", "subscript assignment into a fixed-length geometric column in INSERT"));
     }
     let arg = BoundArg::new(BoundExpr::constant(Datum::Null, cur), pos);
+    if base == oids::JSONB {
+        return Err(PgError::unimplemented("SQL-28", "jsonb subscript assignment in INSERT"));
+    }
     let bound = bind_subscripts(b, arg, run, ExprCtx::update_set())?;
     let ty = bound.expr.ty;
     match bound.expr.kind {

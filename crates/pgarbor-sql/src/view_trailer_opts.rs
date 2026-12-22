@@ -7,7 +7,7 @@
 //! query and `WITH CHECK OPTION` only after a plain view's query; any other trailing `WITH` is left in place
 //! so sqlparser reports the syntax error at it, as PostgreSQL does. The binder reads the trailer from
 //! `Binder::view_trailer` (see `binder::ddl_view`).
-use sqlparser::tokenizer::{Token, TokenWithSpan};
+use sqlparser::tokenizer::{Location, Token, TokenWithSpan};
 
 /// The trailing clause of one `CREATE [MATERIALIZED] VIEW` statement. Both fields are `None` when the
 /// statement has no such clause.
@@ -17,6 +17,8 @@ pub struct ViewTrailer {
     pub with_data: Option<bool>,
     /// `"cascaded"` or `"local"` (lower case). A bare `WITH CHECK OPTION` means `"cascaded"`.
     pub check_option: Option<String>,
+    /// Where the `WITH` of `WITH [CASCADED | LOCAL] CHECK OPTION` starts (for error positions).
+    pub check_option_at: Option<Location>,
 }
 
 /// Upper-cased text of an unquoted word token (`None` for any other token).
@@ -63,17 +65,17 @@ pub fn extract(toks: &[TokenWithSpan]) -> (Vec<TokenWithSpan>, Option<ViewTraile
 
     let found: Option<(usize, ViewTrailer)> = if materialized {
         if is(1, "DATA") && is(2, "WITH") {
-            Some((2, ViewTrailer { with_data: Some(true), check_option: None }))
+            Some((2, ViewTrailer { with_data: Some(true), check_option: None, check_option_at: None }))
         } else if is(1, "DATA") && is(2, "NO") && is(3, "WITH") {
-            Some((3, ViewTrailer { with_data: Some(false), check_option: None }))
+            Some((3, ViewTrailer { with_data: Some(false), check_option: None, check_option_at: None }))
         } else {
             None
         }
     } else if is(1, "OPTION") && is(2, "CHECK") && is(3, "WITH") {
-        Some((3, ViewTrailer { with_data: None, check_option: Some("cascaded".to_string()) }))
+        Some((3, ViewTrailer { with_data: None, check_option: Some("cascaded".to_string()), check_option_at: None }))
     } else if is(1, "OPTION") && is(2, "CHECK") && is(4, "WITH") && (is(3, "CASCADED") || is(3, "LOCAL")) {
         let level = last(3).unwrap_or_default().to_ascii_lowercase();
-        Some((4, ViewTrailer { with_data: None, check_option: Some(level) }))
+        Some((4, ViewTrailer { with_data: None, check_option: Some(level), check_option_at: None }))
     } else {
         None
     };
@@ -82,6 +84,10 @@ pub fn extract(toks: &[TokenWithSpan]) -> (Vec<TokenWithSpan>, Option<ViewTraile
         return (toks.to_vec(), None);
     };
     let first_cut = n - cut;
+    let mut trailer = trailer;
+    if trailer.check_option.is_some() {
+        trailer.check_option_at = Some(toks[sig[first_cut]].span.start);
+    }
     let removed: Vec<usize> = sig[first_cut..].to_vec();
     let out: Vec<TokenWithSpan> = toks
         .iter()

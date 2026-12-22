@@ -122,6 +122,9 @@ pub struct OpFamilyDropSpec {
 /// extensibility kinds; the binder resolves every other kind to an `ObjectAddress`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExtObjRef {
+    /// A designator whose lookup failed in the binder. Resolving it returns that error, after the
+    /// checks that come before the lookup.
+    Unresolved(Box<pgarbor_common::PgError>),
     Operator(OperRef),
     Aggregate(AggRef),
     OpClass { name: QName, method: String },
@@ -134,6 +137,8 @@ pub enum ExtObjRef {
     Statistic(QName),
     Language(String),
     Transform { for_type: TypeName, language: String },
+    /// `DOMAIN name`: resolved by the catalog, which rejects every other kind of type (42809).
+    Domain(TypeName),
     /// Already resolved by the binder.
     Address(crate::model::ObjectAddress),
 }
@@ -218,7 +223,7 @@ pub enum ExtDdl {
     CreateExtension { if_not_exists: bool, name: String, schema: Option<String>, version: Option<String>, cascade: bool },
     AlterExtensionUpdate { name: String, version: Option<String> },
     AlterExtensionSchema { name: String, schema: String },
-    AlterExtensionMember { name: String, add: bool, object: ExtObjRef, kind_word: String },
+    AlterExtensionMember { name: String, add: bool, object: ExtObjRef },
     DropExtensions { if_exists: bool, names: Vec<String>, cascade: bool },
 
     CreateLanguage {

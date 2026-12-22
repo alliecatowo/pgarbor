@@ -117,21 +117,26 @@ impl<'a> CatalogTxn<'a> {
             let mut columns = Vec::with_capacity(key.items.len());
             let mut exprs = Vec::new();
             let mut expr_types = Vec::new();
+            let mut collations = Vec::with_capacity(key.items.len());
+            let env = self.env()?;
             for item in &key.items {
                 match (&item.column, &item.expr) {
                     (Some(name), _) => {
                         let col = rel.column_by_name(name).ok_or_else(|| errors::column_does_not_exist(name))?;
                         columns.push(col.attnum);
+                        collations.push(item.collation.unwrap_or(col.collation));
                     }
                     (None, Some(e)) => {
                         columns.push(0);
                         exprs.push(Self::bind_self_deps(e, table));
-                        expr_types.push(item.expr_type.unwrap_or(pgarbor_types::TypeId::TEXT));
+                        let ty = item.expr_type.unwrap_or(pgarbor_types::TypeId::TEXT);
+                        expr_types.push(ty);
+                        collations.push(item.collation.unwrap_or_else(|| env.type_info(ty.oid).map_or(0, |t| t.collation)));
                     }
                     (None, None) => return Err(PgError::internal("empty partition key item")),
                 }
             }
-            let pk = PartitionKey { strategy: key.strategy, columns, exprs, expr_types };
+            let pk = PartitionKey { strategy: key.strategy, columns, exprs, expr_types, collations };
             self.update_relation(table, |r| {
                 r.partition_key = Some(pk);
                 Ok(())

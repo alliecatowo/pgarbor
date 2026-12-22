@@ -53,29 +53,33 @@
 //! `CREATE TABLE AS EXECUTE` 0A000. Result `BoundStatement::CreateTableAs`.
 use std::collections::HashSet;
 
+use pgarbor_catalog::ddl::common::{is_system_column_name, validate_column_specs};
 use pgarbor_catalog::ddl::spec::{
-    ColumnSpec, ConstraintSpec, ConstraintSpecKind, CreateTableSpec, GeneratedSpec, IdentitySpec, SerialKind,
+    ColumnSpec, ConstraintSpec, ConstraintSpecKind, CreateTableSpec, GeneratedSpec, IdentitySpec, LikeComment, SerialKind,
 };
+use pgarbor_catalog::errors;
 use pgarbor_catalog::model::{GeneratedKind, IdentityKind, Persistence, RelKind};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::Volatility;
 use pgarbor_types::{oids, TypeEnv, TypeId};
 use sqlparser::ast::{
-    ArrayElemTypeDef, ColumnDef, ColumnOption, CreateTable, CreateTableOptions, DataType, Expr, GeneratedAs,
-    GeneratedExpressionMode, Ident, ObjectNamePart, Query, SelectInto, SetExpr, SequenceOptions as AstSequenceOption, SqlOption, UnaryOperator,
+    ArrayElemTypeDef, ColumnDef, ColumnOption, ColumnOptionDef, CreateTable, CreateTableOptions, DataType, Expr,
+    GeneratedAs, GeneratedExpressionMode, Ident, ObjectNamePart, Query, SelectInto, SetExpr,
+    SequenceOptions as AstSequenceOption, SqlOption, TableConstraint, UnaryOperator,
 };
 
 use super::context::{Binder, ExprCtx};
 use super::ddl_constraint::{self, ConstraintTableCtx};
+use super::ddl_like::{self, LikeSource};
 use super::ddl_objects::bind_sequence_options;
 use super::ddl_partition;
 use super::select::{self, QueryCtx};
 use super::stored;
 use super::types;
 use crate::diag;
-use super::ddl_like;
 use crate::ir::{BoundCreateTableAs, BoundQuery, BoundStatement};
 use crate::names::{fold_ident, QualName};
+use crate::table_layout::{LikeClause, TableElement, TableLayout};
 
 /// heap.c `CheckAttributeType` with `CHKATYPE_IS_VIRTUAL`: 0A000 for a user-defined column type.
 pub(super) fn check_virtual_generated_type(col_name: &str, type_oid: Oid) -> Result<()> {
@@ -131,52 +135,21 @@ const MAX_TABLE_COLUMNS: usize = 1600;
 /// 54011 `tables can have at most 1600 columns` (heap.c `MergeAttributes`).
 const TOO_MANY_COLUMNS: SqlState = SqlState(*b"54011");
 
-/// Bind CREATE TABLE (module docs).
+/// Bind CREATE TABLE (module docs). Errors come in PostgreSQL's order: column definitions and LIKE
+/// clauses, key constraints, the relation itself (`DefineRelation`), then defaults, partitioning, CHECKs
+/// and foreign keys.
 pub fn bind_create_table(b: &mut Binder, ct: &CreateTable) -> Result<BoundStatement> {
     if ct.query.is_some() {
         return bind_create_table_as(b, ct);
     }
     let pos = b.pos(&ct.name);
     reject_unsupported_table(ct, pos)?;
+    let layout = b.table_layout.take().unwrap_or_default();
     let qn = b.qual(&ct.name)?;
     check_catalog(b, &qn)?;
     let namespace = creation_namespace(b, &qn)?;
     remember_identity_table(b, namespace, &qn.name);
-    let options = bind_table_options(&ct.table_options)?;
-    if ct.columns.len() > MAX_TABLE_COLUMNS {
-        return Err(PgError::new(TOO_MANY_COLUMNS, format!("tables can have at most {MAX_TABLE_COLUMNS} columns")));
-    }
     let table = qn.name.clone();
-    let hierarchy = ddl_partition::bind_hierarchy(b, ct)?;
-    let skip = ct.if_not_exists && b.env.snapshot().class_in_namespace(namespace, &table).is_some();
-    let partition_parent = hierarchy.partition_parent;
-    let expanded = ddl_like::expand(b, ct, skip, |b, def| {
-        bind_column_defs(b, std::slice::from_ref(def), partition_parent)?
-            .pop()
-            .ok_or_else(|| PgError::internal("column definition bound to nothing"))
-    })?;
-    let (mut columns, like, copied) = (expanded.columns, expanded.extras, expanded.constraints);
-    if columns.len() > MAX_TABLE_COLUMNS {
-        return Err(PgError::new(TOO_MANY_COLUMNS, format!("tables can have at most {MAX_TABLE_COLUMNS} columns")));
-    }
-    let ct: &CreateTable = &expanded.stmt;
-    let scope: Vec<(String, TypeId)> = hierarchy.scope(&columns);
-    let tctx = ConstraintTableCtx { table_name: table.clone(), table_oid: None, columns: scope.clone() };
-    // Every column is declared before any clause is bound (generated expressions may reference later
-    // columns). The scope is popped on every path, success or error.
-    stored::table_expr_scope(b, &table, &scope)?;
-    let outcome = bind_table_level(b, ct, &mut columns, &table, &tctx);
-    let key = match (&outcome, &ct.partition_by) {
-        (Ok(_), Some(by)) => Some(ddl_partition::bind_partition_by(b, by, &scope)),
-        _ => None,
-    };
-    b.scopes.pop();
-    let mut constraints = outcome?;
-    if !copied.is_empty() {
-        constraints.extend(copied);
-        check_single_primary_key(&table, &constraints)?;
-    }
-    let partition_key = key.transpose()?;
     let temporary = is_temporary(ct);
     let persistence = if temporary {
         Persistence::Temp
@@ -185,8 +158,97 @@ pub fn bind_create_table(b: &mut Binder, ct: &CreateTable) -> Result<BoundStatem
     } else {
         Persistence::Permanent
     };
-    let on_commit = ddl_partition::bind_on_commit(ct, temporary)?;
-    let partition_of = match (hierarchy.partition_parent, &ct.for_values) {
+    let mut spec = CreateTableSpec {
+        namespace,
+        name: table.clone(),
+        owner: b.env.current_user(),
+        kind: RelKind::Table,
+        persistence,
+        columns: Vec::new(),
+        constraints: Vec::new(),
+        options: Vec::new(),
+        if_not_exists: ct.if_not_exists,
+        inherits: Vec::new(),
+        extra: Default::default(),
+    };
+    let exists = b.env.snapshot().class_in_namespace(namespace, &table).is_some();
+    if exists && ct.if_not_exists {
+        // transformCreateStmt stops here; the catalog reports the notice.
+        return Ok(BoundStatement::CreateTable(Box::new(spec)));
+    }
+
+    // transformCreateStmt: columns, LIKE clauses, then PRIMARY KEY and UNIQUE.
+    let mut comments: Vec<LikeComment> = Vec::new();
+    let mut list = ColumnList::default();
+    if let Some((name, tpos)) = &layout.of_type {
+        let (of_type, columns) = ddl_like::open_of_type(b, name, *tpos)?;
+        spec.extra.of_type = Some(of_type);
+        list.columns = columns;
+    }
+    let mut likes: Vec<LikeSource> = Vec::with_capacity(layout.likes.len());
+    for (i, def) in ct.columns.iter().enumerate() {
+        for like in layout.likes.iter().filter(|l| l.columns_before == i) {
+            likes.push(add_like(b, like, &mut list, &mut comments)?);
+        }
+        let written = layout.column(i);
+        if ct.partition_of.is_some() || spec.extra.of_type.is_some() {
+            bind_column_options_entry(b, ct, def, spec.extra.of_type.is_some(), &mut list)?;
+        } else {
+            let column = bind_column_def(b, def, written.and_then(|w| w.type_pos))?;
+            list.written.push(list.columns.len());
+            list.columns.push(column);
+        }
+        transform_column(b, def, written, ct, spec.extra.of_type.is_some(), &table, &mut list, i)?;
+    }
+    for like in layout.likes.iter().filter(|l| l.columns_before >= ct.columns.len()) {
+        likes.push(add_like(b, like, &mut list, &mut comments)?);
+    }
+    let hierarchy = ddl_partition::bind_hierarchy(b, ct)?;
+    let mut columns = list.columns;
+    let scope: Vec<(String, TypeId)> = hierarchy.scope(&columns);
+    let schema = b.env.snapshot().namespace(namespace).map(|n| n.name.clone());
+    let tctx = ConstraintTableCtx { table_name: table.clone(), table_oid: None, columns: scope.clone(), schema };
+    let pending = pending_constraints(ct, &layout, &columns, &list.written);
+    let mut constraints = bind_key_constraints(b, &pending, &tctx)?;
+
+    // DefineRelation.
+    spec.extra.on_commit = ddl_partition::bind_on_commit(ct, temporary)?;
+    if ct.partition_by.is_some() {
+        spec.kind = RelKind::PartitionedTable;
+        if !hierarchy.inherits.is_empty() {
+            return Err(PgError::new(
+                SqlState::INVALID_OBJECT_DEFINITION,
+                "cannot create partitioned table as inheritance child",
+            ));
+        }
+        if !matches!(ct.table_options, CreateTableOptions::None) {
+            return Err(PgError::new(
+                SqlState::WRONG_OBJECT_TYPE,
+                "cannot specify storage parameters for a partitioned table",
+            )
+            .with_hint("Specify storage parameters for its leaf partitions instead."));
+        }
+    }
+    spec.options = bind_table_options(&ct.table_options)?;
+    if !hierarchy.has_parents() {
+        for (i, _) in ct.columns.iter().enumerate() {
+            check_storage_options(b, layout.column(i), list.written.get(i).and_then(|c| columns.get_mut(*c)))?;
+        }
+        validate_column_specs(b.env, &table, &columns)?;
+        if exists {
+            return Err(errors::relation_already_exists(&table));
+        }
+    } else {
+        for (i, _) in ct.columns.iter().enumerate() {
+            check_storage_options(b, layout.column(i), list.written.get(i).and_then(|c| columns.get_mut(*c)))?;
+        }
+    }
+    // Defaults and generation expressions, in the scope of all columns (a generated column may use later ones).
+    stored::table_expr_scope(b, &table, &scope)?;
+    let outcome = bind_column_exprs(b, ct, &likes, &mut columns, &list.written, &list.like_of, &scope);
+    b.scopes.pop();
+    outcome?;
+    spec.extra.partition_of = match (hierarchy.partition_parent, &ct.for_values) {
         (Some(parent), Some(fv)) => {
             let after = ct.partition_of.as_ref().and_then(|n| ddl_partition::after_parent_name(b, n));
             Some(ddl_partition::bind_partition_bound(b, parent, fv, after)?)
@@ -194,21 +256,593 @@ pub fn bind_create_table(b: &mut Binder, ct: &CreateTable) -> Result<BoundStatem
         (Some(_), None) => return Err(diag::syntax_error_near("FOR", pos)),
         _ => None,
     };
-    let kind = if partition_key.is_some() { RelKind::PartitionedTable } else { RelKind::Table };
-    let spec = CreateTableSpec {
-        namespace,
-        name: table,
-        owner: b.env.current_user(),
-        kind,
-        persistence,
-        columns,
-        constraints,
-        options,
-        if_not_exists: ct.if_not_exists,
-        inherits: hierarchy.parent_oids(),
-        extra: pgarbor_catalog::ddl::spec::CreateTableExtra { partition_key, partition_of, on_commit, like },
-    };
+    if let Some(by) = &ct.partition_by {
+        stored::table_expr_scope(b, &table, &scope)?;
+        let key = ddl_partition::bind_partition_by(b, by, &scope, &columns, &layout);
+        b.scopes.pop();
+        spec.extra.partition_key = Some(key?);
+    }
+    for fk in [false, true] {
+        for p in pending.iter().filter(|p| !p.is_key() && p.is_foreign_key() == fk) {
+            constraints.extend(p.bind(b, &tctx)?);
+        }
+    }
+    for like in &likes {
+        spec.extra.like_objects.extend(ddl_like::like_objects(b, like, &scope)?);
+    }
+    spec.extra.comments = comments;
+    spec.columns = columns;
+    spec.constraints = constraints;
+    spec.inherits = hierarchy.parent_oids();
     Ok(BoundStatement::CreateTable(Box::new(spec)))
+}
+
+/// The local columns of the table being created.
+#[derive(Default)]
+struct ColumnList {
+    columns: Vec<ColumnSpec>,
+    /// Index in `columns` of each written column definition.
+    written: Vec<usize>,
+    /// `(index in columns, index of the LIKE clause)` of the copied columns.
+    like_of: Vec<(usize, usize)>,
+    likes: usize,
+}
+
+fn add_like<'r>(
+    b: &mut Binder<'r>,
+    like: &LikeClause,
+    list: &mut ColumnList,
+    comments: &mut Vec<LikeComment>,
+) -> Result<LikeSource<'r>> {
+    let source = ddl_like::open_source(b, like)?;
+    for c in ddl_like::like_columns(b, &source, comments)? {
+        list.like_of.push((list.columns.len(), list.likes));
+        list.columns.push(c);
+    }
+    list.likes += 1;
+    Ok(source)
+}
+
+/// A column entry without a type: `PARTITION OF parent (col ...)` or `OF type (col WITH OPTIONS ...)`.
+fn bind_column_options_entry(
+    b: &mut Binder,
+    ct: &CreateTable,
+    def: &ColumnDef,
+    typed: bool,
+    list: &mut ColumnList,
+) -> Result<()> {
+    let name = b.ident(&def.name);
+    if typed {
+        let i = list
+            .columns
+            .iter()
+            .position(|c| c.name == name)
+            .ok_or_else(|| PgError::new(SqlState::UNDEFINED_COLUMN, format!("column \"{name}\" does not exist")))?;
+        if list.written.contains(&i) {
+            return Err(errors::column_specified_more_than_once(&name));
+        }
+        list.written.push(i);
+        return Ok(());
+    }
+    let hierarchy = ddl_partition::bind_hierarchy(b, ct)?;
+    let parent = hierarchy.partition_parent.ok_or_else(|| PgError::internal("PARTITION OF without a parent"))?;
+    // PG `MergeAttributes` looks for repeated names among all written entries before anything else.
+    let mut names = std::collections::HashSet::new();
+    for written in &ct.columns {
+        let written = b.ident(&written.name);
+        if !names.insert(written.clone()) {
+            return Err(errors::column_specified_more_than_once(&written));
+        }
+    }
+    let ty = ddl_partition::partition_column_type(parent, &name)?;
+    list.written.push(list.columns.len());
+    list.columns.push(ColumnSpec::new(name, ty));
+    Ok(())
+}
+
+/// Name and type of a column definition; a serial pseudo-type implies NOT NULL.
+fn bind_column_def(b: &mut Binder, def: &ColumnDef, type_pos: Option<u32>) -> Result<ColumnSpec> {
+    let name = b.ident(&def.name);
+    if is_serial_array(&def.data_type) {
+        return Err(diag::with_position(
+            PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "array of serial is not implemented"),
+            type_pos,
+        ));
+    }
+    if let Some(kind) = serial_kind(&def.data_type) {
+        let mut column = ColumnSpec::new(name, TypeId::of(kind.type_oid()));
+        column.serial = Some(kind);
+        column.not_null = Some(None);
+        return Ok(column);
+    }
+    let pos = type_pos.or_else(|| b.pos_span(def.name.span.clone()));
+    let resolved = types::resolve_data_type(b, &def.data_type, pos)?;
+    let mut column = ColumnSpec::new(name, resolved.id);
+    column.ndims = resolved.ndims;
+    Ok(column)
+}
+
+/// `STORAGE` and `COMPRESSION` of a written column (tablecmds.c `GetAttributeStorage`,
+/// `GetAttributeCompression`).
+pub(super) fn check_storage_options(
+    b: &mut Binder,
+    written: Option<&TableElement>,
+    column: Option<&mut ColumnSpec>,
+) -> Result<()> {
+    let (Some(w), Some(column)) = (written, column) else { return Ok(()) };
+    let info = TypeEnv::type_info(b.env, column.type_id.oid);
+    let toastable = info.is_some_and(|t| t.storage != b'p');
+    if let Some(method) = &w.compression {
+        if method != "default" {
+            if !toastable {
+                return Err(PgError::new(
+                    SqlState::FEATURE_NOT_SUPPORTED,
+                    format!("column data type {} does not support compression", b.type_name(column.type_id)),
+                ));
+            }
+            column.compression = Some(match method.as_str() {
+                "pglz" => b'p',
+                "lz4" => b'l',
+                _ => {
+                    return Err(PgError::new(
+                        SqlState::INVALID_PARAMETER_VALUE,
+                        format!("invalid compression method \"{method}\""),
+                    ))
+                }
+            });
+        }
+    }
+    if let Some(storage) = &w.storage {
+        let code = match storage.to_ascii_lowercase().as_str() {
+            "plain" => b'p',
+            "external" => b'e',
+            "extended" => b'x',
+            "main" => b'm',
+            "default" => return Ok(()),
+            _ => {
+                return Err(PgError::new(
+                    SqlState::INVALID_PARAMETER_VALUE,
+                    format!("invalid storage type \"{storage}\""),
+                ))
+            }
+        };
+        if code != b'p' && !toastable {
+            return Err(errors::bad_storage_for_type(&b.type_name(column.type_id)));
+        }
+        column.storage = Some(code);
+    }
+    Ok(())
+}
+
+/// The clause rules of a column definition (`transformColumnDefinition`): conflicts, NOT NULL, COLLATE and
+/// identity. Errors point at the clause. Expressions are bound later, by [`bind_column_exprs`].
+#[allow(clippy::too_many_arguments)]
+fn transform_column(
+    b: &mut Binder,
+    def: &ColumnDef,
+    written: Option<&TableElement>,
+    ct: &CreateTable,
+    typed: bool,
+    table: &str,
+    list: &mut ColumnList,
+    entry: usize,
+) -> Result<()> {
+    let Some(column) = list.written.get(entry).and_then(|i| list.columns.get_mut(*i)) else {
+        return Err(PgError::internal("column definition without a column"));
+    };
+    let name = column.name.clone();
+    let serial = column.serial.is_some();
+    let positions: Option<Vec<u32>> = written
+        .filter(|w| w.clauses.len() == def.options.len())
+        .map(|w| w.clauses.iter().map(|c| c.pos).collect());
+    let (mut saw_null, mut need_not_null, mut saw_default) = (false, serial, false);
+    let (mut saw_identity, mut saw_generated) = (false, false);
+    let conflicting = "conflicting NULL/NOT NULL declarations";
+    for (i, opt) in def.options.iter().enumerate() {
+        let pos = positions.as_ref().and_then(|p| p.get(i)).copied();
+        let error = |msg: &str| Err(diag::with_position(column_error(msg, &name, table), pos));
+        let unsupported = |what: &str| {
+            Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("{what} are not supported on typed tables")))
+        };
+        match &opt.option {
+            ColumnOption::Null => {
+                if need_not_null || matches!(&column.not_null, Some(_)) {
+                    return error(conflicting);
+                }
+                saw_null = true;
+            }
+            ColumnOption::NotNull => {
+                if saw_null {
+                    return error(conflicting);
+                }
+                column.not_null = Some(opt.name.as_ref().map(|n| b.ident(n)));
+            }
+            ColumnOption::Default(_) => {
+                if saw_default {
+                    return error("multiple default values specified");
+                }
+                saw_default = true;
+            }
+            ColumnOption::Collation(cname) => {
+                let qn = b.qual(cname)?;
+                let pos = super::expr::collate_keyword_before(b.src, cname).or(qn.pos);
+                let ty = column.type_id;
+                if !TypeEnv::type_info(b.env, ty.oid).is_some_and(|info| info.is_collatable()) {
+                    return Err(diag::with_position(
+                        PgError::new(
+                            SqlState::DATATYPE_MISMATCH,
+                            format!("collations are not supported by type {}", b.type_name(ty)),
+                        ),
+                        pos,
+                    ));
+                }
+                let oid =
+                    b.env.collation_oid(qn.schema.as_deref(), &qn.name).map_err(|e| diag::with_position(e, pos))?;
+                column.collation = Some(oid);
+            }
+            ColumnOption::Generated { generation_expr: Some(_), .. } => {
+                if typed {
+                    return unsupported("generated columns");
+                }
+                if saw_generated {
+                    return error("multiple generation clauses specified");
+                }
+                saw_generated = true;
+            }
+            ColumnOption::Generated { generated_as, sequence_options, .. } => {
+                if typed {
+                    return unsupported("identity columns");
+                }
+                if ct.partition_of.is_some() {
+                    return Err(PgError::new(
+                        SqlState::FEATURE_NOT_SUPPORTED,
+                        "identity columns are not supported on partitions",
+                    ));
+                }
+                if saw_identity {
+                    return error("multiple identity specifications");
+                }
+                if saw_null {
+                    return error(conflicting);
+                }
+                saw_identity = true;
+                need_not_null = true;
+                let oid: Oid = column.type_id.oid;
+                if oid != oids::INT2 && oid != oids::INT4 && oid != oids::INT8 {
+                    return Err(PgError::new(
+                        SqlState::INVALID_PARAMETER_VALUE,
+                        "identity column type must be smallint, integer, or bigint",
+                    ));
+                }
+                let kind = match generated_as {
+                    GeneratedAs::Always => IdentityKind::Always,
+                    GeneratedAs::ByDefault => IdentityKind::ByDefault,
+                    GeneratedAs::ExpStored => return Err(syntax_near("GENERATED", pos)),
+                };
+                let (seq, sequence_name) = identity_option_list(b, sequence_options.as_deref())?;
+                let options = bind_sequence_options(b, &seq, oid, None)?;
+                column.identity = Some(IdentitySpec { kind, options, sequence_name });
+            }
+            ColumnOption::PrimaryKey(_) => {
+                if saw_null {
+                    return error(conflicting);
+                }
+                need_not_null = true;
+            }
+            ColumnOption::Unique(_) | ColumnOption::ForeignKey(_) | ColumnOption::Check(_) => {}
+            // COMMENT, ON UPDATE, CHARACTER SET, MATERIALIZED, EPHEMERAL, ALIAS, MySQL/ClickHouse/BigQuery
+            // options: PostgreSQL's grammar has no such column clause.
+            _ => return Err(syntax_near(&opt.option.to_string(), None)),
+        }
+        if saw_default && saw_identity {
+            return error("both default and identity specified");
+        }
+        if saw_default && saw_generated {
+            return error("both default and generation expression specified");
+        }
+        if saw_identity && saw_generated {
+            return error("both identity and generation expression specified");
+        }
+    }
+    // The nextval() default of a serial column comes after the written clauses and has no position.
+    if serial {
+        let conflict = if saw_default {
+            Some("multiple default values specified")
+        } else if saw_identity {
+            Some("both default and identity specified")
+        } else if saw_generated {
+            Some("both default and generation expression specified")
+        } else {
+            None
+        };
+        if let Some(msg) = conflict {
+            return Err(column_error(msg, &name, table));
+        }
+    }
+    if saw_identity {
+        set_implied_not_null(column);
+    }
+    Ok(())
+}
+
+/// A constraint of the statement, bound in the phase PostgreSQL processes its kind.
+struct PendingConstraint<'a> {
+    pos: Option<u32>,
+    index_options: Vec<String>,
+    source: ConstraintSource<'a>,
+}
+
+enum ConstraintSource<'a> {
+    Column { column: String, option: &'a ColumnOptionDef },
+    Table(&'a TableConstraint),
+}
+
+impl PendingConstraint<'_> {
+    fn is_key(&self) -> bool {
+        match &self.source {
+            ConstraintSource::Column { option, .. } => {
+                matches!(option.option, ColumnOption::PrimaryKey(_) | ColumnOption::Unique(_))
+            }
+            ConstraintSource::Table(tc) => matches!(tc, TableConstraint::PrimaryKey(_) | TableConstraint::Unique(_)),
+        }
+    }
+
+    fn is_foreign_key(&self) -> bool {
+        match &self.source {
+            ConstraintSource::Column { option, .. } => matches!(option.option, ColumnOption::ForeignKey(_)),
+            ConstraintSource::Table(tc) => matches!(tc, TableConstraint::ForeignKey(_)),
+        }
+    }
+
+    fn bind(&self, b: &mut Binder, tctx: &ConstraintTableCtx) -> Result<Option<ConstraintSpec>> {
+        let spec = match &self.source {
+            ConstraintSource::Column { column, option } => {
+                ddl_constraint::bind_column_constraint(b, column, option.name.as_ref(), &option.option, tctx)?
+            }
+            ConstraintSource::Table(tc) => Some(ddl_constraint::bind_table_constraint(b, tc, tctx)?),
+        };
+        Ok(spec.map(|mut s| {
+            s.index_options = self.index_options.clone();
+            s
+        }))
+    }
+}
+
+/// The constraints of the statement in written order (sqlparser keeps column and table constraints apart).
+fn pending_constraints<'a>(
+    ct: &'a CreateTable,
+    layout: &TableLayout,
+    columns: &[ColumnSpec],
+    written: &[usize],
+) -> Vec<PendingConstraint<'a>> {
+    let mut out = Vec::new();
+    for (i, def) in ct.columns.iter().enumerate() {
+        let Some(column) = written.get(i).and_then(|c| columns.get(*c)) else { continue };
+        let clauses = layout.column(i).map(|w| w.clauses.as_slice()).filter(|c| c.len() == def.options.len());
+        for (j, option) in def.options.iter().enumerate() {
+            if !matches!(
+                option.option,
+                ColumnOption::PrimaryKey(_) | ColumnOption::Unique(_) | ColumnOption::ForeignKey(_) | ColumnOption::Check(_)
+            ) {
+                continue;
+            }
+            let clause = clauses.and_then(|c| c.get(j));
+            out.push(PendingConstraint {
+                pos: clause.map(|c| c.pos),
+                index_options: clause.map(|c| c.index_options.clone()).unwrap_or_default(),
+                source: ConstraintSource::Column { column: column.name.clone(), option },
+            });
+        }
+    }
+    for (i, tc) in ct.constraints.iter().enumerate() {
+        let clause = layout.constraint(i).and_then(|e| e.clauses.first());
+        out.push(PendingConstraint {
+            pos: clause.map(|c| c.pos),
+            index_options: clause.map(|c| c.index_options.clone()).unwrap_or_default(),
+            source: ConstraintSource::Table(tc),
+        });
+    }
+    if out.iter().all(|p| p.pos.is_some()) {
+        out.sort_by_key(|p| p.pos);
+    }
+    out
+}
+
+/// PRIMARY KEY and UNIQUE constraints (`transformIndexConstraints`); errors point at the constraint.
+fn bind_key_constraints(
+    b: &mut Binder,
+    pending: &[PendingConstraint],
+    tctx: &ConstraintTableCtx,
+) -> Result<Vec<ConstraintSpec>> {
+    let mut out: Vec<ConstraintSpec> = Vec::new();
+    for p in pending.iter().filter(|p| p.is_key()) {
+        let at = |e: PgError| match e.sqlstate {
+            SqlState::DUPLICATE_COLUMN => diag::with_position(e, p.pos),
+            _ => e,
+        };
+        let Some(spec) = p.bind(b, tctx).map_err(at)? else { continue };
+        let (columns, include) = match &spec.kind {
+            ConstraintSpecKind::PrimaryKey { columns, include } => {
+                if out.iter().any(|c| matches!(c.kind, ConstraintSpecKind::PrimaryKey { .. })) {
+                    return Err(diag::with_position(errors::multiple_primary_keys(&tctx.table_name), p.pos));
+                }
+                (columns, include)
+            }
+            ConstraintSpecKind::Unique { columns, include, .. } => (columns, include),
+            _ => continue,
+        };
+        for c in columns.iter().chain(include) {
+            if tctx.columns.iter().any(|(n, _)| n == c) {
+                continue;
+            }
+            if is_system_column_name(c) {
+                return Err(PgError::new(
+                    SqlState::FEATURE_NOT_SUPPORTED,
+                    "index creation on system columns is not supported",
+                ));
+            }
+            return Err(diag::with_position(errors::key_column_does_not_exist(c), p.pos));
+        }
+        out.push(spec);
+    }
+    Ok(merge_equal_keys(out))
+}
+
+/// `transformIndexConstraints` creates one index for constraints over the same key (`PRIMARY KEY (a),
+/// UNIQUE (a)`): the primary key, else the first one, stays and takes the other's name if it has none.
+fn merge_equal_keys(mut specs: Vec<ConstraintSpec>) -> Vec<ConstraintSpec> {
+    fn key(c: &ConstraintSpec) -> Option<(&[String], &[String], bool, bool, bool)> {
+        let (columns, include, nulls) = match &c.kind {
+            ConstraintSpecKind::PrimaryKey { columns, include } => (columns, include, false),
+            ConstraintSpecKind::Unique { columns, include, nulls_not_distinct } => (columns, include, *nulls_not_distinct),
+            _ => return None,
+        };
+        Some((columns, include, nulls, c.deferrable, c.initially_deferred))
+    }
+    specs.sort_by_key(|c| !matches!(c.kind, ConstraintSpecKind::PrimaryKey { .. }));
+    let mut out: Vec<ConstraintSpec> = Vec::with_capacity(specs.len());
+    for spec in specs {
+        match out.iter_mut().find(|o| key(o) == key(&spec)) {
+            Some(prior) => prior.name = prior.name.take().or(spec.name),
+            None => out.push(spec),
+        }
+    }
+    out
+}
+
+/// Defaults and generation expressions of every local column, in column order (`AddRelationNewConstraints`).
+fn bind_column_exprs(
+    b: &mut Binder,
+    ct: &CreateTable,
+    likes: &[LikeSource],
+    columns: &mut [ColumnSpec],
+    written: &[usize],
+    like_of: &[(usize, usize)],
+    scope: &[(String, TypeId)],
+) -> Result<()> {
+    let is_generated =
+        |d: &ColumnDef| d.options.iter().any(|o| matches!(o.option, ColumnOption::Generated { generation_expr: Some(_), .. }));
+    let mut generated: Vec<String> = Vec::new();
+    for (def, i) in ct.columns.iter().zip(written) {
+        if is_generated(def) {
+            generated.extend(columns.get(*i).map(|c| c.name.clone()));
+        }
+    }
+    for &(column, like) in like_of {
+        if let (Some(column), Some(source)) = (columns.get(column), likes.get(like)) {
+            if source.options.generated && source.rel.column_by_name(&column.name).is_some_and(|c| c.generated.is_some()) {
+                generated.push(column.name.clone());
+            }
+        }
+    }
+    for (i, column) in columns.iter_mut().enumerate() {
+        if let Some((_, like)) = like_of.iter().find(|(c, _)| *c == i) {
+            if let Some(source) = likes.get(*like) {
+                ddl_like::like_defaults(source, scope, column)?;
+            }
+            continue;
+        }
+        let Some(def) = written.iter().position(|w| *w == i).and_then(|d| ct.columns.get(d)) else { continue };
+        for opt in &def.options {
+            match &opt.option {
+                ColumnOption::Default(expr) => bind_default(b, expr, column, scope)?,
+                ColumnOption::Generated { generation_expr: Some(expr), generation_expr_mode, .. } => {
+                    let stored = matches!(generation_expr_mode, Some(GeneratedExpressionMode::Stored));
+                    bind_generated(b, expr, stored, column, scope, &generated)?;
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+fn scope_name(scope: &[(String, TypeId)], attnum: i16) -> Option<String> {
+    attnum_index(attnum).and_then(|i| scope.get(i)).map(|(n, _)| n.clone())
+}
+
+fn bind_default(b: &mut Binder, expr: &Expr, column: &mut ColumnSpec, scope: &[(String, TypeId)]) -> Result<()> {
+    let mut refs: Vec<i16> = Vec::new();
+    let names = |a: i16| scope_name(scope, a);
+    let (bound, stored_default) = stored::bind_ddl_column_default(
+        b,
+        expr,
+        column.type_id.clone(),
+        None,
+        &column.name,
+        &mut refs,
+        &names,
+        false,
+    )?;
+    stored::reject_regrole_constants(&bound)?;
+    column.default = Some(stored_default);
+    Ok(())
+}
+
+/// `GENERATED ALWAYS AS (expr) [STORED|VIRTUAL]`. `generated` names the statement's generated columns,
+/// which the expression may not use.
+fn bind_generated(
+    b: &mut Binder,
+    expr: &Expr,
+    is_stored: bool,
+    column: &mut ColumnSpec,
+    scope: &[(String, TypeId)],
+    generated: &[String],
+) -> Result<()> {
+    if !is_stored {
+        check_virtual_generated_type(&column.name, column.type_id.oid)?;
+    }
+    let mut refs: Vec<i16> = Vec::new();
+    let names = |a: i16| scope_name(scope, a);
+    // The table does not exist yet: column references are recorded against the SELF_REL placeholder,
+    // rewritten to the new OID by the catalog (PG records the generation expression's column dependencies
+    // as Normal edges).
+    let (bound, stored_gen) = stored::bind_ddl_expr(
+        b,
+        expr,
+        ExprCtx::generated(),
+        Some(column.type_id),
+        Some(pgarbor_catalog::ddl::spec::SELF_REL),
+        &mut refs,
+        &names,
+    )?;
+    if let Some((attnum, name)) =
+        refs.iter().filter_map(|a| names(*a).map(|n| (*a, n))).find(|(_, n)| generated.contains(n))
+    {
+        // The error position is the offending column reference (PG ParseState location).
+        let mut ref_pos: Option<u32> = None;
+        bound.walk(&mut |x| {
+            if ref_pos.is_none() {
+                if let crate::ir::ExprKind::Column(c) = &x.kind {
+                    if c.levels_up == 0 && c.attnum == attnum && c.pos > 0 {
+                        ref_pos = Some(c.pos);
+                    }
+                }
+            }
+            ref_pos.is_none()
+        });
+        return Err(diag::with_position(
+            PgError::new(
+                SqlState::INVALID_OBJECT_DEFINITION,
+                format!("cannot use generated column \"{name}\" in column generation expression"),
+            )
+            .with_detail("A generated column cannot reference another generated column."),
+            ref_pos,
+        ));
+    }
+    if bound.volatility() != Volatility::Immutable {
+        return Err(PgError::new(SqlState::INVALID_OBJECT_DEFINITION, "generation expression is not immutable"));
+    }
+    if !is_stored {
+        let mut e = expr;
+        while let Expr::Nested(inner) = e {
+            e = inner;
+        }
+        check_virtual_generated_security(&bound, b.pos(e))?;
+    }
+    let kind = if is_stored { GeneratedKind::Stored } else { GeneratedKind::Virtual };
+    column.generated = Some(GeneratedSpec { kind, expr: stored_gen });
+    Ok(())
 }
 
 /// `CREATE TEMP|TEMPORARY|LOCAL TEMP TABLE` (GLOBAL TEMP is accepted with PG's warning elsewhere).
@@ -216,8 +850,6 @@ fn is_temporary(ct: &CreateTable) -> bool {
     ct.temporary
 }
 
-/// `CREATE TABLE name [(cols)] AS query [WITH [NO] DATA]` (called by `bind_create_table` when
-/// `ct.query` is set).
 /// The identity option list of the next `AS IDENTITY` in the statement: the parsed group from
 /// `identity_opts` (its options and `SEQUENCE NAME`), or, when the statement was not extracted, the
 /// sqlparser option list with no name.
@@ -245,6 +877,8 @@ pub(super) fn identity_option_list(
     }
 }
 
+/// `CREATE TABLE name [(cols)] AS query [WITH [NO] DATA]` (called by `bind_create_table` when
+/// `ct.query` is set).
 pub fn bind_create_table_as(b: &mut Binder, ct: &CreateTable) -> Result<BoundStatement> {
     let Some(query) = ct.query.as_deref() else {
         return Err(PgError::internal("CREATE TABLE AS bound without a query"));
@@ -281,6 +915,18 @@ pub fn bind_create_table_as(b: &mut Binder, ct: &CreateTable) -> Result<BoundSta
         &QueryCtx { column_aliases: Vec::new(), top_level: false, keep_unknown_outputs: false },
     )?;
     let columns = ctas_columns(&bq, &aliases)?;
+    // PG checks the target name after analysis and before the query runs. A relation that exists is
+    // either skipped (IF NOT EXISTS) or refused (42P07) here, so the planner never folds the query
+    // (e.g. `1 / 0`) for a statement that creates nothing.
+    if b.env.snapshot().class_in_namespace(namespace, &qn.name).is_some() {
+        if ct.if_not_exists {
+            return Ok(BoundStatement::Noop {
+                tag: "CREATE TABLE AS".to_string(),
+                notices: vec![pgarbor_catalog::errors::relation_already_exists_skipping(&qn.name)],
+            });
+        }
+        return Err(pgarbor_catalog::errors::relation_already_exists(&qn.name));
+    }
     let with_data = ct.with_data.as_ref().map_or(true, |w| w.data);
     let persistence = if ct.unlogged { Persistence::Unlogged } else { Persistence::Permanent };
     let table = CreateTableSpec {
@@ -338,6 +984,10 @@ pub fn bind_select_into(b: &mut Binder, q: &Query, into: &SelectInto) -> Result<
         &QueryCtx { column_aliases: Vec::new(), top_level: false, keep_unknown_outputs: false },
     )?;
     let columns = ctas_columns(&bq, &[])?;
+    // Same ordering as CREATE TABLE AS: an existing target is refused before the query is planned.
+    if b.env.snapshot().class_in_namespace(namespace, &qn.name).is_some() {
+        return Err(pgarbor_catalog::errors::relation_already_exists(&qn.name));
+    }
     let persistence = if into.unlogged { Persistence::Unlogged } else { Persistence::Permanent };
     let table = CreateTableSpec {
         namespace,
@@ -358,33 +1008,6 @@ pub fn bind_select_into(b: &mut Binder, q: &Query, into: &SelectInto) -> Result<
 // ---------------------------------------------------------------------------------------------
 // Table level
 // ---------------------------------------------------------------------------------------------
-
-/// Column clauses, then table constraints in written order, then the PRIMARY KEY multiplicity check.
-fn bind_table_level(
-    b: &mut Binder,
-    ct: &CreateTable,
-    columns: &mut [ColumnSpec],
-    table: &str,
-    tctx: &ConstraintTableCtx,
-) -> Result<Vec<ConstraintSpec>> {
-    let mut constraints = bind_column_clauses(b, &ct.columns, columns, table, tctx)?;
-    for tc in &ct.constraints {
-        constraints.push(ddl_constraint::bind_table_constraint(b, tc, tctx)?);
-    }
-    check_single_primary_key(table, &constraints)?;
-    Ok(constraints)
-}
-
-fn check_single_primary_key(table: &str, constraints: &[ConstraintSpec]) -> Result<()> {
-    let count = constraints.iter().filter(|c| matches!(c.kind, ConstraintSpecKind::PrimaryKey { .. })).count();
-    if count > 1 {
-        return Err(PgError::new(
-            SqlState::INVALID_TABLE_DEFINITION,
-            format!("multiple primary keys for table \"{table}\" are not allowed"),
-        ));
-    }
-    Ok(())
-}
 
 /// Rejects CREATE TABLE forms PGArbor does not implement (0A000) and syntax PostgreSQL does not have.
 fn reject_unsupported_table(ct: &CreateTable, pos: Option<u32>) -> Result<()> {
@@ -426,29 +1049,61 @@ fn reject_unsupported_table(ct: &CreateTable, pos: Option<u32>) -> Result<()> {
 fn bind_table_options(opts: &CreateTableOptions) -> Result<Vec<String>> {
     match opts {
         CreateTableOptions::None => Ok(Vec::new()),
-        CreateTableOptions::With(list) => list.iter().map(storage_option).collect(),
+        CreateTableOptions::With(list) => {
+            let mut out = Vec::with_capacity(list.len());
+            for opt in list {
+                out.extend(storage_option(opt)?);
+            }
+            Ok(out)
+        }
         _ => Err(diag::unsupported_construct("table options other than WITH (...)", None)),
     }
 }
 
-/// One storage parameter. Only `fillfactor` exists for heap tables in this engine (reloptions.c
-/// messages: 22023 `unrecognized parameter`, `invalid value for integer option`, `value N out of bounds`).
-fn storage_option(opt: &SqlOption) -> Result<String> {
-    let SqlOption::KeyValue { key, value } = opt else {
-        return Err(syntax_near(&opt.to_string(), None));
+/// A heap storage parameter (reloptions.c). Bare names supply `true`, and the same validation
+/// applies to both explicit and implicit values.
+pub(super) fn storage_option(opt: &SqlOption) -> Result<Option<String>> {
+    let (key, raw) = match opt {
+        SqlOption::KeyValue { key, value } => (key, value.to_string()),
+        SqlOption::Ident(key) => (key, "true".to_string()),
+        _ => return Err(syntax_near(&opt.to_string(), None)),
     };
     let name = fold_ident(key);
+    if name == "oids" {
+        // tablecmds.c `interpretOidsOption`: `oids = false` is the default and stores nothing; true is
+        // rejected. The value is a Boolean (defGetBoolean: a word or string `true`, `false`, `on` or
+        // `off`, or the integer 0 or 1; else 42601 `oids requires a Boolean value`).
+        let text = match opt {
+            SqlOption::KeyValue { value: Expr::Value(v), .. } => v.value.clone().into_string(),
+            SqlOption::KeyValue { value: Expr::Identifier(word), .. } => Some(word.value.clone()),
+            _ => None,
+        };
+        let on = match text.as_deref().unwrap_or(&raw).to_ascii_lowercase().as_str() {
+            "true" | "on" => true,
+            "false" | "off" => false,
+            // A quoted number keeps its quotes in `raw`, so only an integer parses.
+            _ => match raw.parse::<i64>() {
+                Ok(0) => false,
+                Ok(1) => true,
+                _ => return Err(diag::syntax("oids requires a Boolean value", None)),
+            },
+        };
+        if on {
+            return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "tables declared WITH OIDS are not supported"));
+        }
+        return Ok(None);
+    }
     // `defGetString` (define.c): the option is the text of the value, not its SQL spelling, so
     // '70', E'70', $$70$$ and "70" are all 70. A leading `+` is dropped by the grammar (NumericOnly).
-    let text = match value {
-        Expr::Value(v) => v.value.clone().into_string().unwrap_or_else(|| value.to_string()),
-        Expr::Identifier(word) => fold_ident(word),
-        Expr::UnaryOp { op: UnaryOperator::Plus, expr } => expr.to_string(),
-        _ => value.to_string(),
+    let text = match opt {
+        SqlOption::KeyValue { value: Expr::Value(v), .. } => v.value.clone().into_string().unwrap_or(raw),
+        SqlOption::KeyValue { value: Expr::Identifier(word), .. } => fold_ident(word),
+        SqlOption::KeyValue { value: Expr::UnaryOp { op: UnaryOperator::Plus, expr }, .. } => expr.to_string(),
+        _ => raw,
     };
     // Names, types and ranges are checked by the catalog; the text is stored as written.
     pgarbor_catalog::ddl::alter_column::check_heap_option(&name, &text)?;
-    Ok(format!("{name}={text}"))
+    Ok(Some(format!("{name}={text}")))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -459,7 +1114,7 @@ fn storage_option(opt: &SqlOption) -> Result<String> {
 fn check_catalog(b: &Binder, qn: &QualName) -> Result<()> {
     match &qn.catalog {
         Some(cat) if cat != &b.ctx.session.database => {
-            Err(diag::cross_database(&format!("{cat}.{}", qn.display()), qn.pos))
+            Err(diag::cross_database_relation(&format!("{cat}.{}", qn.display()), qn.pos))
         }
         _ => Ok(()),
     }
@@ -505,296 +1160,6 @@ fn into_name(b: &mut Binder, target: &Expr, pos: Option<u32>) -> Result<QualName
     let schema = if n >= 2 { parts.pop() } else { None };
     let catalog = if n == 3 { parts.pop() } else { None };
     Ok(QualName { catalog, schema, name, pos })
-}
-
-// ---------------------------------------------------------------------------------------------
-// Columns: pass 1 (names, types) and pass 2 (options and column-level constraints)
-// ---------------------------------------------------------------------------------------------
-
-/// Pass 1: fold and check names (42701), resolve types (serial pseudo-types, pseudo-types 42P16).
-fn bind_column_defs(b: &mut Binder, defs: &[ColumnDef], partition_parent: Option<&pgarbor_catalog::Relation>) -> Result<Vec<ColumnSpec>> {
-    let mut columns: Vec<ColumnSpec> = Vec::with_capacity(defs.len());
-    let mut seen: HashSet<String> = HashSet::with_capacity(defs.len());
-    for def in defs {
-        let name = b.ident(&def.name);
-        if !seen.insert(name.clone()) {
-            return Err(PgError::new(SqlState::DUPLICATE_COLUMN, format!("column \"{name}\" specified more than once")));
-        }
-        if let Some(parent) = partition_parent {
-            // `PARTITION OF` column entries carry no type (parser_hier marker): the parent's type.
-            let ty = ddl_partition::partition_column_type(parent, &name)?;
-            columns.push(ColumnSpec::new(name, ty));
-            continue;
-        }
-        if is_serial_array(&def.data_type) {
-            return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "array of serial is not implemented"));
-        }
-        if let Some(kind) = serial_kind(&def.data_type) {
-            let mut column = ColumnSpec::new(name, TypeId::of(kind.type_oid()));
-            column.serial = Some(kind);
-            column.not_null = Some(None);
-            columns.push(column);
-            continue;
-        }
-        // Type errors (42704, typmod 22023) point at the type name (PG's `typeName->location`), which
-        // is the first token after the column name.
-        let type_pos = b.src.byte_offset(def.name.span.end).map(|start| {
-            let bytes = b.src.text().as_bytes();
-            let mut i = start;
-            while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
-                i += 1;
-            }
-            b.src.pos_of_byte(i)
-        });
-        let resolved = types::resolve_data_type(b, &def.data_type, type_pos)?;
-        if types::is_pseudo_type(resolved.id.oid) {
-            let tn = b.type_name(resolved.id.clone());
-            return Err(PgError::new(
-                SqlState::INVALID_TABLE_DEFINITION,
-                format!("column \"{name}\" has pseudo-type {tn}"),
-            ));
-        }
-        let mut column = ColumnSpec::new(name, resolved.id.clone());
-        column.ndims = resolved.ndims;
-        columns.push(column);
-    }
-    Ok(columns)
-}
-
-/// Pass 2: the column options, in written order, with the PostgreSQL conflict rules
-/// (`transformColumnDefinition`). Returns the column-level constraints (PK / UNIQUE / FK / CHECK).
-fn bind_column_clauses(
-    b: &mut Binder,
-    defs: &[ColumnDef],
-    columns: &mut [ColumnSpec],
-    table: &str,
-    tctx: &ConstraintTableCtx,
-) -> Result<Vec<ConstraintSpec>> {
-    let names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
-    let generated_flags: Vec<bool> = defs
-        .iter()
-        .zip(columns.iter())
-        .map(|(d, c)| {
-            // A column copied by LIKE INCLUDING GENERATED has no written clause.
-            c.generated.is_some()
-                || d.options.iter().any(|o| matches!(o.option, ColumnOption::Generated { generation_expr: Some(_), .. }))
-        })
-        .collect();
-    // Dependencies use binder positions in the table scope (inherited columns follow the local ones).
-    let scope_names: Vec<String> = tctx.columns.iter().map(|(n, _)| n.clone()).collect();
-    let names_fn = |attnum: i16| -> Option<String> { attnum_index(attnum).and_then(|i| scope_names.get(i)).cloned() };
-
-    let mut out: Vec<ConstraintSpec> = Vec::new();
-    for (i, def) in defs.iter().enumerate() {
-        let col_name = names[i].clone();
-        let mut saw_default = false;
-        let mut saw_null = false;
-        let mut saw_not_null = false;
-        let mut saw_identity = false;
-        let mut saw_generated = false;
-        let clause_starts = column_clause_starts(b, def);
-        let mut clause_idx = 0usize;
-        for opt in &def.options {
-            // Where PG's `Constraint.location` (the DEFAULT / GENERATED keyword) of this clause is.
-            let clause_pos = if matches!(opt.option, ColumnOption::Default(_) | ColumnOption::Generated { .. }) {
-                let p = clause_starts.get(clause_idx).copied();
-                clause_idx += 1;
-                p
-            } else {
-                None
-            };
-            match &opt.option {
-                ColumnOption::Null => {
-                    if saw_not_null || columns[i].serial.is_some() || saw_identity {
-                        return Err(column_error("conflicting NULL/NOT NULL declarations", &col_name, table));
-                    }
-                    saw_null = true;
-                }
-                ColumnOption::NotNull => {
-                    if saw_null {
-                        return Err(column_error("conflicting NULL/NOT NULL declarations", &col_name, table));
-                    }
-                    saw_not_null = true;
-                    let constraint_name = opt.name.as_ref().map(|n| b.ident(n));
-                    columns[i].not_null = Some(constraint_name);
-                }
-                ColumnOption::Default(expr) => {
-                    if saw_default || columns[i].serial.is_some() {
-                        return Err(column_error("multiple default values specified", &col_name, table));
-                    }
-                    saw_default = true;
-                    let mut refs: Vec<i16> = Vec::new();
-                    let ty = columns[i].type_id.clone();
-                    let (bound_default, stored_default) =
-                        stored::bind_ddl_expr_with_source(
-                            b,
-                            expr,
-                            ExprCtx::column_default(),
-                            Some(ty),
-                            None,
-                            &mut refs,
-                            &names_fn,
-                        )?;
-                    stored::reject_regrole_constants(&bound_default)?;
-                    columns[i].default = Some(stored_default);
-                }
-                ColumnOption::Collation(name) => {
-                    let qn = b.qual(name)?;
-                    let pos = super::expr::collate_keyword_before(b.src, name).or(qn.pos);
-                    let ty = columns[i].type_id.clone();
-                    let collatable = TypeEnv::type_info(b.env, ty.oid).is_some_and(|info| info.is_collatable());
-                    if !collatable {
-                        return Err(diag::with_position(
-                            PgError::new(
-                                SqlState::DATATYPE_MISMATCH,
-                                format!("collations are not supported by type {}", b.type_name(ty)),
-                            ),
-                            pos,
-                        ));
-                    }
-                    let oid = b.env.collation_oid(qn.schema.as_deref(), &qn.name)
-                        .map_err(|e| diag::with_position(e, pos))?;
-                    columns[i].collation = Some(oid);
-                }
-                ColumnOption::Generated { generated_as, sequence_options, generation_expr, generation_expr_mode, .. } => {
-                    match generation_expr {
-                        Some(gen_expr) => {
-                            if saw_generated {
-                                return Err(column_error("multiple generation clauses specified", &col_name, table));
-                            }
-                            saw_generated = true;
-                            let ty = columns[i].type_id.clone();
-                            let is_virtual = !matches!(generation_expr_mode, Some(GeneratedExpressionMode::Stored));
-                            if is_virtual {
-                                check_virtual_generated_type(&col_name, ty.oid)?;
-                            }
-                            let mut refs: Vec<i16> = Vec::new();
-                            // The table does not exist yet: column references are recorded against the
-                            // SELF_REL placeholder, rewritten to the new OID by the catalog (PG records
-                            // the generation expression's column dependencies as Normal edges).
-                            let (bound, stored_gen) = stored::bind_ddl_expr(
-                                b,
-                                gen_expr,
-                                ExprCtx::generated(),
-                                Some(ty),
-                                Some(pgarbor_catalog::ddl::spec::SELF_REL),
-                                &mut refs,
-                                &names_fn,
-                            )?;
-                            if let Some(&referenced) = refs.iter().find(|a| flag_at(&generated_flags, **a)) {
-                                let rname = names_fn(referenced).unwrap_or_default();
-                                // Error position is the offending column reference (PG ParseState location).
-                                let mut ref_pos: Option<u32> = None;
-                                bound.walk(&mut |x| {
-                                    if ref_pos.is_none() {
-                                        if let crate::ir::ExprKind::Column(c) = &x.kind {
-                                            if c.levels_up == 0 && c.attnum == referenced && c.pos > 0 {
-                                                ref_pos = Some(c.pos);
-                                            }
-                                        }
-                                    }
-                                    ref_pos.is_none()
-                                });
-                                return Err(diag::with_position(
-                                    PgError::new(
-                                        SqlState::INVALID_OBJECT_DEFINITION,
-                                        format!("cannot use generated column \"{rname}\" in column generation expression"),
-                                    )
-                                    .with_detail("A generated column cannot reference another generated column."),
-                                    ref_pos,
-                                ));
-                            }
-                            if bound.volatility() != Volatility::Immutable {
-                                return Err(PgError::new(
-                                    SqlState::INVALID_OBJECT_DEFINITION,
-                                    "generation expression is not immutable",
-                                ));
-                            }
-                            if is_virtual {
-                                let mut e: &Expr = gen_expr;
-                                while let Expr::Nested(inner) = e {
-                                    e = inner;
-                                }
-                                check_virtual_generated_security(&bound, b.pos(e))?;
-                            }
-                            let kind = match generation_expr_mode {
-                                Some(GeneratedExpressionMode::Stored) => GeneratedKind::Stored,
-                                _ => GeneratedKind::Virtual,
-                            };
-                            columns[i].generated = Some(GeneratedSpec { kind, expr: stored_gen });
-                        }
-                        None => {
-                            if saw_identity {
-                                return Err(column_error("multiple identity specifications", &col_name, table));
-                            }
-                            saw_identity = true;
-                            let oid: Oid = columns[i].type_id.oid;
-                            if oid != oids::INT2 && oid != oids::INT4 && oid != oids::INT8 {
-                                return Err(PgError::new(
-                                    SqlState::INVALID_PARAMETER_VALUE,
-                                    "identity column type must be smallint, integer, or bigint",
-                                ));
-                            }
-                            let kind = match generated_as {
-                                GeneratedAs::Always => IdentityKind::Always,
-                                GeneratedAs::ByDefault => IdentityKind::ByDefault,
-                                GeneratedAs::ExpStored => return Err(syntax_near("GENERATED", None)),
-                            };
-                            let (seq, sequence_name) = identity_option_list(b, sequence_options.as_deref())?;
-                            let options = bind_sequence_options(b, &seq, oid, None)?;
-                            columns[i].identity = Some(IdentitySpec { kind, options, sequence_name });
-                            set_implied_not_null(&mut columns[i]);
-                        }
-                    }
-                }
-                ColumnOption::PrimaryKey(_)
-                | ColumnOption::Unique(_)
-                | ColumnOption::ForeignKey(_)
-                | ColumnOption::Check(_) => {
-                    if matches!(opt.option, ColumnOption::PrimaryKey(_)) && saw_null {
-                        return Err(column_error("conflicting NULL/NOT NULL declarations", &col_name, table));
-                    }
-                    if let Some(spec) =
-                        ddl_constraint::bind_column_constraint(b, &col_name, opt.name.as_ref(), &opt.option, tctx)?
-                    {
-                        out.push(spec);
-                    }
-                }
-                // COMMENT, ON UPDATE, CHARACTER SET, MATERIALIZED, EPHEMERAL, ALIAS, MySQL/ClickHouse/BigQuery
-                // options: PostgreSQL's grammar has no such column clause.
-                _ => return Err(syntax_near(&opt.option.to_string(), None)),
-            }
-            // transformColumnDefinition checks the conflicts after every clause, at that clause.
-            if clause_pos.is_some() {
-                let conflict = if saw_default && saw_identity {
-                    Some("both default and identity specified")
-                } else if saw_default && saw_generated {
-                    Some("both default and generation expression specified")
-                } else if saw_identity && saw_generated {
-                    Some("both identity and generation expression specified")
-                } else {
-                    None
-                };
-                if let Some(msg) = conflict {
-                    return Err(diag::with_position(column_error(msg, &col_name, table), clause_pos));
-                }
-            }
-        }
-        let has_default = saw_default || columns[i].serial.is_some();
-        if has_default && saw_identity {
-            return Err(column_error("both default and identity specified", &col_name, table));
-        }
-        if has_default && saw_generated {
-            return Err(column_error("both default and generation expression specified", &col_name, table));
-        }
-        if saw_identity && saw_generated {
-            return Err(column_error("both identity and generation expression specified", &col_name, table));
-        }
-        if saw_null && (saw_identity || columns[i].serial.is_some()) {
-            return Err(column_error("conflicting NULL/NOT NULL declarations", &col_name, table));
-        }
-    }
-    Ok(out)
 }
 
 fn set_implied_not_null(col: &mut ColumnSpec) {
@@ -875,81 +1240,6 @@ fn attnum_index(attnum: i16) -> Option<usize> {
     attnum.checked_sub(1).and_then(|v| usize::try_from(v).ok())
 }
 
-fn flag_at(flags: &[bool], attnum: i16) -> bool {
-    attnum_index(attnum).and_then(|i| flags.get(i)).copied().unwrap_or(false)
-}
-
-/// Positions of the top-level `DEFAULT` / `GENERATED` keywords of a column definition, in
-/// source order (`BY DEFAULT` of an identity clause is not a DEFAULT clause). Scanning starts at the
-/// column name and stops at the comma or parenthesis that ends the definition.
-fn column_clause_starts(b: &Binder, def: &ColumnDef) -> Vec<u32> {
-    let mut out = Vec::new();
-    let Some(start) = b.src.byte_offset(def.name.span.start) else { return out };
-    let Some(text) = b.src.text().get(start..) else { return out };
-    let bytes = text.as_bytes();
-    let (mut i, mut depth) = (0usize, 0usize);
-    let mut prev = String::new();
-    while i < bytes.len() {
-        let c = bytes[i];
-        match c {
-            b'\'' | b'"' => {
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == c {
-                        if bytes.get(i + 1) == Some(&c) {
-                            i += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    i += 1;
-                }
-                i += 1;
-                prev.clear();
-            }
-            b'-' if bytes.get(i + 1) == Some(&b'-') => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                i += 2;
-                while i < bytes.len() && !(bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/')) {
-                    i += 1;
-                }
-                i += 2;
-            }
-            b'(' => {
-                depth += 1;
-                i += 1;
-                prev.clear();
-            }
-            b')' => {
-                if depth == 0 {
-                    break;
-                }
-                depth -= 1;
-                i += 1;
-                prev.clear();
-            }
-            b',' if depth == 0 => break,
-            _ if c.is_ascii_alphanumeric() || c == b'_' => {
-                let w0 = i;
-                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$') {
-                    i += 1;
-                }
-                let word = text[w0..i].to_ascii_uppercase();
-                if depth == 0 && ((word == "DEFAULT" && prev != "BY") || word == "GENERATED") {
-                    out.push(b.src.pos_of_byte(start + w0));
-                }
-                prev = word;
-            }
-            _ => i += 1,
-        }
-    }
-    out
-}
-
 /// 42601 for a per-column rule: `<msg> for column "c" of table "t"`.
 fn column_error(msg: &str, col: &str, table: &str) -> PgError {
     PgError::new(SqlState::SYNTAX_ERROR, format!("{msg} for column \"{col}\" of table \"{table}\""))
@@ -994,7 +1284,7 @@ mod tests {
 
     #[test]
     fn fillfactor_option_is_range_checked() {
-        assert_eq!(storage_option(&kv("fillfactor", "70")).ok().as_deref(), Some("fillfactor=70"));
+        assert_eq!(storage_option(&kv("fillfactor", "70")).ok().flatten().as_deref(), Some("fillfactor=70"));
         let err = storage_option(&kv("fillfactor", "5")).err();
         assert_eq!(err.as_ref().map(|e| e.sqlstate), Some(SqlState::INVALID_PARAMETER_VALUE));
         assert_eq!(err.map(|e| e.message).as_deref(), Some("value 5 out of bounds for option \"fillfactor\""));
@@ -1015,8 +1305,6 @@ mod tests {
         assert_eq!(attnum_index(-1), None);
         assert_eq!(attnum_index(1), Some(0));
         assert_eq!(attnum_index(3), Some(2));
-        assert!(flag_at(&[false, true], 2));
-        assert!(!flag_at(&[false, true], 1));
     }
 
     #[test]

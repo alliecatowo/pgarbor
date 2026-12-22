@@ -17,7 +17,7 @@
 //! | `pg_get_function_arguments(oid)`, `pg_get_function_identity_arguments(oid)`, `pg_get_function_result(oid)`, `pg_get_functiondef(oid)`, `pg_get_function_sqlbody(oid)`, `pg_get_function_arg_default(oid, int)` | `deparse::*`; builtin functions work too (`BuiltinProc`) |
 //! | `pg_get_serial_sequence(text, text)` | table name resolved via `reg_lookup_impl(Class)`, column by name (42703 `column "x" of relation "t" does not exist`), result via `deparse::serial_sequence`; a table that does not exist -> 42P01 |
 //! | `pg_get_userbyid(oid)` | role name, unknown -> `unknown (OID=<n>)` |
-//! | `pg_get_partkeydef`, `pg_get_partition_constraintdef`, `pg_get_replica_identity_index(oid)` | NULL / NULL / the replica-identity index regclass or NULL |
+//! | `pg_get_partkeydef`, `pg_get_partition_constraintdef`, `pg_get_replica_identity_index(oid)` | key text / implicit partition constraint / the replica-identity index regclass or NULL |
 //! | `pg_get_statisticsobjdef*` | `ddl::statistics`; NULL for an unknown OID |
 //! | `pg_describe_object(oid, oid, int)` | `describe::describe(ObjectAddress{class from classid, oid, sub_id})`; unknown -> NULL |
 //! | `pg_identify_object(oid, oid, int)` | record `(type text, schema text, name text, identity text)` using `describe::type_description` and the PG identity text (`public.t`, `public.t.col`, `postgres`) |
@@ -137,7 +137,10 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
             let Some(oid) = arg_oid(args, 0) else { return Ok(Datum::Null) };
             Ok(opt_text(partkeydef(env, oid)?))
         }
-        "pg_get_partition_constraintdef" => Ok(Datum::Null),
+        "pg_get_partition_constraintdef" => {
+            let Some(oid) = arg_oid(args, 0) else { return Ok(Datum::Null) };
+            Ok(opt_text(crate::partition::constraint_def(env, oid)?))
+        }
         "pg_get_replica_identity_index" => {
             let Some(oid) = arg_oid(args, 0) else { return Ok(Datum::Null) };
             Ok(match replica_identity_index(env, oid) {
@@ -602,12 +605,17 @@ fn partkeydef(env: &CatalogEnv, rel: Oid) -> Result<Option<String>> {
     };
     let mut exprs = pk.exprs.iter();
     let mut parts = Vec::with_capacity(pk.columns.len());
-    for &attnum in &pk.columns {
+    for (i, &attnum) in pk.columns.iter().enumerate() {
         if attnum != 0 {
             let col = r
                 .column(attnum)
                 .ok_or_else(|| PgError::internal(format!("cache lookup failed for attribute {attnum} of relation {rel}")))?;
-            parts.push(qi(&col.name)?);
+            let mut part = qi(&col.name)?;
+            if let Some(collation) = pk.collations.get(i).copied().filter(|c| *c != col.collation) {
+                let name = env.format_collation(collation).ok_or_else(|| errors::cache_lookup_failed("collation", collation))?;
+                part.push_str(&format!(" COLLATE {name}"));
+            }
+            parts.push(part);
         } else {
             let e = exprs.next().ok_or_else(|| PgError::internal("too few entries in partexprs list"))?;
             if looks_like_function(&e.sql) {

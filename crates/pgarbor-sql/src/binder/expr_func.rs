@@ -75,7 +75,8 @@ use pgarbor_types::resolve::func::{self, FuncCall, FuncCandidate, ResolvedFunc};
 use pgarbor_types::{Datum, TypeEnv, TypeId};
 use sqlparser::ast::{
     CeilFloorKind, DateTimeField, DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr,
-    FunctionArgumentClause, FunctionArguments, ObjectName, SelectItemQualifiedWildcardKind, TrimWhereField, Value,
+    FunctionArgumentClause, FunctionArguments, ObjectName, SelectItemQualifiedWildcardKind, Spanned, TrimWhereField,
+    Value,
 };
 
 use pgarbor_catalog::StoredExpr;
@@ -493,6 +494,7 @@ pub fn build_call(
                 volatility: info.volatility,
                 strict: info.strict,
                 is_cast_call,
+                packed_arg: false,
             })),
             resolved.ret,
         ));
@@ -578,6 +580,16 @@ pub fn build_call(
             None => return Err(PgError::internal("binder: unfilled function argument")),
         }
     }
+    let packed_arg = if resolved.oid == 1269 {
+        use pgarbor_catalog::model::{GeneratedKind, RelKind};
+        match out.first().map(|arg| super::target::origin_of(b, arg)).transpose()?.flatten() {
+            Some(origin) => b.env.snapshot().relation(origin.table).is_some_and(|rel| {
+                matches!(rel.kind, RelKind::Table | RelKind::MatView | RelKind::PartitionedTable)
+                    && rel.column(origin.attnum).is_some_and(|c| c.generated != Some(GeneratedKind::Virtual))
+            }),
+            None => false,
+        }
+    } else { false };
     Ok(BoundExpr::new(
         ExprKind::FuncCall(Box::new(FuncCallExpr {
             func: resolved.oid,
@@ -588,6 +600,7 @@ pub fn build_call(
             volatility: info.volatility,
             strict: info.strict,
             is_cast_call,
+            packed_arg,
         })),
         resolved.ret,
     ))
@@ -623,6 +636,18 @@ pub fn bind_sql_value_function(b: &mut Binder, op: SqlValueOp, precision: Option
         _ => -1,
     };
     Ok(BoundExpr::new(ExprKind::SqlValue(op), TypeId::new(oid, typmod)))
+}
+
+/// Position of the `substring`/`substr` keyword that opens a call whose first argument is `operand`:
+/// the word before the `(` and blanks that precede the operand's first token.
+fn substring_keyword_pos(src: &crate::source::SourceMap, operand: &Expr) -> Option<u32> {
+    let text = src.text();
+    let start = src.byte_offset(operand.span().start)?;
+    let head = text.get(..start)?.trim_end_matches(|c: char| c == '(' || c.is_whitespace());
+    ["substring", "substr"].into_iter().find_map(|kw| {
+        let at = head.len().checked_sub(kw.len())?;
+        head.get(at..)?.eq_ignore_ascii_case(kw).then(|| src.pos_of_byte(at))
+    })
 }
 
 /// `Extract`, `Substring`, `Position`, `Overlay`, `Trim`, `Ceil`, `Floor` forms (module docs
@@ -663,7 +688,14 @@ pub fn bind_special_syntax(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<Boun
                 }
             }
             let name = if *shorthand { "substr" } else { "substring" };
-            pg_call(b, name, args, pos, ec)
+            // Without FROM or FOR, gram.y reads `SUBSTRING(...)` as an ordinary call to `substring`,
+            // so resolution errors are reported at the keyword rather than at the argument.
+            let call_pos = if substring_from.is_none() && substring_for.is_none() {
+                substring_keyword_pos(b.src, expr).or(pos)
+            } else {
+                pos
+            };
+            pg_call(b, name, args, call_pos, ec)
         }
         Expr::Position { expr, r#in } => {
             // PG: POSITION(needle IN haystack) -> position(haystack, needle).
@@ -1271,6 +1303,25 @@ fn bind_default(b: &mut Binder, stored: &StoredExpr) -> Result<BoundExpr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn substring_keyword_position_precedes_the_argument() {
+        use crate::source::SourceMap;
+        use sqlparser::dialect::PostgreSqlDialect;
+        use sqlparser::parser::Parser;
+
+        for (sql, want) in [("substring( B'1011')", 1), ("substr(x)", 1), ("substring((x))", 1)] {
+            let src = SourceMap::new(sql);
+            let parsed = Parser::new(&PostgreSqlDialect {})
+                .try_with_sql(sql)
+                .and_then(|mut p| p.parse_expr())
+                .expect("test expression parses");
+            match parsed {
+                Expr::Substring { expr, .. } => assert_eq!(substring_keyword_pos(&src, &expr), Some(want), "{sql}"),
+                _ => unreachable!("test input is a SUBSTRING call"),
+            }
+        }
+    }
 
     #[test]
     fn record_to_string_io_requires_cast_syntax() -> Result<()> {

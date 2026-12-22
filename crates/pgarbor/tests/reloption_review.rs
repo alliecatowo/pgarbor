@@ -7,9 +7,9 @@ use support::{execute, rows, session};
 fn quoted_fillfactor_is_read_as_its_value() {
     let db = Database::in_memory().unwrap();
     let mut s = session(&db, "main");
-    execute(&mut s, "CREATE TABLE m1 (n int) WITH (fillfactor = '70')");
-    execute(&mut s, "CREATE TABLE m2 (n int) WITH (fillfactor = $$71$$)");
-    execute(&mut s, "CREATE TABLE m3 (n int) WITH (fillfactor = E'7\\062')");
+    execute(&mut s, "CREATE MATERIALIZED VIEW m1 WITH (fillfactor = '70') AS SELECT 1 AS n");
+    execute(&mut s, "CREATE MATERIALIZED VIEW m2 WITH (fillfactor = $$71$$) AS SELECT 1 AS n");
+    execute(&mut s, "CREATE MATERIALIZED VIEW m3 WITH (fillfactor = E'7\\062') AS SELECT 1 AS n");
     execute(&mut s, "CREATE TABLE t (a int) WITH (fillfactor = \"73\")");
     execute(&mut s, "CREATE TABLE u (a int) WITH (fillfactor = +74)");
     // PostgreSQL stores the text of the value as written.
@@ -23,7 +23,7 @@ fn quoted_fillfactor_is_read_as_its_value() {
         ("'abc'", "invalid value for integer option \"fillfactor\": abc"),
         ("'it''s'", "invalid value for integer option \"fillfactor\": it's"),
     ] {
-        let sql = format!("CREATE TABLE bad (n int) WITH (fillfactor = {value})");
+        let sql = format!("CREATE MATERIALIZED VIEW bad WITH (fillfactor = {value}) AS SELECT 1 AS n");
         let e = s.simple_query(&sql).unwrap_err();
         assert_eq!((e.sqlstate.code(), e.message.as_str()), ("22023", message));
     }

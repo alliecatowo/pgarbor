@@ -235,7 +235,7 @@ impl Session {
     ) -> Result<PlanContext<'a>> {
         let mut options = guc_derive::plan_options(&self.guc)?;
         options.for_explain = for_explain;
-        Ok(PlanContext { env, param_types, param_values, options, table_rows: HashMap::new() })
+        Ok(PlanContext { env, param_types, param_values, options, table_rows: HashMap::new(), notices: Default::default() })
     }
 
     /// Run `f` with an `ExecContext` over the live transaction (module docs). `command` names the

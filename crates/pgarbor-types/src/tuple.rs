@@ -89,6 +89,9 @@ const T_OID: u8 = 0x15;
 const T_CHAR: u8 = 0x16;
 const T_RECORD: u8 = 0x17;
 const T_BITS: u8 = 0x18;
+/// Text search values hold their length-prefixed binary wire format (amendment types-tsearch).
+const T_TSVECTOR: u8 = 0x1D;
+const T_TSQUERY: u8 = 0x1E;
 const T_RANGE: u8 = 0x20;
 const T_MULTIRANGE: u8 = 0x21;
 /// Followed by a shape byte and the shape's little-endian float8 fields (version 2 only).
@@ -229,6 +232,15 @@ fn put_value(value: &Datum, out: &mut Vec<u8>, depth: usize) -> Result<()> {
             out.push(T_BITS);
             put_varint(out, u64::from(bits.len()));
             out.extend_from_slice(bits.bytes());
+        }
+        Datum::TsVector(v) => {
+            out.push(T_TSVECTOR);
+            put_bytes(out, &v.send());
+        }
+        Datum::TsQuery(q) => {
+            q.check_storable()?;
+            out.push(T_TSQUERY);
+            put_bytes(out, &q.send());
         }
         Datum::Geo(geo) => {
             out.push(T_GEO);
@@ -784,6 +796,16 @@ fn read_leaf(r: &mut Reader<'_>, tag: u8) -> Result<Datum> {
             let (len, bytes) = read_bits(r)?;
             Datum::Bits(crate::datum::BitString::from_packed(len, bytes.to_vec()))
         }
+        T_TSVECTOR => {
+            let n = r.byte_len()?;
+            let v = crate::tsearch::TsVector::recv(r.take(n)?).ok_or_else(|| bad("bad tsvector"))?;
+            Datum::TsVector(Box::new(v))
+        }
+        T_TSQUERY => {
+            let n = r.byte_len()?;
+            let q = crate::tsearch::TsQuery::recv(r.take(n)?).ok_or_else(|| bad("bad tsquery"))?;
+            Datum::TsQuery(Box::new(q))
+        }
         T_GEO => Datum::Geo(Box::new(read_geo(r)?)),
         T_UUID => Datum::Uuid(r.array::<16>()?),
         T_INET => {
@@ -915,7 +937,7 @@ fn skip_leaf(r: &mut Reader<'_>, tag: u8) -> Result<()> {
             r.take(8)?;
         }
         T_NUMERIC => skip_numeric(r)?,
-        T_TEXT | T_BYTEA | T_JSON => {
+        T_TEXT | T_BYTEA | T_JSON | T_TSVECTOR | T_TSQUERY => {
             let n = r.byte_len()?;
             r.take(n)?;
         }

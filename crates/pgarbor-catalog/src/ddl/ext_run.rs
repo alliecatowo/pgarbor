@@ -89,9 +89,7 @@ impl<'a> CatalogTxn<'a> {
             }
             AlterExtensionUpdate { name, version } => self.alter_extension(name, version.as_deref(), None),
             AlterExtensionSchema { name, schema } => self.alter_extension(name, None, Some(schema)),
-            AlterExtensionMember { .. } => {
-                Err(PgError::unimplemented("CAT-EXT-08", "ALTER EXTENSION ADD/DROP of member objects"))
-            }
+            AlterExtensionMember { name, add, object } => self.alter_extension_member(name, *add, object),
             DropExtensions { if_exists, names, cascade } => self.drop_extensions(*if_exists, names, *cascade),
             CreateLanguage { or_replace, trusted, name, handler, inline, validator } => self
                 .create_language(*or_replace, *trusted, name, handler, inline.as_ref(), validator.as_ref())
@@ -186,6 +184,22 @@ fn no_label_provider(provider: Option<&str>) -> PgError {
 pub fn resolve_ext_object(env: &CatalogEnv, r: &ExtObjRef, missing_ok: bool) -> Result<Option<ObjectAddress>> {
     match r {
         ExtObjRef::Address(a) => Ok(Some(*a)),
+        ExtObjRef::Unresolved(e) => Err((**e).clone()),
+        ExtObjRef::Domain(tn) => {
+            let oid = resolve_tn(env, tn)?;
+            if !env.snapshot().type_obj(oid).is_some_and(|t| t.is_domain()) {
+                // PG `TypeNameToString`: a grammar spelling (`int`) is named `pg_catalog.int4`.
+                let element = resolve_tn(env, &pgarbor_types::names::TypeName { array_dims: 0, ..tn.clone() })?;
+                let name = match (&tn.schema, pgarbor_types::TypeEnv::type_info(env, element)) {
+                    (Some(schema), _) => format!("{schema}.{}", tn.name),
+                    (None, Some(info)) if info.name != tn.name => format!("pg_catalog.{}", info.name),
+                    (None, _) => tn.name.clone(),
+                };
+                let written = format!("{name}{}", "[]".repeat(tn.array_dims as usize));
+                return Err(crate::errors::drop_not_a_domain(&written));
+            }
+            Ok(Some(ObjectAddress::type_(oid)))
+        }
         ExtObjRef::Operator(op) => {
             Ok(lookup_oper_with_args(env, op, missing_ok)?.map(|o| ObjectAddress::new(ObjClass::Operator, o)))
         }

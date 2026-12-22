@@ -33,10 +33,12 @@ const NOT_A_NAME: &[&str] = &[
     "IS", "IN", "NOT", "LIKE", "BETWEEN", "FETCH", "FOR", "WINDOW", "INTO", "RETURNING",
 ];
 
-/// Clause keywords tracked per parenthesis depth to know whether a `,` continues a FROM list.
+/// Clause keywords tracked per parenthesis depth to know whether a `,` continues a FROM list. `SET`,
+/// `VALUES`, `UPDATE` and `DELETE` are unreserved, so a table may have the name; none is needed here,
+/// as no comma of their lists is followed by `name *`.
 const CLAUSES: &[&str] = &[
     "SELECT", "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "WINDOW", "UNION", "INTERSECT", "EXCEPT",
-    "RETURNING", "SET", "VALUES", "ON", "USING", "JOIN", "UPDATE", "INTO", "DELETE", "FETCH", "FOR",
+    "RETURNING", "ON", "USING", "JOIN", "INTO", "FETCH", "FOR",
 ];
 
 fn from_like(clause: Option<&str>) -> bool {
@@ -152,7 +154,8 @@ pub fn mark_only_relations(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
                 }
             }
         }
-        if let Some(word) = &w {
+        // A word after `.` is part of a qualified name (`s.where`).
+        if let Some(word) = w.as_ref().filter(|_| !matches!(prev, Some(Token::Period))) {
             if CLAUSES.contains(&word.as_str()) {
                 if let Some(c) = clause.last_mut() {
                     *c = Some(word.clone());
@@ -289,6 +292,16 @@ mod tests {
         let t = text("DELETE FROM ONLY t");
         assert!(t.contains("pgarbor only"), "{t}");
         assert!(!text("SELECT a, only FROM t").contains("pgarbor only"));
+    }
+
+    #[test]
+    fn tables_named_like_clause_words_keep_the_from_list_open() {
+        for name in ["s.set", "s.where", "s.select", "set", "values", "update", "delete"] {
+            let t = text(&format!("SELECT * FROM {name}, ONLY a, b *"));
+            assert!(t.contains("pgarbor only") && t.matches('*').count() == 1, "{name}: {t}");
+        }
+        text("UPDATE u SET a = 1, b = c * d FROM v, w *");
+        text("INSERT INTO t SELECT * FROM s ON CONFLICT (a) DO UPDATE SET a = 1, b = c * d");
     }
 
     #[test]

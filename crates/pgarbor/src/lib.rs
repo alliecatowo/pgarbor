@@ -25,6 +25,7 @@
 #![allow(clippy::too_many_arguments)]
 #![allow(dead_code)]
 
+pub mod apply;
 pub mod bootstrap;
 pub mod branches;
 pub mod ctx_build;
@@ -51,7 +52,6 @@ pub mod types;
 pub use database::Database;
 pub use pgarbor_exec::copy::{CopyChannel, MemChannel};
 pub use pgarbor_sql::ir::CopyDirection;
-pub use simple_query::copy_in_multi_statement;
 pub use guc::{GucScope, GucSource, GucTable};
 pub use session::Session;
 pub use pgarbor_branches::DiffBase;

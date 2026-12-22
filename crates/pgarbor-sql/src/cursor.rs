@@ -183,8 +183,11 @@ impl Header<'_> {
             ))
         } else if binary {
             Some(PgError::unimplemented("SQL-01", "binary SQL cursor"))
-        } else if modifying_query(ast) {
+        } else if has_dml(ast) {
             Some(PgError::unimplemented("SQL-01", "modifying cursor query"))
+        } else if modifying_query(ast) {
+            // Only `SELECT ... INTO` is left: PG rejects it while analyzing the cursor query.
+            Some(PgError::syntax("SELECT ... INTO is not allowed here", into_target(ast).and_then(|e| self.src.pos_of_span(sqlparser::ast::Spanned::span(e)))))
         } else {
             lock.map(|lock| lock_error(lock, hold, scroll == Some(true), insensitive))
         };
@@ -251,6 +254,37 @@ fn modifying_query(query: &sqlparser::ast::Query) -> bool {
         })
 }
 
+/// The actual SELECT INTO target, including in a set-operation operand or CTE.
+fn into_target(query: &sqlparser::ast::Query) -> Option<&sqlparser::ast::Expr> {
+    fn in_body(body: &sqlparser::ast::SetExpr) -> Option<&sqlparser::ast::Expr> {
+        use sqlparser::ast::SetExpr;
+        match body {
+            SetExpr::Select(s) => s.into.as_ref()?.targets.first(),
+            SetExpr::Query(q) => into_target(q),
+            SetExpr::SetOperation { left, right, .. } => in_body(left).or_else(|| in_body(right)),
+            _ => None,
+        }
+    }
+    query.with.as_ref().and_then(|w| w.cte_tables.iter().find_map(|c| into_target(&c.query)))
+        .or_else(|| in_body(&query.body))
+}
+
+/// True when the query (or a WITH member) runs INSERT/UPDATE/DELETE/MERGE.
+fn has_dml(query: &sqlparser::ast::Query) -> bool {
+    has_dml_body(&query.body)
+        || query.with.as_ref().is_some_and(|with| with.cte_tables.iter().any(|cte| has_dml(&cte.query)))
+}
+
+fn has_dml_body(body: &sqlparser::ast::SetExpr) -> bool {
+    use sqlparser::ast::SetExpr;
+    match body {
+        SetExpr::Insert(_) | SetExpr::Delete(_) | SetExpr::Merge(_) | SetExpr::Update(_) => true,
+        SetExpr::Select(_) | SetExpr::Values(_) | SetExpr::Table(_) => false,
+        SetExpr::Query(query) => has_dml(query),
+        SetExpr::SetOperation { left, right, .. } => has_dml_body(left) || has_dml_body(right),
+    }
+}
+
 fn modifying_body(body: &sqlparser::ast::SetExpr) -> bool {
     use sqlparser::ast::SetExpr;
     match body {
@@ -294,13 +328,15 @@ mod tests {
         ] {
             assert!(parse_simple(sql).is_ok(), "{sql}");
         }
-        for sql in [
-            "DECLARE c CURSOR FOR SELECT 1 INTO t",
-            "DECLARE c CURSOR FOR WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d",
-        ] {
-            let err = parse_simple(sql).err().expect("modifying cursor query");
-            assert_eq!(err.sqlstate.code(), "0A000", "{sql}");
-        }
+        let err = parse_simple("DECLARE c CURSOR FOR WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d")
+            .err()
+            .expect("modifying cursor query");
+        assert_eq!(err.sqlstate.code(), "0A000");
+        // PG: SELECT ... INTO inside a cursor is 42601 at the INTO target name.
+        let err = parse_simple("DECLARE c CURSOR FOR SELECT 1 INTO t").err().expect("select into in cursor");
+        assert_eq!(err.sqlstate.code(), "42601");
+        assert_eq!(err.message, "SELECT ... INTO is not allowed here");
+        assert_eq!(err.position, Some(36));
     }
 
     #[test]

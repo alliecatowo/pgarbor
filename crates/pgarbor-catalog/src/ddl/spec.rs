@@ -256,6 +256,8 @@ pub struct PartitionKeyItemSpec {
     /// Expression key (canonical text + dependencies) and its type.
     pub expr: Option<StoredExpr>,
     pub expr_type: Option<TypeId>,
+    /// Effective collation when bound; plain columns fall back to their declared collation.
+    pub collation: Option<Oid>,
 }
 
 /// `PARTITION BY RANGE|LIST|HASH (...)`.
@@ -286,38 +288,52 @@ pub struct CreateTableExtra {
     pub partition_key: Option<PartitionKeySpec>,
     pub partition_of: Option<PartitionOfSpec>,
     pub on_commit: OnCommitAction,
-    /// What `LIKE` clauses copy that only exists once the table does (amendment pgarbor-catalog-like).
-    pub like: LikeExtras,
+    /// `OF type`: OID of the composite type (`Relation::of_type`).
+    pub of_type: Option<Oid>,
+    /// CHECK constraints and indexes copied by `LIKE ... INCLUDING CONSTRAINTS | INDEXES`, created after the
+    /// table's own indexes and before its foreign keys.
+    pub like_objects: Vec<LikeObject>,
+    /// Comments copied by `LIKE ... INCLUDING COMMENTS`.
+    pub comments: Vec<LikeComment>,
 }
 
-/// Parts of `CREATE TABLE ... (LIKE ...)` applied after the table is created.
-// CONTRACT
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct LikeExtras {
-    /// The LIKE source relations, for the caller's privilege checks.
-    pub sources: Vec<Oid>,
-    /// Indexes that back no constraint. `table` is unused; expression dependencies on a column use
-    /// `SELF_REL` with the new table's attnums.
-    pub indexes: Vec<LikeIndex>,
-    pub comments: Vec<(LikeCommentTarget, String)>,
-}
-
-/// One copied index and its comment.
-// CONTRACT
+/// A CHECK constraint or index copied by a LIKE clause (amendment pgarbor-catalog-10-like-and-typed-tables).
+/// Names of indexes and key constraints are chosen as for an unnamed index.
 #[derive(Clone, Debug, PartialEq)]
-pub struct LikeIndex {
-    pub spec: IndexSpec,
+pub struct LikeObject {
+    pub source: LikeObjectSource,
+    /// Comment of the source constraint (CHECK) or index (`INCLUDING COMMENTS`).
     pub comment: Option<String>,
 }
 
-/// The new object a copied comment belongs to.
-// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub enum LikeObjectSource {
+    /// `IndexSpec::table` is `SELF_REL`.
+    Index(IndexSpec),
+    /// CHECK, PRIMARY KEY or UNIQUE.
+    Constraint(ConstraintSpec),
+}
+
+impl LikeObject {
+    /// Every stored expression of the object.
+    pub fn exprs_mut(&mut self) -> Vec<&mut StoredExpr> {
+        match &mut self.source {
+            LikeObjectSource::Index(ix) => {
+                ix.keys.iter_mut().filter_map(|k| k.expr.as_mut()).chain(ix.predicate.as_mut()).collect()
+            }
+            LikeObjectSource::Constraint(c) => match &mut c.kind {
+                ConstraintSpecKind::Check { expr, .. } => vec![expr],
+                _ => Vec::new(),
+            },
+        }
+    }
+}
+
+/// A column or constraint comment copied by `LIKE ... INCLUDING COMMENTS`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum LikeCommentTarget {
-    Column(String),
-    Constraint(String),
-    /// The index backing the PRIMARY KEY / UNIQUE constraint on exactly these columns.
-    KeyIndex { primary: bool, columns: Vec<String> },
+pub enum LikeComment {
+    Column { name: String, text: String },
+    Constraint { name: String, text: String },
 }
 
 /// What CREATE TABLE created.

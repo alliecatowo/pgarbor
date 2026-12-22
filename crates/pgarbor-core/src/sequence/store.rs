@@ -62,7 +62,63 @@ use pgarbor_common::{BranchId, CommitSeq, KvRead, KvWrite, Oid, PageId, PgError,
 use pgarbor_storage::format::superblock::now_unix_ms;
 use pgarbor_storage::{WriteBatch, WriteTxn};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+
+/// A branch's sequence state change, to reconcile under the sequence cache lock at row commit.
+#[derive(Clone, Debug)]
+pub struct SequenceMerge {
+    pub relid: RelId,
+    pub params: SequenceParams,
+    pub before: (i64, bool),
+    pub after: (i64, bool),
+}
+
+impl SequenceMerge {
+    pub fn resolve(&self, current: (i64, bool)) -> Result<Option<SequenceState>> {
+        if self.before == self.after {
+            return Ok(None);
+        }
+        if current != self.before {
+            // A cycling sequence has no "further" value: even equal end states mean both sides
+            // handed out the same values.
+            if self.params.cycle {
+                return Err(PgError::new(pgarbor_common::SqlState::SERIALIZATION_FAILURE,
+                    format!("cycling sequence {} advanced on both sides", self.params.name)));
+            }
+            if current == self.after {
+                return Ok(None);
+            }
+            let further = if self.params.increment > 0 {
+                current > self.after
+            } else {
+                current.0 < self.after.0 || (current.0 == self.after.0 && current.1 && !self.after.1)
+            };
+            if further {
+                return Ok(None);
+            }
+        }
+        state::validate_setval(&self.params, self.after.0, self.after.1).map(Some)
+    }
+}
+
+/// Reconcile using the current visible value while the cache lock is held, then stage the result in
+/// the same transaction overlay as the rows. The commit owns the guard until durability.
+pub(crate) fn stage_merges(txn: &mut Txn, entries: &SeqEntries, merges: &[SequenceMerge]) -> Result<u64> {
+    let mut written = 0;
+    for merge in merges {
+        let key = SeqCacheKey { branch: txn.branch, database: txn.database, relid: merge.relid };
+        let current = match entries.get(&key) {
+            Some(entry) => entry.state,
+            None => load_from_head(&txn.engine, &key.branch, key.database, key.relid)?,
+        };
+        if let Some(next) = merge.resolve((current.last_value, current.is_called))? {
+            txn.overlay.put_unlogged(&seq_key(key.relid), &next.encode()?)?;
+            txn.wrote = true;
+            written += 1;
+        }
+    }
+    Ok(written)
+}
 
 /// The cache map type guarded by `SequenceStore::entries`.
 pub type SeqEntries = HashMap<SeqCacheKey, SeqEntry>;
@@ -86,6 +142,8 @@ pub struct SeqEntry {
 #[derive(Debug, Default)]
 pub struct SequenceStore {
     pub(crate) entries: Mutex<SeqEntries>,
+    /// How often the reserved session CACHE values of a sequence were revoked. A leaf lock.
+    revocations: RwLock<HashMap<SeqCacheKey, u64>>,
 }
 
 impl SequenceStore {
@@ -119,6 +177,16 @@ impl SequenceStore {
         };
         w.set_directory_root(new_dir);
         Ok(())
+    }
+
+    /// Make every session discard the values it has reserved from `key`: a branch merge may have
+    /// brought in rows that already use them. Call with the `entries` guard held.
+    pub(crate) fn revoke_reservations(&self, key: SeqCacheKey) {
+        *self.revocations.write().unwrap_or_else(|e| e.into_inner()).entry(key).or_default() += 1;
+    }
+
+    fn revocation(&self, key: &SeqCacheKey) -> u64 {
+        self.revocations.read().unwrap_or_else(|e| e.into_inner()).get(key).copied().unwrap_or(0)
     }
 
     /// Drop the cached entries of a branch (the guard is the caller's).
@@ -197,6 +265,28 @@ fn overlay_state(txn: &Txn, relid: RelId) -> Result<Option<SequenceState>> {
     }
 }
 
+/// The state a detached transaction advances from: its own, else a copy of the shared one.
+fn detached_state(txn: &Txn, relid: RelId) -> Result<Option<SequenceState>> {
+    let Some(detached) = &txn.detached_sequences else { return Ok(None) };
+    if let Some(state) = detached.get(&relid) {
+        return Ok(Some(*state));
+    }
+    if let Some(state) = overlay_state(txn, relid)? {
+        return Ok(Some(state));
+    }
+    let ckey = SeqCacheKey { branch: txn.branch, database: txn.database, relid };
+    match txn.engine.sequences().lock_entries().get(&ckey) {
+        Some(entry) => Ok(Some(entry.state)),
+        None => load_from_head(&txn.engine, &ckey.branch, ckey.database, relid).map(Some),
+    }
+}
+
+fn keep_detached(txn: &mut Txn, relid: RelId, state: SequenceState) {
+    if let Some(detached) = &mut txn.detached_sequences {
+        detached.insert(relid, state);
+    }
+}
+
 /// Durably write the given sequence states in one storage commit onto the head of `branch`,
 /// provided it was not reset since the transaction began (`generation`). Caller holds the
 /// `entries` lock.
@@ -268,14 +358,24 @@ fn flush_roots(entries: &SeqEntries, w: &mut WriteTxn<'_>, rec: &BranchRecord) -
 }
 
 /// Record the result of a nextval in the session memory (currval / lastval / CACHE range).
-fn record_advance(txn: &Txn, skey: (Oid, RelId), adv: &Advance) {
+fn record_advance(txn: &Txn, skey: (Oid, RelId), adv: &Advance, revocation: u64) {
     let mut guard = lock_session(txn);
     let s = &mut *guard;
     if !adv.cached.is_empty() {
+        s.cached_at.insert(skey, revocation);
         s.cached.entry(skey).or_default().extend(adv.cached.iter().copied());
     }
     s.last.insert(skey, adv.value);
     s.lastval = Some(skey);
+}
+
+impl Txn {
+    /// From now on `nextval` and `setval` in this transaction work on private copies of the
+    /// sequences, which are discarded with it. For replaying rows whose sequence use has already
+    /// happened, where only [`SequenceMerge`] may move a sequence.
+    pub fn detach_sequences(&mut self) {
+        self.detached_sequences.get_or_insert_with(Default::default);
+    }
 }
 
 /// `nextval(regclass)`.
@@ -284,10 +384,23 @@ pub fn nextval(txn: &mut Txn, relid: RelId, params: &SequenceParams) -> Result<i
     txn.check_writable("nextval()")?;
     let skey = (txn.database, relid);
 
-    // Session CACHE range first: no shared state involved.
+    if let Some(cur) = detached_state(txn, relid)? {
+        let adv = state::advance(&cur, params, false)?;
+        keep_detached(txn, relid, adv.state);
+        let mut s = lock_session(txn);
+        s.last.insert(skey, adv.value);
+        s.lastval = Some(skey);
+        return Ok(adv.value);
+    }
+
+    let ckey = SeqCacheKey { branch: txn.branch, database: txn.database, relid };
+    // Session CACHE range first: no shared sequence state involved.
     {
         let mut guard = lock_session(txn);
         let s = &mut *guard;
+        if s.cached_at.get(&skey).is_some_and(|at| *at != txn.engine.sequences().revocation(&ckey)) {
+            s.cached.remove(&skey);
+        }
         let popped = s.cached.get_mut(&skey).and_then(|q| q.pop_front());
         if let Some(v) = popped {
             s.last.insert(skey, v);
@@ -300,13 +413,12 @@ pub fn nextval(txn: &mut Txn, relid: RelId, params: &SequenceParams) -> Result<i
     if let Some(cur) = overlay_state(txn, relid)? {
         let adv = state::advance(&cur, params, false)?;
         txn.overlay.put_unlogged(&seq_key(relid), &adv.state.encode()?)?;
-        record_advance(txn, skey, &adv);
+        record_advance(txn, skey, &adv, txn.engine.sequences().revocation(&ckey));
         return Ok(adv.value);
     }
 
     let engine = Arc::clone(&txn.engine);
-    let ckey = SeqCacheKey { branch: txn.branch, database: txn.database, relid };
-    let adv = {
+    let (adv, revocation) = {
         let mut entries = engine.sequences().lock_entries();
         let (cur, force_log) = match entries.get(&ckey) {
             Some(e) => (e.state, false),
@@ -318,9 +430,10 @@ pub fn nextval(txn: &mut Txn, relid: RelId, params: &SequenceParams) -> Result<i
             mini_commit(&engine, &ckey.branch, txn.generation, ckey.database, &[(relid, p)])?;
         }
         entries.insert(ckey, SeqEntry { state: adv.state });
-        adv
+        // Read under `entries`, so a merge cannot fall between the reservation and this count.
+        (adv, engine.sequences().revocation(&ckey))
     };
-    record_advance(txn, skey, &adv);
+    record_advance(txn, skey, &adv, revocation);
     Ok(adv.value)
 }
 
@@ -331,7 +444,9 @@ pub fn setval(txn: &mut Txn, relid: RelId, params: &SequenceParams, value: i64, 
     let new_state = state::validate_setval(params, value, is_called)?;
     let skey = (txn.database, relid);
 
-    if overlay_state(txn, relid)?.is_some() {
+    if detached_state(txn, relid)?.is_some() {
+        keep_detached(txn, relid, new_state);
+    } else if overlay_state(txn, relid)?.is_some() {
         txn.overlay.put_unlogged(&seq_key(relid), &new_state.encode()?)?;
     } else {
         let engine = Arc::clone(&txn.engine);
@@ -447,6 +562,39 @@ mod tests {
         let v = nextval(&mut t, REL, &params()).unwrap();
         t.commit().unwrap();
         v
+    }
+
+    #[test]
+    fn sequence_merge_rechecks_after_a_concurrent_advance() {
+        let (_vfs, engine) = setup();
+        let apply = engine.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let other = engine.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let mut txn = engine.begin(&apply, &TxnOptions::default()).unwrap();
+        txn.begin_statement().unwrap();
+        let plan = SequenceMerge { relid: REL, params: params(), before: (1, false), after: (2, true) };
+        for value in 1..=3 {
+            assert_eq!(next(&engine, &other), value);
+        }
+        let (outcome, merged) = txn.commit_with_sequence_merges(&[plan]).unwrap();
+        assert!(matches!(outcome, CommitOutcome::Committed { .. }));
+        assert_eq!(merged, 0);
+        assert_eq!(next(&engine, &other), 4);
+    }
+
+    #[test]
+    fn sequence_merge_and_row_overlay_share_the_commit() {
+        let (_vfs, engine) = setup();
+        let session = engine.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let mut txn = engine.begin(&session, &TxnOptions::default()).unwrap();
+        txn.begin_statement().unwrap();
+        let key = 20001u32.to_be_bytes();
+        txn.kv("INSERT").put(&key, b"row").unwrap();
+        let plan = SequenceMerge { relid: REL, params: params(), before: (1, false), after: (2, true) };
+        assert_eq!(txn.commit_with_sequence_merges(&[plan]).unwrap().1, 1);
+        let mut read = engine.begin(&session, &TxnOptions::default()).unwrap();
+        read.begin_statement().unwrap();
+        assert_eq!(read.kv("SELECT").get(&key).unwrap(), Some(b"row".to_vec()));
+        assert_eq!(read_state(&read, REL).unwrap().last_value, 2);
     }
 
     #[test]

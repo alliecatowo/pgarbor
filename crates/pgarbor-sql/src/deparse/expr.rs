@@ -880,6 +880,7 @@ mod tests {
                     volatility: Volatility::Immutable,
                     strict: true,
                     is_cast_call: false,
+                    packed_arg: false,
                 })),
                 TypeId::TEXT,
             );
@@ -894,6 +895,7 @@ mod tests {
                     volatility: Volatility::Stable,
                     strict: true,
                     is_cast_call: false,
+                    packed_arg: false,
                 })),
                 TypeId::new(1184, -1),
             );

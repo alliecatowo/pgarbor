@@ -11,6 +11,7 @@
 //! loses that suffix unless it contains one of `~ ! @ # ^ & | \` ? %`.
 use super::{is_eof, is_word, parse_drop_behavior, parse_if_exists, role_spec, Cx};
 use crate::diag;
+use crate::strict_check::NON_COLID_KEYWORDS;
 use crate::ext_stmt::*;
 use pgarbor_common::{PgError, Result, SqlState};
 use sqlparser::ast::{
@@ -571,6 +572,12 @@ fn oper_name(cx: &mut Cx<'_>) -> Result<OperName> {
             Token::Word(w) if op_token_text(cx, &t).is_none() => {
                 let next = cx.p.peek_nth_token(1);
                 if !matches!(next.token, Token::Period) {
+                    // PG reads a name as ColId and then needs `.`: a non-keyword name is accepted
+                    // and the error lands on the token after it (`IF EXISTS` in a list is `IF` then
+                    // `EXISTS`); a reserved or type_func_name keyword fails on itself.
+                    if w.quote_style.is_some() || !NON_COLID_KEYWORDS.contains(&w.value.to_ascii_lowercase().as_str()) {
+                        return Err(cx.fail_at(&next));
+                    }
                     return Err(cx.fail_at(&t));
                 }
                 if schema.is_some() {

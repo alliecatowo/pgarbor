@@ -32,6 +32,7 @@ pub mod overlay;
 pub mod savepoint;
 pub mod sequence;
 pub mod session;
+pub mod shared_keys;
 pub mod ssi;
 pub mod txn;
 pub mod txn_kv;

@@ -34,12 +34,15 @@ use pgarbor_catalog::ddl::spec::{
 use pgarbor_catalog::model::FuncKind;
 use pgarbor_catalog::{CatalogTxn, ObjectAddress};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_catalog::search_path::{SearchPath, SearchPathItem};
 use pgarbor_sql::ir::{ConfigChange, BoundCreateDatabase, BoundCreateFunction, BoundCreateView};
+use pgarbor_sql::RawStatement;
 
 use crate::context::ExecContext;
 use crate::ddl_driver::run_ddl;
 use crate::ddl_followup::run_followups;
 use crate::result::ExecResult;
+use crate::spi;
 
 /// Run one catalog statement, execute its data follow-ups, and report the command tag.
 pub(crate) fn ddl_command<T>(cx: &mut ExecContext, tag: &str, f: impl FnOnce(&mut CatalogTxn) -> Result<T>) -> Result<ExecResult> {
@@ -70,8 +73,41 @@ pub(crate) fn unsupported_trigger(feature: &'static str) -> pgarbor_common::PgEr
     pgarbor_common::PgError::unimplemented("EXE-35", feature)
 }
 
-pub fn exec_create_schema(cx: &mut ExecContext, name: &str, owner: Oid, if_not_exists: bool) -> Result<ExecResult> {
-    ddl_command(cx, "CREATE SCHEMA", |ddl| ddl.create_schema(name, owner, if_not_exists))
+pub fn exec_create_schema(
+    cx: &mut ExecContext,
+    name: &str,
+    owner: Oid,
+    if_not_exists: bool,
+    elements: &[RawStatement],
+) -> Result<ExecResult> {
+    let created = ddl_command(cx, "CREATE SCHEMA", |ddl| ddl.create_schema(name, owner, if_not_exists))?;
+    if !elements.is_empty() {
+        let saved = cx.se.env.clone();
+        let done = run_schema_elements(cx, name, owner, elements);
+        cx.se.env = saved.with_snapshot(cx.se.env.snapshot().clone());
+        cx.stmt.tables.borrow_mut().clear();
+        done?;
+    }
+    Ok(created)
+}
+
+/// Run the elements of `CREATE SCHEMA name` as the schema's owner, with the new schema in front of the
+/// session's search_path, so each one sees the objects of those before it.
+fn run_schema_elements(cx: &mut ExecContext, name: &str, owner: Oid, elements: &[RawStatement]) -> Result<()> {
+    let mut path = match cx.se.guc.get("search_path") {
+        Some(value) => SearchPath::parse(&value)?,
+        None => SearchPath::default(),
+    };
+    path.items.insert(0, SearchPathItem::Name(name.to_string()));
+    cx.se.env = cx.se.env.with_current_user(owner, &path)?;
+    cx.stmt.tables.borrow_mut().clear();
+    for element in pgarbor_sql::schema_elements::arrange(elements, name)? {
+        let bound = spi::bind(cx, &element, &[], None)?;
+        cx.se.notices.borrow_mut().extend(bound.notices.iter().cloned());
+        let plan = spi::plan(cx, &bound.statement, &bound.param_types)?;
+        spi::execute_bound(cx, &bound.statement, plan.as_ref(), &bound.param_types, &[])?;
+    }
+    Ok(())
 }
 
 /// CREATE INDEX reads the table once, so no writer may be active while it does and every committed
@@ -287,7 +323,7 @@ mod tests {
         let rng = Cell::new(1u64);
         let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
         let mut cx = ExecContext::new(&mut txn, se);
-        match exec_create_schema(&mut cx, "s1", 10, false) {
+        match exec_create_schema(&mut cx, "s1", 10, false, &[]) {
             Ok(r) => assert_eq!(r.tag(), "CREATE SCHEMA"),
             Err(e) => panic!("unexpected error: {}", e.message),
         }
@@ -393,11 +429,12 @@ pub(crate) fn exec_drop_trigger(cx: &mut ExecContext, relation: Option<Oid>, tab
                 Ok(())
             }
             None => {
-                let msg = format!("trigger \"{name}\" for table \"{}\" does not exist", rel.name);
                 if if_exists {
-                    ddl.notice(PgError::notice(format!("{msg}, skipping")));
+                    let msg = format!("trigger \"{name}\" for relation \"{}\" does not exist, skipping", rel.name);
+                    ddl.notice(PgError::notice(msg));
                     Ok(())
                 } else {
+                    let msg = format!("trigger \"{name}\" for table \"{}\" does not exist", rel.name);
                     Err(PgError::new(SqlState::UNDEFINED_OBJECT, msg))
                 }
             }

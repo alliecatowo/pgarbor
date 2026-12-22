@@ -95,8 +95,11 @@ pub fn plan(cx: &ExecContext, stmt: &BoundStatement, param_types: &[TypeId]) -> 
         param_values: None,
         options: plan_options(cx),
         table_rows: Default::default(),
+        notices: Default::default()
     };
-    Ok(Some(pgarbor_plan::plan(to_plan, &ctx)?))
+    let plan = pgarbor_plan::plan(to_plan, &ctx)?;
+    ctx.notices.take().into_iter().for_each(|n| cx.se.notice(n));
+    Ok(Some(plan))
 }
 
 /// Execute a bound (and, when plannable, planned) statement with `$n` = `values` (module docs).
@@ -144,6 +147,57 @@ pub fn run_text(cx: &mut ExecContext, text: &str, types: &[TypeId], values: &[Da
         out.push(execute_bound(cx, &bound.statement, plan.as_ref(), &ptypes, values)?);
     }
     Ok(out)
+}
+
+/// Run the single query a function takes as text, returning column types and rows.
+pub fn query_rows(cx: &mut ExecContext, text: &str) -> Result<(Vec<Oid>, Vec<Vec<Datum>>)> {
+    let mut cursor = open_query(cx, text)?;
+    let rows = cursor.fetch(cx, None)?;
+    Ok((cursor.types(), rows))
+}
+
+/// The single query a function takes as text, run only as far as its rows are fetched.
+pub struct QueryCursor(crate::runtime::PlanStream);
+
+impl QueryCursor {
+    /// Result column types.
+    pub fn types(&self) -> Vec<Oid> {
+        self.0.desc.iter().map(|c| c.type_id.oid).collect()
+    }
+
+    /// The next `max_rows` rows (`None` = all); empty once the query is finished.
+    pub fn fetch(&mut self, cx: &mut ExecContext, max_rows: Option<usize>) -> Result<Vec<Vec<Datum>>> {
+        // The query takes no parameters, whatever the calling statement has.
+        let saved_params = std::mem::take(&mut cx.se.params);
+        let saved_types = std::mem::take(&mut cx.se.param_types);
+        let rows = self.0.fetch(cx, max_rows);
+        cx.se.params = saved_params;
+        cx.se.param_types = saved_types;
+        rows
+    }
+}
+
+pub fn open_query(cx: &mut ExecContext, text: &str) -> Result<QueryCursor> {
+    let stmts = parse(text)?;
+    let [raw] = stmts.as_slice() else {
+        return Err(PgError::new(SqlState(*b"42P11"), "cannot open multi-query plan as cursor"));
+    };
+    let bound = bind(cx, raw, &[], None)?;
+    let BoundStatement::Query(query) = &bound.statement else {
+        return Err(PgError::new(SqlState(*b"42P11"), "cannot open non-SELECT query as cursor"));
+    };
+    if let Some(command) = pgarbor_plan::cte::read_only_violation(query) {
+        return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED,
+            format!("{command} is not allowed in a non-volatile function"))
+            .with_context_line(format!("SQL statement \"{text}\"")));
+    }
+    let types = merged_types(&[], &bound.param_types);
+    for notice in bound.notices {
+        cx.notice(notice);
+    }
+    let plan = plan(cx, &bound.statement, &types)?
+        .ok_or_else(|| PgError::internal("query without a plan"))?;
+    Ok(QueryCursor(crate::build::open_plan(&plan, cx)?))
 }
 
 /// Declared types extended by the binder's final parameter types.
