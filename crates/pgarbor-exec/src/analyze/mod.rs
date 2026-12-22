@@ -380,6 +380,23 @@ fn evaluate(cx: &mut ExecContext, e: &BoundExpr, rows: &[Vec<Datum>]) -> Result<
         .collect()
 }
 
+/// A sample of the rows of `td` that satisfy `predicate`, and how many do. The rows are read one at
+/// a time: a rebuild must not need memory in proportion to the table.
+fn matching_rows(cx: &mut ExecContext, td: &TableDesc, predicate: &BoundExpr) -> Result<(Vec<Vec<Datum>>, usize)> {
+    let mut rt = Runtime::default();
+    let mut ex = Executor::new(&mut rt, cx);
+    let mut sampler = Sampler::new(SAMPLE_ROWS, u64::from(td.oid));
+    let mut cursor = HeapCursor::new(td.oid);
+    let mut ticks = 0u32;
+    while let Some((_, row)) = cursor.next(&mut ex, td, None)? {
+        ex.tick(&mut ticks)?;
+        if eval::eval(&mut ex, predicate, &row)? == Datum::Bool(true) {
+            sampler.push(row, None);
+        }
+    }
+    Ok(sampler.finish())
+}
+
 /// Rows sampled where no statistics target asks for more (PG `default_statistics_target` 100).
 const SAMPLE_ROWS: usize = 30_000;
 
@@ -404,10 +421,7 @@ impl Scope {
 
     /// How many rows [`own_rows`] must keep for this scope, outside of ANALYZE.
     fn want(self, td: &TableDesc) -> usize {
-        // Only all rows tell how many of them such a partial index holds.
-        if self == Scope::Rebuilt && td.indexes.iter().any(|i| i.method != IndexMethod::Btree && i.predicate.is_some()) {
-            usize::MAX
-        } else if td.indexes.iter().any(|i| self.reads_rows(i)) {
+        if td.indexes.iter().any(|i| self.reads_rows(i)) {
             SAMPLE_ROWS
         } else {
             0
@@ -438,15 +452,21 @@ fn index_stats(
             out.push(stored_index_stats(cx, td.oid, own, idx)?);
             continue;
         }
-        let mut kept = Vec::new();
-        match &idx.predicate {
+        // A rebuilt partial index holds an exact number of entries, which no sample tells.
+        let (kept, matching) = match &idx.predicate {
+            Some(p) if scope == Scope::Rebuilt => {
+                let (kept, matching) = matching_rows(cx, td, p)?;
+                (kept, Some(matching))
+            }
             Some(p) => {
                 let verdicts = evaluate(cx, p, rows)?;
-                kept.extend(rows.iter().zip(verdicts).filter(|(_, v)| *v == Datum::Bool(true)).map(|(r, _)| r.clone()));
+                let kept = rows.iter().zip(verdicts).filter(|(_, v)| *v == Datum::Bool(true)).map(|(r, _)| r.clone());
+                (kept.collect(), None)
             }
-            None => kept.extend_from_slice(rows),
-        }
-        let entries = (kept.len() as f64 * own.total as f64 / rows.len().max(1) as f64).ceil() as usize;
+            None => (rows.clone(), None),
+        };
+        let entries = matching
+            .unwrap_or_else(|| (kept.len() as f64 * own.total as f64 / rows.len().max(1) as f64).ceil() as usize);
         // No rows, or expression keys that are not to be evaluated: only the count is new.
         if scope == Scope::Sample && (rows.is_empty() || (target.is_none() && has_expr)) {
             let stats = stored_index_stats(cx, td.oid, own, idx)?;

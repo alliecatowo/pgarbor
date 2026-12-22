@@ -123,6 +123,25 @@ fn commands_with_new_storage_change_the_recorded_sizes() {
     assert_eq!(sizes(&mut s, "pz"), "pz -1 50, pz1 0 -1, pz1_a_idx 0 -1, pz_a 0 0");
 }
 
+/// VACUUM FULL counts every entry of a rebuilt partial index that is not a B-tree, also past the
+/// sample its widths come from. Values recorded from PostgreSQL 18.6.
+#[test]
+fn vacuum_full_counts_partial_index_entries_past_the_sample() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE TABLE pe (a int)",
+        "INSERT INTO pe SELECT generate_series(1, 70000)",
+        "CREATE INDEX pe_many ON pe USING hash (a) WHERE a > 25000",
+        "CREATE INDEX pe_one ON pe USING hash (a) WHERE a = 69999",
+        "VACUUM FULL pe",
+    ] {
+        execute(&mut s, sql);
+    }
+    let counts = "SELECT string_agg(reltuples::text, ' ' ORDER BY relname) FROM pg_class WHERE starts_with(relname, 'pe')";
+    assert_eq!(rows(&mut s, counts), [[Datum::Text("70000 45000 1".into())]]);
+}
+
 /// A rolled back TRUNCATE keeps the sizes, like the rows.
 #[test]
 fn truncate_sizes_follow_the_transaction() {
