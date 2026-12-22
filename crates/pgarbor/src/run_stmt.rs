@@ -45,6 +45,8 @@
 //!    stay queued until commit. Row-returning results are materialized (`Vec<Vec<Datum>>`).
 //! Statement text for `pg_stat_activity.query`: the WHOLE submitted string (`raw.source.text()`).
 use std::sync::Arc;
+use std::rc::Rc;
+use pgarbor_plan::context::PlannedSizes;
 use pgarbor_common::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use pgarbor_catalog::ddl::drop_stmt::DropKind;
@@ -406,7 +408,7 @@ impl Session {
                 types = ptypes;
             }
         }
-        let mut generic_explain = false;
+        let mut generic_explain = None;
         if let Some((explain_stmt, vals, ptypes, generic)) = substituted {
             statement = explain_stmt;
             values = vals;
@@ -416,7 +418,7 @@ impl Session {
 
         // Step 5 (plannable statements) and step 6 (execute).
         // A generic plan (EXPLAIN EXECUTE under force_generic_plan) shows `$n`, not the supplied values.
-        let plan_values: &[Datum] = if generic_explain { &[] } else { &values };
+        let plan_values: &[Datum] = if generic_explain.is_some() { &[] } else { &values };
         let plan = self.plan_statement(&statement, &types, plan_values)?;
         let env = self
             .env
@@ -533,6 +535,7 @@ impl Session {
         let ctx = self.plan_context(env, types.to_vec(), param_values, false)?;
         let plan = pgarbor_plan::plan(to_plan, &ctx)?;
         let notices = ctx.notices.take();
+        drop(ctx);
         self.pending_notices.extend(notices);
         Ok(Some(plan))
     }
@@ -562,7 +565,7 @@ impl Session {
         &mut self,
         exe: &BoundExecute,
         raw: &RawStatement,
-    ) -> Result<(BoundStatement, Vec<Datum>, Vec<TypeId>, bool)> {
+    ) -> Result<(BoundStatement, Vec<Datum>, Vec<TypeId>, Option<Rc<PlannedSizes>>)> {
         let prepared = self.ensure_current(&exe.name)?;
         let inner = prepared.bound.clone().ok_or_else(|| {
             PgError::internal(format!("prepared statement \"{}\" has no statement to explain", exe.name))
@@ -592,8 +595,7 @@ impl Session {
             }
             Ok(out)
         })?;
-        let mode = self.guc.show("plan_cache_mode")?;
-        let generic = crate::prepared::wants_generic(&mode, prepared.custom_plans, prepared.param_types.len());
+        let generic = self.plan_to_explain(&prepared)?;
         Ok((inner, values, prepared.param_types, generic))
     }
 

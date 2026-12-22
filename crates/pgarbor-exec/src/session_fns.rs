@@ -663,6 +663,17 @@ mod tests {
         assert_eq!(secs_to_duration(f64::INFINITY), Duration::MAX);
     }
 
+    /// A function the catalog or the executor implements is unreachable unless its module says so.
+    #[test]
+    fn implemented_functions_are_routed_here() {
+        for proc in pgarbor_types::catalog_data::PROCS.iter().filter(|p| p.kind == pgarbor_types::catalog_data::ProcKind::Function) {
+            if handles(proc) || pgarbor_catalog::sysfuncs::handles(proc) {
+                let found = pgarbor_types::func::implementation_for(proc).map(|h| h.imp);
+                assert!(matches!(found, Ok(pgarbor_types::func::FuncImpl::External)), "{} ({}) is not routed", proc.name, proc.oid);
+            }
+        }
+    }
+
     #[test]
     fn advisory_flags_follow_names() {
         assert_eq!(advisory_flags("pg_advisory_lock"), (AdvisoryMode::Exclusive, AdvisoryScope::Session));

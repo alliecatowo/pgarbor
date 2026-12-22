@@ -17,7 +17,7 @@
 //! * [`Session::bind_context`]: `BindContext{env, session: BindSession{database}, io_config, statement_timestamp
 //!   = current transaction start (timestamptz us, see `txn_timestamp`), declared_params}`.
 //! * [`Session::plan_context`]: `PlanContext{env, param_types, param_values, options: guc_derive::plan_options,
-//!   table_rows: empty (amendment plan-01: no row-count source yet)}`.
+//!   rows_written: the counters of the transaction (amendment pgarbor-plan-live-sizes)}`.
 //! * [`Session::with_exec`]: builds `ExecContext` and runs the closure. Inside: `let Session { txn, guc,
 //!   rng, prepared, db, .. } = self;` (split borrows), `let mut kv = txn.kv(command)`,
 //!   `kv.set_no_key_update(false)`, `SessionEnv::new(env, io_config, guc, &services, rng, statement_ts, txn_ts)`
@@ -31,9 +31,9 @@
 //!   2000-01-01 UTC: transaction start = captured when the core transaction starts (store it in the
 //!   `Session`... derive from `Txn`'s start time `started_unix_ms` via activity `xact_start_ms`);
 //!   statement = now at statement start. (`now()` must be stable inside a transaction.)
-use std::collections::HashMap;
 use pgarbor_common::time::{SystemTime, UNIX_EPOCH};
 
+use pgarbor_catalog::model::stats::RowsWritten;
 use pgarbor_catalog::{invalidation, CatalogEnv};
 use pgarbor_common::{PgError, Result};
 use pgarbor_exec::{ExecContext, SessionEnv};
@@ -92,6 +92,10 @@ fn columns_to_infos(env: &CatalogEnv, cols: &[ColumnDesc]) -> Result<Vec<ColumnI
         });
     }
     Ok(out)
+}
+
+fn rows_written_by(txn: &pgarbor_core::txn::Txn) -> pgarbor_plan::context::RowsWrittenFn<'_> {
+    Box::new(move |table| txn.rows_written(table).map(|(rows, versions)| Some(RowsWritten { rows, versions })))
 }
 
 impl Session {
@@ -227,8 +231,8 @@ impl Session {
         })
     }
 
-    /// `PlanContext` over `env` (module docs). `table_rows` stays empty (no row-count source yet,
-    /// amendment plan-01); `for_explain` is passed through to the planner options.
+    /// `PlanContext` over `env` (module docs), with the live sizes of the tables as the transaction knows
+    /// them; `for_explain` is passed through to the planner options.
     pub(crate) fn plan_context<'a>(
         &'a self,
         env: &'a CatalogEnv,
@@ -239,7 +243,7 @@ impl Session {
         let mut options = guc_derive::plan_options(&self.guc)?;
         options.for_explain = for_explain;
         options.fast_start = self.cursor_positions.is_some();
-        Ok(PlanContext { env, param_types, param_values, options, table_rows: HashMap::new(), notices: Default::default() })
+        Ok(PlanContext { env, param_types, param_values, options, rows_written: self.txn.as_ref().map(rows_written_by), notices: Default::default() })
     }
 
     /// Run `f` with an `ExecContext` over the live transaction (module docs). `command` names the

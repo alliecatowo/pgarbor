@@ -141,6 +141,7 @@ pub fn plan_options(cx: &ExecContext) -> PlanOptions {
     PlanOptions {
         enable_seqscan: on("enable_seqscan"),
         enable_indexscan: on("enable_indexscan"),
+        enable_indexonlyscan: on("enable_indexonlyscan"),
         enable_bitmapscan: on("enable_bitmapscan"),
         enable_hashjoin: on("enable_hashjoin"),
         enable_mergejoin: on("enable_mergejoin"),
@@ -182,7 +183,7 @@ pub fn plan_custom(
         param_types: param_types.to_vec(),
         param_values: param_values.map(<[Datum]>::to_vec),
         options: plan_options(cx),
-        table_rows: Default::default(),
+        rows_written: Some(Box::new(|table| cx.txn.rows_written(table))),
         notices: Default::default()
     };
     let plan = pgarbor_plan::plan(to_plan, &ctx)?;

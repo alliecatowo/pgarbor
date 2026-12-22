@@ -492,8 +492,8 @@ pub struct StmtState {
     /// The next plan to run is a cursor's query: its row positions go to `positions`.
     pub for_cursor: bool,
     /// `EXPLAIN EXECUTE` shows the generic plan: plan without the parameter values, which ANALYZE
-    /// still runs with.
-    pub generic_plan: bool,
+    /// still runs with, and for the table sizes the kept plan was made with.
+    pub generic_plan: Option<Rc<pgarbor_plan::context::PlannedSizes>>,
     pub positions: Vec<Vec<crate::runtime::RowPosition>>,
     /// Some statement changed the catalog (DDL ran): the session must refresh/replace its snapshot.
     pub catalog_changed: bool,

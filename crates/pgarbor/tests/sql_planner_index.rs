@@ -48,10 +48,12 @@ fn btree_serves_partial_expression_and_array_conditions() {
 
     assert_eq!(plan(&mut s, "SELECT * FROM t WHERE active AND a = 3"), "Index Scan using t_part on t\nIndex Cond: (a = 3)");
     assert_eq!(ints(&mut s, "SELECT id FROM t WHERE active AND a = 3 ORDER BY id"), [8, 18, 28, 38, 48]);
-    // `a > 2` implies `a > 1`; `a > 0` and a bare `a = 3` on t_part do not imply their predicates.
+    // `a > 0` does not imply `a > 1`. `a = 3` does, so the whole of t_big has the rows; it does not imply
+    // the predicate of t_part.
     assert!(plan(&mut s, "SELECT * FROM t WHERE name = 'N7' AND a > 1").contains("t_big"));
     assert!(plan(&mut s, "SELECT * FROM t WHERE name = 'N7' AND a > 0").starts_with("Seq Scan"));
-    assert!(plan(&mut s, "SELECT * FROM t WHERE a = 3").starts_with("Seq Scan"));
+    assert_eq!(plan(&mut s, "SELECT * FROM t WHERE a = 3"), "Index Scan using t_big on t\nFilter: (a = 3)");
+    assert_eq!(ints(&mut s, "SELECT id FROM t WHERE a = 3 ORDER BY id"), [3, 8, 13, 18, 23, 28, 33, 38, 43, 48]);
 
     assert_eq!(
         plan(&mut s, "SELECT * FROM t WHERE lower(name) = 'n7'"),
@@ -62,7 +64,7 @@ fn btree_serves_partial_expression_and_array_conditions() {
     assert_eq!(ints(&mut s, "SELECT id FROM t WHERE lower(name) = 'zz'"), [7]);
 
     s.simple_query("PREPARE p(int[]) AS SELECT id FROM t WHERE id = ANY($1) ORDER BY id").expect("prepare");
-    assert!(plan(&mut s, "EXECUTE p('{3,1,3,null}')").contains("Index Scan using t_pkey"));
+    assert!(plan(&mut s, "EXECUTE p('{3,1,3,null}')").contains("Index Only Scan using t_pkey"));
     assert_eq!(ints(&mut s, "EXECUTE p('{3,1,3,null}')"), [1, 3]);
     assert!(rows(&mut s, "EXECUTE p(NULL)").is_empty());
     assert!(rows(&mut s, "EXECUTE p('{}')").is_empty());

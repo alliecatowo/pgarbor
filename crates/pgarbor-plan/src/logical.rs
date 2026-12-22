@@ -110,6 +110,19 @@ pub struct LogicalScan {
     pub with_rowid: bool,
     /// System columns the statement reads (`attnum` -1..-5), appended after the row identity slot.
     pub system: Vec<i16>,
+    /// The columns of the entry the query reads. `None` where nobody collected them: any may be read.
+    pub reads: Option<ScanReads>,
+}
+
+/// The columns a query reads from one range entry.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ScanReads {
+    /// Attribute numbers in ascending order: 0 for the whole row, negative ones for system columns.
+    pub columns: Vec<i16>,
+    /// Those of `columns` that only the conditions `tested_by` read, as long as the scan still has all of
+    /// these: an index that guarantees a condition makes reading its columns unnecessary.
+    pub only_tested: Vec<i16>,
+    pub tested_by: Vec<BoundExpr>,
 }
 
 /// A join of two logical inputs.

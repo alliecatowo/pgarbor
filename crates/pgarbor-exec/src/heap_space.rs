@@ -36,6 +36,7 @@ use pgarbor_types::physical::{
 use pgarbor_types::Datum;
 
 use crate::context::ExecContext;
+use crate::rowstore::HeapCursor;
 use crate::runtime::Executor;
 use crate::tabledesc::{IndexDesc, TableDesc};
 use crate::txn::kv_scan_vec;
@@ -414,6 +415,10 @@ pub(crate) struct Survey {
     later: Vec<Later>,
     /// Pages with a dead tuple or line pointer an index references.
     referenced: Vec<bool>,
+    /// Rows with a lower id were on all-visible pages after the last VACUUM
+    /// (`RelationStats::visible_below`), and the pages that changed since.
+    visible_below: u64,
+    changed: Vec<bool>,
     /// Pages of the live rows ([`SpaceMap::runs`]). A run also starts after each row in `later`.
     runs: Vec<(u64, u32)>,
     after_gap: bool,
@@ -444,6 +449,7 @@ impl Survey {
             Some(value) => Some(SpaceMap::decode(&value)?),
             None => None,
         };
+        let visible_below = cx.se.env.snapshot().relation_stats(table).map_or(0, |s| s.visible_below);
         let fillfactor = cx.se.env.snapshot().relation(table).map_or(100, |r| fillfactor(&r.options));
         let pages = map.as_ref().map_or(0, |m| m.pages as usize);
         Ok(Survey {
@@ -458,6 +464,8 @@ impl Survey {
             },
             later: Vec::new(),
             referenced: Vec::new(),
+            visible_below,
+            changed: Vec::new(),
             runs: Vec::new(),
             after_gap: false,
             last_live: None,
@@ -492,6 +500,9 @@ impl Survey {
             }
             _ => {
                 let page = self.place_home(rowid, need);
+                if rowid >= self.visible_below {
+                    flag(&mut self.changed, page);
+                }
                 self.is_compact &= page == block;
                 self.last_live = self.last_live.max(Some(page));
                 if std::mem::take(&mut self.after_gap) {
@@ -545,17 +556,10 @@ impl Survey {
             self.later.push(Later { rowid, home, need: version + LINE_POINTER, live: None, heap_only: false });
         }
         if dead.entries > 0 {
-            self.reference(home);
+            flag(&mut self.referenced, home);
         }
+        flag(&mut self.changed, home);
         Some(home)
-    }
-
-    fn reference(&mut self, page: u32) {
-        let page = page as usize;
-        if self.referenced.len() <= page {
-            self.referenced.resize(page + 1, false);
-        }
-        self.referenced[page] = true;
     }
 
     pub(crate) fn finish(mut self, cx: &ExecContext) -> Result<HeapSpace> {
@@ -564,6 +568,7 @@ impl Survey {
         }
         for l in std::mem::take(&mut self.later) {
             let page = if self.pages.try_on(l.home, l.need) { l.home } else { self.pages.insert(l.need) };
+            flag(&mut self.changed, page);
             if let Some(block) = l.live {
                 self.is_compact &= page == block;
                 self.last_live = self.last_live.max(Some(page));
@@ -571,7 +576,7 @@ impl Survey {
                 if l.heap_only && page != l.home {
                     // On another page the version needs index entries of its own.
                     self.found.dead_entries += 1;
-                    self.reference(l.home);
+                    flag(&mut self.referenced, l.home);
                 }
             }
         }
@@ -587,6 +592,8 @@ impl Survey {
             last_live: self.last_live,
             runs,
             referenced: self.referenced,
+            visible_below: self.visible_below,
+            changed: self.changed,
             compact: self.is_compact.then(|| self.compact.pages()),
             compact_pages: self.compact.pages(),
             horizon: self.last_rowid.saturating_add(1),
@@ -606,6 +613,45 @@ impl Survey {
     }
 }
 
+fn flag(pages: &mut Vec<bool>, page: u32) {
+    let page = page as usize;
+    if pages.len() <= page {
+        pages.resize(page + 1, false);
+    }
+    pages[page] = true;
+}
+
+/// Survey the rows of `td`, handing each to `each`.
+pub(crate) fn survey(ex: &mut Executor, td: &TableDesc, mut each: impl FnMut(Vec<Datum>)) -> Result<HeapSpace> {
+    let columns = stored_columns(td);
+    let mut survey = Survey::open(ex.cx, td)?;
+    let mut cursor = HeapCursor::new(td.oid);
+    let mut ticks = 0u32;
+    while let Some((rowid, row)) = cursor.next(ex, td, None)? {
+        ex.tick(&mut ticks)?;
+        let (size, chunks) = stored_row(&ex.se().env, &columns, &row)?;
+        survey.row(ex.cx, rowid, size, chunks)?;
+        each(row);
+    }
+    survey.finish(ex.cx)
+}
+
+/// Tells for which rows an index-only scan of PostgreSQL would visit the heap (`Heap Fetches`). Entries of
+/// dead row versions, which it visits too until a scan has marked them, are not known here.
+pub(crate) struct Visibility(Option<HeapSpace>);
+
+impl Visibility {
+    pub(crate) fn of(ex: &mut Executor, td: &TableDesc) -> Result<Visibility> {
+        let vacuumed = ex.se().env.snapshot().relation_stats(td.oid).is_some_and(|s| s.visible_below > 0);
+        Ok(Visibility(if vacuumed { Some(survey(ex, td, drop)?) } else { None }))
+    }
+
+    /// Whether row `rowid` is on an all-visible page.
+    pub(crate) fn covers(&self, rowid: u64) -> bool {
+        self.0.as_ref().is_some_and(|space| space.is_visible(rowid))
+    }
+}
+
 /// The pages of a table.
 pub(crate) struct HeapSpace {
     /// Pages of the main fork.
@@ -617,7 +663,10 @@ pub(crate) struct HeapSpace {
     last_live: Option<u32>,
     runs: Vec<(u64, u32)>,
     referenced: Vec<bool>,
-    horizon: u64,
+    visible_below: u64,
+    changed: Vec<bool>,
+    /// First row id no row of the table has had.
+    pub horizon: u64,
     toast: ToastSpace,
     compact_toast: ToastSpace,
     found: Found,
@@ -625,6 +674,21 @@ pub(crate) struct HeapSpace {
 }
 
 impl HeapSpace {
+    /// Whether the last VACUUM left row `rowid` on a page that has not changed since.
+    fn is_visible(&self, rowid: u64) -> bool {
+        let run = self.runs.partition_point(|r| r.0 <= rowid).checked_sub(1).and_then(|i| self.runs.get(i));
+        rowid < self.visible_below
+            && run.is_some_and(|&(_, page)| !self.changed.get(page as usize).copied().unwrap_or(false))
+    }
+
+    /// Pages marked all-visible now (PG `visibilitymap_count`).
+    pub(crate) fn visible_pages(&self) -> u32 {
+        if self.visible_below == 0 {
+            return 0;
+        }
+        self.pages.saturating_sub(Pages::page(self.changed.iter().filter(|c| **c).count()))
+    }
+
     /// Pages of the TOAST table, and of its index.
     pub(crate) fn toast_pages(&self) -> (u32, u32) {
         (self.toast.heap, self.toast.index)
