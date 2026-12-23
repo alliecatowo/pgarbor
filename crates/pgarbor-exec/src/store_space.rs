@@ -43,6 +43,8 @@ pub(crate) struct StoreSpace {
     /// Memory of these rows, and their length in a file.
     held: i64,
     written: usize,
+    /// The file can be read backwards too: a length word follows each row (PG `EXEC_FLAG_BACKWARD`).
+    backward: bool,
     on_disk: bool,
     /// Whole pages are written as they fill, the last one when the file is read from its start.
     flushed: bool,
@@ -60,6 +62,7 @@ impl StoreSpace {
             rows: 0,
             held: 0,
             written: 0,
+            backward: false,
             on_disk: false,
             flushed: false,
             peak: 0,
@@ -79,9 +82,14 @@ impl StoreSpace {
         }
     }
 
+    fn in_file(&self, tuple: usize) -> usize {
+        tuple - UNWRITTEN + if self.backward { 4 } else { 0 }
+    }
+
     fn add_tuple(&mut self, tuple: usize) {
+        let in_file = self.in_file(tuple);
         let Some(slots) = &mut self.slots else { return };
-        self.written += tuple - UNWRITTEN;
+        self.written += in_file;
         self.flushed = false;
         if self.on_disk {
             return;
@@ -102,11 +110,12 @@ impl StoreSpace {
 
     /// The oldest row, of this length, is not needed any more.
     fn drop_tuple(&mut self, tuple: usize) {
+        let in_file = self.in_file(tuple);
         let Some(slots) = self.slots.as_mut().filter(|_| !self.on_disk) else { return };
         let chunk = generation_chunk(tuple) as i64;
         slots.used -= chunk;
         self.held -= chunk;
-        self.written -= tuple - UNWRITTEN;
+        self.written -= in_file;
         self.rows -= 1;
     }
 
@@ -160,6 +169,8 @@ impl StoreSpace {
             self.slots = None;
             return;
         };
+        // PG's read pointer of a window function, or of an aggregate whose frame head moves, can go backwards.
+        self.backward = window.calls.iter().any(|call| !matches!(call, Reads::Aggregate) || window.moves || window.excludes);
         let mut marks = vec![0; window.calls.len()];
         let (mut read, mut dropped) = (0, 0);
         for (i, frame) in frames.iter().enumerate() {
@@ -283,7 +294,15 @@ impl WindowReads {
                     }
                     Err(_) => None,
                 },
-                Reads::FromStart(row) => usize::try_from(frame.start as i64 + row).ok().filter(|at| *at < frame.end),
+                Reads::FromStart(row) => usize::try_from(frame.start as i64 + row).ok().and_then(|mut at| {
+                    // Rows that are left out of the frame are stepped over.
+                    for &out in &frame.excluded {
+                        at += usize::from(out <= at);
+                    }
+                    // PG reads the row before it knows whether the frame has it.
+                    needed = needed.max(at.saturating_add(1));
+                    Some(at).filter(|at| *at < frame.end)
+                }),
                 Reads::End if frame.end > frame.start => {
                     needed = needed.max(frame.end);
                     Some(if self.excludes { frame.start } else { frame.end - 1 })

@@ -201,3 +201,17 @@ fn a_window_keeps_the_rows_in_reach() {
     // All columns are read here: what is kept of a row is not yet cut down to the columns the query names.
     shows(&mut s, "SELECT i, p, q, t, lag(i, 30) OVER (ORDER BY i) FROM w", &["Storage: Memory  Maximum Storage: 31kB"]);
 }
+
+#[test]
+fn a_window_reads_ahead_to_the_row_a_function_asks_for() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    s.simple_query("SET work_mem = '64kB'").expect("set");
+    for call in [
+        "first_value(g) OVER (ROWS BETWEEN 3000 FOLLOWING AND 3000 FOLLOWING)",
+        // The frame does not have the row, which is read all the same.
+        "nth_value(g, 3001) OVER (ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING)",
+    ] {
+        shows(&mut s, &format!("SELECT {call} FROM generate_series(1, 6000) g"), &["Storage: Disk  Maximum Storage: 106kB"]);
+    }
+}
