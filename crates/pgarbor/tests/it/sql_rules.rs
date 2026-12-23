@@ -620,3 +620,13 @@ fn a_wildcard_self_reference_uses_its_column_aliases() {
                SEARCH DEPTH FIRST BY n SET seq SELECT n, m FROM t";
     assert_eq!(rows(&mut s, sql), [[Datum::Int4(1), Datum::Int4(2)]]);
 }
+
+/// Results from PostgreSQL 18.6.
+#[test]
+fn backslash_quote_off_covers_every_continuation() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "SET backslash_quote = off");
+    let e = s.simple_query("SELECT E'a'\n'\\''").unwrap_err();
+    assert_eq!((e.message.as_str(), e.position), ("unsafe use of \\' in a string literal", Some(8)));
+}
