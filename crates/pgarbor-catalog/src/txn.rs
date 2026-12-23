@@ -460,6 +460,6 @@ impl<'a> CatalogTxn<'a> {
 }
 
 /// The inheritance and partition parents of a relation.
-fn parents(rel: &Relation) -> Vec<Oid> {
+pub(crate) fn parents(rel: &Relation) -> Vec<Oid> {
     rel.inherits.iter().copied().chain(rel.partition_of.as_ref().map(|(p, _)| *p)).collect()
 }
