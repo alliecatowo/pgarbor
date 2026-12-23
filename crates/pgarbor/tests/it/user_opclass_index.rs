@@ -420,3 +420,39 @@ fn a_writer_of_an_equal_key_waits_for_the_uncommitted_one() {
     assert_eq!(failure(&mut b, "INSERT INTO t VALUES (3, -1)").0, "23505");
     assert_eq!(column(&mut b, "SELECT id::text FROM t ORDER BY id"), "1 4");
 }
+
+/// A row that lost the conflicting key while the insert waited for it is not locked by that insert,
+/// whose retry goes by the key alone. Results from PostgreSQL 18.6.
+#[test]
+fn a_retried_on_conflict_leaves_the_row_that_lost_the_key_unlocked() {
+    for (meanwhile, rows) in [
+        ("UPDATE t SET v = 100 WHERE id = 1", "1:100 2:-1 50:-3"),
+        ("UPDATE t SET v = 100 WHERE id = 1; INSERT INTO t VALUES (7, 3)", "1:100 2:-1 107:3"),
+    ] {
+        let db = Database::in_memory().expect("database");
+        let mut a = session(&db);
+        run(&mut a, ABS_CLASS);
+        run(&mut a, "DELETE FROM t WHERE id > 2; CREATE UNIQUE INDEX t_abs ON t (v abs_ops)");
+        run(&mut a, "BEGIN; SELECT * FROM t WHERE id = 1 FOR UPDATE");
+        let (inserted, retried) = mpsc::channel();
+        let (looked, seen) = mpsc::channel();
+        // A session stays on its thread, so the insert that waits has one of its own.
+        thread::scope(|threads| {
+            let db = &db;
+            threads.spawn(move || {
+                let mut b = session(db);
+                run(&mut b, "SET lock_timeout = '10s'; BEGIN");
+                run(&mut b, "INSERT INTO t VALUES (50, -3) ON CONFLICT (v) DO UPDATE SET id = t.id + 100");
+                inserted.send(column(&mut b, "SELECT id::text || ':' || v::text FROM t ORDER BY id")).expect("receiver");
+                seen.recv_timeout(Duration::from_secs(20)).expect("the look at the row");
+                run(&mut b, "COMMIT");
+            });
+            assert!(retried.recv_timeout(Duration::from_millis(500)).is_err(), "the insert must wait for the row");
+            run(&mut a, meanwhile);
+            run(&mut a, "COMMIT");
+            assert_eq!(retried.recv_timeout(Duration::from_secs(10)).expect("the insert"), rows, "{meanwhile}");
+            assert_eq!(column(&mut a, "SELECT v::text FROM t WHERE id = 1 FOR UPDATE NOWAIT"), "100", "{meanwhile}");
+            looked.send(()).expect("receiver");
+        });
+    }
+}
