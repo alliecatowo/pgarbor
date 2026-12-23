@@ -32,6 +32,20 @@ pub(crate) fn add(counter: &Option<Arc<ScanCounter>>, of: fn(&ScanCounter) -> &A
 
 /// Run a function and count the call, as `track_functions` asks for it: `pl` counts functions of procedural
 /// languages only. A call that fails is not counted.
+/// One search of the index `index` for a key, and whether it led to a row.
+pub(crate) fn index_probe(ex: &mut Executor, index: Oid, found: bool) {
+    let counter = reads(ex, index);
+    add(&counter, |c| &c.scans);
+    if found {
+        found_by_probe(&counter);
+    }
+}
+
+pub(crate) fn found_by_probe(counter: &Option<Arc<ScanCounter>>) {
+    add(counter, |c| &c.returned);
+    add(counter, |c| &c.fetched);
+}
+
 pub(crate) fn call<T>(
     cx: &mut ExecContext,
     function: Oid,

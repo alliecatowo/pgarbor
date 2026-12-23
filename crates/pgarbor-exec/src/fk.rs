@@ -953,6 +953,10 @@ fn referenced_row_exists(
     } else {
         index_maint::lookup_unique(ex, idx, &probe)?
     };
+    // PG looks the key up in the partition it routes to alone.
+    if found.is_some() || !partitioned {
+        crate::stat_counts::index_probe(ex, idx.oid, found.is_some());
+    }
     // A row the transaction snapshot shows is locked like any other, so that a concurrent delete of
     // it waits, and one that committed since the snapshot is a serialization failure.
     let found = match partitioned && !renews {
@@ -1026,7 +1030,9 @@ fn check_parent_gone(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, old_key:
         })?;
         let probe = reorder(old_key, &index_order(idx, &side.ref_cols)?)?;
         lock_checked_table(ex, side_td.oid, LockMode::RowShare)?;
-        if with_latest_read(ex, |ex| index_maint::lookup_unique(ex, idx, &probe))?.is_some() {
+        let found = with_latest_read(ex, |ex| index_maint::lookup_unique(ex, idx, &probe))?.is_some();
+        crate::stat_counts::index_probe(ex, idx.oid, found);
+        if found {
             return Ok(());
         }
     }
@@ -1101,11 +1107,16 @@ fn scan_referencing(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, fk_key: &
     let fk_types = col_types(fk_td, &fk.cols)?;
     let mut found: Vec<u64> = Vec::new();
     if let Some(idx) = fk_td.indexes.iter().find(|i| index_leads_with(i, &fk.cols)) {
-        for rowid in referencing_rowids(ex, idx, fk.cols.len(), fk_key)? {
+        let rowids = referencing_rowids(ex, idx, fk.cols.len(), fk_key)?;
+        let counter = crate::stat_counts::reads(ex, idx.oid);
+        crate::stat_counts::add(&counter, |c| &c.scans);
+        for rowid in rowids {
             if found.len() >= limit {
                 break;
             }
+            crate::stat_counts::add(&counter, |c| &c.returned);
             if let Some(row) = rowstore::get_row(ex, fk_td, rowid)? {
+                crate::stat_counts::add(&counter, |c| &c.fetched);
                 if key_matches(&ex.cx.se.env, fk_td, &row, &fk.cols, &fk_types, fk_key)? {
                     found.push(rowid);
                 }
@@ -1113,10 +1124,13 @@ fn scan_referencing(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, fk_key: &
         }
     } else {
         let mut cursor = HeapCursor::new(fk_td.oid);
+        let counter = crate::stat_counts::reads(ex, fk_td.oid);
+        crate::stat_counts::add(&counter, |c| &c.scans);
         while found.len() < limit {
             let Some((rowid, row)) = cursor.next(ex, fk_td, None)? else {
                 break;
             };
+            crate::stat_counts::add(&counter, |c| &c.returned);
             if key_matches(&ex.cx.se.env, fk_td, &row, &fk.cols, &fk_types, fk_key)? {
                 found.push(rowid);
             }
