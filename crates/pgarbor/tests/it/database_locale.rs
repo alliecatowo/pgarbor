@@ -297,3 +297,13 @@ fn a_binary_name_is_limited_by_its_bytes_in_the_database() {
     let got = s.decode_param(TypeId::of(oids::NAME), Some(name.as_bytes()), FormatCode::Binary).unwrap();
     assert_eq!(got, Datum::Text(name));
 }
+
+#[test]
+fn regex_ranges_follow_the_bytes_of_a_single_byte_database() {
+    let db = Database::in_memory().unwrap();
+    let mut s = latin(&db, "l9", "LATIN9");
+    let matches = "SELECT concat_ws('|', '\u{20ac}' ~ '^[\u{20ac}-\u{a5}]$', '\u{a5}' ~ '^[\u{20ac}-\u{a5}]$', \
+        '\u{e9}' ~ '^[\u{20ac}-\u{e9}]$', 'a' ~ '^[^\u{20ac}-\u{a5}]$', '\u{a3}' ~* '^[\u{20ac}-\u{a5}]$')";
+    assert_eq!(text(&mut s, matches), "t|t|t|t|f");
+    assert_eq!(error(&mut s, "SELECT '\u{a5}' ~ '^[\u{a5}-\u{20ac}]$'").0, "2201B");
+}
