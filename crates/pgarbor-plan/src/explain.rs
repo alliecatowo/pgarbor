@@ -358,7 +358,7 @@ struct Given {
     /// What the node returns that it or a lower one computed.
     out: Vec<Known>,
     /// The calls of the shown node, if it is a `WindowAgg`.
-    windows: Vec<(BoundExpr, String)>,
+    windows: Vec<(BoundExpr, WindowText)>,
     /// The shown node computes nothing itself.
     reads: bool,
 }
@@ -369,7 +369,7 @@ struct PropNamer<'x, 'p> {
     st: &'x PlannerState<'p>,
     base: PlanColumnNamer,
     sc: Scope<'x>,
-    windows: Vec<(BoundExpr, String)>,
+    windows: Vec<(BoundExpr, WindowText)>,
     grouping_keys: Vec<String>,
     /// The columns shown as the expression that computes them, by `(rt_index, attnum)`.
     computed: Vec<((u32, i16), String)>,
@@ -413,7 +413,7 @@ impl ColumnNamer for PropNamer<'_, '_> {
         self.grouping_keys.get(index).cloned()
     }
     fn window_call(&self, call: &BoundExpr) -> Option<String> {
-        self.windows.iter().find(|(e, _)| e == call).map(|(_, text)| text.clone())
+        self.windows.iter().find(|(e, _)| e == call).map(|(_, text)| if self.sc.qualify { text.qualified.clone() } else { text.bare.clone() })
     }
     fn merged_column(&self, e: &BoundExpr) -> Option<String> {
         self.known(e)
@@ -466,8 +466,23 @@ impl ColumnNamer for PropNamer<'_, '_> {
     }
 }
 
+/// The text of a window call, with bare and with qualified column names: each node above writes the one its own
+/// columns are written as.
+#[derive(Clone)]
+struct WindowText {
+    bare: String,
+    qualified: String,
+}
+
+/// The texts of every window call computed by `node` itself.
+fn window_texts(st: &PlannerState<'_>, node: &PlanNode, sc: Scope<'_>) -> Result<Vec<(BoundExpr, WindowText)>> {
+    let bare = window_calls(st, node, Scope { qualify: false, ..sc })?;
+    let qualified = window_calls(st, node, Scope { qualify: true, ..sc })?;
+    Ok(bare.into_iter().zip(qualified).map(|((e, bare), (_, qualified))| (e, WindowText { bare, qualified })).collect())
+}
+
 /// `f(args) [FILTER (WHERE ..)] OVER w` for every window call computed by `node` itself.
-fn window_texts(st: &PlannerState<'_>, node: &PlanNode, sc: Scope<'_>) -> Result<Vec<(BoundExpr, String)>> {
+fn window_calls(st: &PlannerState<'_>, node: &PlanNode, sc: Scope<'_>) -> Result<Vec<(BoundExpr, String)>> {
     let NodeKind::WindowAgg(w) = &node.kind else { return Ok(Vec::new()) };
     let first = node.vars.len().saturating_sub(w.funcs.len());
     let mut out = Vec::with_capacity(w.funcs.len());
@@ -515,7 +530,7 @@ fn render_with_windows(
     st: &PlannerState<'_>,
     e: &BoundExpr,
     sc: Scope<'_>,
-    windows: Vec<(BoundExpr, String)>,
+    windows: Vec<(BoundExpr, WindowText)>,
 ) -> Result<String> {
     pgarbor_common::stack::check()?;
     if e.any(&mut |part| !std::ptr::eq(key_expr(st, part), part)) {
@@ -1244,7 +1259,7 @@ fn ann(
 }
 
 /// `e` with bare and with qualified column names.
-fn both_texts(st: &PlannerState<'_>, e: &BoundExpr, sc: Scope<'_>, windows: &[(BoundExpr, String)]) -> Result<(String, String)> {
+fn both_texts(st: &PlannerState<'_>, e: &BoundExpr, sc: Scope<'_>, windows: &[(BoundExpr, WindowText)]) -> Result<(String, String)> {
     let bare = render_with_windows(st, e, Scope { qualify: false, ..sc }, windows.to_vec())?;
     Ok((bare, render_with_windows(st, e, Scope { qualify: true, ..sc }, windows.to_vec())?))
 }
@@ -1256,7 +1271,7 @@ fn values_of(
     vars: &[BoundExpr],
     below: &[Known],
     scope: Scope<'_>,
-    windows: &[(BoundExpr, String)],
+    windows: &[(BoundExpr, WindowText)],
     computed: &dyn Fn(&BoundExpr) -> bool,
 ) -> Result<Vec<Known>> {
     let mask = crate::agg::grouping_mask();
@@ -1357,7 +1372,7 @@ fn ann_shown(
 
 /// Note what the columns of the sub-select read by `scan` are called, now that the node `scope` is known for that computes
 /// them or passes them on.
-fn note_terms(st: &mut PlannerState<'_>, scan: &HiddenScan, scope: Scope<'_>, windows: &[(BoundExpr, String)]) -> Result<()> {
+fn note_terms(st: &mut PlannerState<'_>, scan: &HiddenScan, scope: Scope<'_>, windows: &[(BoundExpr, WindowText)]) -> Result<()> {
     let mut terms: Vec<Option<Term>> = Vec::new();
     for (v, e) in scan.vars.iter().zip(&scan.exprs) {
         let ExprKind::Column(c) = &v.kind else { continue };
@@ -1393,7 +1408,7 @@ fn node_props(
     outer: &[Vec<String>],
     below: &[Known],
     input: &Given,
-    windows: &[(BoundExpr, String)],
+    windows: &[(BoundExpr, WindowText)],
 ) -> Result<Vec<Prop>> {
     let verbose = st.ctx.options.verbose;
     let up = verbose || multi_relation(st);

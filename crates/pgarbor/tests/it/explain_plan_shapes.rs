@@ -164,7 +164,7 @@ fn explain_names_sub_plans_as_their_results_are_used() {
     assert_lines(
         &mut s,
         "EXPLAIN (COSTS OFF) SELECT * FROM sa WHERE a IN (SELECT b FROM sb) OR a = (SELECT max(b) FROM sb)",
-        &["(ANY (a = (hashed SubPlan 1).col1))", "(InitPlan 2).col1", "InitPlan 2", "SubPlan 1"],
+        &["Filter: ((ANY (a = (hashed SubPlan 1).col1)) OR (a = (InitPlan 2).col1))", "InitPlan 2", "SubPlan 1"],
     );
 }
 
