@@ -229,6 +229,10 @@ pub(crate) fn build_scan(n: &VirtualScan, b: &BuildCtx) -> Result<Option<Box<dyn
         &[],
         n.table.check_as,
     )?;
+    // The rows of a catalog are made when it is read, so its long values have no chunks.
+    if owner < FIRST_NORMAL_OID {
+        return Err(PgError::unimplemented("CAT-49", "reading the TOAST table of a system catalog"));
+    }
     // Chunk positions are those of the visible values alone. PostgreSQL keeps those of removed values
     // until a rewrite, so after a DELETE or UPDATE of the owner they are not known.
     if n.system.contains(&CTID) && crate::heap_space::has_records(b.cx, owner)? {

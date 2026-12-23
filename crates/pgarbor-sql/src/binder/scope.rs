@@ -230,6 +230,13 @@ pub fn add_range_entry(b: &mut Binder, entry: RangeEntry) -> Result<u32> {
 /// alias uniqueness within the current FROM list: 42712 `table name "t" specified more than once`
 /// (`diag::duplicate_alias`; items hidden by a join alias do not count).
 pub fn add_namespace_for_range(b: &mut Binder, rt_index: u32, rel_visible: bool, cols_visible: bool) -> Result<()> {
+    add_namespace_item(b, rt_index, rel_visible, cols_visible, true)
+}
+
+/// [`add_namespace_for_range`] with the alias check made optional: PG adds the `excluded` relation of
+/// ON CONFLICT without `checkNameSpaceConflicts`, so a target named `excluded` only makes a reference to
+/// it ambiguous (`find_rel_item`).
+pub fn add_namespace_item(b: &mut Binder, rt_index: u32, rel_visible: bool, cols_visible: bool, check_alias: bool) -> Result<()> {
     let mut item = range_nsitem(b.scope()?, rt_index, rel_visible, cols_visible)?;
     // PG expand_generated_columns_in_expr: a VIRTUAL generated column of a stored relation reads as its
     // generation expression (table expression scopes keep the stored slots: that is where the
@@ -253,7 +260,7 @@ pub fn add_namespace_for_range(b: &mut Binder, rt_index: u32, rel_visible: bool,
             }
         }
     }
-    if rel_visible {
+    if rel_visible && check_alias {
         if let Some(alias) = item.alias.as_deref() {
             // PG checkNameSpaceConflicts: two visible relation items with the same name in one FROM list.
             // Names outside an aliased join are hidden by its alias, so they do not clash with names inside it.
@@ -1288,6 +1295,19 @@ mod tests {
             assert_eq!(r.expr.ty.oid, pgarbor_types::oids::RECORD);
             let ExprKind::Column(c) = r.expr.kind else { panic!("expected a column reference") };
             assert_eq!((c.rt_index, c.attnum), (1, 0));
+        });
+    }
+
+    #[test]
+    fn excluded_relation_may_share_the_target_name_and_makes_references_ambiguous() {
+        // PG adds the ON CONFLICT `excluded` relation without checkNameSpaceConflicts (insert_conflict).
+        with_binder(|b| {
+            add_table(b, "excluded", &[("a", false)]);
+            let idx = add_range_entry(b, values_entry("excluded", &[("b", false)])).unwrap();
+            add_namespace_item(b, idx, true, true, false).unwrap();
+            let e = find_rel_item(b, None, "excluded", None).unwrap_err();
+            assert_eq!(e.sqlstate, AMBIGUOUS_ALIAS);
+            assert_eq!(e.message, "table reference \"excluded\" is ambiguous");
         });
     }
 

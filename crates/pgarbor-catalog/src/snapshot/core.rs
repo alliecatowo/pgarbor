@@ -19,7 +19,7 @@ use crate::data::CatalogData;
 use crate::model::*;
 use crate::persist::{self, CatalogVersion};
 use pgarbor_common::{KvRead, Oid, Result};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 /// What a pg_class OID / name refers to.
@@ -119,6 +119,9 @@ pub struct SnapshotInner {
 #[derive(Clone, Debug)]
 pub struct CatalogSnapshot {
     pub(crate) inner: Arc<SnapshotInner>,
+    /// Partitions with a pending detach that began after the reader's data snapshot, which still reads
+    /// them ([`CatalogSnapshot::as_read_from`]).
+    still_read: Option<Arc<BTreeSet<Oid>>>,
 }
 
 impl CatalogSnapshot {
@@ -131,7 +134,8 @@ impl CatalogSnapshot {
 
     /// Wrap already-built parts (used by `build`).
     pub fn from_parts(version: CatalogVersion, data: CatalogData, idx: SnapshotIndexes) -> CatalogSnapshot {
-        CatalogSnapshot { inner: Arc::new(SnapshotInner { version, data, idx, type_orders: Default::default() }) }
+        let inner = Arc::new(SnapshotInner { version, data, idx, type_orders: Default::default() });
+        CatalogSnapshot { inner, still_read: None }
     }
 
     pub fn version(&self) -> CatalogVersion {
@@ -148,6 +152,30 @@ impl CatalogSnapshot {
     /// True when both handles share the same snapshot allocation.
     pub fn ptr_eq(&self, other: &CatalogSnapshot) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    /// This catalog for a transaction that reads its rows as of an older snapshot, when the catalog was
+    /// `then`: a partition whose detach was not pending yet is still one it reads (PG
+    /// `find_inheritance_children_extended`, which looks at the snapshot).
+    pub fn as_read_from(self, then: &CatalogSnapshot) -> CatalogSnapshot {
+        let attached_then = |r: &&Relation| {
+            r.detach_pending && then.relation(r.oid).is_some_and(|old| !old.detach_pending && old.partition_of == r.partition_of)
+        };
+        let still: BTreeSet<Oid> = self.user_relations().filter(attached_then).map(|r| r.oid).collect();
+        CatalogSnapshot { inner: self.inner, still_read: (!still.is_empty()).then(|| Arc::new(still)) }
+    }
+    /// Whether queries on both snapshots read the same partitions, if the catalogs are the same.
+    pub fn reads_same_partitions(&self, other: &CatalogSnapshot) -> bool {
+        self.still_read == other.still_read
+    }
+    /// The partitions with a pending detach that are read all the same.
+    pub(crate) fn still_read(&self) -> impl Iterator<Item = Oid> + '_ {
+        self.still_read.iter().flat_map(|set| set.iter().copied())
+    }
+    /// Whether `rel` is a partition that is no longer read through its parent, because it is being
+    /// detached concurrently.
+    pub fn is_leaving(&self, rel: &Relation) -> bool {
+        rel.detach_pending && !self.still_read.as_ref().is_some_and(|set| set.contains(&rel.oid))
     }
 
     // ----------------------------------------------------------- schemas
@@ -259,9 +287,10 @@ impl CatalogSnapshot {
         self.inner.data.relations.values()
     }
     /// Direct inheritance children (including partitions) of `parent`, sorted by OID
-    /// (amendment pgarbor-catalog-09).
+    /// (amendment pgarbor-catalog-09). Without a partition that is being detached.
     pub fn inheritance_children(&self, parent: Oid) -> Vec<Oid> {
-        self.inner.data.relations.values().filter(|r| r.inherits.contains(&parent)).map(|r| r.oid).collect()
+        let children = self.user_relations().filter(|r| r.inherits.contains(&parent));
+        children.filter(|r| !self.is_leaving(r)).map(|r| r.oid).collect()
     }
     /// `parent` followed by all its descendants, each once, in breadth-first order (PG
     /// `find_all_inheritors`). Partitions of a partitioned table are listed in bound order.
@@ -287,7 +316,13 @@ impl CatalogSnapshot {
             _ => children,
         }
     }
-    /// The partitioned table or index `rel` is a partition of.
+    /// All partitions of `parent` in bound order, also one that is being detached.
+    pub fn ordered_partitions(&self, parent: &Relation) -> Vec<Oid> {
+        let is_partition = |r: &&Relation| r.partition_of.as_ref().is_some_and(|(p, _)| *p == parent.oid);
+        let partitions = self.user_relations().filter(is_partition).map(|r| r.oid).collect();
+        crate::partition::order_partitions(self, parent, partitions)
+    }
+    /// The partitioned table or index `rel` is a partition of, until its detach is complete.
     pub fn partition_parent(&self, rel: Oid) -> Option<Oid> {
         match self.index(rel) {
             Some(index) => (index.parent != 0).then_some(index.parent),
@@ -301,12 +336,22 @@ impl CatalogSnapshot {
             return self.inner.data.indexes.values().filter(|i| i.parent == parent).map(|i| i.oid).collect();
         }
         let is_partition = |r: &&Relation| r.partition_of.as_ref().is_some_and(|(p, _)| *p == parent);
-        self.inner.data.relations.values().filter(is_partition).map(|r| r.oid).collect()
+        self.user_relations().filter(is_partition).filter(|r| !self.is_leaving(r)).map(|r| r.oid).collect()
     }
     /// Whether `rel` is a partitioned table, or an index of one.
     pub fn is_partitioned(&self, rel: Oid) -> bool {
         let table = self.index(rel).map_or(rel, |i| i.table);
         self.relation(table).is_some_and(|r| r.kind == RelKind::PartitionedTable)
+    }
+    /// [`CatalogSnapshot::partition_ancestors`] up to a partition that is being detached (PG
+    /// `get_partition_ancestors`).
+    pub fn attached_ancestors(&self, rel: Oid) -> Vec<Oid> {
+        let mut out = self.partition_ancestors(rel);
+        let leaving = |oid: Oid| self.relation(oid).is_some_and(|r| r.detach_pending);
+        let line = std::iter::once(rel).chain(out.iter().copied());
+        let known = line.take_while(|oid| !leaving(*oid)).count();
+        out.truncate(known);
+        out
     }
     /// Ancestors of `rel`, a table or an index (parent first).
     pub fn partition_ancestors(&self, rel: Oid) -> Vec<Oid> {
@@ -383,6 +428,33 @@ impl CatalogSnapshot {
 
     pub fn type_obj(&self, oid: Oid) -> Option<&TypeObj> {
         self.inner.data.types.get(&oid)
+    }
+    /// Whether `ty` is a domain, or built on one, that has a NOT NULL or CHECK constraint.
+    pub fn is_constrained_domain(&self, mut ty: Oid) -> bool {
+        // Domains nest a handful deep at most; the bound stops at a corrupt cycle.
+        for _ in 0..64 {
+            let Some(TypeDef::Domain { base, not_null, .. }) = self.type_obj(ty).map(|t| &t.def) else {
+                return false;
+            };
+            if *not_null || !self.domain_constraints(ty).is_empty() {
+                return true;
+            }
+            ty = base.oid;
+        }
+        false
+    }
+    /// Every user domain, oldest first.
+    pub fn user_domains(&self) -> Vec<Oid> {
+        let mut out: Vec<Oid> = self
+            .inner
+            .data
+            .types
+            .iter()
+            .filter(|(_, t)| t.is_domain())
+            .map(|(oid, _)| *oid)
+            .collect();
+        out.sort_unstable();
+        out
     }
     /// The enum labels that got another name between `then` and this catalog, as (type, old name, new name), for
     /// values stored as `then` had them. A name may be among both the old and the new ones.

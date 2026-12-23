@@ -16,8 +16,7 @@
 //!   finds the settings it already has and only that time moves.
 //! * `current_query()`: the activity record's query text. `database_name()`: the session's database.
 //! * `cancel_backend(pid, terminate)`: `engine.cancel_backend/terminate_backend(SessionId(pid))`; other
-//!   sessions only (PG requires the same role or `pg_signal_backend` membership; v1: superuser check via
-//!   the session's current role).
+//!   branches' sessions are unknown. The executor checks the rights of the current user over `backend_role(pid)`.
 //! * `notify(channel, payload)`: `listen.queue_notify(..)` (delivered at commit).
 //!   `listening_channels()`: `notify.listening(pid)` including channels with pending LISTEN ops.
 use std::collections::HashMap;
@@ -85,10 +84,6 @@ impl SessionServices<'_> {
 
 /// PostgreSQL epoch (2000-01-01 00:00:00 UTC) in unix microseconds.
 const PG_EPOCH_UNIX_US: i64 = 946_684_800_000_000;
-
-/// Role name of the bootstrap superuser (`pg_authid` oid 10). Every v1 session connects as it unless
-/// the wire layer says otherwise, so a session with this name stands in for "current role is superuser".
-const BOOTSTRAP_SUPERUSER: &str = "postgres";
 
 /// Unix milliseconds (core diagnostics) -> `timestamptz` microseconds since 2000-01-01.
 pub(crate) fn unix_ms_to_timestamptz(ms: u64) -> i64 {
@@ -170,32 +165,6 @@ fn prepared_row(ps: &PreparedStatement) -> PreparedStatementRow {
         from_sql: ps.from_sql,
         generic_plans: ps.generic_plans,
         custom_plans: ps.custom_plans,
-    }
-}
-
-/// 42501 for a cancel/terminate of a superuser backend by a non-superuser (PG `signalfuncs.c`).
-fn signal_denied_superuser(terminate: bool) -> PgError {
-    if terminate {
-        PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, "permission denied to terminate process").with_detail(
-            "Only roles with the SUPERUSER attribute may terminate processes of roles with the SUPERUSER attribute.",
-        )
-    } else {
-        PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, "permission denied to cancel query").with_detail(
-            "Only roles with the SUPERUSER attribute may cancel queries of roles with the SUPERUSER attribute.",
-        )
-    }
-}
-
-/// 42501 for a cancel/terminate of another role's backend without `pg_signal_backend` (PG `signalfuncs.c`).
-fn signal_denied_role(terminate: bool) -> PgError {
-    if terminate {
-        PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, "permission denied to terminate process").with_detail(
-            "Only roles with privileges of the role whose process is being terminated or with privileges of the \"pg_signal_backend\" role may terminate this process.",
-        )
-    } else {
-        PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, "permission denied to cancel query").with_detail(
-            "Only roles with privileges of the role whose query is being canceled or with privileges of the \"pg_signal_backend\" role may cancel this query.",
-        )
     }
 }
 
@@ -434,28 +403,16 @@ impl EngineServices for SessionServices<'_> {
     fn current_query(&self) -> Option<String> {
         Some(self.shared.activity().query)
     }
+    fn backend_role(&self, pid: i32) -> Option<String> {
+        // A backend of another branch is not in this session's pg_stat_activity, so it is unknown here.
+        self.db.engine().sessions().get(SessionId(pid)).filter(|s| s.branch == self.shared.branch).map(|s| s.user.clone())
+    }
     fn cancel_backend(&self, pid: i32, terminate: bool) -> Result<bool> {
+        if self.backend_role(pid).is_none() {
+            return Ok(false);
+        }
         let engine: &Engine = self.db.engine();
         let target_id = SessionId(pid);
-        // PG: an unknown pid returns false (with a WARNING we cannot emit here); a backend of another
-        // branch is not visible to this session's pg_stat_activity, so it is treated as unknown too.
-        let Some(target) = engine.sessions().get(target_id) else {
-            return Ok(false);
-        };
-        if target.branch != self.shared.branch {
-            return Ok(false);
-        }
-        // Same role, or superuser caller. Non-superusers may not signal superuser backends
-        // (`signalfuncs.c`: NOSUPERUSER), nor backends of other roles (NOPERMISSION).
-        // Role membership and pg_signal_backend are not modelled in v1.
-        if self.shared.user != BOOTSTRAP_SUPERUSER {
-            if target.user == BOOTSTRAP_SUPERUSER {
-                return Err(signal_denied_superuser(terminate));
-            }
-            if target.user != self.shared.user {
-                return Err(signal_denied_role(terminate));
-            }
-        }
         if terminate {
             engine.terminate_backend(target_id)
         } else {

@@ -256,3 +256,24 @@ fn partitioned_index_and_foreign_key_flags() {
         ["f_a_fkey|f", "plain_a_fkey|t"]
     );
 }
+
+#[test]
+fn a_hash_key_hashes_with_its_operator_class_and_a_multiple_column_update_coerces() {
+    let (_db, mut s) = setup(&[
+        "CREATE FUNCTION h(value int4, seed int8) RETURNS int8 LANGUAGE sql STRICT IMMUTABLE AS 'SELECT value + seed'",
+        "CREATE OPERATOR CLASS ops FOR TYPE int4 USING hash AS OPERATOR 1 =, FUNCTION 2 h(int4, int8)",
+        "CREATE TABLE hp(a int) PARTITION BY HASH (a ops)",
+        "CREATE TABLE hp0 PARTITION OF hp FOR VALUES WITH (MODULUS 2, REMAINDER 0)",
+        "CREATE TABLE hp1 PARTITION OF hp FOR VALUES WITH (MODULUS 2, REMAINDER 1)",
+        "INSERT INTO hp SELECT generate_series(1, 4)",
+        "CREATE TABLE u(f1 int, f2 name)",
+        "INSERT INTO u VALUES (1, 'a')",
+        "UPDATE u i SET (f1, f2) = (SELECT i.f1 + 1, i.f2 || '-')",
+    ]);
+    // The hash of a row is its value plus the seed, combined: the remainders follow the values' parity.
+    assert_eq!(
+        lines(&mut s, "SELECT concat_ws('|', tableoid::regclass, count(*), count(DISTINCT a % 2)) FROM hp GROUP BY tableoid ORDER BY 1"),
+        ["hp0|2|1", "hp1|2|1"]
+    );
+    assert_eq!(lines(&mut s, "SELECT concat_ws('|', f1, f2) FROM u"), ["2|a-"]);
+}

@@ -48,6 +48,7 @@ use pgarbor_common::{PgError, Result};
 use pgarbor_sql::ir::{BoolOp, BoundExpr, BoundQuery, BoundStatement, ExprKind, TargetEntry};
 use pgarbor_types::TypeId;
 
+use crate::prune;
 use crate::agg;
 use crate::build;
 use crate::build_dml;
@@ -111,7 +112,8 @@ pub fn plan_statement(stmt: &BoundStatement, ctx: &PlanContext) -> Result<Plan> 
         | BoundStatement::Update(_)
         | BoundStatement::Delete(_)
         | BoundStatement::Merge(_)
-        | BoundStatement::CreateTableAs(_) => {
+        | BoundStatement::CreateTableAs(_)
+        | BoundStatement::CreateView(_) => {
             let (root, kind) = build_dml::plan_dml_statement(&mut st, stmt)?;
             let output = dml_output(stmt);
             (root, kind, output)
@@ -120,6 +122,9 @@ pub fn plan_statement(stmt: &BoundStatement, ctx: &PlanContext) -> Result<Plan> 
     };
     narrow::cut_plan(&mut st, &mut root)?;
     if ctx.options.for_explain {
+        if let Some(values) = &ctx.options.start_params {
+            prune::prune_at_start(ctx.env, &mut root, &mut prune::Parameters { ctx, values })?;
+        }
         explain::annotate_plan(&mut st, &mut root)?;
     }
     let deps = PlanDeps {
@@ -139,6 +144,7 @@ pub fn plan_statement(stmt: &BoundStatement, ctx: &PlanContext) -> Result<Plan> 
         depends_on_role: st.depends_on_role,
         deps,
         unscanned: std::mem::take(&mut st.unscanned),
+        partitioned: std::mem::take(&mut st.partitioned),
         catalog_version: ctx.env.snapshot().version(),
     };
     setrefs::finalize(&mut plan)?;
@@ -313,6 +319,12 @@ fn dml_output(stmt: &BoundStatement) -> Vec<ColumnDesc> {
         BoundStatement::Update(upd) => returning_columns(&upd.returning),
         BoundStatement::Delete(del) => returning_columns(&del.returning),
         BoundStatement::Merge(m) => returning_columns(&m.returning),
+        BoundStatement::CreateView(v) => v
+            .spec
+            .columns
+            .iter()
+            .map(|c| ColumnDesc { name: c.name.clone(), type_id: c.type_id, table_oid: 0, column_attnum: 0 })
+            .collect(),
         BoundStatement::CreateTableAs(ctas) => ctas
             .table
             .columns
@@ -442,7 +454,7 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
             if !is_virtual && st.is_inherit_scan(lp.level, scan.rt_index) {
                 let mut inherited = scan.clone();
                 inherited.source = source.clone();
-                return crate::inherit::plan_inherited_scan(st, lp, &inherited, table);
+                return crate::inherit::plan_inherited_scan(st, lp, &inherited, table, wanted.loops);
             }
             if !is_virtual {
                 st.note_relation(table.oid)?;
@@ -717,7 +729,13 @@ pub(crate) fn scan_conditions(st: &mut PlannerState, scan: &LogicalScan) -> Resu
     for p in &mut policies {
         p.qual = subplan::process_sublinks(st, p.qual.clone())?;
     }
+    if let ScanSource::Table { table, .. } = &scan.source {
+        if let Some(rel) = st.ctx.env.snapshot().relation(table.oid) {
+            quals = quals.into_iter().map(|q| qual_order::without_own_collations(rel, scan.rt_index, q)).collect::<Result<_>>()?;
+        }
+    }
     let quals = subplan::process_sublinks_in(st, quals)?;
+    let quals = qual_order::equalities_last(st.ctx.env, !policies.is_empty(), quals);
     let mut all: Vec<BoundExpr> = policies.iter().map(|p| p.qual.clone()).collect();
     all.extend(quals.into_iter().filter(|q| !policies.iter().any(|p| p.qual == *q)));
     if let Some(never) = all.iter().find(|q| is_const_false(std::slice::from_ref(q))) {
@@ -764,7 +782,7 @@ fn collect_never_nulled(st: &PlannerState, plan: &LogicalPlan, out: &mut Vec<(u3
     }
 }
 
-fn decide_null_tests(st: &PlannerState, tables: &[(u32, pgarbor_common::Oid)], quals: &mut Vec<BoundExpr>) {
+pub(crate) fn decide_null_tests(st: &PlannerState, tables: &[(u32, pgarbor_common::Oid)], quals: &mut Vec<BoundExpr>) {
     let never_null = |e: &BoundExpr| match &e.kind {
         ExprKind::Column(c) if c.levels_up == 0 => tables.iter().any(|&(rt, oid)| {
             c.rt_index == rt

@@ -39,6 +39,9 @@ struct Run {
     last: u64,
     mark: RowMark,
     holder: Holder,
+    /// The command of an ender that rolled back, kept by the locks taken after it (PG `t_cid`,
+    /// which a row lock never writes).
+    left: Option<u32>,
 }
 
 /// What `mark.xmax` of a run names. Group ids and transaction ids are both small numbers, so the number alone
@@ -124,13 +127,17 @@ impl Inner {
     }
 
     fn set(&mut self, key: StorageKey, slot: u64, mark: RowMark, holder: Holder) {
-        let new = Run { last: slot, mark, holder };
+        let left = match mark.cid {
+            Some(_) => None,
+            None => self.get(&key, slot).and_then(|run| run.mark.cid.or(run.left)),
+        };
+        let new = Run { last: slot, mark, holder, left };
         // Before the old mark goes, which may name the same group.
         self.acquire(&new);
         self.clear(&key, slot, slot);
         let rows = self.rows.entry(key).or_default();
         let (mut first, mut run) = (slot, new);
-        let same = |other: &Run| other.mark == mark && other.holder == holder;
+        let same = |other: &Run| other.mark == mark && other.holder == holder && other.left == left;
         let mut merged = Vec::new();
         let before = rows.range(..slot).next_back().map(|(k, r)| (*k, *r));
         if let Some((start, _)) = before.filter(|(_, r)| r.last + 1 == slot && same(r)) {
@@ -276,7 +283,7 @@ impl RowMarks {
 
     /// The mark of the version at `slot`, if any transaction left one.
     pub fn get(&self, key: &StorageKey, slot: u64) -> Option<RowMark> {
-        self.lock().get(key, slot).map(|r| r.mark)
+        self.lock().get(key, slot).map(|r| RowMark { cid: r.mark.cid.or(r.left), ..r.mark })
     }
 
     /// Whether a running transaction other than `own` deleted or replaced the version at `slot`.

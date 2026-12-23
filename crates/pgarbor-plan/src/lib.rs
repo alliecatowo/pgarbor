@@ -30,6 +30,7 @@ pub mod context;
 pub mod cost;
 pub mod cte;
 pub mod explain;
+mod explain_names;
 pub mod explain_fmt;
 mod explain_rows;
 mod explain_scan;
@@ -53,6 +54,8 @@ mod relstats;
 mod scan_cost;
 mod pull_up;
 mod semijoin;
+pub mod partprune;
+mod proof;
 mod prune;
 pub mod pushdown;
 mod row_marks;
@@ -68,6 +71,7 @@ pub mod window;
 
 pub use context::{PlanContext, PlanOptions};
 pub use plan::{ColumnDesc, Plan, PlanKind, PlanNode};
+pub use prune::{prune_at_start, support_call};
 pub use planner::{PG_COLUMN_COMPRESSION, PG_COLUMN_SIZE, PG_COLUMN_TOAST_CHUNK_ID, STORED_FORMS_ATTNUM};
 
 use pgarbor_common::Result;

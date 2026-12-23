@@ -56,9 +56,8 @@
 //! no defaults/constraints.
 //! `ALTER TYPE c ADD/DROP/RENAME ATTRIBUTE` and `ALTER ATTRIBUTE ... TYPE` are
 //! `alter_table::{add_column, drop_column, rename_column, alter_column_type}` on the composite's
-//! relation OID. ALTER TYPE additionally queues `FollowUp::RequireEmptyTable` for every table column
-//! that stores the composite type: 0A000 `cannot alter type "c" because column "u.c" uses it`, raised
-//! only when that table has rows, which only the executor can see. ADD/DROP ATTRIBUTE work with stored
+//! relation OID. ALTER ATTRIBUTE ... TYPE is refused while a table column stores the composite type:
+//! 0A000 `cannot alter type "c" because column "u.c" uses it`. ADD/DROP ATTRIBUTE work with stored
 //! rows: once an attribute is dropped, `FollowUp::ConformComposite` keeps every stored value at full
 //! width. RENAME ATTRIBUTE needs no check. `DROP TYPE c` with `u(c c)` present -> 2BP01 `cannot drop type c
 //! because other objects depend on it` DETAIL `column c of table u depends on type c`.
@@ -941,7 +940,7 @@ impl<'a> CatalogTxn<'a> {
         let arr = naming::choose_array_type_name(env.snapshot(), ns, &spec.name, &[])?;
         let rel = Relation { filenode: 0,
     tablespace: 0,
-    had_subclass: false, had_index: false, had_trigger: false, system_acls: Vec::new(),
+    detach_pending: false, had_subclass: false, had_index: false, had_trigger: false, system_acls: Vec::new(),
             oid,
             name: spec.name.clone(),
             namespace: ns,
@@ -1208,12 +1207,50 @@ impl<'a> CatalogTxn<'a> {
                 break;
             }
         }
+        // Composite and range types that hold a value of the domain: PG cannot check values there
+        // either (`find_composite_type_dependencies`).
+        let snap = self.snapshot()?;
+        let mut wrapped: BTreeSet<Oid> = BTreeSet::new();
+        loop {
+            let before = wrapped.len();
+            let holds = |wrapped: &BTreeSet<Oid>, oid: Oid| tys.contains(&oid) || wrapped.contains(&oid);
+            for ty in self.data.types.values() {
+                let found = match &ty.def {
+                    TypeDef::Domain { base, .. } => wrapped.contains(&base.oid),
+                    TypeDef::Range(range) => holds(&wrapped, range.subtype),
+                    TypeDef::Multirange { range, .. } => wrapped.contains(range),
+                    _ => false,
+                };
+                if found {
+                    wrapped.insert(ty.oid);
+                    if ty.array_type != 0 {
+                        wrapped.insert(ty.array_type);
+                    }
+                }
+            }
+            for r in snap.user_relations().filter(|r| r.kind == RelKind::CompositeType) {
+                if r.visible_columns().any(|c| holds(&wrapped, c.type_id.oid)) {
+                    wrapped.insert(r.rowtype);
+                    if r.array_type != 0 {
+                        wrapped.insert(r.array_type);
+                    }
+                }
+            }
+            if wrapped.len() == before {
+                break;
+            }
+        }
+        let name = self.data.types.get(&domain).map(|t| t.name.clone()).unwrap_or_default();
         let mut out = Vec::new();
         for r in self.data.relations.values() {
             if !matches!(r.kind, RelKind::Table | RelKind::MatView | RelKind::PartitionedTable) {
                 continue;
             }
             for c in &r.columns {
+                if !c.dropped && wrapped.contains(&c.type_id.oid) {
+                    let msg = format!("cannot alter type \"{name}\" because column \"{}.{}\" uses it", r.name, c.name);
+                    return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, msg));
+                }
                 if !c.dropped && tys.contains(&c.type_id.oid) {
                     // typecmds.c get_rels_with_domain: constraints cannot be validated through
                     // an array container, even when the table currently contains no rows.

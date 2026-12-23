@@ -653,6 +653,15 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
             CoercionForm::Implicit => operand(ctx, &c.arg, Parent::Other, false, out),
             CoercionForm::Explicit | CoercionForm::ExplicitCall => coercion(ctx, &c.arg, e.ty, false, out),
         },
+        // The planner puts the collation into a constant and makes a conversion of what is around another value.
+        ExprKind::Collate(c) if ctx.opts.explain && !c.arg.is_const() => coercion(ctx, &c.arg, e.ty, false, out),
+        ExprKind::Collate(c) if ctx.opts.explain => {
+            expr(ctx, &c.arg, out)?;
+            out.push_str(" COLLATE ");
+            let name = ctx.catalog.format_collation(c.collation);
+            out.push_str(&name.ok_or_else(|| PgError::internal("collation not found"))?);
+            Ok(())
+        }
         ExprKind::Collate(c) => {
             own_paren(ctx, '(', out);
             operand(ctx, &c.arg, Parent::Other, true, out)?;
@@ -1401,6 +1410,7 @@ mod tests {
                         sql_normalize: false,
                         sql_at_time_zone: false,
                         sql_at_local: false,
+                        identity_next: false,
                         input_collation: 0,
                         packed_arg: false,
                     })),
@@ -1432,6 +1442,7 @@ mod tests {
                         is_cast_call: false,
                         sql_extract: false,
                         packed_arg: false,
+                        identity_next: false,
                         sql_normalize,
                         sql_at_time_zone: false,
                         sql_at_local: false,
@@ -1467,6 +1478,7 @@ mod tests {
                         sql_normalize: false,
                         sql_at_time_zone,
                         sql_at_local,
+                        identity_next: false,
                         input_collation: 0,
                     })),
                     TypeId::TIMESTAMPTZ,
@@ -1501,6 +1513,7 @@ mod tests {
                     sql_normalize: false,
                     sql_at_time_zone: false,
                     sql_at_local: false,
+                    identity_next: false,
                     input_collation: 0,
                     packed_arg: false,
                 })),
@@ -1521,6 +1534,7 @@ mod tests {
                     sql_normalize: false,
                     sql_at_time_zone: false,
                     sql_at_local: false,
+                    identity_next: false,
                     input_collation: 0,
                     packed_arg: false,
                 })),

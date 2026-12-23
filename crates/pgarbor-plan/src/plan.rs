@@ -173,6 +173,9 @@ pub struct Plan {
     /// Privileges that no scan checks: `SELECT` on relations the query names in a part the plan dropped, and
     /// `UPDATE` on relations whose rows it locks.
     pub unscanned: Vec<pgarbor_sql::ir::RulePrivilege>,
+    /// Partitioned tables the plan reads partitions of. They are locked before it runs: DETACH PARTITION
+    /// CONCURRENTLY waits for their readers (amendment pgarbor-plan-partitioned-tables).
+    pub partitioned: Vec<Oid>,
     /// Catalog snapshot version the plan was made against.
     pub catalog_version: CatalogVersion,
 }
@@ -1165,6 +1168,12 @@ pub struct SetOpNode {
 #[derive(Clone, Debug, PartialEq)]
 pub struct AppendNode {
     pub children: Vec<PlanNode>,
+    /// Planner scratch: the range entries whose rows the children have together (PG `apprelids`). None for `UNION`.
+    pub rels: Vec<u32>,
+    /// How the executor finds the children it can leave out.
+    pub prune: Option<Box<crate::partprune::PruneTree>>,
+    /// Children left out when the plan started (EXPLAIN `Subplans Removed`).
+    pub removed: usize,
 }
 
 /// Materialize.
@@ -1295,11 +1304,23 @@ pub struct UpdateSpec {
     pub generated: Vec<(i16, BoundExpr)>,
 }
 
+/// A member of an inheritance tree that a statement on its parent changes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChangedMember {
+    /// Its range entry.
+    pub rt: u32,
+    pub table: TableRef,
+}
+
 /// Table-level facts needed by DML execution (from `pgarbor_sql::ir::TargetTable` plus planner output).
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModifyTarget {
     pub table: TableRef,
+    /// Range entry of `table`.
+    pub rt: u32,
+    /// The members of the inheritance tree of `table` whose rows can change, for EXPLAIN.
+    pub members: Vec<ChangedMember>,
     /// Full target description (names, not-null flags, identity) for error messages and constraint
     /// reporting.
     pub meta: TargetTable,

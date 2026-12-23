@@ -34,6 +34,7 @@
 //! * Output `out`: names `group key` / aggregate names; estimates: groups = min(input rows,
 //!   `cost::estimate_groups`).
 //! * `ordering`: `Sorted` -> the group keys; `Hashed` -> none.
+use crate::plan::AppendNode;
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_sql::binder::rule_walk::walk_expr;
 use pgarbor_sql::ir::{BoundExpr, BoundSelect, ColumnRef, ExprKind, GroupingExpr, SortExpr};
@@ -481,7 +482,95 @@ pub fn plan_aggregate(st: &mut PlannerState, a: &LogicalAggregate) -> Result<Pla
     node.vars = vars;
     node.est = est;
     node.ordering = ordering;
+    by_partition(st, a.input.level, node)
+}
+
+/// `enable_partitionwise_aggregate`: if every group has its rows in one partition, as the grouping keys include the
+/// partition key, each partition is aggregated by itself and the results are appended (PG
+/// `create_partitionwise_grouping_paths`, `PARTITIONWISE_AGGREGATE_FULL`).
+fn by_partition(st: &mut PlannerState, level: u32, mut node: PlanNode) -> Result<PlanNode> {
+    if !st.ctx.options.enable_partitionwise_aggregate || !splits(st, level, &node) {
+        return Ok(node);
+    }
+    let NodeKind::Aggregate(mut aggregate) = node.kind else { return Ok(node) };
+    let empty = || PlanNode::new(NodeKind::Append(AppendNode { children: Vec::new(), rels: Vec::new(), prune: None, removed: 0 }), Vec::new());
+    let mut input = std::mem::replace(&mut aggregate.input, empty());
+    // A sort below the aggregate is done for each partition.
+    let sort = match input.kind {
+        NodeKind::Sort(mut s) => {
+            let below = std::mem::replace(&mut s.input, empty());
+            let shell = PlanNode { kind: NodeKind::Sort(s), ..input };
+            input = below;
+            Some(shell)
+        }
+        kind => {
+            input.kind = kind;
+            None
+        }
+    };
+    let NodeKind::Append(mut append) = input.kind else {
+        return Err(PgError::internal("a partitioned scan is not an Append"));
+    };
+    // This Append has the groups of the parts, not the rows of the table: the table itself takes no name in EXPLAIN.
+    append.rels.clear();
+    let share = 1.0 / append.children.len().max(1) as f64;
+    aggregate.expected_groups.iter_mut().for_each(|g| *g = (*g * share).max(1.0));
+    let children = std::mem::take(&mut append.children);
+    let mut ests = Vec::with_capacity(children.len());
+    for child in children {
+        let mut one = aggregate.clone();
+        one.input = match &sort {
+            Some(shell) => {
+                let mut sorted = shell.clone();
+                sorted.est = Estimate { rows: child.est.rows, ..sorted.est };
+                if let NodeKind::Sort(s) = &mut sorted.kind {
+                    s.input = child;
+                }
+                sorted
+            }
+            None => child,
+        };
+        let mut est = node.est;
+        est.rows = (est.rows * share).max(1.0);
+        est.startup_cost *= share;
+        est.total_cost *= share;
+        ests.push(est);
+        let mut part = st.new_node(NodeKind::Aggregate(one), node.out.clone());
+        part.vars = node.vars.clone();
+        part.ordering = node.ordering.clone();
+        part.est = est;
+        append.children.push(part);
+    }
+    let rows = ests.iter().map(|e| e.rows).sum();
+    node.est = cost::cost_node("append", rows, node.est.width, &ests)?;
+    node.kind = NodeKind::Append(append);
+    node.ordering = Vec::new();
     Ok(node)
+}
+
+/// Whether the aggregate `node` reads a partitioned table, grouped by all of its partition key.
+fn splits(st: &PlannerState, level: u32, node: &PlanNode) -> bool {
+    let NodeKind::Aggregate(a) = &node.kind else { return false };
+    if a.grouping_sets.is_some() || a.group_keys.is_empty() {
+        return false;
+    }
+    let input = match &a.input.kind {
+        NodeKind::Sort(s) => &s.input,
+        _ => &a.input,
+    };
+    let NodeKind::Append(append) = &input.kind else { return false };
+    let [rt] = append.rels[..] else { return false };
+    let Some(key) = st.partitioned_scans.get(&(level, rt)) else { return false };
+    let grouped = |attnum: &i16| {
+        a.group_keys
+            .iter()
+            .any(|g| matches!(&g.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == rt && c.attnum == *attnum))
+    };
+    // A sub-query belongs to one node of the plan.
+    let sub_queries = a.aggs.iter().flat_map(|c| &c.args).chain(&a.having).any(|e| {
+        e.any(&mut |x| matches!(x.kind, ExprKind::SubPlan(_)))
+    });
+    key.iter().all(grouped) && !sub_queries
 }
 
 // ---------------------------------------------------------------------------------------------

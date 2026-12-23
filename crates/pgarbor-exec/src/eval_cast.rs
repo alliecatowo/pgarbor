@@ -681,6 +681,18 @@ fn domain_rt(ex: &mut Executor, domain: Oid) -> Result<Rc<DomainRt>> {
     Ok(built)
 }
 
+/// Bind every domain's CHECK constraints again after a composite type's attribute changed its type,
+/// so that one which no longer binds refuses the change.
+pub(crate) fn rebind_domain_checks(se: &SessionEnv) -> Result<()> {
+    for domain in se.env.snapshot().user_domains() {
+        build_domain_rt(se, domain).map_err(|mut e| {
+            e.position = None;
+            e
+        })?;
+    }
+    Ok(())
+}
+
 /// Collect the NOT NULL flags and bound CHECKs of `domain` and of every domain it is built on,
 /// base-first (module docs).
 fn build_domain_rt(se: &SessionEnv, domain: Oid) -> Result<DomainRt> {

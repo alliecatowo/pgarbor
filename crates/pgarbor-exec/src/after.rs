@@ -369,6 +369,13 @@ fn drain_query(cx: &mut ExecContext) -> Result<()> {
         let mut due = VecDeque::with_capacity(batch.len());
         for event in batch {
             if is_deferred(cx.se.env.snapshot(), &cx.stmt.deferred.modes, &event) {
+                // PG `afterTriggerMarkEvents`: what is deferred would run with the rights of whoever commits.
+                if cx.stmt.security_restricted {
+                    return Err(PgError::new(
+                        SqlState::INSUFFICIENT_PRIVILEGE,
+                        "cannot fire deferred trigger within security-restricted operation",
+                    ));
+                }
                 cx.stmt.deferred.defer(event);
             } else {
                 due.push_back(event);

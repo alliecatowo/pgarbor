@@ -76,6 +76,16 @@ pub struct LikeClause {
     pub columns_before: usize,
 }
 
+/// The attributes written after a constraint that sqlparser has no place for (gram.y
+/// `ConstraintAttributeSpec`, `opt_no_inherit`). They are taken out of the statement.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ConstraintAttrs {
+    pub no_inherit: bool,
+    pub not_valid: bool,
+    /// `ENFORCED` / `NOT ENFORCED` of a CHECK constraint.
+    pub enforced: Option<bool>,
+}
+
 /// A clause of a column definition, or the constraint of a table element.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Clause {
@@ -85,6 +95,7 @@ pub struct Clause {
     pub index_options: Vec<String>,
     /// `USING INDEX TABLESPACE name` of a constraint with an index.
     pub index_tablespace: Option<String>,
+    pub attrs: ConstraintAttrs,
 }
 
 /// One column definition or table constraint.
@@ -320,6 +331,178 @@ fn starts_constraint(c: &Cur, k: usize) -> bool {
     }
 }
 
+/// One attribute of a constraint (gram.y `ConstraintAttributeElem`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Attr {
+    Deferrable(bool),
+    InitiallyDeferred(bool),
+    Enforced(bool),
+    NotValid,
+    NoInherit,
+}
+
+/// The attribute at `k` and the index after it.
+fn attribute(c: &Cur, k: usize) -> Option<(Attr, usize)> {
+    let second = c.word(k + 1);
+    Some(match (c.word(k)?.as_str(), second.as_deref()) {
+        ("DEFERRABLE", _) => (Attr::Deferrable(true), k + 1),
+        ("NOT", Some("DEFERRABLE")) => (Attr::Deferrable(false), k + 2),
+        ("INITIALLY", Some("DEFERRED")) => (Attr::InitiallyDeferred(true), k + 2),
+        ("INITIALLY", Some("IMMEDIATE")) => (Attr::InitiallyDeferred(false), k + 2),
+        ("ENFORCED", _) => (Attr::Enforced(true), k + 1),
+        ("NOT", Some("ENFORCED")) => (Attr::Enforced(false), k + 2),
+        ("NOT", Some("VALID")) => (Attr::NotValid, k + 2),
+        ("NO", Some("INHERIT")) => (Attr::NoInherit, k + 2),
+        _ => return None,
+    })
+}
+
+/// The attributes of a table constraint in `[from, end)` (gram.y `ConstraintAttributeSpec` and
+/// `processCASbits`). A CHECK or NOT NULL constraint loses them all; the attributes other constraints take
+/// stay for sqlparser, once each.
+fn table_constraint_attrs(c: &mut Cur, from: usize, end: usize, kind: &str) -> Result<ConstraintAttrs> {
+    let mut attrs = ConstraintAttrs::default();
+    let mut seen: Vec<Attr> = Vec::new();
+    let checked = matches!(kind, "CHECK" | "NOT NULL");
+    let mut k = from;
+    while k < end {
+        let Some((attr, next)) = attribute(c, k) else { return Err(c.syntax_error(k)) };
+        let syntax = |c: &Cur, m: &str| Err(PgError::syntax(m, Some(c.pos(k))));
+        let with = |a: Attr| a == attr || seen.contains(&a);
+        if with(Attr::Deferrable(false)) && with(Attr::InitiallyDeferred(true)) {
+            return syntax(c, "constraint declared INITIALLY DEFERRED must be DEFERRABLE");
+        }
+        let both = |f: fn(bool) -> Attr| with(f(true)) && with(f(false));
+        if both(Attr::Deferrable) || both(Attr::InitiallyDeferred) || both(Attr::Enforced) {
+            return syntax(c, "conflicting constraint properties");
+        }
+        if checked || seen.contains(&attr) || attr == Attr::NotValid {
+            c.drop_range(k, next);
+        }
+        seen.push(attr);
+        k = next;
+    }
+    let refused = |c: &Cur, what: &str| {
+        Err(diag::with_position(
+            PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("{kind} constraints cannot be marked {what}")),
+            Some(c.pos(from)),
+        ))
+    };
+    if checked && (seen.contains(&Attr::Deferrable(true)) || seen.contains(&Attr::InitiallyDeferred(true))) {
+        return refused(c, "DEFERRABLE");
+    }
+    if seen.contains(&Attr::NotValid) {
+        if !checked && kind != "FOREIGN KEY" {
+            return refused(c, "NOT VALID");
+        }
+        attrs.not_valid = true;
+    }
+    if seen.contains(&Attr::NoInherit) {
+        if !checked {
+            return refused(c, "NO INHERIT");
+        }
+        attrs.no_inherit = true;
+    }
+    for (attr, enforced, what) in
+        [(Attr::Enforced(false), false, "NOT ENFORCED"), (Attr::Enforced(true), true, "ENFORCED")]
+    {
+        if seen.contains(&attr) {
+            if !matches!(kind, "CHECK" | "FOREIGN KEY") {
+                return refused(c, what);
+            }
+            attrs.enforced = Some(enforced);
+        }
+    }
+    Ok(attrs)
+}
+
+/// Where the attributes of the table constraint whose element starts at `body` begin, and its name in
+/// messages. `None` for a constraint sqlparser shall reject.
+fn attributes_start(c: &Cur, body: usize, end: usize) -> Option<(usize, &'static str)> {
+    let open = |k: usize| matches!(c.tok(k), Some(Token::LParen));
+    // Attributes end the element: they start at the first token from which nothing else follows.
+    let tail = |mut k: usize| {
+        while k < end {
+            let mut at = k;
+            while let Some((_, next)) = attribute(c, at).filter(|(_, next)| *next <= end) {
+                at = next;
+            }
+            if at == end {
+                break;
+            }
+            k = if open(k) { c.after_group(k) } else { k + 1 };
+        }
+        k
+    };
+    // `USING INDEX name` instead of a column list.
+    let key = |k: usize| if c.is(k, "USING") && c.is(k + 1, "INDEX") { tail(k + 3) } else { tail(k + 1) };
+    Some(match c.word(body)?.as_str() {
+        "CHECK" if open(body + 1) => (c.after_group(body + 1), "CHECK"),
+        "NOT" => (body + 3, "NOT NULL"),
+        "PRIMARY" => (key(body + 2), "PRIMARY KEY"),
+        "UNIQUE" => (key(body + 1), "UNIQUE"),
+        "EXCLUDE" => (tail(body + 1), "EXCLUDE"),
+        "FOREIGN" => {
+            let references = (body..end).find(|k| c.is(*k, "REFERENCES"))?;
+            (tail(c.name(references + 1)?.1), "FOREIGN KEY")
+        }
+        _ => return None,
+    })
+}
+
+/// Follows the attributes of column constraints (PG `transformConstraintAttrs`).
+#[derive(Default)]
+struct ColumnAttrs {
+    /// The first word of the constraint the next attribute belongs to.
+    constraint: Option<String>,
+    deferrable: Option<bool>,
+    initially: Option<bool>,
+    enforced: Option<bool>,
+}
+
+impl ColumnAttrs {
+    fn add(&mut self, c: &Cur, k: usize, attr: Attr) -> Result<()> {
+        let error = |m: String| Err(PgError::syntax(m, Some(c.pos(k))));
+        let on = self.constraint.as_deref();
+        let (slot, value, what, all) = match attr {
+            Attr::Deferrable(on) => (
+                &mut self.deferrable,
+                on,
+                if on { "DEFERRABLE" } else { "NOT DEFERRABLE" },
+                "DEFERRABLE/NOT DEFERRABLE",
+            ),
+            Attr::InitiallyDeferred(on) => (
+                &mut self.initially,
+                on,
+                if on { "INITIALLY DEFERRED" } else { "INITIALLY IMMEDIATE" },
+                "INITIALLY IMMEDIATE/DEFERRED",
+            ),
+            Attr::Enforced(on) => (
+                &mut self.enforced,
+                on,
+                if on { "ENFORCED" } else { "NOT ENFORCED" },
+                "ENFORCED/NOT ENFORCED",
+            ),
+            Attr::NotValid | Attr::NoInherit => return Err(c.syntax_error(k)),
+        };
+        let fits = match attr {
+            Attr::Enforced(_) => matches!(on, Some("CHECK" | "REFERENCES")),
+            _ => matches!(on, Some("PRIMARY" | "UNIQUE" | "REFERENCES")),
+        };
+        if !fits {
+            return error(format!("misplaced {what} clause"));
+        }
+        if slot.is_some() {
+            return error(format!("multiple {all} clauses not allowed"));
+        }
+        *slot = Some(value);
+        if self.initially == Some(true) && self.deferrable == Some(false) {
+            return error("constraint declared INITIALLY DEFERRED must be DEFERRABLE".into());
+        }
+        Ok(())
+    }
+}
+
 fn constraint_element(c: &mut Cur, start: usize, end: usize) -> Result<TableElement> {
     let pos = c.pos(start);
     let body = if c.is(start, "CONSTRAINT") { start + 2 } else { start };
@@ -337,7 +520,12 @@ fn constraint_element(c: &mut Cur, start: usize, end: usize) -> Result<TableElem
             k += 1;
         }
     }
-    Ok(TableElement { is_column: false, pos, clauses: vec![Clause { pos, index_options, index_tablespace: tablespace }], ..TableElement::default() })
+    let attrs = match attributes_start(c, body, end) {
+        Some((from, kind)) => table_constraint_attrs(c, from, end, kind)?,
+        None => ConstraintAttrs::default(),
+    };
+    let clause = Clause { pos, index_options, index_tablespace: tablespace, attrs };
+    Ok(TableElement { is_column: false, pos, clauses: vec![clause], ..TableElement::default() })
 }
 
 /// The column definition in `[start, end)`; `typed` when the column has a type name (not for the
@@ -350,9 +538,24 @@ fn column_element(c: &mut Cur, start: usize, end: usize, typed: bool) -> Result<
         k = c.name(k).map_or(k + 1, |(_, after)| after);
     }
     let mut named = false;
+    let mut attrs = ColumnAttrs::default();
     while k < end {
         if matches!(c.tok(k), Some(Token::LParen | Token::LBracket)) {
             k = c.after_group(k);
+            continue;
+        }
+        if let Some((attr, next)) = attribute(c, k).filter(|_| !e.clauses.is_empty() && !named) {
+            // `CHECK (..) NO INHERIT` belongs to the constraint and is read by sqlparser.
+            if attr != Attr::NoInherit || !matches!(c.tok(k - 1), Some(Token::RParen)) {
+                attrs.add(c, k, attr)?;
+            }
+            if let (Attr::Enforced(on), Some("CHECK")) = (attr, attrs.constraint.as_deref()) {
+                c.drop_range(k, next);
+                if let Some(last) = e.clauses.last_mut() {
+                    last.attrs.enforced = Some(on);
+                }
+            }
+            k = next;
             continue;
         }
         let word = c.word(k);
@@ -396,6 +599,21 @@ fn column_element(c: &mut Cur, start: usize, end: usize, typed: bool) -> Result<
                 e.clauses.push(Clause { pos: c.pos(k), ..Clause::default() });
             }
             named = false;
+            if word.as_deref() != Some("COLLATE") {
+                attrs = ColumnAttrs { constraint: word.clone(), ..ColumnAttrs::default() };
+            }
+            if word.as_deref() == Some("NOT") {
+                // The clause itself: `NOT NULL [NO INHERIT]`.
+                k += 2;
+                if c.is(k, "NO") && c.is(k + 1, "INHERIT") {
+                    c.drop_range(k, k + 2);
+                    k += 2;
+                    if let Some(last) = e.clauses.last_mut() {
+                        last.attrs.no_inherit = true;
+                    }
+                }
+                continue;
+            }
             if matches!(word.as_deref(), Some("PRIMARY" | "UNIQUE")) {
                 let (options, tablespace) = constraint_with(c, k, end)?;
                 if let Some(last) = e.clauses.last_mut() {

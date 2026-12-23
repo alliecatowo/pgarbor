@@ -497,6 +497,7 @@ mod tests {
                 sql_normalize: false,
                 sql_at_time_zone: false,
                 sql_at_local: false,
+                identity_next: false,
                 input_collation: 0,
                 packed_arg: false,
             })),

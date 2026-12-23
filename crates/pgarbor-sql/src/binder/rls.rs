@@ -124,13 +124,19 @@ fn bind_policy_expr(b: &mut Binder, rel: &Relation, stored: &StoredExpr) -> Resu
     if open > 1 {
         return Err(recursion());
     }
+    // PG refuses the sub-select of a table that is open already before it looks into it, so no view that the
+    // sub-select names is expanded first.
+    let ctx = ExprCtx { sublinks_ok: open == 0, ..policy_ctx() };
     b.expanding_policies.push(rel.oid);
-    let bound = bind_stored_expr(b, stored, rel.oid, policy_ctx());
+    let bound = bind_stored_expr(b, stored, rel.oid, ctx);
     b.expanding_policies.pop();
-    let mut e = bound?;
-    if open > 0 && e.contains_sublink() {
-        return Err(recursion());
-    }
+    let mut e = bound.map_err(|e| {
+        if open > 0 && e.sqlstate == SqlState::FEATURE_NOT_SUPPORTED && e.message.starts_with("cannot use subquery in ") {
+            recursion()
+        } else {
+            e
+        }
+    })?;
     compute_virtual_columns(b, rel, &mut e)?;
     if e.ty.oid == pgarbor_types::oids::BOOL {
         Ok(e)

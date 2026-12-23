@@ -542,6 +542,7 @@ fn index_class_cols(snap: &CatalogSnapshot, idx: &Index) -> ClassCols {
     c.reloptions = text_or_null(&idx.options);
     c.relisshared = builtin::is_shared_relation(idx.oid);
     c.reltablespace = idx.tablespace;
+    c.relisshared = builtin::is_shared_relation(idx.oid);
     c
 }
 
@@ -604,7 +605,7 @@ fn pg_inherits_rows(ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
         b.set("inhrelid", d::oid(child));
         b.set("inhparent", d::oid(parent));
         b.set("inhseqno", d::int4(seqno));
-        b.set("inhdetachpending", d::bool_(false));
+        b.set("inhdetachpending", d::bool_(snap.relation(child).is_some_and(|r| r.detach_pending)));
         rows.push(b.finish()?);
     }
     Ok(rows)
@@ -750,7 +751,7 @@ mod tests {
     fn relation(oid: Oid, name: &str, kind: RelKind, ncols: i16) -> Relation {
         Relation { filenode: 0,
             tablespace: 0,
-            had_subclass: false, had_index: false, had_trigger: false, system_acls: Vec::new(),
+            detach_pending: false, had_subclass: false, had_index: false, had_trigger: false, system_acls: Vec::new(),
             oid,
             name: name.to_string(),
             namespace: 2200,

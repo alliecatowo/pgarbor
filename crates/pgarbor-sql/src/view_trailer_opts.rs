@@ -29,15 +29,46 @@ fn upper_word(t: &Token) -> Option<String> {
     }
 }
 
+/// Index in `sig` of the statement itself: 0, or the token after `EXPLAIN [ANALYZE] [VERBOSE]` or
+/// `EXPLAIN (options)`.
+fn explained_statement(toks: &[TokenWithSpan], sig: &[usize]) -> usize {
+    let word = |k: usize| sig.get(k).and_then(|&i| upper_word(&toks[i].token));
+    if word(0).as_deref() != Some("EXPLAIN") {
+        return 0;
+    }
+    let mut k = 1;
+    if sig.get(k).is_some_and(|&i| toks[i].token == Token::LParen) {
+        let mut depth = 0usize;
+        while let Some(&i) = sig.get(k) {
+            k += 1;
+            match toks[i].token {
+                Token::LParen => depth += 1,
+                Token::RParen => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    while matches!(word(k).as_deref(), Some("ANALYZE" | "ANALYSE" | "VERBOSE")) {
+        k += 1;
+    }
+    k
+}
+
 /// `Some(materialized)` when the significant tokens start with `CREATE [OR REPLACE] [TEMP|TEMPORARY|RECURSIVE]
 /// [MATERIALIZED] VIEW`; `None` for any other statement.
 fn view_kind(toks: &[TokenWithSpan], sig: &[usize]) -> Option<bool> {
     let word = |k: usize| sig.get(k).and_then(|&i| upper_word(&toks[i].token));
-    if word(0).as_deref() != Some("CREATE") {
+    let start = explained_statement(toks, sig);
+    if word(start).as_deref() != Some("CREATE") {
         return None;
     }
     let mut materialized = false;
-    let mut k = 1;
+    let mut k = start + 1;
     while let Some(w) = word(k) {
         match w.as_str() {
             "OR" | "REPLACE" | "TEMP" | "TEMPORARY" | "RECURSIVE" => {}
@@ -96,4 +127,14 @@ pub fn extract(toks: &[TokenWithSpan]) -> (Vec<TokenWithSpan>, Option<ViewTraile
         .map(|(_, t)| t.clone())
         .collect();
     (out, Some(trailer))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn explained_materialized_view_keeps_its_trailer() {
+        let sql = "EXPLAIN (ANALYZE, COSTS OFF) CREATE MATERIALIZED VIEW m AS SELECT 1 WITH NO DATA";
+        let parsed = crate::parse(sql).expect("parses");
+        assert_eq!(parsed[0].view_trailer.as_ref().and_then(|t| t.with_data), Some(false));
+    }
 }

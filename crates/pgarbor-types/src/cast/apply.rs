@@ -216,22 +216,26 @@ pub fn record_field_casts(
     let to_fields = ctx.env.composite_fields(to.oid).ok_or_else(|| {
         PgError::internal(format!("composite fields unknown for type {}", to.oid))
     })?;
-    let from_fields = match ctx.env.composite_fields(plan.from.oid) {
-        Some(f) => f,
+    // A `ROW(...)` result carries its field types in the typmod of `record`.
+    let shape: Vec<CompositeField>;
+    let named;
+    let from_fields: &[CompositeField] = match ctx.env.composite_fields(plan.from.oid) {
+        Some(f) => {
+            named = f;
+            &named
+        }
         None if plan.from.oid == oids::RECORD => {
-            // Field types of an anonymous record are not carried by the value or the plan, so the
-            // per-field coercions cannot be chosen here.
-            return Err(PgError::unimplemented(
-                "TYP-53",
-                "record coercion from an anonymous record value",
-            ));
+            let Some(types) = crate::anon_record::field_types(ctx.env, plan.from) else {
+                return Err(PgError::unimplemented("TYP-53", "record coercion from an anonymous record value"));
+            };
+            shape = types
+                .iter()
+                .enumerate()
+                .map(|(i, t)| CompositeField { name: format!("f{}", i + 1), type_id: *t, dropped: false, collation: 0 })
+                .collect();
+            &shape
         }
-        None => {
-            return Err(PgError::internal(format!(
-                "composite fields unknown for type {}",
-                plan.from.oid
-            )))
-        }
+        None => return Err(PgError::internal(format!("composite fields unknown for type {}", plan.from.oid))),
     };
     if values.len() != from_fields.len() {
         return Err(PgError::corruption(format!(

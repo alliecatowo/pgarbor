@@ -201,7 +201,7 @@ pub(crate) fn lock_table(cx: &mut ExecContext, table: Oid) -> Result<()> {
 
 /// Wait for the transactions that hold a lock on `table` which conflicts with `mode`. The transaction
 /// must not have done anything yet.
-fn wait_for_lockers(cx: &mut ExecContext, table: Oid, mode: LockMode) -> Result<()> {
+pub(crate) fn wait_for_lockers(cx: &mut ExecContext, table: Oid, mode: LockMode) -> Result<()> {
     cx.txn.wait_for_lockers(&[table], mode)?;
     refresh(cx)
 }

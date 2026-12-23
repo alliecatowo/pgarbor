@@ -289,7 +289,9 @@ fn dependencies(
         let mut sel = BoundSelect::empty();
         sel.range_table = rows.to_vec();
         sel.where_ = Some(q.clone());
-        add(query_dependencies(env, &query_over(sel))?);
+        let q = query_over(sel);
+        super::type_usage::require_in_query(env, &q, &[])?;
+        add(query_dependencies(env, &q)?);
     }
     for action in actions {
         let mut inner = BoundSelect::empty();
@@ -332,7 +334,9 @@ fn dependencies(
         let mut outer = BoundSelect::empty();
         outer.range_table = rows.to_vec();
         outer.range_table.push(nested(query_over(inner))?);
-        add(query_dependencies(env, &query_over(outer))?.into_iter().filter(|d| d.class != ObjClass::Rewrite).collect());
+        let q = query_over(outer);
+        super::type_usage::require_in_query(env, &q, &[])?;
+        add(query_dependencies(env, &q)?.into_iter().filter(|d| d.class != ObjClass::Rewrite).collect());
     }
     Ok(deps)
 }
@@ -400,6 +404,15 @@ pub fn bind_rule(b: &mut Binder, rule: &RuleSyntax) -> Result<BoundStatement> {
         }
         RuleSyntax::Drop { if_exists, name, table } => {
             let name = b.ident(name);
+            let schema = b.qual(table)?.schema;
+            if let Some(schema) = schema.filter(|s| b.env.namespace_oid(s).is_err()) {
+                let message = format!("schema \"{schema}\" does not exist");
+                if *if_exists {
+                    let notices = vec![PgError::notice(format!("{message}, skipping"))];
+                    return Ok(BoundStatement::Noop { tag: "DROP RULE".to_string(), notices });
+                }
+                return Err(PgError::new(SqlState::INVALID_SCHEMA_NAME, message));
+            }
             match relation(b, table) {
                 Ok(rel) => Ok(BoundStatement::Rule(Box::new(RuleStmt::Drop { table: rel.oid, name, if_exists: *if_exists }))),
                 Err(e) if *if_exists && (e.sqlstate == SqlState::UNDEFINED_TABLE || e.sqlstate == SqlState::INVALID_SCHEMA_NAME) => {
@@ -552,6 +565,7 @@ fn bind_select_rule(
         out.name.clone_from(name);
     }
     let sql = nesting::readable(deparse_viewdef(b.env, &bq, &names, DeparseOptions::default(), &b.ctx.io_config)?, parse)?;
+    super::type_usage::require_in_query(b.env, &bq, &[])?;
     let mut depends_on = query_dependencies(b.env, &bq)?;
     for dep in sub.deps.split_off(mark.min(sub.deps.len())) {
         if !depends_on.contains(&dep) {

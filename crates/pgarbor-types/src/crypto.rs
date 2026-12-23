@@ -52,6 +52,63 @@ pub fn sha384(data: &[u8]) -> Result<[u8; 48]> {
     Ok(words64_be::<48>(&sha512_state(data, H384)))
 }
 
+/// The parts of a stored `SCRAM-SHA-256$<iterations>:<salt>$<StoredKey>:<ServerKey>` secret.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScramSecret {
+    pub iterations: i64,
+    pub salt: Vec<u8>,
+    pub stored_key: [u8; 32],
+    pub server_key: [u8; 32],
+}
+
+/// PG `parse_scram_secret`: `None` unless every part is there, the salt is base64 and both keys are
+/// base64 of exactly 32 bytes. The iteration count may have leading zeros.
+pub fn parse_scram_secret(secret: &str) -> Option<ScramSecret> {
+    let (scheme, rest) = secret.split_once('$')?;
+    let (iterations, rest) = rest.split_once(':')?;
+    let (salt, rest) = rest.split_once('$')?;
+    let (stored_key, server_key) = rest.split_once(':')?;
+    if scheme != "SCRAM-SHA-256" {
+        return None;
+    }
+    // strtol reads an empty field as zero.
+    let iterations = if iterations.is_empty() { 0 } else { iterations.parse::<i64>().ok()? };
+    let decode = |text: &str| -> Option<Vec<u8>> {
+        if text.bytes().any(|b| b.is_ascii_whitespace()) {
+            return None;
+        }
+        crate::bytea::base64_decode(text.as_bytes()).ok()
+    };
+    Some(ScramSecret {
+        iterations,
+        salt: decode(salt)?,
+        stored_key: decode(stored_key)?.try_into().ok()?,
+        server_key: decode(server_key)?.try_into().ok()?,
+    })
+}
+
+/// How a role's password string is stored (PG `get_password_type`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PasswordType {
+    Plaintext,
+    Md5,
+    ScramSha256,
+}
+
+/// PG `get_password_type`: anything that is not a complete MD5 hash or SCRAM secret is plaintext.
+pub fn password_type(password: &str) -> PasswordType {
+    let md5 = password
+        .strip_prefix("md5")
+        .is_some_and(|hex| hex.len() == 32 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+    if md5 {
+        PasswordType::Md5
+    } else if parse_scram_secret(password).is_some() {
+        PasswordType::ScramSha256
+    } else {
+        PasswordType::Plaintext
+    }
+}
+
 /// Function registry hook (see `crate::func`).
 pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
     let f: ScalarFn = match proc.prosrc {

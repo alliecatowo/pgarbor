@@ -10,6 +10,9 @@ use crate::txn::CatalogTxn;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::names::format_type;
 
+const FINALIZE_HINT: &str =
+    "Use ALTER TABLE ... DETACH PARTITION ... FINALIZE to complete the pending detach operation.";
+
 impl<'a> CatalogTxn<'a> {
     /// Temporary relations may be created in the session's temp schema only.
     pub(crate) fn temp_namespace_allowed(&self, ns: Oid) -> bool {
@@ -128,7 +131,9 @@ impl<'a> CatalogTxn<'a> {
     pub(crate) fn finish_partitioning(&mut self, table: Oid, spec: &CreateTableSpec) -> Result<()> {
         self.set_partition_key(table, spec)?;
         if let Some(p) = &spec.extra.partition_of {
-            self.check_partition_bound(table, &spec.name, p.parent, &p.bound, &p.positions)?;
+            if let Some(default) = self.check_partition_bound(table, &spec.name, p.parent, &p.bound, &p.positions)? {
+                self.follow_up(FollowUp::ValidatePartitionRows { table: default, default_update: true, attaching: false });
+            }
         }
         // Constraints written by this CREATE TABLE precede the partition key: check them now.
         self.check_partitioned_indexes(table)?;
@@ -151,8 +156,8 @@ impl<'a> CatalogTxn<'a> {
     }
 
     /// Validate `bound` of new partition `name` (OID `table`) under `parent`: the parent must be
-    /// partitioned, the bound must not overlap a sibling, and an existing DEFAULT partition is
-    /// re-validated (follow-up).
+    /// partitioned, and the bound must not overlap a sibling. Returns the DEFAULT partition whose rows the
+    /// new one may have a claim on.
     pub(crate) fn check_partition_bound(
         &mut self,
         table: Oid,
@@ -160,7 +165,7 @@ impl<'a> CatalogTxn<'a> {
         parent: Oid,
         bound: &PartitionBound,
         positions: &partition::BoundPositions,
-    ) -> Result<()> {
+    ) -> Result<Option<Oid>> {
         let env = self.env()?;
         let prel = self.data().relations.get(&parent).cloned().ok_or_else(|| errors::cache_lookup_failed("relation", parent))?;
         if prel.kind != RelKind::PartitionedTable || prel.partition_key.is_none() {
@@ -171,7 +176,7 @@ impl<'a> CatalogTxn<'a> {
         let snap = self.snapshot()?;
         let mut existing: Vec<(String, ResolvedBound)> = Vec::new();
         let mut default_part: Option<Oid> = None;
-        for (oid, b) in partition::partitions_of(&snap, parent)? {
+        for (oid, b) in partition::all_partitions_of(&snap, parent)? {
             if oid == table {
                 continue;
             }
@@ -182,10 +187,7 @@ impl<'a> CatalogTxn<'a> {
             existing.push((n, b.resolve(&env, &types)?));
         }
         partition::check_new_partition_bound(&env, &partition::key_orders(&env, &prel), name, &new_bound, &existing, positions)?;
-        if let (Some(def), false) = (default_part, bound.is_default()) {
-            self.follow_up(FollowUp::ValidatePartitionRows { table: def, default_update: true });
-        }
-        Ok(())
+        Ok(default_part.filter(|_| !bound.is_default()))
     }
 
     /// ALTER TABLE `parent` ATTACH PARTITION `child` (PG `ATExecAttachPartition`).
@@ -287,7 +289,7 @@ impl<'a> CatalogTxn<'a> {
             )
             .with_detail("ROW triggers with transition tables are not supported on partitions."));
         }
-        self.check_partition_bound(child, &crel.name, parent, &of.bound, &of.positions)?;
+        let default = self.check_partition_bound(child, &crel.name, parent, &of.bound, &of.positions)?;
         let text = of.bound.to_sql(&partition::key_types(&prel));
         // PG `CreateInheritance`: the child's columns and constraints must match the parent's.
         self.merge_into_existing(&crel, &prel, true)?;
@@ -303,7 +305,10 @@ impl<'a> CatalogTxn<'a> {
         self.clone_parent_indexes(parent, child, false)?;
         self.clone_row_triggers_to_partition(parent, child)?;
         self.clone_parent_foreign_keys(parent, child, false)?;
-        self.follow_up(FollowUp::ValidatePartitionRows { table: child, default_update: false });
+        self.follow_up(FollowUp::ValidatePartitionRows { table: child, default_update: false, attaching: true });
+        if let Some(default) = default {
+            self.follow_up(FollowUp::ValidatePartitionRows { table: default, default_update: true, attaching: true });
+        }
         Ok(())
     }
 
@@ -317,7 +322,7 @@ impl<'a> CatalogTxn<'a> {
         let mut suffix = String::new();
         let mut below = child;
         for table in tables {
-            let mut siblings: Vec<Oid> = partition::partitions_of(&snap, table)?.into_iter().map(|(c, _)| c).collect();
+            let mut siblings: Vec<Oid> = partition::all_partitions_of(&snap, table)?.into_iter().map(|(c, _)| c).collect();
             siblings.sort_unstable();
             let n = siblings.iter().position(|t| *t == below).map_or(1, |i| i + 1);
             suffix.insert_str(0, &format!("_{n}"));
@@ -519,55 +524,120 @@ impl<'a> CatalogTxn<'a> {
         }
     }
 
-    /// `DETACH PARTITION ... CONCURRENTLY`. With one writer the whole detach is atomic, so it never
-    /// stays pending; PostgreSQL still refuses it next to a default partition.
-    pub fn detach_partition_concurrently(&mut self, parent: Oid, child: Oid) -> Result<()> {
+    /// The relations of a DETACH PARTITION command.
+    fn detach_relations(&mut self, parent: Oid, child: Oid) -> Result<(Relation, Relation)> {
+        let par = self.partition_cmd_relation(parent, "DETACH PARTITION", &[RelKind::PartitionedTable])?;
         let snap = self.snapshot()?;
-        if crate::partition::partitions_of(&snap, parent)?.iter().any(|(_, bound)| bound.is_default()) {
+        let rel = snap.relation(child).cloned().ok_or_else(|| errors::cache_lookup_failed("relation", child))?;
+        Ok((par, rel))
+    }
+
+    fn require_partition(par: &Relation, rel: &Relation) -> Result<()> {
+        if rel.partition_of.as_ref().map(|(p, _)| *p) == Some(par.oid) {
+            return Ok(());
+        }
+        Err(PgError::new(
+            SqlState::UNDEFINED_TABLE,
+            format!("relation \"{}\" is not a partition of relation \"{}\"", rel.name, par.name),
+        ))
+    }
+
+    /// The first transaction of `DETACH PARTITION ... CONCURRENTLY` (PG `MarkInheritDetached`): queries no
+    /// longer read the partition, whose detach [`Self::finalize_detach_partition`] completes.
+    pub fn detach_partition_concurrently(&mut self, parent: Oid, child: Oid) -> Result<()> {
+        let (par, rel) = self.detach_relations(parent, child)?;
+        let snap = self.snapshot()?;
+        let partitions = partition::all_partitions_of(&snap, parent)?;
+        if partitions.iter().any(|(_, bound)| bound.is_default()) {
             return Err(PgError::new(
                 SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
                 "cannot detach partitions concurrently when a default partition exists",
             ));
         }
-        self.detach_partition(parent, child)
+        if let Some(pending) = partitions.iter().filter_map(|(p, _)| snap.relation(*p)).find(|r| r.detach_pending) {
+            let schema = snap.namespace(par.namespace).map(|n| n.name.clone()).unwrap_or_default();
+            return Err(PgError::new(
+                SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                format!(
+                    "partition \"{}\" already pending detach in partitioned table \"{schema}.{}\"",
+                    pending.name, par.name
+                ),
+            )
+            .with_hint(FINALIZE_HINT));
+        }
+        Self::require_partition(&par, &rel)?;
+        self.check_partition_removal(parent, child, &rel.name)?;
+        self.update_relation(child, |r| {
+            r.detach_pending = true;
+            Ok(())
+        })
     }
 
-    /// `DETACH PARTITION ... FINALIZE`: there is never a pending detach to complete.
+    /// `DETACH PARTITION ... FINALIZE`, and the second transaction of a concurrent detach.
     pub fn finalize_detach_partition(&mut self, parent: Oid, child: Oid) -> Result<()> {
-        let par = self.partition_cmd_relation(parent, "DETACH PARTITION", &[RelKind::PartitionedTable])?;
-        let rel = self
-            .snapshot()?
-            .relation(child)
-            .cloned()
-            .ok_or_else(|| errors::cache_lookup_failed("relation", child))?;
-        if rel.partition_of.as_ref().map(|(p, _)| *p) != Some(parent) {
+        let (par, rel) = self.detach_relations(parent, child)?;
+        Self::require_partition(&par, &rel)?;
+        if !rel.detach_pending {
             return Err(PgError::new(
-                SqlState::UNDEFINED_TABLE,
-                format!("relation \"{}\" is not a partition of relation \"{}\"", rel.name, par.name),
-            ));
+                SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                format!("cannot complete detaching partition \"{}\"", rel.name),
+            )
+            .with_detail("There's no pending concurrent detach."));
         }
-        Err(PgError::new(
-            SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
-            format!("cannot complete detaching partition \"{}\"", rel.name),
-        )
-        .with_detail("There's no pending concurrent detach."))
+        self.require_columns_of(&par, &rel)?;
+        self.remove_partition(&par, child)
     }
 
     /// `ALTER TABLE parent DETACH PARTITION child` (PG `ATExecDetachPartition`).
     pub fn detach_partition(&mut self, parent: Oid, child: Oid) -> Result<()> {
-        let par = self.partition_cmd_relation(parent, "DETACH PARTITION", &[RelKind::PartitionedTable])?;
-        let rel = self
-            .snapshot()?
-            .relation(child)
-            .cloned()
-            .ok_or_else(|| errors::cache_lookup_failed("relation", child))?;
-        if rel.partition_of.as_ref().map(|(p, _)| *p) != Some(parent) {
+        let (par, rel) = self.detach_relations(parent, child)?;
+        Self::require_partition(&par, &rel)?;
+        if rel.detach_pending {
             return Err(PgError::new(
-                SqlState::UNDEFINED_TABLE,
-                format!("relation \"{}\" is not a partition of relation \"{}\"", rel.name, par.name),
-            ));
+                SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                format!("cannot detach partition \"{}\"", rel.name),
+            )
+            .with_detail("The partition is being detached concurrently or has an unfinished detach.")
+            .with_hint(FINALIZE_HINT));
         }
         self.check_partition_removal(parent, child, &rel.name)?;
+        self.remove_partition(&par, child)
+    }
+
+    /// PG `ATPrepCmd`: a partition whose detach is pending can only be detached.
+    pub fn require_no_pending_detach(&mut self, table: Oid) -> Result<()> {
+        match self.data().relations.get(&table).filter(|r| r.detach_pending) {
+            None => Ok(()),
+            Some(rel) => Err(PgError::new(
+                SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                format!("cannot alter partition \"{}\" with an incomplete detach", rel.name),
+            )
+            .with_hint(FINALIZE_HINT)),
+        }
+    }
+
+    /// The partition has every column of its parent, unless the parent got one while the detach was pending
+    /// (PG `RemoveInheritance`, which maps the columns by name).
+    fn require_columns_of(&mut self, par: &Relation, child: &Relation) -> Result<()> {
+        let env = self.env()?;
+        for column in par.columns.iter().filter(|c| !c.dropped) {
+            let own = child.column_by_name(&column.name);
+            let problem = match own {
+                None => "does not exist in",
+                Some(own) if own.type_id != column.type_id => {
+                    "does not match corresponding attribute of"
+                }
+                Some(_) => continue,
+            };
+            let (outer, inner) = (format_type(&env, par.rowtype, -1)?, format_type(&env, child.rowtype, -1)?);
+            return Err(PgError::new(SqlState::DATATYPE_MISMATCH, "could not convert row type")
+                .with_detail(format!("Attribute \"{}\" of type {outer} {problem} type {inner}.", column.name)));
+        }
+        Ok(())
+    }
+
+    /// Make partition `child` of `par` a table of its own (PG `DetachPartitionFinalize`).
+    fn remove_partition(&mut self, par: &Relation, child: Oid) -> Result<()> {
         let constraints: Vec<Oid> =
             self.snapshot()?.constraints_of(child).into_iter().filter(|k| k.inh_count > 0).map(|k| k.oid).collect();
         for oid in constraints {
@@ -598,8 +668,9 @@ impl<'a> CatalogTxn<'a> {
                 c.inh_count = 0;
                 c.is_local = true;
             }
-            r.inherits.retain(|p| *p != parent);
+            r.inherits.retain(|p| *p != par.oid);
             r.partition_of = None;
+            r.detach_pending = false;
             Ok(())
         })
     }
@@ -698,6 +769,7 @@ mod tests {
             in_roles: Vec::new(),
             members: Vec::new(),
             admins: Vec::new(),
+            self_grant: None,
         };
         let (_, env) = testing::run(&mut kv, &env, |t| {
             let user = t.create_role(&role)?;

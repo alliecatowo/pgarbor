@@ -234,6 +234,39 @@ pub fn mark_only_relations(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
 }
 
 /// `PARTITION OF parent ( ... )` column entries get a placeholder type (module docs).
+/// `ALTER TABLE [IF EXISTS] [ONLY] name *` (gram.y `relation_expr`): the `*` asks for the inheritance
+/// descendants, which ALTER TABLE includes by default, so the `*` is removed. sqlparser has no such form.
+pub fn strip_alter_table_descendants(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
+    let word = |k: usize| sig.get(k).and_then(|&i| bare(&toks[i].token));
+    if word(0).as_deref() != Some("ALTER") || word(1).as_deref() != Some("TABLE") {
+        return toks;
+    }
+    let mut k = 2;
+    if word(k).as_deref() == Some("IF") && word(k + 1).as_deref() == Some("EXISTS") {
+        k += 2;
+    }
+    if word(k).as_deref() == Some("ONLY") {
+        return toks;
+    }
+    // The name: identifiers joined by periods.
+    loop {
+        match sig.get(k).map(|&i| &toks[i].token) {
+            Some(Token::Word(_)) => k += 1,
+            _ => return toks,
+        }
+        if !matches!(sig.get(k).map(|&i| &toks[i].token), Some(Token::Period)) {
+            break;
+        }
+        k += 1;
+    }
+    if !matches!(sig.get(k).map(|&i| &toks[i].token), Some(Token::Mul)) {
+        return toks;
+    }
+    let drop = sig[k];
+    toks.into_iter().enumerate().filter(|(i, _)| *i != drop).map(|(_, t)| t).collect()
+}
+
 pub fn partition_column_types(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
     let word = |k: usize| sig.get(k).and_then(|&i| bare(&toks[i].token));
@@ -356,6 +389,11 @@ mod tests {
         }
         text("UPDATE u SET a = 1, b = c * d FROM v, w *");
         text("INSERT INTO t SELECT * FROM s ON CONFLICT (a) DO UPDATE SET a = 1, b = c * d");
+    }
+
+    #[test]
+    fn alter_table_descendant_star_is_the_default() {
+        assert_eq!(text("ALTER TABLE e_star* RENAME COLUMN e TO ee"), text("ALTER TABLE e_star RENAME COLUMN e TO ee"));
     }
 
     #[test]

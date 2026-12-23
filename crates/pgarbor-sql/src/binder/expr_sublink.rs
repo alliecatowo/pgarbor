@@ -237,6 +237,8 @@ fn sublink_clause_name(clause: ExprClause) -> &'static str {
         ExprClause::PolicyExpression => "policy expression",
         ExprClause::TriggerWhen => "trigger WHEN condition",
         ExprClause::AlterColumnType => "transform expression",
+        // The sub-link check says the singular where the other messages of this clause say the plural.
+        ExprClause::Other("partition key expressions") => "partition key expression",
         other => other.name(),
     }
 }

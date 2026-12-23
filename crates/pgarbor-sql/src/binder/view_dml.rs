@@ -926,8 +926,11 @@ pub fn rewrite_insert(b: &mut Binder, ins: &mut BoundInsert) -> Result<()> {
     let view_columns: Vec<String> = view.columns.iter().map(|c| c.name.clone()).collect();
     rewrite_on_conflict(b, &info, &view_columns, &tt, ins)?;
     let mut cols = Vec::with_capacity(ins.columns.len());
+    // The view's own default of each written column: it is the value `DEFAULT` stands for.
+    let mut view_defaults = Vec::with_capacity(ins.columns.len());
     for a in &ins.columns {
         cols.push(map_attnum(&info, *a)?);
+        view_defaults.push(ins.target.column(*a).and_then(|c| c.default.clone()));
     }
     ins.columns = cols;
     if let InsertSource::Values(rows) = &mut ins.source {
@@ -938,7 +941,11 @@ pub fn rewrite_insert(b: &mut Binder, ins: &mut BoundInsert) -> Result<()> {
             }
             // The base table's identity / generated column rules apply to what the view passes down.
             if row.len() == ins.columns.len() {
-                for (cell, attnum) in row.iter_mut().zip(ins.columns.iter()) {
+                for ((cell, attnum), view_default) in row.iter_mut().zip(ins.columns.iter()).zip(&view_defaults) {
+                    // A view default is a supplied value to the column underneath, which may refuse it.
+                    if let (ExprKind::SetToDefault { .. }, Some(value)) = (&cell.kind, view_default) {
+                        super::insert::bind_value_cell(&tt, *attnum, value.clone(), ins.overriding)?;
+                    }
                     let e = std::mem::replace(cell, BoundExpr::bool_const(false));
                     *cell = super::insert::bind_value_cell(&tt, *attnum, e, ins.overriding)?;
                 }

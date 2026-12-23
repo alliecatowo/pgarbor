@@ -221,7 +221,9 @@ pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResu
             let role = *role;
             let mut changes = changes.clone();
             let role_name = cx.se.env.snapshot().role_name(role).unwrap_or_default().to_string();
-            changes.password = changes.password.take().map(|p| p.map(|p| crate::role_password::encrypt_password_for(&cx.se, &p, &role_name)));
+            if let Some(Some(p)) = &mut changes.password {
+                *p = crate::role_password::encrypt_password_for(cx, p, &role_name)?;
+            }
             run_plain(cx, |d| d.alter_role(role, &changes))?;
         }
         AlterAction::RenameRole { role, new_name } => {

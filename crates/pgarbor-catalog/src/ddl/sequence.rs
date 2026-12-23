@@ -42,6 +42,7 @@
 //! `errors::sequence_schema_mismatch`); `OWNED BY NONE` = `None`. Sequence kind `Sequence::identity`
 //! = false, `owned_by` set => AUTO dependency on the column (serial semantics).
 use super::spec::*;
+use crate::builtin::{BOOTSTRAP_SUPERUSER, SYSTEM_RELS};
 use crate::errors;
 use crate::model::*;
 use crate::txn::CatalogTxn;
@@ -326,6 +327,15 @@ impl<'a> CatalogTxn<'a> {
             (seq.name.as_str(), "sequences")
         } else if let Some(idx) = data.indexes.get(&table) {
             (idx.name.as_str(), "indexes")
+        } else if let Some(rel) = SYSTEM_RELS.iter().find(|r| r.oid == table) {
+            if rel.kind == b'i' {
+                (rel.name, "indexes")
+            } else if seq_owner != BOOTSTRAP_SUPERUSER {
+                return Err(errors::sequence_owner_mismatch());
+            } else {
+                // A sequence is never made in pg_catalog, so the schemas differ.
+                return Err(errors::sequence_schema_mismatch());
+            }
         } else {
             return Err(errors::cache_lookup_failed("relation", table));
         };

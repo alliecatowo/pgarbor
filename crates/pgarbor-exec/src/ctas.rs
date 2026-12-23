@@ -39,7 +39,7 @@ use pgarbor_plan::context::{PlanContext, PlanOptions};
 use pgarbor_plan::explain_fmt::NodeActual;
 use pgarbor_plan::inline::FunctionInlining;
 use pgarbor_plan::plan::Plan;
-use pgarbor_sql::ir::BoundCreateTableAs;
+use pgarbor_sql::ir::{BoundCreateTableAs, BoundCreateView};
 use pgarbor_sql::{BindContext, BindSession};
 use pgarbor_types::{tuple, Datum, TypeId};
 use tempfile::SpooledTempFile;
@@ -201,6 +201,28 @@ pub fn analyze_create_table_as(
         .ok_or_else(|| PgError::internal("EXPLAIN ANALYZE: operator statistics were not collected for the plan"))
 }
 
+/// `EXPLAIN ANALYZE CREATE MATERIALIZED VIEW`: create the view and fill it from the plan being explained,
+/// or only start that plan `WITH NO DATA`. The caller has set `collect_stats` and found the name free.
+pub fn analyze_create_matview(cx: &mut ExecContext, v: &BoundCreateView, plan: &Plan) -> Result<Vec<NodeActual>> {
+    let spec = &v.spec;
+    let (_, outcome) = crate::ddl_driver::run_ddl(cx, |ddl| ddl.create_view(spec))?;
+    let mut relation = None;
+    for follow_up in &outcome.follow_ups {
+        match follow_up {
+            pgarbor_catalog::FollowUp::PopulateMatView { relation: oid } => relation = Some(*oid),
+            other => crate::ddl_followup::run_followups(cx, std::slice::from_ref(other), None, &[])?,
+        }
+    }
+    let actuals = match relation {
+        Some(oid) => {
+            let td = tabledesc::table_desc(&*cx, oid)?;
+            insert_query_rows(&mut *cx, plan, &td, None)?.1
+        }
+        None => open_plan(plan, cx)?.actuals(),
+    };
+    actuals.ok_or_else(|| PgError::internal("EXPLAIN ANALYZE: operator statistics were not collected for the plan"))
+}
+
 /// `REFRESH MATERIALIZED VIEW` data step and the population after `CREATE MATERIALIZED VIEW ... WITH
 /// DATA` (module docs). Returns the number of rows stored.
 pub fn populate_matview(cx: &mut ExecContext, relation: Oid) -> Result<u64> {
@@ -295,6 +317,21 @@ fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<(
             None
         };
 
+        // PG looks for the index to match rows by after the query has run, which may have dropped it.
+        if concurrently {
+            let now = tabledesc::table_desc(&*cx, relation)?;
+            let usable = now.indexes.iter().any(|i| {
+                i.unique && !i.deferrable && i.valid && i.predicate.is_none() && i.keys.iter().all(|k| k.column.is_some())
+            });
+            if !usable {
+                let name = cx.se.env.snapshot().relation(relation).map(|r| r.name.clone()).unwrap_or_default();
+                return Err(PgError::new(
+                    SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    format!("could not find suitable unique index on materialized view \"{name}\""),
+                ));
+            }
+        }
+
         // Remove the old contents: heap rows, then the entries of every index of the matview.
         {
             let mut rt = Runtime::default();
@@ -311,20 +348,20 @@ fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<(
             }
         }
 
-        // Btree indexes are filled row by row. The other methods are built from the finished rows, as
-        // PG's rebuild does, so that predicates and expressions run once and the build counts the
-        // entries. CONCURRENTLY changes rows in place instead and keeps those indexes up to date,
-        // except that BRIN summarizes ranges of finished rows.
-        let mut load = (*td).clone();
-        load.indexes.retain(|i| concurrently || i.method == IndexMethod::Btree);
         let distinct = concurrently.then(HashSet::new);
+        // A plain REFRESH builds the indexes after the rows are in, as PG's rebuild of the new heap
+        // does, so duplicates are reported by the index build. CONCURRENTLY keeps them as it goes.
+        let mut load = (*td).clone();
+        if !concurrently {
+            load.indexes.clear();
+        }
         let (n, _) = match pinned_rows {
             Some(mut rows) => insert_batches(cx, &load, distinct, |_| rows.next_batch(FETCH_BATCH)).map(|n| (n, None))?,
             None => insert_query_rows(cx, &plan, &load, distinct)?,
         };
+        // BRIN summarizes ranges of finished rows even when the others were kept row by row.
         let mut built = Vec::new();
-        let finished = |m| m == IndexMethod::Brin || (!concurrently && m != IndexMethod::Btree);
-        for idx in td.indexes.iter().filter(|i| finished(i.method)) {
+        for idx in td.indexes.iter().filter(|i| !concurrently || i.method == IndexMethod::Brin) {
             let mut rt = Runtime::default();
             built.push(crate::index_maint::build_index(&mut Executor::new(&mut rt, &mut *cx), &td, idx)?);
         }

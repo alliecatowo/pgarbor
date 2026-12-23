@@ -16,7 +16,7 @@
 //! | `RestartSequence{sequence, value}` | `seq_restart(oid, value)` |
 //! | `PopulateMatView{relation}` | `ctas::populate_matview(cx, relation)` |
 //! | `ConformComposite{..}` | rewrite the stored values of a composite type to its new attribute list |
-//! | `RequireEmptyTable{table, attnum, type_oid, origin_table}` | if the table has any row -> `pgarbor_catalog::errors::cannot_alter_type_column_uses_it(..)` (0A000) |
+//! | `Refuse(error)` | fail with `error` |
 //! Validation scans run under the DDL's relation lock; they read the transaction view and take no row
 //! locks. Every loop polls `check_interrupts` per 1024 rows.
 //!
@@ -32,12 +32,14 @@
 //! same rowid (`rowstore::write_row`) after validating NOT NULL and CHECK; constraint failures abort the
 //! statement. Finally rebuild ALL indexes of the table: `delete_relation_data(index)` for each, then
 //! `index_maint::build_index`. Dropped columns stay NULL slots.
+use std::rc::Rc;
+
 use pgarbor_core::later::StorageChange;
 use pgarbor_catalog::model::common::StoredExpr;
-use pgarbor_catalog::errors::{cannot_alter_table_column_uses_row_type, cannot_alter_type_column_uses_it};
 use pgarbor_catalog::FollowUp;
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_core::sequence::SequenceParams;
+use pgarbor_sql::binder::target_table::type_default_of;
 use pgarbor_sql::ir::BoundExpr;
 use pgarbor_types::range::{range_subtype_of, Range};
 use pgarbor_types::registry::base_type;
@@ -53,16 +55,17 @@ use crate::fk;
 use crate::index_maint;
 use crate::rowstore::{self, HeapCursor};
 use crate::runtime::{Executor, Runtime};
-use crate::tabledesc;
+use crate::tabledesc::{self, TableDesc};
 
 /// How a column of a rewritten table obtains its new value (module docs).
 // CONTRACT
 #[derive(Clone, Debug)]
 pub enum ColumnRewrite {
     /// `ALTER COLUMN TYPE ... USING expr` (expr over the OLD row, result already of the new type).
-    /// `old_missing`: the column's missing-value text and OLD type before the type change, so that rows
-    /// stored before an earlier ADD COLUMN still yield their fast default to `expr`.
-    Using { attnum: i16, expr: BoundExpr, old_missing: Option<(String, TypeId)> },
+    Using { attnum: i16, expr: BoundExpr },
+    /// The table before the statement. USING expressions read rows in this layout: columns the statement
+    /// drops still have values, and a short row yields the missing value of the old type.
+    OldRows(Rc<TableDesc>),
     /// ADD COLUMN with a volatile DEFAULT: evaluate the column default for every existing row.
     FromDefault { attnum: i16 },
     /// STORED generated column added/changed: evaluate its generation expression.
@@ -72,16 +75,15 @@ pub enum ColumnRewrite {
 /// PG `tab->rewrite`: AT_REWRITE_DEFAULT_VAL (2) for an added volatile default or a generated column,
 /// with AT_REWRITE_COLUMN_REWRITE (4) for a changed type: one statement may give both.
 fn rewrite_reason(rewrites: &[ColumnRewrite]) -> i32 {
-    if rewrites.is_empty() {
-        return 4;
-    }
-    rewrites.iter().fold(0, |reason, r| {
+    let reason = rewrites.iter().fold(0, |reason, r| {
         reason
             | match r {
                 ColumnRewrite::FromDefault { .. } | ColumnRewrite::Generated { .. } => 2,
                 ColumnRewrite::Using { .. } => 4,
+                ColumnRewrite::OldRows(_) => 0,
             }
-    })
+    });
+    if reason == 0 { 4 } else { reason }
 }
 
 /// Execute `follow_ups` in order (module docs). `rewrites` applies to every `RewriteTable` among them
@@ -138,6 +140,8 @@ pub(crate) fn run_followups_by_table(
                     rewrites.iter().filter(|(t, _)| t == table).map(|(_, r)| r.clone()).collect();
                 crate::event_trigger::table_rewrite(&mut *cx, *table, rewrite_reason(&rw))?;
                 let built = rewrite_table(&mut *cx, *table, &rw)?;
+                forget_missing_values(&mut *cx, *table)?;
+                crate::utility::rewritten(&mut *cx, *table)?;
                 sizes::record_rewrite(&mut *cx, *table, &built)?;
             }
             FollowUp::BuildIndex { index, table } => {
@@ -158,6 +162,21 @@ pub(crate) fn run_followups_by_table(
     Ok(())
 }
 
+/// Every row of the rewritten `table` has a value of its own in each column (PG `RelationClearMissing`).
+fn forget_missing_values(cx: &mut ExecContext, table: Oid) -> Result<()> {
+    let rel = cx.se.env.snapshot().relation(table).ok_or_else(|| error::relation_vanished(table))?;
+    if rel.columns.iter().all(|c| c.missing_value.is_none()) {
+        return Ok(());
+    }
+    crate::ddl_driver::run_ddl(cx, |ddl| {
+        ddl.update_relation(table, |r| {
+            r.columns.iter_mut().for_each(|c| c.missing_value = None);
+            Ok(())
+        })
+    })
+    .map(|_| ())
+}
+
 /// The table whose rows the follow-up reads.
 fn scanned_table(follow_up: &FollowUp) -> Option<Oid> {
     match follow_up {
@@ -167,7 +186,6 @@ fn scanned_table(follow_up: &FollowUp) -> Option<Oid> {
         | FollowUp::ValidateCheck { table, .. }
         | FollowUp::ValidateForeignKey { table, .. }
         | FollowUp::CheckPartitionRemoval { table, .. }
-        | FollowUp::RequireEmptyTable { table, .. }
         | FollowUp::ValidatePartitionRows { table, .. }
         | FollowUp::ConformComposite { table, .. } => Some(*table),
         _ => None,
@@ -250,27 +268,9 @@ fn run_one(ex: &mut Executor, fu: &FollowUp) -> Result<()> {
         FollowUp::RestartSequence { sequence, value } => {
             ex.txn().seq_restart(*sequence, *value)?;
         }
-        FollowUp::RequireEmptyTable { table, attnum, type_oid, origin_table } => {
-            let td = tabledesc::build_table_desc(ex.se(), *table)?;
-            let mut cursor = HeapCursor::new(*table);
-            if cursor.next(ex, &td, None)?.is_some() {
-                let col = td.col(*attnum).ok_or_else(|| {
-                    PgError::internal(format!("attnum {attnum} of relation {table} does not exist"))
-                })?;
-                let type_name = match ex.se().env.type_info(*type_oid) {
-                    Some(t) => t.name.into_owned(),
-                    None => return Err(PgError::internal(format!("cache lookup failed for type {type_oid}"))),
-                };
-                let qualified = format!("{}.{}", td.name, col.name);
-                return Err(if *origin_table {
-                    cannot_alter_table_column_uses_row_type(&type_name, &qualified)
-                } else {
-                    cannot_alter_type_column_uses_it(&type_name, &qualified)
-                });
-            }
-        }
-        FollowUp::ValidatePartitionRows { table, default_update } => {
-            validate_partition_rows(ex, *table, *default_update)?;
+        FollowUp::Refuse(error) => return Err(error.as_ref().clone()),
+        FollowUp::ValidatePartitionRows { table, default_update, attaching } => {
+            validate_partition_rows(ex, *table, *default_update, *attaching)?;
         }
         FollowUp::ConformComposite { table, attnum, type_oid, old_dropped, new_dropped } => {
             conform_composite(ex, *table, *attnum, &CompositeShape { type_oid: *type_oid, old_dropped, new_dropped })?;
@@ -293,15 +293,13 @@ enum RewriteStep {
 fn rewrite_table_in(ex: &mut Executor, table: Oid, rewrites: &[ColumnRewrite]) -> Result<Vec<BuiltIndex>> {
     // Bind every default / generation expression of the NEW catalog once.
     let mut steps: Vec<RewriteStep> = Vec::with_capacity(rewrites.len());
-    let mut old_missings: Vec<(i16, Datum)> = Vec::new();
+    let mut old_rows: Option<&TableDesc> = None;
     for rw in rewrites {
         match rw {
-            ColumnRewrite::Using { attnum, expr, old_missing } => {
+            ColumnRewrite::OldRows(td) => old_rows = Some(td),
+            ColumnRewrite::Using { attnum, expr } => {
                 // The USING expression is bound over the table (rt_index 1): make it executable over the old row.
                 let expr = tabledesc::columns_to_input_refs(expr.clone())?;
-                if let Some((text, old_ty)) = old_missing {
-                    old_missings.push((*attnum, pgarbor_types::io::input(&ex.se().io_ctx(), *old_ty, text)?));
-                }
                 steps.push(RewriteStep::Using { attnum: *attnum, expr });
             }
             ColumnRewrite::FromDefault { attnum } => {
@@ -324,13 +322,6 @@ fn rewrite_table_in(ex: &mut Executor, table: Oid, rewrites: &[ColumnRewrite]) -
         crate::ddl_driver::run_ddl(ex.cx, |ddl| invalid.iter().try_for_each(|index| ddl.set_index_valid(*index, true)))?;
     }
     let mut td = tabledesc::build_table_desc(ex.se(), table)?;
-    // Short rows (stored before an ADD COLUMN) complete with the OLD type's missing value.
-    for (attnum, datum) in old_missings {
-        let slot = slot_index(attnum)?;
-        if let Some(c) = td.cols.get_mut(slot) {
-            c.missing = Some(datum);
-        }
-    }
     // A rewrite does not validate a NOT VALID not-null constraint: old NULLs stay (PG `ATRewriteTable`).
     let unvalidated: Vec<i16> = ex
         .se()
@@ -351,9 +342,9 @@ fn rewrite_table_in(ex: &mut Executor, table: Oid, rewrites: &[ColumnRewrite]) -
     rowstore::renumber_rows(ex, table)?;
     let mut cursor = HeapCursor::new(table);
     let mut counter: u32 = 0;
-    while let Some((rowid, version, old)) = cursor.next_version(ex, &td, None)? {
+    while let Some((rowid, version, old)) = cursor.next_version(ex, old_rows.unwrap_or(&td), None)? {
         ex.tick(&mut counter)?;
-        let mut new_row: Vec<Datum> = old.clone();
+        let mut new_row: Vec<Datum> = td.complete_row(old.clone());
         for step in &steps {
             match step {
                 RewriteStep::Using { attnum, expr } => {
@@ -511,6 +502,12 @@ fn sequence_params(se: &SessionEnv, oid: Oid) -> Result<SequenceParams> {
 
 /// Bound expression of the default (or generation expression) of column `attnum` of `rel` in the
 /// session's catalog, executable over a table row. `None` when the column has no default.
+fn type_default(se: &SessionEnv, ty: Oid) -> Option<StoredExpr> {
+    let null = || StoredExpr { sql: "NULL".to_string(), ..StoredExpr::default() };
+    let is_domain = se.env.type_info(ty).is_some_and(|t| t.is_domain());
+    type_default_of(se.env.snapshot(), ty).or_else(|| is_domain.then(null))
+}
+
 fn column_expr(se: &SessionEnv, rel: Oid, attnum: i16) -> Result<Option<BoundExpr>> {
     let snap = se.env.snapshot();
     let relation = snap.relation(rel).ok_or_else(|| error::relation_vanished(rel))?;
@@ -526,7 +523,11 @@ fn column_expr(se: &SessionEnv, rel: Oid, attnum: i16) -> Result<Option<BoundExp
                 let qualified = format!("{}.{}", pgarbor_types::text::format::quote_identifier(&schema.name)?, pgarbor_types::text::format::quote_identifier(&seq.name)?);
                 StoredExpr { sql: format!("nextval('{}'::regclass)", qualified.replace('\'', "''")), ..StoredExpr::default() }
             }
-            None => return Ok(None),
+            // The type's own default, or NULL, which a domain may refuse.
+            None => match column.and_then(|c| type_default(se, c.type_id.oid)) {
+                Some(default) => default,
+                None => return Ok(None),
+            },
         },
     };
     let (name, ty) = relation
@@ -717,7 +718,7 @@ mod tests {
 
 /// `FollowUp::ValidatePartitionRows`: every row stored under `table` (itself or, when partitioned,
 /// its leaves) must satisfy `table`'s partition constraint as the catalog now describes it.
-fn validate_partition_rows(ex: &mut Executor, table: Oid, default_update: bool) -> Result<()> {
+fn validate_partition_rows(ex: &mut Executor, table: Oid, default_update: bool, attaching: bool) -> Result<()> {
     let snap = ex.se().env.snapshot().clone();
     let ttd = tabledesc::table_desc(&*ex.cx, table)?;
     for member in snap.inheritance_tree(table) {
@@ -732,12 +733,13 @@ fn validate_partition_rows(ex: &mut Executor, table: Oid, default_update: bool) 
             ex.tick(&mut counter)?;
             let row = crate::partition::convert_row(&mtd, &ttd, &row);
             if !crate::partition::check_partition_constraint(ex, &ttd, &row)? {
+                let named = if attaching { &mtd } else { &ttd };
                 let msg = if default_update {
-                    format!("updated partition constraint for default partition \"{}\" would be violated by some row", ttd.name)
+                    format!("updated partition constraint for default partition \"{}\" would be violated by some row", named.name)
                 } else {
-                    format!("partition constraint of relation \"{}\" is violated by some row", ttd.name)
+                    format!("partition constraint of relation \"{}\" is violated by some row", named.name)
                 };
-                return Err(PgError::new(pgarbor_common::SqlState::CHECK_VIOLATION, msg).with_table(&ttd.schema, &ttd.name));
+                return Err(PgError::new(pgarbor_common::SqlState::CHECK_VIOLATION, msg).with_table(&named.schema, &named.name));
             }
         }
     }

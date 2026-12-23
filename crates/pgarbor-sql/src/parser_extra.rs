@@ -200,6 +200,7 @@ pub fn parse_extra(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<ExtraS
             Known::AlterTableOptions => parse_alter_table_options(&mut cx),
             Known::AlterTableCluster => parse_alter_table_cluster(&mut cx),
             Known::AlterTableInherit => parse_alter_table_inherit(&mut cx),
+            Known::AlterTableOf => parse_alter_table_of(&mut cx),
             Known::CreateExtension => parse_create_extension_unsupported(&mut cx),
             Known::AlterIndexColumn => parse_alter_index_column(&mut cx),
             Known::AlterIndexRename => parse_alter_index_rename(&mut cx),
@@ -258,6 +259,8 @@ enum Known {
     /// `ALTER TABLE [IF EXISTS] [ONLY] name CLUSTER ON idx` / `SET WITHOUT CLUSTER`.
     AlterTableCluster,
     AlterTableInherit,
+    /// `ALTER TABLE [IF EXISTS] [ONLY] name OF type` / `NOT OF`.
+    AlterTableOf,
     /// `CREATE EXTENSION [IF NOT EXISTS] name` followed by options without `WITH` (always 0A000 after parsing).
     CreateExtension,
     /// `ALTER INDEX [IF EXISTS] name ALTER [COLUMN] {column|n} SET STATISTICS n` (always 0A000 after parsing).
@@ -407,6 +410,9 @@ fn route_special(head: &[String]) -> Option<Known> {
             return Some(Known::AlterRole);
         }
     }
+    if at(head, 0, "ALTER") && at(head, 1, "GROUP") {
+        return Some(Known::AlterRole);
+    }
     // `PREPARE transaction AS ...` and `PREPARE transaction (types) AS ...` name a prepared statement.
     if at(head, 0, "PREPARE") && at(head, 1, "TRANSACTION") && !at(head, 2, "AS") && !at(head, 2, "(") {
         return Some(Known::TwoPhase);
@@ -501,7 +507,7 @@ fn route_alter_target(tokens: &[TokenWithSpan]) -> Option<Known> {
         i += 1;
     }
     // `name *` (the descendants too, which is the default).
-    if kind == "TABLE" && matches!(sig.get(i), Some(Token::Mul)) && matches!(word(i + 1).as_deref(), Some("INHERIT" | "NO")) {
+    if kind == "TABLE" && matches!(sig.get(i), Some(Token::Mul)) && matches!(word(i + 1).as_deref(), Some("INHERIT" | "NO" | "OF" | "NOT")) {
         i += 1;
     }
     let lparen = matches!(sig.get(i + 1), Some(Token::LParen));
@@ -531,6 +537,8 @@ fn route_alter_target(tokens: &[TokenWithSpan]) -> Option<Known> {
         ("TABLE", Some("RESET")) if lparen => Some(Known::AlterTableOptions),
         ("TABLE", Some("INHERIT")) if !listed => Some(Known::AlterTableInherit),
         ("TABLE", Some("NO")) if is(i + 1, "INHERIT") && !listed => Some(Known::AlterTableInherit),
+        ("TABLE", Some("OF")) => Some(Known::AlterTableOf),
+        ("TABLE", Some("NOT")) if is(i + 1, "OF") => Some(Known::AlterTableOf),
         // In a list of subcommands they are rewritten for the general ALTER TABLE parser instead.
         ("TABLE", Some("CLUSTER")) if is(i + 1, "ON") && !listed => Some(Known::AlterTableCluster),
         ("TABLE", Some("SET")) if is(i + 1, "WITHOUT") && is(i + 2, "CLUSTER") && !listed => {
@@ -1913,6 +1921,9 @@ fn parse_create_role(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
 /// `ALTER {ROLE|USER} {RoleSpec | ALL} [IN DATABASE name] SetResetClause`.
 fn parse_alter_role(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     cx.expect_word("ALTER")?;
+    if cx.word("GROUP") {
+        return parse_alter_group(cx);
+    }
     if !cx.word("ROLE") {
         cx.expect_word("USER")?;
     }
@@ -1938,7 +1949,28 @@ fn parse_alter_role(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     cx.word("WITH");
     let options = role_options(cx, false)?;
     cx.finish()?;
-    Ok(ExtraStatement::AlterRole { name, options })
+    Ok(ExtraStatement::AlterRole { name, options, drop_members: false })
+}
+
+/// PG `AlterGroupStmt` and the GROUP form of `RenameStmt`, after `ALTER GROUP`.
+fn parse_alter_group(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
+    let name = role_spec(cx)?;
+    if cx.word("RENAME") {
+        cx.expect_word("TO")?;
+        let new_name = role_spec(cx)?;
+        cx.finish()?;
+        return Ok(ExtraStatement::RenameGroup { name, new_name });
+    }
+    let drop_members = !cx.word("ADD");
+    if drop_members {
+        cx.expect_word("DROP")?;
+    }
+    cx.expect_word("USER")?;
+    let pos = cx.src.pos_of_span(cx.peek().span);
+    let members = role_list(cx)?;
+    cx.finish()?;
+    let options = vec![RoleOptionItem { option: RoleOptionAst::RoleMembers(members), pos }];
+    Ok(ExtraStatement::AlterRole { name, options, drop_members })
 }
 
 /// PG `SignedIconst` as `i32`: optional sign, then an integer token that fits `int` (a larger one
@@ -2166,6 +2198,13 @@ fn seq_options(cx: &mut Cx<'_>, for_create: bool) -> Result<Parsed<Vec<SequenceO
 /// PG `AlterDomainStmt`: SET/DROP DEFAULT, SET/DROP NOT NULL, ADD [CONSTRAINT n] CHECK (expr)
 /// [NOT VALID], DROP CONSTRAINT [IF EXISTS], RENAME CONSTRAINT, VALIDATE CONSTRAINT, RENAME TO,
 /// OWNER TO, SET SCHEMA.
+/// `CHECK constraints cannot be marked ENFORCED` / `NOT ENFORCED` at the attribute, for ALTER DOMAIN.
+fn domain_check_enforceability_error(cx: &Cx<'_>, attr: &TokenWithSpan, what: &str) -> PgError {
+    let mut e = PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("CHECK constraints cannot be marked {what}"));
+    e.position = cx.src.pos_of_span(attr.span.clone());
+    e
+}
+
 fn parse_alter_domain(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     cx.expect_word("ALTER")?;
     cx.expect_word("DOMAIN")?;
@@ -2219,12 +2258,23 @@ fn parse_alter_domain(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
         cx.expect_token(&Token::LParen)?;
         let expr = cx.expr()?;
         cx.expect_token(&Token::RParen)?;
-        let not_valid = if cx.word("NOT") {
-            cx.expect_word("VALID")?;
-            true
-        } else {
-            false
-        };
+        // PG gram.y `processCASbits` without an `is_enforced` slot: a domain CHECK cannot be marked
+        // ENFORCED or NOT ENFORCED, and the error is reported at that attribute.
+        let mut not_valid = false;
+        loop {
+            let attr = cx.peek();
+            if cx.word("NOT") {
+                if cx.word("ENFORCED") {
+                    return Err(domain_check_enforceability_error(cx, &attr, "NOT ENFORCED"));
+                }
+                cx.expect_word("VALID")?;
+                not_valid = true;
+            } else if cx.word("ENFORCED") {
+                return Err(domain_check_enforceability_error(cx, &attr, "ENFORCED"));
+            } else {
+                break;
+            }
+        }
         AlterDomainAction::AddCheck { name: cname, expr, not_valid }
     } else if cx.word("RENAME") {
         if cx.word("CONSTRAINT") {
@@ -2301,6 +2351,12 @@ fn parse_create_database(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     cx.expect_word("CREATE")?;
     cx.expect_word("DATABASE")?;
     let name = cx.ident()?;
+    let options = createdb_options(cx)?;
+    Ok(ExtraStatement::CreateDatabase { name, options })
+}
+
+/// PG `[WITH] createdb_opt_list`, up to the end of the statement.
+fn createdb_options(cx: &mut Cx<'_>) -> Result<Vec<DatabaseOption>> {
     cx.word("WITH");
     let mut options = Vec::new();
     while !is_eof(&cx.peek()) {
@@ -2316,7 +2372,7 @@ fn parse_create_database(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
         let value = if cx.word("DEFAULT") { DatabaseOptionValue::Default } else { database_option_value(cx)? };
         options.push(DatabaseOption { name, value, pos });
     }
-    Ok(ExtraStatement::CreateDatabase { name, options })
+    Ok(options)
 }
 
 /// PG `AlterDatabaseStmt` (RENAME TO is `RenameStmt`, OWNER TO is `AlterOwnerStmt`), the
@@ -2345,51 +2401,10 @@ fn parse_alter_database(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
         cx.expect_word("VERSION")?;
         AlterDatabaseAction::RefreshCollationVersion
     } else {
-        match alterdb_options(cx)? {
-            Parsed::Value(a) => a,
-            Parsed::Unsupported(feature) => return Ok(unsupported(feature)),
-        }
+        AlterDatabaseAction::Options(createdb_options(cx)?)
     };
     cx.finish()?;
     Ok(ExtraStatement::AlterDatabase { name, action })
-}
-
-/// `[WITH] alterdb_opt_item*`: `CONNECTION LIMIT n`, `ALLOW_CONNECTIONS b`, `IS_TEMPLATE b`, each at
-/// most once, in any order. An empty list is accepted (PG `createdb_opt_list`).
-fn alterdb_options(cx: &mut Cx<'_>) -> Result<Parsed<AlterDatabaseAction>> {
-    cx.word("WITH");
-    let mut allow_connections: Option<bool> = None;
-    let mut connection_limit: Option<i32> = None;
-    let mut is_template: Option<bool> = None;
-    loop {
-        let t = cx.peek();
-        if cx.word("CONNECTION") {
-            cx.expect_word("LIMIT")?;
-            if connection_limit.is_some() {
-                return Err(conflicting(cx, &t));
-            }
-            cx.token(&Token::Eq);
-            if is_word(&cx.peek(), "DEFAULT") {
-                return Err(cx.fail_here());
-            }
-            connection_limit = Some(cx.signed_int()?);
-        } else if cx.word("ALLOW_CONNECTIONS") {
-            if allow_connections.is_some() {
-                return Err(conflicting(cx, &t));
-            }
-            cx.token(&Token::Eq);
-            allow_connections = Some(cx.bool_value("allow_connections")?);
-        } else if cx.word("IS_TEMPLATE") {
-            if is_template.is_some() {
-                return Err(conflicting(cx, &t));
-            }
-            cx.token(&Token::Eq);
-            is_template = Some(cx.bool_value("is_template")?);
-        } else {
-            break;
-        }
-    }
-    Ok(Parsed::Value(AlterDatabaseAction::Options { allow_connections, connection_limit, is_template }))
 }
 
 /// `ALTER MATERIALIZED VIEW [IF EXISTS] name action [, action ...]` (PG `AlterTableStmt` with
@@ -2722,6 +2737,26 @@ fn parse_alter_table_inherit(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     let parent = cx.object_name()?;
     cx.finish()?;
     Ok(ExtraStatement::AlterTableInherit { if_exists, name, parent, inherit })
+}
+
+/// `ALTER TABLE [IF EXISTS] [ONLY] name OF type` and `NOT OF` (PG `AT_AddOf`, `AT_DropOf`).
+fn parse_alter_table_of(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
+    cx.expect_word("ALTER")?;
+    cx.expect_word("TABLE")?;
+    let if_exists = parse_if_exists(cx)?;
+    let only = cx.word("ONLY");
+    let name = cx.object_name()?;
+    if !only && cx.peek().token == Token::Mul {
+        cx.p.next_token();
+    }
+    let drop = cx.word("NOT");
+    cx.expect_word("OF")?;
+    let of_type = if drop { None } else { Some(cx.object_name()?) };
+    if cx.peek().token == Token::Comma {
+        return Ok(unsupported("ALTER TABLE ... OF with other subcommands"));
+    }
+    cx.finish()?;
+    Ok(ExtraStatement::AlterTableOf { if_exists, name, of_type })
 }
 
 /// `CREATE EXTENSION [IF NOT EXISTS] name [WITH] {SCHEMA s | VERSION v | FROM v | CASCADE} ...`
@@ -3190,7 +3225,7 @@ mod tests {
         let db = |action| ExtraStatement::AlterDatabase { name: "d".into(), action };
         assert_eq!(
             ok("ALTER DATABASE d"),
-            db(AlterDatabaseAction::Options { allow_connections: None, connection_limit: None, is_template: None })
+            db(AlterDatabaseAction::Options(vec![]))
         );
         assert_eq!(ok("ALTER DATABASE d RESET ALL"), db(AlterDatabaseAction::Setting(RoutineSetting::ResetAll)));
         assert_eq!(
@@ -3887,6 +3922,12 @@ mod tests {
 
     #[test]
     fn alter_domain_forms() {
+        // PG: a domain CHECK cannot be marked ENFORCED, and the error is at the attribute.
+        let e = err("ALTER DOMAIN d ADD CONSTRAINT c CHECK (VALUE > 0) ENFORCED");
+        assert_eq!(e.message, "CHECK constraints cannot be marked ENFORCED");
+        assert_eq!(e.sqlstate.code(), "0A000");
+        let e = err("ALTER DOMAIN d ADD CONSTRAINT c CHECK (VALUE > 0) NOT ENFORCED");
+        assert_eq!(e.message, "CHECK constraints cannot be marked NOT ENFORCED");
         match ok("ALTER DOMAIN d ADD CONSTRAINT c CHECK (VALUE > 0) NOT VALID") {
             ExtraStatement::AlterDomain {
                 name: n,
@@ -3923,22 +3964,21 @@ mod tests {
             ok("ALTER DATABASE d WITH CONNECTION LIMIT -1 IS_TEMPLATE true"),
             ExtraStatement::AlterDatabase {
                 name: ident("d"),
-                action: AlterDatabaseAction::Options {
-                    allow_connections: None,
-                    connection_limit: Some(-1),
-                    is_template: Some(true),
-                },
+                action: AlterDatabaseAction::Options(vec![
+                    DatabaseOption { name: "connection_limit".into(), value: DatabaseOptionValue::Integer(-1), pos: Some(23) },
+                    DatabaseOption { name: "is_template".into(), value: DatabaseOptionValue::Text("true".into()), pos: Some(43) },
+                ]),
             }
         );
         assert_eq!(
             ok("ALTER DATABASE d ALLOW_CONNECTIONS off"),
             ExtraStatement::AlterDatabase {
                 name: ident("d"),
-                action: AlterDatabaseAction::Options {
-                    allow_connections: Some(false),
-                    connection_limit: None,
-                    is_template: None,
-                },
+                action: AlterDatabaseAction::Options(vec![DatabaseOption {
+                    name: "allow_connections".into(),
+                    value: DatabaseOptionValue::Text("off".into()),
+                    pos: Some(18),
+                }]),
             }
         );
         assert_eq!(
@@ -4177,7 +4217,7 @@ mod tests {
                 RoleOptionAst::Sysid,
             ]
         );
-        let ExtraStatement::AlterRole { name: n, options } = ok("alter role r connection limit +7 nologin") else {
+        let ExtraStatement::AlterRole { name: n, options, drop_members: false } = ok("alter role r connection limit +7 nologin") else {
             panic!("not an ALTER ROLE");
         };
         assert_eq!(n, ident("r"));

@@ -185,6 +185,9 @@ pub struct FuncCallExpr {
     pub input_collation: Oid,
     /// For pg_column_size, the argument originates from a physically stored table column.
     pub packed_arg: bool,
+    /// The `nextval` of an identity column's default (PG `NextValueExpr`): the right to insert
+    /// covers it, so the sequence's own privileges are not asked for.
+    pub identity_next: bool,
 }
 
 /// Operator application (unary: 1 arg; binary: 2). PG `OpExpr`.

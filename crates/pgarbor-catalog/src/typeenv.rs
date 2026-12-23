@@ -970,6 +970,10 @@ impl TypeEnv for CatalogEnv {
     }
     fn rowtype_inherits(&self, child: Oid, parent: Oid) -> bool {
         let snap = self.snapshot();
+        // A typed table's row is also a row of its type (PG `typeIsOfTypedTable`).
+        if snap.user_relations().into_iter().any(|r| r.rowtype == child && r.of_type == Some(parent)) {
+            return true;
+        }
         let mut relations = snap.user_relations().into_iter();
         let Some(top) = relations.find(|r| r.rowtype == parent) else { return false };
         let mut pending = snap.inheritance_children(top.oid);

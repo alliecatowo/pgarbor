@@ -27,6 +27,7 @@ use crate::snapshot::CatalogSnapshot;
 use crate::txn::CatalogTxn;
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
 use pgarbor_types::text::collate::TextCollation;
+use pgarbor_types::Datum;
 use pgarbor_types::text::encoding::is_supported_server_encoding;
 use pgarbor_types::text::icu_rules::{self, RuleCheck};
 
@@ -834,6 +835,22 @@ impl<'a> CatalogTxn<'a> {
             d.tablespace = tablespace;
             Ok(())
         })
+    }
+
+    /// A superuser's `UPDATE pg_database SET datacl`. `false` when the database is gone.
+    pub fn set_database_acl(&mut self, oid: Oid, value: &Datum) -> Result<bool> {
+        let acl = crate::sysfuncs::introspect::acl_from_datum(&self.env()?, value)?;
+        if !self.data.databases.contains_key(&oid) {
+            if self.snapshot()?.database(oid).is_some() {
+                return Err(PgError::unimplemented("CAT-09", "updating a built-in template database"));
+            }
+            return Ok(false);
+        }
+        self.update_database(oid, |d| {
+            d.acl = acl;
+            Ok(())
+        })?;
+        Ok(true)
     }
 
     /// ALTER DATABASE ... ALLOW_CONNECTIONS / CONNECTION LIMIT / IS_TEMPLATE.

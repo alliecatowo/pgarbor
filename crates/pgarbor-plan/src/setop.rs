@@ -126,7 +126,7 @@ fn plan_append(st: &mut PlannerState, s: &LogicalSetOp) -> Result<PlanNode> {
     let vars = distinguishable(collated(first.vars.clone(), &s.collations));
     let est = append_estimate(&children)?;
 
-    let mut node = st.new_node(NodeKind::Append(AppendNode { children }), out);
+    let mut node = st.new_node(NodeKind::Append(AppendNode { children, rels: Vec::new(), prune: None, removed: 0 }), out);
     node.vars = vars;
     node.est = est;
     Ok(node)
@@ -157,7 +157,8 @@ fn distinguishable(vars: Vec<BoundExpr>) -> Vec<BoundExpr> {
 /// Append a planned child to `children`, splicing in the children of an `Append` (the only node kind
 /// that a UNION ALL produces, so the flattening is exact).
 fn push_flat(children: &mut Vec<PlanNode>, node: PlanNode) {
-    if matches!(node.kind, NodeKind::Append(_)) {
+    // One that prunes its children at run time stays as it is.
+    if matches!(&node.kind, NodeKind::Append(a) if a.prune.is_none()) {
         if let NodeKind::Append(a) = node.kind {
             children.extend(a.children);
         }
@@ -278,7 +279,7 @@ mod tests {
 
     fn append_of(children: Vec<PlanNode>) -> PlanNode {
         let out = children.first().map(|c| c.out.clone()).unwrap_or_default();
-        PlanNode::new(NodeKind::Append(AppendNode { children }), out)
+        PlanNode::new(NodeKind::Append(AppendNode { children, rels: Vec::new(), prune: None, removed: 0 }), out)
     }
 
     fn setop_kind(p: &LogicalPlan) -> Option<LogicalSetKind> {

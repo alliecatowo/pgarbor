@@ -266,6 +266,8 @@ pub struct Runtime {
     pub(crate) target_locks: Vec<(Oid, LockMode)>,
     /// The tables its foreign key checks have locked.
     pub(crate) checked_tables: Vec<(Oid, LockMode)>,
+    /// The partitions the statement has routed rows to or through, which it has locked.
+    pub(crate) routed: std::collections::HashSet<Oid>,
     /// Command id and row versions of the statement ([`crate::rowver`]).
     pub(crate) versions: crate::rowver::StatementVersions,
 }
@@ -481,6 +483,10 @@ pub struct PlanStream {
     pub(crate) trigger_stats: Option<TriggerStats>,
     /// Such a plan has run: its row events are due although rows may still be waiting.
     ran: bool,
+    /// Set by `fetch_before_after`: the row events wait for `finish_after`.
+    hold_after: bool,
+    /// The read view the held events fire under: that of the first fetch, which installed it.
+    after_view: Option<pgarbor_core::overlay::ReadView>,
 }
 
 /// The rows a writing plan produced, waiting to be fetched.
@@ -523,7 +529,7 @@ fn lock_tables(ex: &mut Executor, node: &pgarbor_plan::plan::PlanNode) -> Result
 
 impl PlanStream {
     pub(crate) fn from_parts(root: Box<dyn RowSource>, rt: Runtime, kind: PlanKind, desc: Vec<ColumnDesc>) -> PlanStream {
-        PlanStream { root, rt, trigger_stats: None, kind, desc, done: false, returned: 0, affected: None, view: None, positions: None, after: Vec::new(), changes: Vec::new(), writes: false, locks_rows: false, ran: false }
+        PlanStream { root, rt, trigger_stats: None, kind, desc, done: false, returned: 0, affected: None, view: None, positions: None, after: Vec::new(), changes: Vec::new(), writes: false, locks_rows: false, ran: false, hold_after: false, after_view: None }
     }
 
     /// Fetch up to `max_rows` rows (`None` = all). Sets `is_done()` when the operator returned
@@ -532,6 +538,34 @@ impl PlanStream {
     /// fire before that call returns. A stream that is never fetched writes nothing.
     /// Safe to call again after completion (returns nothing).
     pub fn fetch(&mut self, cx: &mut ExecContext, max_rows: Option<usize>) -> Result<Vec<Row>> {
+        self.fetch_with(cx, max_rows, true)
+    }
+
+    /// `fetch` for a caller that writes each row out before the statement's row events fire: PG streams
+    /// the RETURNING rows as ModifyTable produces them and fires the triggers when the query has ended.
+    /// Such a caller calls [`PlanStream::finish_after`] once it has read the stream to its end.
+    pub fn fetch_before_after(&mut self, cx: &mut ExecContext, max_rows: Option<usize>) -> Result<Vec<Row>> {
+        self.fetch_with(cx, max_rows, false)
+    }
+
+    /// Fire the row events that `fetch_before_after` held back.
+    pub fn finish_after(&mut self, cx: &mut ExecContext) -> Result<()> {
+        self.hold_after = false;
+        let outer = std::mem::replace(&mut cx.stmt.after, std::mem::take(&mut self.after));
+        let outer_changes = std::mem::replace(&mut cx.stmt.changes, std::mem::take(&mut self.changes));
+        let outer_requeued = std::mem::take(&mut cx.stmt.requeued_after);
+        let outer_stats = std::mem::replace(&mut cx.stmt.trigger_stats, self.trigger_stats.take());
+        let outer_view = std::mem::replace(&mut cx.stmt.trigger_view, self.after_view.take());
+        let out = crate::after::finish_query(cx);
+        cx.stmt.trigger_view = outer_view;
+        self.after = std::mem::replace(&mut cx.stmt.after, outer);
+        self.changes = std::mem::replace(&mut cx.stmt.changes, outer_changes);
+        cx.stmt.requeued_after = outer_requeued;
+        self.trigger_stats = std::mem::replace(&mut cx.stmt.trigger_stats, outer_stats);
+        out
+    }
+
+    fn fetch_with(&mut self, cx: &mut ExecContext, max_rows: Option<usize>, fire: bool) -> Result<Vec<Row>> {
         // This may be a query run by a function of another query: its events are not that one's.
         let outer = std::mem::replace(&mut cx.stmt.after, std::mem::take(&mut self.after));
         let outer_changes = std::mem::replace(&mut cx.stmt.changes, std::mem::take(&mut self.changes));
@@ -539,8 +573,12 @@ impl PlanStream {
         let outer_stats = std::mem::replace(&mut cx.stmt.trigger_stats, self.trigger_stats.take());
         // Taken before the fetch drops the finished stream's view.
         let view = self.view.clone();
+        if !fire && !self.hold_after {
+            self.hold_after = true;
+            self.after_view = view.clone();
+        }
         let mut out = self.fetch_from_view(cx, max_rows);
-        if (self.done || self.ran) && out.is_ok() {
+        if fire && (self.done || self.ran) && out.is_ok() {
             let outer_view = std::mem::replace(&mut cx.stmt.trigger_view, view);
             if let Err(e) = crate::after::finish_query(cx) {
                 out = Err(e);

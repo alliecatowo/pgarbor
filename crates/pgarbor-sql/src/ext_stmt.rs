@@ -163,6 +163,8 @@ pub enum ExtStmt {
     AlterTsDictionaryOptions { name: ObjectName, defs: Vec<DefElem> },
     AlterTsDictionary { name: ObjectName, action: AlterAct },
     DropTsDictionaries { names: Vec<ObjectName>, if_exists: bool, cascade: bool },
+    /// `DROP TEXT SEARCH PARSER | TEMPLATE`: only the built-in ones can exist.
+    DropTsParsers { template: bool, names: Vec<ObjectName>, if_exists: bool },
     CreateOperator { name: OperName, defs: Vec<DefElem> },
     AlterOperator { sig: OperSig, action: AlterOperatorAction },
     DropOperator { if_exists: bool, sigs: Vec<OperSig>, cascade: bool },

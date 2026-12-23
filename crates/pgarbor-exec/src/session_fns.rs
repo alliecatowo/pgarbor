@@ -20,7 +20,7 @@
 //! | `pg_notify(channel, payload)` | `services.notify`; returns void. NULL channel -> 22004 `channel name cannot be empty`... (PG: empty string error `channel name cannot be empty`). |
 //! | `pg_notification_queue_usage()` | 0: there is no bounded queue to fill. |
 //! | `pg_listening_channels()` (set-returning) | `services.listening_channels()` one text row each. |
-//! | `pg_cancel_backend(pid)`, `pg_terminate_backend(pid[, timeout])` | `services.cancel_backend(pid, terminate)`. |
+//! | `pg_cancel_backend(pid)`, `pg_terminate_backend(pid[, timeout])` | the rights of the current user over `services.backend_role(pid)`, then `services.cancel_backend(pid, terminate)`. |
 //! | `pg_reload_conf()` | `services.reload_config()`, then true. |
 //! | `pg_rotate_logfile()` | A WARNING, then false: no log collector runs. |
 //! | `pg_trigger_depth()` | Active row trigger call depth. `pg_export_snapshot()` | `ExecTxn::export_snapshot`. |
@@ -324,6 +324,13 @@ fn with_sequence_writes<T>(ex: &mut Executor, relid: Oid, write: impl FnOnce(&mu
     written
 }
 
+/// `nextval` for an identity column's default: no privilege check on the sequence.
+pub(crate) fn identity_nextval(ex: &mut Executor, relid: Oid) -> Result<Datum> {
+    let params = sequence_params(ex, relid)?;
+    let v = with_sequence_writes(ex, relid, |ex| ex.txn().seq_nextval(relid, &params))?;
+    Ok(Datum::Int8(v))
+}
+
 /// Scalar dispatch by `pg_proc.proname` (module docs).
 fn call_named(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datum> {
     if index_method::functions::NAMES.contains(&name) {
@@ -563,7 +570,7 @@ fn call_named(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datum> {
         }
         "pg_cancel_backend" => {
             let pid = i32::try_from(int_arg(args, 0)?).map_err(|_| bad_arg(0))?;
-            let signalled = ex.se().services.cancel_backend(pid, false)?;
+            let signalled = signal_backend(ex, pid, false)?;
             if !signalled {
                 ex.se().notice(crate::error::warning(
                     SqlState::WARNING,
@@ -579,7 +586,7 @@ fn call_named(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datum> {
             if args.len() >= 2 && int_arg(args, 1)? < 0 {
                 return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "\"timeout\" must not be negative"));
             }
-            let signalled = ex.se().services.cancel_backend(pid, true)?;
+            let signalled = signal_backend(ex, pid, true)?;
             if !signalled {
                 ex.se().notice(crate::error::warning(
                     SqlState::WARNING,
@@ -592,6 +599,48 @@ fn call_named(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datum> {
         "pg_export_snapshot" => Ok(Datum::Text(ex.txn().export_snapshot()?)),
         other => Err(PgError::internal(format!("function {other} is not executor-owned"))),
     }
+}
+
+/// Cancel (`terminate = false`) or end the backend `pid` for the current user, false when there is none. The rights are
+/// those of the executing role, so a `SECURITY DEFINER` function signals with the rights of its owner.
+fn signal_backend(ex: &Executor, pid: i32, terminate: bool) -> Result<bool> {
+    let se = ex.se();
+    let Some(target) = se.services.backend_role(pid) else { return Ok(false) };
+    // A role dropped since its session logged in holds no privileges and is not a superuser.
+    let target = se.env.snapshot().role_by_name(&target).map_or(0, |r| r.oid);
+    let graph = RoleGraph::build(se.env.snapshot(), se.env.database())?;
+    check_may_signal(&graph, se.env.current_user(), &[target], terminate)?;
+    se.services.cancel_backend(pid, terminate)
+}
+
+/// Whether `me` may signal the backends that the roles `targets` logged in to: those of a superuser are for superusers
+/// only, the others also for members of the role and of `pg_signal_backend`.
+pub(crate) fn check_may_signal(graph: &RoleGraph, me: Oid, targets: &[Oid], terminate: bool) -> Result<()> {
+    const PG_SIGNAL_BACKEND: Oid = 4200;
+    let denied = |detail: &str| {
+        let action = if terminate { "terminate process" } else { "cancel query" };
+        Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("permission denied to {action}")).with_detail(detail))
+    };
+    if !graph.is_superuser(me) && targets.iter().any(|role| graph.is_superuser(*role)) {
+        return denied(if terminate {
+            "Only roles with the SUPERUSER attribute may terminate processes of roles with the SUPERUSER attribute."
+        } else {
+            "Only roles with the SUPERUSER attribute may cancel queries of roles with the SUPERUSER attribute."
+        });
+    }
+    if graph.has_privs_of_role(me, PG_SIGNAL_BACKEND)? {
+        return Ok(());
+    }
+    for role in targets {
+        if !graph.has_privs_of_role(me, *role)? {
+            return denied(if terminate {
+                "Only roles with privileges of the role whose process is being terminated or with privileges of the \"pg_signal_backend\" role may terminate this process."
+            } else {
+                "Only roles with privileges of the role whose query is being canceled or with privileges of the \"pg_signal_backend\" role may cancel this query."
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Set-returning dispatch by `pg_proc.proname` (module docs).

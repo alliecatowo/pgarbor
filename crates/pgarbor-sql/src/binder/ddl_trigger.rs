@@ -445,6 +445,7 @@ impl ColumnNamer for ConditionNamer<'_> {
 }
 
 fn store_condition(b: &Binder, rel: &Relation, bound: &BoundExpr, names: &[String]) -> Result<StoredExpr> {
+    super::type_usage::require(b.env, bound)?;
     // Both rows are rows of the one table, which is what the dependencies are about.
     let one_row = bound.clone().transform(&mut |mut e: BoundExpr| -> Result<BoundExpr> {
         if let ExprKind::Column(c) = &mut e.kind {

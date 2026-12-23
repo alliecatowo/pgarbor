@@ -33,8 +33,8 @@
 //! namespace. None if `explicit` is empty.
 //! `effective` = `explicit` with implicit additions in front: if `pg_catalog` is not in `explicit`
 //! it is prepended; if a temp schema exists and is not in `explicit`, it is prepended before that
-//! (relations only: `effective_for_relations`; types/functions/operators never search the temp
-//! schema implicitly, PG `activeTempCreationPending` rules).
+//! (`effective_for_relations`: relations and type names search it; operators never do, PG
+//! `OpernameGetOprid`; `activeTempCreationPending` rules).
 //! `current_schemas(false)` = `explicit` names; `current_schemas(true)` = `effective` names
 //! (PG 18: `SELECT current_schemas(true)` with default path → `{pg_catalog,public}`).
 use crate::acl::SchemaRights;

@@ -316,7 +316,7 @@ pub fn builtin_relations() -> &'static [Relation] {
                 let kind = if r.kind == b'v' { RelKind::View } else { RelKind::Table };
                 Relation { filenode: 0,
     tablespace: if is_shared_relation(r.oid) { GLOBAL_TABLESPACE } else { 0 },
-    had_subclass: false, had_index: false, had_trigger: false, system_acls: Vec::new(),
+    detach_pending: false, had_subclass: false, had_index: false, had_trigger: false, system_acls: Vec::new(),
                     oid: r.oid,
                     name: r.name.to_string(),
                     namespace: r.namespace,
