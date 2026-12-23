@@ -989,7 +989,8 @@ fn gs_expand(s: &[TokenWithSpan], from: usize, to: usize, out: &mut Vec<Vec<Toke
 /// `FROM ((((a JOIN b ..) JOIN c ..) JOIN d ..) JOIN e ..)`: parentheses around the left side of a join say what the
 /// grammar does without them, and PG builds the same tree. sqlparser 0.63 reads every one of them as a sub-query first and
 /// goes through all inside it again, so a deep nest takes time that grows with its square. They are left out here when
-/// there are many. A pair is such a side when a join follows it and it holds a join itself.
+/// there are many. A pair is such a side when a join follows it and it holds a join itself and is not a query, whose
+/// parentheses are its own (gram.y `select_with_parens`).
 fn unwrap_left_joins(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     /// Nests up to this deep cost nothing to read again.
     const FEW: usize = 16;
@@ -1006,24 +1007,26 @@ fn unwrap_left_joins(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
             k += 1;
             continue;
         }
-        // The pairs still open, with whether a join has been seen directly inside, up to the end of the first one.
-        let mut open: Vec<(usize, bool)> = Vec::new();
+        // The pairs still open, with whether a join and a SELECT have been seen directly inside, up to the end
+        // of the first one.
+        let mut open: Vec<(usize, bool, bool)> = Vec::new();
         let leading = (first..sig.len()).find(|&j| !is(j, &Token::LParen)).unwrap_or(sig.len());
         k = first;
         while k < sig.len() {
             if is(k, &Token::LParen) {
-                open.push((k, false));
+                open.push((k, false, false));
             } else if is(k, &Token::RParen) {
-                let Some((start, joined)) = open.pop() else { break };
+                let Some((start, joined, query)) = open.pop() else { break };
                 let join = matches!(word(k + 1).as_deref(), Some("JOIN" | "CROSS" | "INNER" | "LEFT" | "RIGHT" | "FULL" | "NATURAL"));
-                if start < leading && joined && join {
+                if start < leading && joined && !query && join {
                     dropped.extend([sig[start], sig[k]]);
                 }
                 if open.is_empty() {
                     break;
                 }
-            } else if let Some((_, joined)) = open.last_mut() {
+            } else if let Some((_, joined, query)) = open.last_mut() {
                 *joined |= word(k).as_deref() == Some("JOIN");
+                *query |= word(k).as_deref() == Some("SELECT");
             }
             k += 1;
         }
@@ -9876,6 +9879,19 @@ mod tests {
         assert_eq!(e.sqlstate.code(), "0A000");
         assert_eq!(e.message, "CREATE SCHEMA IF NOT EXISTS cannot include schema elements");
         assert_eq!(e.position, Some(33));
+    }
+
+    #[test]
+    fn a_query_at_the_bottom_of_a_deep_join_keeps_its_parentheses() {
+        let sql = format!(
+            "SELECT 1 FROM {}(SELECT a.id FROM a JOIN b USING (id)) JOIN c ON true){}",
+            "(".repeat(17),
+            " JOIN d ON true)".repeat(16)
+        );
+        let toks = Tokenizer::new(&PostgreSqlDialect {}, &sql).tokenize_with_location().expect("tokenizes");
+        let kept: String = unwrap_left_joins(toks).iter().map(|t| t.token.to_string()).collect();
+        assert!(kept.contains("(SELECT a.id FROM a JOIN b USING (id)) JOIN c"), "{kept}");
+        parse(&sql).expect("parses");
     }
 
     #[test]
