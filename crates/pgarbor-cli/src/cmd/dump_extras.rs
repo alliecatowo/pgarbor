@@ -313,12 +313,9 @@ pub(super) fn rules(s: &mut pgarbor::Session, blockers: &mut Vec<String>) -> Cli
 /// tables that may name them.
 pub(super) fn collations(s: &mut pgarbor::Session, blockers: &mut Vec<String>) -> CliResult<String> {
     let mut text = String::new();
+    let roles = role_names(s)?;
     for r in text_rows(s, "SELECT n.nspname, c.collname, c.collowner, c.collprovider, c.collisdeterministic, c.collcollate, c.collctype, c.colllocale FROM pg_collation c JOIN pg_namespace n ON n.oid=c.collnamespace WHERE c.oid >= 16384 ORDER BY c.oid")? {
         let name = qualified_name(required(&r, 0)?, required(&r, 1)?)?;
-        if required(&r, 2)? != OWNER {
-            blockers.push(format!("{name} (collation): custom ownership"));
-            continue;
-        }
         let mut options = Vec::new();
         match required(&r, 3)? {
             "c" => {
@@ -348,6 +345,9 @@ pub(super) fn collations(s: &mut pgarbor::Session, blockers: &mut Vec<String>) -
             options.push("deterministic = false".to_owned());
         }
         text.push_str(&format!("CREATE COLLATION {name} ({});\n", options.join(", ")));
+        if required(&r, 2)? != OWNER {
+            text.push_str(&format!("ALTER COLLATION {name} OWNER TO {};\n", quote_ident(role_of(&roles, required(&r, 2)?)?)?));
+        }
     }
     Ok(text)
 }
@@ -483,12 +483,9 @@ pub(super) fn aggregates(s: &mut pgarbor::Session, blockers: &mut Vec<String>) -
 /// named as PostgreSQL creates a shell for it, and the shell is filled by its own definition.
 pub(super) fn operators(s: &mut pgarbor::Session, blockers: &mut Vec<String>) -> CliResult<String> {
     let mut text = String::new();
+    let roles = role_names(s)?;
     for r in text_rows(s, "SELECT o.oid, n.nspname, o.oprname, o.oprowner, o.oprleft::oid, o.oprright::oid, o.oprcode::oid, o.oprcom::oid, o.oprnegate::oid, o.oprrest::oid, o.oprjoin::oid, o.oprcanhash, o.oprcanmerge FROM pg_operator o JOIN pg_namespace n ON n.oid=o.oprnamespace WHERE o.oid >= 16384 ORDER BY o.oid")? {
         let symbol = format!("{}.{}", quote_ident(required(&r, 1)?)?, required(&r, 2)?);
-        if required(&r, 3)? != OWNER {
-            blockers.push(format!("{symbol} (operator): custom ownership"));
-            continue;
-        }
         let mut options = vec![format!("PROCEDURE = {}", proc_name(s, required(&r, 6)?)?)];
         if required(&r, 4)? != "0" {
             options.push(format!("LEFTARG = {}", type_name(s, required(&r, 4)?)?));
@@ -515,6 +512,13 @@ pub(super) fn operators(s: &mut pgarbor::Session, blockers: &mut Vec<String>) ->
             options.push("MERGES".to_owned());
         }
         text.push_str(&format!("CREATE OPERATOR {symbol} ({});\n", options.join(", ")));
+        if required(&r, 3)? != OWNER {
+            let mut operand = |slot: usize| -> CliResult<String> {
+                Ok(if required(&r, slot)? == "0" { "NONE".to_owned() } else { type_name(s, required(&r, slot)?)? })
+            };
+            let signature = format!("({}, {})", operand(4)?, operand(5)?);
+            text.push_str(&format!("ALTER OPERATOR {symbol} {signature} OWNER TO {};\n", quote_ident(role_of(&roles, required(&r, 3)?)?)?));
+        }
     }
     Ok(text)
 }
