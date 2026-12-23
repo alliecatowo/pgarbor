@@ -1114,6 +1114,11 @@ fn fuzzy_search(b: &Binder, qualifier: Option<&str>, name: &str) -> FuzzyState {
     st
 }
 
+/// PG `errorMissingColumn` for an unqualified name, as an inference element of ON CONFLICT reports it.
+pub(super) fn missing_unqualified_column(b: &Binder, name: &str, pos: Option<u32>) -> PgError {
+    error_missing_column(b, None, name, pos)
+}
+
 /// PG `errorMissingColumn`: 42703 with the DETAIL/HINT PG would print.
 fn error_missing_column(b: &Binder, qualifier: Option<&str>, name: &str, pos: Option<u32>) -> PgError {
     let st = fuzzy_search(b, qualifier, name);

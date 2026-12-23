@@ -191,6 +191,46 @@ impl PartitionBound {
         matches!(self, PartitionBound::Default)
     }
 
+    /// Text of the bound as PostgreSQL prints it for a session: every value is converted to
+    /// its key type's datum and printed again with the session's output settings (DateStyle,
+    /// ...), because PostgreSQL keeps the datum and not the text it was written with.
+    pub fn to_sql_in(&self, env: &dyn TypeEnv, key_types: &[TypeId], out: &IoConfig) -> Result<String> {
+        let ty = |i: usize| key_types.get(i).copied().unwrap_or(TypeId::TEXT);
+        let shown = |i: usize, s: &str| -> Result<String> {
+            let cfg = io_config();
+            let datum = io::input(&IoCtx::new(env, &cfg), ty(i), s)?;
+            let text = io::output(&IoCtx::new(env, out), ty(i), &datum)?;
+            Ok(value_sql(ty(i), &text))
+        };
+        Ok(match self {
+            PartitionBound::List(vals) => {
+                let mut items = Vec::with_capacity(vals.len());
+                for v in vals {
+                    items.push(match v {
+                        None => "NULL".to_string(),
+                        Some(s) => shown(0, s)?,
+                    });
+                }
+                format!("FOR VALUES IN ({})", items.join(", "))
+            }
+            PartitionBound::Range { lower, upper } => {
+                let fmt = |vals: &[RangeValue]| -> Result<String> {
+                    let mut items = Vec::with_capacity(vals.len());
+                    for (i, v) in vals.iter().enumerate() {
+                        items.push(match v {
+                            RangeValue::MinValue => "MINVALUE".to_string(),
+                            RangeValue::MaxValue => "MAXVALUE".to_string(),
+                            RangeValue::Value(s) => shown(i, s)?,
+                        });
+                    }
+                    Ok(items.join(", "))
+                };
+                format!("FOR VALUES FROM ({}) TO ({})", fmt(lower)?, fmt(upper)?)
+            }
+            PartitionBound::Default | PartitionBound::Hash { .. } => self.to_sql(key_types),
+        })
+    }
+
     /// Convert the text values to datums of `key_types`.
     pub fn resolve(&self, env: &dyn TypeEnv, key_types: &[TypeId]) -> Result<ResolvedBound> {
         let cfg = io_config();

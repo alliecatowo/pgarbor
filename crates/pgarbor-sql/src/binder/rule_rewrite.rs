@@ -929,6 +929,34 @@ fn column_default(target: &TargetTable, attnum: i16, ty: pgarbor_types::TypeId) 
     target.column(attnum).and_then(|c| c.default.clone()).unwrap_or_else(|| BoundExpr::null(ty))
 }
 
+/// The NEW value of a stored generated column that the rule's UPDATE does not set: its generation
+/// expression over the NEW values of the other columns (PG adds generated columns to the target list
+/// before rules are fired, so a rule condition reads the recomputed value). `None` for other columns.
+fn new_generated(
+    target: &TargetTable,
+    attnum: i16,
+    target_rt: u32,
+    assignments: &[Assignment],
+    depth: u32,
+) -> Result<Option<BoundExpr>> {
+    let Some((_, generation)) = target.column(attnum).and_then(|c| c.generated.as_ref()) else { return Ok(None) };
+    let expr = generation.clone().transform(&mut |x: BoundExpr| -> Result<BoundExpr> {
+        let ExprKind::Column(c) = &x.kind else { return Ok(x) };
+        if c.levels_up != 0 || c.rt_index != 1 {
+            return Ok(x);
+        }
+        if c.attnum == -6 {
+            return Ok(BoundExpr::constant(pgarbor_types::Datum::Oid(target.oid), x.ty));
+        }
+        let assigned = assignments.iter().find(|a| a.targets.iter().any(|t| t.attnum == c.attnum));
+        match assigned {
+            Some(a) => deepen(assigned_value(a, c.attnum).ok_or_else(set_together_error)?.clone(), depth),
+            None => Ok(BoundExpr::column(depth, target_rt, c.attnum, x.ty)),
+        }
+    })?;
+    Ok(Some(expr))
+}
+
 /// Fill in the NEW values of generated columns: each is its generation expression over the other NEW
 /// values. `new` is the tail of a target list, one entry for each column of `target`, in order.
 fn expand_generated(target: &TargetTable, new: &mut [TargetEntry]) -> Result<()> {
@@ -1263,6 +1291,12 @@ fn restrict(mut stmt: BoundStatement, source: &Source, conditions: Vec<BoundExpr
                     c.rt_index = target_rt;
                     c.levels_up = depth;
                     if new {
+                        if let Some(t) = &target {
+                            if let Some(generated) = new_generated(t, attnum, target_rt, &assignments, depth)? {
+                                *e = generated;
+                                return Ok(true);
+                            }
+                        }
                         let value = assignments.iter().find(|a| a.targets.iter().any(|t| t.attnum == attnum));
                         if let Some(a) = value {
                             let value = assigned_value(a, attnum).ok_or_else(set_together_error)?;

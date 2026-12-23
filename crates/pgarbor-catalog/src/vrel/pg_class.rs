@@ -71,7 +71,9 @@ use crate::model::sequence::Sequence;
 use crate::model::stats::index_pages;
 use crate::snapshot::CatalogSnapshot;
 use pgarbor_common::{Oid, Result};
+use pgarbor_types::context::IoConfig;
 use pgarbor_types::{Datum, TypeEnv};
+use crate::env::CatalogEnv;
 
 /// Producer for `pg_namespace`.
 #[derive(Clone, Copy, Debug)]
@@ -97,7 +99,7 @@ impl VirtualRelation for PgClass {
     fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
         let schema = self.schema()?;
         let snap = ctx.env.snapshot();
-        class_entries(snap, req).iter().map(|e| class_row(snap, e, schema)).collect()
+        class_entries(snap, req).iter().map(|e| class_row(snap, ctx, e, schema)).collect()
     }
 }
 
@@ -513,10 +515,6 @@ fn relation_class_cols(snap: &CatalogSnapshot, rel: &Relation) -> ClassCols {
     c.reloptions = text_or_null(&own);
     c.reltoastrelid = rel.toast.map_or(0, |t| t.table);
     c.reloftype = rel.of_type.unwrap_or(0);
-    c.relpartbound = match &rel.partition_of {
-        Some((_, bound)) => d::text(bound),
-        None => Datum::Null,
-    };
     c
 }
 
@@ -560,7 +558,16 @@ fn sequence_class_cols(seq: &Sequence) -> ClassCols {
 }
 
 /// One `pg_class` row for an entry.
-fn class_row(snap: &CatalogSnapshot, entry: &ClassEntry<'_>, schema: &'static SystemRel) -> Result<Row> {
+/// `relpartbound`: the bound as the session prints it, from the stored canonical text.
+/// The key types come from the parent: a partition has no key of its own.
+fn partition_bound_datum(snap: &CatalogSnapshot, env: &CatalogEnv, io: &IoConfig, rel: &Relation) -> Result<Datum> {
+    let Some((parent, text)) = &rel.partition_of else { return Ok(Datum::Null) };
+    let Some(parent) = snap.relation(*parent) else { return Ok(Datum::Null) };
+    let bound = crate::partition::PartitionBound::parse(text)?;
+    Ok(d::text(&bound.to_sql_in(env, &crate::partition::key_types(parent), io)?))
+}
+
+fn class_row(snap: &CatalogSnapshot, ctx: &ScanContext, entry: &ClassEntry<'_>, schema: &'static SystemRel) -> Result<Row> {
     let cols = match *entry {
         ClassEntry::System(r) => {
             let mut c = system_class_cols(r);
@@ -569,7 +576,11 @@ fn class_row(snap: &CatalogSnapshot, entry: &ClassEntry<'_>, schema: &'static Sy
             }
             c
         }
-        ClassEntry::Relation(rel) => relation_class_cols(snap, rel),
+        ClassEntry::Relation(rel) => {
+            let mut c = relation_class_cols(snap, rel);
+            c.relpartbound = partition_bound_datum(snap, ctx.env, ctx.io_config, rel)?;
+            c
+        }
         ClassEntry::Index(idx) => index_class_cols(snap, idx),
         ClassEntry::Sequence(seq) => sequence_class_cols(seq),
     };
