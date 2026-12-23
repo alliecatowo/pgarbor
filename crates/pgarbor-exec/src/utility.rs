@@ -1081,7 +1081,7 @@ fn move_indexes(cx: &mut ExecContext, indexes: &[Oid], space: Option<Oid>) -> Re
 }
 
 /// Record that the storage of each of `objects` was replaced.
-fn new_filenodes(cx: &mut ExecContext, objects: Vec<Oid>) -> Result<()> {
+pub(crate) fn new_filenodes(cx: &mut ExecContext, objects: Vec<Oid>) -> Result<()> {
     if objects.is_empty() {
         return Ok(());
     }
