@@ -38,6 +38,7 @@
 use super::io::format_jsonb;
 use super::parse;
 use super::{jsonb_key_cmp_in, key_position, Jsonb};
+use crate::text::encoding::UTF8;
 use crate::array::Array;
 use crate::catalog_data::BuiltinProc;
 use crate::compare::{pg_hash_bytes, pg_hash_bytes_extended, pg_hash_uint32_extended};
@@ -98,10 +99,20 @@ pub fn compare_jsonb(a: &Jsonb, b: &Jsonb) -> Result<Ordering> {
 // CONTRACT
 #[allow(unused_variables)]
 pub fn jsonb_contains(a: &Jsonb, b: &Jsonb) -> Result<bool> {
+    jsonb_contains_in(UTF8, a, b)
+}
+
+/// [`jsonb_contains`] in a database with `encoding`, whose key order the key lookups search by.
+pub fn jsonb_contains_in(encoding: i32, a: &Jsonb, b: &Jsonb) -> Result<bool> {
     if matches!(a, Jsonb::Object(_)) != matches!(b, Jsonb::Object(_)) {
         return Ok(false);
     }
-    Ok(deep_contains(a, b))
+    Ok(deep_contains(encoding, a, b))
+}
+
+/// The encoding of the database the statement runs in.
+fn db_encoding(ctx: &FuncCtx) -> i32 {
+    ctx.env.database_text().encoding
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -218,9 +229,9 @@ fn jb_count(j: &Jsonb) -> usize {
     }
 }
 
-fn find_key<'a>(j: &'a Jsonb, key: &str) -> Option<&'a Jsonb> {
+fn find_key<'a>(encoding: i32, j: &'a Jsonb, key: &str) -> Option<&'a Jsonb> {
     match j {
-        Jsonb::Object(pairs) => key_position(pairs, key).map(|i| &pairs[i].1),
+        Jsonb::Object(pairs) => key_position(encoding, pairs, key).map(|i| &pairs[i].1),
         _ => None,
     }
 }
@@ -255,11 +266,11 @@ fn text_datum_or_null(s: Option<String>) -> Datum {
 
 /// PG `jsonb_get_element`: walk `path` through objects (by key) and arrays (by integer subscript).
 /// A scalar mid-path yields nothing, and so does a raw scalar root with a non-empty path.
-fn jsonb_path<'a>(root: &'a Jsonb, path: &[&str]) -> Option<&'a Jsonb> {
+fn jsonb_path<'a>(encoding: i32, root: &'a Jsonb, path: &[&str]) -> Option<&'a Jsonb> {
     let mut cur = root;
     for &elem in path {
         cur = match cur {
-            Jsonb::Object(_) => find_key(cur, elem)?,
+            Jsonb::Object(_) => find_key(encoding, cur, elem)?,
             Jsonb::Array(items) => {
                 let idx = strtoint(elem)?;
                 items.get(resolve_index(idx, items.len())?)?
@@ -363,23 +374,23 @@ fn scalar_eq(a: &Jsonb, b: &Jsonb) -> bool {
 }
 
 /// One member of a template object: scalars compare by value, containers recurse.
-fn contained_value(lhs: &Jsonb, tmpl: &Jsonb) -> bool {
+fn contained_value(encoding: i32, lhs: &Jsonb, tmpl: &Jsonb) -> bool {
     match (lhs.is_scalar(), tmpl.is_scalar()) {
         (true, true) => scalar_eq(lhs, tmpl),
-        (false, false) => deep_contains(lhs, tmpl),
+        (false, false) => deep_contains(encoding, lhs, tmpl),
         _ => false,
     }
 }
 
 /// PG `JsonbDeepContains` (both sides already known to agree on object-ness at the top level).
-fn deep_contains(val: &Jsonb, tmpl: &Jsonb) -> bool {
+fn deep_contains(encoding: i32, val: &Jsonb, tmpl: &Jsonb) -> bool {
     match (val, tmpl) {
         (Jsonb::Object(_), Jsonb::Object(tp)) => {
             if jb_count(val) < tp.len() {
                 return false;
             }
-            tp.iter().all(|(k, tv)| match find_key(val, k) {
-                Some(lv) => contained_value(lv, tv),
+            tp.iter().all(|(k, tv)| match find_key(encoding, val, k) {
+                Some(lv) => contained_value(encoding, lv, tv),
                 None => false,
             })
         }
@@ -394,7 +405,7 @@ fn deep_contains(val: &Jsonb, tmpl: &Jsonb) -> bool {
                 if t.is_scalar() {
                     velems.iter().any(|v| scalar_eq(v, t))
                 } else {
-                    velems.iter().any(|v| !v.is_scalar() && deep_contains(v, t))
+                    velems.iter().any(|v| !v.is_scalar() && deep_contains(encoding, v, t))
                 }
             })
         }
@@ -451,12 +462,12 @@ fn merge_objects(encoding: i32, pa: &[(String, Jsonb)], pb: &[(String, Jsonb)]) 
 
 /// Does a top-level key or string element equal `key` (PG `findJsonbValueFromContainer` with
 /// JB_FOBJECT | JB_FARRAY)?
-fn exists_key(j: &Jsonb, key: &str) -> bool {
+fn exists_key(encoding: i32, j: &Jsonb, key: &str) -> bool {
     fn is_str_eq(v: &Jsonb, key: &str) -> bool {
         matches!(v, Jsonb::String(s) if s.as_str() == key)
     }
     match j {
-        Jsonb::Object(_) => find_key(j, key).is_some(),
+        Jsonb::Object(_) => find_key(encoding, j, key).is_some(),
         Jsonb::Array(items) => items.iter().any(|v| is_str_eq(v, key)),
         other => is_str_eq(other, key),
     }
@@ -480,7 +491,7 @@ fn delete_where<F: Fn(&str) -> bool>(j: &Jsonb, pred: F) -> Jsonb {
 
 /// PG `setPath` with `JB_PATH_DELETE`: remove the element addressed by `path` (`#-`).
 /// The NULL-element check happens on entry to every level, matching PG's `setPath`.
-fn delete_path_rec(node: &Jsonb, path: &[Option<&str>], level: usize) -> Result<Jsonb> {
+fn delete_path_rec(encoding: i32, node: &Jsonb, path: &[Option<&str>], level: usize) -> Result<Jsonb> {
     let Some(elem) = path[level] else {
         return Err(PgError::new(
             SqlState::NULL_VALUE_NOT_ALLOWED,
@@ -504,20 +515,20 @@ fn delete_path_rec(node: &Jsonb, path: &[Option<&str>], level: usize) -> Result<
                 if i != target {
                     out.push(v.clone());
                 } else if !last {
-                    out.push(delete_path_rec(v, path, level + 1)?);
+                    out.push(delete_path_rec(encoding, v, path, level + 1)?);
                 }
             }
             Ok(Jsonb::Array(out))
         }
         Jsonb::Object(pairs) => {
-            let Some(pos) = key_position(pairs, elem) else {
+            let Some(pos) = key_position(encoding, pairs, elem) else {
                 return Ok(node.clone());
             };
             let mut out = pairs.clone();
             if last {
                 out.remove(pos);
             } else {
-                out[pos].1 = delete_path_rec(&pairs[pos].1, path, level + 1)?;
+                out[pos].1 = delete_path_rec(encoding, &pairs[pos].1, path, level + 1)?;
             }
             Ok(Jsonb::Object(out))
         }
@@ -970,17 +981,19 @@ fn f_json_extract_path_text(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     Ok(text_datum_or_null(json_get(s, &steps, true)?))
 }
 
-fn f_jsonb_object_field(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn f_jsonb_object_field(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    let enc = db_encoding(ctx);
     let j = jsonb_arg(&args[0])?;
-    Ok(match find_key(j, text_arg(&args[1])?) {
+    Ok(match find_key(enc, j, text_arg(&args[1])?) {
         Some(v) => Datum::Jsonb(v.clone()),
         None => Datum::Null,
     })
 }
 
-fn f_jsonb_object_field_text(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn f_jsonb_object_field_text(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    let enc = db_encoding(ctx);
     let j = jsonb_arg(&args[0])?;
-    match find_key(j, text_arg(&args[1])?) {
+    match find_key(enc, j, text_arg(&args[1])?) {
         Some(v) => Ok(text_datum_or_null(jsonb_as_text(v)?)),
         None => Ok(Datum::Null),
     }
@@ -994,7 +1007,8 @@ fn f_jsonb_array_element(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     })
 }
 
-fn f_jsonb_array_element_text(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn f_jsonb_array_element_text(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    let enc = db_encoding(ctx);
     let j = jsonb_arg(&args[0])?;
     match array_elem(j, int4_arg(&args[1])?) {
         Some(v) => Ok(text_datum_or_null(jsonb_as_text(v)?)),
@@ -1004,7 +1018,7 @@ fn f_jsonb_array_element_text(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
 
 /// `j[k1][k2]...` read (PG `jsonb_subscript_fetch`): the text keys form one path. A NULL key, a
 /// missing member and a lookup of the wrong kind are all NULL.
-pub fn jsonb_subscript(j: &Jsonb, keys: &[Datum]) -> Result<Datum> {
+pub fn jsonb_subscript(encoding: i32, j: &Jsonb, keys: &[Datum]) -> Result<Datum> {
     let mut names = Vec::with_capacity(keys.len());
     for key in keys {
         match key {
@@ -1013,59 +1027,66 @@ pub fn jsonb_subscript(j: &Jsonb, keys: &[Datum]) -> Result<Datum> {
             _ => return Err(bad_arg()),
         }
     }
-    Ok(match jsonb_path(j, &names) {
+    Ok(match jsonb_path(encoding, j, &names) {
         Some(v) => Datum::Jsonb(v.clone()),
         None => Datum::Null,
     })
 }
 
-fn f_jsonb_extract_path(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn f_jsonb_extract_path(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    let enc = db_encoding(ctx);
     let j = jsonb_arg(&args[0])?;
     let path = text_elems(array_arg(&args[1])?)?;
     let Some(names) = non_null_elems(&path) else {
         return Ok(Datum::Null);
     };
-    Ok(match jsonb_path(j, &names) {
+    Ok(match jsonb_path(enc, j, &names) {
         Some(v) => Datum::Jsonb(v.clone()),
         None => Datum::Null,
     })
 }
 
-fn f_jsonb_extract_path_text(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn f_jsonb_extract_path_text(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    let enc = db_encoding(ctx);
     let j = jsonb_arg(&args[0])?;
     let path = text_elems(array_arg(&args[1])?)?;
     let Some(names) = non_null_elems(&path) else {
         return Ok(Datum::Null);
     };
-    match jsonb_path(j, &names) {
+    match jsonb_path(enc, j, &names) {
         Some(v) => Ok(text_datum_or_null(jsonb_as_text(v)?)),
         None => Ok(Datum::Null),
     }
 }
 
-fn f_jsonb_exists(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn f_jsonb_exists(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    let enc = db_encoding(ctx);
     let j = jsonb_arg(&args[0])?;
-    Ok(Datum::Bool(exists_key(j, text_arg(&args[1])?)))
+    Ok(Datum::Bool(exists_key(enc, j, text_arg(&args[1])?)))
 }
 
-fn f_jsonb_exists_any(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
-    let j = jsonb_arg(&args[0])?;
-    let keys = text_elems(array_arg(&args[1])?)?;
-    Ok(Datum::Bool(keys.into_iter().flatten().any(|k| exists_key(j, k))))
-}
-
-fn f_jsonb_exists_all(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn f_jsonb_exists_any(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    let enc = db_encoding(ctx);
     let j = jsonb_arg(&args[0])?;
     let keys = text_elems(array_arg(&args[1])?)?;
-    Ok(Datum::Bool(keys.into_iter().flatten().all(|k| exists_key(j, k))))
+    Ok(Datum::Bool(keys.into_iter().flatten().any(|k| exists_key(enc, j, k))))
 }
 
-fn f_jsonb_contains(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
-    Ok(Datum::Bool(jsonb_contains(jsonb_arg(&args[0])?, jsonb_arg(&args[1])?)?))
+fn f_jsonb_exists_all(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    let enc = db_encoding(ctx);
+    let j = jsonb_arg(&args[0])?;
+    let keys = text_elems(array_arg(&args[1])?)?;
+    Ok(Datum::Bool(keys.into_iter().flatten().all(|k| exists_key(enc, j, k))))
 }
 
-fn f_jsonb_contained(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
-    Ok(Datum::Bool(jsonb_contains(jsonb_arg(&args[1])?, jsonb_arg(&args[0])?)?))
+fn f_jsonb_contains(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    let enc = db_encoding(ctx);
+    Ok(Datum::Bool(jsonb_contains_in(enc, jsonb_arg(&args[0])?, jsonb_arg(&args[1])?)?))
+}
+
+fn f_jsonb_contained(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    let enc = db_encoding(ctx);
+    Ok(Datum::Bool(jsonb_contains_in(enc, jsonb_arg(&args[1])?, jsonb_arg(&args[0])?)?))
 }
 
 fn f_jsonb_concat(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
@@ -1128,7 +1149,8 @@ fn f_jsonb_delete_array(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
 }
 
 /// `jsonb #- text[]`.
-fn f_jsonb_delete_path(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn f_jsonb_delete_path(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    let enc = db_encoding(ctx);
     let j = jsonb_arg(&args[0])?;
     let arr = array_arg(&args[1])?;
     if arr.ndims() > 1 {
@@ -1144,7 +1166,7 @@ fn f_jsonb_delete_path(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     if path.is_empty() {
         return Ok(Datum::Jsonb(j.clone()));
     }
-    Ok(Datum::Jsonb(delete_path_rec(j, &path, 0)?))
+    Ok(Datum::Jsonb(delete_path_rec(enc, j, &path, 0)?))
 }
 
 fn f_jsonb_eq(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {

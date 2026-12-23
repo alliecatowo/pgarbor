@@ -267,6 +267,22 @@ fn xml_sent_in_another_encoding_names_it() {
 }
 
 #[test]
+fn jsonb_key_lookups_search_in_the_database_order() {
+    // In LATIN1, "é" is one byte and sorts first: {"a", "é", "ab", "zz"}. In UTF-8 it sorts last, so a search
+    // by UTF-8 order misses "é" here. Expected values were taken from PostgreSQL 18.6.
+    let db = Database::in_memory().unwrap();
+    let mut s = latin(&db, "l1", "LATIN1");
+    execute(&mut s, "CREATE TABLE j(v jsonb); INSERT INTO j VALUES ('{\"ab\":1,\"\u{e9}\":2,\"zz\":3,\"a\":4}')");
+    let row = "SELECT concat_ws('|', v::text, v->'\u{e9}', v->>'\u{e9}', v->'ab', v->'zz', v->'a', v ? '\u{e9}', v ? 'nope', \
+        v @> '{\"\u{e9}\":2}', v @> '{\"\u{e9}\":3}', v #> '{\u{e9}}', v #>> '{\u{e9}}', v['\u{e9}'], v #- '{\u{e9}}', \
+        v - '\u{e9}', jsonb_set(v, '{\u{e9}}', '5'), jsonb_path_query(v, '$.\"\u{e9}\"'), jsonb_path_exists(v, '$.\"nope\"')) \
+        FROM j";
+    let expected = "{\"a\": 4, \"\u{e9}\": 2, \"ab\": 1, \"zz\": 3}|2|2|1|3|4|t|f|t|f|2|2|2|\
+        {\"a\": 4, \"ab\": 1, \"zz\": 3}|{\"a\": 4, \"ab\": 1, \"zz\": 3}|{\"a\": 4, \"\u{e9}\": 5, \"ab\": 1, \"zz\": 3}|2|f";
+    assert_eq!(text(&mut s, row), expected);
+}
+
+#[test]
 fn a_parameter_the_encoding_lacks_aborts_the_transaction() {
     let db = Database::in_memory().unwrap();
     let mut s = latin(&db, "l1", "LATIN1");

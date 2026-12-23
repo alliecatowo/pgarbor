@@ -42,7 +42,7 @@ pub enum Jsonb {
     Number(Numeric),
     String(String),
     Array(Vec<Jsonb>),
-    /// INVARIANT: keys unique and sorted by `jsonb_key_cmp`.
+    /// INVARIANT: keys unique and sorted by `jsonb_key_cmp_in` of the database encoding.
     Object(Vec<(String, Jsonb)>),
 }
 
@@ -57,14 +57,10 @@ pub fn jsonb_key_cmp_in(encoding: i32, a: &str, b: &str) -> Ordering {
     a.len().cmp(&b.len()).then_with(|| a.cmp(&b))
 }
 
-/// Where the pair of `key` is. The pairs are in the order of the database, which differs from that of the strings
-/// only for keys beyond ASCII.
-pub(crate) fn key_position(pairs: &[(String, Jsonb)], key: &str) -> Option<usize> {
-    match pairs.binary_search_by(|(k, _)| jsonb_key_cmp(k, key)) {
-        Ok(i) => Some(i),
-        Err(_) if pairs.iter().any(|(k, _)| !k.is_ascii()) => pairs.iter().position(|(k, _)| k == key),
-        Err(_) => None,
-    }
+/// Where the pair of `key` is, by binary search in the order of the database `encoding`, which is the order
+/// `object_from_pairs_in` and the jsonb input sort by. The search is O(log n) in every encoding.
+pub(crate) fn key_position(encoding: i32, pairs: &[(String, Jsonb)], key: &str) -> Option<usize> {
+    pairs.binary_search_by(|(k, _)| jsonb_key_cmp_in(encoding, k, key)).ok()
 }
 
 impl Jsonb {
@@ -83,12 +79,17 @@ impl Jsonb {
         }
         Jsonb::Object(out)
     }
-    /// Look up an object key (None for non-objects / missing keys).
-    pub fn get_key(&self, key: &str) -> Option<&Jsonb> {
+    /// Look up an object key in a database with `encoding` (None for non-objects / missing keys).
+    pub fn get_key_in(&self, encoding: i32, key: &str) -> Option<&Jsonb> {
         match self {
-            Jsonb::Object(pairs) => key_position(pairs, key).map(|i| &pairs[i].1),
+            Jsonb::Object(pairs) => key_position(encoding, pairs, key).map(|i| &pairs[i].1),
             _ => None,
         }
+    }
+    /// [`Jsonb::get_key_in`] for the keys the parser writes as ASCII literals (JSON_TABLE and JSON_QUERY
+    /// specifications): an ASCII key sorts the same in every encoding, so the UTF-8 order is the database's.
+    pub fn get_key(&self, key: &str) -> Option<&Jsonb> {
+        self.get_key_in(UTF8, key)
     }
     /// `jsonb_typeof` name: "object", "array", "string", "number", "boolean", "null".
     pub fn type_name(&self) -> &'static str {
