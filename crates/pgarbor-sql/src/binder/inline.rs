@@ -215,8 +215,8 @@ pub fn inlined_body(
     let mut b = Binder::new(ctx, &source);
     let Some(value) = body_value(&mut b, f, call, purpose)? else { return Ok(None) };
     // PG `check_sql_fn_retval`: a result that is still a pseudo-type (`anyarray` when the argument is `anyarray`)
-    // is not a value a SQL function can return.
-    if pgarbor_types::TypeEnv::type_info(b.env, result.oid).is_some_and(|t| t.is_pseudo()) {
+    // is not a value a SQL function can return. `void` is: a body that returns it stands in for the call.
+    if result.oid != oids::VOID && pgarbor_types::TypeEnv::type_info(b.env, result.oid).is_some_and(|t| t.is_pseudo()) {
         let name = pgarbor_types::names::display_name(b.env, result.oid);
         let e = PgError::new(SqlState(*b"42P13"), format!("return type {name} is not supported for SQL functions"));
         return Err(body_error(e, f, purpose));
