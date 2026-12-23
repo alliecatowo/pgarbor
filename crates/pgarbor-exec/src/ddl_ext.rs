@@ -5,6 +5,7 @@
 use pgarbor_catalog::ddl::contrib::ExtensionPlan;
 use pgarbor_catalog::ddl::ext_spec::ExtDdl;
 use pgarbor_catalog::ddl::foreign::{ForeignChange, ForeignDdl};
+use crate::ddl_objects::{reference_lost_wait, Reference};
 use pgarbor_catalog::env::CatalogEnv;
 use pgarbor_catalog::model::ObjClass;
 use pgarbor_catalog::DdlOutcome;
@@ -60,6 +61,13 @@ pub fn exec_ext(cx: &mut ExecContext, stmt: &ExtDdl) -> Result<ExecResult> {
             ddl.alter_ts_following(stmt, &SqlExprRewriter)
         }
         other => ddl.run_ext(other),
+    })
+    .map_err(|error| match stmt {
+        ExtDdl::Foreign(ForeignDdl::CreateServer { wrapper, .. }) => {
+            let wrapper = before.snapshot().foreign_wrapper_by_name(wrapper).map(|w| Reference::Wrapper(w.oid));
+            reference_lost_wait(cx, wrapper.as_slice(), error)
+        }
+        _ => error,
     });
     let (_, outcome) = match applied {
         Ok(applied) => applied,

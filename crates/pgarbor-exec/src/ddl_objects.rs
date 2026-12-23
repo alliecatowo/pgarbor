@@ -112,6 +112,40 @@ fn schema_lost_wait(cx: &ExecContext, name: &str, owner: Oid, retry: PgError) ->
     }
 }
 
+/// An object a new or altered object will depend on. It was looked up before the statement waited for the
+/// catalog lock.
+pub(crate) enum Reference {
+    Schema(Oid),
+    Type(Oid),
+    Function(Oid),
+    /// A foreign-data wrapper, or another object of the extensibility kinds.
+    Wrapper(Oid),
+}
+
+/// PG `dependencyLockAndCheckObject`: a referenced object that another transaction dropped while the statement
+/// waited is reported as such, and not looked up anew. Any other error passes through.
+pub(crate) fn reference_lost_wait(cx: &ExecContext, refs: &[Reference], err: PgError) -> PgError {
+    if !is_catalog_retry(&err) {
+        return err;
+    }
+    let latest = match pgarbor_catalog::persist::load_data(&LatestCatalog { txn: &*cx.txn }) {
+        Ok(data) => data,
+        Err(e) => return e,
+    };
+    let seen = cx.se.env.snapshot().data();
+    // Only an object the statement saw can have been dropped: builtins are in neither.
+    let gone = refs.iter().find_map(|r| match r {
+        Reference::Schema(o) => (seen.namespaces.contains_key(o) && !latest.namespaces.contains_key(o)).then_some("schema"),
+        Reference::Type(o) => (seen.types.contains_key(o) && !latest.types.contains_key(o)).then_some("type"),
+        Reference::Function(o) => (seen.functions.contains_key(o) && !latest.functions.contains_key(o)).then_some("function"),
+        Reference::Wrapper(o) => (seen.ext.contains_key(o) && !latest.ext.contains_key(o)).then_some("foreign-data wrapper"),
+    });
+    match gone {
+        Some(what) => PgError::new(SqlState::UNDEFINED_OBJECT, format!("referenced {what} was concurrently dropped")),
+        None => err,
+    }
+}
+
 /// The system catalog whose unique name index a `CREATE` collides on.
 #[derive(Clone, Copy)]
 pub(crate) enum NameIndex {
@@ -123,6 +157,10 @@ pub(crate) enum NameIndex {
 /// another transaction committed while this statement waited for the catalog lock is a 23505 on the
 /// catalog's name index, `IF NOT EXISTS` and `OR REPLACE` included. Any other error passes through.
 pub(crate) fn name_lost_wait(cx: &ExecContext, index: NameIndex, namespace: Oid, name: &str, err: PgError) -> PgError {
+    if !is_catalog_retry(&err) {
+        return err;
+    }
+    let err = reference_lost_wait(cx, &[Reference::Schema(namespace)], err);
     if !is_catalog_retry(&err) {
         return err;
     }
@@ -248,6 +286,7 @@ pub fn exec_create_enum(cx: &mut ExecContext, spec: &CreateEnumSpec) -> Result<E
 pub fn exec_create_domain(cx: &mut ExecContext, spec: &CreateDomainSpec) -> Result<ExecResult> {
     ddl_command(cx, "CREATE DOMAIN", |ddl| ddl.create_domain(spec))
         .map_err(|e| name_lost_wait(cx, NameIndex::Type, spec.namespace, &spec.name, e))
+        .map_err(|e| reference_lost_wait(cx, &[Reference::Type(spec.base.oid)], e))
 }
 
 pub fn exec_create_composite(cx: &mut ExecContext, spec: &CreateCompositeSpec) -> Result<ExecResult> {
@@ -274,7 +313,8 @@ pub fn exec_create_function(cx: &mut ExecContext, f: &BoundCreateFunction) -> Re
         }
         made = ddl.create_function(&function, f.or_replace)?;
         Ok(made)
-    })?;
+    })
+    .map_err(|e| reference_lost_wait(cx, &function_references(&f.function), e))?;
     if f.or_replace {
         cx.se.services.forget_plpgsql_analyses(made);
     }
@@ -282,6 +322,20 @@ pub fn exec_create_function(cx: &mut ExecContext, f: &BoundCreateFunction) -> Re
         crate::plfunc::validate_function(cx, validator, made)?;
     }
     Ok(result)
+}
+
+/// The schema, the types and the objects of a SQL-standard body that a function depends on.
+fn function_references(function: &pgarbor_catalog::model::Function) -> Vec<Reference> {
+    let mut refs = vec![Reference::Schema(function.namespace), Reference::Type(function.ret)];
+    refs.extend(function.args.iter().map(|a| Reference::Type(a.type_oid)));
+    let body = function.sql_body.iter().flat_map(|body| &body.depends_on);
+    refs.extend(function.depends_on.iter().chain(body).filter_map(|on| match on.class {
+        pgarbor_catalog::model::ObjClass::Type => Some(Reference::Type(on.oid)),
+        pgarbor_catalog::model::ObjClass::Proc => Some(Reference::Function(on.oid)),
+        pgarbor_catalog::model::ObjClass::Namespace => Some(Reference::Schema(on.oid)),
+        _ => None,
+    }));
+    refs
 }
 
 /// PG `check_default_text_search_config` at CREATE FUNCTION (`PGC_S_TEST`): a configuration that does not exist
