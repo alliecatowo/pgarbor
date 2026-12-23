@@ -61,6 +61,8 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
         send
     } else if proc.nargs == 1 && proc.ret == CSTRING && TYPES.iter().any(|t| t.output == proc.prosrc) {
         output
+    } else if proc.prosrc == "domain_in" && proc.nargs == 3 {
+        domain_input
     } else if first == CSTRING
         && matches!(proc.nargs, 1 | 3)
         // A routine shared by many types (`array_in`, `enum_in`, ...) does not name its result type.
@@ -108,7 +110,33 @@ fn input(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
         Some(Datum::Null) => return Ok(Datum::Null),
         _ => -1,
     };
+    if ctx.result_type.oid == oids::RECORD {
+        // `record_in(cstring, typioparam, typmod)` names the row type in its second argument.
+        let Some(Datum::Oid(row)) = args.get(1) else { return Ok(Datum::Null) };
+        named_type(ctx, *row)?;
+        return io::input(&ctx.io_ctx(), TypeId { oid: *row, typmod }, text);
+    }
     io::input(&ctx.io_ctx(), TypeId { oid: ctx.result_type.oid, typmod }, text)
+}
+
+/// The catalog entry of a type named by an OID argument (PG `lookup_type_cache`: 42704 for an OID
+/// that names no type, which includes 0).
+fn named_type(ctx: &FuncCtx, oid: Oid) -> Result<crate::registry::TypeInfo> {
+    ctx.io_ctx().env.type_info(oid).ok_or_else(|| {
+        PgError::new(SqlState::UNDEFINED_OBJECT, format!("type with OID {oid} does not exist"))
+    })
+}
+
+/// `domain_in(cstring, domainType oid, typmod int4)`. The argument checks follow PG's `domain_in`;
+/// the input of a real domain (base type input plus its constraints) is not implemented yet.
+fn domain_input(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    let Some(Datum::Oid(domain)) = args.get(1) else { return Ok(Datum::Null) };
+    let info = named_type(ctx, *domain)?;
+    if info.typtype != b'd' {
+        let shown = crate::names::format_type(ctx.io_ctx().env, *domain, -1)?;
+        return Err(PgError::new(SqlState::DATATYPE_MISMATCH, format!("type {shown} is not a domain")));
+    }
+    Err(PgError::unimplemented("TYP-42", format!("domain_in for domain {}", info.name)))
 }
 
 fn typmod_input<const OID: Oid>(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
