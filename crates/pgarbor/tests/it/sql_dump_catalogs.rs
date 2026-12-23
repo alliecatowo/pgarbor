@@ -1,0 +1,45 @@
+//! Catalog details PostgreSQL's own pg_dump and pg_restore depend on. Expected values were
+//! observed on PostgreSQL 18.6.
+
+use crate::support;
+
+use pgarbor::Database;
+use pgarbor_types::Datum;
+use support::{execute, rows, session};
+
+fn text(values: &[&str]) -> Vec<Vec<Datum>> {
+    values.iter().map(|v| vec![Datum::Text((*v).into())]).collect()
+}
+
+#[test]
+fn a_view_records_what_it_names_on_its_return_rule() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t (k int PRIMARY KEY, v text)");
+    execute(&mut s, "CREATE VIEW w AS SELECT k, v FROM t GROUP BY k");
+    let q = "SELECT classid::regclass::text || ' ' || refclassid::regclass::text || ' ' || deptype::text FROM pg_depend \
+             WHERE objid = 'w'::regclass AND refclassid <> 'pg_namespace'::regclass GROUP BY 1 ORDER BY 1";
+    assert_eq!(rows(&mut s, q), text(&["pg_rewrite pg_class i", "pg_rewrite pg_class n", "pg_rewrite pg_constraint n"]));
+}
+
+#[test]
+fn partition_bounds_quote_all_but_integer_numeric_and_boolean() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE p (a int2, b int8, c numeric, d int4, e bool) PARTITION BY RANGE (a, b, c, d, e)");
+    execute(&mut s, "CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (1, 2, 3.5, 4, false) TO (2, 3, 4, 5, true)");
+    assert_eq!(
+        rows(&mut s, "SELECT pg_get_expr(relpartbound, oid) FROM pg_class WHERE relname = 'p1'"),
+        text(&["FOR VALUES FROM ('1', '2', 3.5, 4, false) TO ('2', '3', 4, 5, true)"])
+    );
+}
+
+#[test]
+fn identity_options_choose_the_sequence_persistence() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE UNLOGGED TABLE t (a int GENERATED ALWAYS AS IDENTITY (LOGGED), b int)");
+    execute(&mut s, "ALTER TABLE t ALTER COLUMN b SET NOT NULL, ALTER COLUMN b ADD GENERATED ALWAYS AS IDENTITY (UNLOGGED)");
+    let q = "SELECT relname || ' ' || relpersistence::text FROM pg_class WHERE relkind = 'S' ORDER BY 1";
+    assert_eq!(rows(&mut s, q), text(&["t_a_seq p", "t_b_seq u"]));
+}

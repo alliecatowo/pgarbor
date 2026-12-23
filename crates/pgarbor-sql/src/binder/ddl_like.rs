@@ -119,6 +119,7 @@ pub(super) fn like_columns(b: &Binder, src: &LikeSource, comments: &mut Vec<Like
                     restart: None,
                     cache: Some(seq.cache),
                     cycle: Some(seq.cycle),
+                    logged: None,
                 };
                 spec.identity = Some(IdentitySpec { kind: id.kind, options, sequence_name: None });
             }

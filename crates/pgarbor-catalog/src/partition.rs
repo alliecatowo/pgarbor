@@ -84,18 +84,20 @@ fn io_config() -> IoConfig {
 }
 
 /// True for types whose literals PG prints without quotes in a partition bound.
-fn unquoted_type(oid: Oid) -> bool {
-    matches!(oid, 20 | 21 | 23 | 700 | 701 | 1700 | 16 | 26)
-}
-
 fn quote_literal(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
-/// Text of one bound value.
+/// Text of one bound value (PG `get_const_expr` without a type label): only `integer`, `numeric`
+/// and `boolean` print bare.
 fn value_sql(ty: TypeId, v: &str) -> String {
-    let negative = v.starts_with('-');
-    if unquoted_type(ty.oid) && !negative && v.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '-')) {
+    let bare = match ty.oid {
+        23 | 1700 => v.starts_with(|c: char| c.is_ascii_digit()) && v.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '+' | '-' | 'e' | 'E')),
+        // The stored text is the boolean's output form.
+        16 => return if v.starts_with('t') { "true" } else { "false" }.to_string(),
+        _ => false,
+    };
+    if bare {
         v.to_string()
     } else {
         quote_literal(v)
