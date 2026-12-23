@@ -308,8 +308,10 @@ impl<'a> CatalogTxn<'a> {
         let keys = &self.data.indexes.get(&index).ok_or_else(|| errors::cache_lookup_failed("index", index))?.keys;
         let fresh: Vec<Oid> = keys.iter().map(|k| entry_collation(&env, k.collation, k.opclass)).collect();
         let changed = keys.iter().zip(&fresh).any(|(k, c)| k.entry_collation != *c);
-        if changed {
+        let refolded = !self.data.indexes.get(&index).is_some_and(|i| i.citext_by_ctype);
+        if changed || refolded {
             self.update_index(index, |ix| {
+                ix.citext_by_ctype = true;
                 for (k, c) in ix.keys.iter_mut().zip(&fresh) {
                     k.entry_collation = *c;
                 }
@@ -524,6 +526,7 @@ impl<'a> CatalogTxn<'a> {
             persistence: rel.persistence,
             parent: 0,
             tablespace,
+            citext_by_ctype: true,
         };
         self.put(CatalogObject::Index(index))?;
         Ok(oid)

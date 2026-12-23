@@ -131,9 +131,24 @@ pub struct IndexDesc {
     pub options: Vec<String>,
     /// Operators of the exclusion constraint this index backs, parallel to `keys`; else empty.
     pub exclusion: Vec<OpRef>,
+    /// [`Index::stale_citext_fold`]: the entries must not be read or written until the index is rebuilt.
+    pub stale: bool,
 }
 
 impl IndexDesc {
+    /// Refuse to use entries that an older PGArbor folded differently.
+    pub fn check_usable(&self) -> Result<()> {
+        if !self.stale {
+            return Ok(());
+        }
+        let name = pgarbor_types::text::format::quote_identifier(&self.name)?;
+        Err(PgError::new(
+            SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            format!("index \"{}\" holds citext keys of an older PGArbor and has to be rebuilt", self.name),
+        )
+        .with_hint(format!("Run REINDEX INDEX {name}.")))
+    }
+
     /// Name PG reports in unique violations: the constraint name if the index backs one, else the
     /// index name.
     pub fn violation_name(&self) -> &str {
@@ -651,6 +666,7 @@ fn index_desc(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid, i: &Index) ->
     }
     Ok(IndexDesc {
         checks,
+        stale: i.stale_citext_fold(&se.env),
         exclusion,
         oid: i.oid,
         name: i.name.clone(),

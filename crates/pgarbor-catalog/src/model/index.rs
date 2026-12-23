@@ -3,6 +3,9 @@
 //! Plain data, frozen (v1). Index DATA lives under the index OID as relation space
 //! (`[index relid][memcomparable key][rowid if non-unique]`, ARCHITECTURE §4); maintaining it is
 //! pgarbor-exec's job. The catalog only describes the index.
+use pgarbor_types::keycodec::keys_split_ties;
+use pgarbor_types::text::locale::Ctype;
+use pgarbor_types::TypeEnv;
 use super::common::StoredExpr;
 use super::relation::Persistence;
 use pgarbor_common::Oid;
@@ -180,6 +183,10 @@ pub struct Index {
     /// first one, which is the OID, remains.
     #[serde(default, skip_serializing_if = "crate::model::no_filenode")]
     pub filenode: Oid,
+    /// The entries of citext keys are folded as the database's LC_CTYPE folds (amendment
+    /// `catalog-citext-key-fold`). False in indexes of older builds, which folded as `C.UTF-8` does.
+    #[serde(default)]
+    pub citext_by_ctype: bool,
 }
 
 /// The stages of an index that queries cannot use: a concurrent build or removal is at work on it, or
@@ -207,6 +214,15 @@ fn default_true() -> bool {
 }
 
 impl Index {
+    /// Whether the entries are folded differently than a search of this database folds its value: built by
+    /// an older PGArbor, over citext, in a database whose LC_CTYPE is not that of `C.UTF-8`. Such an index
+    /// must be rebuilt before it is read or written.
+    pub fn stale_citext_fold(&self, env: &dyn TypeEnv) -> bool {
+        !self.citext_by_ctype
+            && env.database_text().ctype != Ctype::Unicode
+            && self.key_columns().iter().any(|k| keys_split_ties(env, k.type_id.oid))
+    }
+
     /// `pg_class.relam`.
     pub fn am_oid(&self) -> Oid {
         if self.user_am != 0 { self.user_am } else { self.method.am_oid() }

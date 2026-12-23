@@ -452,6 +452,7 @@ impl Relation {
             persistence: self.persistence,
             parent: 0,
             tablespace: self.tablespace,
+            citext_by_ctype: true,
         };
         let table = Relation { filenode: 0,
             oid: toast.table,

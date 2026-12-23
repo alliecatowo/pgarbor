@@ -820,6 +820,7 @@ pub fn lookup_unique(ex: &mut Executor, idx: &IndexDesc, values: &[Datum]) -> Re
             idx.key_cols.len()
         )));
     }
+    idx.check_usable()?;
     // NULLs are distinct in a unique index unless NULLS NOT DISTINCT: such a key never matches.
     if !idx.nulls_not_distinct && values.iter().any(|v| v.is_null()) {
         return Ok(None);
@@ -971,6 +972,7 @@ mod tests {
             unfinished: Vec::new(),
             indexes: vec![IndexDesc {
                 valid: true,
+                stale: false,
                 oid: 16401,
                 name: "t_a_key".into(),
                 unique: true,
