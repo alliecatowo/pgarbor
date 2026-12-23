@@ -62,7 +62,12 @@ fn assert_complete(s: &mut Session, table: &str, index: &str, key: &str) {
 /// Run `sql` in another session until `during` returns.
 fn beside(db: &Database, sql: &'static str, during: impl FnOnce()) -> Result<(), PgError> {
     std::thread::scope(|scope| {
-        let command = scope.spawn(move || session(db, "main").simple_query(sql).map(|_| ()));
+        let command = scope.spawn(move || {
+            let mut s = session(db, "main");
+            // The scope joins this thread before a failure in `during` releases what the command waits for.
+            execute(&mut s, "SET statement_timeout = '60s'");
+            s.simple_query(sql).map(|_| ())
+        });
         during();
         command.join().expect("the session of the command")
     })
