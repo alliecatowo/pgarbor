@@ -57,3 +57,30 @@ fn a_table_column_address_names_system_and_sequence_columns() {
     let sql = "SELECT * FROM pg_get_object_address('table column', '{public,t,nope}', '{}')";
     refused(&mut s, sql, b"42703", "column \"nope\" of relation \"public.t\" does not exist");
 }
+
+#[test]
+fn a_view_over_a_using_join_reads_back_after_the_key_is_renamed() {
+    let db = Database::in_memory().expect("db");
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE TABLE a(k int, x int)",
+        "CREATE TABLE b(k int, y int)",
+        "INSERT INTO a VALUES (1, 2)",
+        "INSERT INTO b VALUES (1, 3)",
+        "CREATE VIEW v AS SELECT * FROM a JOIN b USING (k)",
+        "ALTER TABLE a RENAME COLUMN k TO k2",
+        "ALTER TABLE a ADD COLUMN k int DEFAULT 9",
+        "CREATE TABLE a2(k int, x int, spare int)",
+        "INSERT INTO a2 VALUES (1, 2, 0)",
+        "CREATE VIEW v2 AS SELECT k, a2.x, b.y FROM a2 JOIN b USING (k)",
+        "ALTER TABLE a2 RENAME COLUMN k TO k2",
+        "ALTER TABLE a2 DROP COLUMN spare",
+    ] {
+        execute(&mut s, sql);
+    }
+    assert_eq!(rows(&mut s, "SELECT * FROM v"), vec![ints(&[1, 2, 3])]);
+    assert_eq!(rows(&mut s, "SELECT * FROM v2"), vec![ints(&[1, 2, 3])]);
+    let shown = rows(&mut s, "SELECT pg_get_viewdef('v'), pg_get_viewdef('v2')");
+    assert!(matches!(&shown[0][0], Datum::Text(def) if def.contains("a a(k, x, k_1)")), "{shown:?}");
+    assert!(matches!(&shown[0][1], Datum::Text(def) if def.contains("a2 a2(k, x)")), "{shown:?}");
+}

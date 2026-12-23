@@ -1243,23 +1243,25 @@ impl<'e> Printer<'e> {
                 // column alias list, which keeps those names for the references above it.
                 let shown_names = scope.cols.get(i).map(|c| c.as_slice()).unwrap_or(&[]);
                 let relation = self.env.snapshot().relation(*oid);
-                let renamed: Option<Vec<String>> = {
-                    let differs = entry.columns.iter().enumerate().any(|(j, c)| {
-                        !c.dropped
-                            && shown_names.get(j).is_some_and(|shown| {
-                                relation.and_then(|r| r.columns.get(j)).is_some_and(|now| now.name != *shown)
-                            })
-                    });
-                    differs.then(|| {
-                        entry
-                            .columns
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, c)| !c.dropped)
-                            .map(|(j, _)| shown_names.get(j).cloned().unwrap_or_default())
-                            .collect()
-                    })
-                };
+                // The list follows the relation's columns as they are now (PG `set_relation_column_names`): a
+                // column shows the name the query has for it, one added since its own, made distinct from
+                // those before it.
+                let renamed: Option<Vec<String>> = relation.and_then(|r| {
+                    let mut list: Vec<String> = Vec::new();
+                    let mut differs = false;
+                    for (j, column) in r.columns.iter().enumerate().filter(|(_, c)| !c.dropped) {
+                        let wanted = shown_names.get(j).cloned().unwrap_or_else(|| column.name.to_string());
+                        let mut shown = wanted.clone();
+                        let mut n = 0u32;
+                        while list.contains(&shown) {
+                            n += 1;
+                            shown = format!("{wanted}_{n}");
+                        }
+                        differs |= column.name != *shown;
+                        list.push(shown);
+                    }
+                    differs.then_some(list)
+                });
                 if refname != current_name(self.env, *oid, name) || renamed.is_some() {
                     self.push_alias(&refname)?;
                 }

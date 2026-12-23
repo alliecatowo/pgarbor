@@ -583,6 +583,7 @@ fn apply_command(
         AlterTableCmd::EnableTrigger { .. } => return Err(PgError::internal("trigger command reached apply_command")),
         AlterTableCmd::SetRuleEnabled { .. } => return Err(PgError::internal("rule command reached apply_command")),
         AlterTableCmd::AddColumn { spec, if_not_exists } => {
+            let before = ddl.env()?;
             for (relation, attnum) in ddl.alter_add_column(table, spec, *if_not_exists, only)? {
                 let snap = ddl.snapshot()?;
                 // PG `ATExecAddColumn`: a domain with constraints needs every row's value checked.
@@ -592,9 +593,12 @@ fn apply_command(
                     rewrites.push((relation, rw));
                 }
             }
+            ddl.reprint_queries_over(&before, table, &pgarbor_sql::rewrite::SqlExprRewriter)?;
         }
         AlterTableCmd::DropColumn { name, cascade, missing_ok } => {
+            let before = ddl.env()?;
             ddl.alter_drop_column(table, name, behavior(*cascade), *missing_ok, only)?;
+            ddl.reprint_queries_over(&before, table, &pgarbor_sql::rewrite::SqlExprRewriter)?;
         }
         AlterTableCmd::RenameColumn { old, new } => {
             ddl.alter_rename_column(table, old, new, only, &pgarbor_sql::rewrite::SqlExprRewriter)?;
