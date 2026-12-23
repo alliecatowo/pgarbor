@@ -458,6 +458,8 @@ fn eval_quantified(
     // The operators of a comparison across types take the tested value's type on the left.
     let lefts: Vec<TypeId> = match &test_expr.kind {
         pgarbor_sql::ir::ExprKind::Row(row) if n > 1 => row.args.iter().map(|a| a.ty).collect(),
+        // A row folded to one value: each column is compared as the type it is compared with.
+        _ if n > 1 => tys.clone(),
         _ => vec![test_expr.ty],
     };
     let tys: Vec<(TypeId, TypeId)> = lefts.into_iter().zip(tys).collect();
