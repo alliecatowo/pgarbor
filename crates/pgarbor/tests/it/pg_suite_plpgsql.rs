@@ -50,8 +50,19 @@ fn a_cursor_argument_after_a_named_one_takes_its_own_place() {
 fn a_regclass_name_in_a_missing_schema_is_a_missing_schema() {
     let db = Database::in_memory().expect("create");
     let mut s = session(&db, "main");
-    let error = s.simple_query("SELECT 'nonexistent.stuffs'::regclass").expect_err("regclass");
-    assert_eq!((error.sqlstate.code(), error.message.as_str()), ("3F000", "schema \"nonexistent\" does not exist"));
+    let mut error = |sql: &str| {
+        let e = s.simple_query(sql).expect_err("regclass");
+        (e.sqlstate.code().to_string(), e.message)
+    };
+    // A constant goes through `regclassin`, a text value through the `regclass(text)` cast.
+    assert_eq!(
+        error("SELECT 'nonexistent.stuffs'::regclass"),
+        ("42P01".to_string(), "relation \"nonexistent.stuffs\" does not exist".to_string())
+    );
+    assert_eq!(
+        error("SELECT 'nonexistent.stuffs'::text::regclass"),
+        ("3F000".to_string(), "schema \"nonexistent\" does not exist".to_string())
+    );
 }
 
 #[test]

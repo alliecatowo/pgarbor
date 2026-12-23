@@ -2097,7 +2097,7 @@ mod tests {
 
         let (result, env) = testing::run(&mut kv, &env, |tx| tx.add_constraint(table, &multi).map(|_| ()))?;
         let added = env.snapshot().constraints_of(table).into_iter()
-            .find(|c| c.name == "c_check2").expect("third table-level check");
+            .find(|c| c.name == "c_check3").expect("fourth table-level check");
         assert!(matches!(
             result.outcome.follow_ups.as_slice(),
             [FollowUp::ValidateCheck { table: target, constraint }]

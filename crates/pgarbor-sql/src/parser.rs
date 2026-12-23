@@ -9724,10 +9724,10 @@ mod tests {
         };
         assert_eq!(
             options("CREATE TABLE t (a int) WITH (fillfactor, toast.autovacuum_enabled, nn.x = 2)"),
-            "WITH (fillfactor = TRUE, \"toast.autovacuum_enabled\" = TRUE, \"nn.x\" = 2)"
+            "WITH (fillfactor = true, \"toast.autovacuum_enabled\" = true, \"nn.x\" = 2)"
         );
-        assert_eq!(options("ALTER TABLE t SET (autovacuum_enabled, fillfactor = 32)"), "SET (autovacuum_enabled = TRUE, fillfactor = 32)");
-        assert_eq!(options("CREATE INDEX i ON t (a) WITH (nn.fillfactor = 2, fastupdate)"), "\"nn.fillfactor\" = 2, fastupdate = TRUE");
+        assert_eq!(options("ALTER TABLE t SET (autovacuum_enabled, fillfactor = 32)"), "SET (autovacuum_enabled = true, fillfactor = 32)");
+        assert_eq!(options("CREATE INDEX i ON t (a) WITH (nn.fillfactor = 2, fastupdate)"), "\"nn.fillfactor\" = 2, fastupdate = true");
         assert!(parse("CREATE TABLE p1 PARTITION OF p FOR VALUES WITH (MODULUS 4, REMAINDER 0)").is_ok());
     }
 

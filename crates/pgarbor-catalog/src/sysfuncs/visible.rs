@@ -398,7 +398,7 @@ mod tests {
             Ok(_) => panic!("regclass of a missing relation must fail"),
         }
         match call_named(&env, "regclass", &[text("nos.x")]) {
-            Err(e) => assert_eq!(e.message, "relation \"nos.x\" does not exist"),
+            Err(e) => assert_eq!(e.message, "schema \"nos\" does not exist"),
             Ok(_) => panic!("regclass of a missing relation must fail"),
         }
         Ok(())

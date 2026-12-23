@@ -630,6 +630,10 @@ fn bind_derived(b: &mut Binder, subquery: &Query, lateral: bool, alias: Option<&
     }
     let bq = select::bind_subselect(b, subquery, &[])?;
     let columns = range_columns(&bq.output);
+    let one_column = alias.is_some_and(|a| a.name.quote_style == Some(crate::parser_sqljson::ONE_COLUMN_ALIAS));
+    if one_column && columns.len() != 1 {
+        return Err(diag::subquery_one_column(None));
+    }
     let alias_name = match alias {
         Some(a) => b.ident(&a.name),
         None => "unnamed_subquery".to_string(),

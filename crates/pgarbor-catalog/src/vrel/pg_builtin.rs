@@ -375,8 +375,9 @@ mod tests {
         with_ctx(|ctx| {
             let opc = PgOpclass.scan(ctx, &ScanRequest::all()).expect("opclass");
             assert_eq!(opc.len(), builtin::OPCLASSES.rows.len());
-            let int4 = &opc[0];
-            assert!(matches!(int4[0], Datum::Oid(1978)));
+            // Rows come in PG's heap order (pg_opclass.dat), which begins with an `array_ops`.
+            assert_eq!(text_of(&opc[0][2]), Some("array_ops"));
+            let int4 = opc.iter().find(|r| matches!(r[0], Datum::Oid(1978))).expect("int4_ops");
             assert_eq!(text_of(&int4[2]), Some("int4_ops"));
             assert!(matches!(int4[7], Datum::Bool(true)));
 
