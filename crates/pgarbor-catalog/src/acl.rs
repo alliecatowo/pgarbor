@@ -797,6 +797,19 @@ pub fn privilege_mask(
     Ok(held_privileges(graph, role, owner, acl, mask, with_grant_option, true))
 }
 
+/// PG `pg_attribute_aclmask`: [`privilege_mask`] for the ACL of one column, on which the data roles hold
+/// nothing. What they hold of the column they hold through its relation.
+pub fn column_privilege_mask(
+    graph: &RoleGraph,
+    role: Oid,
+    owner: Oid,
+    acl: &Acl,
+    mask: u32,
+    with_grant_option: bool,
+) -> Result<u32> {
+    Ok(held_privileges(graph, role, owner, acl, mask, with_grant_option, false))
+}
+
 /// [`privilege_mask`] for an object of `kind`. The predefined data roles hold bits only on relations
 /// and their columns (PG `pg_class_aclmask_ext`), so a large object does not get `SELECT` from
 /// `pg_read_all_data`.
@@ -912,7 +925,7 @@ impl<'a> SchemaRights<'a> {
             return true;
         }
         let graph = self.graph.get_or_init(|| RoleGraph::of(self.snapshot, self.database));
-        let mut held = held_privileges(graph, self.role, schema.owner, acl, mode, false, false);
+        let mut held = held_privileges(graph, self.role, schema.owner, acl, mode, false, true);
         if graph.uses_every_schema(self.role) {
             held |= mode & acl_mode::USAGE;
         }
