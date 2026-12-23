@@ -117,6 +117,10 @@ pub(crate) fn run_followups_by_table(
             FollowUp::PopulateMatView { relation } => {
                 ctas::populate_matview(&mut *cx, *relation)?;
             }
+            // PG `AT_REWRITE_ACCESS_METHOD`: the event fires, the rows stay where they are.
+            FollowUp::RewriteAccessMethod { table } => {
+                crate::event_trigger::table_rewrite(&mut *cx, *table, 8)?;
+            }
             FollowUp::RewriteTable { table } => {
                 if rewritten.contains(table) {
                     continue;
@@ -264,7 +268,10 @@ fn run_one(ex: &mut Executor, fu: &FollowUp) -> Result<()> {
         FollowUp::ConformComposite { table, attnum, type_oid, old_dropped, new_dropped } => {
             conform_composite(ex, *table, *attnum, &CompositeShape { type_oid: *type_oid, old_dropped, new_dropped })?;
         }
-        FollowUp::PopulateMatView { .. } | FollowUp::RewriteTable { .. } | FollowUp::BuildIndex { .. } => {
+        FollowUp::PopulateMatView { .. }
+        | FollowUp::RewriteTable { .. }
+        | FollowUp::RewriteAccessMethod { .. }
+        | FollowUp::BuildIndex { .. } => {
             return Err(PgError::internal("follow-up must run outside an executor"));
         }
     }

@@ -419,8 +419,25 @@ impl<'a> CatalogTxn<'a> {
         owned_by: (Oid, i16),
         identity: bool,
     ) -> Result<Oid> {
-        let resolved = resolve_sequence_options(options, None, Some(type_oid))?;
         let oid = self.new_oid()?;
+        self.create_column_sequence_as(oid, namespace, name, owner, persistence, type_oid, options, owned_by, identity)
+    }
+
+    /// `create_column_sequence` with an OID reserved earlier: CREATE TABLE reserves the sequences' OIDs
+    /// ahead of the table's, since PG creates them first (their pg_class rows come before the table's).
+    pub(crate) fn create_column_sequence_as(
+        &mut self,
+        oid: Oid,
+        namespace: Oid,
+        name: &str,
+        owner: Oid,
+        persistence: Persistence,
+        type_oid: Oid,
+        options: &SequenceOptions,
+        owned_by: (Oid, i16),
+        identity: bool,
+    ) -> Result<Oid> {
+        let resolved = resolve_sequence_options(options, None, Some(type_oid))?;
         let seq = build_sequence(oid, name, namespace, owner, persistence, &resolved, Some(owned_by), identity);
         self.put(CatalogObject::Sequence(seq))?;
         self.record_created(ObjectAddress::relation(oid));

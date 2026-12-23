@@ -327,6 +327,10 @@ impl<'a> CatalogTxn<'a> {
 
         // 2. OIDs and names
         let ns = spec.namespace;
+        // PG creates the sequences of serial and identity columns before the table (transformCreateStmt
+        // queues their CREATE SEQUENCE ahead of CREATE TABLE), so their OIDs come first.
+        let seq_count = spec.columns.iter().filter(|c| c.serial.is_some() || c.identity.is_some()).count();
+        let seq_oids: Vec<Oid> = (0..seq_count).map(|_| self.new_oid()).collect::<Result<_>>()?;
         let table_oid = self.new_oid()?;
         let rowtype = self.new_oid()?;
         let array_type = self.new_oid()?;
@@ -455,9 +459,14 @@ impl<'a> CatalogTxn<'a> {
 
         // 5. sequences
         let mut sequences: Vec<Oid> = Vec::with_capacity(plans.len());
-        for p in &plans {
+        for (k, p) in plans.iter().enumerate() {
             let attnum = (p.idx + 1) as i16;
-            let seq = self.create_column_sequence(
+            let seq_oid = match seq_oids.get(k) {
+                Some(oid) => *oid,
+                None => self.new_oid()?,
+            };
+            let seq = self.create_column_sequence_as(
+                seq_oid,
                 ns,
                 &p.name,
                 spec.owner,

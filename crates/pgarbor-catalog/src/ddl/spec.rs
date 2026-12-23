@@ -759,6 +759,10 @@ pub enum FollowUp {
     /// Rewrite every row of the table (ALTER COLUMN TYPE with a real conversion, ADD COLUMN with a
     /// volatile default, STORED generated column added/changed) then rebuild all indexes.
     RewriteTable { table: Oid },
+    /// ALTER TABLE / MATERIALIZED VIEW SET ACCESS METHOD changed the access method of a relation with
+    /// storage: PG's `AT_REWRITE_ACCESS_METHOD` (8), which fires a `table_rewrite` event. The rows
+    /// themselves are not moved (storage is the same for every access method).
+    RewriteAccessMethod { table: Oid },
     /// Delete all data keys of this relation or index OID (DROP TABLE/INDEX/MATERIALIZED VIEW).
     DropRelationData { relation: Oid },
     /// Create sequence state (`pgarbor_core::sequence::store::create`) for the sequence definition.

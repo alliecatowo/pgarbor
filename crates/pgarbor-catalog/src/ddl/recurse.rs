@@ -266,7 +266,7 @@ impl<'a> CatalogTxn<'a> {
         }
         if !con.no_inherit {
             for child in children {
-                self.propagate_not_null(child, column, &con.name, con.validated, true)?;
+                self.propagate_not_null(child, column, &con.name, con.validated, set_not_null)?;
             }
         }
         Ok(())
