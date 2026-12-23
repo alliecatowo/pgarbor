@@ -50,7 +50,8 @@ use crate::context::{ExecContext, ParameterRights};
 use crate::ddl_driver::{run_ddl, LatestCatalog};
 use crate::runtime::{Executor, Runtime};
 use pgarbor_types::catalog_data::Volatility;
-use pgarbor_sql::ir::{BoundExpr, ExprKind};
+use pgarbor_sql::ir::{BoolExpr, BoolOp, BoundExpr, CaseExpr, ExprKind};
+use pgarbor_types::Datum;
 use crate::error::is_catalog_retry;
 use crate::ddl_followup::run_followups;
 use crate::result::ExecResult;
@@ -254,7 +255,8 @@ pub fn exec_create_index(cx: &mut ExecContext, spec: &IndexSpec) -> Result<ExecR
 
 /// PG simplifies the expressions and the predicate of an index while the index is created
 /// (`RelationGetIndexPredicate`), which evaluates what is constant in them, calls of IMMUTABLE functions
-/// included, whether or not the table has rows.
+/// included, whether or not the table has rows. As in `build_index`, the functions run as the table's owner,
+/// under `pg_catalog, pg_temp`, in a security-restricted operation.
 fn evaluate_constant_calls(cx: &mut ExecContext, spec: &IndexSpec) -> Result<()> {
     let mut bound = Vec::new();
     for stored in spec.keys.iter().filter_map(|k| k.expr.as_ref()).chain(spec.predicate.as_ref()) {
@@ -264,30 +266,119 @@ fn evaluate_constant_calls(cx: &mut ExecContext, spec: &IndexSpec) -> Result<()>
     if bound.is_empty() || bound.iter().any(|e| e.volatility() != Volatility::Immutable) {
         return Ok(());
     }
-    let mut rt = Runtime::default();
-    let mut ex = Executor::new(&mut rt, cx);
-    bound.iter().try_for_each(|e| evaluate_constant_part(&mut ex, e))
+    let env = &cx.se.env;
+    let owner = env.snapshot().relation(spec.table).map_or_else(|| env.current_user(), |r| r.owner);
+    crate::ctas::with_restricted_search_path(cx, owner, true, |cx| {
+        let mut rt = Runtime::default();
+        let mut ex = Executor::new(&mut rt, cx);
+        bound.iter().try_for_each(|e| fold_part(&mut ex, e, false))
+    })
 }
 
-fn evaluate_constant_part(ex: &mut Executor, e: &BoundExpr) -> Result<()> {
-    let varies = e.volatility() != Volatility::Immutable
-        || e.any(&mut |e| matches!(e.kind, ExprKind::Column(_) | ExprKind::InputRef(_) | ExprKind::Param(_) | ExprKind::SubLink(_)));
-    if !varies {
+/// What PG `eval_const_expressions` folds, walked in the order PG simplifies it, so that only the parts PG
+/// folds are evaluated. `case_bound`: the innermost simple `CASE` has a constant operand, which is the value
+/// of its `CaseTestValue` (on `rt.case_stack`).
+fn fold_part(ex: &mut Executor, e: &BoundExpr, case_bound: bool) -> Result<()> {
+    if !varies(e, case_bound) {
         return crate::eval::eval(ex, e, &[]).map(drop);
     }
-    // A condition that is a constant decides which arms of a CASE remain at all.
-    if let ExprKind::Case(case) = &e.kind
-        && case.arms.iter().any(|arm| !arm.cond.any(&mut |e| matches!(e.kind, ExprKind::Column(_) | ExprKind::CaseTestValue)))
-    {
-        return Ok(());
-    }
-    let mut result = Ok(());
-    e.for_each_child(&mut |child| {
-        if result.is_ok() {
-            result = evaluate_constant_part(ex, child);
+    match &e.kind {
+        ExprKind::Case(case) => fold_case(ex, case, case_bound),
+        ExprKind::Bool(b) if b.op != BoolOp::Not => fold_connective(ex, b, case_bound).map(drop),
+        ExprKind::Coalesce(args) => {
+            // PG drops the NULL constants and ends the list at the first non-NULL constant.
+            for arg in args {
+                if varies(arg, case_bound) {
+                    fold_part(ex, arg, case_bound)?;
+                } else if !matches!(crate::eval::eval(ex, arg, &[])?, Datum::Null) {
+                    break;
+                }
+            }
+            Ok(())
         }
-    });
-    result
+        _ => {
+            let mut result = Ok(());
+            e.for_each_child(&mut |child| {
+                if result.is_ok() {
+                    result = fold_part(ex, child, case_bound);
+                }
+            });
+            result
+        }
+    }
+}
+
+/// Whether `e` depends on a row, or is not folded by PG at all, given whether `CaseTestValue` is a constant.
+/// A domain coercion is never folded (`CoerceToDomain`: its checks run at execution).
+fn varies(e: &BoundExpr, case_bound: bool) -> bool {
+    e.volatility() != Volatility::Immutable
+        || e.any(&mut |n| match &n.kind {
+            ExprKind::Column(_) | ExprKind::InputRef(_) | ExprKind::Param(_) | ExprKind::SubLink(_) | ExprKind::CoerceToDomain(_) => true,
+            ExprKind::CaseTestValue => !case_bound,
+            _ => false,
+        })
+}
+
+/// PG `simplify_or_arguments` / `simplify_and_arguments`: a nested connective of the same kind is flattened,
+/// and the first constant that decides the result (TRUE in OR, FALSE in AND) ends the list. `Ok(true)`: decided.
+fn fold_connective(ex: &mut Executor, b: &BoolExpr, case_bound: bool) -> Result<bool> {
+    let decides = b.op == BoolOp::Or;
+    for arg in &b.args {
+        match &arg.kind {
+            ExprKind::Bool(inner) if inner.op == b.op => {
+                if fold_connective(ex, inner, case_bound)? {
+                    return Ok(true);
+                }
+            }
+            _ if varies(arg, case_bound) => fold_part(ex, arg, case_bound)?,
+            _ => {
+                if matches!(crate::eval::eval(ex, arg, &[])?, Datum::Bool(v) if v == decides) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// PG `eval_const_expressions_mutator` for CASE. A constant operand becomes the `CaseTestValue` of every arm.
+fn fold_case(ex: &mut Executor, case: &CaseExpr, case_bound: bool) -> Result<()> {
+    let mut operand = None;
+    if let Some(arg) = &case.arg {
+        if varies(arg, case_bound) {
+            fold_part(ex, arg, case_bound)?;
+        } else {
+            operand = Some(crate::eval::eval(ex, arg, &[])?);
+        }
+    }
+    let bound = operand.is_some();
+    if let Some(value) = operand {
+        ex.rt.case_stack.push(value);
+    }
+    let outcome = fold_arms(ex, case, bound);
+    if bound {
+        ex.rt.case_stack.pop();
+    }
+    outcome
+}
+
+fn fold_arms(ex: &mut Executor, case: &CaseExpr, bound: bool) -> Result<()> {
+    for arm in &case.arms {
+        if !varies(&arm.cond, bound) {
+            // A constant condition: FALSE and NULL drop the arm unfolded; TRUE makes its result the CASE's
+            // default, and the arms and the default after it are never reached.
+            if matches!(crate::eval::eval(ex, &arm.cond, &[])?, Datum::Bool(true)) {
+                return fold_part(ex, &arm.result, bound);
+            }
+            continue;
+        }
+        fold_part(ex, &arm.cond, bound)?;
+        fold_part(ex, &arm.result, bound)?;
+    }
+    match &case.default {
+        Some(default) => fold_part(ex, default, bound),
+        None => Ok(()),
+    }
 }
 
 pub fn exec_create_sequence(cx: &mut ExecContext, spec: &CreateSequenceSpec) -> Result<ExecResult> {
