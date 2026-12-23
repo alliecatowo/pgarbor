@@ -230,7 +230,29 @@ pub(crate) fn apply_commit(txn: &Txn, w: &mut WriteTxn<'_>) -> Result<pgarbor_co
     // A session of the shared database keeps every key in that one tree.
     let (shared, mut local): (BTreeMap<_, _>, BTreeMap<_, _>) =
         txn.overlay.committed_entries().into_iter().partition(|(k, _)| db != SHARED_DATABASE_OID && is_shared_key(k));
-    local.extend(guarded_writes(txn, &w.tree(old_root))?);
+    let mut shared = shared;
+    for write in &txn.guarded {
+        // As for the other writes: each key is read and written in the tree that has it.
+        let in_shared = |key: &[u8]| db != SHARED_DATABASE_OID && is_shared_key(key);
+        let mut holds = true;
+        for (i, key) in write.unchanged.iter().enumerate() {
+            // A prepared transaction has kept what its snapshot showed; it has no snapshot any more.
+            let before = match (&write.base, &txn.snapshot) {
+                (Some(base), _) => base.get(i).cloned().flatten(),
+                (None, Some(snapshot)) => snapshot.base_get(key)?,
+                (None, None) => {
+                    holds = false;
+                    break;
+                }
+            };
+            let root = if in_shared(key) { root_of(SHARED_DATABASE_OID)? } else { old_root };
+            holds = holds && w.tree(root).get(key)? == before;
+        }
+        if holds {
+            let tree = if in_shared(&write.key) { &mut shared } else { &mut local };
+            tree.insert(write.key.clone(), write.value.clone());
+        }
+    }
     let shared = (!shared.is_empty()).then(|| WriteBatch::from_map(shared));
     let local = WriteBatch::from_map(local);
     w.require_feature(txn.features);
@@ -281,26 +303,6 @@ pub(crate) fn apply_commit(txn: &Txn, w: &mut WriteTxn<'_>) -> Result<pgarbor_co
     };
     w.set_directory_root(new_dir);
     Ok(new_root)
-}
-
-/// The writes of [`Txn::write_if_unchanged`] whose guards still hold in the tree the commit goes on.
-fn guarded_writes(txn: &Txn, head: &dyn KvRead) -> Result<Vec<(Vec<u8>, Option<Vec<u8>>)>> {
-    let mut out = Vec::with_capacity(txn.guarded.len());
-    for write in &txn.guarded {
-        let mut holds = true;
-        for (i, key) in write.unchanged.iter().enumerate() {
-            let before = match (&write.base, &txn.snapshot) {
-                (Some(base), _) => base.get(i).cloned().flatten(),
-                (None, Some(snapshot)) => snapshot.base_get(key)?,
-                (None, None) => return Ok(Vec::new()),
-            };
-            holds = holds && head.get(key)? == before;
-        }
-        if holds {
-            out.push((write.key.clone(), write.value.clone()));
-        }
-    }
-    Ok(out)
 }
 
 pub fn describe_commit(seq: Option<CommitSeq>) -> String {

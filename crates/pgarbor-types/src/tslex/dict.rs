@@ -296,8 +296,9 @@ pub enum Dictionary {
 
 impl Dictionary {
     /// The template's init function. `subdictionary` resolves the `Dictionary` option of a
-    /// thesaurus.
+    /// thesaurus. `ctype` is that of the database, with which a thesaurus reads its rules.
     pub fn build(
+        ctype: Ctype,
         template: Template,
         options: &[DictOption],
         subdictionary: &dyn Fn(&str) -> Result<Dictionary>,
@@ -393,7 +394,7 @@ impl Dictionary {
                 }
                 let file = file.ok_or_else(|| invalid("missing DictFile parameter"))?;
                 let sub = sub.ok_or_else(|| invalid("missing Dictionary parameter"))?;
-                Ok(Dictionary::Thesaurus(Box::new(Thesaurus::load(file, subdictionary(sub)?)?)))
+                Ok(Dictionary::Thesaurus(Box::new(Thesaurus::load(ctype, file, subdictionary(sub)?)?)))
             }
         }
     }

@@ -192,8 +192,13 @@ mod copy_stmt;
 /// Errors: 42601 syntax errors / unterminated literals (see `syntax_error`), 0A000 for recognized
 /// but unsupported statements (`classify`), 54001 nesting too deep.
 pub fn parse(sql: &str) -> Result<Vec<RawStatement>> {
+    parse_in(UTF8, sql)
+}
+
+/// [`parse`] for text in a database with `encoding`, whose `E''` escapes stand for bytes of it.
+pub fn parse_in(encoding: i32, sql: &str) -> Result<Vec<RawStatement>> {
     borrowed(|| {
-        let src = Arc::new(SourceMap::new(sql));
+        let src = Arc::new(SourceMap::new(sql).with_encoding(encoding));
         let tokens = tokenize_batch(sql, &src)?;
         parse_ranges(src, &tokens, split_statements(&tokens))
     })
@@ -257,8 +262,13 @@ pub(crate) fn tokenize_client(
 /// The statements of a stored SQL-standard routine body (`RETURN expr` or `BEGIN ATOMIC ... END`,
 /// written by `deparse_routine_body`), ready to bind.
 pub fn parse_routine_body(sql: &str) -> Result<Vec<RawStatement>> {
+    parse_routine_body_in(UTF8, sql)
+}
+
+/// [`parse_routine_body`] in a database with `encoding`.
+pub fn parse_routine_body_in(encoding: i32, sql: &str) -> Result<Vec<RawStatement>> {
     borrowed(|| {
-        let (body, src) = parse_routine_body_form(sql)?;
+        let (body, src) = parse_routine_body_form(encoding, sql)?;
         Ok(match body {
             RoutineBody::Return(stmt) => vec![stmt.to_raw(&src)],
             RoutineBody::Atomic(stmts) => stmts.iter().map(|s| s.to_raw(&src)).collect(),
@@ -267,8 +277,8 @@ pub fn parse_routine_body(sql: &str) -> Result<Vec<RawStatement>> {
 }
 
 /// [`parse_routine_body`] keeping which form the body has.
-pub(crate) fn parse_routine_body_form(sql: &str) -> Result<(RoutineBody, Arc<SourceMap>)> {
-    let src = Arc::new(SourceMap::new(sql));
+pub(crate) fn parse_routine_body_form(encoding: i32, sql: &str) -> Result<(RoutineBody, Arc<SourceMap>)> {
+    let src = Arc::new(SourceMap::new(sql).with_encoding(encoding));
     let tokens = tokenize_batch(sql, &src)?;
     let body = crate::parser_extra::routine::routine_body(&tokens, &src)?;
     Ok((body, src))
@@ -992,7 +1002,8 @@ fn gs_expand(s: &[TokenWithSpan], from: usize, to: usize, out: &mut Vec<Vec<Toke
 /// `FROM ((((a JOIN b ..) JOIN c ..) JOIN d ..) JOIN e ..)`: parentheses around the left side of a join say what the
 /// grammar does without them, and PG builds the same tree. sqlparser 0.63 reads every one of them as a sub-query first and
 /// goes through all inside it again, so a deep nest takes time that grows with its square. They are left out here when
-/// there are many. A pair is such a side when a join follows it and it holds a join itself.
+/// there are many. A pair is such a side when a join follows it and it holds a join itself and is not a query, whose
+/// parentheses are its own (gram.y `select_with_parens`).
 fn unwrap_left_joins(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     /// Nests up to this deep cost nothing to read again.
     const FEW: usize = 16;
@@ -1009,24 +1020,26 @@ fn unwrap_left_joins(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
             k += 1;
             continue;
         }
-        // The pairs still open, with whether a join has been seen directly inside, up to the end of the first one.
-        let mut open: Vec<(usize, bool)> = Vec::new();
+        // The pairs still open, with whether a join and a SELECT have been seen directly inside, up to the end
+        // of the first one.
+        let mut open: Vec<(usize, bool, bool)> = Vec::new();
         let leading = (first..sig.len()).find(|&j| !is(j, &Token::LParen)).unwrap_or(sig.len());
         k = first;
         while k < sig.len() {
             if is(k, &Token::LParen) {
-                open.push((k, false));
+                open.push((k, false, false));
             } else if is(k, &Token::RParen) {
-                let Some((start, joined)) = open.pop() else { break };
+                let Some((start, joined, query)) = open.pop() else { break };
                 let join = matches!(word(k + 1).as_deref(), Some("JOIN" | "CROSS" | "INNER" | "LEFT" | "RIGHT" | "FULL" | "NATURAL"));
-                if start < leading && joined && join {
+                if start < leading && joined && !query && join {
                     dropped.extend([sig[start], sig[k]]);
                 }
                 if open.is_empty() {
                     break;
                 }
-            } else if let Some((_, joined)) = open.last_mut() {
+            } else if let Some((_, joined, query)) = open.last_mut() {
                 *joined |= word(k).as_deref() == Some("JOIN");
+                *query |= word(k).as_deref() == Some("SELECT");
             }
             k += 1;
         }
@@ -10018,6 +10031,19 @@ mod tests {
         assert_eq!(e.sqlstate.code(), "0A000");
         assert_eq!(e.message, "CREATE SCHEMA IF NOT EXISTS cannot include schema elements");
         assert_eq!(e.position, Some(33));
+    }
+
+    #[test]
+    fn a_query_at_the_bottom_of_a_deep_join_keeps_its_parentheses() {
+        let sql = format!(
+            "SELECT 1 FROM {}(SELECT a.id FROM a JOIN b USING (id)) JOIN c ON true){}",
+            "(".repeat(17),
+            " JOIN d ON true)".repeat(16)
+        );
+        let toks = Tokenizer::new(&PostgreSqlDialect {}, &sql).tokenize_with_location().expect("tokenizes");
+        let kept: String = unwrap_left_joins(toks).iter().map(|t| t.token.to_string()).collect();
+        assert!(kept.contains("(SELECT a.id FROM a JOIN b USING (id)) JOIN c"), "{kept}");
+        parse(&sql).expect("parses");
     }
 
     #[test]

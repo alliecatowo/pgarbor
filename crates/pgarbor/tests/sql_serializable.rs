@@ -271,3 +271,29 @@ fn an_index_only_scan_of_gist_reads_what_it_finds() {
     run(&mut b, "INSERT INTO pts VALUES (point(50, 50))");
     run(&mut b, "COMMIT");
 }
+
+/// Counting `Heap Fetches` reads no row of a table unchanged since VACUUM: two index-only point lookups
+/// conflict with no update of a row neither of them read. PostgreSQL 18.6 commits both.
+#[test]
+fn explain_analyze_of_an_index_only_scan_reads_only_its_row() {
+    let (_db, mut a, mut b) = pair(
+        "CREATE TABLE s(id int primary key, v int);
+         INSERT INTO s SELECT g, g FROM generate_series(1, 20000) g",
+    );
+    run(&mut a, "VACUUM ANALYZE s");
+    for s in [&mut a, &mut b] {
+        run(s, "SET enable_seqscan = off");
+        run(s, "SET enable_bitmapscan = off");
+        run(s, BEGIN);
+    }
+    for (s, id) in [(&mut a, 1), (&mut b, 20000)] {
+        let sql = format!("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT id FROM s WHERE id = {id}");
+        let results = s.simple_query(&sql).expect("explain");
+        let Some(StatementResult::Rows { rows, .. }) = results.last().map(|o| &o.result) else { panic!("no plan") };
+        assert!(rows.iter().any(|r| r[0] == Datum::Text("  Heap Fetches: 0".into())), "{rows:?}");
+    }
+    run(&mut a, "UPDATE s SET v = 0 WHERE id = 7000");
+    run(&mut b, "UPDATE s SET v = 0 WHERE id = 14000");
+    run(&mut a, "COMMIT");
+    run(&mut b, "COMMIT");
+}

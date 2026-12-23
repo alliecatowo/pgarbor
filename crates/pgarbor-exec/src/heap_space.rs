@@ -42,7 +42,7 @@ use pgarbor_types::physical::{
 use pgarbor_types::Datum;
 
 use crate::context::ExecContext;
-use crate::rowstore::HeapCursor;
+use crate::rowstore::{row_key, HeapCursor};
 use crate::runtime::{Executor, Runtime};
 use crate::tabledesc::{self, IndexDesc, TableDesc};
 use crate::toast::columns_as_written;
@@ -815,30 +815,52 @@ pub(crate) fn survey(
 }
 
 /// Tells how often a scan of an index alone would visit the heap in PostgreSQL (`Heap Fetches`).
-pub(crate) struct Visibility(Option<HeapSpace>);
+pub(crate) enum Visibility {
+    /// No VACUUM has marked a page all-visible, and there is no dead row.
+    Nothing,
+    /// The table has not changed since VACUUM: every row with a lower id is on an all-visible page.
+    Below(u64),
+    /// What changed since is known from the pages of all rows.
+    Surveyed(Box<HeapSpace>),
+}
 
 impl Visibility {
     pub(crate) fn of(ex: &mut Executor, td: &TableDesc, index: Oid) -> Result<Visibility> {
-        let vacuumed = ex.se().env.snapshot().relation_stats(td.oid).is_some_and(|s| s.visible_below > 0);
+        let below = ex.se().env.snapshot().relation_stats(td.oid).map_or(0, |s| s.visible_below);
         // PostgreSQL takes no predicate lock on the visibility map.
         ex.untracked(|ex| {
-            if !vacuumed && DeadRows::new(td.oid).peek(ex.cx)?.is_none() {
-                return Ok(Visibility(None));
+            if DeadRows::new(td.oid).peek(ex.cx)?.is_none() {
+                if below == 0 {
+                    return Ok(Visibility::Nothing);
+                }
+                // One probe for a row newer than the VACUUM spares reading all of them.
+                let (first, last) = (row_key(td.oid, below), row_key(td.oid, u64::MAX));
+                if kv_scan_vec(&*ex.cx.txn, Bound::Included(&first), Bound::Included(&last), 1)?.is_empty() {
+                    return Ok(Visibility::Below(below));
+                }
             }
             let marked = ex.txn().dead_entries_marked_before(index);
-            Ok(Visibility(Some(survey(ex, td, marked, |_, _| {})?)))
+            Ok(Visibility::Surveyed(Box::new(survey(ex, td, marked, |_, _| {})?)))
         })
     }
 
     /// Whether row `rowid` is on an all-visible page.
     pub(crate) fn covers(&self, rowid: u64) -> bool {
-        self.0.as_ref().is_some_and(|space| space.is_visible(rowid))
+        match self {
+            Visibility::Nothing => false,
+            Visibility::Below(below) => rowid < *below,
+            Visibility::Surveyed(space) => space.is_visible(rowid),
+        }
     }
 
     /// Entries of dead row versions in `idx` that no scan has marked. Which part of the index they are in is not
     /// known, nor which rows a partial index had.
     pub(crate) fn dead_entries(&self, ex: &mut Executor, idx: &IndexDesc) -> Result<u64> {
-        let Some(space) = self.0.as_ref().filter(|_| idx.predicate.is_none()) else { return Ok(0) };
+        // Without a survey there is no dead row.
+        let Visibility::Surveyed(space) = self else { return Ok(0) };
+        if idx.predicate.is_some() {
+            return Ok(0);
+        }
         let marked = space.found.dead_entries.saturating_sub(space.found.recent_entries);
         // Those the index never had are the oldest.
         let missing = ex.untracked(|ex| IndexSpace::read(ex.cx, idx.oid))?.missing.saturating_sub(marked);
