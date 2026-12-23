@@ -255,6 +255,8 @@ pub struct PlannerState<'a> {
     /// What the nodes above the one that is planned next want of its rows. Taken by the first node that decides
     /// itself what it reads.
     pub wanted: Option<Wanted>,
+    /// The statement has an `ORDER BY` somewhere.
+    pub orders_rows: bool,
 }
 
 impl<'a> PlannerState<'a> {
@@ -266,6 +268,7 @@ impl<'a> PlannerState<'a> {
             cte_binds: Vec::new(),
             converted: Vec::new(),
             wanted: None,
+            orders_rows: false,
             result_outputs: Default::default(),
             cte_scopes: Vec::new(),
             level_cte_scopes: Vec::new(),

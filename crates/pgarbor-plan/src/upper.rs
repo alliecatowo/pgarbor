@@ -40,6 +40,7 @@ pub(crate) fn paths(st: &mut PlannerState, lp: &LogicalPlan, goal: Goal) -> Resu
         LogicalNode::Aggregate(a) => crate::agg::aggregate_paths(st, lp, a, goal),
         LogicalNode::Window(w) => crate::window::window_paths(st, lp, w, goal),
         LogicalNode::Sort(s) => {
+            st.orders_rows = true;
             let kept = goal.kept;
             let below = Goal { order_by: s.keys.clone(), ..goal.ordered(s.keys.clone(), false) };
             // Rows that are only sorted need no more of the input sorted than of the result.

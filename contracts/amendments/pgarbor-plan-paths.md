@@ -90,8 +90,10 @@ each: `node_incremental_sort.rs`, `node_merge_append.rs`, `node_setops.rs`.
 
 * Partitionwise joins and grouping: `append::paths` takes any inputs with their own `Rel`. Give it one `Rel` per pair of
   partitions, or per partition to group, and add the result to the `Rel` of the join or the aggregate.
-* Parallel plans: add a second list of partial paths to `Rel`, with a worker count in `Path`. Gather and Gather Merge turn
-  them into ordinary paths in `upper::rows` and in each upper step. The executor has no parallel nodes yet.
+* Parallel plans: `parallel.rs` adds `Gather` and `Gather Merge` to the plan that the paths chose, where its own costs
+  say they are cheaper. Join methods and access paths are still chosen as for one process. To choose them for parallel
+  plans too, add a second list of partial paths to `Rel`, with a worker count in `Path`, and turn them into ordinary
+  paths with `Gather` in `upper::rows` and in each upper step.
 * MIN and MAX by index: one more path in `agg::aggregate_paths`: for each aggregate a `Goal { order, fraction: 1.0 }` on
   the input with `IS NOT NULL` added, as an init plan (`planagg.c`).
 * Grouping: `GROUP BY` keys in the sequence of an input order are found through `Goal.any_sequence`; the input of ordered
