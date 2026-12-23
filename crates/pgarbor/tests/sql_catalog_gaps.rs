@@ -206,3 +206,18 @@ fn an_inference_predicate_keeps_its_collation() {
         assert_eq!((err.sqlstate, err.message.as_str()), (pgarbor_common::SqlState::DATATYPE_MISMATCH, "collations are not supported by type boolean"), "{sql}");
     }
 }
+
+/// PostgreSQL 18.6: "function int4_dist(integer, integer) does not exist".
+#[test]
+fn extension_update_fails_for_a_renamed_script_function() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE EXTENSION btree_gist VERSION '1.5'");
+    execute(&mut s, "ALTER FUNCTION int4_dist(integer, integer) RENAME TO mine");
+    let err = s.simple_query("ALTER EXTENSION btree_gist UPDATE TO '1.6'").unwrap_err();
+    assert_eq!(
+        (err.sqlstate, err.message.as_str()),
+        (pgarbor_common::SqlState::UNDEFINED_FUNCTION, "function int4_dist(integer, integer) does not exist")
+    );
+    assert_eq!(rows(&mut s, "SELECT extversion FROM pg_extension WHERE extname = 'btree_gist'"), vec![vec![text("1.5")]]);
+}
