@@ -779,9 +779,11 @@ impl<'a> CatalogTxn<'a> {
         }
         if all.parallel && !old.parallel {
             for m in extension.members.iter().filter(|m| m.class == ObjClass::Proc) {
-                let Some(name) = snap.function(m.oid).map(|f| f.name.as_str()) else { continue };
-                if let Some(spec) = old.functions.iter().find(|f| f.name == name) {
-                    self.alter_function_attrs(m.oid, &FunctionChanges { parallel: Some(spec.parallel), ..FunctionChanges::default() })?;
+                let Some(function) = snap.function(m.oid).filter(|f| f.namespace == plan.namespace) else { continue };
+                for spec in old.functions.iter().filter(|s| s.name == function.name) {
+                    if self.has_script_arguments(&x, spec, function)? {
+                        self.alter_function_attrs(m.oid, &FunctionChanges { parallel: Some(spec.parallel), ..FunctionChanges::default() })?;
+                    }
                 }
             }
         }
@@ -818,6 +820,14 @@ impl<'a> CatalogTxn<'a> {
         extension.members.retain(|m| m.class != ObjClass::Operator || !gone.contains(&m.oid));
         self.put_ext(ExtObject::Extension(extension))?;
         self.drop_operators(false, &targets, false)
+    }
+
+    /// Whether `function` takes exactly the input types `spec` declares, as an update script names it.
+    fn has_script_arguments(&mut self, x: &Installing, spec: &FunctionSpec, function: &Function) -> Result<bool> {
+        let input = |mode: &ArgMode| !matches!(mode, ArgMode::Out | ArgMode::Table);
+        let declared = spec.args.iter().filter(|(_, _, mode)| !matches!(mode, b'o' | b't'));
+        let declared = declared.map(|(ty, _, _)| self.script_type(x, ty)).collect::<Result<Vec<_>>>()?;
+        Ok(function.args.iter().filter(|a| input(&a.mode)).map(|a| a.type_oid).eq(declared))
     }
 
     /// Make the objects `add`, which belong to `all`.

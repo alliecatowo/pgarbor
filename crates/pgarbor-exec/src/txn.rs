@@ -630,7 +630,7 @@ impl ExecTxn for TxnKv<'_> {
         Some(self.txn().engine().container().commit_position())
     }
     fn note_long_values(&mut self) {
-        self.txn().engine().container().require_feature(pgarbor_core::FEATURE_LONG_VALUES);
+        self.txn_mut().require_feature(pgarbor_core::FEATURE_LONG_VALUES);
     }
     fn isolation(&self) -> IsolationLevel {
         self.txn().isolation()
