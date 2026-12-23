@@ -177,6 +177,8 @@ pub enum ExtObjRef {
     Domain(TypeName),
     /// TABLE, VIEW, SEQUENCE, ...: `relkind` is the one the keyword names.
     Relation { keyword: String, name: QName },
+    /// A column of a relation or a sequence (`SECURITY LABEL ON COLUMN`).
+    Column { table: QName, column: String },
     /// TYPE or DOMAIN.
     Type { domain: bool, name: TypeName },
     Schema(String),
@@ -333,8 +335,9 @@ pub enum ExtDdl {
     DropTransform { if_exists: bool, for_type: TypeName, language: String, cascade: bool },
 
     Comment { object: ExtObjRef, text: Option<String> },
-    /// SECURITY LABEL up to the provider lookup, which fails before the object is resolved.
-    SecurityLabel { provider: Option<String> },
+    /// SECURITY LABEL: the provider lookup comes first, then the object (`Unresolved` carries a
+    /// failed lookup until then), then the owner check and the label (`ddl::seclabel`).
+    SecurityLabel { provider: Option<String>, object: ExtObjRef, label: Option<String> },
 
     CreateType { name: QName, definition: TypeDefinition },
     AlterTypeSet { ty: Oid, defs: Vec<DefItem> },

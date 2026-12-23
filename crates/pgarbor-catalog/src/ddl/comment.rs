@@ -502,7 +502,7 @@ impl<'a> CatalogTxn<'a> {
     // ------------------------------------------------------------------ private helpers
 
     /// True when the current role is a superuser (per the snapshot's role row).
-    fn current_is_superuser(&self, snap: &CatalogSnapshot) -> bool {
+    pub(crate) fn current_is_superuser(&self, snap: &CatalogSnapshot) -> bool {
         snap.role(self.current_user()).is_some_and(|r| r.superuser)
     }
 
