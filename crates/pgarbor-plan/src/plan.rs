@@ -237,12 +237,17 @@ impl PlanNode {
             NodeKind::IndexScan(s) => s.method.as_ref().is_none_or(|m| m.backward),
             NodeKind::VirtualScan(_)
             | NodeKind::ValuesScan(_)
-            | NodeKind::FunctionScan(_)
             | NodeKind::CteScan(_)
             | NodeKind::WorkTableScan(_)
             | NodeKind::TransitionScan(_)
             | NodeKind::Sort(_)
             | NodeKind::Materialize(_) => true,
+            // PostgreSQL's scan of JSON_TABLE and XMLTABLE (`TableFuncScan`) cannot go back.
+            NodeKind::FunctionScan(scan) => !scan.funcs.iter().any(|f| match &f.expr.kind {
+                ExprKind::JsonTable(_) => true,
+                ExprKind::Xml(xml) => matches!(xml.op, pgarbor_sql::ir::XmlOp::Table { .. }),
+                _ => false,
+            }),
             // These pass the question to their input; a `Result` without one cannot go back.
             NodeKind::Result(_)
             | NodeKind::Filter(_)

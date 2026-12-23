@@ -627,6 +627,11 @@ fn shares_transition(cx: &ExecContext, a: &AggCallRt, b: &AggCallRt) -> bool {
     {
         return false;
     }
+    // A volatile input is evaluated for each aggregate that names it (PG `find_compatible_agg`).
+    let inputs = x.args.iter().chain(&x.filter).chain(x.order_by.iter().map(|k| &k.expr));
+    if inputs.into_iter().any(pgarbor_plan::pushdown::is_volatile) {
+        return false;
+    }
     if ca.transition.oid != cb.transition.oid || ca.state_type != cb.state_type {
         return false;
     }

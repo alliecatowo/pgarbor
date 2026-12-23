@@ -236,3 +236,4 @@ mod cursor_execution;
 mod review_joins;
 mod concurrent_ddl_visibility;
 mod shared_roles_other_database;
+mod review_exec;
