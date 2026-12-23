@@ -24,6 +24,8 @@
 //! | `pg_identify_object_as_address(oid, oid, int)` | record `(type, object_names text[], object_args text[])` |
 //! | `pg_get_object_address(text, text[], text[])` | `Err(unimplemented)` |
 //! | `obj_description(oid, name)`, `obj_description(oid)`, `col_description(oid, int)`, `shobj_description(oid, name)` | `snapshot.description(DescriptionKey{..})` with classoid from the catalog NAME (`pg_class` 1259, `pg_type` 1247, `pg_proc` 1255, `pg_namespace` 2615, `pg_constraint` 2606, `pg_database` 1262, `pg_authid` 1260); one-arg `obj_description` is deprecated and returns NULL; missing -> NULL |
+use crate::ddl::common::system_column_attnum;
+use crate::ddl::seclabel::SEQUENCE_COLUMNS;
 use crate::model::FuncArg;
 use crate::printer::{PrintStyle, TextOwner};
 use super::CatalogCallCtx;
@@ -426,7 +428,16 @@ fn column_object_address(env: &CatalogEnv, parts: &[String]) -> Result<Datum> {
     };
     let (oid, _) = resolve_relation_text(env, &quoted_qualified_name(relation))?;
     let snap = env.snapshot();
-    let Some(attnum) = snap.relation(oid).and_then(|rel| rel.column_by_name(column)).map(|c| c.attnum) else {
+    // As in `pg_attribute`: the relation's columns, its system columns, or the columns of a sequence.
+    let attnum = snap.relation(oid).and_then(|rel| rel.column_by_name(column)).map(|c| c.attnum).or_else(|| {
+        let (_, _, kind) = snap.class_identity(oid)?;
+        if kind.has_system_columns() && let Some(attnum) = system_column_attnum(column) {
+            return Some(attnum);
+        }
+        let at = SEQUENCE_COLUMNS.iter().position(|name| kind == RelKind::Sequence && *name == column.as_str())?;
+        i16::try_from(at + 1).ok()
+    });
+    let Some(attnum) = attnum else {
         return Err(PgError::new(
             SqlState::UNDEFINED_COLUMN,
             format!("column \"{column}\" of relation \"{}\" does not exist", relation.join(".")),
