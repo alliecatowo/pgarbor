@@ -223,13 +223,6 @@ pub(crate) fn satisfies_hash_partition(ex: &mut Executor, args: &[Datum], arg_ty
     let (Datum::Oid(parent), Datum::Int4(modulus), Datum::Int4(remainder)) = (parent, modulus, remainder) else {
         return Ok(Datum::Bool(false));
     };
-    let info = match ex.cx.se.env.snapshot().relation(*parent) {
-        None => return Err(PgError::internal(format!("could not open relation with OID {parent}"))),
-        Some(rel) if rel.partition_key.as_ref().is_none_or(|key| key.strategy != b'h') => {
-            return Err(invalid(format!("\"{}\" is not a hash partitioned table", rel.name)));
-        }
-        Some(_) => part_info(&*ex.cx, *parent)?,
-    };
     if *modulus <= 0 {
         return Err(invalid("modulus for hash partition must be an integer value greater than zero".into()));
     }
@@ -239,6 +232,13 @@ pub(crate) fn satisfies_hash_partition(ex: &mut Executor, args: &[Datum], arg_ty
     if remainder >= modulus {
         return Err(invalid("remainder for hash partition must be less than modulus".into()));
     }
+    let info = match ex.cx.se.env.snapshot().relation(*parent) {
+        None => return Err(PgError::internal(format!("could not open relation with OID {parent}"))),
+        Some(rel) if rel.partition_key.as_ref().is_none_or(|key| key.strategy != b'h') => {
+            return Err(invalid(format!("\"{}\" is not a hash partitioned table", rel.name)));
+        }
+        Some(_) => part_info(&*ex.cx, *parent)?,
+    };
     let wrong_count = |given: usize| {
         let wanted = info.key_types.len();
         invalid(format!("number of partitioning columns ({wanted}) does not match number of partition keys provided ({given})"))
