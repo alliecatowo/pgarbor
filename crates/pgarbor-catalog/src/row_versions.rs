@@ -44,6 +44,10 @@ const VIEW_RULE: u32 = 0x2003;
 const INDEX_ROW: u32 = 0x2004;
 const SEQUENCE_ROW: u32 = 0x2005;
 const FOREIGN_TABLE: u32 = 0x2006;
+/// The `pg_class` rows of the TOAST table and of its index, and their rows that never change after them.
+const TOAST_ROW: u32 = 0x2007;
+const TOAST_INDEX_ROW: u32 = 0x2008;
+const TOAST_CREATED: u32 = 0x2009;
 
 /// The versions of the rows of one object.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -174,6 +178,13 @@ fn changed_parts(old: &CatalogObject, new: &CatalogObject, members: &mut Vec<Oid
             let foreign = |r: &Relation| r.foreign.as_ref().map(|f| (f.server, f.options.clone()));
             note(FOREIGN_TABLE, foreign(old) != foreign(new));
             note(MAIN, class_row(old) != class_row(new));
+            // PG rewrites them with the owner and the persistence; setting storage parameters of the
+            // table rewrites the TOAST table's row too, but not its index's.
+            let added = old.toast != new.toast;
+            let stored = added || old.owner != new.owner || old.persistence != new.persistence;
+            note(TOAST_CREATED, added);
+            note(TOAST_INDEX_ROW, stored);
+            note(TOAST_ROW, stored || old.options != new.options);
         }
         (CatalogObject::Index(old), CatalogObject::Index(new)) => {
             for (i, key) in new.keys.iter().enumerate() {
@@ -261,8 +272,8 @@ impl<'a> RowVersions<'a> {
             within.insert(r.rowtype, (r.oid, ROW_TYPE));
             within.insert(r.array_type, (r.oid, ROW_TYPE));
             if let Some(toast) = r.toast {
-                within.insert(toast.table, (r.oid, MAIN));
-                within.insert(toast.index, (r.oid, MAIN));
+                within.insert(toast.table, (r.oid, TOAST_ROW));
+                within.insert(toast.index, (r.oid, TOAST_INDEX_ROW));
             }
             within.extend(r.policies.iter().map(|p| (p.oid, (r.oid, p.oid))));
             within.extend(r.rules.iter().map(|rule| (rule.oid, (r.oid, rule.oid))));
@@ -277,6 +288,8 @@ impl<'a> RowVersions<'a> {
     fn object(&self, oid: Oid, part: u32) -> RowVersion {
         let versions = &self.snapshot.data().versions;
         match self.within.get(&oid) {
+            // The other rows of a TOAST table and its index (columns, `pg_index`) are as old as they are.
+            Some((owner, TOAST_ROW | TOAST_INDEX_ROW)) if part != MAIN => versions.of(*owner, TOAST_CREATED),
             Some((owner, own_part)) => versions.of(*owner, if part == MAIN { *own_part } else { part }),
             None => versions.of(oid, part),
         }
