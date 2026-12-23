@@ -70,13 +70,17 @@ fn exclusion_elements_take_expressions_and_collations() {
     assert_eq!(err.sqlstate, pgarbor_common::SqlState::EXCLUSION_VIOLATION);
 }
 
+/// The path as the inside of a string literal: a temporary directory may hold an apostrophe.
+fn quoted(path: &std::path::Path) -> String {
+    path.display().to_string().replace('\'', "''")
+}
+
 #[test]
 fn large_objects_move_to_and_from_server_files() {
     let db = Database::in_memory().unwrap();
     let mut s = session(&db, "main");
-    // The name is doubled for the literal: the temporary directory may hold an apostrophe.
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("it's").display().to_string().replace('\'', "''");
+    let path = quoted(&dir.path().join("it's"));
     execute(&mut s, "SELECT lo_from_bytea(9100, 'abc')");
     execute(&mut s, &format!("SELECT lo_export(9100, '{path}')"));
     execute(&mut s, &format!("SELECT lo_import('{path}', 9101)"));
@@ -94,10 +98,10 @@ fn large_object_import_streams_long_files() {
     let file = dir.path().join("long");
     let data: Vec<u8> = (0..200_003u32).map(|i| (i % 251) as u8).collect();
     std::fs::write(&file, &data).unwrap();
-    execute(&mut s, &format!("SELECT lo_import('{}', 9102)", file.display()));
+    execute(&mut s, &format!("SELECT lo_import('{}', 9102)", quoted(&file)));
     assert_eq!(rows(&mut s, "SELECT lo_get(9102)"), vec![vec![Datum::Bytea(data)]]);
     // A file that cannot be read leaves no object behind.
-    assert!(s.simple_query(&format!("SELECT lo_import('{}', 9103)", dir.path().display())).is_err());
+    assert!(s.simple_query(&format!("SELECT lo_import('{}', 9103)", quoted(dir.path()))).is_err());
     assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_largeobject_metadata WHERE oid = 9103"), vec![vec![Datum::Int8(0)]]);
 }
 
@@ -108,18 +112,18 @@ fn server_files_never_overwrite_the_database_under_another_name() {
     let database = dir.path().join("x.pga");
     let db = Database::create(&database, Default::default()).unwrap();
     let mut s = session(&db, "main");
-    let link = dir.path().join("link");
+    let link = dir.path().join("it's a link");
     std::fs::hard_link(&database, &link).unwrap();
     execute(&mut s, "SELECT lo_from_bytea(9100, 'abc')");
     let length = std::fs::metadata(&database).unwrap().len();
-    for sql in [format!("SELECT lo_export(9100, '{}')", link.display()), format!("COPY (SELECT 1) TO '{}'", link.display())] {
+    for sql in [format!("SELECT lo_export(9100, '{}')", quoted(&link)), format!("COPY (SELECT 1) TO '{}'", quoted(&link))] {
         assert_eq!(s.simple_query(&sql).unwrap_err().sqlstate, pgarbor_common::SqlState::OBJECT_IN_USE, "{sql}");
         assert_eq!(std::fs::metadata(&database).unwrap().len(), length);
     }
     // Another file is emptied before it is written.
     let other = dir.path().join("other");
     std::fs::write(&other, "something longer").unwrap();
-    execute(&mut s, &format!("SELECT lo_export(9100, '{}')", other.display()));
+    execute(&mut s, &format!("SELECT lo_export(9100, '{}')", quoted(&other)));
     assert_eq!(std::fs::read(&other).unwrap(), b"abc");
 }
 
