@@ -180,3 +180,27 @@ fn enum_rename_updates_typed_literals_in_expression_defaults_only() {
     assert_eq!(rows(&mut s, "SELECT a,b,note FROM choices"),
         vec![vec![Datum::Text("new".into()), Datum::Text("new".into()), Datum::Text("ok".into())]]);
 }
+
+#[test]
+fn partition_bounds_follow_a_renamed_label_and_never_fail_a_pg_class_scan() {
+    let db = pgarbor::Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE TYPE mood AS ENUM ('a','b')",
+        "CREATE TABLE pt(m mood) PARTITION BY LIST(m)",
+        "CREATE TABLE pt_a PARTITION OF pt FOR VALUES IN ('a')",
+        "ALTER TYPE mood RENAME VALUE 'a' TO 'z'",
+        "INSERT INTO pt VALUES ('z')",
+        "CREATE TABLE tgt(x int)",
+        "CREATE TABLE rc(k regclass) PARTITION BY LIST(k)",
+        "CREATE TABLE rc1 PARTITION OF rc FOR VALUES IN ('tgt')",
+        "DROP TABLE tgt",
+    ] {
+        s.simple_query(sql).expect(sql);
+    }
+    let text = |s: &mut pgarbor::Session, sql: &str| format!("{:?}", s.simple_query(sql).expect(sql));
+    let bound = text(&mut s, "SELECT pg_get_expr(relpartbound, oid) FROM pg_class WHERE relname = 'pt_a'");
+    assert!(bound.contains("FOR VALUES IN ('z')"), "{bound}");
+    assert!(text(&mut s, "SELECT tableoid::regclass::text FROM pt").contains("pt_a"));
+    s.simple_query("SELECT count(*) FROM pg_class").expect("a dropped regclass bound keeps the scan working");
+}

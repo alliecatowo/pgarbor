@@ -29,6 +29,10 @@
 //! one-column scope named `value` of the domain's base type (`tabledesc::columns_to_input_refs` turns it
 //! into `InputRef(0)`), mirroring the binding recipe of `eval_cast` (module docs there).
 use pgarbor_catalog::model::types::TypeDef;
+use pgarbor_catalog::partition::{self, PartitionBound};
+use pgarbor_catalog::CatalogEnv;
+use pgarbor_types::context::IoCtx;
+use pgarbor_types::io;
 use pgarbor_catalog::{CatalogTxn, DropBehavior, RelKind, StoredExpr};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::binder::expr::bind_expr;
@@ -424,6 +428,48 @@ fn bind_domain_check(cx: &ExecContext, value_type: TypeId, stored: &StoredExpr) 
 }
 
 // ---------------------------------------------------------------------------------------------
+/// A partition bound holds its values as text too. `env` is the catalog from before the rename, `cx` has the one after.
+fn rename_in_partition_bounds(cx: &mut ExecContext, env: &CatalogEnv, enum_oid: Oid, old: &str, new: &str) -> Result<()> {
+    let snapshot = env.snapshot();
+    let mut renamed: Vec<(Oid, String)> = Vec::new();
+    for relation in snapshot.data().relations.values() {
+        let Some((parent, text)) = &relation.partition_of else { continue };
+        let Some(parent) = snapshot.relation(*parent) else { continue };
+        let types = partition::key_types(parent);
+        if !types.iter().any(|t| type_reaches_enum(env, t.oid, enum_oid)) {
+            continue;
+        }
+        let config = partition::io_config();
+        let (before, after) = (IoCtx::new(env, &config), IoCtx::new(&cx.se.env, &config));
+        let mut bound = PartitionBound::parse(text)?;
+        let changed = bound.change_values(|i, value| {
+            let Some(&ty) = types.get(i).filter(|t| type_reaches_enum(env, t.oid, enum_oid)) else { return Ok(None) };
+            let mut datum = io::input(&before, ty, value)?;
+            if !enum_type::rename_stored_label(env, ty.oid, enum_oid, old, new, &mut datum)? {
+                return Ok(None);
+            }
+            io::output(&after, ty, &datum).map(Some)
+        })?;
+        if changed {
+            renamed.push((relation.oid, bound.to_sql(&types)));
+        }
+    }
+    if renamed.is_empty() {
+        return Ok(());
+    }
+    run_plain(cx, |ddl| {
+        for (oid, text) in renamed {
+            ddl.update_relation(oid, |relation| {
+                if let Some((_, bound)) = &mut relation.partition_of {
+                    *bound = text;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    })
+}
+
 fn rename_enum_scalar_default(
     sql: &str,
     enum_name: &str,
@@ -590,6 +636,8 @@ fn rename_stored_enum_label(cx: &mut ExecContext, enum_oid: Oid, old: &str, new:
             Ok(())
         })?;
     }
+
+    rename_in_partition_bounds(cx, &env, enum_oid, old, new)?;
 
     for (table, slots) in tables {
         let td = build_table_desc(&cx.se, table)?;
