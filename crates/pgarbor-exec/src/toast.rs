@@ -201,6 +201,11 @@ pub(crate) fn build_scan(n: &VirtualScan, b: &BuildCtx) -> Result<Option<Box<dyn
     if [2619, 1255, 2618].contains(&owner) {
         return Err(PgError::unimplemented("CAT-49", "reading the TOAST table of a system catalog"));
     }
+    // Chunk positions are those of the visible values alone. PostgreSQL keeps those of removed values
+    // until a rewrite, so after a DELETE or UPDATE of the owner they are not known.
+    if n.system.contains(&CTID) && crate::heap_space::has_records(b.cx, owner)? {
+        return Err(PgError::unimplemented("CAT-49", "ctid of a TOAST table after rows of its table were removed"));
+    }
     if n.system.iter().any(|a| !matches!(*a, CTID | XMAX)) {
         return Err(PgError::unimplemented("CAT-49", "xmin, cmin and cmax of a TOAST table"));
     }
