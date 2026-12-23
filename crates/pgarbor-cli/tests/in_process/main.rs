@@ -3,4 +3,5 @@
 
 mod cli_10;
 mod cli_28;
+mod dump_self_view;
 mod completions_man;
