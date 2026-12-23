@@ -153,8 +153,6 @@ fn print_error_near(ctx: &mut Ctx, sql: &str, err: &PgError, near: Option<&str>)
         (None, Some(near)) => { let _ = writeln!(ctx.err, "{}:  {near}", hint_label(ctx)); }
         (None, None) => {}
     }
-    if let Some(detail) = &err.detail { let _ = writeln!(ctx.err, "DETAIL:  {detail}"); }
-    if let Some(hint) = &err.hint { let _ = writeln!(ctx.err, "HINT:  {hint}"); }
     if let Some(context) = &err.context { let _ = writeln!(ctx.err, "CONTEXT:  {context}"); }
     let _ = ctx.err.flush();
     Ok(())

@@ -85,6 +85,8 @@ pub struct VarHook {
     pub extra: RefCell<Vec<(TypeId, Datum)>>,
     /// The variable each entry of `extra` refers to and where the text names it (same order).
     refs: RefCell<Vec<(VarRef, Option<u32>)>>,
+    /// The routine parameters the statement names (their slots); they keep their own `$n`.
+    used_params: RefCell<Vec<usize>>,
     /// Every name the binder asked about and the type it got (`None` = not a variable).
     lookups: RefCell<Vec<Lookup>>,
     conflict: PlConflict,
@@ -105,7 +107,9 @@ impl VarHook {
         let vars = self.vars.borrow();
         let refs = self.refs.borrow();
         let extra = self.extra.borrow();
-        let mut found: Vec<_> = refs.iter().zip(extra.iter()).collect();
+        let params: Vec<_> =
+            self.used_params.borrow().iter().map(|&i| ((VarRef::Var(i), None), (vars[i].ty, vars[i].value.clone()))).collect();
+        let mut found: Vec<_> = refs.iter().zip(extra.iter()).chain(params.iter().map(|(r, v)| (r, v))).collect();
         // The binder does not resolve references in text order.
         found.sort_by_key(|((r, pos), _)| match r {
             VarRef::Var(i) => (false, *i, None),
@@ -183,6 +187,7 @@ impl VarHook {
         // A routine parameter is already `$n` (its slot is `param_slots[n-1]`), so the name is that `$n` too.
         if let VarRef::Var(i) = &r {
             if let Some(j) = self.param_slots.iter().position(|&slot| slot == *i) {
+                self.used_params.borrow_mut().push(*i);
                 return Ok(Some(BoundExpr::param(j as u32 + 1, ty)));
             }
         }
@@ -269,6 +274,7 @@ impl Interp {
             param_slots: self.param_slots.clone(),
             extra: RefCell::new(Vec::new()),
             refs: RefCell::new(Vec::new()),
+            used_params: RefCell::new(Vec::new()),
             lookups: RefCell::new(Vec::new()),
             conflict,
             tables: Rc::clone(&self.transition_tables),
