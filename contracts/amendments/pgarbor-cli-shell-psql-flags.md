@@ -35,3 +35,22 @@ the run on a failure.
 ## Lease
 
 `-H` returns `PgError::unimplemented("CLI-29", ...)`.
+
+## Startup file and environment
+
+`~/.psqlrc` (or `$PSQLRC`) runs before the first action of a `-c`, `-f` or piped run, unless `-X`.
+`PSQL_PAGER` is read after `PGARBOR_PAGER` and before `PAGER`. `\setenv` and `\getenv` use
+`ShellSettings::env`, an overlay on the process environment.
+
+## Meta commands and copy
+
+`\qecho`, `\warn`, `\setenv` and `\getenv` are added to the meta table. `\echo` joins its words as psql
+does (`-n` as the first word drops the newline). `\copy TABLE FROM stdin` reads the lines after it up to
+`\.` (the splitter treats it as `COPY ... FROM STDIN`). `\copy ... FROM stdin` in an interactive line
+still refuses with CLI-09.
+
+## exec
+
+`pgarbor exec -c` sends the whole string as one query, as psql does, so its statements share one
+transaction. `--continue-on-error` keeps the per-statement split. A DML statement with RETURNING now prints its
+command tag after the rows, as psql does.

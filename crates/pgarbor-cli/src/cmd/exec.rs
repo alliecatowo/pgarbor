@@ -35,7 +35,8 @@ pub fn run(ctx: &mut Ctx, args: &ExecArgs) -> CliResult<Exit> {
     };
 
     // psql -c sends a query string as one query: its statements run in one implicit transaction.
-    let items = if args.command.is_some() && !sql.trim_start().starts_with('\\') {
+    // --continue-on-error asks for the statements one by one, so the string is split as before.
+    let items = if args.command.is_some() && !args.continue_on_error && !sql.trim_start().starts_with('\\') {
         vec![crate::sql_script::ScriptItem { kind: crate::sql_script::ItemKind::Statement, text: sql.clone(), line: 1, index: 1 }]
     } else {
         split_script(&sql)?

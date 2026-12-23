@@ -76,3 +76,29 @@ pub fn psqlrc_path() -> Option<PathBuf> {
         _ => std::env::var_os("HOME").filter(|home| !home.is_empty()).map(|home| PathBuf::from(home).join(".psqlrc")),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::{Cli, Command};
+    use clap::{CommandFactory, FromArgMatches};
+
+    #[test]
+    fn shell_flags_keep_the_order_of_sources_and_set_the_run_settings() {
+        let argv = ["pgarbor", "shell", "--set", "A=1", "-A", "-c", "select 1", "-f", "x.sql", "-c", "select 2"];
+        let matches = Cli::command().try_get_matches_from(argv).expect("the flags parse");
+        let order = sources_in_order(&matches);
+        assert_eq!(order.len(), 3);
+        assert!(matches!(&order[0], ShellSource::Command(sql) if sql == "select 1"));
+        assert!(matches!(&order[1], ShellSource::File(path) if path == std::path::Path::new("x.sql")));
+        assert!(matches!(&order[2], ShellSource::Command(sql) if sql == "select 2"));
+        let cli = Cli::from_arg_matches(&matches).expect("the matches convert");
+        if let Command::Shell(args) = &cli.command {
+            let settings = settings_for(args, false).expect("the settings are valid");
+            assert!(settings.display.style.unaligned);
+            assert_eq!(settings.variables.get("A").map(String::as_str), Some("1"));
+        } else {
+            unreachable!("the argv names the shell command");
+        }
+    }
+}
