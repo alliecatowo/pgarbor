@@ -265,3 +265,14 @@ fn xml_sent_in_another_encoding_names_it() {
         assert_eq!(bytes.as_deref(), Some(sent), "{xml}");
     }
 }
+
+#[test]
+fn a_parameter_the_encoding_lacks_aborts_the_transaction() {
+    let db = Database::in_memory().unwrap();
+    let mut s = latin(&db, "l1", "LATIN1");
+    s.prepare("q", "SELECT $1::text", &[]).unwrap();
+    execute(&mut s, "BEGIN");
+    let e = s.execute_prepared("q", &[Datum::Text("\u{20ac}".into())]).expect_err("euro");
+    assert_eq!(e.sqlstate.code(), "22P05");
+    assert_eq!(error(&mut s, "SELECT 1").0, "25P02");
+}
