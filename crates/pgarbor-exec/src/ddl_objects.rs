@@ -27,6 +27,7 @@
 //! PG references: `commands/schemacmds.c`, `commands/indexcmds.c`, `commands/sequence.c`,
 //! `commands/view.c`, `commands/matview.c` (`ExecRefreshMatView`), `commands/typecmds.c`,
 //! `commands/functioncmds.c`, `commands/user.c`, `commands/comment.c`, `catalog/aclchk.c`.
+use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_catalog::ddl::spec::{
     SelfGrant,
     CreateCompositeSpec, CreateDomainSpec, CreateEnumSpec, CreateRoleSpec, CreateSequenceSpec, DefaultPrivilegesSpec, GrantSpec, GrantTarget, IndexSpec,
@@ -221,6 +222,13 @@ pub fn exec_create_view(cx: &mut ExecContext, v: &BoundCreateView) -> Result<Exe
     if spec.materialized && spec.access_method.is_none() {
         if let Some(name) = cx.se.guc.get("default_table_access_method").filter(|n| n != "heap") {
             spec.to_mut().access_method = Some(name);
+        }
+    }
+    // PG `DefineVirtualRelation` locks the view it replaces.
+    if spec.or_replace && !spec.materialized {
+        let env = cx.se.env.clone();
+        if let Some(ClassRef::Relation(existing)) = env.snapshot().class_in_namespace(spec.namespace, &spec.name) {
+            crate::rel_locks::lock_relation(cx, existing, pgarbor_core::locks::LockMode::AccessExclusive)?;
         }
     }
     let (_, outcome) = run_ddl(cx, |ddl| ddl.create_view(&spec))

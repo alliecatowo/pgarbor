@@ -264,6 +264,12 @@ pub fn exec_truncate(cx: &mut ExecContext, t: &BoundTruncate) -> Result<ExecResu
 
     // 4. Delete every heap row and every index entry through the transaction view (ROLLBACK restores).
     truncate_storage(cx, snap, &rels)?;
+    // PG `reindex_relation`, which gives every truncated table with storage new indexes, takes SHARE on it.
+    for &oid in &rels {
+        if snap.relation(oid).is_some_and(|r| matches!(r.kind, RelKind::Table)) {
+            crate::rel_locks::lock_relation(cx, oid, LockMode::Share)?;
+        }
+    }
     for &oid in &rels {
         crate::triggers::queue_after_statement(cx, oid, TriggerEvent::Truncate, &[])?;
     }

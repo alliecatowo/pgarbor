@@ -83,6 +83,7 @@ pub struct Portal {
     /// The statement's cursor command, when it is one.
     pub(crate) cursor: Option<Rc<SimpleStatement>>,
     pub statement: Option<BoundStatement>,
+    pub(crate) views: Vec<pgarbor_common::Oid>,
     pub plan: Option<Rc<Plan>>,
     pub params: ParamValues,
     pub result_formats: Vec<FormatCode>,
@@ -312,6 +313,7 @@ impl Session {
             text: ps.text.clone(),
             cursor: ps.cursor.clone(),
             statement: ps.bound.clone(),
+            views: ps.views.clone(),
             plan,
             params,
             result_formats,
@@ -497,6 +499,8 @@ impl Session {
     ) -> Result<PlanStream> {
         let txn = self.txn.as_mut().ok_or_else(|| PgError::internal("portal executed outside a transaction"))?;
         txn.begin_statement()?;
+        // Bind took no lock that lasts: each execution holds the views to the end of the transaction.
+        self.lock_views(&portal.views)?;
         let env = self.refresh_env()?;
         self.replan_portal(portal, &env)?;
         let plan = portal.plan.clone().ok_or_else(|| PgError::internal("the portal has no plan"))?;

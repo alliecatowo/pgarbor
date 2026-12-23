@@ -16,6 +16,7 @@ use crate::eval::{eval, eval_opt_qual, eval_qual};
 use crate::runtime::{Executor, Row};
 
 /// How to run one node again for a single row of each table.
+#[derive(Debug)]
 pub(crate) enum Recheck {
     /// A table scan: its conditions, and the slot of its row identity if it has one.
     Scan { quals: Vec<BoundExpr>, rowid: Option<usize> },
@@ -35,13 +36,14 @@ pub(crate) enum Recheck {
 }
 
 /// Where the output of a projection has a slot of its input.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum Place {
     Slot(usize),
     /// The second field of the record in this slot: the row identity in `ROW(member, rowid)`.
     Identity(usize),
 }
 
+#[derive(Debug)]
 pub(crate) struct Join {
     join_type: JoinType,
     outer: Recheck,
@@ -53,6 +55,7 @@ pub(crate) struct Join {
     qual: Option<BoundExpr>,
 }
 
+#[derive(Debug)]
 struct JoinKey {
     outer: BoundExpr,
     inner: BoundExpr,
@@ -119,6 +122,18 @@ impl Recheck {
                 join(n.join_type, &n.left, &n.right, None, keys.collect(), &n.qual)
             }
             _ => Recheck::Kept,
+        }
+    }
+
+    /// Whether running the plan again tests the scan that returns row ids, which in an UPDATE or DELETE is the one
+    /// of the target. A part that is kept as it was hides it.
+    pub(crate) fn reaches_target(&self) -> bool {
+        match self {
+            Recheck::Scan { rowid, .. } => rowid.is_some(),
+            Recheck::Members { .. } => true,
+            Recheck::Filter { input, .. } | Recheck::Project { input, .. } => input.reaches_target(),
+            Recheck::Join(join) => join.outer.reaches_target() || join.inner.reaches_target(),
+            Recheck::Result { .. } | Recheck::Kept | Recheck::Unknown => false,
         }
     }
 
