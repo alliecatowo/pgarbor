@@ -306,10 +306,11 @@ impl CatalogEnv {
             PgError::new(SqlState::INTERNAL_ERROR, format!("cache lookup failed for text search template {template}"))
         })?;
         let key = format!("{template} {options:?}");
+        let ctype = TypeEnv::database_text(self).ctype;
         if let Some(found) = CACHE.lock().ok().and_then(|cache| cache.as_ref()?.get(&key).cloned()) {
             return Ok(found);
         }
-        let built = Arc::new(Dictionary::build(kind, options, &|name| {
+        let built = Arc::new(Dictionary::build(ctype, kind, options, &|name| {
             let dict = self.resolve_ts_dict(&qualified_name(name)?)?;
             if TEMPLATES.iter().any(|t| t.0 == dict.template && t.2 == Template::Thesaurus) {
                 return Err(PgError::unimplemented("CAT-EXT-TS", "a thesaurus as subdictionary of a thesaurus"));
@@ -320,7 +321,7 @@ impl CatalogEnv {
             };
             let kind = TEMPLATES.iter().find(|t| t.0 == dict.template).map(|t| t.2);
             let kind = kind.ok_or_else(|| PgError::internal("unknown text search template"))?;
-            Dictionary::build(kind, &options, &|_| Err(PgError::internal("unexpected subdictionary")))
+            Dictionary::build(ctype, kind, &options, &|_| Err(PgError::internal("unexpected subdictionary")))
         })?);
         if kind != Template::Thesaurus {
             if let Ok(mut cache) = CACHE.lock() {
