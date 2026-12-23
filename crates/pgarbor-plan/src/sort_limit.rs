@@ -38,6 +38,8 @@
 //!   without an ORDER BY requirement; `Sorted` when the child is ordered by the key slots (sort
 //!   added otherwise) or for DISTINCT ON; EXPLAIN labels: Hashed -> `HashAggregate` with `Group Key:`,
 //!   Sorted -> `Unique`.
+use std::collections::HashMap;
+
 use pgarbor_common::{PgError, Result};
 use pgarbor_sql::ir::{BoundExpr, BoundQuery, BoundSelect, DistinctSpec, SortKey};
 use pgarbor_types::{Datum, TypeId};
@@ -92,10 +94,18 @@ fn postpone_srfs(projected: LogicalPlan, sel: &BoundSelect, q: &BoundQuery) -> (
     }
     let mut lower = p.input.vars.clone();
     let mut lower_out = vec![None; lower.len()];
+    // One lower slot per target: ORDER BY and DISTINCT ON naming the same target share its value, so a
+    // volatile key is computed once per row (PG `make_sort_input_target` keys on the sort group).
+    let mut slot_for: HashMap<usize, usize> = HashMap::new();
     let mut slot_of = |i: usize| {
+        if let Some(&slot) = slot_for.get(&i) {
+            return slot;
+        }
         lower.push(p.exprs[i].clone());
         lower_out.push(projected.out.get(i).cloned());
-        lower.len() - 1
+        let slot = lower.len() - 1;
+        slot_for.insert(i, slot);
+        slot
     };
     let order_by: Vec<SortKey> = q.order_by.iter().map(|k| SortKey { target_idx: slot_of(k.target_idx), ..k.clone() }).collect();
     let distinct = DistinctSpec::On(on.iter().map(|&i| slot_of(i)).collect());
