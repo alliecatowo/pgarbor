@@ -183,7 +183,9 @@ fn depend_rows(snapshot: &CatalogSnapshot, req: &ScanRequest, schema: &'static S
     let mut found = Vec::with_capacity(edges.len());
     for e in edges {
         // The relation's own namespace edge stays on the relation.
+        // A column's edge to its type stays on the column.
         let rule_of_view = e.dependent.class == ObjClass::Relation
+            && e.dependent.sub_id == 0
             && e.deptype == DepType::Normal
             && e.referenced.class != ObjClass::Namespace
             && snapshot.relation(e.dependent.oid).is_some_and(|r| r.view.is_some());
