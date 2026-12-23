@@ -265,3 +265,19 @@ fn each_shared_dependency_keeps_its_own_row_version() {
     let owner = "SELECT xmin::text FROM pg_shdepend WHERE objid = 'g'::regclass AND deptype = 'o'";
     assert_ne!(rows(&mut s, owner), before);
 }
+
+/// PostgreSQL 18.6: a bare `NULLS` is an operator class name, or a syntax error after one.
+#[test]
+fn an_inference_element_takes_nulls_only_with_first_or_last() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE c (id int PRIMARY KEY)");
+    for element in ["id int4_ops NULLS", "id ASC NULLS", "id int4_ops nulls x"] {
+        let sql = format!("INSERT INTO c VALUES (1) ON CONFLICT ({element}) DO NOTHING");
+        let err = s.simple_query(&sql).unwrap_err();
+        assert_eq!(err.sqlstate, pgarbor_common::SqlState::SYNTAX_ERROR, "{sql}");
+        assert_eq!(err.message.to_lowercase(), "syntax error at or near \"nulls\"", "{sql}");
+    }
+    let err = s.simple_query("INSERT INTO c VALUES (1) ON CONFLICT (id nulls) DO NOTHING").unwrap_err();
+    assert_eq!(err.message, "operator class \"nulls\" does not exist for access method \"btree\"");
+}
