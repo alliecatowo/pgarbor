@@ -95,7 +95,9 @@ pub(crate) fn mark(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
                 let next_is_paren = sig.get(k + 1).is_some_and(|&j| matches!(toks[j].token, Token::LParen));
                 let collation_for = word == "COLLATION" && word_at(k + 1).as_deref() == Some("FOR");
                 let open = if collation_for { k + 2 } else { k + 1 };
-                if was_at_item && ((next_is_paren && FORMS.contains(&word.as_str())) || collation_for) {
+                // `s.substring(..)` calls the function of that schema, not the special syntax.
+                let qualified = k.checked_sub(1).and_then(|p| sig.get(p)).is_some_and(|&j| matches!(toks[j].token, Token::Period));
+                if was_at_item && !qualified && ((next_is_paren && FORMS.contains(&word.as_str())) || collation_for) {
                     if let Some(end) = sig.get(open).and_then(|_| close_of(&sig, toks, open)) {
                         opens.push(i);
                         closes.push(end);

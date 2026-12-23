@@ -593,3 +593,12 @@ fn a_schema_with_a_moved_builtin_operator_class_is_not_dropped() {
         );
     }
 }
+
+#[test]
+fn a_schema_qualified_call_in_from_is_not_the_special_form() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE SCHEMA s");
+    execute(&mut s, "CREATE FUNCTION s.substring(text, int) RETURNS text LANGUAGE sql AS $$ SELECT 'mine' $$");
+    assert_eq!(rows(&mut s, "SELECT * FROM s.substring('abc', 2)"), [[Datum::Text("mine".into())]]);
+}
