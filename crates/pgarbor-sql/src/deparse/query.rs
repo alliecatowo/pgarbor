@@ -2063,7 +2063,10 @@ fn without_search_cycle(bq: &BoundQuery, spec: &SearchCycle) -> Result<WrittenCt
         let mark = sel.target_list.len().checked_sub(2).and_then(|i| sel.target_list.get(i));
         let Some(ExprKind::Case(case)) = mark.map(|t| &t.expr.kind) else { return Err(shape()) };
         let (Some(arm), Some(default)) = (case.arms.first(), &case.default) else { return Err(shape()) };
-        mark_values = Some((arm.result.clone(), (**default).clone()));
+        // The binder puts each value in a CASE that gives both their common type.
+        let (ExprKind::Case(to), ExprKind::Case(default)) = (&arm.result.kind, &default.kind) else { return Err(shape()) };
+        let (Some(to), Some(default)) = (&to.default, default.arms.first()) else { return Err(shape()) };
+        mark_values = Some(((**to).clone(), default.result.clone()));
     }
     let left = term(&set.left)?.clone();
     let mut right = term(&set.right)?.clone();
