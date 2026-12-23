@@ -664,3 +664,24 @@ fn each_pair_of_a_hypothetical_set_aggregate_has_its_own_collation() {
     let e = s.simple_query("SELECT rank('a' COLLATE \"C\") WITHIN GROUP (ORDER BY x COLLATE \"POSIX\") FROM u").unwrap_err();
     assert_eq!(e.sqlstate.code(), "42P21", "{}", e.message);
 }
+
+#[test]
+fn position_under_custom_rules_searches_without_trying_every_substring() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    for (name, rules) in [("tl", "&b < c"), ("tl2", "&a << x <<< X &d = ch &f < abc")] {
+        execute(&mut s, &format!("CREATE COLLATION {name} (provider = icu, locale = 'und', rules = '{rules}', deterministic = false)"));
+    }
+    for (call, result) in [
+        ("position('z' in (repeat('a', 10000) COLLATE tl))", "0"),
+        ("position('c' in ('abcabc' COLLATE tl))", "3"),
+        ("position('d' in ('aachxd' COLLATE tl2))", "3"),
+        ("position('abc' in ('ababcx' COLLATE tl2))", "3"),
+        ("position('a' in (U&'bb\\00ADa' COLLATE tl2))", "3"),
+        ("position(U&'d\\00AD' in ('zzch\\00AD\\00ADq' COLLATE tl2))", "3"),
+        ("replace('xchdchx' COLLATE tl2, 'd', '-')", "x---x"),
+        ("split_part('1ch2d3' COLLATE tl2, 'd', 3)", "3"),
+    ] {
+        assert_eq!(lines(&mut s, &format!("SELECT ({call})::text")), [result], "{call}");
+    }
+}

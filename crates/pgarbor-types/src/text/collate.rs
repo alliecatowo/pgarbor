@@ -104,11 +104,14 @@ impl TextCollation {
     /// The first substring of `text` that equals the non-empty `needle`, as a byte range: the longest one that
     /// starts there (PG `text_position_next` for a nondeterministic collation).
     pub fn find(&self, text: &str, needle: &str) -> Option<(usize, usize)> {
+        if let Some(custom) = &self.icu.custom {
+            return custom.find(text, needle);
+        }
         let limit = self.icu.search_limit(needle);
         text.char_indices().map(|(start, _)| start).find_map(|start| {
             let rest = &text[start..];
             // Without this bound, every position compares every prefix of what follows.
-            let reach = limit.map_or(rest.len(), |limit| self.icu.reach(rest, limit));
+            let reach = self.icu.reach(rest, limit);
             let ends = std::iter::once(reach).chain(rest[..reach].char_indices().rev().map(|(i, _)| i));
             ends.map(|end| (start, start + end)).find(|&(start, end)| self.compare(&text[start..end], needle).is_eq())
         })
@@ -352,6 +355,22 @@ struct Custom {
     keys: Keys,
 }
 
+impl Custom {
+    /// [`TextCollation::find`] under custom rules, which can give a long string fewer weights than its
+    /// prefixes: the tertiary level says which prefixes are worth a sort key.
+    fn find(&self, text: &str, needle: &str) -> Option<(usize, usize)> {
+        let wanted = self.tailoring.sort_key(needle, &self.keys);
+        // `primary 01 secondary 01 tertiary`, and no weight has the byte that ends a level.
+        let tertiary = wanted.splitn(3, |&b| b == LEVEL_END).nth(2).unwrap_or_default();
+        text.char_indices().find_map(|(start, _)| {
+            let rest = &text[start..];
+            let ends = self.tailoring.prefixes_with_tertiary(rest, tertiary, &self.keys);
+            let end = ends.into_iter().rev().find(|&end| self.tailoring.sort_key(&rest[..end], &self.keys) == wanted)?;
+            Some((start, start + end))
+        })
+    }
+}
+
 /// The plain collator of a locale at two strengths.
 struct Keys {
     secondary: CollatorBorrowed<'static>,
@@ -457,12 +476,12 @@ impl IcuCollator {
         key
     }
 
-    /// The most primary weight bytes a string equal to `needle` or a prefix of one can have. None under custom
-    /// rules, which can give a long string fewer weights than its prefixes.
-    fn search_limit(&self, needle: &str) -> Option<usize> {
+    /// The most primary weight bytes a string equal to `needle` or a prefix of one can have, without custom
+    /// rules.
+    fn search_limit(&self, needle: &str) -> usize {
         // A contraction of the locale can weigh less than the characters it starts with, by a few bytes.
         const CONTRACTION: usize = 8;
-        self.custom.is_none().then(|| self.primary_weights(needle).len() + CONTRACTION)
+        self.primary_weights(needle).len() + CONTRACTION
     }
 
     /// The length of a prefix of `text` that outweighs `limit`, at most about a quarter longer than the
@@ -663,6 +682,40 @@ mod tests {
         for letter in ["\u{e9}", "\u{436}", "\u{4e2d}"] {
             assert_eq!(open("und").find(&letter.repeat(20_000), "z"), None, "{letter}");
         }
+    }
+
+    #[test]
+    fn find_under_custom_rules_matches_a_search_of_every_substring() {
+        let rules = "&b < c &a << x <<< X &d = ch &e < q\u{301}\u{323} &f < abc";
+        let open = TextCollation::open("und", Some(rules), false).expect("collator");
+        let every = |text: &str, needle: &str| {
+            text.char_indices().find_map(|(start, _)| {
+                let mut ends = text[start..].char_indices().map(|(i, c)| start + i + c.len_utf8()).collect::<Vec<_>>();
+                ends.reverse();
+                ends.into_iter().find(|&end| open.compare(&text[start..end], needle).is_eq()).map(|end| (start, end))
+            })
+        };
+        let parts = ["a", "b", "c", "h", "q", "x", "X", "\u{301}", "\u{323}", "\u{ad}", "\u{e9}", "d"];
+        let needles = ["a", "ch", "d", "abc", "ab", "q\u{301}\u{323}", "q\u{323}", "\u{e9}", "x", "hd", "\u{ad}"];
+        let mut state = 7u64;
+        let mut hits = 0;
+        for _ in 0..100 {
+            let text: String = (0..12)
+                .map(|_| {
+                    state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    parts[(state >> 33) as usize % parts.len()]
+                })
+                .collect();
+            for needle in needles {
+                let expected = every(&text, needle);
+                hits += usize::from(expected.is_some());
+                assert_eq!(open.find(&text, needle), expected, "{text:?} {needle:?}");
+            }
+        }
+        assert!(hits > 125, "{hits}");
+        // A miss costs a few sort keys at each position, not one for every substring.
+        assert_eq!(open.find(&"a".repeat(10_000), "z"), None);
+        assert_eq!(open.find(&"ch".repeat(10_000), "z"), None);
     }
 
     #[test]
