@@ -1,0 +1,150 @@
+//! What conditions cost, which of them may see a row before row security has passed it, and the order in which they are
+//! evaluated (PG `cost_qual_eval`, `contain_leaked_vars`, `order_qual_clauses`).
+use pgarbor_catalog::CatalogEnv;
+use pgarbor_common::{Oid, Result};
+use pgarbor_sql::ir::{BoundExpr, ExprKind};
+use pgarbor_types::cast::CastStep;
+use pgarbor_types::catalog_data::{builtin_cost, builtin_leakproof, builtin_proc};
+
+use crate::context::PlannerState;
+use crate::cost::CPU_OPERATOR_COST;
+use crate::logical::Policy;
+use crate::plan::SubPlanDef;
+use crate::scan_cost::array_length;
+use crate::simplify::{make_and, simplify_quals, split_conjuncts};
+
+/// `procost` of a function.
+fn function_cost(env: &CatalogEnv, proc: Oid) -> f64 {
+    match env.snapshot().function(proc) {
+        Some(f) if builtin_proc(proc).is_none() => f64::from(f.cost),
+        _ => f64::from(builtin_cost(proc)),
+    }
+}
+
+fn function_leakproof(env: &CatalogEnv, proc: Oid) -> bool {
+    match env.snapshot().function(proc) {
+        Some(f) if builtin_proc(proc).is_none() => f.leakproof,
+        _ => builtin_leakproof(proc),
+    }
+}
+
+/// Cost of evaluating `e` for one row, in units of a plain operator.
+pub(crate) fn per_row(env: &CatalogEnv, subplans: &[SubPlanDef], e: &BoundExpr) -> f64 {
+    let mut total = 0.0;
+    e.walk(&mut |n| {
+        total += match &n.kind {
+            ExprKind::FuncCall(f) => function_cost(env, f.func),
+            ExprKind::Op(o) => function_cost(env, o.op.proc),
+            ExprKind::DistinctFrom(d) => function_cost(env, d.eq.proc),
+            ExprKind::NullIf(i) => function_cost(env, i.eq.proc),
+            ExprKind::RowCompare(r) => r.ops.iter().map(|o| function_cost(env, o.proc)).sum(),
+            ExprKind::ScalarArrayOp(s) => {
+                let one = function_cost(env, s.op.proc);
+                let elements = array_length(&s.right);
+                let listed = matches!(s.right.kind, ExprKind::Const(_) | ExprKind::Array(_));
+                // A long list is hashed: one hash of the value and one comparison.
+                if listed && elements >= 9.0 && matches!((s.use_or, s.op.name.as_str()), (true, "=") | (false, "<>")) {
+                    1.0 + one
+                } else {
+                    // Half of the elements are compared before the answer is known.
+                    one * elements * 0.5
+                }
+            }
+            ExprKind::Cast(c) => c
+                .plan
+                .steps
+                .iter()
+                .map(|step| match step {
+                    CastStep::Func { proc, .. } => function_cost(env, *proc),
+                    // The output function of one type, the input function of the other.
+                    CastStep::ViaIo { .. } => 2.0,
+                    CastStep::Relabel => 0.0,
+                    _ => 1.0,
+                })
+                .sum(),
+            ExprKind::MinMax(_) | ExprKind::SqlValue(_) | ExprKind::CoerceToDomain(_) | ExprKind::SqlJson(_) => 1.0,
+            ExprKind::SubPlan(sub) => {
+                let def = subplans.get(sub.plan_id as usize).filter(|d| !d.is_initplan);
+                let each = def.map_or(0.0, |d| d.plan.est.total_cost / CPU_OPERATOR_COST);
+                // A hashed result is looked up.
+                total += if sub.use_hash { sub.ops.len() as f64 } else { each };
+                return false;
+            }
+            ExprKind::Aggref(_) | ExprKind::WindowFunc(_) => return false,
+            _ => 0.0,
+        };
+        true
+    });
+    total
+}
+
+/// Whether evaluating `e` can tell nothing of a row but its result.
+fn leakproof(env: &CatalogEnv, e: &BoundExpr) -> bool {
+    let reads_row = |e: &BoundExpr| e.any(&mut |n| matches!(&n.kind, ExprKind::Column(c) if c.levels_up == 0));
+    let mut safe = true;
+    e.walk(&mut |n| {
+        let node_safe = match &n.kind {
+            ExprKind::FuncCall(f) => function_leakproof(env, f.func),
+            ExprKind::Op(o) => function_leakproof(env, o.op.proc),
+            ExprKind::DistinctFrom(d) => function_leakproof(env, d.eq.proc),
+            ExprKind::NullIf(i) => function_leakproof(env, i.eq.proc),
+            ExprKind::ScalarArrayOp(s) => function_leakproof(env, s.op.proc),
+            ExprKind::RowCompare(r) => r.ops.iter().all(|o| function_leakproof(env, o.proc)),
+            ExprKind::Cast(c) => c.plan.steps.iter().all(|step| match step {
+                CastStep::Func { proc, .. } => function_leakproof(env, *proc),
+                CastStep::Relabel => true,
+                _ => false,
+            }),
+            ExprKind::Const(_) | ExprKind::Param(_) | ExprKind::Column(_) | ExprKind::OuterRef(_) => true,
+            ExprKind::Bool(_) | ExprKind::NullTest(_) | ExprKind::BooleanTest(_) | ExprKind::Case(_) => true,
+            ExprKind::CaseTestValue | ExprKind::Coalesce(_) | ExprKind::Collate(_) | ExprKind::Array(_) => true,
+            ExprKind::Row(_) | ExprKind::FieldSelect(_) => true,
+            _ => false,
+        };
+        safe &= node_safe || !reads_row(n);
+        safe
+    });
+    safe
+}
+
+/// Whether an index may evaluate `q`, a condition of a scan with these row security conditions, for rows that they
+/// have not passed yet (PG `restriction_is_securely_promotable`).
+pub(crate) fn may_go_first(env: &CatalogEnv, policies: &[Policy], q: &BoundExpr) -> bool {
+    let lowest = policies.iter().map(|p| p.level).min();
+    lowest.is_none_or(|lowest| policies.iter().any(|p| p.level == lowest && p.qual == *q)) || leakproof(env, q)
+}
+
+/// `quals` in the order in which they are tested: by security level, then the cheap ones first.
+pub(crate) fn in_order(st: &PlannerState, policies: &[Policy], quals: Vec<BoundExpr>) -> Vec<BoundExpr> {
+    if quals.len() < 2 {
+        return quals;
+    }
+    let env = st.ctx.env;
+    let mut items: Vec<(u32, f64, BoundExpr)> = quals
+        .into_iter()
+        .map(|q| {
+            let cost = per_row(env, &st.subplans, &q);
+            let level = policies.iter().find(|p| p.qual == q).map_or(u32::MAX, |p| p.level);
+            // A cheap one that leaks nothing need not wait for its level.
+            let level = if !policies.is_empty() && cost < 10.0 && leakproof(env, &q) { 0 } else { level };
+            (level, cost, q)
+        })
+        .collect();
+    items.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    items.into_iter().map(|(.., q)| q).collect()
+}
+
+/// The conditions of a scan from its row security conditions, one for each security level.
+pub(crate) fn policies(st: &mut PlannerState, levels: Vec<BoundExpr>) -> Result<Vec<Policy>> {
+    let mut out = Vec::new();
+    for (level, qual) in (0..).zip(levels) {
+        let quals = simplify_quals(st, split_conjuncts(qual))?;
+        out.extend(quals.into_iter().map(|qual| Policy { level, qual }));
+    }
+    Ok(out)
+}
+
+/// The filter of a node that is no scan with row security.
+pub(crate) fn filter(st: &PlannerState, quals: Vec<BoundExpr>) -> Option<BoundExpr> {
+    make_and(in_order(st, &[], quals))
+}

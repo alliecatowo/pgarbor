@@ -232,7 +232,7 @@ fn bind_update_in_scope(b: &mut Binder, u: &Update, name: &ObjectName, alias: Op
     let range_table = std::mem::take(&mut b.scope_mut()?.range_table);
     let BoundReturning { items: returning, old_rt, new_rt } = returning;
     let mut upd =
-        BoundUpdate { target, target_rt, range_table, ctes: Vec::new(), from, assignments, where_, returning, old_rt, new_rt };
+        BoundUpdate { target, target_rt, policies: Vec::new(), range_table, ctes: Vec::new(), from, assignments, where_, returning, old_rt, new_rt };
     if b.storing_definition {
         return Ok(BoundStatement::Update(Box::new(upd)));
     }
@@ -243,7 +243,8 @@ fn bind_update_in_scope(b: &mut Binder, u: &Update, name: &ObjectName, alias: Op
         }
         super::rule_rewrite::read_triggered_view(b, upd.target.oid, DmlKind::Update, &mut upd.range_table, upd.target_rt)?;
     }
-    apply_rls(b, &mut upd.target, upd.target_rt, &upd.range_table, super::rls::RlsCmd::Update, &mut upd.where_)?;
+    let policies = apply_rls(b, &mut upd.target, upd.target_rt, &upd.range_table, super::rls::RlsCmd::Update)?;
+    upd.policies.splice(0..0, policies);
     Ok(BoundStatement::Update(Box::new(upd)))
 }
 
@@ -260,7 +261,7 @@ fn bind_delete_in_scope(b: &mut Binder, d: &Delete, name: &ObjectName, alias: Op
     let returning = bind_returning(b, d.returning.as_deref(), target_rt)?;
     let range_table = std::mem::take(&mut b.scope_mut()?.range_table);
     let BoundReturning { items: returning, old_rt, new_rt } = returning;
-    let mut del = BoundDelete { target, target_rt, range_table, ctes: Vec::new(), using, where_, returning, old_rt, new_rt };
+    let mut del = BoundDelete { target, target_rt, policies: Vec::new(), range_table, ctes: Vec::new(), using, where_, returning, old_rt, new_rt };
     if b.storing_definition {
         return Ok(BoundStatement::Delete(Box::new(del)));
     }
@@ -271,7 +272,8 @@ fn bind_delete_in_scope(b: &mut Binder, d: &Delete, name: &ObjectName, alias: Op
         }
         super::rule_rewrite::read_triggered_view(b, del.target.oid, DmlKind::Delete, &mut del.range_table, del.target_rt)?;
     }
-    apply_rls(b, &mut del.target, del.target_rt, &del.range_table, super::rls::RlsCmd::Delete, &mut del.where_)?;
+    let policies = apply_rls(b, &mut del.target, del.target_rt, &del.range_table, super::rls::RlsCmd::Delete)?;
+    del.policies.splice(0..0, policies);
     Ok(BoundStatement::Delete(Box::new(del)))
 }
 
@@ -290,20 +292,19 @@ pub(super) fn over_target(e: BoundExpr, target_rt: u32) -> Result<BoundExpr> {
     })
 }
 
-/// Privileges on what an UPDATE/DELETE reads of its target, and its row-level security (binder::rls): the
-/// policy quals go in front of the WHERE clause; UPDATE also gets its WITH CHECK options.
+/// Row-level security for an UPDATE/DELETE target (binder::rls): the policy quals, one for each security
+/// level; UPDATE also gets its WITH CHECK options.
 fn apply_rls(
     b: &mut Binder,
     target: &mut TargetTable,
     target_rt: u32,
     range_table: &[RangeEntry],
     cmd: super::rls::RlsCmd,
-    where_: &mut Option<BoundExpr>,
-) -> Result<()> {
+) -> Result<Vec<BoundExpr>> {
     let entry = range_table.get((target_rt as usize).saturating_sub(1));
     super::target_table::require_reads(target, entry);
     let env = b.env;
-    let Some(rel) = env.snapshot().relation(target.oid) else { return Ok(()) };
+    let Some(rel) = env.snapshot().relation(target.oid) else { return Ok(Vec::new()) };
     let reads = entry.is_some_and(|e| e.access.select);
     let (quals, wco) = b.with_check_as(target.check_as, |b| {
         let quals = super::rls::target_quals(b, rel, cmd, reads)?;
@@ -311,25 +312,7 @@ fn apply_rls(
         Ok((quals, wco))
     })?;
     target.wco.splice(0..0, wco);
-    if quals.is_empty() {
-        return Ok(());
-    }
-    let mut parts: Vec<BoundExpr> = Vec::with_capacity(quals.len() + 1);
-    for q in quals {
-        parts.push(over_target(q, target_rt)?);
-    }
-    if let Some(w) = where_.take() {
-        parts.push(w);
-    }
-    *where_ = Some(if parts.len() == 1 {
-        parts.remove(0)
-    } else {
-        BoundExpr::new(
-            ExprKind::Bool(Box::new(crate::ir::BoolExpr { op: crate::ir::BoolOp::And, args: parts })),
-            TypeId::BOOL,
-        )
-    });
-    Ok(())
+    quals.into_iter().map(|q| over_target(q, target_rt)).collect()
 }
 
 // ---------------------------------------------------------------------------------------------

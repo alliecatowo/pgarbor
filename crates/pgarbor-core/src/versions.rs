@@ -121,6 +121,12 @@ impl Txn {
         xid
     }
 
+    /// Whether `xid` is this transaction or a subtransaction of it (PG `TransactionIdIsCurrentTransactionId`). A row
+    /// version with the id of a rolled-back subtransaction is not one that can be seen.
+    pub fn is_own_xid(&self, xid: u64) -> bool {
+        self.versions.own.contains(&xid)
+    }
+
     /// Command id for a statement that writes or locks rows. Each caller gets its own: a statement
     /// nested in another (a trigger's, a function's) comes after it.
     pub fn next_command(&mut self) -> Result<u32> {
@@ -180,6 +186,14 @@ impl Txn {
     pub fn rows_written(&self, relid: RelId) -> Result<(u64, u64)> {
         let (rowids, ..) = alloc::next_rows(self, relid, 0, 0)?;
         Ok((rowids.start.saturating_sub(1), self.next_slot(relid)?.saturating_sub(1)))
+    }
+
+    /// Whether a row of `relid` can have another slot than its row id. A slot is taken from the counter before its row
+    /// is written, so one counter is ahead of the other as soon as a row differs, or the commit saved the counter.
+    pub fn rows_moved(&self, relid: RelId) -> Result<bool> {
+        let (rowids, slots, saved) = alloc::next_rows(self, relid, 0, 0)?;
+        let own = self.versions.moved.contains(&relid) || self.versions.storages.contains_key(&relid);
+        Ok(saved || own || rowids.start != slots.start)
     }
 
     /// Slots for the new versions of `n` existing rows.

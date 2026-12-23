@@ -342,7 +342,7 @@ fn deparse_qual(env: &CatalogEnv, rows: &[String], qual: &BoundExpr, opts: Depar
         scopes: vec![vec![("old".to_string(), rows.to_vec()), ("new".to_string(), rows.to_vec())]],
         qualify: true,
     };
-    let ctx = DeparseCtx { env, catalog: env, namer: &namer, opts: opts };
+    let ctx = DeparseCtx { env, catalog: env, namer: &namer, opts };
     nesting::readable(deparse_expr(&ctx, qual)?, parse_expr_text)
 }
 

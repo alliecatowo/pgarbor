@@ -10,13 +10,17 @@ use pgarbor_types::{oids, TypeId};
 
 use super::coerce;
 use super::context::{BindContext, Binder, BoundArg};
-use super::routine::bind_body_statement;
-use crate::ir::{BoundExpr, BoundStatement, CoercionForm, DistinctSpec, ExprKind, FuncCallExpr, QueryBody};
+use super::routine::bind_called_statement;
+use super::rule_walk::walk_query;
+use super::scope::shift_levels;
+use crate::ir::{
+    BoundExpr, BoundQuery, BoundStatement, CoercionForm, CteBody, DistinctSpec, ExprKind, FuncCallExpr, QueryBody, RangeColumn,
+};
 use crate::parser::{parse_in, parse_routine_body_in, Parsed, RawStatement};
 use crate::source::SourceMap;
 use sqlparser::ast::Statement;
 
-const LANG_SQL: Oid = 14;
+pub(super) const LANG_SQL: Oid = 14;
 
 /// `f` is of the kind PostgreSQL inlines, whatever its body is.
 pub(super) fn is_candidate(f: &Function) -> bool {
@@ -97,6 +101,32 @@ pub(super) fn body_value(b: &mut Binder, f: &Function, call: &FuncCallExpr, purp
 }
 
 fn analyze_body(b: &mut Binder, f: &Function, call: &FuncCallExpr) -> Result<Option<BoundExpr>> {
+    let Some(bound) = analyze_statement(b, f, call)? else { return Ok(None) };
+    let Some(value) = inlinable_value(f, &bound) else { return Ok(None) };
+    let result = call_result(f, value);
+    if value.ty.oid == result {
+        return Ok(Some(value.clone()));
+    }
+    let arg = BoundArg::new(value.clone(), None);
+    match coerce::try_coerce(b, &arg, TypeId::of(result), CastContext::Assignment, CoercionForm::Implicit)? {
+        Some(converted) => Ok(Some(converted)),
+        None => {
+            let env = b.env;
+            let name = |oid: Oid| pgarbor_types::names::display_name(env, oid);
+            let message = format!("return type mismatch in function declared to return {}", name(result));
+            Err(PgError::new(SqlState(*b"42P13"), message)
+                .with_detail(format!("Actual return type is {}.", name(value.ty.oid))))
+        }
+    }
+}
+
+fn is_query_or_dml(statement: &RawStatement) -> bool {
+    let Parsed::Ast(ast) = &statement.parsed else { return false };
+    matches!(**ast, Statement::Query(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_))
+}
+
+/// The body of `f` if it is one statement, with the argument types of `call`.
+fn analyze_statement(b: &mut Binder, f: &Function, call: &FuncCallExpr) -> Result<Option<BoundStatement>> {
     let statements = match &f.sql_body {
         Some(body) => parse_routine_body_in(TypeEnv::database_text(b.env).encoding, &body.sql)?,
         None => parse_in(TypeEnv::database_text(b.env).encoding, &f.body)?,
@@ -116,27 +146,9 @@ fn analyze_body(b: &mut Binder, f: &Function, call: &FuncCallExpr) -> Result<Opt
     let _stored = f.sql_body.as_ref().map(|body| {
         (env.enter_stored(&body.sql, &body.depends_on), env.enter_stored_casts(body))
     });
-    let bound = bind_body_statement(b, &actual, statement, false)?;
-    let Some(value) = inlinable_value(f, &bound) else { return Ok(None) };
-    let result = call_result(f, value);
-    if value.ty.oid == result {
-        return Ok(Some(value.clone()));
-    }
-    let arg = BoundArg::new(value.clone(), None);
-    match coerce::try_coerce(b, &arg, TypeId::of(result), CastContext::Assignment, CoercionForm::Implicit)? {
-        Some(converted) => Ok(Some(converted)),
-        None => {
-            let name = |oid: Oid| pgarbor_types::names::display_name(env, oid);
-            let message = format!("return type mismatch in function declared to return {}", name(result));
-            Err(PgError::new(SqlState(*b"42P13"), message)
-                .with_detail(format!("Actual return type is {}.", name(value.ty.oid))))
-        }
-    }
-}
-
-fn is_query_or_dml(statement: &RawStatement) -> bool {
-    let Parsed::Ast(ast) = &statement.parsed else { return false };
-    matches!(**ast, Statement::Query(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_))
+    // PG gives a call whose arguments conflict no collation: its parameters have that of their type.
+    let collation = if call.input_collation == oids::INDETERMINATE_COLLATION { 0 } else { call.input_collation };
+    bind_called_statement(b, &actual, statement, false, collation).map(Some)
 }
 
 /// The type the body's value must have: the declared result, or its own type when that is polymorphic.
@@ -154,7 +166,8 @@ fn is_strict_in_all(body: &BoundExpr, params: usize) -> bool {
     let mut seen = vec![false; params];
     body.walk(&mut |e| {
         strict &= match &e.kind {
-            ExprKind::Param(_) | ExprKind::Const(_) => true,
+            // PostgreSQL does not count `CURRENT_DATE` and its like among the calls that are not strict.
+            ExprKind::Param(_) | ExprKind::Const(_) | ExprKind::SqlValue(_) => true,
             ExprKind::Cast(c) => c.plan.steps.iter().all(|step| match step {
                 CastStep::Func { proc, .. } => builtin_proc(*proc).is_some_and(|p| p.strict),
                 _ => true,
@@ -181,27 +194,24 @@ pub struct InlinedBody {
     pub notices: Vec<PgError>,
 }
 
-/// The body that replaces `call` of `f`, whose result has type `result`. `ctx` is the context of the calling
+/// The body that replaces `call` of `f`, whose result has type `result` and collation `collation`. `ctx` is the context of the calling
 /// statement.
 pub fn inlined_body(
     ctx: &BindContext,
     f: &Function,
     call: &FuncCallExpr,
     result: TypeId,
+    collation: Oid,
     purpose: Purpose,
 ) -> Result<Option<InlinedBody>> {
     if !is_candidate(f) || !may_execute(ctx, f)? {
-        return Ok(None);
-    }
-    // The body would have to be analyzed with the collation of the call.
-    if !matches!(call.input_collation, 0 | oids::DEFAULT_COLLATION) {
         return Ok(None);
     }
     let source = SourceMap::new(&f.body);
     let mut b = Binder::new(ctx, &source);
     let Some(value) = body_value(&mut b, f, call, purpose)? else { return Ok(None) };
     // The result of a call has the collation of the call, not one the body names.
-    if value.ty.oid != result.oid || value.collation != 0 || value.explicit_result_collation().is_some() {
+    if value.ty.oid != result.oid || value.collation != collation || value.explicit_result_collation().is_some() {
         return Ok(None);
     }
     // Positions in the body mean nothing in the calling statement.
@@ -212,6 +222,87 @@ pub fn inlined_body(
         Ok(e)
     })?;
     Ok(Some(InlinedBody { value, notices: std::mem::take(&mut b.notices) }))
+}
+
+/// The query that replaces a call in FROM.
+pub struct InlinedQuery {
+    pub query: BoundQuery,
+    /// Raised while the body was analyzed.
+    pub notices: Vec<PgError>,
+}
+
+/// The query that replaces `call` of `f` as the only function of a FROM item with these `columns` (PG
+/// `inline_set_returning_function`). The arguments of the call are in it already, at the level they have there. The
+/// caller has checked that they are the same whenever they are computed. `ctx` is the context of the calling statement.
+pub fn inlined_query(
+    ctx: &BindContext,
+    f: &Function,
+    call: &FuncCallExpr,
+    columns: &[RangeColumn],
+) -> Result<Option<InlinedQuery>> {
+    let candidate = f.language == LANG_SQL
+        && f.kind == FuncKind::Function
+        && f.retset
+        && !f.strict
+        && !matches!(f.volatility, FuncVolatility::Volatile)
+        && f.ret != oids::VOID
+        && !f.security_definer
+        && f.config.is_empty()
+        && f.args.iter().filter(|a| is_input(a.mode)).count() == call.args.len()
+        && matches!(call.input_collation, 0 | oids::DEFAULT_COLLATION);
+    if !candidate || columns.iter().any(|c| c.dropped) || !may_execute(ctx, f)? {
+        return Ok(None);
+    }
+    let source = SourceMap::new(&f.body);
+    let mut b = Binder::new(ctx, &source);
+    let context = |e| body_error(e, f, Purpose::Inline);
+    let Some(BoundStatement::Query(query)) = analyze_statement(&mut b, f, call).map_err(context)? else { return Ok(None) };
+    let mut query = *query;
+    if query.ctes.iter().any(|c| matches!(c.body, CteBody::Modify(_))) || !returns(&mut b, &mut query, columns).map_err(context)? {
+        return Ok(None);
+    }
+    walk_query(&mut query, 1, &mut |e, depth| {
+        if let ExprKind::CoerceToDomain(c) = &mut e.kind {
+            // Positions in the body mean nothing in the calling statement.
+            c.pos = None;
+        }
+        let ExprKind::Param(n) = &e.kind else { return Ok(false) };
+        let arg = (*n as usize).checked_sub(1).and_then(|i| call.args.get(i));
+        let arg = arg.ok_or_else(|| PgError::internal(format!("the body of a function has no parameter {n}")))?;
+        *e = shift_levels(arg.clone(), depth)?;
+        Ok(true)
+    })?;
+    Ok(Some(InlinedQuery { query, notices: std::mem::take(&mut b.notices) }))
+}
+
+/// Convert the output of `query` to the types of `columns` (PG `check_sql_fn_retval`). `false` if that takes more than
+/// a conversion of its target list; whoever runs the call then finds what is wrong, if anything.
+fn returns(b: &mut Binder, query: &mut BoundQuery, columns: &[RangeColumn]) -> Result<bool> {
+    let types = query.output_types();
+    if types.len() != columns.len() {
+        return Ok(false);
+    }
+    if types.iter().zip(columns).all(|(ty, column)| ty.oid == column.ty.oid) {
+        return Ok(true);
+    }
+    // What is sorted or compared is the value before the conversion.
+    let sorted = !query.order_by.is_empty();
+    let QueryBody::Select(select) = &mut query.body else { return Ok(false) };
+    if sorted || !matches!(select.distinct, DistinctSpec::None) || select.target_list.len() != columns.len() {
+        return Ok(false);
+    }
+    for ((target, column), output) in select.target_list.iter_mut().zip(columns).zip(&mut query.output) {
+        if target.expr.ty.oid == column.ty.oid {
+            continue;
+        }
+        let arg = BoundArg::new(target.expr.clone(), None);
+        let ty = TypeId::of(column.ty.oid);
+        let converted = coerce::try_coerce(b, &arg, ty, CastContext::Assignment, CoercionForm::Implicit)?;
+        let Some(converted) = converted else { return Ok(false) };
+        output.ty = converted.ty;
+        target.expr = converted;
+    }
+    Ok(true)
 }
 
 /// Without EXECUTE the call stays, to fail when it runs.

@@ -75,7 +75,13 @@ pub fn queue_events(ex: &mut Executor, td: &TableDesc, rowid: u64, old: Option<&
         // PG `RI_FKey_fk_upd_check_required`: only an UPDATE is looked at now. An INSERT queues the check for a NULL
         // key too, which then is a pending event and a call.
         if let Some(old) = old {
-            if !needs_parent(&key_vals(new, &fk.cols)?, fk) || !cols_changed(&ex.cx.se.env, td, &fk.cols, old, new)? {
+            if !needs_parent(&key_vals(new, &fk.cols)?, fk) {
+                continue;
+            }
+            // The check of the INSERT does nothing for a row version that is no longer there, so this one must run also
+            // if the key is the same.
+            let ours = ex.rt.versions.ended_ours(td.oid, &*ex.cx.txn);
+            if !ours && !cols_changed(&ex.cx.se.env, td, &fk.cols, old, new)? {
                 continue;
             }
         }

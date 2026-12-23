@@ -44,7 +44,7 @@ impl<'q> Walk<'_, '_, 'q> {
             match &entry.kind {
                 RangeKind::Relation { oid, .. } => {
                     if entry.access.select || !entry.access.select_cols.is_empty() {
-                        self.st.note_dependency(*oid);
+                        self.st.note_relation(*oid)?;
                         self.st.unscanned.push(RulePrivilege {
                             table: *oid,
                             mode: acl_mode::SELECT,

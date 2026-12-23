@@ -157,13 +157,32 @@ fn simp_node(ctx: &PlanContext, e: BoundExpr, case_val: Option<&Datum>) -> Resul
             if let Some(d) = try_fold(ctx, &e)? {
                 return Ok(BoundExpr::constant(d, ty));
             }
+            if never_called(&e) {
+                return Ok(BoundExpr::constant(Datum::Null, ty));
+            }
             if let ExprKind::FuncCall(call) = &e.kind {
-                if let Some(value) = crate::inline::simplify_call(ctx, call, ty)? {
+                if let Some(value) = crate::inline::simplify_call(ctx, call, ty, e.collation)? {
+                    return Ok(value);
+                }
+            }
+            if let ExprKind::Op(op) = &e.kind {
+                if let Some(value) = crate::inline::simplify_operator(ctx, op, ty, e.collation)? {
                     return Ok(value);
                 }
             }
             Ok(rewrite(e))
         }
+    }
+}
+
+/// A strict function or operator with a NULL argument gives NULL without being called, whatever the other arguments
+/// are (PG `evaluate_function`).
+fn never_called(e: &BoundExpr) -> bool {
+    let null = |args: &[BoundExpr]| args.iter().any(|a| matches!(a.as_const(), Some(Datum::Null)));
+    match &e.kind {
+        ExprKind::FuncCall(f) => f.strict && !f.retset && null(&f.args),
+        ExprKind::Op(o) => o.op.strict && null(&o.args),
+        _ => false,
     }
 }
 

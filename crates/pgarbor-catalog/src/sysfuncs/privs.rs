@@ -395,12 +395,7 @@ impl Owned {
             mask.plain &= !acl::CATALOG_WRITE;
             mask.grant &= !acl::CATALOG_WRITE;
         }
-        if matches!(self.kind, AclObject::Table | AclObject::Sequence) {
-            // The data roles hold these without any ACL entry.
-            if mask.plain & graph.predefined_data_privileges(user) != 0 {
-                return Ok(true);
-            }
-        }
+        // Schema `USAGE` is the only bit the data roles add outside relations.
         if self.kind == AclObject::Schema && mask.plain & acl_mode::USAGE != 0 && graph.uses_every_schema(user) {
             return Ok(true);
         }

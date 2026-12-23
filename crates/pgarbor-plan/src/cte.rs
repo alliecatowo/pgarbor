@@ -31,6 +31,7 @@
 //! PG plans an inlined body in the scope of its defining query level. The planner therefore truncates
 //! `st.cte_scopes` to the defining level while building the body and restores it afterwards.
 use pgarbor_common::{PgError, Result, SqlState};
+use pgarbor_sql::binder::rule_walk;
 use pgarbor_sql::ir::{
     BoundCte, BoundExpr, BoundQuery, CteBody, ExprKind, FrameBound, FromItem, OutputColumn, QueryBody,
     RangeKind, SetOpKind,
@@ -129,8 +130,14 @@ pub fn plan_cte_reference(st: &mut PlannerState, kind: &RangeKind) -> Result<(Sc
         Decision::Skip => Err(PgError::internal("reference to a CTE that was not planned")),
         Decision::Inline => {
             let body = inline_body.ok_or_else(|| PgError::internal("inline CTE without a query body"))?;
-            // The body belongs to the defining level: hide the scopes of the levels in between.
-            let around: Vec<u32> = st.cte_scopes[depth].parent_level.into_iter().collect();
+            // Hide the scopes of the levels in between. A body that reads columns of the queries around its WITH
+            // belongs below that level. Any other belongs below the query that reads it, whose conditions may be
+            // pushed into it with references of their own to the levels around that one.
+            let around: Vec<u32> = if reads_outer(&body) {
+                st.cte_scopes[depth].parent_level.into_iter().collect()
+            } else {
+                st.level_stack.clone()
+            };
             let saved = st.cte_scopes.split_off(depth + 1);
             let saved_levels = std::mem::replace(&mut st.level_stack, around);
             let planned = build::build_query(st, &body);
@@ -231,7 +238,9 @@ fn decide(cte: &BoundCte) -> Decision {
             let wanted = match cte.materialized {
                 Some(true) => false,
                 Some(false) => true,
-                None => cte.ref_count == 1,
+                // One result kept for all the reads would be that of the first outer row only, so a body that
+                // reads columns around its WITH is evaluated where it is read.
+                None => cte.ref_count == 1 || reads_outer(q),
             };
             let inlinable = wanted
                 && !contain_dml(q)
@@ -403,6 +412,18 @@ fn expr_volatile(e: &BoundExpr) -> bool {
 /// PG `contain_volatile_functions` over the whole query tree.
 fn contain_volatile(q: &BoundQuery) -> bool {
     block_exprs(q).into_iter().any(|e| expr_volatile(e)) || child_queries(q).into_iter().any(contain_volatile)
+}
+
+/// Whether `q` reads a column of a query around it.
+fn reads_outer(q: &BoundQuery) -> bool {
+    let mut outer = false;
+    let walked = rule_walk::walk_query(&mut q.clone(), 0, &mut |e, depth| {
+        if let ExprKind::Column(c) = &e.kind {
+            outer |= c.levels_up > depth;
+        }
+        Ok(false)
+    });
+    walked.is_err() || outer
 }
 
 /// PG `contain_outer_selfref`: does the query reference a recursive CTE from outside itself?

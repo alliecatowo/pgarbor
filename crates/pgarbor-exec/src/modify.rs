@@ -63,6 +63,8 @@ use crate::tabledesc::{table_desc, TableDesc};
 
 /// Runtime state of one `ModifyTable` operator (module docs). Owns copies of everything it needs.
 struct ModifyTableOp {
+    /// Its number among the parts of the statement that change a table, as `TriggerStats` counts them.
+    part: usize,
     /// The target is a temporary relation, writable in a read-only transaction.
     temp_target: bool,
     op: ModifyOp,
@@ -110,6 +112,8 @@ struct Progress {
 /// checks happen here; the table lock and all writes happen in the first `next`.
 pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
     let _ = node;
+    let part = b.changes;
+    b.changes += 1;
     let oid = n.target.table.oid;
     let as_user = n.target.table.check_as;
     require_target(&b.cx.se, n)?;
@@ -189,6 +193,7 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
     };
     policy.system.clone_from(&n.target_system);
     Ok(Box::new(ModifyTableOp {
+        part,
         op: n.op,
         target: n.target.clone(),
         temp_target,
@@ -533,7 +538,11 @@ impl RowSource for ModifyTableOp {
             ex.cx.stmt.wco.push((self.target.table.oid, self.target.wco.clone()));
             ex.cx.stmt.written.push((self.target.table.oid, self.written_columns()));
             let outer = ex.cx.txn.set_temp_writes(self.temp_target);
+            let part = ex.cx.stmt.trigger_stats.as_mut().map(|s| s.enter(self.part));
             let result = self.advance(ex);
+            if let (Some(stats), Some(part)) = (&mut ex.cx.stmt.trigger_stats, part) {
+                stats.enter(part);
+            }
             ex.cx.txn.set_temp_writes(outer);
             ex.cx.stmt.written.pop();
             ex.cx.stmt.wco.pop();

@@ -1,34 +1,29 @@
 //! The memory hashed grouping takes, which `EXPLAIN ANALYZE` shows (PG `hash_agg_update_metrics`): that of PostgreSQL's
-//! hash table and memory contexts for the same groups, as the page counts of EXPLAIN are those of its page layout.
-use pgarbor_common::Oid;
+//! hash tables and memory contexts for the same groups, as the page counts of EXPLAIN are those of its page layout.
+use pgarbor_common::{Oid, Result};
 use pgarbor_plan::plan::AggCall;
-use pgarbor_types::catalog_data::builtin_aggregate;
+use pgarbor_types::catalog_data::{builtin_aggregate, builtin_proc};
 use pgarbor_types::context::TypeEnv;
-use pgarbor_types::physical::{align_up, max_align, tuple_size};
+use pgarbor_types::numeric::Numeric;
+use pgarbor_types::physical::{align_up, max_align, stored_size, value_size};
 use pgarbor_types::{oids, Datum, TypeId};
 
 use crate::context::ExecContext;
+use crate::memory_model::{minimal_tuple, work_mem, AllocSet, FIRST_BLOCK};
 
-/// The first two blocks of a memory context.
-const FIRST_BLOCK: usize = 8 * 1024;
-/// About what a block needs for itself.
+/// About what a block of the context of the tuples needs for itself.
 const BLOCK_HEADER: usize = 48;
-/// A larger chunk gets a block of its own, which is given back with it.
-const CHUNK_LIMIT: usize = 8 * 1024;
-/// The header of a chunk that can be freed.
-const CHUNK_HEADER: usize = 8;
-/// Context of the hash table itself, before its buckets.
-const TABLE_CONTEXT: usize = 16 * 1024;
-/// Buckets that fit in there.
-const FREE_BUCKETS: usize = 4 * 1024;
+/// The largest block of a context by default.
+const LARGEST_BLOCK: usize = 8 << 20;
 /// `sizeof(TupleHashEntryData)`.
 const BUCKET: usize = 16;
 /// `sizeof(AggStatePerGroupData)`.
 const CALL_STATE: usize = 16;
-/// A heap tuple has a header larger than that of the `MinimalTuple` in a hash table by this.
-const HEADER_DIFFERENCE: usize = 8;
+/// `sizeof(ExprEvalStep)`, and how many an expression starts with.
+const EXPR_STEP: usize = 64;
+const EXPR_STEPS: usize = 16;
 
-/// A memory context whose blocks grow up to `largest`.
+/// A memory context whose chunks are freed together (PG `bump.c`). Its blocks grow up to `largest`.
 #[derive(Clone, Debug)]
 struct Arena {
     allocated: usize,
@@ -53,79 +48,263 @@ impl Arena {
     }
 }
 
-/// Memory of one hash table with its groups.
+/// What a group keeps of a transition value outside of its tuple, by the aggregate.
 #[derive(Clone, Debug)]
-pub(crate) struct HashMemory {
-    /// Buckets for the groups the planner expected.
-    first_buckets: usize,
+enum Kept {
+    /// Nothing: it is passed by value.
+    Inline,
+    /// A value of this size, changed in place. It is there from the start.
+    Fixed(usize),
+    /// The same, made by the first row (`makeInt128AggState`).
+    Made(usize),
+    /// A copy of the last value, replaced by the next.
+    Copy { ty: Oid, next: Next, first: Option<usize> },
+    /// `NumericAggState`, with the sum of the squares or without.
+    Numeric { squares: bool },
+    /// `ArrayBuildState`, for elements of the type.
+    Array(Oid),
+    /// `StringInfo`.
+    Text(Oid),
+}
+
+/// Where the transition function takes its result from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Next {
+    /// The new value or the one it has (`text_larger`).
+    Either,
+    /// The one it has.
+    First,
+    /// Made anew for each row.
+    New,
+}
+
+/// Digits of a `NumericSumAccum`.
+#[derive(Clone, Debug, Default)]
+struct Sum {
+    digits: i64,
+    weight: i64,
+    carry_space: bool,
+}
+
+/// What one group keeps now.
+#[derive(Clone, Debug)]
+enum Held {
+    Nothing,
+    Chunk(usize),
+    Numeric(Box<[Sum; 2]>),
+    Array { len: usize, room: usize },
+    Text { len: usize, room: usize },
+}
+
+/// A transition value the calls of the query share if they are the same up to the final function.
+#[derive(Clone, Debug)]
+struct Transition {
+    kept: Kept,
+    /// The argument comes out of a stored row, where short values have short headers.
+    stored: bool,
+}
+
+#[derive(Clone, Debug)]
+struct Table {
     buckets: usize,
     groups: usize,
-    /// A block that stays although the buckets in it moved.
-    left_behind: usize,
+    /// For each group, and in it for each transition.
+    held: Vec<Vec<Held>>,
+}
+
+/// Memory of the hash tables of one node with their groups.
+#[derive(Clone, Debug)]
+pub(crate) struct HashMemory {
+    /// The tables themselves.
+    meta: AllocSet,
+    /// An expression context for each.
+    contexts: usize,
+    tables: Vec<Table>,
     tuples: Arena,
-    values: Arena,
-    /// Chunks of the values each group has outside of its tuple.
-    chunks: Vec<usize>,
-    calls: usize,
-    /// Bytes of a table emptied by a rescan.
+    values: AllocSet,
+    transitions: Vec<Transition>,
+    /// The transition of each call. Only the first call that has one is followed.
+    calls: Vec<Option<usize>>,
+    /// The most it took before a rescan emptied it.
     peak: usize,
 }
 
 impl HashMemory {
-    /// For grouping with `calls`; `expected` groups. `None` if a call keeps a state whose size is not known here.
-    pub(crate) fn new(cx: &ExecContext, expected: f64, calls: &[AggCall]) -> Option<HashMemory> {
-        let chunks: Option<Vec<usize>> = calls.iter().map(|c| state_chunk(cx, c.agg)).collect();
-        let work_mem = cx.se.guc.get("work_mem").and_then(|v| bytes(&v)).unwrap_or(4 << 20);
+    /// For hash tables with this many keys and expected groups, and `calls`; `stored` tells for each call whether its
+    /// first argument comes out of a stored row. `None` if a call keeps a state whose size is not known here.
+    pub(crate) fn new(
+        cx: &ExecContext,
+        tables: &[(usize, f64)],
+        calls: &[AggCall],
+        stored: &[bool],
+    ) -> Option<HashMemory> {
         // PG `hash_create_memory`: a context grows by at most a sixteenth of work_mem at a time.
-        let largest = previous_power_of_two(work_mem / 16).clamp(FIRST_BLOCK, 8 << 20);
-        let buckets = (((expected.max(1.0) / 0.9) as usize).max(2)).next_power_of_two();
+        let largest = previous_power_of_two(work_mem(cx) / 16).clamp(FIRST_BLOCK, LARGEST_BLOCK);
+        let mut meta = AllocSet::new(LARGEST_BLOCK);
+        let tables: Vec<Table> = tables
+            .iter()
+            .map(|(keys, expected)| {
+                let buckets = (((expected.max(1.0) / 0.9) as usize).max(2)).next_power_of_two();
+                add_table(&mut meta, *keys, buckets);
+                Table { buckets, groups: 0, held: Vec::new() }
+            })
+            .collect();
+        let mut transitions = Vec::new();
+        let mut followed = Vec::with_capacity(calls.len());
+        for (i, call) in calls.iter().enumerate() {
+            let shared = calls[..i].iter().any(|other| shares_state(cx, other, call));
+            followed.push((!shared).then_some(transitions.len()));
+            if !shared {
+                transitions.push(Transition { kept: kept(cx, call)?, stored: stored.get(i).copied().unwrap_or(false) });
+            }
+        }
         Some(HashMemory {
-            first_buckets: buckets,
-            buckets,
-            groups: 0,
-            left_behind: 0,
+            meta,
+            contexts: tables.len() * FIRST_BLOCK,
+            tables,
             tuples: Arena::new(largest),
-            values: Arena::new(largest),
-            chunks: chunks?.into_iter().filter(|c| *c > 0).collect(),
-            calls: calls.len(),
+            values: AllocSet::new(largest),
+            transitions,
+            calls: followed,
             peak: 0,
         })
     }
 
-    /// A new group with these keys.
-    pub(crate) fn add_group(&mut self, cx: &ExecContext, types: &[TypeId], keys: &[Datum]) -> pgarbor_common::Result<()> {
+    /// Table `table` has a new group with these keys. `None` if their size is not known here.
+    pub(crate) fn add_group(&mut self, cx: &ExecContext, table: usize, types: &[TypeId], keys: &[Datum]) -> Option<()> {
+        let table = self.tables.get_mut(table)?;
         // The table doubles when it is nine tenths full.
-        if self.groups >= self.buckets * 9 / 10 {
-            if self.buckets * BUCKET == CHUNK_LIMIT {
-                self.left_behind = 2 * CHUNK_LIMIT;
-            }
-            self.buckets *= 2;
+        if table.groups >= table.buckets * 9 / 10 {
+            self.meta.alloc(2 * table.buckets * BUCKET);
+            self.meta.free(table.buckets * BUCKET);
+            table.buckets *= 2;
         }
-        self.groups += 1;
-        let tuple = tuple_size(&cx.se.env, types, keys)?.saturating_sub(HEADER_DIFFERENCE);
-        self.tuples.add(max_align(tuple) + self.calls * CALL_STATE);
-        for chunk in &self.chunks {
-            self.values.add(*chunk);
+        table.groups += 1;
+        self.tuples.add(max_align(minimal_tuple(cx, types, keys)?) + self.transitions.len() * CALL_STATE);
+        let mut held = Vec::with_capacity(self.transitions.len());
+        for transition in &self.transitions {
+            held.push(match transition.kept {
+                Kept::Fixed(size) | Kept::Copy { first: Some(size), .. } => {
+                    self.values.alloc(size);
+                    Held::Chunk(size)
+                }
+                _ => Held::Nothing,
+            });
+        }
+        table.held.push(held);
+        Some(())
+    }
+
+    /// Call `call` of group `group` took a row with the arguments `args`. `state` gives the transition value it has now.
+    pub(crate) fn transition(
+        &mut self,
+        cx: &ExecContext,
+        (table, group, call): (usize, usize, usize),
+        args: &[Datum],
+        state: impl FnOnce() -> Result<Datum>,
+    ) -> Result<()> {
+        let Some(nth) = self.calls.get(call).copied().flatten() else { return Ok(()) };
+        let held = self.tables.get_mut(table).and_then(|t| t.held.get_mut(group)).and_then(|g| g.get_mut(nth));
+        let (Some(transition), Some(held)) = (self.transitions.get(nth), held) else { return Ok(()) };
+        let env = &cx.se.env;
+        let values = &mut self.values;
+        let arg = args.first().filter(|a| !a.is_null());
+        match (&transition.kept, &mut *held) {
+            (Kept::Inline | Kept::Fixed(_), _) | (Kept::Made(_), Held::Chunk(_)) => {}
+            (Kept::Made(size), _) => {
+                values.alloc(*size);
+                *held = Held::Chunk(*size);
+            }
+            (Kept::Copy { ty, next, .. }, _) => {
+                let now = state()?;
+                let old = match held {
+                    Held::Chunk(size) => Some(*size),
+                    _ => None,
+                };
+                let is_new = match next {
+                    Next::First => old.is_none(),
+                    Next::Either => old.is_none() || arg == Some(&now),
+                    Next::New => arg.is_some(),
+                };
+                if now.is_null() || !is_new {
+                    return Ok(());
+                }
+                let short = transition.stored && *next != Next::New;
+                let size = if short { stored_size(env, *ty, &now)? } else { value_size(env, *ty, &now)? };
+                values.alloc(size);
+                if let Some(old) = old {
+                    values.free(old);
+                }
+                *held = Held::Chunk(size);
+            }
+            (Kept::Numeric { squares }, _) => {
+                if !matches!(held, Held::Numeric(_)) {
+                    values.alloc(NUMERIC_STATE);
+                    *held = Held::Numeric(Box::default());
+                }
+                if let (Held::Numeric(sums), Some(Datum::Numeric(n))) = (held, arg) {
+                    sums[0].add(values, n);
+                    if *squares {
+                        sums[1].add(values, &pgarbor_types::numeric::arith::mul(n, n)?);
+                    }
+                }
+            }
+            (Kept::Array(element), _) => {
+                if !matches!(held, Held::Array { .. }) {
+                    values.alloc(ARRAY_STATE);
+                    values.alloc(8 * ARRAY_ROOM);
+                    values.alloc(ARRAY_ROOM);
+                    *held = Held::Array { len: 0, room: ARRAY_ROOM };
+                }
+                if let Held::Array { len, room } = held {
+                    if *len >= *room {
+                        values.grow(8 * *room, 16 * *room);
+                        values.grow(*room, 2 * *room);
+                        *room *= 2;
+                    }
+                    *len += 1;
+                }
+                if let Some(value) = arg.filter(|_| !passed_by_value(cx, *element)) {
+                    values.alloc(value_size(env, *element, value)?);
+                }
+            }
+            (Kept::Text(ty), _) => {
+                let Some(value) = arg else { return Ok(()) };
+                if !matches!(held, Held::Text { .. }) {
+                    values.alloc(24);
+                    values.alloc(TEXT_ROOM);
+                    *held = Held::Text { len: 0, room: TEXT_ROOM };
+                }
+                if let Held::Text { len, room } = held {
+                    let delimiter = args.get(1).filter(|a| !a.is_null());
+                    for part in delimiter.into_iter().chain([value]) {
+                        let end = *len + value_size(env, *ty, part)?.saturating_sub(4);
+                        let old = *room;
+                        while *room < end + 1 {
+                            *room *= 2;
+                        }
+                        values.grow(old, *room);
+                        *len = end;
+                    }
+                }
+            }
         }
         Ok(())
     }
 
-    /// The table is emptied to be filled again. The most it ever took is what counts.
+    /// The tables are emptied to be filled again. They keep their buckets, and the most memory ever taken is what counts.
     pub(crate) fn clear(&mut self) {
         self.peak = self.bytes();
-        self.buckets = self.first_buckets;
-        (self.groups, self.left_behind) = (0, 0);
+        for table in &mut self.tables {
+            table.groups = 0;
+            table.held.clear();
+        }
         self.tuples = Arena::new(self.tuples.largest);
-        self.values = Arena::new(self.values.largest);
+        self.values.reset();
     }
 
     fn bytes(&self) -> usize {
-        let buckets = match self.buckets * BUCKET {
-            n if n <= FREE_BUCKETS => 0,
-            n if n <= CHUNK_LIMIT => 2 * CHUNK_LIMIT,
-            n => n + BLOCK_HEADER,
-        };
-        (TABLE_CONTEXT + buckets + self.left_behind + self.tuples.allocated + self.values.allocated).max(self.peak)
+        (self.meta.allocated() + self.contexts + self.tuples.allocated + self.values.allocated()).max(self.peak)
     }
 
     pub(crate) fn kilobytes(&self) -> u64 {
@@ -133,32 +312,143 @@ impl HashMemory {
     }
 }
 
-/// The chunk of a transition value outside of the group's tuple: 0 for one passed by value. `None` if it varies or is
-/// kept in a way only the aggregate knows.
-fn state_chunk(cx: &ExecContext, aggregate: Oid) -> Option<usize> {
-    let def = builtin_aggregate(aggregate)?;
-    let size = match def.transtype {
-        oids::INTERNAL => return None,
-        // An array of 8-byte numbers, as many as it starts with.
-        oids::INT8_ARRAY | oids::FLOAT8_ARRAY => 24 + 8 * (def.initval?.matches(',').count() + 1),
-        ty if cx.se.env.type_info(ty)?.byval => return Some(0),
-        _ => return None,
-    };
-    Some(size.next_power_of_two() + CHUNK_HEADER)
+/// `sizeof(NumericAggState)`.
+const NUMERIC_STATE: usize = 168;
+/// `sizeof(ArrayBuildState)`, and the elements it has room for at first.
+const ARRAY_STATE: usize = 48;
+const ARRAY_ROOM: usize = 8;
+/// `STRINGINFO_DEFAULT_SIZE`.
+const TEXT_ROOM: usize = 1024;
+/// `sizeof(Int128AggState)` and `sizeof(IntervalAggState)`.
+const INT128_STATE: usize = 48;
+const INTERVAL_STATE: usize = 40;
+
+impl Sum {
+    /// PG `accum_sum_rescale` for the next number: its digits get room for those of `n` and for a carry.
+    fn add(&mut self, values: &mut AllocSet, n: &Numeric) {
+        // NaN and infinities are only counted.
+        let Some(n) = n.as_decimal() else { return };
+        let (groups, weight) = pgarbor_types::numeric::funcs::nbase_groups(n);
+        let (digits, weight) = (groups.len() as i64, weight);
+        let mut wanted = (self.digits, self.weight);
+        if weight >= self.weight {
+            wanted.1 = weight + 1;
+            wanted.0 += wanted.1 - self.weight;
+        } else if !self.carry_space {
+            wanted = (self.digits + 1, self.weight + 1);
+        }
+        let missing = (digits - weight) - (wanted.0 - wanted.1);
+        wanted.0 += missing.max(0);
+        if wanted == (self.digits, self.weight) {
+            return;
+        }
+        for _sign in 0..2 {
+            values.alloc(4 * wanted.0.max(0) as usize);
+        }
+        if self.digits > 0 {
+            for _sign in 0..2 {
+                values.free(4 * self.digits as usize);
+            }
+        }
+        *self = Sum { digits: wanted.0, weight: wanted.1, carry_space: true };
+    }
 }
 
-/// A memory setting as SHOW prints it.
-fn bytes(shown: &str) -> Option<usize> {
-    let digits = shown.trim_end_matches(|c: char| c.is_ascii_alphabetic());
-    let unit: u64 = match &shown[digits.len()..] {
-        "B" => 1,
-        "" | "kB" => 1 << 10,
-        "MB" => 1 << 20,
-        "GB" => 1 << 30,
-        "TB" => 1 << 40,
-        _ => return None,
+/// What PG `BuildTupleHashTable` allocates for a table with `keys` columns.
+fn add_table(meta: &mut AllocSet, keys: usize, buckets: usize) {
+    // `TupleHashTableData` and `tuplehash_hash`, then the buckets.
+    meta.alloc(112);
+    meta.alloc(48);
+    meta.alloc(buckets * BUCKET);
+    // The slot of the keys: `TupleDescData` and `MinimalTupleTableSlot`.
+    meta.alloc(24 + 116 * keys);
+    meta.alloc(112 + 8 * keys + max_align(keys));
+    // The expression for the hash value: two steps and a function call for each key.
+    let expression = |meta: &mut AllocSet, steps: usize, functions: usize| {
+        meta.alloc(120);
+        let mut room = EXPR_STEPS;
+        meta.alloc(room * EXPR_STEP);
+        while steps > room {
+            meta.grow(room * EXPR_STEP, 2 * room * EXPR_STEP);
+            room *= 2;
+        }
+        for _ in 0..functions {
+            meta.alloc(48);
+        }
     };
-    usize::try_from(digits.parse::<u64>().ok()?.checked_mul(unit)?).ok()
+    expression(meta, 2 * keys + 1, keys);
+    if keys > 1 {
+        meta.alloc(16);
+    }
+    // The one that compares the keys: four steps, a function and a call of it for each.
+    expression(meta, 4 * keys + 3, 2 * keys);
+    meta.alloc(64);
+    meta.alloc(64);
+    meta.free(64);
+    if keys > 5 {
+        meta.alloc(128);
+        meta.alloc(128);
+        meta.free(128);
+    }
+    // `ExprContext`.
+    meta.alloc(144);
+}
+
+/// `transfn`, `transtype` and `initcond` of an aggregate.
+fn definition(cx: &ExecContext, aggregate: Oid) -> Option<(String, Oid, Option<String>)> {
+    if let Some(def) = builtin_aggregate(aggregate) {
+        return Some((def.transfn.to_string(), def.transtype, def.initval.map(str::to_string)));
+    }
+    let def = cx.se.env.snapshot().aggregate_def(aggregate)?;
+    let transfn = builtin_proc(def.transfn).map_or_else(|| def.transfn.to_string(), |p| p.name.to_string());
+    Some((transfn, def.transtype, def.initval.clone()))
+}
+
+/// Whether two calls have one transition value (PG `find_compatible_trans`).
+fn shares_state(cx: &ExecContext, a: &AggCall, b: &AggCall) -> bool {
+    (&a.args, &a.filter, a.star, &a.arg_types) == (&b.args, &b.filter, b.star, &b.arg_types)
+        && (a.agg == b.agg || definition(cx, a.agg).is_some_and(|d| definition(cx, b.agg) == Some(d)))
+}
+
+fn kept(cx: &ExecContext, call: &AggCall) -> Option<Kept> {
+    let (transfn, transtype, initval) = definition(cx, call.agg)?;
+    // A function is there with its schema if its name does not tell it.
+    let transfn = transfn.rsplit('.').next().unwrap_or_default().to_string();
+    if transtype == oids::INTERNAL {
+        return Some(match transfn.as_str() {
+            "int2_accum" | "int4_accum" | "int8_accum" | "int8_avg_accum" => Kept::Made(INT128_STATE),
+            "interval_avg_accum" => Kept::Made(INTERVAL_STATE),
+            "numeric_avg_accum" => Kept::Numeric { squares: false },
+            "numeric_accum" => Kept::Numeric { squares: true },
+            "array_agg_transfn" => Kept::Array(call.arg_types.first()?.oid),
+            "string_agg_transfn" | "bytea_string_agg_transfn" => Kept::Text(call.arg_types.first()?.oid),
+            _ => return None,
+        });
+    }
+    // An array of 8-byte numbers, as many as it starts with.
+    if let (oids::INT8_ARRAY | oids::FLOAT8_ARRAY, Some(initial)) = (transtype, &initval) {
+        return Some(Kept::Fixed(24 + 8 * (initial.matches(',').count() + 1)));
+    }
+    let polymorphic = pgarbor_types::registry::is_polymorphic(transtype);
+    let ty = if polymorphic { call.arg_types.first()?.oid } else { transtype };
+    if passed_by_value(cx, ty) {
+        return Some(Kept::Inline);
+    }
+    let next = match transfn.as_str() {
+        "any_value_transfn" => Next::First,
+        name if name.ends_with("larger") || name.ends_with("smaller") => Next::Either,
+        _ => Next::New,
+    };
+    let first = match initval {
+        // The text of the initial value has about its length.
+        Some(initial) => Some(cx.se.env.type_info(ty).filter(|t| t.len > 0).map_or(4 + initial.len(), |t| t.len as usize)),
+        None => None,
+    };
+    Some(Kept::Copy { ty, next, first })
+}
+
+fn passed_by_value(cx: &ExecContext, ty: Oid) -> bool {
+    cx.se.env.type_info(ty).is_some_and(|t| t.byval)
 }
 
 fn previous_power_of_two(n: usize) -> usize {

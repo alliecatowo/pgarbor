@@ -234,13 +234,14 @@ impl Assign<'_, '_> {
     fn check_routine(&self, routine: Oid, inputs: State) -> Result<()> {
         let snapshot = self.b.env.snapshot();
         let in_c = |f: Oid| f < FIRST_NORMAL_OID || snapshot.function(f).is_some_and(|f| f.language == LANG_C);
-        // The body takes its arguments to have the default collation, whatever that is. An aggregate compares
-        // in its support functions.
+        // An aggregate compares in its support functions.
         let learns = || match snapshot.aggregate_def(routine) {
             Some(a) => [a.transfn, a.finalfn, a.mtransfn, a.minvtransfn, a.mfinalfn].into_iter().all(in_c),
             None => in_c(routine),
         };
-        if matches!(self.stored(inputs), 0 | oids::DEFAULT_COLLATION | oids::INDETERMINATE_COLLATION) || learns() {
+        // A body takes its arguments to have the default collation, whatever that is.
+        let known = matches!(self.stored(inputs), 0 | oids::DEFAULT_COLLATION | oids::INDETERMINATE_COLLATION);
+        if known || learns() {
             return Ok(());
         }
         Err(PgError::unimplemented("SQL-14", "user-defined functions and operators with ICU collations"))
@@ -287,6 +288,10 @@ impl Assign<'_, '_> {
             }
         }
         let state = match &mut e.kind {
+            ExprKind::Param(_) if own != 0 => State::implicit(match super::plhook::call_collation(self.b.src) {
+                0 => own,
+                call => call,
+            }),
             ExprKind::Const(_)
             | ExprKind::Param(_)
             | ExprKind::SqlValue(_)
@@ -400,7 +405,11 @@ impl Assign<'_, '_> {
             }
             ExprKind::FuncCall(f) => {
                 let inputs = self.all(&mut f.args)?;
-                self.check_routine(f.func, inputs)?;
+                // The body of a SQL function is analyzed for each call, with the collation of the call.
+                let analyzed = |r: &pgarbor_catalog::model::Function| r.language == super::inline::LANG_SQL && !r.retset;
+                if !self.b.env.snapshot().function(f.func).is_some_and(analyzed) {
+                    self.check_routine(f.func, inputs)?;
+                }
                 match self.input_collation(f.func, inputs) {
                     0 => {}
                     c => f.input_collation = c,
@@ -667,12 +676,14 @@ impl Assign<'_, '_> {
                     a.set_ranges(&mut u.range_table)?;
                     u.from.iter_mut().try_for_each(|item| a.from_item(item))?;
                     a.apart(u.assignments.iter_mut().map(|x| &mut x.value))?;
+                    a.apart(&mut u.policies)?;
                     a.apart(&mut u.where_)?;
                     a.targets(&mut u.returning)
             })),
             BoundStatement::Delete(d) => self.nested(|a| a.with(&mut d.ctes, |a| {
                     a.set_ranges(&mut d.range_table)?;
                     d.using.iter_mut().try_for_each(|item| a.from_item(item))?;
+                    a.apart(&mut d.policies)?;
                     a.apart(&mut d.where_)?;
                     a.targets(&mut d.returning)
             })),

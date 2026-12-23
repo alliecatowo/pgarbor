@@ -122,8 +122,7 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
     let extras = input_extras(m)?;
     let mut scan = build::build_range_scan(st, &m.range_table, m.target_rt, &extras)?;
     if !m.target_quals.is_empty() {
-        let quals = simplify::simplify_quals(st, m.target_quals.clone())?;
-        scan.quals = quals.into_iter().map(|q| subplan::process_sublinks(st, q)).collect::<Result<_>>()?;
+        scan.policies = crate::qual_order::policies(st, m.target_quals.clone())?;
     }
     let mut target_lp = build::scan_to_plan(st, &m.range_table, scan)?;
     // The rows of a view have no rowid: a marker of their own tells whether a target row joined.

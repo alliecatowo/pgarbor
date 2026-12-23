@@ -9,6 +9,7 @@ use pgarbor_sql::ir::BoundCte;
 use pgarbor_types::{Datum, TypeId};
 
 use crate::plan::{CteDef, SubPlanDef};
+use crate::wanted::Wanted;
 
 /// Planner switches (PG `enable_*` GUCs and EXPLAIN needs).
 // CONTRACT
@@ -32,9 +33,11 @@ pub struct PlanOptions {
     pub verbose: bool,
     /// Default row estimate for a table without statistics.
     pub default_table_rows: f64,
-    /// Planning the query of `DECLARE`: rows are wanted early (PG `cursor_tuple_fraction`), so an
-    /// index that already gives the `ORDER BY` beats sorting.
-    pub fast_start: bool,
+    /// The share of the rows a cursor is expected to fetch (`cursor_tuple_fraction`) while planning the query of
+    /// `DECLARE`; 0 when all rows are read.
+    pub cursor_fraction: f64,
+    /// `work_mem` in bytes.
+    pub work_mem: f64,
 }
 
 impl Default for PlanOptions {
@@ -54,7 +57,8 @@ impl Default for PlanOptions {
             for_explain: false,
             verbose: false,
             default_table_rows: 1000.0,
-            fast_start: false,
+            cursor_fraction: 0.0,
+            work_mem: 4_194_304.0,
         }
     }
 }
@@ -155,8 +159,9 @@ pub struct PlannerState<'a> {
     /// `(level, rt_index)` of table scans that include inheritance children / partitions
     /// (`inherit.rs`, amendment pgarbor-plan-05).
     pub inherit_scans: Vec<(u32, u32)>,
-    /// `(level, rt_index, keys)`: the order a table scan should try to produce itself.
-    pub wanted_order: Option<(u32, u32, Vec<crate::plan::SortKeySpec>)>,
+    /// What the nodes above the one that is planned next want of its rows. Taken by the first node that decides
+    /// itself what it reads.
+    pub wanted: Option<Wanted>,
 }
 
 impl<'a> PlannerState<'a> {
@@ -165,12 +170,12 @@ impl<'a> PlannerState<'a> {
             ctx,
             subplans: Vec::new(),
             ctes: Vec::new(),
-            wanted_order: None,
+            wanted: None,
             cte_scopes: Vec::new(),
             level_cte_scopes: Vec::new(),
+            unscanned: Vec::new(),
             view_access: Vec::new(),
             lock_access: Vec::new(),
-            unscanned: Vec::new(),
             dep_relations: Vec::new(),
             dep_types: Vec::new(),
             dep_functions: Vec::new(),

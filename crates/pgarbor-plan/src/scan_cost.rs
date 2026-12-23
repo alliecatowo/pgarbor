@@ -1,6 +1,7 @@
 //! Costs of the ways to read one base table (PG `optimizer/path/costsize.c`, `btcostestimate`), with the
 //! default cost constants.
-use pgarbor_catalog::model::Index;
+use pgarbor_catalog::index_am;
+use pgarbor_catalog::model::{Index, IndexMethod};
 use pgarbor_sql::ir::{BoundExpr, ExprKind};
 use pgarbor_sql::predicate::implied_by;
 
@@ -13,55 +14,80 @@ const SEQ_PAGE_COST: f64 = 1.0;
 /// `DEFAULT_PAGE_CPU_MULTIPLIER`: operators charged for reading one index page.
 const PAGE_CPU: f64 = 50.0;
 /// Paths whose costs differ by less than this factor count as equal (`STD_FUZZ_FACTOR`).
-const FUZZ: f64 = 1.01;
+pub(crate) const FUZZ: f64 = 1.01;
 /// Pages of a small index: the metapage and one leaf.
 pub(crate) const SMALL_INDEX_PAGES: f64 = 2.0;
 /// Tuples assumed on an inner btree page, for the height of the tree.
 const FANOUT: f64 = 250.0;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Cost {
     pub startup: f64,
     pub total: f64,
 }
 
-impl Cost {
-    /// Whether this path replaces `old`, which was found first (`add_path`): it is clearly cheaper, or as
-    /// cheap and clearly sooner with the first row, or no worse in both by any margin.
-    pub fn replaces(self, old: Cost) -> bool {
-        // PostgreSQL's second look at paths that count as equal.
-        const EXACT: f64 = 1.000_000_000_1;
-        let clearly = |a: f64, b: f64, by: f64| b > a * by;
-        if clearly(self.total, old.total, FUZZ) || clearly(old.total, self.total, FUZZ) {
-            return self.total < old.total;
-        }
-        if clearly(self.startup, old.startup, FUZZ) || clearly(old.startup, self.startup, FUZZ) {
-            return self.startup < old.startup;
-        }
-        match (clearly(self.total, old.total, EXACT), clearly(old.total, self.total, EXACT)) {
-            (true, _) => !clearly(old.startup, self.startup, EXACT),
-            (_, true) => false,
-            _ => clearly(self.startup, old.startup, EXACT),
-        }
-    }
+/// What a sort has to do.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SortSize {
+    pub rows: f64,
+    /// Bytes of a row.
+    pub width: f64,
+    /// Only so many of the first rows are needed.
+    pub kept: Option<f64>,
+    /// `work_mem` in bytes.
+    pub memory: f64,
+}
 
-    /// With the rows sorted afterwards (`cost_tuplesort`, in memory).
-    pub fn sorted(self, rows: f64) -> Cost {
-        let rows = rows.max(2.0);
-        let startup = self.total + 2.0 * CPU_OPERATOR_COST * rows * rows.log2();
-        Cost { startup, total: startup + CPU_OPERATOR_COST * rows }
+impl SortSize {
+    pub fn keeping(self, kept: Option<f64>) -> SortSize {
+        SortSize { kept, ..self }
     }
 }
 
-/// Whether grouping `rows` rows into `groups` groups on `keys` keys sorts them first rather than hashing
+impl Cost {
+    /// With the rows sorted afterwards (`cost_tuplesort`).
+    pub fn sorted(self, size: SortSize) -> Cost {
+        const PAGE: f64 = 8192.0;
+        let rows = size.rows.max(2.0);
+        let bytes = |rows: f64| rows * (24.0 + (size.width / 8.0).ceil() * 8.0);
+        let kept = size.kept.filter(|k| *k > 0.0 && *k < rows).unwrap_or(rows);
+        let compared = if bytes(kept) > size.memory {
+            let pages = (bytes(rows) / PAGE).ceil();
+            let runs = bytes(rows) / size.memory;
+            // Tapes that are merged at a time, with their buffers.
+            let order = (size.memory / (2.0 * PAGE + 32.0 * PAGE)).floor().clamp(6.0, 500.0);
+            let passes = if runs > order { (runs.ln() / order.ln()).ceil() } else { 1.0 };
+            let io = 2.0 * pages * passes * (0.75 * SEQ_PAGE_COST + 0.25 * RANDOM_PAGE_COST);
+            2.0 * CPU_OPERATOR_COST * rows * rows.log2() + io
+        } else if rows > 2.0 * kept || bytes(rows) > size.memory {
+            2.0 * CPU_OPERATOR_COST * rows * (2.0 * kept).log2()
+        } else {
+            2.0 * CPU_OPERATOR_COST * rows * rows.log2()
+        };
+        let startup = self.total + compared;
+        Cost { startup, total: startup + CPU_OPERATOR_COST * rows }
+    }
+
+    /// With the sorted rows grouped on `keys` keys (`cost_agg`, or `cost_group` without aggregates).
+    pub fn grouped(self, rows: f64, groups: f64, keys: usize, transitions: f64, aggregates: bool) -> Cost {
+        let per_row = CPU_OPERATOR_COST * (keys as f64 + transitions) * rows;
+        let emit = if aggregates { CPU_TUPLE_COST * groups } else { 0.0 };
+        Cost { startup: self.startup, total: self.total + per_row + emit }
+    }
+
+    /// With the rows hashed into groups (`cost_agg`).
+    pub fn hashed(self, rows: f64, groups: f64, keys: usize, transitions: f64) -> Cost {
+        let startup = self.total + CPU_OPERATOR_COST * (keys as f64 + transitions) * rows;
+        Cost { startup, total: startup + CPU_TUPLE_COST * groups }
+    }
+}
+
+/// Whether grouping the rows of `size` into `groups` groups on `keys` keys sorts them first rather than hashing
 /// them (`cost_agg`, `add_path`). `transitions` counts the operators the aggregates evaluate per row.
 /// The sorted groups come out in a useful order, so they win unless hashing is clearly cheaper.
-pub(crate) fn sorts_to_group(input: Cost, rows: f64, groups: f64, keys: usize, transitions: f64) -> bool {
-    let per_row = CPU_OPERATOR_COST * (keys as f64 + transitions) * rows;
-    let emit = CPU_TUPLE_COST * groups;
-    let sorted = input.sorted(rows);
-    let sorted = Cost { startup: sorted.startup, total: sorted.total + per_row + emit };
-    let hashed = Cost { startup: input.total + per_row, total: input.total + per_row + emit };
+pub(crate) fn sorts_to_group(input: Cost, size: SortSize, groups: f64, keys: usize, transitions: f64) -> bool {
+    let sorted = input.sorted(size).grouped(size.rows, groups, keys, transitions, true);
+    let hashed = input.hashed(size.rows, groups, keys, transitions);
     sorted.total < hashed.total || (sorted.total <= hashed.total * FUZZ && sorted.startup <= hashed.startup * FUZZ)
 }
 
@@ -75,17 +101,6 @@ pub(crate) struct IndexSearch {
     correlation: f64,
 }
 
-/// Operator evaluations per row (`cost_qual_eval`).
-pub(crate) fn operators(e: &BoundExpr) -> f64 {
-    match &e.kind {
-        ExprKind::Op(o) => 1.0 + o.args.iter().map(operators).sum::<f64>(),
-        ExprKind::FuncCall(f) => 1.0 + f.args.iter().map(operators).sum::<f64>(),
-        ExprKind::Bool(b) => b.args.iter().map(operators).sum(),
-        ExprKind::ScalarArrayOp(s) => array_length(&s.right) * 0.5 + operators(&s.left),
-        _ => 0.0,
-    }
-}
-
 pub(crate) fn array_length(e: &BoundExpr) -> f64 {
     match &e.kind {
         ExprKind::Array(a) => a.elements.len() as f64,
@@ -94,17 +109,17 @@ pub(crate) fn array_length(e: &BoundExpr) -> f64 {
     }
 }
 
-fn row_cost<'q>(quals: impl IntoIterator<Item = &'q BoundExpr>) -> f64 {
-    CPU_TUPLE_COST + quals.into_iter().map(operators).sum::<f64>() * CPU_OPERATOR_COST
+fn row_cost<'q>(rel: &RelEstimate, quals: impl IntoIterator<Item = &'q BoundExpr>) -> f64 {
+    CPU_TUPLE_COST + quals.into_iter().map(|q| rel.per_row(q)).sum::<f64>() * CPU_OPERATOR_COST
 }
 
 pub(crate) fn sequential(rel: &RelEstimate, quals: &[BoundExpr]) -> Cost {
-    Cost { startup: 0.0, total: rel.pages * SEQ_PAGE_COST + rel.tuples * row_cost(quals) }
+    Cost { startup: 0.0, total: rel.pages * SEQ_PAGE_COST + rel.tuples * row_cost(rel, quals) }
 }
 
 /// `cost_tidscan` and `cost_tidrangescan`: a page per row looked up, or the pages of the range in order.
 pub(crate) fn tid_scan(rel: &RelEstimate, tid: &TidSearch, quals: &[BoundExpr]) -> Cost {
-    let test = tid.conds.iter().map(operators).sum::<f64>() * CPU_OPERATOR_COST;
+    let test = tid.conds.iter().map(|q| rel.per_row(q)).sum::<f64>() * CPU_OPERATOR_COST;
     let (io, rows) = if tid.is_range() {
         let share = rel.conjunction(&tid.conds);
         let pages = (share * rel.pages).ceil().max(1.0);
@@ -114,7 +129,7 @@ pub(crate) fn tid_scan(rel: &RelEstimate, tid: &TidSearch, quals: &[BoundExpr]) 
         let rows = tid.tests.iter().map(found).sum::<f64>();
         (rows * RANDOM_PAGE_COST, rows)
     };
-    Cost { startup: test, total: test + io + rows * (row_cost(quals) - test) }
+    Cost { startup: test, total: test + io + rows * (row_cost(rel, quals) - test) }
 }
 
 /// How many of the conditions of `m` bound the entries that are read, and how often the tree is descended (the boundary
@@ -191,7 +206,7 @@ pub(crate) fn btree_search(rel: &RelEstimate, idx: &Index, predicate: &[BoundExp
     let entries = if unique { 1.0 } else { clamp_rows(rel.tuples * share(&conds[..bounding]) / searches).min(tuples.max(1.0)) };
     let read = if pages > 1.0 && tuples > 1.0 { (entries * pages / tuples).ceil() } else { 1.0 };
     // Repeated searches find some of their pages in the cache.
-    let read = if searches > 1.0 { fetched(read * searches, pages) } else { read };
+    let read = cached(read * searches, pages, searches, rel.loops);
     let conditions = conds.len() as f64;
     let height = if pages > SMALL_INDEX_PAGES { (pages.ln() / FANOUT.ln()).ceil() } else { 0.0 };
     let comparisons = if tuples > 1.0 { tuples.log2().ceil() } else { 0.0 };
@@ -210,11 +225,89 @@ pub(crate) fn btree_search(rel: &RelEstimate, idx: &Index, predicate: &[BoundExp
     IndexSearch { cost: Cost { startup: descent, total }, rows, selectivity, correlation }
 }
 
+/// Search of an index of another method than btree for the rows that pass `conds` (`gincostestimate`,
+/// `gistcostestimate`, `spgcostestimate`, `hashcostestimate`, `brincostestimate`).
+pub(crate) fn method_search(rel: &RelEstimate, idx: &Index, predicate: &[BoundExpr], conds: &[BoundExpr]) -> IndexSearch {
+    let predicate_sel = if predicate.is_empty() { 1.0 } else { rel.conjunction(predicate) };
+    let new: Vec<BoundExpr> = conds.iter().filter(|c| !implied_by(predicate, c)).cloned().collect();
+    let selectivity = predicate_sel * rel.conjunction(&new);
+    let (pages, tuples) = rel.index_size(idx, predicate_sel);
+    let test = conds.len() as f64 * CPU_OPERATOR_COST;
+    let searches: f64 = conds
+        .iter()
+        .map(|c| if let ExprKind::ScalarArrayOp(s) = &c.kind { array_length(&s.right).max(1.0) } else { 1.0 })
+        .product();
+    let of = |cost: Cost, selectivity: f64| IndexSearch { cost, rows: clamp_rows(rel.tuples * selectivity), selectivity, correlation: 0.0 };
+    match idx.method {
+        IndexMethod::Brin => {
+            let per_range = index_am::int_option(&idx.options, "pages_per_range", 128).max(1) as f64;
+            let ranges = (rel.pages / per_range).ceil().max(1.0);
+            let correlation = idx.key_columns().iter().filter_map(|k| k.column).map(|a| rel.correlation(a).abs()).fold(0.0, f64::max);
+            let least = (ranges * selectivity).ceil();
+            let read = if correlation < 1.0e-10 { ranges } else { (least / correlation).min(ranges) };
+            // Pages of the range map after its first one.
+            let map_pages = (ranges / 1360.0).floor();
+            let startup = SEQ_PAGE_COST * map_pages;
+            let total = startup + RANDOM_PAGE_COST * (pages - map_pages).max(0.0) + 0.1 * CPU_OPERATOR_COST * read * per_range;
+            of(Cost { startup, total }, read / ranges)
+        }
+        IndexMethod::Gin => {
+            let entries_of = |c: &BoundExpr| match &c.kind {
+                ExprKind::Op(o) => o.args.last().map_or(1.0, |v| if is_array(v) { array_length(v).max(1.0) } else { 1.0 }),
+                _ => 1.0,
+            };
+            let searched: f64 = conds.iter().map(entries_of).sum();
+            let pages = pages.max(10.0);
+            let entry_pages = (pages * 0.9).floor();
+            let data_pages = pages - entry_pages;
+            let entries = (entry_pages * 100.0).max(1.0);
+            let page_cpu = PAGE_CPU * CPU_OPERATOR_COST;
+            let descent = entries.log2().ceil() * CPU_OPERATOR_COST * searched;
+            let read = (searched * entry_pages.powf(0.15).round_ties_even()).ceil();
+            let from_disk = cached(read, entry_pages, 1.0, rel.loops);
+            let startup = descent + from_disk * RANDOM_PAGE_COST + read * page_cpu;
+            let by_entries = (data_pages * searched / entries).ceil();
+            let by_rows = (selectivity * (tuples / (8192.0 / 3.0))).ceil();
+            let total = startup
+                + descent
+                + (searched + read) * page_cpu
+                + cached(by_entries.max(by_rows), data_pages, 1.0, rel.loops) * RANDOM_PAGE_COST
+                + by_entries.max(by_rows) * page_cpu
+                + tuples * selectivity * CPU_INDEX_TUPLE_COST;
+            of(Cost { startup, total: total * searches }, selectivity)
+        }
+        _ => {
+            let entries = clamp_rows(rel.tuples * selectivity / searches).min(tuples.max(1.0));
+            let read = if pages > 1.0 && tuples > 1.0 { (entries * pages / tuples).ceil() } else { 1.0 };
+            let read = cached(read * searches, pages, searches, rel.loops);
+            let descent = if idx.method == IndexMethod::Hash {
+                0.0
+            } else {
+                let height = if pages > 1.0 { (pages.ln() / 100f64.ln()).floor() } else { 0.0 };
+                let comparisons = if tuples > 1.0 { tuples.log2().ceil() } else { 0.0 };
+                (comparisons + (height + 1.0) * PAGE_CPU) * CPU_OPERATOR_COST
+            };
+            let total = read * RANDOM_PAGE_COST + entries * searches * (CPU_INDEX_TUPLE_COST + test) + descent * searches;
+            of(Cost { startup: descent, total }, selectivity)
+        }
+    }
+}
+
+fn is_array(e: &BoundExpr) -> bool {
+    matches!(e.kind, ExprKind::Array(_) | ExprKind::Const(pgarbor_types::Datum::Array(_)))
+}
+
 /// Distinct pages read when fetching `tuples` random rows of `pages` pages that fit in the cache
 /// (`index_pages_fetched`).
 fn fetched(tuples: f64, pages: f64) -> f64 {
     let pages = pages.max(1.0);
     (2.0 * pages * tuples / (2.0 * pages + tuples)).min(pages).ceil()
+}
+
+/// The share of one of `loops` equal rounds in the pages they all read. A round makes `searches` searches, which read
+/// `read` of the `pages` pages; repeated searches find some of them in the cache.
+fn cached(read: f64, pages: f64, searches: f64, loops: f64) -> f64 {
+    if searches * loops > 1.0 { fetched(read * loops, pages) / loops } else { read }
 }
 
 /// `cost_index`: fetching each row as its entry is read. `filter` are the conditions the index leaves over.
@@ -226,15 +319,17 @@ pub(crate) fn index_scan<'q>(
     only: bool,
 ) -> Cost {
     let visited = |pages: f64| if only { (pages * (1.0 - rel.visible)).ceil() } else { pages };
-    let scattered = visited(fetched(search.rows, rel.pages)) * RANDOM_PAGE_COST;
+    let loops = rel.loops;
+    let scattered = visited(fetched(search.rows * loops, rel.pages)) * RANDOM_PAGE_COST / loops;
     let share = if rel.tuples > 0.0 { search.rows / rel.tuples } else { 1.0 };
     let clustered = match visited((share * rel.pages).ceil()) {
+        p if loops > 1.0 => visited(fetched(p * loops, rel.pages)) * RANDOM_PAGE_COST / loops,
         p if p > 1.0 => RANDOM_PAGE_COST + (p - 1.0) * SEQ_PAGE_COST,
         p if p > 0.0 => RANDOM_PAGE_COST,
         _ => 0.0,
     };
     let io = scattered + search.correlation * search.correlation * (clustered - scattered);
-    Cost { startup: search.cost.startup, total: search.cost.total + io + search.rows * row_cost(filter) }
+    Cost { startup: search.cost.startup, total: search.cost.total + io + search.rows * row_cost(rel, filter) }
 }
 
 /// `cost_bitmap_heap_scan`: the whole bitmap first, which costs `startup` and has the share `selectivity` of the rows,
@@ -242,11 +337,11 @@ pub(crate) fn index_scan<'q>(
 pub(crate) fn bitmap_scan(rel: &RelEstimate, startup: f64, selectivity: f64, quals: &[BoundExpr]) -> Cost {
     let pages = rel.pages.max(1.0);
     let rows = clamp_rows(rel.tuples * selectivity);
-    let read = fetched(rows, pages);
+    let read = fetched(rows * rel.loops, pages) / rel.loops;
     let per_page = if read >= 2.0 {
         RANDOM_PAGE_COST - (RANDOM_PAGE_COST - SEQ_PAGE_COST) * (read / pages).sqrt()
     } else {
         RANDOM_PAGE_COST
     };
-    Cost { startup, total: startup + read * per_page + rows * row_cost(quals) }
+    Cost { startup, total: startup + read * per_page + rows * row_cost(rel, quals) }
 }

@@ -14,14 +14,16 @@ use pgarbor_sql::ir::{BoolOp, BoundExpr, ExprKind, OpRef};
 use pgarbor_sql::predicate::implied_by;
 use pgarbor_types::catalog_data::Volatility;
 
-use crate::bitmap::{bitmap_out, search_for, Searched};
+use crate::bitmap::{bitmap_out, searches, Searched};
 use crate::context::PlannerState;
-use crate::cost::{self, CPU_INDEX_TUPLE_COST, CPU_OPERATOR_COST, RANDOM_PAGE_COST};
-use crate::index::{self, index_ref, Candidate, IndexMatch};
+use crate::cost::{self, CPU_OPERATOR_COST};
+use crate::index::{self, index_ref, Candidate, IndexMatch, MatchedQual};
 use crate::logical::LogicalScan;
 use crate::plan::{BitmapHeapScan, BitmapIndexScan, Estimate, NodeKind, OutCol, PlanNode, TableRef};
 use crate::relstats::{clamp_rows, RelEstimate};
 use crate::scan_cost::{self, Cost};
+use crate::qual_order::in_order;
+use crate::wanted::Wanted;
 use crate::simplify::{make_and, split_conjuncts};
 
 /// Combining two bitmaps (PG `cost_bitmap_and_node`).
@@ -38,9 +40,15 @@ pub(crate) struct Path<'c> {
 
 enum Tree<'c> {
     Btree { idx: &'c Index, predicate: Vec<BoundExpr>, m: Box<IndexMatch> },
-    Other(Box<Searched>),
+    Other(Box<Searched<'c>>),
     And(Vec<Path<'c>>),
     Or(Vec<Path<'c>>),
+}
+
+/// Whether the recheck of a bitmap scan covers the condition `q` of the query. A row comparison with the key on the
+/// right is not known to follow from its mirror image, which is what the index tests.
+fn rechecked(m: &IndexMatch, q: &MatchedQual) -> bool {
+    q.exact && (!matches!(q.qual.kind, ExprKind::RowCompare(_)) || m.conds.contains(&q.qual))
 }
 
 impl<'c> Path<'c> {
@@ -54,10 +62,9 @@ impl<'c> Path<'c> {
         Some(Path { tree, total: search.cost.total, selectivity: search.selectivity })
     }
 
-    fn of_other_method(rel: &RelEstimate, s: Searched) -> Path<'c> {
-        let selectivity = rel.conjunction(&s.matched);
-        let total = RANDOM_PAGE_COST + clamp_rows(rel.tuples * selectivity) * CPU_INDEX_TUPLE_COST;
-        Path { tree: Tree::Other(Box::new(s)), total, selectivity }
+    fn of_other_method(rel: &RelEstimate, s: Searched<'c>) -> Path<'c> {
+        let search = scan_cost::method_search(rel, s.index, &s.predicate, &s.conds);
+        Path { tree: Tree::Other(Box::new(s)), total: search.cost.total, selectivity: search.selectivity }
     }
 
     fn all_of(rel: &RelEstimate, mut paths: Vec<Path<'c>>) -> Option<Path<'c>> {
@@ -96,7 +103,7 @@ impl<'c> Path<'c> {
     fn uses(&self) -> Vec<BoundExpr> {
         match &self.tree {
             Tree::Btree { predicate, m, .. } => m.matched.iter().map(|q| &q.qual).chain(predicate).cloned().collect(),
-            Tree::Other(s) => s.matched.clone(),
+            Tree::Other(s) => s.matched.iter().chain(&s.predicate).cloned().collect(),
             Tree::And(paths) | Tree::Or(paths) => paths.iter().flat_map(Path::uses).collect(),
         }
     }
@@ -104,7 +111,7 @@ impl<'c> Path<'c> {
     fn predicates(&self) -> Vec<&BoundExpr> {
         match &self.tree {
             Tree::Btree { predicate, .. } => predicate.iter().collect(),
-            Tree::Other(_) => Vec::new(),
+            Tree::Other(s) => s.predicate.iter().collect(),
             Tree::And(paths) | Tree::Or(paths) => paths.iter().flat_map(Path::predicates).collect(),
         }
     }
@@ -112,7 +119,7 @@ impl<'c> Path<'c> {
     /// Whether the searches answer all of the conditions in [`Self::uses`], leaving none to the filter.
     fn is_exact(&self) -> bool {
         match &self.tree {
-            Tree::Btree { m, .. } => m.matched.iter().all(|q| q.exact),
+            Tree::Btree { m, .. } => m.matched.iter().all(|q| rechecked(m, q)),
             Tree::Other(_) => true,
             Tree::And(paths) | Tree::Or(paths) => paths.iter().all(Path::is_exact),
         }
@@ -122,7 +129,7 @@ impl<'c> Path<'c> {
     fn proven(&self) -> Vec<BoundExpr> {
         match &self.tree {
             Tree::Btree { predicate, m, .. } => {
-                let exact = m.matched.iter().filter(|q| q.exact).map(|q| &q.qual);
+                let exact = m.matched.iter().filter(|q| rechecked(m, q)).map(|q| &q.qual);
                 exact.chain(&m.conds).chain(predicate).cloned().collect()
             }
             Tree::Other(s) => s.recheck.clone(),
@@ -136,7 +143,7 @@ impl<'c> Path<'c> {
     fn recheck(&self, in_arm: bool) -> Vec<BoundExpr> {
         match &self.tree {
             Tree::Btree { predicate, m, .. } => {
-                let mut out: Vec<BoundExpr> = m.matched.iter().filter(|q| q.exact || in_arm).map(|q| q.qual.clone()).collect();
+                let mut out: Vec<BoundExpr> = m.matched.iter().filter(|q| rechecked(m, q) || in_arm).map(|q| q.qual.clone()).collect();
                 out.extend(predicate.iter().filter(|p| !implied_by(&m.conds, p)).cloned());
                 out
             }
@@ -211,7 +218,7 @@ impl<'c> Path<'c> {
             table: table.clone(),
             source: self.node(st, table, &vars, rel),
             recheck,
-            filter: make_and(filter),
+            filter: make_and(in_order(st, &scan.policies, filter)),
             with_rowid: scan.with_rowid,
             system: scan.system.clone(),
             needed: vec![true; out.len()],
@@ -233,7 +240,7 @@ fn and_cost<'p, 'c: 'p>(rel: &RelEstimate, paths: impl Iterator<Item = &'p Path<
     (total, selectivity)
 }
 
-/// The cheapest bitmap for a scan of `table`, whose usable btree indexes are `all`.
+/// The cheapest bitmap for a scan of `table`, whose usable btree indexes are `all`, some of them in both directions.
 pub(crate) fn best<'c>(
     st: &mut PlannerState<'c>,
     scan: &LogicalScan,
@@ -242,9 +249,13 @@ pub(crate) fn best<'c>(
     rel: &RelEstimate,
     all: &[Candidate<'c>],
 ) -> Result<Option<Path<'c>>> {
-    let mut paths: Vec<Path> = all.iter().filter_map(|c| Path::of_index(rel, c.clone())).collect();
+    let once = all.iter().enumerate().filter(|(i, c)| !all[..*i].iter().any(|b| b.idx.oid == c.idx.oid));
+    let mut paths: Vec<Path> = once.filter_map(|(_, c)| Path::of_index(rel, c.clone())).collect();
+    let quals = index::allowed(st.ctx.env, scan);
+    let others = searches(st, table, scan.rt_index, &quals, vars)?;
+    paths.extend(others.into_iter().map(|s| Path::of_other_method(rel, s)));
     let look = Look { scan, table, vars, rel };
-    paths.extend(look.or_paths(st, &scan.quals)?);
+    paths.extend(look.or_paths(st, &quals)?);
     Ok(choose_and(rel, &scan.quals, paths))
 }
 
@@ -286,18 +297,21 @@ impl Look<'_> {
         let others = &self.scan.quals;
         let mut quals = conds.clone();
         quals.extend(others.iter().filter(|q| !conds.contains(q)).cloned());
+        // The arm itself may be evaluated before the policies, as the whole OR may.
         let arm_scan = LogicalScan { quals, ..self.scan.clone() };
+        let allowed = index::allowed(st.ctx.env, &arm_scan);
         let mut paths = Vec::new();
-        for c in index::candidates(st, &arm_scan, self.table.oid, None, false)? {
+        for c in index::candidates(st, &arm_scan, self.table, &Wanted::default())? {
             // The search has to tell this arm from the others.
             let answers_arm = c.m.as_ref().is_some_and(|m| m.matched.iter().any(|q| conds.contains(&q.qual)));
             if answers_arm || !c.predicate.iter().all(|p| implied_by(others, p)) {
                 paths.extend(Path::of_index(self.rel, c));
             }
         }
-        if paths.is_empty() {
-            let other = search_for(st, self.table, self.scan.rt_index, &conds, self.vars)?;
-            paths.extend(other.map(|s| Path::of_other_method(self.rel, s)));
+        for s in searches(st, self.table, self.scan.rt_index, &allowed, self.vars)? {
+            if s.matched.iter().any(|q| conds.contains(q)) || !s.predicate.iter().all(|p| implied_by(others, p)) {
+                paths.push(Path::of_other_method(self.rel, s));
+            }
         }
         paths.extend(self.or_paths(st, &conds)?);
         Ok(choose_and(self.rel, others, paths))

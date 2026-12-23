@@ -153,7 +153,7 @@ fn reprint(
         b.bare_outer = bare_outer.then_some(false);
         let sql = if rel.view.is_some() {
             let query = stored_query(&stored.sql)?;
-            let _casts = names.enter_stored_casts(&stored);
+            let _casts = names.enter_stored_casts(stored);
             b.keep_virtual_columns = true;
             let bound = bind_subselect(b, &query, &[])?;
             let names: Vec<String> = rel.columns.iter().filter(|c| !c.dropped).map(|c| c.name.clone()).collect();

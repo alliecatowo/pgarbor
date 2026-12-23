@@ -69,6 +69,8 @@ pub struct SqlFunctionHook {
     pub types: Vec<TypeId>,
     /// The bound statements will be printed as a stored definition.
     pub storing: bool,
+    /// Collation of the call the body is bound for, or 0.
+    pub collation: Oid,
 }
 
 impl PlVarHook for SqlFunctionHook {
@@ -89,6 +91,9 @@ impl PlVarHook for SqlFunctionHook {
     }
     fn param_count(&self) -> Option<u32> {
         Some(self.types.len() as u32)
+    }
+    fn call_collation(&self) -> Oid {
+        self.collation
     }
     fn storing_definition(&self) -> bool {
         self.storing
@@ -966,6 +971,17 @@ fn catalog_with(env: &CatalogEnv, f: &Function) -> Result<Option<CatalogEnv>> {
 
 /// Bind one statement of the body of `f`. Its notices are passed on; the parameters are those of `f`.
 pub(super) fn bind_body_statement(b: &mut Binder<'_>, f: &Function, raw: &RawStatement, storing: bool) -> Result<BoundStatement> {
+    bind_called_statement(b, f, raw, storing, 0)
+}
+
+/// [`bind_body_statement`] for a call with this input collation (0: none).
+pub(super) fn bind_called_statement(
+    b: &mut Binder<'_>,
+    f: &Function,
+    raw: &RawStatement,
+    storing: bool,
+    collation: Oid,
+) -> Result<BoundStatement> {
     let inputs = || f.args.iter().filter(|a| matches!(a.mode, ArgMode::In | ArgMode::InOut | ArgMode::Variadic));
     let types: Vec<TypeId> = inputs().map(|a| TypeId::of(a.type_oid)).collect();
     let hook = SqlFunctionHook {
@@ -973,6 +989,7 @@ pub(super) fn bind_body_statement(b: &mut Binder<'_>, f: &Function, raw: &RawSta
         names: inputs().map(|a| a.name.clone()).collect(),
         types: types.clone(),
         storing,
+        collation,
     };
     let ctx = BindContext {
         env: b.env,
