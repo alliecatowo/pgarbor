@@ -164,3 +164,20 @@ fn for_update_cursor_passes_over_a_long_run_of_rewritten_rows() {
     assert_eq!(rows(s, "FETCH 1 FROM c"), vec![vec![Datum::Int4(903)]]);
     execute(s, "COMMIT");
 }
+
+#[test]
+fn a_cursor_cannot_be_closed_while_its_query_runs() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    five_rows(&mut s);
+    execute(&mut s, "CREATE FUNCTION closing(i int) RETURNS int LANGUAGE plpgsql AS $$
+        DECLARE c refcursor := 'c'; BEGIN CLOSE c; RETURN i; END $$");
+    execute(&mut s, "CREATE FUNCTION caught() RETURNS text LANGUAGE plpgsql AS $$
+        DECLARE c refcursor := 'c'; r record; BEGIN
+          OPEN c FOR SELECT closing(a) FROM t FOR UPDATE;
+          BEGIN FETCH c INTO r; EXCEPTION WHEN OTHERS THEN CLOSE c; RETURN SQLSTATE || ' ' || SQLERRM; END;
+          RETURN 'fetched';
+        END $$");
+    let got = rows(&mut s, "SELECT caught()");
+    assert_eq!(got, vec![vec![Datum::Text("24000 cannot drop active portal \"c\"".into())]]);
+}

@@ -94,7 +94,9 @@ pub enum Rest {
     #[default]
     Nothing,
     Query(Unfetched),
-    /// The query failed, or is running (PG `PORTAL_FAILED`, `PORTAL_ACTIVE`).
+    /// The query is running (PG `PORTAL_ACTIVE`): the cursor cannot be closed.
+    Running,
+    /// The query failed (PG `PORTAL_FAILED`).
     Unusable,
 }
 
@@ -106,16 +108,20 @@ impl Rest {
     /// Read the next `n` rows of cursor `name`. While its query runs, and for good if it fails, the cursor
     /// cannot be used, not even to read nothing.
     pub fn read(rest: &RefCell<Rest>, cx: &mut ExecContext, name: &str, n: usize) -> Result<Fetched> {
-        match rest.replace(Rest::Unusable) {
+        match rest.replace(Rest::Running) {
             Rest::Nothing => {
                 rest.replace(Rest::Nothing);
                 Ok(Fetched::default())
             }
-            Rest::Unusable => {
+            before @ (Rest::Running | Rest::Unusable) => {
+                rest.replace(before);
                 Err(PgError::new(SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE, format!("portal \"{name}\" cannot be run")))
             }
             Rest::Query(mut query) => {
-                let fetched = if n == 0 { Fetched::default() } else { query.next(cx, n)? };
+                let fetched = if n == 0 { Ok(Fetched::default()) } else { query.next(cx, n) };
+                let fetched = fetched.inspect_err(|_| {
+                    rest.replace(Rest::Unusable);
+                })?;
                 rest.replace(if query.stream.is_done() { Rest::Nothing } else { Rest::Query(query) });
                 Ok(fetched)
             }
@@ -498,14 +504,20 @@ fn pinned(name: &str) -> PgError {
     PgError::new(SqlState::INVALID_CURSOR_STATE, format!("cannot drop pinned portal \"{name}\""))
 }
 
-/// Close cursor `name`; false when it does not exist, 24000 when it is pinned.
+/// Close cursor `name`; false when it does not exist, 24000 when it is pinned or its query is running.
 pub fn close(pid: i32, txn_id: u64, name: &str) -> Result<bool> {
     prune(pid, txn_id);
     REGISTRY.with(|r| {
         let mut m = r.borrow_mut();
         let key = (pid, name.to_string());
-        if m.get(&key).is_some_and(|p| p.pinned) {
-            return Err(pinned(name));
+        if let Some(portal) = m.get(&key) {
+            if portal.pinned {
+                return Err(pinned(name));
+            }
+            // Closed now, its name could go to another cursor, which would get the rows the query still reads.
+            if matches!(*portal.rest.borrow(), Rest::Running) {
+                return Err(PgError::new(SqlState::INVALID_CURSOR_STATE, format!("cannot drop active portal \"{name}\"")));
+            }
         }
         Ok(m.remove(&key).is_some())
     })
