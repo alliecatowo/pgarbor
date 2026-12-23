@@ -191,3 +191,18 @@ fn a_color_terminal_marks_the_open_transaction_and_no_color_turns_it_off() {
     pty.expect(PROMPT, WAIT).unwrap();
     quit_with_ctrl_d(&mut pty);
 }
+
+#[test]
+fn a_keyword_is_highlighted_as_it_is_typed_on_a_color_terminal() {
+    let c = Cli::new();
+    c.init();
+    let mut command = c.command();
+    command.arg("shell").arg(path(&c.db)).env("TERM", "xterm-256color").env_remove("NO_COLOR");
+    let mut pty = Pty::spawn(command, 80, 24).unwrap();
+    pty.expect(PROMPT, WAIT).unwrap();
+    pty.send("select").unwrap();
+    pty.expect("\u{1b}[1;34mselect", WAIT).unwrap();
+    pty.send("\u{15}").unwrap();
+    pty.send("\u{4}").unwrap();
+    assert_eq!(pty.wait_exit(WAIT).and_then(|s| s.code()), Some(0));
+}
