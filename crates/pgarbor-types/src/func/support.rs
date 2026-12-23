@@ -17,8 +17,68 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
         .map(FuncImpl::Scalar)
 }
 
+/// `gin_compare_jsonb(text, text)`: `bttextcmp` under the C collation, the order of jsonb keys in a GIN index.
+fn gin_compare_jsonb(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+    let (Some(Datum::Text(a)), Some(Datum::Text(b))) = (args.first(), args.get(1)) else {
+        return Err(PgError::internal("gin_compare_jsonb expected two text arguments"));
+    };
+    Ok(Datum::Int4(crate::text::funcs::str_cmp(a.as_bytes(), b.as_bytes())))
+}
+
+/// `gin_cmp_tslexeme(text, text)`: PG `tsCompareString` without the prefix rule. The empty string
+/// sorts first, then the bytes of the common length, then the shorter string.
+fn gin_cmp_tslexeme(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+    let (Some(Datum::Text(a)), Some(Datum::Text(b))) = (args.first(), args.get(1)) else {
+        return Err(PgError::internal("gin_cmp_tslexeme expected two text arguments"));
+    };
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let cmp = match (a.is_empty(), b.is_empty()) {
+        (true, _) => {
+            if b.is_empty() {
+                0
+            } else {
+                -1
+            }
+        }
+        (false, true) => 1,
+        (false, false) => match crate::compare::pg_memcmp(a, b) {
+            0 if a.len() != b.len() => {
+                if a.len() < b.len() {
+                    -1
+                } else {
+                    1
+                }
+            }
+            other => other,
+        },
+    };
+    Ok(Datum::Int4(cmp))
+}
+
+/// `gist_translate_cmptype_common(int4)`: the GiST strategy number of a compare type (PG `cmptype.h`
+/// numbering); 0 (InvalidStrategy) for a compare type with no GiST strategy.
+fn gist_translate_cmptype_common(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+    let Some(Datum::Int4(cmptype)) = args.first() else {
+        return Err(PgError::internal("gist_translate_cmptype_common expected an int4 argument"));
+    };
+    let strategy: i16 = match cmptype {
+        1 => 20,
+        2 => 21,
+        3 => 18,
+        4 => 23,
+        5 => 22,
+        7 => 3,
+        8 => 8,
+        _ => 0,
+    };
+    Ok(Datum::Int2(strategy))
+}
+
 fn by_name(prosrc: &str) -> Option<ScalarFn> {
     Some(match prosrc {
+        "gin_compare_jsonb" => gin_compare_jsonb,
+        "gin_cmp_tslexeme" => gin_cmp_tslexeme,
+        "gist_translate_cmptype_common" => gist_translate_cmptype_common,
         "int2_avg_accum" | "int4_avg_accum" => |a, _| avg_accum(a, 1),
         "int2_avg_accum_inv" | "int4_avg_accum_inv" => |a, _| avg_accum(a, -1),
         "int4_avg_combine" => avg_combine,
