@@ -110,6 +110,15 @@ pub(super) fn comments(s: &mut pgarbor::Session, blockers: &mut Vec<String>) -> 
             blockers.push(format!("{object} (comment on a column that is not there)"));
         }
     }
+    // Every database has `public` with its comment, so only another one, or none, is stated.
+    let public = text_rows(s, "SELECT d.description FROM pg_namespace n LEFT JOIN pg_description d ON d.classoid=2615 AND d.objoid=n.oid WHERE n.oid=2200")?;
+    if let Some(row) = public.first() {
+        match row.first().and_then(|v| v.as_deref()) {
+            Some("standard public schema") => {}
+            Some(text) => statements.push(format!("COMMENT ON SCHEMA public IS {};\n", quote_literal(text)?)),
+            None => statements.push("COMMENT ON SCHEMA public IS NULL;\n".to_owned()),
+        }
+    }
     for r in text_rows(s, "SELECT n.nspname, d.description FROM pg_description d JOIN pg_namespace n ON n.oid=d.objoid WHERE d.classoid=2615 AND d.objoid>=16384 ORDER BY d.objoid")? {
         statements.push(format!("COMMENT ON SCHEMA {} IS {};\n", quote_ident(required(&r, 0)?)?, quote_literal(required(&r, 1)?)?));
     }
@@ -207,12 +216,15 @@ pub(super) fn event_triggers(s: &mut pgarbor::Session) -> CliResult<Vec<String>>
 /// written faithfully.
 pub(super) fn rules(s: &mut pgarbor::Session, blockers: &mut Vec<String>) -> CliResult<Vec<String>> {
     let mut statements = Vec::new();
-    for r in text_rows(s, "SELECT n.nspname, c.relname, c.relkind, pg_get_ruledef(r.oid) FROM pg_rewrite r JOIN pg_class c ON c.oid=r.ev_class JOIN pg_namespace n ON n.oid=c.relnamespace WHERE r.ev_class >= 16384 AND r.rulename <> '_RETURN' ORDER BY r.oid")? {
+    for r in text_rows(s, "SELECT n.nspname, c.relname, c.relkind, pg_get_ruledef(r.oid), r.ev_enabled, r.rulename FROM pg_rewrite r JOIN pg_class c ON c.oid=r.ev_class JOIN pg_namespace n ON n.oid=c.relnamespace WHERE r.ev_class >= 16384 AND r.rulename <> '_RETURN' ORDER BY r.oid")? {
         if required(&r, 2)? != "r" {
             blockers.push(format!("{} (rule on a {}): the printed rule drops its WHERE clause", qualified_name(required(&r, 0)?, required(&r, 1)?)?, if required(&r, 2)? == "v" { "view" } else { "relation" }));
             continue;
         }
         statements.push(format!("{}\n", required(&r, 3)?));
+        let state = match required(&r, 4)? { "D" => "DISABLE", "R" => "ENABLE REPLICA", "A" => "ENABLE ALWAYS", _ => continue };
+        let table = qualified_name(required(&r, 0)?, required(&r, 1)?)?;
+        statements.push(format!("ALTER TABLE {table} {state} RULE {};\n", quote_ident(required(&r, 5)?)?));
     }
     Ok(statements)
 }
@@ -548,4 +560,31 @@ pub(super) fn large_objects(s: &mut pgarbor::Session, blockers: &mut Vec<String>
         }
     }
     Ok((contents, definitions))
+}
+
+/// What an index is told after it is made: that its table is clustered on it, and the statistics targets of its
+/// expression columns.
+pub(super) fn index_settings(s: &mut pgarbor::Session) -> CliResult<Vec<String>> {
+    let mut statements = Vec::new();
+    for r in text_rows(s, "SELECT n.nspname, t.relname, c.relname FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid JOIN pg_class t ON t.oid=i.indrelid JOIN pg_namespace n ON n.oid=t.relnamespace WHERE i.indisclustered AND i.indrelid>=16384 ORDER BY i.indexrelid")? {
+        let table = qualified_name(required(&r, 0)?, required(&r, 1)?)?;
+        statements.push(format!("ALTER TABLE {table} CLUSTER ON {};\n", quote_ident(required(&r, 2)?)?));
+    }
+    for r in text_rows(s, "SELECT n.nspname, c.relname, a.attnum, a.attstattarget FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.oid>=16384 AND c.relkind IN ('i','I') AND a.attstattarget>=0 ORDER BY c.oid, a.attnum")? {
+        let index = qualified_name(required(&r, 0)?, required(&r, 1)?)?;
+        statements.push(format!("ALTER INDEX {index} ALTER COLUMN {} SET STATISTICS {};\n", required(&r, 2)?, required(&r, 3)?));
+    }
+    Ok(statements)
+}
+
+/// The privileges of the languages whose ACL is set, the built-in ones among them.
+pub(super) fn language_privileges(s: &mut pgarbor::Session, blockers: &mut Vec<String>) -> CliResult<Vec<String>> {
+    let roles = role_names(s)?;
+    let mut statements = Vec::new();
+    for r in text_rows(s, "SELECT oid, lanname, lanowner FROM pg_language WHERE lanacl IS NOT NULL ORDER BY oid")? {
+        let source = format!("pg_language l, aclexplode(l.lanacl) a WHERE l.oid={}", required(&r, 0)?);
+        let name = quote_ident(required(&r, 1)?)?;
+        statements.extend(acl_statements(s, &roles, &source, &name, required(&r, 2)?, "LANGUAGE", "language", blockers)?);
+    }
+    Ok(statements)
 }
