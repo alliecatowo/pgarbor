@@ -119,3 +119,22 @@ fn an_ordering_operator_error_points_at_the_operator() {
         assert_eq!(error.position, u32::try_from(sql.len()).ok(), "{sql}");
     }
 }
+
+#[test]
+fn set_unlogged_rewrites_the_latest_rows_under_a_transaction_snapshot() {
+    let db = Database::in_memory().expect("db");
+    let mut a = session(&db, "main");
+    let mut b = session(&db, "main");
+    execute(&mut a, "CREATE TABLE t(id int PRIMARY KEY, v int)");
+    execute(&mut a, "INSERT INTO t VALUES (1, 1), (2, 2)");
+    execute(&mut a, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+    execute(&mut a, "SELECT count(*) FROM t");
+    execute(&mut b, "INSERT INTO t VALUES (3, 3)");
+    execute(&mut b, "UPDATE t SET v = 10 WHERE id = 1");
+    execute(&mut b, "DELETE FROM t WHERE id = 2");
+    execute(&mut a, "ALTER TABLE t SET UNLOGGED");
+    let latest = vec![ints(&[1, 10]), ints(&[3, 3])];
+    assert_eq!(rows(&mut a, "SELECT * FROM t ORDER BY id"), latest);
+    execute(&mut a, "COMMIT");
+    assert_eq!(rows(&mut b, "SELECT * FROM t ORDER BY id"), latest);
+}

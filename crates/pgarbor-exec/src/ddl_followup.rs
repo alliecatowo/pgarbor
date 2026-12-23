@@ -163,7 +163,9 @@ fn run_followups_on_rows(
                 // PG's AT_REWRITE_DEFAULT_VAL (2) for an added volatile default or a generated column,
                 // else AT_REWRITE_COLUMN_REWRITE (4): the only other rewrites planned here change a type.
                 let defaults = rw.iter().any(|r| matches!(r, ColumnRewrite::FromDefault { .. } | ColumnRewrite::Generated { .. }));
-                crate::event_trigger::table_rewrite(&mut *cx, *table, if defaults { 2 } else { 4 })?;
+                // A rewrite that changes no column is AT_REWRITE_ALTER_PERSISTENCE (1).
+                let reason = if rw.is_empty() { 1 } else if defaults { 2 } else { 4 };
+                crate::event_trigger::table_rewrite(&mut *cx, *table, reason)?;
                 let built = rewrite_table(&mut *cx, *table, &rw)?;
                 forget_missing_values(&mut *cx, *table)?;
                 crate::utility::rewritten(&mut *cx, *table)?;

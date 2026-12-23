@@ -1727,6 +1727,8 @@ impl<'a> CatalogTxn<'a> {
                 Ok(())
             })?;
         }
+        // PG rewrites the table (`AT_REWRITE_ALTER_PERSISTENCE`): its rows become new row versions.
+        self.follow_up(FollowUp::RewriteTable { table });
         Ok(())
     }
 
