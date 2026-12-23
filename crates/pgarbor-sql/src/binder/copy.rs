@@ -61,6 +61,7 @@ struct ResolvedOptions {
     force_quote: Option<ColumnSet>,
     force_not_null: Option<ColumnSet>,
     force_null: Option<ColumnSet>,
+    convert_selectively: Option<ColumnSet>,
     on_error_ignore: bool,
     log_verbosity: CopyLogVerbosity,
     reject_limit: Option<i64>,
@@ -126,6 +127,7 @@ pub fn bind_copy(b: &mut Binder, stmt: &CopyStmt) -> Result<BoundStatement> {
         force_quote: forces.quote,
         force_not_null: forces.not_null,
         force_null: forces.null,
+        convert_selectively: forces.convert,
         encoding: resolved.encoding,
         freeze: resolved.freeze,
         default_string: resolved.default_string,
@@ -206,7 +208,8 @@ fn bind_table_copy(b: &mut Binder, stmt: &CopyStmt, name: &ObjectName, columns: 
     let resolved = resolve_options(&stmt.options, is_from)?;
     // Under RLS a query is copied, which takes a partitioned table too.
     if !rls {
-        check_copy_relation_kind(rel, is_from)?;
+        let instead = is_from && rel.kind == RelKind::View && super::rule_rewrite::has_instead_of_trigger(b, rel.oid, DmlKind::Copy);
+        check_copy_relation_kind(rel, is_from, instead)?;
     }
     let names: Vec<String> = columns.iter().map(|id| b.ident(id)).collect();
     let specs: Vec<ColSpec<'_>> = table
@@ -345,12 +348,14 @@ fn bind_rls_copy_query(b: &mut Binder, namespace: Oid, table: &str, columns: &[&
 }
 
 /// Relation-kind checks of `BeginCopyTo` (TO) and `CopyFrom` (FROM).
-fn check_copy_relation_kind(rel: &Relation, is_from: bool) -> Result<()> {
+fn check_copy_relation_kind(rel: &Relation, is_from: bool, instead_of_insert: bool) -> Result<()> {
     let name = rel.name.as_str();
     let wrong = |msg: String| PgError::new(SqlState::WRONG_OBJECT_TYPE, msg);
     if is_from {
         return match rel.kind {
             RelKind::Table | RelKind::ForeignTable | RelKind::PartitionedTable => Ok(()),
+            // PG `BeginCopyFrom`: a view takes rows only through its INSTEAD OF INSERT row triggers.
+            RelKind::View if instead_of_insert => Ok(()),
             RelKind::View => Err(wrong(format!("cannot copy to view \"{name}\""))
                 .with_hint("To enable copying to a view, provide an INSTEAD OF INSERT trigger.")),
             RelKind::MatView => Err(wrong(format!("cannot copy to materialized view \"{name}\""))),
@@ -427,6 +432,7 @@ struct ForceColumns {
     quote: Vec<i16>,
     not_null: Vec<i16>,
     null: Vec<i16>,
+    convert: Option<Vec<i16>>,
 }
 
 /// `BeginCopyTo` / `BeginCopyFrom`: each listed column must be one that this COPY transfers (`copied`).
@@ -452,6 +458,11 @@ fn resolve_forces(cols: &[ColSpec<'_>], rel: Option<&str>, copied: &[i16], opts:
         quote: resolve(&opts.force_quote, "FORCE_QUOTE")?,
         not_null: resolve(&opts.force_not_null, "FORCE_NOT_NULL")?,
         null: resolve(&opts.force_null, "FORCE_NULL")?,
+        convert: match &opts.convert_selectively {
+            None => None,
+            // `CopyGetAttnums` on the list; an empty list converts no column at all.
+            Some(_) => Some(resolve(&opts.convert_selectively, "selected")?),
+        },
     })
 }
 
@@ -520,6 +531,17 @@ impl CopyOptionAst {
                 }
             }
             _ => Err(syntax_error(format!("{} requires a Boolean value or \"match\"", self.name))),
+        }
+    }
+
+    fn convert_columns(&self) -> Result<ColumnSet> {
+        match &self.arg {
+            None => Ok(ColumnSet::Names(Vec::new())),
+            Some(CopyArg::List(names)) => Ok(ColumnSet::Names(names.clone())),
+            _ => Err(diag::with_position(
+                invalid_value(format!("argument to option \"{}\" must be a list of column names", self.name)),
+                self.pos,
+            )),
         }
     }
 
@@ -601,6 +623,7 @@ fn resolve_options(options: &[CopyOptionAst], is_from: bool) -> Result<ResolvedO
     let mut force_quote: Option<ColumnSet> = None;
     let mut force_not_null: Option<ColumnSet> = None;
     let mut force_null: Option<ColumnSet> = None;
+    let mut convert_selectively: Option<ColumnSet> = None;
     let mut encoding: Option<String> = None;
     let mut on_error: Option<bool> = None;
     let mut log_verbosity: Option<CopyLogVerbosity> = None;
@@ -627,6 +650,8 @@ fn resolve_options(options: &[CopyOptionAst], is_from: bool) -> Result<ResolvedO
             "force_quote" => set_once(&mut force_quote, opt.columns(), opt)?,
             "force_not_null" => set_once(&mut force_not_null, opt.columns(), opt)?,
             "force_null" => set_once(&mut force_null, opt.columns(), opt)?,
+            // `convert_selectively` takes a list that may be empty or omitted (PG `copy.c`).
+            "convert_selectively" => set_once(&mut convert_selectively, opt.convert_columns(), opt)?,
             "encoding" => {
                 let value = opt.string().and_then(|name| {
                     canonical_encoding(&name).map_err(|e| diag::with_position(e, opt.pos))
@@ -764,6 +789,7 @@ fn resolve_options(options: &[CopyOptionAst], is_from: bool) -> Result<ResolvedO
         force_quote,
         force_not_null,
         force_null,
+        convert_selectively,
         on_error_ignore,
         log_verbosity: log_verbosity.unwrap_or(CopyLogVerbosity::Default),
         reject_limit,
@@ -922,6 +948,17 @@ mod tests {
         assert_eq!(e.message, "COPY FORCE_QUOTE cannot be used with COPY FROM");
         let defs = vec![text("format", "csv"), list("force_null", &["a"])];
         assert_eq!(err(resolve_options(&defs, false)).message, "COPY FORCE_NULL cannot be used with COPY TO");
+    }
+
+    #[test]
+    fn convert_selectively_is_given_once() {
+        // PG `copy.c`: a second convert_selectively is errorConflictingDefElem.
+        let defs = vec![list("convert_selectively", &["a"]), list("convert_selectively", &["b"])];
+        let e = err(resolve_options(&defs, true));
+        assert_eq!(e.sqlstate, SqlState::SYNTAX_ERROR);
+        assert_eq!(e.message, "conflicting or redundant options");
+        let r = ok(resolve_options(&[flag("convert_selectively")], true));
+        assert_eq!(r.convert_selectively, Some(ColumnSet::Names(Vec::new())));
     }
 
     #[test]

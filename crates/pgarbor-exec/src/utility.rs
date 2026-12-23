@@ -478,6 +478,8 @@ fn cluster(cx: &mut ExecContext, targets: &[Oid], verbose: bool) -> Result<ExecR
             .flat_map(|&(table, index)| {
                 snap.indexes_of(table)
                     .into_iter()
+                    // A TOAST index is derived from its owner and stored nowhere, so its flag has no row to change.
+                    .filter(|i| !snap.toast_indexes().any(|t| t.oid == i.oid))
                     .filter(move |i| i.clustered != (i.oid == index))
                     .map(move |i| (i.oid, i.oid == index))
             })

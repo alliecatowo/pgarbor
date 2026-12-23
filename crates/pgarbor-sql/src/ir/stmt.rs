@@ -953,6 +953,9 @@ pub struct CopyOptions {
     pub force_quote: Vec<i16>,
     pub force_not_null: Vec<i16>,
     pub force_null: Vec<i16>,
+    /// `convert_selectively` (PG `copy.c`, undocumented): COPY FROM converts only these columns; the
+    /// fields of the others are ignored and the columns stay NULL. `None`: the option is absent.
+    pub convert_selectively: Option<Vec<i16>>,
     pub encoding: Option<String>,
     pub freeze: bool,
     pub default_string: Option<String>,

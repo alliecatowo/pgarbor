@@ -1451,6 +1451,12 @@ impl CopyFrom<'_> {
             let Some(f) = fields.get(i) else {
                 return Err(bad_format(format!("missing data for column \"{}\"", col.name)));
             };
+            if opts.convert_selectively.as_ref().is_some_and(|sel| !sel.contains(a)) {
+                // PG `NextCopyFrom`: the field of a column that convert_selectively leaves out is ignored
+                // and the column stays NULL, without a conversion.
+                values.push(Datum::Null);
+                continue;
+            }
             if f.default_marker {
                 let Some(default) = self.marker_defaults.get(i).and_then(Option::as_ref) else {
                     return Err(bad_format("unexpected default marker in COPY data")
@@ -1529,6 +1535,11 @@ impl CopyFrom<'_> {
             }
         }
         let event = pgarbor_catalog::model::object::TriggerEvent::Insert;
+        if self.td.kind == pgarbor_catalog::model::RelKind::View {
+            // PG `CopyFrom`: a view's row goes to its INSTEAD OF INSERT row triggers, which store it.
+            crate::triggers::instead_of_row(ex.cx, self.td, None, Some(row))?;
+            return Ok(true);
+        }
         if self.td.kind == pgarbor_catalog::model::RelKind::PartitionedTable {
             // Only the partition's triggers fire: the table's own were cloned to it.
             let root = crate::tabledesc::table_desc(&*ex.cx, self.td.oid)?;
@@ -1682,6 +1693,7 @@ mod tests {
             quote,
             escape: quote,
             force_quote_all: false,
+            convert_selectively: None,
             force_quote: Vec::new(),
             force_not_null: Vec::new(),
             force_null: Vec::new(),
