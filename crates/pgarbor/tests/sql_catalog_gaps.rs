@@ -184,3 +184,17 @@ fn toast_relations_keep_their_own_versions() {
     assert_ne!(owned[0], set[0]);
     assert_ne!(owned[1], set[1]);
 }
+
+/// PostgreSQL 18.6: "collations are not supported by type boolean".
+#[test]
+fn an_inference_predicate_keeps_its_collation() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t (id int, active bool)");
+    execute(&mut s, "CREATE UNIQUE INDEX ON t (id) WHERE active");
+    for predicate in ["active COLLATE \"C\"", "(active COLLATE \"C\")"] {
+        let sql = format!("INSERT INTO t VALUES (1, true) ON CONFLICT (id) WHERE {predicate} DO NOTHING");
+        let err = s.simple_query(&sql).unwrap_err();
+        assert_eq!((err.sqlstate, err.message.as_str()), (pgarbor_common::SqlState::DATATYPE_MISMATCH, "collations are not supported by type boolean"), "{sql}");
+    }
+}

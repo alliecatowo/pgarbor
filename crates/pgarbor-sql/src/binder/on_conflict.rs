@@ -157,7 +157,8 @@ fn infer_by_columns(b: &mut Binder, idents: &[Ident], target: &TargetTable) -> R
     };
     for id in idents {
         if let Some(text) = id.value.strip_prefix(CONFLICT_WHERE_MARKER) {
-            predicate = Some(bind_inference_expr(b, text, id, target)?.0);
+            // The predicate is bound as written: only an element's COLLATE says which index to match.
+            predicate = Some(bind_inference_text(b, parse_expr_text(text)?, id, target)?);
             continue;
         }
         if let Some(element) = id.value.strip_prefix(CONFLICT_EXPR_MARKER) {
@@ -405,7 +406,6 @@ fn resolve_inference_opclass(b: &mut Binder, text: &str) -> Result<Oid> {
 /// [`CONFLICT_EXPR_MARKER`]). Returns the expression and the collation written on it (0 = none). Errors
 /// are positioned in the query, see [`rebase_position`].
 fn bind_inference_expr(b: &mut Binder, text: &str, id: &Ident, target: &TargetTable) -> Result<(BoundExpr, Oid)> {
-    let start = b.pos_span(id.span);
     let (ast, collation) = match parse_expr_text(text)? {
         Expr::Collate { expr, collation } => {
             let qn = b.qual(&collation)?;
@@ -413,8 +413,12 @@ fn bind_inference_expr(b: &mut Binder, text: &str, id: &Ident, target: &TargetTa
         }
         ast => (ast, 0),
     };
-    let bound = bind_relation_expr(b, &ast, target.oid, ExprCtx::index_expr()).map_err(|e| rebase_position(e, start))?;
-    Ok((bound, collation))
+    Ok((bind_inference_text(b, ast, id, target)?, collation))
+}
+
+fn bind_inference_text(b: &mut Binder, ast: Expr, id: &Ident, target: &TargetTable) -> Result<BoundExpr> {
+    let start = b.pos_span(id.span);
+    bind_relation_expr(b, &ast, target.oid, ExprCtx::index_expr()).map_err(|e| rebase_position(e, start))
 }
 
 /// The element text was parsed on its own, so the positions inside it count from 1 at its start. Move
