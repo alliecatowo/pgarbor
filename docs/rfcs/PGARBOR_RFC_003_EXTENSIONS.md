@@ -108,8 +108,8 @@ Follow `dfmgr.c` and `fmgr.c` exactly, including SQLSTATE, detail and hint. Reco
   at call time, as after moving a cluster.
 - **Hooks fail closed.** After `_PG_init` the host compares every hook variable it exports. A hook set
   that the engine never calls, a background worker registration or a shared memory request makes the
-  load fail with 0A000. Loading and then ignoring a hook would be a fake. Exception: a hook may be
-  accepted once the engine really calls it (the `plpython3` needs are data symbols, not hooks).
+  load fail with 0A000. Loading and then ignoring a hook would be a fake. A hook is accepted only
+  once the engine really calls it.
 
 `$libdir` is a new server setting (default: a directory next to the binary). PGArbor ships no
 PostgreSQL libraries unless decision 6 says so.
