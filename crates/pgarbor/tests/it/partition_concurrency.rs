@@ -186,7 +186,7 @@ fn a_cancelled_detach_stays_pending_until_it_is_finalized() {
         ),
         ("ALTER TABLE p DETACH PARTITION p2 FINALIZE", "cannot complete detaching partition \"p2\""),
         ("CREATE TABLE n PARTITION OF p FOR VALUES IN (1)", "partition \"n\" would overlap partition \"p1\""),
-        ("INSERT INTO p1 VALUES (3)", "new row for relation \"p1\" violates partition constraint"),
+        ("INSERT INTO p1 VALUES (3)", "new row for relation \"p1\" violates check constraint \"p1_a_check\""),
     ];
     for (sql, message) in errors {
         assert_eq!(run(&mut s, sql), Err(message.to_string()), "{sql}");
