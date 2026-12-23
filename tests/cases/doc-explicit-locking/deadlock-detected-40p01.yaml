@@ -1,11 +1,10 @@
-# The documented deadlock example. The docs do not promise a victim. Session b blocks first, so its
-# deadlock_timeout expires first and the pinned server aborts b.
+# The documented deadlock example. The docs promise no victim, so only a has a short deadlock_timeout: it blocks last and is the one that runs the check.
 id: doc-explicit-locking.deadlock-detected-40p01
 title: Two row-lock holders waiting on each other trigger deadlock_detected
 family: doc-explicit-locking
 tier: core
 feature_ids: [row-locks, deadlock, update, transactions, multi-session]
-required_capabilities: [create-table, insert, update, row-locks, transactions, multi-session]
+required_capabilities: [create-table, insert, update, row-locks, transactions, multi-session, guc, errors]
 provenance:
   source: pg-docs
   ref: "doc/src/sgml/mvcc.sgml#locking-deadlocks (accounts example)"
@@ -14,6 +13,14 @@ setup: |
   CREATE TABLE accounts (acctnum int4 PRIMARY KEY, balance int4 NOT NULL);
   INSERT INTO accounts VALUES (11111, 0), (22222, 0);
 steps:
+  - session: a
+    sql: |
+      SET deadlock_timeout = '100ms'
+    expect: ok
+  - session: b
+    sql: |
+      SET deadlock_timeout = '25s'
+    expect: ok
   - session: a
     sql: |
       BEGIN
@@ -35,12 +42,33 @@ steps:
       UPDATE accounts SET balance = balance - 100 WHERE acctnum = 11111
     async: true
     expect_blocked: true
+    expect: ok
   - session: a
     sql: |
       UPDATE accounts SET balance = balance - 100 WHERE acctnum = 22222
-    expect: any
-    comment: one of a or b is aborted with 40P01
+    expect: error
+    sqlstate: "40P01"
+    comment: "a closes the cycle and its short timer runs the check, long before b's"
   - session: b
     wait: true
-    expect: any
-    comment: the other side of the deadlock; expect any because the victim is not predictable
+    expect: ok
+    comment: "the abort of a released its row lock"
+  - session: a
+    sql: |
+      SELECT 1
+    expect: error
+    sqlstate: "25P02"
+  - session: a
+    sql: |
+      ROLLBACK
+    expect: ok
+  - session: b
+    sql: |
+      COMMIT
+    expect: ok
+  - session: a
+    sql: |
+      SELECT acctnum, balance FROM accounts ORDER BY acctnum
+    expect: rows
+    order: ordered
+    comment: "only the changes of b remain"

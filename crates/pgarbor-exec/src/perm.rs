@@ -21,9 +21,9 @@
 //! relations (`oid < 16384`) are readable by everyone, except the restricted ones
 //! ([`require_catalog_select`]).
 //! Failure: 42501 `permission denied for table t` (word `sequence`/`view` as appropriate: use
-//! `pgarbor_catalog::errors::permission_denied_for(word, name)`); views: the view owner's privileges
-//! apply to the underlying tables (`check_as`), and the view itself is checked against the caller
-//! (`Plan::view_access`, `TargetTable::requires`).
+//! `pgarbor_catalog::errors::permission_denied_for(word, name)`). A view's tables are bound with
+//! `check_as` = the view owner, unless the view is `security_invoker`; the view itself is checked against
+//! the caller (`Plan::view_access`, `TargetTable::requires`).
 use pgarbor_catalog::acl::{
     catalog_object_word, effective_acl, privilege_mask, AclObject, RoleGraph,
 };
@@ -35,8 +35,6 @@ use pgarbor_common::{Oid, PgError, Result, SqlState, FIRST_NORMAL_OID};
 use crate::context::SessionEnv;
 use pgarbor_plan::plan::TableRef;
 use pgarbor_sql::ir::RulePrivilege;
-
-const PG_READ_ALL_DATA: Oid = 6181;
 
 /// Object word used in 42501 messages for a relation kind (PG `get_relkind_objtype` + `ObjectTypeString`).
 fn relation_word(kind: RelKind) -> &'static str {
@@ -132,7 +130,8 @@ pub(crate) fn require_relation_privilege_as(
 }
 
 /// The `SELECT` check of a table scan: the columns the statement references (`TableRef::select_cols`),
-/// not the columns the scan decodes.
+/// not the columns the scan decodes. A query that reads rows but no column (`count(*)`) needs
+/// `SELECT` on the table or on any one column (PG `ExecCheckOneRelPerms`).
 pub(crate) fn require_scan_select(se: &SessionEnv, table: &TableRef) -> Result<()> {
     let Some(rel) = table.select_acl else { return Ok(()) };
     require_select(se, rel, &table.select_cols, table.check_as)

@@ -391,11 +391,16 @@ impl<'a> Binder<'a> {
         let lateral_hint_items = std::mem::take(&mut self.lateral_hint_items);
         let cte_frames = std::mem::take(&mut self.cte_frames);
         let agg_depth = std::mem::take(&mut self.agg_depth);
+        // These name scopes and positions of the statement.
+        let outer_agg_pos = std::mem::take(&mut self.outer_agg_pos);
+        let agg_window_pos = self.agg_window_pos.take();
         let result = f(self);
         self.scopes = scopes;
         self.lateral_hint_items = lateral_hint_items;
         self.cte_frames = cte_frames;
         self.agg_depth = agg_depth;
+        self.outer_agg_pos = outer_agg_pos;
+        self.agg_window_pos = agg_window_pos;
         result
     }
 }

@@ -452,7 +452,7 @@ pub fn rebind_statistics_expression(b: &mut Binder, relation: Oid, stored: &pgar
     let _names = b.env.enter_stored(&stored.sql, &stored.depends_on);
     let _casts = b.env.enter_stored_casts(stored);
     let ast = crate::parser::parse_expr_text(&stored.sql)?;
-    statistics_expression(b, relation, &ast).map_err(|mut e| {
+    b.in_stored_text(|b| statistics_expression(b, relation, &ast)).map_err(|mut e| {
         e.position = None;
         e
     })

@@ -292,8 +292,8 @@ pub(super) fn over_target(e: BoundExpr, target_rt: u32) -> Result<BoundExpr> {
     })
 }
 
-/// Row-level security for an UPDATE/DELETE target (binder::rls): the policy quals, one for each security
-/// level; UPDATE also gets its WITH CHECK options.
+/// Privileges on what an UPDATE/DELETE reads of its target, and its row-level security (binder::rls): the
+/// policy quals, one for each security level; UPDATE also gets its WITH CHECK options.
 fn apply_rls(
     b: &mut Binder,
     target: &mut TargetTable,

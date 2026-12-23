@@ -147,3 +147,4 @@ mod collation_catalog_update;
 mod wal_positions;
 mod large_object_files;
 mod builtin_schema_acl;
+mod sql_access_paths;

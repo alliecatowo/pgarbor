@@ -45,49 +45,45 @@ pub(crate) fn key(ex: &Executor, oid: Oid, columns: impl IntoIterator<Item = Opt
     })
 }
 
-/// The target of the running statement when `td` is it or one of its children, with the columns the
-/// statement writes. A foreign key action changes other tables, as their owner in PG: `None`.
+/// The relation whose privileges decide what a rejected row of `td` shows, with the columns the statement
+/// writes: the target of the running statement when `td` is it or one of its children, else `td`.
 fn target<'e>(ex: &'e Executor, td: &TableDesc) -> Option<(&'e Relation, &'e [i16])> {
     let snap = ex.cx.se.env.snapshot();
-    let (oid, written) = ex.cx.stmt.written.last()?;
-    (*oid == td.oid || snap.inheritance_tree(*oid).contains(&td.oid)).then_some(())?;
-    Some((snap.relation(*oid)?, written))
-}
-
-/// [`key`] for a row the running statement stores in `td`.
-pub(crate) fn stored_key(ex: &Executor, td: &TableDesc, columns: impl IntoIterator<Item = Option<i16>>) -> Result<bool> {
-    match target(ex, td) {
-        Some(_) => key(ex, td.oid, columns),
-        None => Ok(true),
+    let running = ex.cx.stmt.written.last().filter(|(oid, _)| *oid == td.oid || snap.inheritance_tree(*oid).contains(&td.oid));
+    match running {
+        Some((oid, written)) => Some((snap.relation(*oid)?, written)),
+        None => Some((snap.relation(td.oid)?, &[])),
     }
 }
 
 /// DETAIL of a rejected new row of `td`: all of it, or the columns that the statement writes or the
-/// current user may read. `None`: nothing.
+/// current user may read. `None`: nothing. A row of a child table reads as one of the statement's target
+/// (PG `ExecConstraints`: `ri_RootResultRelInfo`), without the columns only the child has.
 pub(crate) fn failing_row(ex: &Executor, td: &TableDesc, row: &[pgarbor_types::Datum]) -> Result<Option<String>> {
     let io = ex.cx.se.io_ctx();
     let cols = td.desc_cols();
     let shown = |desc: String| Some(format!("Failing row contains {desc}."));
     let Some((rel, written)) = target(ex, td) else { return Ok(shown(row_description(&io, &cols, row)?)) };
-    match reads_table(ex, rel)? {
-        None => return Ok(None),
-        Some(true) => return Ok(shown(row_description(&io, &cols, row)?)),
-        Some(false) => {}
+    let Some(all) = reads_table(ex, rel)? else { return Ok(None) };
+    if all && rel.oid == td.oid {
+        return Ok(shown(row_description(&io, &cols, row)?));
     }
     let (mut names, mut kept, mut values) = (Vec::new(), Vec::new(), Vec::new());
-    for ((col, desc), value) in td.cols.iter().zip(&cols).zip(row).filter(|((col, _), _)| !col.dropped) {
-        // A child table can have the column at another position.
-        let Some(attnum) = rel.columns.iter().find(|c| !c.dropped && c.name == col.name).map(|c| c.attnum) else { continue };
-        if written.contains(&attnum) || selects(ex, rel.oid, &[attnum])? {
-            names.push(col.name.as_str());
+    for column in rel.columns.iter().filter(|c| !c.dropped) {
+        let own = td.cols.iter().zip(&cols).zip(row).find(|((c, _), _)| !c.dropped && c.name == column.name);
+        let Some(((_, desc), value)) = own else { continue };
+        if all || written.contains(&column.attnum) || selects(ex, rel.oid, &[column.attnum])? {
+            names.push(column.name.as_str());
             kept.push(*desc);
             values.push(value.clone());
         }
     }
-    if names.is_empty() {
-        return Ok(None);
-    }
-    Ok(shown(format!("({}) = {}", names.join(", "), row_description(&io, &kept, &values)?)))
+    let values = row_description(&io, &kept, &values)?;
+    Ok(match (all, names.is_empty()) {
+        (true, _) => shown(values),
+        (false, true) => None,
+        (false, false) => shown(format!("({}) = {values}", names.join(", "))),
+    })
 }
 
 /// `e` with DETAIL `detail`, or without one.

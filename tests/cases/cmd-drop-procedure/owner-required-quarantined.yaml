@@ -1,17 +1,63 @@
-# Only the owner may drop a procedure; this needs a non-superuser role and cluster-level CREATE ROLE.
+# Only the owner of a procedure may drop it: another role gets 42501, the procedure stays, and the owner succeeds.
 id: cmd-drop-procedure.owner-required-quarantined
-title: DROP PROCEDURE requires ownership, quarantined until a second role can be used
+title: DROP PROCEDURE requires ownership
 family: cmd-drop-procedure
 tier: extended
 feature_ids: [drop-procedure, create-procedure, privileges, roles]
-required_capabilities: [create-procedure, drop-procedure, roles, errors]
+required_capabilities: [create-procedure, drop-procedure, create-role, set-role, catalog-introspection, errors]
 provenance:
   source: pg-docs
   ref: "doc/src/sgml/ref/drop_procedure.sgml#sql-dropprocedure (To execute this command the user must be the owner)"
 sessions: [a]
-quarantine:
-  reason: needs a second non-superuser role (CREATE ROLE is cluster-wide, not isolated to one database)
+setup: |
+  CREATE ROLE dproc_owner;
+  CREATE ROLE dproc_other;
+  CREATE TABLE dproc_log (v int4);
+  CREATE PROCEDURE dproc_p(x int4) LANGUAGE sql AS 'INSERT INTO dproc_log VALUES (x)';
+  ALTER PROCEDURE dproc_p(int4) OWNER TO dproc_owner;
 steps:
   - sql: |
-      SELECT 1
+      SET ROLE dproc_other
+    expect: ok
+  - sql: |
+      DROP PROCEDURE dproc_p(int4)
+    expect: error
+    sqlstate: "42501"
+    comment: "not the owner"
+  - sql: |
+      DROP PROCEDURE IF EXISTS dproc_p(int4)
+    expect: error
+    sqlstate: "42501"
+    comment: "IF EXISTS does not skip the owner check"
+  - sql: |
+      RESET ROLE
+    expect: ok
+  - sql: |
+      SELECT p.proname, p.prokind, pg_get_userbyid(p.proowner) AS owner FROM pg_proc p WHERE p.proname = 'dproc_p' ORDER BY 1
+    expect: rows
+    order: ordered
+    comment: "still there, same owner"
+  - sql: |
+      CALL dproc_p(7)
+    expect: ok
+  - sql: |
+      SELECT v FROM dproc_log ORDER BY v
+    expect: rows
+    order: ordered
+  - sql: |
+      SET ROLE dproc_owner
+    expect: ok
+  - sql: |
+      DROP PROCEDURE dproc_p(int4)
+    expect: ok
+  - sql: |
+      RESET ROLE
+    expect: ok
+  - sql: |
+      SELECT p.proname, p.prokind, pg_get_userbyid(p.proowner) AS owner FROM pg_proc p WHERE p.proname = 'dproc_p' ORDER BY 1
+    expect: rows
+    order: ordered
+    comment: "the owner dropped it"
+  - sql: |
+      DROP ROLE dproc_owner, dproc_other
     expect: ok

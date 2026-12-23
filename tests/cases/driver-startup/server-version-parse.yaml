@@ -11,13 +11,25 @@ provenance:
 sessions: [a]
 steps:
   - sql: |
-      SELECT split_part(version(), ' ', 1) AS product, split_part(version(), ' ', 2) AS ver
+      SELECT split_part(version(), ' ', 1) AS product, split_part(version(), ' ', 2) AS ver,
+             split_part(split_part(version(), ' ', 2), '.', 1)::int4 AS major
     expect: rows
     order: ordered
   - sql: |
-      SELECT current_setting('server_version_num')::int / 10000 AS major
+      SHOW server_version_num
     expect: rows
     order: ordered
   - sql: |
-      SHOW server_version
+      SELECT current_setting('server_version_num')::int4 / 10000 AS major, current_setting('server_version_num')::int4 % 10000 AS minor
     expect: rows
+    order: ordered
+  - sql: |
+      SELECT split_part(current_setting('server_version'), ' ', 1) AS ver,
+             split_part(split_part(current_setting('server_version'), ' ', 1), '.', 1)::int4 AS major
+    expect: rows
+    order: ordered
+    comment: "a packager may append text after a space, which drivers drop"
+  - sql: |
+      SELECT split_part(version(), ' ', 2) = split_part(current_setting('server_version'), ' ', 1) AS same_version
+    expect: rows
+    order: ordered

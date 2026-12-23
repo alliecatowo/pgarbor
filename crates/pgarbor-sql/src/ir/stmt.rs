@@ -1017,10 +1017,10 @@ pub struct BoundPrepare {
     /// Parameter types after inference (declared types first, the rest inferred).
     pub param_types: Vec<TypeId>,
     pub statement: Box<BoundStatement>,
-    /// Source text of the inner statement (for `pg_prepared_statements.statement`).
-    pub text: String,
     /// As `BindOutput::depends_on_role`, for the inner statement.
     pub depends_on_role: bool,
+    /// Source text of the inner statement (for `pg_prepared_statements.statement`).
+    pub text: String,
     /// The whole submitted string, which `pg_prepared_statements.statement` shows.
     pub query_string: String,
 }

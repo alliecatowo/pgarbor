@@ -466,7 +466,7 @@ pub(crate) fn reprint_condition(
     renamed: Option<(i16, &str)>,
 ) -> Result<String> {
     let ast = parse_expr_text(sql)?;
-    let bound = with_transition_scope(b, rel, renamed, |b| bind_expr(b, &ast, when_context()))?;
+    let bound = b.in_stored_text(|b| with_transition_scope(b, rel, renamed, |b| bind_expr(b, &ast, when_context())))?;
     let names = column_names(rel);
     let namer = ConditionNamer { names: &names };
     deparse_expr(&DeparseCtx { env, catalog: env, namer: &namer, opts: DeparseOptions::default() }, &bound)
@@ -481,7 +481,7 @@ pub fn bind_trigger_condition(b: &mut Binder, stored: &StoredExpr, rel_oid: Oid)
     let bound = {
         let _names = env.enter_stored(&stored.sql, &stored.depends_on);
         let _casts = env.enter_stored_casts(&stored);
-        with_transition_scope(b, rel, None, |b| bind_expr(b, &ast, when_context()))?
+        b.in_stored_text(|b| with_transition_scope(b, rel, None, |b| bind_expr(b, &ast, when_context())))?
     };
     let width = rel.columns.len();
     // Triggers get no value for a VIRTUAL column, so a condition computes it from the row.

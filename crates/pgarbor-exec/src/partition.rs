@@ -260,7 +260,7 @@ pub fn route(ex: &mut Executor, td: Rc<TableDesc>, row: Vec<Datum>) -> Result<(R
                     format!("no partition of relation \"{}\" found for row", info.name),
                 );
                 let columns = info.key_names.iter().map(|name| td.col_by_name(name).map(|c| c.attnum));
-                let detail = match crate::visible::stored_key(ex, &td, columns)? {
+                let detail = match crate::visible::key(ex, td.oid, columns)? {
                     true => Some(format!("Partition key of the failing row contains {}.", key_description(ex, &info, &key)?)),
                     false => None,
                 };

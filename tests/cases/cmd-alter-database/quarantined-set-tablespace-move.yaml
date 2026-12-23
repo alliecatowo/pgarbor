@@ -1,17 +1,102 @@
-# Moving the default tablespace physically copies files to a real tablespace directory and needs no connections.
+# An in-place tablespace (no directory needed) receives an otherwise unused database. Ownership and CREATE on the new tablespace are both required.
 id: cmd-alter-database.quarantined-set-tablespace-move
 title: ALTER DATABASE SET TABLESPACE moves the database to a new default tablespace
 family: cmd-alter-database
 tier: extended
-feature_ids: [alter-database, set-tablespace, tablespaces]
-required_capabilities: [plpgsql]
+feature_ids: [alter-database, set-tablespace, tablespaces, roles, privileges]
+required_capabilities: [alter-database, create-database, create-tablespace, roles, set-role, catalog-introspection, errors]
 provenance:
   source: pg-docs
   ref: "ref/alter_database.sgml#sql-alterdatabase (Description, SET TABLESPACE)"
 sessions: [a]
 steps:
   - sql: |
-      ALTER DATABASE cmd_alter_database_other SET TABLESPACE cmd_alter_database_ts
+      SET allow_in_place_tablespaces = on
     expect: ok
-quarantine:
-  reason: "needs a server-side tablespace directory and an empty database with no other connections; not isolatable in one case"
+  - sql: |
+      CREATE TABLESPACE cad_ts_space LOCATION ''
+    expect: ok
+  - sql: |
+      CREATE ROLE cad_ts_owner NOLOGIN
+    expect: ok
+  - sql: |
+      CREATE ROLE cad_ts_other NOLOGIN
+    expect: ok
+  - sql: |
+      CREATE DATABASE cad_ts_db OWNER cad_ts_owner TEMPLATE template0
+    expect: ok
+  - sql: |
+      GRANT CREATE ON TABLESPACE cad_ts_space TO cad_ts_other
+    expect: ok
+  - sql: |
+      SET ROLE cad_ts_other
+    expect: ok
+  - sql: |
+      ALTER DATABASE cad_ts_db SET TABLESPACE cad_ts_space
+    expect: error
+    sqlstate: "42501"
+    comment: "CREATE on the tablespace alone is not enough: not the owner"
+  - sql: |
+      RESET ROLE
+    expect: ok
+  - sql: |
+      SET ROLE cad_ts_owner
+    expect: ok
+  - sql: |
+      ALTER DATABASE cad_ts_db SET TABLESPACE cad_ts_space
+    expect: error
+    sqlstate: "42501"
+    comment: "the owner lacks CREATE on the new tablespace"
+  - sql: |
+      RESET ROLE
+    expect: ok
+  - sql: |
+      ALTER DATABASE cad_ts_db SET TABLESPACE cad_ts_missing
+    expect: error
+    sqlstate: "42704"
+  - sql: |
+      ALTER DATABASE cad_ts_db SET TABLESPACE pg_global
+    expect: error
+    sqlstate: "22023"
+  - sql: |
+      SELECT d.datname, t.spcname FROM pg_database d JOIN pg_tablespace t ON t.oid = d.dattablespace WHERE d.datname = 'cad_ts_db'
+    expect: rows
+    order: ordered
+    comment: "the database has not moved"
+  - sql: |
+      GRANT CREATE ON TABLESPACE cad_ts_space TO cad_ts_owner
+    expect: ok
+  - sql: |
+      SET ROLE cad_ts_owner
+    expect: ok
+  - sql: |
+      ALTER DATABASE cad_ts_db SET TABLESPACE cad_ts_space
+    expect: ok
+  - sql: |
+      RESET ROLE
+    expect: ok
+  - sql: |
+      SELECT d.datname, t.spcname FROM pg_database d JOIN pg_tablespace t ON t.oid = d.dattablespace WHERE d.datname = 'cad_ts_db'
+    expect: rows
+    order: ordered
+  - sql: |
+      DROP TABLESPACE cad_ts_space
+    expect: error
+    sqlstate: "55000"
+    comment: "the tablespace now holds the database"
+  - sql: |
+      ALTER DATABASE cad_ts_db SET TABLESPACE pg_default
+    expect: ok
+  - sql: |
+      SELECT d.datname, t.spcname FROM pg_database d JOIN pg_tablespace t ON t.oid = d.dattablespace WHERE d.datname = 'cad_ts_db'
+    expect: rows
+    order: ordered
+  - sql: |
+      DROP DATABASE cad_ts_db
+    expect: ok
+  - sql: |
+      DROP TABLESPACE cad_ts_space
+    expect: ok
+  - sql: |
+      DROP ROLE cad_ts_owner, cad_ts_other
+    expect: ok
