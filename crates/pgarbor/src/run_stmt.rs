@@ -645,7 +645,14 @@ impl Session {
         let BoundStatement::Query(query) = inner else {
             return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, "prepared statement is not a SELECT"));
         };
-        ctas.table.columns = pgarbor_sql::binder::ddl_table::ctas_columns(&query, &aliases)?;
+        ctas.table.columns = {
+            let env = self
+                .env
+                .as_ref()
+                .ok_or_else(|| PgError::internal("CREATE TABLE AS EXECUTE without a catalog environment"))?;
+            let ctx = self.bind_context(env, Vec::new())?;
+            pgarbor_sql::binder::ddl_table::ctas_columns_in(&ctx, &query, &aliases)?
+        };
         ctas.query = query;
         ctas.from_execute = true;
         Ok(Some((values, types)))

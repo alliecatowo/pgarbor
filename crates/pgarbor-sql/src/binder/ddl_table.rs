@@ -1133,7 +1133,7 @@ fn bind_create_table_as_plain(b: &mut Binder, ct: &CreateTable) -> Result<BoundS
         query,
         &QueryCtx { column_aliases: Vec::new(), top_level: false, keep_unknown_outputs: false },
     )?;
-    let columns = ctas_columns(&bq, &aliases)?;
+    let columns = ctas_columns(b, &bq, &aliases)?;
     order::check_ctas_collations(b, &bq, &columns)?;
     // PG checks the target name after analysis and before the query runs. A relation that exists is
     // either skipped (IF NOT EXISTS) or refused (42P07) here, so the planner never folds the query
@@ -1233,7 +1233,7 @@ pub fn bind_select_into(b: &mut Binder, q: &Query, into: &SelectInto) -> Result<
     if b.env.snapshot().class_in_namespace(namespace, &qn.name).is_some() {
         return Err(pgarbor_catalog::errors::relation_already_exists(&qn.name));
     }
-    let columns = ctas_columns(&bq, &[])?;
+    let columns = ctas_columns(b, &bq, &[])?;
     order::check_ctas_collations(b, &bq, &columns)?;
     let table = CreateTableSpec {
         namespace,
@@ -1456,14 +1456,16 @@ fn set_implied_not_null(col: &mut ColumnSpec) {
 // ---------------------------------------------------------------------------------------------
 
 /// Output columns of a query, renamed by the optional column list (42601 when there are more names
-/// than columns; 42701 for duplicate output names).
-pub fn ctas_columns(bq: &BoundQuery, aliases: &[String]) -> Result<Vec<ColumnSpec>> {
+/// than columns; 42701 for duplicate output names). Each column keeps the collation the query derives
+/// for its output, as PG `create_ctas_internal` copies `exprCollation` into the new column.
+pub fn ctas_columns(b: &Binder, bq: &BoundQuery, aliases: &[String]) -> Result<Vec<ColumnSpec>> {
     if aliases.len() > bq.output.len() {
         return Err(PgError::new(SqlState::SYNTAX_ERROR, "too many column names were specified"));
     }
     let mut seen: HashSet<&str> = HashSet::with_capacity(bq.output.len());
     let mut columns: Vec<ColumnSpec> = Vec::with_capacity(bq.output.len());
-    for (i, out) in bq.output.iter().enumerate() {
+    let collations = order::output_collations(b, bq);
+    for ((i, out), collation) in bq.output.iter().enumerate().zip(collations) {
         let name: &str = match aliases.get(i) {
             Some(alias) => alias.as_str(),
             None => out.name.as_str(),
@@ -1471,9 +1473,18 @@ pub fn ctas_columns(bq: &BoundQuery, aliases: &[String]) -> Result<Vec<ColumnSpe
         if !seen.insert(name) {
             return Err(PgError::new(SqlState::DUPLICATE_COLUMN, format!("column \"{name}\" specified more than once")));
         }
-        columns.push(ColumnSpec::new(name, out.ty.clone()));
+        let mut column = ColumnSpec::new(name, out.ty.clone());
+        column.collation = (collation != 0 && collation != oids::INDETERMINATE_COLLATION).then_some(collation);
+        columns.push(column);
     }
     Ok(columns)
+}
+
+/// [`ctas_columns`] for a query bound outside a statement binder (`CREATE TABLE AS EXECUTE`).
+pub fn ctas_columns_in(ctx: &super::context::BindContext<'_>, bq: &BoundQuery, aliases: &[String]) -> Result<Vec<ColumnSpec>> {
+    let src = crate::SourceMap::new("");
+    let b = Binder::new(ctx, &src);
+    ctas_columns(&b, bq, aliases)
 }
 
 // ---------------------------------------------------------------------------------------------

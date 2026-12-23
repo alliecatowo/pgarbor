@@ -20,7 +20,7 @@
 //! * `Semi`: emit `o` at the first match.   * `Anti`: emit `o` if there was no match.
 //! * `Right`: matches as Inner; after the outer side is exhausted emit `NULLs ++ inner` for every inner
 //!   entry (including NULL-key rows) never matched.   * `Full`: Left behavior plus the Right tail.
-//! Multiple matches produce multiple output rows; emit lazily (keep a pending-output queue so `next`
+//! Candidates of a bucket are walked newest first (the order of PG's chains). Multiple matches produce multiple output rows; emit lazily (keep a pending-output queue so `next`
 //! returns one row per call). Output row = `outer ++ inner` (Semi/Anti: outer only).
 //! `rescan(params)`: rescan the outer child; the build side is reused when the epoch is unchanged,
 //! otherwise rebuilt after rescanning the inner child.
@@ -266,12 +266,13 @@ impl RowSource for HashJoinOp {
             };
 
             // Examine the next candidate of this outer row's bucket (one per loop turn, so output
-            // stays lazy and interrupts are polled between candidates).
+            // stays lazy and interrupts are polled between candidates). PG's `nodeHash.c` adds each
+            // inner tuple at the head of its chain, so the newest inner row is the first candidate.
             let cand = probe
                 .key
                 .as_ref()
                 .and_then(|k| self.table.get(k))
-                .and_then(|bucket| bucket.get(probe.next_cand))
+                .and_then(|bucket| bucket.len().checked_sub(probe.next_cand + 1).and_then(|at| bucket.get(at)))
                 .copied();
             match cand {
                 Some(idx) => {
@@ -535,11 +536,12 @@ mod tests {
         let got = run(JoinType::Inner, outer, inner, None)?;
         assert_eq!(
             got,
+            // The newest inner row of a key comes first, as in PostgreSQL 18.6 (the chain head).
             vec![
-                cat(int_row(Some(1), 10), int_row(Some(1), 20)),
                 cat(int_row(Some(1), 10), int_row(Some(1), 21)),
-                cat(int_row(Some(1), 11), int_row(Some(1), 20)),
+                cat(int_row(Some(1), 10), int_row(Some(1), 20)),
                 cat(int_row(Some(1), 11), int_row(Some(1), 21)),
+                cat(int_row(Some(1), 11), int_row(Some(1), 20)),
             ]
         );
         Ok(())
