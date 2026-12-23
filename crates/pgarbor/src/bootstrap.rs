@@ -314,6 +314,11 @@ fn apply_startup_gucs(
     if opts.converts_text {
         guc.set_connection_value("client_encoding", encoding, GucSource::Default)?;
     }
+    // Server-start settings are the weakest of these (PG `PGC_S_ARGV`): what ALTER ROLE and ALTER
+    // DATABASE store overrides them, and RESET returns to whichever is left on top.
+    for (name, value) in &opts.command_line_gucs {
+        guc.apply_command_line(name, value)?;
+    }
     let mut warnings = Vec::new();
     for (source, entries) in levels {
         let mut of_level = Vec::new();
@@ -326,11 +331,6 @@ fn apply_startup_gucs(
         }
         // PG reads the strongest level first, so its warnings come first.
         warnings.splice(0..0, of_level);
-    }
-    // Server-start settings come first: a client's startup parameters outrank them, and RESET
-    // returns to them.
-    for (name, value) in &opts.command_line_gucs {
-        guc.apply_command_line(name, value)?;
     }
     // What the client asked for outranks the stored settings (PG `GucSource` order), so it goes on
     // top and becomes the value RESET returns to.
