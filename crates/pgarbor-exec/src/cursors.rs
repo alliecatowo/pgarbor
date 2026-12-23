@@ -595,7 +595,8 @@ fn prune(session: SessionKey, txn_id: u64) {
 
 /// Take out the cursors that `gone` picks. What they still hold is let go afterwards, for that may use the registry.
 fn discard(mut gone: impl FnMut(&(SessionKey, String), &mut Portal) -> bool) {
-    let dropped: Vec<_> = REGISTRY.with(|r| r.borrow_mut().extract_if(|key, portal| gone(key, portal)).collect());
+    // A session may be dropped as its thread ends, after the registry itself: then there is nothing left.
+    let dropped = REGISTRY.try_with(|r| r.borrow_mut().extract_if(|key, portal| gone(key, portal)).collect::<Vec<_>>());
     drop(dropped);
 }
 
@@ -696,13 +697,13 @@ pub fn close_all(session: SessionKey) -> Result<()> {
 
 /// Close every cursor of a session that ends.
 pub fn forget(session: SessionKey) {
-    LEVELS.with(|l| l.borrow_mut().remove(&session));
+    let _ = LEVELS.try_with(|l| l.borrow_mut().remove(&session));
     discard(|(s, _), _| *s == session);
 }
 
 /// Transaction end: only the cursors that are held stay open.
 pub fn end_transaction(session: SessionKey) {
-    LEVELS.with(|l| l.borrow_mut().remove(&session));
+    let _ = LEVELS.try_with(|l| l.borrow_mut().remove(&session));
     discard(|(s, _), portal| {
         if *s == session {
             portal.level = 0;
