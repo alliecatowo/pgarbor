@@ -75,6 +75,7 @@ use pgarbor_types::catalog_data::{self, CastContext, ProcKind, Volatility};
 use pgarbor_types::oids;
 use pgarbor_types::registry;
 use pgarbor_types::resolve::func::{self, FuncCall, FuncCandidate, ResolvedFunc};
+use pgarbor_types::resolve::polymorphic;
 use pgarbor_types::{Datum, TypeEnv, TypeId};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::tokenizer::{Token, Tokenizer};
@@ -1387,10 +1388,25 @@ fn resolve_with(
     pos: Option<u32>,
 ) -> Result<ResolvedFunc> {
     let call = FuncCall { name: name.to_string(), arg_types, arg_names, variadic_keyword: variadic_kw };
-    func::resolve_function(b.env, &call, cands).map_err(|e| {
+    let found = func::resolve_function(b.env, &call, cands).map_err(|e| {
         // PG `enforce_generic_type_consistency` reports no error position.
         if e.sqlstate == SqlState::DATATYPE_MISMATCH { e } else { diag::with_position(e, pos) }
-    })
+    })?;
+    // A call in a query, unlike the lookup of a support function by declared types, needs the element
+    // type of an `anyarray` value.
+    if call.arg_types.contains(&oids::ANYARRAY) && found.ndefaults_used == 0 && found.nvariadic == 0 {
+        if let Some(cand) = cands.iter().find(|c| c.oid == found.oid) {
+            // Named arguments: the declared types by call position.
+            let mut declared = cand.arg_types.clone();
+            for (param, arg) in found.arg_order.iter().enumerate() {
+                if let (Some(slot), Some(t)) = (declared.get_mut(*arg), cand.arg_types.get(param)) {
+                    *slot = *t;
+                }
+            }
+            polymorphic::check_pseudo_anyarray_input(&call.arg_types, &declared, cand.ret)?;
+        }
+    }
+    Ok(found)
 }
 
 /// `pg_catalog.<name>(args)` through [`resolve_and_build_call`].

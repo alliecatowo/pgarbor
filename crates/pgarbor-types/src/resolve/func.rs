@@ -357,7 +357,6 @@ pub fn resolve_function(env: &dyn TypeEnv, call: &FuncCall, candidates: &[FuncCa
     // With omitted arguments the types of their defaults take part too (PG `ParseFuncOrColumn`),
     // and only the binder has the default expressions: it enforces consistency then.
     let (mut coerce_to, ret) = if needs_poly && e.ndef == 0 {
-        polymorphic::check_pseudo_anyarray_input(&call.arg_types, &e.args, c.ret)?;
         polymorphic::enforce_generic_type_consistency(env, &call.arg_types, &e.args, c.ret)?
     } else {
         (e.args.clone(), c.ret)
