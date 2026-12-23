@@ -84,7 +84,9 @@ fn lookup_agg_function(env: &CatalogEnv, name: &QName, input: &[Oid], variadic: 
         name: name.name.clone(),
         arg_types: input.to_vec(),
         arg_names: vec![None; input.len()],
-        variadic_keyword: false,
+        // PG passes `expand_variadic = false`: a VARIADIC support function is matched by its array
+        // parameter. A VARIADIC "any" aggregate hands its arguments on as they are.
+        variadic_keyword: variadic != oids::ANY,
     };
     let resolved = match resolve_function(env, &call, &cands) {
         Ok(r) => r,
