@@ -92,7 +92,8 @@ socket; it never touches protocol internals. The harness (`PgarborTarget`) reach
   streaming simple-query API. Until then `copy::install` returns `0A000` and a `COPY` inside a multi-statement string cannot interleave
   correctly.
 * Simple Query results are fully materialized by `Session::simple_query_raw` (no row streaming).
-* Client encodings other than UTF-8 are not converted.
+* Non-ASCII text in the multibyte client encodings other than UTF-8 is `0A000`; see
+  `contracts/amendments/pgarbor-catalog-database-locales.md`.
 * A blocked `read` cannot be woken by the NotifyHub waker; notification latency is bounded by the poll interval.
 * One listener serves one branch; reaching another branch needs another listener (CLI `branch exec` automates this).
 

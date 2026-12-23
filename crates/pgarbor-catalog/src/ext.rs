@@ -942,9 +942,28 @@ impl CatalogEnv {
             self.snapshot().user_access_methods().into_iter().find(|a| a.oid == oid).map(|a| a.name)
         })
     }
-    /// Access method name by OID.
-    pub fn access_method_name(&self, oid: Oid) -> Option<&'static str> {
-        builtin::ACCESS_METHODS.iter().find(|a| a.oid == oid).map(|a| a.name)
+
+    /// Whether access method `oid` is a table access method: `heap` or a user-defined one.
+    pub fn is_table_access_method(&self, oid: Oid) -> bool {
+        oid == 2 || self.snapshot().user_access_methods().iter().any(|a| a.oid == oid && !a.index)
+    }
+    /// PG `check_default_table_access_method`: what `SET default_table_access_method` accepts.
+    pub fn check_default_table_access_method(&self, name: &str) -> Result<()> {
+        let refused = |detail: String| {
+            let message = format!("invalid value for parameter \"default_table_access_method\": \"{name}\"");
+            PgError::new(SqlState::INVALID_PARAMETER_VALUE, message).with_detail(detail)
+        };
+        if name.is_empty() {
+            return Err(refused("\"default_table_access_method\" cannot be empty.".to_string()));
+        }
+        match self.access_method_oid(name) {
+            None => Err(refused(format!("Table access method \"{name}\" does not exist."))),
+            Some(oid) if self.is_table_access_method(oid) => Ok(()),
+            Some(_) => Err(PgError::new(
+                SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                format!("access method \"{name}\" is not of type TABLE"),
+            )),
+        }
     }
 
     // -------------------------------------------------------------- operator families / classes
@@ -1111,15 +1130,17 @@ impl CatalogEnv {
         self.snapshot().collation_info(oid)
     }
 
-    /// Collation usable with the database encoding (UTF8) named `name` in `ns`.
+    /// Collation usable with the database encoding named `name` in `ns`.
     pub fn collation_in_ns(&self, ns: Oid, name: &str) -> Option<Oid> {
-        let usable = |enc: i32| enc == -1 || enc == builtin::UTF8_ENCODING;
+        let encoding = self.database_encoding();
+        let icu = crate::ddl::locale::icu_supports_encoding(encoding);
+        let usable = |provider: u8, of: i32| if of == -1 { provider != b'i' || icu } else { of == encoding };
         if ns == builtin::PG_CATALOG_NAMESPACE {
-            if let Some(c) = self.snapshot().builtin_collations().find(|c| c.name == name && usable(c.encoding)) {
+            if let Some(c) = self.snapshot().builtin_collations().find(|c| c.name == name && usable(c.provider, c.encoding)) {
                 return Some(c.oid);
             }
         }
-        self.snapshot().user_collations().find(|c| c.namespace == ns && c.name == name && usable(c.encoding)).map(|c| c.oid)
+        self.snapshot().user_collations().find(|c| c.namespace == ns && c.name == name && usable(c.provider, c.encoding)).map(|c| c.oid)
     }
 
     /// PG `CollationIsVisible`.
@@ -1306,7 +1327,7 @@ impl CatalogEnv {
     /// PG `getOpFamilyDescription`: `operator family x for access method btree`.
     pub fn opfamily_description(&self, oid: Oid) -> Option<String> {
         let f = self.opfamily_info(oid)?;
-        let am = self.access_method_name(f.method).unwrap_or("?");
+        let am = self.access_method_display_name(f.method)?;
         Some(format!("operator family {} for access method {am}", self.format_opfamily(oid)?))
     }
 
@@ -1352,7 +1373,8 @@ pub fn describe_ext(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Opt
         ObjClass::OpClass => match env.opclass_info(oid) {
             Some(c) => env
                 .format_opclass(oid)
-                .map(|n| format!("operator class {n} for access method {}", env.access_method_name(c.method).unwrap_or("?"))),
+                .zip(env.access_method_display_name(c.method))
+                .map(|(n, am)| format!("operator class {n} for access method {am}")),
             None => None,
         },
         ObjClass::OpFamily => env.opfamily_description(oid),

@@ -32,9 +32,13 @@ pub fn implied_by(quals: &[BoundExpr], clause: &BoundExpr) -> bool {
     }
     quals.iter().any(|q| match &q.kind {
         ExprKind::Bool(b) if b.op == BoolOp::And => implied_by(&b.args, clause),
-        // Every arm of the OR must imply the clause on its own.
+        // Every arm of the OR must imply the clause on its own, or one arm of a clause that is an OR too.
         ExprKind::Bool(b) if b.op == BoolOp::Or => {
-            b.args.iter().all(|a| implied_by(std::slice::from_ref(a), clause))
+            let arms = match &clause.kind {
+                ExprKind::Bool(c) if c.op == BoolOp::Or => c.args.as_slice(),
+                _ => std::slice::from_ref(clause),
+            };
+            b.args.iter().all(|a| arms.iter().any(|arm| implied_by(std::slice::from_ref(a), arm)))
         }
         _ => atom_implies(q, clause),
     })

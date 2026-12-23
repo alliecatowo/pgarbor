@@ -145,7 +145,13 @@ fn a_user_access_method_works_as_its_handler() {
         "CREATE UNIQUE INDEX t_id ON public.t USING tree2 (id)"
     );
     assert_eq!(column(&mut s, "SELECT v FROM t WHERE id = 2"), "a");
-    assert_eq!(failure(&mut s, "DROP ACCESS METHOD tree2").0, "2BP01");
+    let error = s.simple_query("DROP ACCESS METHOD tree2").err().expect("the index needs the class");
+    assert_eq!(error.sqlstate.code(), "2BP01");
+    assert_eq!(error.message, "cannot drop access method tree2 because other objects depend on it");
+    assert_eq!(
+        error.detail.as_deref(),
+        Some("index t_id depends on operator class int4_tree2 for access method tree2")
+    );
     run(&mut s, "DROP ACCESS METHOD tree2 CASCADE");
     assert_eq!(column(&mut s, "SELECT count(*)::text FROM pg_class WHERE relname = 't_id'"), "0");
 }
@@ -194,8 +200,22 @@ fn on_conflict_waits_for_the_row_without_the_index_lock() {
     assert_eq!(insert_against_a_locked_row("DELETE FROM t WHERE id = 1", update), "50:-3");
     // A new key frees the old one.
     assert_eq!(insert_against_a_locked_row("UPDATE t SET v = 100 WHERE id = 1", update), "1:100 50:-3");
-    let nothing = "INSERT INTO t VALUES (50, -3) ON CONFLICT DO NOTHING";
-    assert_eq!(insert_against_a_locked_row("INSERT INTO t VALUES (9, 100)", nothing), "1:3 9:100");
+    // DO NOTHING leaves the conflicting row unlocked, so it does not wait for the holder of its lock.
+    let db = Database::in_memory().expect("database");
+    let mut a = session(&db);
+    run(&mut a, ABS_CLASS);
+    run(&mut a, "DELETE FROM t WHERE id = 6; CREATE UNIQUE INDEX t_abs ON t (v abs_ops)");
+    run(&mut a, "BEGIN; SELECT * FROM t WHERE id = 1 FOR UPDATE");
+    thread::scope(|threads| {
+        let skipped = threads.spawn(|| {
+            let mut b = session(&db);
+            run(&mut b, "SET lock_timeout = '1s'");
+            run(&mut b, "INSERT INTO t VALUES (50, -3) ON CONFLICT DO NOTHING");
+        });
+        skipped.join().expect("the insert that skips");
+    });
+    run(&mut a, "COMMIT");
+    assert_eq!(column(&mut a, "SELECT id::text FROM t WHERE abs(v) = 3"), "1");
 }
 
 /// An insert that waits for the writer removing a key of one unique index must not keep other writers
@@ -544,4 +564,94 @@ fn a_key_is_compared_past_a_run_of_nulls() {
         CREATE TABLE t (v int4); CREATE INDEX ON t (v o);
         INSERT INTO t SELECT NULL FROM generate_series(1, 300); INSERT INTO t VALUES (1)");
     assert_eq!(failure(&mut s, "INSERT INTO t VALUES (100)").0, "P0001");
+}
+
+#[test]
+fn an_exclusion_constraint_depends_on_what_its_index_uses() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db);
+    run(
+        &mut s,
+        "CREATE ACCESS METHOD hash2 TYPE INDEX HANDLER hashhandler;
+         CREATE OPERATOR CLASS int4_hash2 DEFAULT FOR TYPE int4 USING hash2 AS OPERATOR 1 =, FUNCTION 1 hashint4(int4);
+         CREATE FUNCTION positive(int4) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT $1 > 0';
+         CREATE TABLE ex (id int4, n int4, CONSTRAINT ex_id EXCLUDE USING hash2 (id WITH =) WHERE (positive(n)))",
+    );
+    let detail = |s: &mut Session, sql: &str| s.simple_query(sql).err().and_then(|e| e.detail).unwrap_or_default();
+    assert_eq!(
+        detail(&mut s, "DROP ACCESS METHOD hash2"),
+        "constraint ex_id on table ex depends on operator class int4_hash2 for access method hash2"
+    );
+    assert_eq!(
+        detail(&mut s, "DROP FUNCTION positive(int4)"),
+        "constraint ex_id on table ex depends on function positive(integer)"
+    );
+    let left = "SELECT count(*)::text FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid WHERE c.relname = 'ex_id'";
+    assert_eq!(detail(&mut s, "ALTER TABLE ex DROP COLUMN n"), "constraint ex_id on table ex depends on column n of table ex");
+    run(&mut s, "BEGIN; ALTER TABLE ex DROP COLUMN n CASCADE");
+    assert_eq!(column(&mut s, left), "0");
+    run(&mut s, "ROLLBACK; DROP ACCESS METHOD hash2 CASCADE");
+    assert_eq!(column(&mut s, left), "0");
+    run(&mut s, "INSERT INTO ex VALUES (1, 1), (1, 1)");
+}
+
+#[test]
+fn an_index_has_the_properties_of_the_handler_and_its_classes() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db);
+    run(
+        &mut s,
+        "CREATE ACCESS METHOD gist2 TYPE INDEX HANDLER gisthandler;
+         CREATE TABLE t (id int4, p point, shape polygon);
+         CREATE INDEX t_gist ON t USING gist (shape, p) INCLUDE (id);
+         CREATE INDEX t_sp ON t USING spgist (shape) INCLUDE (id)",
+    );
+    let am = "SELECT string_agg(coalesce(pg_indexam_has_property(a.oid, p)::text, '-'), ' ')
+              FROM pg_am a, unnest(ARRAY['can_order', 'can_unique', 'CAN_multi_col', 'can_exclude', 'can_include', 'index_scan']) p
+              WHERE amname = 'gist2'";
+    assert_eq!(column(&mut s, am), "false false true true true -");
+    let columns = "SELECT string_agg(coalesce(pg_index_column_has_property(i::regclass, k, p)::text, '-'), ' ' ORDER BY i, k, p)
+                   FROM unnest(ARRAY['t_gist', 't_sp']) i, generate_series(0, 3) k,
+                        unnest(ARRAY['distance_orderable', 'returnable', 'search_nulls']) p";
+    assert_eq!(column(&mut s, columns), "- - - true false true true true true - - - - - - true false true - true - - - -");
+}
+
+#[test]
+fn only_a_default_btree_becomes_a_key() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db);
+    run(
+        &mut s,
+        "CREATE ACCESS METHOD tree2 TYPE INDEX HANDLER bthandler;
+         CREATE OPERATOR CLASS int4_tree2 DEFAULT FOR TYPE int4 USING tree2 AS
+             OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, FUNCTION 1 btint4cmp(int4, int4);
+         CREATE TABLE t (id int4, v text, c varchar(9) COLLATE \"C\");
+         CREATE UNIQUE INDEX other ON t USING tree2 (id);
+         CREATE UNIQUE INDEX pattern ON t (v text_pattern_ops);
+         CREATE UNIQUE INDEX collated ON t (v COLLATE \"C\");
+         CREATE UNIQUE INDEX plain ON t (id, v, c)",
+    );
+    let refused = |s: &mut Session, index: &str| failure(s, &format!("ALTER TABLE t ADD UNIQUE USING INDEX {index}"));
+    assert_eq!(refused(&mut s, "other"), ("42809".to_string(), "index \"other\" is not a btree".to_string()));
+    for index in ["pattern", "collated"] {
+        let message = format!("index \"{index}\" column number 1 does not have default sorting behavior");
+        assert_eq!(refused(&mut s, index), ("42809".to_string(), message));
+    }
+    run(&mut s, "ALTER TABLE t ADD PRIMARY KEY USING INDEX plain");
+}
+
+#[test]
+fn a_method_of_the_wrong_kind_is_refused() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db);
+    run(&mut s, "CREATE ACCESS METHOD heap2 TYPE TABLE HANDLER heap_tableam_handler");
+    let class = "CREATE OPERATOR CLASS c FOR TYPE int4 USING heap2 AS OPERATOR 1 <";
+    let expected = |name: &str, kind: &str| ("55000".to_string(), format!("access method \"{name}\" is not of type {kind}"));
+    assert_eq!(failure(&mut s, class), expected("heap2", "INDEX"));
+    assert_eq!(failure(&mut s, "SET default_table_access_method = btree"), expected("btree", "TABLE"));
+    let missing = "invalid value for parameter \"default_table_access_method\": \"nope\"".to_string();
+    for sql in ["SET default_table_access_method = nope", "SELECT set_config('default_table_access_method', 'nope', false)"] {
+        assert_eq!(failure(&mut s, sql), ("22023".to_string(), missing.clone()));
+    }
+    run(&mut s, "SET default_table_access_method = heap2");
 }

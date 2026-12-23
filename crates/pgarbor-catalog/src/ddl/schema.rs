@@ -17,11 +17,16 @@
 //!   `information_schema`: they are builtin (not in the persisted data): 42501
 //!   `permission denied: "pg_catalog" is a system catalog` (`errors::system_catalog_permission`).
 use crate::acl::{aclnewowner, effective_acl, has_privilege, AclObject, RoleGraph};
+use crate::builtin;
+use crate::ddl::locale;
 use crate::ddl::spec::{ExprRewriter, NameChange};
 use crate::model::*;
 use crate::snapshot::CatalogSnapshot;
 use crate::txn::CatalogTxn;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_types::text::collate::TextCollation;
+use pgarbor_types::text::encoding::is_supported_server_encoding;
+use pgarbor_types::text::icu_rules::{self, RuleCheck};
 
 /// PG `IsReservedName`: names with the `pg_` prefix belong to the system.
 fn is_reserved_name(name: &str) -> bool {
@@ -102,62 +107,143 @@ pub struct NewDatabase<'a> {
     pub name: &'a str,
     pub owner: Option<&'a str>,
     pub template: Option<&'a str>,
-    pub encoding: Option<&'a str>,
-    pub locale: Option<&'a str>,
+    /// `pg_enc` number of a server encoding.
+    pub encoding: Option<i32>,
     pub lc_collate: Option<&'a str>,
     pub lc_ctype: Option<&'a str>,
+    /// Locale of the builtin or ICU provider.
+    pub locale: Option<&'a str>,
+    /// `BUILTIN_LOCALE` was given.
+    pub is_builtin_locale: bool,
+    /// `ICU_LOCALE` was given.
+    pub is_icu_locale: bool,
+    pub icu_rules: Option<&'a str>,
+    /// `pg_database.datlocprovider`.
+    pub locale_provider: Option<u8>,
+    pub collation_version: Option<&'a str>,
     pub connection_limit: i32,
     pub is_template: bool,
     pub allow_connections: bool,
     pub tablespace: Option<&'a str>,
+    pub strategy: Option<&'a str>,
     pub oid: Option<Oid>,
 }
 
-/// Server encodings PostgreSQL accepts, normalized (upper case, letters and digits only).
-const ENCODINGS: &[&str] = &[
-    "SQLASCII", "EUCJP", "EUCCN", "EUCKR", "EUCTW", "EUCJIS2004", "UTF8", "UNICODE", "MULEINTERNAL", "LATIN1",
-    "LATIN2", "LATIN3", "LATIN4", "LATIN5", "LATIN6", "LATIN7", "LATIN8", "LATIN9", "LATIN10", "WIN1256", "WIN1258",
-    "WIN866", "WIN874", "KOI8R", "KOI8U", "WIN1251", "WIN1252", "ISO88595", "ISO88596", "ISO88597", "ISO88598",
-    "WIN1250", "WIN1253", "WIN1254", "WIN1255", "WIN1257",
-];
-
-/// A new database keeps its template's encoding and locale. PostgreSQL lets `template0` be
-/// recreated with others, which PGArbor does not implement.
-fn check_database_locale(
-    new: &NewDatabase<'_>,
-    template_name: &str,
+/// Encoding and default collation of a database.
+#[derive(Clone, PartialEq)]
+struct DatabaseLocale {
     encoding: i32,
-    collate: &str,
-    ctype: &str,
-) -> Result<()> {
-    let differs = |what: &str, value: &str, current: &str| -> Result<()> {
-        if template_name == "template0" {
-            return Err(PgError::unimplemented("BS-6", &format!("CREATE DATABASE with a different {what}")));
+    provider: u8,
+    collate: String,
+    ctype: String,
+    locale: Option<String>,
+    icu_rules: Option<String>,
+}
+
+impl DatabaseLocale {
+    fn of(db: &Database) -> DatabaseLocale {
+        DatabaseLocale {
+            encoding: db.encoding,
+            provider: db.locale_provider,
+            collate: db.collate.clone(),
+            ctype: db.ctype.clone(),
+            locale: db.locale.clone(),
+            icu_rules: db.icu_rules.clone(),
         }
-        Err(PgError::new(
-            SqlState::INVALID_PARAMETER_VALUE,
-            format!("new {what} ({value}) is incompatible with the {what} of the template database ({current})"),
-        )
-        .with_hint(format!("Use the same {what} as in the template database, or use template0 as template.")))
+    }
+
+    fn actual_version(&self) -> Option<String> {
+        locale::actual_collation_version(self.provider, Some(&self.collate), self.locale.as_deref())
+    }
+
+    /// Only `template0` holds nothing that depends on its encoding or its locale, so a copy of another
+    /// template keeps them.
+    fn check_same_as_template(&self, template: &DatabaseLocale) -> Result<()> {
+        let provider = |p: u8| match p {
+            b'b' => "builtin",
+            b'i' => "icu",
+            _ => "libc",
+        };
+        let encoding = crate::ext::encoding_name;
+        let differs = |what: &str, verb: &str, new: &str, old: &str| {
+            PgError::new(
+                SqlState::INVALID_PARAMETER_VALUE,
+                format!("new {what} ({new}) {verb} incompatible with the {what} of the template database ({old})"),
+            )
+            .with_hint(format!("Use the same {what} as in the template database, or use template0 as template."))
+        };
+        if self.encoding != template.encoding {
+            return Err(differs("encoding", "is", encoding(self.encoding), encoding(template.encoding)));
+        }
+        if self.collate != template.collate {
+            return Err(differs("collation", "is", &self.collate, &template.collate));
+        }
+        if self.ctype != template.ctype {
+            return Err(differs("LC_CTYPE", "is", &self.ctype, &template.ctype));
+        }
+        if self.provider != template.provider {
+            let (new, old) = (provider(self.provider), provider(template.provider));
+            return Err(PgError::new(
+                SqlState::INVALID_PARAMETER_VALUE,
+                format!("new locale provider ({new}) does not match locale provider of the template database ({old})"),
+            )
+            .with_hint("Use the same locale provider as in the template database, or use template0 as template."));
+        }
+        if self.provider == b'i' {
+            let (new, old) = (self.locale.as_deref().unwrap_or_default(), template.locale.as_deref().unwrap_or_default());
+            if new != old {
+                return Err(differs("ICU locale", "is", new, old));
+            }
+            let (new, old) =
+                (self.icu_rules.as_deref().unwrap_or_default(), template.icu_rules.as_deref().unwrap_or_default());
+            if new != old {
+                return Err(differs("ICU collation rules", "are", new, old));
+            }
+        }
+        Ok(())
+    }
+
+    /// 0A000 for the databases PostgreSQL creates and PGArbor cannot run.
+    fn check_supported(&self) -> Result<()> {
+        if !is_supported_server_encoding(self.encoding) {
+            let encoding = crate::ext::encoding_name(self.encoding);
+            return Err(PgError::unimplemented("BS-6", format!("CREATE DATABASE with encoding \"{encoding}\"")));
+        }
+        match self.provider {
+            b'c' if self.collate != "C" && !self.collate.starts_with("C.") => {
+                Err(PgError::unimplemented("BS-6", format!("CREATE DATABASE with the libc collation \"{}\"", self.collate)))
+            }
+            // Refuses the locales and rules that comparisons could not follow.
+            b'i' => {
+                let locale = self.locale.as_deref().unwrap_or_default();
+                let rules = self.icu_rules.as_deref();
+                let root = matches!(locale, "" | "und" | "root");
+                let tailored = rules.filter(|r| matches!(icu_rules::check(r, root), RuleCheck::Tailoring));
+                TextCollation::open(locale, tailored, true).map(drop)
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// A template whose default collation has changed since it was made may hold indexes in the old order.
+fn check_template_version(name: &str, recorded: &str, actual: Option<String>) -> Result<()> {
+    let Some(actual) = actual else {
+        let e = format!("template database \"{name}\" has a collation version, but no actual collation version could be determined");
+        return Err(PgError::new(SqlState::INTERNAL_ERROR, e));
     };
-    if let Some(e) = new.encoding {
-        let n: String = e.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_ascii_uppercase();
-        let numeric = e.parse::<i32>().ok();
-        if numeric.is_none() && !ENCODINGS.contains(&n.as_str()) {
-            return Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("{e} is not a valid encoding name")));
-        }
-        let same = numeric.map_or((n == "UTF8" || n == "UNICODE") && encoding == 6, |v| v == encoding);
-        if !same {
-            differs("encoding", e, if encoding == 6 { "UTF8" } else { "SQL_ASCII" })?;
-        }
+    if actual == recorded {
+        return Ok(());
     }
-    if let Some(v) = new.lc_collate.or(new.locale).filter(|v| *v != collate) {
-        differs("collation", v, collate)?;
-    }
-    if let Some(v) = new.lc_ctype.or(new.locale).filter(|v| *v != ctype) {
-        differs("LC_CTYPE", v, ctype)?;
-    }
-    Ok(())
+    let quoted = pgarbor_types::text::format::quote_identifier(name)?;
+    let e = format!("template database \"{name}\" has a collation version mismatch");
+    Err(PgError::new(SqlState::INTERNAL_ERROR, e)
+        .with_detail(format!(
+            "The template database was created using collation version {recorded}, but the operating system provides version {actual}."
+        ))
+        .with_hint(format!(
+            "Rebuild all objects in the template database that use the default collation and run ALTER DATABASE {quoted} REFRESH COLLATION VERSION, or build PostgreSQL with the right library version."
+        )))
 }
 
 /// Apply `name=value` / removal to a per-database settings list (PG `AlterSetting`): an existing
@@ -353,9 +439,6 @@ impl<'a> CatalogTxn<'a> {
         let current = self.current_user();
         let session_db = self.session_database()?;
 
-        if let Some(t) = new.tablespace.filter(|t| *t != "pg_default") {
-            return Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("tablespace \"{t}\" does not exist")));
-        }
         let owner = match new.owner {
             Some(name) => {
                 snap.role_by_name(name)
@@ -385,17 +468,42 @@ impl<'a> CatalogTxn<'a> {
                 format!("permission denied to copy database \"{template_name}\""),
             ));
         }
+        if let Some(s) = new.strategy {
+            if !s.eq_ignore_ascii_case("wal_log") && !s.eq_ignore_ascii_case("file_copy") {
+                let e = PgError::new(
+                    SqlState::INVALID_PARAMETER_VALUE,
+                    format!("invalid create database strategy \"{s}\""),
+                );
+                return Err(e.with_hint("Valid strategies are \"wal_log\" and \"file_copy\"."));
+            }
+        }
         let pristine = !self.data.databases.contains_key(&template.oid);
-        let (encoding, collate, ctype) = (template.encoding, template.collate.clone(), template.ctype.clone());
-        let (provider, locale, template_oid) =
-            (template.locale_provider, template.locale.clone(), template.oid);
-        check_database_locale(new, template_name, encoding, &collate, &ctype)?;
+        let template_oid = template.oid;
+        let superuser = graph.is_superuser(current);
+        let inherited = DatabaseLocale::of(template);
+        let settings = self.new_database_locale(new, &inherited, superuser)?;
+        if template_name != "template0" {
+            settings.check_same_as_template(&inherited)?;
+        }
+        if let (Some(recorded), None) = (&template.coll_version, new.collation_version) {
+            check_template_version(template_name, recorded, inherited.actual_version())?;
+        }
+        let version = new.collation_version.map(str::to_string).or_else(|| template.coll_version.clone());
+        let coll_version = version.or_else(|| settings.actual_version());
+        if let Some(t) = new.tablespace.filter(|t| *t != "pg_default") {
+            if t == "pg_global" {
+                let e = "pg_global cannot be used as default tablespace";
+                return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, e));
+            }
+            return Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("tablespace \"{t}\" does not exist")));
+        }
         if snap.database_by_name(new.name).is_some() {
             return Err(PgError::new(
                 SqlState::DUPLICATE_DATABASE,
                 format!("database \"{}\" already exists", new.name),
             ));
         }
+        settings.check_supported()?;
         let oid = match new.oid {
             Some(oid) => {
                 if let Some(other) = snap.database(oid) {
@@ -412,19 +520,92 @@ impl<'a> CatalogTxn<'a> {
             oid,
             name: new.name.to_string(),
             owner,
-            encoding,
-            locale_provider: provider,
+            encoding: settings.encoding,
+            locale_provider: settings.provider,
             is_template: new.is_template,
             allow_conn: new.allow_connections,
             conn_limit: new.connection_limit,
-            collate,
-            ctype,
-            locale,
+            collate: settings.collate,
+            ctype: settings.ctype,
+            locale: settings.locale,
             acl: None,
             config: Vec::new(),
             superuser_config: Vec::new(),
+            icu_rules: settings.icu_rules,
+            coll_version,
         }))?;
         Ok((oid, (!pristine).then_some(template_oid)))
+    }
+
+    /// The encoding and locale of a new database, with what its options leave out taken from the template
+    /// (PG `createdb`).
+    fn new_database_locale(
+        &mut self,
+        new: &NewDatabase<'_>,
+        template: &DatabaseLocale,
+        superuser: bool,
+    ) -> Result<DatabaseLocale> {
+        let encoding = new.encoding.unwrap_or(template.encoding);
+        let provider = new.locale_provider.unwrap_or(template.provider);
+        let inherited = new.locale.is_none();
+        let mut locale = match new.locale {
+            Some(l) => Some(l.to_string()),
+            None if provider == template.provider => template.locale.clone(),
+            None => None,
+        };
+        let hint = match provider {
+            b'b' => Some("If the locale name is specific to the builtin provider, use BUILTIN_LOCALE."),
+            b'i' => Some("If the locale name is specific to the ICU provider, use ICU_LOCALE."),
+            _ => None,
+        };
+        let libc = |parameter: &str, name: &str| {
+            locale::libc_locale(name).map(str::to_string).ok_or_else(|| {
+                let e = PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("invalid {parameter} locale name: \"{name}\""));
+                match hint {
+                    Some(hint) => e.with_hint(hint),
+                    None => e,
+                }
+            })
+        };
+        let collate = libc("LC_COLLATE", new.lc_collate.unwrap_or(&template.collate))?;
+        let ctype = libc("LC_CTYPE", new.lc_ctype.unwrap_or(&template.ctype))?;
+        locale::check_libc_encoding(encoding, &collate, &ctype, superuser)?;
+
+        let misplaced = |what: &str, provider: &str| {
+            let e = format!("{what} cannot be specified unless locale provider is {provider}");
+            PgError::new(SqlState::INVALID_OBJECT_DEFINITION, e)
+        };
+        if provider != b'b' && new.is_builtin_locale {
+            return Err(misplaced("BUILTIN_LOCALE", "builtin"));
+        }
+        if provider != b'i' && new.is_icu_locale {
+            return Err(misplaced("ICU locale", "ICU"));
+        }
+        if provider != b'i' && new.icu_rules.is_some() {
+            return Err(misplaced("ICU rules", "ICU"));
+        }
+        let missing = |options: &str| PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("{options} must be specified"));
+        match provider {
+            b'b' => {
+                let name = locale.ok_or_else(|| missing("LOCALE or BUILTIN_LOCALE"))?;
+                locale = Some(locale::builtin_locale(encoding, &name)?.to_string());
+            }
+            b'i' => {
+                if !locale::icu_supports_encoding(encoding) {
+                    let encoding = crate::ext::encoding_name(encoding);
+                    let e = format!("encoding \"{encoding}\" is not supported with ICU provider");
+                    return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, e));
+                }
+                let name = locale.ok_or_else(|| missing("LOCALE or ICU_LOCALE"))?;
+                let name = if inherited { name } else { self.icu_standard_form(name)? };
+                self.check_icu_language(&name)?;
+                locale = Some(name);
+            }
+            // The libc locale is that of `collate` and `ctype`.
+            _ => locale = None,
+        }
+        let icu_rules = new.icu_rules.map(str::to_string).or_else(|| template.icu_rules.clone());
+        Ok(DatabaseLocale { encoding, provider, collate, ctype, locale, icu_rules })
     }
 
     /// DROP DATABASE: ownership, template and current-database checks, then the row and its
@@ -518,13 +699,29 @@ impl<'a> CatalogTxn<'a> {
         })
     }
 
-    /// `ALTER DATABASE name REFRESH COLLATION VERSION`: the version of a database's collation is that of the
-    /// builtin provider, which never changes.
+    /// `ALTER DATABASE name REFRESH COLLATION VERSION`.
     // CONTRACT
     pub fn refresh_database_collation(&mut self, name: &str) -> Result<()> {
-        self.database_config_target(name, "ALTER DATABASE REFRESH COLLATION VERSION")?;
-        self.notice(PgError::notice("version has not changed"));
-        Ok(())
+        let oid = self.database_config_target(name, "ALTER DATABASE REFRESH COLLATION VERSION")?;
+        let snap = self.snapshot()?;
+        let db = snap.database(oid).ok_or_else(|| crate::errors::cache_lookup_failed("database", oid))?;
+        let actual = DatabaseLocale::of(db).actual_version();
+        // Rows older than the column have no version; they were created with the current one.
+        let recorded = db.coll_version.clone().or_else(|| actual.clone());
+        match (recorded, actual) {
+            (Some(old), Some(new)) if old != new => {
+                self.notice(PgError::notice(format!("changing version from {old} to {new}")));
+                self.update_database(oid, |d| {
+                    d.coll_version = Some(new);
+                    Ok(())
+                })
+            }
+            (Some(_), None) => Err(PgError::new(SqlState::INTERNAL_ERROR, "invalid collation version change")),
+            _ => {
+                self.notice(PgError::notice("version has not changed"));
+                Ok(())
+            }
+        }
     }
 
     /// Lookup and privilege check shared by the database-level `SET` / `RESET` forms: unknown database

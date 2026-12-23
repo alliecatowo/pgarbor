@@ -18,6 +18,7 @@ use icu_locale_core::Locale;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use unicode_normalization::char::canonical_combining_class;
 
+use super::encoding::server_bytes;
 use super::like::escape_end_error;
 use crate::catalog_data::{BuiltinCast, Volatility};
 use crate::context::{CompositeField, EnumLabel, RegKind, TypeEnv};
@@ -30,6 +31,8 @@ use crate::registry::TypeInfo;
 pub enum TextOrder<'a> {
     /// By code point: the `builtin` and `libc` collations, whose locale is `C` or `C.UTF-8`.
     CodePoint,
+    /// By the bytes of a database encoding, where that is not the order of the code points.
+    Bytes(i32),
     Icu(&'a TextCollation),
     /// The inputs' implicit collations conflict: comparing two strings is an error.
     Indeterminate,
@@ -39,6 +42,7 @@ impl TextOrder<'_> {
     pub fn compare(self, a: &str, b: &str) -> Result<Ordering> {
         match self {
             TextOrder::CodePoint => Ok(a.as_bytes().cmp(b.as_bytes())),
+            TextOrder::Bytes(encoding) => Ok(server_bytes(encoding, a).cmp(&server_bytes(encoding, b))),
             TextOrder::Icu(c) => Ok(c.compare(a, b)),
             TextOrder::Indeterminate => Err(indeterminate("comparison")),
         }
@@ -187,19 +191,10 @@ impl TextCollation {
 
     /// `u_strFoldCase`: full case folding, given the simple one.
     pub fn fold(&self, s: &str, simple: fn(char) -> char) -> String {
-        let mut out = String::with_capacity(s.len());
-        for c in s.chars() {
-            match c {
-                'I' if self.dotless_i() => out.push('\u{131}'),
-                '\u{130}' if self.dotless_i() => out.push('i'),
-                '\u{130}' => out.push_str("i\u{307}"),
-                '\u{1e9e}' => out.push_str("ss"),
-                // A character that folds to several is one whose uppercase has several.
-                _ if c.to_uppercase().len() > 1 => out.extend(c.to_uppercase().flat_map(char::to_lowercase)),
-                _ => out.push(simple(c)),
-            }
+        if self.dotless_i() && s.contains(['I', '\u{130}']) {
+            return full_fold(&s.replace('I', "\u{131}").replace('\u{130}', "i"), simple);
         }
-        out
+        full_fold(s, simple)
     }
 
     /// Bytes without a zero byte that order like the strings do under the ICU collator alone.
@@ -232,11 +227,26 @@ fn turkic_i(s: &str) -> String {
     out
 }
 
+/// Full case folding, given the simple one.
+pub(super) fn full_fold(s: &str, simple: fn(char) -> char) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\u{130}' => out.push_str("i\u{307}"),
+            '\u{1e9e}' => out.push_str("ss"),
+            // A character that folds to several is one whose uppercase has several.
+            _ if c.to_uppercase().len() > 1 => out.extend(c.to_uppercase().flat_map(char::to_lowercase)),
+            _ => out.push(simple(c)),
+        }
+    }
+    out
+}
+
 /// The text order of `env` when it is a nondeterministic collation.
 pub(crate) fn nondeterministic(env: &dyn TypeEnv) -> Result<Option<&TextCollation>> {
     match env.text_order() {
         TextOrder::Icu(c) if !c.deterministic => Ok(Some(c)),
-        TextOrder::Icu(_) | TextOrder::CodePoint => Ok(None),
+        TextOrder::Icu(_) | TextOrder::CodePoint | TextOrder::Bytes(_) => Ok(None),
         TextOrder::Indeterminate => Err(indeterminate("comparison")),
     }
 }
@@ -253,10 +263,11 @@ pub(crate) fn refuse_nondeterministic(env: &dyn TypeEnv, operation: &str) -> Res
 }
 
 /// Run `f` in an environment that compares text under `collation`: `env` itself when that is code point
-/// order (0 = no collation or the database default).
+/// order (0 = no collation, or one in that order).
 pub fn with_collation<R>(env: &dyn TypeEnv, collation: Oid, f: impl FnOnce(&dyn TypeEnv) -> Result<R>) -> Result<R> {
     match collation {
-        0 | oids::DEFAULT_COLLATION => f(env),
+        0 => f(env),
+        oids::DEFAULT_COLLATION if !env.database_text().icu => f(env),
         oids::INDETERMINATE_COLLATION => f(&CollatedEnv { env, collation: None }),
         _ => match env.open_collation(collation)? {
             None => f(env),
@@ -281,6 +292,12 @@ impl TypeEnv for CollatedEnv<'_> {
     }
     fn open_collation(&self, oid: Oid) -> Result<Option<Arc<TextCollation>>> {
         self.env.open_collation(oid)
+    }
+    fn database_text(&self) -> super::locale::DatabaseText {
+        self.env.database_text()
+    }
+    fn collation_ctype(&self, oid: Oid) -> super::locale::Ctype {
+        self.env.collation_ctype(oid)
     }
     fn record_shapes(&self) -> &crate::anon_record::RecordShapes {
         self.env.record_shapes()

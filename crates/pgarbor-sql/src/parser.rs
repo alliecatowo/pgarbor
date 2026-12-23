@@ -57,6 +57,8 @@ use std::sync::Arc;
 
 use pgarbor_common::stack::borrowed;
 use pgarbor_common::{PgError, Result};
+use pgarbor_types::text::encoding::{unicode_to_server, UTF8};
+use crate::binder::literal::decode_escape_string;
 use sqlparser::ast::{AlterTableOperation, ColumnOption, Expr, GeneratedAs, GeneratedExpressionMode, Statement};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
@@ -194,17 +196,19 @@ pub struct Lexing {
     pub escape_string_warning: bool,
     /// `backslash_quote` other than `off`: `\'` may stand for a quote.
     pub backslash_quote: bool,
+    /// `pg_enc` number of the database encoding, which may lack the character of a Unicode escape.
+    pub encoding: i32,
 }
 
 impl Default for Lexing {
     fn default() -> Self {
-        Lexing { standard_conforming_strings: true, escape_string_warning: true, backslash_quote: true }
+        Lexing { standard_conforming_strings: true, escape_string_warning: true, backslash_quote: true, encoding: UTF8 }
     }
 }
 
 /// [`parse`] for a query string sent by a client; lexer warnings are appended to `warnings`.
 pub fn parse_client(sql: &str, lexing: Lexing, warnings: &mut Vec<PgError>) -> Result<Vec<RawStatement>> {
-    let src = Arc::new(SourceMap::new(sql));
+    let src = Arc::new(SourceMap::new(sql).with_encoding(lexing.encoding));
     let tokens = tokenize_client(sql, &src, lexing, warnings)?;
     parse_ranges(src, &tokens, split_statements(&tokens))
 }
@@ -259,11 +263,41 @@ pub(crate) fn parse_routine_body_form(sql: &str) -> Result<(RoutineBody, Arc<Sou
     Ok((body, src))
 }
 
+/// The values of the `E''` strings that were masked for the tokenizer, decoded from the source as PostgreSQL's lexer
+/// does.
+fn decode_masked_strings(tokens: &mut [TokenWithSpan], masked: &str, src: &SourceMap) -> Result<()> {
+    for t in tokens {
+        if !matches!(t.token, Token::EscapedStringLiteral(_)) {
+            continue;
+        }
+        let (start, end) = token_bytes(src, &t.span)?;
+        let source = src.slice(start, end);
+        if masked.get(start..end) != Some(source) {
+            let body = source.get(2..source.len().saturating_sub(1)).unwrap_or_default();
+            // PostgreSQL gives no position for bytes that are not text in the encoding.
+            let value = decode_escape_string(body, src.encoding(), Some(src.pos_of_byte(start))).map_err(|mut e| {
+                if e.sqlstate == pgarbor_common::SqlState::CHARACTER_NOT_IN_REPERTOIRE {
+                    e.position = None;
+                }
+                e
+            })?;
+            t.token = Token::EscapedStringLiteral(value);
+        }
+    }
+    Ok(())
+}
+
 fn tokenize_batch(sql: &str, src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
     let masked = crate::legacy_strings::mask_continued_escapes(sql);
     let sql = masked.as_deref().unwrap_or(sql);
     // Step 2: tokenize the whole string once; locations are absolute in `sql`.
-    let tokenize = |text: &str| crate::operator_cuts::tokenize(text, src);
+    let tokenize = |text: &str| -> Result<Vec<TokenWithSpan>> {
+        let mut tokens = crate::operator_cuts::tokenize(text, src)?;
+        if masked.is_some() {
+            decode_masked_strings(&mut tokens, sql, src)?;
+        }
+        Ok(tokens)
+    };
     // sqlparser's `@-` branch consumes the character after the operator, or fails on it. Lex those
     // places as `^-` (two one-character tokens); `spell_operator_runs` reads the real name from the
     // source text.
@@ -2370,15 +2404,8 @@ fn unicode_escapes(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<Toke
         // reports offsets in that text.
         let body = continued.map_or_else(|| raw.get(open..raw.len().saturating_sub(1)).unwrap_or_default().to_string(), |parts| parts.concat());
         let body = body.replace([quote, quote].iter().collect::<String>().as_str(), &quote.to_string());
-        let text = decode_unicode_escapes(&body, escape).map_err(|(problem, at)| {
-            let pos = Some(src.pos_of_byte(start + open + at));
-            let err = diag::syntax(problem, pos);
-            if problem == INVALID_UNICODE_ESCAPE {
-                err.with_hint("Unicode escapes must be \\XXXX or \\+XXXXXX.")
-            } else {
-                err
-            }
-        })?;
+        let text = decode_unicode_escapes(&body, escape, src.encoding())
+            .map_err(|(error, at)| diag::with_position(error, Some(src.pos_of_byte(start + open + at))))?;
         let token = if is_string {
             Token::SingleQuotedString(text)
         } else {
@@ -2395,7 +2422,7 @@ const INVALID_UNICODE_ESCAPE: &str = "invalid Unicode escape";
 /// Decode the escapes of the text of a `U&` literal (surrogate pairs combine into one character). An error
 /// carries the byte offset PostgreSQL reports: the escape itself, or the place where the second half of a
 /// surrogate pair is missing.
-fn decode_unicode_escapes(body: &str, escape: char) -> std::result::Result<String, (&'static str, usize)> {
+fn decode_unicode_escapes(body: &str, escape: char, encoding: i32) -> std::result::Result<String, (PgError, usize)> {
     const PAIR: &str = "invalid Unicode surrogate pair";
     const VALUE: &str = "invalid Unicode escape value";
     let chars: Vec<(usize, char)> = body.char_indices().collect();
@@ -2410,7 +2437,7 @@ fn decode_unicode_escapes(body: &str, escape: char) -> std::result::Result<Strin
         let doubled = c == escape && chars.get(i + 1).is_some_and(|&(_, next)| next == c);
         if c != escape || doubled {
             if high.is_some() {
-                return Err((PAIR, at));
+                return Err((diag::syntax(PAIR, None), at));
             }
             out.push(c);
             i += if doubled { 2 } else { 1 };
@@ -2418,24 +2445,28 @@ fn decode_unicode_escapes(body: &str, escape: char) -> std::result::Result<Strin
         }
         let long = chars.get(i + 1).is_some_and(|&(_, next)| next == '+');
         let (from, n) = if long { (i + 2, 6) } else { (i + 1, 4) };
-        let code = hex(from, n).ok_or((INVALID_UNICODE_ESCAPE, at))?;
+        let code = hex(from, n).ok_or_else(|| {
+            let hint = "Unicode escapes must be \\XXXX or \\+XXXXXX.";
+            (diag::syntax(INVALID_UNICODE_ESCAPE, None).with_hint(hint), at)
+        })?;
         if code == 0 || code > 0x10FFFF {
-            return Err((VALUE, at));
+            return Err((diag::syntax(VALUE, None), at));
         }
         i = from + n;
         let code = match (high.take(), code) {
             (Some(h), 0xDC00..=0xDFFF) => 0x10000 + ((h - 0xD800) << 10) + (code - 0xDC00),
-            (Some(_), _) | (None, 0xDC00..=0xDFFF) => return Err((PAIR, at)),
+            (Some(_), _) | (None, 0xDC00..=0xDFFF) => return Err((diag::syntax(PAIR, None), at)),
             (None, 0xD800..=0xDBFF) => {
                 high = Some(code);
                 continue;
             }
             (None, _) => code,
         };
-        out.push(char::from_u32(code).ok_or((VALUE, at))?);
+        let c = char::from_u32(code).ok_or_else(|| (diag::syntax(VALUE, None), at))?;
+        out.push(unicode_to_server(encoding, c).map_err(|e| (e, at))?);
     }
     match high {
-        Some(_) => Err((PAIR, body.len())),
+        Some(_) => Err((diag::syntax(PAIR, None), body.len())),
         None => Ok(out),
     }
 }

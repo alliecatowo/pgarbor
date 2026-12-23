@@ -380,6 +380,26 @@ impl<'a> Text<'a> {
     }
 }
 
+/// [`parse`] in a database with `encoding`. The libc locale of a single-byte database is `C`, in which only
+/// ASCII characters are letters.
+pub fn parse_in(encoding: i32, input: &str) -> Vec<Token<'_>> {
+    if input.is_ascii() || encoding == crate::text::encoding::UTF8 {
+        return parse(input);
+    }
+    // Blanks of the same length keep the offsets.
+    let blank = |c: char| match c.len_utf8() {
+        1 => c,
+        2 => '\u{a0}',
+        3 => '\u{2003}',
+        _ => '\u{f0000}',
+    };
+    let masked: String = input.chars().map(blank).collect();
+    let offset = |token: &Token| token.text.as_ptr() as usize - masked.as_ptr() as usize;
+    let tokens = parse(&masked);
+    let own = |t: &Token| Some(Token { kind: t.kind, text: input.get(offset(t)..offset(t) + t.text.len())? });
+    tokens.iter().filter_map(own).collect()
+}
+
 /// Split `input` into tokens. Hyphenated words and URLs yield the whole followed by their parts.
 pub fn parse(input: &str) -> Vec<Token<'_>> {
     let t = Text::new(input);

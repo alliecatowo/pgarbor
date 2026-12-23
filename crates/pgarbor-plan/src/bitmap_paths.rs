@@ -1,0 +1,377 @@
+//! Bitmap scans that search btree indexes, one or several of them (PG `indxpath.c`: `generate_bitmap_or_paths`,
+//! `choose_bitmap_and`; `createplan.c`: `create_bitmap_subplan`).
+//!
+//! * [`best`] collects a search per index with a matching condition, and a `BitmapOr` per OR whose arms all have an
+//!   index. Conditions next to the OR help to search for each arm.
+//! * [`choose_and`] then takes the cheapest of them, or a `BitmapAnd` of several if reading fewer rows of the table
+//!   pays for the additional searches.
+//! * An arm may use an index of another method than btree (`crate::bitmap`); such a search does not take part in a
+//!   `BitmapAnd`, since its costs are only a guess.
+use pgarbor_catalog::model::IndexMethod;
+use pgarbor_catalog::{CatalogEnv, Index};
+use pgarbor_common::{Oid, Result};
+use pgarbor_sql::ir::{BoolOp, BoundExpr, ExprKind, OpRef};
+use pgarbor_sql::predicate::implied_by;
+use pgarbor_types::catalog_data::Volatility;
+
+use crate::bitmap::{bitmap_out, search_for, Searched};
+use crate::context::PlannerState;
+use crate::cost::{self, CPU_INDEX_TUPLE_COST, CPU_OPERATOR_COST, RANDOM_PAGE_COST};
+use crate::index::{self, index_ref, Candidate, IndexMatch};
+use crate::logical::LogicalScan;
+use crate::plan::{BitmapHeapScan, BitmapIndexScan, Estimate, NodeKind, OutCol, PlanNode, TableRef};
+use crate::relstats::{clamp_rows, RelEstimate};
+use crate::scan_cost::{self, Cost};
+use crate::simplify::{make_and, split_conjuncts};
+
+/// Combining two bitmaps (PG `cost_bitmap_and_node`).
+const COMBINE_COST: f64 = 100.0 * CPU_OPERATOR_COST;
+
+/// A way to find rows of a table as a bitmap.
+pub(crate) struct Path<'c> {
+    tree: Tree<'c>,
+    /// Cost of the search, without entering the rows in the bitmap.
+    total: f64,
+    /// Share of the rows of the table it finds.
+    selectivity: f64,
+}
+
+enum Tree<'c> {
+    Btree { idx: &'c Index, predicate: Vec<BoundExpr>, m: Box<IndexMatch> },
+    Other(Box<Searched>),
+    And(Vec<Path<'c>>),
+    Or(Vec<Path<'c>>),
+}
+
+impl<'c> Path<'c> {
+    fn of_index(rel: &RelEstimate, c: Candidate<'c>) -> Option<Path<'c>> {
+        if c.m.is_none() && c.predicate.is_empty() {
+            return None;
+        }
+        let m = c.m.unwrap_or_else(|| IndexMatch::whole(c.idx, &[]));
+        let search = scan_cost::btree_search(rel, c.idx, &c.predicate, Some(&m));
+        let tree = Tree::Btree { idx: c.idx, predicate: c.predicate, m: Box::new(m) };
+        Some(Path { tree, total: search.cost.total, selectivity: search.selectivity })
+    }
+
+    fn of_other_method(rel: &RelEstimate, s: Searched) -> Path<'c> {
+        let selectivity = rel.conjunction(&s.matched);
+        let total = RANDOM_PAGE_COST + clamp_rows(rel.tuples * selectivity) * CPU_INDEX_TUPLE_COST;
+        Path { tree: Tree::Other(Box::new(s)), total, selectivity }
+    }
+
+    fn all_of(rel: &RelEstimate, mut paths: Vec<Path<'c>>) -> Option<Path<'c>> {
+        if paths.len() < 2 {
+            return paths.pop();
+        }
+        let (total, selectivity) = and_cost(rel, paths.iter());
+        Some(Path { tree: Tree::And(paths), total, selectivity })
+    }
+
+    fn any_of(rel: &RelEstimate, paths: Vec<Path<'c>>) -> Path<'c> {
+        let searches: f64 = paths.iter().map(|p| p.cost(rel)).sum();
+        let combined = paths.iter().skip(1).filter(|p| matches!(p.tree, Tree::And(_) | Tree::Or(_))).count();
+        let selectivity = paths.iter().map(|p| p.selectivity).sum::<f64>().min(1.0);
+        Path { tree: Tree::Or(paths), total: searches + combined as f64 * COMBINE_COST, selectivity }
+    }
+
+    fn rows(&self, rel: &RelEstimate) -> f64 {
+        clamp_rows(rel.tuples * self.selectivity)
+    }
+
+    /// Cost of the search with the bitmap it makes (PG `cost_bitmap_tree_node`).
+    fn cost(&self, rel: &RelEstimate) -> f64 {
+        match &self.tree {
+            Tree::Btree { .. } | Tree::Other(_) => self.total + 0.1 * CPU_OPERATOR_COST * self.rows(rel),
+            Tree::And(_) | Tree::Or(_) => self.total,
+        }
+    }
+
+    /// Cost of reading the rows found, which then pass `quals`.
+    pub fn heap_cost(&self, rel: &RelEstimate, quals: &[BoundExpr]) -> Cost {
+        scan_cost::bitmap_scan(rel, self.cost(rel), self.selectivity, quals)
+    }
+
+    /// The conditions the searches answer, and the predicates of the partial indexes among them.
+    fn uses(&self) -> Vec<BoundExpr> {
+        match &self.tree {
+            Tree::Btree { predicate, m, .. } => m.matched.iter().map(|q| &q.qual).chain(predicate).cloned().collect(),
+            Tree::Other(s) => s.matched.clone(),
+            Tree::And(paths) | Tree::Or(paths) => paths.iter().flat_map(Path::uses).collect(),
+        }
+    }
+
+    fn predicates(&self) -> Vec<&BoundExpr> {
+        match &self.tree {
+            Tree::Btree { predicate, .. } => predicate.iter().collect(),
+            Tree::Other(_) => Vec::new(),
+            Tree::And(paths) | Tree::Or(paths) => paths.iter().flat_map(Path::predicates).collect(),
+        }
+    }
+
+    /// Whether the searches answer all of the conditions in [`Self::uses`], leaving none to the filter.
+    fn is_exact(&self) -> bool {
+        match &self.tree {
+            Tree::Btree { m, .. } => m.matched.iter().all(|q| q.exact),
+            Tree::Other(_) => true,
+            Tree::And(paths) | Tree::Or(paths) => paths.iter().all(Path::is_exact),
+        }
+    }
+
+    /// What is true of every row found.
+    fn proven(&self) -> Vec<BoundExpr> {
+        match &self.tree {
+            Tree::Btree { predicate, m, .. } => {
+                let exact = m.matched.iter().filter(|q| q.exact).map(|q| &q.qual);
+                exact.chain(&m.conds).chain(predicate).cloned().collect()
+            }
+            Tree::Other(s) => s.recheck.clone(),
+            Tree::And(paths) => paths.iter().flat_map(Path::proven).collect(),
+            Tree::Or(paths) => vec![BoundExpr::or_all(paths.iter().map(|p| BoundExpr::and_all(p.proven())).collect())],
+        }
+    }
+
+    /// `Recheck Cond`: the conditions as the query has them, then the parts of a partial index predicate they do not
+    /// imply. One that stays in the filter anyway is left out, except in an arm of an OR (`in_arm`).
+    fn recheck(&self, in_arm: bool) -> Vec<BoundExpr> {
+        match &self.tree {
+            Tree::Btree { predicate, m, .. } => {
+                let mut out: Vec<BoundExpr> = m.matched.iter().filter(|q| q.exact || in_arm).map(|q| q.qual.clone()).collect();
+                out.extend(predicate.iter().filter(|p| !implied_by(&m.conds, p)).cloned());
+                out
+            }
+            Tree::Other(s) => s.recheck.clone(),
+            Tree::And(paths) => {
+                let mut out: Vec<BoundExpr> = Vec::new();
+                for q in paths.iter().flat_map(|p| p.recheck(in_arm)) {
+                    if !out.contains(&q) {
+                        out.push(q);
+                    }
+                }
+                out
+            }
+            Tree::Or(paths) => vec![BoundExpr::or_all(paths.iter().map(|p| BoundExpr::and_all(p.recheck(true))).collect())],
+        }
+    }
+
+    fn node(self, st: &PlannerState, table: &TableRef, vars: &[BoundExpr], rel: &RelEstimate) -> PlanNode {
+        let (total, rows) = (self.total, self.rows(rel));
+        let combine = |paths: Vec<Path<'c>>| paths.into_iter().map(|p| p.node(st, table, vars, rel)).collect::<Vec<_>>();
+        let (kind, startup) = match self.tree {
+            Tree::Btree { idx, m, .. } => {
+                let m = *m;
+                let node = BitmapIndexScan {
+                    table: table.clone(),
+                    index: index_ref(idx),
+                    probes: Vec::new(),
+                    bounds: Some(m.bounds),
+                    index_cond: m.conds,
+                    tested: m.tested,
+                };
+                (NodeKind::BitmapIndexScan(node), 0.0)
+            }
+            Tree::Other(s) => {
+                let mut node = s.node;
+                node.est = Estimate { startup_cost: 0.0, total_cost: total, rows, width: 0 };
+                return node;
+            }
+            Tree::And(paths) => (NodeKind::BitmapAnd(combine(paths)), total),
+            Tree::Or(paths) => (NodeKind::BitmapOr(combine(paths)), total),
+        };
+        let mut n = st.new_node(kind, bitmap_out());
+        if matches!(n.kind, NodeKind::BitmapIndexScan(_)) {
+            n.vars = vars.to_vec();
+        }
+        n.est = Estimate { startup_cost: startup, total_cost: total, rows, width: 0 };
+        n
+    }
+
+    /// The scan of `table` that reads the rows found.
+    pub fn heap_scan(
+        self,
+        st: &PlannerState,
+        scan: &LogicalScan,
+        table: &TableRef,
+        out: Vec<OutCol>,
+        vars: Vec<BoundExpr>,
+        rel: &RelEstimate,
+    ) -> PlanNode {
+        let cost = self.heap_cost(rel, &scan.quals);
+        let (recheck, proven) = (self.recheck(false), self.proven());
+        let answered = if self.is_exact() { self.recheck(true) } else { Vec::new() };
+        let filter = scan
+            .quals
+            .iter()
+            .filter(|q| !answered.contains(q) && !proven.contains(q))
+            .filter(|q| q.volatility() != Volatility::Immutable || !implied_by(&proven, q))
+            .cloned()
+            .collect();
+        let width = cost::output_width(&out);
+        let node = BitmapHeapScan {
+            table: table.clone(),
+            source: self.node(st, table, &vars, rel),
+            recheck,
+            filter: make_and(filter),
+            with_rowid: scan.with_rowid,
+            system: scan.system.clone(),
+            needed: vec![true; out.len()],
+        };
+        let mut n = st.new_node(NodeKind::BitmapHeapScan(Box::new(node)), out);
+        n.vars = vars;
+        n.est = Estimate { startup_cost: cost.startup, total_cost: cost.total, rows: rel.rows(&scan.quals), width };
+        n
+    }
+}
+
+/// Cost and selectivity of the rows that all of `paths` find.
+fn and_cost<'p, 'c: 'p>(rel: &RelEstimate, paths: impl Iterator<Item = &'p Path<'c>>) -> (f64, f64) {
+    let (mut total, mut selectivity) = (-COMBINE_COST, 1.0);
+    for p in paths {
+        total += p.cost(rel) + COMBINE_COST;
+        selectivity *= p.selectivity;
+    }
+    (total, selectivity)
+}
+
+/// The cheapest bitmap for a scan of `table`, whose usable btree indexes are `all`.
+pub(crate) fn best<'c>(
+    st: &mut PlannerState<'c>,
+    scan: &LogicalScan,
+    table: &TableRef,
+    vars: &[BoundExpr],
+    rel: &RelEstimate,
+    all: &[Candidate<'c>],
+) -> Result<Option<Path<'c>>> {
+    let mut paths: Vec<Path> = all.iter().filter_map(|c| Path::of_index(rel, c.clone())).collect();
+    let look = Look { scan, table, vars, rel };
+    paths.extend(look.or_paths(st, &scan.quals)?);
+    Ok(choose_and(rel, &scan.quals, paths))
+}
+
+/// The table for which [`best`] looks for searches.
+struct Look<'l> {
+    scan: &'l LogicalScan,
+    table: &'l TableRef,
+    vars: &'l [BoundExpr],
+    rel: &'l RelEstimate<'l>,
+}
+
+impl Look<'_> {
+    /// A path for each OR among `quals` whose arms all have one.
+    fn or_paths<'c>(&self, st: &mut PlannerState<'c>, quals: &[BoundExpr]) -> Result<Vec<Path<'c>>> {
+        let mut out = Vec::new();
+        'next: for q in quals {
+            let ExprKind::Bool(b) = &q.kind else { continue };
+            if b.op != BoolOp::Or {
+                continue;
+            }
+            let arms = grouped_arms(st.ctx.env, self.table.oid, self.scan.rt_index, &b.args);
+            if arms.len() < 2 {
+                // A condition on one column, which an index answers as a whole.
+                continue;
+            }
+            let mut paths = Vec::with_capacity(arms.len());
+            for arm in arms {
+                let Some(path) = self.arm_path(st, arm)? else { continue 'next };
+                paths.push(path);
+            }
+            out.push(Path::any_of(self.rel, paths));
+        }
+        Ok(out)
+    }
+
+    /// The best path for the rows that pass `arm` of an OR and every condition of the scan.
+    fn arm_path<'c>(&self, st: &mut PlannerState<'c>, arm: BoundExpr) -> Result<Option<Path<'c>>> {
+        let conds = split_conjuncts(arm);
+        let others = &self.scan.quals;
+        let mut quals = conds.clone();
+        quals.extend(others.iter().filter(|q| !conds.contains(q)).cloned());
+        let arm_scan = LogicalScan { quals, ..self.scan.clone() };
+        let mut paths = Vec::new();
+        for c in index::candidates(st, &arm_scan, self.table.oid, None, false)? {
+            // The search has to tell this arm from the others.
+            let answers_arm = c.m.as_ref().is_some_and(|m| m.matched.iter().any(|q| conds.contains(&q.qual)));
+            if answers_arm || !c.predicate.iter().all(|p| implied_by(others, p)) {
+                paths.extend(Path::of_index(self.rel, c));
+            }
+        }
+        if paths.is_empty() {
+            let other = search_for(st, self.table, self.scan.rt_index, &conds, self.vars)?;
+            paths.extend(other.map(|s| Path::of_other_method(self.rel, s)));
+        }
+        paths.extend(self.or_paths(st, &conds)?);
+        Ok(choose_and(self.rel, others, paths))
+    }
+}
+
+/// The arms of an OR, with those that compare one key column of a btree with a value put together, where the first of
+/// them is (PG `group_similar_or_args`): one search finds the rows of all of them.
+fn grouped_arms(env: &CatalogEnv, table: Oid, rt: u32, arms: &[BoundExpr]) -> Vec<BoundExpr> {
+    let is_key = |attnum: i16| {
+        let has_key = |i: &Index| i.key_columns().iter().any(|k| k.column == Some(attnum));
+        env.snapshot().indexes_of(table).iter().any(|i| i.valid && i.method == IndexMethod::Btree && has_key(i))
+    };
+    let mut groups: Vec<(Option<(i16, OpRef, Oid)>, Vec<BoundExpr>)> = Vec::new();
+    for arm in arms {
+        let key = index::equality(env, arm, rt).filter(|(attnum, ..)| is_key(*attnum));
+        match groups.iter_mut().find(|(k, _)| key.is_some() && *k == key) {
+            Some((_, members)) => members.push(arm.clone()),
+            None => groups.push((key, vec![arm.clone()])),
+        }
+    }
+    let one_search = |members: &[BoundExpr]| index::is_array_condition(env, members, rt);
+    groups
+        .into_iter()
+        .flat_map(|(_, members)| if members.len() > 1 && one_search(&members) { vec![BoundExpr::or_all(members)] } else { members })
+        .collect()
+}
+
+/// The cheapest of `paths`, or of the ways to combine those that use different conditions. PostgreSQL's heuristic:
+/// start with each path in turn and add each more expensive one that makes the scan cheaper.
+fn choose_and<'c>(rel: &RelEstimate, quals: &[BoundExpr], paths: Vec<Path<'c>>) -> Option<Path<'c>> {
+    // Of several searches for the same conditions only the cheapest counts.
+    let mut all: Vec<(Path, Vec<BoundExpr>)> = Vec::new();
+    for path in paths {
+        let uses = path.uses();
+        let same = |other: &[BoundExpr]| uses.iter().all(|u| other.contains(u)) && other.iter().all(|u| uses.contains(u));
+        match all.iter_mut().find(|(_, other)| same(other)) {
+            Some(kept) if path.cost(rel) < kept.0.cost(rel) => *kept = (path, uses),
+            Some(_) => {}
+            None => all.push((path, uses)),
+        }
+    }
+    if all.len() < 2 {
+        return all.pop().map(|(path, _)| path);
+    }
+    all.sort_by(|(a, _), (b, _)| a.cost(rel).total_cmp(&b.cost(rel)).then(a.selectivity.total_cmp(&b.selectivity)));
+    let cost_of = |chosen: &[usize]| {
+        let (total, selectivity) = and_cost(rel, chosen.iter().map(|&i| &all[i].0));
+        scan_cost::bitmap_scan(rel, total, selectivity, quals).total
+    };
+    let mut best: Option<(f64, Vec<usize>)> = None;
+    for first in 0..all.len() {
+        let mut chosen = vec![first];
+        let mut cost = cost_of(&chosen);
+        let mut uses = all[first].1.clone();
+        for (i, (path, more)) in all.iter().enumerate().skip(first + 1) {
+            let repeats = more.iter().any(|u| uses.contains(u));
+            if repeats || path.predicates().iter().any(|p| implied_by(&uses, p)) {
+                continue;
+            }
+            chosen.push(i);
+            let with = cost_of(&chosen);
+            if with < cost {
+                cost = with;
+                uses.extend(more.iter().cloned());
+            } else {
+                chosen.pop();
+            }
+        }
+        if best.as_ref().is_none_or(|(least, _)| cost < *least) {
+            best = Some((cost, chosen));
+        }
+    }
+    let (_, chosen) = best?;
+    let picked = all.into_iter().enumerate().filter(|(i, _)| chosen.contains(i)).map(|(_, (path, _))| path).collect();
+    Path::all_of(rel, picked)
+}

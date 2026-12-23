@@ -398,7 +398,7 @@ fn finish_component(text: String, quoted: bool) -> String {
 /// Not-found error. Like PG, names quote the parsed identifier (`NameListToString`) for regclass,
 /// regconfig, regdictionary and regcollation, the first identifier for regrole and regnamespace, and the
 /// raw text for regproc, regprocedure, regoper and regoperator.
-fn reg_not_found(kind: RegKind, s: &str) -> PgError {
+fn reg_not_found(kind: RegKind, s: &str, encoding: i32) -> PgError {
     let parsed = name_components(s);
     let joined = parsed.join(".");
     let first = parsed.first().cloned().unwrap_or_default();
@@ -415,7 +415,7 @@ fn reg_not_found(kind: RegKind, s: &str) -> PgError {
         RegKind::Role => PgError::new(SqlState::UNDEFINED_OBJECT, format!("role \"{first}\" does not exist")),
         RegKind::Collation => PgError::new(
             SqlState::UNDEFINED_OBJECT,
-            format!("collation \"{joined}\" for encoding \"UTF8\" does not exist"),
+            format!("collation \"{joined}\" for encoding \"{}\" does not exist", crate::text::encoding::name_of(encoding)),
         ),
         RegKind::Config => {
             PgError::new(SqlState::UNDEFINED_OBJECT, format!("text search configuration \"{joined}\" does not exist"))
@@ -445,7 +445,7 @@ fn reg_input(env: &dyn TypeEnv, kind: RegKind, s: &str) -> Result<Datum> {
     }
     match env.reg_lookup(kind, s)? {
         Some(oid) => Ok(Datum::Oid(oid)),
-        None => Err(reg_not_found(kind, s)),
+        None => Err(reg_not_found(kind, s, env.database_text().encoding)),
     }
 }
 

@@ -4,6 +4,7 @@ use pgarbor_common::{PgError, Result, SqlState};
 use unicode_normalization::UnicodeNormalization;
 
 use super::collate::TextOrder;
+use super::locale::Ctype;
 use super::unicode_data::{ASSIGNED, CASEFOLD_EXCEPTIONS};
 use crate::context::FuncCtx;
 use crate::datum::Datum;
@@ -62,16 +63,27 @@ fn normalize_str(s: &str, form: Form) -> String {
     out
 }
 
-pub(super) fn normalize(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+/// Error for `what` in a database whose encoding is not UTF8.
+fn require_utf8(ctx: &FuncCtx, what: &str, state: SqlState) -> Result<()> {
+    if ctx.env.database_text().encoding == super::encoding::UTF8 {
+        return Ok(());
+    }
+    Err(PgError::new(state, format!("Unicode {what} can only be performed if server encoding is UTF8")))
+}
+
+pub(super) fn normalize(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    require_utf8(ctx, "normalization", SqlState::SYNTAX_ERROR)?;
     Ok(Datum::Text(normalize_str(text(args, 0)?, form(text(args, 1)?)?)))
 }
 
-pub(super) fn is_normalized(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+pub(super) fn is_normalized(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    require_utf8(ctx, "normalization", SqlState::SYNTAX_ERROR)?;
     let s = text(args, 0)?;
     Ok(Datum::Bool(normalize_str(s, form(text(args, 1)?)?) == s))
 }
 
-pub(super) fn assigned(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+pub(super) fn assigned(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    require_utf8(ctx, "categorization", SqlState::INTERNAL_ERROR)?;
     Ok(Datum::Bool(text(args, 0)?.chars().all(is_assigned)))
 }
 
@@ -84,31 +96,20 @@ fn fold(c: char) -> char {
 }
 
 pub(super) fn casefold(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    require_utf8(ctx, "case folding", SqlState::SYNTAX_ERROR)?;
     super::funcs::check_case_collation(ctx.collation, "lower")?;
     let s = text(args, 0)?;
-    Ok(Datum::Text(match ctx.env.text_order() {
-        TextOrder::Icu(c) => c.fold(s, fold),
-        _ => fold_str(s, ctx.collation),
+    Ok(Datum::Text(match (ctx.env.text_order(), ctx.ctype()) {
+        (TextOrder::Icu(c), _) => c.fold(s, fold),
+        (_, Ctype::Ascii) => s.to_ascii_lowercase(),
+        (_, Ctype::Unicode) => s.chars().map(fold).collect(),
+        (_, Ctype::UnicodeFull) => super::collate::full_fold(s, fold),
     }))
-}
-
-fn fold_str(s: &str, collation: u32) -> String {
-    if super::funcs::ascii_ctype(collation) {
-        s.to_ascii_lowercase()
-    } else {
-        s.chars().map(fold).collect()
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn c_collation_folds_ascii_only() {
-        assert_eq!(fold_str("\u{3a3}A\u{c9}", 950), "\u{3a3}a\u{c9}");
-        assert_eq!(fold_str("\u{3a3}A", 0), "\u{3c3}a");
-    }
 
     #[test]
     fn normalizes_around_unassigned_code_points() {

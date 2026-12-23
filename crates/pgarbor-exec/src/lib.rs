@@ -30,9 +30,11 @@
 
 mod analyze;
 pub mod after;
+mod trigger_stats;
 mod triggers;
 mod tsvector_trigger;
 pub mod build;
+mod hash_memory;
 mod heap_space;
 mod catalog_update;
 pub mod constraints;

@@ -1,4 +1,4 @@
-//! Bitmap scan nodes: `BitmapIndexScan` and `BitmapOr` produce rowid ranges (`index_method::Bitmap`),
+//! Bitmap scan nodes: `BitmapIndexScan`, `BitmapAnd` and `BitmapOr` produce rowid ranges (`index_method::Bitmap`),
 //! `BitmapHeapScan` reads the rows.
 //!
 //! The ranges travel as ordinary rows `(first rowid, last rowid, recheck)`, so these nodes are
@@ -51,6 +51,7 @@ enum Producer {
     Range(RowidSource),
     Index { td: Rc<TableDesc>, index: usize, probes: Vec<IndexProbe> },
     Or(Vec<Box<dyn RowSource>>),
+    And(Vec<Box<dyn RowSource>>),
 }
 
 impl Producer {
@@ -77,16 +78,32 @@ impl Producer {
             Producer::Or(inputs) => {
                 let mut all = Bitmap::default();
                 for input in inputs {
-                    let mut one = Bitmap::default();
-                    while let Some(row) = input.next(ex)? {
-                        one.push(row_span(&row)?);
-                    }
-                    all = all.union(&one);
+                    all = all.union(&bitmap_of(input, ex)?);
                 }
                 Ok(all)
             }
+            Producer::And(inputs) => {
+                let mut all: Option<Bitmap> = None;
+                for input in inputs {
+                    if all.as_ref().is_some_and(Bitmap::is_empty) {
+                        break;
+                    }
+                    let one = bitmap_of(input, ex)?;
+                    all = Some(all.map_or_else(|| one.clone(), |a| a.intersect(&one)));
+                }
+                Ok(all.unwrap_or_default())
+            }
         }
     }
+}
+
+/// Everything a bitmap producer has.
+fn bitmap_of(input: &mut Box<dyn RowSource>, ex: &mut Executor) -> Result<Bitmap> {
+    let mut all = Bitmap::default();
+    while let Some(row) = input.next(ex)? {
+        all.push(row_span(&row)?);
+    }
+    Ok(all)
 }
 
 /// Evaluate the value of a condition; `None` when it is NULL, which matches nothing. The elements of
@@ -123,7 +140,7 @@ impl RowSource for BitmapSource {
                 match &self.kind {
                     Producer::Range(source) => self.searches = source.searches(),
                     Producer::Index { .. } => self.searches += 1,
-                    Producer::Or(_) => {}
+                    Producer::And(_) | Producer::Or(_) => {}
                 }
                 self.found += spans.iter().map(|s| (s.hi - s.lo).saturating_add(1)).sum::<u64>();
                 self.out.insert(spans.into_iter())
@@ -133,10 +150,10 @@ impl RowSource for BitmapSource {
     }
 
     fn scan_counters(&self) -> ScanCounters {
-        let is_index = !matches!(self.kind, Producer::Or(_));
+        let is_index = !matches!(self.kind, Producer::And(_) | Producer::Or(_));
         ScanCounters {
             index_searches: is_index.then_some(self.searches),
-            // PostgreSQL does not count the rows of a BitmapOr.
+            // PostgreSQL does not count the rows of a BitmapAnd or BitmapOr.
             bitmap_rows: Some(if is_index { self.found } else { 0 }),
             ..ScanCounters::default()
         }
@@ -144,7 +161,7 @@ impl RowSource for BitmapSource {
 
     fn rescan(&mut self, ex: &mut Executor, params: &[Datum]) -> Result<()> {
         self.out = None;
-        if let Producer::Or(inputs) = &mut self.kind {
+        if let Producer::And(inputs) | Producer::Or(inputs) = &mut self.kind {
             for input in inputs {
                 input.rescan(ex, params)?;
             }
@@ -155,7 +172,7 @@ impl RowSource for BitmapSource {
 
 pub fn build_bitmap_index_scan(n: &BitmapIndexScan, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
     if let Some(bounds) = &n.bounds {
-        let source = RowidSource::new(&n.table, &n.index, bounds, b)?;
+        let source = RowidSource::new(n, bounds, b)?;
         return Ok(Box::new(BitmapSource { kind: Producer::Range(source), out: None, searches: 0, found: 0 }));
     }
     let td = b.table_desc(n.table.oid)?;
@@ -163,6 +180,11 @@ pub fn build_bitmap_index_scan(n: &BitmapIndexScan, b: &mut BuildCtx) -> Result<
         PgError::internal(format!("index \"{}\" of table \"{}\" is not maintained", n.index.name, n.table.name))
     })?;
     Ok(Box::new(BitmapSource { kind: Producer::Index { td, index, probes: n.probes.clone() }, out: None, searches: 0, found: 0 }))
+}
+
+pub fn build_bitmap_and(inputs: &[PlanNode], b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
+    let inputs = inputs.iter().map(|i| b.child(i)).collect::<Result<Vec<_>>>()?;
+    Ok(Box::new(BitmapSource { kind: Producer::And(inputs), out: None, searches: 0, found: 0 }))
 }
 
 pub fn build_bitmap_or(inputs: &[PlanNode], b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {

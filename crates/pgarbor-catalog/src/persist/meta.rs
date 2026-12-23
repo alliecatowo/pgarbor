@@ -340,6 +340,8 @@ pub fn bootstrap(kv: &mut dyn KvWrite) -> Result<bool> {
             acl: None,
             config: Vec::new(),
             superuser_config: Vec::new(),
+            icu_rules: db.icu_rules.map(str::to_string),
+            coll_version: db.coll_version.map(str::to_string),
         }),
     )?;
 

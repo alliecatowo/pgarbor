@@ -23,7 +23,7 @@ use pgarbor_catalog::acl::RoleGraph;
 use pgarbor_catalog::builtin::PLPGSQL_VALIDATOR;
 use pgarbor_catalog::ext::LanguageEngine;
 use pgarbor_catalog::model::{ArgMode, FuncArg, FuncKind, FuncVolatility, Function, Language};
-use pgarbor_catalog::{CatalogEnv, StoredExpr};
+use pgarbor_catalog::{CatalogEnv, CatalogSnapshot, StoredExpr};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::CastContext;
 use pgarbor_types::oids;
@@ -861,16 +861,53 @@ fn validate_sql(
             if in_types.iter().any(|t| is_polymorphic(*t)) {
                 return Ok(());
             }
-            let mut stmts = Vec::with_capacity(raw.len());
-            for r in &raw {
-                stmts.push(bind_body_statement(b, f, r, false).map_err(|e| source.transpose(e, &context))?);
-            }
-            stmts
+            // `ProcedureCreate` validates after it has inserted the row, so a body can call its own function.
+            let with_self = if names_itself(&source.text, &f.name) { catalog_with(b.env, f)? } else { None };
+            let bound = match &with_self {
+                Some(env) => {
+                    let ctx = BindContext {
+                        env,
+                        session: b.ctx.session.clone(),
+                        io_config: b.ctx.io_config.clone(),
+                        statement_timestamp: b.ctx.statement_timestamp,
+                        declared_params: Vec::new(),
+                        transform_null_equals: b.ctx.transform_null_equals,
+                    };
+                    let mut own = Binder::new(&ctx, b.src);
+                    let bound = bind_body(&mut own, f, &raw);
+                    b.notices.append(&mut own.notices);
+                    bound
+                }
+                None => bind_body(b, f, &raw),
+            };
+            bound.map_err(|e| source.transpose(e, &context))?
         }
     };
     check_body_calls(b.env, &stmts)
         .and_then(|()| check_sql_result(b, f, stmts.last()))
         .map_err(|e| e.with_context_line(context))
+}
+
+fn bind_body(b: &mut Binder<'_>, f: &Function, raw: &[RawStatement]) -> Result<Vec<BoundStatement>> {
+    raw.iter().map(|r| bind_body_statement(b, f, r, false)).collect()
+}
+
+fn names_itself(body: &str, name: &str) -> bool {
+    body.to_lowercase().contains(&name.to_lowercase())
+}
+
+/// `env` with the row of the function being created. `None` if a function with its argument types is there already.
+fn catalog_with(env: &CatalogEnv, f: &Function) -> Result<Option<CatalogEnv>> {
+    let snapshot = env.snapshot();
+    let in_types = f.in_arg_types();
+    if snapshot.functions_in_namespace(f.namespace, &f.name).iter().any(|old| old.in_arg_types() == in_types) {
+        return Ok(None);
+    }
+    let mut data = snapshot.data().clone();
+    // The OID is assigned when the row is written; no object has this one.
+    let oid = Oid::MAX;
+    data.functions.insert(oid, Function { oid, owner: env.current_user(), ..f.clone() });
+    Ok(Some(env.with_snapshot(CatalogSnapshot::build(snapshot.version(), data)?)))
 }
 
 /// Bind one statement of the body of `f`. Its notices are passed on; the parameters are those of `f`.

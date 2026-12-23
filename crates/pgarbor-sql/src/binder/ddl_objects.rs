@@ -60,7 +60,7 @@ use super::context::{Binder, ExprCtx};
 use super::stored;
 use super::types;
 use crate::diag;
-use crate::extra_stmt::{RoleOptionAst, RoleOptionItem, RoleStmtKind, SequenceOptionAst};
+use crate::extra_stmt::{DatabaseOption, DatabaseOptionValue, RoleOptionAst, RoleOptionItem, RoleStmtKind, SequenceOptionAst};
 use crate::ir::{BoundCreateDatabase, BoundStatement};
 
 /// Column names that PG rejects in a composite type (`SystemAttributeByName`).
@@ -990,106 +990,117 @@ pub fn bind_create_database(b: &mut Binder, stmt: &Statement) -> Result<BoundSta
     Err(diag::syntax("syntax error", pos))
 }
 
-/// PG `createdb`'s option checks that need no catalog.
-pub fn bind_create_database_options(
-    b: &mut Binder,
-    name: &Ident,
-    options: &[(String, Option<String>)],
-) -> Result<BoundStatement> {
-    let mut d = BoundCreateDatabase {
-        name: b.ident(name),
-        owner: None,
-        template: None,
-        encoding: None,
-        locale: None,
-        lc_collate: None,
-        lc_ctype: None,
-        connection_limit: -1,
-        is_template: false,
-        allow_connections: true,
-        tablespace: None,
-        oid: None,
-    };
-    let number = |option: &str, v: &str| {
-        v.parse::<i64>().map_err(|_| PgError::new(SqlState::SYNTAX_ERROR, format!("{option} requires a numeric value")))
-    };
-    let boolean = |option: &str, v: &str| match v.to_ascii_lowercase().as_str() {
-        "true" | "on" | "1" => Ok(true),
-        "false" | "off" | "0" => Ok(false),
-        _ => Err(PgError::new(SqlState::SYNTAX_ERROR, format!("{option} requires a Boolean value"))),
-    };
-    for (option, value) in options {
-        let known = matches!(
-            option.as_str(),
-            "owner" | "template" | "encoding" | "locale" | "lc_collate" | "lc_ctype" | "tablespace"
-                | "connection_limit" | "is_template" | "allow_connections" | "oid" | "strategy"
-                | "locale_provider" | "location" | "builtin_locale" | "icu_locale" | "icu_rules"
-                | "collation_version"
-        );
-        if !known {
-            return Err(PgError::new(SqlState::SYNTAX_ERROR, format!("option \"{option}\" not recognized")));
-        }
-        if option == "location" {
-            b.notice(
-                PgError::notice("LOCATION is not supported anymore")
+/// PG `createdb`'s option checks that need no catalog, in its order: first the names of all options, then
+/// their values.
+pub fn bind_create_database_options(b: &mut Binder, name: &Ident, options: &[DatabaseOption]) -> Result<BoundStatement> {
+    const KNOWN: [&str; 18] = [
+        "tablespace", "owner", "template", "encoding", "locale", "builtin_locale", "lc_collate", "lc_ctype", "icu_locale",
+        "icu_rules", "locale_provider", "is_template", "allow_connections", "connection_limit", "collation_version",
+        "location", "oid", "strategy",
+    ];
+    let mut oid = None;
+    for (i, option) in options.iter().enumerate() {
+        let known = KNOWN.contains(&option.name.as_str());
+        match option.name.as_str() {
+            "location" => {
+                let e = PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "LOCATION is not supported anymore")
                     .with_severity(pgarbor_common::Severity::Warning)
-                    .with_hint("Consider using tablespaces instead."),
-            );
-        }
-        let Some(v) = value else { continue };
-        match option.as_str() {
-            "owner" => d.owner = Some(v.clone()),
-            "template" => d.template = Some(v.clone()),
-            "encoding" => d.encoding = Some(v.clone()),
-            "locale" => d.locale = Some(v.clone()),
-            "lc_collate" => d.lc_collate = Some(v.clone()),
-            "lc_ctype" => d.lc_ctype = Some(v.clone()),
-            "tablespace" => d.tablespace = Some(v.clone()),
-            "is_template" => d.is_template = boolean(option, v)?,
-            "allow_connections" => d.allow_connections = boolean(option, v)?,
-            "connection_limit" => {
-                let n = number(option, v)?;
-                d.connection_limit = i32::try_from(n).ok().filter(|n| *n >= -1).ok_or_else(|| {
-                    PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("invalid connection limit: {n}"))
-                })?;
+                    .with_hint("Consider using tablespaces instead.");
+                b.notice(diag::with_position(e, option.pos));
             }
-            "oid" => {
-                let n = number(option, v)?;
-                d.oid = Some(u32::try_from(n).ok().filter(|n| *n >= pgarbor_common::FIRST_NORMAL_OID).ok_or_else(
-                    || {
-                        PgError::new(
-                            SqlState::INVALID_PARAMETER_VALUE,
-                            format!("OIDs less than {} are reserved for system objects", pgarbor_common::FIRST_NORMAL_OID),
-                        )
-                    },
-                )?);
+            _ if !known => {
+                let e = format!("option \"{}\" not recognized", option.name);
+                return Err(diag::syntax(&e, option.pos));
             }
-            "strategy" => {
-                if !v.eq_ignore_ascii_case("wal_log") && !v.eq_ignore_ascii_case("file_copy") {
-                    return Err(PgError::new(
-                        SqlState::INVALID_PARAMETER_VALUE,
-                        format!("invalid create database strategy \"{v}\""),
-                    )
-                    .with_hint("Valid strategies are \"wal_log\" and \"file_copy\"."));
-                }
-            }
-            "locale_provider" => match v.to_ascii_lowercase().as_str() {
-                "libc" => {}
-                "icu" | "builtin" => {
-                    return Err(PgError::unimplemented("BS-6", "CREATE DATABASE with a non-libc locale provider"));
-                }
-                _ => {
-                    return Err(PgError::new(
-                        SqlState(*b"42P17"),
-                        format!("unrecognized locale provider: {v}"),
-                    ));
-                }
-            },
-            "location" => {}
-            _ => return Err(PgError::unimplemented("BS-6", "CREATE DATABASE with ICU or collation version options")),
+            n if options.iter().take(i).any(|o| o.name == n) => return Err(conflicting_options(option.pos)),
+            "oid" => oid = database_oid(&option.value)?,
+            _ => {}
         }
     }
-    Ok(BoundStatement::CreateDatabase(Box::new(d)))
+    let given = |name: &str| options.iter().find(|o| o.name == name && o.value != DatabaseOptionValue::Default);
+    let text = |name: &str| {
+        given(name).map(|o| match &o.value {
+            DatabaseOptionValue::Integer(n) => n.to_string(),
+            DatabaseOptionValue::Text(s) => s.clone(),
+            DatabaseOptionValue::Default => String::new(),
+        })
+    };
+    let boolean = |name: &str| match given(name).map(|o| &o.value) {
+        None => Ok(None),
+        Some(DatabaseOptionValue::Integer(n @ (0 | 1))) => Ok(Some(*n == 1)),
+        Some(DatabaseOptionValue::Text(s)) if ["true", "on"].iter().any(|t| s.eq_ignore_ascii_case(t)) => Ok(Some(true)),
+        Some(DatabaseOptionValue::Text(s)) if ["false", "off"].iter().any(|t| s.eq_ignore_ascii_case(t)) => Ok(Some(false)),
+        Some(_) => Err(PgError::new(SqlState::SYNTAX_ERROR, format!("{name} requires a Boolean value"))),
+    };
+    let encoding = given("encoding").map(database_encoding).transpose()?;
+    let (locale, builtin_locale, icu_locale) = (text("locale"), text("builtin_locale"), text("icu_locale"));
+    let locale_provider = match text("locale_provider") {
+        None => None,
+        Some(p) if p.eq_ignore_ascii_case("builtin") => Some(b'b'),
+        Some(p) if p.eq_ignore_ascii_case("icu") => Some(b'i'),
+        Some(p) if p.eq_ignore_ascii_case("libc") => Some(b'c'),
+        Some(p) => {
+            return Err(PgError::new(SqlState::INVALID_OBJECT_DEFINITION, format!("unrecognized locale provider: {p}")));
+        }
+    };
+    let is_template = boolean("is_template")?.unwrap_or(false);
+    let allow_connections = boolean("allow_connections")?.unwrap_or(true);
+    let connection_limit = match given("connection_limit").map(|o| &o.value) {
+        None => -1,
+        Some(DatabaseOptionValue::Integer(n)) => i32::try_from(*n).ok().filter(|n| *n >= -1).ok_or_else(|| {
+            PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("invalid connection limit: {n}"))
+        })?,
+        Some(_) => return Err(PgError::new(SqlState::SYNTAX_ERROR, "connection_limit requires an integer value")),
+    };
+    Ok(BoundStatement::CreateDatabase(Box::new(BoundCreateDatabase {
+        name: b.ident(name),
+        owner: text("owner"),
+        template: text("template"),
+        encoding,
+        lc_collate: text("lc_collate").or_else(|| locale.clone()),
+        lc_ctype: text("lc_ctype").or_else(|| locale.clone()),
+        is_builtin_locale: builtin_locale.is_some(),
+        is_icu_locale: icu_locale.is_some(),
+        locale: icu_locale.or(builtin_locale).or(locale),
+        icu_rules: text("icu_rules"),
+        locale_provider,
+        collation_version: text("collation_version"),
+        connection_limit,
+        is_template,
+        allow_connections,
+        tablespace: text("tablespace"),
+        strategy: text("strategy"),
+        oid,
+    })))
+}
+
+fn database_oid(value: &DatabaseOptionValue) -> Result<Option<pgarbor_common::Oid>> {
+    let number = match value {
+        DatabaseOptionValue::Default => None,
+        DatabaseOptionValue::Integer(n) => u32::try_from(*n).ok(),
+        // A number beyond the range of an integer.
+        DatabaseOptionValue::Text(s) => s.parse::<u32>().ok().filter(|n| i32::try_from(*n).is_err()),
+    };
+    let number = number.ok_or_else(|| PgError::new(SqlState::SYNTAX_ERROR, "oid requires a numeric value"))?;
+    if number < pgarbor_common::FIRST_NORMAL_OID {
+        let e = format!("OIDs less than {} are reserved for system objects", pgarbor_common::FIRST_NORMAL_OID);
+        return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, e));
+    }
+    Ok(Some(number))
+}
+
+/// The server encoding an `ENCODING` option names by number or by name.
+fn database_encoding(option: &DatabaseOption) -> Result<i32> {
+    use pgarbor_catalog::ext::encoding_number;
+    use pgarbor_types::text::encoding::is_server_encoding;
+    let (encoding, problem) = match &option.value {
+        DatabaseOptionValue::Integer(n) => (i32::try_from(*n).ok(), format!("{n} is not a valid encoding code")),
+        DatabaseOptionValue::Text(s) => (Some(encoding_number(s)), format!("{s} is not a valid encoding name")),
+        DatabaseOptionValue::Default => (None, "encoding requires a parameter".to_string()),
+    };
+    encoding
+        .filter(|e| is_server_encoding(*e))
+        .ok_or_else(|| diag::with_position(PgError::new(SqlState::UNDEFINED_OBJECT, problem), option.pos))
 }
 
 #[cfg(test)]

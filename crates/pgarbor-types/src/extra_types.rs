@@ -185,7 +185,7 @@ pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
 pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
     let info = routine_info(ctx, ty)?;
     match info.receive {
-        "jsonpath_recv" => crate::jsonpath::funcs::recv(buf),
+        "jsonpath_recv" => crate::jsonpath::funcs::recv(ctx.codec(), buf),
         "bit_recv" | "varbit_recv" => bit_recv(ty, buf),
         "tidrecv" => crate::tid::recv(buf),
         "cash_recv" => money_recv(buf),
@@ -223,7 +223,7 @@ pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
 pub fn send(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
     let info = routine_info(ctx, ty)?;
     match info.send {
-        "jsonpath_send" => crate::jsonpath::funcs::send(d),
+        "jsonpath_send" => crate::jsonpath::funcs::send(ctx.codec(), d),
         "bit_send" | "varbit_send" => bit_send(d),
         "tidsend" => crate::tid::send(d),
         "cash_send" => money_send(d),

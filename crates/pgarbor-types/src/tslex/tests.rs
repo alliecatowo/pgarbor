@@ -17,7 +17,7 @@ fn short_english_stems_keep_their_double_consonant() {
     let none = |_: &str| Err(pgarbor_common::PgError::internal("no subdictionary"));
     let dictionary = Dictionary::build(Template::Snowball, &[option], &none).unwrap();
     for (word, want) in [("added", "add"), ("egging", "egg"), ("odded", "odd")] {
-        let found: Vec<String> = dictionary.lexize(word).unwrap().into_iter().map(|l| l.text).collect();
+        let found: Vec<String> = dictionary.lexize(Default::default(), word).unwrap().into_iter().map(|l| l.text).collect();
         assert_eq!(found, [want]);
     }
 }

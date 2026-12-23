@@ -12,7 +12,7 @@
 //! locales; ICU 76 versions `153.128[.x]`).
 use crate::builtin;
 use crate::ddl::ext_operator::{def_bool, def_string, func_rettype, lookup_func_exact, lookup_func_ref, resolve_tn};
-use crate::ddl::contrib;
+use crate::ddl::{contrib, locale};
 use crate::ddl::ext_run::resolve_ext_object;
 use crate::ddl::ext_spec::*;
 use crate::env::CatalogEnv;
@@ -41,77 +41,6 @@ pub(super) const CONTRIB_EXTENSIONS: &[&str] = &[
     "pgrowlocks", "pgstattuple", "postgres_fdw", "refint", "seg", "sslinfo", "tablefunc", "tcn", "tsm_system_rows",
     "tsm_system_time", "unaccent", "uuid-ossp", "xml2",
 ];
-
-/// Locales of the reference container (`locale -a`), normalized (`en_US.UTF-8` = `en_US.utf8`).
-fn libc_locale_exists(name: &str) -> bool {
-    let n = name.to_ascii_lowercase().replace("utf-8", "utf8");
-    matches!(n.as_str(), "c" | "posix" | "c.utf8" | "en_us.utf8")
-}
-
-/// glibc collation version of a libc locale (`None` for the C locales).
-fn libc_version(name: &str) -> Option<String> {
-    let n = name.to_ascii_lowercase();
-    if n == "c" || n == "posix" || n.starts_with("c.") {
-        None
-    } else {
-        Some("2.41".to_string())
-    }
-}
-
-/// `icu_language_tag` for the simple forms (`de_DE` -> `de-DE`).
-fn icu_language_tag(loc: &str) -> String {
-    if loc.contains('@') || loc.contains("-u-") {
-        return loc.to_string();
-    }
-    let parts: Vec<&str> = loc.split(['_', '-']).collect();
-    let mut out: Vec<String> = Vec::new();
-    for (i, p) in parts.iter().enumerate() {
-        if i == 0 {
-            out.push(p.to_ascii_lowercase());
-        } else if p.len() == 2 {
-            out.push(p.to_ascii_uppercase());
-        } else if p.len() == 4 {
-            let mut s = p.to_ascii_lowercase();
-            if let Some(c) = s.get_mut(0..1) {
-                c.make_ascii_uppercase();
-            }
-            out.push(s);
-        } else {
-            out.push(p.to_string());
-        }
-    }
-    let tag = out.join("-");
-    if tag.is_empty() || tag == "root" {
-        "und".to_string()
-    } else {
-        tag
-    }
-}
-
-/// `get_collation_actual_version`: the version a collation with these names has now. CREATE
-/// COLLATION records it and `pg_collation_actual_version` reports it for user collations.
-pub fn actual_collation_version(provider: u8, collate: Option<&str>, locale: Option<&str>) -> Option<String> {
-    match provider {
-        b'c' => collate.and_then(libc_version),
-        b'b' => match locale {
-            Some("C") | None => None,
-            Some(_) => Some("1".to_string()),
-        },
-        _ => locale.map(icu_version),
-    }
-}
-
-/// ICU collator version of a locale tag: the version PG's own ICU collations carry for that locale
-/// (or its language), else the root version.
-fn icu_version(tag: &str) -> String {
-    let base = tag.split("-u-").next().unwrap_or(tag);
-    let find = |loc: &str| builtin::COLLATIONS.iter().find(|c| c.provider == b'i' && c.locale == Some(loc)).and_then(|c| c.version);
-    if let Some(v) = find(base) {
-        return v.to_string();
-    }
-    let lang = base.split('-').next().unwrap_or(base);
-    find(lang).or_else(|| find("und")).unwrap_or("153.128").to_string()
-}
 
 impl<'a> CatalogTxn<'a> {
     // ---------------------------------------------------------------- casts
@@ -401,7 +330,7 @@ impl<'a> CatalogTxn<'a> {
                     if if_exists {
                         self.notice(PgError::notice(format!("{word} \"{}\" does not exist, skipping", n.display())));
                     } else if class == ObjClass::Collation {
-                        return Err(errors::collation_does_not_exist(&n.display()));
+                        return Err(errors::collation_does_not_exist(&n.display(), env.database_encoding()));
                     } else {
                         return Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("{word} \"{}\" does not exist", n.display())));
                     }
@@ -458,6 +387,7 @@ impl<'a> CatalogTxn<'a> {
                 .with_detail("LOCALE cannot be specified together with LC_COLLATE or LC_CTYPE."));
         }
         let invalid = |m: String| PgError::new(SqlState::INVALID_OBJECT_DEFINITION, m);
+        let database_encoding = env.database_encoding();
         let (provider, deterministic, encoding, collate, ctype, locale, rules, mut version);
         if let Some(f) = from {
             let oid = env.collation_oid(f.schema.as_deref(), &f.name)?;
@@ -522,17 +452,7 @@ impl<'a> CatalogTxn<'a> {
                     let Some(l) = lc.clone() else {
                         return Err(invalid("parameter \"locale\" must be specified".into()));
                     };
-                    let canon = match l.as_str() {
-                        "C" => "C",
-                        "C.UTF-8" | "C.utf8" => "C.UTF-8",
-                        "PG_UNICODE_FAST" => "PG_UNICODE_FAST",
-                        _ => {
-                            return Err(PgError::new(
-                                SqlState::WRONG_OBJECT_TYPE,
-                                format!("invalid locale name \"{l}\" for builtin provider"),
-                            ))
-                        }
-                    };
+                    let canon = locale::builtin_locale(database_encoding, &l)?;
                     lc = Some(canon.to_string());
                 }
                 b'c' => {
@@ -547,10 +467,8 @@ impl<'a> CatalogTxn<'a> {
                     let Some(l) = lc.clone() else {
                         return Err(invalid("parameter \"locale\" must be specified".into()));
                     };
-                    let tag = icu_language_tag(&l);
-                    if tag != l {
-                        self.notice(PgError::notice(format!("using standard form \"{tag}\" for ICU locale \"{l}\"")));
-                    }
+                    let tag = self.icu_standard_form(l)?;
+                    self.check_icu_language(&tag)?;
                     lc = Some(tag);
                 }
             }
@@ -567,15 +485,9 @@ impl<'a> CatalogTxn<'a> {
                 ));
             }
             encoding = match provider {
-                b'b' => {
-                    if lc.as_deref() == Some("C") {
-                        -1
-                    } else {
-                        builtin::UTF8_ENCODING
-                    }
-                }
+                b'b' if lc.as_deref() == Some("C") => -1,
                 b'i' => -1,
-                _ => builtin::UTF8_ENCODING,
+                _ => database_encoding,
             };
             collate = cc;
             ctype = ct;
@@ -583,7 +495,7 @@ impl<'a> CatalogTxn<'a> {
             rules = r;
         }
         if version.is_none() {
-            version = actual_collation_version(provider, collate.as_deref(), locale.as_deref());
+            version = locale::actual_collation_version(provider, collate.as_deref(), locale.as_deref());
         }
         // CollationCreate: name clash (same encoding, then the any-encoding / database-encoding shadow).
         let env = self.env()?;
@@ -604,7 +516,7 @@ impl<'a> CatalogTxn<'a> {
             }
             return Err(PgError::new(SqlState::DUPLICATE_OBJECT, msg));
         }
-        let other = if encoding == -1 { builtin::UTF8_ENCODING } else { -1 };
+        let other = if encoding == -1 { database_encoding } else { -1 };
         if clash(other) {
             if if_not_exists {
                 self.notice(PgError::new(SqlState::DUPLICATE_OBJECT, format!("collation \"{}\" already exists, skipping", name.name)).with_severity(Severity::Notice));
@@ -614,8 +526,13 @@ impl<'a> CatalogTxn<'a> {
         }
         // pg_newlocale_from_collation: the libc locale must exist.
         if provider == b'c' {
-            for l in [collate.as_deref(), ctype.as_deref()].into_iter().flatten() {
-                if !libc_locale_exists(l) {
+            let superuser = self.current_is_superuser_ext()?;
+            let (collate, ctype) = (collate.as_deref().unwrap_or_default(), ctype.as_deref().unwrap_or_default());
+            if [collate, ctype].iter().all(|l| locale::libc_locale(l).is_some()) {
+                locale::check_libc_encoding(self.env()?.database_encoding(), collate, ctype, superuser)?;
+            }
+            for l in [collate, ctype] {
+                if locale::libc_locale(l).is_none() {
                     return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("could not create locale \"{l}\": No such file or directory"))
                         .with_detail(format!("The operating system could not find any locale data for the locale name \"{l}\".")));
                 }
@@ -676,7 +593,7 @@ impl<'a> CatalogTxn<'a> {
                     self.notice(PgError::notice("version has not changed"));
                     return Ok(());
                 };
-                let actual = actual_collation_version(c.provider, c.collate.as_deref(), c.locale.as_deref());
+                let actual = locale::actual_collation_version(c.provider, c.collate.as_deref(), c.locale.as_deref());
                 match (&c.version, &actual) {
                     (Some(old), Some(new)) if old != new => {
                         self.notice(PgError::notice(format!("changing version from {old} to {new}")));

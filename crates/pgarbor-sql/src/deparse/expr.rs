@@ -405,28 +405,14 @@ fn const_expr(ctx: &DeparseCtx, d: &Datum, ty: TypeId, showtype: i32, out: &mut 
         s.as_bytes().first().is_some_and(|c| c.is_ascii_digit())
             && s.contains(|c: char| matches!(c, 'e' | 'E' | '.'))
     };
-    let looks_number = |s: &str| {
-        s.as_bytes().first().is_some_and(|c| c.is_ascii_digit())
-            && s.chars().all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | 'e' | 'E' | '.'))
-    };
     let needlabel: bool = match ty.oid {
-        oids::INT4 | oids::INT2 => {
+        oids::INT4 => {
             if text.starts_with('-') {
                 simple_quote_literal(out, &text);
                 true
             } else {
                 out.push_str(&text);
                 false
-            }
-        }
-        oids::INT8 => {
-            let fits = text.parse::<i64>().is_ok_and(|v| v >= i64::from(i32::MIN) && v <= i64::from(i32::MAX));
-            if fits && !text.starts_with('-') {
-                out.push_str(&text);
-                false
-            } else {
-                simple_quote_literal(out, &text);
-                true
             }
         }
         oids::NUMERIC => {
@@ -442,15 +428,6 @@ fn const_expr(ctx: &DeparseCtx, d: &Datum, ty: TypeId, showtype: i32, out: &mut 
         oids::BOOL => {
             out.push_str(if matches!(d, Datum::Bool(true)) { "true" } else { "false" });
             false
-        }
-        oids::FLOAT4 | oids::FLOAT8 => {
-            if looks_number(&text) && !text.starts_with('-') {
-                out.push_str(&text);
-                false
-            } else {
-                simple_quote_literal(out, &text);
-                true
-            }
         }
         _ => {
             simple_quote_literal(out, &text);

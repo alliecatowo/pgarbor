@@ -247,6 +247,7 @@ impl Session {
             .with_session(session, self.database_oid)
             .with_row_security(crate::guc_derive::row_security(&self.guc)?)
             .with_check_function_bodies(crate::guc_derive::check_function_bodies(&self.guc)?)
+            .with_icu_validation_level(crate::guc_derive::icu_validation_level(&self.guc)?)
             .with_branch_catalogs(crate::table_at::catalogs(&self.db, &path, current, self.database_oid))
             .with_record_shapes(self.record_shapes.clone());
         self.env = Some(env);
@@ -322,6 +323,7 @@ impl Session {
                 .with_session(session, self.database_oid)
                 .with_row_security(crate::guc_derive::row_security(&self.guc)?)
                 .with_check_function_bodies(crate::guc_derive::check_function_bodies(&self.guc)?)
+                .with_icu_validation_level(crate::guc_derive::icu_validation_level(&self.guc)?)
                 .with_record_shapes(self.record_shapes.clone())
         };
         let graph = RoleGraph::build(env.snapshot(), env.database())?;
@@ -468,6 +470,11 @@ impl Session {
                 let values = values.unwrap_or_default();
                 let value = self.refresh_env()?.ts_config_setting(&single_value(name, &values)?)?;
                 self.guc.set_internal(name, &value, scope)?;
+            }
+            "default_table_access_method" if values.is_some() => {
+                let value = single_value(name, &values.unwrap_or_default())?;
+                self.refresh_env()?.check_default_table_access_method(&value)?;
+                self.guc.set(name, &[value], scope)?;
             }
             "transaction_isolation" => self.apply_txn_isolation(values, scope)?,
             "transaction_read_only" | "transaction_deferrable" => self.apply_txn_bool(name, values, scope)?,

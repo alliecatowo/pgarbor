@@ -433,7 +433,7 @@ impl CatalogEnv {
         match schema {
             Some(s) => {
                 let ns = self.namespace_for_use(s)?;
-                find(ns).ok_or_else(|| crate::errors::collation_does_not_exist(&format!("{s}.{name}")))
+                find(ns).ok_or_else(|| crate::errors::collation_does_not_exist(&format!("{s}.{name}"), self.database_encoding()))
             }
             None => {
                 if let Some(deps) = self.stored_deps(crate::model::ObjClass::Collation) {
@@ -455,7 +455,7 @@ impl CatalogEnv {
                         return Ok(o);
                     }
                 }
-                Err(crate::errors::collation_does_not_exist(name))
+                Err(crate::errors::collation_does_not_exist(name, self.database_encoding()))
             }
         }
     }

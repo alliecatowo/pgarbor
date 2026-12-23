@@ -11,6 +11,9 @@ Every number here comes from a real run of the recorded PostgreSQL corpus (`./ch
 | 2026-12-21 | `1aa3576c` | 3,715 / 5,837 | 1,930 | 2,863 pass, 226 skipped |
 | 2026-12-21 | `fee5c649` | 4,136 / 5,837 | 1,509 | all pass (landing gate) |
 | 2026-12-22 | `8537b514` | 4,393 / 5,837 | 1,252 | all pass (landing gate) |
+| 2026-12-22 | `1a5bcab2` | 5,743 / 5,837 | 94 | all pass (landing gate) |
+| 2026-12-22 | `e057c9f2` | 5,802 / 5,837 | 35 | all pass (landing gate) |
+| 2026-12-22 | `86772500` | 5,807 / 5,837 | 30 | all pass (landing gate) |
 
 Complete parity (100%) is not reached yet.
 
@@ -20,31 +23,41 @@ fresh reference recording, and 40 are quarantined as invalid. They count as not 
 ## How work lands
 
 1. Each lane works in its own worktree on `lane/<name>`.
-2. A landing merges integration in, builds, then runs the whole corpus and all Rust tests.
-3. It is refused if any case that passed before stops passing, if a case newly crashes or hangs, or if
-   recorded cases, expected output or the harness were edited.
+2. `land.sh` queues the lane. GitHub Actions merges it with `parity/integration` and runs all recorded cases and
+   all Rust tests.
+3. It is refused if any case that passed before stops passing, if a case newly crashes or hangs, if a Rust test
+   fails, or if recorded cases, expected output or the harness were edited.
 4. `parity/integration` goes to `main` in large pull requests.
 
 ## Corpus lanes
 
-| Lane | Open at start | Open now | State |
-|---|---|---|---|
-| fts-core | 98 | 98 | building |
-| fts-config | 84 | 84 | building |
-| geometry | 85 | 27 | building |
-| net-money-time | 130 | 19 | building |
-| ranges-types | 118 | 117 | building |
-| json | 88 | 7 | building |
-| xml-lob-text | 112 | 70 | building |
-| triggers | 130 | 130 | building |
-| dml-constraints | 95 | 93 | building |
-| rules-views | 88 | 41 | building |
-| indexes | 133 | 87 | building |
-| extensibility | 175 | 152 | building |
-| stats-admin | 157 | 153 | building |
-| tables | 164 | 163 | building |
-| functions | 85 | 84 | building |
-| security-queries | 188 | 184 | building |
+The first round of lanes started from these open cases. 30 cases were open in all at `86772500`.
+
+| Lane | Open at start |
+|---|---|
+| fts-core | 98 |
+| fts-config | 84 |
+| geometry | 85 |
+| net-money-time | 130 |
+| ranges-types | 118 |
+| json | 88 |
+| xml-lob-text | 112 |
+| triggers | 130 |
+| dml-constraints | 95 |
+| rules-views | 88 |
+| indexes | 133 |
+| extensibility | 175 |
+| stats-admin | 157 |
+| tables | 164 |
+| functions | 85 |
+| security-queries | 188 |
+
+## Numbers that are modelled
+
+`EXPLAIN ANALYZE` of hashed grouping shows `Memory Usage` as PostgreSQL's hash table would take it for the same
+groups. It is computed from the real groups and is not memory PGArbor uses; the number of batches is always one.
+The size of that table depends on the planner's estimate of the groups, which does not use column statistics yet, so
+for an analyzed table it can differ from PostgreSQL.
 
 ## Beyond the corpus
 

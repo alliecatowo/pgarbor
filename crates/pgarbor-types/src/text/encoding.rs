@@ -1,22 +1,35 @@
 //! Encoding conversion functions (`convert`, `convert_from`, `convert_to`,
 //! `length(bytea, name)`), after the rules of `mbutils.c`.
 //!
-//! The database encoding is UTF8. UTF8, SQL_ASCII and the single-byte encodings are complete. For
+//! UTF8, SQL_ASCII and the single-byte encodings are complete, also as the encoding of a database. For
 //! the multibyte East Asian encodings only ASCII input is handled (it is identical in all of them);
 //! anything else is 0A000.
+//!
+//! Values are Rust strings whatever the encoding of the database is:
+//!
+//! - In a single-byte encoding a string holds the Unicode characters its bytes stand for. A byte without one
+//!   (0x81 in WIN1252) is kept as [`UNMAPPED`] plus the byte; no client can send such a character.
+//! - In SQL_ASCII, which gives bytes above 0x7f no meaning, the character U+0080 to U+00FF is that byte.
+//!
+//! So a character is what PostgreSQL counts as one. [`server_bytes`] gives the bytes PostgreSQL stores, for
+//! everything that looks at bytes: lengths, hashes, order, conversions.
+
+use std::borrow::Cow;
 
 use pgarbor_common::{PgError, Result, SqlState};
 
 use super::encoding_data::{DIRECT, TO_UNICODE};
 use crate::catalog_data::BuiltinProc;
-use crate::context::FuncCtx;
+use crate::context::{FuncCtx, TypeEnv};
 use crate::datum::Datum;
 use crate::func::{FuncImpl, ScalarFn};
-use crate::system_funcs::{ENCODINGS, encoding_id};
+use crate::json::Jsonb;
+use crate::system_funcs::ENCODINGS;
+pub use crate::system_funcs::encoding_id;
 
 const LEASE: &str = "TYP-14";
-const SQL_ASCII: i32 = 0;
-const UTF8: i32 = 6;
+pub const SQL_ASCII: i32 = 0;
+pub const UTF8: i32 = 6;
 const MULE_INTERNAL: i32 = 7;
 
 pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
@@ -30,7 +43,14 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
     Some(FuncImpl::Scalar(f))
 }
 
-fn name_of(encoding: i32) -> &'static str {
+/// PG `PG_VALID_BE_ENCODING`: an encoding a database can have. The others are for clients only.
+pub fn is_server_encoding(encoding: i32) -> bool {
+    const KOI8U: i32 = 34;
+    (SQL_ASCII..=KOI8U).contains(&encoding)
+}
+
+/// The canonical name (PG `pg_encoding_to_char`), empty for an unknown number.
+pub fn name_of(encoding: i32) -> &'static str {
     usize::try_from(encoding).ok().and_then(|i| ENCODINGS.get(i)).map_or("", |e| e.0)
 }
 
@@ -74,6 +94,164 @@ fn untranslatable(bytes: &[u8], from: i32, to: i32) -> PgError {
             name_of(to)
         ),
     )
+}
+
+/// First of the 256 private characters that stand for bytes without a character.
+pub const UNMAPPED: u32 = 0x10_FF00;
+pub const LATIN1: i32 = 8;
+
+/// Whether PGArbor can keep text in this server encoding.
+pub fn is_supported_server_encoding(encoding: i32) -> bool {
+    matches!(encoding, UTF8 | SQL_ASCII) || (is_server_encoding(encoding) && single_byte(encoding).is_some())
+}
+
+/// The bytes `text` has in a database with `encoding`.
+pub fn server_bytes(encoding: i32, text: &str) -> Cow<'_, [u8]> {
+    if encoding == UTF8 || text.is_ascii() {
+        return Cow::Borrowed(text.as_bytes());
+    }
+    let table = single_byte(encoding);
+    let byte = |c: char| {
+        let code = u32::from(c);
+        let mapped = table.and_then(|t| t.iter().position(|&u| u != 0 && u32::from(u) == code)).map(|i| i as u8 | 0x80);
+        // Below 0x100 is a byte of SQL_ASCII, from UNMAPPED on a byte without a character.
+        mapped.filter(|_| !c.is_ascii()).unwrap_or((code & 0xff) as u8)
+    };
+    Cow::Owned(text.chars().map(byte).collect())
+}
+
+/// Number of bytes `text` has in a database with `encoding`.
+pub fn server_length(encoding: i32, text: &str) -> usize {
+    if encoding == UTF8 { text.len() } else { text.chars().count() }
+}
+
+/// The string for `bytes`, which must be valid in the database encoding `encoding` (22021 if not).
+pub fn server_text(encoding: i32, bytes: &[u8]) -> Result<Cow<'_, str>> {
+    verify(bytes, encoding)?;
+    if encoding == UTF8 || bytes.is_ascii() {
+        return std::str::from_utf8(bytes).map(Cow::Borrowed).map_err(|e| {
+            invalid_sequence(UTF8, bytes.get(e.valid_up_to()..).unwrap_or_default())
+        });
+    }
+    let table = single_byte(encoding);
+    let character = |&b: &u8| match table.and_then(|t| t.get(usize::from(b.checked_sub(0x80)?))) {
+        Some(0) => char::from_u32(UNMAPPED + u32::from(b)),
+        Some(&u) => char::from_u32(u32::from(u)),
+        None => None,
+    };
+    Ok(Cow::Owned(bytes.iter().map(|b| character(b).unwrap_or(char::from(*b))).collect()))
+}
+
+/// The string for a character given as Unicode code point, as `\u` escapes do (PG `pg_unicode_to_server`).
+pub fn unicode_to_server(encoding: i32, c: char) -> Result<char> {
+    if c.is_ascii() || encoding == UTF8 {
+        return Ok(c);
+    }
+    if encoding == SQL_ASCII {
+        return Err(no_conversion(UTF8, SQL_ASCII));
+    }
+    transcode(c.encode_utf8(&mut [0; 4]).as_bytes(), UTF8, encoding).map(|_| c)
+}
+
+/// Whether a database with `encoding` can keep the character `c` of a string.
+fn is_kept(encoding: i32, c: char) -> bool {
+    let code = u32::from(c);
+    match single_byte(encoding) {
+        _ if c.is_ascii() => true,
+        Some(table) => (UNMAPPED..UNMAPPED + 0x100).contains(&code) || table.iter().any(|&u| u32::from(u) == code),
+        None => encoding == UTF8 || code < 0x100,
+    }
+}
+
+/// 22P05 when a function made a character that the database encoding does not have, out of an escape in its
+/// argument or as the other case of a character.
+pub fn check_result(env: &dyn TypeEnv, result: &Datum) -> Result<()> {
+    let encoding = env.database_text().encoding;
+    if encoding == UTF8 {
+        return Ok(());
+    }
+    let check = |s: &str| match s.chars().find(|c| !is_kept(encoding, *c)) {
+        Some(c) => unicode_to_server(encoding, c).map(drop),
+        None => Ok(()),
+    };
+    match result {
+        Datum::Text(s) | Datum::Json(s) => check(s),
+        Datum::Jsonb(value) => {
+            let mut stack = vec![value];
+            while let Some(value) = stack.pop() {
+                match value {
+                    Jsonb::String(s) => check(s)?,
+                    Jsonb::Array(items) => stack.extend(items),
+                    Jsonb::Object(pairs) => {
+                        pairs.iter().try_for_each(|(key, _)| check(key))?;
+                        stack.extend(pairs.iter().map(|(_, value)| value));
+                    }
+                    Jsonb::Null | Jsonb::Bool(_) | Jsonb::Number(_) => {}
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn no_conversion(from: i32, to: i32) -> PgError {
+    let e = format!("conversion between {} and {} is not supported", name_of(from), name_of(to));
+    PgError::new(SqlState::FEATURE_NOT_SUPPORTED, e)
+}
+
+/// Whether clients with the encoding `client` can use a database in `server` (PG `SetClientEncoding`).
+pub fn check_client_encoding(client: i32, server: i32) -> Result<()> {
+    let direct = |from, to| DIRECT.iter().any(|(f, t, _)| *f == from && *t == to);
+    let same = client == server || client == SQL_ASCII || server == SQL_ASCII;
+    if same || client == UTF8 || server == UTF8 || direct(client, server) { Ok(()) } else { Err(no_conversion(client, server)) }
+}
+
+/// What a client sent, as the string a database in `server` keeps (PG `pg_client_to_server`).
+pub fn from_client(bytes: &[u8], client: i32, server: i32) -> Result<Cow<'_, str>> {
+    if client == server || client == SQL_ASCII {
+        return server_text(server, bytes);
+    }
+    verify(bytes, client)?;
+    match transcode(bytes, client, server)? {
+        converted if converted == bytes => server_text(server, bytes),
+        converted => Ok(Cow::Owned(server_text(server, &converted)?.into_owned())),
+    }
+}
+
+/// `text` of a database in `server` in the encoding of a client (PG `pg_server_to_client`).
+pub fn to_client(text: &str, server: i32, client: i32) -> Result<Cow<'_, [u8]>> {
+    let bytes = server_bytes(server, text);
+    if client == server || client == SQL_ASCII {
+        return Ok(bytes);
+    }
+    if server == SQL_ASCII {
+        verify(&bytes, client)?;
+        return Ok(bytes);
+    }
+    transcode(&bytes, server, client).map(Cow::Owned)
+}
+
+/// Converts between what a client sends and receives and the strings of its database.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextCodec {
+    pub client: i32,
+    pub server: i32,
+}
+
+impl Default for TextCodec {
+    fn default() -> TextCodec {
+        TextCodec { client: UTF8, server: UTF8 }
+    }
+}
+
+impl TextCodec {
+    pub fn decode<'b>(&self, bytes: &'b [u8]) -> Result<Cow<'b, str>> {
+        from_client(bytes, self.client, self.server)
+    }
+    pub fn encode<'t>(&self, text: &'t str) -> Result<Cow<'t, [u8]>> {
+        to_client(text, self.server, self.client)
+    }
 }
 
 /// Check that `bytes` is valid in `encoding` and return its length in characters.
@@ -187,26 +365,22 @@ fn converted(bytes: &[u8], from: i32, to: i32) -> Result<Vec<u8>> {
     transcode(bytes, from, to)
 }
 
-fn text_datum(bytes: Vec<u8>) -> Result<Datum> {
-    String::from_utf8(bytes)
-        .map(Datum::Text)
-        .map_err(|e| invalid_sequence(UTF8, e.as_bytes().get(e.utf8_error().valid_up_to()..).unwrap_or_default()))
-}
-
 fn convert(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     let from = encoding_arg(args, 1, "source ")?;
     let to = encoding_arg(args, 2, "destination ")?;
     Ok(Datum::Bytea(converted(bytes_arg(args, 0)?, from, to)?))
 }
 
-fn convert_from(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn convert_from(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let from = encoding_arg(args, 1, "source ")?;
-    text_datum(converted(bytes_arg(args, 0)?, from, UTF8)?)
+    let server = ctx.env.database_text().encoding;
+    server_text(server, &converted(bytes_arg(args, 0)?, from, server)?).map(|s| Datum::Text(s.into_owned()))
 }
 
-fn convert_to(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn convert_to(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let to = encoding_arg(args, 1, "destination ")?;
-    Ok(Datum::Bytea(converted(text_arg(args, 0)?.as_bytes(), UTF8, to)?))
+    let server = ctx.env.database_text().encoding;
+    Ok(Datum::Bytea(converted(&server_bytes(server, text_arg(args, 0)?), server, to)?))
 }
 
 fn length_in_encoding(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
@@ -229,6 +403,31 @@ mod tests {
     fn direct_cyrillic_mapping_is_not_the_unicode_round_trip() {
         // Through Unicode, KOI8R 0xA4 would become WIN866 0xD6; PostgreSQL maps it to 0xF3.
         assert_eq!(converted(&[0xa4], id("koi8r"), id("win866")).unwrap(), vec![0xf3]);
+    }
+
+    #[test]
+    fn databases_keep_the_bytes_of_their_encoding() {
+        let (win1252, koi8r) = (id("win1252"), id("koi8r"));
+        let bytes: Vec<u8> = (1..=255).collect();
+        for encoding in [SQL_ASCII, LATIN1, win1252, koi8r, id("iso88598")] {
+            let text = server_text(encoding, &bytes).unwrap();
+            assert_eq!(text.chars().count(), bytes.len());
+            assert_eq!(*server_bytes(encoding, &text), bytes, "{}", name_of(encoding));
+        }
+        assert_eq!(from_client("\u{e9}".as_bytes(), UTF8, LATIN1).unwrap(), "\u{e9}");
+        assert_eq!(from_client("\u{e9}".as_bytes(), UTF8, SQL_ASCII).unwrap(), "\u{c3}\u{a9}");
+        assert_eq!(from_client(&[0xe9], LATIN1, UTF8).unwrap(), "\u{e9}");
+        assert_eq!(*to_client("\u{c3}\u{a9}", SQL_ASCII, UTF8).unwrap(), *"\u{e9}".as_bytes());
+        assert_eq!(*to_client("\u{e9}", UTF8, LATIN1).unwrap(), [0xe9]);
+        let unmapped = server_text(win1252, &[0x81]).unwrap();
+        for e in [
+            from_client("\u{20ac}".as_bytes(), UTF8, LATIN1).unwrap_err(),
+            from_client(unmapped.as_bytes(), UTF8, win1252).unwrap_err(),
+            to_client(&unmapped, win1252, UTF8).unwrap_err(),
+        ] {
+            assert_eq!(e.sqlstate, SqlState::UNTRANSLATABLE_CHARACTER);
+        }
+        assert!(check_client_encoding(LATIN1, UTF8).is_ok() && check_client_encoding(LATIN1, koi8r).is_err());
     }
 
     #[test]

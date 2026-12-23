@@ -261,6 +261,8 @@ pub fn builtin_relations() -> &'static [Relation] {
                     .iter()
                     .map(|c| {
                         let coll = pgarbor_types::registry::lookup_type(c.type_oid).map(|t| t.collation).unwrap_or(0);
+                        // Catalogs do not depend on the locale of the database.
+                        let coll = if r.kind == b'r' && coll == DEFAULT_COLLATION { C_COLLATION } else { coll };
                         let mut col = Column::new(c.attnum, c.name, TypeId::new(c.type_oid, c.typmod), coll);
                         col.not_null = c.not_null;
                         col

@@ -53,6 +53,7 @@ use crate::func::{FuncImpl, ScalarFn};
 use crate::io;
 use crate::oids;
 use crate::text::collate::{nondeterministic, refuse_nondeterministic, TextOrder};
+use crate::text::encoding::{server_bytes, server_length, server_text, unicode_to_server, UTF8};
 use crate::text::io::{bpchar_trimmed, truncate_name};
 use pgarbor_common::{PgError, Result, SqlState};
 
@@ -270,8 +271,8 @@ fn char_count_i32(s: &str) -> Result<i32> {
     i32::try_from(s.chars().count()).map_err(|_| int4_overflow())
 }
 
-fn byte_count_i32(s: &str) -> Result<i32> {
-    i32::try_from(s.len()).map_err(|_| int4_overflow())
+fn byte_count_i32(ctx: &FuncCtx, s: &str) -> Result<i32> {
+    i32::try_from(server_length(ctx.env.database_text().encoding, s)).map_err(|_| int4_overflow())
 }
 
 /// Slice starting after `skip` characters and holding at most `take` characters (the whole remainder
@@ -323,6 +324,7 @@ fn cmp_args(a: &[Datum], ctx: &FuncCtx, how: Compare) -> Result<i32> {
         TextOrder::Icu(_) | TextOrder::Indeterminate if matches!(how, Compare::Text | Compare::Bpchar) => {
             Ok(ctx.env.text_order().compare(x, y)? as i32)
         }
+        TextOrder::Bytes(encoding) => Ok(str_cmp(&server_bytes(encoding, x), &server_bytes(encoding, y))),
         _ => Ok(str_cmp(x.as_bytes(), y.as_bytes())),
     }
 }
@@ -436,22 +438,22 @@ text_cmp_int!(btbpchar_pattern_cmp, Compare::BpcharPattern);
 // Hashing (PG hash_bytes / hash_uint32 ports live in crate::compare)
 // ---------------------------------------------------------------------------------------------
 
-fn hashtext(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
-    Ok(Datum::Int4(pg_hash_bytes(text_arg(a, 0)?.as_bytes())? as i32))
+fn hashtext(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    Ok(Datum::Int4(pg_hash_bytes(&ctx.server_bytes(text_arg(a, 0)?))? as i32))
 }
 
-fn hashtextextended(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn hashtextextended(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let seed = int8_arg(a, 1)? as u64;
-    Ok(Datum::Int8(pg_hash_bytes_extended(text_arg(a, 0)?.as_bytes(), seed)? as i64))
+    Ok(Datum::Int8(pg_hash_bytes_extended(&ctx.server_bytes(text_arg(a, 0)?), seed)? as i64))
 }
 
-fn hashbpchar(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
-    Ok(Datum::Int4(pg_hash_bytes(bpchar_trimmed(text_arg(a, 0)?).as_bytes())? as i32))
+fn hashbpchar(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    Ok(Datum::Int4(pg_hash_bytes(&ctx.server_bytes(bpchar_trimmed(text_arg(a, 0)?)))? as i32))
 }
 
-fn hashbpcharextended(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn hashbpcharextended(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let seed = int8_arg(a, 1)? as u64;
-    Ok(Datum::Int8(pg_hash_bytes_extended(bpchar_trimmed(text_arg(a, 0)?).as_bytes(), seed)? as i64))
+    Ok(Datum::Int8(pg_hash_bytes_extended(&ctx.server_bytes(bpchar_trimmed(text_arg(a, 0)?)), seed)? as i64))
 }
 
 /// `hashchar`: `hash_uint32((int32) PG_GETARG_CHAR(0))`, where `char` is signed in the C ABI.
@@ -487,9 +489,9 @@ fn name_bpchar(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
 }
 
 /// `text_char`: first byte of the string, or 0 for ''.
-fn text_char(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn text_char(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let s = text_arg(a, 0)?;
-    Ok(Datum::Char(s.as_bytes().first().copied().unwrap_or(0)))
+    Ok(Datum::Char(ctx.server_bytes(s).first().copied().unwrap_or(0)))
 }
 
 /// A `"char"` byte as text. Bytes >= 0x80 are not valid UTF-8 on their own, so they are rejected.
@@ -551,17 +553,18 @@ fn bpcharlen(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     Ok(Datum::Int4(char_count_i32(bpchar_trimmed(text_arg(a, 0)?))?))
 }
 
-fn textoctetlen(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
-    Ok(Datum::Int4(byte_count_i32(text_arg(a, 0)?)?))
+fn textoctetlen(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    Ok(Datum::Int4(byte_count_i32(ctx, text_arg(a, 0)?)?))
 }
 
-fn bpcharoctetlen(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
-    Ok(Datum::Int4(byte_count_i32(text_arg(a, 0)?)?))
+fn bpcharoctetlen(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    Ok(Datum::Int4(byte_count_i32(ctx, text_arg(a, 0)?)?))
 }
 
 /// SQL-language `bit_length(text)` (oid 1811): `octet_length(s) * 8`.
-fn bit_length(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
-    let bits = text_arg(a, 0)?.len().checked_mul(8).ok_or_else(int4_overflow)?;
+fn bit_length(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    let bytes = server_length(ctx.env.database_text().encoding, text_arg(a, 0)?);
+    let bits = bytes.checked_mul(8).ok_or_else(int4_overflow)?;
     Ok(Datum::Int4(i32::try_from(bits).map_err(|_| int4_overflow())?))
 }
 
@@ -665,7 +668,7 @@ pub(crate) fn simple_lower(c: char) -> char {
 
 /// Simple uppercase mapping. A character whose full mapping is multi-character keeps itself
 /// (`ß` stays `ß`), which is the simple mapping for it.
-fn simple_upper(c: char) -> char {
+pub(super) fn simple_upper(c: char) -> char {
     let mut it = c.to_uppercase();
     match (it.next(), it.next()) {
         (Some(u), None) => u,
@@ -674,7 +677,7 @@ fn simple_upper(c: char) -> char {
 }
 
 /// Simple titlecase mapping: the Latin digraphs differ from uppercase, the rest use uppercase.
-fn simple_title(c: char) -> char {
+pub(super) fn simple_title(c: char) -> char {
     match c as u32 {
         0x1C4..=0x1C6 => '\u{1C5}',
         0x1C7..=0x1C9 => '\u{1C8}',
@@ -682,11 +685,6 @@ fn simple_title(c: char) -> char {
         0x1F1..=0x1F3 => '\u{1F2}',
         _ => simple_upper(c),
     }
-}
-
-/// Whether the collation classifies and case-maps ASCII only: `C`, `POSIX` and `ucs_basic`.
-pub(super) fn ascii_ctype(collation: u32) -> bool {
-    matches!(collation, 950 | 951 | 962)
 }
 
 /// 42P22 when the case mapping has no determinable collation. `casefold` reports itself as
@@ -705,11 +703,7 @@ fn lower(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     if let TextOrder::Icu(c) = ctx.env.text_order() {
         return c.lower(s).map(Datum::Text);
     }
-    Ok(Datum::Text(if ascii_ctype(ctx.collation) {
-        s.to_ascii_lowercase()
-    } else {
-        s.chars().map(simple_lower).collect()
-    }))
+    Ok(Datum::Text(ctx.ctype().lower(s)))
 }
 
 fn upper(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
@@ -718,18 +712,11 @@ fn upper(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     if let TextOrder::Icu(c) = ctx.env.text_order() {
         return c.upper(s).map(Datum::Text);
     }
-    Ok(Datum::Text(if ascii_ctype(ctx.collation) {
-        s.to_ascii_uppercase()
-    } else {
-        s.chars().map(simple_upper).collect()
-    }))
+    Ok(Datum::Text(ctx.ctype().upper(s)))
 }
 
-/// Words are maximal runs of alphanumerics: the first character of each word is titlecased, the
-/// rest are lowercased, and everything else is copied unchanged.
 fn initcap(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     check_case_collation(ctx.collation, "initcap")?;
-    let ascii = ascii_ctype(ctx.collation);
     let s = text_arg(a, 0)?;
     // ICU titlecases at word boundaries, which are those below only in plain words.
     let plain = |c: char| c.is_ascii_alphanumeric() || c.is_ascii_whitespace();
@@ -739,20 +726,7 @@ fn initcap(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
         }
         return Ok(Datum::Text(c.title_ascii(s)));
     }
-    let mut out = String::with_capacity(s.len());
-    let mut prev_alnum = false;
-    for c in s.chars() {
-        let alnum = if ascii { c.is_ascii_alphanumeric() } else { c.is_alphanumeric() };
-        if !alnum {
-            out.push(c);
-        } else if prev_alnum {
-            out.push(if ascii { c.to_ascii_lowercase() } else { simple_lower(c) });
-        } else {
-            out.push(if ascii { c.to_ascii_uppercase() } else { simple_title(c) });
-        }
-        prev_alnum = alnum;
-    }
-    Ok(Datum::Text(out))
+    Ok(Datum::Text(ctx.ctype().initcap(s)))
 }
 
 fn ltrim(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
@@ -952,11 +926,16 @@ fn text_right(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     Ok(Datum::Text(take_chars(s, skip, None).to_string()))
 }
 
-fn ascii(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
-    Ok(Datum::Int4(text_arg(a, 0)?.chars().next().map(|c| c as i32).unwrap_or(0)))
+fn ascii(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    let first = text_arg(a, 0)?.chars().next();
+    if ctx.env.database_text().encoding != UTF8 {
+        let byte = first.and_then(|c| ctx.server_bytes(c.encode_utf8(&mut [0; 4])).first().copied());
+        return Ok(Datum::Int4(byte.unwrap_or(0).into()));
+    }
+    Ok(Datum::Int4(first.map(|c| c as i32).unwrap_or(0)))
 }
 
-fn chr(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn chr(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let n = int4_arg(a, 0)?;
     if n < 0 {
         return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "character number must be positive"));
@@ -965,11 +944,15 @@ fn chr(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
         return Err(PgError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, "null character not permitted"));
     }
     let cv = n as u32;
-    if cv > 0x10_FFFF {
+    let encoding = ctx.env.database_text().encoding;
+    if cv > if encoding == UTF8 { 0x10_FFFF } else { 0xFF } {
         return Err(PgError::new(
             SqlState::PROGRAM_LIMIT_EXCEEDED,
             format!("requested character too large for encoding: {cv}"),
         ));
+    }
+    if encoding != UTF8 {
+        return Ok(Datum::Text(server_text(encoding, &[cv as u8])?.into_owned()));
     }
     if (0xD800..=0xDFFF).contains(&cv) {
         return Err(PgError::new(
@@ -1034,14 +1017,14 @@ fn is_utf16_second(c: u32) -> bool {
     (0xDC00..=0xDFFF).contains(&c)
 }
 
-fn push_code_point(out: &mut String, cp: u32) -> Result<()> {
+fn push_code_point(encoding: i32, out: &mut String, cp: u32) -> Result<()> {
     if cp == 0 {
         // Text values never hold U+0000 (TYP-13 rule), so the NUL escape is rejected.
         return Err(invalid_utf8_byte(0));
     }
     match char::from_u32(cp) {
         Some(c) => {
-            out.push(c);
+            out.push(unicode_to_server(encoding, c)?);
             Ok(())
         }
         None => Err(invalid_surrogate_pair()),
@@ -1050,7 +1033,7 @@ fn push_code_point(out: &mut String, cp: u32) -> Result<()> {
 
 /// PG `unistr` (varlena.c): `\XXXX`, `\+XXXXXX`, `\uXXXX`, `\UXXXXXXXX` and `\\`, with UTF-16
 /// surrogate pairs combined.
-fn unistr_impl(s: &str) -> Result<String> {
+fn unistr_impl(encoding: i32, s: &str) -> Result<String> {
     let b = s.as_bytes();
     let mut out = String::with_capacity(b.len());
     let mut pair_first: u32 = 0;
@@ -1089,7 +1072,7 @@ fn unistr_impl(s: &str) -> Result<String> {
             if is_utf16_first(cp) {
                 pair_first = cp;
             } else {
-                push_code_point(&mut out, cp)?;
+                push_code_point(encoding, &mut out, cp)?;
             }
             i += width;
         } else {
@@ -1110,8 +1093,8 @@ fn unistr_impl(s: &str) -> Result<String> {
     Ok(out)
 }
 
-fn unistr(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
-    Ok(Datum::Text(unistr_impl(text_arg(a, 0)?)?))
+fn unistr(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    Ok(Datum::Text(unistr_impl(ctx.env.database_text().encoding, text_arg(a, 0)?)?))
 }
 
 /// `$n::text` as the SQL bodies of `textanycat`/`anytextcat` do: the output function, except that

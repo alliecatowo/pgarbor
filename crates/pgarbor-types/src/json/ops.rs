@@ -540,7 +540,7 @@ fn rotate_high_and_low(v: u64) -> u64 {
 fn hash_scalar32(v: &Jsonb, ctx: &FuncCtx) -> Result<u32> {
     Ok(match v {
         Jsonb::Null => 0x01,
-        Jsonb::String(s) => pg_hash_bytes(s.as_bytes())?,
+        Jsonb::String(s) => pg_hash_bytes(&ctx.server_bytes(s))?,
         Jsonb::Number(n) => match crate::func::call(HASH_NUMERIC_OID, &[Datum::Numeric(n.clone())], ctx)? {
             Datum::Int4(h) => h as u32,
             _ => return Err(bad_arg()),
@@ -560,7 +560,7 @@ fn hash_scalar32(v: &Jsonb, ctx: &FuncCtx) -> Result<u32> {
 fn hash_scalar64(v: &Jsonb, seed: u64, ctx: &FuncCtx) -> Result<u64> {
     Ok(match v {
         Jsonb::Null => seed.wrapping_add(0x01),
-        Jsonb::String(s) => pg_hash_bytes_extended(s.as_bytes(), seed)?,
+        Jsonb::String(s) => pg_hash_bytes_extended(&ctx.server_bytes(s), seed)?,
         Jsonb::Number(n) => match crate::func::call(
             HASH_NUMERIC_EXTENDED_OID,
             &[Datum::Numeric(n.clone()), Datum::Int8(seed as i64)],
@@ -595,7 +595,7 @@ fn hash_walk32(v: &Jsonb, h: &mut u32, ctx: &FuncCtx) -> Result<()> {
         Jsonb::Object(pairs) => {
             *h ^= JB_FOBJECT;
             for (k, val) in pairs {
-                let key_hash = pg_hash_bytes(k.as_bytes())?;
+                let key_hash = pg_hash_bytes(&ctx.server_bytes(k))?;
                 *h = h.rotate_left(1) ^ key_hash;
                 hash_walk32(val, h, ctx)?;
             }
@@ -619,7 +619,7 @@ fn hash_walk64(v: &Jsonb, seed: u64, h: &mut u64, ctx: &FuncCtx) -> Result<()> {
         Jsonb::Object(pairs) => {
             *h ^= ((JB_FOBJECT as u64) << 32) | JB_FOBJECT as u64;
             for (k, val) in pairs {
-                let key_hash = pg_hash_bytes_extended(k.as_bytes(), seed)?;
+                let key_hash = pg_hash_bytes_extended(&ctx.server_bytes(k), seed)?;
                 *h = rotate_high_and_low(*h) ^ key_hash;
                 hash_walk64(val, seed, h, ctx)?;
             }

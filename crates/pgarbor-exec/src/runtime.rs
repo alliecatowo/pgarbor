@@ -42,14 +42,16 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use pgarbor_common::{Oid, PgError, Result};
-use pgarbor_plan::explain_fmt::NodeActual;
-use pgarbor_plan::plan::{ColumnDesc, OutCol, PlanKind};
+use pgarbor_catalog::CatalogSnapshot;
+use pgarbor_plan::explain_fmt::{NodeActual, TriggerReport};
+use pgarbor_plan::plan::{ColumnDesc, OutCol, Plan, PlanKind};
 use pgarbor_sql::ir::SubLinkKind;
 use pgarbor_types::catalog_data::Volatility;
 use pgarbor_types::func::FuncHandle;
 use pgarbor_types::Datum;
 
 use crate::context::{ExecContext, SessionEnv};
+use crate::trigger_stats::TriggerStats;
 use crate::txn::ExecTxn;
 
 /// One row of values (`PlanNode::width()` slots).
@@ -309,6 +311,10 @@ pub struct Instrumented {
 
 impl Instrumented {
     pub fn new(inner: Box<dyn RowSource>, index: usize, stats: Rc<RefCell<Vec<NodeActual>>>) -> Instrumented {
+        // A node that never runs still shows what it counted: nothing.
+        if let Some(a) = stats.borrow_mut().get_mut(index) {
+            a.scan = inner.scan_counters();
+        }
         Instrumented { inner, index, stats, started: false }
     }
 }
@@ -384,6 +390,8 @@ pub struct PlanStream {
     pub(crate) locks_rows: bool,
     /// Set for a cursor's query: the positions before the first row, then those of each row.
     pub(crate) positions: Option<Vec<Vec<RowPosition>>>,
+    /// The triggers it fires; `None` unless statistics are collected.
+    trigger_stats: Option<TriggerStats>,
     /// Such a plan has run: its row events are due although rows may still be waiting.
     ran: bool,
 }
@@ -408,7 +416,8 @@ impl RowSource for Completed {
 
 impl PlanStream {
     pub(crate) fn from_parts(root: Box<dyn RowSource>, rt: Runtime, kind: PlanKind, desc: Vec<ColumnDesc>) -> PlanStream {
-        PlanStream { root, rt, kind, desc, done: false, returned: 0, affected: None, view: None, positions: None, after: Vec::new(), changes: Vec::new(), writes: false, locks_rows: false, ran: false }
+        let trigger_stats = rt.stats.is_some().then(TriggerStats::default);
+        PlanStream { root, rt, trigger_stats, kind, desc, done: false, returned: 0, affected: None, view: None, positions: None, after: Vec::new(), changes: Vec::new(), writes: false, locks_rows: false, ran: false }
     }
 
     /// Fetch up to `max_rows` rows (`None` = all). Sets `is_done()` when the operator returned
@@ -421,6 +430,7 @@ impl PlanStream {
         let outer = std::mem::replace(&mut cx.stmt.after, std::mem::take(&mut self.after));
         let outer_changes = std::mem::replace(&mut cx.stmt.changes, std::mem::take(&mut self.changes));
         let outer_requeued = std::mem::take(&mut cx.stmt.requeued_after);
+        let outer_stats = std::mem::replace(&mut cx.stmt.trigger_stats, self.trigger_stats.take());
         // Taken before the fetch drops the finished stream's view.
         let view = self.view.clone();
         let mut out = self.fetch_from_view(cx, max_rows);
@@ -434,6 +444,7 @@ impl PlanStream {
         self.after = std::mem::replace(&mut cx.stmt.after, outer);
         self.changes = std::mem::replace(&mut cx.stmt.changes, outer_changes);
         cx.stmt.requeued_after = outer_requeued;
+        self.trigger_stats = std::mem::replace(&mut cx.stmt.trigger_stats, outer_stats);
         out
     }
 
@@ -545,6 +556,11 @@ impl PlanStream {
             PlanKind::Delete => format!("DELETE {n}"),
             PlanKind::Merge => format!("MERGE {n}"),
         }
+    }
+
+    /// The triggers fired so far by this stream of `plan`, if they are counted.
+    pub(crate) fn fired_triggers(&self, snap: &CatalogSnapshot, plan: &Plan) -> TriggerReport {
+        self.trigger_stats.as_ref().map(|s| s.report(snap, plan)).unwrap_or_default()
     }
 
     /// EXPLAIN ANALYZE actuals gathered so far (None unless `collect_stats` was on at open).

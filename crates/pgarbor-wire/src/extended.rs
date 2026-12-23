@@ -83,6 +83,7 @@ pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, msg: Frontend) ->
             let output = match session.execute(&portal, if max_rows <= 0 { 0 } else { max_rows as u32 }) {
                 Ok(v) => v, Err(e) => return report_error(ctx, session, e),
             };
+            ctx.io.borrow_mut().codec = session.text_codec()?;
             ctx.reporter.note_all(&output.param_status);
             // Notices raised while a COPY ran went out with its data; the rest follow CopyDone.
             if let Some(copy) = &ctx.copy {
@@ -110,6 +111,7 @@ pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, msg: Frontend) ->
         }
         Frontend::Sync => {
             let result = session.sync();
+            ctx.io.borrow_mut().codec = session.text_codec()?;
             // What the commit raised (deferred triggers).
             result_encode::send_notices(&mut ctx.io.borrow_mut(), &session.take_client_notices())?;
             let status = match result {
@@ -151,6 +153,7 @@ fn report_error(ctx: &mut SessionCtx<'_>, session: &mut Session, err: PgError) -
     }
     ctx.skipping_until_sync = true;
     let mut io = ctx.io.borrow_mut();
+    io.codec = session.text_codec()?;
     let notices = session.take_client_notices();
     if err.severity == Severity::Fatal || err.severity == Severity::Panic {
         result_encode::send_notices(&mut io, &notices)?;
