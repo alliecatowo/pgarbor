@@ -554,7 +554,7 @@ fn unquote_argument(text: &str) -> &str {
 }
 
 /// An I/O error without Rust's `(os error N)` suffix, the way psql prints `strerror` text.
-fn io_reason(error: &std::io::Error) -> String {
+pub(crate) fn io_reason(error: &std::io::Error) -> String {
     let text = error.to_string();
     match text.find(" (os error") {
         Some(index) => text[..index].to_owned(),

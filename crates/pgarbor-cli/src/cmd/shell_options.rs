@@ -1,6 +1,8 @@
 //! The psql command-line options of `pgarbor shell`: the order of its `-c` and `-f` actions, and the
 //! settings that the other flags (`-v`, `-P`, `-A`, `-t`, `-x`, `-F`, `-q`, `-e`, ...) start a run with.
 
+use std::path::PathBuf;
+
 use clap::ArgMatches;
 use pgarbor::PgError;
 
@@ -65,4 +67,12 @@ pub fn settings_for(args: &ShellArgs, quiet: bool) -> CliResult<ShellSettings> {
         };
     }
     Ok(settings)
+}
+
+/// The startup file of psql: `$PSQLRC` when it is set and not empty, else `~/.psqlrc`.
+pub fn psqlrc_path() -> Option<PathBuf> {
+    match std::env::var_os("PSQLRC") {
+        Some(path) if !path.is_empty() => Some(PathBuf::from(path)),
+        _ => std::env::var_os("HOME").filter(|home| !home.is_empty()).map(|home| PathBuf::from(home).join(".psqlrc")),
+    }
 }

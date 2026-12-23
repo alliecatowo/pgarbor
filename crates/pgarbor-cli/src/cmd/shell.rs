@@ -100,7 +100,10 @@ fn run_mode(ctx: &mut Ctx, args: &ShellArgs, session: &mut Session, branch: &str
     if args.list {
         return Ok(run_command(ctx, session, "\\l", branch));
     }
-    let settings = shell_options::settings_for(args, ctx.quiet)?;
+    let mut settings = shell_options::settings_for(args, ctx.quiet)?;
+    if !args.no_psqlrc {
+        run_psqlrc(ctx, session, &mut settings, branch);
+    }
     if !args.sources.is_empty() {
         Ok(run_sources(ctx, args, session, branch, settings))
     } else if interactive && line_edit::terminal_supports_editing() && !args.no_readline {
@@ -117,6 +120,22 @@ fn run_mode(ctx: &mut Ctx, args: &ShellArgs, session: &mut Session, branch: &str
         }
         Ok(run_script(ctx, session, settings, &text, branch, None, None))
     }
+}
+
+/// psql reads its startup file before the first action, unless `-X` is given. A missing file is
+/// normal; the file's own errors are printed as they are for a script.
+fn run_psqlrc(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, branch: &str) {
+    let Some(path) = shell_options::psqlrc_path() else { return };
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            let _ = writeln!(ctx.err, "psql: error: {}: {}", path.display(), crate::cmd::shell_meta::io_reason(&e));
+            return;
+        }
+    };
+    let name = path.display().to_string();
+    let _ = run_lines(ctx, session, settings, branch, &text, Some(&name));
 }
 
 /// Runs the `-c` and `-f` actions in the order they were given, as psql's main does. `-1` wraps
@@ -189,7 +208,8 @@ fn run_action_file(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSet
         match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(e) => {
-                CliError::io(&format!("could not read {}", path.display()), &e).render(ctx);
+                // psql's words for a file it cannot open.
+                let _ = writeln!(ctx.err, "psql: error: {}: {}", path.display(), crate::cmd::shell_meta::io_reason(&e));
                 return Exit::FAILURE;
             }
         }
