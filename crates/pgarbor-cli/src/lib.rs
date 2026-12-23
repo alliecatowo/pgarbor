@@ -37,6 +37,8 @@ pub mod line_edit;
 pub mod meta;
 pub mod open;
 pub mod paths;
+pub mod pset;
+pub mod printer;
 pub mod render;
 pub mod reports;
 pub mod serve_registry;

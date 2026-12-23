@@ -1,15 +1,14 @@
-//! Display commands of the shell: `\pset`, `\x`, `\a`, `\t` and `\timing` (psql `command.c`, `do_pset`).
+//! Display commands of the shell: `\pset`, `\x`, `\a`, `\t`, `\timing` and `\csv` (psql `command.c`).
 //! They only change [`ShellSettings`]; the output is produced by [`crate::render::print_result_with`].
 //!
 //! Messages follow psql: a setting prints what it is now (`Border style is 2.`), `\x`, `\a`, `\t`
 //! and `\timing` print their state, and `\pset NAME` without a value prints the current state.
-//! Options psql has that PGArbor does not implement yet are refused by name, not ignored.
+//! The `\pset` options and their messages live in [`crate::pset`].
 
-use crate::cli::FormatArg;
 use crate::cmd::shell_meta::{parse_bool, ShellSettings};
 use crate::ctx::Ctx;
 use crate::display::{expanded_message, PagerMode};
-use crate::table::Expanded;
+use crate::table::{Expanded, Format};
 
 /// Run one display command. `command` is the backslash name without the slash; `arg` is the rest.
 pub fn run(ctx: &mut Ctx, settings: &mut ShellSettings, command: &str, arg: &str) {
@@ -27,93 +26,36 @@ pub fn run(ctx: &mut Ctx, settings: &mut ShellSettings, command: &str, arg: &str
             tuples_message(on)
         }),
         "a" if arg.is_empty() => {
-            let name = if format_name(settings) == "aligned" { "unaligned" } else { "aligned" };
-            set_format(settings, name)
+            let format = if settings.display.style.format == Format::Unaligned { Format::Aligned } else { Format::Unaligned };
+            set_format(settings, format)
         }
         "a" => Err(format!("\\a: takes no argument, got \"{arg}\"")),
         "csv" => {
-            let name = if format_name(settings) == "csv" { "aligned" } else { "csv" };
-            set_format(settings, name)
+            let format = if settings.display.style.format == Format::Csv { Format::Aligned } else { Format::Csv };
+            set_format(settings, format)
         }
         "pset" => pset(settings, arg),
         _ => Ok(String::new()),
     };
     match outcome {
-        Ok(message) if message.is_empty() => {}
-        Ok(message) => ctx.out_line(&message),
+        Ok(message) => {
+            for line in message.lines() {
+                ctx.out_line(line);
+            }
+        }
         Err(message) => crate::cmd::shell_meta::write_diagnostic(ctx, &message),
     }
 }
 
-/// `\pset NAME [VALUE]`: set (and report) one option, or report it when no value is given.
+/// `\pset NAME [VALUE]`: psql's `exec_command_pset`. With no name it lists every option.
 pub fn pset(settings: &mut ShellSettings, arg: &str) -> Result<String, String> {
-    let (param, raw) = match arg.split_once(char::is_whitespace) {
-        Some((param, value)) => (param, value.trim()),
+    let arg = arg.trim();
+    let (param, rest) = match arg.split_once(char::is_whitespace) {
+        Some((param, rest)) => (param, rest.trim()),
         None => (arg, ""),
     };
-    let value = unquote(raw);
-    let has_value = !raw.is_empty();
-    if param == "format" {
-        return if has_value { set_format(settings, value) } else { Ok(format_message(settings)) };
-    }
-    let style = &mut settings.display.style;
-    match param {
-        "" => Err("\\pset: missing required argument".to_string()),
-        "border" if has_value => {
-            style.border = match value {
-                "0" => 0,
-                "1" => 1,
-                "2" => 2,
-                _ => return Err("\\pset: border must be 0, 1 or 2".to_string()),
-            };
-            Ok(format!("Border style is {}.", style.border))
-        }
-        "border" => Ok(format!("Border style is {}.", style.border)),
-        "null" if has_value => {
-            style.null = value.to_string();
-            Ok(format!("Null display is \"{}\".", style.null))
-        }
-        "null" => Ok(format!("Null display is \"{}\".", style.null)),
-        "fieldsep" if has_value => {
-            style.field_sep = value.to_string();
-            Ok(format!("Field separator is \"{}\".", style.field_sep))
-        }
-        "fieldsep" => Ok(format!("Field separator is \"{}\".", style.field_sep)),
-        "footer" => {
-            style.footer = toggle(raw, style.footer, "pset footer")?;
-            // psql says nothing about the footer.
-            Ok(String::new())
-        }
-        "tuples_only" | "t" => {
-            style.tuples_only = toggle(raw, style.tuples_only, "pset tuples_only")?;
-            Ok(tuples_message(style.tuples_only))
-        }
-        "expanded" | "x" => {
-            style.expanded = expanded_command(value, style.expanded)?;
-            Ok(expanded_message(style.expanded).to_string())
-        }
-        "pager" if has_value => {
-            settings.display.pager = match value {
-                "on" => PagerMode::On,
-                "off" => PagerMode::Off,
-                "always" => PagerMode::Always,
-                _ => return Err("\\pset: pager must be on, off or always".to_string()),
-            };
-            Ok(pager_message(settings.display.pager))
-        }
-        "pager" => Ok(pager_message(settings.display.pager)),
-        "columns" if has_value => {
-            settings.display.columns = value.parse::<usize>().map_err(|_| "\\pset: columns must be a non-negative number".to_string())?;
-            Ok(columns_message(settings.display.columns))
-        }
-        "columns" => Ok(columns_message(settings.display.columns)),
-        "linestyle" | "unicode_border_linestyle" | "unicode_column_linestyle" | "unicode_header_linestyle" | "csv_fieldsep"
-        | "recordsep" | "recordsep_zero" | "fieldsep_zero" | "numericlocale" | "title" | "C" | "tableattr" | "T"
-        | "pager_min_lines" | "vertical" | "xheader_width" => {
-            Err(format!("\\pset: option \"{param}\" is not supported by PGArbor yet"))
-        }
-        other => Err(format!("\\pset: unknown option: {other}")),
-    }
+    let value = if rest.is_empty() { None } else { Some(unquote(rest)) };
+    crate::pset::run(&mut settings.display, param, value)
 }
 
 /// `\x [on|off|auto]`: with no argument the state toggles (psql: auto turns off).
@@ -155,53 +97,17 @@ fn tuples_message(on: bool) -> String {
     if on { "Tuples only is on." } else { "Tuples only is off." }.to_string()
 }
 
-/// The `\pset format` names; `csv` and `json` replace the table renderer, the others style it.
-fn set_format(settings: &mut ShellSettings, name: &str) -> Result<String, String> {
-    let (format, unaligned, wrapped) = match name {
-        "aligned" => (FormatArg::Table, false, false),
-        "unaligned" => (FormatArg::Table, true, false),
-        "wrapped" => (FormatArg::Table, false, true),
-        "csv" => (FormatArg::Csv, false, false),
-        "json" => (FormatArg::Json, false, false),
-        _ => return Err("\\pset: allowed formats are aligned, asciidoc, csv, html, latex, latex-longtable, troff-ms, unaligned, wrapped".to_string()),
-    };
-    settings.format = Some(format);
-    settings.display.style.psql_csv = name == "csv";
-    (settings.display.style.unaligned, settings.display.style.wrapped) = (unaligned, wrapped);
-    Ok(format_message(settings))
-}
-
-fn format_name(settings: &ShellSettings) -> &'static str {
-    let style = &settings.display.style;
-    match settings.format {
-        Some(FormatArg::Csv) => "csv",
-        Some(FormatArg::Json) => "json",
-        _ if style.unaligned => "unaligned",
-        _ if style.wrapped => "wrapped",
-        _ => "aligned",
-    }
-}
-
-fn format_message(settings: &ShellSettings) -> String {
-    format!("Output format is {}.", format_name(settings))
-}
-
-fn pager_message(mode: PagerMode) -> String {
-    match mode {
-        PagerMode::On => "Pager is used for long output.",
-        PagerMode::Always => "Pager is always used.",
-        PagerMode::Off => "Pager usage is off.",
-    }
-    .to_string()
-}
-
-fn columns_message(columns: usize) -> String {
-    if columns == 0 { "Target width is unset.".to_string() } else { format!("Target width is {columns}.") }
+/// `\a` and `\csv`: set the table format and print its name, as psql's `\a` does.
+fn set_format(settings: &mut ShellSettings, format: Format) -> Result<String, String> {
+    settings.display.style.format = format;
+    Ok(format!("Output format is {}.", crate::printer::format_name(format)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cmd::shell_meta::ShellSettings;
+    use crate::display::PagerMode;
 
     #[test]
     fn toggles_accept_psql_spellings_and_reject_others() {
@@ -220,29 +126,29 @@ mod tests {
     #[test]
     fn pset_sets_border_null_and_format() {
         let mut settings = ShellSettings::default();
-        assert_eq!(pset(&mut settings, "border 2"), Ok("Border style is 2.".to_string()));
+        assert_eq!(pset(&mut settings, "border 2"), Ok("Border style is 2.\n".to_string()));
         assert_eq!(settings.display.style.border, 2);
-        assert!(pset(&mut settings, "border 7").is_err());
-        assert_eq!(pset(&mut settings, "null '~'"), Ok("Null display is \"~\".".to_string()));
+        assert_eq!(pset(&mut settings, "border 7"), Ok("Border style is 7.\n".to_string()));
+        assert_eq!(pset(&mut settings, "null '~'"), Ok("Null display is \"~\".\n".to_string()));
         assert_eq!(settings.display.style.null, "~");
-        assert_eq!(pset(&mut settings, "format unaligned"), Ok("Output format is unaligned.".to_string()));
-        assert!(settings.display.style.unaligned);
+        assert_eq!(pset(&mut settings, "format unaligned"), Ok("Output format is unaligned.\n".to_string()));
+        assert_eq!(settings.display.style.format, Format::Unaligned);
     }
 
     #[test]
-    fn pset_reports_unsupported_and_unknown_options_by_name() {
+    fn pset_reports_unknown_options_by_name() {
         let mut settings = ShellSettings::default();
-        assert!(pset(&mut settings, "linestyle ascii").unwrap_err().contains("not supported"));
         assert_eq!(pset(&mut settings, "bogus"), Err("\\pset: unknown option: bogus".to_string()));
-        assert_eq!(pset(&mut settings, ""), Err("\\pset: missing required argument".to_string()));
+        let listing = pset(&mut settings, "").expect("listing");
+        assert!(listing.starts_with("border                   1\n"));
     }
 
     #[test]
     fn pset_pager_and_columns() {
         let mut settings = ShellSettings::default();
         assert_eq!(settings.display.pager, PagerMode::On);
-        assert_eq!(pset(&mut settings, "pager always"), Ok("Pager is always used.".to_string()));
-        assert_eq!(pset(&mut settings, "columns 80"), Ok("Target width is 80.".to_string()));
+        assert_eq!(pset(&mut settings, "pager always"), Ok("Pager is always used.\n".to_string()));
+        assert_eq!(pset(&mut settings, "columns 80"), Ok("Target width is 80.\n".to_string()));
         assert_eq!(settings.display.columns, 80);
     }
 }

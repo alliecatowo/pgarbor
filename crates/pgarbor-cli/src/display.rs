@@ -74,19 +74,22 @@ pub fn width_for(display: &Display) -> usize {
 }
 
 /// Write the lines of one result to stdout, through the pager when `pager` asks for it.
-pub fn emit(ctx: &mut Ctx, lines: &[String], pager: PagerMode) {
+pub fn emit_text(ctx: &mut Ctx, text: &str, pager: PagerMode) {
     let size = if pager == PagerMode::Off { None } else { terminal_size() };
+    let line_count = text.lines().count();
     let page = match (pager, size) {
         (PagerMode::Off, _) | (_, None) => false,
         (PagerMode::Always, Some(_)) => true,
-        (PagerMode::On, Some((_, rows))) => lines.len() >= rows,
+        (PagerMode::On, Some((_, rows))) => line_count >= rows,
     };
-    if page && run_pager(lines) {
-        return;
+    if page {
+        let lines: Vec<String> = text.lines().map(str::to_string).collect();
+        if run_pager(&lines) {
+            return;
+        }
     }
-    for line in lines {
-        ctx.out_line(line);
-    }
+    let _ = ctx.out.write_all(text.as_bytes());
+    let _ = ctx.out.flush();
 }
 
 /// Feed `lines` to the pager. False when no pager could be started (the caller prints instead).
