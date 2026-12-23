@@ -522,8 +522,10 @@ mod tests {
     #[test]
     fn result_without_input_family() {
         let env = builtin_env();
-        let e = enforce_generic_type_consistency(env, &[oids::INT4], &[oids::INT4], oids::ANYELEMENT).unwrap_err();
-        assert_eq!(e.message, "cannot determine result data type");
+        // PG's fast track: with no polymorphic argument the declared result type is returned unresolved.
+        // CREATE FUNCTION is what refuses such a signature (42P13).
+        let (args, ret) = enforce_generic_type_consistency(env, &[oids::INT4], &[oids::INT4], oids::ANYELEMENT).unwrap();
+        assert_eq!((args, ret), (vec![oids::INT4], oids::ANYELEMENT));
     }
 
     #[test]
