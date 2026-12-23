@@ -16,3 +16,6 @@ Changes `sql_script::ItemKind` and `cmd/shell` (both CONTRACT).
 - `ShellSettings.previous_query` holds the last query sent, for an empty send command.
 - `\;` inside a line is psql's own statement separator: the statement before it runs as its own
   item, and the backslash is not part of the SQL.
+- After each query the user enters, `shell` sets ERROR, SQLSTATE, ROW_COUNT and, on an error,
+  LAST_ERROR_SQLSTATE and LAST_ERROR_MESSAGE (`shell::set_result_variables`). `\set NAME 'value'`
+  takes the value without its quotes.

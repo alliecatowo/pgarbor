@@ -411,7 +411,16 @@ fn set_variable(ctx: &mut Ctx, settings: &mut ShellSettings, arg: &str) {
         Some((name, value)) => (name, value.trim()),
         None => (arg, ""),
     };
-    settings.variables.insert(name.to_owned(), value.to_owned());
+    settings.variables.insert(name.to_owned(), unquote_value(value));
+}
+
+/// The value of `\set`: a single-quoted value is taken without its quotes, with `''` for a quote,
+/// as psql reads it.
+fn unquote_value(value: &str) -> String {
+    match value.strip_prefix('\'').and_then(|rest| rest.strip_suffix('\'')) {
+        Some(inner) => inner.replace("''", "'"),
+        None => value.to_owned(),
+    }
 }
 
 /// `\i FILE` runs the commands of FILE as if they were typed here; `\ir` resolves a relative FILE

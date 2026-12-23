@@ -300,7 +300,32 @@ pub(crate) fn timing_line(ms: f64) -> String {
 fn run_statement(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, item: &ScriptItem, query: &str) -> CliResult<()> {
     let text = shell_meta::interpolate(query, &settings.variables);
     if matches!(item.kind, ItemKind::Statement) { settings.previous_query = Some(text.clone()); }
-    print_query(ctx, session, settings, item, &text)
+    print_query(ctx, session, settings, item, &text, true)
+}
+
+/// psql's result variables after a query the user entered: ERROR, SQLSTATE, ROW_COUNT, and for an
+/// error LAST_ERROR_SQLSTATE and LAST_ERROR_MESSAGE. Only the last result counts.
+pub(crate) fn set_result_variables(settings: &mut ShellSettings, out: &pgarbor::SimpleQueryOutput) {
+    let variables = &mut settings.variables;
+    match &out.error {
+        None => {
+            let rows = match out.statements.last().map(|s| &s.result) {
+                Some(result) => result.tag().split_whitespace().last().and_then(|n| n.parse::<u64>().ok()).unwrap_or(0),
+                None => 0,
+            };
+            variables.insert("ERROR".into(), "false".into());
+            variables.insert("SQLSTATE".into(), "00000".into());
+            variables.insert("ROW_COUNT".into(), rows.to_string());
+        }
+        Some(err) => {
+            let code = err.sqlstate.code().to_owned();
+            variables.insert("ERROR".into(), "true".into());
+            variables.insert("SQLSTATE".into(), code.clone());
+            variables.insert("ROW_COUNT".into(), "0".into());
+            variables.insert("LAST_ERROR_SQLSTATE".into(), code);
+            variables.insert("LAST_ERROR_MESSAGE".into(), err.message.clone());
+        }
+    }
 }
 
 /// Sends `text` as it is, and gives the outcome. Interactive use cancels it on Ctrl-C.
@@ -313,12 +338,13 @@ pub(crate) fn run_text(session: &mut Session, settings: &ShellSettings, text: &s
 }
 
 /// Sends `text` (already with its variables substituted) and prints its results, timing and errors.
-pub(crate) fn print_query(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, item: &ScriptItem, text: &str) -> CliResult<()> {
+pub(crate) fn print_query(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, item: &ScriptItem, text: &str, user: bool) -> CliResult<()> {
     let start = Instant::now();
     let copy = crate::copy_io::install(session, item);
     let mut out = run_text(session, settings, text);
     session.set_copy_channel(None);
     crate::copy_io::hide_stdout_tags(text, &mut out);
+    if user { set_result_variables(settings, &out); }
     ctx.out.write_all(&copy.take()).map_err(|e| CliError::io("could not write COPY data", &e))?;
     let format = settings.format.unwrap_or(crate::cli::FormatArg::Table);
     for statement in &out.statements {

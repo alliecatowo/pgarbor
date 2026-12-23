@@ -47,7 +47,7 @@ fn send_result(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSetting
     let saved_pager = settings.display.pager;
     if expanded { settings.display.style.expanded = Expanded::On; }
     let result = if arg.is_empty() {
-        shell::print_query(ctx, session, settings, item, sql)
+        shell::print_query(ctx, session, settings, item, sql, true)
     } else {
         settings.display.pager = PagerMode::Off;
         match arg.strip_prefix('|') {
@@ -74,7 +74,7 @@ fn pipe_result(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSetting
         return Err(CliError::internal("the piped command has no standard input"));
     };
     let previous = std::mem::replace(&mut ctx.out, Box::new(stdin));
-    let result = shell::print_query(ctx, session, settings, item, sql);
+    let result = shell::print_query(ctx, session, settings, item, sql, true);
     let _ = ctx.out.flush();
     // Dropping the pipe's writer closes the command's standard input before it is waited for.
     ctx.out = previous;
@@ -93,7 +93,7 @@ fn file_result(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSetting
     };
     let _ = ctx.out.flush();
     let previous = std::mem::replace(&mut ctx.out, Box::new(std::io::BufWriter::new(file)));
-    let result = shell::print_query(ctx, session, settings, item, sql);
+    let result = shell::print_query(ctx, session, settings, item, sql, true);
     let _ = ctx.out.flush();
     ctx.out = previous;
     result
@@ -104,6 +104,7 @@ fn file_result(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSetting
 fn run_quiet(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, item: &ScriptItem, sql: &str) -> CliResult<Option<Vec<StatementOutput>>> {
     let run = shell::run_text(session, settings, sql);
     session.set_copy_channel(None);
+    shell::set_result_variables(settings, &run);
     shell_tools::remember(settings, &item.text, run.statements.clone());
     for statement in &run.statements { render::print_notices(ctx, &statement.notices); }
     render::print_notices(ctx, &run.error_notices);
@@ -165,7 +166,7 @@ fn gdesc(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, ite
         .map(|column| format!("({}, '{}'::pg_catalog.oid, {})", quote_literal(&column.name), column.type_oid, column.type_mod))
         .collect();
     let listing = format!("SELECT name AS \"Column\", pg_catalog.format_type(tp, tpm) AS \"Type\"\nFROM (VALUES {}) s(name, tp, tpm)", rows.join(","));
-    shell::print_query(ctx, session, settings, item, &listing)
+    shell::print_query(ctx, session, settings, item, &listing, false)
 }
 
 /// A SQL string literal for `value`, as PQescapeLiteral writes it (`E'...'` when it has backslashes).
@@ -191,7 +192,7 @@ fn gexec(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, ite
         }
     }
     for cell in cells {
-        shell::print_query(ctx, session, settings, item, &cell)?;
+        shell::print_query(ctx, session, settings, item, &cell, false)?;
         if ctx.failed && shell::stops_on_error(settings) { break; }
     }
     Ok(())

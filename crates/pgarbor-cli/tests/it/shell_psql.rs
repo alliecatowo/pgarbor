@@ -142,3 +142,14 @@ fn backslash_semicolon_runs_each_part_with_its_own_result() {
     assert_eq!(out, " a \n---\n 1\n(1 row)\n\n b \n---\n 2\n(1 row)\n\n ?column? \n----------\n        3\n(1 row)\n\n ?column? \n----------\n        4\n(1 row)\n\ndone\n");
     assert_eq!(err, "");
 }
+
+/// `\set` takes a quoted value without its quotes; `:'name'`, `:"name"` and `:{?name}` expand; the
+/// result variables ERROR, SQLSTATE, ROW_COUNT and LAST_ERROR_MESSAGE follow each query. The expected
+/// bytes are psql 18.6's for the same input.
+#[test]
+fn variables_expand_and_result_variables_follow_each_query() {
+    let (code, out, err) = shell("\\set v 'hi there'\nselect :'v' as q, :\"v\" as dq;\n\\echo :{?v} :{?nope}\nselect 1 from generate_series(1,3);\n\\echo :ROW_COUNT :SQLSTATE\nselect nope;\n\\echo [:ERROR] [:SQLSTATE] [:LAST_ERROR_MESSAGE]\n\\unset v\n\\echo [:v]\n\\set n 5\n\\echo :n\n");
+    assert_eq!(code, 0);
+    assert_eq!(out, "TRUE FALSE\n ?column? \n----------\n        1\n        1\n        1\n(3 rows)\n\n3 00000\n[true] [42703] [column \"nope\" does not exist]\n[:v]\n5\n");
+    assert_eq!(err, "ERROR:  column \"hi there\" does not exist\nLINE 1: select 'hi there' as q, \"hi there\" as dq;\n                                ^\nERROR:  column \"nope\" does not exist\nLINE 1: select nope;\n               ^\n");
+}
