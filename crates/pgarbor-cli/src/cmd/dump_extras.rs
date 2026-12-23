@@ -150,6 +150,7 @@ fn comment_target(s: &mut pgarbor::Session, classoid: &str, objoid: &str, objsub
         ("3456", "collation") => format!("COLLATION {identity}"),
         ("2617", "operator") => format!("OPERATOR {identity}"),
         ("2605", "cast") => format!("CAST {identity}"),
+        ("2607", "conversion") => format!("CONVERSION {identity}"),
         ("2328", "foreign-data wrapper") => {
             let row = one_row(s, &format!("SELECT fdwname FROM pg_foreign_data_wrapper WHERE oid={objoid}"))?;
             format!("FOREIGN DATA WRAPPER {}", quote_ident(required(&row, 0)?)?)
@@ -305,6 +306,22 @@ pub(super) fn rules(s: &mut pgarbor::Session, blockers: &mut Vec<String>) -> Cli
         let state = match required(&r, 4)? { "D" => "DISABLE", "R" => "ENABLE REPLICA", "A" => "ENABLE ALWAYS", _ => continue };
         let table = qualified_name(required(&r, 0)?, required(&r, 1)?)?;
         statements.push(format!("ALTER TABLE {table} {state} RULE {};\n", quote_ident(required(&r, 5)?)?));
+    }
+    Ok(statements)
+}
+
+/// `CREATE CONVERSION` for the user conversions, with their owners. The conversion function is named
+/// with its schema. They come after the functions, which they name.
+pub(super) fn conversions(s: &mut pgarbor::Session) -> CliResult<Vec<String>> {
+    let roles = role_names(s)?;
+    let mut statements = Vec::new();
+    for r in text_rows(s, "SELECT n.nspname, c.conname, c.conowner, pg_encoding_to_char(c.conforencoding), pg_encoding_to_char(c.contoencoding), (SELECT quote_ident(fn.nspname)||'.'||quote_ident(fp.proname) FROM pg_proc fp JOIN pg_namespace fn ON fn.oid=fp.pronamespace WHERE fp.oid=c.conproc), c.condefault FROM pg_conversion c JOIN pg_namespace n ON n.oid=c.connamespace WHERE c.oid >= 16384 ORDER BY c.oid")? {
+        let name = qualified_name(required(&r, 0)?, required(&r, 1)?)?;
+        let default = if required(&r, 6)? == "t" { "DEFAULT " } else { "" };
+        statements.push(format!("CREATE {default}CONVERSION {name} FOR {} TO {} FROM {};\n", quote_literal(required(&r, 3)?)?, quote_literal(required(&r, 4)?)?, required(&r, 5)?));
+        if required(&r, 2)? != OWNER {
+            statements.push(format!("ALTER CONVERSION {name} OWNER TO {};\n", quote_ident(role_of(&roles, required(&r, 2)?)?)?));
+        }
     }
     Ok(statements)
 }

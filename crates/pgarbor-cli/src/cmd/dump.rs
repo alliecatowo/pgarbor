@@ -528,6 +528,7 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
     relation_privileges.extend(super::dump_extras::column_privileges(s,&mut blockers)?);
     relation_privileges.extend(super::dump_extras::default_privileges(s,&mut blockers)?);
     relation_privileges.extend(foreign_after);
+    relation_privileges.extend(super::dump_extras::conversions(s)?);
     relation_privileges.extend(super::dump_extras::routine_privileges(s,&mut blockers)?);
     relation_privileges.extend(super::dump_extras::language_privileges(s,&mut blockers)?);
     let (large_contents,large_definitions)=super::dump_extras::large_objects(s,&mut blockers)?;
@@ -550,7 +551,6 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
         .into_iter().filter_map(|r|r.into_iter().next().flatten()).collect();
     // Anything else the dump cannot reproduce: refuse rather than silently drop it.
     for (sql,what) in [
-        ("SELECT oid FROM pg_conversion WHERE oid >= 16384","user-defined conversions"),
         ("SELECT oid FROM pg_opclass WHERE oid >= 16384","user-defined operator classes"),
         ("SELECT oid FROM pg_opfamily WHERE oid >= 16384","user-defined operator families"),
         ("SELECT oid FROM pg_extension WHERE extname <> 'plpgsql'","installed extensions"),
