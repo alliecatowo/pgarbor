@@ -630,3 +630,15 @@ fn backslash_quote_off_covers_every_continuation() {
     let e = s.simple_query("SELECT E'a'\n'\\''").unwrap_err();
     assert_eq!((e.message.as_str(), e.position), ("unsafe use of \\' in a string literal", Some(8)));
 }
+
+/// Results from PostgreSQL 18.6.
+#[test]
+fn continued_escape_strings_are_decoded_as_one() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let text = Datum::Text("é".into());
+    assert_eq!(rows(&mut s, "SELECT E'\\xC3'\n'\\xA9', E'\\303'\n''\n'\\251'"), [[text.clone(), text]]);
+    // Text after the literal is not part of it.
+    let a = Datum::Text("aA".into());
+    assert_eq!(rows(&mut s, "SELECT E'a'\n'\\x41', 1"), [[a, Datum::Int4(1)]]);
+}

@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use pgarbor_common::{PgError, Result, Severity, SqlState};
 
-use crate::binder::literal::{decode_escape_bytes, escaped_text};
+use crate::binder::literal::{decode_escape_bytes, decode_escape_string, escaped_text};
 use crate::diag;
 use crate::source::SourceMap;
 
@@ -220,7 +220,13 @@ pub(crate) fn mask_continued_escapes(sql: &str) -> Option<String> {
                     i += 1;
                 }
                 if b[start..i].eq_ignore_ascii_case(b"e") && b.get(i) == Some(&b'\'') {
+                    let quote = i;
                     i = escape_string_end(b, i);
+                    let close = i.saturating_sub(1);
+                    // A character split over two segments leaves the first one undecodable alone.
+                    if continuation(b, i).is_some() && sql.get(quote + 1..close).is_some_and(|body| decode_escape_string(body, None).is_err()) {
+                        mask_pairs(b, quote, close, &mut out);
+                    }
                     while let Some(next) = continuation(b, i) {
                         i = escape_string_end(b, next);
                         mask_pairs(b, next, i.saturating_sub(1), &mut out);

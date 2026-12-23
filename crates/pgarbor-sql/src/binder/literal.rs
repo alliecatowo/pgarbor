@@ -169,7 +169,8 @@ fn bit_literal(b: &Binder, digits: &str, binary: bool, negate: bool, pos: Option
 fn raw_token<'s>(src: &'s SourceMap, span: &Span) -> Option<&'s str> {
     let start = src.byte_offset(span.start.clone())?;
     let end = src.byte_offset(span.end.clone())?;
-    src.text().get(start..end.checked_add(1)?)
+    // A span ends before the character that follows its token.
+    src.text().get(start..end)
 }
 
 /// Body of a `U&'..'` token between its quotes (the parser decodes `UESCAPE` forms itself).
@@ -212,9 +213,16 @@ fn string_value(b: &Binder, v: &ValueWithSpan) -> Result<String> {
     match &v.value {
         Value::SingleQuotedString(s) | Value::NationalStringLiteral(s) => Ok(s.clone()),
         Value::DollarQuotedString(d) => Ok(d.value.clone()),
-        // scan.l processes escapes segment by segment.
+        // scan.l decodes escapes segment by segment into one buffer, and checks the encoding of the whole.
         Value::EscapedStringLiteral(decoded) => match raw_token(b.src, &v.span).and_then(|r| quoted_segments(r, 1, true)) {
-            Some(parts) => parts.into_iter().map(|body| decode_escape_string(body, pos)).collect(),
+            Some(parts) => {
+                let mut bytes = Vec::new();
+                parts
+                    .into_iter()
+                    .try_for_each(|body| decode_escape_bytes(body, &mut bytes))
+                    .and_then(|()| escaped_text(bytes))
+                    .map_err(|e| diag::with_position(e, pos))
+            }
             None => Ok(decoded.clone()),
         },
         Value::UnicodeStringLiteral(decoded) => match unicode_string_body(b.src, &v.span) {
