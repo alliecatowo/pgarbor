@@ -85,8 +85,16 @@ fn stale_snapshot_cannot_write_the_retired_label() {
     assert_eq!(labels(&mut writer).len(), 3);
     execute(&mut ddl, "SET lock_timeout = '100ms'");
     execute(&mut ddl, "ALTER TYPE mood RENAME VALUE 'ok' TO 'fine'");
+    // A transaction snapshot does not hold the labels back: a value is read and written with those of now.
+    execute(&mut writer, "SAVEPOINT s");
     let error = writer.simple_query("INSERT INTO moods VALUES (4,'ok')").unwrap_err();
-    assert_eq!(error.sqlstate.code(), "40001");
+    assert_eq!(error.sqlstate.code(), "22P02");
+    execute(&mut writer, "ROLLBACK TO s");
+    execute(&mut writer, "INSERT INTO moods VALUES (4,'fine')");
+    assert_eq!(rows(&mut writer, "SELECT count(*) FROM moods WHERE value = 'fine'"), [[Datum::Int8(3)]]);
+    let ordered = rows(&mut writer, "SELECT value FROM moods ORDER BY value LIMIT 1");
+    assert_eq!(ordered, [[Datum::Text("fine".into())]]);
+    assert_eq!(labels(&mut writer)[0][0], Datum::Text("fine".into()));
     execute(&mut writer, "ROLLBACK");
     assert_eq!(labels(&mut ddl).len(), 3);
 }

@@ -52,10 +52,7 @@ use crate::txn::ExecTxn;
 use crate::tabledesc;
 
 pub fn exec_lock(cx: &mut ExecContext, l: &BoundLock) -> Result<ExecResult> {
-    // lockcmds.c `LockTableCommand`: modes above ROW EXCLUSIVE are writes.
-    if lock_level(l.mode) > 3 {
-        cx.txn.check_writable("LOCK TABLE")?;
-    }
+    // Every mode is allowed in a read-only transaction (utility.c `ClassifyUtilityCommandAsReadOnly`).
     let core_mode = core_lock_mode(l.mode);
     let mask = lock_acl_mask(l.mode);
     let policy = if l.nowait { WaitPolicy::NoWait } else { WaitPolicy::Block };
@@ -73,8 +70,12 @@ pub fn exec_lock(cx: &mut ExecContext, l: &BoundLock) -> Result<ExecResult> {
         };
         perm::require_relation_privilege(&cx.se, oid, mask, &[])?;
         cx.check_interrupts()?;
-        if !cx.txn.lock_relation(oid, core_mode, policy)? {
+        if !cx.txn.lock_named_relation(oid, core_mode, policy)? {
             return Err(error::relation_lock_not_available(&name));
+        }
+        if !still_meant(cx, oid)? {
+            cx.txn.unlock_relation(oid, core_mode)?;
+            return Err(error::catalog_retry());
         }
         if l.recursive.contains(&oid) {
             lock_descendants(cx, oid, core_mode, policy)?;
@@ -82,6 +83,17 @@ pub fn exec_lock(cx: &mut ExecContext, l: &BoundLock) -> Result<ExecResult> {
         lock_view_sources(cx, oid, l, core_mode, policy, mask)?;
     }
     Ok(ExecResult::command("LOCK TABLE"))
+}
+
+/// Whether the relation just locked is still what the statement's name stands for (PG
+/// `RangeVarGetRelidExtended`): while this one waited, another transaction may have dropped or renamed it.
+fn still_meant(cx: &ExecContext, oid: Oid) -> Result<bool> {
+    if !cx.txn.catalog_moved_on()? {
+        return Ok(true);
+    }
+    let latest = CatalogSnapshot::load(&LatestKv(&*cx.txn))?;
+    let (Some(bound), Some(now)) = (cx.se.env.snapshot().relation(oid), latest.relation(oid)) else { return Ok(false) };
+    Ok((&bound.name, bound.namespace, &bound.view) == (&now.name, now.namespace, &now.view))
 }
 
 /// PG `LockViewRecurse`: locking a view locks the tables and views its query reads.
@@ -873,7 +885,6 @@ fn reindex_plan(snap: &CatalogSnapshot, targets: &[Oid]) -> Result<Vec<ReindexIt
 /// REINDEX: per item take ShareLock on the table (PG `reindex_relation`), then for each index
 /// delete its entry data and rebuild it from the heap. `multiple`: REINDEX SCHEMA, DATABASE or SYSTEM.
 fn reindex(cx: &mut ExecContext, targets: &[Oid], concurrently: bool, multiple: bool) -> Result<ExecResult> {
-    cx.txn.check_writable("REINDEX")?;
     // REINDEX TABLE and REINDEX INDEX need MAINTAIN on the table; SCHEMA and DATABASE skip the tables
     // the role may not maintain instead.
     if !multiple {
@@ -923,6 +934,10 @@ fn nothing_to_reindex(cx: &mut ExecContext, item: &ReindexItem, what: &str) -> R
 fn lock_for_reindex(cx: &mut ExecContext, item: &ReindexItem) -> Result<()> {
     if !cx.txn.lock_relation(item.table, CoreLockMode::Share, WaitPolicy::Block)? {
         return Err(error::relation_lock_not_available(&item.name));
+    }
+    // Readers of the table have its indexes locked until their transactions end.
+    for index in &item.indexes {
+        cx.txn.lock_more(*index, CoreLockMode::AccessExclusive)?;
     }
     Ok(())
 }

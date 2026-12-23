@@ -103,6 +103,14 @@ fn a_drop_of_the_original_deadlocks_and_the_rebuild_goes_on() {
         let reindex_waited = until_waiting(1);
         let drop = run("DROP INDEX y_a");
         let drop_waited = reindex_waited && until_waiting(2);
+        // The rebuild waits for the drop once the writer is gone. By then the drop has waited long enough that a late
+        // wake-up does not turn the order of the two deadlock checks around.
+        let longest = "SELECT max(clock_timestamp() - waitstart) > interval '300 ms' FROM pg_locks WHERE mode = 'AccessExclusiveLock' AND NOT granted";
+        let start = Instant::now();
+        while rows(&mut writer, longest) != [[Datum::Bool(true)]] {
+            assert!(start.elapsed() < Duration::from_secs(20), "the drop does not wait");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         execute(&mut writer, "COMMIT");
         assert!(reindex_waited, "REINDEX did not wait for the writer");
         assert!(drop_waited, "DROP INDEX did not wait behind REINDEX");

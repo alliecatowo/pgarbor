@@ -309,7 +309,7 @@ fn fire_action_on(
             let fk_types = col_types(fk_td, &fk.cols)?;
             let ref_types = referenced_types(ex, fk)?;
             let Some(fk_key) = referencing_key(ex, old_key, &ref_types, &fk_types)? else { return Ok(()) };
-            if find_referencing(ex, fk_td, fk, &fk_key, 1)?.is_empty() {
+            if find_referencing(ex, fk_td, fk, &fk_key, 1, LockMode::RowShare)?.is_empty() {
                 Ok(())
             } else {
                 Err(parent_reference_error(ex, fk, old_key, &ref_types, action)?)
@@ -662,26 +662,85 @@ fn check_child_key(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, key: &[Dat
     let ref_td = table_desc(&*ex.cx, fk.ref_table)?;
     let ref_types = col_types(&ref_td, &fk.ref_cols)?;
     let probe_ref = cast_all(ex, key, &fk_types, &ref_types)?;
-    let present = if ref_td.kind == RelKind::PartitionedTable {
-        let mut found = false;
-        for leaf in leaf_partitions(ex.cx.se.env.snapshot(), fk.ref_table)? {
-            let mut on_leaf = fk.clone();
-            move_referenced_side(ex.cx.se.env.snapshot(), &mut on_leaf, leaf)?;
-            let leaf_td = table_desc(&*ex.cx, leaf)?;
-            if referenced_row_exists(ex, &leaf_td, &on_leaf, &ref_types, &probe_ref)? {
-                found = true;
-                break;
-            }
-        }
-        found
-    } else {
-        referenced_row_exists(ex, &ref_td, fk, &ref_types, &probe_ref)?
+    let present = find_referenced(ex, fk, &ref_td, &ref_types, &probe_ref);
+    let present = match present {
+        Ok(present) => present,
+        Err(e) => return Err(e.with_context_line(check_query_sql(ex, &ref_td, fk, &ref_types, &fk_types)?)),
     };
     if present {
         Ok(())
     } else {
         Err(missing_parent_error(ex, fk_td, fk, key)?)
     }
+}
+
+/// Find and lock the referenced row, in a partitioned table's partitions too.
+fn find_referenced(ex: &mut Executor, fk: &FkDesc, ref_td: &TableDesc, ref_types: &[TypeId], probe_ref: &[Datum]) -> Result<bool> {
+    Ok(if ref_td.kind == RelKind::PartitionedTable {
+        let mut found = false;
+        for leaf in leaf_partitions(ex.cx.se.env.snapshot(), fk.ref_table)? {
+            let mut on_leaf = fk.clone();
+            move_referenced_side(ex.cx.se.env.snapshot(), &mut on_leaf, leaf)?;
+            let leaf_td = table_desc(&*ex.cx, leaf)?;
+            if referenced_row_exists(ex, &leaf_td, &on_leaf, ref_types, probe_ref)? {
+                found = true;
+                break;
+            }
+        }
+        found
+    } else {
+        referenced_row_exists(ex, ref_td, fk, ref_types, probe_ref)?
+    })
+}
+
+/// The CONTEXT of an error of the query PG `RI_FKey_check` looks for the referenced row with.
+fn check_query_sql(ex: &Executor, ref_td: &TableDesc, fk: &FkDesc, ref_types: &[TypeId], fk_types: &[TypeId]) -> Result<String> {
+    let q = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    let snapshot = ex.cx.se.env.snapshot();
+    let operators = snapshot.constraint(fk.oid).and_then(|c| c.fk.as_ref()).map(|f| &f.pf_eq_ops);
+    // An operand that is not of the operator's type is cast to it (`ri_GenerateQual`).
+    let cast = |have: TypeId, want: Option<Oid>| -> Result<String> {
+        let Some(name) = want.filter(|t| *t != have.oid).and_then(|t| snapshot.type_name(t)) else { return Ok(String::new()) };
+        Ok(format!("::pg_catalog.{}", pgarbor_types::text::format::quote_identifier(&name)?))
+    };
+    let mut quals = Vec::new();
+    for (i, attnum) in fk.ref_cols.iter().enumerate() {
+        let column = ref_td.cols.iter().find(|c| c.attnum == *attnum);
+        let name = &column.ok_or_else(|| PgError::internal("referenced column is missing from the table"))?.name;
+        let operator = operators.and_then(|ops| ops.get(i)).and_then(|op| ex.cx.se.env.operator_info(*op));
+        let sides = operator.map(|op| (op.left, op.right));
+        let (Some(left), Some(right)) = (ref_types.get(i), fk_types.get(i)) else { continue };
+        quals.push(format!(
+            "{}{} OPERATOR(pg_catalog.=) ${}{}",
+            q(name),
+            cast(*left, sides.map(|s| s.0))?,
+            i + 1,
+            cast(*right, sides.map(|s| s.1))?,
+        ));
+    }
+    let only = if ref_td.kind == RelKind::PartitionedTable { "" } else { "ONLY " };
+    Ok(format!(
+        "SQL statement \"SELECT 1 FROM {only}{}.{} x WHERE {} FOR KEY SHARE OF x\"",
+        q(&ref_td.schema),
+        q(&ref_td.name),
+        quals.join(" AND ")
+    ))
+}
+
+/// The table lock of a check's query, once for each statement: ROW SHARE for `SELECT ... FOR KEY SHARE`, ROW
+/// EXCLUSIVE for an action that writes.
+fn lock_checked_table(ex: &mut Executor, relid: Oid, mode: LockMode) -> Result<()> {
+    if ex.rt.checked_tables.contains(&(relid, mode)) {
+        return Ok(());
+    }
+    // The check reads the latest rows, so waiting makes nothing stale.
+    ex.txn().lock_more(relid, mode)?;
+    let env = ex.cx.se.env.clone();
+    for index in env.snapshot().indexes_of(relid) {
+        ex.txn().lock_more(index.oid, mode)?;
+    }
+    ex.rt.checked_tables.push((relid, mode));
+    Ok(())
 }
 
 /// Find and lock the row of `ref_td` holding the referenced key `probe_ref`.
@@ -695,6 +754,7 @@ fn referenced_row_exists(
     let idx = ref_td.index(fk.ref_index).ok_or_else(|| {
         PgError::internal(format!("unique index {} of relation {} does not exist", fk.ref_index, ref_td.oid))
     })?;
+    lock_checked_table(ex, ref_td.oid, LockMode::RowShare)?;
     let pos = index_order(idx, &fk.ref_cols)?;
     let probe = reorder(probe_ref, &pos)?;
     // Under READ COMMITTED PG's check takes a new snapshot, so a parent committed during the
@@ -706,8 +766,13 @@ fn referenced_row_exists(
     };
     Ok(match found {
         None => false,
-        Some(rowid) => match rowstore::lock_row(ex, ref_td, rowid, LockMode::ForKeyShare, WaitPolicy::Block)? {
-            RowLock::Gone => false,
+        Some(rowid) => match rowstore::lock_row_for_select(ex, ref_td, rowid, LockMode::ForKeyShare, WaitPolicy::Block)
+            .map_err(|e| rowstore::wait_context(ex, e, ref_td, rowid, "locking"))?
+        {
+            RowLock::Gone => {
+                rowstore::check_not_moved(ex, ref_td.oid, rowid)?;
+                false
+            }
             RowLock::NotAvailable => return Err(row_lock_not_available(&ref_td.name)),
             RowLock::Current(img) | RowLock::Changed(img) => {
                 // PG runs `SELECT ... FOR KEY SHARE` for every row it checks.
@@ -742,6 +807,7 @@ fn check_parent_gone(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, old_key:
             PgError::internal(format!("unique index {} of relation {} does not exist", side.ref_index, side_td.oid))
         })?;
         let probe = reorder(old_key, &index_order(idx, &side.ref_cols)?)?;
+        lock_checked_table(ex, side_td.oid, LockMode::RowShare)?;
         if with_latest_read(ex, |ex| index_maint::lookup_unique(ex, idx, &probe))?.is_some() {
             return Ok(());
         }
@@ -749,7 +815,7 @@ fn check_parent_gone(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, old_key:
     ex.txn().next_command()?;
     let fk_types = col_types(fk_td, &fk.cols)?;
     let Some(fk_key) = referencing_key(ex, old_key, &ref_types, &fk_types)? else { return Ok(()) };
-    if find_referencing(ex, fk_td, fk, &fk_key, 1)?.is_empty() {
+    if find_referencing(ex, fk_td, fk, &fk_key, 1, LockMode::RowShare)?.is_empty() {
         return Ok(());
     }
     Err(still_referenced_error(ex, fk, old_key, &ref_types)?)
@@ -801,7 +867,16 @@ fn with_latest_read<T>(ex: &mut Executor, query: impl FnOnce(&mut Executor) -> R
 }
 
 /// Rowids of the referencing rows whose FK columns equal `fk_key` (FK-column types), at most `limit`.
-fn find_referencing(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, fk_key: &[Datum], limit: usize) -> Result<Vec<u64>> {
+/// `mode` is the table lock of the query that looks for them.
+fn find_referencing(
+    ex: &mut Executor,
+    fk_td: &TableDesc,
+    fk: &FkDesc,
+    fk_key: &[Datum],
+    limit: usize,
+    mode: LockMode,
+) -> Result<Vec<u64>> {
+    lock_checked_table(ex, fk_td.oid, mode)?;
     with_latest_read(ex, |ex| scan_referencing(ex, fk_td, fk, fk_key, limit))
 }
 
@@ -844,7 +919,7 @@ fn lock_matching(
 ) -> Result<Option<Vec<Datum>>> {
     let fk_types = col_types(fk_td, &fk.cols)?;
     let img = match rowstore::lock_row(ex, fk_td, rowid, mode, WaitPolicy::Block)? {
-        RowLock::Gone => return Ok(None),
+        RowLock::Gone => return rowstore::check_not_moved(ex, fk_td.oid, rowid).map(|()| None),
         RowLock::NotAvailable => return Err(row_lock_not_available(&fk_td.name)),
         RowLock::Current(img) | RowLock::Changed(img) => img,
     };
@@ -931,7 +1006,7 @@ fn change_referencing_rows(
         fk.cols.clone()
     };
     let mode = if new_key.is_some() { LockMode::ForNoKeyUpdate } else { LockMode::ForUpdate };
-    for rowid in find_referencing(ex, fk_td, fk, &fk_key, usize::MAX)? {
+    for rowid in find_referencing(ex, fk_td, fk, &fk_key, usize::MAX, LockMode::RowExclusive)? {
         let new_vals = new_fk_vals.as_deref();
         if let Err(e) = change_referencing_row(ex, declared, fk_td, fk, action, rowid, mode, &fk_key, new_vals, &set_cols) {
             // PG runs these actions as SPI statements, so an error of the referencing row's constraints

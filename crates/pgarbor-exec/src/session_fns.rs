@@ -23,7 +23,7 @@
 //! | `pg_cancel_backend(pid)`, `pg_terminate_backend(pid[, timeout])` | `services.cancel_backend(pid, terminate)`. |
 //! | `pg_reload_conf()` | `services.reload_config()`, then true. |
 //! | `pg_rotate_logfile()` | A WARNING, then false: no log collector runs. |
-//! | `pg_trigger_depth()` | Active row trigger call depth. `pg_export_snapshot()` | 0A000. |
+//! | `pg_trigger_depth()` | Active row trigger call depth. `pg_export_snapshot()` | `ExecTxn::export_snapshot`. |
 //! Privileges (`perm::require_sequence_privilege`): nextval USAGE|UPDATE, currval SELECT|USAGE, setval UPDATE;
 //! failure 42501 `permission denied for sequence s`.
 //! Strictness is applied by the evaluator before calling (strict procs never see NULL arguments).
@@ -346,7 +346,12 @@ fn call_named(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datum> {
             Ok(Datum::Int8(v))
         }
         "lastval" => {
-            let v = ex.txn().seq_lastval()?;
+            let (relid, v) = ex.txn().seq_lastval()?;
+            // Someone may have dropped the sequence since.
+            if ex.se().env.snapshot().sequence(relid).is_none() {
+                return Err(pgarbor_core::sequence::state::lastval_undefined());
+            }
+            perm::require_sequence_privilege(ex.se(), relid, acl_mode::SELECT | acl_mode::USAGE)?;
             Ok(Datum::Int8(v))
         }
         "setval" => {
@@ -580,7 +585,7 @@ fn call_named(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datum> {
             Ok(Datum::Bool(signalled))
         }
         "pg_trigger_depth" => Ok(Datum::Int4(crate::plpgsql::trigger_depth())),
-        "pg_export_snapshot" => Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "pg_export_snapshot is not supported")),
+        "pg_export_snapshot" => Ok(Datum::Text(ex.txn().export_snapshot()?)),
         other => Err(PgError::internal(format!("function {other} is not executor-owned"))),
     }
 }

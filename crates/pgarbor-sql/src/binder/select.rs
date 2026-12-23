@@ -71,8 +71,8 @@ use super::{coerce, cte, ddl_table, expr, from, group, order, scope, setop, targ
 use crate::diag;
 use crate::locking;
 use crate::ir::{
-    BoundExpr, BoundQuery, BoundSelect, BoundStatement, DistinctSpec, LockWait, LockingClause, OutputColumn,
-    QueryBody, RangeEntry, RangeKind, SortKey, TargetEntry,
+    BoundExpr, BoundQuery, BoundSelect, BoundStatement, DistinctSpec, ExprKind, GroupBy, LockWait, LockingClause,
+    OutputColumn, QueryBody, RangeEntry, RangeKind, SortKey, TargetEntry, XmlOp,
 };
 
 /// Options for [`bind_query`].
@@ -98,6 +98,8 @@ pub struct SelectBlock {
     pub select: BoundSelect,
     pub order_by: Vec<SortKey>,
     pub output: Vec<OutputColumn>,
+    /// Aliases of joins, which a locking clause can name but not lock.
+    pub join_aliases: Vec<String>,
 }
 
 /// Bind a complete query expression (module docs).
@@ -125,8 +127,15 @@ fn bind_query_framed(b: &mut Binder, q: &Query, qctx: &QueryCtx, frame: u32) -> 
 }
 
 /// Bind one simple SELECT block together with the ORDER BY that belongs to it (module docs).
-pub fn bind_select_block(b: &mut Binder, sel: &Select, order_by: &[OrderByExpr], keep_unknown_outputs: bool) -> Result<SelectBlock> {
-    with_scope(b, ScopeKind::Select, |b| bind_select_in_scope(b, sel, order_by, keep_unknown_outputs))
+/// `locks`: the locking clauses of the query, which this only looks at for an error PG finds before its own.
+pub fn bind_select_block(
+    b: &mut Binder,
+    sel: &Select,
+    order_by: &[OrderByExpr],
+    keep_unknown_outputs: bool,
+    locks: &[LockClause],
+) -> Result<SelectBlock> {
+    with_scope(b, ScopeKind::Select, |b| bind_select_in_scope(b, sel, order_by, keep_unknown_outputs, locks))
 }
 
 /// `INTO` clause of the leftmost SELECT leaf of a query body (PG `transformSelectStmt` / gram.y: the
@@ -223,6 +232,9 @@ pub(super) fn with_scope<T>(b: &mut Binder, kind: ScopeKind, f: impl FnOnce(&mut
 fn bind_query_levels(b: &mut Binder, q: &Query, qctx: &QueryCtx, cte_base: usize) -> Result<BoundQuery> {
     reject_query_clauses(q)?;
     reject_ties_with_skip_locked(b, q)?;
+    if matches!(&*q.body, SetExpr::SetOperation { .. }) {
+        refuse_locks_in_set_operation(&q.locks)?;
+    }
     // The parser's placeholder WITH list on a parenthesized query is not a WITH clause.
     let with = q.with.as_ref().filter(|w| {
         !w.cte_tables.iter().any(|cte| cte.alias.name.value == crate::parser::PARENTHESIZED_QUERY_MARKER)
@@ -324,9 +336,9 @@ fn merge_limit(outer: Option<&LimitClause>, inner: Option<&LimitClause>) -> Resu
 fn bind_plain_body(b: &mut Binder, q: &Query, qctx: &QueryCtx, order_items: &[OrderByExpr]) -> Result<BoundQuery> {
     match &*q.body {
         SetExpr::Select(sel) => {
-            let block = bind_select_block(b, sel, order_items, qctx.keep_unknown_outputs)?;
+            let block = bind_select_block(b, sel, order_items, qctx.keep_unknown_outputs, &q.locks)?;
             let (limit, offset, with_ties) = bind_tail(b, q, !block.order_by.is_empty())?;
-            let locking = bind_locking(b, &q.locks, LockSite::Select(&block.select))?;
+            let locking = bind_locking(b, &q.locks, LockSite::Select(&block.select, &block.join_aliases))?;
             let mut block = block;
             lock_entries(b, &mut block.select, &locking)?;
             Ok(BoundQuery {
@@ -373,7 +385,7 @@ fn bind_plain_body(b: &mut Binder, q: &Query, qctx: &QueryCtx, order_items: &[Or
             let order_by = order::bind_order_by_output(b, order_items, &output)?;
             let (limit, offset, with_ties) = bind_tail(b, q, !order_by.is_empty())?;
             let site = match &body {
-                QueryBody::Select(s) => LockSite::Select(&**s),
+                QueryBody::Select(s) => LockSite::Select(&**s, &[]),
                 _ => LockSite::SetOp,
             };
             let locking = bind_locking(b, &q.locks, site)?;
@@ -656,7 +668,13 @@ fn reject_select_extensions(b: &Binder, sel: &Select) -> Result<()> {
 // SELECT block (PG transformSelectStmt order)
 // ---------------------------------------------------------------------------------------------
 
-fn bind_select_in_scope(b: &mut Binder, sel: &Select, order_items: &[OrderByExpr], keep_unknown_outputs: bool) -> Result<SelectBlock> {
+fn bind_select_in_scope(
+    b: &mut Binder,
+    sel: &Select,
+    order_items: &[OrderByExpr],
+    keep_unknown_outputs: bool,
+    locks: &[LockClause],
+) -> Result<SelectBlock> {
     reject_select_extensions(b, sel)?;
     let from_items = from::bind_from_clause(b, &sel.from)?;
     // Named WINDOW definitions are bound after FROM (their PARTITION BY / ORDER BY reference its
@@ -684,7 +702,14 @@ fn bind_select_in_scope(b: &mut Binder, sel: &Select, order_items: &[OrderByExpr
     group::resolve_pending_groupings(b, &group_by, &mut target_list, having.as_mut())?;
     let windows = std::mem::take(&mut b.scope_mut()?.windows);
     let has_aggs = b.scope()?.has_aggs;
-    group::check_grouping(b, &group_by, &target_list, having.as_ref(), &windows, has_aggs)?;
+    if let Err(e) = group::check_grouping(b, &group_by, &target_list, having.as_ref(), &windows, has_aggs) {
+        // PG checks the locking clauses of the query before its aggregates.
+        if let Some(lock) = locks.first() {
+            let clause = locking::decode(lock)?.0.clause();
+            check_lockable(&distinct, &group_by, having.is_some(), has_aggs, false, false, clause)?;
+        }
+        return Err(e);
+    }
     if !keep_unknown_outputs {
         for entry in target_list.iter_mut() {
             if !entry.junk && entry.expr.ty.oid == pgarbor_types::oids::UNKNOWN {
@@ -699,6 +724,8 @@ fn bind_select_in_scope(b: &mut Binder, sel: &Select, order_items: &[OrderByExpr
         .map(|t| OutputColumn { name: t.name.clone(), ty: t.expr.ty, origin: t.origin })
         .collect();
     let sc = b.scope_mut()?;
+    let joins = sc.namespace.iter().filter(|item| item.rt_index.is_none() && item.view.is_none());
+    let join_aliases = joins.filter_map(|item| item.alias.clone()).collect();
     let range_table = std::mem::take(&mut sc.range_table);
     let select = BoundSelect {
         range_table,
@@ -714,7 +741,7 @@ fn bind_select_in_scope(b: &mut Binder, sel: &Select, order_items: &[OrderByExpr
         has_target_srfs: sc.has_target_srfs,
         has_sublinks: sc.has_sublinks,
     };
-    Ok(SelectBlock { select, order_by: sort_keys, output })
+    Ok(SelectBlock { select, order_by: sort_keys, output, join_aliases })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -723,7 +750,8 @@ fn bind_select_in_scope(b: &mut Binder, sel: &Select, order_items: &[OrderByExpr
 
 /// The query body a locking clause is attached to.
 enum LockSite<'a> {
-    Select(&'a BoundSelect),
+    /// With the aliases of its joins.
+    Select(&'a BoundSelect, &'a [String]),
     Values,
     SetOp,
 }
@@ -740,6 +768,11 @@ fn lock_entries(b: &mut Binder, sel: &mut BoundSelect, locking: &[LockingClause]
     Ok(())
 }
 
+/// PG's `RTE_TABLEFUNC`: XMLTABLE and JSON_TABLE.
+fn is_table_function(e: &BoundExpr) -> bool {
+    matches!(e.kind, ExprKind::JsonTable(_)) || matches!(&e.kind, ExprKind::Xml(x) if matches!(x.op, XmlOp::Table { .. }))
+}
+
 /// Record that the rows of `entry` are locked, and those of the relations a view or sub-select reads (PG
 /// `markQueryForLocking`).
 fn mark_locked(entry: &mut RangeEntry) {
@@ -751,17 +784,23 @@ fn mark_locked(entry: &mut RangeEntry) {
     }
 }
 
+/// PG refuses a locking clause on a set operation, or on one of its arms, before it looks at the rest.
+pub(super) fn refuse_locks_in_set_operation(locks: &[LockClause]) -> Result<()> {
+    let Some(lock) = locks.first() else { return Ok(()) };
+    Err(diag::locking_not_allowed(locking::decode(lock)?.0.clause(), "UNION/INTERSECT/EXCEPT", None))
+}
+
 fn bind_locking(b: &mut Binder, locks: &[LockClause], site: LockSite<'_>) -> Result<Vec<LockingClause>> {
     let mut out: Vec<LockingClause> = Vec::with_capacity(locks.len());
     for lock in locks {
         let (strength, names) = locking::decode(lock)?;
-        let clause = locking::clause_name(strength);
+        let clause = strength.clause();
         match &site {
             LockSite::Values => {
                 return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("{clause} cannot be applied to VALUES")));
             }
             LockSite::SetOp => return Err(diag::locking_not_allowed(clause, "UNION/INTERSECT/EXCEPT", None)),
-            LockSite::Select(s) => check_select_lockable(s, clause)?,
+            LockSite::Select(s, _) => check_select_lockable(s, clause)?,
         }
         let wait = match lock.nonblock {
             None => LockWait::Block,
@@ -769,28 +808,37 @@ fn bind_locking(b: &mut Binder, locks: &[LockClause], site: LockSite<'_>) -> Res
             Some(NonBlock::SkipLocked) => LockWait::SkipLocked,
         };
         let mut of: Vec<u32> = Vec::with_capacity(names.len());
-        if let LockSite::Select(s) = &site {
+        if let LockSite::Select(s, join_aliases) = &site {
             for id in names {
+                if locking::is_qualified(id) {
+                    let message = format!("{clause} must specify unqualified relation names");
+                    return Err(diag::syntax(message, b.pos_span(id.span)));
+                }
                 let name = b.ident(id);
+                let refused = |what: &str| {
+                    let e = PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("{clause} cannot be applied to {what}"));
+                    diag::with_position(e, b.pos_span(id.span))
+                };
                 match s.range_table.iter().position(|entry| entry.alias == name) {
                     Some(idx) => {
-                        let what = match s.range_table[idx].kind {
-                            RangeKind::Cte { .. } => Some("a WITH query"),
-                            RangeKind::Transition { .. } => Some("a named tuplestore"),
-                            RangeKind::Function { .. } => Some("a function"),
-                            _ => None,
-                        };
-                        if let Some(what) = what {
-                            let e = PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("{clause} cannot be applied to {what}"));
-                            return Err(diag::with_position(e, b.pos_span(id.span)));
+                        match &s.range_table[idx].kind {
+                            RangeKind::Function { funcs, .. } => {
+                                let table = matches!(funcs.as_slice(), [f] if is_table_function(&f.expr));
+                                return Err(refused(if table { "a table function" } else { "a function" }));
+                            }
+                            RangeKind::Cte { .. } => return Err(refused("a WITH query")),
+                            RangeKind::Transition { .. } => return Err(refused("a named tuplestore")),
+                            // `(VALUES ...) x` is a sub-select in PostgreSQL.
+                            RangeKind::Relation { .. } | RangeKind::Subquery { .. } | RangeKind::Values { .. } => {}
                         }
                         of.push(idx as u32 + 1)
                     }
+                    None if join_aliases.contains(&name) => return Err(refused("a join")),
                     None => return Err(diag::locking_relation_missing(&name, clause, b.pos_span(id.span))),
                 }
             }
         }
-        if let LockSite::Select(s) = &site {
+        if let LockSite::Select(s, _) = &site {
             check_lockable_relations(&s.range_table, &of)?;
             check_sub_selects_lockable(s, &of, clause, false)?;
         }
@@ -853,17 +901,31 @@ fn check_sub_selects_lockable(s: &BoundSelect, of: &[u32], clause: &str, in_view
 
 /// PG `CheckSelectLocking`: which SELECT features forbid `FOR UPDATE` / `FOR SHARE`.
 fn check_select_lockable(s: &BoundSelect, clause: &str) -> Result<()> {
-    let what = if !matches!(s.distinct, DistinctSpec::None) {
+    let (having, srfs) = (s.having.is_some(), s.has_target_srfs);
+    check_lockable(&s.distinct, &s.group_by, having, s.has_aggs, s.has_windows, srfs, clause)
+}
+
+/// [`check_select_lockable`] for a SELECT that is not complete yet.
+fn check_lockable(
+    distinct: &DistinctSpec,
+    group_by: &GroupBy,
+    having: bool,
+    has_aggs: bool,
+    has_windows: bool,
+    has_target_srfs: bool,
+    clause: &str,
+) -> Result<()> {
+    let what = if !matches!(distinct, DistinctSpec::None) {
         "DISTINCT clause"
-    } else if !s.group_by.exprs.is_empty() || s.group_by.sets.is_some() {
+    } else if !group_by.exprs.is_empty() || group_by.sets.is_some() {
         "GROUP BY clause"
-    } else if s.having.is_some() {
+    } else if having {
         "HAVING clause"
-    } else if s.has_aggs {
+    } else if has_aggs {
         "aggregate functions"
-    } else if s.has_windows {
+    } else if has_windows {
         "window functions"
-    } else if s.has_target_srfs {
+    } else if has_target_srfs {
         "set-returning functions in the target list"
     } else {
         return Ok(());

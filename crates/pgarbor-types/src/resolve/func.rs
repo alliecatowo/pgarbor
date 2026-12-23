@@ -196,7 +196,11 @@ fn layout_candidate(idx: usize, c: &FuncCandidate, call: &FuncCall) -> Option<Ef
         }
         return None;
     }
-    // Named / mixed notation: positional args first, then named ones.
+    // Named / mixed notation: positional args first, then named ones. The arguments that a variadic
+    // parameter collects have no names, so it takes part only as the array it is.
+    if c.variadic != 0 && !call.variadic_keyword {
+        return None;
+    }
     let npos = (0..nargs).take_while(|i| call_arg_name(call, *i).is_none()).count();
     if (npos..nargs).any(|i| call_arg_name(call, i).is_none()) || nargs > pronargs {
         return None;
@@ -215,6 +219,10 @@ fn layout_candidate(idx: usize, c: &FuncCandidate, call: &FuncCall) -> Option<Ef
         }
         order[p] = j;
         args.push(c.arg_types[p]);
+    }
+    // The argument marked VARIADIC must be in its own place, for any function (PG `MatchNamedCall`).
+    if call.variadic_keyword && order[nargs - 1] != nargs - 1 {
+        return None;
     }
     let first_default = pronargs - ndefaults;
     let mut ndef = 0;

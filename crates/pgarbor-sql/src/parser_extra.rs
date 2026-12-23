@@ -14,6 +14,7 @@
 //! Grammar sources: `src/backend/parser/gram.y` (PostgreSQL 18.6). Productions are cited per
 //! function; the code is written from the grammar, not copied from it.
 use crate::extra_stmt::{LargeObjectAction, RoutineSetting};
+use crate::ir::stmt::TransactionStmt;
 use pgarbor_common::{PgError, Result, SqlState};
 use sqlparser::ast::{ArgMode, DataType, Expr, ForValues, Ident, ObjectName, ObjectNamePart, OperateFunctionArg};
 use sqlparser::dialect::PostgreSqlDialect;
@@ -167,6 +168,7 @@ pub fn parse_extra(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<ExtraS
             Known::Reindex => parse_reindex(&mut cx),
             Known::Cluster => parse_cluster(&mut cx),
             Known::Checkpoint => parse_checkpoint(&mut cx),
+            Known::TwoPhase => parse_two_phase(&mut cx),
             Known::SetConstraints => parse_set_constraints(&mut cx),
             Known::Do => parse_do(&mut cx),
             Known::DropOwned => parse_drop_owned(&mut cx),
@@ -218,6 +220,7 @@ enum Known {
     Reindex,
     Cluster,
     Checkpoint,
+    TwoPhase,
     SetConstraints,
     Do,
     DropOwned,
@@ -289,6 +292,8 @@ const KNOWN_HEADS: &[(&[&str], Known)] = &[
     (&["REINDEX"], Known::Reindex),
     (&["CLUSTER"], Known::Cluster),
     (&["CHECKPOINT"], Known::Checkpoint),
+    (&["COMMIT", "PREPARED"], Known::TwoPhase),
+    (&["ROLLBACK", "PREPARED"], Known::TwoPhase),
     (&["SET", "CONSTRAINTS"], Known::SetConstraints),
     (&["DO"], Known::Do),
     (&["DROP", "OWNED"], Known::DropOwned),
@@ -336,13 +341,10 @@ const UNSUPPORTED_HEADS: &[(&[&str], &str)] = &[
     (&["DROP", "CONVERSION"], "DROP CONVERSION"),
     (&["DROP", "AGGREGATE"], "DROP AGGREGATE"),
     (&["IMPORT", "FOREIGN", "SCHEMA"], "IMPORT FOREIGN SCHEMA"),
-    (&["PREPARE", "TRANSACTION"], "PREPARE TRANSACTION"),
-    (&["COMMIT", "PREPARED"], "COMMIT PREPARED"),
-    (&["ROLLBACK", "PREPARED"], "ROLLBACK PREPARED"),
     (&["LOAD"], "LOAD"),
 ];
 
-/// Upper-cased unquoted words of the chunk's first significant tokens (`""` for any other token),
+/// Upper-cased unquoted words of the chunk's first significant tokens (`(` for itself, `""` for any other token),
 /// normalized so that `CREATE OR REPLACE` and `CREATE [TRUSTED] [PROCEDURAL] LANGUAGE` match the
 /// plain patterns. Whitespace and comments are skipped.
 fn head_words(tokens: &[TokenWithSpan]) -> Vec<String> {
@@ -352,6 +354,7 @@ fn head_words(tokens: &[TokenWithSpan]) -> Vec<String> {
         .take(6)
         .map(|t| match &t.token {
             Token::Word(w) if w.quote_style.is_none() => w.value.to_ascii_uppercase(),
+            Token::LParen => "(".to_string(),
             _ => String::new(),
         })
         .collect();
@@ -397,6 +400,10 @@ fn route_special(head: &[String]) -> Option<Known> {
         if head.len() >= 3 && !at(head, 3, "RENAME") {
             return Some(Known::AlterRole);
         }
+    }
+    // `PREPARE transaction AS ...` and `PREPARE transaction (types) AS ...` name a prepared statement.
+    if at(head, 0, "PREPARE") && at(head, 1, "TRANSACTION") && !at(head, 2, "AS") && !at(head, 2, "(") {
+        return Some(Known::TwoPhase);
     }
     // `ALTER OPERATOR FAMILY` and `ALTER OPERATOR CLASS` are sqlparser's, not this form.
     if at(head, 0, "ALTER") && at(head, 1, "OPERATOR") && !at(head, 2, "FAMILY") && !at(head, 2, "CLASS") {
@@ -1267,6 +1274,25 @@ fn parse_ctas_execute(tokens: Vec<TokenWithSpan>, at: usize, src: &SourceMap) ->
         Ok(statement)
     };
     Ok(ExtraStatement::CreateTableAsExecute { create: Box::new(create), execute: Box::new(one(execute)?), explain })
+}
+
+/// gram.y `TransactionStmt`: `PREPARE TRANSACTION Sconst`, `COMMIT PREPARED Sconst` and `ROLLBACK
+/// PREPARED Sconst`.
+fn parse_two_phase(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
+    let of: fn(String) -> TransactionStmt = if cx.word("PREPARE") {
+        cx.expect_word("TRANSACTION")?;
+        TransactionStmt::PrepareTransaction
+    } else {
+        let commit = cx.word("COMMIT");
+        if !commit {
+            cx.expect_word("ROLLBACK")?;
+        }
+        cx.expect_word("PREPARED")?;
+        if commit { TransactionStmt::CommitPrepared } else { TransactionStmt::RollbackPrepared }
+    };
+    let gid = cx.string_const().ok_or_else(|| cx.fail_here())?;
+    cx.finish()?;
+    Ok(ExtraStatement::TwoPhase(of(gid)))
 }
 
 fn parse_checkpoint(cx: &mut Cx<'_>) -> Result<ExtraStatement> {

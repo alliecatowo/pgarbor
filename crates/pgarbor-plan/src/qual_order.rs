@@ -79,7 +79,7 @@ pub(crate) fn per_row(env: &CatalogEnv, subplans: &[SubPlanDef], e: &BoundExpr) 
 }
 
 /// Whether evaluating `e` can tell nothing of a row but its result.
-fn leakproof(env: &CatalogEnv, e: &BoundExpr) -> bool {
+pub(crate) fn leakproof(env: &CatalogEnv, e: &BoundExpr) -> bool {
     let reads_row = |e: &BoundExpr| e.any(&mut |n| matches!(&n.kind, ExprKind::Column(c) if c.levels_up == 0));
     let mut safe = true;
     e.walk(&mut |n| {

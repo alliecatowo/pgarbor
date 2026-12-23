@@ -208,6 +208,9 @@ impl pgarbor_catalog::SessionInfo for ExecSessionInfo<'_, '_> {
     fn blocking_pids(&self, pid: i32) -> Result<Vec<i32>> {
         self.se.services.blocking_pids(pid)
     }
+    fn safe_snapshot_blocking_pids(&self, pid: i32) -> Vec<i32> {
+        self.se.services.safe_snapshot_blocking_pids(pid)
+    }
     fn server_start_time(&self) -> i64 {
         self.se.services.server_start_time()
     }

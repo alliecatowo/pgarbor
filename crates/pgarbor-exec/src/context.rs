@@ -250,6 +250,10 @@ pub trait EngineServices {
     /// A transaction ended mid-statement: apply or discard what the session held for it
     /// (notifications, large object descriptors).
     fn transaction_ended(&self, _committed: bool) {}
+    /// An internal subtransaction (a PL/pgSQL block with an EXCEPTION clause) starts.
+    fn subtransaction_started(&self) {}
+    /// The innermost internal subtransaction ended: keep or discard what the session holds for it.
+    fn subtransaction_ended(&self, _rolled_back: bool) {}
     /// The name a session prints for a compiled function in CONTEXT lines: `current` when the
     /// definition `version` is first compiled, and that same text afterwards whatever the
     /// search_path has become (PG `fn_signature`).
@@ -312,6 +316,9 @@ pub trait EngineServices {
     }
     fn blocking_pids(&self, _pid: i32) -> Result<Vec<i32>> {
         Ok(Vec::new())
+    }
+    fn safe_snapshot_blocking_pids(&self, _pid: i32) -> Vec<i32> {
+        Vec::new()
     }
     /// Host path of the database file, whose directory is the data directory of server-side file names;
     /// `None` without a host file (amendment exec-large-object-files).
@@ -505,8 +512,13 @@ pub struct StmtState {
     /// `TableDesc` cache for this statement (see `tabledesc::table_desc`). Invalidated when the
     /// catalog snapshot is replaced (DDL clears it).
     pub tables: RefCell<HashMap<Oid, Rc<TableDesc>>>,
+    /// Set for a statement whose client takes the rows of the SELECTs that rules add to it (a simple
+    /// Query message): `crate::rewritten` puts them here.
+    pub rule_rows: Option<Vec<crate::rewritten::RuleRows>>,
     /// The next plan to run is a cursor's query: its row positions go to `positions`.
     pub for_cursor: bool,
+    /// Whether the plan of the PL/pgSQL cursor being opened can be read backwards.
+    pub cursor_backward: bool,
     /// `EXPLAIN EXECUTE` shows the generic plan: plan without the parameter values, which ANALYZE
     /// still runs with, and for the table sizes the kept plan was made with.
     pub generic_plan: Option<Rc<pgarbor_plan::context::PlannedSizes>>,

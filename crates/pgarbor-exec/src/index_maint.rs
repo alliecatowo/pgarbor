@@ -8,12 +8,17 @@
 //! * Indexes are maintained for every `IndexDesc` of the table (`td.indexes`, PRIMARY KEY first), then
 //!   those a concurrent build is not done with (`td.unfinished`), by the rules of `index_unfinished`.
 //! * **Unique check** of entry `e` with `e.probe = Some(p)`: `ExecTxn::lock_and_read_latest(p,
-//!   ForUpdate, Block)` (waits for a concurrent inserter/deleter of the same key, then reports the
+//!   ForUpdate, Block)` (its `lock_current` form; waits for a concurrent inserter/deleter of the same key, then reports the
 //!   latest committed value merged with own writes). `Locked{value: Some(_)}` = a live conflicting
 //!   row -> 23505 via `error::unique_violation(schema, table, idx.violation_name(),
 //!   key_description(idx key labels, key types, e.values))`. `Locked{value: None}` = free; write the
 //!   entry (`put`; the key is already locked). `NotAvailable` cannot happen with `Block`.
 //!   NEVER decide uniqueness from `kv.get` alone (module `txn` docs, item 2).
+//!   The committed value decides under every isolation level: a key taken after the snapshot of a
+//!   REPEATABLE READ transaction is a duplicate, one freed after it can be used (`shadow_entry` keeps
+//!   the row the snapshot still sees reachable).
+//!   A live row that another running transaction has deleted or replaced decides nothing yet: wait for
+//!   that transaction without the key lock, which it may need, and look again ([`lock_key`]).
 //! * Non-unique entries and unique entries with a NULL key (suffix form) are brand new keys when the
 //!   rowid is new: use `put_fresh` for inserts of a new heap row, plain `put` otherwise.
 //! * UPDATE: for each index recompute the entry of the OLD and NEW row; if `entry.key` is identical
@@ -117,36 +122,124 @@ pub(crate) fn duplicate_key(ex: &Executor, td: &TableDesc, idx: &IndexDesc, valu
     Ok(if shown { e } else { e.with_detail("Duplicate keys exist.") })
 }
 
+/// What a unique key belongs to, as of now.
+enum KeyState {
+    /// Nobody; the key is locked for this transaction.
+    Free,
+    /// Row `rowid`, which no other running transaction has deleted or replaced. The key is locked too.
+    Taken(u64),
+    /// Another transaction holds the key or is changing its row, and the caller does not want to wait.
+    Busy,
+}
+
+/// Lock the unique key `probe` of `idx` and find out who has it (module docs, "Unique check"). With
+/// `wait = false`, `Busy` stands for a key another transaction holds.
+fn lock_key(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, probe: &[u8], wait: bool) -> Result<KeyState> {
+    lock_key_as(ex, td, idx, probe, wait, false)
+}
+
+/// `named`: the caller gives an error of the wait its CONTEXT. Else that is the row waited for, as when
+/// PG checks before an insert.
+fn lock_key_as(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, probe: &[u8], wait: bool, named: bool) -> Result<KeyState> {
+    let mut ticks = 0u32;
+    loop {
+        ex.tick(&mut ticks)?;
+        let held = ex.txn().holds_key(probe);
+        let mut read = ex.txn().lock_current(probe, LockMode::ForUpdate, WaitPolicy::NoWait)?;
+        if matches!(read, LatestRead::NotAvailable) {
+            if !wait {
+                return Ok(KeyState::Busy);
+            }
+            // An ON CONFLICT probe may have left constraint locks, which the holder may need.
+            crate::exclusion::release_all(ex, td)?;
+            read = ex.txn().lock_current(probe, LockMode::ForUpdate, WaitPolicy::Block)?;
+        }
+        let rowid = match read {
+            LatestRead::Locked { value: None, .. } => return Ok(KeyState::Free),
+            LatestRead::Locked { value: Some(v), .. } => index_key::rowid_of_entry_value(&v)?,
+            LatestRead::NotAvailable => {
+                return Err(PgError::internal(format!(
+                    "unique probe lock on index \"{}\" not available under a blocking wait",
+                    idx.name
+                )));
+            }
+        };
+        if !row_unsettled(ex, td, rowid)? {
+            return Ok(KeyState::Taken(rowid));
+        }
+        // The writer needs the key itself if it goes on to delete the row or to change its key.
+        if !held {
+            ex.txn().release_key(probe)?;
+        }
+        if !wait {
+            return Ok(KeyState::Busy);
+        }
+        crate::exclusion::release_all(ex, td)?;
+        if let Err(e) = ex.txn().wait_for_key(&rowstore::row_key(td.oid, rowid), WaitPolicy::Block) {
+            return Err(if named { e } else { rowstore::wait_context(ex, e, td, rowid, "inserting index") });
+        }
+    }
+}
+
+/// Whether another running transaction has deleted or replaced the newest committed version of a row.
+fn row_unsettled(ex: &mut Executor, td: &TableDesc, rowid: u64) -> Result<bool> {
+    let version = rowstore::newest_version(ex, td.oid, rowid)?;
+    Ok(version.is_some_and(|v| ex.txn().ended_by_other(td.oid, &v)))
+}
+
+/// [`lock_key`] for the entry of the stored row `rowid`: PG names it when the wait fails.
+fn lock_key_for(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, probe: &[u8], rowid: u64) -> Result<KeyState> {
+    lock_key_as(ex, td, idx, probe, true, true).map_err(|e| {
+        let slot = ex.rt.versions.latest(td.oid, rowid).map_or(rowid, |v| v.slot);
+        rowstore::wait_context_at(e, slot, &idx.name, "inserting index")
+    })
+}
+
+/// Remove the entry `key` of a row this transaction has locked. The key itself is locked too, and in a
+/// REPEATABLE READ transaction may be one that was freed after its snapshot.
+fn remove_entry(ex: &mut Executor, key: &[u8]) -> Result<()> {
+    if ex.txn().isolation().uses_statement_snapshot() {
+        return ex.txn().delete_without_existence_read(key);
+    }
+    ex.txn().lock_current(key, LockMode::ForUpdate, WaitPolicy::Block)?;
+    ex.txn().delete_fresh(key)
+}
+
+/// The 23505 for the key `probe`, which another row has.
+fn taken_probe(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, probe: &[u8], values: &[Datum]) -> Result<PgError> {
+    ex.txn().note_write(probe)?;
+    taken_key(ex, td, idx, values)
+}
+
+/// Make this transaction, which holds the lock of the unique key `probe`, store `value` under it. A
+/// transaction snapshot may still have the row that had the key before: that row stays reachable for
+/// this transaction's own scans under a suffixed entry which is never committed.
+fn put_owner(ex: &mut Executor, probe: &[u8], key: &[u8], value: &[u8]) -> Result<()> {
+    if !ex.txn().isolation().uses_statement_snapshot() {
+        if let Some(seen) = ex.txn().snapshot_get(probe)? {
+            let rowid = index_key::rowid_of_entry_value(&seen)?;
+            if ex.txn().get(probe)?.as_deref() == Some(&seen[..]) {
+                ex.txn().put_private(&index_key::with_rowid(probe, rowid), &seen)?;
+            }
+        }
+    }
+    ex.txn().put_fresh(key, value)
+}
+
 fn put_entry(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, e: &EntryKey, rowid: u64, fresh_row: bool) -> Result<bool> {
     let value = &e.value;
     match &e.probe {
-        Some(probe) if idx.deferrable => {
-            let owned = match ex.txn().lock_and_read_latest(probe, LockMode::ForUpdate, WaitPolicy::SkipLocked)? {
-                LatestRead::Locked { value, .. } => value.is_some(),
-                LatestRead::NotAvailable => true,
-            };
-            let key = if owned { index_key::with_rowid(probe, rowid) } else { e.key.clone() };
-            ex.txn().put(&key, value)?;
-            Ok(owned)
-        }
-        Some(probe) => {
-            let mut latest = ex.txn().lock_and_read_latest(probe, LockMode::ForUpdate, WaitPolicy::NoWait)?;
-            if matches!(latest, LatestRead::NotAvailable) {
-                // An ON CONFLICT probe may have left constraint locks, which the holder may need.
-                crate::exclusion::release_all(ex, td)?;
-                latest = ex.txn().lock_and_read_latest(probe, LockMode::ForUpdate, WaitPolicy::Block)?;
+        Some(probe) if idx.deferrable => match lock_key(ex, td, idx, probe, false)? {
+            KeyState::Free => put_owner(ex, probe, &e.key, value).map(|()| false),
+            KeyState::Taken(_) | KeyState::Busy => {
+                ex.txn().put(&index_key::with_rowid(probe, rowid), value)?;
+                Ok(true)
             }
-            match latest {
-                LatestRead::Locked { value: Some(_), .. } => {
-                    Err(taken_key(ex, td, idx, &e.values)?)
-                }
-                LatestRead::Locked { value: None, .. } => ex.txn().put(&e.key, value).map(|()| false),
-                LatestRead::NotAvailable => Err(PgError::internal(format!(
-                    "unique probe lock on index \"{}\" not available under a blocking wait",
-                    idx.name
-                ))),
-            }
-        }
+        },
+        Some(probe) => match lock_key_for(ex, td, idx, probe, rowid)? {
+            KeyState::Free => put_owner(ex, probe, &e.key, value).map(|()| false),
+            KeyState::Taken(_) | KeyState::Busy => Err(taken_probe(ex, td, idx, probe, &e.values)?),
+        },
         None => {
             if fresh_row {
                 ex.txn().put_fresh(&e.key, value)?;
@@ -204,23 +297,15 @@ fn recheck(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, rowid: u64, row: 
         return Ok(());
     }
     // Waits for a transaction that is storing the same key.
-    let owned = match ex.txn().lock_and_read_latest(probe, LockMode::ForUpdate, WaitPolicy::Block)? {
-        LatestRead::Locked { value, .. } => value.is_some(),
-        LatestRead::NotAvailable => {
-            return Err(PgError::internal(format!(
-                "unique probe lock on index \"{}\" not available under a blocking wait",
-                idx.name
-            )));
-        }
-    };
+    let owned = !matches!(lock_key_for(ex, &td, idx, probe, rowid)?, KeyState::Free);
     let upper = prefix_upper_bound(probe);
     let upper = upper.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
     // `own` is there, so a second entry is another row's.
     if owned || kv_scan_vec(&*ex.txn(), Bound::Included(probe.as_slice()), upper, 2)?.len() > 1 {
-        return Err(taken_key(ex, &td, idx, &e.values)?);
+        return Err(taken_probe(ex, &td, idx, probe, &e.values)?);
     }
     ex.txn().delete(&own)?;
-    ex.txn().put(&e.key, &e.value)
+    put_owner(ex, probe, &e.key, &e.value)
 }
 
 /// Insert the entries of a NEW heap row `rowid` into every index of `td` (module docs). On a unique
@@ -276,7 +361,7 @@ pub fn delete_entries(ex: &mut Executor, td: &TableDesc, rowid: u64, old_row: &[
             index_method::delete(ex, idx, rowid, old_row)?;
         } else if let Some(e) = index_key::make_entry(ex, idx, rowid, old_row)? {
             let key = stored_key(ex, idx, e, rowid)?;
-            ex.txn().delete_without_existence_read(&key)?;
+            remove_entry(ex, &key)?;
         }
     }
     index_unfinished::row_changed(ex, td, rowid, Some(old_row), None)
@@ -310,6 +395,10 @@ pub fn update_entries(
 ) -> Result<Vec<Oid>> {
     let mut rechecks = Vec::new();
     for idx in &td.indexes {
+        // Whatever the update changed: until this transaction ends, nobody can tell whether the row stays.
+        if !idx.exclusion.is_empty() {
+            crate::exclusion::mark_writer(ex, idx, rowid)?;
+        }
         if let Some(cols) = modified_cols {
             if !index_touched(idx, cols) {
                 continue;
@@ -317,9 +406,6 @@ pub fn update_entries(
         }
         if idx.is_compared() && compared::unchanged(ex, idx, old_row, new_row)? {
             continue;
-        }
-        if !idx.exclusion.is_empty() {
-            crate::exclusion::mark_writer(ex, idx, rowid)?;
         }
         if index_method::handles(idx) {
             index_method::update(ex, idx, rowid, old_row, new_row)?;
@@ -334,7 +420,8 @@ pub fn update_entries(
                 if o.value != n.value {
                     let value = n.value.clone();
                     let key = stored_key(ex, idx, n.clone(), rowid)?;
-                    ex.txn().put(&key, &value)?;
+                    ex.txn().lock_current(&key, LockMode::ForUpdate, WaitPolicy::Block)?;
+                    ex.txn().put_fresh(&key, &value)?;
                 }
                 continue;
             }
@@ -342,7 +429,7 @@ pub fn update_entries(
         // Delete the old entry first so the unique check does not see the row's own key.
         if let Some(o) = old_e {
             let key = stored_key(ex, idx, o, rowid)?;
-            ex.txn().delete(&key)?;
+            remove_entry(ex, &key)?;
         }
         if let Some(n) = new_e {
             if put_entry(ex, td, idx, &n, rowid, false)? {
@@ -357,8 +444,8 @@ pub fn update_entries(
 
 /// Find a live row conflicting with `row` on a unique index (module docs, "ON CONFLICT probing").
 ///
-/// `lock_row = false` (DO NOTHING under READ COMMITTED) leaves the conflicting row of a unique index
-/// unlocked, as PG `ExecCheckIndexConstraints` does: its `ConflictRow::row` is then empty.
+/// `lock_row = false` (DO NOTHING) leaves the conflicting row of a unique index unlocked, as PG
+/// `ExecCheckIndexConstraints` does: its `ConflictRow::row` is then empty.
 pub fn find_conflict(
     ex: &mut Executor,
     td: &TableDesc,
@@ -380,8 +467,9 @@ pub fn find_conflict(
                 index_unfinished::Look::Conflict(idx, rowid) => {
                     crate::exclusion::release_all(ex, td)?;
                     if lock_row {
-                        conflicting_row(ex, td, idx, rowid)?.map_or(Probe::Again, |row| Probe::Done(Some(row)))
+                        conflicting_row(ex, td, idx, rowid, None)?.map_or(Probe::Again, |row| Probe::Done(Some(row)))
                     } else {
+                        crate::exclusion::check_newest_visible(ex, td, rowid)?;
                         Probe::Done(Some(ConflictRow { index: idx.oid, rowid, row: Vec::new(), changed: false }))
                     }
                 }
@@ -406,12 +494,13 @@ pub fn find_conflict(
             Blocker::Writer(writer) => {
                 ex.txn().wait_for_key(&writer, WaitPolicy::Block)?;
             }
+            Blocker::ComparedKey(key) => {
+                ex.txn().wait_for_key(&key, WaitPolicy::Block)?;
+            }
             Blocker::UniqueKey(idx, key, values) => {
                 // A key that is now taken fails the insert (PG does not arbitrate again).
-                if let LatestRead::Locked { value: Some(_), .. } =
-                    ex.txn().lock_and_read_latest(&key, LockMode::ForUpdate, WaitPolicy::Block)?
-                {
-                    return Err(taken_key(ex, td, idx, &values)?);
+                if !matches!(lock_key(ex, td, idx, &key, true)?, KeyState::Free) {
+                    return Err(taken_probe(ex, td, idx, &key, &values)?);
                 }
                 ex.txn().release_key(&key)?;
             }
@@ -441,6 +530,8 @@ enum Blocker<'a> {
     Writer(Vec<u8>),
     /// A key of another unique index, with the values it encodes.
     UniqueKey(&'a IndexDesc, Vec<u8>, Vec<Datum>),
+    /// The lock of another unique index whose keys are compared.
+    ComparedKey(Vec<u8>),
     /// The unfinished writer of a row of another exclusion constraint.
     Exclusion(&'a IndexDesc, Vec<u8>),
 }
@@ -470,7 +561,7 @@ fn blocked_insert<'a>(
             }
         } else if idx.unique && idx.is_compared() {
             if let Some(lock) = compared::lock_busy(ex, idx, row)? {
-                return Ok(Some(Blocker::UniqueKey(idx, lock, Vec::new())));
+                return Ok(Some(Blocker::ComparedKey(lock)));
             }
             probed.push(compared::lock_key(idx));
             match compared::look(ex, idx, None, row)? {
@@ -484,13 +575,13 @@ fn blocked_insert<'a>(
         } else if idx.unique {
             let Some(entry) = index_key::make_entry(ex, idx, 0, row)? else { continue };
             let Some(probe) = entry.probe else { continue };
-            match ex.txn().lock_and_read_latest(&probe, LockMode::ForUpdate, WaitPolicy::NoWait)? {
-                LatestRead::Locked { value: None, .. } => {}
-                LatestRead::Locked { value: Some(_), .. } => {
+            match lock_key(ex, td, idx, &probe, false)? {
+                KeyState::Free => {}
+                KeyState::Taken(_) => {
                     crate::exclusion::release_all(ex, td)?;
-                    return Err(taken_key(ex, td, idx, &entry.values)?);
+                    return Err(taken_probe(ex, td, idx, &probe, &entry.values)?);
                 }
-                LatestRead::NotAvailable => return Ok(Some(Blocker::UniqueKey(idx, probe, entry.values))),
+                KeyState::Busy => return Ok(Some(Blocker::UniqueKey(idx, probe, entry.values))),
             }
         }
     }
@@ -557,12 +648,13 @@ fn probe_arbiters(
                 ex.txn().release_key(&key)?;
             }
             if !lock_row {
+                crate::exclusion::check_newest_visible(ex, td, entry.rowid)?;
                 let found = ConflictRow { index: idx.oid, rowid: entry.rowid, row: Vec::new(), changed: false };
                 return Ok(Probe::Done(Some(found)));
             }
             let row_key = rowstore::row_key(td.oid, entry.rowid);
             let held = ex.txn().holds_key(&row_key);
-            if let Some(c) = conflicting_row(ex, td, idx, entry.rowid)? {
+            if let Some(c) = conflicting_row(ex, td, idx, entry.rowid, None)? {
                 if compared::same_key(ex, idx, row, &c.row)? {
                     return Ok(Probe::Done(Some(c)));
                 }
@@ -584,42 +676,40 @@ fn probe_arbiters(
             None => continue,
         };
         // Do not wait for a key while holding a constraint lock.
-        let policy = if excluding { WaitPolicy::NoWait } else { WaitPolicy::Block };
         let held = ex.txn().holds_key(&probe);
-        let latest = ex.txn().lock_and_read_latest(&probe, LockMode::ForUpdate, policy)?;
-        let value = match latest {
-            LatestRead::Locked { value: Some(v), .. } => v,
-            LatestRead::Locked { value: None, .. } => {
+        let rowid = match lock_key(ex, td, idx, &probe, !excluding)? {
+            KeyState::Taken(rowid) => rowid,
+            KeyState::Free => {
                 if !held {
                     probed.push(probe);
                 }
                 continue;
             }
-            LatestRead::NotAvailable if excluding => return Ok(Probe::Wait(probe)),
-            LatestRead::NotAvailable => {
-                return Err(PgError::internal(format!(
-                    "unique probe lock on index \"{}\" not available under a blocking wait",
-                    idx.name
-                )));
-            }
+            KeyState::Busy => return Ok(Probe::Wait(probe)),
         };
-        let rowid = index_key::rowid_of_entry_value(&value)?;
+        // A conflict: no insert follows. The row may be locked by someone who then needs the key, so the
+        // row alone is locked, which keeps the key where it is too.
+        crate::exclusion::release_all(ex, td)?;
+        if !held {
+            ex.txn().release_key(&probe)?;
+        }
         if !lock_row {
-            crate::exclusion::release_all(ex, td)?;
+            crate::exclusion::check_newest_visible(ex, td, rowid)?;
             return Ok(Probe::Done(Some(ConflictRow { index: idx.oid, rowid, row: Vec::new(), changed: false })));
         }
-        // A conflict: no insert follows, and the row may be locked by someone else.
-        crate::exclusion::release_all(ex, td)?;
-        return match conflicting_row(ex, td, idx, rowid)? {
-            Some(row) => Ok(Probe::Done(Some(row))),
-            None => Err(PgError::corruption(format!("index \"{}\" has a live entry for missing row {rowid}", idx.name))),
-        };
+        return Ok(match conflicting_row(ex, td, idx, rowid, Some(&probe))? {
+            Some(row) => Probe::Done(Some(row)),
+            None => Probe::Again,
+        });
     }
     Ok(Probe::Done(None))
 }
 
-/// Lock the row a unique index led to and describe it; `None` if it has been deleted.
-fn conflicting_row(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, rowid: u64) -> Result<Option<ConflictRow>> {
+/// Lock the row a unique index led to and describe it. None: by the time the row was locked it had lost
+/// the key `probe` (PG `ExecOnConflictUpdate` then starts over).
+fn conflicting_row(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, rowid: u64, probe: Option<&[u8]>) -> Result<Option<ConflictRow>> {
+    let row_key = rowstore::row_key(td.oid, rowid);
+    let held = ex.txn().holds_key(&row_key);
     let (row, changed) = match rowstore::lock_row(ex, td, rowid, LockMode::ForUpdate, WaitPolicy::Block)? {
         RowLock::Current(row) => (row, false),
         RowLock::Changed(row) => (row, true),
@@ -628,6 +718,16 @@ fn conflicting_row(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, rowid: u6
             return Err(PgError::internal(format!("row lock for rowid {rowid} not available under a blocking wait")));
         }
     };
+    if let Some(probe) = probe {
+        let entry = ex.txn().latest_scan_vec(Bound::Included(probe), Bound::Included(probe), 1)?;
+        let owner = entry.first().map(|(_, value)| index_key::rowid_of_entry_value(value)).transpose()?;
+        if owner != Some(rowid) {
+            if !held {
+                ex.txn().release_key(&row_key)?;
+            }
+            return Ok(None);
+        }
+    }
     Ok(Some(ConflictRow { index: idx.oid, rowid, row, changed }))
 }
 
@@ -811,6 +911,7 @@ mod tests {
             checks: Vec::new(),
             virtual_not_null: Vec::new(),
             stored_generated: Vec::new(),
+            renamed_labels: None,
             fks_out: Vec::new(),
             fks_in: Vec::new(),
         }
