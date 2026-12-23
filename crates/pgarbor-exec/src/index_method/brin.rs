@@ -1,4 +1,4 @@
-//! BRIN: one summary (smallest key, largest key, NULLs seen) per range of heap rows.
+//! BRIN: one summary (of the key values and whether NULLs were seen) per range of heap rows.
 //!
 //! PostgreSQL counts ranges in heap pages. A row's block is the block of its `ctid` (`tid::from_rowid`), so
 //! block `b` stands for rowids `b * rows_per_page + 1 ..= (b + 1) * rows_per_page`, with [`rows_per_page`] the
@@ -10,9 +10,7 @@
 //! [index oid u32 BE] 0x01 [range u64 BE] 0x00               -> summary of the range
 //! [index oid u32 BE] 0x01 [range u64 BE] 0x01 [rowid u64 BE] -> summary of that one row
 //! ```
-//! A summary has one part per key column: flags, then (when a value was seen) the smallest and largest
-//! `keycodec` encoding, each with a u32 BE length. Encodings longer than [`MAX_BOUND`] are rounded
-//! outwards.
+//! A summary has one part per key column, whose form depends on the operator class ([`summary`]).
 //!
 //! ## Rules
 //! * A range without a summary matches every search (PostgreSQL: not summarized).
@@ -26,9 +24,10 @@
 //! * Removing a range summary is always safe.
 use std::ops::Bound;
 
-use pgarbor_catalog::index_am::{int_option, KeyRule};
+use pgarbor_catalog::index_am::{int_option, require_key_order, KeyRule};
 use pgarbor_common::kv::prefix_upper_bound;
 use pgarbor_common::{KvRead, PgError, Result};
+use pgarbor_core::alloc::max_rowid;
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use pgarbor_types::context::TypeEnv;
@@ -48,117 +47,11 @@ const META: u8 = 0x00;
 const RANGES: u8 = 0x01;
 const OF_RANGE: u8 = 0x00;
 const OF_ROW: u8 = 0x01;
-/// Longest key encoding kept as is in a summary.
-const MAX_BOUND: usize = 256;
 /// `BRIN_DEFAULT_PAGES_PER_RANGE`.
 const DEFAULT_PAGES_PER_RANGE: i64 = 128;
 
-// --------------------------------------------------------------------------------------- summary
-
-#[derive(Clone, Debug, Default, PartialEq)]
-struct ColumnSummary {
-    nulls: bool,
-    /// Smallest and largest encoded value; `None` when only NULLs were seen.
-    bounds: Option<(Vec<u8>, Vec<u8>)>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-struct Summary(Vec<ColumnSummary>);
-
-fn encoded(env: &dyn TypeEnv, ty: TypeId, v: &Datum) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    keycodec::encode_value(env, &KeyColumn::asc(ty), v, &mut out)?;
-    Ok(out)
-}
-
-fn round_down(v: &[u8]) -> Vec<u8> {
-    v[..v.len().min(MAX_BOUND)].to_vec()
-}
-
-fn round_up(v: &[u8]) -> Vec<u8> {
-    if v.len() <= MAX_BOUND {
-        return v.to_vec();
-    }
-    prefix_upper_bound(&v[..MAX_BOUND]).unwrap_or_else(|| v.to_vec())
-}
-
-impl Summary {
-    /// Summary of no rows.
-    fn empty(columns: usize) -> Summary {
-        Summary(vec![ColumnSummary::default(); columns])
-    }
-
-    fn of_row(env: &dyn TypeEnv, idx: &IndexDesc, keys: &[Datum]) -> Result<Summary> {
-        let mut out = Summary::empty(keys.len());
-        for (column, ((c, k), v)) in out.0.iter_mut().zip(&idx.key_cols).zip(keys).enumerate() {
-            if v.is_null() {
-                c.nulls = true;
-            } else if rule(idx, column)? == KeyRule::Scan {
-                c.bounds = Some((Vec::new(), Vec::new()));
-            } else {
-                let e = encoded(env, k.ty, v)?;
-                c.bounds = Some((round_down(&e), round_up(&e)));
-            }
-        }
-        Ok(out)
-    }
-
-    fn merge(&mut self, other: Summary) {
-        for (a, b) in self.0.iter_mut().zip(other.0) {
-            a.nulls |= b.nulls;
-            a.bounds = match (a.bounds.take(), b.bounds) {
-                (Some((lo, hi)), Some((lo2, hi2))) => Some((lo.min(lo2), hi.max(hi2))),
-                (x, y) => x.or(y),
-            };
-        }
-    }
-
-    fn covers(&self, other: &Summary) -> bool {
-        self.0.iter().zip(&other.0).all(|(a, b)| {
-            (a.nulls || !b.nulls)
-                && match (&a.bounds, &b.bounds) {
-                    (_, None) => true,
-                    (None, Some(_)) => false,
-                    (Some((lo, hi)), Some((lo2, hi2))) => lo <= lo2 && hi2 <= hi,
-                }
-        })
-    }
-
-    fn encode(&self) -> Result<Vec<u8>> {
-        let mut out = Vec::new();
-        for c in &self.0 {
-            out.push(u8::from(c.nulls) | u8::from(c.bounds.is_some()) << 1);
-            if let Some((lo, hi)) = &c.bounds {
-                for v in [lo, hi] {
-                    let len = u32::try_from(v.len()).map_err(|_| PgError::internal("index summary value is too long"))?;
-                    out.extend_from_slice(&len.to_be_bytes());
-                    out.extend_from_slice(v);
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    fn decode(mut raw: &[u8], columns: usize) -> Result<Summary> {
-        let mut out = Summary::empty(columns);
-        for c in &mut out.0 {
-            let flags = take(&mut raw, 1)?[0];
-            if flags > 3 {
-                return Err(corrupt());
-            }
-            c.nulls = flags & 1 != 0;
-            if flags & 2 != 0 {
-                let lo = take_value(&mut raw)?;
-                c.bounds = Some((lo, take_value(&mut raw)?));
-            }
-        }
-        if raw.is_empty() {
-            Ok(out)
-        } else {
-            Err(corrupt())
-        }
-    }
-}
+mod summary;
+use summary::{encoded, Kind, Summary, Values};
 
 fn corrupt() -> PgError {
     PgError::corruption("invalid BRIN index entry")
@@ -187,6 +80,8 @@ fn take_value(raw: &mut &[u8]) -> Result<Vec<u8>> {
 enum Test {
     /// Strategy (1 `<`, 2 `<=`, 3 `=`, 4 `>=`, 5 `>`) and the values, any of which may match.
     Compare(i16, Vec<Vec<u8>>),
+    /// The hashes of the values of an equality, any of which may be in a Bloom filter.
+    Hashed(Vec<u64>),
     Null(bool),
     /// Any range holding a value may match.
     Present,
@@ -197,6 +92,11 @@ impl Test {
         Ok(match test {
             SearchTest::Op(..) | SearchTest::AnyOf(..) if rule == KeyRule::Scan => Test::Present,
             SearchTest::Null(is_null) => Test::Null(*is_null),
+            SearchTest::Op(1, v) if rule == KeyRule::Bloom => Test::Hashed(vec![summary::hash(&encoded(env, ty, v)?)]),
+            SearchTest::AnyOf(1, vs) if rule == KeyRule::Bloom => {
+                let vs = vs.iter().filter(|v| !v.is_null());
+                Test::Hashed(vs.map(|v| encoded(env, ty, v).map(|e| summary::hash(&e))).collect::<Result<_>>()?)
+            }
             SearchTest::Op(s @ 1..=5, v) => Test::Compare(*s, vec![encoded(env, ty, v)?]),
             SearchTest::AnyOf(s @ 1..=5, vs) => {
                 let vs = vs.iter().filter(|v| !v.is_null()).map(|v| encoded(env, ty, v)).collect::<Result<_>>()?;
@@ -207,17 +107,19 @@ impl Test {
     }
 
     /// Whether rows with this summary can pass.
-    fn may_match(&self, c: &ColumnSummary) -> bool {
-        match (self, &c.bounds) {
-            (Test::Null(true), _) => c.nulls,
-            (Test::Null(false) | Test::Present, b) => b.is_some(),
-            (Test::Compare(..), None) => false,
-            (Test::Compare(s, vs), Some((lo, hi))) => vs.iter().any(|v| match s {
-                1 => lo < v,
-                2 => lo <= v,
-                3 => lo <= v && v <= hi,
-                4 => hi >= v,
-                _ => hi > v,
+    fn may_match(&self, c: &summary::ColumnSummary) -> bool {
+        match self {
+            Test::Null(true) => c.nulls,
+            Test::Null(false) | Test::Present => c.values != Values::None,
+            Test::Hashed(hashes) => hashes.iter().any(|h| c.values.may_hold(*h)),
+            Test::Compare(s, vs) => c.values.intervals().any(|(lo, hi)| {
+                vs.iter().any(|v| match s {
+                    1 => lo < v,
+                    2 => lo <= v,
+                    3 => lo <= v && v <= hi,
+                    4 => hi >= v,
+                    _ => hi > v,
+                })
             }),
         }
     }
@@ -306,7 +208,7 @@ fn rows_per_page() -> u32 {
 pub(super) fn row_entry(ex: &mut Executor, idx: &IndexDesc, rowid: u64, keys: &[Datum]) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
     let Some(meta) = KvRead::get(&*ex.cx.txn, &meta_key(idx))? else { return Ok(None) };
     let range = Meta::decode(&meta)?.range_of(rowid);
-    let row = Summary::of_row(&ex.cx.se.env, idx, keys)?;
+    let row = Summary::of_row(&ex.cx.se.env, idx, &Kind::of(idx)?, keys)?;
     let covered = match KvRead::get(&*ex.cx.txn, &range_key(idx, range))? {
         Some(raw) => Summary::decode(&raw, idx.key_cols.len())?.covers(&row),
         None => true,
@@ -378,14 +280,16 @@ fn exclude_writers(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, policy: W
 /// Write the summary of a range from its rows, replacing what the index has for the range.
 fn summarize_range(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, meta: Meta, range: u64) -> Result<()> {
     let (lo, hi) = meta.rows(range);
+    let kinds = Kind::of(idx)?;
     let mut summary = Summary::empty(idx.key_cols.len());
     let mut cursor = HeapCursor::by_rowid(td.oid);
     cursor.seek(lo, hi);
     while let Some((_, row)) = cursor.next(ex, td, None)? {
         if let Some(keys) = keys_of(ex, idx, &row)? {
-            summary.merge(Summary::of_row(&ex.cx.se.env, idx, &keys)?);
+            summary.merge(&kinds, Summary::of_row(&ex.cx.se.env, idx, &kinds, &keys)?)?;
         }
     }
+    summary.finish(&kinds);
     delete_row_summaries(ex, idx, range)?;
     let value = summary.encode()?;
     ex.txn().put(&range_key(idx, range), &value)
@@ -532,6 +436,22 @@ pub fn desummarize(ex: &mut Executor, idx: &IndexDesc, block: u32) -> Result<()>
 
 // ----------------------------------------------------------------------------------------- search
 
+/// The rows EXPLAIN ANALYZE reports for a search that found `spans`: PostgreSQL counts ten for each
+/// heap page it returns, and returns only pages the heap has.
+pub(crate) fn found_rows(ex: &Executor, td: &TableDesc, idx: &IndexDesc, spans: &[Span]) -> Result<u64> {
+    let per_page = u64::from(read_meta(ex, idx)?.rows_per_page.max(1));
+    let Some(last) = max_rowid(&*ex.cx.txn, td.oid)? else { return Ok(0) };
+    let (mut pages, mut counted) = (0u64, 0u64);
+    for s in spans.iter().filter(|s| s.lo <= last) {
+        // Spans are in order; two of them may share a page.
+        let first = (s.lo.saturating_sub(1) / per_page + 1).max(counted + 1);
+        let end = s.hi.min(last).saturating_sub(1) / per_page + 1;
+        pages += (end + 1).saturating_sub(first);
+        counted = counted.max(end);
+    }
+    Ok(pages.saturating_mul(10))
+}
+
 pub(super) fn search(ex: &mut Executor, idx: &IndexDesc, conds: &[Search]) -> Result<Bitmap> {
     let tests = conds
         .iter()
@@ -540,8 +460,15 @@ pub(super) fn search(ex: &mut Executor, idx: &IndexDesc, conds: &[Search]) -> Re
             let rule = rule(idx, c.column)?;
             // A value of another type than the key is compared by a cross-type operator of the family, which a summary
             // cannot evaluate: the range may hold a match, and the filter decides.
-            let cross_type = matches!(&c.op, Some((_, vt)) if rule == KeyRule::MinMax && registry::base_type(&ex.cx.se.env, vt.oid) != registry::base_type(&ex.cx.se.env, ty.oid));
-            let test = if cross_type && matches!(c.test, SearchTest::Op(..)) { Test::Present } else { Test::new(&ex.cx.se.env, rule, ty, &c.test)? };
+            let cross_type = matches!(&c.op, Some((_, vt)) if rule.summarizes_values() && registry::base_type(&ex.cx.se.env, vt.oid) != registry::base_type(&ex.cx.se.env, ty.oid));
+            // Keys under a collation that tells apart what it calls equal do not hash by equality.
+            let split_ties = rule == KeyRule::Bloom
+                && require_key_order(&ex.cx.se.env, idx.key_cols[c.column].collation, ty).is_err();
+            let test = if (cross_type || split_ties) && matches!(c.test, SearchTest::Op(..) | SearchTest::AnyOf(..)) {
+                Test::Present
+            } else {
+                Test::new(&ex.cx.se.env, rule, ty, &c.test)?
+            };
             Ok((c.column, test))
         })
         .collect::<Result<Vec<_>>>()?;

@@ -8,6 +8,8 @@ use support::{execute, rows, session};
 
 fn count(out: Vec<Vec<Datum>>) -> i64 {
     match out.first().and_then(|r| r.first()) {
+        // The summarize functions return `integer`, `count(*)` returns `bigint`.
+        Some(Datum::Int4(n)) => i64::from(*n),
         Some(Datum::Int8(n)) => *n,
         other => panic!("not a count: {other:?}"),
     }

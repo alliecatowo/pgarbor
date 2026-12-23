@@ -14,6 +14,8 @@ use pgarbor_plan::plan::{BitmapHeapScan, BitmapIndexScan, IndexProbe, NodeKind, 
 use pgarbor_sql::ir::{BoundExpr, OpRef};
 use pgarbor_types::{registry, Datum, TypeId};
 
+use pgarbor_catalog::model::index::IndexMethod;
+use crate::index_method::brin;
 use crate::build::BuildCtx;
 use crate::eval::{eval, eval_opt_qual, eval_qual};
 use crate::index_method::{self, Bitmap, Search, SearchTest, Span};
@@ -95,7 +97,8 @@ pub(crate) fn probed(ex: &mut Executor, idx: &IndexDesc, probes: &[IndexProbe]) 
             PgError::internal(format!("index \"{}\" has no key column {column}", idx.name))
         })?;
         // These methods store the key itself (or its hash), so values are compared in its type.
-        let by_key = matches!(index_method::rule(idx, column)?, KeyRule::Hash | KeyRule::HashBy | KeyRule::MinMax);
+        let rule = index_method::rule(idx, column)?;
+        let by_key = matches!(rule, KeyRule::Hash | KeyRule::HashBy) || rule.summarizes_values();
         match search_test(ex, &p.test, by_key.then_some(ty))? {
             Some(test) => conds.push(Search { column, test, op: operator(ex, &p.test)? }),
             None => return Ok(Bitmap::default()),
@@ -162,7 +165,12 @@ impl RowSource for BitmapSource {
                     Producer::Index { .. } => self.searches += 1,
                     Producer::And(_) | Producer::Or(_) => {}
                 }
-                self.found += spans.iter().map(|s| (s.hi - s.lo).saturating_add(1)).sum::<u64>();
+                self.found += match &self.kind {
+                    Producer::Index { td, index, .. } if td.indexes[*index].method == IndexMethod::Brin => {
+                        brin::found_rows(ex, td, &td.indexes[*index], &spans)?
+                    }
+                    _ => spans.iter().map(|s| (s.hi - s.lo).saturating_add(1)).sum::<u64>(),
+                };
                 self.out.insert(spans.into_iter())
             }
         };

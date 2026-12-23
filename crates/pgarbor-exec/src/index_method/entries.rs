@@ -215,7 +215,7 @@ fn items_of(env: &dyn TypeEnv, rule: KeyRule, ty: TypeId, v: &Datum) -> Result<(
             }
         }
         (KeyRule::TsVector, _) => return Err(unexpected("a tsvector")),
-        (KeyRule::Ordered | KeyRule::Compared | KeyRule::HashBy | KeyRule::MinMax, _) => return Err(PgError::internal("key rule without entries")),
+        (KeyRule::Ordered | KeyRule::Compared | KeyRule::HashBy | KeyRule::MinMax | KeyRule::MinMaxMulti | KeyRule::Bloom, _) => return Err(PgError::internal("key rule without entries")),
     }
     Ok((out, cut))
 }
