@@ -289,7 +289,7 @@ fn recollate_index_expressions(cx: &mut ExecContext, commands: &[(Oid, &AlterTab
 }
 
 /// `stored`, an expression over `table`, bound to the table as it is now, and the collation it derives.
-fn bind_altered(cx: &ExecContext, table: Oid, stored: &StoredExpr) -> Result<(BoundExpr, Oid)> {
+pub(crate) fn bind_altered(cx: &ExecContext, table: Oid, stored: &StoredExpr) -> Result<(BoundExpr, Oid)> {
     let env = cx.se.stored_text_env();
     let bctx = BindContext {
         env: &env,

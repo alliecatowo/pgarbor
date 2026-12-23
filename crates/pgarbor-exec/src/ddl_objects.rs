@@ -48,6 +48,9 @@ use pgarbor_sql::RawStatement;
 
 use crate::context::{ExecContext, ParameterRights};
 use crate::ddl_driver::{run_ddl, LatestCatalog};
+use crate::runtime::{Executor, Runtime};
+use pgarbor_types::catalog_data::Volatility;
+use pgarbor_sql::ir::{BoundExpr, ExprKind};
 use crate::error::is_catalog_retry;
 use crate::ddl_followup::run_followups;
 use crate::result::ExecResult;
@@ -242,10 +245,48 @@ pub fn exec_create_index(cx: &mut ExecContext, spec: &IndexSpec) -> Result<ExecR
         cx.txn.ensure_rewrite_snapshot(&[spec.table])?;
     }
     crate::after::check_not_in_use(cx, cx.se.env.snapshot(), spec.table, "CREATE INDEX")?;
+    evaluate_constant_calls(cx, spec)?;
     if concurrently {
         return crate::concurrent_index::create(cx, spec);
     }
     ddl_command(cx, "CREATE INDEX", |ddl| ddl.create_index(spec))
+}
+
+/// PG simplifies the expressions and the predicate of an index while the index is created
+/// (`RelationGetIndexPredicate`), which evaluates what is constant in them, calls of IMMUTABLE functions
+/// included, whether or not the table has rows.
+fn evaluate_constant_calls(cx: &mut ExecContext, spec: &IndexSpec) -> Result<()> {
+    let mut bound = Vec::new();
+    for stored in spec.keys.iter().filter_map(|k| k.expr.as_ref()).chain(spec.predicate.as_ref()) {
+        bound.push(crate::ddl_table::bind_altered(cx, spec.table, stored)?.0);
+    }
+    if bound.is_empty() {
+        return Ok(());
+    }
+    let mut rt = Runtime::default();
+    let mut ex = Executor::new(&mut rt, cx);
+    bound.iter().try_for_each(|e| evaluate_constant_part(&mut ex, e))
+}
+
+fn evaluate_constant_part(ex: &mut Executor, e: &BoundExpr) -> Result<()> {
+    let varies = e.volatility() != Volatility::Immutable
+        || e.any(&mut |e| matches!(e.kind, ExprKind::Column(_) | ExprKind::Param(_) | ExprKind::SubLink(_)));
+    if !varies {
+        return crate::eval::eval(ex, e, &[]).map(drop);
+    }
+    // A condition that is a constant decides which arms of a CASE remain at all.
+    if let ExprKind::Case(case) = &e.kind
+        && case.arms.iter().any(|arm| !arm.cond.any(&mut |e| matches!(e.kind, ExprKind::Column(_) | ExprKind::CaseTestValue)))
+    {
+        return Ok(());
+    }
+    let mut result = Ok(());
+    e.for_each_child(&mut |child| {
+        if result.is_ok() {
+            result = evaluate_constant_part(ex, child);
+        }
+    });
+    result
 }
 
 pub fn exec_create_sequence(cx: &mut ExecContext, spec: &CreateSequenceSpec) -> Result<ExecResult> {
