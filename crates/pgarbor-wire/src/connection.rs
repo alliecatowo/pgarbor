@@ -100,6 +100,7 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
         server_port: io.local_addr().map(|a| i32::from(a.port())),
         cancel_key_len: startup.cancel_key_len,
         startup_gucs: startup.startup_gucs,
+        command_line_gucs: startup.command_line_gucs,
         converts_text: true,
     };
     let mut session = match shared.db.session_on(&shared.config.branch_ref(), options.clone()) {

@@ -323,7 +323,7 @@ fn invalid_value(def: &GucDef, text: &str, hint: Option<&str>) -> PgError {
 }
 
 /// `%g`-style rendering with 6 significant digits (C `printf`, as `ShowGUCOption` uses).
-fn format_g(v: f64) -> String {
+pub fn format_g(v: f64) -> String {
     if v.is_nan() {
         return "nan".to_string();
     }
@@ -475,6 +475,24 @@ pub fn format_int(def: &GucDef, base_value: i64) -> Result<String> {
     Ok(base_value.to_string())
 }
 
+/// PostgreSQL `show_hook`s: GUCs whose SHOW form is computed from more than the stored value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShowHook {
+    /// Numeric file or socket mode, shown as a zero-padded octal (`%04o`).
+    Octal,
+    /// Shows `(disabled)` unless `archive_mode` is `on` or `always`.
+    ArchiveCommand,
+}
+
+/// The show hook of `def`, if PostgreSQL 18 installs one for it.
+pub fn show_hook(def: &GucDef) -> Option<ShowHook> {
+    match def.name {
+        "data_directory_mode" | "log_file_mode" | "unix_socket_permissions" => Some(ShowHook::Octal),
+        "archive_command" => Some(ShowHook::ArchiveCommand),
+        _ => None,
+    }
+}
+
 /// Display form of a real (PG prints with up to 17 significant digits trimmed: `0.1`, `100`, `1.5`).
 pub fn format_real(def: &GucDef, value: f64) -> Result<String> {
     let base = match base_unit(def) {
@@ -546,6 +564,9 @@ pub fn parse_enum(def: &GucDef, text: &str) -> Result<&'static str> {
 /// Validate `text` for `def` and return the canonical SHOW-form string to store: bool -> `on`/`off`,
 /// int -> `format_int(parse_int(..))`, real -> `format_real`, enum -> canonical label, string -> `text`.
 pub fn normalize(def: &GucDef, text: &str) -> Result<String> {
+    if let Some(ShowHook::Octal) = show_hook(def) {
+        return Ok(format!("{:04o}", parse_int(def, text)?));
+    }
     match def.vartype {
         GucType::Bool => match parse_bool(text)? {
             Some(true) => Ok("on".to_string()),

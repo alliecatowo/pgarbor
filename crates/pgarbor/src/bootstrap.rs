@@ -327,6 +327,11 @@ fn apply_startup_gucs(
         // PG reads the strongest level first, so its warnings come first.
         warnings.splice(0..0, of_level);
     }
+    // Server-start settings come first: a client's startup parameters outrank them, and RESET
+    // returns to them.
+    for (name, value) in &opts.command_line_gucs {
+        guc.apply_command_line(name, value)?;
+    }
     // What the client asked for outranks the stored settings (PG `GucSource` order), so it goes on
     // top and becomes the value RESET returns to.
     if !opts.application_name.is_empty() {

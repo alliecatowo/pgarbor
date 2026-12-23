@@ -64,7 +64,27 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
     )?;
     let crate::paths::BoundBranch { id: branch_id, name: branch } = crate::paths::bind_listener_branch(&db, &params.target)?;
     let mut cfg = pgarbor_wire::ServerConfig::loopback(&branch).with_branch_id(branch_id);
-    cfg.listen = vec![pgarbor_wire::ListenAddr::Tcp { host: opts.host.clone(), port: opts.port }];
+    let settings = command_line_settings(&opts.settings)?;
+    let mut host = opts.host.clone();
+    for (name, value) in &settings {
+        match name.as_str() {
+            "max_connections" => {
+                cfg.max_connections = value.parse().map_err(|_| CliError::internal("max_connections out of range"))?;
+            }
+            "listen_addresses" => {
+                if value == "*" || value.contains(',') {
+                    return Err(CliError::from(pgarbor_common::PgError::unimplemented(
+                        "SERVE-LISTEN-LIST",
+                        "listen_addresses must name one host: a list or \"*\" is not supported, serve binds one address",
+                    )));
+                }
+                host = value.clone();
+            }
+            _ => {}
+        }
+    }
+    cfg.command_line_gucs = settings;
+    cfg.listen = vec![pgarbor_wire::ListenAddr::Tcp { host, port: opts.port }];
     if let Some(dir) = &opts.socket_dir {
         cfg.listen.push(pgarbor_wire::ListenAddr::Unix { dir: dir.clone(), port: opts.port });
     }
@@ -167,4 +187,32 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
         })?;
     }
     Ok(Exit::OK)
+}
+
+/// Server-level settings that serve applies itself (`command_line_settings`, `run_serve`).
+const SERVED_SERVER_SETTINGS: &[&str] = &["max_connections", "listen_addresses"];
+
+/// Validate `-c name=value` settings the way the server applies them at start, and return them in
+/// their SHOW form.
+fn command_line_settings(raw: &[String]) -> CliResult<Vec<(String, String)>> {
+    let table = pgarbor::GucTable::new(true);
+    let mut out = Vec::with_capacity(raw.len());
+    for item in raw {
+        let Some((name, value)) = item.split_once('=') else {
+            return Err(CliError::refused(format!("invalid -c setting \"{item}\": expected name=value")));
+        };
+        table.apply_command_line(name, value)?;
+        // A server-level setting is reported only where serve applies it; the session settings
+        // (SET-able by clients) take effect in every session.
+        let session_level = pgarbor::guc_def::find_def(name)
+            .is_some_and(|d| matches!(d.context, pgarbor::guc_def::GucContext::User | pgarbor::guc_def::GucContext::Superuser));
+        if !session_level && !SERVED_SERVER_SETTINGS.contains(&name) {
+            return Err(CliError::from(pgarbor_common::PgError::unimplemented(
+                "SERVE-SERVER-SETTING",
+                format!("server setting \"{name}\" at start"),
+            )));
+        }
+        out.push((name.to_string(), table.show(name)?));
+    }
+    Ok(out)
 }
