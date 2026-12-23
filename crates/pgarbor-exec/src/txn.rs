@@ -315,6 +315,9 @@ pub trait ExecTxn: KvWrite {
     fn dead_entries_marked_before(&self, _index: Oid) -> u64 {
         0
     }
+    /// See `Txn::pending_list`.
+    fn pending_list(&mut self, index: Oid, change: &mut dyn FnMut(&mut pgarbor_core::PendingList));
+
     /// See `Txn::mark_dead_entries`.
     fn mark_dead_entries(&self, _index: Oid, _xid: u64) -> bool {
         false
@@ -869,6 +872,9 @@ impl ExecTxn for TxnKv<'_> {
         self.txn().dead_entries_marked_before(index)
     }
 
+    fn pending_list(&mut self, index: Oid, change: &mut dyn FnMut(&mut pgarbor_core::PendingList)) {
+        self.txn().pending_list(index, change);
+    }
     fn mark_dead_entries(&self, index: Oid, xid: u64) -> bool {
         self.txn().mark_dead_entries(index, xid)
     }

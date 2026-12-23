@@ -111,6 +111,8 @@ pub struct Engine {
     pub(crate) storage_changes: crate::later::StorageChanges,
     /// See [`crate::txn::Txn::mark_dead_entries`].
     pub(crate) dead_entry_marks: std::sync::Mutex<std::collections::HashMap<(BranchId, Oid, Oid), u64>>,
+    /// See [`crate::txn::Txn::pending_list`].
+    pub(crate) pending_lists: std::sync::Mutex<std::collections::HashMap<(BranchId, Oid, Oid), crate::PendingList>>,
     pub(crate) exported: crate::exported::ExportedSnapshots,
     pub(crate) sessions: SessionRegistry,
     pub(crate) sequences: SequenceStore,
@@ -143,6 +145,7 @@ impl Engine {
             announcements: Default::default(),
             storage_changes: Default::default(),
             dead_entry_marks: Default::default(),
+            pending_lists: Default::default(),
             exported: Default::default(),
             sessions: SessionRegistry::new(),
             sequences: SequenceStore::new(),
