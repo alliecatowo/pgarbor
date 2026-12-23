@@ -130,31 +130,9 @@ fn change(cx: &mut ExecContext, table: Oid, f: impl FnOnce(&mut RelationStats)) 
     crate::ddl_driver::run_ddl(cx, move |d| d.update_stats(table, |s| *s = new)).map(|_| ())
 }
 
-/// The pages and live rows of `table`, counted as VACUUM counts them.
-fn count_heap(cx: &mut ExecContext, table: Oid) -> Result<(u32, usize)> {
-    let owner = cx.se.env.snapshot().relation(table).ok_or_else(|| error::relation_vanished(table))?.owner;
-    crate::ctas::with_restricted_search_path(cx, owner, true, |cx| {
-        let td = tabledesc::build_table_desc(&cx.se, table)?;
-        let mut rt = Runtime::default();
-        let own = own_rows(&mut Executor::new(&mut rt, cx), &td, Scope::Entries.want(&td), None)?;
-        Ok((own.pages, own.total))
-    })
-}
-
 /// Indexes of `table` were built; its own estimates stay (PG leaves them alone with autovacuum off).
 pub(crate) fn record_builds(cx: &mut ExecContext, table: Oid, built: &[BuiltIndex], origin: Origin) -> Result<()> {
-    // PG `index_update_stats`: with autovacuum on, the table's pages and rows are what the build found.
-    let counted = if cx.se.guc.get("autovacuum").is_some_and(|v| v.eq_ignore_ascii_case("on")) {
-        Some(count_heap(cx, table)?)
-    } else {
-        None
-    };
-    change(cx, table, |s| {
-        if let Some((pages, rows)) = counted {
-            (s.pages, s.tuples) = (i32::try_from(pages).unwrap_or(i32::MAX), rows as f32);
-        }
-        built.iter().for_each(|b| put_built(s, b, origin))
-    })?;
+    change(cx, table, |s| built.iter().for_each(|b| put_built(s, b, origin)))?;
     let missing = heap_space::dead_entries(cx, table)?;
     built.iter().try_for_each(|b| {
         // A btree keeps the pages of its build until it is built again.
