@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 
 use super::dump::{quote_ident, quote_literal, qualified_name, required, text_rows};
-use crate::ctx::CliResult;
+use crate::ctx::{CliError, CliResult};
 
 type Row = Vec<Option<String>>;
 
@@ -75,6 +75,7 @@ pub(super) fn types(s: &mut pgarbor::Session, blockers: &mut Vec<String>) -> Cli
         }
     }
     let rows = text_rows(s, &format!("SELECT t.oid, n.nspname, t.typname, t.typtype, format_type(t.typbasetype, t.typtypmod), t.typbasetype, t.typdefault, t.typowner, t.typacl, t.typcollation, b.typcollation, t.typarray, t.typrelid FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace LEFT JOIN pg_type b ON b.oid=t.typbasetype LEFT JOIN pg_class c ON c.oid=t.typrelid WHERE {USER} AND (t.typtype IN ('e','d','r') OR (t.typtype='c' AND c.relkind='c')) ORDER BY t.oid"))?;
+    let roles = super::dump_extras::role_names(s)?;
     let mut items = Vec::new();
     let mut ids = HashMap::new();
     for row in &rows {
@@ -83,9 +84,6 @@ pub(super) fn types(s: &mut pgarbor::Session, blockers: &mut Vec<String>) -> Cli
         let kind = required(row, 3)?;
         ids.insert(oid.clone(), oid.clone());
         ids.insert(required(row, 11)?.to_owned(), oid.clone());
-        if required(row, 7)? != "10" || row.get(8).is_some_and(Option::is_some) {
-            blockers.push(format!("{name} (type): custom ownership or privileges"));
-        }
         let mut needs = Vec::new();
         let ddl = match kind {
             "e" => {
@@ -98,6 +96,20 @@ pub(super) fn types(s: &mut pgarbor::Session, blockers: &mut Vec<String>) -> Cli
             _ => range(s, &oid, &name, &mut needs, &mut ids, blockers)?,
         };
         let is_domain = kind == "d";
+        // Owner and privileges follow the creation, as pg_dump writes them.
+        let grant_kind = if is_domain { "DOMAIN" } else { "TYPE" };
+        let owner = required(row, 7)?;
+        let mut ddl = ddl;
+        if owner != "10" {
+            let role = roles.get(owner).ok_or_else(|| CliError::internal("type names a missing owner"))?;
+            ddl.push_str(&format!("ALTER {grant_kind} {name} OWNER TO {};\n", quote_ident(role)?));
+        }
+        if row.get(8).is_some_and(Option::is_some) {
+            let source = format!("pg_type t, aclexplode(t.typacl) a WHERE t.oid={oid}");
+            for statement in super::dump_extras::acl_statements(s, &roles, &source, &name, owner, grant_kind, "type", blockers)? {
+                ddl.push_str(&statement);
+            }
+        }
         if is_domain && domain_blocked.contains(&oid) {
             blockers.push(format!("{name} (domain): its default or constraints use a function or relation"));
         }

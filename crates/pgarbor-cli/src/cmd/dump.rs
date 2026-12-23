@@ -524,6 +524,8 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
     let rules=super::dump_extras::rules(s,&mut blockers)?;
     let mut relation_privileges=super::dump_extras::schema_privileges(s,&mut blockers)?;
     relation_privileges.extend(super::dump_extras::relation_privileges(s,&mut blockers)?);
+    relation_privileges.extend(super::dump_extras::column_privileges(s,&mut blockers)?);
+    relation_privileges.extend(super::dump_extras::default_privileges(s,&mut blockers)?);
     relation_privileges.extend(super::dump_extras::routine_privileges(s,&mut blockers)?);
     relation_privileges.extend(super::dump_extras::language_privileges(s,&mut blockers)?);
     let (large_contents,large_definitions)=super::dump_extras::large_objects(s,&mut blockers)?;
@@ -553,9 +555,8 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
         ("SELECT oid FROM pg_am WHERE oid >= 16384","user-defined access methods"),
         ("SELECT oid FROM pg_foreign_data_wrapper","foreign-data wrappers"),
         ("SELECT oid FROM pg_foreign_server","foreign servers"),
-        ("SELECT oid FROM pg_default_acl","default privileges"),
-        // Tables are refused column by column above; no other relation may lose a column grant.
-        ("SELECT a.attrelid FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid WHERE a.attacl IS NOT NULL AND c.oid>=16384 AND c.relkind NOT IN ('r','p')","column privileges of a view"),
+        // A column grant cannot be written on a materialized view or a foreign table.
+        ("SELECT a.attrelid FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid WHERE a.attacl IS NOT NULL AND c.oid>=16384 AND c.relkind NOT IN ('r','p','v')","column privileges of a materialized view or foreign table"),
         ("SELECT oid FROM pg_publication","publications"),
         ("SELECT oid FROM pg_transform WHERE oid >= 16384","user-defined transforms"),
         ("SELECT oid FROM pg_language WHERE oid >= 16384","user-defined languages"),

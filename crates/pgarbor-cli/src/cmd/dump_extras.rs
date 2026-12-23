@@ -56,7 +56,7 @@ pub(super) fn extended_statistics(s: &mut pgarbor::Session, blockers: &mut Vec<S
 /// their defaults: statistics target, storage, compression method and options.
 pub(super) fn column_settings(s: &mut pgarbor::Session, oid: u32, table: &str, blockers: &mut Vec<String>) -> CliResult<Vec<String>> {
     let mut statements = Vec::new();
-    for r in text_rows(s, &format!("SELECT a.attname, a.attstattarget, CASE WHEN a.attstorage <> t.typstorage THEN a.attstorage END, a.attcompression, a.attoptions IS NOT NULL, a.attacl IS NOT NULL, a.attnum FROM pg_attribute a JOIN pg_type t ON t.oid=a.atttypid WHERE a.attrelid={oid} AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum"))? {
+    for r in text_rows(s, &format!("SELECT a.attname, a.attstattarget, CASE WHEN a.attstorage <> t.typstorage THEN a.attstorage END, a.attcompression, a.attoptions IS NOT NULL, a.attnum FROM pg_attribute a JOIN pg_type t ON t.oid=a.atttypid WHERE a.attrelid={oid} AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum"))? {
         let column = quote_ident(required(&r, 0)?)?;
         let mut alter = |action: String| statements.push(format!("ALTER TABLE ONLY {table} ALTER COLUMN {column} {action};\n"));
         if let Some(target) = r.get(1).and_then(|v| v.as_deref()).filter(|t| !t.starts_with('-')) { alter(format!("SET STATISTICS {target}")); }
@@ -74,12 +74,11 @@ pub(super) fn column_settings(s: &mut pgarbor::Session, oid: u32, table: &str, b
         }
         if required(&r, 4)? == "t" {
             let mut options = Vec::new();
-            for o in text_rows(s, &format!("SELECT o.option_name, o.option_value FROM pg_attribute a, pg_options_to_table(a.attoptions) o WHERE a.attrelid={oid} AND a.attnum={}", required(&r, 6)?))? {
+            for o in text_rows(s, &format!("SELECT o.option_name, o.option_value FROM pg_attribute a, pg_options_to_table(a.attoptions) o WHERE a.attrelid={oid} AND a.attnum={}", required(&r, 5)?))? {
                 options.push(format!("{}={}", quote_ident(required(&o, 0)?)?, quote_literal(required(&o, 1)?)?));
             }
             statements.push(format!("ALTER TABLE ONLY {table} ALTER COLUMN {column} SET ({});\n", options.join(", ")));
         }
-        if required(&r, 5)? == "t" { blockers.push(format!("{table} (table): custom privileges on column {column}")); }
     }
     Ok(statements)
 }
@@ -122,11 +121,79 @@ pub(super) fn comments(s: &mut pgarbor::Session, blockers: &mut Vec<String>) -> 
     for r in text_rows(s, "SELECT n.nspname, d.description FROM pg_description d JOIN pg_namespace n ON n.oid=d.objoid WHERE d.classoid=2615 AND d.objoid>=16384 ORDER BY d.objoid")? {
         statements.push(format!("COMMENT ON SCHEMA {} IS {};\n", quote_ident(required(&r, 0)?)?, quote_literal(required(&r, 1)?)?));
     }
-    for r in text_rows(s, "SELECT objoid FROM pg_description WHERE objoid >= 16384 AND classoid NOT IN (1259, 2615, 2613) ORDER BY objoid")? {
-        blockers.push(format!("object oid {} (comment)", required(&r, 0)?));
+    // Every other commented object is named by the identity its kind has in pg_identify_object.
+    for r in text_rows(s, "SELECT d.classoid, d.objoid, d.objsubid, (pg_identify_object(d.classoid, d.objoid, d.objsubid)).type, (pg_identify_object(d.classoid, d.objoid, d.objsubid)).identity, d.description FROM pg_description d WHERE d.objoid >= 16384 AND d.classoid NOT IN (1259, 2615, 2613) ORDER BY d.objoid, d.classoid")? {
+        let (kind, identity) = (required(&r, 3)?, required(&r, 4)?);
+        match comment_target(s, required(&r, 0)?, required(&r, 1)?, required(&r, 2)?, kind, identity)? {
+            Some(target) => statements.push(format!("COMMENT ON {target} IS {};\n", quote_literal(required(&r, 5)?)?)),
+            None => blockers.push(format!("{identity} ({kind}): comment")),
+        }
     }
     Ok(statements)
 }
+
+/// The `COMMENT ON` object part (`FUNCTION f(integer)`, `CONSTRAINT c ON t`, ...) of a commented object
+/// outside the relations and schemas, or `None` when the dump does not write objects of that kind.
+fn comment_target(s: &mut pgarbor::Session, classoid: &str, objoid: &str, objsubid: &str, kind: &str, identity: &str) -> CliResult<Option<String>> {
+    if objsubid != "0" {
+        return Ok(None);
+    }
+    let target = match (classoid, kind) {
+        ("1247", "type") => {
+            let domain = text_rows(s, &format!("SELECT typtype FROM pg_type WHERE oid={objoid}"))?;
+            let keyword = if domain.first().and_then(|r| r.first()).and_then(|v| v.as_deref()) == Some("d") { "DOMAIN" } else { "TYPE" };
+            format!("{keyword} {identity}")
+        }
+        ("1255", "function") => format!("FUNCTION {identity}"),
+        ("1255", "procedure") => format!("PROCEDURE {identity}"),
+        ("1255", "aggregate") => format!("AGGREGATE {identity}"),
+        ("3456", "collation") => format!("COLLATION {identity}"),
+        ("2617", "operator") => format!("OPERATOR {identity}"),
+        ("2605", "cast") => format!("CAST {identity}"),
+        ("2606", "table constraint") => {
+            let row = one_row(s, &format!("SELECT conname, conrelid FROM pg_constraint WHERE oid={objoid}"))?;
+            let table = relation_name(s, required(&row, 1)?)?;
+            format!("CONSTRAINT {} ON {table}", quote_ident(required(&row, 0)?)?)
+        }
+        ("2606", "domain constraint") => {
+            let row = one_row(s, &format!("SELECT conname, contypid FROM pg_constraint WHERE oid={objoid}"))?;
+            let domain = qualified_type(s, required(&row, 1)?)?;
+            format!("CONSTRAINT {} ON DOMAIN {domain}", quote_ident(required(&row, 0)?)?)
+        }
+        ("2620", "trigger") => {
+            let row = one_row(s, &format!("SELECT tgname, tgrelid FROM pg_trigger WHERE oid={objoid}"))?;
+            format!("TRIGGER {} ON {}", quote_ident(required(&row, 0)?)?, relation_name(s, required(&row, 1)?)?)
+        }
+        ("2618", "rule") => {
+            let row = one_row(s, &format!("SELECT rulename, ev_class FROM pg_rewrite WHERE oid={objoid}"))?;
+            format!("RULE {} ON {}", quote_ident(required(&row, 0)?)?, relation_name(s, required(&row, 1)?)?)
+        }
+        ("3256", "policy") => {
+            let row = one_row(s, &format!("SELECT polname, polrelid FROM pg_policy WHERE oid={objoid}"))?;
+            format!("POLICY {} ON {}", quote_ident(required(&row, 0)?)?, relation_name(s, required(&row, 1)?)?)
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(target))
+}
+
+/// The single row of a query on one catalog object.
+fn one_row(s: &mut pgarbor::Session, sql: &str) -> CliResult<Vec<Option<String>>> {
+    text_rows(s, sql)?.into_iter().next().ok_or_else(|| CliError::internal("a commented object is missing from its catalog"))
+}
+
+/// The schema-qualified name of the type with `oid`.
+fn qualified_type(s: &mut pgarbor::Session, oid: &str) -> CliResult<String> {
+    let row = one_row(s, &format!("SELECT n.nspname, t.typname FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace WHERE t.oid={oid}"))?;
+    qualified_name(required(&row, 0)?, required(&row, 1)?)
+}
+
+/// The schema-qualified name of the relation with `oid`.
+fn relation_name(s: &mut pgarbor::Session, oid: &str) -> CliResult<String> {
+    let row = one_row(s, &format!("SELECT n.nspname, c.relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.oid={oid}"))?;
+    qualified_name(required(&row, 0)?, required(&row, 1)?)
+}
+
 
 /// `ALTER TABLE ... ENABLE | FORCE ROW LEVEL SECURITY` and `CREATE POLICY` for the user tables.
 /// Both follow the rows, so loading them is not filtered by a policy.
@@ -217,8 +284,9 @@ pub(super) fn event_triggers(s: &mut pgarbor::Session) -> CliResult<Vec<String>>
 pub(super) fn rules(s: &mut pgarbor::Session, blockers: &mut Vec<String>) -> CliResult<Vec<String>> {
     let mut statements = Vec::new();
     for r in text_rows(s, "SELECT n.nspname, c.relname, c.relkind, pg_get_ruledef(r.oid), r.ev_enabled, r.rulename FROM pg_rewrite r JOIN pg_class c ON c.oid=r.ev_class JOIN pg_namespace n ON n.oid=c.relnamespace WHERE r.ev_class >= 16384 AND r.rulename <> '_RETURN' ORDER BY r.oid")? {
-        if required(&r, 2)? != "r" {
-            blockers.push(format!("{} (rule on a {}): the printed rule drops its WHERE clause", qualified_name(required(&r, 0)?, required(&r, 1)?)?, if required(&r, 2)? == "v" { "view" } else { "relation" }));
+        // Rules live on tables and views only; the printed text is what PostgreSQL prints.
+        if !matches!(required(&r, 2)?, "r" | "v") {
+            blockers.push(format!("{} (rule on a {}): not written by the dump", qualified_name(required(&r, 0)?, required(&r, 1)?)?, required(&r, 2)?));
             continue;
         }
         statements.push(format!("{}\n", required(&r, 3)?));
@@ -411,7 +479,7 @@ fn operator_ref(s: &mut pgarbor::Session, oid: &str) -> CliResult<String> {
 }
 
 /// The roles by oid, for the names that owners, grantees and policies are written with.
-fn role_names(s: &mut pgarbor::Session) -> CliResult<std::collections::HashMap<String, String>> {
+pub(super) fn role_names(s: &mut pgarbor::Session) -> CliResult<std::collections::HashMap<String, String>> {
     let mut roles = std::collections::HashMap::new();
     for r in text_rows(s, "SELECT oid, rolname FROM pg_roles")? {
         roles.insert(required(&r, 0)?.to_owned(), required(&r, 1)?.to_owned());
@@ -423,18 +491,31 @@ fn role_names(s: &mut pgarbor::Session) -> CliResult<std::collections::HashMap<S
 /// `aclexplode` reads the ACL of the object from. The ACL is written as a REVOKE of everything from
 /// PUBLIC and the owner, then one GRANT per grantee and grant option. A grant made by someone other
 /// than the owner is added to `blockers`, since a reload cannot recreate its grantor.
-fn acl_statements(s: &mut pgarbor::Session, roles: &std::collections::HashMap<String, String>, source: &str, object: &str, owner: &str, grant_kind: &str, what: &str, blockers: &mut Vec<String>) -> CliResult<Vec<String>> {
+pub(super) fn acl_statements(s: &mut pgarbor::Session, roles: &std::collections::HashMap<String, String>, source: &str, object: &str, owner: &str, grant_kind: &str, what: &str, blockers: &mut Vec<String>) -> CliResult<Vec<String>> {
     let owner_name = match roles.get(owner) {
         Some(name) => quote_ident(name)?,
         None => return Err(CliError::internal("object names a missing owner")),
     };
     let mut statements = vec![format!("REVOKE ALL ON {grant_kind} {object} FROM PUBLIC, {owner_name};\n")];
+    for ((grantee, grantable), mut privileges) in grants(s, roles, source, owner, what, blockers)? {
+        privileges.sort_unstable();
+        let option = if grantable { " WITH GRANT OPTION" } else { "" };
+        statements.push(format!("GRANT {} ON {grant_kind} {object} TO {grantee}{option};\n", privileges.join(", ")));
+    }
+    Ok(statements)
+}
+
+/// The grants of an ACL, one entry per grantee and grant option, in the order of the ACL. `source`
+/// is the FROM and WHERE text that `aclexplode` reads the ACL from. A grant made by someone other
+/// than `owner` is added to `blockers`, since a reload cannot recreate its grantor.
+type Grants = Vec<((String, bool), Vec<String>)>;
+fn grants(s: &mut pgarbor::Session, roles: &std::collections::HashMap<String, String>, source: &str, owner: &str, what: &str, blockers: &mut Vec<String>) -> CliResult<Grants> {
     // Each grantee's privileges, split by whether they carry the grant option, in the order of the
     // ACL, so that loading builds the entries in the same order.
-    let mut grants: Vec<((String, bool), Vec<String>)> = Vec::new();
+    let mut grants: Grants = Vec::new();
     for g in text_rows(s, &format!("SELECT a.grantee, a.grantor, a.privilege_type, a.is_grantable FROM {source}"))? {
         if required(&g, 1)? != owner {
-            blockers.push(format!("{object} ({what}): privilege granted by a role other than its owner"));
+            blockers.push(format!("{source} ({what}): privilege granted by a role other than its owner"));
             continue;
         }
         let grantee = match required(&g, 0)? {
@@ -451,10 +532,25 @@ fn acl_statements(s: &mut pgarbor::Session, roles: &std::collections::HashMap<St
             None => grants.push((key, vec![privilege])),
         }
     }
-    for ((grantee, grantable), mut privileges) in grants {
-        privileges.sort_unstable();
-        let option = if grantable { " WITH GRANT OPTION" } else { "" };
-        statements.push(format!("GRANT {} ON {grant_kind} {object} TO {grantee}{option};\n", privileges.join(", ")));
+    Ok(grants)
+}
+
+/// The `GRANT` statements of the column privileges of the tables and views, which a reload sets
+/// per column. A column without privileges has no ACL, so nothing needs revoking first.
+pub(super) fn column_privileges(s: &mut pgarbor::Session, blockers: &mut Vec<String>) -> CliResult<Vec<String>> {
+    let roles = role_names(s)?;
+    let mut statements = Vec::new();
+    for r in text_rows(s, "SELECT c.oid, n.nspname, c.relname, c.relowner, a.attnum, a.attname FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.oid >= 16384 AND c.relkind IN ('r','p','v') AND a.attnum > 0 AND a.attacl IS NOT NULL ORDER BY c.oid, a.attnum")? {
+        let object = qualified_name(required(&r, 1)?, required(&r, 2)?)?;
+        let column = quote_ident(required(&r, 5)?)?;
+        let owner = required(&r, 3)?;
+        let source = format!("pg_attribute c, aclexplode(c.attacl) a WHERE c.attrelid={} AND c.attnum={}", required(&r, 0)?, required(&r, 4)?);
+        for ((grantee, grantable), mut privileges) in grants(s, &roles, &source, owner, "column privileges", blockers)? {
+            privileges.sort_unstable();
+            let list = privileges.iter().map(|p| format!("{p}({column})")).collect::<Vec<_>>().join(", ");
+            let option = if grantable { " WITH GRANT OPTION" } else { "" };
+            statements.push(format!("GRANT {list} ON TABLE {object} TO {grantee}{option};\n"));
+        }
     }
     Ok(statements)
 }
@@ -480,6 +576,45 @@ pub(super) fn relation_privileges(s: &mut pgarbor::Session, blockers: &mut Vec<S
         if required(&r, 5)? == "t" {
             let source = format!("pg_class c, aclexplode(c.relacl) a WHERE c.oid={}", required(&r, 0)?);
             statements.extend(acl_statements(s, &roles, &source, &object, owner, grant_kind, kind, blockers)?);
+        }
+    }
+    Ok(statements)
+}
+
+/// `ALTER DEFAULT PRIVILEGES` for every `pg_default_acl` row. Objects a reload creates before these
+/// statements get the built-in defaults, which the dump reproduces object by object, so each row is
+/// written as a REVOKE of everything from PUBLIC and its role, then one GRANT per grantee.
+pub(super) fn default_privileges(s: &mut pgarbor::Session, blockers: &mut Vec<String>) -> CliResult<Vec<String>> {
+    let roles = role_names(s)?;
+    let mut statements = Vec::new();
+    for r in text_rows(s, "SELECT d.oid, d.defaclrole, d.defaclnamespace, d.defaclobjtype FROM pg_default_acl d ORDER BY d.oid")? {
+        let role = roles.get(required(&r, 1)?).ok_or_else(|| CliError::internal("default privilege names a missing role"))?;
+        let role = quote_ident(role)?;
+        let scope = match required(&r, 2)? {
+            "0" => String::new(),
+            oid => {
+                let schema = one_row(s, &format!("SELECT nspname FROM pg_namespace WHERE oid={oid}"))?;
+                format!(" IN SCHEMA {}", quote_ident(required(&schema, 0)?)?)
+            }
+        };
+        let objects = match required(&r, 3)? {
+            "r" => "TABLES",
+            "S" => "SEQUENCES",
+            "f" => "FUNCTIONS",
+            "T" => "TYPES",
+            "n" => "SCHEMAS",
+            _ => {
+                blockers.push(format!("default privileges of role {role} (default ACL)"));
+                continue;
+            }
+        };
+        let head = format!("ALTER DEFAULT PRIVILEGES FOR ROLE {role}{scope}");
+        statements.push(format!("{head} REVOKE ALL ON {objects} FROM PUBLIC, {role};\n"));
+        let source = format!("pg_default_acl d, aclexplode(d.defaclacl) a WHERE d.oid={}", required(&r, 0)?);
+        for ((grantee, grantable), mut privileges) in grants(s, &roles, &source, required(&r, 1)?, "default privileges", blockers)? {
+            privileges.sort_unstable();
+            let option = if grantable { " WITH GRANT OPTION" } else { "" };
+            statements.push(format!("{head} GRANT {} ON {objects} TO {grantee}{option};\n", privileges.join(", ")));
         }
     }
     Ok(statements)
