@@ -51,6 +51,17 @@ struct FunctionScanOp {
 }
 
 impl FunctionScanOp {
+    /// The rows of `JSON_TABLE` or `XMLTABLE`, which PG puts into a store before it returns the first one.
+    fn keep(&self, ex: &Executor, rows: &[Row]) {
+        if let Some(store) = &self.store {
+            let mut store = store.borrow_mut();
+            store.open();
+            for row in rows {
+                store.add(ex.cx, row);
+            }
+        }
+    }
+
     /// Evaluate every function over the empty row (module docs).
     fn start(&self, ex: &mut Executor) -> Result<Vec<Option<SrfIter>>> {
         let mut iters: Vec<Option<SrfIter>> = Vec::with_capacity(self.funcs.len());
@@ -63,10 +74,12 @@ impl FunctionScanOp {
                 }
                 ExprKind::JsonTable(table) => {
                     let rows = crate::eval_json::json_table_rows(ex, table, &[])?;
+                    self.keep(ex, &rows);
                     Box::new(rows.into_iter().map(|r| Ok(Datum::Record(r))))
                 }
                 ExprKind::Xml(table) if matches!(table.op, XmlOp::Table { .. }) => {
                     let rows = crate::eval_xml::table_rows(ex, table, &[])?;
+                    self.keep(ex, &rows);
                     Box::new(rows.into_iter().map(|r| Ok(Datum::Record(r))))
                 }
                 _ => {
@@ -133,10 +146,6 @@ impl FunctionScanOp {
             row.push(Datum::Int8(self.ordinal));
         }
         self.iters = Some(iters);
-        if let Some(store) = &self.store {
-            store.borrow_mut().open();
-            store.borrow_mut().add(ex.cx, &row);
-        }
         Ok(Some(row))
     }
 }
