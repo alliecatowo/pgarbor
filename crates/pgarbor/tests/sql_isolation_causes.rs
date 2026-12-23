@@ -128,3 +128,12 @@ fn a_partition_row_update_takes_the_weaker_lock_unless_it_moves_the_row() {
     assert_eq!(run(&mut b, lock).as_deref(), Some("canceling statement due to lock timeout"));
     assert_eq!(run(&mut a, "ROLLBACK"), None);
 }
+
+#[test]
+fn replacing_a_view_waits_for_its_readers() {
+    let db = Database::in_memory().expect("database");
+    let (mut a, mut b) = (session(&db), session(&db));
+    assert_eq!(run(&mut a, "CREATE VIEW v AS SELECT 1 AS a; BEGIN; SELECT * FROM v"), None);
+    let got = run(&mut b, "SET lock_timeout = 100; CREATE OR REPLACE VIEW v AS SELECT 2 AS a");
+    assert_eq!(got.as_deref(), Some("canceling statement due to lock timeout"));
+}
