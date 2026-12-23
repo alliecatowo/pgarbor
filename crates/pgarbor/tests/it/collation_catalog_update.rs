@@ -35,7 +35,10 @@ fn only_a_superuser_changes_the_stored_version() {
 fn a_superuser_writes_catalogs_and_nobody_writes_toast_tables() {
     let db = Database::in_memory().expect("create");
     let mut s = session(&db, "main");
-    execute(&mut s, "CREATE ROLE r; CREATE DATABASE d; GRANT ALL ON pg_class TO r");
+    // CREATE DATABASE cannot share a query string: that string is one transaction block.
+    for sql in ["CREATE ROLE r", "CREATE DATABASE d", "GRANT ALL ON pg_class TO r"] {
+        execute(&mut s, sql);
+    }
 
     let toast = "SELECT oid, relname::text, relkind::text, relisshared FROM pg_class WHERE oid = \
         (SELECT reltoastrelid FROM pg_class WHERE relname = 'pg_tablespace')";
@@ -52,10 +55,11 @@ fn a_superuser_writes_catalogs_and_nobody_writes_toast_tables() {
     assert_eq!(error(&mut s, "UPDATE pg_class SET relname = 'x'").0, "0A000");
 
     execute(&mut s, "SET ROLE r");
+    let denied = ("42501".to_string(), "permission denied for schema pg_toast".to_string());
+    assert_eq!(error(&mut s, "UPDATE pg_toast.pg_toast_1213 SET chunk_id = 1"), denied);
     for (sql, name) in [
         ("UPDATE pg_catalog.pg_class SET relname = '123'", "pg_class"),
         ("DELETE FROM pg_catalog.pg_class", "pg_class"),
-        ("UPDATE pg_toast.pg_toast_1213 SET chunk_id = 1", "pg_toast_1213"),
     ] {
         assert_eq!(error(&mut s, sql), ("42501".to_string(), format!("permission denied for table {name}")), "{sql}");
     }

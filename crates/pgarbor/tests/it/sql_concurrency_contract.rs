@@ -131,18 +131,28 @@ fn a_bound_query_survives_ddl_of_another_session() {
     let mut a = db.session("main", SessionOptions::default()).expect("session a");
     let mut b = db.session("main", SessionOptions::default()).expect("session b");
     a.simple_query("CREATE TABLE t(a int, b int); INSERT INTO t VALUES (1, 10), (2, 20); CREATE INDEX ix ON t(b)").expect("setup");
+    // As in PostgreSQL, the bound query locks `t` until the Sync, so the DDL of another session waits for it.
     for ddl in ["DROP INDEX ix", "ALTER TABLE t ADD c int DEFAULT 7", "ALTER TABLE t DROP c", "ALTER TABLE t ALTER b TYPE bigint", "VACUUM FULL t"] {
         a.parse("", "SELECT a FROM t WHERE b = 20", &[]).expect("parse");
         a.bind("", "", &[], &[], &[]).expect("bind");
-        b.simple_query(ddl).expect(ddl);
-        let out = a.execute("", 0).unwrap_or_else(|e| panic!("{ddl}: {e:?}"));
-        assert_eq!(out.rows, vec![vec![Some(b"2".to_vec())]], "{ddl}");
-        a.sync().expect("sync");
+        std::thread::scope(|scope| {
+            let other = scope.spawn(|| {
+                let mut b = db.session("main", SessionOptions::default()).expect("session b");
+                b.simple_query(ddl).map(drop).map_err(|e| e.message)
+            });
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let waited = !other.is_finished();
+            let out = a.execute("", 0).unwrap_or_else(|e| panic!("{ddl}: {e:?}"));
+            assert_eq!(out.rows, vec![vec![Some(b"2".to_vec())]], "{ddl}");
+            a.sync().expect("sync");
+            assert_eq!(other.join().expect("ddl thread"), Ok(()), "{ddl}");
+            assert!(waited, "{ddl} did not wait");
+        });
     }
-    a.parse("", "SELECT b FROM t", &[]).expect("parse");
-    a.bind("", "", &[], &[], &[]).expect("bind");
+    a.parse("s", "SELECT b FROM t", &[]).expect("parse");
+    a.sync().expect("sync");
     b.simple_query("ALTER TABLE t ALTER b TYPE text").expect("ddl");
-    let error = a.execute("", 0).expect_err("another row type");
+    let error = a.bind("", "s", &[], &[], &[]).and_then(|_| a.execute("", 0).map(drop)).expect_err("another row type");
     assert_eq!((error.sqlstate.code(), error.message.as_str()), ("0A000", "cached plan must not change result type"));
 }
 

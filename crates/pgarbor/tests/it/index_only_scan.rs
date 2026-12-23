@@ -151,7 +151,8 @@ fn dead_rows_stay_while_a_snapshot_sees_them() {
     execute(&mut s, "CREATE TABLE v (a int PRIMARY KEY, b text) WITH (autovacuum_enabled = off)");
     execute(&mut s, "INSERT INTO v SELECT g, repeat('x', 200) FROM generate_series(1, 1000) g");
     execute(&mut other, "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1");
-    execute(&mut s, "INSERT INTO v SELECT g, repeat('x', 200) FROM generate_series(1001, 1500) g; VACUUM v");
+    execute(&mut s, "INSERT INTO v SELECT g, repeat('x', 200) FROM generate_series(1001, 1500) g");
+    execute(&mut s, "VACUUM v");
     assert_eq!(pages(&mut s, "v"), [[Datum::Int4(45), Datum::Int4(29)]]);
     assert_eq!(fetches(&mut s, "SELECT a FROM v"), 514);
     assert_eq!(fetches(&mut s, "SELECT a FROM v WHERE a <= 500"), 0);

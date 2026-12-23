@@ -62,7 +62,7 @@ fn a_toast_table_is_catalogued_with_its_owner() {
     }
 
     execute(&mut s, "DROP TABLE big");
-    assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_class WHERE relkind = 't'"), [[Datum::Int8(0)]]);
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_class WHERE relkind = 't' AND oid >= 16384"), [[Datum::Int8(0)]]);
 }
 
 #[test]
