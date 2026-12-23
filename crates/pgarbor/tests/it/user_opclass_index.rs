@@ -456,3 +456,35 @@ fn a_retried_on_conflict_leaves_the_row_that_lost_the_key_unlocked() {
         });
     }
 }
+
+/// An insert of one key does not keep out the update of another row to a free key, so the two
+/// transactions may meet on that row without a deadlock. Results from PostgreSQL 18.6.
+#[test]
+fn an_uncommitted_insert_does_not_block_an_update_to_another_key() {
+    let db = Database::in_memory().expect("database");
+    let mut b = session(&db);
+    run(&mut b, ABS_CLASS);
+    run(&mut b, "DELETE FROM t; INSERT INTO t VALUES (1, 1), (2, 2); CREATE UNIQUE INDEX t_abs ON t (v abs_ops)");
+    let (inserted, first) = mpsc::channel();
+    let (updated, second) = mpsc::channel();
+    // A session stays on its thread, so the update that waits has one of its own.
+    thread::scope(|threads| {
+        let db = &db;
+        let waiting = threads.spawn(move || {
+            let mut a = session(db);
+            run(&mut a, "SET lock_timeout = '10s'; BEGIN; INSERT INTO t VALUES (3, 20)");
+            inserted.send(()).expect("receiver");
+            second.recv_timeout(Duration::from_secs(20)).expect("the update of the row");
+            run(&mut a, "UPDATE t SET v = 40 WHERE id = 1");
+            run(&mut a, "COMMIT");
+        });
+        first.recv_timeout(Duration::from_secs(5)).expect("the insert");
+        run(&mut b, "SET lock_timeout = '50ms'; BEGIN; UPDATE t SET v = -30 WHERE id = 1");
+        updated.send(()).expect("receiver");
+        thread::sleep(Duration::from_millis(500));
+        assert!(!waiting.is_finished(), "the second update must wait for the first");
+        run(&mut b, "COMMIT");
+        waiting.join().expect("the waiting update");
+    });
+    assert_eq!(column(&mut b, "SELECT id::text || ':' || v::text FROM t ORDER BY id"), "1:40 2:2 3:20");
+}
