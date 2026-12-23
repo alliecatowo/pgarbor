@@ -6,7 +6,7 @@
 //! tailored strings replaced. The tertiary level, for which no such text exists, is written here, one
 //! character at a time.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use pgarbor_common::{PgError, Result};
 use unicode_normalization::char::canonical_combining_class;
@@ -176,37 +176,95 @@ impl Tailoring {
         let mut plain = String::with_capacity(s.len());
         let mut third = Vec::new();
         let mut at = 0;
-        while let Some(&c) = text.get(at) {
-            let found = self.elements.get(&c).and_then(|list| {
-                list.iter().find_map(|e| Some((e, matched(&text, at, &e.text)?)))
-            });
-            if let Some((element, used)) = found {
-                plain.push_str(&element.stand_in);
-                third.extend_from_slice(&element.tertiary);
-                third.push(LEVEL_END);
-                at = skip_matched(&mut text, at, &used);
-                continue;
-            }
-            plain.push(c);
-            // A greatest weight of the text's own is told apart from the mark of an addition: something lower
-            // follows it, so every string that starts with an anchor sorts before the additions to it.
-            if c == LAST_PRIMARY {
-                plain.extend(['a', JOINER]);
-            }
-            let own = match self.ascii_tertiary.get(c as usize) {
-                Some(known) => std::borrow::Cow::Borrowed(known),
-                None => std::borrow::Cow::Owned(tertiary_level(keys, c)),
-            };
-            if !own.is_empty() {
-                third.extend_from_slice(&own);
-                third.push(LEVEL_END);
-            }
-            at += 1;
+        while at < text.len() {
+            at = self.element(&mut text, at, keys, &mut plain, &mut third);
         }
         let mut key = keys.two_levels(&plain);
         key.push(LEVEL_END);
         key.append(&mut third);
         key
+    }
+
+    /// Append what the element at `at` sorts as to `plain` and its tertiary weights to `third`, and return
+    /// where the next one starts. `text` is in canonical decomposition, and `at` is inside it.
+    fn element(&self, text: &mut [char], at: usize, keys: &dyn PlainKeys, plain: &mut String, third: &mut Vec<u8>) -> usize {
+        let Some(&c) = text.get(at) else { return at + 1 };
+        let found = self.elements.get(&c).and_then(|list| list.iter().find_map(|e| Some((e, matched(text, at, &e.text)?))));
+        if let Some((element, used)) = found {
+            plain.push_str(&element.stand_in);
+            third.extend_from_slice(&element.tertiary);
+            third.push(LEVEL_END);
+            return skip_matched(text, at, &used);
+        }
+        plain.push(c);
+        // A greatest weight of the text's own is told apart from the mark of an addition: something lower
+        // follows it, so every string that starts with an anchor sorts before the additions to it.
+        if c == LAST_PRIMARY {
+            plain.extend(['a', JOINER]);
+        }
+        let own = match self.ascii_tertiary.get(c as usize) {
+            Some(known) => std::borrow::Cow::Borrowed(known),
+            None => std::borrow::Cow::Owned(tertiary_level(keys, c)),
+        };
+        if !own.is_empty() {
+            third.extend_from_slice(&own);
+            third.push(LEVEL_END);
+        }
+        at + 1
+    }
+
+    /// The byte lengths, ascending, of the prefixes of `s` whose tertiary level is `wanted`: no other prefix
+    /// has the sort key of a string with that level. The levels are built up one character at a time, and the
+    /// walk ends once no longer prefix can have it.
+    pub(super) fn prefixes_with_tertiary(&self, s: &str, wanted: &[u8], keys: &dyn PlainKeys) -> Vec<usize> {
+        // An element is decided for good once this many starters follow its first character: a match reaches
+        // over marks, but every starter it passes is one of its own.
+        let longest = self.elements.values().filter_map(|list| list.first()).map(|e| e.text.len()).max().unwrap_or(1);
+        let mut found = Vec::new();
+        let mut text: Vec<char> = Vec::new();
+        let mut starters: VecDeque<usize> = VecDeque::new();
+        let (mut at, mut third, mut unused) = (0, Vec::new(), String::new());
+        for (start, c) in s.char_indices() {
+            for d in std::iter::once(c).nfd() {
+                let class = canonical_combining_class(d);
+                let mut to = text.len();
+                if class == 0 {
+                    starters.push_back(to);
+                } else {
+                    // Canonical ordering: before the marks of a greater class.
+                    while to > at && text.get(to - 1).is_some_and(|&m| canonical_combining_class(m) > class) {
+                        to -= 1;
+                    }
+                }
+                text.insert(to, d);
+            }
+            loop {
+                while starters.front().is_some_and(|&p| p <= at) {
+                    starters.pop_front();
+                }
+                if starters.len() < longest {
+                    break;
+                }
+                at = self.element(&mut text, at, keys, &mut unused, &mut third);
+                unused.clear();
+                if !wanted.starts_with(&third) {
+                    return found;
+                }
+            }
+            // What is left may still change with what follows: read it as the end of this prefix.
+            let mut tail = text.get(at..).unwrap_or_default().to_vec();
+            let decided = third.len();
+            let mut next = 0;
+            while next < tail.len() && wanted.starts_with(&third) {
+                next = self.element(&mut tail, next, keys, &mut unused, &mut third);
+            }
+            unused.clear();
+            if third == wanted {
+                found.push(start + c.len_utf8());
+            }
+            third.truncate(decided);
+        }
+        found
     }
 }
 

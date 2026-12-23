@@ -237,3 +237,37 @@ fn a_view_depends_on_the_types_of_its_column_definitions() {
         assert_eq!(error.sqlstate.code(), "42P01", "{from}");
     }
 }
+
+// The names the rewrite passes the previous row's values under are its own.
+#[test]
+fn search_and_cycle_hidden_columns_do_not_collide_with_other_columns() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    let text = |v: &str| Datum::Text(v.into());
+    for (clause, expected) in [
+        ("SEARCH DEPTH FIRST BY n SET seq", ["{(1)}", "{(1),(2)}", "{(1),(2),(3)}"]),
+        ("SEARCH BREADTH FIRST BY n SET seq", ["(0,1)", "(1,2)", "(2,3)"]),
+        ("CYCLE n SET c USING seq", ["{(1)}", "{(1),(2)}", "{(1),(2),(3)}"]),
+    ] {
+        let sql = format!(
+            "WITH RECURSIVE t(n, \"*previous seq*\") AS (SELECT 1, 'a'::text UNION ALL \
+             SELECT n + 1, \"*previous seq*\" || 'b' FROM t WHERE n < 3) {clause} \
+             SELECT \"*previous seq*\", seq::text AS s FROM t ORDER BY n"
+        );
+        let expected: Vec<Vec<Datum>> =
+            ["a", "ab", "abb"].iter().zip(expected).map(|(a, b)| vec![text(a), text(b)]).collect();
+        assert_eq!(rows(&mut s, &sql), expected, "{sql}");
+    }
+    // A column named like the stand-in for a repeated one.
+    let repeated = "WITH RECURSIVE t(a, a, \"*column 0*\") AS (SELECT 1, 2, 3 UNION ALL \
+                    SELECT 1, 2, \"*column 0*\" + 1 FROM t WHERE \"*column 0*\" < 5) \
+                    SEARCH DEPTH FIRST BY \"*column 0*\" SET o SELECT o::text AS s FROM t ORDER BY o";
+    let expected: Vec<Vec<Datum>> =
+        ["{(3)}", "{(3),(4)}", "{(3),(4),(5)}"].iter().map(|o| vec![text(o)]).collect();
+    assert_eq!(rows(&mut s, repeated), expected);
+    // Names of 63 bytes that differ in the last one.
+    let long = "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 3) \
+                CYCLE n SET mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmma USING mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmb SELECT mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmb::text AS p FROM t ORDER BY n";
+    let expected: Vec<Vec<Datum>> = ["{(1)}", "{(1),(2)}", "{(1),(2),(3)}"].iter().map(|p| vec![text(p)]).collect();
+    assert_eq!(rows(&mut s, long), expected);
+}

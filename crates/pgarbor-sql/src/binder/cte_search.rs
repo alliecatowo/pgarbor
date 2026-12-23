@@ -118,6 +118,16 @@ fn self_reference(b: &mut Binder, factor: &TableFactor, name: &str) -> Result<Op
     }
 }
 
+/// A name for a column of the rewrite's own, `*kind n*`, lengthened until no column in `taken` has it.
+/// Short, so that truncation to `NAMEDATALEN` cannot make two of them equal.
+fn own_name(kind: &str, n: usize, taken: &[String]) -> String {
+    let mut name = format!("*{kind} {n}*");
+    while taken.contains(&name) {
+        name.push('*');
+    }
+    name
+}
+
 /// `SELECT items FROM (term) AS w(columns)`.
 fn wrap(items: &str, columns: &[String], term: SetExpr, template: &Query) -> Result<Query> {
     let list = columns.iter().map(|c| quote(c)).collect::<Vec<_>>().join(", ");
@@ -304,7 +314,7 @@ impl Clauses {
             .enumerate()
             .map(|(i, c)| {
                 let repeated = columns.iter().filter(|other| *other == c).count() > 1;
-                if repeated && !named(c) { format!("*column {i}*") } else { c.clone() }
+                if repeated && !named(c) { own_name("column", i, columns) } else { c.clone() }
             })
             .collect();
 
@@ -319,7 +329,7 @@ impl Clauses {
         let mut previous: Vec<String> = Vec::new();
         let mut inner_columns = passed.clone();
         let mut pass = |column: &String| -> String {
-            let h = format!("*previous {column}*");
+            let h = own_name("previous", hidden.len(), columns);
             previous.push(format!("SELECT {}.{} AS {}", quote(&alias), quote(column), quote(&h)));
             hidden.push(h.clone());
             w(&h)

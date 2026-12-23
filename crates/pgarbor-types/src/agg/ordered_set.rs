@@ -23,7 +23,8 @@ use crate::compare;
 use crate::context::{FuncCtx, TypeEnv};
 use crate::datetime::interval as ivl;
 use crate::datum::{type_mismatch, Datum, Interval, TypeId};
-use pgarbor_common::{PgError, Result, SqlState};
+use crate::text::collate::with_collation;
+use pgarbor_common::{Oid, PgError, Result, SqlState};
 use std::cmp::Ordering;
 
 const LEASE: &str = "TYP-48";
@@ -82,7 +83,7 @@ pub(crate) fn make(agg: &BuiltinAggregate, spec: &AggSpec, ctx: &FuncCtx) -> Res
             let orders: Vec<ColOrder> = spec
                 .sort_orders
                 .iter()
-                .map(|o| ColOrder { desc: o.descending, nulls_first: o.nulls_first })
+                .map(|o| ColOrder { desc: o.descending, nulls_first: o.nulls_first, collation: o.collation })
                 .collect();
             if orders.len() != spec.arg_types.len() {
                 return Err(arity_error(agg, "sort-order count", orders.len()));
@@ -402,6 +403,7 @@ struct HypoState {
 struct ColOrder {
     desc: bool,
     nulls_first: bool,
+    collation: Oid,
 }
 
 /// Lexicographic comparison of one stored row against the hypothetical row, using the inferred order.
@@ -431,7 +433,7 @@ fn cmp_to_hypo(
                 }
             }
             (false, false) => {
-                let c = compare::cmp_datums(env, types[k], x, y)?;
+                let c = with_collation(env, orders[k].collation, |env| compare::cmp_datums(env, types[k], x, y))?;
                 if c == Ordering::Equal {
                     Ordering::Equal
                 } else {
@@ -452,9 +454,9 @@ fn cmp_to_hypo(
 }
 
 /// Peer test (all sort columns `IS NOT DISTINCT FROM`); equality needs no sort direction.
-fn peers(env: &dyn TypeEnv, types: &[TypeId], a: &[Datum], b: &[Datum]) -> Result<bool> {
+fn peers(env: &dyn TypeEnv, types: &[TypeId], orders: &[ColOrder], a: &[Datum], b: &[Datum]) -> Result<bool> {
     for k in 0..types.len() {
-        if !compare::not_distinct(env, types[k], &a[k], &b[k])? {
+        if !with_collation(env, orders[k].collation, |env| compare::not_distinct(env, types[k], &a[k], &b[k]))? {
             return Ok(false);
         }
     }
@@ -497,7 +499,7 @@ impl AggState for HypoState {
             }
             if c == Ordering::Less {
                 less += 1;
-                if i == 0 || !peers(env, &self.types, &self.rows[i - 1], row)? {
+                if i == 0 || !peers(env, &self.types, orders, &self.rows[i - 1], row)? {
                     distinct += 1;
                 }
             }
@@ -528,7 +530,7 @@ mod tests {
     }
 
     fn run(oid: Oid, sort: &[TypeId], rt: TypeId, direct: Vec<Datum>, rows: Vec<Vec<Datum>>) -> Result<Datum> {
-        let asc = sort.iter().map(|_| SortOrder { descending: false, nulls_first: false }).collect();
+        let asc = sort.iter().map(|_| SortOrder { descending: false, nulls_first: false, collation: 0 }).collect();
         run_ordered(oid, sort, rt, direct, rows, asc)
     }
 
@@ -652,7 +654,7 @@ mod tests {
 
     #[test]
     fn hypothetical_rank_descending_input() {
-        let desc = vec![SortOrder { descending: true, nulls_first: false }];
+        let desc = vec![SortOrder { descending: true, nulls_first: false, collation: 0 }];
         let r = run_ordered(3986, &[TypeId::INT4], TypeId::INT8, vec![Datum::Int4(2)], i4s(&[4, 2, 2, 1]), desc);
         assert_eq!(r.ok(), Some(Datum::Int8(2)));
     }

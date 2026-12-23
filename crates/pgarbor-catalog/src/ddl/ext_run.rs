@@ -98,7 +98,8 @@ impl<'a> CatalogTxn<'a> {
             DropExtensions { if_exists, names, cascade } => self.drop_extensions(*if_exists, names, *cascade),
             CreateAccessMethod { name, index, handler } => self.create_access_method(name, *index, handler).map(|_| ()),
             DropAccessMethod { if_exists, names, cascade } => self.drop_access_methods(*if_exists, names, *cascade),
-            Foreign(stmt) => self.run_foreign(stmt),
+            // Option validators need it too (`run_foreign`).
+            Foreign(_) => Err(PgError::internal("a foreign object statement reached the catalog without the executor")),
             CreateLanguage { or_replace, trusted, name, handler, inline, validator } => self
                 .create_language(*or_replace, *trusted, name, handler, inline.as_ref(), validator.as_ref())
                 .map(|_| ()),

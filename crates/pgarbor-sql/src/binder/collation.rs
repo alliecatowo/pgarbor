@@ -8,6 +8,7 @@
 //! collation along.
 use std::sync::Arc;
 
+use pgarbor_catalog::builtin::LANG_C;
 use pgarbor_catalog::model::Relation;
 use pgarbor_common::ids::FIRST_NORMAL_OID;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
@@ -219,10 +220,17 @@ impl Assign<'_, '_> {
         exprs.into_iter().try_for_each(|e| self.expr(e).map(drop))
     }
 
-    /// The strings a user-defined routine compares follow the collation of its call, which its body does not
-    /// know here.
+    /// The strings a user-defined routine compares follow the collation of its call. An extension's (C)
+    /// function learns it; a body does not know it here.
     fn check_routine(&self, routine: Oid, inputs: State) -> Result<()> {
-        if routine < FIRST_NORMAL_OID || matches!(self.stored(inputs), 0 | oids::INDETERMINATE_COLLATION) {
+        let snapshot = self.b.env.snapshot();
+        let in_c = |f: Oid| f < FIRST_NORMAL_OID || snapshot.function(f).is_some_and(|f| f.language == LANG_C);
+        // An aggregate compares in its support functions.
+        let learns = || match snapshot.aggregate_def(routine) {
+            Some(a) => [a.transfn, a.finalfn, a.mtransfn, a.minvtransfn, a.mfinalfn].into_iter().all(in_c),
+            None => in_c(routine),
+        };
+        if matches!(self.stored(inputs), 0 | oids::INDETERMINATE_COLLATION) || learns() {
             return Ok(());
         }
         Err(PgError::unimplemented("SQL-14", "user-defined functions and operators with ICU collations"))
@@ -321,11 +329,14 @@ impl Assign<'_, '_> {
             }
             ExprKind::Aggref(a) => {
                 self.apart(a.filter.as_deref_mut())?;
-                let args = self.all(&mut a.args)?;
-                let mut inputs = args;
+                let mut inputs = State::None;
                 match a.kind {
-                    AggKind::Normal => self.apart(a.order_by.iter_mut().map(|o| &mut o.expr))?,
+                    AggKind::Normal => {
+                        inputs = self.all(&mut a.args)?;
+                        self.apart(a.order_by.iter_mut().map(|o| &mut o.expr))?;
+                    }
                     AggKind::OrderedSet => {
+                        inputs = self.all(&mut a.args)?;
                         let sorted = self.all(a.order_by.iter_mut().map(|o| &mut o.expr))?;
                         if a.order_by.len() == 1 {
                             inputs = self.merge(inputs, sorted)?;
@@ -333,10 +344,16 @@ impl Assign<'_, '_> {
                         let direct = self.all(&mut a.direct_args)?;
                         inputs = self.merge(inputs, direct)?;
                     }
-                    // Each direct argument is compared with the values of the sort column in its place.
+                    // Each direct argument is compared with the values of the sort column in its place, so the pairs
+                    // share no collation. The built-in aggregates are variadic, so none passes up to the call
+                    // either (PG `assign_hypothetical_collations`).
                     AggKind::Hypothetical => {
-                        for (direct, sort) in a.direct_args.iter_mut().zip(&mut a.order_by) {
-                            let pair = self.all([&mut *direct, &mut sort.expr])?;
+                        let extra = a.direct_args.len().saturating_sub(a.order_by.len());
+                        let (plain, hypothetical) = a.direct_args.split_at_mut(extra);
+                        inputs = self.all(plain)?;
+                        for (direct, sort) in hypothetical.iter_mut().zip(&mut a.order_by) {
+                            let pair = self.all([direct, &mut sort.expr])?;
+                            self.check_routine(a.agg, pair)?;
                             self.relabel(&mut sort.expr, pair);
                         }
                         // `args` repeats the sort columns: these are the values that are collected and ranked.

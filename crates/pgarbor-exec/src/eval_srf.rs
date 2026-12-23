@@ -78,7 +78,7 @@ pub fn open_srf_desc(
             });
         }
         ex.cx.stmt.record_desc = record_desc.map(<[(String, TypeId)]>::to_vec);
-        let out = crate::plfunc::call_checked_function(&mut *ex.cx, f, args, arg_types, result_type, call.retset, false);
+        let out = crate::plfunc::call_checked_function(&mut *ex.cx, f, args, arg_types, result_type, call.retset, false, call.input_collation);
         // Not every language reads it, and it must not reach a later call.
         ex.cx.stmt.record_desc = None;
         return Ok(values_iter(out?.into_set()));
