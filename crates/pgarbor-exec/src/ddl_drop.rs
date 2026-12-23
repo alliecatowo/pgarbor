@@ -181,6 +181,7 @@ pub(crate) fn truncate_storage(cx: &mut ExecContext, snap: &CatalogSnapshot, rel
             // The table's lock came first, so nothing can have changed below it.
             ex.txn().lock_more(idx.oid, LockMode::AccessExclusive)?;
             delete_relation_data(&mut ex, idx.oid)?;
+            ex.txn().pending_list(idx.oid, &mut |list| *list = Default::default());
             ex.txn().note_storage_change(idx.oid, StorageChange::Emptied);
             // An empty BRIN index still knows the size of its ranges.
             if idx.method == IndexMethod::Brin && idx.valid {
@@ -210,8 +211,16 @@ pub fn exec_truncate(cx: &mut ExecContext, t: &BoundTruncate) -> Result<ExecResu
             continue;
         }
         let name = relation_name(snap, oid)?;
+        // PG `truncate_check_rel`: a foreign child or partition cannot be emptied without its wrapper, and the
+        // statement keeps every row.
+        if snap.relation(oid).is_some_and(|r| r.kind == pgarbor_catalog::RelKind::ForeignTable) {
+            return Err(pgarbor_catalog::ddl::foreign::no_access(snap, oid));
+        }
         // PG `RangeVarCallbackForTruncate`: a role that may not truncate does not wait for the lock.
-        truncate_perm(cx, oid)?;
+        // Inheritance and partition descendants are not checked (PG `ExecuteTruncate`).
+        if t.named.contains(&oid) {
+            truncate_perm(cx, oid)?;
+        }
         lock_for_truncate(cx, &name, oid)?;
         check_not_in_use(cx, snap, oid, "TRUNCATE")?;
         rels.push(oid);
@@ -369,7 +378,7 @@ mod tests {
         let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
         let mut txn = MemTxn::new();
         let mut cx = ExecContext::new(&mut txn, se);
-        let t = BoundTruncate { tables: vec![999_999_999], restart_identity: false, cascade: false };
+        let t = BoundTruncate { tables: vec![999_999_999], named: vec![999_999_999], restart_identity: false, cascade: false };
         assert!(exec_truncate(&mut cx, &t).is_err());
     }
 }

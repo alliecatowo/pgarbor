@@ -39,7 +39,7 @@ fn passing(ex: &mut Executor, list: &[(String, BoundExpr)], row: &[Datum]) -> Re
             Datum::Null => Item::owned(Jsonb::Null),
             Datum::Bool(b) => Item::owned(Jsonb::Bool(*b)),
             Datum::Jsonb(j) => Item::owned(j.clone()),
-            Datum::Json(s) => Item::owned(parse::parse_jsonb_in(ex.cx.se.io_ctx().env.database_text().encoding, s)?),
+            Datum::Json(s) => Item::owned(parse::parse_jsonb_in(ex.cx.se.io_ctx().env.database_text().encoding, ex.cx.se.io.max_stack_depth_kb, s)?),
             Datum::Text(s) => Item::owned(Jsonb::String(s.clone())),
             other => match Dt::from_datum(other, &zone)? {
                 Some(dt) => Item::Datetime(dt),
@@ -257,7 +257,11 @@ fn coerce_item(ex: &mut Executor, e: &SqlJsonExpr, item: Option<Item>, row: &[Da
         return finish(ex, e, Datum::Jsonb(item.to_jsonb()?), row);
     }
     let text = match &item {
-        Item::Datetime(d) => d.format()?,
+        // A datetime item reaches a non-JSON target as its own type's output (session DateStyle and zone).
+        Item::Datetime(d) => {
+            let (datum, ty) = d.datum();
+            pgarbor_types::io::output(&ex.cx.se.io_ctx(), ty, &datum)?
+        }
         Item::Json(j) => match j.as_ref() {
             Jsonb::String(s) if e.op == SqlJsonOp::Value || e.omit_quotes => s.clone(),
             Jsonb::Bool(b) if e.op == SqlJsonOp::Value => String::from(if *b { "t" } else { "f" }),
@@ -351,7 +355,7 @@ fn default_value(ex: &mut Executor, e: &SqlJsonExpr, empty: bool, d: &BoundExpr,
     {
         let json = match eval(ex, &c.arg, row)? {
             Datum::Jsonb(j) => j,
-            Datum::Json(s) => parse::parse_jsonb_in(ex.cx.se.io_ctx().env.database_text().encoding, &s)?,
+            Datum::Json(s) => parse::parse_jsonb_in(ex.cx.se.io_ctx().env.database_text().encoding, ex.cx.se.io.max_stack_depth_kb, &s)?,
             _ => return finish(ex, e, Datum::Null, row),
         };
         return coerce_item(ex, e, Some(Item::Json(Cow::Owned(json))), row).map_err(|err| coercion_error(err, empty, "DEFAULT"));
@@ -547,14 +551,14 @@ pub fn eval_json_ctor(ex: &mut Executor, e: &JsonCtorExpr, ty: TypeId, row: &[Da
                     });
                 }
             };
-            parse::validate_json(&text)?;
+            parse::validate_json_in(ex.cx.se.io.max_stack_depth_kb, &text)?;
             return Ok(Datum::Json(text));
         }
         JsonCtorKind::Parse => {
             let text = match args.pop() {
                 Some(Datum::Json(s)) => s,
                 Some(Datum::Text(s)) => {
-                    parse::validate_json(&s)?;
+                    parse::validate_json_in(ex.cx.se.io.max_stack_depth_kb, &s)?;
                     s
                 }
                 Some(Datum::Jsonb(j)) => pgarbor_types::json::io::format_jsonb(&j)?,

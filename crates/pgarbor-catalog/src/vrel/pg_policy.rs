@@ -139,7 +139,10 @@ pub fn rule_definition(ctx_env: &crate::env::CatalogEnv, rel: &Relation, rule: &
     match rule.actions.as_slice() {
         [] => s.push_str(" NOTHING;"),
         [one] => {
-            s.push(' ');
+            // A pretty-printed action starts on its own line, as PG's NOTIFY does: no space before it.
+            if !one.starts_with('\n') {
+                s.push(' ');
+            }
             s.push_str(one);
             s.push(';');
         }

@@ -55,6 +55,7 @@ pub fn io_config(g: &GucTable) -> Result<IoConfig> {
         xml_option_document,
         xml_binary_hex,
         client_encoding: g.text_codec()?.client,
+        max_stack_depth_kb: u32::try_from(int_setting(g, "max_stack_depth")?).unwrap_or(u32::MAX),
     })
 }
 
@@ -110,6 +111,7 @@ pub fn plan_options(g: &GucTable) -> Result<PlanOptions> {
         constraint_exclusion: ConstraintExclusion::named(&g.show("constraint_exclusion")?),
         work_mem: int_setting(g, "work_mem")? as f64 * 1024.0,
         hash_mem: int_setting(g, "work_mem")? as f64 * 1024.0 * g.show("hash_mem_multiplier")?.parse::<f64>().unwrap_or(2.0),
+        io_config: io_config(g)?,
         ..PlanOptions::default()
     })
 }

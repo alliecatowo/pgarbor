@@ -258,6 +258,17 @@ impl<'a> CatalogTxn<'a> {
         if spec.kind == RelKind::PartitionedTable && spec.extra.partition_key.is_none() {
             return Err(PgError::internal("partitioned table without a partition key"));
         }
+        // PG `DefineRelation`: a foreign table cannot join a parent that has a unique or primary index.
+        if let Some(p) = spec.extra.partition_of.as_ref().filter(|_| spec.kind == RelKind::ForeignTable) {
+            if self.data.indexes.values().any(|i| i.table == p.parent && (i.unique || i.primary)) {
+                let name = self.data.relations.get(&p.parent).map_or_else(String::new, |r| r.name.clone());
+                return Err(PgError::new(
+                    SqlState::WRONG_OBJECT_TYPE,
+                    format!("cannot create foreign partition of partitioned table \"{name}\""),
+                )
+                .with_detail(format!("Table \"{name}\" contains indexes that are unique.")));
+            }
+        }
         self.ensure_temp_namespace(spec.namespace)?;
         if spec.persistence == Persistence::Temp && !self.temp_namespace_allowed(spec.namespace) {
             return Err(PgError::unimplemented("CAT-11", "temporary tables"));
@@ -327,6 +338,10 @@ impl<'a> CatalogTxn<'a> {
 
         // 2. OIDs and names
         let ns = spec.namespace;
+        // PG creates the sequences of serial and identity columns before the table (transformCreateStmt
+        // queues their CREATE SEQUENCE ahead of CREATE TABLE), so their OIDs come first.
+        let seq_count = spec.columns.iter().filter(|c| c.serial.is_some() || c.identity.is_some()).count();
+        let seq_oids: Vec<Oid> = (0..seq_count).map(|_| self.new_oid()).collect::<Result<_>>()?;
         let table_oid = self.new_oid()?;
         let rowtype = self.new_oid()?;
         let array_type = self.new_oid()?;
@@ -455,9 +470,14 @@ impl<'a> CatalogTxn<'a> {
 
         // 5. sequences
         let mut sequences: Vec<Oid> = Vec::with_capacity(plans.len());
-        for p in &plans {
+        for (k, p) in plans.iter().enumerate() {
             let attnum = (p.idx + 1) as i16;
-            let seq = self.create_column_sequence(
+            let seq_oid = match seq_oids.get(k) {
+                Some(oid) => *oid,
+                None => self.new_oid()?,
+            };
+            let seq = self.create_column_sequence_as(
+                seq_oid,
                 ns,
                 &p.name,
                 spec.owner,

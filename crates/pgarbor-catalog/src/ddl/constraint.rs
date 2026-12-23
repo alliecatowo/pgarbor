@@ -326,7 +326,10 @@ impl<'a> CatalogTxn<'a> {
     fn con_check_target(&mut self, table: Oid, action: &str) -> Result<Relation> {
         let rel = self.con_rel(table)?;
         self.require_owner(&ObjectAddress::relation(table))?;
-        if rel.kind != RelKind::Table && rel.kind != RelKind::PartitionedTable {
+        // PG allows dropping and renaming the (check, not-null) constraints of a foreign table; a key
+        // or an ADD is refused before this point.
+        let foreign_ok = rel.kind == RelKind::ForeignTable && matches!(action, "DROP CONSTRAINT" | "RENAME CONSTRAINT");
+        if rel.kind != RelKind::Table && rel.kind != RelKind::PartitionedTable && !foreign_ok {
             return Err(errors::alter_action_not_supported(action, &rel.name, kind_plural(rel.kind)));
         }
         if rel.is_virtual() {
@@ -676,6 +679,7 @@ impl<'a> CatalogTxn<'a> {
                 expr_func_name: None,
                 expr_type: None,
                 opclass: None,
+                opclass_options: Vec::new(),
                 collation: None,
                 expr_collation: 0,
                 descending: false,
@@ -1409,7 +1413,14 @@ impl<'a> CatalogTxn<'a> {
     /// (PK: the NOT NULL constraints it created, then the PK constraint).
     // CONTRACT
     pub fn add_constraint(&mut self, table: Oid, spec: &ConstraintSpec) -> Result<Vec<Oid>> {
-        self.con_check_target(table, "ADD CONSTRAINT")?;
+        // A foreign table takes CHECK and NOT NULL constraints (PG `ATPrepAddConstraint`); keys are refused.
+        let foreign_check = self.con_rel(table)?.kind == RelKind::ForeignTable
+            && matches!(spec.kind, ConstraintSpecKind::Check { .. } | ConstraintSpecKind::NotNull { .. });
+        if foreign_check {
+            self.require_owner(&ObjectAddress::relation(table))?;
+        } else {
+            self.con_check_target(table, "ADD CONSTRAINT")?;
+        }
         let created = self.con_add(table, spec, false)?;
         for index in self.con_backing_indexes(&created) {
             self.propagate_index(index)?;
@@ -1628,6 +1639,13 @@ impl<'a> CatalogTxn<'a> {
     // CONTRACT
     pub fn validate_constraint(&mut self, table: Oid, name: &str) -> Result<()> {
         let rel = self.con_check_target(table, "VALIDATE CONSTRAINT")?;
+        self.validate_constraint_of(&rel, name)
+    }
+
+    /// [`Self::validate_constraint`] of a relation that may take the command: the command itself refuses a
+    /// foreign table, while its recursion from a parent reaches one.
+    pub(crate) fn validate_constraint_of(&mut self, rel: &Relation, name: &str) -> Result<()> {
+        let table = rel.oid;
         let Some(con) = self.con_find(table, name) else {
             return Err(errors::constraint_does_not_exist(name, &rel.name));
         };
@@ -2187,6 +2205,7 @@ mod tests {
             descending: false,
             nulls_first: false,
             stat_target: None,
+            opclass_options: Vec::new(),
             entry_collation: 0,
         };
         let mk = |oid: Oid, cols: &[i16], primary: bool, unique: bool| Index { filenode: 0,

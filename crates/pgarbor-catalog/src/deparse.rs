@@ -341,6 +341,26 @@ fn decompile_columns(env: &CatalogEnv, table: Oid, cols: &[i16], with_period: bo
     Ok(())
 }
 
+/// PG `get_reloptions` for an index key's operator class options: ` (name=value, ...)`. A value is left bare
+/// when it is a plain identifier, and quoted as a literal otherwise (`siglen='1'`).
+fn append_opclass_options(options: &[(String, String)], buf: &mut String) -> Result<()> {
+    buf.push_str(" (");
+    for (i, (name, value)) in options.iter().enumerate() {
+        if i > 0 {
+            buf.push_str(", ");
+        }
+        buf.push_str(&quote_identifier(name)?);
+        buf.push('=');
+        if quote_identifier(value)? == *value {
+            buf.push_str(value);
+        } else {
+            simple_quote_literal(buf, value);
+        }
+    }
+    buf.push(')');
+    Ok(())
+}
+
 /// PG `get_opclass_name`: ` <opclass>` only when not the default for `keytype`.
 pub fn append_opclass(env: &CatalogEnv, opclass: Oid, keytype: Oid, am: Oid, buf: &mut String) -> Result<()> {
     let class = env
@@ -535,7 +555,12 @@ fn build_indexdef(
                 buf.push_str(" COLLATE ");
                 buf.push_str(&collation_name(env, key.collation)?);
             }
-            append_opclass(env, key.opclass, keycoltype, idx.am_oid(), &mut buf)?;
+            // PG passes InvalidOid as the key type when the key has options, so the opclass is always named.
+            let has_options = !key.opclass_options.is_empty();
+            append_opclass(env, key.opclass, if has_options { 0 } else { keycoltype }, idx.am_oid(), &mut buf)?;
+            if has_options {
+                append_opclass_options(&key.opclass_options, &mut buf)?;
+            }
             if idx.method == IndexMethod::Btree {
                 if key.descending {
                     buf.push_str(" DESC");

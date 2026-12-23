@@ -18,7 +18,7 @@
 //!   (`activity`, `locks`, `prepared_statements`, `cursors`, `backend_pid`, `blocking_pids`,
 //!   `relation_size`, `server_start_time`, `config_load_time`, `current_query`).
 use pgarbor_catalog::session::{
-    ActivityRow, BranchOp, BranchRow, BranchRows, BranchTable, CursorRow, LockRow, PreparedStatementRow, SequenceStateRow, SettingRow,
+    ActivityRow, BranchOp, CopyProgressRow, BranchRow, BranchRows, BranchTable, CursorRow, LockRow, PreparedStatementRow, SequenceStateRow, SettingRow,
 };
 use pgarbor_catalog::sysfuncs::CatalogCallCtx;
 use pgarbor_catalog::CatalogEnv;
@@ -177,6 +177,9 @@ impl pgarbor_catalog::SessionInfo for ExecSessionInfo<'_, '_> {
     }
     fn activity(&self) -> Result<Vec<ActivityRow>> {
         self.se.services.activity()
+    }
+    fn copy_progress(&self) -> Result<Vec<CopyProgressRow>> {
+        self.se.services.copy_progress()
     }
     fn locks(&self) -> Result<Vec<LockRow>> {
         self.se.services.locks()

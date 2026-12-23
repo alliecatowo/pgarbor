@@ -161,8 +161,30 @@ pub mod d {
             Some(items) => {
                 let role = |oid: Oid| format!("{ACL_ROLE_OID}{oid}");
                 let texts: Vec<Datum> = items.iter().map(|i| Datum::Text(i.to_text(&role))).collect();
+                // PG stores an ACL that revoked everything as a one-dimensional array of length 0 (not
+                // the '{}' literal with no dimensions), so `array_length(acl, 1)` is 0 and psql shows "(none)".
+                if texts.is_empty() {
+                    return Datum::Array(Box::new(Array { elem: oids::ACLITEM, dims: vec![(0, 1)], items: Vec::new() }));
+                }
                 Datum::Array(Box::new(Array::from_vec(oids::ACLITEM, texts)))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod acl_tests {
+    use super::d;
+    use pgarbor_types::Datum;
+
+    #[test]
+    fn an_empty_acl_is_a_one_dimensional_array_of_length_zero() {
+        let array = match d::acl_array(Some(&Vec::new())) {
+            Datum::Array(a) => Some(a),
+            _ => None,
+        };
+        assert_eq!(array.as_ref().map(|a| a.dims.clone()), Some(vec![(0, 1)]));
+        assert!(array.is_some_and(|a| a.items.is_empty()));
+        assert!(matches!(d::acl_array(None), Datum::Null));
     }
 }

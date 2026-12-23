@@ -100,6 +100,7 @@ pub fn bind_statement_keeping(stmt: &RawStatement, ctx: &BindContext, lost: &mut
     b.identity_groups = stmt.identity_groups.iter().cloned().collect();
     b.fk_set_groups = stmt.fk_set_groups.clone();
     b.view_trailer = stmt.view_trailer.clone();
+    b.index_opclass_opts = stmt.index_opclass_opts.clone();
     b.overriding = stmt.overriding;
     b.cte_overriding = stmt.cte_overriding.clone();
     b.table_layout = stmt.table_layout.clone();
@@ -451,6 +452,7 @@ mod tests {
             identity_groups: Vec::new(),
             fk_set_groups: Vec::new(),
             view_trailer: None,
+            index_opclass_opts: Vec::new(),
             overriding: None,
             cte_overriding: Vec::new(),
             table_layout: None,

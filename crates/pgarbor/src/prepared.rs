@@ -623,6 +623,10 @@ impl Session {
 
     /// `ColumnInfo`s of a bound statement's result (`None` = NoData).
     fn describe_columns(&self, env: &CatalogEnv, stmt: &BoundStatement) -> Result<Option<Vec<ColumnInfo>>> {
+        // PG `FetchPreparedStatementResultDesc`: EXECUTE describes the result of the statement it runs.
+        if let BoundStatement::Execute(execute) = stmt {
+            return Ok(self.prepared.get(&execute.name).and_then(|ps| ps.columns.clone()));
+        }
         let cols = match stmt.result_columns() {
             Some(cols) => cols,
             None => return Ok(None),

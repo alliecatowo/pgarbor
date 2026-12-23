@@ -1,8 +1,7 @@
 //! Index maintenance functions callable from SQL: `brin_summarize_new_values`, `brin_summarize_range`,
 //! `brin_desummarize_range`, `gin_clean_pending_list` (brin.c, ginfast.c).
 //!
-//! `gin_clean_pending_list` returns 0: entries go straight into the index whatever `fastupdate` says, so
-//! there is never a pending list to move.
+//! `gin_clean_pending_list` returns the pages of the pending list ([`pgarbor_core::PendingList`]) and empties it.
 use std::rc::Rc;
 
 use pgarbor_catalog::acl::RoleGraph;
@@ -12,6 +11,7 @@ use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::Datum;
 
 use super::brin::{self, Ranges};
+use super::entries;
 use crate::runtime::Executor;
 use crate::tabledesc::{table_desc, TableDesc};
 
@@ -43,8 +43,9 @@ pub fn call(ex: &mut Executor, name: &str, index: Oid, block: Option<i64>) -> Re
             Ok(Datum::Text(String::new()))
         }
         "gin_clean_pending_list" => {
-            open(ex, index, IndexMethod::Gin)?;
-            Ok(Datum::Int8(0))
+            let Some((td, i)) = open(ex, index, IndexMethod::Gin)? else { return Ok(Datum::Int8(0)) };
+            let pages = entries::clean_pending(ex, td.indexes[i].oid);
+            Ok(Datum::Int8(i64::try_from(pages).unwrap_or(i64::MAX)))
         }
         _ => Err(PgError::internal(format!("{name} is not an index maintenance function"))),
     }
@@ -62,7 +63,8 @@ fn block_number(block: i64, max: u32) -> Result<u32> {
 
 fn summarize(ex: &mut Executor, index: Oid, what: Ranges) -> Result<Datum> {
     let made = match open(ex, index, IndexMethod::Brin)? {
-        Some((td, i)) => brin::summarize(ex, &td, &td.indexes[i], what)?,
+        // PG `brinsummarize`: index expressions run as the table owner.
+        Some((td, i)) => crate::fk::as_owner(ex, td.oid, |ex| brin::summarize(ex, &td, &td.indexes[i], what))?,
         None => 0,
     };
     let made = i32::try_from(made).map_err(|_| PgError::internal("too many BRIN ranges"))?;

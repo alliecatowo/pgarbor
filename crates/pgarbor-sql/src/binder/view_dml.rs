@@ -448,32 +448,40 @@ fn compose_view(
 }
 
 /// Rewrite references to range entry `from_rt` (level 0): to `inner[attnum-1]` when the entry is an
-/// inner view, else to the base table at rt 1. Sub-queries are opaque to the expression walker, so an
-/// expression that needs substitution and contains one is not supported.
+/// inner view, else to the base table at rt 1. Sub-queries are walked too (PG `ReplaceVarsFromTargetList`
+/// recurses into them): a reference at query depth `d` to level 0 carries `levels_up == d`, and the
+/// replacement is moved out by `d` levels the same way.
 fn subst(e: BoundExpr, from_rt: u32, inner: Option<&[Option<BoundExpr>]>) -> Result<BoundExpr> {
     if inner.is_none() && from_rt == 1 {
         return Ok(e);
     }
-    if e.contains_sublink() {
-        return Err(PgError::unimplemented("SQL-25", "sub-queries in the definition of a nested updatable view"));
-    }
-    e.transform(&mut |x: BoundExpr| -> Result<BoundExpr> {
-        if let ExprKind::Column(c) = &x.kind {
-            if c.levels_up == 0 && c.rt_index == from_rt {
-                return match inner {
-                    None => Ok(BoundExpr::column(0, 1, c.attnum, x.ty)),
-                    Some(cols) => {
-                        let idx = usize::try_from(c.attnum).ok().and_then(|a| a.checked_sub(1));
-                        match idx.and_then(|i| cols.get(i)).cloned().flatten() {
-                            Some(r) => Ok(r),
-                            None => Err(PgError::unimplemented("SQL-25", "this column of a nested view in a DML statement")),
-                        }
-                    }
-                };
-            }
+    let mut e = e;
+    crate::binder::rule_walk::walk_expr(&mut e, 0, &mut |node: &mut BoundExpr, depth: u32| -> Result<bool> {
+        let ExprKind::Column(c) = &node.kind else { return Ok(false) };
+        if c.levels_up != depth || c.rt_index != from_rt {
+            return Ok(false);
         }
-        Ok(x)
-    })
+        let attnum = c.attnum;
+        let ty = node.ty;
+        let replacement = match inner {
+            None => BoundExpr::column(depth, 1, attnum, ty),
+            Some(cols) => {
+                let idx = usize::try_from(attnum).ok().and_then(|a| a.checked_sub(1));
+                match idx.and_then(|i| cols.get(i)).cloned().flatten() {
+                    Some(r) => {
+                        if depth > 0 && r.contains_sublink() {
+                            return Err(PgError::unimplemented("SQL-25", "sub-queries in the definition of a nested updatable view"));
+                        }
+                        super::scope::shift_levels(r, depth)?
+                    }
+                    None => return Err(PgError::unimplemented("SQL-25", "this column of a nested view in a DML statement")),
+                }
+            }
+        };
+        *node = replacement;
+        Ok(true)
+    })?;
+    Ok(e)
 }
 
 /// Open view `rel` as the target of a DML statement (module docs). Returns the VIEW-shaped target
@@ -485,6 +493,13 @@ pub fn open_view_target(
     kind: DmlKind,
     bind_defaults: bool,
 ) -> Result<(TargetTable, u32)> {
+    // A MERGE is refused by PG's rewriter for every relation of the chain that has rules, before any column
+    // of the chain is analyzed.
+    if b.merge_kinds.is_some() {
+        for level in view_chain(b, rel, Some(kind))?.levels {
+            super::rule_rewrite::reject_merge(b, level.view_oid)?;
+        }
+    }
     let info = analyze_view(b, rel, Some(kind))?;
     let alias_name: String = match alias {
         Some(id) => b.ident(id),
@@ -702,7 +717,9 @@ fn overlay_defaults(tt: &mut TargetTable, info: &ViewInfo, level: usize, view_tt
 
 /// Base `TargetTable` with the column defaults of every view on the way moved onto the base columns.
 fn base_target(b: &mut Binder, info: &ViewInfo, view_tt: &TargetTable, bind_defaults: bool) -> Result<TargetTable> {
-    let base_oid = info.base.ok_or_else(|| PgError::internal("updatable view without a base table"))?;
+    // A view with no base table (a VALUES or sub-query source) is not automatically updatable; a MERGE whose
+    // actions all do nothing still reaches this point, and binding it needs a target PGArbor cannot read yet.
+    let base_oid = info.base.ok_or_else(|| PgError::unimplemented("SQL-25", "a MERGE into a view that has no base table"))?;
     let env = b.env;
     let base = env.snapshot().relation(base_oid).ok_or_else(|| PgError::internal("view base table vanished"))?;
     let mut tt = build_target_table(b, base, bind_defaults)?;
@@ -932,6 +949,7 @@ pub fn rewrite_insert(b: &mut Binder, ins: &mut BoundInsert) -> Result<()> {
         cols.push(map_attnum(&info, *a)?);
         view_defaults.push(ins.target.column(*a).and_then(|c| c.default.clone()));
     }
+    check_distinct_base_columns(b, &info, &cols)?;
     ins.columns = cols;
     if let InsertSource::Values(rows) = &mut ins.source {
         for row in rows.iter_mut() {
@@ -953,6 +971,23 @@ pub fn rewrite_insert(b: &mut Binder, ins: &mut BoundInsert) -> Result<()> {
         }
     }
     ins.target = tt;
+    Ok(())
+}
+
+/// PG `rewriteTargetListIU`: view columns that write one base column are a repeated assignment, reported
+/// under the base column's name (the target list is by then in terms of the base table).
+fn check_distinct_base_columns(b: &Binder, info: &ViewInfo, base_attnums: &[i16]) -> Result<()> {
+    for (i, attnum) in base_attnums.iter().enumerate() {
+        if base_attnums[..i].contains(attnum) {
+            let name = info
+                .base
+                .and_then(|oid| b.env.snapshot().relation(oid))
+                .and_then(|r| r.columns.iter().find(|c| c.attnum == *attnum))
+                .map(|c| c.name.clone())
+                .unwrap_or_default();
+            return Err(crate::diag::multiple_assignments(&name, None));
+        }
+    }
     Ok(())
 }
 
@@ -995,6 +1030,8 @@ pub fn rewrite_update(b: &mut Binder, upd: &mut BoundUpdate) -> Result<()> {
     require_levels(&info, &mut tt, entry, vec![(acl_mode::UPDATE, modified)])?;
     resolve_update_defaults(&upd.target, &mut upd.assignments)?;
     map_assignments(&info, &mut upd.assignments)?;
+    let base_targets: Vec<i16> = upd.assignments.iter().flat_map(|a| a.targets.iter().map(|t| t.attnum)).collect();
+    check_distinct_base_columns(b, &info, &base_targets)?;
     let quals = view_quals(&info, upd.target_rt)?;
     upd.where_ = and_all(upd.where_.take().into_iter().chain(quals.plain).collect());
     upd.policies = quals.barrier;
@@ -1023,8 +1060,8 @@ pub fn rewrite_merge(b: &mut Binder, m: &mut crate::ir::BoundMerge) -> Result<()
     use crate::ir::MergeActionKind;
     let view = view_relation(b, m.target.oid)?.clone();
     let info = analyze_view(b, &view, None)?;
-    // The caller checked the outer view; the views underneath are retargeted here.
-    for level in info.levels.iter().skip(1) {
+    // PG refuses a MERGE into any relation of the chain that has rules, the outer view first.
+    for level in info.levels.iter() {
         super::rule_rewrite::reject_merge(b, level.view_oid)?;
     }
     let mut kinds: Vec<DmlKind> = Vec::new();
@@ -1063,14 +1100,18 @@ pub fn rewrite_merge(b: &mut Binder, m: &mut crate::ir::BoundMerge) -> Result<()
             .with_detail("MERGE is not supported for views with INSTEAD OF triggers for some actions but not all.")
             .with_hint("To enable merging into the view, either provide a full set of INSTEAD OF triggers or drop the existing INSTEAD OF triggers."));
     }
-    // PG reports the first action kind whose view support is missing; DELETE needs no columns.
-    for level in &info.levels {
-        if let Some(d) = level.stmt_detail {
-            let k = kinds.first().copied().unwrap_or(DmlKind::Update);
-            return Err(view_error(k, true, &level.view_name, d));
+    // PG rewrites a MERGE once per action: DO NOTHING changes no view, so with only such actions no view
+    // needs to be updatable. Otherwise PG reports the first action kind whose view support is missing;
+    // DELETE needs no columns.
+    if !kinds.is_empty() {
+        for level in &info.levels {
+            if let Some(d) = level.stmt_detail {
+                let k = kinds.first().copied().unwrap_or(DmlKind::Update);
+                return Err(view_error(k, true, &level.view_name, d));
+            }
         }
+        check_updatable(&info, &kinds, true, &modified)?;
     }
-    check_updatable(&info, &kinds, true, &modified)?;
     let mut tt = base_target(b, &info, &m.target, true)?;
     tt.wco = view_wcos(&info);
     require_levels(&info, &mut tt, range_entry(&mut m.range_table, m.target_rt), writes)?;

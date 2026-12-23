@@ -50,6 +50,12 @@ fn a_transaction_cannot_be_prepared() {
     for (sql, state, message) in [
         ("INSERT INTO d VALUES (1), (1)", "23505", "duplicate key value violates unique constraint \"d_pkey\""),
         ("CREATE TEMP TABLE t (a int)", "0A000", "cannot PREPARE a transaction that has operated on temporary objects"),
+        ("CREATE SEQUENCE pg_temp.twophase_seq", "0A000", "cannot PREPARE a transaction that has operated on temporary objects"),
+        (
+            "CREATE FUNCTION pg_temp.twophase_func() RETURNS void AS $$ SELECT '2pc_func'::text $$ LANGUAGE sql",
+            "0A000",
+            "cannot PREPARE a transaction that has operated on temporary objects",
+        ),
         (
             "DECLARE c CURSOR WITH HOLD FOR SELECT 1",
             "0A000",

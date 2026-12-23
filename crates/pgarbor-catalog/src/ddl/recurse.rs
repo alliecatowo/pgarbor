@@ -266,7 +266,7 @@ impl<'a> CatalogTxn<'a> {
         }
         if !con.no_inherit {
             for child in children {
-                self.propagate_not_null(child, column, &con.name, con.validated, true)?;
+                self.propagate_not_null(child, column, &con.name, con.validated, set_not_null)?;
             }
         }
         Ok(())
@@ -742,7 +742,12 @@ impl<'a> CatalogTxn<'a> {
                 None => self.rec_constraint(child, name)?.map(|c| c.name),
             };
             if let Some(target) = target {
-                self.validate_constraint(child, &target)?;
+                let child = self.rec_rel(child)?.clone();
+                if child.kind == RelKind::ForeignTable {
+                    self.validate_constraint_of(&child, &target)?;
+                } else {
+                    self.validate_constraint(child.oid, &target)?;
+                }
             }
         }
         Ok(())

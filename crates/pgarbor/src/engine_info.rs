@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use std::cell::RefCell;
 
 use pgarbor_types::Datum;
-use pgarbor_catalog::session::{ActivityRow, BranchOp, BranchRows, BranchTable, BranchRow, CursorRow, LockRow, PreparedStatementRow};
+use pgarbor_catalog::session::{ActivityRow, CopyProgressRow, BranchOp, BranchRows, BranchTable, BranchRow, CursorRow, LockRow, PreparedStatementRow};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_branches::{BranchRef, ResetTarget};
 use pgarbor_core::{diag, Engine, SessionId, SessionShared};
@@ -167,6 +167,9 @@ fn prepared_row(ps: &PreparedStatement) -> PreparedStatementRow {
 }
 
 impl EngineServices for SessionServices<'_> {
+    fn publish_copy_progress(&self, progress: Option<pgarbor_core::session::CopyProgress>) {
+        self.shared.update_activity(|a| a.copy = progress);
+    }
     fn transaction_ended(&self, committed: bool) {
         let pid = self.shared.id.0;
         pgarbor_exec::large_object::end_transaction(pid);
@@ -254,6 +257,30 @@ impl EngineServices for SessionServices<'_> {
         let engine: &Engine = self.db.engine();
         let rows = diag::activity_rows(engine, Some(self.shared.branch))?;
         Ok(rows.into_iter().map(activity_from_diag).collect())
+    }
+    fn copy_progress(&self) -> Result<Vec<CopyProgressRow>> {
+        let engine: &Engine = self.db.engine();
+        let rows = diag::copy_rows(engine, Some(self.shared.branch));
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let p = r.progress;
+                CopyProgressRow {
+                    pid: r.pid,
+                    datid: r.datid,
+                    datname: r.datname,
+                    usename: r.usename,
+                    relid: p.relid,
+                    from: p.from,
+                    from_file: p.from_file,
+                    bytes_processed: p.bytes_processed,
+                    bytes_total: p.bytes_total,
+                    tuples_processed: p.tuples_processed,
+                    tuples_excluded: p.tuples_excluded,
+                    tuples_skipped: p.tuples_skipped,
+                }
+            })
+            .collect())
     }
     fn locks(&self) -> Result<Vec<LockRow>> {
         let engine: &Engine = self.db.engine();

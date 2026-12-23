@@ -335,7 +335,8 @@ fn truncate_target(env: &CatalogEnv, q: &QualName, only: bool) -> Result<Oid> {
         return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, "cannot truncate only a partitioned table")
             .with_hint("Do not specify the ONLY keyword, or use TRUNCATE ONLY on the partitions directly."));
     }
-    if rel.namespace == builtin::PG_CATALOG_NAMESPACE || rel.namespace == builtin::INFORMATION_SCHEMA_NAMESPACE {
+    // PG truncate_check_rel: `IsSystemRelation` is the catalog OID range. A user table moved into pg_catalog is not one.
+    if rel.oid < pgarbor_common::FIRST_NORMAL_OID || rel.namespace == builtin::INFORMATION_SCHEMA_NAMESPACE {
         return Err(errors::system_catalog_permission(&q.name));
     }
     Ok(oid)
@@ -372,6 +373,7 @@ pub fn bind_truncate(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement>
     let cascade = matches!(t.cascade, Some(CascadeOption::Cascade));
     let env = b.env;
     let mut tables: Vec<Oid> = Vec::with_capacity(t.table_names.len());
+    let mut named: Vec<Oid> = Vec::with_capacity(t.table_names.len());
     for target in &t.table_names {
         // PG's grammar takes `ONLY name` or `name [*]`, never both: the `*` is the syntax error.
         if target.only && target.has_asterisk {
@@ -379,6 +381,9 @@ pub fn bind_truncate(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement>
         }
         let q = name_of(b, &target.name)?;
         let oid = truncate_target(env, &q, target.only)?;
+        if !named.contains(&oid) {
+            named.push(oid);
+        }
         // Without ONLY the statement also truncates every inheritance and partition descendant
         // (PG `find_all_inheritors`), appended after the named table in tree order.
         let members = if target.only { vec![oid] } else { env.without_other_temp(env.snapshot().inheritance_tree(oid)) };
@@ -388,7 +393,7 @@ pub fn bind_truncate(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement>
             }
         }
     }
-    Ok(BoundStatement::Truncate(BoundTruncate { tables, restart_identity, cascade }))
+    Ok(BoundStatement::Truncate(BoundTruncate { tables, named, restart_identity, cascade }))
 }
 
 /// Result of resolving a COMMENT target: the address to comment, or a skipped object (IF EXISTS).

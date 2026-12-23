@@ -722,7 +722,7 @@ impl Interp {
         match q {
             PlQuery::Static(sql) => self.run_sql(cx, &sql.text, sql.offset, &|stmt| {
                 observe(stmt);
-                check_returns_tuples(stmt, cursor).map_err(|e| e.with_context_line(format!("SQL statement \"{}\"", sql.text)))
+                check_returns_tuples(stmt, cursor)
             }),
             PlQuery::Execute { .. } => self.run_dynamic(cx, text, args, &|stmt| {
                 observe(stmt);

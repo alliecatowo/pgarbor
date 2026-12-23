@@ -392,7 +392,9 @@ impl<'a> CatalogTxn<'a> {
                             local.type_id,
                         ));
                     }
-                    if let (Some(lc), Some(ic)) = (local.collation, columns[i].collation) {
+                    // A partition's own column definition takes only its defaults and constraints from the
+                    // definition (PG MergeAttributes merges saved columns without collations): its COLLATE is not compared.
+                    if let (false, Some(lc), Some(ic)) = (is_partition, local.collation, columns[i].collation) {
                         if lc != ic {
                             return Err(PgError::new(
                                 SqlState(*b"42P21"),
@@ -766,7 +768,7 @@ impl<'a> CatalogTxn<'a> {
             return Err(errors::system_catalog_permission(&name));
         }
         match snap.relation(oid) {
-            Some(r) if matches!(kind, RelKind::Table | RelKind::PartitionedTable) => Ok(r.clone()),
+            Some(r) if matches!(kind, RelKind::Table | RelKind::PartitionedTable | RelKind::ForeignTable) => Ok(r.clone()),
             _ => Err(errors::alter_action_not_supported(action, &name, kind_plural(kind))),
         }
     }

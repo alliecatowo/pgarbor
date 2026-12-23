@@ -504,7 +504,7 @@ fn write_dim(out: &mut String, a: &Array, elem: TypeId, dim: usize, idx: &mut us
 fn to_jsonb_value(d: &Datum, ty: TypeId, ctx: &FuncCtx) -> Result<Jsonb> {
     Ok(match d {
         Datum::Null => Jsonb::Null,
-        Datum::Json(s) => parse::parse_jsonb_in(ctx.env.database_text().encoding, s)?,
+        Datum::Json(s) => parse::parse_jsonb_in(ctx.env.database_text().encoding, ctx.io.max_stack_depth_kb, s)?,
         Datum::Jsonb(j) => j.clone(),
         Datum::Array(a) => array_to_jsonb(a, ty, ctx)?,
         Datum::Record(vals) => {

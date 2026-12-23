@@ -1369,7 +1369,8 @@ fn bind_cluster(
                 return Err(not_table());
             }
             let rel = env.resolve_relation(qn.schema.as_deref(), &qn.name)?.clone();
-            if !is_table_like(rel.kind) {
+            // cluster.c accepts TOAST tables too (RELKIND_TOASTVALUE in check_relation_is_table).
+            if !is_table_like(rel.kind) && rel.kind != RelKind::Toast {
                 return Err(not_table());
             }
             env.check_relation_privilege(&rel, acl_mode::MAINTAIN)?;

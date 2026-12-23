@@ -383,11 +383,19 @@ pub fn bind_column_ref(b: &mut Binder, parts: &[Ident], pos: Option<u32>, ec: Ex
             return expr_func::bind_sql_value_function(b, op, None, pos);
         }
     }
-    if !ec.columns_ok && ec.clause == ExprClause::ColumnDefault {
-        return Err(diag::with_position(
-            PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "cannot use column reference in DEFAULT expression"),
-            pos,
-        ));
+    // PG parse_expr.c: the column-reference check of the expression kind, before any name is looked up.
+    if !ec.columns_ok {
+        let kind = match ec.clause {
+            ExprClause::ColumnDefault => Some("DEFAULT expression"),
+            ExprClause::Other("partition bound") => Some("partition bound expression"),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            return Err(diag::with_position(
+                PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("cannot use column reference in {kind}")),
+                pos,
+            ));
+        }
     }
     let mut names: Vec<String> = Vec::with_capacity(parts.len());
     for part in parts {

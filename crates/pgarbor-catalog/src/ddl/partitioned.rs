@@ -194,7 +194,7 @@ impl<'a> CatalogTxn<'a> {
         let snap = self.snapshot()?;
         let prel = self.partition_cmd_relation(parent, "ATTACH PARTITION", &[RelKind::PartitionedTable])?;
         let crel = snap.relation(child).cloned().ok_or_else(|| errors::cache_lookup_failed("relation", child))?;
-        if !matches!(crel.kind, RelKind::Table | RelKind::PartitionedTable) {
+        if !matches!(crel.kind, RelKind::Table | RelKind::PartitionedTable | RelKind::ForeignTable) {
             return Err(errors::alter_action_not_supported("ATTACH PARTITION", &crel.name, kind_plural(crel.kind)));
         }
         self.require_owner(&ObjectAddress::relation(child))?;
@@ -204,6 +204,17 @@ impl<'a> CatalogTxn<'a> {
         }
         if crel.of_type.is_some() {
             return Err(wrong("cannot attach a typed table as partition".into()));
+        }
+        if crel.kind == RelKind::ForeignTable {
+            // PG: a foreign partition cannot take over a unique or primary key index of the parent.
+            let unique = self.data().indexes.values().any(|i| i.table == parent && (i.unique || i.primary));
+            if unique {
+                return Err(wrong(format!(
+                    "cannot attach foreign table \"{}\" as partition of partitioned table \"{}\"",
+                    crel.name, prel.name
+                ))
+                .with_detail(format!("Partitioned table \"{}\" contains unique indexes.", prel.name)));
+            }
         }
         if !crel.inherits.is_empty() {
             return Err(wrong("cannot attach inheritance child as partition".into()));
@@ -301,10 +312,17 @@ impl<'a> CatalogTxn<'a> {
             r.partition_of = Some((parent, text.clone()));
             Ok(())
         })?;
-        self.clone_parent_indexes(parent, child, false)?;
+        // A foreign table holds no rows to check and gets no index: PG skips both (tablecmds.c
+        // `AttachPartitionEnsureIndexes`, the foreign branch of `ATExecAttachPartition`).
+        let foreign = crel.kind == RelKind::ForeignTable;
+        if !foreign {
+            self.clone_parent_indexes(parent, child, false)?;
+        }
         self.clone_row_triggers_to_partition(parent, child)?;
         self.clone_parent_foreign_keys(parent, child, false)?;
-        self.follow_up(FollowUp::ValidatePartitionRows { table: child, default_update: false, attaching: true });
+        if !foreign {
+            self.follow_up(FollowUp::ValidatePartitionRows { table: child, default_update: false, attaching: true });
+        }
         if let Some(default) = default {
             self.follow_up(FollowUp::ValidatePartitionRows { table: default, default_update: true, attaching: true });
         }
@@ -416,6 +434,10 @@ impl<'a> CatalogTxn<'a> {
         let snap = self.snapshot()?;
         let from = snap.relation(key.table).cloned().ok_or_else(|| errors::cache_lookup_failed("relation", key.table))?;
         let to = snap.relation(partition).cloned().ok_or_else(|| errors::cache_lookup_failed("relation", partition))?;
+        // PG `CloneFkReferencing`.
+        if to.kind == RelKind::ForeignTable {
+            return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, "foreign key constraints are not supported on foreign tables"));
+        }
         let remap = |attnums: &[i16]| -> Result<Vec<i16>> {
             attnums
                 .iter()
@@ -430,11 +452,18 @@ impl<'a> CatalogTxn<'a> {
         let columns = remap(&key.columns)?;
         let Some(mut fk) = key.fk.clone() else { return Ok(()) };
         fk.delete_set_columns = remap(&fk.delete_set_columns)?;
-        let same = |c: &Constraint| {
+        // PG `tryAttachPartitionForeignKey`: a partition's key on the same columns of the same table
+        // is the candidate. Its enforceability must match (an error otherwise, checked before the
+        // rest), and then it is merged only when every other attribute matches too.
+        let candidate = |c: &Constraint| {
             c.table == partition
                 && c.kind == ConstraintKind::ForeignKey
-                && c.parent == 0
                 && c.columns == columns
+                && c.fk.as_ref().is_some_and(|f| f.ref_table == fk.ref_table && f.ref_columns == fk.ref_columns)
+        };
+        let same = |c: &Constraint| {
+            candidate(c)
+                && c.parent == 0
                 && c.deferrable == key.deferrable
                 && c.initially_deferred == key.initially_deferred
                 && c.enforced == key.enforced
@@ -454,7 +483,25 @@ impl<'a> CatalogTxn<'a> {
         let existing = match linked {
             Some(linked) => Some(linked),
             None if creating => None,
-            None => self.data().constraints.values().find(|c| same(c)).cloned(),
+            None => {
+                let mut found = None;
+                for c in self.data().constraints.values().filter(|c| candidate(c)) {
+                    if c.enforced != key.enforced {
+                        return Err(PgError::new(
+                            SqlState::INVALID_OBJECT_DEFINITION,
+                            format!(
+                                "constraint \"{}\" enforceability conflicts with constraint \"{}\" on relation \"{}\"",
+                                key.name, c.name, to.name
+                            ),
+                        ));
+                    }
+                    if same(c) {
+                        found = Some(c.clone());
+                        break;
+                    }
+                }
+                found
+            }
         };
         let oid = match existing {
             Some(old) => {

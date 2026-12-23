@@ -555,7 +555,10 @@ impl Session {
         let locked = |oid| locks.iter().any(|l| l.session == session && l.granted && l.tag.relation == Some(oid));
         let created = |oid| env.committed().is_some_and(|c| c.relation(oid).is_none());
         let used = env.snapshot().user_relations().any(|r| r.namespace == temp && (created(r.oid) || locked(r.oid)));
-        Ok(used)
+        // PG marks the transaction when it creates or drops any object in the temporary namespace
+        // (functions, types, sequences, views, ...), not only relations.
+        let changed = env.committed().is_some_and(|c| temp_objects(c.data(), temp) != temp_objects(env.snapshot().data(), temp));
+        Ok(used || changed)
     }
 
     /// `COMMIT PREPARED` / `ROLLBACK PREPARED`: no transaction is ever prepared.
@@ -811,6 +814,20 @@ impl Session {
             _ => Ok(()),
         }
     }
+}
+
+/// The ids of the relations, sequences, types and functions in namespace `ns`, for comparing the
+/// catalog of a transaction with the committed one (PG `XACT_FLAGS_ACCESSEDTEMPNAMESPACE`).
+fn temp_objects(data: &pgarbor_catalog::CatalogData, ns: pgarbor_common::Oid) -> std::collections::BTreeSet<(u8, pgarbor_common::Oid)> {
+    let relations = data.relations.values().filter(|r| r.namespace == ns).map(|r| (0, r.oid));
+    let sequences = data.sequences.values().filter(|s| s.namespace == ns).map(|s| (1, s.oid));
+    let types = data.types.values().filter(|t| t.namespace == ns).map(|t| (2, t.oid));
+    let functions = data.functions.values().filter(|f| f.namespace == ns).map(|f| (3, f.oid));
+    let operators = data.ext.values().filter_map(|e| match e {
+        pgarbor_catalog::model::ext::ExtObject::Operator(o) if o.namespace == ns => Some((4, o.oid)),
+        _ => None,
+    });
+    relations.chain(sequences).chain(types).chain(functions).chain(operators).collect()
 }
 
 #[cfg(test)]

@@ -121,6 +121,13 @@ fn bind_parts(b: &mut Binder, rel: &Relation, ci: &CreateIndex, name: Option<Str
     for ic in &ci.columns {
         keys.push(bind_key(b, rel, ic, am)?);
     }
+    // The operator class options the parser took out of the key list (`parser::IndexOpclassOpts`).
+    for o in &b.index_opclass_opts {
+        let Some(key) = keys.get_mut(o.key) else {
+            return Err(PgError::internal("operator class options name a key that the index does not have"));
+        };
+        key.opclass_options = o.options.clone();
+    }
     let include = bind_include(b, rel, &ci.include)?;
     let predicate = match &ci.predicate {
         Some(e) => Some(bind_predicate(b, rel, e)?),
@@ -190,7 +197,9 @@ fn resolve_table<'a>(b: &mut Binder<'a>, n: &ObjectName) -> Result<&'a Relation>
     let env: &'a CatalogEnv = b.env;
     // DefineIndex looks the table up without a parse location: no POSITION field.
     let rel = env.resolve_relation(qn.schema_str(), &qn.name)?;
-    if rel.oid < FIRST_NORMAL_OID || rel.namespace == builtin::PG_CATALOG_NAMESPACE || rel.namespace == builtin::PG_TOAST_NAMESPACE {
+    // PG DefineIndex: `IsSystemRelation` is the catalog OID range or a TOAST relation. A user table moved into
+    // pg_catalog keeps its normal OID and stays indexable.
+    if rel.oid < FIRST_NORMAL_OID || rel.namespace == builtin::PG_TOAST_NAMESPACE {
         return Err(at(catalog_errors::system_catalog_permission(&rel.name), qn.pos));
     }
     if !matches!(rel.kind, RelKind::Table | RelKind::MatView | RelKind::PartitionedTable) {
@@ -315,6 +324,7 @@ fn bind_key(b: &mut Binder, rel: &Relation, ic: &IndexColumn, am: IndexAm) -> Re
             expr_func_name: None,
             expr_type: None,
             opclass,
+            opclass_options: Vec::new(),
             collation: collation_oid,
             expr_collation: 0,
             descending,
@@ -378,6 +388,7 @@ fn bind_key(b: &mut Binder, rel: &Relation, ic: &IndexColumn, am: IndexAm) -> Re
                 expr_func_name: None,
                 expr_type: None,
                 opclass,
+                opclass_options: Vec::new(),
                 // A column written as an expression follows the column, like any other column key.
                 collation: key_collation,
                 expr_collation: 0,
@@ -406,6 +417,7 @@ fn bind_key(b: &mut Binder, rel: &Relation, ic: &IndexColumn, am: IndexAm) -> Re
         expr_func_name: func_name,
         expr_type: Some(expr_type),
         opclass,
+        opclass_options: Vec::new(),
         collation: key_collation,
         expr_collation,
         descending,

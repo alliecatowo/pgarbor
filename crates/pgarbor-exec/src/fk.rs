@@ -52,6 +52,7 @@ use pgarbor_types::compare::{not_distinct, sql_eq};
 use pgarbor_types::context::TypeEnv;
 use pgarbor_types::keycodec;
 use pgarbor_types::range::period;
+use pgarbor_types::record::values_image_eq;
 use pgarbor_types::{Datum, TypeId};
 
 use crate::after::AfterEvent;
@@ -112,7 +113,7 @@ fn queue_referenced(ex: &mut Executor, td: &TableDesc, old: &[Datum], new: Optio
             continue;
         }
         let new_key = match new {
-            Some(new) if !cols_changed(&ex.cx.se.env, td, &fk.ref_cols, old, new)? => continue,
+            Some(new) if !pk_cols_changed(&fk.ref_cols, old, new)? => continue,
             Some(new) => Some(key_vals(new, &fk.ref_cols)?),
             None => None,
         };
@@ -269,8 +270,9 @@ pub fn fire_action(ex: &mut Executor, table: Oid, fk: Oid, old_key: &[Datum], ne
     result
 }
 
-/// Run `body` as the owner of `table`, as PG runs referential actions.
-fn as_owner(ex: &mut Executor, table: Oid, body: impl FnOnce(&mut Executor) -> Result<()>) -> Result<()> {
+/// Run `body` as the owner of `table`, as PG runs referential actions and index maintenance
+/// (`brinsummarize` switches to the table owner's user id, so index expressions run as that user).
+pub(crate) fn as_owner<T>(ex: &mut Executor, table: Oid, body: impl FnOnce(&mut Executor) -> Result<T>) -> Result<T> {
     let owner = ex
         .cx
         .se
@@ -334,19 +336,21 @@ fn fire_action_on(
 pub fn validate_foreign_key(ex: &mut Executor, table: Oid, constraint: Oid) -> Result<()> {
     let fk_td = table_desc(&*ex.cx, table)?;
     if fk_td.kind == RelKind::PartitionedTable {
-        for leaf in leaf_partitions(ex.cx.se.env.snapshot(), table)? {
-            // Each partition validates its own constraint, the one whose `conparentid` is this constraint.
+        // Each direct partition validates its own constraint, the one whose `conparentid` is this
+        // constraint; a partitioned partition then passes the check down to its own partitions.
+        let direct = pgarbor_catalog::partition::partitions_of(ex.cx.se.env.snapshot(), table)?;
+        for (part, _) in direct {
             let own = ex
                 .cx
                 .se
                 .env
                 .snapshot()
-                .constraints_of(leaf)
+                .constraints_of(part)
                 .into_iter()
                 .find(|c| c.parent == constraint)
                 .map(|c| c.oid)
-                .ok_or_else(|| PgError::internal(format!("foreign key {constraint} has no constraint in partition {leaf}")))?;
-            validate_foreign_key(ex, leaf, own)?;
+                .ok_or_else(|| PgError::internal(format!("foreign key {constraint} has no constraint in partition {part}")))?;
+            validate_foreign_key(ex, part, own)?;
         }
         return Ok(());
     }
@@ -512,6 +516,13 @@ fn cols_changed(env: &dyn TypeEnv, td: &TableDesc, attnums: &[i16], old: &[Datum
         }
     }
     Ok(false)
+}
+
+/// The referenced key changed (PG `ri_KeysEqual` on the PK side, `datum_image_eq`): a value that only
+/// compares equal (`1.0` and `1.00`, `1 day` and `24 hours`) still counts as changed and propagates.
+fn pk_cols_changed(attnums: &[i16], old: &[Datum], new: &[Datum]) -> Result<bool> {
+    let key = |row: &[Datum]| attnums.iter().map(|a| col_val(row, *a)).collect::<Result<Vec<_>>>();
+    Ok(!values_image_eq(&key(old)?, &key(new)?)?)
 }
 
 /// The new key of a referencing row is not implied by its old one (PG `ri_KeysEqual`): a period that only

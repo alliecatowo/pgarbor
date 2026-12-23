@@ -1108,6 +1108,8 @@ impl Vacuumed {
         put_or_delete(cx, &relation_key(self.table), self.map.as_ref().map(SpaceMap::encode))?;
         if self.main {
             for &(index, pages, needed) in indexes {
+                // VACUUM merges a GIN index's pending list.
+                cx.txn.pending_list(index, &mut |list| *list = Default::default());
                 let missing = if self.keep_entries { IndexSpace::read(cx, index)?.missing } else { 0 };
                 IndexSpace { pages: if pages > needed { pages } else { 0 }, missing }.write(cx, index)?;
             }

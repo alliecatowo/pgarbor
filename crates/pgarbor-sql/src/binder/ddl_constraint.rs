@@ -275,6 +275,7 @@ fn exclusion_parts(
             expr_func_name,
             expr_type,
             opclass,
+            opclass_options: Vec::new(),
             collation,
             expr_collation: 0,
             descending: matches!(options.sort, Some(OrderBySort::Desc)),
