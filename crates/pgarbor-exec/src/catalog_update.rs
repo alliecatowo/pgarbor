@@ -145,7 +145,10 @@ pub(crate) fn build(n: &ModifyTableNode, b: &mut BuildCtx) -> Result<Box<dyn Row
         }
         _ => return Err(unsupported("merging into")),
     };
-    b.cx.txn.check_writable("UPDATE")?;
+    // PG `ExecutorStart`: a plan that only EXPLAIN reads writes nothing.
+    if !b.cx.se.options.explain_only {
+        b.cx.txn.check_writable("UPDATE")?;
+    }
     Ok(Box::new(CatalogUpdateOp {
         input: b.child(&n.input)?,
         arms,

@@ -88,3 +88,20 @@ fn only_a_file_with_long_values_requires_the_feature_and_keeps_it() {
     s.simple_query("delete from t").expect("delete");
     assert_eq!(feature_flags(&path) & LONG, LONG);
 }
+
+#[test]
+fn a_rolled_back_long_value_does_not_require_the_feature() {
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("rolled-back.pga");
+    let db = Database::create(&path, OpenOptions::default()).expect("create");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    s.simple_query("create table t (id int, x text)").expect("create");
+    s.simple_query("begin; insert into t values (1, repeat('a', 10000)); rollback").expect("rollback");
+    s.simple_query("insert into t values (2, 'short')").expect("short");
+    assert_eq!(feature_flags(&path) & LONG, 0);
+    s.simple_query("begin; savepoint s; insert into t values (3, repeat('a', 10000)); rollback to s").expect("savepoint");
+    s.simple_query("insert into t values (4, 'short'); commit").expect("commit");
+    assert_eq!(feature_flags(&path) & LONG, 0);
+    s.simple_query("begin; savepoint s; insert into t values (5, repeat('a', 10000)); release s; commit").expect("release");
+    assert_eq!(feature_flags(&path) & LONG, LONG);
+}

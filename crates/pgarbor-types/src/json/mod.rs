@@ -21,6 +21,7 @@
 //! Files: `parse.rs` (lexer/parser with PG error messages), `io.rs` (in/out/send/recv),
 //! `ops.rs` (operators, comparison), `build.rs` (constructors/conversions/mutation functions),
 //! `srf.rs` (set-returning functions).
+use crate::text::encoding::{server_bytes, UTF8};
 use crate::numeric::Numeric;
 use std::cmp::Ordering;
 
@@ -50,12 +51,32 @@ pub fn jsonb_key_cmp(a: &str, b: &str) -> Ordering {
     a.len().cmp(&b.len()).then_with(|| a.as_bytes().cmp(b.as_bytes()))
 }
 
+/// [`jsonb_key_cmp`] in a database with `encoding`, whose bytes are what PostgreSQL measures and compares.
+pub fn jsonb_key_cmp_in(encoding: i32, a: &str, b: &str) -> Ordering {
+    let (a, b) = (server_bytes(encoding, a), server_bytes(encoding, b));
+    a.len().cmp(&b.len()).then_with(|| a.cmp(&b))
+}
+
+/// Where the pair of `key` is. The pairs are in the order of the database, which differs from that of the strings
+/// only for keys beyond ASCII.
+pub(crate) fn key_position(pairs: &[(String, Jsonb)], key: &str) -> Option<usize> {
+    match pairs.binary_search_by(|(k, _)| jsonb_key_cmp(k, key)) {
+        Ok(i) => Some(i),
+        Err(_) if pairs.iter().any(|(k, _)| !k.is_ascii()) => pairs.iter().position(|(k, _)| k == key),
+        Err(_) => None,
+    }
+}
+
 impl Jsonb {
     /// Build a normalized object from pairs in input order (later duplicates win, keys sorted).
     pub fn object_from_pairs(pairs: Vec<(String, Jsonb)>) -> Jsonb {
+        Jsonb::object_from_pairs_in(UTF8, pairs)
+    }
+    /// [`Jsonb::object_from_pairs`] in a database with `encoding`.
+    pub fn object_from_pairs_in(encoding: i32, pairs: Vec<(String, Jsonb)>) -> Jsonb {
         let mut out: Vec<(String, Jsonb)> = Vec::with_capacity(pairs.len());
         for (k, v) in pairs {
-            match out.binary_search_by(|(ek, _)| jsonb_key_cmp(ek, &k)) {
+            match out.binary_search_by(|(ek, _)| jsonb_key_cmp_in(encoding, ek, &k)) {
                 Ok(i) => out[i].1 = v,
                 Err(i) => out.insert(i, (k, v)),
             }
@@ -65,9 +86,7 @@ impl Jsonb {
     /// Look up an object key (None for non-objects / missing keys).
     pub fn get_key(&self, key: &str) -> Option<&Jsonb> {
         match self {
-            Jsonb::Object(pairs) => {
-                pairs.binary_search_by(|(k, _)| jsonb_key_cmp(k, key)).ok().map(|i| &pairs[i].1)
-            }
+            Jsonb::Object(pairs) => key_position(pairs, key).map(|i| &pairs[i].1),
             _ => None,
         }
     }

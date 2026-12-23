@@ -834,7 +834,7 @@ impl ExecTxn for TxnKv<'_> {
         self.txn_mut().request_xid().0
     }
     fn note_long_values(&mut self) {
-        self.txn().engine().container().require_feature(pgarbor_core::FEATURE_LONG_VALUES);
+        self.txn_mut().require_feature(pgarbor_core::FEATURE_LONG_VALUES);
     }
     fn end_and_restart(
         &mut self,

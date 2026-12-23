@@ -72,6 +72,20 @@ pub enum ColumnRewrite {
     Generated { attnum: i16 },
 }
 
+/// PG `tab->rewrite`: AT_REWRITE_DEFAULT_VAL (2) for an added volatile default or a generated column,
+/// with AT_REWRITE_COLUMN_REWRITE (4) for a changed type: one statement may give both.
+fn rewrite_reason(rewrites: &[ColumnRewrite]) -> i32 {
+    let reason = rewrites.iter().fold(0, |reason, r| {
+        reason
+            | match r {
+                ColumnRewrite::FromDefault { .. } | ColumnRewrite::Generated { .. } => 2,
+                ColumnRewrite::Using { .. } => 4,
+                ColumnRewrite::OldRows(_) => 0,
+            }
+    });
+    if reason == 0 { 4 } else { reason }
+}
+
 /// Execute `follow_ups` in order (module docs). `rewrites` applies to every `RewriteTable` among them
 /// whose table matches `rewrite_table_oid`; any other `RewriteTable` rebuilds its rows and indexes
 /// without column rewrites.
@@ -128,10 +142,7 @@ pub(crate) fn run_followups_by_table(
                 rewritten.push(*table);
                 let rw: Vec<ColumnRewrite> =
                     rewrites.iter().filter(|(t, _)| t == table).map(|(_, r)| r.clone()).collect();
-                // PG's AT_REWRITE_DEFAULT_VAL (2) for an added volatile default or a generated column,
-                // else AT_REWRITE_COLUMN_REWRITE (4): the only other rewrites planned here change a type.
-                let defaults = rw.iter().any(|r| matches!(r, ColumnRewrite::FromDefault { .. } | ColumnRewrite::Generated { .. }));
-                crate::event_trigger::table_rewrite(&mut *cx, *table, if defaults { 2 } else { 4 })?;
+                crate::event_trigger::table_rewrite(&mut *cx, *table, rewrite_reason(&rw))?;
                 let built = rewrite_table(&mut *cx, *table, &rw)?;
                 forget_missing_values(&mut *cx, *table)?;
                 crate::utility::rewritten(&mut *cx, *table)?;

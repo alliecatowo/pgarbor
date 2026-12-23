@@ -15,7 +15,7 @@ const FORMS: &[&str] = &[
     "XMLSERIALIZE",
 ];
 
-/// One level of parentheses.
+/// One level of parentheses or brackets.
 #[derive(Clone, Copy, Default)]
 struct Level {
     /// Arguments of a call in which `FROM` is part of the syntax, not a clause.
@@ -78,6 +78,13 @@ pub(crate) fn mark(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
                 levels.push(Level { from_is_argument, in_from_list: was_at_item, closes_item: was_at_item || was_after_item });
                 at_item = was_at_item;
             }
+            // The commas of `ARRAY[..]` and of subscripts separate no FROM items.
+            Token::LBracket => levels.push(Level::default()),
+            Token::RBracket => {
+                if levels.len() > 1 {
+                    levels.pop();
+                }
+            }
             Token::RParen => {
                 if levels.len() > 1 {
                     after_item = levels.pop().is_some_and(|l| l.closes_item);
@@ -95,7 +102,9 @@ pub(crate) fn mark(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
                 let next_is_paren = sig.get(k + 1).is_some_and(|&j| matches!(toks[j].token, Token::LParen));
                 let collation_for = word == "COLLATION" && word_at(k + 1).as_deref() == Some("FOR");
                 let open = if collation_for { k + 2 } else { k + 1 };
-                if was_at_item && ((next_is_paren && FORMS.contains(&word.as_str())) || collation_for) {
+                // `s.substring(..)` calls the function of that schema, not the special syntax.
+                let qualified = k.checked_sub(1).and_then(|p| sig.get(p)).is_some_and(|&j| matches!(toks[j].token, Token::Period));
+                if was_at_item && !qualified && ((next_is_paren && FORMS.contains(&word.as_str())) || collation_for) {
                     if let Some(end) = sig.get(open).and_then(|_| close_of(&sig, toks, open)) {
                         opens.push(i);
                         closes.push(end);

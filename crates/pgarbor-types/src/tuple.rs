@@ -684,7 +684,9 @@ fn read_jsonb_object(r: &mut Reader<'_>, depth: usize) -> Result<Jsonb> {
     for _ in 0..n {
         let k = r.string()?;
         if let Some((prev, _)) = pairs.last() {
-            if jsonb_key_cmp(prev, &k) != Ordering::Less {
+            // Keys beyond ASCII are in the order of the database's encoding, which is not known here.
+            let ordered = jsonb_key_cmp(prev, &k) == Ordering::Less || !(prev.is_ascii() && k.is_ascii()) && *prev != k;
+            if !ordered {
                 return Err(bad("jsonb object keys not sorted and unique"));
             }
         }

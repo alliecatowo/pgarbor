@@ -201,3 +201,131 @@ fn text_is_in_the_order_of_the_bytes_of_the_encoding() {
     let some = "SELECT string_agg(a, ' ') FROM (SELECT a FROM t WHERE a > '\u{141}' ORDER BY a) x";
     assert_eq!(text(&mut own, some), "\u{105} \u{e1}");
 }
+
+fn latin(db: &Database, name: &str, encoding: &str) -> Session {
+    let mut s = session(db, "main");
+    execute(&mut s, &format!("CREATE DATABASE {name} TEMPLATE template0 ENCODING '{encoding}' LOCALE 'C'"));
+    connect(db, name)
+}
+
+#[test]
+fn sql_function_bodies_are_read_in_the_database_encoding() {
+    let db = Database::in_memory().unwrap();
+    let mut s = latin(&db, "l1", "LATIN1");
+    for (check, name) in [("off", "f"), ("on", "g")] {
+        execute(&mut s, &format!("SET check_function_bodies = {check}"));
+        execute(&mut s, &format!("CREATE FUNCTION {name}() RETURNS text LANGUAGE sql AS 'SELECT E''\\xE9''::text'"));
+        assert_eq!(text(&mut s, &format!("SELECT {name}()")), "\u{e9}");
+    }
+    execute(&mut s, "CREATE FUNCTION h() RETURNS text LANGUAGE sql RETURN E'\\xE9'");
+    assert_eq!(text(&mut s, "SELECT h()"), "\u{e9}");
+}
+
+#[test]
+fn jsonb_keys_are_ordered_by_their_bytes_in_the_database() {
+    let db = Database::in_memory().unwrap();
+    let mut s = latin(&db, "l1", "LATIN1");
+    execute(&mut s, "CREATE TABLE j(v jsonb); INSERT INTO j VALUES ('{\"zz\":1,\"\u{e9}\":2,\"a\":3}')");
+    let row = "SELECT concat_ws('|', v, v->'\u{e9}', v ? 'zz', v - '\u{e9}', v #- '{zz}', jsonb_set(v, '{\u{e9}}', '5'), \
+        jsonb_insert(v, '{yy}', '6'), v > '{\"\u{e9}\":1,\"zz\":2,\"a\":3}') FROM j";
+    let expected = "{\"a\": 3, \"\u{e9}\": 2, \"zz\": 1}|2|t|{\"a\": 3, \"zz\": 1}|{\"a\": 3, \"\u{e9}\": 2}|\
+        {\"a\": 3, \"\u{e9}\": 5, \"zz\": 1}|{\"a\": 3, \"\u{e9}\": 2, \"yy\": 6, \"zz\": 1}|t";
+    assert_eq!(text(&mut s, row), expected);
+    for sql in [
+        "SELECT '{\"zz\":1}'::jsonb || '{\"\u{e9}\":2}'",
+        "SELECT jsonb_build_object('zz', 1, '\u{e9}', 2)",
+        "SELECT '{\"zz\":1,\"\u{e9}\":2}'::json::jsonb",
+        "SELECT to_jsonb(r) FROM (SELECT 1 AS zz, 2 AS \"\u{e9}\") r",
+        "SELECT jsonb_object_agg(k, v) FROM (VALUES ('zz', 1), ('\u{e9}', 2)) t(k, v)",
+        "SELECT jsonb_set('{\"zz\":1}', '{\u{e9}}', '2')",
+        "SELECT hstore_to_jsonb_loose('zz=>1,\u{e9}=>2')",
+    ] {
+        if sql.contains("hstore") {
+            execute(&mut s, "CREATE EXTENSION hstore");
+        }
+        let as_text = format!("SELECT ({sql})::text");
+        assert_eq!(text(&mut s, &as_text), "{\"\u{e9}\": 2, \"zz\": 1}", "{sql}");
+    }
+}
+
+#[test]
+fn xml_sent_in_another_encoding_names_it() {
+    let db = Database::in_memory().unwrap();
+    let mut s = latin(&db, "l1", "LATIN1");
+    execute(&mut s, "SET client_encoding = 'LATIN1'");
+    for (xml, sent) in [
+        ("<x>\u{e9}</x>", &b"<?xml version=\"1.0\" encoding=\"LATIN1\"?><x>\xe9</x>"[..]),
+        (
+            "<?xml version=\"1.1\" standalone=\"yes\"?><x/>",
+            &b"<?xml version=\"1.1\" encoding=\"LATIN1\" standalone=\"yes\"?><x/>"[..],
+        ),
+    ] {
+        let value = Datum::Text(xml.into());
+        let bytes = s.encode_value(TypeId::of(oids::XML), &value, FormatCode::Binary).unwrap();
+        assert_eq!(bytes.as_deref(), Some(sent), "{xml}");
+    }
+}
+
+#[test]
+fn a_parameter_the_encoding_lacks_aborts_the_transaction() {
+    let db = Database::in_memory().unwrap();
+    let mut s = latin(&db, "l1", "LATIN1");
+    s.prepare("q", "SELECT $1::text", &[]).unwrap();
+    execute(&mut s, "BEGIN");
+    let e = s.execute_prepared("q", &[Datum::Text("\u{20ac}".into())]).expect_err("euro");
+    assert_eq!(e.sqlstate.code(), "22P05");
+    assert_eq!(error(&mut s, "SELECT 1").0, "25P02");
+}
+
+#[test]
+fn copy_to_refuses_a_null_marker_the_encoding_lacks() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    for format in ["csv", "text"] {
+        let sql = format!("COPY (SELECT 1) TO STDOUT WITH (format {format}, encoding 'LATIN1', null '\u{20ac}')");
+        assert_eq!(error(&mut s, &sql).0, "22P05", "{format}");
+    }
+}
+
+#[test]
+fn a_binary_name_is_limited_by_its_bytes_in_the_database() {
+    let db = Database::in_memory().unwrap();
+    let mut s = latin(&db, "l1", "LATIN1");
+    // The database is known to the session from the start of a transaction, as at Bind.
+    execute(&mut s, "BEGIN");
+    let name = "\u{e9}".repeat(32);
+    let got = s.decode_param(TypeId::of(oids::NAME), Some(name.as_bytes()), FormatCode::Binary).unwrap();
+    assert_eq!(got, Datum::Text(name));
+}
+
+#[test]
+fn regex_ranges_follow_the_bytes_of_a_single_byte_database() {
+    let db = Database::in_memory().unwrap();
+    let mut s = latin(&db, "l9", "LATIN9");
+    let matches = "SELECT concat_ws('|', '\u{20ac}' ~ '^[\u{20ac}-\u{a5}]$', '\u{a5}' ~ '^[\u{20ac}-\u{a5}]$', \
+        '\u{e9}' ~ '^[\u{20ac}-\u{e9}]$', 'a' ~ '^[^\u{20ac}-\u{a5}]$', '\u{a3}' ~* '^[\u{20ac}-\u{a5}]$')";
+    assert_eq!(text(&mut s, matches), "t|t|t|t|f");
+    assert_eq!(error(&mut s, "SELECT '\u{a5}' ~ '^[\u{a5}-\u{20ac}]$'").0, "2201B");
+}
+
+/// PG `t_isalnum` asks the C library, so the database's `LC_CTYPE` says what a word of `pg_trgm` is, whatever
+/// the provider of the default collation.
+#[test]
+fn pg_trgm_takes_its_words_from_lc_ctype() {
+    let db = Database::in_memory().unwrap();
+    let mut main = session(&db, "main");
+    let ascii = "{}|{\"  a\",\"  b\",\" a \",\" b \"}";
+    let unicode = "{0xe69b54,0xe82c48}|{0xa4f43b,\"  a\",\"  b\",\" b \",0x25e202}";
+    let databases = [
+        ("icu_c", "LOCALE_PROVIDER icu ICU_LOCALE 'und' LOCALE 'C'", ascii),
+        ("icu_latin1", "ENCODING 'LATIN1' LOCALE_PROVIDER icu ICU_LOCALE 'und' LOCALE 'C'", ascii),
+        ("builtin_c", "LOCALE_PROVIDER builtin BUILTIN_LOCALE 'C' LC_COLLATE 'C' LC_CTYPE 'C.utf8'", unicode),
+    ];
+    for (name, options, expected) in databases {
+        execute(&mut main, &format!("CREATE DATABASE {name} TEMPLATE template0 {options}"));
+        let mut s = connect(&db, name);
+        execute(&mut s, "CREATE EXTENSION pg_trgm");
+        let got = text(&mut s, "SELECT concat_ws('|', show_trgm('\u{e9}'), show_trgm('a\u{e9} b'))");
+        assert_eq!(got, expected, "{name}");
+    }
+}

@@ -90,6 +90,14 @@ pub(crate) fn probed(ex: &mut Executor, idx: &IndexDesc, probes: &[IndexProbe]) 
     if probes.is_empty() {
         return index_method::everything(ex, idx);
     }
+    match conditions(ex, idx, probes)? {
+        Some(conds) => index_method::search(ex, idx, &conds),
+        None => Ok(Bitmap::default()),
+    }
+}
+
+/// The conditions `probes` stand for; `None` when one of them has a NULL value and so nothing passes.
+pub(crate) fn conditions(ex: &mut Executor, idx: &IndexDesc, probes: &[IndexProbe]) -> Result<Option<Vec<Search>>> {
     let mut conds = Vec::with_capacity(probes.len());
     for p in probes {
         let column = usize::from(p.column);
@@ -101,10 +109,10 @@ pub(crate) fn probed(ex: &mut Executor, idx: &IndexDesc, probes: &[IndexProbe]) 
         let by_key = matches!(rule, KeyRule::Hash | KeyRule::HashBy) || rule.summarizes_values();
         match search_test(ex, &p.test, by_key.then_some(ty))? {
             Some(test) => conds.push(Search { column, test, op: operator(ex, &p.test)? }),
-            None => return Ok(Bitmap::default()),
+            None => return Ok(None),
         }
     }
-    index_method::search(ex, idx, &conds)
+    Ok(Some(conds))
 }
 
 /// Everything a bitmap producer has.

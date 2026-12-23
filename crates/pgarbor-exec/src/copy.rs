@@ -177,6 +177,8 @@ struct Fmt<'a> {
     escape: u8,
     null: Cow<'a, [u8]>,
     default: Option<Cow<'a, [u8]>>,
+    /// The null string as `COPY TO` writes it, in the encoding of the data (PG `null_print_client`).
+    null_out: Cow<'a, [u8]>,
     /// Between the encoding of the data and the database's.
     codec: TextCodec,
 }
@@ -197,8 +199,17 @@ impl<'a> Fmt<'a> {
             escape: one_byte(opts.escape, "escape")?,
             null: server_bytes(codec.server, &opts.null_string),
             default: opts.default_string.as_deref().map(|s| server_bytes(codec.server, s)),
+            null_out: Cow::Borrowed(opts.null_string.as_bytes()),
             codec,
         })
+    }
+
+    /// Converted before any output, so that one the encoding lacks fails the whole `COPY TO`.
+    fn for_output(mut self) -> Result<Fmt<'a>> {
+        if self.format != CopyFormat::Binary {
+            self.null_out = self.codec.encode(&self.opts.null_string)?.into_owned().into();
+        }
+        Ok(self)
     }
 
     fn force_null(&self, attnum: i16) -> bool {
@@ -324,9 +335,13 @@ impl FileChannel {
         }
     }
 
-    fn create(path: &str) -> Result<FileChannel> {
-        match std::fs::File::create(path) {
-            Ok(file) => Ok(FileChannel { file }),
+    fn create(path: &str, database: Option<&std::path::Path>) -> Result<FileChannel> {
+        match crate::large_object::create_unless_database(std::path::Path::new(path), database) {
+            Ok(Some(file)) => Ok(FileChannel { file }),
+            Ok(None) => Err(PgError::new(
+                SqlState::OBJECT_IN_USE,
+                format!("could not open file \"{path}\" for writing: it is the open database"),
+            )),
             Err(e) => Err(open_error(&format!("could not open file \"{path}\" for writing"), &e)),
         }
     }
@@ -893,7 +908,7 @@ fn escape_text_into(out: &mut Vec<u8>, bytes: &[u8], fmt: &Fmt) {
 /// the delimiter, quote, newline or carriage return, or a lone `\.` (single column).
 fn csv_field_into(out: &mut Vec<u8>, bytes: &[u8], force: bool, single: bool, fmt: &Fmt) {
     let needs_quote = force
-        || fmt.codec.encode(&fmt.opts.null_string).is_ok_and(|null| *bytes == *null)
+        || bytes == &*fmt.null_out
         || (single && bytes == &b"\\."[..])
         || bytes.iter().any(|&c| c == fmt.delim || c == fmt.quote || c == b'\n' || c == b'\r');
     if needs_quote {
@@ -965,7 +980,7 @@ fn format_row(ctx: &IoCtx<'_>, fmt: &Fmt, cols: &[OutCol], row: &[Datum], out: &
         }
         let v = row.get(col.idx).ok_or_else(|| PgError::internal("COPY output row is too short"))?;
         if v.is_null() {
-            out.extend_from_slice(&fmt.codec.encode(&fmt.opts.null_string)?);
+            out.extend_from_slice(&fmt.null_out);
             continue;
         }
         let text = io::output(ctx, col.ty, v)?;
@@ -1018,7 +1033,7 @@ impl Sink<'_> {
 // ---------------------------------------------------------------------------------------------
 
 fn exec_copy_to(cx: &mut ExecContext, c: &BoundCopy, plan: Option<&Plan>, chan: &mut dyn CopyChannel) -> Result<ExecResult> {
-    let fmt = Fmt::new(&c.options, session_codec(cx))?;
+    let fmt = Fmt::new(&c.options, session_codec(cx))?.for_output()?;
     let table_info = match &c.target {
         CopyTarget::Table { table, columns } => {
             let td = table_desc(cx, table.oid)?;
@@ -1036,7 +1051,7 @@ fn exec_copy_to(cx: &mut ExecContext, c: &BoundCopy, plan: Option<&Plan>, chan: 
         CopyTarget::Query(_) => None,
     };
     let mut file_out = match &c.endpoint {
-        CopyEndpoint::File(p) => Some(FileChannel::create(p)?),
+        CopyEndpoint::File(p) => Some(FileChannel::create(p, cx.se.services.database_file().as_deref())?),
         _ => None,
     };
     let binary = fmt.format == CopyFormat::Binary;

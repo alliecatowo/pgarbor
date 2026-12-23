@@ -171,6 +171,16 @@ pub fn everything(ex: &mut Executor, idx: &IndexDesc) -> Result<Bitmap> {
     Ok(with.union(&without))
 }
 
+/// An index-only scan of `idx` begins. Returns whether it reads every entry whatever it looks for: its
+/// conditions are then what a SERIALIZABLE transaction has read, and the scan of the entries counts for nothing.
+pub(crate) fn note_entry_scan(ex: &mut Executor, idx: &IndexDesc, conds: &[Search]) -> Result<bool> {
+    let every = serializable::reads_every_entry(idx);
+    if every {
+        serializable::note_search(ex, idx, conds)?;
+    }
+    Ok(every)
+}
+
 /// Rows that pass every condition. Without conditions the search is a planner error.
 pub fn search(ex: &mut Executor, idx: &IndexDesc, conds: &[Search]) -> Result<Bitmap> {
     if conds.is_empty() {

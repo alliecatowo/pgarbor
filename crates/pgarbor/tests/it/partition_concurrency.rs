@@ -313,3 +313,14 @@ fn a_joined_update_and_delete_recheck_the_changed_row() {
     run(&mut writer, "COMMIT").expect("commit");
     assert_eq!(delete.join().expect("thread"), texts(&["Int4(1)|Int4(111)|Int4(10)"]));
 }
+
+/// PostgreSQL 18.6 updates the `pg_inherits` row to mark it, so it gets a new `xmin`.
+#[test]
+fn a_pending_detach_writes_the_inherits_row_anew() {
+    let db = database(TWO_PARTITIONS);
+    let row = "SELECT xmin::text FROM pg_inherits WHERE inhrelid = 'p1'::regclass";
+    let mut s = session(&db);
+    let before = run(&mut s, row).expect("row");
+    detach_until_timeout(&db);
+    assert_ne!(run(&mut s, row).expect("row"), before);
+}

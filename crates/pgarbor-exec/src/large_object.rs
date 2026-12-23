@@ -509,6 +509,9 @@ fn bytea(args: &[Datum], i: usize) -> Result<&[u8]> {
 /// Longest file name PostgreSQL passes to the system (`MAXPGPATH` less the terminator); it cuts longer ones.
 const MAX_PATH_LEN: usize = 1023;
 
+/// Bytes `lo_import` and `lo_export` hold of a server file and its object at a time: whole pages.
+const FILE_CHUNK: u64 = 32 * PAGE_SIZE;
+
 /// The server file name in argument `i`.
 fn server_file_name(args: &[Datum], i: usize) -> Result<&str> {
     let Some(Datum::Text(name)) = args.get(i) else {
@@ -552,15 +555,42 @@ fn server_path(ex: &Executor, name: &str, action: &str) -> Result<PathBuf> {
 /// single file whose loss is the loss of the cluster, and truncating this one would be just that.
 fn create_server_file(ex: &Executor, name: &str) -> Result<std::fs::File> {
     let path = server_path(ex, name, "create")?;
-    if let (Some(database), Ok(target)) = (ex.cx.se.services.database_file(), path.canonicalize())
-        && database.canonicalize().is_ok_and(|database| database == target)
-    {
-        return Err(PgError::new(
+    match create_unless_database(&path, ex.cx.se.services.database_file().as_deref()) {
+        Ok(Some(file)) => Ok(file),
+        Ok(None) => Err(PgError::new(
             SqlState::OBJECT_IN_USE,
             format!("could not create server file \"{name}\": it is the open database"),
-        ));
+        )),
+        Err(e) => Err(file_error("create", name, &e)),
     }
-    std::fs::File::create(path).map_err(|e| file_error("create", name, &e))
+}
+
+/// [`std::fs::File::create`], or `None` when `path` is the file `database`, under whatever name. The file
+/// is opened as it is and emptied only once it is known to be another one.
+pub(crate) fn create_unless_database(path: &Path, database: Option<&Path>) -> std::io::Result<Option<std::fs::File>> {
+    let file = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(path)?;
+    let target = file.metadata()?;
+    if let Some(database) = database
+        && is_same_file(&target, path, database)
+    {
+        return Ok(None);
+    }
+    // Opening with truncation leaves devices and pipes alone; `set_len` would fail on them.
+    if target.is_file() {
+        file.set_len(0)?;
+    }
+    Ok(Some(file))
+}
+
+#[cfg(unix)]
+fn is_same_file(target: &std::fs::Metadata, _path: &Path, database: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(database).is_ok_and(|d| (d.dev(), d.ino()) == (target.dev(), target.ino()))
+}
+
+#[cfg(not(unix))]
+fn is_same_file(_target: &std::fs::Metadata, path: &Path, database: &Path) -> bool {
+    matches!((path.canonicalize(), database.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
 /// PG `errcode_for_file_access`, with the system's message without Rust's `(os error N)`.
@@ -608,20 +638,38 @@ pub(crate) fn call(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datu
             ex.txn().check_writable("lo_import()")?;
             let path = server_path(ex, name, "open")?;
             let mut file = std::fs::File::open(path).map_err(|e| file_error("open", name, &e))?;
-            let mut data = Vec::new();
-            std::io::Read::read_to_end(&mut file, &mut data).map_err(|e| file_error("read", name, &e))?;
             let oid = create(ex, requested, "lo_import()")?;
-            let meta = meta(ex, oid)?;
-            write(ex, oid, meta, 0, &data)?;
+            let mut chunk = Vec::new();
+            let mut offset = 0;
+            loop {
+                ex.txn().check_interrupts()?;
+                chunk.clear();
+                std::io::Read::read_to_end(&mut std::io::Read::take(&mut file, FILE_CHUNK), &mut chunk)
+                    .map_err(|e| file_error("read", name, &e))?;
+                if chunk.is_empty() {
+                    break;
+                }
+                let meta = meta(ex, oid)?;
+                write(ex, oid, meta, offset, &chunk)?;
+                offset += chunk.len() as u64;
+            }
             Ok(Datum::Oid(oid))
         }
         "lo_export" => {
             let oid = oid_arg(args, 0)?;
             let name = server_file_name(args, 1)?;
             let meta = require_access(ex, oid, acl_mode::SELECT)?;
-            let data = read(ex, oid, Source::Statement, meta.size, 0, u64::MAX)?;
             let mut file = create_server_file(ex, name)?;
-            std::io::Write::write_all(&mut file, &data).map_err(|e| file_error("write", name, &e))?;
+            let mut offset = 0;
+            while offset < meta.size {
+                ex.txn().check_interrupts()?;
+                let chunk = read(ex, oid, Source::Statement, meta.size, offset, FILE_CHUNK)?;
+                if chunk.is_empty() {
+                    break;
+                }
+                std::io::Write::write_all(&mut file, &chunk).map_err(|e| file_error("write", name, &e))?;
+                offset += chunk.len() as u64;
+            }
             Ok(Datum::Int4(1))
         }
         "lo_creat" => Ok(Datum::Oid(create(ex, 0, "lo_creat()")?)),

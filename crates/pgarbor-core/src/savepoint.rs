@@ -44,6 +44,8 @@ pub struct Savepoint {
     pub(crate) storages: Storages,
     /// The enclosing level's read-only setting, which holds again once this one ends (PG `prevXactReadOnly`).
     pub(crate) read_only: bool,
+    /// [`Txn::require_feature`] bits at the savepoint.
+    pub(crate) features: u64,
 }
 
 /// Tables whose storage this transaction made, with the subtransaction that did (PG `rd_createSubid`
@@ -70,6 +72,12 @@ impl NewStorage {
 }
 
 impl Txn {
+    /// The transaction writes data that only builds knowing `bits` can read. The file requires them from
+    /// its commit on; rolling back the write takes the requirement with it.
+    pub fn require_feature(&mut self, bits: u64) {
+        self.features |= bits;
+    }
+
     /// The current subtransaction created `table`, or (`created` = false) gave it new, empty storage.
     pub fn note_new_storage(&mut self, table: RelId, created: bool) {
         let subxact = self.current_subxact();
@@ -98,7 +106,7 @@ impl Txn {
         // Logging must be on before the mark is taken so the mark is meaningful.
         self.overlay.set_logging(true)?;
         self.last_subxact += 1;
-        let sp = Savepoint { name: name.to_string(), mark: self.overlay.mark(), subxact: SubXactId(self.last_subxact), storages: self.versions.storages(), read_only: self.read_only };
+        let sp = Savepoint { name: name.to_string(), mark: self.overlay.mark(), subxact: SubXactId(self.last_subxact), storages: self.versions.storages(), read_only: self.read_only, features: self.features };
         self.savepoints.push(sp);
         Ok(())
     }
@@ -146,6 +154,7 @@ impl Txn {
         let mark = self.savepoints[idx].mark;
         let from = self.savepoints[idx].subxact;
         self.overlay.rollback_to(mark)?;
+        self.features = self.savepoints[idx].features;
         let storages = self.savepoints[idx].storages.clone();
         self.rollback_versions(from, storages);
         self.engine.locks().release_subxacts(self.session.id, self.id, from)?;
@@ -182,7 +191,7 @@ impl Txn {
         self.check_not_failed()?;
         self.overlay.set_logging(true)?;
         self.last_subxact += 1;
-        let sp = Savepoint { name: INTERNAL_SUBXACT.to_string(), mark: self.overlay.mark(), subxact: SubXactId(self.last_subxact), storages: self.versions.storages(), read_only: self.read_only };
+        let sp = Savepoint { name: INTERNAL_SUBXACT.to_string(), mark: self.overlay.mark(), subxact: SubXactId(self.last_subxact), storages: self.versions.storages(), read_only: self.read_only, features: self.features };
         self.savepoints.push(sp);
         Ok(self.savepoints.len())
     }
@@ -216,6 +225,7 @@ impl Txn {
         let mark = self.savepoints[idx].mark;
         let from = self.savepoints[idx].subxact;
         self.overlay.rollback_to(mark)?;
+        self.features = self.savepoints[idx].features;
         let storages = self.savepoints[idx].storages.clone();
         self.rollback_versions(from, storages);
         self.engine.locks().release_subxacts(self.session.id, self.id, from)?;

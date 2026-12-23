@@ -430,8 +430,8 @@ pub(super) fn call(encoding: i32, symbol: &str, args: &[Datum]) -> Result<Option
         }
         "hstore_to_json" => Datum::Json(to_json(&h, false)),
         "hstore_to_json_loose" => Datum::Json(to_json(&h, true)),
-        "hstore_to_jsonb" => Datum::Jsonb(json::parse::parse_jsonb(&to_json(&h, false))?),
-        "hstore_to_jsonb_loose" => Datum::Jsonb(json::parse::parse_jsonb(&to_json(&h, true))?),
+        "hstore_to_jsonb" => Datum::Jsonb(json::parse::parse_jsonb_in(encoding, json::parse::DEFAULT_STACK_DEPTH_KB, &to_json(&h, false))?),
+        "hstore_to_jsonb_loose" => Datum::Jsonb(json::parse::parse_jsonb_in(encoding, json::parse::DEFAULT_STACK_DEPTH_KB, &to_json(&h, true))?),
         _ => return Ok(None),
     };
     scalar(out)
