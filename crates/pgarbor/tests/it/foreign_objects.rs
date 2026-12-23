@@ -527,3 +527,29 @@ fn truncate_over_a_foreign_member_fails_and_keeps_every_row() {
     run(&mut s, "ALTER FOREIGN TABLE ch NO INHERIT par");
     assert_eq!(rows(&mut s, "SELECT count(*) FROM par"), ["1"]);
 }
+
+#[test]
+fn a_foreign_key_is_not_cloned_onto_a_foreign_partition() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db);
+    run(
+        &mut s,
+        "CREATE FOREIGN DATA WRAPPER fw;
+         CREATE SERVER fs FOREIGN DATA WRAPPER fw;
+         CREATE TABLE r (id int PRIMARY KEY);
+         CREATE TABLE p (a int, FOREIGN KEY (a) REFERENCES r NOT ENFORCED) PARTITION BY LIST (a);
+         CREATE TABLE p3 (a int, FOREIGN KEY (a) REFERENCES r) PARTITION BY LIST (a);
+         CREATE FOREIGN TABLE ft (a int) SERVER fs;
+         CREATE TABLE later (a int) PARTITION BY LIST (a);
+         CREATE FOREIGN TABLE fl PARTITION OF later FOR VALUES IN (1) SERVER fs",
+    );
+    for sql in [
+        "ALTER TABLE p ATTACH PARTITION ft FOR VALUES IN (1)",
+        "CREATE FOREIGN TABLE ft2 PARTITION OF p FOR VALUES IN (2) SERVER fs",
+        "CREATE FOREIGN TABLE ft3 PARTITION OF p3 FOR VALUES IN (2) SERVER fs",
+        "ALTER TABLE later ADD FOREIGN KEY (a) REFERENCES r",
+    ] {
+        expect(&mut s, sql, "42809", "foreign key constraints are not supported on foreign tables");
+    }
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_constraint WHERE conrelid = 'ft'::regclass"), ["0"]);
+}
