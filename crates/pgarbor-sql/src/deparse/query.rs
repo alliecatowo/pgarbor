@@ -1279,8 +1279,9 @@ impl<'e> Printer<'e> {
                     self.buf.push_str(" WITH ORDINALITY");
                 }
                 if let Some((default_name, declared)) = funcs.first().and_then(|f| table_syntax(&f.expr)) {
-                    let names: Vec<String> =
-                        funcs.iter().flat_map(|f| f.columns.iter().map(|c| c.name.clone())).collect();
+                    // The names the alias gives: the entry's own columns, not the functions' (an alias list renames them).
+                    let own = &entry.columns[..entry.columns.len().saturating_sub(usize::from(*with_ordinality))];
+                    let names: Vec<String> = own.iter().filter(|c| !c.dropped).map(|c| c.name.clone()).collect();
                     // A column list can only follow an alias, whatever the alias is called.
                     if refname != default_name || declared != names {
                         self.push_alias(&refname)?;
@@ -1295,13 +1296,7 @@ impl<'e> Printer<'e> {
                     return self.push_coldefs(&entry.columns);
                 }
                 // The names are always listed: the function may change how it calls its columns.
-                let mut col_names: Vec<String> = funcs
-                    .iter()
-                    .flat_map(|f| f.columns.iter().map(|c| c.name.clone()))
-                    .collect();
-                if *with_ordinality {
-                    col_names.extend(entry.columns.last().map(|c| c.name.clone()));
-                }
+                let col_names: Vec<String> = entry.columns.iter().filter(|c| !c.dropped).map(|c| c.name.clone()).collect();
                 // PG `set_relation_column_names`: a function RTE always gets its complete
                 // column alias list ("to protect against possible instability of the default column
                 // names"), so `generate_series(1,3) i(i)` even when the column is named like the alias.

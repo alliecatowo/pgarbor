@@ -112,6 +112,11 @@ fn analyze_body(b: &mut Binder, f: &Function, call: &FuncCallExpr, purpose: Purp
     if value.ty.oid == result {
         return Ok(Some(value.clone()));
     }
+    // PG `check_sql_fn_retval` returns a row-typed result column by column, and `inline_function` does not
+    // replace a call that returns a whole row: the call runs the body and checks it then.
+    if pgarbor_types::TypeEnv::type_info(b.env, result).is_some_and(|t| t.is_composite()) {
+        return Ok(None);
+    }
     let arg = BoundArg::new(value.clone(), None);
     match coerce::try_coerce(b, &arg, TypeId::of(result), CastContext::Assignment, CoercionForm::Implicit)? {
         Some(converted) => Ok(Some(converted)),
@@ -209,6 +214,13 @@ pub fn inlined_body(
     let source = SourceMap::new(&f.body);
     let mut b = Binder::new(ctx, &source);
     let Some(value) = body_value(&mut b, f, call, purpose)? else { return Ok(None) };
+    // PG `check_sql_fn_retval`: a result that is still a pseudo-type (`anyarray` when the argument is `anyarray`)
+    // is not a value a SQL function can return.
+    if pgarbor_types::TypeEnv::type_info(b.env, result.oid).is_some_and(|t| t.is_pseudo()) {
+        let name = pgarbor_types::names::display_name(b.env, result.oid);
+        let e = PgError::new(SqlState(*b"42P13"), format!("return type {name} is not supported for SQL functions"));
+        return Err(body_error(e, f, purpose));
+    }
     // The result of a call has the collation of the call, not one the body names.
     if value.ty.oid != result.oid || value.collation != collation || value.explicit_result_collation().is_some() {
         return Ok(None);

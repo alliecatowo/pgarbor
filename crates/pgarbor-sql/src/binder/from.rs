@@ -1301,14 +1301,16 @@ fn bind_rows_from(
         visible: true,
         access: AccessNeeded::default(),
     };
-    if let Some(a) = alias {
-        apply_column_aliases(b, &mut entry, a)?;
-    }
+    // Each function keeps the names its own columns have (a column definition list or the function's
+    // output): a column alias list of the whole ROWS FROM renames the entry's columns only.
     let mut funcs: Vec<RangeFunction> = Vec::with_capacity(parts.len());
     let mut at = 0usize;
     for ((expr, _), n) in parts.into_iter().zip(counts) {
         funcs.push(RangeFunction { expr, columns: entry.columns[at..at + n].to_vec() });
         at += n;
+    }
+    if let Some(a) = alias {
+        apply_column_aliases(b, &mut entry, a)?;
     }
     entry.kind = RangeKind::Function { funcs, with_ordinality };
     register_entry(b, entry)
