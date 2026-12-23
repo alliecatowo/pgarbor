@@ -8,6 +8,7 @@
 //! collation along.
 use std::sync::Arc;
 
+use pgarbor_catalog::builtin::LANG_C;
 use pgarbor_catalog::model::Relation;
 use pgarbor_common::ids::FIRST_NORMAL_OID;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
@@ -219,10 +220,17 @@ impl Assign<'_, '_> {
         exprs.into_iter().try_for_each(|e| self.expr(e).map(drop))
     }
 
-    /// The strings a user-defined routine compares follow the collation of its call, which its body does not
-    /// know here.
+    /// The strings a user-defined routine compares follow the collation of its call. An extension's (C)
+    /// function learns it; a body does not know it here.
     fn check_routine(&self, routine: Oid, inputs: State) -> Result<()> {
-        if routine < FIRST_NORMAL_OID || matches!(self.stored(inputs), 0 | oids::INDETERMINATE_COLLATION) {
+        let snapshot = self.b.env.snapshot();
+        let in_c = |f: Oid| f < FIRST_NORMAL_OID || snapshot.function(f).is_some_and(|f| f.language == LANG_C);
+        // An aggregate compares in its support functions.
+        let learns = || match snapshot.aggregate_def(routine) {
+            Some(a) => [a.transfn, a.finalfn, a.mtransfn, a.minvtransfn, a.mfinalfn].into_iter().all(in_c),
+            None => in_c(routine),
+        };
+        if matches!(self.stored(inputs), 0 | oids::INDETERMINATE_COLLATION) || learns() {
             return Ok(());
         }
         Err(PgError::unimplemented("SQL-14", "user-defined functions and operators with ICU collations"))

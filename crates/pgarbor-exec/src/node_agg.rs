@@ -69,7 +69,7 @@ use pgarbor_types::{oids, Datum, TypeId};
 use crate::build::BuildCtx;
 use crate::context::ExecContext;
 use crate::eval::{eval, eval_exprs, eval_opt_qual, eval_qual};
-use crate::eval_call::{call_function, resolve_support_handle, with_collated_ctx};
+use crate::eval_call::{call_collated, resolve_support_handle, with_collated_ctx};
 use crate::runtime::{Executor, Row, RowSource};
 use crate::sortutil::{compare_keys, SortKeyRt};
 
@@ -152,6 +152,8 @@ pub(crate) struct CatalogCall {
     state_type: TypeId,
     transition_types: Vec<TypeId>,
     final_types: Vec<TypeId>,
+    /// Input collation, which every support function is called with.
+    collation: Oid,
 }
 
 struct SupportFunction {
@@ -182,22 +184,24 @@ impl SupportFunction {
         Ok(Self { oid, strict: f.strict, user_function: Some(Box::new(f)) })
     }
 
-    fn call(&self, ex: &mut Executor, args: Vec<Datum>, types: &[TypeId], result: TypeId) -> Result<Datum> {
+    fn call(&self, ex: &mut Executor, args: Vec<Datum>, types: &[TypeId], result: TypeId, collation: Oid) -> Result<Datum> {
         if let Some(function) = &self.user_function {
             return crate::plfunc::call_checked_function(
-                &mut *ex.cx, function.as_ref().clone(), args, types.to_vec(), result, false, false,
+                &mut *ex.cx, function.as_ref().clone(), args, types.to_vec(), result, false, false, collation,
             )
             .map(|output| output.into_scalar());
         }
         let handle = resolve_support_handle(ex, self.oid)?;
-        call_function(ex, &handle, &args, types, result)
+        call_collated(ex, &handle, &args, types, result, collation)
     }
 }
 
 impl CatalogCall {
     fn resolve(cx: &ExecContext, call: &AggCall) -> Result<Self> {
         let direct: Vec<TypeId> = call.direct_args.iter().map(|a| a.ty).collect();
-        Self::lookup(cx, call.agg, &direct, &call.arg_types, call.result_type, false)
+        let args = call.args.iter().chain(call.order_by.iter().map(|o| &o.expr));
+        let collation = args.map(|e| e.collation).find(|c| *c != 0).unwrap_or(0);
+        Self::lookup(cx, call.agg, &direct, &call.arg_types, call.result_type, false, collation)
     }
 
     /// `moving` picks the moving-aggregate implementation (MSFUNC, MSTYPE, MINITCOND, MFINALFUNC)
@@ -209,6 +213,7 @@ impl CatalogCall {
         arg_types: &[TypeId],
         result_type: TypeId,
         moving: bool,
+        collation: Oid,
     ) -> Result<Self> {
         let env = &cx.se.env;
         let snap = env.snapshot();
@@ -255,7 +260,7 @@ impl CatalogCall {
         if finalextra {
             final_types.extend_from_slice(arg_types);
         }
-        Ok(Self { ordered_set: def.kind != b'n', inverse, result_type, initial, transition, final_fn, state_type, transition_types, final_types })
+        Ok(Self { ordered_set: def.kind != b'n', inverse, result_type, initial, transition, final_fn, state_type, transition_types, final_types, collation })
     }
 }
 
@@ -286,7 +291,7 @@ impl AggInstance {
                 let mut values = Vec::with_capacity(args.len() + 1);
                 values.push(value.clone());
                 values.extend_from_slice(args);
-                *value = catalog.transition.call(ex, values, &catalog.transition_types, catalog.state_type)?;
+                *value = catalog.transition.call(ex, values, &catalog.transition_types, catalog.state_type, catalog.collation)?;
                 *no_transition_value = false;
                 Ok(())
             }
@@ -324,7 +329,7 @@ impl CatalogCall {
         }
         let mut values = vec![state.value.clone()];
         values.extend_from_slice(args);
-        state.value = self.transition.call(ex, values, &self.transition_types, self.state_type)?;
+        state.value = self.transition.call(ex, values, &self.transition_types, self.state_type, self.collation)?;
         state.no_transition_value = false;
         state.count += 1;
         if self.inverse.is_some() && state.value.is_null() {
@@ -348,7 +353,7 @@ impl CatalogCall {
         }
         let mut values = vec![state.value.clone()];
         values.extend_from_slice(args);
-        state.value = inverse.call(ex, values, &self.transition_types, self.state_type)?;
+        state.value = inverse.call(ex, values, &self.transition_types, self.state_type, self.collation)?;
         state.count -= 1;
         Ok(!state.value.is_null())
     }
@@ -359,7 +364,7 @@ impl CatalogCall {
         let mut args = vec![value.clone()];
         args.extend_from_slice(direct);
         args.resize(self.final_types.len(), Datum::Null);
-        final_fn.call(ex, args, &self.final_types, self.result_type)
+        final_fn.call(ex, args, &self.final_types, self.result_type, self.collation)
     }
 }
 
@@ -378,7 +383,8 @@ pub(crate) fn user_window_aggregate(
     input: &WindowInput,
     frames: &[WinFrame],
 ) -> Result<Vec<Datum>> {
-    let catalog = CatalogCall::lookup(ex.cx, call.func, &[], &call.arg_types, call.result_type, head_moves)?;
+    let collation = call.args.first().map_or(0, |a| a.collation);
+    let catalog = CatalogCall::lookup(ex.cx, call.func, &[], &call.arg_types, call.result_type, head_moves, collation)?;
     let mut out: Vec<Datum> = Vec::with_capacity(frames.len());
     let mut state = catalog.start();
     // The state covers `[lo, hi)`.
