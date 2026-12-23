@@ -172,6 +172,7 @@ impl Search<'_> {
                 let out: Vec<OutCol> = group_keys.iter().map(|e| name_of(&input, e)).collect();
                 let vars = group_keys.clone();
                 let kind = AggregateNode {
+                    split: Default::default(),
                     strategy: AggStrategy::Hashed,
                     input,
                     group_keys,

@@ -248,6 +248,7 @@ impl Cutter<'_, '_> {
         }
         let marks = read_slots(node)?;
         let (cut, mode) = match &mut node.kind {
+            NodeKind::Gather(_) => return Err(PgError::internal("Gather before its pass")),
             NodeKind::SeqScan(_) | NodeKind::IndexScan(_) | NodeKind::BitmapHeapScan(_) => {
                 let (table, needed) = match &mut node.kind {
                     NodeKind::SeqScan(n) => (&n.table, &mut n.needed),

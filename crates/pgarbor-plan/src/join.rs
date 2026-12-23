@@ -1144,6 +1144,7 @@ fn map_range(r: &mut Option<RangeEnd>, f: &mut dyn FnMut(BoundExpr) -> Result<Bo
 
 fn map_kind_exprs(kind: &mut NodeKind, f: &mut dyn FnMut(BoundExpr) -> Result<BoundExpr>) -> Result<()> {
     match kind {
+        NodeKind::Gather(_) => {}
         NodeKind::Result(n) => {
             map_list(&mut n.exprs, f)?;
             map_opt(&mut n.one_time_filter, f)?;

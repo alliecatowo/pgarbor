@@ -92,6 +92,7 @@ pub mod partition;
 pub mod dml_inherit;
 pub mod node_agg;
 pub mod node_basic;
+mod node_gather;
 pub mod node_bitmap;
 pub mod node_cte;
 pub mod node_func;
@@ -141,3 +142,5 @@ pub use execute::{execute, execute_plan, execute_with_channel};
 pub use result::ExecResult;
 pub use runtime::{Executor, PlanStream, Row, RowSource, Runtime};
 pub use txn::{ExecTxn, LatestRead};
+
+

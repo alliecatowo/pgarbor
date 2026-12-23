@@ -70,7 +70,7 @@ use pgarbor_sql::ir::{BoundExpr, ExplainFormat, ExplainOptions, ExplainSerialize
 use crate::context::PlanOptions;
 use crate::explain::node_label;
 use crate::plan::{
-    AggStrategy, CteBodyPlan, DistinctStrategy, Estimate, JoinType, KeyEq, ModifyOp, NodeKind, Plan, PlanNode,
+    AggSplit, AggStrategy, CteBodyPlan, DistinctStrategy, Estimate, JoinType, KeyEq, ModifyOp, NodeKind, Plan, PlanNode,
     Prop, PropValue, ScanDirection, SetOpCmd, ShownProject, TableRef, TidTest,
 };
 
@@ -177,6 +177,8 @@ pub struct ScanCounters {
     pub removed_by_recheck: Option<u64>,
     /// Pairs of rows the `Join Filter` of a join removed (`Rows Removed by Join Filter`).
     pub removed_by_join_filter: Option<u64>,
+    /// Workers a `Gather` started.
+    pub workers_launched: Option<u64>,
     /// Heap pages a bitmap scan visits (`Heap Blocks: exact`), by PostgreSQL's page layout.
     pub heap_blocks: Option<u64>,
     /// Row ids a bitmap producer found; its output rows are ranges of them.
@@ -401,6 +403,8 @@ struct TNode {
     heading: Option<String>,
     cost: Option<Estimate>,
     actual: Option<NodeActual>,
+    /// The participants of a parallel plan share the work of the node.
+    aware: bool,
     /// The planner had to use a node of a kind that is switched off.
     disabled: bool,
     /// Tables that are changed instead of the one the statement names, which is the head of their tree.
@@ -448,6 +452,7 @@ fn build_and_emit(
         want_labels: options.format == ExplainFormat::Text,
         next_index: 0,
         hidden: None,
+        aware: Vec::new(),
         printed: vec![false; plan.subplans.len()],
         below_top: Default::default(),
     };
@@ -577,6 +582,8 @@ struct Builder<'a> {
     next_index: usize,
     /// The nodes right above the next one that are not shown.
     hidden: Option<Hidden>,
+    /// The nodes the participants of a `Gather` shown above them share the work of.
+    aware: Vec<*const PlanNode>,
     /// Sub-plans already rendered (each is printed once, under the first node that owns it).
     printed: Vec<bool>,
     /// Nodes under the top node of their query level, which prints their init plans.
@@ -621,6 +628,7 @@ impl<'a> Builder<'a> {
                         heading: Some(heading),
                         cost: first.cost,
                         actual: actual.map(NodeActual::per_loop),
+                        aware: false,
                         disabled: false,
                         members: Vec::new(),
                         props: actual.map(|a| space_props(&a.scan, text)).unwrap_or_default(),
@@ -749,6 +757,13 @@ impl<'a> Builder<'a> {
             NodeKind::WorkTableScan(s) => self.cte_label("WorkTable Scan", s.cte_id, &s.alias)?,
             _ => node_label(node, self.opts.verbose)?,
         };
+        let aware = self.aware.contains(&std::ptr::from_ref(node));
+        let label = if aware && !label.is_empty() { format!("Parallel {label}") } else { label };
+        if let NodeKind::Gather(g) = &node.kind {
+            if !g.single_copy {
+                parallel_aware(&g.input, &mut self.aware);
+            }
+        }
         let actual = match (own, above) {
             (Some(own), Some(hidden)) => Some(hidden.over(own)),
             (own, _) => own,
@@ -788,6 +803,7 @@ impl<'a> Builder<'a> {
                     heading: None,
                     cost,
                     actual: filled,
+                    aware: false,
                     disabled: false,
                     members: Vec::new(),
                     // It returns the rows of its input as they are.
@@ -827,6 +843,7 @@ impl<'a> Builder<'a> {
             heading,
             cost: Some(node.est),
             actual: actual.map(NodeActual::per_loop),
+            aware,
             disabled: is_disabled(&node.kind, &self.session.planner),
             members,
             props: self.runtime_props(node, actual),
@@ -842,6 +859,10 @@ impl<'a> Builder<'a> {
             if a.removed > 0 {
                 props.push(int_prop("Subplans Removed", a.removed as u64));
             }
+        }
+        if let Some(launched) = actual.and_then(|a| a.scan.workers_launched) {
+            let at = props.iter().position(|p| p.key == "Workers Planned").map_or(props.len(), |i| i + 1);
+            props.insert(at, int_prop("Workers Launched", launched));
         }
         let shown = |p: &Prop| !text || (self.opts.verbose && matches!(p.value, PropValue::Bool(true)));
         props.retain(|p| p.key != crate::explain::INNER_UNIQUE || shown(p));
@@ -892,6 +913,7 @@ impl<'a> Builder<'a> {
     fn describe(&self, node: &PlanNode) -> Result<(String, Vec<(&'static str, Val)>)> {
         let verbose = self.opts.verbose;
         let (name, extra): (&str, Vec<(&'static str, Val)>) = match &node.kind {
+            NodeKind::Gather(g) => (if g.merge.is_empty() { "Gather" } else { "Gather Merge" }, Vec::new()),
             NodeKind::Result(_) => ("Result", Vec::new()),
             NodeKind::SeqScan(s) if s.sample.is_some() => {
                 if self.opts.format != ExplainFormat::Text {
@@ -934,13 +956,18 @@ impl<'a> Builder<'a> {
             NodeKind::HashJoin(n) => ("Hash Join", vec![("Join Type", vstr(join_name(n.join_type)))]),
             NodeKind::MergeJoin(n) => ("Merge Join", vec![("Join Type", vstr(join_name(n.join_type)))]),
             NodeKind::Aggregate(a) => {
+                let partial_mode = match a.split {
+                    AggSplit::Simple => "Simple",
+                    AggSplit::Partial => "Partial",
+                    AggSplit::Final => "Finalize",
+                };
                 let strategy = match &a.strategy {
                     AggStrategy::Plain => "Plain",
                     AggStrategy::Hashed if a.grouping_sets.iter().flatten().any(Vec::is_empty) => "Mixed",
                     AggStrategy::Hashed => "Hashed",
                     AggStrategy::Sorted => "Sorted",
                 };
-                ("Aggregate", vec![("Strategy", vstr(strategy)), ("Partial Mode", vstr("Simple"))])
+                ("Aggregate", vec![("Strategy", vstr(strategy)), ("Partial Mode", vstr(partial_mode))])
             }
             NodeKind::WindowAgg(_) => ("WindowAgg", Vec::new()),
             NodeKind::Sort(_) => ("Sort", Vec::new()),
@@ -1029,6 +1056,21 @@ fn table_extra(table: &TableRef, verbose: bool) -> Vec<(&'static str, Val)> {
     x
 }
 
+/// The scans and Appends that the participants above `node` share out.
+fn parallel_aware(node: &PlanNode, found: &mut Vec<*const PlanNode>) {
+    match &node.kind {
+        NodeKind::SeqScan(_) | NodeKind::IndexScan(_) => found.push(node),
+        NodeKind::Append(_) => {
+            found.push(node);
+            node.children().into_iter().for_each(|c| parallel_aware(c, found));
+        }
+        NodeKind::HashJoin(n) => parallel_aware(&n.outer, found),
+        NodeKind::NestedLoop(n) => parallel_aware(&n.outer, found),
+        NodeKind::MergeJoin(n) => parallel_aware(&n.left, found),
+        _ => node.children().into_iter().for_each(|c| parallel_aware(c, found)),
+    }
+}
+
 fn hidden_node() -> PgError {
     PgError::new(SqlState::INTERNAL_ERROR, "EXPLAIN: a hidden plan node reached the renderer")
 }
@@ -1038,6 +1080,7 @@ fn hidden_input(kind: &NodeKind) -> Option<&PlanNode> {
     match kind {
         NodeKind::Project(p) if p.shown.is_none() => Some(&p.input),
         NodeKind::Filter(f) => Some(&f.input),
+        NodeKind::Gather(g) if g.hidden => Some(&g.input),
         NodeKind::BindCtes(b) => Some(&b.input),
         _ => None,
     }
@@ -1047,6 +1090,7 @@ fn hidden_input(kind: &NodeKind) -> Option<&PlanNode> {
 fn node_exprs(kind: &NodeKind) -> Vec<&BoundExpr> {
     let mut v: Vec<&BoundExpr> = Vec::new();
     match kind {
+        NodeKind::Gather(_) => {}
         NodeKind::Result(n) => {
             v.extend(n.exprs.iter());
             v.extend(n.one_time_filter.iter());
@@ -1365,7 +1409,7 @@ fn node_val(t: &TNode, opts: &ExplainOptions) -> Val {
     for (k, v) in t.extra.iter().filter(|(k, _)| *k == "Operation") {
         o.push(((*k).to_string(), v.clone()));
     }
-    o.push(("Parallel Aware".to_string(), Val::Bool(false)));
+    o.push(("Parallel Aware".to_string(), Val::Bool(t.aware)));
     o.push(("Async Capable".to_string(), Val::Bool(false)));
     for (k, v) in t.extra.iter().filter(|(k, _)| *k != "Operation") {
         o.push(((*k).to_string(), v.clone()));
@@ -1596,6 +1640,7 @@ mod tests {
             heading: None,
             cost: None,
             actual: None,
+            aware: false,
             disabled: false,
             members: Vec::new(),
             props: props

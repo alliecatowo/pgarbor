@@ -174,6 +174,7 @@ pub fn plan_options(cx: &ExecContext) -> PlanOptions {
     let on = |name: &str| g.get(name).map(|v| matches!(v.to_ascii_lowercase().as_str(), "on" | "true" | "yes" | "1")).unwrap_or(true);
     let standard = PlanOptions::default();
     PlanOptions {
+        parallel: pgarbor_plan::parallel::ParallelOptions::from_settings(|name| g.get(name)),
         enable_seqscan: on("enable_seqscan"),
         enable_indexscan: on("enable_indexscan"),
         enable_self_join_elimination: on("enable_self_join_elimination"),

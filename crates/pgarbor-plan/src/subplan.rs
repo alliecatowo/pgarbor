@@ -387,6 +387,7 @@ fn visit_frame_bound(b: &mut FrameBound, f: &mut dyn FnMut(&mut BoundExpr) -> Re
 /// The expressions of one node kind (exhaustive over `NodeKind`; children are visited by the caller).
 fn visit_kind_exprs_mut(kind: &mut NodeKind, f: &mut dyn FnMut(&mut BoundExpr) -> Result<()>) -> Result<()> {
     match kind {
+        NodeKind::Gather(_) => {}
         NodeKind::Result(n) => {
             visit_vec(&mut n.exprs, f)?;
             visit_opt(&mut n.one_time_filter, f)?;

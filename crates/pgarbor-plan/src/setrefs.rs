@@ -438,6 +438,7 @@ fn frame_bound_mut(b: &mut FrameBound, f: &mut ExprFn<'_>) -> Result<()> {
 /// evaluated over. Children nodes are not entered.
 pub(crate) fn for_each_expr_mut(kind: &mut NodeKind, f: &mut ExprFn<'_>) -> Result<()> {
     match kind {
+        NodeKind::Gather(_) => {}
         NodeKind::Result(n) => {
             each_vec(&mut n.exprs, Scope::NoRow, f)?;
             each_opt(&mut n.one_time_filter, Scope::NoRow, f)?;
@@ -686,6 +687,7 @@ pub(crate) fn note_function_deps(plan: &mut Plan) {
 /// Read-only mirror of [`for_each_expr_mut`] used by `verify_executable`.
 pub(crate) fn collect_exprs<'a>(kind: &'a NodeKind, out: &mut Vec<&'a BoundExpr>) {
     match kind {
+        NodeKind::Gather(_) => {}
         NodeKind::Result(n) => {
             out.extend(n.exprs.iter());
             out.extend(n.one_time_filter.iter());
@@ -1244,6 +1246,7 @@ mod tests {
         let agg_expr = count_expr(col(1, 2));
         let mut agg = PlanNode::new(
             NodeKind::Aggregate(Box::new(AggregateNode {
+                split: Default::default(),
                 strategy: AggStrategy::Hashed,
                 input: scan(1, 2),
                 group_keys: vec![col(1, 1)],

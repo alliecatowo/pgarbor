@@ -35,6 +35,7 @@ pub struct PlanOptions {
     pub enable_partitionwise_join: bool,
     pub enable_partitionwise_aggregate: bool,
     pub constraint_exclusion: ConstraintExclusion,
+    pub parallel: crate::parallel::ParallelOptions,
     /// Collect EXPLAIN properties (`explain::annotate_plan` runs before setrefs). Set when planning the
     /// inner statement of EXPLAIN.
     pub for_explain: bool,
@@ -101,6 +102,7 @@ impl Default for PlanOptions {
             verbose: false,
             default_table_rows: 1000.0,
             cursor_fraction: 0.0,
+            parallel: Default::default(),
             cursor_scroll: false,
             work_mem: 4_194_304.0,
             hash_mem: 8_388_608.0,

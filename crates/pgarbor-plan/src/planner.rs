@@ -156,6 +156,7 @@ pub fn plan_statement(stmt: &BoundStatement, ctx: &PlanContext) -> Result<Plan> 
     setrefs::note_function_deps(&mut plan);
     // A plan also depends on the functions whose bodies it has in place of a call.
     plan.deps.functions.extend(ctx.functions.used.take());
+    crate::parallel::parallelize(&st, &mut plan)?;
     Ok(plan)
 }
 

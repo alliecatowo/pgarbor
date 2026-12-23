@@ -568,7 +568,7 @@ fn rows_with_ctid(ex: &mut Executor, td: &TableDesc, search: &TidSearch) -> Resu
     Ok(rowids)
 }
 
-pub fn build_seq_scan(_node: &PlanNode, n: &SeqScan, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
+pub fn build_seq_scan(node: &PlanNode, n: &SeqScan, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
     perm::require_scan_select(&b.cx.se, &n.table)?;
     require_scannable(b, n.table.oid, &n.table.name)?;
     let td = b.table_desc(n.table.oid)?;
@@ -595,7 +595,13 @@ pub fn build_seq_scan(_node: &PlanNode, n: &SeqScan, b: &mut BuildCtx) -> Result
         system: n.system.clone(),
         needed,
         sample,
-        cursor: HeapCursor::for_query(n.table.oid),
+        cursor: {
+            let mut cursor = HeapCursor::for_query(n.table.oid);
+            if let Some(share) = b.participant.as_ref().and_then(|p| p.share(node)) {
+                cursor.share(share);
+            }
+            cursor
+        },
         locked: false,
         done: false,
         counter: 0,
@@ -656,6 +662,8 @@ struct IndexScanSource {
     removed: u64,
     /// Key intervals searched, over all passes (EXPLAIN ANALYZE `Index Searches`).
     searches: u64,
+    /// In a participant of a parallel plan: which entries are its own.
+    claim: Option<crate::node_gather::Claim>,
     /// Rows rejected by the recheck.
     rechecked: u64,
     /// Equality value combinations in visit order (reversed for `Backward`).
@@ -982,6 +990,9 @@ impl RowSource for IndexScanSource {
                     return Ok(None);
                 }
             };
+            if self.claim.as_mut().is_some_and(|claim| !claim.mine()) {
+                continue;
+            }
             if let Some(trail) = &mut self.trail {
                 trail.add(entry.clone());
             }
@@ -1093,13 +1104,15 @@ impl RowidSource {
     }
 }
 
-pub fn build_index_scan(_node: &PlanNode, n: &IndexScan, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
+pub fn build_index_scan(node: &PlanNode, n: &IndexScan, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
     perm::require_scan_select(&b.cx.se, &n.table)?;
     require_scannable(b, n.table.oid, &n.table.name)?;
     if let Some(search) = &n.method {
         return crate::node_method_scan::build(n, search, b);
     }
-    Ok(Box::new(index_scan_source(n, b)?))
+    let mut source = index_scan_source(n, b)?;
+    source.claim = b.participant.as_ref().and_then(|p| p.share(node)).map(crate::node_gather::Claim::new);
+    Ok(Box::new(source))
 }
 
 fn index_scan_source(n: &IndexScan, b: &mut BuildCtx) -> Result<IndexScanSource> {
@@ -1170,6 +1183,7 @@ fn index_scan_source(n: &IndexScan, b: &mut BuildCtx) -> Result<IndexScanSource>
         counter: 0,
         removed: 0,
         searches: 0,
+        claim: None,
         rechecked: 0,
         order: Vec::new(),
         range_lo: None,

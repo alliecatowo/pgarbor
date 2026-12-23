@@ -480,6 +480,7 @@ pub fn plan_aggregate(st: &mut PlannerState, a: &LogicalAggregate) -> Result<Pla
     let est = Estimate { startup_cost: cost.startup, total_cost: cost.total, rows, width: input.est.width };
 
     let kind = NodeKind::Aggregate(Box::new(AggregateNode {
+        split: Default::default(),
         strategy,
         input,
         group_keys: a.group_exprs.iter().map(|g| key_expr(st, g).clone()).collect(),

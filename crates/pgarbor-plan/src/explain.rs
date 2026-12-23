@@ -123,7 +123,7 @@ use pgarbor_types::TypeId;
 use crate::context::{PlannerState, OUTER_AGG_RT};
 use crate::agg::key_expr;
 use crate::explain_scan::{mark_shown, only_reads, over_input, terms_level, Term, over_row};
-use crate::plan::{MergePlanActionKind, 
+use crate::plan::{AggSplit, MergePlanActionKind, 
     AggCall, AggStrategy, AggregateNode, AppendNode, CteBodyPlan, ConflictPlanAction, DistinctStrategy, FrameSpec,
     HashJoinNode, IndexScan, JoinType, MergeJoinNode, ModifyOp, NodeKind, Plan, PlanNode, ProjectNode, Prop, PropValue, ScanDirection, SeqScan,
     SetOpCmd, ShownProject, SortKeySpec, TableRef, WindowAggNode,
@@ -226,6 +226,7 @@ pub(crate) fn seq_scan_name(s: &SeqScan) -> &'static str {
 
 fn label_of(node: &PlanNode, verbose: bool) -> Result<String> {
     let text = match &node.kind {
+        NodeKind::Gather(g) => if g.merge.is_empty() { "Gather" } else { "Gather Merge" }.to_string(),
         NodeKind::Result(_) => "Result".to_string(),
         NodeKind::SeqScan(s) => {
             let kind = seq_scan_name(s);
@@ -281,6 +282,16 @@ fn label_of(node: &PlanNode, verbose: bool) -> Result<String> {
             None => "Merge Join".to_string(),
             Some(word) => format!("Merge {word} Join"),
         },
+        NodeKind::Aggregate(a) if a.split != AggSplit::Simple => {
+            let part = if a.split == AggSplit::Partial { "Partial" } else { "Finalize" };
+            let kind = match a.strategy {
+                AggStrategy::Plain => "Aggregate",
+                AggStrategy::Hashed => "HashAggregate",
+                AggStrategy::Sorted if a.aggs.is_empty() => "Group",
+                AggStrategy::Sorted => "GroupAggregate",
+            };
+            format!("{part} {kind}")
+        }
         NodeKind::Aggregate(a) => match a.strategy {
             AggStrategy::Plain => "Aggregate".to_string(),
             // The empty set takes no hash table.
@@ -880,6 +891,7 @@ fn multi_relation(st: &PlannerState<'_>) -> bool {
 fn owned_subplan_refs(node: &PlanNode) -> Vec<SubPlanRef> {
     let mut exprs: Vec<&BoundExpr> = Vec::new();
     match &node.kind {
+        NodeKind::Gather(_) => {}
         NodeKind::Result(r) => {
             exprs.extend(r.exprs.iter());
             exprs.extend(r.one_time_filter.iter());
@@ -1898,6 +1910,7 @@ mod tests {
 
     fn aggregate(strategy: AggStrategy) -> PlanNode {
         let agg = AggregateNode {
+            split: Default::default(),
             strategy,
             input: seq("t", "t"),
             group_keys: Vec::new(),

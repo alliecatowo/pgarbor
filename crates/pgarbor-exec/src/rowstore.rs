@@ -719,6 +719,8 @@ pub struct HeapCursor {
     pub long_values: Vec<LongValue>,
     /// The rows that are not where their row id is, which `buf` then leaves out; `None` = order by row id.
     moved: Option<MovedRows>,
+    /// The rows come from a scan shared with other participants of a parallel plan.
+    share: Option<crate::node_gather::Share>,
 }
 
 impl HeapCursor {
@@ -732,6 +734,7 @@ impl HeapCursor {
             last_rowid: None,
             moved: Some(MovedRows::default()),
             long_values: Vec::new(),
+            share: None,
         }
     }
 
@@ -805,7 +808,31 @@ impl HeapCursor {
         Ok(Some((row.rowid, row.version, values)))
     }
 
+    /// Move the next `n` rows of this cursor, which other scans share, into the buffer of `to`. False at the end.
+    pub(crate) fn hand_over(&mut self, ex: &Executor, to: &mut HeapCursor, n: usize) -> Result<bool> {
+        for _ in 0..n {
+            match self.next_stored(ex)? {
+                Some(row) => to.buf.push_back(row),
+                None => break,
+            }
+        }
+        Ok(!to.buf.is_empty())
+    }
+
+    /// Read a part of a scan that several participants share.
+    pub(crate) fn share(&mut self, share: crate::node_gather::Share) {
+        self.share = Some(share);
+        self.moved = None;
+    }
+
     fn next_stored(&mut self, ex: &Executor) -> Result<Option<StoredRow>> {
+        if let Some(share) = &self.share {
+            if self.buf.is_empty() && !self.exhausted {
+                let share = share.clone();
+                self.exhausted = !share.take(ex, self)?;
+            }
+            return Ok(self.buf.pop_front());
+        }
         while self.buf.is_empty() && !self.exhausted {
             self.refill(ex)?;
         }

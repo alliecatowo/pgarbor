@@ -27,8 +27,9 @@ use pgarbor_common::{KvIter, KvRead, KvWrite, Result, SpaceId};
 use std::ops::Bound;
 
 // CONTRACT
-pub struct TxnKv<'t> {
-    pub(crate) txn: &'t mut Txn,
+pub struct TxnKv<'t, B = &'t mut Txn> {
+    pub(crate) txn: B,
+    pub(crate) borrowed: std::marker::PhantomData<&'t Txn>,
     /// Command name for 25006 messages (`INSERT`, `UPDATE`, `DELETE`, `CREATE TABLE`, ...).
     pub(crate) command: &'static str,
     /// Use ForNoKeyUpdate instead of ForUpdate for implicit write locks (UPDATE not touching key
@@ -45,16 +46,18 @@ pub struct FrozenView {
 }
 
 impl Txn {
+    /// A view that only reads, of a transaction that several threads share.
+    pub fn reader(&self) -> TxnKv<'_, &Txn> {
+        TxnKv { txn: self, borrowed: std::marker::PhantomData, command: "SELECT", no_key_update: false }
+    }
+
     /// The read/write view for one statement. `command` names the statement for read-only errors.
     pub fn kv(&mut self, command: &'static str) -> TxnKv<'_> {
-        TxnKv { txn: self, command, no_key_update: false }
+        TxnKv { txn: self, borrowed: std::marker::PhantomData, command, no_key_update: false }
     }
 }
 
 impl<'t> TxnKv<'t> {
-    pub fn txn(&self) -> &Txn {
-        self.txn
-    }
     pub fn txn_mut(&mut self) -> &mut Txn {
         self.txn
     }
@@ -75,58 +78,10 @@ impl<'t> TxnKv<'t> {
         self.pin_view(&view)
     }
 
-    /// `view`, opened under the current snapshot, made to keep that snapshot's tree too.
-    pub fn pin_view(&self, view: &ReadView) -> Result<ReadView> {
-        if view.is_pinned() {
-            return Ok(view.clone());
-        }
-        let base = self.txn.snapshot.as_ref().ok_or_else(no_snapshot)?.clone();
-        let mut pinned = view.clone();
-        pinned.base = Some(std::sync::Arc::new(base));
-        pinned.mark = Some(std::sync::Arc::new(crate::session::CursorMark::new(&self.txn.cursors)));
-        Ok(pinned)
-    }
-
-    /// `get` as of `view`.
-    pub fn get_in(&self, view: &ReadView, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        let snap = view.base.as_deref().or(self.txn.snapshot.as_ref()).ok_or_else(no_snapshot)?;
-        ssi_read(&*self.txn, Bound::Included(key), Bound::Included(key))?;
-        match self.txn.overlay.view_get(view, key) {
-            Some(entry) => Ok(entry),
-            None => snap.base_get(key),
-        }
-    }
-
-    /// The first `limit` pairs of `scan` as of `view`.
-    pub fn scan_in(
-        &self,
-        view: &ReadView,
-        lower: Bound<&[u8]>,
-        upper: Bound<&[u8]>,
-        limit: usize,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let snap = view.base.as_deref().or(self.txn.snapshot.as_ref()).ok_or_else(no_snapshot)?;
-        ssi_read(&*self.txn, lower, upper)?;
-        let base = snap.base_scan(lower, upper)?;
-        self.txn.overlay.view_scan(view, base, lower, upper, limit)
-    }
-
     /// Keep what can be read now readable for the rest of the transaction.
     pub fn freeze(&mut self) -> Result<FrozenView> {
         let base = self.txn.snapshot.as_ref().ok_or_else(no_snapshot)?.clone();
         Ok(FrozenView { base, own: self.txn.overlay.open_view() })
-    }
-
-    /// The pairs of `scan` as they were when `at` was taken.
-    pub fn scan_frozen(
-        &self,
-        at: &FrozenView,
-        lower: Bound<&[u8]>,
-        upper: Bound<&[u8]>,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        ssi_read(&*self.txn, lower, upper)?;
-        let base = at.base.base_scan(lower, upper)?;
-        self.txn.overlay.view_scan(&at.own, base, lower, upper, usize::MAX)
     }
 
     /// An explicitly non-key-changing row update. Restore the ordinary write mode on return.
@@ -199,6 +154,61 @@ impl<'t> TxnKv<'t> {
     }
 }
 
+/// What a transaction view can do with a shared borrow: parallel workers read through one.
+impl<B: std::ops::Deref<Target = Txn>> TxnKv<'_, B> {
+    pub fn txn(&self) -> &Txn {
+        &self.txn
+    }
+
+    /// `view`, opened under the current snapshot, made to keep that snapshot's tree too.
+    pub fn pin_view(&self, view: &ReadView) -> Result<ReadView> {
+        if view.is_pinned() {
+            return Ok(view.clone());
+        }
+        let base = self.txn.snapshot.as_ref().ok_or_else(no_snapshot)?.clone();
+        let mut pinned = view.clone();
+        pinned.base = Some(std::sync::Arc::new(base));
+        pinned.mark = Some(std::sync::Arc::new(crate::session::CursorMark::new(&self.txn.cursors)));
+        Ok(pinned)
+    }
+
+    /// `get` as of `view`.
+    pub fn get_in(&self, view: &ReadView, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let snap = view.base.as_deref().or(self.txn.snapshot.as_ref()).ok_or_else(no_snapshot)?;
+        ssi_read(&*self.txn, Bound::Included(key), Bound::Included(key))?;
+        match self.txn.overlay.view_get(view, key) {
+            Some(entry) => Ok(entry),
+            None => snap.base_get(key),
+        }
+    }
+
+    /// The first `limit` pairs of `scan` as of `view`.
+    pub fn scan_in(
+        &self,
+        view: &ReadView,
+        lower: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let snap = view.base.as_deref().or(self.txn.snapshot.as_ref()).ok_or_else(no_snapshot)?;
+        ssi_read(&*self.txn, lower, upper)?;
+        let base = snap.base_scan(lower, upper)?;
+        self.txn.overlay.view_scan(view, base, lower, upper, limit)
+    }
+
+    /// The pairs of `scan` as they were when `at` was taken.
+    pub fn scan_frozen(
+        &self,
+        at: &FrozenView,
+        lower: Bound<&[u8]>,
+        upper: Bound<&[u8]>,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        ssi_read(&*self.txn, lower, upper)?;
+        let base = at.base.base_scan(lower, upper)?;
+        self.txn.overlay.view_scan(&at.own, base, lower, upper, usize::MAX)
+    }
+}
+
 fn no_snapshot() -> pgarbor_common::PgError {
     error::internal("no snapshot: begin_statement was not called")
 }
@@ -217,6 +227,15 @@ fn ssi_write(txn: &Txn, key: &[u8]) -> Result<()> {
 }
 
 impl TxnKv<'_> {
+
+    /// Store an entry that only this transaction reads ([`crate::overlay::Overlay::put_private`]).
+    pub fn put_private(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        self.prepare_write(key, false)?;
+        self.txn.overlay.put_private(key, value)
+    }
+}
+
+impl<B: std::ops::Deref<Target = Txn>> TxnKv<'_, B> {
     /// The query used what it knows of `key` without reading it: a SERIALIZABLE transaction conflicts with
     /// writers of the key as if it had.
     pub fn note_read(&self, key: &[u8]) -> Result<()> {
@@ -238,12 +257,6 @@ impl TxnKv<'_> {
         self.txn.snapshot.as_ref().ok_or_else(no_snapshot)?.base_get(key)
     }
 
-    /// Store an entry that only this transaction reads ([`crate::overlay::Overlay::put_private`]).
-    pub fn put_private(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
-        self.prepare_write(key, false)?;
-        self.txn.overlay.put_private(key, value)
-    }
-
     /// The command fails because of the committed value of `key`: a SERIALIZABLE transaction conflicts with
     /// readers of the key as if it had written it.
     pub fn note_write_attempt(&self, key: &[u8]) -> Result<()> {
@@ -251,7 +264,7 @@ impl TxnKv<'_> {
     }
 }
 
-impl KvRead for TxnKv<'_> {
+impl<B: std::ops::Deref<Target = Txn>> KvRead for TxnKv<'_, B> {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         self.txn.snapshot.as_ref().ok_or_else(no_snapshot)?;
         ssi_read(&*self.txn, Bound::Included(key), Bound::Included(key))?;
