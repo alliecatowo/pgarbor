@@ -6,8 +6,8 @@
 //! ([`crate::heap_space`]). The free-space and visibility maps are not counted.
 //!
 //! Every call reads the relation. The indexes of the system catalogs are not stored: asking for the size
-//! of one is 0A000, and `pg_database_size` leaves them out, as it does the catalogs that are not
-//! materialized.
+//! of one, or for a size of a catalog that counts them, is 0A000. `pg_database_size` leaves them out, as
+//! it does the catalogs that are not materialized.
 use std::collections::HashMap;
 use std::ops::Bound;
 
@@ -73,6 +73,10 @@ pub(crate) fn call(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datu
         return tablespace_size(ex, args);
     }
     let oid = args.first().and_then(Datum::as_oid).ok_or_else(|| PgError::internal("missing relation argument"))?;
+    // A missing relation is NULL whatever the fork name says.
+    let Some((_, _, kind)) = ex.cx.se.env.snapshot().class_identity(oid) else {
+        return Ok(Datum::Null);
+    };
     let fork = match args.get(1).and_then(Datum::as_str) {
         None => "main",
         Some(fork @ ("main" | "fsm" | "vm" | "init")) => fork,
@@ -80,9 +84,6 @@ pub(crate) fn call(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datu
             return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "invalid fork name")
                 .with_hint("Valid fork names are \"main\", \"fsm\", \"vm\", and \"init\"."))
         }
-    };
-    let Some((_, _, kind)) = ex.cx.se.env.snapshot().class_identity(oid) else {
-        return Ok(Datum::Null);
     };
     if fork == "init" {
         return Ok(bytes(init_fork(&ex.cx.se.env, oid)));
@@ -104,6 +105,12 @@ pub(crate) fn call(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datu
                 "pg_relation_size" | "pg_table_size" => Indexes::None,
                 _ => Indexes::All,
             };
+            // Every table of pg_catalog has an index, and none of those are stored to be measured.
+            if matches!(indexes, Indexes::All)
+                && builtin::system_rel(oid).is_some_and(|r| r.namespace == builtin::PG_CATALOG_NAMESPACE)
+            {
+                return Err(PgError::unimplemented("CAT-49", "size of a system catalog index"));
+            }
             let t = table_pages(ex, oid, indexes)?;
             match name {
                 "pg_relation_size" => t.heap,

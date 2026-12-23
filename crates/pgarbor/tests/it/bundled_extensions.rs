@@ -111,6 +111,32 @@ fn citext_orders_by_the_collation() {
     ] {
         assert_eq!(text(&mut s, sql), wanted, "{sql}");
     }
+    // So do the operators and functions, whichever way the collation reaches them.
+    let (z, a) = ("'z'::citext", "'\u{e4}'::citext");
+    for (sql, wanted) in [
+        (format!("SELECT ({z} COLLATE de < {a})::text"), "false"),
+        (format!("SELECT ({z} <= {a} COLLATE de)::text"), "false"),
+        (format!("SELECT ({z} COLLATE de > {a})::text"), "true"),
+        (format!("SELECT ({z} >= {a} COLLATE de)::text"), "true"),
+        (format!("SELECT ({z} < {a} COLLATE \"C\")::text"), "true"),
+        (format!("SELECT ({z} < ANY (ARRAY[{a}] COLLATE de))::text"), "false"),
+        (format!("SELECT (({z} COLLATE de, 1) < ({a}, 1))::text"), "false"),
+        (format!("SELECT citext_cmp({z}, {a} COLLATE de)::text"), "1"),
+        (format!("SELECT citext_smaller({z}, {a} COLLATE de)::text"), "\u{e4}"),
+        (format!("SELECT citext_larger({z} COLLATE de, {a})::text"), "z"),
+        ("SELECT string_agg(x::text, ',' ORDER BY x) FROM t WHERE x < 'z'".to_string(), "A,\u{e4},b"),
+        ("SELECT min(x)::text || max(x)::text FROM t".to_string(), "Az"),
+        ("SELECT max(x)::text FROM (SELECT max(x) OVER () AS x FROM t) w".to_string(), "z"),
+        ("SELECT greatest(x, 'y')::text FROM t WHERE x = '\u{e4}'".to_string(), "y"),
+        ("SELECT least(x, 'y')::text FROM t WHERE x = '\u{e4}'".to_string(), "\u{e4}"),
+        ("SELECT string_agg(x::text, ',') FROM (SELECT x FROM t ORDER BY x USING <) s".to_string(), "A,\u{e4},b,z"),
+        ("SELECT string_agg(x::text, ',') FROM (SELECT x FROM t ORDER BY x USING >) s".to_string(), "z,b,\u{e4},A"),
+        ("SELECT string_agg(y, ',') FROM (SELECT x::text COLLATE de AS y FROM t ORDER BY 1 USING <) s".to_string(), "A,\u{e4},b,z"),
+        ("SELECT string_agg(x::text, ',' ORDER BY x USING >) FROM t".to_string(), "z,b,\u{e4},A"),
+        ("SELECT string_agg(x::text, ',' ORDER BY x) FROM t WHERE x IN (SELECT x FROM t WHERE x > 'b')".to_string(), "z"),
+    ] {
+        assert_eq!(text(&mut s, &sql), wanted, "{sql}");
+    }
     // The index orders by the collation too, and still finds values that differ only in case.
     execute(&mut s, "CREATE UNIQUE INDEX ON t(x)");
     assert_eq!(failure(&mut s, "INSERT INTO t VALUES ('\u{c4}')").split(' ').next(), Some("23505"));

@@ -484,8 +484,10 @@ impl Lquery {
 enum Search {
     Label(Pattern),
     Not(Box<Search>),
-    And(Box<Search>, Box<Search>),
-    Or(Box<Search>, Box<Search>),
+    /// The terms of a chain, left to right. A chain in the first place is merged into the one around it,
+    /// so a flat chain of any length is one level of the tree.
+    And(Vec<Search>),
+    Or(Vec<Search>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -520,21 +522,35 @@ impl SearchParser<'_> {
     }
 
     fn any_of(&mut self) -> Result<Search> {
-        let mut left = self.all_of()?;
+        let first = self.all_of()?;
+        if self.operator()? != Some('|') {
+            return Ok(first);
+        }
+        let mut terms = match first {
+            Search::Or(terms) => terms,
+            other => vec![other],
+        };
         while self.operator()? == Some('|') {
             self.rest.next();
-            left = Search::Or(Box::new(left), Box::new(self.all_of()?));
+            terms.push(self.all_of()?);
         }
-        Ok(left)
+        Ok(Search::Or(terms))
     }
 
     fn all_of(&mut self) -> Result<Search> {
-        let mut left = self.operand(0)?;
+        let first = self.operand(0)?;
+        if self.operator()? != Some('&') {
+            return Ok(first);
+        }
+        let mut terms = match first {
+            Search::And(terms) => terms,
+            other => vec![other],
+        };
         while self.operator()? == Some('&') {
             self.rest.next();
-            left = Search::And(Box::new(left), Box::new(self.operand(0)?));
+            terms.push(self.operand(0)?);
         }
-        Ok(left)
+        Ok(Search::And(terms))
     }
 
     fn operand(&mut self, negations: usize) -> Result<Search> {
@@ -582,8 +598,7 @@ impl SearchParser<'_> {
         if out.label.chars().count() > MAX_LABEL_CHARS {
             return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "operand is too long"));
         }
-        // PostgreSQL addresses each operand with 16 bits. This also bounds the height of the tree that a
-        // chain of operators builds, which is written, matched and dropped recursively.
+        // PostgreSQL addresses each operand with 16 bits.
         if self.operand_bytes >= usize::from(u16::MAX) {
             return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "value is too big"));
         }
@@ -597,8 +612,8 @@ impl Search {
         match self {
             Search::Label(p) => labels.iter().any(|l| p.matches(l)),
             Search::Not(s) => !s.matches(labels),
-            Search::And(a, b) => a.matches(labels) && b.matches(labels),
-            Search::Or(a, b) => a.matches(labels) || b.matches(labels),
+            Search::And(terms) => terms.iter().all(|t| t.matches(labels)),
+            Search::Or(terms) => terms.iter().any(|t| t.matches(labels)),
         }
     }
 
@@ -617,17 +632,29 @@ impl Search {
                     out.push_str(" )");
                 }
             }
-            Search::And(a, b) => {
-                a.write(out, false);
-                out.push_str(" & ");
-                b.write(out, false);
+            Search::And(terms) => {
+                for (i, term) in terms.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(" & ");
+                    }
+                    term.write(out, false);
+                }
             }
-            Search::Or(a, b) => {
-                out.push_str(if bare { "" } else { "( " });
-                a.write(out, false);
-                out.push_str(" | ");
-                b.write(out, false);
-                out.push_str(if bare { "" } else { " )" });
+            // As PostgreSQL prints its left-deep tree: each `|` but a bare outermost one has parentheses.
+            Search::Or(terms) => {
+                let pairs = terms.len().saturating_sub(1);
+                for _ in 0..pairs - usize::from(bare && pairs > 0) {
+                    out.push_str("( ");
+                }
+                for (i, term) in terms.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(" | ");
+                    }
+                    term.write(out, false);
+                    if i > 0 && !(bare && i == pairs) {
+                        out.push_str(" )");
+                    }
+                }
             }
         }
     }
@@ -849,6 +876,24 @@ mod tests {
         }
     }
 
+    /// The longest chains PostgreSQL 18.6 accepts, with the lengths it prints for 5000 terms.
+    #[test]
+    fn long_flat_search_chains_need_no_deep_stack() {
+        let small = std::thread::Builder::new().stack_size(1 << 20).spawn(|| {
+            for (operator, length) in [("&", 19997), ("|", 39989)] {
+                let chain = |terms: usize| format!("a{}", format!("{operator}a").repeat(terms - 1));
+                assert_eq!(Ltxtquery::parse(&chain(5000)).unwrap().to_text().len(), length);
+                let query = Ltxtquery::parse(&chain(32768)).unwrap();
+                assert!(query.matches("a"));
+                assert!(!query.matches("b"));
+                assert_eq!(query.clone(), query);
+                assert!(!query.to_text().is_empty());
+                assert_eq!(Ltxtquery::parse(&chain(32769)).unwrap_err().message, "value is too big");
+            }
+        });
+        small.expect("thread").join().expect("no overflow");
+    }
+
     #[test]
     fn search_text() {
         for (query, wanted) in [
@@ -856,6 +901,12 @@ mod tests {
             ("!a & !!b", "!a & !( !b )"),
             ("a|b&c|d", "( a | b & c ) | d"),
             ("!(a&b)", "!( a & b )"),
+            ("a|b|c", "( a | b ) | c"),
+            ("(a|b)|c|(d|e)", "( ( a | b ) | c ) | ( d | e )"),
+            ("a|(b|c)", "a | ( b | c )"),
+            ("(a&b)&c&(d&e)", "a & b & c & d & e"),
+            ("!(a|b|c)&d|e&f&g", "!( ( a | b ) | c ) & d | e & f & g"),
+            ("((a|b))|(c)|d", "( ( a | b ) | c ) | d"),
         ] {
             assert_eq!(Ltxtquery::parse(query).unwrap().to_text(), wanted);
         }

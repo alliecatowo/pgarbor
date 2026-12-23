@@ -140,14 +140,19 @@ pub fn schema_already_exists(name: &str) -> PgError {
     PgError::new(SqlState::DUPLICATE_SCHEMA, format!("schema \"{name}\" already exists"))
 }
 
+/// 23505 of the unique index `index` of the system catalog `table`; `detail` names the key.
+pub fn catalog_key_exists(table: &str, index: &str, detail: String) -> PgError {
+    PgError::new(SqlState::UNIQUE_VIOLATION, format!("duplicate key value violates unique constraint \"{index}\""))
+        .with_detail(detail)
+        .with_table("pg_catalog", table)
+        .with_constraint(index)
+}
+
 /// 23505 for `CREATE SCHEMA name` when another transaction committed the name while this statement
 /// waited for the catalog lock. PG checks the name against the statement's snapshot before it inserts
 /// the `pg_namespace` row, so the clash surfaces at the unique index, not as 42P06.
 pub fn schema_name_committed_while_waiting(name: &str) -> PgError {
-    PgError::new(SqlState::UNIQUE_VIOLATION, "duplicate key value violates unique constraint \"pg_namespace_nspname_index\"")
-        .with_detail(format!("Key (nspname)=({name}) already exists."))
-        .with_table("pg_catalog", "pg_namespace")
-        .with_constraint("pg_namespace_nspname_index")
+    catalog_key_exists("pg_namespace", "pg_namespace_nspname_index", format!("Key (nspname)=({name}) already exists."))
 }
 
 /// [`schema_name_committed_while_waiting`] for a name in `pg_type` (tables, views and types, which

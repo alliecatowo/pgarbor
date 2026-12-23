@@ -11,6 +11,7 @@ use crate::builtin::{BOOTSTRAP_SUPERUSER, PG_CATALOG_NAMESPACE};
 use crate::ddl::ext_spec::{AlterExt, ExtDdl, QName, TsArg, TsMapping, TsOptionValue};
 use crate::ddl::spec::{ExprRewriter, NameChange};
 use crate::env::CatalogEnv;
+use crate::errors;
 use crate::model::ext::{TsConfig, TsDict};
 use crate::model::{DropBehavior, ExtObject, ObjClass, ObjectAddress};
 use crate::ownership::Written;
@@ -447,16 +448,6 @@ fn address(oid: Oid) -> ObjectAddress {
     ObjectAddress::new(ObjClass::TsConfig, oid)
 }
 
-fn duplicate(index: &str, table: &str, detail: String) -> PgError {
-    PgError::new(
-        SqlState::UNIQUE_VIOLATION,
-        format!("duplicate key value violates unique constraint \"{index}\""),
-    )
-    .with_detail(detail)
-    .with_table("pg_catalog", table)
-    .with_constraint(index)
-}
-
 fn token_ids(parser: Oid, tokens: &[String]) -> Result<Vec<(&str, i32)>> {
     if parser != DEFAULT_PARSER {
         return Err(PgError::unimplemented(
@@ -543,9 +534,9 @@ impl CatalogTxn<'_> {
             }
         };
         if env.ts_config_in_namespace(ns, &name.name).is_some() {
-            return Err(duplicate(
-                "pg_ts_config_cfgname_index",
+            return Err(errors::catalog_key_exists(
                 "pg_ts_config",
+                "pg_ts_config_cfgname_index",
                 format!("Key (cfgname, cfgnamespace)=({}, {ns}) already exists.", name.name),
             ));
         }
@@ -593,9 +584,9 @@ impl CatalogTxn<'_> {
                     .collect::<Result<Vec<_>>>()?;
                 for (_, id) in tokens {
                     if !overwrite && config.mappings.contains_key(&id) {
-                        return Err(duplicate(
-                            "pg_ts_config_map_index",
+                        return Err(errors::catalog_key_exists(
                             "pg_ts_config_map",
+                            "pg_ts_config_map_index",
                             format!(
                                 "Key (mapcfg, maptokentype, mapseqno)=({}, {id}, 1) already exists.",
                                 config.oid
@@ -722,9 +713,9 @@ impl CatalogTxn<'_> {
         env.build_ts_dictionary(template, &options)?;
         let options = serialize(&options)?;
         if env.ts_dict_in_namespace(ns, &name.name).is_some() {
-            return Err(duplicate(
-                "pg_ts_dict_dictname_index",
+            return Err(errors::catalog_key_exists(
                 "pg_ts_dict",
+                "pg_ts_dict_dictname_index",
                 format!("Key (dictname, dictnamespace)=({}, {ns}) already exists.", name.name),
             ));
         }

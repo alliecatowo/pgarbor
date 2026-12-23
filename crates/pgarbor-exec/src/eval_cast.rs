@@ -183,7 +183,7 @@ fn call_cast_function(cx: &mut ExecContext, plan: &CastPlan, proc: Oid, value: D
     let mut args = vec![value, Datum::Int4(plan.to.typmod), Datum::Bool(plan.context == CastContext::Explicit)];
     args.truncate(types.len());
     let result = TypeId::of(pgarbor_types::registry::base_type(&cx.se.env, plan.to.oid));
-    Ok(crate::plfunc::call_user_function(cx, proc, args, types, result, false)?.into_scalar())
+    Ok(crate::plfunc::call_user_function(cx, proc, args, types, result, false, 0)?.into_scalar())
 }
 
 /// Plan and apply the cast of one value in `context` (an operation the binder made no Cast node for).

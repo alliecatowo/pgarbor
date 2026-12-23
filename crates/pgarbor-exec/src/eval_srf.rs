@@ -72,13 +72,13 @@ pub fn open_srf_desc(
                 if f.volatility == pgarbor_catalog::model::FuncVolatility::Volatile {
                     cx.stmt.view = None;
                 }
-                let iter = crate::internal_fn::open_set(&*cx, &f, &args, &arg_types, result_type);
+                let iter = crate::internal_fn::open_set(&*cx, &f, &args, &arg_types, result_type, call.input_collation);
                 cx.stmt.view = caller_view;
                 iter
             });
         }
         ex.cx.stmt.record_desc = record_desc.map(<[(String, TypeId)]>::to_vec);
-        let out = crate::plfunc::call_checked_function(&mut *ex.cx, f, args, arg_types, result_type, call.retset, false);
+        let out = crate::plfunc::call_checked_function(&mut *ex.cx, f, args, arg_types, result_type, call.retset, false, call.input_collation);
         // Not every language reads it, and it must not reach a later call.
         ex.cx.stmt.record_desc = None;
         return Ok(values_iter(out?.into_set()));

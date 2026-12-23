@@ -703,10 +703,18 @@ fn probe_arbiters(
                 crate::exclusion::check_newest_visible(ex, td, entry.rowid)?;
                 return Ok(Probe::Done(Some(ConflictRow { index: idx.oid, rowid: entry.rowid, row: Vec::new(), changed: false })));
             };
-            return Ok(match conflicting_row(ex, td, idx, entry.rowid, None, mode)? {
-                Some(c) if compared::same_key(ex, idx, row, &c.row)? => Probe::Done(Some(c)),
-                _ => Probe::Again,
-            });
+            let row_key = rowstore::row_key(td.oid, entry.rowid);
+            let held = ex.txn().holds_key(&row_key);
+            if let Some(c) = conflicting_row(ex, td, idx, entry.rowid, None, mode)? {
+                if compared::same_key(ex, idx, row, &c.row)? {
+                    return Ok(Probe::Done(Some(c)));
+                }
+            }
+            // The insert has nothing to do with the row any more, and may have to wait for others now.
+            if !held {
+                ex.txn().release_key(&row_key)?;
+            }
+            return Ok(Probe::Again);
         }
         // The probe does not depend on the rowid (unique entries without a NULL have no suffix), so
         // a placeholder rowid 0 is fine for the proposed row, which has none yet.

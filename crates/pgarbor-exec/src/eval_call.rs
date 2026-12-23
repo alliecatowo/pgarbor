@@ -348,10 +348,8 @@ pub(crate) fn call_support_proc(
     }
     let f = ex.cx.se.env.snapshot().function(proc).cloned();
     let f = f.ok_or_else(|| PgError::internal(format!("cache lookup failed for function {proc}")))?;
-    ex.cx.stmt.call_collation = collation;
-    let out = crate::plfunc::call_checked_function(&mut *ex.cx, f, args.to_vec(), arg_types.to_vec(), result_type, false, false);
-    ex.cx.stmt.call_collation = 0;
-    out.map(|o| o.into_scalar())
+    crate::plfunc::call_checked_function(&mut *ex.cx, f, args.to_vec(), arg_types.to_vec(), result_type, false, false, collation)
+        .map(|o| o.into_scalar())
 }
 
 /// An argument PG would have folded to a constant at plan time: a literal, possibly cast, or an
@@ -370,11 +368,8 @@ pub fn eval_func_call(ex: &mut Executor, f: &FuncCallExpr, result_type: TypeId, 
     if f.func >= FIRST_USER_OID {
         let (args, arg_types) = eval_args(ex, &f.args, row)?;
         let const_args = f.args.iter().all(is_constant_arg);
-        ex.cx.stmt.call_collation = f.input_collation;
-        let out = crate::plfunc::call_user_function_shaped(&mut *ex.cx, f.func, args, arg_types, result_type, false, const_args);
-        // Nothing took it if the call was refused.
-        ex.cx.stmt.call_collation = 0;
-        return out.map(|o| o.into_scalar());
+        return crate::plfunc::call_user_function_shaped(&mut *ex.cx, f.func, args, arg_types, result_type, false, const_args, f.input_collation)
+            .map(|o| o.into_scalar());
     }
     if f.func == crate::partition::SATISFIES_HASH_PARTITION {
         let (args, arg_types) = eval_args(ex, &f.args, row)?;
@@ -449,7 +444,7 @@ pub fn eval_op(ex: &mut Executor, o: &OpExpr, result_type: TypeId, row: &[Datum]
         if o.op.strict && args.iter().any(|a| a.is_null()) {
             return Ok(Datum::Null);
         }
-        return crate::plfunc::call_user_function(&mut *ex.cx, o.op.proc, args, arg_types, result_type, false)
+        return crate::plfunc::call_user_function(&mut *ex.cx, o.op.proc, args, arg_types, result_type, false, o.op.collation)
             .map(|o| o.into_scalar());
     }
     let handle = resolve_handle(ex, o.op.proc, &o.op.name)?;
@@ -464,7 +459,7 @@ pub fn call_operator(ex: &mut Executor, op: &OpRef, args: &[Datum], arg_types: &
         if op.strict && args.iter().any(|a| a.is_null()) {
             return Ok(Datum::Null);
         }
-        return crate::plfunc::call_user_function(&mut *ex.cx, op.proc, args.to_vec(), arg_types.to_vec(), result_type, false)
+        return crate::plfunc::call_user_function(&mut *ex.cx, op.proc, args.to_vec(), arg_types.to_vec(), result_type, false, op.collation)
             .map(|o| o.into_scalar());
     }
     let handle = resolve_handle(ex, op.proc, &op.name)?;
