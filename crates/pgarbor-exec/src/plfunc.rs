@@ -552,6 +552,8 @@ pub fn call_sql_function(
     let folded = const_args && f.volatility == FuncVolatility::Immutable;
     let early_analysis = !folded && f.kind != FuncKind::Procedure && analyzed_by_inlining(f, &stmts);
     let names: Vec<String> = in_params(f).iter().map(|a| a.name.clone()).collect();
+    // A SQL-standard body was analyzed when the function was created, so the caller's collation is not its own.
+    let collation = if f.sql_body.is_some() { 0 } else { collation };
     let hook: Rc<dyn PlVarHook> = Rc::new(SqlFnHook { fname: f.name.clone(), names, types: arg_types.to_vec(), collation });
     let n = stmts.len();
     let mut inline = false;
