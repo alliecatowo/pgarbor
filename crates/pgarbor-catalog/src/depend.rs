@@ -814,7 +814,14 @@ fn derive_ext(snapshot: &CatalogSnapshot, e: &ExtObject, out: &mut Vec<DepEntry>
         }
         // A built-in routine depends on nothing that can be dropped.
         ExtObject::BuiltinSchemaAcl(_) | ExtObject::BuiltinObjectAcl(_) => {}
-        ExtObject::BuiltinRoutineAcl(_) | ExtObject::DroppedBuiltin(_) | ExtObject::BuiltinNamed(_) => {}
+        ExtObject::BuiltinRoutineAcl(_) | ExtObject::DroppedBuiltin(_) => {}
+        // PG `changeDependencyFor`: a pinned object moved out of a pinned schema starts to depend on the new one.
+        ExtObject::BuiltinNamed(b) => {
+            if b.namespace != crate::builtin::PG_CATALOG_NAMESPACE {
+                let class = if b.family { ObjClass::OpFamily } else { ObjClass::OpClass };
+                push(out, ObjectAddress::new(class, b.oid), ObjectAddress::namespace(b.namespace), DepType::Normal);
+            }
+        }
         // Removed with the relation (`CatalogTxn::remove`).
         ExtObject::TypeAcl(_) | ExtObject::BuiltinRelationAcl(_) => {}
         ExtObject::RoleSetting(_) => {}
