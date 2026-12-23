@@ -56,7 +56,7 @@ use std::collections::HashSet;
 use pgarbor_catalog::ddl::common::{is_system_column_name, validate_column_specs};
 use pgarbor_catalog::ddl::spec::{
     ColumnSpec, ConstraintSpec, ConstraintSpecKind, CreateTableSpec, GeneratedSpec, IdentitySpec, LikeClauseParts, LikeComment,
-    SerialKind,
+    PartitionKeySpec, SerialKind,
 };
 use pgarbor_catalog::errors;
 use pgarbor_catalog::model::{GeneratedKind, IdentityKind, Persistence, RelKind};
@@ -324,6 +324,11 @@ fn bind_create_table_plain(b: &mut Binder, ct: &CreateTable) -> Result<BoundStat
         let key = ddl_partition::bind_partition_by(b, by, &scope, &columns, &hierarchy, &layout);
         b.scopes.pop();
         spec.extra.partition_key = Some(key?);
+    }
+    // DefineRelation checks the partition key of each unique key before the REFERENCES targets are resolved
+    // (PostgreSQL resolves those after the table is defined), so that error comes first.
+    if let Some(key) = &spec.extra.partition_key {
+        check_unique_keys_cover_partition_key(&constraints, key, &table)?;
     }
     for fk in [false, true] {
         for p in pending.iter().filter(|p| !p.is_key() && p.is_foreign_key() == fk) {
@@ -804,6 +809,31 @@ fn pending_constraints<'a>(
         out.sort_by_key(|p| p.pos);
     }
     out
+}
+
+/// Every PRIMARY KEY and UNIQUE constraint of a partitioned table names each partition key column (the
+/// catalog's `check_partitioned_unique` makes the same check for every index; this is the early copy that
+/// keeps CREATE TABLE's order). Expression keys are left to the catalog check.
+fn check_unique_keys_cover_partition_key(constraints: &[ConstraintSpec], key: &PartitionKeySpec, table: &str) -> Result<()> {
+    for c in constraints {
+        let (what, columns) = match &c.kind {
+            ConstraintSpecKind::PrimaryKey { columns, .. } => ("PRIMARY KEY", columns),
+            ConstraintSpecKind::Unique { columns, .. } => ("UNIQUE", columns),
+            _ => continue,
+        };
+        for column in key.items.iter().filter_map(|item| item.column.as_ref()) {
+            if !columns.contains(column) {
+                return Err(PgError::new(
+                    SqlState::FEATURE_NOT_SUPPORTED,
+                    "unique constraint on partitioned table must include all partitioning columns",
+                )
+                .with_detail(format!(
+                    "{what} constraint on table \"{table}\" lacks column \"{column}\" which is part of the partition key."
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// PRIMARY KEY and UNIQUE constraints (`transformIndexConstraints`); errors point at the constraint.

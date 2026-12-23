@@ -145,3 +145,17 @@ fn a_schema_qualified_column_reference_in_a_table_expression_reads_that_table() 
     json_ok(c.sql("main", "INSERT INTO t(a) VALUES (2)"));
     assert_eq!(c.rows("main", "SELECT a, b FROM t"), json!([[2, 4]]));
 }
+
+#[test]
+fn a_partitioned_unique_key_error_comes_before_a_missing_reference_target() {
+    let c = Cli::new();
+    c.init();
+    let out = c.sql("main", "CREATE TABLE p(a int REFERENCES nope, b int PRIMARY KEY) PARTITION BY RANGE(a)");
+    code(&out, 1);
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        report["statements"][0]["error"]["message"],
+        "unique constraint on partitioned table must include all partitioning columns",
+        "{report}"
+    );
+}
