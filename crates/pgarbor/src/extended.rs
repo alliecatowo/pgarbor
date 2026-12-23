@@ -485,6 +485,23 @@ mod tests {
     }
 
     #[test]
+    fn zero_move_on_a_row_reports_it_without_moving() {
+        // PG PerformPortalFetch: `MOVE FORWARD 0` on a NO SCROLL cursor sitting on a row gives MOVE 1.
+        let db = Database::in_memory().unwrap();
+        let mut s = db.session("main", SessionOptions::default()).unwrap();
+        assert!(s.simple_query_raw("BEGIN").error.is_none());
+        s.parse("s", "SELECT g FROM generate_series(1, 3) g", &[]).unwrap();
+        s.bind("p", "s", &[], &[], &[]).unwrap();
+        let first = s.execute("p", 1).unwrap();
+        assert_eq!(first.rows, vec![vec![Some(b"1".to_vec())]]);
+        let moved = s.simple_query_raw("MOVE FORWARD 0 FROM p");
+        assert!(moved.error.is_none(), "{:?}", moved.error.as_ref().map(|e| e.message.clone()));
+        assert_eq!(moved.statements[0].result.tag(), "MOVE 1");
+        let rest = s.execute("p", 0).unwrap();
+        assert_eq!(rest.rows, vec![vec![Some(b"2".to_vec())], vec![Some(b"3".to_vec())]]);
+    }
+
+    #[test]
     fn parse_rejects_multiple_commands() {
         let db = Database::in_memory().unwrap();
         let mut s = db.session("main", SessionOptions::default()).unwrap();
