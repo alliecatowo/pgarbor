@@ -344,7 +344,9 @@ impl ScriptSplitter {
         let mut items = Vec::new();
         let mut consumed_chars = 0usize;
         for semi in semis {
-            let prefix: String = self.buf.chars().take(semi).skip(consumed_chars).collect();
+            let mut prefix: String = self.buf.chars().take(semi).skip(consumed_chars).collect();
+            // `\;` is psql's own statement separator: the backslash is not part of the statement.
+            if prefix.ends_with('\\') { prefix.pop(); }
             let (_, _, _, meaningful) = lex(&prefix);
             if meaningful {
                 let sql = prefix.trim().to_owned();
@@ -465,6 +467,13 @@ mod tests {
         // Inside a comment or a string a backslash is text.
         let items = split_script("/* a\n\\restrict k\n*/ select '\n\\echo';").expect("valid script");
         assert_eq!(items.len(), 1);
+    }
+
+    #[test]
+    fn a_backslash_semicolon_separates_statements_without_its_backslash() {
+        let items = split_script("select 1 as a \\; select 2 as b;\n").expect("valid script");
+        let texts: Vec<_> = items.iter().map(|i| i.text.as_str()).collect();
+        assert_eq!(texts, ["select 1 as a", "select 2 as b"], "{items:?}");
     }
 
     #[test]

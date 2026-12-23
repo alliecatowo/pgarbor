@@ -132,3 +132,13 @@ fn gdesc_lists_columns_without_running_the_statement() {
     assert_eq!(out, " Column |  Type   \n--------+---------\n a      | integer\n bb     | text\n(2 rows)\n\nnext\nThe command has no result, or the result has no columns.\n  Column  |  Type   \n----------+---------\n ?column? | integer\n(1 row)\n\n");
     assert_eq!(err, "ERROR:  column \"nope\" does not exist\nLINE 1: select nope \n               ^\n");
 }
+
+/// `\;` inside a line separates statements, each with its own result; the expected bytes are
+/// psql 18.6's for the same input.
+#[test]
+fn backslash_semicolon_runs_each_part_with_its_own_result() {
+    let (code, out, err) = shell("select 1 as a \\; select 2 as b;\nselect 3 \\; select 4 \\g\n\\echo done\n");
+    assert_eq!(code, 0);
+    assert_eq!(out, " a \n---\n 1\n(1 row)\n\n b \n---\n 2\n(1 row)\n\n ?column? \n----------\n        3\n(1 row)\n\n ?column? \n----------\n        4\n(1 row)\n\ndone\n");
+    assert_eq!(err, "");
+}

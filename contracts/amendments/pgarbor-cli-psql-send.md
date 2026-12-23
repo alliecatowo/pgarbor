@@ -14,3 +14,5 @@ Changes `sql_script::ItemKind` and `cmd/shell` (both CONTRACT).
 - `exec` and `import` accept a plain `\g` (the same as `;`) and refuse the other send commands
   with unimplemented (CLI-09), since they have no result sinks.
 - `ShellSettings.previous_query` holds the last query sent, for an empty send command.
+- `\;` inside a line is psql's own statement separator: the statement before it runs as its own
+  item, and the backslash is not part of the SQL.
