@@ -390,3 +390,117 @@ fn a_validator_rejects_an_action_before_a_later_one_is_applied() {
     expect(&mut s, "ALTER FOREIGN TABLE t ALTER a OPTIONS (DROP nosuch), OPTIONS (ADD bad '1')", "42704", "option \"nosuch\" not found");
     assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_foreign_table WHERE ftoptions IS NULL"), ["1"]);
 }
+
+/// A validator may run statements of its own. What is stored is the option list it accepted, on the
+/// object as it was looked up, or nothing if the validator changed that object. Results from PostgreSQL
+/// 18.6.
+#[test]
+fn a_validator_that_changes_the_object_stops_the_statement() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db);
+    run(
+        &mut s,
+        "CREATE FUNCTION uval(text[], oid) RETURNS void LANGUAGE plpgsql AS $$ DECLARE stmt text; BEGIN
+           IF $1 @> ARRAY['a=1', 'b=1'] THEN RAISE EXCEPTION 'a and b'; END IF;
+           FOREACH stmt IN ARRAY $1 LOOP
+             IF stmt LIKE 'run=%' THEN EXECUTE substr(stmt, 5); END IF;
+             IF stmt = 'a=1' THEN ALTER SERVER us OPTIONS (ADD b '1'); END IF;
+           END LOOP;
+         END $$;
+         CREATE FOREIGN DATA WRAPPER uw VALIDATOR uval;
+         CREATE SERVER us VERSION '3' FOREIGN DATA WRAPPER uw;
+         CREATE USER MAPPING FOR public SERVER us",
+    );
+    let changed = "attempted to update invisible tuple";
+    expect(&mut s, "ALTER SERVER us OPTIONS (ADD a '1')", "55000", changed);
+    // A write counts even when it stores what was there.
+    for nested in [
+        "ALTER SERVER us VERSION ''3''",
+        "ALTER SERVER us RENAME TO us2",
+        "GRANT USAGE ON FOREIGN SERVER us TO pg_monitor",
+        "DROP SERVER us CASCADE",
+    ] {
+        expect(&mut s, &format!("ALTER SERVER us OPTIONS (ADD run '{nested}')"), "55000", changed);
+    }
+    let mapping = "ALTER USER MAPPING FOR public SERVER us OPTIONS";
+    expect(&mut s, &format!("{mapping} (ADD run 'ALTER USER MAPPING FOR public SERVER us OPTIONS (ADD x ''1'')')"), "55000", changed);
+    expect(&mut s, &format!("{mapping} (ADD run 'DROP USER MAPPING FOR public SERVER us')"), "55000", changed);
+    let wrapper = "ALTER FOREIGN DATA WRAPPER uw OPTIONS (ADD run 'ALTER FOREIGN DATA WRAPPER uw OPTIONS (ADD x ''1'')')";
+    expect(&mut s, wrapper, "55000", changed);
+    assert_eq!(rows(&mut s, "SELECT srvname, srvversion, srvoptions::text, srvacl::text FROM pg_foreign_server"), ["us|3|NULL|NULL"]);
+    assert_eq!(rows(&mut s, "SELECT umoptions::text FROM pg_user_mapping"), ["NULL"]);
+    assert_eq!(rows(&mut s, "SELECT fdwoptions::text FROM pg_foreign_data_wrapper"), ["NULL"]);
+
+    // Changes that are undone, or are to something else, do not matter, and no check runs again.
+    for (nested, stored) in [
+        ("COMMENT ON SERVER us IS ''c''", "COMMENT ON SERVER us IS 'c'"),
+        ("DO $d$ BEGIN ALTER SERVER us VERSION ''9''; RAISE ''z''; EXCEPTION WHEN OTHERS THEN END $d$",
+            "DO $d$ BEGIN ALTER SERVER us VERSION '9'; RAISE 'z'; EXCEPTION WHEN OTHERS THEN END $d$"),
+        ("SET LOCAL ROLE pg_monitor", "SET LOCAL ROLE pg_monitor"),
+        ("ALTER FOREIGN DATA WRAPPER uw NO VALIDATOR", "ALTER FOREIGN DATA WRAPPER uw NO VALIDATOR"),
+    ] {
+        run(&mut s, &format!("ALTER SERVER us OPTIONS (ADD run '{nested}')"));
+        assert_eq!(
+            rows(&mut s, "SELECT option_value, srvversion FROM pg_foreign_server, pg_options_to_table(srvoptions)"),
+            [format!("{stored}|3")]
+        );
+        run(&mut s, "ALTER FOREIGN DATA WRAPPER uw NO VALIDATOR; ALTER SERVER us OPTIONS (DROP run); ALTER FOREIGN DATA WRAPPER uw VALIDATOR uval");
+    }
+}
+
+/// The name is looked up before the validator runs; one it takes meanwhile fails at the unique index of
+/// the catalog, IF NOT EXISTS or not. Results from PostgreSQL 18.6.
+#[test]
+fn a_validator_that_takes_the_name_stops_the_statement() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db);
+    run(
+        &mut s,
+        "CREATE FUNCTION uval(text[], oid) RETURNS void LANGUAGE plpgsql AS $$ BEGIN
+           IF $1[1] LIKE 'run=%' THEN EXECUTE substr($1[1], 5); END IF;
+         END $$;
+         CREATE FOREIGN DATA WRAPPER uw VALIDATOR uval;
+         CREATE SERVER us FOREIGN DATA WRAPPER uw",
+    );
+    let server = rows(&mut s, "SELECT oid FROM pg_foreign_server").remove(0);
+    for (sql, index, detail) in [
+        ("CREATE SERVER n FOREIGN DATA WRAPPER uw OPTIONS (run 'CREATE SERVER n FOREIGN DATA WRAPPER uw')",
+            "pg_foreign_server_name_index", "Key (srvname)=(n) already exists.".to_string()),
+        ("CREATE SERVER IF NOT EXISTS n FOREIGN DATA WRAPPER uw OPTIONS (run 'CREATE SERVER n FOREIGN DATA WRAPPER uw')",
+            "pg_foreign_server_name_index", "Key (srvname)=(n) already exists.".to_string()),
+        ("CREATE USER MAPPING IF NOT EXISTS FOR public SERVER us OPTIONS (run 'CREATE USER MAPPING FOR public SERVER us')",
+            "pg_user_mapping_user_server_index", format!("Key (umuser, umserver)=(0, {server}) already exists.")),
+        ("CREATE FOREIGN DATA WRAPPER w2 VALIDATOR uval OPTIONS (run 'CREATE FOREIGN DATA WRAPPER w2')",
+            "pg_foreign_data_wrapper_name_index", "Key (fdwname)=(w2) already exists.".to_string()),
+    ] {
+        let e = s.simple_query(sql).err().unwrap_or_else(|| panic!("{sql}: no error"));
+        assert_eq!(e.sqlstate.code(), "23505", "{sql}");
+        assert_eq!(e.message, format!("duplicate key value violates unique constraint \"{index}\""), "{sql}");
+        assert_eq!((e.detail, e.constraint), (Some(detail), Some(index.to_string())), "{sql}");
+    }
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_foreign_server, pg_foreign_data_wrapper"), ["1"]);
+    // The server is the one the statement looked up, whatever its name is now.
+    run(&mut s, "CREATE USER MAPPING FOR public SERVER us OPTIONS (run 'ALTER SERVER us RENAME TO us3')");
+    assert_eq!(rows(&mut s, "SELECT srvname FROM pg_user_mappings"), ["us3"]);
+}
+
+/// The warning about a new validator comes before anything that validator says. Results from PostgreSQL
+/// 18.6.
+#[test]
+fn the_warning_about_a_new_validator_precedes_its_call() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db);
+    run(
+        &mut s,
+        "CREATE FUNCTION uval(text[], oid) RETURNS void LANGUAGE plpgsql AS $$ BEGIN RAISE NOTICE 'called'; END $$;
+         CREATE FOREIGN DATA WRAPPER uw",
+    );
+    let out = s.simple_query("ALTER FOREIGN DATA WRAPPER uw VALIDATOR uval OPTIONS (ADD a '1')").expect("alter");
+    assert_eq!(
+        out.iter().flat_map(|o| &o.notices).map(|n| n.message.as_str()).collect::<Vec<_>>(),
+        [
+            "changing the foreign-data wrapper validator can cause the options for dependent objects to become invalid",
+            "called",
+        ]
+    );
+}

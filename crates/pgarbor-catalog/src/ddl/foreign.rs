@@ -4,9 +4,9 @@
 //! dependency graph: a server depends on its wrapper, a user mapping on its server.
 //!
 //! OPTIONS lists are checked by the validator of the wrapper. `postgresql_fdw_validator` is builtin and
-//! runs here. A validator made with CREATE FUNCTION can only run in the executor, so the executor asks for
-//! it first ([`CatalogTxn::foreign_option_check`], which makes every check PostgreSQL makes before the call)
-//! and then runs the statement.
+//! runs here. A validator made with CREATE FUNCTION can only run in the executor, so [`CatalogTxn::run_foreign`]
+//! stops after the checks PostgreSQL makes before the call and returns the finished row. The executor makes the
+//! call and stores that row with [`CatalogTxn::store_foreign`]; nothing is looked up again.
 use crate::acl::{self, aclnewowner, AclObject, RoleGraph};
 use crate::ddl::ext_operator::{func_rettype, lookup_func_exact};
 use crate::ddl::ext_spec::{AlterExt, QName};
@@ -108,18 +108,39 @@ pub struct OptionCheck {
     pub catalog: Oid,
 }
 
-/// The row a CREATE or ALTER would store, with everything checked but a user-defined validator.
-struct Prepared {
+/// The row a CREATE or ALTER stores, with everything checked but a user-defined validator.
+#[derive(Clone, Debug)]
+pub struct ForeignChange {
     object: ExtObject,
     created: bool,
-    check: Option<OptionCheck>,
-    warnings: Vec<PgError>,
+    /// The call that must succeed before the row is stored.
+    pub check: Option<OptionCheck>,
 }
 
-enum Outcome {
-    Store(Box<Prepared>),
-    /// IF NOT EXISTS found the object.
-    Skip(PgError),
+impl ForeignChange {
+    /// The catalog key of the row an ALTER replaces.
+    pub fn replaced_key(&self) -> Option<Vec<u8>> {
+        (!self.created).then(|| crate::persist::keys::object_key(ObjKind::Ext, self.object.oid()))
+    }
+
+    /// 23505 if the object to create has been created since its name was looked up.
+    fn check_still_free(&self, snap: &CatalogSnapshot) -> Result<()> {
+        let (table, index, key) = match &self.object {
+            ExtObject::ForeignDataWrapper(w) if snap.foreign_wrapper_by_name(&w.name).is_some() => {
+                ("pg_foreign_data_wrapper", "pg_foreign_data_wrapper_name_index", format!("(fdwname)=({})", w.name))
+            }
+            ExtObject::ForeignServer(s) if snap.foreign_server_by_name(&s.name).is_some() => {
+                ("pg_foreign_server", "pg_foreign_server_name_index", format!("(srvname)=({})", s.name))
+            }
+            ExtObject::UserMapping(m) if snap.user_mapping(m.user, m.server).is_some() => (
+                "pg_user_mapping",
+                "pg_user_mapping_user_server_index",
+                format!("(umuser, umserver)=({}, {})", m.user, m.server),
+            ),
+            _ => return Ok(()),
+        };
+        Err(errors::catalog_key_exists(table, index, format!("Key {key} already exists.")))
+    }
 }
 
 fn undefined(message: String) -> PgError {
@@ -329,64 +350,45 @@ pub(crate) fn check_options(
 }
 
 impl<'a> CatalogTxn<'a> {
-    /// Run one statement. The caller has already made the call [`Self::foreign_option_check`] asks for.
-    pub fn run_foreign(&mut self, stmt: &ForeignDdl) -> Result<()> {
-        match stmt {
-            ForeignDdl::DropMapping { if_exists, user, server } => return self.drop_user_mapping(*if_exists, user, server),
-            ForeignDdl::Alter { kind, name, action } => return self.alter_foreign(*kind, name, action),
-            ForeignDdl::Drop { kind, if_exists, names, cascade } => {
-                return self.drop_foreign(*kind, *if_exists, names, *cascade);
-            }
-            ForeignDdl::TableOptions { foreign, if_exists, table, changes } => {
-                return self.alter_foreign_options(*foreign, *if_exists, table, changes);
-            }
-            _ => {}
+    /// Run one statement, up to the call of a user-defined validator if it needs one. Then the change is
+    /// returned and still has to be [stored](Self::store_foreign).
+    pub fn run_foreign(&mut self, stmt: &ForeignDdl) -> Result<Option<ForeignChange>> {
+        match self.prepare_foreign(stmt)? {
+            Some(change) if change.check.is_none() => self.store_foreign(change).map(|()| None),
+            pending => Ok(pending),
         }
-        let prepared = match self.prepare_foreign(stmt)? {
-            Some(Outcome::Store(p)) => p,
-            Some(Outcome::Skip(notice)) => {
-                self.notice(notice);
-                return Ok(());
+    }
+
+    /// Store the row of a CREATE or ALTER.
+    pub fn store_foreign(&mut self, mut change: ForeignChange) -> Result<()> {
+        if !change.created {
+            return self.put_ext(change.object);
+        }
+        change.check_still_free(&self.snapshot()?)?;
+        let oid = self.new_oid()?;
+        let class = match &mut change.object {
+            ExtObject::ForeignDataWrapper(w) => {
+                w.oid = oid;
+                ObjClass::ForeignDataWrapper
             }
-            None => return Err(PgError::internal("unexpected foreign object statement")),
+            ExtObject::ForeignServer(s) => {
+                s.oid = oid;
+                ObjClass::ForeignServer
+            }
+            ExtObject::UserMapping(m) => {
+                m.oid = oid;
+                ObjClass::UserMapping
+            }
+            _ => return Err(PgError::internal("unexpected foreign object")),
         };
-        for warning in prepared.warnings {
-            self.notice(warning);
-        }
-        let mut object = prepared.object;
-        if prepared.created {
-            let oid = self.new_oid()?;
-            let class = match &mut object {
-                ExtObject::ForeignDataWrapper(w) => {
-                    w.oid = oid;
-                    ObjClass::ForeignDataWrapper
-                }
-                ExtObject::ForeignServer(s) => {
-                    s.oid = oid;
-                    ObjClass::ForeignServer
-                }
-                ExtObject::UserMapping(m) => {
-                    m.oid = oid;
-                    ObjClass::UserMapping
-                }
-                _ => return Err(PgError::internal("unexpected foreign object")),
-            };
-            self.put_ext(object)?;
-            self.record_created(ObjectAddress::new(class, oid));
-            return Ok(());
-        }
-        self.put_ext(object)
+        self.put_ext(change.object)?;
+        self.record_created(ObjectAddress::new(class, oid));
+        Ok(())
     }
 
-    /// The user-defined validator call `stmt` needs, after every check that comes before it.
-    pub fn foreign_option_check(&mut self, stmt: &ForeignDdl) -> Result<Option<OptionCheck>> {
-        Ok(match self.prepare_foreign(stmt)? {
-            Some(Outcome::Store(p)) => p.check,
-            _ => None,
-        })
-    }
-
-    fn prepare_foreign(&mut self, stmt: &ForeignDdl) -> Result<Option<Outcome>> {
+    /// Check a CREATE or ALTER and build its row; None if IF NOT EXISTS found the object. The other
+    /// statements call no validator and are run.
+    fn prepare_foreign(&mut self, stmt: &ForeignDdl) -> Result<Option<ForeignChange>> {
         Ok(Some(match stmt {
             ForeignDdl::CreateWrapper { name, handler, validator, options } => {
                 self.prepare_create_wrapper(name, handler.as_ref(), validator.as_ref(), options)?
@@ -398,7 +400,7 @@ impl<'a> CatalogTxn<'a> {
                 let snap = self.snapshot()?;
                 if snap.foreign_server_by_name(name).is_some() {
                     let error = duplicate(format!("server \"{name}\" already exists"));
-                    return if *if_not_exists { Ok(Some(Outcome::Skip(skipping(error)))) } else { Err(error) };
+                    return self.skip_existing(*if_not_exists, error);
                 }
                 let w = snap.foreign_wrapper_by_name(wrapper).ok_or_else(|| wrapper_does_not_exist(wrapper))?.clone();
                 self.require_wrapper_usage(self.current_user(), &w)?;
@@ -438,7 +440,7 @@ impl<'a> CatalogTxn<'a> {
                 if snap.user_mapping(user, s.oid).is_some() {
                     let shown = snap.mapping_user_name(user);
                     let error = duplicate(format!("user mapping for \"{shown}\" already exists for server \"{server}\""));
-                    return if *if_not_exists { Ok(Some(Outcome::Skip(skipping(error)))) } else { Err(error) };
+                    return self.skip_existing(*if_not_exists, error);
                 }
                 let options = apply_option_changes(&[], options)?;
                 let check = self.server_check(&s, &options, class_oid::PG_USER_MAPPING)?;
@@ -457,11 +459,26 @@ impl<'a> CatalogTxn<'a> {
                 let check = self.server_check(&s, &m.options, class_oid::PG_USER_MAPPING)?;
                 stored(ExtObject::UserMapping(m), false, check)
             }
-            ForeignDdl::DropMapping { .. }
-            | ForeignDdl::Alter { .. }
-            | ForeignDdl::Drop { .. }
-            | ForeignDdl::TableOptions { .. } => return Ok(None),
+            ForeignDdl::DropMapping { if_exists, user, server } => {
+                return self.drop_user_mapping(*if_exists, user, server).map(|()| None);
+            }
+            ForeignDdl::Alter { kind, name, action } => return self.alter_foreign(*kind, name, action).map(|()| None),
+            ForeignDdl::Drop { kind, if_exists, names, cascade } => {
+                return self.drop_foreign(*kind, *if_exists, names, *cascade).map(|()| None);
+            }
+            ForeignDdl::TableOptions { foreign, if_exists, table, changes } => {
+                return self.alter_foreign_options(*foreign, *if_exists, table, changes).map(|()| None);
+            }
         }))
+    }
+
+    /// The object a CREATE names exists: skipped under IF NOT EXISTS, else the error.
+    fn skip_existing(&mut self, if_not_exists: bool, error: PgError) -> Result<Option<ForeignChange>> {
+        if !if_not_exists {
+            return Err(error);
+        }
+        self.notice(skipping(error));
+        Ok(None)
     }
 
     fn prepare_create_wrapper(
@@ -470,7 +487,7 @@ impl<'a> CatalogTxn<'a> {
         handler: Option<&QName>,
         validator: Option<&QName>,
         options: &[OptionChange],
-    ) -> Result<Outcome> {
+    ) -> Result<ForeignChange> {
         if !self.current_is_superuser_ext()? {
             return Err(PgError::new(
                 SqlState::INSUFFICIENT_PRIVILEGE,
@@ -497,7 +514,7 @@ impl<'a> CatalogTxn<'a> {
         handler: Option<&Option<QName>>,
         validator: Option<&Option<QName>>,
         options: &[OptionChange],
-    ) -> Result<Outcome> {
+    ) -> Result<ForeignChange> {
         if !self.current_is_superuser_ext()? {
             return Err(PgError::new(
                 SqlState::INSUFFICIENT_PRIVILEGE,
@@ -507,10 +524,9 @@ impl<'a> CatalogTxn<'a> {
         }
         let env = self.env()?;
         let mut w = env.snapshot().foreign_wrapper_by_name(name).ok_or_else(|| wrapper_does_not_exist(name))?.clone();
-        let mut warnings = Vec::new();
         if let Some(handler) = handler {
             w.handler = handler.as_ref().map_or(Ok(0), |f| handler_oid(&env, f))?;
-            warnings.push(warning(
+            self.notice(warning(
                 "changing the foreign-data wrapper handler can change behavior of existing foreign tables",
             ));
         }
@@ -518,7 +534,7 @@ impl<'a> CatalogTxn<'a> {
             w.validator = validator.as_ref().map_or(Ok(0), |f| validator_oid(&env, f))?;
             // Without a validator nothing can become invalid.
             if w.validator != 0 {
-                warnings.push(warning(
+                self.notice(warning(
                     "changing the foreign-data wrapper validator can cause the options for dependent objects to become invalid",
                 ));
             }
@@ -528,12 +544,7 @@ impl<'a> CatalogTxn<'a> {
             w.options = apply_option_changes(&w.options, options)?;
             check = check_options(&env, w.validator, &w.options, class_oid::PG_FOREIGN_DATA_WRAPPER)?;
         }
-        Ok(Outcome::Store(Box::new(Prepared {
-            object: ExtObject::ForeignDataWrapper(w),
-            created: false,
-            check,
-            warnings,
-        })))
+        Ok(stored(ExtObject::ForeignDataWrapper(w), false, check))
     }
 
     /// The validator call for options of `catalog` that hang off `server`.
@@ -861,8 +872,8 @@ fn foreign_column(snap: &CatalogSnapshot, table: Oid, name: &str) -> Result<i16>
     })
 }
 
-fn stored(object: ExtObject, created: bool, check: Option<OptionCheck>) -> Outcome {
-    Outcome::Store(Box::new(Prepared { object, created, check, warnings: Vec::new() }))
+fn stored(object: ExtObject, created: bool, check: Option<OptionCheck>) -> ForeignChange {
+    ForeignChange { object, created, check }
 }
 
 fn mapping_role(user: &MappingUser) -> Result<Oid> {
