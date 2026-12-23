@@ -1,5 +1,6 @@
 //! Path evaluation (PG `jsonpath_exec.c`).
 use super::datetime::{Dt, Kind, Zone};
+use crate::text::locale::Ctype;
 use super::{Arith, Cmp, JsonPath, Method, Node, Step};
 use crate::json::Jsonb;
 use crate::numeric::{arith, funcs as nfuncs, io as nio, Numeric};
@@ -155,7 +156,7 @@ enum Tri {
     Unknown,
 }
 
-pub fn compile_regex(pattern: &str, flags: &str) -> Result<regex::Regex> {
+pub fn compile_regex(pattern: &str, flags: &str, ctype: Ctype) -> Result<regex::Regex> {
     let has = |c| flags.contains(c);
     let mut options = String::new();
     if has('i') {
@@ -172,7 +173,7 @@ pub fn compile_regex(pattern: &str, flags: &str) -> Result<regex::Regex> {
             (true, false) => {}
         }
     }
-    regex::compile(pattern, regex::parse_flags(&options)?)
+    regex::compile(pattern, regex::RegexFlags { ctype, ..regex::parse_flags(&options)? })
 }
 
 struct Walker<'v, 'a> {
@@ -389,7 +390,7 @@ impl<'v, 'a> Walker<'v, 'a> {
             }
             Node::LikeRegex { expr, pattern, flags } => {
                 let left = self.unwrapped(expr, cur)?;
-                let re = compile_regex(pattern, flags)?;
+                let re = compile_regex(pattern, flags, self.zone.ctype)?;
                 let mut pairs = Vec::with_capacity(left.len());
                 for l in &left {
                     pairs.push(match l.string() {

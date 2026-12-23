@@ -42,8 +42,13 @@ pub const PAGE_HEADER_LEN: usize = 32;
 /// refuse to open the file. Bits 0..31 are "compatible" and ignored when unknown.
 pub const FEATURE_REQUIRED_MASK: u64 = 0xFFFF_FFFF_0000_0000;
 // CONTRACT
-/// Feature bits this build understands (none defined in format v1).
-pub const KNOWN_FEATURES: u64 = 0;
+/// Required: rows may be stored out of the order of their row ids (row header flags 0x10 and 0x40,
+/// amendment `exec-row-order`). Every file this build creates or commits to carries it, so a build
+/// that cannot read such rows refuses the file when it opens it.
+pub const FEATURE_ROW_PLACEMENT: u64 = 1 << 32;
+// CONTRACT
+/// Feature bits this build understands.
+pub const KNOWN_FEATURES: u64 = FEATURE_ROW_PLACEMENT;
 // CONTRACT
 /// Largest value length representable in a leaf cell (`vlen` is u32).
 pub const MAX_VALUE_LEN: u64 = u32::MAX as u64;

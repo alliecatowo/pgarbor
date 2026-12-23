@@ -20,6 +20,7 @@
 //!   its key layout; core does not), clamped to >= `FIRST_NORMAL_OID`. Exhaustion (u32::MAX) →
 //!   54000 `OID counter exhausted in branch "<name>"` (PG wraps around and probes for unused OIDs;
 //!   documented gap).
+use crate::free_slots::FreeSlots;
 use crate::shared_keys::SHARED_DATABASE_OID;
 use crate::txn::Txn;
 use pgarbor_common::{BranchId, KvRead, Oid, PgError, RelId, Result, SpaceId, SqlState, FIRST_NORMAL_OID};
@@ -47,13 +48,15 @@ pub(crate) type TableKey = (BranchId, Oid, RelId);
 
 /// Counters of one table. The slot is the position of a row version (`ctid`); it runs ahead of the row
 /// ids once rows are updated, because the new version of a row keeps the row id.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct RowCounters {
     rowid: u64,
     slot: u64,
     /// Counter stored in the branch's tree ([`slot_key`]): every slot below it may be taken. Without
     /// one, no row has a slot above the largest row id.
     saved: Option<u64>,
+    /// Slots below `slot` that versions fill first.
+    free: FreeSlots,
 }
 
 impl IdAllocator {
@@ -89,6 +92,14 @@ impl IdAllocator {
         self.tables().get(table).filter(|c| c.saved.is_none_or(|s| s < c.slot)).map(|c| c.slot)
     }
 
+    /// Replace the table's free slots, if its counters are in use. Returns the old ones.
+    pub(crate) fn set_free_slots(&self, table: &TableKey, free: FreeSlots) -> FreeSlots {
+        match self.tables().get_mut(table) {
+            Some(c) => std::mem::replace(&mut c.free, free),
+            None => FreeSlots::default(),
+        }
+    }
+
     pub(crate) fn slots_saved(&self, table: &TableKey, next: u64) {
         if let Some(c) = self.tables().get_mut(table) {
             c.saved = Some(next);
@@ -102,6 +113,7 @@ impl IdAllocator {
         if let Some(c) = self.tables().get_mut(table) {
             c.slot = slot;
             c.saved = None;
+            c.free = FreeSlots::default();
         }
         self.installed().insert(*table, id).unwrap_or(0)
     }
@@ -137,13 +149,23 @@ pub(crate) fn next_rows(txn: &Txn, relid: RelId, rowids: u64, slots: u64) -> Res
                 Some(m) => m.checked_add(1).ok_or_else(|| exhausted_rowids(relid))?,
             };
             let saved = head.tree.get(&pgarbor_common::rowver::slot_counter_key(relid))?.map(|v| decode_slots(&v)).transpose()?;
-            e.insert(RowCounters { rowid, slot: saved.unwrap_or(rowid), saved })
+            let free = FreeSlots::load(&head.tree, relid)?;
+            e.insert(RowCounters { rowid, slot: saved.unwrap_or(rowid), saved, free })
         }
     };
     let taken = |start: u64, n: u64| start.checked_add(n).map(|end| start..end).ok_or_else(|| exhausted_rowids(relid));
     let (rowids, slots) = (taken(c.rowid, rowids)?, taken(c.slot, slots)?);
     (c.rowid, c.slot) = (rowids.end, slots.end);
     Ok((rowids, slots, c.saved.is_some()))
+}
+
+/// Up to `n` free slots of the table in `within`, the first ones.
+pub(crate) fn take_free_slots(txn: &Txn, relid: RelId, within: Range<u64>, n: u64) -> Result<Vec<u64>> {
+    // Reads the counters from the tree on first use.
+    next_rows(txn, relid, 0, 0)?;
+    let mut map = txn.engine().ids().tables();
+    let Some(c) = map.get_mut(&(txn.branch(), txn.database(), relid)) else { return Ok(Vec::new()) };
+    Ok((0..n).map_while(|_| c.free.take(within.clone())).collect())
 }
 
 fn decode_slots(value: &[u8]) -> Result<u64> {
@@ -290,7 +312,7 @@ mod tests {
         let a = IdAllocator::new();
         let b1 = BranchId([1; 16]);
         let b2 = BranchId([2; 16]);
-        let counters = |rowid| RowCounters { rowid, slot: rowid, saved: None };
+        let counters = |rowid| RowCounters { rowid, slot: rowid, saved: None, free: FreeSlots::default() };
         a.tables().insert((b1, 1, 16384), counters(7));
         a.tables().insert((b2, 1, 16384), counters(9));
         a.oids.lock().unwrap().insert((b1, 1), 20000);

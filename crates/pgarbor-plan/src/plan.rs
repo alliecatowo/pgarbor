@@ -600,7 +600,7 @@ impl IndexBounds {
     }
 }
 
-/// Heap side of a bitmap scan. Output row: table row [+ rowid], in rowid order, exactly like
+/// Heap side of a bitmap scan. Output row: table row [+ rowid], in the order of the index entries (`ctid`), exactly like
 /// `SeqScan`. `recheck` holds the conditions the indexes were searched for; the executor evaluates
 /// it only for rows whose bitmap entry asks for it. `filter` is always evaluated.
 // CONTRACT

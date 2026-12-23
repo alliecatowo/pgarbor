@@ -344,7 +344,8 @@ impl Session {
             BoundStatement::Maintenance { kind: MaintenanceKind::ReindexMultiple(command), .. } => {
                 self.prevent_in_transaction_block(command)?
             }
-            BoundStatement::Maintenance { kind: MaintenanceKind::ReindexEmptySchema { concurrently }, .. } => {
+            BoundStatement::Maintenance { kind: MaintenanceKind::ReindexEmptySchema { concurrently }
+                | MaintenanceKind::ReindexNotOwner { concurrently, .. }, .. } => {
                 let command = if *concurrently { "REINDEX CONCURRENTLY" } else { "REINDEX SCHEMA" };
                 self.prevent_in_transaction_block(command)?
             }
@@ -438,7 +439,7 @@ impl Session {
         if for_cursor {
             self.cursor_backward = plan.as_ref().is_some_and(|p| p.root.supports_backward_scan());
         }
-        let mut positions = Vec::new();
+        let (mut positions, mut unfetched) = (Vec::new(), None);
         let executed = self.with_exec(command, &env, values, types.clone(), |cx| {
             cx.stmt.for_cursor = for_cursor;
             cx.stmt.generic_plan = generic_explain;
@@ -448,9 +449,11 @@ impl Session {
                 None => execute_with_channel(&statement, plan.as_ref(), cx, &mut NoCopyChannel),
             };
             positions = std::mem::take(&mut cx.stmt.positions);
+            unfetched = cx.stmt.unfetched.take();
             result
         });
         if for_cursor {
+            self.cursor_unfetched = unfetched;
             self.cursor_positions = Some(positions);
         }
         // Put the COPY channel back on success and on error alike.
@@ -710,7 +713,7 @@ fn drop_command(kind: DropKind) -> &'static str {
 
 fn maintenance_command(kind: &MaintenanceKind) -> &'static str {
     match kind {
-        MaintenanceKind::Reindex | MaintenanceKind::ReindexConcurrently { .. } | MaintenanceKind::ReindexMultiple(_) | MaintenanceKind::ReindexEmptySchema { .. } => "REINDEX",
+        MaintenanceKind::Reindex | MaintenanceKind::ReindexConcurrently { .. } | MaintenanceKind::ReindexMultiple(_) | MaintenanceKind::ReindexEmptySchema { .. } | MaintenanceKind::ReindexNotOwner { .. } => "REINDEX",
         MaintenanceKind::Cluster { .. } => "CLUSTER",
         MaintenanceKind::Checkpoint => "CHECKPOINT",
     }

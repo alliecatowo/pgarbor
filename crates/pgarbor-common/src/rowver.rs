@@ -4,11 +4,13 @@
 //! ```text
 //! row value := header tuple            -- tuple = the encoding of pgarbor-types `tuple`
 //! header    := 0xA8|flags varint(xmin) [flag 1: varint(cid)] [flag 2: varint(xmax)]
-//!              [flag 4: varint(zigzag(slot - rowid))]
+//!              [flag 4: varint(zigzag(slot - rowid))] [flag 0x40: varint(zigzag(root - slot))]
+//! flag 0x10 := the row is out of place ([`RowHeader::moved`])
 //! ```
 //! `varint` is unsigned LEB128. Values written before row versions have no header: they start with a
 //! tuple format byte (0x01, 0x02), which no header byte equals. [`RowHeader::frozen`] describes them.
 use crate::error::{PgError, Result};
+use std::ops::Range;
 
 /// PG `FrozenTransactionId`: the inserter of a row that is older than every transaction id in use.
 pub const FROZEN_XID: u64 = 2;
@@ -17,7 +19,9 @@ const MARKER: u8 = 0xA8;
 const FLAG_CID: u8 = 1;
 const FLAG_XMAX: u8 = 2;
 const FLAG_SLOT: u8 = 4;
-const FLAGS: u8 = 7;
+const FLAG_MOVED: u8 = 0x10;
+const FLAG_ROOT: u8 = 0x40;
+const FLAGS: u8 = FLAG_CID | FLAG_XMAX | FLAG_SLOT | FLAG_MOVED | FLAG_ROOT;
 
 /// The header of one row version.
 // CONTRACT
@@ -32,18 +36,35 @@ pub struct RowHeader {
     /// Position of the version, numbered from 1 in the order versions were written. Not the row id:
     /// an UPDATE keeps the row id and gives the new version a new slot.
     pub slot: u64,
+    /// The slot index entries of the row point at: that of the first version of a chain of heap-only
+    /// updates (PG `HEAP_ONLY_TUPLE`), else the version's own.
+    pub root: u64,
+    /// The row is out of place: in the order of the row ids its slot does not lie between those of its
+    /// neighbours. Exactly these rows have a [`position_key`].
+    pub moved: bool,
 }
 
 impl RowHeader {
+    /// Header of a version written now at `slot`, by command `cid` of `xmin`: a new row in its place.
+    pub fn new(xmin: u64, cid: u32, slot: u64) -> RowHeader {
+        RowHeader { xmin, cid, xmax: 0, slot, root: slot, moved: false }
+    }
+
     /// Header of a row stored without one: inserted before every transaction id in use, never moved.
     pub fn frozen(rowid: u64) -> RowHeader {
-        RowHeader { xmin: FROZEN_XID, cid: 0, xmax: 0, slot: rowid }
+        RowHeader::new(FROZEN_XID, 0, rowid)
     }
 
     /// Append the encoded header; the tuple bytes follow it.
     pub fn encode(&self, rowid: u64, out: &mut Vec<u8>) {
         let mut flags = 0;
-        for (flag, present) in [(FLAG_CID, self.cid != 0), (FLAG_XMAX, self.xmax != 0), (FLAG_SLOT, self.slot != rowid)] {
+        for (flag, present) in [
+            (FLAG_CID, self.cid != 0),
+            (FLAG_XMAX, self.xmax != 0),
+            (FLAG_SLOT, self.slot != rowid),
+            (FLAG_MOVED, self.moved),
+            (FLAG_ROOT, self.root != self.slot),
+        ] {
             if present {
                 flags |= flag;
             }
@@ -57,15 +78,18 @@ impl RowHeader {
             put_varint(out, self.xmax);
         }
         if flags & FLAG_SLOT != 0 {
-            let moved = self.slot.wrapping_sub(rowid) as i64;
-            put_varint(out, ((moved << 1) ^ (moved >> 63)) as u64);
+            put_varint(out, zigzag(self.slot, rowid));
+        }
+        if flags & FLAG_ROOT != 0 {
+            put_varint(out, zigzag(self.root, self.slot));
         }
     }
 
     /// Header and tuple bytes of the stored value of row `rowid`.
     pub fn split(rowid: u64, value: &[u8]) -> Result<(RowHeader, &[u8])> {
         let Some((flags, mut rest)) = marker(value) else { return Ok((RowHeader::frozen(rowid), value)) };
-        let mut header = RowHeader { xmin: take_varint(&mut rest)?, cid: 0, xmax: 0, slot: rowid };
+        let mut header = RowHeader::new(take_varint(&mut rest)?, 0, rowid);
+        header.moved = flags & FLAG_MOVED != 0;
         if flags & FLAG_CID != 0 {
             header.cid = u32::try_from(take_varint(&mut rest)?).map_err(|_| bad())?;
         }
@@ -73,9 +97,9 @@ impl RowHeader {
             header.xmax = take_varint(&mut rest)?;
         }
         if flags & FLAG_SLOT != 0 {
-            let z = take_varint(&mut rest)?;
-            header.slot = rowid.wrapping_add((z >> 1) ^ (z & 1).wrapping_neg());
+            header.slot = unzigzag(take_varint(&mut rest)?, rowid);
         }
+        header.root = if flags & FLAG_ROOT != 0 { unzigzag(take_varint(&mut rest)?, header.slot) } else { header.slot };
         Ok((header, rest))
     }
 
@@ -86,7 +110,17 @@ impl RowHeader {
 }
 
 /// Longest header [`RowHeader::encode`] writes.
-pub const MAX_HEADER: u64 = 1 + 10 + 5 + 10 + 10;
+pub const MAX_HEADER: u64 = 1 + 10 + 5 + 10 + 10 + 10;
+
+/// `to - from`, small numbers first whatever their sign.
+fn zigzag(to: u64, from: u64) -> u64 {
+    let step = to.wrapping_sub(from) as i64;
+    ((step << 1) ^ (step >> 63)) as u64
+}
+
+fn unzigzag(z: u64, from: u64) -> u64 {
+    from.wrapping_add((z >> 1) ^ (z & 1).wrapping_neg())
+}
 
 /// Start of the keys of the tables' slot counters: branch metadata (key space 3), `"slots:"`.
 const SLOT_COUNTER: &[u8] = b"\0\0\0\x03slots:";
@@ -98,9 +132,65 @@ pub fn slot_counter_key(relid: u32) -> Vec<u8> {
     key
 }
 
-/// True for a key of [`slot_counter_key`].
-pub fn is_slot_counter_key(key: &[u8]) -> bool {
-    key.starts_with(SLOT_COUNTER)
+/// Start of the keys that lead from a slot to its row, `"pos:"`, in the same key space.
+const POSITION: &[u8] = b"\0\0\0\x03pos:";
+
+/// Key of the free slots of table `relid`, and start of its [`position_key`]s.
+pub fn positions_key(relid: u32) -> Vec<u8> {
+    let mut key = POSITION.to_vec();
+    key.extend_from_slice(&relid.to_be_bytes());
+    key
+}
+
+/// Key of the row that is out of place ([`RowHeader::moved`]) at `slot`; the value is [`position_value`].
+pub fn position_key(relid: u32, slot: u64) -> Vec<u8> {
+    let mut key = positions_key(relid);
+    key.extend_from_slice(&slot.to_be_bytes());
+    key
+}
+
+pub fn position_value(rowid: u64) -> [u8; 8] {
+    rowid.to_be_bytes()
+}
+
+/// Slot and row id of an entry under [`position_key`].
+pub fn split_position(key: &[u8], value: &[u8]) -> Result<(u64, u64)> {
+    let number = |bytes: &[u8]| <[u8; 8]>::try_from(bytes).map(u64::from_be_bytes).map_err(|_| bad_position());
+    let slot = key.strip_prefix(POSITION).and_then(|k| k.get(4..)).ok_or_else(bad_position)?;
+    Ok((number(slot)?, number(value)?))
+}
+
+/// Value of [`positions_key`]: runs of slots without a row, ascending.
+pub fn encode_free_slots(runs: &[Range<u64>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut before = 0;
+    for run in runs.iter().filter(|r| !r.is_empty()) {
+        put_varint(&mut out, run.start.wrapping_sub(before));
+        put_varint(&mut out, run.end - run.start);
+        before = run.end;
+    }
+    out
+}
+
+pub fn decode_free_slots(mut value: &[u8]) -> Result<Vec<Range<u64>>> {
+    let mut runs = Vec::new();
+    let mut before = 0u64;
+    while !value.is_empty() {
+        let start = before.checked_add(take_varint(&mut value)?).ok_or_else(bad_position)?;
+        before = start.checked_add(take_varint(&mut value)?).ok_or_else(bad_position)?;
+        runs.push(start..before);
+    }
+    Ok(runs)
+}
+
+fn bad_position() -> PgError {
+    PgError::corruption("invalid row position record")
+}
+
+/// True for the keys that number and place row versions ([`slot_counter_key`], [`positions_key`],
+/// [`position_key`]): like the headers, they are not content.
+pub fn is_version_key(key: &[u8]) -> bool {
+    key.starts_with(SLOT_COUNTER) || key.starts_with(POSITION)
 }
 
 fn marker(value: &[u8]) -> Option<(u8, &[u8])> {
@@ -144,10 +234,10 @@ mod tests {
     #[test]
     fn headers_round_trip() -> Result<()> {
         for (rowid, h) in [
-            (7, RowHeader { xmin: 3, cid: 0, xmax: 0, slot: 7 }),
-            (7, RowHeader { xmin: u64::MAX, cid: u32::MAX, xmax: 900, slot: 8 }),
-            (900, RowHeader { xmin: 1 << 33, cid: 5, xmax: 0, slot: 1 }),
-            (u64::MAX, RowHeader { xmin: 3, cid: 0, xmax: 1, slot: 1 }),
+            (7, RowHeader::new(3, 0, 7)),
+            (7, RowHeader { xmax: 900, moved: true, ..RowHeader::new(u64::MAX, u32::MAX, 8) }),
+            (900, RowHeader { root: 40, ..RowHeader::new(1 << 33, 5, 1) }),
+            (u64::MAX, RowHeader { xmax: 1, root: u64::MAX, moved: true, ..RowHeader::new(3, 0, 1) }),
         ] {
             let mut stored = Vec::new();
             h.encode(rowid, &mut stored);
@@ -161,8 +251,17 @@ mod tests {
     #[test]
     fn a_fresh_row_costs_the_marker_and_its_xid() {
         let mut stored = Vec::new();
-        RowHeader { xmin: 100, cid: 0, xmax: 0, slot: 41 }.encode(41, &mut stored);
+        RowHeader::new(100, 0, 41).encode(41, &mut stored);
         assert_eq!(stored, [0xA8, 100]);
+    }
+
+    #[test]
+    fn free_slots_round_trip() -> Result<()> {
+        for runs in [&[][..], &[1..2], &[3..9, 10..11, 1 << 40..u64::MAX]] {
+            assert_eq!(decode_free_slots(&encode_free_slots(runs))?, runs);
+        }
+        assert!(decode_free_slots(&[1]).is_err());
+        Ok(())
     }
 
     #[test]

@@ -111,7 +111,7 @@ impl Header<'_> {
         strict_check::colid(&[&self.tokens[i]], 0, self.src)?;
         let name = ident_text(&self.tokens[i].token).ok_or_else(|| self.error())?;
         self.indices.pop_front();
-        Ok(crate::names::truncate_ident(&name).unwrap_or(name))
+        Ok(crate::names::truncate_ident(&name, self.src.encoding()).unwrap_or(name))
     }
 
     fn number(&mut self) -> Result<i64> {

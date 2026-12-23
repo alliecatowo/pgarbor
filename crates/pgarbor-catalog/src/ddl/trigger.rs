@@ -362,6 +362,20 @@ impl<'a> CatalogTxn<'a> {
         Ok(())
     }
 
+    /// 0A000 when a policy of any table uses a column whose type would change.
+    pub(crate) fn check_column_free_of_policies(&mut self, table: Oid, attnum: i16, column: &str) -> Result<()> {
+        let snap = self.snapshot()?;
+        let addr = ObjectAddress::column(table, attnum);
+        let uses = |p: &&crate::model::Policy| {
+            [&p.using, &p.with_check].into_iter().flatten().any(|e| e.depends_on.contains(&addr))
+        };
+        let Some(p) = snap.user_relations().into_iter().find_map(|r| r.policies.iter().find(uses)) else { return Ok(()) };
+        let env = self.env()?;
+        let what = crate::describe::describe_existing(&env, &ObjectAddress::new(ObjClass::Policy, p.oid))?;
+        Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "cannot alter type of a column used in a policy definition")
+            .with_detail(format!("{what} depends on column \"{column}\"")))
+    }
+
     /// 0A000 when a trigger's UPDATE OF list or WHEN condition uses a column whose type would change.
     pub(crate) fn check_column_free_of_triggers(&mut self, table: Oid, attnum: i16, column: &str) -> Result<()> {
         let snap = self.snapshot()?;

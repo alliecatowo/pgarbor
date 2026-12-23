@@ -739,8 +739,8 @@ struct SqlCursor {
     creation_ms: u64,
     /// The rows `WHERE CURRENT OF` means; follows `position` and `depth`.
     place: std::rc::Rc<pgarbor_exec::cursors::CursorPlace>,
-    /// Opened with the cursor when its query locks rows.
-    opened: Option<pgarbor_core::overlay::ReadView>,
+    /// What the cursor has still to read, when its query locks rows.
+    rest: std::rc::Rc<std::cell::RefCell<pgarbor_exec::cursors::Rest>>,
 }
 
 impl PortalStore {
@@ -796,18 +796,21 @@ impl PortalStore {
 }
 
 impl SqlCursor {
+    /// The last row `read` looks at.
+    fn reach(&self, direction: Direction) -> usize {
+        let row = match direction {
+            Direction::Scan(n) | Direction::Relative(n) if n > 0 => self.position.saturating_add(n),
+            Direction::Absolute(n) if n > 0 => n,
+            // From the end.
+            Direction::Absolute(n) if n < 0 => i64::MAX,
+            _ => 0,
+        };
+        if row == i64::MAX { usize::MAX } else { usize::try_from(row).unwrap_or(0) }
+    }
+
     fn read(&mut self, direction: Direction, moving: bool) -> Result<StatementResult> {
-        let old = self.position;
-        if let Some(opened) = &self.opened {
-            let forward = match direction {
-                Direction::Scan(n) | Direction::Relative(n) => n,
-                Direction::Absolute(n) => n.saturating_sub(old),
-            };
-            let (fetched, forward) = (usize::try_from(old).unwrap_or(0), usize::try_from(forward).unwrap_or(0));
-            let mut positions = self.place.positions.borrow_mut();
-            pgarbor_exec::cursors::skip_rewritten(opened, &mut positions, &mut self.rows, fetched, forward);
-        }
         let end = self.rows.len() as i64 + 1;
+        let old = self.position;
         let (target, scan) = match direction {
             Direction::Scan(n) => (old.saturating_add(n), n != 0),
             Direction::Relative(n) => (old.saturating_add(n), false),
@@ -847,6 +850,45 @@ impl SqlCursor {
 }
 
 impl Session {
+    /// Run `f` for a cursor whose rows are read only now, under the limits of a statement of its own.
+    fn read_on<R>(&mut self, f: impl FnOnce(&mut pgarbor_exec::ExecContext) -> Result<R>) -> Result<R> {
+        let limits = crate::guc_derive::wait_limits(&self.guc, std::time::Instant::now())?;
+        self.handle.shared().interrupts.begin_statement(limits.statement_deadline);
+        let run = self.read_within(limits, f);
+        self.handle.shared().interrupts.end_statement();
+        let (out, side) = run?;
+        self.pending_notices.extend(side.notices);
+        Ok(out)
+    }
+
+    fn read_within<R>(
+        &mut self,
+        limits: pgarbor_core::types::WaitLimits,
+        f: impl FnOnce(&mut pgarbor_exec::ExecContext) -> Result<R>,
+    ) -> Result<(R, crate::ctx_build::ExecSideEffects)> {
+        let txn = self.txn.as_mut().ok_or_else(|| PgError::internal("cursor read outside a transaction"))?;
+        txn.set_limits(limits);
+        txn.begin_statement()?;
+        let env = self.refresh_env()?;
+        self.with_exec("FETCH", &env, Vec::new(), Vec::new(), f)
+    }
+
+    /// Run the query of a cursor that locks rows as far as this FETCH or MOVE reads it.
+    fn advance_cursor(&mut self, name: &str, direction: Direction) -> Result<()> {
+        let Some(cursor) = self.portals.cursors.get(name) else { return Ok(()) };
+        if matches!(&*cursor.rest.borrow(), pgarbor_exec::cursors::Rest::Nothing) {
+            return Ok(());
+        }
+        let rest = std::rc::Rc::clone(&cursor.rest);
+        let n = cursor.reach(direction).saturating_sub(cursor.rows.len());
+        let fetched = self.read_on(|cx| pgarbor_exec::cursors::Rest::read(&rest, cx, name, n))?;
+        if let Some(cursor) = self.portals.cursors.get_mut(name) {
+            cursor.rows.extend(fetched.rows);
+            cursor.place.positions.borrow_mut().0.extend(fetched.positions);
+        }
+        Ok(())
+    }
+
     /// SQL `FETCH` / `MOVE` on a portal opened by procedural code (PL/pgSQL `OPEN`).
     fn read_procedural_cursor(&mut self, name: &str, direction: Direction, moving: bool) -> Result<StatementResult> {
         use pgarbor_exec::cursors;
@@ -858,6 +900,10 @@ impl Session {
             Direction::Absolute(n) => (cursors::Direction::Absolute, n),
         };
         let count = count.max(-cursors::ALL);
+        let runs = |portal: &mut cursors::Portal| Ok(!matches!(&*portal.rest.borrow(), cursors::Rest::Nothing));
+        if cursors::with_portal(self.handle.id().0, txn_id, name, runs)? {
+            self.read_on(|cx| cursors::advance(cx, name, direction, count))?;
+        }
         let (columns, rows, processed) = cursors::with_portal(self.handle.id().0, txn_id, name, |portal| {
             let (rows, processed) = portal.fetch(direction, count, !moving)?;
             Ok((portal.columns.clone(), rows, processed))
@@ -913,15 +959,13 @@ impl Session {
                 self.cursor_backward = false;
                 let run = self.run_statement(query, params);
                 let positions = self.cursor_positions.take().unwrap_or_default();
+                let unfetched = self.cursor_unfetched.take();
                 let mut output = run?;
                 let StatementResult::Rows { columns, rows, .. } = output.result else {
                     return Err(PgError::internal("cursor query returned no row descriptor"));
                 };
                 let positions = pgarbor_exec::cursors::CursorPositions(positions);
-                let opened = match self.txn.as_mut() {
-                    Some(txn) if positions.locks_rows() => Some(txn.kv("DECLARE CURSOR").open_read_view()),
-                    _ => None,
-                };
+                let rest = std::rc::Rc::new(std::cell::RefCell::new(pgarbor_exec::cursors::Rest::new(unfetched)));
                 let shared = self.handle.shared().activity();
                 let place = std::rc::Rc::new(pgarbor_exec::cursors::CursorPlace {
                     positions: std::cell::RefCell::new(positions),
@@ -930,7 +974,7 @@ impl Session {
                 });
                 pgarbor_exec::cursors::share_place(self.handle.id().0, name, &place);
                 self.portals.cursors.insert(name.clone(), SqlCursor {
-                    place, opened,
+                    place, rest,
                     columns, rows, position: 0, hold: *hold, scroll: scroll.unwrap_or(self.cursor_backward), binary: *binary,
                     depth: Some(self.portals.cursor_savepoints.len()),
                     statement: shared.query,
@@ -940,6 +984,7 @@ impl Session {
                 return Ok(output);
             }
             SimpleStatement::Read { name, direction, moving } => {
+                self.advance_cursor(name, *direction)?;
                 match self.portals.cursors.get_mut(name) {
                     Some(cursor) => {
                         if cursor.binary { result_formats = vec![FormatCode::Binary]; }
@@ -984,7 +1029,7 @@ mod sql_cursor_rows_tests {
         let mut store = PortalStore::default();
         for (name, hold, scroll) in [("b", true, false), ("a", false, true)] {
             store.cursors.insert(name.to_string(), SqlCursor {
-                opened: None,
+                rest: Default::default(),
                 place: Default::default(),
                 columns: Vec::new(),
                 rows: Vec::new(),

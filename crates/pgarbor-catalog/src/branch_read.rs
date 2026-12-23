@@ -19,7 +19,7 @@ pub trait BranchCatalogs: std::fmt::Debug + Send + Sync {
 
 /// The relation `table` names on `branch`, looked up with `env`'s search path and role.
 pub fn resolve_on_branch(env: &CatalogEnv, other: &CatalogEnv, branch: &str, table: &str) -> Result<Relation> {
-    let names = crate::typeenv::parse_names(table)?;
+    let names = crate::typeenv::parse_names(table, env.database_text().encoding)?;
     let (schema, name) = match names.as_slice() {
         [name] => (None, name.as_str()),
         [schema, name] => (Some(schema.as_str()), name.as_str()),

@@ -541,7 +541,13 @@ fn sequence_class_cols(seq: &Sequence) -> ClassCols {
 /// One `pg_class` row for an entry.
 fn class_row(snap: &CatalogSnapshot, entry: &ClassEntry<'_>, schema: &'static SystemRel) -> Result<Row> {
     let cols = match *entry {
-        ClassEntry::System(r) => system_class_cols(r),
+        ClassEntry::System(r) => {
+            let mut c = system_class_cols(r);
+            if let Some(rel) = snap.relation(r.oid) {
+                c.relacl = d::acl_array(rel.acl.as_ref());
+            }
+            c
+        }
         ClassEntry::Relation(rel) => relation_class_cols(snap, rel),
         ClassEntry::Index(idx) => index_class_cols(snap, idx),
         ClassEntry::Sequence(seq) => sequence_class_cols(seq),

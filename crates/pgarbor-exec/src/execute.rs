@@ -31,6 +31,13 @@ use crate::{ctas, ddl_alter, ddl_drop, ddl_objects, ddl_table, explain_exec, uti
 pub fn execute_plan(plan: &Plan, cx: &mut ExecContext) -> Result<ExecResult> {
     let for_cursor = std::mem::take(&mut cx.stmt.for_cursor);
     let mut stream = open_plan(plan, cx)?;
+    if for_cursor && stream.locks_rows {
+        // PG locks a row when it is fetched, not when the cursor opens.
+        cx.stmt.positions = vec![stream.suspend(plan, cx)?];
+        let tag = stream.command_tag();
+        cx.stmt.unfetched = Some(crate::cursors::Unfetched::new(stream, cx));
+        return Ok(ExecResult::Rows { desc: plan.output.clone(), rows: Vec::new(), tag });
+    }
     stream.positions = for_cursor.then(Vec::new);
     let rows = stream.fetch(cx, None)?;
     if let Some(positions) = stream.positions.take() {

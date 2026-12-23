@@ -416,6 +416,9 @@ fn existing_namespace(cx: &mut ExecContext, name: &str) -> Result<()> {
 fn cursor_data(cx: &mut ExecContext, name: &str, count: Option<i64>) -> Result<Data> {
     let pid = cx.se.services.backend_pid();
     let txn = cx.txn.txn_id();
+    if let Some(n) = count {
+        cursors::advance(cx, name, Direction::Forward, n)?;
+    }
     cursors::with_portal(pid, txn, name, |portal| {
         let rows = match count {
             Some(n) => portal.fetch(Direction::Forward, n, true)?.0,

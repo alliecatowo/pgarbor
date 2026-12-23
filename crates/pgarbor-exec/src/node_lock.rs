@@ -8,19 +8,23 @@
 //!   (`pgarbor_core::locks::LockMode`), policy: `Block` / `NoWait` / `SkipLocked` from `LockWait`;
 //! * `RowLock::Gone` -> the row was deleted concurrently: drop the whole output row;
 //! * `RowLock::Current(_)` -> keep the row;
-//! * `RowLock::Changed(latest)` (READ COMMITTED) -> EvalPlanQual lite: re-fetch is only valid for
-//!   single-table queries; replace the target's slots (the first `ncols` slots of that table's range in
-//!   the input row, located by `rowid_slot - ncols`) with `latest`, keep the row (the query's WHERE is
-//!   NOT re-evaluated in v1; documented known gap). For a multi-target (join) row with `Changed` raise
-//!   40001 `could not serialize access due to concurrent update`.
+//! * `RowLock::Changed(latest)` (READ COMMITTED) -> EvalPlanQual lite: replace the target's slots (the first
+//!   `ncols` slots of that table's range in the input row, located by `rowid_slot - ncols`) with `latest`
+//!   and check the query's WHERE again; a row that no longer passes is dropped. That covers queries of
+//!   one table: the conditions of a join are NOT evaluated again (known gap), and a row with several
+//!   targets raises 40001 `could not serialize access due to concurrent update`.
 //! * `RowLock::NotAvailable`: `SkipLocked` -> drop the row; `NoWait` -> 55P03
 //!   `error::row_lock_not_available(table_name)` (message `could not obtain lock on row in relation
 //!   "t"`).
-//! Rows are locked as they are pulled (lazy); output row = input row (with refreshed slots).
-use pgarbor_common::{PgError, Result, SqlState};
+//! Rows are locked as they are pulled (lazy); output row = input row (with refreshed slots). A cursor pulls
+//! them as they are fetched, long after its snapshot perhaps: a row its own transaction has written since is
+//! dropped (PG `TM_SelfModified`), one that others have changed since is `Changed` whatever this statement's
+//! snapshot sees.
+use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
-use pgarbor_plan::plan::{LockRowsNode, LockStrength, LockWait, PlanNode};
+use pgarbor_plan::plan::{LockRowsNode, LockStrength, LockWait, NodeKind, PlanNode};
+use pgarbor_sql::ir::BoundExpr;
 use pgarbor_types::Datum;
 use std::rc::Rc;
 
@@ -28,6 +32,7 @@ use pgarbor_catalog::model::common::acl_mode;
 
 use crate::build::BuildCtx;
 use crate::error::row_lock_not_available;
+use crate::eval::eval_qual;
 use crate::perm;
 use crate::rowstore::{self, RowLock};
 use crate::runtime::{Executor, Row, RowPosition, RowSource};
@@ -55,6 +60,29 @@ struct LockRowsOp {
     strength: LockStrength,
     wait: LockWait,
     targets: Vec<LockTargetRt>,
+    /// The conditions on a row of the only table, over the input row.
+    quals: Vec<BoundExpr>,
+}
+
+/// The conditions to check again for a changed row, when the input reads one table.
+fn quals_of(input: &PlanNode) -> Result<Vec<BoundExpr>> {
+    let mut scan = input;
+    while let NodeKind::Sort(sort) = &scan.kind {
+        scan = &sort.input;
+    }
+    Ok(crate::modify::epq_policy(scan)?.quals.unwrap_or_default())
+}
+
+/// The table-level ROW SHARE lock of a locking clause (NOWAIT / SKIP LOCKED cover rows only).
+pub(crate) fn lock_target_tables(ex: &mut Executor, tables: impl Iterator<Item = Oid>) -> Result<()> {
+    for table in tables {
+        if !ex.txn().lock_relation(table, LockMode::RowShare, WaitPolicy::Block)? {
+            let snapshot = ex.cx.se.env.snapshot();
+            let name = snapshot.relation(table).map(|r| r.name.to_string()).unwrap_or_default();
+            return Err(crate::error::relation_lock_not_available(&name));
+        }
+    }
+    Ok(())
 }
 
 pub fn build_lock_rows(node: &PlanNode, n: &LockRowsNode, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
@@ -85,7 +113,8 @@ pub fn build_lock_rows(node: &PlanNode, n: &LockRowsNode, b: &mut BuildCtx) -> R
         }
         targets.push(LockTargetRt { td, rowid_slot, ncols, start: rowid_slot - ncols, system: t.system.clone() });
     }
-    Ok(Box::new(LockRowsOp { last: Vec::new(), input, strength: n.strength, wait: n.wait, targets, tables_locked: false }))
+    let quals = quals_of(&n.input)?;
+    Ok(Box::new(LockRowsOp { last: Vec::new(), input, strength: n.strength, wait: n.wait, targets, quals, tables_locked: false }))
 }
 
 impl RowSource for LockRowsOp {
@@ -96,13 +125,8 @@ impl RowSource for LockRowsOp {
     }
 
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
-        // The table-level ROW SHARE lock of a locking clause (NOWAIT / SKIP LOCKED cover rows only).
         if !self.tables_locked {
-            for t in &self.targets {
-                if !ex.txn().lock_relation(t.td.oid, LockMode::RowShare, WaitPolicy::Block)? {
-                    return Err(crate::error::relation_lock_not_available(&t.td.name));
-                }
-            }
+            lock_target_tables(ex, self.targets.iter().map(|t| t.td.oid))?;
             self.tables_locked = true;
             // PG takes the command id of a locking query when it starts.
             ex.output_command()?;
@@ -115,7 +139,7 @@ impl RowSource for LockRowsOp {
                     return Ok(None);
                 }
             };
-            if lock_row_targets(ex, &self.targets, self.strength, self.wait, &mut row)? {
+            if lock_row_targets(ex, &self.targets, &self.quals, self.strength, self.wait, &mut row)? {
                 self.last = self.targets.iter().map(|t| rowid_of(&row, t.rowid_slot)).collect::<Result<_>>()?;
                 return Ok(Some(row));
             }
@@ -128,15 +152,18 @@ impl RowSource for LockRowsOp {
 }
 
 /// Lock every target of one input row (module docs). Returns `Ok(true)` when the row is kept (with
-/// refreshed slots) and `Ok(false)` when it must be dropped (deleted concurrently or skipped).
+/// refreshed slots) and `Ok(false)` when it must be dropped (deleted or changed so that it does not match
+/// any more, or skipped).
 fn lock_row_targets(
     ex: &mut Executor,
     targets: &[LockTargetRt],
+    quals: &[BoundExpr],
     strength: LockStrength,
     wait: LockWait,
     row: &mut Row,
 ) -> Result<bool> {
     let multi = targets.len() > 1;
+    let mut changed = false;
     for t in targets {
         let rowid = match rowid_of(row, t.rowid_slot)? {
             Some(rowid) => rowid,
@@ -145,7 +172,15 @@ fn lock_row_targets(
         };
         let mode = lock_mode(strength);
         let policy = wait_policy(wait);
-        match rowstore::lock_row(ex, &t.td, rowid, mode, policy)? {
+        if rowstore::written_since_query_start(ex, t.td.oid, rowid) {
+            return Ok(false);
+        }
+        let read = rowstore::version_at_open(ex, t.td.oid, rowid)?;
+        let lock = match rowstore::lock_row(ex, &t.td, rowid, mode, policy)? {
+            RowLock::Current(latest) if read.is_some() && read != ex.rt.versions.latest(t.td.oid, rowid) => RowLock::Changed(latest),
+            lock => lock,
+        };
+        match lock {
             RowLock::Gone => return Ok(false),
             RowLock::Current(_) => rowstore::mark_locked(ex, t.td.oid, rowid, mode)?,
             RowLock::Changed(latest) => {
@@ -155,11 +190,19 @@ fn lock_row_targets(
                 rowstore::mark_locked(ex, t.td.oid, rowid, mode)?;
                 replace_table_slots(row, t.start, t.ncols, latest)?;
                 ex.refresh_system_columns(row, t.td.oid, rowid, &t.system)?;
+                changed = true;
             }
             RowLock::NotAvailable => match wait {
                 LockWait::SkipLocked => return Ok(false),
                 LockWait::NoWait | LockWait::Block => return Err(row_lock_not_available(&t.td.name)),
             },
+        }
+    }
+    if changed {
+        for qual in quals {
+            if !eval_qual(ex, qual, row)? {
+                return Ok(false);
+            }
         }
     }
     Ok(true)
