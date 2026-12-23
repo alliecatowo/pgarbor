@@ -341,7 +341,7 @@ fn to_json(h: &Hstore, loose: bool) -> String {
     format!("{{{}}}", members.join(", "))
 }
 
-pub(super) fn call(symbol: &str, args: &[Datum]) -> Result<Option<Output>> {
+pub(super) fn call(encoding: i32, symbol: &str, args: &[Datum]) -> Result<Option<Output>> {
     let scalar = |d| Ok(Some(Output::Scalar(d)));
     match symbol {
         "hstore_from_text" => {
@@ -429,8 +429,8 @@ pub(super) fn call(symbol: &str, args: &[Datum]) -> Result<Option<Output>> {
         }
         "hstore_to_json" => Datum::Json(to_json(&h, false)),
         "hstore_to_json_loose" => Datum::Json(to_json(&h, true)),
-        "hstore_to_jsonb" => Datum::Jsonb(json::parse::parse_jsonb(&to_json(&h, false))?),
-        "hstore_to_jsonb_loose" => Datum::Jsonb(json::parse::parse_jsonb(&to_json(&h, true))?),
+        "hstore_to_jsonb" => Datum::Jsonb(json::parse::parse_jsonb_in(encoding, &to_json(&h, false))?),
+        "hstore_to_jsonb_loose" => Datum::Jsonb(json::parse::parse_jsonb_in(encoding, &to_json(&h, true))?),
         _ => return Ok(None),
     };
     scalar(out)

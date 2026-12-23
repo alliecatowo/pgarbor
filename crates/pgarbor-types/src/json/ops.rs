@@ -37,7 +37,7 @@
 //!   `hash_numeric(+_extended)` through the function registry.
 use super::io::format_jsonb;
 use super::parse;
-use super::{jsonb_key_cmp, Jsonb};
+use super::{jsonb_key_cmp_in, key_position, Jsonb};
 use crate::array::Array;
 use crate::catalog_data::BuiltinProc;
 use crate::compare::{pg_hash_bytes, pg_hash_bytes_extended, pg_hash_uint32_extended};
@@ -220,7 +220,7 @@ fn jb_count(j: &Jsonb) -> usize {
 
 fn find_key<'a>(j: &'a Jsonb, key: &str) -> Option<&'a Jsonb> {
     match j {
-        Jsonb::Object(pairs) => pairs.binary_search_by(|(k, _)| jsonb_key_cmp(k, key)).ok().map(|i| &pairs[i].1),
+        Jsonb::Object(pairs) => key_position(pairs, key).map(|i| &pairs[i].1),
         _ => None,
     }
 }
@@ -402,9 +402,9 @@ fn deep_contains(val: &Jsonb, tmpl: &Jsonb) -> bool {
 }
 
 /// `jsonb || jsonb` (PG `jsonb_concat` / `IteratorConcat`).
-fn concat(a: &Jsonb, b: &Jsonb) -> Jsonb {
+fn concat(encoding: i32, a: &Jsonb, b: &Jsonb) -> Jsonb {
     match (a, b) {
-        (Jsonb::Object(pa), Jsonb::Object(pb)) => Jsonb::Object(merge_objects(pa, pb)),
+        (Jsonb::Object(pa), Jsonb::Object(pb)) => Jsonb::Object(merge_objects(encoding, pa, pb)),
         (Jsonb::Object(_), _) => {
             let mut out = vec![a.clone()];
             out.extend(array_view(b).1.iter().cloned());
@@ -424,11 +424,11 @@ fn concat(a: &Jsonb, b: &Jsonb) -> Jsonb {
 }
 
 /// Merge two storage-ordered pair lists; on equal keys the right-hand value wins.
-fn merge_objects(pa: &[(String, Jsonb)], pb: &[(String, Jsonb)]) -> Vec<(String, Jsonb)> {
+fn merge_objects(encoding: i32, pa: &[(String, Jsonb)], pb: &[(String, Jsonb)]) -> Vec<(String, Jsonb)> {
     let mut out = Vec::with_capacity(pa.len() + pb.len());
     let (mut i, mut j) = (0, 0);
     while i < pa.len() && j < pb.len() {
-        match jsonb_key_cmp(&pa[i].0, &pb[j].0) {
+        match jsonb_key_cmp_in(encoding, &pa[i].0, &pb[j].0) {
             Ordering::Less => {
                 out.push(pa[i].clone());
                 i += 1;
@@ -510,7 +510,7 @@ fn delete_path_rec(node: &Jsonb, path: &[Option<&str>], level: usize) -> Result<
             Ok(Jsonb::Array(out))
         }
         Jsonb::Object(pairs) => {
-            let Ok(pos) = pairs.binary_search_by(|(k, _)| jsonb_key_cmp(k, elem)) else {
+            let Some(pos) = key_position(pairs, elem) else {
                 return Ok(node.clone());
             };
             let mut out = pairs.clone();
@@ -1068,8 +1068,8 @@ fn f_jsonb_contained(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     Ok(Datum::Bool(jsonb_contains(jsonb_arg(&args[1])?, jsonb_arg(&args[0])?)?))
 }
 
-fn f_jsonb_concat(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
-    Ok(Datum::Jsonb(concat(jsonb_arg(&args[0])?, jsonb_arg(&args[1])?)))
+fn f_jsonb_concat(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    Ok(Datum::Jsonb(concat(ctx.env.database_text().encoding, jsonb_arg(&args[0])?, jsonb_arg(&args[1])?)))
 }
 
 /// `jsonb - text`.
