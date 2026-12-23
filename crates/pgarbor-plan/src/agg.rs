@@ -312,7 +312,8 @@ pub fn build_aggregate(
     let mut having: Vec<BoundExpr> = Vec::new();
     let mut below: Vec<BoundExpr> = Vec::new();
     for c in having_conjuncts {
-        if can_push_below(&c, &group_exprs, plain_group) {
+        let is_key = |e: &BoundExpr| group_exprs.contains(e);
+        if can_push_below(&c, &group_exprs, plain_group) && !pushdown::splits_groups(st.ctx.env, &c, &is_key) {
             below.push(c);
         } else {
             having.push(c);

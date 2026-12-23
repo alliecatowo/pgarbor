@@ -52,6 +52,7 @@ use pgarbor_types::compare::{not_distinct, sql_eq};
 use pgarbor_types::context::TypeEnv;
 use pgarbor_types::keycodec;
 use pgarbor_types::range::period;
+use pgarbor_types::text::collate::with_collation;
 use pgarbor_types::{Datum, TypeId};
 
 use crate::after::AfterEvent;
@@ -549,24 +550,33 @@ fn needs_new_parent(env: &dyn TypeEnv, td: &TableDesc, fk: &FkDesc, old: &[Datum
 
 /// `key` matches the row's values of `attnums`: the last one overlaps, the others are equal. The row's
 /// period, if so.
-fn matching_period(env: &dyn TypeEnv, row: &[Datum], attnums: &[i16], types: &[TypeId], key: &[Datum]) -> Result<Option<Datum>> {
+fn matching_period(
+    env: &dyn TypeEnv,
+    td: &TableDesc,
+    row: &[Datum],
+    attnums: &[i16],
+    types: &[TypeId],
+    key: &[Datum],
+) -> Result<Option<Datum>> {
     let (Some((attnum, equal)), Some((_, types)), Some((period, key))) = (attnums.split_last(), types.split_last(), key.split_last())
     else {
         return Err(PgError::internal("foreign key without columns"));
     };
     let value = col_val(row, *attnum)?;
-    let matches = key_matches(env, row, equal, types, key)? && !value.is_null() && period::overlap(env, &value, period)?;
+    let matches = key_matches(env, td, row, equal, types, key)? && !value.is_null() && period::overlap(env, &value, period)?;
     Ok(matches.then_some(value))
 }
 
-/// `key` (values of `attnums`) equals the row's values under SQL `=` (NULL never matches).
-fn key_matches(env: &dyn TypeEnv, row: &[Datum], attnums: &[i16], types: &[TypeId], key: &[Datum]) -> Result<bool> {
+/// `key` (values of `attnums`) equals the values of this row of `td` under SQL `=` (NULL never matches), with
+/// the collations of the columns: a key pair that differs in them has deterministic ones only.
+fn key_matches(env: &dyn TypeEnv, td: &TableDesc, row: &[Datum], attnums: &[i16], types: &[TypeId], key: &[Datum]) -> Result<bool> {
     if attnums.len() != types.len() || attnums.len() != key.len() {
         return Err(PgError::internal("foreign key arity mismatch"));
     }
     for ((a, t), k) in attnums.iter().zip(types.iter()).zip(key.iter()) {
         let v = col_val(row, *a)?;
-        if sql_eq(env, *t, &v, k)? != Some(true) {
+        let collation = td.cols.iter().find(|c| c.attnum == *a).map_or(0, |c| c.collation);
+        if with_collation(env, collation, |env| sql_eq(env, *t, &v, k))? != Some(true) {
             return Ok(false);
         }
     }
@@ -766,7 +776,7 @@ fn overlapping_rowids(ex: &mut Executor, td: &TableDesc, attnums: &[i16], types:
     let mut found = Vec::new();
     while let Some((rowid, row)) = cursor.next(ex, td, None)? {
         ex.tick(&mut ticks)?;
-        if matching_period(&ex.cx.se.env, &row, attnums, types, key)?.is_some() {
+        if matching_period(&ex.cx.se.env, td, &row, attnums, types, key)?.is_some() {
             found.push(rowid);
         }
     }
@@ -813,7 +823,7 @@ fn referenced_periods(ex: &mut Executor, fk: &FkDesc, ref_types: &[TypeId], key:
         };
         for rowid in rowids {
             let Some(row) = share_row(ex, td, rowid, latest)? else { continue };
-            periods.extend(matching_period(&ex.cx.se.env, &row, cols, ref_types, key)?);
+            periods.extend(matching_period(&ex.cx.se.env, td, &row, cols, ref_types, key)?);
         }
     }
     Ok(periods)
@@ -828,7 +838,7 @@ fn check_period_gone(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, old_key:
     let Some(fk_key) = referencing_key(ex, old_key, &ref_types, &fk_types)? else { return Ok(()) };
     let uncovered = |ex: &Executor, row: &[Datum]| -> Result<bool> {
         let env = &ex.cx.se.env;
-        match matching_period(env, row, &fk.cols, &fk_types, &fk_key)? {
+        match matching_period(env, fk_td, row, &fk.cols, &fk_types, &fk_key)? {
             Some(period) => Ok(!period::is_covered(env, &period, fk_key.last(), &cover)?),
             None => Ok(false),
         }
@@ -955,7 +965,7 @@ fn referenced_row_exists(
     if partitioned && !renews {
         let Some(rowid) = found else { return Ok(false) };
         let Some(img) = share_row(ex, ref_td, rowid, true)? else { return Ok(false) };
-        return key_matches(&ex.cx.se.env, &img, &fk.ref_cols, ref_types, probe_ref);
+        return key_matches(&ex.cx.se.env, ref_td, &img, &fk.ref_cols, ref_types, probe_ref);
     }
     lock_referenced(ex, ref_td, fk, ref_types, probe_ref, found)
 }
@@ -983,7 +993,7 @@ fn lock_referenced(
                 // PG runs `SELECT ... FOR KEY SHARE` for every row it checks.
                 ex.txn().next_command()?;
                 rowstore::mark_locked(ex, ref_td.oid, rowid, LockMode::ForKeyShare)?;
-                key_matches(&ex.cx.se.env, &img, &fk.ref_cols, ref_types, probe_ref)?
+                key_matches(&ex.cx.se.env, ref_td, &img, &fk.ref_cols, ref_types, probe_ref)?
             }
         },
     })
@@ -1096,7 +1106,7 @@ fn scan_referencing(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, fk_key: &
                 break;
             }
             if let Some(row) = rowstore::get_row(ex, fk_td, rowid)? {
-                if key_matches(&ex.cx.se.env, &row, &fk.cols, &fk_types, fk_key)? {
+                if key_matches(&ex.cx.se.env, fk_td, &row, &fk.cols, &fk_types, fk_key)? {
                     found.push(rowid);
                 }
             }
@@ -1107,7 +1117,7 @@ fn scan_referencing(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, fk_key: &
             let Some((rowid, row)) = cursor.next(ex, fk_td, None)? else {
                 break;
             };
-            if key_matches(&ex.cx.se.env, &row, &fk.cols, &fk_types, fk_key)? {
+            if key_matches(&ex.cx.se.env, fk_td, &row, &fk.cols, &fk_types, fk_key)? {
                 found.push(rowid);
             }
         }
@@ -1130,7 +1140,7 @@ fn lock_matching(
         RowLock::NotAvailable => return Err(row_lock_not_available(&fk_td.name)),
         RowLock::Current(img) | RowLock::Changed(img) => img,
     };
-    if key_matches(&ex.cx.se.env, &img, &fk.cols, &fk_types, fk_key)? {
+    if key_matches(&ex.cx.se.env, fk_td, &img, &fk.cols, &fk_types, fk_key)? {
         Ok(Some(img))
     } else {
         Ok(None)

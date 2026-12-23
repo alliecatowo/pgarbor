@@ -955,6 +955,7 @@ mod tests {
                 missing: None,
                 storage: None,
             compression: None,
+            collation: 0,
             }],
             unfinished: Vec::new(),
             indexes: vec![IndexDesc {

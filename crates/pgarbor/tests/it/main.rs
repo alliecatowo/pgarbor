@@ -209,6 +209,7 @@ mod plpgsql_legacy_strings;
 mod not_null_not_valid;
 mod acl_and_snapshot_functions;
 mod collation_catalog_update;
+mod nondeterministic_behavior;
 mod wal_positions;
 mod large_object_files;
 mod acl_storage;

@@ -61,7 +61,7 @@ pub struct KeptStatement {
 pub type KeptStatements = RefCell<HashMap<usize, HashMap<String, Rc<KeptStatement>>>>;
 
 /// Session (backend pid), function, trigger (else 0) and input types.
-type KeptKey = (i32, Oid, Oid, Vec<TypeId>);
+type KeptKey = (i32, Oid, Oid, Vec<TypeId>, Oid);
 
 thread_local! {
     static KEPT: RefCell<HashMap<KeptKey, Rc<KeptStatements>>> = RefCell::new(HashMap::new());
@@ -90,6 +90,8 @@ pub struct VarHook {
     /// Every name the binder asked about and the type it got (`None` = not a variable).
     lookups: RefCell<Vec<Lookup>>,
     conflict: PlConflict,
+    /// Collation of the function call, or 0.
+    collation: Oid,
     tables: Rc<TransitionTables>,
 }
 
@@ -215,6 +217,20 @@ impl PlVarHook for VarHook {
     fn conflict(&self) -> PlConflict {
         self.conflict
     }
+    fn call_collation(&self) -> Oid {
+        self.collation
+    }
+    fn param_collation(&self, number: u32) -> Option<Oid> {
+        let slot = number.checked_sub(1)?;
+        let variable = match self.param_slots.get(slot as usize) {
+            Some(&i) => i,
+            None => match self.refs.borrow().get((slot - self.base) as usize)? {
+                (VarRef::Var(i), _) => *i,
+                (VarRef::Field(..), _) => return None,
+            },
+        };
+        self.vars.borrow().get(variable).map(|v| v.collation).filter(|c| *c != 0)
+    }
 }
 
 /// How an expression's errors are labeled.
@@ -277,6 +293,7 @@ impl Interp {
             used_params: RefCell::new(Vec::new()),
             lookups: RefCell::new(Vec::new()),
             conflict,
+            collation: self.collation,
             tables: Rc::clone(&self.transition_tables),
         })
     }
@@ -424,7 +441,7 @@ impl Interp {
                 return Rc::default();
             }
             // As in PostgreSQL's function cache, each trigger and each set of input types has its own.
-            let key = (cx.se.services.backend_pid(), self.fn_oid, self.trigger_oid, self.param_values().0);
+            let key = (cx.se.services.backend_pid(), self.fn_oid, self.trigger_oid, self.param_values().0, self.collation);
             KEPT.with(|k| Rc::clone(k.borrow_mut().entry(key).or_default()))
         }))
     }

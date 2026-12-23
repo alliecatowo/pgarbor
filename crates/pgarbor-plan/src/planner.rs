@@ -743,6 +743,11 @@ fn push_into_subquery(
         return Ok(None);
     }
     let env = st.ctx.env;
+    let grouped = keys.is_some()
+        || !partitions.is_empty()
+        || matches!(&below.node, LogicalNode::Aggregate(_))
+        || matches!(&child.node, LogicalNode::Distinct(_));
+    let output = |e: &BoundExpr| matches!(&e.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == scan.1);
     let barrier = st.barrier_scans.contains(&scan);
     let movable = |q: &BoundExpr| {
         let fixed = |e: &BoundExpr| {
@@ -762,6 +767,7 @@ fn push_into_subquery(
             && !q.contains_sublink()
             && !crate::cte::expr_volatile(q)
             && !q.any(&mut |e| fixed(e))
+            && !(grouped && crate::pushdown::splits_groups(env, q, &output))
     };
     let (down, rest): (Vec<_>, Vec<_>) = std::mem::take(quals).into_iter().partition(movable);
     *quals = rest;

@@ -63,6 +63,8 @@ pub struct ColDesc {
     pub storage: Option<u8>,
     /// `attcompression`, `None` for `default_toast_compression`.
     pub compression: Option<Compression>,
+    /// `attcollation`.
+    pub collation: Oid,
 }
 
 impl From<&ColDesc> for StoredColumn {
@@ -574,6 +576,7 @@ fn col_desc(se: &SessionEnv, c: &Column) -> Result<ColDesc> {
         missing,
         storage: c.storage,
         compression: c.compression.and_then(Compression::from_char),
+        collation: c.collation,
     })
 }
 

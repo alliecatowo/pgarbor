@@ -880,6 +880,7 @@ mod tests {
             missing,
             storage: None,
             compression: None,
+            collation: 0,
         }
     }
 

@@ -284,6 +284,7 @@ mod tests {
             missing: None,
             storage: None,
             compression: None,
+            collation: 0,
         }
     }
 
