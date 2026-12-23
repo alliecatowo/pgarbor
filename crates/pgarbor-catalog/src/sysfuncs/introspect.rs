@@ -361,13 +361,15 @@ fn relation_tablespace(env: &CatalogEnv, oid: Oid) -> Oid {
 /// `pg_relation_filepath`: where PostgreSQL keeps a relation with that filenode (PG `GetRelationPath`).
 fn relation_filepath(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
     let Datum::Oid(filenode) = relation_filenode(ctx, args)? else { return Ok(Datum::Null) };
+    // The relation is found by its OID: after a REINDEX its filenode no longer names it.
+    let Some(oid) = oid_arg(args, 0) else { return Ok(Datum::Null) };
     let snap = ctx.env.snapshot();
     let database = ctx.env.database();
-    let namespace = snap.class_identity(filenode).map_or(0, |(namespace, _, _)| namespace);
+    let namespace = snap.class_identity(oid).map_or(0, |(namespace, _, _)| namespace);
     // The files of temporary relations carry the number of the session, as its schema `pg_temp_N` does.
     let session = snap.namespace(namespace).and_then(|n| n.name.strip_prefix("pg_temp_"));
     let file = session.map_or_else(|| filenode.to_string(), |n| format!("t{n}_{filenode}"));
-    Ok(Datum::text(match relation_tablespace(ctx.env, filenode) {
+    Ok(Datum::text(match relation_tablespace(ctx.env, oid) {
         GLOBAL_TABLESPACE => format!("global/{file}"),
         DEFAULT_TABLESPACE => format!("base/{database}/{file}"),
         space => format!("pg_tblspc/{space}/PG_18_202506291/{database}/{file}"),
