@@ -101,7 +101,8 @@ pub(super) fn like_columns(b: &Binder, src: &LikeSource, comments: &mut Vec<Like
         spec.collation = (c.collation != 0).then_some(c.collation);
         spec.ndims = c.ndims;
         if o.storage {
-            spec.storage = c.storage;
+            // PG copies attstorage, which is the type's default when the column has no own setting.
+            spec.storage = c.storage.or_else(|| pgarbor_types::TypeEnv::type_info(b.env, c.type_id.oid).map(|t| t.storage));
         }
         if o.compression {
             spec.compression = c.compression;

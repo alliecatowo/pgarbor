@@ -486,7 +486,9 @@ pub(crate) fn goes_back(node: &PlanNode) -> bool {
     }
 }
 
-/// Whether two collations compare equal values alike: the same one, or both deterministic (PG `collations_agree`).
+/// Whether what is unique under the collation `unique` is unique for a comparison under `compared` (PG
+/// `collations_agree_on_equality`). Deterministic collations all say that the same strings, and no others, are equal.
+/// 0 stands for code point order in an expression and for no collation in an index, both deterministic.
 pub(crate) fn collations_agree(st: &PlannerState, unique: pgarbor_common::Oid, compared: pgarbor_common::Oid) -> bool {
     let deterministic = |c| c == 0 || st.ctx.env.collation_info(c).is_some_and(|c| c.deterministic);
     unique == compared || deterministic(unique) && deterministic(compared)
@@ -503,7 +505,9 @@ pub(crate) fn equality_families(st: &PlannerState, operator: pgarbor_common::Oid
 pub(crate) fn is_unique_by(st: &PlannerState, side: &LogicalPlan, keys: &[(BoundExpr, Vec<pgarbor_common::Oid>)]) -> bool {
     let LogicalNode::Scan(scan) = &side.node else { return false };
     let ScanSource::Table { table, is_virtual: false } = &scan.source else { return false };
-    if st.is_inherit_scan(side.level, scan.rt_index) {
+    // The unique index of a partitioned table holds over its partitions; the one of an inheritance parent does not.
+    let partitioned = || st.ctx.env.snapshot().relation(table.oid).is_some_and(|r| r.kind == pgarbor_catalog::model::RelKind::PartitionedTable);
+    if st.is_inherit_scan(side.level, scan.rt_index) && !partitioned() {
         return false;
     }
     // A key is equal to a value only when the collations agree: a unique index under a case-sensitive collation may

@@ -172,6 +172,12 @@ for t in sorted(types, key=lambda r: int(r['oid'])):
             rs_str(t['typsend']), ch(t['typalign']), ch(t['typstorage']), t['typbasetype'], t['typtypmod'],
             t['typndims'], t['typcollation']))
 L.append("];\n")
+# typmod functions of the built-in types (pg_type_typmod.csv: oid, typmodin, typmodout names; dumped from the oracle).
+typmods = rd(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'pg_type_typmod.csv'))
+L.append("/// `pg_type.typmodin` / `typmodout` procedure names of the built-in types (`-` = none).\n"
+         "pub const BUILTIN_TYPMOD: &[(u32, &str, &str)] = &[")
+L.extend('    (%s, %s, %s),' % (r['oid'], rs_str(r['typmodin']), rs_str(r['typmodout'])) for r in typmods)
+L.append("];\n")
 with open(os.path.join(OUT, 'catalog_data', 'types.rs'), 'w') as f:
     f.write('\n'.join(L))
 
@@ -225,12 +231,12 @@ EXTERNAL = [
     r'^pg_available_extension', r'^pg_options_to_table$', r'^pg_get_expr', r'^to_reg(class|proc|procedure|oper|operator|namespace|role|collation)$',
     r'^text_regclass$', r'^pg_jit_available$', r'^pg_export_snapshot$', r'^txid_', r'^pg_last_committed_xact$',
     r'^pg_blocking_pids$', r'^pg_safe_snapshot_blocking_pids$', r'^pg_isolation_test_session_is_blocked$', r'^pg_input_is_valid$', r'^pg_input_error_info$',
-    r'^pg_reload_conf$', r'^pg_filenode_relation$', r'^amvalidate$',
+    r'^pg_reload_conf$', r'^pg_filenode_relation$', r'^amvalidate$', r'^pg_numa_available$',
 ]
 # External functions whose argument or result types (aclitem, txid_snapshot, pg_snapshot) `GEO` leaves to
 # crate::extra_types: the catalog resolves the roles, the executor knows the running transactions.
 EXTERNAL_NAMES = {'aclexplode', 'makeaclitem', 'acldefault', 'aclcontains', 'aclitemeq', 'hash_aclitem', 'aclinsert',
-                  'aclremove', 'txid_current_snapshot', 'pg_current_snapshot'}
+                  'aclremove', 'hash_aclitem_extended', 'txid_current_snapshot', 'pg_current_snapshot'}
 # Catalog-backed text-search functions (their regconfig/regdictionary arguments are lookups).
 TEXT_SEARCH_NAMES = {'ts_lexize', 'ts_parse', 'ts_token_type', 'ts_debug', 'get_current_ts_config'}
 
@@ -383,6 +389,12 @@ for p in sorted(procs, key=lambda r: int(r['oid'])):
             rs_str(p['prosrc'] if p['prolang'] != '14' else ''), p['prolang'],
             ', '.join(allt), ', '.join(ch(m) for m in modes), ', '.join(rs_str(n) for n in names),
             rs_str(ex.get('proargdefaults', '')), mod))
+L.append("];\n")
+# probin of the built-in C functions (pg_proc_probin.csv: oid, probin; dumped from the oracle, see the header).
+probins = rd(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'pg_proc_probin.csv'))
+L.append("/// `pg_proc.probin` of each built-in C function (the library PostgreSQL loads it from).\n"
+         "pub const BUILTIN_PROBIN: &[(u32, &str)] = &[")
+L.extend('    (%s, %s),' % (r['oid'], rs_str(r['probin'])) for r in probins)
 L.append("];\n")
 with open(os.path.join(OUT, 'catalog_data', 'procs.rs'), 'w') as f:
     f.write('\n'.join(L))

@@ -891,6 +891,13 @@ impl<'a> CatalogTxn<'a> {
         creating: bool,
     ) -> Result<Vec<Oid>> {
         let rel = self.con_rel(table)?;
+        // PG heap.c StoreRelCheck: a partitioned table holds no rows, so it cannot have a NO INHERIT CHECK.
+        if no_inherit && rel.kind == RelKind::PartitionedTable {
+            return Err(PgError::new(
+                SqlState::INVALID_TABLE_DEFINITION,
+                format!("cannot add NO INHERIT constraint to partitioned table \"{}\"", rel.name),
+            ));
+        }
         let mut attnums: Vec<i16> = Vec::with_capacity(columns.len());
         for name in columns {
             let col = rel.column_by_name(name).ok_or_else(|| errors::column_does_not_exist(name))?;

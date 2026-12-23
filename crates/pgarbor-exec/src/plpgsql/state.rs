@@ -396,7 +396,7 @@ impl Interp {
                 (val, ty)
             }
         };
-        let base_arr = pgarbor_types::registry::base_type(&cx.se.env, arr_ty.oid);
+        let (base_arr, base_typmod) = pgarbor_types::registry::base_type_and_typmod(&cx.se.env, arr_ty.oid, arr_ty.typmod);
         let elem = pgarbor_types::registry::element_type_of(&cx.se.env, base_arr).unwrap_or(0);
         if elem == 0 {
             return Err(PgError::new(
@@ -432,16 +432,23 @@ impl Interp {
                 }
             }
         }
-        let elem_ty = TypeId::of(elem);
+        // The element keeps the typmod of the declared array, also through a domain (`numeric(4,2)[]`).
+        let elem_ty = TypeId { oid: elem, typmod: base_typmod };
         let v = if is_slice { plfunc::coerce_value(cx, value, from, TypeId::of(base_arr))? } else { plfunc::coerce_value(cx, value, from, elem_ty)? };
         let cur_arr = match &cur {
             Datum::Array(a) => Some(&**a),
             _ => None,
         };
         let new = pgarbor_types::array::subscript::assign(cur_arr, elem, &items, v)?;
-        let newv = Datum::Array(Box::new(new));
+        // The whole array is the new value of a domain-typed variable, so the domain's constraints see it (PG
+        // assigns the array through `exec_assign_value`).
+        let newv = plfunc::check_domain(cx, Datum::Array(Box::new(new)), arr_ty)?;
         match r {
             VarRef::Var(idx) => {
+                // The whole variable is assigned again, so a domain type checks its constraints (PG
+                // `exec_assign_value` on an array element).
+                let ty = self.vars.borrow()[*idx].ty;
+                let newv = plfunc::check_domain(cx, newv, ty)?;
                 self.vars.borrow_mut()[*idx].value = newv;
                 Ok(())
             }

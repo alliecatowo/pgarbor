@@ -47,6 +47,12 @@ impl Interrupts {
     pub fn is_terminating(&self) -> bool {
         self.terminate.load(Ordering::SeqCst)
     }
+    /// The session is ending: the signal that ends it has done its work and must not stop the cleanup.
+    pub fn begin_exit(&self) {
+        self.terminate.store(false, Ordering::SeqCst);
+        self.cancel.store(false, Ordering::SeqCst);
+        self.end_statement();
+    }
     /// Start of each statement: clear a stale cancel (PG ignores a cancel that arrives while idle)
     /// and arm `statement_timeout` (`None` = no timeout).
     pub fn begin_statement(&self, deadline: Option<Instant>) {

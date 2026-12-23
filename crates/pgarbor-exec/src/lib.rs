@@ -80,6 +80,7 @@ pub mod explain_exec;
 pub mod fk;
 pub mod index_key;
 pub mod large_object;
+mod stats_import;
 pub mod index_maint;
 mod internal_fn;
 pub mod index_method;

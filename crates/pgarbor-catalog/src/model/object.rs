@@ -187,6 +187,8 @@ pub enum ObjKind {
     Tablespace,
     /// pg_parameter_acl row (amendment pgarbor-catalog-parameter-acl).
     ParameterAcl,
+    /// A subscription, an `ExtObject` kept with the shared rows: `pg_subscription` is one for all databases.
+    Subscription,
 }
 
 impl ObjKind {
@@ -205,6 +207,7 @@ impl ObjKind {
             ObjKind::Database => b'd',
             ObjKind::Description => b'D',
             ObjKind::Ext => b'x',
+            ObjKind::Subscription => b'u',
             ObjKind::Trigger => b'g',
             ObjKind::Stats => b's',
             ObjKind::Tablespace => b'T',
@@ -225,6 +228,7 @@ impl ObjKind {
             b'd' => ObjKind::Database,
             b'D' => ObjKind::Description,
             b'x' => ObjKind::Ext,
+            b'u' => ObjKind::Subscription,
             b'g' => ObjKind::Trigger,
             b's' => ObjKind::Stats,
             b'T' => ObjKind::Tablespace,
@@ -233,7 +237,7 @@ impl ObjKind {
         })
     }
     /// All OID-keyed kinds (everything but Description).
-    pub const OID_KINDS: [ObjKind; 15] = [
+    pub const OID_KINDS: [ObjKind; 16] = [
         ObjKind::Namespace,
         ObjKind::Relation,
         ObjKind::Index,
@@ -249,6 +253,7 @@ impl ObjKind {
         ObjKind::Stats,
         ObjKind::Tablespace,
         ObjKind::ParameterAcl,
+        ObjKind::Subscription,
     ];
 }
 
@@ -318,6 +323,7 @@ impl CatalogObject {
             CatalogObject::Database(_) => ObjKind::Database,
             CatalogObject::Trigger(_) => ObjKind::Trigger,
             CatalogObject::Stats(_) => ObjKind::Stats,
+            CatalogObject::Ext(ExtObject::Subscription(_)) => ObjKind::Subscription,
             CatalogObject::Ext(_) => ObjKind::Ext,
             CatalogObject::Tablespace(_) => ObjKind::Tablespace,
             CatalogObject::ParameterAcl(_) => ObjKind::ParameterAcl,

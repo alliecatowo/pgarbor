@@ -335,7 +335,7 @@ pub struct Runtime {
     pub case_stack: Vec<Datum>,
     /// `(relation, rowid)` of every row the statement's UPDATE / DELETE operators have modified: a
     /// later operator of the same statement skips them (PG `TM_SelfModified`).
-    pub modified_rows: std::collections::HashSet<(pgarbor_common::Oid, u64)>,
+    pub modified_rows: std::collections::HashMap<(pgarbor_common::Oid, u64), Option<Vec<u8>>>,
     /// The relations the statement writes or locks rows of, with the lock it has on them.
     pub(crate) target_locks: Vec<(Oid, LockMode)>,
     /// The tables its foreign key checks have locked.

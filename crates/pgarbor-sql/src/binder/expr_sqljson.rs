@@ -124,6 +124,31 @@ fn pseudo_returning() -> PgError {
     PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "returning pseudo-types is not supported in SQL/JSON functions")
 }
 
+/// PG `ValidJsonBehaviorDefaultExpr` and the two checks after it: a DEFAULT is a constant, a function or an
+/// operator (under casts and domain checks), with no column reference and no set.
+fn check_default_expr(e: &BoundExpr, pos: Option<u32>) -> Result<()> {
+    fn valid_shape(e: &BoundExpr) -> bool {
+        match &e.kind {
+            ExprKind::Const(_) | ExprKind::FuncCall(_) | ExprKind::Op(_) => true,
+            ExprKind::Cast(c) => valid_shape(&c.arg),
+            ExprKind::CoerceToDomain(c) => valid_shape(&c.arg),
+            ExprKind::Collate(c) => valid_shape(&c.arg),
+            _ => false,
+        }
+    }
+    let data = |msg: &str| at(PgError::new(SqlState(*b"42804"), msg), pos);
+    if !valid_shape(e) {
+        return Err(data("can only specify a constant, non-aggregate function, or operator expression for DEFAULT"));
+    }
+    if e.any(&mut |x| matches!(x.kind, ExprKind::Column(_))) {
+        return Err(data("DEFAULT expression must not contain column references"));
+    }
+    if e.contains_srf() {
+        return Err(data("DEFAULT expression must not return a set"));
+    }
+    Ok(())
+}
+
 fn is_string(env: &dyn TypeEnv, oid: u32) -> bool {
     let base = base_type_and_typmod(env, oid, -1).0;
     pgarbor_types::registry::type_category(env, base) == b'S'
@@ -224,11 +249,26 @@ fn behavior(
         ("empty_object", SqlJsonOp::Query) => Some(JsonBehavior::EmptyObject),
         ("default", SqlJsonOp::Value | SqlJsonOp::Query) => {
             let arg = bind_arg(b, call.expr(number(item, "arg"))?, ec)?;
-            let value = match coerce::try_coerce(b, &arg, returning, CastContext::Assignment, CoercionForm::Implicit)? {
+            check_default_expr(&arg.expr, arg.pos)?;
+            // PG `transformJsonBehavior`: a string or bit target takes an assignment cast, any other an explicit one.
+            let env: &dyn TypeEnv = b.env;
+            let base = base_type_and_typmod(env, returning.oid, -1).0;
+            let context = if is_string(env, base) || matches!(base, oids::BIT | oids::VARBIT) {
+                CastContext::Assignment
+            } else {
+                CastContext::Explicit
+            };
+            let value = match coerce::try_coerce(b, &arg, returning, context, CoercionForm::Implicit)? {
                 Some(v) => v,
+                // A jsonb value is coerced at run time (`json_populate_type`), so it is not refused here.
+                None if arg.ty().oid == oids::JSONB => {
+                    let plan = pgarbor_types::cast::CastPlan { from: arg.ty(), to: returning, context: CastContext::Explicit, steps: Vec::new() };
+                    coerce::make_cast_node(arg.expr.clone(), plan, CoercionForm::Implicit)
+                }
                 None => {
                     let msg = format!("cannot cast behavior expression of type {} to {}", b.type_name(arg.ty()), b.type_name(returning));
-                    return Err(at(PgError::new(SqlState(*b"42846"), msg), arg.pos));
+                    let hint = format!("You will need to explicitly cast the expression to type {}.", b.type_name(returning));
+                    return Err(at(PgError::new(SqlState(*b"42846"), msg).with_hint(hint), arg.pos));
                 }
             };
             check_default_collation(b, &value, returning, arg.pos)?;
@@ -529,9 +569,17 @@ pub(super) fn bind_is_json(b: &mut Binder, left: &Expr, list: &[Expr], ec: ExprC
     let env: &dyn TypeEnv = b.env;
     let base = base_type_and_typmod(env, ty.oid, -1).0;
     if !matches!(base, oids::JSON | oids::JSONB | oids::BYTEA) && !is_string(env, base) {
+        // PG `transformJsonIsPredicate` gives this error no position.
         let msg = format!("cannot use type {} in IS JSON predicate", b.type_name(ty));
-        return Err(at(PgError::new(SqlState(*b"42804"), msg), arg.pos));
+        return Err(PgError::new(SqlState(*b"42804"), msg));
     }
+    // PG `transformJsonParseArg`: a string-category input is coerced implicitly to text, and a type without
+    // that cast is refused (42846) at the argument.
+    let value = if is_string(env, base) {
+        coerce::coerce_strict(b, &BoundArg::new(value, arg.pos), TypeId::of(oids::TEXT), CastContext::Implicit, CoercionForm::Implicit)?
+    } else {
+        value
+    };
     let node = IsJsonExpr { arg: value, negated, kind, unique_keys };
     Ok(Some(BoundExpr::new(ExprKind::IsJson(Box::new(node)), TypeId::BOOL)))
 }

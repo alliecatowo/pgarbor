@@ -464,6 +464,7 @@ fn build_and_emit(
         first_nodes: actual.map(|_| first_nodes(plan)).unwrap_or_default(),
         hidden: None,
         printed: vec![false; plan.subplans.len()],
+        below_top: Default::default(),
     };
     let root = builder.build_root()?;
     match options.format {
@@ -595,6 +596,8 @@ struct Builder<'a> {
     hidden: Option<Hidden>,
     /// Sub-plans already rendered (each is printed once, under the first node that owns it).
     printed: Vec<bool>,
+    /// Nodes under the top node of their query level, which prints their init plans.
+    below_top: std::collections::HashSet<*const PlanNode>,
 }
 
 impl<'a> Builder<'a> {
@@ -702,7 +705,24 @@ impl<'a> Builder<'a> {
     fn owned_blocks(&mut self, node: &PlanNode) -> Result<(Vec<TNode>, Vec<TNode>)> {
         let mut inits = Vec::new();
         let mut subs = Vec::new();
-        for id in owned_subplan_ids(node) {
+        let mut ids = owned_subplan_ids(node);
+        // PG `SS_attach_initplans`: the top node of a query level has the init plans of the whole level.
+        if !self.below_top.contains(&std::ptr::from_ref(node)) {
+            let under = |parent| PlanNode::children(parent).into_iter().map(move |child| (parent, child));
+            let mut level: Vec<(&PlanNode, &PlanNode)> = under(node).collect();
+            while let Some((parent, below)) = level.pop() {
+                if !same_query_level(parent, below) {
+                    continue;
+                }
+                self.below_top.insert(std::ptr::from_ref(below));
+                let is_init = |id: &u32| self.plan.subplans.get(*id as usize).is_some_and(|d| d.is_initplan);
+                ids.extend(owned_subplan_ids(below).into_iter().filter(is_init));
+                level.extend(under(below));
+            }
+            ids.sort_unstable();
+            ids.dedup();
+        }
+        for id in ids {
             if let Some(block) = self.subplan_block(id as usize)? {
                 if block.rel == "InitPlan" {
                     inits.push(block);
@@ -784,7 +804,8 @@ impl<'a> Builder<'a> {
                     actual: filled,
                     disabled: false,
                     members: Vec::new(),
-                    props: table.map(|t| t.props(text)).unwrap_or_default(),
+                    // It returns the rows of its input as they are.
+                    props: inner.props.iter().filter(|p| p.key == "Output").cloned().chain(table.map(|t| t.props(text)).unwrap_or_default()).collect(),
                     children: vec![inner],
                 });
             } else {
@@ -1181,6 +1202,12 @@ fn node_exprs(kind: &NodeKind) -> Vec<&BoundExpr> {
     v
 }
 
+/// Whether `below` is planned as part of the query of `top`: at its level, or in a sub-select that PostgreSQL merges into it.
+fn same_query_level(parent: &PlanNode, below: &PlanNode) -> bool {
+    let merged = |n: &PlanNode| matches!(&n.kind, NodeKind::Project(p) if p.scan.as_ref().is_some_and(|s| s.merged));
+    parent.level == below.level || merged(parent) || merged(below)
+}
+
 /// Sub-plan ids referenced by the node's own expressions (sorted, unique).
 fn owned_subplan_ids(node: &PlanNode) -> Vec<u32> {
     let mut ids: Vec<u32> = Vec::new();
@@ -1191,6 +1218,12 @@ fn owned_subplan_ids(node: &PlanNode) -> Vec<u32> {
             }
             true
         });
+    }
+    // The init plans whose values say which partitions an `Append` reads are shown with it, not with its first child.
+    if let NodeKind::Append(append) = &node.kind {
+        if let Some(prune) = &append.prune {
+            prune.init_plans(&mut ids);
+        }
     }
     ids.sort_unstable();
     ids.dedup();

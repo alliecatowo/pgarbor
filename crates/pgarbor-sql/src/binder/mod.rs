@@ -44,6 +44,7 @@ pub mod ddl_like;
 pub mod ddl_index;
 pub mod ddl_objects;
 pub mod ddl_policy;
+mod ddl_publication;
 pub mod ddl_partition;
 pub mod ddl_table;
 pub mod ddl_trigger;

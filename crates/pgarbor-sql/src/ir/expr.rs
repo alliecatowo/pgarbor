@@ -765,6 +765,8 @@ pub struct GroupingExpr {
     /// executor evaluates `GROUPING` from this slot; it is the only bind-time node kind that may
     /// remain in an executable plan.
     pub mask_slot: Option<u32>,
+    /// PG `agglevelsup`: the query level, counted outwards, whose grouping sets the arguments belong to.
+    pub levels_up: u32,
 }
 
 /// Parameterless SQL-standard value functions. PG `SQLValueFunction`.

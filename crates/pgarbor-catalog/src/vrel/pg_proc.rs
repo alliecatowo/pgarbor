@@ -365,7 +365,7 @@ fn builtin_proc_row(schema: &'static SystemRel, p: &BuiltinProc, snap: &CatalogS
         .set("prosrc", d::text(prosrc))
         .set(
             "probin",
-            if builtin::PLPGSQL_HANDLERS.contains(&p.oid) { d::text("$libdir/plpgsql") } else { Datum::Null },
+            if builtin::PLPGSQL_HANDLERS.contains(&p.oid) { d::text("$libdir/plpgsql") } else { builtin_probin(p.oid).map_or(Datum::Null, |s| d::text(&s)) },
         )
         .set("prosqlbody", Datum::Null)
         .set("proconfig", Datum::Null)
@@ -653,4 +653,12 @@ mod tests {
         let env = env_with(Vec::new());
         assert_eq!(scan(&PgLanguage, &env, Vec::new()).len(), 4);
     }
+}
+
+/// `probin` of a built-in C function (PostgreSQL's catalog data), None for other procs.
+fn builtin_probin(oid: Oid) -> Option<String> {
+    pgarbor_types::catalog_data::BUILTIN_PROBIN
+        .iter()
+        .find(|(o, _)| *o == oid)
+        .map(|(_, probin)| (*probin).to_string())
 }

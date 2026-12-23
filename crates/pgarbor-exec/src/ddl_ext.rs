@@ -5,6 +5,7 @@
 use pgarbor_catalog::ddl::contrib::ExtensionPlan;
 use pgarbor_catalog::ddl::ext_spec::ExtDdl;
 use pgarbor_catalog::ddl::foreign::{ForeignChange, ForeignDdl};
+use pgarbor_catalog::env::CatalogEnv;
 use pgarbor_catalog::model::ObjClass;
 use pgarbor_catalog::DdlOutcome;
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
@@ -81,6 +82,15 @@ pub fn exec_ext(cx: &mut ExecContext, stmt: &ExtDdl) -> Result<ExecResult> {
         None => outcome,
     };
     run_followups(cx, &outcome.follow_ups, None, &[])?;
+    if matches!(stmt, ExtDdl::CreatePublication { .. }) && cx.se.guc.get("wal_level").as_deref() != Some("logical") {
+        let warning = PgError::new(
+            SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "\"wal_level\" is insufficient to publish logical changes",
+        )
+        .with_hint("Set \"wal_level\" to \"logical\" before creating subscriptions.")
+        .with_severity(Severity::Warning);
+        cx.notice(warning);
+    }
     if let ExtDdl::Foreign(ForeignDdl::TableOptions { table, changes, .. }) = stmt {
         // A failure undoes the statement that has just stored the options.
         for check in pgarbor_catalog::ddl::foreign::altered_option_checks(&before, table, changes)?.0 {
@@ -101,6 +111,20 @@ fn store_validated(cx: &mut ExecContext, change: ForeignChange) -> Result<DdlOut
         return Err(PgError::new(SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE, "attempted to update invisible tuple"));
     }
     Ok(run_ddl(cx, |ddl| ddl.store_foreign(change))?.1)
+}
+
+/// The command a subscription statement is named by when it cannot run inside a transaction block
+/// or a function: it would have to make or drop a slot at the publisher.
+pub fn subscription_outside_block(env: &CatalogEnv, stmt: &ExtDdl) -> Option<&'static str> {
+    use pgarbor_catalog::ddl::subscription::{create_outside_block_only, outside_block_only};
+    match stmt {
+        ExtDdl::CreateSubscription { defs, .. } => create_outside_block_only(defs),
+        ExtDdl::AlterSubscription { name, change } => {
+            outside_block_only(env.snapshot(), env.database(), name, Some(change))
+        }
+        ExtDdl::DropSubscription { name, .. } => outside_block_only(env.snapshot(), env.database(), name, None),
+        _ => None,
+    }
 }
 
 /// Call the user-defined option validator for the options of a new foreign table and of its columns. A failure

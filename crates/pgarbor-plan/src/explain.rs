@@ -280,6 +280,8 @@ fn label_of(node: &PlanNode, verbose: bool) -> Result<String> {
             // The empty set takes no hash table.
             AggStrategy::Hashed if a.grouping_sets.iter().flatten().any(Vec::is_empty) => "MixedAggregate".to_string(),
             AggStrategy::Hashed => "HashAggregate".to_string(),
+            // Grouping without aggregates is a node of its own (PG `Group`).
+            AggStrategy::Sorted if a.aggs.is_empty() && !a.group_keys.is_empty() && a.grouping_sets.is_none() => "Group".to_string(),
             AggStrategy::Sorted => "GroupAggregate".to_string(),
         },
         NodeKind::WindowAgg(_) => "WindowAgg".to_string(),
@@ -1344,6 +1346,7 @@ fn ann_shown(
             input = given;
         }
     }
+    st.stand_ins = crate::explain_names::stand_ins(st, node);
     if let NodeKind::Aggregate(a) = &node.kind {
         // PG has the input compute the keys.
         let scope = Scope { level, qualify, outer: outer.as_slice(), below: &input.under, reads: input.reads };
@@ -1438,6 +1441,12 @@ fn node_props(
                 }
                 // A bitmap has no target list; its `vars` only name the columns of `Index Cond`.
                 NodeKind::BitmapIndexScan(_) => None,
+                // PG's target list of ModifyTable is its RETURNING list, read from the statement's rows.
+                NodeKind::ModifyTable(m) if !m.returning.is_empty() => {
+                    let row = st.dml_rows.get(&level).map(|r| r.returning_row(&m.target)).unwrap_or_default();
+                    projected = m.returning.iter().map(|e| over_row(e, &row)).collect();
+                    Some((projected.as_slice(), level))
+                }
                 NodeKind::IndexScan(IndexScan { index_only: Some(only), .. }) => {
                     in_index = entry_columns(&node.vars, &only.columns);
                     Some((in_index.as_slice(), level))
@@ -1639,6 +1648,15 @@ pub fn annotate_plan(st: &mut PlannerState<'_>, root: &mut PlanNode) -> Result<(
         }
     });
     named?;
+    // Which sub-selects keep a scan of their own decides which range entries are named.
+    let names = st.range_names.clone();
+    let mut marked = Ok(());
+    each_tree(st, root, &mut |tree| {
+        if marked.is_ok() {
+            marked = mark_shown(&names, tree, false, None);
+        }
+    });
+    marked?;
     crate::explain_names::name_ranges(st, root);
     let mut result = Ok(());
     each_tree(st, root, &mut |tree| {

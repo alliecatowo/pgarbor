@@ -147,32 +147,47 @@ impl Interp {
         }
     }
 
+    /// The error of a failed variable initialization, with its CONTEXT line (PG `exec_stmt_block`).
+    fn init_failed(&mut self, block_line: u32, e: PgError) -> PgError {
+        self.set_site(ErrSite::Stmt { line: block_line, what: "statement block" });
+        self.set_site(ErrSite::Text(format!("line {block_line} during statement block local variable initialization")));
+        e
+    }
+
     /// One declaration (PG `exec_stmt_block` variable initialization).
     fn declare(&mut self, cx: &mut ExecContext, d: &PlDecl, block_line: u32) -> Result<()> {
         match d {
             PlDecl::Var { name, constant, ty, not_null, default, .. } => {
                 let tid = self.resolve_type(cx, ty)?;
+                // PG evaluates the default before the variable's name is in scope, so `x int := x + 1`
+                // does not see the variable itself.
+                let init = match default {
+                    Some(def) => Some(self.eval_expr(cx, def, None).map_err(|e| self.init_failed(block_line, e))?),
+                    None => None,
+                };
                 let idx = self.declare_var(cx, name, tid, Datum::Null)?;
                 {
                     let mut vars = self.vars.borrow_mut();
                     vars[idx].not_null = *not_null;
                 }
-                if let Some(def) = default {
-                    let r = (|| -> Result<()> {
-                        let (v, t) = self.eval_expr(cx, def, None)?;
-                        // A NOT NULL default that evaluates to NULL.
-                        self.assign_var(cx, idx, v, t)
-                    })();
-                    if let Err(e) = r {
-                        self.set_site(ErrSite::Stmt { line: block_line, what: "statement block" });
-                        self.set_site(ErrSite::Text(format!("line {block_line} during statement block local variable initialization")));
-                        return Err(e);
-                    }
+                if let Some((v, t)) = init {
+                    // A NOT NULL default that evaluates to NULL.
+                    self.assign_var(cx, idx, v, t).map_err(|e| self.init_failed(block_line, e))?;
                 } else if tid.oid != oids::RECORD {
                     // Row variables start as a row of NULLs.
                     let fields = self.vars.borrow()[idx].rec_fields.clone();
                     if fields.is_some() {
                         self.vars.borrow_mut()[idx].value = Datum::Null;
+                    } else {
+                        // PG assigns NULL to every variable without a default, so a domain can reject it
+                        // (`does not allow null values`, a NOT NULL domain). The value is UNKNOWN, so no
+                        // coercion runs first.
+                        let r = plfunc::coerce_value(cx, Datum::Null, TypeId::of(oids::UNKNOWN), tid).map(|_| ());
+                        if let Err(e) = r {
+                            self.set_site(ErrSite::Stmt { line: block_line, what: "statement block" });
+                            self.set_site(ErrSite::Text(format!("line {block_line} during statement block local variable initialization")));
+                            return Err(e);
+                        }
                     }
                 }
                 self.vars.borrow_mut()[idx].constant = *constant;
@@ -707,14 +722,11 @@ impl Interp {
         match q {
             PlQuery::Static(sql) => self.run_sql(cx, &sql.text, sql.offset, &|stmt| {
                 observe(stmt);
-                if !matches!(stmt, BoundStatement::Query(_)) && !stmt_returns_rows(stmt) {
-                    return Err(not_a_query_error(stmt, cursor));
-                }
-                Ok(())
+                check_returns_tuples(stmt, cursor).map_err(|e| e.with_context_line(format!("SQL statement \"{}\"", sql.text)))
             }),
             PlQuery::Execute { .. } => self.run_dynamic(cx, text, args, &|stmt| {
                 observe(stmt);
-                Ok(())
+                check_returns_tuples(stmt, cursor).map_err(|e| e.with_context_line(format!("SQL statement \"{text}\"")))
             }),
         }
     }
@@ -777,6 +789,16 @@ impl Interp {
                         return Ok(());
                     }
                     let fields = fields.unwrap_or_default();
+                    // PG `exec_move_row_from_fields` under strict_multi_assignment: each field with no
+                    // source value, and the source values past the last field, are reported.
+                    if let Some(sev) = extra_check(cx, "strict_multi_assignment") {
+                        for _ in row.len()..fields.len() {
+                            raise_strict_multi(cx, sev)?;
+                        }
+                        if row.len() > fields.len() {
+                            raise_strict_multi(cx, sev)?;
+                        }
+                    }
                     let mut vals = Vec::with_capacity(fields.len());
                     let mut it = row.into_iter();
                     for (k, (_, ft)) in fields.iter().enumerate() {
@@ -788,15 +810,35 @@ impl Interp {
                     return Ok(());
                 }
             }
+            // PG `exec_move_row`: a scalar target takes the first column, which strict_multi_assignment
+            // reports when the query has more than one.
+            if types.len() > 1 {
+                if let Some(sev) = extra_check(cx, "strict_multi_assignment") {
+                    raise_strict_multi(cx, sev)?;
+                }
+            }
             let v = row.into_iter().next().unwrap_or(Datum::Null);
             let ty = types.first().copied().unwrap_or(TypeId::UNKNOWN);
             return self.assign_target(cx, t, v, ty);
         }
+        // PG `exec_move_row`: with the extra check strict_multi_assignment, a target with no source
+        // column, or a source column with no target, is reported once for each.
+        let strict_multi = extra_check(cx, "strict_multi_assignment");
         let mut it = row.into_iter();
         for (k, t) in targets.iter().enumerate() {
+            if k >= types.len() {
+                if let Some(sev) = strict_multi {
+                    raise_strict_multi(cx, sev)?;
+                }
+            }
             let v = it.next().unwrap_or(Datum::Null);
             let ty = types.get(k).copied().unwrap_or(TypeId::UNKNOWN);
             self.assign_target(cx, t, v, ty)?;
+        }
+        if let Some(sev) = strict_multi {
+            if targets.len() < types.len() {
+                raise_strict_multi(cx, sev)?;
+            }
         }
         Ok(())
     }
@@ -843,13 +885,21 @@ impl Interp {
             }
             return self.assign_nulls(cx, targets, &types, &names);
         }
-        if n > 1 && (strict || is_dml) {
+        // PG `exec_stmt_execsql`: several rows are an error for STRICT and DML; the extra check
+        // too_many_rows makes them an error or a warning for any other statement.
+        let too_many = extra_check(cx, "too_many_rows");
+        if n > 1 && (strict || is_dml || too_many.is_some()) {
+            let sev = if strict || is_dml { Severity::Error } else { too_many.unwrap_or(Severity::Warning) };
             let mut e = PgError::new(sqlstate("P0003"), "query returned more than one row");
             // EXECUTE reports the bare error; static statements add the hint.
             if !dynamic {
                 e = e.with_hint("Make sure the query returns a single row, or use LIMIT 1.");
             }
-            return Err(with_optional_detail(e, self.strict_params_detail(cx, params)?));
+            let e = with_optional_detail(e, self.strict_params_detail(cx, params)?);
+            if matches!(sev, Severity::Error) {
+                return Err(e);
+            }
+            cx.notice(e.with_severity(Severity::Warning));
         }
         let row = r.rows.into_iter().next().unwrap_or_default();
         self.assign_row(cx, targets, row, &types, &names)
@@ -1376,6 +1426,16 @@ fn stmt_returns_rows(stmt: &BoundStatement) -> bool {
     stmt.result_columns().is_some_and(|c| !c.is_empty())
 }
 
+/// The statement of a FOR, RETURN QUERY or OPEN must return tuples: a `SELECT INTO` (which makes a table
+/// and returns none) or another command with no result columns is refused before it runs.
+fn check_returns_tuples(stmt: &BoundStatement, cursor: bool) -> Result<()> {
+    let select_into = matches!(stmt, BoundStatement::CreateTableAs(c) if c.select_into);
+    if select_into || (!matches!(stmt, BoundStatement::Query(_)) && !stmt_returns_rows(stmt)) {
+        return Err(not_a_query_error(stmt, cursor));
+    }
+    Ok(())
+}
+
 /// A query that returns no rows, where the PL/pgSQL statement needs some: OPEN of a cursor says it cannot
 /// be opened; RETURN QUERY and FOR say the command does not return tuples (PG `_SPI_cursor_open` and
 /// `SPI_execute_plan`'s `must_return_tuples` check, `SELECT INTO` for a SELECT that makes a table).
@@ -1489,5 +1549,35 @@ fn check_record_value(
             return mismatch(super::rowmatch::column_mismatch(cx, have, *to, name, k + 1)?);
         }
     }
+    Ok(())
+}
+
+/// The severity of the PL/pgSQL extra check `check` (PG `plpgsql_extra_errors` takes precedence over
+/// `plpgsql_extra_warnings`): `Error`, `Warning`, or `None` when the check is off. `all` names every check.
+pub(super) fn extra_check(cx: &ExecContext, check: &str) -> Option<Severity> {
+    let listed = |key: &str| {
+        cx.se.guc.get(key).is_some_and(|v| {
+            v.split(',').map(str::trim).any(|k| k.eq_ignore_ascii_case(check) || k.eq_ignore_ascii_case("all"))
+        })
+    };
+    if listed("plpgsql.extra_errors") {
+        Some(Severity::Error)
+    } else if listed("plpgsql.extra_warnings") {
+        Some(Severity::Warning)
+    } else {
+        None
+    }
+}
+
+/// PG `exec_move_row` strict_multi_assignment report: an error, or a warning that execution survives.
+fn raise_strict_multi(cx: &mut ExecContext, sev: Severity) -> Result<()> {
+    let which = if matches!(sev, Severity::Error) { "extra_errors" } else { "extra_warnings" };
+    let e = PgError::new(SqlState::DATATYPE_MISMATCH, "number of source and target fields in assignment does not match")
+        .with_detail(format!("strict_multi_assignment check of {which} is active."))
+        .with_hint("Make sure the query returns the exact list of columns.");
+    if matches!(sev, Severity::Error) {
+        return Err(e);
+    }
+    cx.notice(e.with_severity(Severity::Warning));
     Ok(())
 }

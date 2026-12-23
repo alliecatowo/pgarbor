@@ -28,6 +28,7 @@ use pgarbor_common::time::{SystemTime, UNIX_EPOCH};
 
 use pgarbor_catalog::session::{ActivityRow, BranchOp, BranchRow, BranchRows, BranchTable, CursorRow, LockRow, PreparedStatementRow, SettingRow};
 use pgarbor_catalog::acl::{has_parameter_privilege, RoleGraph};
+use pgarbor_catalog::builtin::BOOTSTRAP_SUPERUSER;
 use pgarbor_catalog::model::acl_mode;
 use pgarbor_catalog::{CatalogEnv, CatalogSnapshot};
 use pgarbor_common::{Oid, PgError, Result, Severity};
@@ -153,7 +154,7 @@ impl ParameterRights {
 
     /// The rights of `user`, connected to `database`.
     pub fn of_role(snap: &CatalogSnapshot, database: Oid, user: Oid) -> Result<ParameterRights> {
-        if snap.role(user).is_some_and(|r| r.superuser) {
+        if user == BOOTSTRAP_SUPERUSER || snap.role(user).is_some_and(|r| r.superuser) {
             return Ok(ParameterRights { superuser: true, granted: Vec::new() });
         }
         let mut granted = Vec::new();
@@ -362,6 +363,10 @@ pub trait EngineServices {
     fn notify(&self, _channel: &str, _payload: &str) -> Result<()> {
         Ok(())
     }
+    /// `pg_notification_queue_usage()`.
+    fn notification_queue_usage(&self) -> f64 {
+        0.0
+    }
     /// `pg_listening_channels()`.
     fn listening_channels(&self) -> Vec<String> {
         Vec::new()
@@ -413,7 +418,8 @@ pub struct SessionEnv<'a> {
     /// Session PRNG state (`pgarbor_types::prng`), shared across statements so `setseed` persists.
     pub rng: &'a Cell<u128>,
     /// Notices raised during execution, in order.
-    pub notices: RefCell<Vec<PgError>>,
+    /// Shared with the hook that sends them ahead of a lock wait.
+    pub notices: std::rc::Rc<RefCell<Vec<PgError>>>,
     pub options: ExecOptions,
 }
 
@@ -463,7 +469,7 @@ impl<'a> SessionEnv<'a> {
             statement_ts,
             txn_ts,
             rng,
-            notices: RefCell::new(Vec::new()),
+            notices: Default::default(),
             options: ExecOptions::default(),
         }
     }

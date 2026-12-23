@@ -355,7 +355,7 @@ fn bind_plain_body(b: &mut Binder, q: &Query, qctx: &QueryCtx, order_items: &[Or
         SetExpr::Values(v) => {
             let bv = with_scope(b, ScopeKind::Empty, |b| values::bind_values_body(b, v, None))?;
             let output = values::values_output_columns(&bv, &[]);
-            let order_by = order::bind_order_by_output(b, order_items, &output)?;
+            let order_by = order::bind_order_by_output(b, order_items, &output, &[])?;
             let (limit, offset, with_ties) = bind_tail(b, q, !order_by.is_empty())?;
             let locking = bind_locking(b, &q.locks, LockSite::Values)?;
             Ok(BoundQuery {
@@ -374,7 +374,8 @@ fn bind_plain_body(b: &mut Binder, q: &Query, qctx: &QueryCtx, order_items: &[Or
             let setop_bq = setop::bind_set_operation(b, op, set_quantifier, &**left, &**right, &child)?;
             let BoundQuery { body, output, .. } = setop_bq;
             order::check_setop_order_qualifiers(b, order_items)?;
-            let order_by = order::bind_order_by_output(b, order_items, &output)?;
+            let leaves = setop_leaf_outputs(&body);
+            let order_by = order::bind_order_by_output(b, order_items, &output, &leaves)?;
             order::check_setop_sort_collations(b, &body, &order_by)?;
             let (limit, offset, with_ties) = bind_tail(b, q, !order_by.is_empty())?;
             let locking = bind_locking(b, &q.locks, LockSite::SetOp)?;
@@ -382,7 +383,7 @@ fn bind_plain_body(b: &mut Binder, q: &Query, qctx: &QueryCtx, order_items: &[Or
         }
         SetExpr::Table(t) => {
             let (body, output) = bind_table_body(b, t)?;
-            let order_by = order::bind_order_by_output(b, order_items, &output)?;
+            let order_by = order::bind_order_by_output(b, order_items, &output, &[])?;
             let (limit, offset, with_ties) = bind_tail(b, q, !order_by.is_empty())?;
             let site = match &body {
                 QueryBody::Select(s) => LockSite::Select(&**s, &[]),
@@ -517,6 +518,24 @@ fn apply_output_aliases(output: &mut [OutputColumn], aliases: &[String]) -> Resu
 }
 
 /// The query-level ORDER BY items (`ORDER BY ALL` is not PostgreSQL syntax).
+/// Output columns of each leaf of a set-operation tree, left to right (PG's `*SELECT* N` entries).
+fn setop_leaf_outputs(body: &QueryBody) -> Vec<&[OutputColumn]> {
+    let mut leaves = Vec::new();
+    collect_setop_leaves(body, &mut leaves);
+    leaves
+}
+
+fn collect_setop_leaves<'a>(body: &'a QueryBody, leaves: &mut Vec<&'a [OutputColumn]>) {
+    if let QueryBody::SetOp(set) = body {
+        for child in [&set.left, &set.right] {
+            match &child.body {
+                QueryBody::SetOp(_) => collect_setop_leaves(&child.body, leaves),
+                _ => leaves.push(&child.output),
+            }
+        }
+    }
+}
+
 fn order_by_items(q: &Query) -> Result<&[OrderByExpr]> {
     match q.order_by.as_ref() {
         None => {

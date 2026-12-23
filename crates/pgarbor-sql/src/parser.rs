@@ -5713,13 +5713,44 @@ fn conflict_element(
     Ok(())
 }
 
+/// The first significant token of the statement that the indirected-target rewrite looks at. `EXPLAIN`
+/// options (`(..)`, `ANALYZE`, `VERBOSE`) come before the explained statement, so that statement is the head.
+fn statement_head(toks: &[TokenWithSpan]) -> Option<usize> {
+    let head = next_significant(toks, 0)?;
+    if bare_word(&toks[head].token).as_deref() != Some("EXPLAIN") {
+        return Some(head);
+    }
+    let mut at = next_significant(toks, head + 1)?;
+    if matches!(toks[at].token, Token::LParen) {
+        let mut depth = 0usize;
+        loop {
+            match toks[at].token {
+                Token::LParen => depth += 1,
+                Token::RParen => {
+                    depth = depth.checked_sub(1)?;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            at = next_significant(toks, at + 1)?;
+        }
+        return next_significant(toks, at + 1);
+    }
+    while matches!(bare_word(&toks[at].token).as_deref(), Some("ANALYZE" | "ANALYSE" | "VERBOSE")) {
+        at = next_significant(toks, at + 1)?;
+    }
+    Some(at)
+}
+
 /// Rewrite the indirected column targets of UPDATE `SET` lists, of INSERT column lists and of the
 /// `ON CONFLICT .. DO UPDATE SET` list of an INSERT, so that sqlparser accepts them (see
 /// [`SUBSCRIPT_TARGET_MARKER`]). Every other token is unchanged, so a statement without such a target
 /// is returned as it is.
 fn mark_subscript_targets(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
     let mut found: Vec<IndirectedTarget> = Vec::new();
-    if let Some(head) = next_significant(toks, 0) {
+    if let Some(head) = statement_head(toks) {
         match bare_word(&toks[head].token).as_deref() {
             Some("UPDATE") => {
                 if let Some(set) = find_depth0_word(toks, head + 1, "SET") {
@@ -9276,6 +9307,10 @@ mod tests {
         assert!(!marked("insert into t values (a[1])"));
         assert!(!marked("insert into t (select a[1] from u)"));
         assert!(!marked("select a[1], b[2:3] from t"));
+        // EXPLAIN options come before the explained UPDATE, which is still a target list.
+        assert!(marked("explain (verbose, costs off) update t set a[1].r = 1 where a[1].i > 0"));
+        assert!(marked("explain analyze update t set a[1] = 1"));
+        assert!(!marked("explain (verbose) select a[1] from t"));
     }
 
     /// `COLLATION FOR (expr)` becomes the call `pg_collation_for(expr)`; other `COLLATION` uses are untouched.

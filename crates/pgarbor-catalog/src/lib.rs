@@ -41,6 +41,7 @@ pub mod cache;
 pub mod data;
 pub mod ddl;
 pub mod depend;
+pub mod publication_dml;
 pub mod deparse;
 pub mod describe;
 pub mod diff;

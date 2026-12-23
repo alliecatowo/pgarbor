@@ -329,7 +329,14 @@ fn sub_query(template: &Query, body: &SetExpr) -> Query {
 fn check_recursive_clauses(b: &Binder, q: &Query) -> Result<()> {
     if let Some(order_by) = &q.order_by {
         let pos = match &order_by.kind {
-            OrderByKind::Expressions(items) => items.first().and_then(|item| b.pos(&item.expr)),
+            OrderByKind::Expressions(items) => items.first().and_then(|item| {
+                let pos = b.pos(&item.expr);
+                // A parenthesized sub-select is located at its `(`, as PG's SubLink is.
+                match &item.expr {
+                    sqlparser::ast::Expr::Subquery(_) => super::expr_sublink::open_paren_pos(b, pos),
+                    _ => pos,
+                }
+            }),
             OrderByKind::All(_) => None,
         };
         return Err(not_impl("ORDER BY in a recursive query", pos));

@@ -64,6 +64,7 @@ pub const NAMES: &[&str] = &[
     "_pg_truetypmod",
     "pg_partition_root",
     "pg_get_keywords",
+    "pg_get_publication_tables",
     "pg_options_to_table",
     "pg_partition_tree",
     "pg_partition_ancestors",
@@ -76,12 +77,14 @@ pub const NAMES: &[&str] = &[
     "aclinsert",
     "aclremove",
     "hash_aclitem",
+    "hash_aclitem_extended",
 ];
 
 /// Set-returning procs among [`NAMES`].
 // CONTRACT
 pub const SET_NAMES: &[&str] = &[
     "pg_get_keywords",
+    "pg_get_publication_tables",
     "pg_options_to_table",
     "pg_partition_tree",
     "pg_partition_ancestors",
@@ -115,6 +118,7 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
             format!("{} is no longer supported", proc.name),
         )),
         "hash_aclitem" => hash_aclitem(ctx, args),
+        "hash_aclitem_extended" => hash_aclitem_extended(ctx, args),
         "pg_tablespace_location" => tablespace_location(ctx, args),
         "pg_indexam_has_property" => indexam_has_property(ctx, args),
         "pg_index_has_property" => index_has_property(ctx, args),
@@ -149,6 +153,7 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
 pub fn call_set(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<Vec<Datum>> {
     match proc.name {
         "pg_get_keywords" => keyword_rows(),
+        "pg_get_publication_tables" => publication_table_rows(ctx, args),
         "pg_options_to_table" => options_rows(args),
         "aclexplode" => aclexplode_rows(ctx, args),
         "pg_partition_tree" => Ok(partition_member(ctx, args).map_or_else(Vec::new, |rel| partition_tree_rows(ctx, rel))),
@@ -916,6 +921,16 @@ fn hash_aclitem(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
     }))
 }
 
+/// `hash_aclitem_extended(aclitem, seed)`: the sum of `hash_aclitem` widened to 64 bits; a zero seed
+/// keeps the sum, any other seed hashes it (PG `hash_aclitem_extended`).
+fn hash_aclitem_extended(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
+    let Some(item) = acl_item_arg(ctx, args, 0)? else { return Ok(Datum::Null) };
+    let Some(seed) = args.get(1).and_then(|d| d.as_i64()) else { return Ok(Datum::Null) };
+    let sum = item.privileges.wrapping_add(item.grantee).wrapping_add(item.grantor) as u32;
+    let hash = if seed == 0 { u64::from(sum) } else { pgarbor_types::compare::pg_hash_uint32_extended(sum, seed as u64)? };
+    Ok(Datum::Int8(hash as i64))
+}
+
 /// `aclexplode(aclitem[])`: one row (grantor, grantee, privilege_type, is_grantable) per privilege
 /// bit of each item, items in array order and privileges in ascending acl bit (PG `aclexplode`).
 fn aclexplode_rows(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Vec<Datum>> {
@@ -956,6 +971,34 @@ fn catalog_fk_rows() -> Vec<Datum> {
 
 /// `pg_options_to_table(text[])`: `name=value` elements split at the first `=`; a missing value is NULL.
 /// NULL elements are skipped (PG `untransformRelOptions`).
+fn publication_table_rows(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Vec<Datum>> {
+    use crate::vrel::pg_publication::{filter_text, published_tables};
+    let Some(Datum::Array(names)) = args.first() else { return Ok(Vec::new()) };
+    let snap = ctx.env.snapshot();
+    let publications = snap.publications();
+    let mut wanted = Vec::with_capacity(names.items.len());
+    for item in &names.items {
+        let Datum::Text(name) = item else { continue };
+        let found = publications.iter().find(|p| p.name == name.as_str()).copied().ok_or_else(|| {
+            PgError::new(SqlState::UNDEFINED_OBJECT, format!("publication \"{name}\" does not exist"))
+        })?;
+        wanted.push(found);
+    }
+    Ok(published_tables(snap, &wanted)
+        .into_iter()
+        .map(|t| {
+            let attnums = t.attnums();
+            let attrs = if attnums.is_empty() { Datum::Null } else { crate::vrel::rowbuild::d::int2vector(&attnums) };
+            Datum::Record(vec![
+                Datum::Oid(t.publication.oid),
+                Datum::Oid(t.relation.oid),
+                attrs,
+                filter_text(ctx.env, t.member),
+            ])
+        })
+        .collect())
+}
+
 fn options_rows(args: &[Datum]) -> Result<Vec<Datum>> {
     let arr = match args.first() {
         None | Some(Datum::Null) => return Ok(Vec::new()),
@@ -1083,6 +1126,10 @@ mod tests {
         assert_eq!(empty.message, "ACL arrays must be one-dimensional");
         // PostgreSQL 18.6: hash_aclitem(makeaclitem(0, 10, 'SELECT,INSERT', true)) = 13
         assert_eq!(call_named(&env, "hash_aclitem", &[Datum::text("=a*r*/postgres")])?, Datum::Int4(13));
+        // seed 0 keeps the 32-bit sum; other seeds hash it (hash_func: extended0 = standard).
+        let item = Datum::text("=a*r*/postgres");
+        assert_eq!(call_named(&env, "hash_aclitem_extended", &[item.clone(), Datum::Int8(0)])?, Datum::Int8(13));
+        assert_ne!(call_named(&env, "hash_aclitem_extended", &[item, Datum::Int8(1)])?, Datum::Int8(13));
         Ok(())
     }
 

@@ -11,7 +11,7 @@
 use super::ext_operator::{def_qname, def_typename, func_rettype, func_signature, lookup_func_exact, resolve_tn};
 use super::ext_spec::{DefItem, QName};
 use crate::index_am::{default_opclass, support_proc, type_opclass};
-use crate::builtin::LANG_INTERNAL;
+use crate::builtin::{BOOTSTRAP_SUPERUSER, LANG_INTERNAL};
 use crate::env::CatalogEnv;
 use crate::errors;
 use crate::model::*;
@@ -193,6 +193,16 @@ impl<'a> CatalogTxn<'a> {
     /// `CREATE TYPE name;` (PG `TypeShellMake`). Returns the type OID.
     pub fn create_shell_type(&mut self, name: &QName) -> Result<Oid> {
         self.require_superuser_for_base_type()?;
+        let env = self.env()?;
+        let ns = env.creation_namespace_for(name.schema.as_deref(), &name.name)?;
+        self.require_schema_create(ns)?;
+        self.check_type_name_free(ns, &name.name)?;
+        self.put_shell_type(ns, &name.name)
+    }
+
+    /// The shell that CREATE FUNCTION makes for an undefined return type (PG `compute_return_type`): it needs
+    /// CREATE on the schema and no superuser, unlike `CREATE TYPE name;`.
+    pub fn create_return_shell(&mut self, name: &QName) -> Result<Oid> {
         let env = self.env()?;
         let ns = env.creation_namespace_for(name.schema.as_deref(), &name.name)?;
         self.require_schema_create(ns)?;
@@ -403,11 +413,11 @@ impl<'a> CatalogTxn<'a> {
         ];
         let mut range_ctors = Vec::new();
         for f in &of_range {
-            range_ctors.push(self.store_function(f, false)?);
+            range_ctors.push(self.store_function_owned(f, false, BOOTSTRAP_SUPERUSER)?);
         }
         let mut multi_ctors = Vec::new();
         for f in &of_multirange {
-            multi_ctors.push(self.store_function(f, false)?);
+            multi_ctors.push(self.store_function_owned(f, false, BOOTSTRAP_SUPERUSER)?);
         }
         self.update_type(range, |t| {
             if let TypeDef::Range(r) = &mut t.def {

@@ -142,6 +142,9 @@ pub fn open_srf_desc(
                 let sess = ExecSessionInfo::new(&cx.se, &*cx.txn);
                 let cctx = CatalogCallCtx { env: &cx.se.env, session: &sess, io_config: &cx.se.io };
                 let vals = sysfuncs::call_set(&cctx, proc, &args)?;
+                if proc.name == "pg_get_publication_tables" {
+                    return Ok(values_iter(crate::rel_locks::lock_published(&mut *ex.cx, vals)?));
+                }
                 return Ok(values_iter(vals));
             }
             Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("function {} is not supported", proc.name)))

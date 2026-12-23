@@ -432,7 +432,9 @@ pub fn coerce_value(cx: &mut ExecContext, value: Datum, from: TypeId, to: TypeId
         return check_domain(cx, value, to);
     }
     if from.oid == to.oid && (to.typmod < 0 || from.typmod == to.typmod) {
-        return Ok(value);
+        // A variable of a domain type checks the domain's constraints on every assignment (PG
+        // `exec_cast_value`), even when the value already has that type.
+        return check_domain(cx, value, to);
     }
     if to.oid == oids::RECORD || to.oid == 0 || to.oid == oids::ANYELEMENT || from.oid == oids::UNKNOWN && to.oid == oids::TEXT {
         if let (Datum::Text(_), true) = (&value, from.oid == oids::UNKNOWN) {
@@ -548,7 +550,11 @@ pub fn call_sql_function(
         // Analysis errors of a single statement, and folding errors of an inlinable body, are raised while PG
         // inlines it into the caller's plan; run-time errors of an inlined expression carry no CONTEXT line.
         let in_statement = |e: PgError| sql_fn_context(e, f, i + 1, Some(&raw.text));
-        let analysis = |e: PgError| if early_analysis { body_error(e, f, Purpose::Inline) } else { in_statement(e) };
+        // Row security is applied by query rewrite, which inlining does not do, so what it refuses (42501)
+        // is reported by the statement that runs.
+        let analysis = |e: PgError| {
+            if early_analysis && e.sqlstate != SqlState::INSUFFICIENT_PRIVILEGE { body_error(e, f, Purpose::Inline) } else { in_statement(e) }
+        };
         let mut run = |cx: &mut ExecContext| -> Result<spi::SpiResult> {
             let bound = {
                 // A SQL-standard body keeps the objects it was created with, whatever the caller's

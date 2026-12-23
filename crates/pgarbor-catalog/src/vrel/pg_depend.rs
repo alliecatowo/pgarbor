@@ -219,7 +219,14 @@ fn shdepend_rows(snapshot: &CatalogSnapshot, schema: &'static SystemRel) -> Resu
             found.push((class_oid::PG_CLASS, relation.oid, 0, class_oid::PG_TABLESPACE, *space, b't'));
         }
     }
+    // `SHARED_DEPENDENCY_POLICY`: the roles of a policy's TO list.
+    for policy in snapshot.user_relations().flat_map(|r| &r.policies) {
+        for role in policy.roles.iter().filter(|role| **role >= FIRST_NORMAL_OID) {
+            found.push((class_oid::PG_POLICY, policy.oid, 0, class_oid::PG_AUTHID, *role, b'r'));
+        }
+    }
     found.sort();
+    found.dedup();
 
     let mut rows = Vec::with_capacity(found.len());
     for (classid, objid, objsubid, refclassid, refobjid, deptype) in found {

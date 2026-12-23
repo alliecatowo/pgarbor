@@ -373,7 +373,14 @@ fn probe(env: &CatalogEnv, k: &Key, q: &BoundExpr, rt: u32) -> Option<Hit> {
             if !value_ok(value, rt, false) {
                 return None;
             }
-            let operand = probe_value(env, k, value)?;
+            let operand = match probe_value(env, k, value) {
+                Some(operand) => operand,
+                // A minmax summary holds the key's own values. A value of another type is compared by the operator
+                // of the family, which the search does not evaluate: it keeps every range that has values, and the
+                // filter still checks each row.
+                None if k.rule == KeyRule::MinMax => value.clone(),
+                None => return None,
+            };
             let cond = OpExpr { op: op.clone(), args: vec![key.clone(), value.clone()] };
             Some(Hit {
                 test: ProbeTest::Op { op, strategy, value: operand },

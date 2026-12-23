@@ -246,6 +246,7 @@ impl Session {
             .with_temp_namespace(self.temp_namespace_oid(), &path)?
             .with_session(session, self.database_oid)
             .with_row_security(crate::guc_derive::row_security(&self.guc)?)
+            .with_io_config(crate::guc_derive::io_config(&self.guc)?)
             .with_check_function_bodies(crate::guc_derive::check_function_bodies(&self.guc)?)
             .with_icu_validation_level(crate::guc_derive::icu_validation_level(&self.guc)?)
             .with_printer(std::sync::Arc::new(pgarbor_sql::printer::SqlPrinter))
@@ -325,6 +326,7 @@ impl Session {
                 .with_temp_namespace(self.temp_namespace_oid(), &path)?
                 .with_session(session, self.database_oid)
                 .with_row_security(crate::guc_derive::row_security(&self.guc)?)
+                .with_io_config(crate::guc_derive::io_config(&self.guc)?)
                 .with_check_function_bodies(crate::guc_derive::check_function_bodies(&self.guc)?)
                 .with_icu_validation_level(crate::guc_derive::icu_validation_level(&self.guc)?)
                 .with_printer(std::sync::Arc::new(pgarbor_sql::printer::SqlPrinter))

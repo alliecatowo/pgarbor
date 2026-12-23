@@ -96,7 +96,7 @@ pub(crate) fn print_stored_expr(b: &mut Binder, stored: &StoredExpr, rel_oid: Oi
                 names: &names,
                 row: Some(quote_identifier(&rel.name)?),
             };
-            let ctx = DeparseCtx { env: b.env as &dyn TypeEnv, catalog: b.env, namer: &namer, opts, io: &pgarbor_types::IoConfig::default() };
+            let ctx = DeparseCtx { env: b.env as &dyn TypeEnv, catalog: b.env, namer: &namer, opts, io: &b.ctx.io_config };
             deparse_expr(&ctx, &bound)
         })
     })
@@ -304,7 +304,7 @@ pub(crate) fn store_expr_as(
     table: Option<Oid>,
     namer: &dyn ColumnNamer,
 ) -> Result<StoredExpr> {
-    let ctx = DeparseCtx { env: b.env as &dyn TypeEnv, catalog: b.env, namer, opts: DeparseOptions::default(), io: &pgarbor_types::IoConfig::default() };
+    let ctx = DeparseCtx { env: b.env as &dyn TypeEnv, catalog: b.env, namer, opts: DeparseOptions::default(), io: &b.ctx.io_config };
     let sql = nesting::readable(deparse_expr(&ctx, bound)?, parse_expr_text)?;
     let depends_on = collect_dependencies(b, bound, table)?;
     let mut casts = Vec::new();
@@ -645,16 +645,13 @@ impl ColumnNamer for StoredColumnNamer<'_> {
         if col.levels_up != 0 || col.rt_index != 1 {
             return None;
         }
-        // `tableoid` (PG `TableOidAttributeNumber`) is the one system column a generation
-        // expression may name; ruleutils prints it by its name.
-        if col.attnum == -6 {
-            return Some("tableoid".to_string());
+        // ruleutils prints a system column by its name. Policies may name any of them, generation
+        // expressions `tableoid` only (the binder refuses the others).
+        if col.attnum < 0 {
+            return super::scope::system_name(col.attnum).map(str::to_string);
         }
         if col.attnum == 0 {
             return self.row.as_ref().map(|table| format!("{table}.*"));
-        }
-        if col.attnum < 1 {
-            return None;
         }
         let name = (self.names)(col.attnum)?;
         quote_identifier(&name).ok()
@@ -666,8 +663,8 @@ impl ColumnNamer for StoredColumnNamer<'_> {
         Some(format!("{}.{}", quote_identifier(self.table?).ok()?, self.column(col)?))
     }
     fn column_name(&self, col: &ColumnRef) -> Option<String> {
-        if col.attnum == -6 {
-            return Some("tableoid".to_string());
+        if col.attnum < 0 {
+            return super::scope::system_name(col.attnum).map(str::to_string);
         }
         (self.names)(col.attnum)
     }

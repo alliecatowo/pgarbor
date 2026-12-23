@@ -254,6 +254,7 @@ impl<'a> CatalogTxn<'a> {
             ExtObject::TsConfig(c) => c.owner = new_owner,
             ExtObject::EventTrigger(t) => t.owner = new_owner,
             ExtObject::Publication(p) => p.owner = new_owner,
+            ExtObject::Subscription(s) => s.owner = new_owner,
             ExtObject::Statistic(s) => s.owner = new_owner,
             ExtObject::TsDict(d) => d.owner = new_owner,
             _ => return Err(PgError::internal("ALTER OWNER on an object without owner")),

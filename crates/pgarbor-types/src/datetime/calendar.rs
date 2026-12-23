@@ -175,19 +175,25 @@ fn itm_micros(itm: &Itm) -> Option<i64> {
 // Public conversions.
 // ---------------------------------------------------------------------------------------------
 
-/// Broken-down fields → timestamp µs since 2000-01-01, interpreting the fields as local time at
-/// `tz_secs_west` (None = UTC / timestamp without tz). PG `tm2timestamp`.
-// CONTRACT
-pub fn tm2timestamp(tm: &Tm, tz_secs_west: Option<i32>) -> Result<i64> {
+/// Broken-down fields → µs since 2000-01-01 as written, with no range check: PG's
+/// `DetermineTimeZoneOffset` converts this way, so a local time just before the representable range
+/// still names its zone offset. Fields that are not a valid date or time are still an error.
+pub fn tm2timestamp_unchecked(tm: &Tm) -> Result<i64> {
     if !valid_ymd(tm.year, tm.mon, tm.mday) {
         return Err(oor_timestamp());
     }
     let date = jd64(i64::from(tm.year), i64::from(tm.mon), i64::from(tm.mday)) - i64::from(POSTGRES_EPOCH_JDATE);
     let time = time2t(tm.hour, tm.min, tm.sec, tm.fsec).ok_or_else(oor_timestamp)?;
-    let mut result = date
-        .checked_mul(USECS_PER_DAY)
+    date.checked_mul(USECS_PER_DAY)
         .and_then(|d| d.checked_add(time))
-        .ok_or_else(oor_timestamp)?;
+        .ok_or_else(oor_timestamp)
+}
+
+/// Broken-down fields → timestamp µs since 2000-01-01, interpreting the fields as local time at
+/// `tz_secs_west` (None = UTC / timestamp without tz). PG `tm2timestamp`.
+// CONTRACT
+pub fn tm2timestamp(tm: &Tm, tz_secs_west: Option<i32>) -> Result<i64> {
+    let mut result = tm2timestamp_unchecked(tm)?;
     if let Some(west) = tz_secs_west {
         // local = utc - west, so utc = local + west.
         let shift = i64::from(west).checked_mul(USECS_PER_SEC).ok_or_else(oor_timestamp)?;
@@ -401,6 +407,16 @@ mod tests {
         assert_eq!(tm2timestamp(&ymd(-4713, 11, 24), None), Ok(MIN_TIMESTAMP));
         assert!(tm2timestamp(&ymd(-4713, 11, 23), None).is_err());
         assert!(tm2timestamp(&ymd(2000, 2, 30), None).is_err());
+    }
+
+    #[test]
+    fn unchecked_conversion_keeps_local_times_below_the_range() {
+        // 4714-11-23 16:00 BC, the local time of 4714-11-24 00:00 UTC in PST: outside the range as
+        // a local value, but a zone offset is still looked up for it (PG DetermineTimeZoneOffset).
+        let tm = Tm { hour: 16, ..ymd(-4713, 11, 23) };
+        assert!(tm2timestamp(&tm, None).is_err());
+        assert_eq!(tm2timestamp_unchecked(&tm), Ok(MIN_TIMESTAMP - 8 * 3600 * 1_000_000));
+        assert_eq!(tm2timestamp_unchecked(&ymd(2000, 2, 30)).unwrap_err().sqlstate.code(), "22008");
     }
 
     #[test]

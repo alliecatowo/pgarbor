@@ -79,10 +79,14 @@ pub struct VarHook {
     scopes: Rc<RefCell<Vec<Scope>>>,
     /// Number of `$n` parameters declared before the variable slots.
     base: u32,
+    /// The variable slot of each `$n` parameter (`$n` is `param_slots[n - 1]`).
+    param_slots: Vec<usize>,
     /// Values of the variable references made so far (slot `base + i + 1`).
     pub extra: RefCell<Vec<(TypeId, Datum)>>,
     /// The variable each entry of `extra` refers to and where the text names it (same order).
     refs: RefCell<Vec<(VarRef, Option<u32>)>>,
+    /// The routine parameters the statement names (their slots); they keep their own `$n`.
+    used_params: RefCell<Vec<usize>>,
     /// Every name the binder asked about and the type it got (`None` = not a variable).
     lookups: RefCell<Vec<Lookup>>,
     conflict: PlConflict,
@@ -103,7 +107,9 @@ impl VarHook {
         let vars = self.vars.borrow();
         let refs = self.refs.borrow();
         let extra = self.extra.borrow();
-        let mut found: Vec<_> = refs.iter().zip(extra.iter()).collect();
+        let params: Vec<_> =
+            self.used_params.borrow().iter().map(|&i| ((VarRef::Var(i), None), (vars[i].ty, vars[i].value.clone()))).collect();
+        let mut found: Vec<_> = refs.iter().zip(extra.iter()).chain(params.iter().map(|(r, v)| (r, v))).collect();
         // The binder does not resolve references in text order.
         found.sort_by_key(|((r, pos), _)| match r {
             VarRef::Var(i) => (false, *i, None),
@@ -142,12 +148,30 @@ impl VarHook {
     fn reference(&self, qualifier: &[String], name: &str, pos: Option<u32>) -> Result<Option<BoundExpr>> {
         let mut parts: Vec<String> = qualifier.to_vec();
         parts.push(name.to_string());
+        // `rec.*` is never a field named `*`: it is the whole row of `rec` (below).
         let r = {
             let scopes = self.scopes.borrow();
             let vars = self.vars.borrow();
-            resolve_parts(&scopes, &vars, &parts)
+            if name == "*" { None } else { resolve_parts(&scopes, &vars, &parts) }
         };
-        let Some(r) = r else { return Ok(None) };
+        let r = match r {
+            Some(r) => r,
+            // `rec.*`: the whole row of a composite variable (PG `plpgsql_post_column_ref` on a row or record).
+            None if name == "*" && !qualifier.is_empty() => {
+                let whole = {
+                    let scopes = self.scopes.borrow();
+                    let vars = self.vars.borrow();
+                    resolve_parts(&scopes, &vars, qualifier)
+                };
+                match whole {
+                    Some(VarRef::Var(i)) if self.vars.borrow()[i].is_record() || self.vars.borrow()[i].rec_fields.is_some() => {
+                        VarRef::Var(i)
+                    }
+                    _ => return Ok(None),
+                }
+            }
+            None => return Ok(None),
+        };
         let (value, ty) = {
             let vars = self.vars.borrow();
             match &r {
@@ -160,6 +184,13 @@ impl VarHook {
         };
         // Every use of one variable in a statement is the same `$n` (PG `replace_nonsql_param` maps a datum
         // to one parameter), so `unique1/p1` and `unique1/$1` of the same datum match in GROUP BY.
+        // A routine parameter is already `$n` (its slot is `param_slots[n-1]`), so the name is that `$n` too.
+        if let VarRef::Var(i) = &r {
+            if let Some(j) = self.param_slots.iter().position(|&slot| slot == *i) {
+                self.used_params.borrow_mut().push(*i);
+                return Ok(Some(BoundExpr::param(j as u32 + 1, ty)));
+            }
+        }
         let mut extra = self.extra.borrow_mut();
         let mut refs = self.refs.borrow_mut();
         if let Some(k) = refs.iter().position(|(seen, _)| *seen == r) {
@@ -240,8 +271,10 @@ impl Interp {
             vars: Rc::clone(&self.vars),
             scopes: Rc::clone(&self.scopes),
             base: self.param_slots.len() as u32,
+            param_slots: self.param_slots.clone(),
             extra: RefCell::new(Vec::new()),
             refs: RefCell::new(Vec::new()),
+            used_params: RefCell::new(Vec::new()),
             lookups: RefCell::new(Vec::new()),
             conflict,
             tables: Rc::clone(&self.transition_tables),

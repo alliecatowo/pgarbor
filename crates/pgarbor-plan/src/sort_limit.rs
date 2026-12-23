@@ -271,7 +271,10 @@ pub fn plan_limit(st: &mut PlannerState, l: &LogicalLimit) -> Result<PlanNode> {
     let every = |e: Option<&BoundExpr>, zero: bool| {
         e.is_none_or(|e| e.is_null_const() || (zero && matches!(e.as_const(), Some(Datum::Int8(0) | Datum::Int4(0)))))
     };
-    if every(l.count.as_ref(), false) && every(l.offset.as_ref(), true) {
+    // The constant is often written with another type, so it is folded first.
+    let count = l.count.clone().map(|e| crate::simplify::simplify_expr(st, e)).transpose()?;
+    let offset = l.offset.clone().map(|e| crate::simplify::simplify_expr(st, e)).transpose()?;
+    if every(count.as_ref(), false) && every(offset.as_ref(), true) {
         return plan_logical(st, &l.input);
     }
     let fraction = st.wanted.take().map_or(0.0, |w| w.share().fraction);

@@ -177,6 +177,17 @@ impl<'a> CatalogTxn<'a> {
         })
     }
 
+    /// The first step of a concurrent drop (PG `INDEX_DROP_CLEAR_VALID`): queries stop using `index`, and it stays
+    /// maintained, and so a unique one enforced, for as long as it was.
+    pub fn clear_index_valid(&mut self, index: Oid) -> Result<()> {
+        self.update_index(index, |i| {
+            if i.valid {
+                (i.valid, i.state) = (false, IndexState::Ready);
+            }
+            Ok(())
+        })
+    }
+
     /// Move an index that is not valid to another stage of its concurrent build or removal (PG
     /// `index_set_state_flags`).
     pub fn set_index_state(&mut self, index: Oid, state: IndexState) -> Result<()> {

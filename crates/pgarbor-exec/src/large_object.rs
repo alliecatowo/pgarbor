@@ -274,7 +274,8 @@ fn require_access(ex: &mut Executor, oid: Oid, mode: u32) -> Result<Meta> {
     let graph = RoleGraph::build(env.snapshot(), env.database())?;
     let user = env.current_user();
     let held = |bit: u32| mode & bit == 0 || has_privilege(&graph, user, meta.owner, &acl, bit).unwrap_or(false);
-    if graph.is_superuser(user) || (held(acl_mode::SELECT) && held(acl_mode::UPDATE)) {
+    // PG inv_open: `lo_compat_privileges` skips the open-time SELECT and UPDATE checks.
+    if graph.is_superuser(user) || ex.cx.se.guc.get_bool("lo_compat_privileges") || (held(acl_mode::SELECT) && held(acl_mode::UPDATE)) {
         return Ok(meta);
     }
     Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("permission denied for large object {oid}")))
@@ -646,7 +647,8 @@ pub(crate) fn call(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datu
     match name {
         "has_largeobject_privilege" => {
             let env = &ex.cx.se.env;
-            privs::has_large_object_privilege(env, args, |oid, as_of_statement| {
+            let lo_compat = ex.cx.se.guc.get_bool("lo_compat_privileges");
+            privs::has_large_object_privilege(env, args, lo_compat, |oid, as_of_statement| {
                 let kv = if as_of_statement { AsOfStatement::new(&*ex.cx) } else { AsOfStatement::latest(&*ex.cx.txn) };
                 let Some(meta) = lo::get(&kv, oid)? else { return Ok(None) };
                 Ok(Some((meta.owner, lo::get_acl(&kv, oid)?)))
@@ -803,7 +805,8 @@ pub(crate) fn call(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datu
             let oid = oid_arg(args, 0)?;
             ex.txn().check_writable("lo_unlink()")?;
             let meta = lock_meta(ex, oid)?;
-            if !has_owner_rights(ex, meta.owner)? {
+            // PG be-fsstubs lo_unlink: `lo_compat_privileges` skips the ownership check.
+            if !ex.cx.se.guc.get_bool("lo_compat_privileges") && !has_owner_rights(ex, meta.owner)? {
                 return Err(PgError::new(
                     SqlState::INSUFFICIENT_PRIVILEGE,
                     format!("must be owner of large object {oid}"),

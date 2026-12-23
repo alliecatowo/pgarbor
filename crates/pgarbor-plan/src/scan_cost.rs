@@ -225,6 +225,34 @@ pub(crate) fn btree_search(rel: &RelEstimate, idx: &Index, predicate: &[BoundExp
     IndexSearch { cost: Cost { startup: descent, total }, rows, selectivity, correlation }
 }
 
+/// `gistcostestimate` and `spgcostestimate`: `genericcostestimate` (the index pages of the rows found,
+/// the index tuples CPU cost) plus one descent of the tree. `quals` counts the index conditions and
+/// `distances` the ordering operators. Arguments other than the indexed column are constants here,
+/// so their evaluation costs nothing.
+fn tree_search(rel: &RelEstimate, pages: f64, tuples: f64, selectivity: f64, quals_and_orders: usize) -> IndexSearch {
+    let rows = (selectivity * rel.tuples).round_ties_even().min(tuples).max(1.0);
+    let index_pages = if pages > 1.0 && tuples > 1.0 { (rows * pages / tuples).ceil() } else { 1.0 };
+    let loops = rel.loops;
+    let page_io = if loops > 1.0 {
+        fetched(index_pages * loops, pages) * RANDOM_PAGE_COST / loops
+    } else {
+        index_pages * RANDOM_PAGE_COST
+    };
+    let qual_op_cost = CPU_OPERATOR_COST * quals_and_orders as f64;
+    let mut startup = 0.0;
+    let mut total = page_io + rows * (CPU_INDEX_TUPLE_COST + qual_op_cost);
+    if tuples > 1.0 {
+        let descent = tuples.ln().ceil() * CPU_OPERATOR_COST;
+        startup += descent;
+        total += descent;
+    }
+    let height = if pages > 1.0 { (pages.ln() / 100f64.ln()).floor() } else { 0.0 };
+    let descent = (height + 1.0) * PAGE_CPU * CPU_OPERATOR_COST;
+    startup += descent;
+    total += descent;
+    IndexSearch { cost: Cost { startup, total }, rows, selectivity, correlation: 0.0 }
+}
+
 /// Search of an index of another method than btree for the rows that pass `conds` (`gincostestimate`,
 /// `gistcostestimate`, `spgcostestimate`, `hashcostestimate`, `brincostestimate`).
 /// `distances` counts the ordering operators evaluated per entry.
@@ -283,6 +311,7 @@ pub(crate) fn method_search(
                 + tuples * selectivity * CPU_INDEX_TUPLE_COST;
             of(Cost { startup, total: total * searches }, selectivity)
         }
+        IndexMethod::Gist | IndexMethod::SpGist => tree_search(rel, pages, tuples, selectivity, conds.len() + distances),
         _ => {
             let entries = clamp_rows(rel.tuples * selectivity / searches).min(tuples.max(1.0));
             let read = if pages > 1.0 && tuples > 1.0 { (entries * pages / tuples).ceil() } else { 1.0 };

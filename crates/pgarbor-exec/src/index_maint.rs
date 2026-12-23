@@ -71,6 +71,7 @@ use pgarbor_common::kv::prefix_upper_bound;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
+use pgarbor_sql::ir::{BoundExpr, ExprKind};
 use pgarbor_types::{Datum, TypeId};
 
 use crate::analyze::sizes::{self, BuiltIndex};
@@ -319,11 +320,25 @@ fn recheck(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, rowid: u64, row: 
 /// violation returns 23505 and leaves already-written entries of this row in place (the statement
 /// aborts and the transaction layer discards them). Returns the indexes that need a recheck of the row.
 pub fn insert_entries(ex: &mut Executor, td: &TableDesc, rowid: u64, row: &[Datum]) -> Result<Vec<Oid>> {
+    insert_entries_with(ex, td, rowid, row, &mut Vec::new())
+}
+
+/// [`insert_entries`] with the entries of `ready` (by index OID) already evaluated for `row`.
+pub(crate) fn insert_entries_with(
+    ex: &mut Executor,
+    td: &TableDesc,
+    rowid: u64,
+    row: &[Datum],
+    ready: &mut Vec<(Oid, EntryKey)>,
+) -> Result<Vec<Oid>> {
     let mut rechecks = Vec::new();
     for idx in &td.indexes {
         if index_method::handles(idx) {
             index_method::insert(ex, idx, rowid, row)?;
-        } else if let Some(e) = index_key::make_entry(ex, idx, rowid, row)? {
+        } else if let Some(e) = match ready.iter().position(|(oid, _)| *oid == idx.oid) {
+            Some(at) => Some(index_key::entry_for_row(ready.swap_remove(at).1, rowid)),
+            None => index_key::make_entry(ex, idx, rowid, row)?,
+        } {
             e.check_size(ex, idx, rowid, row)?;
             if put_entry(ex, td, idx, &e, rowid, true)? {
                 rechecks.push(idx.oid);
@@ -376,17 +391,22 @@ pub fn delete_entries(ex: &mut Executor, td: &TableDesc, rowid: u64, old_row: &[
     index_unfinished::row_changed(ex, td, rowid, Some(old_row), None)
 }
 
-/// Whether an UPDATE assigning `cols` can change the entries of `idx`. Conservative: expression
-/// keys and partial-index predicates are always treated as touched.
+/// Whether an UPDATE assigning `cols` can change the entries of `idx`: it assigns a column the keys,
+/// the stored columns, an expression or the predicate read. Else PG's update is heap-only and computes
+/// no expression.
 fn index_touched(idx: &IndexDesc, cols: &[i16]) -> bool {
-    if idx.predicate.is_some() {
+    let reads = |e: &BoundExpr| {
+        e.any(&mut |n| matches!(n.kind, ExprKind::InputRef(at) if cols.iter().any(|c| i64::from(*c) == i64::from(at) + 1)))
+    };
+    if idx.predicate.as_ref().is_some_and(reads) {
         return true;
     }
     // Entries of the other access methods do not hold the INCLUDE columns.
     let stored: &[IdxKeyDesc] = if index_method::handles(idx) { &[] } else { &idx.include };
-    idx.keys.iter().chain(stored).any(|k| match k.column {
-        Some(attnum) => cols.contains(&attnum),
-        None => true,
+    idx.keys.iter().chain(stored).any(|k| match (k.column, &k.expr) {
+        (Some(attnum), _) => cols.contains(&attnum),
+        (None, Some(expr)) => reads(expr),
+        (None, None) => true,
     })
 }
 
@@ -463,6 +483,28 @@ pub fn find_conflict(
     arbiters: Option<&[Oid]>,
     lock: Option<LockMode>,
 ) -> Result<Option<ConflictRow>> {
+    find_conflict_holding(ex, td, row, arbiters, lock, true)
+}
+
+/// Whether an arbiter's key runs user code, which PostgreSQL calls once more for the insert itself.
+pub(crate) fn computed_arbiter(idx: &IndexDesc, arbiters: Option<&[Oid]>) -> bool {
+    is_arbiter(idx, arbiters)
+        && idx.exclusion.is_empty()
+        && !idx.deferrable
+        && !idx.is_compared()
+        && !index_method::handles(idx)
+        && idx.keys.iter().any(|k| k.column.is_none())
+}
+
+/// [`find_conflict`]; without `hold` a clear probe gives its keys up again.
+pub(crate) fn find_conflict_holding(
+    ex: &mut Executor,
+    td: &TableDesc,
+    row: &[Datum],
+    arbiters: Option<&[Oid]>,
+    lock: Option<LockMode>,
+    hold: bool,
+) -> Result<Option<ConflictRow>> {
     let excluding = td.indexes.iter().any(|i| !i.exclusion.is_empty() && is_arbiter(i, arbiters));
     let mut ticks = 0u32;
     loop {
@@ -490,7 +532,14 @@ pub fn find_conflict(
                 Some(blocker) => Some(blocker),
                 None => return Ok(None),
             },
-            Probe::Done(found) => return Ok(found),
+            Probe::Done(found) => {
+                if found.is_none() && !hold {
+                    for key in probed {
+                        ex.txn().release_key(&key)?;
+                    }
+                }
+                return Ok(found);
+            }
             Probe::Wait(writer) => Some(Blocker::Writer(writer)),
             Probe::Again => None,
         };
@@ -714,11 +763,30 @@ fn probe_arbiters(
             return Ok(Probe::Done(Some(ConflictRow { index: idx.oid, rowid, row: Vec::new(), changed: false })));
         };
         return Ok(match conflicting_row(ex, td, idx, rowid, Some(&probe), mode)? {
-            Some(row) => Probe::Done(Some(row)),
+            Some(found) => {
+                // PG computes the key of the row it found, to compare (`check_exclusion_or_unique_constraint`).
+                if idx.keys.iter().any(|k| k.column.is_none()) {
+                    index_key::make_entry(ex, idx, rowid, &found.row)?;
+                }
+                Probe::Done(Some(found))
+            }
             None => Probe::Again,
         });
     }
     Ok(Probe::Done(None))
+}
+
+/// Whether the key `probe` is free for an insert to claim, after waiting for a writer of it. It is
+/// then held.
+pub(crate) fn claim_key(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, probe: &[u8]) -> Result<bool> {
+    let held = ex.txn().holds_key(probe);
+    if matches!(lock_key(ex, td, idx, probe, true)?, KeyState::Free) {
+        return Ok(true);
+    }
+    if !held {
+        ex.txn().release_key(probe)?;
+    }
+    Ok(false)
 }
 
 /// Lock the row a unique index led to and describe it. None: by the time the row was locked it had lost

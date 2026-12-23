@@ -82,10 +82,12 @@ pub fn values_output_columns(values: &BoundValues, aliases: &[String]) -> Vec<Ou
         .collect()
 }
 
-/// True when `ty` is a composite (row) type, the only target a ROW literal is field-coerced into.
+/// True when `ty` is a composite (row) type, or a domain over one: the only targets a ROW literal is
+/// field-coerced into (PG `coerce_record_to_complex` looks through the domain to its base).
 fn is_composite_type(b: &Binder, ty: TypeId) -> bool {
     let env: &dyn pgarbor_types::TypeEnv = b.env;
-    env.type_info(ty.oid).is_some_and(|t| t.typtype == b'c')
+    let base = pgarbor_types::registry::base_type(env, ty.oid);
+    env.type_info(base).is_some_and(|t| t.typtype == b'c')
 }
 
 /// `DEFAULT` as sqlparser produces it in expression position: an unquoted identifier spelled

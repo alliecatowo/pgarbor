@@ -589,9 +589,13 @@ fn simple_privilege(
 /// `has_largeobject_privilege`: NULL for a missing object. The executor supplies `find` (owner and
 /// ACL), because large objects live outside the catalog snapshot. Its second argument is true for the reading
 /// privilege, which PostgreSQL checks on the object as the running statement sees it.
+///
+/// `lo_compat`: the `lo_compat_privileges` setting. PG `has_lo_privilege_id` answers true for any object
+/// that exists in that mode, whatever its ACL.
 pub fn has_large_object_privilege(
     env: &CatalogEnv,
     args: &[Datum],
+    lo_compat: bool,
     find: impl FnOnce(Oid, bool) -> Result<Option<(Oid, Option<Acl>)>>,
 ) -> Result<Datum> {
     let p = split_args(args, 1)?;
@@ -603,6 +607,9 @@ pub fn has_large_object_privilege(
     let Some((owner, acl)) = find(oid, mask.plain & acl_mode::SELECT != 0)? else {
         return Ok(Datum::Null);
     };
+    if lo_compat {
+        return Ok(Datum::Bool(true));
+    }
     let graph = RoleGraph::build(env.snapshot(), env.database())?;
     let owned = Owned { owner, acl, kind: AclObject::LargeObject, catalog_table: false };
     Ok(Datum::Bool(owned.check(&graph, user, mask)?))

@@ -660,7 +660,9 @@ fn step_foldable(step: &CastStep) -> bool {
                 && !(is_text_like(from.oid) && to.oid == TypeId::INTERVAL.oid)
                 && from.oid != TypeId::BYTEA.oid
         }
-        CastStep::ArrayCoerce { elem_plan } => cast_foldable(elem_plan),
+        // PG eval_const_expressions simplifies an ArrayCoerceExpr's arguments but never evaluates it, so the
+        // element function's EXECUTE check runs when the executor starts (see `require_element_functions`).
+        CastStep::ArrayCoerce { .. } => false,
     }
 }
 

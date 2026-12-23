@@ -75,8 +75,10 @@ use sqlparser::ast::{
 use super::context::{Binder, BoundArg, ExprCtx};
 use super::coerce::{coerce_strict, coerce_to_boolean};
 use super::expr::bind_expr;
+use super::expr_func::{collation_name, explicit_collation};
 use super::expr_ops::{op_ref, resolve_named_op};
 use super::window::{bind_window_spec, check_inline_frame};
+use crate::binder::rule_walk::walk_expr;
 use crate::diag::{self, ExprClause};
 use crate::ir::{
     Aggref, BoundExpr, BoundQuery, BoundSelect, BoundValues, CoercionForm, CteBody, ExprKind, FrameBound, FromItem,
@@ -139,11 +141,13 @@ pub fn bind_aggregate(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, arg
     // Grammar-level checks (gram.y `func_application ... WITHIN GROUP`).
     if let Some(first) = f.within_group.first() {
         let wpos = b.pos(&first.expr);
+        // gram.y reports these at the WITHIN keyword that opens the WITHIN GROUP clause.
+        let kw_pos = within_keyword_pos(b.src, &first.expr).or(wpos);
         if !clauses.order_by.is_empty() {
-            return Err(PgError::syntax("cannot use multiple ORDER BY clauses with WITHIN GROUP", wpos));
+            return Err(PgError::syntax("cannot use multiple ORDER BY clauses with WITHIN GROUP", kw_pos));
         }
         if distinct {
-            return Err(PgError::syntax("cannot use DISTINCT with WITHIN GROUP", wpos));
+            return Err(PgError::syntax("cannot use DISTINCT with WITHIN GROUP", kw_pos));
         }
     }
     // Analysis-level checks (parse_func.c `ParseFuncOrColumn`).
@@ -242,6 +246,8 @@ pub fn bind_aggregate(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, arg
             if !declared_any(i) || !declared_any(key_pos) {
                 continue;
             }
+            // PG `assign_aggregate_collations`: a hypothetical argument and its key merge their collations.
+            hypothetical_collation_check(b, &sort_items[i].expr, hyp, key)?;
             let common = select_common_type_at(env, &[key.ty().oid, hyp.ty().oid], "WITHIN GROUP")
                 .map_err(|(at, e)| diag::with_position(e, if at == 0 { key.pos } else { hyp.pos }))?;
             if key_pos >= unified.coerce_to.len() {
@@ -518,10 +524,12 @@ pub fn bind_window_call(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, a
 
     // Grouped aggregates in these arguments are evaluated before the window call.
     let mut arg_exprs = Vec::with_capacity(args.len());
+    let mut ret = resolved.ret;
     if !is_agg && resolved.oid >= FIRST_NORMAL_OID {
         // A declared window function takes named arguments and defaults as any function does.
         let name = bare_name(&f.name);
         let call = super::expr_func::build_call(b, resolved, &name, args.to_vec(), false, false, pos, ec)?;
+        ret = call.ty;
         let ExprKind::FuncCall(call) = call.kind else {
             return Err(PgError::internal("a declared window function did not bind as a call"));
         };
@@ -558,7 +566,7 @@ pub fn bind_window_call(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, a
         json: None,
         window,
     };
-    Ok(BoundExpr::new(ExprKind::WindowFunc(Box::new(wf)), resolved.ret))
+    Ok(BoundExpr::new(ExprKind::WindowFunc(Box::new(wf)), ret))
 }
 
 /// `GROUPING(args)` (module docs).
@@ -587,23 +595,49 @@ pub fn bind_grouping(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<BoundE
     }
 
     let ctx = ExprCtx { aggs_ok: false, windows_ok: false, srf_ok: false, ..ec };
-    let mut idxs: Vec<usize> = Vec::with_capacity(exprs.len());
+    let mut args: Vec<(BoundExpr, Option<u32>)> = Vec::with_capacity(exprs.len());
     for e in exprs {
         let arg_pos = b.pos(e);
-        let bound = bind_expr(b, e, ctx)?;
-        let scope = b.scope_mut()?;
-        let found = scope.pending_grouping.iter().position(|x| *x == bound);
+        args.push((bind_expr(b, e, ctx)?, arg_pos));
+    }
+    // As for an aggregate, the arguments say which query level evaluates it.
+    let bound: Vec<BoundExpr> = args.iter().map(|(e, _)| e.clone()).collect();
+    let level = aggregate_level(&bound, None)?;
+    let owner = b.scopes.len().checked_sub(level as usize + 1).ok_or_else(|| PgError::internal("GROUPING owner scope missing"))?;
+    let mut idxs: Vec<usize> = Vec::with_capacity(args.len());
+    for (mut arg, arg_pos) in args {
+        if level > 0 {
+            walk_expr(&mut arg, 0, &mut |e, depth| {
+                if let ExprKind::Column(c) = &mut e.kind
+                    && c.levels_up >= depth + level
+                {
+                    c.levels_up -= level;
+                }
+                Ok(false)
+            })?;
+        }
+        let scope = b.scopes.get_mut(owner).ok_or_else(|| PgError::internal("GROUPING owner scope missing"))?;
+        let found = scope.pending_grouping.iter().position(|x| *x == arg);
         let idx = match found {
             Some(i) => i,
             None => {
-                scope.pending_grouping.push(bound);
+                scope.pending_grouping.push(arg);
                 scope.pending_grouping_pos.push(arg_pos);
                 scope.pending_grouping.len() - 1
             }
         };
         idxs.push(idx);
     }
-    Ok(BoundExpr::new(ExprKind::Grouping(Box::new(GroupingExpr { args: idxs, mask_slot: None })), TypeId::INT4))
+    if level > 0 {
+        let scope = b.scopes.get_mut(owner).ok_or_else(|| PgError::internal("GROUPING owner scope missing"))?;
+        let owner_ec = scope.sublink_ctx.map_or(ec, |(owner_ec, _)| owner_ec);
+        if !owner_ec.aggs_ok {
+            return Err(grouping_not_allowed(owner_ec.clause, pos));
+        }
+        scope.has_aggs = true;
+    }
+    let grouping = GroupingExpr { args: idxs, mask_slot: None, levels_up: level };
+    Ok(BoundExpr::new(ExprKind::Grouping(Box::new(grouping)), TypeId::INT4))
 }
 
 /// The query level (0 = current) an aggregate with these bound arguments/filter belongs to:
@@ -1125,4 +1159,30 @@ mod tests {
         let b = ColumnRef { levels_up: 0, rt_index: 1, attnum: 2, pos: 9 };
         assert_eq!(a, b);
     }
+}
+
+/// Two explicit collations of a hypothetical argument and its WITHIN GROUP key conflict (42P21), reported at
+/// the `COLLATE` clause of the key.
+fn hypothetical_collation_check(b: &Binder, key_expr: &Expr, hyp: &BoundArg, key: &BoundArg) -> Result<()> {
+    let (Some(hc), Some(kc)) = (explicit_collation(&hyp.expr), explicit_collation(&key.expr)) else {
+        return Ok(());
+    };
+    if hc == kc {
+        return Ok(());
+    }
+    let msg = format!(
+        "collation mismatch between explicit collations \"{}\" and \"{}\"",
+        collation_name(b, hc)?,
+        collation_name(b, kc)?
+    );
+    let pos = super::expr::collate_keyword_pos(b.src, key_expr).or(key.pos);
+    Err(diag::with_position(PgError::new(SqlState::COLLATION_MISMATCH, msg), pos))
+}
+
+/// Position of the `WITHIN` keyword of the `WITHIN GROUP (ORDER BY ...)` clause whose first sort key
+/// is `first`: the last `within` written before the key (only `GROUP (ORDER BY` sits between them).
+fn within_keyword_pos(src: &crate::source::SourceMap, first: &Expr) -> Option<u32> {
+    let start = src.byte_offset(sqlparser::ast::Spanned::span(first).start)?;
+    let head = src.text().get(..start)?.to_ascii_lowercase();
+    head.rfind("within").map(|at| src.pos_of_byte(at))
 }

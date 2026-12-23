@@ -82,6 +82,9 @@ pub(crate) fn create(cx: &mut ExecContext, spec: &IndexSpec) -> Result<ExecResul
 /// then stops being written, and goes once nobody can be using it.
 pub(crate) fn drop_index(cx: &mut ExecContext, table: Oid, index: Oid, d: &BoundDrop) -> Result<()> {
     // What forbids the drop is reported before the index is touched.
+    if let Some(target) = d.targets.first() {
+        pgarbor_catalog::ddl::drop_stmt::require_drop_relation(&cx.se.env, index, &target.name)?;
+    }
     let address = ObjectAddress { class: ObjClass::Relation, oid: index, sub_id: 0 };
     pgarbor_catalog::drop::plan_drop(&cx.se.env, &[address], DropBehavior::Restrict)?;
     let mut held = SessionLocks::default();
@@ -94,7 +97,7 @@ fn drop_under(cx: &mut ExecContext, table: Oid, index: Oid, held: &mut SessionLo
     let address = ObjectAddress { class: ObjClass::Relation, oid: index, sub_id: 0 };
     held.lock(cx, table)?;
     held.lock(cx, index)?;
-    change_catalog(cx, |ddl| ddl.set_index_valid(index, false))?;
+    change_catalog(cx, |ddl| ddl.clear_index_valid(index))?;
     next_transaction(cx, true)?;
     wait_for_lockers(cx, table, LockMode::AccessExclusive)?;
     change_catalog(cx, |ddl| ddl.set_index_state(index, IndexState::Dead))?;

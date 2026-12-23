@@ -270,6 +270,11 @@ impl<'a> CatalogTxn<'a> {
                 .unwrap_or_default(),
             _ => Vec::new(),
         };
+        // A subscription is removed as the extensibility object it is, from where its kind keeps it.
+        let kind = match self.data.ext.get(&oid) {
+            Some(crate::model::ExtObject::Subscription(_)) if kind == ObjKind::Ext => ObjKind::Subscription,
+            _ => kind,
+        };
         if !self.data.remove(kind, oid) {
             return Err(crate::errors::cache_lookup_failed(&format!("{kind:?}").to_lowercase(), oid));
         }

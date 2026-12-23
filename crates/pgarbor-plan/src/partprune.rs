@@ -8,7 +8,7 @@ use pgarbor_catalog::model::Relation;
 use pgarbor_catalog::partition::{self, PartitionBound, RangeDatum, ResolvedBound};
 use pgarbor_catalog::{CatalogEnv, CatalogSnapshot};
 use pgarbor_common::{Oid, PgError, Result};
-use pgarbor_sql::ir::BoundExpr;
+use pgarbor_sql::ir::{BoundExpr, ExprKind};
 use pgarbor_types::{Datum, TypeId};
 
 /// Strategies of btree operator classes. Hash classes only have equality.
@@ -72,6 +72,25 @@ impl PruneTree {
     }
 
     /// Whether any level has steps of the given kind.
+    /// The sub-plans without arguments that the steps read.
+    pub(crate) fn init_plans(&self, out: &mut Vec<u32>) {
+        for e in self.start.iter().chain(&self.scan).flat_map(PruneStep::exprs) {
+            e.walk(&mut |x| {
+                if let ExprKind::SubPlan(sp) = &x.kind {
+                    if sp.args.is_empty() && sp.test.is_none() {
+                        out.push(sp.plan_id);
+                    }
+                }
+                true
+            });
+        }
+        for (_, member) in &self.members {
+            if let PruneMember::Below(tree) = member {
+                tree.init_plans(out);
+            }
+        }
+    }
+
     pub fn any_steps(&self, start: bool) -> bool {
         let own = if start { &self.start } else { &self.scan };
         !own.is_empty() || self.members.iter().any(|(_, m)| matches!(m, PruneMember::Below(t) if t.any_steps(start)))
@@ -216,6 +235,115 @@ struct Lookup<'v> {
 }
 
 impl PartitionBounds {
+    /// The partitions of several tables that can have equal keys, in the order of their keys: for each such set the
+    /// place of each table's partition, if it has one. `None` if the tables do not divide the keys in a way that lets
+    /// their partitions be joined by pairs (PG `partition_bounds_merge`).
+    pub(crate) fn merge(env: &CatalogEnv, tables: &[&PartitionBounds]) -> Result<Option<Vec<Vec<Option<usize>>>>> {
+        let Some(first) = tables.first() else { return Ok(None) };
+        if tables.iter().all(|t| first.same_as(t)) {
+            return Ok(Some((0..first.parts.len()).map(|place| vec![Some(place); tables.len()]).collect()));
+        }
+        // What default partitions and remainders take depends on the other partitions: only equal bounds are paired.
+        let alike = |t: &&PartitionBounds| {
+            t.default.is_none() && t.keys == first.keys && std::mem::discriminant(&t.bounds) == std::mem::discriminant(&first.bounds)
+        };
+        if !tables.iter().all(alike) || matches!(first.bounds, Bounds::Hash(_)) {
+            return Ok(None);
+        }
+        let parts: Vec<(usize, usize)> = tables.iter().enumerate().flat_map(|(t, b)| (0..b.parts.len()).map(move |p| (t, p))).collect();
+        let mut set: Vec<usize> = (0..parts.len()).collect();
+        for (i, &(t, p)) in parts.iter().enumerate() {
+            for (j, &(u, q)) in parts.iter().enumerate().take(i) {
+                if t != u && tables[t].overlaps(env, p, tables[u], q)? {
+                    let (from, to) = (set[i], set[j]);
+                    set.iter_mut().filter(|s| **s == from).for_each(|s| *s = to);
+                }
+            }
+        }
+        let mut groups: Vec<(Vec<Option<usize>>, (usize, usize))> = Vec::new();
+        let mut done = Vec::new();
+        for (i, &(t, p)) in parts.iter().enumerate() {
+            if done.contains(&set[i]) {
+                continue;
+            }
+            done.push(set[i]);
+            let mut group = vec![None; tables.len()];
+            let mut least = (t, p);
+            for (j, &(u, q)) in parts.iter().enumerate() {
+                if set[j] != set[i] {
+                    continue;
+                }
+                if group[u].replace(q).is_some() {
+                    return Ok(None);
+                }
+                if tables[u].before(env, q, tables[least.0], least.1)? {
+                    least = (u, q);
+                }
+            }
+            groups.push((group, least));
+        }
+        let mut out: Vec<(Vec<Option<usize>>, (usize, usize))> = Vec::with_capacity(groups.len());
+        for (group, (t, p)) in groups {
+            let mut at = out.len();
+            while at > 0 && tables[t].before(env, p, tables[out[at - 1].1 .0], out[at - 1].1 .1)? {
+                at -= 1;
+            }
+            out.insert(at, (group, (t, p)));
+        }
+        Ok(Some(out.into_iter().map(|(group, _)| group).collect()))
+    }
+
+    /// The range of partition `place`, from its first bound up to the one it ends before.
+    fn range(&self, place: usize) -> Option<(&[RangeDatum], &[RangeDatum])> {
+        let Bounds::Range { bounds, owners } = &self.bounds else { return None };
+        let end = owners.iter().position(|o| *o == Some(place))?;
+        Some((bounds.get(end.checked_sub(1)?)?, bounds.get(end)?))
+    }
+
+    /// The least value of list partition `place`.
+    fn least(&self, place: usize) -> Option<&Datum> {
+        let Bounds::List(values) = &self.bounds else { return None };
+        values.iter().find(|v| v.1 == place).map(|v| &v.0)
+    }
+
+    fn overlaps(&self, env: &CatalogEnv, place: usize, other: &PartitionBounds, at: usize) -> Result<bool> {
+        if let (Some(a), Some(b)) = (self.range(place), other.range(at)) {
+            return Ok(partition::cmp_bounds(env, &self.keys, a.0, b.1)?.is_lt() && partition::cmp_bounds(env, &self.keys, b.0, a.1)?.is_lt());
+        }
+        if self.null == Some(place) && other.null == Some(at) {
+            return Ok(true);
+        }
+        let (Bounds::List(a), Bounds::List(b)) = (&self.bounds, &other.bounds) else { return Ok(false) };
+        for x in a.iter().filter(|v| v.1 == place) {
+            for y in b.iter().filter(|v| v.1 == at) {
+                if partition::cmp_key(env, &self.keys, 0, &x.0, &y.0)?.is_eq() {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether the keys of partition `place` begin before those of partition `at` of `other`. NULL comes last.
+    fn before(&self, env: &CatalogEnv, place: usize, other: &PartitionBounds, at: usize) -> Result<bool> {
+        if let (Some(a), Some(b)) = (self.range(place), other.range(at)) {
+            return Ok(partition::cmp_bounds(env, &self.keys, a.0, b.0)?.is_lt());
+        }
+        Ok(match (self.least(place), other.least(at)) {
+            (Some(a), Some(b)) => partition::cmp_key(env, &self.keys, 0, a, b)?.is_lt(),
+            (a, b) => a.is_some() && b.is_none(),
+        })
+    }
+
+    /// Whether the partition in each place takes the same keys in both.
+    pub(crate) fn same_as(&self, other: &PartitionBounds) -> bool {
+        self.parts.len() == other.parts.len()
+            && self.default == other.default
+            && self.null == other.null
+            && self.keys == other.keys
+            && self.bounds == other.bounds
+    }
+
     pub fn of(env: &CatalogEnv, snap: &CatalogSnapshot, rel: &Relation) -> Result<PartitionBounds> {
         let keys = partition::key_orders(env, rel);
         let types: Vec<TypeId> = keys.iter().map(|k| k.0).collect();

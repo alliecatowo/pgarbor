@@ -120,6 +120,38 @@ pub struct OpFamilyDropSpec {
     pub types: Vec<TypeName>,
 }
 
+/// What ALTER SUBSCRIPTION changes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AlterSubscription {
+    Set(Vec<DefItem>),
+    Enable(bool),
+    Connection(String),
+    /// `add` is `None` for SET PUBLICATION.
+    Publications { add: Option<bool>, publications: Vec<String>, options: Vec<DefItem> },
+    Refresh { options: Vec<DefItem> },
+    Skip(Vec<DefItem>),
+    Object(AlterExt),
+}
+
+/// The `ADD`, `DROP` or `SET` of ALTER PUBLICATION.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PubMemberOp {
+    Add,
+    Drop,
+    Set,
+}
+
+/// One table of a publication object list, resolved by the binder.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PubTableSpec {
+    pub relid: Oid,
+    /// The column list as written.
+    pub columns: Option<Vec<String>>,
+    /// The bound row filter; `DROP` never binds one, it only refuses it (`has_where`).
+    pub qual: Option<crate::model::StoredExpr>,
+    pub has_where: bool,
+}
+
 /// Object designators of COMMENT ON / ALTER EXTENSION ADD|DROP (handled by the catalog for the
 /// extensibility kinds; the binder resolves every other kind to an `ObjectAddress`).
 #[derive(Clone, Debug, PartialEq)]
@@ -135,6 +167,7 @@ pub enum ExtObjRef {
     Conversion(QName),
     EventTrigger(String),
     Publication(String),
+    Subscription(String),
     Collation(QName),
     Extension(String),
     Statistic(QName),
@@ -166,6 +199,7 @@ impl ExtObjRef {
             }
             ExtObjRef::Conversion(n) | ExtObjRef::Collation(n) | ExtObjRef::Statistic(n) => (None, n.display()),
             ExtObjRef::Publication(n) => (Some("publication"), n.clone()),
+            ExtObjRef::Subscription(n) => (Some("subscription"), n.clone()),
             ExtObjRef::Routine { keyword, func } => {
                 let word = match keyword.as_str() {
                     "PROCEDURE" => "procedure",
@@ -246,7 +280,11 @@ pub enum ExtDdl {
     CreateEventTrigger { name: String, event: String, filters: Vec<(String, Vec<String>)>, function: QName },
     AlterEventTrigger { name: String, enabled: Option<u8>, action: Option<AlterExt> },
     DropEventTriggers { if_exists: bool, names: Vec<String>, cascade: bool },
-    CreatePublication { name: String, all_tables: bool, defs: Vec<DefItem> },
+    CreatePublication { name: String, all_tables: bool, defs: Vec<DefItem>, tables: Vec<PubTableSpec>, schemas: Vec<Oid> },
+    AlterPublicationMembers { name: String, op: PubMemberOp, tables: Vec<PubTableSpec>, schemas: Vec<Oid> },
+    CreateSubscription { name: String, conninfo: String, publications: Vec<String>, defs: Vec<DefItem> },
+    AlterSubscription { name: String, change: AlterSubscription },
+    DropSubscription { name: String, if_exists: bool },
     DropPublications { if_exists: bool, names: Vec<String>, cascade: bool },
     AlterPublicationOptions { name: String, defs: Vec<DefItem> },
     AlterPublication { name: String, action: AlterExt },
@@ -367,6 +405,10 @@ impl ExtDdl {
             AlterEventTrigger { .. } => "ALTER EVENT TRIGGER",
             DropEventTriggers { .. } => "DROP EVENT TRIGGER",
             CreatePublication { .. } => "CREATE PUBLICATION",
+            AlterPublicationMembers { .. } => "ALTER PUBLICATION",
+            CreateSubscription { .. } => "CREATE SUBSCRIPTION",
+            AlterSubscription { .. } => "ALTER SUBSCRIPTION",
+            DropSubscription { .. } => "DROP SUBSCRIPTION",
             DropPublications { .. } => "DROP PUBLICATION",
             AlterPublicationOptions { .. } | AlterPublication { .. } => "ALTER PUBLICATION",
             CreateCast { .. } => "CREATE CAST",

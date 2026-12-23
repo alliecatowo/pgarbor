@@ -424,6 +424,12 @@ impl Session {
                 pgarbor_sql::ir::AlterTableCmd::DetachPartition { mode: pgarbor_sql::ir::DetachMode::Concurrently, .. })) => {
                 self.prevent_in_transaction_block("ALTER TABLE ... DETACH CONCURRENTLY")?
             }
+            BoundStatement::Ext(ext) => {
+                let env = self.refresh_env()?;
+                if let Some(command) = pgarbor_exec::ddl_ext::subscription_outside_block(&env, ext) {
+                    self.prevent_in_transaction_block(command)?
+                }
+            }
             BoundStatement::CreateDatabase(_) => self.prevent_in_transaction_block("CREATE DATABASE")?,
             BoundStatement::DropDatabase { .. } => self.prevent_in_transaction_block("DROP DATABASE")?,
             BoundStatement::CreateTablespace(_) => self.prevent_in_transaction_block("CREATE TABLESPACE")?,

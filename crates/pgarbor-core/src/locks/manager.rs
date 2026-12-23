@@ -429,6 +429,8 @@ impl LockManager {
         let deadlock_at = start + Duration::from_millis(limits.deadlock_timeout_ms);
         let lock_deadline = (limits.lock_timeout_ms > 0).then(|| start + Duration::from_millis(limits.lock_timeout_ms));
         let mut deadlock_checked = false;
+        // (Only reached when the lock was not free.)
+        pgarbor_common::block_hook::about_to_block();
         loop {
             let guard = lock_slot(slot);
             // Granted is observed BEFORE any timeout / interrupt evaluation.

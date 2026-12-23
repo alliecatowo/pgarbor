@@ -13,6 +13,7 @@
 //!   their clauses select, marked with a [`JsonAgg`] so that they deparse as written.
 //! * A `RETURNING` type other than the natural one is a `JsonCtorKind::Output` conversion around them.
 use pgarbor_common::{PgError, Result, SqlState};
+use pgarbor_types::catalog_data::CastContext;
 use pgarbor_types::{oids, TypeId};
 use sqlparser::ast::{
     DataType, Function, FunctionArg, FunctionArgExpr, FunctionArgOperator, FunctionArgumentClause,
@@ -26,7 +27,7 @@ use super::expr::bind_arg;
 use super::expr_func::bind_function_call;
 use super::types;
 use crate::diag;
-use crate::ir::{BoundExpr, ExprKind, JsonAgg, JsonCtorExpr, JsonCtorKind};
+use crate::ir::{BoundExpr, CoercionForm, ExprKind, JsonAgg, JsonCtorExpr, JsonCtorKind};
 use crate::parser::JSON_UNIQUE_KEYS_MARKER;
 use crate::parser_sqljson::{OUTPUT_FORMAT_MARKER, VALUE_FORMAT_MARKER};
 
@@ -280,6 +281,15 @@ fn bind_parse(b: &mut Binder, f: &Function, unique: bool, ec: ExprCtx) -> Result
         return Err(diag::syntax("syntax error", pos));
     };
     let arg = text_arg(b, e, ec)?;
+    // PG `transformJsonParseArg`: a string-category input is coerced implicitly to text first, so a type
+    // without that cast is refused (42846) at the argument.
+    let arg = if arg.ty().oid != oids::TEXT && category(b, arg.ty()) == b'S' {
+        let pos = arg.pos;
+        let text = coerce::coerce_strict(b, &arg, TypeId::of(oids::TEXT), CastContext::Implicit, CoercionForm::Implicit)?;
+        BoundArg::new(text, pos)
+    } else {
+        arg
+    };
     let formatted = matches!(&arg.expr.kind, ExprKind::JsonCtor(j) if matches!(j.kind, JsonCtorKind::Format { .. }));
     let value = if unique {
         // PG parses the text itself to check the keys, so the value stays as written.

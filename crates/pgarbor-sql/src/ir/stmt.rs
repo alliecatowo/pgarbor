@@ -21,6 +21,7 @@ use super::expr::BoundExpr;
 use super::query::{BoundCte, BoundQuery, FromItem, OutputColumn, RangeEntry, TargetEntry};
 use pgarbor_catalog::ddl::alter_column::{ColumnAttribute, ReplicaIdentitySetting};
 use pgarbor_catalog::ddl::drop_stmt::{DropKind, DropTarget};
+use pgarbor_catalog::ddl::ext_spec::QName;
 use pgarbor_catalog::ddl::function::FunctionChanges;
 use pgarbor_catalog::ddl::spec::*;
 use pgarbor_catalog::ddl::tablespace::MovedKind;
@@ -765,6 +766,9 @@ pub struct BoundCreateFunction {
     /// The user function that is the validator of the routine's language: called with the routine's OID
     /// once the routine exists. Builtin validators have already run in the binder.
     pub validator: Option<Oid>,
+    /// The undefined return type, named as written: the executor creates its shell type first and puts that
+    /// OID in `function.ret` (PG `compute_return_type`). `function.ret` is 0 until then.
+    pub new_shell_return: Option<QName>,
 }
 
 /// One `SET` / `RESET` clause of a routine, or one stored for a role or a database. Applying it needs the session settings (current values,

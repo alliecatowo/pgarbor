@@ -16,7 +16,7 @@ use super::errcodes;
 use super::lex::{tokenize, Tok, TokKind};
 
 /// A compile error with the byte offset (in the body) it refers to.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlParseError {
     pub error: PgError,
     /// Byte offset of the error position (the error is reported with a cursor position).
@@ -81,6 +81,8 @@ struct LoopVariable {
 }
 
 struct Parser<'a> {
+    /// Warnings the body raised (PG `plpgsql.extra_warnings`), in the order they arose.
+    warnings: Vec<PlParseError>,
     src: &'a str,
     toks: Vec<Tok>,
     pos: usize,
@@ -109,6 +111,7 @@ pub fn compile_body(src: &str, cx: &Compile<'_>) -> std::result::Result<PlFuncti
         }
     }
     let mut p = Parser {
+        warnings: Vec::new(),
         src,
         toks,
         pos: 0,
@@ -139,7 +142,7 @@ impl<'a> Parser<'a> {
         if self.peek().is_some() {
             return Err(self.syntax_here());
         }
-        Ok(PlFunction { options, block })
+        Ok(PlFunction { options, block, warnings: std::mem::take(&mut self.warnings) })
     }
 
     fn peek(&self) -> Option<&Tok> {
@@ -341,6 +344,31 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// PG `decl_varname`: a name that an enclosing block or the parameters already declare is shadowed;
+    /// the extra check makes that an error or a warning.
+    fn check_shadow(&mut self, t: &Tok) -> PResult<()> {
+        if self.ns.lookup(std::slice::from_ref(&t.text)).is_none() {
+            return Ok(());
+        }
+        let shadow = |sev| {
+            perr(
+                PgError::new(
+                    SqlState::from_code("42712").unwrap_or(SqlState::SYNTAX_ERROR),
+                    format!("variable \"{}\" shadows a previously defined variable", t.text),
+                )
+                .with_severity(sev),
+                Some(t.start),
+            )
+        };
+        if self.env.plpgsql_extra_errors() & CatalogEnv::XCHECK_SHADOWVAR != 0 {
+            return Err(shadow(pgarbor_common::Severity::Error));
+        }
+        if self.env.plpgsql_extra_warnings() & CatalogEnv::XCHECK_SHADOWVAR != 0 {
+            self.warnings.push(shadow(pgarbor_common::Severity::Warning));
+        }
+        Ok(())
+    }
+
     fn parse_decls(&mut self, decls: &mut Vec<PlDecl>) -> PResult<()> {
         loop {
             let Some(t) = self.peek().cloned() else {
@@ -370,6 +398,7 @@ impl<'a> Parser<'a> {
             if self.ns.declared_here(&name) {
                 return Err(self.msg_at_tok("duplicate declaration", &t));
             }
+            self.check_shadow(&t)?;
             // ALIAS FOR
             if self.at_word("alias") {
                 self.pos += 1;
@@ -416,6 +445,7 @@ impl<'a> Parser<'a> {
                         if self.ns.declared_here(&arg.text) {
                             return Err(self.msg_at_tok("duplicate declaration", &arg));
                         }
+                        self.check_shadow(&arg)?;
                         self.line_read = arg.line;
                         let (ty, var_type) = self.read_type()?;
                         self.check_type(&arg.text, var_type)?;

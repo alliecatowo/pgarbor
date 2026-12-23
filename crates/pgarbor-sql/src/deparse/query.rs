@@ -637,9 +637,9 @@ pub(super) fn window_over(index: usize) -> Option<String> {
     INLINE_FRAMES.with(|f| f.borrow().last().and_then(|frame| frame.windows.get(index).cloned()))
 }
 
-/// Grouping key `index` of the SELECT whose expression is being printed.
-pub(super) fn grouping_key(index: usize) -> Option<String> {
-    INLINE_FRAMES.with(|f| f.borrow().last().and_then(|frame| frame.grouping_keys.get(index).cloned()))
+/// Grouping key `index` of the SELECT `up` levels out from the one whose expression is being printed.
+pub(super) fn grouping_key(index: usize, up: u32) -> Option<String> {
+    INLINE_FRAMES.with(|f| f.borrow().iter().rev().nth(up as usize).and_then(|frame| frame.grouping_keys.get(index).cloned()))
 }
 
 /// The indent level of the query being printed, `None` for single-line output.
@@ -794,7 +794,7 @@ impl<'e> Printer<'e> {
             catalog: self.env,
             namer: scope,
             opts: self.opts,
-            io: &pgarbor_types::IoConfig::default(),
+            io: self.io,
         };
         f(&ctx)
     }
@@ -1089,7 +1089,7 @@ impl<'e> Printer<'e> {
                         catalog: self.env,
                         namer: outer.unwrap_or(&namer),
                         opts: self.opts,
-                        io: &pgarbor_types::IoConfig::default(),
+                        io: self.io,
                     };
                     let (to, default) = (deparse_expr(&ctx, to)?, deparse_expr(&ctx, default)?);
                     self.buf.push_str(&format!(" TO {to} DEFAULT {default}"));
@@ -2335,10 +2335,17 @@ fn without_search_cycle(bq: &BoundQuery, spec: &SearchCycle) -> Result<WrittenCt
     fn shape() -> PgError {
         PgError::internal("unexpected shape of a SEARCH or CYCLE query")
     }
-    fn term(wrapper: &BoundQuery) -> Result<&BoundQuery> {
+    fn term(wrapper: &BoundQuery) -> Result<BoundQuery> {
         let QueryBody::Select(sel) = &wrapper.body else { return Err(shape()) };
         match sel.range_table.first().map(|r| &r.kind) {
-            Some(RangeKind::Subquery { query }) => Ok(query),
+            Some(RangeKind::Subquery { query }) => Ok((**query).clone()),
+            // A VALUES term is a range entry of its own kind.
+            Some(RangeKind::Values { values }) => {
+                let mut term = wrapper.clone();
+                term.output.truncate(values.types.len());
+                term.body = QueryBody::Values(values.clone());
+                Ok(term)
+            }
             _ => Err(shape()),
         }
     }
@@ -2358,8 +2365,8 @@ fn without_search_cycle(bq: &BoundQuery, spec: &SearchCycle) -> Result<WrittenCt
         let (Some(to), Some(default)) = (&to.default, default.arms.first()) else { return Err(shape()) };
         mark_values = Some(((**to).clone(), default.result.clone()));
     }
-    let left = term(&set.left)?.clone();
-    let mut right = term(&set.right)?.clone();
+    let left = term(&set.left)?;
+    let mut right = term(&set.right)?;
     let QueryBody::Select(sel) = &mut right.body else { return Err(shape()) };
     let own = sel.target_list.len().checked_sub(added).ok_or_else(shape)?;
     sel.target_list.truncate(own);

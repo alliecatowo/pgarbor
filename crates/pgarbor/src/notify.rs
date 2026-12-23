@@ -119,6 +119,14 @@ impl NotifyHub {
         }
     }
 
+    /// The part of PostgreSQL's notification queue in use: the whole pages the slowest listener has
+    /// yet to read, of `max_notify_queue_pages` (its default).
+    pub fn queue_usage(&self) -> f64 {
+        let entry = |n: &Notification| (16 + n.channel.len() + n.payload.len() + 2).next_multiple_of(4);
+        let backlog = self.lock().values().map(|b| b.queue.iter().map(entry).sum::<usize>()).max().unwrap_or(0);
+        (backlog / 8192) as f64 / 1_048_576.0
+    }
+
     /// Drain `pid`'s mailbox.
     pub fn take(&self, pid: i32) -> Vec<Notification> {
         match self.lock().get_mut(&pid) {

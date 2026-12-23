@@ -273,7 +273,7 @@ fn to_tv(d: &Datum) -> Result<Option<bool>> {
 /// Compare the test values with one sub-plan row (three-valued), as PG `make_row_comparison_op` builds
 /// the test: `=` holds when every column does (AND), `<>` when any column does (OR), and an ordering
 /// operator (`sp.eq_ops` given) is decided by the first unequal column.
-fn row_matches(ex: &mut Executor, sp: &SubPlanRef, tys: &[TypeId], test: &[Datum], r: &[Datum]) -> Result<Option<bool>> {
+fn row_matches(ex: &mut Executor, sp: &SubPlanRef, tys: &[(TypeId, TypeId)], test: &[Datum], r: &[Datum]) -> Result<Option<bool>> {
     let ops: &[OpRef] = &sp.ops;
     let n = ops.len();
     if tys.len() < n || test.len() < n || r.len() < n {
@@ -308,11 +308,11 @@ fn row_matches(ex: &mut Executor, sp: &SubPlanRef, tys: &[TypeId], test: &[Datum
 
 /// `l op r` for one column. A NULL on either side gives NULL (the comparison operators are strict) and
 /// the operator is not called for it.
-fn column_matches(ex: &mut Executor, op: &OpRef, ty: TypeId, l: &Datum, r: &Datum) -> Result<Option<bool>> {
+fn column_matches(ex: &mut Executor, op: &OpRef, (lty, rty): (TypeId, TypeId), l: &Datum, r: &Datum) -> Result<Option<bool>> {
     if l.is_null() || r.is_null() {
         return Ok(None);
     }
-    let d = eval_call::call_operator(ex, op, &[l.clone(), r.clone()], &[ty, ty], TypeId::BOOL)?;
+    let d = eval_call::call_operator(ex, op, &[l.clone(), r.clone()], &[lty, rty], TypeId::BOOL)?;
     to_tv(&d)
 }
 
@@ -329,7 +329,7 @@ struct QState {
 fn quant_step(
     ex: &mut Executor,
     sp: &SubPlanRef,
-    tys: &[TypeId],
+    tys: &[(TypeId, TypeId)],
     test: &[Datum],
     r: &[Datum],
     is_all: bool,
@@ -457,6 +457,14 @@ fn eval_quantified(
         return eval_hashed_any(ex, idx, args, &test, &cols);
     }
 
+    // The operators of a comparison across types take the tested value's type on the left.
+    let lefts: Vec<TypeId> = match &test_expr.kind {
+        pgarbor_sql::ir::ExprKind::Row(row) if n > 1 => row.args.iter().map(|a| a.ty).collect(),
+        // A row folded to one value: each column is compared as the type it is compared with.
+        _ if n > 1 => tys.clone(),
+        _ => vec![test_expr.ty],
+    };
+    let tys: Vec<(TypeId, TypeId)> = lefts.into_iter().zip(tys).collect();
     let mut st = QState::default();
     if cacheable {
         let rows = cached_rows(ex, idx, args)?;

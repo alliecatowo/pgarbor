@@ -640,7 +640,10 @@ impl<'a> CatalogTxn<'a> {
                 | ObjClass::Transform
                 | ObjClass::Conversion
                 | ObjClass::EventTrigger
-                | ObjClass::Publication => self.drop_ext_object(a)?,
+                | ObjClass::Publication
+                | ObjClass::PublicationRel
+                | ObjClass::PublicationNamespace
+                | ObjClass::Subscription => self.drop_ext_object(a)?,
                 ObjClass::Trigger => {
                     self.remove(ObjKind::Trigger, a.oid)?;
                     self.clear_descriptions(class_oid::PG_TRIGGER, a.oid)?;

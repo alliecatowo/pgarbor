@@ -1403,6 +1403,8 @@ mod tests {
         assert_eq!(index_expr_key_text("now()::text"), "(now()::text)");
         assert_eq!(index_expr_detail_text("(f1 || f2)"), "(f1 || f2)");
         assert_eq!(index_expr_detail_text("(a) || (b)"), "((a) || (b))");
+        // The pretty text of a cast of a column has no parentheses around the column (PG regress constraints).
+        assert_eq!(index_expr_detail_text("c2::circle"), "(c2::circle)");
     }
 
     #[test]

@@ -95,7 +95,10 @@ pub fn push_down_quals(
     let mut work: Vec<BoundExpr> = Vec::new();
     for q in conj {
         let ids = expr_relids(&q);
-        if ids.is_empty() || !subset(&ids, &plan.rels) {
+        // A volatile condition that reads no column belongs to the only table there is (PG
+        // `distribute_qual_to_rels`), where it takes its turn among the other conditions of the scan.
+        let of_the_table = ids.is_empty() && matches!(plan.node, LogicalNode::Scan(_)) && is_volatile(&q);
+        if !of_the_table && (ids.is_empty() || !subset(&ids, &plan.rels)) {
             top.push(q);
         } else {
             work.push(q);
@@ -335,7 +338,7 @@ fn distribute(plan: LogicalPlan, quals: Vec<BoundExpr>) -> Result<LogicalPlan> {
             let mut keep: Vec<BoundExpr> = Vec::new();
             for q in quals {
                 let ids = expr_relids(&q);
-                if ids.is_empty() || !subset(&ids, &rels) {
+                if (ids.is_empty() && !is_volatile(&q)) || !subset(&ids, &rels) {
                     keep.push(q);
                 } else {
                     s.quals.push(q);
