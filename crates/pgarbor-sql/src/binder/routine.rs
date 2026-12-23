@@ -21,6 +21,7 @@ use std::sync::Arc;
 use pgarbor_catalog::ddl::function::output_row;
 use pgarbor_catalog::acl::RoleGraph;
 use pgarbor_catalog::builtin::PLPGSQL_VALIDATOR;
+use pgarbor_catalog::ddl::ext_spec::QName;
 use pgarbor_catalog::ext::LanguageEngine;
 use pgarbor_catalog::model::{ArgMode, FuncArg, FuncKind, FuncVolatility, Function, Language};
 use pgarbor_catalog::search_path::SearchPathItem;
@@ -36,6 +37,7 @@ use sqlparser::ast::DataType;
 
 use super::coerce::{coerce_to_specific, try_coerce};
 use super::context::{BindContext, Binder, BoundArg, ExprCtx};
+use super::ddl_ext::type_as_qname;
 use super::ddl_function::{check_plpgsql_body, invalid_fn_def, with_empty_scope, INVALID_FUNCTION_DEFINITION};
 use super::expr::bind_expr;
 use super::plhook::{bind_with_hook, is_analyzed, PlConflict, PlVarHook};
@@ -501,33 +503,70 @@ fn default_for_parameter(b: &mut Binder<'_>, bound: BoundExpr, ty: Oid, pos: Opt
     coerce_to_specific(b, &BoundArg::new(bound, pos), TypeId::of(ty), "DEFAULT")
 }
 
-/// `(result type, returns a set)`.
-fn result_type(b: &mut Binder<'_>, cr: &CreateRoutine, required: Option<Oid>, lang: Oid) -> Result<(Oid, bool)> {
+/// `(result type, returns a set, shell type to create first)`. The last is set when the result type is
+/// undefined: the executor creates the shell and stores its OID in place of the 0 returned here.
+fn result_type(
+    b: &mut Binder<'_>,
+    cr: &CreateRoutine,
+    required: Option<Oid>,
+    lang: Oid,
+) -> Result<(Oid, bool, Option<QName>)> {
     match (&cr.returns, required) {
         (Some(RoutineReturns::Type { data_type, setof }), _) => {
             // PG `compute_return_type`.
-            let ret = lookup_data_type(b, data_type, None)
-                .map_err(|mut e| {
+            let ret = match lookup_data_type(b, data_type, None) {
+                Ok(r) => r.id.oid,
+                Err(e) if required.is_none() && matches!(lang, LANG_INTERNAL | LANG_C) && is_undefined_type(&e) => {
+                    return shell_return_type(b, data_type, *setof);
+                }
+                Err(mut e) => {
                     e.position = None;
-                    e
-                })?
-                .id
-                .oid;
+                    return Err(e);
+                }
+            };
             check_shell(b, ret, data_type, lang, ShellSide::Return, None)?;
             match required {
                 Some(req) if req != ret => Err(invalid_fn_def(format!(
                     "function result type must be {} because of OUT parameters",
                     b.type_name(TypeId::of(req))
                 ))),
-                _ => Ok((ret, *setof)),
+                _ => Ok((ret, *setof, None)),
             }
         }
         // One column gives its type, several a record; both were computed from the parameter list.
-        (Some(RoutineReturns::Table(_)), Some(ty)) => Ok((ty, true)),
-        (None, Some(ty)) => Ok((ty, false)),
-        (None, None) if cr.is_procedure => Ok((oids::VOID, false)),
+        (Some(RoutineReturns::Table(_)), Some(ty)) => Ok((ty, true, None)),
+        (None, Some(ty)) => Ok((ty, false, None)),
+        (None, None) if cr.is_procedure => Ok((oids::VOID, false, None)),
         (_, None) => Err(invalid_fn_def("function result type must be specified")),
     }
+}
+
+/// `type "x" does not exist` from a type lookup (not a missing schema).
+fn is_undefined_type(e: &PgError) -> bool {
+    e.sqlstate == SqlState::UNDEFINED_OBJECT && e.message.starts_with("type \"")
+}
+
+/// PG `compute_return_type` for an undefined name in a C or internal function: a NOTICE and a shell type
+/// to be created by the executor. A type modifier is refused, as PG does.
+fn shell_return_type(b: &mut Binder<'_>, dt: &DataType, setof: bool) -> Result<(Oid, bool, Option<QName>)> {
+    if let DataType::Custom(_, mods) = dt {
+        if !mods.is_empty() {
+            let mut e = PgError::new(
+                SqlState::SYNTAX_ERROR,
+                format!("type modifier cannot be specified for shell type \"{}\"", type_name_text(dt)),
+            );
+            e.position = None;
+            return Err(e);
+        }
+    }
+    let Some(qn) = type_as_qname(b, dt) else {
+        return Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("type \"{}\" does not exist", type_name_text(dt))));
+    };
+    let mut notice = PgError::notice(format!("type \"{}\" is not yet defined", type_name_text(dt)));
+    notice.sqlstate = SqlState::UNDEFINED_OBJECT;
+    notice.detail = Some("Creating a shell type definition.".to_string());
+    b.notice(notice);
+    Ok((0, setof, Some(qn)))
 }
 
 /// PG `check_valid_polymorphic_signature` (ProcedureCreate): a polymorphic result type needs an input
@@ -658,7 +697,7 @@ pub fn bind_create_routine(b: &mut Binder<'_>, cr: &CreateRoutine) -> Result<Bou
     let mut written: Vec<(&RoutineParam, ArgMode)> = cr.params.iter().map(|p| (p, mode_of(p.mode))).collect();
     written.extend(table_columns.iter().map(|c| (c, ArgMode::Table)));
     let (params, required) = interpret_params(b, &written, cr.is_procedure, lang.oid)?;
-    let (ret, retset) = result_type(b, cr, required, lang.oid)?;
+    let (ret, retset, new_shell_return) = result_type(b, cr, required, lang.oid)?;
 
     let mut function = Function {
         oid: 0,
@@ -768,6 +807,7 @@ pub fn bind_create_routine(b: &mut Binder<'_>, cr: &CreateRoutine) -> Result<Bou
         or_replace: cr.or_replace,
         config,
         validator,
+        new_shell_return,
     })))
 }
 
@@ -1077,7 +1117,7 @@ pub(crate) fn reprint_body(b: &mut Binder<'_>, new: &CatalogEnv, f: &Function, b
     for w in written {
         stmts.push((bind_body_statement(b, f, &w.to_raw(&source), true)?, w.is_return));
     }
-    deparse_routine_body(new, atomic, &stmts)
+    deparse_routine_body(new, &b.ctx.io_config, atomic, &stmts)
 }
 
 /// PG `check_sql_fn_statements`.
@@ -1131,7 +1171,7 @@ fn standard_body(b: &mut Binder<'_>, f: &mut Function, body: &RoutineBody) -> Re
         }
         stmts.push((bound, w.is_return));
     }
-    let sql = nesting::readable(deparse_routine_body(b.env, atomic, &stmts)?, parse_routine_body)?;
+    let sql = nesting::readable(deparse_routine_body(b.env, &b.ctx.io_config, atomic, &stmts)?, parse_routine_body)?;
     let mut depends_on = Vec::new();
     let mut casts = Vec::new();
     let mut xml = Vec::new();

@@ -499,7 +499,7 @@ fn figure_inner(b: &mut Binder, e: &Expr, bound: Option<&BoundExpr>) -> Result<F
             };
             (2, Some(name))
         }
-        // PG `makeBoolAConst` is a bare A_Const, which FigureColnameInternal does not name: `?column?`.
+        // TRUE and FALSE are constants like any other (PG 15 on): only `bool 't'` is named for its type.
         Expr::Value(_) => (0, None),
         Expr::TypedString(ts) => {
             let pos = b.pos(e);

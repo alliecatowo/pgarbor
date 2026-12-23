@@ -33,6 +33,7 @@ use crate::constraints;
 use crate::dml_conflict::{self, ConflictOutcome, ConflictState};
 use crate::eval;
 use crate::after;
+use crate::index_key;
 use crate::index_maint;
 use crate::rowstore;
 use crate::runtime::Executor;
@@ -147,8 +148,17 @@ pub(crate) fn check_new_row(ex: &mut Executor, td: &TableDesc, row: &[Datum], rl
 
 /// Store a row that passed [`check_new_row`].
 pub(crate) fn store_new_row(ex: &mut Executor, td: &TableDesc, row: &[Datum]) -> Result<u64> {
+    store_new_row_with(ex, td, row, &mut Vec::new())
+}
+
+pub(crate) fn store_new_row_with(
+    ex: &mut Executor,
+    td: &TableDesc,
+    row: &[Datum],
+    ready: &mut Vec<(Oid, index_key::EntryKey)>,
+) -> Result<u64> {
     let rowid = rowstore::insert_heap(ex, td, row)?;
-    let rechecks = index_maint::insert_entries(ex, td, rowid, row)?;
+    let rechecks = index_maint::insert_entries_with(ex, td, rowid, row, ready)?;
     after::queue_row_events(ex, td, rowid, None, Some(row), &rechecks, &[])?;
     constraints::check_rls_wco(ex, td, row, WcoKind::ViewCheck)?;
     ex.cx.stmt.rows_modified += 1;

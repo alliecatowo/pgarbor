@@ -184,3 +184,28 @@ fn any_of_other_integer_widths_and_inequalities_bound_an_index_scan() {
     let joined = plan(&mut s, "SELECT * FROM t x, t y WHERE x.a = 4 AND y.a = x.a");
     assert!(!joined.contains("x.a = y.a") && !joined.contains("y.a = x.a"), "{joined}");
 }
+
+#[test]
+fn row_comparison_with_a_null_first_value_is_an_index_condition() {
+    let db = Database::in_memory().expect("create");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    s.simple_query(
+        "CREATE TABLE r(a int, b int);
+         INSERT INTO r SELECT g % 50, g FROM generate_series(1, 5000) g;
+         CREATE INDEX r_a_b ON r(a, b);
+         ANALYZE r;
+         SET enable_seqscan = off; SET enable_bitmapscan = off",
+    )
+    .expect("setup");
+    // The first value is NULL, so the comparison is NULL for every row: the index condition is kept and no row matches.
+    assert_eq!(plan(&mut s, "SELECT * FROM r WHERE ROW(a, b) > ROW(NULL::int, 5)"), "Index Only Scan using r_a_b on r\nIndex Cond: (ROW(a, b) > ROW(NULL::integer, 5))");
+    assert_eq!(ints(&mut s, "SELECT a FROM r WHERE ROW(a, b) > ROW(NULL::int, 5)"), Vec::<i32>::new());
+}
+
+#[test]
+fn create_table_as_query_does_not_see_the_table_it_creates() {
+    let db = Database::in_memory().expect("create");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    // PostgreSQL runs the query before the table exists, so the count of its own catalog entry is 0.
+    assert_eq!(ints(&mut s, "CREATE TABLE self_seen AS SELECT count(*)::int AS n FROM pg_class WHERE relname = 'self_seen'; SELECT n FROM self_seen"), [0]);
+}

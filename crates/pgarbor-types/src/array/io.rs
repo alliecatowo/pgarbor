@@ -304,9 +304,14 @@ fn read_array_token(b: &[u8], pos: &mut usize, elem: &mut Vec<u8>, delim: u8, or
 
 /// `array_in`.
 pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
-    let elem = elem_info(ctx, ty)?;
+    input_of(ctx, TypeId::new(elem_info(ctx, ty)?, ty.typmod), s)
+}
+
+/// `array_in` given the element type, which may itself be an array type without an array type of its own.
+pub fn input_of(ctx: &IoCtx, element: TypeId, s: &str) -> Result<Datum> {
+    let elem = element.oid;
     let delim = delim_of(ctx, elem)?;
-    let elem_ty = TypeId::new(elem, ty.typmod);
+    let elem_ty = element;
     let b = s.as_bytes();
 
     let mut dim = [-1i32; MAXDIM];

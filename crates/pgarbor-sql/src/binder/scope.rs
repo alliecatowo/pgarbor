@@ -1099,6 +1099,8 @@ fn fuzzy_search(b: &Binder, qualifier: Option<&str>, name: &str) -> FuzzyState {
                 }
                 update_fuzzy(&mut st, penalty, &rte.alias, &col.name, name);
             }
+            // A table has its system columns too.
+            exact |= system_attnum(name).is_some() && matches!(rte.kind, RangeKind::Relation { pseudo: None, .. });
             if exact && penalty == 0 {
                 let entry = (rte.alias.clone(), name.to_string());
                 if st.exact1.is_none() {
@@ -1133,7 +1135,11 @@ fn error_missing_column(b: &Binder, qualifier: Option<&str>, name: &str, pos: Op
             let e = base.with_detail(format!(
                 "There is a column named \"{name}\" in table \"{alias}\", but it cannot be referenced from this part of the query."
             ));
-            if qualifier.is_none() {
+            // PG gives this hint only where the qualified name would do.
+            let hidden = b.scopes.iter().flat_map(|sc| &sc.namespace).any(|item| item.alias.as_deref() == Some(alias) && lateral_hidden(item));
+            if qualifier.is_none() && lateral_hint_applies(b, alias) {
+                e.with_hint("To reference that column, you must mark this subquery with LATERAL.")
+            } else if qualifier.is_none() && !hidden {
                 e.with_hint("To reference that column, you must use a table-qualified name.")
             } else {
                 e

@@ -717,8 +717,10 @@ impl Session {
                 .enumerate()
                 .map(|(i, arg)| {
                     pgarbor_exec::eval::eval_standalone(cx, arg, &[]).map_err(|mut err| {
-                        // A failing argument (e.g. 22P02 on `'abc'` -> int) points at its source text.
-                        if err.position.is_none() {
+                        // A failing argument (e.g. 22P02 on `'abc'` -> int) points at its source text. A domain
+                        // check runs at execution, where PG has no source position for it.
+                        let at_run = matches!(arg.kind, pgarbor_sql::ir::ExprKind::CoerceToDomain(_));
+                        if err.position.is_none() && !at_run {
                             err.position = e.arg_positions.get(i).copied().flatten();
                         }
                         err

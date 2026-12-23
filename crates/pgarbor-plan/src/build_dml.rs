@@ -235,6 +235,7 @@ pub(crate) fn note_expr_deps(st: &mut PlannerState, e: &BoundExpr) {
 
 /// `tableoid` system column attnum.
 pub(crate) const TABLEOID_ATTNUM: i16 = -6;
+use crate::planner::CTID_ATTNUM;
 
 /// Slot of a column of the DML target row (`attnum - 1`). Whole-row references and the system columns
 /// of a row that is not read from a scan or changed by the statement are not supported.
@@ -569,12 +570,23 @@ pub(crate) fn target_checks(target: &TargetTable) -> Result<Vec<(Oid, String, Bo
     Ok(out)
 }
 
+/// The new row is checked before it has a place: its `ctid` is (InvalidBlockNumber,0).
+fn unstored_ctid(mut e: BoundExpr) -> Result<BoundExpr> {
+    pgarbor_sql::binder::rule_walk::walk_expr(&mut e, 0, &mut |x, depth| {
+        if matches!(&x.kind, ExprKind::Column(c) if c.levels_up == depth && c.rt_index == 1 && c.attnum == CTID_ATTNUM) {
+            *x = BoundExpr::constant(pgarbor_types::Datum::Int8(i64::from(u32::MAX) << 16), TypeId::TID);
+        }
+        Ok(false)
+    })?;
+    Ok(e)
+}
+
 /// WITH CHECK OPTIONs over the NEW row (`InputRef(attnum-1)`), sub-links planned.
 pub(crate) fn target_wco(st: &mut PlannerState, target: &TargetTable) -> Result<Vec<pgarbor_sql::ir::TargetWco>> {
     let ncols = target.columns.len() as u32;
     let mut out = Vec::with_capacity(target.wco.len());
     for w in target.wco.iter() {
-        let e = simplify::simplify_expr(st, w.expr.clone())?;
+        let e = simplify::simplify_expr(st, unstored_ctid(w.expr.clone())?)?;
         let e = target_row(subplan::process_sublinks(st, e)?, target)?;
         let e = remap_columns(e, &|cr: &ColumnRef| target_slot(cr, 1, ncols))?;
         out.push(pgarbor_sql::ir::TargetWco { kind: w.kind, relname: w.relname.clone(), polname: w.polname.clone(), expr: e });

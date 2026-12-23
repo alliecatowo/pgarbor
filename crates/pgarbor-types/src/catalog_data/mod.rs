@@ -19,6 +19,7 @@ pub mod casts;
 pub mod operators;
 mod pgarbor_procs;
 pub mod proc_costs;
+pub mod sql_bodies;
 mod procs;
 pub mod types;
 
@@ -26,8 +27,8 @@ pub use aggregates::AGGREGATES;
 pub use casts::CASTS;
 pub use operators::OPERATORS;
 pub use pgarbor_procs::{PGARBOR_PROCS, TABLE_AT_OID, TABLE_AT_SHAPED_OID};
-pub use procs::PROCS;
-pub use types::TYPES;
+pub use procs::{BUILTIN_PROBIN, PROCS};
+pub use types::{BUILTIN_TYPMOD, TYPES};
 
 /// One `pg_type` row. Field names follow `pg_type` columns without the `typ` prefix.
 // CONTRACT
@@ -359,7 +360,8 @@ impl BuiltinAggregate {
     }
 }
 
-pub use proc_costs::{builtin_cost, builtin_leakproof};
+pub use proc_costs::{builtin_cost, builtin_leakproof, builtin_parallel, builtin_rows};
+pub use sql_bodies::{builtin_sql_body, builtin_sql_source};
 
 /// Binary search a builtin type row by OID.
 pub fn builtin_type(oid: Oid) -> Option<&'static BuiltinType> {

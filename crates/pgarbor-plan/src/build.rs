@@ -158,6 +158,12 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
             *names = range_names(&sel.range_table);
         }
     }
+    let mut pulled = pulled;
+    let single = match q.locking.is_empty() {
+        true => crate::self_join::remove_self_joins(st, sel, &mut pulled)?,
+        false => None,
+    };
+    let sel = single.as_ref().unwrap_or(sel);
     let extras = if pulled.is_empty() {
         select_extras(sel)?
     } else {
@@ -633,7 +639,16 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
     };
     // Row-id slots are only meaningful for base tables (UPDATE/DELETE targets, FOR UPDATE).
     let is_table = matches!(entry.kind, RangeKind::Relation { .. });
-    let system = extras.system_of(rt_index);
+    // The conditions of row security are not part of the statement, so their system columns are noted here.
+    let mut noted = ScanExtras::default();
+    for p in &policies {
+        walk_expr(&mut p.qual.clone(), 0, &mut |e, depth| {
+            noted.note(e, depth);
+            Ok(false)
+        })?;
+    }
+    noted.system.extend(extras.system_of(rt_index).into_iter().map(|attnum| (rt_index, attnum)));
+    let system = noted.system_of(rt_index);
     Ok(LogicalScan {
         rt_index,
         source,
@@ -679,7 +694,7 @@ fn without_unread_outputs(query: &BoundQuery, read: &[i16]) -> Option<BoundQuery
     let unread: Vec<usize> = visible
         .zip(1i16..)
         .filter(|((i, t), attnum)| {
-            !read.contains(attnum) && !by_position(*i) && !t.expr.is_const() && !t.expr.contains_srf() && !pushdown::is_volatile(&t.expr)
+            !read.contains(attnum) && !by_position(*i) && !t.expr.is_const() && !t.expr.contains_srf() && !crate::cte::calls_volatile(&t.expr)
         })
         .map(|((i, _), _)| i)
         .collect();

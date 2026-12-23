@@ -991,7 +991,21 @@ fn refs<'e>(exprs: &'e [Cow<'_, Expr>]) -> Vec<&'e Expr> {
 /// a relation name). An unknown `t` reports the PG missing-FROM-entry error.
 pub(super) fn whole_row_arg(b: &mut Binder, name: &ObjectName) -> Result<BoundArg> {
     let q = b.qual(name)?;
+    if q.catalog.is_none() && q.schema.is_none() {
+        // `rec.*` names a PL/pgSQL row or record variable's whole row before any FROM item (PG
+        // `plpgsql_post_column_ref`).
+        let var = super::plhook::resolve_with_hook(b.src, std::slice::from_ref(&q.name), "*", q.pos, || Ok(None))?;
+        if let Some(e) = var {
+            return Ok(BoundArg::new(e, q.pos));
+        }
+    }
     if q.catalog.is_none() {
+        // `f.p.*` names the parameter `p` of the routine `f` (PG `sql_fn_post_column_ref`): its whole value.
+        if let Some(routine) = q.schema.clone() {
+            if let Some(param) = super::plhook::resolve_with_hook(b.src, &[routine], &q.name, q.pos, || Ok(None))? {
+                return Ok(BoundArg::new(param, q.pos));
+            }
+        }
         if let Some(row) = scope::whole_row_qualified(b, q.schema_str(), &q.name, q.pos)? {
             return Ok(BoundArg::new(row.expr, q.pos));
         }
@@ -1299,7 +1313,7 @@ fn bind_call_args(b: &mut Binder, f: &Function, ec: ExprCtx, pos: Option<u32>) -
 
 /// Explicit collation of a call argument (PG `COLLATE_EXPLICIT` strength): the `COLLATE` clause
 /// itself. Explicit collations flowing out of other operators and functions are not tracked yet.
-fn explicit_collation(e: &BoundExpr) -> Option<Oid> {
+pub(super) fn explicit_collation(e: &BoundExpr) -> Option<Oid> {
     match &e.kind {
         ExprKind::Collate(c) => Some(c.collation),
         _ => None,

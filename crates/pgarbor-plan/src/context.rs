@@ -19,6 +19,7 @@ pub struct PlanOptions {
     pub start_params: Option<Vec<pgarbor_types::Datum>>,
     pub enable_seqscan: bool,
     pub enable_indexscan: bool,
+    pub enable_self_join_elimination: bool,
     pub enable_indexonlyscan: bool,
     pub enable_bitmapscan: bool,
     pub enable_tidscan: bool,
@@ -79,6 +80,7 @@ impl Default for PlanOptions {
             start_params: None,
             enable_seqscan: true,
             enable_indexscan: true,
+            enable_self_join_elimination: true,
             enable_indexonlyscan: true,
             enable_bitmapscan: true,
             enable_tidscan: true,
@@ -226,6 +228,9 @@ pub struct PlannerState<'a> {
     pub(crate) stand_ins: HashMap<(u32, u32), u32>,
     /// By query level and range entry: the columns the query names, in that order. Only for EXPLAIN VERBOSE.
     pub named_columns: std::collections::HashMap<(u32, u32), Vec<i16>>,
+    /// Some table of the statement has row security conditions (PG `qual_security_level > 0`): the
+    /// other conditions of every table are then above level 0.
+    pub row_secured: bool,
     /// Levels of the sub-selects that PostgreSQL makes part of the query around them. Only for EXPLAIN.
     pub merged_levels: std::collections::HashSet<u32>,
     /// `(level, rt_index)` of the views whose conditions must not mix with those of the query around them.
@@ -276,6 +281,7 @@ impl<'a> PlannerState<'a> {
             bounds: HashMap::new(),
             stand_ins: HashMap::new(),
             named_columns: Default::default(),
+            row_secured: false,
             merged_levels: Default::default(),
             barrier_scans: Default::default(),
             scan_terms: Default::default(),
@@ -293,6 +299,11 @@ impl<'a> PlannerState<'a> {
         Ok(bounds)
     }
     /// The scan of range entry `rt_index` at query level `level` expands to its inheritance tree.
+    pub(crate) fn note_inherit_scan(&mut self, level: u32, rt_index: u32) {
+        if !self.inherit_scans.contains(&(level, rt_index)) {
+            self.inherit_scans.push((level, rt_index));
+        }
+    }
     pub fn is_inherit_scan(&self, level: u32, rt_index: u32) -> bool {
         self.inherit_scans.contains(&(level, rt_index))
     }

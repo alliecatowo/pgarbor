@@ -299,6 +299,14 @@ pub fn make_entry(ex: &mut Executor, idx: &IndexDesc, rowid: u64, row: &[Datum])
     Ok(Some(EntryKey { key, probe, values, value }))
 }
 
+/// An entry with a probe, made before its row had a rowid, as the entry of row `rowid`.
+pub(crate) fn entry_for_row(mut entry: EntryKey, rowid: u64) -> EntryKey {
+    if let Some(stored) = entry.value.first_chunk_mut::<8>() {
+        *stored = entry_value(rowid);
+    }
+    entry
+}
+
 /// Values of the INCLUDE columns of `idx` over a full table row.
 fn include_values(idx: &IndexDesc, row: &[Datum]) -> Result<Vec<Datum>> {
     let mut out = Vec::with_capacity(idx.include.len());

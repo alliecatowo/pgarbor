@@ -1,6 +1,6 @@
-//! The descriptions of built-in objects other than functions, types and operators, which the
+//! The descriptions of built-in objects other than functions, types, operators, collations and conversions, which the
 //! generated [`super::BUILTIN_DESCRIPTIONS`] does not carry (as PostgreSQL 18.6 reports them).
-//! Conversions and collations have none here yet.
+//! Collations and conversions are in the generated table (see `gen/gen_builtin.py`).
 
 /// (classoid, objoid, description), sorted by (classoid, objoid).
 pub static OBJECT_DESCRIPTIONS: &[(u32, u32, &str)] = &[

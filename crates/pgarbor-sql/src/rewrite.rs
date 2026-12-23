@@ -157,7 +157,7 @@ fn reprint(
             b.keep_virtual_columns = true;
             let bound = bind_subselect(b, &query, &[])?;
             let names: Vec<String> = rel.columns.iter().filter(|c| !c.dropped).map(|c| c.name.clone()).collect();
-            deparse_viewdef(new, &bound, &names, DeparseOptions::default(), &pgarbor_types::IoConfig::default())?
+            deparse_viewdef(new, &bound, &names, DeparseOptions::default(), new.io_config())?
         } else {
             let bound = bind_stored_expr(b, stored, owner, policy_ctx())?;
             with_binder(new, &stored.sql, |printer| store_again(printer, &bound, Some(owner), &column))?.sql
@@ -659,7 +659,7 @@ fn rewrite_expression(sql: &str, change: &NameChange, env: &CatalogEnv, depends_
         bound
     })?;
     let namer = TableColumns { names: post_names, table: owner_name };
-    let dctx = DeparseCtx { env, catalog: env, namer: &namer, opts: DeparseOptions::default(), io: &pgarbor_types::IoConfig::default() };
+    let dctx = DeparseCtx { env, catalog: env, namer: &namer, opts: DeparseOptions::default(), io: env.io_config() };
     deparse_expr(&dctx, &bound)
 }
 
@@ -678,7 +678,7 @@ pub(crate) fn with_binder<T>(env: &CatalogEnv, sql: &str, f: impl FnOnce(&mut Bi
     let ctx = BindContext {
         env,
         session: BindSession { database: String::new() },
-        io_config: IoConfig::default(),
+        io_config: env.io_config().clone(),
         statement_timestamp: 0,
         declared_params: Vec::new(),
         transform_null_equals: false,
@@ -815,7 +815,7 @@ pub(crate) fn bind_view_with(
     let ctx = BindContext {
         env: names,
         session: BindSession { database: String::new() },
-        io_config: IoConfig::default(),
+        io_config: env.io_config().clone(),
         statement_timestamp: 0,
         declared_params: Vec::new(),
         transform_null_equals: false,
@@ -838,7 +838,7 @@ pub(crate) fn bind_view_with(
             .map(|(old, col)| old.clone().unwrap_or_else(|| col.name.clone()))
             .collect()
     };
-    deparse_viewdef(env, &bq, &names, opts, &pgarbor_types::IoConfig::default())
+    deparse_viewdef(env, &bq, &names, opts, env.io_config())
 }
 
 // ---------------------------------------------------------------------------------------------

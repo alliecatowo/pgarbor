@@ -37,7 +37,9 @@ use crate::partition;
 use crate::dml_update;
 use crate::error;
 use crate::eval;
+use crate::index_key;
 use crate::index_maint::{self, ConflictRow};
+use crate::tabledesc::IndexDesc;
 use crate::runtime::Executor;
 use crate::tabledesc::TableDesc;
 
@@ -90,10 +92,35 @@ pub fn insert_or_resolve(
     };
     // The row must be valid even when it will not be stored (PG `ExecInsert`: `ExecConstraints` first).
     dml_insert::check_new_row(ex, td, &full_row, pgarbor_sql::ir::WcoKind::RlsInsert)?;
-    if let Some(found) = index_maint::find_conflict(ex, td, &full_row, arbiters, lock)? {
-        return resolve_conflict(ex, td, root, conflict, &full_row, (found, lock.unwrap_or(LockMode::ForUpdate)), state);
+    // PG computes the keys once to look and again to insert, holding no key while it computes. A
+    // writer that took a key meanwhile sends it back to look.
+    let computed: Vec<&IndexDesc> = td.indexes.iter().filter(|i| index_maint::computed_arbiter(i, arbiters)).collect();
+    let mut ready = Vec::new();
+    let mut ticks = 0u32;
+    loop {
+        ex.tick(&mut ticks)?;
+        if let Some(found) = index_maint::find_conflict_holding(ex, td, &full_row, arbiters, lock, computed.is_empty())? {
+            return resolve_conflict(ex, td, root, conflict, &full_row, (found, lock.unwrap_or(LockMode::ForUpdate)), state);
+        }
+        ready.clear();
+        for idx in &computed {
+            if let Some(entry) = index_key::make_entry(ex, idx, 0, &full_row)? {
+                if entry.probe.is_some() {
+                    ready.push((idx.oid, entry));
+                }
+            }
+        }
+        let mut clear = true;
+        for (idx, entry) in computed.iter().filter_map(|i| Some((i, ready.iter().find(|r| r.0 == i.oid)?))) {
+            if let Some(probe) = &entry.1.probe {
+                clear = clear && index_maint::claim_key(ex, td, idx, probe)?;
+            }
+        }
+        if clear {
+            break;
+        }
     }
-    let rowid = dml_insert::store_new_row(ex, td, &full_row)?;
+    let rowid = dml_insert::store_new_row_with(ex, td, &full_row, &mut ready)?;
     state.touched.insert((td.oid, rowid));
     Ok(ConflictOutcome::Inserted { rowid, row: full_row })
 }

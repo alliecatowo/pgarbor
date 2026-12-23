@@ -275,4 +275,6 @@ pub enum VarConflict {
 pub struct PlFunction {
     pub options: PlOptions,
     pub block: PlBlock,
+    /// Warnings the body raised at compile time (PG `plpgsql.extra_warnings`); the validator sends them.
+    pub warnings: Vec<super::parse::PlParseError>,
 }

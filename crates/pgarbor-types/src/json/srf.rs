@@ -648,11 +648,9 @@ fn populate_field(
     }
     let env = ctx.env;
     let base_oid = registry::base_type(env, ty.oid);
-    // A JSON string goes through the column type's input function instead of the structural path.
-    // PG `populate_array`: a JSON scalar, even a string, is not an array.
-    if matches!(node, Node::Str(_)) && registry::is_array_type(env, base_oid) {
-        return Err(expected_json_array(colname));
-    }
+    // A JSON string goes through the column type's input function instead of the structural path
+    // (PG `populate_record_field`: a string for an array or composite column is a scalar there).
+    // A number or boolean for an array column is not an array (PG `populate_array`).
     if !matches!(node, Node::Str(_)) {
         if let Some(fields) = env.composite_fields(base_oid) {
             return match node {

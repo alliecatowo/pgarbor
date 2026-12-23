@@ -1,0 +1,56 @@
+//! Sub-selects, grouping sets and window functions; the expected values are PostgreSQL 18.6's.
+mod support;
+use pgarbor::Database;
+use pgarbor_types::Datum;
+use support::{rows, session};
+
+fn text(rows: Vec<Vec<Datum>>) -> Vec<String> {
+    rows.into_iter()
+        .map(|row| match row.first() {
+            Some(Datum::Text(line)) => line.to_string(),
+            other => format!("{other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn grouping_of_an_outer_level_and_direct_arguments_under_rollup() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let sql = "SELECT (SELECT grouping(v.a)) FROM (VALUES (1), (2)) v(a) GROUP BY ROLLUP (a) ORDER BY 1";
+    assert_eq!(rows(&mut s, sql), vec![vec![Datum::Int4(0)], vec![Datum::Int4(0)], vec![Datum::Int4(1)]]);
+    let sql = "SELECT rank(a) WITHIN GROUP (ORDER BY b) FROM (VALUES (1, 1), (1, 4), (3, 2)) v(a, b) \
+               GROUP BY ROLLUP (a) ORDER BY a";
+    assert_eq!(rows(&mut s, sql), vec![vec![Datum::Int8(1)], vec![Datum::Int8(2)], vec![Datum::Int8(4)]]);
+}
+
+#[test]
+fn any_with_an_operator_across_types() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    rows(&mut s, "CREATE FUNCTION int8_text_eq(int8, text) RETURNS boolean LANGUAGE sql AS 'SELECT $1::text = $2'");
+    rows(&mut s, "CREATE OPERATOR = (procedure = int8_text_eq, leftarg = int8, rightarg = text)");
+    let sql = "SELECT q FROM (VALUES (123::int8), (4)) v(q) WHERE q IN (SELECT '123'::text)";
+    assert_eq!(rows(&mut s, sql), vec![vec![Datum::Int8(123)]]);
+}
+
+#[test]
+fn conditions_on_a_sub_select_under_a_window() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    rows(&mut s, "CREATE TABLE e (d text, n int)");
+    let sql = "EXPLAIN (COSTS OFF) SELECT * FROM (SELECT d, row_number() OVER (PARTITION BY d ORDER BY n) r FROM e) s \
+               WHERE r < 3";
+    let plan = text(rows(&mut s, sql));
+    assert_eq!(
+        plan.iter().map(|line| line.trim()).collect::<Vec<_>>(),
+        [
+            "WindowAgg",
+            "Window: w1 AS (PARTITION BY e.d ORDER BY e.n ROWS UNBOUNDED PRECEDING)",
+            "Run Condition: (row_number() OVER w1 < 3)",
+            "->  Sort",
+            "Sort Key: e.d, e.n",
+            "->  Seq Scan on e",
+        ]
+    );
+}

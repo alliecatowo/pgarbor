@@ -280,6 +280,8 @@ fn label_of(node: &PlanNode, verbose: bool) -> Result<String> {
             // The empty set takes no hash table.
             AggStrategy::Hashed if a.grouping_sets.iter().flatten().any(Vec::is_empty) => "MixedAggregate".to_string(),
             AggStrategy::Hashed => "HashAggregate".to_string(),
+            // Grouping without aggregates is a node of its own (PG `Group`).
+            AggStrategy::Sorted if a.aggs.is_empty() && !a.group_keys.is_empty() && a.grouping_sets.is_none() => "Group".to_string(),
             AggStrategy::Sorted => "GroupAggregate".to_string(),
         },
         NodeKind::WindowAgg(_) => "WindowAgg".to_string(),
@@ -1012,6 +1014,7 @@ fn owned_subplan_refs(node: &PlanNode) -> Vec<SubPlanRef> {
 #[derive(Default)]
 struct Pending {
     filters: Vec<(BoundExpr, u32)>,
+    run_conditions: Vec<(BoundExpr, u32)>,
     output: Option<(Vec<BoundExpr>, u32)>,
     scans: Vec<HiddenScan>,
     /// The node is the target list of a sub-select that is part of the query around it. The nodes there compute it.
@@ -1184,7 +1187,8 @@ fn ann(
     let drops_junk = drops_junk(node);
     let given = match &mut node.kind {
         NodeKind::Filter(f) => {
-            pend.filters.push((f.predicate.clone(), terms_level(&f.input)));
+            let conditions = if f.run_condition { &mut pend.run_conditions } else { &mut pend.filters };
+            conditions.push((f.predicate.clone(), terms_level(&f.input)));
             ann(st, &mut f.input, pend, outer, visited)?
         }
         NodeKind::BindCtes(b) => {
@@ -1344,6 +1348,7 @@ fn ann_shown(
             input = given;
         }
     }
+    st.stand_ins = crate::explain_names::stand_ins(st, node);
     if let NodeKind::Aggregate(a) = &node.kind {
         // PG has the input compute the keys.
         let scope = Scope { level, qualify, outer: outer.as_slice(), below: &input.under, reads: input.reads };
@@ -1438,6 +1443,12 @@ fn node_props(
                 }
                 // A bitmap has no target list; its `vars` only name the columns of `Index Cond`.
                 NodeKind::BitmapIndexScan(_) => None,
+                // PG's target list of ModifyTable is its RETURNING list, read from the statement's rows.
+                NodeKind::ModifyTable(m) if !m.returning.is_empty() => {
+                    let row = st.dml_rows.get(&level).map(|r| r.returning_row(&m.target)).unwrap_or_default();
+                    projected = m.returning.iter().map(|e| over_row(e, &row)).collect();
+                    Some((projected.as_slice(), level))
+                }
                 NodeKind::IndexScan(IndexScan { index_only: Some(only), .. }) => {
                     in_index = entry_columns(&node.vars, &only.columns);
                     Some((in_index.as_slice(), level))
@@ -1560,6 +1571,11 @@ fn node_props(
         }
         NodeKind::WindowAgg(w) => {
             props.push(prop_text("Window", window_text(st, w, sc_up)?));
+            if let Some((_, level)) = pend.run_conditions.first() {
+                let all = BoundExpr::and_all(pend.run_conditions.iter().map(|(e, _)| e.clone()).collect());
+                let scope = Scope { level: *level, ..sc_up };
+                props.push(prop_text("Run Condition", render_with_windows(st, &all, scope, windows.to_vec())?));
+            }
             push_filter(st, &mut props, "Filter", None, pend_all, sc_up)?;
         }
         NodeKind::Memoize(m) => {
@@ -1639,6 +1655,15 @@ pub fn annotate_plan(st: &mut PlannerState<'_>, root: &mut PlanNode) -> Result<(
         }
     });
     named?;
+    // Which sub-selects keep a scan of their own decides which range entries are named.
+    let names = st.range_names.clone();
+    let mut marked = Ok(());
+    each_tree(st, root, &mut |tree| {
+        if marked.is_ok() {
+            marked = mark_shown(&names, tree, false, None);
+        }
+    });
+    marked?;
     crate::explain_names::name_ranges(st, root);
     let mut result = Ok(());
     each_tree(st, root, &mut |tree| {
@@ -1921,7 +1946,7 @@ mod tests {
 
     #[test]
     fn filter_label_is_the_child_label() {
-        let filter = FilterNode { input: seq("t", "t"), predicate: BoundExpr::bool_const(true) };
+        let filter = FilterNode { input: seq("t", "t"), predicate: BoundExpr::bool_const(true), run_condition: false };
         let node = PlanNode::new(NodeKind::Filter(Box::new(filter)), Vec::new());
         assert_eq!(node_label(&node, false).unwrap(), "Seq Scan on t");
     }

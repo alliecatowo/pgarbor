@@ -332,9 +332,17 @@ impl<'a> CatalogTxn<'a> {
         self.store_function(f, or_replace)
     }
 
-    /// Check and store a routine whose language the user may use (PG `ProcedureCreate`).
+    /// Check and store a routine whose language the user may use (PG `ProcedureCreate`). The owner is
+    /// the current user.
     pub(super) fn store_function(&mut self, f: &Function, or_replace: bool) -> Result<Oid> {
-        let cur_user = self.current_user();
+        let owner = self.current_user();
+        self.store_function_owned(f, or_replace, owner)
+    }
+
+    /// [`Self::store_function`] for a routine another role owns: PG `makeRangeConstructors` and
+    /// `makeMultirangeConstructors` pass BOOTSTRAP_SUPERUSERID as the owner.
+    pub(super) fn store_function_owned(&mut self, f: &Function, or_replace: bool, owner: Oid) -> Result<Oid> {
+        let cur_user = owner;
         let env = self.env()?;
         let proc_kind = f.kind == FuncKind::Procedure;
         let required = check_parameters(&env, proc_kind, &f.args)?;

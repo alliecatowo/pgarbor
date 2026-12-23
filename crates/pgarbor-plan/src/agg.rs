@@ -103,6 +103,15 @@ pub fn lift_outer_aggregates(st: &mut PlannerState, sel: &mut BoundSelect) -> Re
                 *e = BoundExpr::column(depth, OUTER_AGG_RT + index, 1, ty);
                 return Ok(true);
             }
+            ExprKind::Grouping(g) if depth > 0 && g.levels_up == depth => {
+                // Its arguments are positions in this level's GROUP BY, so only the level changes.
+                let call = BoundExpr::new(ExprKind::Grouping(Box::new(GroupingExpr { levels_up: 0, ..(**g).clone() })), e.ty);
+                let index = u32::try_from(st.outer_aggs.len())
+                    .map_err(|_| PgError::internal("too many aggregates of enclosing queries"))?;
+                st.outer_aggs.push(call);
+                *e = BoundExpr::column(depth, OUTER_AGG_RT + index, 1, e.ty);
+                return Ok(true);
+            }
             _ => {}
         }
         Ok(false)
@@ -559,18 +568,20 @@ fn splits(st: &PlannerState, level: u32, node: &PlanNode) -> bool {
         _ => &a.input,
     };
     let NodeKind::Append(append) = &input.kind else { return false };
-    let [rt] = append.rels[..] else { return false };
-    let Some(key) = st.partitioned_scans.get(&(level, rt)) else { return false };
-    let grouped = |attnum: &i16| {
-        a.group_keys
-            .iter()
-            .any(|g| matches!(&g.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == rt && c.attnum == *attnum))
+    // The tables of the scan, or of the join that is done partition by partition.
+    let by_key = |rt: &u32| {
+        let grouped = |attnum: &i16| {
+            a.group_keys
+                .iter()
+                .any(|g| matches!(&g.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == *rt && c.attnum == *attnum))
+        };
+        st.partitioned_scans.get(&(level, *rt)).is_some_and(|key| key.iter().all(grouped))
     };
     // A sub-query belongs to one node of the plan.
     let sub_queries = a.aggs.iter().flat_map(|c| &c.args).chain(&a.having).any(|e| {
         e.any(&mut |x| matches!(x.kind, ExprKind::SubPlan(_)))
     });
-    key.iter().all(grouped) && !sub_queries
+    append.rels.iter().any(by_key) && !sub_queries
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -652,7 +663,7 @@ fn output_cols(st: &PlannerState, level: u32, group_exprs: &[BoundExpr], aggrefs
 /// The var of the grouping mask column of an aggregation with grouping sets. No query can write a
 /// `GROUPING` without arguments, so it equals no other expression.
 pub fn grouping_mask() -> BoundExpr {
-    BoundExpr::new(ExprKind::Grouping(Box::new(GroupingExpr { args: Vec::new(), mask_slot: None })), TypeId::INT8)
+    BoundExpr::new(ExprKind::Grouping(Box::new(GroupingExpr { args: Vec::new(), mask_slot: None, levels_up: 0 })), TypeId::INT8)
 }
 
 /// Name of a plain local column from the range table of `level`; `?column?` otherwise.

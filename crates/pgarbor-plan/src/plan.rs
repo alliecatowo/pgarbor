@@ -840,6 +840,8 @@ pub struct WorkTableScan {
 pub struct FilterNode {
     pub input: PlanNode,
     pub predicate: BoundExpr,
+    /// The predicate is the run condition of the `WindowAgg` below (EXPLAIN calls it `Run Condition`).
+    pub run_condition: bool,
 }
 
 /// Projection: output row = `exprs` evaluated over the input row.

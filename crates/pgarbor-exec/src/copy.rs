@@ -61,13 +61,14 @@ use std::io::{Read, Write};
 
 use pgarbor_catalog::acl::RoleGraph;
 use pgarbor_catalog::model::{acl_mode, RelKind};
-use pgarbor_common::{PgError, Result, SqlState};
+use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_plan::inline::FunctionInlining;
 use pgarbor_plan::plan::{InsertSpec, Plan};
 use pgarbor_plan::context::PlannerState;
 use pgarbor_plan::PlanContext;
 use pgarbor_sql::ir::stmt::CopyLogVerbosity;
 use pgarbor_sql::ir::{BoundCopy, BoundExpr, CopyDirection, CopyEndpoint, CopyFormat, CopyOptions, CopyTarget, TargetTable};
+use pgarbor_types::catalog_data::Volatility;
 use pgarbor_types::context::IoCtx;
 use pgarbor_types::io;
 use pgarbor_types::text::encoding::{check_client_encoding, encoding_id, server_bytes, server_text, TextCodec};
@@ -1473,6 +1474,20 @@ impl CopyFrom<'_> {
         Ok(Some(values))
     }
 
+    /// PG `CopyFrom` `insertMethod == CIM_SINGLE`: a BEFORE row INSERT trigger, or a volatile default
+    /// (`nextval` excepted) of a column the COPY fills, or a volatile WHERE, makes each row go in alone.
+    /// Otherwise the rows are inserted in batches and an index conflict has no line text.
+    fn single_row_insert(&self, cx: &ExecContext) -> bool {
+        const NEXTVAL_PROC_OID: Oid = 1574;
+        let volatile = |e: &BoundExpr| {
+            e.volatility_with(&mut |f| (f.func == NEXTVAL_PROC_OID).then_some(Volatility::Immutable)) == Volatility::Volatile
+        };
+        crate::triggers::has_row_before(cx, self.td.oid, pgarbor_catalog::model::TriggerEvent::Insert)
+            || self.spec.defaults.iter().any(|(_, e)| volatile(e))
+            || self.marker_defaults.iter().flatten().any(volatile)
+            || self.where_expr.is_some_and(|w| w.volatility() == Volatility::Volatile)
+    }
+
     /// Convert, filter and insert one record; `false` when nothing was inserted.
     fn copy_row(&mut self, ex: &mut Executor, fields: &[RawField], place: &mut Place) -> Result<bool> {
         let Some(values) = self.row_values(ex, fields, place)? else {
@@ -1519,6 +1534,7 @@ impl CopyFrom<'_> {
         let mut count = 0u64;
         let mut ticks = 0u32;
         let mut header = self.fmt.opts.header && !binary;
+        let single_insert = self.single_row_insert(ex.cx);
         loop {
             let next = reader.next_record(input, self.fmt, self.attnums.len());
             let mut place = Place {
@@ -1560,11 +1576,9 @@ impl CopyFrom<'_> {
                 Err(e) => Err(e),
             };
             let done = done.map_err(|e| {
-                // PostgreSQL inserts in batches unless a BEFORE row trigger has to see each row, so
+                // PostgreSQL inserts in batches unless `single_row_insert` says each row goes in alone, so
                 // an index conflict is found after the line's text is gone.
-                if matches!(e.sqlstate, SqlState::UNIQUE_VIOLATION | SqlState::EXCLUSION_VIOLATION)
-                    && !crate::triggers::has_row_before(ex.cx, self.td.oid, pgarbor_catalog::model::TriggerEvent::Insert)
-                {
+                if matches!(e.sqlstate, SqlState::UNIQUE_VIOLATION | SqlState::EXCLUSION_VIOLATION) && !single_insert {
                     place.record = None;
                     place.column = None;
                 }

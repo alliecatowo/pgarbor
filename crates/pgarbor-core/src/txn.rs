@@ -42,7 +42,7 @@
 //! First successful write (TxnKv put/delete) sets `wrote = true` and the session activity
 //! `backend_xid = Some(id)`.
 pub use pgarbor_storage::WriteBatch;
-use crate::engine::Engine;
+use crate::engine::{BranchHead, Engine};
 use crate::error;
 use crate::later::LaterCatalog;
 use crate::locks::mode::LockMode;

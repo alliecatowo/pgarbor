@@ -426,6 +426,9 @@ impl EngineServices for SessionServices<'_> {
             .map_err(|_| PgError::internal("LISTEN/NOTIFY state is busy"))?;
         listen.queue_notify(channel, payload)
     }
+    fn notification_queue_usage(&self) -> f64 {
+        self.db.inner.notify.queue_usage()
+    }
     fn listening_channels(&self) -> Vec<String> {
         self.db.inner.notify.listening(self.shared.id.0)
     }

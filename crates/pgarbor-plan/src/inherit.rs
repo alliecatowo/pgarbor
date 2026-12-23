@@ -266,7 +266,7 @@ fn contradicts_constraints(st: &mut PlannerState, rel: &Relation, member: &Membe
 }
 
 /// The scan of one member for `scan` of the table the query names.
-fn member_scan(st: &PlannerState, scan: &LogicalScan, parent: &TableRef, member: &Member) -> Result<LogicalScan> {
+pub(crate) fn member_scan(st: &PlannerState, scan: &LogicalScan, parent: &TableRef, member: &Member) -> Result<LogicalScan> {
     let snap = st.ctx.env.snapshot();
     let rel = snap.relation(member.table).ok_or_else(|| PgError::internal(format!("could not open relation with OID {}", member.table)))?;
     let table = TableRef {

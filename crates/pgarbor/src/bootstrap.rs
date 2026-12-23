@@ -10,7 +10,7 @@
 //!      3D000-class error with PG-like wording `database "branch" does not exist`? no: use
 //!      the branches error unchanged `branch "x" does not exist`);
 //!   2. read the catalog of the branch head WITHOUT a session: `engine.branch_head(&id, 5)?` then
-//!      `db.catalog_cache.snapshot(&head.tree)`; if the branch is not bootstrapped and the engine is
+//!      `db.catalog_cache.snapshot(&head)`; if the branch is not bootstrapped and the engine is
 //!      writable, `bootstrap_branch` first;
 //!   3. role: `snapshot.role_by_name(user)` - missing: FATAL 28000 `role "x" does not exist`; not
 //!      `can_login`: FATAL 28000 `role "x" is not permitted to log in`; `valid_until` in the past: FATAL
@@ -251,6 +251,7 @@ fn build_session(
         pipelining: false,
         closed: false,
         copy_channel: None,
+        notice_sink: None,
         deferred: Default::default(),
         mid_statement_commit: false,
     };
@@ -380,7 +381,7 @@ pub(crate) fn read_catalog_of(db: &Database, branch: &BranchRef, database: Oid) 
     let id = rec.id;
     let head = engine.branch_head(&id, database)?;
     if persist::is_bootstrapped(&head.tree)? {
-        let snapshot = db.inner.catalog_cache.snapshot(&head.tree)?;
+        let snapshot = db.inner.catalog_cache.snapshot(&head)?;
         return Ok((id, snapshot));
     }
     if engine.is_read_only() || database != POSTGRES_DATABASE_OID {
@@ -388,7 +389,7 @@ pub(crate) fn read_catalog_of(db: &Database, branch: &BranchRef, database: Oid) 
     }
     bootstrap_branch(db, &BranchRef::id(id))?;
     let head = engine.branch_head(&id, database)?;
-    let snapshot = db.inner.catalog_cache.snapshot(&head.tree)?;
+    let snapshot = db.inner.catalog_cache.snapshot(&head)?;
     Ok((id, snapshot))
 }
 

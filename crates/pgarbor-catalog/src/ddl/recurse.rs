@@ -53,6 +53,17 @@ impl<'a> CatalogTxn<'a> {
         ))
     }
 
+    /// The conflict `AdjustNotNullInheritance` (pg_constraint.c) raises when a NOT NULL constraint is added
+    /// with a different NO INHERIT status: 55000, with a hint. ATExecSetNotNull has its own (`no_inherit_conflict`).
+    fn adjust_no_inherit_conflict(&mut self, con: &Constraint) -> Result<PgError> {
+        let rel = self.rec_rel(con.table)?;
+        Ok(PgError::new(
+            SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            format!("cannot change NO INHERIT status of NOT NULL constraint \"{}\" on relation \"{}\"", con.name, rel.name),
+        )
+        .with_hint("You might need to make the existing constraint inheritable using ALTER TABLE ... ALTER CONSTRAINT ... INHERIT."))
+    }
+
     /// ADD COLUMN on `table` and, unless the column is merged into an existing one, on its
     /// inheritors. Returns every `(relation, attnum)` that physically gained the column.
     pub fn alter_add_column(
@@ -236,7 +247,11 @@ impl<'a> CatalogTxn<'a> {
             return Ok(());
         }
         if let Some(old) = before {
-            return if old.no_inherit && !only { Err(self.no_inherit_conflict(&old)?) } else { Ok(()) };
+            // ALTER COLUMN SET NOT NULL refuses in ATExecSetNotNull; ADD NOT NULL in AdjustNotNullInheritance.
+            if !(old.no_inherit && !only) {
+                return Ok(());
+            }
+            return Err(if set_not_null { self.no_inherit_conflict(&old)? } else { self.adjust_no_inherit_conflict(&old)? });
         }
         if only {
             if rel.kind == RelKind::PartitionedTable {

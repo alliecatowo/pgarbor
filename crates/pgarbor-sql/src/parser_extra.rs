@@ -118,8 +118,9 @@ pub fn parse_extra(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<ExtraS
     // statements (amendment triggers-01): `parser_trigger`.
     let is_trigger = trigger::is_trigger_statement(&tokens);
     if is_trigger || ext::is_ext_statement(&tokens) {
-        // Statistics expressions are SQL expressions, so they take the SQL/XML and SQL/JSON rewrites.
-        let tokens = if head_words(&tokens).iter().any(|w| w == "STATISTICS") {
+        // Statistics expressions and publication row filters are SQL expressions, so they take the
+        // SQL/XML and SQL/JSON rewrites.
+        let tokens = if head_words(&tokens).iter().any(|w| w == "STATISTICS" || w == "PUBLICATION") {
             let tokens = crate::parser_xml::rewrite(&tokens, src)?.unwrap_or(tokens);
             crate::parser_sqljson::rewrite(&tokens, src)?.unwrap_or(tokens)
         } else {

@@ -93,7 +93,9 @@ fn policies_for<'r>(b: &Binder, rel: &'r Relation, cmd: RlsCmd) -> Result<(Vec<&
             restr.push(p);
         }
     }
-    perm.sort_by(|a, b| a.name.cmp(&b.name));
+    // PG keeps the policies of a relation by descending name (`RelationBuildRowSecurity` prepends each one it reads in
+    // name order); only the restrictive ones are sorted by name again.
+    perm.sort_by(|a, b| b.name.cmp(&a.name));
     restr.sort_by(|a, b| a.name.cmp(&b.name));
     Ok((perm, restr))
 }

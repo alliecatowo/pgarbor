@@ -535,7 +535,8 @@ impl Builder<'_, '_> {
                 ExprKind::InputRef(_) | ExprKind::SubLink(_) | ExprKind::Aggref(_) | ExprKind::WindowFunc(_) | ExprKind::Grouping(_) => true,
                 _ => false,
             });
-            if row || is_volatile(value) {
+            // What an init plan returns is a parameter here, however it was computed.
+            if row || value.is_volatile_around_sublinks() {
                 return false;
             }
             if reads_plan(value) {

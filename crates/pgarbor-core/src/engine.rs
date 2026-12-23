@@ -50,7 +50,8 @@ use pgarbor_branches::{
     PurgeFilter, ResetOptions, ResetReport, ResetTarget,
 };
 use crate::rowmarks::RowMarks;
-use pgarbor_common::{BranchId, KvWrite, Oid, PgError, Result, Severity, SqlState, TxnId};
+use pgarbor_common::{BranchId, KvIter, KvRead, KvWrite, Oid, PgError, Result, Severity, SqlState, TxnId};
+use std::ops::Bound;
 use pgarbor_storage::format::superblock::now_unix_ms;
 #[cfg(not(target_arch = "wasm32"))]
 use pgarbor_storage::OsVfs;
@@ -75,6 +76,17 @@ pub struct BranchHead {
     pub tree: TreeSnapshot,
     /// Tree of the shared rows ([`crate::shared_keys`]); None when `tree` itself holds them.
     pub shared: Option<TreeSnapshot>,
+}
+
+/// The committed rows of the database as of the head, the cluster-wide ones included.
+impl pgarbor_common::KvRead for BranchHead {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        crate::txn::base_get(&self.tree, self.shared.as_ref(), key)
+    }
+
+    fn scan<'a>(&'a self, lower: std::ops::Bound<&[u8]>, upper: std::ops::Bound<&[u8]>) -> Result<pgarbor_common::KvIter<'a>> {
+        crate::txn::base_scan(&self.tree, self.shared.as_ref(), lower, upper)
+    }
 }
 
 // CONTRACT

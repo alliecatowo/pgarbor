@@ -15,7 +15,7 @@ use pgarbor_sql::ir::{
 };
 
 use crate::context::PlannerState;
-use crate::pushdown::{is_strict_for_rels, is_volatile};
+use crate::pushdown::is_strict_for_rels;
 use crate::semijoin::{conjunction, ranges_of, shift_ranges};
 use crate::simplify::split_conjuncts;
 
@@ -115,7 +115,7 @@ fn simple_part(st: &mut PlannerState, entry: &RangeEntry, place: &Place) -> Resu
         _ => return Ok(None),
     };
     let fits = part.outputs.len() == entry.columns.len()
-        && part.outputs.iter().zip(&entry.columns).all(|(e, c)| e.ty.oid == c.ty.oid && !is_volatile(e) && !e.contains_srf());
+        && part.outputs.iter().zip(&entry.columns).all(|(e, c)| e.ty.oid == c.ty.oid && !crate::cte::calls_volatile(e) && !e.contains_srf());
     Ok(fits.then_some(part))
 }
 
@@ -174,14 +174,11 @@ fn can_replace(sel: &BoundSelect, entry: &RangeEntry, part: &Part, place: &Place
     if place.nullable {
         let mut own = Vec::new();
         part.sel.from.iter().for_each(|item| ranges_of(item, &mut own));
+        // A lateral reference is no obstacle by itself: an expression that turns NULL with the sub-query's own columns may
+        // read the other side of the join as well. A bare outer column would need a `PlaceHolderVar`.
         for e in &part.outputs {
-            let mut lateral = false;
-            walk_expr(&mut e.clone(), 0, &mut |e, depth| {
-                lateral |= matches!(&e.kind, ExprKind::Column(c) if c.levels_up > depth);
-                Ok(false)
-            })?;
             let column = matches!(&e.kind, ExprKind::Column(c) if c.levels_up == 0 && c.attnum > 0);
-            if lateral || !column && (e.contains_sublink() || !is_strict_for_rels(e, &own)?) {
+            if !column && (e.contains_sublink() || !is_strict_for_rels(e, &own)?) {
                 return Ok(false);
             }
         }
@@ -295,7 +292,7 @@ fn reads_outside(entry: &RangeEntry) -> Result<bool> {
 
 /// `item` with the new items in the place of entry `rt`, `None` if nothing is left of it. Their conditions go to the
 /// closest join that may test them, or to `above`.
-fn put(item: FromItem, rt: u32, new: &mut Option<(Vec<FromItem>, Vec<BoundExpr>)>, above: &mut Vec<BoundExpr>) -> Option<FromItem> {
+pub(crate) fn put(item: FromItem, rt: u32, new: &mut Option<(Vec<FromItem>, Vec<BoundExpr>)>, above: &mut Vec<BoundExpr>) -> Option<FromItem> {
     match item {
         FromItem::Range(r) if r == rt => {
             let (items, mut conditions) = new.take()?;

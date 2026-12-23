@@ -401,7 +401,7 @@ fn grouping_expr(args: Vec<usize>, ctx: &Ctx<'_>) -> Result<BoundExpr> {
         GroupingMode::Absent => Err(PgError::internal("GROUPING is not allowed in this context")),
         GroupingMode::Zero => Ok(BoundExpr::constant(Datum::Int4(0), TypeId::INT4)),
         GroupingMode::Slot(slot) => Ok(BoundExpr::new(
-            ExprKind::Grouping(Box::new(GroupingExpr { args, mask_slot: Some(slot) })),
+            ExprKind::Grouping(Box::new(GroupingExpr { args, mask_slot: Some(slot), levels_up: 0 })),
             TypeId::INT4,
         )),
     }
@@ -1254,7 +1254,7 @@ mod tests {
         );
         agg.vars = vec![col(1, 1), agg_expr.clone()];
         let grouping = BoundExpr::new(
-            ExprKind::Grouping(Box::new(GroupingExpr { args: vec![0], mask_slot: None })),
+            ExprKind::Grouping(Box::new(GroupingExpr { args: vec![0], mask_slot: None, levels_up: 0 })),
             TypeId::INT4,
         );
         let root = project(agg, vec![agg_expr.clone(), grouping], outs(2));
@@ -1266,7 +1266,7 @@ mod tests {
         assert_eq!(p.exprs[0].kind, ExprKind::InputRef(1));
         assert_eq!(
             p.exprs[1].kind,
-            ExprKind::Grouping(Box::new(GroupingExpr { args: vec![0], mask_slot: Some(2) }))
+            ExprKind::Grouping(Box::new(GroupingExpr { args: vec![0], mask_slot: Some(2), levels_up: 0 }))
         );
         let NodeKind::Aggregate(a) = &p.input.kind else {
             panic!("input is not an aggregate");
@@ -1371,7 +1371,7 @@ mod tests {
             TypeId::BOOL,
         );
         let filter = PlanNode::new(
-            NodeKind::Filter(Box::new(FilterNode { input: scan(1, 2), predicate })),
+            NodeKind::Filter(Box::new(FilterNode { input: scan(1, 2), predicate, run_condition: false })),
             outs(2),
         );
         let mut plan = plan_of(filter);

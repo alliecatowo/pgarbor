@@ -54,6 +54,8 @@ mod relstats;
 mod scan_cost;
 mod pull_up;
 mod semijoin;
+mod partitionwise;
+mod self_join;
 pub mod partprune;
 mod proof;
 mod prune;

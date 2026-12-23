@@ -506,6 +506,7 @@ fn cluster(cx: &mut ExecContext, targets: &[Oid], verbose: bool) -> Result<ExecR
         cx.txn.ensure_rewrite_snapshot(&[table])?;
         cluster_table(cx, table, verbose)?;
         sizes::cluster(cx, table)?;
+        rebuild_after_rewrite(cx, table)?;
         rewritten(cx, table)?;
     }
     Ok(ExecResult::command("CLUSTER"))
@@ -999,8 +1000,18 @@ fn reindex(
     let whole = targets.iter().all(|target| cx.se.env.snapshot().index(*target).is_none());
     // The one table REINDEX TABLE names; it says when there was nothing to do.
     let named_table = targets.first().copied().filter(|_| !multiple);
+    let mut catalog_warned = false;
     for item in &items {
         cx.txn.check_interrupts()?;
+        // A catalog table is skipped by a multi-table REINDEX CONCURRENTLY, with one warning (PG ReindexMultipleTables).
+        if concurrently && multiple && item.table < builtin::FIRST_UNPINNED_OID {
+            if !catalog_warned {
+                let warning = PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "cannot reindex system catalogs concurrently, skipping all");
+                cx.notice(warning.with_severity(Severity::Warning));
+                catalog_warned = true;
+            }
+            continue;
+        }
         let temporary =
             cx.se.env.snapshot().relation(item.table).is_some_and(|r| r.persistence == Persistence::Temp);
         if concurrently && !temporary {
@@ -1075,6 +1086,13 @@ fn new_filenodes(cx: &mut ExecContext, objects: Vec<Oid>) -> Result<()> {
         return Ok(());
     }
     run_ddl(cx, move |d| objects.iter().try_for_each(|&oid| d.new_filenode(oid))).map(|_| ())
+}
+
+/// Fill the indexes of a table that CLUSTER or VACUUM FULL has rewritten. PG `reindex_relation` builds
+/// every index again from the rows, so index expressions run once per row.
+pub(crate) fn rebuild_after_rewrite(cx: &mut ExecContext, table: Oid) -> Result<()> {
+    let indexes: Vec<Oid> = cx.se.env.snapshot().indexes_of(table).iter().map(|i| i.oid).collect();
+    build_indexes(cx, table, &indexes).map(|_| ())
 }
 
 /// The new file nodes of a rewritten `table` and its indexes (CLUSTER, VACUUM FULL).

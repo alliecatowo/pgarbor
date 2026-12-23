@@ -47,7 +47,7 @@ pub(crate) fn diff_on(ctx: &mut Ctx, db: &Database, args: &BranchDiffArgs) -> Cl
         ctx.out_line("no schema changes");
     } else {
         for line in render_diff(&diff.schema).lines() {
-            ctx.out_line(line);
+            ctx.out_line(&crate::style::diff_line(ctx.color_out, line));
         }
     }
     Ok(Exit::OK)

@@ -632,7 +632,18 @@ fn row_comparison(
         "<=" => RowCompareKind::Le,
         ">" => RowCompareKind::Gt,
         ">=" => RowCompareKind::Ge,
-        other => return Err(diag::row_operator_uninterpretable(other, pos)),
+        // PG `make_row_comparison_op`: another operator means what its btree strategy says (`~<=~` is the
+        // `<=` of text_pattern_ops). Strategy 3 is equality, which the names above already cover.
+        other => {
+            let strategy = pairs.first().and_then(pair_operator).and_then(|o| pgarbor_catalog::index_am::btree_strategy(o.op));
+            match strategy {
+                Some(1) => RowCompareKind::Lt,
+                Some(2) => RowCompareKind::Le,
+                Some(4) => RowCompareKind::Ge,
+                Some(5) => RowCompareKind::Gt,
+                _ => return Err(diag::row_operator_uninterpretable(other, pos)),
+            }
+        }
     };
     let mut node = RowCompare { kind, left: Vec::new(), right: Vec::new(), ops: Vec::new(), eq_ops: Vec::new() };
     for pair in pairs {

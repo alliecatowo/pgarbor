@@ -627,3 +627,27 @@ pub static TYPES: &[BuiltinType] = &[
     BuiltinType { oid: 13640, name: "_user_mappings", namespace: 13293, len: -1, byval: false, typtype: b'b', category: b'A', preferred: false, delim: b',', relid: 0, elem: 13641, array: 0, input: "array_in", output: "array_out", receive: "array_recv", send: "array_send", align: b'd', storage: b'x', basetype: 0, typmod: -1, ndims: 0, collation: 0 },
     BuiltinType { oid: 13641, name: "user_mappings", namespace: 13293, len: -1, byval: false, typtype: b'c', category: b'C', preferred: false, delim: b',', relid: 13639, elem: 0, array: 13640, input: "record_in", output: "record_out", receive: "record_recv", send: "record_send", align: b'd', storage: b'x', basetype: 0, typmod: -1, ndims: 0, collation: 0 },
 ];
+
+/// `pg_type.typmodin` / `typmodout` procedure names of the built-in types (`-` = none).
+pub const BUILTIN_TYPMOD: &[(u32, &str, &str)] = &[
+    (1014, "bpchartypmodin", "bpchartypmodout"),
+    (1015, "varchartypmodin", "varchartypmodout"),
+    (1042, "bpchartypmodin", "bpchartypmodout"),
+    (1043, "varchartypmodin", "varchartypmodout"),
+    (1083, "timetypmodin", "timetypmodout"),
+    (1114, "timestamptypmodin", "timestamptypmodout"),
+    (1115, "timestamptypmodin", "timestamptypmodout"),
+    (1183, "timetypmodin", "timetypmodout"),
+    (1184, "timestamptztypmodin", "timestamptztypmodout"),
+    (1185, "timestamptztypmodin", "timestamptztypmodout"),
+    (1186, "intervaltypmodin", "intervaltypmodout"),
+    (1187, "intervaltypmodin", "intervaltypmodout"),
+    (1231, "numerictypmodin", "numerictypmodout"),
+    (1266, "timetztypmodin", "timetztypmodout"),
+    (1270, "timetztypmodin", "timetztypmodout"),
+    (1560, "bittypmodin", "bittypmodout"),
+    (1561, "bittypmodin", "bittypmodout"),
+    (1562, "varbittypmodin", "varbittypmodout"),
+    (1563, "varbittypmodin", "varbittypmodout"),
+    (1700, "numerictypmodin", "numerictypmodout"),
+];

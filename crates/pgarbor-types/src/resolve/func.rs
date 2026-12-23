@@ -168,6 +168,25 @@ fn call_arg_name(call: &FuncCall, i: usize) -> Option<&str> {
     call.arg_names.get(i).and_then(|n| n.as_deref())
 }
 
+/// The layouts `c` takes against the call. A variadic candidate also keeps its declared form when the call
+/// has as many arguments as it has parameters and passes the variadic argument as an array itself
+/// (`f(anyelement, VARIADIC anyarray)` called with an `anyarray`): PG's candidate list has both forms.
+fn layout_candidates(idx: usize, c: &FuncCandidate, call: &FuncCall) -> Vec<Eff> {
+    let nargs = call.arg_types.len();
+    let named = (0..nargs).any(|i| call_arg_name(call, i).is_some());
+    let mut out = Vec::with_capacity(2);
+    if c.variadic != 0
+        && !named
+        && !call.variadic_keyword
+        && c.arg_types.len() == nargs
+        && c.arg_types.last() != Some(&c.variadic)
+    {
+        out.push(Eff { cand: idx, args: c.arg_types.clone(), order: (0..nargs).collect(), nvariadic: 0, ndef: 0 });
+    }
+    out.extend(layout_candidate(idx, c, call));
+    out
+}
+
 /// Lay out `c` against the call, or None when the candidate cannot take this argument list at all.
 fn layout_candidate(idx: usize, c: &FuncCandidate, call: &FuncCall) -> Option<Eff> {
     let nargs = call.arg_types.len();
@@ -280,7 +299,7 @@ pub fn resolve_function(env: &dyn TypeEnv, call: &FuncCall, candidates: &[FuncCa
         return Err(too_many_args());
     }
     // 1. Candidate expansion.
-    let mut effs: Vec<Eff> = candidates.iter().enumerate().filter_map(|(i, c)| layout_candidate(i, c, call)).collect();
+    let mut effs: Vec<Eff> = candidates.iter().enumerate().flat_map(|(i, c)| layout_candidates(i, c, call)).collect();
     // Identical effective signatures: the one earlier in the search path hides the others. A
     // variadic candidate expanded to the same types as a non-variadic one (`f(int4range)` vs
     // `f(VARIADIC int4range[])` called with one range) is hidden by the non-variadic one
@@ -357,6 +376,7 @@ pub fn resolve_function(env: &dyn TypeEnv, call: &FuncCall, candidates: &[FuncCa
     // With omitted arguments the types of their defaults take part too (PG `ParseFuncOrColumn`),
     // and only the binder has the default expressions: it enforces consistency then.
     let (mut coerce_to, ret) = if needs_poly && e.ndef == 0 {
+        polymorphic::check_pseudo_anyarray_input(&call.arg_types, &e.args, c.ret)?;
         polymorphic::enforce_generic_type_consistency(env, &call.arg_types, &e.args, c.ret)?
     } else {
         (e.args.clone(), c.ret)
@@ -639,6 +659,15 @@ mod tests {
         assert_eq!(r.nvariadic, 0);
         let two = resolve("int4multirange", &[oids::INT4RANGE, oids::INT4RANGE]).unwrap();
         assert_eq!(two.nvariadic, 2);
+    }
+
+    #[test]
+    fn variadic_array_passed_as_array_takes_the_declared_form() {
+        // int4multirange(VARIADIC int4range[]) called with the array itself: the declared form matches, not the
+        // expansion to one int4range per argument.
+        let r = resolve("int4multirange", &[oids::INT4RANGE_ARRAY]).unwrap();
+        assert_eq!(r.nvariadic, 0);
+        assert_eq!(r.ret.oid, oids::INT4MULTIRANGE);
     }
 
     #[test]

@@ -26,6 +26,14 @@ fn explain_materialized_view_if_not_exists_skips_planning() {
 }
 
 #[test]
+fn explain_analyze_materialized_view_with_data_creates_and_fills_it() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) CREATE MATERIALIZED VIEW m (a) AS SELECT generate_series(1, 10) WITH DATA");
+    execute(&mut s, "REFRESH MATERIALIZED VIEW m");
+}
+
+#[test]
 fn a_rule_action_finds_temporary_tables() {
     let db = Database::in_memory().unwrap();
     let mut s = session(&db, "main");

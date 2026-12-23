@@ -44,8 +44,9 @@
 //! ## `output_columns(q)`
 //! `ColumnDesc { name, type_id, table_oid, column_attnum }` from `BoundQuery::output` (`origin`).
 use pgarbor_catalog::invalidation::PlanDeps;
-use pgarbor_common::{PgError, Result};
-use pgarbor_sql::ir::{BoolOp, BoundExpr, BoundQuery, BoundStatement, ExprKind, TargetEntry};
+use pgarbor_common::{PgError, Result, FIRST_NORMAL_OID};
+use pgarbor_sql::ir::{BoolOp, BoundExpr, BoundQuery, BoundStatement, ExprKind, FrameBound, FrameExclusion, FrameUnits, OpExpr, OpRef, TargetEntry};
+use pgarbor_types::resolve::oper::resolve_builtin_operator;
 use pgarbor_types::TypeId;
 
 use crate::prune;
@@ -57,7 +58,7 @@ use crate::cost;
 use crate::explain;
 use crate::index;
 use crate::join;
-use crate::logical::{LockedTable, LogicalFilter, LogicalLockRows, LogicalNode, LogicalPlan, LogicalProject, LogicalScan, Policy, ScanSource};
+use crate::logical::{LockedTable, LogicalFilter, LogicalLockRows, LogicalNode, LogicalPlan, LogicalProject, LogicalScan, LogicalWindow, Policy, ScanSource};
 use crate::plan::{
     ColumnDesc, CteScan, FilterNode, FunctionItem, FunctionScan, JoinType, LockRowsNode, LockTarget, NodeKind, OutCol,
     Plan, PlanKind, PlanNode, ProjectNode, ProjectSetNode, ResultNode, SortKeySpec, SubqueryScan, TableRef, TransitionScan, UnscannedRelation, ValuesScan, WorkTableScan,
@@ -367,6 +368,9 @@ fn plan_logical_node(st: &mut PlannerState, lp: &LogicalPlan) -> Result<PlanNode
         LogicalNode::Join(_) | LogicalNode::Filter(_) | LogicalNode::Window(_) | LogicalNode::SetOp(_) => false,
     };
     if matches!(lp.node, LogicalNode::Join(_) | LogicalNode::Filter(_)) {
+        if let Some(node) = crate::partitionwise::plan(st, lp, wanted.as_ref())? {
+            return Ok(node);
+        }
         if let Some(mut node) = crate::joins::plan(st, lp, wanted.as_ref().unwrap_or(&Wanted::default()))? {
             fill_layout(&mut node, lp);
             return Ok(node);
@@ -586,7 +590,10 @@ fn plan_subquery_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalSca
     let mut scan_quals = scan.quals.clone();
     let narrowed = push_below_locks(st, scan.rt_index, &mut scan_quals, child_lp)?;
     let child_lp = narrowed.as_ref().unwrap_or(child_lp);
-    let child = plan_logical(st, child_lp)?;
+    let restricted = push_into_subquery(st, (lp.level, scan.rt_index), &mut scan_quals, child_lp)?;
+    let child_lp = restricted.as_ref().unwrap_or(child_lp);
+    let mut child = plan_logical(st, child_lp)?;
+    apply_run_conditions(st, scan.rt_index, &mut scan_quals, child_lp, &mut child)?;
     if child.vars.len() != child.width() || child.vars.len() != lp.out.len() {
         return Err(PgError::internal("sub-query plan output does not match its range entry"));
     }
@@ -628,7 +635,7 @@ fn plan_subquery_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalSca
     let rows = node.est.rows * cost::selectivity(&predicate)?;
     let f_est = cost::cost_node("filter", rows, node.est.width, &[node.est])?;
     let (vars, ordering, out, level) = (node.vars.clone(), node.ordering.clone(), node.out.clone(), lp.level);
-    let mut filtered = st.new_node(NodeKind::Filter(Box::new(FilterNode { input: node, predicate })), out);
+    let mut filtered = st.new_node(NodeKind::Filter(Box::new(FilterNode { input: node, predicate, run_condition: false })), out);
     filtered.level = level;
     filtered.vars = vars;
     filtered.ordering = ordering;
@@ -686,6 +693,241 @@ fn push_below_locks(
     Ok(Some(child))
 }
 
+/// Conditions on the columns of a sub-select in FROM restrict its own rows where that cannot change the others (PG
+/// `qual_is_pushdown_safe`, `subquery_push_qual`): not below a LIMIT, below a window function only on columns that every
+/// window partitions by, below `DISTINCT ON` only on its keys. Takes those that can move from `quals`; `None` when there
+/// are none.
+fn push_into_subquery(
+    st: &mut PlannerState,
+    scan: (u32, u32),
+    quals: &mut Vec<BoundExpr>,
+    child: &LogicalPlan,
+) -> Result<Option<LogicalPlan>> {
+    // The columns that a condition may read: all of them, unless a node on the way down allows only some.
+    let mut node = child;
+    let mut keys: Option<&[u32]> = None;
+    let project = loop {
+        match &node.node {
+            LogicalNode::Sort(sort) => node = &sort.input,
+            LogicalNode::Distinct(distinct) => {
+                if distinct.on {
+                    keys = Some(&distinct.key_slots);
+                }
+                node = &distinct.input;
+            }
+            LogicalNode::Project(project) => break project,
+            _ => return Ok(None),
+        }
+    };
+    let mut partitions: Vec<&[BoundExpr]> = Vec::new();
+    let mut below = &project.input;
+    while let LogicalNode::Window(window) = &below.node {
+        partitions.push(&window.partition_by);
+        below = &window.input;
+    }
+    // Grouping sets put NULLs into the columns they group by, which the condition has to see.
+    if matches!(&below.node, LogicalNode::Aggregate(aggregate) if aggregate.grouping_sets.is_some()) {
+        return Ok(None);
+    }
+    let env = st.ctx.env;
+    let barrier = st.barrier_scans.contains(&scan);
+    let movable = |q: &BoundExpr| {
+        let fixed = |e: &BoundExpr| {
+            let ExprKind::Column(c) = &e.kind else { return false };
+            let slot = usize::try_from(c.attnum).ok().and_then(|n| n.checked_sub(1));
+            let Some((slot, value)) = slot.and_then(|i| project.exprs.get(i).map(|value| (i, value))) else { return true };
+            c.levels_up != 0
+                || c.rt_index != scan.1
+                || value.contains_sublink()
+                || value.contains_srf()
+                || crate::cte::expr_volatile(value)
+                || keys.is_some_and(|keys| !keys.iter().any(|k| *k as usize == slot))
+                || partitions.iter().any(|by| !by.contains(value))
+        };
+        q.any(&mut |e| matches!(e.kind, ExprKind::Column(_)))
+            && (!barrier || qual_order::leakproof(env, q))
+            && !q.contains_sublink()
+            && !crate::cte::expr_volatile(q)
+            && !q.any(&mut |e| fixed(e))
+    };
+    let (down, rest): (Vec<_>, Vec<_>) = std::mem::take(quals).into_iter().partition(movable);
+    *quals = rest;
+    if down.is_empty() {
+        return Ok(None);
+    }
+    let mut values = Vec::with_capacity(down.len());
+    for q in down {
+        values.push(q.transform(&mut |e: BoundExpr| {
+            Ok(match &e.kind {
+                ExprKind::Column(c) => usize::try_from(c.attnum - 1).ok().and_then(|i| project.exprs.get(i)).cloned().unwrap_or(e),
+                _ => e,
+            })
+        })?);
+    }
+    let mut restricted = child.clone();
+    restrict(st, &mut restricted, values)?;
+    Ok(Some(restricted))
+}
+
+/// Put the conditions below the projection and the windows of `plan`, into `HAVING` where it groups.
+fn restrict(st: &mut PlannerState, plan: &mut LogicalPlan, quals: Vec<BoundExpr>) -> Result<()> {
+    pgarbor_common::stack::check()?;
+    match &mut plan.node {
+        LogicalNode::Sort(sort) => restrict(st, &mut sort.input, quals),
+        LogicalNode::Distinct(distinct) => restrict(st, &mut distinct.input, quals),
+        LogicalNode::Project(project) => restrict(st, &mut project.input, quals),
+        LogicalNode::Window(window) => restrict(st, &mut window.input, quals),
+        LogicalNode::Aggregate(aggregate) => {
+            let mut down = Vec::new();
+            let mut having = Vec::new();
+            for q in quals {
+                // A condition on whole grouping expressions holds for every row of its group.
+                let rest = q.clone().transform(&mut |e: BoundExpr| {
+                    Ok(if aggregate.group_exprs.contains(&e) { BoundExpr::null(e.ty) } else { e })
+                })?;
+                let keys_only = !aggregate.group_exprs.is_empty()
+                    && !rest.any(&mut |e| matches!(e.kind, ExprKind::Column(_) | ExprKind::Aggref(_)));
+                if keys_only { down.push(q) } else { having.push(q) }
+            }
+            aggregate.having.extend(having);
+            if down.is_empty() {
+                return Ok(());
+            }
+            let input = aggregate.input.clone();
+            aggregate.input = crate::pushdown::push_down_quals(st, input, down)?;
+            Ok(())
+        }
+        _ => {
+            *plan = crate::pushdown::push_down_quals(st, plan.clone(), quals)?;
+            Ok(())
+        }
+    }
+}
+
+/// Conditions that compare a window function's result with a constant in the direction in which the function moves
+/// become the run condition of its `WindowAgg` (PG `find_window_run_conditions`): once false it stays so for the rest of
+/// the partition. Only the topmost `WindowAgg` takes them here, where the condition can filter its rows.
+fn apply_run_conditions(
+    st: &mut PlannerState,
+    rt_index: u32,
+    quals: &mut Vec<BoundExpr>,
+    logical: &LogicalPlan,
+    plan: &mut PlanNode,
+) -> Result<()> {
+    let LogicalNode::Project(project) = &logical.node else { return Ok(()) };
+    let LogicalNode::Window(window) = &project.input.node else { return Ok(()) };
+    let NodeKind::Project(targets) = &mut plan.kind else { return Ok(()) };
+    if !matches!(targets.input.kind, NodeKind::WindowAgg(_)) {
+        return Ok(());
+    }
+    let mut run = Vec::new();
+    let mut kept = Vec::with_capacity(quals.len());
+    for q in std::mem::take(quals) {
+        match run_condition(st, rt_index, project, window, &q)? {
+            Some((condition, decides)) => {
+                run.push(condition);
+                if !decides {
+                    kept.push(q);
+                }
+            }
+            None => kept.push(q),
+        }
+    }
+    *quals = kept;
+    let Some(predicate) = qual_order::filter(st, run) else { return Ok(()) };
+    let input = targets.input.clone();
+    let (vars, ordering, out, level, est) = (input.vars.clone(), input.ordering.clone(), input.out.clone(), input.level, input.est);
+    let filter = FilterNode { input, predicate, run_condition: true };
+    let mut node = st.new_node(NodeKind::Filter(Box::new(filter)), out);
+    (node.level, node.vars, node.ordering, node.est) = (level, vars, ordering, est);
+    targets.input = node;
+    Ok(())
+}
+
+/// Whether a count over a frame with this exclusion still moves one way: leaving rows out can lower it again, except
+/// that one row at most is taken from a count of every row.
+fn counts_on(exclusion: FrameExclusion, every_row: bool) -> bool {
+    exclusion == FrameExclusion::NoOthers || (exclusion == FrameExclusion::CurrentRow && every_row)
+}
+
+/// The run condition that `q` gives, and whether it says all that `q` says.
+fn run_condition(
+    st: &PlannerState,
+    rt_index: u32,
+    project: &LogicalProject,
+    window: &LogicalWindow,
+    q: &BoundExpr,
+) -> Result<Option<(BoundExpr, bool)>> {
+    let ExprKind::Op(op) = &q.kind else { return Ok(None) };
+    let [left, right] = op.args.as_slice() else { return Ok(None) };
+    if !matches!(op.op.name.as_str(), "<" | "<=" | "=" | ">=" | ">") || op.op.op >= FIRST_NORMAL_OID {
+        return Ok(None);
+    }
+    let value = |e: &BoundExpr| match &e.kind {
+        ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == rt_index => {
+            let slot = usize::try_from(c.attnum).ok()?.checked_sub(1)?;
+            project.exprs.get(slot).filter(|value| window.funcs.contains(value))
+        }
+        _ => None,
+    };
+    let constant = |e: &BoundExpr| matches!(e.kind, ExprKind::Const(_) | ExprKind::Param(_));
+    let (call, on_left) = match (value(left), value(right)) {
+        (Some(call), None) if constant(right) => (call, true),
+        (None, Some(call)) if constant(left) => (call, false),
+        _ => return Ok(None),
+    };
+    let ExprKind::WindowFunc(wf) = &call.kind else { return Ok(None) };
+    let volatile = wf.args.iter().chain(wf.filter.as_deref()).any(crate::cte::expr_volatile);
+    if wf.func >= FIRST_NORMAL_OID || volatile {
+        return Ok(None);
+    }
+    let (rises, falls) = match wf.name.as_str() {
+        "row_number" | "rank" | "dense_rank" | "percent_rank" | "cume_dist" | "ntile" if !wf.is_agg => (true, false),
+        "count" if wf.is_agg && wf.args.iter().any(BoundExpr::contains_sublink) => return Ok(None),
+        // Rows left out of the frame can lower a count again, except where every row counts.
+        "count" if wf.is_agg && !counts_on(window.exclusion, wf.star && wf.filter.is_none()) => {
+            return Ok(None);
+        }
+        "count" if wf.is_agg && window.order_by.is_empty() && window.units != FrameUnits::Rows => (true, true),
+        "count" if wf.is_agg => (
+            matches!(window.start, FrameBound::UnboundedPreceding),
+            matches!(window.end, FrameBound::UnboundedFollowing),
+        ),
+        _ => return Ok(None),
+    };
+    let mut args = vec![left.clone(), right.clone()];
+    if let Some(arg) = args.get_mut(usize::from(!on_left)) {
+        *arg = call.clone();
+    }
+    let condition = |op: OpRef, args| BoundExpr { kind: ExprKind::Op(Box::new(OpExpr { op, args })), ..q.clone() };
+    if rises && falls {
+        return Ok(Some((condition(op.op.clone(), args), true)));
+    }
+    // Written with the function on the left: whether the condition bounds it from above.
+    let above = match op.op.name.as_str() {
+        "<" | "<=" => Some(on_left),
+        ">" | ">=" => Some(!on_left),
+        _ => None,
+    };
+    match above {
+        Some(above) if (above && rises) || (!above && falls) => Ok(Some((condition(op.op.clone(), args), true))),
+        Some(_) => Ok(None),
+        None => {
+            // An equality stops the window where the function has passed the value.
+            let name = if rises == on_left { "<=" } else { ">=" };
+            let (Some(left), Some(right)) = (args.first().map(|a| a.ty.oid), args.get(1).map(|a| a.ty.oid)) else {
+                return Ok(None);
+            };
+            let found = resolve_builtin_operator(st.ctx.env, name, Some(left), right)?;
+            if found.left != Some(left) || found.right != right {
+                return Ok(None);
+            }
+            let bound = OpRef { op: found.oid, proc: found.proc, name: name.to_string(), ..op.op.clone() };
+            Ok(Some((condition(bound, args), false)))
+        }
+    }
+}
+
 /// Residual filter (module docs, `Filter`).
 fn plan_filter(st: &mut PlannerState, f: &LogicalFilter) -> Result<PlanNode> {
     let child = plan_logical(st, &f.input)?;
@@ -709,7 +951,7 @@ fn plan_filter(st: &mut PlannerState, f: &LogicalFilter) -> Result<PlanNode> {
     let vars = child.vars.clone();
     let ordering = child.ordering.clone();
     let out = child.out.clone();
-    let mut node = st.new_node(NodeKind::Filter(Box::new(FilterNode { input: child, predicate })), out);
+    let mut node = st.new_node(NodeKind::Filter(Box::new(FilterNode { input: child, predicate, run_condition: false })), out);
     node.vars = vars;
     node.ordering = ordering;
     node.est = est;

@@ -38,22 +38,22 @@ impl ColumnNamer for RoutineNamer {
 /// `stmts` pairs every statement with whether it was written as `RETURN expr`.
 pub fn deparse_routine_body(
     env: &pgarbor_catalog::CatalogEnv,
+    io: &pgarbor_types::IoConfig,
     atomic: bool,
     stmts: &[(BoundStatement, bool)],
 ) -> Result<String> {
     let opts = DeparseOptions::default();
-    let io = pgarbor_types::IoConfig::default();
     if !atomic {
         let [(stmt, _)] = stmts else {
             return Err(PgError::internal("RETURN body without exactly one statement"));
         };
-        let mut p = Printer::new(env, &io, opts, false);
+        let mut p = Printer::new(env, io, opts, false);
         p.is_return = true;
         p.routine_body = true;
         p.statement(stmt, Some(&RoutineNamer), &[])?;
         return Ok(p.buf);
     }
-    let mut p = Printer::new(env, &io, opts, true);
+    let mut p = Printer::new(env, io, opts, true);
     p.routine_body = true;
     p.buf.push_str("BEGIN ATOMIC\n");
     for (stmt, is_return) in stmts {
@@ -533,6 +533,19 @@ enum IndirectStep<'a> {
 /// target list). `None` for any other shape, including a coerced nested value.
 fn indirect_target(value: &BoundExpr) -> Option<(Vec<IndirectStep<'_>>, &BoundExpr)> {
     let mut steps = Vec::new();
+    // The assigned column of a domain type is coerced to the domain as a whole: the coercion is not printed.
+    let mut value = value;
+    loop {
+        let inner = match &value.kind {
+            ExprKind::CoerceToDomain(c) => &c.arg,
+            ExprKind::Cast(c) => &c.arg,
+            _ => break,
+        };
+        if !matches!(inner.kind, ExprKind::FieldAssign(_) | ExprKind::SubscriptAssign(_)) {
+            break;
+        }
+        value = inner;
+    }
     let mut cur = value;
     let mut root_is_column = None;
     loop {
@@ -548,7 +561,17 @@ fn indirect_target(value: &BoundExpr) -> Option<(Vec<IndirectStep<'_>>, &BoundEx
             ExprKind::SubscriptAssign(s) => &s.container,
             _ => return None,
         };
-        root_is_column.get_or_insert(matches!(container.kind, ExprKind::Column(_)));
+        // The column is read through the casts or domain coercions that its type needs (a composite
+        // column of a domain type); the target is still the column itself.
+        let mut root = container;
+        while let ExprKind::CoerceToDomain(_) | ExprKind::Cast(_) = &root.kind {
+            root = match &root.kind {
+                ExprKind::CoerceToDomain(c) => &c.arg,
+                ExprKind::Cast(c) => &c.arg,
+                _ => break,
+            };
+        }
+        root_is_column.get_or_insert(matches!(root.kind, ExprKind::Column(_)));
         steps.push(step);
         if !nested {
             return (root_is_column == Some(true)).then_some((steps, next));

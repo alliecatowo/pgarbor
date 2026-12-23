@@ -24,7 +24,7 @@
 //! | relfilenode | the relation's OID for relkinds with storage (r, m, i, S, t); 0 for views and composite types (oracle) |
 //! | reltablespace | that of the object; 1664 for the shared catalogs |
 //! | relpages / reltuples | tables, matviews: 0 / -1.0; indexes: 1 / 0.0 (partitioned: 0 / 0.0); sequences: 1 / 1.0; views, composite: 0 / -1.0 (`Float4`) |
-//! | relallvisible, relallfrozen | 0 |
+//! | relallvisible, relallfrozen | the stored statistics, else 0 |
 //! | reltoastrelid | the catalog-only TOAST table (`Relation::toast`); 0 for temporary tables; a system catalog that PG gives a TOAST table reports it (`builtin::system_toasts`) |
 //! | relhasindex | `!snapshot.indexes_of(oid).is_empty()` for tables (partitioned too) and matviews; false otherwise. System catalogs: `system_objects::has_index` |
 //! | relisshared | true only for the shared catalogs `pg_authid, pg_auth_members, pg_database, pg_tablespace, pg_shdepend, pg_shdescription, pg_db_role_setting, pg_replication_origin, pg_subscription, pg_parameter_acl, pg_shseclabel` and their indexes |
@@ -473,6 +473,7 @@ fn relation_class_cols(snap: &CatalogSnapshot, rel: &Relation) -> ClassCols {
         c.relpages = stats.pages;
         c.reltuples = stats.tuples;
         c.relallvisible = stats.all_visible;
+        c.relallfrozen = stats.all_frozen;
     }
     c.relfilenode = match rel.kind.has_storage() {
         false => 0,
@@ -533,7 +534,7 @@ fn index_class_cols(snap: &CatalogSnapshot, idx: &Index) -> ClassCols {
     // An index created on an empty table has its first pages.
     c.relpages = if partitioned { 0 } else { index_pages(idx.method, 0, 0) };
     c.reltuples = if idx.method == IndexMethod::Brin && !partitioned { 1.0 } else { 0.0 };
-    if let Some(stats) = snap.relation_stats(idx.table).filter(|_| !partitioned).and_then(|t| t.index(idx.oid)) {
+    if let Some(stats) = snap.relation_stats(idx.table).and_then(|t| t.index(idx.oid)) {
         c.relpages = stats.pages;
         c.reltuples = stats.tuples;
     }

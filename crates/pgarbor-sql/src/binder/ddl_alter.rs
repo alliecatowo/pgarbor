@@ -62,6 +62,7 @@ use pgarbor_catalog::ddl::spec::{
 };
 use pgarbor_catalog::ddl::trigger::TriggerSelector;
 use pgarbor_catalog::errors;
+use pgarbor_catalog::ddl::statistics::relkind_not_supported_detail;
 use pgarbor_catalog::model::{ConstraintKind, GeneratedKind, IdentityKind, ObjectAddress, RelKind, StoredExpr, TriggerEnabled};
 use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_catalog::CatalogEnv;
@@ -2470,7 +2471,7 @@ pub(super) fn multiple_set_tablespace() -> PgError {
 
 /// `ExtraStatement::AlterIndexColumnOptions`: `ALTER INDEX [IF EXISTS] i ALTER COLUMN c SET (..)` /
 /// `RESET (..)`. PG checks the relation first, then refuses the subcommand for every index (SQLSTATE
-/// 42809, detail "This operation is not supported for indexes."); the column is not looked up.
+/// 42809, detail by kind, "...for indexes." or "...for partitioned indexes."); the column is not looked up.
 pub fn bind_alter_index_column_options(
     b: &mut Binder,
     if_exists: bool,
@@ -2479,13 +2480,13 @@ pub fn bind_alter_index_column_options(
 ) -> Result<BoundStatement> {
     let qn = qualify(b, name)?;
     match alter_target(b, &qn)? {
-        Some((_, RelKind::Index)) | Some((_, RelKind::PartitionedIndex)) => {
+        Some((_, kind @ (RelKind::Index | RelKind::PartitionedIndex))) => {
             let verb = if set { "SET" } else { "RESET" };
             Err(PgError::new(
                 SqlState::WRONG_OBJECT_TYPE,
                 format!("ALTER action ALTER COLUMN ... {verb} cannot be performed on relation \"{}\"", qn.name),
             )
-            .with_detail("This operation is not supported for indexes."))
+            .with_detail(relkind_not_supported_detail(kind)))
         }
         Some(_) => Err(errors::not_a(&qn.name, "index")),
         None if if_exists => Ok(BoundStatement::Noop {

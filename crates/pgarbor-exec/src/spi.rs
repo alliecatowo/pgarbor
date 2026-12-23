@@ -176,6 +176,7 @@ pub fn plan_options(cx: &ExecContext) -> PlanOptions {
     PlanOptions {
         enable_seqscan: on("enable_seqscan"),
         enable_indexscan: on("enable_indexscan"),
+        enable_self_join_elimination: on("enable_self_join_elimination"),
         enable_indexonlyscan: on("enable_indexonlyscan"),
         enable_bitmapscan: on("enable_bitmapscan"),
         enable_tidscan: on("enable_tidscan"),
@@ -614,6 +615,10 @@ fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> Result<Opti
         {
             Err(PgError::new(SqlState::ACTIVE_SQL_TRANSACTION, "ALTER TABLE ... DETACH CONCURRENTLY cannot be executed from a function"))
         }
+        S::Ext(ext) if crate::ddl_ext::subscription_outside_block(&cx.se.env, ext).is_some() => {
+            let command = crate::ddl_ext::subscription_outside_block(&cx.se.env, ext).unwrap_or_default();
+            Err(PgError::new(SqlState::ACTIVE_SQL_TRANSACTION, format!("{command} cannot be executed from a function")))
+        }
         S::CreateDatabase(_) => Err(PgError::new(SqlState::ACTIVE_SQL_TRANSACTION, "CREATE DATABASE cannot be executed from a function")),
         S::DropDatabase { .. } => Err(PgError::new(SqlState::ACTIVE_SQL_TRANSACTION, "DROP DATABASE cannot be executed from a function")),
         S::CreateTablespace(_) => {
@@ -662,6 +667,15 @@ fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> Result<Opti
 /// After `SET search_path` the environment's search path must follow (later statements of the
 /// same routine resolve names with it).
 pub fn refresh_search_path(cx: &mut ExecContext, name: &str) -> Result<()> {
+    // Query rewrite reads `row_security`: a statement analyzed from here on follows the new value.
+    if name.eq_ignore_ascii_case("row_security") {
+        if let Some(value) = cx.se.guc.get("row_security") {
+            let on = !matches!(value.as_str(), "off");
+            cx.se.env = cx.se.env.clone().with_row_security(on);
+            cx.stmt.tables.borrow_mut().clear();
+        }
+        return Ok(());
+    }
     if !name.eq_ignore_ascii_case("search_path") {
         return Ok(());
     }
@@ -673,6 +687,7 @@ pub fn refresh_search_path(cx: &mut ExecContext, name: &str) -> Result<()> {
     }
     let env = env
         .with_session(cx.se.env.session_user(), cx.se.env.database())
+        .with_row_security(cx.se.env.row_security())
         .with_committed(cx.se.env.committed().cloned())
         .with_printer(std::sync::Arc::new(pgarbor_sql::printer::SqlPrinter))
         .with_record_shapes(cx.se.env.shared_record_shapes());

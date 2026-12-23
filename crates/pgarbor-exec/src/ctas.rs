@@ -86,6 +86,12 @@ pub fn exec_create_table_as(cx: &mut ExecContext, bound: &BoundCreateTableAs, pl
         return Err(PgError::internal("CREATE TABLE AS requires a plan"));
     }
     let existed = cx.se.env.snapshot().class_in_namespace(spec.namespace, &spec.name).is_some();
+    // The query runs before the table exists, so it cannot see the table it creates (PG runs the query on the
+    // snapshot taken before the command's own catalog changes). Its rows are spooled and inserted afterwards.
+    let spooled = match plan {
+        Some(p) if bound.with_data && !existed => Some(spool_query_rows(&mut *cx, p)?),
+        _ => None,
+    };
     // Creates the table, or (IF NOT EXISTS and already present) skips it and queues the NOTICE. Any
     // other existing relation fails here with 42P07.
     ddl_table::exec_create_table(&mut *cx, spec)?;
@@ -106,7 +112,10 @@ pub fn exec_create_table_as(cx: &mut ExecContext, bound: &BoundCreateTableAs, pl
         _ => return Err(PgError::internal(format!("table \"{}\" was not created", spec.name))),
     };
     let td = tabledesc::table_desc(&*cx, oid)?;
-    let (n, _) = insert_query_rows(&mut *cx, plan, &td, None)?;
+    let n = match spooled {
+        Some(mut spool) => insert_batches(&mut *cx, &td, None, |_| spool.next_batch(FETCH_BATCH))?,
+        None => insert_query_rows(&mut *cx, plan, &td, None)?.0,
+    };
     Ok(ExecResult::command(format!("SELECT {n}")))
 }
 
@@ -273,6 +282,7 @@ fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<(
     let owner_env = CatalogEnv::with_resolved(cx.se.env.snapshot().clone(), cx.se.env.path().clone(), owner)
         .with_committed(cx.se.env.committed().cloned())
         .with_row_security(cx.se.env.row_security())
+        .with_io_config(cx.se.env.io_config().clone())
         .for_stored_text(&query.sql, &query.depends_on);
     let raw = pgarbor_sql::parse_one(&query.sql)?;
     let bound = {
@@ -398,6 +408,7 @@ pub(crate) fn with_restricted_search_path<T>(
     let restricted = restricted
         .with_session(caller.session_user(), caller.database())
         .with_row_security(caller.row_security())
+        .with_io_config(caller.io_config().clone())
         .with_check_function_bodies(caller.check_function_bodies())
         .with_icu_validation_level(caller.icu_validation_level())
         .with_committed(caller.committed().cloned())

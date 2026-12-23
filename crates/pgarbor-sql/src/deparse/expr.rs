@@ -788,7 +788,10 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
             None => window_expr(ctx, w, out),
         },
         ExprKind::Grouping(g) => {
-            let key = |&index: &usize| ctx.namer.grouping_key(index).or_else(|| super::query::grouping_key(index));
+            let key = |&index: &usize| match g.levels_up {
+                0 => ctx.namer.grouping_key(index).or_else(|| super::query::grouping_key(index, 0)),
+                up => super::query::grouping_key(index, up),
+            };
             let keys: Option<Vec<String>> = g.args.iter().map(key).collect();
             let keys = keys.ok_or_else(|| PgError::internal("GROUPING outside of its grouped query"))?;
             out.push_str(&format!("GROUPING({})", keys.join(", ")));

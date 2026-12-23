@@ -482,9 +482,9 @@ pub(super) fn window_over(index: usize) -> Option<String> {
     INLINE_FRAMES.with(|f| f.borrow().last().and_then(|frame| frame.windows.get(index).cloned()))
 }
 
-/// Grouping key `index` of the SELECT whose expression is being printed.
-pub(super) fn grouping_key(index: usize) -> Option<String> {
-    INLINE_FRAMES.with(|f| f.borrow().last().and_then(|frame| frame.grouping_keys.get(index).cloned()))
+/// Grouping key `index` of the SELECT `up` levels out from the one whose expression is being printed.
+pub(super) fn grouping_key(index: usize, up: u32) -> Option<String> {
+    INLINE_FRAMES.with(|f| f.borrow().iter().rev().nth(up as usize).and_then(|frame| frame.grouping_keys.get(index).cloned()))
 }
 
 /// The indent level of the query being printed, `None` for single-line output.
@@ -639,7 +639,7 @@ impl<'e> Printer<'e> {
             catalog: self.env,
             namer: scope,
             opts: self.opts,
-            io: &pgarbor_types::IoConfig::default(),
+            io: self.io,
         };
         f(&ctx)
     }
@@ -920,7 +920,7 @@ impl<'e> Printer<'e> {
                         catalog: self.env,
                         namer: outer.unwrap_or(&namer),
                         opts: self.opts,
-                        io: &pgarbor_types::IoConfig::default(),
+                        io: self.io,
                     };
                     let (to, default) = (deparse_expr(&ctx, to)?, deparse_expr(&ctx, default)?);
                     self.buf.push_str(&format!(" TO {to} DEFAULT {default}"));

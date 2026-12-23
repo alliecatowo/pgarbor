@@ -574,8 +574,27 @@ fn jsonb_dim(a: &Array, elem: TypeId, dim: usize, idx: &mut usize, ctx: &FuncCtx
     Ok(Jsonb::Array(out))
 }
 
+/// PG `json_categorize_type` for a key: an array, a composite (or record), json/jsonb, or a user-defined
+/// type with a cast to json (JSONTYPE_CAST) cannot be a key. Domains are looked through.
+fn is_non_scalar_key_type(env: &dyn TypeEnv, ty: TypeId) -> bool {
+    let base = registry::base_type(env, ty.oid);
+    if matches!(base, oids::JSON | oids::JSONB | oids::RECORD) {
+        return true;
+    }
+    if registry::is_array_type(env, base) || env.type_info(base).is_some_and(|t| t.is_composite()) {
+        return true;
+    }
+    base >= pgarbor_common::ids::FIRST_NORMAL_OID && env.user_cast(base, oids::JSON).is_some()
+}
+
 /// Object key text (PG key handling: scalars only; booleans and datetimes as plain text).
 fn key_text(d: &Datum, ty: TypeId, ctx: &FuncCtx) -> Result<String> {
+    if !matches!(d, Datum::Null) && is_non_scalar_key_type(ctx.env, ty) {
+        return Err(PgError::new(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "key value must be scalar, not array, composite, or json",
+        ));
+    }
     match d {
         Datum::Json(_) | Datum::Jsonb(_) | Datum::Array(_) | Datum::Record(_) => Err(PgError::new(
             SqlState::INVALID_PARAMETER_VALUE,

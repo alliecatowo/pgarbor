@@ -51,6 +51,11 @@ use crate::txn::kv_scan_vec;
 const PREFIX: &[u8; 8] = b"\0\0\0\x03spc:";
 /// Bytes of a page for tuples and their line pointers.
 const CAPACITY: usize = PAGE_SIZE - PAGE_HEADER;
+/// PG `MaxHeapTupleSize`: a page minus its header and one line pointer.
+const MAX_HEAP_TUPLE: usize = PAGE_SIZE - 32;
+/// PG `nearlyEmptyFreeSpace` (hio.c): a page this empty counts as empty for a large tuple, so a
+/// low-fillfactor table does not extend the relation for every such tuple.
+const NEARLY_EMPTY: usize = MAX_HEAP_TUPLE - (291 / 8) * 4;
 /// Records read at a time.
 const BATCH: usize = 256;
 /// `REL_TRUNCATE_MINIMUM` and `REL_TRUNCATE_FRACTION`: the empty pages worth returning.
@@ -436,7 +441,10 @@ impl Pages {
     /// Store on the first page with room, else on a new one, which takes any tuple.
     fn insert(&mut self, need: usize) -> u32 {
         while let Some(used) = self.used.get_mut(self.cursor) {
-            if *used == 0 || *used + need + self.reserve <= CAPACITY {
+            // PG `RelationGetBufferForTuple`: the room wanted is the tuple plus the fillfactor
+            // reserve, but never less than a nearly empty page once that exceeds it.
+            let wanted = if need + self.reserve > NEARLY_EMPTY { need.max(NEARLY_EMPTY) } else { need + self.reserve };
+            if *used == 0 || *used + wanted <= CAPACITY {
                 *used += need;
                 return Pages::page(self.cursor);
             }
@@ -1154,4 +1162,20 @@ pub(crate) fn index_built(cx: &mut ExecContext, index: Oid, pages: u32, missing:
 
 fn fillfactor(options: &[String]) -> u32 {
     options.iter().find_map(|o| o.strip_prefix("fillfactor=")).and_then(|v| v.parse().ok()).unwrap_or(100)
+}
+
+#[cfg(test)]
+mod pages_tests {
+    use super::*;
+
+    /// PG `large_tuple_test` (insert.sql): with fillfactor 10 a 1000-byte tuple still goes on the page
+    /// that holds a small tuple, because a page with room for a nearly empty page counts as empty.
+    #[test]
+    fn a_large_tuple_fits_the_low_fillfactor_page_it_is_put_on() {
+        let reserve = PAGE_SIZE * (100 - 10) / 100;
+        let mut pages = Pages { reserve, used: Vec::new(), cursor: 0 };
+        assert_eq!(pages.insert(32), 0);
+        assert_eq!(pages.insert(1030), 0);
+        assert_eq!(pages.used.len(), 1);
+    }
 }

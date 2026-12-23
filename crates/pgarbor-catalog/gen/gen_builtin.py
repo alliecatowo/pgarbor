@@ -9,6 +9,10 @@ Inputs (checked in, never hand-edited):
   contracts/reference/pg18/catalog_relations.csv     every pg_catalog / information_schema relation
   contracts/reference/pg18/catalog_attributes.csv    their columns (attnum > 0), exact names/types/typmods
   contracts/reference/pg18/pg_description_builtin.csv
+  crates/pgarbor-catalog/gen/ref/pg_description_collations.csv  pg_description rows of pg_collation and pg_conversion
+                                                     (oracle: COPY (select classoid, objoid, description from
+                                                      pg_description where classoid in ('pg_collation'::regclass,
+                                                      'pg_conversion'::regclass) and objsubid = 0 ...) TO STDOUT CSV)
   crates/pgarbor-catalog/gen/ref/*.csv               full rows of small builtin catalogs, dumped with
       podman exec -i pgarbor-oracle psql -U postgres -X -q -c \
         "COPY (select * from <catalog> order by oid) TO STDOUT WITH (FORMAT csv, HEADER true)"
@@ -170,8 +174,11 @@ def gen_descriptions():
     cls = {"pg_proc": 1255, "pg_type": 1247, "pg_operator": 2617}
     rows = read(os.path.join(REF, "pg_description_builtin.csv"))
     rows = [(cls[r["classname"]], int(r["objoid"]), r["description"]) for r in rows]
+    # Collations and conversions carry descriptions too (pg_description rows of their own catalogs).
+    rows += [(int(r["classoid"]), int(r["objoid"]), r["description"])
+             for r in read(os.path.join(LOCAL, "pg_description_collations.csv"))]
     rows.sort()
-    out = [HEADER, "//! Builtin pg_description rows (objsubid 0) for procs, types and operators, sorted by (classoid, objoid).\n\n",
+    out = [HEADER, "//! Builtin pg_description rows (objsubid 0) for procs, types, operators, collations and conversions, sorted by (classoid, objoid).\n\n",
            "/// (classoid, objoid, description).\npub static BUILTIN_DESCRIPTIONS: &[(u32, u32, &str)] = &[\n"]
     for c, o, d in rows:
         out.append("    (%d, %d, %s),\n" % (c, o, rs_str(d)))

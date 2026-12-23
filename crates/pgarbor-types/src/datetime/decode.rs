@@ -31,7 +31,7 @@
 //! - Numeric zones are decoded by a private port of `DecodeTimezone` (same result as
 //!   `tz::parse_numeric_offset`, but sign-flipped to PG's "seconds west" and tolerant of the
 //!   `hhmmss-zz` run-together form PG supports).
-use super::calendar::{date2j, days_in_month, j2date, timestamp2tm, tm2timestamp};
+use super::calendar::{date2j, days_in_month, j2date, timestamp2tm, tm2timestamp, tm2timestamp_unchecked};
 use super::lexer::{parse_datetime, Field, FieldKind};
 use super::tz::{lookup_tzset_in, lookup_zone_in, offset_at_utc, region_fixed_offset, region_is_zone, region_offset_at_local, ZoneSpec};
 use crate::context::TimeZoneSetting;
@@ -317,9 +317,10 @@ fn time_overflows(hour: i32, min: i32, sec: i32, fsec: i32) -> bool {
 
 /// The wall-clock reading of `tm` as a timestamp without time zone.
 fn local_micros(tm: &Tm) -> R<i64> {
+    // Fractional seconds do not move the zone offset; the range check does not apply (see the callee).
     let mut naive = *tm;
     naive.fsec = 0;
-    Ok(tm2timestamp(&naive, None)?)
+    Ok(tm2timestamp_unchecked(&naive)?)
 }
 
 /// Current transaction time as local broken-down time plus the session zone (seconds WEST).

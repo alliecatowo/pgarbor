@@ -72,12 +72,20 @@ impl<'a> CatalogTxn<'a> {
             }
             AlterEventTrigger { name, enabled, action } => self.alter_event_trigger(name, *enabled, action.as_ref()),
             DropEventTriggers { if_exists, names, cascade } => self.drop_event_triggers(*if_exists, names, *cascade),
-            CreatePublication { name, all_tables, defs } => {
-                self.create_publication(name, *all_tables, defs).map(|_| ())
+            CreatePublication { name, all_tables, defs, tables, schemas } => {
+                self.create_publication(name, *all_tables, defs, tables, schemas).map(|_| ())
             }
             DropPublications { if_exists, names, cascade } => self.drop_publications(*if_exists, names, *cascade),
             AlterPublicationOptions { name, defs } => self.alter_publication_options(name, defs),
             AlterPublication { name, action } => self.alter_publication(name, action),
+            CreateSubscription { name, conninfo, publications, defs } => {
+                self.create_subscription(name, conninfo, publications, defs)
+            }
+            AlterSubscription { name, change } => self.alter_subscription(name, change),
+            DropSubscription { name, if_exists } => self.drop_subscription(name, *if_exists),
+            AlterPublicationMembers { name, op, tables, schemas } => {
+                self.alter_publication_members(name, *op, tables, schemas)
+            }
             CreateCast { source, target, func, inout, context } => {
                 self.create_cast(source, target, func.as_ref(), *inout, *context).map(|_| ())
             }
@@ -273,6 +281,12 @@ pub fn resolve_ext_object(env: &CatalogEnv, r: &ExtObjRef, missing_ok: bool) -> 
                         pgarbor_types::names::display_name(env, t)
                     ),
                 )),
+            }
+        }
+        ExtObjRef::Subscription(name) => {
+            match env.snapshot().subscriptions().into_iter().find(|s| s.database == env.database() && &s.name == name) {
+                Some(s) => Ok(Some(ObjectAddress::new(ObjClass::Subscription, s.oid))),
+                None => Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("subscription \"{name}\" does not exist"))),
             }
         }
         ExtObjRef::Publication(name) => match env.snapshot().publications().into_iter().find(|p| &p.name == name) {

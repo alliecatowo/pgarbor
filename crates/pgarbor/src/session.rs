@@ -40,6 +40,9 @@ use crate::prepared::PreparedStore;
 use crate::txn_block::BlockState;
 use crate::types::{CancelToken, Notification, SessionOptions, TxnStatus};
 
+/// Receives notices ahead of a statement's result (see [`Session::set_notice_sink`]).
+pub type NoticeSink = std::rc::Rc<dyn Fn(Vec<PgError>)>;
+
 /// A client session (module docs).
 pub struct Session {
     pub(crate) db: Database,
@@ -85,6 +88,8 @@ pub struct Session {
     /// COPY endpoint installed by the wire layer / embedder for `COPY ... STDIN/STDOUT` statements
     /// (see [`Session::set_copy_channel`]); `None` = `pgarbor_exec::execute::NoCopyChannel` (0A000 on use).
     pub(crate) copy_channel: Option<Box<dyn pgarbor_exec::copy::CopyChannel>>,
+    /// Sends notices while their statement is still running (see [`Session::set_notice_sink`]).
+    pub(crate) notice_sink: Option<NoticeSink>,
     /// Constraint checks the current transaction postponed to its commit, and its `SET CONSTRAINTS`
     /// modes. Lent to each statement (`ctx_build::run_exec`), empty between transactions.
     pub(crate) deferred: pgarbor_exec::after::DeferredState,
@@ -212,6 +217,12 @@ impl Session {
         self.guc.show(name)
     }
 
+    /// Install where the notices of a running statement go when it has to wait for a lock. Without a
+    /// sink they arrive with the statement's result.
+    pub fn set_notice_sink(&mut self, sink: Option<NoticeSink>) {
+        self.notice_sink = sink;
+    }
+
     /// Install the channel `COPY FROM STDIN` reads from / `COPY TO STDOUT` writes to for the next
     /// statements (the wire layer wraps CopyData messages; embedders may use
     /// `pgarbor_exec::copy::MemChannel`). `None` removes it.
@@ -247,6 +258,7 @@ impl Session {
             let _ = t.rollback();
         }
         self.block = BlockState::Idle;
+        self.handle.shared().interrupts.begin_exit();
         // Session end cannot report an error; what stays behind is removed by the next session
         // that gets this backend id.
         let _ = self.remove_temp_objects();

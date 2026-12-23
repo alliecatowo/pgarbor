@@ -109,10 +109,6 @@ fn explain_lines(cx: &mut ExecContext, stmt: &BoundStatement, opts: &ExplainOpti
     if explain_of_existing_relation(cx, stmt)? {
         return Ok(Vec::new());
     }
-    if opts.analyze && matches!(stmt, BoundStatement::CreateView(v) if v.spec.materialized) {
-        // ANALYZE runs the statement, which would fill the view: not modeled yet.
-        return Err(PgError::unimplemented("SQL-25", "EXPLAIN ANALYZE of CREATE MATERIALIZED VIEW"));
-    }
     // Step 2: plan the inner statement, timing the planner for EXPLAIN ANALYZE.
     let mut planner = crate::spi::plan_options(cx);
     if let Some(cursor) = opts.cursor {

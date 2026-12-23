@@ -487,7 +487,9 @@ pub(crate) fn goes_back(node: &PlanNode) -> bool {
 pub(crate) fn is_unique_by(st: &PlannerState, side: &LogicalPlan, keys: &[BoundExpr]) -> bool {
     let LogicalNode::Scan(scan) = &side.node else { return false };
     let ScanSource::Table { table, is_virtual: false } = &scan.source else { return false };
-    if st.is_inherit_scan(side.level, scan.rt_index) {
+    // The unique index of a partitioned table holds over its partitions; the one of an inheritance parent does not.
+    let partitioned = || st.ctx.env.snapshot().relation(table.oid).is_some_and(|r| r.kind == pgarbor_catalog::model::RelKind::PartitionedTable);
+    if st.is_inherit_scan(side.level, scan.rt_index) && !partitioned() {
         return false;
     }
     let constant = |attnum: i16| scan.quals.iter().any(|q| match &q.kind {

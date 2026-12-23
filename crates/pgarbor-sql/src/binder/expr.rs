@@ -445,7 +445,6 @@ fn reject_stored_system_column(ec: ExprCtx, e: BoundExpr, pos: Option<u32>) -> R
         | ExprClause::IndexExpression
         | ExprClause::IndexPredicate
         | ExprClause::StatisticsExpression
-        | ExprClause::PolicyExpression
         | ExprClause::CopyWhere
         | ExprClause::ConflictTarget
         | ExprClause::AlterColumnType => PgError::new(
@@ -698,8 +697,12 @@ fn byte_after_end(src: &SourceMap, e: &Expr) -> Option<usize> {
     let off = src.byte_offset(e.span().end)?;
     let text = src.text();
     Some(match text.get(off..).and_then(|rest| rest.chars().next()) {
-        Some(c) => off + c.len_utf8(),
-        None => off,
+        // Some spans end just before the operand's last character and others just after it. An operator character
+        // at `off` is the operator itself, so it is not stepped over.
+        Some(c) if !matches!(c, '+' | '-' | '*' | '/' | '<' | '>' | '=' | '~' | '!' | '@' | '#' | '%' | '^' | '&' | '|' | '?') => {
+            off + c.len_utf8()
+        }
+        _ => off,
     })
 }
 

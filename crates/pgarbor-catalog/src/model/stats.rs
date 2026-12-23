@@ -96,6 +96,9 @@ pub struct RelationStats {
     pub tuples: f32,
     #[serde(default)]
     pub all_visible: i32,
+    /// `relallfrozen`, set by `pg_restore_relation_stats` only.
+    #[serde(default)]
+    pub all_frozen: i32,
     /// Rows with a lower row id were on all-visible pages when VACUUM last ran; 0 without a VACUUM since the
     /// table got its storage.
     #[serde(default)]
@@ -365,6 +368,7 @@ mod tests {
             pages: 3,
             tuples: 0.1,
             all_visible: 0,
+            all_frozen: 0,
             visible_below: 0,
             counted_at: None,
             indexes: vec![IndexStats { index: 16390, pages: 2, tuples: 7.0, columns: vec![] }],

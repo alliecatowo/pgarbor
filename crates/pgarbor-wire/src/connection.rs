@@ -147,6 +147,13 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
 
     let shared_io = std::rc::Rc::new(std::cell::RefCell::new(io));
     let copy_handle = crate::copy::install(&mut session, &shared_io, shared.config.idle_poll);
+    let notice_io = shared_io.clone();
+    session.set_notice_sink(Some(std::rc::Rc::new(move |notices: Vec<pgarbor::PgError>| {
+        // A broken connection shows up again when the statement's result is sent.
+        if let Ok(mut io) = notice_io.try_borrow_mut() {
+            let _ = crate::result_encode::send_notices(&mut io, &notices).and_then(|()| io.flush());
+        }
+    })));
     let mut ctx = crate::session_loop::SessionCtx::new(
         std::rc::Rc::clone(&shared_io), shared, &initial_params,
     );

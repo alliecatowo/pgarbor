@@ -485,7 +485,8 @@ pub fn cost_node(shape: &str, rows: f64, width: u32, children: &[Estimate]) -> R
             (startup, startup + rows * CPU_TUPLE_COST)
         }
         "materialize" => (c0.startup_cost, c0.total_cost + c0.rows * CPU_OPERATOR_COST),
-        "values" => (0.0, rows * CPU_OPERATOR_COST),
+        // PG cost_valuesscan: one operator eval and one tuple cost per row (3 VALUES rows cost 0.04).
+        "values" => (0.0, rows * (CPU_OPERATOR_COST + CPU_TUPLE_COST)),
         "function" => (0.0, rows * CPU_TUPLE_COST),
         // PG create_result_path: a one-row Result costs one cpu_tuple_cost (EXPLAIN SELECT 1 shows 0.01).
         "result" => (0.0, CPU_TUPLE_COST),
@@ -682,6 +683,16 @@ mod tests {
         assert!(close(e.total_cost, 1000.0 * 100.0 / 8192.0 + 1000.0 * 0.01));
         assert!(close(e.rows, 1000.0));
         assert!(cost_node("no-such-shape", 1.0, 0, &[]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn values_scan_costs_operator_and_tuple_per_row() -> Result<()> {
+        // PG: EXPLAIN of a 3-row VALUES list is 0.00..0.04, of a 2-row one 0.00..0.03 (cost_valuesscan).
+        let three = cost_node("values", 3.0, 4, &[])?;
+        let two = cost_node("values", 2.0, 16, &[])?;
+        assert!(close(three.total_cost, 0.0375));
+        assert!(close(two.total_cost, 0.025));
         Ok(())
     }
 }

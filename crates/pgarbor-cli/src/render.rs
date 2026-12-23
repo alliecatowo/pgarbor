@@ -24,15 +24,18 @@
 //! `arbitrary_precision` keeps it exact); float4 700 / float8 701 -> number when finite else string
 //! (`"NaN"`, `"Infinity"`); json 114 / jsonb 3802 -> parsed embedded JSON (on parse failure the
 //! string); everything else -> string. NULL -> `Value::Null`.
-use pgarbor::{ColumnInfo, FormatCode, Session, StatementOutput, StatementResult, TypeId};
-use pgarbor_common::PgError;
+use pgarbor::{ColumnInfo, FormatCode, Session, StatementOutput, StatementResult, TxnStatus, TypeId};
+use pgarbor_common::{PgError, SqlState};
 use pgarbor::Datum;
 
 use crate::cli::FormatArg;
 use crate::ctx::{CliError, Ctx};
 use crate::reports::{ErrorJson, ExecColumnJson, ExecRowsJson, ExecStatementJson};
-use crate::table::{self, Table};
+use crate::display::{self, Display};
+use crate::table::{self, Expanded, Table};
 use std::io::Write;
+
+use unicode_width::UnicodeWidthChar;
 
 /// Build a [`Table`] from a rows result (module docs "Values to strings").
 pub fn rows_to_table(session: &Session, columns: &[ColumnInfo], rows: &[Vec<Datum>]) -> Result<Table, CliError> {
@@ -49,52 +52,106 @@ pub fn rows_to_table(session: &Session, columns: &[ColumnInfo], rows: &[Vec<Datu
     Ok(table)
 }
 
-/// Print one statement's result and notices (module docs).
-pub fn print_result(ctx: &mut Ctx, session: &Session, out: &StatementOutput, fmt: FormatArg) -> Result<(), CliError> {
-    for notice in &out.notices {
-        let _ = writeln!(ctx.err, "{}:  {}", notice.severity.as_str(), notice.message);
-        if let Some(detail) = &notice.detail { let _ = writeln!(ctx.err, "DETAIL:  {detail}"); }
-        if let Some(hint) = &notice.hint { let _ = writeln!(ctx.err, "HINT:  {hint}"); }
+/// One JSON object per row, keyed by column name (module docs, `--format json`). Shared with the
+/// shell's `\export`, so both write the same JSON.
+pub fn rows_to_json(session: &Session, columns: &[ColumnInfo], rows: &[Vec<Datum>]) -> Result<Vec<serde_json::Value>, CliError> {
+    let mut objects = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mut object = serde_json::Map::new();
+        for (col, value) in columns.iter().zip(row) { object.insert(col.name.clone(), datum_to_json(session, col, value)?); }
+        objects.push(serde_json::Value::Object(object));
     }
-    for result in out.earlier.iter().chain([&out.result]) {
-        print_rows(ctx, session, result, fmt)?;
-    }
-    Ok(())
+    Ok(objects)
 }
 
-fn print_rows(ctx: &mut Ctx, session: &Session, result: &StatementResult, fmt: FormatArg) -> Result<(), CliError> {
-    match result {
-        StatementResult::Empty => {}
-        StatementResult::Command { tag } => ctx.out_line(tag),
-        StatementResult::Rows { columns, rows, .. } => match fmt {
-            FormatArg::Table => { let t = rows_to_table(session, columns, rows)?; let s = table::render_aligned(&t, true)?; if !s.is_empty() { for line in s.split_terminator('\n') { ctx.out_line(line); } } }
-            FormatArg::Csv => { let t = rows_to_table(session, columns, rows)?; let s = table::render_csv(&t)?; for line in s.split_terminator('\n') { ctx.out_line(line); } }
-            FormatArg::Json => {
-                let mut objects = Vec::with_capacity(rows.len());
-                for row in rows {
-                    let mut object = serde_json::Map::new();
-                    for (col, value) in columns.iter().zip(row) { object.insert(col.name.clone(), datum_to_json(session, col, value)?); }
-                    objects.push(serde_json::Value::Object(object));
-                }
-                let value = serde_json::to_string(&objects).map_err(|e| CliError::internal(format!("json serialization failed: {e}")))?;
-                ctx.out_line(&value);
-            }
-        },
+/// Print one statement's result and notices (module docs), plain output.
+pub fn print_result(ctx: &mut Ctx, session: &Session, out: &StatementOutput, fmt: FormatArg) -> Result<(), CliError> {
+    print_result_with(ctx, session, out, fmt, &Display::plain())
+}
+
+/// [`print_result`] with the terminal display options of `display` (`\pset`, `\x`, `\a`, pager).
+pub fn print_result_with(ctx: &mut Ctx, session: &Session, out: &StatementOutput, fmt: FormatArg, display: &Display) -> Result<(), CliError> {
+    ctx.progress_clear();
+    for notice in &out.notices {
+        let severity = severity_label(ctx, notice.severity.as_str());
+        let _ = writeln!(ctx.err, "{}{severity}:  {}", ctx.at, notice.message);
+        if let Some(detail) = &notice.detail { let _ = writeln!(ctx.err, "DETAIL:  {detail}"); }
+        if let Some(hint) = &notice.hint { let _ = writeln!(ctx.err, "{}:  {hint}", hint_label(ctx)); }
+    }
+    for result in out.earlier.iter().chain([&out.result]) {
+        let lines = result_lines(session, result, fmt, display)?;
+        display::emit(ctx, &lines, display.pager);
     }
     let _ = ctx.err.flush();
     Ok(())
 }
 
+/// The severity word of a message, colored on a color terminal: `ERROR` (and the worse ones) and
+/// `WARNING` as PostgreSQL colors them; other severities stay plain.
+fn severity_label(ctx: &Ctx, severity: &str) -> String {
+    match severity {
+        "ERROR" | "FATAL" | "PANIC" => crate::style::paint(ctx.color_err, crate::style::SGR_ERROR, severity),
+        "WARNING" => crate::style::paint(ctx.color_err, crate::style::SGR_WARNING, severity),
+        other => other.to_string(),
+    }
+}
+
+/// The `HINT` label, colored on a color terminal.
+fn hint_label(ctx: &Ctx) -> String {
+    crate::style::paint(ctx.color_err, crate::style::SGR_HINT, "HINT")
+}
+
+/// The stdout lines of one result (empty for `Empty`).
+fn result_lines(session: &Session, result: &StatementResult, fmt: FormatArg, display: &Display) -> Result<Vec<String>, CliError> {
+    match result {
+        StatementResult::Empty => Ok(Vec::new()),
+        StatementResult::Command { tag } => Ok(vec![tag.clone()]),
+        StatementResult::Rows { columns, rows, .. } => match fmt {
+            FormatArg::Table => {
+                let t = rows_to_table(session, columns, rows)?;
+                let width = if display.style.expanded == Expanded::Auto || display.style.wrapped { display::width_for(display) } else { 0 };
+                Ok(table::render(&t, &display.style, width)?.split_terminator('\n').map(str::to_string).collect())
+            }
+            FormatArg::Csv => {
+                let t = rows_to_table(session, columns, rows)?;
+                let text = if display.style.psql_csv { table::render_psql_csv(&t, &display.style) } else { table::render_csv(&t)? };
+                Ok(text.split_terminator('\n').map(str::to_string).collect())
+            }
+            FormatArg::Json => {
+                let objects = rows_to_json(session, columns, rows)?;
+                let value = serde_json::to_string(&objects).map_err(|e| CliError::internal(format!("json serialization failed: {e}")))?;
+                Ok(vec![value])
+            }
+        },
+    }
+}
+
 /// Print an error for statement text `sql` (module docs).
 pub fn print_error(ctx: &mut Ctx, sql: &str, err: &PgError) -> Result<(), CliError> {
-    let _ = writeln!(ctx.err, "{}:  {}", err.severity.as_str(), err.message);
-    // libpq prints the LINE and caret of a position right after the primary message, before DETAIL and HINT.
-    if let Some(pos) = err.position {
-        if let Some((line, caret)) = caret_line(sql, pos) {
-            let line_no = sql.chars().take(pos.saturating_sub(1) as usize).filter(|c| *c == '\n').count() + 1;
-            let _ = writeln!(ctx.err, "LINE {line_no}: {line}");
-            let _ = writeln!(ctx.err, "{}{}^", " ".repeat(7 + line_no.to_string().len()), caret);
-        }
+    print_error_near(ctx, sql, err, None)
+}
+
+/// [`print_error`] for an error of `session`: when the server gave no hint, a missing relation or an
+/// unknown setting gets a "did you mean" hint on a terminal (see [`did_you_mean`]).
+pub fn print_error_in(ctx: &mut Ctx, session: &mut Session, sql: &str, err: &PgError) -> Result<(), CliError> {
+    let near = did_you_mean(session, err);
+    print_error_near(ctx, sql, err, near.as_deref())
+}
+
+fn print_error_near(ctx: &mut Ctx, sql: &str, err: &PgError, near: Option<&str>) -> Result<(), CliError> {
+    ctx.progress_clear();
+    ctx.failed = true;
+    let severity = severity_label(ctx, err.severity.as_str());
+    let _ = writeln!(ctx.err, "{}{severity}:  {}", ctx.at, err.message);
+    if let Some((line, caret)) = err.position.and_then(|position| position_lines(sql, position)) {
+        let _ = writeln!(ctx.err, "{line}");
+        let _ = writeln!(ctx.err, "{}^", " ".repeat(caret));
+    }
+    if let Some(detail) = &err.detail { let _ = writeln!(ctx.err, "DETAIL:  {detail}"); }
+    match (&err.hint, near) {
+        (Some(hint), _) => { let _ = writeln!(ctx.err, "{}:  {hint}", hint_label(ctx)); }
+        (None, Some(near)) => { let _ = writeln!(ctx.err, "{}:  {near}", hint_label(ctx)); }
+        (None, None) => {}
     }
     if let Some(detail) = &err.detail { let _ = writeln!(ctx.err, "DETAIL:  {detail}"); }
     if let Some(hint) = &err.hint { let _ = writeln!(ctx.err, "HINT:  {hint}"); }
@@ -103,13 +160,82 @@ pub fn print_error(ctx: &mut Ctx, sql: &str, err: &PgError) -> Result<(), CliErr
     Ok(())
 }
 
-fn caret_line(sql: &str, position: u32) -> Option<(String, String)> {
-    if position == 0 { return None; }
-    let before = sql.chars().take(position as usize - 1).collect::<String>();
-    let line_start = before.rfind('\n').map_or(0, |i| i + 1);
-    let line = sql[ line_start.. ].split('\n').next()?.trim_end_matches('\r').to_string();
-    let column = before.rsplit('\n').next().unwrap_or("").chars().count();
-    Some((line, " ".repeat(column)))
+/// "did you mean" for an error that names a missing relation (`relation "x" does not exist`) or an
+/// unknown setting (`unrecognized configuration parameter "x"`) and has no server hint: the closest
+/// name the session can see, read with one catalog query. Only on a terminal, and not inside a failed
+/// transaction (which accepts no query); a failed read gives no suggestion.
+pub fn did_you_mean(session: &mut Session, err: &PgError) -> Option<String> {
+    if err.hint.is_some() || !crate::suggest::stderr_extras() || session.txn_status() == TxnStatus::Failed {
+        return None;
+    }
+    let (name, schema, names_sql) = if err.message.starts_with("relation \"") && err.sqlstate == SqlState::UNDEFINED_TABLE {
+        let quoted = quoted_name(&err.message)?;
+        let (schema, relation) = match quoted.rsplit_once('.') { Some((schema, relation)) => (Some(schema), relation), None => (None, quoted) };
+        let scope = match schema {
+            Some(schema) => format!("n.nspname = '{}'", schema.replace('\'', "''")),
+            None => "n.nspname = ANY (current_schemas(false))".to_string(),
+        };
+        let sql = format!("SELECT string_agg(c.relname, chr(10)) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE {scope} AND c.relkind IN ('r', 'p', 'v', 'm', 'f')");
+        (relation, schema, sql)
+    } else if err.message.starts_with("unrecognized configuration parameter") && err.sqlstate == SqlState::UNDEFINED_OBJECT {
+        (quoted_name(&err.message)?, None, "SELECT string_agg(name, chr(10)) FROM pg_catalog.pg_settings".to_string())
+    } else {
+        return None;
+    };
+    let output = session.simple_query_raw(&names_sql);
+    if output.error.is_some() { return None; }
+    let (columns, rows) = output.statements.iter().find_map(|statement| match &statement.result {
+        StatementResult::Rows { columns, rows, .. } => Some((columns, rows)),
+        _ => None,
+    })?;
+    let table = rows_to_table(session, columns, rows).ok()?;
+    let listed = table.rows.first()?.first()?.clone()?;
+    let candidates: Vec<&str> = listed.lines().collect();
+    let near = crate::suggest::closest(name, candidates.as_slice())?;
+    let shown = match schema { Some(schema) => format!("{schema}.{near}"), None => near };
+    Some(format!("did you mean \"{shown}\"?"))
+}
+
+/// The text between the first and last double quote of an error message.
+fn quoted_name(message: &str) -> Option<&str> {
+    let start = message.find('"')?;
+    let end = message.rfind('"')?;
+    (end > start).then(|| &message[start + 1..end])
+}
+
+/// libpq's `LINE n: ...` of error position `position` (1-based character of `sql`) and the column of
+/// the caret under it (`reportErrorPosition`): a line wider than 60 columns is cut around the position.
+fn position_lines(sql: &str, position: u32) -> Option<(String, usize)> {
+    const SHOWN: usize = 60;
+    const RIGHT: usize = 10;
+    let at = (position as usize).checked_sub(1)?;
+    let chars: Vec<char> = sql.chars().map(|c| if c == '\t' { ' ' } else { c }).collect();
+    if at > chars.len() { return None; }
+    let breaks = |c: &char| matches!(c, '\n' | '\r');
+    let number = 1 + chars[..at].iter().enumerate()
+        .filter(|(i, c)| **c == '\n' || **c == '\r' && chars.get(i + 1) != Some(&'\n'))
+        .count();
+    let mut begin = chars[..at].iter().rposition(breaks).map_or(0, |i| i + 1);
+    let mut end = chars[at..].iter().position(breaks).map_or(chars.len(), |i| at + i);
+    // Screen column of every character boundary.
+    let mut columns = vec![0; chars.len() + 1];
+    for (i, c) in chars.iter().enumerate() {
+        columns[i + 1] = columns[i] + UnicodeWidthChar::width(*c).unwrap_or(0);
+    }
+    let (mut cut_left, mut cut_right) = (false, false);
+    if columns[end] - columns[begin] > SHOWN {
+        if columns[begin] + SHOWN < columns[at] + RIGHT {
+            while columns[at] + RIGHT < columns[end] { end -= 1; cut_right = true; }
+            while columns[end] - columns[begin] > SHOWN { begin += 1; cut_left = true; }
+        } else {
+            while columns[end] - columns[begin] > SHOWN { end -= 1; cut_right = true; }
+        }
+    }
+    let dots = |cut: bool| if cut { "..." } else { "" };
+    let prefix = format!("LINE {number}: {}", dots(cut_left));
+    let caret = prefix.len() + columns[at].saturating_sub(columns[begin]);
+    let shown: String = chars[begin..end].iter().collect();
+    Some((format!("{prefix}{shown}{}", dots(cut_right)), caret))
 }
 
 /// JSON form of one executed statement (success or error).
@@ -182,8 +308,24 @@ mod tests {
 
     #[test]
     fn caret_tracks_multiline_character_position() {
-        assert_eq!(caret_line("SELECT\n  λx", 10), Some(("  λx".to_string(), "  ".to_string())));
-        assert_eq!(caret_line("abc", 0), None);
+        assert_eq!(position_lines("SELECT\n  λx", 10), Some(("LINE 2:   λx".to_string(), 10)));
+        assert_eq!(position_lines("abc", 0), None);
+    }
+
+    // libpq shows a tab as one space and counts wide characters as two columns.
+    #[test]
+    fn caret_follows_shown_columns() {
+        assert_eq!(position_lines("\tx", 2), Some(("LINE 1:  x".to_string(), 9)));
+        assert_eq!(position_lines("日本x", 3), Some(("LINE 1: 日本x".to_string(), 12)));
+        assert_eq!(position_lines("e\u{301}x", 3), Some(("LINE 1: e\u{301}x".to_string(), 9)));
+    }
+
+    #[test]
+    fn long_lines_are_cut_around_the_position() {
+        let sql = format!("{}nope{}", "a".repeat(70), "b".repeat(40));
+        let (line, caret) = position_lines(&sql, 71).unwrap_or_default();
+        assert_eq!(line, format!("LINE 1: ...{}nope{}...", "a".repeat(50), "b".repeat(6)));
+        assert_eq!(caret, 61);
     }
 }
 

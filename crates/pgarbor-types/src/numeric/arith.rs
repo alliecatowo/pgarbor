@@ -384,7 +384,8 @@ fn round_or_trunc(a: &Numeric, s: i32, half_up: bool) -> Result<Numeric> {
             if t < 0 && t < -(digit_count(&i) - sc) {
                 return Ok(Numeric::from_i64(0));
             }
-            let t = if t < 0 { t } else { t.min(i64::from(MAX_RESULT_SCALE)) };
+            // PG numeric_round and numeric_trunc clamp the scale to NUMERIC_DSCALE_MAX (not the result-scale clamp).
+            let t = if t < 0 { t } else { t.min(super::NUMERIC_MAX_DSCALE) };
             let r = rescale_int(&i, sc, t, half_up);
             if t < 0 {
                 mk(r * pow10(-t), 0)

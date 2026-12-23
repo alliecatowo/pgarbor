@@ -508,6 +508,12 @@ pub fn key_names(env: &CatalogEnv, rel: &Relation) -> Vec<String> {
         .collect()
 }
 
+/// Whether the whole text is one parenthesized group, such as `(a + 1)`: it is already an operand, so
+/// it is not wrapped again (the same test as a call's argument list, which ends at its last token).
+fn is_parenthesized(sql: &str) -> bool {
+    sql.starts_with('(') && is_function_call(&format!("f{sql}"))
+}
+
 /// A plain function call is already a tightly binding SQL operand. Compound expressions can end in
 /// a function call as well; check that the opening call parenthesis matches the very last token.
 fn is_function_call(sql: &str) -> bool {
@@ -652,6 +658,11 @@ fn list_match(env: &CatalogEnv, k: &KeyText, values: &[&str]) -> Result<String> 
     let eq = k.operator(env, 3)?;
     Ok(match consts.as_slice() {
         [one] => format!("({} {eq} {one})", k.operand),
+        // PG `make_partition_op_expr`: an array-typed key compares each value on its own (an OR of equalities).
+        _ if pgarbor_types::registry::is_array_type(env, k.ty.oid) => {
+            let terms: Vec<String> = consts.iter().map(|c| format!("({} {eq} {c})", k.operand)).collect();
+            format!("({})", terms.join(" OR "))
+        }
         _ => format!("({} {eq} ANY (ARRAY[{}]))", k.operand, consts.join(", ")),
     })
 }
@@ -734,7 +745,7 @@ fn partition_terms(env: &CatalogEnv, parent: Oid, child: Oid, out: &mut Vec<Stri
             None => {
                 let expr = exprs.next().ok_or_else(|| PgError::internal("too few partition expressions"))?;
                 let sql = env.print_stored(TextOwner::Relation(parent), expr, PrintStyle::default())?;
-                if is_function_call(&sql) {
+                if is_function_call(&sql) || is_parenthesized(&sql) {
                     sql.into_owned()
                 } else {
                     format!("({sql})")

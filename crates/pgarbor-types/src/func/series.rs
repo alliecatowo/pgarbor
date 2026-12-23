@@ -159,15 +159,13 @@ impl Iterator for NumSeries {
             self.done = true;
             return None;
         }
-        // Compute the increment before emitting, so an overflow error replaces the row (as in PG).
-        let next = match arith::add(&self.cur, &self.step) {
-            Ok(n) => n,
-            Err(e) => {
-                self.done = true;
-                return Some(Err(e));
-            }
-        };
-        let value = std::mem::replace(&mut self.cur, next);
+        // PG emits `current`, then adds the step with `add_var`, which does not check the numeric range. A sum
+        // beyond the range lies past `stop` (which is in range), so the series ends with it: no error is raised.
+        let value = self.cur.clone();
+        match arith::add(&self.cur, &self.step) {
+            Ok(next) => self.cur = next,
+            Err(_) => self.done = true,
+        }
         Some(Ok(Datum::Numeric(value)))
     }
 }
@@ -340,6 +338,7 @@ mod tests {
     const GS_INT8_2: u32 = 1069;
     const GS_INT8_3: u32 = 1068;
     const GS_NUMERIC_2: u32 = 3260;
+    const GS_NUMERIC_3: u32 = 3259;
     const GS_TIMESTAMP: u32 = 938;
     const GS_TIMESTAMPTZ: u32 = 939;
     const GS_TIMESTAMPTZ_ZONE: u32 = 6274;
@@ -410,6 +409,15 @@ mod tests {
     fn numeric_fractional_start() {
         let rows = collect(GS_NUMERIC_2, &[Datum::Numeric(num("1.5")), Datum::Numeric(num("3"))]).unwrap();
         assert_eq!(rows, vec![Datum::Numeric(num("1.5")), Datum::Numeric(num("2.5"))]);
+    }
+
+    #[test]
+    fn numeric_series_ends_before_the_range_limit_without_error() {
+        // PG regress numeric: the step past the last value (10^131072) is not a range error; four rows come back.
+        let big = |m: &str| Datum::Numeric(num(&format!("{m}{}", "0".repeat(131071))));
+        let step = Datum::Numeric(num(&format!("1{}", "0".repeat(131071))));
+        let rows = collect(GS_NUMERIC_3, &[big("6"), big("9"), step]).unwrap();
+        assert_eq!(rows.len(), 4);
     }
 
     #[test]

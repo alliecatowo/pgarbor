@@ -5,7 +5,7 @@
 //! 1. **Namespaces**: insert the builtin schemas from `builtin::NAMESPACES` EXCEPT `public` (2200)
 //!    as `Namespace{oid, name, owner, acl: parse_acl_text(acl)}`; then every `data.namespaces`
 //!    entry (persisted `public` included). `namespace_by_name` maps name → oid.
-//! 2. **Roles**: builtin `builtin::ROLES` except `postgres` (10) as `Role` (password None,
+//! 2. **Roles**: builtin `builtin::ROLES` except `postgres` (10) when the data has it, as `Role` (password None,
 //!    valid_until None, config empty), then `data.roles`. `role_by_name`.
 //! 3. **Databases**: builtin `builtin::DATABASES` except `postgres` (5) as `Database`
 //!    (acl parsed, locale from the row, config empty), then `data.databases`. `database_by_name`.
@@ -143,8 +143,10 @@ impl CatalogSnapshot {
             idx.namespace_by_name.insert(n.name.clone(), n.oid);
         }
 
-        // 2. roles
-        for r in builtin::ROLES.iter().filter(|r| r.oid != builtin::BOOTSTRAP_SUPERUSER) {
+        // 2. roles. The bootstrap superuser is a row of the data; a database whose data holds no row for it still
+        // knows it as its builtin default (roles are cluster-wide, so every session connects as one).
+        let data_has_bootstrap = data.roles.contains_key(&builtin::BOOTSTRAP_SUPERUSER);
+        for r in builtin::ROLES.iter().filter(|r| r.oid != builtin::BOOTSTRAP_SUPERUSER || !data_has_bootstrap) {
             idx.roles.insert(
                 r.oid,
                 Role {
@@ -630,6 +632,14 @@ mod tests {
     fn acl_unknown_role() {
         let e = parse_acl_text(Some("{nobody=r/postgres}"), &roles).unwrap_err();
         assert_eq!(e.message, "unknown role \"nobody\" in builtin acl");
+    }
+
+    #[test]
+    fn bootstrap_superuser_is_known_without_its_data_row() {
+        // A database other than "postgres" holds no row for the bootstrap superuser: its builtin default still answers.
+        let s = CatalogSnapshot::build(CatalogVersion::ZERO, CatalogData::default()).unwrap();
+        let role = s.role_by_name("postgres").expect("bootstrap superuser");
+        assert_eq!((role.oid, role.superuser), (10, true));
     }
 
     #[test]

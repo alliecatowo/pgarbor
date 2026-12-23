@@ -93,6 +93,7 @@ pub fn plan_options(g: &GucTable) -> Result<PlanOptions> {
     Ok(PlanOptions {
         enable_seqscan: bool_setting(g, "enable_seqscan")?,
         enable_indexscan: bool_setting(g, "enable_indexscan")?,
+        enable_self_join_elimination: bool_setting(g, "enable_self_join_elimination")?,
         enable_indexonlyscan: bool_setting(g, "enable_indexonlyscan")?,
         enable_bitmapscan: bool_setting(g, "enable_bitmapscan")?,
         enable_tidscan: bool_setting(g, "enable_tidscan")?,
@@ -121,6 +122,22 @@ pub fn row_security(g: &GucTable) -> Result<bool> {
 /// `check_function_bodies`.
 pub fn check_function_bodies(g: &GucTable) -> Result<bool> {
     bool_setting(g, "check_function_bodies")
+}
+
+/// A PL/pgSQL extra-check list GUC (`plpgsql.extra_errors`, `plpgsql.extra_warnings`) as bits of
+/// `CatalogEnv::XCHECK_*`; `all` names every check. An unset or unreadable list checks nothing.
+pub fn plpgsql_extra_checks(g: &GucTable, name: &str) -> u8 {
+    use pgarbor_catalog::CatalogEnv;
+    let Ok(text) = g.show(name) else { return 0 };
+    text.split(',').fold(0, |bits, key| {
+        bits | match key.trim().to_ascii_lowercase().as_str() {
+            "all" => CatalogEnv::XCHECK_SHADOWVAR | CatalogEnv::XCHECK_TOOMANYROWS | CatalogEnv::XCHECK_STRICTMULTIASSIGNMENT,
+            "shadowed_variables" => CatalogEnv::XCHECK_SHADOWVAR,
+            "too_many_rows" => CatalogEnv::XCHECK_TOOMANYROWS,
+            "strict_multi_assignment" => CatalogEnv::XCHECK_STRICTMULTIASSIGNMENT,
+            _ => 0,
+        }
+    })
 }
 
 /// `icu_validation_level`: how to report a doubtful ICU locale, `None` = not at all.

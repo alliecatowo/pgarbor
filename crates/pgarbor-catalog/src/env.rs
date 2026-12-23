@@ -27,6 +27,11 @@ pub struct CatalogEnv {
     check_function_bodies: bool,
     /// The `icu_validation_level` GUC; `None` = `disabled`.
     icu_validation_level: Option<Severity>,
+    /// `plpgsql.extra_errors` and `plpgsql.extra_warnings` as bits (`CatalogEnv::XCHECK_*`).
+    plpgsql_extra_errors: u8,
+    plpgsql_extra_warnings: u8,
+    /// The output GUCs (DateStyle, TimeZone, ...) that printed definitions re-bind and print with.
+    io_config: pgarbor_types::IoConfig,
     /// Non-empty while re-binding stored text (`stored_names`).
     pub(crate) stored: crate::stored_names::NameFrames,
     /// Conversions recorded by the stored expressions being re-bound, innermost last.
@@ -152,6 +157,9 @@ impl CatalogEnv {
             row_security: true,
             check_function_bodies: true,
             icu_validation_level: Some(Severity::Warning),
+            plpgsql_extra_errors: 0,
+            plpgsql_extra_warnings: 0,
+            io_config: pgarbor_types::IoConfig::default(),
             stored: Default::default(),
             stored_casts: Default::default(),
             pending: Default::default(),
@@ -243,6 +251,40 @@ impl CatalogEnv {
         // The owner of the database holds the privileges of `pg_database_owner`.
         self.resolve_path();
         self
+    }
+
+    /// PL/pgSQL extra checks PG `plpgsql_extra_errors` / `plpgsql_extra_warnings` name (bits of the consts).
+    pub const XCHECK_SHADOWVAR: u8 = 1 << 1;
+    pub const XCHECK_TOOMANYROWS: u8 = 1 << 2;
+    pub const XCHECK_STRICTMULTIASSIGNMENT: u8 = 1 << 3;
+
+    /// Same env with the `plpgsql.extra_errors` and `plpgsql.extra_warnings` checks.
+    pub fn with_plpgsql_extra_checks(mut self, errors: u8, warnings: u8) -> CatalogEnv {
+        self.plpgsql_extra_errors = errors;
+        self.plpgsql_extra_warnings = warnings;
+        self
+    }
+
+    /// The checks of `plpgsql.extra_errors` (raised as errors).
+    pub fn plpgsql_extra_errors(&self) -> u8 {
+        self.plpgsql_extra_errors
+    }
+
+    /// The checks of `plpgsql.extra_warnings` (raised as warnings).
+    pub fn plpgsql_extra_warnings(&self) -> u8 {
+        self.plpgsql_extra_warnings
+    }
+
+    /// The session's output settings: a definition printed for this environment is bound and printed
+    /// with them (PG prints a stored parse tree through the reading session's output functions).
+    pub fn with_io_config(mut self, io: pgarbor_types::IoConfig) -> CatalogEnv {
+        self.io_config = io;
+        self
+    }
+
+    /// The output settings of [`CatalogEnv::with_io_config`].
+    pub fn io_config(&self) -> &pgarbor_types::IoConfig {
+        &self.io_config
     }
 
     /// Same env with the `icu_validation_level` setting (`None` = `disabled`).

@@ -165,7 +165,7 @@ pub(crate) fn in_order(st: &PlannerState, policies: &[Policy], quals: Vec<BoundE
             let cost = per_row(env, &st.subplans, &q);
             let level = policies.iter().find(|p| p.qual == q).map_or(u32::MAX, |p| p.level);
             // A cheap one that leaks nothing need not wait for its level.
-            let level = if !policies.is_empty() && cost < 10.0 && leakproof(env, &q) { 0 } else { level };
+            let level = if st.row_secured && cost < 10.0 && leakproof(env, &q) { 0 } else { level };
             (level, cost, q)
         })
         .collect();
@@ -175,6 +175,7 @@ pub(crate) fn in_order(st: &PlannerState, policies: &[Policy], quals: Vec<BoundE
 
 /// The conditions of a scan from its row security conditions, one for each security level.
 pub(crate) fn policies(st: &mut PlannerState, levels: Vec<BoundExpr>) -> Result<Vec<Policy>> {
+    st.row_secured |= !levels.is_empty();
     let mut out = Vec::new();
     for (level, qual) in (0..).zip(levels) {
         let quals = simplify_quals(st, split_conjuncts(qual))?;

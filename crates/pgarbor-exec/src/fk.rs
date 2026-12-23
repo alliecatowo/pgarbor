@@ -919,11 +919,32 @@ fn referenced_row_exists(
     } else {
         index_maint::lookup_unique(ex, idx, &probe)?
     };
+    // A row the transaction snapshot shows is locked like any other, so that a concurrent delete of
+    // it waits, and one that committed since the snapshot is a serialization failure.
+    let found = match partitioned && !renews {
+        true => match index_maint::lookup_unique(ex, idx, &probe)? {
+            None => found,
+            visible => return lock_referenced(ex, ref_td, fk, ref_types, probe_ref, visible),
+        },
+        false => found,
+    };
     if partitioned && !renews {
         let Some(rowid) = found else { return Ok(false) };
         let Some(img) = share_row(ex, ref_td, rowid, true)? else { return Ok(false) };
         return key_matches(&ex.cx.se.env, &img, &fk.ref_cols, ref_types, probe_ref);
     }
+    lock_referenced(ex, ref_td, fk, ref_types, probe_ref, found)
+}
+
+/// `SELECT ... FOR KEY SHARE` of the referenced row found, and whether it still has the key.
+fn lock_referenced(
+    ex: &mut Executor,
+    ref_td: &TableDesc,
+    fk: &FkDesc,
+    ref_types: &[TypeId],
+    probe_ref: &[Datum],
+    found: Option<u64>,
+) -> Result<bool> {
     Ok(match found {
         None => false,
         Some(rowid) => match rowstore::lock_row_for_select(ex, ref_td, rowid, LockMode::ForKeyShare, WaitPolicy::Block)

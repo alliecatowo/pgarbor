@@ -140,14 +140,21 @@ fn bind_stored_default(b: &mut Binder<'_>, sd: &StoredExpr, ty: Oid) -> Result<B
 }
 
 /// Compile the body of a PL/pgSQL routine (PG `plpgsql_validator`).
-pub(super) fn check_plpgsql_body(b: &Binder<'_>, f: &Function) -> Result<()> {
+pub(super) fn check_plpgsql_body(b: &mut Binder<'_>, f: &Function) -> Result<()> {
     check_plpgsql(b, &Routine::validated(f), &f.body)
 }
 
-fn check_plpgsql(b: &Binder<'_>, routine: &Routine, body: &str) -> Result<()> {
+fn check_plpgsql(b: &mut Binder<'_>, routine: &Routine, body: &str) -> Result<()> {
     let cx = Compile { env: b.env, routine, check_syntax: b.env.check_function_bodies() };
     match compile_body(body, &cx) {
-        Ok(_) => Ok(()),
+        Ok(f) => {
+            // The warnings of plpgsql.extra_warnings are sent by the validator (PG `plpgsql_validator`).
+            for w in f.warnings {
+                let n = w.report(body, &routine.name, Some(b.src.text())).with_severity(pgarbor_common::Severity::Warning);
+                b.notice(n);
+            }
+            Ok(())
+        }
         Err(e) => Err(e.report(body, &routine.name, Some(b.src.text()))),
     }
 }

@@ -135,7 +135,7 @@ impl<'a> CatalogTxn<'a> {
     pub fn description_key_for(addr: &ObjectAddress) -> Option<DescriptionKey> {
         let classoid = match addr.class {
             ObjClass::Relation | ObjClass::Type | ObjClass::Proc | ObjClass::Namespace | ObjClass::Constraint
-            | ObjClass::Role | ObjClass::Database | ObjClass::Trigger | ObjClass::EventTrigger | ObjClass::Publication
+            | ObjClass::Role | ObjClass::Database | ObjClass::Trigger | ObjClass::EventTrigger | ObjClass::Publication | ObjClass::Subscription
             | ObjClass::Conversion | ObjClass::Rewrite | ObjClass::Policy | ObjClass::AccessMethod
             | ObjClass::TsConfig | ObjClass::TsDictionary | ObjClass::Language | ObjClass::ForeignDataWrapper
             | ObjClass::ForeignServer | ObjClass::Tablespace | ObjClass::Statistic => addr.class.classid(),
@@ -269,9 +269,12 @@ impl<'a> CatalogTxn<'a> {
                     ExtObject::Language(l) => l.owner,
                     ExtObject::EventTrigger(t) => t.owner,
                     ExtObject::Publication(p) => p.owner,
+                    ExtObject::Subscription(s) => s.owner,
                     ExtObject::ForeignDataWrapper(w) => w.owner,
                     ExtObject::ForeignServer(s) => s.owner,
-                    ExtObject::Aggregate(_)
+                    ExtObject::PublicationRel(_)
+                    | ExtObject::PublicationSchema(_)
+                    | ExtObject::Aggregate(_)
                     | ExtObject::Cast(_)
                     | ExtObject::Statistic(_)
                     | ExtObject::Transform(_)
@@ -368,6 +371,15 @@ impl<'a> CatalogTxn<'a> {
                     if object.class == ObjClass::Relation && snapshot.index(object.oid).is_some() {
                         continue;
                     }
+                    // A composite type's row goes with its relation: PG performDeletion of the pg_type
+                    // row finds the INTERNAL dependency on the relation and deletes that instead.
+                    let object = match object.class {
+                        ObjClass::Type => snapshot
+                            .user_relations()
+                            .find(|r| r.kind == RelKind::CompositeType && r.rowtype == object.oid)
+                            .map_or(object, |r| ObjectAddress::relation(r.oid)),
+                        _ => object,
+                    };
                     targets.insert(object.whole());
                 }
             }

@@ -847,13 +847,27 @@ fn view_routine_usage(ctx: &ScanContext) -> Result<Vec<Row>> {
 }
 
 /// `routine_table_usage`: tables a user routine depends on (any column or whole-table reference).
+/// Per routine: the objects it depends on through NORMAL edges (PG `pg_depend` rows with classid
+/// pg_proc and deptype 'n'): body references and parameter defaults. Built once per view.
+fn routine_references(snap: &CatalogSnapshot) -> Result<std::collections::HashMap<Oid, Vec<crate::model::ObjectAddress>>> {
+    let graph = crate::depend::DepGraph::build(snap)?;
+    let mut map: std::collections::HashMap<Oid, Vec<crate::model::ObjectAddress>> = std::collections::HashMap::new();
+    for e in graph.entries() {
+        if e.dependent.class == ObjClass::Proc && e.deptype == crate::model::DepType::Normal {
+            map.entry(e.dependent.oid).or_default().push(e.referenced);
+        }
+    }
+    Ok(map)
+}
+
 fn routine_table_usage(ctx: &ScanContext) -> Result<Vec<Row>> {
     let sc = Scan::new(ctx)?;
+    let refs = routine_references(sc.snap)?;
     let mut t: Vec<Vec<String>> = Vec::new();
     for f in sc.snap.data().functions.values() {
         let Some(fns) = sc.nsp(f.namespace) else { continue };
         let spec = name_concat_oid(&f.name, f.oid);
-        for dep in &f.depends_on {
+        for dep in refs.get(&f.oid).into_iter().flatten() {
             if dep.class != ObjClass::Relation {
                 continue;
             }
@@ -881,11 +895,12 @@ fn routine_table_usage(ctx: &ScanContext) -> Result<Vec<Row>> {
 /// `routine_column_usage`: columns a user routine depends on; dropped columns are skipped.
 fn routine_column_usage(ctx: &ScanContext) -> Result<Vec<Row>> {
     let sc = Scan::new(ctx)?;
+    let refs = routine_references(sc.snap)?;
     let mut t: Vec<Vec<String>> = Vec::new();
     for f in sc.snap.data().functions.values() {
         let Some(fns) = sc.nsp(f.namespace) else { continue };
         let spec = name_concat_oid(&f.name, f.oid);
-        for dep in &f.depends_on {
+        for dep in refs.get(&f.oid).into_iter().flatten() {
             if dep.class != ObjClass::Relation || dep.sub_id <= 0 {
                 continue;
             }
@@ -918,11 +933,12 @@ fn routine_column_usage(ctx: &ScanContext) -> Result<Vec<Row>> {
 /// `routine_sequence_usage`: sequences a user routine depends on, owner-visible.
 fn routine_sequence_usage(ctx: &ScanContext) -> Result<Vec<Row>> {
     let sc = Scan::new(ctx)?;
+    let refs = routine_references(sc.snap)?;
     let mut t: Vec<Vec<String>> = Vec::new();
     for f in sc.snap.data().functions.values() {
         let Some(fns) = sc.nsp(f.namespace) else { continue };
         let spec = name_concat_oid(&f.name, f.oid);
-        for dep in &f.depends_on {
+        for dep in refs.get(&f.oid).into_iter().flatten() {
             if dep.class != ObjClass::Relation {
                 continue;
             }
@@ -951,6 +967,7 @@ fn routine_sequence_usage(ctx: &ScanContext) -> Result<Vec<Row>> {
 /// function or procedure (prokind f/p) owned by a visible role.
 fn routine_routine_usage(ctx: &ScanContext) -> Result<Vec<Row>> {
     let sc = Scan::new(ctx)?;
+    let refs = routine_references(sc.snap)?;
     let mut t: Vec<Vec<String>> = Vec::new();
     for f in sc.snap.data().functions.values() {
         if !matches!(f.kind, FuncKind::Function | FuncKind::Procedure) {
@@ -958,7 +975,7 @@ fn routine_routine_usage(ctx: &ScanContext) -> Result<Vec<Row>> {
         }
         let Some(fns) = sc.nsp(f.namespace) else { continue };
         let spec = name_concat_oid(&f.name, f.oid);
-        for dep in &f.depends_on {
+        for dep in refs.get(&f.oid).into_iter().flatten() {
             if dep.class != ObjClass::Proc {
                 continue;
             }

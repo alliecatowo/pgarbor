@@ -397,6 +397,15 @@ fn bind_partition_expr(
             return Ok(PartitionKeyItemSpec { collation, ..PartitionKeyItemSpec::column(name) });
         }
     }
+    // PG `CheckAttributeType` with CHKATYPE_IS_PARTKEY: a pseudo-type key (record, unknown) is refused first.
+    // A whole-row reference has its table's composite type in PG, not record, so it is not refused here.
+    let whole_row = bound.any(&mut |x| matches!(&x.kind, ExprKind::Column(c) if c.levels_up == 0 && c.attnum == 0));
+    if !whole_row && pgarbor_types::TypeEnv::type_info(b.env, bound.ty.oid).is_some_and(|t| t.typtype == b'p') {
+        return Err(PgError::new(
+            SqlState::INVALID_TABLE_DEFINITION,
+            format!("partition key column {number} has pseudo-type {}", b.type_name(bound.ty)),
+        ));
+    }
     let collation = super::order::table_expr_collation(b, &bound, collation_of)?;
     if inlined_volatility(b, &bound)? != Volatility::Immutable {
         return Err(invalid("functions in partition key expression must be marked IMMUTABLE"));
@@ -570,8 +579,8 @@ pub(super) fn bind_partition_bound(b: &mut Binder, parent: &Relation, fv: &ForVa
                     "TO must specify exactly one value per partitioning column",
                 ));
             }
-            let lower = range_values(b, from, &types, &names)?;
-            let upper = range_values(b, to, &types, &names)?;
+            let lower = range_values(b, from, &types, &names, &positions.lower)?;
+            let upper = range_values(b, to, &types, &names, &positions.upper)?;
             PartitionBound::Range { lower, upper }
         }
     };
@@ -585,7 +594,14 @@ fn wrong_strategy(strategy: u8) -> PgError {
     )
 }
 
-fn range_values(b: &mut Binder, vals: &[PartitionBoundValue], types: &[TypeId], names: &[String]) -> Result<Vec<RangeValue>> {
+/// `positions` are the error cursors of the bound's items (PG `parser_errposition` on the datum).
+fn range_values(
+    b: &mut Binder,
+    vals: &[PartitionBoundValue],
+    types: &[TypeId],
+    names: &[String],
+    positions: &[Option<u32>],
+) -> Result<Vec<RangeValue>> {
     let mut out = Vec::with_capacity(vals.len());
     for (i, v) in vals.iter().enumerate() {
         out.push(match v {
@@ -605,7 +621,8 @@ fn range_values(b: &mut Binder, vals: &[PartitionBoundValue], types: &[TypeId], 
     }
     // validateInfiniteBounds
     let mut kind = 0u8;
-    for v in &out {
+    for (i, v) in out.iter().enumerate() {
+        let at = positions.get(i).copied().flatten();
         let k = match v {
             RangeValue::Value(_) => 0,
             RangeValue::MinValue => 1,
@@ -616,8 +633,14 @@ fn range_values(b: &mut Binder, vals: &[PartitionBoundValue], types: &[TypeId], 
         }
         match kind {
             0 => kind = k,
-            2 => return Err(PgError::new(SqlState::DATATYPE_MISMATCH, "every bound following MAXVALUE must also be MAXVALUE")),
-            _ => return Err(PgError::new(SqlState::DATATYPE_MISMATCH, "every bound following MINVALUE must also be MINVALUE")),
+            2 => {
+                let err = PgError::new(SqlState::DATATYPE_MISMATCH, "every bound following MAXVALUE must also be MAXVALUE");
+                return Err(diag::with_position(err, at));
+            }
+            _ => {
+                let err = PgError::new(SqlState::DATATYPE_MISMATCH, "every bound following MINVALUE must also be MINVALUE");
+                return Err(diag::with_position(err, at));
+            }
         }
     }
     Ok(out)

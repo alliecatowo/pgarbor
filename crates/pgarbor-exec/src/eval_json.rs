@@ -200,10 +200,12 @@ fn select(e: &SqlJsonExpr, strict: bool, found: Found) -> Result<Selected> {
             return Ok(Selected::Value(Some(Item::owned(Jsonb::Array(array)))));
         }
         if many {
-            return Err(PgError::new(
-                SqlState(*b"22034"),
-                format!("JSON path expression in JSON_QUERY must return single item when no wrapper is requested{of_column}"),
-            )
+            // PG jsonpath_exec.c: a named column (JSON_TABLE) gets its own wording.
+            let message = match &e.column {
+                Some(c) => format!("JSON path expression for column \"{c}\" must return single item when no wrapper is requested"),
+                None => "JSON path expression in JSON_QUERY must return single item when no wrapper is requested".to_string(),
+            };
+            return Err(PgError::new(SqlState(*b"22034"), message)
             .with_hint("Use the WITH WRAPPER clause to wrap SQL/JSON items into an array."));
         }
         return Ok(Selected::Value(items.first().map(owned)));
@@ -325,6 +327,8 @@ fn on_behavior(
     };
     // A constant behavior value the returning type cannot hold names the clause.
     let written = match behavior {
+        // An EXISTS column's default ON ERROR / ON EMPTY is FALSE (PG `transformJsonBehavior`).
+        None if e.op == SqlJsonOp::Exists => "FALSE",
         Some(JsonBehavior::Null) | None => "NULL",
         Some(JsonBehavior::True) => "TRUE",
         Some(JsonBehavior::False) => "FALSE",
@@ -352,16 +356,29 @@ fn default_value(ex: &mut Executor, e: &SqlJsonExpr, empty: bool, d: &BoundExpr,
         };
         return coerce_item(ex, e, Some(Item::Json(Cow::Owned(json))), row).map_err(|err| coercion_error(err, empty, "DEFAULT"));
     }
-    // PG folds every other coercion of a constant while planning, so its error is raised as it is, and a
-    // null that a domain refuses is too. A CHECK constraint of a domain is met only here.
-    eval(ex, d, row).map_err(|err| match d.kind {
-        ExprKind::Cast(_) | ExprKind::CoerceToDomain(_) if err.sqlstate == SqlState::CHECK_VIOLATION => {
-            coercion_error(err, empty, "DEFAULT")
-        }
-        _ => err,
+    let value = eval(ex, d, row);
+    // With ERROR ON ERROR nothing here is a soft error. Otherwise PG `transformJsonBehavior` coerces a boolean
+    // default at run time (`json_populate_type`) unless the type is integer, and a domain is checked at run
+    // time too (a null it refuses as well); their errors name the clause. Any other cast is planned, and its
+    // error is raised as it is.
+    if matches!(e.on_error, Some(JsonBehavior::Error)) {
+        return value;
+    }
+    value.map_err(|err| {
+        let runtime = match &d.kind {
+            ExprKind::CoerceToDomain(_) => true,
+            ExprKind::Cast(c) => {
+                let env: &dyn TypeEnv = &ex.cx.se.env;
+                err.sqlstate == SqlState::CHECK_VIOLATION
+                    || (c.arg.ty.oid == oids::BOOL && pgarbor_types::registry::base_type(env, d.ty.oid) != oids::INT4)
+            }
+            _ => false,
+        };
+        if runtime { coercion_error(err, empty, "DEFAULT") } else { err }
     })
 }
 
+/// A bound expression that is the NULL constant (possibly under a cast).
 /// The error of a behavior value that does not coerce to the returning type.
 fn coercion_error(err: PgError, empty: bool, written: &str) -> PgError {
     if !catchable(&err) {

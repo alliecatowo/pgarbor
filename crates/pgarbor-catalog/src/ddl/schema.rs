@@ -78,7 +78,7 @@ pub fn check_database_size_access(snap: &CatalogSnapshot, database: Oid, role: O
     }
 }
 
-pub(super) fn check_database_create(snap: &CatalogSnapshot, graph: &RoleGraph, database: Oid, role: Oid) -> Result<()> {
+pub(crate) fn check_database_create(snap: &CatalogSnapshot, graph: &RoleGraph, database: Oid, role: Oid) -> Result<()> {
     let db = snap.database(database).ok_or_else(|| crate::errors::cache_lookup_failed("database", database))?;
     let acl = effective_acl(AclObject::Database, db.owner, db.acl.as_ref())?;
     if has_privilege(graph, role, db.owner, &acl, acl_mode::CREATE)? {

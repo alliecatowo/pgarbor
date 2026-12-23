@@ -66,3 +66,16 @@ fn constructor_edge_forms_bind_and_survive_reopening() {
     assert_eq!(c.rows("main", "SELECT x FROM w"), json!([[1]]));
     sqlstate(c.sql("main", "SELECT * FROM json_table('[]', '$' COLUMNS (x int PATH '$',)) j"), "42601");
 }
+
+#[test]
+fn a_function_may_return_an_undefined_type_which_becomes_a_shell() {
+    // PG: CREATE FUNCTION ... RETURNS my_str makes a shell with NOTICE `type "my_str" is not yet defined`,
+    // and a later function may take that shell as an argument (NOTICE `argument type my_str is only a shell`).
+    let c = Cli::new();
+    c.init();
+    json_ok(c.sql("main", "CREATE FUNCTION my_in(cstring) RETURNS my_str AS 'textin' LANGUAGE internal IMMUTABLE STRICT"));
+    json_ok(c.sql("main", "CREATE FUNCTION my_out(my_str) RETURNS cstring AS 'textout' LANGUAGE internal IMMUTABLE STRICT"));
+    json_ok(c.sql("main", "CREATE FUNCTION bad_in(cstring) RETURNS no_such_type AS 'textin' LANGUAGE internal"));
+    // Only an internal or C function may create a shell; for SQL the undefined name is an error.
+    sqlstate(c.sql("main", "CREATE FUNCTION sql_in(cstring) RETURNS my_bad_type AS 'SELECT 1' LANGUAGE sql"), "42704");
+}
