@@ -19,7 +19,7 @@ use std::sync::OnceLock;
 
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::cast::lookup::is_binary_coercible;
-use pgarbor_types::{contrib, keycodec};
+use pgarbor_types::{contrib, keycodec, range, registry};
 use pgarbor_types::{TypeEnv, TypeId};
 
 use crate::builtin;
@@ -208,7 +208,8 @@ pub fn default_opclass_of(env: &CatalogEnv, type_oid: Oid, am: Oid) -> Option<Oi
     if let Some(c) = user().find(|c| c.input_type == t) {
         return Some(c.oid);
     }
-    builtin_default(env, t, am).or_else(|| {
+    let declared = |intype| user().find(|c| c.input_type == intype).map(|c| c.oid);
+    default_by_kind(env, t, |intype| builtin_default_for(am, intype).or_else(|| declared(intype))).or_else(|| {
         let mut fits = user().filter(|c| is_binary_coercible(env, t, c.input_type).unwrap_or(false));
         // Several candidates and none of them exact: PostgreSQL picks none.
         let first = fits.next()?;
@@ -216,16 +217,25 @@ pub fn default_opclass_of(env: &CatalogEnv, type_oid: Oid, am: Oid) -> Option<Oi
     })
 }
 
+/// The class whose functions compare and hash `type_oid` outside the indexes: the builtin default, or
+/// the declared one of a type that has no builtin class.
+pub fn type_opclass(env: &CatalogEnv, type_oid: Oid, am: Oid) -> Option<Oid> {
+    builtin_default(env, type_oid, am).or_else(|| default_opclass_of(env, type_oid, am))
+}
+
 /// [`default_opclass_of`] among the builtin classes: the order that code outside the indexes knows.
+/// A user class never counts, however it is declared, because its functions may order differently.
 pub fn builtin_default(env: &CatalogEnv, type_oid: Oid, am: Oid) -> Option<Oid> {
+    default_by_kind(env, type_oid, |intype| builtin_default_for(am, intype))
+}
+
+fn builtin_default_for(am: Oid, intype: Oid) -> Option<Oid> {
+    builtin_opclass_rows().iter().find(|r| r.method == am && r.is_default && r.input_type == intype).map(|r| r.oid)
+}
+
+/// The class `find` has for `type_oid`, for the type it is binary-coercible to, or for its kind.
+fn default_by_kind(env: &CatalogEnv, type_oid: Oid, find: impl Fn(Oid) -> Option<Oid>) -> Option<Oid> {
     let t = pgarbor_types::registry::base_type(env, type_oid);
-    let find = |intype: Oid| {
-        let builtin = builtin_opclass_rows().iter().find(|r| r.method == am && r.is_default && r.input_type == intype);
-        builtin.map(|r| r.oid).or_else(|| {
-            let mut user = env.snapshot().user_opclasses();
-            user.find(|c| c.method == am && c.is_default && c.input_type == intype).map(|c| c.oid)
-        })
-    };
     if let Some(o) = find(t) {
         return Some(o);
     }
@@ -237,7 +247,7 @@ pub fn builtin_default(env: &CatalogEnv, type_oid: Oid, am: Oid) -> Option<Oid> 
         24 | 2202..=2206 | 4096 | 4089 | 3734 | 3769 | 4191 => Some(26),
         _ => None,
     };
-    if let Some(o) = coerced.and_then(find) {
+    if let Some(o) = coerced.and_then(&find) {
         return Some(o);
     }
     let info = env.type_info(t)?;
@@ -347,8 +357,8 @@ fn user_key_rule(env: &CatalogEnv, opclass: Oid) -> Option<KeyRule> {
                 Some(KeyRule::Compared)
             }
         }
-        // Values are equal exactly when their keys are.
-        IndexMethod::Hash if order.is_some() => Some(KeyRule::Hash),
+        // Only the class knows which values its operator calls equal, so its function hashes them, also
+        // for a type whose key encoding has an equality of its own.
         IndexMethod::Hash => Some(KeyRule::HashBy),
         // Every row with a key is read and the operator itself is rechecked.
         IndexMethod::Gist | IndexMethod::SpGist => Some(KeyRule::Scan),
@@ -387,6 +397,33 @@ pub fn is_extension_btree(env: &CatalogEnv, opclass: Oid) -> bool {
         && key_rule(env, opclass) == Some(KeyRule::Ordered)
 }
 
+/// 0A000 for a btree key whose entries would not be in the order of its collation: a range of them would
+/// miss rows, and a unique index would take values that are equal.
+pub fn require_key_order(env: &CatalogEnv, entry_collation: Oid, ty: TypeId) -> Result<()> {
+    if holds_split_ties(env, entry_collation, ty.oid) {
+        let what = "btree index on citext under a nondeterministic collation";
+        return Err(PgError::unimplemented("CAT-13", what));
+    }
+    Ok(())
+}
+
+/// Whether a value of type `oid` under `collation` holds one whose keys tell apart what its order calls
+/// equal. The fields of a composite value are each under the collation they were declared with.
+fn holds_split_ties(env: &CatalogEnv, collation: Oid, oid: Oid) -> bool {
+    let nondeterministic = env.collation_info(collation).is_some_and(|c| !c.deterministic);
+    if nondeterministic && keycodec::keys_split_ties(env, oid) {
+        return true;
+    }
+    let base = registry::base_type(env, oid);
+    match env.type_info(base) {
+        Some(info) if info.is_array() => holds_split_ties(env, collation, info.elem),
+        Some(info) if info.is_composite() => env.composite_fields(base).is_some_and(|fields| {
+            fields.iter().filter(|f| !f.dropped).any(|f| holds_split_ties(env, f.collation, f.type_id.oid))
+        }),
+        _ => range::range_subtype_of(env, base).is_some_and(|sub| holds_split_ties(env, collation, sub)),
+    }
+}
+
 /// The rule for a new index key of type `ty`, or 0A000 when the operator class or the key type has
 /// no implementation.
 pub fn require_key_rule(env: &CatalogEnv, opclass: Oid, ty: TypeId) -> Result<KeyRule> {
@@ -397,7 +434,12 @@ pub fn require_key_rule(env: &CatalogEnv, opclass: Oid, ty: TypeId) -> Result<Ke
                 r.name,
                 builtin::ACCESS_METHODS.iter().find(|a| a.oid == r.method).map(|a| a.name).unwrap_or("?")
             ),
-            None => match env.type_order(opclass_input_type(env, opclass).unwrap_or(0)) {
+            None => match env
+                .snapshot()
+                .user_opclass(opclass)
+                .filter(|c| c.method == IndexMethod::Btree.am_oid())
+                .and_then(|c| env.type_order(c.input_type))
+            {
                 Some(_) => format!("btree index on type {}", pgarbor_types::names::display_name(env, ty.oid)),
                 None => "index on a user-defined operator class".to_string(),
             },

@@ -634,6 +634,14 @@ fn token_bytes(src: &SourceMap, span: &Span) -> Result<(usize, usize)> {
     }
 }
 
+/// `toast` in any case, or quoted as exactly that.
+fn is_toast_namespace(t: &Token) -> bool {
+    matches!(t, Token::Word(w) if match w.quote_style {
+        None => w.value.eq_ignore_ascii_case("toast"),
+        Some(quote) => quote == '"' && w.value == "toast",
+    })
+}
+
 /// The storage parameters `toast.name` of CREATE TABLE's `WITH (..)` and of ALTER TABLE's `SET (..)` and
 /// `RESET (..)` actions (not of a parenthesis after those words in a query or an expression):
 /// sqlparser 0.63 takes only a plain name there, so the three tokens become one quoted name.
@@ -674,7 +682,7 @@ fn toast_storage_parameters(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
                     list_depth = None;
                 }
             }
-            Token::Period if list_depth == Some(depth) && k > 1 && word(k - 1).as_deref() == Some("TOAST") => {
+            Token::Period if list_depth == Some(depth) && k > 1 && is_toast_namespace(&toks[sig[k - 1]].token) => {
                 let starts_item = matches!(toks[sig[k - 2]].token, Token::LParen | Token::Comma);
                 if let (true, Some(&next)) = (starts_item, sig.get(k + 1)) {
                     if let Token::Word(name) = &toks[next].token {
@@ -1968,17 +1976,15 @@ pub(crate) fn bare_word(t: &Token) -> Option<String> {
 /// PostgreSQL accepts a signed constant as the length of `bit` and `varbit`, then rejects it with
 /// 22023 `length for type bit must be at least 1`. sqlparser 0.63 takes only an unsigned one, so a
 /// negative length becomes 0, which the type rejects with the same error. A schema-qualified name before
-/// `(-1)` may also call a function, so those are rewritten only when `qualified` is set.
-fn mark_negative_bit_length(toks: &[TokenWithSpan], qualified: bool) -> Vec<TokenWithSpan> {
+/// `(-1)` may also call a function, so it is rewritten only where [`names_a_type`] says it is a type.
+fn mark_negative_bit_length(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
     let mut out = toks.to_vec();
     for (i, t) in toks.iter().enumerate() {
         if !matches!(bare_word(&t.token).as_deref(), Some("BIT" | "VARBIT" | "VARYING")) {
             continue;
         }
-        let before = toks[..i].iter().rev().find(|t| !matches!(t.token, Token::Whitespace(_)));
-        if !qualified && before.is_some_and(|t| t.token == Token::Period) {
-            continue;
-        }
+        let before = toks[..i].iter().rposition(|t| !matches!(t.token, Token::Whitespace(_)));
+        let qualifier = before.filter(|&j| toks[j].token == Token::Period);
         let mut previous = i;
         let is_bit = loop {
             if bare_word(&toks[i].token).as_deref() != Some("VARYING") {
@@ -2001,12 +2007,48 @@ fn mark_negative_bit_length(toks: &[TokenWithSpan], qualified: bool) -> Vec<Toke
         else {
             continue;
         };
-        if next_significant(toks, number + 1).is_some_and(|j| toks[j].token == Token::RParen) {
+        let close = next_significant(toks, number + 1).filter(|&j| toks[j].token == Token::RParen);
+        if close.is_some_and(|close| qualifier.is_none_or(|period| names_a_type(toks, period, close))) {
             out[minus].token = Token::Whitespace(sqlparser::tokenizer::Whitespace::Space);
             out[number].token = Token::Number("0".to_string(), false);
         }
     }
     out
+}
+
+/// Is the qualified name whose last `.` is at `period`, with modifiers closing at `close`, written as a
+/// type: after `::`, `AS`, `TYPE`, `RETURNS` or `SETOF`, after the name of a column or parameter, or
+/// before the string of a typed literal?
+fn names_a_type(toks: &[TokenWithSpan], period: usize, close: usize) -> bool {
+    if next_significant(toks, close + 1).is_some_and(|j| matches!(toks[j].token, Token::SingleQuotedString(_))) {
+        return true;
+    }
+    let mut before = toks[..period].iter().rev().filter(|t| !matches!(t.token, Token::Whitespace(_))).map(|t| &t.token);
+    // Step back over `schema` and any further `database.` qualifiers.
+    let mut previous = loop {
+        before.next();
+        match before.next() {
+            Some(Token::Period) => continue,
+            other => break other,
+        }
+    };
+    if previous == Some(&Token::DoubleColon) {
+        return true;
+    }
+    let Some(Token::Word(name)) = previous.take() else { return false };
+    if name.quote_style.is_none() {
+        if matches!(name.value.to_ascii_uppercase().as_str(), "AS" | "TYPE" | "RETURNS" | "SETOF") {
+            return true;
+        }
+        if crate::strict_check::is_reserved(&name.value.to_ascii_lowercase()) {
+            return false;
+        }
+    }
+    match before.next() {
+        Some(Token::LParen | Token::Comma) => true,
+        Some(t) => matches!(bare_word(t).as_deref(), Some("ADD" | "COLUMN" | "EXISTS")),
+        None => false,
+    }
 }
 
 /// Name of the marker argument that stands for a `VARIADIC` call argument (PG `func_arg_expr`
@@ -2338,8 +2380,24 @@ fn grouping_elements_in_parens(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
 fn values_subqueries(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     let word = |i: usize, w: &str| bare_word(&toks[i].token).as_deref() == Some(w);
     let significant: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
-    let mut opens = Vec::new();
-    let mut closes = Vec::new();
+    // The matching `)` of every `(`, and the parentheses to rewrite, all indexed by token: a statement
+    // may hold thousands of these subqueries.
+    let mut close_of = vec![None; toks.len()];
+    let mut unclosed = Vec::new();
+    for (i, t) in toks.iter().enumerate() {
+        match t.token {
+            Token::LParen => unclosed.push(i),
+            Token::RParen => {
+                if let Some(open) = unclosed.pop() {
+                    close_of[open] = Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut opens = vec![false; toks.len()];
+    let mut closes = vec![false; toks.len()];
+    let mut rewrites = 0usize;
     for w in significant.windows(4) {
         let (before, open, first, row) = (w[0], w[1], w[2], w[3]);
         let expression_position = matches!(
@@ -2351,34 +2409,26 @@ fn values_subqueries(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
         if !expression_position || !matches!(toks[open].token, Token::LParen) || !values {
             continue;
         }
-        let mut depth = 0usize;
-        let close = (open..toks.len()).find(|&i| {
-            match toks[i].token {
-                Token::LParen => depth += 1,
-                Token::RParen => depth -= 1,
-                _ => {}
-            }
-            depth == 0
-        });
-        if let Some(close) = close {
-            opens.push(open);
-            closes.push(close);
+        if let Some(close) = close_of[open] {
+            opens[open] = true;
+            closes[close] = true;
+            rewrites += 1;
         }
     }
-    if opens.is_empty() {
+    if rewrites == 0 {
         return toks;
     }
-    let mut out = Vec::with_capacity(toks.len() + opens.len() * 16);
+    let mut out = Vec::with_capacity(toks.len() + rewrites * 16);
     for (i, t) in toks.iter().enumerate() {
         let span = t.span;
         let at = |token| TokenWithSpan::new(token, span);
         let space = || at(Token::Whitespace(sqlparser::tokenizer::Whitespace::Space));
-        if closes.contains(&i) {
+        if closes[i] {
             out.extend([at(Token::RParen), space(), at(Token::make_keyword("AS")), space()]);
             out.push(at(Token::make_word("*VALUES*", Some('"'))));
         }
         out.push(t.clone());
-        if opens.contains(&i) {
+        if opens[i] {
             out.extend([at(Token::make_keyword("SELECT")), space(), at(Token::Mul), space()]);
             out.extend([at(Token::make_keyword("FROM")), space(), at(Token::LParen)]);
         }
@@ -6008,11 +6058,11 @@ fn quantified_qualified_operator(toks: &[TokenWithSpan], src: &SourceMap, i: usi
 
 /// sqlparser 0.63's quantified expression parser accepts regex operators but rejects most other operators.
 /// Use a regex token to reach that parser and carry the original operator and its location to
-/// the scalar-array binder in a marked tuple.
+/// the binder in a marked tuple, so that stored definitions keep it too.
 fn mark_quantified_operator(toks: &[TokenWithSpan], src: &SourceMap) -> Vec<TokenWithSpan> {
     let mut out = Vec::with_capacity(toks.len());
     let mut open = Vec::new();
-    let mut marked_paren: Option<(usize, Span, String)> = None;
+    let mut marked_paren: Option<(usize, Span, String, bool)> = None;
     let mut skip_through = None;
     for (i, t) in toks.iter().enumerate() {
         if skip_through.is_some_and(|end| i <= end) {
@@ -6034,17 +6084,10 @@ fn mark_quantified_operator(toks: &[TokenWithSpan], src: &SourceMap) -> Vec<Toke
                 while let Some(j) = rhs.filter(|&j| matches!(toks[j].token, Token::LParen)) {
                     rhs = next_significant(toks, j + 1);
                 }
-                let subquery = rhs.is_some_and(|j| {
-                    matches!(bare_word(&toks[j].token).as_deref(), Some("SELECT" | "WITH" | "VALUES" | "TABLE"))
-                });
-                // A quantified sub-query keeps its shape: the binder reads the operator back from the
-                // source, which only works for a bare symbol.
-                if subquery && !qualified {
-                    out.push(TokenWithSpan::new(Token::Tilde, t.span));
-                    continue;
-                }
-                if !subquery && rhs.is_some_and(|j| !matches!(toks[j].token, Token::RParen | Token::EOF)) {
-                    marked_paren = Some((paren, t.span, name));
+                if let Some(j) = rhs.filter(|&j| !matches!(toks[j].token, Token::RParen | Token::EOF)) {
+                    // A sub-query takes parentheses of its own to be an element of the tuple.
+                    let query = matches!(bare_word(&toks[j].token).as_deref(), Some("SELECT" | "WITH" | "VALUES" | "TABLE"));
+                    marked_paren = Some((paren, t.span, name, query));
                     skip_through = Some(end);
                     out.push(TokenWithSpan::new(Token::Tilde, t.span));
                     continue;
@@ -6053,18 +6096,21 @@ fn mark_quantified_operator(toks: &[TokenWithSpan], src: &SourceMap) -> Vec<Toke
         }
         match t.token {
             Token::LParen => {
-                let marker = marked_paren.take_if(|(paren, _, _)| *paren == i);
-                open.push(marker.is_some());
-                if let Some((_, span, name)) = marker {
+                let marker = marked_paren.take_if(|(paren, ..)| *paren == i);
+                open.push(marker.as_ref().map_or(0, |(.., query)| 1 + usize::from(*query)));
+                if let Some((_, span, name, query)) = marker {
                     out.push(t.clone());
                     out.push(TokenWithSpan::new(Token::LParen, t.span));
                     out.push(marker_word(&format!("{QUANTIFIED_OPERATOR_MARKER}{name}"), span));
                     out.push(TokenWithSpan::new(Token::Comma, t.span));
+                    if query {
+                        out.push(TokenWithSpan::new(Token::LParen, t.span));
+                    }
                     continue;
                 }
             }
             Token::RParen => {
-                if open.pop() == Some(true) {
+                for _ in 0..open.pop().unwrap_or(0) {
                     out.push(TokenWithSpan::new(Token::RParen, t.span));
                 }
             }
@@ -6963,7 +7009,7 @@ fn schema_like_privilege_statement(toks: &[TokenWithSpan]) -> Option<(Vec<TokenW
 /// sqlparser has no `ON LANGUAGE`: parse it as `ON SCHEMA`. The binder reads the original keyword back from
 /// the statement text ([`grant_routine_text`]).
 /// `GRANT` or `REVOKE ... ON LARGE OBJECT oid [, ...]`: the statement with `LARGE OBJECT` spelled `SCHEMA`
-/// and each OID quoted as a name, or `None` for other statements.
+/// and each OID (PG `NumericOnly`, so possibly signed) quoted as a name, or `None` for other statements.
 fn large_object_privilege_statement(toks: &[TokenWithSpan]) -> Option<Vec<TokenWithSpan>> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
     let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
@@ -6971,22 +7017,34 @@ fn large_object_privilege_statement(toks: &[TokenWithSpan]) -> Option<Vec<TokenW
         return None;
     }
     let on = (0..sig.len()).find(|&k| word(k).as_deref() == Some("ON"))?;
-    let is_number = |k: usize| sig.get(k).is_some_and(|&i| matches!(toks[i].token, Token::Number(..)));
-    if word(on + 1).as_deref() != Some("LARGE") || word(on + 2).as_deref() != Some("OBJECT") || !is_number(on + 3) {
+    // The signed text of the number that starts at `k`, and where its digits are. A `+` says nothing.
+    let number = |k: usize| {
+        let (sign, at) = match toks[*sig.get(k)?].token {
+            Token::Plus => ("", k + 1),
+            Token::Minus => ("-", k + 1),
+            _ => ("", k),
+        };
+        match &toks[*sig.get(at)?].token {
+            Token::Number(digits, _) => Some((format!("{sign}{digits}"), at)),
+            _ => None,
+        }
+    };
+    if word(on + 1).as_deref() != Some("LARGE") || word(on + 2).as_deref() != Some("OBJECT") || number(on + 3).is_none() {
         return None;
     }
     let mut out = toks.to_vec();
     out[sig[on + 1]].token = Token::make_keyword("SCHEMA");
     out[sig[on + 2]].token = Token::Whitespace(sqlparser::tokenizer::Whitespace::Space);
     let mut k = on + 3;
-    while is_number(k) {
-        if let Token::Number(text, _) = &toks[sig[k]].token {
-            out[sig[k]].token = Token::make_word(text, Some('"'));
+    while let Some((text, at)) = number(k) {
+        if at > k {
+            out[sig[k]].token = Token::Whitespace(sqlparser::tokenizer::Whitespace::Space);
         }
-        if !sig.get(k + 1).is_some_and(|&i| matches!(toks[i].token, Token::Comma)) {
+        out[sig[at]].token = Token::make_word(&text, Some('"'));
+        if !sig.get(at + 1).is_some_and(|&i| matches!(toks[i].token, Token::Comma)) {
             break;
         }
-        k += 2;
+        k = at + 2;
     }
     Some(out)
 }
@@ -7140,7 +7198,7 @@ pub(crate) const USING_ALIAS_MARKER: &str = "\u{1}using_alias";
 
 /// `JOIN ... USING (cols) AS alias` (PG 14 `join_using_alias`), which sqlparser cannot carry. Only a
 /// plain column-name list matches, so `MERGE ... USING (SELECT ..) AS s` is untouched.
-fn mark_using_alias(mut toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+fn mark_using_alias(mut toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
     let mut i = 0;
     while i < toks.len() {
         i += 1;
@@ -7175,8 +7233,12 @@ fn mark_using_alias(mut toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
             continue;
         }
         let Some(alias) = next_significant(&toks, as_at + 1) else { continue };
-        if !matches!(toks[alias].token, Token::Word(_)) {
-            continue;
+        let Token::Word(word) = &toks[alias].token else { continue };
+        // The alias is a `ColId`. The marker entry below would take any keyword, so look at it now.
+        if word.quote_style.is_none()
+            && crate::strict_check::NON_COLID_KEYWORDS.contains(&word.value.to_ascii_lowercase().as_str())
+        {
+            return Err(crate::strict_check::at_token(&toks[alias], src));
         }
         // `(a, b) AS x` becomes `(a, b, "<marker>".x)`; the binder takes the entry back out.
         let (as_span, close_span) = (toks[as_at].span, toks[close].span);
@@ -7193,7 +7255,7 @@ fn mark_using_alias(mut toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
         ];
         toks.splice(close..=alias, entry);
     }
-    toks
+    Ok(toks)
 }
 
 /// Function name standing for `CURRENT OF` in `WHERE CURRENT OF cursor`; its argument is the cursor's name.
@@ -7205,8 +7267,8 @@ pub const CURRENT_OF_MARKER: &str = "\0pgarbor current of";
 fn mark_where_current_of(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
     let word = |k: usize, w: &str| bare_word(&toks[k].token).as_deref() == Some(w);
     let mut out = Vec::with_capacity(toks.len() + 2);
-    // Per open parenthesis: the statement there takes the clause.
-    let mut positioned = vec![false];
+    // Per open parenthesis, once its statement has started: that statement takes the clause.
+    let mut positioned = vec![None];
     let mut previous: Option<usize> = None;
     let mut i = 0;
     while i < toks.len() {
@@ -7216,26 +7278,31 @@ fn mark_where_current_of(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec<
                 i += 1;
                 continue;
             }
-            Token::LParen => positioned.push(false),
+            Token::LParen => positioned.push(None),
             Token::RParen if positioned.len() > 1 => {
                 positioned.pop();
             }
-            Token::SemiColon => positioned = vec![false],
+            Token::SemiColon => positioned = vec![None],
             _ => {}
         }
-        // `FOR UPDATE`, `ON DELETE` and `DO UPDATE` do not start a statement.
-        let starts = !previous.is_some_and(|p| ["FOR", "ON", "DO", "KEY", "THEN"].iter().any(|w| word(p, w)));
-        if let Some(top) = positioned.last_mut() {
-            if word(i, "SELECT") || word(i, "INSERT") || word(i, "MERGE") || (word(i, "DO") && previous.is_some()) {
-                *top = false;
-            } else if starts && (word(i, "UPDATE") || word(i, "DELETE")) {
-                *top = true;
+        // Most of these keywords are unreserved and name columns, tables and CTEs too. One starts a
+        // statement only here: first, around a parenthesis (a CTE's body or what follows the WITH
+        // list), or after the words of EXPLAIN, PREPARE, CREATE RULE and BEGIN ATOMIC.
+        let starts = previous.is_none_or(|p| {
+            matches!(toks[p].token, Token::SemiColon | Token::LParen | Token::RParen)
+                || ["EXPLAIN", "ANALYZE", "ANALYSE", "VERBOSE", "AS", "ATOMIC", "ALSO", "INSTEAD"].iter().any(|w| word(p, w))
+        });
+        if let Some(top @ None) = positioned.last_mut().filter(|_| starts) {
+            if word(i, "UPDATE") || word(i, "DELETE") {
+                *top = Some(true);
+            } else if ["SELECT", "INSERT", "MERGE", "DO"].iter().any(|w| word(i, w)) {
+                *top = Some(false);
             }
         }
         previous = Some(i);
         out.push(toks[i].clone());
         i += 1;
-        if !word(i - 1, "WHERE") || positioned.last() != Some(&true) {
+        if !word(i - 1, "WHERE") || positioned.last() != Some(&Some(true)) {
             continue;
         }
         let Some(current) = next_significant(toks, i) else { continue };
@@ -7906,18 +7973,13 @@ fn is_alias_prone_type(name: &str) -> bool {
 }
 
 /// Parse one chunk (tokens end with EOF) with sqlparser; the whole chunk must be one statement. A chunk that
-/// fails as written is retried with signed lengths of qualified `bit` types marked
-/// ([`mark_negative_bit_length`]), then with its typed literals rewritten ([`typed_literal_as_cast`]); a retry is
-/// used only when it parses, otherwise the original error is returned.
+/// fails as written is retried with its typed literals rewritten ([`typed_literal_as_cast`]); the retry is used
+/// only when it parses, otherwise the original error is returned.
 fn parse_ast_chunk(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement> {
     let err = match parse_ast_tokens(toks, src) {
         Ok(stmt) => return Ok(stmt),
         Err(err) => err,
     };
-    let toks = &mark_negative_bit_length(toks, true);
-    if let Ok(stmt) = parse_ast_tokens(toks, src) {
-        return Ok(stmt);
-    }
     let typed = typed_literal_as_cast(toks, |_| true);
     let nested = cast_collate_as_nested(typed.as_deref().unwrap_or(toks));
     let Some(rewritten) = nested.or(typed) else {
@@ -8178,7 +8240,7 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
         Some((at, _)) => keyword_as_schema(toks, at),
         None => toks,
     };
-    let toks = mark_negative_bit_length(&toks, false);
+    let toks = mark_negative_bit_length(&toks);
     let toks = mark_json_unique_keys(&toks);
     let toks = crate::parser_sqljson::rewrite(&toks, src)?.unwrap_or(toks);
     let toks = mark_rows_from(&toks);
@@ -8190,7 +8252,7 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
     reject_truncate_identity_tail(&toks, src)?;
     let toks = mark_expression_alters(&toks, src)?;
     let toks = mark_where_current_of(&toks, src)?;
-    let toks = mark_using_alias(toks);
+    let toks = mark_using_alias(toks, src)?;
     let toks = mark_cte_search_cycle(toks, src);
     let toks = mark_alter_constraint(toks, src)?;
     let toks = mark_table_not_null(toks);
@@ -8320,6 +8382,8 @@ fn parse_expr_on_stack(sql: &str) -> Result<Expr> {
     let tokens = tokenize_batch(sql, &src).map_err(|e| if e.sqlstate == pgarbor_common::SqlState::STATEMENT_TOO_COMPLEX { e } else { fail() })?;
     let tokens = prefix_qualified_operators(spell_operator_runs(tokens, &src)?, &src);
     let tokens = mark_variadic_args(&tokens, &src)?;
+    let tokens = values_quantified_operand(&tokens);
+    let tokens = mark_parenthesized_set_operand(&tokens);
     let tokens = mark_quantified_operator(&tokens, &src);
     let tokens = mark_json_unique_keys(&tokens);
     let tokens = crate::parser_sqljson::rewrite(&tokens, &SourceMap::new(sql))?.unwrap_or(tokens);
@@ -8686,11 +8750,22 @@ mod tests {
             "DELETE FROM t WHERE CURRENT OF c",
             "UPDATE t SET a = 1 WHERE CURRENT OF \"C c\" RETURNING a",
             "WITH q AS (DELETE FROM t WHERE CURRENT OF c RETURNING a) SELECT * FROM q",
+            // Unreserved keywords as names do not start another statement.
+            "UPDATE t SET insert = 1 WHERE CURRENT OF c",
+            "UPDATE t SET a = 1, merge = 2 WHERE CURRENT OF c",
+            "UPDATE t SET (merge, insert) = (1, 2) WHERE CURRENT OF c",
+            "UPDATE insert merge SET a = merge.insert WHERE CURRENT OF c",
+            "DELETE FROM insert WHERE CURRENT OF c",
+            "WITH insert AS (SELECT 1), merge AS (SELECT 2) DELETE FROM t WHERE CURRENT OF c",
+            "EXPLAIN ANALYZE VERBOSE UPDATE t SET a = 1 WHERE CURRENT OF c",
+            "EXPLAIN (COSTS OFF) DELETE FROM t WHERE CURRENT OF c",
+            "PREPARE p AS UPDATE t SET a = 1 WHERE CURRENT OF c",
         ] {
             assert!(parse_one(sql).is_ok(), "{sql}");
         }
         for (sql, near) in [
             ("SELECT * FROM t WHERE CURRENT OF c", "OF"),
+            ("SELECT delete FROM t WHERE CURRENT OF c", "OF"),
             ("DELETE FROM t WHERE CURRENT OF c AND a = 1", "AND"),
             ("DELETE FROM t WHERE a = 1 AND CURRENT OF c", "OF"),
             ("DELETE FROM t WHERE CURRENT OF 'x'", "'x'"),
@@ -8767,6 +8842,18 @@ mod tests {
         let stmts = parse("SELECT (1, 2) < ANY (VALUES (1, 3), (0, 9)) AS ra, (1, 2) = ALL (VALUES (1, NULL::int)) AS rd")
             .expect("parse");
         assert_eq!(stmts.len(), 1);
+    }
+
+    #[test]
+    fn scalar_values_rewrite_is_linear_in_wide_statements() {
+        let rows = 40_000;
+        let sql = format!("VALUES {}", vec!["(1 + (VALUES (1 + (VALUES (2)))))"; rows].join(", "));
+        let toks = Tokenizer::new(&PostgreSqlDialect {}, &sql).tokenize_with_location().expect("tokens");
+        let started = std::time::Instant::now();
+        let out = values_subqueries(toks);
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
+        let added = out.iter().filter(|t| bare_word(&t.token).as_deref() == Some("FROM")).count();
+        assert_eq!(added, rows * 2);
     }
 
     #[test]
@@ -9201,6 +9288,16 @@ mod tests {
     #[test]
     fn join_using_alias_parses() {
         assert_eq!(parse("select * from a join b using (i) as x where x.i = 1").expect("parses").len(), 1);
+        // The alias is a `ColId`: a quoted or column-name keyword, not a reserved or type-function one.
+        for alias in ["\"select\"", "between"] {
+            let sql = format!("select * from a join b using (i) as {alias}");
+            assert_eq!(parse(&sql).expect(&sql).len(), 1, "{sql}");
+        }
+        for alias in ["SeLeCt", "left"] {
+            let err = parse(&format!("select * from a join b using (i) as {alias}")).expect_err(alias);
+            assert_eq!(err.message, format!("syntax error at or near \"{alias}\""));
+            assert_eq!(err.position, Some(37));
+        }
     }
 
     #[test]

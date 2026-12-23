@@ -839,7 +839,7 @@ fn plan_insert_inner(st: &mut PlannerState, ins: &BoundInsert) -> Result<PlanNod
             query_input(st, q, ins, &kept)?
         }
         InsertSource::DefaultValues => {
-            st.new_node(NodeKind::Result(ResultNode { exprs: Vec::new(), one_time_filter: None }), Vec::new())
+            st.new_node(NodeKind::Result(ResultNode { exprs: Vec::new(), one_time_filter: None, unscanned: Vec::new() }), Vec::new())
         }
     };
 
@@ -964,7 +964,7 @@ fn values_input(st: &mut PlannerState, ins: &BoundInsert, rows: &[Vec<BoundExpr>
     // row's expressions (EXPLAIN shows `Result`, not `Values Scan`).
     if out_rows.len() == 1 {
         let exprs = out_rows.remove(0);
-        return Ok(st.new_node(NodeKind::Result(ResultNode { exprs, one_time_filter: None }), out));
+        return Ok(st.new_node(NodeKind::Result(ResultNode { exprs, one_time_filter: None, unscanned: Vec::new() }), out));
     }
     Ok(st.new_node(NodeKind::ValuesScan(ValuesScan { rows: out_rows, filter: None }), out))
 }

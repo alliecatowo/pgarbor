@@ -457,7 +457,7 @@ pub fn supports_opclass(env: &CatalogEnv, ty: Oid, opclass: Oid, method: IndexMe
             .map(|p| p.proc)
     };
     let Some(proc) = support(opclass) else { return false };
-    PATTERN_COMPARE.contains(&proc) || index_am::builtin_default(env, ty, method.am_oid()).and_then(support) == Some(proc)
+    PATTERN_COMPARE.contains(&proc) || index_am::type_opclass(env, ty, method.am_oid()).and_then(support) == Some(proc)
 }
 
 /// Collations and operator classes of the items of `rel`'s partition key.
@@ -473,7 +473,9 @@ pub fn key_items(env: &CatalogEnv, rel: &Relation) -> Vec<KeyItem> {
         .map(|(i, (attnum, ty))| {
             let declared = match rel.column(*attnum).filter(|_| *attnum > 0) {
                 Some(column) => Some(column.collation),
-                None => expr_collations.next().copied(),
+                // A catalog written before `expr_collations` has the expression's own collation in
+                // `collations`, its text holding any `COLLATE` that was written.
+                None => expr_collations.next().copied().or_else(|| written(&key.collations, i)),
             };
             let type_collation = declared.unwrap_or_else(|| env.type_info(ty.oid).map_or(0, |t| t.collation));
             KeyItem {

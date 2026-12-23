@@ -47,6 +47,7 @@
 //! block is built; every node created for the block carries that level id in `LogicalPlan::level`.
 //! `build_select`, `build_range_scan`, `build_from_item` and `scan_to_plan` do not enter levels: they
 //! run inside the level opened by `build_query`.
+use pgarbor_sql::predicate::strip_relabel;
 use pgarbor_catalog::model::RelKind;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::binder::rls::security_levels;
@@ -122,7 +123,10 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
     // whatever the input holds, so FROM and WHERE are never evaluated.
     let one_group;
     let sel = if sel.having.is_some() && !sel.has_aggs && sel.group_by.exprs.is_empty() && sel.group_by.sets.is_none() {
-        crate::unscanned::require_from_and_where(st, sel)?;
+        // A HAVING or WHERE that can never be true leaves PostgreSQL a dummy input, not a discarded one.
+        let quals = sel.where_.iter().chain(&sel.having).cloned().collect();
+        let never_true = crate::planner::is_const_false(&simplify::simplify_quals(st, quals)?);
+        crate::unscanned::require_from_and_where(st, sel, never_true)?;
         one_group = BoundSelect { from: Vec::new(), where_: None, ..sel.clone() };
         &one_group
     } else {

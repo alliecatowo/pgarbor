@@ -60,6 +60,34 @@ fn returned_rows_must_have_the_result_types_by_position() {
 }
 
 #[test]
+fn a_returned_record_must_have_the_type_modifiers_the_caller_declares() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TYPE c AS (a varchar(5))");
+    execute(&mut s, "CREATE TYPE cn AS (a varchar)");
+    let returned = "returned record type does not match expected record type";
+    let next = "wrong record type supplied in RETURN NEXT";
+    let longer = "Returned type character varying(5) does not match expected type character varying(3) in column \"a\" (position 1).";
+    let none = "Returned type character varying does not match expected type character varying(3) in column \"a\" (position 1).";
+    for (returns, body, message, detail) in [
+        ("SETOF record", "DECLARE r c; BEGIN r.a := 'x'; RETURN NEXT r; END", next, longer),
+        ("SETOF record", "DECLARE r cn; BEGIN r.a := 'x'; RETURN NEXT r; END", next, none),
+        ("SETOF record", "DECLARE r record; BEGIN SELECT 'x'::varchar(5) AS a INTO r; RETURN NEXT r; END", next, longer),
+        ("SETOF record", "DECLARE r c; BEGIN r.a := 'x'; RETURN NEXT (r); END", returned, longer),
+        ("record", "DECLARE r c; BEGIN r.a := 'x'; RETURN r; END", returned, longer),
+    ] {
+        define(&mut s, returns, body);
+        let e = failure(&mut s, "SELECT * FROM f() AS t(a varchar(3))");
+        assert_eq!((e.sqlstate, e.message.as_str(), e.detail.as_deref()), (SqlState::DATATYPE_MISMATCH, message, Some(detail)), "{body}");
+        for column in ["a varchar", "a varchar(5)"] {
+            if !body.contains(" cn;") || column == "a varchar" {
+                rows(&mut s, &format!("SELECT * FROM f() AS t({column})"));
+            }
+        }
+    }
+}
+
+#[test]
 fn domain_fields_of_a_returned_record_keep_their_type() {
     let db = Database::in_memory().expect("create");
     let mut s = session(&db, "main");
@@ -74,6 +102,28 @@ fn domain_fields_of_a_returned_record_keep_their_type() {
             "{body}"
         );
     }
+}
+
+#[test]
+fn each_trigger_of_a_function_keeps_its_own_statements() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t (a int)");
+    execute(&mut s, "CREATE TABLE log (op text, at timestamptz, started timestamptz)");
+    execute(&mut s, "CREATE FUNCTION stamp() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE x timestamptz; BEGIN \
+        SELECT timestamptz 'now' INTO x; INSERT INTO log VALUES (TG_OP, x, now()); RETURN NEW; END $$");
+    execute(&mut s, "CREATE TRIGGER bi BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION stamp()");
+    execute(&mut s, "CREATE TRIGGER bu BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION stamp()");
+    for sql in ["INSERT INTO t VALUES (1)", "UPDATE t SET a = 2", "UPDATE t SET a = 3"] {
+        execute(&mut s, sql);
+        std::thread::sleep(std::time::Duration::from_millis(3));
+    }
+    // Each trigger's first call set its own constant; the second update keeps the first's.
+    assert_eq!(
+        rows(&mut s, "SELECT op, at = started FROM log ORDER BY started"),
+        [("INSERT", true), ("UPDATE", true), ("UPDATE", false)]
+            .map(|(op, same)| vec![Datum::Text(op.into()), Datum::Bool(same)])
+    );
 }
 
 #[test]

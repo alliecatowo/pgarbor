@@ -349,7 +349,7 @@ fn composite_fields_from(rel: &Relation) -> Arc<[CompositeField]> {
     cols.sort_by_key(|c| c.attnum);
     let v: Vec<CompositeField> = cols
         .into_iter()
-        .map(|c| CompositeField { name: c.name.clone(), type_id: c.type_id, dropped: c.dropped })
+        .map(|c| CompositeField { name: c.name.clone(), type_id: c.type_id, dropped: c.dropped, collation: c.collation })
         .collect();
     v.into()
 }

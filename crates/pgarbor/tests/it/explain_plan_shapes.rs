@@ -62,3 +62,20 @@ fn a_sub_select_shows_the_aggregate_it_is_given() {
         &["Aggregate", "  Output: (SubPlan 1)", "  SubPlan 1", "          Output: count(t.id)"],
     );
 }
+
+#[test]
+fn a_hash_index_predicate_that_the_condition_implies_is_not_counted_again() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE TABLE ht (x int)",
+        "INSERT INTO ht SELECT g % 100 FROM generate_series(1, 20000) g",
+        "CREATE INDEX ht_x ON ht USING hash (x) WHERE x > 49",
+        "ANALYZE ht",
+        "SET enable_seqscan = off",
+        "SET enable_indexscan = off",
+    ] {
+        s.simple_query(sql).unwrap();
+    }
+    assert_lines(&mut s, "EXPLAIN SELECT * FROM ht WHERE x = 70", &["Bitmap Heap Scan on ht", "rows=200 width=0"]);
+}

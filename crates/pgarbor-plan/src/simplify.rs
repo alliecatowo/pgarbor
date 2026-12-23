@@ -120,7 +120,12 @@ fn simp(ctx: &PlanContext, e: BoundExpr, case_val: Option<&Datum>) -> Result<Bou
         _ => None,
     };
     let collation = e.collation;
-    let simplified = simp_node(ctx, e, case_val)?.keep_collation(collation);
+    let prunes = matches!(&e.kind, ExprKind::Case(_) | ExprKind::Coalesce(_));
+    let mut simplified = simp_node(ctx, e, case_val)?.keep_collation(collation);
+    // Inputs with conflicting implicit collations leave the result with none, whichever of them survives.
+    if prunes && collation == pgarbor_types::oids::INDETERMINATE_COLLATION {
+        simplified.collation = collation;
+    }
     // CASE and COALESCE determine their result collation before pruning unreachable inputs.
     // The selected expression may carry no explicit collation even when the original did.
     if let Some(explicit) = explicit {

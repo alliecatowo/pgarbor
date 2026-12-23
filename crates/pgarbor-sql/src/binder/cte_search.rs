@@ -6,14 +6,15 @@
 use std::borrow::Cow;
 use pgarbor_common::{PgError, Result, SqlState};
 use sqlparser::ast::{With,
-    BinaryOperator, Cte, Expr, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableFactor,
+    BinaryOperator, Cte, Distinct, Expr, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableFactor,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
 
-use super::context::Binder;
+use super::context::{Binder, ExprCtx};
+use super::{coerce, expr};
 use crate::ir::{CycleClause, SearchClause, SearchCycle};
-use crate::parser::{unescape_marker_field, CTE_SEARCH_CYCLE_MARKER};
+use crate::parser::{unescape_marker_field, CTE_SEARCH_CYCLE_MARKER, QUANTIFIED_OPERATOR_MARKER};
 
 struct Search {
     position: u32,
@@ -29,6 +30,25 @@ struct Cycle {
     to: String,
     default: String,
     columns: Vec<String>,
+}
+
+impl Cycle {
+    /// The TO and DEFAULT values as SQL, both of their common type (PG `analyzeCTE`). CASE picks a
+    /// common type from its ELSE before its THEN, so this spelling resolves TO first, as PG does.
+    fn mark_values(&self, b: &mut Binder) -> Result<[String; 2]> {
+        let mut query = parse_query(&format!("SELECT {}, {}", self.to, self.default))?;
+        let mut values = Vec::with_capacity(2);
+        for item in &select_of(&mut query)?.projection {
+            let SelectItem::UnnamedExpr(value) = item else { return Err(malformed()) };
+            let mut arg = expr::bind_arg(b, value, ExprCtx::select_list())?;
+            // A position in this scratch query means nothing in the statement.
+            arg.pos = (self.position != 0).then_some(self.position);
+            values.push(arg);
+        }
+        coerce::coerce_to_common(b, values, "CYCLE")?;
+        let (to, default) = (&self.to, &self.default);
+        Ok([false, true].map(|then| format!("CASE WHEN {then} THEN {default} ELSE {to} END")))
+    }
 }
 
 pub(super) struct Clauses {
@@ -63,6 +83,39 @@ fn select_of(query: &mut Query) -> Result<&mut Select> {
     match query.body.as_mut() {
         SetExpr::Select(s) => Ok(s),
         _ => Err(PgError::internal("SEARCH/CYCLE template is not a SELECT")),
+    }
+}
+
+/// The name under which `factor` exposes the columns of the WITH item `name`, if it holds a reference
+/// to it at this query level: in parentheses too (PG `rewriteSearchCycle` searches the level's range
+/// table), but not in a sub-query. An alias of a join hides the names inside it.
+fn self_reference(b: &mut Binder, factor: &TableFactor, name: &str) -> Result<Option<String>> {
+    match factor {
+        TableFactor::Table { name: table, alias, .. } => {
+            let [part] = table.0.as_slice() else { return Ok(None) };
+            if part.as_ident().is_none_or(|i| b.ident(i) != name) {
+                return Ok(None);
+            }
+            Ok(Some(alias.as_ref().map_or_else(|| name.to_string(), |a| b.ident(&a.name))))
+        }
+        TableFactor::NestedJoin { table_with_joins: twj, alias } => {
+            let mut found = None;
+            for inner in std::iter::once(&twj.relation).chain(twj.joins.iter().map(|j| &j.relation)) {
+                if let Some(inner) = self_reference(b, inner, name)? {
+                    found = Some(inner);
+                }
+            }
+            match alias {
+                // A column list would also rename the columns this rewrite adds to the reference.
+                Some(a) if found.is_some() && !a.columns.is_empty() => Err(PgError::unimplemented(
+                    "SQL-01",
+                    "a column alias list on a join holding the recursive reference with SEARCH or CYCLE",
+                )),
+                Some(a) => Ok(found.map(|_| b.ident(&a.name))),
+                None => Ok(found),
+            }
+        }
+        _ => Ok(None),
     }
 }
 
@@ -232,15 +285,8 @@ impl Clauses {
         let mut alias = None;
         for twj in &select.from {
             for factor in std::iter::once(&twj.relation).chain(twj.joins.iter().map(|j| &j.relation)) {
-                if let TableFactor::Table { name: table, alias: as_name, .. } = factor {
-                    if let [part] = table.0.as_slice() {
-                        if part.as_ident().is_some_and(|i| b.ident(i) == name) {
-                            alias = Some(match as_name {
-                                Some(a) => b.ident(&a.name),
-                                None => name.to_string(),
-                            });
-                        }
-                    }
+                if let Some(found) = self_reference(b, factor, name)? {
+                    alias = Some(found);
                 }
             }
         }
@@ -291,6 +337,8 @@ impl Clauses {
             })
             .collect();
 
+        // PG builds these clauses from the built-in functions, types and operators themselves, so the
+        // generated text names them in `pg_catalog`: the search path must not choose others.
         let w = |c: &String| format!("\"*w*\".{}", quote(c));
         let row = |names: &[String]| format!("ROW({})", names.iter().map(w).collect::<Vec<_>>().join(", "));
         let mut left_items = vec!["\"*w*\".*".to_string()];
@@ -311,27 +359,40 @@ impl Clauses {
             let cols = s.columns.iter().map(w).collect::<Vec<_>>().join(", ");
             if s.breadth {
                 // The depth is the first field of the previous `ROW(depth, columns..)`.
-                left_items.push(format!("ROW(0::int8, {cols}) AS {seq}"));
-                right_items
-                    .push(format!("ROW(split_part(ltrim({prev}::text, '('), ',', 1)::int8 + 1, {cols}) AS {seq}"));
+                left_items.push(format!("ROW(0::pg_catalog.int8, {cols}) AS {seq}"));
+                let depth = format!(
+                    "pg_catalog.split_part(pg_catalog.ltrim({prev}::pg_catalog.text, '('), ',', 1)::pg_catalog.int8"
+                );
+                right_items.push(format!("ROW({depth} OPERATOR(pg_catalog.+) 1, {cols}) AS {seq}"));
             } else {
                 left_items.push(format!("ARRAY[{}] AS {seq}", row(&s.columns)));
-                right_items.push(format!("array_cat({prev}, ARRAY[{}]) AS {seq}", row(&s.columns)));
+                right_items.push(format!("pg_catalog.array_cat({prev}, ARRAY[{}]) AS {seq}", row(&s.columns)));
             }
         }
         let mut stop = None;
         if let Some(c) = &self.cycle {
+            let [to, default] = c.mark_values(b)?;
             let (mark, path) = (quote(&c.mark), quote(&c.path));
             pass(&c.mark);
             let prev = pass(&c.path);
             let key = row(&c.columns);
-            left_items.push(format!("{} AS {mark}", c.default));
+            left_items.push(format!("{default} AS {mark}"));
             left_items.push(format!("ARRAY[{key}] AS {path}"));
-            right_items.push(format!("CASE WHEN {key} = ANY({prev}) THEN {} ELSE {} END AS {mark}", c.to, c.default));
-            right_items.push(format!("array_cat({prev}, ARRAY[{key}]) AS {path}"));
-            stop = Some(format!("SELECT {}.{mark} <> {}", quote(&alias), c.to));
+            // `{key} OPERATOR(pg_catalog.=) ANY({prev})`, in the marked form the statement parser gives
+            // it: sqlparser alone cannot read a qualified operator before ANY.
+            let seen = format!("{key} ~ ANY((\"{QUANTIFIED_OPERATOR_MARKER}pg_catalog.=\", {prev}))");
+            right_items.push(format!("CASE WHEN {seen} THEN {to} ELSE {default} END AS {mark}"));
+            right_items.push(format!("pg_catalog.array_cat({prev}, ARRAY[{key}]) AS {path}"));
+            stop = Some(format!("SELECT {}.{mark} OPERATOR(pg_catalog.<>) {to}", quote(&alias)));
         }
         inner_columns.extend(hidden);
+        // DISTINCT must not compare the previous values: PG adds them as columns outside its keys. Make
+        // the keys the term's own columns.
+        if matches!(select.distinct, Some(Distinct::Distinct)) {
+            let keys = (1..=columns.len()).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
+            let mut q = parse_query(&format!("SELECT DISTINCT ON ({keys}) 1"))?;
+            select.distinct = select_of(&mut q)?.distinct.take();
+        }
         for sql in previous {
             let mut q = parse_query(&sql)?;
             select.projection.append(&mut select_of(&mut q)?.projection);

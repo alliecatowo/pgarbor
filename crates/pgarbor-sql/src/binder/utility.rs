@@ -57,6 +57,8 @@ use pgarbor_types::catalog_data::CastContext;
 use pgarbor_types::TypeId;
 use sqlparser::ast::{Analyze, DescribeAlias, Expr, Ident, LockTableMode, ObjectName, Statement, UtilityOption, Value, VacuumStatement};
 
+use sqlparser::tokenizer::Token;
+
 use super::context::{BindContext, Binder, BoundArg, ExprCtx};
 use super::params::ParamTable;
 use super::rights::require_maintain;
@@ -194,30 +196,35 @@ pub(super) const PREPARE_SOURCE_KEY: &str = "prepare query string";
 
 /// 1-based character positions of the items of a PREPARE parameter type list, in the statement
 /// that starts at character `start`.
-fn prepare_type_positions(text: &str, start: u32) -> Vec<u32> {
+fn prepare_type_positions(text: &str, src: &crate::source::SourceMap, start: u32) -> Vec<u32> {
     let mut out = Vec::new();
+    // As the statement parser tokenizes: the body may hold an operator that a comment ends.
+    let Ok(tokens) = crate::operator_cuts::tokenize(text, src) else { return out };
+    // Token locations are line and column; errors want the character position.
+    let breaks = text.chars().zip(1u64..).filter_map(|(c, next)| (c == '\n').then_some(next));
+    let line_starts: Vec<u64> = std::iter::once(0).chain(breaks).collect();
     let mut depth = 0usize;
-    let mut quoted = false;
     let mut item_next = false;
-    for (chars, c) in (start..).zip(text.chars()) {
-        if item_next && !c.is_whitespace() {
-            out.push(chars);
+    // Comments are whitespace tokens.
+    for t in tokens.iter().filter(|t| !matches!(t.token, Token::Whitespace(_))) {
+        if item_next {
+            let line = usize::try_from(t.span.start.line).ok().and_then(|l| line_starts.get(l.checked_sub(1)?));
+            let Some(before) = line.and_then(|l| u32::try_from(l + t.span.start.column.saturating_sub(1)).ok()) else { break };
+            out.push(start + before);
             item_next = false;
         }
-        match c {
-            '"' => quoted = !quoted,
-            _ if quoted => {}
-            '(' => {
+        match t.token {
+            Token::LParen => {
                 depth += 1;
                 item_next = depth == 1;
             }
-            ')' => {
+            Token::RParen => {
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
                     break;
                 }
             }
-            ',' if depth == 1 => item_next = true,
+            Token::Comma if depth == 1 => item_next = true,
             _ => {}
         }
     }
@@ -235,7 +242,7 @@ pub fn bind_prepare(b: &mut Binder, stmt: &Statement, stmt_text: &str) -> Result
     }
     let prepared_name = b.ident(name);
     let mut declared: Vec<TypeId> = Vec::with_capacity(data_types.len());
-    let positions = b.scratch.get(PREPARE_POS_KEY).and_then(|p| p.parse::<u32>().ok()).map(|start| prepare_type_positions(stmt_text, start));
+    let positions = b.scratch.get(PREPARE_POS_KEY).and_then(|p| p.parse::<u32>().ok()).map(|start| prepare_type_positions(stmt_text, b.src, start));
     for (i, dt) in data_types.iter().enumerate() {
         let pos = positions.as_ref().and_then(|p| p.get(i).copied());
         declared.push(types::resolve_data_type(b, dt, pos)?.id);

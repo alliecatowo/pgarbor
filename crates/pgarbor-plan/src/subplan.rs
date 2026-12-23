@@ -85,7 +85,7 @@ pub fn process_sublinks_over(st: &mut PlannerState, vars: &[BoundExpr], e: Bound
     }
     let BoundExpr { kind, ty, collation } = process_parts_over(st, vars, e)?;
     match kind {
-        ExprKind::SubLink(sl) => make_subplan(st, *sl, ty),
+        ExprKind::SubLink(sl) => Ok(make_subplan(st, *sl, ty)?.keep_collation(collation)),
         kind => Ok(BoundExpr { kind, ty, collation }),
     }
 }
@@ -588,7 +588,7 @@ mod tests {
 
     fn result_node(exprs: Vec<BoundExpr>) -> PlanNode {
         let out: Vec<OutCol> = exprs.iter().map(|_| OutCol { name: "c".to_string(), ty: INT4 }).collect();
-        PlanNode::new(NodeKind::Result(ResultNode { exprs, one_time_filter: None }), out)
+        PlanNode::new(NodeKind::Result(ResultNode { exprs, one_time_filter: None, unscanned: Vec::new() }), out)
     }
 
     fn result_exprs(node: &PlanNode) -> Vec<BoundExpr> {
@@ -763,6 +763,20 @@ mod tests {
         assert_eq!(st.subplans.len(), 1);
         assert!(st.subplans[0].is_initplan);
         assert!(sp.args.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn sub_plan_keeps_the_collation_of_the_sub_link() -> PgResult<()> {
+        let env = two_tables()?;
+        let q = bind_query(&env, "select (select max(d) from u)")?;
+        let link = q.as_select().and_then(|s| s.target_list.first().map(|t| t.expr.clone()));
+        let Some(link) = link else { return Err(PgError::internal("test query has no target")) };
+        let ctx = plan_ctx(&env);
+        let mut st = PlannerState::new(&ctx);
+        let out = process_sublinks(&mut st, link.collated(950))?;
+        assert!(matches!(out.kind, ExprKind::SubPlan(_)));
+        assert_eq!(out.collation, 950);
         Ok(())
     }
 

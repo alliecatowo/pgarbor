@@ -190,8 +190,11 @@ impl<'a> CatalogTxn<'a> {
     /// ALTER TABLE `parent` ATTACH PARTITION `child` (PG `ATExecAttachPartition`).
     pub fn attach_partition(&mut self, parent: Oid, child: Oid, of: &PartitionOfSpec) -> Result<()> {
         let snap = self.snapshot()?;
-        let prel = snap.relation(parent).cloned().ok_or_else(|| errors::cache_lookup_failed("relation", parent))?;
+        let prel = self.partition_cmd_relation(parent, "ATTACH PARTITION", &[RelKind::PartitionedTable])?;
         let crel = snap.relation(child).cloned().ok_or_else(|| errors::cache_lookup_failed("relation", child))?;
+        if !matches!(crel.kind, RelKind::Table | RelKind::PartitionedTable) {
+            return Err(errors::alter_action_not_supported("ATTACH PARTITION", &crel.name, kind_plural(crel.kind)));
+        }
         self.require_owner(&ObjectAddress::relation(child))?;
         let wrong = |message: String| PgError::new(SqlState::WRONG_OBJECT_TYPE, message);
         if crel.partition_of.is_some() {
@@ -308,33 +311,67 @@ impl<'a> CatalogTxn<'a> {
         let snap = self.snapshot()?;
         let mut tables = vec![parent];
         tables.extend(snap.partition_ancestors(parent));
+        // PostgreSQL names the key's row for a partition after the row for the partition above it,
+        // numbered among its siblings: `fk_2`, then `fk_2_1` below that.
+        let mut suffix = String::new();
+        let mut below = child;
         for table in tables {
-            let mut below: Vec<Oid> = partition::partitions_of(&snap, table)?.into_iter().map(|(c, _)| c).collect();
-            let mut next = 0;
-            while let Some(&p) = below.get(next) {
-                next += 1;
-                below.extend(partition::partitions_of(&snap, p)?.into_iter().map(|(c, _)| c));
-            }
-            below.sort_unstable();
-            let n = below.iter().position(|t| *t == child).map_or(1, |i| i + 1);
-            let mut keys: Vec<(Oid, Oid, String)> = Vec::new();
+            let mut siblings: Vec<Oid> = partition::partitions_of(&snap, table)?.into_iter().map(|(c, _)| c).collect();
+            siblings.sort_unstable();
+            let n = siblings.iter().position(|t| *t == below).map_or(1, |i| i + 1);
+            suffix.insert_str(0, &format!("_{n}"));
+            below = table;
+            let mut keys: Vec<(Oid, Oid, String, String)> = Vec::new();
             for key in snap.foreign_keys_referencing(table) {
                 if key.kind != ConstraintKind::ForeignKey || !key.enforced || key.parent != 0 {
                     continue;
                 }
-                let name = format!("{}_{n}", key.name);
+                let name = format!("{}{suffix}", key.name);
+                let referencing = snap.relation(key.table).map(|r| r.name.clone()).unwrap_or_default();
                 // The departing partition takes its derived copy of an ancestor's key with it, so
-                // its rows have to be checked apart from the rows that stay.
-                let derived = snap.constraints_of(child).into_iter().find(|c| c.parent == key.oid);
+                // its rows have to be checked apart from the rows that stay. Below an intermediate
+                // partition the copy derives from the key through that partition's copy.
+                let derived = snap.constraints_of(child).into_iter().find(|c| {
+                    let mut above = c.parent;
+                    while above != 0 && above != key.oid {
+                        above = snap.constraint(above).map_or(0, |a| a.parent);
+                    }
+                    above == key.oid
+                });
                 if let Some(derived) = derived {
-                    keys.push((child, derived.oid, name.clone()));
+                    keys.push((child, derived.oid, name.clone(), referencing.clone()));
                 }
-                keys.push((key.table, key.oid, name));
+                keys.push((key.table, key.oid, name, referencing));
             }
-            for (table, constraint, name) in keys {
+            for (table, constraint, name, referencing) in keys {
                 let partition = child_name.to_string();
-                self.follow_up(FollowUp::CheckPartitionRemoval { table, constraint, partition, name });
+                self.follow_up(FollowUp::CheckPartitionRemoval { table, constraint, departed: child, partition, name, referencing });
             }
+        }
+        Ok(())
+    }
+
+    /// Take the parent's identity off `column` throughout a departing subtree. PG
+    /// `ATExecDropIdentity` recurses depth first and fails on a table that does not have it, as one
+    /// does that already existed below `top` when `top` was attached.
+    fn drop_partition_identity(&mut self, top: Oid, column: &str) -> Result<()> {
+        let snap = self.snapshot()?;
+        let mut pending = vec![top];
+        while let Some(oid) = pending.pop() {
+            let rel = snap.relation(oid).ok_or_else(|| errors::cache_lookup_failed("relation", oid))?;
+            if rel.column_by_name(column).is_none_or(|c| c.identity.is_none()) {
+                return Err(PgError::new(
+                    SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    format!("column \"{column}\" of relation \"{}\" is not an identity column", rel.name),
+                ));
+            }
+            self.update_relation(oid, |r| {
+                for c in r.columns.iter_mut().filter(|c| !c.dropped && c.name == column) {
+                    c.identity = None;
+                }
+                Ok(())
+            })?;
+            pending.extend(partition::partitions_of(&snap, oid)?.into_iter().rev().map(|(c, _)| c));
         }
         Ok(())
     }
@@ -552,17 +589,129 @@ impl<'a> CatalogTxn<'a> {
         self.drop_cloned_triggers(child)?;
         let shared: Vec<String> =
             par.columns.iter().filter(|c| !c.dropped && c.identity.is_some()).map(|c| c.name.clone()).collect();
+        for column in &shared {
+            self.drop_partition_identity(child, column)?;
+        }
         self.update_relation(child, |r| {
             for c in r.columns.iter_mut().filter(|c| !c.dropped) {
                 c.inh_count = 0;
                 c.is_local = true;
-                if shared.contains(&c.name) {
-                    c.identity = None;
-                }
             }
             r.inherits.retain(|p| *p != parent);
             r.partition_of = None;
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::ddl::spec::*;
+    use crate::env::CatalogEnv;
+    use crate::model::*;
+    use crate::testing;
+    use pgarbor_common::{MemKv, Oid, PgError};
+    use pgarbor_types::TypeId;
+
+    fn table(name: &str, kind: RelKind) -> CreateTableSpec {
+        let key = PartitionKeyItemSpec::column("a".into());
+        CreateTableSpec {
+            namespace: 2200,
+            name: name.into(),
+            owner: 10,
+            kind,
+            persistence: Persistence::Permanent,
+            columns: vec![ColumnSpec::new("a", TypeId::INT4)],
+            constraints: Vec::new(),
+            options: Vec::new(),
+            if_not_exists: false,
+            inherits: Vec::new(),
+            extra: CreateTableExtra {
+                partition_key: (kind == RelKind::PartitionedTable)
+                    .then(|| PartitionKeySpec { strategy: b'l', items: vec![key] }),
+                ..Default::default()
+            },
+        }
+    }
+
+    /// A partitioned table `par`, a table `plain` and a view `v`, all of the bootstrap superuser.
+    fn setup() -> (MemKv, CatalogEnv, [Oid; 3]) {
+        let (mut kv, env) = testing::bootstrapped().unwrap();
+        let view = ViewSpec {
+            namespace: 2200,
+            name: "v".into(),
+            owner: 10,
+            columns: vec![ColumnSpec::new("a", TypeId::INT4)],
+            query: StoredExpr { sql: "SELECT 1 AS a".into(), ..Default::default() },
+            or_replace: false,
+            materialized: false,
+            access_method: None,
+            populated: true,
+            check_option: None,
+            if_not_exists: false,
+            options: Vec::new(),
+            tablespace: None,
+        };
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            t.create_table(&table("par", RelKind::PartitionedTable))?;
+            t.create_table(&table("plain", RelKind::Table))?;
+            t.create_view(&view).map(|_| ())
+        })
+        .unwrap();
+        let oid = |n: &str| env.snapshot().user_relations().find(|r| r.name == n).unwrap().oid;
+        let oids = [oid("par"), oid("plain"), oid("v")];
+        (kv, env, oids)
+    }
+
+    fn attach_error(kv: &mut MemKv, env: &CatalogEnv, parent: Oid, child: Oid) -> PgError {
+        let bound = crate::partition::PartitionBound::List(vec![Some("1".into())]);
+        let of = PartitionOfSpec { parent, bound, positions: Default::default() };
+        testing::run(kv, env, |t| t.attach_partition(parent, child, &of)).map(|_| ()).unwrap_err()
+    }
+
+    #[test]
+    fn attach_partition_takes_only_tables() {
+        let (mut kv, env, [par, plain, view]) = setup();
+        for (parent, child, name) in [(par, view, "v"), (plain, par, "plain")] {
+            let err = attach_error(&mut kv, &env, parent, child);
+            assert_eq!(err.sqlstate.code(), "42809");
+            assert_eq!(err.message, format!("ALTER action ATTACH PARTITION cannot be performed on relation \"{name}\""));
+        }
+    }
+
+    #[test]
+    fn attach_partition_needs_ownership_of_the_parent() {
+        let (mut kv, env, [par, plain, _]) = setup();
+        let role = CreateRoleSpec {
+            name: "u".into(),
+            superuser: false,
+            inherit: true,
+            create_role: false,
+            create_db: false,
+            can_login: false,
+            replication: false,
+            bypass_rls: false,
+            conn_limit: -1,
+            password: None,
+            valid_until: None,
+            in_roles: Vec::new(),
+            members: Vec::new(),
+            admins: Vec::new(),
+        };
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            let user = t.create_role(&role)?;
+            let mut child = table("child", RelKind::Table);
+            child.owner = user;
+            t.create_table(&child).map(|_| ())
+        })
+        .unwrap();
+        let child = env.snapshot().user_relations().find(|r| r.name == "child").unwrap();
+        let (child, user) = (child.oid, child.owner);
+        let env = env.with_current_user(user, &Default::default()).unwrap();
+        for (parent, name) in [(par, "par"), (plain, "plain")] {
+            let err = attach_error(&mut kv, &env, parent, child);
+            assert_eq!(err.sqlstate.code(), "42501");
+            assert_eq!(err.message, format!("must be owner of table {name}"));
+        }
     }
 }

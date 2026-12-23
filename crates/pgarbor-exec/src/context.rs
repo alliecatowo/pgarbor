@@ -66,6 +66,10 @@ pub trait GucAccess {
     fn set_outlives_local(&self, _name: &str) -> bool {
         false
     }
+    /// The value `RESET name` brings back, when the adapter keeps one.
+    fn reset_value(&self, _name: &str) -> Option<String> {
+        None
+    }
     /// Record an already authorized change of the current role: the `role` setting becomes `name`
     /// and `role_oid` (`0` = none) is what transaction and savepoint ends restore.
     fn set_role(&self, _name: &str, _role_oid: Oid, _is_superuser: bool, _is_local: bool) -> Result<()> {

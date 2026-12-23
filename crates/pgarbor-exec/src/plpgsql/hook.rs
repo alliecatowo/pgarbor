@@ -60,15 +60,17 @@ pub struct KeptStatement {
 /// The bound statements of one function by their place in its body and text.
 pub type KeptStatements = RefCell<HashMap<usize, HashMap<String, Rc<KeptStatement>>>>;
 
+/// Session (backend pid), function, trigger (else 0) and input types.
+type KeptKey = (i32, Oid, Oid, Vec<TypeId>);
+
 thread_local! {
-    /// By session (backend pid) and function.
-    static KEPT: RefCell<HashMap<(i32, Oid), Rc<KeptStatements>>> = RefCell::new(HashMap::new());
+    static KEPT: RefCell<HashMap<KeptKey, Rc<KeptStatements>>> = RefCell::new(HashMap::new());
 }
 
 /// Drop every statement kept for session `pid` (its end, or DISCARD PLANS).
 pub fn forget_statements(pid: i32) {
     // A session can end while the thread's locals are being torn down.
-    let _ = KEPT.try_with(|k| k.borrow_mut().retain(|(p, _), _| *p != pid));
+    let _ = KEPT.try_with(|k| k.borrow_mut().retain(|(p, ..), _| *p != pid));
 }
 
 /// Binder hook over the interpreter's variables (module docs).
@@ -383,7 +385,8 @@ impl Interp {
             if self.fn_oid == 0 {
                 return Rc::default();
             }
-            let key = (cx.se.services.backend_pid(), self.fn_oid);
+            // As in PostgreSQL's function cache, each trigger and each set of input types has its own.
+            let key = (cx.se.services.backend_pid(), self.fn_oid, self.trigger_oid, self.param_values().0);
             KEPT.with(|k| Rc::clone(k.borrow_mut().entry(key).or_default()))
         }))
     }
@@ -606,6 +609,8 @@ impl Interp {
             }
             err.with_context_line(format!("SQL statement \"{}\"", text))
         };
+        // PG runs dynamic SQL atomically: a CALL or DO in it may not end the transaction.
+        cx.stmt.nonatomic = false;
         let mark = cx.se.notices.borrow().len();
         let types: Vec<TypeId> = using.iter().map(|(_, t)| *t).collect();
         let values: Vec<Datum> = using.iter().map(|(v, _)| v.clone()).collect();

@@ -39,6 +39,7 @@ static INDEXES: LazyLock<Vec<Index>> = LazyLock::new(|| {
                         nulls_first: false,
                         stat_target: None,
                         entry_collation: 0,
+                        expr_collation: 0,
                     })
                 })
                 .collect::<Vec<_>>();

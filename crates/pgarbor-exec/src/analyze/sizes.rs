@@ -133,7 +133,16 @@ fn change(cx: &mut ExecContext, table: Oid, f: impl FnOnce(&mut RelationStats)) 
 /// Indexes of `table` were built; its own estimates stay (PG leaves them alone with autovacuum off).
 pub(crate) fn record_builds(cx: &mut ExecContext, table: Oid, built: &[BuiltIndex], origin: Origin) -> Result<()> {
     change(cx, table, |s| built.iter().for_each(|b| put_built(s, b, origin)))?;
-    built.iter().try_for_each(|b| heap_space::index_built(cx, table, b.index))
+    let missing = heap_space::dead_entries(cx, table)?;
+    built.iter().try_for_each(|b| {
+        // A btree keeps the pages of its build until it is built again.
+        let pages = match b.method {
+            IndexMethod::Brin => 0,
+            _ if b.entries == 0 => 0,
+            _ => u32::try_from(index_pages(b.method, b.entries, b.key_size)).unwrap_or(0),
+        };
+        heap_space::index_built(cx, b.index, pages, missing)
+    })
 }
 
 /// ALTER TABLE gave `table` new storage, whose rows were not counted, and rebuilt its indexes.
@@ -145,11 +154,13 @@ pub(crate) fn record_rewrite(cx: &mut ExecContext, table: Oid, built: &[BuiltInd
     heap_space::forget(cx, table, false)
 }
 
-/// REFRESH MATERIALIZED VIEW replaced the storage of `relation` and filled it row by row.
-pub(crate) fn record_refresh(cx: &mut ExecContext, relation: Oid) -> Result<()> {
+/// REFRESH MATERIALIZED VIEW replaced the storage of `relation`. `built` holds what was counted by
+/// the indexes built from the finished rows; the others were filled row by row and are measured here.
+pub(crate) fn record_refresh(cx: &mut ExecContext, relation: Oid, built: &[BuiltIndex]) -> Result<()> {
     let owner = cx.se.env.snapshot().relation(relation).ok_or_else(|| error::relation_vanished(relation))?.owner;
     let indexes = crate::ctas::with_restricted_search_path(cx, owner, true, |cx| {
-        let td = tabledesc::build_table_desc(&cx.se, relation)?;
+        let mut td = tabledesc::build_table_desc(&cx.se, relation)?;
+        td.indexes.retain(|i| built.iter().all(|b| b.index != i.oid));
         if td.indexes.is_empty() {
             return Ok(Vec::new());
         }
@@ -164,6 +175,7 @@ pub(crate) fn record_refresh(cx: &mut ExecContext, relation: Oid) -> Result<()> 
     change(cx, relation, |s| {
         forget_table_size(s);
         indexes.iter().for_each(|i| put_index(s, i.index, i.pages, i.tuples));
+        built.iter().for_each(|b| put_built(s, b, Origin::Rebuilt));
     })
 }
 

@@ -25,9 +25,10 @@ use super::scope::{add_range_entry, NsColumn, NsItem, ViewRow};
 use super::select;
 use super::target_table::{build_target_table, DmlKind};
 use crate::ir::{
+    RowExpr,
     ArbiterSpec, Assignment, BoolExpr, BoolOp, BoundDelete, BoundExpr, BoundInsert, BoundQuery, BoundUpdate, ConflictAction,
-    DistinctSpec, PseudoRelation,
-    ExprKind, FromItem, InsertSource, QueryBody, RangeEntry, RangeKind, RulePrivilege, TargetTable, TargetWco, WcoKind,
+    DistinctSpec, ExprKind, FromItem, InsertSource, PseudoRelation, QueryBody, RangeEntry, RangeKind, RulePrivilege,
+    TargetTable, TargetWco, WcoKind,
 };
 use crate::parser;
 
@@ -787,6 +788,27 @@ fn arbitration(ins: &BoundInsert) -> Option<Arbitration> {
     }
 }
 
+/// Spell out every whole-row reference to range entry `rt`, a row of the view, as a row of the view's
+/// columns (PG `ReplaceVarFromTargetList`), for [`substitute_view_columns`] to map one by one.
+fn expand_whole_rows(info: &ViewInfo, names: &[String], expr: &mut BoundExpr, rt: u32) -> Result<()> {
+    super::rule_walk::walk_expr(expr, 0, &mut |e: &mut BoundExpr, depth: u32| -> Result<bool> {
+        if !matches!(&e.kind, ExprKind::Column(c) if c.levels_up == depth && c.rt_index == rt && c.attnum == 0) {
+            return Ok(false);
+        }
+        let mut args = Vec::with_capacity(info.col_exprs.len());
+        for (attnum, column) in (1..).zip(&info.col_exprs) {
+            let Some(column) = column else {
+                return Err(PgError::unimplemented("SQL-25", "this view column in ON CONFLICT"));
+            };
+            args.push(BoundExpr::column(depth, rt, attnum, column.ty));
+        }
+        let row = RowExpr { args, names: names.to_vec(), explicit_cast: false };
+        *e = BoundExpr::new(ExprKind::Row(Box::new(row)), e.ty);
+        // The new references are still to be substituted, by the caller's next pass.
+        Ok(true)
+    })
+}
+
 /// Replace every reference to a view column of range entry `rt`, at any sub-query depth, by the
 /// base-table expression behind that column.
 fn substitute_view_columns(info: &ViewInfo, expr: &mut BoundExpr, rt: u32) -> Result<()> {
@@ -816,7 +838,13 @@ fn substitute_view_columns(info: &ViewInfo, expr: &mut BoundExpr, rt: u32) -> Re
 /// Move `ON CONFLICT` of an INSERT through a view onto the base table (PG `rewriteTargetView`): the
 /// inference columns, the SET targets and the `excluded` references name view columns. References to the
 /// existing row are already bound to base columns.
-fn rewrite_on_conflict(b: &mut Binder, info: &ViewInfo, base: &TargetTable, ins: &mut BoundInsert) -> Result<()> {
+fn rewrite_on_conflict(
+    b: &mut Binder,
+    info: &ViewInfo,
+    view_columns: &[String],
+    base: &TargetTable,
+    ins: &mut BoundInsert,
+) -> Result<()> {
     let Some(oc) = ins.on_conflict.as_mut() else { return Ok(()) };
     if let ArbiterSpec::Inferred { elements, predicate, quals } = &mut oc.arbiter.spec {
         // The inference elements and predicate were bound over the view's columns (rt 1).
@@ -846,6 +874,7 @@ fn rewrite_on_conflict(b: &mut Binder, info: &ViewInfo, base: &TargetTable, ins:
     let excluded_rt = oc.excluded_rt;
     let ConflictAction::DoUpdate { assignments, where_ } = &mut oc.action else { return Ok(()) };
     let to_base = |mut e: BoundExpr| -> Result<BoundExpr> {
+        expand_whole_rows(info, view_columns, &mut e, excluded_rt)?;
         substitute_view_columns(info, &mut e, excluded_rt)?;
         Ok(e)
     };
@@ -893,8 +922,9 @@ pub fn rewrite_insert(b: &mut Binder, ins: &mut BoundInsert) -> Result<()> {
     if let Some(Arbitration { assigned }) = arbitration(ins) {
         writes.push((acl_mode::UPDATE, assigned));
     }
-    rewrite_on_conflict(b, &info, &tt, ins)?;
     require_levels(&info, &mut tt, ins.range_table.first_mut(), writes)?;
+    let view_columns: Vec<String> = view.columns.iter().map(|c| c.name.clone()).collect();
+    rewrite_on_conflict(b, &info, &view_columns, &tt, ins)?;
     let mut cols = Vec::with_capacity(ins.columns.len());
     for a in &ins.columns {
         cols.push(map_attnum(&info, *a)?);

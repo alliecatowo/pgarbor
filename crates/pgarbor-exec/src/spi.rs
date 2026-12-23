@@ -436,6 +436,15 @@ fn reject_restricted_identity_change(cx: &ExecContext, name: &str) -> Result<()>
     ))
 }
 
+/// `RESET ROLE`: back to the role of the login (a stored or startup `role` setting), which was authorized then.
+fn reset_role(cx: &mut ExecContext) -> Result<()> {
+    reject_restricted_identity_change(cx, "role")?;
+    let value = cx.se.guc.reset_value("role").unwrap_or_else(|| "none".to_string());
+    // The login recorded the role's OID, which still names it after a rename.
+    let user = cx.se.guc.connection_value("role_oid").and_then(|v| v.parse().ok()).unwrap_or(0);
+    switch_role(cx, &value, user, false)
+}
+
 /// Act as `user`, with `value` as the `role` setting. The caller has authorized it.
 pub(crate) fn switch_role(cx: &mut ExecContext, value: &str, user: Oid, local: bool) -> Result<()> {
     let session_user = cx.se.env.session_user();
@@ -527,6 +536,10 @@ fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> Result<Opti
         S::SetSessionAuthorization { .. } => {
             reject_restricted_identity_change(cx, "session_authorization")?;
             Err(PgError::unimplemented("EXE-06", "SET SESSION AUTHORIZATION inside a function"))
+        }
+        S::Reset(Some(name)) if name == "role" => {
+            reset_role(cx)?;
+            Ok(Some(SpiResult { tag: "RESET".into(), ..SpiResult::default() }))
         }
         S::Reset(_)
         | S::Show(None)

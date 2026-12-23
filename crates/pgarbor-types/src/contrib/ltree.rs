@@ -457,10 +457,20 @@ impl Lquery {
             let mut next = vec![false; labels.len() + 1];
             // How many labels before position `i` the level matches in a row.
             let mut run = 0;
+            // The last reachable position at least `low` labels back: the range holds one if this one is in it.
+            let mut last = None;
+            let mut any = false;
             for i in 0..=labels.len() {
                 run = if i > 0 && level.matches(labels[i - 1]) { run + 1 } else { 0 };
+                if let Some(start) = i.checked_sub(level.low).filter(|&start| reached[start]) {
+                    last = Some(start);
+                }
                 let most = level.high.min(run);
-                next[i] = level.low <= most && reached[i - most..=i - level.low].contains(&true);
+                next[i] = level.low <= most && last.is_some_and(|start| start >= i - most);
+                any |= next[i];
+            }
+            if !any {
+                return false;
             }
             reached = next;
         }
@@ -484,6 +494,8 @@ pub struct Ltxtquery(Search);
 struct SearchParser<'a> {
     rest: std::str::Chars<'a>,
     depth: usize,
+    /// Bytes the operands read so far take in PostgreSQL's operand area.
+    operand_bytes: usize,
 }
 
 impl SearchParser<'_> {
@@ -570,6 +582,12 @@ impl SearchParser<'_> {
         if out.label.chars().count() > MAX_LABEL_CHARS {
             return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "operand is too long"));
         }
+        // PostgreSQL addresses each operand with 16 bits. This also bounds the height of the tree that a
+        // chain of operators builds, which is written, matched and dropped recursively.
+        if self.operand_bytes >= usize::from(u16::MAX) {
+            return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "value is too big"));
+        }
+        self.operand_bytes += out.label.len() + 1;
         Ok(Search::Label(out))
     }
 }
@@ -617,7 +635,7 @@ impl Search {
 
 impl Ltxtquery {
     pub fn parse(s: &str) -> Result<Ltxtquery> {
-        let mut parser = SearchParser { rest: s.chars(), depth: 0 };
+        let mut parser = SearchParser { rest: s.chars(), depth: 0, operand_bytes: 0 };
         parser.any_of().map(Ltxtquery)
     }
 
@@ -776,6 +794,24 @@ mod tests {
         assert!(parse_ltree("a.b-c.d_e").is_ok() && parse_ltree("").is_ok());
         assert_eq!(message(parse_ltree("a..b").unwrap_err()), "ltree syntax error at character 3|");
         assert_eq!(message(parse_ltree("a.").unwrap_err()), "ltree syntax error|Unexpected end of input.");
+    }
+
+    #[test]
+    fn repetition_ranges() {
+        let matches = |query: &str, path: &str| Lquery::parse(query).expect("parses").matches(path);
+        for (query, path, wanted) in [
+            ("a.*{1,2}.b", "a.x.b", true),
+            ("a.*{1,2}.b", "a.b", false),
+            ("a.*{1,2}.b", "a.x.x.x.b", false),
+            ("*.a{2,3}.b", "a.x.a.a.b", true),
+            ("*.a{2,3}.b", "a.a.x.a.b", false),
+        ] {
+            assert_eq!(matches(query, path), wanted, "{query} {path}");
+        }
+        // The longest path: each level takes time in proportion to it, not to its square.
+        let long = vec!["a"; MAX_LEVELS].join(".");
+        assert!(!matches("z.*", &long));
+        assert!(matches("a.*", &long) && matches("*.a", &long) && !matches("a.*.z", &long));
     }
 
     #[test]

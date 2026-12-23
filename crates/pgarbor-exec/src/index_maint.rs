@@ -44,6 +44,9 @@
 //! no probe; `lock_and_read_latest` the probe (so the conflicting row cannot vanish/change under us);
 //! first index with a live value wins: return the conflicting `rowid` and the LATEST committed image
 //! of that heap row (via `rowstore::lock_row`), and keep the probe locks. No entries are written.
+//! An index with a user comparison function has one lock for all its keys, so that one is not kept: on
+//! a conflict the locks of the keys found free and of that index are released before the wait for the
+//! row, and the arbiters are probed again if the row was deleted or changed its key meanwhile.
 //! A probe that holds exclusion constraint locks never waits for a key or a writer: it gives its
 //! locks up, waits and starts over.
 //! An insert must not wait either while it holds the arbitration of an exclusion constraint: once the
@@ -476,21 +479,21 @@ pub fn find_conflict(
             };
         }
         let blocker = match probe {
-            Probe::Done(None) if excluding => match blocked_insert(ex, td, row, arbiters)? {
-                Some(blocker) => blocker,
+            Probe::Done(None) if excluding => match blocked_insert(ex, td, row, arbiters, &mut probed)? {
+                Some(blocker) => Some(blocker),
                 None => return Ok(None),
             },
             Probe::Done(found) => return Ok(found),
-            Probe::Wait(writer) => Blocker::Writer(writer),
-            Probe::Again => Blocker::Gone,
+            Probe::Wait(writer) => Some(Blocker::Writer(writer)),
+            Probe::Again => None,
         };
         // The other transaction may need any lock this probe took before it can finish.
         crate::exclusion::release_all(ex, td)?;
         for key in probed {
             ex.txn().release_key(&key)?;
         }
+        let Some(blocker) = blocker else { continue };
         match blocker {
-            Blocker::Gone => {}
             Blocker::Writer(writer) => {
                 ex.txn().wait_for_key(&writer, WaitPolicy::Block)?;
             }
@@ -526,8 +529,6 @@ fn is_arbiter(idx: &IndexDesc, arbiters: Option<&[Oid]>) -> bool {
 
 /// What an insert whose arbiters are clear would have to wait for.
 enum Blocker<'a> {
-    /// Nothing any more.
-    Gone,
     /// The unfinished writer of an arbiter's row.
     Writer(Vec<u8>),
     /// A key of another unique index, with the values it encodes.
@@ -540,12 +541,15 @@ enum Blocker<'a> {
 
 /// Go through the indexes that do not arbitrate, in the order the insert will: take their unique
 /// keys, so that the insert does not wait for one, and find the first thing it would wait for. A
-/// conflict is the insert's error.
+/// conflict is the insert's error. `probed` collects the compared index locks this pass took: each
+/// covers its whole index, so the wait gives them up. The single keys stay locked, as PostgreSQL has
+/// inserted their entries by the time it waits.
 fn blocked_insert<'a>(
     ex: &mut Executor,
     td: &'a TableDesc,
     row: &[Datum],
     arbiters: Option<&[Oid]>,
+    probed: &mut Vec<Vec<u8>>,
 ) -> Result<Option<Blocker<'a>>> {
     for idx in td.indexes.iter().filter(|i| !i.deferrable && !is_arbiter(i, arbiters)) {
         if !idx.exclusion.is_empty() {
@@ -562,9 +566,14 @@ fn blocked_insert<'a>(
             if let Some(lock) = compared::lock_busy(ex, idx, row)? {
                 return Ok(Some(Blocker::ComparedKey(lock)));
             }
-            if let Some((_, values)) = compared::find_equal(ex, idx, None, row)? {
-                crate::exclusion::release_all(ex, td)?;
-                return Err(taken_key(ex, td, idx, &values)?);
+            probed.push(compared::lock_key(idx));
+            match compared::look(ex, idx, None, row)? {
+                compared::Look::Clear => {}
+                compared::Look::Conflict(_, values) => {
+                    crate::exclusion::release_all(ex, td)?;
+                    return Err(taken_key(ex, td, idx, &values)?);
+                }
+                compared::Look::Wait(writer) => return Ok(Some(Blocker::Writer(writer))),
             }
         } else if idx.unique {
             let Some(entry) = index_key::make_entry(ex, idx, 0, row)? else { continue };
@@ -586,11 +595,11 @@ enum Probe {
     Done(Option<ConflictRow>),
     /// Wait for this key, holding none of the probe's locks, and probe again.
     Wait(Vec<u8>),
-    /// The row that had the key lost it before it could be locked: probe again.
+    /// The conflicting row is gone or has another key now: probe again.
     Again,
 }
 
-/// One pass over the arbiters. `probed` collects the unique keys this pass locked and found free.
+/// One pass over the arbiters. `probed` collects the unique locks this pass took and found free.
 fn probe_arbiters(
     ex: &mut Executor,
     td: &TableDesc,
@@ -629,21 +638,26 @@ fn probe_arbiters(
                     return Ok(Probe::Wait(lock));
                 }
             }
-            match compared::find_equal(ex, idx, None, row)? {
-                Some((entry, _)) => {
-                    crate::exclusion::release_all(ex, td)?;
-                    if !lock_row {
-                        crate::exclusion::check_newest_visible(ex, td, entry.rowid)?;
-                        let found = ConflictRow { index: idx.oid, rowid: entry.rowid, row: Vec::new(), changed: false };
-                        return Ok(Probe::Done(Some(found)));
-                    }
-                    return Ok(match conflicting_row(ex, td, idx, entry.rowid, None)? {
-                        Some(row) => Probe::Done(Some(row)),
-                        None => Probe::Again,
-                    });
-                }
-                None => continue,
+            let found = compared::look(ex, idx, None, row)?;
+            probed.push(compared::lock_key(idx));
+            let entry = match found {
+                compared::Look::Clear => continue,
+                compared::Look::Wait(writer) => return Ok(Probe::Wait(writer)),
+                compared::Look::Conflict(entry, _) => entry,
+            };
+            crate::exclusion::release_all(ex, td)?;
+            // No insert follows. The holder of the row may need any of these locks before it ends.
+            for key in probed.drain(..) {
+                ex.txn().release_key(&key)?;
             }
+            if !lock_row {
+                crate::exclusion::check_newest_visible(ex, td, entry.rowid)?;
+                return Ok(Probe::Done(Some(ConflictRow { index: idx.oid, rowid: entry.rowid, row: Vec::new(), changed: false })));
+            }
+            return Ok(match conflicting_row(ex, td, idx, entry.rowid, None)? {
+                Some(c) if compared::same_key(ex, idx, row, &c.row)? => Probe::Done(Some(c)),
+                _ => Probe::Again,
+            });
         }
         // The probe does not depend on the rowid (unique entries without a NULL have no suffix), so
         // a placeholder rowid 0 is fine for the proposed row, which has none yet.
@@ -693,10 +707,7 @@ fn conflicting_row(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, rowid: u6
     let (row, changed) = match rowstore::lock_row(ex, td, rowid, LockMode::ForUpdate, WaitPolicy::Block)? {
         RowLock::Current(row) => (row, false),
         RowLock::Changed(row) => (row, true),
-        RowLock::Gone if probe.is_some() => return Ok(None),
-        RowLock::Gone => {
-            return Err(PgError::corruption(format!("index \"{}\" has a live entry for missing row {rowid}", idx.name)));
-        }
+        RowLock::Gone => return Ok(None),
         RowLock::NotAvailable => {
             return Err(PgError::internal(format!("row lock for rowid {rowid} not available under a blocking wait")));
         }

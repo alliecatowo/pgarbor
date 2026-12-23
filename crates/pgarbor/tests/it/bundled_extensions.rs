@@ -197,6 +197,9 @@ fn cube_values_that_are_equal_but_spelled_differently_match() {
         ("SELECT c::text FROM a WHERE c IN (SELECT c FROM b)", "(NaN)"),
         ("SELECT count(*)::text FROM (SELECT c FROM a UNION ALL SELECT c FROM b) x GROUP BY c", "3"),
         ("SELECT count(*)::text FROM (SELECT c FROM b UNION ALL SELECT '(NaN)' UNION SELECT c FROM b) x", "1"),
+        // Nor inside an anonymous record.
+        ("SELECT count(*)::text FROM (SELECT row(c) r FROM a) x JOIN (SELECT row(c) r FROM b) y USING (r)", "1"),
+        ("SELECT count(*)::text FROM (SELECT row(c) FROM a WHERE c::text = '(NaN)' UNION SELECT row(c) FROM b) x", "1"),
     ] {
         assert_eq!(rows(&mut s, sql), vec![vec![Datum::text(wanted)]], "{sql}");
     }
@@ -213,6 +216,22 @@ fn ltxtquery_reads_back_the_text_it_stores() {
         assert_eq!(text(&mut s, &format!("SELECT ('a'::ltree @ {query})::text")), "true", "{terms}");
         assert_eq!(text(&mut s, &format!("SELECT ({query}::text::ltxtquery::text = {query}::text)::text")), "true", "{terms}");
     }
+}
+
+#[test]
+fn ltxtquery_operands_are_limited_as_in_postgresql() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "postgres");
+    execute(&mut s, "CREATE EXTENSION ltree");
+    for operator in ["&", "|"] {
+        let sql = format!("SELECT (repeat('a{operator}', 1000000) || 'a')::ltxtquery");
+        assert_eq!(failure(&mut s, &sql), "22023 value is too big", "{operator}");
+    }
+    // The 5959th operand of this length starts past the last offset that 16 bits hold.
+    let sql = "SELECT (repeat('bbbbbbbbbb|', 5958) || 'a')::ltxtquery";
+    assert_eq!(failure(&mut s, sql), "22023 value is too big");
+    let fits = "SELECT ('a'::ltree @ (repeat('bbbbbbbbbb|', 5957) || 'a')::ltxtquery)::text";
+    assert_eq!(text(&mut s, fits), "true");
 }
 
 #[test]

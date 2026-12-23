@@ -76,7 +76,7 @@ pub fn insert_or_resolve(
     // DO NOTHING only needs to know that the row is there.
     let lock_row = !matches!(conflict.action, ConflictPlanAction::DoNothing);
     // The row must be valid even when it will not be stored (PG `ExecInsert`: `ExecConstraints` first).
-    dml_insert::check_new_row(ex, td, &full_row)?;
+    dml_insert::check_new_row(ex, td, &full_row, pgarbor_sql::ir::WcoKind::RlsInsert)?;
     if let Some(found) = index_maint::find_conflict(ex, td, &full_row, arbiters, lock_row)? {
         return resolve_conflict(ex, td, root, conflict, &full_row, found, state);
     }

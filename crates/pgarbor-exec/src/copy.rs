@@ -1213,6 +1213,7 @@ fn exec_copy_from(cx: &mut ExecContext, c: &BoundCopy, chan: &mut dyn CopyChanne
         fmt: &fmt,
         skipped: 0,
     };
+    cx.stmt.written.push((td.oid, attnums.clone()));
     // A COPY run by a function is not part of the query that called it.
     let outer_changes = std::mem::take(&mut cx.stmt.changes);
     let outer_requeued = std::mem::take(&mut cx.stmt.requeued_after);
@@ -1221,6 +1222,7 @@ fn exec_copy_from(cx: &mut ExecContext, c: &BoundCopy, chan: &mut dyn CopyChanne
     cx.stmt.written.pop();
     cx.stmt.changes = outer_changes;
     cx.stmt.requeued_after = outer_requeued;
+    cx.stmt.written.pop();
     let count = copied?;
     Ok(ExecResult::command(format!("COPY {count}")))
 }

@@ -375,8 +375,8 @@ pub trait ExecTxn: KvWrite {
     fn create_database(&mut self, oid: Oid, source: DatabaseSource) -> Result<()>;
     /// Remove the data tree of a logical database at commit.
     fn drop_database(&mut self, oid: Oid, name: &str, force: bool) -> Result<()>;
-    /// Roles of the other sessions connected to database `oid`.
-    fn other_database_session_users(&self, oid: Oid) -> Vec<String>;
+    /// Authenticated roles of the other sessions connected to database `oid`.
+    fn other_database_session_roles(&self, oid: Oid) -> Vec<Oid>;
     /// Check after locking the entire rewrite set and before any mutation: the snapshot has the latest
     /// rows of `tables`. A transaction snapshot that lacks some fails with 40001.
     fn ensure_rewrite_snapshot(&mut self, tables: &[RelId]) -> Result<()>;
@@ -943,8 +943,8 @@ impl ExecTxn for TxnKv<'_> {
         self.txn_mut().drop_database(oid, name, force)
     }
 
-    fn other_database_session_users(&self, oid: Oid) -> Vec<String> {
-        self.txn().other_database_session_users(oid)
+    fn other_database_session_roles(&self, oid: Oid) -> Vec<Oid> {
+        self.txn().other_database_session_roles(oid)
     }
 
     fn require_unused_database(&self, oid: Oid, name: &str) -> Result<()> {

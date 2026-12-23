@@ -825,6 +825,7 @@ mod tests {
                 name: "c1".to_string(),
                 type_id: TypeId::new(23, -1),
                 collation: 0,
+                expr_collation: 0,
                 opclass: 1978,
                 descending: false,
                 nulls_first: false,

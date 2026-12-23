@@ -317,3 +317,28 @@ fn file_written_before_row_placement_returns_the_same_rows() {
     let db = Database::open(&path, OpenOptions::default()).unwrap();
     assert_eq!(show(&mut session(&db, "main"), t), written);
 }
+
+/// The first TRUNCATE after a reopen happens before the table's counters are read from the file. The
+/// new rows are still in another storage than the deleted ones, whose cleanup leaves them alone.
+#[test]
+fn a_truncate_after_reopening_keeps_old_cleanup_off_new_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("marks.pga");
+    {
+        let db = Database::create(&path, OpenOptions::default()).unwrap();
+        let mut s = session(&db, "main");
+        execute(&mut s, "CREATE TABLE t (v int)");
+        execute(&mut s, "INSERT INTO t VALUES (1)");
+    }
+    let db = Database::open(&path, OpenOptions::default()).unwrap();
+    let (mut old, mut writer, mut locker) = (session(&db, "main"), session(&db, "main"), session(&db, "main"));
+    execute(&mut old, "BEGIN");
+    execute(&mut old, "SELECT txid_current()");
+    execute(&mut writer, "DELETE FROM t");
+    execute(&mut writer, "TRUNCATE t");
+    execute(&mut writer, "INSERT INTO t VALUES (2)");
+    execute(&mut locker, "BEGIN");
+    execute(&mut locker, "SELECT v FROM t FOR UPDATE");
+    execute(&mut old, "COMMIT");
+    assert_eq!(show(&mut writer, "SELECT (xmax <> 0)::text FROM t"), "true");
+}

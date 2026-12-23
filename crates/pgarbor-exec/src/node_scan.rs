@@ -297,7 +297,15 @@ impl RowSource for ResultSource {
     }
 }
 
-pub fn build_result(_node: &PlanNode, n: &ResultNode, _b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
+pub fn build_result(_node: &PlanNode, n: &ResultNode, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
+    for relation in &n.unscanned {
+        let table = &relation.table;
+        if relation.is_virtual {
+            require_virtual_select(b, table)?;
+        } else {
+            perm::require_scan_select(&b.cx.se, table)?;
+        }
+    }
     Ok(Box::new(ResultSource {
         exprs: n.exprs.clone(),
         one_time_filter: n.one_time_filter.clone(),
@@ -1163,15 +1171,19 @@ impl RowSource for VirtualScanSource {
     }
 }
 
+fn require_virtual_select(b: &BuildCtx, table: &TableRef) -> Result<()> {
+    // `SELECT ... FROM seq` needs SELECT on the sequence (USAGE alone is not enough).
+    if b.cx.se.env.snapshot().sequence(table.oid).is_some() {
+        perm::require_relation_privilege_as(&b.cx.se, table.oid, acl_mode::SELECT, &[], table.check_as)?;
+    }
+    perm::require_catalog_select(&b.cx.se, table.oid, &table.name, &table.select_cols, table.check_as)
+}
+
 pub fn build_virtual_scan(node: &PlanNode, n: &VirtualScan, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
     if let Some(scan) = crate::toast::build_scan(n, b)? {
         return Ok(scan);
     }
-    // `SELECT ... FROM seq` needs SELECT on the sequence (USAGE alone is not enough).
-    if b.cx.se.env.snapshot().sequence(n.table.oid).is_some() {
-        perm::require_relation_privilege_as(&b.cx.se, n.table.oid, acl_mode::SELECT, &[], n.table.check_as)?;
-    }
-    perm::require_catalog_select(&b.cx.se, n.table.oid, &n.table.name, &n.table.select_cols, n.table.check_as)?;
+    require_virtual_select(b, &n.table)?;
     Ok(Box::new(VirtualScanSource {
         oid: n.table.oid,
         width: node.width().saturating_sub(n.system.len()),

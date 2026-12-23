@@ -8,11 +8,15 @@ use pgarbor_catalog::builtin::proc_support;
 use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::Oid;
 use pgarbor_sql::ir::{BoundExpr, ExprKind, FuncCallExpr};
+use pgarbor_types::numeric::arith::{add, div_trunc, sign, sub};
 use pgarbor_types::numeric::funcs::to_f64;
+use pgarbor_types::numeric::Numeric;
 use pgarbor_types::Datum;
 
 /// PG `prorows` of the builtin set-returning functions without a value of their own.
 const DEFAULT_ROWS: f64 = 1000.0;
+/// PG `MAXIMUM_ROWCOUNT`.
+const MAX_ROWS: f64 = 1e100;
 const DAY_MICROS: f64 = 86_400e6;
 
 /// Rows of one call, at least 1.
@@ -32,10 +36,7 @@ fn supported_rows(env: &CatalogEnv, support: Oid, args: &[BoundExpr]) -> Option<
             Datum::Int8(n) => Some(*n as f64),
             _ => None,
         }),
-        "generate_series_numeric_support" => series(args, |v| match v {
-            Datum::Numeric(n) => to_f64(n).ok().filter(|n| n.is_finite()),
-            _ => None,
-        }),
+        "generate_series_numeric_support" => numeric_series(args),
         "generate_series_timestamp_support" => series(args, |v| match v {
             Datum::Timestamp(t) | Datum::TimestampTz(t) => Some(*t as f64),
             // PG `interval_to_double`-style: a month counts as 30 days.
@@ -67,6 +68,28 @@ fn series(args: &[BoundExpr], number: impl Fn(&Datum) -> Option<f64>) -> Option<
     (step != 0.0).then(|| ((finish - start + step) / step).floor())
 }
 
+/// `series` for numeric bounds, which counts before it rounds to `f64` as PostgreSQL does.
+fn numeric_series(args: &[BoundExpr]) -> Option<f64> {
+    let (start, finish) = (args.first()?, args.get(1)?);
+    if args.iter().any(|e| matches!(&e.kind, ExprKind::Const(Datum::Null))) {
+        return Some(0.0);
+    }
+    let value = |e: &BoundExpr| match &e.kind {
+        ExprKind::Const(Datum::Numeric(n)) if n.is_finite() => Some(n.clone()),
+        _ => None,
+    };
+    let one = Numeric::from_i64(1);
+    let step = args.get(2).map_or(Some(one.clone()), value)?;
+    // A step of zero fails to divide here and is an error at run time.
+    let steps = div_trunc(&sub(&value(finish)?, &value(start)?).ok()?, &step).ok()?;
+    let count = add(&steps, &one).ok()?;
+    if sign(&count).ok()? == Numeric::from_i64(-1) {
+        return Some(0.0);
+    }
+    // A count beyond `f64` is beyond the largest row estimate too.
+    Some(to_f64(&count).unwrap_or(f64::INFINITY).min(MAX_ROWS))
+}
+
 /// PG `estimate_array_length`.
 fn array_length(e: &BoundExpr) -> f64 {
     match &e.kind {
@@ -94,5 +117,17 @@ mod tests {
         assert_eq!(series(&[int4(1), int4(10), int4(0)], number), None);
         assert_eq!(series(&[int4(1), BoundExpr::null(TypeId::INT4)], number), Some(0.0));
         assert_eq!(series(&[], number), None);
+    }
+
+    #[test]
+    fn a_numeric_series_is_counted_before_it_is_rounded() {
+        let n = |v: i64| BoundExpr::constant(Datum::Numeric(Numeric::from_i64(v)), TypeId::NUMERIC);
+        // The bounds are the same `f64`.
+        assert_eq!(numeric_series(&[n(i64::MAX - 999), n(i64::MAX)]), Some(1000.0));
+        assert_eq!(numeric_series(&[n(1), n(10), n(2)]), Some(5.0));
+        assert_eq!(numeric_series(&[n(10), n(1), n(-3)]), Some(4.0));
+        assert_eq!(numeric_series(&[n(10), n(1), n(2)]), Some(0.0));
+        assert_eq!(numeric_series(&[n(1), n(10), n(0)]), None);
+        assert_eq!(numeric_series(&[n(1), BoundExpr::null(TypeId::NUMERIC)]), Some(0.0));
     }
 }

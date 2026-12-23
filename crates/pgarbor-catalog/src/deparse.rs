@@ -350,8 +350,8 @@ pub fn append_opclass(env: &CatalogEnv, opclass: Oid, keytype: Oid, am: Oid, buf
         return Ok(());
     }
     buf.push(' ');
-    let visible = class.namespace == builtin::PG_CATALOG_NAMESPACE || env.search_path().contains(&class.namespace);
-    if !visible {
+    // Being on the search path is not enough: an earlier schema may hold the same name.
+    if env.lookup_opclass(am, None, &class.name)? != Some(opclass) {
         buf.push_str(&quote_identifier(&namespace_name(env, class.namespace)?)?);
         buf.push('.');
     }
@@ -521,7 +521,10 @@ fn build_indexdef(
                     buf.push_str(&index_expr_key_text(&case_layout(&env.print_stored(TextOwner::Relation(idx.table), e, PrintStyle::new(pretty))?)));
                 }
                 keycoltype = key.type_id.oid;
-                keycolcollation = env.type_info(keycoltype).map(|i| i.collation).unwrap_or(0);
+                keycolcollation = match key.expr_collation {
+                    0 => env.type_info(keycoltype).map(|i| i.collation).unwrap_or(0),
+                    derived => derived,
+                };
             }
         }
 

@@ -306,6 +306,7 @@ fn clone_keys(
             expr,
             opclass: Some(k.opclass),
             collation: (k.collation != 0).then_some(k.collation),
+            expr_collation: k.expr_collation,
             descending: k.descending,
             sort_written: false,
             nulls_first: Some(k.nulls_first),

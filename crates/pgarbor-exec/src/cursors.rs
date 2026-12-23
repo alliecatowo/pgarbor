@@ -40,6 +40,8 @@ pub struct Portal {
     pub pinned: bool,
     /// How many savepoints and exception blocks were open when it was created: rolling one back closes it.
     pub level: usize,
+    /// Carried past the transaction that created it, where `WHERE CURRENT OF` cannot use it.
+    pub held: bool,
     /// Source text (`pg_cursors.statement`).
     pub statement: String,
     /// `pg_cursors.creation_time`.
@@ -191,18 +193,25 @@ pub fn current_row(ex: &mut Executor, args: &[BoundExpr]) -> Result<Option<u64>>
     let table_name = ex.cx.se.env.snapshot().relation(table).map(|r| r.name.to_string()).unwrap_or_default();
     let (pid, txn_id) = (ex.cx.se.services.backend_pid(), ex.cx.txn.txn_id());
     if exists(pid, txn_id, &name) {
-        return with_portal(pid, txn_id, &name, |p| p.positions.row_of(&name, p.cur, table, &table_name));
+        return with_portal(pid, txn_id, &name, |p| match p.held {
+            true => Err(held_cursor(&name)),
+            false => p.positions.row_of(&name, p.cur, table, &table_name),
+        });
     }
     let place = PLACES.with(|p| p.borrow().get(&(pid, name.clone())).and_then(Weak::upgrade));
     let place = place.ok_or_else(|| missing(&name))?;
     if place.held.get() {
-        return Err(cursor_state(format!("cursor \"{name}\" is held from a previous transaction")));
+        return Err(held_cursor(&name));
     }
     place.positions.borrow().row_of(&name, place.cur.get(), table, &table_name)
 }
 
 fn cursor_state(message: String) -> PgError {
     PgError::new(SqlState::INVALID_CURSOR_STATE, message)
+}
+
+fn held_cursor(name: &str) -> PgError {
+    cursor_state(format!("cursor \"{name}\" is held from a previous transaction"))
 }
 
 impl CursorPositions {
@@ -246,6 +255,7 @@ impl Portal {
             txn_id,
             pinned: false,
             level: 0,
+            held: false,
             statement: String::new(),
             creation_ts: 0,
             positions: Rc::default(),
@@ -491,15 +501,32 @@ pub fn with_portal<T>(pid: i32, txn_id: u64, name: &str, f: impl FnOnce(&mut Por
     })
 }
 
-/// Close cursor `name`; false when it does not exist.
-pub fn close(pid: i32, txn_id: u64, name: &str) -> bool {
-    prune(pid, txn_id);
-    REGISTRY.with(|r| r.borrow_mut().remove(&(pid, name.to_string())).is_some())
+/// PG `PortalDrop` refuses the cursor a `FOR` loop is reading.
+fn pinned(name: &str) -> PgError {
+    PgError::new(SqlState::INVALID_CURSOR_STATE, format!("cannot drop pinned portal \"{name}\""))
 }
 
-/// `CLOSE ALL`.
+/// Close cursor `name`; false when it does not exist, 24000 when it is pinned.
+pub fn close(pid: i32, txn_id: u64, name: &str) -> Result<bool> {
+    prune(pid, txn_id);
+    REGISTRY.with(|r| {
+        let mut m = r.borrow_mut();
+        let key = (pid, name.to_string());
+        if m.get(&key).is_some_and(|p| p.pinned) {
+            return Err(pinned(name));
+        }
+        Ok(m.remove(&key).is_some())
+    })
+}
+
+/// `CLOSE ALL`. Only a client runs it, when no `FOR` loop is active to pin a cursor.
 pub fn close_all(pid: i32) {
     REGISTRY.with(|r| r.borrow_mut().retain(|(p, _), _| *p != pid));
+}
+
+/// The `FOR` loop that pinned cursor `name` is done with it.
+pub fn close_pinned(pid: i32, name: &str) {
+    REGISTRY.with(|r| r.borrow_mut().remove(&(pid, name.to_string())));
 }
 
 /// Transaction end: the cursors go, but for the ones a FOR loop is reading.
@@ -512,6 +539,17 @@ pub fn end_transaction(pid: i32) {
             }
             *p != pid || portal.holdable || portal.pinned
         })
+    });
+}
+
+/// COMMIT or ROLLBACK inside a procedure: the pinned cursors of `pid` move to transaction `txn_id`
+/// (PG `HoldPinnedPortals`).
+pub fn hold_pinned(pid: i32, txn_id: u64) {
+    REGISTRY.with(|r| {
+        for (_, portal) in r.borrow_mut().iter_mut().filter(|((p, _), portal)| *p == pid && portal.pinned) {
+            portal.txn_id = txn_id;
+            portal.held = true;
+        }
     });
 }
 

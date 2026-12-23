@@ -643,27 +643,6 @@ impl<'e> Printer<'e> {
         Ok(())
     }
 
-    /// Whether a function in FROM returns an anonymous `record`, so that its columns are only known from
-    /// the column definition list written after it.
-    fn needs_coldefs(&self, e: &BoundExpr) -> bool {
-        let ExprKind::FuncCall(fc) = &e.kind else { return false };
-        // The branch table functions take their columns from that branch's table and accept no list.
-        if e.ty.oid != oids::RECORD || matches!(fc.func, TABLE_AT_OID | TABLE_AT_SHAPED_OID) {
-            return false;
-        }
-        let outs = if fc.func < 16384 {
-            builtin_proc(fc.func).map_or(0, |p| p.out_columns().len())
-        } else {
-            self.env.snapshot().function(fc.func).map_or(0, |f| {
-                f.args
-                    .iter()
-                    .filter(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut | ArgMode::Table))
-                    .count()
-            })
-        };
-        outs == 0
-    }
-
     /// `(name type, ..)`.
     fn push_coldefs(&mut self, columns: &[RangeColumn]) -> Result<()> {
         let mut parts = Vec::with_capacity(columns.len());
@@ -1238,7 +1217,7 @@ impl<'e> Printer<'e> {
                 if funcs.is_empty() {
                     return Err(PgError::internal("function FROM item without a function"));
                 }
-                let coldefs: Vec<bool> = funcs.iter().map(|f| self.needs_coldefs(&f.expr)).collect();
+                let coldefs: Vec<bool> = funcs.iter().map(|f| needs_coldefs(self.env, &f.expr)).collect();
                 // WITH ORDINALITY only accepts a column definition list inside ROWS FROM.
                 let wrap_single = *with_ordinality && coldefs.contains(&true);
                 if funcs.len() == 1 && !wrap_single {
@@ -1897,6 +1876,12 @@ impl DepCollector<'_> {
         }
     }
 
+    fn add_type(&mut self, oid: Oid) {
+        if oid >= FIRST_NORMAL_OBJECT_ID {
+            self.add(ObjAddr::new(ObjClass::Type, oid));
+        }
+    }
+
     fn add_operator(&mut self, op: &OpRef) {
         if op.op >= FIRST_NORMAL_OBJECT_ID {
             self.add(ObjAddr::new(ObjClass::Operator, op.op));
@@ -2024,7 +2009,10 @@ pub(crate) fn reg_constant_dependency(env: &pgarbor_catalog::CatalogEnv, type_oi
     use pgarbor_types::oids;
     // `public` has a built-in OID but is not pinned: it can be dropped, so it is depended on.
     let public = type_oid == oids::REGNAMESPACE && value == oids::PUBLIC_NAMESPACE;
-    if value < FIRST_NORMAL_OBJECT_ID && !public {
+    // A built-in text search object is recorded too: that is how a re-bind tells it from a user's
+    // object of the same name (`lookup_ts_config`). pg_depend still gets no row for a pinned one.
+    let text_search = matches!(type_oid, oids::REGCONFIG | oids::REGDICTIONARY);
+    if value < FIRST_NORMAL_OBJECT_ID && !public && !text_search {
         return None;
     }
     let class = match type_oid {
@@ -2153,12 +2141,15 @@ fn without_search_cycle(bq: &BoundQuery, spec: &SearchCycle) -> Result<WrittenCt
     let added = usize::from(spec.search.is_some()) + 2 * usize::from(spec.cycle.is_some());
     let mut mark_values = None;
     if spec.cycle.is_some() {
-        // The recursive wrapper ends `..., CASE .. THEN to ELSE default END AS mark, path`.
+        // The recursive wrapper ends `..., CASE .. THEN to ELSE default END AS mark, path`, where each of the
+        // two is `CASE WHEN .. THEN default ELSE to END`, which gives the values their common type.
         let QueryBody::Select(sel) = &set.right.body else { return Err(shape()) };
         let mark = sel.target_list.len().checked_sub(2).and_then(|i| sel.target_list.get(i));
         let Some(ExprKind::Case(case)) = mark.map(|t| &t.expr.kind) else { return Err(shape()) };
         let (Some(arm), Some(default)) = (case.arms.first(), &case.default) else { return Err(shape()) };
-        mark_values = Some((arm.result.clone(), (**default).clone()));
+        let (ExprKind::Case(to), ExprKind::Case(default)) = (&arm.result.kind, &default.kind) else { return Err(shape()) };
+        let (Some(to), Some(default)) = (&to.default, default.arms.first()) else { return Err(shape()) };
+        mark_values = Some(((**to).clone(), default.result.clone()));
     }
     let left = term(&set.left)?.clone();
     let mut right = term(&set.right)?.clone();
@@ -2193,6 +2184,27 @@ fn collect_cte<'q>(cte: &'q BoundCte, stack: &mut Vec<&'q [RangeEntry]>, d: &mut
     }
 }
 
+/// Whether a function in FROM returns an anonymous `record`, so that its columns are only known from
+/// the column definition list written after it.
+fn needs_coldefs(env: &pgarbor_catalog::CatalogEnv, e: &BoundExpr) -> bool {
+    let ExprKind::FuncCall(fc) = &e.kind else { return false };
+    // The branch table functions take their columns from that branch's table and accept no list.
+    if e.ty.oid != oids::RECORD || matches!(fc.func, TABLE_AT_OID | TABLE_AT_SHAPED_OID) {
+        return false;
+    }
+    let outs = if fc.func < 16384 {
+        builtin_proc(fc.func).map_or(0, |p| p.out_columns().len())
+    } else {
+        env.snapshot().function(fc.func).map_or(0, |f| {
+            f.args
+                .iter()
+                .filter(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut | ArgMode::Table))
+                .count()
+        })
+    };
+    outs == 0
+}
+
 fn collect_range_entry<'q>(entry: &'q RangeEntry, stack: &mut Vec<&'q [RangeEntry]>, d: &mut DepCollector) -> Result<()> {
     match &entry.kind {
         RangeKind::Relation { oid, sample, .. } => {
@@ -2212,7 +2224,14 @@ fn collect_range_entry<'q>(entry: &'q RangeEntry, stack: &mut Vec<&'q [RangeEntr
             }
             None => collect_query(query, stack, d),
         },
-        RangeKind::Function { funcs, .. } => funcs.iter().try_for_each(|f| collect_expr(&f.expr, stack, d)),
+        RangeKind::Function { funcs, .. } => funcs.iter().try_for_each(|f| {
+            // The stored text names the types of a column definition list, whether or not anything
+            // reads those columns.
+            if needs_coldefs(d.env, &f.expr) {
+                f.columns.iter().for_each(|c| d.add_type(c.ty.oid));
+            }
+            collect_expr(&f.expr, stack, d)
+        }),
         RangeKind::Values { values } => collect_values(values, stack, d),
         RangeKind::Cte { .. } => Ok(()),
         RangeKind::Transition { table, .. } if !d.stored => {
@@ -2324,8 +2343,12 @@ fn collect_expr<'q>(
         if failure.is_some() {
             return false;
         }
-        if node.ty.oid >= FIRST_NORMAL_OBJECT_ID {
-            d.add(ObjAddr::new(ObjClass::Type, node.ty.oid));
+        d.add_type(node.ty.oid);
+        // XMLTABLE's columns are not expressions of their own.
+        if let ExprKind::Xml(x) = &node.kind {
+            if let XmlOp::Table { columns, .. } = &x.op {
+                columns.iter().for_each(|c| d.add_type(c.ty.oid));
+            }
         }
         for op in node_operators(&node.kind) {
             d.add_operator(op);

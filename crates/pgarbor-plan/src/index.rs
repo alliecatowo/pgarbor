@@ -1670,6 +1670,7 @@ mod tests {
                     expr_type: None,
                     opclass: None,
                     collation: None,
+                    expr_collation: 0,
                     descending: false,
                     sort_written: false,
                     nulls_first: None,

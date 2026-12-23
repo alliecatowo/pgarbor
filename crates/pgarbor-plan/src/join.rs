@@ -40,8 +40,8 @@
 //!    NestedLoop keeps the outer ordering; MergeJoin: its key order; HashJoin has none.
 use std::borrow::Cow;
 
-use pgarbor_common::{PgError, Result, SqlState};
-use pgarbor_sql::ir::{BoundExpr, ColumnRef, ExprKind, OpExpr, OpRef, OuterRef};
+use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_sql::ir::{BoundExpr, CollateExpr, ColumnRef, ExprKind, OpExpr, OpRef, OuterRef};
 use pgarbor_types::compare::{has_equality_key, is_orderable};
 use pgarbor_types::{oids, TypeId};
 
@@ -71,6 +71,7 @@ pub struct EquiKey {
     pub left: BoundExpr,
     /// Expression over the right input only.
     pub right: BoundExpr,
+    /// Both sides are hashed or sorted under `op.collation`, which is not always their own.
     pub op: pgarbor_sql::ir::OpRef,
 }
 
@@ -253,8 +254,8 @@ pub fn plan_join(st: &mut PlannerState, j: &LogicalJoin, share: Share) -> Result
     // A RIGHT join is a LEFT join of the inputs the other way round.
     let mirrored = j.join_type == JoinType::Right;
     let join_type = if mirrored { JoinType::Left } else { j.join_type };
-    let lkeys: Vec<BoundExpr> = keys.iter().map(|k| k.left.clone()).collect();
-    let rkeys: Vec<BoundExpr> = keys.iter().map(|k| k.right.clone()).collect();
+    let lkeys: Vec<BoundExpr> = keys.iter().map(|k| sort_key(&k.left, k.op.collation)).collect();
+    let rkeys: Vec<BoundExpr> = keys.iter().map(|k| sort_key(&k.right, k.op.collation)).collect();
     let (a, b) = if mirrored {
         (JoinSide { plan: &right_side, node: &right, keys: &rkeys }, JoinSide { plan: &left_side, node: &left, keys: &lkeys })
     } else {
@@ -639,10 +640,7 @@ fn equi_candidate(st: &PlannerState, q: &BoundExpr, left_rels: &[u32], right_rel
     } else {
         return Ok(None);
     };
-    // Both sides are hashed or sorted under the collation of the operator.
-    let collation = op.op.collation;
-    let (left, right) = (left.clone().collated(collation), right.clone().collated(collation));
-    Ok(Some(EquiKey { left, right, op: op.op.clone() }))
+    Ok(Some(EquiKey { left: left.clone(), right: right.clone(), op: op.op.clone() }))
 }
 
 fn full_join_error() -> PgError {
@@ -656,6 +654,15 @@ fn full_join_error() -> PgError {
 // Physical helpers
 // ---------------------------------------------------------------------------------------------
 
+/// `e` as a sort key under `collation`. The operand itself stays as it is: its collation also decides
+/// what it computes (`GREATEST`).
+fn sort_key(e: &BoundExpr, collation: Oid) -> BoundExpr {
+    if e.collation == collation {
+        return e.clone();
+    }
+    let kind = ExprKind::Collate(Box::new(CollateExpr { arg: e.clone(), collation }));
+    BoundExpr { kind, ty: e.ty, collation }
+}
 /// Does `ordering` begin with `keys` (ascending, NULLS LAST)?
 fn ordering_matches(ordering: &[SortKeySpec], keys: &[BoundExpr]) -> bool {
     ordering.len() >= keys.len()

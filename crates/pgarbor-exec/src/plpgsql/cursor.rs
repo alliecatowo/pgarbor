@@ -252,7 +252,7 @@ impl Interp {
     pub fn exec_close(&mut self, cx: &mut ExecContext, cursor: &str) -> Result<Flow> {
         let idx = self.cursor_var(cursor)?;
         let name = self.portal_name(idx)?;
-        if !cursors::close(pid(cx), cx.txn.txn_id(), &name) {
+        if !cursors::close(pid(cx), cx.txn.txn_id(), &name)? {
             return Err(cursors::missing(&name));
         }
         Ok(Flow::Normal)
@@ -290,6 +290,8 @@ impl Interp {
             // One row at a time, so that `WHERE CURRENT OF` means the loop's row.
             let mut next = |cx: &mut ExecContext| {
                 cursors::advance(cx, &name, Direction::Forward, 1)?;
+                // The body may have ended the transaction, which moves the pinned portal to the new one.
+                let txn = cx.txn.txn_id();
                 let (mut rows, _) = cursors::with_portal(pid(cx), txn, &name, |p| p.fetch(Direction::Forward, 1, true))?;
                 Ok(rows.pop())
             };
@@ -299,7 +301,7 @@ impl Interp {
             flow
         })();
         self.pop_scope();
-        cursors::close(pid(cx), txn, &name);
+        cursors::close_pinned(pid(cx), &name);
         if unnamed {
             self.vars.borrow_mut()[idx].value = Datum::Null;
         }
@@ -323,7 +325,7 @@ fn check_scroll_for_update(scroll: Option<bool>, text: &str) -> Result<()> {
 
 /// End the portal of a FOR loop.
 pub(super) fn close_portal(cx: &ExecContext, name: &str) {
-    cursors::close(pid(cx), cx.txn.txn_id(), name);
+    cursors::close_pinned(pid(cx), name);
 }
 
 /// Split a comma-separated argument list at depth 0 (quotes respected).

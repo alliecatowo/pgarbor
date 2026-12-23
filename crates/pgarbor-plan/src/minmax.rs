@@ -120,7 +120,7 @@ pub(crate) fn by_index(
     let exprs = a.aggrefs.iter().cloned().map(&replaced).collect::<Result<Vec<_>>>()?;
     let one_time_filter = having.cloned().map(&replaced).transpose()?;
     let out = child_out(a);
-    let mut node = st.new_node(NodeKind::Result(ResultNode { exprs, one_time_filter }), out);
+    let mut node = st.new_node(NodeKind::Result(ResultNode { exprs, one_time_filter, unscanned: Vec::new() }), out);
     node.vars = a.aggrefs.clone();
     node.est = Estimate { startup_cost: lookups, total_cost: indexed, rows: 1.0, width: crate::cost::output_width(&node.out) };
     Ok(Some(node))

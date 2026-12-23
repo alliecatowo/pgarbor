@@ -309,6 +309,7 @@ fn bind_key(b: &mut Binder, rel: &Relation, ic: &IndexColumn, am: IndexAm) -> Re
             expr_type: None,
             opclass,
             collation: collation_oid,
+            expr_collation: 0,
             descending,
             sort_written,
             nulls_first,
@@ -352,8 +353,10 @@ fn bind_key(b: &mut Binder, rel: &Relation, ic: &IndexColumn, am: IndexAm) -> Re
                 stored::bind_ddl_expr(b, inner, ExprCtx::index_expr(), None, Some(rel.oid), &mut refs, &names)?.1;
         }
     }
-    let key_collation = key_collation.or(Some(bound.collation).filter(|c| *c != 0));
-    if let Some(c) = key_collation {
+    // PG `ComputeIndexAttrs`: an expression key takes the collation its expression derives.
+    let expr_collation = super::collation::assign_over_relation(b, rel.oid, &mut bound)?;
+    let derived = Some(expr_collation).filter(|c| *c != 0 && *c != oids::INDETERMINATE_COLLATION);
+    if let Some(c) = key_collation.or(derived) {
         check_key_collation(b, c, am.method, None)?;
     }
     if let ExprKind::Column(c) = &bound.kind {
@@ -368,7 +371,9 @@ fn bind_key(b: &mut Binder, rel: &Relation, ic: &IndexColumn, am: IndexAm) -> Re
                 expr_func_name: None,
                 expr_type: None,
                 opclass,
+                // A column written as an expression follows the column, like any other column key.
                 collation: key_collation,
+                expr_collation: 0,
                 descending,
                 sort_written,
                 nulls_first,
@@ -382,6 +387,12 @@ fn bind_key(b: &mut Binder, rel: &Relation, ic: &IndexColumn, am: IndexAm) -> Re
         Some(n) => Some(resolve_opclass(b, n, Some(expr_type.oid), am)?),
         None => None,
     };
+    if key_collation.is_none() && expr_collation == oids::INDETERMINATE_COLLATION {
+        let message = "could not determine which collation to use for index expression";
+        return Err(PgError::new(SqlState::INDETERMINATE_COLLATION, message)
+            .with_hint("Use the COLLATE clause to set the collation explicitly."));
+    }
+    let key_collation = key_collation.or(derived);
     Ok(IndexKeySpec {
         column: None,
         expr: Some(stored_expr),
@@ -389,6 +400,7 @@ fn bind_key(b: &mut Binder, rel: &Relation, ic: &IndexColumn, am: IndexAm) -> Re
         expr_type: Some(expr_type),
         opclass,
         collation: key_collation,
+        expr_collation,
         descending,
         sort_written,
         nulls_first,

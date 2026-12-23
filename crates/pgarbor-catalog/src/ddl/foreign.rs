@@ -790,7 +790,7 @@ impl<'a> CatalogTxn<'a> {
             )
             .with_detail(format!("This operation is not supported for {}.", super::alter_table::kind_plural(rel.kind))));
         };
-        change_table_options(&env, &snap, oid, &mut row, changes)?;
+        change_table_options(&env, &snap, oid, &mut row, changes).1?;
         self.update_relation(oid, |r| {
             r.foreign = Some(row);
             Ok(())
@@ -800,17 +800,18 @@ impl<'a> CatalogTxn<'a> {
 
 /// The `OPTIONS` actions of one ALTER TABLE, applied to `row` in order. As PG `ATExecGenericOptions` and
 /// `ATExecAlterColumnGenericOptions`, each action validates the one list it produces, even an empty one, and no
-/// other. Returns the calls of a user-defined validator.
+/// other. Returns the calls of a user-defined validator for the actions that applied, and the error of the first
+/// one that did not; nothing after it is looked at.
 fn change_table_options(
     env: &CatalogEnv,
     snap: &CatalogSnapshot,
     table: Oid,
     row: &mut ForeignTable,
     changes: &[(Option<String>, Vec<OptionChange>)],
-) -> Result<Vec<OptionCheck>> {
+) -> (Vec<OptionCheck>, Result<()>) {
     let validator = snap.foreign_server(row.server).and_then(|s| snap.foreign_wrapper(s.wrapper)).map_or(0, |w| w.validator);
     let mut checks = Vec::new();
-    for (column, changes) in changes {
+    let applied = changes.iter().try_for_each(|(column, changes)| -> Result<()> {
         let check = match column {
             None => {
                 row.options = apply_option_changes(&row.options, changes)?;
@@ -828,23 +829,26 @@ fn change_table_options(
             }
         };
         checks.extend(check);
-    }
-    Ok(checks)
+        Ok(())
+    });
+    (checks, applied)
 }
 
-/// The calls of a user-defined validator that altering the options of `table` makes. `env` is the catalog as it
-/// was before the statement.
+/// The calls of a user-defined validator that altering the options of `table` makes, and the error of the action
+/// that stops it, if one does: PostgreSQL makes the calls of the earlier actions before it raises that error.
+/// `env` is the catalog as it was before the statement.
 pub fn altered_option_checks(
     env: &CatalogEnv,
     table: &QName,
     changes: &[(Option<String>, Vec<OptionChange>)],
-) -> Result<Vec<OptionCheck>> {
+) -> Result<(Vec<OptionCheck>, Option<PgError>)> {
     let Some(ClassRef::Relation(oid)) = env.lookup_class(table.schema.as_deref(), &table.name)? else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     };
     let snap = env.snapshot();
-    let Some(mut row) = snap.relation(oid).and_then(|r| r.foreign.clone()) else { return Ok(Vec::new()) };
-    change_table_options(env, &snap, oid, &mut row, changes)
+    let Some(mut row) = snap.relation(oid).and_then(|r| r.foreign.clone()) else { return Ok((Vec::new(), None)) };
+    let (checks, applied) = change_table_options(env, &snap, oid, &mut row, changes);
+    Ok((checks, applied.err()))
 }
 
 fn foreign_column(snap: &CatalogSnapshot, table: Oid, name: &str) -> Result<i16> {

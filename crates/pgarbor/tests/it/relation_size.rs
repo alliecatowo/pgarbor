@@ -20,6 +20,27 @@ fn sizes(s: &mut Session, rel: &str) -> Vec<i64> {
 }
 
 #[test]
+fn an_empty_index_has_the_pages_of_its_access_method() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE am (id int4, a int4[], p point, b int4range)");
+    for (name, on, want) in [
+        ("am_btree", "btree (id)", 8192),
+        ("am_hash", "hash (id)", 32768),
+        ("am_gist", "gist (b)", 8192),
+        ("am_gin", "gin (a)", 16384),
+        ("am_spgist", "spgist (p)", 24576),
+    ] {
+        execute(&mut s, &format!("CREATE INDEX {name} ON am USING {on}"));
+        assert_eq!(sizes(&mut s, name), [want, want, 0, want], "{name}");
+    }
+    assert_eq!(sizes(&mut s, "am"), [0, 8192, 90112, 98304]);
+    // A BRIN index also has a free space map, so only its main fork is compared.
+    execute(&mut s, "CREATE INDEX am_brin ON am USING brin (id)");
+    assert_eq!(sizes(&mut s, "am_brin")[0], 24576);
+}
+
+#[test]
 fn empty_relations() {
     let db = Database::in_memory().expect("create");
     let mut s = session(&db, "main");
@@ -270,6 +291,19 @@ fn sizes_without_indexes_do_not_evaluate_index_expressions() {
 }
 
 #[test]
+fn a_table_without_indexes_has_no_index_size() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE plain(a text); CREATE TABLE empty()");
+    execute(&mut s, "INSERT INTO plain SELECT repeat('x', 1000) FROM generate_series(1, 20)");
+    let got = rows(&mut s, "SELECT pg_indexes_size('plain'), pg_indexes_size('empty')");
+    assert_eq!(got, vec![vec![Datum::Int8(0), Datum::Int8(0)]]);
+    execute(&mut s, "CREATE INDEX ON plain(a)");
+    let got = rows(&mut s, "SELECT pg_indexes_size('plain') > 0");
+    assert_eq!(got, vec![vec![Datum::Bool(true)]]);
+}
+
+#[test]
 fn index_cleanup_off_keeps_the_dead_line_pointers_of_the_toast_table() {
     let db = Database::in_memory().expect("create");
     let mut s = session(&db, "main");
@@ -310,5 +344,26 @@ fn index_cleanup_off_remembers_the_dead_entry_of_a_row_that_moved() {
     for (cleanup, want) in [("off", "3 2"), ("off", "3 2"), ("on", "3 3")] {
         execute(&mut s, &format!("VACUUM (INDEX_CLEANUP {cleanup}) s"));
         assert_eq!(text(&mut s, pages), [want], "INDEX_CLEANUP {cleanup}");
+    }
+}
+
+#[test]
+fn rows_dead_before_an_index_was_built_do_not_hide_later_ones() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    // Numbers from PostgreSQL 18.6: VACUUM leaves a btree the pages its build allocated.
+    for (table, ty, value, rows, bytes) in [("short", "int4", "g", 5000, 131072), ("long", "text", "repeat('x', 200) || g", 2000, 540672)] {
+        let filled = format!("INSERT INTO {table} SELECT {value} FROM generate_series(1, {rows}) g");
+        execute(&mut s, &format!("CREATE TABLE {table} (a {ty})"));
+        execute(&mut s, &filled);
+        execute(&mut s, &format!("DELETE FROM {table}"));
+        execute(&mut s, &filled);
+        execute(&mut s, &format!("CREATE INDEX ON {table} (a)"));
+        assert_eq!(sizes(&mut s, table)[2], bytes, "{table} built");
+        execute(&mut s, &format!("DELETE FROM {table}"));
+        execute(&mut s, &format!("VACUUM (INDEX_CLEANUP on) {table}"));
+        assert_eq!(sizes(&mut s, table)[2], bytes, "{table} vacuumed");
+        execute(&mut s, &format!("TRUNCATE {table}"));
+        assert_eq!(sizes(&mut s, table)[2], 8192, "{table} truncated");
     }
 }

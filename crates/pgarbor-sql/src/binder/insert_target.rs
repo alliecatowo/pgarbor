@@ -218,8 +218,8 @@ fn field_step(b: &mut Binder, cur: TypeId, id: &Ident, column: &str, pos: Option
     }
 }
 
-/// A run of subscripts on a value of type `cur`. The subscripts bind as in a read (`bind_subscripts`),
-/// so a slice anywhere makes every subscript a slice and an index then reads `[1:idx]`.
+/// A run of subscripts on a value of type `cur`. Jsonb subscripts keep their key types; the others bind
+/// as in a read (`bind_subscripts`), so a slice anywhere makes every subscript a slice and an index then reads `[1:idx]`.
 fn subscript_step(b: &mut Binder, cur: TypeId, run: &[AccessExpr], pos: Option<u32>, update: bool) -> Result<Step> {
     let base = registry::base_type(b.env, cur.oid);
     let fixed_length = matches!(base, oids::POINT | oids::LINE | oids::LSEG | oids::BOX);

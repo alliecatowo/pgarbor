@@ -272,6 +272,9 @@ impl Session {
             // PG `exec_execute_message`: a failed block runs only the statements that leave it.
             if let Some(statement) = bound.statement.as_ref() {
                 s.check_statement_allowed(statement)?;
+            } else if bound.cursor.is_some() && s.block == BlockState::Failed {
+                // No cursor command leaves the block, even one whose portal has already run.
+                return Err(pgarbor_core::error::in_failed_transaction());
             }
             let mut output = s.run_portal(portal, max_rows)?;
             s.filter_client_notices(&mut output.notices);
@@ -384,6 +387,28 @@ mod tests {
         s.sync().unwrap();
         s.simple_query("ROLLBACK TO s").unwrap();
         assert_eq!(s.execute("after", 1).unwrap_err().sqlstate.code(), "34000");
+    }
+
+    /// A cursor command's portal has no bound statement, and its saved completion is a result too.
+    #[test]
+    fn executed_cursor_command_portal_is_refused_in_a_failed_block() {
+        let db = Database::in_memory().unwrap();
+        let mut s = db.connect(None, SessionOptions::default()).unwrap();
+        s.simple_query("BEGIN").unwrap();
+        s.simple_query("DECLARE c CURSOR FOR SELECT generate_series(1, 3)").unwrap();
+        s.parse("f", "FETCH 1 FROM c", &[]).unwrap();
+        s.bind("done", "f", &[], &[], &[]).unwrap();
+        s.execute("done", 0).unwrap();
+        s.bind("ready", "f", &[], &[], &[]).unwrap();
+        s.parse("e", "", &[]).unwrap();
+        s.bind("empty", "e", &[], &[], &[]).unwrap();
+        s.simple_query("SAVEPOINT s").unwrap();
+        let _ = s.simple_query("SELECT 1/0");
+        for portal in ["done", "ready"] {
+            assert_eq!(s.execute(portal, 0).unwrap_err().sqlstate.code(), "25P02", "{portal}");
+            s.sync().unwrap();
+        }
+        assert_eq!(s.execute("empty", 0).unwrap().status, PortalStatus::Empty);
     }
 
     #[test]

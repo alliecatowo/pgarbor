@@ -367,10 +367,10 @@ pub fn bind_alter_type_owner(b: &mut Binder, name: &ObjectName, role: &Ident) ->
     Ok(alter(AlterAction::TypeOwner { ty, new_owner }))
 }
 
-/// `ExtraStatement::LargeObject`. The OID follows PG `oidparse`: an integer constant wraps into the
-/// OID range (`-1` names 4294967295), anything wider is read by the OID input function.
-pub fn bind_large_object(b: &mut Binder, oid: &str, action: &LargeObjectAction) -> Result<BoundStatement> {
-    let oid = match oid.parse::<i32>() {
+/// PG `oidparse` of a `NumericOnly` constant: an integer wraps into the OID range (`-1` names
+/// 4294967295), anything wider is read by the OID input function.
+pub(super) fn parse_oid(oid: &str) -> Result<u32> {
+    Ok(match oid.parse::<i32>() {
         Ok(v) => v as u32,
         Err(_) if !oid.bytes().all(|c| c.is_ascii_digit() || c == b'+' || c == b'-') => {
             return Err(PgError::new(
@@ -384,7 +384,12 @@ pub fn bind_large_object(b: &mut Binder, oid: &str, action: &LargeObjectAction) 
                 format!("value \"{oid}\" is out of range for type oid"),
             )
         })?,
-    };
+    })
+}
+
+/// `ExtraStatement::LargeObject`.
+pub fn bind_large_object(b: &mut Binder, oid: &str, action: &LargeObjectAction) -> Result<BoundStatement> {
+    let oid = parse_oid(oid)?;
     let change = match action {
         LargeObjectAction::Comment(text) => {
             LargeObjectChange::Comment(text.clone().filter(|s| !s.is_empty()))

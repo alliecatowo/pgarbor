@@ -169,8 +169,10 @@ pub fn check(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
         if word(i) != "INTO" || label {
             continue;
         }
+        // `INSERT INTO` and `MERGE INTO` take no persistence words: `temp` there is the relation name.
+        let target = i > 0 && matches!(word(i - 1).as_str(), "INSERT" | "MERGE");
         let mut k = i + 1;
-        while matches!(word(k).as_str(), "TEMP" | "TEMPORARY" | "LOCAL" | "GLOBAL" | "UNLOGGED" | "TABLE") {
+        while !target && matches!(word(k).as_str(), "TEMP" | "TEMPORARY" | "LOCAL" | "GLOBAL" | "UNLOGGED" | "TABLE") {
             k += 1;
         }
         let name = word(k);
@@ -549,7 +551,7 @@ pub(crate) fn colid(sig: &[&TokenWithSpan], i: usize, src: &SourceMap) -> Result
     Ok(i + 1)
 }
 
-fn at_token(t: &TokenWithSpan, src: &SourceMap) -> pgarbor_common::PgError {
+pub(crate) fn at_token(t: &TokenWithSpan, src: &SourceMap) -> pgarbor_common::PgError {
     token_problem(t, src)
 }
 
@@ -608,6 +610,10 @@ mod tests {
     fn reserved_keyword_channel_is_syntax_error() {
         assert_eq!(reject("SELECT 1 AS x INTO UNION SELECT 2"), ("syntax error at or near \"UNION\"".into(), Some(20)));
         assert!(crate::parser::parse("SELECT 1 AS into INTO t").is_ok());
+        for sql in ["INSERT INTO temp SELECT 1", "INSERT INTO unlogged SELECT 1", "INSERT INTO temporary DEFAULT VALUES"] {
+            assert!(crate::parser::parse(sql).is_ok(), "{sql}");
+        }
+        assert_eq!(reject("INSERT INTO table t SELECT 1"), ("syntax error at or near \"table\"".into(), Some(13)));
         assert_eq!(reject("CREATE TEMP MATERIALIZED VIEW m AS SELECT 1"), ("syntax error at or near \"MATERIALIZED\"".into(), Some(13)));
         assert_eq!(reject("LISTEN select"), ("syntax error at or near \"select\"".into(), Some(8)));
         assert_eq!(reject("NOTIFY select"), ("syntax error at or near \"select\"".into(), Some(8)));

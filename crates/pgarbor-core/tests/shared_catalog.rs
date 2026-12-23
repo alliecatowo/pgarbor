@@ -36,6 +36,7 @@ fn session(engine: &Arc<Engine>, database: Oid) -> SessionHandle {
             database_oid: database,
             database_name: "d".into(),
             user: "postgres".into(),
+            authenticated_role: 10,
             application_name: String::new(),
             client_addr: None,
             client_port: None,

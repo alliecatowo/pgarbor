@@ -1568,7 +1568,7 @@ mod tests {
         let set_op = SetOpNode { cmd: SetOpCmd::IntersectAll, left: seq("t", "t"), right: seq("u", "u"), collations: vec![0] };
         let node = PlanNode::new(NodeKind::SetOp(Box::new(set_op)), Vec::new());
         assert_eq!(node_label(&node, false).unwrap(), "HashSetOp Intersect All");
-        let result = ResultNode { exprs: Vec::new(), one_time_filter: None };
+        let result = ResultNode { exprs: Vec::new(), one_time_filter: None, unscanned: Vec::new() };
         let node = PlanNode::new(NodeKind::Result(result), Vec::new());
         assert_eq!(node_label(&node, false).unwrap(), "Result");
     }

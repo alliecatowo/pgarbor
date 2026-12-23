@@ -53,18 +53,34 @@ pub fn exec_ext(cx: &mut ExecContext, stmt: &ExtDdl) -> Result<ExecResult> {
         return Ok(ExecResult::command(tag));
     }
     let before = cx.se.env.clone();
-    let (_, outcome) = run_ddl(cx, |ddl| match stmt {
+    let applied = run_ddl(cx, |ddl| match stmt {
         // Moving member objects rewrites stored expression text.
         ExtDdl::AlterExtensionSchema { name, schema } => ddl.alter_extension_schema(name, schema, &SqlExprRewriter),
         ExtDdl::AlterTsConfig { .. } | ExtDdl::AlterTsDictionary { .. } => {
             ddl.alter_ts_following(stmt, &SqlExprRewriter)
         }
         other => ddl.run_ext(other),
-    })?;
+    });
+    let (_, outcome) = match applied {
+        Ok(applied) => applied,
+        Err(error) => {
+            // An OPTIONS action is validated before the next one is applied, so a validator may reject an
+            // earlier one first. An error from before the actions, such as a permission check, stands.
+            if let ExtDdl::Foreign(ForeignDdl::TableOptions { table, changes, .. }) = stmt {
+                let (checks, failure) = pgarbor_catalog::ddl::foreign::altered_option_checks(&before, table, changes)?;
+                if failure.is_some_and(|f| f.sqlstate == error.sqlstate && f.message == error.message) {
+                    for check in checks {
+                        crate::plfunc::validate_options(cx, &check)?;
+                    }
+                }
+            }
+            return Err(error);
+        }
+    };
     run_followups(cx, &outcome.follow_ups, None, &[])?;
     if let ExtDdl::Foreign(ForeignDdl::TableOptions { table, changes, .. }) = stmt {
         // A failure undoes the statement that has just stored the options.
-        for check in pgarbor_catalog::ddl::foreign::altered_option_checks(&before, table, changes)? {
+        for check in pgarbor_catalog::ddl::foreign::altered_option_checks(&before, table, changes)?.0 {
             crate::plfunc::validate_options(cx, &check)?;
         }
     }

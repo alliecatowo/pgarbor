@@ -244,6 +244,7 @@ fn exclusion_parts(
             expr_type,
             opclass,
             collation,
+            expr_collation: 0,
             descending: matches!(options.sort, Some(OrderBySort::Desc)),
             sort_written: false,
             nulls_first: options.nulls_first,

@@ -200,25 +200,25 @@ _TEMP_SCHEMA_RE = re.compile(
 _DEADLOCK_RE = re.compile(
     r"Process [0-9]+ waits for (\w+) on transaction [0-9]+; blocked by process [0-9]+\.")
 _DUPLICATE_KEY_RE = re.compile(r"Key \(([^()]*)\)=\(([^()]*)\) already exists\.")
-#: pg_catalog unique constraints whose key holds the OID of the object's container, and the column.
+#: pg_catalog unique constraints whose key holds OIDs that can be user-allocated, and those columns.
 _CATALOG_OID_KEYS = {
-    "pg_amop_fam_strat_index": "amopfamily",
-    "pg_amop_opr_fam_index": "amopfamily",
-    "pg_enum_typid_label_index": "enumtypid",
-    "pg_enum_typid_sortorder_index": "enumtypid",
-    "pg_operator_oprname_l_r_n_index": "oprnamespace",
-    "pg_ts_config_map_index": "mapcfg",
+    "pg_amop_fam_strat_index": ("amopfamily", "amoplefttype", "amoprighttype"),
+    "pg_amop_opr_fam_index": ("amopopr", "amopfamily"),
+    "pg_enum_typid_label_index": ("enumtypid",),
+    "pg_enum_typid_sortorder_index": ("enumtypid",),
+    "pg_operator_oprname_l_r_n_index": ("oprleft", "oprright", "oprnamespace"),
+    "pg_ts_config_map_index": ("mapcfg",),
 }
 _DECIMAL_RE = re.compile(r"[0-9]+")
 
 
-def _mask_catalog_key(detail: str, oid_column: str) -> str:
-    """Mask the user OID in the key of a duplicate-key detail reported by a system catalog."""
+def _mask_catalog_key(detail: str, oid_columns: tuple[str, ...]) -> str:
+    """Mask the user OIDs in the key of a duplicate-key detail reported by a system catalog."""
     def mask(m: re.Match[str]) -> str:
         columns, values = m.group(1).split(", "), m.group(2).split(", ")
         if len(columns) != len(values):
             return m.group(0)
-        masked = ["<oid>" if c == oid_column and _DECIMAL_RE.fullmatch(v) and _is_user_oid(int(v))
+        masked = ["<oid>" if c in oid_columns and _DECIMAL_RE.fullmatch(v) and _is_user_oid(int(v))
                   else v for c, v in zip(columns, values)]
         return f"Key ({m.group(1)})=({', '.join(masked)}) already exists."
     return _DUPLICATE_KEY_RE.sub(mask, detail)
@@ -242,9 +242,9 @@ def _volatile_identifiers(t: Transcript) -> None:
             # Notices carry no schema or constraint; only a catalog's own error identifies itself.
             if not isinstance(entry, ErrorInfo) or entry.schema_name != "pg_catalog":
                 continue
-            oid_column = _CATALOG_OID_KEYS.get(entry.constraint_name)
-            if oid_column and entry.detail is not None:
-                entry.detail = _mask_catalog_key(entry.detail, oid_column)
+            oid_columns = _CATALOG_OID_KEYS.get(entry.constraint_name)
+            if oid_columns and entry.detail is not None:
+                entry.detail = _mask_catalog_key(entry.detail, oid_columns)
 
 
 # ---------------------------------------------------------------------------------------------

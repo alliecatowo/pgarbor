@@ -45,7 +45,7 @@ use crate::numeric::Numeric;
 use crate::oids;
 use crate::range;
 use crate::registry;
-use crate::text::collate::{indeterminate, TextOrder};
+use crate::text::collate::{indeterminate, with_collation, TextOrder};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -335,6 +335,7 @@ fn cmp_kind(env: &dyn TypeEnv, kind: &Kind, a: &Datum, b: &Datum, eq: bool) -> R
         }
         Kind::Extension(order) => {
             return match (a, b) {
+                (Datum::Text(x), Datum::Text(y)) if eq => order.compare_equality(env, x, y),
                 (Datum::Text(x), Datum::Text(y)) => order.compare(env, x, y),
                 _ => Err(PgError::internal("value of an extension type is not text")),
             };
@@ -425,8 +426,9 @@ fn array_cmp(env: &dyn TypeEnv, elem: &Kind, x: &Array, y: &Array, eq: bool) -> 
     Ok(Ordering::Equal)
 }
 
-/// Live (non-dropped) field type OIDs of composite `oid`, paired with the matching values.
-fn composite_pairs<'a>(env: &dyn TypeEnv, oid: Oid, vals: &'a [Datum]) -> Result<Vec<(Oid, &'a Datum)>> {
+/// The type and declared collation of each live (non-dropped) field of composite `oid`, paired with the
+/// matching values.
+fn composite_pairs<'a>(env: &dyn TypeEnv, oid: Oid, vals: &'a [Datum]) -> Result<Vec<((Oid, Oid), &'a Datum)>> {
     let fields = env
         .composite_fields(oid)
         .ok_or_else(|| PgError::internal(format!("cache lookup failed for composite type {oid}")))?;
@@ -435,12 +437,12 @@ fn composite_pairs<'a>(env: &dyn TypeEnv, oid: Oid, vals: &'a [Datum]) -> Result
     if vals.len() == fields.len() {
         for (f, v) in fields.iter().zip(vals.iter()) {
             if !f.dropped {
-                out.push((f.type_id.oid, v));
+                out.push(((f.type_id.oid, f.collation), v));
             }
         }
     } else if vals.len() == live {
         for (f, v) in fields.iter().filter(|f| !f.dropped).zip(vals.iter()) {
-            out.push((f.type_id.oid, v));
+            out.push(((f.type_id.oid, f.collation), v));
         }
     } else {
         return Err(PgError::internal(format!(
@@ -511,7 +513,7 @@ fn record_cmp(env: &dyn TypeEnv, kind: &Kind, x: &[Datum], y: &[Datum], eq: bool
     if let Kind::Composite(oid) = kind {
         let px = composite_pairs(env, *oid, x)?;
         let py = composite_pairs(env, *oid, y)?;
-        for (column, ((toid, a), (_, b))) in px.iter().zip(py.iter()).enumerate() {
+        for (column, (((toid, collation), a), (_, b))) in px.iter().zip(py.iter()).enumerate() {
             // The other side can be an anonymous row kept as it is, with its own column types.
             check_similar_columns(a, b, column)?;
             require_comparable(env, *toid, eq)?;
@@ -519,7 +521,7 @@ fn record_cmp(env: &dyn TypeEnv, kind: &Kind, x: &[Datum], y: &[Datum], eq: bool
                 continue;
             }
             let k = classify(env, *toid)?;
-            let o = cmp_nullable(env, &k, a, b, eq)?;
+            let o = with_collation(env, *collation, |env| cmp_nullable(env, &k, a, b, eq))?;
             if o != Ordering::Equal {
                 return Ok(o);
             }
@@ -797,9 +799,9 @@ fn hash_kind(env: &dyn TypeEnv, kind: &Kind, d: &Datum, state: &mut dyn Hasher) 
             Kind::Composite(oid) => {
                 let pairs = composite_pairs(env, *oid, vals)?;
                 state.write_usize(pairs.len());
-                for (toid, v) in pairs {
+                for ((toid, collation), v) in pairs {
                     let k = classify(env, toid)?;
-                    hash_nullable(env, &k, v, state)?;
+                    with_collation(env, collation, |env| hash_nullable(env, &k, v, state))?;
                 }
             }
             Kind::Row(kinds) if kinds.len() == vals.len() => {
@@ -912,13 +914,13 @@ pub fn is_orderable(env: &dyn TypeEnv, ty: TypeId) -> Result<bool> {
 /// cubes with different numbers of dimensions can form a cycle.
 pub fn has_total_order(env: &dyn TypeEnv, ty: TypeId) -> Result<bool> {
     // Ranges and records name the types of their values themselves, so nothing is known of them here.
-    kind_has_keys(env, &kind_of(env, ty)?, false)
+    kind_has_keys(env, &kind_of(env, ty)?, false, &mut HashSet::new())
 }
 
 /// Whether equal values of `ty` have equal keys, so that they can be matched by hashing. Not so for cube,
 /// for which PostgreSQL has no hash operator class: a NaN coordinate equals every number.
 pub fn has_equality_key(env: &dyn TypeEnv, ty: TypeId) -> Result<bool> {
-    kind_has_keys(env, &kind_of(env, ty)?, true)
+    kind_has_keys(env, &kind_of(env, ty)?, true, &mut HashSet::new())
 }
 
 /// Whether `ty` has equality and hashing but no ordering (`aclitem` and arrays of it), so that it
@@ -931,14 +933,25 @@ pub fn is_hash_only(env: &dyn TypeEnv, ty: TypeId) -> Result<bool> {
     Ok(matches!(kind, Kind::AclItem))
 }
 
-/// `opaque` is the answer for a kind that does not tell what it holds.
-fn kind_has_keys(env: &dyn TypeEnv, kind: &Kind, opaque: bool) -> Result<bool> {
+/// `opaque` is the answer for a kind that does not tell what it holds. `seen` holds the composite types
+/// already walked: nested types can share their members along exponentially many paths.
+fn kind_has_keys(env: &dyn TypeEnv, kind: &Kind, opaque: bool, seen: &mut HashSet<Oid>) -> Result<bool> {
     Ok(match kind {
         Kind::Extension(order) => order.has_sort_key(),
-        Kind::Array(k) => kind_has_keys(env, k, opaque)?,
+        Kind::Array(k) => kind_has_keys(env, k, opaque, seen)?,
+        Kind::Row(fields) => {
+            for field in fields {
+                if !kind_has_keys(env, field, opaque, seen)? {
+                    return Ok(false);
+                }
+            }
+            true
+        }
+        // The first type without a key ends the whole walk, so one seen before has keys.
+        Kind::Composite(oid) if !seen.insert(*oid) => true,
         Kind::Composite(oid) => {
             for f in env.composite_fields(*oid).unwrap_or_default().iter().filter(|f| !f.dropped) {
-                if !kind_has_keys(env, &classify(env, f.type_id.oid)?, opaque)? {
+                if !kind_has_keys(env, &classify(env, f.type_id.oid)?, opaque, seen)? {
                     return Ok(false);
                 }
             }

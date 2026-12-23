@@ -53,3 +53,25 @@ fn a_negative_argument_of_a_qualified_bit_function_stays_negative() {
         assert_eq!(err.sqlstate.code(), "22023", "{sql}");
     }
 }
+
+#[test]
+fn a_typed_literal_beside_a_qualified_bit_call_leaves_the_argument_alone() {
+    let db = Database::in_memory().expect("database");
+    let mut s = db.session("main", Default::default()).expect("session");
+    s.simple_query("CREATE FUNCTION public.bit(integer) RETURNS int LANGUAGE sql AS 'SELECT $1'").expect("function");
+    s.simple_query("CREATE TYPE public.mood AS ENUM ('ok')").expect("type");
+    let out = s.simple_query("SELECT public.bit(-1), (mood 'ok')::text").expect("call and literal");
+    let pgarbor::StatementResult::Rows { rows, .. } = &out[0].result else { panic!("rows expected") };
+    assert_eq!(rows[0], [pgarbor::Datum::Int4(-1), pgarbor::Datum::Text("ok".into())]);
+    s.simple_query("CREATE TABLE q (x int)").expect("table");
+    for sql in [
+        "SELECT public.bit(-1), '1'::pg_catalog.bit(-1)",
+        "SELECT CAST('1' AS pg_catalog.bit(-1))",
+        "CREATE TABLE r (x int, \"A\" pg_catalog.varbit(-1))",
+        "ALTER TABLE q ADD COLUMN value pg_catalog.bit(-1)",
+        "ALTER TABLE q ALTER x TYPE pg_catalog.bit(-1)",
+    ] {
+        let err = s.simple_query(sql).expect_err(sql);
+        assert_eq!(err.sqlstate.code(), "22023", "{sql}");
+    }
+}

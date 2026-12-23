@@ -27,6 +27,7 @@
 //! `refresh_matview`. Unique index violations surface as 23505.
 use pgarbor_catalog::model::IndexMethod;
 use std::collections::HashSet;
+use std::io::{BufReader, Read, Seek, Write};
 
 use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_catalog::search_path::SearchPath;
@@ -40,9 +41,11 @@ use pgarbor_plan::inline::FunctionInlining;
 use pgarbor_plan::plan::Plan;
 use pgarbor_sql::ir::BoundCreateTableAs;
 use pgarbor_sql::{BindContext, BindSession};
-use pgarbor_types::{Datum, TypeId};
+use pgarbor_types::{tuple, Datum, TypeId};
+use tempfile::SpooledTempFile;
 
 use crate::build::open_plan;
+use crate::analyze::sizes::BuiltIndex;
 use crate::context::ExecContext;
 use crate::ddl_table;
 use crate::dml_insert;
@@ -53,6 +56,15 @@ use crate::tabledesc::{self, TableDesc};
 
 /// Rows fetched from the query per batch (module docs).
 const FETCH_BATCH: usize = 1000;
+
+/// Encoded bytes a [`RowSpool`] keeps in memory (PG's default `work_mem`).
+const SPOOL_MEMORY: usize =
+    spool_memory(!cfg!(all(target_family = "wasm", target_os = "unknown")));
+
+/// A target with no filesystem has nowhere to spill to, so there the rows all stay in memory.
+const fn spool_memory(has_filesystem: bool) -> usize {
+    if has_filesystem { 4 * 1024 * 1024 } else { usize::MAX }
+}
 
 /// Interrupt poll interval in inserted rows (`ExecTxn::check_interrupts` contract: at least once per
 /// 1024 rows in every long loop).
@@ -192,16 +204,21 @@ pub fn analyze_create_table_as(
 /// `REFRESH MATERIALIZED VIEW` data step and the population after `CREATE MATERIALIZED VIEW ... WITH
 /// DATA` (module docs). Returns the number of rows stored.
 pub fn populate_matview(cx: &mut ExecContext, relation: Oid) -> Result<u64> {
-    populate(cx, relation, false)
+    populate(cx, relation, false).map(|(n, _)| n)
+}
+
+/// [`populate_matview`] for a plain `REFRESH`, which also returns what the index builds counted.
+pub(crate) fn refresh_matview_data(cx: &mut ExecContext, relation: Oid) -> Result<Vec<BuiltIndex>> {
+    populate(cx, relation, false).map(|(_, built)| built)
 }
 
 /// [`populate_matview`] for `REFRESH ... CONCURRENTLY`, which also refuses new data holding two equal
 /// rows without null columns (PG `refresh_by_match_merge`).
 pub(crate) fn populate_matview_concurrently(cx: &mut ExecContext, relation: Oid) -> Result<u64> {
-    populate(cx, relation, true)
+    populate(cx, relation, true).map(|(n, _)| n)
 }
 
-fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<u64> {
+fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<(u64, Vec<BuiltIndex>)> {
     let query = {
         let snap = cx.se.env.snapshot();
         let rel = match snap.relation(relation) {
@@ -269,8 +286,9 @@ fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<u
 
         // The query reads the pinned snapshot (see `exec_refresh_matview`); the old contents are
         // removed and the new rows written against the current one.
+        // They are spooled, to disk past `SPOOL_MEMORY`, so that the refresh runs in bounded memory.
         let pinned_rows = if cx.txn.exchange_pinned_snapshot() {
-            let rows = query_rows(cx, &plan);
+            let rows = spool_query_rows(cx, &plan);
             cx.txn.exchange_pinned_snapshot();
             Some(rows?)
         } else {
@@ -290,20 +308,24 @@ fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<u
             }
         }
 
+        // Btree indexes are filled row by row. The other methods are built from the finished rows, as
+        // PG's rebuild does, so that predicates and expressions run once and the build counts the
+        // entries. CONCURRENTLY changes rows in place instead and keeps those indexes up to date,
+        // except that BRIN summarizes ranges of finished rows.
+        let mut load = (*td).clone();
+        load.indexes.retain(|i| concurrently || i.method == IndexMethod::Btree);
         let distinct = concurrently.then(HashSet::new);
         let (n, _) = match pinned_rows {
-            Some(rows) => {
-                let mut rows = Some(rows);
-                insert_batches(cx, &td, distinct, |_| Ok(rows.take().unwrap_or_default())).map(|n| (n, None))?
-            }
-            None => insert_query_rows(cx, &plan, &td, distinct)?,
+            Some(mut rows) => insert_batches(cx, &load, distinct, |_| rows.next_batch(FETCH_BATCH)).map(|n| (n, None))?,
+            None => insert_query_rows(cx, &plan, &load, distinct)?,
         };
-        // The other methods were filled row by row; BRIN summarizes ranges of finished rows.
-        for idx in td.indexes.iter().filter(|i| i.method == IndexMethod::Brin) {
+        let mut built = Vec::new();
+        let finished = |m| m == IndexMethod::Brin || (!concurrently && m != IndexMethod::Btree);
+        for idx in td.indexes.iter().filter(|i| finished(i.method)) {
             let mut rt = Runtime::default();
-            crate::index_maint::build_index(&mut Executor::new(&mut rt, &mut *cx), &td, idx)?;
+            built.push(crate::index_maint::build_index(&mut Executor::new(&mut rt, &mut *cx), &td, idx)?);
         }
-        Ok(n)
+        Ok((n, built))
     })
 }
 
@@ -376,32 +398,81 @@ fn insert_query_rows(
     cx: &mut ExecContext,
     plan: &Plan,
     td: &TableDesc,
-    distinct: Option<HashSet<String>>,
+    distinct: Option<HashSet<Vec<u8>>>,
 ) -> Result<(u64, Option<Vec<NodeActual>>)> {
     let mut stream = open_plan(plan, &mut *cx)?;
     let inserted = insert_batches(cx, td, distinct, |cx| stream.fetch(cx, Some(FETCH_BATCH)))?;
     Ok((inserted, stream.actuals()))
 }
 
-/// Every output row of `plan`, collected.
-fn query_rows(cx: &mut ExecContext, plan: &Plan) -> Result<Vec<Vec<Datum>>> {
+/// Every output row of `plan`, spooled.
+fn spool_query_rows(cx: &mut ExecContext, plan: &Plan) -> Result<RowSpool> {
     let mut stream = open_plan(plan, &mut *cx)?;
-    let mut rows = Vec::new();
+    let mut spool = RowSpool::new(SPOOL_MEMORY);
     loop {
         let batch = stream.fetch(&mut *cx, Some(FETCH_BATCH))?;
         if batch.is_empty() {
-            return Ok(rows);
+            spool.rewind()?;
+            return Ok(spool);
         }
         cx.check_interrupts()?;
-        rows.extend(batch);
+        for row in &batch {
+            spool.push(row)?;
+        }
     }
+}
+
+/// Rows written once and then read back in order, in memory up to a limit and in an unnamed temporary
+/// file past it. A record is a `u32` length and the row's storage encoding.
+struct RowSpool {
+    file: BufReader<SpooledTempFile>,
+    unread: u64,
+}
+
+impl RowSpool {
+    fn new(memory: usize) -> Self {
+        RowSpool { file: BufReader::new(SpooledTempFile::new(memory)), unread: 0 }
+    }
+
+    fn push(&mut self, row: &[Datum]) -> Result<()> {
+        let bytes = tuple::encode_row(row)?;
+        let len = u32::try_from(bytes.len()).map_err(|_| PgError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, "row is too big"))?;
+        let file = self.file.get_mut();
+        file.write_all(&len.to_le_bytes()).and_then(|()| file.write_all(&bytes)).map_err(spool_error)?;
+        self.unread += 1;
+        Ok(())
+    }
+
+    /// End writing: reading starts at the first row.
+    fn rewind(&mut self) -> Result<()> {
+        self.file.rewind().map_err(spool_error)
+    }
+
+    /// The next `max` rows at most; empty after the last one.
+    fn next_batch(&mut self, max: usize) -> Result<Vec<Vec<Datum>>> {
+        let mut rows = Vec::new();
+        let mut bytes = Vec::new();
+        while self.unread > 0 && rows.len() < max {
+            let mut len = [0; 4];
+            self.file.read_exact(&mut len).map_err(spool_error)?;
+            bytes.resize(u32::from_le_bytes(len) as usize, 0);
+            self.file.read_exact(&mut bytes).map_err(spool_error)?;
+            rows.push(tuple::decode_row(&bytes)?);
+            self.unread -= 1;
+        }
+        Ok(rows)
+    }
+}
+
+fn spool_error(e: std::io::Error) -> PgError {
+    PgError::io("could not use temporary file", &e)
 }
 
 /// Insert the rows `fetch` returns, batch by batch, until it returns an empty one.
 fn insert_batches(
     cx: &mut ExecContext,
     td: &TableDesc,
-    mut distinct: Option<HashSet<String>>,
+    mut distinct: Option<HashSet<Vec<u8>>>,
     mut fetch: impl FnMut(&mut ExecContext) -> Result<Vec<Vec<Datum>>>,
 ) -> Result<u64> {
     let dropped = live_mask(td);
@@ -415,18 +486,18 @@ fn insert_batches(
             break;
         }
         for row in batch {
-            // The text output tells apart values that are equal but differ in image, as PG's `*=` does.
+            // The stored encoding tells apart values that are equal but differ in image, as PG's `*=` does.
             if let Some(seen) = distinct.as_mut().filter(|_| !row.iter().any(Datum::is_null)) {
-                let types: Vec<TypeId> = td.cols.iter().filter(|c| !c.dropped).map(|c| c.ty).collect();
-                let text = pgarbor_types::record::output_record(&cx.se.io_ctx(), &types, &row)?;
-                if seen.contains(&text) {
+                if !seen.insert(pgarbor_types::tuple::encode_row(&row)?) {
+                    // Only the error shows the row, in its output form.
+                    let types: Vec<TypeId> = td.cols.iter().filter(|c| !c.dropped).map(|c| c.ty).collect();
+                    let text = pgarbor_types::record::output_record(&cx.se.io_ctx(), &types, &row)?;
                     return Err(PgError::new(
                         SqlState::CARDINALITY_VIOLATION,
                         format!("new data for materialized view \"{}\" contains duplicate rows without any null columns", td.name),
                     )
                     .with_detail(format!("Row: {text}")));
                 }
-                seen.insert(text);
             }
             if distinct.is_some() {
                 staged.push(row);
@@ -496,6 +567,35 @@ mod tests {
 
     fn int(v: i32) -> Datum {
         Datum::Int4(v)
+    }
+
+    #[test]
+    fn row_spool_returns_rows_in_order_from_memory_and_from_disk() {
+        for memory in [1 << 20, 16] {
+            let mut spool = RowSpool::new(memory);
+            let rows: Vec<Vec<Datum>> = (0..5).map(|i| vec![int(i), Datum::Null]).collect();
+            for row in &rows {
+                spool.push(row).unwrap();
+            }
+            assert_eq!(spool.file.get_ref().is_rolled(), memory == 16);
+            spool.rewind().unwrap();
+            assert_eq!(spool.next_batch(3).unwrap(), rows[..3]);
+            assert_eq!(spool.next_batch(3).unwrap(), rows[3..]);
+            assert!(spool.next_batch(3).unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn row_spool_stays_in_memory_without_a_filesystem() {
+        let mut spool = RowSpool::new(spool_memory(false));
+        let row = vec![Datum::Text("x".repeat(1 << 20).into())];
+        let count = spool_memory(true) / (1 << 20) + 1;
+        for _ in 0..count {
+            spool.push(&row).unwrap();
+        }
+        assert!(!spool.file.get_ref().is_rolled());
+        spool.rewind().unwrap();
+        assert_eq!(spool.next_batch(count + 1).unwrap().len(), count);
     }
 
     #[test]

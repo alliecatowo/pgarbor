@@ -48,7 +48,7 @@ def _duplicate_key_detail(detail: str, schema: str, constraint: str) -> str:
     return error.detail
 
 
-def test_catalog_duplicate_key_masks_only_the_container_oid() -> None:
+def test_catalog_duplicate_key_keeps_builtin_oids() -> None:
     detail = "Key (oprname, oprleft, oprright, oprnamespace)=(===, 20, 20, {}) already exists."
     constraint = "pg_operator_oprname_l_r_n_index"
     for oid in ("49155", "16400"):
@@ -56,6 +56,23 @@ def test_catalog_duplicate_key_masks_only_the_container_oid() -> None:
             detail.format("<oid>")
     builtin = detail.format("2200")
     assert _duplicate_key_detail(builtin, "pg_catalog", constraint) == builtin
+
+
+@pytest.mark.parametrize("constraint, columns, values, masked", [
+    ("pg_amop_opr_fam_index", "amopopr, amoppurpose, amopfamily",
+     "486078, s, 486079", "<oid>, s, <oid>"),
+    ("pg_amop_opr_fam_index", "amopopr, amoppurpose, amopfamily",
+     "97, s, 486079", "97, s, <oid>"),
+    ("pg_amop_fam_strat_index", "amopfamily, amoplefttype, amoprighttype, amopstrategy",
+     "486079, 486070, 23, 1", "<oid>, <oid>, 23, 1"),
+    ("pg_operator_oprname_l_r_n_index", "oprname, oprleft, oprright, oprnamespace",
+     "===, 486070, 486070, 2200", "===, <oid>, <oid>, 2200"),
+])
+def test_catalog_duplicate_key_masks_every_user_oid(
+        constraint: str, columns: str, values: str, masked: str) -> None:
+    detail = f"Key ({columns})=({values}) already exists."
+    assert _duplicate_key_detail(detail, "pg_catalog", constraint) == \
+        f"Key ({columns})=({masked}) already exists."
 
 
 @pytest.mark.parametrize("detail, schema, constraint", [

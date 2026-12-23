@@ -31,7 +31,7 @@
 //!
 //! ## Implementation notes (API-12)
 //! * Only `BoundStatement::Query` with a bind-time plan streams through `PlanStream`. Every other statement
-//!   (DML, DDL, session statements) is re-parsed from the portal text and run once through `run_statement`,
+//!   (DML, DDL, session statements) runs once from the tree parsed at Parse through `run_statement`,
 //!   so it gets the full statement pipeline (activity, snapshot, catalog retry, COPY channel). Its
 //!   result is buffered and served in `max_rows` chunks; DML therefore completes on the first Execute.
 //! * Completion follows PG `PortalRunSelect` (`pquery.c`): the portal is at its end only when a fetch
@@ -693,8 +693,7 @@ impl Session {
         }
     }
 
-    /// Run a non-streamed statement once through the statement pipeline and buffer its rows. The
-    /// statement is re-parsed from the portal text (a portal keeps its text, not the parse tree).
+    /// Run a non-streamed statement once through the statement pipeline and buffer its rows.
     fn run_once(
         &mut self,
         portal: &Portal,
@@ -704,22 +703,13 @@ impl Session {
         let out: StatementOutput = match &portal.cursor {
             Some(command) => self.run_cursor_with(command, &portal.params)?,
             None => {
-                let mut parsed = parse_client(&portal.text, self.lexing(), &mut Vec::new())?;
-                if parsed.is_empty() {
+                let Some(raw) = portal.raw.as_ref() else {
                     return Ok((
                         PortalState::Done { tag: String::new() },
                         portal_output(Vec::new(), PortalStatus::Empty, notices, Vec::new()),
                     ));
-                }
-                if parsed.len() != 1 {
-                    return Err(PgError::internal(format!(
-                        "portal \"{}\" holds {} statements, expected one",
-                        portal.name,
-                        parsed.len()
-                    )));
-                }
-                let raw = parsed.swap_remove(0);
-                self.run_statement(&raw, &portal.params)?
+                };
+                self.run_statement(raw, &portal.params)?
             }
         };
         notices.extend(out.notices);
@@ -1154,9 +1144,10 @@ impl Session {
             }
             SimpleStatement::Close(Some(name)) => {
                 if self.portals.cursors.remove(name).is_none() && self.portals.remove(name).is_none() {
-                    let closed = self.txn.as_ref().is_some_and(|t| {
-                        pgarbor_exec::cursors::close(self.handle.id().0, t.id().0, name)
-                    });
+                    let closed = match self.txn.as_ref() {
+                        Some(t) => pgarbor_exec::cursors::close(self.handle.id().0, t.id().0, name)?,
+                        None => false,
+                    };
                     if !closed {
                         return Err(missing(name));
                     }

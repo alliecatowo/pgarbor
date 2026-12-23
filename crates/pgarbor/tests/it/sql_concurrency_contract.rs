@@ -145,3 +145,55 @@ fn a_bound_query_survives_ddl_of_another_session() {
     let error = a.execute("", 0).expect_err("another row type");
     assert_eq!((error.sqlstate.code(), error.message.as_str()), ("0A000", "cached plan must not change result type"));
 }
+
+/// PostgreSQL 18.6: that inserted row is in the transition table too.
+#[test]
+fn merge_puts_in_the_transition_table_the_row_inserted_after_the_target_stops_joining() {
+    let db=Database::in_memory().expect("database");
+    let mut a=db.session("main",SessionOptions::default()).expect("session a");
+    a.simple_query("CREATE TABLE t(id int,k int); CREATE TABLE s(k int); CREATE TABLE log(id int); INSERT INTO t VALUES(1,1); INSERT INTO s VALUES(1); \
+                    CREATE FUNCTION note() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN INSERT INTO log SELECT id FROM added; RETURN NULL; END'; \
+                    CREATE TRIGGER note AFTER INSERT ON t REFERENCING NEW TABLE AS added FOR EACH STATEMENT EXECUTE FUNCTION note()").expect("setup");
+    a.simple_query("BEGIN; UPDATE t SET k=9 WHERE id=1").expect("concurrent update");
+    std::thread::scope(|scope| {
+        let merge = scope.spawn(|| {
+            let mut b=db.session("main",SessionOptions::default()).expect("session b");
+            b.simple_query("MERGE INTO t USING s ON t.k=s.k WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT VALUES(2,s.k)").map(drop).map_err(|e| e.message)
+        });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let waited = !merge.is_finished();
+        a.simple_query("COMMIT").expect("commit");
+        assert_eq!(merge.join().expect("merge thread"), Ok(()));
+        assert!(waited, "did not wait");
+    });
+    let output=a.simple_query("SELECT id FROM log").expect("log");
+    assert!(matches!(&output[0].result,StatementResult::Rows {rows,..} if rows == &[[Datum::Int4(2)]]), "{:?}", output[0].result);
+}
+
+/// PostgreSQL 18.6: the row inserted for a source row whose target stopped joining has system columns
+/// in RETURNING like any other inserted row.
+#[test]
+fn merge_returns_system_columns_of_the_row_inserted_after_the_target_stops_joining() {
+    let db=Database::in_memory().expect("database");
+    let mut a=db.session("main",SessionOptions::default()).expect("session a");
+    a.simple_query("CREATE TABLE t(id int,k int); CREATE TABLE s(k int); INSERT INTO t VALUES(1,1); INSERT INTO s VALUES(1)").expect("setup");
+    a.simple_query("BEGIN; UPDATE t SET k=9 WHERE id=1").expect("concurrent update");
+    let got = std::thread::scope(|scope| {
+        let merge = scope.spawn(|| {
+            let mut b=db.session("main",SessionOptions::default()).expect("session b");
+            let sql="MERGE INTO t USING s ON t.k=s.k WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT VALUES(2,s.k) \
+                     RETURNING concat_ws(',',merge_action(),t.id,old.ctid IS NULL,new.ctid=t.ctid,t.xmin IS NOT NULL,new.tableoid::regclass)";
+            b.simple_query(sql).map(|mut output| output.remove(0).result).map_err(|e| e.message)
+        });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let waited = !merge.is_finished();
+        a.simple_query("COMMIT").expect("commit");
+        let got = merge.join().expect("merge thread");
+        assert!(waited, "did not wait");
+        got
+    });
+    match got {
+        Ok(StatementResult::Rows {rows,..}) => assert_eq!(rows, [[Datum::text("INSERT,2,t,t,t,t")]]),
+        other => panic!("wrong result: {other:?}"),
+    }
+}

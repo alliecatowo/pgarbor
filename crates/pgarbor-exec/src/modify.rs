@@ -95,6 +95,11 @@ struct ModifyTableOp {
     queue: VecDeque<Row>,
 }
 
+/// What the statement needs besides writing its target table: reading it, and the views it came through.
+pub(crate) fn require_target(se: &crate::context::SessionEnv, n: &ModifyTableNode) -> Result<()> {
+    n.target.meta.requires.iter().try_for_each(|need| perm::require(se, need))
+}
+
 /// A statement between its first and its last input row.
 struct Progress {
     td: Rc<TableDesc>,
@@ -131,11 +136,6 @@ impl EventOrder {
             }
         }
     }
-}
-
-/// What the statement needs besides writing its target table: reading it, and the views it came through.
-pub(crate) fn require_target(se: &crate::context::SessionEnv, n: &ModifyTableNode) -> Result<()> {
-    n.target.meta.requires.iter().try_for_each(|need| perm::require(se, need))
 }
 
 /// Build the ModifyTable operator (module docs). Privilege, read-only and ON CONFLICT UPDATE privilege
@@ -1111,7 +1111,7 @@ mod tests {
 
     #[test]
     fn epq_join_like_input_has_no_quals() {
-        let res = PlanNode::new(NodeKind::Result(ResultNode { exprs: vec![], one_time_filter: None }), vec![]);
+        let res = PlanNode::new(NodeKind::Result(ResultNode { exprs: vec![], one_time_filter: None, unscanned: Vec::new() }), vec![]);
         assert!(epq_policy(&res).unwrap().quals.is_none());
     }
 

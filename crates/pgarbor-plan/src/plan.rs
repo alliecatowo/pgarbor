@@ -222,8 +222,9 @@ impl PlanNode {
     pub fn supports_backward_scan(&self) -> bool {
         let children = self.children();
         match &self.kind {
-            NodeKind::SeqScan(_)
-            | NodeKind::IndexScan(_)
+            // A sample scan cannot go back.
+            NodeKind::SeqScan(scan) => scan.sample.is_none(),
+            NodeKind::IndexScan(_)
             | NodeKind::VirtualScan(_)
             | NodeKind::ValuesScan(_)
             | NodeKind::FunctionScan(_)
@@ -407,6 +408,17 @@ pub struct TableRef {
 pub struct ResultNode {
     pub exprs: Vec<BoundExpr>,
     pub one_time_filter: Option<BoundExpr>,
+    /// Relations whose scans this node replaces: never opened, but their `SELECT` privileges are
+    /// still checked (PG `ExecCheckPermissions` covers the whole range table).
+    pub unscanned: Vec<UnscannedRelation>,
+}
+
+/// What the privilege check of a removed scan needs.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnscannedRelation {
+    pub table: TableRef,
+    pub is_virtual: bool,
 }
 
 /// Sequential scan. Output row: table row (`ncols` slots) [+ rowid]. `filter` is evaluated over the

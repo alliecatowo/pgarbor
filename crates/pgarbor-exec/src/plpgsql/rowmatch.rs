@@ -39,6 +39,26 @@ impl RowColumns {
         });
         RowColumns { types, exact: false }
     }
+
+    /// The type of column `k`, when the row type was described.
+    pub(super) fn column(&self, k: usize) -> Option<TypeId> {
+        self.types.as_ref().and_then(|t| t.get(k).copied())
+    }
+
+    /// Whether a column of type `have` of this row has another type modifier than `need` asks for.
+    pub(super) fn typmod_differs(&self, have: TypeId, need: TypeId) -> bool {
+        need.typmod >= 0 && have.typmod != need.typmod && (self.exact || have.typmod >= 0)
+    }
+}
+
+/// The DETAIL for a returned column of another type than the one expected.
+pub(super) fn column_mismatch(cx: &ExecContext, have: TypeId, need: TypeId, name: &str, position: usize) -> Result<String> {
+    let type_name = |t: TypeId| pgarbor_types::names::format_type(&cx.se.env, t.oid, t.typmod);
+    Ok(format!(
+        "Returned type {} does not match expected type {} in column \"{name}\" (position {position}).",
+        type_name(have)?,
+        type_name(need)?
+    ))
 }
 
 /// `values` as a row of the columns `want`; 42804 `mismatch` when a column's type or the number of
@@ -53,15 +73,8 @@ pub(super) fn convert_by_position(
     let error = |detail: String| PgError::new(SqlState::DATATYPE_MISMATCH, mismatch).with_detail(detail);
     if let Some(types) = &got.types {
         for (i, (have, (name, need))) in types.iter().zip(want).enumerate() {
-            let typmod_differs = need.typmod >= 0 && have.typmod != need.typmod && (got.exact || have.typmod >= 0);
-            if have.oid != need.oid || typmod_differs {
-                let type_name = |t: &TypeId| pgarbor_types::names::format_type(&cx.se.env, t.oid, t.typmod);
-                return Err(error(format!(
-                    "Returned type {} does not match expected type {} in column \"{name}\" (position {}).",
-                    type_name(have)?,
-                    type_name(need)?,
-                    i + 1
-                )));
+            if have.oid != need.oid || got.typmod_differs(*have, *need) {
+                return Err(error(column_mismatch(cx, *have, *need, name, i + 1)?));
             }
         }
     }

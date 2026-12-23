@@ -127,3 +127,50 @@ fn a_rolled_back_exception_block_closes_its_descriptors() {
         END$$",
     );
 }
+
+#[test]
+fn lo_put_needs_select_and_update() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE ROLE lo_w");
+    execute(&mut s, "SELECT lo_from_bytea(7004, 'abc'::bytea)");
+    execute(&mut s, "GRANT UPDATE ON LARGE OBJECT 7004 TO lo_w");
+    execute(&mut s, "SET ROLE lo_w");
+    let e = s.simple_query("SELECT lo_put(7004, 0, 'x'::bytea)").expect_err("UPDATE alone");
+    assert_eq!(e.sqlstate.0, *b"42501");
+    assert_eq!(e.message, "permission denied for large object 7004");
+    execute(&mut s, "RESET ROLE");
+    execute(&mut s, "GRANT SELECT ON LARGE OBJECT 7004 TO lo_w");
+    execute(&mut s, "SET ROLE lo_w");
+    execute(&mut s, "SELECT lo_put(7004, 0, 'x'::bytea)");
+    assert_eq!(text(&mut s, "SELECT encode(lo_get(7004), 'escape')"), "xbc");
+}
+
+// PG `NumericOnly`: each OID of the list may carry a sign, and the oid input reads the signed value.
+#[test]
+fn a_large_object_grant_takes_signed_oids() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE ROLE lo_s");
+    execute(&mut s, "SELECT lo_from_bytea(7005, 'x'::bytea)");
+    execute(&mut s, "SELECT lo_from_bytea(7006, 'y'::bytea)");
+    execute(&mut s, "GRANT SELECT ON LARGE OBJECT +7005, + 7006 TO lo_s");
+    execute(&mut s, "REVOKE SELECT ON LARGE OBJECT 7005, +7006 FROM lo_s");
+    execute(&mut s, "GRANT SELECT ON LARGE OBJECT +7005 TO lo_s");
+    execute(&mut s, "SET ROLE lo_s");
+    assert_eq!(text(&mut s, "SELECT encode(lo_get(7005), 'escape')"), "x");
+    for (oid, state, message) in [
+        ("-1", "42704", "large object 4294967295 does not exist"),
+        ("- 7005", "42704", "large object 4294960291 does not exist"),
+        ("+1.5", "22P02", "invalid input syntax for type oid: \"1.5\""),
+        ("-4294000000", "22003", "value \"-4294000000\" is out of range for type oid"),
+    ] {
+        let sql = format!("GRANT SELECT ON LARGE OBJECT {oid} TO lo_s");
+        let e = s.simple_query(&sql).expect_err(&sql);
+        assert_eq!((e.sqlstate.code(), e.message.as_str()), (state, message), "{sql}");
+    }
+    for oid in ["+-7005", "++7005"] {
+        let sql = format!("GRANT SELECT ON LARGE OBJECT {oid} TO lo_s");
+        assert_eq!(s.simple_query(&sql).expect_err(&sql).sqlstate.code(), "42601", "{sql}");
+    }
+}

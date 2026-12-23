@@ -225,3 +225,27 @@ fn a_column_grant_lets_the_role_read_that_column_only() {
         assert_eq!((error.sqlstate.code(), error.message), ("42501", "permission denied for table cg".to_string()), "{sql}");
     }
 }
+
+#[test]
+fn an_upsert_through_views_needs_update_on_every_level_for_the_assigned_columns() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    run(&mut s, &[
+        "CREATE ROLE u",
+        "CREATE ROLE w",
+        "CREATE TABLE b(id int PRIMARY KEY, v int, s int)",
+        "CREATE VIEW v AS SELECT * FROM b",
+        "GRANT SELECT, INSERT, UPDATE ON b TO u",
+        "ALTER VIEW v OWNER TO u",
+        "GRANT SELECT, INSERT ON v TO w",
+        "CREATE VIEW n AS SELECT id AS a, v AS c FROM v",
+        "ALTER VIEW n OWNER TO w",
+    ]);
+    let upsert = "INSERT INTO n VALUES (1, 1) ON CONFLICT (a) DO UPDATE SET c = 9";
+    check(&mut s, &[(upsert, NO_VIEW)]);
+    execute(&mut s, "GRANT UPDATE (s) ON v TO w");
+    check(&mut s, &[(upsert, NO_VIEW), ("SELECT count(*) FROM b", "0")]);
+    execute(&mut s, "GRANT UPDATE (v) ON v TO w");
+    run(&mut s, &[upsert, upsert]);
+    assert_eq!(seen(&mut s, "SELECT v FROM b"), "9");
+}

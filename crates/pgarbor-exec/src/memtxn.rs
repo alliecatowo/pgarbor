@@ -177,7 +177,7 @@ impl ExecTxn for MemTxn {
         Err(PgError::unimplemented("BS-6", "CREATE DATABASE on an in-memory transaction"))
     }
 
-    fn other_database_session_users(&self, _oid: Oid) -> Vec<String> {
+    fn other_database_session_roles(&self, _oid: Oid) -> Vec<Oid> {
         Vec::new()
     }
 

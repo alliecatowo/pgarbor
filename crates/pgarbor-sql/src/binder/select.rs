@@ -340,13 +340,7 @@ fn bind_plain_body(b: &mut Binder, q: &Query, qctx: &QueryCtx, order_items: &[Or
             let (limit, offset, with_ties) = bind_tail(b, q, !block.order_by.is_empty())?;
             let locking = bind_locking(b, &q.locks, LockSite::Select(&block.select, &block.join_aliases))?;
             let mut block = block;
-            for (i, entry) in block.select.range_table.iter_mut().enumerate() {
-                let index = i as u32 + 1;
-                if locking.iter().any(|l| l.of.is_empty() || l.of.contains(&index)) {
-                    mark_locked(entry);
-                    super::rls::add_locking_quals(b, entry)?;
-                }
-            }
+            lock_entries(b, &mut block.select, &locking)?;
             Ok(BoundQuery {
                 ctes: Vec::new(),
                 body: QueryBody::Select(Box::new(block.select)),
@@ -395,6 +389,10 @@ fn bind_plain_body(b: &mut Binder, q: &Query, qctx: &QueryCtx, order_items: &[Or
                 _ => LockSite::SetOp,
             };
             let locking = bind_locking(b, &q.locks, site)?;
+            let mut body = body;
+            if let QueryBody::Select(s) = &mut body {
+                lock_entries(b, s, &locking)?;
+            }
             Ok(BoundQuery { ctes: Vec::new(), body, output, order_by, limit, offset, limit_with_ties: with_ties, locking })
         }
         SetExpr::Query(_) => Err(PgError::internal("binder: parenthesized query reached the plain query body")),
@@ -756,6 +754,18 @@ enum LockSite<'a> {
     Select(&'a BoundSelect, &'a [String]),
     Values,
     SetOp,
+}
+
+/// Apply `locking` to the entries of `sel` it names: what a row lock needs of them.
+fn lock_entries(b: &mut Binder, sel: &mut BoundSelect, locking: &[LockingClause]) -> Result<()> {
+    for (i, entry) in sel.range_table.iter_mut().enumerate() {
+        let index = i as u32 + 1;
+        if locking.iter().any(|l| l.of.is_empty() || l.of.contains(&index)) {
+            super::rls::add_locking_quals(b, entry)?;
+            mark_locked(entry);
+        }
+    }
+    Ok(())
 }
 
 /// PG's `RTE_TABLEFUNC`: XMLTABLE and JSON_TABLE.

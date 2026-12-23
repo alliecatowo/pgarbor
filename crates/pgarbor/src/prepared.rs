@@ -21,7 +21,8 @@
 //! the cached plan's `Plan::deps`, or all-true if no plan) re-bind from `raw` (same declared types) and drop
 //! the cached plan. The same happens when the resolved search path changed (`SET search_path`, `SET ROLE`,
 //! a schema or a grant came or went), as names may now mean something else, and when the role or `row_security`
-//! changed and the statement uses a table with row-level security. If the new result columns differ in count or type from the old ones:
+//! changed and the statement uses a table with row-level security; such a statement is also re-bound after any
+//! catalog change. If the new result columns differ in count or type from the old ones:
 //! 0A000 `cached plan must not change result type` (only if the client already received a
 //! RowDescription, i.e. always for protocol statements; SQL PREPARE statements re-describe silently).
 //! Plan choice: the first 5 executions use CUSTOM plans (`param_values = Some(values)`), then the GENERIC
@@ -475,7 +476,9 @@ impl Session {
             let path_changed = ps.bound_path != *env.path();
             let role_changed = ps.bound_role.is_some_and(|role| Some(role) != plan_role(&env, true));
             match ps.raw.as_ref() {
-                Some(raw) if path_changed || role_changed || version_changed && needs_rebind(ps, snap) => {
+                // With row-level security any catalog change counts: a role's attributes and memberships
+                // decide which policies apply, and no plan dependency records them.
+                Some(raw) if path_changed || role_changed || version_changed && (ps.bound_role.is_some() || needs_rebind(ps, snap)) => {
                     let (out, columns) =
                         self.rebind(&env, raw, ps.declared.clone(), ps.from_sql, ps.columns.as_deref())?;
                     let role = plan_role(&env, out.depends_on_role);

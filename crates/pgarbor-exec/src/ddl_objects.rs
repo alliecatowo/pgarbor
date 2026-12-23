@@ -528,10 +528,14 @@ pub fn exec_refresh_matview(cx: &mut ExecContext, view: Oid, with_data: bool, co
         }
         ddl.refresh_matview(view, with_data)
     })?;
+    let mut built = Vec::new();
     for follow_up in &outcome.follow_ups {
         match follow_up {
             pgarbor_catalog::FollowUp::PopulateMatView { relation } if concurrently => {
                 crate::ctas::populate_matview_concurrently(cx, *relation)?;
+            }
+            pgarbor_catalog::FollowUp::PopulateMatView { relation } => {
+                built = crate::ctas::refresh_matview_data(cx, *relation)?;
             }
             other => run_followups(cx, std::slice::from_ref(other), None, &[])?,
         }
@@ -539,7 +543,7 @@ pub fn exec_refresh_matview(cx: &mut ExecContext, view: Oid, with_data: bool, co
     cx.txn.unpin_snapshot();
     // CONCURRENTLY changes rows in place; the plain form swaps in new storage.
     if !concurrently {
-        crate::analyze::sizes::record_refresh(cx, view)?;
+        crate::analyze::sizes::record_refresh(cx, view, &built)?;
     }
     Ok(ExecResult::command("REFRESH MATERIALIZED VIEW"))
 }

@@ -1000,6 +1000,16 @@ pub fn bind_like(
     make_op(b, opname, Some(subject), pattern_arg, pos)
 }
 
+/// The operator name, its token and the right operand of `AnyOp`/`AllOp` when the parser carries an
+/// operator sqlparser cannot quantify in a marked tuple.
+pub(super) fn marked_quantifier<'a>(compare_op: &BinaryOperator, right: &'a Expr) -> Option<(&'a str, &'a Expr, &'a [Expr])> {
+    let (BinaryOperator::PGRegexMatch, Expr::Tuple(items)) = (compare_op, right) else { return None };
+    let marker = items.first()?;
+    let Expr::Identifier(id) = marker else { return None };
+    let name = id.value.strip_prefix(crate::parser::QUANTIFIED_OPERATOR_MARKER)?;
+    Some((name, marker, items.get(1..)?))
+}
+
 /// `AnyOp`/`AllOp` against an array expression (`compare_op`, `right`, `is_some`).
 ///
 /// The operator is resolved for (left type, array element type). An `unknown` right side (a string
@@ -1013,19 +1023,8 @@ pub fn bind_any_all_array(
     op_pos: Option<u32>,
     ec: ExprCtx,
 ) -> Result<BoundExpr> {
-    // The parser carries an operator sqlparser cannot quantify in a marked tuple.
-    let marked = match (compare_op, right) {
-        (BinaryOperator::PGRegexMatch, Expr::Tuple(items)) => match items.first() {
-            Some(marker @ Expr::Identifier(id)) => id
-                .value
-                .strip_prefix(crate::parser::QUANTIFIED_OPERATOR_MARKER)
-                .map(|name| (name, marker, items.as_slice())),
-            _ => None,
-        },
-        _ => None,
-    };
-    let (name, right, op_pos) = match marked {
-        Some((name, marker, [_, operand])) => (name, operand, b.pos(marker).or(op_pos)),
+    let (name, right, op_pos) = match marked_quantifier(compare_op, right) {
+        Some((name, marker, [operand])) => (name, operand, b.pos(marker).or(op_pos)),
         Some(_) => return Err(diag::syntax_error_near(",", op_pos)),
         None => match binary_op_name(compare_op) {
             Some(name) => (name, right, op_pos),
