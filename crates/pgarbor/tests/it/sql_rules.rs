@@ -601,3 +601,12 @@ fn a_schema_qualified_call_in_from_is_not_the_special_form() {
     execute(&mut s, "CREATE FUNCTION s.substring(text, int) RETURNS text LANGUAGE sql AS $$ SELECT 'mine' $$");
     assert_eq!(rows(&mut s, "SELECT * FROM s.substring('abc', 2)"), [[Datum::Text("mine".into())]]);
 }
+
+#[test]
+fn explain_of_a_catalog_update_runs_in_a_read_only_transaction() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "BEGIN READ ONLY");
+    assert_eq!(rows(&mut s, "EXPLAIN (COSTS OFF) UPDATE pg_collation SET collversion = NULL").len(), 2);
+    execute(&mut s, "ROLLBACK");
+}
