@@ -547,14 +547,14 @@ pub fn eval_json_ctor(ex: &mut Executor, e: &JsonCtorExpr, ty: TypeId, row: &[Da
                     });
                 }
             };
-            parse::validate_json(&text)?;
+            parse::validate_json_in(ex.cx.se.io.max_stack_depth_kb, &text)?;
             return Ok(Datum::Json(text));
         }
         JsonCtorKind::Parse => {
             let text = match args.pop() {
                 Some(Datum::Json(s)) => s,
                 Some(Datum::Text(s)) => {
-                    parse::validate_json(&s)?;
+                    parse::validate_json_in(ex.cx.se.io.max_stack_depth_kb, &s)?;
                     s
                 }
                 Some(Datum::Jsonb(j)) => pgarbor_types::json::io::format_jsonb(&j)?,

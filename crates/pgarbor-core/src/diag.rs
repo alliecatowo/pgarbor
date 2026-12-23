@@ -97,6 +97,30 @@ pub struct LockRow {
 /// Rows for sessions of OTHER branches are included in `branch_sessions` but EXCLUDED from
 /// `pg_stat_activity` (a branch is its own "cluster" from the client's point of view) — so this
 /// function takes the viewing session's branch filter.
+/// A COPY a session is running, for `pg_stat_progress_copy`.
+#[derive(Clone, Debug)]
+pub struct CopyRow {
+    pub pid: i32,
+    pub datid: pgarbor_common::Oid,
+    pub datname: String,
+    pub usename: String,
+    pub progress: crate::session::CopyProgress,
+}
+
+/// The COPY commands running in the sessions of `branch_filter` (all branches when `None`).
+pub fn copy_rows(engine: &Engine, branch_filter: Option<pgarbor_common::BranchId>) -> Vec<CopyRow> {
+    engine
+        .sessions()
+        .all()
+        .into_iter()
+        .filter(|s| in_scope(s, branch_filter))
+        .filter_map(|s| {
+            let progress = s.activity().copy?;
+            Some(CopyRow { pid: s.id.0, datid: s.database_oid, datname: s.database_name.clone(), usename: s.user.clone(), progress })
+        })
+        .collect()
+}
+
 pub fn activity_rows(engine: &Engine, branch_filter: Option<pgarbor_common::BranchId>) -> Result<Vec<ActivityRow>> {
     let mut rows = Vec::new();
     let key_waits = engine.locks().key_waits()?;

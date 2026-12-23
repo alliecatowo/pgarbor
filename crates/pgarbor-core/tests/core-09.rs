@@ -36,6 +36,7 @@ fn sess(id: i32) -> Arc<SessionShared> {
             xid_commit_seq: None,
             txn: None,
             wait: None,
+            copy: None,
         }),
         sequences: Mutex::new(Default::default()),
         running: Mutex::new(None),

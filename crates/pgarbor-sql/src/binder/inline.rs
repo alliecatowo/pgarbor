@@ -28,7 +28,7 @@ pub(super) fn is_candidate(f: &Function) -> bool {
         && !f.retset
         && !f.security_definer
         && f.config.is_empty()
-        && !matches!(f.ret, oids::RECORD | oids::VOID)
+        && f.ret != oids::RECORD
 }
 
 pub(super) fn declared_volatility(f: &Function) -> Volatility {
@@ -104,6 +104,11 @@ fn analyze_body(b: &mut Binder, f: &Function, call: &FuncCallExpr, purpose: Purp
     let Some(bound) = analyze_statement(b, f, call)? else { return Ok(None) };
     let Some(value) = inlinable_value(f, &bound, purpose) else { return Ok(None) };
     let result = call_result(f, value);
+    // A VOID function's body must itself return VOID (PG `check_sql_fn_retval`): a body with another
+    // result type is left as a call, not an error.
+    if result == oids::VOID && value.ty.oid != oids::VOID {
+        return Ok(None);
+    }
     if value.ty.oid == result {
         return Ok(Some(value.clone()));
     }

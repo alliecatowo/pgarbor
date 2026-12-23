@@ -280,6 +280,8 @@ pub struct IoConfig {
     pub xml_binary_hex: bool,
     /// `client_encoding` as `pg_enc` number.
     pub client_encoding: i32,
+    /// `max_stack_depth` in kB (the limit a recursive input names in its 54001 hint).
+    pub max_stack_depth_kb: u32,
 }
 
 impl Default for IoConfig {
@@ -294,6 +296,7 @@ impl Default for IoConfig {
             xml_option_document: false,
             xml_binary_hex: false,
             client_encoding: crate::text::encoding::UTF8,
+            max_stack_depth_kb: 2048,
         }
     }
 }

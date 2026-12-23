@@ -123,10 +123,10 @@ fn mismatch(what: &str, ty: TypeId, d: &Datum) -> PgError {
 pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
     match ty.oid {
         oids::JSON => {
-            parse::validate_json(s)?;
+            parse::validate_json_in(ctx.config.max_stack_depth_kb, s)?;
             Ok(Datum::Json(s.to_string()))
         }
-        oids::JSONB => Ok(Datum::Jsonb(parse::parse_jsonb_in(ctx.env.database_text().encoding, s)?)),
+        oids::JSONB => Ok(Datum::Jsonb(parse::parse_jsonb_in(ctx.env.database_text().encoding, ctx.config.max_stack_depth_kb, s)?)),
         other => Err(PgError::internal(format!("json input called for type oid {other}"))),
     }
 }
@@ -152,7 +152,7 @@ pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
     match ty.oid {
         oids::JSON => {
             let s = &*client_text(ctx, buf)?;
-            parse::validate_json(s)?;
+            parse::validate_json_in(ctx.config.max_stack_depth_kb, s)?;
             Ok(Datum::Json(s.to_string()))
         }
         oids::JSONB => {
@@ -163,7 +163,7 @@ pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
                 return Err(PgError::internal(format!("unsupported jsonb version number {version}")));
             }
             let s = client_text(ctx, rest)?;
-            Ok(Datum::Jsonb(parse::parse_jsonb_in(ctx.env.database_text().encoding, &s)?))
+            Ok(Datum::Jsonb(parse::parse_jsonb_in(ctx.env.database_text().encoding, ctx.config.max_stack_depth_kb, &s)?))
         }
         other => Err(PgError::internal(format!("json binary input called for type oid {other}"))),
     }
