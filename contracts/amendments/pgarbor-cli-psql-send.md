@@ -9,7 +9,8 @@ Changes `sql_script::ItemKind` and `cmd/shell` (both CONTRACT).
   `crosstabview`) outside quotes and comments, and also when such a command starts a line between
   statements.
 - `shell` runs `\g`, `\g FILE`, `\g |COMMAND`, `\gx`, `\gset [PREFIX]` and `\gexec` (`shell_send.rs`).
-  `\g (options)`, `\gdesc` and `\crosstabview` return unimplemented (CLI-09).
+  `\gdesc` prepares the statement without running it and lists its columns with a query, as psql does.
+  `\g (options)` and `\crosstabview` return unimplemented (CLI-09).
 - `exec` and `import` accept a plain `\g` (the same as `;`) and refuse the other send commands
   with unimplemented (CLI-09), since they have no result sinks.
 - `ShellSettings.previous_query` holds the last query sent, for an empty send command.

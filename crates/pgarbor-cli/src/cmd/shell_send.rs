@@ -33,6 +33,7 @@ pub(crate) fn run_sent(ctx: &mut Ctx, session: &mut Session, settings: &mut Shel
         "g" | "gx" => send_result(ctx, session, settings, item, &sql, name == "gx", &arg),
         "gset" => gset(ctx, session, settings, item, &sql, &arg),
         "gexec" => gexec(ctx, session, settings, item, &sql),
+        "gdesc" => gdesc(ctx, session, settings, item, &sql),
         _ => Err(CliError::from(PgError::unimplemented("CLI-09", &format!("\\{name}")))),
     }
 }
@@ -147,6 +148,30 @@ fn gset(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, item
         _ => shell_meta::write_diagnostic(ctx, "more than one row returned for \\gset"),
     }
     Ok(())
+}
+
+/// `\gdesc`: the columns of the result, found by preparing the statement without running it. The
+/// names and types are then listed by a query, as psql does.
+fn gdesc(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, item: &ScriptItem, sql: &str) -> CliResult<()> {
+    let description = match session.prepare("", sql, &[]) {
+        Ok(description) => description,
+        Err(err) => return render::print_error_in(ctx, session, sql, &err),
+    };
+    let Some(columns) = description.columns.filter(|columns| !columns.is_empty()) else {
+        ctx.out_line("The command has no result, or the result has no columns.");
+        return Ok(());
+    };
+    let rows: Vec<String> = columns.iter()
+        .map(|column| format!("({}, '{}'::pg_catalog.oid, {})", quote_literal(&column.name), column.type_oid, column.type_mod))
+        .collect();
+    let listing = format!("SELECT name AS \"Column\", pg_catalog.format_type(tp, tpm) AS \"Type\"\nFROM (VALUES {}) s(name, tp, tpm)", rows.join(","));
+    shell::print_query(ctx, session, settings, item, &listing)
+}
+
+/// A SQL string literal for `value`, as PQescapeLiteral writes it (`E'...'` when it has backslashes).
+fn quote_literal(value: &str) -> String {
+    let doubled = value.replace('\'', "''");
+    if value.contains('\\') { format!("E'{}'", doubled.replace('\\', "\\\\")) } else { format!("'{doubled}'") }
 }
 
 /// psql's variable names: letters, digits and underscores (and non-ASCII bytes), not empty.

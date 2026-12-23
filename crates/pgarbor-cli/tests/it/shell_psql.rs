@@ -123,3 +123,12 @@ fn send_commands_end_statements_and_store_or_run_their_results() {
     assert_eq!(out, "1\n z \n---\n 7\n(1 row)\n\n-[ RECORD 1 ]\n?column? | 2\n\n ?column? \n----------\n        2\n(1 row)\n\n[3] [:q_n]\nCREATE TABLE\n ?column? \n----------\n        5\n(1 row)\n\n");
     assert_eq!(err, "no rows returned for \\gset\ninvalid variable name: \"x_?column?\"\n");
 }
+
+/// `\gdesc` lists the columns of a result without running the statement, or says there are none.
+#[test]
+fn gdesc_lists_columns_without_running_the_statement() {
+    let (code, out, err) = shell("select 1 as a, 'x'::text as bb \\gdesc\nselect nope \\gdesc\n\\echo next\ncreate temp table td(x int) \\gdesc\nselect 1 where false \\gdesc\n");
+    assert_eq!(code, 0);
+    assert_eq!(out, " Column |  Type   \n--------+---------\n a      | integer\n bb     | text\n(2 rows)\n\nnext\nThe command has no result, or the result has no columns.\n  Column  |  Type   \n----------+---------\n ?column? | integer\n(1 row)\n\n");
+    assert_eq!(err, "ERROR:  column \"nope\" does not exist\nLINE 1: select nope \n               ^\n");
+}
