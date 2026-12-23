@@ -24,6 +24,34 @@ pub enum ItemKind {
     Meta,
 }
 
+/// psql's restricted mode. `pg_dump` opens it at the start of a script with `\restrict KEY` and
+/// closes it at the end with `\unrestrict KEY`, so that data from the dumped server cannot run
+/// backslash commands on the client.
+#[derive(Clone, Debug, Default)]
+pub struct RestrictedMode { key: Option<String> }
+
+impl RestrictedMode {
+    /// Handles `\restrict` and `\unrestrict` (`Ok(true)`), lets any other command through outside
+    /// restricted mode (`Ok(false)`) and refuses it inside. The error is psql's message.
+    pub fn command(&mut self, line: &str) -> Result<bool, String> {
+        let mut words = line.split_whitespace();
+        let command = words.next().unwrap_or_default();
+        let argument = words.next();
+        match (command, &self.key) {
+            ("\\unrestrict", _) if argument.is_none() => Err("\\unrestrict: missing required argument".to_owned()),
+            ("\\unrestrict", None) => Err("\\unrestrict: not currently in restricted mode".to_owned()),
+            ("\\unrestrict", Some(key)) if argument != Some(key.as_str()) => Err("\\unrestrict: wrong key".to_owned()),
+            ("\\unrestrict", Some(_)) => { self.key = None; Ok(true) }
+            (_, Some(_)) => Err("backslash commands are restricted; only \\unrestrict is allowed".to_owned()),
+            ("\\restrict", None) => match argument {
+                Some(key) => { self.key = Some(key.to_owned()); Ok(true) }
+                None => Err("\\restrict: missing required argument".to_owned()),
+            },
+            _ => Ok(false),
+        }
+    }
+}
+
 /// What an interactive prompt should show.
 // CONTRACT
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -224,18 +252,22 @@ impl ScriptSplitter {
             data.extend_from_slice(line.as_bytes());
             return Ok(Vec::new());
         }
-        if self.buf.trim().is_empty() {
-            if let Some(pos) = line.find(|c: char| !c.is_whitespace()) {
-                if line[pos..].starts_with('\\') {
-                    self.buf.clear();
-                    self.item_no += 1;
-                    return Ok(vec![ScriptItem { kind: ItemKind::Meta, text: line.trim_end_matches(['\n', '\r']).to_owned(), line: self.line_no, index: self.item_no }]);
-                }
-            }
+        if line.trim_start().starts_with('\\') && self.between_statements() {
+            self.buf.clear();
+            self.item_no += 1;
+            return Ok(vec![ScriptItem { kind: ItemKind::Meta, text: line.trim_end_matches(['\n', '\r']).to_owned(), line: self.line_no, index: self.item_no }]);
         }
         if self.buf.is_empty() { self.start_line = self.line_no; }
         self.buf.push_str(line);
         Ok(self.drain_statements())
+    }
+
+    /// True when `buf` holds nothing but white space and finished comments, as between the
+    /// statements of a `pg_dump` file. A backslash there starts a command.
+    fn between_statements(&self) -> bool {
+        if self.buf.trim().is_empty() { return true; }
+        let (_, state, _, meaningful) = lex(&self.buf);
+        !meaningful && matches!(state, LexState::Normal | LexState::LineComment)
     }
 
     /// Emits every complete statement in `buf`. On `COPY ... FROM stdin` it switches to
@@ -340,6 +372,39 @@ mod tests {
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].kind, ItemKind::Meta);
         assert_eq!(items[1].text, "/* outer /* nested */ end */ select 1");
+    }
+
+    /// The shape of a PostgreSQL 18 `pg_dump` file: comments, then `\restrict`, and after the
+    /// last statement comments and `\unrestrict`.
+    #[test]
+    fn a_backslash_command_after_comments_is_a_command() {
+        let items = split_script("--\n-- dump\n--\n\n\\restrict k1\n\n/* a */\nselect 1;\n\n--\n-- done\n--\n\n\\unrestrict k1\n\n")
+            .expect("valid script");
+        let texts: Vec<_> = items.iter().map(|i| (i.kind.clone(), i.text.as_str())).collect();
+        assert_eq!(texts.len(), 3, "{texts:?}");
+        assert_eq!(texts[0], (ItemKind::Meta, "\\restrict k1"));
+        assert!(matches!(texts[1].0, ItemKind::Statement) && texts[1].1.ends_with("select 1"));
+        assert_eq!(texts[2], (ItemKind::Meta, "\\unrestrict k1"));
+        // Inside a comment or a string a backslash is text.
+        let items = split_script("/* a\n\\restrict k\n*/ select '\n\\echo';").expect("valid script");
+        assert_eq!(items.len(), 1);
+    }
+
+    /// Texts from psql 18.6.
+    #[test]
+    fn restricted_mode_refuses_other_commands_until_the_key_comes() {
+        let mut mode = RestrictedMode::default();
+        assert_eq!(mode.command("\\echo hi"), Ok(false));
+        assert_eq!(mode.command("\\restrict"), Err("\\restrict: missing required argument".to_owned()));
+        assert_eq!(mode.command("\\unrestrict a"), Err("\\unrestrict: not currently in restricted mode".to_owned()));
+        assert_eq!(mode.command("\\restrict k1"), Ok(true));
+        let refused = Err("backslash commands are restricted; only \\unrestrict is allowed".to_owned());
+        assert_eq!(mode.command("\\echo hi"), refused);
+        assert_eq!(mode.command("\\restrict k2"), refused);
+        assert_eq!(mode.command("\\unrestrict"), Err("\\unrestrict: missing required argument".to_owned()));
+        assert_eq!(mode.command("\\unrestrict zz"), Err("\\unrestrict: wrong key".to_owned()));
+        assert_eq!(mode.command("\\unrestrict k1"), Ok(true));
+        assert_eq!(mode.command("\\echo hi"), Ok(false));
     }
 
     #[test]

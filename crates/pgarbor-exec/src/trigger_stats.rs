@@ -206,7 +206,7 @@ fn result_tables(snap: &CatalogSnapshot, table: Oid) -> Vec<Oid> {
 }
 
 /// The tables `node` and its inputs scan. Pruned ones are not there.
-fn add_scanned(node: &PlanNode, out: &mut Vec<Oid>) {
+pub(crate) fn add_scanned(node: &PlanNode, out: &mut Vec<Oid>) {
     out.extend(match &node.kind {
         NodeKind::SeqScan(n) => Some(n.table.oid),
         NodeKind::IndexScan(n) => Some(n.table.oid),

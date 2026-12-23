@@ -1,5 +1,5 @@
 //! Exclusion constraint enforcement (PG `check_exclusion_or_unique_constraint`): no two rows may make
-//! every `existing[i] OP new[i]` true. A NULL value or a partial-index predicate that is not true takes
+//! every `existing[i] OP new[i]` true. A NULL value (unless the key is `NULLS NOT DISTINCT`) or a partial-index predicate that is not true takes
 //! a row out of the constraint.
 //!
 //! A check looks at the latest committed rows, not the statement snapshot's, and at the rows other
@@ -32,7 +32,32 @@ fn values_of(ex: &mut Executor, idx: &IndexDesc, row: &[Datum]) -> Result<Option
         return Ok(None);
     }
     let values = index_key::index_values(ex, idx, row)?;
-    Ok((!values.iter().any(Datum::is_null)).then_some(values))
+    Ok((idx.nulls_not_distinct || !values.iter().any(Datum::is_null)).then_some(values))
+}
+
+/// An empty range overlaps nothing, so a `WITHOUT OVERLAPS` column must not have one (PG
+/// `ExecWithoutOverlapsNotEmpty`). A NULL in another column does not excuse it.
+pub(crate) fn reject_empty(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, row: &[Datum]) -> Result<()> {
+    if !idx.without_overlaps {
+        return Ok(());
+    }
+    let empty = match index_key::index_values(ex, idx, row)?.last() {
+        Some(Datum::Range(r)) => r.is_empty(),
+        Some(Datum::Multirange(m)) => m.ranges.is_empty(),
+        _ => false,
+    };
+    if empty {
+        let column = idx.keys.last().and_then(|k| k.column).and_then(|attnum| td.cols.iter().find(|c| c.attnum == attnum));
+        return Err(PgError::new(
+            SqlState::CHECK_VIOLATION,
+            format!(
+                "empty WITHOUT OVERLAPS value found in column \"{}\" in relation \"{}\"",
+                column.map_or("", |c| c.name.as_str()),
+                td.name
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn conflicts(ex: &mut Executor, idx: &IndexDesc, existing: &[Datum], new: &[Datum]) -> Result<bool> {
@@ -40,6 +65,12 @@ fn conflicts(ex: &mut Executor, idx: &IndexDesc, existing: &[Datum], new: &[Datu
         let (Some(a), Some(b), Some(key)) = (existing.get(i), new.get(i), idx.keys.get(i)) else {
             return Err(PgError::internal(format!("index \"{}\" has no key for operator {i}", idx.name)));
         };
+        // Only `NULLS NOT DISTINCT` gets here with a NULL, which matches another one.
+        match (a.is_null(), b.is_null()) {
+            (true, true) => continue,
+            (false, false) => {}
+            _ => return Ok(false),
+        }
         let (a, b, ty) = (a.clone(), b.clone(), key.ty);
         if call_operator(ex, op, &[a, b], &[ty, ty], TypeId::BOOL)? != Datum::Bool(true) {
             return Ok(false);
@@ -100,6 +131,7 @@ pub(crate) fn look(
     row: &[Datum],
     announce: bool,
 ) -> Result<Look> {
+    reject_empty(ex, td, idx, row)?;
     let Some(new_values) = values_of(ex, idx, row)? else {
         // A stored row outside the constraint: nothing is left to protect with a probe's lock.
         if own.is_some() {

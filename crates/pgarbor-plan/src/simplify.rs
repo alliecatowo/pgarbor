@@ -472,7 +472,7 @@ fn try_fold(ctx: &PlanContext, e: &BoundExpr) -> Result<Option<Datum>> {
 }
 
 /// Fold a call of immutable builtin `proc` whose arguments are all constants.
-fn fold_call(
+pub(crate) fn fold_call(
     ctx: &PlanContext,
     proc: Oid,
     collation: Oid,
@@ -526,7 +526,7 @@ fn fold_saop(ctx: &PlanContext, s: &ScalarArrayOp) -> Result<Option<Datum>> {
         Some(h) => h,
         None => return Ok(None),
     };
-    let types = [s.left.ty, TypeId::of(arr.elem)];
+    let types = [s.left.ty, pgarbor_types::anon_record::element_type(s.right.ty, arr.elem)];
     let mut has_null = false;
     for item in &arr.items {
         let r = invoke(ctx, &h, &[lv.clone(), item.clone()], &types, TypeId::BOOL)?;

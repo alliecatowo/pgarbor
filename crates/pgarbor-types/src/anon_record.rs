@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, LazyLock, PoisonError, RwLock, RwLockReadGuard};
 
-use pgarbor_common::{PgError, Result, SqlState};
+use pgarbor_common::{Oid, PgError, Result, SqlState};
 
 use crate::context::TypeEnv;
 use crate::{oids, TypeId};
@@ -56,7 +56,7 @@ impl RecordShapes {
     }
 
     /// Intern resolved field types. Field typmods do not affect comparison, except the typmod of a
-    /// nested record, which identifies its descriptor.
+    /// nested record or array of records, which identifies its descriptor.
     ///
     /// The result is the shapeless [`TypeId::RECORD`] when a field is still `unknown`. A full
     /// registry gives a marked record type that [`check_shape`] rejects.
@@ -74,7 +74,7 @@ impl RecordShapes {
         let fields: Arc<[TypeId]> = fields
             .into_iter()
             // A named shape keeps column typmods, which conversion into its columns applies.
-            .map(|ty| if ty.oid == oids::RECORD || names.is_some() { ty } else { TypeId::of(ty.oid) })
+            .map(|ty| if is_record(ty) || names.is_some() { ty } else { TypeId::of(ty.oid) })
             .collect();
         let poisoned = || PgError::internal("record descriptor registry is poisoned");
         // Most rows repeat a known shape, which needs only the shared lock.
@@ -110,7 +110,7 @@ impl RecordShapes {
     }
 
     fn flags(&self, ty: TypeId) -> Option<(bool, bool)> {
-        if ty.oid != oids::RECORD || ty.typmod < 0 {
+        if !is_record(ty) || ty.typmod < 0 {
             return None;
         }
         self.shared().fields.get(&ty.typmod).map(|d| (d.has_unknown, d.has_key_shape))
@@ -120,11 +120,11 @@ impl RecordShapes {
 impl Shapes {
     fn intern(&mut self, fields: Arc<[TypeId]>, names: Option<Arc<[String]>>) -> Result<TypeId> {
         let overflow = TypeId::new(oids::RECORD, OVERFLOW_TYPMOD);
-        if fields.contains(&overflow) {
+        if fields.iter().any(|ty| is_record(*ty) && ty.typmod == OVERFLOW_TYPMOD) {
             return Ok(overflow);
         }
         // Only descriptors registered here may be nested.
-        if fields.iter().any(|ty| ty.oid == oids::RECORD && ty.typmod >= 0 && !self.fields.contains_key(&ty.typmod)) {
+        if fields.iter().any(|ty| is_record(*ty) && ty.typmod >= 0 && !self.fields.contains_key(&ty.typmod)) {
             return Err(PgError::unimplemented("TYP-50", "using an unknown nested record descriptor"));
         }
         let key = (fields.clone(), names.clone());
@@ -141,12 +141,12 @@ impl Shapes {
         let Ok(typmod) = typmod else { return Ok(overflow) };
         self.entries += fields.len() + 1;
         self.ids.insert(key, typmod);
-        let nested = |ty: &TypeId| self.fields.get(&ty.typmod).filter(|_| ty.oid == oids::RECORD);
+        let nested = |ty: &TypeId| self.fields.get(&ty.typmod).filter(|_| is_record(*ty));
         let descriptor = Descriptor {
             has_unknown: fields.iter().any(|ty| ty.oid == oids::UNKNOWN || nested(ty).is_some_and(|d| d.has_unknown)),
             has_key_shape: fields.iter().all(|ty| match ty.oid {
-                oids::RECORD => nested(ty).is_some_and(|d| d.has_key_shape),
-                oids::RECORD_ARRAY | oids::UNKNOWN => false,
+                oids::RECORD | oids::RECORD_ARRAY => nested(ty).is_some_and(|d| d.has_key_shape),
+                oids::UNKNOWN => false,
                 _ => true,
             }),
             fields,
@@ -154,6 +154,29 @@ impl Shapes {
         };
         self.fields.insert(typmod, descriptor);
         Ok(TypeId::new(oids::RECORD, typmod))
+    }
+}
+
+/// `record`, or `record[]`, whose typmod names the shape all its elements share.
+fn is_record(ty: TypeId) -> bool {
+    matches!(ty.oid, oids::RECORD | oids::RECORD_ARRAY)
+}
+
+/// The element type of an array type `ty` whose values hold elements of `elem`, with the shape of records.
+pub fn element_type(ty: TypeId, elem: Oid) -> TypeId {
+    if ty.oid == oids::RECORD_ARRAY && elem == oids::RECORD { TypeId::new(elem, ty.typmod) } else { TypeId::of(elem) }
+}
+
+/// The result `ret` of a built-in polymorphic function or operator over arguments of the types `args`:
+/// the records of an array of records come from the arguments, so it has the shape they all share.
+pub fn result_type(ret: TypeId, args: impl IntoIterator<Item = TypeId>) -> TypeId {
+    if ret.oid != oids::RECORD_ARRAY {
+        return ret;
+    }
+    let mut shapes = args.into_iter().filter(|ty| is_record(*ty)).map(|ty| ty.typmod);
+    match shapes.next() {
+        Some(first) if shapes.all(|other| other == first) => TypeId::new(ret.oid, first),
+        _ => ret,
     }
 }
 
@@ -173,26 +196,27 @@ pub fn has_unknown(env: &dyn TypeEnv, ty: TypeId) -> bool {
 }
 
 /// [`field_types`] of a record whose columns can all be compared and encoded by their types;
-/// otherwise the record is handled by its values.
+/// otherwise the record is handled by its values. For an array of records, those of its elements.
 pub fn comparable_field_types(env: &dyn TypeEnv, ty: TypeId) -> Option<Arc<[TypeId]>> {
+    let ty = if ty.oid == oids::RECORD_ARRAY { element_type(ty, oids::RECORD) } else { ty };
     field_types(env, ty).filter(|_| !has_unknown(env, ty))
 }
 
 /// 54000 for a record type whose shape could not be registered: its values must not be keyed as
 /// if their column types had never been declared.
 pub fn check_shape(ty: TypeId) -> Result<()> {
-    if ty.oid == oids::RECORD && ty.typmod == OVERFLOW_TYPMOD {
+    if is_record(ty) && ty.typmod == OVERFLOW_TYPMOD {
         return Err(PgError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, "too many distinct record types"));
     }
     Ok(())
 }
 
 /// Whether values of `ty` can be turned into key bytes: a record, and every record nested in it,
-/// must name its field types, and arrays of records have none. Other types are not judged here.
+/// also in an array, must name its field types. Other types are not judged here.
 pub fn has_key_shape(env: &dyn TypeEnv, ty: TypeId) -> bool {
     match ty.oid {
-        oids::RECORD => env.record_shapes().flags(ty).is_some_and(|(_, keyed)| keyed),
-        oids::RECORD_ARRAY | oids::UNKNOWN => false,
+        oids::RECORD | oids::RECORD_ARRAY => env.record_shapes().flags(ty).is_some_and(|(_, keyed)| keyed),
+        oids::UNKNOWN => false,
         _ => true,
     }
 }

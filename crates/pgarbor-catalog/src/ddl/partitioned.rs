@@ -647,6 +647,7 @@ mod tests {
             or_replace: false,
             materialized: false,
             access_method: None,
+            tablespace: None,
             populated: true,
             check_option: None,
             if_not_exists: false,

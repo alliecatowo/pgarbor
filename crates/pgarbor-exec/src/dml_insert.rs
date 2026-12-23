@@ -12,8 +12,9 @@
 //! input row values is replaced by the evaluated default of that column (`spec.defaults`).
 //!
 //! ## `insert_row` (shared by INSERT, COPY, CTAS, matview refresh, FK actions)
-//! `constraints::enforce` (NOT NULL then CHECK) -> `rowstore::insert_heap` (new rowid) ->
-//! `index_maint::insert_entries` (unique checks; 23505) -> `after::queue_row_events`. Returns the rowid. If
+//! [`check_new_row`] (row security, NOT NULL, CHECK, partition bound) -> [`store_new_row`]:
+//! `rowstore::insert_heap` (new rowid) -> `index_maint::insert_entries` (unique checks; 23505) ->
+//! `after::queue_row_events` -> view check options. Returns the rowid. If
 //! any step fails the statement aborts; partially written pieces are discarded with the transaction.
 //! `ex.cx.stmt.rows_modified += 1`.
 //!
@@ -130,15 +131,26 @@ pub(crate) fn before_routed_insert(ex: &mut Executor, leaf: &TableDesc, row: Vec
 
 /// Shared insert pipeline over a borrowed row (see [`insert_row`]).
 fn insert_row_ref(ex: &mut Executor, td: &TableDesc, row: &[Datum], rls: WcoKind) -> Result<u64> {
+    check_new_row(ex, td, row, rls)?;
+    store_new_row(ex, td, row)
+}
+
+/// What a row must satisfy before it is stored, or before `ON CONFLICT` looks for the row it collides with.
+pub(crate) fn check_new_row(ex: &mut Executor, td: &TableDesc, row: &[Datum], rls: WcoKind) -> Result<()> {
     if td.kind == pgarbor_catalog::model::RelKind::PartitionedTable {
         // Callers route first: the partition's triggers may skip the row.
         return Err(PgError::internal(format!("row for partitioned table \"{}\" was not routed", td.name)));
     }
     constraints::enforce(ex, td, row, rls)?;
-    crate::partition::check_direct_insert(ex, td, row)?;
+    crate::partition::check_direct_insert(ex, td, row)
+}
+
+/// Store a row that passed [`check_new_row`].
+pub(crate) fn store_new_row(ex: &mut Executor, td: &TableDesc, row: &[Datum]) -> Result<u64> {
     let rowid = rowstore::insert_heap(ex, td, row)?;
     let rechecks = index_maint::insert_entries(ex, td, rowid, row)?;
     after::queue_row_events(ex, td, rowid, None, Some(row), &rechecks, &[])?;
+    constraints::check_rls_wco(ex, td, row, WcoKind::ViewCheck)?;
     ex.cx.stmt.rows_modified += 1;
     Ok(rowid)
 }
@@ -185,11 +197,6 @@ pub fn insert_input_row(
         let (leaf, leaf_row) = crate::partition::route(ex, rtd, row)?;
         let Some(leaf_row) = before_routed_insert(ex, &leaf, leaf_row)? else { return Ok(None) };
         let back = |r: &[Datum]| crate::partition::convert_row(&leaf, td, r);
-        if spec.on_conflict.is_some() {
-            crate::constraints::check_rls_wco(ex, &leaf, &leaf_row, WcoKind::RlsInsert)?;
-            // Before the speculative insertion, which may store nothing (PG `ExecInsert`).
-            crate::partition::check_direct_insert(ex, &leaf, &leaf_row)?;
-        }
         return match &spec.on_conflict {
             Some(conflict) => match dml_conflict::insert_or_resolve(
                 ex,
@@ -226,10 +233,6 @@ pub fn insert_input_row(
         return Ok(Some(InsertedRow { table: td.oid, rowid: 0, old: None, row }));
     }
     let Some(row) = before_insert(ex, td, row)? else { return Ok(None) };
-    if spec.on_conflict.is_some() {
-        // PG checks row-security WITH CHECKs before the speculative insertion.
-        crate::constraints::check_rls_wco(ex, td, &row, WcoKind::RlsInsert)?;
-    }
     match &spec.on_conflict {
         Some(conflict) => match dml_conflict::insert_or_resolve(ex, td, td, conflict, row, conflict_state)? {
             ConflictOutcome::Inserted { rowid, row } => Ok(Some(InsertedRow { table: td.oid, rowid, old: None, row })),

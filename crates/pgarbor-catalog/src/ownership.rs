@@ -171,6 +171,10 @@ pub fn owner_of(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Oid> {
             Some(d) => Ok(d.owner),
             None => builtin_or_missing_owner(oid, "database"),
         },
+        ObjClass::Tablespace => match snap.tablespace(oid) {
+            Some(t) => Ok(t.owner),
+            None => builtin_or_missing_owner(oid, "tablespace"),
+        },
         ObjClass::Trigger => match snap.trigger(oid) {
             Some(t) => relation_owner(snap, t.relation),
             None => Err(errors::cache_lookup_failed("trigger", oid)),
@@ -252,6 +256,7 @@ fn word_and_name(env: &CatalogEnv, addr: &ObjectAddress) -> Result<(&'static str
         },
         ObjClass::Role => ("role", name_or_oid(snap.role(oid).map(|r| r.name.as_str()), oid)),
         ObjClass::Database => ("database", name_or_oid(snap.database(oid).map(|d| d.name.as_str()), oid)),
+        ObjClass::Tablespace => ("tablespace", name_or_oid(snap.tablespace(oid).map(|t| t.name.as_str()), oid)),
         ObjClass::Operator
         | ObjClass::OpClass
         | ObjClass::OpFamily

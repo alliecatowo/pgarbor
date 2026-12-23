@@ -273,8 +273,13 @@ pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResu
             run_plain(cx, |d| d.refresh_database_collation(name))?;
         }
         AlterAction::DatabaseTablespace { name, tablespace } => {
-            run_plain(cx, |d| d.alter_database_tablespace(name, tablespace))?;
+            crate::tablespace::move_database(cx, name, tablespace)?;
         }
+        AlterAction::RenameTablespace { name, new_name } => run_plain(cx, |d| d.rename_tablespace(name, new_name))?,
+        AlterAction::TablespaceOptions { name, set, reset } => {
+            run_plain(cx, |d| d.alter_tablespace_options(name, set, reset))?;
+        }
+        AlterAction::MoveAllInTablespace(m) => crate::tablespace::move_all(cx, m)?,
         AlterAction::DatabaseOptions { name, allow_conn, conn_limit, is_template } => {
             let (allow_conn, conn_limit, is_template) = (*allow_conn, *conn_limit, *is_template);
             run_plain(cx, |d| d.alter_database_options(name, allow_conn, conn_limit, is_template))?;
@@ -531,7 +536,7 @@ fn rename_stored_enum_label(cx: &mut ExecContext, enum_oid: Oid, old: &str, new:
             return Err(crate::error::relation_lock_not_available(&oid.to_string()));
         }
     }
-    cx.txn.ensure_rewrite_snapshot()?;
+    cx.txn.ensure_rewrite_snapshot(&tables.iter().map(|(oid, _)| *oid).collect::<Vec<_>>())?;
     run_plain(cx, |d| d.rename_enum_value(enum_oid, old, new))?;
 
     // Defaults and fast ADD COLUMN values are stored separately from row tuples. Keep their

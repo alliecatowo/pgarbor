@@ -222,6 +222,7 @@ pub const SESSION_STATE_SRCS: &[&str] = &[
     "pg_get_acl",
     "pg_tablespace_size_oid",
     "pg_tablespace_size_name",
+    "pg_tablespace_databases",
     "pg_database_collation_actual_version",
 ];
 

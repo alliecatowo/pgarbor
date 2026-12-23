@@ -53,6 +53,8 @@ struct CteScanOp {
     filter: Option<BoundExpr>,
     pos: usize,
     skipped: u32,
+    /// Rows the filter rejected.
+    removed: u64,
 }
 
 impl RowSource for CteScanOp {
@@ -79,8 +81,13 @@ impl RowSource for CteScanOp {
             if eval_opt_qual(ex, &self.filter, &row)? {
                 return Ok(Some(row));
             }
+            self.removed += 1;
             ex.tick(&mut self.skipped)?;
         }
+    }
+
+    fn removed_by_filter(&self) -> Option<u64> {
+        self.filter.as_ref().map(|_| self.removed)
     }
 
     fn rescan(&mut self, _ex: &mut Executor, _params: &[Datum]) -> Result<()> {
@@ -97,6 +104,8 @@ struct WorkTableScanOp {
     snap: Option<Vec<Row>>,
     pos: usize,
     skipped: u32,
+    /// Rows the filter rejected.
+    removed: u64,
 }
 
 impl RowSource for WorkTableScanOp {
@@ -113,8 +122,13 @@ impl RowSource for WorkTableScanOp {
             if eval_opt_qual(ex, &self.filter, &row)? {
                 return Ok(Some(row));
             }
+            self.removed += 1;
             ex.tick(&mut self.skipped)?;
         }
+    }
+
+    fn removed_by_filter(&self) -> Option<u64> {
+        self.filter.as_ref().map(|_| self.removed)
     }
 
     fn rescan(&mut self, ex: &mut Executor, _params: &[Datum]) -> Result<()> {
@@ -257,7 +271,7 @@ pub fn build_cte_scan(node: &PlanNode, n: &CteScan, b: &mut BuildCtx) -> Result<
     if let Some(store) = b.cte_store(def) {
         b.stores.push((b.node(), vec![store]));
     }
-    Ok(Box::new(CteScanOp { cte_id: n.cte_id, filter: n.filter.clone(), pos: 0, skipped: 0 }))
+    Ok(Box::new(CteScanOp { cte_id: n.cte_id, filter: n.filter.clone(), pos: 0, skipped: 0, removed: 0 }))
 }
 
 pub fn build_worktable_scan(node: &PlanNode, n: &WorkTableScan, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
@@ -269,7 +283,7 @@ pub fn build_worktable_scan(node: &PlanNode, n: &WorkTableScan, b: &mut BuildCtx
         )));
     }
     check_width(node, def)?;
-    Ok(Box::new(WorkTableScanOp { cte_id: n.cte_id, filter: n.filter.clone(), snap: None, pos: 0, skipped: 0 }))
+    Ok(Box::new(WorkTableScanOp { cte_id: n.cte_id, filter: n.filter.clone(), snap: None, pos: 0, skipped: 0, removed: 0 }))
 }
 
 /// Runtime form of one CTE definition (module docs).
@@ -667,7 +681,7 @@ mod tests {
         let q = Fixed { rows: vec![vec![Datum::Int4(1)], vec![Datum::Int4(2)]], pos: 0, calls };
         let wt = Rc::new(RefCell::new(Vec::new()));
         exec_ctes(vec![int_cte(0, CteBodyRt::Query(Box::new(q)), wt)], |ex| {
-            let mut op = CteScanOp { cte_id: 0, filter: None, pos: 0, skipped: 0 };
+            let mut op = CteScanOp { cte_id: 0, filter: None, pos: 0, skipped: 0, removed: 0 };
             let first = drain_rows(ex, &mut op)?;
             assert_eq!(first.len(), 2);
             op.rescan(ex, &[])?;

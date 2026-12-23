@@ -38,7 +38,7 @@
 //!    default: `NoCopyChannel`, so `COPY ... STDIN/STDOUT` without a channel fails 0A000). `ExecResult` -> `StatementResult` (columns via `column_infos`; for `Rows`
 //!    results from `Query` statements the binder's `OutputColumn` names/types equal the plan's).
 //! 7. **Catalog retry** (READ COMMITTED only): if execution fails with `pgarbor_exec::error::
-//!    is_catalog_retry(&e)` and fewer than 8
+//!    is_catalog_retry(&e)` and fewer than `MAX_CATALOG_ATTEMPTS`
 //!    attempts were made: `txn.begin_statement()` (fresh snapshot), `refresh_env`, re-bind, re-plan,
 //!    re-execute. Any other error propagates (the caller aborts per `txn_block`).
 //! 8. **After success**: `guc.take_reported_changes()` -> `param_status`, pending notices, `listen`/NOTIFY
@@ -83,7 +83,7 @@ pub struct ParamValues {
 }
 
 /// Bind/plan/execute attempts of one statement under READ COMMITTED (module docs, step 7).
-pub(crate) const MAX_CATALOG_ATTEMPTS: u32 = 8;
+pub(crate) const MAX_CATALOG_ATTEMPTS: u32 = 100;
 
 impl Session {
     /// A partitioned index cannot be dropped CONCURRENTLY (PostgreSQL `RemoveRelations`).
@@ -396,6 +396,8 @@ impl Session {
             }
             BoundStatement::CreateDatabase(_) => self.prevent_in_transaction_block("CREATE DATABASE")?,
             BoundStatement::DropDatabase { .. } => self.prevent_in_transaction_block("DROP DATABASE")?,
+            BoundStatement::CreateTablespace(_) => self.prevent_in_transaction_block("CREATE TABLESPACE")?,
+            BoundStatement::DropTablespace { .. } => self.prevent_in_transaction_block("DROP TABLESPACE")?,
             BoundStatement::Alter(action) if matches!(**action, pgarbor_sql::ir::AlterAction::DatabaseTablespace { .. }) => {
                 self.prevent_in_transaction_block("ALTER DATABASE SET TABLESPACE")?
             }
@@ -732,6 +734,8 @@ fn command_name(stmt: &BoundStatement) -> &'static str {
         S::Alter(action) => action.tag(),
         S::Drop(d) => drop_command(d.kind),
         S::DropDatabase { .. } => "DROP DATABASE",
+        S::CreateTablespace(_) => "CREATE TABLESPACE",
+        S::DropTablespace { .. } => "DROP TABLESPACE",
         S::Comment { .. } => "COMMENT",
         S::Ext(e) => e.tag(),
         S::Grant { revoke: true, .. } | S::RevokeRole { .. } => "REVOKE",

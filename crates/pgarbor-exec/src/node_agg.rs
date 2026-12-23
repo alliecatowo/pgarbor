@@ -53,7 +53,6 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use pgarbor_catalog::model::{FuncKind, Function};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
-use pgarbor_plan::cost::estimate_distinct;
 use pgarbor_plan::explain_fmt::ScanCounters;
 use pgarbor_plan::plan::{AggCall, AggStrategy, AggregateNode, NodeKind, PlanNode, SortKeySpec, WindowCall};
 use crate::node_window::WindowInput;
@@ -512,9 +511,8 @@ pub fn build_aggregate(node: &PlanNode, n: &AggregateNode, b: &mut BuildCtx) -> 
     }
     let memory = if b.stats.is_some() && matches!(n.strategy, AggStrategy::Hashed) {
         let mut hashed = Vec::with_capacity(sets.len());
-        for set in sets.iter().filter(|s| !s.members.is_empty()) {
-            let keys = set.members.len();
-            hashed.push((keys, estimate_distinct(n.input.est.rows, keys)?));
+        for (i, set) in sets.iter().enumerate().filter(|(_, s)| !s.members.is_empty()) {
+            hashed.push((set.members.len(), n.expected_groups.get(i).copied().unwrap_or(1.0)));
         }
         let aggs: Vec<AggCall> = calls.iter().map(|c| c.call.clone()).collect();
         let stored: Vec<bool> = aggs.iter().map(|a| a.args.first().is_some_and(|e| is_stored(&n.input, e))).collect();
@@ -682,6 +680,7 @@ fn is_stored(input: &PlanNode, expr: &BoundExpr) -> bool {
         | NodeKind::BitmapHeapScan(_)
         | NodeKind::Sort(_)
         | NodeKind::Materialize(_)
+        | NodeKind::Memoize(_)
         | NodeKind::CteScan(_) => true,
         NodeKind::Project(n) => n.exprs.get(*slot as usize).is_some_and(|e| is_stored(&n.input, e)),
         NodeKind::Filter(n) => is_stored(&n.input, expr),

@@ -54,6 +54,7 @@ pub mod lex;
 pub mod trigger_stmt;
 pub mod foreign_table;
 pub mod table_layout;
+pub mod temporal_keys;
 pub mod view_trailer_opts;
 
 pub use binder::{bind, bind_keeping_notices, BindContext, BindOutput, BindSession};

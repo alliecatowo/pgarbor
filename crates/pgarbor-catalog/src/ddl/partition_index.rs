@@ -228,7 +228,7 @@ impl<'a> CatalogTxn<'a> {
         }
         // The index columns keep the parent's names, even if the table's column was renamed since.
         let names: Vec<String> = wanted.keys.iter().map(|k| k.name.clone()).collect();
-        wanted.name = if wanted.exclusion {
+        wanted.name = if wanted.exclusion && !wanted.unique {
             naming::choose_exclusion_name(&snap, crel.namespace, &crel.name, &names)
         } else {
             let unique_constraint = pcon.is_some() && !primary;
@@ -239,6 +239,9 @@ impl<'a> CatalogTxn<'a> {
         wanted.owner = crel.owner;
         wanted.persistence = crel.persistence;
         wanted.parent = parent_index;
+        // PG `generateClonedIndexStmt` names the parent's tablespace, unless it is the default one.
+        let partitioned = crel.kind == RelKind::PartitionedTable;
+        wanted.tablespace = self.place_relation(None, pidx.tablespace, crel.persistence, partitioned)?;
         wanted.valid = true;
         wanted.clustered = false;
         wanted.replident = false;

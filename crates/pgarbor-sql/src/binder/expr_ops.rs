@@ -73,6 +73,7 @@
 use pgarbor_catalog::model::{ObjClass, ObjectAddress};
 use pgarbor_catalog::index_am::row_equality_operator;
 use pgarbor_common::{Oid, PgError, Result, SqlState, FIRST_NORMAL_OID};
+use pgarbor_types::anon_record::result_type;
 use pgarbor_types::catalog_data::{self, CastContext};
 use pgarbor_types::ops::{self, ResolvedOperator};
 use pgarbor_types::resolve::coerce::{select_common_type, verify_common_type};
@@ -346,10 +347,12 @@ pub fn make_op(
     let pos = pos.or_else(|| left.as_ref().and_then(|l| l.pos));
     let (resolved, args) = resolve_coerce(b, name, left, right, pos)?;
     let op = op_ref(b, resolved.oid)?;
-    Ok(BoundExpr::new(
-        ExprKind::Op(Box::new(OpExpr { op, args })),
-        resolved.result,
-    ))
+    let result = if resolved.oid < FIRST_NORMAL_OID {
+        result_type(resolved.result, args.iter().map(|a| a.ty))
+    } else {
+        resolved.result
+    };
+    Ok(BoundExpr::new(ExprKind::Op(Box::new(OpExpr { op, args })), result))
 }
 
 /// Build an [`OpRef`] for an operator OID found by resolution: name from `catalog_data`, strictness

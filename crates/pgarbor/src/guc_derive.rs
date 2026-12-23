@@ -101,7 +101,9 @@ pub fn plan_options(g: &GucTable) -> Result<PlanOptions> {
         enable_hashagg: bool_setting(g, "enable_hashagg")?,
         enable_sort: bool_setting(g, "enable_sort")?,
         enable_material: bool_setting(g, "enable_material")?,
+        enable_memoize: bool_setting(g, "enable_memoize")?,
         work_mem: int_setting(g, "work_mem")? as f64 * 1024.0,
+        hash_mem: int_setting(g, "work_mem")? as f64 * 1024.0 * g.show("hash_mem_multiplier")?.parse::<f64>().unwrap_or(2.0),
         ..PlanOptions::default()
     })
 }

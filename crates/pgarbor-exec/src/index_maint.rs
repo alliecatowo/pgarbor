@@ -324,6 +324,7 @@ pub fn insert_entries(ex: &mut Executor, td: &TableDesc, rowid: u64, row: &[Datu
         if index_method::handles(idx) {
             index_method::insert(ex, idx, rowid, row)?;
         } else if let Some(e) = index_key::make_entry(ex, idx, rowid, row)? {
+            e.check_size(ex, idx, rowid, row)?;
             if put_entry(ex, td, idx, &e, rowid, true)? {
                 rechecks.push(idx.oid);
             }
@@ -349,6 +350,7 @@ fn check_exclusion(
         return Ok(());
     }
     if idx.deferrable {
+        crate::exclusion::reject_empty(ex, td, idx, row)?;
         rechecks.push(idx.oid);
         return Ok(());
     }
@@ -439,6 +441,7 @@ pub fn update_entries(
             remove_entry(ex, &key)?;
         }
         if let Some(n) = new_e {
+            n.check_size(ex, idx, rowid, new_row)?;
             if put_entry(ex, td, idx, &n, rowid, false)? {
                 rechecks.push(idx.oid);
             }
@@ -834,6 +837,7 @@ fn build_index_in(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<
             Some(e) => e,
             None => continue,
         };
+        e.check_size(ex, idx, rowid, &row)?;
         if deduplicates {
             index_key::mark_built(&mut e.value);
         }
@@ -916,6 +920,7 @@ mod tests {
                 constraint: None,
                 method: IndexMethod::Btree,
                 exclusion: Vec::new(),
+                without_overlaps: false,
                 checks: Vec::new(),
                 rules: vec![pgarbor_catalog::index_am::KeyRule::Ordered],
                 support: vec![None],

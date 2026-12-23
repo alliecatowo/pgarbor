@@ -152,9 +152,7 @@ pub fn describe(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<String>
             }
             None => Ok(None),
         },
-        ObjClass::Tablespace => {
-            Ok(builtin::TABLESPACES.iter().find(|t| t.oid == addr.oid).map(|t| format!("tablespace {}", t.name)))
-        }
+        ObjClass::Tablespace => Ok(snap.tablespace(addr.oid).map(|t| format!("tablespace {}", t.name))),
     }
 }
 
@@ -216,7 +214,7 @@ pub fn type_description(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option
         ObjClass::ParameterAcl => snap.data().parameter_acls.get(&addr.oid).map(|_| "parameter ACL"),
         ObjClass::DefaultAcl => snap.default_acls().find(|d| d.oid == addr.oid).map(|_| "default acl"),
         ObjClass::Policy => user_policy(snap, addr.oid).map(|_| "policy"),
-        ObjClass::Tablespace => builtin::TABLESPACES.iter().find(|t| t.oid == addr.oid).map(|_| "tablespace"),
+        ObjClass::Tablespace => snap.tablespace(addr.oid).map(|_| "tablespace"),
     };
     Ok(word)
 }

@@ -284,6 +284,9 @@ pub fn role_dependencies(snapshot: &CatalogSnapshot, role: Oid) -> Result<Vec<Sh
     for d in data.databases.values() {
         note(ObjectAddress::new(ObjClass::Database, d.oid), Some(d.owner), d.acl.as_ref());
     }
+    for t in data.tablespaces.values() {
+        note(ObjectAddress::new(ObjClass::Tablespace, t.oid), Some(t.owner), t.acl.as_ref());
+    }
     for p in data.parameter_acls.values() {
         note(ObjectAddress::new(ObjClass::ParameterAcl, p.oid), None, Some(&p.acl));
     }
@@ -919,6 +922,7 @@ mod derive_tests {
 
     fn rel(oid: Oid, name: &str, cols: Vec<Column>) -> Relation {
         Relation { filenode: 0,
+            tablespace: 0,
             had_subclass: false, had_index: false, had_trigger: false, system_acls: Vec::new(),
             oid,
             name: name.into(),
@@ -1033,6 +1037,7 @@ mod derive_tests {
         data.indexes.insert(
             IDX,
             Index { filenode: 0,
+                tablespace: 0,
                 oid: IDX,
                 name: "t_pkey".into(),
                 namespace: NS,

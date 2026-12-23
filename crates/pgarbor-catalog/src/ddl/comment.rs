@@ -90,6 +90,7 @@ fn ensure_exists(snap: &CatalogSnapshot, addr: &ObjectAddress) -> Result<()> {
         ObjClass::Database => {
             (snap.database(addr.oid).is_some() || builtin::builtin_database(addr.oid).is_some(), "database")
         }
+        ObjClass::Tablespace => (snap.tablespace(addr.oid).is_some(), "tablespace"),
         _ => (true, "object"),
     };
     if found {
@@ -137,7 +138,7 @@ impl<'a> CatalogTxn<'a> {
             | ObjClass::Role | ObjClass::Database | ObjClass::Trigger | ObjClass::EventTrigger
             | ObjClass::Conversion | ObjClass::Rewrite | ObjClass::Policy | ObjClass::AccessMethod
             | ObjClass::TsConfig | ObjClass::TsDictionary | ObjClass::Language | ObjClass::ForeignDataWrapper
-            | ObjClass::ForeignServer => addr.class.classid(),
+            | ObjClass::ForeignServer | ObjClass::Tablespace => addr.class.classid(),
             _ => return None,
         };
         Some(DescriptionKey { objoid: addr.oid, classoid, objsubid: addr.sub_id })
@@ -177,6 +178,7 @@ impl<'a> CatalogTxn<'a> {
                     .ok_or_else(|| errors::cache_lookup_failed("database", addr.oid))?;
                 self.alter_database_owner(&name, new_owner)
             }
+            ObjClass::Tablespace => self.alter_tablespace_owner(addr.oid, new_owner),
             other => Err(PgError::internal(format!("unrecognized object class {other:?} for ALTER OWNER"))),
         }
     }
@@ -241,6 +243,11 @@ impl<'a> CatalogTxn<'a> {
             .collect();
         for name in dbs {
             self.alter_database_owner(&name, new_owner)?;
+        }
+        let tablespaces: Vec<Oid> =
+            self.data().tablespaces.values().filter(|t| old_roles.contains(&t.owner)).map(|t| t.oid).collect();
+        for oid in tablespaces {
+            self.alter_tablespace_owner(oid, new_owner)?;
         }
 
         // Aggregates belong to their functions; casts and transforms have no owner.
@@ -344,7 +351,7 @@ impl<'a> CatalogTxn<'a> {
 
         self.drop_owned_default_acls(roles)?;
 
-        // 1. Owned objects. Databases are never dropped (PG only removes local objects and role grants).
+        // 1. Owned objects. Databases and tablespaces are never dropped (PG only removes local objects and role grants).
         let mut targets: BTreeSet<ObjectAddress> = BTreeSet::new();
         {
             let env = self.env()?;
@@ -352,7 +359,7 @@ impl<'a> CatalogTxn<'a> {
             for &role in roles {
                 for dep in depend::role_dependencies(snapshot, role)? {
                     let object = dep.object;
-                    if dep.kind != SharedDepKind::Owner || object.class == ObjClass::Database {
+                    if dep.kind != SharedDepKind::Owner || matches!(object.class, ObjClass::Database | ObjClass::Tablespace) {
                         continue;
                     }
                     // PostgreSQL indexes have no pg_shdepend ownership entry. They are
@@ -526,6 +533,7 @@ impl<'a> CatalogTxn<'a> {
         v.extend(d.types.keys().map(|o| ObjectAddress::type_(*o)));
         v.extend(d.functions.keys().map(|o| ObjectAddress::proc(*o)));
         v.extend(d.databases.keys().map(|o| ObjectAddress::new(ObjClass::Database, *o)));
+        v.extend(d.tablespaces.keys().map(|o| ObjectAddress::new(ObjClass::Tablespace, *o)));
         v
     }
 
@@ -576,8 +584,8 @@ impl<'a> CatalogTxn<'a> {
                 (l.owner, AclObject::Language, l.name, l.acl)
             }
             ObjClass::Tablespace => {
-                let t = builtin::TABLESPACES.iter().find(|t| t.oid == addr.oid)?;
-                (t.owner, AclObject::Tablespace, t.name.to_string(), snap.builtin_object_acl(t.oid).cloned())
+                let t = snap.tablespace(addr.oid)?;
+                (t.owner, AclObject::Tablespace, t.name.clone(), t.acl.clone())
             }
             ObjClass::ForeignDataWrapper => match d.ext.get(&addr.oid)? {
                 ExtObject::ForeignDataWrapper(w) => {
@@ -643,6 +651,10 @@ impl<'a> CatalogTxn<'a> {
                 language.acl = acl;
                 self.put_ext(ExtObject::Language(language))
             }
+            ObjClass::Tablespace => self.update_tablespace(addr.oid, |t| {
+                t.acl = acl;
+                Ok(())
+            }),
             ObjClass::ParameterAcl => {
                 let name = self.data().parameter_acls.get(&addr.oid).map(|p| p.name.clone());
                 let name = name.ok_or_else(|| errors::cache_lookup_failed("parameter ACL", addr.oid))?;

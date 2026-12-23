@@ -152,10 +152,10 @@ pub fn arrange(elements: &[RawStatement], schema: &str) -> Result<Vec<RawStateme
     let mut out = elements.to_vec();
     for stmt in &mut out {
         let Some(name) = target_name(stmt) else { continue };
-        let written = match name.0.as_slice() {
-            [.., ObjectNamePart::Identifier(s), _] => Some(fold_ident(s)),
-            _ => None,
-        };
+        // The parser puts clauses that the AST lacks in front of the name, as parts that begin with a NUL.
+        let own = name.0.len().saturating_sub(1);
+        let written = name.0.iter().take(own).filter_map(|p| p.as_ident()).filter(|i| !i.value.starts_with('\0'));
+        let written = written.last().map(fold_ident);
         match written {
             Some(s) if s != schema => {
                 return Err(PgError::new(
@@ -167,7 +167,7 @@ pub fn arrange(elements: &[RawStatement], schema: &str) -> Result<Vec<RawStateme
             None => {
                 let span = name.span();
                 let qualifier = Ident { value: schema.to_string(), quote_style: Some('"'), span };
-                name.0.insert(0, ObjectNamePart::Identifier(qualifier));
+                name.0.insert(own, ObjectNamePart::Identifier(qualifier));
             }
         }
     }

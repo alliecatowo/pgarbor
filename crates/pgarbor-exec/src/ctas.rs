@@ -21,7 +21,7 @@
 //! never by the caller's search_path (`pgarbor_catalog::stored_names`), then planned
 //! (`pgarbor_plan::plan` with `PlanOptions::default()`) and run with search_path restricted to
 //! `pg_catalog, pg_temp` (PG `RestrictSearchPath`). The matview's existing rows and index entries
-//! are deleted as of the latest commit (`rowstore::delete_relation_data_latest` for the relation and each
+//! are deleted as of the latest commit (`rowstore::delete_relation_data` for the relation and each
 //! index, so rows committed while a refresh waited for its lock go too), the plan's rows are
 //! inserted (`dml_insert::insert_row`), and the catalog `populated` flag is already set by
 //! `refresh_matview`. Unique index violations surface as 23505.
@@ -303,7 +303,7 @@ fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<(
                 if concurrently {
                     ex.txn().keep_frozen_contents(relid)?;
                 }
-                rowstore::delete_relation_data_latest(&mut ex, relid)?;
+                rowstore::delete_relation_data(&mut ex, relid)?;
                 // CONCURRENTLY deletes and inserts rows of the view that is there.
                 if !concurrently {
                     ex.txn().note_storage_change(relid, StorageChange::Frozen);

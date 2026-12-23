@@ -76,7 +76,7 @@ pub fn call_set(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Res
             [],
         ) => Ok(Vec::new()),
         ("pg_ls_tmpdir", [Datum::Oid(tablespace)]) => {
-            if builtin::TABLESPACES.iter().any(|t| t.oid == *tablespace) {
+            if ctx.env.snapshot().tablespace(*tablespace).is_some() {
                 Ok(Vec::new())
             } else {
                 Err(PgError::new(

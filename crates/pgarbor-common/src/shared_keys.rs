@@ -1,4 +1,4 @@
-//! Which keys belong to the cluster-wide ("shared") catalogs: roles, memberships, databases,
+//! Which keys belong to the cluster-wide ("shared") catalogs: roles, memberships, databases, tablespaces,
 //! configuration parameter privileges, their comments and `cat:shared_version`. They live in one tree per branch, not one per database.
 
 use crate::{Oid, SpaceId};
@@ -11,9 +11,9 @@ pub const SHARED_VERSION_NAME: &[u8] = b"cat:shared_version";
 /// pg_parameter_acl. Sorted.
 pub const SHARED_CLASSES: [Oid; 7] = [1213, 1260, 1261, 1262, 6000, 6100, 6243];
 
-/// Kind bytes (space 1) of the shared object rows: role, database, membership,
+/// Kind bytes (space 1) of the shared object rows: tablespace, role, database, membership,
 /// parameter privileges. Sorted.
-pub const SHARED_KINDS: [u8; 4] = [b'a', b'd', b'm', b'p'];
+pub const SHARED_KINDS: [u8; 5] = [b'T', b'a', b'd', b'm', b'p'];
 pub const DESCRIPTION_KIND: u8 = b'D';
 
 pub fn shared_version_key() -> Vec<u8> {

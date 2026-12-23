@@ -133,8 +133,8 @@ enum Found {
     Function(Function),
     BuiltinRoutine(&'static BuiltinProc),
     BuiltinLanguage(Language),
-    Tablespace(&'static builtin::BuiltinTablespace),
     Database(Database),
+    Tablespace(Tablespace),
     Language(Language),
     ForeignDataWrapper(ForeignDataWrapper),
     ForeignServer(ForeignServer),
@@ -316,12 +316,10 @@ impl<'a> CatalogTxn<'a> {
                 Some(ExtObject::ForeignServer(s)) => Ok(Found::ForeignServer(s)),
                 _ => Err(errors::cache_lookup_failed("foreign server", oid)),
             },
-            // The two tablespaces are compiled in; only their ACL is stored.
-            ObjClass::Tablespace => builtin::TABLESPACES
-                .iter()
-                .find(|t| t.oid == oid)
-                .map(Found::Tablespace)
-                .ok_or_else(|| errors::cache_lookup_failed("tablespace", oid)),
+            ObjClass::Tablespace => match snap.tablespace(oid) {
+                Some(t) => Ok(Found::Tablespace(t.clone())),
+                None => Err(errors::cache_lookup_failed("tablespace", oid)),
+            },
             // Not GRANT targets (PG `ExecGrantStmt_oids` / `objectNamesToOids` reject them by grammar).
             other => Err(PgError::internal(format!("unrecognized GrantStmt.objtype for {other:?}"))),
         }
@@ -447,13 +445,6 @@ impl<'a> CatalogTxn<'a> {
                 let acl = self.grant_plain(snap, kind, &l.name, l.owner, l.acl.as_ref(), bits, spec, revoke)?;
                 self.store_builtin_object_acl(ObjClass::Language, l.oid, acl)
             }
-            Found::Tablespace(t) => {
-                let kind = AclObject::Tablespace;
-                let bits = requested_bits(spec.privileges, kind.all_privileges(), kind.all_privileges(), "tablespace")?;
-                let current = snap.builtin_object_acl(t.oid);
-                let acl = self.grant_plain(snap, kind, t.name, t.owner, current, bits, spec, revoke)?;
-                self.store_builtin_object_acl(ObjClass::Tablespace, t.oid, acl)
-            }
             Found::ForeignDataWrapper(mut w) => {
                 let bits = requested_bits(spec.privileges, acl_mode::USAGE, acl_mode::USAGE, "foreign-data wrapper")?;
                 let kind = AclObject::ForeignDataWrapper;
@@ -499,6 +490,15 @@ impl<'a> CatalogTxn<'a> {
                     revoke,
                 )?;
                 self.update_database(d.oid, |x| {
+                    x.acl = acl;
+                    Ok(())
+                })
+            }
+            Found::Tablespace(t) => {
+                let kind = AclObject::Tablespace;
+                let bits = requested_bits(spec.privileges, kind.all_privileges(), kind.all_privileges(), "tablespace")?;
+                let acl = self.grant_plain(snap, kind, &t.name, t.owner, t.acl.as_ref(), bits, spec, revoke)?;
+                self.update_tablespace(t.oid, |x| {
                     x.acl = acl;
                     Ok(())
                 })

@@ -26,6 +26,7 @@ pub struct PlanOptions {
     pub enable_hashagg: bool,
     pub enable_sort: bool,
     pub enable_material: bool,
+    pub enable_memoize: bool,
     /// Collect EXPLAIN properties (`explain::annotate_plan` runs before setrefs). Set when planning the
     /// inner statement of EXPLAIN.
     pub for_explain: bool,
@@ -38,6 +39,8 @@ pub struct PlanOptions {
     pub cursor_fraction: f64,
     /// `work_mem` in bytes.
     pub work_mem: f64,
+    /// What a hash table may take, in bytes: `work_mem * hash_mem_multiplier`.
+    pub hash_mem: f64,
 }
 
 impl Default for PlanOptions {
@@ -54,11 +57,13 @@ impl Default for PlanOptions {
             enable_hashagg: true,
             enable_sort: true,
             enable_material: true,
+            enable_memoize: true,
             for_explain: false,
             verbose: false,
             default_table_rows: 1000.0,
             cursor_fraction: 0.0,
             work_mem: 4_194_304.0,
+            hash_mem: 8_388_608.0,
         }
     }
 }
@@ -103,6 +108,8 @@ pub struct PlanContext<'a> {
 /// First range index that stands for an aggregate of an enclosing query (see
 /// [`PlannerState::outer_aggs`]). Range tables never come near it.
 pub const OUTER_AGG_RT: u32 = 1 << 30;
+/// First range index that stands for a grouping key that reads no row (see [`PlannerState::fixed_keys`]).
+pub const FIXED_KEY_RT: u32 = 1 << 29;
 
 /// One WITH list visible to a query level: the bound CTEs and the first `CteDef` id reserved for its
 /// materialized members.
@@ -154,6 +161,11 @@ pub struct PlannerState<'a> {
     /// Aggregates of a query that are written inside its sub-selects, in the owning query's terms
     /// (`agg::lift_outer_aggregates`); a reference is `Column{rt_index: OUTER_AGG_RT + index}`.
     pub outer_aggs: Vec<pgarbor_sql::ir::BoundExpr>,
+    /// Keys of grouping sets that read no row, such as `now()` (`agg::name_fixed_keys`); a reference to the
+    /// key as the groups have it is `Column{rt_index: FIXED_KEY_RT + index}`.
+    pub fixed_keys: Vec<pgarbor_sql::ir::BoundExpr>,
+    /// The grouping keys of each query level, which EXPLAIN shows as the arguments of `GROUPING`.
+    pub group_keys: std::collections::HashMap<u32, Vec<pgarbor_sql::ir::BoundExpr>>,
     /// Level ids of the query blocks currently being built (innermost last).
     pub level_stack: Vec<u32>,
     /// Level id stamped on nodes created by [`PlannerState::new_node`]; `planner::plan_logical` sets it to
@@ -164,6 +176,8 @@ pub struct PlannerState<'a> {
     /// `(level, rt_index)` of table scans that include inheritance children / partitions
     /// (`inherit.rs`, amendment pgarbor-plan-05).
     pub inherit_scans: Vec<(u32, u32)>,
+    /// By query level and range entry: the columns the query names, in that order. Only for EXPLAIN VERBOSE.
+    pub named_columns: std::collections::HashMap<(u32, u32), Vec<i16>>,
     /// What the nodes above the one that is planned next want of its rows. Taken by the first node that decides
     /// itself what it reads.
     pub wanted: Option<Wanted>,
@@ -190,10 +204,13 @@ impl<'a> PlannerState<'a> {
             level_parents: Vec::new(),
             setop_levels: Vec::new(),
             outer_aggs: Vec::new(),
+            fixed_keys: Vec::new(),
+            group_keys: Default::default(),
             level_stack: Vec::new(),
             cur_level: 0,
             scratch: HashMap::new(),
             inherit_scans: Vec::new(),
+            named_columns: Default::default(),
         }
     }
     /// The scan of range entry `rt_index` at query level `level` expands to its inheritance tree.

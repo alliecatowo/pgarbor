@@ -39,7 +39,7 @@
 use super::core::*;
 use crate::builtin;
 use crate::data::CatalogData;
-use crate::model::{Acl, AclItem, Database, ExtObject, Namespace, Role, TypeDef, ACL_ALL_RIGHTS_STR};
+use crate::model::{Acl, AclItem, Database, ExtObject, Namespace, Role, Tablespace, TypeDef, ACL_ALL_RIGHTS_STR};
 use crate::naming;
 use crate::persist::CatalogVersion;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
@@ -194,6 +194,7 @@ impl CatalogSnapshot {
                     superuser_config: Vec::new(),
                     icu_rules: d.icu_rules.map(str::to_string),
                     coll_version: d.coll_version.map(str::to_string),
+                    tablespace: d.tablespace,
                 },
             );
         }
@@ -202,6 +203,20 @@ impl CatalogSnapshot {
         }
         for d in idx.databases.values() {
             idx.database_by_name.insert(d.name.clone(), d.oid);
+        }
+
+        for t in builtin::TABLESPACES {
+            let made_in = Tablespace {
+                oid: t.oid,
+                name: t.name.to_string(),
+                owner: t.owner,
+                acl: None,
+                options: Vec::new(),
+            };
+            idx.tablespaces.insert(t.oid, made_in);
+        }
+        for t in data.tablespaces.values() {
+            idx.tablespaces.insert(t.oid, t.clone());
         }
 
         // 4. pg_class names

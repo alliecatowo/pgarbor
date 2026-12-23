@@ -466,6 +466,20 @@ pub fn database_does_not_exist(name: &str) -> PgError {
     PgError::new(SqlState::INVALID_CATALOG_NAME, format!("database \"{name}\" does not exist"))
 }
 
+pub fn tablespace_does_not_exist(name: &str) -> PgError {
+    PgError::new(SqlState::UNDEFINED_OBJECT, format!("tablespace \"{name}\" does not exist"))
+}
+
+pub fn tablespace_already_exists(name: &str) -> PgError {
+    PgError::new(SqlState::DUPLICATE_OBJECT, format!("tablespace \"{name}\" already exists"))
+}
+
+/// 42939 `unacceptable tablespace name "pg_x"`.
+pub fn reserved_tablespace_name(name: &str) -> PgError {
+    PgError::new(SqlState::RESERVED_NAME, format!("unacceptable tablespace name \"{name}\""))
+        .with_detail("The prefix \"pg_\" is reserved for system tablespaces.")
+}
+
 /// 42883 `function nosuch(integer) does not exist` (`signature` from `resolve::func::signature_string`).
 pub fn function_does_not_exist(signature: &str) -> PgError {
     PgError::new(SqlState::UNDEFINED_FUNCTION, format!("function {signature} does not exist"))

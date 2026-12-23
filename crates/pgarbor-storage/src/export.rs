@@ -226,12 +226,24 @@ impl ExportBuilder {
 
     /// Bulk-build a new tree in the destination (`btree::bulk::build_from_sorted`).
     pub fn build_tree(&mut self, items: &mut dyn Iterator<Item = Result<(Vec<u8>, Vec<u8>)>>) -> Result<PageId> {
-        crate::btree::bulk::build_from_sorted(self, items)
+        let mut long = false;
+        let root = crate::btree::long_key::build(self, items, &mut long)?;
+        self.note_long_key(long);
+        Ok(root)
     }
 
     /// Insert into a destination tree (`btree::insert::put`); returns the new root.
     pub fn put(&mut self, root: PageId, key: &[u8], value: &[u8]) -> Result<PageId> {
-        crate::btree::insert::put(self, root, key, value).map(|r| r.root)
+        let mut long = false;
+        let root = crate::btree::long_key::put(self, root, key, value, &mut long)?.root;
+        self.note_long_key(long);
+        Ok(root)
+    }
+
+    fn note_long_key(&mut self, long: bool) {
+        if long {
+            self.require_feature(crate::format::consts::FEATURE_LONG_KEYS);
+        }
     }
 
     /// Flush `pending` (encode with `sb.commit_seq`, write in id order via `write_all_at` at

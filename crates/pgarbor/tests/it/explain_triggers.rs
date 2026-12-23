@@ -213,6 +213,7 @@ fn each_part_of_a_statement_counts_its_own_triggers() {
         ),
         ("UPDATE ip SET b = b + 1 WHERE a = 3", &["ips on ip: calls=1", "icb on ic: calls=1", "ica on ic: calls=1"]),
         ("UPDATE ip SET b = 1 WHERE false", &["ips on ip: calls=1"]),
+        ("UPDATE pt SET b = 1 WHERE a = 7", &["ptc: calls=1"]),
         (
             "INSERT INTO pt VALUES (1, 1), (2, 2), (1, 3)",
             &[

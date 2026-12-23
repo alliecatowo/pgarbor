@@ -22,12 +22,12 @@
 //! | reloftype | `of_type`, else 0 |
 //! | relam | tables/matviews 2 (heap); indexes `IndexMethod::am_oid` (system indexes 403); views, composite types, sequences 0 |
 //! | relfilenode | the relation's OID for relkinds with storage (r, m, i, S, t); 0 for views and composite types (oracle) |
-//! | reltablespace | 0 |
+//! | reltablespace | that of the object; 1664 for the shared catalogs |
 //! | relpages / reltuples | tables, matviews: 0 / -1.0; indexes: 1 / 0.0 (partitioned: 0 / 0.0); sequences: 1 / 1.0; views, composite: 0 / -1.0 (`Float4`) |
 //! | relallvisible, relallfrozen | 0 |
 //! | reltoastrelid | the catalog-only TOAST table (`Relation::toast`); 0 for temporary tables and system catalogs, where PG has one |
 //! | relhasindex | `!snapshot.indexes_of(oid).is_empty()` for tables (partitioned too) and matviews; false otherwise. System catalogs: `system_objects::has_index` |
-//! | relisshared | true only for the shared catalogs `pg_authid, pg_auth_members, pg_database, pg_tablespace, pg_shdepend, pg_shdescription, pg_db_role_setting, pg_replication_origin, pg_subscription, pg_parameter_acl, pg_shseclabel` and their indexes (not detectable: false) |
+//! | relisshared | true only for the shared catalogs `pg_authid, pg_auth_members, pg_database, pg_tablespace, pg_shdepend, pg_shdescription, pg_db_role_setting, pg_replication_origin, pg_subscription, pg_parameter_acl, pg_shseclabel` and their indexes |
 //! | relpersistence | `Persistence::as_char`; system 'p' |
 //! | relkind | `RelKind::as_char` (r i S v m c f p I t) |
 //! | relnatts | `columns.len()` (dropped columns included; indexes `keys.len()`; sequences 3; system: `SystemRel::columns.len()`) |
@@ -437,8 +437,10 @@ fn system_class_cols(r: &SystemRel) -> ClassCols {
         _ => 0,
     };
     c.relhasrules = r.kind == b'v';
-    // Only the shared catalogs themselves are flagged; their indexes are not detectable (false).
-    c.relisshared = r.kind == b'r' && SHARED_CATALOGS.contains(&r.oid);
+    c.relisshared = builtin::is_shared_relation(r.oid);
+    if c.relisshared {
+        c.reltablespace = builtin::GLOBAL_TABLESPACE;
+    }
     // Only the information_schema tables have the default replica identity.
     c.relreplident = if r.kind == b'r' && r.namespace != 11 { b'd' } else { b'n' };
     c.relhasindex = crate::system_objects::has_index(r.oid);
@@ -477,6 +479,7 @@ fn relation_class_cols(snap: &CatalogSnapshot, rel: &Relation) -> ClassCols {
         true => rel.oid,
     };
     c.relpersistence = rel.persistence.as_char();
+    c.reltablespace = rel.tablespace;
     c.relnatts = count16(rel.columns.len());
     c.relchecks = count16(snap.constraints_of(rel.oid).into_iter().filter(|k| k.kind == ConstraintKind::Check).count());
     c.relhasindex = (storage || rel.kind == RelKind::PartitionedTable) && (rel.had_index || !snap.indexes_of(rel.oid).is_empty());
@@ -534,6 +537,7 @@ fn index_class_cols(snap: &CatalogSnapshot, idx: &Index) -> ClassCols {
     c.relpersistence = idx.persistence.as_char();
     c.relnatts = count16(idx.keys.len());
     c.reloptions = text_or_null(&idx.options);
+    c.reltablespace = idx.tablespace;
     c
 }
 
@@ -741,6 +745,7 @@ mod tests {
 
     fn relation(oid: Oid, name: &str, kind: RelKind, ncols: i16) -> Relation {
         Relation { filenode: 0,
+            tablespace: 0,
             had_subclass: false, had_index: false, had_trigger: false, system_acls: Vec::new(),
             oid,
             name: name.to_string(),
@@ -806,6 +811,7 @@ mod tests {
         let mut unlogged = relation(16387, "u", RelKind::Table, 1);
         unlogged.persistence = Persistence::Unlogged;
         let index = Index { filenode: 0,
+            tablespace: 0,
             oid: 16388,
             name: "t_c1_idx".to_string(),
             namespace: 2200,

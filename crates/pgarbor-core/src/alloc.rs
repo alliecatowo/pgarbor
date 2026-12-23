@@ -192,9 +192,10 @@ pub fn next_oid(txn: &Txn, seed: &dyn Fn(&dyn KvRead) -> Result<Oid>) -> Result<
         Some(v) => *v,
         None => {
             let head = engine.branch_head(&key.0, key.1)?;
-            let mut next = seed(&head.tree)?.max(FIRST_NORMAL_OID);
+            let mut next = seed(&head.tree)?.max(FIRST_NORMAL_OID).max(first_free_relid(&head.tree)?);
             for database in &head.record.extra_databases {
-                next = next.max(seed(&head.snapshot.tree(database.root)?)?);
+                let tree = head.snapshot.tree(database.root)?;
+                next = next.max(seed(&tree)?).max(first_free_relid(&tree)?);
             }
             next
         }
@@ -207,6 +208,24 @@ pub fn next_oid(txn: &Txn, seed: &dyn Fn(&dyn KvRead) -> Result<Oid>) -> Result<
     }
     map.insert(key, cur + 1);
     Ok(cur)
+}
+
+/// The first OID above every relation that has data in `tree`. A new relation must not take over rows or
+/// index entries that a dropped one left behind.
+fn first_free_relid(tree: &dyn KvRead) -> Result<Oid> {
+    let any_from = |relid: Oid| -> Result<bool> {
+        Ok(tree.scan(Bound::Included(&relid.to_be_bytes()[..]), Bound::Unbounded)?.next().transpose()?.is_some())
+    };
+    // `low` has data at or above it, unless it is still the start.
+    let (mut low, mut high) = (FIRST_NORMAL_OID, Oid::MAX);
+    if !any_from(low)? {
+        return Ok(low);
+    }
+    while low < high {
+        let mid = low + (high - low) / 2 + 1;
+        if any_from(mid)? { low = mid } else { high = mid - 1 }
+    }
+    Ok(low.saturating_add(1))
 }
 
 /// Largest row id stored under table `relid` in `tree`, or None. Without reverse iteration: binary
@@ -287,6 +306,22 @@ mod tests {
         assert_eq!(max_rowid(&kv, 16385).unwrap(), Some(100));
         assert_eq!(max_rowid(&kv, 16383).unwrap(), None);
         assert_eq!(max_rowid(&kv, 16386).unwrap(), None);
+    }
+
+    #[test]
+    fn a_new_relation_takes_no_oid_with_data() {
+        let mut kv = MemKv::default();
+        kv.put(b"\0\0\0\x01cat:x", b"v").unwrap();
+        assert_eq!(first_free_relid(&kv).unwrap(), FIRST_NORMAL_OID);
+        put(&mut kv, 16384, 1);
+        assert_eq!(first_free_relid(&kv).unwrap(), 16385);
+        // An index entry, whose key would read as a huge row id.
+        let mut entry = 20007u32.to_be_bytes().to_vec();
+        entry.extend_from_slice(&[0xfe; 40]);
+        kv.put(&entry, b"v").unwrap();
+        assert_eq!(first_free_relid(&kv).unwrap(), 20008);
+        put(&mut kv, u32::MAX, 1);
+        assert_eq!(first_free_relid(&kv).unwrap(), u32::MAX);
     }
 
     #[test]

@@ -767,6 +767,7 @@ fn dml_input(
             right: from_lp,
             quals: join_quals,
             lateral: false,
+            above: None,
         })),
         vars,
         out,
@@ -1037,7 +1038,7 @@ fn plan_update_inner(st: &mut PlannerState, upd: &BoundUpdate) -> Result<PlanNod
 
     let read: Vec<&BoundExpr> = upd.policies.iter().chain(&upd.where_).chain(upd.assignments.iter().map(|a| &a.value)).collect();
     let extras = input_extras(&upd.range_table, upd.target_rt, &upd.from, &read, &upd.returning)?;
-    let (input, from_vars) = dml_input(st, &upd.range_table, upd.target_rt, &upd.from, &upd.policies, upd.where_.as_ref(), &extras)?;
+    let (mut input, from_vars) = dml_input(st, &upd.range_table, upd.target_rt, &upd.from, &upd.policies, upd.where_.as_ref(), &extras)?;
 
     let mut assignments = Vec::new();
     for a in &upd.assignments {
@@ -1062,6 +1063,7 @@ fn plan_update_inner(st: &mut PlannerState, upd: &BoundUpdate) -> Result<PlanNod
     let (returning, out) = lower_returning(st, &upd.returning, &rows, &ret_map)?;
 
     let table = table_ref(target, &target_alias(&upd.range_table, upd.target_rt, &target.name));
+    crate::inherit::name_only_member(&mut input, &table);
     let node = ModifyTableNode {
         op: ModifyOp::Update,
         target: ModifyTarget { table, meta: target.clone(), checks: target_checks(target)?, wco: target_wco(st, target)? },
@@ -1086,7 +1088,7 @@ fn plan_delete_inner(st: &mut PlannerState, del: &BoundDelete) -> Result<PlanNod
 
     let read: Vec<&BoundExpr> = del.policies.iter().chain(&del.where_).collect();
     let extras = input_extras(&del.range_table, del.target_rt, &del.using, &read, &del.returning)?;
-    let (input, from_vars) = dml_input(st, &del.range_table, del.target_rt, &del.using, &del.policies, del.where_.as_ref(), &extras)?;
+    let (mut input, from_vars) = dml_input(st, &del.range_table, del.target_rt, &del.using, &del.policies, del.where_.as_ref(), &extras)?;
 
     let system = returning_system(&del.returning, &[del.target_rt, del.old_rt, del.new_rt])?;
     let ret_map = |c: &ColumnRef| {
@@ -1099,6 +1101,7 @@ fn plan_delete_inner(st: &mut PlannerState, del: &BoundDelete) -> Result<PlanNod
     let (returning, out) = lower_returning(st, &del.returning, &rows, &ret_map)?;
 
     let table = table_ref(target, &target_alias(&del.range_table, del.target_rt, &target.name));
+    crate::inherit::name_only_member(&mut input, &table);
     let node = ModifyTableNode {
         op: ModifyOp::Delete,
         target: ModifyTarget { table, meta: target.clone(), checks: target_checks(target)?, wco: target_wco(st, target)? },

@@ -32,6 +32,11 @@
 //! Row locks: every referencing row is changed through `rowstore::lock_row` first (EvalPlanQual not
 //! needed: a concurrently deleted row is simply skipped).
 //!
+//! ## PERIOD
+//! The last column of a temporal key is a range. The referenced rows with the same other columns must
+//! together cover it, so a check collects and locks them all ([`referenced_periods`]). Only `NO ACTION`
+//! exists: a referenced period may go or shrink where no referencing row needs it.
+//!
 //! ## Validation (`validate_foreign_key`, FollowUp::ValidateForeignKey)
 //! Scan the whole FK table; for every row with a fully non-NULL key run the Child check; first failure
 //! is returned (PG reports the same message/detail as an INSERT would).
@@ -45,6 +50,7 @@ use pgarbor_types::cast::CastContext;
 use pgarbor_types::compare::{not_distinct, sql_eq};
 use pgarbor_types::context::TypeEnv;
 use pgarbor_types::keycodec;
+use pgarbor_types::range::period;
 use pgarbor_types::{Datum, TypeId};
 
 use crate::after::AfterEvent;
@@ -81,7 +87,7 @@ pub fn queue_events(ex: &mut Executor, td: &TableDesc, rowid: u64, old: Option<&
             // The check of the INSERT does nothing for a row version that is no longer there, so this one must run also
             // if the key is the same.
             let ours = ex.rt.versions.ended_ours(td.oid, &*ex.cx.txn);
-            if !ours && !cols_changed(&ex.cx.se.env, td, &fk.cols, old, new)? {
+            if !ours && !needs_new_parent(&ex.cx.se.env, td, fk, old, new)? {
                 continue;
             }
         }
@@ -482,6 +488,28 @@ fn cols_changed(env: &dyn TypeEnv, td: &TableDesc, attnums: &[i16], old: &[Datum
     Ok(false)
 }
 
+/// The new key of a referencing row is not implied by its old one (PG `ri_KeysEqual`): a period that only
+/// shrinks is still covered.
+fn needs_new_parent(env: &dyn TypeEnv, td: &TableDesc, fk: &FkDesc, old: &[Datum], new: &[Datum]) -> Result<bool> {
+    let (Some((period, equal)), true) = (fk.cols.split_last(), fk.period) else {
+        return cols_changed(env, td, &fk.cols, old, new);
+    };
+    let (was, is) = (col_val(old, *period)?, col_val(new, *period)?);
+    Ok(cols_changed(env, td, equal, old, new)? || was.is_null() || is.is_null() || !period::contained_by(env, &is, &was)?)
+}
+
+/// `key` matches the row's values of `attnums`: the last one overlaps, the others are equal. The row's
+/// period, if so.
+fn matching_period(env: &dyn TypeEnv, row: &[Datum], attnums: &[i16], types: &[TypeId], key: &[Datum]) -> Result<Option<Datum>> {
+    let (Some((attnum, equal)), Some((_, types)), Some((period, key))) = (attnums.split_last(), types.split_last(), key.split_last())
+    else {
+        return Err(PgError::internal("foreign key without columns"));
+    };
+    let value = col_val(row, *attnum)?;
+    let matches = key_matches(env, row, equal, types, key)? && !value.is_null() && period::overlap(env, &value, period)?;
+    Ok(matches.then_some(value))
+}
+
 /// `key` (values of `attnums`) equals the row's values under SQL `=` (NULL never matches).
 fn key_matches(env: &dyn TypeEnv, row: &[Datum], attnums: &[i16], types: &[TypeId], key: &[Datum]) -> Result<bool> {
     if attnums.len() != types.len() || attnums.len() != key.len() {
@@ -662,16 +690,114 @@ fn check_child_key(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, key: &[Dat
     let ref_td = table_desc(&*ex.cx, fk.ref_table)?;
     let ref_types = col_types(&ref_td, &fk.ref_cols)?;
     let probe_ref = cast_all(ex, key, &fk_types, &ref_types)?;
-    let present = find_referenced(ex, fk, &ref_td, &ref_types, &probe_ref);
-    let present = match present {
-        Ok(present) => present,
-        Err(e) => return Err(e.with_context_line(check_query_sql(ex, &ref_td, fk, &ref_types, &fk_types)?)),
+    let present = if fk.period {
+        // Under READ COMMITTED the check takes a new snapshot, as in `referenced_row_exists`.
+        let latest = ex.txn().isolation().uses_statement_snapshot();
+        let cover = referenced_periods(ex, fk, &ref_types, &probe_ref, latest)?;
+        let period = probe_ref.last().ok_or_else(|| PgError::internal("foreign key without columns"))?;
+        period::is_covered(&ex.cx.se.env, period, None, &cover)?
+    } else {
+        match find_referenced(ex, fk, &ref_td, &ref_types, &probe_ref) {
+            Ok(present) => present,
+            Err(e) => return Err(e.with_context_line(check_query_sql(ex, &ref_td, fk, &ref_types, &fk_types)?)),
+        }
     };
     if present {
         Ok(())
     } else {
         Err(missing_parent_error(ex, fk_td, fk, key)?)
     }
+}
+
+/// Rowids of the rows of `td` that [`matching_period`] finds. A scan of the heap, like the check of the
+/// key itself (`exclusion`).
+fn overlapping_rowids(ex: &mut Executor, td: &TableDesc, attnums: &[i16], types: &[TypeId], key: &[Datum]) -> Result<Vec<u64>> {
+    let mut cursor = HeapCursor::new(td.oid);
+    let mut ticks = 0u32;
+    let mut found = Vec::new();
+    while let Some((rowid, row)) = cursor.next(ex, td, None)? {
+        ex.tick(&mut ticks)?;
+        if matching_period(&ex.cx.se.env, &row, attnums, types, key)?.is_some() {
+            found.push(rowid);
+        }
+    }
+    Ok(found)
+}
+
+/// `SELECT ... FOR KEY SHARE` of one row by its id: the row, unless it is gone. With `latest` a transaction
+/// snapshot does not matter: once the row's writers are done, its latest version counts. No lock is kept
+/// then, as a transaction that takes the row away later checks against the rows this one has changed.
+fn share_row(ex: &mut Executor, td: &TableDesc, rowid: u64, latest: bool) -> Result<Option<Vec<Datum>>> {
+    if latest && !ex.txn().isolation().uses_statement_snapshot() {
+        ex.txn().wait_for_key(&rowstore::row_key(td.oid, rowid), WaitPolicy::Block)?;
+        return with_latest_read(ex, |ex| rowstore::get_row(ex, td, rowid));
+    }
+    let row = match rowstore::lock_row_for_select(ex, td, rowid, LockMode::ForKeyShare, WaitPolicy::Block)? {
+        RowLock::Gone => return Ok(None),
+        RowLock::NotAvailable => return Err(row_lock_not_available(&td.name)),
+        RowLock::Current(row) | RowLock::Changed(row) => row,
+    };
+    rowstore::mark_locked(ex, td.oid, rowid, LockMode::ForKeyShare)?;
+    Ok(Some(row))
+}
+
+/// Lock the referenced rows that have the leading columns of `key` and overlap its period, and return
+/// their periods. `latest`: look at the latest committed rows, not the snapshot's.
+fn referenced_periods(ex: &mut Executor, fk: &FkDesc, ref_types: &[TypeId], key: &[Datum], latest: bool) -> Result<Vec<Datum>> {
+    let ref_td = table_desc(&*ex.cx, fk.ref_table)?;
+    let mut sides = Vec::new();
+    if ref_td.kind == RelKind::PartitionedTable {
+        for leaf in leaf_partitions(ex.cx.se.env.snapshot(), fk.ref_table)? {
+            let mut on_leaf = fk.clone();
+            move_referenced_side(ex.cx.se.env.snapshot(), &mut on_leaf, leaf)?;
+            sides.push((table_desc(&*ex.cx, leaf)?, on_leaf.ref_cols));
+        }
+    } else {
+        sides.push((ref_td, fk.ref_cols.clone()));
+    }
+    let mut periods = Vec::new();
+    ex.txn().next_command()?;
+    for (td, cols) in &sides {
+        let rowids = match latest {
+            true => with_latest_read(ex, |ex| overlapping_rowids(ex, td, cols, ref_types, key))?,
+            false => overlapping_rowids(ex, td, cols, ref_types, key)?,
+        };
+        for rowid in rowids {
+            let Some(row) = share_row(ex, td, rowid, latest)? else { continue };
+            periods.extend(matching_period(&ex.cx.se.env, &row, cols, ref_types, key)?);
+        }
+    }
+    Ok(periods)
+}
+
+/// NO ACTION check for a referenced period that is gone or changed: what a referencing row shares with it
+/// must still be covered by the rows that are left.
+fn check_period_gone(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, old_key: &[Datum]) -> Result<()> {
+    let ref_types = referenced_types(ex, fk)?;
+    let cover = referenced_periods(ex, fk, &ref_types, old_key, true)?;
+    let fk_types = col_types(fk_td, &fk.cols)?;
+    let Some(fk_key) = referencing_key(ex, old_key, &ref_types, &fk_types)? else { return Ok(()) };
+    let uncovered = |ex: &Executor, row: &[Datum]| -> Result<bool> {
+        let env = &ex.cx.se.env;
+        match matching_period(env, row, &fk.cols, &fk_types, &fk_key)? {
+            Some(period) => Ok(!period::is_covered(env, &period, fk_key.last(), &cover)?),
+            None => Ok(false),
+        }
+    };
+    ex.txn().next_command()?;
+    for rowid in with_latest_read(ex, |ex| overlapping_rowids(ex, fk_td, &fk.cols, &fk_types, &fk_key))? {
+        let row = with_latest_read(ex, |ex| rowstore::get_row(ex, fk_td, rowid))?;
+        let Some(row) = row else { continue };
+        if !uncovered(ex, &row)? {
+            continue;
+        }
+        // A writer that is about to delete or change the row decides first.
+        let Some(row) = share_row(ex, fk_td, rowid, true)? else { continue };
+        if uncovered(ex, &row)? {
+            return Err(still_referenced_error(ex, fk, old_key, &ref_types)?);
+        }
+    }
+    Ok(())
 }
 
 /// Find and lock the referenced row, in a partitioned table's partitions too.
@@ -786,6 +912,9 @@ fn referenced_row_exists(
 
 /// NO ACTION check for a vanished referenced key (module docs).
 fn check_parent_gone(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, old_key: &[Datum]) -> Result<()> {
+    if fk.period {
+        return check_period_gone(ex, fk_td, fk, old_key);
+    }
     // PG looks for the key and then for rows that refer to it with two `SELECT ... FOR KEY SHARE`.
     ex.txn().next_command()?;
     let ref_td = table_desc(&*ex.cx, fk.ref_table)?;
@@ -1151,6 +1280,7 @@ mod tests {
             initially_deferred: false,
             validated: true,
             delete_set_columns: Vec::new(),
+            period: false,
         }
     }
 
@@ -1203,6 +1333,7 @@ mod tests {
             valid: true,
             stale: false,
             exclusion: Vec::new(),
+            without_overlaps: false,
             oid: 4000,
             name: "p_pkey".to_string(),
             unique: true,

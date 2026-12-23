@@ -26,6 +26,7 @@ use pgarbor_sql::ir::{BoundExpr, BoundSelect, ExprKind, FrameBound, FrameExclusi
 use crate::context::PlannerState;
 use crate::subplan;
 use crate::logical::{LogicalNode, LogicalPlan, LogicalProject, LogicalWindow};
+use crate::build::append_columns;
 use crate::plan::{FrameSpec, NodeKind, OutCol, PlanNode, SortKeySpec, SortNode, WindowAggNode, WindowCall};
 use crate::{planner, sort_limit};
 
@@ -258,7 +259,10 @@ pub fn build_windows(st: &mut PlannerState, input: LogicalPlan, sel: &BoundSelec
         names.push(name);
     }
 
-    // 5. Stack the LogicalWindow nodes over the input, innermost first.
+    // 5. Stack the LogicalWindow nodes over the input, innermost first. A sub-select in a key is evaluated
+    // once per row, below the sort.
+    let keys = ordered.iter().flat_map(|a| a.def.partition_by.iter().chain(a.def.order_by.iter().map(|k| &k.expr)));
+    let input = append_columns(input, keys.filter(|e| e.contains_sublink()).cloned().collect());
     let mut plan = if st.ctx.options.verbose && !ordered.is_empty() { window_input(input, sel) } else { input };
     for (a, name) in ordered.into_iter().zip(names) {
         let mut out = plan.out.clone();
@@ -318,6 +322,15 @@ fn window_input(input: LogicalPlan, sel: &BoundSelect) -> LogicalPlan {
     LogicalPlan { node: LogicalNode::Project(Box::new(project)), vars: exprs, out, rels, level }
 }
 
+/// A frame bound with its offset computed, if it is constant.
+fn constant_offset(st: &mut PlannerState, bound: &FrameBound) -> Result<FrameBound> {
+    Ok(match bound {
+        FrameBound::Preceding(e) => FrameBound::Preceding(crate::simplify::simplify_expr(st, e.clone())?),
+        FrameBound::Following(e) => FrameBound::Following(crate::simplify::simplify_expr(st, e.clone())?),
+        other => other.clone(),
+    })
+}
+
 /// Physical plan of a `LogicalWindow`.
 pub fn plan_window(st: &mut PlannerState, w: &LogicalWindow) -> Result<PlanNode> {
     let child = planner::plan_logical(st, &w.input)?;
@@ -354,7 +367,9 @@ pub fn plan_window(st: &mut PlannerState, w: &LogicalWindow) -> Result<PlanNode>
     let ordering = input.ordering.clone();
 
     let start = frame_bound(st, &w.start)?;
+    let start = constant_offset(st, &start)?;
     let end = frame_bound(st, &w.end)?;
+    let end = constant_offset(st, &end)?;
     let node = WindowAggNode {
         input,
         partition_by: w.partition_by.clone(),

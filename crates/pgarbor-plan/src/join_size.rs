@@ -1,0 +1,368 @@
+//! How many rows joins and groups have, by the statistics of the columns (PG `eqjoinsel`, `calc_joinrel_size_estimate`,
+//! `estimate_num_groups`, `estimate_hash_bucket_stats`, `mergejoinscansel`).
+use std::cmp::Ordering;
+
+use pgarbor_catalog::model::stats::{KIND_HISTOGRAM, KIND_MCV};
+use pgarbor_common::Result;
+use pgarbor_sql::ir::{BoundExpr, ColumnRef, ExprKind};
+use pgarbor_sql::predicate::strip_relabel;
+use pgarbor_types::{Datum, TypeId};
+
+use crate::context::PlannerState;
+use crate::cost;
+use crate::join_cost::Span;
+use crate::logical::{LogicalNode, LogicalPlan, LogicalScan, ScanSource};
+use crate::narrow::scan_of;
+use crate::plan::JoinType;
+use crate::pushdown::is_volatile;
+use crate::relstats::{clamp_rows, order, RelEstimate};
+
+const DEFAULT_DISTINCT: f64 = 200.0;
+
+/// What is known of the values an expression has in the rows of one side of a join.
+struct Values<'a> {
+    column: Option<(RelEstimate<'a>, i16)>,
+    /// Rows of its relation, before and after the conditions on it.
+    tuples: f64,
+    rows: f64,
+    /// Every value comes once.
+    unique: bool,
+}
+
+impl Values<'_> {
+    /// The number of distinct values, and whether that is a guess (`get_variable_numdistinct`).
+    fn distinct(&self) -> (f64, bool) {
+        if self.unique {
+            return (self.tuples.max(1.0), false);
+        }
+        match &self.column {
+            Some((rel, attnum)) => (rel.distinct(*attnum), rel.known_distinct(*attnum).is_none() && rel.tuples >= DEFAULT_DISTINCT),
+            None if self.tuples < DEFAULT_DISTINCT => (self.tuples.max(1.0), false),
+            None => (DEFAULT_DISTINCT, true),
+        }
+    }
+
+    fn common(&self) -> Option<(&[Datum], &[f32])> {
+        let (rel, attnum) = self.column.as_ref()?;
+        let slot = rel.column(*attnum)?.slot(KIND_MCV)?;
+        (slot.values.len() == slot.numbers.len()).then_some((slot.values.as_slice(), slot.numbers.as_slice()))
+    }
+
+    fn nulls(&self) -> f64 {
+        let stats = self.column.as_ref().and_then(|(rel, attnum)| rel.column(*attnum));
+        stats.map_or(0.0, |s| f64::from(s.null_frac))
+    }
+
+    /// The least and the greatest value (`get_variable_range`).
+    fn range(&self) -> Option<(&Datum, &Datum)> {
+        let (rel, attnum) = self.column.as_ref()?;
+        let stats = rel.column(*attnum)?;
+        let bounds = stats.slot(KIND_HISTOGRAM).and_then(|h| Some((h.values.first()?, h.values.last()?)));
+        let common = stats.slot(KIND_MCV).map(|m| m.values.as_slice()).unwrap_or_default();
+        if bounds.is_none() && common.is_empty() {
+            return None;
+        }
+        let mut all = common.iter().chain(bounds.map(|b| b.0)).chain(bounds.map(|b| b.1));
+        let first = all.next()?;
+        all.try_fold((first, first), |(low, high), v| {
+            let low = if order(v, low)? == Ordering::Less { v } else { low };
+            Some((low, if order(v, high)? == Ordering::Greater { v } else { high }))
+        })
+    }
+
+    /// Share of the rows with a value `op` `value`.
+    fn share(&self, op: &str, value: &Datum, ty: TypeId) -> Option<f64> {
+        let (rel, attnum) = self.column.as_ref()?;
+        rel.compared(*attnum, op, &BoundExpr::constant(value.clone(), ty))
+    }
+}
+
+fn local_column(e: &BoundExpr) -> Option<ColumnRef> {
+    match &strip_relabel(e).kind {
+        ExprKind::Column(c) if c.levels_up == 0 => Some(*c),
+        _ => None,
+    }
+}
+
+/// The expression behind output `slot` of a sub-query, and the FROM part it reads (`examine_simple_variable`).
+fn output_of(plan: &LogicalPlan, slot: usize) -> Option<(&BoundExpr, &LogicalPlan, bool)> {
+    match &plan.node {
+        LogicalNode::Project(p) => {
+            let e = p.exprs.get(slot)?;
+            // A projection that only takes the junk away.
+            match p.input.vars.iter().position(|v| v == e).filter(|_| matches!(p.input.node, LogicalNode::Project(_) | LogicalNode::Sort(_) | LogicalNode::Limit(_) | LogicalNode::Distinct(_))) {
+                Some(below) => output_of(&p.input, below),
+                None => Some((e, &p.input, false)),
+            }
+        }
+        LogicalNode::Sort(s) => output_of(&s.input, slot),
+        LogicalNode::Limit(l) => output_of(&l.input, slot),
+        LogicalNode::Distinct(d) => {
+            let (e, input, unique) = output_of(&d.input, slot)?;
+            Some((e, input, unique || matches!(d.key_slots.as_slice(), [only] if *only as usize == slot)))
+        }
+        _ => None,
+    }
+}
+
+fn from_part(plan: &LogicalPlan) -> &LogicalPlan {
+    match &plan.node {
+        LogicalNode::Sort(s) => from_part(&s.input),
+        LogicalNode::LockRows(l) => from_part(&l.input),
+        _ => plan,
+    }
+}
+
+fn values_of_scan<'a>(st: &PlannerState<'a>, scan: &LogicalScan, attnum: i16) -> Result<Values<'a>> {
+    let rows = cost::estimate_scan_rows(st, scan)?;
+    if let ScanSource::Table { table, is_virtual: false } | ScanSource::Sample { table, .. } = &scan.source {
+        if let Some(rel) = RelEstimate::of(st, table.oid)? {
+            return Ok(Values { tuples: rel.tuples, rows, unique: false, column: Some((rel, attnum)) });
+        }
+    }
+    let tuples = cost::table_rows(st, scan)?;
+    if let ScanSource::Subquery(child) = &scan.source {
+        let slot = usize::try_from(i32::from(attnum) - 1).unwrap_or(usize::MAX);
+        if let Some((e, input, unique)) = output_of(child, slot) {
+            if unique {
+                return Ok(Values { column: None, tuples, rows, unique });
+            }
+            let input = from_part(input);
+            if let Some(c) = local_column(e) {
+                if let Some(below) = scan_of(input, c.rt_index) {
+                    pgarbor_common::stack::check()?;
+                    return Ok(Values { rows, ..values_of_scan(st, below, c.attnum)? });
+                }
+            }
+        }
+    }
+    Ok(Values { column: None, tuples, rows, unique: false })
+}
+
+fn values<'a>(st: &PlannerState<'a>, side: &LogicalPlan, e: &BoundExpr, side_rows: f64) -> Result<Values<'a>> {
+    if let Some(c) = local_column(e) {
+        if let Some(scan) = scan_of(side, c.rt_index) {
+            return values_of_scan(st, scan, c.attnum);
+        }
+    }
+    Ok(Values { column: None, tuples: side_rows, rows: side_rows, unique: false })
+}
+
+/// Selectivity of `a = b` for a join of the sides they belong to. `semi` asks for the share of `a`'s rows with a partner
+/// among the `inner_rows` rows of `b`'s side instead.
+fn equal(a: &Values<'_>, b: &Values<'_>, semi: Option<f64>) -> f64 {
+    let ((n1, guess1), (mut n2, mut guess2)) = (a.distinct(), b.distinct());
+    let (nulls1, nulls2) = (a.nulls(), b.nulls());
+    if let Some(inner_rows) = semi {
+        for most in [b.rows, inner_rows] {
+            if n2 >= most {
+                (n2, guess2) = (most, false);
+            }
+        }
+    }
+    let common = a.common().zip(b.common());
+    let Some(((v1, f1), (v2, f2))) = common else {
+        let present = (1.0 - nulls1) * (1.0 - nulls2);
+        return match semi {
+            None => present / n1.max(n2),
+            Some(_) if guess1 || guess2 => 0.5 * (1.0 - nulls1),
+            Some(_) if n1 <= n2 => 1.0 - nulls1,
+            Some(_) => n2 / n1 * (1.0 - nulls1),
+        };
+    };
+    let sum = |f: &[f32]| f.iter().map(|f| f64::from(*f)).sum::<f64>();
+    let v2 = if semi.is_some() { &v2[..v2.len().min(n2 as usize)] } else { v2 };
+    let mut taken = vec![false; v2.len()];
+    let (mut product, mut match1, mut match2, mut matches) = (0.0, 0.0, 0.0, 0.0);
+    for (x, fx) in v1.iter().zip(f1) {
+        if let Some(j) = (0..v2.len()).find(|&j| !taken[j] && order(x, &v2[j]) == Some(Ordering::Equal)) {
+            taken[j] = true;
+            product += f64::from(*fx) * f64::from(f2[j]);
+            match1 += f64::from(*fx);
+            match2 += f64::from(f2[j]);
+            matches += 1.0;
+        }
+    }
+    if semi.is_some() {
+        let uncertain = if guess1 || guess2 {
+            0.5
+        } else if n1 - matches <= n2 - matches {
+            1.0
+        } else {
+            (n2 - matches) / (n1 - matches)
+        };
+        return match1 + uncertain * (1.0 - match1 - nulls1).clamp(0.0, 1.0);
+    }
+    let unmatched = |f: &[f32], matched: f64| (sum(f) - matched).clamp(0.0, 1.0);
+    let other = |f: &[f32], nulls: f64| (1.0 - nulls - sum(f)).clamp(0.0, 1.0);
+    let (un1, un2) = (unmatched(f1, match1), unmatched(f2, match2));
+    let (other1, other2) = (other(f1, nulls1), other(f2, nulls2));
+    let of = |un1: f64, other1: f64, un2: f64, other2: f64, n2: f64, known2: f64| {
+        let mut total = product;
+        if n2 > known2 {
+            total += un1 * other2 / (n2 - known2);
+        }
+        if n2 > matches {
+            total += other1 * (other2 + un2) / (n2 - matches);
+        }
+        total
+    };
+    of(un1, other1, un2, other2, n2, f2.len() as f64).min(of(un2, other2, un1, other1, n1, f1.len() as f64))
+}
+
+/// Selectivity of the join condition `q` (`clause_selectivity`).
+fn condition(st: &PlannerState<'_>, q: &BoundExpr, sides: (&LogicalPlan, &LogicalPlan), rows: (f64, f64), semi: bool) -> Result<f64> {
+    let ExprKind::Op(o) = &q.kind else { return cost::selectivity(q) };
+    let ([a, b], true) = (o.args.as_slice(), matches!(o.op.name.as_str(), "=" | "<>")) else { return cost::selectivity(q) };
+    let within = |e: &BoundExpr, side: &LogicalPlan| {
+        let rels = crate::pushdown::expr_relids(e);
+        !rels.is_empty() && rels.iter().all(|r| side.rels.contains(r))
+    };
+    let (a, b) = if within(a, sides.0) && within(b, sides.1) {
+        (a, b)
+    } else if within(b, sides.0) && within(a, sides.1) {
+        (b, a)
+    } else {
+        return cost::selectivity(q);
+    };
+    let (a, b) = (values(st, sides.0, a, rows.0)?, values(st, sides.1, b, rows.1)?);
+    let same = equal(&a, &b, semi.then_some(rows.1)).clamp(0.0, 1.0);
+    if o.op.name == "=" {
+        return Ok(same);
+    }
+    // `neqjoinsel`: nearly every row has a partner with another value.
+    Ok(if semi { 1.0 - a.nulls() } else { (1.0 - same - a.nulls().max(0.0)).clamp(0.0, 1.0) })
+}
+
+/// Share of the pairs of rows that pass `quals`, or with `semi` of the outer rows that find a partner.
+pub(crate) fn selectivity(st: &PlannerState<'_>, quals: &[BoundExpr], sides: (&LogicalPlan, &LogicalPlan), rows: (f64, f64), semi: bool) -> Result<f64> {
+    let mut all = 1.0;
+    for q in quals {
+        all *= condition(st, q, sides, rows, semi)?;
+    }
+    Ok(all.clamp(0.0, 1.0))
+}
+
+/// Rows of a join (`calc_joinrel_size_estimate`).
+pub(crate) fn join_rows(st: &PlannerState<'_>, join: JoinType, quals: &[BoundExpr], sides: (&LogicalPlan, &LogicalPlan), rows: (f64, f64)) -> Result<f64> {
+    let (l, r) = rows;
+    let pairs = |semi: bool| selectivity(st, quals, sides, rows, semi);
+    Ok(clamp_rows(match join {
+        JoinType::Inner => l * r * pairs(false)?,
+        JoinType::Left => (l * r * pairs(false)?).max(l),
+        JoinType::Right => (l * r * pairs(false)?).max(r),
+        JoinType::Full => (l * r * pairs(false)?).max(l).max(r),
+        JoinType::Semi => l * pairs(true)?,
+        JoinType::Anti => l * (1.0 - pairs(true)?),
+    }))
+}
+
+/// Share of the inner rows in the hash bucket of a value of `key`, with `buckets` buckets.
+pub(crate) fn bucket_share(st: &PlannerState<'_>, side: &LogicalPlan, key: &BoundExpr, side_rows: f64, buckets: f64) -> Result<f64> {
+    let key = values(st, side, key, side_rows)?;
+    let (mut distinct, guess) = key.distinct();
+    let most = key.common().and_then(|(_, f)| f.first()).map_or(0.0, |f| f64::from(*f));
+    if guess {
+        return Ok(most.max(0.1));
+    }
+    let average = (1.0 - key.nulls()) / distinct;
+    if key.tuples > 0.0 {
+        distinct = clamp_rows(distinct * key.rows / key.tuples);
+    }
+    let mut share = 1.0 / distinct.min(buckets);
+    if average > 0.0 && most > average {
+        share *= most / average;
+    }
+    Ok(share.clamp(1e-6, 1.0))
+}
+
+/// The parts of the two sorted inputs that a merge join on `keys` reads.
+pub(crate) fn merge_spans(st: &PlannerState<'_>, join: JoinType, keys: (&BoundExpr, &BoundExpr), sides: (&LogicalPlan, &LogicalPlan), rows: (f64, f64)) -> Result<[Span; 2]> {
+    let (left, right) = (values(st, sides.0, keys.0, rows.0)?, values(st, sides.1, keys.1, rows.1)?);
+    let whole = Span { start: 0.0, end: 1.0 };
+    let found = left.range().zip(right.range()).and_then(|((low1, high1), (low2, high2))| {
+        let mut l = Span { start: left.share("<", low2, keys.1.ty)?, end: left.share("<=", high2, keys.1.ty)? };
+        let mut r = Span { start: right.share("<", low1, keys.0.ty)?, end: right.share("<=", high1, keys.0.ty)? };
+        // Only one of the inputs has rows the other one is through with, at either end.
+        let (starts, ends) = ((l.start, r.start), (l.end, r.end));
+        if starts.0 <= starts.1 {
+            l.start = 0.0;
+        }
+        if starts.1 <= starts.0 {
+            r.start = 0.0;
+        }
+        if ends.0 >= ends.1 {
+            l.end = 1.0;
+        }
+        if ends.1 >= ends.0 {
+            r.end = 1.0;
+        }
+        (l.start < l.end && r.start < r.end).then_some([l, r])
+    });
+    let [mut l, mut r] = found.unwrap_or([whole, whole]);
+    if matches!(join, JoinType::Left | JoinType::Anti | JoinType::Full) {
+        l = whole;
+    }
+    if matches!(join, JoinType::Right | JoinType::Full) {
+        r = whole;
+    }
+    Ok([l, r])
+}
+
+/// Groups that `rows` rows of `input` form on `exprs` (`estimate_num_groups`), and whether that is a guess.
+pub(crate) fn groups(st: &PlannerState<'_>, input: &LogicalPlan, exprs: &[BoundExpr], rows: f64) -> Result<(f64, bool)> {
+    let rows = clamp_rows(rows);
+    if exprs.is_empty() {
+        return Ok((1.0, false));
+    }
+    let mut total = 1.0;
+    let mut guess = false;
+    let input = from_part(input);
+    let mut columns: Vec<ColumnRef> = Vec::new();
+    for e in exprs {
+        if e.ty == TypeId::BOOL {
+            total *= 2.0;
+            continue;
+        }
+        let mut found = Vec::new();
+        e.collect_columns(0, &mut found);
+        if found.is_empty() && is_volatile(e) {
+            return Ok((rows, guess));
+        }
+        for c in found {
+            if !columns.iter().any(|o| (o.rt_index, o.attnum) == (c.rt_index, c.attnum)) {
+                columns.push(c);
+            }
+        }
+    }
+    let mut rels: Vec<u32> = columns.iter().map(|c| c.rt_index).collect();
+    rels.sort_unstable();
+    rels.dedup();
+    for rt in rels {
+        let of_rel: Vec<&ColumnRef> = columns.iter().filter(|c| c.rt_index == rt).collect();
+        let (mut distinct, mut largest) = (1.0, 1.0f64);
+        let (mut tuples, mut left) = (rows, rows);
+        for c in &of_rel {
+            let (n, guessed) = match scan_of(input, rt) {
+                Some(scan) => {
+                    let v = values_of_scan(st, scan, c.attnum)?;
+                    (tuples, left) = (v.tuples, v.rows);
+                    v.distinct()
+                }
+                None => (DEFAULT_DISTINCT.min(rows), true),
+            };
+            guess |= guessed;
+            distinct *= n;
+            largest = largest.max(n);
+        }
+        if tuples > 0.0 {
+            let most = if of_rel.len() > 1 { (tuples * 0.1).max(largest).min(tuples) } else { tuples };
+            distinct = distinct.min(most);
+            if distinct > 0.0 && left < tuples {
+                distinct *= 1.0 - ((tuples - left) / tuples).powf(tuples / distinct);
+            }
+            total *= clamp_rows(distinct);
+        }
+    }
+    Ok((total.ceil().min(rows).max(1.0), guess))
+}

@@ -96,6 +96,9 @@ pub fn diff(old: &CatalogSnapshot, new: &CatalogSnapshot) -> Invalidation {
     diff_map(&o.databases, &n.databases, |k| {
         inv.changed.insert(ObjectAddress::new(ObjClass::Database, k));
     });
+    diff_map(&o.tablespaces, &n.tablespaces, |k| {
+        inv.changed.insert(ObjectAddress::new(ObjClass::Tablespace, k));
+    });
     let mut schemas = false;
     diff_map(&o.namespaces, &n.namespaces, |k| {
         schemas = true;

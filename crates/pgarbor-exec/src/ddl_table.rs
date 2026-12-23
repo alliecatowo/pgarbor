@@ -158,6 +158,8 @@ pub fn exec_alter_table(cx: &mut ExecContext, alter: &BoundAlterTable) -> Result
             } else if let AlterTableCmd::SetAccessMethod(method) = cmd {
                 let default = method.is_none().then_some(default_am.as_str());
                 ddl.set_access_method(table, method.as_deref(), default)?;
+            } else if let AlterTableCmd::SetTablespace(name) = cmd {
+                ddl.alter_relation_tablespace(table, name)?;
             } else {
                 apply_command(ddl, table, cmd, alter.only, &mut rewrites)?;
             }
@@ -610,6 +612,7 @@ fn apply_command(
             let persistence = if *logged { Persistence::Permanent } else { Persistence::Unlogged };
             ddl.set_persistence(table, persistence)?;
         }
+        AlterTableCmd::SetTablespace(_) => return Err(PgError::internal("tablespace command reached apply_command")),
         AlterTableCmd::SetAccessMethod(_) => return Err(PgError::internal("access method command reached apply_command")),
         AlterTableCmd::ReplicaIdentity(setting) => {
             ddl.set_replica_identity(table, setting)?;

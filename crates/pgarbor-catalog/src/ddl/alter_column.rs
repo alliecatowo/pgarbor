@@ -305,6 +305,14 @@ const ATTRIBUTE_OPTIONS: &[OptDef] = &[
     OptDef { name: "n_distinct_inherited", ty: OptTy::Real(-1.0, f64::MAX), toast: false },
 ];
 
+/// Tablespace options (`spcoptions`).
+const TABLESPACE_OPTIONS: &[OptDef] = &[
+    OptDef { name: "random_page_cost", ty: OptTy::Real(0.0, f64::MAX), toast: false },
+    OptDef { name: "seq_page_cost", ty: OptTy::Real(0.0, f64::MAX), toast: false },
+    OptDef { name: "effective_io_concurrency", ty: OptTy::Int(0, 1000), toast: false },
+    OptDef { name: "maintenance_io_concurrency", ty: OptTy::Int(0, 1000), toast: false },
+];
+
 /// Validate `value` against `ty` with PG's reloption wording.
 fn check_option_value(name: &str, value: &str, ty: &OptTy) -> Result<()> {
     let invalid = |what: &str| {
@@ -375,6 +383,17 @@ fn validate_option(defs: &[OptDef], full_name: &str, value: &str) -> Result<()> 
 /// Apply and validate heap reloptions for tables and materialized views.
 pub(super) fn merge_heap_options(existing: &[String], set: &[String], reset: &[String]) -> Result<Vec<String>> {
     merge_options(HEAP_OPTIONS, existing, set, reset)
+}
+
+/// [`merge_heap_options`] for `CREATE TABLESPACE .. WITH` and `ALTER TABLESPACE .. SET | RESET`.
+pub(super) fn merge_tablespace_options(existing: &[String], set: &[String], reset: &[String]) -> Result<Vec<String>> {
+    // No parameter of a tablespace is in a namespace, not even in `toast`.
+    let namespace = |o: &String| split_option(o).0.split_once('.').map(|(namespace, _)| namespace.to_string());
+    if let Some(namespace) = set.iter().chain(reset).find_map(namespace) {
+        let e = format!("unrecognized parameter namespace \"{namespace}\"");
+        return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, e));
+    }
+    merge_options(TABLESPACE_OPTIONS, existing, set, reset)
 }
 
 /// Apply `set` (validated, deduplicated) and `reset` to a stored `name=value` list, PG
@@ -1688,7 +1707,7 @@ impl<'a> CatalogTxn<'a> {
                 if index.table != table {
                     return Err(not_index_for(&index.name));
                 }
-                if !index.unique || index.method != IndexMethod::Btree {
+                if !index.unique || (index.method != IndexMethod::Btree && !index.exclusion) {
                     return Err(PgError::new(
                         SqlState::WRONG_OBJECT_TYPE,
                         format!("cannot use non-unique index \"{}\" as replica identity", index.name),
@@ -2135,6 +2154,7 @@ mod tests {
         let (mut kv, env, t) = setup(vec![int_col("a")])?;
         let q = StoredExpr::new(" SELECT a\n   FROM t;").with_deps(vec![ObjectAddress::relation(t), ObjectAddress::column(t, 1)]);
         let view = ViewSpec {
+            tablespace: None,
             namespace: PUBLIC,
             name: "v".to_string(),
             owner: OWNER,

@@ -275,6 +275,16 @@ fn nested_loops_look_rows_up_where_that_is_cheaper() {
     );
     shows(
         &mut s,
+        "SELECT few.k FROM few WHERE EXISTS (SELECT 1 FROM t WHERE t.a = few.k)",
+        &[
+            "Nested Loop Semi Join",
+            "  ->  Seq Scan on few",
+            "  ->  Index Only Scan using t_a on t",
+            "        Index Cond: (a = few.k)",
+        ],
+    );
+    shows(
+        &mut s,
         "SELECT * FROM t JOIN u ON t.a = u.k",
         &["Hash Join", "  Hash Cond: (t.a = u.k)", "  ->  Seq Scan on t", "  ->  Hash", "        ->  Seq Scan on u"],
     );

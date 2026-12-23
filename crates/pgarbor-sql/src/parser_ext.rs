@@ -98,7 +98,7 @@ pub(super) fn is_ext_statement(tokens: &[TokenWithSpan]) -> bool {
     }
     if at(0, "COMMENT") && at(1, "ON") {
         return ["OPERATOR", "AGGREGATE", "CAST", "CONVERSION", "COLLATION", "EXTENSION", "STATISTICS", "POLICY", "TEXT", "ACCESS",
-            "SERVER", "FOREIGN", "LANGUAGE", "PROCEDURAL"].iter().any(|w| at(2, w));
+            "SERVER", "FOREIGN", "LANGUAGE", "PROCEDURAL", "TABLESPACE"].iter().any(|w| at(2, w));
     }
     false
 }
@@ -1683,6 +1683,7 @@ fn object_ref(cx: &mut Cx<'_>) -> Result<ObjectRef> {
         }
         "SERVER" => named(cx, "SERVER")?,
         "LANGUAGE" => named(cx, "LANGUAGE")?,
+        "TABLESPACE" => ObjectRef::Named { keyword: "TABLESPACE".into(), name: ObjectName::from(vec![cx.ident()?]) },
         "PROCEDURAL" => {
             cx.expect_word("LANGUAGE")?;
             named(cx, "LANGUAGE")?
@@ -1705,7 +1706,7 @@ fn object_ref(cx: &mut Cx<'_>) -> Result<ObjectRef> {
             }
         }
         "LANGUAGE" | "PROCEDURAL" | "TRANSFORM"
-        | "PUBLICATION" | "DATABASE" | "ROLE" | "TABLESPACE" | "SUBSCRIPTION" => {
+        | "PUBLICATION" | "DATABASE" | "ROLE" | "SUBSCRIPTION" => {
             // Consume the rest of the designator loosely; the binder reports 0A000 for these kinds.
             while !is_eof(&cx.peek()) && !is_word(&cx.peek(), "IS") {
                 cx.p.next_token();
