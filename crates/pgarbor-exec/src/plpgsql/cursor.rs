@@ -95,13 +95,24 @@ impl Interp {
         if values.iter().any(|v| v.is_none()) {
             return Err(PgError::new(SqlState::SYNTAX_ERROR, format!("not enough arguments for cursor \"{cname}\"")));
         }
+        // PG evaluates the arguments as one select list, `expr AS param` in declaration order.
+        // The argument text is trimmed, so a line comment at its end needs the line break back.
+        let list: Vec<String> = values
+            .iter()
+            .enumerate()
+            .map(|(k, v)| {
+                let text = v.clone().unwrap_or_default();
+                let sep = if text.contains("--") { "\n" } else { " " };
+                format!("{text}{sep}AS {}", decl.args[k].0)
+            })
+            .collect();
         let mut evaluated = Vec::new();
-        for (k, v) in values.into_iter().enumerate() {
-            let text = v.unwrap_or_default();
-            // Each argument of each OPEN is its own statement.
-            let offset = args.map_or(0, |a| a.offset) + k;
-            let (val, t) = self.eval_expr(cx, &PlSql { text, offset }, None)?;
-            evaluated.push((decl.args[k].0.clone(), decl.args[k].1, val, t));
+        if !list.is_empty() {
+            let offset = args.map_or(0, |a| a.offset);
+            let vals = self.eval_select_list(cx, &PlSql { text: list.join(", "), offset })?;
+            for (k, (val, t)) in vals.into_iter().enumerate() {
+                evaluated.push((decl.args[k].0.clone(), decl.args[k].1, val, t));
+            }
         }
         // PG resolves the query when the cursor is declared: later declarations stay invisible.
         let hidden: Vec<(usize, Vec<(String, usize)>)> = {
