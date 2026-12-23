@@ -512,3 +512,36 @@ fn a_write_compares_the_new_key_only_along_its_search_path() {
         }
     }
 }
+
+/// A write calls the function a number of times that does not grow with the index. PostgreSQL 18.6 calls it
+/// 13 times for this insert.
+#[test]
+fn a_write_to_a_large_compared_index_calls_the_function_a_bounded_number_of_times() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db);
+    run(&mut s, "CREATE SEQUENCE calls;
+        CREATE FUNCTION c(int4, int4) RETURNS int4 LANGUAGE plpgsql IMMUTABLE STRICT AS $$
+            BEGIN PERFORM nextval('public.calls'); RETURN btint4cmp($1, $2); END $$;
+        CREATE OPERATOR CLASS o FOR TYPE int4 USING btree AS OPERATOR 1 <, FUNCTION 1 c(int4, int4);
+        CREATE TABLE t (v int4); INSERT INTO t SELECT (g * 7919) % 2000 FROM generate_series(1, 2000) g;
+        CREATE INDEX ON t (v o); ALTER SEQUENCE calls RESTART");
+    run(&mut s, "INSERT INTO t VALUES (1000)");
+    let calls: i64 = column(&mut s, "SELECT last_value::text FROM calls").parse().expect("count");
+    assert!((1..400).contains(&calls), "{calls}");
+}
+
+/// NULLs ahead of the other keys do not keep the function from seeing a new key. From PostgreSQL 18.6.
+#[test]
+fn a_key_is_compared_past_a_run_of_nulls() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db);
+    run(&mut s, "CREATE FUNCTION c(int4, int4) RETURNS int4 LANGUAGE plpgsql IMMUTABLE STRICT AS $$
+            BEGIN
+                IF $1 = 100 OR $2 = 100 THEN RAISE 'compared'; END IF;
+                RETURN btint4cmp($1, $2);
+            END $$;
+        CREATE OPERATOR CLASS o FOR TYPE int4 USING btree AS OPERATOR 1 <, FUNCTION 1 c(int4, int4);
+        CREATE TABLE t (v int4); CREATE INDEX ON t (v o);
+        INSERT INTO t SELECT NULL FROM generate_series(1, 300); INSERT INTO t VALUES (1)");
+    assert_eq!(failure(&mut s, "INSERT INTO t VALUES (100)").0, "P0001");
+}

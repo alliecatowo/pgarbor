@@ -82,10 +82,14 @@ fn store(ex: &mut Executor, idx: &IndexDesc, rowid: u64, row: &[Datum], keys: &[
     }
 }
 
-/// How many entries [`probe`] compares a new key with.
+/// How many entries [`probe`] looks among for the search path of a new key, so that a write costs the same
+/// however large the index is.
+const PROBE_ENTRIES: usize = 64;
+
 /// Call the comparison function on a new key, so that a key it rejects fails the write, as descending
 /// PostgreSQL's tree does. A unique index compares every entry ([`find_equal`]); another one compares
-/// those a binary search for the new entry's place visits, as PostgreSQL does on a tree of one page.
+/// those a binary search for the new entry's place visits among the first [`PROBE_ENTRIES`] in row order,
+/// which in an index no larger than that are the ones PostgreSQL visits on a tree of one page.
 fn probe(ex: &mut Executor, idx: &IndexDesc, rowid: u64, keys: &[Datum]) -> Result<()> {
     if (idx.unique && can_conflict(idx, keys)) || keys.first().is_none_or(Datum::is_null) {
         return Ok(());
@@ -94,15 +98,22 @@ fn probe(ex: &mut Executor, idx: &IndexDesc, rowid: u64, keys: &[Datum]) -> Resu
     let upper = prefix_upper_bound(&prefix);
     let mut last: Option<Vec<u8>> = None;
     let mut entries = Vec::new();
+    // Comparing with NULL calls nothing, so NULLs alone are no sample.
+    let mut has_key = false;
     let mut ticks = 0u32;
     loop {
         let lower = last.as_deref().map_or(Bound::Included(&prefix[..]), Bound::Excluded);
-        let batch = ex.txn().latest_scan_vec(lower, upper.as_deref().map_or(Bound::Unbounded, Bound::Excluded), SCAN_BATCH)?;
+        let batch = ex.txn().latest_scan_vec(lower, upper.as_deref().map_or(Bound::Unbounded, Bound::Excluded), PROBE_ENTRIES)?;
         for (_, value) in &batch {
             ex.tick(&mut ticks)?;
-            entries.push(decode(value)?);
+            let entry = decode(value)?;
+            let keyed = entry.keys.first().is_some_and(|k| !k.is_null());
+            if entries.len() < PROBE_ENTRIES || (keyed && !has_key) {
+                has_key |= keyed;
+                entries.push(entry);
+            }
         }
-        if batch.len() < SCAN_BATCH {
+        if batch.len() < PROBE_ENTRIES || (entries.len() >= PROBE_ENTRIES && has_key) {
             break;
         }
         last = batch.into_iter().last().map(|(k, _)| k);
