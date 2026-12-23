@@ -286,3 +286,14 @@ fn copy_to_refuses_a_null_marker_the_encoding_lacks() {
         assert_eq!(error(&mut s, &sql).0, "22P05", "{format}");
     }
 }
+
+#[test]
+fn a_binary_name_is_limited_by_its_bytes_in_the_database() {
+    let db = Database::in_memory().unwrap();
+    let mut s = latin(&db, "l1", "LATIN1");
+    // The database is known to the session from the start of a transaction, as at Bind.
+    execute(&mut s, "BEGIN");
+    let name = "\u{e9}".repeat(32);
+    let got = s.decode_param(TypeId::of(oids::NAME), Some(name.as_bytes()), FormatCode::Binary).unwrap();
+    assert_eq!(got, Datum::Text(name));
+}
