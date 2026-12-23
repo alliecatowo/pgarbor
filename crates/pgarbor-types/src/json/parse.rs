@@ -245,7 +245,7 @@ fn syntax_error(detail: String) -> PgError {
 }
 
 /// PG's default `max_stack_depth`, in kB, for entry points that have no session.
-const DEFAULT_STACK_DEPTH_KB: u32 = 2048;
+pub(crate) const DEFAULT_STACK_DEPTH_KB: u32 = 2048;
 
 fn depth_error(stack_kb: u32) -> PgError {
     PgError::new(SqlState::STATEMENT_TOO_COMPLEX, "stack depth limit exceeded").with_hint(format!(
