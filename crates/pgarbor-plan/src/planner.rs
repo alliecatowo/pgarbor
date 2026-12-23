@@ -594,7 +594,6 @@ fn plan_subquery_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalSca
     let restricted = push_into_subquery(st, (lp.level, scan.rt_index), &mut scan_quals, child_lp)?;
     let child_lp = restricted.as_ref().unwrap_or(child_lp);
     let mut child = plan_logical(st, child_lp)?;
-    apply_run_conditions(st, scan.rt_index, &mut scan_quals, child_lp, &mut child)?;
     if child.vars.len() != child.width() || child.vars.len() != lp.out.len() {
         return Err(PgError::internal("sub-query plan output does not match its range entry"));
     }
@@ -636,7 +635,7 @@ fn plan_subquery_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalSca
     let rows = node.est.rows * cost::selectivity(&predicate)?;
     let f_est = cost::cost_node("filter", rows, node.est.width, &[node.est])?;
     let (vars, ordering, out, level) = (node.vars.clone(), node.ordering.clone(), node.out.clone(), lp.level);
-    let mut filtered = st.new_node(NodeKind::Filter(Box::new(FilterNode { input: node, predicate, run_condition: false })), out);
+    let mut filtered = st.new_node(NodeKind::Filter(Box::new(FilterNode { input: node, predicate})), out);
     filtered.level = level;
     filtered.vars = vars;
     filtered.ordering = ordering;
@@ -805,131 +804,6 @@ fn restrict(st: &mut PlannerState, plan: &mut LogicalPlan, quals: Vec<BoundExpr>
     }
 }
 
-/// Conditions that compare a window function's result with a constant in the direction in which the function moves
-/// become the run condition of its `WindowAgg` (PG `find_window_run_conditions`): once false it stays so for the rest of
-/// the partition. Only the topmost `WindowAgg` takes them here, where the condition can filter its rows.
-fn apply_run_conditions(
-    st: &mut PlannerState,
-    rt_index: u32,
-    quals: &mut Vec<BoundExpr>,
-    logical: &LogicalPlan,
-    plan: &mut PlanNode,
-) -> Result<()> {
-    let LogicalNode::Project(project) = &logical.node else { return Ok(()) };
-    let LogicalNode::Window(window) = &project.input.node else { return Ok(()) };
-    let NodeKind::Project(targets) = &mut plan.kind else { return Ok(()) };
-    if !matches!(targets.input.kind, NodeKind::WindowAgg(_)) {
-        return Ok(());
-    }
-    let mut run = Vec::new();
-    let mut kept = Vec::with_capacity(quals.len());
-    for q in std::mem::take(quals) {
-        match run_condition(st, rt_index, project, window, &q)? {
-            Some((condition, decides)) => {
-                run.push(condition);
-                if !decides {
-                    kept.push(q);
-                }
-            }
-            None => kept.push(q),
-        }
-    }
-    *quals = kept;
-    let Some(predicate) = qual_order::filter(st, run) else { return Ok(()) };
-    let input = targets.input.clone();
-    let (vars, ordering, out, level, est) = (input.vars.clone(), input.ordering.clone(), input.out.clone(), input.level, input.est);
-    let filter = FilterNode { input, predicate, run_condition: true };
-    let mut node = st.new_node(NodeKind::Filter(Box::new(filter)), out);
-    (node.level, node.vars, node.ordering, node.est) = (level, vars, ordering, est);
-    targets.input = node;
-    Ok(())
-}
-
-/// Whether a count over a frame with this exclusion still moves one way: leaving rows out can lower it again, except
-/// that one row at most is taken from a count of every row.
-fn counts_on(exclusion: FrameExclusion, every_row: bool) -> bool {
-    exclusion == FrameExclusion::NoOthers || (exclusion == FrameExclusion::CurrentRow && every_row)
-}
-
-/// The run condition that `q` gives, and whether it says all that `q` says.
-fn run_condition(
-    st: &PlannerState,
-    rt_index: u32,
-    project: &LogicalProject,
-    window: &LogicalWindow,
-    q: &BoundExpr,
-) -> Result<Option<(BoundExpr, bool)>> {
-    let ExprKind::Op(op) = &q.kind else { return Ok(None) };
-    let [left, right] = op.args.as_slice() else { return Ok(None) };
-    if !matches!(op.op.name.as_str(), "<" | "<=" | "=" | ">=" | ">") || op.op.op >= FIRST_NORMAL_OID {
-        return Ok(None);
-    }
-    let value = |e: &BoundExpr| match &e.kind {
-        ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == rt_index => {
-            let slot = usize::try_from(c.attnum).ok()?.checked_sub(1)?;
-            project.exprs.get(slot).filter(|value| window.funcs.contains(value))
-        }
-        _ => None,
-    };
-    let constant = |e: &BoundExpr| matches!(e.kind, ExprKind::Const(_) | ExprKind::Param(_));
-    let (call, on_left) = match (value(left), value(right)) {
-        (Some(call), None) if constant(right) => (call, true),
-        (None, Some(call)) if constant(left) => (call, false),
-        _ => return Ok(None),
-    };
-    let ExprKind::WindowFunc(wf) = &call.kind else { return Ok(None) };
-    let volatile = wf.args.iter().chain(wf.filter.as_deref()).any(crate::cte::expr_volatile);
-    if wf.func >= FIRST_NORMAL_OID || volatile {
-        return Ok(None);
-    }
-    let (rises, falls) = match wf.name.as_str() {
-        "row_number" | "rank" | "dense_rank" | "percent_rank" | "cume_dist" | "ntile" if !wf.is_agg => (true, false),
-        "count" if wf.is_agg && wf.args.iter().any(BoundExpr::contains_sublink) => return Ok(None),
-        // Rows left out of the frame can lower a count again, except where every row counts.
-        "count" if wf.is_agg && !counts_on(window.exclusion, wf.star && wf.filter.is_none()) => {
-            return Ok(None);
-        }
-        "count" if wf.is_agg && window.order_by.is_empty() && window.units != FrameUnits::Rows => (true, true),
-        "count" if wf.is_agg => (
-            matches!(window.start, FrameBound::UnboundedPreceding),
-            matches!(window.end, FrameBound::UnboundedFollowing),
-        ),
-        _ => return Ok(None),
-    };
-    let mut args = vec![left.clone(), right.clone()];
-    if let Some(arg) = args.get_mut(usize::from(!on_left)) {
-        *arg = call.clone();
-    }
-    let condition = |op: OpRef, args| BoundExpr { kind: ExprKind::Op(Box::new(OpExpr { op, args })), ..q.clone() };
-    if rises && falls {
-        return Ok(Some((condition(op.op.clone(), args), true)));
-    }
-    // Written with the function on the left: whether the condition bounds it from above.
-    let above = match op.op.name.as_str() {
-        "<" | "<=" => Some(on_left),
-        ">" | ">=" => Some(!on_left),
-        _ => None,
-    };
-    match above {
-        Some(above) if (above && rises) || (!above && falls) => Ok(Some((condition(op.op.clone(), args), true))),
-        Some(_) => Ok(None),
-        None => {
-            // An equality stops the window where the function has passed the value.
-            let name = if rises == on_left { "<=" } else { ">=" };
-            let (Some(left), Some(right)) = (args.first().map(|a| a.ty.oid), args.get(1).map(|a| a.ty.oid)) else {
-                return Ok(None);
-            };
-            let found = resolve_builtin_operator(st.ctx.env, name, Some(left), right)?;
-            if found.left != Some(left) || found.right != right {
-                return Ok(None);
-            }
-            let bound = OpRef { op: found.oid, proc: found.proc, name: name.to_string(), ..op.op.clone() };
-            Ok(Some((condition(bound, args), false)))
-        }
-    }
-}
-
-/// Residual filter (module docs, `Filter`).
 fn plan_filter(st: &mut PlannerState, f: &LogicalFilter) -> Result<PlanNode> {
     let child = plan_logical(st, &f.input)?;
     let mut quals = Vec::with_capacity(f.quals.len());
@@ -952,7 +826,7 @@ fn plan_filter(st: &mut PlannerState, f: &LogicalFilter) -> Result<PlanNode> {
     let vars = child.vars.clone();
     let ordering = child.ordering.clone();
     let out = child.out.clone();
-    let mut node = st.new_node(NodeKind::Filter(Box::new(FilterNode { input: child, predicate, run_condition: false })), out);
+    let mut node = st.new_node(NodeKind::Filter(Box::new(FilterNode { input: child, predicate})), out);
     node.vars = vars;
     node.ordering = ordering;
     node.est = est;

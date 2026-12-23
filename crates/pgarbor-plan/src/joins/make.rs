@@ -231,7 +231,7 @@ impl Search<'_> {
         (node.vars, node.est) = (layout.0, estimate(path));
         let Some(predicate) = crate::qual_order::filter(st, above) else { return node };
         let of = (node.out.clone(), node.vars.clone(), node.est);
-        let mut node = st.new_node(NodeKind::Filter(Box::new(FilterNode { input: node, predicate, run_condition: false })), of.0);
+        let mut node = st.new_node(NodeKind::Filter(Box::new(FilterNode { input: node, predicate })), of.0);
         (node.vars, node.est) = (of.1, of.2);
         node
     }

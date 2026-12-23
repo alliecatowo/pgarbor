@@ -1014,7 +1014,6 @@ fn owned_subplan_refs(node: &PlanNode) -> Vec<SubPlanRef> {
 #[derive(Default)]
 struct Pending {
     filters: Vec<(BoundExpr, u32)>,
-    run_conditions: Vec<(BoundExpr, u32)>,
     output: Option<(Vec<BoundExpr>, u32)>,
     scans: Vec<HiddenScan>,
     /// The node is the target list of a sub-select that is part of the query around it. The nodes there compute it.
@@ -1187,8 +1186,7 @@ fn ann(
     let drops_junk = drops_junk(node);
     let given = match &mut node.kind {
         NodeKind::Filter(f) => {
-            let conditions = if f.run_condition { &mut pend.run_conditions } else { &mut pend.filters };
-            conditions.push((f.predicate.clone(), terms_level(&f.input)));
+            pend.filters.push((f.predicate.clone(), terms_level(&f.input)));
             ann(st, &mut f.input, pend, outer, visited)?
         }
         NodeKind::BindCtes(b) => {
@@ -1571,11 +1569,6 @@ fn node_props(
         }
         NodeKind::WindowAgg(w) => {
             props.push(prop_text("Window", window_text(st, w, sc_up)?));
-            if let Some((_, level)) = pend.run_conditions.first() {
-                let all = BoundExpr::and_all(pend.run_conditions.iter().map(|(e, _)| e.clone()).collect());
-                let scope = Scope { level: *level, ..sc_up };
-                props.push(prop_text("Run Condition", render_with_windows(st, &all, scope, windows.to_vec())?));
-            }
             push_filter(st, &mut props, "Filter", None, pend_all, sc_up)?;
         }
         NodeKind::Memoize(m) => {
@@ -1946,7 +1939,7 @@ mod tests {
 
     #[test]
     fn filter_label_is_the_child_label() {
-        let filter = FilterNode { input: seq("t", "t"), predicate: BoundExpr::bool_const(true), run_condition: false };
+        let filter = FilterNode { input: seq("t", "t"), predicate: BoundExpr::bool_const(true) };
         let node = PlanNode::new(NodeKind::Filter(Box::new(filter)), Vec::new());
         assert_eq!(node_label(&node, false).unwrap(), "Seq Scan on t");
     }

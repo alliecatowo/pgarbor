@@ -46,9 +46,10 @@ fn conditions_on_a_sub_select_under_a_window() {
         plan.iter().map(|line| line.trim()).collect::<Vec<_>>(),
         [
             "Subquery Scan on s",
+            // PostgreSQL ends each partition early by a `Run Condition`, which is not built: what is shown is what runs.
+            "Filter: (s.r < 3)",
             "->  WindowAgg",
             "Window: w1 AS (PARTITION BY e.d ORDER BY e.n ROWS UNBOUNDED PRECEDING)",
-            "Run Condition: (row_number() OVER w1 < 3)",
             "->  Sort",
             "Sort Key: e.d, e.n",
             "->  Seq Scan on e",
