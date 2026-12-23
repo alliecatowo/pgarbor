@@ -221,3 +221,21 @@ fn extension_update_fails_for_a_renamed_script_function() {
     );
     assert_eq!(rows(&mut s, "SELECT extversion FROM pg_extension WHERE extname = 'btree_gist'"), vec![vec![text("1.5")]]);
 }
+
+/// PostgreSQL 18.6: the `pg_inherits` row of a parent that stays is not written again.
+#[test]
+fn each_inheritance_parent_keeps_its_own_row_version() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    for sql in ["CREATE TABLE p1 (a int)", "CREATE TABLE p2 (b int)", "CREATE TABLE ch () INHERITS (p1, p2)"] {
+        execute(&mut s, sql);
+    }
+    let first = "SELECT xmin::text FROM pg_inherits WHERE inhparent = 'p1'::regclass";
+    let before = rows(&mut s, first);
+    execute(&mut s, "ALTER TABLE ch NO INHERIT p2");
+    assert_eq!(rows(&mut s, first), before);
+    execute(&mut s, "ALTER TABLE ch INHERIT p2");
+    assert_eq!(rows(&mut s, first), before);
+    let second = "SELECT xmin::text FROM pg_inherits WHERE inhparent = 'p2'::regclass";
+    assert_ne!(rows(&mut s, second), before);
+}

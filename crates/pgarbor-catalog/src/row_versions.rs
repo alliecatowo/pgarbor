@@ -34,12 +34,12 @@ pub const BOOTSTRAP: RowVersion = RowVersion { xmin: 1, cid: 0 };
 pub const FROZEN: RowVersion = RowVersion { xmin: FROZEN_XID, cid: 0 };
 
 /// Parts of an object. A positive number below [`DEFAULT`] is the `attnum` of a column, and one from
-/// [`FIRST_NORMAL_OID`] is the OID of a policy, a rule, an enum label or a member of an operator family.
+/// [`FIRST_NORMAL_OID`] is the OID of a policy, a rule, an enum label, a member of an operator family or
+/// a parent (for its `pg_inherits` row).
 const MAIN: u32 = 0;
 /// Plus the `attnum`: the default of a column.
 const DEFAULT: u32 = 0x1000;
 const ROW_TYPE: u32 = 0x2001;
-const INHERITS: u32 = 0x2002;
 const VIEW_RULE: u32 = 0x2003;
 const INDEX_ROW: u32 = 0x2004;
 const SEQUENCE_ROW: u32 = 0x2005;
@@ -173,7 +173,12 @@ fn changed_parts(old: &CatalogObject, new: &CatalogObject, members: &mut Vec<Oid
                 note(r.oid, old.rules.iter().find(|o| o.oid == r.oid) != Some(r));
             }
             note(ROW_TYPE, (&old.name, old.namespace, old.owner) != (&new.name, new.namespace, new.owner));
-            note(INHERITS, old.inherits != new.inherits);
+            // Each parent has a `pg_inherits` row of its own.
+            let before = crate::txn::parents(old);
+            for p in crate::txn::parents(new) {
+                members.push(p);
+                note(p, !before.contains(&p));
+            }
             note(VIEW_RULE, old.view.as_ref().map(|v| &v.query) != new.view.as_ref().map(|v| &v.query));
             let foreign = |r: &Relation| r.foreign.as_ref().map(|f| (f.server, f.options.clone()));
             note(FOREIGN_TABLE, foreign(old) != foreign(new));
@@ -187,6 +192,10 @@ fn changed_parts(old: &CatalogObject, new: &CatalogObject, members: &mut Vec<Oid
             note(TOAST_ROW, stored || old.options != new.options);
         }
         (CatalogObject::Index(old), CatalogObject::Index(new)) => {
+            if new.parent != 0 {
+                members.push(new.parent);
+                note(new.parent, old.parent != new.parent);
+            }
             for (i, key) in new.keys.iter().enumerate() {
                 note(i as u32 + 1, old.keys.get(i) != Some(key));
             }
@@ -326,7 +335,7 @@ impl<'a> RowVersions<'a> {
             relid::PG_ATTRDEF => self.object(oid(1)?, DEFAULT + column(2)),
             relid::PG_INDEX => self.object(oid(0)?, INDEX_ROW),
             relid::PG_SEQUENCE => self.object(oid(0)?, SEQUENCE_ROW),
-            relid::PG_INHERITS => self.object(oid(0)?, INHERITS),
+            relid::PG_INHERITS => self.object(oid(0)?, oid(1)?),
             relid::PG_FOREIGN_TABLE => self.object(oid(0)?, FOREIGN_TABLE),
             relid::PG_ENUM => self.object(oid(1)?, oid(0)?),
             relid::PG_AMOP | relid::PG_AMPROC => self.object(oid(1)?, oid(0)?),
