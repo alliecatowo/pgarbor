@@ -453,7 +453,7 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
     // Naming a schema needs USAGE on it (PG `LookupExplicitNamespace`); a stored view or rule
     // was checked when it was defined.
     if let Some(schema) = qn.schema.as_deref() {
-        if b.expanding_views.is_empty() && b.check_as.is_none() && !matches!(schema, "pg_catalog" | "information_schema") {
+        if b.expanding_views.is_empty() && b.check_as.is_none() {
             match env.namespace_for_use(schema) {
                 Err(e) if e.sqlstate == SqlState::INSUFFICIENT_PRIVILEGE => return Err(at(e, pos)),
                 _ => {}
@@ -478,9 +478,6 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
     // definition is for pg_get_viewdef only (vrel/mod.rs).
     if rel.kind == RelKind::View && !rel.is_virtual() && !b.storing_definition {
         return expand_view(b, rel, alias_name, alias, pos);
-    }
-    if rel.kind == RelKind::Toast {
-        return Err(at(PgError::unimplemented("CAT-49", "reading the chunks of a TOAST table"), pos));
     }
     if rel.kind == RelKind::CompositeType {
         let e = PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("cannot open relation \"{}\"", qn.name))
@@ -1177,12 +1174,30 @@ fn bind_rows_from(
     }
     let nfuncs = members.len();
     for (func, defs) in members {
-        let qn = b.qual(&func.name)?;
-        check_database(b, &qn)?;
+        let wrapped = match &func.args {
+            FunctionArguments::List(list) if is_marker_name(&func.name, crate::parser_from_expr::FROM_EXPR_MARKER) => {
+                match list.args.as_slice() {
+                    [FunctionArg::Unnamed(FunctionArgExpr::Expr(e))] => Some(e),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let (name, mut call) = match wrapped {
+            // `CAST`, `TRIM`, .. as a member: named as for a lone item of that form.
+            Some(e) => {
+                let name = super::target::figure_colname(b, e)?;
+                (name, super::expr::bind_expr(b, e, ExprCtx::function_in_from())?)
+            }
+            None => {
+                let qn = b.qual(&func.name)?;
+                check_database(b, &qn)?;
+                (qn.name, expr_func::bind_function_call(b, &func, ExprCtx::function_in_from())?)
+            }
+        };
         if first_name.is_none() {
-            first_name = Some(qn.name.clone());
+            first_name = Some(name.clone());
         }
-        let mut call = expr_func::bind_function_call(b, &func, ExprCtx::function_in_from())?;
         let func_oid = match &call.kind {
             ExprKind::FuncCall(fc) => Some(fc.func),
             _ => None,
@@ -1209,7 +1224,7 @@ fn bind_rows_from(
                 let ty = types::resolve_data_type(b, dt, None)?.id;
                 cols.push(RangeColumn { name: col_name, ty, dropped: false });
             }
-            describe_json_record(b, &qn.name, &mut call, &cols)?;
+            describe_json_record(b, &name, &mut call, &cols)?;
             cols
         } else if composite {
             if !defs.is_empty() {
@@ -1229,7 +1244,7 @@ fn bind_rows_from(
             }
             let col_name = single_out_name(b, func_oid).unwrap_or_else(|| match (&table_alias, nfuncs) {
                 (Some(a), 1) => a.clone(),
-                _ => qn.name.clone(),
+                _ => name.clone(),
             });
             vec![RangeColumn { name: col_name, ty: ret, dropped: false }]
         };

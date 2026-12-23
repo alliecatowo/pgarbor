@@ -69,6 +69,14 @@ pub trait ExecTxn: KvWrite {
     fn next_txn_id(&self) -> u64 {
         self.txn_id() + 1
     }
+    /// Durable end of the database's commit log in bytes (`Container::commit_position`), which
+    /// `pg_current_wal_lsn()` reports. `None` for a view that is not backed by a database file.
+    fn commit_position(&self) -> Option<u64> {
+        None
+    }
+    /// Rows with long values were written: builds that do not know their header must refuse the file.
+    /// Nothing to do for a view that is not backed by a database file.
+    fn note_long_values(&mut self) {}
     /// Isolation level of the transaction.
     fn isolation(&self) -> IsolationLevel;
     fn is_read_only(&self) -> bool;
@@ -414,6 +422,12 @@ impl ExecTxn for TxnKv<'_> {
     }
     fn next_txn_id(&self) -> u64 {
         self.txn().engine().peek_next_txn_id()
+    }
+    fn commit_position(&self) -> Option<u64> {
+        Some(self.txn().engine().container().commit_position())
+    }
+    fn note_long_values(&mut self) {
+        self.txn().engine().container().require_feature(pgarbor_core::FEATURE_LONG_VALUES);
     }
     fn isolation(&self) -> IsolationLevel {
         self.txn().isolation()

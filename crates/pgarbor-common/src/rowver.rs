@@ -22,6 +22,26 @@ const FLAG_SLOT: u8 = 4;
 const FLAG_MOVED: u8 = 0x10;
 const FLAG_ROOT: u8 = 0x40;
 const FLAGS: u8 = FLAG_CID | FLAG_XMAX | FLAG_SLOT | FLAG_MOVED | FLAG_ROOT;
+/// Marker of a header that ends with the [`LongValue`]s of the row.
+const MARKER_VALUES: u8 = 0x88;
+
+/// What is remembered of a value that may be stored outside its row: PostgreSQL decides that when it
+/// writes the row, so later changes of the column do not matter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LongValue {
+    pub attnum: u16,
+    /// Its `chunk_id` in the TOAST table. An UPDATE that does not change the value keeps it.
+    pub id: u32,
+    /// `attstorage`: `x`, `e` or `m`.
+    pub storage: u8,
+    /// Compressed with LZ4 if at all, not with PGLZ.
+    pub lz4: bool,
+    /// The row was handed this value compressed, and it stays so (PostgreSQL copies the compressed
+    /// bytes of an unchanged value).
+    pub compressed: bool,
+}
+
+const STORAGES: [u8; 3] = [b'x', b'e', b'm'];
 
 /// The header of one row version.
 // CONTRACT
@@ -57,6 +77,11 @@ impl RowHeader {
 
     /// Append the encoded header; the tuple bytes follow it.
     pub fn encode(&self, rowid: u64, out: &mut Vec<u8>) {
+        self.encode_with(rowid, &[], out);
+    }
+
+    /// [`RowHeader::encode`] of a row with long values.
+    pub fn encode_with(&self, rowid: u64, values: &[LongValue], out: &mut Vec<u8>) {
         let mut flags = 0;
         for (flag, present) in [
             (FLAG_CID, self.cid != 0),
@@ -69,7 +94,7 @@ impl RowHeader {
                 flags |= flag;
             }
         }
-        out.push(MARKER | flags);
+        out.push(if values.is_empty() { MARKER } else { MARKER_VALUES } | flags);
         put_varint(out, self.xmin);
         if flags & FLAG_CID != 0 {
             put_varint(out, u64::from(self.cid));
@@ -83,11 +108,43 @@ impl RowHeader {
         if flags & FLAG_ROOT != 0 {
             put_varint(out, zigzag(self.root, self.slot));
         }
+        if !values.is_empty() {
+            put_varint(out, values.len() as u64);
+            for v in values {
+                let storage = STORAGES.iter().position(|s| *s == v.storage).unwrap_or(0) as u64;
+                put_varint(out, u64::from(v.attnum));
+                put_varint(out, u64::from(v.id) << 4 | u64::from(v.compressed) << 3 | storage << 1 | u64::from(v.lz4));
+            }
+        }
     }
 
     /// Header and tuple bytes of the stored value of row `rowid`.
     pub fn split(rowid: u64, value: &[u8]) -> Result<(RowHeader, &[u8])> {
-        let Some((flags, mut rest)) = marker(value) else { return Ok((RowHeader::frozen(rowid), value)) };
+        let (header, mut rest, long) = RowHeader::fields(rowid, value)?;
+        for _ in 0..long {
+            (take_varint(&mut rest)?, take_varint(&mut rest)?);
+        }
+        Ok((header, rest))
+    }
+
+    /// What is remembered of the long values of a stored row; nothing for a short row, and for one
+    /// written before they were remembered.
+    pub fn long_values(value: &[u8]) -> Result<Vec<LongValue>> {
+        let (_, mut rest, long) = RowHeader::fields(0, value)?;
+        let mut values = Vec::new();
+        for _ in 0..long {
+            let attnum = u16::try_from(take_varint(&mut rest)?).map_err(|_| bad())?;
+            let packed = take_varint(&mut rest)?;
+            let id = u32::try_from(packed >> 4).map_err(|_| bad())?;
+            let storage = *STORAGES.get((packed >> 1 & 3) as usize).ok_or_else(bad)?;
+            values.push(LongValue { attnum, id, storage, lz4: packed & 1 != 0, compressed: packed & 8 != 0 });
+        }
+        Ok(values)
+    }
+
+    /// The header without its long values, what follows, and their number.
+    fn fields(rowid: u64, value: &[u8]) -> Result<(RowHeader, &[u8], u64)> {
+        let Some((flags, has_values, mut rest)) = marker(value) else { return Ok((RowHeader::frozen(rowid), value, 0)) };
         let mut header = RowHeader::new(take_varint(&mut rest)?, 0, rowid);
         header.moved = flags & FLAG_MOVED != 0;
         if flags & FLAG_CID != 0 {
@@ -100,7 +157,8 @@ impl RowHeader {
             header.slot = unzigzag(take_varint(&mut rest)?, rowid);
         }
         header.root = if flags & FLAG_ROOT != 0 { unzigzag(take_varint(&mut rest)?, header.slot) } else { header.slot };
-        Ok((header, rest))
+        let long = if has_values { take_varint(&mut rest)? } else { 0 };
+        Ok((header, rest, long))
     }
 
     /// The tuple bytes of a stored value: what the row holds, whoever wrote it.
@@ -109,8 +167,8 @@ impl RowHeader {
     }
 }
 
-/// Longest header [`RowHeader::encode`] writes.
-pub const MAX_HEADER: u64 = 1 + 10 + 5 + 10 + 10 + 10;
+/// Longest header [`RowHeader::encode_with`] writes, for the most columns a table can have.
+pub const MAX_HEADER: u64 = 1 + 10 + 5 + 10 + 10 + 10 + 2 + 1600 * (2 + 6);
 
 /// `to - from`, small numbers first whatever their sign.
 fn zigzag(to: u64, from: u64) -> u64 {
@@ -211,16 +269,19 @@ pub fn is_version_key(key: &[u8]) -> bool {
     [SLOT_COUNTER, POSITION, VACATED].iter().any(|prefix| key.starts_with(prefix))
 }
 
-fn marker(value: &[u8]) -> Option<(u8, &[u8])> {
+/// The flags of the header, whether it has long values, and what follows the marker.
+fn marker(value: &[u8]) -> Option<(u8, bool, &[u8])> {
     let (first, rest) = value.split_first()?;
-    (first & !FLAGS == MARKER).then_some((first & FLAGS, rest))
+    let kind = first & !FLAGS;
+    (kind == MARKER || kind == MARKER_VALUES).then_some((first & FLAGS, kind == MARKER_VALUES, rest))
 }
 
 fn bad() -> PgError {
     PgError::corruption("invalid row version header")
 }
 
-fn put_varint(out: &mut Vec<u8>, mut v: u64) {
+/// Append `v` in groups of 7 bits, the lowest first.
+pub fn put_varint(out: &mut Vec<u8>, mut v: u64) {
     while v >= 0x80 {
         out.push(v as u8 | 0x80);
         v >>= 7;
@@ -228,7 +289,8 @@ fn put_varint(out: &mut Vec<u8>, mut v: u64) {
     out.push(v as u8);
 }
 
-fn take_varint(rest: &mut &[u8]) -> Result<u64> {
+/// Read what [`put_varint`] wrote and move `rest` behind it.
+pub fn take_varint(rest: &mut &[u8]) -> Result<u64> {
     let mut v = 0u64;
     for shift in (0..64).step_by(7) {
         let (byte, tail) = rest.split_first().ok_or_else(bad)?;
@@ -248,6 +310,28 @@ fn take_varint(rest: &mut &[u8]) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_values_follow_the_header() -> Result<()> {
+        let header = RowHeader { moved: true, ..RowHeader::new(3, 1, 9) };
+        let values = [
+            LongValue { attnum: 2, id: 16384, storage: b'x', lz4: false, compressed: false },
+            LongValue { attnum: 1600, id: u32::MAX, storage: b'm', lz4: true, compressed: true },
+            LongValue { attnum: 3, id: 1, storage: b'e', lz4: false, compressed: false },
+        ];
+        let mut stored = Vec::new();
+        header.encode_with(7, &values, &mut stored);
+        stored.extend_from_slice(&[1, 2, 3]);
+        assert_eq!(RowHeader::split(7, &stored)?, (header, &[1u8, 2, 3][..]));
+        assert_eq!(RowHeader::long_values(&stored)?, values);
+        // Rows of older files, with and without a header.
+        assert_eq!(RowHeader::long_values(&[1, 2, 3])?, []);
+        let mut plain = Vec::new();
+        header.encode(7, &mut plain);
+        assert_eq!(RowHeader::long_values(&plain)?, []);
+        assert!(RowHeader::split(7, &stored[..stored.len() - 5]).is_err());
+        Ok(())
+    }
 
     #[test]
     fn headers_round_trip() -> Result<()> {

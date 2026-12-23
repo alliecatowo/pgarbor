@@ -21,7 +21,12 @@
 - A user base type over a builtin type's I/O code is binary compatible with that type when an
   `internal` function is declared over it.
 
-Not provided: other `contrib` extensions, `btree_gist` before 1.6, `ALTER EXTENSION ... UPDATE` between
-versions, `hstore` subscripting and record conversion, `xpath_table`, `xslt_process`, calling index support
+- `ALTER EXTENSION ... UPDATE [TO version]` goes through `CatalogTxn::plan_extension_update` and
+  `update_extension` like `CREATE EXTENSION`. The object lists of the two versions say what the update scripts add;
+  where a later version changes or drops an object of the earlier one the update returns 0A000.
+  `CatalogTxn::alter_extension` is gone (`check_extension_schema` has the checks of SET SCHEMA).
+- `Control::parallel_from`: the first version whose functions have the parallel marking of the lists.
+
+Not provided: other `contrib` extensions, updates that change or drop objects, `hstore` subscripting and record conversion, `xpath_table`, `xslt_process`, calling index support
 functions, btree indexes on `cube`, and index searches through a btree index on an extension type (the
 index enforces uniqueness only).

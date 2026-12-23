@@ -33,6 +33,8 @@ use pgarbor_core::{LockMode as CoreLockMode, WaitPolicy};
 use pgarbor_sql::ir::{BoundCall, BoundDo, BoundLock, LockMode, MaintenanceKind};
 
 use crate::analyze::sizes::{self, Origin};
+use crate::toast;
+use crate::gist_order;
 use crate::index_method::compared;
 use crate::index_key;
 use crate::txn::kv_scan_vec;
@@ -439,18 +441,26 @@ fn cluster_table(cx: &mut ExecContext, table: Oid, verbose: bool) -> Result<()> 
     Ok(())
 }
 
+/// A row that CLUSTER moves as it is.
+struct ClusteredRow {
+    version: pgarbor_common::RowHeader,
+    values: Vec<pgarbor_common::LongValue>,
+    row: Vec<Datum>,
+}
+
 /// Move the rows of `td` into the order of its btree or point GiST index `index`. Returns the number of rows and
 /// the pages they filled before.
 fn reorder_rows(ex: &mut Executor, td: &tabledesc::TableDesc, index: Oid) -> Result<(usize, u32)> {
     let columns = stored_columns(td);
     let mut layout = HeapLayout::new(100);
-    let mut rows: BTreeMap<u64, (pgarbor_common::RowHeader, Vec<Datum>)> = BTreeMap::new();
+    let mut rows: BTreeMap<u64, ClusteredRow> = BTreeMap::new();
     let mut cursor = rowstore::HeapCursor::new(td.oid);
     let mut ticks = 0u32;
     while let Some((rowid, version, row)) = cursor.next_version(ex, td, None)? {
         ex.tick(&mut ticks)?;
-        layout.place(stored_row(&ex.se().env, &columns, &row)?.0);
-        rows.insert(rowid, (version, row));
+        let values = std::mem::take(&mut cursor.long_values);
+        layout.place(stored_row(&ex.se().env, &toast::columns_as_written(&columns, &values), &row)?.0);
+        rows.insert(rowid, ClusteredRow { version, values, row });
     }
     let found = (rows.len(), layout.pages());
     let slots: Vec<u64> = rows.keys().copied().collect();
@@ -483,9 +493,9 @@ fn reorder_rows(ex: &mut Executor, td: &tabledesc::TableDesc, index: Oid) -> Res
         return Err(PgError::internal(format!("index {index} does not cover every row of relation {}", td.oid)));
     }
     rowstore::start_storage(ex, td.oid)?;
-    for (to, (version, row)) in writes {
+    for (to, r) in writes {
         ex.tick(&mut ticks)?;
-        rowstore::move_row(ex, td, to, *version, row)?;
+        rowstore::move_row(ex, td, to, r.version, &r.values, &r.row)?;
     }
     if moved {
         for idx in &td.indexes {
@@ -528,14 +538,15 @@ fn point_gist_order(
     ex: &mut Executor,
     td: &tabledesc::TableDesc,
     index: Oid,
-    rows: &BTreeMap<u64, (pgarbor_common::RowHeader, Vec<Datum>)>,
+    rows: &BTreeMap<u64, ClusteredRow>,
 ) -> Result<Option<Vec<u64>>> {
     let Some(idx) = td.index(index).filter(|i| i.method == IndexMethod::Gist) else { return Ok(None) };
     if idx.keys.iter().any(|k| k.ty.oid != pgarbor_types::oids::POINT) {
         return Ok(None);
     }
     let mut keyed = Vec::with_capacity(rows.len());
-    for (&rowid, (_, row)) in rows {
+    let mut points: BTreeMap<u64, (f64, f64)> = BTreeMap::new();
+    for (&rowid, ClusteredRow { row, .. }) in rows {
         ex.check_interrupts()?;
         let mut key = Vec::with_capacity(idx.keys.len());
         for k in &idx.keys {
@@ -551,7 +562,10 @@ fn point_gist_order(
             // (is NULL, z-order): NULL sorts after every point.
             key.push(match &value {
                 Datum::Geo(g) => match g.as_ref() {
-                    Geo::Point(p) => (false, z_order(p.x, p.y)),
+                    Geo::Point(p) => {
+                        points.insert(rowid, (p.x, p.y));
+                        (false, gist_order::z_order(p.x, p.y))
+                    }
                     _ => return Err(PgError::internal("point index key of another geometric type")),
                 },
                 _ => (true, 0),
@@ -560,36 +574,15 @@ fn point_gist_order(
         keyed.push((key, rowid));
     }
     keyed.sort();
-    Ok(Some(keyed.into_iter().map(|(_, rowid)| rowid).collect()))
-}
-
-/// Interleave the bits of the two coordinates, each cut to `float4` and mapped to an integer that orders
-/// as the number does (NaN above everything).
-fn z_order(x: f64, y: f64) -> u64 {
-    fn ordered(v: f64) -> u64 {
-        let f = v as f32;
-        let bits = f.to_bits();
-        u64::from(if f.is_nan() {
-            u32::MAX
-        } else if bits & 0x8000_0000 != 0 {
-            !bits
-        } else {
-            bits | 0x8000_0000
-        })
+    let sorted: Vec<u64> = keyed.into_iter().map(|(_, rowid)| rowid).collect();
+    // How PostgreSQL cuts pages is known for an index of the point alone that it builds by sorting.
+    let buffered = ex.se().env.snapshot().index(index).is_some_and(|i| i.options.iter().any(|o| o.eq_ignore_ascii_case("buffering=on")));
+    if idx.keys.len() > 1 || !idx.include.is_empty() || buffered {
+        return Ok(Some(sorted));
     }
-    let spread = |mut v: u64| {
-        for (shift, mask) in [
-            (16, 0x0000_FFFF_0000_FFFF),
-            (8, 0x00FF_00FF_00FF_00FF),
-            (4, 0x0F0F_0F0F_0F0F_0F0F),
-            (2, 0x3333_3333_3333_3333),
-            (1, 0x5555_5555_5555_5555),
-        ] {
-            v = (v | (v << shift)) & mask;
-        }
-        v
-    };
-    spread(ordered(x)) | (spread(ordered(y)) << 1)
+    let keys: Vec<Option<(f64, f64)>> = sorted.iter().map(|rowid| points.get(rowid).copied()).collect();
+    let order = gist_order::scan_order(&keys, &mut || ex.check_interrupts())?;
+    Ok(Some(order.into_iter().filter_map(|i| sorted.get(i).copied()).collect()))
 }
 
 /// The relations `CLUSTER table` rewrites: the table, or the partitions of a partitioned table.

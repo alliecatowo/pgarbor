@@ -797,8 +797,8 @@ fn bind_locking(b: &mut Binder, locks: &[LockClause], site: LockSite<'_>) -> Res
     Ok(out)
 }
 
-/// PG `CheckValidRowMarkRel`: a relation that is row-locked must not be a materialized view or a
-/// sequence (a materialized view may still be referenced without a lock). `of` holds the 1-based
+/// PG `CheckValidRowMarkRel`: a relation that is row-locked must not be a materialized view, a
+/// TOAST table or a sequence (a materialized view may still be referenced without a lock). `of` holds the 1-based
 /// range-table indexes named by `OF`; empty means every relation of the query level is locked.
 fn check_lockable_relations(range_table: &[RangeEntry], of: &[u32]) -> Result<()> {
     for (i, entry) in range_table.iter().enumerate() {
@@ -809,6 +809,7 @@ fn check_lockable_relations(range_table: &[RangeEntry], of: &[u32]) -> Result<()
             let what = match rel_kind {
                 RelKind::MatView => "materialized view",
                 RelKind::Sequence => "sequence",
+                RelKind::Toast => "TOAST relation",
                 _ => continue,
             };
             return Err(PgError::new(

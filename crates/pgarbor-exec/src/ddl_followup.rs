@@ -93,7 +93,13 @@ pub(crate) fn run_followups_by_table(
     // every column change: rewrite each table once (tablecmds.c phase 3), or the USING expressions
     // would be applied again to already converted rows.
     let mut rewritten: Vec<Oid> = Vec::new();
-    for fu in follow_ups {
+    // Every new sequence starts before the first rewrite: the one rewrite of a table draws from the
+    // sequences of all sub-commands (`ADD k serial, ADD l serial`).
+    let creates = |f: &&FollowUp| matches!(f, FollowUp::CreateSequenceState { .. });
+    for fu in follow_ups.iter().filter(creates) {
+        with_executor(&mut *cx, |ex| run_one(ex, fu))?;
+    }
+    for fu in follow_ups.iter().filter(|f| !creates(f)) {
         match fu {
             // These two take the `ExecContext` itself, so they run outside an `Executor`.
             FollowUp::PopulateMatView { relation } => {
@@ -106,7 +112,10 @@ pub(crate) fn run_followups_by_table(
                 rewritten.push(*table);
                 let rw: Vec<ColumnRewrite> =
                     rewrites.iter().filter(|(t, _)| t == table).map(|(_, r)| r.clone()).collect();
-                crate::event_trigger::table_rewrite(&mut *cx)?;
+                // PG's AT_REWRITE_DEFAULT_VAL (2) for an added volatile default or a generated column,
+                // else AT_REWRITE_COLUMN_REWRITE (4): the only other rewrites planned here change a type.
+                let defaults = rw.iter().any(|r| !matches!(r, ColumnRewrite::Using { .. }));
+                crate::event_trigger::table_rewrite(&mut *cx, *table, if defaults { 2 } else { 4 })?;
                 let built = rewrite_table(&mut *cx, *table, &rw)?;
                 sizes::record_rewrite(&mut *cx, *table, &built)?;
             }

@@ -38,7 +38,7 @@
 //! the common path (`run_prepared`) and return its `StatementResult` with the INNER statement's tag
 //! (`EXECUTE` itself has no tag of its own: PG returns the inner command's tag, e.g. `SELECT 1`).
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use pgarbor_plan::context::PlannedSizes;
@@ -120,6 +120,9 @@ pub struct PreparedStore {
     pub(crate) invalidated: bool,
     /// `PREPARE` run by a function, to be stored once the running statement ends.
     pub(crate) queued: RefCell<Vec<BoundPrepare>>,
+    /// Names a function has deallocated, to be removed (before `queued` is stored) once the running
+    /// statement ends.
+    pub(crate) dropped: RefCell<HashSet<String>>,
     /// PL/pgSQL statements analysed so far.
     pub(crate) plpgsql: RefCell<HashMap<PlStatementKey, PlAnalysis>>,
 }
@@ -158,6 +161,7 @@ impl PreparedStore {
         self.named.clear();
         self.unnamed = None;
         self.queued.get_mut().clear();
+        self.dropped.get_mut().clear();
         self.plpgsql.get_mut().clear();
     }
     /// Names of named statements, sorted.
@@ -188,7 +192,7 @@ impl PreparedStore {
 }
 
 /// 26000 `prepared statement "x" does not exist`.
-fn missing_statement(name: &str) -> PgError {
+pub(crate) fn missing_statement(name: &str) -> PgError {
     PgError::new(SqlState::INVALID_SQL_STATEMENT_NAME, format!("prepared statement \"{name}\" does not exist"))
 }
 

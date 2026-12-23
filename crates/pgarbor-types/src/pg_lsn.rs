@@ -59,6 +59,49 @@ fn difference(args: &[Datum], _: &FuncCtx) -> Result<Datum> {
     Ok(Datum::Numeric(Numeric::from_i128(diff)))
 }
 
+/// `wal_segment_size`, which PGArbor cannot change.
+const WAL_SEGMENT_SIZE: u64 = 16 * 1024 * 1024;
+/// Segments that share the middle eight digits of a file name (4 GB of log).
+const SEGMENTS_PER_LOG_ID: u64 = 0x1_0000_0000 / WAL_SEGMENT_SIZE;
+/// The timeline of the server. Only a recovery to a point in time or a promotion starts another one,
+/// and PGArbor has neither.
+const TIMELINE: u32 = 1;
+
+/// Name of the log file that holds the byte at `position`, as `initdb`'s first timeline numbers it.
+fn wal_file_name(position: u64) -> String {
+    let segment = position / WAL_SEGMENT_SIZE;
+    format!("{TIMELINE:08X}{:08X}{:08X}", segment / SEGMENTS_PER_LOG_ID, segment % SEGMENTS_PER_LOG_ID)
+}
+
+fn wal_file_name_offset(args: &[Datum], _: &FuncCtx) -> Result<Datum> {
+    let position = lsn(args, 0)?;
+    let offset = (position % WAL_SEGMENT_SIZE) as i32;
+    Ok(Datum::Record(vec![Datum::text(wal_file_name(position)), Datum::Int4(offset)]))
+}
+
+/// `pg_split_walfile_name`: segment number and timeline of a log file name in either case.
+fn split_wal_file_name(args: &[Datum], _: &FuncCtx) -> Result<Datum> {
+    let name = match args.first() {
+        Some(Datum::Text(name)) => name.as_str(),
+        Some(other) => return Err(type_mismatch("text", other)),
+        None => return Err(PgError::internal("missing WAL file name argument")),
+    };
+    let part = |i: usize| {
+        name.get(i * 8..(i + 1) * 8)
+            .filter(|digits| digits.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|digits| u32::from_str_radix(digits, 16).ok())
+    };
+    let parts = if name.len() == 24 { (part(0), part(1), part(2)) } else { (None, None, None) };
+    let (Some(timeline), Some(log), Some(segment)) = parts else {
+        return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("invalid WAL file name \"{name}\"")));
+    };
+    let number = u64::from(log) * SEGMENTS_PER_LOG_ID + u64::from(segment);
+    Ok(Datum::Record(vec![
+        Datum::Numeric(Numeric::from_i128(i128::from(number))),
+        Datum::Int8(i64::from(timeline)),
+    ]))
+}
+
 pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
     let f: ScalarFn = match proc.prosrc {
         "pg_lsn_eq" => |a, _| Ok(Datum::Bool(lsn(a, 0)? == lsn(a, 1)?)),
@@ -80,6 +123,9 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
         "pg_lsn_mi" | "pg_wal_lsn_diff" => difference,
         "pg_lsn_pli" => |a, _| offset(lsn(a, 0)?, numeric(a, 1)?, false),
         "pg_lsn_mii" => |a, _| offset(lsn(a, 0)?, numeric(a, 1)?, true),
+        "pg_walfile_name" => |a, _| Ok(Datum::text(wal_file_name(lsn(a, 0)?))),
+        "pg_walfile_name_offset" => wal_file_name_offset,
+        "pg_split_walfile_name" => split_wal_file_name,
         "numeric_pg_lsn" => |a, _| from_numeric(numeric(a, 0)?),
         // numeric + pg_lsn is a SQL-language wrapper (empty prosrc).
         "" if proc.oid == 5023 => |a, _| offset(lsn(a, 1)?, numeric(a, 0)?, false),

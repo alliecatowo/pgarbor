@@ -143,6 +143,9 @@ fn seq_state_row(st: SequenceState, start_value: i64) -> SequenceStateRow {
 }
 
 impl pgarbor_catalog::SessionInfo for ExecSessionInfo<'_, '_> {
+    fn notice(&self, notice: PgError) {
+        self.se.notice(notice);
+    }
     fn settings(&self) -> Result<Vec<SettingRow>> {
         self.se.guc.settings()
     }
@@ -171,6 +174,9 @@ impl pgarbor_catalog::SessionInfo for ExecSessionInfo<'_, '_> {
             transform_null_equals: false,
         };
         pgarbor_sql::binder::view_dml::view_updatable_events(&ctx, view, include_triggers, column)
+    }
+    fn pretty_rule(&self, env: &CatalogEnv, table: Oid, rule: &pgarbor_catalog::model::relation::Rule) -> Result<pgarbor_catalog::model::relation::Rule> {
+        pgarbor_sql::rewrite::pretty_rule(env, table, rule)
     }
     fn pretty_viewdef(&self, env: &CatalogEnv, rel: Oid, wrap_column: usize) -> Result<Option<String>> {
         pgarbor_sql::rewrite::pretty_viewdef(env, rel, wrap_column)

@@ -180,6 +180,7 @@ fn write_export(
         ..ExportOptions::default()
     };
     let mut b = ExportBuilder::create(Arc::clone(vfs), tmp, &eo)?;
+    b.require_feature(snap.superblock().feature_flags);
     // 5. Copy the data tree (and snapshot trees; the builder memoizes shared pages).
     let data = b.copy_tree(snap, rec.data_root)?;
     let mut new_rec = BranchRecord::new_active(new_id, &opts.target_name, None, data, CommitSeq(1), now);

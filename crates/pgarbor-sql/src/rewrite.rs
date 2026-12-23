@@ -126,7 +126,7 @@ impl ExprRewriter for SqlExprRewriter {
     }
 
     fn rewrite_rule(&self, table: Oid, rule: &Rule, old: &CatalogEnv, new: &CatalogEnv) -> Result<Rule> {
-        reprint_rule(old, new, table, rule)
+        reprint_rule(old, new, table, rule, DeparseOptions::default())
     }
 }
 
@@ -801,6 +801,12 @@ fn rewrite_view(sql: &str, change: &NameChange, env: &CatalogEnv, deps: &[Object
 /// Parse, bind and deparse a rewritten view query.
 fn bind_view(sql: &str, old_names: &[Option<String>], env: &CatalogEnv, deps: &[ObjectAddress]) -> Result<String> {
     bind_view_with(sql, old_names, env, deps, DeparseOptions::default())
+}
+
+/// `rule` of relation `table` with the texts `pg_get_ruledef(oid, true)` prints.
+pub fn pretty_rule(env: &CatalogEnv, table: Oid, rule: &Rule) -> Result<Rule> {
+    let opts = DeparseOptions { pretty_paren: true, ..DeparseOptions::default() };
+    reprint_rule(env, env, table, rule, opts)
 }
 
 /// `pg_get_viewdef(rel, true)`, or with a wrap column `pg_get_viewdef(rel, wrap_column)`: the stored

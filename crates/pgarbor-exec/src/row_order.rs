@@ -57,6 +57,11 @@ impl StoredRow {
         Ok(StoredRow { rowid, version, value, tuple })
     }
 
+    /// What the row remembers of its long values.
+    pub(crate) fn long_values(&self) -> Result<Vec<pgarbor_common::rowver::LongValue>> {
+        RowHeader::long_values(&self.value)
+    }
+
     pub(crate) fn tuple(&self) -> &[u8] {
         self.value.get(self.tuple..).unwrap_or_default()
     }

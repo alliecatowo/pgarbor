@@ -93,6 +93,8 @@ impl Executor<'_, '_, '_> {
                 XMIN => xid(version.xmin),
                 XMAX => xid(xmax),
                 CMIN | CMAX => Datum::Oid(cid),
+                // Filled in by `toast::add_stored_forms`, which reads the whole row.
+                crate::toast::STORED_FORMS => Datum::Null,
                 _ => Datum::Oid(relid),
             });
         }
@@ -134,6 +136,6 @@ impl Executor<'_, '_, '_> {
 }
 
 /// The `xid` value of a 64-bit transaction id: its low half, as PG shows it.
-fn xid(id: u64) -> Datum {
+pub(crate) fn xid(id: u64) -> Datum {
     Datum::Oid(id as u32)
 }

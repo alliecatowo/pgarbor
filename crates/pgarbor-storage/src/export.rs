@@ -190,6 +190,11 @@ impl ExportBuilder {
         })
     }
 
+    /// Carry the required features of the data copied into the export.
+    pub fn require_feature(&mut self, bits: u64) {
+        self.sb.feature_flags |= bits;
+    }
+
     pub fn dest(&self) -> &Path {
         &self.final_path
     }

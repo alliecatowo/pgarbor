@@ -31,7 +31,8 @@ use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use pgarbor_sql::ir::{BoundExpr, ExprKind, IndexCleanup};
 use pgarbor_types::physical::{
-    btree_pages, max_align, stored_row, typical_width, HeapLayout, StoredColumn, LINE_POINTER, PAGE_HEADER, PAGE_SIZE,
+    btree_pages, chunk_tuples, max_align, stored_row, stored_values, typical_width, HeapLayout, StoredColumn, FULL_CHUNK_TUPLE, LINE_POINTER,
+    PAGE_HEADER, PAGE_SIZE,
 };
 use pgarbor_types::Datum;
 
@@ -39,6 +40,7 @@ use crate::context::ExecContext;
 use crate::rowstore::{row_key, HeapCursor};
 use crate::runtime::{Executor, Runtime};
 use crate::tabledesc::{self, IndexDesc, TableDesc};
+use crate::toast::columns_as_written;
 use crate::txn::kv_scan_vec;
 
 const PREFIX: &[u8; 8] = b"\0\0\0\x03spc:";
@@ -127,18 +129,24 @@ struct DeadRow {
     stubs: u64,
     /// Index entries of dead versions, in each index of the table.
     entries: u64,
-    /// TOAST chunks of dead versions.
+    /// TOAST chunks of dead versions, and the bytes they and their line pointers take.
     chunks: u64,
     /// Index entries of versions that VACUUM left behind on a page the row has since moved off, and
     /// that page. Their line pointers are all that is left there.
     left: u64,
     left_page: u64,
+    chunk_bytes: u64,
+}
+
+/// Bytes a row of a TOAST table takes on its page.
+const fn chunk_space(tuple: usize) -> u64 {
+    (max_align(tuple) + LINE_POINTER) as u64
 }
 
 impl DeadRow {
     fn encode(&self) -> Vec<u8> {
-        let Self { xid, versions, bytes, hole, stubs, entries, chunks, left, left_page } = *self;
-        encode([xid, versions, bytes, hole, stubs, entries, chunks, left, left_page])
+        let Self { xid, versions, bytes, hole, stubs, entries, chunks, chunk_bytes, left, left_page } = *self;
+        encode([xid, versions, bytes, hole, stubs, entries, chunks, left, left_page, chunk_bytes])
     }
 
     fn decode(value: &[u8]) -> Result<DeadRow> {
@@ -153,12 +161,15 @@ impl DeadRow {
             chunks: n.next()?,
             left: 0,
             left_page: 0,
+            chunk_bytes: 0,
         };
-        // Records of older files end before these two.
-        if !n.0.is_empty() {
+        // Records of older files end here or after one of the two later additions.
+        let rest = n.0.iter().filter(|&&byte| byte & 0x80 == 0).count();
+        if rest >= 2 {
             row.left = n.next()?;
             row.left_page = n.next()?;
         }
+        row.chunk_bytes = if n.0.is_empty() { row.chunks.saturating_mul(chunk_space(FULL_CHUNK_TUPLE)) } else { n.next()? };
         n.end()?;
         Ok(row)
     }
@@ -263,7 +274,7 @@ fn put_or_delete(cx: &mut ExecContext, key: &[u8], value: Option<Vec<u8>>) -> Re
 
 /// The row was deleted; `old` is its last stored image.
 pub(crate) fn deleted(ex: &mut Executor, td: &TableDesc, rowid: u64, old: &[Datum]) -> Result<()> {
-    add_version(ex, td, rowid, old, has_entries(td), 0, true)
+    add_version(ex, td, rowid, old, has_entries(td), 0, &|_| true)
 }
 
 /// Whether an index of the table has an entry for each row version.
@@ -272,13 +283,14 @@ fn has_entries(td: &TableDesc) -> bool {
 }
 
 /// What an UPDATE makes of a row.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Update {
     /// The indexes need an entry for the new version wherever it is.
     entry: bool,
     /// Bytes of the new version.
     size: usize,
-    changed: bool,
+    /// Which columns get another value.
+    changed: Vec<bool>,
 }
 
 impl Update {
@@ -287,7 +299,7 @@ impl Update {
         let changed: Vec<bool> = old.iter().zip(new).map(|(a, b)| a != b).collect();
         let entry = td.indexes.iter().any(|i| i.method != IndexMethod::Brin && index_changed(i, &changed));
         let (size, _) = stored_row(&ex.cx.se.env, &stored_columns(td), new)?;
-        Ok(Update { entry, size, changed: changed.contains(&true) })
+        Ok(Update { entry, size, changed })
     }
 
     pub(crate) fn placement(&self) -> crate::rowstore::Placement {
@@ -298,7 +310,7 @@ impl Update {
 
 /// The row was updated in place of `old`, whose version stays on its page.
 pub(crate) fn updated(ex: &mut Executor, td: &TableDesc, rowid: u64, old: &[Datum], update: &Update) -> Result<()> {
-    add_version(ex, td, rowid, old, update.entry, update.size, update.changed)
+    add_version(ex, td, rowid, old, update.entry, update.size, &|i| update.changed.get(i) != Some(&false))
 }
 
 /// Whether the index uses one of these columns: as key, in INCLUDE, in an expression or its predicate.
@@ -317,7 +329,8 @@ pub(crate) fn stored_columns(td: &TableDesc) -> Vec<StoredColumn> {
     td.cols.iter().map(StoredColumn::from).collect()
 }
 
-/// `new_size`: bytes of the version that replaces `old` (0 = none). `new_values`: its TOAST values differ.
+/// `new_size`: bytes of the version that replaces `old` (0 = none). `left`: whether the value of this
+/// column goes with the old version; the new one shares the chunks of the others.
 fn add_version(
     ex: &mut Executor,
     td: &TableDesc,
@@ -325,9 +338,9 @@ fn add_version(
     old: &[Datum],
     entry: bool,
     new_size: usize,
-    new_values: bool,
+    left: &dyn Fn(usize) -> bool,
 ) -> Result<()> {
-    let (size, chunks) = stored_row(&ex.se().env, &stored_columns(td), old)?;
+    let (size, values) = stored_values(&ex.se().env, &stored_columns(td), old)?;
     let key = dead_key(td.oid, rowid);
     let xid = ex.txn().txn_id();
     let mut dead = match ex.txn().get(&key)? {
@@ -344,8 +357,10 @@ fn add_version(
     dead.versions += 1;
     dead.bytes = dead.bytes.saturating_add(max_align(size) as u64);
     dead.entries += u64::from(entry);
-    if new_values {
-        dead.chunks = dead.chunks.saturating_add(chunks);
+    let external = values.iter().enumerate().filter_map(|(i, v)| v.as_ref().filter(|v| v.external.is_some() && left(i)));
+    for chunk in external.flat_map(|v| chunk_tuples(v.size)) {
+        dead.chunks = dead.chunks.saturating_add(1);
+        dead.chunk_bytes = dead.chunk_bytes.saturating_add(chunk_space(chunk));
     }
     // The row is locked, so nobody else writes this key but a VACUUM, which must not wait for us.
     ex.txn().put_fresh(&key, &dead.encode())
@@ -470,6 +485,11 @@ pub(crate) struct Survey {
     compact: HeapLayout,
     is_compact: bool,
     last_rowid: u64,
+    /// The rows of the TOAST table with the dead ones, and the live ones alone.
+    toast: HeapLayout,
+    compact_toast: HeapLayout,
+    /// Pages of the former up to the last live chunk.
+    toast_used: u32,
     found: Found,
 }
 
@@ -481,10 +501,8 @@ struct Found {
     dead_entries: u64,
     live_chunks: u64,
     chunks: u64,
-    /// Chunks up to and including the last live one.
-    live_chunks_end: u64,
-    /// Chunks up to and including the last dead one.
-    dead_chunks_end: u64,
+    /// Toast pages up to and including the last one with a dead chunk.
+    dead_toast_end: u32,
 }
 
 impl Survey {
@@ -518,12 +536,15 @@ impl Survey {
             compact: HeapLayout::new(fillfactor),
             is_compact: true,
             last_rowid: 0,
+            toast: HeapLayout::new(100),
+            compact_toast: HeapLayout::new(100),
+            toast_used: 0,
             found: Found::default(),
         })
     }
 
-    /// The next row, with its tuple size and TOAST chunks.
-    pub(crate) fn row(&mut self, cx: &ExecContext, rowid: u64, size: usize, chunks: u64) -> Result<()> {
+    /// The next row, with its tuple size and the sizes of its values in the TOAST table.
+    pub(crate) fn row(&mut self, cx: &ExecContext, rowid: u64, size: usize, external: &[usize]) -> Result<()> {
         while self.dead.peek(cx)?.is_some_and(|(id, _)| id < rowid) {
             if let Some((id, dead)) = self.dead.next(cx)? {
                 self.place_dead(id, &dead);
@@ -559,10 +580,12 @@ impl Survey {
             }
         }
         self.last_rowid = self.last_rowid.max(rowid);
-        if chunks > 0 {
-            self.found.live_chunks += chunks;
-            self.found.chunks += chunks;
-            self.found.live_chunks_end = self.found.chunks;
+        for chunk in external.iter().copied().flat_map(chunk_tuples) {
+            self.toast.place(chunk);
+            self.compact_toast.place(chunk);
+            self.found.live_chunks += 1;
+            self.found.chunks += 1;
+            self.toast_used = self.toast.pages();
         }
         Ok(())
     }
@@ -588,8 +611,15 @@ impl Survey {
         self.found.dead_rows += dead.versions + dead.stubs;
         self.found.dead_entries += dead.entries;
         self.found.chunks += dead.chunks;
+        // Every value ends with a chunk that is not full: the bytes tell how many are.
+        let (mut bytes, full) = (dead.chunk_bytes, chunk_space(FULL_CHUNK_TUPLE));
+        for later in (0..dead.chunks).rev() {
+            let space = bytes.saturating_sub(later.saturating_mul(chunk_space(1))).min(full);
+            bytes = bytes.saturating_sub(space);
+            self.toast.place((space as usize).saturating_sub(LINE_POINTER));
+        }
         if dead.chunks > 0 {
-            self.found.dead_chunks_end = self.found.chunks;
+            self.found.dead_toast_end = self.toast.pages();
         }
         self.last_rowid = self.last_rowid.max(rowid);
         if dead.left > 0 {
@@ -645,8 +675,6 @@ impl Survey {
         self.runs.iter().for_each(|&(rowid, page)| push_run(&mut runs, rowid, page));
         let found = self.found;
         let old = self.map.as_ref().map(|m| m.toast).unwrap_or_default();
-        let toast_heap = |chunks: u64| u32::try_from(chunks.div_ceil(4)).unwrap_or(u32::MAX);
-        let live_end = toast_heap(found.live_chunks_end);
         Ok(HeapSpace {
             pages: Pages::page(self.pages.used.len()),
             last_live: self.last_live,
@@ -659,14 +687,14 @@ impl Survey {
             compact_pages: self.compact.pages(),
             horizon: self.last_rowid.saturating_add(1),
             toast: ToastSpace {
-                heap: old.heap.max(toast_heap(found.chunks)),
-                used: if found.live_chunks == 0 { 0 } else { old.used.max(live_end) },
+                heap: old.heap.max(self.toast.pages()),
+                used: if found.live_chunks == 0 { 0 } else { old.used.max(self.toast_used) },
                 index: old.index.max(btree_pages(found.chunks, 8)),
                 dead: old.dead,
             },
             compact_toast: ToastSpace {
-                heap: toast_heap(found.live_chunks),
-                used: toast_heap(found.live_chunks),
+                heap: self.compact_toast.pages(),
+                used: self.compact_toast.pages(),
                 index: btree_pages(found.live_chunks, 8),
                 dead: 0,
             },
@@ -692,8 +720,9 @@ pub(crate) fn survey(ex: &mut Executor, td: &TableDesc, mut each: impl FnMut(&Ro
     let mut ticks = 0u32;
     while let Some((rowid, version, row)) = cursor.next_version(ex, td, None)? {
         ex.tick(&mut ticks)?;
-        let (size, chunks) = stored_row(&ex.se().env, &columns, &row)?;
-        survey.row(ex.cx, rowid, size, chunks)?;
+        let written = columns_as_written(&columns, &cursor.long_values);
+        let (size, external) = stored_row(&ex.se().env, &written, &row)?;
+        survey.row(ex.cx, rowid, size, &external)?;
         each(&version, row);
     }
     survey.finish(ex.cx)
@@ -903,8 +932,7 @@ impl HeapSpace {
             toast_pages = self.compact_toast.heap;
             ToastSpace::default()
         } else if what.toast {
-            let dead_end = u32::try_from(self.found.dead_chunks_end.div_ceil(4)).unwrap_or(u32::MAX);
-            let dead = if keep_chunks { self.toast.dead.max(dead_end) } else { 0 };
+            let dead = if keep_chunks { self.toast.dead.max(self.found.dead_toast_end) } else { 0 };
             // A page with a dead line pointer is not empty.
             let used = self.toast.used.max(dead);
             let heap = if what.truncate_toast && worth_truncating(self.toast.heap, used) {
@@ -975,12 +1003,12 @@ impl Vacuumed {
             if ticks % 1024 == 0 {
                 cx.txn.check_interrupts()?;
             }
-            let chunks = if self.toast { 0 } else { row.chunks };
+            let (chunks, chunk_bytes) = if self.toast { (0, 0) } else { (row.chunks, row.chunk_bytes) };
             let left = match (self.main, self.keep_entries) {
-                (false, _) => DeadRow { chunks, ..row },
+                (false, _) => DeadRow { chunks, chunk_bytes, ..row },
                 (true, true) => {
                     let (xid, entries) = (row.xid, row.entries);
-                    let mut kept = DeadRow { xid, stubs: entries, entries, chunks, ..row.left_behind() };
+                    let mut kept = DeadRow { xid, stubs: entries, entries, chunks, chunk_bytes, ..row.left_behind() };
                     let moved = self.moved.binary_search_by_key(&rowid, |m| m.0).ok().and_then(|i| self.moved.get(i));
                     if let Some(&(_, page)) = moved {
                         // A later move counts on the page of the first.
@@ -991,7 +1019,7 @@ impl Vacuumed {
                     }
                     kept
                 }
-                (true, false) => DeadRow { xid: row.xid, chunks, ..DeadRow::default() },
+                (true, false) => DeadRow { xid: row.xid, chunks, chunk_bytes, ..DeadRow::default() },
             };
             let key = dead_key(self.table, rowid);
             if left.is_empty() {
@@ -1027,8 +1055,9 @@ pub(crate) fn dead_entries(cx: &mut ExecContext, table: Oid) -> Result<u64> {
     let mut ticks = 0u32;
     while let Some((rowid, row)) = cursor.next(&mut ex, &td, None)? {
         ex.tick(&mut ticks)?;
-        let (size, chunks) = stored_row(&ex.se().env, &columns, &row)?;
-        survey.row(ex.cx, rowid, size, chunks)?;
+        let written = columns_as_written(&columns, &cursor.long_values);
+        let (size, external) = stored_row(&ex.se().env, &written, &row)?;
+        survey.row(ex.cx, rowid, size, &external)?;
     }
     Ok(survey.finish(ex.cx)?.found.dead_entries)
 }

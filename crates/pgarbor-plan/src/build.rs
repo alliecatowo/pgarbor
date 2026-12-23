@@ -49,9 +49,12 @@
 //! run inside the level opened by `build_query`.
 use pgarbor_catalog::model::acl_mode;
 use pgarbor_sql::predicate::strip_relabel;
+use pgarbor_catalog::model::RelKind;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::binder::rule_walk::{walk_expr, walk_from, walk_range, walk_select};
-use crate::planner::{system_column, CTID_ATTNUM};
+use crate::planner::{
+    system_column, CTID_ATTNUM, PG_COLUMN_COMPRESSION, PG_COLUMN_SIZE, PG_COLUMN_TOAST_CHUNK_ID, STORED_FORMS_ATTNUM,
+};
 use pgarbor_sql::ir::{
     BoundExpr, BoundQuery, BoundSelect, BoundValues, ExprKind, FromItem, JoinKind, QueryBody, RangeEntry, RangeKind,
     SetOpBody, RulePrivilege,
@@ -115,6 +118,8 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
     } else {
         sel
     };
+    let with_forms = if reads_stored_forms(sel)? { bind_stored_forms(st, sel)? } else { None };
+    let sel = with_forms.as_ref().unwrap_or(sel);
     let locked = rowid_range_indexes(sel, q);
     let (refs, extras) = row_identity_refs(sel)?;
     let extras = ScanExtras { rowid: locked.clone(), columns_known: true, ..extras };
@@ -244,7 +249,67 @@ fn attrs_of(refs: &[(u32, i16)], rt: u32) -> Vec<i16> {
 
 /// `ctid`, `xmin`, `cmin`, `xmax` or `cmax`: read from the row's version, unlike `tableoid`.
 pub(crate) fn is_stored_system_column(attnum: i16) -> bool {
-    (-5..=CTID_ATTNUM).contains(&attnum)
+    (-5..=CTID_ATTNUM).contains(&attnum) || attnum == STORED_FORMS_ATTNUM
+}
+
+/// Whether `func` tells how a column is stored (`FuncCallExpr::packed_arg`).
+fn is_storage_function(func: pgarbor_common::Oid) -> bool {
+    matches!(func, PG_COLUMN_SIZE | PG_COLUMN_COMPRESSION | PG_COLUMN_TOAST_CHUNK_ID)
+}
+
+/// Give the functions that tell how a column is stored two more arguments: how its row keeps the values,
+/// from the scan of the table, and the number of the column. Only for a column of a table in FROM, and
+/// not for one that GROUP BY reduces to a single value. `None` if `sel` has no such call.
+fn bind_stored_forms(st: &PlannerState, sel: &BoundSelect) -> Result<Option<BoundSelect>> {
+    let mut changed = false;
+    let mut out = sel.clone();
+    let groups = sel.has_aggs || !sel.group_by.exprs.is_empty() || sel.group_by.sets.is_some();
+    walk_select(&mut out, 0, &mut |e, depth| {
+        let ExprKind::FuncCall(call) = &mut e.kind else { return Ok(false) };
+        if !(call.packed_arg && is_storage_function(call.func)) {
+            return Ok(false);
+        }
+        let [BoundExpr { kind: ExprKind::Column(c), .. }] = call.args.as_slice() else { return Ok(false) };
+        let is_column = |e: &BoundExpr| matches!(&e.kind, ExprKind::Column(k) if (k.levels_up, k.rt_index, k.attnum) == (0, c.rt_index, c.attnum));
+        let grouped = sel.group_by.exprs.iter().filter_map(|i| sel.target_list.get(*i)).any(|t| is_column(&t.expr));
+        if c.levels_up != depth || c.attnum <= 0 || grouped {
+            return Ok(false);
+        }
+        let entry = entry_at(&sel.range_table, c.rt_index)?;
+        let RangeKind::Relation { oid, .. } = &entry.kind else { return Ok(false) };
+        if !same_column_everywhere(st, *oid, c.attnum) || depth > 0 && groups {
+            return Ok(false);
+        }
+        let (rt_index, attnum) = (c.rt_index, c.attnum);
+        call.args.push(BoundExpr::column(depth, rt_index, STORED_FORMS_ATTNUM, system_column(STORED_FORMS_ATTNUM).1));
+        call.args.push(BoundExpr::constant(pgarbor_types::Datum::Int2(attnum), TypeId::of(pgarbor_types::oids::INT2)));
+        changed = true;
+        Ok(false)
+    })?;
+    Ok(changed.then_some(out))
+}
+
+/// Whether column `attnum` has that number in every table a scan of `oid` reads: the slot has the values
+/// in the order of the table the row is in.
+fn same_column_everywhere(st: &PlannerState, oid: Oid, attnum: i16) -> bool {
+    let snap = st.ctx.env.snapshot();
+    let Some(name) = snap.relation(oid).and_then(|r| r.column(attnum)).map(|c| &c.name) else { return false };
+    snap.inheritance_tree(oid).into_iter().all(|member| {
+        snap.relation(member).is_some_and(|r| {
+            matches!(r.kind, RelKind::Table | RelKind::MatView | RelKind::PartitionedTable)
+                && r.column(attnum).is_some_and(|c| c.name == *name && !c.dropped)
+        })
+    })
+}
+
+/// Whether an expression of `sel` calls one of these functions.
+fn reads_stored_forms(sel: &BoundSelect) -> Result<bool> {
+    let mut found = false;
+    walk_select(&mut sel.clone(), 0, &mut |e, _| {
+        found |= matches!(&e.kind, ExprKind::FuncCall(call) if call.packed_arg && call.args.len() == 1);
+        Ok(found)
+    })?;
+    Ok(found)
 }
 
 /// System columns an UPDATE, DELETE or MERGE reads in `exprs`, its FROM items and its sub-queries.
@@ -367,16 +432,18 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
                         is_virtual: true,
                     },
                     quals: Vec::new(),
-                    with_rowid: false, system: Vec::new(), reads: None,
+                    with_rowid: false, system: extras.system_of(rt_index), reads: None,
                 });
             }
             let rel = env
                 .snapshot()
                 .relation(*oid)
                 .ok_or_else(|| internal(format!("could not open relation with OID {}", *oid)))?;
-            let is_virtual = *oid < FIRST_NORMAL_OID;
-            if !is_virtual {
+            let is_virtual = *oid < FIRST_NORMAL_OID || rel.kind == RelKind::Toast;
+            if *oid >= FIRST_NORMAL_OID {
                 st.note_relation(*oid)?;
+            }
+            if !is_virtual {
                 let only = matches!(&entry.kind, RangeKind::Relation { only: true, .. });
                 if !only && !env.snapshot().inheritance_children(*oid).is_empty() {
                     let key = (st.current_level(), rt_index);
@@ -463,9 +530,6 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
     // Row-id slots are only meaningful for base tables (UPDATE/DELETE targets, FOR UPDATE).
     let is_table = matches!(entry.kind, RangeKind::Relation { .. });
     let system = extras.system_of(rt_index);
-    if !system.is_empty() && matches!(source, ScanSource::Table { is_virtual: true, .. }) {
-        return Err(PgError::unimplemented("PLN-01", "system columns of a system catalog or sequence"));
-    }
     Ok(LogicalScan {
         rt_index,
         source,
@@ -938,7 +1002,6 @@ fn make_join(
 mod tests {
     use super::*;
     use crate::context::{PlanContext, PlanOptions};
-    use pgarbor_catalog::model::RelKind;
     use pgarbor_catalog::testing;
     use pgarbor_sql::ir::{AccessNeeded, JoinItem, OutputColumn, RangeColumn, RangeFunction, TargetEntry};
 

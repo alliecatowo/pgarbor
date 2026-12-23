@@ -5,6 +5,7 @@
 use super::ext_spec::{AggArgSpec, AggArgsSpec, DefItem, DefVal, FuncRef, QName};
 use super::contrib_scripts as scripts;
 use super::ext_spec::OpClassItemSpec;
+use super::function::FunctionChanges;
 use crate::acl::RoleGraph;
 use crate::env::CatalogEnv;
 use crate::search_path::{SearchPath, SearchPathItem};
@@ -21,6 +22,7 @@ use pgarbor_types::{oids, Datum};
 
 const LEASE: &str = "CAT-EXT-05";
 
+#[derive(PartialEq)]
 pub(crate) struct TypeSpec {
     pub name: &'static str,
     /// Input, output, receive and send function names.
@@ -33,6 +35,7 @@ pub(crate) struct TypeSpec {
     pub collatable: bool,
 }
 
+#[derive(PartialEq)]
 pub(crate) struct FunctionSpec {
     name: &'static str,
     /// (type name, parameter name, `pg_proc.proargmodes` letter).
@@ -61,6 +64,7 @@ pub(crate) const fn f(
     FunctionSpec { name, args, ret, retset, symbol, internal, volatility, strict, parallel }
 }
 
+#[derive(PartialEq)]
 pub(crate) struct AggSpec {
     pub name: &'static str,
     pub ty: &'static str,
@@ -68,6 +72,7 @@ pub(crate) struct AggSpec {
     pub sortop: &'static str,
 }
 
+#[derive(PartialEq)]
 pub(crate) struct OperatorSpec {
     name: &'static str,
     left: &'static str,
@@ -97,6 +102,7 @@ pub(crate) const fn op(
     OperatorSpec { name, left, right, function, commutator, negator, restrict, join, hashes, merges }
 }
 
+#[derive(PartialEq)]
 pub(crate) struct CastSpec {
     source: &'static str,
     target: &'static str,
@@ -109,7 +115,13 @@ pub(crate) const fn cast(source: &'static str, target: &'static str, function: &
     CastSpec { source, target, function, context }
 }
 
+/// Strategy number, name, operand types and sort family of an operator of a family.
+type ClassOperator = (i32, &'static str, &'static str, &'static str, &'static str);
+/// Support number, operand types, name and argument types of a function of a family.
+type ClassFunction = (i32, &'static str, &'static str, &'static str, &'static [&'static str]);
+
 /// An operator class and the members of its operator family, which has the same name.
+#[derive(PartialEq)]
 pub(crate) struct OpClassSpec {
     pub name: &'static str,
     pub method: &'static str,
@@ -118,9 +130,9 @@ pub(crate) struct OpClassSpec {
     /// `STORAGE` type, or empty.
     pub storage: &'static str,
     /// (strategy, operator, left type, right type, sort family of an ordering operator).
-    pub operators: &'static [(i32, &'static str, &'static str, &'static str, &'static str)],
+    pub operators: &'static [ClassOperator],
     /// (support number, left type, right type, function, its argument types).
-    pub functions: &'static [(i32, &'static str, &'static str, &'static str, &'static [&'static str])],
+    pub functions: &'static [ClassFunction],
 }
 
 /// Objects that the same versions of an extension have.
@@ -140,8 +152,8 @@ pub(crate) struct Control {
     pub name: &'static str,
     /// Every version `CREATE EXTENSION` can install, oldest first. The last is the default.
     pub versions: &'static [&'static str],
-    /// Versions PostgreSQL can also install but PGArbor cannot.
-    pub other_versions: &'static [&'static str],
+    /// First version whose functions are marked as `scripts` says. Before it all are PARALLEL UNSAFE.
+    pub parallel_from: usize,
     pub comment: &'static str,
     pub trusted: bool,
     pub relocatable: bool,
@@ -159,6 +171,20 @@ impl Control {
         self.versions.last().copied().unwrap_or_default()
     }
 
+    /// What the scripts make for `version`.
+    fn contents(&self, version: usize) -> Contents {
+        let scripts = || self.scripts.iter().filter(move |s| (s.versions.0..=s.versions.1).contains(&version));
+        Contents {
+            types: scripts().flat_map(|s| s.types).collect(),
+            functions: scripts().flat_map(|s| s.functions).collect(),
+            aggregates: scripts().flat_map(|s| s.aggregates).collect(),
+            operators: scripts().flat_map(|s| s.operators).collect(),
+            casts: scripts().flat_map(|s| s.casts).collect(),
+            opclasses: scripts().flat_map(|s| s.opclasses).collect(),
+            parallel: version >= self.parallel_from,
+        }
+    }
+
     /// `requires` as the `name[]` the catalog views show.
     pub fn requires_datum(&self) -> Datum {
         if self.requires.is_empty() {
@@ -172,7 +198,7 @@ impl Control {
 const NOTHING: Control = Control {
     name: "",
     versions: &[],
-    other_versions: &[],
+    parallel_from: 0,
     comment: "",
     trusted: true,
     relocatable: true,
@@ -192,8 +218,8 @@ pub(crate) static CONTROLS: &[Control] = &[
     },
     Control {
         name: "btree_gist",
-        versions: &["1.6", "1.7", "1.8"],
-        other_versions: &["1.2", "1.3", "1.4", "1.5"],
+        versions: &["1.2", "1.3", "1.4", "1.5", "1.6", "1.7", "1.8"],
+        parallel_from: 4,
         comment: "support for indexing common datatypes in GiST",
         scripts: scripts::btree_gist::SCRIPTS,
         ..NOTHING
@@ -278,13 +304,74 @@ pub(crate) fn module_of(symbol: &str) -> Option<String> {
     Some(format!("$libdir/{module}"))
 }
 
+/// The objects of one version of an extension, or some of them.
+struct Contents {
+    types: Vec<&'static TypeSpec>,
+    functions: Vec<&'static FunctionSpec>,
+    aggregates: Vec<&'static AggSpec>,
+    operators: Vec<&'static OperatorSpec>,
+    casts: Vec<&'static CastSpec>,
+    opclasses: Vec<&'static OpClassSpec>,
+    /// The functions are marked as they say.
+    parallel: bool,
+}
+
+/// What an update adds to an operator family.
+struct FamilyAddition {
+    name: &'static str,
+    method: &'static str,
+    operators: Vec<&'static ClassOperator>,
+    functions: Vec<&'static ClassFunction>,
+}
+
+/// What `new` has that `old` has not. `None` if something of `old` is gone.
+fn added<T: PartialEq>(old: &[&'static T], new: &[&'static T]) -> Option<Vec<&'static T>> {
+    if !old.iter().all(|o| new.contains(o)) {
+        return None;
+    }
+    Some(new.iter().copied().filter(|n| !old.contains(n)).collect())
+}
+
+impl Contents {
+    /// What an update from here to `new` creates, and what it adds to families that exist. `None` if it
+    /// also changes or drops something else.
+    fn additions(&self, new: &Contents) -> Option<(Contents, Vec<FamilyAddition>)> {
+        let mut families = Vec::new();
+        for old in &self.opclasses {
+            let new = new.opclasses.iter().find(|n| n.name == old.name && n.method == old.method)?;
+            if (new.ty, new.default, new.storage) != (old.ty, old.default, old.storage) {
+                return None;
+            }
+            let operators = added(&old.operators.iter().collect::<Vec<_>>(), &new.operators.iter().collect::<Vec<_>>())?;
+            let functions = added(&old.functions.iter().collect::<Vec<_>>(), &new.functions.iter().collect::<Vec<_>>())?;
+            if !operators.is_empty() || !functions.is_empty() {
+                families.push(FamilyAddition { name: old.name, method: old.method, operators, functions });
+            }
+        }
+        let is_new = |n: &&'static OpClassSpec| !self.opclasses.iter().any(|o| o.name == n.name && o.method == n.method);
+        let contents = Contents {
+            types: added(&self.types, &new.types)?,
+            functions: added(&self.functions, &new.functions)?,
+            aggregates: added(&self.aggregates, &new.aggregates)?,
+            operators: added(&self.operators, &new.operators)?,
+            casts: added(&self.casts, &new.casts)?,
+            opclasses: new.opclasses.iter().copied().filter(is_new).collect(),
+            parallel: new.parallel,
+        };
+        Some((contents, families))
+    }
+}
+
 /// A `CREATE EXTENSION` that passed the checks made before anything is created. The caller installs
 /// [`missing`](Self::missing) first, then calls `CatalogTxn::install_extension` and runs the statements
-/// it returns, all as [`script_role`](Self::script_role) with [`script_path`](Self::script_path).
+/// it returns, all as [`script_role`](Self::script_role) with [`script_path`](Self::script_path). Or an
+/// `ALTER EXTENSION ... UPDATE`, which `CatalogTxn::update_extension` carries out the same way.
 #[derive(Clone)]
 pub struct ExtensionPlan {
     control: &'static Control,
     version: usize,
+    /// The version an update starts from.
+    from: Option<usize>,
     namespace: Oid,
     owner: Oid,
     /// Required extensions that `CASCADE` installs, in order.
@@ -292,6 +379,10 @@ pub struct ExtensionPlan {
 }
 
 impl ExtensionPlan {
+    pub fn is_update(&self) -> bool {
+        self.from.is_some()
+    }
+
     /// PG `execute_extension_script`: a trusted extension's script runs as the bootstrap superuser
     /// when the installing role is not a superuser itself but may create in the database.
     pub fn script_role(&self, env: &CatalogEnv) -> Result<Oid> {
@@ -299,15 +390,16 @@ impl ExtensionPlan {
         if graph.is_superuser(self.owner) {
             return Ok(self.owner);
         }
-        let denied = |hint: &str| {
-            PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("permission denied to create extension \"{}\"", self.control.name))
-                .with_hint(hint)
+        let action = if self.is_update() { "update" } else { "create" };
+        let denied = |need: &str| {
+            PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("permission denied to {action} extension \"{}\"", self.control.name))
+                .with_hint(format!("Must {need} to {action} this extension."))
         };
         if !self.control.trusted {
-            return Err(denied("Must be superuser to create this extension."));
+            return Err(denied("be superuser"));
         }
         super::schema::check_database_create(env.snapshot(), &graph, env.database(), self.owner)
-            .map_err(|_| denied("Must have CREATE privilege on current database to create this extension."))?;
+            .map_err(|_| denied("have CREATE privilege on current database"))?;
         Ok(builtin::BOOTSTRAP_SUPERUSER)
     }
 
@@ -401,6 +493,31 @@ fn operator_definition(x: &Installing, o: &OperatorSpec) -> Vec<DefItem> {
     defs
 }
 
+/// The members of an operator family. An operator or function of the extension itself is in its schema.
+fn family_items(x: &Installing, operators: &[&ClassOperator], functions: &[&ClassFunction], all: &Contents) -> Vec<OpClassItemSpec> {
+    let catalog = |name: &str| QName { schema: Some("pg_catalog".to_string()), name: name.to_string() };
+    let mut items = Vec::new();
+    for (number, name, left, right, family) in operators {
+        let own = all.operators.iter().any(|o| o.name == *name && o.left == *left && o.right == *right);
+        items.push(OpClassItemSpec::Operator {
+            number: *number,
+            op: if own { x.qname(name) } else { catalog(name) },
+            types: Some((Some(x.type_name(left)), Some(x.type_name(right)))),
+            order_family: (!family.is_empty()).then(|| catalog(family)),
+        });
+    }
+    for (number, left, right, name, args) in functions {
+        let own = all.functions.iter().any(|f| f.name == *name);
+        let args = args.iter().map(|a| x.type_name(a)).collect();
+        items.push(OpClassItemSpec::Function {
+            number: *number,
+            types: Some(vec![Some(x.type_name(left)), Some(x.type_name(right))]),
+            func: FuncRef { name: if own { x.qname(name) } else { catalog(name) }, args: Some(args) },
+        });
+    }
+    items
+}
+
 fn def(name: &str, value: DefVal) -> DefItem {
     DefItem { name: name.to_string(), value: Some(value), pos: None }
 }
@@ -436,9 +553,6 @@ impl<'a> CatalogTxn<'a> {
             None => control.versions.len() - 1,
             Some(v) => match control.versions.iter().position(|have| *have == v) {
                 Some(i) => i,
-                None if control.other_versions.contains(&v) => {
-                    return Err(PgError::unimplemented(LEASE, format!("version \"{v}\" of extension \"{name}\"")));
-                }
                 None => {
                     return Err(PgError::new(
                         SqlState::INVALID_PARAMETER_VALUE,
@@ -476,7 +590,7 @@ impl<'a> CatalogTxn<'a> {
             }
             missing.push(*dep);
         }
-        Ok(Some(ExtensionPlan { control, version: version_index, namespace, owner: self.current_user(), missing }))
+        Ok(Some(ExtensionPlan { control, version: version_index, from: None, namespace, owner: self.current_user(), missing }))
     }
 
     /// Create the extension and the objects of its script; returns the statements left to run.
@@ -558,14 +672,16 @@ impl<'a> CatalogTxn<'a> {
 
     /// Run the object lists of `control`'s version in schema `namespace` and return the members.
     fn install_objects(&mut self, control: &Control, version: usize, namespace: Oid) -> Result<Vec<ObjectAddress>> {
+        let mut x = self.installing(control, namespace)?;
+        let all = control.contents(version);
+        self.install_contents(&mut x, &all, &all)?;
+        Ok(x.members)
+    }
+
+    fn installing(&mut self, control: &Control, namespace: Oid) -> Result<Installing> {
         let env = self.env()?;
         let schema = env.snapshot().namespace(namespace).ok_or_else(|| crate::errors::cache_lookup_failed("namespace", namespace))?.name.clone();
         let mut x = Installing { schema, namespace, own: Vec::new(), required: Vec::new(), members: Vec::new() };
-        let scripts: Vec<&'static Script> =
-            control.scripts.iter().filter(|s| (s.versions.0..=s.versions.1).contains(&version)).collect();
-        let types: Vec<&'static TypeSpec> = scripts.iter().flat_map(|s| s.types).collect();
-        let functions: Vec<&'static FunctionSpec> = scripts.iter().flat_map(|s| s.functions).collect();
-        let operators: Vec<&'static OperatorSpec> = scripts.iter().flat_map(|s| s.operators).collect();
         // The types of required extensions are named like the script's own.
         for dep in &control.requires.iter().filter_map(|d| env.extension_oid(d)).collect::<Vec<Oid>>() {
             let Some(extension) = env.snapshot().user_extension(*dep) else { continue };
@@ -576,7 +692,90 @@ impl<'a> CatalogTxn<'a> {
                 }
             }
         }
-        for t in &types {
+        Ok(x)
+    }
+
+    /// ALTER EXTENSION name UPDATE [TO version] (PG `ExecAlterExtensionStmt`), up to the script. `None`
+    /// when that version is installed.
+    pub fn plan_extension_update(&mut self, name: &str, version: Option<&str>) -> Result<Option<ExtensionPlan>> {
+        let env = self.env()?;
+        let Some(oid) = env.extension_oid(name) else {
+            return Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("extension \"{name}\" does not exist")));
+        };
+        if self.require_owner(&ObjectAddress::new(ObjClass::Extension, oid)).is_err() {
+            return Err(crate::errors::must_be_owner("extension", name));
+        }
+        let snap = env.snapshot();
+        let stored = snap.user_extension(oid).map(|e| (e.version.clone(), e.namespace));
+        let (current, namespace) = stored
+            .or_else(|| snap.builtin_extensions().find(|e| e.oid == oid).map(|e| (e.version.to_string(), e.namespace)))
+            .ok_or_else(|| crate::errors::cache_lookup_failed("extension", oid))?;
+        let control = control(name).ok_or_else(|| PgError::internal(format!("extension \"{name}\" has no control data")))?;
+        let target = version.unwrap_or(control.default_version());
+        if target == current {
+            self.notice(PgError::notice(format!("version \"{current}\" of extension \"{name}\" is already installed")));
+            return Ok(None);
+        }
+        let index = |v: &str| control.versions.iter().position(|have| *have == v);
+        // The update scripts only go forward.
+        match (index(&current), index(target)) {
+            (Some(from), Some(to)) if from < to => {
+                let owner = self.current_user();
+                Ok(Some(ExtensionPlan { control, version: to, from: Some(from), namespace, owner, missing: Vec::new() }))
+            }
+            _ => Err(PgError::new(
+                SqlState::INVALID_PARAMETER_VALUE,
+                format!("extension \"{name}\" has no update path from version \"{current}\" to version \"{target}\""),
+            )),
+        }
+    }
+
+    /// What the update scripts between the versions of `plan` do.
+    pub fn update_extension(&mut self, plan: &ExtensionPlan) -> Result<()> {
+        let control = plan.control;
+        let from = plan.from.ok_or_else(|| PgError::internal("extension update without a version to start from"))?;
+        let (old, all) = (control.contents(from), control.contents(plan.version));
+        let Some((add, families)) = old.additions(&all) else {
+            let (from, to) = (control.versions[from], control.versions[plan.version]);
+            let what = format!("updating extension \"{}\" from version \"{from}\" to version \"{to}\"", control.name);
+            return Err(PgError::unimplemented(LEASE, what));
+        };
+        let snap = self.snapshot()?;
+        let mut extension = snap
+            .user_extensions()
+            .find(|e| e.name == control.name)
+            .cloned()
+            .ok_or_else(|| PgError::internal("the extension being updated is gone"))?;
+        let mut x = self.installing(control, plan.namespace)?;
+        for t in &old.types {
+            let member = extension.members.iter().filter(|m| m.class == ObjClass::Type).find(|m| snap.type_obj(m.oid).is_some_and(|o| o.name == t.name));
+            let missing = || PgError::new(SqlState::UNDEFINED_OBJECT, format!("type \"{}\" does not exist", t.name));
+            x.own.push((t.name, member.ok_or_else(missing)?.oid));
+        }
+        if all.parallel && !old.parallel {
+            for m in extension.members.iter().filter(|m| m.class == ObjClass::Proc) {
+                let Some(name) = snap.function(m.oid).map(|f| f.name.as_str()) else { continue };
+                if let Some(spec) = old.functions.iter().find(|f| f.name == name) {
+                    self.alter_function_attrs(m.oid, &FunctionChanges { parallel: Some(spec.parallel), ..FunctionChanges::default() })?;
+                }
+            }
+        }
+        self.install_contents(&mut x, &add, &all)?;
+        for family in &families {
+            let items = family_items(&x, &family.operators, &family.functions, &all);
+            self.alter_opfamily_add(&x.qname(family.name), family.method, &items)?;
+        }
+        extension.members.append(&mut x.members);
+        extension.version = control.versions[plan.version].to_string();
+        extension.relocatable = control.relocatable;
+        self.put_ext(ExtObject::Extension(extension))
+    }
+
+    /// Make the objects `add`, which belong to `all`.
+    fn install_contents(&mut self, x: &mut Installing, add: &Contents, all: &Contents) -> Result<()> {
+        let Contents { types, functions, operators, .. } = add;
+        let namespace = x.namespace;
+        for t in types {
             self.check_type_name_free(namespace, t.name)?;
             let oid = self.put_shell_type(namespace, t.name)?;
             x.own.push((t.name, oid));
@@ -585,19 +784,19 @@ impl<'a> CatalogTxn<'a> {
         // I/O functions come first, while their types are still shells.
         let io = |name: &str| types.iter().any(|t| t.io.contains(&name));
         for spec in functions.iter().filter(|s| io(s.name)) {
-            self.install_function(&mut x, spec)?;
+            self.install_function(x, spec, all.parallel)?;
         }
-        for t in &types {
-            self.install_type(&x, t)?;
+        for t in types {
+            self.install_type(x, t)?;
         }
         for spec in functions.iter().filter(|s| !io(s.name)) {
-            self.install_function(&mut x, spec)?;
+            self.install_function(x, spec, all.parallel)?;
         }
-        for o in &operators {
-            let oid = self.create_operator(&x.qname(o.name), &operator_definition(&x, o))?;
+        for o in operators {
+            let oid = self.create_operator(&x.qname(o.name), &operator_definition(x, o))?;
             x.members.push(ObjectAddress::new(ObjClass::Operator, oid));
         }
-        for a in scripts.iter().flat_map(|s| s.aggregates) {
+        for a in &add.aggregates {
             let ty = x.type_name(a.ty);
             let arg = AggArgSpec { name: String::new(), ty: ty.clone(), mode: b'i', explicit_mode: false };
             let args = AggArgsSpec { args: vec![arg], order_by_at: -1, star: false };
@@ -612,45 +811,20 @@ impl<'a> CatalogTxn<'a> {
             let oid = self.create_aggregate(false, &x.qname(a.name), Some(&args), &defs)?;
             x.members.push(ObjectAddress::proc(oid));
         }
-        for c in scripts.iter().flat_map(|s| s.casts) {
+        for c in &add.casts {
             let (source, target) = (x.type_name(c.source), x.type_name(c.target));
             let function = (!c.function.is_empty()).then(|| FuncRef { name: x.qname(c.function), args: Some(vec![source.clone()]) });
             let oid = self.create_cast(&source, &target, function.as_ref(), false, c.context)?;
             x.members.push(ObjectAddress::new(ObjClass::Cast, oid));
         }
-        for c in scripts.iter().flat_map(|s| s.opclasses) {
-            self.install_opclass(&mut x, c, &functions, &operators)?;
+        for c in &add.opclasses {
+            self.install_opclass(x, c, all)?;
         }
-        Ok(x.members)
+        Ok(())
     }
 
-    fn install_opclass(
-        &mut self,
-        x: &mut Installing,
-        spec: &OpClassSpec,
-        functions: &[&'static FunctionSpec],
-        operators: &[&'static OperatorSpec],
-    ) -> Result<()> {
-        let catalog = |name: &str| QName { schema: Some("pg_catalog".to_string()), name: name.to_string() };
-        let mut items = Vec::new();
-        for (number, name, left, right, family) in spec.operators {
-            let own = operators.iter().any(|o| o.name == *name && o.left == *left && o.right == *right);
-            items.push(OpClassItemSpec::Operator {
-                number: *number,
-                op: if own { x.qname(name) } else { catalog(name) },
-                types: Some((Some(x.type_name(left)), Some(x.type_name(right)))),
-                order_family: (!family.is_empty()).then(|| catalog(family)),
-            });
-        }
-        for (number, left, right, name, args) in spec.functions {
-            let own = functions.iter().any(|f| f.name == *name);
-            let args = args.iter().map(|a| x.type_name(a)).collect();
-            items.push(OpClassItemSpec::Function {
-                number: *number,
-                types: Some(vec![Some(x.type_name(left)), Some(x.type_name(right))]),
-                func: FuncRef { name: if own { x.qname(name) } else { catalog(name) }, args: Some(args) },
-            });
-        }
+    fn install_opclass(&mut self, x: &mut Installing, spec: &OpClassSpec, all: &Contents) -> Result<()> {
+        let mut items = family_items(x, &spec.operators.iter().collect::<Vec<_>>(), &spec.functions.iter().collect::<Vec<_>>(), all);
         if !spec.storage.is_empty() {
             items.push(OpClassItemSpec::Storage(x.type_name(spec.storage)));
         }
@@ -671,7 +845,7 @@ impl<'a> CatalogTxn<'a> {
         super::ext_operator::resolve_tn(&env, &x.type_name(name))
     }
 
-    fn install_function(&mut self, x: &mut Installing, spec: &'static FunctionSpec) -> Result<()> {
+    fn install_function(&mut self, x: &mut Installing, spec: &'static FunctionSpec, parallel: bool) -> Result<()> {
         let mut args = Vec::new();
         for (ty, name, mode) in spec.args {
             let mode = match mode {
@@ -701,7 +875,7 @@ impl<'a> CatalogTxn<'a> {
             strict: spec.strict,
             security_definer: false,
             leakproof: false,
-            parallel: spec.parallel,
+            parallel: if parallel { spec.parallel } else { b'u' },
             cost: 1.0,
             rows: if spec.retset { 1000.0 } else { 0.0 },
             body: spec.symbol.to_string(),

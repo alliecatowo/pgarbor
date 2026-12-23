@@ -253,8 +253,10 @@ impl<'c> WriteTxn<'c> {
             commit_seq: self.commit_seq,
             directory_root: self.directory_root,
             page_count,
-            // A file of an older build gets the feature with the first commit that may use it.
-            feature_flags: self.base.feature_flags | FEATURE_ROW_PLACEMENT,
+            // A file of an older build gets the row placement feature with the first commit that may use it.
+            feature_flags: self.base.feature_flags
+                | FEATURE_ROW_PLACEMENT
+                | self.inner.required_features.load(std::sync::atomic::Ordering::SeqCst),
             ..self.base
         };
         let image = new_sb.encode()?;

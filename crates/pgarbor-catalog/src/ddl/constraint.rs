@@ -279,7 +279,7 @@ impl<'a> CatalogTxn<'a> {
     }
 
     /// Record an index as created unless the index builder already did.
-    fn con_record_index_created(&mut self, index: Oid) {
+    pub(crate) fn con_record_index_created(&mut self, index: Oid) {
         let addr = ObjectAddress::relation(index);
         if !self.outcome.created.contains(&addr) {
             self.record_created(addr);

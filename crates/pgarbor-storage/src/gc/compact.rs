@@ -125,6 +125,7 @@ fn build_compacted(
     ex_opts: &ExportOptions,
 ) -> Result<Built> {
     let mut builder = ExportBuilder::create_internal(inner.vfs.clone(), &inner.path, tmp.to_path_buf(), ex_opts)?;
+    builder.require_feature(st.sb.feature_flags);
     let new_dir = builder.copy_directory(src, st.sb.directory_root, resolver)?;
     let mut remapped = Vec::with_capacity(opts.extra_roots.len());
     for &old in &opts.extra_roots {
