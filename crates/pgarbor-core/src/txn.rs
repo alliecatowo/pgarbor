@@ -146,6 +146,8 @@ pub(crate) struct GuardedWrite {
     pub key: Vec<u8>,
     pub value: Option<Vec<u8>>,
     pub unchanged: Vec<Vec<u8>>,
+    /// What the keys of `unchanged` held, once a prepared transaction no longer has its snapshot.
+    pub base: Option<Vec<Option<Vec<u8>>>>,
 }
 
 /// The parts of PG's `pg_snapshot`: ids below `xmin` are finished, ids from `xmax` on are not yet
@@ -290,6 +292,8 @@ pub struct Txn {
     pub(crate) started_unix_us: u64,
     /// Snapshots exported so far ([`Txn::export_snapshot`]).
     pub(crate) exported_snapshots: u32,
+    /// The identifier under which `PREPARE TRANSACTION` stored this one: `COMMIT PREPARED` is committing it.
+    pub(crate) prepared_gid: Option<String>,
     /// Set by commit/rollback; `Drop` releases locks only when false.
     pub(crate) finished: bool,
 }
@@ -315,7 +319,7 @@ impl Txn {
     }
 
     /// Let other sessions see this transaction as the one its session is in.
-    fn start_running(&self) {
+    pub(crate) fn start_running(&self) {
         self.session.update_activity(|a| {
             a.xact_start_us = Some(self.started_unix_us);
             a.txn = Some(self.id);
@@ -329,7 +333,7 @@ impl Txn {
 
     /// The end of [`Txn::start_running`]. It comes before the locks go, so that whoever waits for this
     /// transaction either sees it over or is woken by the release of its locks.
-    fn stop_running(&self) {
+    pub(crate) fn stop_running(&self) {
         let mut running = self.session.running();
         if running.as_ref().is_some_and(|r| r.txn == self.id) {
             *running = None;
@@ -352,7 +356,7 @@ impl Txn {
         });
     }
 
-    fn prepare(engine: Arc<Engine>, session: Arc<SessionShared>, opts: &TxnOptions) -> Result<Txn> {
+    pub(crate) fn prepare(engine: Arc<Engine>, session: Arc<SessionShared>, opts: &TxnOptions) -> Result<Txn> {
         let head = engine.branch_head(&session.branch, session.database_oid)?;
         if !head.record.is_active() {
             return Err(pgarbor_branches::error::branch_deleted(&head.record.name, &head.record.id));
@@ -399,6 +403,7 @@ impl Txn {
             versions: TxnVersions::default(),
             started_unix_us: now,
             exported_snapshots: 0,
+            prepared_gid: None,
             finished: false,
         })
     }
@@ -490,7 +495,8 @@ impl Txn {
     }
 
     fn wait_for_transaction(&mut self, session: SessionId, txn: TxnId) -> Result<()> {
-        let Some(holder) = self.engine.sessions().get(session) else { return Ok(()) };
+        let holder = self.engine.sessions().get(session).or_else(|| self.engine.prepared.session(session));
+        let Some(holder) = holder else { return Ok(()) };
         let scope = LockScope::Transaction { txn: self.id, subxact: self.current_subxact() };
         self.engine.locks().wait_for_transaction(&self.session, scope, &holder, txn, &self.limits)
     }
@@ -507,8 +513,7 @@ impl Txn {
         self.guarded.push(GuardedWrite {
             key: key.to_vec(),
             value: value.map(<[u8]>::to_vec),
-            unchanged: unchanged.iter().map(|k| k.to_vec()).collect(),
-        });
+            unchanged: unchanged.iter().map(|k| k.to_vec()).collect(), base: None });
         self.wrote = true;
         self.request_xid();
         Ok(())
@@ -551,6 +556,11 @@ impl Txn {
                     others.len(),
                 ));
             }
+            let message = "source database is being accessed by other users".to_string();
+            if let Err(e) = self.require_none_prepared(template, message) {
+                self.reopen_database(template);
+                return Err(e);
+            }
         }
         self.database_ops.push(DatabaseOp::Create { oid, source });
         Ok(())
@@ -570,14 +580,29 @@ impl Txn {
             }
             self.engine.terminate_sessions(&others);
         }
+        if let Err(e) = self.require_none_prepared(oid, format!("database \"{name}\" is being accessed by other users")) {
+            self.reopen_database(oid);
+            return Err(e);
+        }
         self.database_ops.push(DatabaseOp::Drop { oid });
         Ok(())
+    }
+
+    /// 55006 when prepared transactions have still to commit into database `oid`.
+    fn require_none_prepared(&self, oid: Oid, message: String) -> Result<()> {
+        let here = |p: &crate::twophase::PreparedInfo| p.branch == self.branch && p.database == oid;
+        let detail = match self.engine.prepared_transactions().iter().filter(|p| here(p)).count() {
+            0 => return Ok(()),
+            1 => "There is 1 prepared transaction using the database.".to_string(),
+            n => format!("There are {n} prepared transactions using the database."),
+        };
+        Err(pgarbor_common::PgError::new(pgarbor_common::SqlState(*b"55006"), message).with_detail(detail))
     }
 
     /// 55006 when another session is connected to database `oid`, called `name`.
     pub fn require_unused_database(&self, oid: Oid, name: &str) -> Result<()> {
         match self.other_database_sessions(oid).len() {
-            0 => Ok(()),
+            0 => self.require_none_prepared(oid, format!("database \"{name}\" is being accessed by other users")),
             others => Err(database_in_use(format!("database \"{name}\" is being accessed by other users"), others)),
         }
     }
@@ -770,7 +795,7 @@ impl Txn {
         if temporary {
             return own;
         }
-        let sessions = self.engine.sessions().all();
+        let sessions = self.engine.transaction_sessions();
         let others = sessions.iter().filter(|s| s.id != self.session.id && s.branch == self.branch && s.database_oid == self.database);
         others.filter_map(|s| s.oldest_needed_xid()).fold(own.min(self.xid_snapshot().xmin), u64::min)
     }
@@ -802,8 +827,7 @@ impl Txn {
         let next = self.engine.peek_next_txn_id();
         let others = self
             .engine
-            .sessions()
-            .all()
+            .transaction_sessions()
             .iter()
             .filter(|s| s.id != self.session.id)
             .filter_map(|s| {

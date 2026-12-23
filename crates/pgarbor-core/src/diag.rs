@@ -29,6 +29,8 @@ fn current_txn(s: &SessionShared) -> Option<TxnId> {
 /// `<pid>/<txn>` virtual transaction id; a session with no open transaction reports local id 0
 /// (PG's `InvalidLocalTransactionId`), which is what session-level advisory locks show.
 fn vxid_of(session: SessionId, txn: Option<TxnId>) -> String {
+    // PG shows -1 for the backend of a prepared transaction.
+    let session = SessionId(session.0.max(-1));
     format!("{}/{}", session.0, txn.map_or(0, |t| t.0))
 }
 
@@ -164,7 +166,8 @@ fn lock_row(locktype: &str, session: SessionId, txn: Option<TxnId>, mode: LockMo
         objid: None,
         objsubid: None,
         virtualtransaction: Some(vxid_of(session, txn)),
-        pid: Some(session.0),
+        // NULL for a prepared transaction.
+        pid: (session.0 > 0).then_some(session.0),
         mode: mode.pg_name()?.to_string(),
         granted: true,
         fastpath: false,
@@ -199,7 +202,11 @@ pub fn lock_rows(engine: &Engine, branch_filter: Option<pgarbor_common::BranchId
         if elsewhere || info.granted && !shown.insert((info.session, info.tag.clone(), info.mode)) {
             continue;
         }
-        let owner = sessions.get(info.session);
+        let owner = sessions.get(info.session).or_else(|| engine.prepared.session(info.session));
+        // A prepared transaction has no virtual transaction id of its own to lock.
+        if info.session.0 < 0 && info.tag.locktype == "virtualxid" {
+            continue;
+        }
         if let Some(f) = branch_filter {
             match &owner {
                 Some(s) if s.branch == f => {}
@@ -233,12 +240,12 @@ pub fn lock_rows(engine: &Engine, branch_filter: Option<pgarbor_common::BranchId
     }
 
     // PG holds both as ExclusiveLock for the transaction's lifetime.
-    for s in sessions.all() {
+    for s in engine.transaction_sessions() {
         if !in_scope(&s, branch_filter) {
             continue;
         }
         let a = s.activity();
-        if a.txn.is_some() {
+        if a.txn.is_some() && s.id.0 > 0 {
             let row = lock_row("virtualxid", s.id, a.txn, LockMode::Exclusive)?;
             rows.push(LockRow { virtualxid: row.virtualtransaction.clone(), fastpath: true, ..row });
         }
@@ -270,7 +277,8 @@ fn key_wait_rows(engine: &Engine, s: &SessionShared, wait: &KeyWait, rows: &mut 
         });
     }
     if !waits_for_tuple {
-        let holder = wait.holders.first().and_then(|id| engine.sessions().get(*id));
+        let holder = wait.holders.first();
+        let holder = holder.and_then(|id| engine.sessions().get(*id).or_else(|| engine.prepared.session(*id)));
         rows.push(LockRow {
             transactionid: holder.and_then(|h| h.activity().backend_xid).map(|xid| xid.0),
             granted: false,
@@ -291,7 +299,11 @@ pub fn blocking_pids(engine: &Engine, pid: SessionId) -> Result<Vec<i32>> {
         pids.sort_unstable();
         return Ok(pids);
     }
-    Ok(engine.locks().blocking_sessions(pid)?.into_iter().map(|s| s.0).collect())
+    // PG reports a prepared transaction that blocks as process 0, once.
+    let mut pids: Vec<i32> = engine.locks().blocking_sessions(pid)?.into_iter().map(|s| s.0.max(0)).collect();
+    pids.sort_unstable();
+    pids.dedup();
+    Ok(pids)
 }
 
 /// `pg_safe_snapshot_blocking_pids(pid)`: the sessions whose transactions keep `pid` from taking a safe

@@ -56,7 +56,11 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
     let opts = &params.opts;
     let db = crate::open::open_database(
         &params.target.db_path,
-        &crate::open::OpenSpec { read_only: opts.read_only, ..crate::open::OpenSpec::existing() },
+        &crate::open::OpenSpec {
+            read_only: opts.read_only,
+            max_prepared_transactions: opts.max_prepared_transactions,
+            ..crate::open::OpenSpec::existing()
+        },
     )?;
     let crate::paths::BoundBranch { id: branch_id, name: branch } = crate::paths::bind_listener_branch(&db, &params.target)?;
     let mut cfg = pgarbor_wire::ServerConfig::loopback(&branch).with_branch_id(branch_id);

@@ -26,7 +26,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use pgarbor_common::time::{SystemTime, UNIX_EPOCH};
 
-use pgarbor_catalog::session::{ActivityRow, BranchOp, BranchRow, BranchRows, BranchTable, CursorRow, LockRow, PreparedStatementRow, SettingRow};
+use pgarbor_catalog::session::{ActivityRow, BranchOp, BranchRow, BranchRows, BranchTable, CursorRow, LockRow, PreparedStatementRow, PreparedXactRow, SettingRow};
 use pgarbor_catalog::acl::{has_parameter_privilege, RoleGraph};
 use pgarbor_catalog::builtin::BOOTSTRAP_SUPERUSER;
 use pgarbor_catalog::model::acl_mode;
@@ -304,6 +304,9 @@ pub trait EngineServices {
         Ok(Vec::new())
     }
     /// This session's prepared statements (`pg_prepared_statements`).
+    fn prepared_xacts(&self) -> Result<Vec<PreparedXactRow>> {
+        Ok(Vec::new())
+    }
     fn prepared_statements(&self) -> Result<Vec<PreparedStatementRow>> {
         Ok(Vec::new())
     }

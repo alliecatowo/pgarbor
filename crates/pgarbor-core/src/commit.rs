@@ -71,6 +71,11 @@ impl Txn {
 
     /// Roll back after a failed commit attempt: release everything, clear activity.
     fn abandon_commit(&mut self) {
+        // A prepared transaction stays prepared, with its locks, until a `COMMIT PREPARED` succeeds.
+        if self.prepared_gid.is_some() {
+            self.finished = true;
+            return;
+        }
         crate::ssi::finish_txn(&*self, false);
         let _ = self.release_all();
         self.clear_activity();
@@ -95,6 +100,7 @@ impl Txn {
         //    transaction can still be the first committer that dooms a pivot.
         let engine = Arc::clone(&self.engine);
         if engine.ssi().is_active()
+            && self.prepared_gid.is_none()
             && let Err(e) = engine.ssi().pre_commit(&self) {
                 self.abandon_commit();
                 return Err(e);
@@ -124,7 +130,7 @@ impl Txn {
             engine.sequences().revoke_reservations(SeqCacheKey { branch: self.branch, database: self.database, relid: merge.relid });
         }
         // 3. Nothing to write: no storage access at all. A queued database operation is a write.
-        if self.overlay.is_empty() && self.guarded.is_empty() && self.database_ops.is_empty() {
+        if self.prepared_gid.is_none() && self.overlay.is_empty() && self.guarded.is_empty() && self.database_ops.is_empty() {
             crate::ssi::finish_txn(&self, true);
             let r = self.release_all();
             self.clear_activity();
@@ -266,6 +272,10 @@ pub(crate) fn apply_commit(txn: &Txn, w: &mut WriteTxn<'_>) -> Result<pgarbor_co
             ops::remove_database(&mut t, &branch, oid)?;
         }
         directory::store_next_xid(&mut t, txn.engine.peek_next_txn_id())?;
+        // In the same storage transaction as its writes: they are applied exactly once.
+        if let Some(gid) = &txn.prepared_gid {
+            directory::remove_prepared(&mut t, gid)?;
+        }
         t.root()
     };
     w.set_directory_root(new_dir);
@@ -274,12 +284,16 @@ pub(crate) fn apply_commit(txn: &Txn, w: &mut WriteTxn<'_>) -> Result<pgarbor_co
 
 /// The writes of [`Txn::write_if_unchanged`] whose guards still hold in the tree the commit goes on.
 fn guarded_writes(txn: &Txn, head: &dyn KvRead) -> Result<Vec<(Vec<u8>, Option<Vec<u8>>)>> {
-    let Some(snapshot) = txn.snapshot.as_ref() else { return Ok(Vec::new()) };
     let mut out = Vec::with_capacity(txn.guarded.len());
     for write in &txn.guarded {
         let mut holds = true;
-        for key in &write.unchanged {
-            holds = holds && head.get(key)? == snapshot.base_get(key)?;
+        for (i, key) in write.unchanged.iter().enumerate() {
+            let before = match (&write.base, &txn.snapshot) {
+                (Some(base), _) => base.get(i).cloned().flatten(),
+                (None, Some(snapshot)) => snapshot.base_get(key)?,
+                (None, None) => return Ok(Vec::new()),
+            };
+            holds = holds && head.get(key)? == before;
         }
         if holds {
             out.push((write.key.clone(), write.value.clone()));

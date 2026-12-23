@@ -210,6 +210,9 @@ pub struct OpenOptions {
     pub initial_branch: String,
     /// `max_connections`.
     pub max_sessions: usize,
+    /// `max_prepared_transactions`; 0, PostgreSQL's default, disables `PREPARE TRANSACTION`. Those prepared
+    /// by an earlier run can be committed or rolled back whatever it is.
+    pub max_prepared_transactions: usize,
 }
 
 impl Default for OpenOptions {
@@ -223,6 +226,7 @@ impl Default for OpenOptions {
             page_size: 8192,
             initial_branch: "main".to_string(),
             max_sessions: 100,
+            max_prepared_transactions: 0,
         }
     }
 }

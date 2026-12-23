@@ -62,6 +62,7 @@
 //! `VACUUM`/`DISCARD ALL`/`CREATE DATABASE` use `prevent_in_transaction_block`.
 //! Statements other than ROLLBACK / ROLLBACK TO / COMMIT / END / ABORT in `Failed` fail with 25P02 BEFORE
 //! they are bound (`check_statement_allowed`).
+use std::sync::Arc;
 use pgarbor_exec::{cursors, large_object};
 use pgarbor_common::{PgError, Result, Severity, SqlState};
 use pgarbor_core::{CommitOutcome, IsolationLevel, SubXactId, Txn, TxnKind, TxnOptions};
@@ -498,9 +499,8 @@ impl Session {
         }
     }
 
-    /// `PREPARE TRANSACTION` (PG `PrepareTransactionBlock`, `PrepareTransaction`). `max_prepared_transactions`
-    /// is 0, PostgreSQL's default, and cannot be changed: a transaction is never prepared. The statement
-    /// ends it all the same, after the checks that come first at the end of any transaction.
+    /// `PREPARE TRANSACTION` (PG `PrepareTransactionBlock`, `PrepareTransaction`). Outside a block, or in a
+    /// failed one, it rolls back. A transaction that cannot be prepared is rolled back too.
     fn prepare_transaction(&mut self, gid: &str) -> Result<StatementResult> {
         if matches!(self.block, BlockState::Started | BlockState::ImplicitBlock) {
             self.push_warning(SqlState::NO_ACTIVE_SQL_TRANSACTION, "there is no transaction in progress");
@@ -509,29 +509,38 @@ impl Session {
             self.end_transaction(false)?;
             return Ok(command("ROLLBACK"));
         }
-        let refused = self.check_preparable(gid);
-        self.end_transaction(false)?;
-        Err(refused)
+        if let Err(refused) = self.check_preparable(gid) {
+            self.end_transaction(false)?;
+            return Err(refused);
+        }
+        let max = self.db.inner.opts.max_prepared_transactions;
+        let owner = self.user_oid;
+        let txn = self.txn.take().ok_or_else(no_txn_err)?;
+        let wrote = txn.has_written();
+        self.block = BlockState::Idle;
+        self.deferred = Default::default();
+        let stored = txn.prepare_two_phase(gid, owner, max);
+        // For the session it ends like a commit: its settings stay.
+        let cleanup = self.finish_transaction(stored.is_ok(), wrote);
+        // The catalog this session has in mind is the prepared one, which is not committed.
+        self.env = None;
+        stored?;
+        cleanup?;
+        Ok(command("PREPARE TRANSACTION"))
     }
 
-    /// Why the open transaction cannot be prepared, in the order PG `PrepareTransaction` finds out.
-    fn check_preparable(&mut self, gid: &str) -> PgError {
+    /// Whether the open transaction can be prepared, checked in the order of PG `PrepareTransaction`.
+    fn check_preparable(&mut self, gid: &str) -> Result<()> {
         let refuse = |why: &str| {
-            PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("cannot PREPARE a transaction that has {why}"))
+            Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("cannot PREPARE a transaction that has {why}")))
         };
-        if let Err(e) = self.run_deferred() {
-            return e;
-        }
+        self.run_deferred()?;
         if cursors::has_new_holdable(self.session_key()) {
             return refuse("created a cursor WITH HOLD");
         }
-        if let Err(e) = self.run_on_commit() {
-            return e;
-        }
-        match self.used_temp_relations() {
-            Ok(true) => return refuse("operated on temporary objects"),
-            Ok(false) => {}
-            Err(e) => return e,
+        self.run_on_commit()?;
+        if self.used_temp_relations()? {
+            return refuse("operated on temporary objects");
         }
         if self.txn.as_ref().is_some_and(Txn::has_exported_snapshots) {
             return refuse("exported snapshots");
@@ -539,10 +548,17 @@ impl Session {
         // PG `GIDSIZE`, with the terminating zero.
         if gid.len() >= 200 {
             let message = format!("transaction identifier \"{gid}\" is too long");
-            return PgError::new(SqlState::INVALID_PARAMETER_VALUE, message);
+            return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, message));
         }
-        PgError::new(SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE, "prepared transactions are disabled")
-            .with_hint("Set \"max_prepared_transactions\" to a nonzero value.")
+        if self.db.inner.opts.max_prepared_transactions == 0 {
+            return Err(PgError::new(SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE, "prepared transactions are disabled")
+                .with_hint("Set \"max_prepared_transactions\" to a nonzero value."));
+        }
+        let listen = self.listen.borrow();
+        if !listen.ops.is_empty() || !listen.notifies.is_empty() {
+            return refuse("executed LISTEN, UNLISTEN, or NOTIFY");
+        }
+        Ok(())
     }
 
     /// Whether the open transaction created a temporary relation or holds a lock on one (PG
@@ -559,10 +575,30 @@ impl Session {
     }
 
     /// `COMMIT PREPARED` / `ROLLBACK PREPARED`: no transaction is ever prepared.
-    fn finish_prepared(&mut self, what: &str, gid: &str) -> Result<StatementResult> {
+    fn finish_prepared(&mut self, what: &'static str, gid: &str) -> Result<StatementResult> {
         self.prevent_in_transaction_block(what)?;
-        let message = format!("prepared transaction with identifier \"{gid}\" does not exist");
-        Err(PgError::new(SqlState::UNDEFINED_OBJECT, message))
+        let engine = Arc::clone(self.db.engine());
+        let Some(prepared) = engine.prepared_transaction(gid) else {
+            let message = format!("prepared transaction with identifier \"{gid}\" does not exist");
+            return Err(PgError::new(SqlState::UNDEFINED_OBJECT, message));
+        };
+        if prepared.owner != self.user_oid && self.guc.show("is_superuser")? != "on" {
+            return Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, "permission denied to finish prepared transaction")
+                .with_hint("Must be superuser or the user that prepared the transaction."));
+        }
+        let elsewhere = |what: &str| {
+            PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("prepared transaction belongs to another {what}"))
+                .with_hint(format!("Connect to the {what} where the transaction was prepared to finish it."))
+        };
+        if prepared.branch != self.handle.shared().branch {
+            return Err(elsewhere("branch"));
+        }
+        if prepared.database != self.database_oid {
+            return Err(elsewhere("database"));
+        }
+        let commit = what == "COMMIT PREPARED";
+        engine.finish_prepared(gid, commit)?;
+        Ok(command(what))
     }
 
     /// `ROLLBACK [AND CHAIN]` / `ABORT` (module docs).

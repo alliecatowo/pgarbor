@@ -111,6 +111,7 @@ pub struct Engine {
     pub(crate) storage_changes: crate::later::StorageChanges,
     /// See [`crate::txn::Txn::mark_dead_entries`].
     pub(crate) dead_entry_marks: std::sync::Mutex<std::collections::HashMap<(BranchId, Oid, Oid), u64>>,
+    pub(crate) prepared: crate::twophase::Prepared,
     pub(crate) exported: crate::exported::ExportedSnapshots,
     pub(crate) sessions: SessionRegistry,
     pub(crate) sequences: SequenceStore,
@@ -151,6 +152,7 @@ impl Engine {
             marks: RowMarks::default(),
             next_txn: AtomicU64::new(FIRST_TXN_ID),
             aborted: crate::aborted::AbortedXids::new(),
+            prepared: Default::default(),
             closed: AtomicBool::new(false),
         }
     }
@@ -204,6 +206,7 @@ impl Engine {
         let next_xid = directory::next_xid(&container.snapshot().directory())?;
         let mut engine = Engine::from_parts(container, branches, options.clone());
         engine.next_txn = AtomicU64::new(next_xid.unwrap_or(FIRST_TXN_ID).max(FIRST_TXN_ID));
+        engine.restore_prepared()?;
         Ok(Arc::new(engine))
     }
 

@@ -604,6 +604,55 @@ impl LockManager {
         Ok(())
     }
 
+    /// The transaction-scope locks of `txn` as `(tag, mode, subtransaction)`.
+    pub(crate) fn transaction_locks(&self, session: SessionId, txn: TxnId) -> Vec<(LockTag, LockMode, SubXactId)> {
+        let guard = self.lock();
+        let tags = guard.held_by.get(&session).into_iter().flatten();
+        let mut out = Vec::new();
+        for tag in tags.filter(|t| !matches!(t, LockTag::VirtualTransaction { .. })) {
+            for g in guard.entries.get(tag).into_iter().flat_map(|e| &e.granted) {
+                match g.scope {
+                    LockScope::Transaction { txn: x, subxact } if g.session == session && x == txn => {
+                        out.push((tag.clone(), g.mode, subxact));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether `session` holds `tag` for itself as well as for a transaction.
+    pub(crate) fn holds_for_session(&self, session: SessionId, tag: &LockTag) -> bool {
+        let guard = self.lock();
+        let granted = guard.entries.get(tag).into_iter().flat_map(|e| &e.granted);
+        granted.into_iter().any(|g| g.session == session && g.scope == LockScope::Session)
+    }
+
+    /// Give `session` the locks of a prepared transaction, moving them from `from` if it holds them
+    /// (nobody can get one in between), granting them anew after a restart.
+    pub(crate) fn adopt_locks(
+        &self,
+        from: Option<SessionId>,
+        session: SessionId,
+        txn: TxnId,
+        locks: &[(LockTag, LockMode, SubXactId)],
+    ) -> Result<()> {
+        let mut guard = self.lock();
+        let t: &mut LockTable = &mut guard;
+        for (tag, mode, subxact) in locks {
+            add_grant(t, tag, session, LockScope::Transaction { txn, subxact: *subxact }, *mode);
+        }
+        t.session_txn.insert(session, txn);
+        if let Some(from) = from {
+            release_matching(t, from, &|_, g| matches!(g.scope, LockScope::Transaction { txn: x, .. } if x == txn))?;
+            if t.session_txn.get(&from) == Some(&txn) {
+                t.session_txn.remove(&from);
+            }
+        }
+        Ok(())
+    }
+
     /// Release every Transaction-scope grant of `txn` (commit/abort). Also drops
     /// `session_txn[session]` when it equals `txn`.
     pub fn release_txn(&self, session: SessionId, txn: TxnId) -> Result<()> {

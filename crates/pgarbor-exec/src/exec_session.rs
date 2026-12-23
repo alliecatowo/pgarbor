@@ -18,7 +18,7 @@
 //!   (`activity`, `locks`, `prepared_statements`, `cursors`, `backend_pid`, `blocking_pids`,
 //!   `relation_size`, `server_start_time`, `config_load_time`, `current_query`).
 use pgarbor_catalog::session::{
-    ActivityRow, BranchOp, BranchRow, BranchRows, BranchTable, CursorRow, LockRow, PreparedStatementRow, SequenceStateRow, SettingRow,
+    ActivityRow, BranchOp, BranchRow, BranchRows, BranchTable, CursorRow, LockRow, PreparedStatementRow, PreparedXactRow, SequenceStateRow, SettingRow,
 };
 use pgarbor_catalog::sysfuncs::CatalogCallCtx;
 use pgarbor_catalog::CatalogEnv;
@@ -183,6 +183,9 @@ impl pgarbor_catalog::SessionInfo for ExecSessionInfo<'_, '_> {
     }
     fn transaction_timestamp(&self) -> Option<i64> {
         Some(self.se.txn_ts)
+    }
+    fn prepared_xacts(&self) -> Result<Vec<PreparedXactRow>> {
+        self.se.services.prepared_xacts()
     }
     fn prepared_statements(&self) -> Result<Vec<PreparedStatementRow>> {
         self.se.services.prepared_statements()
