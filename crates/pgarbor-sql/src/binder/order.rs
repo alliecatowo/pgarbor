@@ -765,13 +765,87 @@ fn make_sort_key(b: &mut Binder, target_idx: usize, ty: TypeId, item: &OrderByEx
         Some(OrderBySort::Desc) => (true, default_sort_op(b, ty, true, pos)?),
         Some(OrderBySort::Using(name)) => {
             let op_name = super::expr_ops::using_operator_name(name);
-            let op = resolve_named_op(b, &op_name, ty, ty, pos)?;
-            let descending = index_am::ordering_operator(b.env, op.op).ok_or_else(|| invalid_ordering_op(&op_name, pos))?;
+            // PG `sortby` location: the operator token after USING (`qual_all_Op`), not the sort expression.
+            let op_at = using_keyword_end(b, &item.expr);
+            let op_pos = op_at.map(|at| b.src.pos_of_byte(at)).or(pos);
+            if let Some(at) = op_at {
+                check_using_operator_syntax(b, name, at)?;
+            }
+            let op = resolve_named_op(b, &op_name, ty, ty, op_pos)?;
+            let descending = index_am::ordering_operator(b.env, op.op).ok_or_else(|| invalid_ordering_op(&op_name, op_pos))?;
             (descending, Some(op))
         }
     };
     let nulls_first = nulls_first_for(item.options.nulls_first, descending);
     Ok(SortKey { target_idx, descending, nulls_first, using_op })
+}
+
+/// Byte offset of the operator token that follows `USING` in `expr USING op` (the first word `using`
+/// outside parentheses and quotes after the sort expression).
+fn using_keyword_end(b: &Binder, expr: &Expr) -> Option<usize> {
+    use sqlparser::ast::Spanned;
+    let text = b.src.text().as_bytes();
+    let start = b.src.byte_offset(expr.span().start)?;
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut depth = 0i32;
+    let mut i = start;
+    while i < text.len() {
+        let c = text[i];
+        if c == b'\'' || c == b'"' {
+            i += 1;
+            while i < text.len() && text[i] != c {
+                i += 1;
+            }
+        } else if c == b'(' {
+            depth += 1;
+        } else if c == b')' {
+            depth -= 1;
+        } else if depth == 0
+            && text.get(i..i + 5).is_some_and(|w| w.eq_ignore_ascii_case(b"using"))
+            && (i == 0 || !word(text[i - 1]))
+            && !text.get(i + 5).is_some_and(|&n| word(n))
+        {
+            let mut j = i + 5;
+            while j < text.len() && text[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            return Some(j);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The grammar takes only a symbol operator after USING (`qual_all_Op`), optionally qualified inside
+/// `OPERATOR(schema.op)`. Any other name is a syntax error at the token that does not fit: the name itself
+/// for a bare name, the token after the name inside `OPERATOR(...)`.
+fn check_using_operator_syntax(b: &Binder, name: &ObjectName, op_at: usize) -> Result<()> {
+    let text = b.src.text().as_bytes();
+    let Some(last) = name.0.last().and_then(|p| p.as_ident()) else {
+        return Ok(());
+    };
+    let is_symbol = !last.value.is_empty() && last.value.chars().all(|c| "+-*/<>=~!@#%^&|`?".contains(c));
+    if is_symbol {
+        return Ok(());
+    }
+    let op_form = text.get(op_at..op_at + 8).is_some_and(|w| w.eq_ignore_ascii_case(b"operator"));
+    if op_form {
+        // The token after the name, e.g. `)`.
+        let after = b.src.byte_offset(last.span.end).unwrap_or(op_at);
+        let mut j = after;
+        while j < text.len() && text[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        let tok_len = match text.get(j) {
+            Some(b')' | b'.' | b',') => 1,
+            _ => text[j.min(text.len())..].iter().take_while(|c| c.is_ascii_alphanumeric() || **c == b'_').count().max(1),
+        };
+        let tok = String::from_utf8_lossy(text.get(j..j + tok_len).unwrap_or_default()).into_owned();
+        return Err(PgError::syntax(format!("syntax error at or near \"{tok}\""), Some(b.src.pos_of_byte(j))));
+    }
+    let len = text[op_at..].iter().take_while(|c| c.is_ascii_alphanumeric() || **c == b'_').count().max(1);
+    let tok = String::from_utf8_lossy(text.get(op_at..op_at + len).unwrap_or_default()).into_owned();
+    Err(PgError::syntax(format!("syntax error at or near \"{tok}\""), Some(b.src.pos_of_byte(op_at))))
 }
 
 /// Keep the first occurrence of each (index, direction, operator) key.
