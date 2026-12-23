@@ -286,8 +286,15 @@ fn schedule_tables(tables: &[TableDdl], routines: &[RoutineDdl], text: &mut Stri
     let mut defined = vec![false; routines.len()];
     let mut created = std::collections::HashSet::<&str>::new();
     let mut complete = std::collections::HashSet::<&str>::new();
-    let ready = |c: &ColumnDdl, created: &std::collections::HashSet<&str>, complete: &std::collections::HashSet<&str>| {
-        c.needs.iter().all(|oid| created.contains(oid.as_str()))
+    // Tables that have every column. A column of the row type of a table waits for that: once the type is in use,
+    // PostgreSQL refuses to add a column that rewrites the table.
+    let mut whole = std::collections::HashSet::<&str>::new();
+    let ready = |c: &ColumnDdl,
+                 created: &std::collections::HashSet<&str>,
+                 complete: &std::collections::HashSet<&str>,
+                 whole: &std::collections::HashSet<&str>| {
+        c.row_type.as_deref().is_none_or(|oid| whole.contains(oid))
+            && c.needs.iter().all(|oid| created.contains(oid.as_str()))
             && c.needs_complete.iter().all(|oid| complete.contains(oid.as_str()))
     };
     // Number of columns of each table emitted so far; `None` until the table exists.
@@ -307,6 +314,9 @@ fn schedule_tables(tables: &[TableDdl], routines: &[RoutineDdl], text: &mut Stri
     loop {
         let mut progressed = false;
         for (table, done) in tables.iter().zip(&emitted) {
+            if *done == Some(table.columns.len()) {
+                progressed |= whole.insert(table.oid.as_str());
+            }
             if *done == Some(table.columns.len()) && table.columns.iter().all(|c| c.row_type.as_deref().is_none_or(|oid| complete.contains(oid))) {
                 progressed |= complete.insert(table.oid.as_str());
             }
@@ -325,7 +335,7 @@ fn schedule_tables(tables: &[TableDdl], routines: &[RoutineDdl], text: &mut Stri
         }
         for (table, done) in tables.iter().zip(&mut emitted) {
             match done {
-                None if table.columns.iter().all(|c| ready(c, &created, &complete)) => {
+                None if table.columns.iter().all(|c| ready(c, &created, &complete, &whole)) => {
                     create(table, table.columns.len(), text);
                     created.extend(provides(table, table.columns.len()));
                     *done = Some(table.columns.len());
@@ -333,7 +343,7 @@ fn schedule_tables(tables: &[TableDdl], routines: &[RoutineDdl], text: &mut Stri
                 }
                 None => {}
                 Some(count) => {
-                    while let Some(column) = table.columns.get(*count).filter(|c| ready(c, &created, &complete)) {
+                    while let Some(column) = table.columns.get(*count).filter(|c| ready(c, &created, &complete, &whole)) {
                         text.push_str(&format!("ALTER TABLE {} ADD COLUMN {};\n", table.qualified, column.def));
                         if let Some((oid, ddl)) = &column.identity {
                             text.push_str(ddl);
@@ -356,7 +366,7 @@ fn schedule_tables(tables: &[TableDdl], routines: &[RoutineDdl], text: &mut Stri
             let columns = &table.columns;
             let count = (0..columns.len()).rev().find(|&count| {
                 let (head, tail) = columns.split_at(count);
-                head.iter().all(|c| ready(c, &created, &complete) && c.reads.iter().all(|read| head.iter().any(|h| h.attnum == *read)))
+                head.iter().all(|c| ready(c, &created, &complete, &whole) && c.reads.iter().all(|read| head.iter().any(|h| h.attnum == *read)))
                     && tail.iter().all(|c| c.reads.iter().all(|read| *read <= c.attnum))
             })?;
             Some((index, count))
