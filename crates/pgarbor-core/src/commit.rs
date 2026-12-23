@@ -233,6 +233,7 @@ pub(crate) fn apply_commit(txn: &Txn, w: &mut WriteTxn<'_>) -> Result<pgarbor_co
     local.extend(guarded_writes(txn, &w.tree(old_root))?);
     let shared = (!shared.is_empty()).then(|| WriteBatch::from_map(shared));
     let local = WriteBatch::from_map(local);
+    w.require_feature(txn.features);
     let new_root = w.apply(old_root, &local)?;
     let mut changed = Vec::with_capacity(2);
     if new_root != old_root {

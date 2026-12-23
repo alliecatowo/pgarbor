@@ -245,6 +245,7 @@ fn store(engine: &Engine, branch: &BranchId, name: &str, generation: u64, gid: &
         }
         Ok(t.root())
     })();
+    w.require_feature(pgarbor_storage::FEATURE_PREPARED_XACTS);
     match written {
         Ok(root) => w.set_directory_root(root),
         Err(e) => {
@@ -252,7 +253,6 @@ fn store(engine: &Engine, branch: &BranchId, name: &str, generation: u64, gid: &
             return Err(e);
         }
     }
-    engine.container().require_feature(pgarbor_storage::FEATURE_PREPARED_XACTS);
     w.commit()?;
     Ok(())
 }

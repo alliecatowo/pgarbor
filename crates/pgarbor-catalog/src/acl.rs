@@ -788,7 +788,20 @@ pub fn privilege_mask(
     mask: u32,
     with_grant_option: bool,
 ) -> Result<u32> {
-    Ok(held_privileges(graph, role, owner, acl, mask, with_grant_option))
+    Ok(held_privileges(graph, role, owner, acl, mask, with_grant_option, true))
+}
+
+/// PG `pg_attribute_aclmask`: [`privilege_mask`] for the ACL of one column, on which the data roles hold
+/// nothing. What they hold of the column they hold through its relation.
+pub fn column_privilege_mask(
+    graph: &RoleGraph,
+    role: Oid,
+    owner: Oid,
+    acl: &Acl,
+    mask: u32,
+    with_grant_option: bool,
+) -> Result<u32> {
+    Ok(held_privileges(graph, role, owner, acl, mask, with_grant_option, false))
 }
 
 fn held_privileges(
@@ -798,6 +811,7 @@ fn held_privileges(
     acl: &[AclItem],
     mask: u32,
     with_grant_option: bool,
+    data_roles: bool,
 ) -> u32 {
     if mask == 0 {
         return 0;
@@ -813,7 +827,7 @@ fn held_privileges(
     // PG `pg_class_aclmask_ext`: the data roles hold these on every relation and sequence; no other
     // object is asked about these bits.
     let mut result = 0u32;
-    if !with_grant_option {
+    if data_roles && !with_grant_option {
         for (data_role, held) in [
             (PG_READ_ALL_DATA, acl_mode::SELECT),
             (PG_WRITE_ALL_DATA, acl_mode::INSERT | acl_mode::UPDATE | acl_mode::DELETE),
@@ -889,7 +903,7 @@ impl<'a> SchemaRights<'a> {
             return true;
         }
         let graph = self.graph.get_or_init(|| RoleGraph::of(self.snapshot, self.database));
-        let mut held = held_privileges(graph, self.role, schema.owner, acl, mode, false);
+        let mut held = held_privileges(graph, self.role, schema.owner, acl, mode, false, true);
         if graph.uses_every_schema(self.role) {
             held |= mode & acl_mode::USAGE;
         }

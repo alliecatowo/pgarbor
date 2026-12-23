@@ -150,13 +150,22 @@ fn chunk_id(td: &TableDesc, rowid: u64, attnum: usize, values: &[LongValue]) -> 
     if let Some(v) = values.iter().find(|v| v.attnum as usize == attnum) {
         return Ok(v.id);
     }
-    (rowid.saturating_sub(1))
-        .checked_mul(td.ncols() as u64)
-        .and_then(|n| n.checked_add(attnum as u64 - 1))
-        .and_then(|n| u64::from(u32::MAX).checked_sub(n))
-        .filter(|id| *id >= 1 << 31)
-        .and_then(|id| Oid::try_from(id).ok())
-        .ok_or_else(|| too_many_values(td))
+    unstored_chunk_id(rowid, attnum).ok_or_else(|| too_many_values(td))
+}
+
+/// The number of a value by its place alone, so that it outlives changes of the table's columns: the first
+/// 64 columns of 16 million rows take the upper quarter of the OIDs, the other columns the quarter below.
+fn unstored_chunk_id(rowid: u64, attnum: usize) -> Option<Oid> {
+    const QUARTER: u64 = 1 << 30;
+    const NARROW: u64 = 64;
+    let column = (attnum as u64).checked_sub(1)?;
+    let (below, width, column) = match column.checked_sub(NARROW) {
+        None => (0, NARROW, column),
+        // PG MaxHeapAttributeNumber is 1600.
+        Some(wide) => (QUARTER, 1600 - NARROW, wide),
+    };
+    let n = rowid.saturating_sub(1).checked_mul(width)?.checked_add(column).filter(|n| column < width && *n < QUARTER)?;
+    Oid::try_from(u64::from(u32::MAX) - below - n).ok()
 }
 
 // ---- the rows of a TOAST table -----------------------------------------------------------------------
@@ -340,4 +349,19 @@ pub(crate) fn column_fact(func: Oid, forms: &Datum, attnum: &Datum) -> Result<Da
         pgarbor_plan::PG_COLUMN_TOAST_CHUNK_ID if id != 0 => Datum::Oid(id),
         _ => Datum::Null,
     })
+}
+
+#[cfg(test)]
+mod unstored_tests {
+    use super::unstored_chunk_id;
+
+    #[test]
+    fn numbers_depend_on_the_row_and_column_only_and_do_not_collide() {
+        assert_eq!(unstored_chunk_id(1, 1), Some(u32::MAX));
+        assert_eq!(unstored_chunk_id(2, 1), Some(u32::MAX - 64));
+        assert_eq!(unstored_chunk_id(1, 65), Some(u32::MAX - (1 << 30)));
+        assert_eq!(unstored_chunk_id(1 << 24, 64), Some(u32::MAX - (1 << 30) + 1));
+        assert_eq!(unstored_chunk_id((1 << 24) + 1, 1), None);
+        assert!(unstored_chunk_id(1 << 19, 1600).is_some_and(|id| id >= 1 << 31));
+    }
 }

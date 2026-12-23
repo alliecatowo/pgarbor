@@ -206,6 +206,14 @@ fn mask_any(graph: &RoleGraph, user: Oid, owner: Oid, acl: &Acl, mask: PrivMask)
     Ok(false)
 }
 
+/// [`mask_any`] for the ACL of one column ([`acl::column_privilege_mask`]).
+fn column_mask_any(graph: &RoleGraph, user: Oid, owner: Oid, acl: &Acl, mask: PrivMask) -> Result<bool> {
+    if mask.plain != 0 && acl::column_privilege_mask(graph, user, owner, acl, mask.plain, false)? != 0 {
+        return Ok(true);
+    }
+    Ok(mask.grant != 0 && acl::column_privilege_mask(graph, user, owner, acl, mask.grant, true)? != 0)
+}
+
 // ------------------------------------------------------------------------------------------------
 // Argument handling
 // ------------------------------------------------------------------------------------------------
@@ -317,12 +325,7 @@ struct Owned {
 
 impl Owned {
     fn check(&self, graph: &RoleGraph, user: Oid, mut mask: PrivMask) -> Result<bool> {
-        if matches!(self.kind, AclObject::Table | AclObject::Sequence) {
-            // PG `pg_class_aclmask`: the data roles hold these without any ACL entry.
-            if mask.plain & graph.predefined_data_privileges(user) != 0 {
-                return Ok(true);
-            }
-        }
+        // PG `pg_class_aclmask` takes the catalog writes away first: `pg_write_all_data` does not give them back.
         if self.catalog_table && !graph.is_superuser(user) {
             mask.plain &= !acl::CATALOG_WRITE;
             mask.grant &= !acl::CATALOG_WRITE;
@@ -441,7 +444,7 @@ fn column_check(
             return Ok(None);
         };
         let col_acl = acl::effective_acl(AclObject::Column, rel.owner, col_acl)?;
-        if mask_any(graph, user, rel.owner, &col_acl, mask)? {
+        if column_mask_any(graph, user, rel.owner, &col_acl, mask)? {
             return Ok(Some(true));
         }
     }
@@ -518,7 +521,7 @@ fn has_any_column(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
     if let Some(rel) = snap.relation(oid) {
         for col in rel.columns.iter().filter(|c| !c.dropped) {
             let col_acl = acl::effective_acl(AclObject::Column, rel.owner, col.acl.as_ref())?;
-            if mask_any(&graph, user, rel.owner, &col_acl, mask)? {
+            if column_mask_any(&graph, user, rel.owner, &col_acl, mask)? {
                 return Ok(Datum::Bool(true));
             }
         }

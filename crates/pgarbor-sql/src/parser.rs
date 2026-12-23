@@ -286,13 +286,17 @@ fn decode_masked_strings(tokens: &mut [TokenWithSpan], masked: &str, src: &Sourc
         if masked.get(start..end) != Some(source) {
             let body = source.get(2..source.len().saturating_sub(1)).unwrap_or_default();
             // PostgreSQL gives no position for bytes that are not text in the encoding.
-            let value = decode_escape_string(body, src.encoding(), Some(src.pos_of_byte(start))).map_err(|mut e| {
-                if e.sqlstate == pgarbor_common::SqlState::CHARACTER_NOT_IN_REPERTOIRE {
-                    e.position = None;
+            match decode_escape_string(body, src.encoding(), Some(src.pos_of_byte(start))) {
+                Ok(value) => t.token = Token::EscapedStringLiteral(value),
+                Err(mut e) if e.sqlstate == pgarbor_common::SqlState::CHARACTER_NOT_IN_REPERTOIRE => {
+                    // A continuation may hold the rest of a character: the binder decodes the literal whole.
+                    if crate::legacy_strings::continuation(src.text().as_bytes(), end).is_none() {
+                        e.position = None;
+                        return Err(e);
+                    }
                 }
-                e
-            })?;
-            t.token = Token::EscapedStringLiteral(value);
+                Err(e) => return Err(e),
+            }
         }
     }
     Ok(())

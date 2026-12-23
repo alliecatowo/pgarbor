@@ -294,6 +294,8 @@ pub struct Txn {
     pub(crate) indexed_later: std::collections::BTreeSet<RelId>,
     /// See [`Txn::note_storage_change`].
     pub(crate) storage_changes: Vec<(SubXactId, RelId, crate::later::StorageChange)>,
+    /// Format features of the data written ([`Txn::require_feature`]).
+    pub(crate) features: u64,
     /// Last subxact id handed out (ids start at 1; 0 = top level).
     pub(crate) last_subxact: u32,
     pub(crate) held_keys: HashMap<Vec<u8>, HeldKey>,
@@ -414,6 +416,7 @@ impl Txn {
             savepoints: Vec::new(),
             new_storage: Default::default(),
             storage_changes: Vec::new(),
+            features: 0,
             last_subxact: 0,
             held_keys: HashMap::new(),
             announced_keys: Default::default(),
