@@ -119,7 +119,10 @@ fn execute_items(ctx: &mut Ctx, args: &ExecArgs, session: &mut Session, branch: 
                     if !args.continue_on_error { break; }
                 }
             },
-            ItemKind::CopyFromStdin { .. } | ItemKind::Statement => {
+            ItemKind::Sent { command } if command.as_str() != "\\g" => {
+                return Err(crate::ctx::CliError::from(pgarbor_common::PgError::unimplemented("CLI-09", &format!("{command} in exec"))));
+            }
+            ItemKind::CopyFromStdin { .. } | ItemKind::Statement | ItemKind::Sent { .. } => {
                 let copy = crate::copy_io::install(session, item);
                 let mut output = session.simple_query_raw(&item.text);
                 session.set_copy_channel(None);

@@ -15,6 +15,7 @@ use crate::exit::Exit;
 use crate::{open, paths, render, sql_script};
 use rustyline::error::ReadlineError;
 use crate::cmd::shell_meta::{self, MetaOutcome, ShellSettings};
+use crate::cmd::shell_send;
 use crate::cmd::shell_tools;
 use crate::sql_script::{ItemKind, ScriptItem, ScriptSplitter, SplitState};
 
@@ -158,7 +159,7 @@ fn run_command(ctx: &mut Ctx, session: &mut Session, text: &str, branch: &str) -
 }
 
 /// psql's `ON_ERROR_STOP`: off unless set to something other than a false value.
-fn stops_on_error(settings: &ShellSettings) -> bool {
+pub(crate) fn stops_on_error(settings: &ShellSettings) -> bool {
     settings.variables.get("ON_ERROR_STOP").is_some_and(|value| {
         !matches!(value.to_ascii_lowercase().as_str(), "off" | "false" | "no" | "0")
     })
@@ -212,6 +213,10 @@ pub(crate) fn run_lines(ctx: &mut Ctx, session: &mut Session, settings: &mut She
                     let query = if terminated && item.kind == ItemKind::Statement { sql_script::query_text(&item.text) } else { item.text.clone() };
                     run_statement(ctx, session, settings, &item, &query)?;
                 }
+                ItemKind::Sent { .. } if settings.skipping() => {}
+                ItemKind::Sent { ref command } => {
+                    if let Err(e) = shell_send::run_sent(ctx, session, settings, &item, command) { e.render(ctx); ctx.failed = true; }
+                }
                 ItemKind::Meta => match shell_meta::run_meta(ctx, session, settings, branch, &item.text) {
                     Ok(MetaOutcome::Continue) => (),
                     Ok(MetaOutcome::Quit) => break 'script Flow::Quit,
@@ -247,7 +252,7 @@ fn run_script(ctx: &mut Ctx, session: &mut Session, text: &str, branch: &str, sc
 }
 
 /// Runs a statement typed at a prompt: Ctrl-C cancels it, as in psql, and the shell goes on.
-fn query_until_interrupted(session: &mut Session, sql: &str) -> pgarbor::SimpleQueryOutput {
+pub(crate) fn query_until_interrupted(session: &mut Session, sql: &str) -> pgarbor::SimpleQueryOutput {
     use std::sync::atomic::{AtomicBool, Ordering};
     // Without a handler Ctrl-C keeps its default, so a failure to install one is not fatal.
     let Ok(_guard) = crate::signals::guard_interrupt() else { return session.simple_query_raw(sql) };
@@ -293,26 +298,37 @@ pub(crate) fn timing_line(ms: f64) -> String {
 
 /// Runs one statement and prints what it returned.
 fn run_statement(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, item: &ScriptItem, query: &str) -> CliResult<()> {
+    let text = shell_meta::interpolate(query, &settings.variables);
+    if matches!(item.kind, ItemKind::Statement) { settings.previous_query = Some(text.clone()); }
+    print_query(ctx, session, settings, item, &text)
+}
+
+/// Sends `text` as it is, and gives the outcome. Interactive use cancels it on Ctrl-C.
+pub(crate) fn run_text(session: &mut Session, settings: &ShellSettings, text: &str) -> pgarbor::SimpleQueryOutput {
+    if settings.interactive {
+        query_until_interrupted(session, text)
+    } else {
+        session.simple_query_raw(text)
+    }
+}
+
+/// Sends `text` (already with its variables substituted) and prints its results, timing and errors.
+pub(crate) fn print_query(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, item: &ScriptItem, text: &str) -> CliResult<()> {
     let start = Instant::now();
     let copy = crate::copy_io::install(session, item);
-    let text = shell_meta::interpolate(query, &settings.variables);
-    let mut out = if settings.interactive {
-        query_until_interrupted(session, &text)
-    } else {
-        session.simple_query_raw(&text)
-    };
+    let mut out = run_text(session, settings, text);
     session.set_copy_channel(None);
-    crate::copy_io::hide_stdout_tags(&text, &mut out);
+    crate::copy_io::hide_stdout_tags(text, &mut out);
     ctx.out.write_all(&copy.take()).map_err(|e| CliError::io("could not write COPY data", &e))?;
     let format = settings.format.unwrap_or(crate::cli::FormatArg::Table);
     for statement in &out.statements {
         render::print_result_with(ctx, session, statement, format, &settings.display)?;
     }
-    if matches!(item.kind, ItemKind::Statement) {
+    if matches!(item.kind, ItemKind::Statement | ItemKind::Sent { .. }) {
         shell_tools::remember(settings, &item.text, out.statements);
     }
     if let Some(err) = out.error {
-        render::print_error_in(ctx, session, &text, &err)?;
+        render::print_error_in(ctx, session, text, &err)?;
     }
     if settings.timing { ctx.out_line(&timing_line(start.elapsed().as_secs_f64() * 1000.0)); }
     Ok(())
@@ -447,6 +463,8 @@ pub(crate) fn process_items(ctx: &mut Ctx, session: &mut Session, settings: &mut
                 let query = if item.kind == ItemKind::Statement { sql_script::query_text(&item.text) } else { item.text.clone() };
                 run_statement(ctx, session, settings, &item, &query)?;
             }
+            ItemKind::Sent { .. } if settings.skipping() => {}
+            ItemKind::Sent { ref command } => shell_send::run_sent(ctx, session, settings, &item, command)?,
             ItemKind::Meta => if shell_meta::run_meta(ctx, session, settings, branch, &item.text)? == MetaOutcome::Quit { return Ok(true); },
         }
     }

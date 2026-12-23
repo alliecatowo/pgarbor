@@ -113,3 +113,13 @@ fn dump_refuses_a_column_grant_on_a_view_rather_than_losing_it() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("column privileges of a view"));
 }
+
+/// `\g`, `\gx`, `\gset` and `\gexec` end their statements; `\g` alone sends the previous query
+/// again; the expected bytes are psql 18.6's for the same input.
+#[test]
+fn send_commands_end_statements_and_store_or_run_their_results() {
+    let (code, out, err) = shell("select 1 as a \\gset p_\n\\echo :p_a\nselect 'select 7 as z' \\gexec\nselect 1 where false \\gset\nselect 2 \\gx\n\\g\nselect 3 as c, null as n \\gset q_\n\\echo [:q_c] [:q_n]\nselect 4 \\gset x_\ncreate temp table tg(x int) \\gset\nselect 'select 5' \\gexec\n");
+    assert_eq!(code, 0);
+    assert_eq!(out, "1\n z \n---\n 7\n(1 row)\n\n-[ RECORD 1 ]\n?column? | 2\n\n ?column? \n----------\n        2\n(1 row)\n\n[3] [:q_n]\nCREATE TABLE\n ?column? \n----------\n        5\n(1 row)\n\n");
+    assert_eq!(err, "no rows returned for \\gset\ninvalid variable name: \"x_?column?\"\n");
+}

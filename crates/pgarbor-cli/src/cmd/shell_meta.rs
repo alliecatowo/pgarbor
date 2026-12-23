@@ -49,6 +49,9 @@ pub struct ShellSettings {
     pub last_sql: Option<String>,
     /// The result of the most recent statement, for `\export`.
     pub last_result: Option<pgarbor::StatementResult>,
+    /// The query most recently sent, as psql keeps it: a send command with no statement before it
+    /// sends this again.
+    pub previous_query: Option<String>,
 }
 
 /// One open `\if` block: whether its current branch runs, and whether a branch of it has run
@@ -534,7 +537,7 @@ fn switch_branch(ctx: &mut Ctx, session: &mut Session, target: &str) -> Result<M
 }
 
 /// Strips one pair of matching surrounding quotes from a file argument.
-fn unquote_argument(text: &str) -> &str {
+pub(crate) fn unquote_argument(text: &str) -> &str {
     for quote in ['"', '\''] {
         if let Some(inner) = text.strip_prefix(quote).and_then(|rest| rest.strip_suffix(quote)) {
             return inner;
@@ -544,7 +547,7 @@ fn unquote_argument(text: &str) -> &str {
 }
 
 /// An I/O error without Rust's `(os error N)` suffix, the way psql prints `strerror` text.
-fn io_reason(error: &std::io::Error) -> String {
+pub(crate) fn io_reason(error: &std::io::Error) -> String {
     let text = error.to_string();
     match text.find(" (os error") {
         Some(index) => text[..index].to_owned(),

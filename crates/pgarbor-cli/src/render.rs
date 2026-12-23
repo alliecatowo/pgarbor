@@ -72,18 +72,23 @@ pub fn print_result(ctx: &mut Ctx, session: &Session, out: &StatementOutput, fmt
 /// [`print_result`] with the terminal display options of `display` (`\pset`, `\x`, `\a`, pager).
 pub fn print_result_with(ctx: &mut Ctx, session: &Session, out: &StatementOutput, fmt: FormatArg, display: &Display) -> Result<(), CliError> {
     ctx.progress_clear();
-    for notice in &out.notices {
-        let severity = severity_label(ctx, notice.severity.as_str());
-        let _ = writeln!(ctx.err, "{}{severity}:  {}", ctx.at, notice.message);
-        if let Some(detail) = &notice.detail { let _ = writeln!(ctx.err, "DETAIL:  {detail}"); }
-        if let Some(hint) = &notice.hint { let _ = writeln!(ctx.err, "{}:  {hint}", hint_label(ctx)); }
-    }
+    print_notices(ctx, &out.notices);
     for result in out.earlier.iter().chain([&out.result]) {
         let lines = result_lines(session, result, fmt, display)?;
         display::emit(ctx, &lines, display.pager);
     }
     let _ = ctx.err.flush();
     Ok(())
+}
+
+/// Writes notices to the error stream, as the server sent them.
+pub fn print_notices(ctx: &mut Ctx, notices: &[PgError]) {
+    for notice in notices {
+        let severity = severity_label(ctx, notice.severity.as_str());
+        let _ = writeln!(ctx.err, "{}{severity}:  {}", ctx.at, notice.message);
+        if let Some(detail) = &notice.detail { let _ = writeln!(ctx.err, "DETAIL:  {detail}"); }
+        if let Some(hint) = &notice.hint { let _ = writeln!(ctx.err, "{}:  {hint}", hint_label(ctx)); }
+    }
 }
 
 /// The severity word of a message, colored on a color terminal: `ERROR` (and the worse ones) and
