@@ -276,3 +276,13 @@ fn a_parameter_the_encoding_lacks_aborts_the_transaction() {
     assert_eq!(e.sqlstate.code(), "22P05");
     assert_eq!(error(&mut s, "SELECT 1").0, "25P02");
 }
+
+#[test]
+fn copy_to_refuses_a_null_marker_the_encoding_lacks() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    for format in ["csv", "text"] {
+        let sql = format!("COPY (SELECT 1) TO STDOUT WITH (format {format}, encoding 'LATIN1', null '\u{20ac}')");
+        assert_eq!(error(&mut s, &sql).0, "22P05", "{format}");
+    }
+}
