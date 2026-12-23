@@ -215,3 +215,24 @@ fn a_window_reads_ahead_to_the_row_a_function_asks_for() {
         shows(&mut s, &format!("SELECT {call} FROM generate_series(1, 6000) g"), &["Storage: Disk  Maximum Storage: 106kB"]);
     }
 }
+
+#[test]
+fn each_sub_plan_and_cte_shows_its_own_loops() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    s.simple_query(SETUP).expect("setup");
+    shows(
+        &mut s,
+        "WITH c AS MATERIALIZED (SELECT i FROM es WHERE i <= 3) \
+         SELECT (SELECT count(*) FROM es WHERE i <= 5), (SELECT max(i) FROM es WHERE i <= 7), (SELECT count(*) FROM c)",
+        &[
+            "Filter: (i <= 3)",
+            "Rows Removed by Filter: 9997",
+            "Filter: (i <= 5)",
+            "Rows Removed by Filter: 9995",
+            "Filter: (i <= 7)",
+            "Rows Removed by Filter: 9993",
+            "->  CTE Scan on c (actual rows=3.00 loops=1)",
+        ],
+    );
+}
