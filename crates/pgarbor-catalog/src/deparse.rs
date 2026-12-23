@@ -750,10 +750,11 @@ struct ProcView {
     retset: bool,
 }
 
-fn proc_view(env: &CatalogEnv, func: Oid) -> Result<Option<ProcView>> {
+/// `defaults`: whether the caller prints them. A default is bound again to be printed, which can fail.
+fn proc_view(env: &CatalogEnv, func: Oid, defaults: bool) -> Result<Option<ProcView>> {
     if let Some(f) = env.snapshot().function(func) {
         let default = |a: &FuncArg| -> Result<Option<String>> {
-            let shown = a.default.as_ref().map(|d| env.print_stored(TextOwner::Constant, d, PrintStyle::default()));
+            let shown = a.default.as_ref().filter(|_| defaults).map(|d| env.print_stored(TextOwner::Constant, d, PrintStyle::default()));
             Ok(shown.transpose()?.map(|text| text.into_owned()))
         };
         return Ok(Some(ProcView {
@@ -891,7 +892,7 @@ fn print_function_rettype(env: &CatalogEnv, pv: &ProcView) -> Result<String> {
 /// `pg_get_function_arguments` for a user or builtin function OID.
 // CONTRACT
 pub fn function_arguments(env: &CatalogEnv, func: Oid) -> Result<Option<String>> {
-    let Some(pv) = proc_view(env, func)? else {
+    let Some(pv) = proc_view(env, func, true)? else {
         return Ok(None);
     };
     let mut buf = String::new();
@@ -902,7 +903,7 @@ pub fn function_arguments(env: &CatalogEnv, func: Oid) -> Result<Option<String>>
 /// `pg_get_function_identity_arguments`.
 // CONTRACT
 pub fn function_identity_arguments(env: &CatalogEnv, func: Oid) -> Result<Option<String>> {
-    let Some(pv) = proc_view(env, func)? else {
+    let Some(pv) = proc_view(env, func, false)? else {
         return Ok(None);
     };
     let mut buf = String::new();
@@ -913,7 +914,7 @@ pub fn function_identity_arguments(env: &CatalogEnv, func: Oid) -> Result<Option
 /// `pg_get_function_result` (None for procedures and unknown OIDs).
 // CONTRACT
 pub fn function_result(env: &CatalogEnv, func: Oid) -> Result<Option<String>> {
-    let Some(pv) = proc_view(env, func)? else {
+    let Some(pv) = proc_view(env, func, false)? else {
         return Ok(None);
     };
     if pv.kind == FuncKind::Procedure {
@@ -1011,7 +1012,7 @@ pub fn functiondef(env: &CatalogEnv, func: Oid) -> Result<Option<String>> {
     if f.kind == FuncKind::Aggregate {
         return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("\"{}\" is an aggregate function", f.name)));
     }
-    let pv = proc_view(env, func)?.ok_or_else(|| errors::cache_lookup_failed("function", func))?;
+    let pv = proc_view(env, func, true)?.ok_or_else(|| errors::cache_lookup_failed("function", func))?;
     let isfunction = f.kind != FuncKind::Procedure;
     let mut buf = String::new();
 
@@ -1214,6 +1215,45 @@ pub fn indexdef_for(env: &CatalogEnv, index: &Index) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+
+    /// A printer of a session that cannot bind what is stored.
+    #[derive(Debug)]
+    struct Unbound;
+
+    impl crate::printer::DefinitionPrinter for Unbound {
+        fn print(&self, _: &CatalogEnv, _: TextOwner<'_>, _: &StoredExpr, _: PrintStyle) -> Result<String> {
+            Err(PgError::internal("does not bind"))
+        }
+        fn restyle(&self, _: &CatalogEnv, _: Oid, _: &str, _: PrintStyle) -> Result<String> {
+            Err(PgError::internal("does not bind"))
+        }
+        fn print_rule(&self, _: &CatalogEnv, _: Oid, _: &crate::model::Rule, _: PrintStyle) -> Result<crate::model::Rule> {
+            Err(PgError::internal("does not bind"))
+        }
+    }
+
+    /// PG: f(x integer DEFAULT 1) has identity arguments `x integer` and result `integer`.
+    #[test]
+    fn signatures_without_defaults_do_not_print_them() -> Result<()> {
+        let oid: Oid = 16384;
+        let function: Function = serde_json::from_value(serde_json::json!({
+            "oid": oid, "name": "f", "namespace": 2200, "owner": 10, "kind": FuncKind::Function, "language": 14,
+            "args": [FuncArg { name: "x".into(), type_oid: 23, mode: ArgMode::In,
+                default: Some(StoredExpr { sql: "pg_catalog.abs(1)".into(), ..StoredExpr::default() }) }],
+            "ret": 23, "retset": false, "volatility": crate::model::FuncVolatility::Volatile, "strict": false,
+            "cost": 100.0, "rows": 0.0, "body": "SELECT x",
+        }))
+        .map_err(|e| PgError::internal(e.to_string()))?;
+        let mut data = crate::data::CatalogData::default();
+        data.functions.insert(oid, function.into());
+        let snap = crate::snapshot::CatalogSnapshot::from_parts(Default::default(), data, Default::default());
+        let env = CatalogEnv::new(snap, &Default::default(), 10)?.with_printer(Arc::new(Unbound));
+        assert_eq!(function_identity_arguments(&env, oid)?.as_deref(), Some("x integer"));
+        assert_eq!(function_result(&env, oid)?.as_deref(), Some("integer"));
+        assert!(function_arguments(&env, oid).is_err());
+        Ok(())
+    }
 
     #[test]
     fn index_expr_key_text_wraps_non_function_expressions() {
