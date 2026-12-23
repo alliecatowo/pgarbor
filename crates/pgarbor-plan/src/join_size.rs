@@ -230,8 +230,10 @@ fn condition(st: &PlannerState<'_>, q: &BoundExpr, sides: (&LogicalPlan, &Logica
     if o.op.name == "=" {
         return Ok(same);
     }
-    // `neqjoinsel`: nearly every row has a partner with another value.
-    Ok(if semi { 1.0 - a.nulls() } else { (1.0 - same - a.nulls().max(0.0)).clamp(0.0, 1.0) })
+    // `neqjoinsel`: nearly every row has a partner with another value. Outside semi-joins it is one minus
+    // `eqjoinsel`, which already leaves out the NULLs of both inputs, so the estimate does not depend on the
+    // order of the inputs.
+    Ok(if semi { 1.0 - a.nulls() } else { (1.0 - same).clamp(0.0, 1.0) })
 }
 
 /// Share of the pairs of rows that pass `quals`, or with `semi` of the outer rows that find a partner.
