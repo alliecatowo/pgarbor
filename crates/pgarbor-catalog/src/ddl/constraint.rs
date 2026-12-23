@@ -1639,6 +1639,13 @@ impl<'a> CatalogTxn<'a> {
     // CONTRACT
     pub fn validate_constraint(&mut self, table: Oid, name: &str) -> Result<()> {
         let rel = self.con_check_target(table, "VALIDATE CONSTRAINT")?;
+        self.validate_constraint_of(&rel, name)
+    }
+
+    /// [`Self::validate_constraint`] of a relation that may take the command: the command itself refuses a
+    /// foreign table, while its recursion from a parent reaches one.
+    pub(crate) fn validate_constraint_of(&mut self, rel: &Relation, name: &str) -> Result<()> {
+        let table = rel.oid;
         let Some(con) = self.con_find(table, name) else {
             return Err(errors::constraint_does_not_exist(name, &rel.name));
         };

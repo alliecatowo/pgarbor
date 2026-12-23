@@ -553,3 +553,36 @@ fn a_foreign_key_is_not_cloned_onto_a_foreign_partition() {
     }
     assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_constraint WHERE conrelid = 'ft'::regclass"), ["0"]);
 }
+
+#[test]
+fn index_and_constraint_commands_leave_foreign_members_alone() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db);
+    run(
+        &mut s,
+        "CREATE FOREIGN DATA WRAPPER fw;
+         CREATE SERVER fs FOREIGN DATA WRAPPER fw;
+         CREATE TABLE q (a int) PARTITION BY LIST (a);
+         CREATE FOREIGN TABLE fq PARTITION OF q FOR VALUES IN (1) SERVER fs;
+         CREATE TABLE q2 PARTITION OF q FOR VALUES IN (2);
+         CREATE INDEX qi ON q (a);
+         CREATE TABLE par (a int);
+         CREATE FOREIGN TABLE ch (a int) SERVER fs;
+         ALTER FOREIGN TABLE ch INHERIT par",
+    );
+    for sql in [
+        "ALTER TABLE par ADD CONSTRAINT k CHECK (a > 0)",
+        "ALTER TABLE par ADD CONSTRAINT k2 CHECK (a > 0) NOT VALID",
+        "ALTER TABLE par VALIDATE CONSTRAINT k2",
+        "ALTER TABLE par ALTER a SET NOT NULL",
+        "ALTER TABLE q ADD CONSTRAINT qk CHECK (a > 0)",
+        "ALTER TABLE q ALTER a SET NOT NULL",
+    ] {
+        run(&mut s, sql);
+    }
+    assert_eq!(rows(&mut s, "SELECT inhrelid::regclass::text FROM pg_inherits WHERE inhparent = 'qi'::regclass"), ["q2_a_idx"]);
+    assert_eq!(
+        rows(&mut s, "SELECT conname FROM pg_constraint WHERE conrelid = 'ch'::regclass AND convalidated ORDER BY 1"),
+        ["k", "k2", "par_a_not_null"]
+    );
+}

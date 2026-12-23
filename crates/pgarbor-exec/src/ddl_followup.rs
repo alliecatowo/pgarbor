@@ -114,7 +114,13 @@ pub(crate) fn run_followups_by_table(
     for fu in follow_ups.iter().filter(creates) {
         with_executor(&mut *cx, |ex| run_one(ex, fu))?;
     }
-    for fu in follow_ups.iter().filter(|f| !creates(f)) {
+    // PG `ATRewriteTables` passes over a relation without storage: a foreign child or partition is neither
+    // rewritten nor scanned.
+    let foreign = |f: &&FollowUp| {
+        scanned_table(f).is_some_and(|t| cx.se.env.snapshot().relation(t).is_some_and(|r| r.kind == pgarbor_catalog::RelKind::ForeignTable))
+    };
+    let todo: Vec<&FollowUp> = follow_ups.iter().filter(|f| !creates(f) && !foreign(f)).collect();
+    for fu in todo {
         match fu {
             // These two take the `ExecContext` itself, so they run outside an `Executor`.
             FollowUp::PopulateMatView { relation } => {
