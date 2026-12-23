@@ -836,7 +836,7 @@ pub fn bind_maintenance(b: &mut Binder, stmt: Option<&Statement>, extra: Option<
     }
     match extra {
         Some(ExtraStatement::Reindex { kind, options, name, concurrently }) => {
-            bind_reindex(b, *kind, options, name.as_ref(), *concurrently)
+            bind_reindex(b, *kind, options, name.as_ref(), *concurrently).map_err(|error| tablespace_first(b, options, error))
         }
         Some(ExtraStatement::Cluster { table, index, verbose }) => {
             bind_cluster(b, table.as_ref(), index.as_ref(), *verbose)
@@ -1122,6 +1122,22 @@ fn may_reindex_all(env: &CatalogEnv, owner: Option<Oid>) -> Result<bool> {
             Some(owner) => roles.has_privs_of_role(user, owner)?,
             None => false,
         })
+}
+
+/// PG `ExecReindex` looks the tablespace up before the name of the target, so its error comes before
+/// `error` of the target. A statement without one of those looks it up when it runs, after the event triggers.
+fn tablespace_first(b: &Binder, options: &[MaintenanceOption], error: PgError) -> PgError {
+    let Ok(Some(name)) = reindex_options(options).map(|o| o.tablespace) else { return error };
+    let (snap, database) = (b.env.snapshot(), b.env.database());
+    let Some(space) = snap.tablespace_by_name(&name) else { return pgarbor_catalog::errors::tablespace_does_not_exist(&name) };
+    if space.oid == snap.default_tablespace_of(database) {
+        return error;
+    }
+    match snap.may_create_in_tablespace(space, database, b.env.current_user()) {
+        Ok(true) => error,
+        Ok(false) => pgarbor_catalog::errors::permission_denied_for("tablespace", &name),
+        Err(e) => e,
+    }
 }
 
 /// REINDEX {INDEX|TABLE|SCHEMA|DATABASE|SYSTEM}. Accepted with no physical effect.
