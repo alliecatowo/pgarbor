@@ -51,6 +51,12 @@ fn rechecked(m: &IndexMatch, q: &MatchedQual) -> bool {
     q.exact && (!matches!(q.qual.kind, ExprKind::RowCompare(_)) || m.conds.contains(&q.qual))
 }
 
+/// PG keeps `key IS TRUE` and `key IS FALSE` as a filter, the index condition made of them notwithstanding, and a
+/// condition that filters is not rechecked besides.
+fn filtered(q: &MatchedQual) -> bool {
+    matches!(q.qual.kind, ExprKind::BooleanTest(_))
+}
+
 impl<'c> Path<'c> {
     fn of_index(rel: &RelEstimate, c: Candidate<'c>) -> Option<Path<'c>> {
         // An index that holds all that is read is also read whole for a bitmap, unless it is read for its order.
@@ -131,7 +137,7 @@ impl<'c> Path<'c> {
     fn proven(&self) -> Vec<BoundExpr> {
         match &self.tree {
             Tree::Btree { predicate, m, .. } => {
-                let exact = m.matched.iter().filter(|q| rechecked(m, q)).map(|q| &q.qual);
+                let exact = m.matched.iter().filter(|q| rechecked(m, q) && !filtered(q)).map(|q| &q.qual);
                 exact.chain(&m.conds).chain(predicate).cloned().collect()
             }
             Tree::Other(s) => s.recheck.clone(),
@@ -145,7 +151,7 @@ impl<'c> Path<'c> {
     fn recheck(&self, in_arm: bool) -> Vec<BoundExpr> {
         match &self.tree {
             Tree::Btree { predicate, m, .. } => {
-                let mut out: Vec<BoundExpr> = m.matched.iter().filter(|q| rechecked(m, q) || in_arm).map(|q| q.qual.clone()).collect();
+                let mut out: Vec<BoundExpr> = m.matched.iter().filter(|q| (rechecked(m, q) && !filtered(q)) || in_arm).map(|q| q.qual.clone()).collect();
                 out.extend(predicate.iter().filter(|p| !implied_by(&m.conds, p)).cloned());
                 out
             }
@@ -207,7 +213,8 @@ impl<'c> Path<'c> {
     ) -> PlanNode {
         let cost = self.heap_cost(rel, &scan.quals);
         let (recheck, proven) = (self.recheck(false), self.proven());
-        let answered = if self.is_exact() { self.recheck(true) } else { Vec::new() };
+        let mut answered = if self.is_exact() { self.recheck(true) } else { Vec::new() };
+        answered.retain(|q| !matches!(q.kind, ExprKind::BooleanTest(_)));
         let filter = scan
             .quals
             .iter()

@@ -153,15 +153,15 @@ fn an_index_that_holds_all_that_is_read_is_read_whole_for_a_bitmap() {
 fn null_tests_on_columns_that_cannot_be_null_are_decided_in_joins_and_per_inheritance_member() {
     let db = Database::in_memory().unwrap();
     let mut s = db.connect(None, SessionOptions::default()).unwrap();
-    for sql in ["CREATE TABLE t (a int NOT NULL)", "CREATE TABLE p (a int NOT NULL)", "CREATE TABLE c () INHERITS (p)",
-        "ALTER TABLE ONLY c ALTER a DROP NOT NULL"] {
+    for sql in ["CREATE TABLE t (a int NOT NULL)", "CREATE TABLE p (a int)", "CREATE TABLE c () INHERITS (p)",
+        "ALTER TABLE c ALTER a SET NOT NULL"] {
         s.simple_query(sql).unwrap_or_else(|e| panic!("{sql}: {}", e.message));
     }
     assert_eq!(
         plan(&mut s, "SELECT * FROM t x LEFT JOIN t y ON x.a IS NULL"),
         "Nested Loop Left Join\nJoin Filter: false\n->  Seq Scan on t x\n->  Result\nOne-Time Filter: false"
     );
-    assert_eq!(plan(&mut s, "SELECT * FROM p WHERE a IS NULL"), "Seq Scan on c p\nFilter: (a IS NULL)");
+    assert_eq!(plan(&mut s, "SELECT * FROM p WHERE a IS NULL"), "Seq Scan on p\nFilter: (a IS NULL)");
 }
 
 #[test]
