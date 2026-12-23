@@ -8102,6 +8102,14 @@ fn mark_alter_constraint(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Ve
         while flags[3] != Some(true) && j < sig.len() {
             let not = word(j).as_deref() == Some("NOT");
             let at = j + usize::from(not || word(j).as_deref() == Some("NO"));
+            if word(j).as_deref() == Some("NO") && word(at).as_deref() != Some("INHERIT") {
+                // gram.y takes `NO` only in `NO INHERIT`: `NO DEFERRABLE` fails at the word after `NO`.
+                let msg = match sig.get(at).map(|&i| toks[i].token.to_string()) {
+                    Some(written) => format!("syntax error at or near \"{written}\""),
+                    None => "syntax error at end of input".to_owned(),
+                };
+                return Err(PgError::syntax(msg, pos(at)));
+            }
             if not && word(at).as_deref() == Some("VALID") {
                 let err = PgError::new(pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED, "constraints cannot be altered to be NOT VALID");
                 return Err(match pos(j) {
@@ -9933,6 +9941,11 @@ mod tests {
         assert!(parse("ALTER TABLE fk ALTER CONSTRAINT fk_ne NO INHERIT").is_ok());
         let e = parse("ALTER TABLE fk ALTER CONSTRAINT fk_ne NOT VALID").err().expect("refused");
         assert_eq!(e.sqlstate.code(), "0A000");
+        // PostgreSQL 18.6: `NO` is only `NO INHERIT`; the error names the word after it.
+        let e = parse("ALTER TABLE fk ALTER CONSTRAINT fk_ne NO DEFERRABLE").err().expect("refused");
+        assert_eq!((e.sqlstate.code(), e.message.as_str()), ("42601", "syntax error at or near \"DEFERRABLE\""));
+        let e = parse("ALTER TABLE fk ALTER CONSTRAINT fk_ne NO").err().expect("refused");
+        assert_eq!((e.sqlstate.code(), e.message.as_str()), ("42601", "syntax error at end of input"));
     }
 
     #[test]
