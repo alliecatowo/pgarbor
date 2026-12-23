@@ -99,7 +99,8 @@ pub struct ServeOpts {
     #[arg(long, default_value_t = 0)]
     pub max_prepared_transactions: usize,
     /// Server setting as PostgreSQL's `-c name=value` (repeatable): SHOW reports it and every session
-    /// starts with it. `max_connections` sets the session limit; `listen_addresses` one bind host.
+    /// starts with it. `max_connections` sets the session limit, `max_prepared_transactions` the two-phase
+    /// limit, `listen_addresses` one bind host; these override their dedicated options.
     #[arg(short = 'c', long = "set", value_name = "NAME=VALUE")]
     pub settings: Vec<String>,
     /// Allow non-loopback `--host` (requires --auth password|md5|scram-sha-256; there is no TLS yet).
