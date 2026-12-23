@@ -46,3 +46,22 @@ fn predefined_data_roles_show_in_privilege_functions() {
     use pgarbor_types::Datum::Bool;
     assert_eq!(out, vec![vec![Bool(true), Bool(true), Bool(true), Bool(false)]]);
 }
+
+#[test]
+fn pg_write_all_data_does_not_write_system_catalogs() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    for sql in ["CREATE ROLE w", "GRANT pg_write_all_data TO w"] {
+        execute(&mut s, sql);
+    }
+    let out = support::rows(
+        &mut s,
+        "SELECT has_table_privilege('w','pg_catalog.pg_class','UPDATE'), \
+         has_table_privilege('w','pg_catalog.pg_class','INSERT, DELETE'), \
+         has_any_column_privilege('w','pg_catalog.pg_class','UPDATE'), \
+         has_column_privilege('w','pg_catalog.pg_class','relname','INSERT'), \
+         has_table_privilege('w','pg_catalog.pg_views','UPDATE')",
+    );
+    use pgarbor_types::Datum::Bool;
+    assert_eq!(out, vec![vec![Bool(false), Bool(false), Bool(false), Bool(false), Bool(true)]]);
+}
