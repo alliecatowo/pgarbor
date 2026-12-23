@@ -43,12 +43,17 @@ pub enum Definition {
 
 /// Builds the SQL of a listing. `plus` is the `+` modifier (roles also show system roles).
 pub fn listing_sql(listing: Listing, plus: bool, pattern: &str) -> String {
+    listing_sql_with(listing, plus, false, pattern)
+}
+
+/// `listing_sql` with the `S` modifier: `system` also lists the system catalogs (relation listings only).
+pub fn listing_sql_with(listing: Listing, plus: bool, system: bool, pattern: &str) -> String {
     match listing {
-        Listing::Tables => relations_sql("'r', 'p'", false, pattern, plus),
-        Listing::Indexes => relations_sql("'i', 'I'", true, pattern, plus),
-        Listing::Views => relations_sql("'v'", false, pattern, plus),
-        Listing::Sequences => relations_sql("'S'", false, pattern, plus),
-        Listing::Relations => relations_sql("'r', 'p', 'v', 'm', 'S', 'f'", false, pattern, plus),
+        Listing::Tables => relations_sql("'r', 'p'", false, pattern, plus, system),
+        Listing::Indexes => relations_sql("'i', 'I'", true, pattern, plus, system),
+        Listing::Views => relations_sql("'v'", false, pattern, plus, system),
+        Listing::Sequences => relations_sql("'S'", false, pattern, plus, system),
+        Listing::Relations => relations_sql("'r', 'p', 'v', 'm', 'S', 'f'", false, pattern, plus, system),
         Listing::Schemas => {
             let filter = if pattern.is_empty() {
                 "nspname !~ '^pg_' AND nspname <> 'information_schema'".to_string()
@@ -127,7 +132,7 @@ pub fn listing_sql(listing: Listing, plus: bool, pattern: &str) -> String {
                  WHERE t.typtype = 'd' {filter} ORDER BY 1, 2"
             )
         }
-        Listing::MaterializedViews => relations_sql("'m'", false, pattern, plus),
+        Listing::MaterializedViews => relations_sql("'m'", false, pattern, plus, system),
         Listing::ForeignTables => {
             let kind = 'f';
             let type_name = "foreign table";
@@ -175,8 +180,8 @@ pub fn listing_title(listing: Listing) -> &'static str {
 /// Runs a listing and prints it as psql does: a title centred over the table, then the table.
 /// Roles have no row count; the other listings end with `(N rows)`. An empty materialized view or
 /// foreign table list prints psql's "Did not find" message instead of a table.
-pub fn run_listing(ctx: &mut Ctx, session: &mut Session, settings: &ShellSettings, listing: Listing, plus: bool, pattern: &str) -> Result<(), CliError> {
-    let sql = listing_sql(listing, plus, pattern);
+pub fn run_listing(ctx: &mut Ctx, session: &mut Session, settings: &ShellSettings, listing: Listing, plus: bool, system: bool, pattern: &str) -> Result<(), CliError> {
+    let sql = listing_sql_with(listing, plus, system, pattern);
     let output = session.simple_query_raw(&sql);
     if let Some(error) = output.error {
         return render::print_error(ctx, &sql, &error);
@@ -681,7 +686,7 @@ pub fn show_definition(ctx: &mut Ctx, session: &mut Session, definition: Definit
 
 /// `\dt`, `\di`, `\dv`, `\ds` and `\d` (psql `listTables`). Without a pattern the system schemas are
 /// left out.
-fn relations_sql(kinds: &str, indexes: bool, pattern: &str, plus: bool) -> String {
+fn relations_sql(kinds: &str, indexes: bool, pattern: &str, plus: bool, system: bool) -> String {
     let (table, mut join) = if indexes {
         (", t.relname AS \"Table\"", "LEFT JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid LEFT JOIN pg_catalog.pg_class t ON t.oid = i.indrelid ".to_string())
     } else {
@@ -704,7 +709,12 @@ fn relations_sql(kinds: &str, indexes: bool, pattern: &str, plus: bool) -> Strin
          WHEN 'f' THEN 'foreign table' WHEN 'p' THEN 'partitioned table' WHEN 'I' THEN 'partitioned index' END AS \"Type\", \
          pg_catalog.pg_get_userbyid(c.relowner) AS \"Owner\"{table}{extra} FROM pg_catalog.pg_class c \
          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace {join}WHERE c.relkind IN ({kinds}) {} ORDER BY 1, 2",
-        name_clause(pattern, "n.nspname", "c.relname", "pg_catalog.pg_table_is_visible(c.oid)")
+        // `\dtS` without a pattern lists the system schemas too, but still only the visible objects.
+        if system && pattern.is_empty() {
+            "AND pg_catalog.pg_table_is_visible(c.oid)".to_string()
+        } else {
+            name_clause(pattern, "n.nspname", "c.relname", "pg_catalog.pg_table_is_visible(c.oid)")
+        }
     )
 }
 

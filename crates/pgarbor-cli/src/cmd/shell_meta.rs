@@ -84,6 +84,9 @@ pub fn run_meta(
     }
     let (command, plus, arg) = crate::meta::parse(line);
     let arg = arg.trim();
+    // The `S` modifier (system objects too) follows the kind letters: `\dtS`, `\dS`.
+    let system = command.len() >= 2 && command.len() <= 3 && command.starts_with('d') && command.ends_with('S');
+    let command = if system { command[..command.len() - 1].to_owned() } else { command };
     if matches!(command.as_str(), "if" | "elif" | "else" | "endif") {
         conditional(ctx, settings, &command, &interpolate(arg, &settings.variables));
         return Ok(MetaOutcome::Continue);
@@ -92,6 +95,9 @@ pub fn run_meta(
         return Ok(MetaOutcome::Continue);
     }
     // The `+` modifier (extra columns) is only implemented for `\du` and `\dg`; elsewhere it is refused.
+    if system && (!matches!(command.as_str(), "dt" | "dv" | "di" | "ds" | "dm" | "d") || (command == "d" && !arg.is_empty())) {
+        return Err(CliError::from(pgarbor_common::PgError::unimplemented("CLI-09", "the S modifier on this command")));
+    }
     if plus && !matches!(command.as_str(), "du" | "dg" | "d" | "dt" | "dv" | "di" | "ds" | "dm") {
         return Err(CliError::from(pgarbor_common::PgError::unimplemented("CLI-09", &format!("\\{command}+"))));
     }
@@ -149,7 +155,7 @@ pub fn run_meta(
                 "dE" => Listing::ForeignTables,
                 _ => Listing::Functions,
             };
-            run_listing(ctx, session, settings, listing, plus, arg)?;
+            run_listing(ctx, session, settings, listing, plus, system, arg)?;
             Ok(MetaOutcome::Continue)
         }
         "sf" | "sv" => {
@@ -206,7 +212,7 @@ pub fn run_meta(
                 "ds" => Listing::Sequences,
                 _ => Listing::Relations,
             };
-            run_listing(ctx, session, settings, listing, plus, arg)?;
+            run_listing(ctx, session, settings, listing, plus, system, arg)?;
             Ok(MetaOutcome::Continue)
         }
         "e" | "ef" | "save" | "run" | "saved" | "watch" | "export" => {
