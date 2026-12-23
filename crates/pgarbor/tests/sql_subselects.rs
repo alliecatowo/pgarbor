@@ -2,7 +2,7 @@
 mod support;
 use pgarbor::Database;
 use pgarbor_types::Datum;
-use support::{rows, session};
+use support::{execute, rows, session};
 
 fn text(rows: Vec<Vec<Datum>>) -> Vec<String> {
     rows.into_iter()
@@ -28,8 +28,8 @@ fn grouping_of_an_outer_level_and_direct_arguments_under_rollup() {
 fn any_with_an_operator_across_types() {
     let db = Database::in_memory().unwrap();
     let mut s = session(&db, "main");
-    rows(&mut s, "CREATE FUNCTION int8_text_eq(int8, text) RETURNS boolean LANGUAGE sql AS 'SELECT $1::text = $2'");
-    rows(&mut s, "CREATE OPERATOR = (procedure = int8_text_eq, leftarg = int8, rightarg = text)");
+    execute(&mut s, "CREATE FUNCTION int8_text_eq(int8, text) RETURNS boolean LANGUAGE sql AS 'SELECT $1::text = $2'");
+    execute(&mut s, "CREATE OPERATOR = (procedure = int8_text_eq, leftarg = int8, rightarg = text)");
     let sql = "SELECT q FROM (VALUES (123::int8), (4)) v(q) WHERE q IN (SELECT '123'::text)";
     assert_eq!(rows(&mut s, sql), vec![vec![Datum::Int8(123)]]);
 }
@@ -38,14 +38,15 @@ fn any_with_an_operator_across_types() {
 fn conditions_on_a_sub_select_under_a_window() {
     let db = Database::in_memory().unwrap();
     let mut s = session(&db, "main");
-    rows(&mut s, "CREATE TABLE e (d text, n int)");
+    execute(&mut s, "CREATE TABLE e (d text, n int)");
     let sql = "EXPLAIN (COSTS OFF) SELECT * FROM (SELECT d, row_number() OVER (PARTITION BY d ORDER BY n) r FROM e) s \
                WHERE r < 3";
     let plan = text(rows(&mut s, sql));
     assert_eq!(
         plan.iter().map(|line| line.trim()).collect::<Vec<_>>(),
         [
-            "WindowAgg",
+            "Subquery Scan on s",
+            "->  WindowAgg",
             "Window: w1 AS (PARTITION BY e.d ORDER BY e.n ROWS UNBOUNDED PRECEDING)",
             "Run Condition: (row_number() OVER w1 < 3)",
             "->  Sort",

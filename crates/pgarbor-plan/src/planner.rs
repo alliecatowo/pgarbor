@@ -56,6 +56,7 @@ use crate::build_dml;
 use crate::context::{PlanContext, PlannerState};
 use crate::cost;
 use crate::explain;
+use crate::explain_scan;
 use crate::index;
 use crate::join;
 use crate::logical::{LockedTable, LogicalFilter, LogicalLockRows, LogicalNode, LogicalPlan, LogicalProject, LogicalScan, LogicalWindow, Policy, ScanSource};
@@ -611,7 +612,7 @@ fn plan_subquery_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalSca
     est.total_cost += cost::projection_cost(st, &child_exprs, child_est.rows);
     let width = match &child.kind {
         NodeKind::Project(p) if explain::drops_junk(&child) => p.input.width(),
-        _ => child.width(),
+        _ => child.width() + usize::from(explain_scan::keys_left_out(&child)),
     };
     let merged = st.merged_levels.contains(&child_lp.level) && !st.barrier_scans.contains(&(lp.level, scan.rt_index));
     let boundary = SubqueryScan { level: lp.level, rt_index: scan.rt_index, width, merged, whole: false };

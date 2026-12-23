@@ -93,6 +93,34 @@ fn hands_on(scan: &SubqueryScan, output: &[BoundExpr], own: bool) -> bool {
     (own && scan.whole) || (output.len() == scan.width && output.iter().zip(1..).all(is_column))
 }
 
+/// Whether the query of `plan` groups or windows by a value it does not return. PostgreSQL carries such a key as a
+/// resjunk column of the sub-select, so that the scan of it hands on fewer columns than it reads.
+pub(crate) fn keys_left_out(plan: &PlanNode) -> bool {
+    let mut node = plan;
+    loop {
+        let left_out = |key: &BoundExpr, input: &PlanNode| {
+            let term = over_input(key, input);
+            !matches!(term.kind, ExprKind::Const(_)) && !plan.vars.contains(&term)
+        };
+        match &node.kind {
+            NodeKind::Aggregate(a) if a.group_keys.iter().any(|k| left_out(k, &a.input)) => return true,
+            NodeKind::WindowAgg(w) => {
+                let keys = w.partition_by.iter().chain(w.order_by.iter().map(|k| &k.expr));
+                if keys.into_iter().any(|k| left_out(k, &w.input)) {
+                    return true;
+                }
+            }
+            // The columns of a sub-select below are its own.
+            NodeKind::Project(p) if p.scan.is_some() => return false,
+            _ => {}
+        }
+        match node.children()[..] {
+            [child] => node = child,
+            _ => return false,
+        }
+    }
+}
+
 /// `e` as it reads where it refers to a slot of `input`.
 pub(crate) fn over_input(e: &BoundExpr, input: &PlanNode) -> BoundExpr {
     over_row(e, &input.vars)

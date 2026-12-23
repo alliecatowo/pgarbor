@@ -10,7 +10,8 @@ use pgarbor_types::Datum;
 fn a_role_made_in_one_database_is_set_in_another() {
     let db = Database::in_memory().expect("create");
     let mut main = session(&db, "main");
-    execute(&mut main, "CREATE ROLE r1; CREATE DATABASE d");
+    execute(&mut main, "CREATE ROLE r1");
+    execute(&mut main, "CREATE DATABASE d");
     let options = SessionOptions { database: "d".into(), ..SessionOptions::default() };
     let mut other = db.session("main", options).expect("connect to d");
 
