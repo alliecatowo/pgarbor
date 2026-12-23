@@ -99,7 +99,11 @@ fn large_object_import_streams_long_files() {
     let data: Vec<u8> = (0..200_003u32).map(|i| (i % 251) as u8).collect();
     std::fs::write(&file, &data).unwrap();
     execute(&mut s, &format!("SELECT lo_import('{}', 9102)", quoted(&file)));
-    assert_eq!(rows(&mut s, "SELECT lo_get(9102)"), vec![vec![Datum::Bytea(data)]]);
+    assert_eq!(rows(&mut s, "SELECT lo_get(9102)"), vec![vec![Datum::Bytea(data.clone())]]);
+    // And back, in as many chunks.
+    let copy = dir.path().join("it's a copy");
+    execute(&mut s, &format!("SELECT lo_export(9102, '{}')", quoted(&copy)));
+    assert_eq!(std::fs::read(&copy).unwrap(), data);
     // A file that cannot be read leaves no object behind.
     assert!(s.simple_query(&format!("SELECT lo_import('{}', 9103)", quoted(dir.path()))).is_err());
     assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_largeobject_metadata WHERE oid = 9103"), vec![vec![Datum::Int8(0)]]);
