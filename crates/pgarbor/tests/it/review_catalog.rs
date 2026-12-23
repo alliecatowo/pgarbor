@@ -77,3 +77,22 @@ fn a_table_the_statement_cannot_reach_does_not_refuse_it() {
     assert_eq!(seen(&mut s, "UPDATE pa SET v = 5"), format!("55000 cannot update table \"pa21\" because it {NO_IDENTITY} updates"));
     assert_eq!(seen(&mut s, "DELETE FROM par"), format!("55000 cannot delete from table \"kid\" because it {NO_IDENTITY} deletes"));
 }
+
+#[test]
+fn a_view_is_made_over_a_recursive_query_with_search_or_cycle() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    let r = "WITH RECURSIVE r(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM r WHERE n < 3)";
+    for (name, clause) in [
+        ("v1", "SEARCH DEPTH FIRST BY n SET o"),
+        ("v2", "CYCLE n SET cy USING pa"),
+        ("v3", "SEARCH BREADTH FIRST BY n SET o CYCLE n SET cy USING pa"),
+    ] {
+        execute(&mut s, &format!("CREATE VIEW {name} AS {r} {clause} SELECT n FROM r"));
+        assert_eq!(seen(&mut s, &format!("SELECT * FROM {name}")), "1; 2; 3");
+        // The definition reads back as a view that answers alike.
+        let text = seen(&mut s, &format!("SELECT pg_get_viewdef('{name}')"));
+        execute(&mut s, &format!("CREATE VIEW {name}_again AS {}", text.trim_end_matches(';')));
+        assert_eq!(seen(&mut s, &format!("SELECT * FROM {name}_again")), "1; 2; 3", "{text}");
+    }
+}

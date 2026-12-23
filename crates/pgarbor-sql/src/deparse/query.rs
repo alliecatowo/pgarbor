@@ -2156,10 +2156,17 @@ fn without_search_cycle(bq: &BoundQuery, spec: &SearchCycle) -> Result<WrittenCt
     fn shape() -> PgError {
         PgError::internal("unexpected shape of a SEARCH or CYCLE query")
     }
-    fn term(wrapper: &BoundQuery) -> Result<&BoundQuery> {
+    fn term(wrapper: &BoundQuery) -> Result<BoundQuery> {
         let QueryBody::Select(sel) = &wrapper.body else { return Err(shape()) };
         match sel.range_table.first().map(|r| &r.kind) {
-            Some(RangeKind::Subquery { query }) => Ok(query),
+            Some(RangeKind::Subquery { query }) => Ok((**query).clone()),
+            // A VALUES term is a range entry of its own kind.
+            Some(RangeKind::Values { values }) => {
+                let mut term = wrapper.clone();
+                term.output.truncate(values.types.len());
+                term.body = QueryBody::Values(values.clone());
+                Ok(term)
+            }
             _ => Err(shape()),
         }
     }
@@ -2178,8 +2185,8 @@ fn without_search_cycle(bq: &BoundQuery, spec: &SearchCycle) -> Result<WrittenCt
         let (Some(to), Some(default)) = (&to.default, default.arms.first()) else { return Err(shape()) };
         mark_values = Some(((**to).clone(), default.result.clone()));
     }
-    let left = term(&set.left)?.clone();
-    let mut right = term(&set.right)?.clone();
+    let left = term(&set.left)?;
+    let mut right = term(&set.right)?;
     let QueryBody::Select(sel) = &mut right.body else { return Err(shape()) };
     let own = sel.target_list.len().checked_sub(added).ok_or_else(shape)?;
     sel.target_list.truncate(own);
