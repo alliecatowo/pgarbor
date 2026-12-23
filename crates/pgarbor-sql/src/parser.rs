@@ -3444,6 +3444,14 @@ fn index_tablespace_clause(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<
                 let Some(name) = sig.get(k + 1).and_then(|&i| ident_text(&toks[i].token)) else {
                     return Err(unexpected_token(&toks, sig.get(k + 1).copied().unwrap_or(toks.len() - 1), src));
                 };
+                // The grammar puts TABLESPACE after INCLUDE and WITH and before WHERE: anything else after it is
+                // a syntax error at that token, as PostgreSQL reports it.
+                if let Some(&after) = sig.get(k + 2) {
+                    let ends = matches!(toks[after].token, Token::SemiColon) || word(k + 2).as_deref() == Some("WHERE");
+                    if !ends {
+                        return Err(unexpected_token(&toks, after, src));
+                    }
+                }
                 let mut out = toks.clone();
                 out.drain(sig[k]..=sig[k + 1]);
                 insert_name_part(&mut out, sig[table], &format!("{TABLESPACE_MARKER}{name}"));
