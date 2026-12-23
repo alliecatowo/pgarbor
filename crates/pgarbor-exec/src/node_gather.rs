@@ -173,6 +173,8 @@ struct Leader<'a> {
     txn_ts: i64,
     options: ExecOptions,
     view: Option<ReadView>,
+    /// The leader's security context, which holds in its workers too.
+    security: (u32, bool),
     scans: Vec<(usize, Arc<SharedScan>)>,
     /// The participants hand on partial aggregation states, not rows.
     partial: bool,
@@ -200,6 +202,7 @@ fn participate(leader: &Leader) -> Result<Output> {
     se.options = leader.options.clone();
     let mut cx = ExecContext::new(&mut txn, se);
     cx.stmt.view = leader.view.clone();
+    (cx.stmt.security_definer_depth, cx.stmt.security_restricted) = leader.security;
 
     let mut participant = Participant::default();
     for (node, scan) in &leader.scans {
@@ -411,6 +414,7 @@ impl GatherOp {
             txn_ts: se.txn_ts,
             options: se.options.clone(),
             view: ex.cx.stmt.view.clone(),
+            security: (ex.cx.stmt.security_definer_depth, ex.cx.stmt.security_restricted),
             scans,
             partial,
         };
