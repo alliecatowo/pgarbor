@@ -195,6 +195,7 @@ pub fn make_entry(ex: &mut Executor, idx: &IndexDesc, rowid: u64, row: &[Datum])
     if !row_in_index(ex, idx, row)? {
         return Ok(None);
     }
+    idx.check_usable()?;
     let values = index_values(ex, idx, row)?;
     if values.len() != idx.key_cols.len() {
         return Err(PgError::internal(format!(
@@ -666,6 +667,7 @@ mod tests {
 
     fn int4_index(unique: bool, nulls_not_distinct: bool) -> IndexDesc {
         IndexDesc {
+            stale: false,
             oid: 16401,
             name: "t_a_idx".to_string(),
             unique,

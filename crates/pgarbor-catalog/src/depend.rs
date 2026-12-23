@@ -1043,6 +1043,7 @@ mod derive_tests {
                 options: vec![],
                 persistence: Persistence::Permanent,
                 parent: 0,
+                citext_by_ctype: true,
             },
         );
         data

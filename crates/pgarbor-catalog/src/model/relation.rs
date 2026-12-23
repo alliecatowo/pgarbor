@@ -430,6 +430,7 @@ impl Relation {
             options: Vec::new(),
             persistence: self.persistence,
             parent: 0,
+            citext_by_ctype: true,
         };
         let table = Relation {
             oid: toast.table,

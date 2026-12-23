@@ -889,6 +889,7 @@ mod tests {
             options: Vec::new(),
             persistence: Persistence::Permanent,
             parent: 0,
+            citext_by_ctype: true,
         }
     }
 

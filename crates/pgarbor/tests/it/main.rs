@@ -48,6 +48,7 @@ mod reindex_concurrently;
 mod copy_freeze;
 mod row_versions;
 mod row_order_pages;
+mod citext_old_fold;
 mod timezone_views;
 mod record_shape_paths;
 mod record_shape_reassign;
