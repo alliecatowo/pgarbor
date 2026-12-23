@@ -2045,8 +2045,7 @@ fn non_reserved_word_or_sconst(cx: &mut Cx<'_>) -> Result<Ident> {
 fn security_label_object(cx: &mut Cx<'_>) -> Result<ObjectRef> {
     let t = cx.peek();
     if cx.word("COLUMN") {
-        cx.object_name()?;
-        return Ok(ObjectRef::Other { keyword: "COLUMN".into() });
+        return Ok(ObjectRef::Column(cx.object_name()?));
     }
     if cx.word("LARGE") {
         cx.expect_word("OBJECT")?;

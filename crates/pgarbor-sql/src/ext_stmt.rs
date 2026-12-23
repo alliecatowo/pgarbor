@@ -117,6 +117,8 @@ pub enum CastMethodAst {
 pub enum ObjectRef {
     /// TABLE / SEQUENCE / VIEW / MATERIALIZED VIEW / FOREIGN TABLE / INDEX (keyword upper-case).
     Relation { keyword: String, name: ObjectName },
+    /// COLUMN table.column (SECURITY LABEL only; COMMENT ON COLUMN is bound by its own path).
+    Column(ObjectName),
     /// TYPE / DOMAIN.
     Type { keyword: String, ty: DataType },
     Schema(Ident),

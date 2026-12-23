@@ -57,4 +57,15 @@ fn a_registered_provider_stores_replaces_removes_and_forgets_labels() {
     assert_eq!(missing.sqlstate, SqlState::UNDEFINED_TABLE);
     let unnamed = s.simple_query("SECURITY LABEL FOR other_provider ON TABLE sl_lab IS 'x'").unwrap_err();
     assert_eq!(unnamed.message, "security label provider \"other_provider\" is not loaded");
+    execute(&mut s, "SECURITY LABEL ON COLUMN sl_lab.id IS 'col-label'");
+    assert_eq!(
+        rows(&mut s, "SELECT objtype, objname, label FROM pg_seclabels WHERE objoid = 'sl_lab'::regclass AND objsubid = 1"),
+        vec![vec![text("column"), text("sl_lab.id"), text("col-label")]]
+    );
+    let no_column = s.simple_query("SECURITY LABEL ON COLUMN sl_lab.nope IS 'x'").unwrap_err();
+    assert_eq!((no_column.sqlstate, no_column.message.as_str()), (SqlState::UNDEFINED_COLUMN, "column \"nope\" of relation \"sl_lab\" does not exist"));
+    execute(&mut s, "CREATE SEQUENCE sl_seq");
+    let on_sequence = s.simple_query("SECURITY LABEL ON COLUMN sl_seq.last_value IS 'x'").unwrap_err();
+    assert_eq!(on_sequence.message, "cannot set security label on relation \"sl_seq\"");
+    assert_eq!(on_sequence.detail.as_deref(), Some("This operation is not supported for sequences."));
 }

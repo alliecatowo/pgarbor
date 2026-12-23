@@ -177,6 +177,8 @@ pub enum ExtObjRef {
     Domain(TypeName),
     /// TABLE, VIEW, SEQUENCE, ...: `relkind` is the one the keyword names.
     Relation { keyword: String, name: QName },
+    /// A column of a relation or a sequence (`SECURITY LABEL ON COLUMN`).
+    Column { table: QName, column: String },
     /// TYPE or DOMAIN.
     Type { domain: bool, name: TypeName },
     Schema(String),

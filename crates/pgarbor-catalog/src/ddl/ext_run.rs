@@ -222,6 +222,7 @@ pub fn resolve_ext_object(env: &CatalogEnv, r: &ExtObjRef, missing_ok: bool) -> 
             Ok(Some(ObjectAddress::type_(oid)))
         }
         ExtObjRef::Relation { keyword, name } => resolve_relation_member(env, keyword, name).map(Some),
+        ExtObjRef::Column { table, column } => resolve_column_member(env, table, column).map(Some),
         ExtObjRef::Type { domain, name } => {
             let oid = crate::ddl::ext_operator::resolve_tn(env, name)?;
             if *domain && env.type_info(oid).is_none_or(|t| t.typtype != b'd') {
@@ -330,6 +331,31 @@ pub fn resolve_ext_object(env: &CatalogEnv, r: &ExtObjRef, missing_ok: bool) -> 
             None => Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("extension \"{name}\" does not exist"))),
         },
     }
+}
+
+/// The address of `table.column` (PG `get_object_address_attribute`): the columns of a sequence are
+/// `last_value`, `log_cnt` and `is_called`.
+fn resolve_column_member(env: &CatalogEnv, table: &QName, column: &str) -> Result<ObjectAddress> {
+    let snap = env.snapshot();
+    let class = env.resolve_class(table.schema.as_deref(), &table.name)?;
+    let (oid, attnum) = match class {
+        ClassRef::Sequence(oid) => {
+            let attnum = crate::ddl::seclabel::SEQUENCE_COLUMNS.iter().position(|c| *c == column).map(|i| i as i16 + 1);
+            (oid, attnum)
+        }
+        ClassRef::Relation(oid) => {
+            let attnum = snap.relation(oid).and_then(|r| r.column_by_name(column)).filter(|c| !c.dropped).map(|c| c.attnum);
+            (oid, attnum)
+        }
+        ClassRef::Index(_) | ClassRef::SystemIndex(_) => {
+            return Err(PgError::unimplemented("SEC-LABEL-KIND", "SECURITY LABEL on a column of an index"));
+        }
+    };
+    let attnum = attnum.ok_or_else(|| {
+        let rel = snap.class_identity(oid).map_or(table.name.as_str(), |(_, n, _)| n);
+        PgError::new(SqlState::UNDEFINED_COLUMN, format!("column \"{column}\" of relation \"{rel}\" does not exist"))
+    })?;
+    Ok(ObjectAddress::column(oid, attnum))
 }
 
 fn resolve_relation_member(env: &CatalogEnv, keyword: &str, name: &QName) -> Result<ObjectAddress> {

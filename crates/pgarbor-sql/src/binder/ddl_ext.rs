@@ -961,6 +961,14 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
                     ExtObjRef::Relation { keyword: keyword.to_ascii_lowercase(), name: qname(b, name)? }
                 }
                 ObjectRef::Schema(name) => ExtObjRef::Schema(b.ident(name)),
+                ObjectRef::Column(name) => {
+                    let mut parts = name.0.clone();
+                    let column = match parts.pop() {
+                        Some(ObjectNamePart::Identifier(column)) if !parts.is_empty() => column,
+                        _ => return Err(PgError::new(SqlState::SYNTAX_ERROR, "column name must be qualified")),
+                    };
+                    ExtObjRef::Column { table: qname(b, &ObjectName(parts))?, column: b.ident(&column) }
+                }
                 _ => ExtObjRef::Unresolved(Box::new(PgError::unimplemented(
                     "SEC-LABEL-KIND",
                     "SECURITY LABEL on this kind of object",

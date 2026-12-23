@@ -264,7 +264,17 @@ fn seclabels_view_rows(env: &CatalogEnv, req: &ScanRequest, schema: &'static Sys
         if !keep(req, 0, t.objoid) {
             continue;
         }
-        let (objtype, objnamespace, objname) = if t.classoid == class_oid::PG_CLASS {
+        let (objtype, objnamespace, objname) = if t.classoid == class_oid::PG_CLASS && t.objsubid != 0 {
+            let Some((ns, _, _)) = snapshot.class_identity(t.objoid) else { continue };
+            let attnum = t.objsubid as i16;
+            let column = match snapshot.relation(t.objoid) {
+                Some(r) => r.column(attnum).map(|c| c.name.clone()),
+                None => crate::ddl::seclabel::SEQUENCE_COLUMNS.get(usize::try_from(attnum - 1).unwrap_or(usize::MAX)).map(|c| c.to_string()),
+            };
+            let Some(column) = column else { continue };
+            let qualified = env.qualified_class_name(t.objoid)?;
+            ("column", ns, format!("{qualified}.{}", pgarbor_types::text::format::quote_identifier(&column)?))
+        } else if t.classoid == class_oid::PG_CLASS {
             let Some((ns, _, kind)) = snapshot.class_identity(t.objoid) else { continue };
             let objtype = match kind {
                 RelKind::Table | RelKind::PartitionedTable => "table",
