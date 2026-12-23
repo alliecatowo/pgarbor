@@ -252,3 +252,22 @@ fn an_index_only_scan_reads_the_row() {
     run(&mut a, "COMMIT");
     assert_eq!(state(&mut b, "COMMIT").as_deref(), Some("40001"));
 }
+
+/// An index-only scan of a GiST index reads every entry here; only what its conditions find counts as read.
+#[test]
+fn an_index_only_scan_of_gist_reads_what_it_finds() {
+    let (_db, mut a, mut b) = pair(
+        "CREATE TABLE pts(p point); CREATE INDEX pts_p ON pts USING gist(p); \
+         INSERT INTO pts SELECT point(g*10, g*10) FROM generate_series(1, 200) g",
+    );
+    for s in [&mut a, &mut b] {
+        run(s, "SET enable_seqscan = off; SET enable_bitmapscan = off");
+        run(s, BEGIN);
+    }
+    run(&mut a, "SELECT sum(p[0]) FROM pts WHERE p >> point(1500, 1500)");
+    run(&mut a, "INSERT INTO pts VALUES (point(3000, 3000))");
+    run(&mut b, "SELECT sum(p[0]) FROM pts WHERE p << point(100, 100)");
+    run(&mut a, "COMMIT");
+    run(&mut b, "INSERT INTO pts VALUES (point(50, 50))");
+    run(&mut b, "COMMIT");
+}

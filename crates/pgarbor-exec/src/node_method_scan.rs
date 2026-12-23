@@ -26,7 +26,7 @@ use crate::heap_space::Visibility;
 use crate::index_key;
 use crate::index_method::entries::HeldRows;
 use crate::index_method::{self, Span};
-use crate::node_bitmap::{passes, probed};
+use crate::node_bitmap::{conditions, passes, probed};
 use crate::node_scan::{lock_scan_relation, needed_mask};
 use crate::rowstore::{self, HeapCursor};
 use crate::runtime::{Executor, Row, RowPosition, RowSource};
@@ -61,6 +61,8 @@ struct MethodScanSource {
     needed: Option<Vec<bool>>,
     /// The entries have everything that is read.
     only: bool,
+    /// The scan of the entries reads them all, so it is not what a SERIALIZABLE transaction has read.
+    reads_all_entries: bool,
     /// Counts the rows PostgreSQL would fetch from the heap (EXPLAIN ANALYZE of an index-only scan).
     visibility: Option<Visibility>,
     heap_fetches: u64,
@@ -82,7 +84,14 @@ impl MethodScanSource {
     fn start(&mut self, ex: &mut Executor) -> Result<Rows> {
         self.searches += 1;
         let rows = if self.only {
-            Rows::Entries(HeldRows::of(self.index_desc()?)?)
+            let td = self.td.clone();
+            let idx = td.indexes.get(self.index).ok_or_else(|| PgError::internal("an index scan lost its index"))?;
+            // A condition with a NULL value searches for nothing.
+            self.reads_all_entries = match conditions(ex, idx, &self.probes)? {
+                Some(conds) => index_method::note_entry_scan(ex, idx, &conds)?,
+                None => index_method::serializable::reads_every_entry(idx),
+            };
+            Rows::Entries(HeldRows::of(idx)?)
         } else {
             let td = self.td.clone();
             let idx = td.indexes.get(self.index).ok_or_else(|| PgError::internal("an index scan lost its index"))?;
@@ -122,8 +131,18 @@ impl MethodScanSource {
                     *open = true;
                 }
                 Some(Rows::Entries(entries)) => {
-                    let Some((rowid, value)) = entries.next(ex)? else { return Ok(None) };
-                    if let Some((version, row)) = self.held_row(ex, rowid, &value)? {
+                    let every = self.reads_all_entries;
+                    let next = if every { ex.untracked(|ex| entries.next(ex))? } else { entries.next(ex)? };
+                    let Some((rowid, value)) = next else { return Ok(None) };
+                    if !every {
+                        if let Some((version, row)) = self.held_row(ex, rowid, &value)? {
+                            return Ok(Some((rowid, version, row, true)));
+                        }
+                    } else if let Some((version, row)) = ex.untracked(|ex| self.held_row(ex, rowid, &value))?
+                        && passes(ex, &self.conds, &row)?
+                    {
+                        // Only a row the search finds is read.
+                        ex.cx.txn.note_read(&rowstore::row_key(self.td.oid, rowid))?;
                         return Ok(Some((rowid, version, row, true)));
                     }
                 }
@@ -303,6 +322,7 @@ pub(crate) fn build(n: &IndexScan, search: &MethodSearch, b: &mut BuildCtx) -> R
         system: n.system.clone(),
         needed: needed_mask(&n.needed),
         only: n.index_only.is_some(),
+        reads_all_entries: false,
         visibility: None,
         heap_fetches: 0,
         cursor: HeapCursor::for_query(n.table.oid),
