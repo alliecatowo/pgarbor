@@ -525,6 +525,7 @@ pub(crate) fn lacks_hash_opclass(oid: Oid) -> bool {
         oid,
         oids::JSON
             | oids::XML
+            | oids::BIT
             | oids::VARBIT
             | oids::MONEY
             | oids::POINT

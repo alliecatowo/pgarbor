@@ -215,6 +215,13 @@ fn index_method(b: &mut Binder, using: Option<&IndexType>, ci: &CreateIndex) -> 
         Some(IndexType::Bloom) => "bloom".to_string(),
         Some(IndexType::Custom(id)) => b.ident(id),
     };
+    // PG `DefineIndex`: the obsolete name `rtree` stands for `gist` unless an access method has it.
+    let name = if name == "rtree" && b.env.access_method_oid(&name).is_none() {
+        b.notice(PgError::notice("substituting access method \"gist\" for obsolete method \"rtree\""));
+        "gist".to_string()
+    } else {
+        name
+    };
     let am = IndexAm::named(b, &name)?;
     let method = am.method;
     if ci.unique && !method.can_unique() {

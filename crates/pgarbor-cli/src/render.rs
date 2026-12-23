@@ -88,8 +88,7 @@ fn print_rows(ctx: &mut Ctx, session: &Session, result: &StatementResult, fmt: F
 /// Print an error for statement text `sql` (module docs).
 pub fn print_error(ctx: &mut Ctx, sql: &str, err: &PgError) -> Result<(), CliError> {
     let _ = writeln!(ctx.err, "{}:  {}", err.severity.as_str(), err.message);
-    if let Some(detail) = &err.detail { let _ = writeln!(ctx.err, "DETAIL:  {detail}"); }
-    if let Some(hint) = &err.hint { let _ = writeln!(ctx.err, "HINT:  {hint}"); }
+    // libpq prints the LINE and caret of a position right after the primary message, before DETAIL and HINT.
     if let Some(pos) = err.position {
         if let Some((line, caret)) = caret_line(sql, pos) {
             let line_no = sql.chars().take(pos.saturating_sub(1) as usize).filter(|c| *c == '\n').count() + 1;
@@ -97,6 +96,8 @@ pub fn print_error(ctx: &mut Ctx, sql: &str, err: &PgError) -> Result<(), CliErr
             let _ = writeln!(ctx.err, "{}{}^", " ".repeat(7 + line_no.to_string().len()), caret);
         }
     }
+    if let Some(detail) = &err.detail { let _ = writeln!(ctx.err, "DETAIL:  {detail}"); }
+    if let Some(hint) = &err.hint { let _ = writeln!(ctx.err, "HINT:  {hint}"); }
     if let Some(context) = &err.context { let _ = writeln!(ctx.err, "CONTEXT:  {context}"); }
     let _ = ctx.err.flush();
     Ok(())

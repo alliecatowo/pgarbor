@@ -531,8 +531,16 @@ impl BoundExpr {
     pub fn volatility(&self) -> Volatility {
         self.volatility_with(&mut |_| None)
     }
+    /// Whether something in the tree itself is volatile. The queries of sub-links are not looked at: a caller that walks
+    /// them asks about their expressions one by one (PG `contain_volatile_functions` goes into them).
+    pub fn is_volatile_around_sublinks(&self) -> bool {
+        self.volatility_of(&mut |_| None, Volatility::Immutable) == Volatility::Volatile
+    }
     /// [`Self::volatility`] with `call` replacing the declared volatility of the calls it answers for.
     pub fn volatility_with(&self, call: &mut dyn FnMut(&FuncCallExpr) -> Option<Volatility>) -> Volatility {
+        self.volatility_of(call, Volatility::Volatile)
+    }
+    fn volatility_of(&self, call: &mut dyn FnMut(&FuncCallExpr) -> Option<Volatility>, sublink: Volatility) -> Volatility {
         let mut worst = Volatility::Immutable;
         self.walk(&mut |e| {
             let v = match &e.kind {
@@ -547,7 +555,8 @@ impl BoundExpr {
                 ExprKind::NullIf(n) => n.eq.volatility,
                 ExprKind::ScalarArrayOp(s) => s.op.volatility,
                 ExprKind::SqlValue(_) => Volatility::Stable,
-                ExprKind::SubLink(_) | ExprKind::SubPlan(_) => Volatility::Volatile,
+                ExprKind::SqlJson(j) => sql_json_volatility(j),
+                ExprKind::SubLink(_) | ExprKind::SubPlan(_) => sublink,
                 _ => Volatility::Immutable,
             };
             if v > worst {
@@ -567,6 +576,20 @@ impl BoundExpr {
             }
             true
         });
+    }
+}
+
+/// A path that compares datetimes across time zones makes its SQL/JSON function STABLE.
+fn sql_json_volatility(e: &SqlJsonExpr) -> Volatility {
+    let mut path = &e.path;
+    while let ExprKind::Cast(c) = &path.kind {
+        path = &c.arg;
+    }
+    let Some(pgarbor_types::Datum::Text(text)) = path.as_const() else { return Volatility::Immutable };
+    let vars: Vec<(&str, u32)> = e.passing.iter().map(|(n, v)| (n.as_str(), v.ty.oid)).collect();
+    match pgarbor_types::jsonpath::parse(text) {
+        Ok(path) if pgarbor_types::jsonpath::is_mutable(&path, &vars) => Volatility::Stable,
+        _ => Volatility::Immutable,
     }
 }
 

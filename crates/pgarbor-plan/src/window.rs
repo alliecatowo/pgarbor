@@ -28,6 +28,7 @@ use crate::subplan;
 use crate::logical::{LogicalNode, LogicalPlan, LogicalProject, LogicalWindow};
 use crate::build::append_columns;
 use crate::plan::{FrameSpec, NodeKind, OutCol, PlanNode, SortKeySpec, SortNode, WindowAggNode, WindowCall};
+use crate::wanted::Wanted;
 use crate::{planner, sort_limit};
 
 /// Sort key of a PARTITION BY expression: ascending, NULLS LAST (PG's partition clause defaults).
@@ -333,11 +334,11 @@ fn constant_offset(st: &mut PlannerState, bound: &FrameBound) -> Result<FrameBou
 
 /// Physical plan of a `LogicalWindow`.
 pub fn plan_window(st: &mut PlannerState, w: &LogicalWindow) -> Result<PlanNode> {
-    let child = planner::plan_logical(st, &w.input)?;
-
     // Required input order: partition keys then ORDER BY keys. Sort only when the child does not
-    // already provide it.
+    // already provide it (PG `create_one_window_path`).
     let required = required_keys(&w.partition_by, &w.order_by);
+    st.wanted = Some(Wanted { keys: required.clone(), ..Wanted::default() });
+    let child = planner::plan_logical(st, &w.input)?;
     let child = subplan::compute_keys(st, child, required.iter().map(|k| &k.expr))?;
     let input = if sort_limit::ordering_satisfies(&child.ordering, &required)? {
         child
@@ -437,6 +438,7 @@ mod tests {
             distinct: false,
             filter: None,
             ignore_nulls: false,
+            json: None,
             window,
         };
         BoundExpr::new(ExprKind::WindowFunc(Box::new(wf)), TypeId::INT8)

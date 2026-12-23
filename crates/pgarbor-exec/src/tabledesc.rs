@@ -24,7 +24,7 @@
 use crate::plfunc::{LANG_C, LANG_INTERNAL};
 use std::rc::Rc;
 
-use pgarbor_catalog::index_am::{key_rule, support_proc, KeyRule, key_check, KeyCheck};
+use pgarbor_catalog::index_am::{key_rule, support_proc, KeyRule, key_check, KeyCheck, returnable};
 use pgarbor_catalog::model::{
     Column, Constraint, ConstraintKind, FkAction, FkMatch, GeneratedKind, IdentityKind, Index, IndexKey, IndexMethod,
     RelKind, StoredExpr,
@@ -67,7 +67,7 @@ pub struct ColDesc {
 
 impl From<&ColDesc> for StoredColumn {
     fn from(c: &ColDesc) -> StoredColumn {
-        StoredColumn { ty: c.ty, storage: c.storage, compression: c.compression.unwrap_or_default(), compressed: false }
+        StoredColumn { ty: c.ty, storage: c.storage, compression: c.compression.unwrap_or_default(), compressed: false, toast_target: None }
     }
 }
 
@@ -124,6 +124,9 @@ pub struct IndexDesc {
     pub support: Vec<Option<OpRef>>,
     /// Keys each operator class refuses, parallel to `keys`; empty when none does.
     pub checks: Vec<Option<KeyCheck>>,
+    /// Whether the entries of a GiST or SP-GiST index hold the value of each key, parallel to `keys`
+    /// (`index_am::returnable`); empty for other methods.
+    pub returned: Vec<bool>,
     /// Storage parameters, `name=value`.
     pub options: Vec<String>,
     /// Operators of the exclusion constraint this index backs, parallel to `keys`; else empty.
@@ -208,6 +211,8 @@ pub struct TableDesc {
     pub fks_in: Vec<FkDesc>,
     /// Set when enum labels were renamed after the transaction's snapshot.
     pub renamed_labels: Option<Rc<RenamedLabels>>,
+    /// The `toast_tuple_target` storage parameter.
+    pub toast_target: Option<u16>,
 }
 
 /// PG stores the OID of an enum label, so that a renamed one has its new name in every row at once. Rows here store
@@ -387,6 +392,7 @@ pub fn build_table_desc(se: &SessionEnv, oid: Oid) -> Result<TableDesc> {
         fks_out,
         fks_in,
         renamed_labels: RenamedLabels::of(&se.env),
+        toast_target: rel.options.iter().find_map(|o| o.strip_prefix("toast_tuple_target=")?.parse().ok()),
     })
 }
 
@@ -615,6 +621,13 @@ fn index_desc(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid, i: &Index) ->
     for k in i.include_columns() {
         include.push(index_key_desc(se, table, k)?);
     }
+    let returned = match i.method {
+        IndexMethod::Gist | IndexMethod::SpGist => {
+            let classes = i.key_columns().iter().enumerate();
+            classes.map(|(n, k)| returnable(&se.env, i.method, n + 1, Some(k.opclass)) == Some(true)).collect()
+        }
+        _ => Vec::new(),
+    };
     let predicate = i.predicate.as_ref().map(|p| bound_row_expr(se, p, table)).transpose()?;
     let constraint = i.constraint.and_then(|co| snap.constraint(co).map(|c| (co, c.name.clone())));
     let mut exclusion = Vec::new();
@@ -649,6 +662,7 @@ fn index_desc(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid, i: &Index) ->
         method: i.method,
         rules,
         support,
+        returned,
         options: i.options.clone(),
     })
 }

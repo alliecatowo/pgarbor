@@ -238,7 +238,7 @@ fn syntax_error(detail: String) -> PgError {
 
 fn depth_error() -> PgError {
     PgError::new(SqlState::STATEMENT_TOO_COMPLEX, "stack depth limit exceeded").with_hint(
-        "Increase the configured \"max_stack_depth\" (currently 2048kB), after ensuring the platform's stack depth limit is adequate.",
+        "Increase the configuration parameter \"max_stack_depth\" (currently 2048kB), after ensuring the platform's stack depth limit is adequate.",
     )
 }
 

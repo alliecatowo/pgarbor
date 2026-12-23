@@ -69,7 +69,6 @@ pub fn eval_subplan(ex: &mut Executor, sp: &SubPlanRef, row: &[Datum]) -> Result
         SubLinkKind::Scalar => eval_scalar(ex, idx, args, cacheable),
         SubLinkKind::Row => eval_row(ex, idx, args, cacheable),
         SubLinkKind::Array => eval_array(ex, idx, args, cacheable),
-        SubLinkKind::JsonArray => eval_json_array(ex, idx, args, cacheable),
         SubLinkKind::Any => eval_quantified(ex, sp, idx, row, args, cacheable, false),
         SubLinkKind::All => eval_quantified(ex, sp, idx, row, args, cacheable, true),
     }
@@ -245,40 +244,6 @@ fn check_accumulated_arrays(items: &[Datum]) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// JSON_ARRAY(query) over arrays or composites aggregates each row independently with the
-/// built-in strict JSON aggregate instead of trying to build one multidimensional SQL array.
-fn eval_json_array(ex: &mut Executor, idx: usize, args: Vec<Datum>, cacheable: bool) -> Result<Datum> {
-    if cacheable {
-        if let Some(SubPlanCache::Value(v)) = get_cache(ex, idx) {
-            return Ok(v.clone());
-        }
-    }
-    let elem = out_types(ex, idx).first().copied()
-        .ok_or_else(|| PgError::internal("JSON_ARRAY sub-plan has no output column"))?;
-    let spec = pgarbor_types::agg::AggSpec {
-        agg_oid: 6276, // pg_catalog.json_agg_strict
-        sort_orders: Vec::new(),
-        arg_types: vec![elem],
-        result_type: TypeId::of(pgarbor_types::oids::JSON),
-        direct_args: Vec::new(),
-    };
-    let mut state = eval_call::with_func_ctx(&*ex.cx, &spec.arg_types, spec.result_type, |ctx| {
-        pgarbor_types::agg::make_aggregate(&spec, ctx)
-    })?;
-    drive_subplan(ex, idx, args, |ex, r| {
-        let value = first_column(&r)?;
-        eval_call::with_func_ctx(&*ex.cx, &spec.arg_types, spec.result_type, |ctx| {
-            state.transition(&[value], ctx)
-        })?;
-        Ok(true)
-    })?;
-    let value = eval_call::with_func_ctx(&*ex.cx, &spec.arg_types, spec.result_type, |ctx| state.finalize(ctx))?;
-    if cacheable {
-        set_cache(ex, idx, SubPlanCache::Value(value.clone()));
-    }
-    Ok(value)
 }
 
 /// Split the evaluated ANY/ALL test into one value per compared column.

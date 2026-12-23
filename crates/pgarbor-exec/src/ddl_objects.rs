@@ -280,6 +280,24 @@ pub fn exec_create_function(cx: &mut ExecContext, f: &BoundCreateFunction) -> Re
     Ok(result)
 }
 
+/// PG `check_default_text_search_config` at CREATE FUNCTION (`PGC_S_TEST`): a configuration that does not exist
+/// is a NOTICE and the value is stored as written. With `check_function_bodies` on, the SET is validated for real
+/// and the statement fails. `Ok(None)`: not this case, the ordinary setting check applies.
+fn unknown_text_search_config(cx: &ExecContext, name: &str, values: &[String]) -> Result<Option<String>> {
+    let ([value], true) = (values, name.eq_ignore_ascii_case("default_text_search_config")) else { return Ok(None) };
+    if cx.se.env.ts_config_setting(value).is_ok() {
+        return Ok(None);
+    }
+    cx.notice(
+        PgError::new(SqlState::UNDEFINED_OBJECT, format!("text search configuration \"{value}\" does not exist"))
+            .with_severity(Severity::Notice),
+    );
+    if cx.se.env.check_function_bodies() {
+        cx.se.env.ts_config_setting(value)?;
+    }
+    Ok(Some(format!("default_text_search_config={value}")))
+}
+
 /// PG `check_role` and `check_session_authorization` for a setting that is only stored: the role may be made or
 /// granted later, so a missing or forbidden one is a notice.
 fn notice_unusable_role(cx: &ExecContext, entry: &str) -> Result<()> {
@@ -340,7 +358,10 @@ pub(crate) fn routine_config(cx: &ExecContext, mut config: Vec<String>, changes:
     for change in changes {
         match change {
             ConfigChange::Set { name, values } => {
-                let entry = cx.se.guc.routine_setting(name, values)?;
+                let entry = match unknown_text_search_config(cx, name, values)? {
+                    Some(entry) => entry,
+                    None => cx.se.guc.routine_setting(name, values)?,
+                };
                 notice_unusable_role(cx, &entry)?;
                 put(&mut config, entry);
             }

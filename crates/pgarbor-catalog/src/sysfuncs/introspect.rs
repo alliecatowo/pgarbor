@@ -23,7 +23,7 @@
 //! | `pg_input_is_valid(text, text)`, `pg_input_error_info(text, text)` | parse the type name with `names::parse_type_string`, call `io::input`; `is_valid` -> bool; `error_info` -> record `(message, detail, hint, sql_error_code)` (all NULL when valid); type-name errors still raise |
 //! | `_pg_truetypid(attribute record, type oid)`, `_pg_truetypmod(...)` | base type OID / typmod through domains (used by information_schema: arguments arrive as (atttypid, atttypmod)-derived values per `information_schema.sql`; implement `registry::base_type_and_typmod`) |
 //! | `pg_partition_tree`, `pg_partition_ancestors`, `pg_partition_root` | over the partition edges; tables and indexes; empty / NULL unless the argument is partitioned or a partition |
-//! | `pg_get_catalog_foreign_keys()` (SRF) | `Err(unimplemented)` |
+//! | `pg_get_catalog_foreign_keys()` (SRF) | rows `(fktable regclass, fkcols text[], pktable regclass, pkcols text[], is_array, is_opt)` from `catalog_fk::CATALOG_FKS`, in PG's order |
 use super::CatalogCallCtx;
 use crate::acl::{acldefault, AclObject};
 use crate::builtin::{DEFAULT_TABLESPACE, GLOBAL_TABLESPACE};
@@ -155,9 +155,7 @@ pub fn call_set(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Res
         "pg_partition_ancestors" => Ok(partition_member(ctx, args).map_or_else(Vec::new, |rel| {
             std::iter::once(rel).chain(ctx.env.snapshot().partition_ancestors(rel)).map(Datum::Oid).collect()
         })),
-        "pg_get_catalog_foreign_keys" => {
-            Err(PgError::unimplemented("CAT-49", "pg_get_catalog_foreign_keys (catalog foreign-key metadata)"))
-        }
+        "pg_get_catalog_foreign_keys" => Ok(catalog_fk_rows()),
         other => Err(PgError::internal(format!("function {other} is not a set-returning introspection function"))),
     }
 }
@@ -493,31 +491,14 @@ fn column_property(env: &CatalogEnv, method: IndexMethod, part: KeyPart, prop: &
         "orderable" => Some(am.order && part.opclass.is_some()),
         "distance_orderable" if am.order_by_op => part.opclass.map(|class| distance_orderable(env, method, class)),
         "distance_orderable" => Some(false),
-        "returnable" => match method {
-            IndexMethod::Btree => Some(true),
-            IndexMethod::Gist => part.opclass.map(|class| {
-                index_am::support_proc(env, class, GIST_FETCH).is_some()
-                    || index_am::support_proc(env, class, GIST_COMPRESS).is_none()
-            }),
-            // PG `spgcanreturn`: INCLUDE columns always, the key when its leaf values are not lossy.
-            IndexMethod::SpGist => Some(match part.opclass.filter(|_| part.position == 1) {
-                Some(class) => index_am::support_proc(env, class, SPGIST_CONFIG)
-                    .and_then(|config| env.internal_symbol(config))
-                    .is_some_and(|config| config != "spg_bbox_quad_config"),
-                None => true,
-            }),
-            IndexMethod::Hash | IndexMethod::Gin | IndexMethod::Brin => Some(false),
-        },
+        "returnable" => index_am::returnable(env, method, part.position, part.opclass),
         "search_array" => of_key(am.search_array),
         "search_nulls" => of_key(am.search_nulls),
         _ => None,
     }
 }
 
-const GIST_COMPRESS: i16 = 3;
 const GIST_DISTANCE: i16 = 8;
-const GIST_FETCH: i16 = 9;
-const SPGIST_CONFIG: i16 = 1;
 
 /// Whether an index column can return its rows by distance: a GiST class needs the distance function,
 /// an SP-GiST family an ordering operator on the input type.
@@ -924,6 +905,24 @@ fn aclexplode_rows(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Vec<Datum>> {
     Ok(rows)
 }
 
+/// `pg_get_catalog_foreign_keys()`: one row per catalog foreign key, in the order of PG's table.
+fn catalog_fk_rows() -> Vec<Datum> {
+    let text_array = |cols: &[&str]| Datum::array(Array::from_vec(25, cols.iter().map(|c| Datum::text(*c)).collect()));
+    super::catalog_fk::CATALOG_FKS
+        .iter()
+        .map(|fk| {
+            Datum::Record(vec![
+                Datum::Oid(fk.fk_table),
+                text_array(fk.fk_cols),
+                Datum::Oid(fk.pk_table),
+                text_array(fk.pk_cols),
+                Datum::Bool(fk.is_array),
+                Datum::Bool(fk.is_opt),
+            ])
+        })
+        .collect()
+}
+
 /// `pg_options_to_table(text[])`: `name=value` elements split at the first `=`; a missing value is NULL.
 /// NULL elements are skipped (PG `untransformRelOptions`).
 fn options_rows(args: &[Datum]) -> Result<Vec<Datum>> {
@@ -974,6 +973,19 @@ mod tests {
         let io_config = IoConfig::default();
         let ctx = CatalogCallCtx { env, session: &NullSessionInfo, io_config: &io_config };
         call(&ctx, proc_named(name), args)
+    }
+
+    #[test]
+    fn catalog_foreign_keys_keep_pg_order() {
+        let rows = catalog_fk_rows();
+        assert_eq!(rows.len(), 219);
+        // PG: first pg_proc.pronamespace => pg_namespace.oid, last pg_subscription_rel.srrelid => pg_class.oid.
+        let Datum::Record(first) = &rows[0] else { panic!("expected a record") };
+        assert!(matches!(first[0], Datum::Oid(1255)));
+        assert!(matches!(first[2], Datum::Oid(2615)));
+        let Datum::Record(last) = &rows[218] else { panic!("expected a record") };
+        assert!(matches!(last[0], Datum::Oid(6102)));
+        assert!(matches!(last[2], Datum::Oid(1259)));
     }
 
     #[test]

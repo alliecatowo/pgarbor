@@ -174,3 +174,19 @@ fn a_large_object_grant_takes_signed_oids() {
         assert_eq!(s.simple_query(&sql).expect_err(&sql).sqlstate.code(), "42601", "{sql}");
     }
 }
+
+#[test]
+fn unlinking_an_object_takes_its_grants_with_it() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE ROLE lo_reader");
+    execute(&mut s, "SELECT lo_create(7004)");
+    execute(&mut s, "GRANT SELECT ON LARGE OBJECT 7004 TO lo_reader");
+    execute(&mut s, "SELECT lo_unlink(7004)");
+    assert_eq!(text(&mut s, "SELECT count(*)::text FROM pg_largeobject_metadata"), "0");
+    // A new object of the same number starts with the default privileges.
+    execute(&mut s, "SELECT lo_create(7004)");
+    assert_eq!(text(&mut s, "SELECT coalesce(lomacl::text, 'default') FROM pg_largeobject_metadata"), "default");
+    // Nothing depends on the role any more.
+    execute(&mut s, "DROP ROLE lo_reader");
+}

@@ -326,7 +326,7 @@ fn index_changed(idx: &IndexDesc, changed: &[bool]) -> bool {
 }
 
 pub(crate) fn stored_columns(td: &TableDesc) -> Vec<StoredColumn> {
-    td.cols.iter().map(StoredColumn::from).collect()
+    td.cols.iter().map(|c| StoredColumn { toast_target: td.toast_target, ..StoredColumn::from(c) }).collect()
 }
 
 /// `new_size`: bytes of the version that replaces `old` (0 = none). `left`: whether the value of this

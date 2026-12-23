@@ -246,6 +246,21 @@ impl<'a> CatalogTxn<'a> {
                 "subtype" => subtype = resolve_tn(&env, &def_typename(d)?.0)?,
                 "multirange_type_name" => {
                     let q = def_qname(d)?;
+                    // A type keyword is read as a type name, which gram.y spells with the catalog's name.
+                    let keyword = match q.name.as_str() {
+                        "int" | "integer" => Some("int4"),
+                        "smallint" => Some("int2"),
+                        "bigint" => Some("int8"),
+                        "real" => Some("float4"),
+                        "float" => Some("float8"),
+                        "decimal" | "dec" => Some("numeric"),
+                        "boolean" => Some("bool"),
+                        _ => None,
+                    };
+                    // That type is taken, which PostgreSQL says before it looks at who may create there.
+                    if let (None, Some(name)) = (&q.schema, keyword) {
+                        return Err(errors::type_already_exists(name, false));
+                    }
                     let multi_ns = env.creation_namespace_for(q.schema.as_deref(), &q.name)?;
                     self.require_schema_create(multi_ns)?;
                     multirange_name = Some((multi_ns, q.name));

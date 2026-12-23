@@ -780,6 +780,14 @@ impl Rewriter<'_> {
                 at = candidates.iter().copied().find(|&n| n >= after);
             }
         }
+        // PG `xmltable_column_option_el`: an option written as an identifier is refused by name.
+        if let Some(t) = rest.iter().find(|t| word(t).as_deref() == Some("__PG__IS_NOT_NULL")) {
+            let e = PgError::syntax("option name \"__pg__is_not_null\" cannot be used in XMLTABLE", None);
+            return Err(match self.src.char_pos(t.span.start) {
+                Some(p) => e.with_position(p),
+                None => e,
+            });
+        }
         let type_end = starts.first().copied().unwrap_or(rest.len());
         if type_end == 0 {
             return Err(self.syntax(rest.first().unwrap_or(close)));

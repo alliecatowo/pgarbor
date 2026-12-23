@@ -40,7 +40,8 @@ use pgarbor_common::time::Instant;
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_plan::plan::{BindCtesNode, CteBind, CteBodyPlan, CteDef, CteScan, OutCol, Plan, PlanNode, WorkTableScan};
 use pgarbor_sql::ir::BoundExpr;
-use pgarbor_types::{Datum, TypeId};
+use pgarbor_types::compare::check_record_hash;
+use pgarbor_types::{oids, Datum, TypeId};
 
 use crate::build::BuildCtx;
 use crate::eval::{eval, eval_opt_qual};
@@ -65,11 +66,19 @@ impl RowSource for CteScanOp {
         }
         loop {
             let row = loop {
+                for table in ex.rt.ctes[idx].reads.clone() {
+                    read_working_table(ex, table);
+                }
                 if let Some(r) = ex.rt.ctes[idx].rows.get(self.pos) {
                     break r.clone();
                 }
                 match ex.rt.ctes[idx].state {
-                    CteState::Done => return Ok(None),
+                    CteState::Done => {
+                        for table in ex.rt.ctes[idx].reads.clone() {
+                            read_working_table(ex, table);
+                        }
+                        return Ok(None);
+                    }
                     // The rows are made as they are read: a `LIMIT` above can leave the rest.
                     _ if matches!(ex.rt.ctes[idx].body, CteBodyRt::Modify(_) | CteBodyRt::Query(_)) => advance_rows(ex, idx)?,
                     CteState::Streaming => advance_recursive(ex, idx)?,
@@ -192,6 +201,18 @@ pub fn build_bind_ctes(n: &BindCtesNode, b: &mut BuildCtx) -> Result<Box<dyn Row
     Ok(Box::new(BindCtesOp { input, binds: n.binds.clone(), ctes: n.ctes.clone(), subplans: n.subplans.clone(), bound: None }))
 }
 
+/// The bodies that are running inside that of CTE `idx` depend on its working table. Those around it only read what
+/// the whole recursion returns.
+fn read_working_table(ex: &mut Executor, idx: usize) {
+    let rt = &mut ex.rt;
+    let Some(own) = rt.running_ctes.iter().position(|&running| running == idx) else { return };
+    for &reader in rt.running_ctes.iter().skip(own + 1) {
+        if let Some(cte) = rt.ctes.get_mut(reader).filter(|c| !c.reads.contains(&idx)) {
+            cte.reads.push(idx);
+        }
+    }
+}
+
 /// Forget what CTE `idx` returned: its next reader runs it from the start.
 fn restart_cte(ex: &mut Executor, idx: usize) {
     let epoch = ex.new_epoch();
@@ -215,7 +236,9 @@ fn in_body<T>(ex: &mut Executor, idx: usize, f: impl FnOnce(&mut Executor) -> Re
     let params = ex.rt.ctes[idx].params.clone();
     let framed = params.is_some();
     ex.rt.outer.extend(params);
+    ex.rt.running_ctes.push(idx);
     let result = f(ex);
+    ex.rt.running_ctes.pop();
     if framed {
         ex.rt.outer.pop();
     }
@@ -238,8 +261,9 @@ fn cte_index(ex: &Executor, id: u32) -> Result<usize> {
 }
 
 /// Copy of the current work table of CTE `id`.
-fn snapshot_worktable(ex: &Executor, id: u32) -> Result<Vec<Row>> {
+fn snapshot_worktable(ex: &mut Executor, id: u32) -> Result<Vec<Row>> {
     let idx = cte_index(ex, id)?;
+    read_working_table(ex, idx);
     let guard = ex.rt.ctes[idx].worktable.borrow();
     Ok((*guard).clone())
 }
@@ -320,6 +344,7 @@ pub fn build_cte_rt(def: &CteDef, b: &mut BuildCtx) -> Result<CteRt> {
         worktable: Rc::new(RefCell::new(Vec::new())),
         stream: RecStream::default(),
         epoch: 0,
+        reads: Vec::new(),
         params: None,
         restart: false,
         store: b.cte_store(def),
@@ -333,6 +358,11 @@ fn admit(ex: &Executor, stream: &mut RecStream, columns: &[OutCol], collations: 
         return Ok(true);
     }
     let types: Vec<TypeId> = columns.iter().map(|c| c.ty).collect();
+    if stream.seen.is_empty() {
+        for ty in types.iter().filter(|ty| matches!(ty.oid, oids::RECORD | oids::RECORD_ARRAY)) {
+            check_record_hash(&ex.se().env, *ty)?;
+        }
+    }
     let slots: Vec<usize> = (0..columns.len()).collect();
     let key = row_key_bytes(ex, &types, collations, &slots, row)?;
     Ok(stream.seen.insert(key))
@@ -465,6 +495,12 @@ fn step_recursive(
             if let Some(union) = &ex.rt.ctes[idx].union {
                 union.working.borrow_mut().rewind();
             }
+            // WITH items written inside the recursive term are made anew from each working table.
+            for dependent in 0..ex.rt.ctes.len() {
+                if dependent != idx && ex.rt.ctes[dependent].reads.contains(&idx) {
+                    restart_cte(ex, dependent);
+                }
+            }
             recursive.rescan(ex, &[])?;
             stream.started = true;
         }
@@ -595,6 +631,7 @@ mod tests {
             worktable: wt,
             stream: RecStream::default(),
             epoch: 0,
+            reads: Vec::new(),
             params: None,
             restart: false,
             store: None,

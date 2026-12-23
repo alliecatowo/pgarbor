@@ -435,12 +435,23 @@ fn col_mut(r: &mut Relation, attnum: i16) -> Option<&mut Column> {
 }
 
 impl<'a> CatalogTxn<'a> {
-    /// [`Self::drop_objects`] with CASCADE and without the cascade NOTICEs: the implicit drops of
+    /// [`Self::drop_internally`] with CASCADE and without the cascade NOTICEs: the implicit drops of
     /// `ON COMMIT DROP` and temporary-object cleanup (PG `PERFORM_DELETION_QUIETLY`).
     pub fn drop_quietly(&mut self, targets: &[ObjectAddress]) -> Result<()> {
         let kept = self.outcome.notices.len();
-        self.drop_objects(targets, DropBehavior::Cascade)?;
+        self.drop_internally(targets, DropBehavior::Cascade)?;
         self.outcome.notices.truncate(kept);
+        Ok(())
+    }
+
+    /// [`Self::drop_objects`] for what goes as a side effect of a command that is no DROP: event triggers
+    /// do not hear of it (PG `PERFORM_DELETION_INTERNAL`).
+    pub(crate) fn drop_internally(&mut self, targets: &[ObjectAddress], behavior: DropBehavior) -> Result<()> {
+        let told = [&self.outcome.dropped, &self.outcome.dropped_original, &self.outcome.dropped_normal].map(Vec::len);
+        self.drop_objects(targets, behavior)?;
+        self.outcome.dropped.truncate(told[0]);
+        self.outcome.dropped_original.truncate(told[1]);
+        self.outcome.dropped_normal.truncate(told[2]);
         Ok(())
     }
 
@@ -628,7 +639,8 @@ impl<'a> CatalogTxn<'a> {
                 | ObjClass::Language
                 | ObjClass::Transform
                 | ObjClass::Conversion
-                | ObjClass::EventTrigger => self.drop_ext_object(a)?,
+                | ObjClass::EventTrigger
+                | ObjClass::Publication => self.drop_ext_object(a)?,
                 ObjClass::Trigger => {
                     self.remove(ObjKind::Trigger, a.oid)?;
                     self.clear_descriptions(class_oid::PG_TRIGGER, a.oid)?;

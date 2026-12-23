@@ -39,6 +39,7 @@ use std::cmp::Ordering;
 
 use pgarbor_common::{Oid, Result};
 use pgarbor_sql::ir::{
+    JsonCtorKind,
     BoolExpr, BoolOp, BoolTestKind, BooleanTest, BoundExpr, CaseArm, CaseExpr, CastExpr, DistinctFrom,
     CollateExpr, ExprKind, NullTest, OpExpr, OpRef, ScalarArrayOp,
 };
@@ -74,11 +75,29 @@ pub fn simplify_quals(st: &mut PlannerState, quals: Vec<BoundExpr>) -> Result<Ve
                 if part.is_false_const() || part.is_null_const() {
                     return Ok(vec![BoundExpr::bool_const(false)]);
                 }
-                out.push(part);
+                match without_unmet_arms(part) {
+                    Some(part) => out.push(part),
+                    None => return Ok(vec![BoundExpr::bool_const(false)]),
+                }
             }
         }
     }
     Ok(out)
+}
+
+/// A condition without the arms of its OR that are never TRUE, `None` if that is all of them. FALSE and NULL do the
+/// same in a condition (PG `canonicalize_qual`).
+fn without_unmet_arms(mut q: BoundExpr) -> Option<BoundExpr> {
+    use pgarbor_sql::ir::{BoolOp, ExprKind};
+    if let ExprKind::Bool(b) = &mut q.kind {
+        if b.op == BoolOp::Or {
+            b.args.retain(|a| !a.is_false_const() && !a.is_null_const());
+            if b.args.len() < 2 {
+                return b.args.pop();
+            }
+        }
+    }
+    Some(q)
 }
 
 /// Split an expression into its top-level AND conjuncts (`a AND (b AND c)` -> `[a, b, c]`; any other
@@ -167,6 +186,9 @@ fn simp_node(ctx: &PlanContext, e: BoundExpr, case_val: Option<&Datum>) -> Resul
             }
             if let ExprKind::Op(op) = &e.kind {
                 if let Some(value) = crate::inline::simplify_operator(ctx, op, ty, e.collation)? {
+                    return Ok(value);
+                }
+                if let Some(value) = crate::range_support::simplify_containment(ctx, op)? {
                     return Ok(value);
                 }
             }
@@ -356,6 +378,18 @@ fn try_fold(ctx: &PlanContext, e: &BoundExpr) -> Result<Option<Datum>> {
             Ok(Some(if matches!(eq, Datum::Bool(true)) { Datum::Null } else { l.clone() }))
         }
         ExprKind::ScalarArrayOp(s) => fold_saop(ctx, s),
+        // A text read as json is a cast through input and output functions (PG folds it the same
+        // way); a `bytea` one goes through `convert_from`, which is stable.
+        ExprKind::JsonCtor(j) if matches!(j.kind, JsonCtorKind::Format { .. }) => {
+            match j.args.first().and_then(|a| a.as_const()) {
+                Some(Datum::Text(text)) => {
+                    pgarbor_types::json::parse::validate_json(text)?;
+                    Ok(Some(Datum::Json(text.clone())))
+                }
+                Some(Datum::Null) => Ok(Some(Datum::Null)),
+                _ => Ok(None),
+            }
+        }
         ExprKind::Cast(c) => {
             let v = match c.arg.as_const() {
                 Some(v) => v,
@@ -1009,6 +1043,8 @@ mod tests {
                 is_cast_call: false,
                 sql_extract: false,
                 sql_normalize: false,
+                sql_at_time_zone: false,
+                sql_at_local: false,
                 input_collation: 0,
                 packed_arg: false,
             })),

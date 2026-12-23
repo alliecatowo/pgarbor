@@ -280,6 +280,10 @@ fn regclass_input(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
         Some(oid) => Ok(Datum::Oid(oid)),
         None => {
             let parts = split_qualified_name(name, ctx.env.database_text().encoding)?;
+            // PG `RangeVarGetRelid` looks the schema up first: a missing one is 3F000, not a missing relation.
+            if let [schema, _] = parts.as_slice() {
+                ctx.env.explicit_namespace_oid(schema)?;
+            }
             Err(missing_relation_error(&parts))
         }
     }

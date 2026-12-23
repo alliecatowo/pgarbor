@@ -928,6 +928,7 @@ impl RowidSource {
             system: Vec::new(),
             needed: vec![false; n.table.ncols as usize],
             index_only: None,
+            method: None,
         };
         index_scan_source(&scan, b).map(RowidSource)
     }
@@ -969,6 +970,9 @@ impl RowidSource {
 pub fn build_index_scan(_node: &PlanNode, n: &IndexScan, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
     perm::require_scan_select(&b.cx.se, &n.table)?;
     require_scannable(b, n.table.oid, &n.table.name)?;
+    if let Some(search) = &n.method {
+        return crate::node_method_scan::build(n, search, b);
+    }
     Ok(Box::new(index_scan_source(n, b)?))
 }
 

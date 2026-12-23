@@ -25,6 +25,7 @@
 //! PGArbor (see `vrel`). `pg_get_expr(node_tree, relid [, pretty])` finds the expression of the relation with that
 //! text and prints it for the current search_path; any other text it returns unchanged.
 mod amvalidate;
+mod catalog_fk;
 pub mod info;
 pub mod introspect;
 pub mod mcv;

@@ -6,7 +6,7 @@ use pgarbor_catalog::model::stats::RowsWritten;
 use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{Oid, Result};
 use pgarbor_sql::ir::{BoundCte, BoundExpr};
-use pgarbor_types::{Datum, TypeId};
+use pgarbor_types::{Datum, IoConfig, TypeId};
 
 use crate::plan::{CteBind, CteDef, SubPlanDef};
 use crate::wanted::Wanted;
@@ -41,6 +41,8 @@ pub struct PlanOptions {
     pub work_mem: f64,
     /// What a hash table may take, in bytes: `work_mem * hash_mem_multiplier`.
     pub hash_mem: f64,
+    /// Session output settings: EXPLAIN prints constants (`'01-01-1997'::date`) the way the session shows them.
+    pub io_config: IoConfig,
 }
 
 impl Default for PlanOptions {
@@ -64,6 +66,7 @@ impl Default for PlanOptions {
             cursor_fraction: 0.0,
             work_mem: 4_194_304.0,
             hash_mem: 8_388_608.0,
+            io_config: IoConfig::default(),
         }
     }
 }
@@ -177,6 +180,17 @@ pub struct PlannerState<'a> {
     pub inherit_scans: Vec<(u32, u32)>,
     /// By query level and range entry: the columns the query names, in that order. Only for EXPLAIN VERBOSE.
     pub named_columns: std::collections::HashMap<(u32, u32), Vec<i16>>,
+    /// Levels of the sub-selects that PostgreSQL makes part of the query around them. Only for EXPLAIN.
+    pub merged_levels: std::collections::HashSet<u32>,
+    /// `(level, rt_index)` of the views whose conditions must not mix with those of the query around them.
+    pub barrier_scans: std::collections::HashSet<(u32, u32)>,
+    /// What the columns of the sub-selects in FROM are called that EXPLAIN shows no node for.
+    pub(crate) scan_terms: crate::explain_scan::ScanTerms,
+    /// By query level and member of an inheritance tree: what its columns are called, by its own `attnum - 1`, if that
+    /// differs from the parent. Only for EXPLAIN.
+    pub(crate) member_names: std::collections::HashMap<(u32, pgarbor_common::Oid), Vec<String>>,
+    /// By query level of a data-modifying statement: how its rows of more than one version are laid out. Only for EXPLAIN.
+    pub(crate) dml_rows: std::collections::HashMap<u32, crate::explain_rows::DmlRows>,
     /// What the nodes above the one that is planned next want of its rows. Taken by the first node that decides
     /// itself what it reads.
     pub wanted: Option<Wanted>,
@@ -210,6 +224,11 @@ impl<'a> PlannerState<'a> {
             scratch: HashMap::new(),
             inherit_scans: Vec::new(),
             named_columns: Default::default(),
+            merged_levels: Default::default(),
+            barrier_scans: Default::default(),
+            scan_terms: Default::default(),
+            dml_rows: Default::default(),
+            member_names: Default::default(),
         }
     }
     /// The scan of range entry `rt_index` at query level `level` expands to its inheritance tree.

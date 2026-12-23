@@ -439,7 +439,7 @@ fn reindex(kind: MaintenanceKind, targets: &[Oid], before: &CatalogEnv, after: &
                 }
             }
             ClassRef::Relation(table) => out.extend(of_table(table)),
-            ClassRef::Index(index) if snap.relation(snap.index(index)?.table)?.partition_key.is_none() => out.push(index),
+            ClassRef::Index(index) => out.extend(crate::utility::rebuilt_for_index(snap, index).ok()?),
             _ => return None,
         }
     }
@@ -487,6 +487,10 @@ fn extensibility(
         }
         E::CreateAggregate { .. } => made(ObjClass::Proc),
         E::CreateOpFamily { .. } => made(ObjClass::OpFamily),
+        E::CreatePublication { .. } => made(ObjClass::Publication),
+        E::AlterPublicationOptions { name, .. } | E::AlterPublication { name, .. } => {
+            list(named(&ExtObjRef::Publication(name.clone()))?)
+        }
         E::CreateOpClass { .. } => {
             // The class brings a family of its own name if none was named or exists.
             let family = changes.created(ObjClass::OpFamily);
@@ -545,6 +549,7 @@ fn extensibility(
         }
         E::AlterTypeSet { ty, .. } => list(Some(ObjectAddress::type_(*ty))),
         E::DropStatistics { .. }
+        | E::DropPublications { .. }
         | E::DropTsConfig { .. }
         | E::DropTsDictionaries { .. }
         | E::DropOperators { .. }

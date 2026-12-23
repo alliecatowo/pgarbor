@@ -12,7 +12,7 @@
 //!   supported by PGArbor yet` (auto-updatable views are later work; document in the inventory); a
 //!   materialized view: 42809 `cannot change materialized view "v"`; a sequence: 42809 `cannot change
 //!   sequence "s"`; an index/composite type: 42809 `"x" is not a table`; a system catalog / virtual
-//!   relation (OID < 16384): 42501 `permission denied: "pg_class" is a system catalog` (PGArbor catalogs are read-only), except that `pg_collation` opens;
+//!   relation (OID < 16384): 42501 `permission denied: "pg_class" is a system catalog` (PGArbor catalogs are read-only), except that `pg_class` and `pg_collation` open;
 //!   foreign table: 0A000.
 //! * Alias: `UPDATE t AS x` / `INSERT INTO t AS x` -> the range entry's alias (columns referenced
 //!   as `x.c`; `t.c` is then invalid: 42P01 `invalid reference to FROM-clause entry for table "t"`
@@ -121,9 +121,9 @@ pub fn open_target_table(
     }
     let rel = env.resolve_relation(schema, &qn.name).map_err(|e| with_position(e, pos))?;
 
-    // Catalog and virtual relations are read-only (OID below FIRST_NORMAL_OID). `pg_collation` opens
+    // Catalog and virtual relations are read-only (OID below FIRST_NORMAL_OID). `pg_class` and `pg_collation` open
     // so that the executor can apply PostgreSQL's privilege check and a superuser's UPDATE.
-    let writable_catalog = rel.oid == relid::PG_COLLATION && kind != DmlKind::Copy;
+    let writable_catalog = matches!(rel.oid, relid::PG_CLASS | relid::PG_COLLATION) && kind != DmlKind::Copy;
     if rel.is_virtual() && !writable_catalog {
         return Err(reject(
             SqlState::INSUFFICIENT_PRIVILEGE,
@@ -381,6 +381,8 @@ fn nextval_call(seq: Oid) -> Result<BoundExpr> {
         is_cast_call: false,
         sql_extract: false,
         sql_normalize: false,
+        sql_at_time_zone: false,
+        sql_at_local: false,
         input_collation: 0,
         packed_arg: false,
     };
@@ -428,12 +430,12 @@ mod tests {
     fn system_catalog_is_read_only() {
         let (_kv, env) = testing::bootstrapped().unwrap();
         let ctx = bind_ctx(&env);
-        let src = SourceMap::new("delete from pg_class");
+        let src = SourceMap::new("delete from pg_proc");
         let mut b = Binder::new(&ctx, &src);
-        let name = ObjectName::from(Ident::new("pg_class"));
+        let name = ObjectName::from(Ident::new("pg_proc"));
         let err = open_target_table(&mut b, &name, None, DmlKind::Delete, false).err().expect("error expected");
         assert_eq!(err.sqlstate, SqlState::INSUFFICIENT_PRIVILEGE);
-        assert_eq!(err.message, "permission denied: \"pg_class\" is a system catalog");
+        assert_eq!(err.message, "permission denied: \"pg_proc\" is a system catalog");
     }
 
     #[test]

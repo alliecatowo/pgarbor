@@ -332,6 +332,7 @@ fn catalog_classoid(name: &str) -> Option<Oid> {
         "pg_constraint" => class_oid::PG_CONSTRAINT,
         "pg_conversion" => ObjClass::Conversion.classid(),
         "pg_event_trigger" => ObjClass::EventTrigger.classid(),
+        "pg_publication" => ObjClass::Publication.classid(),
         "pg_foreign_data_wrapper" => ObjClass::ForeignDataWrapper.classid(),
         "pg_foreign_server" => ObjClass::ForeignServer.classid(),
         "pg_user_mapping" => ObjClass::UserMapping.classid(),
@@ -687,6 +688,7 @@ fn missing_type_word(class: ObjClass) -> &'static str {
         ObjClass::Conversion => "conversion",
         ObjClass::TsConfig => "text search configuration",
         ObjClass::EventTrigger => "event trigger",
+        ObjClass::Publication => "publication",
         ObjClass::Statistic => "statistics object",
         ObjClass::TsDictionary => "text search dictionary",
         ObjClass::Transform => "transform",
@@ -798,6 +800,18 @@ fn identify(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Ident>> {
         }
         ObjClass::EventTrigger => {
             let Some(name) = snap.event_triggers().find(|t| t.oid == addr.oid).map(|t| t.name.clone()) else {
+                return Ok(None);
+            };
+            Ok(Some(Ident {
+                schema: None,
+                name: Some(name.clone()),
+                identity: quote_identifier(&name)?,
+                names: vec![name],
+                args: Vec::new(),
+            }))
+        }
+        ObjClass::Publication => {
+            let Some(name) = snap.publications().into_iter().find(|p| p.oid == addr.oid).map(|p| p.name.clone()) else {
                 return Ok(None);
             };
             Ok(Some(Ident {

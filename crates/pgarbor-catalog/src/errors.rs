@@ -320,6 +320,11 @@ pub fn fk_cannot_be_implemented(con: &str, col: &str, ref_col: &str, col_type: &
 }
 
 /// 42830 `number of referencing and referenced columns for foreign key disagree`.
+/// 0A000 `system columns cannot be used in foreign keys` (PG `ATAddForeignKeyConstraint`).
+pub fn fk_system_column() -> PgError {
+    PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "system columns cannot be used in foreign keys")
+}
+
 pub fn fk_column_count_mismatch() -> PgError {
     PgError::new(SqlState::INVALID_FOREIGN_KEY, "number of referencing and referenced columns for foreign key disagree")
 }
@@ -899,6 +904,11 @@ pub fn identity_bad_type() -> PgError {
 /// 42804 `column data type integer can only have storage PLAIN`.
 pub fn bad_storage_for_type(type_name: &str) -> PgError {
     PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("column data type {type_name} can only have storage PLAIN"))
+}
+
+/// 22023 `unrecognized parameter namespace "x"`: `WITH (x.fillfactor = 1)`.
+pub fn unrecognized_parameter_namespace(namespace: &str) -> PgError {
+    PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("unrecognized parameter namespace \"{namespace}\""))
 }
 
 /// 22023 `unrecognized parameter "x"`.

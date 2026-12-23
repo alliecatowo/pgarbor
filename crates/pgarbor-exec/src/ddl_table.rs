@@ -63,11 +63,14 @@ use crate::result::ExecResult;
 /// sequences; any created sequence without one gets it added here so its state always exists.
 pub fn exec_create_table(cx: &mut ExecContext, spec: &CreateTableSpec) -> Result<ExecResult> {
     crate::temp::check_temp_creation(cx, spec.persistence)?;
-    // A table that names no access method takes `default_table_access_method`.
+    // A table that names no access method takes `default_table_access_method`, unless it is a partition of a table
+    // that has one.
     let mut defaulted;
     let mut spec = spec;
     let uses_storage = spec.kind == pgarbor_catalog::model::RelKind::Table;
-    if uses_storage && spec.extra.access_method.is_none() {
+    let parent = spec.extra.partition_of.as_ref().and_then(|p| cx.se.env.snapshot().relation(p.parent));
+    let inherited = parent.is_some_and(|p| p.access_method != 0);
+    if uses_storage && spec.extra.access_method.is_none() && !inherited {
         if let Some(name) = cx.se.guc.get("default_table_access_method").filter(|n| n != "heap") {
             defaulted = spec.clone();
             defaulted.extra.access_method = Some(name);

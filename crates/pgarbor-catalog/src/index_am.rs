@@ -273,6 +273,9 @@ pub fn key_rule(env: &CatalogEnv, opclass: Oid) -> Option<KeyRule> {
 
 fn builtin_key_rule(row: &BuiltinOpclass) -> Option<KeyRule> {
     match row.method {
+        // record_image_ops orders by the bytes of each field, not by the record's default comparison
+        // (record_ops): its keys are ordered by the comparison function, as a user class's are.
+        403 if row.name == "record_image_ops" => Some(KeyRule::Compared),
         403 => Some(KeyRule::Ordered),
         405 => Some(KeyRule::Hash),
         783 if row.name == "tsvector_ops" => Some(KeyRule::TsVector),
@@ -486,6 +489,36 @@ pub fn search_strategy(env: &CatalogEnv, opclass: Oid, operator: Oid) -> Option<
     builtin::ext_rows::AMOPS.iter().find(|r| r.1 == family && r.6 == operator && r.5 == b's').map(|r| r.4)
 }
 
+/// Strategy of `operator` in the operator family of `opclass` for `ORDER BY key OP value` (`amoppurpose = 'o'`).
+pub fn distance_strategy(env: &CatalogEnv, opclass: Oid, operator: Oid) -> Option<i16> {
+    let family = opclass_family(env, opclass)?;
+    env.family_operators(family).iter().find(|o| o.operator == operator && o.purpose == b'o').map(|o| o.strategy)
+}
+
+const GIST_COMPRESS: i16 = 3;
+const GIST_FETCH: i16 = 9;
+const SPGIST_CONFIG: i16 = 1;
+
+/// Whether an index of `method` has the values of the column at `position` (from 1) in its entries (`amcanreturn`).
+/// `opclass` is `None` for an INCLUDE column. The answer is `None` for such a column of a GiST index, whose method
+/// does not know it.
+pub fn returnable(env: &CatalogEnv, method: IndexMethod, position: usize, opclass: Option<Oid>) -> Option<bool> {
+    match method {
+        IndexMethod::Btree => Some(true),
+        IndexMethod::Gist => opclass.map(|class| {
+            support_proc(env, class, GIST_FETCH).is_some() || support_proc(env, class, GIST_COMPRESS).is_none()
+        }),
+        // PG `spgcanreturn`: INCLUDE columns always, the key when its leaf values are not lossy.
+        IndexMethod::SpGist => Some(match opclass.filter(|_| position == 1) {
+            Some(class) => support_proc(env, class, SPGIST_CONFIG)
+                .and_then(|config| env.internal_symbol(config))
+                .is_some_and(|config| config != "spg_bbox_quad_config"),
+            None => true,
+        }),
+        IndexMethod::Hash | IndexMethod::Gin | IndexMethod::Brin => Some(false),
+    }
+}
+
 /// Whether `op` can order rows (PG `get_ordering_op_properties`): the direction it sorts in, true for
 /// descending, when it is the `<` or `>` member of a btree operator family.
 pub fn ordering_operator(env: &CatalogEnv, op: Oid) -> Option<bool> {
@@ -656,6 +689,10 @@ fn bad_value(kind: &str, name: &str, v: &str) -> PgError {
 pub fn validate_options(method: IndexMethod, opts: &[String]) -> Result<Vec<String>> {
     let mut out: Vec<String> = Vec::with_capacity(opts.len());
     let mut seen: Vec<&str> = Vec::with_capacity(opts.len());
+    // No parameter of an index is in a namespace, not even in `toast`.
+    if let Some((namespace, _)) = opts.iter().find_map(|o| split_option(o).0.split_once('.')) {
+        return Err(errors::unrecognized_parameter_namespace(namespace));
+    }
     for raw in opts {
         let (name, value) = split_option(raw);
         let kind = option_kind(method, name).ok_or_else(|| errors::unrecognized_parameter(name))?;
@@ -753,6 +790,8 @@ mod tests {
     #[test]
     fn rules_cover_only_implemented_classes() {
         let env = builtin_env();
+        // record_image_ops compares bytes: a unique index on it must not merge 1.0 and 1.00 (aggregates).
+        assert_eq!(key_rule(&env, 10036), Some(KeyRule::Compared));
         assert_eq!(key_rule(&env, 10064), Some(KeyRule::GinArray));
         assert_eq!(key_rule(&env, 10090), Some(KeyRule::GinJsonb));
         assert_eq!(key_rule(&env, 10091), Some(KeyRule::GinJsonbPath));
@@ -764,6 +803,7 @@ mod tests {
         for row in builtin_opclass_rows() {
             let rule = key_rule(&env, row.oid);
             match row.method {
+                403 if row.name == "record_image_ops" => assert_eq!(rule, Some(KeyRule::Compared)),
                 403 => assert_eq!(rule, Some(KeyRule::Ordered)),
                 405 => assert_eq!(rule, Some(KeyRule::Hash)),
                 783 if row.name == "tsvector_ops" => assert_eq!(rule, Some(KeyRule::TsVector)),

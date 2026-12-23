@@ -482,6 +482,55 @@ pub(crate) fn scan_order(points: &[Option<(f64, f64)>], check: &mut dyn FnMut() 
     Ok(found)
 }
 
+/// An entry of a page in a pairing heap. The first child is the last of the list.
+struct Near {
+    entry: usize,
+    children: Vec<Near>,
+}
+
+/// The entries of an index of one page, `count` of them, in the order of a scan by distance. `compare` says which of two
+/// entries is nearer. PostgreSQL moves the page into a pairing heap whose shape decides between equal distances.
+pub(crate) fn nearest_first(count: usize, compare: &mut dyn FnMut(usize, usize) -> Result<Ordering>) -> Result<Vec<usize>> {
+    // The first of two equal ones stays on top.
+    let mut join = |mut a: Near, mut b: Near| -> Result<Near> {
+        Ok(if compare(a.entry, b.entry)?.is_gt() {
+            b.children.push(a);
+            b
+        } else {
+            a.children.push(b);
+            a
+        })
+    };
+    let mut heap: Option<Near> = None;
+    for entry in 0..count {
+        let added = Near { entry, children: Vec::new() };
+        heap = Some(match heap {
+            Some(root) => join(root, added)?,
+            None => added,
+        });
+    }
+    let mut out = Vec::with_capacity(count);
+    while let Some(nearest) = heap {
+        out.push(nearest.entry);
+        let mut rest = nearest.children.into_iter().rev();
+        let mut pairs = Vec::new();
+        while let Some(first) = rest.next() {
+            pairs.push(match rest.next() {
+                Some(second) => join(first, second)?,
+                None => first,
+            });
+        }
+        heap = None;
+        for pair in pairs.into_iter().rev() {
+            heap = Some(match heap {
+                Some(root) => join(root, pair)?,
+                None => pair,
+            });
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

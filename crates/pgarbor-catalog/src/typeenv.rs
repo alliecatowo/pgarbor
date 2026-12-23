@@ -903,6 +903,19 @@ fn provider_ctype(provider: u8, locale: Option<&str>, ctype: Option<&str>) -> Ct
     }
 }
 
+impl CatalogEnv {
+    /// The explicit cast that `CREATE TYPE .. AS RANGE` makes from the range to its multirange: the multirange
+    /// constructor that takes one range.
+    fn range_to_multirange(&self, source: Oid, target: Oid) -> Option<StoredCast> {
+        let range = self.range_def(source).filter(|r| r.multirange == target)?;
+        let TypeDef::Multirange { constructors, .. } = &self.snapshot().type_obj(range.multirange)?.def else { return None };
+        let snap = self.snapshot();
+        let takes_one = |f: &Oid| snap.function(*f).is_some_and(|f| f.in_arg_types() == [source]);
+        let func = constructors.iter().copied().find(takes_one)?;
+        Some(StoredCast { source, target, func, context: b'e', method: b'f' })
+    }
+}
+
 impl TypeEnv for CatalogEnv {
     fn text_order(&self) -> TextOrder<'_> {
         match self.database_text().encoding {
@@ -995,11 +1008,10 @@ impl TypeEnv for CatalogEnv {
         use pgarbor_types::catalog_data::{BuiltinCast, CastContext, CastMethod};
         let (oid, c) = match self.stored_casts.find(source, target) {
             Some(c) => (0, c),
-            None => {
-                let c = self.snapshot().user_casts().find(|c| c.source == source && c.target == target)?;
-                let row = StoredCast { source, target, func: c.func, context: c.context, method: c.method };
-                (c.oid, row)
-            }
+            None => match self.snapshot().user_casts().find(|c| c.source == source && c.target == target) {
+                Some(c) => (c.oid, StoredCast { source, target, func: c.func, context: c.context, method: c.method }),
+                None => (0, self.range_to_multirange(source, target)?),
+            },
         };
         Some(BuiltinCast {
             oid,

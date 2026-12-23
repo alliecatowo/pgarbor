@@ -492,7 +492,11 @@ fn call_named(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datum> {
             }
             let current = ex.txn().xid().unwrap_or_else(|| ex.txn().txn_id());
             let status = if id < current {
-                "committed"
+                if ex.txn().was_rolled_back(id) {
+                    "aborted"
+                } else {
+                    "committed"
+                }
             } else if id == current {
                 "in progress"
             } else {

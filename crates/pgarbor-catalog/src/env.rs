@@ -125,15 +125,22 @@ impl CatalogEnv {
         self.branch_catalogs.as_ref()
     }
 
+    /// What stored text sees: it was written under an empty search_path, where the session's temporary relations are
+    /// still visible without their schema.
+    fn stored_search_path(temp_namespace: Option<Oid>) -> ResolvedSearchPath {
+        let catalog = crate::builtin::PG_CATALOG_NAMESPACE;
+        ResolvedSearchPath {
+            explicit: Vec::new(),
+            effective: vec![catalog],
+            effective_for_relations: temp_namespace.into_iter().chain([catalog]).collect(),
+            creation_namespace: None,
+            temp_namespace,
+        }
+    }
+
     /// Build from an already resolved path (session_user = current_user, database = 5).
     pub fn with_resolved(snapshot: CatalogSnapshot, path: ResolvedSearchPath, current_user: Oid) -> CatalogEnv {
-        let stored_path = ResolvedSearchPath {
-            explicit: Vec::new(),
-            effective: vec![crate::builtin::PG_CATALOG_NAMESPACE],
-            effective_for_relations: vec![crate::builtin::PG_CATALOG_NAMESPACE],
-            creation_namespace: None,
-            temp_namespace: path.temp_namespace,
-        };
+        let stored_path = Self::stored_search_path(path.temp_namespace);
         CatalogEnv {
             snapshot,
             setting: None,
@@ -197,7 +204,12 @@ impl CatalogEnv {
     /// Same env for the session whose temporary namespace is `temp` (the namespace need not exist
     /// yet); `path` is the setting this env was resolved from.
     pub fn with_temp_namespace(mut self, temp: Oid, path: &SearchPath) -> Result<CatalogEnv> {
-        self.stored_path = Arc::new(ResolvedSearchPath { temp_namespace: Some(temp), ..(*self.stored_path).clone() });
+        // Stored text writes a temporary relation without a schema, as one that is always in sight.
+        self.stored_path = Arc::new(ResolvedSearchPath {
+            temp_namespace: Some(temp),
+            effective_for_relations: vec![temp, crate::builtin::PG_CATALOG_NAMESPACE],
+            ..(*self.stored_path).clone()
+        });
         self.path = Arc::new(ResolvedSearchPath { temp_namespace: Some(temp), ..(*self.path).clone() });
         Ok(self.with_setting(path))
     }

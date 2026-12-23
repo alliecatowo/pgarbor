@@ -53,7 +53,9 @@ fn rechecked(m: &IndexMatch, q: &MatchedQual) -> bool {
 
 impl<'c> Path<'c> {
     fn of_index(rel: &RelEstimate, c: Candidate<'c>) -> Option<Path<'c>> {
-        if c.m.is_none() && c.predicate.is_empty() {
+        // An index that holds all that is read is also read whole for a bitmap, unless it is read for its order.
+        let whole = c.only.is_some() && c.ordering.is_empty();
+        if c.m.is_none() && c.predicate.is_empty() && !whole {
             return None;
         }
         let m = c.m.unwrap_or_else(|| IndexMatch::whole(c.idx, &[]));
@@ -63,7 +65,7 @@ impl<'c> Path<'c> {
     }
 
     fn of_other_method(rel: &RelEstimate, s: Searched<'c>) -> Path<'c> {
-        let search = scan_cost::method_search(rel, s.index, &s.predicate, &s.conds);
+        let search = scan_cost::method_search(rel, s.index, &s.predicate, &s.conds, 0);
         Path { tree: Tree::Other(Box::new(s)), total: search.cost.total, selectivity: search.selectivity }
     }
 
@@ -100,7 +102,7 @@ impl<'c> Path<'c> {
     }
 
     /// The conditions the searches answer, and the predicates of the partial indexes among them.
-    fn uses(&self) -> Vec<BoundExpr> {
+    pub fn uses(&self) -> Vec<BoundExpr> {
         match &self.tree {
             Tree::Btree { predicate, m, .. } => m.matched.iter().map(|q| &q.qual).chain(predicate).cloned().collect(),
             Tree::Other(s) => s.matched.iter().chain(&s.predicate).cloned().collect(),
@@ -252,7 +254,8 @@ pub(crate) fn best<'c>(
     let once = all.iter().enumerate().filter(|(i, c)| !all[..*i].iter().any(|b| b.idx.oid == c.idx.oid));
     let mut paths: Vec<Path> = once.filter_map(|(_, c)| Path::of_index(rel, c.clone())).collect();
     let quals = index::allowed(st.ctx.env, scan);
-    let others = searches(st, table, scan.rt_index, &quals, vars)?;
+    let covers = |st: &PlannerState, idx: &Index, predicate: &[BoundExpr]| index::index_only(st, scan, idx, predicate).is_some();
+    let others = searches(st, table, scan.rt_index, &quals, vars, Some(&covers))?;
     paths.extend(others.into_iter().map(|s| Path::of_other_method(rel, s)));
     let look = Look { scan, table, vars, rel };
     paths.extend(look.or_paths(st, &quals)?);
@@ -308,7 +311,7 @@ impl Look<'_> {
                 paths.extend(Path::of_index(self.rel, c));
             }
         }
-        for s in searches(st, self.table, self.scan.rt_index, &allowed, self.vars)? {
+        for s in searches(st, self.table, self.scan.rt_index, &allowed, self.vars, None)? {
             if s.matched.iter().any(|q| conds.contains(q)) || !s.predicate.iter().all(|p| implied_by(others, p)) {
                 paths.push(Path::of_other_method(self.rel, s));
             }
@@ -318,7 +321,7 @@ impl Look<'_> {
     }
 }
 
-/// The arms of an OR, with those that compare one key column of a btree with a value put together, where the first of
+/// The arms of an OR, with those that compare one key column of a btree with a value by the same operator put together, where the first of
 /// them is (PG `group_similar_or_args`): one search finds the rows of all of them.
 fn grouped_arms(env: &CatalogEnv, table: Oid, rt: u32, arms: &[BoundExpr]) -> Vec<BoundExpr> {
     let is_key = |attnum: i16| {
@@ -327,7 +330,7 @@ fn grouped_arms(env: &CatalogEnv, table: Oid, rt: u32, arms: &[BoundExpr]) -> Ve
     };
     let mut groups: Vec<(Option<(i16, OpRef, Oid)>, Vec<BoundExpr>)> = Vec::new();
     for arm in arms {
-        let key = index::equality(env, arm, rt).filter(|(attnum, ..)| is_key(*attnum));
+        let key = index::comparison(env, arm, rt).filter(|(attnum, ..)| is_key(*attnum));
         match groups.iter_mut().find(|(k, _)| key.is_some() && *k == key) {
             Some((_, members)) => members.push(arm.clone()),
             None => groups.push((key, vec![arm.clone()])),

@@ -104,6 +104,7 @@ pub struct Engine {
     pub(crate) ssi: SsiTracker,
     pub(crate) marks: RowMarks,
     pub(crate) next_txn: AtomicU64,
+    pub(crate) aborted: crate::aborted::AbortedXids,
     pub(crate) closed: AtomicBool,
 }
 
@@ -134,6 +135,7 @@ impl Engine {
             ssi: SsiTracker::new(),
             marks: RowMarks::default(),
             next_txn: AtomicU64::new(FIRST_TXN_ID),
+            aborted: crate::aborted::AbortedXids::new(),
             closed: AtomicBool::new(false),
         }
     }

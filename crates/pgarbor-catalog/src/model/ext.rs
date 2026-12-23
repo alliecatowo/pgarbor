@@ -447,6 +447,25 @@ pub enum ExtObject {
     BuiltinSchemaAcl(BuiltinSchemaAcl),
     // Appended after BuiltinSchemaAcl (persisted encoding).
     BuiltinObjectAcl(BuiltinObjectAcl),
+    // Appended last (persisted encoding).
+    Publication(Publication),
+}
+
+/// One `pg_publication` row (CREATE PUBLICATION). Table and schema membership is not modelled yet.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Publication {
+    pub oid: Oid,
+    pub name: String,
+    pub owner: Oid,
+    /// `FOR ALL TABLES`.
+    pub all_tables: bool,
+    pub insert: bool,
+    pub update: bool,
+    pub delete: bool,
+    pub truncate: bool,
+    pub via_partition_root: bool,
+    /// `publish_generated_columns`: true for `stored`, false for `none`.
+    pub generated_stored: bool,
 }
 
 /// The `pg_db_role_setting` rows that neither a role nor a database holds: all roles in all
@@ -476,6 +495,7 @@ impl ExtObject {
             ExtObject::Extension(e) => e.oid,
             ExtObject::TsConfig(c) => c.oid,
             ExtObject::EventTrigger(t) => t.oid,
+            ExtObject::Publication(p) => p.oid,
             ExtObject::Statistic(s) => s.oid,
             ExtObject::TsDict(d) => d.oid,
             ExtObject::Language(l) => l.oid,
@@ -521,6 +541,7 @@ impl ExtObject {
             ExtObject::Language(_) => ObjClass::Language,
             ExtObject::Transform(_) => ObjClass::Transform,
             ExtObject::EventTrigger(_) => ObjClass::EventTrigger,
+            ExtObject::Publication(_) => ObjClass::Publication,
             ExtObject::AccessMethod(_) => ObjClass::AccessMethod,
             ExtObject::ForeignDataWrapper(_) => ObjClass::ForeignDataWrapper,
             ExtObject::ForeignServer(_) => ObjClass::ForeignServer,

@@ -10,18 +10,18 @@
 //!    `sortutil::eval_keys`) and compute peer groups (consecutive rows whose keys are equal under
 //!    `compare::not_distinct`; all rows are peers when there is no ORDER BY).
 //! 3. For each row `i`, in order, compute its frame [`WinFrame`](crate::window_funcs::WinFrame) from `frame`
-//!    ([`FrameSpec`](pgarbor_plan::plan::FrameSpec); offset expressions are evaluated once per
-//!    partition-row: a NULL offset -> 22013 `frame starting offset must not be null`/`frame ending offset must
-//!    not be null`, negative -> 22013 `frame starting offset must not be negative` (ending likewise)):
+//!    ([`FrameSpec`](pgarbor_plan::plan::FrameSpec); offset expressions are evaluated once per scan, before the
+//!    first row is read: a NULL offset -> 22004 `frame starting offset must not be null`/`frame ending offset must
+//!    not be null`, for ROWS and GROUPS a negative one -> 22013 `frame starting offset must not be negative`
+//!    (ending likewise)):
 //!    * `ROWS`: start/end are row counts relative to `i` (`UNBOUNDED PRECEDING` = 0, `UNBOUNDED
 //!      FOLLOWING` = len, `CURRENT ROW` = i itself, `N PRECEDING` = i - N, `N FOLLOWING` = i + N), clamped to
 //!      `[0, len]`; end is exclusive (+1).
 //!    * `GROUPS`: offsets count peer GROUPS: `CURRENT ROW` start = start of i's peer group, end = end of
 //!      i's peer group; `N PRECEDING/FOLLOWING` move by whole groups.
 //!    * `RANGE`: `CURRENT ROW` = peer group boundaries; `UNBOUNDED` as above; `N PRECEDING/FOLLOWING`
-//!      compares the single ORDER BY key value with `key_i -/+ N` using the type's `+`/`-` operators
-//!      (resolve via `pgarbor_types::resolve::oper` for the key type and offset type) honoring
-//!      ASC/DESC (for DESC the arithmetic direction flips); NULL keys frame only their peers.
+//!      asks the `in_range` support function of the key and offset types whether a row is inside, which also
+//!      refuses negative offsets; NULL keys frame only their peers.
 //!      Without ORDER BY only `UNBOUNDED`/`CURRENT ROW` are legal (the binder enforces).
 //!    * `EXCLUDE CURRENT ROW` removes row i; `GROUP` removes i's peer group; `TIES` removes the peers
 //!      except i. An empty or inverted range gives an empty frame.
@@ -39,6 +39,8 @@
 //! `rescan(params)` clears buffers and rescans the input.
 use std::borrow::Cow;
 use std::cmp::Ordering;
+use pgarbor_common::ids::FIRST_NORMAL_OID;
+use pgarbor_types::catalog_data::Volatility;
 use std::collections::VecDeque;
 
 use pgarbor_common::{Oid, PgError, Result, SqlState};
@@ -46,17 +48,12 @@ use pgarbor_plan::plan::{FrameSpec, PlanNode, WindowAggNode, WindowCall};
 use pgarbor_sql::ir::{BoundExpr, ExprKind, FrameBound, FrameExclusion, FrameUnits, OpRef};
 use crate::node_agg::user_window_aggregate;
 use pgarbor_types::agg::{make_aggregate, AggSpec, AggState};
-use pgarbor_types::catalog_data::builtin_aggregate;
-use pgarbor_types::catalog_data::Volatility;
-use pgarbor_types::compare::{cmp_sort, not_distinct};
+use pgarbor_types::catalog_data::{builtin_aggregate, procs_named};
+use pgarbor_types::compare::not_distinct;
 use pgarbor_types::context::{FuncCtx, TypeEnv};
-use pgarbor_types::numeric::arith;
+use pgarbor_types::registry::base_type;
 use pgarbor_types::text::collate::with_collation;
-use pgarbor_types::resolve::oper::resolve_builtin_operator;
-use pgarbor_types::datetime::date::date_to_timestamp;
-use pgarbor_types::datetime::timestamp::timestamp_add_interval;
-use pgarbor_types::datum::{Interval, TIMESTAMP_INFINITY, TIMESTAMP_NEG_INFINITY};
-use pgarbor_types::{Datum, Numeric, TypeId};
+use pgarbor_types::{Datum, TypeId};
 
 use crate::build::BuildCtx;
 use crate::eval::{eval, eval_exprs, eval_opt_qual};
@@ -66,8 +63,7 @@ use crate::sortutil::{eval_keys, SortKeyRt};
 use crate::store_space::{SharedStore, WindowReads};
 use crate::window_funcs::{eval_window_func, is_pure_window_function, ntile_column, WinFrame, WinPartition};
 
-/// PG `ERRCODE_INVALID_PRECEDING_OR_FOLLOWING_SIZE` (22013), raised by `nodeWindowAgg.c` for NULL and
-/// negative frame offsets.
+/// PG `ERRCODE_INVALID_PRECEDING_OR_FOLLOWING_SIZE` (22013), raised by `nodeWindowAgg.c` for negative frame offsets.
 const INVALID_PRECEDING_OR_FOLLOWING_SIZE: SqlState = SqlState(*b"22013");
 
 /// A frame bound with its offset (if any) evaluated for the current row.
@@ -103,75 +99,33 @@ struct WinSpec {
     funcs: Vec<WindowCall>,
 }
 
-/// Resolved `+` / `-` operators for RANGE offsets, cached per partition.
-/// Entries: `((minus, key type oid, offset type oid), operator, result type)`.
-#[derive(Default)]
-struct RangeOps {
-    cache: Vec<((bool, u32, u32), OpRef, TypeId)>,
+/// The `in_range` support function for a sort column and offset of these types, as an operator to call.
+fn in_range_function(env: &dyn TypeEnv, column: TypeId, offset: TypeId) -> Result<OpRef> {
+    let column = base_type(env, column.oid);
+    let found = procs_named("in_range").find(|p| p.arg_types.first() == Some(&column) && p.arg_types.get(2) == Some(&offset.oid));
+    let proc = found.ok_or_else(|| PgError::internal("no in_range support function for the frame offset"))?;
+    Ok(OpRef { op: 0, proc: proc.oid, name: proc.name.to_string(), volatility: proc.volatility, strict: true, collation: 0 })
 }
 
-impl RangeOps {
-    /// Index of the cached operator for `base op off`, resolving it on first use.
-    fn lookup(&mut self, env: &dyn TypeEnv, minus: bool, base: TypeId, off: TypeId) -> Result<usize> {
-        let key = (minus, base.oid, off.oid);
-        if let Some(pos) = self.cache.iter().position(|e| e.0 == key) {
-            return Ok(pos);
-        }
-        let name = if minus { "-" } else { "+" };
-        let r = resolve_builtin_operator(env, name, Some(base.oid), off.oid)?;
-        if r.left != Some(base.oid) || r.right != off.oid {
-            return Err(PgError::unimplemented(
-                "EXE-20",
-                format!("RANGE frame offset arithmetic `{name}` on types {} and {} needs argument coercion", base.oid, off.oid),
-            ));
-        }
-        let op = OpRef { op: r.oid, proc: r.proc, name: name.to_string(), volatility: Volatility::Immutable, strict: true, collation: 0 };
-        self.cache.push((key, op, r.result));
-        Ok(self.cache.len() - 1)
-    }
-}
-
-fn offset_error(is_start: bool, what: &str) -> PgError {
+fn offset_error(is_start: bool, state: SqlState, what: &str) -> PgError {
     let side = if is_start { "starting" } else { "ending" };
-    PgError::new(INVALID_PRECEDING_OR_FOLLOWING_SIZE, format!("frame {side} offset {what}"))
+    PgError::new(state, format!("frame {side} offset {what}"))
 }
 
-/// Sign test for a RANGE offset value (interval offsets use PG's `interval_sign` span).
-fn range_offset_negative(v: &Datum) -> Result<bool> {
-    Ok(match v {
-        Datum::Int2(x) => *x < 0,
-        Datum::Int4(x) => *x < 0,
-        Datum::Int8(x) => *x < 0,
-        Datum::Float4(x) => *x < 0.0,
-        Datum::Float8(x) => *x < 0.0,
-        Datum::Numeric(n) => arith::sign(n)?.pg_cmp(&Numeric::zero()) == Ordering::Less,
-        Datum::Interval(iv) => iv.cmp_span() < 0,
-        other => {
-            return Err(PgError::unimplemented(
-                "EXE-20",
-                format!("RANGE frame offset of type {}", other.variant_name()),
-            ))
-        }
-    })
-}
-
-/// Validate one evaluated frame offset: NULL and negative offsets are 22013 (module docs).
+/// Validate one evaluated frame offset (PG `calculate_frame_offsets`). A negative RANGE offset is found by the
+/// `in_range` function, if it comes to call it.
 fn check_offset(v: &Datum, range: bool, is_start: bool) -> Result<()> {
     if v.is_null() {
-        return Err(offset_error(is_start, "must not be null"));
+        return Err(offset_error(is_start, SqlState::NULL_VALUE_NOT_ALLOWED, "must not be null"));
     }
-    let negative = if range {
-        range_offset_negative(v)?
-    } else {
-        match v.as_i64() {
-            Some(x) => x < 0,
-            None => return Err(PgError::internal("window ROWS/GROUPS frame offset is not int8")),
-        }
-    };
-    if negative {
-        return Err(offset_error(is_start, "must not be negative"));
+    if range {
+        return Ok(());
     }
-    Ok(())
+    match v.as_i64() {
+        Some(x) if x < 0 => Err(offset_error(is_start, INVALID_PRECEDING_OR_FOLLOWING_SIZE, "must not be negative")),
+        Some(_) => Ok(()),
+        None => Err(PgError::internal("window ROWS/GROUPS frame offset is not int8")),
+    }
 }
 
 /// The integer value of a validated ROWS/GROUPS offset.
@@ -263,12 +217,10 @@ fn groups_pos(b: &Bd, i: usize, len: usize, peers: &Peers, is_start: bool) -> Re
     })
 }
 
-/// RANGE bound position. `CURRENT ROW` and NULL current keys use the peer group; offsets compare the
-/// single ORDER BY key with `key -/+ N` (`+`/`-` resolved for the key type, flipped for DESC).
-#[allow(clippy::too_many_arguments)]
+/// RANGE bound position. `CURRENT ROW` and NULL current keys use the peer group; with an offset the sort column's
+/// `in_range` function tells which rows are inside (PG `update_frameheadpos`, `update_frametailpos`).
 fn range_pos(
     ex: &mut Executor,
-    ops: &mut RangeOps,
     key: Option<&SortKeyRt>,
     key_vals: &[Vec<Datum>],
     peers: &Peers,
@@ -285,164 +237,41 @@ fn range_pos(
         Bd::Fol(d, t) => (d, *t, false),
     };
     let key = key.ok_or_else(|| PgError::internal("RANGE frame offset without ORDER BY"))?;
-    let kv = match key_vals[i].first() {
-        Some(v) => v,
-        None => return Err(PgError::internal("window ORDER BY key missing")),
-    };
-    if kv.is_null() {
+    let key_of = |j: usize| key_vals[j].first().ok_or_else(|| PgError::internal("window ORDER BY key missing"));
+    let current = key_of(i)?;
+    if current.is_null() {
         return Ok(if is_start { peers.start(i) } else { peers.end(i) });
     }
-    // In value terms: ASC preceding = key - N, ASC following = key + N; DESC flips both.
-    let minus = preceding != key.descending;
-    if let Some(pos) = in_range_pos(ex, key, key_vals, kv, off, minus, is_start)? {
-        return Ok(pos);
-    }
-    let pos = {
-        let env: &dyn TypeEnv = &ex.se().env;
-        ops.lookup(env, minus, key.ty, off_ty)?
-    };
-    let (op, res_ty) = (&ops.cache[pos].1, ops.cache[pos].2);
-    let target = call_operator(ex, op, &[kv.clone(), off.clone()], &[key.ty, off_ty], res_ty)?;
-
-    let env: &dyn TypeEnv = &ex.se().env;
-    let (desc, nulls_first, ty) = (key.descending, key.nulls_first, key.ty);
-    let cmp_at = |j: usize| -> Result<Ordering> {
-        match key_vals[j].first() {
-            Some(v) => cmp_sort(env, ty, v, &target, desc, nulls_first),
-            None => Err(PgError::internal("window ORDER BY key missing")),
+    let in_range = in_range_function(&ex.se().env, key.ty, off_ty)?;
+    // A descending order turns both the arithmetic and the comparison around.
+    let sub = Datum::Bool(preceding != key.descending);
+    let less = Datum::Bool(is_start == key.descending);
+    let types = [key.ty, key.ty, off_ty, TypeId::BOOL, TypeId::BOOL];
+    partition_point(len, |j| {
+        let value = key_of(j)?;
+        if value.is_null() {
+            // NULLs lie before or after all other rows; the current row is one of those.
+            return Ok(key.nulls_first);
         }
-    };
-    if is_start {
-        // First row at or after the target (in sort order): rows before it are excluded.
-        partition_point(len, |j| Ok(cmp_at(j)? == Ordering::Less))
-    } else {
-        // One past the last row at or before the target.
-        partition_point(len, |j| Ok(cmp_at(j)? != Ordering::Greater))
-    }
+        let args = [value.clone(), current.clone(), off.clone(), sub.clone(), less.clone()];
+        let inside = call_operator(ex, &in_range, &args, &types, TypeId::BOOL)?.as_bool() == Some(true);
+        Ok(inside != is_start)
+    })
 }
 
-/// The key types whose PG `in_range` function is not `key -/+ offset` in the key's own type: the sum
-/// of integers cannot overflow, a date is compared as a timestamp, a time of day does not wrap, and
-/// floats are summed as float8 with `inf - inf` taking in every row. `None` for the other types.
-fn in_range_pos(
-    ex: &mut Executor,
-    key: &SortKeyRt,
-    key_vals: &[Vec<Datum>],
-    base: &Datum,
-    off: &Datum,
-    minus: bool,
-    is_start: bool,
-) -> Result<Option<usize>> {
-    let (desc, nulls_first) = (key.descending, key.nulls_first);
-    let len = key_vals.len();
-    // The first row at or after the target in sort order, or one past the last at or before it.
-    let search = |cmp: &dyn Fn(&Datum) -> Result<Ordering>| -> Result<usize> {
-        partition_point(len, |j| {
-            let v = key_vals[j].first().ok_or_else(|| PgError::internal("window ORDER BY key missing"))?;
-            let o = match v {
-                Datum::Null if nulls_first => Ordering::Less,
-                Datum::Null => Ordering::Greater,
-                v if desc => cmp(v)?.reverse(),
-                v => cmp(v)?,
-            };
-            Ok(if is_start { o == Ordering::Less } else { o != Ordering::Greater })
-        })
-    };
-    let mismatch = || PgError::internal("RANGE frame key or offset has an unexpected type");
-    let pos = match (base, off) {
-        (Datum::Int2(_) | Datum::Int4(_) | Datum::Int8(_), _) => {
-            let int = |d: &Datum| match d {
-                Datum::Int2(x) => Ok(i128::from(*x)),
-                Datum::Int4(x) => Ok(i128::from(*x)),
-                Datum::Int8(x) => Ok(i128::from(*x)),
-                _ => Err(mismatch()),
-            };
-            let (base, off) = (int(base)?, int(off)?);
-            let target = if minus { base - off } else { base + off };
-            search(&|v| Ok(int(v)?.cmp(&target)))?
-        }
-        (Datum::Float4(_) | Datum::Float8(_), Datum::Float8(off)) => {
-            let float = |d: &Datum| match d {
-                Datum::Float4(x) => Ok(f64::from(*x)),
-                Datum::Float8(x) => Ok(*x),
-                _ => Err(mismatch()),
-            };
-            let base = float(base)?;
-            let mut target = if minus { base - off } else { base + off };
-            if off.is_infinite() && base.is_infinite() && (base > 0.0) == minus {
-                target = if is_start != desc { f64::NEG_INFINITY } else { f64::INFINITY };
-            }
-            // NaN sorts after every number and equals itself.
-            search(&|v| {
-                let v = float(v)?;
-                Ok(v.partial_cmp(&target).unwrap_or_else(|| v.is_nan().cmp(&target.is_nan())))
-            })?
-        }
-        (Datum::Date(d), Datum::Interval(iv)) => {
-            let base = date_to_timestamp(*d)?;
-            let all_rows = *iv == Interval::INFINITY
-                && base == if minus { TIMESTAMP_INFINITY } else { TIMESTAMP_NEG_INFINITY };
-            let target = if all_rows {
-                if is_start != desc { TIMESTAMP_NEG_INFINITY } else { TIMESTAMP_INFINITY }
-            } else if !minus {
-                timestamp_add_interval(base, iv)?
-            } else if *iv == Interval::INFINITY {
-                TIMESTAMP_NEG_INFINITY
-            } else {
-                let negated = |a: Option<i32>| a.ok_or_else(mismatch);
-                let iv = Interval {
-                    months: negated(iv.months.checked_neg())?,
-                    days: negated(iv.days.checked_neg())?,
-                    micros: iv.micros.checked_neg().ok_or_else(mismatch)?,
-                };
-                timestamp_add_interval(base, &iv)?
-            };
-            search(&|v| match v {
-                Datum::Date(d) => Ok(date_to_timestamp(*d)?.cmp(&target)),
-                _ => Err(mismatch()),
-            })?
-        }
-        // Only the time field of the offset counts (PG `in_range_time_interval`).
-        (Datum::Time(_) | Datum::TimeTz(..), Datum::Interval(iv)) => {
-            if iv.micros < 0 {
-                return Err(offset_error(is_start, "must not be negative"));
-            }
-            let delta = if minus { -iv.micros } else { iv.micros };
-            let target = match base {
-                Datum::Time(t) => Datum::Time(t.saturating_add(delta)),
-                Datum::TimeTz(t, zone) => Datum::TimeTz(t.saturating_add(delta), *zone),
-                _ => return Err(mismatch()),
-            };
-            let env: &dyn TypeEnv = &ex.se().env;
-            search(&|v| cmp_sort(env, key.ty, v, &target, false, false))?
-        }
-        // An infinite offset from the opposite infinity takes in every row but NaN; NaN is last.
-        (Datum::Numeric(base), Datum::Numeric(off))
-            if off.is_infinite()
-                && *base == if minus { Numeric::PosInf } else { Numeric::NegInf } =>
-        {
-            let target = Datum::Numeric(if is_start != desc { Numeric::NegInf } else { Numeric::PosInf });
-            let env: &dyn TypeEnv = &ex.se().env;
-            search(&|v| cmp_sort(env, key.ty, v, &target, false, false))?
-        }
-        _ => return Ok(None),
-    };
-    Ok(Some(pos))
-}
-
-/// Evaluate one frame bound for the current row (offset checks in PG order: start, then end).
-fn eval_bound(ex: &mut Executor, range: bool, fb: &FrameBound, row: &[Datum], is_start: bool) -> Result<Bd> {
+/// Evaluate one frame bound (its offset reads no columns).
+fn eval_bound(ex: &mut Executor, range: bool, fb: &FrameBound, is_start: bool) -> Result<Bd> {
     Ok(match fb {
         FrameBound::UnboundedPreceding => Bd::UnPre,
         FrameBound::CurrentRow => Bd::Cur,
         FrameBound::UnboundedFollowing => Bd::UnFol,
         FrameBound::Preceding(e) => {
-            let v = eval(ex, e, row)?;
+            let v = eval(ex, e, &[])?;
             check_offset(&v, range, is_start)?;
             Bd::Pre(v, e.ty)
         }
         FrameBound::Following(e) => {
-            let v = eval(ex, e, row)?;
+            let v = eval(ex, e, &[])?;
             check_offset(&v, range, is_start)?;
             Bd::Fol(v, e.ty)
         }
@@ -474,27 +303,16 @@ fn frame_from_positions(i: usize, start: usize, end: usize, exclusion: FrameExcl
     WinFrame { start, end, excluded }
 }
 
-/// The frame of row `i` (module docs, step 3).
-fn compute_frame(
-    ex: &mut Executor,
-    spec: &WinSpec,
-    part: &WinPartition,
-    key_vals: &[Vec<Datum>],
-    peers: &Peers,
-    ops: &mut RangeOps,
-    i: usize,
-) -> Result<WinFrame> {
-    let range = matches!(spec.frame.units, FrameUnits::Range);
-    let len = part.rows.len();
-    let sb = eval_bound(ex, range, &spec.frame.start, &part.rows[i], true)?;
-    let eb = eval_bound(ex, range, &spec.frame.end, &part.rows[i], false)?;
+/// The frame of row `i` (module docs, step 3) for the evaluated start and end `bounds`.
+fn compute_frame(ex: &mut Executor, spec: &WinSpec, (sb, eb): &(Bd, Bd), key_vals: &[Vec<Datum>], peers: &Peers, i: usize) -> Result<WinFrame> {
+    let len = key_vals.len();
     let (s, e) = match spec.frame.units {
-        FrameUnits::Rows => (rows_pos(&sb, i, len, true)?, rows_pos(&eb, i, len, false)?),
-        FrameUnits::Groups => (groups_pos(&sb, i, len, peers, true)?, groups_pos(&eb, i, len, peers, false)?),
+        FrameUnits::Rows => (rows_pos(sb, i, len, true)?, rows_pos(eb, i, len, false)?),
+        FrameUnits::Groups => (groups_pos(sb, i, len, peers, true)?, groups_pos(eb, i, len, peers, false)?),
         FrameUnits::Range => {
             let key = spec.order_keys.first();
-            let s = range_pos(ex, ops, key, key_vals, peers, i, &sb, true)?;
-            let e = range_pos(ex, ops, key, key_vals, peers, i, &eb, false)?;
+            let s = range_pos(ex, key, key_vals, peers, i, sb, true)?;
+            let e = range_pos(ex, key, key_vals, peers, i, eb, false)?;
             (s, e)
         }
     };
@@ -733,6 +551,7 @@ fn agg_inner(ctx: &FuncCtx, spec: &AggSpec, vals: &[Option<Vec<Datum>>], frames:
 fn process_partition(
     ex: &mut Executor,
     spec: &WinSpec,
+    bounds: &(Bd, Bd),
     rows: Vec<Row>,
     store: Option<&(SharedStore, WindowReads)>,
 ) -> Result<Vec<Row>> {
@@ -754,12 +573,11 @@ fn process_partition(
     }
     let part = WinPartition { rows, peer_start, peer_end };
 
-    let mut ops = RangeOps::default();
     let mut frames: Vec<WinFrame> = Vec::with_capacity(n);
     let mut counter = 0u32;
     for i in 0..n {
         ex.tick(&mut counter)?;
-        frames.push(compute_frame(ex, spec, &part, &key_vals, &peers, &mut ops, i)?);
+        frames.push(compute_frame(ex, spec, bounds, &key_vals, &peers, i)?);
     }
 
     if let Some((store, reads)) = store {
@@ -814,6 +632,8 @@ fn process_partition(
 struct WindowAggOp {
     spec: WinSpec,
     input: Box<dyn RowSource>,
+    /// The frame's start and end with their offsets, evaluated when the scan starts.
+    bounds: Option<(Bd, Bd)>,
     /// First row of the next partition, read ahead, with its partition key values.
     pending: Option<(Row, Vec<Datum>)>,
     input_done: bool,
@@ -826,6 +646,15 @@ struct WindowAggOp {
 impl WindowAggOp {
     /// Read the next partition from the input and compute its output rows into `out`.
     fn fill(&mut self, ex: &mut Executor) -> Result<()> {
+        let bounds = match self.bounds.take() {
+            Some(bounds) => bounds,
+            None => {
+                let frame = &self.spec.frame;
+                let range = matches!(frame.units, FrameUnits::Range);
+                (eval_bound(ex, range, &frame.start, true)?, eval_bound(ex, range, &frame.end, false)?)
+            }
+        };
+        let bounds = self.bounds.insert(bounds);
         let mut rows: Vec<Row> = Vec::new();
         let mut key: Vec<Datum> = Vec::new();
         if let Some((row, k)) = self.pending.take() {
@@ -861,7 +690,7 @@ impl WindowAggOp {
             self.done = true;
             return Ok(());
         }
-        let produced = process_partition(ex, &self.spec, rows, self.store.as_ref())?;
+        let produced = process_partition(ex, &self.spec, bounds, rows, self.store.as_ref())?;
         self.out.extend(produced);
         Ok(())
     }
@@ -882,6 +711,7 @@ impl RowSource for WindowAggOp {
 
     fn rescan(&mut self, ex: &mut Executor, params: &[Datum]) -> Result<()> {
         self.input.rescan(ex, params)?;
+        self.bounds = None;
         self.pending = None;
         self.input_done = false;
         self.done = false;
@@ -892,19 +722,28 @@ impl RowSource for WindowAggOp {
 
 pub fn build_window_agg(node: &PlanNode, n: &WindowAggNode, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
     let _ = node;
-    for call in &n.funcs {
-        crate::perm::require_builtin_privilege(&b.cx.se, call.func)?;
+    let mut funcs = n.funcs.clone();
+    for call in &mut funcs {
+        // A function created over one of the built-in window functions is run as that one.
+        let declared = b.cx.se.env.snapshot().function(call.func).filter(|f| !call.is_agg && f.oid >= FIRST_NORMAL_OID);
+        match declared {
+            Some(function) => {
+                crate::perm::require_function_privilege(&b.cx.se, function)?;
+                call.name = function.body.strip_prefix("window_").unwrap_or(&function.body).to_string();
+            }
+            None => crate::perm::require_builtin_privilege(&b.cx.se, call.func)?,
+        }
     }
-    let store = b.store(n.input.out_types()).map(|s| (s, WindowReads::new(&n.frame, &n.funcs, !n.order_by.is_empty())));
+    let store = b.store(n.input.out_types()).map(|s| (s, WindowReads::new(&n.frame, &funcs, !n.order_by.is_empty())));
     let input = b.child(&n.input)?;
     let spec = WinSpec {
         partition_by: n.partition_by.clone(),
         part_types: n.partition_by.iter().map(|e| (e.ty, e.collation)).collect(),
         order_keys: n.order_by.iter().map(SortKeyRt::from_spec).collect(),
         frame: n.frame.clone(),
-        funcs: n.funcs.clone(),
+        funcs,
     };
-    Ok(Box::new(WindowAggOp { spec, input, pending: None, input_done: false, done: false, out: VecDeque::new(), store }))
+    Ok(Box::new(WindowAggOp { spec, input, bounds: None, pending: None, input_done: false, done: false, out: VecDeque::new(), store }))
 }
 
 #[cfg(test)]
@@ -987,13 +826,13 @@ mod tests {
     #[test]
     fn offsets_reject_null_and_negative() {
         let e = check_offset(&Datum::Null, false, true).expect_err("null");
-        assert_eq!(e.sqlstate.code(), "22013");
+        assert_eq!(e.sqlstate.code(), "22004");
         assert_eq!(e.message, "frame starting offset must not be null");
         let e = check_offset(&Datum::Int8(-1), false, false).expect_err("negative");
         assert_eq!(e.sqlstate.code(), "22013");
         assert_eq!(e.message, "frame ending offset must not be negative");
         assert!(check_offset(&Datum::Int8(0), false, true).is_ok());
-        assert!(check_offset(&Datum::Int4(2), true, true).is_ok());
+        assert!(check_offset(&Datum::Int4(-2), true, true).is_ok(), "in_range refuses it");
     }
 
     #[test]

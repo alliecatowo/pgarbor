@@ -1,0 +1,335 @@
+//! Simple sub-queries of a `FROM` clause become part of the query around them (PG `pull_up_subqueries`).
+//!
+//! `SELECT x + 1 FROM (SELECT a AS x FROM t WHERE b) s` is planned as `SELECT a + 1 FROM t WHERE b`: the range entries of
+//! the sub-query go behind those of the query, its `FROM` items take the place of the sub-query, its conditions join
+//! those above, and what read a column of it reads the expression behind that column. The entry of the sub-query stays in
+//! the range table, where nothing refers to it, as in PostgreSQL. The same is done for a `VALUES` list of one row.
+//!
+//! PostgreSQL also pulls up a sub-query whose columns an outer join can make NULL when the expressions behind them would
+//! not turn NULL by themselves; it keeps such an expression where it was with a `PlaceHolderVar`. There is no such thing
+//! here, so that sub-query keeps its own plan.
+use pgarbor_common::{PgError, Result};
+use pgarbor_sql::binder::rule_walk::{walk_expr, walk_from, walk_range, walk_select};
+use pgarbor_sql::ir::{
+    BoundExpr, BoundQuery, BoundSelect, DistinctSpec, ExprKind, FromItem, JoinItem, JoinKind, QueryBody, RangeEntry, RangeKind,
+};
+
+use crate::context::PlannerState;
+use crate::pushdown::{is_strict_for_rels, is_volatile};
+use crate::semijoin::{conjunction, ranges_of, shift_ranges};
+use crate::simplify::split_conjuncts;
+
+/// Where a range entry stands in the `FROM` clause.
+#[derive(Clone, Default)]
+struct Place {
+    rt: u32,
+    /// Some join between it and the top is an outer one.
+    joined: bool,
+    /// One of them can fill it with NULLs.
+    nullable: bool,
+    /// It is below a `FULL JOIN`, which cannot take conditions on one of its sides.
+    full: bool,
+    /// The entries below the lowest outer join around it.
+    within: Vec<u32>,
+}
+
+fn places(item: &FromItem, at: &Place, out: &mut Vec<Place>) {
+    match item {
+        FromItem::Range(rt) => out.push(Place { rt: *rt, ..at.clone() }),
+        FromItem::Join(j) => {
+            let mut below = at.clone();
+            if j.kind != JoinKind::Inner {
+                below.joined = true;
+                below.within.clear();
+                ranges_of(item, &mut below.within);
+                below.full |= j.kind == JoinKind::Full;
+            }
+            let side = |fills: JoinKind| Place { nullable: at.nullable || j.kind == fills || j.kind == JoinKind::Full, ..below.clone() };
+            places(&j.left, &side(JoinKind::Right), out);
+            places(&j.right, &side(JoinKind::Left), out);
+        }
+    }
+}
+
+/// `sel` with the simple sub-queries of its `FROM` clause merged into it, `None` if there are none.
+pub(crate) fn pull_up_subqueries(st: &mut PlannerState, sel: &BoundSelect) -> Result<Option<BoundSelect>> {
+    pgarbor_common::stack::check()?;
+    let candidate = |e: &RangeEntry| matches!(&e.kind, RangeKind::Subquery { .. } | RangeKind::Values { .. });
+    if !sel.range_table.iter().any(candidate) {
+        return Ok(None);
+    }
+    let mut found = Vec::new();
+    sel.from.iter().for_each(|item| places(item, &Place::default(), &mut found));
+    let mut out: Option<BoundSelect> = None;
+    for place in found {
+        let Some(entry) = (place.rt as usize).checked_sub(1).and_then(|i| sel.range_table.get(i)) else {
+            return Err(PgError::internal("FROM item without a range table entry"));
+        };
+        // An entry pulled up before can have changed what this one refers to.
+        let entry = out.as_ref().and_then(|s| s.range_table.get(place.rt as usize - 1)).unwrap_or(entry).clone();
+        let Some(part) = simple_part(st, &entry, &place)? else { continue };
+        let target = out.as_ref().unwrap_or(sel);
+        if !can_replace(target, &entry, &part, &place)? {
+            continue;
+        }
+        if let Some(view) = entry.access.view {
+            let (select_cols, check_as) = (entry.access.select_cols.clone(), entry.access.check_as);
+            st.view_access.push(crate::plan::ViewAccess { view, select_cols, check_as });
+        }
+        crate::unscanned::require_lock(st, &entry);
+        merge(out.get_or_insert_with(|| sel.clone()), part, place.rt)?;
+    }
+    Ok(out)
+}
+
+/// What takes the place of an entry: its terms are those of a sub-query one level down, or (`same_level`) of the query
+/// itself.
+struct Part {
+    sel: BoundSelect,
+    outputs: Vec<BoundExpr>,
+    same_level: bool,
+}
+
+/// The rows of `entry` as `FROM` items, conditions and expressions (PG `is_simple_subquery`, `is_simple_values`).
+fn simple_part(st: &mut PlannerState, entry: &RangeEntry, place: &Place) -> Result<Option<Part>> {
+    let part = match &entry.kind {
+        RangeKind::Values { values } => {
+            let [row] = values.rows.as_slice() else { return Ok(None) };
+            if place.joined {
+                return Ok(None);
+            }
+            Part { sel: BoundSelect::empty(), outputs: row.clone(), same_level: true }
+        }
+        RangeKind::Subquery { query } => {
+            if entry.access.rls_wrapper || crate::row_marks::is_barrier(st, entry.access.view) {
+                return Ok(None);
+            }
+            let Some(sub) = simple_select(query) else { return Ok(None) };
+            let mut sub = match pull_up_subqueries(st, sub)? {
+                Some(pulled) => pulled,
+                None => sub.clone(),
+            };
+            let outputs = std::mem::take(&mut sub.target_list).into_iter().filter(|t| !t.junk).map(|t| t.expr).collect();
+            Part { sel: sub, outputs, same_level: false }
+        }
+        _ => return Ok(None),
+    };
+    let fits = part.outputs.len() == entry.columns.len()
+        && part.outputs.iter().zip(&entry.columns).all(|(e, c)| e.ty.oid == c.ty.oid && !is_volatile(e) && !e.contains_srf());
+    Ok(fits.then_some(part))
+}
+
+fn simple_select(q: &BoundQuery) -> Option<&BoundSelect> {
+    let QueryBody::Select(sel) = &q.body else { return None };
+    let plain = q.ctes.is_empty()
+        && q.locking.is_empty()
+        && q.order_by.is_empty()
+        && q.limit.is_none()
+        && q.offset.is_none()
+        && !(sel.has_aggs || sel.has_windows || sel.has_target_srfs)
+        && sel.windows.is_empty()
+        && sel.having.is_none()
+        && sel.group_by.exprs.is_empty()
+        && sel.group_by.sets.is_none()
+        && matches!(sel.distinct, DistinctSpec::None);
+    plain.then_some(sel.as_ref())
+}
+
+/// Whether nothing in the query stands against `part` in the place of `entry`.
+fn can_replace(sel: &BoundSelect, entry: &RangeEntry, part: &Part, place: &Place) -> Result<bool> {
+    let empty = part.sel.from.is_empty();
+    if place.joined && empty || place.full && part.sel.where_.is_some() {
+        return Ok(false);
+    }
+    // PostgreSQL keeps apart what grouping sets make NULL one by one, whether or not it is the same expression.
+    if sel.group_by.sets.is_some() {
+        let columns = part.outputs.iter().all(|e| matches!(&e.kind, ExprKind::Column(c) if c.levels_up == 0 && c.attnum > 0));
+        let repeated = part.outputs.iter().enumerate().any(|(i, e)| part.outputs.iter().take(i).any(|x| x == e));
+        if !columns || repeated {
+            return Ok(false);
+        }
+    }
+    if !part.same_level {
+        let mut outside = Vec::new();
+        let mut fixed = false;
+        let mut note = |e: &mut BoundExpr, depth: u32| {
+            match &e.kind {
+                ExprKind::Column(c) if c.levels_up == depth + 1 => outside.push(c.rt_index),
+                // These belong to a query level by their place.
+                ExprKind::Aggref(a) if a.levels_up > depth => fixed = true,
+                ExprKind::Grouping(_) => fixed = true,
+                _ => {}
+            }
+            Ok(false)
+        };
+        let mut sub = part.sel.clone();
+        walk_select(&mut sub, 0, &mut note)?;
+        for e in &part.outputs {
+            walk_expr(&mut e.clone(), 0, &mut note)?;
+        }
+        if fixed || place.joined && outside.iter().any(|rt| !place.within.contains(rt)) {
+            return Ok(false);
+        }
+    }
+    if place.nullable {
+        let mut own = Vec::new();
+        part.sel.from.iter().for_each(|item| ranges_of(item, &mut own));
+        for e in &part.outputs {
+            let mut lateral = false;
+            walk_expr(&mut e.clone(), 0, &mut |e, depth| {
+                lateral |= matches!(&e.kind, ExprKind::Column(c) if c.levels_up > depth);
+                Ok(false)
+            })?;
+            let column = matches!(&e.kind, ExprKind::Column(c) if c.levels_up == 0 && c.attnum > 0);
+            if lateral || !column && (e.contains_sublink() || !is_strict_for_rels(e, &own)?) {
+                return Ok(false);
+            }
+        }
+    }
+    // `GROUPING` in a sub-query names a grouping expression from levels further in, which is found by the column it is
+    // written as; anything else that took its place would not be recognized there.
+    let columns = part.outputs.iter().all(|e| matches!(&e.kind, ExprKind::Column(c) if c.levels_up == 0 && c.attnum > 0));
+    // The whole row and system columns stay with the entry.
+    let mut whole = false;
+    walk_select(&mut sel.clone(), 0, &mut |e, depth| {
+        whole |= depth > 0 && !columns && matches!(&e.kind, ExprKind::Grouping(_));
+        whole |= matches!(&e.kind, ExprKind::Column(c)
+            if c.levels_up == depth && c.rt_index == place.rt && (c.attnum < 1 || c.attnum as usize > entry.columns.len()));
+        Ok(false)
+    })?;
+    Ok(!whole)
+}
+
+/// Put `part` in the place of range entry `rt` of `sel`.
+fn merge(sel: &mut BoundSelect, part: Part, rt: u32) -> Result<()> {
+    let Part { sel: mut sub, mut outputs, same_level } = part;
+    if !same_level {
+        let added = sel.range_table.len() as u32;
+        for entry in &mut sub.range_table {
+            entry.lateral |= reads_outside(entry)?;
+        }
+        let mut moved = |e: &mut BoundExpr, depth: u32| {
+            if let ExprKind::Column(c) = &mut e.kind {
+                if c.levels_up == depth {
+                    c.rt_index += added;
+                } else if c.levels_up > depth {
+                    c.levels_up -= 1;
+                }
+            }
+            Ok(false)
+        };
+        walk_range(&mut sub.range_table, 0, &mut moved)?;
+        for item in &mut sub.from {
+            walk_from(item, 0, &mut moved)?;
+            shift_ranges(item, added);
+        }
+        for e in outputs.iter_mut().chain(&mut sub.where_) {
+            walk_expr(e, 0, &mut moved)?;
+        }
+        sel.range_table.append(&mut sub.range_table);
+        sel.has_sublinks |= sub.has_sublinks;
+    }
+    let entry = sel.range_table.get_mut(rt as usize - 1).ok_or_else(|| PgError::internal("FROM item without a range table entry"))?;
+    let nothing = QueryBody::Select(Box::new(BoundSelect::empty()));
+    entry.kind = RangeKind::Subquery {
+        query: Box::new(BoundQuery {
+            ctes: Vec::new(),
+            body: nothing,
+            output: Vec::new(),
+            order_by: Vec::new(),
+            limit: None,
+            offset: None,
+            limit_with_ties: false,
+            locking: Vec::new(),
+        }),
+    };
+    entry.lateral = false;
+
+    let mut new = Some((sub.from, sub.where_.map(split_conjuncts).unwrap_or_default()));
+    let mut quals: Vec<BoundExpr> = sel.where_.take().map(split_conjuncts).unwrap_or_default();
+    let mut from = Vec::with_capacity(sel.from.len());
+    for item in std::mem::take(&mut sel.from) {
+        if let (FromItem::Range(r), Some((items, conditions))) = (&item, &mut new)
+            && *r == rt
+        {
+            from.append(items);
+            quals.append(conditions);
+            new = None;
+            continue;
+        }
+        from.extend(put(item, rt, &mut new, &mut quals));
+    }
+    sel.from = from;
+    sel.where_ = conjunction(quals);
+
+    walk_select(sel, 0, &mut |e, depth| {
+        let ExprKind::Column(c) = &e.kind else { return Ok(false) };
+        if c.levels_up != depth || c.rt_index != rt {
+            return Ok(false);
+        }
+        let output = usize::try_from(c.attnum).ok().and_then(|n| outputs.get(n.checked_sub(1)?));
+        let mut output = output.ok_or_else(|| PgError::internal("column of a sub-query out of range"))?.clone();
+        if depth > 0 {
+            walk_expr(&mut output, 0, &mut |e, below| {
+                if let ExprKind::Column(c) = &mut e.kind
+                    && c.levels_up >= below
+                {
+                    c.levels_up += depth;
+                }
+                Ok(false)
+            })?;
+        }
+        *e = output;
+        Ok(true)
+    })
+}
+
+fn reads_outside(entry: &RangeEntry) -> Result<bool> {
+    let mut outside = false;
+    walk_range(std::slice::from_mut(&mut entry.clone()), 0, &mut |e, depth| {
+        outside |= matches!(&e.kind, ExprKind::Column(c) if c.levels_up > depth);
+        Ok(false)
+    })?;
+    Ok(outside)
+}
+
+/// `item` with the new items in the place of entry `rt`, `None` if nothing is left of it. Their conditions go to the
+/// closest join that may test them, or to `above`.
+fn put(item: FromItem, rt: u32, new: &mut Option<(Vec<FromItem>, Vec<BoundExpr>)>, above: &mut Vec<BoundExpr>) -> Option<FromItem> {
+    match item {
+        FromItem::Range(r) if r == rt => {
+            let (items, mut conditions) = new.take()?;
+            above.append(&mut conditions);
+            items.into_iter().reduce(|left, right| {
+                FromItem::Join(Box::new(JoinItem {
+                    kind: JoinKind::Inner,
+                    left,
+                    right,
+                    quals: None,
+                    using: Vec::new(),
+                    using_alias: None,
+                }))
+            })
+        }
+        FromItem::Range(_) => Some(item),
+        FromItem::Join(j) => {
+            let JoinItem { kind, left, right, quals, using, using_alias } = *j;
+            let (mut of_left, mut of_right) = (Vec::new(), Vec::new());
+            let left = put(left, rt, new, &mut of_left);
+            let right = put(right, rt, new, &mut of_right);
+            let mut own: Vec<BoundExpr> = quals.map(split_conjuncts).unwrap_or_default();
+            // An outer join keeps the rows of one side that match nothing, so that side is tested above it.
+            if kind == JoinKind::Left { above.append(&mut of_left) } else { own.append(&mut of_left) }
+            if kind == JoinKind::Right { above.append(&mut of_right) } else { own.append(&mut of_right) }
+            match (left, right) {
+                (Some(left), Some(right)) => {
+                    Some(FromItem::Join(Box::new(JoinItem { kind, left, right, quals: conjunction(own), using, using_alias })))
+                }
+                (left, right) => {
+                    above.append(&mut own);
+                    left.or(right)
+                }
+            }
+        }
+    }
+}

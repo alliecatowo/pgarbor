@@ -141,7 +141,9 @@ pub fn vacuum_work_list(cx: &mut ExecContext, v: &BoundVacuum) -> Result<Vec<Vac
             }
             // PG `do_analyze_rel`: names are resolved only for a relation the role may process.
             check_columns(&member.name, member, &target.columns)?;
-            let inherited = snap.inheritance_tree(oid).len() > 1;
+            // PG `do_analyze_rel` always samples a partitioned table with its inheritance tree (inh), so
+            // its row count follows its partitions even when it has none left.
+            let inherited = rel.kind == RelKind::PartitionedTable || snap.inheritance_tree(oid).len() > 1;
             out.push(VacuumWork { relation: oid, columns: target.columns.clone(), inherited, toast: None });
         }
     }
@@ -629,6 +631,14 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<(
     // VACUUM alone has nothing to do for a partitioned table: its partitions are separate items.
     if partitioned && !v.analyze {
         return Ok(());
+    }
+    // PG `vacuum_rel`: temporary tables are vacuumed by their own backend, never in parallel.
+    if v.parallel_workers > 0 && rel.persistence == pgarbor_catalog::model::Persistence::Temp {
+        let message = format!(
+            "disabling parallel option of vacuum on \"{}\" --- cannot vacuum temporary tables in parallel",
+            rel.name
+        );
+        warning(cx, SqlState(*b"01000"), message);
     }
     if let Some(database) = &v.verbose {
         // PG vacuum.c / analyze.c: INFO with the qualified name, before the work of the table.

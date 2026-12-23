@@ -245,6 +245,8 @@ mod tests {
             is_cast_call: false,
             sql_extract: false,
             sql_normalize: false,
+            sql_at_time_zone: false,
+            sql_at_local: false,
             input_collation: 0,
             packed_arg: false,
         }

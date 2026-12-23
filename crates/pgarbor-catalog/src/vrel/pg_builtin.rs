@@ -362,6 +362,15 @@ mod tests {
     }
 
     #[test]
+    fn opclass_scan_follows_bootstrap_order() {
+        // PG's integer_ops members come out as smallint, integer, bigint (pg_opclass.dat order).
+        let oids: Vec<&str> = builtin::OPCLASSES.rows.iter().filter_map(|r| r[0]).collect();
+        let at = |oid: &str| oids.iter().position(|o| *o == oid).expect("opclass present");
+        assert!(at("1979") < at("1978"));
+        assert!(at("1978") < at("3124"));
+    }
+
+    #[test]
     fn text_catalogs_convert_cells() {
         with_ctx(|ctx| {
             let opc = PgOpclass.scan(ctx, &ScanRequest::all()).expect("opclass");

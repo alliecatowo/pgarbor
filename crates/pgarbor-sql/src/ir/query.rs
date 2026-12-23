@@ -548,6 +548,8 @@ pub struct BoundCte {
     /// The `SEARCH` / `CYCLE` clauses already rewritten into `body`, kept so that a stored definition
     /// prints as written.
     pub search_cycle: Option<Box<SearchCycle>>,
+    /// How many of `columns` were named by a column-alias list, which a stored definition prints back.
+    pub aliases: usize,
 }
 
 /// The `SEARCH` / `CYCLE` clauses of a recursive WITH item. PG `CTESearchClause` / `CTECycleClause`.

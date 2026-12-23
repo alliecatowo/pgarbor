@@ -1035,24 +1035,14 @@ pub fn bind_any_all_array(
     let r = bind_operand(b, right, ec)?;
     let pos = op_pos.or(l.pos);
     let rpos = r.pos;
-    let r_expr = if r.ty().oid == oids::UNKNOWN {
-        let base = if l.is_unknown() {
-            oids::TEXT
-        } else {
-            l.ty().oid
-        };
-        let env: &dyn TypeEnv = b.env;
-        let arr =
-            registry::array_type_of(env, base).ok_or_else(|| diag::any_all_needs_array(pos))?;
-        coerce_operand(b, r, arr)?
-    } else {
-        r.expr
-    };
-    let r_oid = r_expr.ty.oid;
+    // `make_scalar_array_op`: an array of unknown type takes its element type from the operator, which is
+    // chosen as for one unknown operand.
+    let untyped = r.ty().oid == oids::UNKNOWN;
     let env: &dyn TypeEnv = b.env;
-    let elem = match registry::element_type_of(env, r_oid) {
-        Some(e) => e,
-        None => return Err(diag::any_all_needs_array(pos)),
+    let elem = if untyped {
+        oids::UNKNOWN
+    } else {
+        registry::element_type_of(env, r.ty().oid).ok_or_else(|| diag::any_all_needs_array(pos))?
     };
     let (bare, cands) = operator_candidates(b, name, pos)?;
     let resolved = ops::resolve_operator_spelled(env, name, &bare, Some(l.ty().oid), elem, &cands)
@@ -1070,11 +1060,11 @@ pub fn bind_any_all_array(
     let op = op_ref(b, resolved.oid)?;
     let left_expr = coerce_operand(b, l, lt)?;
     let right_expr = if elem == resolved.right {
-        r_expr
+        r.expr
     } else {
-        let arr = registry::array_type_of(env, resolved.right)
-            .ok_or_else(|| PgError::internal("binder: operator right type has no array type"))?;
-        coerce_operand(b, BoundArg::new(r_expr, rpos), arr)?
+        let env: &dyn TypeEnv = b.env;
+        let arr = registry::array_type_of(env, resolved.right).ok_or_else(|| diag::any_all_needs_array(pos))?;
+        coerce_operand(b, BoundArg::new(r.expr, rpos), arr)?
     };
     Ok(BoundExpr::new(
         ExprKind::ScalarArrayOp(Box::new(ScalarArrayOp {
@@ -1230,7 +1220,35 @@ fn at_time_zone_pos(src: &crate::source::SourceMap, zone_pos: Option<u32>) -> Op
     Some(src.pos_of_byte(at))
 }
 
-/// `AtTimeZone { timestamp, time_zone }` is `timezone(time_zone, timestamp)`.
+/// Whether the source text at the 1-based character position `pos` starts with the keyword `kw`
+/// (ASCII case-insensitive) as a whole word.
+fn keyword_at(src: &crate::source::SourceMap, pos: Option<u32>, kw: &str) -> bool {
+    let Some(start) = pos.and_then(|p| (p as usize).checked_sub(1)) else { return false };
+    let Some((byte, _)) = src.text().char_indices().nth(start) else { return false };
+    let rest = &src.text()[byte..];
+    rest.get(..kw.len()).is_some_and(|word| word.eq_ignore_ascii_case(kw))
+        && !rest[kw.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
+}
+
+/// Marks a `timezone` call written as `ts AT TIME ZONE zone` (PG `COERCE_SQL_SYNTAX`).
+fn mark_sql_at_time_zone(mut e: BoundExpr) -> BoundExpr {
+    if let ExprKind::FuncCall(f) = &mut e.kind {
+        f.sql_at_time_zone = true;
+    }
+    e
+}
+
+/// Marks a one-argument `timezone` call written as `ts AT LOCAL` (PG `COERCE_SQL_SYNTAX`).
+fn mark_sql_at_local(mut e: BoundExpr) -> BoundExpr {
+    if let ExprKind::FuncCall(f) = &mut e.kind {
+        f.sql_at_local = true;
+    }
+    e
+}
+
+/// `AtTimeZone { timestamp, time_zone }` is `timezone(time_zone, timestamp)`; `ts AT LOCAL` (which the
+/// parser writes as `ts AT TIME ZONE current_setting('TimeZone')` with the zone at the `LOCAL` keyword)
+/// is the one-argument `timezone(ts)`.
 pub fn bind_at_time_zone(
     b: &mut Binder,
     timestamp: &Expr,
@@ -1239,9 +1257,13 @@ pub fn bind_at_time_zone(
 ) -> Result<BoundExpr> {
     // The grammar locates the call at the `AT` keyword.
     let pos = at_time_zone_pos(b.src, b.pos(time_zone)).or_else(|| b.pos(timestamp));
+    if keyword_at(b.src, b.pos(time_zone), "local") {
+        let ts = bind_operand(b, timestamp, ec)?;
+        return expr_func::call_function_by_name(b, "timezone", vec![ts], pos, ec).map(mark_sql_at_local);
+    }
     let zone = bind_operand(b, time_zone, ec)?;
     let ts = bind_operand(b, timestamp, ec)?;
-    expr_func::call_function_by_name(b, "timezone", vec![zone, ts], pos, ec)
+    expr_func::call_function_by_name(b, "timezone", vec![zone, ts], pos, ec).map(mark_sql_at_time_zone)
 }
 
 #[cfg(test)]

@@ -6,6 +6,8 @@ pub mod datetime;
 pub mod exec;
 pub mod funcs;
 mod lexer;
+mod mutable;
+pub use mutable::is_mutable;
 mod parse;
 mod print;
 
@@ -126,10 +128,10 @@ pub enum Method {
     Decimal(Option<Numeric>, Option<Numeric>),
     Datetime(Option<String>),
     Date,
-    Time(Option<u32>),
-    TimeTz(Option<u32>),
-    Timestamp(Option<u32>),
-    TimestampTz(Option<u32>),
+    Time(Option<Numeric>),
+    TimeTz(Option<Numeric>),
+    Timestamp(Option<Numeric>),
+    TimestampTz(Option<Numeric>),
 }
 
 impl Method {

@@ -670,10 +670,12 @@ pub fn sql_json_constructor(
             if unique {
                 let key = key_text(k, ctx.arg_type(2 * p), ctx)?;
                 if !seen.insert(key.clone()) {
-                    return Err(PgError::new(
-                        SqlState(*b"22030"),
-                        format!("duplicate JSON object key value: {}", parse::escape_json(&key)),
-                    ));
+                    // The jsonb builder does not name the key.
+                    let message = match jsonb {
+                        true => "duplicate JSON object key value".to_string(),
+                        false => format!("duplicate JSON object key value: {}", parse::escape_json(&key)),
+                    };
+                    return Err(PgError::new(SqlState(*b"22030"), message));
                 }
             }
             if !(absent && v.is_null()) {

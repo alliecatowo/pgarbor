@@ -217,9 +217,11 @@ pub fn timestamp2tm(ts: i64, tz_secs_west: Option<i32>) -> Result<Tm> {
     };
     let date = local.div_euclid(USECS_PER_DAY);
     let time = local.rem_euclid(USECS_PER_DAY);
-    // Julian day number (PG date0); the Julian routines need 0 <= jd <= i32::MAX.
+    // Julian day number (PG date0). PG's `j2date` converts any day from -32044 up (`jd + 32044` is its
+    // unsigned base), so a zone shift that moves a timestamp just below the calendar's first day
+    // (4714-11-24 BC) is still printed, e.g. `4714-11-23 16:07:02 LMT BC`.
     let jd = date.checked_add(i64::from(POSTGRES_EPOCH_JDATE)).ok_or_else(oor_timestamp)?;
-    if jd < 0 || jd > i64::from(i32::MAX) {
+    if jd < -32044 || jd > i64::from(i32::MAX) {
         return Err(oor_timestamp());
     }
     let jd = jd as i32;
@@ -426,6 +428,14 @@ mod tests {
         // Infinities have no fields.
         assert!(timestamp2tm(i64::MAX, None).is_err());
         assert!(timestamp2tm(i64::MIN, None).is_err());
+    }
+
+    #[test]
+    fn first_timestamp_shifted_by_a_local_mean_time_prints() {
+        // The first instant, 4714-11-24 00:00 UTC BC, in Los Angeles local mean time (west 7:52:58)
+        // is 4714-11-23 16:07:02 BC: one day before the calendar's first day, which PG still prints.
+        let tm = timestamp2tm(MIN_TIMESTAMP, Some(28378)).unwrap();
+        assert_eq!((tm.year, tm.mon, tm.mday, tm.hour, tm.min, tm.sec), (-4713, 11, 23, 16, 7, 2));
     }
 
     #[test]

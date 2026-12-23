@@ -1,0 +1,153 @@
+//! Outer joins that change nothing are left out (PG `remove_useless_joins`, `analyzejoins.c`).
+//!
+//! A left join gives the rows of its left side, each once, when a unique index lets at most one row of the other table
+//! match and nothing above the join reads a column of that table.
+use pgarbor_catalog::model::acl_mode;
+use pgarbor_common::Result;
+use pgarbor_sql::ir::{BoundExpr, ExprKind, RulePrivilege};
+
+use crate::context::PlannerState;
+use crate::join::is_unique_by;
+use crate::logical::{LogicalNode, LogicalPlan, LogicalSetKind, ScanSource};
+use crate::plan::{JoinType, SetOpCmd, TableRef};
+use crate::narrow;
+use crate::pushdown::{expr_relids, is_volatile};
+
+/// Take the useless joins out of `plan`. `above` are the columns read outside of WHERE and ON.
+pub(crate) fn remove_useless_joins(st: &mut PlannerState, plan: &mut LogicalPlan, above: &[(u32, i16)]) -> Result<()> {
+    narrow::note_above(plan, above.to_vec());
+    // The columns a sub-query of a condition reads are not noted.
+    if has_subquery(plan) {
+        return Ok(());
+    }
+    // A removed join may have held the only reference to another table.
+    while remove_one(st, plan)? {
+        narrow::note_above(plan, above.to_vec());
+    }
+    Ok(())
+}
+
+fn has_subquery(plan: &LogicalPlan) -> bool {
+    let in_quals = |quals: &[BoundExpr]| quals.iter().any(|q| q.any(&mut |e| matches!(e.kind, ExprKind::SubLink(_) | ExprKind::SubPlan(_))));
+    match &plan.node {
+        LogicalNode::Join(j) => in_quals(&j.quals) || has_subquery(&j.left) || has_subquery(&j.right),
+        LogicalNode::Filter(f) => in_quals(&f.quals) || has_subquery(&f.input),
+        _ => false,
+    }
+}
+
+fn remove_one(st: &mut PlannerState, plan: &mut LogicalPlan) -> Result<bool> {
+    pgarbor_common::stack::check()?;
+    let removed = match &mut plan.node {
+        LogicalNode::Filter(f) => return remove_one(st, &mut f.input),
+        LogicalNode::Join(j) => {
+            if remove_one(st, &mut j.left)? || remove_one(st, &mut j.right)? {
+                let mut rels = [j.left.rels.as_slice(), j.right.rels.as_slice()].concat();
+                rels.sort_unstable();
+                rels.dedup();
+                plan.rels.retain(|r| rels.contains(r));
+                return Ok(true);
+            }
+            let (kept, other) = match j.join_type {
+                JoinType::Left if !j.lateral => (&j.left, &j.right),
+                JoinType::Right if !j.lateral => (&j.right, &j.left),
+                _ => return Ok(false),
+            };
+            let Some(above) = &j.above else { return Ok(false) };
+            let LogicalNode::Scan(scan) = &other.node else { return Ok(false) };
+            let rt = scan.rt_index;
+            if scan.with_rowid || above.iter().any(|c| c.0 == rt) {
+                return Ok(false);
+            }
+            // The columns of the other side that a condition equates with something from the kept side.
+            let keys: Vec<BoundExpr> = j.quals.iter().filter_map(|q| equated(q, rt)).collect();
+            // The tables that are no longer read, which the statement still needs the right to read.
+            let mut tables = Vec::new();
+            match &scan.source {
+                ScanSource::Table { table, is_virtual: false } if is_unique_by(st, other, &keys) => tables.push(table.clone()),
+                ScanSource::Subquery(query) => {
+                    let slot = |k: &BoundExpr| match &k.kind {
+                        ExprKind::Column(c) => usize::try_from(c.attnum - 1).ok(),
+                        _ => None,
+                    };
+                    let slots: Vec<usize> = keys.iter().filter_map(slot).collect();
+                    if !is_distinct_for(query, &slots) || !plain_reads(query, &mut tables) {
+                        return Ok(false);
+                    }
+                }
+                _ => return Ok(false),
+            }
+            for table in tables {
+                if let Some(oid) = table.select_acl {
+                    let columns = table.select_cols.clone();
+                    st.unscanned.push(RulePrivilege { table: oid, mode: acl_mode::SELECT, columns, check_as: table.check_as });
+                }
+                st.note_relation(table.oid)?;
+            }
+            kept.clone()
+        }
+        _ => return Ok(false),
+    };
+    *plan = removed;
+    Ok(true)
+}
+
+/// Whether no two rows of the sub-query have the same values in the columns at `slots` (PG `query_is_distinct_for`).
+fn is_distinct_for(query: &LogicalPlan, slots: &[usize]) -> bool {
+    let all = |n: usize| (0..n).all(|i| slots.contains(&i));
+    match &query.node {
+        LogicalNode::Sort(s) => is_distinct_for(&s.input, slots),
+        LogicalNode::Limit(l) => is_distinct_for(&l.input, slots),
+        LogicalNode::Distinct(d) => d.key_slots.iter().all(|k| slots.contains(&(*k as usize))),
+        LogicalNode::SetOp(s) => matches!(s.kind, LogicalSetKind::Setop(SetOpCmd::Intersect | SetOpCmd::Except)) && all(query.out.len()),
+        LogicalNode::Project(p) if !p.has_srf => match &p.input.node {
+            LogicalNode::Aggregate(a) if a.grouping_sets.is_none() => {
+                a.group_exprs.iter().all(|g| slots.iter().any(|s| p.exprs.get(*s) == Some(g)))
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Whether `query` only reads and compares columns of tables, collected into `tables`: leaving such a query out loses
+/// no other check and no effect.
+fn plain_reads(query: &LogicalPlan, tables: &mut Vec<TableRef>) -> bool {
+    let plain = |e: &BoundExpr| {
+        !e.any(&mut |e| matches!(e.kind, ExprKind::SubLink(_) | ExprKind::SubPlan(_) | ExprKind::FuncCall(_)))
+    };
+    match &query.node {
+        LogicalNode::Scan(scan) => match &scan.source {
+            ScanSource::Table { table, is_virtual: false } => {
+                tables.push(table.clone());
+                scan.quals.iter().all(plain)
+            }
+            ScanSource::Subquery(inner) => scan.quals.iter().all(plain) && plain_reads(inner, tables),
+            _ => false,
+        },
+        LogicalNode::Join(j) => j.quals.iter().all(plain) && plain_reads(&j.left, tables) && plain_reads(&j.right, tables),
+        LogicalNode::Filter(f) => f.quals.iter().all(plain) && plain_reads(&f.input, tables),
+        LogicalNode::Project(p) => p.exprs.iter().all(plain) && plain_reads(&p.input, tables),
+        LogicalNode::Aggregate(a) => a.aggrefs.is_empty() && a.having.iter().all(plain) && a.group_exprs.iter().all(plain) && plain_reads(&a.input, tables),
+        LogicalNode::Sort(s) => plain_reads(&s.input, tables),
+        LogicalNode::Distinct(d) => plain_reads(&d.input, tables),
+        LogicalNode::SetOp(s) => plain_reads(&s.left, tables) && plain_reads(&s.right, tables),
+        _ => false,
+    }
+}
+
+/// The column of range entry `rt` in `rt.column = value`, where `value` does not read `rt`.
+fn equated(q: &BoundExpr, rt: u32) -> Option<BoundExpr> {
+    let ExprKind::Op(o) = &q.kind else { return None };
+    if o.op.name != "=" || o.op.op >= pgarbor_common::FIRST_NORMAL_OID || is_volatile(q) {
+        return None;
+    }
+    let [a, b] = o.args.as_slice() else { return None };
+    let column = |e: &BoundExpr| matches!(&e.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == rt);
+    let free = |e: &BoundExpr| !expr_relids(e).contains(&rt);
+    match (column(a) && free(b), column(b) && free(a)) {
+        (true, _) => Some(a.clone()),
+        (_, true) => Some(b.clone()),
+        _ => None,
+    }
+}

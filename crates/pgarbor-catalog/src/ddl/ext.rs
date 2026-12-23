@@ -70,7 +70,8 @@ impl<'a> CatalogTxn<'a> {
             return Ok(());
         }
         let shown = match snap.user_type(oid) {
-            Some(UserTypeRef::TypeArray(_) | UserTypeRef::RowTypeArray(_)) => snap.privilege_type(oid),
+            Some(UserTypeRef::TypeArray(element)) => element,
+            Some(UserTypeRef::RowTypeArray(_)) => snap.privilege_type(oid),
             None if pgarbor_types::catalog_data::builtin_type(oid).is_some_and(|t| t.category == b'A') => snap.privilege_type(oid),
             _ => oid,
         };
@@ -264,6 +265,7 @@ impl<'a> CatalogTxn<'a> {
             ExtObject::Extension(e) => e.owner = new_owner,
             ExtObject::TsConfig(c) => c.owner = new_owner,
             ExtObject::EventTrigger(t) => t.owner = new_owner,
+            ExtObject::Publication(p) => p.owner = new_owner,
             ExtObject::Statistic(s) => s.owner = new_owner,
             ExtObject::TsDict(d) => d.owner = new_owner,
             _ => return Err(PgError::internal("ALTER OWNER on an object without owner")),

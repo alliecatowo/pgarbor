@@ -71,6 +71,12 @@ impl<'a> CatalogTxn<'a> {
             }
             AlterEventTrigger { name, enabled, action } => self.alter_event_trigger(name, *enabled, action.as_ref()),
             DropEventTriggers { if_exists, names, cascade } => self.drop_event_triggers(*if_exists, names, *cascade),
+            CreatePublication { name, all_tables, defs } => {
+                self.create_publication(name, *all_tables, defs).map(|_| ())
+            }
+            DropPublications { if_exists, names, cascade } => self.drop_publications(*if_exists, names, *cascade),
+            AlterPublicationOptions { name, defs } => self.alter_publication_options(name, defs),
+            AlterPublication { name, action } => self.alter_publication(name, action),
             CreateCast { source, target, func, inout, context } => {
                 self.create_cast(source, target, func.as_ref(), *inout, *context).map(|_| ())
             }
@@ -268,6 +274,11 @@ pub fn resolve_ext_object(env: &CatalogEnv, r: &ExtObjRef, missing_ok: bool) -> 
                 )),
             }
         }
+        ExtObjRef::Publication(name) => match env.snapshot().publications().into_iter().find(|p| &p.name == name) {
+            Some(p) => Ok(Some(ObjectAddress::new(ObjClass::Publication, p.oid))),
+            None if missing_ok => Ok(None),
+            None => Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("publication \"{name}\" does not exist"))),
+        },
         ExtObjRef::EventTrigger(name) => match env.snapshot().event_triggers().find(|t| &t.name == name) {
             Some(t) => Ok(Some(ObjectAddress::new(ObjClass::EventTrigger, t.oid))),
             None if missing_ok => Ok(None),

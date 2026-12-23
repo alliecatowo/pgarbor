@@ -63,24 +63,31 @@ impl Interp {
         }
         // Positional or named (`name := value` / `name => value`) arguments.
         let mut values: Vec<Option<String>> = vec![None; decl.args.len()];
-        let mut positional = 0usize;
-        for g in &given {
+        // PG `read_cursor_args`: a named argument goes to its parameter, a positional one to the slot of
+        // its own place in the list (so `c1(p1 := 1, 2)` gives 2 to the second parameter); a slot filled twice
+        // is an error.
+        for (idx, g) in given.iter().enumerate() {
             let named = g.find(":=").map(|p| (p, 2)).or_else(|| g.find("=>").map(|p| (p, 2)));
-            match named {
+            let (k, value) = match named {
                 Some((p, l)) if g[..p].trim().chars().all(|c| c.is_alphanumeric() || c == '_') => {
                     let n = g[..p].trim().to_lowercase();
                     let k = decl.args.iter().position(|(an, _)| *an == n).ok_or_else(|| {
                         PgError::new(SqlState::SYNTAX_ERROR, format!("cursor \"{cname}\" has no argument named \"{n}\""))
                     })?;
-                    values[k] = Some(g[p + l..].trim().to_string());
+                    (k, g[p + l..].trim().to_string())
                 }
-                _ => {
-                    if positional < values.len() {
-                        values[positional] = Some(g.trim().to_string());
-                    }
-                    positional += 1;
-                }
+                _ => (idx, g.trim().to_string()),
+            };
+            // Positional arguments past the last parameter are reported as too many below.
+            let Some(slot) = values.get_mut(k) else { continue };
+            if slot.is_some() {
+                let name = decl.args[k].0.clone();
+                return Err(PgError::new(
+                    SqlState::SYNTAX_ERROR,
+                    format!("value for parameter \"{name}\" of cursor \"{cname}\" specified more than once"),
+                ));
             }
+            *slot = Some(value);
         }
         if given.len() > decl.args.len() {
             return Err(PgError::new(SqlState::SYNTAX_ERROR, format!("too many arguments for cursor \"{cname}\"")));
@@ -162,6 +169,13 @@ impl Interp {
 
     pub fn exec_open(&mut self, cx: &mut ExecContext, cursor: &str, scroll: Option<bool>, query: Option<&PlQuery>, args: Option<&PlSql>) -> Result<Flow> {
         let idx = self.cursor_var(cursor)?;
+        // PG `exec_stmt_open` checks that the cursor variable is assignable: a CONSTANT one cannot take a portal.
+        if let Some(var) = self.vars.borrow().get(idx).filter(|var| var.constant) {
+            return Err(PgError::new(
+                SqlState::from_code("22005").unwrap_or(SqlState::SYNTAX_ERROR),
+                format!("variable \"{}\" is declared CONSTANT", var.name),
+            ));
+        }
         let txn = cx.txn.txn_id();
         // Portal name: the variable's value, else a generated one.
         let named = match self.var_value(idx) {

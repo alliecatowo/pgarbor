@@ -54,7 +54,7 @@ use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_core::types::{IsolationLevel, TxnState};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::{AcquireResult, BackendState, Txn, WaitPolicy};
-use pgarbor_catalog::model::RelKind;
+use pgarbor_catalog::model::{Persistence, RelKind};
 use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_exec::error::is_catalog_retry;
 use pgarbor_exec::eval::eval_standalone;
@@ -86,7 +86,8 @@ pub struct ParamValues {
 pub(crate) const MAX_CATALOG_ATTEMPTS: u32 = 100;
 
 impl Session {
-    /// A partitioned index cannot be dropped CONCURRENTLY (PostgreSQL `RemoveRelations`).
+    /// A partitioned index cannot be dropped CONCURRENTLY (PostgreSQL `RemoveRelations`), except that of a
+    /// temporary table, which no other session can use: the word means nothing there.
     fn reject_concurrent_partitioned_drop(&mut self, drop: &BoundDrop) -> Result<()> {
         let env = self.refresh_env()?;
         for target in &drop.targets {
@@ -95,7 +96,7 @@ impl Session {
                     let snap = env.snapshot();
                     snap.index(oid)
                         .and_then(|i| snap.relation(i.table))
-                        .is_some_and(|t| t.kind == RelKind::PartitionedTable)
+                        .is_some_and(|t| t.kind == RelKind::PartitionedTable && t.persistence != Persistence::Temp)
                 }
                 _ => false,
             };
@@ -470,6 +471,7 @@ impl Session {
         }
         let mut channel = self.copy_channel.take();
         let for_cursor = self.cursor_positions.is_some();
+        let lazy_cursor = for_cursor && std::mem::take(&mut self.cursor_lazy);
         if for_cursor {
             self.cursor_backward = plan.as_ref().is_some_and(|p| p.root.supports_backward_scan());
         }
@@ -478,6 +480,7 @@ impl Session {
         let mut rule_rows = takes_rows.then(Vec::new);
         let executed = self.with_exec(command, &env, values, types.clone(), |cx| {
             cx.stmt.for_cursor = for_cursor;
+            cx.stmt.lazy_cursor = lazy_cursor;
             cx.stmt.rule_rows = rule_rows.take();
             cx.stmt.generic_plan = generic_explain;
             cx.se.notices.borrow_mut().append(&mut earlier);

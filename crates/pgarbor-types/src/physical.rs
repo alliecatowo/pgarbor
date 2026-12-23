@@ -257,11 +257,13 @@ pub struct StoredColumn {
     pub compression: Compression,
     /// The value of the row arrives compressed, from the row version it is copied from.
     pub compressed: bool,
+    /// `toast_tuple_target` of the table: how short a row that is too long is made.
+    pub toast_target: Option<u16>,
 }
 
 impl From<TypeId> for StoredColumn {
     fn from(ty: TypeId) -> StoredColumn {
-        StoredColumn { ty, storage: None, compression: Compression::default(), compressed: false }
+        StoredColumn { ty, storage: None, compression: Compression::default(), compressed: false, toast_target: None }
     }
 }
 
@@ -340,7 +342,7 @@ fn measure(env: &dyn TypeEnv, columns: &[impl Copy + Into<StoredColumn>], row: &
     columns.iter().zip(row).map(|(column, d)| match d {
         Datum::Null => Ok(None),
         d => {
-            let StoredColumn { ty, storage, compression, compressed: arrives_compressed } = (*column).into();
+            let StoredColumn { ty, storage, compression, compressed: arrives_compressed, .. } = (*column).into();
             let mut shape = shape(env, ty.oid)?;
             let size = stored_size(env, ty.oid, d)?;
             // The header follows the type: a query forms the row before it knows the column.
@@ -359,9 +361,9 @@ fn measure(env: &dyn TypeEnv, columns: &[impl Copy + Into<StoredColumn>], row: &
 /// over the TOAST target. The EXTENDED pass also visits EXTERNAL attributes, which cannot shrink, and
 /// moves a value that alone exceeds the data budget out of line before choosing another. A value whose
 /// stored form is not known ([`varlena::content`]) counts as one that does not compress.
-fn compress_attrs(env: &dyn TypeEnv, attrs: &mut [Option<MeasuredAttr>], row: &[Datum], header: usize, main: bool) -> Result<()> {
+fn compress_attrs(env: &dyn TypeEnv, attrs: &mut [Option<MeasuredAttr>], row: &[Datum], header: usize, target: usize, main: bool) -> Result<()> {
     let mut attempted = vec![false; attrs.len()];
-    while header + data_size(attrs) > TOAST_THRESHOLD {
+    while header + data_size(attrs) > target {
         let widest = attrs.iter().enumerate().rev().filter_map(|(i, a)| a.as_ref().map(|a| (i, a)))
             .filter(|(i, a)| !attempted[*i] && a.shape.len == -1 && a.size > max_align(TOAST_POINTER)
                 && if main { a.shape.storage == b'm' } else { matches!(a.shape.storage, b'x' | b'e') })
@@ -375,7 +377,7 @@ fn compress_attrs(env: &dyn TypeEnv, attrs: &mut [Option<MeasuredAttr>], row: &[
                 attr.compress(env, d)?;
             }
         }
-        if !main && attr.size > TOAST_THRESHOLD.saturating_sub(header) {
+        if !main && attr.size > target.saturating_sub(header) {
             attr.move_out(moved);
         }
     }
@@ -521,10 +523,15 @@ fn toast(
 ) -> Result<(usize, Vec<Option<MeasuredAttr>>)> {
     let mut attrs = measure(env, columns, row)?;
     let header = header_size(row);
-    for (target, main) in [(TOAST_THRESHOLD, false), (TOAST_TARGET_MAIN, true)] {
+    // `heap_prepare_insert`: the threshold says which rows are too long, the target how far they are cut.
+    if header + data_size(&attrs) <= TOAST_THRESHOLD {
+        return Ok((header + data_size(&attrs), attrs));
+    }
+    let cut = columns.first().and_then(|c| (*c).into().toast_target).map_or(TOAST_THRESHOLD, usize::from);
+    for (target, main) in [(cut, false), (TOAST_TARGET_MAIN, true)] {
         // EXTENDED compression precedes externalization at the normal target; MAIN compression
         // is tried only after EXTENDED/EXTERNAL storage has done what it can.
-        compress_attrs(env, &mut attrs, row, header, main)?;
+        compress_attrs(env, &mut attrs, row, header, cut, main)?;
         while header + data_size(&attrs) > target {
             let moved = moved_out(&attrs);
             let widest = attrs

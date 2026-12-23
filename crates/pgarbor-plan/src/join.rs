@@ -42,7 +42,7 @@ use std::borrow::Cow;
 
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::ir::{BoundExpr, CollateExpr, ColumnRef, ExprKind, OpExpr, OpRef, OuterRef};
-use pgarbor_types::compare::{has_equality_key, is_orderable};
+use pgarbor_types::compare::{has_equality_key, is_hashable, is_orderable};
 use pgarbor_types::{oids, TypeId};
 
 use crate::context::PlannerState;
@@ -81,7 +81,7 @@ const MAX_REORDER_ITEMS: usize = 8;
 /// Marker level used for outer-row columns while an index lookup is planned: `choose_scan` sees them
 /// as outer references (levels_up >= 1) and they are rewritten back to `OuterRef` afterwards. Chosen
 /// far above any real query nesting depth so it never collides with a correlated reference.
-const MARK_LEVEL: u32 = 1 << 30;
+pub(crate) const MARK_LEVEL: u32 = 1 << 30;
 
 /// Combine independent FROM items and AND-ed quals into a join tree (module docs "Join ordering").
 /// Returns the plan and the quals that were not attached (the caller hands them to pushdown).
@@ -176,7 +176,7 @@ pub fn extract_equi_keys(st: &PlannerState, quals: &[BoundExpr], left_rels: &[u3
 }
 
 /// How many nodes of the plan an `enable_*` parameter switches off.
-fn disabled(st: &PlannerState, node: &PlanNode) -> u32 {
+pub(crate) fn disabled(st: &PlannerState, node: &PlanNode) -> u32 {
     let own = u32::from(is_disabled(&node.kind, &st.ctx.options));
     own + node.children().into_iter().map(|c| disabled(st, c)).sum::<u32>()
 }
@@ -286,9 +286,14 @@ pub fn plan_join(st: &mut PlannerState, j: &LogicalJoin, share: Share) -> Result
     let ((mut outer, okeys), (mut inner, ikeys)) = if swapped { ((right, rkeys), (left, lkeys)) } else { ((left, lkeys), (right, rkeys)) };
     let mut node = match way.method {
         Method::Nested { kept } => {
+            // No row of the other side can join, so it is not read at all (PG marks it dummy).
+            let unread = seen == JoinType::Left && matches!(quals.as_slice(), [q] if q.is_false_const());
+            if unread {
+                inner = planner::dummy_result(st, inner);
+            }
             let nother = quals.len();
             let qual = crate::qual_order::filter(st, quals);
-            if kept {
+            if kept && !unread {
                 inner = materialized(st, inner)?;
             }
             build_nested_loop(st, seen, outer, inner, qual, Vec::new(), 0, nother)?
@@ -435,7 +440,7 @@ fn join_ways(
     }
 
     // Hash joins.
-    if nkeys > 0 || join == JoinType::Full {
+    if (nkeys > 0 && hashable(st, inner.keys)?) || (nkeys == 0 && join == JoinType::Full) {
         let (buckets, batches) = hash_table(i.rows, i.width, hash_mem);
         let mut bucket = 1.0f64;
         for key in inner.keys {
@@ -461,23 +466,25 @@ fn sorted_input(st: &mut PlannerState, side: &JoinSide<'_>) -> Result<Option<Pla
     let saved = st.wanted.take();
     let keys: Vec<SortKeySpec> = side.keys.iter().map(|k| sort_spec(k.clone())).collect();
     // The first row comes soonest from an index in this order.
-    st.wanted = Some(Wanted { keys, then: Then::Read(Share { fraction: 1.0, ..Share::default() }), loops: None });
+    st.wanted = Some(Wanted { keys, then: Then::Read(Share { fraction: 1.0, ..Share::default() }), ..Wanted::default() });
     let node = planner::plan_logical(st, side.plan);
     st.wanted = saved;
     Ok(Some(node?).filter(|n| ordering_matches(&n.ordering, side.keys)))
 }
 
 /// Whether the node can go back to a row it returned before (`ExecSupportsMarkRestore`).
-fn goes_back(node: &PlanNode) -> bool {
+pub(crate) fn goes_back(node: &PlanNode) -> bool {
     match &node.kind {
         NodeKind::Project(n) => goes_back(&n.input),
-        NodeKind::IndexScan(_) | NodeKind::Sort(_) | NodeKind::Materialize(_) => true,
+        // Of the index methods only btree can (`amcanmarkpos`).
+        NodeKind::IndexScan(n) => n.method.is_none(),
+        NodeKind::Sort(_) | NodeKind::Materialize(_) => true,
         _ => false,
     }
 }
 
 /// Whether a unique index lets at most one row of `side` have given values of `keys` (`innerrel_is_unique`).
-fn is_unique_by(st: &PlannerState, side: &LogicalPlan, keys: &[BoundExpr]) -> bool {
+pub(crate) fn is_unique_by(st: &PlannerState, side: &LogicalPlan, keys: &[BoundExpr]) -> bool {
     let LogicalNode::Scan(scan) = &side.node else { return false };
     let ScanSource::Table { table, is_virtual: false } = &scan.source else { return false };
     if st.is_inherit_scan(side.level, scan.rt_index) {
@@ -494,7 +501,7 @@ fn is_unique_by(st: &PlannerState, side: &LogicalPlan, keys: &[BoundExpr]) -> bo
     });
     let equated = |attnum: i16| constant(attnum) || keys.iter().any(|k| matches!(&k.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == scan.rt_index && c.attnum == attnum));
     st.ctx.env.snapshot().indexes_of(table.oid).iter().any(|i| {
-        i.unique && i.predicate.is_none() && !i.key_columns().is_empty() && i.key_columns().iter().all(|k| k.column.is_some_and(equated))
+        i.unique && i.valid && i.immediate && i.predicate.is_none() && !i.key_columns().is_empty() && i.key_columns().iter().all(|k| k.column.is_some_and(equated))
     })
 }
 
@@ -508,7 +515,7 @@ fn has_filter(node: &PlanNode) -> bool {
 }
 
 /// Whether reading the node twice may give other rows.
-fn reads_volatile(node: &PlanNode) -> bool {
+pub(crate) fn reads_volatile(node: &PlanNode) -> bool {
     let mut exprs = Vec::new();
     crate::setrefs::collect_exprs(&node.kind, &mut exprs);
     exprs.into_iter().any(is_volatile) || node.children().into_iter().any(reads_volatile)
@@ -520,7 +527,7 @@ fn memoized(st: &PlannerState, inner: PlanNode, params: &[BoundExpr], binary: bo
         BoundExpr::new(ExprKind::OuterRef(OuterRef { levels_up: 0, index: i as u32 }), p.ty).collated(p.collation)
     };
     let keys = params.iter().enumerate().map(key).collect();
-    let (out, vars, ordering, est, level) = (inner.out.clone(), inner.vars.clone(), inner.ordering.clone(), inner.est, inner.level);
+    let (out, vars, ordering, est, level) = (inner.out.clone(), inner.vars.clone(), inner.ordering.clone(), inner.est, inner.vars_level());
     let mut node = st.new_node(NodeKind::Memoize(Box::new(MemoizeNode { input: inner, keys, binary })), out);
     node.vars = vars;
     node.ordering = ordering;
@@ -643,7 +650,7 @@ fn equi_candidate(st: &PlannerState, q: &BoundExpr, left_rels: &[u32], right_rel
     Ok(Some(EquiKey { left: left.clone(), right: right.clone(), op: op.op.clone() }))
 }
 
-fn full_join_error() -> PgError {
+pub(crate) fn full_join_error() -> PgError {
     PgError::new(
         SqlState::FEATURE_NOT_SUPPORTED,
         "FULL JOIN is only supported with merge-joinable or hash-joinable join conditions",
@@ -684,7 +691,7 @@ fn join_estimate(shape: &str, outer: &PlanNode, inner: &PlanNode, jt: JoinType, 
 }
 
 /// Output layout of a physical join: `outer ++ inner` (Semi/Anti: outer only).
-fn join_layout(outer: &PlanNode, inner: &PlanNode, semi: bool) -> (Vec<BoundExpr>, Vec<OutCol>) {
+pub(crate) fn join_layout(outer: &PlanNode, inner: &PlanNode, semi: bool) -> (Vec<BoundExpr>, Vec<OutCol>) {
     let mut vars = outer.vars.clone();
     let mut out = outer.out.clone();
     if !semi {
@@ -694,7 +701,7 @@ fn join_layout(outer: &PlanNode, inner: &PlanNode, semi: bool) -> (Vec<BoundExpr
     (vars, out)
 }
 
-fn is_semi(jt: JoinType) -> bool {
+pub(crate) fn is_semi(jt: JoinType) -> bool {
     matches!(jt, JoinType::Semi | JoinType::Anti)
 }
 
@@ -716,7 +723,7 @@ fn ensure_sorted(st: &PlannerState, child: PlanNode, keys: &[BoundExpr]) -> Resu
 }
 
 /// Wrap the inner side of a nested loop in `Materialize` (rescans read the buffer).
-fn materialized(st: &PlannerState, inner: PlanNode) -> Result<PlanNode> {
+pub(crate) fn materialized(st: &PlannerState, inner: PlanNode) -> Result<PlanNode> {
     let cost = Input::of(&inner).kept(st.ctx.options.work_mem).cost;
     let est = Estimate { startup_cost: cost.startup, total_cost: cost.total, ..inner.est };
     let out = inner.out.clone();
@@ -765,7 +772,7 @@ fn finish_join(st: &PlannerState, j: &LogicalJoin, node: PlanNode, swapped: bool
     }
     let est = cost::cost_node("project", node.est.rows, node.est.width, &[node.est])?;
     let ordering = node.ordering.clone();
-    let mut p = st.new_node(NodeKind::Project(Box::new(ProjectNode { input: node, exprs: exprs.clone() })), out);
+    let mut p = st.new_node(NodeKind::Project(Box::new(ProjectNode::new(node, exprs.clone()))), out);
     p.vars = exprs;
     p.ordering = ordering;
     p.est = est;
@@ -943,7 +950,7 @@ fn mark_column(x: BoundExpr) -> BoundExpr {
 /// Whether PostgreSQL can hash the values of `exprs`, which a cache needs.
 fn hashable(st: &PlannerState, exprs: &[BoundExpr]) -> Result<bool> {
     for e in exprs {
-        if e.ty.oid == oids::RECORD || !has_equality_key(st.ctx.env, e.ty)? {
+        if !is_hashable(st.ctx.env, e.ty)? {
             return Ok(false);
         }
     }
@@ -1005,7 +1012,7 @@ fn plan_lateral_join(st: &mut PlannerState, j: &LogicalJoin, quals: Vec<BoundExp
 /// A derived table starts a query level: its local Column(0, ...) variables must remain local.
 /// Only references to the owning FROM level are parameters of this nested loop. `loops` counts the
 /// nested loops inside the right side whose inner side holds `node`: their parameters come first.
-fn rewrite_lateral_tree(
+pub(crate) fn rewrite_lateral_tree(
     st: &PlannerState,
     node: &mut PlanNode,
     loops: u32,
@@ -1017,7 +1024,7 @@ fn rewrite_lateral_tree(
     {
         let mut rewrite = |x: BoundExpr| -> Result<BoundExpr> {
             match &x.kind {
-                ExprKind::Column(c) if st.level_above(level, c.levels_up) == Some(owner) && rels.contains(&c.rt_index) => {
+                ExprKind::Column(c) if (c.levels_up >= MARK_LEVEL || st.level_above(level, c.levels_up) == Some(owner)) && rels.contains(&c.rt_index) => {
                     let local = BoundExpr::new(ExprKind::Column(ColumnRef { levels_up: 0, ..*c }), x.ty);
                     Ok(lateral_rewrite(local, loops, rels, params))
                 }
@@ -1138,6 +1145,12 @@ fn map_kind_exprs(kind: &mut NodeKind, f: &mut dyn FnMut(BoundExpr) -> Result<Bo
             }
             map_range(&mut n.bounds.lower, f)?;
             map_range(&mut n.bounds.upper, f)?;
+            if let Some(m) = &mut n.method {
+                for value in m.values_mut() {
+                    map_in_place(value, f)?;
+                }
+                map_list(&mut m.order_by, f)?;
+            }
             map_list(&mut n.index_cond, f)?;
             map_opt(&mut n.filter, f)?;
         }

@@ -470,7 +470,7 @@ pub(crate) fn reprint_condition(
     let bound = b.in_stored_text(|b| with_transition_scope(b, rel, renamed, |b| bind_expr(b, &ast, when_context())))?;
     let names = column_names(rel);
     let namer = ConditionNamer { names: &names };
-    deparse_expr(&DeparseCtx { env, catalog: env, namer: &namer, opts }, &bound)
+    deparse_expr(&DeparseCtx { env, catalog: env, namer: &namer, opts, io: &pgarbor_types::IoConfig::default() }, &bound)
 }
 
 /// Bind stored WHEN text for evaluation. The result reads one input row: the columns of the old row,

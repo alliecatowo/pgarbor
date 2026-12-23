@@ -68,6 +68,7 @@ pub mod inherit;
 pub(crate) mod locale;
 pub mod partitioned;
 pub mod policy;
+pub mod publication;
 pub mod range_type;
 mod recurse;
 pub mod role;

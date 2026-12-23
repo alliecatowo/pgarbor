@@ -633,6 +633,16 @@ impl Txn {
     pub fn xid(&self) -> Option<TxnId> {
         self.xid
     }
+    /// PG clog lookup for `txid_status`: whether the transaction `id` was rolled back.
+    pub fn was_rolled_back(&self, id: u64) -> bool {
+        self.engine.aborted.contains(id)
+    }
+    /// Records the top-level id of a transaction that ends without a commit (PG `TransactionIdAbort`).
+    fn record_rolled_back(&self) {
+        if let Some(xid) = self.xid {
+            self.engine.aborted.record(xid.0);
+        }
+    }
     /// PG `GetTopTransactionId()`: assign the top-level transaction id now, without a write.
     pub fn request_xid(&mut self) -> TxnId {
         if let Some(xid) = self.xid {
@@ -1156,6 +1166,7 @@ impl Txn {
     /// `backend_xid = None`. Sequence state is not touched (non-transactional).
     pub fn rollback(mut self) -> Result<()> {
         crate::ssi::finish_txn(&self, false);
+        self.record_rolled_back();
         let res = self.release_all();
         self.session.update_activity(|a| {
             a.xact_start_us = None;
@@ -1231,6 +1242,7 @@ impl Drop for Txn {
     fn drop(&mut self) {
         if !self.finished {
             crate::ssi::finish_txn(&*self, false);
+            self.record_rolled_back();
             let _ = self.release_all();
         }
     }

@@ -835,8 +835,8 @@ fn dotted_name(cx: &mut Cx<'_>) -> Result<String> {
     Ok(parts.join("."))
 }
 
-/// The items of a parenthesized per-column option list (`(n = v, ..)`, or `(n, ..)` for `RESET`).
-pub(crate) fn column_option_list(tokens: Vec<TokenWithSpan>, src: &SourceMap, reset: bool) -> Result<Vec<String>> {
+/// The items of a parenthesized per-column option list (`(n = v, ..)`). A value in `RESET (..)` is refused later.
+pub(crate) fn column_option_list(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<String>> {
     let dialect = PostgreSqlDialect {};
     let mut cx = Cx {
         p: crate::nesting::parser(&dialect, tokens.clone())?,
@@ -844,7 +844,7 @@ pub(crate) fn column_option_list(tokens: Vec<TokenWithSpan>, src: &SourceMap, re
         src,
     };
     cx.expect_token(&Token::LParen)?;
-    let items = cx.comma_list(|c| if reset { dotted_name(c) } else { reloption_def(c) })?;
+    let items = cx.comma_list(|c| reloption_def(c))?;
     cx.expect_token(&Token::RParen)?;
     cx.finish()?;
     Ok(items)
@@ -2471,7 +2471,7 @@ fn matview_item(cx: &mut Cx<'_>) -> Result<MatViewItem> {
     }
     if cx.word("RESET") {
         cx.expect_token(&Token::LParen)?;
-        let names = cx.comma_list(|c| dotted_name(c))?;
+        let names = cx.comma_list(|c| reloption_def(c))?;
         cx.expect_token(&Token::RParen)?;
         return Ok(MatViewItem::Cmd(MatViewCmd::Options(RelOptionAction::ResetOptions(names))));
     }
@@ -2506,7 +2506,7 @@ fn matview_item(cx: &mut Cx<'_>) -> Result<MatViewItem> {
 fn column_attr_action(cx: &mut Cx<'_>) -> Result<ColumnAttrAction> {
     if cx.word("RESET") {
         cx.expect_token(&Token::LParen)?;
-        let names = cx.comma_list(|c| dotted_name(c))?;
+        let names = cx.comma_list(|c| reloption_def(c))?;
         cx.expect_token(&Token::RParen)?;
         return Ok(ColumnAttrAction::ResetOptions(names));
     }
@@ -3137,7 +3137,7 @@ fn partition_for_values(cx: &mut Cx<'_>) -> Result<sqlparser::ast::ForValues> {
 fn rel_option_action(cx: &mut Cx<'_>, tablespace: bool) -> Result<RelOptionAction> {
     if cx.word("RESET") {
         cx.expect_token(&Token::LParen)?;
-        let names = cx.comma_list(|c| dotted_name(c))?;
+        let names = cx.comma_list(|c| reloption_def(c))?;
         cx.expect_token(&Token::RParen)?;
         return Ok(RelOptionAction::ResetOptions(names));
     }

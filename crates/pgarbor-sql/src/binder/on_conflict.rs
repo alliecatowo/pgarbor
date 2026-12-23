@@ -400,7 +400,7 @@ fn bind_inference_expr(b: &mut Binder, text: &str, id: &Ident, target: &TargetTa
 /// reported at the element).
 /// PG `transformOnConflictArbiter`: a system catalog cannot take ON CONFLICT.
 fn reject_catalog_target(b: &Binder, target: &TargetTable) -> Result<()> {
-    if target.oid != relid::PG_COLLATION {
+    if !matches!(target.oid, relid::PG_CLASS | relid::PG_COLLATION) {
         return Ok(());
     }
     let err = PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "ON CONFLICT is not supported with system catalog tables");

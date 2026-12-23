@@ -517,6 +517,9 @@ pub struct StmtState {
     pub rule_rows: Option<Vec<crate::rewritten::RuleRows>>,
     /// The next plan to run is a cursor's query: its row positions go to `positions`.
     pub for_cursor: bool,
+    /// That cursor ends with its transaction: its query runs as far as it is read, so that what it
+    /// raises or changes comes with the `FETCH` that reaches it (PG `PortalRunFetch`).
+    pub lazy_cursor: bool,
     /// Whether the plan of the PL/pgSQL cursor being opened can be read backwards.
     pub cursor_backward: bool,
     /// `EXPLAIN EXECUTE` shows the generic plan: plan without the parameter values, which ANALYZE

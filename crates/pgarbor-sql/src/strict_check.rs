@@ -124,6 +124,13 @@ pub fn check(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
             return Err(at_token(sig[i + 2], src));
         }
     }
+    // gram.y `columnDef`: `WITH` is reserved, so it begins no element of a table's column list.
+    if word(0) == "CREATE" && (1..5).any(|i| word(i) == "TABLE") {
+        let open = sig.iter().position(|t| matches!(t.token, Token::LParen));
+        if let Some(open) = open.filter(|&open| word(open + 1) == "WITH" && word(open.saturating_sub(1)) != "AS") {
+            return Err(at_token(sig[open + 1], src));
+        }
+    }
     // gram.y `opt_cycle_clause`: `SET mark TO AexprConst DEFAULT AexprConst`, where a constant is a
     // literal or `typename 'string'`, never a cast, a sign or a parenthesis.
     for i in 0..sig.len() {
@@ -388,7 +395,26 @@ fn numeric_junk(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
             }
             // `123L`: the tokenizer keeps the `L` suffix on the number, which PostgreSQL scans as junk.
             Token::Number(_, true) => return Err(junk(t.span.end)),
-            Token::Number(..) if word.is_some() => return Err(junk(toks[k + 1].span.end)),
+            // `0.0e+a`: the tokenizer keeps a bare exponent marker on the number and splits off the sign;
+            // scan.l `realfail2` (`{real}[Ee][-+]`) takes the sign too.
+            Token::Number(..)
+                if token_text(src, t.span.start, t.span.end).ends_with(['e', 'E'])
+                    && toks.get(k + 1).is_some_and(|s| s.span.start == t.span.end && matches!(s.token, Token::Plus | Token::Minus)) =>
+            {
+                return Err(junk(toks[k + 1].span.end));
+            }
+            Token::Number(..) if word.is_some() => {
+                let mut end = toks[k + 1].span.end;
+                // `0.0e+a`: scan.l's `realfail` (`{numeric}[Ee][-+]`) reads the sign after a bare
+                // exponent marker, and it is longer than the `numeric_junk` match `0.0e`.
+                let sign = toks.get(k + 2).filter(|s| s.span.start == end && matches!(s.token, Token::Plus | Token::Minus));
+                if let (Some(sign), Some(w)) = (sign, word) {
+                    if w.value == "e" || w.value == "E" {
+                        end = sign.span.end;
+                    }
+                }
+                return Err(junk(end));
+            }
             Token::HexStringLiteral(digits) if is_hex_prefix(src, &t.span) => {
                 if word.is_some() {
                     return Err(junk(toks[k + 1].span.end));
@@ -405,7 +431,9 @@ fn numeric_junk(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
 }
 
 /// scan.l `param_junk` (`\$[0-9]+{ident_start}`): a parameter run straight into an identifier
-/// character is one bad token, `trailing junk after parameter`, whatever the grammar would say.
+/// character is one bad token, `trailing junk after parameter`, whatever the grammar would say. The
+/// token runs on through every identifier character (`$0_1` is the whole token). scan.l `{param}`
+/// reads the number with `pg_strtoint32_safe`: a number above 2147483647 is `parameter number too large`.
 fn param_junk(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
     for t in toks {
         let Token::Placeholder(text) = &t.token else { continue };
@@ -417,8 +445,13 @@ fn param_junk(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
             continue;
         }
         if text.chars().nth(digits + 1).is_some_and(is_ident_start) {
-            let near: String = text.chars().take(digits + 2).collect();
+            // The run is read from the statement: the tokenizer may split it (`$0_` then `1`).
+            let Some(start) = src.byte_offset(t.span.start) else { continue };
+            let near: String = src.slice(start, usize::MAX).chars().take_while(|&c| is_ident_cont(c)).collect();
             return Err(diag::syntax(format!("trailing junk after parameter at or near \"{near}\""), src.char_pos(t.span.start)));
+        }
+        if text[1..1 + digits].parse::<i32>().is_err() {
+            return Err(diag::syntax(format!("parameter number too large at or near \"{text}\""), src.char_pos(t.span.start)));
         }
     }
     Ok(())
@@ -484,6 +517,11 @@ fn string_after_operand(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
 /// Identifier start characters of PostgreSQL's scanner (`ident_start`).
 fn is_ident_start(c: char) -> bool {
     c.is_ascii_alphabetic() || c == '_' || !c.is_ascii()
+}
+
+/// Identifier continuation characters of PostgreSQL's scanner (`ident_cont`), which include `$`.
+fn is_ident_cont(c: char) -> bool {
+    is_ident_start(c) || c.is_ascii_digit() || c == '$'
 }
 
 /// `b` / `o` (either case) followed by the rest of an identifier run: a candidate radix literal.
@@ -682,6 +720,10 @@ mod tests {
     #[test]
     fn parameter_junk_and_string_after_operand_are_syntax_errors() {
         assert_eq!(reject("PREPARE p1 AS SELECT $1a"), ("trailing junk after parameter at or near \"$1a\"".into(), Some(22)));
+        // The whole identifier run is the bad token, and a parameter number above INT_MAX is rejected by the scanner.
+        assert_eq!(reject("SELECT $0_1"), ("trailing junk after parameter at or near \"$0_1\"".into(), Some(8)));
+        assert_eq!(reject("SELECT $2147483648"), ("parameter number too large at or near \"$2147483648\"".into(), Some(8)));
+        assert_eq!(reject("SELECT 0.0e+a"), ("trailing junk after numeric literal at or near \"0.0e+\"".into(), Some(8)));
         assert_eq!(reject("SELECT 'a' 'b'"), ("syntax error at or near \"'b'\"".into(), Some(12)));
         assert_eq!(reject("SELECT 1 'x'"), ("syntax error at or near \"'x'\"".into(), Some(10)));
         assert_eq!(reject("SELECT ('a') 'b'"), ("syntax error at or near \"'b'\"".into(), Some(14)));
@@ -696,6 +738,8 @@ mod tests {
     #[test]
     fn numeric_literal_trailing_junk_is_syntax_error() {
         assert_eq!(reject("SELECT 123abc"), ("trailing junk after numeric literal at or near \"123abc\"".into(), Some(8)));
+        // PostgreSQL numerology.sql: `realfail2` takes the sign of a bare exponent.
+        assert_eq!(reject("SELECT 0.0e+a"), ("trailing junk after numeric literal at or near \"0.0e+\"".into(), Some(8)));
         assert_eq!(reject("SELECT 1b"), ("trailing junk after numeric literal at or near \"1b\"".into(), Some(8)));
         assert_eq!(reject("SELECT 0b0x"), ("trailing junk after numeric literal at or near \"0b0x\"".into(), Some(8)));
         assert_eq!(reject("SELECT 0x0y"), ("trailing junk after numeric literal at or near \"0x0y\"".into(), Some(8)));

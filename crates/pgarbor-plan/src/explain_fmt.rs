@@ -63,6 +63,7 @@
 //!     Filter: "(a = 5)"
 //! ```
 //! (note the trailing space after `Plan:`).
+use pgarbor_sql::ir::SubLinkKind;
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_sql::ir::{BoundExpr, ExplainFormat, ExplainOptions, ExplainSerialize, ExprKind, FrameBound};
 
@@ -70,7 +71,7 @@ use crate::context::PlanOptions;
 use crate::explain::node_label;
 use crate::plan::{
     AggStrategy, CteBodyPlan, DistinctStrategy, Estimate, JoinType, KeyEq, ModifyOp, NodeKind, Plan, PlanNode,
-    Prop, PropValue, ScanDirection, SetOpCmd, TableRef, TidTest,
+    Prop, PropValue, ScanDirection, SetOpCmd, ShownProject, TableRef, TidTest,
 };
 
 /// Actual execution statistics for `EXPLAIN ANALYZE`, provided by the executor, per plan node in
@@ -644,7 +645,8 @@ impl<'a> Builder<'a> {
         self.printed[id] = true;
         let first = self.first_node(id);
         let next = std::mem::replace(&mut self.next_index, first);
-        let block = if body.is_initplan {
+        // PG never makes an init plan of `ANY` or `ALL`, whether or not their rows are kept.
+        let block = if body.is_initplan && !matches!(body.kind, SubLinkKind::Any | SubLinkKind::All) {
             self.build_node(&body.plan, "InitPlan", Some(format!("InitPlan {}", id + 1)))
         } else {
             self.build_node(&body.plan, "SubPlan", Some(format!("SubPlan {}", id + 1)))
@@ -722,6 +724,7 @@ impl<'a> Builder<'a> {
             NodeKind::NestedLoop(_) | NodeKind::HashJoin(_) | NodeKind::MergeJoin(_) | NodeKind::SetOp(_)
         );
         let is_hash = matches!(node.kind, NodeKind::HashJoin(_));
+        let is_subquery = matches!(&node.kind, NodeKind::Project(p) if matches!(p.shown, Some(ShownProject::Subquery { .. })));
         let mut children = init_blocks;
         for (i, kid) in node.children().into_iter().enumerate() {
             if is_hash && i == 1 {
@@ -758,6 +761,8 @@ impl<'a> Builder<'a> {
             } else {
                 let child_rel: &'static str = if is_append {
                     "Member"
+                } else if is_subquery {
+                    "Subquery"
                 } else if is_binary && i > 0 {
                     "Inner"
                 } else {
@@ -927,12 +932,12 @@ impl<'a> Builder<'a> {
                 x.extend(table_extra(&m.target.table, verbose));
                 ("ModifyTable", x)
             }
-            NodeKind::Filter(_) | NodeKind::Project(_) | NodeKind::BindCtes(_) => {
-                return Err(PgError::new(
-                    SqlState::INTERNAL_ERROR,
-                    "EXPLAIN: a hidden plan node reached the renderer",
-                ))
-            }
+            NodeKind::Project(p) => match &p.shown {
+                Some(ShownProject::Subquery { alias }) => ("Subquery Scan", vec![("Alias", vstr(alias))]),
+                Some(ShownProject::Result) => ("Result", Vec::new()),
+                None => return Err(hidden_node()),
+            },
+            NodeKind::Filter(_) | NodeKind::BindCtes(_) => return Err(hidden_node()),
         };
         Ok((name.to_string(), extra))
     }
@@ -981,10 +986,14 @@ fn table_extra(table: &TableRef, verbose: bool) -> Vec<(&'static str, Val)> {
     x
 }
 
+fn hidden_node() -> PgError {
+    PgError::new(SqlState::INTERNAL_ERROR, "EXPLAIN: a hidden plan node reached the renderer")
+}
+
 /// The child that replaces a hidden (`Project` / `Filter`) node.
 fn hidden_input(kind: &NodeKind) -> Option<&PlanNode> {
     match kind {
-        NodeKind::Project(p) => Some(&p.input),
+        NodeKind::Project(p) if p.shown.is_none() => Some(&p.input),
         NodeKind::Filter(f) => Some(&f.input),
         NodeKind::BindCtes(b) => Some(&b.input),
         _ => None,
@@ -1016,7 +1025,9 @@ fn node_exprs(kind: &NodeKind) -> Vec<&BoundExpr> {
             if let Some(r) = &n.bounds.upper {
                 v.push(&r.value);
             }
+            v.extend(n.method.iter().flat_map(|m| m.values()));
             v.extend(n.index_cond.iter());
+            v.extend(n.method.iter().flat_map(|m| &m.order_by));
             v.extend(n.filter.iter());
         }
         NodeKind::BitmapHeapScan(n) => {

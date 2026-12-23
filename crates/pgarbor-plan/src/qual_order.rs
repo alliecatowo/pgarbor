@@ -78,6 +78,11 @@ pub(crate) fn per_row(env: &CatalogEnv, subplans: &[SubPlanDef], e: &BoundExpr) 
     total
 }
 
+/// Whether the function behind operator `op` tells nothing about its arguments.
+pub(crate) fn operator_leakproof(env: &CatalogEnv, op: Oid) -> bool {
+    env.operator_info(op).is_some_and(|o| function_leakproof(env, o.proc))
+}
+
 /// Whether evaluating `e` can tell nothing of a row but its result.
 pub(crate) fn leakproof(env: &CatalogEnv, e: &BoundExpr) -> bool {
     let reads_row = |e: &BoundExpr| e.any(&mut |n| matches!(&n.kind, ExprKind::Column(c) if c.levels_up == 0));

@@ -30,6 +30,7 @@ mod inline_volatility;
 pub mod context;
 pub mod copy;
 pub mod cte;
+mod cte_recursion;
 mod cte_search;
 pub mod ddl_alter;
 pub mod ddl_alter_other;

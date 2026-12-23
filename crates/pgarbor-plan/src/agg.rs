@@ -392,7 +392,7 @@ pub fn plan_aggregate(st: &mut PlannerState, a: &LogicalAggregate) -> Result<Pla
             // Conditions on the groups leave an unknown part of them.
             share: if having.is_none() { wanted.share() } else { Share::default() },
         };
-        st.wanted = Some(Wanted { keys: keys.clone(), then: Then::Group(grouping), loops: None });
+        st.wanted = Some(Wanted { keys: keys.clone(), then: Then::Group(grouping), loops: None, pick: None });
     }
     let child = plan_logical(st, &a.input)?;
     if let Some(node) = crate::minmax::by_index(st, a, &child, transitions(st, a), having.as_ref())? {
@@ -422,7 +422,7 @@ pub fn plan_aggregate(st: &mut PlannerState, a: &LogicalAggregate) -> Result<Pla
             } else if !compare::is_orderable(env, g.ty)? {
                 return Err(no_equality_error(env, g.ty));
             }
-            hashable &= compare::has_equality_key(env, g.ty)?;
+            hashable &= compare::is_hashable(env, g.ty)?;
         }
         // Streaming grouping delimits groups with the comparison operators, which ignore a record's
         // declared column types; hashing keys such a record by them.
@@ -694,6 +694,7 @@ mod tests {
                 star,
                 variadic: false,
                 levels_up: 0,
+                json: None,
             })),
             TypeId::INT8,
         )

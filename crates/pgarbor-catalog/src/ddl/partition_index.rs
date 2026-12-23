@@ -128,7 +128,7 @@ impl<'a> CatalogTxn<'a> {
             let attached = snap.indexes_of(child).iter().find(|i| i.parent == index).map(|i| i.valid);
             valid &= match attached {
                 Some(valid) => valid,
-                None => self.clone_index_to_partition(index, child, false)?,
+                None => self.clone_index_to_partition(index, child, false, true)?,
             };
         }
         if !valid {
@@ -163,15 +163,23 @@ impl<'a> CatalogTxn<'a> {
             self.data().indexes.values().filter(|i| i.table == parent).map(|i| i.oid).collect();
         indexes.sort_unstable();
         for index in indexes {
-            self.clone_index_to_partition(index, child, new_table)?;
+            // ATTACH PARTITION leaves an index that is not valid alone.
+            self.clone_index_to_partition(index, child, new_table, false)?;
         }
         Ok(())
     }
 
     /// Adopt an equivalent index of `child` as the partition of `parent_index`, or create one.
     /// `new_table` marks a partition created by this statement (empty: nothing to build).
+    /// `adopt_invalid`: an index that is not valid can be the equivalent one.
     /// Returns whether the partition's index is valid.
-    fn clone_index_to_partition(&mut self, parent_index: Oid, child: Oid, new_table: bool) -> Result<bool> {
+    fn clone_index_to_partition(
+        &mut self,
+        parent_index: Oid,
+        child: Oid,
+        new_table: bool,
+        adopt_invalid: bool,
+    ) -> Result<bool> {
         let snap = self.snapshot()?;
         let pidx = snap.index(parent_index).cloned().ok_or_else(|| errors::cache_lookup_failed("index", parent_index))?;
         let prel = snap.relation(pidx.table).ok_or_else(|| errors::cache_lookup_failed("relation", pidx.table))?;
@@ -186,7 +194,7 @@ impl<'a> CatalogTxn<'a> {
             .data()
             .indexes
             .values()
-            .filter(|i| i.table == child && i.parent == 0 && i.oid != parent_index)
+            .filter(|i| i.table == child && i.parent == 0 && i.oid != parent_index && (i.valid || adopt_invalid))
             .filter(|i| self.same_index_definition(&env, i, &wanted))
             .filter(|i| {
                 let kind = i.constraint.and_then(|c| self.data().constraints.get(&c)).map(|c| c.kind);
@@ -286,7 +294,8 @@ impl<'a> CatalogTxn<'a> {
         let cidx = snap.index(child).cloned().ok_or_else(|| errors::cache_lookup_failed("index", child))?;
         self.require_owner(&ObjectAddress::relation(parent))?;
         if cidx.parent == parent {
-            return Ok(());
+            // The partition's index may have been rebuilt since.
+            return if pidx.valid { Ok(()) } else { self.validate_partitioned_index(parent) };
         }
         let prel = snap.relation(pidx.table).ok_or_else(|| errors::cache_lookup_failed("relation", pidx.table))?;
         let crel = snap.relation(cidx.table).ok_or_else(|| errors::cache_lookup_failed("relation", cidx.table))?;

@@ -41,15 +41,14 @@
 //! * `order_by` non-empty (ordered-set `WITHIN GROUP` or `agg(x ORDER BY ...)`), or DISTINCT with an
 //!   order-sensitive aggregate: do not transition yet; buffer `(sort key values, arg values)` per
 //!   group and at finalization sort the buffer with
-//!   `sortutil::compare_keys` and feed the sorted rows to `transition`;
+//!   `sortutil::sort_pairs` and feed the sorted rows to `transition`;
 //! * otherwise `state.transition(&arg_values, &FuncCtx)` immediately.
 //! * Finalize the state, using FINALFUNC when specified for a catalog aggregate.
 //! The `FuncCtx` is built like the evaluator's (`eval_call::with_func_ctx`) with `arg_types =
 //! call.arg_types`, `result_type = call.result_type`.
 //! Memory: all groups are held in memory (no spilling in v1). Call `ex.check_interrupts()` at least
 //! every 1024 input rows.
-use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 
 use pgarbor_catalog::model::{FuncKind, Function};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
@@ -73,7 +72,7 @@ use crate::eval::{eval, eval_exprs, eval_opt_qual, eval_qual};
 use crate::hash_memory::HashMemory;
 use crate::eval_call::{call_function, resolve_support_handle, with_collated_ctx};
 use crate::runtime::{Executor, Row, RowSource};
-use crate::sortutil::{compare_keys, SortKeyRt};
+use crate::sortutil::{sort_pairs, SortKeyRt};
 
 /// Grouping masks are `int8` bit sets: at most this many group keys can be told apart.
 const MAX_MASK_KEYS: usize = 63;
@@ -723,34 +722,6 @@ fn feed_row(
     Ok(())
 }
 
-/// Stable merge sort of buffered ordered-aggregate rows (fallible comparison, no panics).
-fn sort_items(ex: &mut Executor, keys: &[SortKeyRt], mut items: Vec<SortItem>) -> Result<Vec<SortItem>> {
-    if items.len() <= 1 {
-        return Ok(items);
-    }
-    let mid = items.len() / 2;
-    let right_part = items.split_off(mid);
-    let left = sort_items(ex, keys, items)?;
-    let right = sort_items(ex, keys, right_part)?;
-    let mut l: VecDeque<SortItem> = left.into();
-    let mut r: VecDeque<SortItem> = right.into();
-    let mut out = Vec::with_capacity(l.len() + r.len());
-    loop {
-        let take_right = match (l.front(), r.front()) {
-            (Some(a), Some(b)) => compare_keys(&mut *ex, keys, &a.0, &b.0)? == Ordering::Greater,
-            (Some(_), None) => false,
-            (None, Some(_)) => true,
-            (None, None) => break,
-        };
-        let next = if take_right { r.pop_front() } else { l.pop_front() };
-        match next {
-            Some(item) => out.push(item),
-            None => break,
-        }
-    }
-    Ok(out)
-}
-
 /// Finalize one aggregate call of a group: sort and feed the buffered rows when it has sort keys,
 /// then produce the result.
 fn finish_instance(ex: &mut Executor, c: &AggCallRt, inst: &mut AggInstance) -> Result<Datum> {
@@ -760,7 +731,8 @@ fn finish_instance(ex: &mut Executor, c: &AggCallRt, inst: &mut AggInstance) -> 
     }
     if !c.sort_keys.is_empty() {
         let items = std::mem::take(&mut inst.buf);
-        let sorted = sort_items(ex, &c.sort_keys, items)?;
+        let mut sorted = items;
+        sort_pairs(ex, &c.sort_keys, &mut sorted)?;
         for (_, args) in sorted.iter() {
             inst.transition(ex, c, args)?;
         }
@@ -983,6 +955,7 @@ impl RowSource for AggregateOp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
     use std::cell::Cell;
 
     use pgarbor_common::Oid;

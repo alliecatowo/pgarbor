@@ -373,16 +373,23 @@ fn sort_list(ctx: &DeparseCtx, items: &[SortExpr], out: &mut String) -> Result<(
         }
         sort_key(ctx, &s.expr, out)?;
         let default = index_am::user_sort_operator(ctx.catalog, s.expr.ty.oid, s.descending);
-        if let Some(op) = s.using_op.as_ref().filter(|o| Some(o.op) != default) {
-            out.push_str(" USING ");
-            out.push_str(&op_name(ctx, op, Some(s.expr.ty.oid), s.expr.ty.oid)?);
-        } else if s.descending {
-            out.push_str(" DESC");
-        }
-        if s.descending && !s.nulls_first {
-            out.push_str(" NULLS LAST");
-        } else if !s.descending && s.nulls_first {
-            out.push_str(" NULLS FIRST");
+        match s.using_op.as_ref().filter(|o| Some(o.op) != default) {
+            Some(op) => {
+                // PG: a USING operator always names the NULLS placement, "to eliminate ambiguity".
+                out.push_str(" USING ");
+                out.push_str(&op_name(ctx, op, Some(s.expr.ty.oid), s.expr.ty.oid)?);
+                out.push_str(if s.nulls_first { " NULLS FIRST" } else { " NULLS LAST" });
+            }
+            None => {
+                if s.descending {
+                    out.push_str(" DESC");
+                }
+                if s.descending && !s.nulls_first {
+                    out.push_str(" NULLS LAST");
+                } else if !s.descending && s.nulls_first {
+                    out.push_str(" NULLS FIRST");
+                }
+            }
         }
     }
     Ok(())
@@ -447,8 +454,7 @@ fn const_expr(ctx: &DeparseCtx, d: &Datum, ty: TypeId, showtype: i32, out: &mut 
         }
         return Ok(());
     }
-    let cfg = IoConfig::default();
-    let io_ctx = IoCtx::new(ctx.env, &cfg);
+    let io_ctx = IoCtx::new(ctx.env, ctx.io);
     let text = io::output(&io_ctx, ty, d)?;
     let looks_float = |s: &str| {
         s.as_bytes().first().is_some_and(|c| c.is_ascii_digit())
@@ -547,7 +553,14 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
             require_explain(ctx)?;
             push_named(out, ctx.namer.outer_ref(o))
         }
-        ExprKind::FuncCall(f) => func_call(ctx, f, e.ty, out),
+        // EXPLAIN shows a set computed by a lower plan node the way it shows a window call.
+        ExprKind::FuncCall(f) => match f.retset.then(|| ctx.namer.window_call(e)).flatten() {
+            Some(text) => {
+                out.push_str(&text);
+                Ok(())
+            }
+            None => func_call(ctx, f, e.ty, out),
+        },
         ExprKind::Op(op) => op_expr(ctx, op, out),
         ExprKind::Bool(b) => bool_expr(ctx, b, out),
         ExprKind::NullTest(n) => {
@@ -826,6 +839,21 @@ fn func_call(ctx: &DeparseCtx, f: &FuncCallExpr, ty: TypeId, out: &mut String) -
             }
         }
     }
+    // PG `COERCE_SQL_SYNTAX` `timezone`: `(ts AT TIME ZONE zone)` (the binder put the zone first) and `(ts AT LOCAL)`.
+    if f.sql_at_time_zone && f.args.len() == 2 {
+        out.push('(');
+        operand(ctx, &f.args[1], Parent::Other, false, out)?;
+        out.push_str(" AT TIME ZONE ");
+        operand(ctx, &f.args[0], Parent::Other, false, out)?;
+        out.push(')');
+        return Ok(());
+    }
+    if f.sql_at_local && f.args.len() == 1 {
+        out.push('(');
+        operand(ctx, &f.args[0], Parent::Other, false, out)?;
+        out.push_str(" AT LOCAL)");
+        return Ok(());
+    }
     out.push_str(&function_display_name(ctx, f.func, &f.name, &f.args, f.variadic)?);
     out.push('(');
     push_args(ctx, &f.args, f.variadic, out)?;
@@ -975,11 +1003,6 @@ fn sublink_expr(ctx: &DeparseCtx, s: &SubLink, out: &mut String) -> Result<()> {
             push_query(ctx, &s.subquery, out)?;
             out.push(')');
         }
-        SubLinkKind::JsonArray => {
-            out.push_str("JSON_ARRAY(");
-            push_query(ctx, &s.subquery, out)?;
-            out.push(')');
-        }
         SubLinkKind::Any | SubLinkKind::All => {
             let test = s.test.as_deref().ok_or_else(|| PgError::internal("ANY/ALL sub-select without a test"))?;
             let op = s.ops.first().ok_or_else(|| PgError::internal("ANY/ALL sub-select without an operator"))?;
@@ -1003,22 +1026,50 @@ fn sublink_expr(ctx: &DeparseCtx, s: &SubLink, out: &mut String) -> Result<()> {
     Ok(())
 }
 
+/// A planned sub-query, as PG's EXPLAIN refers to it (`get_rule_expr`, `T_SubPlan` and its output parameters): the
+/// plan is shown elsewhere, so what is printed is how its result is used.
 fn subplan_expr(ctx: &DeparseCtx, p: &SubPlanRef, out: &mut String) -> Result<()> {
     require_explain(ctx)?;
-    let text = ctx.namer.subplan(p.plan_id).ok_or_else(|| PgError::internal("could not deparse subplan"))?;
-    match p.kind {
-        SubLinkKind::Any | SubLinkKind::All => {
-            let test = p.test.as_deref().ok_or_else(|| PgError::internal("ANY/ALL subplan without a test"))?;
-            let op = p.ops.first().ok_or_else(|| PgError::internal("ANY/ALL subplan without an operator"))?;
+    ctx.namer.subplan(p.plan_id).ok_or_else(|| PgError::internal("could not deparse subplan"))?;
+    let number = p.plan_id + 1;
+    let tested = matches!(p.kind, SubLinkKind::Any | SubLinkKind::All);
+    // A sub-query with one result that reads nothing of the query around it runs once, as an init plan.
+    let initplan = !tested && p.args.is_empty();
+    let plan = format!("{}SubPlan {number}", if p.use_hash { "hashed " } else { "" });
+    if tested {
+        let test = p.test.as_deref().ok_or_else(|| PgError::internal("ANY/ALL subplan without a test"))?;
+        let left: Vec<&BoundExpr> = match &test.kind {
+            ExprKind::Row(row) if p.ops.len() > 1 => row.args.iter().collect(),
+            _ => vec![test],
+        };
+        if left.len() != p.ops.len() {
+            return Err(PgError::internal("ANY/ALL subplan with a test of another width"));
+        }
+        out.push_str(if p.kind == SubLinkKind::Any { "(ANY " } else { "(ALL " });
+        if left.len() > 1 {
             out.push('(');
-            expr(ctx, test, out)?;
-            out.push(' ');
-            out.push_str(&op_name(ctx, op, Some(tested_type(test)), tested_type(test))?);
-            out.push_str(if p.kind == SubLinkKind::Any { " ANY " } else { " ALL " });
-            out.push_str(&text);
+        }
+        for (column, (left, op)) in left.iter().zip(&p.ops).enumerate() {
+            if column > 0 {
+                out.push_str(" AND ");
+            }
+            out.push('(');
+            argument(ctx, left, out)?;
+            let name = op_name(ctx, op, Some(tested_type(left)), tested_type(left))?;
+            out.push_str(&format!(" {name} ({plan}).col{})", column + 1));
+        }
+        if left.len() > 1 {
             out.push(')');
         }
-        _ => out.push_str(&text),
+        out.push(')');
+    } else if initplan {
+        out.push_str(&format!("(InitPlan {number}).col1"));
+    } else {
+        match p.kind {
+            SubLinkKind::Exists => out.push_str(&format!("EXISTS({plan})")),
+            SubLinkKind::Array => out.push_str(&format!("ARRAY({plan})")),
+            _ => out.push_str(&format!("({plan})")),
+        }
     }
     Ok(())
 }
@@ -1026,7 +1077,10 @@ fn subplan_expr(ctx: &DeparseCtx, p: &SubPlanRef, out: &mut String) -> Result<()
 fn window_expr(ctx: &DeparseCtx, w: &WindowFunc, out: &mut String) -> Result<()> {
     let over = super::query::window_over(w.window)
         .ok_or_else(|| PgError::unimplemented("SQL-43", "window function deparse outside its query"))?;
-    out.push_str(&function_display_name(ctx, w.func, &w.name, &w.args, false)?);
+    match w.json {
+        Some(json) => out.push_str(if json.object { "JSON_OBJECTAGG" } else { "JSON_ARRAYAGG" }),
+        None => out.push_str(&function_display_name(ctx, w.func, &w.name, &w.args, false)?),
+    }
     out.push('(');
     if w.star {
         out.push('*');
@@ -1034,7 +1088,17 @@ fn window_expr(ctx: &DeparseCtx, w: &WindowFunc, out: &mut String) -> Result<()>
         if w.distinct {
             out.push_str("DISTINCT ");
         }
-        push_args(ctx, &w.args, false, out)?;
+        match (w.json, w.args.as_slice()) {
+            (Some(json), [key, value]) if json.object => {
+                expr(ctx, key, out)?;
+                out.push_str(" : ");
+                expr(ctx, value, out)?;
+            }
+            _ => push_args(ctx, &w.args, false, out)?,
+        }
+    }
+    if let Some(json) = w.json {
+        super::json::aggregate_clauses(ctx, json, out)?;
     }
     out.push(')');
     if let Some(f) = &w.filter {
@@ -1048,8 +1112,12 @@ fn window_expr(ctx: &DeparseCtx, w: &WindowFunc, out: &mut String) -> Result<()>
 }
 
 fn agg_expr(ctx: &DeparseCtx, a: &Aggref, out: &mut String) -> Result<()> {
-    out.push_str(&function_display_name(ctx, a.agg, &a.name, &a.args, a.variadic)?);
-    out.push('(');
+    if let Some(json) = a.json {
+        out.push_str(if json.object { "JSON_OBJECTAGG(" } else { "JSON_ARRAYAGG(" });
+    } else {
+        out.push_str(&function_display_name(ctx, a.agg, &a.name, &a.args, a.variadic)?);
+        out.push('(');
+    }
     match a.kind {
         AggKind::Normal => {
             if a.star {
@@ -1058,11 +1126,21 @@ fn agg_expr(ctx: &DeparseCtx, a: &Aggref, out: &mut String) -> Result<()> {
                 if a.distinct {
                     out.push_str("DISTINCT ");
                 }
-                push_args(ctx, &a.args, a.variadic, out)?;
+                match (a.json, a.args.as_slice()) {
+                    (Some(json), [key, value]) if json.object => {
+                        expr(ctx, key, out)?;
+                        out.push_str(" : ");
+                        expr(ctx, value, out)?;
+                    }
+                    _ => push_args(ctx, &a.args, a.variadic, out)?,
+                }
                 if !a.order_by.is_empty() {
                     out.push_str(" ORDER BY ");
                     sort_list(ctx, &a.order_by, out)?;
                 }
+            }
+            if let Some(json) = a.json {
+                super::json::aggregate_clauses(ctx, json, out)?;
             }
             out.push(')');
         }
@@ -1105,7 +1183,7 @@ mod tests {
     fn with_ctx<F: FnOnce(&DeparseCtx) -> Result<()>>(names: &[&str], f: F) -> Result<()> {
         let (_kv, env) = testing::bootstrapped()?;
         let namer = TableColumns { names: names.iter().map(|s| s.to_string()).collect(), ..TableColumns::default() };
-        let ctx = DeparseCtx { env: &env, catalog: &env, namer: &namer, opts: DeparseOptions::default() };
+        let ctx = DeparseCtx { env: &env, catalog: &env, namer: &namer, opts: DeparseOptions::default(), io: &pgarbor_types::IoConfig::default() };
         f(&ctx)
     }
 
@@ -1144,6 +1222,19 @@ mod tests {
             assert_eq!(deparse_expr(ctx, &e)?, "((1)::bigint + 1)");
             Ok(())
         })
+    }
+
+    #[test]
+    fn constants_follow_the_session_datestyle() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let namer = TableColumns::default();
+        let cfg = IoConfig { date_style: pgarbor_types::context::DateStyle::Postgres, ..IoConfig::default() };
+        let ctx = DeparseCtx { env: &env, catalog: &env, namer: &namer, opts: DeparseOptions::default(), io: &cfg };
+        let io_ctx = IoCtx::new(ctx.env, &cfg);
+        let d = io::input(&io_ctx, TypeId::DATE, "1997-01-01")?;
+        // PG `get_const_expr` prints through the session's output function, so DateStyle applies.
+        assert_eq!(deparse_const(&ctx, &d, TypeId::DATE)?, "'01-01-1997'::date");
+        Ok(())
     }
 
     #[test]
@@ -1275,6 +1366,8 @@ mod tests {
                         is_cast_call: false,
                         sql_extract,
                         sql_normalize: false,
+                        sql_at_time_zone: false,
+                        sql_at_local: false,
                         input_collation: 0,
                         packed_arg: false,
                     })),
@@ -1307,6 +1400,8 @@ mod tests {
                         sql_extract: false,
                         packed_arg: false,
                         sql_normalize,
+                        sql_at_time_zone: false,
+                        sql_at_local: false,
                         input_collation: 0,
                     })),
                     TypeId::TEXT,
@@ -1315,6 +1410,43 @@ mod tests {
             assert_eq!(deparse_expr(ctx, &normalize(true))?, "NORMALIZE(raw, NFC)");
             // `normalize` is a column-name keyword, so a plain call of it is quoted.
             assert_eq!(deparse_expr(ctx, &normalize(false))?, "\"normalize\"(raw, 'NFC'::text)");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn at_time_zone_and_at_local_use_sql_syntax() -> Result<()> {
+        with_ctx(&["raw"], |ctx| {
+            // PG `timezone(zone, ts)` and one-argument `timezone(ts)` with COERCE_SQL_SYNTAX.
+            let timezone = |args: Vec<BoundExpr>, sql_at_time_zone: bool, sql_at_local: bool| {
+                BoundExpr::new(
+                    ExprKind::FuncCall(Box::new(FuncCallExpr {
+                        func: 2069,
+                        name: "timezone".into(),
+                        args,
+                        variadic: false,
+                        retset: false,
+                        volatility: Volatility::Stable,
+                        strict: true,
+                        is_cast_call: false,
+                        sql_extract: false,
+                        packed_arg: false,
+                        sql_normalize: false,
+                        sql_at_time_zone,
+                        sql_at_local,
+                        input_collation: 0,
+                    })),
+                    TypeId::TIMESTAMPTZ,
+                )
+            };
+            let zone = BoundExpr::constant(Datum::text("UTC"), TypeId::TEXT);
+            let ts = BoundExpr::column(0, 1, 1, TypeId::TIMESTAMPTZ);
+            let at_zone = timezone(vec![zone.clone(), ts.clone()], true, false);
+            assert_eq!(deparse_expr(ctx, &at_zone)?, "(raw AT TIME ZONE 'UTC'::text)");
+            let at_local = timezone(vec![ts.clone()], false, true);
+            assert_eq!(deparse_expr(ctx, &at_local)?, "(raw AT LOCAL)");
+            // Without the marks it is the plain call, as a user's `timezone(...)` is written.
+            assert_eq!(deparse_expr(ctx, &timezone(vec![zone, ts], false, false))?, "timezone('UTC'::text, raw)");
             Ok(())
         })
     }
@@ -1334,6 +1466,8 @@ mod tests {
                     is_cast_call: false,
                     sql_extract: false,
                     sql_normalize: false,
+                    sql_at_time_zone: false,
+                    sql_at_local: false,
                     input_collation: 0,
                     packed_arg: false,
                 })),
@@ -1352,6 +1486,8 @@ mod tests {
                     is_cast_call: false,
                     sql_extract: false,
                     sql_normalize: false,
+                    sql_at_time_zone: false,
+                    sql_at_local: false,
                     input_collation: 0,
                     packed_arg: false,
                 })),
@@ -1371,6 +1507,7 @@ mod tests {
                     star: true,
                     variadic: false,
                     levels_up: 0,
+                    json: None,
                 })),
                 TypeId::INT8,
             );

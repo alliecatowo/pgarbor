@@ -400,8 +400,10 @@ pub fn coerce_execute_args_at(
                     b.type_name(given),
                     b.type_name(target)
                 );
-                return Err(PgError::new(SqlState::DATATYPE_MISMATCH, msg)
-                    .with_hint("You will need to rewrite or cast the expression."));
+                let mut err = PgError::new(SqlState::DATATYPE_MISMATCH, msg)
+                    .with_hint("You will need to rewrite or cast the expression.");
+                err.position = positions.get(i).copied().flatten();
+                return Err(err);
             }
         }
     }
@@ -418,6 +420,7 @@ fn is_explainable(s: &Statement) -> bool {
         Statement::Query(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => true,
         Statement::Execute { .. } | Statement::Declare { .. } => true,
         Statement::CreateTable(ct) => ct.query.is_some(),
+        Statement::CreateView(cv) => cv.materialized,
         _ => false,
     }
 }
@@ -652,6 +655,25 @@ pub fn bind_explain(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> 
         let pos = b.pos(inner).or(body_pos);
         return Err(syntax_error_at(b, pos));
     }
+    // EXPLAIN DECLARE explains the query of the cursor, as PG `ExplainOneUtility` does for DeclareCursorStmt.
+    // EXPLAIN CREATE MATERIALIZED VIEW explains the query the view would store (PG `ExplainOneQuery` on the
+    // CreateTableAsStmt); its target is not created, so the statement's own name is never looked up.
+    let matview = matches!(inner, Statement::CreateView(cv) if cv.materialized);
+    let declared: Statement;
+    let inner: &Statement = match inner {
+        Statement::Declare { stmts } => match stmts.as_slice() {
+            [sqlparser::ast::Declare { for_query: Some(query), .. }] => {
+                declared = Statement::Query(query.clone());
+                &declared
+            }
+            _ => return Err(diag::unsupported_construct("DECLARE (cursors)", None)),
+        },
+        Statement::CreateView(cv) if cv.materialized => {
+            declared = Statement::Query(cv.query.clone());
+            &declared
+        }
+        other => other,
+    };
     let mut explain_options = match options {
         Some(list) => parse_explain_options(b, list)?,
         None => {
@@ -665,11 +687,24 @@ pub fn bind_explain(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> 
             o
         }
     };
+    if matview && explain_options.analyze {
+        // ANALYZE runs the statement, which would fill the view: not modeled yet.
+        return Err(diag::unsupported_construct("EXPLAIN ANALYZE of CREATE MATERIALIZED VIEW", None));
+    }
     let bound = if matches!(inner, Statement::Execute { .. }) {
         super::plhook::without_variables(b.src, || bind_execute(b, inner))?
     } else {
-        let levels = super::rule_rewrite::bind_levels(b, |b| dispatch::bind_inner_statement(b, inner, false))?;
-        super::rule_rewrite::rewrite(b, levels)?
+        // GENERIC_PLAN keeps the `$n` of the statement unbound (see `parse_explain_options`).
+        let generic = explain_options.unbound_param.is_some();
+        let bind_inner = |b: &mut Binder| {
+            let levels = super::rule_rewrite::bind_levels(b, |b| dispatch::bind_inner_statement(b, inner, false))?;
+            super::rule_rewrite::rewrite(b, levels)
+        };
+        if generic {
+            super::plhook::unlimited_params(b.src, || bind_inner(b))?
+        } else {
+            bind_inner(b)?
+        }
     };
     if explain_options.unbound_param.is_some() {
         // GENERIC_PLAN: unbound parameters are what it is for.
@@ -960,6 +995,7 @@ pub fn bind_vacuum(
         process_toast,
         truncate,
         index_cleanup,
+        parallel_workers: nworkers,
         verbose: verbose.then(|| b.ctx.session.database.clone()),
         targets: bound,
     })))
@@ -1097,20 +1133,27 @@ fn bind_reindex(
     concurrently: bool,
 ) -> Result<BoundStatement> {
     let opts = reindex_options(options)?;
-    if let Some(tablespace) = &opts.tablespace {
-        if b.env.snapshot().tablespace_by_name(tablespace).is_none() {
-            return Err(pgarbor_catalog::errors::tablespace_does_not_exist(tablespace));
+    if let Some(name) = &opts.tablespace {
+        use pgarbor_catalog::errors;
+        let (snap, database) = (b.env.snapshot(), b.env.database());
+        let space = snap.tablespace_by_name(name).ok_or_else(|| errors::tablespace_does_not_exist(name))?;
+        let is_default = space.oid == snap.default_tablespace_of(database);
+        if !is_default && !snap.may_create_in_tablespace(space, database, b.env.current_user())? {
+            return Err(errors::permission_denied_for("tablespace", name));
         }
     }
     let tablespace = opts.tablespace.clone();
     let concurrently = concurrently || opts.concurrently;
     // indexcmds.c `ExecReindex`: system catalogs cannot be rebuilt concurrently.
     if kind == ReindexKind::System && concurrently {
-        return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "cannot reindex system catalogs concurrently"));
+        return Err(system_catalogs_stay_concurrently());
     }
     let targets: Vec<Oid> = match kind {
         ReindexKind::Index => {
             let name = name.ok_or_else(|| diag::syntax_error_near(";", None))?;
+            if concurrently && names_system_catalog(b, name)? {
+                return Err(system_catalogs_stay_concurrently());
+            }
             let index = index_oid(b, name)?;
             b.env.check_index_maintain(index)?;
             vec![index]
@@ -1130,6 +1173,9 @@ fn bind_reindex(
                 ClassRef::Relation(_) => {}
             }
             let rel = env.resolve_relation(qn.schema.as_deref(), &qn.name)?;
+            if concurrently && rel.oid < pgarbor_common::FIRST_NORMAL_OID {
+                return Err(system_catalogs_stay_concurrently());
+            }
             if !is_table_like(rel.kind) && rel.kind != RelKind::Toast {
                 return Err(not_table(&rel.name));
             }
@@ -1196,7 +1242,9 @@ fn bind_reindex(
                 };
                 b.notice(PgError::notice(line).with_severity(Severity::Info));
             }
-            ReindexKind::Table | ReindexKind::Schema => reindex_verbose_tables(b, &targets),
+            ReindexKind::Table | ReindexKind::Schema => {
+                reindex_verbose_tables(b, &targets, concurrently, kind == ReindexKind::Schema);
+            }
             ReindexKind::Database | ReindexKind::System => {
                 // The executor rebuilds every user table when no target is given (see exec `reindex_plan`).
                 let mut tables: Vec<Oid> = b
@@ -1207,7 +1255,7 @@ fn bind_reindex(
                     .map(|r| r.oid)
                     .collect();
                 tables.sort_unstable();
-                reindex_verbose_tables(b, &tables);
+                reindex_verbose_tables(b, &tables, concurrently, true);
             }
         }
     }
@@ -1221,6 +1269,16 @@ fn bind_reindex(
         ReindexKind::Index | ReindexKind::Table => MaintenanceKind::Reindex,
     };
     Ok(BoundStatement::Maintenance { kind, targets, tablespace })
+}
+
+fn system_catalogs_stay_concurrently() -> PgError {
+    PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "cannot reindex system catalogs concurrently")
+}
+
+fn names_system_catalog(b: &mut Binder, name: &ObjectName) -> Result<bool> {
+    let qn = b.qual(name)?;
+    let class = b.env.resolve_class(qn.schema.as_deref(), &qn.name)?;
+    Ok(matches!(class, ClassRef::SystemIndex(_)))
 }
 
 /// `REINDEX (...)` options as PG `ReindexParseOptions` reads them: VERBOSE and CONCURRENTLY take a Boolean
@@ -1252,10 +1310,11 @@ fn reindex_options(options: &[MaintenanceOption]) -> Result<ReindexOptions> {
     Ok(out)
 }
 
-/// The INFO lines of `REINDEX (VERBOSE)` for each table in `tables` (indexcmds.c / index.c): every index of the
-/// table as `index "schema.name" was reindexed`, then the table as `table "schema.name" was reindexed`. PG adds a
-/// CPU timing detail to these lines; that timing is not produced here.
-fn reindex_verbose_tables(b: &mut Binder, tables: &[Oid]) {
+/// The INFO lines of `REINDEX (VERBOSE)` for each table in `tables` (indexcmds.c / index.c). Rebuilt one at a time,
+/// an index is named alone, and a table is reported only by a command over many (`multiple`), if it has an index.
+/// Rebuilt concurrently, both are named with their schema. PG adds a CPU timing detail to these lines; that timing
+/// is not produced here.
+fn reindex_verbose_tables(b: &mut Binder, tables: &[Oid], concurrently: bool, multiple: bool) {
     let lines: Vec<String> = {
         let snap = b.env.snapshot();
         let qualified = |oid: Oid| match snap.class_identity(oid) {
@@ -1267,10 +1326,17 @@ fn reindex_verbose_tables(b: &mut Binder, tables: &[Oid]) {
         };
         let mut lines = Vec::new();
         for &table in tables {
-            for idx in snap.indexes_of(table) {
-                lines.push(format!("index \"{}\" was reindexed", qualified(idx.oid)));
+            let indexes = snap.indexes_of(table);
+            for idx in &indexes {
+                let shown = match snap.class_identity(idx.oid) {
+                    Some((_, name, _)) if !concurrently => name.to_string(),
+                    _ => qualified(idx.oid),
+                };
+                lines.push(format!("index \"{shown}\" was reindexed"));
             }
-            lines.push(format!("table \"{}\" was reindexed", qualified(table)));
+            if concurrently || multiple && !indexes.is_empty() {
+                lines.push(format!("table \"{}\" was reindexed", qualified(table)));
+            }
         }
         lines
     };

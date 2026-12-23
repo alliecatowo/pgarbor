@@ -96,7 +96,7 @@
 //! - queues `FollowUp::RewriteTable{table}` when `needs_rewrite` (indexes are rebuilt by the rewrite).
 use std::collections::BTreeSet;
 
-use super::common::{is_system_column_name, validate_column_specs, MAX_COLUMNS};
+use super::common::{check_not_member_of_itself, is_system_column_name, validate_column_specs, MAX_COLUMNS};
 use super::spec::*;
 use crate::env::CatalogEnv;
 use crate::errors;
@@ -359,6 +359,7 @@ impl<'a> CatalogTxn<'a> {
         }
         validate_column_specs(&self.env()?, &rel.name, std::slice::from_ref(column))?;
         self.require_type_usage(column.type_id.oid)?;
+        check_not_member_of_itself(&self.env()?, &rel, column.type_id.oid)?;
 
         // Identity columns need an integer type (checked before any write).
         if !composite {
@@ -480,7 +481,13 @@ impl<'a> CatalogTxn<'a> {
             }
             // NOT NULL constraint (t_a_not_null).
             if let Some(name) = &want_not_null {
-                self.ensure_not_null(table, attnum, name.as_deref(), false)?;
+                let (con, _) = self.ensure_not_null(table, attnum, name.as_deref(), false)?;
+                if column.not_null_no_inherit {
+                    self.update_constraint(con, |c| {
+                        c.no_inherit = true;
+                        Ok(())
+                    })?;
+                }
             }
         }
 
@@ -796,6 +803,8 @@ impl<'a> CatalogTxn<'a> {
                 }
             }
         }
+
+        check_not_member_of_itself(&env, &rel, new_type.oid)?;
 
         // New type metadata.
         let info = env

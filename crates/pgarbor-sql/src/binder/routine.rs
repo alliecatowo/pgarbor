@@ -34,7 +34,7 @@ use pgarbor_types::resolve::polymorphic::undetermined_result_detail;
 use pgarbor_types::TypeId;
 use sqlparser::ast::DataType;
 
-use super::coerce::coerce_to_specific;
+use super::coerce::{coerce_to_specific, try_coerce};
 use super::context::{BindContext, Binder, BoundArg, ExprCtx};
 use super::ddl_function::{check_plpgsql_body, invalid_fn_def, with_empty_scope, INVALID_FUNCTION_DEFINITION};
 use super::expr::bind_expr;
@@ -47,7 +47,7 @@ use crate::extra_stmt::{
     CreateRoutine, RoutineBody, RoutineOption, RoutineOptionKind, RoutineParam, RoutineParamMode, RoutineReturns,
     RoutineSetting, RoutineStmt, RoutineString,
 };
-use crate::ir::{BoundCreateFunction, BoundExpr, BoundStatement, ConfigChange, ExprKind, QueryBody, TargetEntry};
+use crate::ir::{BoundCreateFunction, BoundExpr, BoundStatement, CoercionForm, ConfigChange, ExprKind, QueryBody, TargetEntry};
 use crate::nesting;
 use crate::parser::{parse, parse_routine_body, RawStatement};
 use crate::source::SourceMap;
@@ -87,6 +87,9 @@ impl PlVarHook for SqlFunctionHook {
     }
     fn conflict(&self) -> PlConflict {
         PlConflict::UseColumn
+    }
+    fn composite_params(&self) -> bool {
+        true
     }
     fn param_count(&self) -> Option<u32> {
         Some(self.types.len() as u32)
@@ -469,7 +472,7 @@ fn interpret_params(
             param.default = Some(with_empty_scope(b, |b| {
                 // A name is looked up, and not found, where a column default refuses it (PG `transformColumnRef`).
                 let bound = bind_expr(b, e, ExprCtx { columns_ok: true, ..ExprCtx::column_default() })?;
-                let bound = coerce_to_specific(b, &BoundArg::new(bound, pos), TypeId::of(ty), "DEFAULT")?;
+                let bound = default_for_parameter(b, bound, ty, pos)?;
                 store_expr(b, &bound, None, &|_| None)
             })?);
             have_defaults = true;
@@ -484,6 +487,18 @@ fn interpret_params(
         required = Some(oids::RECORD);
     }
     Ok((out, required))
+}
+
+/// The default of a parameter of type `ty`: assigned to that type, or for a polymorphic one kept as
+/// written when the pseudo-type accepts it (PG `coerce_type`).
+fn default_for_parameter(b: &mut Binder<'_>, bound: BoundExpr, ty: Oid, pos: Option<u32>) -> Result<BoundExpr> {
+    if pgarbor_types::registry::is_polymorphic(ty)
+        && (bound.ty.oid == oids::UNKNOWN
+            || pgarbor_types::resolve::polymorphic::check_generic_type_consistency(b.env, &[bound.ty.oid], &[ty])?)
+    {
+        return Ok(bound);
+    }
+    coerce_to_specific(b, &BoundArg::new(bound, pos), TypeId::of(ty), "DEFAULT")
 }
 
 /// `(result type, returns a set)`.
@@ -735,9 +750,13 @@ pub fn bind_create_routine(b: &mut Binder<'_>, cr: &CreateRoutine) -> Result<Bou
         check_replace(env, old, &Function { kind: new_kind, ..function.clone() })?;
     }
     if attrs.window {
-        // Only a C function can use the window-function API. Reported after ProcedureCreate's checks, so a
-        // WINDOW definition that PG refuses for other reasons (such as a changed routine kind) keeps PG's error.
-        return Err(PgError::unimplemented("SQL-37", "user-defined window functions (WINDOW)"));
+        // Only a compiled function can use the window-function API, and the only ones there are here are the
+        // built-in ones under another declaration. Reported after ProcedureCreate's checks, so a WINDOW definition
+        // that PG refuses for other reasons (such as a changed routine kind) keeps PG's error.
+        if lang.oid != LANG_INTERNAL || !function.body.starts_with("window_") {
+            return Err(PgError::unimplemented("SQL-37", "user-defined window functions (WINDOW)"));
+        }
+        function.kind = FuncKind::Window;
     }
     match body_env(b.env, &config, analyzed.is_some())? {
         Some(env) => validate_in(b, &env, &function, &lang, source.as_ref())?,
@@ -1013,7 +1032,38 @@ pub(super) fn bind_called_statement(
     if out.depends_on_role {
         b.depends_on_role.set(true);
     }
-    Ok(out.statement)
+    let mut statement = out.statement;
+    // The stored text keeps the body as written; only the bound form that runs is coerced.
+    if !storing {
+        coerce_anonymous_row_result(b, f, &mut statement)?;
+    }
+    Ok(statement)
+}
+
+/// PG `check_sql_fn_retval` on a final `SELECT ROW(...)` whose one column is an anonymous record: the
+/// row takes the declared composite type field by field, as `coerce_to_target_type` gives it, so that
+/// each field keeps its own type. Without it the value would reach the result with no field types.
+fn coerce_anonymous_row_result(b: &mut Binder<'_>, f: &Function, stmt: &mut BoundStatement) -> Result<()> {
+    if f.ret == oids::RECORD || pgarbor_types::registry::type_info(b.env, f.ret)?.typtype != b'c' {
+        return Ok(());
+    }
+    let BoundStatement::Query(q) = stmt else { return Ok(()) };
+    let QueryBody::Select(s) = &mut q.body else { return Ok(()) };
+    let mut visible = s.target_list.iter_mut().filter(|t| !t.junk);
+    let (Some(entry), None) = (visible.next(), visible.next()) else { return Ok(()) };
+    if entry.expr.ty.oid != oids::RECORD || !matches!(entry.expr.kind, ExprKind::Row(_)) {
+        return Ok(());
+    }
+    let target = TypeId::of(f.ret);
+    let arg = BoundArg::new(entry.expr.clone(), None);
+    let Some(coerced) = try_coerce(b, &arg, target, CastContext::Assignment, CoercionForm::Implicit)? else {
+        return Ok(());
+    };
+    entry.expr = coerced;
+    if let [column] = q.output.as_mut_slice() {
+        column.ty = target;
+    }
+    Ok(())
 }
 
 /// The stored body of `f` after a rename: bound with the old names and printed with the current ones.

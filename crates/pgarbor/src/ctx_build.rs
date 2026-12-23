@@ -119,7 +119,7 @@ impl Session {
             }
             // First statement of a fresh or reopened session: no cached env yet. Build one from a
             // short read-only look at the branch head (no transaction snapshot is taken).
-            let (_, snap) = crate::bootstrap::read_catalog(&self.db, &self.branch_name())?;
+            let (_, snap) = crate::bootstrap::read_catalog_in(&self.db, &self.branch_name(), self.database_oid)?;
             let sp = guc_derive::search_path(&self.guc)?;
             let env = CatalogEnv::new(snap, &sp, self.user_oid)?
                 .with_temp_namespace(self.temp_namespace_oid(), &sp)?
@@ -159,7 +159,7 @@ impl Session {
 
         // Until the transaction writes, its view of the catalog is the committed one.
         let committed = if self.txn.as_ref().is_some_and(|t| t.has_written()) {
-            crate::bootstrap::read_catalog(&self.db, &self.branch_name())?.1
+            crate::bootstrap::read_catalog_in(&self.db, &self.branch_name(), self.database_oid)?.1
         } else {
             snap.clone()
         };

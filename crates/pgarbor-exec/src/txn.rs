@@ -63,6 +63,10 @@ pub trait ExecTxn: KvWrite {
     fn request_xid(&mut self) -> u64 {
         self.txn_id()
     }
+    /// Whether the transaction `id` was rolled back (`txid_status` reads the commit log for it).
+    fn was_rolled_back(&self, _id: u64) -> bool {
+        false
+    }
     /// `(xmin, xmax, running ids)` of the current snapshot (`pg_current_snapshot`).
     fn xid_snapshot(&self) -> (u64, u64, Vec<u64>) {
         (self.txn_id(), self.txn_id(), Vec::new())
@@ -392,6 +396,10 @@ pub trait ExecTxn: KvWrite {
     fn refresh_snapshot(&mut self) -> Result<()> {
         Ok(())
     }
+    /// A number that stays the same as long as the transaction writes nothing (core `Overlay::changes`).
+    fn changes(&self) -> u64 {
+        0
+    }
     /// See `Txn::hide_snapshot`.
     fn hide_snapshot(&mut self) {}
     /// See `Txn::wait_for_lockers`: the snapshot is gone afterwards, until [`ExecTxn::refresh_snapshot`].
@@ -552,6 +560,9 @@ impl ExecTxn for TxnKv<'_> {
     }
     fn xid(&self) -> Option<u64> {
         self.txn().xid().map(|x| x.0)
+    }
+    fn was_rolled_back(&self, id: u64) -> bool {
+        self.txn().was_rolled_back(id)
     }
     fn request_xid(&mut self) -> u64 {
         self.txn_mut().request_xid().0
@@ -903,6 +914,10 @@ impl ExecTxn for TxnKv<'_> {
 
     fn refresh_snapshot(&mut self) -> Result<()> {
         self.txn_mut().begin_statement()
+    }
+
+    fn changes(&self) -> u64 {
+        self.txn().overlay().changes()
     }
 
     fn hide_snapshot(&mut self) {

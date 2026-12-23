@@ -130,3 +130,57 @@ fn partial_index_costing_counts_the_predicate_once() {
         assert!((estimate / expected - 1.0).abs() < 0.1, "x >= {from}: {line}");
     }
 }
+
+#[test]
+fn an_index_that_holds_all_that_is_read_is_read_whole_for_a_bitmap() {
+    let db = Database::in_memory().unwrap();
+    let mut s = db.connect(None, SessionOptions::default()).unwrap();
+    for sql in ["CREATE TABLE t (p point, w text)", "INSERT INTO t VALUES ('(1,1)', 'Worth'), (NULL, 'other')",
+        "CREATE INDEX t_p ON t USING spgist (p)", "CREATE INDEX t_w ON t USING spgist (w)",
+        "SET enable_seqscan = off", "SET enable_indexscan = off"] {
+        s.simple_query(sql).unwrap_or_else(|e| panic!("{sql}: {}", e.message));
+    }
+    let whole = plan(&mut s, "SELECT count(*) FROM t");
+    assert!(whole.starts_with("Aggregate\n->  Bitmap Heap Scan on t\n->  Bitmap Index Scan on t_"), "{whole}");
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM t"), vec![vec![Datum::Int8(2)]]);
+    assert_eq!(
+        plan(&mut s, "SELECT count(*) FROM t WHERE starts_with(w, 'Wor')"),
+        "Aggregate\n->  Bitmap Heap Scan on t\nFilter: starts_with(w, 'Wor'::text)\n->  Bitmap Index Scan on t_w\nIndex Cond: (w ^@ 'Wor'::text)"
+    );
+}
+
+#[test]
+fn null_tests_on_columns_that_cannot_be_null_are_decided_in_joins_and_per_inheritance_member() {
+    let db = Database::in_memory().unwrap();
+    let mut s = db.connect(None, SessionOptions::default()).unwrap();
+    for sql in ["CREATE TABLE t (a int NOT NULL)", "CREATE TABLE p (a int NOT NULL)", "CREATE TABLE c () INHERITS (p)",
+        "ALTER TABLE ONLY c ALTER a DROP NOT NULL"] {
+        s.simple_query(sql).unwrap_or_else(|e| panic!("{sql}: {}", e.message));
+    }
+    assert_eq!(
+        plan(&mut s, "SELECT * FROM t x LEFT JOIN t y ON x.a IS NULL"),
+        "Nested Loop Left Join\nJoin Filter: false\n->  Seq Scan on t x\n->  Result\nOne-Time Filter: false"
+    );
+    assert_eq!(plan(&mut s, "SELECT * FROM p WHERE a IS NULL"), "Seq Scan on c p\nFilter: (a IS NULL)");
+}
+
+#[test]
+fn any_of_other_integer_widths_and_inequalities_bound_an_index_scan() {
+    let db = Database::in_memory().unwrap();
+    let mut s = db.connect(None, SessionOptions::default()).unwrap();
+    for sql in ["CREATE TABLE t (a int, b int)", "INSERT INTO t VALUES (1, 1), (4, 4), (7, 7)", "CREATE INDEX t_a ON t (a)",
+        "SET enable_seqscan = off", "SET enable_bitmapscan = off"] {
+        s.simple_query(sql).unwrap_or_else(|e| panic!("{sql}: {}", e.message));
+    }
+    for (cond, shown, found) in [
+        ("a = ANY ('{1,4}'::bigint[])", "(a = ANY ('{1,4}'::bigint[]))", vec![1, 4]),
+        ("a < ANY ('{2,5}'::int[])", "(a < ANY ('{2,5}'::integer[]))", vec![1, 4]),
+    ] {
+        let lines = plan(&mut s, &format!("SELECT a FROM t WHERE {cond}"));
+        assert!(lines.ends_with(&format!("Index Cond: {shown}")), "{lines}");
+        assert_eq!(ints(&mut s, &format!("SELECT a FROM t WHERE {cond} ORDER BY a")), found);
+    }
+    // Both columns equal the same constant, which leaves no join clause.
+    let joined = plan(&mut s, "SELECT * FROM t x, t y WHERE x.a = 4 AND y.a = x.a");
+    assert!(!joined.contains("x.a = y.a") && !joined.contains("y.a = x.a"), "{joined}");
+}

@@ -59,7 +59,7 @@ use crate::join;
 use crate::logical::{LockedTable, LogicalFilter, LogicalLockRows, LogicalNode, LogicalPlan, LogicalProject, LogicalScan, Policy, ScanSource};
 use crate::plan::{
     ColumnDesc, CteScan, FilterNode, FunctionItem, FunctionScan, JoinType, LockRowsNode, LockTarget, NodeKind, OutCol,
-    Plan, PlanKind, PlanNode, ProjectNode, ProjectSetNode, ResultNode, SortKeySpec, TableRef, TransitionScan, UnscannedRelation, ValuesScan, WorkTableScan,
+    Plan, PlanKind, PlanNode, ProjectNode, ProjectSetNode, ResultNode, SortKeySpec, SubqueryScan, TableRef, TransitionScan, UnscannedRelation, ValuesScan, WorkTableScan,
 };
 use crate::wanted::{Share, Then, Wanted};
 use crate::{narrow, qual_order, setop, setrefs, simplify, sort_limit, subplan, window};
@@ -215,6 +215,8 @@ pub fn plan_project(st: &mut PlannerState, p: &LogicalProject) -> Result<PlanNod
         n.est = est;
         n
     } else if p.has_srf {
+        let child = project_inner_srfs(st, child, &exprs);
+        let child_est = child.est;
         let est = cost::cost_node("project", child_est.rows, width, &[child_est])?;
         let mut n = st.new_node(NodeKind::ProjectSet(Box::new(ProjectSetNode { input: child, exprs })), outs);
         n.est = est;
@@ -222,13 +224,69 @@ pub fn plan_project(st: &mut PlannerState, p: &LogicalProject) -> Result<PlanNod
     } else {
         let mut est = cost::cost_node("project", child_est.rows, width, &[child_est])?;
         est.total_cost += cost::projection_cost(st, &exprs, child_est.rows);
-        let mut n = st.new_node(NodeKind::Project(Box::new(ProjectNode { input: child, exprs })), outs);
+        let mut n = st.new_node(NodeKind::Project(Box::new(ProjectNode::new(child, exprs))), outs);
         n.est = est;
         n
     };
     node.vars = p.exprs.clone();
     node.ordering = ordering;
     Ok(node)
+}
+
+/// PG `split_pathtarget_at_srfs`: a set-returning call with set-returning calls in its arguments
+/// runs over their rows, so each inner level is a `ProjectSet` of its own below. That level passes the
+/// input through and computes every call that has no set in its arguments, siblings included.
+fn project_inner_srfs(st: &mut PlannerState, mut input: PlanNode, exprs: &[BoundExpr]) -> PlanNode {
+    let is_srf = |e: &BoundExpr| matches!(&e.kind, ExprKind::FuncCall(f) if f.retset);
+    let takes_set = |e: &BoundExpr| match &e.kind {
+        ExprKind::FuncCall(f) => f.retset && f.args.iter().any(BoundExpr::contains_srf),
+        _ => false,
+    };
+    // Calls already computed below, which no longer count as sets above.
+    let mut done: Vec<BoundExpr> = Vec::new();
+    loop {
+        let mut ready: Vec<BoundExpr> = Vec::new();
+        let mut nested = false;
+        let mut visit = |e: &BoundExpr| {
+            if is_srf(e) && !done.contains(e) {
+                let waits = match &e.kind {
+                    ExprKind::FuncCall(f) => {
+                        f.args.iter().any(|a| a.any(&mut |n| is_srf(n) && !done.contains(n)))
+                    }
+                    _ => false,
+                };
+                if waits {
+                    nested = true;
+                } else if !ready.contains(e) {
+                    ready.push(e.clone());
+                }
+            }
+            false
+        };
+        if !exprs.iter().any(|e| e.any(&mut |n| takes_set(n) && !done.contains(n))) {
+            return input;
+        }
+        for e in exprs {
+            e.any(&mut visit);
+        }
+        if !nested || ready.is_empty() {
+            return input;
+        }
+        let mut vars = input.vars.clone();
+        let mut list: Vec<BoundExpr> =
+            vars.iter().enumerate().map(|(i, v)| BoundExpr::input_ref(i as u32, v.ty)).collect();
+        for call in &ready {
+            list.push(call.clone());
+            vars.push(call.clone());
+        }
+        let outs: Vec<OutCol> = list.iter().map(|e| OutCol { name: "?column?".to_string(), ty: e.ty }).collect();
+        let est = input.est;
+        let mut node = st.new_node(NodeKind::ProjectSet(Box::new(ProjectSetNode { input, exprs: list })), outs);
+        node.est = est;
+        node.vars = vars;
+        input = node;
+        done.extend(ready);
+    }
 }
 
 /// RowDescription columns of a query (module docs).
@@ -293,6 +351,12 @@ fn plan_logical_node(st: &mut PlannerState, lp: &LogicalPlan) -> Result<PlanNode
         LogicalNode::Limit(_) | LogicalNode::Distinct(_) | LogicalNode::LockRows(_) | LogicalNode::BindCtes(_) => true,
         LogicalNode::Join(_) | LogicalNode::Filter(_) | LogicalNode::Window(_) | LogicalNode::SetOp(_) => false,
     };
+    if matches!(lp.node, LogicalNode::Join(_) | LogicalNode::Filter(_)) {
+        if let Some(mut node) = crate::joins::plan(st, lp, wanted.as_ref().unwrap_or(&Wanted::default()))? {
+            fill_layout(&mut node, lp);
+            return Ok(node);
+        }
+    }
     if passes_on {
         st.wanted = wanted;
     } else if let Some(Wanted { keys, .. }) = wanted.filter(|_| matches!(lp.node, LogicalNode::Project(_))) {
@@ -429,7 +493,7 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
                     out.push(col);
                 }
                 let est = node.est;
-                let mut projected = st.new_node(NodeKind::Project(Box::new(ProjectNode { input: node, exprs })), out);
+                let mut projected = st.new_node(NodeKind::Project(Box::new(ProjectNode::new(node, exprs))), out);
                 projected.vars = vars;
                 projected.est = est;
                 node = projected;
@@ -523,7 +587,15 @@ fn plan_subquery_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalSca
     let ordering = map_ordering(&child_ordering, &child_exprs, &outs);
     let mut est = cost::cost_node("project", child_est.rows, width_of(lp), &[child_est])?;
     est.total_cost += cost::projection_cost(st, &child_exprs, child_est.rows);
-    let kind = NodeKind::Project(Box::new(ProjectNode { input: child, exprs: child_exprs }));
+    let width = match &child.kind {
+        NodeKind::Project(p) if explain::drops_junk(&child) => p.input.width(),
+        _ => child.width(),
+    };
+    let merged = st.merged_levels.contains(&child_lp.level) && !st.barrier_scans.contains(&(lp.level, scan.rt_index));
+    let boundary = SubqueryScan { level: lp.level, rt_index: scan.rt_index, width, merged, whole: false };
+    let mut projection = ProjectNode::new(child, child_exprs);
+    projection.scan = Some(Box::new(boundary));
+    let kind = NodeKind::Project(Box::new(projection));
     let mut node = st.new_node(kind, lp.out.clone());
     // The projection's expressions are the child's (its own level's) terms.
     node.level = child_lp.level;
@@ -532,26 +604,15 @@ fn plan_subquery_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalSca
     node.est = est;
 
     // Quals pushed onto the sub-query scan (outer WHERE on its columns) apply on top of the projection.
-    // The filter carries the sub-query's level, so its outer references count from there.
-    let below = st.levels_below(child_lp.level, lp.level);
-    let mut quals = subplan::process_sublinks_in(st, scan_quals)?;
-    for q in &mut quals {
-        *q = std::mem::replace(q, BoundExpr::bool_const(true)).transform(&mut |mut e: BoundExpr| {
-            if let ExprKind::Column(c) = &mut e.kind {
-                if c.levels_up > 0 {
-                    c.levels_up += below;
-                }
-            }
-            Ok(e)
-        })?;
-    }
+    // They are terms of this level, as the columns of the projection are.
+    let quals = subplan::process_sublinks_in(st, scan_quals)?;
     let predicate = match qual_order::filter(st, quals) {
         Some(p) => p,
         None => return Ok(node),
     };
     let rows = node.est.rows * cost::selectivity(&predicate)?;
     let f_est = cost::cost_node("filter", rows, node.est.width, &[node.est])?;
-    let (vars, ordering, out, level) = (node.vars.clone(), node.ordering.clone(), node.out.clone(), node.level);
+    let (vars, ordering, out, level) = (node.vars.clone(), node.ordering.clone(), node.out.clone(), lp.level);
     let mut filtered = st.new_node(NodeKind::Filter(Box::new(FilterNode { input: node, predicate })), out);
     filtered.level = level;
     filtered.vars = vars;
@@ -644,7 +705,10 @@ fn plan_filter(st: &mut PlannerState, f: &LogicalFilter) -> Result<PlanNode> {
 /// The row security conditions of a table scan, and all its conditions with these first, ready to be evaluated.
 pub(crate) fn scan_conditions(st: &mut PlannerState, scan: &LogicalScan) -> Result<(Vec<Policy>, Vec<BoundExpr>)> {
     let mut quals = scan.quals.clone();
-    drop_null_tests(st, scan, &mut quals);
+    // The members of an inheritance tree may disagree on what cannot be NULL.
+    if !st.is_inherit_scan(st.current_level(), scan.rt_index) {
+        drop_null_tests(st, scan, &mut quals);
+    }
     let mut policies = scan.policies.clone();
     for p in &mut policies {
         p.qual = subplan::process_sublinks(st, p.qual.clone())?;
@@ -662,11 +726,48 @@ pub(crate) fn scan_conditions(st: &mut PlannerState, scan: &LogicalScan) -> Resu
 /// (PG `restriction_is_always_true`, `restriction_is_always_false`).
 pub(crate) fn drop_null_tests(st: &PlannerState, scan: &LogicalScan, quals: &mut Vec<BoundExpr>) {
     let ScanSource::Table { table, is_virtual: false } = &scan.source else { return };
-    let Some(rel) = st.ctx.env.snapshot().relation(table.oid) else { return };
-    let never_null = |e: &BoundExpr| match &e.kind {
-        ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == scan.rt_index => {
-            c.attnum < 0 || rel.columns.iter().any(|k| k.attnum == c.attnum && k.not_null)
+    decide_null_tests(st, &[(scan.rt_index, table.oid)], quals);
+}
+
+/// The same for the conditions of a join. A column that a join below may null-extend can be NULL here, and a table
+/// that stands for its inheritance tree is judged by its members alone.
+pub(crate) fn drop_join_null_tests(st: &PlannerState, left: &LogicalPlan, right: &LogicalPlan, quals: &mut Vec<BoundExpr>) {
+    let mut tables = Vec::new();
+    collect_never_nulled(st, left, &mut tables);
+    collect_never_nulled(st, right, &mut tables);
+    decide_null_tests(st, &tables, quals);
+}
+
+fn collect_never_nulled(st: &PlannerState, plan: &LogicalPlan, out: &mut Vec<(u32, pgarbor_common::Oid)>) {
+    match &plan.node {
+        LogicalNode::Scan(scan) => {
+            if let ScanSource::Table { table, is_virtual: false } = &scan.source {
+                if !st.is_inherit_scan(st.current_level(), scan.rt_index) {
+                    out.push((scan.rt_index, table.oid));
+                }
+            }
         }
+        LogicalNode::Join(j) => {
+            if matches!(j.join_type, JoinType::Inner | JoinType::Left | JoinType::Semi | JoinType::Anti) {
+                collect_never_nulled(st, &j.left, out);
+            }
+            if matches!(j.join_type, JoinType::Inner | JoinType::Right) {
+                collect_never_nulled(st, &j.right, out);
+            }
+        }
+        LogicalNode::Filter(f) => collect_never_nulled(st, &f.input, out),
+        _ => {}
+    }
+}
+
+fn decide_null_tests(st: &PlannerState, tables: &[(u32, pgarbor_common::Oid)], quals: &mut Vec<BoundExpr>) {
+    let never_null = |e: &BoundExpr| match &e.kind {
+        ExprKind::Column(c) if c.levels_up == 0 => tables.iter().any(|&(rt, oid)| {
+            c.rt_index == rt
+                && st.ctx.env.snapshot().relation(oid).is_some_and(|rel| {
+                    c.attnum < 0 || rel.columns.iter().any(|k| k.attnum == c.attnum && k.not_null)
+                })
+        }),
         _ => false,
     };
     // What the condition is in every row, if that is known.
@@ -692,7 +793,7 @@ pub(crate) fn is_const_false(quals: &[BoundExpr]) -> bool {
 
 /// PostgreSQL's dummy relation: a `Result` with `One-Time Filter: false` that keeps the replaced
 /// node's output layout, so the nodes above resolve their columns as before.
-fn dummy_result(st: &mut PlannerState, node: PlanNode) -> PlanNode {
+pub(crate) fn dummy_result(st: &mut PlannerState, node: PlanNode) -> PlanNode {
     crate::unscanned::require_scans(st, &node);
     let exprs: Vec<BoundExpr> = node.out.iter().map(|c| BoundExpr::null(c.ty)).collect();
     let mut unscanned = Vec::new();
@@ -706,7 +807,7 @@ fn dummy_result(st: &mut PlannerState, node: PlanNode) -> PlanNode {
 }
 
 /// The relations the scans under `node` would have opened.
-fn unscanned_relations(node: &PlanNode, out: &mut Vec<UnscannedRelation>) {
+pub(crate) fn unscanned_relations(node: &PlanNode, out: &mut Vec<UnscannedRelation>) {
     let scan = |table: &TableRef, is_virtual| UnscannedRelation { table: table.clone(), is_virtual };
     match &node.kind {
         NodeKind::SeqScan(n) => out.push(scan(&n.table, false)),

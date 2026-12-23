@@ -319,6 +319,21 @@ fn rewrite_table_in(ex: &mut Executor, table: Oid, rewrites: &[ColumnRewrite]) -
             c.missing = Some(datum);
         }
     }
+    // A rewrite does not validate a NOT VALID not-null constraint: old NULLs stay (PG `ATRewriteTable`).
+    let unvalidated: Vec<i16> = ex
+        .se()
+        .env
+        .snapshot()
+        .constraints_of(table)
+        .iter()
+        .filter(|c| c.kind == pgarbor_catalog::ConstraintKind::NotNull && !c.validated)
+        .filter_map(|c| c.columns.first().copied())
+        .collect();
+    for attnum in unvalidated {
+        if let Some(c) = td.cols.get_mut(slot_index(attnum)?) {
+            c.not_null = false;
+        }
+    }
     // Preserve the constraint evaluation order used by the executor.
     td.checks.sort_by(|a, b| a.name.cmp(&b.name));
     rowstore::renumber_rows(ex, table)?;

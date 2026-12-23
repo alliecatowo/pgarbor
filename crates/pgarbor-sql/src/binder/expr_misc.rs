@@ -568,6 +568,8 @@ fn collation_for_call(arg: BoundExpr) -> crate::ir::FuncCallExpr {
         is_cast_call: false,
         sql_extract: false,
         sql_normalize: false,
+        sql_at_time_zone: false,
+        sql_at_local: false,
         input_collation: 0,
         packed_arg: false,
     }
@@ -626,11 +628,15 @@ pub fn bind_interval(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr>
         let token = first.to_string();
         return Err(diag::syntax_error_near(&token, b.pos(first)));
     };
-    if iv.leading_precision.is_some() {
-        return Err(diag::unsupported_construct("INTERVAL leading field precision", pos));
-    }
+    // PG gram.y `interval_second: SECOND_P '(' Iconst ')'`: the precision of a lone SECOND field is the
+    // fractional-seconds precision. Any other leading precision is not a PG form we bind yet.
+    let precision = match (iv.leading_precision, iv.leading_field.as_ref(), iv.last_field.as_ref()) {
+        (None, _, _) => iv.fractional_seconds_precision,
+        (Some(p), Some(DateTimeField::Second), None) if iv.fractional_seconds_precision.is_none() => Some(p),
+        (Some(_), _, _) => return Err(diag::unsupported_construct("INTERVAL leading field precision", pos)),
+    };
     let fields = interval_fields(iv.leading_field.as_ref(), iv.last_field.as_ref(), pos)?;
-    let data_type = DataType::Interval { fields, precision: iv.fractional_seconds_precision };
+    let data_type = DataType::Interval { fields, precision };
     bind_typed_string(b, &data_type, value)
 }
 
@@ -854,6 +860,15 @@ fn composite_attrs(b: &Binder<'_>, arg: &BoundExpr, what: &str, pos: Option<u32>
         .iter()
         .map(|f| CompositeAttr { name: f.name.clone(), ty: f.type_id, dropped: f.dropped })
         .collect())
+}
+
+/// The field called `name` of `arg`, when `arg` is of a composite type that has one.
+pub(super) fn named_field(b: &Binder<'_>, arg: BoundExpr, name: &str) -> Option<BoundExpr> {
+    let env: &dyn TypeEnv = b.env;
+    let fields = env.composite_fields(registry::base_type(env, arg.ty.oid))?;
+    let (i, f) = fields.iter().enumerate().find(|(_, f)| !f.dropped && f.name == name)?;
+    let attnum = i16::try_from(i + 1).ok()?;
+    Some(field_of(arg, attnum, f.name.clone(), f.type_id))
 }
 
 /// Field `field` of a composite value. A field of a whole-row reference is the column itself (PG
@@ -1214,6 +1229,28 @@ mod tests {
         ));
         // YEAR TO DAY is not a PostgreSQL interval qualifier.
         assert!(interval_fields(Some(&DateTimeField::Year), Some(&DateTimeField::Day), None).is_err());
+    }
+
+    #[test]
+    fn interval_second_precision_binds_as_fractional_precision() -> Result<()> {
+        use crate::binder::context::{BindContext, BindSession};
+        use pgarbor_types::context::IoConfig;
+
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let ctx = BindContext {
+            env: &env,
+            session: BindSession { database: "postgres".to_string() },
+            io_config: IoConfig::default(),
+            statement_timestamp: 0,
+            declared_params: Vec::new(),
+            transform_null_equals: false,
+        };
+        // PG gram.y `SECOND_P '(' Iconst ')'`: `(2)` is the fractional-seconds precision, not unsupported.
+        for sql in ["SELECT interval '1.234' second(2)", "SELECT interval '1 2:03:04.5678' day to second(2)"] {
+            let raw = crate::parse_one(sql)?;
+            crate::bind(&raw, &ctx)?;
+        }
+        Ok(())
     }
 
     #[test]

@@ -355,6 +355,17 @@ pub fn enforce_generic_type_consistency(
         .ok_or_else(|| PgError::internal("polymorphic resolution failed without an error"))?;
     // Same-pseudo-type positions (allow_poly callers) keep the polymorphic type they were given.
     let same = |j: usize, d: Oid| is_polymorphic(d) && actual.get(j) == Some(&d);
+    // Nothing but unknown literals reached the `anycompatible` family: it resolves to text, which
+    // gives no range or multirange type to a signature that needs one.
+    if !declared.iter().zip(actual).any(|(&d, &a)| is_polymorphic(d) && is_compatible_family(d) && a != oids::UNKNOWN) {
+        for (kind, name) in
+            [(oids::ANYCOMPATIBLERANGE, "anycompatiblerange"), (oids::ANYCOMPATIBLEMULTIRANGE, "anycompatiblemultirange")]
+        {
+            if ret == kind || declared.contains(&kind) {
+                return Err(mismatch(format!("could not determine polymorphic type {name} because input has type unknown")));
+            }
+        }
+    }
     let mut out = Vec::with_capacity(declared.len());
     for (j, &d) in declared.iter().enumerate() {
         out.push(if same(j, d) {
