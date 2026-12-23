@@ -488,3 +488,27 @@ fn an_uncommitted_insert_does_not_block_an_update_to_another_key() {
     });
     assert_eq!(column(&mut b, "SELECT id::text || ':' || v::text FROM t ORDER BY id"), "1:40 2:2 3:20");
 }
+
+/// Only the entries on the way to the new key's place are compared with it: for 100 after 1 to 32
+/// those are 17, 25, 29, 31 and 32, whatever order the rows were stored in. Results from PostgreSQL 18.6.
+#[test]
+fn a_write_compares_the_new_key_only_along_its_search_path() {
+    for values in ["generate_series(1, 32)", "(g * 13) % 32 + 1 FROM generate_series(0, 31) g"] {
+        for (other, rejected) in [(2, false), (16, false), (17, true), (25, true), (30, false), (32, true)] {
+            let db = Database::in_memory().expect("create");
+            let mut s = session(&db);
+            run(&mut s, &format!("CREATE FUNCTION c(int4, int4) RETURNS int4 LANGUAGE plpgsql IMMUTABLE STRICT AS $$
+                BEGIN
+                    IF ($1 = {other} AND $2 = 100) OR ($1 = 100 AND $2 = {other}) THEN RAISE 'compared'; END IF;
+                    RETURN btint4cmp($1, $2);
+                END $$;
+                CREATE OPERATOR CLASS o FOR TYPE int4 USING btree AS OPERATOR 1 <, FUNCTION 1 c(int4, int4);
+                CREATE TABLE t (v int4); CREATE INDEX ON t (v o); INSERT INTO t SELECT {values}"));
+            if rejected {
+                assert_eq!(failure(&mut s, "INSERT INTO t VALUES (100)").0, "P0001", "{other}");
+            } else {
+                run(&mut s, "INSERT INTO t VALUES (100)");
+            }
+        }
+    }
+}
