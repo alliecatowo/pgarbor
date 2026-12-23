@@ -197,6 +197,10 @@ fn one_by_one(q: &BoundExpr) -> Option<Vec<BoundExpr>> {
     if !s.use_or || s.op.name != "=" {
         return None;
     }
+    // A NULL arm is dropped only when the operator is strict: a non-strict one may match a NULL.
+    if !s.op.strict {
+        return None;
+    }
     let values: Vec<BoundExpr> = match &strip_relabel(&s.right).kind {
         ExprKind::Const(Datum::Array(a)) => a.items.iter().map(|d| BoundExpr::constant(d.clone(), TypeId::of(a.elem))).collect(),
         ExprKind::Array(a) => a.elements.iter().map(|e| strip_relabel(e).clone()).collect(),
