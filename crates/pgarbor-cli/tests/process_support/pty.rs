@@ -16,6 +16,8 @@ pub struct Pty {
     output: Receiver<Vec<u8>>,
     /// Everything the child wrote so far (stdout and stderr share the terminal).
     pub transcript: String,
+    /// Where the next [`Pty::expect`] starts looking: just after the last text it matched.
+    cursor: usize,
 }
 
 impl Pty {
@@ -71,7 +73,7 @@ impl Pty {
                 }
             }
         });
-        Ok(Pty { master, child, output, transcript: String::new() })
+        Ok(Pty { master, child, output, transcript: String::new(), cursor: 0 })
     }
 
     /// Types `text` (a carriage return presses Enter, as on a real terminal).
@@ -85,14 +87,16 @@ impl Pty {
         self.send("\u{3}")
     }
 
-    /// Reads output until `needle` appears after the current transcript, or `timeout` passes.
-    /// Returns the output read since the call started, or an error with what was seen.
+    /// Waits until `needle` appears after the text the previous call matched (or from the start),
+    /// or `timeout` passes. Returns the text from the old cursor through the match.
     pub fn expect(&mut self, needle: &str, timeout: Duration) -> Result<String, String> {
-        let start = self.transcript.len();
+        let start = self.cursor;
         let deadline = Instant::now() + timeout;
         loop {
             if let Some(found) = self.transcript[start..].find(needle) {
-                return Ok(self.transcript[start..start + found + needle.len()].to_owned());
+                let end = start + found + needle.len();
+                self.cursor = end;
+                return Ok(self.transcript[start..end].to_owned());
             }
             let now = Instant::now();
             if now >= deadline {
