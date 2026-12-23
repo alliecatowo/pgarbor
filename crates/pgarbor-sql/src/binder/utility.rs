@@ -417,8 +417,8 @@ pub fn coerce_execute_args_at(
 /// Statements EXPLAIN accepts (PG `ExplainableStmt`).
 fn is_explainable(s: &Statement) -> bool {
     match s {
-        Statement::Query(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => true,
-        Statement::Merge(_) | Statement::Execute { .. } | Statement::Declare { .. } => true,
+        Statement::Query(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_) => true,
+        Statement::Execute { .. } | Statement::Declare { .. } => true,
         Statement::CreateTable(ct) => ct.query.is_some(),
         Statement::CreateView(cv) => cv.materialized,
         _ => false,
@@ -722,6 +722,7 @@ pub fn bind_explain(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> 
     } else {
         explain_options.unbound_param = b.first_param_ref;
     }
+    explain_options.cursor = b.explained_cursor;
     Ok(BoundStatement::Explain(Box::new(BoundExplain { options: explain_options, statement: Box::new(bound) })))
 }
 

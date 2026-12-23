@@ -373,9 +373,9 @@ fn probe(env: &CatalogEnv, k: &Key, q: &BoundExpr, rt: u32) -> Option<Hit> {
                 return None;
             }
             let operand = probe_value(env, k, value)?;
-            let cond = OpExpr { op, args: vec![key.clone(), value.clone()] };
+            let cond = OpExpr { op: op.clone(), args: vec![key.clone(), value.clone()] };
             Some(Hit {
-                test: ProbeTest::Op { strategy, value: operand },
+                test: ProbeTest::Op { op, strategy, value: operand },
                 cond: BoundExpr::new(ExprKind::Op(Box::new(cond)), q.ty),
                 per_element: false,
             })
@@ -399,7 +399,7 @@ fn any_probe(env: &CatalogEnv, k: &Key, s: &ScalarArrayOp, rt: u32) -> Option<Pr
     if !takes_operand(env, k, elem) || !value_ok(&s.right, rt, false) {
         return None;
     }
-    Some(ProbeTest::AnyOf { strategy, values: s.right.clone() })
+    Some(ProbeTest::AnyOf { op: s.op.clone(), strategy, values: s.right.clone() })
 }
 
 /// Whether a search of key `k` takes operands of type `ty` as they are.

@@ -285,6 +285,8 @@ pub struct Binder<'a> {
     pub table_layout: Option<crate::table_layout::TableLayout>,
     /// Schema elements of a `CREATE SCHEMA` (`schema_elements`), taken by `ddl_objects::bind_create_schema`.
     pub schema_elements: Vec<crate::parser::RawStatement>,
+    /// What EXPLAIN explains is the query of a `DECLARE CURSOR`; taken by `utility::bind_explain`.
+    pub explained_cursor: Option<crate::ir::stmt::CursorPlan>,
 }
 
 /// Stack PG uses for one level of a query, measured as `max_stack_depth` / the depth it accepts
@@ -334,6 +336,7 @@ impl<'a> Binder<'a> {
             cte_overriding: Vec::new(),
             table_layout: None,
             schema_elements: Vec::new(),
+            explained_cursor: None,
         }
     }
 

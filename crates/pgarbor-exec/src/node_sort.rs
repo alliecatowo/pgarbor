@@ -27,7 +27,7 @@ use pgarbor_types::{Datum, TypeId};
 use crate::build::BuildCtx;
 use crate::error;
 use crate::eval::eval;
-use crate::runtime::{Executor, Row, RowPosition, RowSource};
+use crate::runtime::{Executor, Row, RowPosition, RowSource, Walk};
 use crate::sort_space::SortSpace;
 use crate::sortutil::{compare_keys, eval_keys, sort_rows, SortKeyRt, TopN};
 
@@ -44,8 +44,8 @@ struct SortOp {
     limit: Option<usize>,
     /// Sorted output of the current pass; valid when `filled`.
     rows: Vec<Row>,
-    /// Next output position.
-    pos: usize,
+    /// Which of them was returned last.
+    walk: Walk,
     filled: bool,
     /// Epoch observed when `rows` was built.
     filled_epoch: u64,
@@ -120,7 +120,7 @@ impl SortOp {
         };
         self.report = space.map(SortSpace::finish);
         self.rows = rows;
-        self.pos = 0;
+        self.walk = Walk::default();
         self.filled = true;
         self.filled_epoch = ex.epoch();
         self.filled_no_params = self.cur_no_params;
@@ -141,13 +141,13 @@ impl RowSource for SortOp {
         if !self.filled {
             self.fill(ex)?;
         }
-        if self.pos >= self.rows.len() {
+        let Some(at) = self.walk.next(self.rows.len()) else {
+            self.walk.end(self.rows.len());
             self.current = None;
             return Ok(None);
-        }
+        };
         // Clone instead of taking: a rescan may re-emit the buffered rows.
-        let mut row = self.rows[self.pos].clone();
-        self.pos += 1;
+        let mut row = self.rows[at].clone();
         if !self.locks.is_empty() {
             let noted = match row.pop() {
                 Some(Datum::Int8(i)) => self.locks.get(i as usize).cloned(),
@@ -158,11 +158,20 @@ impl RowSource for SortOp {
         Ok(Some(row))
     }
 
+    /// But for row locks, which no cursor takes that goes back.
+    fn read_both_ways(&mut self) -> bool {
+        self.input_locks().is_empty()
+    }
+
+    fn prev(&mut self, _ex: &mut Executor) -> Result<Option<Row>> {
+        Ok(self.walk.prev().map(|at| self.rows[at].clone()))
+    }
+
     fn rescan(&mut self, ex: &mut Executor, params: &[Datum]) -> Result<()> {
         let no_params = params.is_empty();
         let reuse = self.filled && self.filled_no_params && no_params && self.filled_epoch == ex.epoch();
         self.cur_no_params = no_params;
-        self.pos = 0;
+        self.walk = Walk::default();
         self.current = None;
         if reuse {
             return Ok(());
@@ -184,7 +193,7 @@ impl RowSource for SortOp {
         if self.filled && too_few {
             self.input.rescan(ex, &[])?;
             self.rows.clear();
-            self.pos = 0;
+            self.walk = Walk::default();
             self.filled = false;
         }
         self.limit = bound;
@@ -210,7 +219,7 @@ pub fn build_sort(node: &PlanNode, n: &SortNode, b: &mut BuildCtx) -> Result<Box
         keys: n.keys.iter().map(SortKeyRt::from_spec).collect(),
         limit,
         rows: Vec::new(),
-        pos: 0,
+        walk: Walk::default(),
         filled: false,
         filled_epoch: 0,
         filled_no_params: true,
@@ -219,6 +228,28 @@ pub fn build_sort(node: &PlanNode, n: &SortNode, b: &mut BuildCtx) -> Result<Box
         measured,
         report: None,
     }))
+}
+
+/// Why a limit gives no more rows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Over {
+    #[default]
+    No,
+    /// It never gave one (PG `LIMIT_EMPTY`).
+    Empty,
+    /// The input has ended, with a row after the last tie read or not.
+    Input,
+    Ties,
+    /// All that were wanted.
+    Count,
+}
+
+/// What a limit keeps to be read backwards.
+#[derive(Default)]
+struct LastRow {
+    row: Option<Row>,
+    /// The reader has gone back from the first row: the input still stands on it (PG `LIMIT_WINDOWSTART`).
+    before: bool,
 }
 
 /// Limit operator state (module docs).
@@ -230,8 +261,9 @@ struct LimitOp {
     ties_keys: Vec<SortKeyRt>,
     /// The scan has evaluated its bounds (reset by `rescan`).
     started: bool,
-    /// The scan is over; further calls return `None` without pulling input.
-    finished: bool,
+    /// Whether the scan is over; further calls return `None` without pulling input.
+    over: Over,
+    last: Option<LastRow>,
     /// Effective row limit of this scan; `None` = no limit.
     limit: Option<u64>,
     /// Input rows still to discard for OFFSET.
@@ -291,15 +323,9 @@ impl LimitOp {
         let needed = limit.filter(|_| !self.with_ties).map(|n| n.saturating_add(skip));
         self.input.set_tuple_bound(ex, needed)
     }
-}
 
-impl RowSource for LimitOp {
-    fn positions(&self, out: &mut Vec<RowPosition>) {
-        self.input.positions(out);
-    }
-
-    fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
-        if self.finished {
+    fn advance(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
+        if self.over != Over::No {
             return Ok(None);
         }
         if !self.started {
@@ -307,7 +333,7 @@ impl RowSource for LimitOp {
         }
         // LIMIT 0 (with or without ties) emits nothing and must not touch the input.
         if self.limit == Some(0) {
-            self.finished = true;
+            self.over = Over::Empty;
             return Ok(None);
         }
         while self.to_skip > 0 {
@@ -315,7 +341,7 @@ impl RowSource for LimitOp {
             match self.input.next(ex)? {
                 Some(_) => self.to_skip -= 1,
                 None => {
-                    self.finished = true;
+                    self.over = Over::Empty;
                     return Ok(None);
                 }
             }
@@ -334,36 +360,83 @@ impl RowSource for LimitOp {
                     Ok(Some(row))
                 }
                 None => {
-                    self.finished = true;
+                    self.over = if self.emitted == 0 { Over::Empty } else { Over::Input };
                     Ok(None)
                 }
             };
         }
         // The count is reached: only WITH TIES continues, while rows tie with the last counted row.
         if !self.with_ties {
-            self.finished = true;
+            self.over = Over::Count;
             return Ok(None);
         }
         match self.input.next(ex)? {
             None => {
-                self.finished = true;
+                self.over = Over::Input;
                 Ok(None)
             }
             Some(row) => {
                 let keys = eval_keys(ex, &self.ties_keys, &row)?;
                 if compare_keys(ex, &self.ties_keys, &self.last_keys, &keys)? == Ordering::Equal {
+                    self.emitted += 1;
                     Ok(Some(row))
                 } else {
-                    self.finished = true;
+                    self.over = Over::Ties;
                     Ok(None)
                 }
             }
         }
     }
+}
+
+impl RowSource for LimitOp {
+    fn positions(&self, out: &mut Vec<RowPosition>) {
+        self.input.positions(out);
+    }
+
+    fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
+        if let Some(last) = self.last.as_mut().filter(|l| l.before) {
+            last.before = false;
+            return Ok(last.row.clone());
+        }
+        let row = self.advance(ex)?;
+        if let (Some(last), Some(row)) = (&mut self.last, &row) {
+            last.row = Some(row.clone());
+        }
+        Ok(row)
+    }
+
+    fn read_both_ways(&mut self) -> bool {
+        self.last = Some(LastRow::default());
+        self.input.read_both_ways()
+    }
+
+    /// PG `ExecLimit`, which returns the last row as it is after the end of the window.
+    fn prev(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
+        let last = self.last.as_mut().ok_or_else(|| PgError::internal("a limit was not asked to go back"))?;
+        match self.over {
+            Over::Empty => return Ok(None),
+            Over::Count => {
+                self.over = Over::No;
+                return Ok(last.row.clone());
+            }
+            // The input stands after the row returned last.
+            Over::Input | Over::Ties => self.over = Over::No,
+            Over::No if self.emitted <= 1 => {
+                last.before = self.emitted == 1;
+                return Ok(None);
+            }
+            Over::No => self.emitted -= 1,
+        }
+        let row = self.input.prev(ex)?.ok_or_else(|| PgError::internal("LIMIT subplan failed to run backwards"))?;
+        last.row = Some(row.clone());
+        Ok(Some(row))
+    }
 
     fn rescan(&mut self, ex: &mut Executor, params: &[Datum]) -> Result<()> {
         self.started = false;
-        self.finished = false;
+        self.over = Over::No;
+        self.last = self.last.take().map(|_| LastRow::default());
         self.limit = None;
         self.to_skip = 0;
         self.emitted = 0;
@@ -382,7 +455,8 @@ pub fn build_limit(node: &PlanNode, n: &LimitNode, b: &mut BuildCtx) -> Result<B
         with_ties: n.with_ties,
         ties_keys: n.ties_keys.iter().map(SortKeyRt::from_spec).collect(),
         started: false,
-        finished: false,
+        over: Over::No,
+        last: None,
         limit: None,
         to_skip: 0,
         emitted: 0,
@@ -451,7 +525,8 @@ mod tests {
             with_ties: false,
             ties_keys: Vec::new(),
             started: false,
-            finished: false,
+            over: Over::No,
+            last: None,
             limit: None,
             to_skip: 0,
             emitted: 0,

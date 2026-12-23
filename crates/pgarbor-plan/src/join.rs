@@ -722,7 +722,8 @@ fn ensure_sorted(st: &PlannerState, child: PlanNode, keys: &[BoundExpr]) -> Resu
     Ok(node)
 }
 
-/// Wrap the inner side of a nested loop in `Materialize` (rescans read the buffer).
+/// Wrap a plan in `Materialize`: the inner side of a nested loop, whose rescans read the buffer, or a plan
+/// that cannot go backwards itself.
 pub(crate) fn materialized(st: &PlannerState, inner: PlanNode) -> Result<PlanNode> {
     let cost = Input::of(&inner).kept(st.ctx.options.work_mem).cost;
     let est = Estimate { startup_cost: cost.startup, total_cost: cost.total, ..inner.est };

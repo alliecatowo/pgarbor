@@ -67,6 +67,16 @@ pub trait RowSource {
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>>;
     /// Restart for a new pass with parameter vector `params` (module docs).
     fn rescan(&mut self, ex: &mut Executor, params: &[Datum]) -> Result<()>;
+    /// Called once, before the first row: the rows will also be read backwards, with [`RowSource::prev`]. False when
+    /// the operator cannot do that (PG `ExecSupportsBackwardScan`).
+    fn read_both_ways(&mut self) -> bool {
+        false
+    }
+    /// Go back to the row before the one returned last, and compute it anew. After the end that is the last row;
+    /// before the first there is none, and `next` then returns the first.
+    fn prev(&mut self, _ex: &mut Executor) -> Result<Option<Row>> {
+        Err(PgError::internal("an operator that only reads forward was asked to go back"))
+    }
     /// Called once on the body of a data-modifying CTE, before its first row: a `ModifyTable` then
     /// changes one row per `next` (PG pulls it that way). Wrappers pass it on.
     fn stream_rows(&mut self) {}
@@ -92,6 +102,70 @@ pub trait RowSource {
     /// `search_plan_tree`): scans under nodes that hand on one input row at a time, and locked rows.
     /// Before the first row it names the tables alone. An operator that says nothing hides its input.
     fn positions(&self, _out: &mut Vec<RowPosition>) {}
+}
+
+/// The place of a reader among tuples that are kept: on one of them, counted from 1, before the first (0) or after
+/// the last.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Walk(usize);
+
+impl Walk {
+    pub fn at(place: usize) -> Walk {
+        Walk(place)
+    }
+    pub fn is_at_start(&self) -> bool {
+        self.0 == 0
+    }
+    /// Go to the next of `kept` tuples and return its index. `None` when the reader has seen them all: it then either
+    /// adds one and calls this again, or it has come to the [`Walk::end`].
+    pub fn next(&mut self, kept: usize) -> Option<usize> {
+        if self.0 >= kept {
+            return None;
+        }
+        self.0 += 1;
+        Some(self.0 - 1)
+    }
+    /// There is no tuple after the `kept` ones.
+    pub fn end(&mut self, kept: usize) {
+        self.0 = kept + 1;
+    }
+    /// Go to the tuple before and return its index.
+    pub fn prev(&mut self) -> Option<usize> {
+        self.0 = self.0.saturating_sub(1);
+        self.0.checked_sub(1)
+    }
+}
+
+/// The tuples a scan has read, kept for going back to them.
+#[derive(Debug)]
+pub(crate) struct Trail<T> {
+    kept: Vec<T>,
+    walk: Walk,
+}
+
+impl<T: Clone> Trail<T> {
+    pub fn new() -> Trail<T> {
+        Trail { kept: Vec::new(), walk: Walk::default() }
+    }
+    /// The next tuple, unless the scan has not read it yet.
+    pub fn next(&mut self) -> Option<T> {
+        self.walk.next(self.kept.len()).map(|i| self.kept[i].clone())
+    }
+    /// The scan has read `tuple`, and stands on it.
+    pub fn add(&mut self, tuple: T) {
+        self.kept.push(tuple);
+        self.walk = Walk::at(self.kept.len());
+    }
+    pub fn end(&mut self) {
+        self.walk.end(self.kept.len());
+    }
+    pub fn prev(&mut self) -> Option<T> {
+        self.walk.prev().map(|i| self.kept[i].clone())
+    }
+    /// Before the first tuple, for a scan that would read the same ones again.
+    pub fn rewind(&mut self) {
+        self.walk = Walk::default();
+    }
 }
 
 /// Where one table of a query stands (see [`RowSource::positions`]).
@@ -366,6 +440,23 @@ impl<'r, 'c, 'a> Executor<'r, 'c, 'a> {
         self.cx.txn.check_interrupts()
     }
 
+    /// Run `f` without counting what it reads as read by a SERIALIZABLE transaction (`Txn::set_untracked_reads`).
+    pub(crate) fn untracked<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.with_untracked_reads(true, f)
+    }
+
+    /// Run `f`, a part of an [`Executor::untracked`] run, counting what it reads.
+    pub(crate) fn tracked<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.with_untracked_reads(false, f)
+    }
+
+    fn with_untracked_reads<T>(&mut self, on: bool, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let before = self.cx.txn.set_untracked_reads(on);
+        let out = f(self);
+        self.cx.txn.set_untracked_reads(before);
+        out
+    }
+
     /// Loop helper: increments `*counter` and polls interrupts every 1024th call.
     pub fn tick(&self, counter: &mut u32) -> Result<()> {
         *counter = counter.wrapping_add(1);
@@ -406,6 +497,12 @@ impl Instrumented {
 }
 
 impl RowSource for Instrumented {
+    fn read_both_ways(&mut self) -> bool {
+        self.inner.read_both_ways()
+    }
+    fn prev(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
+        self.inner.prev(ex)
+    }
     fn stream_rows(&mut self) {
         self.inner.stream_rows();
     }
@@ -475,10 +572,14 @@ pub struct PlanStream {
     /// it and keeps the rows, however few the caller asked for (PG `PORTAL_ONE_RETURNING`,
     /// `PORTAL_ONE_MOD_WITH`).
     pub(crate) writes: bool,
-    /// The plan has a `LockRows` node: a cursor runs it as its rows are fetched.
+    /// The plan has a `LockRows` node.
     pub(crate) locks_rows: bool,
-    /// Set for a cursor's query: the positions before the first row, then those of each row.
-    pub(crate) positions: Option<Vec<Vec<RowPosition>>>,
+    /// The stream also goes back ([`PlanStream::read_both_ways`]).
+    both_ways: bool,
+    /// The functions it calls (`StmtState::executable`).
+    pub(crate) functions: Rc<[Oid]>,
+    /// Keeps other commands from changing the relations of the plan.
+    pub(crate) in_use: Option<crate::in_use::InUse>,
     /// The triggers it fires; `None` unless statistics are collected.
     pub(crate) trigger_stats: Option<TriggerStats>,
     /// Such a plan has run: its row events are due although rows may still be waiting.
@@ -507,6 +608,15 @@ impl RowSource for Completed {
     }
 }
 
+/// The table locks of a plan that is only explained: PostgreSQL holds them from planning on, to the
+/// end of the transaction.
+pub(crate) fn lock_plan_tables(cx: &mut ExecContext, plan: &pgarbor_plan::plan::Plan) -> Result<()> {
+    let mut rt = Runtime::default();
+    let mut ex = Executor::new(&mut rt, cx);
+    let subplans = plan.subplans.iter().map(|s| &s.plan);
+    std::iter::once(&plan.root).chain(subplans).try_for_each(|node| lock_tables(&mut ex, node))
+}
+
 /// Take the table locks the nodes under `node` take when they start.
 fn lock_tables(ex: &mut Executor, node: &pgarbor_plan::plan::PlanNode) -> Result<()> {
     use pgarbor_plan::plan::NodeKind;
@@ -529,7 +639,7 @@ fn lock_tables(ex: &mut Executor, node: &pgarbor_plan::plan::PlanNode) -> Result
 
 impl PlanStream {
     pub(crate) fn from_parts(root: Box<dyn RowSource>, rt: Runtime, kind: PlanKind, desc: Vec<ColumnDesc>) -> PlanStream {
-        PlanStream { root, rt, trigger_stats: None, kind, desc, done: false, returned: 0, affected: None, view: None, positions: None, after: Vec::new(), changes: Vec::new(), writes: false, locks_rows: false, ran: false, hold_after: false, after_view: None }
+        PlanStream { root, rt, in_use: None, functions: Rc::default(), trigger_stats: None, kind, desc, done: false, returned: 0, affected: None, view: None, both_ways: false, hold_after: false, after_view: None, after: Vec::new(), changes: Vec::new(), writes: false, locks_rows: false, ran: false }
     }
 
     /// Fetch up to `max_rows` rows (`None` = all). Sets `is_done()` when the operator returned
@@ -566,6 +676,58 @@ impl PlanStream {
     }
 
     fn fetch_with(&mut self, cx: &mut ExecContext, max_rows: Option<usize>, fire: bool) -> Result<Vec<Row>> {
+        self.run(cx, fire, |stream, cx| stream.fetch_rows(cx, max_rows))
+    }
+
+    /// Go back over up to `max_rows` rows (`None` = all) and return them in that order, for a stream that
+    /// [`Self::read_both_ways`] has prepared. Fewer rows mean that it stands before the first.
+    pub(crate) fn fetch_back(&mut self, cx: &mut ExecContext, max_rows: Option<usize>) -> Result<Vec<Row>> {
+        self.run(cx, true, |stream, cx| {
+            stream.done = false;
+            let mut ex = Executor::new(&mut stream.rt, cx);
+            let mut out = Vec::new();
+            while max_rows.is_none_or(|most| out.len() < most) {
+                let Some(row) = stream.root.prev(&mut ex)? else { break };
+                out.push(row);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Start over (PG `ExecutorRewind`), for a stream that [`Self::read_both_ways`] has prepared.
+    pub(crate) fn rewind(&mut self, cx: &mut ExecContext) -> Result<()> {
+        self.run(cx, true, |stream, cx| {
+            stream.done = false;
+            stream.root.rescan(&mut Executor::new(&mut stream.rt, cx), &[]).map(|()| Vec::new())
+        })
+        .map(drop)
+    }
+
+    /// Before the first fetch: the stream will go back, too. A plan that cannot has its rows kept as they were
+    /// first read, as PG puts a `Material` node on top of it.
+    pub(crate) fn read_both_ways(&mut self) {
+        self.both_ways = true;
+        if !self.root.read_both_ways() {
+            let nothing = Completed { rows: Vec::new().into_iter(), affected: None };
+            let plan = std::mem::replace(&mut self.root, Box::new(nothing));
+            self.root = crate::node_basic::materialize(plan, true, None);
+        }
+    }
+
+    /// The table rows behind the row returned last ([`RowSource::positions`]).
+    pub(crate) fn position(&self) -> Vec<RowPosition> {
+        let mut now = Vec::new();
+        self.root.positions(&mut now);
+        now
+    }
+
+    /// Run `step` as part of this query: under its own view, rights and event queue.
+    fn run(
+        &mut self,
+        cx: &mut ExecContext,
+        fire: bool,
+        step: impl FnOnce(&mut PlanStream, &mut ExecContext) -> Result<Vec<Row>>,
+    ) -> Result<Vec<Row>> {
         // This may be a query run by a function of another query: its events are not that one's.
         let outer = std::mem::replace(&mut cx.stmt.after, std::mem::take(&mut self.after));
         let outer_changes = std::mem::replace(&mut cx.stmt.changes, std::mem::take(&mut self.changes));
@@ -577,7 +739,9 @@ impl PlanStream {
             self.hold_after = true;
             self.after_view = view.clone();
         }
-        let mut out = self.fetch_from_view(cx, max_rows);
+        let outer_functions = std::mem::replace(&mut cx.stmt.executable, Rc::clone(&self.functions));
+        let mut out = self.run_in_view(cx, step);
+        cx.stmt.executable = outer_functions;
         if fire && (self.done || self.ran) && out.is_ok() {
             let outer_view = std::mem::replace(&mut cx.stmt.trigger_view, view);
             if let Err(e) = crate::after::finish_query(cx) {
@@ -597,17 +761,20 @@ impl PlanStream {
     /// end by the time it suspends.
     pub fn pin_snapshot(&mut self, cx: &mut ExecContext) -> Result<()> {
         if !self.view.as_ref().is_some_and(|v| v.is_pinned()) && !self.writes && !self.done {
-            self.view = cx.txn.open_pinned_view()?;
+            // A STABLE function's query reads the data as its caller does.
+            self.view = match self.view.as_ref().or(cx.stmt.view.as_ref()) {
+                Some(view) => Some(cx.txn.pin_view(view)?),
+                None => cx.txn.open_pinned_view()?,
+            };
         }
         Ok(())
     }
 
-    /// Get the query of a cursor ready to run later, as it is read: it keeps its snapshot,
-    /// the command id its row locks carry and its table locks from now on. Returns the tables a `CURRENT OF` can name.
-    pub(crate) fn suspend(&mut self, plan: &pgarbor_plan::plan::Plan, cx: &mut ExecContext) -> Result<Vec<RowPosition>> {
+    /// Get the query of a cursor ready to run later, row by row: it keeps its snapshot, its command id if
+    /// it locks rows, and its table locks from now on.
+    pub(crate) fn suspend(&mut self, plan: &pgarbor_plan::plan::Plan, cx: &mut ExecContext) -> Result<()> {
         self.pin_snapshot(cx)?;
         let mut ex = Executor::new(&mut self.rt, cx);
-        // Only a query that locks rows marks them, which takes a command id.
         if self.locks_rows {
             ex.output_command()?;
         }
@@ -615,20 +782,21 @@ impl PlanStream {
         for node in std::iter::once(&plan.root).chain(subplans) {
             lock_tables(&mut ex, node)?;
         }
-        let mut tables = Vec::new();
-        self.root.positions(&mut tables);
-        self.positions = Some(vec![tables.clone()]);
-        Ok(tables)
+        Ok(())
     }
 
-    fn fetch_from_view(&mut self, cx: &mut ExecContext, max_rows: Option<usize>) -> Result<Vec<Row>> {
+    fn run_in_view(
+        &mut self,
+        cx: &mut ExecContext,
+        step: impl FnOnce(&mut PlanStream, &mut ExecContext) -> Result<Vec<Row>>,
+    ) -> Result<Vec<Row>> {
         // Without a view of its own a stream reads through the caller's, if any.
-        let Some(view) = self.view.clone() else { return self.fetch_rows(cx, max_rows) };
+        let Some(view) = self.view.clone() else { return step(self, cx) };
         let saved = cx.stmt.view.replace(view);
-        let out = self.fetch_rows(cx, max_rows);
+        let out = step(self, cx);
         cx.stmt.view = saved;
-        // A finished stream reads nothing more: stop collecting before-images for it.
-        if self.done || self.ran {
+        // A finished stream reads nothing more, unless it goes back: stop collecting before-images for it.
+        if (self.done && !self.both_ways) || self.ran {
             self.view = None;
         }
         out
@@ -642,17 +810,7 @@ impl PlanStream {
         if std::mem::take(&mut self.writes) {
             self.run_to_completion(cx)?;
         }
-        let PlanStream { root, rt, positions, .. } = self;
-        let mut note = |root: &dyn RowSource, first: bool| {
-            if let Some(noted) = positions.as_mut().filter(|n| !first || n.is_empty()) {
-                let mut now = Vec::new();
-                root.positions(&mut now);
-                noted.push(now);
-            }
-        };
-        if !self.ran {
-            note(root.as_ref(), true);
-        }
+        let PlanStream { root, rt, .. } = self;
         let mut ex = Executor::new(rt, cx);
         loop {
             if let Some(m) = max_rows {
@@ -661,12 +819,7 @@ impl PlanStream {
                 }
             }
             match root.next(&mut ex)? {
-                Some(r) => {
-                    if !self.ran {
-                        note(root.as_ref(), false);
-                    }
-                    out.push(r);
-                }
+                Some(r) => out.push(r),
                 None => {
                     self.done = true;
                     self.affected = root.affected_rows();

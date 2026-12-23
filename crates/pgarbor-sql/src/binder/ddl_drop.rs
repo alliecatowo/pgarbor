@@ -4,7 +4,7 @@
 //! `comment.c` (`CommentObject`), `user.c` (`DropOwnedObjects`, `ReassignOwnedObjects`),
 //! `dbcommands.c` (`dropdb`), `gram.y` (`DropStmt`).
 //!
-//! **DROP carries NAMES, not OIDs** (`BoundDrop { kind, targets: Vec<DropTarget>, if_exists, cascade }`):
+//! **DROP carries NAMES, not OIDs** (`BoundDrop { kind, targets: Vec<DropTarget>, if_exists, cascade, concurrently: false }`):
 //! the catalog's `CatalogTxn::drop_by_names` resolves them because NOTICE/ERROR wording depends on the
 //! lookup outcome. The binder only converts syntax:
 //! * `Statement::Drop { object_type, if_exists, names, cascade, restrict, purge, temporary, table }`:
@@ -231,7 +231,7 @@ fn routine_targets(b: &mut Binder, descs: &[FunctionDesc], if_exists: bool) -> R
 }
 
 fn drop_bound(kind: DropKind, targets: Vec<DropTarget>, if_exists: bool, cascade: bool) -> BoundStatement {
-    BoundStatement::Drop(Box::new(BoundDrop { kind, targets, if_exists, cascade }))
+    BoundStatement::Drop(Box::new(BoundDrop { kind, targets, if_exists, cascade, concurrently: false }))
 }
 
 /// `DROP DATABASE [IF EXISTS] name` (one name, no CASCADE/RESTRICT in PG's grammar).
@@ -381,7 +381,7 @@ pub fn bind_truncate(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement>
         let oid = truncate_target(env, &q, target.only)?;
         // Without ONLY the statement also truncates every inheritance and partition descendant
         // (PG `find_all_inheritors`), appended after the named table in tree order.
-        let members = if target.only { vec![oid] } else { env.snapshot().inheritance_tree(oid) };
+        let members = if target.only { vec![oid] } else { env.without_other_temp(env.snapshot().inheritance_tree(oid)) };
         for member in members {
             if !tables.contains(&member) {
                 tables.push(member);

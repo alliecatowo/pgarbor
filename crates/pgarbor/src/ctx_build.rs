@@ -35,7 +35,7 @@ use pgarbor_sql::printer::SqlPrinter;
 use pgarbor_common::time::{SystemTime, UNIX_EPOCH};
 
 use pgarbor_catalog::model::stats::RowsWritten;
-use pgarbor_catalog::{invalidation, CatalogEnv};
+use pgarbor_catalog::{invalidation, CatalogEnv, CatalogSnapshot};
 use pgarbor_common::{PgError, Result};
 use pgarbor_exec::{ExecContext, SessionEnv};
 use pgarbor_plan::inline::FunctionInlining;
@@ -112,14 +112,23 @@ impl Session {
         }
 
         // Utility / transaction-control statements take no snapshot (PG leaves FirstSnapshotSet
-        // alone, so `SET TRANSACTION` stays legal): reuse the last env instead of reading the catalog.
+        // alone, so `SET TRANSACTION` stays legal). PostgreSQL still looks names, owners and
+        // privileges up in the catalog as it is now, so an env is only reused while it is current.
         if self.txn.as_ref().is_some_and(|t| !t.has_snapshot()) {
             if let Some(env) = &self.env {
-                return Ok(env.clone());
+                // A transaction that wrote reads its own catalog: keep what it built.
+                if self.txn.as_ref().is_some_and(|t| t.has_written()) {
+                    return Ok(env.clone());
+                }
             }
-            // First statement of a fresh or reopened session: no cached env yet. Build one from a
-            // short read-only look at the branch head (no transaction snapshot is taken).
-            let (_, snap) = crate::bootstrap::read_catalog_in(&self.db, &self.branch_name(), self.database_oid)?;
+            // A short read-only look at the branch head (no transaction snapshot is taken).
+            let snap = self.committed_catalog()?;
+            if let Some(old) = &self.env {
+                if old.snapshot().ptr_eq(&snap) {
+                    return Ok(old.clone());
+                }
+            }
+            self.note_catalog_change(&snap);
             let sp = guc_derive::search_path(&self.guc)?;
             let env = CatalogEnv::new(snap, &sp, self.user_oid)?
                 .with_temp_namespace(self.temp_namespace_oid(), &sp)?
@@ -163,7 +172,7 @@ impl Session {
 
         // Until the transaction writes, its view of the catalog is the committed one.
         let committed = if self.txn.as_ref().is_some_and(|t| t.has_written()) {
-            crate::bootstrap::read_catalog_in(&self.db, &self.branch_name(), self.database_oid)?.1
+            self.committed_catalog()?
         } else {
             snap.clone()
         };
@@ -194,17 +203,24 @@ impl Session {
         }
 
         // Step 3b: rebuild. A changed snapshot marks the prepared statements for revalidation.
-        if let Some(old) = &self.env {
-            if !old.snapshot().ptr_eq(&snap) || !old.snapshot().reads_same_partitions(&snap) {
-                let inv = invalidation::diff(old.snapshot(), &snap);
-                if !inv.is_empty() {
-                    self.prepared.note_invalidation();
-                }
-            }
-        }
+        self.note_catalog_change(&snap);
         let env = CatalogEnv::new(snap, &sp, user)?.with_temp_namespace(self.temp_namespace_oid(), &sp)?.with_session(session_user, database).with_row_security(row_security).with_check_function_bodies(check_bodies).with_icu_validation_level(icu_validation).with_committed(Some(committed)).with_transaction_catalog(then, changed).with_printer(std::sync::Arc::new(SqlPrinter)).with_branch_catalogs(crate::table_at::catalogs(&self.db, &sp, self.user_oid, self.database_oid)).with_record_shapes(self.record_shapes.clone()).with_reads_role_oids(self.reads_role_oids);
         self.env = Some(env.clone());
         Ok(env)
+    }
+
+    /// The catalog of this session's database at the head of its branch.
+    pub(crate) fn committed_catalog(&self) -> Result<CatalogSnapshot> {
+        Ok(crate::bootstrap::read_catalog_in(&self.db, &self.branch_name(), self.database_oid)?.1)
+    }
+
+    /// Mark the prepared statements for revalidation when `snap` differs from the catalog of the last env.
+    fn note_catalog_change(&mut self, snap: &CatalogSnapshot) {
+        let Some(old) = &self.env else { return };
+        let changed = !old.snapshot().ptr_eq(snap) || !old.snapshot().reads_same_partitions(snap);
+        if changed && !invalidation::diff(old.snapshot(), snap).is_empty() {
+            self.prepared.note_invalidation();
+        }
     }
 
     /// Transaction start time as timestamptz us since 2000-01-01 (module docs).
@@ -257,7 +273,7 @@ impl Session {
     ) -> Result<PlanContext<'a>> {
         let mut options = guc_derive::plan_options(&self.guc)?;
         options.for_explain = for_explain;
-        if self.cursor_positions.is_some() {
+        if self.declaring.is_some() {
             options.cursor_fraction = guc_derive::cursor_fraction(&self.guc)?;
         }
         Ok(PlanContext { env, param_types, param_values, options, rows_written: self.txn.as_ref().map(rows_written_by), notices: Default::default(), functions: FunctionInlining::new(move || self.bind_context(env, Vec::new()).map(Into::into)) })
@@ -312,7 +328,7 @@ impl Session {
         let top_level = self.block == crate::txn_block::BlockState::Started;
 
         let (result, notices, catalog_changed, new_env) = {
-            let Session { txn, guc, rng, prepared, db, handle, listen, signatures, pending_notices, deferred, portals, mid_statement_commit, .. } = self;
+            let Session { txn, guc, rng, prepared, db, handle, listen, signatures, pending_notices, deferred, mid_statement_commit, .. } = self;
             let txn = txn
                 .as_mut()
                 .ok_or_else(|| PgError::internal("statement execution requested without a transaction"))?;
@@ -329,7 +345,6 @@ impl Session {
                 database_name,
                 in_block,
                 read_only,
-                cursors: portals.cursor_rows(),
             };
             let mut se = SessionEnv::new(env.clone(), io, &*guc, &services, &*rng, statement_ts, txn_ts);
             se.params = params;

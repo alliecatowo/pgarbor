@@ -9,7 +9,8 @@
 //!    a failed attempt would stay in the heap); success -> `Inserted`. Record the new rowid in
 //!    `state.touched`.
 //! 3. Conflict + `DoNothing` -> `Skipped` (not counted, no RETURNING row); under READ COMMITTED the row
-//!    is not locked.
+//!    is not locked. `DoUpdate` locks it as an UPDATE of the assigned columns would
+//!    ([`update_lock`]), so that a FOR KEY SHARE does not wait when no key column is assigned.
 //! 4. Conflict + `DoUpdate{assignments, where_}`:
 //!    * the conflicting row was already inserted/updated by THIS statement (`rowid` in
 //!      `state.touched`) -> `error::on_conflict_affects_row_twice()` (21000);
@@ -26,9 +27,9 @@
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_core::IsolationLevel;
 use pgarbor_plan::plan::{ConflictPlanAction, ConflictSpec};
-use pgarbor_sql::ir::BoundExpr;
+use pgarbor_sql::ir::{BoundExpr, ExprKind};
 use pgarbor_types::{Datum, TypeId};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use pgarbor_core::locks::LockMode;
 use crate::dml_insert;
@@ -47,6 +48,8 @@ pub struct ConflictState {
     /// Rows inserted or updated by the statement so far. Row ids are per table, and a partitioned
     /// target stores into several.
     pub touched: HashSet<(Oid, u64)>,
+    /// How DO UPDATE locks a row of each table it met.
+    pub(crate) locks: HashMap<Oid, LockMode>,
 }
 
 /// What happened to the proposed row.
@@ -74,11 +77,21 @@ pub fn insert_or_resolve(
     // so it propagates and the statement aborts. Retrying would find the entries this attempt already
     // wrote to the heap and to the other indexes, and would turn them into phantom rows.
     // DO NOTHING only needs to know that the row is there.
-    let lock_row = !matches!(conflict.action, ConflictPlanAction::DoNothing);
+    let lock = match &conflict.action {
+        ConflictPlanAction::DoNothing => None,
+        ConflictPlanAction::DoUpdate { assignments, .. } => Some(match state.locks.get(&td.oid) {
+            Some(mode) => *mode,
+            None => {
+                let mode = update_lock(ex, td, &leaf_columns(root, td, assignments));
+                state.locks.insert(td.oid, mode);
+                mode
+            }
+        }),
+    };
     // The row must be valid even when it will not be stored (PG `ExecInsert`: `ExecConstraints` first).
     dml_insert::check_new_row(ex, td, &full_row, pgarbor_sql::ir::WcoKind::RlsInsert)?;
-    if let Some(found) = index_maint::find_conflict(ex, td, &full_row, arbiters, lock_row)? {
-        return resolve_conflict(ex, td, root, conflict, &full_row, found, state);
+    if let Some(found) = index_maint::find_conflict(ex, td, &full_row, arbiters, lock)? {
+        return resolve_conflict(ex, td, root, conflict, &full_row, (found, lock.unwrap_or(LockMode::ForUpdate)), state);
     }
     let rowid = dml_insert::store_new_row(ex, td, &full_row)?;
     state.touched.insert((td.oid, rowid));
@@ -93,7 +106,7 @@ fn resolve_conflict(
     root: &TableDesc,
     conflict: &ConflictSpec,
     full_row: &[Datum],
-    found: ConflictRow,
+    (found, lock): (ConflictRow, LockMode),
     state: &mut ConflictState,
 ) -> Result<ConflictOutcome> {
     let (assignments, where_) = match &conflict.action {
@@ -117,7 +130,7 @@ fn resolve_conflict(
     // partition (`td`) need not share: evaluate in that layout and convert the result back.
     let target = partition::convert_row(td, root, &existing);
     // PG `ExecOnConflictLockRow`: the row is locked whether or not WHERE lets the update happen.
-    crate::rowstore::mark_locked(ex, td.oid, rowid, LockMode::ForUpdate)?;
+    crate::rowstore::mark_locked(ex, td.oid, rowid, lock)?;
     let mut eval_row = build_eval_row(&target, &partition::convert_row(td, root, full_row));
     let first = eval_row.len() as u32;
     let system: Vec<(u32, i16)> = (first..).zip(conflict.system.iter().copied()).collect();
@@ -138,15 +151,33 @@ fn resolve_conflict(
     // SET expressions use the target layout. `apply_update` computes the stored generated columns of the
     // leaf, once, after its BEFORE UPDATE triggers.
     let new_row = partition::convert_row(root, td, &new_row);
-    let modified: Vec<i16> = assignments.iter()
-        .filter_map(|(attnum, _)| root.cols.iter().find(|c| c.attnum == *attnum))
-        .filter_map(|c| td.col_by_name(&c.name).map(|leaf| leaf.attnum))
-        .collect();
+    let modified = leaf_columns(root, td, assignments);
     let Some(updated) = dml_update::apply_update(ex, td, rowid, &existing, new_row, Some(modified.as_slice()))? else {
         return Ok(ConflictOutcome::Skipped);
     };
     state.touched.insert((td.oid, rowid));
     Ok(ConflictOutcome::Updated { rowid, old: existing, row: updated })
+}
+
+/// The columns of `td` that `assignments` to columns of the INSERT target `root` change.
+fn leaf_columns(root: &TableDesc, td: &TableDesc, assignments: &[(i16, BoundExpr)]) -> Vec<i16> {
+    assignments
+        .iter()
+        .filter_map(|(attnum, _)| root.cols.iter().find(|c| c.attnum == *attnum))
+        .filter_map(|c| td.col_by_name(&c.name).map(|leaf| leaf.attnum))
+        .collect()
+}
+
+/// How DO UPDATE locks the row it is about to change (PG `ExecUpdateLockMode`): `ForUpdate` when a key column
+/// is among the `assigned` ones or the stored generated ones computed from them, whatever the new value is.
+fn update_lock(ex: &Executor, td: &TableDesc, assigned: &[i16]) -> LockMode {
+    // A BEFORE trigger may change any column, so every generated column counts.
+    let any = crate::triggers::has_row_before(ex.cx, td.oid, pgarbor_catalog::model::object::TriggerEvent::Update);
+    let reads = |e: &BoundExpr| {
+        e.any(&mut |e: &BoundExpr| matches!(e.kind, ExprKind::InputRef(slot) if assigned.iter().any(|c| i64::from(*c) == i64::from(slot) + 1)))
+    };
+    let changes = |c: i16| assigned.contains(&c) || td.stored_generated.iter().any(|(g, e)| *g == c && (any || reads(e)));
+    if td.key_columns().any(changes) { LockMode::ForUpdate } else { LockMode::ForNoKeyUpdate }
 }
 
 /// Evaluation row for DO UPDATE: `existing ++ excluded` (planner layout, plan.rs `ConflictPlanAction`).

@@ -63,14 +63,8 @@ pub struct Session {
     pub(crate) reads_role_oids: bool,
     pub(crate) prepared: PreparedStore,
     pub(crate) portals: PortalStore,
-    /// Set while DECLARE runs its query, which leaves the row positions here.
-    pub(crate) cursor_positions: Option<Vec<Vec<pgarbor_exec::runtime::RowPosition>>>,
-    /// Whether the plan of the last `DECLARE` query can also be read backwards.
-    pub(crate) cursor_backward: bool,
-    /// The cursor being declared is not `WITH HOLD` (`StatementState::lazy_cursor`).
-    pub(crate) cursor_lazy: bool,
-    /// The query of the cursor being declared, if it locks rows.
-    pub(crate) cursor_unfetched: Option<pgarbor_exec::cursors::Unfetched>,
+    /// Set while DECLARE opens its query.
+    pub(crate) declaring: Option<crate::portal::DeclaredQuery>,
     /// Set while a statement of a simple Query message runs: the results of the SELECTs that rules
     /// added to it. The extended protocol does not send those.
     pub(crate) rule_results: Option<Vec<crate::types::StatementResult>>,
@@ -247,6 +241,7 @@ impl Session {
         }
         self.closed = true;
         self.portals.clear();
+        pgarbor_exec::cursors::forget(self.session_key());
         pgarbor_exec::plpgsql::hook::forget_statements(self.pid());
         if let Some(t) = self.txn.take() {
             let _ = t.rollback();

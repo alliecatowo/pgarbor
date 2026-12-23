@@ -103,6 +103,7 @@ pub fn bind_statement_keeping(stmt: &RawStatement, ctx: &BindContext, lost: &mut
     b.overriding = stmt.overriding;
     b.cte_overriding = stmt.cte_overriding.clone();
     b.table_layout = stmt.table_layout.clone();
+    b.explained_cursor = stmt.explained_cursor;
     b.schema_elements = stmt.schema_elements.clone();
     b.storing_definition = super::plhook::is_storing(&stmt.source);
     classify::check_supported(&stmt.parsed, first_token(&stmt.text), Some(stmt.pos))?;
@@ -454,6 +455,7 @@ mod tests {
             cte_overriding: Vec::new(),
             table_layout: None,
             schema_elements: Vec::new(),
+            explained_cursor: None,
             text: sql.to_string(),
             byte_start: 0,
             byte_end: sql.len(),

@@ -27,8 +27,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Bound;
 
 use pgarbor_catalog::ddl::spec::IndexSpec;
-use pgarbor_catalog::model::IndexState;
-use pgarbor_catalog::{CatalogSnapshot, CatalogTxn, FollowUp};
+use pgarbor_catalog::model::{IndexState, ObjClass, ObjectAddress};
+use pgarbor_catalog::{CatalogSnapshot, CatalogTxn, DropBehavior, FollowUp};
+use pgarbor_sql::ir::BoundDrop;
 use pgarbor_common::kv::prefix_upper_bound;
 use pgarbor_common::{KvRead, Oid, PgError, Result};
 use pgarbor_core::locks::LockMode;
@@ -75,6 +76,38 @@ pub(crate) fn create(cx: &mut ExecContext, spec: &IndexSpec) -> Result<ExecResul
     });
     held.release(cx).and(built)?;
     done()
+}
+
+/// DROP INDEX CONCURRENTLY (PG `index_drop` with `concurrent`): the index stops being planned with,
+/// then stops being written, and goes once nobody can be using it.
+pub(crate) fn drop_index(cx: &mut ExecContext, table: Oid, index: Oid, d: &BoundDrop) -> Result<()> {
+    // What forbids the drop is reported before the index is touched.
+    let address = ObjectAddress { class: ObjClass::Relation, oid: index, sub_id: 0 };
+    pgarbor_catalog::drop::plan_drop(&cx.se.env, &[address], DropBehavior::Restrict)?;
+    let mut held = SessionLocks::default();
+    let dropped = drop_under(cx, table, index, d, &mut held);
+    held.release(cx).and(dropped)
+}
+
+fn drop_under(cx: &mut ExecContext, table: Oid, index: Oid, d: &BoundDrop, held: &mut SessionLocks) -> Result<()> {
+    held.lock(cx, table)?;
+    held.lock(cx, index)?;
+    change_catalog(cx, |ddl| ddl.set_index_valid(index, false))?;
+    next_transaction(cx, true)?;
+    wait_for_lockers(cx, table, LockMode::AccessExclusive)?;
+    change_catalog(cx, |ddl| ddl.set_index_state(index, IndexState::Dead))?;
+    next_transaction(cx, true)?;
+    wait_for_lockers(cx, table, LockMode::AccessExclusive)?;
+    rel_locks::lock_relation(cx, table, LockMode::ShareUpdateExclusive)?;
+    let outcome = loop {
+        cx.txn.check_interrupts()?;
+        match cx.txn.lock_ddl() {
+            Ok(()) => break run_ddl(cx, |ddl| ddl.drop_by_names(d.kind, &d.targets, d.if_exists, DropBehavior::Restrict))?.1,
+            Err(e) if is_catalog_retry(&e) => refresh(cx)?,
+            Err(e) => return Err(e),
+        }
+    };
+    run_followups(cx, &outcome.follow_ups, None, &[])
 }
 
 /// REINDEX CONCURRENTLY of the indexes `indexes` of one table. Their copies take their place, and an

@@ -702,9 +702,9 @@ pub struct IndexProbe {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ProbeTest {
     /// `key OP value`.
-    Op { strategy: i16, value: BoundExpr },
+    Op { op: OpRef, strategy: i16, value: BoundExpr },
     /// `key OP ANY (array)`: the value is the array.
-    AnyOf { strategy: i16, values: BoundExpr },
+    AnyOf { op: OpRef, strategy: i16, values: BoundExpr },
     /// `key IS NULL` (true) / `key IS NOT NULL` (false).
     Null(bool),
 }

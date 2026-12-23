@@ -787,6 +787,8 @@ pub struct BoundDrop {
     pub targets: Vec<DropTarget>,
     pub if_exists: bool,
     pub cascade: bool,
+    /// `DROP INDEX CONCURRENTLY`; the session sets it (the binder never sees the keyword).
+    pub concurrently: bool,
 }
 
 /// CREATE DATABASE (PGArbor databases are catalog rows; a single container hosts `postgres`).
@@ -1009,6 +1011,13 @@ pub enum ExplainSerialize {
     Binary,
 }
 
+/// How the query of an explained `DECLARE` is planned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CursorPlan {
+    /// `SCROLL` was given: the plan must be able to go backwards.
+    pub scroll: bool,
+}
+
 /// EXPLAIN options (PG defaults: COSTS on, others off).
 // CONTRACT
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1027,12 +1036,15 @@ pub struct ExplainOptions {
     /// The first `$n` the explained statement mentions (number, position), unless GENERIC_PLAN was
     /// given: the session refuses it when no value was bound for it.
     pub unbound_param: Option<(u32, Option<u32>)>,
+    /// The statement is `DECLARE CURSOR`; what is explained is its query.
+    pub cursor: Option<CursorPlan>,
 }
 
 impl Default for ExplainOptions {
     fn default() -> ExplainOptions {
         ExplainOptions {
             unbound_param: None,
+            cursor: None,
             analyze: false,
             verbose: false,
             costs: true,

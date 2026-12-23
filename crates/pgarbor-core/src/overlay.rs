@@ -91,8 +91,8 @@ pub struct Overlay {
     views: Vec<Weak<Mutex<BeforeImages>>>,
     /// Sum of key + value lengths currently in `map` (diagnostics / memory limits).
     pub(crate) bytes: usize,
-    /// How often `map` was changed, undone changes included.
-    changes: u64,
+    /// Writes ever made, rolled-back ones too.
+    pub(crate) writes: u64,
 }
 
 impl Overlay {
@@ -104,10 +104,6 @@ impl Overlay {
     }
     pub fn is_empty(&self) -> bool {
         self.map.is_empty()
-    }
-    /// Goes up with every change, so the same number twice means that nothing was written in between.
-    pub fn changes(&self) -> u64 {
-        self.changes
     }
     pub fn bytes(&self) -> usize {
         self.bytes
@@ -204,7 +200,7 @@ impl Overlay {
     /// Replace the entry for `key` (`None` = tombstone) and keep `bytes` consistent.
     /// Returns the previous entry in `UndoRecord::prev` form.
     fn write_entry(&mut self, key: &[u8], value: Option<Vec<u8>>) -> Option<Option<Vec<u8>>> {
-        self.changes += 1;
+        self.writes += 1;
         let new_size = key.len() + value.as_ref().map_or(0, |v| v.len());
         if let Some(slot) = self.map.get_mut(key) {
             let old_size = key.len() + slot.as_ref().map_or(0, |v| v.len());
@@ -218,7 +214,6 @@ impl Overlay {
 
     /// Remove the entry for `key` entirely (restoring "absent"), keeping `bytes` consistent.
     fn remove_entry(&mut self, key: &[u8]) {
-        self.changes += 1;
         if let Some(old) = self.map.remove(key) {
             self.bytes -= key.len() + old.as_ref().map_or(0, |v| v.len());
         }
@@ -325,7 +320,6 @@ impl Overlay {
 
     /// Drop everything (rollback).
     pub fn clear(&mut self) {
-        self.changes += 1;
         if !self.views.is_empty() {
             let keys: Vec<Vec<u8>> = self.map.keys().cloned().collect();
             for key in keys {

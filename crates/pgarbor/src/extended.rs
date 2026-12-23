@@ -155,7 +155,7 @@ impl Session {
                 "current transaction is aborted, commands ignored until end of transaction block",
             ));
         }
-        if !portal.is_empty() && self.portals.name_taken(portal) {
+        if !portal.is_empty() && self.name_taken(portal) {
             return Err(PgError::new(SqlState(*b"42P03"), format!("cursor \"{portal}\" already exists")));
         }
 

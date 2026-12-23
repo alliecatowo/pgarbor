@@ -290,3 +290,203 @@ fn a_procedure_goes_on_after_a_catalog_change_between_its_transactions() {
         (1, T_ROWS, "1|11|7; 4|14|7; 5|15|7; 101|0|7; 104|0|7; 105|0|7"),
     ]);
 }
+
+/// Routines that wait for session 1 between two reads.
+const WAITING_ROUTINES: &str = "CREATE TABLE t(id int primary key, v int); INSERT INTO t VALUES (1,1),(4,4);
+    CREATE FUNCTION f() RETURNS text LANGUAGE plpgsql AS $$ DECLARE a int; BEGIN SELECT count(*) INTO a FROM t;
+        PERFORM pg_advisory_lock(7); PERFORM pg_advisory_unlock(7); RETURN a || ' ' || (SELECT count(*) FROM t); END $$;
+    CREATE FUNCTION g() RETURNS text LANGUAGE plpgsql STABLE AS $$ DECLARE a int; BEGIN SELECT count(*) INTO a FROM t;
+        PERFORM pg_advisory_lock(7); PERFORM pg_advisory_unlock(7); RETURN a || ' ' || (SELECT count(*) FROM t); END $$;
+    CREATE FUNCTION h() RETURNS bigint LANGUAGE sql AS $$ SELECT pg_advisory_lock(7); SELECT pg_advisory_unlock(7);
+        SELECT count(*) FROM t $$";
+
+#[test]
+fn every_statement_of_a_volatile_routine_reads_what_is_committed_by_then() {
+    run(WAITING_ROUTINES, &[
+        (1, "SELECT 1 FROM pg_advisory_lock(7)", "1"),
+        (2, "SELECT f() || ', ' || (SELECT count(*) FROM t)", WAITS),
+        (1, "INSERT INTO t VALUES (5,5)", ""),
+        (1, "SELECT pg_advisory_unlock(7)", "t"),
+        // The calling statement keeps its own snapshot.
+        (2, "", "2 3, 2"),
+        (1, "SELECT 1 FROM pg_advisory_lock(7)", "1"),
+        (2, "SELECT h()", WAITS),
+        (1, "INSERT INTO t VALUES (6,6)", ""),
+        (1, "SELECT pg_advisory_unlock(7)", "t"),
+        (2, "", "4"),
+        (1, "SELECT 1 FROM pg_advisory_lock(7)", "1"),
+        (2, "SELECT g()", WAITS),
+        (1, "INSERT INTO t VALUES (7,7)", ""),
+        (1, "SELECT pg_advisory_unlock(7)", "t"),
+        (2, "", "4 4"),
+        (1, "SELECT 1 FROM pg_advisory_lock(7)", "1"),
+        (2, "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT f()", WAITS),
+        (1, "INSERT INTO t VALUES (8,8)", ""),
+        (1, "SELECT pg_advisory_unlock(7)", "t"),
+        (2, "", "5 5"),
+    ]);
+}
+
+#[test]
+fn a_routine_uses_tables_created_and_changed_while_it_waited() {
+    run("CREATE TABLE t(id int primary key, v int); INSERT INTO t VALUES (1,1)", &[
+        (1, "SELECT 1 FROM pg_advisory_lock(7)", "1"),
+        (2, "DO $$ BEGIN COMMIT; PERFORM pg_advisory_lock(7); INSERT INTO made VALUES (1); UPDATE t SET w = 2; END $$", WAITS),
+        (1, "CREATE TABLE made(a int); ALTER TABLE t ADD w int", ""),
+        (1, "SELECT pg_advisory_unlock(7)", "t"),
+        (2, "", ""),
+        (1, "SELECT a, id, v, w FROM made, t", "1|1|1|2"),
+        // The table lock is waited for by the statement itself, after a COMMIT that cannot be repeated.
+        (1, "BEGIN; ALTER TABLE t DROP v", ""),
+        (2, "DO $$ BEGIN COMMIT; INSERT INTO made VALUES (2); COMMIT; INSERT INTO t VALUES (2, 3); END $$", WAITS),
+        (1, "COMMIT", ""),
+        (2, "", ""),
+        (1, "SELECT (SELECT count(*) FROM made), id, w FROM t WHERE id = 2", "2|2|3"),
+    ]);
+}
+
+#[test]
+fn looking_a_unique_key_up_to_write_it_is_no_read() {
+    const SETUP: &str = "CREATE TABLE invoice(year int, number int, PRIMARY KEY (year, number));
+        INSERT INTO invoice VALUES (2016,1),(2016,2)";
+    const LAST: &str = "SELECT max(number) FROM invoice WHERE year = 2016";
+    const BEGIN: &str = "BEGIN ISOLATION LEVEL SERIALIZABLE";
+    const INSERT: &str = "INSERT INTO invoice VALUES (2016,3)";
+    // Session 1 only writes, so session 2 can be the one that ran first: its key is just taken.
+    run(SETUP, &[
+        (1, BEGIN, ""),
+        (2, BEGIN, ""),
+        (2, LAST, "2"),
+        (1, INSERT, ""),
+        (2, INSERT, WAITS),
+        (1, "COMMIT", ""),
+        (2, "", "23505 duplicate key value violates unique constraint \"invoice_pkey\""),
+    ]);
+    // With both reading first neither order explains the result.
+    run(SETUP, &[
+        (1, BEGIN, ""),
+        (2, BEGIN, ""),
+        (1, LAST, "2"),
+        (2, LAST, "2"),
+        (1, INSERT, ""),
+        (2, INSERT, WAITS),
+        (1, "COMMIT", ""),
+        (2, "", "40001 could not serialize access due to read/write dependencies among transactions"),
+    ]);
+}
+
+const POINTS: &str = "CREATE TABLE g(id int, p point); CREATE INDEX ON g USING gist(p);
+    INSERT INTO g SELECT n, point(n*10,n*10) FROM generate_series(1,2000) n; INSERT INTO g VALUES (0, NULL)";
+const ITEMS: &str = "CREATE TABLE g(a int[]); INSERT INTO g SELECT array[n % 800] FROM generate_series(1,8000) n;
+    CREATE INDEX gi ON g USING gin(a)";
+const SERIAL: &str = "BEGIN ISOLATION LEVEL SERIALIZABLE; SET LOCAL enable_seqscan = off";
+const PIVOT: &str = "40001 could not serialize access due to read/write dependencies among transactions";
+
+#[test]
+fn gist_searches_and_keys_that_are_apart_do_not_conflict() {
+    run(POINTS, &[
+        (1, SERIAL, ""),
+        (2, SERIAL, ""),
+        (1, "SELECT count(*) FROM g WHERE p >> point(19950,0)", "5"),
+        (2, "SELECT count(*) FROM g WHERE p << point(50,0)", "4"),
+        (1, "INSERT INTO g VALUES (30, point(30000,30000))", ""),
+        (2, "INSERT INTO g VALUES (31, point(10,10))", ""),
+        (1, "COMMIT", ""),
+        (2, "COMMIT", ""),
+    ]);
+}
+
+#[test]
+fn a_gist_search_conflicts_with_a_key_stored_before_it() {
+    run(POINTS, &[
+        (1, SERIAL, ""),
+        (2, SERIAL, ""),
+        (1, "INSERT INTO g VALUES (30, point(20,20))", ""),
+        (2, "SELECT count(*) FROM g WHERE p << point(50,0)", "4"),
+        (1, "SELECT count(*) FROM g WHERE p >> point(19950,0)", "5"),
+        (2, "INSERT INTO g VALUES (31, point(50000,50000))", ""),
+        (1, "COMMIT", ""),
+        (2, "COMMIT", PIVOT),
+    ]);
+}
+
+#[test]
+fn a_gist_search_reads_only_the_rows_it_finds() {
+    run(POINTS, &[
+        (1, SERIAL, ""),
+        (2, SERIAL, ""),
+        (1, "SELECT count(*) FROM g WHERE p << point(30,0)", "2"),
+        (2, "SELECT count(*) FROM g WHERE p >> point(19980,0)", "2"),
+        (1, "UPDATE g SET id = 0 WHERE p ~= point(19990,19990)", ""),
+        (2, "UPDATE g SET id = 0 WHERE p ~= point(5000,5000)", ""),
+        (1, "COMMIT", ""),
+        (2, "COMMIT", ""),
+    ]);
+}
+
+#[test]
+fn gist_searches_for_null_and_by_containment_conflict() {
+    run(POINTS, &[
+        (1, SERIAL, ""),
+        (2, SERIAL, ""),
+        (1, "SELECT count(*) FROM g WHERE p IS NULL", "1"),
+        (2, "SELECT count(*) FROM g WHERE p <@ box(point(19950,19950),point(19990,19990))", "5"),
+        (1, "INSERT INTO g VALUES (1,point(19960,19960))", ""),
+        (2, "INSERT INTO g VALUES (2,NULL)", ""),
+        (1, "COMMIT", ""),
+        (2, "COMMIT", PIVOT),
+    ]);
+}
+
+#[test]
+fn an_spgist_search_conflicts_with_keys_it_would_find() {
+    run(&POINTS.replace("gist", "spgist"), &[
+        (1, SERIAL, ""),
+        (2, SERIAL, ""),
+        (1, "SELECT count(*) FROM g WHERE p >> point(19950,0)", "5"),
+        (2, "SELECT count(*) FROM g WHERE p << point(50,0)", "4"),
+        (1, "INSERT INTO g VALUES (30, point(10,10))", ""),
+        (2, "INSERT INTO g VALUES (31, point(30000,30000))", ""),
+        (1, "COMMIT", ""),
+        (2, "COMMIT", PIVOT),
+    ]);
+}
+
+#[test]
+fn a_key_stored_after_the_conflicting_commit_fails_at_once() {
+    run(POINTS, &[
+        (1, SERIAL, ""),
+        (2, SERIAL, ""),
+        (1, "SELECT count(*) FROM g WHERE p >> point(19950,0)", "5"),
+        (2, "SELECT count(*) FROM g WHERE p << point(50,0)", "4"),
+        (1, "INSERT INTO g VALUES (30, point(10,10))", ""),
+        (1, "COMMIT", ""),
+        (2, "INSERT INTO g VALUES (31, point(30000,30000))", PIVOT),
+        (2, "COMMIT", ""),
+    ]);
+}
+
+#[test]
+fn every_gin_search_reads_the_pending_list() {
+    // With `fastupdate` a new row may hold any item until the list is merged.
+    run(ITEMS, &[
+        (1, SERIAL, ""),
+        (2, SERIAL, ""),
+        (1, "SELECT count(*) FROM g WHERE a @> array[2]", "10"),
+        (2, "SELECT count(*) FROM g WHERE a @> array[3]", "10"),
+        (1, "INSERT INTO g VALUES (array[500])", ""),
+        (2, "INSERT INTO g VALUES (array[600])", ""),
+        (1, "COMMIT", ""),
+        (2, "COMMIT", PIVOT),
+    ]);
+    run(&format!("{ITEMS}; ALTER INDEX gi SET (fastupdate = off)"), &[
+        (1, SERIAL, ""),
+        (2, SERIAL, ""),
+        (1, "SELECT count(*) FROM g WHERE a @> array[2]", "10"),
+        (2, "SELECT count(*) FROM g WHERE a @> array[3]", "10"),
+        (1, "INSERT INTO g VALUES (array[900])", ""),
+        (2, "INSERT INTO g VALUES (array[901])", ""),
+        (1, "COMMIT", ""),
+        (2, "COMMIT", ""),
+    ]);
+}

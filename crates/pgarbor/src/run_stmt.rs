@@ -355,7 +355,7 @@ impl Session {
             self.refresh_env()?;
             self.bind_statement(raw, &params.types)?
         };
-        let BindOutput { statement, param_types, notices: bind_notices, views, .. } = bound;
+        let BindOutput { mut statement, param_types, notices: bind_notices, views, .. } = bound;
         notices.extend(bind_notices);
         if let BoundStatement::Explain(explain) = &statement {
             if let Some((n, position)) = explain.options.unbound_param {
@@ -369,9 +369,10 @@ impl Session {
         }
         self.lock_views(&views)?;
 
-        if let BoundStatement::Drop(drop) = &statement {
+        if let BoundStatement::Drop(drop) = &mut statement {
             if raw.drops_index_concurrently()? {
                 self.reject_concurrent_partitioned_drop(drop)?;
+                drop.concurrently = true;
             }
         }
 
@@ -498,17 +499,13 @@ impl Session {
             earlier.append(&mut self.pending_notices);
         }
         let mut channel = self.copy_channel.take();
-        let for_cursor = self.cursor_positions.is_some();
-        let lazy_cursor = for_cursor && std::mem::take(&mut self.cursor_lazy);
-        if for_cursor {
-            self.cursor_backward = plan.as_ref().is_some_and(|p| p.root.supports_backward_scan());
-        }
-        let (mut positions, mut unfetched) = (Vec::new(), None);
+        let for_cursor = self.declaring.is_some();
+        let backward = plan.as_ref().is_some_and(|p| p.root.supports_backward_scan());
+        let mut source = None;
         let takes_rows = self.rule_results.is_some() && matches!(statement, BoundStatement::Rewritten(_));
         let mut rule_rows = takes_rows.then(Vec::new);
         let executed = self.with_exec(command, &env, values, types.clone(), |cx| {
             cx.stmt.for_cursor = for_cursor;
-            cx.stmt.lazy_cursor = lazy_cursor;
             cx.stmt.rule_rows = rule_rows.take();
             cx.stmt.generic_plan = generic_explain;
             cx.se.notices.borrow_mut().append(&mut earlier);
@@ -516,15 +513,10 @@ impl Session {
                 Some(chan) => execute_with_channel(&statement, plan.as_ref(), cx, chan),
                 None => execute_with_channel(&statement, plan.as_ref(), cx, &mut NoCopyChannel),
             };
-            positions = std::mem::take(&mut cx.stmt.positions);
-            unfetched = cx.stmt.unfetched.take();
+            source = cx.stmt.cursor_source.take();
             rule_rows = cx.stmt.rule_rows.take();
             result
         });
-        if for_cursor {
-            self.cursor_unfetched = unfetched;
-            self.cursor_positions = Some(positions);
-        }
         // Put the COPY channel back on success and on error alike.
         self.copy_channel = channel;
         notices.append(&mut earlier);
@@ -537,6 +529,9 @@ impl Session {
             ExecResult::Command { tag } => Ok(StatementResult::Command { tag }),
             ExecResult::Rows { desc, rows, tag } => {
                 let columns = self.column_infos(&env, &desc)?;
+                if for_cursor {
+                    self.declaring = Some(crate::portal::DeclaredQuery { columns: desc, source, backward });
+                }
                 Ok(StatementResult::Rows { columns, rows, tag })
             }
         }
@@ -574,7 +569,7 @@ impl Session {
             let mut attempt = 0;
             loop {
                 attempt += 1;
-                if own_transactions {
+                if own_transactions || attempt > 1 {
                     self.ensure_txn()?;
                     let txn = self.live_txn()?;
                     txn.set_limits(limits);
@@ -586,8 +581,9 @@ impl Session {
                         notices.extend(side.notices);
                         break;
                     }
-                    // Only this relation is redone: the ones before it are committed.
-                    Err(e) if own_transactions && attempt < MAX_CATALOG_ATTEMPTS && is_catalog_retry(&e) && self.read_committed() => {
+                    // Only this relation is redone: the ones before it are committed. The name is not looked up again
+                    // either: a relation dropped while its lock was waited for is skipped with a warning.
+                    Err(e) if attempt < MAX_CATALOG_ATTEMPTS && is_catalog_retry(&e) && self.read_committed() => {
                         self.end_transaction(false)?;
                     }
                     Err(e) => return Err(e),

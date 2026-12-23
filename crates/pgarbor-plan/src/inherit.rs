@@ -183,7 +183,7 @@ fn expand(st: &mut PlannerState, rel: &Relation, rt: u32, quals: &[BoundExpr], p
             }
         }
     } else {
-        tables.extend(snap.inheritance_tree(rel.oid).into_iter().enumerate());
+        tables.extend(st.ctx.env.without_other_temp(snap.inheritance_tree(rel.oid)).into_iter().enumerate());
     }
     let mut out = Vec::with_capacity(tables.len());
     for (place, table) in tables {

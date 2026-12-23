@@ -195,6 +195,21 @@ pub struct ScanCounters {
     pub storage: Option<Space>,
     /// The cache of a `Memoize` node.
     pub cache: Option<CacheReport>,
+    /// What a `MERGE` did with the rows of its input (`Tuples`).
+    pub merge_tuples: Option<MergeTuples>,
+}
+
+/// The input rows of a `MERGE` by what became of them.
+// CONTRACT
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MergeTuples {
+    pub inserted: u64,
+    pub updated: u64,
+    pub deleted: u64,
+    pub skipped: u64,
+    /// Input rows that stopped joining under a concurrent update and ran both NOT MATCHED actions:
+    /// PG counts each once more among the rows of the join (`ExecMergeMatched`).
+    pub split: u64,
 }
 
 /// What a `Memoize` node did.
@@ -771,6 +786,10 @@ impl<'a> Builder<'a> {
                 children.push(self.build_node(kid, child_rel, None)?);
             }
         }
+        let split = actual.and_then(|a| a.scan.merge_tuples).map_or(0, |m| m.split);
+        if let Some(input) = children.first_mut().and_then(|c| c.actual.as_mut()) {
+            input.rows += split as f64;
+        }
         children.extend(sub_blocks);
         let mut members = Vec::new();
         if let NodeKind::ModifyTable(m) = &node.kind {
@@ -1234,6 +1253,17 @@ fn with_removed_by_filter(props: &[Prop], actual: Option<NodeActual>, text: bool
     }
     let Some(actual) = actual else { return out };
     let int = int_prop;
+    if let Some(m) = actual.scan.merge_tuples {
+        // PG `show_modifytable_info`: the text line names only the counts that are not zero.
+        let counts = [("Inserted", m.inserted), ("Updated", m.updated), ("Deleted", m.deleted), ("Skipped", m.skipped)];
+        if !text {
+            out.extend(counts.iter().map(|(name, n)| int(&format!("Tuples {name}"), *n)));
+        } else if counts.iter().any(|(_, n)| *n > 0) {
+            let shown = counts.iter().filter(|(_, n)| *n > 0).map(|(name, n)| format!("{}={n}", name.to_lowercase()));
+            let value = PropValue::Text(shown.collect::<Vec<_>>().join(" "));
+            out.push(Prop { key: "Tuples".to_string(), value });
+        }
+    }
     if let Some(total) = actual.scan.removed_by_recheck.filter(|n| !text || *n > 0) {
         if let Some(pos) = props.iter().position(|p| p.key == "Recheck Cond" || p.key == "Index Cond") {
             let per_loop = (total as f64 / actual.loops.max(1) as f64).round_ties_even() as u64;

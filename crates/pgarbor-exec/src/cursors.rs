@@ -1,174 +1,419 @@
-//! Cursors (portals opened by SQL `DECLARE` or PL/pgSQL `OPEN`), shared by both so a refcursor returned
-//! from a function can be fetched with SQL `FETCH`. Results are materialized when the cursor opens, but for a
-//! query that locks rows ([`Unfetched`]); positioning follows PG `PortalRunFetch` / `PortalRunSelect` exactly (`atStart` / `atEnd` / current
-//! row), including the NO SCROLL rule (`cursor can only scan forward`, 55000).
+//! The cursors of a session (PG portals), opened by SQL `DECLARE` or PL/pgSQL `OPEN` and by the PL/pgSQL loops over a
+//! query. Both languages share them: SQL can `FETCH` from a refcursor a function returned.
 //!
-//! The registry is per backend (`EngineServices::backend_pid`). A cursor belongs to the transaction
-//! that opened it: a non-holdable cursor is invisible (and dropped) once another transaction is
-//! current; the session additionally calls [`end_transaction`] so an aborted transaction drops the
-//! holdable cursors it created.
-use std::cell::{Cell, RefCell};
+//! A cursor runs its query only as far as it has been read. It checked the rights of the role that opened it and took
+//! the row security policies of that role, and it keeps the snapshot of that moment; but each FETCH evaluates the
+//! query under the role and the settings of its own moment, so `current_user` in a policy means the role that
+//! fetches. Going back evaluates the rows anew too. The movements follow PG `PortalRunFetch` and `PortalRunSelect`
+//! (`atStart`, `atEnd`, `portalPos`), including the NO SCROLL rule (`cursor can only scan forward`, 55000).
+//!
+//! The registry is per session (`EngineServices::session_key`). A cursor belongs to the transaction that opened it,
+//! unless it is held: then all its rows have been read, and it uses no table any more.
+use std::cell::RefCell;
 use std::collections::HashMap;
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 
 use pgarbor_catalog::session::CursorRow;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
-use pgarbor_plan::plan::ColumnDesc;
+use pgarbor_plan::plan::{ColumnDesc, Plan};
 use pgarbor_sql::ir::{BoundExpr, ExprKind};
 use pgarbor_types::{Datum, TypeId};
 
-use crate::context::ExecContext;
-use crate::runtime::{Executor, PlanStream, Row, RowPosition};
+use crate::context::{ExecContext, SessionKey};
+use crate::runtime::{Executor, PlanStream, Row, RowPosition, Walk};
 
 /// `FETCH_ALL`.
 pub const ALL: i64 = i64::MAX;
 
-#[derive(Clone, Debug)]
+/// Rows a MOVE reads at a time.
+const MOVE_BATCH: usize = 1000;
+
+#[derive(Debug)]
 pub struct Portal {
     pub name: String,
     pub columns: Vec<ColumnDesc>,
-    pub rows: Vec<Vec<Datum>>,
-    /// Current row, 1-based; 0 = before the first row, `rows.len() + 1` = after the last.
-    pub cur: usize,
-    pub no_scroll: bool,
-    pub scroll: bool,
+    /// The cursor can go back: it was declared so, or its plan can and nothing was said.
+    scroll: bool,
+    /// Declared WITH HOLD.
     pub holdable: bool,
     pub binary: bool,
     /// Transaction that created the cursor.
     pub txn_id: u64,
-    /// A running FOR loop reads it: it outlives a COMMIT or ROLLBACK in the loop (PG `PinPortal`).
+    /// A running FOR loop reads it (PG `PinPortal`): it is held when a procedure ends the transaction in the loop.
     pub pinned: bool,
     /// How many savepoints and exception blocks were open when it was created: rolling one back closes it.
-    pub level: usize,
-    /// Carried past the transaction that created it, where `WHERE CURRENT OF` cannot use it.
-    pub held: bool,
+    level: usize,
     /// Source text (`pg_cursors.statement`).
     pub statement: String,
     /// `pg_cursors.creation_time`.
     pub creation_ts: i64,
-    pub positions: Rc<CursorPositions>,
-    /// What follows `rows`, shared by the copies of the portal.
-    pub rest: Rc<RefCell<Rest>>,
+    /// All its rows have been read, and it outlives the transaction that opened it.
+    held: bool,
+    place: Place,
+    /// Its query is a SELECT that changes nothing (PG `PORTAL_ONE_SELECT`).
+    selects: bool,
+    /// The table rows behind the current row, for `WHERE CURRENT OF`.
+    under: Vec<RowPosition>,
+    /// Apart from the rest, for the query may use this registry while it runs.
+    source: Rc<RefCell<Source>>,
 }
 
-/// The query of a cursor with a locking clause. PostgreSQL locks its rows as they are fetched: until then
-/// others may lock, change or delete them, and a row its own transaction rewrites is passed over. So the
-/// query runs only as far as the cursor has been read. Such a cursor cannot go back or be held.
-pub struct Unfetched {
+/// Where a cursor stands (PG `atStart`, `atEnd`, `portalPos`).
+#[derive(Clone, Copy, Debug)]
+struct Place {
+    at_start: bool,
+    at_end: bool,
+    /// Rows up to the current one.
+    pos: u64,
+}
+
+/// What a cursor reads its rows from.
+#[derive(Debug)]
+pub enum Source {
+    Query(Query),
+    /// A query that changes data. The first FETCH starts it and runs all of it (PG `PORTAL_ONE_RETURNING`,
+    /// `PORTAL_ONE_MOD_WITH`).
+    Unstarted { plan: Box<Plan>, params: Params },
+    /// Rows that have all been read (PG `holdStore`).
+    Rows { rows: Vec<Row>, walk: Walk },
+    /// PG `PORTAL_ACTIVE`: a FETCH is running it.
+    Running,
+    /// PG `PORTAL_FAILED`.
+    Failed,
+}
+
+/// The query of an open cursor. The rows of a locking clause are locked as they are fetched too: until then others
+/// may lock, change or delete them, and a row its own transaction rewrites is passed over.
+pub struct Query {
     stream: PlanStream,
-    params: Vec<Datum>,
-    param_types: Vec<TypeId>,
+    params: Params,
 }
 
-impl std::fmt::Debug for Unfetched {
+/// The parameter values a query was opened with.
+#[derive(Clone, Debug)]
+pub struct Params {
+    values: Vec<Datum>,
+    types: Vec<TypeId>,
+}
+
+impl std::fmt::Debug for Query {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Unfetched").field("returned", &self.stream.rows_returned()).finish_non_exhaustive()
+        f.debug_struct("Query").field("returned", &self.stream.rows_returned()).finish_non_exhaustive()
     }
 }
 
-impl Unfetched {
-    /// The query as `cx` was about to run it.
-    pub(crate) fn new(stream: PlanStream, cx: &ExecContext) -> Unfetched {
-        Unfetched { stream, params: cx.se.params.clone(), param_types: cx.se.param_types.clone() }
+impl Params {
+    fn of(cx: &ExecContext) -> Params {
+        Params { values: cx.se.params.clone(), types: cx.se.param_types.clone() }
     }
 
-    /// The next `n` rows (`usize::MAX` = all) and their positions.
-    fn next(&mut self, cx: &mut ExecContext, n: usize) -> Result<Fetched> {
-        std::mem::swap(&mut cx.se.params, &mut self.params);
-        std::mem::swap(&mut cx.se.param_types, &mut self.param_types);
-        let rows = self.stream.fetch(cx, (n != usize::MAX).then_some(n));
-        std::mem::swap(&mut cx.se.params, &mut self.params);
-        std::mem::swap(&mut cx.se.param_types, &mut self.param_types);
-        // The first entry stays: it stands for the state before the first row.
-        let positions = self.stream.positions.as_mut().map(|p| p.split_off(p.len().min(1))).unwrap_or_default();
-        Ok(Fetched { rows: rows?, positions })
+    /// Run `f` with these parameters.
+    fn during<T>(&mut self, cx: &mut ExecContext, f: impl FnOnce(&mut ExecContext) -> Result<T>) -> Result<T> {
+        std::mem::swap(&mut cx.se.params, &mut self.values);
+        std::mem::swap(&mut cx.se.param_types, &mut self.types);
+        let out = f(cx);
+        std::mem::swap(&mut cx.se.params, &mut self.values);
+        std::mem::swap(&mut cx.se.param_types, &mut self.types);
+        out
     }
 }
 
-/// Rows a cursor's query gave, and the table rows behind each.
-#[derive(Debug, Default)]
-pub struct Fetched {
-    pub rows: Vec<Row>,
-    pub positions: Vec<Vec<RowPosition>>,
+fn whole(max_rows: Option<u64>) -> Option<usize> {
+    max_rows.map(|n| usize::try_from(n).unwrap_or(usize::MAX))
 }
 
-/// What a cursor has still to read.
-#[derive(Debug, Default)]
-pub enum Rest {
-    #[default]
-    Nothing,
-    Query(Unfetched),
-    /// The query failed, or is running (PG `PORTAL_FAILED`, `PORTAL_ACTIVE`).
-    Unusable,
-}
-
-impl Rest {
-    pub fn new(query: Option<Unfetched>) -> Rest {
-        query.map_or(Rest::Nothing, Rest::Query)
+impl Source {
+    /// The query `stream`, ready to run, as `cx` was about to run it.
+    pub(crate) fn query(stream: PlanStream, cx: &ExecContext) -> Source {
+        Source::Query(Query { stream, params: Params::of(cx) })
     }
 
-    /// Read the next `n` rows of cursor `name`. While its query runs, and for good if it fails, the cursor
-    /// cannot be used, not even to read nothing.
-    pub fn read(rest: &RefCell<Rest>, cx: &mut ExecContext, name: &str, n: usize) -> Result<Fetched> {
-        match rest.replace(Rest::Unusable) {
-            Rest::Nothing => {
-                rest.replace(Rest::Nothing);
-                Ok(Fetched::default())
+    pub(crate) fn unstarted(plan: &Plan, cx: &ExecContext) -> Source {
+        Source::Unstarted { plan: Box::new(plan.clone()), params: Params::of(cx) }
+    }
+
+    pub fn rows(rows: Vec<Row>) -> Source {
+        Source::Rows { rows, walk: Walk::default() }
+    }
+
+    /// The next `max_rows` rows in one direction (`None` = all). Fewer mean that there are no more.
+    fn read(&mut self, cx: Option<&mut ExecContext>, forward: bool, max_rows: Option<u64>) -> Result<Vec<Row>> {
+        let outside = || PgError::internal("a cursor's query was read outside a statement");
+        if let Source::Unstarted { plan, params } = self {
+            let rows = params.during(cx.ok_or_else(outside)?, |cx| crate::build::open_plan(plan, cx)?.fetch(cx, None))?;
+            *self = Source::rows(rows);
+            return self.read(None, forward, max_rows);
+        }
+        match self {
+            Source::Query(Query { stream, params }) => params.during(cx.ok_or_else(outside)?, |cx| match forward {
+                true => stream.fetch(cx, whole(max_rows)),
+                false => stream.fetch_back(cx, whole(max_rows)),
+            }),
+            Source::Rows { rows, walk } => {
+                let mut out = Vec::new();
+                while max_rows.is_none_or(|n| (out.len() as u64) < n) {
+                    let Some(at) = (if forward { walk.next(rows.len()) } else { walk.prev() }) else {
+                        if forward {
+                            walk.end(rows.len());
+                        }
+                        break;
+                    };
+                    out.push(rows[at].clone());
+                }
+                Ok(out)
             }
-            Rest::Unusable => {
-                Err(PgError::new(SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE, format!("portal \"{name}\" cannot be run")))
-            }
-            Rest::Query(mut query) => {
-                let fetched = if n == 0 { Fetched::default() } else { query.next(cx, n)? };
-                rest.replace(if query.stream.is_done() { Rest::Nothing } else { Rest::Query(query) });
-                Ok(fetched)
+            Source::Unstarted { .. } | Source::Running | Source::Failed => {
+                Err(PgError::internal("a cursor was read that is not ready"))
             }
         }
     }
-}
 
-/// Run the query of cursor `name` as far as `fetch(dir, count)` reads it. Call before [`Portal::fetch`].
-pub fn advance(cx: &mut ExecContext, name: &str, dir: Direction, count: i64) -> Result<()> {
-    let (pid, txn_id) = (cx.se.services.backend_pid(), cx.txn.txn_id());
-    // The query may use other cursors, so it runs outside the registry.
-    let (rest, n) = with_portal(pid, txn_id, name, |p| Ok((Rc::clone(&p.rest), p.reach(dir, count).saturating_sub(p.rows.len()))))?;
-    let fetched = Rest::read(&rest, cx, name, n)?;
-    if fetched.rows.is_empty() {
-        return Ok(());
+    fn rewind(&mut self, cx: Option<&mut ExecContext>) -> Result<()> {
+        match self {
+            Source::Query(Query { stream, params }) => {
+                let cx = cx.ok_or_else(|| PgError::internal("a cursor's query was read outside a statement"))?;
+                params.during(cx, |cx| stream.rewind(cx))
+            }
+            Source::Rows { walk, .. } => {
+                *walk = Walk::default();
+                Ok(())
+            }
+            _ => Ok(()),
+        }
     }
-    with_portal(pid, txn_id, name, |p| {
-        p.rows.extend(fetched.rows);
-        Rc::make_mut(&mut p.positions).0.extend(fetched.positions);
+
+    /// Read all that the cursor can still show, for it will outlive its query (PG `PersistHoldablePortal`). A
+    /// cursor that can go back runs its query again from the start.
+    fn persist(self, cx: &mut ExecContext, scroll: bool, place: Place) -> Result<Source> {
+        let mut source = self;
+        if let Source::Rows { .. } = source {
+            return Ok(source);
+        }
+        let mut walk = Walk::default();
+        let mut rows = Vec::new();
+        if scroll {
+            source.rewind(Some(cx))?;
+        }
+        if scroll || !place.at_end {
+            rows = source.read(Some(cx), true, None)?;
+        }
+        if place.at_end {
+            walk.end(rows.len());
+        } else if scroll {
+            let at = usize::try_from(place.pos).ok().filter(|&at| at <= rows.len());
+            walk = Walk::at(at.ok_or_else(|| PgError::internal("unexpected end of tuple stream"))?);
+        }
+        Ok(Source::Rows { rows, walk })
+    }
+}
+
+/// One FETCH or MOVE.
+struct Motion<'c, 'a> {
+    cx: Option<&'c mut ExecContext<'a>>,
+    scroll: bool,
+    place: Place,
+    source: Source,
+}
+
+impl Motion<'_, '_> {
+    /// Read `count` rows in one direction, to `out` if somebody wants them.
+    fn read(&mut self, forward: bool, count: i64, mut out: Option<&mut Vec<Row>>) -> Result<u64> {
+        let mut left = (count != ALL).then_some(count.max(0) as u64);
+        let mut read = 0;
+        while left != Some(0) {
+            let batch = if out.is_some() { left } else { Some(left.unwrap_or(u64::MAX).min(MOVE_BATCH as u64)) };
+            let rows = self.source.read(self.cx.as_deref_mut(), forward, batch)?;
+            let got = rows.len() as u64;
+            read += got;
+            if let Some(out) = &mut out {
+                out.extend(rows);
+            }
+            if batch.is_none_or(|wanted| got < wanted) {
+                break;
+            }
+            left = left.map(|n| n - got);
+        }
+        Ok(read)
+    }
+
+    /// PG `PortalRunSelect`.
+    fn run_select(&mut self, forward: bool, count: i64, out: Option<&mut Vec<Row>>) -> Result<u64> {
+        if !forward && !self.scroll {
+            return Err(only_forward());
+        }
+        let at_limit = if forward { self.place.at_end } else { self.place.at_start };
+        if at_limit || count <= 0 {
+            return Ok(0);
+        }
+        let n = self.read(forward, count, out)?;
+        let ended = count == ALL || n < count as u64;
+        let place = &mut self.place;
+        if forward {
+            place.at_start &= n == 0;
+            place.at_end = ended;
+            place.pos += n;
+        } else {
+            if n > 0 && place.at_end {
+                place.at_end = false;
+                place.pos += 1;
+            }
+            place.at_start = ended;
+            place.pos = if ended { 0 } else { place.pos.saturating_sub(n) };
+        }
+        Ok(n)
+    }
+
+    /// PG `DoPortalRewind`.
+    fn rewind(&mut self) -> Result<()> {
+        if self.place.at_start && !self.place.at_end {
+            return Ok(());
+        }
+        if !self.scroll {
+            return Err(only_forward());
+        }
+        self.source.rewind(self.cx.as_deref_mut())?;
+        self.place = Place::START;
         Ok(())
-    })
+    }
+
+    /// PG `DoPortalRunFetch`: the rows go to `out` (FETCH), or nowhere (MOVE). Returns the processed count.
+    fn run(&mut self, dir: Direction, count: i64, mut out: Option<&mut Vec<Row>>) -> Result<u64> {
+        let (mut forward, mut count) = match dir {
+            Direction::Forward if count < 0 => (false, count.saturating_neg()),
+            Direction::Forward => (true, count),
+            Direction::Backward if count < 0 => (true, count.saturating_neg()),
+            Direction::Backward => (false, count),
+            Direction::Absolute if count > 0 => {
+                let pos = i64::try_from(self.place.pos).unwrap_or(i64::MAX);
+                if count - 1 <= pos / 2 {
+                    self.rewind()?;
+                    self.run_select(true, count - 1, None)?;
+                } else {
+                    let pos = pos + i64::from(self.place.at_end);
+                    if count <= pos {
+                        self.run_select(false, pos - count + 1, None)?;
+                    } else {
+                        self.run_select(true, count - pos - 1, None)?;
+                    }
+                }
+                return self.run_select(true, 1, out);
+            }
+            Direction::Absolute if count < 0 => {
+                self.run_select(true, ALL, None)?;
+                if count < -1 {
+                    self.run_select(false, -(count + 1), None)?;
+                }
+                return self.run_select(false, 1, out);
+            }
+            Direction::Absolute => {
+                self.rewind()?;
+                return Ok(0);
+            }
+            Direction::Relative if count > 0 => {
+                self.run_select(true, count - 1, None)?;
+                return self.run_select(true, 1, out);
+            }
+            Direction::Relative if count < 0 => {
+                if count < -1 {
+                    self.run_select(false, -(count + 1), None)?;
+                }
+                return self.run_select(false, 1, out);
+            }
+            Direction::Relative => (true, 0),
+        };
+        if count == 0 {
+            let on_row = !self.place.at_start && !self.place.at_end;
+            if out.is_none() {
+                return Ok(u64::from(on_row));
+            }
+            // Back up one row, to fetch it again.
+            if on_row {
+                self.run_select(false, 1, None)?;
+                (forward, count) = (true, 1);
+            }
+        }
+        if !forward && count == ALL && out.is_none() {
+            let passed = self.place.pos.saturating_sub(u64::from(!self.place.at_end));
+            self.rewind()?;
+            return Ok(passed);
+        }
+        self.run_select(forward, count, out.take())
+    }
 }
 
-/// The table rows behind each row of a cursor, for `WHERE CURRENT OF`: entry 0 is the state before
-/// the first row and names the tables alone. Empty when the cursor's query is not a plain SELECT.
-#[derive(Clone, Debug, Default)]
-pub struct CursorPositions(pub Vec<Vec<RowPosition>>);
-
-/// Where a cursor kept by the session (SQL `DECLARE`) stands.
-#[derive(Debug, Default)]
-pub struct CursorPlace {
-    pub positions: RefCell<CursorPositions>,
-    /// As [`Portal::cur`].
-    pub cur: Cell<usize>,
-    /// WITH HOLD, and its transaction has committed.
-    pub held: Cell<bool>,
+fn only_forward() -> PgError {
+    PgError::new(SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE, "cursor can only scan forward")
+        .with_hint("Declare it with SCROLL option to enable backward scan.")
 }
 
-thread_local! {
-    static PLACES: RefCell<HashMap<(i32, String), Weak<CursorPlace>>> = RefCell::new(HashMap::new());
+impl Place {
+    const START: Place = Place { at_start: true, at_end: false, pos: 0 };
 }
 
-/// Let `WHERE CURRENT OF name` find a cursor the session keeps, for as long as `place` lives.
-pub fn share_place(pid: i32, name: &str, place: &Rc<CursorPlace>) {
-    PLACES.with(|p| {
-        let mut places = p.borrow_mut();
-        places.retain(|_, place| place.strong_count() > 0);
-        places.insert((pid, name.to_string()), Rc::downgrade(place));
-    });
+impl Portal {
+    pub fn new(name: &str, columns: Vec<ColumnDesc>, source: Source, scroll: bool, txn_id: u64) -> Portal {
+        let mut portal = Portal {
+            name: name.to_string(),
+            columns,
+            scroll,
+            holdable: false,
+            binary: false,
+            txn_id,
+            pinned: false,
+            level: 0,
+            statement: String::new(),
+            creation_ts: 0,
+            held: false,
+            place: Place::START,
+            selects: false,
+            under: Vec::new(),
+            source: Rc::new(RefCell::new(Source::Running)),
+        };
+        portal.fill(source);
+        portal
+    }
+
+    /// Give the cursor its query.
+    fn fill(&mut self, mut source: Source) {
+        self.selects = matches!(source, Source::Query(_));
+        if let Source::Query(query) = &mut source {
+            if self.scroll {
+                query.stream.read_both_ways();
+            }
+            self.under = query.stream.position();
+        }
+        self.source = Rc::new(RefCell::new(source));
+    }
+
+    /// PG `execCurrentOf`.
+    fn row_of(&self, table: Oid, table_name: &str) -> Result<Option<u64>> {
+        let name = &self.name;
+        if self.held {
+            return Err(cursor_state(format!("cursor \"{name}\" is held from a previous transaction")));
+        }
+        if !self.selects {
+            return Err(cursor_state(format!("cursor \"{name}\" is not a SELECT query")));
+        }
+        // With a locking clause only the rows it locked count.
+        let locking = self.under.iter().any(|p| p.locked);
+        let mut of_table = self.under.iter().filter(|p| p.table == table && p.locked == locking);
+        let row = match (of_table.next(), of_table.next(), locking) {
+            (Some(row), None, _) => row,
+            (None, _, true) => {
+                return Err(cursor_state(format!("cursor \"{name}\" does not have a FOR UPDATE/SHARE reference to table \"{table_name}\"")));
+            }
+            (_, _, true) => {
+                return Err(cursor_state(format!("cursor \"{name}\" has multiple FOR UPDATE/SHARE references to table \"{table_name}\"")));
+            }
+            (_, _, false) => {
+                return Err(cursor_state(format!("cursor \"{name}\" is not a simply updatable scan of table \"{table_name}\"")));
+            }
+        };
+        if self.place.at_start || self.place.at_end {
+            return Err(cursor_state(format!("cursor \"{name}\" is not positioned on a row")));
+        }
+        Ok(row.rowid)
+    }
 }
 
 /// The row id a `CURRENT OF` stands for (PG `execCurrentOf`): the row of the scanned table under the
@@ -191,250 +436,129 @@ pub fn current_row(ex: &mut Executor, args: &[BoundExpr]) -> Result<Option<u64>>
         return Err(PgError::internal("CURRENT OF without a table"));
     };
     let table_name = ex.cx.se.env.snapshot().relation(table).map(|r| r.name.to_string()).unwrap_or_default();
-    let (pid, txn_id) = (ex.cx.se.services.backend_pid(), ex.cx.txn.txn_id());
-    if exists(pid, txn_id, &name) {
-        return with_portal(pid, txn_id, &name, |p| match p.held {
-            true => Err(held_cursor(&name)),
-            false => p.positions.row_of(&name, p.cur, table, &table_name),
-        });
-    }
-    let place = PLACES.with(|p| p.borrow().get(&(pid, name.clone())).and_then(Weak::upgrade));
-    let place = place.ok_or_else(|| missing(&name))?;
-    if place.held.get() {
-        return Err(held_cursor(&name));
-    }
-    place.positions.borrow().row_of(&name, place.cur.get(), table, &table_name)
+    with_portal(ex.cx.se.services.session_key(), ex.cx.txn.txn_id(), &name, |p| p.row_of(table, &table_name))
 }
 
 fn cursor_state(message: String) -> PgError {
     PgError::new(SqlState::INVALID_CURSOR_STATE, message)
 }
 
-fn held_cursor(name: &str) -> PgError {
-    cursor_state(format!("cursor \"{name}\" is held from a previous transaction"))
+/// FETCH from cursor `name`, or MOVE it when the rows are not `wanted`. Returns the rows (none for MOVE) and the
+/// processed count. A cursor whose query fails cannot be used any more, and neither can one while its query runs.
+pub fn fetch(
+    cx: &mut ExecContext,
+    name: &str,
+    dir: Direction,
+    count: i64,
+    wanted: bool,
+) -> Result<(Vec<Row>, u64)> {
+    let (session, txn_id) = (cx.se.services.session_key(), cx.txn.txn_id());
+    run_motion(Some(cx), session, txn_id, name, dir, count, wanted)
 }
 
-impl CursorPositions {
-    fn row_of(&self, name: &str, cur: usize, table: Oid, table_name: &str) -> Result<Option<u64>> {
-        let Some(tables) = self.0.first() else {
-            return Err(cursor_state(format!("cursor \"{name}\" is not a SELECT query")));
-        };
-        // With a locking clause only the rows it locked count.
-        let locking = tables.iter().any(|p| p.locked);
-        let of_table = |p: &&RowPosition| p.table == table && p.locked == locking;
-        match (tables.iter().filter(of_table).count(), locking) {
-            (1, _) => {}
-            (0, true) => {
-                return Err(cursor_state(format!("cursor \"{name}\" does not have a FOR UPDATE/SHARE reference to table \"{table_name}\"")));
-            }
-            (_, true) => {
-                return Err(cursor_state(format!("cursor \"{name}\" has multiple FOR UPDATE/SHARE references to table \"{table_name}\"")));
-            }
-            (_, false) => {
-                return Err(cursor_state(format!("cursor \"{name}\" is not a simply updatable scan of table \"{table_name}\"")));
-            }
-        }
-        match self.0.get(cur) {
-            Some(row) if cur > 0 => Ok(row.iter().find(of_table).and_then(|p| p.rowid)),
-            _ => Err(cursor_state(format!("cursor \"{name}\" is not positioned on a row"))),
-        }
+/// [`fetch`] outside a statement, for a cursor whose rows have all been read ([`runs_query`]).
+pub fn fetch_kept(session: SessionKey, txn_id: u64, name: &str, dir: Direction, count: i64, wanted: bool) -> Result<(Vec<Row>, u64)> {
+    run_motion(None, session, txn_id, name, dir, count, wanted)
+}
+
+/// Whether reading cursor `name` takes a statement to run its query in.
+pub fn runs_query(session: SessionKey, txn_id: u64, name: &str) -> Result<bool> {
+    with_portal(session, txn_id, name, |p| Ok(matches!(&*p.source.borrow(), Source::Query(_) | Source::Unstarted { .. })))
+}
+
+fn run_motion(
+    cx: Option<&mut ExecContext>,
+    session: SessionKey,
+    txn_id: u64,
+    name: &str,
+    dir: Direction,
+    count: i64,
+    wanted: bool,
+) -> Result<(Vec<Row>, u64)> {
+    let (source, scroll, place) = with_portal(session, txn_id, name, |p| Ok((Rc::clone(&p.source), p.scroll, p.place)))?;
+    let taken = take_ready(&source, name)?;
+    let mut motion = Motion { cx, scroll, place, source: taken };
+    let mut out = Vec::new();
+    let processed = motion.run(dir, count, wanted.then_some(&mut out));
+    let Motion { place, source: taken, .. } = motion;
+    let under = match &taken {
+        Source::Query(query) => query.stream.position(),
+        _ => Vec::new(),
+    };
+    source.replace(if processed.is_ok() { taken } else { Source::Failed });
+    let processed = processed?;
+    with_portal(session, txn_id, name, |p| {
+        (p.place, p.under) = (place, under);
+        Ok(())
+    })?;
+    Ok((out, processed))
+}
+
+/// Take the source of cursor `name` to run it, and leave it marked as running (PG `MarkPortalActive`).
+fn take_ready(source: &RefCell<Source>, name: &str) -> Result<Source> {
+    let taken = source.replace(Source::Running);
+    if matches!(taken, Source::Running | Source::Failed) {
+        source.replace(taken);
+        return Err(PgError::new(SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE, format!("portal \"{name}\" cannot be run")));
     }
+    Ok(taken)
+}
+
+/// Read the rest of cursor `name`, which goes on in later transactions (PG `HoldPortal`).
+fn hold(cx: &mut ExecContext, name: &str) -> Result<()> {
+    let (session, txn_id) = (cx.se.services.session_key(), cx.txn.txn_id());
+    let (source, scroll, place) = with_portal(session, txn_id, name, |p| Ok((Rc::clone(&p.source), p.scroll, p.place)))?;
+    let kept = match take_ready(&source, name)?.persist(cx, scroll, place) {
+        Ok(kept) => kept,
+        Err(e) => {
+            source.replace(Source::Failed);
+            return Err(e);
+        }
+    };
+    source.replace(kept);
+    with_portal(session, txn_id, name, |p| {
+        p.held = true;
+        p.under.clear();
+        Ok(())
+    })
+}
+
+/// Hold the cursors of this session that `which` picks, and return whether there were any.
+fn hold_those(cx: &mut ExecContext, which: impl Fn(&Portal) -> bool) -> Result<bool> {
+    let session = cx.se.services.session_key();
+    prune(session, cx.txn.txn_id());
+    let mut names: Vec<String> = REGISTRY.with(|r| {
+        let registry = r.borrow();
+        registry.iter().filter(|((s, _), portal)| *s == session && !portal.held && which(portal)).map(|((_, name), _)| name.clone()).collect()
+    });
+    names.sort_unstable();
+    for name in &names {
+        hold(cx, name)?;
+    }
+    Ok(!names.is_empty())
+}
+
+/// Before a procedure ends its transaction: the cursors its loops are reading go on in the next one (PG
+/// `HoldPinnedPortals`).
+pub(crate) fn hold_pinned(cx: &mut ExecContext) -> Result<()> {
+    hold_those(cx, |p| p.pinned).map(drop)
+}
+
+/// Before a commit: read the rest of the cursors WITH HOLD of the transaction, as nothing can run their queries
+/// afterwards (PG `PreCommit_Portals`). One whose query failed is not held. Returns whether there were any.
+pub fn hold_declared(cx: &mut ExecContext) -> Result<bool> {
+    hold_those(cx, Portal::to_be_held)
 }
 
 impl Portal {
-    pub fn new(name: &str, columns: Vec<ColumnDesc>, rows: Vec<Vec<Datum>>, txn_id: u64) -> Portal {
-        Portal {
-            name: name.to_string(),
-            columns,
-            rows,
-            cur: 0,
-            no_scroll: false,
-            scroll: false,
-            holdable: false,
-            binary: false,
-            txn_id,
-            pinned: false,
-            level: 0,
-            held: false,
-            statement: String::new(),
-            creation_ts: 0,
-            positions: Rc::default(),
-            rest: Rc::default(),
-        }
+    fn to_be_held(&self) -> bool {
+        self.holdable && !matches!(&*self.source.borrow(), Source::Failed)
     }
+}
 
-    fn len(&self) -> usize {
-        self.rows.len()
-    }
-    fn at_start(&self) -> bool {
-        self.cur == 0
-    }
-    fn at_end(&self) -> bool {
-        self.cur > self.len()
-    }
-    /// PG `portalPos`: rows fetched up to the current position.
-    fn portal_pos(&self) -> usize {
-        self.cur.min(self.len())
-    }
-
-    /// The last row `fetch(dir, count)` looks at.
-    fn reach(&self, dir: Direction, count: i64) -> usize {
-        let rows = |n: i64| usize::try_from(n).unwrap_or(usize::MAX);
-        match dir {
-            Direction::Forward | Direction::Relative if count > 0 => rows(count).saturating_add(self.cur),
-            Direction::Backward if count < 0 => rows(count.saturating_neg()).saturating_add(self.cur),
-            Direction::Absolute if count > 0 => rows(count),
-            // From the end.
-            Direction::Absolute if count < 0 => usize::MAX,
-            _ => 0,
-        }
-    }
-
-    /// PG `PortalRunSelect`.
-    fn run_select(&mut self, forward: bool, count: i64, out: &mut Option<Vec<Vec<Datum>>>) -> Result<u64> {
-        if forward {
-            if self.at_end() || count <= 0 {
-                return Ok(0);
-            }
-            let avail = self.len() - self.cur;
-            let n = if count == ALL { avail } else { (count as usize).min(avail) };
-            if let Some(o) = out.as_mut() {
-                o.extend(self.rows[self.cur..self.cur + n].iter().cloned());
-            }
-            self.cur += n;
-            if count == ALL || (n as i64) < count {
-                self.cur = self.len() + 1;
-            }
-            Ok(n as u64)
-        } else {
-            if self.no_scroll {
-                return Err(PgError::new(SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE, "cursor can only scan forward")
-                    .with_hint("Declare it with SCROLL option to enable backward scan."));
-            }
-            if self.at_start() || count <= 0 {
-                return Ok(0);
-            }
-            let avail = self.cur - 1;
-            let n = if count == ALL { avail } else { (count as usize).min(avail) };
-            for i in 0..n {
-                let row_idx = self.cur - 1 - i; // 1-based row
-                if let Some(o) = out.as_mut() {
-                    o.push(self.rows[row_idx - 1].clone());
-                }
-            }
-            self.cur -= n;
-            if count == ALL || (n as i64) < count {
-                self.cur = 0;
-            }
-            Ok(n as u64)
-        }
-    }
-
-    fn rewind(&mut self) -> Result<()> {
-        if self.at_start() && !self.at_end() {
-            return Ok(());
-        }
-        if self.no_scroll {
-            return Err(PgError::new(SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE, "cursor can only scan forward")
-                .with_hint("Declare it with SCROLL option to enable backward scan."));
-        }
-        self.cur = 0;
-        Ok(())
-    }
-
-    /// PG `DoPortalRunFetch`. `fetch_rows` = the rows are wanted (FETCH) or not (MOVE). Returns the rows
-    /// (empty for MOVE) and the processed count.
-    pub fn fetch(&mut self, dir: Direction, count: i64, fetch_rows: bool) -> Result<(Vec<Vec<Datum>>, u64)> {
-        let mut out: Option<Vec<Vec<Datum>>> = if fetch_rows { Some(Vec::new()) } else { None };
-        let mut none: Option<Vec<Vec<Datum>>> = None;
-        let mut dir = dir;
-        let mut count = count;
-        match dir {
-            Direction::Forward => {
-                if count < 0 {
-                    dir = Direction::Backward;
-                    count = -count;
-                }
-            }
-            Direction::Backward => {
-                if count < 0 {
-                    dir = Direction::Forward;
-                    count = -count;
-                }
-            }
-            Direction::Absolute => {
-                if count > 0 {
-                    let pos = self.portal_pos() as i64;
-                    if count - 1 <= pos / 2 {
-                        self.rewind()?;
-                        if count > 1 {
-                            self.run_select(true, count - 1, &mut none)?;
-                        }
-                    } else {
-                        let mut p = pos;
-                        if self.at_end() {
-                            p += 1;
-                        }
-                        if count <= p {
-                            self.run_select(false, p - count + 1, &mut none)?;
-                        } else if count > p + 1 {
-                            self.run_select(true, count - p - 1, &mut none)?;
-                        }
-                    }
-                    let n = self.run_select(true, 1, &mut out)?;
-                    return Ok((out.unwrap_or_default(), n));
-                } else if count < 0 {
-                    self.run_select(true, ALL, &mut none)?;
-                    if count < -1 {
-                        self.run_select(false, -count - 1, &mut none)?;
-                    }
-                    let n = self.run_select(false, 1, &mut out)?;
-                    return Ok((out.unwrap_or_default(), n));
-                } else {
-                    self.rewind()?;
-                    return Ok((Vec::new(), 0));
-                }
-            }
-            Direction::Relative => {
-                if count > 0 {
-                    if count > 1 {
-                        self.run_select(true, count - 1, &mut none)?;
-                    }
-                    let n = self.run_select(true, 1, &mut out)?;
-                    return Ok((out.unwrap_or_default(), n));
-                } else if count < 0 {
-                    if count < -1 {
-                        self.run_select(false, -count - 1, &mut none)?;
-                    }
-                    let n = self.run_select(false, 1, &mut out)?;
-                    return Ok((out.unwrap_or_default(), n));
-                }
-                dir = Direction::Forward;
-            }
-        }
-        let mut forward = dir == Direction::Forward;
-        if count == 0 {
-            let on_row = !self.at_start() && !self.at_end();
-            if !fetch_rows {
-                return Ok((Vec::new(), on_row as u64));
-            }
-            if on_row {
-                self.run_select(false, 1, &mut none)?;
-                count = 1;
-                forward = true;
-            }
-        }
-        if !forward && count == ALL && !fetch_rows {
-            let mut result = self.portal_pos() as u64;
-            if result > 0 && !self.at_end() {
-                result -= 1;
-            }
-            self.rewind()?;
-            return Ok((Vec::new(), result));
-        }
-        let n = self.run_select(forward, count, &mut out)?;
-        Ok((out.unwrap_or_default(), n))
-    }
+/// Whether the open transaction declared a cursor WITH HOLD that can still be read.
+pub fn has_new_holdable(session: SessionKey) -> bool {
+    REGISTRY.with(|r| r.borrow().iter().any(|((s, _), portal)| *s == session && !portal.held && portal.to_be_held()))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -445,42 +569,71 @@ pub enum Direction {
     Relative,
 }
 
-thread_local! {
-    static REGISTRY: RefCell<HashMap<(i32, String), Portal>> = RefCell::new(HashMap::new());
-    /// The open savepoints (named) and exception blocks of each backend.
-    static LEVELS: RefCell<HashMap<i32, Vec<Option<String>>>> = RefCell::new(HashMap::new());
-    static UNNAMED: RefCell<HashMap<i32, u32>> = RefCell::new(HashMap::new());
+impl Direction {
+    /// The direction and count of a SQL `FETCH`.
+    pub fn of(written: pgarbor_sql::parser::cursor::Direction) -> (Direction, i64) {
+        use pgarbor_sql::parser::cursor::Direction as Written;
+        match written {
+            Written::Scan(n) => (Direction::Forward, n),
+            Written::Relative(n) => (Direction::Relative, n),
+            Written::Absolute(n) => (Direction::Absolute, n),
+        }
+    }
 }
 
-/// Drop the cursors of `pid` that do not survive into transaction `txn_id`.
-fn prune(pid: i32, txn_id: u64) {
-    REGISTRY.with(|r| {
-        r.borrow_mut().retain(|(p, _), portal| *p != pid || portal.holdable || portal.pinned || portal.txn_id == txn_id);
-    });
+thread_local! {
+    static REGISTRY: RefCell<HashMap<(SessionKey, String), Portal>> = RefCell::new(HashMap::new());
+    /// The open savepoints (named) and exception blocks of each session.
+    static LEVELS: RefCell<HashMap<SessionKey, Vec<Option<String>>>> = RefCell::new(HashMap::new());
+    static UNNAMED: RefCell<HashMap<SessionKey, u32>> = RefCell::new(HashMap::new());
+}
+
+/// Drop the cursors of `session` that do not survive into transaction `txn_id`.
+fn prune(session: SessionKey, txn_id: u64) {
+    discard(|(s, _), portal| *s == session && !portal.held && portal.txn_id != txn_id);
+}
+
+/// Take out the cursors that `gone` picks. What they still hold is let go afterwards, for that may use the registry.
+fn discard(mut gone: impl FnMut(&(SessionKey, String), &mut Portal) -> bool) {
+    let dropped: Vec<_> = REGISTRY.with(|r| r.borrow_mut().extract_if(|key, portal| gone(key, portal)).collect());
+    drop(dropped);
 }
 
 /// Is cursor `name` open?
-pub fn exists(pid: i32, txn_id: u64, name: &str) -> bool {
-    prune(pid, txn_id);
-    REGISTRY.with(|r| r.borrow().contains_key(&(pid, name.to_string())))
+pub fn exists(session: SessionKey, txn_id: u64, name: &str) -> bool {
+    prune(session, txn_id);
+    REGISTRY.with(|r| r.borrow().contains_key(&(session, name.to_string())))
 }
 
-/// Register a new cursor; `in_use_msg` = PL/pgSQL wording (`already in use`) else SQL (`already exists`).
-pub fn open(pid: i32, txn_id: u64, mut portal: Portal, in_use_msg: bool) -> Result<()> {
-    prune(pid, txn_id);
+pub fn already_exists(name: &str) -> PgError {
+    PgError::new(SqlState(*b"42P03"), format!("cursor \"{name}\" already exists"))
+}
+
+/// The same in the words of PL/pgSQL.
+pub(crate) fn already_in_use(name: &str) -> PgError {
+    PgError::new(SqlState(*b"42P03"), format!("cursor \"{name}\" already in use"))
+}
+
+/// Register a new cursor.
+pub fn open(session: SessionKey, mut portal: Portal) -> Result<()> {
+    prune(session, portal.txn_id);
+    portal.level = LEVELS.with(|l| l.borrow().get(&session).map_or(0, Vec::len));
     REGISTRY.with(|r| {
-        let mut m = r.borrow_mut();
-        let key = (pid, portal.name.clone());
-        if m.contains_key(&key) {
-            let msg = if in_use_msg {
-                format!("cursor \"{}\" already in use", portal.name)
-            } else {
-                format!("cursor \"{}\" already exists", portal.name)
-            };
-            return Err(PgError::new(SqlState::from_code("42P03").unwrap_or(SqlState::DUPLICATE_OBJECT), msg));
+        let mut registry = r.borrow_mut();
+        let key = (session, portal.name.clone());
+        if registry.contains_key(&key) {
+            return Err(already_exists(&portal.name));
         }
-        portal.level = LEVELS.with(|l| l.borrow().get(&pid).map_or(0, Vec::len));
-        m.insert(key, portal);
+        registry.insert(key, portal);
+        Ok(())
+    })
+}
+
+/// Give cursor `name`, opened without a query, what it reads.
+pub(crate) fn start(session: SessionKey, txn_id: u64, name: &str, columns: Vec<ColumnDesc>, source: Source) -> Result<()> {
+    with_portal(session, txn_id, name, |p| {
+        p.columns = columns;
+        p.fill(source);
         Ok(())
     })
 }
@@ -490,116 +643,119 @@ pub fn missing(name: &str) -> PgError {
 }
 
 /// Run `f` on cursor `name` (34000 when it does not exist).
-pub fn with_portal<T>(pid: i32, txn_id: u64, name: &str, f: impl FnOnce(&mut Portal) -> Result<T>) -> Result<T> {
-    prune(pid, txn_id);
+pub fn with_portal<T>(session: SessionKey, txn_id: u64, name: &str, f: impl FnOnce(&mut Portal) -> Result<T>) -> Result<T> {
+    prune(session, txn_id);
     REGISTRY.with(|r| {
         let mut m = r.borrow_mut();
-        match m.get_mut(&(pid, name.to_string())) {
+        match m.get_mut(&(session, name.to_string())) {
             Some(p) => f(p),
             None => Err(missing(name)),
         }
     })
 }
 
-/// PG `PortalDrop` refuses the cursor a `FOR` loop is reading.
-fn pinned(name: &str) -> PgError {
-    PgError::new(SqlState::INVALID_CURSOR_STATE, format!("cannot drop pinned portal \"{name}\""))
+/// Why `portal` cannot be closed now (PG `PortalDrop`).
+fn busy(portal: &Portal) -> Option<PgError> {
+    let state = if portal.pinned {
+        "pinned"
+    } else if matches!(&*portal.source.borrow(), Source::Running) {
+        "active"
+    } else {
+        return None;
+    };
+    Some(cursor_state(format!("cannot drop {state} portal \"{}\"", portal.name)))
 }
 
-/// Close cursor `name`; false when it does not exist, 24000 when it is pinned.
-pub fn close(pid: i32, txn_id: u64, name: &str) -> Result<bool> {
-    prune(pid, txn_id);
-    REGISTRY.with(|r| {
-        let mut m = r.borrow_mut();
-        let key = (pid, name.to_string());
-        if m.get(&key).is_some_and(|p| p.pinned) {
-            return Err(pinned(name));
+/// Close cursor `name`.
+pub fn close(session: SessionKey, txn_id: u64, name: &str) -> Result<()> {
+    with_portal(session, txn_id, name, |p| busy(p).map_or(Ok(()), Err))?;
+    end_loop(session, name);
+    Ok(())
+}
+
+/// Close the cursor of a loop that ends.
+pub(crate) fn end_loop(session: SessionKey, name: &str) {
+    let portal = REGISTRY.with(|r| r.borrow_mut().remove(&(session, name.to_string())));
+    drop(portal);
+}
+
+/// `CLOSE ALL`. The one whose query runs the command stays (PG `PortalHashTableDeleteAll`).
+pub fn close_all(session: SessionKey) -> Result<()> {
+    let mut pinned = None;
+    discard(|(s, _), portal| {
+        if *s != session {
+            return false;
         }
-        Ok(m.remove(&key).is_some())
-    })
-}
-
-/// `CLOSE ALL`. Only a client runs it, when no `FOR` loop is active to pin a cursor.
-pub fn close_all(pid: i32) {
-    REGISTRY.with(|r| r.borrow_mut().retain(|(p, _), _| *p != pid));
-}
-
-/// The `FOR` loop that pinned cursor `name` is done with it.
-pub fn close_pinned(pid: i32, name: &str) {
-    REGISTRY.with(|r| r.borrow_mut().remove(&(pid, name.to_string())));
-}
-
-/// Transaction end: the cursors go, but for the ones a FOR loop is reading.
-pub fn end_transaction(pid: i32) {
-    LEVELS.with(|l| l.borrow_mut().remove(&pid));
-    REGISTRY.with(|r| {
-        r.borrow_mut().retain(|(p, _), portal| {
-            if *p == pid {
-                portal.level = 0;
-            }
-            *p != pid || portal.holdable || portal.pinned
-        })
+        if portal.pinned && pinned.is_none() {
+            pinned = busy(portal);
+        }
+        busy(portal).is_none()
     });
+    pinned.map_or(Ok(()), Err)
 }
 
-/// COMMIT or ROLLBACK inside a procedure: the pinned cursors of `pid` move to transaction `txn_id`
-/// (PG `HoldPinnedPortals`).
-pub fn hold_pinned(pid: i32, txn_id: u64) {
-    REGISTRY.with(|r| {
-        for (_, portal) in r.borrow_mut().iter_mut().filter(|((p, _), portal)| *p == pid && portal.pinned) {
-            portal.txn_id = txn_id;
-            portal.held = true;
+/// Close every cursor of a session that ends.
+pub fn forget(session: SessionKey) {
+    LEVELS.with(|l| l.borrow_mut().remove(&session));
+    discard(|(s, _), _| *s == session);
+}
+
+/// Transaction end: only the cursors that are held stay open.
+pub fn end_transaction(session: SessionKey) {
+    LEVELS.with(|l| l.borrow_mut().remove(&session));
+    discard(|(s, _), portal| {
+        if *s == session {
+            portal.level = 0;
         }
+        *s == session && !portal.held
     });
 }
 
 /// `SAVEPOINT name`, or an exception block (without a name).
-pub fn begin_level(pid: i32, name: Option<&str>) {
-    LEVELS.with(|l| l.borrow_mut().entry(pid).or_default().push(name.map(str::to_owned)));
+pub fn begin_level(session: SessionKey, name: Option<&str>) {
+    LEVELS.with(|l| l.borrow_mut().entry(session).or_default().push(name.map(str::to_owned)));
 }
 
 /// The end of the innermost exception block.
-pub fn end_block(pid: i32, failed: bool) {
+pub fn end_block(session: SessionKey, failed: bool) {
     let level = LEVELS.with(|l| {
         let mut levels = l.borrow_mut();
-        let open = levels.get_mut(&pid)?;
+        let open = levels.get_mut(&session)?;
         open.pop();
         Some(open.len())
     });
     if let Some(level) = level {
-        leave_levels(pid, level, failed);
+        leave_levels(session, level, failed);
     }
 }
 
 /// `RELEASE name`, or `ROLLBACK TO name`, which closes what was opened since and leaves the savepoint open.
-pub fn end_savepoint(pid: i32, name: &str, rollback: bool) {
+pub fn end_savepoint(session: SessionKey, name: &str, rollback: bool) {
     let level = LEVELS.with(|l| {
         let mut levels = l.borrow_mut();
-        let open = levels.get_mut(&pid)?;
+        let open = levels.get_mut(&session)?;
         let at = open.iter().rposition(|n| n.as_deref() == Some(name))?;
         open.truncate(at + usize::from(rollback));
         Some(at)
     });
     if let Some(level) = level {
-        leave_levels(pid, level, rollback);
+        leave_levels(session, level, rollback);
     }
 }
 
 /// The cursors opened above `level` are closed, or belong to it from now on.
-fn leave_levels(pid: i32, level: usize, close: bool) {
-    REGISTRY.with(|r| {
-        r.borrow_mut().retain(|(p, _), portal| {
-            if *p != pid || portal.level <= level {
-                return true;
-            }
-            portal.level = level;
-            !close
-        })
+fn leave_levels(session: SessionKey, level: usize, close: bool) {
+    discard(|(s, _), portal| {
+        if *s != session || portal.level <= level {
+            return false;
+        }
+        portal.level = level;
+        close
     });
 }
 
-/// `pg_cursors` rows of the cursors that routines of this backend opened.
-pub fn listed(pid: i32) -> Vec<CursorRow> {
+/// The `pg_cursors` rows of a session.
+pub fn listed(session: SessionKey) -> Vec<CursorRow> {
     let row = |p: &Portal| CursorRow {
         name: p.name.clone(),
         statement: p.statement.clone(),
@@ -608,20 +764,20 @@ pub fn listed(pid: i32) -> Vec<CursorRow> {
         is_scrollable: p.scroll,
         creation_time: p.creation_ts,
     };
-    REGISTRY.with(|r| r.borrow().iter().filter(|((p, _), _)| *p == pid).map(|(_, p)| row(p)).collect())
+    REGISTRY.with(|r| r.borrow().iter().filter(|((s, _), _)| *s == session).map(|(_, p)| row(p)).collect())
 }
 
-/// Next `<unnamed portal N>` name of this backend.
-pub fn unnamed_name(pid: i32, txn_id: u64) -> String {
+/// Next `<unnamed portal N>` name of this session.
+pub fn unnamed_name(session: SessionKey, txn_id: u64) -> String {
     loop {
         let n = UNNAMED.with(|u| {
             let mut m = u.borrow_mut();
-            let e = m.entry(pid).or_insert(0);
+            let e = m.entry(session).or_insert(0);
             *e += 1;
             *e
         });
         let name = format!("<unnamed portal {n}>");
-        if !exists(pid, txn_id, &name) {
+        if !exists(session, txn_id, &name) {
             return name;
         }
     }
@@ -631,47 +787,47 @@ pub fn unnamed_name(pid: i32, txn_id: u64) -> String {
 mod tests {
     use super::*;
 
-    fn portal(n: usize) -> Portal {
-        Portal::new("c", Vec::new(), (1..=n as i32).map(|i| vec![Datum::Int4(i)]).collect(), 1)
+    const PID: SessionKey = 77;
+
+    fn portal(name: &str, n: i32, scroll: bool) {
+        end_loop(PID, name);
+        let source = Source::rows((1..=n).map(|i| vec![Datum::Int4(i)]).collect());
+        open(PID, Portal::new(name, Vec::new(), source, scroll, 1)).expect("open");
     }
 
-    fn vals(rows: &[Vec<Datum>]) -> Vec<i32> {
+    fn fetched(name: &str, dir: Direction, count: i64) -> Vec<i32> {
+        let (rows, _) = fetch_kept(PID, 1, name, dir, count, true).expect("fetch");
         rows.iter().map(|r| r[0].as_i32().unwrap_or(-1)).collect()
     }
 
     #[test]
     fn forward_backward_and_absolute() {
-        let mut p = portal(5);
-        let (r, _) = p.fetch(Direction::Forward, 2, true).expect("fetch 2");
-        assert_eq!(vals(&r), vec![1, 2]);
-        let (r, _) = p.fetch(Direction::Backward, 1, true).expect("prior");
-        assert_eq!(vals(&r), vec![1]);
-        let (r, _) = p.fetch(Direction::Absolute, -1, true).expect("last");
-        assert_eq!(vals(&r), vec![5]);
-        let (r, _) = p.fetch(Direction::Forward, 1, true).expect("next at end");
-        assert!(r.is_empty());
-        let (r, _) = p.fetch(Direction::Backward, 1, true).expect("prior from end");
-        assert_eq!(vals(&r), vec![5]);
-        let (r, _) = p.fetch(Direction::Relative, 0, true).expect("relative 0");
-        assert_eq!(vals(&r), vec![5]);
-        let (r, _) = p.fetch(Direction::Absolute, 2, true).expect("absolute 2");
-        assert_eq!(vals(&r), vec![2]);
+        portal("s", 5, true);
+        assert_eq!(fetched("s", Direction::Forward, 2), [1, 2]);
+        assert_eq!(fetched("s", Direction::Backward, 1), [1]);
+        assert_eq!(fetched("s", Direction::Absolute, -1), [5]);
+        assert_eq!(fetched("s", Direction::Forward, 1), [0; 0]);
+        assert_eq!(fetched("s", Direction::Backward, 1), [5]);
+        assert_eq!(fetched("s", Direction::Relative, 0), [5]);
+        assert_eq!(fetched("s", Direction::Absolute, 2), [2]);
+        assert_eq!(fetched("s", Direction::Absolute, 4), [4]);
+        assert_eq!(fetched("s", Direction::Backward, ALL), [3, 2, 1]);
+        assert_eq!(fetched("s", Direction::Forward, ALL), [1, 2, 3, 4, 5]);
     }
 
     #[test]
-    fn no_scroll_rejects_backward() {
-        let mut p = portal(3);
-        p.no_scroll = true;
-        p.fetch(Direction::Forward, 1, true).expect("next");
-        assert!(p.fetch(Direction::Backward, 1, true).is_err());
+    fn a_cursor_that_was_misused_has_failed() {
+        portal("n", 3, false);
+        assert_eq!(fetched("n", Direction::Forward, 1), [1]);
+        let error = |dir| fetch_kept(PID, 1, "n", dir, 1, true).expect_err("no rows").message;
+        assert_eq!(error(Direction::Backward), "cursor can only scan forward");
+        assert_eq!(error(Direction::Forward), "portal \"n\" cannot be run");
     }
 
     #[test]
     fn move_counts() {
-        let mut p = portal(3);
-        let (_, n) = p.fetch(Direction::Forward, ALL, false).expect("move all");
-        assert_eq!(n, 3);
-        let (_, n) = p.fetch(Direction::Backward, ALL, false).expect("move backward all");
-        assert_eq!(n, 3);
+        portal("m", 3, true);
+        let moved = |dir| fetch_kept(PID, 1, "m", dir, ALL, false).expect("move").1;
+        assert_eq!((moved(Direction::Forward), moved(Direction::Backward)), (3, 3));
     }
 }

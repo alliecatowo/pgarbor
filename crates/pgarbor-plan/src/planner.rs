@@ -121,6 +121,9 @@ pub fn plan_statement(stmt: &BoundStatement, ctx: &PlanContext) -> Result<Plan> 
         _ => return Err(PgError::internal("statement is not plannable")),
     };
     narrow::cut_plan(&mut st, &mut root)?;
+    if ctx.options.cursor_scroll && !root.supports_backward_scan() {
+        root = crate::join::materialized(&st, root)?;
+    }
     if ctx.options.for_explain {
         if let Some(values) = &ctx.options.start_params {
             prune::prune_at_start(ctx.env, &mut root, &mut prune::Parameters { ctx, values })?;

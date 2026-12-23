@@ -242,6 +242,9 @@ pub struct SessionPrepared {
     pub param_types: Vec<pgarbor_types::TypeId>,
 }
 
+/// [`EngineServices::session_key`].
+pub type SessionKey = usize;
+
 /// Engine/session services that never need the transaction (implemented by the `pgarbor` crate
 /// over `pgarbor_core::{diag, Engine}` and the session's own tables). Defaults describe "nothing
 /// there" so tests only override what they exercise.
@@ -285,6 +288,11 @@ pub trait EngineServices {
         Err(PgError::unimplemented("EXE-06", "DEALLOCATE inside a function"))
     }
     /// `pg_backend_pid()`.
+    /// Tells the sessions of this process apart, whatever their databases: what a session keeps outside its
+    /// transactions, such as cursors, goes by it.
+    fn session_key(&self) -> SessionKey {
+        self.backend_pid() as SessionKey
+    }
     fn backend_pid(&self) -> i32 {
         0
     }
@@ -519,19 +527,15 @@ pub struct StmtState {
     /// Set for a statement whose client takes the rows of the SELECTs that rules add to it (a simple
     /// Query message): `crate::rewritten` puts them here.
     pub rule_rows: Option<Vec<crate::rewritten::RuleRows>>,
-    /// The next plan to run is a cursor's query: its row positions go to `positions`.
+    /// The next plan to run is the query of a cursor or of a PL/pgSQL loop: it is only opened, and goes to
+    /// `cursor_source`.
     pub for_cursor: bool,
-    /// That cursor ends with its transaction: its query runs as far as it is read, so that what it
-    /// raises or changes comes with the `FETCH` that reaches it (PG `PortalRunFetch`).
-    pub lazy_cursor: bool,
+    pub cursor_source: Option<crate::cursors::Source>,
     /// Whether the plan of the PL/pgSQL cursor being opened can be read backwards.
     pub cursor_backward: bool,
     /// `EXPLAIN EXECUTE` shows the generic plan: plan without the parameter values, which ANALYZE
     /// still runs with, and for the table sizes the kept plan was made with.
     pub generic_plan: Option<Rc<pgarbor_plan::context::PlannedSizes>>,
-    pub positions: Vec<Vec<crate::runtime::RowPosition>>,
-    /// The cursor's query, if it locks rows: it runs as they are fetched.
-    pub unfetched: Option<crate::cursors::Unfetched>,
     /// Some statement changed the catalog (DDL ran): the session must refresh/replace its snapshot.
     pub catalog_changed: bool,
     /// Nesting depth of running `SECURITY DEFINER` functions.
@@ -563,6 +567,9 @@ pub struct StmtState {
     /// The session runs this `CALL` / `DO` as a top-level, non-atomic statement: procedural code may
     /// COMMIT / ROLLBACK (amendment pgarbor-exec-procedural). Taken by `utility::exec_call` / `exec_do`.
     pub nonatomic: bool,
+    /// The functions of the running plan, whose EXECUTE right was checked when the plan started. The body of
+    /// a function has a list of its own.
+    pub(crate) executable: Rc<[Oid]>,
     /// Running PL/pgSQL exception blocks (subtransactions): no transaction control inside.
     pub subxact_depth: u32,
     /// Running PL/pgSQL query loops whose query writes: no transaction control inside.
@@ -572,6 +579,8 @@ pub struct StmtState {
     pub boundary_env: Option<CatalogEnv>,
     /// Procedural code committed or rolled back: the statement must not be run again.
     pub ended_transaction: bool,
+    /// The catalog last read because other sessions had changed it (`spi::follow_catalog`).
+    pub followed_catalog: Option<pgarbor_catalog::CatalogSnapshot>,
     /// Procedural code started a new transaction and has run no query in it, so `SET TRANSACTION`
     /// may still change its characteristics.
     pub snapshot_unused: bool,

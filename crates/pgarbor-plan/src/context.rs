@@ -43,6 +43,8 @@ pub struct PlanOptions {
     /// The share of the rows a cursor is expected to fetch (`cursor_tuple_fraction`) while planning the query of
     /// `DECLARE`; 0 when all rows are read.
     pub cursor_fraction: f64,
+    /// The query is that of a `SCROLL` cursor: the plan must support going backwards.
+    pub cursor_scroll: bool,
     /// `work_mem` in bytes.
     pub work_mem: f64,
     /// What a hash table may take, in bytes: `work_mem * hash_mem_multiplier`.
@@ -95,6 +97,7 @@ impl Default for PlanOptions {
             verbose: false,
             default_table_rows: 1000.0,
             cursor_fraction: 0.0,
+            cursor_scroll: false,
             work_mem: 4_194_304.0,
             hash_mem: 8_388_608.0,
             io_config: IoConfig::default(),
@@ -231,6 +234,9 @@ pub struct PlannerState<'a> {
     pub(crate) scan_terms: crate::explain_scan::ScanTerms,
     /// By query level of a data-modifying statement: how its rows of more than one version are laid out. Only for EXPLAIN.
     pub(crate) dml_rows: std::collections::HashMap<u32, crate::explain_rows::DmlRows>,
+    /// By query level and range entry of a sub-select without FROM: its outputs that read no column, by
+    /// attnum-1. It runs as a bare `Result`, and EXPLAIN shows a reference to one as `(expression)`.
+    pub result_outputs: std::collections::HashMap<(u32, u32), Vec<Option<pgarbor_sql::ir::BoundExpr>>>,
     /// What the nodes above the one that is planned next want of its rows. Taken by the first node that decides
     /// itself what it reads.
     pub wanted: Option<Wanted>,
@@ -245,6 +251,7 @@ impl<'a> PlannerState<'a> {
             cte_binds: Vec::new(),
             converted: Vec::new(),
             wanted: None,
+            result_outputs: Default::default(),
             cte_scopes: Vec::new(),
             level_cte_scopes: Vec::new(),
             partitioned: Vec::new(),

@@ -30,7 +30,7 @@ use pgarbor_types::{Datum, TypeEnv};
 use crate::build::BuildCtx;
 use crate::eval::{eval, eval_opt_qual};
 use crate::eval_srf::{contains_srf, expand_record, open_srf, open_srf_desc, SrfIter};
-use crate::runtime::{Executor, Row, RowSource};
+use crate::runtime::{Executor, Row, RowSource, Trail};
 use crate::store_space::SharedStore;
 
 /// `FunctionScan` operator. Owns copies of the function items and the filter (runtime docs).
@@ -48,6 +48,8 @@ struct FunctionScanOp {
     ticks: u32,
     /// With statistics: what `JSON_TABLE` or `XMLTABLE` keeps (PG `TableFuncScan`).
     store: Option<SharedStore>,
+    /// The rows read so far, when the scan also goes backwards.
+    trail: Option<Trail<Row>>,
 }
 
 /// PG `tupledesc_match`: a returned record has the attributes the column definition list promises. A
@@ -200,13 +202,23 @@ impl FunctionScanOp {
 impl RowSource for FunctionScanOp {
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
         loop {
-            if self.done {
-                return Ok(None);
-            }
-            ex.tick(&mut self.ticks)?;
-            let row = match self.pull(ex)? {
-                Some(r) => r,
-                None => return Ok(None),
+            let row = match self.trail.as_mut().and_then(Trail::next) {
+                Some(seen) => seen,
+                None => {
+                    if self.done {
+                        self.trail.iter_mut().for_each(Trail::end);
+                        return Ok(None);
+                    }
+                    ex.tick(&mut self.ticks)?;
+                    let Some(row) = self.pull(ex)? else {
+                        self.trail.iter_mut().for_each(Trail::end);
+                        return Ok(None);
+                    };
+                    if let Some(trail) = &mut self.trail {
+                        trail.add(row.clone());
+                    }
+                    row
+                }
             };
             if eval_opt_qual(ex, &self.filter, &row)? {
                 return Ok(Some(row));
@@ -214,7 +226,26 @@ impl RowSource for FunctionScanOp {
         }
     }
 
-    fn rescan(&mut self, _ex: &mut Executor, _params: &[Datum]) -> Result<()> {
+    fn read_both_ways(&mut self) -> bool {
+        self.trail.get_or_insert_with(Trail::new);
+        true
+    }
+
+    fn prev(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
+        while let Some(row) = self.trail.as_mut().and_then(Trail::prev) {
+            if eval_opt_qual(ex, &self.filter, &row)? {
+                return Ok(Some(row));
+            }
+        }
+        Ok(None)
+    }
+
+    fn rescan(&mut self, _ex: &mut Executor, params: &[Datum]) -> Result<()> {
+        // PG calls the functions again only for other parameters.
+        if let Some(trail) = self.trail.as_mut().filter(|_| params.is_empty()) {
+            trail.rewind();
+            return Ok(());
+        }
         // The functions are re-evaluated on the next pull, so `OuterRef`s in their arguments see the
         // parameter frame in force then (runtime docs: the parent pushes it with `with_outer`).
         self.iters = None;
@@ -428,6 +459,7 @@ pub fn build_function_scan(node: &PlanNode, n: &FunctionScan, b: &mut BuildCtx) 
         ordinal: 0,
         ticks: 0,
         store,
+        trail: None,
     });
     if !volatile {
         return Ok(scan);
@@ -547,7 +579,7 @@ mod tests {
             iters: None,
             done: false,
             ordinal: 0,
-            store: None, ticks: 0,
+            store: None, ticks: 0, trail: None,
         }
     }
 

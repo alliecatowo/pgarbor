@@ -29,8 +29,8 @@
 //! `btrim`/`ltrim`/`rtrim`; `x AT TIME ZONE z` -> `timezone`; `COLLATE` -> operand's name; sub-select
 //! scalar `(select a)` -> the sub-select's FIRST output column name; `interval '1 day'` ->
 //! `interval`; a typed literal `date '2020-01-01'` -> `date`; `GROUPING(..)` -> `grouping`; `x ->>
-//! 'a'` -> `?column?`; boolean tests -> `?column?`; `NOT x` -> `?column?`; `TRUE` -> `bool`;
-//! numeric/string literals -> `?column?`. Verify each against the oracle with `select <expr>` and
+//! 'a'` -> `?column?`; boolean tests -> `?column?`; `NOT x` -> `?column?`; `TRUE`/`FALSE`,
+//! numeric and string literals -> `?column?`. Verify each against the oracle with `select <expr>` and
 //! `\gdesc`-style column names before relying on a rule.
 //!
 //! ## Column origin (`markTargetListOrigin`)
@@ -609,7 +609,7 @@ mod tests {
     fn names_of_case_and_literals() {
         assert_eq!(colname("case when true then 1 end"), "case");
         assert_eq!(colname("case when true then 1 else a end"), "a");
-        assert_eq!(colname("true"), "bool");
+        assert_eq!(colname("true"), "?column?");
         assert_eq!(colname("1 + 1"), "?column?");
         assert_eq!(colname("a is null"), "?column?");
         assert_eq!(colname("not a"), "?column?");

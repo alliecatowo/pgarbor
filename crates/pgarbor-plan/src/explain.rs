@@ -371,6 +371,8 @@ struct PropNamer<'x, 'p> {
     sc: Scope<'x>,
     windows: Vec<(BoundExpr, String)>,
     grouping_keys: Vec<String>,
+    /// The columns shown as the expression that computes them, by `(rt_index, attnum)`.
+    computed: Vec<((u32, i16), String)>,
 }
 
 impl PropNamer<'_, '_> {
@@ -423,6 +425,11 @@ impl ColumnNamer for PropNamer<'_, '_> {
         if let Some(i) = col.rt_index.checked_sub(OUTER_AGG_RT) {
             // An aggregate of this query that is written in one of its sub-selects.
             return render_one(self.st, self.st.outer_aggs.get(i as usize)?, self.sc).ok();
+        }
+        if col.levels_up == 0 {
+            if let Some((_, text)) = self.computed.iter().find(|(at, _)| *at == (col.rt_index, col.attnum)) {
+                return Some(text.clone());
+            }
         }
         if col.attnum > 0 {
             if col.rt_index == 0 {
@@ -520,7 +527,18 @@ fn render_with_windows(
     let keys = st.group_keys.get(&sc.level).filter(|_| grouping).map(Vec::as_slice).unwrap_or_default();
     let grouping_keys = keys.iter().map(|key| render_one(st, key, Scope { below: &[], ..sc })).collect::<Result<_>>()?;
     let base = PlanColumnNamer { ranges, qualify: sc.qualify, outer_params: sc.outer.to_vec() };
-    let namer = PropNamer { st, base, sc, windows, grouping_keys };
+    let mut computed = Vec::new();
+    for ((_, rt_index), outputs) in st.result_outputs.iter().filter(|((level, _), _)| *level == sc.level) {
+        for (attnum, output) in (1i16..).zip(outputs) {
+            let column = |p: &BoundExpr| {
+                matches!(&p.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == *rt_index && c.attnum == attnum)
+            };
+            if let Some(output) = output.as_ref().filter(|_| e.any(&mut |p| column(p))) {
+                computed.push(((*rt_index, attnum), format!("({})", render_one(st, output, sc)?)));
+            }
+        }
+    }
+    let namer = PropNamer { st, base, sc, windows, grouping_keys, computed };
     let ctx = DeparseCtx {
         env: st.ctx.env,
         catalog: st.ctx.env,

@@ -56,17 +56,17 @@ struct LockRowsOp {
 }
 
 /// The tables `target` can lock rows of.
-fn members_of(target: &LockTarget, snapshot: &pgarbor_catalog::CatalogSnapshot) -> Vec<Oid> {
+fn members_of(target: &LockTarget, env: &pgarbor_catalog::CatalogEnv) -> Vec<Oid> {
     match target.inherited {
-        true => snapshot.inheritance_tree(target.table_oid),
+        true => env.without_other_temp(env.snapshot().inheritance_tree(target.table_oid)),
         false => vec![target.table_oid],
     }
 }
 
 /// The table-level ROW SHARE lock of a locking clause (NOWAIT / SKIP LOCKED cover rows only).
 pub(crate) fn lock_target_tables(ex: &mut Executor, targets: &[LockTarget]) -> Result<()> {
-    let snapshot = ex.cx.se.env.snapshot().clone();
-    for table in targets.iter().flat_map(|t| members_of(t, &snapshot)) {
+    let env = ex.cx.se.env.clone();
+    for table in targets.iter().flat_map(|t| members_of(t, &env)) {
         if !ex.txn().lock_relation(table, LockMode::RowShare, WaitPolicy::Block)? {
             let snapshot = ex.cx.se.env.snapshot();
             let name = snapshot.relation(table).map(|r| r.name.to_string()).unwrap_or_default();
@@ -103,7 +103,7 @@ pub fn build_lock_rows(node: &PlanNode, n: &LockRowsNode, b: &mut BuildCtx) -> R
                 b.cx.txn.check_writable(what)?;
             }
         }
-        targets.push(LockTargetRt { td, members: members_of(t, b.cx.se.env.snapshot()), slots: t.clone() });
+        targets.push(LockTargetRt { td, members: members_of(t, &b.cx.se.env), slots: t.clone() });
     }
     let recheck = Recheck::of(&n.input);
     Ok(Box::new(LockRowsOp { last: Vec::new(), input, targets, recheck, tables_locked: false }))

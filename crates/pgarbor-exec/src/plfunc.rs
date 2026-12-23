@@ -138,7 +138,7 @@ pub fn call_user_function_shaped(
     const_args: bool,
 ) -> Result<CallOutput> {
     let f = lookup(cx, oid)?;
-    crate::perm::require_function_privilege(&cx.se, &f)?;
+    crate::perm::require_call(cx, &f)?;
     call_checked_function(cx, f, args, arg_types, result_type, want_set, const_args)
 }
 
@@ -235,11 +235,15 @@ pub(crate) fn with_function_context<T>(
     f: &Function,
     body: impl FnOnce(&mut ExecContext) -> Result<T>,
 ) -> Result<T> {
-    if !f.security_definer {
-        return with_proconfig(cx, f, body);
-    }
-    // A definer function may not change the role, by its SET clause either.
-    as_user(cx, f.owner, |cx| with_proconfig(cx, f, body))
+    let of_caller = std::mem::take(&mut cx.stmt.executable);
+    let out = if f.security_definer {
+        // A definer function may not change the role, by its SET clause either.
+        as_user(cx, f.owner, |cx| with_proconfig(cx, f, body))
+    } else {
+        with_proconfig(cx, f, body)
+    };
+    cx.stmt.executable = of_caller;
+    out
 }
 
 /// Run `body` as `user`, who may not change the role meanwhile (PG `SECURITY_LOCAL_USERID_CHANGE`).
@@ -547,7 +551,7 @@ pub fn call_sql_function(
         // inlines it into the caller's plan; run-time errors of an inlined expression carry no CONTEXT line.
         let in_statement = |e: PgError| sql_fn_context(e, f, i + 1, Some(&raw.text));
         let analysis = |e: PgError| if early_analysis { body_error(e, f, Purpose::Inline) } else { in_statement(e) };
-        let step = (|| -> Result<spi::SpiResult> {
+        let mut run = |cx: &mut ExecContext| -> Result<spi::SpiResult> {
             let bound = {
                 // A SQL-standard body was analyzed when the function was created: it keeps the objects it
                 // named then, whatever the caller's search_path.
@@ -571,7 +575,8 @@ pub fn call_sql_function(
                     sql_fn_context(e, f, i + 1, Some(&raw.text))
                 }
             })
-        })();
+        };
+        let step = if f.volatility == FuncVolatility::Volatile { spi::in_own_snapshot(cx, run) } else { run(cx) };
         match step {
             Ok(r) => {
                 if i + 1 == n {
