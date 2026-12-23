@@ -95,6 +95,10 @@ pub fn insert_or_resolve(
     // PG computes the keys once to look and again to insert, holding no key while it computes. A
     // writer that took a key meanwhile sends it back to look.
     let computed: Vec<&IndexDesc> = td.indexes.iter().filter(|i| index_maint::computed_arbiter(i, arbiters)).collect();
+    // The other arbiters' keys are held again from here on, so that no other writer takes one between the look and
+    // the insert.
+    let others: Vec<Oid> = td.indexes.iter().filter(|i| !index_maint::computed_arbiter(i, arbiters)).map(|i| i.oid).collect();
+    let others: Vec<Oid> = others.into_iter().filter(|o| arbiters.is_none_or(|a| a.contains(o))).collect();
     let mut ready = Vec::new();
     let mut ticks = 0u32;
     loop {
@@ -108,6 +112,11 @@ pub fn insert_or_resolve(
                 if entry.probe.is_some() {
                     ready.push((idx.oid, entry));
                 }
+            }
+        }
+        if !computed.is_empty() {
+            if let Some(found) = index_maint::find_conflict(ex, td, &full_row, Some(&others), lock)? {
+                return resolve_conflict(ex, td, root, conflict, &full_row, (found, lock.unwrap_or(LockMode::ForUpdate)), state);
             }
         }
         let mut clear = true;
