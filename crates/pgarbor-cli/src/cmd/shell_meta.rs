@@ -49,6 +49,16 @@ pub struct ShellSettings {
     pub last_sql: Option<String>,
     /// The result of the most recent statement, for `\export`.
     pub last_result: Option<pgarbor::StatementResult>,
+    /// psql `-q`: the messages of `\pset` and the other settings are not printed.
+    pub quiet: bool,
+    /// psql `-e`: each query is printed before it is sent.
+    pub echo_queries: bool,
+    /// psql `-a`: each input line is printed as it is read.
+    pub echo_all: bool,
+    /// psql `-b`: a failed command is printed after its error.
+    pub echo_errors: bool,
+    /// psql `-s`: each query waits for a line on standard input before it is sent.
+    pub single_step: bool,
 }
 
 /// One open `\if` block: whether its current branch runs, and whether a branch of it has run

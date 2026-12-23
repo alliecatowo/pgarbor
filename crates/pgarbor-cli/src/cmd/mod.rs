@@ -19,6 +19,7 @@ pub mod shell;
 pub mod shell_describe;
 pub mod shell_display;
 pub mod shell_meta;
+pub mod shell_options;
 pub mod shell_tools;
 pub mod status;
 pub mod verify;
