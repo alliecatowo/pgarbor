@@ -315,6 +315,16 @@ impl<'a> CatalogTxn<'a> {
                     self.set_server_owner(server, new_owner)?;
                     continue;
                 }
+                ExtObject::Publication(mut publication) => {
+                    self.set_publication_owner(&mut publication, new_owner)?;
+                    self.put_ext(ExtObject::Publication(publication))?;
+                    continue;
+                }
+                ExtObject::Subscription(mut subscription) => {
+                    self.set_subscription_owner(&mut subscription, new_owner)?;
+                    self.put_ext(ExtObject::Subscription(subscription))?;
+                    continue;
+                }
                 ExtObject::Operator(_) => ObjClass::Operator,
                 ExtObject::OpClass(_) => ObjClass::OpClass,
                 ExtObject::OpFamily(_) => ObjClass::OpFamily,
@@ -363,7 +373,9 @@ impl<'a> CatalogTxn<'a> {
             for &role in roles {
                 for dep in depend::role_dependencies(snapshot, role)? {
                     let object = dep.object;
-                    if dep.kind != SharedDepKind::Owner || matches!(object.class, ObjClass::Database | ObjClass::Tablespace) {
+                    // Subscriptions, databases and tablespaces are shared objects, which stay (PG `shdepDropOwned`).
+                    let shared = matches!(object.class, ObjClass::Database | ObjClass::Tablespace | ObjClass::Subscription);
+                    if dep.kind != SharedDepKind::Owner || shared {
                         continue;
                     }
                     // PostgreSQL indexes have no pg_shdepend ownership entry. They are

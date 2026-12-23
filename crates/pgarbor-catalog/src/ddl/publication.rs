@@ -165,9 +165,16 @@ impl CatalogTxn<'_> {
     }
 
     /// The stored publication `name`: 42704 when missing, 42501 unless the current user owns it.
+    /// PG `object_ownercheck`: the current role has the privileges of `owner`.
+    fn owns_publication(&mut self, owner: Oid) -> Result<bool> {
+        let database = self.session_database()?;
+        let snap = self.snapshot()?;
+        RoleGraph::build(&snap, database)?.has_privs_of_role(self.current_user(), owner)
+    }
+
     fn owned_publication(&mut self, name: &str) -> Result<Publication> {
         let publication = self.publication_by_name(name)?.ok_or_else(|| does_not_exist(name))?;
-        if !self.current_is_superuser_ext()? && publication.owner != self.current_user() {
+        if !self.owns_publication(publication.owner)? {
             return Err(errors::must_be_owner("publication", name));
         }
         Ok(publication)
@@ -565,7 +572,7 @@ impl CatalogTxn<'_> {
         for name in names {
             match self.publication_by_name(name)? {
                 Some(publication) => {
-                    if !self.current_is_superuser_ext()? && publication.owner != self.current_user() {
+                    if !self.owns_publication(publication.owner)? {
                         return Err(errors::must_be_owner("publication", name));
                     }
                     targets.push(ObjectAddress::new(ObjClass::Publication, publication.oid));
