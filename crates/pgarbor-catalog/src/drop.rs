@@ -678,7 +678,7 @@ impl<'a> CatalogTxn<'a> {
     /// Delete a pg_class entry: relation, index or sequence.
     fn drop_pg_class(&mut self, oid: Oid) -> Result<()> {
         if let Some((kind, rowtype, array)) = self.data.relations.get(&oid).map(|r| (r.kind, r.rowtype, r.array_type)) {
-            let toast = self.data.relations.get(&oid).and_then(|r| r.toast);
+            let toast = self.data.relations.get(&oid).and_then(|r| r.toast.clone());
             self.remove(ObjKind::Relation, oid)?;
             self.forget_relation_stats(oid)?;
             if let Some(toast) = toast {

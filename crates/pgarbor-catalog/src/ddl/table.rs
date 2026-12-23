@@ -628,7 +628,7 @@ impl<'a> CatalogTxn<'a> {
         if !needs_toast_table(&self.env()?, &columns)? {
             return Ok(());
         }
-        let toast = crate::model::relation::ToastTable { table: self.new_oid()?, index: self.new_oid()?, index_filenode: 0 };
+        let toast = crate::model::relation::ToastTable { table: self.new_oid()?, index: self.new_oid()?, index_filenode: 0, name: None, index_name: None };
         self.update_relation(relation, |r| {
             r.toast = Some(toast);
             Ok(())

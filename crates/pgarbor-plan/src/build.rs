@@ -1051,11 +1051,16 @@ fn project_targets(st: &mut PlannerState, input: LogicalPlan, sel: &BoundSelect)
 // Helpers
 // ---------------------------------------------------------------------------------------------
 
+/// OID of `pg_class`, whose rows are known by their `oid` column, not by a row id.
+pub(crate) const PG_CLASS: u32 = 1259;
+
 /// Range-table indexes that must carry a row-id slot: the tables among the entries that the locking clauses name
 /// ([`row_marks::spread`]).
 fn rowid_range_indexes(sel: &BoundSelect, q: &BoundQuery) -> Vec<u32> {
     let is_table = |rt: &u32| {
-        entry_at(&sel.range_table, *rt).is_ok_and(|e| matches!(e.kind, RangeKind::Relation { .. }) || e.access.rls_wrapper)
+        entry_at(&sel.range_table, *rt).is_ok_and(|e| {
+            matches!(e.kind, RangeKind::Relation { oid, .. } if oid != PG_CLASS) || e.access.rls_wrapper
+        })
     };
     q.locking.iter().flat_map(|clause| clause.of.iter().copied()).filter(is_table).collect()
 }
@@ -1069,7 +1074,8 @@ fn wrap_lock_rows(plan: LogicalPlan, sel: &BoundSelect, q: &BoundQuery) -> Resul
             let secured = secured_table(entry, rt_index)?.map(|(table, _)| table);
             let entry = secured.as_ref().unwrap_or(entry);
             if let RangeKind::Relation { oid, .. } = &entry.kind {
-                if *oid < FIRST_NORMAL_OID {
+                // Of the system catalogs only the rows of `pg_class` can be locked: they have a key to lock.
+                if *oid < FIRST_NORMAL_OID && *oid != PG_CLASS {
                     return Err(PgError::unimplemented("PLN-01", "FOR UPDATE/SHARE on a system catalog"));
                 }
                 let (strength, wait, check_as) = (clause.strength, clause.wait, entry.access.check_as);

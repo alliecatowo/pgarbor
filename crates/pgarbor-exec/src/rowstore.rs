@@ -444,6 +444,7 @@ pub fn store_version(ex: &mut Executor, td: &TableDesc, rowid: u64, version: &Ro
 pub fn delete_heap(ex: &mut Executor, relid: Oid, rowid: u64) -> Result<bool> {
     let old = current_version(ex, relid, rowid)?;
     let cid = ex.output_command()?;
+    toast::lock_for_dropped(ex, relid, &row_key(relid, rowid), 0)?;
     let existed = ex.txn().delete(&row_key(relid, rowid))?;
     if let Some(old) = old {
         row_order::leave(ex.cx, relid, &old)?;

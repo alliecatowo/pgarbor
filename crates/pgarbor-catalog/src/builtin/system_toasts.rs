@@ -50,12 +50,12 @@ static TOASTS: &[(Oid, ToastTable)] = &[
 ];
 
 const fn toast(catalog: Oid, table: Oid, index: Oid) -> (Oid, ToastTable) {
-    (catalog, ToastTable { table, index, index_filenode: 0 })
+    (catalog, ToastTable { table, index, index_filenode: 0, name: None, index_name: None })
 }
 
 /// The TOAST table of a system relation.
 pub fn toast_of(catalog: Oid) -> Option<ToastTable> {
-    TOASTS.binary_search_by_key(&catalog, |t| t.0).ok().map(|i| TOASTS[i].1)
+    TOASTS.binary_search_by_key(&catalog, |t| t.0).ok().map(|i| TOASTS[i].1.clone())
 }
 
 /// The system relation whose TOAST table, or the index of it, is `oid`.

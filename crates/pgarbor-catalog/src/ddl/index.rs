@@ -49,6 +49,8 @@
 //! constraint-owned? PG allows renaming a constraint index and ALSO renames the constraint
 //! (`index_rename` -> `RenameConstraintById` when `indisunique`... the constraint is renamed too).
 //! Implement: if `Index::constraint` is Some, rename the constraint to the same name.
+use crate::builtin::PG_TOAST_NAMESPACE;
+use crate::model::ToastTable;
 use super::common::system_column_attnum;
 use super::spec::*;
 use crate::partition;
@@ -348,6 +350,9 @@ impl<'a> CatalogTxn<'a> {
     // CONTRACT
     pub fn rename_index(&mut self, index: Oid, new_name: &str) -> Result<()> {
         let env = self.env()?;
+        if self.system_table_mods && env.snapshot().toast_indexes().any(|i| i.oid == index) {
+            return self.rename_toast(index, new_name, true);
+        }
         let idx = index_of(&env, index)?;
         self.require_owner(&ObjectAddress::relation(index))?;
         self.require_schema_create(idx.namespace)?;
@@ -365,6 +370,27 @@ impl<'a> CatalogTxn<'a> {
             })?;
         }
         Ok(())
+    }
+
+    /// `ALTER TABLE | INDEX pg_toast.x RENAME TO` under `allow_system_table_mods`: the name is kept with the
+    /// table whose TOAST relations these are.
+    pub(crate) fn rename_toast(&mut self, relation: Oid, new_name: &str, index: bool) -> Result<()> {
+        let env = self.env()?;
+        let owned = |t: &ToastTable| if index { t.index == relation } else { t.table == relation };
+        let Some(owner) = env.snapshot().user_relations().find(|r| r.toast.as_ref().is_some_and(owned)) else {
+            return Err(PgError::unimplemented("CAT-35", "renaming the TOAST relations of a system catalog"));
+        };
+        let owner = owner.oid;
+        self.require_owner(&ObjectAddress::relation(owner))?;
+        if env.snapshot().class_in_namespace(PG_TOAST_NAMESPACE, new_name).is_some() {
+            return Err(errors::relation_already_exists(new_name));
+        }
+        self.update_relation(owner, |r| {
+            if let Some(toast) = &mut r.toast {
+                *(if index { &mut toast.index_name } else { &mut toast.name }) = Some(new_name.to_string());
+            }
+            Ok(())
+        })
     }
 
     /// ALTER INDEX `index` SET (opts) / RESET: replaces `Index::options` entries (`name=value`).

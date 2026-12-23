@@ -995,11 +995,21 @@ fn plan_lock_rows(st: &mut PlannerState, l: &LogicalLockRows) -> Result<PlanNode
     let child = plan_logical(st, &l.input)?;
     let mut targets = Vec::with_capacity(l.tables.len());
     for LockedTable { table, rt_index, strength, wait, check_as } in &l.tables {
-        match find_rowid_slot(&child, *rt_index) {
+        // A row of `pg_class` is known by its `oid`, its first column.
+        let found = if *table == crate::build::PG_CLASS {
+            let oid = |v: &BoundExpr| matches!(&v.kind, ExprKind::Column(c) if c.rt_index == *rt_index && c.attnum == 1);
+            child.vars.iter().position(oid).map(|slot| slot as u32)
+        } else {
+            find_rowid_slot(&child, *rt_index)
+        };
+        match found {
             Some(rowid_slot) => {
                 let system = crate::build_dml::target_system(&child.vars, 0, *rt_index);
                 let inherited = st.is_inherit_scan(st.cur_level, *rt_index);
-                let start = first_column_slot(st, &child, *table, rowid_slot)?;
+                let start = match *table {
+                    crate::build::PG_CLASS => rowid_slot,
+                    _ => first_column_slot(st, &child, *table, rowid_slot)?,
+                };
                 targets.push(LockTarget {
                     table_oid: *table,
                     rowid_slot,

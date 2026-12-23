@@ -84,3 +84,31 @@ fn a_session_terminating_itself_removes_its_temporary_objects() {
     let mut other = session(&db);
     assert_eq!(run(&mut other, "DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_class WHERE relname = 'scratch') THEN RAISE 'left behind'; END IF; END $$"), None);
 }
+
+/// `intra-grant-inplace`: a row lock on `pg_class` holds off GRANT, but FOR KEY SHARE does not.
+#[test]
+fn a_row_lock_on_pg_class_holds_off_grant() {
+    let db = Database::in_memory().expect("database");
+    let mut locker = session(&db);
+    let mut writer = session(&db);
+    assert_eq!(run(&mut locker, "CREATE TABLE t(c int)"), None);
+    let lock = "BEGIN; SELECT relhasindex FROM pg_class WHERE oid = 't'::regclass FOR";
+    let grant = "SET lock_timeout = 100; BEGIN; GRANT SELECT ON t TO PUBLIC; ROLLBACK";
+    assert_eq!(run(&mut locker, &format!("{lock} KEY SHARE")), None);
+    assert_eq!(run(&mut writer, grant), None);
+    assert_eq!(run(&mut locker, "COMMIT"), None);
+    assert_eq!(run(&mut locker, &format!("{lock} NO KEY UPDATE")), None);
+    assert_eq!(run(&mut writer, grant).as_deref(), Some("canceling statement due to lock timeout"));
+}
+
+/// `reindex-concurrently-toast`: TOAST relations can be renamed under `allow_system_table_mods`.
+#[test]
+fn a_toast_table_can_be_renamed_and_reindexed() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db);
+    let setup = "CREATE TABLE w(id int PRIMARY KEY, data text); SET allow_system_table_mods = on; \
+        DO $$ DECLARE t text; BEGIN SELECT reltoastrelid::regclass::text INTO t FROM pg_class WHERE relname = 'w'; \
+        EXECUTE 'ALTER TABLE ' || t || ' RENAME TO w_toast'; END $$";
+    assert_eq!(run(&mut s, setup), None);
+    assert_eq!(run(&mut s, "REINDEX TABLE CONCURRENTLY pg_toast.w_toast"), None);
+}

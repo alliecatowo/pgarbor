@@ -23,6 +23,8 @@ use pgarbor_core::txn::DatabaseSource;
 use std::ops::Range;
 
 use pgarbor_catalog::model::stats::RowsWritten;
+use pgarbor_catalog::model::ObjKind;
+use pgarbor_catalog::persist::keys::CatalogKey;
 use pgarbor_common::{KvIter, KvRead, KvWrite, Oid, PgError, RelId, Result, RowHeader, TxnId};
 use pgarbor_core::txn::{OuterSnapshot, TxnSnapshot};
 use pgarbor_core::locks::{AdvisoryKey, AdvisoryMode, AdvisoryScope, LockMode, UnlockResult};
@@ -1193,7 +1195,14 @@ impl KvRead for ExecCatalogStore<'_> {
 impl KvWrite for ExecCatalogStore<'_> {
     fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
         self.before_write(key)?;
-        self.txn.put(key, value)
+        // The record of a relation is its `pg_class` row: changing it leaves its OID, so it does not wait
+        // for FOR KEY SHARE (PG `heap_update` of a row whose keys stay).
+        match pgarbor_catalog::persist::keys::decode_key(key) {
+            Ok(CatalogKey::Object(ObjKind::Relation | ObjKind::Index | ObjKind::Sequence, _)) => {
+                self.txn.put_no_key_update(key, value)
+            }
+            _ => self.txn.put(key, value),
+        }
     }
     fn delete(&mut self, key: &[u8]) -> Result<bool> {
         self.before_write(key)?;

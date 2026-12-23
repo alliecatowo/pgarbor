@@ -1035,6 +1035,11 @@ fn reindex(
     // The one table REINDEX TABLE names; it says when there was nothing to do.
     let named_table = targets.first().copied().filter(|_| !multiple);
     let mut catalog_warned = false;
+    if concurrently {
+        for &target in targets {
+            reindex_toast(cx, target)?;
+        }
+    }
     for item in &items {
         cx.txn.check_interrupts()?;
         // A catalog table is skipped by a multi-table REINDEX CONCURRENTLY, with one warning (PG ReindexMultipleTables).
@@ -1153,6 +1158,22 @@ fn nothing_to_reindex(cx: &mut ExecContext, item: &ReindexItem, what: &str) -> R
         cx.notice(PgError::notice(format!("table \"{}\" has no indexes {what}", item.name)));
     }
     Ok(())
+}
+
+/// REINDEX CONCURRENTLY of a TOAST table or its index that is not of a system catalog; nothing for any
+/// other `target`.
+fn reindex_toast(cx: &mut ExecContext, target: Oid) -> Result<()> {
+    let snap = cx.se.env.snapshot().clone();
+    let toast = snap.toast_indexes().find(|i| i.oid == target).map_or(target, |i| i.table);
+    if !snap.relation(toast).is_some_and(|r| r.kind == RelKind::Toast) || toast < builtin::FIRST_UNPINNED_OID {
+        return Ok(());
+    }
+    concurrent_index::lock_table(cx, toast)?;
+    concurrent_index::refresh(cx)?;
+    let Some(owner) = cx.se.env.snapshot().toast_owner(toast).map(|r| r.oid) else {
+        return Err(error::relation_vanished(target));
+    };
+    concurrent_index::rebuild_toast(cx, owner, toast)
 }
 
 fn lock_for_reindex(cx: &mut ExecContext, item: &ReindexItem) -> Result<()> {

@@ -7,6 +7,8 @@
 use std::collections::VecDeque;
 
 use pgarbor_common::{LongValue, Oid, PgError, Result, RowHeader, SqlState, FIRST_NORMAL_OID};
+use pgarbor_core::locks::LockMode;
+use pgarbor_core::WaitPolicy;
 use pgarbor_plan::plan::VirtualScan;
 use pgarbor_sql::ir::BoundExpr;
 use pgarbor_types::physical::{chunk_tuples, movable_columns, stored_values, FreeSpaceLayout, StoredColumn, StoredValue, TOAST_CHUNK};
@@ -35,6 +37,9 @@ pub(crate) fn long_values(
     replaces: Option<&[u8]>,
 ) -> Result<Vec<LongValue>> {
     if encoded < MAYBE_LONG {
+        if let Some(key) = replaces {
+            lock_for_dropped(ex, td.oid, key, 0)?;
+        }
         return Ok(Vec::new());
     }
     let mut kept: Vec<LongValue> = Vec::new();
@@ -47,7 +52,36 @@ pub(crate) fn long_values(
             kept = values.into_iter().filter(same).map(|v| LongValue { compressed: stays.contains(&v.attnum), ..v }).collect();
         }
     }
-    with_kept_values(ex, td, row, kept)
+    let stay = kept.len();
+    let values = with_kept_values(ex, td, row, kept)?;
+    if let Some(key) = replaces {
+        lock_for_dropped(ex, td.oid, key, stay)?;
+    }
+    Ok(values)
+}
+
+/// PG opens the TOAST table of `relid` with ROW EXCLUSIVE to write or delete a value of it.
+fn lock_toast(ex: &mut Executor, relid: Oid) -> Result<()> {
+    let toast = ex.se().env.snapshot().relation(relid).and_then(|r| r.toast.as_ref().map(|t| t.table));
+    let Some(toast) = toast else { return Ok(()) };
+    if !ex.txn().lock_relation(toast, LockMode::RowExclusive, WaitPolicy::Block)? {
+        return Err(crate::error::relation_lock_not_available(&format!("pg_toast_{relid}")));
+    }
+    Ok(())
+}
+
+/// Lock the TOAST table when the version of a row at `key` has more long values than the `stay` that are
+/// kept: the others are deleted from it.
+pub(crate) fn lock_for_dropped(ex: &mut Executor, relid: Oid, key: &[u8], stay: usize) -> Result<()> {
+    if ex.se().env.snapshot().relation(relid).is_none_or(|r| r.toast.is_none()) {
+        return Ok(());
+    }
+    let old = ex.txn().get(key)?;
+    let had = old.map(|old| RowHeader::long_values(&old)).transpose()?.map_or(0, |values| values.len());
+    if had > stay {
+        lock_toast(ex, relid)?;
+    }
+    Ok(())
 }
 
 /// [`long_values`] of a row that moves to a new storage as it is (CLUSTER, VACUUM FULL), where its values
@@ -87,7 +121,7 @@ fn compressed_attnums(ex: &Executor, td: &TableDesc, row: &[Datum], values: &[Lo
 }
 
 fn with_kept_values(ex: &mut Executor, td: &TableDesc, row: &[Datum], kept: Vec<LongValue>) -> Result<Vec<LongValue>> {
-    let Some(toast) = ex.se().env.snapshot().relation(td.oid).and_then(|r| r.toast) else { return Ok(Vec::new()) };
+    let Some(toast) = ex.se().env.snapshot().relation(td.oid).and_then(|r| r.toast.as_ref().map(|t| t.table)) else { return Ok(Vec::new()) };
     let columns = stored_columns(td);
     let movable = movable_columns(&ex.se().env, &columns, row)?;
     if movable.is_empty() {
@@ -95,7 +129,7 @@ fn with_kept_values(ex: &mut Executor, td: &TableDesc, row: &[Datum], kept: Vec<
     }
     let new = movable.iter().filter(|i| !kept.iter().any(|v| v.attnum as usize == **i + 1)).count() as u64;
     // The numbers of the TOAST table's own rows serve as identities of its values.
-    let mut ids = if new > 0 { ex.txn().alloc_slots(toast.table, new)? } else { 0..0 };
+    let mut ids = if new > 0 { ex.txn().alloc_slots(toast, new)? } else { 0..0 };
     let mut values = Vec::with_capacity(movable.len());
     for i in movable {
         if let Some(v) = kept.iter().find(|v| v.attnum as usize == i + 1) {
@@ -109,6 +143,9 @@ fn with_kept_values(ex: &mut Executor, td: &TableDesc, row: &[Datum], kept: Vec<
     }
     if !values.is_empty() {
         ex.txn().note_long_values();
+    }
+    if new > 0 {
+        lock_toast(ex, td.oid)?;
     }
     Ok(values)
 }

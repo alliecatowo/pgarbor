@@ -195,7 +195,7 @@ pub(super) fn as_rebuilt(td: &TableDesc, heap_pages: u32, indexes: &mut [IndexSt
 pub(crate) fn before_truncate(cx: &mut ExecContext, tables: &[Oid]) -> Result<()> {
     let snap = cx.se.env.snapshot().clone();
     for &table in tables {
-        if let Some(toast) = snap.relation(table).and_then(|r| r.toast).filter(|t| snap.relation_stats(t.table).is_some()) {
+        if let Some(toast) = snap.relation(table).and_then(|r| r.toast.as_ref()).filter(|t| snap.relation_stats(t.table).is_some()) {
             change(cx, toast.table, |s| {
                 forget_table_size(s);
                 put_index(s, toast.index, 0, -1.0);
