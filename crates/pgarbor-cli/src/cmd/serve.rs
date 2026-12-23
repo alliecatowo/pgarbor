@@ -185,6 +185,9 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
     Ok(Exit::OK)
 }
 
+/// Server-level settings that serve applies itself (`command_line_settings`, `run_serve`).
+const SERVED_SERVER_SETTINGS: &[&str] = &["max_connections", "listen_addresses"];
+
 /// Validate `-c name=value` settings the way the server applies them at start, and return them in
 /// their SHOW form.
 fn command_line_settings(raw: &[String]) -> CliResult<Vec<(String, String)>> {
@@ -195,6 +198,16 @@ fn command_line_settings(raw: &[String]) -> CliResult<Vec<(String, String)>> {
             return Err(CliError::refused(format!("invalid -c setting \"{item}\": expected name=value")));
         };
         table.apply_command_line(name, value)?;
+        // A server-level setting is reported only where serve applies it; the session settings
+        // (SET-able by clients) take effect in every session.
+        let session_level = pgarbor::guc_def::find_def(name)
+            .is_some_and(|d| matches!(d.context, pgarbor::guc_def::GucContext::User | pgarbor::guc_def::GucContext::Superuser));
+        if !session_level && !SERVED_SERVER_SETTINGS.contains(&name) {
+            return Err(CliError::from(pgarbor_common::PgError::unimplemented(
+                "SERVE-SERVER-SETTING",
+                format!("server setting \"{name}\" at start"),
+            )));
+        }
         out.push((name.to_string(), table.show(name)?));
     }
     Ok(out)

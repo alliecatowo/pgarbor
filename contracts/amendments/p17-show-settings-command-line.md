@@ -9,6 +9,9 @@ source `command line` in SHOW and `pg_settings`. `RESET` returns to it.
   reset source of a value applied by `GucTable::apply_command_line`, which accepts any context.
 * `ServerConfig::command_line_gucs` and `SessionOptions::command_line_gucs` carry the values to every
   session. They are applied before the client's startup parameters, so a client still overrides them.
+* Only session settings (`User` and `Superuser` context) and `max_connections` and `listen_addresses`
+  are accepted. Any other server setting (for example `fsync`, `autovacuum`) returns `0A000`
+  (`SERVE-SERVER-SETTING`), because PGArbor does not apply it and must not report it as set.
 * `max_connections` sets the session limit. `listen_addresses` sets the one bind host; a list or `*`
   returns `0A000` (`SERVE-LISTEN-LIST`).
 
