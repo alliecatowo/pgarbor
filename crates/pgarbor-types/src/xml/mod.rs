@@ -11,7 +11,8 @@ pub use funcs::{table, TableValue};
 
 use crate::context::{DateStyle, IoConfig, IoCtx};
 use crate::datum::{DATE_INFINITY, DATE_NEG_INFINITY, TIMESTAMP_INFINITY, TIMESTAMP_NEG_INFINITY};
-use crate::text::encoding::{name_of, SQL_ASCII, UTF8};
+use crate::system_funcs::encoding_id;
+use crate::text::encoding::{from_client, name_of, SQL_ASCII, UTF8};
 use crate::{oids, registry};
 use crate::datum::{Datum, TypeId};
 use parser::{Doc, Kind, Options};
@@ -26,6 +27,8 @@ pub struct Decl {
     pub version: Option<String>,
     /// `standalone` when written.
     pub standalone: Option<bool>,
+    /// `encoding` as written (its name, not yet an encoding id).
+    pub encoding: Option<String>,
     /// Bytes the declaration occupies (0 when there is none).
     pub len: usize,
 }
@@ -68,7 +71,7 @@ pub fn parse_decl(s: &str) -> std::result::Result<Decl, &'static str> {
             return Err(SPACE);
         }
         rest = after;
-        value(&mut rest)?;
+        decl.encoding = Some(value(&mut rest)?.to_string());
         blank = blanks(&mut rest);
     }
     if let Some(after) = rest.strip_prefix("standalone") {
@@ -463,8 +466,24 @@ pub fn text_output(_ctx: &IoCtx, _ty: TypeId, d: &Datum) -> Result<String> {
     Ok(output(value_of(d)?))
 }
 
+/// PG `xml_recv`: the bytes are in the encoding the declaration names, UTF-8 when it names none; they are
+/// converted from that encoding to the database's, not from the client's.
 pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
-    input(ctx, ty, &ctx.codec().decode(buf)?)
+    // The declaration is ASCII, so it is read from the bytes up to its end without decoding the rest.
+    let head = match buf.windows(2).position(|w| w == b"?>") {
+        Some(end) => &buf[..end + 2],
+        None => buf,
+    };
+    // PG ignores a declaration that does not parse here: the value then has no encoding, and the parse reports it.
+    let decl = parse_decl(&String::from_utf8_lossy(head)).unwrap_or_default();
+    let encoding = match decl.encoding.as_deref() {
+        None => UTF8,
+        Some(name) => encoding_id(name).ok_or_else(|| {
+            PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("invalid encoding name \"{name}\""))
+        })?,
+    };
+    let text = from_client(buf, encoding, ctx.codec().server)?;
+    input(ctx, ty, &text)
 }
 
 pub fn send(ctx: &IoCtx, _ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
