@@ -258,6 +258,17 @@ impl<'a> CatalogTxn<'a> {
         if spec.kind == RelKind::PartitionedTable && spec.extra.partition_key.is_none() {
             return Err(PgError::internal("partitioned table without a partition key"));
         }
+        // PG `DefineRelation`: a foreign table cannot join a parent that has a unique or primary index.
+        if let Some(p) = spec.extra.partition_of.as_ref().filter(|_| spec.kind == RelKind::ForeignTable) {
+            if self.data.indexes.values().any(|i| i.table == p.parent && (i.unique || i.primary)) {
+                let name = self.data.relations.get(&p.parent).map_or_else(String::new, |r| r.name.clone());
+                return Err(PgError::new(
+                    SqlState::WRONG_OBJECT_TYPE,
+                    format!("cannot create foreign partition of partitioned table \"{name}\""),
+                )
+                .with_detail(format!("Table \"{name}\" contains indexes that are unique.")));
+            }
+        }
         self.ensure_temp_namespace(spec.namespace)?;
         if spec.persistence == Persistence::Temp && !self.temp_namespace_allowed(spec.namespace) {
             return Err(PgError::unimplemented("CAT-11", "temporary tables"));

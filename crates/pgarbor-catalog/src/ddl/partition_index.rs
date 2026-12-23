@@ -123,6 +123,23 @@ impl<'a> CatalogTxn<'a> {
             return Ok(());
         }
         self.check_partitioned_unique(rel, idx)?;
+        // PG `DefineIndex`: a foreign table gets no index, so a unique or primary key index cannot
+        // be made on a tree that holds one (any level below the table).
+        if idx.unique || idx.primary {
+            // PG reports the table that directly holds the foreign partition (recursion names it).
+            let holder = partition::all_partitions_of(&snap, table)?.iter().find_map(|(c, _)| {
+                let r = snap.relation(*c).filter(|r| r.kind == RelKind::ForeignTable)?;
+                r.partition_of.as_ref().map(|(p, _)| *p).or(Some(table))
+            });
+            if let Some(holder) = holder {
+                let name = snap.relation(holder).map_or_else(|| rel.name.clone(), |h| h.name.clone());
+                return Err(PgError::new(
+                    SqlState::WRONG_OBJECT_TYPE,
+                    format!("cannot create unique index on partitioned table \"{name}\""),
+                )
+                .with_detail(format!("Table \"{name}\" contains partitions that are foreign tables.")));
+            }
+        }
         let mut valid = true;
         for (child, _) in partition::partitions_of(&snap, table)? {
             let attached = snap.indexes_of(child).iter().find(|i| i.parent == index).map(|i| i.valid);

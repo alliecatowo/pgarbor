@@ -768,7 +768,7 @@ impl<'a> CatalogTxn<'a> {
             return Err(errors::system_catalog_permission(&name));
         }
         match snap.relation(oid) {
-            Some(r) if matches!(kind, RelKind::Table | RelKind::PartitionedTable) => Ok(r.clone()),
+            Some(r) if matches!(kind, RelKind::Table | RelKind::PartitionedTable | RelKind::ForeignTable) => Ok(r.clone()),
             _ => Err(errors::alter_action_not_supported(action, &name, kind_plural(kind))),
         }
     }

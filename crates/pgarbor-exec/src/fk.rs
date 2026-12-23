@@ -112,7 +112,7 @@ fn queue_referenced(ex: &mut Executor, td: &TableDesc, old: &[Datum], new: Optio
             continue;
         }
         let new_key = match new {
-            Some(new) if !cols_changed(&ex.cx.se.env, td, &fk.ref_cols, old, new)? => continue,
+            Some(new) if !pk_cols_changed(&ex.cx.se.env, td, &fk.ref_cols, old, new)? => continue,
             Some(new) => Some(key_vals(new, &fk.ref_cols)?),
             None => None,
         };
@@ -335,19 +335,21 @@ fn fire_action_on(
 pub fn validate_foreign_key(ex: &mut Executor, table: Oid, constraint: Oid) -> Result<()> {
     let fk_td = table_desc(&*ex.cx, table)?;
     if fk_td.kind == RelKind::PartitionedTable {
-        for leaf in leaf_partitions(ex.cx.se.env.snapshot(), table)? {
-            // Each partition validates its own constraint, the one whose `conparentid` is this constraint.
+        // Each direct partition validates its own constraint, the one whose `conparentid` is this
+        // constraint; a partitioned partition then passes the check down to its own partitions.
+        let direct = pgarbor_catalog::partition::partitions_of(ex.cx.se.env.snapshot(), table)?;
+        for (part, _) in direct {
             let own = ex
                 .cx
                 .se
                 .env
                 .snapshot()
-                .constraints_of(leaf)
+                .constraints_of(part)
                 .into_iter()
                 .find(|c| c.parent == constraint)
                 .map(|c| c.oid)
-                .ok_or_else(|| PgError::internal(format!("foreign key {constraint} has no constraint in partition {leaf}")))?;
-            validate_foreign_key(ex, leaf, own)?;
+                .ok_or_else(|| PgError::internal(format!("foreign key {constraint} has no constraint in partition {part}")))?;
+            validate_foreign_key(ex, part, own)?;
         }
         return Ok(());
     }
@@ -509,6 +511,26 @@ fn cols_changed(env: &dyn TypeEnv, td: &TableDesc, attnums: &[i16], old: &[Datum
         let o = col_val(old, *a)?;
         let n = col_val(new, *a)?;
         if !not_distinct(env, ty, &o, &n)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The referenced key changed (PG `ri_KeysEqual` on the PK side): a bytewise comparison, so a value
+/// that only compares equal (`-0` and `0` floats) still counts as changed and propagates.
+fn pk_cols_changed(env: &dyn TypeEnv, td: &TableDesc, attnums: &[i16], old: &[Datum], new: &[Datum]) -> Result<bool> {
+    if cols_changed(env, td, attnums, old, new)? {
+        return Ok(true);
+    }
+    for a in attnums {
+        let (o, n) = (col_val(old, *a)?, col_val(new, *a)?);
+        let same_bits = match (&o, &n) {
+            (Datum::Float8(x), Datum::Float8(y)) => x.to_bits() == y.to_bits(),
+            (Datum::Float4(x), Datum::Float4(y)) => x.to_bits() == y.to_bits(),
+            _ => true,
+        };
+        if !same_bits {
             return Ok(true);
         }
     }

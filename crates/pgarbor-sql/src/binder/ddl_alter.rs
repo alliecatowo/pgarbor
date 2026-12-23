@@ -2156,7 +2156,7 @@ pub fn bind_attach_partition(
         return Err(b.env.missing_relation(child.schema_str(), &child.name));
     };
     match child_kind {
-        RelKind::Table | RelKind::PartitionedTable => {}
+        RelKind::Table | RelKind::PartitionedTable | RelKind::ForeignTable => {}
         RelKind::Index | RelKind::PartitionedIndex | RelKind::CompositeType => {
             return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("cannot open relation \"{}\"", child.name))
                 .with_detail(format!("This operation is not supported for {}.", kind_plural(child_kind))));
