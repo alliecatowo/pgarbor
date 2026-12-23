@@ -531,7 +531,8 @@ fn cluster_table(cx: &mut ExecContext, table: Oid, verbose: bool) -> Result<()> 
         // PG `plan_cluster_use_sort` compares costs. Approximated here: a btree is scanned while the
         // table has never been measured and sorted afterwards.
         let measured = snap.relation_stats(table).is_some_and(|s| s.tuples >= 0.0);
-        let how = if index.method == IndexMethod::Btree && measured {
+        let btree = index.method == IndexMethod::Btree;
+        let how = if cluster_sorts(&cx.se, btree) || (btree && measured) {
             "sequential scan and sort".to_string()
         } else {
             format!("index scan on \"{}\"", index.name)
@@ -581,10 +582,16 @@ fn reorder_rows(ex: &mut Executor, td: &tabledesc::TableDesc, index: Oid) -> Res
     }
     let found = (rows.len(), layout.pages());
     let slots: Vec<u64> = rows.keys().copied().collect();
+    let btree = td.index(index).filter(|i| i.method == IndexMethod::Btree);
     let order = match point_gist_order(ex, td, index, &rows)? {
         Some(order) => order,
+        None if cluster_sorts(&ex.cx.se, btree.is_some()) => {
+            // PG `plan_cluster_use_sort`: with index scans disabled the sequential scan and sort wins, so
+            // the rows keep the order a sort of the heap order gives (ties included).
+            let idx = btree.ok_or_else(|| PgError::internal("CLUSTER sort without a btree index"))?;
+            sorted_order(ex, idx, &rows)?
+        }
         None => {
-            let btree = td.index(index).filter(|i| i.method == IndexMethod::Btree);
             let interval = match btree {
                 Some(idx) => index_key::interval_for_bounds(&ex.cx.se.env, idx.oid, &idx.key_cols, &[], None, None)?,
                 None => None,
@@ -621,6 +628,31 @@ fn reorder_rows(ex: &mut Executor, td: &tabledesc::TableDesc, index: Oid) -> Res
 }
 
 /// Row ids in the key order of the btree index `idx`.
+/// Whether CLUSTER sorts the heap instead of walking a btree index: the planner's choice when index scans
+/// are off (PG `plan_cluster_use_sort`: the index path then carries `disable_cost` and loses).
+fn cluster_sorts(se: &crate::context::SessionEnv<'_>, btree: bool) -> bool {
+    let index_scans = se.guc.get("enable_indexscan").map_or(true, |v| matches!(v.to_ascii_lowercase().as_str(), "on" | "true" | "yes" | "1"));
+    btree && !index_scans
+}
+
+/// The rowids of a CLUSTER sort: the rows in heap order, sorted by their btree key (the key without the
+/// rowid suffix), with the quicksort of PG's tuplesort, so equal keys keep the order that sort leaves them in.
+fn sorted_order(ex: &mut Executor, idx: &tabledesc::IndexDesc, rows: &BTreeMap<u64, ClusteredRow>) -> Result<Vec<u64>> {
+    let mut keyed: Vec<(Vec<u8>, u64)> = Vec::with_capacity(rows.len());
+    let mut ticks = 0u32;
+    for (&rowid, r) in rows {
+        ex.tick(&mut ticks)?;
+        let key = match index_key::make_entry(ex, idx, rowid, &r.row)? {
+            Some(entry) if entry.probe.is_none() => entry.key[..entry.key.len().saturating_sub(8)].to_vec(),
+            Some(entry) => entry.key,
+            None => Vec::new(),
+        };
+        keyed.push((key, rowid));
+    }
+    crate::sortutil::tuple_sort(&mut keyed, &mut |a, b| Ok(a.0.cmp(&b.0)))?;
+    Ok(keyed.into_iter().map(|(_, rowid)| rowid).collect())
+}
+
 fn btree_order(ex: &mut Executor, idx: &tabledesc::IndexDesc, interval: &index_key::KeyInterval) -> Result<Vec<u64>> {
     let mut order = Vec::new();
     let mut after: Option<Vec<u8>> = None;
@@ -1093,7 +1125,17 @@ fn new_filenodes(cx: &mut ExecContext, objects: Vec<Oid>) -> Result<()> {
 /// Fill the indexes of a table that CLUSTER or VACUUM FULL has rewritten. PG `reindex_relation` builds
 /// every index again from the rows, so index expressions run once per row.
 pub(crate) fn rebuild_after_rewrite(cx: &mut ExecContext, table: Oid) -> Result<()> {
-    let indexes: Vec<Oid> = cx.se.env.snapshot().indexes_of(table).iter().map(|i| i.oid).collect();
+    // An index that a failed CREATE INDEX CONCURRENTLY left invalid stays invalid: the rewrite does not
+    // rebuild it (PG leaves `INVALID` in `\d` after VACUUM FULL; REINDEX is what repairs it).
+    let indexes: Vec<Oid> = cx
+        .se
+        .env
+        .snapshot()
+        .indexes_of(table)
+        .iter()
+        .filter(|i| i.is_ready() && i.valid)
+        .map(|i| i.oid)
+        .collect();
     build_indexes(cx, table, &indexes).map(|_| ())
 }
 
