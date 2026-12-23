@@ -17,6 +17,7 @@ use crate::table::Table;
 /// One of the `\d` listings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Listing {
+    EventTriggers,
     Privileges,
     DefaultPrivileges,
     Roles,
@@ -142,6 +143,7 @@ pub fn listing_sql_with(listing: Listing, plus: bool, system: bool, pattern: &st
         }
         Listing::MaterializedViews => relations_sql("'m'", false, pattern, plus, system),
         Listing::Privileges => privileges_sql(pattern, system),
+        Listing::EventTriggers => event_triggers_sql(pattern, plus),
         Listing::DefaultPrivileges => default_privileges_sql(pattern),
         Listing::ForeignTables => {
             let kind = 'f';
@@ -185,6 +187,7 @@ pub fn listing_title(listing: Listing) -> &'static str {
         Listing::Schemas => "List of schemas",
         Listing::Databases => "List of databases",
         Listing::Privileges => "Access privileges",
+        Listing::EventTriggers => "List of event triggers",
         Listing::DefaultPrivileges => "Default access privileges",
     }
 }
@@ -727,6 +730,19 @@ fn relations_sql(kinds: &str, indexes: bool, pattern: &str, plus: bool, system: 
         } else {
             name_clause(pattern, "n.nspname", "c.relname", "pg_catalog.pg_table_is_visible(c.oid)")
         }
+    )
+}
+
+/// `\dy` (psql's `listEventTriggers`): the event triggers by name; `+` adds the description.
+fn event_triggers_sql(pattern: &str, plus: bool) -> String {
+    let filter = if pattern.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE evtname ~ {}", sql_literal(&pattern_to_regex(pattern)))
+    };
+    let description = if plus { ", pg_catalog.obj_description(e.oid, 'pg_event_trigger') AS \"Description\"" } else { "" };
+    format!(
+        r#"SELECT evtname AS "Name", evtevent AS "Event", pg_catalog.pg_get_userbyid(e.evtowner) AS "Owner", CASE evtenabled WHEN 'O' THEN 'enabled' WHEN 'R' THEN 'replica' WHEN 'A' THEN 'always' WHEN 'D' THEN 'disabled' END AS "Enabled", e.evtfoid::pg_catalog.regproc AS "Function", pg_catalog.array_to_string(ARRAY(SELECT x FROM pg_catalog.unnest(evttags) AS t(x)), ', ') AS "Tags"{description} FROM pg_catalog.pg_event_trigger e{filter} ORDER BY 1"#
     )
 }
 

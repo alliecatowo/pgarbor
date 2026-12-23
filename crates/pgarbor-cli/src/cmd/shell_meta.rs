@@ -98,7 +98,7 @@ pub fn run_meta(
     if system && (!matches!(command.as_str(), "dt" | "dv" | "di" | "ds" | "dm" | "d") || (command == "d" && !arg.is_empty())) {
         return Err(CliError::from(pgarbor_common::PgError::unimplemented("CLI-09", "the S modifier on this command")));
     }
-    if plus && !matches!(command.as_str(), "du" | "dg" | "d" | "dt" | "dv" | "di" | "ds" | "dm" | "dn") {
+    if plus && !matches!(command.as_str(), "du" | "dg" | "d" | "dt" | "dv" | "di" | "ds" | "dm" | "dn" | "dy") {
         return Err(CliError::from(pgarbor_common::PgError::unimplemented("CLI-09", &format!("\\{command}+"))));
     }
     match command.as_str() {
@@ -144,7 +144,7 @@ pub fn run_meta(
             redirect_output(ctx, arg);
             Ok(MetaOutcome::Continue)
         }
-        "du" | "dg" | "dx" | "dT" | "dD" | "dm" | "dE" | "df" | "dp" | "z" | "ddp" => {
+        "du" | "dg" | "dx" | "dT" | "dD" | "dm" | "dE" | "df" | "dp" | "z" | "ddp" | "dy" => {
             use crate::cmd::shell_describe::{run_listing, Listing};
             let listing = match command.as_str() {
                 "du" | "dg" => Listing::Roles,
@@ -154,6 +154,7 @@ pub fn run_meta(
                 "dm" => Listing::MaterializedViews,
                 "dp" | "z" => Listing::Privileges,
                 "ddp" => Listing::DefaultPrivileges,
+                "dy" => Listing::EventTriggers,
                 "dE" => Listing::ForeignTables,
                 _ => Listing::Functions,
             };
