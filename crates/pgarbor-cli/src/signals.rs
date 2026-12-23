@@ -63,6 +63,84 @@ pub fn reset() {
     LAST_SIGNAL.store(0, Ordering::SeqCst);
 }
 
+/// Holds signal handlers for as long as it lives (see [`guard`]) and then puts back the ones it
+/// replaced, so guards nest.
+#[must_use]
+pub struct Guard {
+    previous: Vec<(i32, usize)>,
+}
+
+/// Route SIGINT/SIGTERM/SIGHUP to the shutdown flag until the returned [`Guard`] is dropped. The
+/// outermost guard starts from a clear flag and leaves it clear; dropping it restores the default
+/// dispositions, so a Ctrl-C at the prompt kills the process again.
+pub fn guard() -> std::io::Result<Guard> {
+    guarded(&[SIGINT, SIGTERM, SIGHUP])
+}
+
+/// [`guard`] for SIGINT alone: an interactive statement or a pager takes Ctrl-C, while SIGTERM and
+/// SIGHUP keep ending the process.
+pub fn guard_interrupt() -> std::io::Result<Guard> {
+    guarded(&[SIGINT])
+}
+
+fn guarded(signals: &[i32]) -> std::io::Result<Guard> {
+    let mut held = Guard { previous: Vec::new() };
+    #[cfg(unix)]
+    {
+        let h = on_signal as extern "C" fn(i32) as usize;
+        for &sig in signals {
+            // SAFETY: as in [`install`].
+            let previous = unsafe { signal(sig, h) };
+            if previous == usize::MAX {
+                return Err(std::io::Error::last_os_error());
+            }
+            held.previous.push((sig, previous));
+        }
+    }
+    if held.outermost() {
+        reset();
+    }
+    Ok(held)
+}
+
+impl Guard {
+    /// No guard was in place for any of its signals before this one.
+    fn outermost(&self) -> bool {
+        self.previous.iter().all(|&(_, previous)| previous == 0)
+    }
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            for &(sig, previous) in &self.previous {
+                // SAFETY: `previous` is what `signal` returned for this signal.
+                unsafe { signal(sig, previous) };
+            }
+        }
+        if self.outermost() {
+            reset();
+        }
+    }
+}
+
+/// Sleep for `total` in short steps. False as soon as shutdown is requested; true when the whole
+/// pause elapsed.
+pub fn pause(total: std::time::Duration) -> bool {
+    let end = std::time::Instant::now() + total;
+    loop {
+        if shutdown_requested() {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        if now >= end {
+            return true;
+        }
+        std::thread::sleep((end - now).min(std::time::Duration::from_millis(50)));
+    }
+}
+
 /// Send `sig` to process `pid` (used by `branch exec` to forward SIGTERM/SIGINT to the child).
 /// Returns false when the process does not exist or on non-unix targets.
 pub fn send_signal(pid: u32, sig: i32) -> bool {

@@ -1,0 +1,82 @@
+use crate::support;
+use support::*;
+
+/// The object kinds that `pgarbor dump` writes beyond tables: a collation with a column that names
+/// it, a comment on a table and a column, and a row-level security policy. The expected lines are
+/// the ones PostgreSQL 18.6 accepts when it reloads the dump.
+#[test]
+fn dump_writes_collations_comments_and_policies_for_a_reload() {
+    let c=Cli::new(); c.init();
+    json_ok(c.sql("main","CREATE COLLATION c1 (provider = libc, locale = 'C'); CREATE TABLE t(id int, v text COLLATE c1); COMMENT ON TABLE t IS 'hi'; COMMENT ON COLUMN t.v IS 'val'; ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY p ON t FOR INSERT WITH CHECK (id > 0)"));
+    let dump=c.dir.path().join("dump.sql");
+    ok(c.run(&["dump",path(&c.db),"--output",path(&dump)]));
+    let text=std::fs::read_to_string(&dump).unwrap();
+    for line in [
+        "CREATE COLLATION public.c1 (provider = libc, locale = 'C');",
+        "CREATE TABLE public.t (id integer, v text COLLATE public.c1);",
+        "ALTER TABLE public.t ENABLE ROW LEVEL SECURITY;",
+        "CREATE POLICY p ON public.t FOR INSERT WITH CHECK ((id > 0));",
+        "COMMENT ON TABLE public.t IS 'hi';",
+        "COMMENT ON COLUMN public.t.v IS 'val';",
+    ] {
+        assert!(text.contains(line), "missing `{line}` in:\n{text}");
+    }
+}
+
+/// Dumps what `setup` makes, loads the dump into a new file, and asks both the same questions.
+fn reloads_alike(setup: &str, questions: &[&str]) {
+    let c=Cli::new(); c.init();
+    json_ok(c.sql("main",setup));
+    let dump=c.dir.path().join("dump.sql");
+    ok(c.run(&["dump",path(&c.db),"--output",path(&dump)]));
+    let copy=c.dir.path().join("copy.pgarbor");
+    ok(c.run(&["init",path(&copy)]));
+    ok(c.run(&["import",path(&dump),"--db",path(&copy)]));
+    let again=c.dir.path().join("again.sql");
+    ok(c.run(&["dump",path(&copy),"--output",path(&again)]));
+    for question in questions {
+        let ask=|db: &std::path::Path| json_ok(c.run(&["--json","exec",path(db),"--branch","main","-c",question]))["statements"][0]["rows"].clone();
+        assert_eq!(ask(&c.db), ask(&copy), "{question}\n{}", std::fs::read_to_string(&dump).unwrap());
+    }
+}
+
+#[test]
+fn a_reload_keeps_what_partitions_and_children_have_of_their_own() {
+    reloads_alike(
+        "CREATE TABLE p(a int, b text) PARTITION BY LIST (a); CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1); \
+         CREATE TABLE p2(b text, a int); ALTER TABLE p ATTACH PARTITION p2 FOR VALUES IN (2); \
+         CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; \
+         CREATE TRIGGER tg BEFORE INSERT ON p FOR EACH ROW EXECUTE FUNCTION f(); ALTER TABLE p1 DISABLE TRIGGER tg; \
+         ALTER TABLE p1 ALTER b SET NOT NULL; \
+         CREATE TABLE par(x int, y int); CREATE TABLE ch() INHERITS (par); ALTER TABLE ch ALTER y SET NOT NULL; \
+         INSERT INTO p VALUES (1,'one'), (2,'two')",
+        &[
+            "SELECT tgrelid::regclass::text, tgname, tgenabled, tgparentid <> 0 FROM pg_trigger ORDER BY 1",
+            "SELECT conrelid::regclass::text, conname FROM pg_constraint WHERE contype = 'n' ORDER BY 1, 2",
+            "SELECT * FROM p2",
+            "SELECT inhrelid::regclass::text, inhparent::regclass::text FROM pg_inherits ORDER BY 1",
+        ],
+    );
+}
+
+#[test]
+fn a_reload_keeps_settings_of_tables_rules_and_indexes() {
+    reloads_alike(
+        "REVOKE USAGE ON LANGUAGE plpgsql FROM public; COMMENT ON SCHEMA public IS 'hi'; \
+         CREATE TABLE u(a text); ALTER TABLE u SET (toast.autovacuum_enabled=false); \
+         CREATE TABLE w(a text); CREATE RULE r AS ON INSERT TO u DO INSTEAD INSERT INTO w VALUES (new.a); ALTER TABLE u DISABLE RULE r; \
+         CREATE INDEX ui ON u(a); ALTER TABLE u CLUSTER ON ui; \
+         CREATE INDEX wi ON w(lower(a)); ALTER INDEX wi ALTER COLUMN 1 SET STATISTICS 50; \
+         CREATE TYPE ct AS (x int, y text); CREATE TABLE tc OF ct; ALTER TABLE tc ALTER x SET DEFAULT 7; ALTER TABLE tc ALTER y SET NOT NULL",
+        &[
+            "SELECT lanacl::text FROM pg_language WHERE lanname = 'plpgsql'",
+            "SELECT obj_description('public'::regnamespace, 'pg_namespace')",
+            "SELECT t.reloptions::text FROM pg_class c JOIN pg_class t ON t.oid = c.reltoastrelid WHERE c.relname = 'u'",
+            "SELECT rulename, ev_enabled FROM pg_rewrite WHERE rulename = 'r'",
+            "SELECT indisclustered FROM pg_index WHERE indexrelid = 'ui'::regclass",
+            "SELECT attstattarget FROM pg_attribute WHERE attrelid = 'wi'::regclass",
+            "SELECT reloftype::regtype::text FROM pg_class WHERE relname = 'tc'",
+            "SELECT a.attname, a.attnotnull, pg_get_expr(d.adbin, d.adrelid) FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum WHERE a.attrelid = 'tc'::regclass AND a.attnum > 0 ORDER BY a.attnum",
+        ],
+    );
+}

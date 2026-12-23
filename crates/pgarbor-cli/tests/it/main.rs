@@ -17,5 +17,8 @@ mod process_lifecycle;
 mod serve_branch_commands_e2e;
 mod serve_branch_exec_e2e;
 mod sql_roundtrip;
+mod dump_objects;
 mod stored_expr_text;
 mod sqljson;
+mod shell_psql;
+mod sugar_suggest;

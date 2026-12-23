@@ -165,6 +165,18 @@ fn render(cmd: &ClapCommand, words: &[&str]) -> String {
             s.push_str(&esc_block(first_line(&about)));
         }
     }
+
+    // The examples are the `Examples:` block of `--help` (`after_help`), copied line for line.
+    if let Some(help) = cmd.get_after_help().map(|h| h.to_string()) {
+        let examples: Vec<&str> = help.lines().map(str::trim).skip_while(|l| *l != "Examples:").skip(1).filter(|l| !l.is_empty()).collect();
+        if !examples.is_empty() {
+            s.push_str(".SH EXAMPLES\n.nf\n");
+            for line in examples {
+                let _ = writeln!(s, "{}", esc_line(line));
+            }
+            s.push_str(".fi\n");
+        }
+    }
     s
 }
 
@@ -196,4 +208,16 @@ fn write_pages(dir: &Path, all: &[Page]) -> CliResult<()> {
         std::fs::write(&path, page.text.as_bytes()).map_err(|e| CliError::io("write man page", &e))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pages;
+
+    #[test]
+    fn every_page_carries_the_examples_of_its_command() {
+        for page in pages() {
+            assert!(page.text.contains(".SH EXAMPLES\n.nf\npgarbor "), "{} has no EXAMPLES section", page.file);
+        }
+    }
 }

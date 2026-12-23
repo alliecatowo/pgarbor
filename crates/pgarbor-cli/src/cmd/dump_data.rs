@@ -65,11 +65,18 @@ pub fn dump_table_data(
     blockers: &mut Vec<String>,
     out: &mut dyn Write,
 ) -> Result<u64, CliError> {
+    let target = format!("{}.{}", crate::cmd::dump::quote_ident(&table.schema)?, crate::cmd::dump::quote_ident(&table.name)?);
     if table.columns.is_empty() {
-        return Ok(0);
+        // Without columns a row has no value to write, so each row is a DEFAULT VALUES insert.
+        let counted = crate::cmd::dump::text_rows(session, &format!("SELECT count(*) FROM ONLY {target}"))?;
+        let first = counted.first().ok_or_else(|| CliError::internal("row count returned no row"))?;
+        let count: u64 = crate::cmd::dump::required(first, 0)?.parse().map_err(|_| CliError::internal("invalid row count"))?;
+        for _ in 0..count {
+            out.write_all(format!("INSERT INTO {target} DEFAULT VALUES;\n").as_bytes()).map_err(|e| CliError::io("write dump data", &e))?;
+        }
+        return Ok(count);
     }
     let columns = table.columns.iter().map(|c| crate::cmd::dump::quote_ident(c)).collect::<Result<Vec<_>, _>>()?.join(", ");
-    let target = format!("{}.{}", crate::cmd::dump::quote_ident(&table.schema)?, crate::cmd::dump::quote_ident(&table.name)?);
     if copy && omitted.is_empty() {
         return copy_table_data(session, &target, &columns, out);
     }

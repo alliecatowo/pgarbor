@@ -52,8 +52,16 @@ pub fn run(ctx: &mut Ctx, args: &ImportArgs) -> CliResult<Exit> {
     match (result, close_result) {
         (Err(e), _) => Err(e),
         (Ok(_), Err(e)) => Err(e),
-        (Ok(exit), Ok(())) => Ok(exit),
+        (Ok(exit), Ok(())) => {
+            if exit.code() == 0 { ctx.hint(&crate::next_steps::next_after_import(&target.db_path.display().to_string(), &branch)); }
+            Ok(exit)
+        }
     }
+}
+
+/// The progress line of a running import (terminal only, see `Ctx::progress`).
+fn import_progress(statements: u64, rows: u64) -> String {
+    format!("importing: {}, {} copied", plural(statements, "statement"), plural(rows, "row"))
 }
 
 fn plural(n: u64, word: &str) -> String {
@@ -112,7 +120,7 @@ fn import_items(ctx: &mut Ctx, args: &ImportArgs, session: &mut pgarbor::Session
                 if let Some(e) = out.error {
                     errors.push(ScriptErrorJson { statement: item.index, line: item.line,
                         sqlstate: e.sqlstate.code().to_string(), message: e.message.clone(), context: e.context.clone() });
-                    if !ctx.json { crate::render::print_error(ctx, &item.text, &e)?; }
+                    if !ctx.json { crate::render::print_error_in(ctx, session, &item.text, &e)?; }
                     *failed = true;
                     Ok(args.continue_on_error)
                 } else {
@@ -138,14 +146,17 @@ fn import_items(ctx: &mut Ctx, args: &ImportArgs, session: &mut pgarbor::Session
         let items = splitter.push_line(&line)?;
         for item in items {
             if !process(item, &mut *session, ctx, &mut statements_run, &mut copy_rows, &mut errors, &mut failed)? { stop = true; break; }
+            ctx.progress(|| import_progress(statements_run, copy_rows));
         }
         if stop { break; }
     }
     if !stop {
         for item in splitter.finish()? {
             if !process(item, &mut *session, ctx, &mut statements_run, &mut copy_rows, &mut errors, &mut failed)? { stop = true; break; }
+            ctx.progress(|| import_progress(statements_run, copy_rows));
         }
     }
+    ctx.progress_clear();
     let mut rollback_failed = false;
     if args.single_transaction {
         if !failed && !stop {

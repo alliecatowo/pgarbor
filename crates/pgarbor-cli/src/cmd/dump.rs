@@ -17,7 +17,8 @@ pub fn run(ctx: &mut Ctx, args: &DumpArgs) -> CliResult<Exit> {
     let branch = crate::paths::bind_branch(&db, &target)?;
     let mut session = db.session(&branch, pgarbor::SessionOptions::default())?;
     session.simple_query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")?;
-    let work = build_dump(&mut session, args);
+    let work = build_dump(&mut session, args, ctx);
+    ctx.progress_clear();
     let _ = session.simple_query("ROLLBACK");
     session.close();
     db.close()?;
@@ -32,6 +33,7 @@ pub fn run(ctx: &mut Ctx, args: &DumpArgs) -> CliResult<Exit> {
         let published = (|| -> std::io::Result<()> {file.write_all(text.as_bytes())?;file.sync_all()?;std::fs::rename(&tmp,path)?;Ok(())})();
         if let Err(e) = published {let _=std::fs::remove_file(&tmp);return Err(CliError::io("write dump", &e));}
         if ctx.json {ctx.emit_json(&serde_json::json!({"path":path.display().to_string(),"tables":tables,"rows":rows,"bytes":text.len()}))?;}
+        if ctx.progress {ctx.info(&format!("dumped {tables} tables, {rows} rows to {}", path.display()));}
     } else {use std::io::Write;ctx.out.write_all(text.as_bytes())?;ctx.out.flush()?;}
     Ok(Exit::OK)
 }
@@ -91,6 +93,17 @@ mod tests {
     }
 
     #[test]
+    fn table_statements_name_their_parents_and_clauses() {
+        assert_eq!(create_table_statement("public.t", "a integer", " WITH (fillfactor='70')", None),
+            "CREATE TABLE public.t (a integer) WITH (fillfactor='70')");
+        assert_eq!(create_table_statement("public.z", "", "", None), "CREATE TABLE public.z ()");
+        assert_eq!(create_table_statement("public.c", "x integer", " INHERITS (public.p)", None),
+            "CREATE TABLE public.c (x integer) INHERITS (public.p)");
+        assert_eq!(create_table_statement("public.p1", "", " TABLESPACE fast", Some("PARTITION OF public.p FOR VALUES IN (1)")),
+            "CREATE TABLE public.p1 PARTITION OF public.p FOR VALUES IN (1) TABLESPACE fast");
+    }
+
+    #[test]
     fn refusal_names_every_blocker_and_keeps_unsupported_exit() {
         let blockers = vec!["public.items_id_seq (sequence)".to_owned(), "public.item_view (view)".to_owned()];
         let err = refuse(&blockers);
@@ -131,6 +144,39 @@ fn refuse(blockers: &[String]) -> CliError {
     let plural=if blockers.len()==1 {""} else {"s"};
     CliError::from(PgError::unimplemented("CLI-26",format!("dump of {} unsupported object{plural} [{}]",blockers.len(),blockers.join("; ")))
         .with_hint("nothing was written; drop or replace the listed objects and rerun dump, or back up the database file itself while no writer has it open"))
+}
+/// `ALTER VIEW ... ALTER COLUMN ... SET DEFAULT` for each column default of a view. It must follow the
+/// view's definition, so it is emitted after the views.
+fn view_column_defaults(s: &mut pgarbor::Session, relations: &[Vec<Option<String>>]) -> CliResult<String> {
+    let mut text = String::new();
+    for row in text_rows(s, "SELECT a.attrelid, a.attname, pg_get_expr(d.adbin, d.adrelid) FROM pg_attrdef d JOIN pg_attribute a ON a.attrelid=d.adrelid AND a.attnum=d.adnum JOIN pg_class c ON c.oid=d.adrelid WHERE c.relkind='v' ORDER BY d.adrelid, d.adnum")? {
+        let oid = required(&row, 0)?;
+        let Some(view) = relations.iter().find(|r| r.first().and_then(|v| v.as_deref()) == Some(oid)) else {
+            return Err(CliError::internal("view column default without a relation"));
+        };
+        text.push_str(&format!("ALTER VIEW {} ALTER COLUMN {} SET DEFAULT {};\n", qualified_name(required(view, 1)?, required(view, 2)?)?, quote_ident(required(&row, 1)?)?, required(&row, 2)?));
+    }
+    Ok(text)
+}
+/// `CREATE TABLE` for a table, or for a partition, which takes its columns from its parent.
+fn create_table_statement(qualified: &str, defs: &str, clauses: &str, partition_of: Option<&str>) -> String {
+    match partition_of {
+        Some(clause) => format!("CREATE TABLE {qualified} {clause}{clauses}"),
+        None => format!("CREATE TABLE {qualified} ({defs}){clauses}"),
+    }
+}
+/// The ` WITH (...)` clause of a table's storage parameters, or nothing when it has none.
+fn reloptions_clause(s: &mut pgarbor::Session, oid: u32) -> CliResult<String> {
+    let mut items = Vec::new();
+    for row in text_rows(s, &format!("SELECT o.option_name, o.option_value FROM pg_class c, pg_options_to_table(c.reloptions) o WHERE c.oid={oid}"))? {
+        // A parameter name may be qualified by a namespace, as in toast.autovacuum_enabled.
+        let name = required(&row, 0)?.split('.').map(quote_ident).collect::<CliResult<Vec<_>>>()?.join(".");
+        items.push(format!("{name}={}", quote_literal(required(&row, 1)?)?));
+    }
+    for row in text_rows(s, &format!("SELECT o.option_name, o.option_value FROM pg_class c JOIN pg_class t ON t.oid=c.reltoastrelid, pg_options_to_table(t.reloptions) o WHERE c.oid={oid}"))? {
+        items.push(format!("toast.{}={}", quote_ident(required(&row, 0)?)?, quote_literal(required(&row, 1)?)?));
+    }
+    Ok(if items.is_empty() { String::new() } else { format!(" WITH ({})", items.join(", ")) })
 }
 fn relkind_name(kind: &str) -> &'static str {
     match kind {"r"=>"table","i"=>"index","S"=>"sequence","v"=>"view","m"=>"materialized view","c"=>"composite type","f"=>"foreign table","p"=>"partitioned table","I"=>"partitioned index",_=>"relation"}
@@ -273,6 +319,12 @@ struct TableDdl {
     oid: String,
     qualified: String,
     columns: Vec<ColumnDdl>,
+    /// What follows the column list: `PARTITION BY`, then the ` WITH (...)` storage parameters.
+    clauses: String,
+    /// Tables that must exist before this one is created.
+    needs: Vec<String>,
+    /// For a partition: `PARTITION OF parent FOR VALUES ...`, which takes the place of the columns.
+    partition_of: Option<String>,
 }
 
 /// Emit table DDL so that everything a column uses exists before it. A table is created
@@ -302,7 +354,7 @@ fn schedule_tables(tables: &[TableDdl], routines: &[RoutineDdl], text: &mut Stri
     let create = |table: &TableDdl, count: usize, text: &mut String| {
         let columns = &table.columns[..count];
         let defs = columns.iter().map(|c| c.def.as_str()).collect::<Vec<_>>().join(", ");
-        text.push_str(&format!("CREATE TABLE {} ({defs});\n", table.qualified));
+        text.push_str(&format!("{};\n", create_table_statement(&table.qualified, &defs, &table.clauses, table.partition_of.as_deref())));
         for (_, ddl) in columns.iter().filter_map(|c| c.identity.as_ref()) {
             text.push_str(ddl);
         }
@@ -335,7 +387,7 @@ fn schedule_tables(tables: &[TableDdl], routines: &[RoutineDdl], text: &mut Stri
         }
         for (table, done) in tables.iter().zip(&mut emitted) {
             match done {
-                None if table.columns.iter().all(|c| ready(c, &created, &complete, &whole)) => {
+                None if table.needs.iter().all(|oid| created.contains(oid.as_str())) && table.columns.iter().all(|c| ready(c, &created, &complete, &whole)) => {
                     create(table, table.columns.len(), text);
                     created.extend(provides(table, table.columns.len()));
                     *done = Some(table.columns.len());
@@ -399,12 +451,13 @@ fn read_routines(s: &mut pgarbor::Session, blockers: &mut Vec<String>) -> CliRes
     // A type's constructor functions are created with the type (PG: an internal dependency).
     let constructors: std::collections::HashSet<String> = text_rows(s,"SELECT objid FROM pg_depend WHERE classid=1255 AND refclassid=1247 AND deptype='i'")?
         .into_iter().filter_map(|r|r.into_iter().next().flatten()).collect();
-    for p in text_rows(s,"SELECT p.oid, n.nspname, p.proname, p.prokind, p.proowner, p.proacl FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname NOT IN ('pg_catalog','information_schema') ORDER BY p.oid")? {
+    for p in text_rows(s,"SELECT p.oid, n.nspname, p.proname, p.prokind FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname NOT IN ('pg_catalog','information_schema') ORDER BY p.oid")? {
         let oid=required(&p,0)?.to_owned();
         if constructors.contains(&oid) {continue;}
         let qualified=qualified_name(required(&p,1)?,required(&p,2)?)?;
+        // Aggregates are written by dump_extras::aggregates; window functions are not dumped.
+        if required(&p,3)?=="a" {continue;}
         if !matches!(required(&p,3)?,"f"|"p") {blockers.push(format!("{qualified} (routine): aggregate or window function"));continue;}
-        if required(&p,4)?!="10" || p.get(5).is_some_and(Option::is_some) {blockers.push(format!("{qualified} (routine): custom ownership or privileges"));continue;}
         let number=oid.parse::<u32>().map_err(|_|CliError::internal("invalid routine oid"))?;
         let rows=text_rows(s,&format!("SELECT pg_get_functiondef({number}::oid)"))?;
         let def=required(rows.first().ok_or_else(||CliError::internal("missing routine definition"))?,0)?.to_owned();
@@ -416,41 +469,67 @@ fn read_routines(s: &mut pgarbor::Session, blockers: &mut Vec<String>) -> CliRes
 /// `CREATE TRIGGER` for every user trigger, each followed by its firing state when not the default.
 fn read_triggers(s: &mut pgarbor::Session, blockers: &mut Vec<String>) -> CliResult<Vec<String>> {
     let mut triggers=Vec::new();
-    for t in text_rows(s,"SELECT pg_get_triggerdef(t.oid), t.tgenabled, t.tgisinternal, n.nspname, c.relname, t.tgname FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid JOIN pg_namespace n ON n.oid=c.relnamespace ORDER BY t.tgrelid, t.tgname")? {
+    let state_of=|enabled:&str|match enabled {"D"=>"DISABLE","R"=>"ENABLE REPLICA","A"=>"ENABLE ALWAYS",_=>"ENABLE"};
+    // The clone a partition has of its parent's trigger is made with it; only its own firing state is stated,
+    // after the state of its parent, whose ALTER TABLE sets the clones too.
+    let mut clones=Vec::new();
+    let all=text_rows(s,"SELECT oid, tgparentid, tgenabled FROM pg_trigger")?;
+    let parent_of:std::collections::HashMap<&str,(&str,&str)>=all.iter().map(|r|Ok((required(r,0)?,(required(r,1)?,required(r,2)?)))).collect::<CliResult<_>>()?;
+    for t in text_rows(s,"SELECT pg_get_triggerdef(t.oid), t.tgenabled, t.tgisinternal, n.nspname, c.relname, t.tgname, t.tgparentid FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid JOIN pg_namespace n ON n.oid=c.relnamespace ORDER BY t.tgrelid, t.tgname")? {
         let table=qualified_name(required(&t,3)?,required(&t,4)?)?;
-        let state=match required(&t,1)? {"D"=>Some("DISABLE"),"R"=>Some("ENABLE REPLICA"),"A"=>Some("ENABLE ALWAYS"),_=>None};
+        let state=Some(state_of(required(&t,1)?)).filter(|state|*state!="ENABLE");
         if required(&t,2)?=="t" {
             // Reloading the constraint recreates its triggers in the default state only.
             if state.is_some() {blockers.push(format!("{table} (table): disabled or replica constraint triggers"));}
             continue;
         }
+        let mut ancestor=required(&t,6)?;
+        if ancestor!="0" {
+            if parent_of.get(ancestor).is_some_and(|(_,enabled)|required(&t,1).is_ok_and(|own|own!=*enabled)) {
+                let mut depth=0;
+                while let Some((next,_))=parent_of.get(ancestor).filter(|_|depth<parent_of.len()) {ancestor=next;depth+=1;}
+                clones.push((depth,format!("ALTER TABLE {table} {} TRIGGER {};\n",state_of(required(&t,1)?),quote_ident(required(&t,5)?)?)));
+            }
+            continue;
+        }
         triggers.push(format!("{};\n",required(&t,0)?));
         if let Some(state)=state {triggers.push(format!("ALTER TABLE {table} {state} TRIGGER {};\n",quote_ident(required(&t,5)?)?));}
     }
+    clones.sort_by_key(|(depth,_)|*depth);
+    triggers.extend(clones.into_iter().map(|(_,ddl)|ddl));
     Ok(triggers)
 }
 
-fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,usize,u64)> {
-    let relations=text_rows(s,"SELECT c.oid, n.nspname, c.relname, c.relkind, c.relrowsecurity, c.relforcerowsecurity, c.relacl, c.relowner, c.relpersistence, c.reloptions, c.relreplident FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg_toast%' ORDER BY c.oid")?;
+fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliResult<(String,usize,u64)> {
+    let relations=text_rows(s,"SELECT c.oid, n.nspname, c.relname, c.relkind, c.relrowsecurity, c.relforcerowsecurity, c.relacl, c.relowner, c.relpersistence, c.reloptions, c.relreplident, c.reltablespace, c.reloftype FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg_toast%' ORDER BY c.oid")?;
     let mut blockers:Vec<String>=Vec::new();
     for r in &relations {
         let kind=required(r,3)?;let object=qualified_name(required(r,1)?,required(r,2)?)?;let what=relkind_name(kind);
         // A composite type's relation is dumped as its type.
         if kind=="c" {continue;}
-        if !matches!(kind,"r"|"i"|"S"|"v"|"m") {blockers.push(format!("{object} ({what})"));continue;}
-        if required(r,7)?!="10" || required(r,8)?!="p" || r.get(9).is_some_and(Option::is_some) || required(r,10)?!=if matches!(kind,"r"|"m") {"d"} else {"n"} {blockers.push(format!("{object} ({what}): custom ownership, persistence, options or replica identity"));}
-        if required(r,4)?=="t" || required(r,5)?=="t" || r.get(6).is_some_and(Option::is_some) {blockers.push(format!("{object} ({what}): row security or custom relation privileges"));}
+        if !matches!(kind,"r"|"i"|"S"|"v"|"m"|"p"|"I") {blockers.push(format!("{object} ({what})"));continue;}
+        if required(r,8)?!="p" || (!matches!(kind,"r"|"p") && r.get(9).is_some_and(Option::is_some)) || required(r,10)?!=if matches!(kind,"r"|"m"|"p") {"d"} else {"n"} {blockers.push(format!("{object} ({what}): custom ownership, persistence, options or replica identity"));}
     }
+    let collations=super::dump_extras::collations(s,&mut blockers)?;
+    // Tablespaces are in-place (a PGArbor database is one file), so each is recreated with LOCATION ''.
+    let tablespace_names:std::collections::HashMap<String,String>=text_rows(s,"SELECT oid, spcname FROM pg_tablespace")?
+        .iter().map(|r|Ok((required(r,0)?.to_owned(),quote_ident(required(r,1)?)?))).collect::<CliResult<_>>()?;
+    let mut tablespaces=String::new();
+    for r in text_rows(s,"SELECT spcname, spcowner, spcacl IS NOT NULL, spcoptions IS NOT NULL FROM pg_tablespace WHERE oid >= 16384 ORDER BY oid")? {
+        if required(&r,1)?!="10" || required(&r,2)?=="t" || required(&r,3)?=="t" {blockers.push(format!("{} (tablespace): custom owner, privileges or options",quote_ident(required(&r,0)?)?));continue;}
+        tablespaces.push_str(&format!("CREATE TABLESPACE {} LOCATION '';\n",quote_ident(required(&r,0)?)?));
+    }
+
     let types=super::dump_objects::types(s,&mut blockers)?;
     let mut routines=read_routines(s,&mut blockers)?;
     let triggers=read_triggers(s,&mut blockers)?;
-    for d in text_rows(s,"SELECT objoid FROM pg_description WHERE objoid >= 16384 ORDER BY objoid")? {
-        let oid=required(&d,0)?;
-        match relations.iter().find(|r|r.first().and_then(|v|v.as_deref())==Some(oid)) {
-            Some(r)=>blockers.push(format!("{} ({}): comment",qualified_name(required(r,1)?,required(r,2)?)?,relkind_name(required(r,3)?))),
-            None=>blockers.push(format!("object oid {oid} (comment)")),
-        }
-    }
+    let comments=super::dump_extras::comments(s,&mut blockers)?;
+    let rules=super::dump_extras::rules(s,&mut blockers)?;
+    let mut relation_privileges=super::dump_extras::schema_privileges(s,&mut blockers)?;
+    relation_privileges.extend(super::dump_extras::relation_privileges(s,&mut blockers)?);
+    relation_privileges.extend(super::dump_extras::routine_privileges(s,&mut blockers)?);
+    relation_privileges.extend(super::dump_extras::language_privileges(s,&mut blockers)?);
+    let (large_contents,large_definitions)=super::dump_extras::large_objects(s,&mut blockers)?;
     // A sequence outside the inventory is not created, so nothing that names it can be reloaded.
     if !args.data_only {
         let listed=|oid:&str|relations.iter().find(|r|r.first().and_then(|v|v.as_deref())==Some(oid));
@@ -470,23 +549,16 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
         .into_iter().filter_map(|r|r.into_iter().next().flatten()).collect();
     // Anything else the dump cannot reproduce: refuse rather than silently drop it.
     for (sql,what) in [
-        ("SELECT inhrelid FROM pg_inherits","table inheritance or partitioning"),
-        ("SELECT oid FROM pg_tablespace WHERE oid >= 16384","tablespaces"),
-        ("SELECT oid FROM pg_policy","row-level security policies"),
-        ("SELECT oid FROM pg_event_trigger","event triggers"),
-        ("SELECT oid FROM pg_rewrite WHERE ev_class >= 16384 AND rulename <> '_RETURN'","user-defined rules"),
-        ("SELECT oid FROM pg_operator WHERE oid >= 16384","user-defined operators"),
-        ("SELECT oid FROM pg_cast WHERE oid >= 16384","user-defined casts"),
-        ("SELECT oid FROM pg_collation WHERE oid >= 16384","user-defined collations"),
         ("SELECT oid FROM pg_conversion WHERE oid >= 16384","user-defined conversions"),
         ("SELECT oid FROM pg_opclass WHERE oid >= 16384","user-defined operator classes"),
         ("SELECT oid FROM pg_opfamily WHERE oid >= 16384","user-defined operator families"),
         ("SELECT oid FROM pg_extension WHERE extname <> 'plpgsql'","installed extensions"),
-        ("SELECT oid FROM pg_largeobject_metadata","large objects"),
         ("SELECT oid FROM pg_am WHERE oid >= 16384","user-defined access methods"),
         ("SELECT oid FROM pg_foreign_data_wrapper","foreign-data wrappers"),
         ("SELECT oid FROM pg_foreign_server","foreign servers"),
         ("SELECT oid FROM pg_default_acl","default privileges"),
+        // Tables are refused column by column above; no other relation may lose a column grant.
+        ("SELECT a.attrelid FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid WHERE a.attacl IS NOT NULL AND c.oid>=16384 AND c.relkind NOT IN ('r','p')","column privileges of a view"),
         ("SELECT oid FROM pg_publication","publications"),
         ("SELECT oid FROM pg_transform WHERE oid >= 16384","user-defined transforms"),
         ("SELECT oid FROM pg_language WHERE oid >= 16384","user-defined languages"),
@@ -500,7 +572,10 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
     }
     let schemas=text_rows(s,"SELECT nspname FROM pg_namespace WHERE nspname NOT IN ('pg_catalog','information_schema','public') AND nspname NOT LIKE 'pg_toast%' AND nspname NOT LIKE 'pg_temp%' ORDER BY nspname")?;
     let mut text=String::from("-- PGArbor plain SQL dump\nSET standard_conforming_strings = on;\n");
-    if !args.data_only {for r in schemas {text.push_str(&format!("CREATE SCHEMA {};\n",quote_ident(required(&r,0)?)?));}text.push_str(&types);}
+    if !args.data_only {for r in schemas {text.push_str(&format!("CREATE SCHEMA {};\n",quote_ident(required(&r,0)?)?));}
+        if !tablespaces.is_empty() {text.push_str(&format!("SET allow_in_place_tablespaces = on;\n{tablespaces}RESET allow_in_place_tablespaces;\n"));}
+        text.push_str(&collations);text.push_str(&types);
+}
     // A data-only dump writes none of these objects, so they must not block it either.
     let text_search=if args.data_only {String::new()} else {super::dump_extras::text_search(s,&mut blockers)?};
     if !args.data_only {text.push_str(&text_search);}
@@ -561,16 +636,50 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
             else if relations.iter().any(|r|r.first().and_then(|v|v.as_deref())==Some(referenced) && r.get(3).and_then(|v|v.as_deref())==Some("r")) {entry.needs_complete.push(referenced.to_owned());}
         }
     }
+    // Each table that inherits from others (and is not a partition), with its parents in order.
+    let mut inherits=std::collections::HashMap::<String,Vec<(String,String)>>::new();
+    for row in text_rows(s,"SELECT i.inhrelid, i.inhparent FROM pg_inherits i JOIN pg_class c ON c.oid=i.inhrelid WHERE NOT c.relispartition AND c.relkind='r' ORDER BY i.inhrelid, i.inhseqno")? {
+        let parent=required(&row,1)?;
+        let Some(parent_row)=relations.iter().find(|r|r.first().and_then(|v|v.as_deref())==Some(parent)) else {return Err(CliError::internal("parent table is not listed"));};
+        let parent_name=qualified_name(required(parent_row,1)?,required(parent_row,2)?)?;
+        inherits.entry(required(&row,0)?.to_owned()).or_default().push((parent.to_owned(),parent_name));
+    }
+    // Each partition's parent, and the bound that its `PARTITION OF` clause states.
+    let mut partition_of=std::collections::HashMap::<String,(String,String)>::new();
+    for row in text_rows(s,"SELECT i.inhrelid, i.inhparent, pg_get_expr(c.relpartbound, c.oid) FROM pg_inherits i JOIN pg_class c ON c.oid=i.inhrelid WHERE c.relispartition AND c.relkind IN ('r','p')")? {
+        let parent=required(&row,1)?;
+        let Some(parent_row)=relations.iter().find(|r|r.first().and_then(|v|v.as_deref())==Some(parent)) else {return Err(CliError::internal("partition parent is not listed"));};
+        let parent_name=qualified_name(required(parent_row,1)?,required(parent_row,2)?)?;
+        partition_of.insert(required(&row,0)?.to_owned(),(parent.to_owned(),format!("PARTITION OF {parent_name} {}",required(&row,2)?)));
+    }
+    // The columns that have a default, by table OID and column name.
+    let defaulted:std::collections::HashSet<(String,String)>=text_rows(s,"SELECT d.adrelid, a.attname FROM pg_attrdef d JOIN pg_attribute a ON a.attrelid=d.adrelid AND a.attnum=d.adnum")?
+        .iter().map(|r|Ok((required(r,0)?.to_owned(),required(r,1)?.to_owned()))).collect::<CliResult<_>>()?;
     let mut delayed_defaults=Vec::new();let mut index_defaults=Vec::new();
     let mut table_ddl=Vec::new();let mut owned=Vec::new();let mut tables=Vec::new();let mut constraints=Vec::new();let mut foreign_keys=Vec::new();let mut indexes=Vec::new();
     for r in &relations {
-        if required(r,3)?!="r" {continue;}
+        let kind=required(r,3)?;
+        if !matches!(kind,"r"|"p") {continue;}
         let oid=required(r,0)?.parse::<u32>().map_err(|_|CliError::internal("invalid relation oid"))?;
         let schema=required(r,1)?.to_owned();let name=required(r,2)?.to_owned();
         let qualified=format!("{}.{}",quote_ident(&schema)?,quote_ident(&name)?);
-        let constraint_rows=text_rows(s,&format!("SELECT conname, pg_get_constraintdef(oid), condeferrable, condeferred, convalidated, contype, conenforced FROM pg_constraint WHERE conrelid={oid} ORDER BY oid"))?;
-        let columns=text_rows(s,&format!("SELECT a.attname, format_type(a.atttypid,a.atttypmod), a.attnotnull, pg_get_expr(d.adbin,d.adrelid), a.attidentity, a.attgenerated, d.oid, a.attnum, a.atttypid FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum WHERE a.attrelid={oid} AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum"))?;
+        let constraint_rows=text_rows(s,&format!("SELECT conname, pg_get_constraintdef(oid), condeferrable, condeferred, convalidated, contype, conenforced, conislocal, coninhcount FROM pg_constraint WHERE conrelid={oid} ORDER BY oid"))?;
+        let columns=text_rows(s,&format!("SELECT a.attname, format_type(a.atttypid,a.atttypmod), a.attnotnull, pg_get_expr(d.adbin,d.adrelid), a.attidentity, a.attgenerated, d.oid, a.attnum, a.atttypid, a.attislocal FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum WHERE a.attrelid={oid} AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum"))?;
+        let collated=super::dump_extras::column_collations(s,oid)?;
         let mut ddl_columns=Vec::new();let mut names=Vec::new();let mut identity_always=Vec::new();
+        let typed=match required(r,12)? {"0"=>None,of=>Some(text_rows(s,&format!("SELECT format_type({of}::pg_catalog.oid, NULL)"))?.into_iter().next().and_then(|r|r.into_iter().next().flatten())
+            .ok_or_else(||CliError::internal("typed table without a type"))?)};
+        // PARTITION OF gives a partition its parent's column order. One that has another is created on its own
+        // and attached.
+        let reordered=match partition_of.get(&oid.to_string()) {
+            Some((parent,_))=>{
+                let above=text_rows(s,&format!("SELECT attname FROM pg_attribute WHERE attrelid={parent} AND attnum>0 AND NOT attisdropped ORDER BY attnum"))?;
+                above.iter().map(|r|r.first()).ne(columns.iter().map(|c|c.first()))
+            }
+            None=>false,
+        };
+        // The NOT NULL constraints that CREATE TABLE states with its columns.
+        let mut declared_not_null=std::collections::HashSet::<String>::new();
         let mut column_types=std::collections::HashMap::<i32,String>::new();
         for col in &columns {
             if let Some(table)=row_types.get(required(col,8)?) {
@@ -579,9 +688,13 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
         }
         for col in columns {
             let name=required(&col,0)?.to_owned();
-            let identity=match required(&col,4)? {"a"=>Some("ALWAYS"),"d"=>Some("BY DEFAULT"),_=>None};
+            // An inherited column is declared by its parent; only the local ones are in CREATE TABLE.
+            let attislocal=required(&col,9)?=="t";
+            let local=(attislocal || reordered) && typed.is_none();
+            let identity=match required(&col,4)? {_ if !attislocal=>None,"a"=>Some("ALWAYS"),"d"=>Some("BY DEFAULT"),_=>None};
             let generated=match required(&col,5)? {"s"=>Some("STORED"),"v"=>Some("VIRTUAL"),_=>None};
             let mut def=format!("{} {}",quote_ident(&name)?,required(&col,1)?);
+            if let Some(collation)=collated.get(&name) {def.push_str(&format!(" COLLATE {collation}"));}
             let expression=col.get(3).and_then(|v|v.as_deref());
             let default_oid=col.get(6).and_then(|v|v.as_deref());
             let needs=default_oid.and_then(|oid|relation_needs.get(oid));
@@ -594,6 +707,18 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
                     delayed.push(format!("ALTER TABLE {qualified} ALTER COLUMN {} SET DEFAULT {default};\n",quote_ident(&name)?));
                 } else {def.push_str(" DEFAULT ");def.push_str(default);}
             }
+            // An inherited column takes its default from its parents when the child is created, which
+            // misses a parent default set later and a child default that differs. So each one is stated.
+            if !local && generated.is_none() {
+                let parents=inherits.get(&oid.to_string()).into_iter().flatten().map(|(parent,_)|parent.as_str())
+                    .chain(partition_of.get(&oid.to_string()).map(|(parent,_)|parent.as_str()));
+                let parent_has_default=parents.into_iter().any(|parent|defaulted.contains(&(parent.to_owned(),name.clone())));
+                match expression {
+                    Some(default)=>delayed_defaults.push(format!("ALTER TABLE {qualified} ALTER COLUMN {} SET DEFAULT {default};\n",quote_ident(&name)?)),
+                    None if parent_has_default=>delayed_defaults.push(format!("ALTER TABLE {qualified} ALTER COLUMN {} DROP DEFAULT;\n",quote_ident(&name)?)),
+                    None=>{}
+                }
+            }
             let mut identity_ddl=None;
             if let Some(kind)=identity {
                 let sequence=sequences.iter().find(|q|q.owner.as_ref().is_some_and(|o|o.identity && o.table_oid==oid.to_string() && o.column==name))
@@ -601,6 +726,7 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
                 identity_ddl=Some((sequence.oid.clone(),format!("ALTER TABLE {qualified} ALTER COLUMN {} ADD GENERATED {kind} AS IDENTITY (SEQUENCE NAME {} {});\n",quote_ident(&name)?,sequence.qualified,sequence.options)));
                 if kind=="ALWAYS" {identity_always.push(name.clone());}
             }
+            if local && required(&col,2)?=="t" {declared_not_null.insert(format!("NOT NULL {}",quote_ident(&name)?));}
             if required(&col,2)?=="t" {
                 let expected=format!("NOT NULL {}",quote_ident(&name)?);
                 let mut named=None;
@@ -628,24 +754,61 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
                     if *table==own {needs.push(table.clone());} else {needs_complete.push(table.clone());}
                 }
             }
-            ddl_columns.push(ColumnDdl {def,attnum,needs,needs_complete,row_type,reads,identity:identity_ddl.filter(|_|!args.data_only)});
+            if local {ddl_columns.push(ColumnDdl {def,attnum,needs,needs_complete,row_type,reads,identity:identity_ddl.filter(|_|!args.data_only)});}
         }
         // Column statistics, storage and privileges are written only by a full dump.
         if !args.data_only {delayed_defaults.extend(super::dump_extras::column_settings(s,oid,&qualified,&mut blockers)?);}
         let zero_columns=ddl_columns.is_empty();
+        let parents=inherits.get(&oid.to_string()).cloned().unwrap_or_default();
+        let mut clauses=String::new();
+        if !parents.is_empty() {
+            clauses.push_str(&format!(" INHERITS ({})", parents.iter().map(|(_,name)|name.as_str()).collect::<Vec<_>>().join(", ")));
+        }
+        if kind=="p" {
+            let key=text_rows(s,&format!("SELECT pg_get_partkeydef({oid}::pg_catalog.oid)"))?.into_iter().next().and_then(|r|r.into_iter().next().flatten())
+                .ok_or_else(||CliError::internal("partitioned table without a partition key"))?;
+            clauses.push_str(&format!(" PARTITION BY {key}"));
+        }
+        clauses.push_str(&reloptions_clause(s,oid)?);
+        let tablespace=required(r,11)?;
+        if tablespace!="0" {clauses.push_str(&format!(" TABLESPACE {}",tablespace_names.get(tablespace).ok_or_else(||CliError::internal("table in an unlisted tablespace"))?));}
+        // A partition has no columns of its own: CREATE TABLE ... PARTITION OF gives it its parent's.
+        let (ddl_columns,needs,partition_of)=match partition_of.get(&oid.to_string()) {
+            Some((parent,clause)) if reordered=>{
+                let above=relations.iter().find(|r|r.first().and_then(|v|v.as_deref())==Some(parent.as_str())).ok_or_else(||CliError::internal("partition parent is not listed"))?;
+                let parent_name=qualified_name(required(above,1)?,required(above,2)?)?;
+                let bound=clause.strip_prefix(&format!("PARTITION OF {parent_name} ")).ok_or_else(||CliError::internal("partition clause without its parent"))?;
+                delayed_defaults.push(format!("ALTER TABLE ONLY {parent_name} ATTACH PARTITION {qualified} {bound};\n"));
+                (ddl_columns,vec![parent.clone()],None)
+            }
+            Some((parent,clause))=>{declared_not_null.clear();(Vec::new(),vec![parent.clone()],Some(clause.clone()))}
+            None if typed.is_some()=>(Vec::new(),Vec::new(),typed.map(|of|format!("OF {of}"))),
+            None=>(ddl_columns,parents.iter().map(|(parent,_)|parent.clone()).collect(),None),
+        };
         if !args.data_only {
-            table_ddl.push(TableDdl {oid:oid.to_string(),qualified:qualified.clone(),columns:ddl_columns});
+            table_ddl.push(TableDdl {oid:oid.to_string(),qualified:qualified.clone(),columns:ddl_columns,clauses,needs,partition_of});
             for q in &sequences {
                 if let Some(owner)=q.owner.as_ref().filter(|o|!o.identity && o.table_oid==oid.to_string()) {
                     owned.push(format!("ALTER SEQUENCE {} OWNED BY {qualified}.{};\n",q.qualified,quote_ident(&owner.column)?));
                 }
             }
         }
-        // Deferrable/non-enforced constraints have no faithful reload path yet.
+        // Deferrable and NOT VALID constraints: pg_get_constraintdef spells out the timing and the
+        // validation state, so the ADD CONSTRAINT below restores both. Non-enforced ones are not yet.
         for c in constraint_rows {
+            // An inherited copy (on a partition, say) comes with the constraint of its parent.
+            if required(&c,7)?=="f" {continue;}
             let contype=required(&c,5)?;
-            if required(&c,2)?=="t" || required(&c,3)?=="t" || required(&c,4)?!="t" || required(&c,6)?!="t" {blockers.push(format!("{qualified} (table): constraint {} is deferrable, not enforced or not validated",quote_ident(required(&c,0)?)?));continue;}
-            if contype=="n" {continue;}
+            if required(&c,6)?!="t" {blockers.push(format!("{qualified} (table): constraint {} is not enforced",quote_ident(required(&c,0)?)?));continue;}
+            if contype=="n" {
+                // A constraint of the table's own on a column that another statement declares.
+                let def=required(&c,1)?;
+                let stated=declared_not_null.contains(def.strip_suffix(" NO INHERIT").unwrap_or(def));
+                if !stated && required(&c,8)?=="0" && !args.data_only {
+                    delayed_defaults.push(format!("ALTER TABLE {qualified} ADD CONSTRAINT {} {def};\n",quote_ident(required(&c,0)?)?));
+                }
+                continue;
+            }
             // A reload checks the rows again, before sequences have their positions back, and a
             // volatile function need not answer as it did when the row was accepted.
             if contype=="c" && !args.schema_only {
@@ -664,16 +827,46 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
             }
         }
         for i in text_rows(s,&format!("SELECT pg_get_indexdef(i.indexrelid) FROM pg_index i LEFT JOIN pg_constraint c ON c.conindid=i.indexrelid WHERE i.indrelid={oid} AND c.oid IS NULL ORDER BY i.indexrelid"))? {indexes.push(format!("{};\n",required(&i,0)?));}
-        if names.is_empty() {
-            let what=if zero_columns {"zero-column table"} else {"table with only generated columns"};
-            blockers.push(format!("{qualified} (table): {what}"));continue;
+        // A table with no columns at all is loaded as DEFAULT VALUES rows; one whose columns are all
+        // generated has no way to receive its rows yet.
+        if names.is_empty() && !zero_columns {
+            blockers.push(format!("{qualified} (table): table with only generated columns"));continue;
         }
-        tables.push(super::dump_data::TableRef {schema,name,columns:names,identity_always});
+        // A partitioned table holds no rows of its own; its partitions are dumped instead.
+        if kind=="r" {tables.push(super::dump_data::TableRef {schema,name,columns:names,identity_always});}
+    }
+    // A partition's index joins its parent's index once both exist. An index that backs a constraint
+    // is attached by the constraint itself.
+    let constraint_indexes:std::collections::HashSet<String>=text_rows(s,"SELECT conindid FROM pg_constraint WHERE conindid<>0")?.iter().map(|r|required(r,0).map(str::to_owned)).collect::<CliResult<_>>()?;
+    for row in text_rows(s,"SELECT i.inhparent, i.inhrelid FROM pg_inherits i JOIN pg_class c ON c.oid=i.inhrelid WHERE c.relkind IN ('i','I') ORDER BY i.inhrelid")? {
+        if constraint_indexes.contains(required(&row,0)?) {continue;}
+        let name=|oid:&str|->CliResult<String>{
+            let Some(r)=relations.iter().find(|r|r.first().and_then(|v|v.as_deref())==Some(oid)) else {return Err(CliError::internal("partition index is not listed"));};
+            qualified_name(required(r,1)?,required(r,2)?)
+        };
+        indexes.push(format!("ALTER INDEX {} ATTACH PARTITION {};\n",name(required(&row,0)?)?,name(required(&row,1)?)?));
     }
     let statistics=if args.data_only {Vec::new()} else {super::dump_extras::extended_statistics(s,&mut blockers)?};
+    let index_settings=super::dump_extras::index_settings(s)?;
     if args.data_only {routines.clear();}
     let views=super::dump_objects::views(s,&relations,&mut blockers)?;
+    // Indexes and materialized views take their tablespace after they are created.
+    let mut moves=String::new();
+    if !args.data_only {for r in &relations {
+        let kind=required(r,3)?;
+        let tablespace=required(r,11)?;
+        if !matches!(kind,"i"|"m"|"S") || tablespace=="0" {continue;}
+        // The engine cannot move a sequence (ALTER SEQUENCE ... SET TABLESPACE), so such a dump is refused.
+        if kind=="S" {blockers.push(format!("{} (sequence): tablespace",qualified_name(required(r,1)?,required(r,2)?)?));continue;}
+        let keyword=match kind {"m"=>"MATERIALIZED VIEW",_=>"INDEX"};
+        let target=tablespace_names.get(tablespace).ok_or_else(||CliError::internal("relation in an unlisted tablespace"))?;
+        moves.push_str(&format!("ALTER {keyword} {} SET TABLESPACE {target};\n",qualified_name(required(r,1)?,required(r,2)?)?));
+    }}
+    let view_defaults=if args.data_only {String::new()} else {view_column_defaults(s,&relations)?};
     blockers.extend(schedule_tables(&table_ddl,&routines,&mut text));
+    let aggregates=super::dump_extras::aggregates(s,&mut blockers)?;
+    let operators=super::dump_extras::operators(s,&mut blockers)?;
+    if !args.data_only {text.push_str(&operators);text.push_str(&super::dump_extras::casts(s)?);text.push_str(&aggregates);}
     if !blockers.is_empty() {
         let mut seen=std::collections::HashSet::new();
         blockers.retain(|b|seen.insert(b.clone()));
@@ -694,7 +887,7 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
     }
     // Rows may name, in a reg* value, a relation that no schema dependency mentions.
     let omitted=if args.data_only || args.schema_only {Vec::new()} else {omitted_relations(s,&relations)?};
-    if !args.schema_only {let mut data=Vec::new();for table in &tables {rows+=super::dump_data::dump_table_data(s,table,args.copy,&omitted,&mut blockers,&mut data)?;}
+    if !args.schema_only {let mut data=Vec::new();let total=tables.len();for (done,table) in tables.iter().enumerate() {ctx.progress(|| format!("dumping data: table {} of {total}", done + 1));rows+=super::dump_data::dump_table_data(s,table,args.copy,&omitted,&mut blockers,&mut data)?;}
         if !blockers.is_empty() {
             let mut seen=std::collections::HashSet::new();
             blockers.retain(|b|seen.insert(b.clone()));
@@ -704,9 +897,17 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
     }
     // Foreign keys go last so forward, self and mutual references find their target unique index. Statistics
     // follow the views, since one may be on a materialized view that must exist first.
-    if !args.data_only {for ddl in after_rows.into_iter().chain(foreign_keys).chain(index_defaults).chain([views.definitions]).chain(statistics).chain(triggers) {text.push_str(&ddl);}}
+    if !args.data_only {for ddl in after_rows.into_iter().chain(index_settings).chain(foreign_keys).chain(index_defaults).chain([views.definitions, view_defaults, moves]).chain(statistics).chain(triggers) {text.push_str(&ddl);}}
     if !args.schema_only {text.push_str(&views.refreshes);}
     // Positions are restored after everything else, so that nothing moves a restored sequence.
-    if !args.schema_only {for q in &sequences {text.push_str(&sequence_position(s,q)?);}}
+    // By name, so that a restored database, which numbers its objects anew, dumps the same text.
+    if !args.schema_only {
+        let mut by_name:Vec<&SequenceDef>=sequences.iter().collect();
+        by_name.sort_by(|a,b|a.qualified.cmp(&b.qualified));
+        for q in by_name {text.push_str(&sequence_position(s,q)?);}
+    }
+    // Large object contents are data; their definitions below name objects that these create.
+    if !args.schema_only {text.push_str(&large_contents);}
+    if !args.data_only {for c in super::dump_extras::row_security(s)?.into_iter().chain(relation_privileges).chain(large_definitions).chain(rules).chain(comments).chain(super::dump_extras::event_triggers(s)?) {text.push_str(&c);}}
     Ok((text,tables.len(),rows))
 }

@@ -57,15 +57,15 @@ fn copy_import_stream_preserves_rows() {
 #[test]
 fn unsupported_dump_inventory_never_publishes_partial_file() {
     let c=Cli::new();c.init();
-    json_ok(c.sql("main","CREATE TABLE supported(id int); CREATE TABLE unsupported(a int) PARTITION BY LIST (a); CREATE TABLE also_unsupported(a int) PARTITION BY LIST (a)"));
+    json_ok(c.sql("main","CREATE TABLE supported(id int); CREATE TABLE unsupported(a int); GRANT SELECT (a) ON unsupported TO PUBLIC; CREATE TABLE also_unsupported(a int); GRANT SELECT (a) ON also_unsupported TO PUBLIC"));
     let dump=c.dir.path().join("must-not-exist.sql");
     let output=c.run(&["dump",path(&c.db),"--output",path(&dump)]);
     code(&output,8);
     assert!(!dump.exists(),"partial dump was published");
     let stderr=String::from_utf8_lossy(&output.stderr);
 
-    assert!(stderr.contains("public.unsupported (partitioned table)"),"{stderr}");
-    assert!(stderr.contains("public.also_unsupported (partitioned table)"),"{stderr}");
+    assert!(stderr.contains("public.unsupported"),"{stderr}");
+    assert!(stderr.contains("public.also_unsupported"),"{stderr}");
     assert!(!stderr.contains("public.supported"),"{stderr}");
     assert!(stderr.contains("hint:"),"{stderr}");
 }
@@ -234,12 +234,11 @@ fn dump_import_replays_multi_schema_forward_and_self_fks_indexes_and_special_lit
 }
 
 #[test]
-fn dump_safely_refuses_inheritance_policies_and_extensibility_without_publishing() {
+fn dump_safely_refuses_what_it_cannot_write_without_publishing() {
     let cases = [
-        ("inherits", "CREATE TABLE p(a int); CREATE TABLE c(b int) INHERITS (p);"),
-        ("policy", "CREATE TABLE t(a int); CREATE POLICY p ON t FOR SELECT USING (a > 0);"),
-        ("operator", "CREATE OPERATOR === (LEFTARG = int4, RIGHTARG = int4, FUNCTION = int4eq);"),
-        ("collation", "CREATE COLLATION mycoll FROM \"C\";"),
+        ("column_grant", "CREATE TABLE t(a int); GRANT SELECT (a) ON t TO PUBLIC;"),
+        ("default_privileges", "ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO PUBLIC;"),
+        ("function_comment", "CREATE FUNCTION f() RETURNS int LANGUAGE sql RETURN 1; COMMENT ON FUNCTION f() IS 'one';"),
     ];
     for (label, sql) in cases {
         let c = Cli::new();
@@ -250,6 +249,31 @@ fn dump_safely_refuses_inheritance_policies_and_extensibility_without_publishing
         code(&output, 8);
         assert!(!dump.exists(), "partial dump was published for {label}");
     }
+}
+
+#[test]
+fn dump_round_trips_inheritance_partitions_policies_operators_and_collations() {
+    let c = Cli::new();
+    c.init();
+    json_ok(c.sql("main", concat!(
+        "CREATE TABLE p(a int); CREATE TABLE c(b int) INHERITS (p); INSERT INTO c VALUES (1, 2);",
+        "CREATE TABLE parts(a int) PARTITION BY LIST (a); CREATE TABLE part1 PARTITION OF parts FOR VALUES IN (1);",
+        "INSERT INTO parts VALUES (1);",
+        "CREATE INDEX parts_a ON parts(a); COMMENT ON TABLE parts IS 'split'; COMMENT ON INDEX parts_a IS 'by a';",
+        "GRANT SELECT ON parts TO PUBLIC;",
+        "CREATE POLICY pol ON p FOR SELECT USING (a > 0);",
+        "CREATE OPERATOR === (LEFTARG = int4, RIGHTARG = int4, FUNCTION = int4eq);",
+        "CREATE COLLATION mycoll FROM \"C\";"
+    )));
+    let query = "SELECT (SELECT count(*) FROM p), (SELECT count(*) FROM c), (SELECT count(*) FROM part1), \
+                 (SELECT count(*) FROM pg_policy), 1 === 1, obj_description('parts'::regclass, 'pg_class'), obj_description('parts_a'::regclass, 'pg_class'), \
+                 (SELECT relacl::text FROM pg_class WHERE relname = 'parts'), (SELECT count(*) FROM pg_collation WHERE collname = 'mycoll')";
+    let before = c.rows("main", query);
+    let dump = c.dir.path().join("objects.sql");
+    ok(c.run(&["dump", path(&c.db), "--output", path(&dump)]));
+    let dest = c.dir.path().join("restored.pga");
+    ok(c.run(&["import", path(&dump), "--db", path(&dest), "--create", "--single-transaction"]));
+    assert_eq!(json_ok(c.run(&["--json", "exec", path(&dest), "-c", query]))["statements"][0]["rows"], before);
 }
 
 #[test]
