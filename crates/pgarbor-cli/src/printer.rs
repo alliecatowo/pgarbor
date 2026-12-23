@@ -935,6 +935,9 @@ pub fn print_table(t: &Table, style: &Style, columns: usize) -> Result<String, C
         Format::Csv => Ok(csv(t, style)),
         Format::Html => Ok(html(t, style)),
         Format::Asciidoc => Ok(asciidoc(t, style)),
+        Format::Latex if style.expanded == Expanded::On => Ok(latex_vertical(t, style)),
+        Format::Latex => Ok(latex_tabular(t, style)),
+        Format::LatexLongtable => Ok(latex_longtable(t, style)),
         other => Err(CliError::from(PgError::unimplemented("CLI-PSET-FORMAT", format!("format {}", format_name(other))))),
     }
 }
@@ -1202,5 +1205,258 @@ pub fn asciidoc(t: &Table, style: &Style) -> String {
         out.push_str(&footer);
         out.push_str("\n....\n");
     }
+    out
+}
+
+/// psql `latex_escaped_print`: LaTeX special characters are written as their commands, a newline
+/// as a line break.
+fn latex_escape(out: &mut String, input: &str) {
+    for c in input.chars() {
+        match c {
+            '#' => out.push_str("\\#"),
+            '$' => out.push_str("\\$"),
+            '%' => out.push_str("\\%"),
+            '&' => out.push_str("\\&"),
+            '<' => out.push_str("\\textless{}"),
+            '>' => out.push_str("\\textgreater{}"),
+            '\\' => out.push_str("\\textbackslash{}"),
+            '^' => out.push_str("\\^{}"),
+            '_' => out.push_str("\\_"),
+            '{' => out.push_str("\\{"),
+            '|' => out.push_str("\\textbar{}"),
+            '}' => out.push_str("\\}"),
+            '~' => out.push_str("\\~{}"),
+            '\n' => out.push_str("\\\\"),
+            c => out.push(c),
+        }
+    }
+}
+
+/// psql `print_latex_text`: a `tabular` with the border rules, the title as a centred block.
+fn latex_tabular(t: &Table, style: &Style) -> String {
+    let border = style.border.min(3);
+    let null = style.null.as_str();
+    let ncol = t.headers.len();
+    let tuples_only = style.tuples_only;
+    let mut out = String::new();
+    if let Some(title) = style.title.as_deref().filter(|_| !tuples_only) {
+        out.push_str("\\begin{center}\n");
+        latex_escape(&mut out, title);
+        out.push_str("\n\\end{center}\n\n");
+    }
+    out.push_str("\\begin{tabular}{");
+    if border >= 2 {
+        out.push_str("| ");
+    }
+    for i in 0..ncol {
+        out.push(if right_aligned(t, i) { 'r' } else { 'l' });
+        if border != 0 && i + 1 < ncol {
+            out.push_str(" | ");
+        }
+    }
+    if border >= 2 {
+        out.push_str(" |");
+    }
+    out.push_str("}\n");
+    if !tuples_only && border >= 2 {
+        out.push_str("\\hline\n");
+    }
+    if !tuples_only {
+        for (i, header) in t.headers.iter().enumerate() {
+            if i > 0 {
+                out.push_str(" & ");
+            }
+            out.push_str("\\textit{");
+            latex_escape(&mut out, header);
+            out.push('}');
+        }
+        out.push_str(" \\\\\n");
+        out.push_str("\\hline\n");
+    }
+    for row in &t.rows {
+        for i in 0..ncol {
+            latex_escape(&mut out, cell_text(row, i, null));
+            if i + 1 == ncol {
+                out.push_str(" \\\\\n");
+                if border == 3 {
+                    out.push_str("\\hline\n");
+                }
+            } else {
+                out.push_str(" & ");
+            }
+        }
+    }
+    if border == 2 {
+        out.push_str("\\hline\n");
+    }
+    out.push_str("\\end{tabular}\n\n\\noindent ");
+    if let Some(footer) = footer_line(t.rows.len(), style).filter(|_| !tuples_only) {
+        latex_escape(&mut out, &footer);
+        out.push_str(" \\\\\n");
+    }
+    out.push('\n');
+    out
+}
+
+/// psql `print_latex_longtable_text`: a `longtable` with the header repeated on each page. A
+/// `\pset tableattr` of widths gives the left columns `p{width}` columns, in order.
+fn latex_longtable(t: &Table, style: &Style) -> String {
+    let border = style.border.min(3);
+    let null = style.null.as_str();
+    let ncol = t.headers.len();
+    let tuples_only = style.tuples_only;
+    let mut out = String::new();
+    out.push_str("\\begin{longtable}{");
+    if border >= 2 {
+        out.push_str("| ");
+    }
+    let attr = style.table_attr.as_deref();
+    let is_ws = |c: char| c == ' ' || c == '\t' || c == '\n';
+    let mut next = 0usize;
+    let mut last: Option<usize> = None;
+    for i in 0..ncol {
+        match attr {
+            Some(attr) if !right_aligned(t, i) => {
+                next += attr[next..].len() - attr[next..].trim_start_matches(is_ws).len();
+                if next < attr.len() {
+                    let word_len = attr[next..].find(is_ws).unwrap_or(attr.len() - next);
+                    out.push_str("p{");
+                    out.push_str(&attr[next..next + word_len]);
+                    out.push_str("\\textwidth}");
+                    last = Some(next);
+                    next += word_len;
+                } else if let Some(start) = last {
+                    let word_len = attr[start..].find(is_ws).unwrap_or(attr.len() - start);
+                    out.push_str("p{");
+                    out.push_str(&attr[start..start + word_len]);
+                    out.push_str("\\textwidth}");
+                } else {
+                    out.push('l');
+                }
+            }
+            _ => out.push(if right_aligned(t, i) { 'r' } else { 'l' }),
+        }
+        if border != 0 && i + 1 < ncol {
+            out.push_str(" | ");
+        }
+    }
+    if border >= 2 {
+        out.push_str(" |");
+    }
+    out.push_str("}\n");
+    if !tuples_only {
+        if border >= 2 {
+            out.push_str("\\toprule\n");
+        }
+        let header_row = |out: &mut String| {
+            for (i, header) in t.headers.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(" & ");
+                }
+                out.push_str("\\small\\textbf{\\textit{");
+                latex_escape(out, header);
+                out.push_str("}}");
+            }
+            out.push_str(" \\\\\n");
+        };
+        header_row(&mut out);
+        out.push_str("\\midrule\n\\endfirsthead\n");
+        if border >= 2 {
+            out.push_str("\\toprule\n");
+        }
+        header_row(&mut out);
+        if border != 3 {
+            out.push_str("\\midrule\n");
+        }
+        out.push_str("\\endhead\n");
+        if let Some(title) = style.title.as_deref() {
+            if border == 2 {
+                out.push_str("\\bottomrule\n");
+            }
+            out.push_str("\\caption[");
+            latex_escape(&mut out, title);
+            out.push_str(" (Continued)]{");
+            latex_escape(&mut out, title);
+            out.push_str("}\n\\endfoot\n");
+            if border == 2 {
+                out.push_str("\\bottomrule\n");
+            }
+            out.push_str("\\caption[");
+            latex_escape(&mut out, title);
+            out.push_str("]{");
+            latex_escape(&mut out, title);
+            out.push_str("}\n\\endlastfoot\n");
+        } else if border >= 2 {
+            out.push_str("\\bottomrule\n\\endfoot\n");
+            out.push_str("\\bottomrule\n\\endlastfoot\n");
+        }
+    }
+    for row in &t.rows {
+        for i in 0..ncol {
+            if i != 0 {
+                out.push_str("\n&\n");
+            }
+            out.push_str("\\raggedright{");
+            latex_escape(&mut out, cell_text(row, i, null));
+            out.push('}');
+            if i + 1 == ncol {
+                out.push_str(" \\tabularnewline\n");
+                if border == 3 {
+                    out.push_str(" \\hline\n");
+                }
+            }
+        }
+    }
+    out.push_str("\\end{longtable}\n");
+    out
+}
+
+/// psql `print_latex_vertical`: the expanded layout, one `Record` block per row.
+fn latex_vertical(t: &Table, style: &Style) -> String {
+    let border = style.border.min(2);
+    let null = style.null.as_str();
+    let ncol = t.headers.len();
+    let tuples_only = style.tuples_only;
+    let mut out = String::new();
+    if let Some(title) = style.title.as_deref().filter(|_| !tuples_only) {
+        out.push_str("\\begin{center}\n");
+        latex_escape(&mut out, title);
+        out.push_str("\n\\end{center}\n\n");
+    }
+    out.push_str("\\begin{tabular}{");
+    out.push_str(match border {
+        0 => "cl",
+        1 => "c|l",
+        _ => "|c|l|",
+    });
+    out.push_str("}\n");
+    let mut record = 1usize;
+    for row in &t.rows {
+        for i in 0..ncol {
+            if i == 0 {
+                if !tuples_only {
+                    if border == 2 {
+                        out.push_str("\\hline\n");
+                        out.push_str(&format!("\\multicolumn{{2}}{{|c|}}{{\\textit{{Record {record}}}}} \\\\\n"));
+                    } else {
+                        out.push_str(&format!("\\multicolumn{{2}}{{c}}{{\\textit{{Record {record}}}}} \\\\\n"));
+                    }
+                    record += 1;
+                }
+                if border >= 1 {
+                    out.push_str("\\hline\n");
+                }
+            }
+            latex_escape(&mut out, &t.headers[i]);
+            out.push_str(" & ");
+            latex_escape(&mut out, cell_text(row, i, null));
+            out.push_str(" \\\\\n");
+        }
+    }
+    if border == 2 {
+        out.push_str("\\hline\n");
+    }
+    out.push_str("\\end{tabular}\n\n\\noindent ");
+    out.push('\n');
     out
 }
