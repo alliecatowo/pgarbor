@@ -514,3 +514,15 @@ fn ddl_under_a_transaction_snapshot_reads_the_latest_rows() {
         (2, "SET enable_seqscan = off; SELECT * FROM u WHERE a = 2", "2|2"),
     ]);
 }
+
+#[test]
+fn catalog_tables_show_own_ddl_and_not_what_others_committed_since() {
+    let setup = "CREATE TABLE dropped_by_me(i int); CREATE TABLE dropped_by_them(i int)";
+    run(setup, &[
+        (1, RR, "1"),
+        (2, "CREATE TABLE theirs(i int); DROP TABLE dropped_by_them", ""),
+        (1, "CREATE TABLE mine(i int); DROP TABLE dropped_by_me", ""),
+        (1, "SELECT relname FROM pg_class WHERE relname IN ('mine','theirs','dropped_by_me','dropped_by_them') ORDER BY 1",
+         "dropped_by_them; mine"),
+    ]);
+}

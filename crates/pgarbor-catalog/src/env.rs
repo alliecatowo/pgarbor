@@ -40,6 +40,8 @@ pub struct CatalogEnv {
     committed: Option<CatalogSnapshot>,
     /// See [`CatalogEnv::with_transaction_catalog`].
     transaction_catalog: Option<CatalogSnapshot>,
+    /// See [`CatalogEnv::with_shown_catalog`].
+    shown_catalog: Option<CatalogSnapshot>,
     /// See [`CatalogEnv::with_indexed_later`].
     indexed_later: Vec<Oid>,
     changed_catalog: bool,
@@ -168,6 +170,7 @@ impl CatalogEnv {
             committed: None,
             transaction_catalog: None,
             indexed_later: Vec::new(),
+            shown_catalog: None,
             changed_catalog: false,
             branch_catalogs: None,
             record_shapes: Arc::default(),
@@ -365,11 +368,22 @@ impl CatalogEnv {
         self
     }
 
+    /// The catalog of the transaction's snapshot with the transaction's own changes, for one that changed
+    /// the catalog after others had.
+    pub fn with_shown_catalog(mut self, catalog: Option<CatalogSnapshot>) -> CatalogEnv {
+        self.shown_catalog = catalog;
+        self
+    }
+
     /// The env that shows catalog tables read as tables: those follow the transaction's snapshot. A
-    /// transaction that changed the catalog sees its changes, and with them what others committed.
+    /// transaction that changed the catalog sees its changes too.
     pub fn as_of_snapshot(&self) -> std::borrow::Cow<'_, CatalogEnv> {
-        match &self.transaction_catalog {
-            Some(catalog) if !self.changed_catalog => {
+        let shown = match self.changed_catalog {
+            true => &self.shown_catalog,
+            false => &self.transaction_catalog,
+        };
+        match shown {
+            Some(catalog) => {
                 std::borrow::Cow::Owned(CatalogEnv { snapshot: catalog.clone(), ..self.clone() })
             }
             _ => std::borrow::Cow::Borrowed(self),

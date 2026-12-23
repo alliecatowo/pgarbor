@@ -110,6 +110,24 @@ impl TxnSnapshot {
     }
 }
 
+/// See [`Txn::with_own_writes`].
+pub struct OwnView<'a> {
+    view: &'a TxnSnapshot,
+    overlay: &'a crate::overlay::Overlay,
+}
+
+impl KvRead for OwnView<'_> {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let at = Bound::Included(key);
+        Ok(self.scan(at, at)?.next().transpose()?.map(|(_, value)| value))
+    }
+
+    fn scan<'a>(&'a self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<KvIter<'a>> {
+        let base = self.view.base_scan(lower, upper)?;
+        Ok(Box::new(crate::overlay::merge_scan(base, self.overlay, lower, upper)?))
+    }
+}
+
 /// The committed rows as of the snapshot, the catalog's too.
 impl KvRead for TxnSnapshot {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -883,6 +901,11 @@ impl Txn {
     pub fn snapshot_with_catalog(&self) -> Option<TxnSnapshot> {
         let snapshot = self.snapshot.as_ref().filter(|s| s.later.is_some())?;
         Some(TxnSnapshot { later: None, ..snapshot.clone() })
+    }
+
+    /// `view` ([`Txn::snapshot_with_catalog`]) with what this transaction has written itself.
+    pub fn with_own_writes<'a>(&'a self, view: &'a TxnSnapshot) -> OwnView<'a> {
+        OwnView { view, overlay: &self.overlay }
     }
 
     /// Whether this transaction has written `key`.
