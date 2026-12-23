@@ -92,7 +92,7 @@ pub fn run_meta(
         return Ok(MetaOutcome::Continue);
     }
     // The `+` modifier (extra columns) is only implemented for `\du` and `\dg`; elsewhere it is refused.
-    if plus && !matches!(command.as_str(), "du" | "dg") {
+    if plus && !matches!(command.as_str(), "du" | "dg" | "d") {
         return Err(CliError::from(pgarbor_common::PgError::unimplemented("CLI-09", &format!("\\{command}+"))));
     }
     match command.as_str() {
@@ -194,7 +194,7 @@ pub fn run_meta(
         "l" | "dn" | "dt" | "di" | "dv" | "ds" | "d" => {
             use crate::cmd::shell_describe::{describe_relation, run_listing, Listing};
             if command == "d" && !arg.is_empty() {
-                describe_relation(ctx, session, arg)?;
+                describe_relation(ctx, session, arg, plus)?;
                 return Ok(MetaOutcome::Continue);
             }
             let listing = match command.as_str() {
