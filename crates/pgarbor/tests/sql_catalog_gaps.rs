@@ -106,3 +106,19 @@ fn server_files_never_overwrite_the_database_under_another_name() {
     execute(&mut s, &format!("SELECT lo_export(9100, '{}')", other.display()));
     assert_eq!(std::fs::read(&other).unwrap(), b"abc");
 }
+
+/// More than one chunk of `lo_import`, ending inside a page.
+#[test]
+fn large_object_import_streams_long_files() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("long");
+    let data: Vec<u8> = (0..200_003u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&file, &data).unwrap();
+    execute(&mut s, &format!("SELECT lo_import('{}', 9102)", file.display()));
+    assert_eq!(rows(&mut s, "SELECT lo_get(9102)"), vec![vec![Datum::Bytea(data)]]);
+    // A file that cannot be read leaves no object behind.
+    assert!(s.simple_query(&format!("SELECT lo_import('{}', 9103)", dir.path().display())).is_err());
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_largeobject_metadata WHERE oid = 9103"), vec![vec![Datum::Int8(0)]]);
+}

@@ -507,6 +507,9 @@ fn bytea(args: &[Datum], i: usize) -> Result<&[u8]> {
 /// Longest file name PostgreSQL passes to the system (`MAXPGPATH` less the terminator); it cuts longer ones.
 const MAX_PATH_LEN: usize = 1023;
 
+/// Bytes of a server file `lo_import` holds beside the object it writes: whole pages of it.
+const IMPORT_CHUNK: u64 = 32 * PAGE_SIZE;
+
 /// The server file name in argument `i`.
 fn server_file_name(args: &[Datum], i: usize) -> Result<&str> {
     let Some(Datum::Text(name)) = args.get(i) else {
@@ -627,11 +630,21 @@ pub(crate) fn call(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datu
             ex.txn().check_writable("lo_import()")?;
             let path = server_path(ex, name, "open")?;
             let mut file = std::fs::File::open(path).map_err(|e| file_error("open", name, &e))?;
-            let mut data = Vec::new();
-            std::io::Read::read_to_end(&mut file, &mut data).map_err(|e| file_error("read", name, &e))?;
             let oid = create(ex, requested, "lo_import()")?;
-            let meta = meta(ex, oid)?;
-            write(ex, oid, meta, 0, &data)?;
+            let mut chunk = Vec::new();
+            let mut offset = 0;
+            loop {
+                ex.txn().check_interrupts()?;
+                chunk.clear();
+                std::io::Read::read_to_end(&mut std::io::Read::take(&mut file, IMPORT_CHUNK), &mut chunk)
+                    .map_err(|e| file_error("read", name, &e))?;
+                if chunk.is_empty() {
+                    break;
+                }
+                let meta = meta(ex, oid)?;
+                write(ex, oid, meta, offset, &chunk)?;
+                offset += chunk.len() as u64;
+            }
             Ok(Datum::Oid(oid))
         }
         "lo_export" => {
