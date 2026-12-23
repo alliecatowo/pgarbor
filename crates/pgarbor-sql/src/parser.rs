@@ -6218,11 +6218,17 @@ fn values_quantified_operand(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
     // True when the previous significant token leaves the parenthesis in expression position
     // (`SELECT (VALUES ..)`, `1 + (VALUES ..)`, `IN (VALUES ..)`) rather than in a FROM/JOIN/AS query slot.
     let mut prev_opens_expression = false;
+    // The clause state of each parenthesis level, the outermost one first. A comma is an expression
+    // separator in a target list (`SELECT 1, (VALUES ..)`) or inside a parenthesis that holds expressions,
+    // but a list in FROM (`FROM a, (VALUES ..) v`) is a query slot.
+    let mut levels: Vec<Level> = vec![Level::default()];
     for (i, t) in toks.iter().enumerate() {
         match t.token {
             Token::LParen => {
                 let quantified = matches!(prev.as_deref(), Some("ANY" | "ALL" | "SOME"));
-                let wrap = (quantified || prev_opens_expression)
+                let in_expression = quantified || prev_opens_expression;
+                levels.push(Level { expression: in_expression, target: false });
+                let wrap = in_expression
                     && next_significant(toks, i + 1).is_some_and(|j| {
                         // VALUES is also a column name, `(values)`: a list opens with its first row.
                         bare_word(&toks[j].token).as_deref() == Some("VALUES")
@@ -6242,16 +6248,44 @@ fn values_quantified_operand(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
                     out.push(TokenWithSpan::new(Token::RParen, t.span));
                 }
                 out.push(t.clone());
+                if levels.len() > 1 {
+                    levels.pop();
+                }
             }
             _ => out.push(t.clone()),
         }
-        if !matches!(t.token, Token::Whitespace(_)) {
-            prev_opens_expression = opens_expression(&t.token);
-            prev = bare_word(&t.token);
+        if matches!(t.token, Token::Whitespace(_)) {
+            continue;
         }
+        let Some(level) = levels.last_mut() else { continue };
+        if let Some(word) = bare_word(&t.token) {
+            match word.as_str() {
+                "SELECT" => level.target = true,
+                "FROM" | "WHERE" | "GROUP" | "HAVING" | "WINDOW" | "ORDER" | "LIMIT" | "OFFSET" | "FETCH" | "UNION"
+                | "INTERSECT" | "EXCEPT" | "INTO" | "VALUES" | "RETURNING" => level.target = false,
+                _ => {}
+            }
+        }
+        prev_opens_expression = match t.token {
+            // The parenthesis just opened holds expressions or a query, as decided above.
+            Token::LParen => level.expression,
+            Token::Comma => level.target || level.expression,
+            _ => opens_expression(&t.token),
+        };
+        prev = bare_word(&t.token);
     }
     out
 }
+
+/// What [`values_quantified_operand`] knows about one parenthesis level.
+#[derive(Default)]
+struct Level {
+    /// The parenthesis was opened where an expression is expected, so its contents are expressions.
+    expression: bool,
+    /// A target list is being written at this level (after `SELECT`, before `FROM` and the like).
+    target: bool,
+}
+
 
 /// Name of the placeholder table that [`mark_empty_select_list`] adds; [`nesting::limit`] takes it away.
 pub(crate) const NO_FROM_MARKER: &str = "\0pgarbor no from";
