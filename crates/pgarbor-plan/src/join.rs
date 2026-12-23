@@ -483,7 +483,16 @@ pub(crate) fn goes_back(node: &PlanNode) -> bool {
     }
 }
 
-/// Whether a unique index lets at most one row of `side` have given values of `keys` (`innerrel_is_unique`).
+/// Whether what is unique under the collation `unique` is unique for a comparison under `compared` (PG
+/// `collations_agree_on_equality`). Deterministic collations all say that the same strings, and no others, are equal.
+/// 0 stands for code point order in an expression and for no collation in an index, both deterministic.
+pub(crate) fn collations_agree(st: &PlannerState, unique: pgarbor_common::Oid, compared: pgarbor_common::Oid) -> bool {
+    let deterministic = |c| c == 0 || st.ctx.env.collation_info(c).is_some_and(|c| c.deterministic);
+    unique == compared || deterministic(unique) && deterministic(compared)
+}
+
+/// Whether a unique index lets at most one row of `side` have given values of `keys` (`innerrel_is_unique`). The
+/// collation of a key is the one its value is compared under.
 pub(crate) fn is_unique_by(st: &PlannerState, side: &LogicalPlan, keys: &[BoundExpr]) -> bool {
     let LogicalNode::Scan(scan) = &side.node else { return false };
     let ScanSource::Table { table, is_virtual: false } = &scan.source else { return false };
@@ -492,18 +501,25 @@ pub(crate) fn is_unique_by(st: &PlannerState, side: &LogicalPlan, keys: &[BoundE
     if st.is_inherit_scan(side.level, scan.rt_index) && !partitioned() {
         return false;
     }
-    let constant = |attnum: i16| scan.quals.iter().any(|q| match &q.kind {
+    let column = |e: &BoundExpr, attnum: i16| {
+        let e = match &e.kind {
+            ExprKind::Collate(c) => &c.arg,
+            _ => e,
+        };
+        matches!(&e.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == scan.rt_index && c.attnum == attnum)
+    };
+    let constant = |attnum: i16, unique| scan.quals.iter().any(|q| match &q.kind {
         ExprKind::Op(o) if o.op.name == "=" && o.op.op < pgarbor_common::FIRST_NORMAL_OID => match o.args.as_slice() {
-            [BoundExpr { kind: ExprKind::Column(c), .. }, BoundExpr { kind: ExprKind::Const(_) | ExprKind::Param(_), .. }] => {
-                c.levels_up == 0 && c.rt_index == scan.rt_index && c.attnum == attnum
-            }
+            [a, BoundExpr { kind: ExprKind::Const(_) | ExprKind::Param(_), .. }] => column(a, attnum) && collations_agree(st, unique, o.op.collation),
             _ => false,
         },
         _ => false,
     });
-    let equated = |attnum: i16| constant(attnum) || keys.iter().any(|k| matches!(&k.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == scan.rt_index && c.attnum == attnum));
+    let equated = |attnum: i16, unique| {
+        constant(attnum, unique) || keys.iter().any(|k| column(k, attnum) && collations_agree(st, unique, k.collation))
+    };
     st.ctx.env.snapshot().indexes_of(table.oid).iter().any(|i| {
-        i.unique && i.valid && i.immediate && i.predicate.is_none() && !i.key_columns().is_empty() && i.key_columns().iter().all(|k| k.column.is_some_and(equated))
+        i.unique && i.valid && i.immediate && i.predicate.is_none() && !i.key_columns().is_empty() && i.key_columns().iter().all(|k| k.column.is_some_and(|n| equated(n, k.collation)))
     })
 }
 

@@ -4,11 +4,12 @@
 //! and the condition that tied the two becomes `b.id IS NOT NULL`. Only tables of one inner join are paired. An
 //! `EXISTS` that asks for the same row by its key is such a join too (PG `reduce_unique_semijoins` comes first).
 use pgarbor_catalog::model::RelKind;
-use pgarbor_common::Result;
+use pgarbor_common::{Oid, Result};
 use pgarbor_sql::binder::rule_walk::{walk_expr, walk_from, walk_range, walk_select};
 use pgarbor_sql::ir::{BoolOp, BoundExpr, BoundSelect, ExprKind, FromItem, JoinKind, NullTest, RangeKind};
 
 use crate::context::PlannerState;
+use crate::join::collations_agree;
 use crate::pull_up::put;
 use crate::pushdown::{expr_relids, is_strict_for_rels, is_volatile};
 use crate::semijoin::{conjunction, ranges_of, PulledUp};
@@ -107,20 +108,34 @@ fn equality(q: &BoundExpr) -> Option<(&BoundExpr, &BoundExpr)> {
     }
 }
 
-/// The constants the conditions compare the columns of `rt` with.
-fn constants(quals: &[BoundExpr], rt: u32) -> Vec<(i16, &BoundExpr)> {
+/// The constants the conditions compare the columns of `rt` with, and the collation each is compared under.
+fn constants(quals: &[BoundExpr], rt: u32) -> Vec<(i16, Oid, &BoundExpr)> {
     let constant = |e: &BoundExpr| expr_relids(e).is_empty() && !is_volatile(e) && !e.contains_sublink();
     quals
         .iter()
         .filter_map(|q| {
             let (a, b) = equality(q)?;
+            let ExprKind::Op(o) = &q.kind else { return None };
             match (column_of(a, rt), column_of(b, rt)) {
-                (Some(n), _) if constant(b) => Some((n, b)),
-                (_, Some(n)) if constant(a) => Some((n, a)),
+                (Some(n), _) if constant(b) => Some((n, o.op.collation, b)),
+                (_, Some(n)) if constant(a) => Some((n, o.op.collation, a)),
                 _ => None,
             }
         })
         .collect()
+}
+
+/// Whether no outer join has one of `a` and `b` on a side where it does not have the other. One of the two is left
+/// out, which would empty that side or move its rows across the join (PG `remove_self_joins_one_group` too keeps
+/// relations apart that an outer join tells apart).
+fn same_side(item: &FromItem, a: u32, b: u32) -> bool {
+    let FromItem::Join(j) = item else { return true };
+    let together = |side: &FromItem| {
+        let mut rels = Vec::new();
+        ranges_of(side, &mut rels);
+        rels.contains(&a) == rels.contains(&b)
+    };
+    (j.kind == JoinKind::Inner || together(&j.left) && together(&j.right)) && same_side(&j.left, a, b) && same_side(&j.right, a, b)
 }
 
 /// Whether at most one row of `b` goes with a row of `a`, that row itself.
@@ -140,12 +155,13 @@ fn is_same_row(st: &PlannerState, sel: &BoundSelect, a: u32, b: u32, quals: &[Bo
     if oid < pgarbor_common::FIRST_NORMAL_OID || !plain || !only && !snapshot.inheritance_children(oid).is_empty() {
         return Ok(false);
     }
-    let joined: Vec<i16> = quals
+    let joined: Vec<(i16, Oid)> = quals
         .iter()
         .filter_map(|q| {
             let (l, r) = equality(q)?;
             let same = |l, r| column_of(l, a).filter(|n| column_of(r, b) == Some(*n));
-            same(l, r).or_else(|| same(r, l))
+            let ExprKind::Op(o) = &q.kind else { return None };
+            same(l, r).or_else(|| same(r, l)).map(|n| (n, o.op.collation))
         })
         .collect();
     if joined.is_empty() {
@@ -157,11 +173,14 @@ fn is_same_row(st: &PlannerState, sel: &BoundSelect, a: u32, b: u32, quals: &[Bo
     let proof = indexes.iter().find(|i| {
         let keys = i.key_columns();
         i.unique && i.valid && i.immediate && i.predicate.is_none() && !keys.is_empty()
-            && keys.iter().all(|k| k.column.is_some_and(|n| joined.contains(&n) || of_b.iter().any(|c| c.0 == n)))
+            && keys.iter().all(|k| {
+                let agrees = |c| collations_agree(st, k.collation, c);
+                k.column.is_some_and(|n| joined.iter().any(|j| j.0 == n && agrees(j.1)) || of_b.iter().any(|c| c.0 == n && agrees(c.1)))
+            })
     });
     let unique = proof.is_some_and(|i| {
-        i.key_columns().iter().filter_map(|k| k.column).filter(|n| !joined.contains(n)).all(|n| {
-            of_b.iter().filter(|c| c.0 == n).all(|(_, v)| of_a.iter().any(|(m, w)| *m == n && w.kind == v.kind))
+        i.key_columns().iter().filter_map(|k| k.column).filter(|n| !joined.iter().any(|j| j.0 == *n)).all(|n| {
+            of_b.iter().filter(|c| c.0 == n).all(|(_, c, v)| of_a.iter().any(|(m, d, w)| *m == n && c == d && w.kind == v.kind))
         })
     });
     if !unique {
@@ -281,7 +300,8 @@ fn join_same_row(st: &PlannerState, sel: &mut BoundSelect, pulled: &mut Vec<Pull
         let ([FromItem::Range(b)], false, true) = (p.from.as_slice(), p.anti, p.below.is_empty()) else { continue };
         let quals = [outer.quals.as_slice(), &p.quals].concat();
         for a in &outer.members {
-            if is_same_row(st, sel, *a, *b, &quals)? {
+            // `b` is read beside every join of `sel`.
+            if sel.from.iter().all(|item| same_side(item, *a, *b)) && is_same_row(st, sel, *a, *b, &quals)? {
                 let p = pulled.remove(i);
                 sel.from.extend(p.from);
                 let mut all: Vec<BoundExpr> = sel.where_.take().map(split_conjuncts).unwrap_or_default();
@@ -301,7 +321,7 @@ fn next_pair(st: &PlannerState, sel: &BoundSelect) -> Result<Option<(u32, u32)>>
         for (i, a) in members.iter().enumerate() {
             for b in members.iter().skip(i + 1) {
                 pgarbor_common::stack::check()?;
-                if is_same_row(st, sel, *a, *b, &group.quals)? {
+                if sel.from.iter().all(|item| same_side(item, *a, *b)) && is_same_row(st, sel, *a, *b, &group.quals)? {
                     return Ok(Some((*a, *b)));
                 }
             }
