@@ -2026,13 +2026,11 @@ fn parse_security_label(cx: &mut Cx<'_>) -> Result<ExtStmt> {
     cx.expect_word("LABEL")?;
     let provider = if cx.word("FOR") { Some(non_reserved_word_or_sconst(cx)?) } else { None };
     cx.expect_word("ON")?;
-    security_label_object(cx)?;
+    let object = security_label_object(cx)?;
     cx.expect_word("IS")?;
-    if !cx.word("NULL") {
-        sconst(cx)?;
-    }
+    let label = if cx.word("NULL") { None } else { Some(sconst(cx)?) };
     cx.finish()?;
-    Ok(ExtStmt::SecurityLabel { provider })
+    Ok(ExtStmt::SecurityLabel { provider, object, label })
 }
 
 /// `NonReservedWord_or_Sconst` kept as an identifier (a string constant is a quoted one).
@@ -2044,16 +2042,16 @@ fn non_reserved_word_or_sconst(cx: &mut Cx<'_>) -> Result<Ident> {
 }
 
 /// The object designator of SECURITY LABEL, which has its own list of kinds (no OPERATOR, CAST or TRANSFORM).
-fn security_label_object(cx: &mut Cx<'_>) -> Result<()> {
+fn security_label_object(cx: &mut Cx<'_>) -> Result<ObjectRef> {
     let t = cx.peek();
     if cx.word("COLUMN") {
         cx.object_name()?;
-        return Ok(());
+        return Ok(ObjectRef::Other { keyword: "COLUMN".into() });
     }
     if cx.word("LARGE") {
         cx.expect_word("OBJECT")?;
         cx.numeric()?;
-        return Ok(());
+        return Ok(ObjectRef::Other { keyword: "LARGE OBJECT".into() });
     }
     if cx.word("TEXT") {
         cx.expect_word("SEARCH")?;
@@ -2061,11 +2059,11 @@ fn security_label_object(cx: &mut Cx<'_>) -> Result<()> {
             return Err(cx.fail_here());
         }
         cx.object_name()?;
-        return Ok(());
+        return Ok(ObjectRef::Other { keyword: "TEXT SEARCH".into() });
     }
     if cx.word("STATISTICS") {
         cx.object_name()?;
-        return Ok(());
+        return Ok(ObjectRef::Other { keyword: "STATISTICS".into() });
     }
     let named = if cx.word("ACCESS") {
         cx.expect_word("METHOD")?;
@@ -2081,13 +2079,13 @@ fn security_label_object(cx: &mut Cx<'_>) -> Result<()> {
     };
     if named {
         cx.ident()?;
-        return Ok(());
+        return Ok(ObjectRef::Other { keyword: "NAMED".into() });
     }
     // `OPERATOR` and `CAST` have comments but no security labels.
     if is_word(&t, "OPERATOR") || is_word(&t, "CAST") || is_word(&t, "TRANSFORM") {
         return Err(cx.fail_at(&t));
     }
-    object_ref(cx).map(|_| ())
+    object_ref(cx)
 }
 
 /// Helper used by tests: the folded name of an ObjectName part list.

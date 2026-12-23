@@ -333,8 +333,9 @@ pub enum ExtDdl {
     DropTransform { if_exists: bool, for_type: TypeName, language: String, cascade: bool },
 
     Comment { object: ExtObjRef, text: Option<String> },
-    /// SECURITY LABEL up to the provider lookup, which fails before the object is resolved.
-    SecurityLabel { provider: Option<String> },
+    /// SECURITY LABEL: the provider lookup comes first, then the object (`Unresolved` carries a
+    /// failed lookup until then), then the owner check and the label (`ddl::seclabel`).
+    SecurityLabel { provider: Option<String>, object: ExtObjRef, label: Option<String> },
 
     CreateType { name: QName, definition: TypeDefinition },
     AlterTypeSet { ty: Oid, defs: Vec<DefItem> },

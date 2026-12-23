@@ -459,6 +459,14 @@ pub struct DescriptionKey {
     pub objsubid: i32,
 }
 
+/// Key of a pg_seclabel / pg_shseclabel row: the labelled object and the label provider that owns
+/// the label (amendment pgarbor-catalog-seclabel). `provider` is the provider name, as registered.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct SecLabelKey {
+    pub target: DescriptionKey,
+    pub provider: String,
+}
+
 impl fmt::Display for ObjectAddress {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:?}({}", self.class, self.oid)?;

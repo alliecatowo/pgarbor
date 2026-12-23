@@ -951,8 +951,26 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
             let names = names.iter().map(|n| b.ident(n)).collect();
             Ok(ext(ExtDdl::DropExtensions { if_exists: *if_exists, names, cascade: *cascade }))
         }
-        ExtStmt::SecurityLabel { provider } => {
-            Ok(ext(ExtDdl::SecurityLabel { provider: provider.as_ref().map(|p| b.ident(p)) }))
+        ExtStmt::SecurityLabel { provider, object, label } => {
+            // The lookups come after the provider check (PG `ExecSecLabelStmt`), so a failed lookup is
+            // carried as `Unresolved` and reported by the catalog in the same order.
+            let object = match object {
+                ObjectRef::Relation { keyword, name }
+                    if matches!(keyword.as_str(), "TABLE" | "VIEW" | "MATERIALIZED VIEW" | "SEQUENCE" | "FOREIGN TABLE") =>
+                {
+                    ExtObjRef::Relation { keyword: keyword.to_ascii_lowercase(), name: qname(b, name)? }
+                }
+                ObjectRef::Schema(name) => ExtObjRef::Schema(b.ident(name)),
+                _ => ExtObjRef::Unresolved(Box::new(PgError::unimplemented(
+                    "SEC-LABEL-KIND",
+                    "SECURITY LABEL on this kind of object",
+                ))),
+            };
+            Ok(ext(ExtDdl::SecurityLabel {
+                provider: provider.as_ref().map(|p| b.ident(p)),
+                object,
+                label: label.clone(),
+            }))
         }
         ExtStmt::Comment { object, text } => {
             let text = match text {

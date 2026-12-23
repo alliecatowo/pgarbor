@@ -32,8 +32,8 @@ use super::rowbuild::{d, RowBuilder};
 use super::{Row, ScanContext, ScanRequest, VirtualRelation};
 use crate::builtin::{self, relid, SystemRel, POSTGRES_DATABASE};
 use crate::depend::{self, DepEntry, DepGraph, SharedDepKind};
-use crate::model::{DepType, ObjectAddress};
-use crate::model::{class_oid, DescriptionKey};
+use crate::env::CatalogEnv;
+use crate::model::{class_oid, DescriptionKey, DepType, ObjectAddress, RelKind};
 use crate::snapshot::CatalogSnapshot;
 use pgarbor_common::{Oid, Result, FIRST_NORMAL_OID};
 use std::collections::BTreeSet;
@@ -74,6 +74,48 @@ impl VirtualRelation for PgShdescription {
     }
     fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
         shared_description_rows(ctx.env.snapshot(), req, self.schema()?)
+    }
+}
+
+/// Producer for `pg_seclabel`: the labels of objects other than shared ones (amendment
+/// pgarbor-catalog-seclabel).
+#[derive(Clone, Copy, Debug)]
+pub struct PgSeclabel;
+
+impl VirtualRelation for PgSeclabel {
+    fn oid(&self) -> Oid {
+        relid::PG_SECLABEL
+    }
+    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+        seclabel_rows(ctx.env.snapshot(), req, self.schema()?, false)
+    }
+}
+
+/// Producer for `pg_shseclabel`: the labels of roles, databases and tablespaces.
+#[derive(Clone, Copy, Debug)]
+pub struct PgShseclabel;
+
+impl VirtualRelation for PgShseclabel {
+    fn oid(&self) -> Oid {
+        relid::PG_SHSECLABEL
+    }
+    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+        seclabel_rows(ctx.env.snapshot(), req, self.schema()?, true)
+    }
+}
+
+/// Producer for the view `pg_seclabels` (PG: the labels of `pg_seclabel` and `pg_shseclabel` with
+/// the object's kind, namespace and name). Covers tables, views, materialized views, sequences,
+/// foreign tables and schemas; the other kinds have no labels in PGArbor yet.
+#[derive(Clone, Copy, Debug)]
+pub struct PgSeclabels;
+
+impl VirtualRelation for PgSeclabels {
+    fn oid(&self) -> Oid {
+        relid::PG_SECLABELS
+    }
+    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+        seclabels_view_rows(&ctx.env, req, self.schema()?)
     }
 }
 
@@ -193,6 +235,66 @@ fn shared_description_rows(snapshot: &CatalogSnapshot, req: &ScanRequest, schema
     Ok(rows)
 }
 
+/// The security label rows of the shared (`shared` true, pg_shseclabel) or the other catalog. Columns
+/// are `objoid, classoid, objsubid, provider, label`; pg_shseclabel has no `objsubid`.
+fn seclabel_rows(snapshot: &CatalogSnapshot, req: &ScanRequest, schema: &'static SystemRel, shared: bool) -> Result<Vec<Row>> {
+    let mut rows = Vec::new();
+    for (key, label) in &snapshot.data().seclabels {
+        if is_shared_class(key.target.classoid) != shared || !keep(req, 0, key.target.objoid) {
+            continue;
+        }
+        let mut b = RowBuilder::new(schema);
+        b.set("objoid", d::oid(key.target.objoid)).set("classoid", d::oid(key.target.classoid));
+        if !shared {
+            b.set("objsubid", d::int4(key.target.objsubid));
+        }
+        b.set("provider", d::text(&key.provider)).set("label", d::text(label));
+        rows.push(b.finish()?);
+    }
+    Ok(rows)
+}
+
+/// The rows of the `pg_seclabels` view (objoid, classoid, objsubid, objtype, objnamespace, objname,
+/// provider, label). The name is qualified unless the object is visible (PG `pg_table_is_visible`).
+fn seclabels_view_rows(env: &CatalogEnv, req: &ScanRequest, schema: &'static SystemRel) -> Result<Vec<Row>> {
+    let snapshot = env.snapshot();
+    let mut rows = Vec::new();
+    for (key, label) in &snapshot.data().seclabels {
+        let t = &key.target;
+        if !keep(req, 0, t.objoid) {
+            continue;
+        }
+        let (objtype, objnamespace, objname) = if t.classoid == class_oid::PG_CLASS {
+            let Some((ns, _, kind)) = snapshot.class_identity(t.objoid) else { continue };
+            let objtype = match kind {
+                RelKind::Table | RelKind::PartitionedTable => "table",
+                RelKind::View => "view",
+                RelKind::MatView => "materialized view",
+                RelKind::Sequence => "sequence",
+                RelKind::ForeignTable => "foreign table",
+                _ => continue,
+            };
+            (objtype, ns, env.qualified_class_name(t.objoid)?)
+        } else if t.classoid == class_oid::PG_NAMESPACE {
+            let Some(namespace) = snapshot.namespace(t.objoid) else { continue };
+            ("schema", t.objoid, pgarbor_types::text::format::quote_identifier(&namespace.name)?)
+        } else {
+            continue;
+        };
+        let mut b = RowBuilder::new(schema);
+        b.set("objoid", d::oid(t.objoid))
+            .set("classoid", d::oid(t.classoid))
+            .set("objsubid", d::int4(t.objsubid))
+            .set("objtype", d::text(objtype))
+            .set("objnamespace", d::oid(objnamespace))
+            .set("objname", d::text(&objname))
+            .set("provider", d::text(&key.provider))
+            .set("label", d::text(label));
+        rows.push(b.finish()?);
+    }
+    Ok(rows)
+}
+
 fn shdepend_rows(snapshot: &CatalogSnapshot, schema: &'static SystemRel) -> Result<Vec<Row>> {
     // Persisted roles plus every builtin role (a builtin role can be a grantee in a user ACL).
     let mut roles: BTreeSet<Oid> = snapshot.data().roles.keys().copied().collect();
@@ -246,7 +348,8 @@ fn shdepend_rows(snapshot: &CatalogSnapshot, schema: &'static SystemRel) -> Resu
 }
 
 /// Registry slice.
-pub static RELATIONS: &[&dyn VirtualRelation] = &[&PgDepend, &PgDescription, &PgShdescription, &PgShdepend];
+pub static RELATIONS: &[&dyn VirtualRelation] =
+    &[&PgDepend, &PgDescription, &PgShdescription, &PgShdepend, &PgSeclabel, &PgShseclabel, &PgSeclabels];
 
 #[cfg(test)]
 mod tests {

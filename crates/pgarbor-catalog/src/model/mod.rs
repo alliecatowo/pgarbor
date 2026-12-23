@@ -13,6 +13,7 @@
 //! | role membership | [`RoleMembership`] | `b'm'` |
 //! | database | [`Database`] | `b'd'` |
 //! | description (COMMENT ON) | `String` | `b'D'` (key = `DescriptionKey`) |
+//! | security label (SECURITY LABEL) | `String` | `b'L'` (key = `SecLabelKey`) |
 //! | planner statistics of a relation | [`RelationStats`] | `b's'` (key = the relation's OID) |
 //! | operator / aggregate def / opfamily / opclass / cast / conversion / collation / extension | [`ExtObject`] | `b'x'` |
 pub mod common;
@@ -28,7 +29,7 @@ pub mod stats;
 pub mod types;
 
 pub use common::{
-    acl_mode, class_oid, Acl, AclItem, DepType, DescriptionKey, DropBehavior, ObjClass, ObjectAddress, StoredCast, StoredExpr,
+    acl_mode, class_oid, Acl, AclItem, DepType, DescriptionKey, DropBehavior, SecLabelKey, ObjClass, ObjectAddress, StoredCast, StoredExpr,
     ACL_ALL_RIGHTS_STR,
 };
 pub use ext::{

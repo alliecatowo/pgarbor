@@ -128,7 +128,13 @@ impl<'a> CatalogTxn<'a> {
             DropTransform { if_exists, for_type, language, cascade } => {
                 self.drop_transform(*if_exists, for_type, language, *cascade)
             }
-            SecurityLabel { provider } => Err(no_label_provider(provider.as_deref())),
+            SecurityLabel { provider, object, label } => {
+                let provider = crate::seclabel::find_provider(provider.as_deref())?;
+                let env = self.env()?;
+                let addr = resolve_ext_object(&env, object, false)?
+                    .ok_or_else(|| PgError::internal("SECURITY LABEL target not resolved"))?;
+                self.security_label(&addr, &provider, label.as_deref())
+            }
         }
     }
 
@@ -192,16 +198,6 @@ impl<'a> CatalogTxn<'a> {
             ),
         ))
     }
-}
-
-/// PG `ExecSecLabelStmt` without a registered label provider. Providers come from loadable modules
-/// (`register_label_provider`), which PGArbor has none of, so every SECURITY LABEL ends here.
-fn no_label_provider(provider: Option<&str>) -> PgError {
-    let msg = match provider {
-        Some(p) => format!("security label provider \"{p}\" is not loaded"),
-        None => "no security label providers have been loaded".to_string(),
-    };
-    PgError::new(SqlState::INVALID_PARAMETER_VALUE, msg)
 }
 
 /// Resolve an [`ExtObjRef`] to an address (PG `get_object_address`). `missing_ok` returns `Ok(None)`
