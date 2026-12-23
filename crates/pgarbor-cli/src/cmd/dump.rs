@@ -518,6 +518,7 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
     }
 
     let types=super::dump_objects::types(s,&mut blockers)?;
+    let (foreign_servers,foreign_after)=super::dump_extras::foreign_servers(s,&mut blockers)?;
     let mut routines=read_routines(s,&mut blockers)?;
     let triggers=read_triggers(s,&mut blockers)?;
     let comments=super::dump_extras::comments(s,&mut blockers)?;
@@ -526,6 +527,7 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
     relation_privileges.extend(super::dump_extras::relation_privileges(s,&mut blockers)?);
     relation_privileges.extend(super::dump_extras::column_privileges(s,&mut blockers)?);
     relation_privileges.extend(super::dump_extras::default_privileges(s,&mut blockers)?);
+    relation_privileges.extend(foreign_after);
     relation_privileges.extend(super::dump_extras::routine_privileges(s,&mut blockers)?);
     relation_privileges.extend(super::dump_extras::language_privileges(s,&mut blockers)?);
     let (large_contents,large_definitions)=super::dump_extras::large_objects(s,&mut blockers)?;
@@ -553,8 +555,6 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
         ("SELECT oid FROM pg_opfamily WHERE oid >= 16384","user-defined operator families"),
         ("SELECT oid FROM pg_extension WHERE extname <> 'plpgsql'","installed extensions"),
         ("SELECT oid FROM pg_am WHERE oid >= 16384","user-defined access methods"),
-        ("SELECT oid FROM pg_foreign_data_wrapper","foreign-data wrappers"),
-        ("SELECT oid FROM pg_foreign_server","foreign servers"),
         // A column grant cannot be written on a materialized view or a foreign table.
         ("SELECT a.attrelid FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid WHERE a.attacl IS NOT NULL AND c.oid>=16384 AND c.relkind NOT IN ('r','p','v')","column privileges of a materialized view or foreign table"),
         ("SELECT oid FROM pg_publication","publications"),
@@ -568,7 +568,7 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
     let mut text=String::from("-- PGArbor plain SQL dump\nSET standard_conforming_strings = on;\n");
     if !args.data_only {for r in schemas {text.push_str(&format!("CREATE SCHEMA {};\n",quote_ident(required(&r,0)?)?));}
         if !tablespaces.is_empty() {text.push_str(&format!("SET allow_in_place_tablespaces = on;\n{tablespaces}RESET allow_in_place_tablespaces;\n"));}
-        text.push_str(&collations);text.push_str(&types);
+        text.push_str(&collations);text.push_str(&types);text.push_str(&foreign_servers);
 }
     let text_search=super::dump_extras::text_search(s,&mut blockers)?;
     if !args.data_only {text.push_str(&text_search);}
@@ -786,12 +786,11 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
             }
         }
         // Deferrable and NOT VALID constraints: pg_get_constraintdef spells out the timing and the
-        // validation state, so the ADD CONSTRAINT below restores both. Non-enforced ones are not yet.
+        // validation state, and NOT ENFORCED, so the ADD CONSTRAINT below restores all three.
         for c in constraint_rows {
             // An inherited copy (on a partition, say) comes with the constraint of its parent.
             if required(&c,7)?=="f" {continue;}
             let contype=required(&c,5)?;
-            if required(&c,6)?!="t" {blockers.push(format!("{qualified} (table): constraint {} is not enforced",quote_ident(required(&c,0)?)?));continue;}
             if contype=="n" {
                 // A constraint of the table's own on a column that another statement declares.
                 let def=required(&c,1)?;

@@ -150,6 +150,18 @@ fn comment_target(s: &mut pgarbor::Session, classoid: &str, objoid: &str, objsub
         ("3456", "collation") => format!("COLLATION {identity}"),
         ("2617", "operator") => format!("OPERATOR {identity}"),
         ("2605", "cast") => format!("CAST {identity}"),
+        ("2328", "foreign-data wrapper") => {
+            let row = one_row(s, &format!("SELECT fdwname FROM pg_foreign_data_wrapper WHERE oid={objoid}"))?;
+            format!("FOREIGN DATA WRAPPER {}", quote_ident(required(&row, 0)?)?)
+        }
+        ("1417", "server") => {
+            let row = one_row(s, &format!("SELECT srvname FROM pg_foreign_server WHERE oid={objoid}"))?;
+            format!("SERVER {}", quote_ident(required(&row, 0)?)?)
+        }
+        ("3466", "event trigger") => {
+            let row = one_row(s, &format!("SELECT evtname FROM pg_event_trigger WHERE oid={objoid}"))?;
+            format!("EVENT TRIGGER {}", quote_ident(required(&row, 0)?)?)
+        }
         ("2606", "table constraint") => {
             let row = one_row(s, &format!("SELECT conname, conrelid FROM pg_constraint WHERE oid={objoid}"))?;
             let table = relation_name(s, required(&row, 1)?)?;
@@ -579,6 +591,80 @@ pub(super) fn relation_privileges(s: &mut pgarbor::Session, blockers: &mut Vec<S
         }
     }
     Ok(statements)
+}
+
+/// The `OPTIONS (...)` clause of a foreign-data object, or nothing when it has none. `options` is the
+/// SQL of the object's option array.
+fn option_clause(s: &mut pgarbor::Session, options: &str) -> CliResult<String> {
+    let mut pairs = Vec::new();
+    for o in text_rows(s, &format!("SELECT o.option_name, o.option_value FROM pg_options_to_table({options}) o"))? {
+        pairs.push(format!("{} {}", quote_ident(required(&o, 0)?)?, quote_literal(required(&o, 1)?)?));
+    }
+    Ok(if pairs.is_empty() { String::new() } else { format!(" OPTIONS ({})", pairs.join(", ")) })
+}
+
+/// The foreign-data wrappers, foreign servers and user mappings, with their owners and privileges.
+/// The wrappers and servers are created before the tables; owners, privileges and user mappings come
+/// after everything, as pg_dump writes them. A wrapper whose handler or validator is a function is
+/// refused, since that function is not written by the dump.
+pub(super) fn foreign_servers(s: &mut pgarbor::Session, blockers: &mut Vec<String>) -> CliResult<(String, Vec<String>)> {
+    let roles = role_names(s)?;
+    let mut create = String::new();
+    let mut after = Vec::new();
+    for r in text_rows(s, "SELECT f.oid, f.fdwname, f.fdwowner, f.fdwhandler, f.fdwvalidator, f.fdwacl IS NOT NULL FROM pg_foreign_data_wrapper f ORDER BY f.oid")? {
+        let oid = required(&r, 0)?;
+        let name = quote_ident(required(&r, 1)?)?;
+        if required(&r, 3)? != "0" || required(&r, 4)? != "0" {
+            blockers.push(format!("{name} (foreign-data wrapper): its handler or validator is a function"));
+            continue;
+        }
+        let options = option_clause(s, &format!("(SELECT fdwoptions FROM pg_foreign_data_wrapper WHERE oid={oid})"))?;
+        create.push_str(&format!("CREATE FOREIGN DATA WRAPPER {name}{options};\n"));
+        let owner = required(&r, 2)?;
+        if owner != OWNER {
+            after.push(format!("ALTER FOREIGN DATA WRAPPER {name} OWNER TO {};\n", quote_ident(role_of(&roles, owner)?)?));
+        }
+        if required(&r, 5)? == "t" {
+            let source = format!("pg_foreign_data_wrapper f, aclexplode(f.fdwacl) a WHERE f.oid={oid}");
+            after.extend(acl_statements(s, &roles, &source, &name, owner, "FOREIGN DATA WRAPPER", "foreign-data wrapper", blockers)?);
+        }
+    }
+    for r in text_rows(s, "SELECT s.oid, s.srvname, s.srvowner, s.srvtype, s.srvversion, w.fdwname, s.srvacl IS NOT NULL FROM pg_foreign_server s JOIN pg_foreign_data_wrapper w ON w.oid=s.srvfdw ORDER BY s.oid")? {
+        let oid = required(&r, 0)?;
+        let name = quote_ident(required(&r, 1)?)?;
+        let mut clauses = String::new();
+        if let Some(kind) = r.get(3).and_then(|v| v.as_deref()) {
+            clauses.push_str(&format!(" TYPE {}", quote_literal(kind)?));
+        }
+        if let Some(version) = r.get(4).and_then(|v| v.as_deref()) {
+            clauses.push_str(&format!(" VERSION {}", quote_literal(version)?));
+        }
+        clauses.push_str(&format!(" FOREIGN DATA WRAPPER {}", quote_ident(required(&r, 5)?)?));
+        clauses.push_str(&option_clause(s, &format!("(SELECT srvoptions FROM pg_foreign_server WHERE oid={oid})"))?);
+        create.push_str(&format!("CREATE SERVER {name}{clauses};\n"));
+        let owner = required(&r, 2)?;
+        if owner != OWNER {
+            after.push(format!("ALTER SERVER {name} OWNER TO {};\n", quote_ident(role_of(&roles, owner)?)?));
+        }
+        if required(&r, 6)? == "t" {
+            let source = format!("pg_foreign_server f, aclexplode(f.srvacl) a WHERE f.oid={oid}");
+            after.extend(acl_statements(s, &roles, &source, &name, owner, "FOREIGN SERVER", "foreign server", blockers)?);
+        }
+    }
+    for r in text_rows(s, "SELECT m.oid, m.umuser, s.srvname FROM pg_user_mapping m JOIN pg_foreign_server s ON s.oid=m.umserver ORDER BY m.oid")? {
+        let user = match required(&r, 1)? {
+            "0" => "PUBLIC".to_owned(),
+            oid => quote_ident(role_of(&roles, oid)?)?,
+        };
+        let options = option_clause(s, &format!("(SELECT umoptions FROM pg_user_mapping WHERE oid={})", required(&r, 0)?))?;
+        create.push_str(&format!("CREATE USER MAPPING FOR {user} SERVER {}{options};\n", quote_ident(required(&r, 2)?)?));
+    }
+    Ok((create, after))
+}
+
+/// The name of a role by its oid, which a catalog row names.
+fn role_of<'a>(roles: &'a std::collections::HashMap<String, String>, oid: &str) -> CliResult<&'a str> {
+    roles.get(oid).map(String::as_str).ok_or_else(|| CliError::internal("object names a missing role"))
 }
 
 /// `ALTER DEFAULT PRIVILEGES` for every `pg_default_acl` row. Objects a reload creates before these
