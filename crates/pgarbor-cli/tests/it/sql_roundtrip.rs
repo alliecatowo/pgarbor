@@ -585,3 +585,21 @@ fn dump_import_recreates_types_and_views_in_dependency_order() {
     let report=json_ok(c.run(&["--json","exec",path(&dest),"-c","SELECT n, p::text, r::text FROM kept, t, late AS l(m)"]));
     assert_eq!(report["statements"][0]["rows"],json!([[1,"(b,3)","[1,2)"]]));
 }
+
+/// PostgreSQL's pg_dump writes extended statistics after the relations they describe, so a statistics object
+/// on a materialized view restores once the view exists.
+#[test]
+fn dump_import_restores_statistics_on_a_materialized_view() {
+    let c=Cli::new();c.init();
+    json_ok(c.sql("main",concat!(
+        "CREATE TABLE base(a int, b int); INSERT INTO base VALUES (1, 1), (1, 2);",
+        "CREATE MATERIALIZED VIEW mv AS SELECT a, b FROM base WITH DATA;",
+        "CREATE STATISTICS mv_stat (ndistinct) ON a, b FROM mv;"
+    )));
+    let dump=c.dir.path().join("matview_stats.sql");
+    ok(c.run(&["dump",path(&c.db),"--output",path(&dump)]));
+    let dest=c.dir.path().join("restored.pga");
+    ok(c.run(&["import",path(&dump),"--db",path(&dest),"--create","--single-transaction"]));
+    let rows=|sql:&str| json_ok(c.run(&["--json","exec",path(&dest),"-c",sql]))["statements"][0]["rows"].clone();
+    assert_eq!(rows("SELECT stxname FROM pg_statistic_ext"),json!([["mv_stat"]]));
+}
