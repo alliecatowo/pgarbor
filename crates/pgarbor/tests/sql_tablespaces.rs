@@ -136,3 +136,15 @@ fn filepath_of_a_reindexed_index_stays_in_its_tablespace() {
     execute(&mut s, "REINDEX INDEX fp_i");
     assert_eq!(text(&mut s, check), vec!["true"]);
 }
+
+/// The init fork of an unlogged index is a page of its own tablespace, as its main fork is.
+#[test]
+fn an_unlogged_index_moves_its_init_fork_with_it() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "SET allow_in_place_tablespaces = on");
+    execute(&mut s, "CREATE TABLESPACE uf LOCATION ''");
+    execute(&mut s, "CREATE UNLOGGED TABLE uf_t(a int); CREATE UNIQUE INDEX uf_i ON uf_t(a) TABLESPACE uf");
+    assert_eq!(text(&mut s, "SELECT pg_relation_size('uf_i', 'init')::text"), vec!["8192"]);
+    assert_eq!(text(&mut s, "SELECT pg_tablespace_size('uf')::text"), vec!["16384"]);
+}
