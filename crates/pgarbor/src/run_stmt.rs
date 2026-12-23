@@ -203,7 +203,7 @@ impl Session {
     /// ACCESS SHARE on the views a statement reads, held to the end of the transaction, so DROP and
     /// ALTER of a view wait for its readers. A wait means the statement was bound against a catalog
     /// the lock holder may have changed: bind it again.
-    fn lock_views(&mut self, views: &[pgarbor_common::Oid]) -> Result<()> {
+    pub(crate) fn lock_views(&mut self, views: &[pgarbor_common::Oid]) -> Result<()> {
         self.lock_named(views.iter().map(|view| (*view, LockMode::AccessShare)).collect())
     }
 

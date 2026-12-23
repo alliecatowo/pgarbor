@@ -97,6 +97,8 @@ pub struct PreparedStatement {
     /// Result description, `None` = NoData.
     pub columns: Option<Vec<ColumnInfo>>,
     pub bound: Option<BoundStatement>,
+    /// The views `bound` reads, which each execution locks.
+    pub(crate) views: Vec<pgarbor_common::Oid>,
     pub catalog_version: CatalogVersion,
     pub generic_plan: Option<GenericPlan>,
     pub from_sql: bool,
@@ -316,6 +318,7 @@ fn command_name(stmt: &BoundStatement) -> &'static str {
 
 /// Outcome of re-binding a statement after a catalog change.
 struct Rebound {
+    views: Vec<pgarbor_common::Oid>,
     bound: BoundStatement,
     param_types: Vec<TypeId>,
     columns: Option<Vec<ColumnInfo>>,
@@ -350,7 +353,7 @@ impl Session {
             }
         }
         let mut attempt = 0;
-        let (env, bound, param_types, columns, notices, bound_role) = loop {
+        let (env, bound, param_types, columns, notices, bound_role, views) = loop {
             attempt += 1;
             if let Some(txn) = self.txn.as_mut().filter(|_| self.block != BlockState::Failed) {
                 if raw.as_ref().is_some_and(statement_needs_snapshot) {
@@ -364,7 +367,7 @@ impl Session {
                 txn.end_passing_statement();
             }
             let env = env?;
-            let Some(r) = raw.as_ref() else { break (env, None, Vec::new(), None, Vec::new(), None) };
+            let Some(r) = raw.as_ref() else { break (env, None, Vec::new(), None, Vec::new(), None, Vec::new()) };
             let mut lost = Vec::new();
             let bound = self.bind_context(&env, declared.to_vec()).and_then(|ctx| pgarbor_sql::bind_keeping_notices(r, &ctx, &mut lost));
             self.pending_notices.append(&mut lost);
@@ -378,7 +381,7 @@ impl Session {
             }
             let columns = self.describe_columns(&env, &out.statement)?;
             let role = plan_role(&env, out.depends_on_role);
-            break (env, Some(out.statement), out.param_types, columns, out.notices, role);
+            break (env, Some(out.statement), out.param_types, columns, out.notices, role, out.views);
         };
         self.pending_notices.extend(notices);
         let catalog_version = env.snapshot().version();
@@ -386,6 +389,7 @@ impl Session {
         let bound_path = env.path().clone();
         let prepare_time = self.statement_timestamp()?;
         self.prepared.put(PreparedStatement {
+            views,
             name: name.to_string(),
             text: text.to_string(),
             raw,
@@ -437,6 +441,7 @@ impl Session {
         let env = self.refresh_env()?;
         let prepare_time = self.statement_timestamp()?;
         self.prepared.put(PreparedStatement {
+            views: Vec::new(),
             name: name.to_string(),
             text: text.to_string(),
             raw: None,
@@ -488,7 +493,7 @@ impl Session {
                     let (out, columns) =
                         self.rebind(&env, raw, ps.declared.clone(), ps.from_sql, ps.columns.as_deref())?;
                     let role = plan_role(&env, out.depends_on_role);
-                    Some(Rebound { bound: out.statement, param_types: out.param_types, columns, role })
+                    Some(Rebound { views: out.views, bound: out.statement, param_types: out.param_types, columns, role })
                 }
                 _ => None,
             }
@@ -499,6 +504,7 @@ impl Session {
         ps.bound_path = env.path().clone();
         if let Some(r) = rebound {
             ps.bound = Some(r.bound);
+            ps.views = r.views;
             ps.param_types = r.param_types;
             ps.columns = r.columns;
             ps.bound_role = r.role;
@@ -669,12 +675,15 @@ impl Session {
         self.lock_prepared(&p.statement)?;
         let env = self.refresh_env()?;
         // The binder already bound the inner statement with the final parameter types: reuse it.
+        // The views it reads, those below other views too.
+        let views = self.bind_context(&env, Vec::new()).and_then(|ctx| pgarbor_sql::bind(&raw, &ctx))?.views;
         let columns = self.describe_columns(&env, &p.statement)?;
         let catalog_version = env.snapshot().version();
         let bound_snapshot = Some(env.snapshot().clone());
         let bound_path = env.path().clone();
         let prepare_time = self.statement_timestamp()?;
         self.prepared.put(PreparedStatement {
+            views,
             name: p.name.clone(),
             text: p.query_string.clone(),
             raw: Some(raw),
@@ -699,6 +708,7 @@ impl Session {
     /// SQL `EXECUTE name (args)`.
     pub(crate) fn exec_sql_execute(&mut self, e: &BoundExecute) -> Result<StatementResult> {
         let ps = self.ensure_current(&e.name)?;
+        self.lock_views(&ps.views)?;
         let env = self.refresh_env()?;
         let src = SourceMap::new("");
         let args = {
@@ -855,6 +865,7 @@ mod tests {
 
     fn stub(name: &str) -> PreparedStatement {
         PreparedStatement {
+            views: Vec::new(),
             name: name.to_string(),
             text: format!("SELECT {name}"),
             raw: None,

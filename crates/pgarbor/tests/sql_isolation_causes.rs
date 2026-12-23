@@ -137,3 +137,14 @@ fn replacing_a_view_waits_for_its_readers() {
     let got = run(&mut b, "SET lock_timeout = 100; CREATE OR REPLACE VIEW v AS SELECT 2 AS a");
     assert_eq!(got.as_deref(), Some("canceling statement due to lock timeout"));
 }
+
+#[test]
+fn each_execution_of_a_prepared_statement_locks_its_views() {
+    let db = Database::in_memory().expect("database");
+    let (mut a, mut b) = (session(&db), session(&db));
+    let setup = "CREATE VIEW v AS SELECT 1 AS a; CREATE VIEW w AS SELECT * FROM v; PREPARE p AS SELECT * FROM w";
+    assert_eq!(run(&mut a, setup), None);
+    assert_eq!(run(&mut a, "BEGIN; EXECUTE p"), None);
+    let got = run(&mut b, "SET lock_timeout = 100; BEGIN; LOCK TABLE v");
+    assert_eq!(got.as_deref(), Some("canceling statement due to lock timeout"));
+}
