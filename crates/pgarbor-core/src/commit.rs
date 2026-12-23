@@ -223,7 +223,24 @@ pub(crate) fn apply_commit(txn: &Txn, w: &mut WriteTxn<'_>) -> Result<pgarbor_co
     // A session of the shared database keeps every key in that one tree.
     let (shared, mut local): (BTreeMap<_, _>, BTreeMap<_, _>) =
         txn.overlay.as_map().clone().into_iter().partition(|(k, _)| db != SHARED_DATABASE_OID && is_shared_key(k));
-    local.extend(guarded_writes(txn, &w.tree(old_root))?);
+    let mut shared = shared;
+    for write in &txn.guarded {
+        // As for the other writes: each key is read and written in the tree that has it.
+        let in_shared = |key: &[u8]| db != SHARED_DATABASE_OID && is_shared_key(key);
+        let mut holds = true;
+        if let Some(snapshot) = txn.snapshot.as_ref() {
+            for key in &write.unchanged {
+                let root = if in_shared(key) { root_of(SHARED_DATABASE_OID)? } else { old_root };
+                holds = holds && w.tree(root).get(key)? == snapshot.base_get(key)?;
+            }
+        } else {
+            holds = false;
+        }
+        if holds {
+            let tree = if in_shared(&write.key) { &mut shared } else { &mut local };
+            tree.insert(write.key.clone(), write.value.clone());
+        }
+    }
     let shared = (!shared.is_empty()).then(|| WriteBatch::from_map(shared));
     let local = WriteBatch::from_map(local);
     w.require_feature(txn.features);
@@ -270,22 +287,6 @@ pub(crate) fn apply_commit(txn: &Txn, w: &mut WriteTxn<'_>) -> Result<pgarbor_co
     };
     w.set_directory_root(new_dir);
     Ok(new_root)
-}
-
-/// The writes of [`Txn::write_if_unchanged`] whose guards still hold in the tree the commit goes on.
-fn guarded_writes(txn: &Txn, head: &dyn KvRead) -> Result<Vec<(Vec<u8>, Option<Vec<u8>>)>> {
-    let Some(snapshot) = txn.snapshot.as_ref() else { return Ok(Vec::new()) };
-    let mut out = Vec::with_capacity(txn.guarded.len());
-    for write in &txn.guarded {
-        let mut holds = true;
-        for key in &write.unchanged {
-            holds = holds && head.get(key)? == snapshot.base_get(key)?;
-        }
-        if holds {
-            out.push((write.key.clone(), write.value.clone()));
-        }
-    }
-    Ok(out)
 }
 
 pub fn describe_commit(seq: Option<CommitSeq>) -> String {
