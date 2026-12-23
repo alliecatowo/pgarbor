@@ -26,3 +26,20 @@ fn transforms_parser_comments_and_system_columns() {
     execute(s, "CREATE TABLE t(a int)");
     assert_eq!(seen(s, "SELECT objsubid FROM pg_get_object_address('table column', '{t,xmin}', '{}')"), "-2");
 }
+
+#[test]
+fn a_rewriting_type_change_gives_the_toast_table_its_own_name_back() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TABLE v4(id int PRIMARY KEY, d text)");
+    execute(s, "SET allow_system_table_mods = on");
+    let toast = "SELECT c.relname FROM pg_class c JOIN pg_class p ON p.reltoastrelid = c.oid WHERE p.relname = 'v4'";
+    let own = seen(s, toast);
+    let own = own.trim_start_matches("Name(\"").trim_end_matches("\")").to_string();
+    let own = own.split('"').next().unwrap_or_default().to_string();
+    execute(s, &format!("ALTER TABLE pg_toast.{own} RENAME TO v4_toast"));
+    assert!(seen(s, toast).contains("v4_toast"));
+    execute(s, "ALTER TABLE v4 ALTER COLUMN id TYPE bigint");
+    assert!(seen(s, toast).contains(&own), "{}", seen(s, toast));
+}
