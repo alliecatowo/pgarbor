@@ -60,7 +60,7 @@ fn assert_complete(s: &mut Session, table: &str, index: &str, key: &str) {
 }
 
 /// Run `sql` in another session until `during` returns.
-fn beside(db: &Database, sql: &'static str, during: impl FnOnce()) -> Result<(), PgError> {
+fn beside(db: &Database, sql: &str, during: impl FnOnce()) -> Result<(), PgError> {
     std::thread::scope(|scope| {
         let command = scope.spawn(move || {
             let mut s = session(db, "main");
@@ -255,5 +255,36 @@ fn catalog_changes_of_other_sessions_do_not_stop_a_build() {
         built.expect(sql);
         assert_eq!(indexes(&mut other, "w"), ["w_a true true"], "{sql}");
         assert_complete(&mut other, "w", "w_a", "a");
+    }
+}
+
+/// Integers that are equal when their absolute values are, which only the comparison function knows.
+const ABS_CLASS: &str = "CREATE FUNCTION abs_cmp(int, int) RETURNS int IMMUTABLE LANGUAGE sql AS \
+                         'SELECT btint4cmp(abs($1), abs($2))'; \
+                         CREATE OPERATOR CLASS abs_ops FOR TYPE int4 USING btree AS \
+                         OPERATOR 1 <, OPERATOR 2 <=, OPERATOR 3 =, OPERATOR 4 >=, OPERATOR 5 >, \
+                         FUNCTION 1 abs_cmp(int, int)";
+
+#[test]
+fn equal_keys_written_during_the_build_are_found_in_one_batch() {
+    for (key, values) in [("gate(a)", "(1000), (1000)"), ("gate(a) abs_ops", "(1000), (-1000)")] {
+        let db = Database::in_memory().expect("create");
+        let (mut gate, mut writer) = (session(&db, "main"), session(&db, "main"));
+        execute(&mut writer, GATE);
+        execute(&mut writer, ABS_CLASS);
+        execute(&mut writer, "CREATE TABLE w (a int)");
+        execute(&mut writer, "INSERT INTO w SELECT generate_series(1, 300)");
+        execute(&mut gate, "SELECT pg_advisory_lock(7)");
+        let sql = format!("CREATE UNIQUE INDEX CONCURRENTLY w_a ON w ({key})");
+        let built = beside(&db, &sql, || {
+            until_one(&mut gate, AT_THE_GATE);
+            execute(&mut writer, &format!("INSERT INTO w VALUES {values}"));
+            assert_eq!(indexes(&mut writer, "w"), ["w_a false false"]);
+            execute(&mut gate, "SELECT pg_advisory_unlock(7)");
+        });
+        let e = built.expect_err("two rows with one key");
+        assert_eq!(e.sqlstate.code(), "23505", "{key}");
+        assert_eq!(e.message, "duplicate key value violates unique constraint \"w_a\"");
+        assert_eq!(indexes(&mut writer, "w"), ["w_a true false"]);
     }
 }
