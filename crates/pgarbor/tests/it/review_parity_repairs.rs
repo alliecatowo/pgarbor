@@ -104,3 +104,18 @@ fn internal_type_names_take_a_modifier_like_any_name() {
         refused(&mut s, &format!("SELECT to_regtype('{name}(A)')"), b"42601", &message);
     }
 }
+
+#[test]
+fn an_ordering_operator_error_points_at_the_operator() {
+    let db = Database::in_memory().expect("db");
+    let mut s = session(&db, "main");
+    for sql in [
+        "SELECT 1 ORDER BY (1) USING =",
+        "SELECT 'a'::text ORDER BY CAST('a' AS text) USING =",
+        "SELECT 1 ORDER BY 1 USING /* c /* d */ */ =",
+        "SELECT 1 ORDER BY 1 -- using x\n USING -- y\n =",
+    ] {
+        let error = refused(&mut s, sql, b"42809", "operator = is not a valid ordering operator");
+        assert_eq!(error.position, u32::try_from(sql.len()).ok(), "{sql}");
+    }
+}

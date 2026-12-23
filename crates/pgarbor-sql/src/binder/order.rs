@@ -781,7 +781,8 @@ fn make_sort_key(b: &mut Binder, target_idx: usize, ty: TypeId, item: &OrderByEx
 }
 
 /// Byte offset of the operator token that follows `USING` in `expr USING op` (the first word `using`
-/// outside parentheses and quotes after the sort expression).
+/// after the start of the sort expression that is in no quotes, comment or parentheses opened since
+/// then). The expression's span can start inside parentheses or a `CAST(`, which close before `USING`.
 fn using_keyword_end(b: &Binder, expr: &Expr) -> Option<usize> {
     use sqlparser::ast::Spanned;
     let text = b.src.text().as_bytes();
@@ -791,6 +792,11 @@ fn using_keyword_end(b: &Binder, expr: &Expr) -> Option<usize> {
     let mut i = start;
     while i < text.len() {
         let c = text[i];
+        let past_comment = skip_comment(text, i);
+        if past_comment > i {
+            i = past_comment;
+            continue;
+        }
         if c == b'\'' || c == b'"' {
             i += 1;
             while i < text.len() && text[i] != c {
@@ -800,20 +806,56 @@ fn using_keyword_end(b: &Binder, expr: &Expr) -> Option<usize> {
             depth += 1;
         } else if c == b')' {
             depth -= 1;
-        } else if depth == 0
+        } else if depth <= 0
             && text.get(i..i + 5).is_some_and(|w| w.eq_ignore_ascii_case(b"using"))
             && (i == 0 || !word(text[i - 1]))
             && !text.get(i + 5).is_some_and(|&n| word(n))
         {
             let mut j = i + 5;
-            while j < text.len() && text[j].is_ascii_whitespace() {
-                j += 1;
+            loop {
+                while j < text.len() && text[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                let past_comment = skip_comment(text, j);
+                if past_comment == j {
+                    break;
+                }
+                j = past_comment;
             }
-            return Some(j);
+            // `USING (` belongs to a join.
+            if text.get(j) != Some(&b'(') {
+                return Some(j);
+            }
         }
         i += 1;
     }
     None
+}
+
+/// The end of the comment that starts at `at`, or `at` when none does. Block comments nest.
+fn skip_comment(text: &[u8], at: usize) -> usize {
+    let starts = |i: usize, mark: &[u8]| text.get(i..i + 2) == Some(mark);
+    let mut i = at;
+    if starts(i, b"--") {
+        while i < text.len() && text[i] != b'\n' && text[i] != b'\r' {
+            i += 1;
+        }
+    } else if starts(i, b"/*") {
+        let mut depth = 1u32;
+        i += 2;
+        while i < text.len() && depth > 0 {
+            if starts(i, b"/*") {
+                depth += 1;
+                i += 2;
+            } else if starts(i, b"*/") {
+                depth -= 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    i
 }
 
 /// The grammar takes only a symbol operator after USING (`qual_all_Op`), optionally qualified inside
