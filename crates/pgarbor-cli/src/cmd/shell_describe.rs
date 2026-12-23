@@ -315,7 +315,7 @@ pub fn describe_relation(ctx: &mut Ctx, session: &mut Session, name: &str, plus:
         "i" | "I" => format!(
             "SELECT a.attname AS \"Column\", pg_catalog.format_type(a.atttypid, a.atttypmod) AS \"Type\", \
              CASE WHEN a.attnum <= i.indnkeyatts THEN 'yes' ELSE 'no' END AS \"Key?\", \
-             pg_catalog.pg_get_indexdef(a.attrelid, a.attnum, true) AS \"Definition\" \
+             pg_catalog.pg_get_indexdef(a.attrelid, a.attnum, true) AS \"Definition\"{extra} \
              FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_index i ON i.indexrelid = a.attrelid \
              WHERE a.attrelid = {oid}::oid AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum"
         ),
@@ -339,7 +339,7 @@ pub fn describe_relation(ctx: &mut Ctx, session: &mut Session, name: &str, plus:
     let text = crate::table::render_aligned(&table, false)?;
     print_titled(ctx, &title, &text);
     match relation.kind.as_str() {
-        "i" | "I" => describe_index(ctx, session, &relation)?,
+        "i" | "I" => describe_index(ctx, session, &relation, plus)?,
         "S" => describe_sequence(ctx, session, oid)?,
         // psql shows a view's definition only with `+`.
         "c" => describe_triggers(ctx, session, oid)?,
@@ -377,7 +377,7 @@ fn partition_count(ctx: &mut Ctx, session: &mut Session, oid: &str) -> Result<us
     Ok(rows(ctx, session, &sql)?.len())
 }
 
-fn describe_index(ctx: &mut Ctx, session: &mut Session, relation: &Relation) -> Result<(), CliError> {
+fn describe_index(ctx: &mut Ctx, session: &mut Session, relation: &Relation, plus: bool) -> Result<(), CliError> {
     let oid = &relation.oid;
     if relation.partition {
         let sql = format!("SELECT inhparent::pg_catalog.regclass::text FROM pg_catalog.pg_inherits WHERE inhrelid = {oid}::oid");
@@ -417,6 +417,9 @@ fn describe_index(ctx: &mut Ctx, session: &mut Session, relation: &Relation) -> 
             0 => "Number of partitions: 0".to_string(),
             _ => format!("Number of partitions: {count} (Use \\d+ to list them.)"),
         });
+    }
+    if plus {
+        shell_describe_verbose::options_footer(ctx, session, oid)?;
     }
     Ok(())
 }

@@ -8,15 +8,16 @@ use crate::cmd::shell_describe::{cell, rows, Relation};
 use crate::ctx::{CliError, Ctx};
 use pgarbor::Session;
 
-/// Whether `\d+` of a relation of this kind is implemented: ordinary tables, views and
-/// materialized views without children, partitions or indexes listed in the output.
+/// Whether `\d+` of a relation of this kind is implemented: ordinary tables, views, materialized
+/// views and (non-partition) indexes. Sequences and partitioned objects are not written yet.
 pub(crate) fn supported_kind(kind: &str) -> bool {
-    matches!(kind, "r" | "v" | "m")
+    matches!(kind, "r" | "v" | "m" | "i")
 }
 
 /// The SQL fragment (starting with `, `) that adds `\d+`'s extra columns to the column query of a
-/// relation of this kind. psql shows Compression only for tables and materialized views, and
-/// Stats target only where `ALTER COLUMN SET STATISTICS` applies; a view has Storage and Description.
+/// relation of this kind, in psql's order: Storage (every kind), Compression (tables and
+/// materialized views), Stats target (tables, indexes and materialized views) and Description
+/// (every kind but indexes).
 pub(crate) fn verbose_columns(kind: &str) -> String {
     let mut sql = String::from(
         ", CASE a.attstorage WHEN 'p' THEN 'plain' WHEN 'e' THEN 'external' WHEN 'm' THEN 'main' \
@@ -27,12 +28,34 @@ pub(crate) fn verbose_columns(kind: &str) -> String {
         sql.push_str(
             ", CASE a.attcompression WHEN 'p' THEN 'pglz' WHEN 'l' THEN 'lz4' END AS \"Compression\"",
         );
+    }
+    if matches!(kind, "r" | "m" | "i") {
         sql.push_str(
             ", (CASE WHEN a.attstattarget = -1 THEN NULL ELSE a.attstattarget END)::text AS \"Stats target\"",
         );
     }
-    sql.push_str(", pg_catalog.col_description(a.attrelid, a.attnum) AS \"Description\"");
+    if kind != "i" {
+        sql.push_str(", pg_catalog.col_description(a.attrelid, a.attnum) AS \"Description\"");
+    }
     sql
+}
+
+/// The Options footer (the reloptions of the relation and of its TOAST table), printed by `\d+`
+/// for tables, indexes and materialized views alike.
+pub(crate) fn options_footer(ctx: &mut Ctx, session: &mut Session, oid: &str) -> Result<(), CliError> {
+    let options = format!(
+        "SELECT pg_catalog.array_to_string(COALESCE(c.reloptions, '{{}}') || \
+         ARRAY(SELECT 'toast.' || x FROM pg_catalog.unnest(COALESCE(tc.reloptions, '{{}}')) x), ', ') \
+         FROM pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_class tc ON tc.oid = c.reltoastrelid \
+         WHERE c.oid = {oid}::oid"
+    );
+    for row in rows(ctx, session, &options)? {
+        let text = cell(&row, 0);
+        if !text.is_empty() {
+            ctx.out_line(&format!("Options: {text}"));
+        }
+    }
+    Ok(())
 }
 
 /// The footers that psql prints before the triggers: Not-null constraints (tables) and the view
@@ -100,18 +123,7 @@ pub(crate) fn footers_after_partitions(ctx: &mut Ctx, session: &mut Session, rel
             ctx.out_line(&format!("Access method: {}", cell(&row, 0)));
         }
     }
-    let options = format!(
-        "SELECT pg_catalog.array_to_string(COALESCE(c.reloptions, '{{}}') || \
-         ARRAY(SELECT 'toast.' || x FROM pg_catalog.unnest(COALESCE(tc.reloptions, '{{}}')) x), ', ') \
-         FROM pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_class tc ON tc.oid = c.reltoastrelid \
-         WHERE c.oid = {oid}::oid"
-    );
-    for row in rows(ctx, session, &options)? {
-        let text = cell(&row, 0);
-        if !text.is_empty() {
-            ctx.out_line(&format!("Options: {text}"));
-        }
-    }
+    options_footer(ctx, session, oid)?;
     Ok(())
 }
 
