@@ -57,6 +57,9 @@ use crate::rowstore::{self, HeapCursor};
 use crate::runtime::{Executor, Runtime};
 use crate::tabledesc::{self, TableDesc};
 
+/// PG `AT_REWRITE_ACCESS_METHOD`.
+const REWRITE_ACCESS_METHOD: i32 = 8;
+
 /// How a column of a rewritten table obtains its new value (module docs).
 // CONTRACT
 #[derive(Clone, Debug)]
@@ -117,9 +120,12 @@ pub(crate) fn run_followups_by_table(
             FollowUp::PopulateMatView { relation } => {
                 ctas::populate_matview(&mut *cx, *relation)?;
             }
-            // PG `AT_REWRITE_ACCESS_METHOD`: the event fires, the rows stay where they are.
+            // PG `AT_REWRITE_ACCESS_METHOD`: the event fires, the rows stay where they are. A table that is
+            // rewritten as well gets one event, with the reasons together.
             FollowUp::RewriteAccessMethod { table } => {
-                crate::event_trigger::table_rewrite(&mut *cx, *table, 8)?;
+                if !follow_ups.iter().any(|f| matches!(f, FollowUp::RewriteTable { table: t } if t == table)) {
+                    crate::event_trigger::table_rewrite(&mut *cx, *table, REWRITE_ACCESS_METHOD)?;
+                }
             }
             FollowUp::RewriteTable { table } => {
                 if rewritten.contains(table) {
@@ -128,10 +134,21 @@ pub(crate) fn run_followups_by_table(
                 rewritten.push(*table);
                 let rw: Vec<ColumnRewrite> =
                     rewrites.iter().filter(|(t, _)| t == table).map(|(_, r)| r.clone()).collect();
-                // PG's AT_REWRITE_DEFAULT_VAL (2) for an added volatile default or a generated column,
-                // else AT_REWRITE_COLUMN_REWRITE (4): the only other rewrites planned here change a type.
-                let defaults = rw.iter().any(|r| matches!(r, ColumnRewrite::FromDefault { .. } | ColumnRewrite::Generated { .. }));
-                crate::event_trigger::table_rewrite(&mut *cx, *table, if defaults { 2 } else { 4 })?;
+                // PG `tab->rewrite`: AT_REWRITE_DEFAULT_VAL (2) for an added volatile default or a generated
+                // column, AT_REWRITE_COLUMN_REWRITE (4) for a changed type, and the access method's bit.
+                let from_default = |r: &ColumnRewrite| matches!(r, ColumnRewrite::FromDefault { .. } | ColumnRewrite::Generated { .. });
+                let mut reason = 0;
+                if rw.iter().any(from_default) {
+                    reason |= 2;
+                }
+                // The only other rewrites planned here change a type.
+                if rw.is_empty() || !rw.iter().all(from_default) {
+                    reason |= 4;
+                }
+                if follow_ups.iter().any(|f| matches!(f, FollowUp::RewriteAccessMethod { table: t } if t == table)) {
+                    reason |= REWRITE_ACCESS_METHOD;
+                }
+                crate::event_trigger::table_rewrite(&mut *cx, *table, reason)?;
                 let built = rewrite_table(&mut *cx, *table, &rw)?;
                 forget_missing_values(&mut *cx, *table)?;
                 crate::utility::rewritten(&mut *cx, *table)?;
