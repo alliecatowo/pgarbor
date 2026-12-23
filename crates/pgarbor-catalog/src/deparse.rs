@@ -1200,6 +1200,18 @@ pub fn functiondef(env: &CatalogEnv, func: Oid) -> Result<Option<String>> {
     buf.push_str(&quote_identifier(&lang.name)?);
     buf.push('\n');
 
+    // `protrftypes` is what the function depends on the transforms of.
+    let transforms: Vec<String> = f
+        .depends_on
+        .iter()
+        .filter(|d| d.class == ObjClass::Transform)
+        .filter_map(|d| env.snapshot().transforms().find(|t| t.oid == d.oid))
+        .map(|t| format!("FOR TYPE {}", display_name(env, t.type_oid)))
+        .collect();
+    if !transforms.is_empty() {
+        buf.push_str(&format!(" TRANSFORM {}\n", transforms.join(", ")));
+    }
+
     let oldlen = buf.len();
     if f.kind == FuncKind::Window {
         buf.push_str(" WINDOW");
