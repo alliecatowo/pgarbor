@@ -89,18 +89,20 @@ pub struct LaterCatalog {
     shared: Option<TreeSnapshot>,
     commit_seq: CommitSeq,
     changed: Changed,
+    /// What this transaction has emptied or rewritten itself, which no other has been told of yet.
+    own: Changed,
     /// Disjoint key ranges `[low, high)` in key order that are not read from the snapshot.
     ranges: Vec<(Vec<u8>, Vec<u8>, Source)>,
 }
 
 impl LaterCatalog {
-    pub(crate) fn new(tree: TreeSnapshot, shared: Option<TreeSnapshot>, commit_seq: CommitSeq, changed: Changed) -> LaterCatalog {
+    pub(crate) fn new(tree: TreeSnapshot, shared: Option<TreeSnapshot>, commit_seq: CommitSeq, changed: Changed, own: Changed) -> LaterCatalog {
         // Sequences are not versioned: their state is always the latest.
         let latest = (SpaceId::CATALOG.prefix().to_vec(), SpaceId(SpaceId::SEQUENCES.0 + 1).prefix().to_vec());
         // The versions of the catalog, `cat:version` and so on, are beside it.
         let version = |end: &[u8]| [&SpaceId::BRANCH_META.prefix()[..], end].concat();
         let mut ranges = vec![(latest.0, latest.1, Source::Later), (version(b"cat:"), version(b"cat;"), Source::Later)];
-        for (relid, change) in &changed {
+        for (relid, change) in changed.iter().filter(|(relid, _)| !own.contains_key(relid)).chain(&own) {
             let source = match change {
                 StorageChange::Emptied => Source::Nowhere,
                 StorageChange::Frozen => Source::Later,
@@ -113,11 +115,15 @@ impl LaterCatalog {
             }
         }
         ranges.sort_by(|a, b| a.0.cmp(&b.0));
-        LaterCatalog { tree, shared, commit_seq, changed, ranges }
+        LaterCatalog { tree, shared, commit_seq, changed, own, ranges }
     }
 
     pub(crate) fn commit_seq(&self) -> CommitSeq {
         self.commit_seq
+    }
+
+    pub(crate) fn own(&self) -> &Changed {
+        &self.own
     }
 
     pub(crate) fn changed(&self) -> &Changed {

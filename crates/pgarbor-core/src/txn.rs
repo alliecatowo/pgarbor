@@ -110,6 +110,24 @@ impl TxnSnapshot {
     }
 }
 
+/// See [`Txn::with_own_writes`].
+pub struct OwnView<'a> {
+    view: &'a TxnSnapshot,
+    overlay: &'a crate::overlay::Overlay,
+}
+
+impl KvRead for OwnView<'_> {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let at = Bound::Included(key);
+        Ok(self.scan(at, at)?.next().transpose()?.map(|(_, value)| value))
+    }
+
+    fn scan<'a>(&'a self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<KvIter<'a>> {
+        let base = self.view.base_scan(lower, upper)?;
+        Ok(Box::new(crate::overlay::merge_scan(base, self.overlay, lower, upper)?))
+    }
+}
+
 /// The committed rows as of the snapshot, the catalog's too.
 impl KvRead for TxnSnapshot {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -270,6 +288,8 @@ pub struct Txn {
     pub(crate) detached_sequences: Option<HashMap<RelId, SequenceState>>,
     pub(crate) savepoints: Vec<Savepoint>,
     pub(crate) new_storage: crate::savepoint::NewStorage,
+    /// Tables this transaction indexed with rows its snapshot does not have ([`Txn::note_indexed_later`]).
+    pub(crate) indexed_later: std::collections::BTreeSet<RelId>,
     /// See [`Txn::note_storage_change`].
     pub(crate) storage_changes: Vec<(SubXactId, RelId, crate::later::StorageChange)>,
     /// Last subxact id handed out (ids start at 1; 0 = top level).
@@ -379,6 +399,7 @@ impl Txn {
             snapshot: None,
             passing: false,
             pinned_snapshot: None,
+            indexed_later: Default::default(),
             statements: 0,
             database_ops: Vec::new(),
             detached_sequences: None,
@@ -861,12 +882,17 @@ impl Txn {
             head => head?,
         };
         let seq = head.snapshot.commit_seq();
+        // Rows this transaction emptied or rewrote are its own: whatever its snapshot had of them is gone.
+        let own: std::collections::BTreeMap<_, _> = (self.storage_changes.iter())
+            .filter(|(_, _, change)| *change == crate::later::StorageChange::Emptied)
+            .map(|(_, relid, change)| (*relid, *change))
+            .collect();
         let Some(snapshot) = self.snapshot.as_mut() else { return Ok(()) };
-        if seq == snapshot.commit_seq || snapshot.later.as_ref().is_some_and(|l| l.commit_seq() == seq) {
+        if seq == snapshot.commit_seq || snapshot.later.as_ref().is_some_and(|l| l.commit_seq() == seq && *l.own() == own) {
             return Ok(());
         }
         let changed = self.engine.storage_changes.since(self.branch, self.database, snapshot.commit_seq);
-        snapshot.later = Some(Arc::new(LaterCatalog::new(head.tree, head.shared, seq, changed)));
+        snapshot.later = Some(Arc::new(LaterCatalog::new(head.tree, head.shared, seq, changed, own)));
         Ok(())
     }
 
@@ -875,6 +901,11 @@ impl Txn {
     pub fn snapshot_with_catalog(&self) -> Option<TxnSnapshot> {
         let snapshot = self.snapshot.as_ref().filter(|s| s.later.is_some())?;
         Some(TxnSnapshot { later: None, ..snapshot.clone() })
+    }
+
+    /// `view` ([`Txn::snapshot_with_catalog`]) with what this transaction has written itself.
+    pub fn with_own_writes<'a>(&'a self, view: &'a TxnSnapshot) -> OwnView<'a> {
+        OwnView { view, overlay: &self.overlay }
     }
 
     /// Whether this transaction has written `key`.
