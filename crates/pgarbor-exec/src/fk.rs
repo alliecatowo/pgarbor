@@ -40,6 +40,7 @@
 //! ## Validation (`validate_foreign_key`, FollowUp::ValidateForeignKey)
 //! Scan the whole FK table; for every row with a fully non-NULL key run the Child check; first failure
 //! is returned (PG reports the same message/detail as an INSERT would).
+use pgarbor_catalog::publication_dml::{check_replica_identity, RowChange};
 use std::rc::Rc;
 
 use pgarbor_catalog::model::{ConstraintKind, FkAction, FkMatch, IndexMethod, RelKind, StoredExpr, TriggerEvent};
@@ -1188,6 +1189,15 @@ fn change_referencing_rows(
     } else {
         fk.cols.clone()
     };
+    // The action is a DELETE or UPDATE of the referencing table, which a publication may refuse before it looks for
+    // a row (PG `CheckValidResultRel`).
+    let change = match (action, new_key) {
+        (FkAction::Cascade, None) => RowChange::Delete,
+        _ => RowChange::Update,
+    };
+    if let Err(e) = check_replica_identity(ex.cx.se.env.snapshot(), fk_td.oid, change) {
+        return Err(e.with_context_line(referencing_action_sql(declared, fk_td, fk, action, &set_cols, new_key.is_some())?));
+    }
     let mode = if new_key.is_some() { LockMode::ForNoKeyUpdate } else { LockMode::ForUpdate };
     for rowid in find_referencing(ex, fk_td, fk, &fk_key, usize::MAX, LockMode::RowExclusive)? {
         let new_vals = new_fk_vals.as_deref();

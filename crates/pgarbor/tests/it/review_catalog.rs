@@ -43,3 +43,37 @@ fn every_database_sees_every_subscription() {
     drop(other);
     assert_eq!(seen(&mut s, "DROP DATABASE d2"), "55006 database \"d2\" is being used by logical replication subscription");
 }
+
+const NO_IDENTITY: &str = "does not have a replica identity and publishes";
+
+#[test]
+fn a_referential_action_needs_a_replica_identity_to_publish() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE TABLE par(id int PRIMARY KEY)", "CREATE TABLE ch(id int REFERENCES par ON DELETE CASCADE ON UPDATE CASCADE, v int)",
+        "CREATE PUBLICATION pc FOR TABLE ch", "INSERT INTO par VALUES (1)", "INSERT INTO ch VALUES (1, 1)",
+    ] {
+        execute(&mut s, sql);
+    }
+    assert_eq!(seen(&mut s, "DELETE FROM par WHERE id = 1"), format!("55000 cannot delete from table \"ch\" because it {NO_IDENTITY} deletes"));
+    assert_eq!(seen(&mut s, "UPDATE par SET id = 2"), format!("55000 cannot update table \"ch\" because it {NO_IDENTITY} updates"));
+    assert_eq!(seen(&mut s, "SELECT count(*), min(id) FROM ch"), "1|1");
+}
+
+#[test]
+fn a_table_the_statement_cannot_reach_does_not_refuse_it() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE TABLE par(a int PRIMARY KEY)", "CREATE TABLE kid() INHERITS (par)", "CREATE PUBLICATION pub2 FOR TABLE ONLY kid",
+        "CREATE TABLE pa(id int, v int) PARTITION BY LIST (id)", "CREATE TABLE pa1 PARTITION OF pa FOR VALUES IN (1)",
+        "CREATE TABLE pa2 PARTITION OF pa FOR VALUES IN (2) PARTITION BY LIST (v)",
+        "CREATE TABLE pa21 PARTITION OF pa2 DEFAULT", "CREATE PUBLICATION pub3 FOR TABLE pa2",
+        "UPDATE ONLY par SET a = a + 10", "UPDATE pa SET v = 5 WHERE id = 1", "DELETE FROM ONLY par", "DELETE FROM pa WHERE id = 1",
+    ] {
+        execute(&mut s, sql);
+    }
+    assert_eq!(seen(&mut s, "UPDATE pa SET v = 5"), format!("55000 cannot update table \"pa21\" because it {NO_IDENTITY} updates"));
+    assert_eq!(seen(&mut s, "DELETE FROM par"), format!("55000 cannot delete from table \"kid\" because it {NO_IDENTITY} deletes"));
+}

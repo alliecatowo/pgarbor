@@ -115,6 +115,15 @@ fn returns_nothing(node: &PlanNode) -> bool {
     }
 }
 
+/// The tables whose rows `node` reads with their row identity, to change them.
+fn target_scans(node: &PlanNode, out: &mut Vec<pgarbor_common::Oid>) {
+    if returns_nothing(node) {
+        return;
+    }
+    out.extend(scan_quals(node).map(|(table, ..)| table));
+    node.children().into_iter().for_each(|child| target_scans(child, out));
+}
+
 /// PG `CheckValidResultRel`: every table the statement may update or delete rows of must be able to
 /// replicate the change.
 fn check_publications(se: &crate::context::SessionEnv, n: &ModifyTableNode) -> Result<()> {
@@ -144,10 +153,8 @@ fn check_publications(se: &crate::context::SessionEnv, n: &ModifyTableNode) -> R
     }
     let snap = se.env.snapshot();
     let mut tables = vec![n.target.table.oid];
-    // A constant-false condition leaves no partition or child to change.
-    let pruned = returns_nothing(&n.input);
     let mut next = 0;
-    while let Some(&table) = tables.get(next).filter(|_| !pruned) {
+    while let Some(&table) = tables.get(next) {
         next += 1;
         let children =
             if snap.is_partitioned(table) { snap.partition_children(table) } else { snap.inheritance_children(table) };
@@ -156,6 +163,13 @@ fn check_publications(se: &crate::context::SessionEnv, n: &ModifyTableNode) -> R
                 tables.push(child);
             }
         }
+    }
+    // An UPDATE or DELETE changes rows of the tables it scans for them: not those left out by ONLY, by pruning or
+    // by a constant-false condition.
+    if !matches!(n.op, ModifyOp::Insert) {
+        let mut scanned = Vec::new();
+        target_scans(&n.input, &mut scanned);
+        tables.retain(|t| scanned.contains(t));
     }
     for table in tables {
         for &change in &changes {
