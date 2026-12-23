@@ -1148,6 +1148,7 @@ mod derive_tests {
                 collation: 0,
                 expr_collation: 0,
                 opclass: 1978,
+                opclass_options: Vec::new(),
                 descending: false,
                 nulls_first: false,
                 stat_target: None,
