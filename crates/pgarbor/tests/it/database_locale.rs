@@ -247,3 +247,21 @@ fn jsonb_keys_are_ordered_by_their_bytes_in_the_database() {
         assert_eq!(text(&mut s, &as_text), "{\"\u{e9}\": 2, \"zz\": 1}", "{sql}");
     }
 }
+
+#[test]
+fn xml_sent_in_another_encoding_names_it() {
+    let db = Database::in_memory().unwrap();
+    let mut s = latin(&db, "l1", "LATIN1");
+    execute(&mut s, "SET client_encoding = 'LATIN1'");
+    for (xml, sent) in [
+        ("<x>\u{e9}</x>", &b"<?xml version=\"1.0\" encoding=\"LATIN1\"?><x>\xe9</x>"[..]),
+        (
+            "<?xml version=\"1.1\" standalone=\"yes\"?><x/>",
+            &b"<?xml version=\"1.1\" encoding=\"LATIN1\" standalone=\"yes\"?><x/>"[..],
+        ),
+    ] {
+        let value = Datum::Text(xml.into());
+        let bytes = s.encode_value(TypeId::of(oids::XML), &value, FormatCode::Binary).unwrap();
+        assert_eq!(bytes.as_deref(), Some(sent), "{xml}");
+    }
+}
