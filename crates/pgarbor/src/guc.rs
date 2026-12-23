@@ -209,7 +209,8 @@ impl GucTable {
             .chain(crate::guc_def::HIDDEN_DEFS.iter())
             .map(|d| {
                 // Integer boot values are in base units; SHOW form uses the largest exact unit (`4MB`).
-                let boot = if d.vartype == GucType::Int {
+                // Real boot values with a unit (`2` ms) also take their SHOW form (`2ms`).
+                let boot = if matches!(d.vartype, GucType::Int | GucType::Real) {
                     guc_value::normalize(d, d.boot_val).unwrap_or_else(|_| d.boot_val.to_string())
                 } else {
                     d.boot_val.to_string()
@@ -280,7 +281,7 @@ impl GucTable {
             }
         }
         let idx = lookup(&inner, name)?;
-        Ok(inner.slots[idx].value.clone())
+        Ok(display_value(&inner.slots, &inner.slots[idx]))
     }
 
     /// `SET [LOCAL] name = values...` (values already rendered, `SetValue::Values`). Returns the new
@@ -410,7 +411,7 @@ impl GucTable {
             .slots
             .iter()
             .filter(|s| !is_hidden(s.def))
-            .map(|s| (s.def.name.to_string(), s.value.clone(), s.def.short_desc.to_string()))
+            .map(|s| (s.def.name.to_string(), display_value(&inner.slots, s), s.def.short_desc.to_string()))
             .collect();
         rows.sort_by(|a, b| name_cmp(&a.0, &b.0));
         Ok(rows)
@@ -419,7 +420,8 @@ impl GucTable {
     /// `pg_settings` rows.
     pub fn setting_rows(&self) -> Result<Vec<SettingRow>> {
         let inner = self.inner.borrow();
-        Ok(inner.slots.iter().filter(|s| !is_hidden(s.def)).map(setting_row).collect())
+        let archive_off = !archive_active(&inner.slots);
+        Ok(inner.slots.iter().filter(|s| !is_hidden(s.def)).map(|s| setting_row(s, archive_off)).collect())
     }
 
     /// Open the transaction level (BEGIN / implicit transaction start). Idempotent per transaction.
@@ -1145,7 +1147,7 @@ fn has_boot_value(slot: &GucSlot) -> bool {
         GucType::Int => guc_value::normalize(slot.def, slot.def.boot_val).is_ok_and(|boot| boot == slot.value),
         GucType::Real => match (slot.def.boot_val.parse::<f64>(), slot.value.parse::<f64>()) {
             (Ok(boot), Ok(value)) => boot == value,
-            _ => slot.def.boot_val == slot.value,
+            _ => guc_value::normalize(slot.def, slot.def.boot_val).is_ok_and(|boot| boot == slot.value),
         },
         _ => slot.def.boot_val == slot.value,
     }
@@ -1387,11 +1389,43 @@ fn vartype_str(vartype: GucType) -> &'static str {
     }
 }
 
-fn setting_row(slot: &GucSlot) -> SettingRow {
+/// `archive_mode` is `on` or `always` (PG `XLogArchivingActive`).
+fn archive_active(slots: &[GucSlot]) -> bool {
+    slots
+        .iter()
+        .find(|s| s.def.name == "archive_mode")
+        .is_some_and(|s| matches!(s.value.as_str(), "on" | "always"))
+}
+
+/// The SHOW form of a slot: the stored value, except where PostgreSQL's show hook changes it.
+fn display_value(slots: &[GucSlot], slot: &GucSlot) -> String {
+    match guc_value::show_hook(slot.def) {
+        Some(guc_value::ShowHook::ArchiveCommand) if !archive_active(slots) => "(disabled)".to_string(),
+        _ => slot.value.clone(),
+    }
+}
+
+/// A value as `pg_settings` reports it: integers in base units, reals with a unit in that unit.
+fn raw_text(def: &GucDef, text: &str) -> String {
+    if def.vartype == GucType::Real && !def.unit.is_empty() {
+        if let Ok(v) = guc_value::parse_real(def, text) {
+            return guc_value::format_g(v);
+        }
+    }
+    base_text(def, text)
+}
+
+fn setting_row(slot: &GucSlot, archive_off: bool) -> SettingRow {
     let def = slot.def;
+    let setting = match guc_value::show_hook(def) {
+        // The octal value is the setting, and pg_settings shows it in the same form as SHOW.
+        Some(guc_value::ShowHook::Octal) => slot.value.clone(),
+        Some(guc_value::ShowHook::ArchiveCommand) if archive_off => "(disabled)".to_string(),
+        _ => raw_text(def, &slot.value),
+    };
     SettingRow {
         name: def.name.to_string(),
-        setting: Some(base_text(def, &slot.value)),
+        setting: Some(setting),
         unit: opt_text(def.unit),
         category: def.category.to_string(),
         short_desc: def.short_desc.to_string(),
@@ -1406,8 +1440,8 @@ fn setting_row(slot: &GucSlot) -> SettingRow {
         } else {
             None
         },
-        boot_val: Some(base_text(def, def.boot_val)),
-        reset_val: Some(base_text(def, &slot.reset_val)),
+        boot_val: Some(raw_text(def, def.boot_val)),
+        reset_val: Some(raw_text(def, &slot.reset_val)),
         sourcefile: None,
         sourceline: None,
         pending_restart: false,
@@ -1532,6 +1566,24 @@ mod tests {
         let e = table.show("foo").expect_err("unknown");
         assert_eq!(e.sqlstate.code(), "42704");
         assert_eq!(e.message, "unrecognized configuration parameter \"foo\"");
+    }
+
+    #[test]
+    fn show_hooks_match_postgres_display() {
+        // Expectations recorded from PostgreSQL 18.6: SHOW and pg_settings.setting.
+        let table = GucTable::new(true);
+        assert_eq!(table.show("autovacuum_vacuum_cost_delay").expect("known"), "2ms");
+        assert_eq!(table.show("data_directory_mode").expect("known"), "0700");
+        assert_eq!(table.show("log_file_mode").expect("known"), "0600");
+        assert_eq!(table.show("unix_socket_permissions").expect("known"), "0777");
+        assert_eq!(table.show("archive_command").expect("known"), "(disabled)");
+        let rows = table.setting_rows().expect("rows");
+        let setting = |name: &str| rows.iter().find(|r| r.name == name).and_then(|r| r.setting.clone());
+        assert_eq!(setting("autovacuum_vacuum_cost_delay").as_deref(), Some("2"));
+        assert_eq!(setting("data_directory_mode").as_deref(), Some("0700"));
+        assert_eq!(setting("archive_command").as_deref(), Some("(disabled)"));
+        let boot = |name: &str| rows.iter().find(|r| r.name == name).and_then(|r| r.boot_val.clone());
+        assert_eq!(boot("log_file_mode").as_deref(), Some("384"));
     }
 
     #[test]
