@@ -26,13 +26,16 @@ pub struct DatabaseText {
     pub encoding: i32,
     /// Of the default collation.
     pub ctype: Ctype,
+    /// Of `datctype`, the `LC_CTYPE` of the database: what PostgreSQL classifies characters by where it asks
+    /// the C library (`t_isalnum`), whatever the provider of the default collation.
+    pub lc_ctype: Ctype,
     /// The default collation is in the order of an ICU locale, not in code point order.
     pub icu: bool,
 }
 
 impl Default for DatabaseText {
     fn default() -> DatabaseText {
-        DatabaseText { encoding: super::encoding::UTF8, ctype: Ctype::Unicode, icu: false }
+        DatabaseText { encoding: super::encoding::UTF8, ctype: Ctype::Unicode, lc_ctype: Ctype::Unicode, icu: false }
     }
 }
 

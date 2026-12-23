@@ -844,6 +844,7 @@ impl CatalogEnv {
             Some(db) => DatabaseText {
                 encoding: db.encoding,
                 ctype: provider_ctype(db.locale_provider, db.locale.as_deref(), Some(&db.ctype)),
+                lc_ctype: provider_ctype(b'c', None, Some(&db.ctype)),
                 icu: db.locale_provider == b'i',
             },
             None => DatabaseText::default(),
