@@ -9,12 +9,13 @@
 //! partial aggregation) carry that place, and the leader puts them back in that order, so that the result does not
 //! depend on which thread was faster.
 //!
-//! The leader waits until all participants are done. Without workers to start (`max_parallel_workers`, a
+//! The leader waits until all participants are done; each keeps up to `work_mem` of its rows in memory and the
+//! rest in a temporary file. The first failure or interrupt stops all of them. Without workers to start (`max_parallel_workers`, a
 //! transaction that cannot be shared, a platform without threads) the leader runs the input as a serial plan does.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use pgarbor_common::{Oid, PgError, Result};
@@ -25,6 +26,7 @@ use pgarbor_plan::plan::{GatherNode, NodeKind, Plan, PlanNode};
 use pgarbor_types::Datum;
 
 use crate::build::BuildCtx;
+use crate::ctas::RowSpool;
 use crate::context::{ExecContext, ExecOptions, GucAccess, NoServices, SessionEnv};
 use pgarbor_catalog::session::SettingRow;
 use crate::node_agg::PartialGroups;
@@ -178,20 +180,34 @@ struct Leader<'a> {
     scans: Vec<(usize, Arc<SharedScan>)>,
     /// The participants hand on partial aggregation states, not rows.
     partial: bool,
+    /// `work_mem`: the rows a participant holds in memory before they go to a temporary file.
+    memory: usize,
+    /// Set when a participant fails or is interrupted, so the others give up.
+    stop: AtomicBool,
 }
 
 #[derive(Default)]
 struct Output {
-    /// Rows with their place (module docs).
-    rows: Vec<(u64, Row)>,
+    /// The rows, each with its place in the scan order as a last column.
+    rows: Option<RowSpool>,
     groups: Vec<PartialGroups>,
     actuals: Vec<NodeActual>,
     subplan_actuals: Vec<usize>,
     notices: Vec<PgError>,
 }
 
-fn participate(leader: &Leader) -> Result<Output> {
-    let mut txn = Reader::new(leader.txn);
+/// One participant's run, and whether it gave up because another had failed.
+fn participate(leader: &Leader) -> (Result<Output>, bool) {
+    let stopped = Cell::new(false);
+    let output = run_plan(leader, &stopped);
+    if output.is_err() {
+        leader.stop.store(true, Ordering::Relaxed);
+    }
+    (output, stopped.get())
+}
+
+fn run_plan(leader: &Leader, stopped: &Cell<bool>) -> Result<Output> {
+    let mut txn = Reader::new(leader.txn, &leader.stop, stopped);
     let rng = Cell::new(1u128);
     let guc = WorkerGuc { values: RefCell::new(leader.settings.clone()), saved: RefCell::default() };
     let services = NoServices;
@@ -237,9 +253,13 @@ fn participate(leader: &Leader) -> Result<Output> {
     if leader.partial {
         out.groups = root.take_partial(&mut ex)?.ok_or_else(|| PgError::internal("no partial aggregation to gather"))?;
     } else {
-        while let Some(row) = root.next(&mut ex)? {
-            out.rows.push((place.load(Ordering::Relaxed), row));
+        let mut rows = RowSpool::new(leader.memory);
+        while let Some(mut row) = root.next(&mut ex)? {
+            row.push(Datum::Int8(place.load(Ordering::Relaxed) as i64));
+            rows.push(&row)?;
         }
+        rows.rewind()?;
+        out.rows = Some(rows);
     }
     drop(root);
     if let Some(stats) = &rt.stats {
@@ -288,15 +308,21 @@ fn run_participants(leader: &Leader, launched: usize, lead: bool) -> Result<Vec<
             outputs.push(participate(leader));
         }
         for thread in threads {
-            outputs.push(thread.join().unwrap_or_else(|_| Err(PgError::internal("a parallel worker failed"))));
+            outputs.push(thread.join().unwrap_or_else(|_| (Err(PgError::internal("a parallel worker failed")), false)));
         }
-        outputs.into_iter().collect()
+        gathered(outputs)
     })
+}
+
+/// Every participant's output, or the error of the first one that failed on its own.
+fn gathered(mut outputs: Vec<(Result<Output>, bool)>) -> Result<Vec<Output>> {
+    outputs.sort_by_key(|(output, stopped)| output.is_ok() || *stopped);
+    outputs.into_iter().map(|(output, _)| output).collect()
 }
 
 #[cfg(target_family = "wasm")]
 fn run_participants(leader: &Leader, _launched: usize, _lead: bool) -> Result<Vec<Output>> {
-    Ok(vec![participate(leader)?])
+    gathered(vec![participate(leader)])
 }
 
 struct GatherOp {
@@ -311,8 +337,8 @@ struct GatherOp {
     /// Index of the input's first node in the actuals.
     first_actual: usize,
     stats: Option<std::rc::Rc<std::cell::RefCell<Vec<NodeActual>>>>,
-    /// The rows gathered; `None` before the run.
-    rows: Option<VecDeque<Row>>,
+    /// The participants' rows still to be returned; `None` before the run.
+    rows: Option<Vec<Source>>,
     /// The input runs in the leader, as a serial plan.
     alone: bool,
     launched: Option<u64>,
@@ -417,6 +443,8 @@ impl GatherOp {
             security: (ex.cx.stmt.security_definer_depth, ex.cx.stmt.security_restricted),
             scans,
             partial,
+            memory: crate::memory_model::work_mem(ex.cx),
+            stop: AtomicBool::new(false),
         };
         let mut outputs = run_participants(&leader, workers.0, lead).map_err(|error| {
             // PG says which errors came from a worker, except under `debug_parallel_query = regress`.
@@ -448,46 +476,57 @@ impl GatherOp {
     }
 
     /// The rows of all participants in one, in the order of the serial plan or of the merge keys.
-    fn collect(&mut self, ex: &mut Executor, outputs: Vec<Output>) -> Result<VecDeque<Row>> {
-        if self.merge.is_empty() {
-            let mut all: Vec<(u64, Row)> = outputs.into_iter().flat_map(|o| o.rows).collect();
-            all.sort_by_key(|(place, _)| *place);
-            return Ok(all.into_iter().map(|(_, row)| row).collect());
-        }
-        let mut sources: Vec<std::vec::IntoIter<(u64, Row)>> = outputs.into_iter().map(|o| o.rows.into_iter()).collect();
-        let mut heads = Vec::with_capacity(sources.len());
-        for source in &mut sources {
-            heads.push(match source.next() {
-                Some((_, row)) => Some((eval_keys(ex, &self.merge, &row)?, row)),
-                None => None,
-            });
-        }
-        let mut merged = VecDeque::new();
-        loop {
-            ex.check_interrupts()?;
-            let mut first: Option<usize> = None;
-            for (i, head) in heads.iter().enumerate() {
-                let Some((keys, _)) = head else { continue };
-                let before = match first.and_then(|f| heads[f].as_ref()) {
-                    Some((best, _)) => compare_keys(ex, &self.merge, keys, best)? == std::cmp::Ordering::Less,
-                    None => true,
-                };
-                if before {
-                    first = Some(i);
-                }
-            }
-            let Some(i) = first else { return Ok(merged) };
-            if let Some((_, row)) = heads[i].take() {
-                merged.push_back(row);
-            }
-            if let Some((_, row)) = sources[i].next() {
-                heads[i] = Some((eval_keys(ex, &self.merge, &row)?, row));
+    /// The next row of all participants: the least by the merge keys, or else by place in the scan.
+    fn pop(&self, ex: &mut Executor, sources: &mut [Source]) -> Result<Option<Row>> {
+        ex.check_interrupts()?;
+        let mut first: Option<usize> = None;
+        for (i, source) in sources.iter().enumerate() {
+            let Some(head) = &source.head else { continue };
+            let before = match first.and_then(|f| sources[f].head.as_ref()) {
+                Some(best) if self.merge.is_empty() => head.place < best.place,
+                Some(best) => compare_keys(ex, &self.merge, &head.keys, &best.keys)? == std::cmp::Ordering::Less,
+                None => true,
+            };
+            if before {
+                first = Some(i);
             }
         }
+        let Some(source) = first.map(|i| &mut sources[i]) else { return Ok(None) };
+        let head = source.head.take();
+        source.advance(ex, &self.merge)?;
+        Ok(head.map(|head| head.row))
     }
 }
 
-/// Add what one participant measured for a node.
+/// The rows of one participant still to be returned.
+struct Source {
+    spool: RowSpool,
+    batch: VecDeque<Row>,
+    head: Option<Head>,
+}
+
+struct Head {
+    keys: Vec<Datum>,
+    place: i64,
+    row: Row,
+}
+
+impl Source {
+    fn advance(&mut self, ex: &mut Executor, merge: &[SortKeyRt]) -> Result<()> {
+        if self.batch.is_empty() {
+            self.batch = self.spool.next_batch(BATCH)?.into();
+        }
+        self.head = match self.batch.pop_front() {
+            Some(mut row) => {
+                let Some(Datum::Int8(place)) = row.pop() else { return Err(PgError::internal("a gathered row has no place")) };
+                Some(Head { keys: eval_keys(ex, merge, &row)?, place, row })
+            }
+            None => None,
+        };
+        Ok(())
+    }
+}
+
 fn add_actual(total: &mut NodeActual, one: &NodeActual) {
     let add = |a: Option<u64>, b: Option<u64>| match (a, b) {
         (None, None) => None,
@@ -519,9 +558,18 @@ impl RowSource for GatherOp {
                 self.alone = true;
                 return self.serial.next(ex);
             };
-            self.rows = Some(self.collect(ex, outputs)?);
+            let mut sources = Vec::with_capacity(outputs.len());
+            for spool in outputs.into_iter().filter_map(|o| o.rows) {
+                let mut source = Source { spool, batch: VecDeque::new(), head: None };
+                source.advance(ex, &self.merge)?;
+                sources.push(source);
+            }
+            self.rows = Some(sources);
         }
-        Ok(self.rows.as_mut().and_then(VecDeque::pop_front))
+        let Some(mut sources) = self.rows.take() else { return Ok(None) };
+        let row = self.pop(ex, &mut sources);
+        self.rows = Some(sources);
+        row
     }
 
     fn take_partial(&mut self, ex: &mut Executor) -> Result<Option<Vec<PartialGroups>>> {

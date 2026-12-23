@@ -20,7 +20,9 @@
 use pgarbor_core::later::StorageChange;
 use pgarbor_core::ssi::{IndexItem, IndexItems};
 use pgarbor_core::txn::DatabaseSource;
+use std::cell::Cell;
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use pgarbor_catalog::model::stats::RowsWritten;
 use pgarbor_catalog::model::ObjKind;
@@ -647,9 +649,6 @@ macro_rules! read_methods {
     fn transaction_deferrable(&self) -> Option<bool> {
         Some(self.txn().is_deferrable())
     }
-    fn check_interrupts(&self) -> Result<()> {
-        self.txn().check_interrupts()
-    }
     fn check_writable(&self, command: &str) -> Result<()> {
         self.txn().check_not_failed()?;
         self.txn().check_writable(command)
@@ -819,6 +818,9 @@ macro_rules! read_methods {
 
 impl ExecTxn for TxnKv<'_> {
     read_methods!();
+    fn check_interrupts(&self) -> Result<()> {
+        self.txn().check_interrupts()
+    }
 
     fn parallel_reader(&self) -> Option<&pgarbor_core::txn::Txn> {
         Some(self.txn())
@@ -1182,7 +1184,7 @@ impl<'t> Inner<'t> for TxnKv<'t> {
 impl<'t> Inner<'t> for Reader<'t> {
     type Held = &'t pgarbor_core::txn::Txn;
     fn inner(&self) -> &TxnKv<'t, Self::Held> {
-        &self.0
+        &self.kv
     }
 }
 
@@ -1202,15 +1204,22 @@ impl KvWrite for Reader<'_> {
 
 impl KvRead for Reader<'_> {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        self.0.get(key)
+        self.kv.get(key)
     }
     fn scan<'a>(&'a self, lower: std::ops::Bound<&[u8]>, upper: std::ops::Bound<&[u8]>) -> Result<KvIter<'a>> {
-        self.0.scan(lower, upper)
+        self.kv.scan(lower, upper)
     }
 }
 
 impl ExecTxn for Reader<'_> {
     read_methods!();
+    fn check_interrupts(&self) -> Result<()> {
+        if self.stop.load(Ordering::Relaxed) {
+            self.stopped.set(true);
+            return Err(pgarbor_core::error::query_canceled());
+        }
+        self.txn().check_interrupts().inspect_err(|_| self.stop.store(true, Ordering::Relaxed))
+    }
 
     fn alloc_rowids(&mut self, _relid: RelId, _n: u64) -> Result<Range<u64>> {
         Err(read_only_worker())
@@ -1283,14 +1292,20 @@ impl ExecTxn for Reader<'_> {
 }
 
 /// What a parallel worker reads its leader's transaction through.
-pub(crate) struct Reader<'t>(TxnKv<'t, &'t pgarbor_core::txn::Txn>);
+pub(crate) struct Reader<'t> {
+    kv: TxnKv<'t, &'t pgarbor_core::txn::Txn>,
+    /// Set for all participants when one of them fails or is interrupted.
+    stop: &'t AtomicBool,
+    /// This participant gave up because of `stop`: its error is not the statement's.
+    stopped: &'t Cell<bool>,
+}
 
 impl<'t> Reader<'t> {
-    pub(crate) fn new(txn: &'t pgarbor_core::txn::Txn) -> Reader<'t> {
-        Reader(txn.reader())
+    pub(crate) fn new(txn: &'t pgarbor_core::txn::Txn, stop: &'t AtomicBool, stopped: &'t Cell<bool>) -> Reader<'t> {
+        Reader { kv: txn.reader(), stop, stopped }
     }
     fn txn(&self) -> &pgarbor_core::txn::Txn {
-        self.0.txn()
+        self.kv.txn()
     }
 }
 

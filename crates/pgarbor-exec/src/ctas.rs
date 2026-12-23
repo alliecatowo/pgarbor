@@ -484,17 +484,17 @@ fn spool_query_rows(cx: &mut ExecContext, plan: &Plan) -> Result<RowSpool> {
 
 /// Rows written once and then read back in order, in memory up to a limit and in an unnamed temporary
 /// file past it. A record is a `u32` length and the row's storage encoding.
-struct RowSpool {
+pub(crate) struct RowSpool {
     file: BufReader<SpooledTempFile>,
     unread: u64,
 }
 
 impl RowSpool {
-    fn new(memory: usize) -> Self {
+    pub(crate) fn new(memory: usize) -> Self {
         RowSpool { file: BufReader::new(SpooledTempFile::new(memory)), unread: 0 }
     }
 
-    fn push(&mut self, row: &[Datum]) -> Result<()> {
+    pub(crate) fn push(&mut self, row: &[Datum]) -> Result<()> {
         let bytes = tuple::encode_row(row)?;
         let len = u32::try_from(bytes.len()).map_err(|_| PgError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, "row is too big"))?;
         let file = self.file.get_mut();
@@ -504,12 +504,12 @@ impl RowSpool {
     }
 
     /// End writing: reading starts at the first row.
-    fn rewind(&mut self) -> Result<()> {
+    pub(crate) fn rewind(&mut self) -> Result<()> {
         self.file.rewind().map_err(spool_error)
     }
 
     /// The next `max` rows at most; empty after the last one.
-    fn next_batch(&mut self, max: usize) -> Result<Vec<Vec<Datum>>> {
+    pub(crate) fn next_batch(&mut self, max: usize) -> Result<Vec<Vec<Datum>>> {
         let mut rows = Vec::new();
         let mut bytes = Vec::new();
         while self.unread > 0 && rows.len() < max {

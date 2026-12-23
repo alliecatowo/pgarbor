@@ -3,6 +3,11 @@ mod support;
 use pgarbor::{Database, Session};
 use support::{execute, rows, session};
 
+fn sqlstate(s: &mut Session, sql: &str) -> String {
+    let error = s.simple_query(sql).map(|_| ()).unwrap_err();
+    String::from_utf8_lossy(&error.sqlstate.0).into_owned()
+}
+
 fn text(s: &mut Session, sql: &str) -> String {
     format!("{:?}", rows(s, sql))
 }
@@ -66,5 +71,41 @@ fn bit_string_states_of_all_workers_are_combined() {
     let result = text(s, query);
     for expected in ["1111111111111111", "0000000000000000", "01110000"] {
         assert!(result.contains(expected), "{expected}: {result}");
+    }
+}
+
+#[test]
+fn a_timeout_or_an_error_stops_every_worker() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TABLE t(a int)");
+    execute(s, "INSERT INTO t SELECT g FROM generate_series(1, 5000) g");
+    execute(s, "ANALYZE t");
+    parallel(s);
+    let started = std::time::Instant::now();
+    execute(s, "SET statement_timeout = 200");
+    assert_eq!(sqlstate(s, "SELECT count(*) FROM t x, t y, t z WHERE x.a + y.a + z.a < 0"), "57014");
+    execute(s, "SET statement_timeout = 0");
+    assert_eq!(sqlstate(s, "SELECT count(*) FROM t x, t y WHERE 1 / (x.a - 1 + y.a - 1) = 12345"), "22012");
+    assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
+}
+
+#[test]
+fn rows_beyond_work_mem_are_gathered_in_order() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TABLE t(a int, pad text)");
+    execute(s, "INSERT INTO t SELECT g, repeat('x', 100) FROM generate_series(1, 5000) g");
+    execute(s, "ANALYZE t");
+    execute(s, "SET work_mem = 64");
+    let queries = ["SELECT a, pad FROM t", "SELECT a, pad FROM t ORDER BY a DESC"];
+    execute(s, "SET max_parallel_workers_per_gather = 0");
+    let serial: Vec<String> = queries.iter().map(|q| text(s, q)).collect();
+    parallel(s);
+    for (query, expected) in queries.iter().zip(&serial) {
+        assert!(text(s, &format!("EXPLAIN (COSTS OFF) {query}")).contains("Gather"), "{query}");
+        assert_eq!(&text(s, query), expected, "{query}");
     }
 }
