@@ -120,7 +120,11 @@ fn input(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     if ctx.result_type.oid == oids::RECORD {
         // `record_in(cstring, typioparam, typmod)` names the row type in its second argument.
         let Some(Datum::Oid(row)) = args.get(1) else { return Ok(Datum::Null) };
-        named_type(ctx, *row)?;
+        // PG `lookup_rowtype_tupdesc`; `record` itself is left to the record input.
+        if named_type(ctx, *row)?.typtype != b'c' && *row != oids::RECORD {
+            let shown = crate::names::format_type(ctx.io_ctx().env, *row, -1)?;
+            return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("type {shown} is not composite")));
+        }
         return io::input(&ctx.io_ctx(), TypeId { oid: *row, typmod }, text);
     }
     io::input(&ctx.io_ctx(), TypeId { oid: ctx.result_type.oid, typmod }, text)

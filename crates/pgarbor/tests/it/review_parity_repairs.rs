@@ -84,3 +84,13 @@ fn a_view_over_a_using_join_reads_back_after_the_key_is_renamed() {
     assert!(matches!(&shown[0][0], Datum::Text(def) if def.contains("a a(k, x, k_1)")), "{shown:?}");
     assert!(matches!(&shown[0][1], Datum::Text(def) if def.contains("a2 a2(k, x)")), "{shown:?}");
 }
+
+#[test]
+fn record_in_takes_only_composite_types() {
+    let db = Database::in_memory().expect("db");
+    let mut s = session(&db, "main");
+    for input in ["5", "(1)"] {
+        let sql = format!("SELECT record_in('{input}', 'int4'::regtype, -1)");
+        refused(&mut s, &sql, b"42809", "type integer is not composite");
+    }
+}
