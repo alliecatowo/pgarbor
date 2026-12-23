@@ -1360,7 +1360,8 @@ impl Drop for Txn {
     /// A transaction dropped without commit/rollback is rolled back (connection loss, panic
     /// unwinding in the caller). Errors are ignored.
     fn drop(&mut self) {
-        if !self.finished {
+        // One that `COMMIT PREPARED` rebuilt and could not use leaves its locks to the prepared one.
+        if !self.finished && self.prepared_gid.is_none() {
             crate::ssi::finish_txn(&*self, false);
             self.record_rolled_back();
             let _ = self.release_all();
