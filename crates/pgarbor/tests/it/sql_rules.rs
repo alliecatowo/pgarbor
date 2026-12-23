@@ -592,3 +592,70 @@ fn backslash_quote_off_refuses_an_escaped_quote() {
     let e = s.simple_query("SELECT E'a\\'b'").unwrap_err();
     assert_eq!(e.message, "unsafe use of \\' in a string literal");
 }
+
+#[test]
+fn a_schema_qualified_call_in_from_is_not_the_special_form() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE SCHEMA s");
+    execute(&mut s, "CREATE FUNCTION s.substring(text, int) RETURNS text LANGUAGE sql AS $$ SELECT 'mine' $$");
+    assert_eq!(rows(&mut s, "SELECT * FROM s.substring('abc', 2)"), [[Datum::Text("mine".into())]]);
+}
+
+#[test]
+fn explain_of_a_catalog_update_runs_in_a_read_only_transaction() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "BEGIN READ ONLY");
+    assert_eq!(rows(&mut s, "EXPLAIN (COSTS OFF) UPDATE pg_collation SET collversion = NULL").len(), 2);
+    execute(&mut s, "ROLLBACK");
+}
+
+/// Results from PostgreSQL 18.6.
+#[test]
+fn backslash_quote_off_covers_every_continuation() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "SET backslash_quote = off");
+    let e = s.simple_query("SELECT E'a'\n'\\''").unwrap_err();
+    assert_eq!((e.message.as_str(), e.position), ("unsafe use of \\' in a string literal", Some(8)));
+}
+
+#[test]
+fn a_schema_with_a_moved_builtin_operator_class_is_not_dropped() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE SCHEMA s");
+    execute(&mut s, "ALTER OPERATOR CLASS pg_catalog.int4_ops USING btree SET SCHEMA s");
+    execute(&mut s, "ALTER OPERATOR FAMILY pg_catalog.integer_ops USING btree SET SCHEMA s");
+    for sql in ["DROP SCHEMA s", "DROP SCHEMA s CASCADE"] {
+        let e = s.simple_query(sql).unwrap_err();
+        assert_eq!(
+            (e.sqlstate.code(), e.message.as_str()),
+            ("2BP01", "cannot drop operator class s.int4_ops for access method btree because it is required by the database system")
+        );
+    }
+}
+
+#[test]
+fn a_wildcard_self_reference_uses_its_column_aliases() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let sql = "WITH RECURSIVE t(n, m) AS (SELECT 1, 2 UNION ALL SELECT r.* FROM t AS r(n, renamed) WHERE n < 0) \
+               SEARCH DEPTH FIRST BY n SET seq SELECT n, m FROM t";
+    assert_eq!(rows(&mut s, sql), [[Datum::Int4(1), Datum::Int4(2)]]);
+}
+
+/// Results from PostgreSQL 18.6.
+#[test]
+fn continued_escape_strings_are_decoded_as_one() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let text = Datum::Text("é".into());
+    assert_eq!(rows(&mut s, "SELECT E'\\xC3'\n'\\xA9', E'\\303'\n''\n'\\251'"), [[text.clone(), text]]);
+    let e = s.simple_query("SELECT E'\\xC3'\n'x'").unwrap_err();
+    assert_eq!((e.sqlstate.code(), e.position), ("22021", None));
+    // Text after the literal is not part of it.
+    let a = Datum::Text("aA".into());
+    assert_eq!(rows(&mut s, "SELECT E'a'\n'\\x41', 1"), [[a, Datum::Int4(1)]]);
+}
