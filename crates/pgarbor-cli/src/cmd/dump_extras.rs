@@ -387,44 +387,94 @@ pub(super) fn casts(s: &mut pgarbor::Session) -> CliResult<String> {
 /// `CREATE AGGREGATE` for the user aggregates. Ordered-set and hypothetical aggregates, moving-
 /// aggregate, combine and serial functions, and sort operators are added to `blockers`.
 pub(super) fn aggregates(s: &mut pgarbor::Session, blockers: &mut Vec<String>) -> CliResult<String> {
+    let roles = role_names(s)?;
     let mut text = String::new();
-    for r in text_rows(s, "SELECT pn.nspname, p.proname, p.proowner, pg_get_function_identity_arguments(p.oid), a.aggkind, a.aggcombinefn, a.aggserialfn, a.aggdeserialfn, a.aggmtransfn, a.aggminvtransfn, a.aggmfinalfn, a.aggsortop, format_type(a.aggtranstype,NULL), tn.nspname, tf.proname, fnn.nspname, ff.proname, a.aggfinalextra, a.aggfinalmodify, a.agginitval, p.proparallel FROM pg_aggregate a JOIN pg_proc p ON p.oid=a.aggfnoid JOIN pg_namespace pn ON pn.oid=p.pronamespace JOIN pg_proc tf ON tf.oid=a.aggtransfn JOIN pg_namespace tn ON tn.oid=tf.pronamespace LEFT JOIN pg_proc ff ON ff.oid=a.aggfinalfn LEFT JOIN pg_namespace fnn ON fnn.oid=ff.pronamespace WHERE p.oid >= 16384 ORDER BY p.oid")? {
+    // Column numbers are the positions in the select list below.
+    // A function is named with its schema, as pg_dump names it, whatever the search path is.
+    let function = |column: &str| format!("(SELECT quote_ident(fn.nspname)||'.'||quote_ident(fp.proname) FROM pg_proc fp JOIN pg_namespace fn ON fn.oid=fp.pronamespace WHERE fp.oid={column})");
+    let sql = format!("SELECT pn.nspname, p.proname, p.proowner, pg_get_function_identity_arguments(p.oid), a.aggkind, {}, {}, {}, {}, {}, {}, (SELECT n.nspname FROM pg_operator o JOIN pg_namespace n ON n.oid=o.oprnamespace WHERE o.oid=a.aggsortop), (SELECT o.oprname FROM pg_operator o WHERE o.oid=a.aggsortop), format_type(a.aggtranstype,NULL), {}, {}, a.aggfinalextra, a.aggfinalmodify, a.agginitval, p.proparallel, a.aggnumdirectargs, (SELECT string_agg(format_type(u.t, NULL), ', ' ORDER BY u.n) FROM unnest(p.proargtypes::oid[]) WITH ORDINALITY AS u(t, n) WHERE u.n <= a.aggnumdirectargs), a.aggtransspace, format_type(a.aggmtranstype,NULL), a.aggmtransspace, a.aggmfinalextra, a.aggmfinalmodify, a.aggminitval, (SELECT string_agg(format_type(u.t, NULL), ', ' ORDER BY u.n) FROM unnest(p.proargtypes::oid[]) WITH ORDINALITY AS u(t, n) WHERE u.n > a.aggnumdirectargs) FROM pg_aggregate a JOIN pg_proc p ON p.oid=a.aggfnoid JOIN pg_namespace pn ON pn.oid=p.pronamespace WHERE p.oid >= 16384 ORDER BY p.oid",
+        function("a.aggcombinefn"), function("a.aggserialfn"), function("a.aggdeserialfn"), function("a.aggmtransfn"), function("a.aggminvtransfn"), function("a.aggmfinalfn"),
+        function("a.aggtransfn"), function("a.aggfinalfn"));
+    for r in text_rows(s, &sql)? {
         let name = qualified_name(required(&r, 0)?, required(&r, 1)?)?;
-        if required(&r, 2)? != OWNER {
-            blockers.push(format!("{name} (aggregate): custom ownership"));
+        let owner = required(&r, 2)?;
+        let kind = required(&r, 4)?;
+        if kind == "h" {
+            blockers.push(format!("{name} (aggregate): hypothetical-set"));
             continue;
         }
-        if required(&r, 4)? != "n" {
-            blockers.push(format!("{name} (aggregate): ordered-set or hypothetical"));
-            continue;
+        let optional = |slot: usize| r.get(slot).and_then(|v| v.as_deref()).filter(|v| *v != "-" && *v != "0");
+        // Ordered-set aggregates name their direct arguments before ORDER BY; the others name all.
+        let signature = if kind == "o" {
+            let direct = r.get(21).and_then(|v| v.as_deref()).unwrap_or("");
+            let aggregated = required(&r, 28)?;
+            if direct.is_empty() { format!("ORDER BY {aggregated}") } else { format!("{direct} ORDER BY {aggregated}") }
+        } else if required(&r, 3)?.is_empty() {
+            "*".to_owned()
+        } else {
+            required(&r, 3)?.to_owned()
+        };
+        let mut options = vec![format!("SFUNC = {}", required(&r, 14)?), format!("STYPE = {}", required(&r, 13)?)];
+        if let Some(size) = optional(22) {
+            options.push(format!("SSPACE = {size}"));
         }
-        if (5..=10).any(|i| r.get(i).and_then(|v| v.as_deref()).is_some_and(|v| !matches!(v, "0" | "-"))) || r.get(11).and_then(|v| v.as_deref()).is_some_and(|v| !matches!(v, "0" | "-")) {
-            blockers.push(format!("{name} (aggregate): moving-aggregate, combine, serial or sort operator"));
-            continue;
+        if let Some(function) = optional(15) {
+            options.push(format!("FINALFUNC = {function}"));
         }
-        let args = required(&r, 3)?;
-        let arguments = if args.is_empty() { "*" } else { args };
-        let mut options = vec![format!("SFUNC = {}", qualified_name(required(&r, 13)?, required(&r, 14)?)?), format!("STYPE = {}", required(&r, 12)?)];
-        if let (Some(schema), Some(function)) = (r.get(15).and_then(|v| v.as_deref()), r.get(16).and_then(|v| v.as_deref())) {
-            options.push(format!("FINALFUNC = {}", qualified_name(schema, function)?));
-        }
-        if required(&r, 17)? == "t" {
+        if required(&r, 16)? == "t" {
             options.push("FINALFUNC_EXTRA".to_owned());
         }
-        match required(&r, 18)? {
-            "s" => options.push("FINALFUNC_MODIFY = SHAREABLE".to_owned()),
-            "w" => options.push("FINALFUNC_MODIFY = READ_WRITE".to_owned()),
+        // A normal aggregate defaults to read-only final functions, an ordered-set one to read-write.
+        let default_modify = if kind == "n" { "r" } else { "w" };
+        match required(&r, 17)? {
+            "s" if default_modify != "s" => options.push("FINALFUNC_MODIFY = SHAREABLE".to_owned()),
+            "w" if default_modify != "w" => options.push("FINALFUNC_MODIFY = READ_WRITE".to_owned()),
             _ => {}
         }
-        if let Some(initial) = r.get(19).and_then(|v| v.as_deref()) {
+        for (slot, keyword) in [(5, "COMBINEFUNC"), (6, "SERIALFUNC"), (7, "DESERIALFUNC")] {
+            if let Some(function) = optional(slot) {
+                options.push(format!("{keyword} = {function}"));
+            }
+        }
+        if let Some(initial) = r.get(18).and_then(|v| v.as_deref()) {
             options.push(format!("INITCOND = {}", quote_literal(initial)?));
         }
-        match required(&r, 20)? {
+        // The moving-aggregate form is written when the aggregate has a moving transition function.
+        if let Some(function) = optional(8) {
+            options.push(format!("MSFUNC = {function}"));
+            options.push(format!("MINVFUNC = {}", required(&r, 9)?));
+            options.push(format!("MSTYPE = {}", required(&r, 23)?));
+            if let Some(size) = optional(24) {
+                options.push(format!("MSSPACE = {size}"));
+            }
+            if let Some(function) = optional(10) {
+                options.push(format!("MFINALFUNC = {function}"));
+            }
+            if required(&r, 25)? == "t" {
+                options.push("MFINALFUNC_EXTRA".to_owned());
+            }
+            match required(&r, 26)? {
+                "s" => options.push("MFINALFUNC_MODIFY = SHAREABLE".to_owned()),
+                "w" => options.push("MFINALFUNC_MODIFY = READ_WRITE".to_owned()),
+                _ => {}
+            }
+            if let Some(initial) = r.get(27).and_then(|v| v.as_deref()) {
+                options.push(format!("MINITCOND = {}", quote_literal(initial)?));
+            }
+        }
+        // The sort operator is named with its schema; only a single-argument aggregate has one.
+        if let (Some(schema), Some(operator)) = (r.get(11).and_then(|v| v.as_deref()), r.get(12).and_then(|v| v.as_deref())) {
+            options.push(format!("SORTOP = OPERATOR({}.{operator})", quote_ident(schema)?));
+        }
+        match required(&r, 19)? {
             "s" => options.push("PARALLEL = SAFE".to_owned()),
             "r" => options.push("PARALLEL = RESTRICTED".to_owned()),
             _ => {}
         }
-        text.push_str(&format!("CREATE AGGREGATE {name}({arguments}) ({});\n", options.join(", ")));
+        text.push_str(&format!("CREATE AGGREGATE {name}({signature}) ({});\n", options.join(", ")));
+        if owner != OWNER {
+            text.push_str(&format!("ALTER AGGREGATE {name}({signature}) OWNER TO {};\n", quote_ident(role_of(&roles, owner)?)?));
+        }
     }
     Ok(text)
 }
