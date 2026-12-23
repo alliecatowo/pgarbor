@@ -176,6 +176,10 @@ pub struct Index {
     /// `catalog-citext-key-fold`). False in indexes of older builds, which folded as `C.UTF-8` does.
     #[serde(default)]
     pub citext_by_ctype: bool,
+    /// `relfilenode` of storage a rewrite has replaced (REINDEX, CLUSTER, VACUUM FULL); 0 while the
+    /// first one, which is the OID, remains.
+    #[serde(default, skip_serializing_if = "crate::model::no_filenode")]
+    pub filenode: Oid,
 }
 
 /// The stages of an index that queries cannot use: a concurrent build or removal is at work on it, or

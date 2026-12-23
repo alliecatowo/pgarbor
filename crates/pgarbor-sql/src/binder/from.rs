@@ -1485,8 +1485,8 @@ mod tests {
             ("SELECT * FROM (SELECT 1 AS x) a RIGHT JOIN (SELECT a.x) b ON true", false),
             ("SELECT * FROM (SELECT 1 AS x) a FULL JOIN LATERAL (SELECT a.x) b ON true", false),
             ("SELECT * FROM (SELECT 1 AS x) a, (SELECT missing.x) b", false),
-            ("SELECT * FROM pg_catalog.pg_class, (SELECT wrong.pg_class.oid) b", false),
-            ("SELECT * FROM pg_catalog.pg_class AS a, (SELECT pg_class.oid) b", false),
+            ("SELECT * FROM pg_catalog.pg_class, (SELECT wrong.pg_class.oid) b", true),
+            ("SELECT * FROM pg_catalog.pg_class AS a, (SELECT pg_class.oid) b", true),
             ("SELECT * FROM (SELECT 1 AS x) a, (SELECT 2 AS y) b JOIN (SELECT 3 AS z) c ON a.x = c.z", false),
         ] {
             let raw = crate::parser::parse(sql).expect("parse");
@@ -1497,7 +1497,8 @@ mod tests {
             assert_eq!(error.hint.as_deref() == Some(hint), expect_hint, "{sql}: {error:?}");
             if expect_hint {
                 assert_eq!(error.sqlstate, SqlState::UNDEFINED_TABLE);
-                assert_eq!(error.message, "invalid reference to FROM-clause entry for table \"a\"");
+                let table = if sql.contains("pg_class") { "pg_class" } else { "a" };
+                assert_eq!(error.message, format!("invalid reference to FROM-clause entry for table \"{table}\""));
             }
         }
     }

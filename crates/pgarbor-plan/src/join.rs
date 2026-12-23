@@ -261,7 +261,14 @@ pub fn plan_join(st: &mut PlannerState, j: &LogicalJoin, share: Share) -> Result
     };
     let filter = operators(st, &residual);
     let sides_off = disabled(st, &left) + disabled(st, &right);
-    let swapped = hash_swaps(j.join_type, &left, &right);
+    let swapped = match j.join_type {
+        JoinType::Inner | JoinType::Full if !keys.is_empty() => {
+            let sides = ((&*left_side, &left), (&*right_side, &right));
+            crate::hash_side::hashes_left(st, sides.0, sides.1, &keys, filter)?
+        }
+        _ => None,
+    };
+    let swapped = swapped.unwrap_or_else(|| hash_swaps(j.join_type, &left, &right));
     let (off, cost) = match method {
         Method::Nested => {
             let (outer, inner) = if j.join_type == JoinType::Right { (r, l) } else { (l, r) };
@@ -303,7 +310,7 @@ pub fn plan_join(st: &mut PlannerState, j: &LogicalJoin, share: Share) -> Result
             let mut node = match method {
                 Method::Nested => plan_nested_loop_no_keys(st, j, left, right, residual)?,
                 Method::Merge => plan_merge_join(st, j, left, right, &keys, residual)?,
-                Method::Hash => plan_hash_join(st, j, left, right, &keys, residual)?,
+                Method::Hash => plan_hash_join(st, j, left, right, &keys, residual, swapped)?,
             };
             set_cost(&mut node, cost);
             node
@@ -663,8 +670,8 @@ fn plan_merge_join(
     Ok(node)
 }
 
-/// Whether a hash join builds on the left input. It builds on the right one, except: RIGHT is rewritten to LEFT with the
-/// inputs swapped (the preserved side probes), and INNER/FULL build on the smaller input.
+/// Whether a hash join builds on the left input, if `hash_side` cannot tell. It builds on the right one, except: RIGHT is
+/// rewritten to LEFT with the inputs swapped (the preserved side probes), and INNER/FULL build on the smaller input.
 fn hash_swaps(jt: JoinType, left: &PlanNode, right: &PlanNode) -> bool {
     match jt {
         JoinType::Right => true,
@@ -680,9 +687,9 @@ fn plan_hash_join(
     right: PlanNode,
     keys: &[EquiKey],
     residual: Vec<BoundExpr>,
+    swap: bool,
 ) -> Result<PlanNode> {
     let jt = j.join_type;
-    let swap = hash_swaps(jt, &left, &right);
     let probe_jt = if jt == JoinType::Right { JoinType::Left } else { jt };
     let lkeys: Vec<BoundExpr> = keys.iter().map(|k| k.left.clone()).collect();
     let rkeys: Vec<BoundExpr> = keys.iter().map(|k| k.right.clone()).collect();

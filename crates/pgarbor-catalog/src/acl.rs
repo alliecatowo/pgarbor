@@ -5,8 +5,9 @@
 //! (`ExecGrant_*`, `restrict_and_check_grant`, `merge_acl_with_grant`), `include/utils/acl.h`.
 //!
 //! Data model (see `model::common`): [`Acl`] = `Vec<AclItem>`; `None` in an object's `acl` field
-//! means "default privileges" ([`acldefault`]). A grant that makes the ACL equal the default
-//! stores `None` again (PG canonicalizes via `aclequal` against `acldefault`).
+//! means "default privileges" ([`acldefault`]). From the first GRANT or REVOKE on the ACL is written
+//! out, even where it equals the default (PG `ExecGrant_common`). Two kinds go back to `None`: a column
+//! whose ACL is empty, and a parameter whose ACL is the default (PG deletes its row).
 //!
 //! ## Defaults (`acldefault(objtype, owner)`; oracle `select acldefault('r', 10)` prints
 //! `{postgres=arwdDxtm/postgres}`, 's' sequence `{postgres=rwU/postgres}`, 'd' database
@@ -246,6 +247,9 @@ pub struct AclRequest<'a> {
     pub grantor: Oid,
     /// `acl_mode` bits (already expanded from ALL).
     pub privileges: u32,
+    /// The statement said ALL: privileges the grantor cannot pass on are left out without a WARNING. PG decides this
+    /// for a column by the bits alone.
+    pub all: bool,
     /// Grantees; `0` = PUBLIC.
     pub grantees: &'a [Oid],
     /// GRANT: `WITH GRANT OPTION`; REVOKE: `GRANT OPTION FOR`.
@@ -457,7 +461,10 @@ fn exec_grant(req: &AclRequest, is_grant: bool, column_of: Option<(&str, &Acl)>)
     }
 
     let this_privileges = req.privileges & avail_goptions;
-    let all_privs = req.privileges == req.kind.all_privileges();
+    let all_privs = match column_of {
+        Some(_) => req.privileges == req.kind.all_privileges(),
+        None => req.all,
+    };
     let mut warnings = Vec::new();
     let name = match column_of {
         Some((relation, _)) => format!("column \"{}\" of relation \"{relation}\"", req.object_name),
@@ -499,9 +506,12 @@ fn exec_grant(req: &AclRequest, is_grant: bool, column_of: Option<(&str, &Acl)>)
         acl = aclupdate(&graph, &acl, &m, chg, req.owner, req.cascade)?;
     }
 
-    let default = acldefault(req.kind, req.owner)?;
-    let stored = if acl_equal(&acl, &default) { None } else { Some(acl) };
-    Ok(AclChange { acl: stored, warnings })
+    let stored = match req.kind {
+        AclObject::Column => !acl.is_empty(),
+        AclObject::Parameter => !acl_equal(&acl, &acldefault(req.kind, req.owner)?),
+        _ => true,
+    };
+    Ok(AclChange { acl: stored.then_some(acl), warnings })
 }
 
 /// The ACL that `ALTER DEFAULT PRIVILEGES` leaves in the entry of `role` after one GRANT or REVOKE
@@ -557,6 +567,24 @@ pub fn user_default_acl(
     }
     sort_items(&mut acl);
     Ok(if acl_equal(&acl, &default) { None } else { Some(acl) })
+}
+
+/// Whether the row-level security of `rel` applies to `user` (PG `check_enable_rls`), whatever the
+/// `row_security` setting says: not to superusers and BYPASSRLS roles, and to the owner only when forced.
+pub fn row_security_applies(
+    snapshot: &CatalogSnapshot,
+    graph: &RoleGraph,
+    rel: &crate::model::Relation,
+    user: Oid,
+) -> Result<bool> {
+    use crate::model::RelKind;
+    let secured = rel.oid >= pgarbor_common::FIRST_NORMAL_OID
+        && rel.row_security
+        && matches!(rel.kind, RelKind::Table | RelKind::PartitionedTable);
+    if !secured || snapshot.role(user).is_some_and(|r| r.superuser || r.bypass_rls) {
+        return Ok(false);
+    }
+    Ok(rel.force_row_security || !graph.has_privs_of_role(user, rel.owner)?)
 }
 
 /// Whether two ACLs hold the same items, in any order.

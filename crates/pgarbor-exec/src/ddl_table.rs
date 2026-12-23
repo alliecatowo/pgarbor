@@ -149,6 +149,8 @@ pub fn exec_alter_table(cx: &mut ExecContext, alter: &BoundAlterTable) -> Result
     let mut rewrites: Vec<(Oid, ColumnRewrite)> = Vec::new();
     let default_am = cx.se.guc.get("default_table_access_method").unwrap_or_else(|| "heap".to_string());
     let ((), outcome) = run_ddl(cx, |ddl| {
+        // PG `RangeVarCallbackForAlterRelation`, whatever the sub-commands do.
+        ddl.require_owner(&pgarbor_catalog::ObjectAddress::relation(table))?;
         for &(table, cmd) in &commands {
             check_inheritance(ddl, table, cmd, alter.only)?;
             if let AlterTableCmd::EnableTrigger { which, mode } = cmd {

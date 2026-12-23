@@ -65,6 +65,7 @@ pub mod merge;
 pub mod on_conflict;
 pub mod order;
 pub mod params;
+mod rights;
 pub mod rls;
 pub mod routine;
 pub mod routine_alter;

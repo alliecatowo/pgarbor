@@ -40,6 +40,7 @@
 //! on missing -> `Noop` with NOTICE `relation "x" does not exist, skipping`.
 use pgarbor_catalog::ddl::drop_stmt::{DropKind, DropTarget};
 use pgarbor_catalog::model::{ObjClass, ObjectAddress, RelKind};
+use pgarbor_catalog::ownership::Written;
 use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_catalog::{builtin, errors, CatalogEnv};
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
@@ -52,6 +53,8 @@ use sqlparser::ast::{
 
 use super::context::Binder;
 use super::dispatch::{DROP_DOMAIN_KEY, DROP_ROUTINE_KEY};
+use super::rights::require_owner;
+use super::routine_alter::kind_word;
 use super::types::{data_type_to_type_name, resolve_data_type};
 use crate::diag;
 use crate::ext_stmt::ObjectRef;
@@ -103,6 +106,17 @@ fn plain_name(b: &mut Binder, name: &ObjectName) -> Result<QualName> {
         return Err(diag::syntax_error_near(".", None));
     }
     Ok(q)
+}
+
+/// [`plain_name`] where the grammar has `ColId`: an unquoted reserved word, like CURRENT_USER, is a syntax error.
+fn col_id_name(b: &mut Binder, name: &ObjectName) -> Result<QualName> {
+    if let [ObjectNamePart::Identifier(id)] = name.0.as_slice() {
+        let reserved = crate::strict_check::NON_COLID_KEYWORDS.contains(&id.value.to_ascii_lowercase().as_str());
+        if id.quote_style.is_none() && reserved {
+            return Err(diag::syntax_error_near(&id.value, b.pos_span(id.span)));
+        }
+    }
+    plain_name(b, name)
 }
 
 /// The DROP target of a schema-qualifiable name without arguments (tables, types, domains, ...).
@@ -495,7 +509,7 @@ fn comment_column(b: &mut Binder, name: &ObjectName, if_exists: bool) -> Result<
 
 /// COMMENT ON SCHEMA name (never qualified in PG's grammar).
 fn comment_schema(b: &mut Binder, name: &ObjectName, if_exists: bool) -> Result<Resolved> {
-    let q = plain_name(b, name)?;
+    let q = col_id_name(b, name)?;
     let env = b.env;
     match env.lookup_namespace(&q.name) {
         Some(ns) => Ok(Resolved::Addr(ObjectAddress::namespace(ns))),
@@ -604,7 +618,7 @@ fn oid_type_names(env: &CatalogEnv, oids: &[Oid]) -> Result<String> {
 
 /// COMMENT ON ROLE / USER name.
 fn comment_role(b: &mut Binder, name: &ObjectName, if_exists: bool) -> Result<Resolved> {
-    let q = plain_name(b, name)?;
+    let q = col_id_name(b, name)?;
     let env = b.env;
     match env.snapshot().role_by_name(&q.name) {
         Some(role) => Ok(Resolved::Addr(ObjectAddress::new(ObjClass::Role, role.oid))),
@@ -619,7 +633,7 @@ fn comment_role(b: &mut Binder, name: &ObjectName, if_exists: bool) -> Result<Re
 
 /// COMMENT ON DATABASE name.
 fn comment_database(b: &mut Binder, name: &ObjectName, if_exists: bool) -> Result<Resolved> {
-    let q = plain_name(b, name)?;
+    let q = col_id_name(b, name)?;
     let env = b.env;
     match env.snapshot().database_by_name(&q.name) {
         Some(db) => Ok(Resolved::Addr(ObjectAddress::new(ObjClass::Database, db.oid))),
@@ -670,8 +684,17 @@ fn bind_comment_inner(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement
         CommentObject::Schema => comment_schema(b, object_name, if_exists)?,
         CommentObject::Type => comment_type(b, object_name, false, if_exists)?,
         CommentObject::Domain => comment_type(b, object_name, true, if_exists)?,
-        CommentObject::Function => comment_routine(b, object_name, None, RoutineKind::Function, if_exists)?,
-        CommentObject::Procedure => comment_routine(b, object_name, None, RoutineKind::Procedure, if_exists)?,
+        CommentObject::Function | CommentObject::Procedure => {
+            let kind = match object_type {
+                CommentObject::Procedure => RoutineKind::Procedure,
+                _ => RoutineKind::Function,
+            };
+            let resolved = comment_routine(b, object_name, None, kind, if_exists)?;
+            if let Resolved::Addr(addr) = &resolved {
+                require_routine_owner(b, addr, kind, object_name)?;
+            }
+            resolved
+        }
         CommentObject::Role | CommentObject::User => comment_role(b, object_name, if_exists)?,
         CommentObject::Database => comment_database(b, object_name, if_exists)?,
         CommentObject::Collation | CommentObject::Extension => {
@@ -720,6 +743,12 @@ pub(super) fn extension_member_address(b: &mut Binder, object: &ObjectRef) -> Re
     }
 }
 
+/// The owner check of COMMENT ON a routine, whose error repeats the statement's keyword and name.
+fn require_routine_owner(b: &mut Binder, addr: &ObjectAddress, kind: RoutineKind, name: &ObjectName) -> Result<()> {
+    let written = name_of(b, name)?.display();
+    require_owner(b, addr, Some(Written { word: Some(kind_word(kind)), name: &written }))
+}
+
 /// `ExtraStatement::CommentRoutine`: COMMENT ON FUNCTION / PROCEDURE / ROUTINE with an optional argument list.
 pub fn bind_comment_routine(
     b: &mut Binder,
@@ -734,6 +763,9 @@ pub fn bind_comment_routine(
         _ => None,
     };
     let resolved = comment_routine(b, name, args, kind, false).map_err(drop_comment_position)?;
+    if let Resolved::Addr(addr) = &resolved {
+        require_routine_owner(b, addr, kind, name)?;
+    }
     Ok(match resolved {
         Resolved::Addr(addr) => BoundStatement::Comment { addr, text },
         Resolved::Skip(n) => BoundStatement::Noop { tag: "COMMENT".to_string(), notices: vec![n] },

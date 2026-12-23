@@ -42,7 +42,7 @@
 //! Input names are raw text as typed in the literal: `'public.t'::regclass`, `'"Mixed"'::regclass`.
 //! Split with PG `stringToQualifiedNameList` rules (dots outside quotes separate, unquoted parts are
 //! down-cased, quotes stripped; > 2 parts for objects in this database → 42601 / `improper
-//! qualified name (too many dotted names): a.b.c.d` (42601)). Then:
+//! relation name (too many dotted names): a.b.c.d` (42601)). Then:
 //! - `Class` → `lookup_class` (any pg_class kind); `Type` → `pgarbor_types::names::parse_type_string(self, s)`
 //!   (handles `integer`, `character varying(10)[]`, `public.mood`); `Proc` → unique function by name
 //!   (more than one → 42725 `more than one function named "<name>"`); `Procedure` → `name(type, ...)`
@@ -577,6 +577,36 @@ impl CatalogEnv {
         Ok(None)
     }
 
+    /// Schema and name of a name list (PG `DeconstructQualifiedName`). A database in front must be the
+    /// current one (0A000); four parts and more are 42601.
+    pub(crate) fn schema_and_name<'n>(&self, names: &'n [String]) -> Result<(Option<&'n str>, &'n str)> {
+        self.split_name(names, "qualified")
+    }
+
+    /// As [`Self::schema_and_name`] for a relation (PG `makeRangeVarFromNameList`, `RangeVarGetRelid`), which
+    /// words the errors its own way.
+    pub(crate) fn relation_name<'n>(&self, names: &'n [String]) -> Result<(Option<&'n str>, &'n str)> {
+        self.split_name(names, "relation")
+    }
+
+    fn split_name<'n>(&self, names: &'n [String], what: &str) -> Result<(Option<&'n str>, &'n str)> {
+        match names {
+            [name] => Ok((None, name)),
+            [schema, name] => Ok((Some(schema), name)),
+            [database, schema, name] => {
+                if self.snapshot().database(self.database()).is_some_and(|d| d.name == *database) {
+                    return Ok((Some(schema), name));
+                }
+                let quote = if what == "relation" { "\"" } else { "" };
+                Err(PgError::new(
+                    SqlState::FEATURE_NOT_SUPPORTED,
+                    format!("cross-database references are not implemented: {quote}{}{quote}", names.join(".")),
+                ))
+            }
+            _ => Err(PgError::new(SqlState::SYNTAX_ERROR, format!("improper {what} name (too many dotted names): {}", names.join(".")))),
+        }
+    }
+
     /// reg* input lookup (module docs).
     // CONTRACT
     pub fn reg_lookup_impl(&self, kind: RegKind, name: &str) -> Result<Option<Oid>> {
@@ -615,7 +645,7 @@ impl CatalogEnv {
             },
             RegKind::Proc => {
                 let names = parse_names(name, self.database_text().encoding)?;
-                let (schema, f) = schema_and_name(&names)?;
+                let (schema, f) = self.schema_and_name(&names)?;
                 let cands = match self.function_candidates(schema, f) {
                     Ok(c) => c,
                     Err(e) if e.sqlstate == SqlState(*b"3F000") => return Ok(None),
@@ -632,7 +662,7 @@ impl CatalogEnv {
             }
             RegKind::Procedure => {
                 let (names, args) = split_name_and_args(name, false, self.database_text().encoding)?;
-                let (schema, f) = schema_and_name(&names)?;
+                let (schema, f) = self.schema_and_name(&names)?;
                 let mut argtypes: Vec<Oid> = Vec::with_capacity(args.len());
                 for a in args.iter().flatten() {
                     argtypes.push(parse_type_string(self, a)?.oid);
@@ -646,7 +676,7 @@ impl CatalogEnv {
             }
             RegKind::Oper => {
                 let names = parse_names(name, self.database_text().encoding)?;
-                let (schema, op) = schema_and_name(&names)?;
+                let (schema, op) = self.schema_and_name(&names)?;
                 // Builtin and user operators along the path (amendment pgarbor-catalog-09).
                 let found: Vec<Oid> = match self.operator_candidates(schema, op) {
                     Ok(c) => c.into_iter().map(|c| c.oid).collect(),
@@ -664,7 +694,7 @@ impl CatalogEnv {
             }
             RegKind::Operator => {
                 let (names, args) = split_name_and_args(name, true, self.database_text().encoding)?;
-                let (schema, op) = schema_and_name(&names)?;
+                let (schema, op) = self.schema_and_name(&names)?;
                 // PG parses every argument type before it counts them.
                 let mut ids: Vec<Oid> = Vec::with_capacity(args.len());
                 for a in &args {
@@ -702,7 +732,7 @@ impl CatalogEnv {
             }
             RegKind::Collation => {
                 let names = parse_names(name, self.database_text().encoding)?;
-                let (schema, c) = schema_and_name(&names)?;
+                let (schema, c) = self.schema_and_name(&names)?;
                 match self.collation_oid(schema, c) {
                     Ok(o) => Ok(Some(o)),
                     Err(e) if e.sqlstate == SqlState::UNDEFINED_OBJECT || e.sqlstate == SqlState(*b"3F000") => {
@@ -713,19 +743,7 @@ impl CatalogEnv {
             }
             RegKind::Config | RegKind::Dictionary => {
                 let names = parse_names(name, self.database_text().encoding)?;
-                let (schema, object) = match names.as_slice() {
-                    [database, schema, object] => {
-                        let current = self.snapshot().database(self.database()).map(|db| db.name.as_str());
-                        if current != Some(database.as_str()) {
-                            return Err(PgError::new(
-                                SqlState::FEATURE_NOT_SUPPORTED,
-                                format!("cross-database references are not implemented: {}", names.join(".")),
-                            ));
-                        }
-                        (Some(schema.as_str()), object.as_str())
-                    }
-                    _ => schema_and_name(&names)?,
-                };
+                let (schema, object) = self.schema_and_name(&names)?;
                 let name = crate::ddl::ext_spec::QName::new(schema.map(str::to_string), object.to_string());
                 let found = if matches!(kind, RegKind::Config) {
                     self.lookup_ts_config(&name).map(|c| c.map(|c| c.oid))

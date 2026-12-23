@@ -13,6 +13,7 @@ use crate::errors;
 use crate::model::stats::{STATS_EXT_DEPENDENCIES, STATS_EXT_EXPRESSIONS, STATS_EXT_MCV, STATS_EXT_NDISTINCT};
 use crate::model::*;
 use crate::naming;
+use crate::ownership::Written;
 use crate::snapshot::CatalogSnapshot;
 use crate::txn::CatalogTxn;
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState, FIRST_NORMAL_OID};
@@ -358,7 +359,7 @@ impl CatalogTxn<'_> {
             self.notice(PgError::notice(format!("statistics object \"{}\" does not exist, skipping", name.display())));
             return Ok(());
         };
-        self.require_owner(&address(oid))?;
+        self.require_owner_of(&address(oid), Written::as_named(&name.display()))?;
         let Some(ExtObject::Statistic(mut s)) = self.ext_object(oid) else {
             return Err(errors::cache_lookup_failed("statistics object", oid));
         };
@@ -369,7 +370,6 @@ impl CatalogTxn<'_> {
     /// DROP STATISTICS [IF EXISTS] name, ... Owning the object or its schema is enough (PG `RemoveObjects`).
     pub fn drop_statistics(&mut self, names: &[QName], if_exists: bool, cascade: bool) -> Result<()> {
         let env = self.env()?;
-        let graph = crate::acl::RoleGraph::build(env.snapshot(), env.database())?;
         let mut targets = Vec::new();
         for name in names {
             let found = match env.lookup_statistic(name) {
@@ -381,11 +381,7 @@ impl CatalogTxn<'_> {
             };
             match found {
                 Some(oid) => {
-                    let ns = env.snapshot().statistic_ext(oid).map(|s| s.namespace).unwrap_or(0);
-                    let schema_owner = self.owner_of(&ObjectAddress::namespace(ns))?;
-                    if !graph.has_privs_of_role(self.current_user(), schema_owner)? {
-                        self.require_owner(&address(oid))?;
-                    }
+                    self.require_drop(&address(oid), Written::as_named(&name.display()))?;
                     targets.push(address(oid));
                 }
                 None if if_exists => {

@@ -139,6 +139,8 @@ pub fn execute_copy(
     plan: Option<&Plan>,
     chan: &mut dyn CopyChannel,
 ) -> Result<ExecResult> {
+    // PG `DoCopy` checks the right to the file or program before the table.
+    check_endpoint(cx, c)?;
     for need in &c.requires {
         perm::require(&cx.se, need)?;
     }
@@ -270,15 +272,11 @@ fn col_of(td: &TableDesc, attnum: i16) -> Result<&ColDesc> {
     }
 }
 
-/// Server-side file endpoints need `pg_read_server_files` / `pg_write_server_files` (or superuser).
-fn require_server_file_role(cx: &ExecContext, direction: CopyDirection) -> Result<()> {
+/// Server-side files need `pg_read_server_files` or `pg_write_server_files`, programs `pg_execute_server_program`.
+fn require_server_role(cx: &ExecContext, role_name: &str, action: &str) -> Result<()> {
     let env = &cx.se.env;
     let snap = env.snapshot();
     let me = env.current_user();
-    let (role_name, verb) = match direction {
-        CopyDirection::From => ("pg_read_server_files", "from"),
-        CopyDirection::To => ("pg_write_server_files", "to"),
-    };
     let graph = RoleGraph::build(snap, env.database())?;
     if graph.is_superuser(me) {
         return Ok(());
@@ -288,8 +286,9 @@ fn require_server_file_role(cx: &ExecContext, direction: CopyDirection) -> Resul
             return Ok(());
         }
     }
-    Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("permission denied to COPY {verb} a file"))
-        .with_detail(format!("Only roles with privileges of the \"{role_name}\" role may COPY {verb} a file.")))
+    Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("permission denied to {action}"))
+        .with_detail(format!("Only roles with privileges of the \"{role_name}\" role may {action}."))
+        .with_hint("Anyone can COPY to stdout or from stdin. psql's \\copy command also works for anyone."))
 }
 
 /// Validate the endpoint against the direction and the current role.
@@ -300,9 +299,14 @@ fn check_endpoint(cx: &ExecContext, c: &BoundCopy) -> Result<()> {
             Err(PgError::new(SqlState::SYNTAX_ERROR, "syntax error at or near \"STDOUT\""))
         }
         (CopyDirection::To, CopyEndpoint::Stdin) => Err(PgError::new(SqlState::SYNTAX_ERROR, "syntax error at or near \"STDIN\"")),
-        (_, CopyEndpoint::Program(_)) => Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "COPY with PROGRAM is not supported")),
-        (CopyDirection::From, CopyEndpoint::File(_)) => require_server_file_role(cx, CopyDirection::From),
-        (CopyDirection::To, CopyEndpoint::File(_)) => require_server_file_role(cx, CopyDirection::To),
+        (_, CopyEndpoint::Program(_)) => {
+            require_server_role(cx, "pg_execute_server_program", "COPY to or from an external program")?;
+            Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "COPY with PROGRAM is not supported"))
+        }
+        (CopyDirection::From, CopyEndpoint::File(_)) => {
+            require_server_role(cx, "pg_read_server_files", "COPY from a file")
+        }
+        (CopyDirection::To, CopyEndpoint::File(_)) => require_server_role(cx, "pg_write_server_files", "COPY to a file"),
     }
 }
 
@@ -1033,7 +1037,6 @@ fn exec_copy_to(cx: &mut ExecContext, c: &BoundCopy, plan: Option<&Plan>, chan: 
         }
         CopyTarget::Query(_) => None,
     };
-    check_endpoint(cx, c)?;
     let mut file_out = match &c.endpoint {
         CopyEndpoint::File(p) => Some(FileChannel::create(p, cx.se.services.database_file().as_deref())?),
         _ => None,
@@ -1176,7 +1179,6 @@ fn exec_copy_from(cx: &mut ExecContext, c: &BoundCopy, chan: &mut dyn CopyChanne
         col_of(&td, *a)?;
     }
     perm::require_relation_privilege(&cx.se, td.oid, acl_mode::INSERT, &attnums)?;
-    check_endpoint(cx, c)?;
     // Acquire the writer lock before consuming input, so a stale binding can retry.
     if !cx.txn.lock_relation(table.oid, pgarbor_core::locks::LockMode::RowExclusive, pgarbor_core::WaitPolicy::Block)? {
         return Err(crate::error::relation_lock_not_available(&table.name));

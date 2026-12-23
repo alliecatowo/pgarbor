@@ -62,7 +62,7 @@ use pgarbor_catalog::ddl::spec::{
 };
 use pgarbor_catalog::ddl::trigger::TriggerSelector;
 use pgarbor_catalog::errors;
-use pgarbor_catalog::model::{GeneratedKind, IdentityKind, RelKind, StoredExpr, TriggerEnabled};
+use pgarbor_catalog::model::{GeneratedKind, IdentityKind, ObjectAddress, RelKind, StoredExpr, TriggerEnabled};
 use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
@@ -99,6 +99,7 @@ use super::ddl_view::check_alter_view_check_option;
 use super::ddl_constraint::{bind_column_constraint, bind_table_constraint, ConstraintTableCtx};
 use super::ddl_table::identity_option_list;
 use super::expr::bind_expr;
+use super::rights::require_owner;
 use super::stored::{bind_alter_generated_expr, bind_ddl_column_default, bind_ddl_expr, bind_stored_default, bind_stored_expr, reject_regrole_constants, store_expr, table_row_scope};
 use super::types::{custom_type_pos, is_pseudo_type, resolve_data_type};
 
@@ -315,6 +316,15 @@ fn lookup_target(b: &Binder, qn: &QualName) -> Result<Option<(Oid, RelKind)>> {
         }
         Some(ClassRef::Sequence(oid)) => Some((oid, RelKind::Sequence)),
     })
+}
+
+/// [`lookup_target`] of the relation an ALTER statement changes, which the current user must own.
+fn alter_target(b: &Binder, qn: &QualName) -> Result<Option<(Oid, RelKind)>> {
+    let found = lookup_target(b, qn)?;
+    if let Some((oid, _)) = found {
+        require_owner(b, &ObjectAddress::relation(oid), None)?;
+    }
+    Ok(found)
 }
 
 /// Syntax error at a token (generic message when the token is not known).
@@ -1840,7 +1850,7 @@ pub fn bind_alter_type_attributes(b: &mut Binder, name: &ObjectName, actions: &[
     if let Some(schema) = qn.schema_str() {
         b.env.explicit_namespace_oid(schema)?;
     }
-    let (oid, kind) = match lookup_target(b, &qn)? {
+    let (oid, kind) = match alter_target(b, &qn)? {
         Some(found) => found,
         None => return Err(errors::relation_does_not_exist(qn.schema_str(), &qn.name)),
     };
@@ -1947,7 +1957,7 @@ pub fn bind_attach_partition(
     for_values: &sqlparser::ast::ForValues,
 ) -> Result<BoundStatement> {
     let qn = qualify(b, name)?;
-    let Some((oid, kind)) = lookup_target(b, &qn)? else {
+    let Some((oid, kind)) = alter_target(b, &qn)? else {
         if if_exists {
             return Ok(BoundStatement::Noop {
                 tag: "ALTER TABLE".to_string(),
@@ -1990,7 +2000,7 @@ pub fn bind_attach_partition(
 /// ALTER INDEX ... ATTACH PARTITION.
 pub fn bind_attach_index_partition(b: &mut Binder, name: &ObjectName, partition: &ObjectName) -> Result<BoundStatement> {
     let qn = qualify(b, name)?;
-    let Some((oid, kind)) = lookup_target(b, &qn)? else {
+    let Some((oid, kind)) = alter_target(b, &qn)? else {
         return Err(b.env.missing_relation(qn.schema_str(), &qn.name));
     };
     // `lookup_target` reports every index as `Index`; the catalog knows the partitioned ones.
@@ -2052,7 +2062,7 @@ pub fn bind_alter_table(b: &mut Binder, at: &AlterTable) -> Result<BoundStatemen
         return Err(syntax_at(""));
     }
     let qn = qualify(b, &at.name)?;
-    let (oid, kind) = match lookup_target(b, &qn)? {
+    let (oid, kind) = match alter_target(b, &qn)? {
         Some(found) => found,
         None => {
             if at.if_exists {
@@ -2189,7 +2199,7 @@ pub fn bind_alter_index(b: &mut Binder, stmt: &Statement) -> Result<BoundStateme
         Statement::AlterIndex { name, operation } => match operation {
             AlterIndexOperation::RenameIndex { index_name } => {
                 let qn = qualify(b, name)?;
-                let oid = match lookup_target(b, &qn)? {
+                let oid = match alter_target(b, &qn)? {
                     Some((oid, RelKind::Index)) | Some((oid, RelKind::PartitionedIndex)) => oid,
                     Some(_) => return Err(errors::not_a(&qn.name, "index")),
                     None => return Err(b.env.missing_relation(qn.schema_str(), &qn.name)),
@@ -2219,7 +2229,7 @@ pub fn bind_alter_index_rename(
     new_name: &Ident,
 ) -> Result<BoundStatement> {
     let qn = qualify(b, name)?;
-    let oid = match lookup_target(b, &qn)? {
+    let oid = match alter_target(b, &qn)? {
         Some((oid, RelKind::Index)) | Some((oid, RelKind::PartitionedIndex)) => oid,
         Some(_) => return Err(errors::not_a(&qn.name, "index")),
         None if if_exists => {
@@ -2268,7 +2278,7 @@ pub fn bind_alter_index_column_options(
     set: bool,
 ) -> Result<BoundStatement> {
     let qn = qualify(b, name)?;
-    match lookup_target(b, &qn)? {
+    match alter_target(b, &qn)? {
         Some((_, RelKind::Index)) | Some((_, RelKind::PartitionedIndex)) => {
             let verb = if set { "SET" } else { "RESET" };
             Err(PgError::new(
@@ -2295,7 +2305,7 @@ pub fn bind_alter_index_column_statistics(
     target: i32,
 ) -> Result<BoundStatement> {
     let qn = qualify(b, name)?;
-    let index = match lookup_target(b, &qn)? {
+    let index = match alter_target(b, &qn)? {
         Some((oid, RelKind::Index)) | Some((oid, RelKind::PartitionedIndex)) => oid,
         Some(_) => return Err(errors::not_a(&qn.name, "index")),
         None if if_exists => {
@@ -2319,7 +2329,7 @@ pub fn bind_alter_index_options(
     actions: &[RelOptionAction],
 ) -> Result<BoundStatement> {
     let qn = qualify(b, name)?;
-    let oid = match lookup_target(b, &qn)? {
+    let oid = match alter_target(b, &qn)? {
         Some((oid, RelKind::Index)) | Some((oid, RelKind::PartitionedIndex)) => oid,
         Some(_) => return Err(errors::not_a(&qn.name, "index")),
         None if if_exists => {
@@ -2360,7 +2370,7 @@ pub fn bind_alter_table_options(
     actions: &[RelOptionAction],
 ) -> Result<BoundStatement> {
     let qn = qualify(b, name)?;
-    let oid = match lookup_target(b, &qn)? {
+    let oid = match alter_target(b, &qn)? {
         Some((oid, RelKind::Table)) | Some((oid, RelKind::PartitionedTable)) => oid,
         Some(_) => return Err(errors::not_a(&qn.name, "table")),
         None if if_exists => {
@@ -2455,7 +2465,7 @@ pub fn bind_alter_table_cluster(
     index: Option<&Ident>,
 ) -> Result<BoundStatement> {
     let qn = qualify(b, name)?;
-    let oid = match lookup_target(b, &qn)? {
+    let oid = match alter_target(b, &qn)? {
         Some((oid, RelKind::Table | RelKind::MatView | RelKind::PartitionedTable)) => oid,
         Some(_) => return Err(errors::not_a(&qn.name, "table or materialized view")),
         None if if_exists => {
@@ -2485,7 +2495,7 @@ pub fn bind_alter_table_inherit(
     inherit: bool,
 ) -> Result<BoundStatement> {
     let qn = qualify(b, name)?;
-    let oid = match lookup_target(b, &qn)? {
+    let oid = match alter_target(b, &qn)? {
         Some((oid, _)) => oid,
         None if if_exists => {
             return Ok(BoundStatement::Noop {
@@ -2563,7 +2573,7 @@ pub fn bind_detach_partition(
     mode: crate::ir::DetachMode,
 ) -> Result<BoundStatement> {
     let qn = qualify(b, name)?;
-    let oid = match lookup_target(b, &qn)? {
+    let oid = match alter_target(b, &qn)? {
         Some((oid, _)) => oid,
         None if if_exists => {
             return Ok(BoundStatement::Noop {
@@ -2614,7 +2624,7 @@ pub fn bind_alter_view_options(
     actions: &[RelOptionAction],
 ) -> Result<BoundStatement> {
     let qn = qualify(b, name)?;
-    let oid = match lookup_target(b, &qn)? {
+    let oid = match alter_target(b, &qn)? {
         Some((oid, RelKind::View)) => oid,
         Some(_) => return Err(errors::not_a(&qn.name, "view")),
         None if if_exists => {
@@ -2658,7 +2668,7 @@ pub fn bind_alter_view_column_default(
     default: Option<&Expr>,
 ) -> Result<BoundStatement> {
     let qn = qualify(b, name)?;
-    let oid = match lookup_target(b, &qn)? {
+    let oid = match alter_target(b, &qn)? {
         Some((oid, RelKind::View)) => oid,
         Some(_) => return Err(errors::not_a(&qn.name, "view")),
         None if if_exists => {

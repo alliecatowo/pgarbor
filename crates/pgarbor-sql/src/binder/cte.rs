@@ -888,23 +888,19 @@ pub fn pop_with(b: &mut Binder) {
     b.cte_frames.pop();
 }
 
+/// The frame and the entry of the visible CTE `name`, innermost frame first.
+pub(super) fn visible_cte(b: &Binder, name: &str) -> Option<(usize, usize)> {
+    let frames = b.cte_frames.iter().enumerate().rev();
+    frames.into_iter().find_map(|(f, frame)| Some((f, frame.entries.iter().position(|en| en.name == name)?)))
+}
+
 /// Resolve an unqualified relation name against the visible CTEs (innermost frame first).
 /// Returns `None` if no CTE has that name. A hit increments `CteEntry::ref_count` (the final count goes into `BoundCte::ref_count`). Errors: 0A000 for a
 /// data-modifying CTE without RETURNING; 42P19-family for illegal recursive references (checked here
 /// while the item's body is analyzed, see the module notes).
 pub fn find_cte(b: &mut Binder, name: &str, pos: Option<u32>) -> Result<Option<CteRef>> {
     let nframes = b.cte_frames.len();
-    let mut hit: Option<(usize, usize)> = None;
-    for f in (0..nframes).rev() {
-        if let Some(e) = b.cte_frames[f].entries.iter().position(|en| en.name == name) {
-            hit = Some((f, e));
-            break;
-        }
-    }
-    let (f, e) = match hit {
-        Some(x) => x,
-        None => return Ok(None),
-    };
+    let Some((f, e)) = visible_cte(b, name) else { return Ok(None) };
     let levels_up = (nframes - 1 - f) as u32;
     let (in_progress, recursive, pending) = {
         let en = &b.cte_frames[f].entries[e];

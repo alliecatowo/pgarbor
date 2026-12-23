@@ -33,7 +33,7 @@ pub use common::{
 };
 pub use ext::{
     BuiltinNamed,
-    AccessMethod, AggregateDef, AmOpEntry, AmProcEntry, BuiltinRelationAcl, BuiltinRoutineAcl, BuiltinSchemaAcl, CastDef, Collation, Conversion, ExtObject, Extension, Language, OpClass,
+    AccessMethod, AggregateDef, AmOpEntry, AmProcEntry, BuiltinObjectAcl, BuiltinRelationAcl, BuiltinRoutineAcl, BuiltinSchemaAcl, CastDef, Collation, Conversion, ExtObject, Extension, Language, OpClass,
     OpFamily,
     ForeignDataWrapper, ForeignServer, GenericOptions, Operator, Transform, TypeAcl, UserMapping,
 };
@@ -42,7 +42,7 @@ pub use function::{ArgMode, FuncArg, FuncKind, FuncVolatility, Function};
 pub use index::{Index, IndexKey, IndexMethod, IndexState};
 pub use namespace::{Database, Namespace, Role, RoleMembership};
 pub use object::{CatalogObject, ObjKind, ParameterAcl, Trigger, TriggerEnabled, TriggerEvent, TriggerTiming};
-pub use relation::{ForeignTable,
+pub use relation::{SYSTEM_COLUMNS, ForeignTable,
     Column, ColumnDefault, GeneratedKind, Identity, IdentityKind, PartitionKey, Persistence, Policy, RelKind, Relation,
     ReplicaIdentity, Rule, ViewDef,
 };
@@ -51,3 +51,8 @@ pub use stats::{
     ColumnStats, DependencyItem, ExtendedStats, IndexStats, McvItem, NDistinctItem, RelationStats, StatSlot, StatisticExt,
 };
 pub use types::{BaseTypeDef, RangeTypeDef, EnumLabelDef, TypeDef, TypeObj};
+
+/// Whether a `filenode` field still stands for the object's own OID.
+pub(crate) fn no_filenode(filenode: &pgarbor_common::Oid) -> bool {
+    *filenode == 0
+}
