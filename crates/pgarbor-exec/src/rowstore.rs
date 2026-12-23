@@ -797,18 +797,30 @@ impl HeapCursor {
     }
 
     fn next_stored(&mut self, ex: &Executor) -> Result<Option<StoredRow>> {
-        while self.buf.is_empty() && !self.exhausted {
-            self.refill(ex)?;
+        if self.moved.is_none() {
+            while self.buf.is_empty() && !self.exhausted {
+                self.refill(ex)?;
+            }
+            return Ok(self.buf.pop_front());
         }
-        let in_place = self.buf.front().map(|row| row.version.slot);
-        Ok(match &mut self.moved {
-            Some(moved) => match (moved.peek(ex, self.relid, self.query)?.map(|row| row.version.slot), in_place) {
-                (Some(slot), Some(other)) if slot > other => self.buf.pop_front(),
-                (Some(_), _) => moved.pop(),
-                (None, _) => self.buf.pop_front(),
-            },
-            None => self.buf.pop_front(),
-        })
+        let (relid, query) = (self.relid, self.query);
+        loop {
+            let Some(moved) = &mut self.moved else { return Ok(None) };
+            let next = moved.peek(ex, relid, query)?.map(|row| row.version.slot);
+            match (self.buf.front().map(|row| row.version.slot), next) {
+                (Some(in_place), Some(slot)) if slot <= in_place => return Ok(moved.pop()),
+                (Some(in_place), _) => {
+                    moved.passed(in_place);
+                    return Ok(self.buf.pop_front());
+                }
+                // Read on only if a row in place may come first.
+                (None, Some(slot)) if self.exhausted || moved.none_in_place_below(ex, relid, query, slot)? => {
+                    return Ok(moved.pop());
+                }
+                (None, None) if self.exhausted => return Ok(None),
+                (None, _) => self.refill(ex)?,
+            }
+        }
     }
 
     /// Fetch the next batch into `buf`.
