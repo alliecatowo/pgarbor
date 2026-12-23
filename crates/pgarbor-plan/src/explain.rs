@@ -245,7 +245,7 @@ fn label_of(node: &PlanNode, verbose: bool) -> Result<String> {
         NodeKind::BitmapOr(_) => "BitmapOr".to_string(),
         NodeKind::BitmapAnd(_) => "BitmapAnd".to_string(),
         NodeKind::VirtualScan(v) => format!("Seq Scan on {}", rel_display(&v.table, verbose)?),
-        NodeKind::ValuesScan(_) => "Values Scan on \"*VALUES*\"".to_string(),
+        NodeKind::ValuesScan(v) => format!("Values Scan on {}", quote_identifier(&v.alias)?),
         NodeKind::FunctionScan(f) => {
             let mut text = "Function Scan on".to_string();
             if let Some(name) = f.function_name() {
@@ -309,12 +309,16 @@ fn label_of(node: &PlanNode, verbose: bool) -> Result<String> {
             DistinctStrategy::Hashed => "HashAggregate".to_string(),
             DistinctStrategy::Sorted => "Unique".to_string(),
         },
-        NodeKind::SetOp(s) => match s.cmd {
-            SetOpCmd::Intersect => "HashSetOp Intersect".to_string(),
-            SetOpCmd::IntersectAll => "HashSetOp Intersect All".to_string(),
-            SetOpCmd::Except => "HashSetOp Except".to_string(),
-            SetOpCmd::ExceptAll => "HashSetOp Except All".to_string(),
+        NodeKind::SetOp(s) => {
+            let command = match s.cmd {
+                SetOpCmd::Intersect => "Intersect",
+                SetOpCmd::IntersectAll => "Intersect All",
+                SetOpCmd::Except => "Except",
+                SetOpCmd::ExceptAll => "Except All",
+            };
+            format!("{} {command}", if s.sorted { "SetOp" } else { "HashSetOp" })
         },
+        NodeKind::Append(a) if !a.merge.is_empty() => "Merge Append".to_string(),
         NodeKind::Append(_) => "Append".to_string(),
         NodeKind::Materialize(_) => "Materialize".to_string(),
         NodeKind::Memoize(_) => "Memoize".to_string(),
@@ -1021,9 +1025,9 @@ fn owned_subplan_refs(node: &PlanNode) -> Vec<SubPlanRef> {
         NodeKind::Memoize(_)
         | NodeKind::Distinct(_)
         | NodeKind::SetOp(_)
-        | NodeKind::Append(_)
         | NodeKind::Materialize(_)
         | NodeKind::LockRows(_) => {}
+        NodeKind::Append(a) => exprs.extend(a.merge.iter().map(|k| &k.expr)),
     }
     let mut refs: Vec<SubPlanRef> = Vec::new();
     for e in exprs {
@@ -1098,7 +1102,7 @@ fn ann_subplan_body(
     if let Some(v) = visited.get_mut(idx) {
         *v = true;
     }
-    let placeholder = PlanNode::new(NodeKind::Append(AppendNode { children: Vec::new(), rels: Vec::new(), prune: None, removed: 0 }), Vec::new());
+    let placeholder = PlanNode::new(NodeKind::Append(AppendNode::default()), Vec::new());
     // The body is swapped out while it is annotated so that nested references can reach the vector.
     let mut plan = match st.subplans.get_mut(idx) {
         Some(def) => std::mem::replace(&mut def.plan, placeholder),
@@ -1184,7 +1188,7 @@ fn ann_owned_subplan(
 
 /// Annotate CTE body `i` (its nodes only; the CTE is swapped out while it is walked).
 fn ann_cte_body(st: &mut PlannerState<'_>, i: usize, outer: &mut Vec<Vec<String>>, visited: &mut [bool]) -> Result<()> {
-    let placeholder = CteBodyPlan::Query(PlanNode::new(NodeKind::Append(AppendNode { children: Vec::new(), rels: Vec::new(), prune: None, removed: 0 }), Vec::new()));
+    let placeholder = CteBodyPlan::Query(PlanNode::new(NodeKind::Append(AppendNode::default()), Vec::new()));
     let mut body = match st.ctes.get_mut(i) {
         Some(cte) => std::mem::replace(&mut cte.body, placeholder),
         None => return Ok(()),
@@ -1384,6 +1388,29 @@ fn ann_shown(
         let scope = Scope { level, qualify, outer: outer.as_slice(), below: &input.under, reads: input.reads };
         let keys = values_of(st, &a.group_keys, &under, scope, &input.windows, &|_| true)?;
         under.extend(keys);
+    }
+    if let NodeKind::Append(a) = &node.kind {
+        // The first input that is read gives the names, also where the first one of the query is not. Each input is a query
+        // level of its own.
+        if let Some(first) = a.children.first() {
+            let scope = Scope { level: terms_level(first), qualify, outer: outer.as_slice(), below: &input.under, reads: input.reads };
+            let mut named: Vec<Known> = Vec::new();
+            for (v, e) in node.vars.iter().zip(&first.vars) {
+                if e == v || matches!(v.kind, ExprKind::Column(_) | ExprKind::Const(_)) {
+                    continue;
+                }
+                let (bare, qualified) = match under.iter().find(|k| k.expr == *e) {
+                    Some(known) => (known.bare.clone(), known.qualified.clone()),
+                    None => match both_texts(st, e, scope, &input.windows)? {
+                        texts if matches!(e.kind, ExprKind::Column(_)) => texts,
+                        (bare, qualified) => (format!("({bare})"), format!("({qualified})")),
+                    },
+                };
+                named.push(Known { level, expr: v.clone(), bare, qualified });
+            }
+            under.retain(|k| !named.iter().any(|n| n.level == k.level && n.expr == k.expr));
+            under.extend(named);
+        }
     }
     let reads = only_reads(node);
     let windows = window_texts(st, node, Scope { level, qualify, outer: outer.as_slice(), below: &under, reads })?;
@@ -1618,20 +1645,25 @@ fn node_props(
         NodeKind::Sort(s) => {
             if !s.keys.is_empty() {
                 let mut items: Vec<String> = Vec::with_capacity(s.keys.len());
-                for k in &s.keys {
+                // The keys that the input is sorted by are shown without their direction.
+                let mut presorted: Vec<String> = Vec::with_capacity(s.presorted);
+                for (i, k) in s.keys.iter().enumerate() {
                     items.push(sort_key_text(st, k, sc_up)?);
+                    if i < s.presorted {
+                        let bare = if let ExprKind::Collate(c) = &k.expr.kind { &c.arg } else { &k.expr };
+                        presorted.push(key_text(st, bare, sc_up)?);
+                    }
                 }
-                let presorted: Vec<String> = items.iter().take(s.presorted).cloned().collect();
                 props.push(prop_list("Sort Key", items));
                 if !presorted.is_empty() {
-                    // PG shows the expressions alone, without the direction.
-                    let mut keys = Vec::with_capacity(presorted.len());
-                    for k in s.keys.iter().take(s.presorted) {
-                        keys.push(render_one(st, &k.expr, sc_up)?);
-                    }
-                    props.push(prop_list("Presorted Key", keys));
+                    props.push(prop_list("Presorted Key", presorted));
                 }
             }
+            push_filter(st, &mut props, "Filter", None, pend_all, sc_up)?;
+        }
+        NodeKind::Append(a) if !a.merge.is_empty() => {
+            let items = a.merge.iter().map(|k| sort_key_text(st, k, sc_up)).collect::<Result<Vec<_>>>()?;
+            props.push(prop_list("Sort Key", items));
             push_filter(st, &mut props, "Filter", None, pend_all, sc_up)?;
         }
         NodeKind::Distinct(d) => {
@@ -1933,7 +1965,7 @@ mod tests {
         assert_eq!(node_label(&seq("t", "x"), false).unwrap(), "Seq Scan on t x");
         assert_eq!(node_label(&seq("t", "t"), true).unwrap(), "Seq Scan on public.t");
         assert_eq!(node_label(&seq("Weird Name", "Weird Name"), false).unwrap(), "Seq Scan on \"Weird Name\"");
-        let values = PlanNode::new(NodeKind::ValuesScan(ValuesScan { rows: Vec::new(), filter: None }), Vec::new());
+        let values = PlanNode::new(NodeKind::ValuesScan(ValuesScan::new(Vec::new(), None)), Vec::new());
         assert_eq!(node_label(&values, false).unwrap(), "Values Scan on \"*VALUES*\"");
     }
 
@@ -1976,7 +2008,7 @@ mod tests {
 
     #[test]
     fn set_op_and_result_labels() {
-        let set_op = SetOpNode { cmd: SetOpCmd::IntersectAll, left: seq("t", "t"), right: seq("u", "u"), collations: vec![0] };
+        let set_op = SetOpNode { cmd: SetOpCmd::IntersectAll, sorted: false, left: seq("t", "t"), right: seq("u", "u"), collations: vec![0] };
         let node = PlanNode::new(NodeKind::SetOp(Box::new(set_op)), Vec::new());
         assert_eq!(node_label(&node, false).unwrap(), "HashSetOp Intersect All");
         let result = ResultNode { exprs: Vec::new(), one_time_filter: None, unscanned: Vec::new() };

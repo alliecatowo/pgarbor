@@ -47,7 +47,7 @@ fn estimate(path: &Path) -> Estimate {
 
 impl Problem {
     /// The sort key for `key` over the rows of `relids`, by the first column named that has these values.
-    fn sort_key(&mut self, st: &PlannerState, key: &Key, relids: Relids) -> Result<SortKeySpec> {
+    pub fn sort_key(&mut self, st: &PlannerState, key: &Key, relids: Relids) -> Result<SortKeySpec> {
         let class = self.classes.get(key.class).clone();
         let named: Vec<(u32, i16)> = self.columns_of(relids).collect();
         let place = |e: &BoundExpr| match &pgarbor_sql::predicate::strip_relabel(e).kind {
@@ -73,7 +73,7 @@ impl Problem {
     }
 }
 
-impl Search<'_> {
+impl Search {
     /// The plan for `path`.
     pub fn make(&mut self, st: &mut PlannerState, path: &Path) -> Result<PlanNode> {
         pgarbor_common::stack::check()?;
@@ -88,6 +88,7 @@ impl Search<'_> {
                 Ok(node)
             }
             What::Plan(node) => Ok(node.as_ref().clone()),
+            What::Upper(path) => path.build(st),
             What::Nothing => self.no_rows(st, path),
             What::Kept(input) => {
                 let input = self.make(st, input)?;
@@ -325,7 +326,7 @@ fn sort(st: &PlannerState, input: PlanNode, keys: Vec<SortKeySpec>) -> PlanNode 
     let cost = crate::join_cost::Input::of(&input).sorted(st.ctx.options.work_mem).cost;
     let est = Estimate { startup_cost: cost.startup, total_cost: cost.total, ..input.est };
     let (out, vars) = (input.out.clone(), input.vars.clone());
-    let mut node = st.new_node(NodeKind::Sort(Box::new(SortNode { presorted: 0, input, keys: keys.clone(), limit: None })), out);
+    let mut node = st.new_node(NodeKind::Sort(Box::new(SortNode { input, keys: keys.clone(), limit: None, presorted: 0 })), out);
     (node.vars, node.ordering, node.est) = (vars, keys, est);
     node
 }

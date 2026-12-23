@@ -125,6 +125,8 @@ pub enum PropValue {
     List(Vec<String>),
     Int(i64),
     Bool(bool),
+    /// Properties under a name of their own, in the formats that nest.
+    Group(Vec<Prop>),
 }
 
 /// One EXPLAIN property line of a node (`Filter: (a = 1)`, `Index Cond: (a = 1)`, `Sort Key: b, a DESC`,
@@ -291,8 +293,9 @@ impl PlanNode {
             | NodeKind::CteScan(_)
             | NodeKind::WorkTableScan(_)
             | NodeKind::TransitionScan(_)
-            | NodeKind::Sort(_)
             | NodeKind::Materialize(_) => true,
+            NodeKind::Sort(sort) => sort.presorted == 0,
+            NodeKind::Append(append) if !append.merge.is_empty() => false,
             // PostgreSQL's scan of JSON_TABLE and XMLTABLE (`TableFuncScan`) cannot go back.
             NodeKind::FunctionScan(scan) => !scan.funcs.iter().any(|f| match &f.expr.kind {
                 ExprKind::JsonTable(_) => true,
@@ -803,6 +806,14 @@ pub struct VirtualScan {
 pub struct ValuesScan {
     pub rows: Vec<Vec<BoundExpr>>,
     pub filter: Option<BoundExpr>,
+    /// `*VALUES*`, or that with a number where the plan has several.
+    pub alias: String,
+}
+
+impl ValuesScan {
+    pub fn new(rows: Vec<Vec<BoundExpr>>, filter: Option<BoundExpr>) -> ValuesScan {
+        ValuesScan { rows, filter, alias: "*VALUES*".to_string() }
+    }
 }
 
 /// Rows of a transition table of the running trigger function (amendment
@@ -1161,6 +1172,8 @@ impl SortKeySpec {
 
 /// Sort. Output = input rows ordered by `keys` (stable not required). `limit`: if Some(n) only the
 /// first n rows after sorting (offset already added) are needed (top-N heap sort allowed).
+/// With `presorted` above 0 the input already has the order of that many of the first keys, and the rows
+/// that are equal on these are sorted batch by batch (`Incremental Sort`). It is less than `keys.len()`.
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
 pub struct SortNode {
@@ -1228,17 +1241,22 @@ pub enum SetOpCmd {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SetOpNode {
     pub cmd: SetOpCmd,
+    /// Both inputs are sorted on all columns, ascending with NULLs last, and are merged (`SetOp`); the output then has
+    /// that order. Without it the right side is hashed (`HashSetOp`).
+    pub sorted: bool,
     pub left: PlanNode,
     pub right: PlanNode,
     /// `BoundExpr::collation` of each column.
     pub collations: Vec<Oid>,
 }
 
-/// Append (UNION ALL): all children produce the same slot types; rows are emitted child by child.
+/// Append (UNION ALL): all children produce the same slot types; rows are emitted child by child. With `merge` keys,
+/// each child is sorted by them and so is the output (`Merge Append`). The keys are over the output row.
 // CONTRACT
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct AppendNode {
     pub children: Vec<PlanNode>,
+    pub merge: Vec<SortKeySpec>,
     /// Planner scratch: the range entries whose rows the children have together (PG `apprelids`). None for `UNION`.
     pub rels: Vec<u32>,
     /// How the executor finds the children it can leave out.

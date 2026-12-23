@@ -63,6 +63,8 @@ pub(crate) struct Entry {
     pub rows: f64,
     /// Its plan, if it is not a table with a choice of ways to read it.
     pub node: Option<crate::plan::PlanNode>,
+    /// The other ways to read it, each in an order that this plan does not have.
+    pub others: Vec<std::rc::Rc<crate::paths::Path>>,
 }
 
 impl Entry {
@@ -241,6 +243,9 @@ pub(crate) struct Problem {
     pub base: Relids,
     pub outer: Relids,
     pub specials: Vec<Special>,
+    /// Outer joins below a condition that reads what they make NULL: no join that has them on its right side goes below
+    /// such a condition, which would then take rows that the join has to keep.
+    pub fixed: Relids,
     pub clauses: Vec<Clause>,
     /// Parts of the FROM clause whose rows are not made NULL by a join within: where a constant is the same for all.
     pub domains: Vec<Relids>,
@@ -497,6 +502,12 @@ impl Problem {
             }
             special = Some(found);
         }
+        if items[i].kind.is_none() {
+            let named = quals.iter().fold(Relids::EMPTY, |all, q| all.or(self.relids(q)));
+            for below in self.specials.iter().filter(|s| s.id != 0 && scope.has(s.id) && named.meets(s.right)) {
+                self.fixed = self.fixed.with(below.id);
+            }
+        }
         for q in quals {
             let place = Place {
                 item: i,
@@ -649,6 +660,7 @@ impl Problem {
             }
             if right.meets(other.right) {
                 let other_half = matches!(other.kind, Kind::Semi | Kind::Anti);
+                let stuck = stuck || self.fixed.has(other.id);
                 if named.meets(other.right) || !named.meets(other.min_left) || stuck || half || other_half || !other.strict {
                     min_right = min_right.or(whole);
                 } else if kind == Kind::Left && other.kind == Kind::Left {

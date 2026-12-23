@@ -109,6 +109,13 @@ fn from_part(plan: &LogicalPlan) -> &LogicalPlan {
     match &plan.node {
         LogicalNode::Sort(s) => from_part(&s.input),
         LogicalNode::LockRows(l) => from_part(&l.input),
+        // The steps of a query level name the columns of its scans.
+        LogicalNode::Project(p) => from_part(&p.input),
+        LogicalNode::Window(w) => from_part(&w.input),
+        LogicalNode::Aggregate(a) => from_part(&a.input),
+        LogicalNode::Distinct(d) => from_part(&d.input),
+        LogicalNode::Limit(l) => from_part(&l.input),
+        LogicalNode::BindCtes(b) => from_part(&b.input),
         _ => plan,
     }
 }

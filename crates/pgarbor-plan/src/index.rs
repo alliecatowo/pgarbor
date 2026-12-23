@@ -77,10 +77,11 @@ use crate::plan::{
 };
 use crate::qual_order::{in_order, may_go_first};
 use crate::relstats::RelEstimate;
-use crate::scan_cost::{self, Cost, SortSize};
+use crate::scan_cost::{self, Cost};
 use crate::simplify::{make_and, simplify_expr, split_conjuncts};
 use crate::tid;
-use crate::wanted::{self, Then, Wanted, Ways};
+use crate::paths;
+use crate::wanted::Wanted;
 
 /// Cost constants (PG `costsize.c` defaults, see the `cost` module docs).
 const CPU_TUPLE_COST: f64 = 0.01;
@@ -1449,7 +1450,7 @@ pub fn choose_scan(st: &mut PlannerState, scan: &LogicalScan, wanted: &Wanted) -
 
 /// The first row in the order `keys`, if an index has it (PG `build_minmax_path`).
 pub(crate) fn first_in_order(st: &mut PlannerState, scan: &LogicalScan, keys: Vec<SortKeySpec>) -> Result<Option<PlanNode>> {
-    choose(st, scan, &Wanted { keys, then: Then::First, ..Wanted::default() })
+    choose(st, scan, &Wanted { keys, first: true, ..Wanted::default() })
 }
 
 /// A btree index that can serve one scan.
@@ -1647,7 +1648,7 @@ enum Way<'c> {
     Tid(TidSearch),
 }
 
-/// The best way to read the table for what is `wanted` of its rows, `None` if there is none.
+/// The cheapest way to read the table for what is `wanted` of its rows, `None` if there is none.
 fn best_way<'c>(
     options: &PlanOptions,
     scan: &LogicalScan,
@@ -1659,38 +1660,37 @@ fn best_way<'c>(
     tids: Vec<TidSearch>,
 ) -> Option<Way<'c>> {
     let quals = &scan.quals;
-    let mut ways = Ways::new(wanted.share().wants_first_rows());
-    let unordered = |on: bool, cost: Cost, way: Way<'c>| wanted::Way { disabled: u32::from(!on), cost, order: Vec::new(), way };
+    let rows = rel.rows(quals);
+    let mut best: Option<(u32, Cost, Way<'c>)> = None;
+    let mut offer = |on: bool, cost: Cost, ordered: bool, way: Way<'c>| {
+        let disabled = u32::from(!on);
+        let wins = |(old_disabled, old, _): &(u32, Cost, Way<'c>)| match wanted.first {
+            // Only the part up to the first row counts.
+            true => disabled.cmp(old_disabled).then(cost.part(1.0 / rows).total_cmp(&old.part(1.0 / rows))).is_lt(),
+            false => paths::replaces((disabled, cost), (*old_disabled, *old)),
+        };
+        if (ordered || !wanted.first) && best.as_ref().is_none_or(wins) {
+            best = Some((disabled, cost, way));
+        }
+    };
     for tid in tids {
-        ways.add(unordered(options.enable_tidscan, scan_cost::tid_scan(rel, &tid, quals), Way::Tid(tid)));
+        offer(options.enable_tidscan, scan_cost::tid_scan(rel, &tid, quals), false, Way::Tid(tid));
     }
     if wanted.loops.is_none() {
-        ways.add(unordered(options.enable_seqscan, scan_cost::sequential(rel, quals), Way::Seq));
+        offer(options.enable_seqscan, scan_cost::sequential(rel, quals), false, Way::Seq);
     }
     for (i, c) in all.iter().enumerate() {
         let search = scan_cost::btree_search(rel, c.idx, &c.predicate, c.m.as_ref());
         let cost = scan_cost::index_scan(rel, &search, c.left(quals), c.only.is_some());
-        let mut order = Vec::new();
-        if c.ordered {
-            order.extend(c.ordering.iter().take(wanted.keys.len()).cloned());
-        }
-        ways.add(wanted::Way { order, ..unordered(options.enable_indexscan, cost, Way::Index(i)) });
+        offer(options.enable_indexscan, cost, c.ordered, Way::Index(i));
     }
     for (i, (d, only)) in direct.iter().enumerate() {
-        let order = if d.search.order_by.is_empty() { Vec::new() } else { wanted.keys.clone() };
-        let cost = direct_cost(rel, d, only.is_some());
-        ways.add(wanted::Way { order, ..unordered(options.enable_indexscan, cost, Way::Direct(i)) });
+        offer(options.enable_indexscan, direct_cost(rel, d, only.is_some()), !d.search.order_by.is_empty(), Way::Direct(i));
     }
     if let Some(path) = bitmap {
-        ways.add(unordered(options.enable_bitmapscan, path.heap_cost(rel, quals), Way::Bitmap(path)));
+        offer(options.enable_bitmapscan, path.heap_cost(rel, quals), false, Way::Bitmap(path));
     }
-    let rows = rel.rows(quals);
-    let groups = match &wanted.then {
-        Then::Group(g) => rel.groups(&g.attnums, rows),
-        _ => 1.0,
-    };
-    let size = SortSize { rows, width: rel.width(scan.reads.as_ref().map(|r| r.columns.as_slice())), kept: None, memory: options.work_mem };
-    ways.best(wanted, size, groups, !options.enable_sort)
+    best.map(|(_, _, way)| way)
 }
 
 /// The conditions of `scan` that may be evaluated before its row security conditions.
@@ -1813,7 +1813,7 @@ fn choose(st: &mut PlannerState, scan: &LogicalScan, wanted: &Wanted) -> Result<
     let quals = &scan.quals;
 
     // Nothing but an index will do.
-    let only_index = wanted.then == Then::First;
+    let only_index = wanted.first;
     if only_index && (is_virtual || matches!(scan.source, ScanSource::Sample { .. })) {
         return Ok(None);
     }
@@ -2112,6 +2112,17 @@ mod tests {
         )
     }
 
+    /// The query level that is nothing but `scan`.
+    fn plan_of(scan: LogicalScan) -> crate::logical::LogicalPlan {
+        let types: Vec<TypeId> = match &scan.source {
+            ScanSource::Table { table, .. } => table.col_types.clone(),
+            _ => Vec::new(),
+        };
+        let vars: Vec<BoundExpr> = types.iter().zip(1i16..).map(|(ty, attnum)| col(attnum, *ty)).collect();
+        let out = types.iter().map(|ty| OutCol { name: String::new(), ty: *ty }).collect();
+        crate::logical::LogicalPlan { rels: vec![scan.rt_index], node: crate::logical::LogicalNode::Scan(Box::new(scan)), vars, out, level: 0 }
+    }
+
     fn table_scan(tbl: Oid, quals: Vec<BoundExpr>) -> LogicalScan {
         LogicalScan {
             rt_index: 1,
@@ -2267,7 +2278,12 @@ mod tests {
             using_op: None,
         }];
         let scan = table_scan(tbl, Vec::new());
-        let node = choose_scan(&mut st, &scan, &Wanted { keys: wanted, ..Wanted::some(Share { limit: Some(RowCount::Known(10.0)), ..Share::default() }) })?;
+        let goal = paths::Goal { order: wanted.clone(), ..paths::Goal::part(10.0) };
+        let rel = crate::upper::paths(&mut st, &plan_of(scan), goal)?;
+        let Some(first) = rel.sorted(&wanted, true).cloned() else {
+            return Err(PgError::internal("expected a scan in this order"));
+        };
+        let node = first.build(&mut st)?;
         let s = index_scan_of(&node)?;
         assert_eq!(s.direction, ScanDirection::Backward);
         assert!(s.filter.is_none());

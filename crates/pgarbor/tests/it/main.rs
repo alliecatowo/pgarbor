@@ -83,6 +83,7 @@ mod index_only_scan;
 mod index_paths;
 mod join_methods;
 mod partition_pruning;
+mod plan_paths;
 mod unread_outputs;
 mod pretty_viewdef;
 mod stored_definitions;

@@ -25,13 +25,14 @@ use std::collections::{HashMap, HashSet};
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_plan::explain_fmt::ScanCounters;
 use pgarbor_plan::plan::{DistinctNode, DistinctStrategy, PlanNode, SetOpCmd, SetOpNode};
+use pgarbor_sql::ir::BoundExpr;
 use pgarbor_types::compare::cmp_sort;
 use pgarbor_types::{oids, Datum, TypeId};
 
 use crate::build::BuildCtx;
 use crate::hash_memory::HashMemory;
 use crate::runtime::{Executor, Row, RowSource};
-use crate::sortutil::row_key_bytes;
+use crate::sortutil::{compare_keys, row_key_bytes, SortKeyRt};
 use pgarbor_types::compare::{has_equality_key, not_distinct};
 use pgarbor_types::text::collate::with_collation;
 
@@ -245,6 +246,90 @@ impl RowSource for SetOpOp {
     }
 }
 
+/// One sorted input of a [`MergedSetOp`].
+struct SortedSide {
+    input: Box<dyn RowSource>,
+    /// The row after those that were counted.
+    next: Option<Row>,
+    started: bool,
+}
+
+impl SortedSide {
+    fn new(input: Box<dyn RowSource>) -> SortedSide {
+        SortedSide { input, next: None, started: false }
+    }
+
+    fn peek(&mut self, ex: &mut Executor) -> Result<Option<&Row>> {
+        if !self.started {
+            self.started = true;
+            self.next = self.input.next(ex)?;
+        }
+        Ok(self.next.as_ref())
+    }
+
+    /// Go past the rows that are equal to `row`, and count them.
+    fn count(&mut self, ex: &mut Executor, keys: &[SortKeyRt], row: &Row, counter: &mut u32) -> Result<u64> {
+        let mut n = 0;
+        while let Some(next) = self.peek(ex)? {
+            if compare_keys(ex, keys, next, row)? != Ordering::Equal {
+                break;
+            }
+            ex.tick(counter)?;
+            n += 1;
+            self.next = self.input.next(ex)?;
+        }
+        Ok(n)
+    }
+}
+
+/// INTERSECT / EXCEPT [ALL] of inputs that are sorted on all columns (PG `setop_retrieve_sorted`).
+struct MergedSetOp {
+    cmd: SetOpCmd,
+    sides: [SortedSide; 2],
+    /// One for each column, so that a row is its own key.
+    keys: Vec<SortKeyRt>,
+    /// A row, and how often it is still to be returned.
+    row: Row,
+    copies: u64,
+    counter: u32,
+}
+
+impl RowSource for MergedSetOp {
+    fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
+        while self.copies == 0 {
+            let [left, right] = &mut self.sides;
+            let Some(row) = left.peek(ex)?.cloned() else { return Ok(None) };
+            let of_left = left.count(ex, &self.keys, &row, &mut self.counter)?;
+            while let Some(other) = right.peek(ex)? {
+                if compare_keys(ex, &self.keys, other, &row)? != Ordering::Less {
+                    break;
+                }
+                ex.tick(&mut self.counter)?;
+                right.next = right.input.next(ex)?;
+            }
+            let of_right = right.count(ex, &self.keys, &row, &mut self.counter)?;
+            self.copies = match self.cmd {
+                SetOpCmd::Intersect => u64::from(of_right > 0),
+                SetOpCmd::IntersectAll => of_left.min(of_right),
+                SetOpCmd::Except => u64::from(of_right == 0),
+                SetOpCmd::ExceptAll => of_left.saturating_sub(of_right),
+            };
+            self.row = row;
+        }
+        self.copies -= 1;
+        Ok(Some(self.row.clone()))
+    }
+
+    fn rescan(&mut self, ex: &mut Executor, params: &[Datum]) -> Result<()> {
+        for side in &mut self.sides {
+            side.input.rescan(ex, params)?;
+            (side.next, side.started) = (None, false);
+        }
+        self.copies = 0;
+        Ok(())
+    }
+}
+
 /// Build a `Distinct` operator (module docs). Key slots are validated against the input width.
 pub fn build_distinct(node: &PlanNode, n: &DistinctNode, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
     let _ = node;
@@ -290,6 +375,18 @@ pub fn build_setop(node: &PlanNode, n: &SetOpNode, b: &mut BuildCtx) -> Result<B
     let slots: Vec<usize> = (0..width).collect();
     let left = b.child(&n.left)?;
     let right = b.child(&n.right)?;
+    if n.sorted {
+        let key = |(i, ty): (usize, &TypeId)| SortKeyRt {
+            expr: BoundExpr::input_ref(i as u32, *ty),
+            ty: *ty,
+            collation: n.collations.get(i).copied().unwrap_or(0),
+            descending: false,
+            nulls_first: false,
+            using_op: None,
+        };
+        let keys = types.iter().enumerate().map(key).collect();
+        return Ok(Box::new(MergedSetOp { cmd: n.cmd, sides: [SortedSide::new(left), SortedSide::new(right)], keys, row: Vec::new(), copies: 0, counter: 0 }));
+    }
     Ok(Box::new(SetOpOp {
         cmd: n.cmd,
         left,

@@ -12,6 +12,8 @@
 //! `tableoid` becomes the member's OID, and the rowid slot (UPDATE/DELETE targets) carries
 //! `ROW(member oid, rowid)` for members other than the parent itself (`pgarbor_exec::dml_inherit`
 //! decodes it).
+use std::rc::Rc;
+
 use pgarbor_catalog::model::constraint::ConstraintKind;
 use pgarbor_catalog::model::Relation;
 use pgarbor_catalog::CatalogSnapshot;
@@ -32,7 +34,10 @@ use crate::planner::rowid_slot;
 use crate::proof;
 use crate::prune;
 use crate::simplify::split_conjuncts;
-use crate::wanted::Wanted;
+use crate::append::{Input, Shape};
+use crate::paths::{Goal, Path, Rel};
+use crate::plan::{ScanDirection, SortKeySpec};
+use crate::wanted::{Equal, Wanted};
 
 /// Parent attnum -> member attnum (by column name), `None` for dropped parent columns.
 pub fn attribute_map(parent: &Relation, member: &Relation) -> Vec<Option<i16>> {
@@ -313,32 +318,26 @@ fn members_and_conditions(st: &mut PlannerState, scan: &LogicalScan, parent: &Ta
     Ok((members, quals))
 }
 
-/// Plan the scan of an inheritance tree (module docs).
-/// `loops` is how often the scan is repeated as a look-up with the values of an outer row ([`Wanted::loops`]).
-pub fn plan_inherited_scan(
-    st: &mut PlannerState,
-    lp: &LogicalPlan,
-    scan: &LogicalScan,
-    parent: &TableRef,
-    loops: Option<f64>,
-) -> Result<PlanNode> {
+/// The ways to scan an inheritance tree (module docs).
+pub(crate) fn scan_paths(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan, parent: &TableRef, goal: &Goal, equal: Rc<Equal>) -> Result<Rel> {
     let snap = st.ctx.env.snapshot().clone();
     let (tree, quals) = members_and_conditions(st, scan, parent)?;
     let mut leaves = Vec::new();
     Member::leaves(&tree, &mut leaves, &snap);
-    let mut children: Vec<PlanNode> = Vec::with_capacity(leaves.len());
+    let whole = Rc::new((lp.clone(), scan.clone(), parent.clone()));
+    let mut inputs = Vec::with_capacity(leaves.len());
     for member in leaves {
-        children.push(plan_member(st, lp, scan, parent, member, loops)?);
+        inputs.push(member_paths(st, &whole, member, goal, &equal)?);
     }
     let (vars, out) = layout(lp, scan);
-    if children.is_empty() {
+    if inputs.is_empty() {
         crate::unscanned::require_scan(st, parent);
         let mut node = no_rows(st, vars, out);
         // A partitioned table without partitions has no scan, but is still read.
         if let NodeKind::Result(result) = &mut node.kind {
             result.unscanned = vec![UnscannedRelation { table: parent.clone(), is_virtual: false }];
         }
-        return Ok(node);
+        return Ok(Rel::of_node(st, node, equal));
     }
     if let Some(rel) = snap.relation(parent.oid) {
         if let Some(key) = rel.partition_key.as_ref().filter(|k| k.columns.iter().all(|a| *a > 0)) {
@@ -348,12 +347,52 @@ pub fn plan_inherited_scan(
             }
         }
     }
-    let prune = prune_tree_of(st, scan.rt_index, parent, &quals, &tree)?;
-    let mut node = append(st, children, vec![scan.rt_index], vars, out)?;
-    if let NodeKind::Append(a) = &mut node.kind {
-        a.prune = prune;
+    let prune = if inputs.len() > 1 { prune_tree_of(st, scan.rt_index, parent, &quals, &tree)? } else { None };
+    let rel = crate::append::paths(st, &inputs, goal, Shape { vars, out, rels: vec![scan.rt_index], prune })?;
+    Ok(rel.with_equal(equal))
+}
+
+/// The ways to scan one member that are of use for `goal`. The rows have the columns of the parent, and so their orders are
+/// in its terms.
+fn member_paths(
+    st: &mut PlannerState,
+    whole: &Rc<(LogicalPlan, LogicalScan, TableRef)>,
+    member: &Member,
+    goal: &Goal,
+    equal: &Rc<Equal>,
+) -> Result<Input> {
+    let scan = member_scan(st, &whole.1, &whole.2, member)?;
+    let key = |k: &SortKeySpec| member.columns.apply(k.expr.clone()).ok().map(|expr| SortKeySpec { expr, ..k.clone() });
+    let keys: Vec<SortKeySpec> = goal.order.iter().map_while(key).collect();
+    let in_member = Equal::of(&scan.quals);
+    let mut rel = Rel::new(goal.first_rows(), Rc::clone(equal));
+    let table = match &scan.source {
+        ScanSource::Table { table, .. } if !crate::planner::is_const_false(&scan.quals) => table.clone(),
+        _ => {
+            let node = plan_member(st, whole, member, Wanted { loops: goal.loops, ..Wanted::default() })?;
+            return Ok(Input { rel: Rel::of_node(st, node, Rc::clone(equal)), keys: Vec::new() });
+        }
+    };
+    let rows = cost::estimate_scan_rows(st, &scan)?;
+    let read = scan.reads.as_ref().map(|r| r.columns.as_slice());
+    let width = crate::relstats::RelEstimate::of(st, table.oid)?.map_or(0.0, |r| r.width(read));
+    for choice in index::choices(st, &scan, &table, &keys, goal.loops)? {
+        let order: Vec<SortKeySpec> = if goal.any_sequence {
+            in_member.leading_in_any_sequence(&choice.order, &keys).into_iter().map(|i| goal.order[i].clone()).collect()
+        } else {
+            goal.order[..in_member.leading(&choice.order, &keys)].to_vec()
+        };
+        if let index::Pick::Index(_, dir) = &choice.pick {
+            if order.is_empty() && (*dir == ScanDirection::Backward || !choice.narrows) {
+                continue;
+            }
+        }
+        let (whole, member) = (Rc::clone(whole), member.clone());
+        let wanted = Wanted { keys: keys.clone(), loops: goal.loops, pick: Some(choice.pick), ..Wanted::default() };
+        let path = Path::new(st, choice.cost, rows, width, move |st| plan_member(st, &whole, &member, wanted.clone()));
+        rel.add(Path { disabled: choice.disabled, order, ..path });
     }
-    Ok(node)
+    Ok(Input { rel, keys: goal.order[..keys.len()].to_vec() })
 }
 
 /// The run-time pruning of the `Append` over the members `tree` of a partitioned table, if there is something to do.
@@ -403,21 +442,15 @@ fn layout(lp: &LogicalPlan, scan: &LogicalScan) -> (Vec<BoundExpr>, Vec<OutCol>)
 }
 
 /// The scan of one member, projected to the columns of the table the query names.
-fn plan_member(
-    st: &mut PlannerState,
-    lp: &LogicalPlan,
-    scan: &LogicalScan,
-    parent: &TableRef,
-    member: &Member,
-    loops: Option<f64>,
-) -> Result<PlanNode> {
+fn plan_member(st: &mut PlannerState, whole: &(LogicalPlan, LogicalScan, TableRef), member: &Member, wanted: Wanted) -> Result<PlanNode> {
+    let (lp, scan, parent) = whole;
     let snap = st.ctx.env.snapshot().clone();
     let mrel = snap.relation(member.table).ok_or_else(|| PgError::internal(format!("could not open relation with OID {}", member.table)))?;
     let mscan = member_scan(st, scan, parent, member)?;
     let identity = lp.vars.last().is_some_and(|e| matches!(&e.kind, ExprKind::Column(c) if c.attnum == -6));
     let shown = lp.vars.len() - usize::from(identity);
     let width = shown.saturating_sub(scan.system.len());
-    let mut node = index::choose_scan(st, &mscan, &Wanted { loops, ..Wanted::default() })?;
+    let mut node = index::choose_scan(st, &mscan, &wanted)?;
     narrow::set_scan_width(st, &mut node, member.table, &mscan)?;
     let ty = |c: &pgarbor_catalog::model::Column| if c.dropped { TypeId::of(0) } else { c.type_id };
     node.vars = mrel.columns.iter().map(|c| BoundExpr::column(0, member.rt, c.attnum, ty(c))).collect();
@@ -473,7 +506,7 @@ pub(crate) fn append(st: &PlannerState, mut children: Vec<PlanNode>, rels: Vec<u
     let rows: f64 = ests.iter().map(|e| e.rows).sum();
     let width = ests.iter().map(|e| e.width).max().unwrap_or_default();
     let est = cost::cost_node("append", rows, width, &ests)?;
-    let mut node = st.new_node(NodeKind::Append(AppendNode { children, rels, prune: None, removed: 0 }), out);
+    let mut node = st.new_node(NodeKind::Append(AppendNode { children, rels, ..AppendNode::default() }), out);
     node.vars = vars;
     node.est = est;
     Ok(node)

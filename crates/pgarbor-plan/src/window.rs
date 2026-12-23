@@ -12,7 +12,7 @@
 //! single Sort can serve several windows.
 //! Output `vars = input.vars ++ funcs`.
 //!
-//! ## Physical (`plan_window`)
+//! ## Physical (`window_paths`)
 //! * Required input order = `partition_by` (asc, nulls last) then `order_by`. If the child's `ordering`
 //!   already satisfies it (prefix match incl. direction), no Sort; otherwise add `Sort`.
 //! * Produce `WindowAggNode { partition_by, order_by, frame, window_name, funcs: WindowCall.. }`
@@ -22,21 +22,26 @@
 //! * `ordering` of the node = its input order.
 use pgarbor_catalog::{index_am, CatalogEnv};
 use pgarbor_common::{PgError, Result, SqlState};
-use pgarbor_types::cast::CastStep;
+use std::rc::Rc;
+
+use std::cmp::Reverse;
 use pgarbor_sql::ir::{
     BoundExpr, BoundSelect, DistinctSpec, ExprKind, FrameBound, FrameExclusion, FrameUnits, OpExpr, OpRef, SortExpr, SortKey,
     WindowDef, WindowFunc,
 };
-use std::cmp::Reverse;
+use pgarbor_sql::predicate::strip_relabel;
+use crate::wanted::Equal;
+use pgarbor_types::Datum;
 
 use crate::context::PlannerState;
 use crate::subplan;
 use crate::plan::JoinType;
 use crate::logical::{LogicalNode, LogicalPlan, LogicalProject, LogicalWindow};
 use crate::build::append_columns;
-use crate::plan::{FrameSpec, NodeKind, OutCol, PlanNode, SortKeySpec, SortNode, WindowAggNode, WindowCall};
-use crate::wanted::Wanted;
-use crate::{planner, sort_limit};
+use crate::plan::{FrameSpec, NodeKind, OutCol, PlanNode, SortKeySpec, WindowAggNode, WindowCall};
+use crate::cost::{CPU_OPERATOR_COST, CPU_TUPLE_COST};
+use crate::paths::{Goal, Path, Rel};
+use crate::scan_cost::Cost;
 
 /// Sort key of a PARTITION BY expression: ascending, NULLS LAST (PG's partition clause defaults).
 fn partition_key(expr: &BoundExpr) -> SortKeySpec {
@@ -67,7 +72,7 @@ fn required_keys(partition_by: &[BoundExpr], order_by: &[SortKeySpec], equal: &E
     for p in partition_by {
         if !equal.redundant(p, &keys) {
             // PG `transformGroupClause`: a partition key also named by `ORDER BY` sorts as it does there.
-            let ordered = order_by.iter().find(|k| stored(&k.expr) == stored(p));
+            let ordered = order_by.iter().find(|k| strip_relabel(&k.expr) == strip_relabel(p));
             keys.push(ordered.cloned().unwrap_or_else(|| partition_key(p)));
         }
     }
@@ -203,80 +208,6 @@ fn sort_group_refs<'a>(sel: &'a BoundSelect, order_by: &[SortKey]) -> Vec<&'a Bo
         }
     }
     seen
-}
-
-/// The conditions that hold for every row of `plan` (the conjuncts of its scans, filters and inner joins).
-fn row_conditions<'a>(plan: &'a LogicalPlan, out: &mut Vec<&'a BoundExpr>) {
-    match &plan.node {
-        LogicalNode::Scan(scan) => out.extend(scan.quals.iter()),
-        LogicalNode::Filter(filter) => {
-            out.extend(filter.quals.iter());
-            row_conditions(&filter.input, out);
-        }
-        LogicalNode::Join(join) if join.join_type == JoinType::Inner => {
-            out.extend(join.quals.iter());
-            row_conditions(&join.left, out);
-            row_conditions(&join.right, out);
-        }
-        LogicalNode::Window(window) => row_conditions(&window.input, out),
-        // The computed keys are added by a projection, which keeps the columns below as they are.
-        LogicalNode::Project(project) => row_conditions(&project.input, out),
-        LogicalNode::Sort(sort) => row_conditions(&sort.input, out),
-        _ => {}
-    }
-}
-
-/// `e` without the casts around it that leave the value as it is stored.
-fn stored(e: &BoundExpr) -> &BoundExpr {
-    match &e.kind {
-        ExprKind::Cast(c) if c.plan.steps.iter().all(|s| matches!(s, CastStep::Relabel)) => stored(&c.arg),
-        _ => e,
-    }
-}
-
-/// Expressions known to be equal in every input row, and whether they equal a constant (PG's equivalence
-/// classes, as far as they make a sort key of a window redundant).
-#[derive(Default)]
-struct Equal(Vec<(Vec<BoundExpr>, bool)>);
-
-impl Equal {
-    fn of(plan: &LogicalPlan) -> Equal {
-        const EQUAL: i16 = 3;
-        let mut conditions = Vec::new();
-        row_conditions(plan, &mut conditions);
-        let constant = |e: &BoundExpr| matches!(e.kind, ExprKind::Const(_) | ExprKind::Param(_));
-        let mut equal = Equal::default();
-        for q in conditions {
-            let ExprKind::Op(o) = &q.kind else { continue };
-            let [left, right] = o.args.as_slice() else { continue };
-            if index_am::btree_strategy(o.op.op) != Some(EQUAL) {
-                continue;
-            }
-            let fixed = constant(left) || constant(right);
-            let mut members: Vec<BoundExpr> = [left, right].into_iter().filter(|e| !constant(e)).map(|e| stored(e).clone()).collect();
-            let mut has_constant = fixed;
-            equal.0.retain(|(class, class_constant)| {
-                let joins = class.iter().any(|m| members.contains(m));
-                if joins {
-                    has_constant |= class_constant;
-                    members.extend(class.iter().cloned());
-                }
-                !joins
-            });
-            equal.0.push((members, has_constant));
-        }
-        equal
-    }
-
-    /// Whether rows sorted by `before` are sorted by `e` as well (PG `pathkey_is_redundant`).
-    fn redundant(&self, e: &BoundExpr, before: &[SortKeySpec]) -> bool {
-        let e = stored(e);
-        matches!(e.kind, ExprKind::Const(_))
-            || before.iter().any(|k| stored(&k.expr) == e)
-            || self.0.iter().any(|(class, constant)| {
-                class.contains(e) && (*constant || before.iter().any(|k| class.contains(stored(&k.expr))))
-            })
-    }
 }
 
 /// Stack windows over `input` (module docs).
@@ -560,106 +491,181 @@ fn constant_offset(st: &mut PlannerState, bound: &FrameBound) -> Result<FrameBou
     })
 }
 
-/// How many of the first `required` keys rows in the order `have` are sorted by.
-pub(crate) fn sorted_prefix(have: &[SortKeySpec], required: &[SortKeySpec]) -> Result<usize> {
-    for n in (1..=required.len().min(have.len())).rev() {
-        if required.get(..n).map_or(Ok(false), |prefix| sort_limit::ordering_satisfies(have, prefix))? {
-            return Ok(n);
-        }
+/// The paths of a `LogicalWindow` (PG `create_one_window_path`).
+pub(crate) fn window_paths(st: &mut PlannerState, lp: &LogicalPlan, w: &LogicalWindow, goal: Goal) -> Result<Rel> {
+    // Required input order: partition keys then ORDER BY keys. Sort only when the input does not
+    // already provide it.
+    let wanted = required_keys(&w.partition_by, &w.order_by, &Equal::in_rows_of(&w.input)).0;
+    let input = crate::upper::paths(st, &w.input, goal.ordered(wanted, false))?;
+    let (required, partition_by) = required_keys(&w.partition_by, &w.order_by, &input.equal);
+    let rows = input.cheapest()?.rows;
+    let per_row = |e: &BoundExpr| crate::qual_order::per_row(st.ctx.env, &st.subplans, e);
+    let mut work = (w.partition_by.len() + w.order_by.len()) as f64;
+    for f in &w.funcs {
+        let f = as_window_func(f)?;
+        work += 1.0 + f.args.iter().map(per_row).sum::<f64>() + f.filter.iter().map(|e| per_row(e)).sum::<f64>();
     }
-    Ok(0)
+    let run = (work * CPU_OPERATOR_COST + CPU_TUPLE_COST) * rows;
+    let read = rows_for_first(st, w, rows)?;
+    let width = f64::from(crate::cost::output_width(&lp.out));
+    let window = Rc::new(Window::of(w, partition_by));
+    let mut out = input.next();
+    for path in &input.paths {
+        let Some(sorted) = crate::upper::in_order(st, &w.input, &input, path, &required, None)? else { continue };
+        let total = sorted.cost.total + run;
+        let startup = sorted.cost.startup + (total - sorted.cost.startup) / rows.max(1.0) * (read - 1.0).max(0.0);
+        let window = Rc::clone(&window);
+        let keys = required.clone();
+        let made = sorted.above(st, Cost { startup, total }, move |st, input| {
+            let input = subplan::compute_keys(st, input, keys.iter().map(|k| &k.expr))?;
+            window.node(st, input)
+        });
+        out.add(Path { width, ..made });
+    }
+    Ok(out)
 }
 
-/// Physical plan of a `LogicalWindow`.
-pub fn plan_window(st: &mut PlannerState, w: &LogicalWindow) -> Result<PlanNode> {
-    // Required input order: partition keys then ORDER BY keys. Sort only when the child does not
-    // already provide it (PG `create_one_window_path`).
-    let (required, partition_by) = required_keys(&w.partition_by, &w.order_by, &Equal::of(&w.input));
-    st.wanted = Some(Wanted { keys: required.clone(), ..Wanted::default() });
-    let child = planner::plan_logical(st, &w.input)?;
-    let child = subplan::compute_keys(st, child, required.iter().map(|k| &k.expr))?;
-    let input = if sort_limit::ordering_satisfies(&child.ordering, &required)? {
-        child
-    } else {
-        let out = child.out.clone();
-        let vars = child.vars.clone();
-        let presorted = if st.ctx.options.enable_incremental_sort { sorted_prefix(&child.ordering, &required)? } else { 0 };
-        let mut sort = st.new_node(
-            NodeKind::Sort(Box::new(SortNode { input: child, presorted, keys: required.clone(), limit: None })),
-            out,
-        );
-        sort.vars = vars;
-        sort.ordering = required;
-        sort
+/// Rows of the input that are read before the first row of the window comes out (PG `get_windowclause_startup_tuples`).
+fn rows_for_first(st: &PlannerState, w: &LogicalWindow, rows: f64) -> Result<f64> {
+    const GUESS: f64 = 0.333_333_333_333_333_3;
+    let of_partition = if w.partition_by.is_empty() { rows } else { rows / crate::join_size::groups(st, &w.input, &w.partition_by, rows)?.0 };
+    let peers = || -> Result<f64> {
+        let exprs: Vec<BoundExpr> = w.order_by.iter().map(|k| k.expr.clone()).collect();
+        Ok(of_partition / crate::join_size::groups(st, &w.input, &exprs, of_partition)?.0)
     };
-
-    let mut calls = Vec::with_capacity(w.funcs.len());
-    for f in &w.funcs {
-        calls.push(window_call(&subplan::process_parts_over(st, &input.vars, f.clone())?)?);
-    }
-    let mut out = input.out.clone();
-    for f in &w.funcs {
-        let wf = as_window_func(f)?;
-        out.push(OutCol { name: wf.name.clone(), ty: f.ty });
-    }
-    let mut vars = input.vars.clone();
-    vars.extend(w.funcs.iter().cloned());
-    let ordering = input.ordering.clone();
-
-    // PG `create_window_paths`: the topmost window checks what ends the ones below, as their rows are
-    // passed on to it.
-    let mut below = Vec::new();
-    if w.top {
-        let mut node = &w.input;
-        while let LogicalNode::Window(lower) = &node.node {
-            below.splice(0..0, lower.run_condition.iter().cloned());
-            node = &lower.input;
-        }
-    }
-    let mut condition = |conds: &[BoundExpr]| -> Result<Option<BoundExpr>> {
-        let mut all = Vec::with_capacity(conds.len());
-        for c in conds {
-            // The window function is the column computed here; only the value it is compared with is
-            // planned.
-            let mut c = c.clone();
-            if let ExprKind::Op(o) = &mut c.kind {
-                for arg in o.args.iter_mut().filter(|a| !matches!(a.kind, ExprKind::WindowFunc(_))) {
-                    *arg = subplan::process_parts_over(st, &vars, arg.clone())?;
-                }
+    let read = match &w.end {
+        FrameBound::UnboundedFollowing => of_partition,
+        FrameBound::CurrentRow if w.units == FrameUnits::Rows => 1.0,
+        FrameBound::CurrentRow if w.order_by.is_empty() => of_partition,
+        FrameBound::CurrentRow => peers()?,
+        FrameBound::Following(e) => {
+            let offset = match e.as_const() {
+                Some(Datum::Int8(n)) => Some(*n as f64),
+                Some(Datum::Int4(n)) => Some(f64::from(*n)),
+                Some(Datum::Int2(n)) => Some(f64::from(*n)),
+                _ => None,
+            };
+            match (w.units, offset) {
+                (FrameUnits::Rows, Some(n)) => n + 1.0,
+                (FrameUnits::Rows, None) => of_partition * GUESS,
+                (_, Some(n)) => peers()? * (n + 1.0),
+                (_, None) => of_partition * GUESS,
             }
-            all.push(c);
         }
-        Ok((!all.is_empty()).then(|| BoundExpr::and_all(all)))
+        _ => 1.0,
     };
-    let run_condition = condition(&w.run_condition)?;
-    let filter = condition(&below)?;
+    // Another row says that a partition has ended.
+    let more = f64::from(u8::from(!w.partition_by.is_empty() || !matches!(w.end, FrameBound::UnboundedFollowing)));
+    Ok(crate::relstats::clamp_rows(read + more).min(rows.max(1.0)))
+}
 
-    let start = frame_bound(st, &w.start)?;
-    let start = constant_offset(st, &start)?;
-    let end = frame_bound(st, &w.end)?;
-    let end = constant_offset(st, &end)?;
-    let node = WindowAggNode {
-        input,
-        partition_by,
-        order_by: w.order_by.clone(),
-        frame: FrameSpec {
+/// A [`LogicalWindow`] without its input.
+struct Window {
+    name: String,
+    partition_by: Vec<BoundExpr>,
+    order_by: Vec<SortKeySpec>,
+    units: FrameUnits,
+    start: FrameBound,
+    end: FrameBound,
+    exclusion: FrameExclusion,
+    frame_is_default: bool,
+    between: bool,
+    funcs: Vec<BoundExpr>,
+    run_condition: Vec<BoundExpr>,
+    /// The run conditions of the windows below, which the topmost window filters by.
+    below: Vec<BoundExpr>,
+    top: bool,
+}
+
+impl Window {
+    fn of(w: &LogicalWindow, partition_by: Vec<BoundExpr>) -> Window {
+        // PG `create_window_paths`: the topmost window checks what ends the ones below, as their rows are
+        // passed on to it.
+        let mut below = Vec::new();
+        if w.top {
+            let mut node = &w.input;
+            while let LogicalNode::Window(lower) = &node.node {
+                below.splice(0..0, lower.run_condition.iter().cloned());
+                node = &lower.input;
+            }
+        }
+        Window {
+            name: w.name.clone(),
+            partition_by,
+            run_condition: w.run_condition.clone(),
+            below,
+            top: w.top,
+            order_by: w.order_by.clone(),
             units: w.units,
-            start,
-            end,
+            start: w.start.clone(),
+            end: w.end.clone(),
             exclusion: w.exclusion,
-            is_default: w.frame_is_default,
+            frame_is_default: w.frame_is_default,
             between: w.between,
-        },
-        window_name: w.name.clone(),
-        funcs: calls,
-        run_condition,
-        filter,
-        top: w.top,
-    };
-    let mut result = st.new_node(NodeKind::WindowAgg(Box::new(node)), out);
-    result.vars = vars;
-    result.ordering = ordering;
-    Ok(result)
+            funcs: w.funcs.clone(),
+        }
+    }
+
+    fn node(&self, st: &mut PlannerState, input: PlanNode) -> Result<PlanNode> {
+        let w = self;
+        let mut calls = Vec::with_capacity(w.funcs.len());
+        for f in &w.funcs {
+            calls.push(window_call(&subplan::process_parts_over(st, &input.vars, f.clone())?)?);
+        }
+        let mut out = input.out.clone();
+        for f in &w.funcs {
+            let wf = as_window_func(f)?;
+            out.push(OutCol { name: wf.name.clone(), ty: f.ty });
+        }
+        let mut vars = input.vars.clone();
+        vars.extend(w.funcs.iter().cloned());
+        let ordering = input.ordering.clone();
+
+        let mut condition = |conds: &[BoundExpr]| -> Result<Option<BoundExpr>> {
+            let mut all = Vec::with_capacity(conds.len());
+            for c in conds {
+                // The window function is the column computed here; only the value it is compared with is
+                // planned.
+                let mut c = c.clone();
+                if let ExprKind::Op(o) = &mut c.kind {
+                    for arg in o.args.iter_mut().filter(|a| !matches!(a.kind, ExprKind::WindowFunc(_))) {
+                        *arg = subplan::process_parts_over(st, &vars, arg.clone())?;
+                    }
+                }
+                all.push(c);
+            }
+            Ok((!all.is_empty()).then(|| BoundExpr::and_all(all)))
+        };
+        let run_condition = condition(&w.run_condition)?;
+        let filter = condition(&w.below)?;
+
+        let start = frame_bound(st, &w.start)?;
+        let start = constant_offset(st, &start)?;
+        let end = frame_bound(st, &w.end)?;
+        let end = constant_offset(st, &end)?;
+        let node = WindowAggNode {
+            input,
+            partition_by: w.partition_by.clone(),
+            order_by: w.order_by.clone(),
+            frame: FrameSpec {
+                units: w.units,
+                start,
+                end,
+                exclusion: w.exclusion,
+                is_default: w.frame_is_default,
+                between: w.between,
+            },
+            window_name: w.name.clone(),
+            funcs: calls,
+            run_condition,
+            filter,
+            top: w.top,
+        };
+        let mut result = st.new_node(NodeKind::WindowAgg(Box::new(node)), out);
+        result.vars = vars;
+        result.ordering = ordering;
+        Ok(result)
+    }
 }
 
 /// A frame bound whose offset may hold sub-selects. An offset is evaluated without an input row, so it
@@ -686,7 +692,7 @@ mod tests {
     use crate::plan::TableRef;
 
     fn required_keys_of(partition_by: &[BoundExpr], order_by: &[SortKeySpec]) -> Vec<SortKeySpec> {
-        required_keys(partition_by, order_by, &Equal::default()).0
+        required_keys(partition_by, order_by, &Equal::of(&[])).0
     }
 
     fn col(attnum: i16) -> BoundExpr {
@@ -978,10 +984,7 @@ mod tests {
         let sel = select(vec![window_def(vec![col(2)], vec![col(1)])], vec![row_number(0)]);
 
         let lp = build_windows(&mut st, scan_of(oids[0], 2), &sel, &[])?;
-        let LogicalNode::Window(w) = &lp.node else {
-            return Err(PgError::internal("expected a window node"));
-        };
-        let node = plan_window(&mut st, w)?;
+        let node = crate::planner::plan_logical(&mut st, &lp)?;
         assert!(matches!(node.kind, NodeKind::WindowAgg(_)));
         assert_eq!(node.width(), 3);
         assert_eq!(node.vars.len(), 3);

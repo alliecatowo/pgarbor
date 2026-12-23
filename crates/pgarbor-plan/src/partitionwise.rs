@@ -15,7 +15,7 @@ use crate::context::PlannerState;
 use crate::inherit::{self, Member, Translation};
 use crate::logical::{LogicalNode, LogicalPlan, LogicalScan, ScanSource};
 use crate::partprune::PartitionBounds;
-use crate::wanted::Wanted;
+use crate::paths::Goal;
 use crate::plan::{JoinType, NodeKind, PlanNode, ProjectNode, TableRef};
 
 /// The access methods (btree, hash) whose operators say two keys are equal, with the strategy that does.
@@ -231,7 +231,7 @@ fn restate(st: &PlannerState, lp: &mut LogicalPlan, parts: &[(&Table, &Member)],
 }
 
 /// The plan of `lp` partition by partition, if that can be done.
-pub(crate) fn plan(st: &mut PlannerState, lp: &LogicalPlan, wanted: Option<&Wanted>) -> Result<Option<PlanNode>> {
+pub(crate) fn plan(st: &mut PlannerState, lp: &LogicalPlan, goal: &Goal) -> Result<Option<PlanNode>> {
     if !st.ctx.options.enable_partitionwise_join || !matches!(lp.node, LogicalNode::Join(_) | LogicalNode::Filter(_)) {
         return Ok(None);
     }
@@ -314,8 +314,8 @@ pub(crate) fn plan(st: &mut PlannerState, lp: &LogicalPlan, wanted: Option<&Want
             }
         }
         // Where only the first rows are asked for, each part is joined the way that gives them soonest.
-        st.wanted = wanted.filter(|w| w.keys.is_empty()).cloned();
-        let mut node = crate::planner::plan_logical(st, &one)?;
+        let part = Goal::part(if goal.order.is_empty() { goal.fraction } else { 0.0 });
+        let mut node = crate::planner::plan_goal(st, &one, part)?;
         // A join of partitions that are partitioned in turn was split again: its parts are parts of this one.
         if let NodeKind::Append(inner) = &mut node.kind {
             if inner.prune.is_none() && !inner.rels.is_empty() && inner.rels.iter().all(|rt| one.rels.contains(rt)) {

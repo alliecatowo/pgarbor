@@ -77,6 +77,8 @@ pub(crate) struct Joined {
 pub(crate) enum What {
     Table(Scanned),
     Plan(Box<PlanNode>),
+    /// A sub-select or a tree of tables, read in another way than the cheapest one.
+    Upper(Rc<crate::paths::Path>),
     /// There are no rows.
     Nothing,
     Kept(Rc<Path>),
@@ -359,9 +361,11 @@ impl Problem {
         if families.is_empty() {
             return Ok(None);
         }
-        let class = match self.find_class(&spec.expr, ty, &families, spec.collation) {
+        // The expression says what the executor sorts by.
+        let collation = super::make::collation_of(&spec.expr);
+        let class = match self.find_class(&spec.expr, ty, &families, collation) {
             Some(class) => class,
-            None if create => self.class_of(&spec.expr, ty, &families, spec.collation),
+            None if create => self.class_of(&spec.expr, ty, &families, collation),
             None => return Ok(None),
         };
         Ok(Some(Key { class, family, descending: spec.descending, nulls_first: spec.nulls_first }))

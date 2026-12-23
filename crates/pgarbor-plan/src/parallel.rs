@@ -297,14 +297,14 @@ fn inner_cost(node: &PlanNode) -> f64 {
 }
 
 fn take(node: &mut PlanNode) -> PlanNode {
-    let empty = NodeKind::ValuesScan(crate::plan::ValuesScan { rows: Vec::new(), filter: None });
+    let empty = NodeKind::ValuesScan(crate::plan::ValuesScan::new(Vec::new(), None));
     let mut placeholder = node.clone_without_children(empty);
     std::mem::swap(node, &mut placeholder);
     placeholder
 }
 
 fn gather(input: PlanNode, workers: u32, single_copy: bool, merge: Vec<SortKeySpec>, hidden: bool) -> PlanNode {
-    let mut node = input.clone_without_children(NodeKind::ValuesScan(crate::plan::ValuesScan { rows: Vec::new(), filter: None }));
+    let mut node = input.clone_without_children(NodeKind::ValuesScan(crate::plan::ValuesScan::new(Vec::new(), None)));
     node.props = input.props.iter().filter(|p| p.key == "Output").cloned().collect();
     node.props.push(Prop { key: "Workers Planned".to_string(), value: PropValue::Int(i64::from(workers)) });
     if single_copy {
@@ -392,7 +392,7 @@ fn split_aggregate(cx: Cx<'_, '_>, node: &mut PlanNode) -> Result<bool> {
         return Ok(false);
     }
     let mut partial_node = take(node);
-    let mut final_node = partial_node.clone_without_children(NodeKind::ValuesScan(crate::plan::ValuesScan { rows: Vec::new(), filter: None }));
+    let mut final_node = partial_node.clone_without_children(NodeKind::ValuesScan(crate::plan::ValuesScan::new(Vec::new(), None)));
     let NodeKind::Aggregate(a) = &mut partial_node.kind else { return Ok(false) };
     let mut combine = a.clone();
     combine.split = AggSplit::Final;
