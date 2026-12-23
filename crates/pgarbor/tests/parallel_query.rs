@@ -127,3 +127,25 @@ fn a_worker_runs_an_exception_block() {
     assert!(text(s, "EXPLAIN (COSTS OFF) SELECT sum(ex(a)) FROM t").contains("Gather"));
     assert_eq!(text(s, "SELECT sum(ex(a)) FROM t"), "[[Int8(1350)]]");
 }
+
+#[test]
+fn a_function_behind_an_operator_or_a_domain_keeps_the_plan_serial() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TABLE t(a int)");
+    execute(s, "INSERT INTO t SELECT g FROM generate_series(1, 5000) g");
+    execute(s, "ANALYZE t");
+    execute(s, "CREATE SEQUENCE sq");
+    execute(s, "CREATE FUNCTION opf(int, int) RETURNS bool LANGUAGE plpgsql AS 'BEGIN PERFORM nextval(''sq''); RETURN $1 > $2; END'");
+    execute(s, "CREATE OPERATOR >>> (LEFTARG = int, RIGHTARG = int, FUNCTION = opf)");
+    execute(s, "CREATE DOMAIN d2 AS int CHECK (VALUE >>> 0)");
+    parallel(s);
+    let query = "SELECT count(*) FROM t WHERE a >>> 4990";
+    assert!(!text(s, &format!("EXPLAIN (COSTS OFF) {query}")).contains("Gather"));
+    assert_eq!(text(s, query), "[[Int8(10)]]");
+    // PostgreSQL holds a coercion to a domain restricted: the scan below it may still be shared out.
+    let query = "SELECT count(a::d2) FROM t";
+    let plan = text(s, &format!("EXPLAIN (COSTS OFF) {query}"));
+    assert!(plan.contains("Gather") && !plan.contains("Partial Aggregate"), "{plan}");
+}
