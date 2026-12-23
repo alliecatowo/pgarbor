@@ -592,3 +592,12 @@ fn backslash_quote_off_refuses_an_escaped_quote() {
     let e = s.simple_query("SELECT E'a\\'b'").unwrap_err();
     assert_eq!(e.message, "unsafe use of \\' in a string literal");
 }
+
+#[test]
+fn a_schema_qualified_call_in_from_is_not_the_special_form() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE SCHEMA s");
+    execute(&mut s, "CREATE FUNCTION s.substring(text, int) RETURNS text LANGUAGE sql AS $$ SELECT 'mine' $$");
+    assert_eq!(rows(&mut s, "SELECT * FROM s.substring('abc', 2)"), [[Datum::Text("mine".into())]]);
+}
