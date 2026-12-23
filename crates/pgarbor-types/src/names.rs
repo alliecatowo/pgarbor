@@ -57,10 +57,22 @@ pub struct TypeName {
     pub quoted: bool,
     /// Integer type modifiers in order (`varchar(10)` → [10]; `numeric(10,2)` → [10, 2]).
     pub typmods: Vec<i32>,
+    /// A type modifier that is not an integer (`foo(A)`). PG reads it as an expression and refuses
+    /// it only after the type name is found, so an unknown type still reports 42704 first.
+    pub deferred_typmod: Option<DeferredTypmod>,
     /// Number of `[]` suffixes (0 = not an array).
     pub array_dims: u32,
     /// Interval field restriction as `datetime::interval_fields` range bits (None = full range).
     pub interval_range: Option<i32>,
+}
+
+/// The non-integer type modifier kinds PG's `typenameTypeMod` tells apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeferredTypmod {
+    /// A bare or quoted identifier: PG hands its text to the type's typmodin.
+    Identifier,
+    /// Any other expression: PG refuses it (42601).
+    Expression,
 }
 
 impl TypeName {
@@ -191,6 +203,22 @@ pub fn resolve_type_name(env: &dyn TypeEnv, tn: &TypeName) -> Result<TypeId> {
     Ok(ty)
 }
 
+/// PG `typenameTypeMod` for a modifier that is not an integer: a type without typmodin refuses any
+/// modifier (42601); otherwise an expression is refused (42601) and an identifier would reach the
+/// typmodin, which this engine does not run for identifiers yet.
+fn deferred_typmod_error(oid: Oid, kind: DeferredTypmod, tn: &TypeName) -> PgError {
+    if !has_typmodin(oid) {
+        return syntax_err(format!("type modifier is not allowed for type \"{}\"", written_name(tn)));
+    }
+    match kind {
+        DeferredTypmod::Expression => syntax_err("type modifiers must be simple constants or identifiers"),
+        DeferredTypmod::Identifier => PgError::unimplemented(
+            "TYPE-TYPMOD-IDENT",
+            "type modifiers that are identifiers are not supported yet",
+        ),
+    }
+}
+
 /// 42704 for using a shell type.
 pub fn only_a_shell(name: &str) -> PgError {
     PgError::new(SqlState::UNDEFINED_OBJECT, format!("type \"{name}\" is only a shell"))
@@ -247,6 +275,9 @@ pub fn lookup_type_name(env: &dyn TypeEnv, tn: &TypeName) -> Result<TypeId> {
         None => env.type_by_name_checked(tn.schema.as_deref(), name)?.ok_or_else(|| not_exist(tn, false))?,
     };
 
+    if let Some(kind) = tn.deferred_typmod {
+        return Err(deferred_typmod_error(oid, kind, tn));
+    }
     let typmod_v = if oid == oids::INTERVAL {
         interval_typmod(tn.interval_range, mods)?
     } else if mods.is_empty() {
@@ -452,6 +483,49 @@ impl Parser {
             }
         }
     }
+    /// Type modifiers of a generic type name (PG `opt_type_modifiers`, an `expr_list`): integers are
+    /// kept; an identifier or any other expression is reported as deferred, not as a syntax error.
+    fn mods_generic(&mut self) -> Result<(Vec<i32>, Option<DeferredTypmod>)> {
+        let mut v = Vec::new();
+        let mut deferred = None;
+        if self.peek() != Some(&Tok::LParen) {
+            return Ok((v, deferred));
+        }
+        self.pos += 1;
+        loop {
+            let start = self.pos;
+            let mut depth = 0usize;
+            loop {
+                match self.peek() {
+                    None => return Err(self.err_here()),
+                    Some(Tok::LParen) => depth += 1,
+                    Some(Tok::RParen) if depth == 0 => break,
+                    Some(Tok::RParen) => depth -= 1,
+                    Some(Tok::Comma) if depth == 0 => break,
+                    Some(_) => {}
+                }
+                self.pos += 1;
+            }
+            match &self.toks[start..self.pos] {
+                [] => return Err(self.err_here()),
+                [Tok::Int(i)] => v.push(*i),
+                [Tok::Word(_)] | [Tok::Quoted(_)] => {
+                    deferred.get_or_insert(DeferredTypmod::Identifier);
+                }
+                _ => {
+                    deferred = Some(DeferredTypmod::Expression);
+                }
+            }
+            match self.peek() {
+                Some(Tok::Comma) => self.pos += 1,
+                Some(Tok::RParen) => {
+                    self.pos += 1;
+                    return Ok((v, deferred));
+                }
+                _ => return Err(self.err_here()),
+            }
+        }
+    }
     /// Index (0 = year .. 5 = second) of the interval field word at the cursor.
     fn interval_field(&self) -> Option<usize> {
         match self.peek_word() {
@@ -488,6 +562,14 @@ const RESERVED_KEYWORDS: &[&str] = &[
     "order", "placing", "primary", "references", "returning", "select", "session_user", "some", "symmetric",
     "system_user", "table", "then", "to", "trailing", "true", "union", "unique", "user", "using", "variadic", "when",
     "where", "window", "with",
+];
+
+/// Keyword type names whose PG grammar takes only integer type modifiers (`Iconst`) or none at all:
+/// their modifiers are read as integers, while every other name takes expression modifiers.
+const INT_TYPMOD_ONLY_NAMES: &[&str] = &[
+    "char", "character", "character varying", "varchar", "nchar", "national character", "bit", "bit varying",
+    "varbit", "float", "time", "timestamp", "interval", "int", "integer", "smallint", "int2", "int4", "int8",
+    "bigint", "real", "float4", "float8", "double precision", "boolean", "bool",
 ];
 
 fn parse_type_name(s: &str) -> Result<TypeName> {
@@ -598,7 +680,11 @@ fn parse_type_name(s: &str) -> Result<TypeName> {
         }
     }
     if !mods_done {
-        tn.typmods = p.mods_opt()?;
+        if keyword && INT_TYPMOD_ONLY_NAMES.contains(&tn.name.as_str()) {
+            tn.typmods = p.mods_opt()?;
+        } else {
+            (tn.typmods, tn.deferred_typmod) = p.mods_generic()?;
+        }
     }
     if keyword && (tn.name == "time" || tn.name == "timestamp") {
         if p.eat_word("with") {
@@ -944,6 +1030,16 @@ mod tests {
         let err = resolve_type_name(e, &tn("nosuchtype", &[])).unwrap_err();
         assert_eq!(err.sqlstate.code(), "42704");
         assert_eq!(err.message, "type \"nosuchtype\" does not exist");
+        // a generic name's identifier modifier is read, and the unknown type is reported first
+        let mut foo = tn("foo", &[]);
+        foo.deferred_typmod = Some(DeferredTypmod::Identifier);
+        assert_eq!(resolve_type_name(e, &foo).unwrap_err().message, "type \"foo\" does not exist");
+        let mut int4 = tn("int4", &[]);
+        int4.deferred_typmod = Some(DeferredTypmod::Identifier);
+        let err = resolve_type_name(e, &int4).unwrap_err();
+        assert_eq!(err.sqlstate.code(), "42601");
+        assert_eq!(err.message, "type modifier is not allowed for type \"int4\"");
+        assert_eq!(parse_type_string(e, "foo(A)").unwrap_err().message, "type \"foo\" does not exist");
         let err = resolve_type_name(e, &tn("text", &[5])).unwrap_err();
         assert_eq!(err.sqlstate.code(), "42601");
         assert_eq!(err.message, "type modifier is not allowed for type \"text\"");

@@ -227,8 +227,9 @@ pub fn bind_minmax(b: &mut Binder, greatest: bool, args: &[&Expr], pos: Option<u
     }
     let bound = bind_args(b, args, ec)?;
     let context = if greatest { "GREATEST" } else { "LEAST" };
+    // PG transformMinMaxExpr does not look for the comparison: the executor does, when it starts the
+    // plan (a view over a type without one is created, and fails only when it runs).
     let (exprs, ty) = coerce::coerce_to_common(b, bound, context)?;
-    pgarbor_types::keycodec::require_comparison(b.env, ty.oid)?;
     Ok(BoundExpr::new(ExprKind::MinMax(Box::new(MinMaxExpr { greatest, args: exprs })), ty))
 }
 

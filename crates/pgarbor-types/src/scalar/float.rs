@@ -149,6 +149,23 @@ fn hex_value(lit: &HexLit, precision: i64, min_exp: i64) -> f64 {
     }
 }
 
+/// `nan` or `nan(n-char-sequence)` as C99 strtod reads it: the payload is letters,
+/// digits and underscores inside the parentheses, and the closing parenthesis is required.
+fn is_nan_text(rest: &str) -> bool {
+    let Some(head) = rest.get(..3) else { return false };
+    if !head.eq_ignore_ascii_case("nan") {
+        return false;
+    }
+    let tail = &rest[3..];
+    if tail.is_empty() {
+        return true;
+    }
+    match tail.strip_prefix('(').and_then(|p| p.strip_suffix(')')) {
+        Some(payload) => payload.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'),
+        None => false,
+    }
+}
+
 /// Validate the strtod-style syntax (decimal or hex, no underscores) of already trimmed text.
 fn classify(t: &str) -> Option<Lit<'_>> {
     let b = t.as_bytes();
@@ -159,7 +176,7 @@ fn classify(t: &str) -> Option<Lit<'_>> {
         i += 1;
     }
     let rest = &t[i..];
-    if rest.eq_ignore_ascii_case("nan") {
+    if is_nan_text(rest) {
         return Some(Lit::Nan);
     }
     if rest.eq_ignore_ascii_case("inf") || rest.eq_ignore_ascii_case("infinity") {
@@ -590,6 +607,11 @@ mod tests {
     fn parse() {
         assert_eq!(parse_float8(" -Infinity ").unwrap(), f64::NEG_INFINITY);
         assert!(parse_float8("NaN").unwrap().is_nan());
+        assert!(parse_float8("nan(123)").unwrap().is_nan());
+        assert!(parse_float8("-nan(a_b)").unwrap().is_nan());
+        assert!(parse_float8("nan( 12 )").is_err());
+        assert!(parse_float8("nan(").is_err());
+        assert!(parse_float8("nan(12)x").is_err());
         assert_eq!(parse_float8("1e-320").unwrap(), 1e-320);
         assert_eq!(parse_float4("1e-40").unwrap(), 1e-40f32);
         assert_eq!(parse_float8(".5").unwrap(), 0.5);
