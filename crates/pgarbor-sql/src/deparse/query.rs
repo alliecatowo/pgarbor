@@ -2072,6 +2072,11 @@ fn collect_query<'q>(
             stack.push(&s.range_table[..]);
             true
         }
+        // A VALUES query is a level of its own (PG's `*VALUES*` query), with no range table to read.
+        QueryBody::Values(_) => {
+            stack.push(&[]);
+            true
+        }
         _ => false,
     };
     let result = collect_query_parts(q, stack, d);
