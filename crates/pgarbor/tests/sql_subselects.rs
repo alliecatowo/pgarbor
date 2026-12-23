@@ -58,4 +58,8 @@ fn conditions_on_a_sub_select_under_a_window() {
     execute(&mut s, "INSERT INTO e VALUES ('a', 1), ('a', 2), ('a', 3), ('b', 4)");
     let kept = "SELECT n FROM (SELECT d, n, row_number() OVER (PARTITION BY d ORDER BY n) r FROM e) s WHERE r < 3";
     assert_eq!(rows(&mut s, kept), vec![vec![Datum::Int4(1)], vec![Datum::Int4(2)], vec![Datum::Int4(4)]]);
+    // A partition key repeated by ORDER BY is sorted once, in that direction.
+    let repeated = "EXPLAIN (COSTS OFF) SELECT row_number() OVER (PARTITION BY n ORDER BY n DESC) FROM e";
+    let plan = text(rows(&mut s, repeated));
+    assert!(plan.iter().any(|line| line.trim() == "Sort Key: n DESC"), "{plan:?}");
 }

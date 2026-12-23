@@ -66,7 +66,9 @@ fn required_keys(partition_by: &[BoundExpr], order_by: &[SortKeySpec], equal: &E
     let mut keys: Vec<SortKeySpec> = Vec::new();
     for p in partition_by {
         if !equal.redundant(p, &keys) {
-            keys.push(partition_key(p));
+            // PG `transformGroupClause`: a partition key also named by `ORDER BY` sorts as it does there.
+            let ordered = order_by.iter().find(|k| stored(&k.expr) == stored(p));
+            keys.push(ordered.cloned().unwrap_or_else(|| partition_key(p)));
         }
     }
     let partition = keys.iter().map(|k| k.expr.clone()).collect();
@@ -808,11 +810,12 @@ mod tests {
     }
 
     #[test]
-    fn required_keys_keeps_descending_repeat() {
+    fn required_keys_sorts_a_repeated_key_as_order_by_does() {
         let desc = SortExpr { expr: col(1), descending: true, nulls_first: false, using_op: None };
+        // One key, sorted as `ORDER BY` says: PostgreSQL shows `Sort Key: n DESC`.
         let keys = required_keys_of(&[col(1)], &[sort_expr_key(&desc)]);
-        assert_eq!(keys.len(), 2);
-        assert!(keys[1].descending);
+        assert_eq!(keys.len(), 1);
+        assert!(keys[0].descending);
     }
 
     #[test]
