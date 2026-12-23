@@ -1,11 +1,12 @@
 //! Index maintenance functions callable from SQL: `brin_summarize_new_values`, `brin_summarize_range`,
 //! `brin_desummarize_range`, `gin_clean_pending_list` (brin.c, ginfast.c).
 //!
-//! `gin_clean_pending_list` returns 0: entries go straight into the index whatever `fastupdate` says, so
-//! there is never a pending list to move.
+//! `gin_clean_pending_list` reports the pages the list of an index with `fastupdate` on would take
+//! (`entries::pending_pages`).
 use std::rc::Rc;
 
 use pgarbor_catalog::acl::RoleGraph;
+use pgarbor_catalog::index_am::bool_option;
 use pgarbor_catalog::model::{IndexMethod, RelKind};
 use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
@@ -47,6 +48,9 @@ pub fn call(ex: &mut Executor, name: &str, index: Oid, block: Option<i64>) -> Re
         "gin_clean_pending_list" => {
             let Some((td, i)) = open(ex, index, IndexMethod::Gin)? else { return Ok(Datum::Int8(0)) };
             let idx = &td.indexes[i];
+            if !bool_option(&idx.options, "fastupdate", true) {
+                return Ok(Datum::Int8(0));
+            }
             let from = heap_space::pending_from(&ex.cx, idx.oid)?;
             let pages = entries::pending_pages(ex, idx, from)?;
             let horizon = heap_space::flush_horizon(&ex.cx, td.oid)?;
