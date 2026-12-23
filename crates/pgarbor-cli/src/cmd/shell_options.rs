@@ -39,8 +39,17 @@ pub fn settings_for(args: &ShellArgs, quiet: bool) -> CliResult<ShellSettings> {
         (false, false, args.echo_queries)
     };
     let mut settings = ShellSettings { quiet, echo_queries, echo_all, echo_errors, single_step: args.single_step, ..ShellSettings::default() };
-    if args.html {
-        return Err(CliError::from(PgError::unimplemented("CLI-29", "-H (HTML output) is not supported by PGArbor yet")));
+    // Flags whose meaning PGArbor does not implement yet are refused, not ignored.
+    let refused = [
+        (args.html, "-H (HTML output)"),
+        (args.echo_hidden, "-E (echo the queries of internal commands)"),
+        (args.single_line, "-S (a newline ends a statement)"),
+        (args.log_file.is_some(), "-L (session log file)"),
+        (args.record_separator.is_some(), "-R (record separator)"),
+        (args.record_separator_zero, "-0 (zero record separator)"),
+    ];
+    if let Some((_, flag)) = refused.iter().find(|(given, _)| *given) {
+        return Err(CliError::from(PgError::unimplemented("CLI-29", format!("{flag} is not supported by PGArbor yet"))));
     }
     let mut apply = |text: &str| shell_display::pset(&mut settings, text).map(drop).map_err(CliError::usage);
     if args.no_align { apply("format unaligned")?; }
