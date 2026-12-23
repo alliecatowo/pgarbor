@@ -1,6 +1,7 @@
 //! Variables in SQL text (PG `plpgsql_pre/post_column_ref` + `plpgsql_param_ref`) and the evaluation
 //! of expressions and statements through [`crate::spi`] with PG's error decoration
 //! (`_SPI_error_callback`, `exec_eval_expr`).
+use pgarbor_types::TypeEnv;
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
@@ -220,13 +221,18 @@ impl PlVarHook for VarHook {
     fn call_collation(&self) -> Oid {
         self.collation
     }
-    fn param_collation(&self, number: u32) -> Option<Oid> {
+    fn param_collation(&self, number: u32, env: &dyn TypeEnv) -> Option<Oid> {
         let slot = number.checked_sub(1)?;
         let variable = match self.param_slots.get(slot as usize) {
             Some(&i) => i,
             None => match self.refs.borrow().get((slot - self.base) as usize)? {
                 (VarRef::Var(i), _) => *i,
-                (VarRef::Field(..), _) => return None,
+                // A field of a variable of a composite type (a rowtype, NEW, OLD) has its column's collation.
+                (VarRef::Field(i, field), _) => {
+                    let vars = self.vars.borrow();
+                    let fields = env.composite_fields(vars.get(*i)?.ty.oid)?;
+                    return fields.iter().find(|f| !f.dropped && f.name == *field).map(|f| f.collation).filter(|c| *c != 0);
+                }
             },
         };
         self.vars.borrow().get(variable).map(|v| v.collation).filter(|c| *c != 0)
