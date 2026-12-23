@@ -778,13 +778,10 @@ impl<'a> CatalogTxn<'a> {
             x.own.push((t.name, member.ok_or_else(missing)?.oid));
         }
         if all.parallel && !old.parallel {
-            for m in extension.members.iter().filter(|m| m.class == ObjClass::Proc) {
-                let Some(function) = snap.function(m.oid).filter(|f| f.namespace == plan.namespace) else { continue };
-                for spec in old.functions.iter().filter(|s| s.name == function.name) {
-                    if self.has_script_arguments(&x, spec, function)? {
-                        self.alter_function_attrs(m.oid, &FunctionChanges { parallel: Some(spec.parallel), ..FunctionChanges::default() })?;
-                    }
-                }
+            // The script names each function, so one that was renamed or moved away fails the update.
+            for spec in &old.functions {
+                let oid = self.script_function(&x, spec, &snap)?;
+                self.alter_function_attrs(oid, &FunctionChanges { parallel: Some(spec.parallel), ..FunctionChanges::default() })?;
             }
         }
         self.install_contents(&mut x, &add, &all)?;
@@ -822,12 +819,24 @@ impl<'a> CatalogTxn<'a> {
         self.drop_operators(false, &targets, false)
     }
 
-    /// Whether `function` takes exactly the input types `spec` declares, as an update script names it.
-    fn has_script_arguments(&mut self, x: &Installing, spec: &FunctionSpec, function: &Function) -> Result<bool> {
+    /// The function of the extension's schema that an update script names as `spec` declares it: by name
+    /// and input types.
+    fn script_function(&mut self, x: &Installing, spec: &FunctionSpec, snap: &CatalogSnapshot) -> Result<Oid> {
         let input = |mode: &ArgMode| !matches!(mode, ArgMode::Out | ArgMode::Table);
         let declared = spec.args.iter().filter(|(_, _, mode)| !matches!(mode, b'o' | b't'));
         let declared = declared.map(|(ty, _, _)| self.script_type(x, ty)).collect::<Result<Vec<_>>>()?;
-        Ok(function.args.iter().filter(|a| input(&a.mode)).map(|a| a.type_oid).eq(declared))
+        let found = snap.data().functions.values().find(|f| {
+            f.namespace == x.namespace
+                && f.name == spec.name
+                && f.args.iter().filter(|a| input(&a.mode)).map(|a| a.type_oid).eq(declared.iter().copied())
+        });
+        match found {
+            Some(f) => Ok(f.oid),
+            None => {
+                let signature = super::function::funcname_signature(&self.env()?, spec.name, &declared)?;
+                Err(crate::errors::function_does_not_exist(&signature))
+            }
+        }
     }
 
     /// Make the objects `add`, which belong to `all`.

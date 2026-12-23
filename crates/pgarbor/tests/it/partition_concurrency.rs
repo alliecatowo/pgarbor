@@ -291,3 +291,14 @@ fn a_prepared_statement_holds_locks_on_its_tables_until_the_transaction_ends() {
     run(&mut s, "COMMIT").expect("commit");
     assert_eq!(run(&mut session(&db), locks), texts(&[]));
 }
+
+/// PostgreSQL 18.6 updates the `pg_inherits` row to mark it, so it gets a new `xmin`.
+#[test]
+fn a_pending_detach_writes_the_inherits_row_anew() {
+    let db = database(TWO_PARTITIONS);
+    let row = "SELECT xmin::text FROM pg_inherits WHERE inhrelid = 'p1'::regclass";
+    let mut s = session(&db);
+    let before = run(&mut s, row).expect("row");
+    detach_until_timeout(&db);
+    assert_ne!(run(&mut s, row).expect("row"), before);
+}

@@ -188,7 +188,12 @@ fn resolve_conflict(
     // leaf, once, after its BEFORE UPDATE triggers.
     let new_row = partition::convert_row(root, td, &new_row);
     let modified = leaf_columns(root, td, assignments);
-    let Some(updated) = dml_update::apply_update(ex, td, rowid, &existing, new_row, Some(modified.as_slice()))? else {
+    // The value of column `n` is slot `n - 1` of the existing row that starts `eval_row`.
+    let new = dml_update::computed_attnums(assignments, &[]);
+    let new_values: Vec<_> = assignments.iter().filter(|(a, _)| new.contains(a)).cloned().collect();
+    let mut computed = leaf_columns(root, td, &new_values);
+    computed.extend(dml_update::computed_attnums(&[], &td.stored_generated));
+    let Some(updated) = dml_update::apply_update(ex, td, rowid, &existing, new_row, Some(modified.as_slice()), &computed)? else {
         return Ok(ConflictOutcome::Skipped);
     };
     state.touched.insert((td.oid, rowid));

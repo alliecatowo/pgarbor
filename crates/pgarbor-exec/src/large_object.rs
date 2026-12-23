@@ -507,8 +507,8 @@ fn bytea(args: &[Datum], i: usize) -> Result<&[u8]> {
 /// Longest file name PostgreSQL passes to the system (`MAXPGPATH` less the terminator); it cuts longer ones.
 const MAX_PATH_LEN: usize = 1023;
 
-/// Bytes of a server file `lo_import` holds beside the object it writes: whole pages of it.
-const IMPORT_CHUNK: u64 = 32 * PAGE_SIZE;
+/// Bytes `lo_import` and `lo_export` hold of a server file and its object at a time: whole pages.
+const FILE_CHUNK: u64 = 32 * PAGE_SIZE;
 
 /// The server file name in argument `i`.
 fn server_file_name(args: &[Datum], i: usize) -> Result<&str> {
@@ -636,7 +636,7 @@ pub(crate) fn call(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datu
             loop {
                 ex.txn().check_interrupts()?;
                 chunk.clear();
-                std::io::Read::read_to_end(&mut std::io::Read::take(&mut file, IMPORT_CHUNK), &mut chunk)
+                std::io::Read::read_to_end(&mut std::io::Read::take(&mut file, FILE_CHUNK), &mut chunk)
                     .map_err(|e| file_error("read", name, &e))?;
                 if chunk.is_empty() {
                     break;
@@ -651,9 +651,17 @@ pub(crate) fn call(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datu
             let oid = oid_arg(args, 0)?;
             let name = server_file_name(args, 1)?;
             let meta = require_access(ex, oid, acl_mode::SELECT)?;
-            let data = read(ex, oid, Source::Statement, meta.size, 0, u64::MAX)?;
             let mut file = create_server_file(ex, name)?;
-            std::io::Write::write_all(&mut file, &data).map_err(|e| file_error("write", name, &e))?;
+            let mut offset = 0;
+            while offset < meta.size {
+                ex.txn().check_interrupts()?;
+                let chunk = read(ex, oid, Source::Statement, meta.size, offset, FILE_CHUNK)?;
+                if chunk.is_empty() {
+                    break;
+                }
+                std::io::Write::write_all(&mut file, &chunk).map_err(|e| file_error("write", name, &e))?;
+                offset += chunk.len() as u64;
+            }
             Ok(Datum::Int4(1))
         }
         "lo_creat" => Ok(Datum::Oid(create(ex, 0, "lo_creat()")?)),

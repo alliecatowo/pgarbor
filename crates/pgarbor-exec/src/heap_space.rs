@@ -1162,6 +1162,13 @@ pub(crate) fn forget(cx: &mut ExecContext, relation: Oid, latest: bool) -> Resul
     crate::row_order::delete_range(cx, Bound::Included(start), end, latest)
 }
 
+/// Whether rows of `table` were removed or VACUUM has mapped it since its storage was new.
+pub(crate) fn has_records(cx: &ExecContext, table: Oid) -> Result<bool> {
+    let (start, end) = record_range(table);
+    let mut records = cx.txn.scan(Bound::Included(&start), end.as_ref().map(Vec::as_slice))?;
+    Ok(records.next().transpose()?.is_some())
+}
+
 /// The dead entries the size of an index of `table` counts now: those of rows that are dead for every
 /// session. An index built now has none of them, and has entries for the rows somebody can still see.
 pub(crate) fn dead_entries(cx: &mut ExecContext, table: Oid) -> Result<u64> {
