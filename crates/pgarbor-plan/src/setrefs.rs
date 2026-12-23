@@ -555,6 +555,8 @@ pub(crate) fn for_each_expr_mut(kind: &mut NodeKind, f: &mut ExprFn<'_>) -> Resu
                 each_vec(&mut w.args, Scope::Input, f)?;
                 each_opt(&mut w.filter, Scope::Input, f)?;
             }
+            each_opt(&mut n.run_condition, Scope::Own, f)?;
+            each_opt(&mut n.filter, Scope::Own, f)?;
         }
         NodeKind::Sort(n) => {
             for k in n.keys.iter_mut() {
@@ -786,6 +788,8 @@ pub(crate) fn collect_exprs<'a>(kind: &'a NodeKind, out: &mut Vec<&'a BoundExpr>
                 out.extend(w.args.iter());
                 out.extend(w.filter.iter());
             }
+            out.extend(n.run_condition.iter());
+            out.extend(n.filter.iter());
         }
         NodeKind::Sort(n) => {
             for k in &n.keys {
@@ -1325,6 +1329,9 @@ mod tests {
                     between: false,
                 },
                 window_name: "w".to_string(),
+                run_condition: None,
+                filter: None,
+                top: true,
                 funcs: vec![WindowCall {
                     func: 3100,
                     name: "row_number".to_string(),

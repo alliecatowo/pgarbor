@@ -124,9 +124,9 @@ impl ExprCtx {
     pub const fn having() -> ExprCtx {
         ExprCtx { aggs_ok: true, ..ExprCtx::base(ExprClause::Having) }
     }
-    /// `GROUP BY`.
+    /// `GROUP BY` (a set-returning grouping expression is expanded below the grouping).
     pub const fn group_by() -> ExprCtx {
-        ExprCtx::base(ExprClause::GroupBy)
+        ExprCtx { srf_ok: true, ..ExprCtx::base(ExprClause::GroupBy) }
     }
     /// `ORDER BY` / `DISTINCT ON` of a query (aggregates and windows allowed like the target list).
     pub const fn order_by() -> ExprCtx {
@@ -187,7 +187,9 @@ impl ExprCtx {
     }
     /// Window `PARTITION BY` / `ORDER BY` / frame offsets.
     pub const fn window_def(clause: ExprClause) -> ExprCtx {
-        ExprCtx { aggs_ok: true, ..ExprCtx::base(clause) }
+        // Keys of a window are target entries, so they may be sets; frame offsets may not.
+        let srf_ok = matches!(clause, ExprClause::PartitionBy | ExprClause::WindowOrderBy);
+        ExprCtx { aggs_ok: true, srf_ok, ..ExprCtx::base(clause) }
     }
     /// The context of an aggregate's argument: no nested aggregates. A window call still binds here,
     /// so that the aggregate can reject it with its own grouping error.

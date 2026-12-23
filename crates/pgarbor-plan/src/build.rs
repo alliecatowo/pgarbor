@@ -211,7 +211,7 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
             plan = agg::build_aggregate(st, plan, sel, lifted)?;
         }
         if !sel.windows.is_empty() {
-            plan = window::build_windows(st, plan, sel)?;
+            plan = window::build_windows(st, plan, sel, &q.order_by)?;
         }
         return project_targets(st, plan, sel);
     }

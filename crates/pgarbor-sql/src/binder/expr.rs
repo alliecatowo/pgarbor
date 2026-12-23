@@ -879,6 +879,12 @@ fn operand_start(src: &SourceMap, operand: &Expr) -> Option<usize> {
     let (inner, parens) = match operand {
         Expr::Nested(inner) => (inner, true),
         Expr::UnaryOp { op, expr } if !matches!(op, U::Not) => (expr, false),
+        // The span of `ARRAY[..]` may begin at the bracket or at an element.
+        Expr::Array(array) if array.named => {
+            let at = src.byte_offset(operand.span().start)?.min(bytes.len());
+            let before = bytes[..at].windows(5).rposition(|w| w.eq_ignore_ascii_case(b"array"));
+            return Some(before.filter(|_| !bytes[at..].get(..5).is_some_and(|w| w.eq_ignore_ascii_case(b"array"))).unwrap_or(at));
+        }
         _ => return Some(src.byte_offset(operand.span().start)?.min(bytes.len())),
     };
     let mut i = operand_start(src, inner)?;

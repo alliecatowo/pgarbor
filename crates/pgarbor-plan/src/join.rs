@@ -733,7 +733,7 @@ fn ensure_sorted(st: &PlannerState, child: PlanNode, keys: &[BoundExpr]) -> Resu
     let est = Estimate { startup_cost: cost.startup, total_cost: cost.total, ..child.est };
     let out = child.out.clone();
     let vars = child.vars.clone();
-    let mut node = st.new_node(NodeKind::Sort(Box::new(SortNode { input: child, keys: specs.clone(), limit: None })), out);
+    let mut node = st.new_node(NodeKind::Sort(Box::new(SortNode { presorted: 0, input: child, keys: specs.clone(), limit: None })), out);
     node.vars = vars;
     node.ordering = specs;
     node.est = est;
@@ -1254,6 +1254,8 @@ fn map_kind_exprs(kind: &mut NodeKind, f: &mut dyn FnMut(BoundExpr) -> Result<Bo
                 map_list(&mut w.args, f)?;
                 map_opt(&mut w.filter, f)?;
             }
+            map_opt(&mut n.run_condition, f)?;
+            map_opt(&mut n.filter, f)?;
         }
         NodeKind::Sort(n) => map_sort_keys(&mut n.keys, f)?,
         NodeKind::Limit(n) => {

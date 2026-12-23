@@ -656,8 +656,11 @@ fn renumber(kind: &mut NodeKind, cut: &Cut) -> Result<()> {
     if cut.map.iter().enumerate().all(|(i, s)| *s == Some(i)) {
         return Ok(());
     }
+    let window = matches!(kind, NodeKind::WindowAgg(_));
     for_each_expr_mut(kind, &mut |e, scope| {
-        if scope != Scope::Input || !e.any(&mut |x| matches!(x.kind, ExprKind::InputRef(_))) {
+        // A window's conditions read its own row, which is the input's and then the results.
+        let read = scope == Scope::Input || (window && scope == Scope::Own);
+        if !read || !e.any(&mut |x| matches!(x.kind, ExprKind::InputRef(_))) {
             return Ok(());
         }
         let old = std::mem::replace(e, BoundExpr::bool_const(false));

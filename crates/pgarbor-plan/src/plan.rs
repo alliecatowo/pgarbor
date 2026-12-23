@@ -1067,6 +1067,14 @@ pub struct WindowAggNode {
     /// Name for EXPLAIN (`w1`, or the WINDOW clause name).
     pub window_name: String,
     pub funcs: Vec<WindowCall>,
+    /// Holds for the first rows of a partition only: at the first row where it fails no later row of
+    /// the partition can pass, so the functions are not computed any further. Reads the output row.
+    pub run_condition: Option<BoundExpr>,
+    /// The run conditions of the windows below, checked by the topmost one over its output row.
+    pub filter: Option<BoundExpr>,
+    /// The topmost window drops the rows its run condition ends; one below another passes them on,
+    /// with NULL results.
+    pub top: bool,
 }
 
 /// One sort key.
@@ -1104,6 +1112,9 @@ pub struct SortNode {
     pub input: PlanNode,
     pub keys: Vec<SortKeySpec>,
     pub limit: Option<u64>,
+    /// How many of the first `keys` the input is sorted by already: each run of equal values is sorted
+    /// by itself (PG's Incremental Sort). 0 sorts the whole input.
+    pub presorted: usize,
 }
 
 /// LIMIT/OFFSET/FETCH. `count`/`offset` are evaluated once at start (`Param`/`Const`/stable): NULL =

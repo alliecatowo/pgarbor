@@ -747,7 +747,7 @@ fn insert_sort(st: &PlannerState, child: PlanNode, keys: Vec<SortKeySpec>) -> Re
     let size = SortSize { rows: child.est.rows, width: f64::from(child.est.width), kept: None, memory: st.ctx.options.work_mem };
     let cost = Cost { startup: child.est.startup_cost, total: child.est.total_cost }.sorted(size);
     let est = Estimate { startup_cost: cost.startup, total_cost: cost.total, ..child.est };
-    let kind = NodeKind::Sort(Box::new(SortNode { input: child, keys: keys.clone(), limit: None }));
+    let kind = NodeKind::Sort(Box::new(SortNode { presorted: 0, input: child, keys: keys.clone(), limit: None }));
     let mut node = st.new_node(kind, out);
     node.vars = vars;
     node.est = est;

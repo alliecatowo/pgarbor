@@ -229,7 +229,14 @@ pub fn plan_project(st: &mut PlannerState, p: &LogicalProject) -> Result<PlanNod
         let child = project_inner_srfs(st, child, &exprs);
         let child_est = child.est;
         let est = cost::cost_node("project", child_est.rows, width, &[child_est])?;
-        let mut n = st.new_node(NodeKind::ProjectSet(Box::new(ProjectSetNode { input: child, exprs })), outs);
+        // What is computed from the results of the calls is projected above them.
+        let remaining = exprs.iter().any(|e| e.any(&mut |part| is_set_call(part) && !child.vars.contains(part)));
+        let kind = if remaining {
+            NodeKind::ProjectSet(Box::new(ProjectSetNode { input: child, exprs }))
+        } else {
+            NodeKind::Project(Box::new(ProjectNode::new(child, exprs)))
+        };
+        let mut n = st.new_node(kind, outs);
         n.est = est;
         n
     } else {
@@ -244,11 +251,17 @@ pub fn plan_project(st: &mut PlannerState, p: &LogicalProject) -> Result<PlanNod
     Ok(node)
 }
 
+fn is_set_call(e: &BoundExpr) -> bool {
+    matches!(&e.kind, ExprKind::FuncCall(f) if f.retset)
+}
+
 /// PG `split_pathtarget_at_srfs`: a set-returning call with set-returning calls in its arguments
 /// runs over their rows, so each inner level is a `ProjectSet` of its own below. That level passes the
-/// input through and computes every call that has no set in its arguments, siblings included.
+/// input through and computes every call that has no set in its arguments, siblings included. Where an
+/// expression computes something from a call's result, the last level is below as well.
 fn project_inner_srfs(st: &mut PlannerState, mut input: PlanNode, exprs: &[BoundExpr]) -> PlanNode {
-    let is_srf = |e: &BoundExpr| matches!(&e.kind, ExprKind::FuncCall(f) if f.retset);
+    let is_srf = is_set_call;
+    let over = exprs.iter().any(|e| !is_srf(e) && e.any(&mut |n| is_srf(n)));
     let takes_set = |e: &BoundExpr| match &e.kind {
         ExprKind::FuncCall(f) => f.retset && f.args.iter().any(BoundExpr::contains_srf),
         _ => false,
@@ -274,13 +287,13 @@ fn project_inner_srfs(st: &mut PlannerState, mut input: PlanNode, exprs: &[Bound
             }
             false
         };
-        if !exprs.iter().any(|e| e.any(&mut |n| takes_set(n) && !done.contains(n))) {
+        if !over && !exprs.iter().any(|e| e.any(&mut |n| takes_set(n) && !done.contains(n))) {
             return input;
         }
         for e in exprs {
             e.any(&mut visit);
         }
-        if !nested || ready.is_empty() {
+        if (!nested && !over) || ready.is_empty() {
             return input;
         }
         let mut vars = input.vars.clone();
@@ -752,7 +765,20 @@ fn push_into_subquery(
     };
     let (down, rest): (Vec<_>, Vec<_>) = std::mem::take(quals).into_iter().partition(movable);
     *quals = rest;
-    if down.is_empty() {
+    // Of the rest, a comparison with the result of a window function that only rises or falls along its
+    // partition also says where the window can stop (PG `check_and_push_window_quals`).
+    let mut run = Vec::new();
+    quals.retain(|q| {
+        let safe = (!barrier || qual_order::leakproof(env, q)) && !crate::cte::expr_volatile(q);
+        match safe.then(|| window::run_condition(env, &project.input, &project.exprs, scan.1, q)).flatten() {
+            Some((condition, keep)) => {
+                run.push(condition);
+                keep
+            }
+            None => true,
+        }
+    });
+    if down.is_empty() && run.is_empty() {
         return Ok(None);
     }
     let mut values = Vec::with_capacity(down.len());
@@ -765,7 +791,12 @@ fn push_into_subquery(
         })?);
     }
     let mut restricted = child.clone();
-    restrict(st, &mut restricted, values)?;
+    if !values.is_empty() {
+        restrict(st, &mut restricted, values)?;
+    }
+    for condition in run {
+        window::attach_run_condition(&mut restricted, condition);
+    }
     Ok(Some(restricted))
 }
 

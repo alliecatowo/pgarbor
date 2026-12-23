@@ -519,8 +519,9 @@ pub fn bind_window_call(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, a
             PgError::new(
                 SqlState::FEATURE_NOT_SUPPORTED,
                 "window function calls cannot contain set-returning function calls",
-            ),
-            pos,
+            )
+            .with_hint("You might be able to move the set-returning function into a LATERAL FROM item."),
+            b.last_srf_pos,
         ));
     }
 

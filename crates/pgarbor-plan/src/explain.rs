@@ -285,6 +285,7 @@ fn label_of(node: &PlanNode, verbose: bool) -> Result<String> {
             AggStrategy::Sorted => "GroupAggregate".to_string(),
         },
         NodeKind::WindowAgg(_) => "WindowAgg".to_string(),
+        NodeKind::Sort(s) if s.presorted > 0 => "Incremental Sort".to_string(),
         NodeKind::Sort(_) => "Sort".to_string(),
         NodeKind::Limit(_) => "Limit".to_string(),
         NodeKind::Distinct(d) => match d.strategy {
@@ -948,6 +949,8 @@ fn owned_subplan_refs(node: &PlanNode) -> Vec<SubPlanRef> {
                 exprs.extend(call.args.iter());
                 exprs.extend(call.filter.iter());
             }
+            exprs.extend(w.run_condition.iter());
+            exprs.extend(w.filter.iter());
         }
         NodeKind::Sort(s) => exprs.extend(s.keys.iter().map(|k| &k.expr)),
         NodeKind::Limit(l) => {
@@ -1569,7 +1572,12 @@ fn node_props(
         }
         NodeKind::WindowAgg(w) => {
             props.push(prop_text("Window", window_text(st, w, sc_up)?));
-            push_filter(st, &mut props, "Filter", None, pend_all, sc_up)?;
+            if let Some(run) = &w.run_condition {
+                let text = render_with_windows(st, run, sc_up, windows.to_vec())?;
+                props.push(prop_text("Run Condition", text));
+            }
+            // The functions of the windows below are columns of the input, shown in parentheses.
+            push_filter(st, &mut props, "Filter", w.filter.as_ref(), pend_all, sc_up)?;
         }
         NodeKind::Memoize(m) => {
             let keys = render_all(st, &m.keys, Scope { qualify: true, ..sc_up })?;
@@ -1584,7 +1592,16 @@ fn node_props(
                 for k in &s.keys {
                     items.push(sort_key_text(st, k, sc_up)?);
                 }
+                let presorted: Vec<String> = items.iter().take(s.presorted).cloned().collect();
                 props.push(prop_list("Sort Key", items));
+                if !presorted.is_empty() {
+                    // PG shows the expressions alone, without the direction.
+                    let mut keys = Vec::with_capacity(presorted.len());
+                    for k in s.keys.iter().take(s.presorted) {
+                        keys.push(render_one(st, &k.expr, sc_up)?);
+                    }
+                    props.push(prop_list("Presorted Key", keys));
+                }
             }
             push_filter(st, &mut props, "Filter", None, pend_all, sc_up)?;
         }

@@ -90,7 +90,7 @@ use super::literal;
 use crate::diag;
 use crate::ir::{
     ArrayExpr, BoolExpr, BoolOp, BoolTestKind, BooleanTest, BoundExpr, CoercionForm, DistinctFrom,
-    ExprKind, NullTest, OpExpr, OpRef, RowCompare, RowCompareKind, ScalarArrayOp,
+    ExprKind, FuncCallExpr, NullTest, OpExpr, OpRef, RowCompare, RowCompareKind, ScalarArrayOp,
 };
 
 /// PG operator name for a binary operator that is a plain `make_op` call (`None` for the forms
@@ -352,6 +352,32 @@ pub fn make_op(
     } else {
         resolved.result
     };
+    let retset = match catalog_data::builtin_proc(op.proc) {
+        Some(p) => p.retset,
+        None => b.env.snapshot().function(op.proc).is_some_and(|f| f.retset),
+    };
+    if retset {
+        // Only a call runs a function that returns a set, so the operator is bound as the call it stands for.
+        b.last_srf_pos = pos;
+        let call = FuncCallExpr {
+            func: op.proc,
+            name: op.name.clone(),
+            args,
+            variadic: false,
+            retset,
+            volatility: op.volatility,
+            strict: op.strict,
+            is_cast_call: false,
+            sql_extract: false,
+            sql_normalize: false,
+            sql_at_time_zone: false,
+            sql_at_local: false,
+            input_collation: 0,
+            packed_arg: false,
+            identity_next: false,
+        };
+        return Ok(BoundExpr::new(ExprKind::FuncCall(Box::new(call)), result));
+    }
     Ok(BoundExpr::new(ExprKind::Op(Box::new(OpExpr { op, args })), result))
 }
 
@@ -784,7 +810,11 @@ fn prefix_op(
 ) -> Result<BoundExpr> {
     let a = bind_operand(b, operand, ec)?;
     let pos = op_pos.or_else(|| b.pos(operand));
-    make_op(b, name, None, a, pos)
+    let bound = make_op(b, name, None, a, pos)?;
+    if !ec.srf_ok && matches!(&bound.kind, ExprKind::FuncCall(f) if f.retset) {
+        return Err(diag::srf_not_allowed(ec.clause, pos));
+    }
+    Ok(bound)
 }
 
 /// The lower bound of `x BETWEEN SYMMETRIC low AND high`: `parser::mark_between_symmetric` wraps it in a call of

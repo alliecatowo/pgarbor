@@ -525,6 +525,17 @@ pub fn btree_strategy(op: Oid) -> Option<i16> {
     builtin::ext_rows::AMOPS.iter().find(|r| r.7 == btree && r.6 == op && r.5 == b's').map(|r| r.4)
 }
 
+/// The member of `strategy` that stands beside the built-in btree operator `op`: same family, same
+/// operand types (PG `get_opfamily_member`).
+pub fn btree_sibling(op: Oid, strategy: i16) -> Option<Oid> {
+    let btree = IndexMethod::Btree.am_oid();
+    let member = builtin::ext_rows::AMOPS.iter().find(|r| r.7 == btree && r.6 == op && r.5 == b's')?;
+    builtin::ext_rows::AMOPS
+        .iter()
+        .find(|r| r.7 == btree && r.5 == b's' && (r.1, r.2, r.3) == (member.1, member.2, member.3) && r.4 == strategy)
+        .map(|r| r.6)
+}
+
 /// Whether `op` can order rows (PG `get_ordering_op_properties`): the direction it sorts in, true for
 /// descending, when it is the `<` or `>` member of a btree operator family.
 pub fn ordering_operator(env: &CatalogEnv, op: Oid) -> Option<bool> {

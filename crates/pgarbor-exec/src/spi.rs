@@ -184,6 +184,7 @@ pub fn plan_options(cx: &ExecContext) -> PlanOptions {
         enable_mergejoin: on("enable_mergejoin"),
         enable_nestloop: on("enable_nestloop"),
         enable_hashagg: on("enable_hashagg"),
+        enable_incremental_sort: on("enable_incremental_sort"),
         enable_sort: on("enable_sort"),
         enable_material: on("enable_material"),
         enable_memoize: on("enable_memoize"),

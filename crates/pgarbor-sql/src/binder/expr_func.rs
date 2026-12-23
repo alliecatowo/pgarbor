@@ -1534,7 +1534,8 @@ fn check_srf_placement(b: &mut Binder, retset: bool, ec: ExprCtx, pos: Option<u3
             PgError::new(
                 SqlState::FEATURE_NOT_SUPPORTED,
                 "aggregate function calls cannot contain set-returning function calls",
-            ),
+            )
+            .with_hint("You might be able to move the set-returning function into a LATERAL FROM item."),
             pos,
         ));
     }

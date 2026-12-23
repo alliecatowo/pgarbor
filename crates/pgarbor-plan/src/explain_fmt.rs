@@ -1149,6 +1149,8 @@ fn node_exprs(kind: &NodeKind) -> Vec<&BoundExpr> {
                 v.extend(f.args.iter());
                 v.extend(f.filter.iter());
             }
+            v.extend(n.run_condition.iter());
+            v.extend(n.filter.iter());
         }
         NodeKind::Sort(n) => {
             for s in &n.keys {

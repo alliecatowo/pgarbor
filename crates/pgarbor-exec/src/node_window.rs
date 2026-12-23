@@ -320,7 +320,7 @@ fn compute_frame(ex: &mut Executor, spec: &WinSpec, (sb, eb): &(Bd, Bd), key_val
 }
 
 /// True when the two evaluated key vectors are equal under `IS NOT DISTINCT FROM`.
-fn same_keys(env: &dyn TypeEnv, types: &[(TypeId, Oid)], a: &[Datum], b: &[Datum]) -> Result<bool> {
+pub(crate) fn same_keys(env: &dyn TypeEnv, types: &[(TypeId, Oid)], a: &[Datum], b: &[Datum]) -> Result<bool> {
     for (((ty, collation), x), y) in types.iter().zip(a.iter()).zip(b.iter()) {
         if !with_collation(env, *collation, |env| not_distinct(env, *ty, x, y))? {
             return Ok(false);
@@ -628,6 +628,116 @@ fn process_partition(
     Ok(out)
 }
 
+/// What the rows of the current partition are still good for (PG `WindowAggStatus`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Status {
+    Run,
+    /// The run condition has ended, below the topmost window: the rows go on with NULL results.
+    Pass,
+    /// The run condition has ended in the topmost window: the rest of the partition is read and dropped.
+    Discard,
+}
+
+/// The run condition of a window and what it does when it ends.
+struct Gate {
+    run_condition: Option<BoundExpr>,
+    filter: Option<BoundExpr>,
+    top: bool,
+    status: Status,
+}
+
+impl Gate {
+    /// The row to return for `row`, which ends with `funcs` results; `None` to return none. Without a
+    /// partition the topmost window has then returned its last row, and says so in `done`.
+    fn admit(&mut self, ex: &mut Executor, mut row: Row, funcs: usize, partitioned: bool, done: &mut bool) -> Result<Option<Row>> {
+        if *done || self.status == Status::Discard {
+            return Ok(None);
+        }
+        if self.status == Status::Run && !eval_opt_qual(ex, &self.run_condition, &row)? {
+            if !self.top {
+                self.status = Status::Pass;
+            } else if partitioned {
+                self.status = Status::Discard;
+                return Ok(None);
+            } else {
+                *done = true;
+                return Ok(None);
+            }
+        }
+        if self.status == Status::Pass {
+            row.truncate(row.len().saturating_sub(funcs));
+            row.extend(std::iter::repeat_with(|| Datum::Null).take(funcs));
+        }
+        Ok(eval_opt_qual(ex, &self.filter, &row)?.then_some(row))
+    }
+}
+
+/// A function whose result for a row needs nothing of the rows after its peers.
+#[derive(Clone, Copy)]
+enum Running {
+    RowNumber,
+    Rank,
+    DenseRank,
+    /// `count` over the frame that starts with the partition and ends with the current row, or with its
+    /// last peer.
+    Count,
+}
+
+fn running(spec: &WinSpec, call: &WindowCall) -> Option<Running> {
+    if !call.is_agg {
+        return match call.name.as_str() {
+            "row_number" => Some(Running::RowNumber),
+            "rank" => Some(Running::Rank),
+            "dense_rank" => Some(Running::DenseRank),
+            _ => None,
+        };
+    }
+    let frame = &spec.frame;
+    let grows = matches!(frame.start, FrameBound::UnboundedPreceding)
+        && matches!(frame.end, FrameBound::CurrentRow)
+        && frame.exclusion == FrameExclusion::NoOthers;
+    (matches!(call.func, 2147 | 2803) && builtin_aggregate(call.func).is_some() && grows).then_some(Running::Count)
+}
+
+/// A partition computed as it is read, so that a run condition ends the scan and not only the output.
+struct Stream {
+    funcs: Vec<Running>,
+    /// Whether a result depends on the peers after its row, which are then read first.
+    peers_first: bool,
+    key: Option<Vec<Datum>>,
+    order: Option<Vec<Datum>>,
+    /// Rows of the partition so far, the rank of the last one, and its dense rank.
+    rows: i64,
+    rank: i64,
+    dense_rank: i64,
+    counts: Vec<i64>,
+    /// A row read ahead, with its partition and ORDER BY values.
+    ahead: Option<(Row, Vec<Datum>, Vec<Datum>)>,
+    ticks: u32,
+}
+
+impl Stream {
+    fn new(spec: &WinSpec) -> Option<Stream> {
+        let funcs: Vec<Running> = spec.funcs.iter().map(|call| running(spec, call)).collect::<Option<_>>()?;
+        let peers_first = !matches!(spec.frame.units, FrameUnits::Rows) && funcs.iter().any(|f| matches!(f, Running::Count));
+        let counts = vec![0; funcs.len()];
+        Some(Stream { funcs, peers_first, key: None, order: None, rows: 0, rank: 0, dense_rank: 0, counts, ahead: None, ticks: 0 })
+    }
+
+    fn reset(&mut self) {
+        (self.key, self.order, self.ahead) = (None, None, None);
+        (self.rows, self.rank, self.dense_rank) = (0, 0, 0);
+        self.counts.fill(0);
+    }
+}
+
+fn read_keyed(ex: &mut Executor, spec: &WinSpec, input: &mut dyn RowSource) -> Result<Option<(Row, Vec<Datum>, Vec<Datum>)>> {
+    let Some(row) = input.next(ex)? else { return Ok(None) };
+    let key = eval_exprs(ex, &spec.partition_by, &row)?;
+    let order = eval_keys(ex, &spec.order_keys, &row)?;
+    Ok(Some((row, key, order)))
+}
+
 /// WindowAgg operator: buffers one partition at a time (input is sorted by the partition keys).
 struct WindowAggOp {
     spec: WinSpec,
@@ -641,6 +751,9 @@ struct WindowAggOp {
     out: VecDeque<Row>,
     /// With statistics: what it takes for the rows of a partition.
     store: Option<(SharedStore, WindowReads)>,
+    gate: Gate,
+    /// Set where a run condition can end the scan of a partition early.
+    stream: Option<Stream>,
 }
 
 impl WindowAggOp {
@@ -691,7 +804,99 @@ impl WindowAggOp {
             return Ok(());
         }
         let produced = process_partition(ex, &self.spec, bounds, rows, self.store.as_ref())?;
-        self.out.extend(produced);
+        self.gate.status = Status::Run;
+        let partitioned = !self.spec.partition_by.is_empty();
+        for row in produced {
+            let kept = self.gate.admit(ex, row, self.spec.funcs.len(), partitioned, &mut self.done)?;
+            self.out.extend(kept);
+        }
+        Ok(())
+    }
+
+    /// Read the next rows of `stream`, one or one group of peers, into `out`.
+    fn advance(&mut self, ex: &mut Executor, stream: &mut Stream) -> Result<()> {
+        let next = match stream.ahead.take() {
+            Some(next) => Some(next),
+            None if self.input_done => None,
+            None => read_keyed(ex, &self.spec, self.input.as_mut())?,
+        };
+        let Some((row, key, order)) = next else {
+            self.done = true;
+            return Ok(());
+        };
+        let new_partition = match &stream.key {
+            Some(last) => {
+                let env: &dyn TypeEnv = &ex.se().env;
+                !same_keys(env, &self.spec.part_types, last, &key)?
+            }
+            None => true,
+        };
+        ex.tick(&mut stream.ticks)?;
+        if new_partition {
+            stream.reset();
+            self.gate.status = Status::Run;
+        }
+        if self.gate.status == Status::Discard {
+            return Ok(());
+        }
+        let order_types: Vec<(TypeId, Oid)> = self.spec.order_keys.iter().map(|k| (k.ty, k.collation)).collect();
+        let new_peers = match &stream.order {
+            Some(last) => {
+                let env: &dyn TypeEnv = &ex.se().env;
+                !same_keys(env, &order_types, last, &order)?
+            }
+            None => true,
+        };
+        let mut group = vec![row];
+        while stream.peers_first && !self.input_done {
+            ex.tick(&mut stream.ticks)?;
+            let Some((row, next_key, next_order)) = read_keyed(ex, &self.spec, self.input.as_mut())? else {
+                self.input_done = true;
+                break;
+            };
+            let peer = {
+                let env: &dyn TypeEnv = &ex.se().env;
+                same_keys(env, &self.spec.part_types, &key, &next_key)? && same_keys(env, &order_types, &order, &next_order)?
+            };
+            if !peer {
+                stream.ahead = Some((row, next_key, next_order));
+                break;
+            }
+            group.push(row);
+        }
+        if new_peers {
+            stream.rank = stream.rows + 1;
+            stream.dense_rank += 1;
+        }
+        stream.key = Some(key);
+        stream.order = Some(order);
+        if self.gate.status == Status::Run {
+            for row in &group {
+                for ((func, call), count) in stream.funcs.iter().zip(&self.spec.funcs).zip(&mut stream.counts) {
+                    if !matches!(func, Running::Count) {
+                        continue;
+                    }
+                    let args = row_args(ex, call, row)?;
+                    if args.is_some_and(|args| !args.iter().any(|a| matches!(a, Datum::Null))) {
+                        *count += 1;
+                    }
+                }
+            }
+        }
+        let partitioned = !self.spec.partition_by.is_empty();
+        for mut row in group {
+            stream.rows += 1;
+            row.extend(stream.funcs.iter().zip(&stream.counts).map(|(func, count)| {
+                Datum::Int8(match func {
+                    Running::RowNumber => stream.rows,
+                    Running::Rank => stream.rank,
+                    Running::DenseRank => stream.dense_rank,
+                    Running::Count => *count,
+                })
+            }));
+            let kept = self.gate.admit(ex, row, stream.funcs.len(), partitioned, &mut self.done)?;
+            self.out.extend(kept);
+        }
         Ok(())
     }
 }
@@ -705,7 +910,14 @@ impl RowSource for WindowAggOp {
             if self.done {
                 return Ok(None);
             }
-            self.fill(ex)?;
+            match self.stream.take() {
+                Some(mut stream) => {
+                    let advanced = self.advance(ex, &mut stream);
+                    self.stream = Some(stream);
+                    advanced?;
+                }
+                None => self.fill(ex)?,
+            }
         }
     }
 
@@ -716,6 +928,10 @@ impl RowSource for WindowAggOp {
         self.input_done = false;
         self.done = false;
         self.out.clear();
+        self.gate.status = Status::Run;
+        if let Some(stream) = &mut self.stream {
+            stream.reset();
+        }
         Ok(())
     }
 }
@@ -743,7 +959,10 @@ pub fn build_window_agg(node: &PlanNode, n: &WindowAggNode, b: &mut BuildCtx) ->
         frame: n.frame.clone(),
         funcs,
     };
-    Ok(Box::new(WindowAggOp { spec, input, bounds: None, pending: None, input_done: false, done: false, out: VecDeque::new(), store }))
+    let gate = Gate { run_condition: n.run_condition.clone(), filter: n.filter.clone(), top: n.top, status: Status::Run };
+    let stream = gate.run_condition.as_ref().and_then(|_| Stream::new(&spec));
+    let out = VecDeque::new();
+    Ok(Box::new(WindowAggOp { spec, input, bounds: None, pending: None, input_done: false, done: false, out, store, gate, stream }))
 }
 
 #[cfg(test)]
