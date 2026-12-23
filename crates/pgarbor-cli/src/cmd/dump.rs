@@ -521,7 +521,8 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
     let (foreign_servers,foreign_after)=super::dump_extras::foreign_servers(s,&mut blockers)?;
     let mut routines=read_routines(s,&mut blockers)?;
     let triggers=read_triggers(s,&mut blockers)?;
-    let comments=super::dump_extras::comments(s,&mut blockers)?;
+    // With --no-comments no COMMENT statement is written, so no comment can block the dump.
+    let comments=if args.no_comments {Vec::new()} else {super::dump_extras::comments(s,&mut blockers)?};
     let rules=super::dump_extras::rules(s,&mut blockers)?;
     let mut relation_privileges=super::dump_extras::schema_privileges(s,&mut blockers)?;
     relation_privileges.extend(super::dump_extras::relation_privileges(s,&mut blockers)?);

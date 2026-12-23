@@ -414,14 +414,17 @@ pub struct DumpArgs {
     #[arg(short = 'o', long, value_name = "FILE")]
     pub output: Option<PathBuf>,
     /// Dump only object definitions, no data.
-    #[arg(long, conflicts_with = "data_only")]
+    #[arg(short = 's', long, conflicts_with = "data_only")]
     pub schema_only: bool,
     /// Dump only data, no object definitions.
-    #[arg(long)]
+    #[arg(short = 'a', long)]
     pub data_only: bool,
     /// Emit data as `COPY ... FROM stdin` blocks instead of INSERT statements.
     #[arg(long)]
     pub copy: bool,
+    /// Do not write the COMMENT statements of any object.
+    #[arg(long)]
+    pub no_comments: bool,
 }
 
 // CONTRACT
