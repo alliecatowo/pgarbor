@@ -12,6 +12,8 @@ use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::Datum;
 
 use super::brin::{self, Ranges};
+use super::entries;
+use crate::heap_space;
 use crate::runtime::Executor;
 use crate::tabledesc::{table_desc, TableDesc};
 
@@ -43,8 +45,13 @@ pub fn call(ex: &mut Executor, name: &str, index: Oid, block: Option<i64>) -> Re
             Ok(Datum::Text(String::new()))
         }
         "gin_clean_pending_list" => {
-            open(ex, index, IndexMethod::Gin)?;
-            Ok(Datum::Int8(0))
+            let Some((td, i)) = open(ex, index, IndexMethod::Gin)? else { return Ok(Datum::Int8(0)) };
+            let idx = &td.indexes[i];
+            let from = heap_space::pending_from(&ex.cx, idx.oid)?;
+            let pages = entries::pending_pages(ex, idx, from)?;
+            let horizon = heap_space::flush_horizon(&ex.cx, td.oid)?;
+            heap_space::set_pending_from(&mut ex.cx, idx.oid, horizon)?;
+            Ok(Datum::Int8(i64::try_from(pages).unwrap_or(i64::MAX)))
         }
         _ => Err(PgError::internal(format!("{name} is not an index maintenance function"))),
     }

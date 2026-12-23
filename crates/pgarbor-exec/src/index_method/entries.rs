@@ -30,6 +30,7 @@ use std::ops::Bound;
 use pgarbor_catalog::index_am::KeyRule;
 use pgarbor_catalog::index_am::KeyCheck;
 use pgarbor_common::kv::prefix_upper_bound;
+use pgarbor_common::KvRead;
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::compare::pg_hash_bytes_extended;
 use pgarbor_types::context::TypeEnv;
@@ -336,6 +337,31 @@ pub(super) fn update(
         ex.txn().put(key, value)?;
     }
     Ok(())
+}
+
+/// Usable bytes of a page of the pending list: a page less its header and its opaque space.
+const PENDING_PAGE_BYTES: u64 = 8192 - 24 - 8;
+
+/// Pages the pending list of GIN index `idx` takes: the entries of the rows from `from` on, laid out as
+/// `ginHeapTupleFastInsert` writes them (an index tuple of the item and the row's TID, and its line
+/// pointer), packed into pages with no gaps. Entries of a row that is later than `from` are counted here
+/// whatever `fastupdate` said when they were written; no list is kept between calls.
+pub(super) fn pending_pages(ex: &mut Executor, idx: &IndexDesc, from: u64) -> Result<u64> {
+    let prefix = index_prefix(idx.oid);
+    let mut bytes = 0u64;
+    for item in ex.cx.txn.scan_prefix(&prefix)? {
+        let (key, _) = item?;
+        // [index oid] [key column] [item] [rowid u64 BE]: the item is at least one byte, the column one.
+        let corrupt = || PgError::corruption(format!("index \"{}\" has a malformed entry", idx.name));
+        let at = key.len().checked_sub(8).filter(|at| *at > prefix.len()).ok_or_else(corrupt)?;
+        let rowid = u64::from_be_bytes(key[at..].try_into().map_err(|_| corrupt())?);
+        if rowid < from {
+            continue;
+        }
+        let item_len = at - prefix.len() - 1;
+        bytes += (8 + item_len as u64).next_multiple_of(8) + 4;
+    }
+    Ok(bytes.div_ceil(PENDING_PAGE_BYTES))
 }
 
 pub(super) fn build(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<u64> {

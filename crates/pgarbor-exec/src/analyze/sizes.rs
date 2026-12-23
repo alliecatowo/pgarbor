@@ -141,7 +141,7 @@ pub(crate) fn record_builds(cx: &mut ExecContext, table: Oid, built: &[BuiltInde
             _ if b.entries == 0 => 0,
             _ => u32::try_from(index_pages(b.method, b.entries, b.key_size)).unwrap_or(0),
         };
-        heap_space::index_built(cx, b.index, pages, missing)
+        heap_space::index_built(cx, b.index, table, pages, missing)
     })
 }
 

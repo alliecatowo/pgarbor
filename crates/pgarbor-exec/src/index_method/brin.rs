@@ -1,8 +1,8 @@
 //! BRIN: one summary (smallest key, largest key, NULLs seen) per range of heap rows.
 //!
-//! PostgreSQL counts ranges in heap pages. Rows here have no pages, only rowids, so an index fixes when
-//! it is built how many rows a page of the table would hold ([`rows_per_page`]); block `b` stands for
-//! rowids `b * rows_per_page + 1 ..= (b + 1) * rows_per_page`.
+//! PostgreSQL counts ranges in heap pages. A row's block is the block of its `ctid` (`tid::from_rowid`), so
+//! block `b` stands for rowids `b * rows_per_page + 1 ..= (b + 1) * rows_per_page`, with [`rows_per_page`] the
+//! rows a block holds in `ctid` numbering. An index stores that figure when it is built.
 //!
 //! ## Layout (ON-DISK FORMAT)
 //! ```text
@@ -33,7 +33,7 @@ use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use pgarbor_types::context::TypeEnv;
 use pgarbor_types::keycodec::{self, KeyColumn};
-use pgarbor_types::{registry, Datum, TypeId};
+use pgarbor_types::{registry, tid, Datum, TypeId};
 
 use super::{keys_of, query_get, query_scan, rule, Bitmap, Search, SearchTest, Span};
 use crate::ddl_driver::run_ddl;
@@ -294,38 +294,10 @@ fn parse_key(key: &[u8]) -> Result<(u64, Option<u64>)> {
     }
 }
 
-/// Rows a heap page of the table holds, from the rows it has now or, when it is empty, from the usual
-/// width of its column types.
-fn rows_per_page(ex: &mut Executor, td: &TableDesc) -> Result<u32> {
-    const PAGE: usize = 8192;
-    const PAGE_HEADER: usize = 24;
-    const LINE_POINTER: usize = 4;
-    const TUPLE_HEADER: usize = 24;
-    /// Wider rows are moved out of line until they fit this (`TOAST_TUPLE_TARGET`).
-    const MAX_TUPLE: usize = 2032;
-    const SAMPLE: usize = 256;
-
-    let types: Vec<TypeId> = td.col_types();
-    let mut cursor = HeapCursor::new(td.oid);
-    let (mut total, mut n) = (0usize, 0usize);
-    while n < SAMPLE {
-        let Some((_, row)) = cursor.next(ex, td, None)? else { break };
-        total += index_key::tuple_data_size(&ex.cx.se.env, &types, &row)?;
-        n += 1;
-    }
-    let env = &ex.cx.se.env;
-    let data = if n > 0 {
-        total.div_ceil(n)
-    } else {
-        td.live_cols()
-            .map(|c| env.type_info(c.ty.oid).and_then(|i| usize::try_from(i.len).ok()).unwrap_or(32))
-            .sum()
-    };
-    let tuple = ((TUPLE_HEADER + data).next_multiple_of(8)).min(MAX_TUPLE) + LINE_POINTER;
-    let options = env.snapshot().relation(td.oid).map(|r| r.options.as_slice()).unwrap_or_default();
-    let fillfactor = usize::try_from(int_option(options, "fillfactor", 100)).unwrap_or(100).clamp(10, 100);
-    let usable = (PAGE - PAGE_HEADER).saturating_sub(PAGE * (100 - fillfactor) / 100);
-    Ok(u32::try_from(usable / tuple).unwrap_or(1).max(1))
+/// Rows per heap block: the block a row is on is the one its `ctid` names (`tid::from_rowid`), so a range
+/// covers the blocks of the table as PostgreSQL's BRIN counts them.
+fn rows_per_page() -> u32 {
+    u32::try_from(tid::OFFSETS_PER_BLOCK).unwrap_or(u32::MAX)
 }
 
 // ------------------------------------------------------------------------------------ row changes
@@ -454,7 +426,7 @@ pub(super) fn build(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Resul
     }
     let pages = int_option(&idx.options, "pages_per_range", DEFAULT_PAGES_PER_RANGE);
     let meta = Meta {
-        rows_per_page: rows_per_page(ex, td)?,
+        rows_per_page: rows_per_page(),
         pages_per_range: u32::try_from(pages).map_err(|_| PgError::internal("pages_per_range is out of range"))?,
     };
     ex.txn().put(&meta_key(idx), &meta.encode())?;

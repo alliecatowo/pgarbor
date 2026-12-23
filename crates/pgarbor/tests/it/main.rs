@@ -85,6 +85,8 @@ mod pretty_viewdef;
 mod stored_definitions;
 mod maintenance_rights;
 mod relation_size;
+mod brin_ranges;
+mod gin_pending;
 mod temporal_keys;
 mod toast_catalog;
 mod toast_chunks;
