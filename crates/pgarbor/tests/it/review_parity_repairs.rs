@@ -29,3 +29,15 @@ fn a_column_of_a_view_keeps_its_dependency_on_its_type() {
                WHERE refobjid = 'e'::regtype AND deptype = 'n' AND classid <> 'pg_type'::regclass ORDER BY 1";
     assert_eq!(rows(&mut s, sql), vec![vec![text("column c of view v")], vec![text("rule _RETURN on view v")]]);
 }
+
+#[test]
+fn a_tablespace_with_a_moved_information_schema_table_is_not_empty() {
+    let db = Database::in_memory().expect("db");
+    let mut s = session(&db, "main");
+    execute(&mut s, "SET allow_in_place_tablespaces = on");
+    execute(&mut s, "CREATE TABLESPACE ts LOCATION ''");
+    execute(&mut s, "ALTER TABLE information_schema.sql_sizing SET TABLESPACE ts");
+    refused(&mut s, "DROP TABLESPACE ts", b"55000", "tablespace \"ts\" is not empty");
+    execute(&mut s, "ALTER TABLE information_schema.sql_sizing SET TABLESPACE pg_default");
+    execute(&mut s, "DROP TABLESPACE ts");
+}

@@ -91,6 +91,7 @@ pub fn holds_relations_in(data: &CatalogData, space: Oid) -> bool {
     let partitioned = |i: &Index| data.relations.get(&i.table).is_some_and(|r| r.kind == RelKind::PartitionedTable);
     data.relations.values().any(|r| r.tablespace == space && r.kind != RelKind::PartitionedTable)
         || data.indexes.values().any(|i| i.tablespace == space && !partitioned(i))
+        || data.ext.values().any(|o| matches!(o, ExtObject::BuiltinRelationAcl(a) if a.tablespace == Some(space)))
 }
 
 /// Partitioned tables and indexes that name the tablespace `space` for their partitions. They have no data
