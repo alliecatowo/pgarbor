@@ -57,6 +57,13 @@ fn a_registered_provider_stores_replaces_removes_and_forgets_labels() {
     assert_eq!(missing.sqlstate, SqlState::UNDEFINED_TABLE);
     let unnamed = s.simple_query("SECURITY LABEL FOR other_provider ON TABLE sl_lab IS 'x'").unwrap_err();
     assert_eq!(unnamed.message, "security label provider \"other_provider\" is not loaded");
+    execute(&mut s, "CREATE ROLE sl_user");
+    execute(&mut s, "SET ROLE sl_user");
+    let not_owner = s.simple_query("SECURITY LABEL ON TABLE sl_lab IS 'x'").unwrap_err();
+    assert_eq!((not_owner.sqlstate, not_owner.message.as_str()), (SqlState::INSUFFICIENT_PRIVILEGE, "must be owner of table sl_lab"));
+    let not_owner_column = s.simple_query("SECURITY LABEL ON COLUMN sl_lab.id IS 'x'").unwrap_err();
+    assert_eq!(not_owner_column.message, "must be owner of relation sl_lab");
+    execute(&mut s, "RESET ROLE");
     execute(&mut s, "SECURITY LABEL ON COLUMN sl_lab.id IS 'col-label'");
     assert_eq!(
         rows(&mut s, "SELECT objtype, objname, label FROM pg_seclabels WHERE objoid = 'sl_lab'::regclass AND objsubid = 1"),
