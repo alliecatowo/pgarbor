@@ -651,7 +651,8 @@ mod tests {
         assert!(s.namespace_by_name("public").is_none());
         assert_eq!(s.class_in_namespace(11, "pg_class"), Some(ClassRef::Relation(1259)));
         assert!(matches!(s.class_in_namespace(11, "pg_class_oid_index"), Some(ClassRef::SystemIndex(_))));
-        assert!(s.role_by_name("postgres").is_none());
+        // Every cluster has its bootstrap superuser, whether or not the data holds its row.
+        assert_eq!(s.role_by_name("postgres").map(|r| r.oid), Some(10));
         assert!(s.role_by_name("pg_monitor").is_some());
         assert!(s.database_by_name("template1").is_some());
         assert!(s.database_by_name("postgres").is_none());
