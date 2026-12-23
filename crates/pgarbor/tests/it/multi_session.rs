@@ -526,3 +526,24 @@ fn catalog_tables_show_own_ddl_and_not_what_others_committed_since() {
          "dropped_by_them; mine"),
     ]);
 }
+
+#[test]
+fn a_drop_that_waited_for_a_writer_leaves_no_rows_behind() {
+    let setup = "CREATE TABLE t(a int primary key); CREATE TABLE u(a int primary key)";
+    run(setup, &[
+        (1, RR, "1"),
+        (2, "BEGIN; INSERT INTO t VALUES (1); INSERT INTO u VALUES (1)", ""),
+        (1, "DROP TABLE t", WAITS),
+        (2, "COMMIT", ""),
+        (1, "", ""),
+        (1, "COMMIT", ""),
+        (2, "BEGIN; INSERT INTO u VALUES (2)", ""),
+        (1, "DROP TABLE u", WAITS),
+        (2, "COMMIT", ""),
+        (1, "", ""),
+        // New tables, wherever their OIDs come from, are empty and can be written.
+        (1, "CREATE TABLE t(a int primary key); CREATE TABLE u(a int primary key)", ""),
+        (1, "INSERT INTO t VALUES (1); INSERT INTO u VALUES (1), (2)", ""),
+        (2, "SELECT count(*) FROM t", "1"),
+    ]);
+}
