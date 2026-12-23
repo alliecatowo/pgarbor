@@ -60,7 +60,13 @@ pub fn listing_sql_with(listing: Listing, plus: bool, system: bool, pattern: &st
             } else {
                 format!("nspname ~ {}", sql_literal(&pattern_to_regex(pattern)))
             };
-            format!("SELECT nspname AS \"Name\", pg_catalog.pg_get_userbyid(nspowner) AS \"Owner\" FROM pg_catalog.pg_namespace WHERE {filter} ORDER BY 1")
+            // `+` adds the access privileges (one line per grant, as psql's printACLColumn) and the comment.
+            let extra = if plus {
+                ", CASE WHEN pg_catalog.array_length(nspacl, 1) = 0 THEN '(none)' ELSE pg_catalog.array_to_string(nspacl, E'\\n') END AS \"Access privileges\", pg_catalog.obj_description(oid, 'pg_namespace') AS \"Description\""
+            } else {
+                ""
+            };
+            format!("SELECT nspname AS \"Name\", pg_catalog.pg_get_userbyid(nspowner) AS \"Owner\"{extra} FROM pg_catalog.pg_namespace WHERE {filter} ORDER BY 1")
         }
         Listing::Databases => {
             let filter = if pattern.is_empty() { String::new() } else { format!("WHERE d.datname ~ {}", sql_literal(&pattern_to_regex(pattern))) };
