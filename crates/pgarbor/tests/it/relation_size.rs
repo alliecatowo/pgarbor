@@ -381,3 +381,25 @@ fn an_unknown_fork_name_of_a_missing_relation_is_null() {
         assert_eq!((refused.sqlstate.code(), refused.message.as_str()), ("22023", "invalid fork name"), "{rel}");
     }
 }
+
+#[test]
+fn a_size_that_counts_the_indexes_of_a_system_catalog_is_unsupported() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    // PostgreSQL counts these indexes, which are not stored here: no number rather than a short one.
+    for rel in ["pg_catalog.pg_class", "pg_catalog.pg_aggregate"] {
+        for function in ["pg_indexes_size", "pg_total_relation_size"] {
+            let sql = format!("SELECT {function}('{rel}')");
+            let refused = s.simple_query(&sql).expect_err(&sql);
+            assert_eq!(refused.sqlstate.code(), "0A000", "{sql}: {}", refused.message);
+        }
+        let heap = format!("SELECT pg_relation_size('{rel}') > 0, pg_table_size('{rel}') > 0");
+        assert_eq!(rows(&mut s, &heap), [[Datum::Bool(true), Datum::Bool(true)]], "{rel}");
+    }
+    // A view has no index.
+    assert_eq!(
+        rows(&mut s, "SELECT pg_indexes_size('pg_tables'), pg_total_relation_size('pg_tables')"),
+        [[Datum::Int8(0), Datum::Int8(0)]]
+    );
+    assert_eq!(rows(&mut s, "SELECT pg_database_size(current_database()) > 0"), [[Datum::Bool(true)]]);
+}

@@ -6,8 +6,8 @@
 //! ([`crate::heap_space`]). The free-space and visibility maps are not counted.
 //!
 //! Every call reads the relation. The indexes of the system catalogs are not stored: asking for the size
-//! of one is 0A000, and `pg_database_size` leaves them out, as it does the catalogs that are not
-//! materialized.
+//! of one, or for a size of a catalog that counts them, is 0A000. `pg_database_size` leaves them out, as
+//! it does the catalogs that are not materialized.
 use std::collections::HashMap;
 use std::ops::Bound;
 
@@ -94,6 +94,12 @@ pub(crate) fn call(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datu
                 "pg_relation_size" | "pg_table_size" => Indexes::None,
                 _ => Indexes::All,
             };
+            // Every table of pg_catalog has an index, and none of those are stored to be measured.
+            if matches!(indexes, Indexes::All)
+                && builtin::system_rel(oid).is_some_and(|r| r.namespace == builtin::PG_CATALOG_NAMESPACE)
+            {
+                return Err(PgError::unimplemented("CAT-49", "size of a system catalog index"));
+            }
             let t = table_pages(ex, oid, indexes)?;
             match name {
                 "pg_relation_size" => t.heap,
