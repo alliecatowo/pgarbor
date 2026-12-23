@@ -270,6 +270,13 @@ pub fn exec_truncate(cx: &mut ExecContext, t: &BoundTruncate) -> Result<ExecResu
             crate::rel_locks::lock_relation(cx, oid, LockMode::Share)?;
         }
     }
+    // PG `ExecuteTruncateGuts` gives each truncated table and its indexes a new file (RelationSetNewRelfilenumber).
+    let mut files = Vec::new();
+    for &oid in &rels {
+        files.push(oid);
+        files.extend(snap.indexes_of(oid).iter().map(|i| i.oid));
+    }
+    crate::utility::new_filenodes(cx, files)?;
     for &oid in &rels {
         crate::triggers::queue_after_statement(cx, oid, TriggerEvent::Truncate, &[])?;
     }

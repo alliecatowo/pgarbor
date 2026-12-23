@@ -389,7 +389,7 @@ impl CatalogTxn<'_> {
             return Err(errors::alter_action_not_supported("SET TABLESPACE", &shown, kind_plural(kind)));
         }
         self.require_owner(&ObjectAddress::relation(relation))?;
-        if self.is_system_class(relation) {
+        if self.is_system_class(relation) && !self.is_information_schema_table(relation) {
             return Err(errors::system_catalog_permission(&shown));
         }
         let space = self.target_tablespace(name)?;
@@ -405,11 +405,16 @@ impl CatalogTxn<'_> {
         let new = if space == home { 0 } else { space };
         let index = self.data.indexes.get(&relation).map(|i| i.tablespace);
         let table = self.data.relations.get(&relation).map(|r| r.tablespace);
-        let Some(old) = index.or(table) else {
-            let name = snap.class_identity(relation).map(|(_, name, _)| name.to_string());
-            let name = name.ok_or_else(|| errors::cache_lookup_failed("relation", relation))?;
-            let e = format!("cannot move system relation \"{name}\"");
-            return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, e));
+        let builtin = index.is_none() && table.is_none() && self.is_information_schema_table(relation);
+        let old = match index.or(table) {
+            Some(old) => old,
+            None if builtin => snap.relation(relation).map_or(0, |r| r.tablespace),
+            None => {
+                let name = snap.class_identity(relation).map(|(_, name, _)| name.to_string());
+                let name = name.ok_or_else(|| errors::cache_lookup_failed("relation", relation))?;
+                let e = format!("cannot move system relation \"{name}\"");
+                return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, e));
+            }
         };
         if old == new {
             return Ok(());
@@ -420,17 +425,31 @@ impl CatalogTxn<'_> {
         if new != 0 {
             self.store.lock_shared()?;
         }
+        if builtin {
+            // A built-in table keeps its rows in the build; only its tablespace is recorded, with the ACL row.
+            return self.update_relation_acl(relation, |r| {
+                r.tablespace = new;
+                Ok(())
+            });
+        }
         if index.is_some() {
             self.update_index(relation, |i| {
                 i.tablespace = new;
                 Ok(())
-            })
+            })?;
         } else {
             self.update_relation(relation, |r| {
                 r.tablespace = new;
                 Ok(())
-            })
+            })?;
         }
+        // PG `ATExecSetTableSpace` copies the storage into a new file in the new tablespace.
+        self.new_filenode(relation)
+    }
+
+    /// A built-in table of information_schema: PG does not treat it as a system catalog for moves.
+    fn is_information_schema_table(&self, oid: Oid) -> bool {
+        crate::builtin::builtin_relation(oid).is_some_and(|r| r.namespace == crate::builtin::INFORMATION_SCHEMA_NAMESPACE && r.kind == RelKind::Table)
     }
 
     /// The relations `ALTER ... ALL IN TABLESPACE from [OWNED BY owners] SET TABLESPACE to` moves, by OID,
@@ -471,6 +490,15 @@ impl CatalogTxn<'_> {
                     .collect()
             }
         };
+        // PG `AlterTableMoveAll` skips pg_catalog but not information_schema, whose tables are ordinary tables.
+        if kind == MovedKind::Table {
+            for b in crate::builtin::builtin_relations().iter().filter(|r| r.namespace == crate::builtin::INFORMATION_SCHEMA_NAMESPACE && r.kind == RelKind::Table) {
+                let here = snap.relation(b.oid).is_some_and(|r| r.tablespace == stored);
+                if here && (owners.is_empty() || owners.contains(&b.owner)) {
+                    found.push(b.oid);
+                }
+            }
+        }
         found.sort_unstable();
         for oid in &found {
             self.require_owner(&ObjectAddress::relation(*oid))?;

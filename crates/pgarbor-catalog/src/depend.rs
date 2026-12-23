@@ -375,7 +375,14 @@ fn derive_relation(snapshot: &CatalogSnapshot, r: &Relation, out: &mut Vec<DepEn
                 column.is_some_and(|c| c.type_id.oid == ty)
             })
         };
-        for d in v.query.depends_on.iter().filter(|d| !(d.class == ObjClass::Type && through_column(d.oid))) {
+        // PG `eliminate_duplicate_dependencies`: a whole-table reference gives way to the column references of
+        // the same table (a view over `select *` depends on each column, not on the table).
+        let whole_covered = |d: &crate::model::ObjectAddress| {
+            d.class == ObjClass::Relation
+                && d.sub_id == 0
+                && v.query.depends_on.iter().any(|x| x.class == ObjClass::Relation && x.oid == d.oid && x.sub_id != 0)
+        };
+        for d in v.query.depends_on.iter().filter(|d| !(d.class == ObjClass::Type && through_column(d.oid)) && !whole_covered(d)) {
             push(out, me, *d, DepType::Normal);
         }
     }

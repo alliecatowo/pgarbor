@@ -566,6 +566,10 @@ fn class_row(snap: &CatalogSnapshot, entry: &ClassEntry<'_>, schema: &'static Sy
             let mut c = system_class_cols(r);
             if let Some(rel) = snap.relation(r.oid) {
                 c.relacl = d::acl_array(rel.acl.as_ref());
+                // A built-in table that ALTER ... SET TABLESPACE moved (shared catalogs stay in pg_global).
+                if !c.relisshared {
+                    c.reltablespace = rel.tablespace;
+                }
             }
             c
         }
