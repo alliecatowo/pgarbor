@@ -97,6 +97,7 @@ pub fn check(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
             _ => String::new(),
         }
     };
+    owner_to_rolespec(&sig, src)?;
     // `ORDER` is reserved: after a comma it cannot start another item of the list, such as one of `PARTITION BY`.
     for i in 0..sig.len() {
         if matches!(sig[i].token, Token::Comma) && word(i + 1) == "ORDER" && word(i + 2) == "BY" {
@@ -622,6 +623,34 @@ pub(crate) fn colid(sig: &[&TokenWithSpan], i: usize, src: &SourceMap) -> Result
     Ok(i + 1)
 }
 
+/// `OWNER TO RoleSpec` (gram.y `RoleSpec`): the name `none` is refused by the grammar itself, quoted or
+/// not, at the name's token (42939, no DETAIL); the unquoted reserved word `user` is a syntax error at
+/// that token. Both run before any catalog lookup, as PostgreSQL's parser does.
+fn owner_to_rolespec(sig: &[&TokenWithSpan], src: &SourceMap) -> Result<()> {
+    for i in 0..sig.len().saturating_sub(2) {
+        let is_word = |t: &TokenWithSpan, kw: &str| match &t.token {
+            Token::Word(w) => w.quote_style.is_none() && w.value.eq_ignore_ascii_case(kw),
+            _ => false,
+        };
+        if !(is_word(sig[i], "OWNER") && is_word(sig[i + 1], "TO")) {
+            continue;
+        }
+        let role = sig[i + 2];
+        let Token::Word(w) = &role.token else { continue };
+        if w.value.eq_ignore_ascii_case("none") {
+            let e = PgError::new(SqlState::RESERVED_NAME, "role name \"none\" is reserved");
+            return Err(match src.pos_of_span(role.span.clone()) {
+                Some(p) => e.with_position(p),
+                None => e,
+            });
+        }
+        if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("user") {
+            return Err(at_token(role, src));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn at_token(t: &TokenWithSpan, src: &SourceMap) -> pgarbor_common::PgError {
     token_problem(t, src)
 }
@@ -638,6 +667,22 @@ mod tests {
         let e = parse(sql).expect_err(sql);
         assert_eq!(e.sqlstate.code(), "42601", "{sql}");
         (e.message.clone(), e.position)
+    }
+
+    /// `OWNER TO RoleSpec`: `none` is a grammar error (42939, positioned at the name, no DETAIL) however
+    /// it is quoted; the unquoted word `user` is a syntax error at its token.
+    #[test]
+    fn owner_to_rolespec_names() {
+        for sql in ["alter table t owner to none", "alter schema s owner to \"none\"", "alter table t owner to NONE"] {
+            let e = parse(sql).expect_err(sql);
+            assert_eq!(e.sqlstate.code(), "42939", "{sql}");
+            assert_eq!(e.message, "role name \"none\" is reserved", "{sql}");
+            assert!(e.position.is_some(), "{sql}");
+        }
+        let e = parse("alter table t owner to user").expect_err("user");
+        assert_eq!(e.sqlstate.code(), "42601");
+        assert_eq!(e.message, "syntax error at or near \"user\"");
+        assert!(parse("alter table t owner to \"user\"").is_ok());
     }
 
     #[test]
