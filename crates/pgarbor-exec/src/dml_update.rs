@@ -93,7 +93,28 @@ pub fn update_lock_mode(
     spec: &UpdateSpec,
     old: Option<&[Datum]>,
 ) -> Result<LockMode> {
-    let is_key = |c: i16| td.key_columns().any(|k| k == c) || td.fks_in.iter().any(|f| f.ref_cols.contains(&c));
+    member_lock_mode(ex, td, td, target, spec, old)
+}
+
+/// [`update_lock_mode`] for a row that `mtd` stores, a member of the target `td` (or `td` itself): the keys are
+/// those of the relation that stores the row. `spec` and `old` are in the target's layout.
+pub(crate) fn member_lock_mode(
+    ex: &mut Executor,
+    td: &TableDesc,
+    mtd: &TableDesc,
+    target: &ModifyTarget,
+    spec: &UpdateSpec,
+    old: Option<&[Datum]>,
+) -> Result<LockMode> {
+    let is_key = |c: i16| {
+        let stored = if mtd.oid == td.oid {
+            Some(c)
+        } else {
+            let column = usize::try_from(c - 1).ok().and_then(|i| td.cols.get(i));
+            column.and_then(|column| mtd.col_by_name(&column.name)).map(|column| column.attnum)
+        };
+        stored.is_some_and(|c| mtd.key_columns().any(|k| k == c) || mtd.fks_in.iter().any(|f| f.ref_cols.contains(&c)))
+    };
     if spec.generated.iter().any(|(c, _)| is_key(*c)) {
         return Ok(LockMode::ForUpdate);
     }

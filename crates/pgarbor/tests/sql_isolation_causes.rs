@@ -110,3 +110,21 @@ fn a_join_writer_runs_again_over_the_latest_row_version() {
         THEN RAISE 'wrong rows'; END IF; END $$";
     assert_eq!(run(&mut a, gone), None);
 }
+
+/// An update of a partition's row that keeps its keys does not block `FOR KEY SHARE`; a move to another partition does.
+#[test]
+fn a_partition_row_update_takes_the_weaker_lock_unless_it_moves_the_row() {
+    let db = std::sync::Arc::new(Database::in_memory().expect("database"));
+    let mut a = session(&db);
+    let setup = "CREATE TABLE p(k int, v int, w int) PARTITION BY RANGE (v); \
+        CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10); \
+        CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (10) TO (20); INSERT INTO p VALUES (1, 1, 1)";
+    assert_eq!(run(&mut a, setup), None);
+    let lock = "SET lock_timeout = 100; SELECT * FROM p FOR KEY SHARE";
+    let mut b = session(&db);
+    assert_eq!(run(&mut a, "BEGIN; UPDATE p SET w = 2"), None);
+    assert_eq!(run(&mut b, lock), None);
+    assert_eq!(run(&mut a, "UPDATE p SET v = 11"), None);
+    assert_eq!(run(&mut b, lock).as_deref(), Some("canceling statement due to lock timeout"));
+    assert_eq!(run(&mut a, "ROLLBACK"), None);
+}

@@ -845,7 +845,8 @@ fn run_merge(
                         if member != td.oid {
                             let mtd = crate::tabledesc::table_desc(&*ex.cx, member)?;
                             rowstore::check_not_self_modified(ex, member, rowid, "updated")?;
-                            let old = match lock_merge_target(ex, td, &mtd, spec, rowid_slot, target_system, input_row, rowid, has_source, LockMode::ForUpdate, &mut pinned)? {
+                            let mode = dml_update::member_lock_mode(ex, td, &mtd, target, u, None)?;
+                            let old = match lock_merge_target(ex, td, &mtd, spec, rowid_slot, target_system, input_row, rowid, has_source, mode, &mut pinned)? {
                                 TargetLock::Current(img) => img,
                                 TargetLock::Restart(next) => {
                                     restarted = Some(next);
