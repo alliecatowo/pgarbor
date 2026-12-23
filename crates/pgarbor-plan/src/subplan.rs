@@ -516,6 +516,8 @@ fn visit_kind_exprs_mut(kind: &mut NodeKind, f: &mut dyn FnMut(&mut BoundExpr) -
                 visit_vec(&mut call.args, f)?;
                 visit_opt(&mut call.filter, f)?;
             }
+            visit_opt(&mut n.run_condition, f)?;
+            visit_opt(&mut n.filter, f)?;
         }
         NodeKind::Sort(n) => {
             visit_sort_keys(&mut n.keys, f)?;

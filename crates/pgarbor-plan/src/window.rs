@@ -424,7 +424,9 @@ pub(crate) fn run_condition(
     let own = |e: &BoundExpr| matches!(&e.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == rt_index);
     [(left, right, true), (right, left, false)].into_iter().find_map(|(column, other, func_left)| {
         let ExprKind::Column(c) = &column.kind else { return None };
-        if !own(column) || other.any(&mut |e| own(e) || matches!(e.kind, ExprKind::WindowFunc(_) | ExprKind::Aggref(_))) {
+        // A column of a query around stays where it is: inside the sub-select it would be one level further out.
+        let reads = |e: &BoundExpr| matches!(e.kind, ExprKind::Column(_) | ExprKind::WindowFunc(_) | ExprKind::Aggref(_));
+        if !own(column) || other.any(&mut |e| reads(e)) {
             return None;
         }
         let value = exprs.get(usize::try_from(c.attnum).ok()?.checked_sub(1)?)?;

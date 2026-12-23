@@ -33,6 +33,13 @@ fn a_run_condition_ends_the_scan() {
         "(2,0,1,3) (4,0,2,3) (1,1,1,3) (3,1,2,3)",
     );
     same(s, "SELECT * FROM (SELECT x, rank() OVER (ORDER BY x/2) r FROM generate_series(1,9) g(x)) t WHERE r = 4", "(4,4) (5,4)");
+    // The end comes from a row of the query around.
+    same(
+        s,
+        "SELECT o.x, (SELECT count(*) FROM (SELECT row_number() OVER (ORDER BY g) rn FROM generate_series(1,10) g) t \
+         WHERE rn <= o.x) FROM (VALUES (3), (5)) o(x)",
+        "(3,3) (5,5)",
+    );
 }
 
 #[test]
