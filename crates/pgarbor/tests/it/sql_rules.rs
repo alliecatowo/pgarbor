@@ -577,3 +577,19 @@ fn backslash_quote_off_refuses_an_escaped_quote() {
     let e = s.simple_query("SELECT E'a\\'b'").unwrap_err();
     assert_eq!(e.message, "unsafe use of \\' in a string literal");
 }
+
+#[test]
+fn a_schema_with_a_moved_builtin_operator_class_is_not_dropped() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE SCHEMA s");
+    execute(&mut s, "ALTER OPERATOR CLASS pg_catalog.int4_ops USING btree SET SCHEMA s");
+    execute(&mut s, "ALTER OPERATOR FAMILY pg_catalog.integer_ops USING btree SET SCHEMA s");
+    for sql in ["DROP SCHEMA s", "DROP SCHEMA s CASCADE"] {
+        let e = s.simple_query(sql).unwrap_err();
+        assert_eq!(
+            (e.sqlstate.code(), e.message.as_str()),
+            ("2BP01", "cannot drop operator class s.int4_ops for access method btree because it is required by the database system")
+        );
+    }
+}
