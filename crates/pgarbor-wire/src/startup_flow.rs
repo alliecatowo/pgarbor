@@ -64,6 +64,8 @@ pub struct StartupInfo {
     pub minor: u16,
     /// `SessionOptions::startup_gucs` (module docs of `options_parse`).
     pub startup_gucs: Vec<(String, String)>,
+    /// `ServerConfig::command_line_gucs`.
+    pub command_line_gucs: Vec<(String, String)>,
     /// 4 (protocol 3.0) or 32 (protocol 3.2).
     pub cancel_key_len: usize,
 }
@@ -164,6 +166,7 @@ pub fn negotiate(io: &mut ConnIo, shared: &Shared, deadline: Instant) -> WireRes
                     application_name: last("application_name").unwrap_or("").to_owned(),
                     minor: effective_minor,
                     startup_gucs,
+                    command_line_gucs: shared.config.command_line_gucs.clone(),
                     cancel_key_len: if effective_minor == 0 { CANCEL_KEY_LEN_3_0 } else { CANCEL_KEY_LEN_3_2 },
                 }));
             }

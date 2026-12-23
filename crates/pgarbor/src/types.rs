@@ -268,6 +268,9 @@ pub struct SessionOptions {
     /// Startup GUCs from the `options` parameter (`-c name=value`) and unrecognized startup
     /// parameters that are valid GUC names, applied in order with session scope.
     pub startup_gucs: Vec<(String, String)>,
+    /// Server-start `-c name=value` settings (PG source `command line`), applied before
+    /// `startup_gucs` so that `RESET` returns to them.
+    pub command_line_gucs: Vec<(String, String)>,
     /// The caller converts what it gets from its client with [`crate::Session::text_codec`], and
     /// `client_encoding` starts as the database's encoding. Otherwise the session takes SQL text and names
     /// as Unicode.
@@ -286,6 +289,7 @@ impl Default for SessionOptions {
             server_port: None,
             cancel_key_len: 4,
             startup_gucs: Vec::new(),
+            command_line_gucs: Vec::new(),
             converts_text: false,
         }
     }

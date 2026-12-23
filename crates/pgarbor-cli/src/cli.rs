@@ -94,6 +94,10 @@ pub struct ServeOpts {
     /// Maximum number of simultaneous sessions.
     #[arg(long, default_value_t = 100)]
     pub max_connections: usize,
+    /// Server setting as PostgreSQL's `-c name=value` (repeatable): SHOW reports it and every session
+    /// starts with it. `max_connections` sets the session limit; `listen_addresses` one bind host.
+    #[arg(short = 'c', long = "set", value_name = "NAME=VALUE")]
+    pub settings: Vec<String>,
     /// Allow non-loopback `--host` (requires --auth password|md5|scram-sha-256; there is no TLS yet).
     #[arg(long)]
     pub allow_nonloopback: bool,

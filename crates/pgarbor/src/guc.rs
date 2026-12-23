@@ -97,6 +97,8 @@ pub enum GucSource {
     Default,
     /// Startup packet parameter (`client`).
     Client,
+    /// Server start option `-c name=value` (`command line`).
+    CommandLine,
     /// `ALTER ROLE/DATABASE ... SET` (`database` / `user`).
     Database,
     User,
@@ -118,6 +120,7 @@ impl GucSource {
             GucSource::Default => "default",
             GucSource::ConfigurationFile => "configuration file",
             GucSource::Client => "client",
+            GucSource::CommandLine => "command line",
             GucSource::Database => "database",
             GucSource::User => "user",
             GucSource::Global => "global",
@@ -255,6 +258,22 @@ impl GucTable {
         let inner: &mut GucInner = &mut guard;
         let rights = inner.rights.clone();
         apply_startup_as(inner, name, value, source, &rights)
+    }
+
+    /// Apply one server-start `-c name=value` setting: the value and `reset_val` become the
+    /// command-line value, which `RESET` returns to. Unlike a client startup parameter, the setting
+    /// may be in any context (PostgreSQL applies these before any client connects).
+    pub fn apply_command_line(&self, name: &str, value: &str) -> Result<()> {
+        let mut guard = self.inner.borrow_mut();
+        let inner: &mut GucInner = &mut guard;
+        let idx = lookup(inner, name)?;
+        let text = validate_value(inner, idx, value)?;
+        let slot = &mut inner.slots[idx];
+        slot.value = text.clone();
+        slot.reset_val = text;
+        slot.reset_source = GucSource::CommandLine;
+        set_source(inner, idx, GucSource::CommandLine);
+        Ok(())
     }
 
     /// Apply one stored `ALTER DATABASE/ROLE ... SET` entry at connection start. PostgreSQL applies
@@ -1566,6 +1585,20 @@ mod tests {
         let e = table.show("foo").expect_err("unknown");
         assert_eq!(e.sqlstate.code(), "42704");
         assert_eq!(e.message, "unrecognized configuration parameter \"foo\"");
+    }
+
+    #[test]
+    fn command_line_value_is_what_reset_returns_to() {
+        let table = GucTable::new(true);
+        table.apply_command_line("work_mem", "8MB").expect("command line value");
+        assert_eq!(table.show("work_mem").expect("known"), "8MB");
+        table.set("work_mem", &["1MB".to_string()], GucScope::Session).expect("set");
+        table.reset("work_mem", GucScope::Session).expect("reset");
+        assert_eq!(table.show("work_mem").expect("known"), "8MB");
+        let rows = table.setting_rows().expect("rows");
+        let row = rows.iter().find(|r| r.name == "work_mem").expect("row");
+        assert_eq!(row.source, "command line");
+        assert!(table.apply_command_line("no_such_parameter", "1").is_err());
     }
 
     #[test]
