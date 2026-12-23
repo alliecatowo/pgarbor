@@ -257,7 +257,11 @@ fn coerce_item(ex: &mut Executor, e: &SqlJsonExpr, item: Option<Item>, row: &[Da
         return finish(ex, e, Datum::Jsonb(item.to_jsonb()?), row);
     }
     let text = match &item {
-        Item::Datetime(d) => d.format()?,
+        // A datetime item reaches a non-JSON target as its own type's output (session DateStyle and zone).
+        Item::Datetime(d) => {
+            let (datum, ty) = d.datum();
+            pgarbor_types::io::output(&ex.cx.se.io_ctx(), ty, &datum)?
+        }
         Item::Json(j) => match j.as_ref() {
             Jsonb::String(s) if e.op == SqlJsonOp::Value || e.omit_quotes => s.clone(),
             Jsonb::Bool(b) if e.op == SqlJsonOp::Value => String::from(if *b { "t" } else { "f" }),
