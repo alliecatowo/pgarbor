@@ -260,7 +260,8 @@ fn evaluate_constant_calls(cx: &mut ExecContext, spec: &IndexSpec) -> Result<()>
     for stored in spec.keys.iter().filter_map(|k| k.expr.as_ref()).chain(spec.predicate.as_ref()) {
         bound.push(crate::ddl_table::bind_altered(cx, spec.table, stored)?.0);
     }
-    if bound.is_empty() {
+    // A mutable function is what the statement fails on (`CheckMutability`), before anything is evaluated.
+    if bound.is_empty() || bound.iter().any(|e| e.volatility() != Volatility::Immutable) {
         return Ok(());
     }
     let mut rt = Runtime::default();
@@ -270,7 +271,7 @@ fn evaluate_constant_calls(cx: &mut ExecContext, spec: &IndexSpec) -> Result<()>
 
 fn evaluate_constant_part(ex: &mut Executor, e: &BoundExpr) -> Result<()> {
     let varies = e.volatility() != Volatility::Immutable
-        || e.any(&mut |e| matches!(e.kind, ExprKind::Column(_) | ExprKind::Param(_) | ExprKind::SubLink(_)));
+        || e.any(&mut |e| matches!(e.kind, ExprKind::Column(_) | ExprKind::InputRef(_) | ExprKind::Param(_) | ExprKind::SubLink(_)));
     if !varies {
         return crate::eval::eval(ex, e, &[]).map(drop);
     }
