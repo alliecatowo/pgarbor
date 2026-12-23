@@ -64,3 +64,16 @@ fn long_keys_are_found_ordered_and_unique() {
     let db = Database::open(&path, Default::default()).expect("open again");
     check(&mut db.session("main", SessionOptions::default()).expect("session"));
 }
+
+/// PostgreSQL forms the index tuple over the INCLUDE columns as well, so a small key does not spare an
+/// oversized INCLUDE value from the btree limit.
+#[test]
+fn an_include_column_counts_toward_the_entry_size() {
+    let db = Database::in_memory().expect("database");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    s.simple_query("CREATE TABLE t(a int, c text); CREATE INDEX i ON t(a) INCLUDE (c)").expect("setup");
+    let error = s.simple_query(&format!("INSERT INTO t VALUES (1, {})", noise(4160))).expect_err("too long");
+    assert_eq!(error.sqlstate.code(), "54000");
+    assert_eq!(error.message, "index row size 4176 exceeds btree version 4 maximum 2704 for index \"i\"");
+    assert_eq!(error.detail.as_deref(), Some("Index row references tuple (0,1) in relation \"t\"."));
+}
