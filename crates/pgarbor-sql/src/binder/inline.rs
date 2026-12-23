@@ -5,13 +5,14 @@ use pgarbor_catalog::model::{acl_mode, ArgMode, FuncKind, FuncVolatility, Functi
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::{builtin_proc, CastContext, Volatility};
 use pgarbor_types::cast::CastStep;
+use pgarbor_types::context::TypeEnv;
 use pgarbor_types::{oids, TypeId};
 
 use super::coerce;
 use super::context::{BindContext, Binder, BoundArg};
 use super::routine::bind_body_statement;
 use crate::ir::{BoundExpr, BoundStatement, CoercionForm, DistinctSpec, ExprKind, FuncCallExpr, QueryBody};
-use crate::parser::{parse, parse_routine_body, Parsed, RawStatement};
+use crate::parser::{parse_in, parse_routine_body_in, Parsed, RawStatement};
 use crate::source::SourceMap;
 use sqlparser::ast::Statement;
 
@@ -97,8 +98,8 @@ pub(super) fn body_value(b: &mut Binder, f: &Function, call: &FuncCallExpr, purp
 
 fn analyze_body(b: &mut Binder, f: &Function, call: &FuncCallExpr) -> Result<Option<BoundExpr>> {
     let statements = match &f.sql_body {
-        Some(body) => parse_routine_body(&body.sql)?,
-        None => parse(&f.body)?,
+        Some(body) => parse_routine_body_in(TypeEnv::database_text(b.env).encoding, &body.sql)?,
+        None => parse_in(TypeEnv::database_text(b.env).encoding, &f.body)?,
     };
     let [statement] = statements.as_slice() else { return Ok(None) };
     // PG does not analyze a utility statement here. Binding DDL could ask about this same call again.

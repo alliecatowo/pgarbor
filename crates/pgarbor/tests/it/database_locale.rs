@@ -201,3 +201,22 @@ fn text_is_in_the_order_of_the_bytes_of_the_encoding() {
     let some = "SELECT string_agg(a, ' ') FROM (SELECT a FROM t WHERE a > '\u{141}' ORDER BY a) x";
     assert_eq!(text(&mut own, some), "\u{105} \u{e1}");
 }
+
+fn latin(db: &Database, name: &str, encoding: &str) -> Session {
+    let mut s = session(db, "main");
+    execute(&mut s, &format!("CREATE DATABASE {name} TEMPLATE template0 ENCODING '{encoding}' LOCALE 'C'"));
+    connect(db, name)
+}
+
+#[test]
+fn sql_function_bodies_are_read_in_the_database_encoding() {
+    let db = Database::in_memory().unwrap();
+    let mut s = latin(&db, "l1", "LATIN1");
+    for (check, name) in [("off", "f"), ("on", "g")] {
+        execute(&mut s, &format!("SET check_function_bodies = {check}"));
+        execute(&mut s, &format!("CREATE FUNCTION {name}() RETURNS text LANGUAGE sql AS 'SELECT E''\\xE9''::text'"));
+        assert_eq!(text(&mut s, &format!("SELECT {name}()")), "\u{e9}");
+    }
+    execute(&mut s, "CREATE FUNCTION h() RETURNS text LANGUAGE sql RETURN E'\\xE9'");
+    assert_eq!(text(&mut s, "SELECT h()"), "\u{e9}");
+}

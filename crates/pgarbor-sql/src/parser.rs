@@ -181,8 +181,13 @@ mod copy_stmt;
 /// Errors: 42601 syntax errors / unterminated literals (see `syntax_error`), 0A000 for recognized
 /// but unsupported statements (`classify`), 54001 nesting too deep.
 pub fn parse(sql: &str) -> Result<Vec<RawStatement>> {
+    parse_in(UTF8, sql)
+}
+
+/// [`parse`] for text in a database with `encoding`, whose `E''` escapes stand for bytes of it.
+pub fn parse_in(encoding: i32, sql: &str) -> Result<Vec<RawStatement>> {
     borrowed(|| {
-        let src = Arc::new(SourceMap::new(sql));
+        let src = Arc::new(SourceMap::new(sql).with_encoding(encoding));
         let tokens = tokenize_batch(sql, &src)?;
         parse_ranges(src, &tokens, split_statements(&tokens))
     })
@@ -246,8 +251,13 @@ pub(crate) fn tokenize_client(
 /// The statements of a stored SQL-standard routine body (`RETURN expr` or `BEGIN ATOMIC ... END`,
 /// written by `deparse_routine_body`), ready to bind.
 pub fn parse_routine_body(sql: &str) -> Result<Vec<RawStatement>> {
+    parse_routine_body_in(UTF8, sql)
+}
+
+/// [`parse_routine_body`] in a database with `encoding`.
+pub fn parse_routine_body_in(encoding: i32, sql: &str) -> Result<Vec<RawStatement>> {
     borrowed(|| {
-        let (body, src) = parse_routine_body_form(sql)?;
+        let (body, src) = parse_routine_body_form(encoding, sql)?;
         Ok(match body {
             RoutineBody::Return(stmt) => vec![stmt.to_raw(&src)],
             RoutineBody::Atomic(stmts) => stmts.iter().map(|s| s.to_raw(&src)).collect(),
@@ -256,8 +266,8 @@ pub fn parse_routine_body(sql: &str) -> Result<Vec<RawStatement>> {
 }
 
 /// [`parse_routine_body`] keeping which form the body has.
-pub(crate) fn parse_routine_body_form(sql: &str) -> Result<(RoutineBody, Arc<SourceMap>)> {
-    let src = Arc::new(SourceMap::new(sql));
+pub(crate) fn parse_routine_body_form(encoding: i32, sql: &str) -> Result<(RoutineBody, Arc<SourceMap>)> {
+    let src = Arc::new(SourceMap::new(sql).with_encoding(encoding));
     let tokens = tokenize_batch(sql, &src)?;
     let body = crate::parser_extra::routine::routine_body(&tokens, &src)?;
     Ok((body, src))

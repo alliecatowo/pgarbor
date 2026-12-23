@@ -509,7 +509,7 @@ pub fn call_sql_function(
     // Taken before any statement of the body runs, which may call other functions.
     let record_desc = cx.stmt.record_desc.take();
     let stmts = match &f.sql_body {
-        Some(body) => pgarbor_sql::parse_routine_body(&body.sql),
+        Some(body) => pgarbor_sql::parse_routine_body_in(cx.se.io_ctx().env.database_text().encoding, &body.sql),
         None => spi::parse_in_session(cx, &f.body),
     }
     .map_err(|e| sql_fn_context(e, f, 0, None))?;
