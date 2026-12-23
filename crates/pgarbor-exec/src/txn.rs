@@ -25,7 +25,8 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use pgarbor_catalog::model::stats::RowsWritten;
-use pgarbor_catalog::model::ObjKind;
+use pgarbor_catalog::model::{CatalogObject, ObjKind};
+use pgarbor_catalog::persist::codec::decode_object;
 use pgarbor_catalog::persist::keys::CatalogKey;
 use pgarbor_common::{KvIter, KvRead, KvWrite, Oid, PgError, RelId, Result, RowHeader, TxnId};
 use pgarbor_core::txn::{OuterSnapshot, TxnSnapshot};
@@ -1372,13 +1373,30 @@ impl KvRead for ExecCatalogStore<'_> {
     }
 }
 
+/// `relname` and `relnamespace` of the record of a relation.
+fn class_name(object: &CatalogObject) -> Option<(&str, Oid)> {
+    match object {
+        CatalogObject::Relation(r) => Some((&r.name, r.namespace)),
+        CatalogObject::Index(i) => Some((&i.name, i.namespace)),
+        CatalogObject::Sequence(s) => Some((&s.name, s.namespace)),
+        _ => None,
+    }
+}
+
 impl KvWrite for ExecCatalogStore<'_> {
     fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
         self.before_write(key)?;
-        // The record of a relation is its `pg_class` row: changing it leaves its OID, so it does not wait
-        // for FOR KEY SHARE (PG `heap_update` of a row whose keys stay).
+        // The record of a relation is its `pg_class` row: a change that leaves its OID, name and schema,
+        // the columns of the unique indexes, does not wait for FOR KEY SHARE (PG `heap_update`).
         match pgarbor_catalog::persist::keys::decode_key(key) {
-            Ok(CatalogKey::Object(ObjKind::Relation | ObjKind::Index | ObjKind::Sequence, _)) => {
+            Ok(CatalogKey::Object(kind @ (ObjKind::Relation | ObjKind::Index | ObjKind::Sequence), _)) => {
+                if let Some(old) = self.txn.get(key)? {
+                    let old = decode_object(kind, key, &old)?;
+                    let new = decode_object(kind, key, value)?;
+                    if class_name(&old) != class_name(&new) {
+                        return self.txn.put(key, value);
+                    }
+                }
                 self.txn.put_no_key_update(key, value)
             }
             _ => self.txn.put(key, value),
