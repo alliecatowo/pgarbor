@@ -530,3 +530,128 @@ fn a_writer_of_an_equal_key_waits_for_the_uncommitted_one() {
     assert_eq!(failure(&mut b, "INSERT INTO t VALUES (3, -1)").0, "23505");
     assert_eq!(column(&mut b, "SELECT id::text FROM t ORDER BY id"), "1 4");
 }
+
+/// A row that lost the conflicting key while the insert waited for it is not locked by that insert,
+/// whose retry goes by the key alone. Results from PostgreSQL 18.6.
+#[test]
+fn a_retried_on_conflict_leaves_the_row_that_lost_the_key_unlocked() {
+    for (meanwhile, rows) in [
+        ("UPDATE t SET v = 100 WHERE id = 1", "1:100 2:-1 50:-3"),
+        ("UPDATE t SET v = 100 WHERE id = 1; INSERT INTO t VALUES (7, 3)", "1:100 2:-1 107:3"),
+    ] {
+        let db = Database::in_memory().expect("database");
+        let mut a = session(&db);
+        run(&mut a, ABS_CLASS);
+        run(&mut a, "DELETE FROM t WHERE id > 2; CREATE UNIQUE INDEX t_abs ON t (v abs_ops)");
+        run(&mut a, "BEGIN; SELECT * FROM t WHERE id = 1 FOR UPDATE");
+        let (inserted, retried) = mpsc::channel();
+        let (looked, seen) = mpsc::channel();
+        // A session stays on its thread, so the insert that waits has one of its own.
+        thread::scope(|threads| {
+            let db = &db;
+            threads.spawn(move || {
+                let mut b = session(db);
+                run(&mut b, "SET lock_timeout = '10s'; BEGIN");
+                run(&mut b, "INSERT INTO t VALUES (50, -3) ON CONFLICT (v) DO UPDATE SET id = t.id + 100");
+                inserted.send(column(&mut b, "SELECT id::text || ':' || v::text FROM t ORDER BY id")).expect("receiver");
+                seen.recv_timeout(Duration::from_secs(20)).expect("the look at the row");
+                run(&mut b, "COMMIT");
+            });
+            assert!(retried.recv_timeout(Duration::from_millis(500)).is_err(), "the insert must wait for the row");
+            run(&mut a, meanwhile);
+            run(&mut a, "COMMIT");
+            assert_eq!(retried.recv_timeout(Duration::from_secs(10)).expect("the insert"), rows, "{meanwhile}");
+            assert_eq!(column(&mut a, "SELECT v::text FROM t WHERE id = 1 FOR UPDATE NOWAIT"), "100", "{meanwhile}");
+            looked.send(()).expect("receiver");
+        });
+    }
+}
+
+/// An insert of one key does not keep out the update of another row to a free key, so the two
+/// transactions may meet on that row without a deadlock. Results from PostgreSQL 18.6.
+#[test]
+fn an_uncommitted_insert_does_not_block_an_update_to_another_key() {
+    let db = Database::in_memory().expect("database");
+    let mut b = session(&db);
+    run(&mut b, ABS_CLASS);
+    run(&mut b, "DELETE FROM t; INSERT INTO t VALUES (1, 1), (2, 2); CREATE UNIQUE INDEX t_abs ON t (v abs_ops)");
+    let (inserted, first) = mpsc::channel();
+    let (updated, second) = mpsc::channel();
+    // A session stays on its thread, so the update that waits has one of its own.
+    thread::scope(|threads| {
+        let db = &db;
+        let waiting = threads.spawn(move || {
+            let mut a = session(db);
+            run(&mut a, "SET lock_timeout = '10s'; BEGIN; INSERT INTO t VALUES (3, 20)");
+            inserted.send(()).expect("receiver");
+            second.recv_timeout(Duration::from_secs(20)).expect("the update of the row");
+            run(&mut a, "UPDATE t SET v = 40 WHERE id = 1");
+            run(&mut a, "COMMIT");
+        });
+        first.recv_timeout(Duration::from_secs(5)).expect("the insert");
+        run(&mut b, "SET lock_timeout = '50ms'; BEGIN; UPDATE t SET v = -30 WHERE id = 1");
+        updated.send(()).expect("receiver");
+        thread::sleep(Duration::from_millis(500));
+        assert!(!waiting.is_finished(), "the second update must wait for the first");
+        run(&mut b, "COMMIT");
+        waiting.join().expect("the waiting update");
+    });
+    assert_eq!(column(&mut b, "SELECT id::text || ':' || v::text FROM t ORDER BY id"), "1:40 2:2 3:20");
+}
+
+/// Only the entries on the way to the new key's place are compared with it: for 100 after 1 to 32
+/// those are 17, 25, 29, 31 and 32, whatever order the rows were stored in. Results from PostgreSQL 18.6.
+#[test]
+fn a_write_compares_the_new_key_only_along_its_search_path() {
+    for values in ["generate_series(1, 32)", "(g * 13) % 32 + 1 FROM generate_series(0, 31) g"] {
+        for (other, rejected) in [(2, false), (16, false), (17, true), (25, true), (30, false), (32, true)] {
+            let db = Database::in_memory().expect("create");
+            let mut s = session(&db);
+            run(&mut s, &format!("CREATE FUNCTION c(int4, int4) RETURNS int4 LANGUAGE plpgsql IMMUTABLE STRICT AS $$
+                BEGIN
+                    IF ($1 = {other} AND $2 = 100) OR ($1 = 100 AND $2 = {other}) THEN RAISE 'compared'; END IF;
+                    RETURN btint4cmp($1, $2);
+                END $$;
+                CREATE OPERATOR CLASS o FOR TYPE int4 USING btree AS OPERATOR 1 <, FUNCTION 1 c(int4, int4);
+                CREATE TABLE t (v int4); CREATE INDEX ON t (v o); INSERT INTO t SELECT {values}"));
+            if rejected {
+                assert_eq!(failure(&mut s, "INSERT INTO t VALUES (100)").0, "P0001", "{other}");
+            } else {
+                run(&mut s, "INSERT INTO t VALUES (100)");
+            }
+        }
+    }
+}
+
+/// A write calls the function a number of times that does not grow with the index. PostgreSQL 18.6 calls it
+/// 13 times for this insert.
+#[test]
+fn a_write_to_a_large_compared_index_calls_the_function_a_bounded_number_of_times() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db);
+    run(&mut s, "CREATE SEQUENCE calls;
+        CREATE FUNCTION c(int4, int4) RETURNS int4 LANGUAGE plpgsql IMMUTABLE STRICT AS $$
+            BEGIN PERFORM nextval('public.calls'); RETURN btint4cmp($1, $2); END $$;
+        CREATE OPERATOR CLASS o FOR TYPE int4 USING btree AS OPERATOR 1 <, FUNCTION 1 c(int4, int4);
+        CREATE TABLE t (v int4); INSERT INTO t SELECT (g * 7919) % 2000 FROM generate_series(1, 2000) g;
+        CREATE INDEX ON t (v o); ALTER SEQUENCE calls RESTART");
+    run(&mut s, "INSERT INTO t VALUES (1000)");
+    let calls: i64 = column(&mut s, "SELECT last_value::text FROM calls").parse().expect("count");
+    assert!((1..400).contains(&calls), "{calls}");
+}
+
+/// NULLs ahead of the other keys do not keep the function from seeing a new key. From PostgreSQL 18.6.
+#[test]
+fn a_key_is_compared_past_a_run_of_nulls() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db);
+    run(&mut s, "CREATE FUNCTION c(int4, int4) RETURNS int4 LANGUAGE plpgsql IMMUTABLE STRICT AS $$
+            BEGIN
+                IF $1 = 100 OR $2 = 100 THEN RAISE 'compared'; END IF;
+                RETURN btint4cmp($1, $2);
+            END $$;
+        CREATE OPERATOR CLASS o FOR TYPE int4 USING btree AS OPERATOR 1 <, FUNCTION 1 c(int4, int4);
+        CREATE TABLE t (v int4); CREATE INDEX ON t (v o);
+        INSERT INTO t SELECT NULL FROM generate_series(1, 300); INSERT INTO t VALUES (1)");
+    assert_eq!(failure(&mut s, "INSERT INTO t VALUES (100)").0, "P0001");
+}

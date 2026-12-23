@@ -89,46 +89,93 @@ fn store(ex: &mut Executor, idx: &IndexDesc, rowid: u64, row: &[Datum], keys: &[
     }
 }
 
-/// How many entries [`probe`] compares a new key with.
-const PROBES: u32 = 8;
+/// How many entries [`probe`] looks among for the search path of a new key, so that a write costs the same
+/// however large the index is.
+const PROBE_ENTRIES: usize = 64;
 
 /// Call the comparison function on a new key, so that a key it rejects fails the write, as descending
 /// PostgreSQL's tree does. A unique index compares every entry ([`find_equal`]); another one compares
-/// its first [`PROBES`] that have a leading key.
-fn probe(ex: &mut Executor, idx: &IndexDesc, keys: &[Datum]) -> Result<()> {
+/// those a binary search for the new entry's place visits among the first [`PROBE_ENTRIES`] in row order,
+/// which in an index no larger than that are the ones PostgreSQL visits on a tree of one page.
+fn probe(ex: &mut Executor, idx: &IndexDesc, rowid: u64, keys: &[Datum]) -> Result<()> {
     if (idx.unique && can_conflict(idx, keys)) || keys.first().is_none_or(Datum::is_null) {
         return Ok(());
     }
     let prefix = index_prefix(idx.oid);
     let upper = prefix_upper_bound(&prefix);
     let mut last: Option<Vec<u8>> = None;
-    let mut left = PROBES;
+    let mut entries = Vec::new();
+    // Comparing with NULL calls nothing, so NULLs alone are no sample.
+    let mut has_key = false;
     let mut ticks = 0u32;
     loop {
         let lower = last.as_deref().map_or(Bound::Included(&prefix[..]), Bound::Excluded);
-        let batch = ex.txn().latest_scan_vec(lower, upper.as_deref().map_or(Bound::Unbounded, Bound::Excluded), SCAN_BATCH)?;
+        let batch = ex.txn().latest_scan_vec(lower, upper.as_deref().map_or(Bound::Unbounded, Bound::Excluded), PROBE_ENTRIES)?;
         for (_, value) in &batch {
             ex.tick(&mut ticks)?;
             let entry = decode(value)?;
-            if entry.keys.first().is_some_and(|k| !k.is_null()) {
-                compare_keys(ex, idx, keys, &entry.keys)?;
-                left -= 1;
-                if left == 0 {
-                    return Ok(());
-                }
+            let keyed = entry.keys.first().is_some_and(|k| !k.is_null());
+            if entries.len() < PROBE_ENTRIES || (keyed && !has_key) {
+                has_key |= keyed;
+                entries.push(entry);
             }
         }
-        if batch.len() < SCAN_BATCH {
-            return Ok(());
+        if batch.len() < PROBE_ENTRIES || (entries.len() >= PROBE_ENTRIES && has_key) {
+            break;
         }
         last = batch.into_iter().last().map(|(k, _)| k);
+    }
+    while !entries.is_empty() {
+        let (below, middle, above) = split_at_median(ex, idx, entries)?;
+        let order = compare_keys(ex, idx, keys, &middle.keys)?.then(rowid.cmp(&middle.rowid));
+        entries = if order == Ordering::Less { below } else { above };
+    }
+    Ok(())
+}
+
+/// The entry in the middle of the index order of `entries`, with those before and after it. The entries
+/// are stored in row order, so this selects without sorting them and compares only stored keys.
+fn split_at_median(ex: &mut Executor, idx: &IndexDesc, mut entries: Vec<Entry>) -> Result<(Vec<Entry>, Entry, Vec<Entry>)> {
+    let mut rank = entries.len() / 2;
+    let (mut below, mut above) = (Vec::new(), Vec::new());
+    let mut ticks = 0u32;
+    loop {
+        // The middle one in row order is the median when rows were inserted in key order.
+        if entries.is_empty() {
+            return Err(PgError::internal(format!("no median in index \"{}\"", idx.name)));
+        }
+        let pivot = entries.remove(entries.len() / 2);
+        let (mut less, mut greater) = (Vec::new(), Vec::new());
+        for entry in entries {
+            ex.tick(&mut ticks)?;
+            let order = compare_keys(ex, idx, &entry.keys, &pivot.keys)?.then(entry.rowid.cmp(&pivot.rowid));
+            if order == Ordering::Less { less.push(entry) } else { greater.push(entry) }
+        }
+        match rank.cmp(&less.len()) {
+            Ordering::Less => {
+                above.push(pivot);
+                above.append(&mut greater);
+                entries = less;
+            }
+            Ordering::Greater => {
+                rank -= less.len() + 1;
+                below.append(&mut less);
+                below.push(pivot);
+                entries = greater;
+            }
+            Ordering::Equal => {
+                below.append(&mut less);
+                above.append(&mut greater);
+                return Ok((below, pivot, above));
+            }
+        }
     }
 }
 
 pub(super) fn insert(ex: &mut Executor, idx: &IndexDesc, rowid: u64, row: &[Datum]) -> Result<()> {
     match keys_of(ex, idx, row)? {
         Some(keys) => {
-            probe(ex, idx, &keys)?;
+            probe(ex, idx, rowid, &keys)?;
             store(ex, idx, rowid, row, &keys, true)
         }
         None => Ok(()),
@@ -145,7 +192,7 @@ pub(super) fn delete(ex: &mut Executor, idx: &IndexDesc, rowid: u64, old_row: &[
 pub(super) fn update(ex: &mut Executor, idx: &IndexDesc, rowid: u64, old_row: &[Datum], new_row: &[Datum]) -> Result<()> {
     match keys_of(ex, idx, new_row)? {
         Some(keys) => {
-            probe(ex, idx, &keys)?;
+            probe(ex, idx, rowid, &keys)?;
             store(ex, idx, rowid, new_row, &keys, false)
         }
         None => delete(ex, idx, rowid, old_row),

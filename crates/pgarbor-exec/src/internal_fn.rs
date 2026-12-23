@@ -16,10 +16,11 @@ use pgarbor_types::context::TypeEnv;
 use pgarbor_types::contrib;
 use pgarbor_types::func::{self, FuncImpl};
 use pgarbor_types::registry::{base_type, element_type_of};
+use pgarbor_types::text::collate::with_collation;
 use pgarbor_types::{oids, Datum, TypeId};
 
 use crate::context::ExecContext;
-use crate::eval_call::with_func_ctx;
+use crate::eval_call::{with_collated_ctx, with_func_ctx};
 use crate::plfunc::CallOutput;
 use crate::runtime::{Executor, Runtime};
 use crate::session_fns;
@@ -162,10 +163,17 @@ fn signature_fits(env: &dyn TypeEnv, f: &Function, p: &BuiltinProc) -> bool {
 }
 
 /// Run `f`, a `LANGUAGE c` function. Only extension installation creates these.
-pub(crate) fn call_extension(cx: &mut ExecContext, f: &Function, args: &[Datum], want_set: bool) -> Result<CallOutput> {
+/// `collation` is the call's input collation, which the C function's comparisons follow.
+pub(crate) fn call_extension(
+    cx: &mut ExecContext,
+    f: &Function,
+    args: &[Datum],
+    want_set: bool,
+    collation: Oid,
+) -> Result<CallOutput> {
     let changes: RefCell<Vec<(String, String)>> = RefCell::default();
-    let session = contrib::Session {
-        env: &cx.se.env,
+    let output = with_collation(&cx.se.env, collation, |env| contrib::call(&contrib::Session {
+        env,
         io: &cx.se.io,
         setting: &|name| cx.se.guc.get(name),
         set_setting: &|name, value| {
@@ -173,8 +181,7 @@ pub(crate) fn call_extension(cx: &mut ExecContext, f: &Function, args: &[Datum],
             Ok(())
         },
         notice: &|n| cx.se.notices.borrow_mut().push(n),
-    };
-    let output = contrib::call(&session, &f.body, args)?;
+    }, &f.body, args))?;
     for (name, value) in changes.into_inner() {
         spi::set_setting(cx, &name, &value, false)?;
     }
@@ -218,9 +225,10 @@ pub(crate) fn open_set(
     args: &[Datum],
     arg_types: &[TypeId],
     result_type: TypeId,
+    collation: Oid,
 ) -> Result<crate::eval_srf::SrfIter> {
     let handle = resolve(cx, f)?;
-    with_func_ctx(cx, arg_types, result_type, |ctx| handle.call_set(args, ctx))
+    with_collated_ctx(cx, collation, arg_types, result_type, |ctx| handle.call_set(args, ctx))
 }
 
 /// Run the internal function `f`. Strictness of the declaration is applied by the caller; the
@@ -232,16 +240,17 @@ pub(crate) fn call(
     arg_types: &[TypeId],
     result_type: TypeId,
     want_set: bool,
+    collation: Oid,
 ) -> Result<CallOutput> {
     let handle = resolve(cx, f)?;
     if handle.proc.retset {
-        let rows = with_func_ctx(cx, arg_types, result_type, |ctx| handle.call_set(args, ctx)?.collect())?;
+        let rows = with_collated_ctx(cx, collation, arg_types, result_type, |ctx| handle.call_set(args, ctx)?.collect())?;
         return Ok(CallOutput::Set(rows));
     }
     let value = if session_fns::handles(handle.proc) {
         session_fns::call(&mut Executor::new(&mut Runtime::default(), cx), handle.proc, args, arg_types)?
     } else {
-        with_func_ctx(cx, arg_types, result_type, |ctx| handle.call(args, ctx))?
+        with_collated_ctx(cx, collation, arg_types, result_type, |ctx| handle.call(args, ctx))?
     };
     let value = match zero(f.ret) {
         Some(zero) if handle.proc.ret == oids::VOID => zero,

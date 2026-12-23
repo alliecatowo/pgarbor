@@ -113,7 +113,8 @@ pub fn lookup(cx: &ExecContext, oid: Oid) -> Result<Function> {
 }
 
 /// Call user function `oid` (module docs). `arg_types` are the static types of the evaluated
-/// arguments (resolved polymorphic types), `result_type` the call's resolved result type.
+/// arguments (resolved polymorphic types), `result_type` the call's resolved result type and
+/// `collation` its input collation (0 = the database default).
 pub fn call_user_function(
     cx: &mut ExecContext,
     oid: Oid,
@@ -121,8 +122,9 @@ pub fn call_user_function(
     arg_types: Vec<TypeId>,
     result_type: TypeId,
     want_set: bool,
+    collation: Oid,
 ) -> Result<CallOutput> {
-    call_user_function_shaped(cx, oid, args, arg_types, result_type, want_set, false)
+    call_user_function_shaped(cx, oid, args, arg_types, result_type, want_set, false, collation)
 }
 
 /// Like `call_user_function`; `const_args` says the call's argument expressions are all constants at the
@@ -136,10 +138,11 @@ pub fn call_user_function_shaped(
     result_type: TypeId,
     want_set: bool,
     const_args: bool,
+    collation: Oid,
 ) -> Result<CallOutput> {
     let f = lookup(cx, oid)?;
     crate::perm::require_call(cx, &f)?;
-    call_checked_function(cx, f, args, arg_types, result_type, want_set, const_args)
+    call_checked_function(cx, f, args, arg_types, result_type, want_set, const_args, collation)
 }
 
 /// Call the language validator `validator`, a user function, for the new routine `func` (the end of PG
@@ -152,7 +155,7 @@ pub(crate) fn validate_function(cx: &mut ExecContext, validator: Oid, func: Oid)
     let null_is_void = checker.ret == pgarbor_types::oids::VOID && checker.language != pgarbor_catalog::builtin::LANG_SQL;
     let ret = TypeId::of(checker.ret);
     let oid_type = vec![TypeId::of(pgarbor_types::oids::OID)];
-    let call = |cx: &mut ExecContext| call_checked_function(cx, checker, vec![Datum::Oid(func)], oid_type, ret, false, false);
+    let call = |cx: &mut ExecContext| call_checked_function(cx, checker, vec![Datum::Oid(func)], oid_type, ret, false, false, 0);
     let out = if cx.se.env.check_function_bodies() { with_proconfig(cx, &routine, call)? } else { call(cx)? };
     if out.into_scalar().is_null() && !null_is_void {
         return Err(PgError::internal(format!("function {validator} returned NULL")));
@@ -168,7 +171,7 @@ pub(crate) fn validate_options(cx: &mut ExecContext, check: &pgarbor_catalog::dd
     let ret = TypeId::of(f.ret);
     let args = vec![pgarbor_catalog::vrel::rowbuild::d::text_array(&check.options), Datum::Oid(check.catalog)];
     let types = vec![TypeId::TEXT_ARRAY, TypeId::of(pgarbor_types::oids::OID)];
-    let out = call_checked_function(cx, f, args, types, ret, false, false)?;
+    let out = call_checked_function(cx, f, args, types, ret, false, false, 0)?;
     if out.into_scalar().is_null() && !null_is_void {
         return Err(PgError::internal(format!("function {} returned NULL", check.validator)));
     }
@@ -184,13 +187,8 @@ pub(crate) fn call_checked_function(
     result_type: TypeId,
     want_set: bool,
     const_args: bool,
+    collation: Oid,
 ) -> Result<CallOutput> {
-    // Calls in the body have their own.
-    let collation = match std::mem::take(&mut cx.stmt.call_collation) {
-        // Arguments that conflict give the call none.
-        pgarbor_types::oids::INDETERMINATE_COLLATION => 0,
-        c => c,
-    };
     if f.strict && args.iter().any(|a| a.is_null()) {
         return Ok(if want_set || f.retset { CallOutput::Set(Vec::new()) } else { CallOutput::Scalar(Datum::Null) });
     }
@@ -209,13 +207,15 @@ pub(crate) fn call_checked_function(
         let engine = cx.se.env.snapshot().language(f.language).map(|l| l.engine());
         let out = match engine {
             Some(LanguageEngine::Sql) => {
+                // Arguments that conflict give the body no collation.
+                let collation = if collation == pgarbor_types::oids::INDETERMINATE_COLLATION { 0 } else { collation };
                 call_sql_function(cx, &f, &args, &arg_types, result_type, collation, want_set, const_args)
             }
             Some(LanguageEngine::PlPgSql) => crate::plpgsql::call_function(cx, &f, args, arg_types, result_type),
             Some(LanguageEngine::Internal) => {
-                crate::internal_fn::call(cx, &f, &args, &arg_types, result_type, want_set)
+                crate::internal_fn::call(cx, &f, &args, &arg_types, result_type, want_set, collation)
             }
-            Some(LanguageEngine::C) => crate::internal_fn::call_extension(cx, &f, &args, want_set),
+            Some(LanguageEngine::C) => crate::internal_fn::call_extension(cx, &f, &args, want_set, collation),
             Some(LanguageEngine::Unknown) | None => {
                 Err(PgError::unimplemented("EXE-06", format!("functions in language with OID {}", f.language)))
             }

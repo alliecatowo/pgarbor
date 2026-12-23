@@ -4,9 +4,10 @@
 //! CREATE EXTENSION also runs SQL statements ([`create_extension`]).
 use pgarbor_catalog::ddl::contrib::ExtensionPlan;
 use pgarbor_catalog::ddl::ext_spec::ExtDdl;
-use pgarbor_catalog::ddl::foreign::ForeignDdl;
+use pgarbor_catalog::ddl::foreign::{ForeignChange, ForeignDdl};
 use pgarbor_catalog::env::CatalogEnv;
 use pgarbor_catalog::model::ObjClass;
+use pgarbor_catalog::DdlOutcome;
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
 use pgarbor_core::locks::LockMode;
 use pgarbor_sql::rewrite::SqlExprRewriter;
@@ -35,13 +36,6 @@ pub fn exec_ext(cx: &mut ExecContext, stmt: &ExtDdl) -> Result<ExecResult> {
             }
         }
     }
-    if let ExtDdl::Foreign(foreign) = stmt {
-        // A user-defined option validator runs before the row is stored.
-        let (check, _) = run_ddl(cx, |ddl| ddl.foreign_option_check(foreign))?;
-        if let Some(check) = check {
-            crate::plfunc::validate_options(cx, &check)?;
-        }
-    }
     if let ExtDdl::CreateExtension { if_not_exists, name, schema, version, cascade } = stmt {
         create_extension(cx, *if_not_exists, name, schema.as_deref(), version.as_deref(), *cascade)?;
         return Ok(ExecResult::command(tag));
@@ -54,7 +48,12 @@ pub fn exec_ext(cx: &mut ExecContext, stmt: &ExtDdl) -> Result<ExecResult> {
         return Ok(ExecResult::command(tag));
     }
     let before = cx.se.env.clone();
+    let mut unvalidated = None;
     let applied = run_ddl(cx, |ddl| match stmt {
+        ExtDdl::Foreign(foreign) => {
+            unvalidated = ddl.run_foreign(foreign)?;
+            Ok(())
+        }
         // Moving member objects rewrites stored expression text.
         ExtDdl::AlterExtensionSchema { name, schema } => ddl.alter_extension_schema(name, schema, &SqlExprRewriter),
         ExtDdl::AlterTsConfig { .. } | ExtDdl::AlterTsDictionary { .. } => {
@@ -77,6 +76,10 @@ pub fn exec_ext(cx: &mut ExecContext, stmt: &ExtDdl) -> Result<ExecResult> {
             }
             return Err(error);
         }
+    };
+    let outcome = match unvalidated {
+        Some(change) => store_validated(cx, change)?,
+        None => outcome,
     };
     run_followups(cx, &outcome.follow_ups, None, &[])?;
     if matches!(stmt, ExtDdl::CreatePublication { .. }) && cx.se.guc.get("wal_level").as_deref() != Some("logical") {
@@ -109,6 +112,19 @@ pub fn subscription_outside_block(env: &CatalogEnv, stmt: &ExtDdl) -> Option<&'s
         ExtDdl::DropSubscription { name, .. } => outside_block_only(env.snapshot(), env.database(), name, None),
         _ => None,
     }
+}
+
+/// Call the user-defined validator for the options of a CREATE or ALTER, then store the row with exactly those.
+/// The validator may run statements: if one of them wrote the row to alter, the statement fails.
+fn store_validated(cx: &mut ExecContext, change: ForeignChange) -> Result<DdlOutcome> {
+    let view = cx.txn.open_read_view();
+    if let Some(check) = &change.check {
+        crate::plfunc::validate_options(cx, check)?;
+    }
+    if change.replaced_key().is_some_and(|key| view.is_some_and(|view| view.written(&key))) {
+        return Err(PgError::new(SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE, "attempted to update invisible tuple"));
+    }
+    Ok(run_ddl(cx, |ddl| ddl.store_foreign(change))?.1)
 }
 
 /// Call the user-defined option validator for the options of a new foreign table and of its columns. A failure

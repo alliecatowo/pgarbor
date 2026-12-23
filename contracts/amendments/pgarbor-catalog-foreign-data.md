@@ -6,8 +6,9 @@
   (`DROP ROLE`, `DROP OWNED`).
 - `AclObject` gains `ForeignDataWrapper` and `ForeignServer` (USAGE; no default for PUBLIC).
 - `ExtDdl::Foreign(ForeignDdl)` holds all statements (`ddl/foreign.rs`). `postgresql_fdw_validator` runs in the
-  catalog crate. For a validator that is a user function the executor first calls
-  `CatalogTxn::foreign_option_check`, runs the function, then runs the statement.
+  catalog crate. For a validator that is a user function `CatalogTxn::run_foreign` returns the finished row
+  instead of storing it. The executor runs the function, then stores that row with `CatalogTxn::store_foreign`; a
+  validator that wrote the row to alter makes the statement fail with 55000, as in PostgreSQL.
 - `vrel/foreign.rs` serves the system relations over these objects, which used to be `EmptyRelation`s.
 - `Relation::foreign` (`ForeignTable`: server, options, column options) marks a foreign table; kind `f`, no storage,
   NORMAL dependency on the server. `CreateTableExtra::foreign` carries the clauses of CREATE FOREIGN TABLE, which

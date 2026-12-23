@@ -325,3 +325,17 @@ fn privileges_come_before_policies_and_maintenance_defers_no_trigger() {
         ("42501".to_string(), "cannot fire deferred trigger within security-restricted operation".to_string())
     );
 }
+
+#[test]
+fn a_grant_on_a_pinned_object_depends_on_the_grantee() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE ROLE u; GRANT USAGE ON TYPE pg_catalog.int4 TO u; GRANT EXECUTE ON FUNCTION pg_sleep(float8) TO u");
+    let recorded = "SELECT concat_ws(' ', classid::regclass, objid, objsubid, deptype) FROM pg_shdepend \
+                    WHERE refobjid = 'u'::regrole ORDER BY objid";
+    assert_eq!(text(&mut s, recorded), ["pg_type 23 0 a", "pg_proc 2626 0 a"]);
+    assert_eq!(error(&mut s, "DROP ROLE u").0, "2BP01");
+    execute(&mut s, "REVOKE USAGE ON TYPE int4 FROM u; REVOKE EXECUTE ON FUNCTION pg_sleep(float8) FROM u");
+    assert_eq!(text(&mut s, recorded), Vec::<String>::new());
+    execute(&mut s, "DROP ROLE u");
+}

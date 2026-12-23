@@ -50,7 +50,8 @@ impl SortKeyRt {
             ty: spec.expr.ty,
             descending: spec.descending,
             nulls_first: spec.nulls_first,
-            using_op: spec.using_op.clone(),
+            // A `USING` operator compares under the collation of the key.
+            using_op: spec.using_op.clone().map(|op| OpRef { collation: spec.expr.collation, ..op }),
             collation: spec.expr.collation,
         }
     }

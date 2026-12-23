@@ -551,8 +551,6 @@ pub struct StmtState {
     pub security_restricted: bool,
     /// Row events of the running query that fire when it ends (`crate::after`).
     pub after: Vec<crate::after::AfterEvent>,
-    /// Input collation of the function call about to run, for a SQL function to take. 0: none.
-    pub(crate) call_collation: Oid,
     /// The triggers the running query fires, when `EXPLAIN ANALYZE` counts them.
     pub(crate) trigger_stats: Option<crate::trigger_stats::TriggerStats>,
     /// What the running query changed, by table and event: its transition tables (`crate::triggers`).
