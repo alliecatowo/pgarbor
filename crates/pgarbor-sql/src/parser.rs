@@ -442,6 +442,7 @@ fn stage_tokens(
     let toks = merge_operator_names(toks, src)?;
     let toks = spell_operator_runs(toks, src)?;
     let toks = prefix_qualified_operators(toks, src);
+    let toks = parenthesize_operator_subscripts(toks);
     let toks = mark_tablesample(toks, src)?;
     let toks = at_local(toks);
     let toks = drop_group_as_role(toks);
@@ -2814,6 +2815,72 @@ fn legacy_named_arguments(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
         }
     }
     out
+}
+
+/// PostgreSQL's subscript `[ a_expr ]` takes any expression, but sqlparser reads a subscript with a
+/// precedence floor at the PostgreSQL "other operator" level, so such an operator ends the subscript
+/// early: `x[3 OPERATOR(pg_catalog.-) 1]` and `x[1 | 0]` were syntax errors. A bracket that follows an
+/// operand, holds such an operator at its top level and no top-level comma or colon is wrapped in
+/// parentheses, which parses to the same expression.
+fn parenthesize_operator_subscripts(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len());
+    let mut i = 0;
+    while i < toks.len() {
+        if matches!(toks[i].token, Token::LBracket) && follows_operand(&out) {
+            if let Some((close, has_operator)) = scan_subscript(&toks, i) {
+                if has_operator {
+                    out.push(toks[i].clone());
+                    out.push(TokenWithSpan::wrap(Token::LParen));
+                    out.extend(toks[i + 1..close].iter().cloned());
+                    out.push(TokenWithSpan::wrap(Token::RParen));
+                    out.push(toks[close].clone());
+                    i = close + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(toks[i].clone());
+        i += 1;
+    }
+    out
+}
+
+/// The index of the `]` that closes the bracket at `toks[open]`, and whether the bracket holds an
+/// operator of PostgreSQL's other-operator level at its top level. None for a top-level comma or
+/// colon (an array constructor or a slice), or when the brackets do not close.
+fn scan_subscript(toks: &[TokenWithSpan], open: usize) -> Option<(usize, bool)> {
+    let mut depth = 0usize;
+    let mut has_operator = false;
+    for (j, t) in toks.iter().enumerate().skip(open + 1) {
+        match &t.token {
+            Token::LParen | Token::LBracket => depth += 1,
+            Token::RParen => depth = depth.checked_sub(1)?,
+            Token::RBracket if depth == 0 => return Some((j, has_operator)),
+            Token::RBracket => depth -= 1,
+            Token::Comma | Token::Colon if depth == 0 => return None,
+            _ if depth == 0 && is_other_level_operator(&t.token) => has_operator = true,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Tokens that sqlparser gives PostgreSQL's other-operator precedence (`OPERATOR(..)` is a word).
+fn is_other_level_operator(token: &Token) -> bool {
+    matches!(
+        token,
+        Token::CustomBinaryOperator(_)
+            | Token::StringConcat
+            | Token::Sharp
+            | Token::ShiftLeft
+            | Token::ShiftRight
+            | Token::Pipe
+            | Token::Ampersand
+            | Token::Caret
+            | Token::Overlap
+            | Token::Question
+            | Token::ExclamationMark
+    ) || bare_word(token).as_deref() == Some("OPERATOR")
 }
 
 /// Stands one plain prefix token (`-`, spanning the whole spelling) in for a prefix `OPERATOR([schema.]op)`:
@@ -9898,6 +9965,9 @@ mod tests {
         let e = parse("SELECT 1__0").err().expect("junk");
         assert_eq!(e.message, "trailing junk after numeric literal at or near \"1__0\"");
         assert!(parse("SELECT OPERATOR(pg_catalog.@) '-4.5', 1 OPERATOR(pg_catalog.+) 2, OPERATOR(pg_catalog.-) 5").is_ok());
+        // A subscript takes any a_expr: an other-level operator inside `[ ]` does not end it early.
+        assert!(parse("SELECT (ARRAY[10, 20, 30])[3 OPERATOR(pg_catalog.-) 1], (ARRAY[10, 20, 30])[1 | 0]").is_ok());
+        assert!(parse("SELECT ARRAY[1 OPERATOR(pg_catalog.+) 1, 5], (ARRAY[1, 2])[1:2]").is_ok());
         assert!(parse("SELECT f(a := 1, b := 2)").is_ok());
         assert!(parse("CREATE TABLE u_t (U&\"d\\0061t\\+000061\" int4)").is_ok());
         assert!(parse("SELECT 1 AS U&\"a!!b\" UESCAPE '!'").is_ok());
