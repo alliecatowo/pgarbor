@@ -73,6 +73,38 @@ fn type_conflict(env: &dyn pgarbor_types::TypeEnv, msg: String, a: pgarbor_types
     PgError::new(SqlState::DATATYPE_MISMATCH, msg).with_detail(format!("{fa} versus {fb}"))
 }
 
+/// DETAIL of a collation conflict between two definitions of a column.
+fn collation_versus(env: &CatalogEnv, a: Oid, b: Oid) -> String {
+    let name = |oid: Oid| env.collation_info(oid).map_or_else(|| oid.to_string(), |c| c.name);
+    format!("\"{}\" versus \"{}\"", name(a), name(b))
+}
+
+/// `<what> has a storage parameter conflict`.
+fn storage_conflict(what: String, a: Option<u8>, b: Option<u8>) -> PgError {
+    let name = |storage: Option<u8>| match storage {
+        Some(b'p') => "PLAIN",
+        Some(b'e') => "EXTERNAL",
+        Some(b'm') => "MAIN",
+        Some(b'x') => "EXTENDED",
+        _ => "???",
+    };
+    PgError::new(SqlState::DATATYPE_MISMATCH, format!("{what} has a storage parameter conflict"))
+        .with_detail(format!("{} versus {}", name(a), name(b)))
+}
+
+/// Definitions of `column` that both name a compression method must name the same one.
+fn check_compression(column: &str, a: Option<u8>, b: Option<u8>) -> Result<()> {
+    let name = |method: u8| if method == b'l' { "lz4" } else { "pglz" };
+    match (a, b) {
+        (Some(a), Some(b)) if a != b => Err(PgError::new(
+            SqlState::DATATYPE_MISMATCH,
+            format!("column \"{column}\" has a compression method conflict"),
+        )
+        .with_detail(format!("{} versus {}", name(a), name(b)))),
+        _ => Ok(()),
+    }
+}
+
 /// Whether two CHECK constraints print the same (PG `constraints_equivalent`): the search_path each was
 /// created under does not matter.
 fn same_check(env: &CatalogEnv, a: &Constraint, b: &Constraint) -> Result<bool> {
@@ -197,14 +229,27 @@ impl<'a> CatalogTxn<'a> {
                             return Err(PgError::new(
                                 SqlState(*b"42P21"),
                                 format!("inherited column \"{}\" has a collation conflict", col.name),
+                            )
+                            .with_detail(collation_versus(&env, prev.collation.unwrap_or(0), col.collation)));
+                        }
+                        let storage = |s: Option<u8>| s.or_else(|| pgarbor_types::TypeEnv::type_info(&env, col.type_id.oid).map(|t| t.storage));
+                        if storage(prev.storage) != storage(col.storage) {
+                            return Err(storage_conflict(
+                                format!("inherited column \"{}\"", col.name),
+                                storage(prev.storage),
+                                storage(col.storage),
                             ));
                         }
+                        check_compression(&col.name, prev.compression, col.compression)?;
                         let prev_gen = prev.generated.as_ref().map(|g| g.kind);
                         if prev_gen != col.generated {
                             return Err(PgError::new(
                                 SqlState::DATATYPE_MISMATCH,
                                 format!("inherited column \"{}\" has a generation conflict", col.name),
                             ));
+                        }
+                        if inh[i].compression.is_none() {
+                            inh[i].compression = col.compression;
                         }
                         inh_count[i] += 1;
                         i
@@ -226,10 +271,9 @@ impl<'a> CatalogTxn<'a> {
                 if parent_nn.iter().any(|(a, _)| *a == col.attnum) {
                     nn_flags[idx] = true;
                 }
-                if col.generated.is_none() {
-                    if let Some(d) = &col.default {
-                        pending_defaults.push((idx, d.expr.clone()));
-                    }
+                // Parents must agree on a default and on a generation expression alike.
+                if let Some(d) = &col.default {
+                    pending_defaults.push((idx, d.expr.clone()));
                 }
             }
             let map = |a: i16| -> Option<i16> {
@@ -259,7 +303,7 @@ impl<'a> CatalogTxn<'a> {
                     .filter(|c| c.table == *parent && c.kind == ConstraintKind::Check && !c.no_inherit)
                     .cloned()
                     .collect();
-                v.sort_by_key(|c| c.oid);
+                v.sort_by(|a, b| a.name.cmp(&b.name));
                 v
             };
             for c in parent_checks {
@@ -353,9 +397,22 @@ impl<'a> CatalogTxn<'a> {
                             return Err(PgError::new(
                                 SqlState(*b"42P21"),
                                 format!("column \"{}\" has a collation conflict", local.name),
+                            )
+                            .with_detail(collation_versus(&env, ic, lc)));
+                        }
+                    }
+                    if local.storage.is_some() {
+                        let inherited =
+                            columns[i].storage.or_else(|| pgarbor_types::TypeEnv::type_info(&env, inh_ty.oid).map(|t| t.storage));
+                        if inherited != local.storage {
+                            return Err(storage_conflict(
+                                format!("column \"{}\"", local.name),
+                                inherited,
+                                local.storage,
                             ));
                         }
                     }
+                    check_compression(&local.name, columns[i].compression, local.compression)?;
                     let target = &mut columns[i];
                     if target.generated.is_some() {
                         if local.default.is_some() && local.generated.is_none() {
@@ -393,11 +450,13 @@ impl<'a> CatalogTxn<'a> {
                     }
                     if local.not_null.is_some() {
                         target.not_null = local.not_null.clone();
+                        target.not_null_no_inherit = local.not_null_no_inherit;
                     }
                     target.identity = local.identity.clone();
                     target.serial = local.serial;
                     if let Some(g) = &local.generated {
                         target.generated = Some(g.clone());
+                        bogus[i] = false;
                         local_exprs[i] = true;
                     }
                     if local.default.is_some() {
@@ -572,7 +631,8 @@ impl<'a> CatalogTxn<'a> {
                             ),
                         ));
                     }
-                    // PG `MergeWithExistingConstraint`: the local definition may not opt out of enforcement.
+                    // PG `MergeWithExistingConstraint`: the local definition may not opt out of enforcement,
+                    // but it may ask for it.
                     if k.enforced && !c.enforced {
                         return Err(PgError::new(
                             SqlState::INVALID_OBJECT_DEFINITION,
@@ -583,9 +643,10 @@ impl<'a> CatalogTxn<'a> {
                         ));
                     }
                     self.notice(PgError::notice(format!("merging constraint \"{}\" with inherited definition", k.name)));
-                    let n = k.inh_count;
+                    let (n, partition) = (k.inh_count, rel.partition_of.is_some());
                     self.update_constraint(c.oid, |c| {
                         c.inh_count = n;
+                        c.is_local &= !partition;
                         Ok(())
                     })?;
                 }
@@ -902,6 +963,53 @@ impl<'a> CatalogTxn<'a> {
         })
     }
 
+    /// `ALTER TABLE t OF type` (PG `ATExecAddOf`): the columns must be those of the type, in its order. `None` is
+    /// `NOT OF` (`ATExecDropOf`).
+    pub fn set_of_type(&mut self, table: Oid, of_type: Option<Oid>) -> Result<()> {
+        let rel = self.inherit_target(table, if of_type.is_some() { "OF" } else { "NOT OF" })?;
+        let wrong = |m: String| PgError::new(SqlState::WRONG_OBJECT_TYPE, m);
+        let Some(ty) = of_type else {
+            if rel.of_type.is_none() {
+                return Err(wrong(format!("\"{}\" is not a typed table", rel.name)));
+            }
+            return self.update_relation(table, |r| {
+                r.of_type = None;
+                Ok(())
+            });
+        };
+        let env = self.env()?;
+        let snap = self.snapshot()?;
+        let name = pgarbor_types::names::display_name(&env, ty);
+        let row = snap.user_relations().find(|r| r.rowtype != 0 && r.rowtype == ty);
+        let row = row.ok_or_else(|| wrong(format!("type {name} is not a composite type")))?;
+        if row.kind != RelKind::CompositeType {
+            return Err(wrong(format!("type {name} is the row type of another table"))
+                .with_detail("A typed table must use a stand-alone composite type created with CREATE TYPE."));
+        }
+        self.require_type_usage(ty)?;
+        if rel.partition_of.is_some() || !rel.inherits.is_empty() {
+            return Err(wrong("typed tables cannot inherit".to_string()));
+        }
+        let mismatch = |m: String| PgError::new(SqlState::DATATYPE_MISMATCH, m);
+        let mut columns = rel.columns.iter().filter(|c| !c.dropped);
+        for want in row.columns.iter().filter(|c| !c.dropped) {
+            let have = columns.next().ok_or_else(|| mismatch(format!("table is missing column \"{}\"", want.name)))?;
+            if have.name != want.name {
+                return Err(mismatch(format!("table has column \"{}\" where type requires \"{}\"", have.name, want.name)));
+            }
+            if have.type_id != want.type_id || have.collation != want.collation {
+                return Err(mismatch(format!("table \"{}\" has different type for column \"{}\"", rel.name, want.name)));
+            }
+        }
+        if let Some(extra) = columns.next() {
+            return Err(mismatch(format!("table has extra column \"{}\"", extra.name)));
+        }
+        self.update_relation(table, |r| {
+            r.of_type = Some(ty);
+            Ok(())
+        })
+    }
+
     /// `ALTER TABLE child NO INHERIT parent` (PG `ATExecDropInherit`, `RemoveInheritance`): columns and
     /// constraints stay, and become local once no other parent supplies them.
     pub fn drop_inherit(&mut self, table: Oid, parent: Oid) -> Result<()> {
@@ -966,10 +1074,11 @@ impl<'a> CatalogTxn<'a> {
         })
     }
 
-    /// Direct inheritance children of `parent` (`pg_inherits.inhrelid`), ordered by OID.
+    /// Direct inheritance children of `parent` (`pg_inherits.inhrelid`), ordered by OID, without a
+    /// partition that is being detached.
     pub fn inheritance_children(&self, parent: Oid) -> Vec<Oid> {
-        let mut v: Vec<Oid> =
-            self.data().relations.values().filter(|r| r.inherits.contains(&parent)).map(|r| r.oid).collect();
+        let children = self.data().relations.values().filter(|r| r.inherits.contains(&parent) && !r.detach_pending);
+        let mut v: Vec<Oid> = children.map(|r| r.oid).collect();
         v.sort_unstable();
         v
     }

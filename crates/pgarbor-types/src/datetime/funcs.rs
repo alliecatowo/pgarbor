@@ -1351,8 +1351,10 @@ fn parse_sane_timezone(name: &str, ctx: &FuncCtx) -> Result<NamedZone> {
         )
         .with_hint("Numeric time zones must have \"-\" or \"+\" as first character."));
     }
-    match tz::parse_numeric_offset(name)? {
-        Ok(east) => Ok(NamedZone::Fixed(east)),
+    // PG `DecodeTimezone` reads the numeric forms PG accepts (`+1:`, `+10:00:`, `+1:0`), which the
+    // zone-name lookup's stricter parser does not.
+    match crate::datetime::decode::decode_numeric_zone(name)? {
+        Ok(west) => Ok(NamedZone::Fixed(-west)),
         Err(DtErr::TzDispOverflow) => Err(PgError::new(
             SqlState::INVALID_PARAMETER_VALUE,
             format!("numeric time zone \"{name}\" out of range"),
@@ -1432,7 +1434,13 @@ fn resolve_zone_name(name: &str, ctx: &FuncCtx) -> Result<NamedZone> {
     match tz::lookup_zone_in(&ctx.io.time_zone, &lower)? {
         Ok(ZoneSpec::Fixed { secs_east, .. }) => Ok(NamedZone::Fixed(secs_east)),
         Ok(ZoneSpec::Region(word)) => Ok(NamedZone::Region(word)),
-        Err(_) => Err(bad_zone(name)),
+        // A POSIX rule keeps its case (`M3.2.0` is a month rule only with the capital M): PG looks the
+        // name up as written once no abbreviation or zone name matches it.
+        Err(_) => match tz::lookup_zone_in(&ctx.io.time_zone, name)? {
+            Ok(ZoneSpec::Fixed { secs_east, .. }) => Ok(NamedZone::Fixed(secs_east)),
+            Ok(ZoneSpec::Region(word)) => Ok(NamedZone::Region(word)),
+            Err(_) => Err(bad_zone(name)),
+        },
     }
 }
 

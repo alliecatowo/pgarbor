@@ -61,10 +61,14 @@ use std::io::{Read, Write};
 
 use pgarbor_catalog::acl::RoleGraph;
 use pgarbor_catalog::model::{acl_mode, RelKind};
-use pgarbor_common::{PgError, Result, SqlState};
+use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_plan::inline::FunctionInlining;
 use pgarbor_plan::plan::{InsertSpec, Plan};
+use pgarbor_plan::context::PlannerState;
+use pgarbor_plan::PlanContext;
 use pgarbor_sql::ir::stmt::CopyLogVerbosity;
 use pgarbor_sql::ir::{BoundCopy, BoundExpr, CopyDirection, CopyEndpoint, CopyFormat, CopyOptions, CopyTarget, TargetTable};
+use pgarbor_types::catalog_data::Volatility;
 use pgarbor_types::context::IoCtx;
 use pgarbor_types::io;
 use pgarbor_types::text::encoding::{check_client_encoding, encoding_id, server_bytes, server_text, TextCodec};
@@ -1125,7 +1129,7 @@ fn copy_to_query_rows(cx: &mut ExecContext, plan: &Plan, fmt: &Fmt, out: &mut Si
     // The client gets each row before the next one is computed: what that one raises comes after it.
     let batch = if out.per_row { 1 } else { FETCH_BATCH };
     loop {
-        let rows = stream.fetch(cx, Some(batch))?;
+        let rows = stream.fetch_before_after(cx, Some(batch))?;
         if rows.is_empty() {
             break;
         }
@@ -1138,6 +1142,8 @@ fn copy_to_query_rows(cx: &mut ExecContext, plan: &Plan, fmt: &Fmt, out: &mut Si
             out.row_done(&cx.se, &mut buf)?;
         }
     }
+    // The statement's AFTER triggers run once its last row is out (PG: `AfterTriggerEndQuery`).
+    stream.finish_after(cx)?;
     write_trailer(&mut buf, fmt);
     out.finish(&cx.se, &mut buf)?;
     Ok(count)
@@ -1158,6 +1164,10 @@ fn exec_copy_from(cx: &mut ExecContext, c: &BoundCopy, chan: &mut dyn CopyChanne
     if fmt.format != CopyFormat::Binary {
         check_client_encoding(fmt.codec.client, fmt.codec.server)?;
     }
+    // PG `CopyFrom` rejects FREEZE before it asks the wrapper of a foreign table for anything.
+    if c.options.freeze && cx.se.env.snapshot().relation(table.oid).is_some_and(|r| r.kind == RelKind::ForeignTable) {
+        return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "cannot perform COPY FREEZE on a foreign table"));
+    }
     let td = table_desc(cx, table.oid)?;
     let attnums: Vec<i16> = if columns.is_empty() {
         table.live_columns().filter(|tc| tc.generated.is_none()).map(|tc| tc.attnum).collect()
@@ -1174,6 +1184,11 @@ fn exec_copy_from(cx: &mut ExecContext, c: &BoundCopy, chan: &mut dyn CopyChanne
     }
 
     let spec = build_spec(table, &td, &attnums)?;
+    // PG `BeginCopyFrom` plans the defaults it may use, so a constant one that cannot be computed fails
+    // before any row is read.
+    let marked = table.columns.iter().filter(|tc| fmt.default.is_some() && attnums.contains(&tc.attnum));
+    let used = spec.defaults.iter().map(|(_, e)| e).chain(marked.filter_map(|tc| tc.default.as_ref()));
+    plan_defaults(cx, used)?;
     let where_expr: Option<BoundExpr> = match &c.where_ {
         Some(w) => {
             let columns = table.columns.iter().map(|c| (c.name.as_str(), c.ty, c.dropped));
@@ -1213,6 +1228,7 @@ fn exec_copy_from(cx: &mut ExecContext, c: &BoundCopy, chan: &mut dyn CopyChanne
         fmt: &fmt,
         skipped: 0,
     };
+    cx.stmt.written.push((td.oid, attnums.clone()));
     // A COPY run by a function is not part of the query that called it.
     let outer_changes = std::mem::take(&mut cx.stmt.changes);
     let outer_requeued = std::mem::take(&mut cx.stmt.requeued_after);
@@ -1221,12 +1237,34 @@ fn exec_copy_from(cx: &mut ExecContext, c: &BoundCopy, chan: &mut dyn CopyChanne
     cx.stmt.written.pop();
     cx.stmt.changes = outer_changes;
     cx.stmt.requeued_after = outer_requeued;
+    cx.stmt.written.pop();
     let count = copied?;
     Ok(ExecResult::command(format!("COPY {count}")))
 }
 
 /// The insert pipeline for COPY: defaults of unlisted columns and stored generated columns.
 /// Columns without a default stay NULL (`dml_insert::assemble_row`).
+/// Fold the constant parts of `defaults`, for the errors that raises.
+fn plan_defaults<'e>(cx: &ExecContext, defaults: impl Iterator<Item = &'e BoundExpr>) -> Result<()> {
+    let ctx = PlanContext {
+        env: &cx.se.env,
+        param_types: Vec::new(),
+        param_values: None,
+        options: crate::spi::plan_options(cx),
+        rows_written: None,
+        notices: Default::default(),
+        functions: FunctionInlining::new(|| {
+            Ok(crate::spi::bind_context(cx, &cx.se.env, &[], crate::spi::transform_null_equals(cx)).into())
+        }),
+    };
+    let mut planner = PlannerState::new(&ctx);
+    for default in defaults {
+        pgarbor_plan::simplify::simplify_expr(&mut planner, default.clone())?;
+    }
+    ctx.notices.take().into_iter().for_each(|n| cx.se.notice(n));
+    Ok(())
+}
+
 /// The conditions of `COPY FROM ... (FREEZE)` (PG `CopyFrom`): nobody may be able to see the table without
 /// the rows. Rows here become visible with the commit either way, so nothing else depends on the option.
 fn check_freeze(cx: &ExecContext, td: &TableDesc) -> Result<()> {
@@ -1436,6 +1474,20 @@ impl CopyFrom<'_> {
         Ok(Some(values))
     }
 
+    /// PG `CopyFrom` `insertMethod == CIM_SINGLE`: a BEFORE row INSERT trigger, or a volatile default
+    /// (`nextval` excepted) of a column the COPY fills, or a volatile WHERE, makes each row go in alone.
+    /// Otherwise the rows are inserted in batches and an index conflict has no line text.
+    fn single_row_insert(&self, cx: &ExecContext) -> bool {
+        const NEXTVAL_PROC_OID: Oid = 1574;
+        let volatile = |e: &BoundExpr| {
+            e.volatility_with(&mut |f| (f.func == NEXTVAL_PROC_OID).then_some(Volatility::Immutable)) == Volatility::Volatile
+        };
+        crate::triggers::has_row_before(cx, self.td.oid, pgarbor_catalog::model::TriggerEvent::Insert)
+            || self.spec.defaults.iter().any(|(_, e)| volatile(e))
+            || self.marker_defaults.iter().flatten().any(volatile)
+            || self.where_expr.is_some_and(|w| w.volatility() == Volatility::Volatile)
+    }
+
     /// Convert, filter and insert one record; `false` when nothing was inserted.
     fn copy_row(&mut self, ex: &mut Executor, fields: &[RawField], place: &mut Place) -> Result<bool> {
         let Some(values) = self.row_values(ex, fields, place)? else {
@@ -1482,6 +1534,7 @@ impl CopyFrom<'_> {
         let mut count = 0u64;
         let mut ticks = 0u32;
         let mut header = self.fmt.opts.header && !binary;
+        let single_insert = self.single_row_insert(ex.cx);
         loop {
             let next = reader.next_record(input, self.fmt, self.attnums.len());
             let mut place = Place {
@@ -1523,11 +1576,9 @@ impl CopyFrom<'_> {
                 Err(e) => Err(e),
             };
             let done = done.map_err(|e| {
-                // PostgreSQL inserts in batches unless a BEFORE row trigger has to see each row, so
+                // PostgreSQL inserts in batches unless `single_row_insert` says each row goes in alone, so
                 // an index conflict is found after the line's text is gone.
-                if matches!(e.sqlstate, SqlState::UNIQUE_VIOLATION | SqlState::EXCLUSION_VIOLATION)
-                    && !crate::triggers::has_row_before(ex.cx, self.td.oid, pgarbor_catalog::model::TriggerEvent::Insert)
-                {
+                if matches!(e.sqlstate, SqlState::UNIQUE_VIOLATION | SqlState::EXCLUSION_VIOLATION) && !single_insert {
                     place.record = None;
                     place.column = None;
                 }

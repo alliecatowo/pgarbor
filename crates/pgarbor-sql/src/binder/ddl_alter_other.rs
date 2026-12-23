@@ -31,7 +31,7 @@ use pgarbor_catalog::ddl::tablespace::MovedKind;
 use pgarbor_catalog::model::ObjClass;
 use pgarbor_catalog::ddl::alter_column::ColumnAttribute;
 use pgarbor_catalog::ddl::function::FunctionChanges;
-use pgarbor_catalog::ddl::spec::{DomainConstraintSpec, RoleChanges, SeqBound, SequenceOptions};
+use pgarbor_catalog::ddl::spec::{DomainConstraintSpec, RoleChanges, RoleMembersChange, SeqBound, SequenceOptions};
 use pgarbor_catalog::ddl::typedef::EnumPosition;
 use pgarbor_catalog::model::{FuncKind, FuncVolatility, ObjectAddress, RelKind, TypeDef};
 use pgarbor_catalog::snapshot::{ClassRef, UserTypeRef};
@@ -219,6 +219,8 @@ pub fn bind_alter_sequence(
     let cur = seq_cur(env, oid)?;
     match action {
         AlterSequenceAction::Options(opts) => {
+            // PG checks ownership before it reads any option.
+            require_owner(b, &ObjectAddress::relation(oid), None)?;
             let (options, owned_by) = alter_sequence_options(b, env, &cur, opts)?;
             Ok(alter(AlterAction::Sequence { sequence: oid, options, owned_by }))
         }
@@ -367,10 +369,10 @@ pub fn bind_alter_type_owner(b: &mut Binder, name: &ObjectName, role: &Ident) ->
     Ok(alter(AlterAction::TypeOwner { ty, new_owner }))
 }
 
-/// `ExtraStatement::LargeObject`. The OID follows PG `oidparse`: an integer constant wraps into the
-/// OID range (`-1` names 4294967295), anything wider is read by the OID input function.
-pub fn bind_large_object(b: &mut Binder, oid: &str, action: &LargeObjectAction) -> Result<BoundStatement> {
-    let oid = match oid.parse::<i32>() {
+/// PG `oidparse` of a `NumericOnly` constant: an integer wraps into the OID range (`-1` names
+/// 4294967295), anything wider is read by the OID input function.
+pub(super) fn parse_oid(oid: &str) -> Result<u32> {
+    Ok(match oid.parse::<i32>() {
         Ok(v) => v as u32,
         Err(_) if !oid.bytes().all(|c| c.is_ascii_digit() || c == b'+' || c == b'-') => {
             return Err(PgError::new(
@@ -384,7 +386,12 @@ pub fn bind_large_object(b: &mut Binder, oid: &str, action: &LargeObjectAction) 
                 format!("value \"{oid}\" is out of range for type oid"),
             )
         })?,
-    };
+    })
+}
+
+/// `ExtraStatement::LargeObject`.
+pub fn bind_large_object(b: &mut Binder, oid: &str, action: &LargeObjectAction) -> Result<BoundStatement> {
+    let oid = parse_oid(oid)?;
     let change = match action {
         LargeObjectAction::Comment(text) => {
             LargeObjectChange::Comment(text.clone().filter(|s| !s.is_empty()))
@@ -394,8 +401,8 @@ pub fn bind_large_object(b: &mut Binder, oid: &str, action: &LargeObjectAction) 
     Ok(BoundStatement::LargeObject { oid, change })
 }
 
-/// `ExtraStatement::AlterTableSetSchema`: `ALTER TABLE [IF EXISTS] [ONLY] t SET SCHEMA s`. A non-table
-/// relation is 42809 `"x" is not a table`.
+/// `ExtraStatement::AlterTableSetSchema`: `ALTER TABLE [IF EXISTS] [ONLY] t SET SCHEMA s`. It takes any
+/// relation but a composite type (PG `RangeVarCallbackForAlterRelation`); the catalog refuses indexes.
 pub fn bind_alter_table_set_schema(
     b: &mut Binder,
     if_exists: bool,
@@ -405,15 +412,12 @@ pub fn bind_alter_table_set_schema(
     let env = b.env;
     let qn = bind_name(b, name)?;
     let rel_schema = qn.schema_str();
-    let rel = match env.lookup_class(rel_schema, &qn.name)? {
-        Some(ClassRef::Relation(oid)) => {
-            let r = env.snapshot().relation(oid).ok_or_else(|| errors::cache_lookup_failed("relation", oid))?;
-            if !matches!(r.kind, RelKind::Table | RelKind::PartitionedTable) {
-                return Err(errors::not_a(&qn.name, "table"));
-            }
-            oid
+    let rel = match super::ddl_alter::alter_target(b, &qn)? {
+        Some((_, RelKind::CompositeType)) => {
+            return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("\"{}\" is a composite type", qn.name))
+                .with_hint("Use ALTER TYPE instead."))
         }
-        Some(_) => return Err(errors::not_a(&qn.name, "table")),
+        Some((oid, _)) => oid,
         None if if_exists => {
             return Ok(noop("ALTER TABLE", errors::kind_does_not_exist_skipping("relation", None, &qn.name)))
         }
@@ -537,6 +541,13 @@ pub fn bind_alter_type_rename_attribute(
 pub fn bind_alter_database(b: &mut Binder, name: &Ident, action: &AlterDatabaseAction) -> Result<BoundStatement> {
     let env = b.env;
     let db = b.ident(name);
+    if let AlterDatabaseAction::Options(options) = action {
+        let options = super::ddl_objects::bind_alter_database_options(db.clone(), options)?;
+        if !matches!(options, AlterAction::DatabaseTablespace { .. }) && env.snapshot().database_by_name(&db).is_none() {
+            return Err(errors::database_does_not_exist(&db));
+        }
+        return Ok(alter(options));
+    }
     // SET TABLESPACE checks the transaction block before the database lookup (executor), so it is
     // bound without the lookup here.
     if !matches!(action, AlterDatabaseAction::SetTablespace(_)) && env.snapshot().database_by_name(&db).is_none() {
@@ -562,22 +573,8 @@ pub fn bind_alter_database(b: &mut Binder, name: &Ident, action: &AlterDatabaseA
             let new_owner = ident_role(b, id)?;
             Ok(alter(AlterAction::DatabaseOwner { name: db, new_owner }))
         }
-        AlterDatabaseAction::Options { allow_connections, connection_limit, is_template } => {
-            if let Some(n) = connection_limit {
-                if *n < -1 {
-                    return Err(PgError::new(
-                        SqlState::INVALID_PARAMETER_VALUE,
-                        format!("invalid connection limit: {n}"),
-                    ));
-                }
-            }
-            Ok(alter(AlterAction::DatabaseOptions {
-                name: db,
-                allow_conn: *allow_connections,
-                conn_limit: *connection_limit,
-                is_template: *is_template,
-            }))
-        }
+        // Bound above.
+        AlterDatabaseAction::Options(_) => Err(PgError::internal("binder: database options were not bound")),
     }
 }
 
@@ -961,18 +958,6 @@ fn positive_number(e: &Expr, msg: &str) -> Result<f64> {
     Ok(v)
 }
 
-/// PG `AlterRole`: an empty password clears it with a NOTICE; NULL clears it silently.
-fn password_value(b: &mut Binder, pw: Option<String>) -> Option<Option<String>> {
-    match pw {
-        None => Some(None),
-        Some(s) if s.is_empty() => {
-            b.notice(PgError::notice("empty string is not a valid password, clearing password"));
-            Some(None)
-        }
-        Some(s) => Some(Some(s)),
-    }
-}
-
 /// `timestamptz` input of a VALID UNTIL string, as microseconds since 2000-01-01 UTC.
 fn timestamptz_input(b: &Binder, text: &str) -> Result<i64> {
     let d = pgarbor_types::io::input(&b.io_ctx(), TypeId::of(oids::TIMESTAMPTZ), text)?;
@@ -980,6 +965,24 @@ fn timestamptz_input(b: &Binder, text: &str) -> Result<i64> {
         Datum::TimestampTz(us) => Ok(us),
         _ => Err(PgError::internal("timestamptz input produced a non-timestamp value")),
     }
+}
+
+/// The name behind a `RoleSpec`; the keywords stand for the current or session user.
+fn member_name(b: &mut Binder, id: &Ident) -> String {
+    let user = match id.value.to_ascii_lowercase().as_str() {
+        _ if id.quote_style.is_some() => None,
+        "current_user" | "current_role" => Some(b.env.current_user()),
+        "session_user" => Some(b.env.session_user()),
+        _ => None,
+    };
+    let user = user.and_then(|oid| b.env.snapshot().role_name(oid)).map(str::to_string);
+    user.unwrap_or_else(|| b.ident(id))
+}
+
+/// `ExtraStatement::RenameGroup`.
+pub fn bind_rename_group(b: &mut Binder, name: &Ident, new_name: &Ident) -> Result<BoundStatement> {
+    let role = super::ddl_drop::owned_role_oid(b, name)?;
+    rename_role_action(role, b.ident(new_name))
 }
 
 /// ALTER ROLE option list -> `RoleChanges` (PG `AlterRole` option handling: a repeated option is
@@ -1031,15 +1034,16 @@ fn role_changes(b: &mut Binder, options: &[RoleOptionItem]) -> Result<RoleChange
             }
             RoleOptionAst::Password(p) => {
                 conflict("password", item)?;
-                ch.password = password_value(b, p.clone());
+                ch.password = Some(p.clone());
             }
             RoleOptionAst::ValidUntil(t) => {
                 conflict("validUntil", item)?;
                 valid_until = Some((t.as_str(), item.pos));
             }
-            RoleOptionAst::RoleMembers(_) => {
+            RoleOptionAst::RoleMembers(members) => {
                 conflict("rolemembers", item)?;
-                return Err(unsupported("ALTER ROLE ... USER member list"));
+                let members = members.iter().map(|m| member_name(b, m)).collect();
+                ch.members = Some(RoleMembersChange { drop: false, members });
             }
             // The parser does not produce the CREATE-only options for ALTER ROLE.
             RoleOptionAst::AddRoleTo(_) | RoleOptionAst::AdminMembers(_) | RoleOptionAst::Sysid => {
@@ -1063,8 +1067,16 @@ fn role_changes(b: &mut Binder, options: &[RoleOptionItem]) -> Result<RoleChange
 /// `ExtraStatement::AlterRole`: `ALTER ROLE|USER r [WITH] options`. The target role is resolved after
 /// the option list is checked (PG `AlterRole`); `CURRENT_USER` / `CURRENT_ROLE` / `SESSION_USER` are
 /// the keyword roles.
-pub fn bind_alter_role_options(b: &mut Binder, name: &Ident, options: &[RoleOptionItem]) -> Result<BoundStatement> {
-    let changes = role_changes(b, options)?;
+pub fn bind_alter_role_options(
+    b: &mut Binder,
+    name: &Ident,
+    options: &[RoleOptionItem],
+    drop_members: bool,
+) -> Result<BoundStatement> {
+    let mut changes = role_changes(b, options)?;
+    if let Some(change) = &mut changes.members {
+        change.drop = drop_members;
+    }
     let role = if name.quote_style.is_none() {
         match name.value.to_ascii_lowercase().as_str() {
             "current_user" | "current_role" => b.env.current_user(),
@@ -1133,7 +1145,7 @@ fn alter_user(b: &mut Binder, au: &AlterUser) -> Result<BoundStatement> {
     }
     let mut changes = RoleChanges::default();
     if let Some(p) = &au.password {
-        changes.password = password_value(b, p.password.clone());
+        changes.password = Some(p.password.clone());
     }
     Ok(alter(AlterAction::Role { role, changes }))
 }
@@ -1347,7 +1359,14 @@ fn resolve_owned_by(b: &mut Binder, env: &CatalogEnv, cur: &SeqCur, name: &Objec
             .with_detail(format!("This operation is not supported for {}.", rel_kind_plural(&other))))
         }
     }
-    let rel = env.snapshot().relation(rel_oid).ok_or_else(|| errors::cache_lookup_failed("relation", rel_oid))?;
+    let Some(rel) = env.snapshot().relation(rel_oid) else {
+        // A system catalog: never in the schema of a sequence.
+        return Err(if cur.owner == pgarbor_catalog::builtin::BOOTSTRAP_SUPERUSER {
+            errors::sequence_schema_mismatch()
+        } else {
+            errors::sequence_owner_mismatch()
+        });
+    };
     if rel.owner != cur.owner {
         return Err(errors::sequence_owner_mismatch());
     }
@@ -1455,12 +1474,13 @@ fn alter_sequence_options(
     merged.push(AstSequenceOption::IncrementBy(num_expr(&inc_text), true));
     merged.push(AstSequenceOption::MinValue(match &min_opt {
         Some(v) => v.as_deref().map(num_expr),
-        None if reset_min => None,
+        // NO MINVALUE or a reset takes the new type's own extreme, whatever the direction.
+        None if reset_min => Some(num_expr(&int_type_min(type_oid).to_string())),
         None => Some(num_expr(&cur.min.to_string())),
     }));
     merged.push(AstSequenceOption::MaxValue(match &max_opt {
         Some(v) => v.as_deref().map(num_expr),
-        None if reset_max => None,
+        None if reset_max => Some(num_expr(&int_type_max(type_oid).to_string())),
         None => Some(num_expr(&cur.max.to_string())),
     }));
     merged.push(AstSequenceOption::StartWith(num_expr(&start_text), true));

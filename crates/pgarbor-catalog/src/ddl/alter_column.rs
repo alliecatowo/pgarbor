@@ -104,6 +104,7 @@
 //!   `cannot move an owned sequence into another schema` / `cannot change owner of sequence "s"` and
 //!   DETAIL `Sequence "s" is linked to table "t".`
 use super::common::is_system_column_name;
+use super::ext_am::HEAP_OF_PARTITIONED;
 use super::spec::*;
 use crate::acl;
 use crate::errors;
@@ -359,24 +360,61 @@ pub fn check_heap_option(full_name: &str, value: &str) -> Result<()> {
     validate_option(HEAP_OPTIONS, full_name, value)
 }
 
-/// Look `full_name` (`fillfactor`, `toast.autovacuum_enabled`) up in `defs` and validate `value`.
+/// Validate the storage parameters `(name, value)` of `CREATE TABLE .. WITH (..)`: those of the table, then those
+/// of its TOAST table (`toast.name`), each in the order written.
+pub fn check_heap_options(options: &[(String, String)]) -> Result<()> {
+    check_options(HEAP_OPTIONS, options)
+}
+
+fn check_options(defs: &[OptDef], options: &[(String, String)]) -> Result<()> {
+    for (name, _) in options {
+        check_namespace(name)?;
+    }
+    for of_toast in [false, true] {
+        let mut seen: Vec<&str> = Vec::new();
+        for (name, value) in options.iter().filter(|(name, _)| name.contains('.') == of_toast) {
+            if seen.contains(&name.as_str()) {
+                let base = name.split_once('.').map_or(name.as_str(), |(_, base)| base);
+                return Err(PgError::new(
+                    SqlState::INVALID_PARAMETER_VALUE,
+                    format!("parameter \"{base}\" specified more than once"),
+                ));
+            }
+            validate_option(defs, name, value)?;
+            seen.push(name);
+        }
+    }
+    Ok(())
+}
+
+/// The namespace of a storage parameter `namespace.name` can only be `toast`.
+fn check_namespace(full_name: &str) -> Result<()> {
+    match full_name.split_once('.') {
+        Some((n, _)) if n != "toast" => Err(errors::unrecognized_parameter_namespace(n)),
+        _ => Ok(()),
+    }
+}
+
+/// `RESET (name = value)` gets through the grammar and is refused here (PG `transformRelOptions`).
+pub(super) fn refuse_reset_values(reset: &[String]) -> Result<()> {
+    if reset.iter().any(|name| name.contains('=')) {
+        return Err(PgError::new(SqlState::SYNTAX_ERROR, "RESET must not include values for parameters"));
+    }
+    Ok(())
+}
+
+/// Look `full_name` (`fillfactor`, `toast.autovacuum_enabled`) up in `defs` and validate `value`. Errors name the
+/// parameter without its namespace.
 fn validate_option(defs: &[OptDef], full_name: &str, value: &str) -> Result<()> {
+    check_namespace(full_name)?;
     let (ns, base) = match full_name.split_once('.') {
         Some((n, b)) => (Some(n), b),
         None => (None, full_name),
     };
-    if let Some(n) = ns {
-        if n != "toast" {
-            return Err(PgError::new(
-                SqlState::INVALID_PARAMETER_VALUE,
-                format!("unrecognized parameter namespace \"{n}\""),
-            ));
-        }
-    }
     let def = defs.iter().find(|d| d.name == base && (ns.is_none() || d.toast));
     match def {
-        Some(d) => check_option_value(full_name, value, &d.ty),
-        None => Err(errors::unrecognized_parameter(full_name)),
+        Some(d) => check_option_value(base, value, &d.ty),
+        None => Err(errors::unrecognized_parameter(base)),
     }
 }
 
@@ -390,8 +428,7 @@ pub(super) fn merge_tablespace_options(existing: &[String], set: &[String], rese
     // No parameter of a tablespace is in a namespace, not even in `toast`.
     let namespace = |o: &String| split_option(o).0.split_once('.').map(|(namespace, _)| namespace.to_string());
     if let Some(namespace) = set.iter().chain(reset).find_map(namespace) {
-        let e = format!("unrecognized parameter namespace \"{namespace}\"");
-        return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, e));
+        return Err(errors::unrecognized_parameter_namespace(&namespace));
     }
     merge_options(TABLESPACE_OPTIONS, existing, set, reset)
 }
@@ -399,18 +436,9 @@ pub(super) fn merge_tablespace_options(existing: &[String], set: &[String], rese
 /// Apply `set` (validated, deduplicated) and `reset` to a stored `name=value` list, PG
 /// `transformRelOptions`: replaced options move to the end, reset names disappear.
 fn merge_options(defs: &[OptDef], existing: &[String], set: &[String], reset: &[String]) -> Result<Vec<String>> {
-    let mut parsed: Vec<(String, String)> = Vec::with_capacity(set.len());
-    for s in set {
-        let (name, value) = split_option(s);
-        validate_option(defs, &name, &value)?;
-        if parsed.iter().any(|(n, _)| *n == name) {
-            return Err(PgError::new(
-                SqlState::INVALID_PARAMETER_VALUE,
-                format!("parameter \"{name}\" specified more than once"),
-            ));
-        }
-        parsed.push((name, value));
-    }
+    refuse_reset_values(reset)?;
+    let parsed: Vec<(String, String)> = set.iter().map(|s| split_option(s)).collect();
+    check_options(defs, &parsed)?;
     let mut out: Vec<String> = Vec::with_capacity(existing.len() + parsed.len());
     for e in existing {
         let (n, _) = split_option(e);
@@ -692,15 +720,27 @@ impl<'a> CatalogTxn<'a> {
         }
         let attnum = (idx + 1) as i16;
         let snap = self.snapshot()?;
-        let cons = snap.constraints_of(table);
-        if cons.iter().any(|c| c.kind == ConstraintKind::PrimaryKey && c.columns.contains(&attnum)) {
-            return Err(errors::column_in_primary_key(column));
+        if rel.partition_of.is_some() {
+            let parent = rel.inherits.first().and_then(|p| snap.relation(*p));
+            if parent.and_then(|p| p.column_by_name(column)).is_some_and(|c| c.not_null) {
+                return Err(PgError::new(
+                    SqlState::INVALID_TABLE_DEFINITION,
+                    format!("column \"{column}\" is marked NOT NULL in parent table"),
+                ));
+            }
         }
-        let nn_name: Option<String> = cons
+        let constraint = snap
+            .constraints_of(table)
             .iter()
             .find(|c| c.kind == ConstraintKind::NotNull && c.columns.contains(&attnum))
-            .map(|c| c.name.clone());
-        if let Some(name) = nn_name {
+            .map(|c| (c.name.clone(), c.inh_count));
+        if let Some((name, inherited)) = constraint {
+            if inherited > 0 {
+                return Err(PgError::new(
+                    SqlState::INVALID_TABLE_DEFINITION,
+                    format!("cannot drop inherited constraint \"{name}\" of relation \"{}\"", rel.name),
+                ));
+            }
             self.drop_constraint(table, &name, DropBehavior::Restrict, false)?;
         }
         // The NOT NULL constraint row (if any) is gone; make sure the mirror flag is cleared.
@@ -865,7 +905,7 @@ impl<'a> CatalogTxn<'a> {
                 s.owned_by = None;
                 Ok(())
             })?;
-            self.drop_objects(&[ObjectAddress::relation(seq)], DropBehavior::Restrict)?;
+            self.drop_internally(&[ObjectAddress::relation(seq)], DropBehavior::Restrict)?;
         }
         Ok(())
     }
@@ -897,6 +937,19 @@ impl<'a> CatalogTxn<'a> {
                     column, rel.name
                 )));
             }
+            if snap.publication_rels().iter().any(|m| m.relid == table) {
+                return Err(PgError::new(
+                    SqlState::FEATURE_NOT_SUPPORTED,
+                    "ALTER TABLE / SET EXPRESSION is not supported for virtual generated columns in tables that are part of a publication",
+                )
+                .with_detail(format!(
+                    "Column \"{}\" of relation \"{}\" is a virtual generated column.",
+                    column, rel.name
+                )));
+            }
+        }
+        if gk == GeneratedKind::Stored {
+            self.refuse_row_type_use(&rel)?;
         }
         let oid = match &col.default {
             Some(d) => d.oid,
@@ -1185,15 +1238,13 @@ impl<'a> CatalogTxn<'a> {
         if self.is_system_class(rel) {
             return Err(errors::system_catalog_permission(&name));
         }
+        let unmovable = |m: String, hint: &str| PgError::new(SqlState::WRONG_OBJECT_TYPE, m).with_hint(hint);
         match kind {
             RelKind::Toast => {
-                return Err(errors::alter_action_not_supported("SET SCHEMA", &name, kind_plural(kind)));
+                return Err(unmovable(format!("cannot change schema of TOAST table \"{name}\""), "Change the schema of the table instead."));
             }
             RelKind::Index | RelKind::PartitionedIndex => {
-                return Err(PgError::unimplemented(
-                    "CAT-15",
-                    "ALTER INDEX SET SCHEMA (indexes live in their table's schema)",
-                ));
+                return Err(unmovable(format!("cannot change schema of index \"{name}\""), "Change the schema of the table instead."));
             }
             RelKind::Sequence => {
                 if let Some(seq) = snap.sequence(rel) {
@@ -1234,7 +1285,6 @@ impl<'a> CatalogTxn<'a> {
         if old_ns == new_schema {
             return Ok(());
         }
-        self.check_creatable_namespace(new_schema, &name)?;
 
         // Everything that moves with the relation.
         let idx_moves: Vec<(Oid, String)> = snap.indexes_of(rel).iter().map(|i| (i.oid, i.name.clone())).collect();
@@ -1336,6 +1386,10 @@ impl<'a> CatalogTxn<'a> {
     /// OWNER TO.
     // CONTRACT
     pub fn alter_relation_owner(&mut self, rel: Oid, new_owner: Oid) -> Result<()> {
+        if self.data().relations.get(&rel).is_some_and(|r| r.detach_pending) {
+            self.require_owner(&ObjectAddress::relation(rel))?;
+            self.require_no_pending_detach(rel)?;
+        }
         self.change_relation_owner(rel, new_owner, true)
     }
 
@@ -1515,6 +1569,7 @@ impl<'a> CatalogTxn<'a> {
             Some((_, _, k)) => k,
             None => return Err(errors::cache_lookup_failed("relation", rel)),
         };
+        refuse_reset_values(reset)?;
         match kind {
             RelKind::View => return self.set_view_options(rel, set, reset),
             RelKind::Index | RelKind::PartitionedIndex => return self.alter_index_options(rel, set, reset),
@@ -1587,6 +1642,13 @@ impl<'a> CatalogTxn<'a> {
             return Ok(());
         }
         let snap = self.snapshot()?;
+        if persistence == Persistence::Unlogged && snap.publication_rels().iter().any(|m| m.relid == table) {
+            return Err(PgError::new(
+                SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                format!("cannot change table \"{}\" to unlogged because it is part of a publication", rel.name),
+            )
+            .with_detail("Unlogged relations cannot be replicated."));
+        }
         if persistence == Persistence::Permanent {
             // A permanent table must not reference an unlogged one.
             for c in snap.constraints_of(table) {
@@ -1668,8 +1730,7 @@ impl<'a> CatalogTxn<'a> {
         )?;
         let partitioned = rel.kind == RelKind::PartitionedTable;
         rel.access_method = match (method, default) {
-            // `heap` (pg_am OID 2) is recorded explicitly on a partitioned table.
-            (Some("heap"), _) if partitioned => 2,
+            (Some("heap"), _) if partitioned => HEAP_OF_PARTITIONED,
             (Some(name), _) => self.table_access_method(name)?,
             (None, Some(name)) if !partitioned => self.table_access_method(name)?,
             (None, _) => 0,
@@ -1884,7 +1945,7 @@ mod tests {
         assert_eq!(e.message, "unrecognized parameter \"nosuch\"");
         assert!(validate_option(HEAP_OPTIONS, "toast.autovacuum_enabled", "false").is_ok());
         let e = validate_option(HEAP_OPTIONS, "toast.fillfactor", "50").unwrap_err();
-        assert_eq!(e.message, "unrecognized parameter \"toast.fillfactor\"");
+        assert_eq!(e.message, "unrecognized parameter \"fillfactor\"");
         let e = validate_option(HEAP_OPTIONS, "foo.fillfactor", "50").unwrap_err();
         assert_eq!(e.message, "unrecognized parameter namespace \"foo\"");
     }

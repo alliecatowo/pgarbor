@@ -19,6 +19,8 @@
 //!
 //! PG reference (read only, not copied): `src/backend/executor/nodeResult.c` (qual handling),
 //! `nodeAppend.c` (child switching and rescan), `nodeMaterial.c` (tuplestore replay and rescan).
+use std::collections::BTreeSet;
+use pgarbor_plan::partprune::PruneTree;
 use pgarbor_common::{PgError, Result};
 use pgarbor_plan::plan::{AppendNode, FilterNode, MaterializeNode, PlanNode, ProjectNode};
 use pgarbor_sql::ir::{BoundExpr, ExprKind};
@@ -26,7 +28,7 @@ use pgarbor_types::Datum;
 
 use crate::build::BuildCtx;
 use crate::eval::{eval_exprs, eval_qual};
-use crate::runtime::{Executor, Row, RowPosition, RowSource};
+use crate::runtime::{Executor, Row, RowPosition, RowSource, Walk};
 use crate::store_space::SharedStore;
 
 /// Filter operator: passes the input rows for which the predicate is TRUE.
@@ -53,6 +55,20 @@ impl RowSource for FilterOp {
                 return Ok(Some(row));
             }
         }
+    }
+
+    fn read_both_ways(&mut self) -> bool {
+        self.input.read_both_ways()
+    }
+
+    fn prev(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
+        while let Some(row) = self.input.prev(ex)? {
+            ex.tick(&mut self.ticks)?;
+            if eval_qual(ex, &self.predicate, &row)? {
+                return Ok(Some(row));
+            }
+        }
+        Ok(None)
     }
 
     fn rescan(&mut self, ex: &mut Executor, params: &[Datum]) -> Result<()> {
@@ -85,28 +101,38 @@ fn picked_slots(exprs: &[BoundExpr]) -> Option<Vec<usize>> {
     Some(slots)
 }
 
+impl ProjectOp {
+    fn project(&self, ex: &mut Executor, mut row: Row) -> Result<Row> {
+        if let Some(picks) = &self.picks {
+            let mut out = Vec::with_capacity(picks.len());
+            for &slot in picks {
+                let value = row.get_mut(slot).ok_or_else(|| PgError::internal("a projection reads a slot its input does not have"))?;
+                out.push(std::mem::replace(value, Datum::Null));
+            }
+            return Ok(out);
+        }
+        // Each expression is evaluated exactly once for this input row (eval_exprs).
+        eval_exprs(ex, &self.exprs, &row)
+    }
+}
+
 impl RowSource for ProjectOp {
     fn positions(&self, out: &mut Vec<RowPosition>) {
         self.input.positions(out);
     }
 
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
-        match self.input.next(ex)? {
-            Some(mut row) => {
-                if let Some(picks) = &self.picks {
-                    let mut out = Vec::with_capacity(picks.len());
-                    for &slot in picks {
-                        let value = row.get_mut(slot).ok_or_else(|| PgError::internal("a projection reads a slot its input does not have"))?;
-                        out.push(std::mem::replace(value, Datum::Null));
-                    }
-                    return Ok(Some(out));
-                }
-                // Each expression is evaluated exactly once for this input row (eval_exprs).
-                let out = eval_exprs(ex, &self.exprs, &row)?;
-                Ok(Some(out))
-            }
-            None => Ok(None),
-        }
+        let row = self.input.next(ex)?;
+        row.map(|row| self.project(ex, row)).transpose()
+    }
+
+    fn read_both_ways(&mut self) -> bool {
+        self.input.read_both_ways()
+    }
+
+    fn prev(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
+        let row = self.input.prev(ex)?;
+        row.map(|row| self.project(ex, row)).transpose()
     }
 
     fn rescan(&mut self, ex: &mut Executor, params: &[Datum]) -> Result<()> {
@@ -123,6 +149,10 @@ struct AppendOp {
     children: Vec<Box<dyn RowSource>>,
     /// Index of the child currently being drained; `children.len()` once everything is exhausted.
     idx: usize,
+    /// Steps that leave out children whenever the scan starts.
+    prune: Option<Box<PruneTree>>,
+    /// The children to read in this pass, once the steps have run.
+    live: Option<BTreeSet<usize>>,
 }
 
 impl RowSource for AppendOp {
@@ -131,7 +161,14 @@ impl RowSource for AppendOp {
     }
 
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
+        if let (Some(tree), None) = (&self.prune, &self.live) {
+            self.live = Some(crate::part_prune::live_children(ex, tree)?);
+        }
         while self.idx < self.children.len() {
+            if self.live.as_ref().is_some_and(|live| !live.contains(&self.idx)) {
+                self.idx += 1;
+                continue;
+            }
             match self.children[self.idx].next(ex)? {
                 Some(row) => return Ok(Some(row)),
                 None => self.idx += 1,
@@ -140,11 +177,31 @@ impl RowSource for AppendOp {
         Ok(None)
     }
 
+    fn read_both_ways(&mut self) -> bool {
+        self.children.iter_mut().all(|c| c.read_both_ways())
+    }
+
+    /// A child left behind stands after its last row, and one not reached yet before its first.
+    fn prev(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
+        loop {
+            if let Some(child) = self.children.get_mut(self.idx) {
+                if let Some(row) = child.prev(ex)? {
+                    return Ok(Some(row));
+                }
+            }
+            if self.idx == 0 {
+                return Ok(None);
+            }
+            self.idx -= 1;
+        }
+    }
+
     fn rescan(&mut self, ex: &mut Executor, params: &[Datum]) -> Result<()> {
         for child in self.children.iter_mut() {
             child.rescan(ex, params)?;
         }
         self.idx = 0;
+        self.live = None;
         Ok(())
     }
 
@@ -159,8 +216,8 @@ struct MaterializeOp {
     child: Box<dyn RowSource>,
     /// Rows pulled from the child so far (kept across rescans while the epoch is unchanged).
     buf: Vec<Row>,
-    /// Replay position: the next buffered row to return (`pos == buf.len()` means "pull from child").
-    pos: usize,
+    /// Which buffered row was returned last.
+    walk: Walk,
     /// The child returned `None`; the buffer is complete.
     child_done: bool,
     /// Epoch recorded when the buffer started to be filled; `None` when the buffer is invalid
@@ -174,17 +231,16 @@ struct MaterializeOp {
 
 /// A `MaterializeOp` over `child`; see the fields for `param_free`.
 pub(crate) fn materialize(child: Box<dyn RowSource>, param_free: bool, store: Option<SharedStore>) -> Box<dyn RowSource> {
-    Box::new(MaterializeOp { child, buf: Vec::new(), pos: 0, child_done: false, epoch: None, param_free, store })
+    Box::new(MaterializeOp { child, buf: Vec::new(), walk: Walk::default(), child_done: false, epoch: None, param_free, store })
 }
 
 impl RowSource for MaterializeOp {
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
-        if self.pos < self.buf.len() {
-            let row = self.buf[self.pos].clone();
-            self.pos += 1;
-            return Ok(Some(row));
+        if let Some(at) = self.walk.next(self.buf.len()) {
+            return Ok(Some(self.buf[at].clone()));
         }
         if self.child_done {
+            self.walk.end(self.buf.len());
             return Ok(None);
         }
         if self.epoch.is_none() {
@@ -199,21 +255,30 @@ impl RowSource for MaterializeOp {
                     store.borrow_mut().add(ex.cx, &row);
                 }
                 self.buf.push(row.clone());
-                self.pos += 1;
+                self.walk = Walk::at(self.buf.len());
                 Ok(Some(row))
             }
             None => {
                 self.child_done = true;
+                self.walk.end(self.buf.len());
                 Ok(None)
             }
         }
+    }
+
+    fn read_both_ways(&mut self) -> bool {
+        true
+    }
+
+    fn prev(&mut self, _ex: &mut Executor) -> Result<Option<Row>> {
+        Ok(self.walk.prev().map(|at| self.buf[at].clone()))
     }
 
     fn rescan(&mut self, ex: &mut Executor, params: &[Datum]) -> Result<()> {
         if self.epoch.is_some() && (self.param_free || self.epoch == Some(ex.epoch())) {
             // Same parameter frame as when the buffer was filled: replay from memory. The child is
             // not touched; if it was only partially consumed, the next pull continues it.
-            self.pos = 0;
+            self.walk = Walk::default();
             if let Some(store) = &self.store {
                 store.borrow_mut().rewind();
             }
@@ -224,7 +289,7 @@ impl RowSource for MaterializeOp {
             store.borrow_mut().renew();
         }
         self.buf.clear();
-        self.pos = 0;
+        self.walk = Walk::default();
         self.child_done = false;
         self.epoch = None;
         self.child.rescan(ex, params)
@@ -253,7 +318,8 @@ pub fn build_append(_node: &PlanNode, n: &AppendNode, b: &mut BuildCtx) -> Resul
     for c in &n.children {
         children.push(b.child(c)?);
     }
-    Ok(Box::new(AppendOp { children, idx: 0 }))
+    let prune = n.prune.as_ref().filter(|p| p.any_steps(false)).cloned();
+    Ok(Box::new(AppendOp { children, idx: 0, prune, live: None }))
 }
 
 /// Builds a Materialize operator (module docs).
@@ -350,6 +416,8 @@ mod tests {
                     VecSource::boxed(vec![int_row(3)], &p2, &r2),
                 ],
                 idx: 0,
+                prune: None,
+                live: None,
             };
             let first = drain(&mut op, ex)?;
             assert_eq!(first, vec![int_row(1), int_row(2), int_row(3)]);
@@ -366,7 +434,7 @@ mod tests {
     #[test]
     fn append_with_no_children_is_empty() -> Result<()> {
         with_ex(|ex| {
-            let mut op = AppendOp { children: Vec::new(), idx: 0 };
+            let mut op = AppendOp { children: Vec::new(), idx: 0, prune: None, live: None };
             assert_eq!(op.next(ex)?, None);
             op.rescan(ex, &[])?;
             assert_eq!(op.next(ex)?, None);
@@ -383,7 +451,7 @@ mod tests {
                 store: None,
                 child: VecSource::boxed(vec![int_row(1), int_row(2), int_row(3)], &pulls, &rescans),
                 buf: Vec::new(),
-                pos: 0,
+                walk: Walk::default(),
                 child_done: false,
                 epoch: None,
                 param_free: false,
@@ -410,7 +478,7 @@ mod tests {
                 store: None,
                 child: VecSource::boxed(vec![int_row(1), int_row(2), int_row(3)], &pulls, &rescans),
                 buf: Vec::new(),
-                pos: 0,
+                walk: Walk::default(),
                 child_done: false,
                 epoch: None,
                 param_free: false,
@@ -436,7 +504,7 @@ mod tests {
                 store: None,
                 child: VecSource::boxed(vec![int_row(7)], &pulls, &rescans),
                 buf: Vec::new(),
-                pos: 0,
+                walk: Walk::default(),
                 child_done: false,
                 epoch: None,
                 param_free: false,
@@ -461,7 +529,7 @@ mod tests {
                 store: None,
                 child: VecSource::boxed(Vec::new(), &pulls, &rescans),
                 buf: Vec::new(),
-                pos: 0,
+                walk: Walk::default(),
                 child_done: false,
                 epoch: None,
                 param_free: false,

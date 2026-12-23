@@ -40,6 +40,7 @@
 //! ## Validation (`validate_foreign_key`, FollowUp::ValidateForeignKey)
 //! Scan the whole FK table; for every row with a fully non-NULL key run the Child check; first failure
 //! is returned (PG reports the same message/detail as an INSERT would).
+use pgarbor_catalog::publication_dml::{check_replica_identity, RowChange};
 use std::rc::Rc;
 
 use pgarbor_catalog::model::{ConstraintKind, FkAction, FkMatch, IndexMethod, RelKind, StoredExpr, TriggerEvent};
@@ -334,16 +335,41 @@ pub fn validate_foreign_key(ex: &mut Executor, table: Oid, constraint: Oid) -> R
     let fk_td = table_desc(&*ex.cx, table)?;
     if fk_td.kind == RelKind::PartitionedTable {
         for leaf in leaf_partitions(ex.cx.se.env.snapshot(), table)? {
-            validate_foreign_key(ex, leaf, constraint)?;
+            // Each partition validates its own constraint, the one whose `conparentid` is this constraint.
+            let own = ex
+                .cx
+                .se
+                .env
+                .snapshot()
+                .constraints_of(leaf)
+                .into_iter()
+                .find(|c| c.parent == constraint)
+                .map(|c| c.oid)
+                .ok_or_else(|| PgError::internal(format!("foreign key {constraint} has no constraint in partition {leaf}")))?;
+            validate_foreign_key(ex, leaf, own)?;
         }
         return Ok(());
     }
-    let fk = fk_td
+    // A table lists a key derived from a partitioned table's one under the oid of the key that
+    // declares it; a violation still names the constraint being validated.
+    let (declaring, name) = {
+        let snap = ex.cx.se.env.snapshot();
+        let mut found = snap.constraint(constraint);
+        let name = found.map(|c| c.name.clone());
+        while let Some(parent) = found.map(|c| c.parent).filter(|p| *p != 0) {
+            found = snap.constraint(parent);
+        }
+        (found.map_or(constraint, |c| c.oid), name)
+    };
+    let mut fk = fk_td
         .fks_out
         .iter()
-        .find(|f| f.oid == constraint)
+        .find(|f| f.oid == declaring)
         .cloned()
         .ok_or_else(|| PgError::internal(format!("foreign key {constraint} does not belong to relation {table}")))?;
+    if let Some(name) = name {
+        fk.name = name;
+    }
     let mut cursor = HeapCursor::new(fk_td.oid);
     while let Some((_rowid, row)) = cursor.next(ex, &fk_td, None)? {
         check_row(ex, &fk_td, &fk, &row)?;
@@ -351,17 +377,82 @@ pub fn validate_foreign_key(ex: &mut Executor, table: Oid, constraint: Oid) -> R
     Ok(())
 }
 
+/// After DETACH PARTITION: fail on a row of `table` whose key left with `departed` (PG
+/// `RI_PartitionRemove_Check`). A row that already had no referenced row (the key is NOT VALID)
+/// does not point into the departed partition and passes.
+pub fn check_partition_removal(ex: &mut Executor, table: Oid, constraint: Oid, departed: Oid) -> Result<()> {
+    let fk_td = table_desc(&*ex.cx, table)?;
+    if fk_td.kind == RelKind::PartitionedTable {
+        for leaf in leaf_partitions(ex.cx.se.env.snapshot(), table)? {
+            check_partition_removal(ex, leaf, constraint, departed)?;
+        }
+        return Ok(());
+    }
+    let (fk_td, fk) = find_fk(ex, table, constraint)?;
+    let departed_td = table_desc(&*ex.cx, departed)?;
+    let holders = if departed_td.kind == RelKind::PartitionedTable {
+        leaf_partitions(ex.cx.se.env.snapshot(), departed)?
+    } else {
+        vec![departed]
+    };
+    let mut cursor = HeapCursor::new(fk_td.oid);
+    while let Some((_rowid, row)) = cursor.next(ex, &fk_td, None)? {
+        // A NULL never matches a key of the departed partition.
+        if key_vals(&row, &fk.cols)?.iter().any(Datum::is_null) {
+            continue;
+        }
+        let Err(err) = check_row(ex, &fk_td, &fk, &row) else { continue };
+        if err.sqlstate != SqlState::FOREIGN_KEY_VIOLATION || holds_key(ex, &holders, &fk_td, &fk, &row)? {
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+/// One of the detached tables `holders` has the row that `row` references.
+fn holds_key(ex: &mut Executor, holders: &[Oid], fk_td: &TableDesc, fk: &FkDesc, row: &[Datum]) -> Result<bool> {
+    let fk_types = col_types(fk_td, &fk.cols)?;
+    let ref_td = table_desc(&*ex.cx, fk.ref_table)?;
+    let ref_types = col_types(&ref_td, &fk.ref_cols)?;
+    let key = key_vals(row, &fk.cols)?;
+    let probe = cast_all(ex, &key, &fk_types, &ref_types)?;
+    let names = col_names(&ref_td, &fk.ref_cols)?;
+    for &holder in holders {
+        let td = table_desc(&*ex.cx, holder)?;
+        // The holder's columns and unique index no longer link to the referenced table's: match by name.
+        let mut there = fk.clone();
+        there.ref_cols = names
+            .iter()
+            .map(|n| td.cols.iter().find(|c| c.name == *n).map(|c| c.attnum))
+            .collect::<Option<_>>()
+            .ok_or_else(|| PgError::internal(format!("relation {holder} lacks a referenced column")))?;
+        there.ref_index = td
+            .indexes
+            .iter()
+            // A partial index has no entry for the rows outside its predicate.
+            .find(|i| {
+                i.unique && i.predicate.is_none() && i.keys.len() == there.ref_cols.len() && index_order(i, &there.ref_cols).is_ok()
+            })
+            .map(|i| i.oid)
+            .ok_or_else(|| PgError::internal(format!("relation {holder} lacks the referenced unique index")))?;
+        if referenced_row_exists(ex, &td, &there, &ref_types, &probe, false)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// After DETACH PARTITION, a referencing row that lost its parent pointed into the departed
 /// partition: report it as PostgreSQL's removal check does. Other errors pass through.
-pub fn partition_removal_error(mut err: PgError, partition: &str, name: &str) -> PgError {
+pub fn partition_removal_error(mut err: PgError, partition: &str, name: &str, referencing: &str) -> PgError {
     if err.sqlstate != SqlState::FOREIGN_KEY_VIOLATION {
         return err;
     }
-    let referencing = err.table.clone().unwrap_or_default();
     let key = err.detail.as_deref().and_then(|d| d.rsplit_once(" is not present in table ")).map(|(k, _)| k);
     err.detail = key.map(|k| format!("{k} is still referenced from table \"{referencing}\"."));
     err.message = format!("removing partition \"{partition}\" violates foreign key constraint \"{name}\"");
     err.constraint = Some(name.to_string());
+    err.table = Some(referencing.to_string());
     err
 }
 
@@ -743,14 +834,14 @@ fn find_referenced(ex: &mut Executor, fk: &FkDesc, ref_td: &TableDesc, ref_types
             let mut on_leaf = fk.clone();
             move_referenced_side(ex.cx.se.env.snapshot(), &mut on_leaf, leaf)?;
             let leaf_td = table_desc(&*ex.cx, leaf)?;
-            if referenced_row_exists(ex, &leaf_td, &on_leaf, ref_types, probe_ref)? {
+            if referenced_row_exists(ex, &leaf_td, &on_leaf, ref_types, probe_ref, true)? {
                 found = true;
                 break;
             }
         }
         found
     } else {
-        referenced_row_exists(ex, ref_td, fk, ref_types, probe_ref)?
+        referenced_row_exists(ex, ref_td, fk, ref_types, probe_ref, false)?
     })
 }
 
@@ -811,6 +902,7 @@ fn referenced_row_exists(
     fk: &FkDesc,
     ref_types: &[TypeId],
     probe_ref: &[Datum],
+    partitioned: bool,
 ) -> Result<bool> {
     let idx = ref_td.index(fk.ref_index).ok_or_else(|| {
         PgError::internal(format!("unique index {} of relation {} does not exist", fk.ref_index, ref_td.oid))
@@ -820,11 +912,40 @@ fn referenced_row_exists(
     let probe = reorder(probe_ref, &pos)?;
     // Under READ COMMITTED PG's check takes a new snapshot, so a parent committed during the
     // statement counts. A transaction snapshot stays as it is.
-    let found = if ex.txn().isolation().uses_statement_snapshot() {
+    // It does so too for a partitioned referenced table, whatever the isolation level
+    // (`RI_FKey_check` passes `detectNewRows`), to find the partitions' latest keys.
+    let renews = ex.txn().isolation().uses_statement_snapshot();
+    let found = if renews || partitioned {
         with_latest_read(ex, |ex| index_maint::lookup_unique(ex, idx, &probe))?
     } else {
         index_maint::lookup_unique(ex, idx, &probe)?
     };
+    // A row the transaction snapshot shows is locked like any other, so that a concurrent delete of
+    // it waits, and one that committed since the snapshot is a serialization failure.
+    let found = match partitioned && !renews {
+        true => match index_maint::lookup_unique(ex, idx, &probe)? {
+            None => found,
+            visible => return lock_referenced(ex, ref_td, fk, ref_types, probe_ref, visible),
+        },
+        false => found,
+    };
+    if partitioned && !renews {
+        let Some(rowid) = found else { return Ok(false) };
+        let Some(img) = share_row(ex, ref_td, rowid, true)? else { return Ok(false) };
+        return key_matches(&ex.cx.se.env, &img, &fk.ref_cols, ref_types, probe_ref);
+    }
+    lock_referenced(ex, ref_td, fk, ref_types, probe_ref, found)
+}
+
+/// `SELECT ... FOR KEY SHARE` of the referenced row found, and whether it still has the key.
+fn lock_referenced(
+    ex: &mut Executor,
+    ref_td: &TableDesc,
+    fk: &FkDesc,
+    ref_types: &[TypeId],
+    probe_ref: &[Datum],
+    found: Option<u64>,
+) -> Result<bool> {
     Ok(match found {
         None => false,
         Some(rowid) => match rowstore::lock_row_for_select(ex, ref_td, rowid, LockMode::ForKeyShare, WaitPolicy::Block)
@@ -1068,6 +1189,15 @@ fn change_referencing_rows(
     } else {
         fk.cols.clone()
     };
+    // The action is a DELETE or UPDATE of the referencing table, which a publication may refuse before it looks for
+    // a row (PG `CheckValidResultRel`).
+    let change = match (action, new_key) {
+        (FkAction::Cascade, None) => RowChange::Delete,
+        _ => RowChange::Update,
+    };
+    if let Err(e) = check_replica_identity(ex.cx.se.env.snapshot(), fk_td.oid, change) {
+        return Err(e.with_context_line(referencing_action_sql(declared, fk_td, fk, action, &set_cols, new_key.is_some())?));
+    }
     let mode = if new_key.is_some() { LockMode::ForNoKeyUpdate } else { LockMode::ForUpdate };
     for rowid in find_referencing(ex, fk_td, fk, &fk_key, usize::MAX, LockMode::RowExclusive)? {
         let new_vals = new_fk_vals.as_deref();
@@ -1281,6 +1411,7 @@ mod tests {
             method: IndexMethod::Btree,
             checks: Vec::new(),
             rules: Vec::new(),
+            returned: Vec::new(),
             support: Vec::new(),
             options: Vec::new(),
         };

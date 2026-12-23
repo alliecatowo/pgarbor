@@ -368,7 +368,7 @@ fn base64_val(c: u8) -> Option<u32> {
 }
 
 /// `pg_base64_decode`: whitespace skipped, '=' padding, error on malformed sequences.
-fn base64_decode(src: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn base64_decode(src: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(src.len() * 3 / 4);
     let mut buf: u32 = 0;
     let mut pos: u32 = 0;

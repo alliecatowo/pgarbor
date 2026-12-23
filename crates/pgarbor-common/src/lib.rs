@@ -3,6 +3,7 @@
 //! CONTRACT: everything public in this crate is frozen at `contracts-v1`.
 //! Changes require an amendment ticket under `contracts/amendments/`.
 
+pub mod block_hook;
 pub mod error;
 pub mod time;
 pub mod ids;

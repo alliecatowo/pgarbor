@@ -172,6 +172,10 @@ impl CatalogTxn<'_> {
         }
         let options = merge_tablespace_options(&[], new.options, &[])?;
         if !in_place {
+            // `create_tablespace_directories` begins with the directory the user has to provide.
+            if std::fs::metadata(new.location).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+                return Err(PgError::new(SqlState::UNDEFINED_FILE, format!("directory \"{}\" does not exist", new.location)));
+            }
             let what = "a tablespace in a directory of its own (a PGArbor database is a single file)";
             return Err(PgError::unimplemented("SQL-14", what)
                 .with_hint("Set allow_in_place_tablespaces to on and use LOCATION ''."));

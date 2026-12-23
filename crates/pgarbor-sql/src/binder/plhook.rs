@@ -54,6 +54,11 @@ pub trait PlVarHook {
     fn storing_definition(&self) -> bool {
         false
     }
+    /// `variable.field` reads a field of a composite variable (PG `sql_fn_post_column_ref`; PL/pgSQL
+    /// resolves its record fields itself).
+    fn composite_params(&self) -> bool {
+        false
+    }
     /// The transition table the running trigger function calls `name`.
     fn transition_table(&self, _name: &str) -> Option<TransitionTable> {
         None
@@ -202,8 +207,46 @@ pub fn resolve_with_hook(
     }
 }
 
+/// The SQL-function parameter that `qualifier` names, when a field of it can be read.
+pub fn composite_param(src: &SourceMap, qualifier: &[String]) -> Result<Option<BoundExpr>> {
+    let Some((name, outer)) = qualifier.split_last() else { return Ok(None) };
+    with_hook(src, |h| if h.composite_params() { h.resolve(outer, name, None) } else { Ok(None) })
+}
+
+/// What `$n` of the statement with source `src` names when the routine around it has a variable of that
+/// name: PL/pgSQL reads `$1` as the variable its first parameter is, so that `$1` and the parameter's name are
+/// one and the same expression.
+pub(crate) fn numbered_variable(src: &SourceMap, n: u32, pos: Option<u32>) -> Result<Option<BoundExpr>> {
+    with_hook(src, |h| h.resolve(&[], &format!("${n}"), pos))
+}
+
+thread_local! {
+    /// Sources whose `$n` references are not limited by the routine around them ([`unlimited_params`]).
+    static UNLIMITED: RefCell<Vec<*const SourceMap>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Bind `f` with `$n` references of the statement with source `src` unlimited: an `EXPLAIN (GENERIC_PLAN)`
+/// is parsed with variable parameters, as PG `ExplainOneQuery` does (`pg_analyze_and_rewrite_varparams`), so
+/// its `$n` need no values. Variables stay in scope.
+pub(crate) fn unlimited_params<T>(src: &SourceMap, f: impl FnOnce() -> T) -> T {
+    struct Pop;
+    impl Drop for Pop {
+        fn drop(&mut self) {
+            UNLIMITED.with(|u| {
+                u.borrow_mut().pop();
+            });
+        }
+    }
+    UNLIMITED.with(|u| u.borrow_mut().push(src as *const SourceMap));
+    let _pop = Pop;
+    f()
+}
+
 /// `$n` limit of the routine whose statement has source `src` ([`PlVarHook::param_count`]).
 pub fn param_limit(src: &SourceMap) -> Option<u32> {
+    if UNLIMITED.with(|u| u.borrow().last().is_some_and(|p| std::ptr::eq(*p, src))) {
+        return None;
+    }
     let utility = ACTIVE.with(|a| a.borrow().last().is_some_and(|act| act.hook.is_none() && std::ptr::eq(act.src, src)));
     if utility {
         return Some(0);

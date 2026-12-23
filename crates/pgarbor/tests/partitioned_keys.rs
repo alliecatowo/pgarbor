@@ -344,3 +344,25 @@ fn detach_partition_unlinks_constraints_from_the_parents() {
     execute(s, "ALTER TABLE p DETACH PARTITION c");
     assert_eq!(texts(s, links), [["c_pkey", "false", "true", "0"]]);
 }
+
+#[test]
+fn detach_drops_inherited_identity_from_the_whole_subtree() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TABLE parent(id int GENERATED ALWAYS AS IDENTITY, k int) PARTITION BY RANGE (k)");
+    execute(s, "CREATE TABLE mid(id int NOT NULL, k int) PARTITION BY RANGE (k)");
+    execute(s, "CREATE TABLE early PARTITION OF mid FOR VALUES FROM (0) TO (10)");
+    execute(s, "ALTER TABLE parent ATTACH PARTITION mid FOR VALUES FROM (0) TO (100)");
+    // ATTACH marks only the attached table, so DETACH finds `early` without the identity.
+    fails(s, "ALTER TABLE parent DETACH PARTITION mid", "55000", "column \"id\" of relation \"early\" is not an identity column");
+    execute(s, "DROP TABLE early");
+    execute(s, "CREATE TABLE sub PARTITION OF mid FOR VALUES FROM (0) TO (10) PARTITION BY RANGE (k)");
+    execute(s, "CREATE TABLE leaf PARTITION OF sub FOR VALUES FROM (0) TO (10)");
+    let identities = "SELECT count(*) FROM pg_attribute WHERE attname = 'id' AND attidentity <> '' \
+        AND attrelid IN ('mid'::regclass, 'sub'::regclass, 'leaf'::regclass)";
+    assert_eq!(rows(s, identities), vec![vec![Datum::Int8(3)]]);
+    execute(s, "ALTER TABLE parent DETACH PARTITION mid");
+    assert_eq!(rows(s, identities), vec![vec![Datum::Int8(0)]]);
+    fails(s, "INSERT INTO leaf(k) VALUES (1)", "23502", "null value in column \"id\" of relation \"leaf\" violates not-null constraint");
+}

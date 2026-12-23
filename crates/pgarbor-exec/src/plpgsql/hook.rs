@@ -60,15 +60,17 @@ pub struct KeptStatement {
 /// The bound statements of one function by their place in its body and text.
 pub type KeptStatements = RefCell<HashMap<usize, HashMap<String, Rc<KeptStatement>>>>;
 
+/// Session (backend pid), function, trigger (else 0) and input types.
+type KeptKey = (i32, Oid, Oid, Vec<TypeId>);
+
 thread_local! {
-    /// By session (backend pid) and function.
-    static KEPT: RefCell<HashMap<(i32, Oid), Rc<KeptStatements>>> = RefCell::new(HashMap::new());
+    static KEPT: RefCell<HashMap<KeptKey, Rc<KeptStatements>>> = RefCell::new(HashMap::new());
 }
 
 /// Drop every statement kept for session `pid` (its end, or DISCARD PLANS).
 pub fn forget_statements(pid: i32) {
     // A session can end while the thread's locals are being torn down.
-    let _ = KEPT.try_with(|k| k.borrow_mut().retain(|(p, _), _| *p != pid));
+    let _ = KEPT.try_with(|k| k.borrow_mut().retain(|(p, ..), _| *p != pid));
 }
 
 /// Binder hook over the interpreter's variables (module docs).
@@ -77,10 +79,14 @@ pub struct VarHook {
     scopes: Rc<RefCell<Vec<Scope>>>,
     /// Number of `$n` parameters declared before the variable slots.
     base: u32,
+    /// The variable slot of each `$n` parameter (`$n` is `param_slots[n - 1]`).
+    param_slots: Vec<usize>,
     /// Values of the variable references made so far (slot `base + i + 1`).
     pub extra: RefCell<Vec<(TypeId, Datum)>>,
     /// The variable each entry of `extra` refers to and where the text names it (same order).
     refs: RefCell<Vec<(VarRef, Option<u32>)>>,
+    /// The routine parameters the statement names (their slots); they keep their own `$n`.
+    used_params: RefCell<Vec<usize>>,
     /// Every name the binder asked about and the type it got (`None` = not a variable).
     lookups: RefCell<Vec<Lookup>>,
     conflict: PlConflict,
@@ -101,7 +107,9 @@ impl VarHook {
         let vars = self.vars.borrow();
         let refs = self.refs.borrow();
         let extra = self.extra.borrow();
-        let mut found: Vec<_> = refs.iter().zip(extra.iter()).collect();
+        let params: Vec<_> =
+            self.used_params.borrow().iter().map(|&i| ((VarRef::Var(i), None), (vars[i].ty, vars[i].value.clone()))).collect();
+        let mut found: Vec<_> = refs.iter().zip(extra.iter()).chain(params.iter().map(|(r, v)| (r, v))).collect();
         // The binder does not resolve references in text order.
         found.sort_by_key(|((r, pos), _)| match r {
             VarRef::Var(i) => (false, *i, None),
@@ -140,12 +148,30 @@ impl VarHook {
     fn reference(&self, qualifier: &[String], name: &str, pos: Option<u32>) -> Result<Option<BoundExpr>> {
         let mut parts: Vec<String> = qualifier.to_vec();
         parts.push(name.to_string());
+        // `rec.*` is never a field named `*`: it is the whole row of `rec` (below).
         let r = {
             let scopes = self.scopes.borrow();
             let vars = self.vars.borrow();
-            resolve_parts(&scopes, &vars, &parts)
+            if name == "*" { None } else { resolve_parts(&scopes, &vars, &parts) }
         };
-        let Some(r) = r else { return Ok(None) };
+        let r = match r {
+            Some(r) => r,
+            // `rec.*`: the whole row of a composite variable (PG `plpgsql_post_column_ref` on a row or record).
+            None if name == "*" && !qualifier.is_empty() => {
+                let whole = {
+                    let scopes = self.scopes.borrow();
+                    let vars = self.vars.borrow();
+                    resolve_parts(&scopes, &vars, qualifier)
+                };
+                match whole {
+                    Some(VarRef::Var(i)) if self.vars.borrow()[i].is_record() || self.vars.borrow()[i].rec_fields.is_some() => {
+                        VarRef::Var(i)
+                    }
+                    _ => return Ok(None),
+                }
+            }
+            None => return Ok(None),
+        };
         let (value, ty) = {
             let vars = self.vars.borrow();
             match &r {
@@ -156,9 +182,22 @@ impl VarHook {
                 VarRef::Field(i, f) => field_of(&vars[*i], f)?,
             }
         };
+        // Every use of one variable in a statement is the same `$n` (PG `replace_nonsql_param` maps a datum
+        // to one parameter), so `unique1/p1` and `unique1/$1` of the same datum match in GROUP BY.
+        // A routine parameter is already `$n` (its slot is `param_slots[n-1]`), so the name is that `$n` too.
+        if let VarRef::Var(i) = &r {
+            if let Some(j) = self.param_slots.iter().position(|&slot| slot == *i) {
+                self.used_params.borrow_mut().push(*i);
+                return Ok(Some(BoundExpr::param(j as u32 + 1, ty)));
+            }
+        }
         let mut extra = self.extra.borrow_mut();
+        let mut refs = self.refs.borrow_mut();
+        if let Some(k) = refs.iter().position(|(seen, _)| *seen == r) {
+            return Ok(Some(BoundExpr::param(self.base + k as u32 + 1, ty)));
+        }
         extra.push((ty, value));
-        self.refs.borrow_mut().push((r.clone(), pos));
+        refs.push((r.clone(), pos));
         Ok(Some(BoundExpr::param(self.base + extra.len() as u32, ty)))
     }
 }
@@ -232,8 +271,10 @@ impl Interp {
             vars: Rc::clone(&self.vars),
             scopes: Rc::clone(&self.scopes),
             base: self.param_slots.len() as u32,
+            param_slots: self.param_slots.clone(),
             extra: RefCell::new(Vec::new()),
             refs: RefCell::new(Vec::new()),
+            used_params: RefCell::new(Vec::new()),
             lookups: RefCell::new(Vec::new()),
             conflict,
             tables: Rc::clone(&self.transition_tables),
@@ -266,16 +307,15 @@ impl Interp {
         if read_only {
             return Ok(());
         }
-        Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("{} is not allowed in a non-volatile function", stmt.tag())))
+        Err(not_read_only(&stmt.tag()))
     }
 
-    /// Ask the execution that follows for its row positions when it is a cursor's query, and note whether
-    /// its plan can be read backwards.
-    fn note_positions(&mut self, cx: &mut ExecContext, plan: Option<&pgarbor_plan::Plan>) {
+    /// Ask the execution that follows only to open its query when that is the one of a cursor or a loop, and note
+    /// whether its plan can be read backwards.
+    fn announce_opening(&mut self, cx: &mut ExecContext, plan: Option<&pgarbor_plan::Plan>) {
         if std::mem::take(&mut self.opening_cursor) {
             cx.stmt.cursor_backward = plan.is_some_and(|p| p.root.supports_backward_scan());
-            cx.stmt.positions.clear();
-            cx.stmt.unfetched = None;
+            cx.stmt.cursor_source = None;
             cx.stmt.for_cursor = true;
         }
     }
@@ -383,14 +423,44 @@ impl Interp {
             if self.fn_oid == 0 {
                 return Rc::default();
             }
-            let key = (cx.se.services.backend_pid(), self.fn_oid);
+            // As in PostgreSQL's function cache, each trigger and each set of input types has its own.
+            let key = (cx.se.services.backend_pid(), self.fn_oid, self.trigger_oid, self.param_values().0);
             KEPT.with(|k| Rc::clone(k.borrow_mut().entry(key).or_default()))
         }))
     }
 
+    /// [`Self::run_once`], with the catalog as it is by now ([`spi::run_current`]).
+    fn run_bound_text(
+        &mut self,
+        cx: &mut ExecContext,
+        text: &str,
+        site: usize,
+        decorate: &dyn Fn(PgError, bool) -> PgError,
+        check: &dyn Fn(&BoundStatement) -> Result<()>,
+    ) -> Result<(SpiResult, bool)> {
+        self.run_in_transaction(cx, &mut |interp, cx| interp.run_once(cx, text, site, decorate, check))
+    }
+
+    /// Run one statement. Only a routine that may end its transaction has snapshots that the query around it does not
+    /// read under.
+    fn run_in_transaction<T>(
+        &mut self,
+        cx: &mut ExecContext,
+        run: &mut dyn FnMut(&mut Self, &mut ExecContext) -> Result<T>,
+    ) -> Result<T> {
+        if self.atomic {
+            return run(self, cx);
+        }
+        let opening = self.opening_cursor;
+        spi::run_current(cx, &mut |cx| {
+            self.opening_cursor = opening;
+            run(self, cx)
+        })
+    }
+
     /// Bind (with variables), plan and execute one statement; `decorate` labels errors.
     /// Returns the result and whether the statement was a simple expression.
-    fn run_bound_text(
+    fn run_once(
         &mut self,
         cx: &mut ExecContext,
         text: &str,
@@ -403,8 +473,28 @@ impl Interp {
             let e = PgError::new(SqlState::SYNTAX_ERROR, "cannot insert multiple commands into a prepared statement");
             return Err(decorate(e, true));
         }
+        if self.read_only {
+            return self.run_parsed(cx, &raws[0], text, site, decorate, check);
+        }
+        let opening = self.opening_cursor;
+        spi::in_own_snapshot(cx, |cx| {
+            self.opening_cursor = opening;
+            self.run_parsed(cx, &raws[0], text, site, decorate, check)
+        })
+    }
+
+    /// [`Self::run_bound_text`] of the parsed statement, under the current snapshot.
+    fn run_parsed(
+        &mut self,
+        cx: &mut ExecContext,
+        raw: &RawStatement,
+        text: &str,
+        site: usize,
+        decorate: &dyn Fn(PgError, bool) -> PgError,
+        check: &dyn Fn(&BoundStatement) -> Result<()>,
+    ) -> Result<(SpiResult, bool)> {
         let (ptypes, pvalues) = self.param_values();
-        let (bound, hook) = self.bind_kept(cx, &raws[0], text, site, &ptypes).map_err(|e| decorate(e, true))?;
+        let (bound, hook) = self.bind_kept(cx, raw, text, site, &ptypes).map_err(|e| decorate(e, true))?;
         // A transaction statement is refused before it runs, so the error carries no `SQL statement` line.
         if matches!(&bound.statement, BoundStatement::Transaction(t) if !matches!(t, TransactionStmt::SetTransaction(_))) {
             return Err(spi::unsupported_transaction_command());
@@ -428,7 +518,7 @@ impl Interp {
         // (custom plan), so a strict operator on a NULL variable leaves its other side unevaluated.
         let folded = (!simple).then_some(values.as_slice());
         let plan = spi::plan_custom(cx, &bound.statement, &types, folded).map_err(|e| decorate(e, true))?;
-        self.note_positions(cx, plan.as_ref());
+        self.announce_opening(cx, plan.as_ref());
         let r = spi::execute_bound(cx, &bound.statement, plan.as_ref(), &types, &values);
         cx.stmt.for_cursor = false;
         let r = r.map_err(|e| decorate(e, false || !simple))?;
@@ -606,39 +696,55 @@ impl Interp {
             }
             err.with_context_line(format!("SQL statement \"{}\"", text))
         };
+        // PG runs dynamic SQL atomically: a CALL or DO in it may not end the transaction.
+        cx.stmt.nonatomic = false;
         let mark = cx.se.notices.borrow().len();
         let types: Vec<TypeId> = using.iter().map(|(_, t)| *t).collect();
         let values: Vec<Datum> = using.iter().map(|(v, _)| v.clone()).collect();
-        let r = (|| -> Result<SpiResult> {
-            let raws = parse_cached(cx, text).map_err(decorate)?;
-            if raws.len() > 1 {
-                return Err(decorate(PgError::new(SqlState::SYNTAX_ERROR, "cannot insert multiple commands into a prepared statement")));
-            }
-            let Some(raw) = raws.first() else {
-                return Ok(SpiResult::default());
+        let r = self.run_in_transaction(cx, &mut |interp, cx| {
+            let (opening, read_only) = (interp.opening_cursor, interp.read_only);
+            let mut run = |cx: &mut ExecContext| -> Result<SpiResult> {
+                interp.opening_cursor = opening;
+                if let Some(command) = crate::cursor_commands::parse(cx, text).map_err(decorate)? {
+                    if interp.read_only {
+                        return Err(decorate(not_read_only(crate::cursor_commands::name(&command))));
+                    }
+                    let hook = Rc::new(DynamicHook(Rc::clone(&interp.transition_tables), types.len() as u32));
+                    return crate::cursor_commands::run(cx, &command, text, hook, using).map_err(decorate);
+                }
+                let raws = parse_cached(cx, text).map_err(decorate)?;
+                if raws.len() > 1 {
+                    return Err(decorate(PgError::new(SqlState::SYNTAX_ERROR, "cannot insert multiple commands into a prepared statement")));
+                }
+                let Some(raw) = raws.first() else {
+                    return Ok(SpiResult::default());
+                };
+                // A `$n` beyond the USING values is 42P02.
+                let dynhook = Rc::new(DynamicHook(Rc::clone(&interp.transition_tables), types.len() as u32)) as Rc<dyn PlVarHook>;
+                let mut bound = spi::bind(cx, raw, &types, Some(dynhook)).map_err(decorate)?;
+                // Utility DDL is analysed without parameters: `$1` in a DEFAULT or CHECK is 42P02.
+                if !types.is_empty()
+                    && matches!(
+                        bound.statement,
+                        BoundStatement::CreateTable(_) | BoundStatement::AlterTable(_) | BoundStatement::CreateIndex(_) | BoundStatement::CreateView(_)
+                    )
+                {
+                    bound = spi::bind(cx, raw, &[], Some(Rc::new(NoParams))).map_err(decorate)?;
+                }
+                // PL/pgSQL's refusal, not the statement's error: no `SQL statement` line.
+                check(&bound.statement)?;
+                interp.check_read_only(&bound.statement).map_err(decorate)?;
+                let ptypes = spi::merged_types(&types, &bound.param_types);
+                let mut vals = values.clone();
+                vals.resize(ptypes.len().max(vals.len()), Datum::Null);
+                let plan = spi::plan(cx, &bound.statement, &ptypes).map_err(decorate)?;
+                interp.announce_opening(cx, plan.as_ref());
+                let r = spi::execute_bound(cx, &bound.statement, plan.as_ref(), &ptypes, &vals);
+                cx.stmt.for_cursor = false;
+                r.map_err(decorate)
             };
-            // A `$n` beyond the USING values is 42P02.
-            let dynhook = Rc::new(DynamicHook(Rc::clone(&self.transition_tables), types.len() as u32)) as Rc<dyn PlVarHook>;
-            let mut bound = spi::bind(cx, raw, &types, Some(dynhook)).map_err(decorate)?;
-            // Utility DDL is analysed without parameters: `$1` in a DEFAULT or CHECK is 42P02.
-            if !types.is_empty()
-                && matches!(
-                    bound.statement,
-                    BoundStatement::CreateTable(_) | BoundStatement::AlterTable(_) | BoundStatement::CreateIndex(_) | BoundStatement::CreateView(_)
-                )
-            {
-                bound = spi::bind(cx, raw, &[], Some(Rc::new(NoParams))).map_err(decorate)?;
-            }
-            // PL/pgSQL's refusal, not the statement's error: no `SQL statement` line.
-            check(&bound.statement)?;
-            self.check_read_only(&bound.statement).map_err(decorate)?;
-            let ptypes = spi::merged_types(&types, &bound.param_types);
-            let mut vals = values.clone();
-            vals.resize(ptypes.len().max(vals.len()), Datum::Null);
-            let plan = spi::plan(cx, &bound.statement, &ptypes).map_err(decorate)?;
-            self.note_positions(cx, plan.as_ref());
-            spi::execute_bound(cx, &bound.statement, plan.as_ref(), &ptypes, &vals).map_err(decorate)
-        })();
+            if read_only { run(cx) } else { spi::in_own_snapshot(cx, run) }
+        });
         annotate_notices(cx, mark, &format!("SQL statement \"{}\"", text));
         r
     }
@@ -661,6 +767,10 @@ impl Interp {
         }
         self.notice_mark = len;
     }
+}
+
+fn not_read_only(command: &str) -> PgError {
+    PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("{command} is not allowed in a non-volatile function"))
 }
 
 /// Append a CONTEXT line to the notices queued since index `from`.

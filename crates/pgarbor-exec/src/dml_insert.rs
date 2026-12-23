@@ -33,6 +33,7 @@ use crate::constraints;
 use crate::dml_conflict::{self, ConflictOutcome, ConflictState};
 use crate::eval;
 use crate::after;
+use crate::index_key;
 use crate::index_maint;
 use crate::rowstore;
 use crate::runtime::Executor;
@@ -130,25 +131,34 @@ pub(crate) fn before_routed_insert(ex: &mut Executor, leaf: &TableDesc, row: Vec
 }
 
 /// Shared insert pipeline over a borrowed row (see [`insert_row`]).
-fn insert_row_ref(ex: &mut Executor, td: &TableDesc, row: &[Datum]) -> Result<u64> {
-    check_new_row(ex, td, row)?;
+fn insert_row_ref(ex: &mut Executor, td: &TableDesc, row: &[Datum], rls: WcoKind) -> Result<u64> {
+    check_new_row(ex, td, row, rls)?;
     store_new_row(ex, td, row)
 }
 
 /// What a row must satisfy before it is stored, or before `ON CONFLICT` looks for the row it collides with.
-pub(crate) fn check_new_row(ex: &mut Executor, td: &TableDesc, row: &[Datum]) -> Result<()> {
+pub(crate) fn check_new_row(ex: &mut Executor, td: &TableDesc, row: &[Datum], rls: WcoKind) -> Result<()> {
     if td.kind == pgarbor_catalog::model::RelKind::PartitionedTable {
         // Callers route first: the partition's triggers may skip the row.
         return Err(PgError::internal(format!("row for partitioned table \"{}\" was not routed", td.name)));
     }
-    constraints::enforce(ex, td, row, WcoKind::RlsInsert)?;
+    constraints::enforce(ex, td, row, rls)?;
     crate::partition::check_direct_insert(ex, td, row)
 }
 
 /// Store a row that passed [`check_new_row`].
 pub(crate) fn store_new_row(ex: &mut Executor, td: &TableDesc, row: &[Datum]) -> Result<u64> {
+    store_new_row_with(ex, td, row, &mut Vec::new())
+}
+
+pub(crate) fn store_new_row_with(
+    ex: &mut Executor,
+    td: &TableDesc,
+    row: &[Datum],
+    ready: &mut Vec<(Oid, index_key::EntryKey)>,
+) -> Result<u64> {
     let rowid = rowstore::insert_heap(ex, td, row)?;
-    let rechecks = index_maint::insert_entries(ex, td, rowid, row)?;
+    let rechecks = index_maint::insert_entries_with(ex, td, rowid, row, ready)?;
     after::queue_row_events(ex, td, rowid, None, Some(row), &rechecks, &[])?;
     constraints::check_rls_wco(ex, td, row, WcoKind::ViewCheck)?;
     ex.cx.stmt.rows_modified += 1;
@@ -157,7 +167,13 @@ pub(crate) fn store_new_row(ex: &mut Executor, td: &TableDesc, row: &[Datum]) ->
 
 /// constraints -> heap -> index entries -> FK hooks; returns the new rowid.
 pub fn insert_row(ex: &mut Executor, td: &TableDesc, row: Vec<Datum>) -> Result<u64> {
-    insert_row_ref(ex, td, &row)
+    insert_row_ref(ex, td, &row, WcoKind::RlsInsert)
+}
+
+/// Store the new image of a row that an UPDATE moves to another partition: an insert to the storage,
+/// but still an UPDATE to the row-security policies (PG `ExecInsert` picks the kind of the action).
+pub(crate) fn insert_moved_row(ex: &mut Executor, td: &TableDesc, row: &[Datum]) -> Result<u64> {
+    insert_row_ref(ex, td, row, WcoKind::RlsUpdate)
 }
 
 /// ON CONFLICT of a partitioned target names the parent's arbiter indexes: translate them to the
@@ -209,7 +225,7 @@ pub fn insert_input_row(
                 ConflictOutcome::Skipped => Ok(None),
             },
             None => {
-                let rowid = insert_row_ref(ex, &leaf, &leaf_row)?;
+                let rowid = insert_row_ref(ex, &leaf, &leaf_row, WcoKind::RlsInsert)?;
                 Ok(Some(InsertedRow { table: leaf.oid, rowid, old: None, row: back(&leaf_row) }))
             }
         };
@@ -236,7 +252,7 @@ pub fn insert_input_row(
             ConflictOutcome::Skipped => Ok(None),
         },
         None => {
-            let rowid = insert_row_ref(ex, td, &row)?;
+            let rowid = insert_row_ref(ex, td, &row, WcoKind::RlsInsert)?;
             Ok(Some(InsertedRow { table: td.oid, rowid, old: None, row }))
         }
     }
@@ -283,6 +299,7 @@ mod tests {
             virtual_not_null: Vec::new(),
             stored_generated: Vec::new(),
             renamed_labels: None,
+            toast_target: None,
             fks_out: Vec::new(),
             fks_in: Vec::new(),
         }

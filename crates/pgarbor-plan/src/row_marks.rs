@@ -8,7 +8,7 @@ use pgarbor_common::{stack, Oid, PgError, Result, SqlState};
 use pgarbor_sql::binder::rule_walk::{walk_expr, walk_query, walk_select};
 use pgarbor_sql::ir::{
     BoundExpr, BoundQuery, BoundSelect, BoundValues, DistinctSpec, ExprKind, FromItem, JoinItem, JoinKind, LockStrength,
-    LockWait, LockingClause, QueryBody, RangeKind, RowExpr, RulePrivilege,
+    LockWait, LockingClause, QueryBody, RangeKind, RowExpr, RulePrivilege, SetOpKind,
 };
 use pgarbor_types::catalog_data::Volatility;
 
@@ -133,14 +133,43 @@ pub(crate) fn is_barrier(st: &PlannerState, view: Option<Oid>) -> bool {
     view.is_some_and(|rel| pgarbor_sql::binder::ddl_view::is_security_barrier(rel))
 }
 
-/// PG `is_simple_subquery`: joins and conditions only, no volatile output. A query that reads a WITH query, whose number
-/// counts the levels in between, or has an aggregate of an outer query stays where it is too.
-fn is_simple(query: &mut BoundQuery) -> Result<bool> {
-    let plain = query.ctes.is_empty()
+/// Has `query` neither a WITH clause nor one of those that work on its result?
+fn is_plain(query: &BoundQuery) -> bool {
+    query.ctes.is_empty()
         && query.order_by.is_empty()
         && query.limit.is_none()
         && query.offset.is_none()
-        && query.locking.is_empty();
+        && query.locking.is_empty()
+}
+
+/// Whether PostgreSQL puts a sub-select in FROM in the place of its range entry (`is_simple_subquery`,
+/// `is_simple_union_all`), as far as the sub-select decides that.
+pub(crate) fn is_merged(query: &BoundQuery) -> Result<bool> {
+    fn unions(body: &QueryBody) -> bool {
+        match body {
+            QueryBody::SetOp(op) => op.op == SetOpKind::Union && op.all && [&op.left, &op.right].iter().all(|q| arm(q)),
+            _ => false,
+        }
+    }
+    /// An arm is itself a union of the same kind, or any other query.
+    fn arm(query: &BoundQuery) -> bool {
+        !matches!(query.body, QueryBody::SetOp(_)) || (is_plain(query) && unions(&query.body))
+    }
+    match &query.body {
+        QueryBody::Select(_) => joins_only(&mut query.clone()),
+        QueryBody::Values(_) => Ok(is_plain(query)),
+        QueryBody::SetOp(_) => Ok(is_plain(query) && unions(&query.body)),
+    }
+}
+
+/// A query that reads a WITH query, whose number counts the levels in between, stays where it is.
+fn is_simple(query: &mut BoundQuery) -> Result<bool> {
+    Ok(joins_only(query)? && !reads_with(query)?)
+}
+
+/// PG `is_simple_subquery`: joins and conditions only, no volatile output, and no aggregate of an outer query.
+fn joins_only(query: &mut BoundQuery) -> Result<bool> {
+    let plain = is_plain(query);
     let QueryBody::Select(sel) = &mut query.body else { return Ok(false) };
     let grouped = sel.has_aggs || sel.having.is_some() || !sel.group_by.exprs.is_empty() || sel.group_by.sets.is_some();
     let distinct = !matches!(sel.distinct, DistinctSpec::None);
@@ -157,7 +186,7 @@ fn is_simple(query: &mut BoundQuery) -> Result<bool> {
         aggregates |= matches!(&e.kind, ExprKind::Aggref(a) if a.levels_up >= depth);
         Ok(false)
     })?;
-    Ok(!aggregates && !reads_with(query)?)
+    Ok(!aggregates)
 }
 
 /// Whether `query` is simple and neither it nor its sub-selects read a table.

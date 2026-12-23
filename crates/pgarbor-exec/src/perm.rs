@@ -21,9 +21,9 @@
 //! relations (`oid < 16384`) are readable by everyone, except the restricted ones
 //! ([`require_catalog_select`]).
 //! Failure: 42501 `permission denied for table t` (word `sequence`/`view` as appropriate: use
-//! `pgarbor_catalog::errors::permission_denied_for(word, name)`). A view's tables are bound with
-//! `check_as` = the view owner, unless the view is `security_invoker`; the view itself is checked against
-//! the caller (`Plan::view_access`, `TargetTable::requires`).
+//! `pgarbor_catalog::errors::permission_denied_for(word, name)`); views: the view owner's privileges
+//! apply to the underlying tables (`check_as`), and the view itself is checked against the caller
+//! (`Plan::view_access`, `TargetTable::requires`).
 use pgarbor_catalog::acl::{
     catalog_object_word, effective_acl, privilege_mask, AclObject, RoleGraph,
 };
@@ -35,6 +35,8 @@ use pgarbor_common::{Oid, PgError, Result, SqlState, FIRST_NORMAL_OID};
 use crate::context::SessionEnv;
 use pgarbor_plan::plan::TableRef;
 use pgarbor_sql::ir::RulePrivilege;
+
+const PG_READ_ALL_DATA: Oid = 6181;
 
 /// Object word used in 42501 messages for a relation kind (PG `get_relkind_objtype` + `ObjectTypeString`).
 fn relation_word(kind: RelKind) -> &'static str {
@@ -275,8 +277,15 @@ pub(crate) fn require_function_privilege_as(
     Err(permission_denied_for(word, &f.name))
 }
 
-/// Require `EXECUTE` on the built-in routine `oid` for the current user. Nearly every built-in routine has the
-/// default ACL, which lets everyone call it.
+/// `EXECUTE` on user function `f`, which is about to run. PG checks the functions of a plan when it starts the plan,
+/// not again when a cursor runs on under another role.
+pub(crate) fn require_call(cx: &crate::context::ExecContext, f: &pgarbor_catalog::model::Function) -> Result<()> {
+    if cx.stmt.executable.contains(&f.oid) {
+        return Ok(());
+    }
+    require_function_privilege(&cx.se, f)
+}
+
 /// `EXECUTE` on every function `plan` calls, which PG checks when it starts the plan (`ExecInitFunc`),
 /// whether a row reaches the call or not.
 pub(crate) fn require_plan_functions(se: &SessionEnv, plan: &pgarbor_plan::plan::Plan) -> Result<()> {
@@ -294,6 +303,8 @@ pub(crate) fn require_plan_functions(se: &SessionEnv, plan: &pgarbor_plan::plan:
     Ok(())
 }
 
+/// Require `EXECUTE` on the built-in routine `oid` for the current user. Nearly every built-in routine has the
+/// default ACL, which lets everyone call it.
 pub(crate) fn require_builtin_privilege(se: &SessionEnv, oid: Oid) -> Result<()> {
     require_builtin_privilege_as(se, oid, se.env.current_user())
 }

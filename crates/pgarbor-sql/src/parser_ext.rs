@@ -16,7 +16,7 @@ use crate::ext_stmt::*;
 use pgarbor_catalog::ddl::foreign::OptionAction;
 use pgarbor_common::{PgError, Result, SqlState};
 use sqlparser::ast::{
-    ArgMode, DataType, Ident, ObjectName, ObjectNamePart, OperateFunctionArg, UserDefinedTypeCompositeAttributeDef,
+    ArgMode, DataType, Expr, Ident, ObjectName, ObjectNamePart, OperateFunctionArg, UserDefinedTypeCompositeAttributeDef,
     UserDefinedTypeRepresentation,
 };
 use sqlparser::tokenizer::{Token, TokenWithSpan};
@@ -34,7 +34,8 @@ pub(super) fn is_ext_statement(tokens: &[TokenWithSpan]) -> bool {
     let h = heads(tokens);
     let at = |i: usize, w: &str| h.get(i).is_some_and(|x| x == w);
     let verb = at(0, "CREATE") || at(0, "ALTER") || at(0, "DROP");
-    if verb && at(1, "TEXT") && at(2, "SEARCH") && (at(3, "CONFIGURATION") || at(3, "DICTIONARY")) {
+    if verb && at(1, "TEXT") && at(2, "SEARCH") && (at(3, "CONFIGURATION") || at(3, "DICTIONARY") || (at(0, "DROP") && (at(3, "PARSER") || at(3, "TEMPLATE"))))
+    {
         return true;
     }
     if verb && (at(1, "OPERATOR") || at(1, "AGGREGATE") || at(1, "COLLATION") || at(1, "CONVERSION") || at(1, "EXTENSION"))
@@ -47,6 +48,9 @@ pub(super) fn is_ext_statement(tokens: &[TokenWithSpan]) -> bool {
     if verb && at(1, "EVENT") && at(2, "TRIGGER") {
         return true;
     }
+    if (at(0, "CREATE") || at(0, "ALTER") || at(0, "DROP")) && (at(1, "PUBLICATION") || at(1, "SUBSCRIPTION")) {
+        return true;
+    }
     if is_foreign_object(&h) || alters_table_options(tokens) {
         return true;
     }
@@ -57,6 +61,9 @@ pub(super) fn is_ext_statement(tokens: &[TokenWithSpan]) -> bool {
         return true;
     }
     if at(0, "COMMENT") && at(1, "ON") && at(2, "EVENT") {
+        return true;
+    }
+    if at(0, "COMMENT") && at(1, "ON") && (at(2, "PUBLICATION") || at(2, "SUBSCRIPTION")) {
         return true;
     }
     if (at(0, "CREATE") || at(0, "DROP")) && at(1, "TRANSFORM") {
@@ -261,6 +268,20 @@ pub(super) fn parse(cx: &mut Cx<'_>) -> Result<ExtStmt> {
         cx.finish()?;
         return Ok(stmt);
     }
+    if at(0, "DROP") && at(1, "TEXT") && at(2, "SEARCH") && (at(3, "PARSER") || at(3, "TEMPLATE")) {
+        for word in ["DROP", "TEXT", "SEARCH"] {
+            cx.expect_word(word)?;
+        }
+        let template = !cx.word("PARSER");
+        if template {
+            cx.expect_word("TEMPLATE")?;
+        }
+        let if_exists = parse_if_exists(cx)?;
+        let names = cx.comma_list(|cx| cx.object_name())?;
+        parse_drop_behavior(cx);
+        cx.finish()?;
+        return Ok(ExtStmt::DropTsParsers { template, names, if_exists });
+    }
     if at(0, "CREATE") && at(1, "ACCESS") && at(2, "METHOD") {
         let stmt = parse_create_access_method(cx)?;
         cx.finish()?;
@@ -309,6 +330,10 @@ pub(super) fn parse(cx: &mut Cx<'_>) -> Result<ExtStmt> {
         if !or_replace && cx.word("EVENT") {
             cx.expect_word("TRIGGER")?;
             parse_create_event_trigger(cx)?
+        } else if !or_replace && cx.word("SUBSCRIPTION") {
+            parse_create_subscription(cx)?
+        } else if !or_replace && cx.word("PUBLICATION") {
+            parse_create_publication(cx)?
         } else if cx.word("OPERATOR") {
             if cx.word("FAMILY") {
                 let name = cx.object_name()?;
@@ -397,6 +422,10 @@ pub(super) fn parse(cx: &mut Cx<'_>) -> Result<ExtStmt> {
             let name = cx.object_name()?;
             let action = alter_act(cx, true, true, true)?;
             ExtStmt::AlterConversion { name, action }
+        } else if cx.word("SUBSCRIPTION") {
+            parse_alter_subscription(cx)?
+        } else if cx.word("PUBLICATION") {
+            parse_alter_publication(cx)?
         } else if cx.word("EVENT") {
             cx.expect_word("TRIGGER")?;
             parse_alter_event_trigger(cx)?
@@ -414,7 +443,17 @@ pub(super) fn parse(cx: &mut Cx<'_>) -> Result<ExtStmt> {
         }
     } else {
         cx.expect_word("DROP")?;
-        if cx.word("EVENT") {
+        if cx.word("SUBSCRIPTION") {
+            let if_exists = parse_if_exists(cx)?;
+            let name = col_id(cx)?;
+            parse_drop_behavior(cx);
+            ExtStmt::DropSubscription { name, if_exists }
+        } else if cx.word("PUBLICATION") {
+            let if_exists = parse_if_exists(cx)?;
+            let names = cx.comma_list(|c| c.ident())?;
+            let cascade = parse_drop_behavior(cx);
+            ExtStmt::DropPublication { if_exists, names, cascade }
+        } else if cx.word("EVENT") {
             cx.expect_word("TRIGGER")?;
             let if_exists = parse_if_exists(cx)?;
             let names = cx.comma_list(|c| c.ident())?;
@@ -812,8 +851,13 @@ fn def_elem(cx: &mut Cx<'_>) -> Result<DefElem> {
         _ => return Err(cx.fail_at(&t)),
     };
     cx.p.next_token();
-    let arg = if cx.token(&Token::Eq) { Some(def_arg(cx)?) } else { None };
-    Ok(DefElem { name, arg, pos })
+    let (arg, arg_pos) = if cx.token(&Token::Eq) {
+        let arg_pos = cx.src.pos_of_span(cx.peek().span.clone());
+        (Some(def_arg(cx)?), arg_pos)
+    } else {
+        (None, None)
+    };
+    Ok(DefElem { name, arg, pos, arg_pos })
 }
 
 /// Reserved keywords that `def_arg` accepts as plain strings (a subset: the ones that can appear).
@@ -864,6 +908,26 @@ fn def_arg(cx: &mut Cx<'_>) -> Result<DefArg> {
                 cx.p.next_token();
                 return Ok(DefArg::Keyword(lower));
             }
+        }
+    }
+    // A `Typename` whose type modifiers are expressions (`balkifnull(int8, int4)`, the function form
+    // some options take): PG's grammar accepts any expression list there, and the name is all that
+    // the option reads (`defGetQualifiedName`, `typenameTypeId`), so the expressions are parsed and
+    // not kept. Numeric and string modifiers stay type modifiers.
+    if let Token::Word(_) = t.token {
+        let modifiers_are_expressions = matches!(cx.p.peek_nth_token(1).token, Token::LParen)
+            && !matches!(cx.p.peek_nth_token(2).token, Token::Number(..) | Token::SingleQuotedString(_));
+        if modifiers_are_expressions {
+            let name = cx.object_name()?;
+            cx.expect_token(&Token::LParen)?;
+            loop {
+                cx.expr()?;
+                if !cx.token(&Token::Comma) {
+                    break;
+                }
+            }
+            cx.expect_token(&Token::RParen)?;
+            return Ok(DefArg::Type(DataType::Custom(name, Vec::new())));
         }
     }
     Ok(DefArg::Type(cx.data_type()?))
@@ -1205,6 +1269,228 @@ fn option_name(cx: &mut Cx<'_>) -> Result<Ident> {
 // ------------------------------------------------------------------------------------------------
 // statements
 
+/// `ALTER PUBLICATION name SET (definition) | ADD | DROP | SET objects | RENAME TO | OWNER TO`
+/// (gram.y `AlterPublicationStmt`); the leading words are already consumed.
+fn parse_alter_publication(cx: &mut Cx<'_>) -> Result<ExtStmt> {
+    let name = cx.ident()?;
+    let op = if cx.word("SET") {
+        if matches!(cx.peek().token, Token::LParen) {
+            let options = definition(cx)?;
+            return Ok(ExtStmt::AlterPublicationOptions { name, options });
+        }
+        Some(PubMemberOp::Set)
+    } else if cx.word("ADD") {
+        Some(PubMemberOp::Add)
+    } else if cx.word("DROP") {
+        Some(PubMemberOp::Drop)
+    } else {
+        None
+    };
+    if let Some(op) = op {
+        let items = publication_objects(cx)?;
+        cx.finish()?;
+        let objects = preprocess_publication_objects(cx, items)?;
+        return Ok(ExtStmt::AlterPublicationMembers { name, op, objects });
+    }
+    let action = alter_act(cx, true, true, false)?;
+    Ok(ExtStmt::AlterPublication { name, action })
+}
+
+/// One `PublicationObjSpec` as written.
+struct PublicationItem {
+    start: TokenWithSpan,
+    /// `Some(true)` for `TABLES IN SCHEMA`, `Some(false)` for `TABLE`, `None` for a continuation.
+    schema: Option<bool>,
+    /// `None` for `CURRENT_SCHEMA`.
+    name: Option<ObjectName>,
+    only: bool,
+    star: bool,
+    columns: Option<Vec<Ident>>,
+    filter: Option<Box<Expr>>,
+}
+
+/// A `ColId`: any identifier that is not a reserved word.
+fn col_id(cx: &mut Cx<'_>) -> Result<Ident> {
+    let t = cx.peek();
+    if let Token::Word(w) = &t.token {
+        if w.quote_style.is_none() && NON_COLID_KEYWORDS.iter().any(|k| k.eq_ignore_ascii_case(&w.value)) {
+            return Err(cx.fail_at(&t));
+        }
+    }
+    cx.ident()
+}
+
+fn publication_objects(cx: &mut Cx<'_>) -> Result<Vec<PublicationItem>> {
+    cx.comma_list(|cx| {
+        let mut start = cx.peek();
+        let schema = if cx.word("TABLE") {
+            Some(false)
+        } else if cx.word("TABLES") {
+            cx.expect_word("IN")?;
+            cx.expect_word("SCHEMA")?;
+            Some(true)
+        } else {
+            None
+        };
+        if schema.is_some() {
+            start = cx.peek();
+        }
+        let mut item =
+            PublicationItem { start, schema, name: None, only: false, star: false, columns: None, filter: None };
+        // `TABLE CURRENT_SCHEMA` is a syntax error; elsewhere the word means the current schema.
+        if schema != Some(false) && cx.word("CURRENT_SCHEMA") {
+            if schema == Some(true) {
+                return Ok(item);
+            }
+        } else if schema == Some(true) {
+            item.name = Some(ObjectName::from(vec![col_id(cx)?]));
+            return Ok(item);
+        } else {
+            item.only = cx.word("ONLY");
+            let parenthesized = item.only && cx.token(&Token::LParen);
+            let mut parts = vec![col_id(cx)?];
+            while cx.token(&Token::Period) {
+                parts.push(cx.ident()?);
+            }
+            item.name = Some(ObjectName::from(parts));
+            if parenthesized {
+                cx.expect_token(&Token::RParen)?;
+            }
+            item.star = !item.only && cx.token(&Token::Mul);
+        }
+        if cx.token(&Token::LParen) {
+            item.columns = Some(cx.comma_list(col_id)?);
+            cx.expect_token(&Token::RParen)?;
+        }
+        if cx.word("WHERE") {
+            cx.expect_token(&Token::LParen)?;
+            item.filter = Some(Box::new(cx.expr()?));
+            cx.expect_token(&Token::RParen)?;
+        }
+        Ok(item)
+    })
+}
+
+/// gram.y `preprocess_pubobj_list`: a continuation takes the kind of the item before it.
+fn preprocess_publication_objects(cx: &Cx<'_>, items: Vec<PublicationItem>) -> Result<Vec<PublicationObject>> {
+    let at = |t: &TokenWithSpan, message: &str| diag::syntax(message, cx.src.pos_of_span(t.span.clone()));
+    let mut kind = None;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        kind = item.schema.or(kind);
+        let Some(schema) = kind else {
+            return Err(at(&item.start, "invalid publication object list").with_detail(
+                "One of TABLE or TABLES IN SCHEMA must be specified before a standalone table or schema name.",
+            ));
+        };
+        if !schema {
+            let Some(name) = item.name else { return Err(at(&item.start, "invalid table name")) };
+            out.push(PublicationObject::Table { name, only: item.only, columns: item.columns, filter: item.filter });
+            continue;
+        }
+        if item.filter.is_some() {
+            return Err(at(&item.start, "WHERE clause not allowed for schema"));
+        }
+        if item.columns.is_some() {
+            return Err(at(&item.start, "column specification not allowed for schema"));
+        }
+        match item.name {
+            None => out.push(PublicationObject::Schema(None)),
+            Some(name) if !item.only && !item.star && name.0.len() == 1 => {
+                let ident = name.0.into_iter().next().and_then(|p| p.as_ident().cloned());
+                out.push(PublicationObject::Schema(ident));
+            }
+            Some(_) => return Err(at(&item.start, "invalid schema name")),
+        }
+    }
+    Ok(out)
+}
+
+/// `[WITH (definition)]`.
+fn with_definition(cx: &mut Cx<'_>) -> Result<Vec<DefElem>> {
+    if cx.word("WITH") {
+        definition(cx)
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+/// `CREATE SUBSCRIPTION name CONNECTION conninfo PUBLICATION names [WITH (definition)]`.
+fn parse_create_subscription(cx: &mut Cx<'_>) -> Result<ExtStmt> {
+    let name = col_id(cx)?;
+    cx.expect_word("CONNECTION")?;
+    let conninfo = sconst(cx)?;
+    cx.expect_word("PUBLICATION")?;
+    let publications = cx.comma_list(|c| c.ident())?;
+    let options = with_definition(cx)?;
+    Ok(ExtStmt::CreateSubscription { name, conninfo, publications, options })
+}
+
+/// gram.y `AlterSubscriptionStmt`, `RenameStmt` and `AlterOwnerStmt` of a subscription.
+fn parse_alter_subscription(cx: &mut Cx<'_>) -> Result<ExtStmt> {
+    let name = col_id(cx)?;
+    let change = if cx.word("CONNECTION") {
+        SubscriptionChange::Connection(sconst(cx)?)
+    } else if cx.word("REFRESH") {
+        cx.expect_word("PUBLICATION")?;
+        SubscriptionChange::Refresh(with_definition(cx)?)
+    } else if cx.word("ENABLE") {
+        SubscriptionChange::Enable(true)
+    } else if cx.word("DISABLE") {
+        SubscriptionChange::Enable(false)
+    } else if cx.word("SKIP") {
+        SubscriptionChange::Skip(definition(cx)?)
+    } else {
+        let add = if cx.word("ADD") {
+            Some(Some(true))
+        } else if cx.word("DROP") {
+            Some(Some(false))
+        } else if cx.word("SET") {
+            if matches!(cx.peek().token, Token::LParen) {
+                let options = definition(cx)?;
+                return Ok(ExtStmt::AlterSubscription { name, change: SubscriptionChange::Set(options) });
+            }
+            Some(None)
+        } else {
+            None
+        };
+        match add {
+            Some(add) => {
+                cx.expect_word("PUBLICATION")?;
+                let publications = cx.comma_list(|c| c.ident())?;
+                let options = with_definition(cx)?;
+                SubscriptionChange::Publications { add, publications, options }
+            }
+            None => SubscriptionChange::Object(alter_act(cx, true, true, false)?),
+        }
+    };
+    Ok(ExtStmt::AlterSubscription { name, change })
+}
+
+/// `CREATE PUBLICATION name [FOR ALL TABLES | FOR objects] [WITH (definition)]`
+/// (gram.y `CreatePublicationStmt`); the leading words are already consumed.
+fn parse_create_publication(cx: &mut Cx<'_>) -> Result<ExtStmt> {
+    let name = cx.ident()?;
+    let mut items = None;
+    let mut all_tables = false;
+    if cx.word("FOR") {
+        if cx.word("ALL") {
+            cx.expect_word("TABLES")?;
+            all_tables = true;
+        } else {
+            items = Some(publication_objects(cx)?);
+        }
+    }
+    let options = if cx.word("WITH") { definition(cx)? } else { Vec::new() };
+    cx.finish()?;
+    let members = match items {
+        Some(items) => PublicationMembers::Listed(preprocess_publication_objects(cx, items)?),
+        None if all_tables => PublicationMembers::AllTables,
+        None => PublicationMembers::None,
+    };
+    Ok(ExtStmt::CreatePublication { name, members, options })
+}
+
 /// `CREATE EVENT TRIGGER name ON event [WHEN var IN ('v', ..) [AND ..]] EXECUTE {FUNCTION|PROCEDURE} f()`
 /// (gram.y `CreateEventTrigStmt`); the leading words are already consumed.
 fn parse_create_event_trigger(cx: &mut Cx<'_>) -> Result<ExtStmt> {
@@ -1293,17 +1579,18 @@ fn operator_def_elem(cx: &mut Cx<'_>) -> Result<DefElem> {
         _ => return Err(cx.fail_at(&t)),
     };
     cx.p.next_token();
-    let arg = if cx.token(&Token::Eq) {
+    let (arg, arg_pos) = if cx.token(&Token::Eq) {
         if at_word(cx, "NONE") {
             cx.p.next_token();
-            None
+            (None, None)
         } else {
-            Some(def_arg(cx)?)
+            let arg_pos = cx.src.pos_of_span(cx.peek().span.clone());
+            (Some(def_arg(cx)?), arg_pos)
         }
     } else {
-        None
+        (None, None)
     };
-    Ok(DefElem { name, arg, pos })
+    Ok(DefElem { name, arg, pos, arg_pos })
 }
 
 fn parse_create_aggregate(cx: &mut Cx<'_>, or_replace: bool, pos: Option<u32>) -> Result<ExtStmt> {
@@ -1664,6 +1951,8 @@ fn object_ref(cx: &mut Cx<'_>) -> Result<ObjectRef> {
             cx.expect_word("TRIGGER")?;
             ObjectRef::EventTrigger(cx.ident()?)
         }
+        "PUBLICATION" => ObjectRef::Publication(cx.ident()?),
+        "SUBSCRIPTION" => ObjectRef::Subscription(cx.ident()?),
         "CAST" => {
             cx.expect_token(&Token::LParen)?;
             let source = cx.data_type()?;
@@ -1706,7 +1995,7 @@ fn object_ref(cx: &mut Cx<'_>) -> Result<ObjectRef> {
             }
         }
         "LANGUAGE" | "PROCEDURAL" | "TRANSFORM"
-        | "PUBLICATION" | "DATABASE" | "ROLE" | "SUBSCRIPTION" => {
+        | "DATABASE" | "ROLE" => {
             // Consume the rest of the designator loosely; the binder reports 0A000 for these kinds.
             while !is_eof(&cx.peek()) && !is_word(&cx.peek(), "IS") {
                 cx.p.next_token();

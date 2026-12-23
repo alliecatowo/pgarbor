@@ -360,8 +360,8 @@ pub struct PartitionKey {
     /// Result types of `exprs`, parallel to it (amendment pgarbor-catalog-policies-rules).
     #[serde(default)]
     pub expr_types: Vec<TypeId>,
-    /// Collations of `exprs`, parallel to it; empty means the default collation of each type
-    /// (amendment pgarbor-catalog-partition-key-classes).
+    /// Collations of `exprs`, parallel to it; empty means those in `collations`, else the default
+    /// collation of each type (amendment pgarbor-catalog-partition-key-classes).
     #[serde(default)]
     pub expr_collations: Vec<Oid>,
     /// `COLLATE` written on each key item, parallel to `columns`; 0 or missing when there is none.
@@ -379,6 +379,13 @@ pub struct PartitionKey {
 pub struct ToastTable {
     pub table: Oid,
     pub index: Oid,
+    /// `relfilenode` of the index after a rebuild, otherwise 0: its OID.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub index_filenode: Oid,
+}
+
+fn is_zero(oid: &Oid) -> bool {
+    *oid == 0
 }
 
 /// Prefix of the storage parameters of a table that belong to its TOAST table.
@@ -404,13 +411,14 @@ impl Relation {
             name: c.name.clone(),
             type_id: c.type_id,
             collation: 0,
+            expr_collation: 0,
             entry_collation: 0,
             opclass,
             descending: false,
             nulls_first: false,
             stat_target: None,
         };
-        let index = Index { filenode: 0,
+        let index = Index { filenode: toast.index_filenode,
             oid: toast.index,
             name: format!("pg_toast_{}_index", self.oid),
             namespace: PG_TOAST_NAMESPACE,
@@ -456,6 +464,7 @@ impl Relation {
             view: None,
             partition_key: None,
             partition_of: None,
+            detach_pending: false,
             had_subclass: false,
             had_index: false,
             had_trigger: false,
@@ -525,6 +534,11 @@ pub struct Relation {
     /// `relispartition` + bound text (`FOR VALUES ...`) for partitions (later).
     #[serde(default)]
     pub partition_of: Option<(Oid, String)>,
+    /// `pg_inherits.inhdetachpending`: the first transaction of `DETACH PARTITION ... CONCURRENTLY` has
+    /// committed. Queries on the partitioned table leave the partition out, but its bound still holds
+    /// until the detach is completed (amendment pgarbor-catalog-detach-pending).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub detach_pending: bool,
     /// Parents in `pg_inherits` order (later).
     #[serde(default)]
     pub inherits: Vec<Oid>,

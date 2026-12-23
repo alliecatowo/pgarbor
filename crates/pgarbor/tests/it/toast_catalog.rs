@@ -62,7 +62,7 @@ fn a_toast_table_is_catalogued_with_its_owner() {
     }
 
     execute(&mut s, "DROP TABLE big");
-    assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_class WHERE relkind = 't'"), [[Datum::Int8(0)]]);
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_class WHERE relkind = 't' AND oid >= 16384"), [[Datum::Int8(0)]]);
 }
 
 #[test]
@@ -181,4 +181,17 @@ fn only_storage_parameter_lists_read_toast_names() {
     );
     execute(&mut s, "ALTER TABLE toast RESET (toast.autovacuum_enabled)");
     execute(&mut s, "ALTER TABLE IF EXISTS ONLY public.toast SET (toast.vacuum_truncate = off)");
+}
+
+#[test]
+fn a_quoted_toast_namespace_is_the_toast_namespace() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE w (v text) WITH (\"toast\".autovacuum_enabled = false)");
+    let options = "SELECT array_to_string(reloptions, ',') FROM pg_class \
+                   WHERE oid = (SELECT reltoastrelid FROM pg_class WHERE oid = 'w'::regclass)";
+    assert_eq!(rows(&mut s, options), [[Datum::text("autovacuum_enabled=false")]]);
+    execute(&mut s, "ALTER TABLE w SET (\"toast\".vacuum_truncate = false)");
+    execute(&mut s, "ALTER TABLE w RESET (\"toast\".autovacuum_enabled)");
+    assert_eq!(rows(&mut s, options), [[Datum::text("vacuum_truncate=false")]]);
 }

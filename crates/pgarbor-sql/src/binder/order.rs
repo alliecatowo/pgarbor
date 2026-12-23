@@ -49,6 +49,7 @@
 //! no position) when the executor starts the node, even for constants (oracle: `select 1 limit -1`). `FETCH FIRST n ROWS
 //! ONLY|WITH TIES`: `FETCH FIRST ROW ONLY` = 1; `percent` -> 0A000; `FETCH` together with `LIMIT` -> 42601 `syntax error at or near "fetch"` (oracle). Returns
 //! `(limit, offset, with_ties)`.
+use pgarbor_catalog::ddl::spec::ColumnSpec;
 use pgarbor_catalog::{index_am, CatalogEnv};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::compare;
@@ -63,7 +64,7 @@ use super::expr::bind_expr;
 use super::expr_ops::{op_ref, resolve_named_op};
 use crate::diag::{self, ExprClause};
 use crate::ir::{
-    BoundExpr, BoundQuery, BoundSelect, CoercionForm, ColumnRef, DistinctSpec, ExprKind, OpRef, OutputColumn, QueryBody, RangeKind,
+    BoundExpr, BoundQuery, BoundSelect, BoundValues, CoercionForm, ColumnRef, DistinctSpec, ExprKind, OpRef, OutputColumn, QueryBody, RangeKind,
     SetOpBody, SortKey, TargetEntry,
 };
 
@@ -93,6 +94,9 @@ pub fn bind_order_by(
         }
         let idx = resolve_sort_item(b, &item.expr, target_list, "ORDER BY", allow_junk)?;
         let ty = sort_type_of(b, target_list, idx, pos)?;
+        if let Some(entry) = target_list.get(idx) {
+            check_sort_entry_collation(b, &entry.expr, &item.expr)?;
+        }
         let key = make_sort_key(b, idx, ty, item, pos)?;
         push_sort_key(&mut keys, key);
     }
@@ -158,8 +162,15 @@ pub fn bind_distinct(
     }
 }
 
-/// ORDER BY for VALUES / set-operation bodies (module docs).
-pub fn bind_order_by_output(b: &mut Binder, order_by: &[OrderByExpr], output: &[OutputColumn]) -> Result<Vec<SortKey>> {
+/// ORDER BY for VALUES / set-operation bodies (module docs). `leaves` are the output columns of
+/// each set-operation leaf in left-to-right order (empty for VALUES); PG resolves an unknown name
+/// against those leaves' range-table entries (`*SELECT* N`) to explain why it cannot be used.
+pub fn bind_order_by_output(
+    b: &mut Binder,
+    order_by: &[OrderByExpr],
+    output: &[OutputColumn],
+    leaves: &[&[OutputColumn]],
+) -> Result<Vec<SortKey>> {
     let mut keys: Vec<SortKey> = Vec::with_capacity(order_by.len());
     for item in order_by {
         let pos = b.pos(&item.expr);
@@ -176,7 +187,7 @@ pub fn bind_order_by_output(b: &mut Binder, order_by: &[OrderByExpr], output: &[
                 }
             }
             Some(IntConst::NonInteger) => return Err(non_integer_constant("ORDER BY", b.pos(inner))),
-            None => output_index_for_name(b, inner, output, pos)?,
+            None => output_index_for_name(b, inner, output, leaves, pos)?,
         };
         let ty = output[idx].ty;
         let key = make_sort_key(b, idx, ty, item, pos)?;
@@ -242,8 +253,19 @@ fn column_collation(b: &Binder, kind: &RangeKind, col: usize) -> CollState {
             state => state,
         },
         RangeKind::Cte { collations, .. } => implicit(collations.get(col).copied().unwrap_or(0)),
+        RangeKind::Values { values } => match values_column_collation(b, values, col) {
+            CollState::Explicit(c) => CollState::Implicit(c),
+            state => state,
+        },
         _ => CollState::Nothing,
     }
+}
+
+/// Collation state of column `i` of a VALUES list: the merge over its rows.
+fn values_column_collation(b: &Binder, values: &BoundValues, i: usize) -> CollState {
+    values.rows.iter().filter_map(|row| row.get(i)).fold(CollState::Nothing, |state, e| {
+        merge_collation(state, collation_state(b, e, &|_, type_collation| CollState::Implicit(type_collation)))
+    })
 }
 
 /// The collation of each output column of a CTE body, 0 where nothing decides one.
@@ -295,7 +317,7 @@ fn query_column_collation(b: &Binder, q: &BoundQuery, i: usize) -> CollState {
             None => CollState::Unsure,
         },
         QueryBody::SetOp(s) => setop_column_collation(b, s, i),
-        QueryBody::Values(_) => CollState::Nothing,
+        QueryBody::Values(v) => values_column_collation(b, v, i),
     }
 }
 
@@ -410,6 +432,117 @@ pub fn check_setop_sort_collations(b: &Binder, body: &QueryBody, order_by: &[Sor
                 "could not determine which collation to use for string comparison",
             )
             .with_hint("Use the COLLATE clause to set the collation explicitly."));
+        }
+    }
+    Ok(())
+}
+
+/// The first two different implicit collations met by the inputs of `e` or of one of them.
+fn conflicting_collations(b: &Binder, e: &BoundExpr) -> Option<(Oid, Oid)> {
+    let mut merged = CollState::Nothing;
+    let mut found = None;
+    for_each_result_input(e, &mut |child| {
+        if found.is_some() {
+            return;
+        }
+        let state = input_collation_state(b, child);
+        let before = merged;
+        merged = merge_collation(merged, state);
+        match (merged, before, state) {
+            (CollState::Conflict, _, CollState::Conflict) => found = conflicting_collations(b, child),
+            (CollState::Conflict, CollState::Implicit(x), CollState::Implicit(y)) => found = Some((x, y)),
+            _ => {}
+        }
+    });
+    found
+}
+
+/// PG `assign_collations` at a sort or grouping entry: its value takes part in a comparison, so
+/// conflicting implicit collations are 42P21, reported at the second of the two inputs.
+pub(super) fn check_sort_entry_collation(b: &Binder, e: &BoundExpr, ast: &Expr) -> Result<()> {
+    if input_collation_state(b, e) != CollState::Conflict {
+        return Ok(());
+    }
+    let Some((x, y)) = conflicting_collations(b, e) else {
+        return Ok(());
+    };
+    let second = match strip_nested(ast) {
+        Expr::BinaryOp { right, .. } => &**right,
+        other => other,
+    };
+    Err(implicit_mismatch(b, x, y, b.pos(second))?)
+}
+
+fn implicit_mismatch(b: &Binder, x: Oid, y: Oid, pos: Option<u32>) -> Result<PgError> {
+    let (x, y) = (super::expr_func::collation_name(b, x)?, super::expr_func::collation_name(b, y)?);
+    let msg = format!("collation mismatch between implicit collations \"{x}\" and \"{y}\"");
+    let mut error = PgError::new(SqlState::COLLATION_MISMATCH, msg)
+        .with_hint("You can choose the collation by applying the COLLATE clause to one or both expressions.");
+    error.position = pos;
+    Ok(error)
+}
+
+/// PG `transformSetOperationTree`: every operation but `UNION ALL` compares the values of column
+/// `i`, so the implicit collations of its arms must agree. `pos` is the right arm's column.
+pub(super) fn check_setop_column_collation(
+    b: &Binder,
+    left: &BoundQuery,
+    right: &BoundQuery,
+    i: usize,
+    pos: Option<u32>,
+) -> Result<()> {
+    let states = (query_column_collation(b, left, i), query_column_collation(b, right, i));
+    match states {
+        (CollState::Implicit(x), CollState::Implicit(y)) if merge_collation(states.0, states.1) == CollState::Conflict => {
+            Err(implicit_mismatch(b, x, y, pos)?)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// PG `analyzeCTE`: the columns of a recursive query keep the collations of its non-recursive term.
+pub(super) fn check_recursive_column_collation(
+    b: &Binder,
+    cte_name: &str,
+    non_recursive: &BoundQuery,
+    recursive: &BoundQuery,
+    i: usize,
+    pos: Option<u32>,
+) -> Result<()> {
+    let first = query_column_collation(b, non_recursive, i);
+    let overall = merge_collation(first, query_column_collation(b, recursive, i));
+    let (CollState::Implicit(x) | CollState::Explicit(x)) = first else {
+        return Ok(());
+    };
+    let (CollState::Implicit(y) | CollState::Explicit(y)) = overall else {
+        return Ok(());
+    };
+    if x == y {
+        return Ok(());
+    }
+    let msg = format!(
+        "recursive query \"{cte_name}\" column {} has collation \"{}\" in non-recursive term but collation \"{}\" overall",
+        i + 1,
+        super::expr_func::collation_name(b, x)?,
+        super::expr_func::collation_name(b, y)?
+    );
+    let mut error = PgError::new(SqlState::COLLATION_MISMATCH, msg)
+        .with_hint("Use the COLLATE clause to set the collation of the non-recursive term.");
+    error.position = pos;
+    Err(error)
+}
+
+/// PG `CheckAttributeType`: a column of a new table needs a collation when its type is collatable.
+pub(super) fn check_ctas_collations(b: &Binder, q: &BoundQuery, columns: &[ColumnSpec]) -> Result<()> {
+    for ((column, output), collation) in columns.iter().zip(&q.output).zip(output_collations(b, q)) {
+        if collation == oids::INDETERMINATE_COLLATION {
+            let msg = format!(
+                "no collation was derived for column \"{}\" with collatable type {}",
+                column.name,
+                b.type_name(TypeId::of(output.ty.oid))
+            );
+            return Err(PgError::new(SqlState::INVALID_TABLE_DEFINITION, msg)
+                .with_hint("Use the COLLATE clause to set the collation explicitly."));
         }
     }
     Ok(())
@@ -722,7 +855,13 @@ pub fn check_setop_order_qualifiers(b: &mut Binder, order_by: &[OrderByExpr]) ->
     Ok(())
 }
 
-fn output_index_for_name(b: &mut Binder, inner: &Expr, output: &[OutputColumn], pos: Option<u32>) -> Result<usize> {
+fn output_index_for_name(
+    b: &mut Binder,
+    inner: &Expr,
+    output: &[OutputColumn],
+    leaves: &[&[OutputColumn]],
+    pos: Option<u32>,
+) -> Result<usize> {
     let (name, qualified) = match inner {
         Expr::Identifier(id) => (b.ident(id), false),
         Expr::CompoundIdentifier(parts) => match parts.last() {
@@ -734,9 +873,29 @@ fn output_index_for_name(b: &mut Binder, inner: &Expr, output: &[OutputColumn], 
     let matches: Vec<usize> = output.iter().enumerate().filter(|(_, c)| c.name == name).map(|(i, _)| i).collect();
     match matches.as_slice() {
         [] if qualified => Err(diag::setop_order_by_expression(pos)),
-        [] => Err(diag::undefined_column(None, &name, pos)),
+        [] => Err(setop_missing_column(&name, leaves, pos)),
         [one] => Ok(*one),
         _ => Err(diag::output_name_ambiguous("ORDER BY", &name, pos)),
+    }
+}
+
+/// PG `errorMissingColumn` for an unqualified ORDER BY name of a set operation: the leaves are
+/// range-table entries `*SELECT* N` (numbered from 1 in left-to-right order), and a leaf column
+/// with that name explains why the name is not usable here.
+fn setop_missing_column(name: &str, leaves: &[&[OutputColumn]], pos: Option<u32>) -> PgError {
+    let base = diag::undefined_column(None, name, pos);
+    let holders: Vec<usize> =
+        leaves.iter().enumerate().filter(|(_, cols)| cols.iter().any(|c| c.name == name)).map(|(i, _)| i + 1).collect();
+    match holders.as_slice() {
+        [] => base,
+        [one] => base.with_detail(format!(
+            "There is a column named \"{name}\" in table \"*SELECT* {one}\", but it cannot be referenced from this part of the query."
+        )),
+        _ => base
+            .with_detail(format!(
+                "There are columns named \"{name}\", but they are in tables that cannot be referenced from this part of the query."
+            ))
+            .with_hint("Try using a table-qualified name."),
     }
 }
 
@@ -910,5 +1069,22 @@ mod tests {
             CollState::Explicit(C)
         );
         assert_eq!(merge_collation(CollState::Implicit(C), CollState::Nothing), CollState::Implicit(C));
+    }
+
+    /// PG `errorMissingColumn` over the set-operation leaves: the name is in leaf 2 only.
+    #[test]
+    fn setop_missing_column_detail_names_the_leaf_holding_it() {
+        let col = |name: &str| OutputColumn { name: name.to_string(), ty: TypeId::INT8, origin: None };
+        let (left, right) = ([col("q1")], [col("q2")]);
+        let leaves: Vec<&[OutputColumn]> = vec![&left, &right];
+        let e = setop_missing_column("q2", &leaves, None);
+        assert_eq!(e.message, "column \"q2\" does not exist");
+        assert_eq!(
+            e.detail.as_deref(),
+            Some("There is a column named \"q2\" in table \"*SELECT* 2\", but it cannot be referenced from this part of the query.")
+        );
+        assert_eq!(e.hint, None);
+        let plain = setop_missing_column("zz", &leaves, None);
+        assert_eq!(plain.detail, None);
     }
 }

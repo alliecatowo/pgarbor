@@ -23,7 +23,7 @@
 //!   new)` (tags `DROP OWNED`, `REASSIGN OWNED`) followed by follow-ups.
 //! * [`exec_drop_database`]: removes the `pg_database` row and the database's tree at commit.
 use pgarbor_catalog::acl::RoleGraph;
-use pgarbor_catalog::model::IndexMethod;
+use pgarbor_catalog::model::{IndexMethod, RelKind};
 use pgarbor_catalog::ddl::drop_stmt::DropKind;
 use pgarbor_catalog::model::acl_mode;
 use pgarbor_catalog::{CatalogSnapshot, DropBehavior};
@@ -34,7 +34,7 @@ use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use pgarbor_sql::ir::{BoundDrop, BoundTruncate};
 
-use crate::after::check_no_pending_events;
+use crate::after::check_not_in_use;
 use crate::context::ExecContext;
 use crate::ddl_driver::{run_ddl, run_shared_ddl};
 use crate::ddl_followup::run_followups;
@@ -93,12 +93,31 @@ fn truncate_fk_error(child: &str, parent: &str) -> PgError {
         .with_hint(format!("Truncate table \"{child}\" at the same time, or use TRUNCATE ... CASCADE."))
 }
 
+/// PG `heap_truncate_find_FKs` for one table: the tables whose foreign keys reference it, in OID
+/// order. A key that references a partitioned table references each of its partitions, and a key of a
+/// partitioned table is a key of each of its partitions.
+fn referencing_tables(snap: &CatalogSnapshot, rel: Oid) -> Vec<Oid> {
+    let mut found = std::collections::BTreeSet::new();
+    for target in std::iter::once(rel).chain(snap.partition_ancestors(rel)) {
+        for con in snap.foreign_keys_referencing(target) {
+            let mut queue = vec![con.table];
+            while let Some(table) = queue.pop() {
+                found.insert(table);
+                if snap.relation(table).is_some_and(|r| r.kind == RelKind::PartitionedTable) {
+                    queue.extend(snap.inheritance_children(table));
+                }
+            }
+        }
+    }
+    found.into_iter().collect()
+}
+
 /// Non-CASCADE check: every table referencing one of `rels` must itself be in `rels`.
 fn check_fk_restrict(snap: &CatalogSnapshot, rels: &[Oid]) -> Result<()> {
     for &parent in rels {
-        for con in snap.foreign_keys_referencing(parent) {
-            if !rels.contains(&con.table) {
-                let child = relation_name(snap, con.table)?;
+        for child in referencing_tables(snap, parent) {
+            if !rels.contains(&child) {
+                let child = relation_name(snap, child)?;
                 let parent_name = relation_name(snap, parent)?;
                 return Err(truncate_fk_error(&child, &parent_name));
             }
@@ -124,12 +143,31 @@ pub fn exec_drop(cx: &mut ExecContext, d: &BoundDrop) -> Result<ExecResult> {
     let tag = drop_tag(d.kind);
     cx.txn.check_writable(&tag)?;
     let behavior = behavior_of(d.cascade);
+    if d.concurrently {
+        if let Some((table, index)) = concurrent_target(cx, d)? {
+            crate::concurrent_index::drop_index(cx, table, index, d)?;
+            return Ok(ExecResult::command(tag));
+        }
+    }
     crate::rel_locks::lock_drop_targets(cx, d.kind, &d.targets)?;
     let before = cx.se.env.clone();
     let (_, outcome) = run_ddl(cx, |ddl| ddl.drop_by_names(d.kind, &d.targets, d.if_exists, behavior))?;
     crate::rel_locks::lock_dropped(cx, before.snapshot(), &outcome.dropped)?;
     run_followups(cx, &outcome.follow_ups, None, &[])?;
     Ok(ExecResult::command(tag))
+}
+
+/// The table and index of a `DROP INDEX CONCURRENTLY` that has to wait for readers and writers. A
+/// temporary index has none (PG `RemoveRelations`), and the ordinary path reports a missing name.
+fn concurrent_target(cx: &ExecContext, d: &BoundDrop) -> Result<Option<(Oid, Oid)>> {
+    let env = &cx.se.env;
+    let Some(target) = d.targets.first() else { return Ok(None) };
+    let Some(class) = env.lookup_class(target.schema.as_deref(), &target.name)? else { return Ok(None) };
+    let snap = env.snapshot();
+    let oid = pgarbor_catalog::ddl::drop_stmt::check_drop_relation_kind(snap, d.kind, class, &target.name)?;
+    let Some(table) = snap.index(oid).map(|i| i.table) else { return Ok(None) };
+    let temporary = snap.relation(table).is_some_and(|r| r.persistence == pgarbor_catalog::model::Persistence::Temp);
+    Ok((!temporary).then_some((table, oid)))
 }
 
 /// Empties the heap and indexes of each of `rels`.
@@ -165,16 +203,17 @@ pub fn exec_truncate(cx: &mut ExecContext, t: &BoundTruncate) -> Result<ExecResu
     let env = cx.se.env.clone();
     let snap = env.snapshot();
 
-    // 1. Explicit tables: resolve, lock AccessExclusive, then check the TRUNCATE privilege.
+    // 1. Explicit tables: resolve, lock AccessExclusive after checking the TRUNCATE privilege.
     let mut rels: Vec<Oid> = Vec::with_capacity(t.tables.len());
     for &oid in &t.tables {
         if rels.contains(&oid) {
             continue;
         }
         let name = relation_name(snap, oid)?;
-        lock_for_truncate(cx, &name, oid)?;
+        // PG `RangeVarCallbackForTruncate`: a role that may not truncate does not wait for the lock.
         truncate_perm(cx, oid)?;
-        check_no_pending_events(cx, snap, oid, "TRUNCATE")?;
+        lock_for_truncate(cx, &name, oid)?;
+        check_not_in_use(cx, snap, oid, "TRUNCATE")?;
         rels.push(oid);
     }
 
@@ -182,14 +221,11 @@ pub fn exec_truncate(cx: &mut ExecContext, t: &BoundTruncate) -> Result<ExecResu
     //    each with a NOTICE, a lock and a privilege check; RESTRICT refuses instead.
     if t.cascade {
         loop {
-            let mut found: Vec<Oid> = Vec::new();
-            for &parent in &rels {
-                for con in snap.foreign_keys_referencing(parent) {
-                    if !rels.contains(&con.table) && !found.contains(&con.table) {
-                        found.push(con.table);
-                    }
-                }
-            }
+            let found: std::collections::BTreeSet<Oid> = rels
+                .iter()
+                .flat_map(|&parent| referencing_tables(snap, parent))
+                .filter(|child| !rels.contains(child))
+                .collect();
             if found.is_empty() {
                 break;
             }
@@ -198,7 +234,7 @@ pub fn exec_truncate(cx: &mut ExecContext, t: &BoundTruncate) -> Result<ExecResu
                 lock_for_truncate(cx, &name, child)?;
                 cx.notice(notice(format!("truncate cascades to table \"{name}\"")));
                 truncate_perm(cx, child)?;
-                check_no_pending_events(cx, snap, child, "TRUNCATE")?;
+                check_not_in_use(cx, snap, child, "TRUNCATE")?;
                 rels.push(child);
             }
         }
@@ -265,7 +301,7 @@ pub fn exec_drop_database(cx: &mut ExecContext, name: &str, if_exists: bool, for
     })?;
     if let Some(oid) = dropped {
         if force {
-            check_may_terminate(cx, &cx.txn.other_database_session_users(oid))?;
+            check_may_terminate(cx, &cx.txn.other_database_session_roles(oid))?;
         }
         cx.txn.drop_database(oid, name, force)?;
     }
@@ -273,30 +309,12 @@ pub fn exec_drop_database(cx: &mut ExecContext, name: &str, if_exists: bool, for
 }
 
 /// PG `TerminateOtherDBBackends`: forcing a drop needs the right to signal every backend it ends.
-fn check_may_terminate(cx: &ExecContext, users: &[String]) -> Result<()> {
-    const PG_SIGNAL_BACKEND: Oid = 4200;
-    if users.is_empty() {
+fn check_may_terminate(cx: &ExecContext, targets: &[Oid]) -> Result<()> {
+    if targets.is_empty() {
         return Ok(());
     }
-    // A role dropped since its session logged in holds no privileges and is not a superuser.
-    let targets: Vec<Oid> =
-        users.iter().map(|u| cx.se.env.snapshot().role_by_name(u).map_or(0, |r| r.oid)).collect();
     let graph = RoleGraph::build(cx.se.env.snapshot(), cx.se.env.database())?;
-    let me = cx.se.env.current_user();
-    let denied = |detail: &str| {
-        Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, "permission denied to terminate process").with_detail(detail))
-    };
-    if !graph.is_superuser(me) && targets.iter().any(|role| graph.is_superuser(*role)) {
-        return denied("Only roles with the SUPERUSER attribute may terminate processes of roles with the SUPERUSER attribute.");
-    }
-    if !graph.has_privs_of_role(me, PG_SIGNAL_BACKEND)? {
-        for role in &targets {
-            if !graph.has_privs_of_role(me, *role)? {
-                return denied("Only roles with privileges of the role whose process is being terminated or with privileges of the \"pg_signal_backend\" role may terminate this process.");
-            }
-        }
-    }
-    Ok(())
+    crate::session_fns::check_may_signal(&graph, cx.se.env.current_user(), targets, true)
 }
 
 #[cfg(test)]

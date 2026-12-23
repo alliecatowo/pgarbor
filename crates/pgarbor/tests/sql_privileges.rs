@@ -113,7 +113,8 @@ fn type_usage_is_required_wherever_a_type_is_built_in() {
     let mut s = session(&db, "main");
     execute(&mut s, "CREATE ROLE u; GRANT CREATE ON SCHEMA public TO u");
     execute(&mut s, "CREATE DOMAIN d AS int; CREATE TYPE c AS (a int); CREATE TABLE r (a int); CREATE TABLE own (a int)");
-    execute(&mut s, "ALTER TABLE own OWNER TO u");
+    execute(&mut s, "ALTER TABLE own OWNER TO u; CREATE TABLE uses (a int DEFAULT ('(1)'::c).a CHECK (a > ('(1)'::c).a))");
+    execute(&mut s, "GRANT SELECT ON uses TO u");
     execute(&mut s, "REVOKE USAGE ON TYPE d, c, r, macaddr FROM PUBLIC");
     execute(&mut s, "SET ROLE u");
     for (name, sql) in [
@@ -128,6 +129,25 @@ fn type_usage_is_required_wherever_a_type_is_built_in() {
         ("d", "CREATE TYPE x AS RANGE (subtype = d)"),
         ("d", "CREATE FUNCTION x(d) RETURNS int LANGUAGE sql AS 'SELECT 1'"),
         ("d", "CREATE FUNCTION x() RETURNS SETOF d LANGUAGE sql AS 'SELECT 1'"),
+        ("c", "CREATE DOMAIN x AS int CHECK (VALUE > ('(1)'::c).a)"),
+        ("c", "CREATE DOMAIN x AS int DEFAULT ('(1)'::c).a"),
+        ("c", "CREATE FUNCTION x(a int DEFAULT ('(1)'::c).a) RETURNS int LANGUAGE sql AS 'SELECT 1'"),
+        ("c", "CREATE FUNCTION x() RETURNS int BEGIN ATOMIC SELECT ('(1)'::c).a; END"),
+        ("c", "CREATE VIEW x AS SELECT ('(1)'::c).a"),
+        ("c", "CREATE VIEW x AS SELECT 1 AS a WHERE EXISTS (SELECT '(1)'::c)"),
+        ("c", "CREATE TABLE x (a int DEFAULT ('(1)'::c).a)"),
+        ("c", "CREATE TABLE x (a int CHECK (a > ('(1)'::c).a))"),
+        ("c", "CREATE TABLE x (a int) PARTITION BY RANGE ((a + ('(1)'::c).a))"),
+        ("c", "ALTER TABLE own ALTER a SET DEFAULT ('(1)'::c).a"),
+        ("c", "ALTER TABLE own OF c"),
+        ("c", "CREATE POLICY x ON own USING (('(1)'::c).a > 0)"),
+        ("c", "CREATE RULE x AS ON INSERT TO own DO ALSO SELECT '(1)'::c"),
+        ("c", "CREATE TRIGGER x BEFORE UPDATE ON own FOR EACH ROW WHEN (new.a > ('(1)'::c).a) \
+               EXECUTE FUNCTION suppress_redundant_updates_trigger()"),
+        ("public.d", "CREATE INDEX ON own ((a::d))"),
+        ("public.c", "CREATE INDEX ON own (a) WHERE a > ('(1)'::c).a"),
+        ("c", "CREATE TABLE x (LIKE uses INCLUDING CONSTRAINTS)"),
+        ("c", "CREATE TABLE x (LIKE uses INCLUDING DEFAULTS)"),
     ] {
         assert_eq!(error(&mut s, sql), ("42501".to_string(), format!("permission denied for type {name}")), "{sql}");
     }
@@ -245,4 +265,63 @@ fn system_catalog_privileges_can_be_granted_and_revoked() {
     execute(&mut s, "RESET ROLE");
     let held = error(&mut s, "DROP ROLE reader");
     assert_eq!(held.0, "2BP01");
+}
+
+#[test]
+fn a_backend_is_signalled_with_the_rights_of_the_executing_role() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE ROLE signaller LOGIN; CREATE ROLE owner LOGIN; CREATE ROLE member LOGIN; GRANT owner TO member");
+    execute(&mut s, "GRANT pg_signal_backend TO signaller");
+    execute(
+        &mut s,
+        "CREATE FUNCTION cancel_as_signaller(int) RETURNS bool LANGUAGE sql SECURITY DEFINER AS 'SELECT pg_cancel_backend($1)';
+         ALTER FUNCTION cancel_as_signaller OWNER TO signaller",
+    );
+    let own = |s: &mut Session| text(s, "SELECT pg_backend_pid()::text")[0].clone();
+    let superuser = own(&mut s);
+    let mut target = login(&db, "owner", &[]).expect("login");
+    let target = own(&mut target);
+
+    // The definer of the function has no right to a backend of a superuser, whoever calls it.
+    let refused = error(&mut s, &format!("SELECT cancel_as_signaller({superuser})"));
+    assert_eq!(refused, ("42501".to_string(), "permission denied to cancel query".to_string()));
+    for user in ["signaller", "member"] {
+        let mut s = login(&db, user, &[]).expect("login");
+        let refused = error(&mut s, &format!("SELECT pg_terminate_backend({superuser})"));
+        assert_eq!(refused, ("42501".to_string(), "permission denied to terminate process".to_string()));
+        // `pg_signal_backend` and the membership in the role both allow this one.
+        assert_eq!(text(&mut s, &format!("SELECT pg_cancel_backend({target})::text")), ["true"]);
+    }
+    execute(&mut s, "REVOKE owner FROM member; SET ROLE member");
+    let refused = error(&mut s, &format!("SELECT pg_cancel_backend({target})"));
+    assert_eq!(refused, ("42501".to_string(), "permission denied to cancel query".to_string()));
+}
+
+#[test]
+fn privileges_come_before_policies_and_maintenance_defers_no_trigger() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE ROLE reader LOGIN; CREATE TABLE t (a int, b int)");
+    execute(&mut s, "ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE VIEW v AS SELECT * FROM t");
+    execute(&mut s, "CREATE POLICY p ON t USING (a IN (SELECT a FROM v))");
+    execute(&mut s, "SET ROLE reader");
+    let refused = ("42501".to_string(), "permission denied for table t".to_string());
+    assert_eq!(error(&mut s, "COPY t FROM STDIN"), refused);
+    assert_eq!(error(&mut s, "COPY t TO STDOUT"), refused);
+    execute(&mut s, "RESET ROLE; GRANT SELECT ON t, v TO reader; SET ROLE reader");
+    // The policy reads `t` through a view, which reads it as its owner, a superuser: no policy applies there.
+    assert!(rows(&mut s, "SELECT * FROM t").is_empty());
+
+    execute(&mut s, "RESET ROLE; CREATE TABLE log (a int)");
+    execute(&mut s, "CREATE FUNCTION noop() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'");
+    execute(
+        &mut s,
+        "CREATE CONSTRAINT TRIGGER late AFTER INSERT ON log INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION noop()",
+    );
+    execute(&mut s, "CREATE FUNCTION writes() RETURNS bool LANGUAGE sql AS 'INSERT INTO public.log VALUES (1); SELECT true'");
+    assert_eq!(
+        error(&mut s, "CREATE MATERIALIZED VIEW m AS SELECT writes()"),
+        ("42501".to_string(), "cannot fire deferred trigger within security-restricted operation".to_string())
+    );
 }

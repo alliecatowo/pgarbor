@@ -216,7 +216,7 @@ impl<'a> Planner<'a> {
             return Ok(());
         }
         if object.is_pinned() {
-            return Err(errors::required_by_system(&describe_existing(self.env, &object)?));
+            return Err(errors::required_by_system(&describe_drop_target(self.env, &object)?));
         }
 
         let graph = self.graph;
@@ -262,8 +262,8 @@ impl<'a> Planner<'a> {
                     if !present_add_flags(&object, objflags, &mut self.list) {
                         return Err(PgError::internal(format!(
                             "deletion of owning object {} failed to delete {}",
-                            describe_existing(self.env, &other)?,
-                            describe_existing(self.env, &object)?
+                            describe_drop_target(self.env, &other)?,
+                            describe_drop_target(self.env, &object)?
                         )));
                     }
                     return Ok(());
@@ -284,8 +284,8 @@ impl<'a> Planner<'a> {
         if let Some(owner) = owning {
             let shown = partition_object.unwrap_or(owner);
             return Err(errors::required_by(
-                &describe_existing(self.env, &object)?,
-                &describe_existing(self.env, &shown)?,
+                &describe_drop_target(self.env, &object)?,
+                &describe_drop_target(self.env, &shown)?,
             ));
         }
 
@@ -340,18 +340,18 @@ pub fn plan_drop(env: &CatalogEnv, targets: &[ObjectAddress], behavior: DropBeha
 }
 
 /// `plan_drop` over an explicit graph (unit tests inject hand-built edges).
-/// Description of a DROP target in dependency errors. PG drops a composite type through its
-/// pg_type address (`type fc`), so a composite relation reached that way is described by its
-/// rowtype; the relation is still what gets removed.
-fn describe_drop_target(env: &CatalogEnv, addr: &ObjectAddress) -> Result<String> {
-    if addr.class == ObjClass::Relation && addr.sub_id == 0 {
-        if let Some(rel) = env.snapshot().relation(addr.oid) {
-            if rel.kind == RelKind::CompositeType && rel.rowtype != 0 {
-                return describe_existing(env, &ObjectAddress::type_(rel.rowtype));
-            }
-        }
+/// The address by which dependency messages name an object. PG drops a composite type through its pg_type
+/// address (`type fc`), so a composite relation is described by its rowtype; the relation is still what gets
+/// removed.
+fn shown_address(env: &CatalogEnv, addr: &ObjectAddress) -> ObjectAddress {
+    match env.snapshot().relation(addr.oid).filter(|_| addr.class == ObjClass::Relation && addr.sub_id == 0) {
+        Some(rel) if rel.kind == RelKind::CompositeType && rel.rowtype != 0 => ObjectAddress::type_(rel.rowtype),
+        _ => *addr,
     }
-    describe_existing(env, addr)
+}
+
+fn describe_drop_target(env: &CatalogEnv, addr: &ObjectAddress) -> Result<String> {
+    describe_existing(env, &shown_address(env, addr))
 }
 
 fn plan_with_graph(
@@ -375,10 +375,10 @@ fn plan_with_graph(
     for (obj, ex) in &p.list {
         if ex.flags & F_IS_PART != 0 && ex.flags & F_PARTITION == 0 {
             let other = match ex.dependee {
-                Some(d) => describe_existing(env, &d)?,
+                Some(d) => describe_drop_target(env, &d)?,
                 None => String::new(),
             };
-            return Err(errors::required_by(&describe_existing(env, obj)?, &other));
+            return Err(errors::required_by(&describe_drop_target(env, obj)?, &other));
         }
     }
     let mut lines: Vec<String> = Vec::new();
@@ -388,7 +388,7 @@ fn plan_with_graph(
         if ex.flags & (F_ORIGINAL | F_SUBOBJECT) != 0 {
             continue;
         }
-        let Some(desc) = describe(env, obj)? else { continue };
+        let Some(desc) = describe(env, &shown_address(env, obj))? else { continue };
         if ex.flags & (F_AUTO | F_INTERNAL | F_PARTITION | F_EXTENSION) != 0 {
             continue;
         }
@@ -396,7 +396,7 @@ fn plan_with_graph(
             DropBehavior::Restrict => {
                 ok = false;
                 if let Some(dep) = ex.dependee {
-                    if let Some(other) = describe(env, &dep)? {
+                    if let Some(other) = describe(env, &shown_address(env, &dep))? {
                         lines.push(format!("{desc} depends on {other}"));
                     }
                 }
@@ -435,12 +435,23 @@ fn col_mut(r: &mut Relation, attnum: i16) -> Option<&mut Column> {
 }
 
 impl<'a> CatalogTxn<'a> {
-    /// [`Self::drop_objects`] with CASCADE and without the cascade NOTICEs: the implicit drops of
+    /// [`Self::drop_internally`] with CASCADE and without the cascade NOTICEs: the implicit drops of
     /// `ON COMMIT DROP` and temporary-object cleanup (PG `PERFORM_DELETION_QUIETLY`).
     pub fn drop_quietly(&mut self, targets: &[ObjectAddress]) -> Result<()> {
         let kept = self.outcome.notices.len();
-        self.drop_objects(targets, DropBehavior::Cascade)?;
+        self.drop_internally(targets, DropBehavior::Cascade)?;
         self.outcome.notices.truncate(kept);
+        Ok(())
+    }
+
+    /// [`Self::drop_objects`] for what goes as a side effect of a command that is no DROP: event triggers
+    /// do not hear of it (PG `PERFORM_DELETION_INTERNAL`).
+    pub(crate) fn drop_internally(&mut self, targets: &[ObjectAddress], behavior: DropBehavior) -> Result<()> {
+        let told = [&self.outcome.dropped, &self.outcome.dropped_original, &self.outcome.dropped_normal].map(Vec::len);
+        self.drop_objects(targets, behavior)?;
+        self.outcome.dropped.truncate(told[0]);
+        self.outcome.dropped_original.truncate(told[1]);
+        self.outcome.dropped_normal.truncate(told[2]);
         Ok(())
     }
 
@@ -628,7 +639,11 @@ impl<'a> CatalogTxn<'a> {
                 | ObjClass::Language
                 | ObjClass::Transform
                 | ObjClass::Conversion
-                | ObjClass::EventTrigger => self.drop_ext_object(a)?,
+                | ObjClass::EventTrigger
+                | ObjClass::Publication
+                | ObjClass::PublicationRel
+                | ObjClass::PublicationNamespace
+                | ObjClass::Subscription => self.drop_ext_object(a)?,
                 ObjClass::Trigger => {
                     self.remove(ObjKind::Trigger, a.oid)?;
                     self.clear_descriptions(class_oid::PG_TRIGGER, a.oid)?;
@@ -806,7 +821,7 @@ mod tests {
             .collect::<Vec<_>>();
         Relation { filenode: 0,
             tablespace: 0,
-            had_subclass: false, had_index: false, had_trigger: false, system_acls: Vec::new(),
+            detach_pending: false, had_subclass: false, had_index: false, had_trigger: false, system_acls: Vec::new(),
             oid,
             name: name.to_string(),
             namespace: NS,
@@ -885,6 +900,7 @@ mod tests {
                 name: "a".to_string(),
                 type_id: TypeId::INT4,
                 collation: 0,
+                expr_collation: 0,
                 opclass: 1978,
                 descending: false,
                 nulls_first: false,

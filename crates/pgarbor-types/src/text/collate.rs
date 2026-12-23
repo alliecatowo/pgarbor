@@ -112,9 +112,12 @@ impl TextCollation {
     /// The first substring of `text` that equals the non-empty `needle`, as a byte range: the longest one that
     /// starts there (PG `text_position_next` for a nondeterministic collation).
     pub fn find(&self, text: &str, needle: &str) -> Option<(usize, usize)> {
+        let limit = self.icu.search_limit(needle);
         text.char_indices().map(|(start, _)| start).find_map(|start| {
             let rest = &text[start..];
-            let ends = std::iter::once(rest.len()).chain(rest.char_indices().rev().map(|(i, _)| i));
+            // Without this bound, every position compares every prefix of what follows.
+            let reach = limit.map_or(rest.len(), |limit| self.icu.reach(rest, limit));
+            let ends = std::iter::once(reach).chain(rest[..reach].char_indices().rev().map(|(i, _)| i));
             ends.map(|end| (start, start + end)).find(|&(start, end)| self.compare(&text[start..end], needle).is_eq())
         })
     }
@@ -377,6 +380,8 @@ impl TypeEnv for CollatedEnv<'_> {
 /// An open ICU collation.
 pub struct IcuCollator {
     collator: CollatorBorrowed<'static>,
+    /// The same collator at primary strength.
+    primary: CollatorBorrowed<'static>,
     language: String,
     custom: Option<Custom>,
 }
@@ -412,6 +417,9 @@ fn collator_key(collator: &CollatorBorrowed<'static>, s: &str) -> Vec<u8> {
     }
 }
 
+/// Ends a level of a sort key.
+const LEVEL_END: u8 = 1;
+
 /// Languages whose standard order is the root one, so that nothing but the rules contracts or expands.
 const ROOT_ORDER: &[&str] = &["und", "en", "de", "fr", "it", "nl", "pt"];
 
@@ -446,7 +454,9 @@ impl IcuCollator {
             }
         }
         let collator = Collator::try_new((&locale).into(), options).map_err(|_| unsupported(tag))?;
-        Ok(IcuCollator { collator, language: locale.id.language.to_string(), custom: None })
+        options.strength = Some(Strength::Primary);
+        let primary = Collator::try_new((&locale).into(), options).map_err(|_| unsupported(tag))?;
+        Ok(IcuCollator { collator, primary, language: locale.id.language.to_string(), custom: None })
     }
 
     /// [`IcuCollator::open`] with custom rules (`collicurules`).
@@ -467,6 +477,7 @@ impl IcuCollator {
         };
         if icu_rules::check(rules, false) == RuleCheck::NoTailoring {
             icu.collator = open(Strength::Tertiary)?;
+            icu.primary = open(Strength::Primary)?;
             return Ok(icu);
         }
         let region = locale.id.region.map(|r| r.to_string());
@@ -477,6 +488,38 @@ impl IcuCollator {
         let tailoring = Tailoring::new(&icu_rules::chains(rules).map_err(refuse)?, &keys)?;
         icu.custom = Some(Custom { tailoring, keys });
         Ok(icu)
+    }
+
+    /// The primary weights of `s`, as the bytes of a sort key.
+    fn primary_weights(&self, s: &str) -> Vec<u8> {
+        let mut key = collator_key(&self.primary, s);
+        key.truncate(key.iter().position(|&b| b == LEVEL_END).unwrap_or(key.len()));
+        key
+    }
+
+    /// The most primary weight bytes a string equal to `needle` or a prefix of one can have. None under custom
+    /// rules, which can give a long string fewer weights than its prefixes.
+    fn search_limit(&self, needle: &str) -> Option<usize> {
+        // A contraction of the locale can weigh less than the characters it starts with, by a few bytes.
+        const CONTRACTION: usize = 8;
+        self.custom.is_none().then(|| self.primary_weights(needle).len() + CONTRACTION)
+    }
+
+    /// The length of a prefix of `text` that outweighs `limit`, at most about a quarter longer than the
+    /// shortest one, or of all of `text`. A longer prefix has at least its weights, so no match ends after it.
+    fn reach(&self, text: &str, limit: usize) -> usize {
+        let mut ends = text.char_indices().map(|(i, c)| i + c.len_utf8());
+        let (mut taken, mut chars) = (0, 0);
+        loop {
+            let step = (chars / 4).max(1);
+            let Some(end) = ends.by_ref().take(step).last() else { break };
+            taken = end;
+            if self.primary_weights(&text[..end]).len() > limit {
+                break;
+            }
+            chars += step;
+        }
+        taken
     }
 
     fn sort_key(&self, s: &str) -> Vec<u8> {
@@ -501,10 +544,22 @@ impl IcuCollator {
     /// any number of them whatever the collation ignores, and each part of the pattern between wildcards
     /// matches a substring that the collation calls equal.
     pub fn like(&self, text: &str, pattern: &str) -> Result<bool> {
-        Ok(self.matches(text, pattern)? == Match::Yes)
+        Ok(self.matches(text, pattern, &mut Decided::new())? == Match::Yes)
     }
 
-    fn matches(&self, mut text: &str, mut pattern: &str) -> Result<Match> {
+    /// Every split of the text between wildcards comes back to the same pairs of suffixes, so each pair is
+    /// decided once: without that, the time grows exponentially with the number of `%`.
+    fn matches(&self, text: &str, pattern: &str, decided: &mut Decided) -> Result<Match> {
+        let suffixes = (text.len(), pattern.len());
+        if let Some(&known) = decided.get(&suffixes) {
+            return Ok(known);
+        }
+        let result = self.matches_undecided(text, pattern, decided)?;
+        decided.insert(suffixes, result);
+        Ok(result)
+    }
+
+    fn matches_undecided(&self, mut text: &str, mut pattern: &str, decided: &mut Decided) -> Result<Match> {
         // Every part of the pattern recurses (PG `check_stack_depth` in `GenericMatchText`).
         pgarbor_common::stack::check()?;
         if pattern == "%" {
@@ -515,9 +570,9 @@ impl IcuCollator {
                 text = after_first(text);
                 pattern = rest;
             } else if pattern.starts_with('%') {
-                return self.matches_after_percent(text, pattern);
+                return self.matches_after_percent(text, pattern, decided);
             } else {
-                return self.matches_literal(text, pattern);
+                return self.matches_literal(text, pattern, decided);
             }
         }
         if !text.is_empty() {
@@ -528,7 +583,7 @@ impl IcuCollator {
     }
 
     /// `pattern` starts with `%`.
-    fn matches_after_percent(&self, mut text: &str, mut pattern: &str) -> Result<Match> {
+    fn matches_after_percent(&self, mut text: &str, mut pattern: &str, decided: &mut Decided) -> Result<Match> {
         loop {
             if let Some(rest) = pattern.strip_prefix('%') {
                 pattern = rest;
@@ -549,9 +604,9 @@ impl IcuCollator {
             return Err(escape_end_error());
         }
         while !text.is_empty() {
-            match self.matches(text, pattern)? {
+            match self.matches(text, pattern, decided)? {
                 Match::No => text = after_first(text),
-                decided => return Ok(decided),
+                settled => return Ok(settled),
             }
         }
         Ok(Match::TextTooShort)
@@ -559,14 +614,14 @@ impl IcuCollator {
 
     /// `pattern` starts with a part without wildcards: try every prefix of `text` that equals it. A longer
     /// prefix may be equal too (a combining mark may follow), so the rest is matched for each of them.
-    fn matches_literal(&self, text: &str, pattern: &str) -> Result<Match> {
+    fn matches_literal(&self, text: &str, pattern: &str, decided: &mut Decided) -> Result<Match> {
         let (literal, rest) = split_literal(pattern)?;
         if rest.is_empty() {
             return Ok(if self.equal(&literal, text) { Match::Yes } else { Match::No });
         }
         let ends = text.char_indices().map(|(i, _)| i).chain(std::iter::once(text.len()));
         for end in ends {
-            if self.equal(&literal, &text[..end]) && self.matches(&text[end..], rest)? == Match::Yes {
+            if self.equal(&literal, &text[..end]) && self.matches(&text[end..], rest, decided)? == Match::Yes {
                 return Ok(Match::Yes);
             }
         }
@@ -581,6 +636,9 @@ enum Match {
     /// No match, and none is possible for a later start in the text either.
     TextTooShort,
 }
+
+/// What is already known of a LIKE, by the byte lengths of the remaining text and pattern.
+type Decided = HashMap<(usize, usize), Match>;
 
 fn after_first(text: &str) -> &str {
     let mut chars = text.chars();
@@ -618,10 +676,48 @@ mod tests {
     }
 
     #[test]
+    fn find_takes_the_longest_match_at_the_first_position() {
+        let open = |tag| TextCollation::open(tag, None, false).expect("collator");
+        for (tag, text, needle, found) in [
+            ("und", "a\u{ad}a\u{ad}-", "a", Some((0, 3))),
+            ("und-u-ka-shifted", "xa-b- c", "ab", Some((1, 6))),
+            ("und-u-ks-level1", "x\u{e4}bz", "AB", Some((1, 4))),
+            ("de-u-co-phonebk-ks-level1", "x\u{e4}z", "ae", Some((1, 3))),
+            ("und-u-kn", "a007b", "7", Some((1, 4))),
+            ("und-u-kn", "a007b", "a7", Some((0, 4))),
+            ("und", "abc", "abcd", None),
+            // Letters outside ASCII, an ignorable run, an expansion and Thai vowels written before their consonant.
+            ("und", "x\u{436}\u{438}\u{306}", "\u{439}", Some((3, 7))),
+            ("und", "-a\u{ad}\u{ad}\u{ad}\u{ad}\u{ad}\u{ad}\u{ad}\u{ad}\u{ad}-", "a", Some((1, 20))),
+            ("und-u-ks-level1", "x\u{df}", "ss", Some((1, 3))),
+            ("und-u-ks-level1", "xss", "\u{df}", Some((1, 3))),
+            ("und", "x\u{e40}\u{e01}y", "\u{e40}\u{e01}", Some((1, 7))),
+        ] {
+            assert_eq!(open(tag).find(text, needle), found, "{tag} {text:?} {needle:?}");
+        }
+        // Every position matches or fails after a few characters, not after all of them.
+        let long = "a".repeat(100_000);
+        assert_eq!(open("und").split(&long, "a").len(), 100_001);
+        assert_eq!(open("und").find(&long, "b"), None);
+        // Whatever the letters are.
+        for letter in ["\u{e9}", "\u{436}", "\u{4e2d}"] {
+            assert_eq!(open("und").find(&letter.repeat(20_000), "z"), None, "{letter}");
+        }
+    }
+
+    #[test]
     fn like_reports_a_pattern_too_deep_for_the_stack() {
         let collator = IcuCollator::open("und-u-ks-level2").expect("collator");
         let error = collator.like(&"ab".repeat(100_000), &"a_".repeat(100_000)).expect_err("too deep");
         assert_eq!(error.message, "stack depth limit exceeded");
+    }
+
+    #[test]
+    fn like_with_many_wildcards_decides_a_mismatch_without_trying_every_split() {
+        let text = "a".repeat(200);
+        let pattern = "a%".repeat(20);
+        assert!(!like("und-u-ks-level2", &text, &format!("{pattern}b")));
+        assert!(like("und-u-ks-level2", &text, &format!("{pattern}A")));
     }
 
     // Expected values were taken from PostgreSQL 18.

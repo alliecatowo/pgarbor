@@ -103,6 +103,7 @@ pub fn bind_statement_keeping(stmt: &RawStatement, ctx: &BindContext, lost: &mut
     b.overriding = stmt.overriding;
     b.cte_overriding = stmt.cte_overriding.clone();
     b.table_layout = stmt.table_layout.clone();
+    b.explained_cursor = stmt.explained_cursor;
     b.schema_elements = stmt.schema_elements.clone();
     b.storing_definition = super::plhook::is_storing(&stmt.source);
     classify::check_supported(&stmt.parsed, first_token(&stmt.text), Some(stmt.pos))?;
@@ -281,7 +282,10 @@ pub fn bind_extra_statement(b: &mut Binder, stmt: &ExtraStatement) -> Result<Bou
             ddl_objects::bind_create_sequence(b, *temporary, *unlogged, *if_not_exists, name, options)
         }
         ExtraStatement::CreateRole { kind, name, options } => ddl_objects::bind_create_role(b, *kind, name, options),
-        ExtraStatement::AlterRole { name, options } => ddl_alter_other::bind_alter_role_options(b, name, options),
+        ExtraStatement::AlterRole { name, options, drop_members } => {
+            ddl_alter_other::bind_alter_role_options(b, name, options, *drop_members)
+        }
+        ExtraStatement::RenameGroup { name, new_name } => ddl_alter_other::bind_rename_group(b, name, new_name),
         ExtraStatement::AlterRoleSetting { name, database, change } => {
             ddl_alter_other::bind_alter_role_setting(b, name, database.as_ref(), change)
         }
@@ -346,6 +350,9 @@ pub fn bind_extra_statement(b: &mut Binder, stmt: &ExtraStatement) -> Result<Bou
         }
         ExtraStatement::AlterTableInherit { if_exists, name, parent, inherit } => {
             ddl_alter::bind_alter_table_inherit(b, *if_exists, name, parent, *inherit)
+        }
+        ExtraStatement::AlterTableOf { if_exists, name, of_type } => {
+            ddl_alter::bind_alter_table_of(b, *if_exists, name, of_type.as_ref())
         }
         ExtraStatement::DetachPartition { if_exists, name, partition, mode } => {
             ddl_alter::bind_detach_partition(b, *if_exists, name, partition, *mode)
@@ -448,6 +455,7 @@ mod tests {
             cte_overriding: Vec::new(),
             table_layout: None,
             schema_elements: Vec::new(),
+            explained_cursor: None,
             text: sql.to_string(),
             byte_start: 0,
             byte_end: sql.len(),

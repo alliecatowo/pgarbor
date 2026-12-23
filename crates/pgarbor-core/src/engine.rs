@@ -50,7 +50,8 @@ use pgarbor_branches::{
     PurgeFilter, ResetOptions, ResetReport, ResetTarget,
 };
 use crate::rowmarks::RowMarks;
-use pgarbor_common::{BranchId, KvWrite, Oid, Result, TxnId};
+use pgarbor_common::{BranchId, KvIter, KvRead, KvWrite, Oid, PgError, Result, Severity, SqlState, TxnId};
+use std::ops::Bound;
 use pgarbor_storage::format::superblock::now_unix_ms;
 #[cfg(not(target_arch = "wasm32"))]
 use pgarbor_storage::OsVfs;
@@ -77,6 +78,17 @@ pub struct BranchHead {
     pub shared: Option<TreeSnapshot>,
 }
 
+/// The committed rows of the database as of the head, the cluster-wide ones included.
+impl pgarbor_common::KvRead for BranchHead {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        crate::txn::base_get(&self.tree, self.shared.as_ref(), key)
+    }
+
+    fn scan<'a>(&'a self, lower: std::ops::Bound<&[u8]>, upper: std::ops::Bound<&[u8]>) -> Result<pgarbor_common::KvIter<'a>> {
+        crate::txn::base_scan(&self.tree, self.shared.as_ref(), lower, upper)
+    }
+}
+
 // CONTRACT
 /// Options for destructive branch administration through the engine.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -97,6 +109,8 @@ pub struct Engine {
     pub(crate) locks: LockManager,
     pub(crate) announcements: crate::announce::Announcements,
     pub(crate) storage_changes: crate::later::StorageChanges,
+    /// See [`crate::txn::Txn::mark_dead_entries`].
+    pub(crate) dead_entry_marks: std::sync::Mutex<std::collections::HashMap<(BranchId, Oid, Oid), u64>>,
     pub(crate) exported: crate::exported::ExportedSnapshots,
     pub(crate) sessions: SessionRegistry,
     pub(crate) sequences: SequenceStore,
@@ -104,6 +118,7 @@ pub struct Engine {
     pub(crate) ssi: SsiTracker,
     pub(crate) marks: RowMarks,
     pub(crate) next_txn: AtomicU64,
+    pub(crate) aborted: crate::aborted::AbortedXids,
     pub(crate) closed: AtomicBool,
 }
 
@@ -127,6 +142,7 @@ impl Engine {
             locks: LockManager::new(),
             announcements: Default::default(),
             storage_changes: Default::default(),
+            dead_entry_marks: Default::default(),
             exported: Default::default(),
             sessions: SessionRegistry::new(),
             sequences: SequenceStore::new(),
@@ -134,6 +150,7 @@ impl Engine {
             ssi: SsiTracker::new(),
             marks: RowMarks::default(),
             next_txn: AtomicU64::new(FIRST_TXN_ID),
+            aborted: crate::aborted::AbortedXids::new(),
             closed: AtomicBool::new(false),
         }
     }
@@ -284,7 +301,15 @@ impl Engine {
             return Err(error::database_not_in_branch(req.database_oid, &rec.name));
         }
         let shared = self.sessions.register(rec.id, &rec.name, req, self.options.max_sessions, now_unix_ms())?;
-        Ok(SessionHandle { engine: Arc::clone(self), shared })
+        let handle = SessionHandle { engine: Arc::clone(self), shared };
+        // Registration waits out a drop of the database: look again (PG `InitPostgres`). Dropping
+        // the handle unregisters the session.
+        if self.branches.get(&BranchRef::Id(rec.id))?.database_root(req.database_oid).is_none() {
+            return Err(PgError::new(SqlState::INVALID_CATALOG_NAME, format!("database \"{}\" does not exist", req.database_name))
+                .with_detail("It seems to have just been dropped or renamed.")
+                .with_severity(Severity::Fatal));
+        }
+        Ok(handle)
     }
 
     /// Start a transaction in `session`.
@@ -547,6 +572,7 @@ mod tests {
             database_oid: DB,
             database_name: "postgres".into(),
             user: "postgres".into(),
+            authenticated_role: 10,
             application_name: String::new(),
             client_addr: None,
             client_port: None,
@@ -579,6 +605,151 @@ mod tests {
         let err = store::nextval(&mut stale, 16384, &params).unwrap_err();
         assert_eq!(err.sqlstate.code(), "55000");
         assert_eq!(head(&e), before);
+    }
+
+    #[test]
+    fn a_database_operation_alone_is_committed() {
+        const OTHER: Oid = 16400;
+        let e = engine();
+        let session = e.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let root = |e: &Engine| e.branches().get(&BranchRef::name("main")).unwrap().database_root(OTHER);
+
+        for source in [crate::txn::DatabaseSource::Copy(DB), crate::txn::DatabaseSource::Fresh(Default::default())] {
+            let mut txn = e.begin(&session, &TxnOptions::default()).unwrap();
+            txn.create_database(OTHER, source).unwrap();
+            let outcome = txn.commit().unwrap();
+            assert!(matches!(outcome, crate::CommitOutcome::Committed { seq: Some(_) }), "{outcome:?}");
+            assert!(root(&e).is_some(), "the database was not created");
+
+            let mut txn = e.begin(&session, &TxnOptions::default()).unwrap();
+            txn.drop_database(OTHER, "other", false).unwrap();
+            txn.commit().unwrap();
+            assert!(root(&e).is_none(), "the database was not dropped");
+        }
+    }
+
+    #[test]
+    fn a_database_operation_is_refused_in_a_subtransaction() {
+        const OTHER: Oid = 16400;
+        let e = engine();
+        let session = e.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let mut txn = e.begin(&session, &TxnOptions::default()).unwrap();
+        txn.create_database(OTHER, crate::txn::DatabaseSource::Copy(DB)).unwrap();
+        txn.commit().unwrap();
+        let mut req = SessionRequest::embedded("main");
+        req.database_oid = OTHER;
+        req.database_name = "other".into();
+
+        let block = TxnOptions { kind: crate::TxnKind::Explicit, ..Default::default() };
+        let mut txn = e.begin(&session, &block).unwrap();
+        txn.savepoint("s").unwrap();
+        let err = txn.create_database(16401, crate::txn::DatabaseSource::Copy(DB)).unwrap_err();
+        assert_eq!(err.sqlstate.code(), "25001");
+        assert_eq!(err.message, "CREATE DATABASE cannot run inside a subtransaction");
+        let other = e.attach_session(&req).unwrap();
+        let err = txn.drop_database(OTHER, "other", true).unwrap_err();
+        assert_eq!(err.sqlstate.code(), "25001");
+        assert_eq!(err.message, "DROP DATABASE cannot run inside a subtransaction");
+        // Refused before anything happened: the session lives and the gate is open.
+        assert!(!other.interrupts().is_terminating());
+        drop(e.attach_session(&req).unwrap());
+
+        // Once the savepoint is gone the transaction can queue operations again.
+        txn.release_savepoint("s").unwrap();
+        txn.create_database(16401, crate::txn::DatabaseSource::Fresh(Default::default())).unwrap();
+        txn.rollback().unwrap();
+    }
+
+    #[test]
+    fn a_failed_database_operation_keeps_the_earlier_ones_closed() {
+        const OTHER: Oid = 16400;
+        let e = engine();
+        let session = e.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let mut txn = e.begin(&session, &TxnOptions::default()).unwrap();
+        txn.create_database(OTHER, crate::txn::DatabaseSource::Copy(DB)).unwrap();
+        txn.commit().unwrap();
+        let mut req = SessionRequest::embedded("main");
+        req.database_oid = OTHER;
+        req.database_name = "other".into();
+        let _busy = e.attach_session(&req).unwrap();
+
+        let mut txn = e.begin(&session, &TxnOptions::default()).unwrap();
+        txn.create_database(16401, crate::txn::DatabaseSource::Copy(DB)).unwrap();
+        let err = txn.drop_database(OTHER, "other", false).unwrap_err();
+        assert_eq!(err.sqlstate.code(), "55006");
+        let err = txn.create_database(16402, crate::txn::DatabaseSource::Copy(OTHER)).unwrap_err();
+        assert_eq!(err.sqlstate.code(), "55006");
+        // The failed operations gave their gates back.
+        drop(e.attach_session(&req).unwrap());
+
+        let (sent, attached) = std::sync::mpsc::channel();
+        let engine = Arc::clone(&e);
+        let thread = std::thread::spawn(move || {
+            sent.send(engine.attach_session(&SessionRequest::embedded("main")).map(drop)).unwrap();
+        });
+        // The template of the queued copy is still closed.
+        assert!(attached.recv_timeout(std::time::Duration::from_millis(200)).is_err(), "attached during the copy");
+        txn.rollback().unwrap();
+        attached.recv().unwrap().unwrap();
+        thread.join().unwrap();
+    }
+
+    #[test]
+    fn a_drop_admits_no_new_session_until_it_ends() {
+        const DROPPED: Oid = 16400;
+        let e = engine();
+        let session = e.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let mut txn = e.begin(&session, &TxnOptions::default()).unwrap();
+        txn.create_database(DROPPED, crate::txn::DatabaseSource::Copy(DB)).unwrap();
+        txn.commit().unwrap();
+
+        for commit in [false, true] {
+            let mut txn = e.begin(&session, &TxnOptions::default()).unwrap();
+            txn.drop_database(DROPPED, "doomed", false).unwrap();
+            let (sent, attached) = std::sync::mpsc::channel();
+            let engine = Arc::clone(&e);
+            let thread = std::thread::spawn(move || {
+                let mut req = SessionRequest::embedded("main");
+                req.database_oid = DROPPED;
+                req.database_name = "doomed".into();
+                sent.send(engine.attach_session(&req).map(drop)).unwrap();
+            });
+            assert!(attached.recv_timeout(std::time::Duration::from_millis(200)).is_err(), "attached during the drop");
+            if commit {
+                txn.commit().unwrap();
+                let err = attached.recv().unwrap().unwrap_err();
+                assert_eq!(err.sqlstate.code(), "3D000");
+                assert_eq!(err.message, "database \"doomed\" does not exist");
+            } else {
+                txn.rollback().unwrap();
+                attached.recv().unwrap().unwrap();
+            }
+            thread.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_copy_admits_no_new_session_to_its_template_until_it_ends() {
+        let e = engine();
+        let session = e.attach_session(&SessionRequest::embedded("main")).unwrap();
+
+        for (oid, commit) in [(16400, false), (16401, true)] {
+            let mut txn = e.begin(&session, &TxnOptions::default()).unwrap();
+            txn.create_database(oid, crate::txn::DatabaseSource::Copy(DB)).unwrap();
+            let (sent, attached) = std::sync::mpsc::channel();
+            let engine = Arc::clone(&e);
+            let thread = std::thread::spawn(move || {
+                sent.send(engine.attach_session(&SessionRequest::embedded("main")).map(drop)).unwrap();
+            });
+            assert!(attached.recv_timeout(std::time::Duration::from_millis(200)).is_err(), "attached during the copy");
+            if commit {
+                txn.commit().unwrap();
+            } else {
+                txn.rollback().unwrap();
+            }
+            attached.recv().unwrap().unwrap();
+            thread.join().unwrap();
+        }
     }
 
     #[test]

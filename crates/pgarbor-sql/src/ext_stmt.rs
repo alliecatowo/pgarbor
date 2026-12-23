@@ -2,6 +2,7 @@
 //! CREATE/ALTER/DROP OPERATOR [FAMILY|CLASS], AGGREGATE, CAST, CONVERSION, COLLATION, EXTENSION and
 //! COMMENT ON for those object kinds. Names are kept as written (`Ident` with quote style) so the
 //! binder applies PG's case folding and truncation; positions are 1-based character positions.
+pub use pgarbor_catalog::ddl::ext_spec::PubMemberOp;
 use sqlparser::ast::{DataType, Expr, Ident, ObjectName, OperateFunctionArg, UserDefinedTypeRepresentation};
 
 /// A possibly schema-qualified operator name (`schema.===`).
@@ -35,6 +36,8 @@ pub struct DefElem {
     pub name: String,
     pub arg: Option<DefArg>,
     pub pos: Option<u32>,
+    /// Position of the argument's first token (PG reports errors about a type argument there).
+    pub arg_pos: Option<u32>,
 }
 
 /// One operand type of `oper_argtypes`; `None` for `NONE`.
@@ -126,6 +129,8 @@ pub enum ObjectRef {
     Cast { source: DataType, target: DataType },
     Conversion(ObjectName),
     EventTrigger(Ident),
+    Publication(Ident),
+    Subscription(Ident),
     Collation(ObjectName),
     Extension(Ident),
     Statistics(ObjectName),
@@ -160,6 +165,8 @@ pub enum ExtStmt {
     AlterTsDictionaryOptions { name: ObjectName, defs: Vec<DefElem> },
     AlterTsDictionary { name: ObjectName, action: AlterAct },
     DropTsDictionaries { names: Vec<ObjectName>, if_exists: bool, cascade: bool },
+    /// `DROP TEXT SEARCH PARSER | TEMPLATE`: only the built-in ones can exist.
+    DropTsParsers { template: bool, names: Vec<ObjectName>, if_exists: bool },
     CreateOperator { name: OperName, defs: Vec<DefElem> },
     AlterOperator { sig: OperSig, action: AlterOperatorAction },
     DropOperator { if_exists: bool, sigs: Vec<OperSig>, cascade: bool },
@@ -233,6 +240,15 @@ pub enum ExtStmt {
     /// `enabled` is the new `evtenabled` letter; otherwise `action` is RENAME or OWNER.
     AlterEventTrigger { name: Ident, enabled: Option<u8>, action: Option<AlterAct> },
     DropEventTrigger { if_exists: bool, names: Vec<Ident>, cascade: bool },
+    CreatePublication { name: Ident, members: PublicationMembers, options: Vec<DefElem> },
+    DropPublication { if_exists: bool, names: Vec<Ident>, cascade: bool },
+    AlterPublicationOptions { name: Ident, options: Vec<DefElem> },
+    AlterPublication { name: Ident, action: AlterAct },
+    /// ADD / DROP / SET of tables or schemas: not modelled yet.
+    AlterPublicationMembers { name: Ident, op: PubMemberOp, objects: Vec<PublicationObject> },
+    CreateSubscription { name: Ident, conninfo: String, publications: Vec<Ident>, options: Vec<DefElem> },
+    AlterSubscription { name: Ident, change: SubscriptionChange },
+    DropSubscription { name: Ident, if_exists: bool },
 
     Comment { object: ObjectRef, text: Option<String> },
 
@@ -352,4 +368,36 @@ pub enum ForeignStmt {
     Drop { server: bool, if_exists: bool, names: Vec<Ident>, cascade: bool },
     /// `ALTER [FOREIGN] TABLE t OPTIONS (...), ALTER c OPTIONS (...)`; `None` is the table itself.
     TableOptions { foreign: bool, if_exists: bool, table: ObjectName, actions: Vec<(Option<Ident>, Vec<OptionElem>)> },
+}
+
+/// What an ALTER SUBSCRIPTION changes.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SubscriptionChange {
+    Set(Vec<DefElem>),
+    Enable(bool),
+    Connection(String),
+    /// `add` is `None` for SET PUBLICATION.
+    Publications { add: Option<bool>, publications: Vec<Ident>, options: Vec<DefElem> },
+    Refresh(Vec<DefElem>),
+    Skip(Vec<DefElem>),
+    Object(AlterAct),
+}
+
+/// What a CREATE PUBLICATION names after `FOR`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PublicationMembers {
+    /// No `FOR` clause.
+    None,
+    /// `FOR ALL TABLES`.
+    AllTables,
+    /// `FOR TABLE ...` and `FOR TABLES IN SCHEMA ...`.
+    Listed(Vec<PublicationObject>),
+}
+
+/// One `PublicationObjSpec` after `preprocess_pubobj_list`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PublicationObject {
+    Table { name: ObjectName, only: bool, columns: Option<Vec<Ident>>, filter: Option<Box<Expr>> },
+    /// `None` is `CURRENT_SCHEMA`.
+    Schema(Option<Ident>),
 }

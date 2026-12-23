@@ -38,6 +38,7 @@ impl ColumnNamer for RoutineNamer {
 /// `stmts` pairs every statement with whether it was written as `RETURN expr`.
 pub fn deparse_routine_body(
     env: &pgarbor_catalog::CatalogEnv,
+    io: &pgarbor_types::IoConfig,
     atomic: bool,
     stmts: &[(BoundStatement, bool)],
 ) -> Result<String> {
@@ -46,12 +47,14 @@ pub fn deparse_routine_body(
         let [(stmt, _)] = stmts else {
             return Err(PgError::internal("RETURN body without exactly one statement"));
         };
-        let mut p = Printer::new(env, opts, false);
+        let mut p = Printer::new(env, io, opts, false);
         p.is_return = true;
+        p.routine_body = true;
         p.statement(stmt, Some(&RoutineNamer), &[])?;
         return Ok(p.buf);
     }
-    let mut p = Printer::new(env, opts, true);
+    let mut p = Printer::new(env, io, opts, true);
+    p.routine_body = true;
     p.buf.push_str("BEGIN ATOMIC\n");
     for (stmt, is_return) in stmts {
         p.level = 1;
@@ -63,13 +66,16 @@ pub fn deparse_routine_body(
     Ok(p.buf)
 }
 
-/// Catalog dependencies (first-occurrence order) and casts used by a query or DML statement.
+/// Catalog dependencies (first-occurrence order) and casts used by a query or DML statement of a new routine
+/// body. The user needs USAGE on the types it names.
 pub fn statement_references(
     env: &pgarbor_catalog::CatalogEnv,
     stmt: &BoundStatement,
 ) -> Result<(Vec<pgarbor_catalog::ObjectAddress>, Vec<StoredCast>, Vec<Vec<String>>)> {
-    let mut d = DepCollector { env, views: Vec::new(), out: Vec::new(), seen: HashSet::new(), casts: Vec::new(), xml: Vec::new(), outer_table: None, stored: true };
+    let mut d = DepCollector { env, views: Vec::new(), out: Vec::new(), seen: HashSet::new(), casts: Vec::new(), named: Vec::new(), xml: Vec::new(), outer_table: None, stored: true };
     collect_statement(stmt, &mut Vec::new(), &mut d)?;
+    // The body is about to be stored, so its types are used by the user who writes it.
+    d.named.iter().try_for_each(|oid| env.require_type_usage(*oid, env))?;
     let mut casts = Vec::new();
     for plan in &d.casts {
         record_casts(env, plan, &mut casts);
@@ -395,7 +401,7 @@ impl<'e> Printer<'e> {
         }
         let sel = BoundSelect { range_table: range_table.to_vec(), target_list: list.to_vec(), ..BoundSelect::empty() };
         // A RETURNING column that is no plain column is named, as PG prints it (`AS "?column?"`).
-        self.target_list(&sel, scope, None, true)
+        self.target_list(&sel, scope, None, !self.routine_body)
     }
 
     /// `get_update_query_targetlist_def`: `(a, b) = (e1, e2)` prints as separate assignments, a multi-column
@@ -423,6 +429,36 @@ impl<'e> Printer<'e> {
                     self.buf.push_str(", ");
                 }
                 first = false;
+                // A field or element of the column is assigned: PG prints `col.field[i] = value`.
+                if let Some((steps, leaf)) = indirect_target(value) {
+                    let mut target = name.clone();
+                    for step in &steps {
+                        match step {
+                            IndirectStep::Field(field) => {
+                                target.push('.');
+                                target.push_str(&quote_identifier(field)?);
+                            }
+                            IndirectStep::Subscript(items, is_slice) => {
+                                for item in items.iter() {
+                                    target.push('[');
+                                    if let Some(lo) = &item.lower {
+                                        target.push_str(&self.expr(scope, lo)?);
+                                    }
+                                    if *is_slice {
+                                        target.push(':');
+                                        if let Some(hi) = &item.upper {
+                                            target.push_str(&self.expr(scope, hi)?);
+                                        }
+                                    }
+                                    target.push(']');
+                                }
+                            }
+                        }
+                    }
+                    let t = self.expr(scope, leaf)?;
+                    self.buf.push_str(&format!("{target} = {t}"));
+                    continue;
+                }
                 let t = self.expr(scope, value)?;
                 self.buf.push_str(&format!("{name} = {t}"));
             }
@@ -486,6 +522,64 @@ impl<'e> Printer<'e> {
 
 /// The query of `INSERT ... query` as written: without the projection that the binder puts around it to
 /// convert its columns (`binder::insert::coercing_projection`).
+/// One step of an UPDATE target's indirection (`.field` or `[subscripts]`).
+enum IndirectStep<'a> {
+    Field(&'a str),
+    Subscript(&'a [crate::ir::SubscriptItem], bool),
+}
+
+/// The indirection and the assigned value of an UPDATE target whose value is the `FieldAssign` /
+/// `SubscriptAssign` chain that the binder builds over the column (PG `FieldStore` / `ArrayRef` in a
+/// target list). `None` for any other shape, including a coerced nested value.
+fn indirect_target(value: &BoundExpr) -> Option<(Vec<IndirectStep<'_>>, &BoundExpr)> {
+    let mut steps = Vec::new();
+    // The assigned column of a domain type is coerced to the domain as a whole: the coercion is not printed.
+    let mut value = value;
+    loop {
+        let inner = match &value.kind {
+            ExprKind::CoerceToDomain(c) => &c.arg,
+            ExprKind::Cast(c) => &c.arg,
+            _ => break,
+        };
+        if !matches!(inner.kind, ExprKind::FieldAssign(_) | ExprKind::SubscriptAssign(_)) {
+            break;
+        }
+        value = inner;
+    }
+    let mut cur = value;
+    let mut root_is_column = None;
+    loop {
+        let (step, nested, next) = match &cur.kind {
+            ExprKind::FieldAssign(f) => (IndirectStep::Field(&f.field_name), f.nested, &f.value),
+            ExprKind::SubscriptAssign(s) => {
+                (IndirectStep::Subscript(&s.subscripts, s.is_slice), s.nested, &s.value)
+            }
+            _ => return None,
+        };
+        let container = match &cur.kind {
+            ExprKind::FieldAssign(f) => &f.container,
+            ExprKind::SubscriptAssign(s) => &s.container,
+            _ => return None,
+        };
+        // The column is read through the casts or domain coercions that its type needs (a composite
+        // column of a domain type); the target is still the column itself.
+        let mut root = container;
+        while let ExprKind::CoerceToDomain(_) | ExprKind::Cast(_) = &root.kind {
+            root = match &root.kind {
+                ExprKind::CoerceToDomain(c) => &c.arg,
+                ExprKind::Cast(c) => &c.arg,
+                _ => break,
+            };
+        }
+        root_is_column.get_or_insert(matches!(root.kind, ExprKind::Column(_)));
+        steps.push(step);
+        if !nested {
+            return (root_is_column == Some(true)).then_some((steps, next));
+        }
+        cur = next;
+    }
+}
+
 fn uncoerced_source(q: &BoundQuery, source_coercion: bool) -> &BoundQuery {
     if source_coercion {
         if let QueryBody::Select(sel) = &q.body {

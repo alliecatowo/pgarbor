@@ -29,21 +29,20 @@ use crate::{ctas, ddl_alter, ddl_drop, ddl_objects, ddl_table, explain_exec, uti
 /// Run a planned statement to completion and shape the result: `Rows` for queries and DML with
 /// RETURNING (tag from the stream), `Command` for DML without RETURNING.
 pub fn execute_plan(plan: &Plan, cx: &mut ExecContext) -> Result<ExecResult> {
-    let for_cursor = std::mem::take(&mut cx.stmt.for_cursor);
-    crate::perm::require_plan_functions(&cx.se, plan)?;
+    if std::mem::take(&mut cx.stmt.for_cursor) {
+        use crate::cursors::Source;
+        let source = if crate::build::plan_writes(plan) {
+            Source::unstarted(plan, cx)
+        } else {
+            let mut stream = open_plan(plan, cx)?;
+            stream.suspend(plan, cx)?;
+            Source::query(stream, cx)
+        };
+        cx.stmt.cursor_source = Some(source);
+        return Ok(ExecResult::Rows { desc: plan.output.clone(), rows: Vec::new(), tag: "SELECT 0".to_string() });
+    }
     let mut stream = open_plan(plan, cx)?;
-    if for_cursor && stream.locks_rows {
-        // PG locks a row when it is fetched, not when the cursor opens.
-        cx.stmt.positions = vec![stream.suspend(plan, cx)?];
-        let tag = stream.command_tag();
-        cx.stmt.unfetched = Some(crate::cursors::Unfetched::new(stream, cx));
-        return Ok(ExecResult::Rows { desc: plan.output.clone(), rows: Vec::new(), tag });
-    }
-    stream.positions = for_cursor.then(Vec::new);
     let rows = stream.fetch(cx, None)?;
-    if let Some(positions) = stream.positions.take() {
-        cx.stmt.positions = positions;
-    }
     let tag = stream.command_tag();
     let has_result = matches!(plan.kind, PlanKind::Select) || !plan.output.is_empty();
     if has_result {

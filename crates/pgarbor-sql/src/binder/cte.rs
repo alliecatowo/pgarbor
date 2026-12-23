@@ -35,17 +35,7 @@
 //! clauses are rejected by the parser layer (sqlparser 0.63 has no such fields on `Cte`).
 //!
 //! ## Implementation notes
-//! * The binder works on sqlparser's AST without the `visitor` feature, so there is no generic
-//!   AST walk. The checks run during binding, with state kept on the `CteEntry` while its body is
-//!   analyzed (`in_progress`, `recursive`, `columns`, `ref_count`, `index == PENDING`):
-//!   - non-recursive term: a reference while `in_progress && !recursive` -> 42P19 (`find_cte`);
-//!   - the top level of a RECURSIVE item must be `UNION`, else a reference is the 42P19 form error;
-//!   - a second reference -> `must not appear more than once` (`find_cte`);
-//!   - the context of the one remaining reference is checked on the bound recursive term
-//!     ([`check_rt_context`]): sublinks and nested WITH bodies are "within a subquery", derived
-//!     tables keep their context, INTERSECT/EXCEPT operands and the nullable side of an outer join
-//!     have their own messages, and aggregates in a level that reads the reference are 42P19.
-//!     The position comes from the reference recorded by `find_cte`.
+//! * Where a recursive query may name itself is checked on the parsed query (`cte_recursion`).
 //! * RECURSIVE siblings: a reference to a sibling that is not analyzed yet makes `find_cte` report
 //!   the dependency through the scratch key `cte.need`; `bind_with` then moves that sibling in front
 //!   of the current item and binds again (a cycle is 0A000 `mutual recursion between WITH items is
@@ -53,10 +43,11 @@
 //! * `CteRef::levels_up` counts WITH frames (WITH-owning query levels), not query scopes.
 use pgarbor_common::{PgError, Result, SqlState};
 use sqlparser::ast::{
-    Cte, CteAsMaterialized, FromTable, LimitClause, ObjectName, Query, SetExpr, SetOperator,
-    SetQuantifier, Statement, TableObject, With,
+    Cte, CteAsMaterialized, LimitClause, OrderByKind, ObjectName, Query, SetExpr, SetOperator,
+    SetQuantifier, Statement, With,
 };
 
+use super::cte_recursion;
 use super::context::Binder;
 use super::cte_search;
 use super::dispatch;
@@ -66,7 +57,7 @@ use pgarbor_types::{oids, TypeId};
 
 use crate::diag;
 use crate::ir::{
-    BoundCte, BoundExpr, BoundQuery, BoundSelect, BoundStatement, CteBody, ExprKind, FromItem, JoinKind, OutputColumn,
+    BoundCte, BoundExpr, BoundQuery, BoundStatement, CteBody, ExprKind, FromItem, OutputColumn,
     QueryBody, RangeEntry, RangeKind, SetOpKind, TargetEntry,
 };
 
@@ -123,34 +114,10 @@ pub struct CteRef {
 const PENDING: u32 = u32::MAX;
 /// Scratch keys (per statement). Values are decimal numbers, or `-` for "none".
 const KEY_DEF_POS: &str = "cte.def_pos";
-const KEY_SELFREF_POS: &str = "cte.selfref_pos";
 /// `"<frame>:<entry>"`: a sibling that the analysis needs first (set by `find_cte`).
 const KEY_NEED: &str = "cte.need";
 /// The frame and entry of the modifying item being bound, with its definition position.
 const KEY_MODIFYING: &str = "cte.modifying";
-
-/// Context of a self reference inside a recursive term (PG `RecursionContext`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RecCtx {
-    Plain,
-    NonRecursiveTerm,
-    Subquery,
-    OuterJoin,
-    Intersect,
-    Except,
-}
-
-fn recursion_message(ctx: RecCtx, name: &str) -> String {
-    let tail = match ctx {
-        RecCtx::Plain => "must not appear more than once",
-        RecCtx::NonRecursiveTerm => "must not appear within its non-recursive term",
-        RecCtx::Subquery => "must not appear within a subquery",
-        RecCtx::OuterJoin => "must not appear within an outer join",
-        RecCtx::Intersect => "must not appear within INTERSECT",
-        RecCtx::Except => "must not appear within EXCEPT",
-    };
-    format!("recursive reference to query \"{name}\" {tail}")
-}
 
 /// Outcome of one attempt to analyze every item of a WITH clause.
 enum Attempt {
@@ -359,23 +326,36 @@ fn sub_query(template: &Query, body: &SetExpr) -> Query {
 }
 
 /// PG `checkWellFormedRecursion`: clauses of a recursive query that are not implemented (0A000).
-fn check_recursive_clauses(q: &Query, pos: Option<u32>) -> Result<()> {
-    if q.order_by.is_some() {
+fn check_recursive_clauses(b: &Binder, q: &Query) -> Result<()> {
+    if let Some(order_by) = &q.order_by {
+        let pos = match &order_by.kind {
+            OrderByKind::Expressions(items) => items.first().and_then(|item| {
+                let pos = b.pos(&item.expr);
+                // A parenthesized sub-select is located at its `(`, as PG's SubLink is.
+                match &item.expr {
+                    sqlparser::ast::Expr::Subquery(_) => super::expr_sublink::open_paren_pos(b, pos),
+                    _ => pos,
+                }
+            }),
+            OrderByKind::All(_) => None,
+        };
         return Err(not_impl("ORDER BY in a recursive query", pos));
     }
-    let (has_offset, has_limit) = match &q.limit_clause {
-        Some(LimitClause::LimitOffset { limit, offset, .. }) => (offset.is_some(), limit.is_some()),
-        Some(_) => (true, true),
-        None => (false, false),
+    let (offset, limit) = match &q.limit_clause {
+        Some(LimitClause::LimitOffset { limit, offset, .. }) => {
+            (offset.as_ref().map(|o| &o.value), limit.as_ref())
+        }
+        Some(LimitClause::OffsetCommaLimit { offset, limit }) => (Some(offset), Some(limit)),
+        None => (None, None),
     };
-    if has_offset {
-        return Err(not_impl("OFFSET in a recursive query", pos));
+    if let Some(offset) = offset {
+        return Err(not_impl("OFFSET in a recursive query", b.pos(offset)));
     }
-    if has_limit || q.fetch.is_some() {
-        return Err(not_impl("LIMIT in a recursive query", pos));
+    if limit.is_some() || q.fetch.is_some() {
+        return Err(not_impl("LIMIT in a recursive query", limit.and_then(|e| b.pos(e))));
     }
     if !q.locks.is_empty() {
-        return Err(not_impl("FOR UPDATE/SHARE in a recursive query", pos));
+        return Err(not_impl("FOR UPDATE/SHARE in a recursive query", None));
     }
     Ok(())
 }
@@ -396,7 +376,14 @@ pub fn bind_with(b: &mut Binder, with: &With, top_level: bool) -> Result<Vec<Bou
         let order = dependency_order(n, &reads).map_err(|stuck| {
             not_impl("mutual recursion between WITH items", b.pos_span(written.cte_tables[stuck].alias.name.span))
         })?;
-        let with = &With { cte_tables: order.iter().map(|&i| written.cte_tables[i].clone()).collect(), ..written.clone() };
+        // Every level of nested WITH clauses is alive at once, so a copy of the clause here holds
+        // the whole tree below it once per level. Copy only a list that has to be reordered.
+        let reordered = (!order.iter().copied().eq(0..n)).then(|| With {
+            with_token: written.with_token.clone(),
+            recursive: written.recursive,
+            cte_tables: order.iter().map(|&i| written.cte_tables[i].clone()).collect(),
+        });
+        let with = reordered.as_ref().unwrap_or(written);
         let names: Vec<String> = order.iter().map(|&i| written_names[i].clone()).collect();
         let mark = take_mark(b);
         b.cte_frames.push(CteFrame { names: names.clone(), ..CteFrame::default() });
@@ -479,44 +466,24 @@ fn analyze_one(b: &mut Binder, with: &With, top_level: bool, names: &[String], i
     let def_pos = b.pos_span(cte.alias.name.span);
     let materialized = cte.materialized.as_ref().map(|m| matches!(m, CteAsMaterialized::Materialized));
     let recursive_with = with.recursive;
-    match cte.query.body.as_ref() {
+    let mut bound = match cte.query.body.as_ref() {
         SetExpr::Insert(st) | SetExpr::Update(st) | SetExpr::Delete(st) | SetExpr::Merge(st) => {
             // The PG dependency walker visits the target RangeVar too. The DML
             // binder resolves that name directly in the catalog.
-            if recursive_with
-                && modifying_target(st)
-                    .and_then(|target| match target.0.as_slice() {
-                        [part] => part.as_ident(),
-                        _ => None,
-                    })
-                    .is_some_and(|ident| b.ident(ident) == name)
-            {
+            if recursive_with && cte_recursion::reads(b, &cte.query, &name) {
                 return Err(recursive_modification(&name, def_pos));
             }
             analyze_dml(b, cte, top_level, recursive_with, i, &name, def_pos, materialized, st)
         }
-        _ => analyze_query(b, cte, recursive_with, i, &name, def_pos, materialized),
-    }
-}
-
-fn modifying_target(st: &Statement) -> Option<&ObjectName> {
-    use super::update_delete::plain_table_target;
-
-    let target = match st {
-        Statement::Insert(insert) => return match &insert.table {
-            TableObject::TableName(name) => Some(name),
-            _ => None,
-        },
-        Statement::Delete(delete) => {
-            let FromTable::WithFromKeyword(items) = &delete.from else { return None; };
-            let [target] = items.as_slice() else { return None; };
-            &target.relation
+        _ => {
+            if recursive_with {
+                cte_recursion::check(b, &cte.query, &name, def_pos, check_recursive_clauses)?;
+            }
+            analyze_query(b, cte, recursive_with, i, &name, def_pos, materialized)
         }
-        Statement::Update(update) => &update.table.relation,
-        Statement::Merge(merge) => &merge.table,
-        _ => return None,
-    };
-    plain_table_target(target).ok().map(|(name, _)| name)
+    }?;
+    bound.aliases = cte.alias.columns.len();
+    Ok(bound)
 }
 
 fn recursive_modification(name: &str, pos: Option<u32>) -> PgError {
@@ -582,6 +549,7 @@ fn analyze_dml(
         materialized,
         ref_count: 0,
         search_cycle: None,
+        aliases: 0,
     })
 }
 
@@ -607,6 +575,7 @@ fn finish_query(b: &mut Binder, i: usize, name: &str, bq: BoundQuery, recursive:
         materialized,
         ref_count: 0,
         search_cycle: None,
+        aliases: 0,
     })
 }
 
@@ -713,9 +682,8 @@ fn analyze_recursive_union(
 
     // Recursive term: the self reference takes the columns of the non-recursive term.
     let rec_notices_mark = b.notices.len();
-    let saved = (scratch_get(b, KEY_DEF_POS), scratch_get(b, KEY_SELFREF_POS));
+    let saved = scratch_get(b, KEY_DEF_POS);
     scratch_set_num(b, KEY_DEF_POS, def_pos.map(|p| p as usize));
-    scratch_set_num(b, KEY_SELFREF_POS, None);
     let rq = sub_query(&cte.query, right);
     set_state(b, i, true, true, nr.output.clone())?;
     let mut rt = select::bind_subselect(b, &rq, &[])?;
@@ -726,9 +694,7 @@ fn analyze_recursive_union(
         rt = select::bind_subselect(b, &rq, &[])?;
     }
     let selfrefs = self_ref_count(b, i)?;
-    let self_pos = scratch_num(b, KEY_SELFREF_POS).map(|p| p as u32);
-    scratch_restore(b, KEY_DEF_POS, saved.0);
-    scratch_restore(b, KEY_SELFREF_POS, saved.1);
+    scratch_restore(b, KEY_DEF_POS, saved);
 
     if selfrefs == 0 {
         if let Some(c) = &clauses {
@@ -742,9 +708,8 @@ fn analyze_recursive_union(
         return finish_query(b, i, name, bq, false, materialized);
     }
 
-    check_recursive_clauses(&cte.query, def_pos)?;
-    check_rt_context(&rt, name, self_pos)?;
-    let bq = setop::bind_recursive_union(b, name, nr, rt, right, all)?;
+    check_recursive_clauses(b, &cte.query)?;
+    let bq = setop::bind_recursive_union(b, name, nr, rt, (lq.body.as_ref(), right), all)?;
     let mut bound = finish_query(b, i, name, bq, true, materialized)?;
     bound.search_cycle = clauses.as_ref().map(|c| Box::new(c.bound()));
     Ok(bound)
@@ -763,118 +728,6 @@ fn drop_unstable_shapes(columns: &mut [OutputColumn], recursive: &[OutputColumn]
         }
     }
     unstable
-}
-
-/// Post-bind check of the bound recursive term for the contexts that are not visible while
-/// binding (PG `checkWellFormedRecursionWalker`): INTERSECT / EXCEPT operands, the nullable side of
-/// an outer join, sublinks and nested WITH bodies (subquery), and aggregates in a level that reads
-/// the self reference. Derived tables keep the context of their FROM item, as in PG.
-fn check_rt_context(rt: &BoundQuery, name: &str, pos: Option<u32>) -> Result<()> {
-    walk_query(rt, RecCtx::Plain, name, pos)
-}
-
-fn walk_query(q: &BoundQuery, ctx: RecCtx, name: &str, pos: Option<u32>) -> Result<()> {
-    // Nested WITH: each CTE body is walked as a subquery (PG sets SUBLINK for the WITH's items).
-    for cte in &q.ctes {
-        if let CteBody::Query(bq) = &cte.body {
-            walk_query(bq, RecCtx::Subquery, name, pos)?;
-        }
-    }
-    match &q.body {
-        QueryBody::SetOp(s) => {
-            let (lctx, rctx) = match s.op {
-                SetOpKind::Except => (if s.all { RecCtx::Except } else { ctx }, RecCtx::Except),
-                SetOpKind::Intersect => {
-                    let c = if s.all { RecCtx::Intersect } else { ctx };
-                    (c, c)
-                }
-                SetOpKind::Union => (ctx, ctx),
-            };
-            walk_query(&s.left, lctx, name, pos)?;
-            walk_query(&s.right, rctx, name, pos)
-        }
-        QueryBody::Select(sel) => walk_select(sel, ctx, name, pos),
-        QueryBody::Values(_) => Ok(()),
-    }
-}
-
-fn walk_select(sel: &BoundSelect, ctx: RecCtx, name: &str, pos: Option<u32>) -> Result<()> {
-    let reads_self = sel.range_table.iter().any(|r| matches!(r.kind, RangeKind::Cte { recursive_self: true, .. }));
-    if sel.has_aggs && reads_self {
-        let msg = "aggregate functions are not allowed in a recursive query's recursive term".to_string();
-        return Err(err_at(SqlState::INVALID_RECURSION, msg, None));
-    }
-    for item in &sel.from {
-        walk_from(item, ctx, &sel.range_table, name, pos)?;
-    }
-    // Sublinks in the expressions of this level are subqueries (PG `SubLink` case).
-    let mut subs: Vec<&BoundQuery> = Vec::new();
-    for t in &sel.target_list {
-        collect_sublinks(&t.expr, &mut subs);
-    }
-    if let Some(w) = &sel.where_ {
-        collect_sublinks(w, &mut subs);
-    }
-    if let Some(h) = &sel.having {
-        collect_sublinks(h, &mut subs);
-    }
-    for item in &sel.from {
-        collect_join_sublinks(item, &mut subs);
-    }
-    for sub in subs {
-        walk_query(sub, RecCtx::Subquery, name, pos)?;
-    }
-    Ok(())
-}
-
-/// Subqueries of the sublink expressions inside one bound expression.
-fn collect_sublinks<'a>(e: &'a BoundExpr, out: &mut Vec<&'a BoundQuery>) {
-    e.walk(&mut |node: &'a BoundExpr| {
-        if let ExprKind::SubLink(sl) = &node.kind {
-            out.push(&sl.subquery);
-        }
-        true
-    });
-}
-
-fn collect_join_sublinks<'a>(item: &'a FromItem, out: &mut Vec<&'a BoundQuery>) {
-    if let FromItem::Join(j) = item {
-        if let Some(q) = &j.quals {
-            collect_sublinks(q, out);
-        }
-        collect_join_sublinks(&j.left, out);
-        collect_join_sublinks(&j.right, out);
-    }
-}
-
-fn walk_from(item: &FromItem, ctx: RecCtx, range: &[RangeEntry], name: &str, pos: Option<u32>) -> Result<()> {
-    match item {
-        FromItem::Range(rt) => {
-            let idx = (*rt as usize).wrapping_sub(1);
-            if let Some(entry) = range.get(idx) {
-                match &entry.kind {
-                    RangeKind::Cte { recursive_self: true, .. } => {
-                        if ctx != RecCtx::Plain {
-                            return Err(diag::invalid_recursion(recursion_message(ctx, name), pos));
-                        }
-                    }
-                    RangeKind::Subquery { query } => walk_query(query, ctx, name, pos)?,
-                    _ => {}
-                }
-            }
-            Ok(())
-        }
-        FromItem::Join(j) => {
-            let (lctx, rctx) = match &j.kind {
-                JoinKind::Left => (ctx, RecCtx::OuterJoin),
-                JoinKind::Right => (RecCtx::OuterJoin, ctx),
-                JoinKind::Full => (RecCtx::OuterJoin, RecCtx::OuterJoin),
-                JoinKind::Inner => (ctx, ctx),
-            };
-            walk_from(&j.left, lctx, range, name, pos)?;
-            walk_from(&j.right, rctx, range, name, pos)
-        }
-    }
 }
 
 /// Remove the frame pushed by `bind_with` and compute each bound CTE's `ref_count`
@@ -921,7 +774,8 @@ pub fn find_cte(b: &mut Binder, name: &str, pos: Option<u32>) -> Result<Option<C
                 let def_pos = def.parse::<u32>().ok().filter(|&p| p != 0);
                 return Err(recursive_modification(name, def_pos));
             }
-            return Err(diag::invalid_recursion(recursion_message(RecCtx::NonRecursiveTerm, name), pos));
+            let msg = format!("recursive reference to query \"{name}\" must not appear within its non-recursive term");
+            return Err(diag::invalid_recursion(msg, pos));
         }
         if b.cte_frames[f].entries[e].columns.is_empty() {
             let def = scratch_num(b, KEY_DEF_POS).map(|p| p as u32);
@@ -930,11 +784,6 @@ pub fn find_cte(b: &mut Binder, name: &str, pos: Option<u32>) -> Result<Option<C
             );
             return Err(diag::invalid_recursion(msg, def));
         }
-        // Context (subquery, outer join, EXCEPT/INTERSECT) is checked after binding, see `check_rt_context`.
-        if b.cte_frames[f].entries[e].ref_count >= 1 {
-            return Err(diag::invalid_recursion(recursion_message(RecCtx::Plain, name), pos));
-        }
-        scratch_set_num(b, KEY_SELFREF_POS, pos.map(|p| p as usize));
         let en = &mut b.cte_frames[f].entries[e];
         en.ref_count += 1;
         return Ok(Some(CteRef {
@@ -1133,19 +982,19 @@ mod tests {
     }
 
     #[test]
-    fn recursion_messages_match_pg() {
-        assert_eq!(
-            recursion_message(RecCtx::NonRecursiveTerm, "r"),
-            "recursive reference to query \"r\" must not appear within its non-recursive term"
-        );
-        assert_eq!(
-            recursion_message(RecCtx::Plain, "r"),
-            "recursive reference to query \"r\" must not appear more than once"
-        );
-        assert_eq!(
-            recursion_message(RecCtx::Except, "r"),
-            "recursive reference to query \"r\" must not appear within EXCEPT"
-        );
+    fn a_reference_is_judged_where_it_is_written() {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped().expect("bootstrap");
+        let error = |body: &str| {
+            let sql = format!("WITH RECURSIVE x(n) AS ({body}) SELECT * FROM x");
+            bind_sql(&env, &sql).expect_err("42P19").message
+        };
+        let within = |place: &str| format!("recursive reference to query \"x\" must not appear within {place}");
+        assert_eq!(error("SELECT n FROM x UNION ALL SELECT 1"), within("its non-recursive term"));
+        assert_eq!(error("SELECT 1 UNION ALL SELECT n FROM x WHERE n IN (SELECT n FROM x)"), within("a subquery"));
+        assert_eq!(error("SELECT 1 UNION ALL SELECT (SELECT n FROM x) FROM x"), within("a subquery"));
+        assert_eq!(error("WITH y AS (SELECT * FROM x) SELECT 1 UNION SELECT * FROM y"), within("a subquery"));
+        assert_eq!(error("SELECT 1 UNION ALL (SELECT 2 EXCEPT SELECT n FROM x)"), within("EXCEPT"));
+        assert!(bind_sql(&env, "WITH RECURSIVE x(n) AS (SELECT 1 UNION ALL (WITH y AS (SELECT * FROM x) SELECT * FROM y)) SELECT * FROM x").is_ok());
     }
 
     #[test]

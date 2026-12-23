@@ -3,7 +3,7 @@
 use crate::text::locale::Ctype;
 use crate::context::IoConfig;
 use crate::datum::{Datum, TypeId};
-use crate::datetime::{calendar, tz, Tm, POSTGRES_EPOCH_JDATE};
+use crate::datetime::{calendar, tz, Tm, END_TIMESTAMP, POSTGRES_EPOCH_JDATE};
 use crate::json::build::{push_date, push_xsd_zone, xsd_tm};
 use pgarbor_common::{PgError, Result, SqlState};
 use std::cmp::Ordering;
@@ -216,6 +216,18 @@ impl Dt {
                 _ => Kind::Timestamp,
             }
         };
+        // A date past the timestamp range compares above every timestamp instead of failing
+        // to convert (PG `date_cmp_timestamp_internal`).
+        let past = |d: Dt, vs: Kind| {
+            matches!(d, Dt::Date(days) if i128::from(days) * i128::from(USECS_PER_DAY) >= i128::from(END_TIMESTAMP))
+                && (vs == Kind::Timestamp || (vs == Kind::TimestampTz && z.use_tz))
+        };
+        if past(self, b) {
+            return Ok(Some(Ordering::Greater));
+        }
+        if past(other, a) {
+            return Ok(Some(Ordering::Less));
+        }
         let (Some(a), Some(b)) = (self.cast(target, z)?, other.cast(target, z)?) else { return Ok(None) };
         Ok(Some(match (a, b) {
             (Dt::Date(x), Dt::Date(y)) => x.cmp(&y),
@@ -351,6 +363,17 @@ impl Dt {
                 }
                 let east = (h * 3600 + m * 60) as i32;
                 Some(if sign == b'+' { -east } else { east })
+            }
+            // A time zone abbreviation; one with a history needs the date to say its offset.
+            Some(c) if c.is_ascii_alphabetic() => {
+                let word = s.get(at..)?;
+                let local = match date {
+                    Some(d) => Some(i64::from(d).checked_mul(USECS_PER_DAY)?.checked_add(t)?),
+                    None => None,
+                };
+                let east = crate::datetime::tz::abbrev_offset(word, local)?;
+                at = b.len();
+                Some(-east)
             }
             _ => return None,
         };

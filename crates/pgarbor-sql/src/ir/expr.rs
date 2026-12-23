@@ -175,12 +175,19 @@ pub struct FuncCallExpr {
     /// PG `COERCE_SQL_SYNTAX` `NORMALIZE(src, form)` (the grammar's `unicode_normal_form` call, bound
     /// as `normalize(src, 'NFC'::text)`): deparsed as `NORMALIZE(src, NFC)`, not as a function call.
     pub sql_normalize: bool,
+    /// PG `COERCE_SQL_SYNTAX` `timezone` written as `ts AT TIME ZONE zone` (args: zone, ts): deparsed in that form.
+    pub sql_at_time_zone: bool,
+    /// PG `COERCE_SQL_SYNTAX` one-argument `timezone` written as `ts AT LOCAL`: deparsed in that form.
+    pub sql_at_local: bool,
     /// The input collation: for a case-mapping function resolved at binding (0 = none, the database
     /// default; `INDETERMINATE_COLLATION` = conflicting implicit collations), for others as in
     /// [`BoundExpr::collation`].
     pub input_collation: Oid,
     /// For pg_column_size, the argument originates from a physically stored table column.
     pub packed_arg: bool,
+    /// The `nextval` of an identity column's default (PG `NextValueExpr`): the right to insert
+    /// covers it, so the sequence's own privileges are not asked for.
+    pub identity_next: bool,
 }
 
 /// Operator application (unary: 1 arg; binary: 2). PG `OpExpr`.
@@ -487,14 +494,19 @@ pub enum JsonCtorKind {
     Object,
     /// `JSON_ARRAY(value, ..)`.
     Array,
-    /// `JSON_ARRAY(query)`: the one argument is `ARRAY(query)`.
-    ArrayQuery,
-    /// `JSON(x WITH UNIQUE KEYS)`.
-    UniqueKeys,
-    /// `JSON_SERIALIZE(x RETURNING bytea)`: the UTF-8 bytes of the json text.
+    /// `JSON(x [WITH UNIQUE KEYS])`.
+    Parse,
+    /// `JSON_SCALAR(x)`.
+    Scalar,
+    /// `JSON_SERIALIZE(x)`, returning `text` or `bytea`.
+    Serialize,
+    /// A value read as json text (`value [FORMAT JSON [ENCODING UTF8]]`, or the conversion that
+    /// `JSON()` and `JSON_SERIALIZE` imply); `explicit` says that the clause was written.
+    Format { explicit: bool, encoding: bool },
+    /// The UTF-8 bytes of a constructor's json, for its `RETURNING bytea`.
     Encode,
-    /// `JSON(x)` over `bytea`: the json text the UTF-8 bytes hold.
-    Decode,
+    /// A constructor converted to its `RETURNING` type: the one argument holds the conversion.
+    Output,
 }
 
 // CONTRACT
@@ -632,8 +644,6 @@ pub enum SubLinkKind {
     Scalar,
     /// `ARRAY(select single_column)`.
     Array,
-    /// A JSON_ARRAY query over structured values, aggregated without making an SQL array.
-    JsonArray,
     /// `(select a, b)` used as a row (`(x,y) = (select a,b)`); PG `ROWCOMPARE_SUBLINK`/`MULTIEXPR`.
     Row,
 }
@@ -706,6 +716,19 @@ pub struct Aggref {
     /// Query level that evaluates the aggregate (PG `agglevelsup`): `0` = the query where it is
     /// written; `1` = it only references outer-query variables, so the enclosing query computes it.
     pub levels_up: u32,
+    /// Written as `JSON_ARRAYAGG` or `JSON_OBJECTAGG`.
+    pub json: Option<JsonAgg>,
+}
+
+/// The clauses of an SQL/JSON aggregate constructor, which the aggregate function carries out.
+// CONTRACT
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JsonAgg {
+    pub object: bool,
+    pub absent_on_null: bool,
+    pub unique_keys: bool,
+    /// The `RETURNING` type, which deparse shows.
+    pub returning: TypeId,
 }
 
 /// Window function call (aggregate used as window function included). PG `WindowFunc`.
@@ -724,6 +747,8 @@ pub struct WindowFunc {
     pub ignore_nulls: bool,
     /// Index into `BoundSelect::windows`.
     pub window: usize,
+    /// As [`Aggref::json`].
+    pub json: Option<JsonAgg>,
 }
 
 /// `GROUPING(a, b)`: bitmask of which arguments are NOT grouped in the current grouping set
@@ -740,6 +765,8 @@ pub struct GroupingExpr {
     /// executor evaluates `GROUPING` from this slot; it is the only bind-time node kind that may
     /// remain in an executable plan.
     pub mask_slot: Option<u32>,
+    /// PG `agglevelsup`: the query level, counted outwards, whose grouping sets the arguments belong to.
+    pub levels_up: u32,
 }
 
 /// Parameterless SQL-standard value functions. PG `SQLValueFunction`.

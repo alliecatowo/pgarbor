@@ -98,7 +98,7 @@ pub(crate) fn create_on(ctx: &mut Ctx, db: &Database, args: &BranchCreateArgs) -
 }
 
 pub fn list(ctx: &mut Ctx, args: &BranchListArgs) -> CliResult<Exit> {
-    branch_ops::run(ctx, &args.db, BranchOp::List { all: args.all, space: args.space })
+    branch_ops::run(ctx, &args.db, BranchOp::List { all: args.all, space: args.space, tree: args.tree })
 }
 
 pub(crate) fn list_on(ctx: &mut Ctx, db: &Database, path: &str, args: &BranchListArgs) -> CliResult<Exit> {
@@ -126,6 +126,20 @@ pub(crate) fn list_on(ctx: &mut Ctx, db: &Database, path: &str, args: &BranchLis
             row.served = is_served(b);
             row
         }).collect::<Vec<_>>();
+        if args.tree && !ctx.json {
+            use crate::cmd::branch::tree;
+            let nodes: Vec<tree::Node> = rows.iter().map(|row| {
+                let mut marks = Vec::new();
+                if row.is_default { marks.push("*"); }
+                if row.served == Some(true) { marks.push("[served]"); }
+                if row.state == "deleted" { marks.push("[deleted]"); }
+                tree::Node { name: row.name.clone(), parent: row.parent.clone(), marks: marks.join(" ") }
+            }).collect();
+            let glyphs = tree::glyphs_for(ctx.terminal, tree::locale_from_env().as_deref());
+            let text = tree::render(&nodes, glyphs);
+            if !text.is_empty() { ctx.out_line(&text); }
+            return Ok(Exit::OK);
+        }
         let now = crate::humanize::now_unix_ms();
         if ctx.json {
             ctx.emit_json(&BranchListReport { db_path: path.to_string(), branches: rows })?;

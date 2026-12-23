@@ -330,6 +330,8 @@ pub fn div_trunc(a: &Numeric, b: &Numeric) -> Result<Numeric> {
 pub fn modulo(a: &Numeric, b: &Numeric) -> Result<Numeric> {
     match (a, b) {
         (Numeric::NaN, _) | (_, Numeric::NaN) => Ok(Numeric::NaN),
+        // PG numeric_mod_opt_error: an infinite dividend with a zero divisor is an error, not NaN.
+        (Numeric::PosInf | Numeric::NegInf, Numeric::Finite(y)) if is_zero(&parts(y).0) => Err(div_by_zero()),
         (Numeric::PosInf | Numeric::NegInf, _) => Ok(Numeric::NaN),
         (Numeric::Finite(_), Numeric::PosInf | Numeric::NegInf) => Ok(a.clone()),
         (Numeric::Finite(x), Numeric::Finite(y)) => {
@@ -376,7 +378,14 @@ fn round_or_trunc(a: &Numeric, s: i32, half_up: bool) -> Result<Numeric> {
     match a {
         Numeric::Finite(d) => {
             let (i, sc) = parts(d);
-            let t = i64::from(s.clamp(-MAX_RESULT_SCALE, MAX_RESULT_SCALE));
+            let t = i64::from(s);
+            // The value is below 10^integer_digits: a rounding unit of 10^-t above half of that rounds
+            // to zero, whatever the unit is (`round(4e131071, -200000)` is 0, not a search for digits).
+            if t < 0 && t < -(digit_count(&i) - sc) {
+                return Ok(Numeric::from_i64(0));
+            }
+            // PG numeric_round and numeric_trunc clamp the scale to NUMERIC_DSCALE_MAX (not the result-scale clamp).
+            let t = if t < 0 { t } else { t.min(super::NUMERIC_MAX_DSCALE) };
             let r = rescale_int(&i, sc, t, half_up);
             if t < 0 {
                 mk(r * pow10(-t), 0)
@@ -511,6 +520,24 @@ mod tests {
         assert_eq!(ds(&modulo(&n("-10.5"), &n("3")).unwrap()), "-1.5");
         assert_eq!(ds(&div_trunc(&n("10.5"), &n("3")).unwrap()), "3");
         assert_eq!(ds(&div_trunc(&n("-10.5"), &n("3")).unwrap()), "-3");
+    }
+
+    #[test]
+    fn infinite_dividend_with_zero_divisor_is_an_error() {
+        // PG numeric_mod_opt_error: 'inf' % '0' is division by zero; 'inf' % 3 is NaN; 'nan' % 0 is NaN.
+        let inf = Numeric::PosInf;
+        assert_eq!(modulo(&inf, &n("0")).unwrap_err().message, "division by zero");
+        assert!(matches!(modulo(&Numeric::NegInf, &n("3")), Ok(Numeric::NaN)));
+        assert!(matches!(modulo(&Numeric::NaN, &n("0")), Ok(Numeric::NaN)));
+    }
+
+    #[test]
+    fn round_at_a_position_beyond_the_digits() {
+        // PG round_var: far above the value the result is 0; one digit above it the value rounds up.
+        assert_eq!(ds(&round(&n("1234.5678"), -5).unwrap()), "0");
+        assert_eq!(ds(&round(&n("50000000000"), -11).unwrap()), "100000000000");
+        assert_eq!(ds(&round(&n("4.4e131071"), -131071).unwrap()), "4".to_string() + &"0".repeat(131071));
+        assert_eq!(round(&n("5.5e131071"), -131072).unwrap_err().message, "value overflows numeric format");
     }
 
     #[test]

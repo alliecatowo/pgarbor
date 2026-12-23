@@ -446,3 +446,51 @@ fn with_queries_read_from_lateral_and_correlated_sub_selects() {
     let twice = "SELECT (WITH w AS (SELECT * FROM s y WHERE y.a = x.a) SELECT count(*) FROM w p, w q) FROM s x ORDER BY x.id";
     assert_eq!(rows(&mut s, twice), [4, 4, 1].map(|n| [Datum::Int8(n)]));
 }
+
+#[test]
+fn gist_and_hash_indexes_are_scanned_row_by_row() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE g (p point)");
+    execute(&mut s, "INSERT INTO g SELECT point(i, i) FROM generate_series(1, 100) i");
+    execute(&mut s, "CREATE INDEX g_p ON g USING gist (p)");
+    execute(&mut s, "SET enable_seqscan = off");
+    execute(&mut s, "SET enable_bitmapscan = off");
+    let nearest = "SELECT p::text FROM g WHERE p <@ box(point(0,0), point(5,5)) ORDER BY point(9,9) <-> p";
+    shows(&mut s, nearest, &[
+        "Index Only Scan using g_p on g",
+        "  Index Cond: (p <@ '(5,5),(0,0)'::box)",
+        "  Order By: (p <-> '(9,9)'::point)",
+    ]);
+    let found: Vec<_> = rows(&mut s, nearest).into_iter().flatten().collect();
+    assert_eq!(found, ["(5,5)", "(4,4)", "(3,3)", "(2,2)", "(1,1)"].map(|p| Datum::Text(p.into())));
+    execute(&mut s, "CREATE TABLE h (a int, b int)");
+    execute(&mut s, "CREATE INDEX h_a ON h USING hash (a)");
+    shows(&mut s, "SELECT * FROM h WHERE a = 1", &["Index Scan using h_a on h", "  Index Cond: (a = 1)"]);
+}
+
+/// The join planner is offered the row-by-row scans of hash and GiST indexes, with the values of outer rows.
+#[test]
+fn a_join_searches_a_hash_index_for_the_values_of_the_outer_rows() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE big (a int, b int)");
+    execute(&mut s, "INSERT INTO big SELECT i, i FROM generate_series(1, 10000) i");
+    execute(&mut s, "CREATE INDEX big_a ON big USING hash (a)");
+    execute(&mut s, "CREATE TABLE few (a int)");
+    execute(&mut s, "INSERT INTO few VALUES (5), (7)");
+    execute(&mut s, "ANALYZE");
+    execute(&mut s, "SET enable_bitmapscan = off");
+    let join = "SELECT big.b FROM few, big WHERE big.a = few.a";
+    execute(&mut s, "SET enable_hashjoin = off");
+    execute(&mut s, "SET enable_mergejoin = off");
+    shows(&mut s, join, &[
+        "Nested Loop",
+        "  ->  Seq Scan on few",
+        "  ->  Index Scan using big_a on big",
+        "        Index Cond: (a = few.a)",
+    ]);
+    let mut found: Vec<_> = rows(&mut s, join).into_iter().flatten().collect();
+    found.sort_by_key(|d| format!("{d:?}"));
+    assert_eq!(found, [Datum::Int4(5), Datum::Int4(7)]);
+}

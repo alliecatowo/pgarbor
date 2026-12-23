@@ -6,6 +6,9 @@
 //!   range, a scan is its bounds), tracked per (branch, database). Unlike PG there is no
 //!   granularity promotion except a hull collapse beyond [`MAX_READ_RANGES`] ranges per
 //!   transaction (more false positives, never false negatives).
+//! - An index without an order of its entries (GiST, SP-GiST) has no such range. What a search of it looks for
+//!   is kept as it is, and so is every key stored in it. The executor compares the two ([`SsiTracker::on_search`],
+//!   [`SsiTracker::on_index_key`]) and reports the conflicts. PG locks the index pages a search visits.
 //! - rw-antidependency `R -> W` exists when R read a key range that W (concurrent with R) wrote.
 //! - A dangerous structure `T1 -> T2 -> T3` where T3 is the first to commit (and, when T1 is
 //!   READ ONLY, T3 committed before T1's snapshot) aborts one participant with 40001
@@ -37,16 +40,22 @@
 use crate::txn::{Txn, TxnSnapshot};
 use crate::types::IsolationLevel;
 use pgarbor_common::{BranchId, Oid, PgError, Result, SqlState, TxnId, FIRST_NORMAL_OID};
+use std::any::Any;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Bound;
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-/// Beyond this many distinct read ranges a transaction's reads collapse into their hull.
+/// Beyond this many distinct read ranges a transaction's reads of one relation collapse into their hull.
 const MAX_READ_RANGES: usize = 1024;
 const NEVER: u64 = u64::MAX;
 
 type Scope = (BranchId, Oid);
+
+/// A search or a key of an index, which only the executor can read.
+pub type IndexItem = Arc<dyn Any + Send + Sync>;
+/// What another transaction does with an index, to be compared with what the caller does.
+pub type IndexItems = Vec<(TxnId, Vec<IndexItem>)>;
 
 const MESSAGE: &str = "could not serialize access due to read/write dependencies among transactions";
 
@@ -161,6 +170,31 @@ impl KeyRange {
         self.lo_key() <= other.lo_key() && self.hi_key() >= other.hi_key()
     }
 
+    /// The relation whose keys the range is among: both bounds start with its OID.
+    fn relation(&self) -> Option<[u8; 4]> {
+        let of = |b: &Bound<Vec<u8>>| match b {
+            Bound::Included(k) | Bound::Excluded(k) => k.first_chunk::<4>().copied(),
+            Bound::Unbounded => None,
+        };
+        let (lo, hi) = (of(&self.lo)?, of(&self.hi)?);
+        // The end of a scan of the whole relation is the start of the next one.
+        let next = matches!(&self.hi, Bound::Excluded(k) if k.len() == 4) && u32::from_be_bytes(lo).checked_add(1) == Some(u32::from_be_bytes(hi));
+        (lo == hi || next).then_some(lo)
+    }
+
+    /// The smallest range that covers all of `ranges`.
+    fn hull(ranges: Vec<KeyRange>) -> Option<KeyRange> {
+        ranges.into_iter().reduce(|mut hull, r| {
+            if r.lo_key() < hull.lo_key() {
+                hull.lo = r.lo.clone();
+            }
+            if r.hi_key() > hull.hi_key() {
+                hull.hi = r.hi;
+            }
+            hull
+        })
+    }
+
     fn hits_any(&self, keys: &BTreeSet<Vec<u8>>) -> bool {
         if keys.is_empty() || self.is_empty() {
             return false;
@@ -177,6 +211,9 @@ struct Xact {
     status: Status,
     reads: Vec<KeyRange>,
     writes: BTreeSet<Vec<u8>>,
+    /// Searches of indexes without an order, and the keys stored in such indexes, by index.
+    searches: HashMap<Oid, Vec<IndexItem>>,
+    index_keys: HashMap<Oid, Vec<IndexItem>>,
     /// Readers R with `R -> self`.
     ins: HashSet<TxnId>,
     /// Writers W with `self -> W`.
@@ -208,18 +245,21 @@ impl Xact {
         }
         self.reads.push(range);
         if self.reads.len() > MAX_READ_RANGES {
-            let mut hull = self.reads[0].clone();
-            for r in &self.reads[1..] {
-                if r.lo_key() < hull.lo_key() {
-                    hull.lo = r.lo.clone();
-                }
-                if r.hi_key() > hull.hi_key() {
-                    hull.hi = r.hi.clone();
-                }
-            }
-            self.reads.clear();
-            self.reads.push(hull);
+            self.collapse_reads();
         }
+    }
+
+    /// Replace the ranges of the relation with the most of them by their hull (PG promotes the locks of a
+    /// relation to a lock on all of it).
+    fn collapse_reads(&mut self) {
+        let mut counts: HashMap<[u8; 4], usize> = HashMap::new();
+        for relation in self.reads.iter().filter_map(KeyRange::relation) {
+            *counts.entry(relation).or_default() += 1;
+        }
+        let most = counts.into_iter().max_by_key(|&(_, n)| n).filter(|&(_, n)| n > 1).map(|(relation, _)| relation);
+        let (ranges, kept) = std::mem::take(&mut self.reads).into_iter().partition(|r| most.is_none() || r.relation() == most);
+        self.reads = kept;
+        self.reads.extend(KeyRange::hull(ranges));
     }
 }
 
@@ -250,6 +290,8 @@ impl Inner {
             status: Status::Active,
             reads: Vec::new(),
             writes: BTreeSet::new(),
+            searches: HashMap::new(),
+            index_keys: HashMap::new(),
             ins: HashSet::new(),
             outs: HashSet::new(),
             doomed: None,
@@ -355,16 +397,46 @@ impl Inner {
         if let Some(me) = self.xacts.get_mut(&id) {
             me.add_read(range);
         }
-        for w in targets {
-            let fresh = self.xacts.get_mut(&id).is_some_and(|m| m.outs.insert(w));
-            if let Some(xw) = self.xacts.get_mut(&w) {
-                xw.ins.insert(id);
-            }
-            if fresh {
-                self.check_new_edge(id, w, id, Phase::Read)?;
-            }
+        targets.into_iter().try_for_each(|w| self.add_edge(id, w, id, Phase::Read))
+    }
+
+    /// `reader` did not see what `writer` wrote. `me` is the one of the two that found out.
+    fn add_edge(&mut self, reader: TxnId, writer: TxnId, me: TxnId, phase: Phase) -> Result<()> {
+        // One that rolled back meanwhile is gone.
+        if !self.xacts.contains_key(&reader) || !self.xacts.contains_key(&writer) {
+            return Ok(());
         }
-        Ok(())
+        let fresh = self.xacts.get_mut(&reader).is_some_and(|r| r.outs.insert(writer));
+        if let Some(w) = self.xacts.get_mut(&writer) {
+            w.ins.insert(reader);
+        }
+        if fresh { self.check_new_edge(reader, writer, me, phase) } else { Ok(()) }
+    }
+
+    /// Remember a search of `index` and return the keys that transactions `id` does not see stored there.
+    fn search(&mut self, id: TxnId, index: Oid, search: IndexItem, seen: u64) -> Result<IndexItems> {
+        let Some((scope, snap)) = self.xacts.get(&id).map(|x| (x.scope, x.snap_seq.max(seen))) else {
+            return Ok(Vec::new());
+        };
+        self.doomed_error(id)?;
+        if let Some(me) = self.xacts.get_mut(&id) {
+            me.searches.entry(index).or_default().push(search);
+        }
+        Ok(self.items(id, |x| if x.scope == scope && x.concurrent_with(snap) { x.index_keys.get(&index) } else { None }))
+    }
+
+    /// Remember a key stored in `index` and return the searches of transactions that do not see it.
+    fn index_key(&mut self, id: TxnId, index: Oid, key: IndexItem) -> Result<IndexItems> {
+        let Some((scope, snap)) = self.xacts.get(&id).map(|x| (x.scope, x.snap_seq)) else { return Ok(Vec::new()) };
+        self.doomed_error(id)?;
+        if let Some(me) = self.xacts.get_mut(&id) {
+            me.index_keys.entry(index).or_default().push(key);
+        }
+        Ok(self.items(id, |x| if x.scope == scope && x.read_concurrently_with(snap) { x.searches.get(&index) } else { None }))
+    }
+
+    fn items<'a>(&'a self, id: TxnId, of: impl Fn(&'a Xact) -> Option<&'a Vec<IndexItem>>) -> IndexItems {
+        self.xacts.iter().filter(|(other, _)| **other != id).filter_map(|(other, x)| Some((*other, of(x)?.clone()))).collect()
     }
 
     fn write(&mut self, id: TxnId, key: &[u8]) -> Result<()> {
@@ -385,16 +457,7 @@ impl Inner {
             && !me.writes.contains(key) {
                 me.writes.insert(key.to_vec());
             }
-        for r in targets {
-            let fresh = self.xacts.get_mut(&r).is_some_and(|x| x.outs.insert(id));
-            if let Some(me) = self.xacts.get_mut(&id) {
-                me.ins.insert(r);
-            }
-            if fresh {
-                self.check_new_edge(r, id, id, Phase::Write)?;
-            }
-        }
-        Ok(())
+        targets.into_iter().try_for_each(|r| self.add_edge(r, id, id, Phase::Write))
     }
 
     fn revert_committing(&mut self, id: TxnId, reason: &str) {
@@ -644,6 +707,34 @@ impl SsiTracker {
             return Ok(());
         }
         self.lock().write(txn.id(), key)
+    }
+
+    /// `txn` searches `index`, whose entries have no order. Returns the keys other transactions stored there
+    /// that it does not see: the caller reports with [`SsiTracker::conflict_with_writer`] whose key the search
+    /// would have found.
+    pub fn on_search(&self, txn: &Txn, index: Oid, search: IndexItem) -> Result<IndexItems> {
+        if !Self::applies(txn) {
+            return Ok(Vec::new());
+        }
+        let seen = txn.snapshot().map_or(0, |s| s.commit_seq.0);
+        self.lock().search(txn.id(), index, search, seen)
+    }
+
+    /// `txn` stores a key in such an index. Returns the searches of other transactions that do not see it, for
+    /// [`SsiTracker::conflict_with_reader`].
+    pub fn on_index_key(&self, txn: &Txn, index: Oid, key: IndexItem) -> Result<IndexItems> {
+        if !Self::applies(txn) {
+            return Ok(Vec::new());
+        }
+        self.lock().index_key(txn.id(), index, key)
+    }
+
+    pub fn conflict_with_writer(&self, txn: &Txn, writer: TxnId) -> Result<()> {
+        self.lock().add_edge(txn.id(), writer, txn.id(), Phase::Read)
+    }
+
+    pub fn conflict_with_reader(&self, txn: &Txn, reader: TxnId) -> Result<()> {
+        self.lock().add_edge(reader, txn.id(), txn.id(), Phase::Write)
     }
 
     /// Dangerous-structure check at commit.
@@ -919,5 +1010,48 @@ mod tests {
         assert!(!b.covers(&a));
         let c = KeyRange { lo: Bound::Excluded(b"a".to_vec()), hi: Bound::Included(b"b".to_vec()) };
         assert!(!b.covers(&c) && !c.covers(&b));
+    }
+
+    #[test]
+    fn index_items_are_handed_out_to_concurrent_transactions_only() {
+        let mut i = Inner::default();
+        reg(&mut i, 1, 5, false);
+        reg(&mut i, 2, 5, false);
+        let item = |n: i32| Arc::new(n) as IndexItem;
+        let seen = |items: IndexItems| {
+            items.into_iter().map(|(t, v)| (t.0, v.iter().map(|x| *x.downcast_ref::<i32>().unwrap()).collect::<Vec<_>>())).collect::<Vec<_>>()
+        };
+        assert!(seen(i.search(t(1), 7, item(10), 0).unwrap()).is_empty());
+        assert_eq!(seen(i.index_key(t(2), 7, item(20)).unwrap()), [(1, vec![10])]);
+        assert!(seen(i.index_key(t(2), 8, item(21)).unwrap()).is_empty());
+        assert_eq!(seen(i.search(t(1), 7, item(11), 0).unwrap()), [(2, vec![20])]);
+        // Another database's index with that OID.
+        i.register(t(3), (BranchId([1; 16]), 6), 5, false);
+        assert!(seen(i.search(t(3), 7, item(12), 0).unwrap()).is_empty());
+        // 1 -> 2 and 2 -> 1: whoever is second to commit fails. An edge to one that rolled back is none.
+        i.add_edge(t(1), t(2), t(1), Phase::Read).unwrap();
+        i.add_edge(t(2), t(9), t(2), Phase::Read).unwrap();
+        i.add_edge(t(2), t(1), t(2), Phase::Read).unwrap();
+        i.pre_commit(t(1), 5).unwrap();
+        i.finish(t(1), true, 6);
+        assert!(is_ssi(&i.pre_commit(t(2), 6).unwrap_err()));
+        // A transaction that begins after the commit sees what 1 stored, and searches nothing 1 did.
+        reg(&mut i, 4, 6, false);
+        assert_eq!(seen(i.search(t(4), 7, item(13), 0).unwrap()), [(2, vec![20])]);
+    }
+
+    #[test]
+    fn many_reads_collapse_within_their_relation() {
+        let mut i = Inner::default();
+        reg(&mut i, 1, 5, false);
+        let key = |relation: u32, n: u32| [relation.to_be_bytes(), n.to_be_bytes()].concat();
+        rd(&mut i, 1, &key(20, 7), &key(20, 7)).unwrap();
+        for n in 0..=MAX_READ_RANGES as u32 {
+            rd(&mut i, 1, &key(30, n * 2), &key(30, n * 2)).unwrap();
+        }
+        let hit = |i: &Inner, k: Vec<u8>| i.xacts[&t(1)].reads.iter().any(|r| r.contains(&k));
+        assert!(i.xacts[&t(1)].reads.len() < 5);
+        assert!(hit(&i, key(20, 7)) && hit(&i, key(30, 1)) && hit(&i, key(30, 4)));
+        assert!(!hit(&i, key(20, 8)) && !hit(&i, key(25, 0)));
     }
 }

@@ -87,8 +87,33 @@ pub fn require_exists(path: &Path) -> CliResult<()> {
 }
 
 fn missing_file(path: &Path) -> CliError {
-    CliError::not_found(format!("database file \"{}\" does not exist", path.display()))
-        .with_hint(format!("create it with: pgarbor init {}", path.display()))
+    let create = format!("create it with: pgarbor init {}", path.display());
+    // On a terminal, a file of the same directory that is nearly this name is offered first.
+    let hint = match crate::suggest::stderr_extras().then(|| nearby_database(path)).flatten() {
+        Some(near) => format!("did you mean \"{}\"? Or create this file with: pgarbor init {}", near.display(), path.display()),
+        None => create,
+    };
+    CliError::not_found(format!("database file \"{}\" does not exist", path.display())).with_hint(hint)
+}
+
+/// The `.pga` file in the directory of `path` whose name is closest to the name of `path`.
+fn nearby_database(path: &Path) -> Option<std::path::PathBuf> {
+    let name = path.file_name()?.to_str()?;
+    let typed = if name.ends_with(".pga") { name.to_string() } else { format!("{name}.pga") };
+    let dir = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let names: Vec<String> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|candidate| candidate.ends_with(".pga"))
+        .collect();
+    // The name without its `.pga` suffix, typed alone, is the file that exists.
+    if names.contains(&typed) {
+        return Some(path.with_file_name(typed));
+    }
+    crate::suggest::closest(&typed, &names).map(|near| path.with_file_name(near))
 }
 
 fn cli_open_error(path: &Path, err: PgError) -> CliError {
@@ -125,6 +150,16 @@ mod tests {
         assert_eq!(err.exit, crate::exit::Exit::NOT_FOUND);
         assert_eq!(err.message, format!("database file \"{}\" does not exist", path.display()));
         assert!(err.hint.as_deref().unwrap_or_default().starts_with("create it with: pgarbor init "));
+    }
+
+    #[test]
+    fn nearby_database_is_the_closest_pga_file_of_the_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("mydb.pga"), b"").expect("write");
+        std::fs::write(dir.path().join("mydbb.txt"), b"").expect("write");
+        assert_eq!(nearby_database(&dir.path().join("mydv.pga")), Some(dir.path().join("mydb.pga")));
+        assert_eq!(nearby_database(&dir.path().join("mydb")), Some(dir.path().join("mydb.pga")));
+        assert_eq!(nearby_database(&dir.path().join("elsewhere.pga")), None);
     }
 
     #[test]

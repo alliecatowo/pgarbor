@@ -15,7 +15,7 @@
 //! those of btree indexes.
 use crate::index::strip_collate;
 
-use pgarbor_catalog::index_am::{key_rule, search_strategy, KeyRule};
+use pgarbor_catalog::index_am::{distance_strategy, key_rule, search_strategy, KeyRule};
 use pgarbor_catalog::model::{IndexMethod, StoredExpr};
 use pgarbor_catalog::{CatalogEnv, Index};
 use pgarbor_common::{Oid, Result, FIRST_NORMAL_OID};
@@ -29,9 +29,9 @@ use pgarbor_types::{oids, registry, TypeEnv, TypeId};
 use crate::context::PlannerState;
 use crate::cost;
 use pgarbor_sql::predicate::implied_by;
-use crate::index::{coerce_value, index_ref, value_ok};
+use crate::index::{coerce_value, implied_prefix_test, index_ref, value_ok};
 use crate::plan::{
-    BitmapIndexScan, Estimate, IndexProbe, NodeKind, OutCol, PlanNode, ProbeTest, TableRef,
+    BitmapIndexScan, Estimate, IndexProbe, MethodSearch, NodeKind, OutCol, PlanNode, ProbeTest, SortKeySpec, TableRef,
 };
 use crate::simplify::{simplify_expr, split_conjuncts};
 
@@ -67,6 +67,9 @@ struct Match {
     used: Vec<usize>,
 }
 
+/// Whether an index with this predicate holds all that a scan reads.
+type Covers<'a> = dyn Fn(&PlannerState, &Index, &[BoundExpr]) -> bool + 'a;
+
 /// A search of an index of another method than btree.
 pub(crate) struct Searched<'c> {
     pub index: &'c Index,
@@ -81,25 +84,108 @@ pub(crate) struct Searched<'c> {
     pub recheck: Vec<BoundExpr>,
 }
 
-/// The search of each index of another method than btree that answers one of `quals`.
+/// The search of each index of another method than btree that answers one of `quals`, or is read whole because it
+/// holds all that is read (`covers`).
 pub(crate) fn searches<'c>(
     st: &mut PlannerState<'c>,
     table: &TableRef,
     rt: u32,
     quals: &[BoundExpr],
     vars: &[BoundExpr],
+    covers: Option<&Covers>,
 ) -> Result<Vec<Searched<'c>>> {
     let env: &'c CatalogEnv = st.ctx.env;
     let mut out = Vec::new();
     for c in candidates(st, table, rt, quals)? {
         let one = std::slice::from_ref(&c);
-        let Some(m) = best_match(env, one, quals, rt) else { continue };
+        let found = best_match(env, one, quals, rt);
+        let whole = || {
+            let usable = c.predicate.is_empty() && c.keys.first().is_some_and(|k| k.rule == KeyRule::Scan);
+            let covered = usable && covers.is_some_and(|f| f(st, c.index, &c.predicate));
+            covered.then(|| Match { candidate: 0, probes: Vec::new(), conds: Vec::new(), recheck: Vec::new(), used: Vec::new() })
+        };
+        let Some(m) = found.or_else(whole) else { continue };
         let matched = m.used.iter().filter_map(|&pos| quals.get(pos).cloned()).collect();
         let (recheck, conds) = (m.recheck.clone(), m.conds.clone());
         let node = index_node(st, one, m, table, vars);
         out.push(Searched { index: c.index, node, conds, predicate: c.predicate, matched, recheck });
     }
     Ok(out)
+}
+
+/// A scan of an index of another method than btree that returns its rows one at a time (PG `build_index_paths` for
+/// a method with `amgettuple`).
+pub(crate) struct Direct<'c> {
+    pub index: &'c Index,
+    pub search: MethodSearch,
+    /// The conditions as the index has them.
+    pub conds: Vec<BoundExpr>,
+    /// Conjuncts of the predicate of a partial index.
+    pub predicate: Vec<BoundExpr>,
+    /// Conditions of the scan that `conds` and the predicate leave to test.
+    pub left: Vec<BoundExpr>,
+}
+
+/// The scan of each such index that has a use: it answers one of `quals`, gives the rows in the order `keys`, or holds
+/// all that is read (`covers`). `keys` are simplified like the conditions; `all` are all conditions of the scan.
+pub(crate) fn direct_scans<'c>(
+    st: &mut PlannerState<'c>,
+    table: &TableRef,
+    rt: u32,
+    quals: &[BoundExpr],
+    all: &[BoundExpr],
+    keys: &[SortKeySpec],
+    covers: &Covers,
+) -> Result<Vec<Direct<'c>>> {
+    let env: &'c CatalogEnv = st.ctx.env;
+    // These methods search for one value at a time. A bitmap scan takes the elements of an array one after the other.
+    let quals: Vec<BoundExpr> = quals.iter().filter(|q| !matches!(q.kind, ExprKind::ScalarArrayOp(_))).cloned().collect();
+    let mut out = Vec::new();
+    for c in candidates(st, table, rt, all)? {
+        if !matches!(c.index.method, IndexMethod::Hash | IndexMethod::Gist | IndexMethod::SpGist) {
+            continue;
+        }
+        let found = best_match(env, std::slice::from_ref(&c), &quals, rt);
+        // Without a condition every row has to have an entry.
+        if found.is_none() && !c.keys.first().is_some_and(|k| k.rule == KeyRule::Scan) {
+            continue;
+        }
+        let by_distance: Option<Vec<BoundExpr>> = keys.iter().map(|k| distance(env, &c.keys, k, rt)).collect();
+        let order_by = by_distance.unwrap_or_default();
+        if found.is_none() && order_by.is_empty() && c.predicate.is_empty() && !covers(st, c.index, &c.predicate) {
+            continue;
+        }
+        let (probes, conds, matched) = match found {
+            Some(m) => (m.probes, m.conds, m.used.iter().filter_map(|&pos| quals.get(pos).cloned()).collect()),
+            None => (Vec::new(), Vec::new(), Vec::new()),
+        };
+        let left = all.iter().filter(|q| !matched.contains(q) && !implied_by(&c.predicate, q)).cloned().collect();
+        out.push(Direct { index: c.index, search: MethodSearch { probes, order_by, backward: c.index.method == IndexMethod::Hash }, conds, predicate: c.predicate, left });
+    }
+    Ok(out)
+}
+
+/// `key OP value` for a sort key that is the distance of one of `keys` from a value (PG `match_clause_to_ordering_op`).
+/// The rows come nearest first, so no other direction will do.
+fn distance(env: &CatalogEnv, keys: &[Key], wanted: &SortKeySpec, rt: u32) -> Option<BoundExpr> {
+    if wanted.descending || wanted.nulls_first || wanted.using_op.is_some() {
+        return None;
+    }
+    let ExprKind::Op(o) = &wanted.expr.kind else { return None };
+    let [left, right] = o.args.as_slice() else { return None };
+    keys.iter().find_map(|k| {
+        let is_key = |e: &BoundExpr| strip_collate(e) == strip_collate(&k.expr);
+        let (op, key, value) = if is_key(left) {
+            (o.op.clone(), left, right)
+        } else if is_key(right) {
+            (commuted(env, &o.op)?, right, left)
+        } else {
+            return None;
+        };
+        distance_strategy(env, k.opclass, op.op)?;
+        let cond = OpExpr { op, args: vec![key.clone(), value.clone()] };
+        value_ok(value, rt, false).then(|| BoundExpr::new(ExprKind::Op(Box::new(cond)), wanted.expr.ty))
+    })
 }
 
 /// Slots of a bitmap node (`plan::BitmapIndexScan`).
@@ -214,7 +300,14 @@ fn best_match(env: &CatalogEnv, all: &[Candidate], quals: &[BoundExpr], rt: u32)
     let mut best: Option<((bool, usize), Match)> = None;
     for (candidate, c) in all.iter().enumerate() {
         let mut hits: Vec<(&Key, usize, Hit)> = Vec::new();
+        // Positions of the conjuncts that are searched for by a weaker condition.
+        let mut weakened = Vec::new();
         for (pos, q) in quals.iter().enumerate() {
+            let implied = implied_prefix_test(q);
+            if implied.is_some() {
+                weakened.push(pos);
+            }
+            let q = implied.as_ref().unwrap_or(q);
             hits.extend(c.keys.iter().find_map(|k| probe(env, k, q, rt).map(|hit| (k, pos, hit))));
         }
         // One search per array element costs more than it saves next to a condition that takes one search.
@@ -234,8 +327,10 @@ fn best_match(env: &CatalogEnv, all: &[Candidate], quals: &[BoundExpr], rt: u32)
         for (k, pos, hit) in hits {
             m.probes.push(IndexProbe { column: k.column, test: hit.test });
             m.conds.push(hit.cond);
-            m.recheck.push(quals[pos].clone());
-            m.used.push(pos);
+            if !weakened.contains(&pos) {
+                m.recheck.push(quals[pos].clone());
+                m.used.push(pos);
+            }
         }
         let unproven: Vec<BoundExpr> = c.predicate.iter().filter(|p| !implied_by(&m.recheck, p)).cloned().collect();
         m.recheck.extend(unproven);
@@ -277,10 +372,17 @@ fn probe(env: &CatalogEnv, k: &Key, q: &BoundExpr, rt: u32) -> Option<Hit> {
             if !value_ok(value, rt, false) {
                 return None;
             }
-            let operand = probe_value(env, k, value)?;
-            let cond = OpExpr { op, args: vec![key.clone(), value.clone()] };
+            let operand = match probe_value(env, k, value) {
+                Some(operand) => operand,
+                // A minmax summary holds the key's own values. A value of another type is compared by the operator
+                // of the family, which the search does not evaluate: it keeps every range that has values, and the
+                // filter still checks each row.
+                None if k.rule == KeyRule::MinMax => value.clone(),
+                None => return None,
+            };
+            let cond = OpExpr { op: op.clone(), args: vec![key.clone(), value.clone()] };
             Some(Hit {
-                test: ProbeTest::Op { strategy, value: operand },
+                test: ProbeTest::Op { op, strategy, value: operand },
                 cond: BoundExpr::new(ExprKind::Op(Box::new(cond)), q.ty),
                 per_element: false,
             })
@@ -304,7 +406,7 @@ fn any_probe(env: &CatalogEnv, k: &Key, s: &ScalarArrayOp, rt: u32) -> Option<Pr
     if !takes_operand(env, k, elem) || !value_ok(&s.right, rt, false) {
         return None;
     }
-    Some(ProbeTest::AnyOf { strategy, values: s.right.clone() })
+    Some(ProbeTest::AnyOf { op: s.op.clone(), strategy, values: s.right.clone() })
 }
 
 /// Whether a search of key `k` takes operands of type `ty` as they are.

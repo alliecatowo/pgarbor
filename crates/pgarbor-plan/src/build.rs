@@ -47,6 +47,7 @@
 //! block is built; every node created for the block carries that level id in `LogicalPlan::level`.
 //! `build_select`, `build_range_scan`, `build_from_item` and `scan_to_plan` do not enter levels: they
 //! run inside the level opened by `build_query`.
+use pgarbor_sql::predicate::strip_relabel;
 use pgarbor_catalog::model::RelKind;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::binder::rls::security_levels;
@@ -72,6 +73,7 @@ use crate::plan::{FunctionItem, JoinType, OutCol, TableRef};
 use crate::pushdown;
 use crate::qual_order;
 use crate::setop;
+use crate::pull_up;
 use crate::semijoin;
 use crate::simplify;
 use crate::sort_limit;
@@ -94,6 +96,18 @@ pub fn build_query(st: &mut PlannerState, q: &BoundQuery) -> Result<LogicalPlan>
     } else {
         locked = row_marks::spread(st, q)?;
         &locked
+    };
+    let pulled;
+    let q = match &q.body {
+        // Row locks and row identities go by the entries of the range table as they were written.
+        QueryBody::Select(sel) if q.locking.is_empty() => match pull_up::pull_up_subqueries(st, sel)? {
+            Some(sel) => {
+                pulled = BoundQuery { body: QueryBody::Select(Box::new(sel)), ..q.clone() };
+                &pulled
+            }
+            None => q,
+        },
+        _ => q,
     };
     // The binder opens a CTE frame only for query levels that have a WITH clause, so
     // `levels_up` of a CTE reference counts WITH levels only: mirror that here.
@@ -122,7 +136,10 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
     // whatever the input holds, so FROM and WHERE are never evaluated.
     let one_group;
     let sel = if sel.having.is_some() && !sel.has_aggs && sel.group_by.exprs.is_empty() && sel.group_by.sets.is_none() {
-        crate::unscanned::require_from_and_where(st, sel)?;
+        // A HAVING or WHERE that can never be true leaves PostgreSQL a dummy input, not a discarded one.
+        let quals = sel.where_.iter().chain(&sel.having).cloned().collect();
+        let never_true = crate::planner::is_const_false(&simplify::simplify_quals(st, quals)?);
+        crate::unscanned::require_from_and_where(st, sel, never_true)?;
         one_group = BoundSelect { from: Vec::new(), where_: None, ..sel.clone() };
         &one_group
     } else {
@@ -141,6 +158,12 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
             *names = range_names(&sel.range_table);
         }
     }
+    let mut pulled = pulled;
+    let single = match q.locking.is_empty() {
+        true => crate::self_join::remove_self_joins(st, sel, &mut pulled)?,
+        false => None,
+    };
+    let sel = single.as_ref().unwrap_or(sel);
     let extras = if pulled.is_empty() {
         select_extras(sel)?
     } else {
@@ -164,7 +187,8 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
     }
     row_marks::check_outer_joins(&plan, &q.locking)?;
     plan = join_pulled(st, plan, sel, &pulled, &extras)?;
-    narrow::note_above(&mut plan, extras.columns.get(..extras.outside_conditions).unwrap_or_default().to_vec());
+    let outside = extras.columns.get(..extras.outside_conditions).unwrap_or_default();
+    crate::join_removal::remove_useless_joins(st, &mut plan, outside)?;
     // ORDER BY sorts below LockRows, so SKIP LOCKED skips held rows before LIMIT counts them.
     // Locking clauses sit above the FROM/WHERE tree. The binder rejects them together with
     // aggregation, windows, DISTINCT and set operations, so the target list is the only thing above.
@@ -484,7 +508,7 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
         None => (entry, Vec::new()),
     };
     crate::unscanned::require_lock(st, entry);
-    if st.ctx.options.verbose {
+    if st.ctx.options.for_explain {
         let named = extras.columns.iter().filter(|c| c.0 == rt_index).map(|c| c.1).collect();
         st.named_columns.insert((st.current_level(), rt_index), named);
     }
@@ -523,7 +547,9 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
             }
             if !is_virtual {
                 let only = matches!(&entry.kind, RangeKind::Relation { only: true, .. });
-                if !only && !env.snapshot().inheritance_children(*oid).is_empty() {
+                // A partitioned table stores nothing itself, so without a partition nothing is scanned.
+                let partitioned = rel.kind == RelKind::PartitionedTable;
+                if !only && (partitioned || !env.snapshot().inheritance_children(*oid).is_empty()) {
                     let key = (st.current_level(), rt_index);
                     if !st.inherit_scans.contains(&key) {
                         st.inherit_scans.push(key);
@@ -559,12 +585,19 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
                 let (select_cols, check_as) = (entry.access.select_cols.clone(), entry.access.check_as);
                 st.view_access.push(crate::plan::ViewAccess { view, select_cols, check_as });
             }
+            if !entry.access.rls_wrapper && row_marks::is_barrier(st, entry.access.view) {
+                let level = st.current_level();
+                st.barrier_scans.insert((level, rt_index));
+            }
             let read = if extras.columns_known { without_unread_outputs(query, &extras.columns_of(rt_index)) } else { None };
             let mut plan = build_query(st, read.as_ref().unwrap_or(query))?;
             if let LogicalNode::Project(project) = &mut plan.node
                 && let LogicalNode::LockRows(lock) = &mut project.input.node
             {
                 lock.barrier = crate::row_marks::is_barrier(st, entry.access.view);
+            }
+            if let Some(outputs) = result_outputs(query) {
+                st.result_outputs.insert((st.current_level(), rt_index), outputs);
             }
             ScanSource::Subquery(plan)
         }
@@ -606,7 +639,16 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
     };
     // Row-id slots are only meaningful for base tables (UPDATE/DELETE targets, FOR UPDATE).
     let is_table = matches!(entry.kind, RangeKind::Relation { .. });
-    let system = extras.system_of(rt_index);
+    // The conditions of row security are not part of the statement, so their system columns are noted here.
+    let mut noted = ScanExtras::default();
+    for p in &policies {
+        walk_expr(&mut p.qual.clone(), 0, &mut |e, depth| {
+            noted.note(e, depth);
+            Ok(false)
+        })?;
+    }
+    noted.system.extend(extras.system_of(rt_index).into_iter().map(|attnum| (rt_index, attnum)));
+    let system = noted.system_of(rt_index);
     Ok(LogicalScan {
         rt_index,
         source,
@@ -621,6 +663,25 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
     })
 }
 
+/// What `PlannerState::result_outputs` keeps of `query`: `None` unless it reads no table and only computes a row.
+fn result_outputs(query: &BoundQuery) -> Option<Vec<Option<BoundExpr>>> {
+    let QueryBody::Select(sel) = &query.body else { return None };
+    let computes_a_row = sel.range_table.is_empty()
+        && sel.where_.is_none()
+        && sel.having.is_none()
+        && sel.distinct == DistinctSpec::None
+        && sel.group_by.exprs.is_empty()
+        && !(sel.has_aggs || sel.has_windows || sel.has_target_srfs || sel.has_sublinks)
+        && query.order_by.is_empty();
+    if !computes_a_row {
+        return None;
+    }
+    let reads_a_column =
+        |e: &BoundExpr| e.any(&mut |p| matches!(p.kind, ExprKind::Column(_) | ExprKind::OuterRef(_)));
+    let visible = sel.target_list.iter().filter(|t| !t.junk);
+    Some(visible.map(|t| Some(t.expr.clone()).filter(|e| !reads_a_column(e))).collect())
+}
+
 /// The sub-query with NULL in place of the outputs the query around it does not read, so nothing computes them (PG
 /// `remove_unused_subquery_outputs`). `read` are the attribute numbers it reads. `None` if there are none to replace.
 fn without_unread_outputs(query: &BoundQuery, read: &[i16]) -> Option<BoundQuery> {
@@ -633,7 +694,7 @@ fn without_unread_outputs(query: &BoundQuery, read: &[i16]) -> Option<BoundQuery
     let unread: Vec<usize> = visible
         .zip(1i16..)
         .filter(|((i, t), attnum)| {
-            !read.contains(attnum) && !by_position(*i) && !t.expr.is_const() && !t.expr.contains_srf() && !pushdown::is_volatile(&t.expr)
+            !read.contains(attnum) && !by_position(*i) && !t.expr.is_const() && !t.expr.contains_srf() && !crate::cte::calls_volatile(&t.expr)
         })
         .map(|((i, _), _)| i)
         .collect();
@@ -781,9 +842,19 @@ where
     result
 }
 
+/// EXPLAIN shows no scan of a sub-select that PostgreSQL makes part of the query around it.
+fn note_merged(st: &mut PlannerState, q: &BoundQuery) -> Result<()> {
+    if st.ctx.options.for_explain && row_marks::is_merged(q)? {
+        let level = st.current_level();
+        st.merged_levels.insert(level);
+    }
+    Ok(())
+}
+
 fn build_select_block(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) -> Result<LogicalPlan> {
     let names = range_names(&sel.range_table);
     in_level(st, names, |st| {
+        note_merged(st, q)?;
         let projected = build_select(st, sel, q)?;
         let plan = sort_limit::build_sort_limit_distinct(st, projected, Some(sel), q)?;
         finish_output(st, plan, q)
@@ -792,6 +863,7 @@ fn build_select_block(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) 
 
 fn build_values_block(st: &mut PlannerState, bv: &BoundValues, q: &BoundQuery) -> Result<LogicalPlan> {
     in_level(st, Vec::new(), |st| {
+        note_merged(st, q)?;
         let rows = simplify_rows(st, &bv.rows)?;
         let vars: Vec<BoundExpr> = bv
             .types
@@ -831,6 +903,7 @@ fn build_setop_block(st: &mut PlannerState, body: &SetOpBody, q: &BoundQuery) ->
     in_level(st, Vec::new(), |st| {
         let level = st.current_level();
         st.setop_levels.push(level);
+        note_merged(st, q)?;
         let mut plan = setop::build_setop(st, body)?;
         // The set-operation node itself belongs to this block (its children carry their own levels).
         plan.level = st.current_level();
@@ -1025,6 +1098,12 @@ fn range_names(entries: &[RangeEntry]) -> Vec<(String, Vec<String>)> {
     entries
         .iter()
         .map(|e| {
+            // PostgreSQL reads `(VALUES ...) v(x)` through a subquery whose own range entry is
+            // `"*VALUES*"(column1, ...)`, and EXPLAIN shows the columns of that inner entry.
+            if matches!(e.kind, RangeKind::Values { .. }) {
+                let columns: Vec<String> = (1..=e.columns.len()).map(|n| format!("column{n}")).collect();
+                return ("*VALUES*".to_string(), columns);
+            }
             let columns: Vec<String> = e.columns.iter().map(|c| c.name.clone()).collect();
             (e.alias.clone(), columns)
         })
@@ -1095,9 +1174,10 @@ fn make_join(
     left: LogicalPlan,
     right: LogicalPlan,
     join_type: JoinType,
-    quals: Vec<BoundExpr>,
+    mut quals: Vec<BoundExpr>,
     lateral: bool,
 ) -> LogicalPlan {
+    crate::planner::drop_join_null_tests(st, &left, &right, &mut quals);
     let (mut rels, mut vars, mut out) = (left.rels.clone(), left.vars.clone(), left.out.clone());
     // Semijoins and antijoins return the rows of their left side.
     if !matches!(join_type, JoinType::Semi | JoinType::Anti) {
@@ -1127,7 +1207,7 @@ mod tests {
     use super::*;
     use crate::context::{PlanContext, PlanOptions};
     use pgarbor_catalog::testing;
-    use pgarbor_sql::ir::{AccessNeeded, JoinItem, OutputColumn, RangeColumn, RangeFunction, TargetEntry};
+    use pgarbor_sql::ir::{AccessNeeded, BoundValues, JoinItem, OutputColumn, RangeColumn, RangeFunction, TargetEntry};
 
     fn int4_column(name: &str) -> RangeColumn {
         RangeColumn {
@@ -1323,6 +1403,27 @@ mod tests {
         }];
         assert!(build_range_scan(&mut st, &entries, 1, &ScanExtras::default()).is_err());
         Ok(())
+    }
+
+    /// `(VALUES (0), (100)) v(pct)`: PostgreSQL pulls the subquery up, so EXPLAIN names the
+    /// scan `"*VALUES*"` with the default column names, not the alias `v(pct)`.
+    #[test]
+    fn values_entry_is_named_by_its_pulled_up_values_range() {
+        let values = RangeEntry {
+            kind: RangeKind::Values {
+                values: BoundValues {
+                    rows: vec![vec![BoundExpr::null(TypeId::INT4)]],
+                    types: vec![TypeId::INT4],
+                },
+            },
+            alias: "v".to_string(),
+            columns: vec![int4_column("pct")],
+            lateral: false,
+            visible: true,
+            access: AccessNeeded::default(),
+        };
+        let names = range_names(&[values]);
+        assert_eq!(names, vec![("*VALUES*".to_string(), vec!["column1".to_string()])]);
     }
 
     #[test]

@@ -462,3 +462,18 @@ fn explain_serialize_counts_rows_without_columns() {
         assert_eq!(plan.last(), Some(&vec![line]), "{query}: {plan:?}");
     }
 }
+
+#[test]
+fn an_integer_jsonb_subscript_in_an_insert_target_builds_an_array() {
+    let (_db, mut s) = setup();
+    execute(&mut s, "CREATE TABLE j(id int, j jsonb)");
+    execute(&mut s, "INSERT INTO j(id, j[0]) VALUES (1, 'true')");
+    execute(&mut s, "INSERT INTO j(id, j['0']) VALUES (2, 'true')");
+    execute(&mut s, "INSERT INTO j(id, j[0]['a'][1]) VALUES (3, '1')");
+    execute(&mut s, "INSERT INTO j(id, j[1], j['2']) VALUES (4, '1', '2')");
+    let text = |t: &str| vec![Datum::Text(t.into())];
+    assert_eq!(rows(&mut s, "SELECT j::text FROM j ORDER BY id"),
+        vec![text("[true]"), text("{\"0\": true}"), text("[{\"a\": [null, 1]}]"), text("[null, 1, 2]")]);
+    let err = s.simple_query("INSERT INTO j(j[1:2]) VALUES ('1')").expect_err("slice");
+    assert_eq!(err.message, "jsonb subscript does not support slices");
+}

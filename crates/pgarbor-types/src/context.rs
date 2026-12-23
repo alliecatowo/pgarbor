@@ -37,6 +37,8 @@ pub struct CompositeField {
     pub name: String,
     pub type_id: TypeId,
     pub dropped: bool,
+    /// The collation the attribute was declared with (`attcollation`), 0 for none.
+    pub collation: Oid,
 }
 
 /// Which reg* namespace a name lookup targets.

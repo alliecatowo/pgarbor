@@ -270,6 +270,11 @@ impl<'a> CatalogTxn<'a> {
                 .unwrap_or_default(),
             _ => Vec::new(),
         };
+        // A subscription is removed as the extensibility object it is, from where its kind keeps it.
+        let kind = match self.data.ext.get(&oid) {
+            Some(crate::model::ExtObject::Subscription(_)) if kind == ObjKind::Ext => ObjKind::Subscription,
+            _ => kind,
+        };
         if !self.data.remove(kind, oid) {
             return Err(crate::errors::cache_lookup_failed(&format!("{kind:?}").to_lowercase(), oid));
         }
@@ -364,6 +369,15 @@ impl<'a> CatalogTxn<'a> {
 
     /// Give a table or an index whose storage was rewritten a new `relfilenode`.
     pub fn new_filenode(&mut self, oid: Oid) -> Result<()> {
+        // A built-in system relation or index is not a stored object: its definition is built in and
+        // only its ACLs and descriptions can be changed, so there is no stored row to give a new
+        // filenode. PG VACUUM FULL on a catalog (pg_am, pg_class, ...) succeeds, so do nothing here.
+        if crate::builtin::system_rel(oid).is_some()
+            && !self.data.relations.contains_key(&oid)
+            && !self.data.indexes.contains_key(&oid)
+        {
+            return Ok(());
+        }
         let filenode = self.new_oid()?;
         if self.data.indexes.contains_key(&oid) {
             self.update_index(oid, |i| {
@@ -376,6 +390,21 @@ impl<'a> CatalogTxn<'a> {
                 Ok(())
             })
         }
+    }
+
+    /// REINDEX TABLE rebuilt the index of the TOAST table of `table`, if it has one: in a new file, or when
+    /// that went on `concurrently`, as a copy that took its place.
+    pub fn rebuilt_toast_index(&mut self, table: Oid, concurrently: bool) -> Result<()> {
+        if !self.data.relations.get(&table).is_some_and(|r| r.toast.is_some()) {
+            return Ok(());
+        }
+        let new = self.new_oid()?;
+        self.update_relation(table, |r| {
+            if let Some(toast) = &mut r.toast {
+                (toast.index, toast.index_filenode) = if concurrently { (new, 0) } else { (toast.index, new) };
+            }
+            Ok(())
+        })
     }
 
     /// Modify a persisted sequence.

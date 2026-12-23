@@ -149,7 +149,16 @@ pub fn build_sort_limit_distinct(st: &mut PlannerState, projected: LogicalPlan, 
                 }
                 cur = wrap_sort(cur, keys);
             }
-            let key_slots: Vec<u32> = (0..n_visible).map(slot_u32).collect::<Result<Vec<u32>>>()?;
+            // Equal expressions share one sort-group reference in PostgreSQL, so `DISTINCT a, b, a` keys on `a, b`.
+            let mut key_slots: Vec<u32> = Vec::with_capacity(n_visible);
+            let mut seen: Vec<&BoundExpr> = Vec::with_capacity(n_visible);
+            for i in 0..n_visible {
+                let e = &cur.vars[i];
+                if !seen.contains(&e) {
+                    seen.push(e);
+                    key_slots.push(slot_u32(i)?);
+                }
+            }
             cur = wrap_distinct(cur, key_slots, false);
         }
         Some(DistinctSpec::On(idxs)) => {
@@ -237,7 +246,7 @@ pub fn ordering_satisfies(have: &[SortKeySpec], want: &[SortKeySpec]) -> Result<
 /// Physical `Sort` (or the child itself when already ordered). `share` of the sorted rows is read.
 pub fn plan_sort(st: &mut PlannerState, s: &LogicalSort, share: Share, top_n: Option<u64>) -> Result<PlanNode> {
     let keys = Equal::in_rows_of(&s.input).needed(&s.keys);
-    st.wanted = Some(Wanted { keys: keys.clone(), then: Then::Read(share), loops: None });
+    st.wanted = Some(Wanted { keys: keys.clone(), then: Then::Read(share), loops: None, pick: None });
     let child = plan_logical(st, &s.input)?;
     if ordering_satisfies(&child.ordering, &keys)? {
         return Ok(child);
@@ -247,6 +256,16 @@ pub fn plan_sort(st: &mut PlannerState, s: &LogicalSort, share: Share, top_n: Op
 
 /// Physical `Limit`.
 pub fn plan_limit(st: &mut PlannerState, l: &LogicalLimit) -> Result<PlanNode> {
+    // `LIMIT NULL` and `OFFSET 0` take every row, and are no step of the plan (PG `limit_needed`).
+    let every = |e: Option<&BoundExpr>, zero: bool| {
+        e.is_none_or(|e| e.is_null_const() || (zero && matches!(e.as_const(), Some(Datum::Int8(0) | Datum::Int4(0)))))
+    };
+    // The constant is often written with another type, so it is folded first.
+    let count = l.count.clone().map(|e| crate::simplify::simplify_expr(st, e)).transpose()?;
+    let offset = l.offset.clone().map(|e| crate::simplify::simplify_expr(st, e)).transpose()?;
+    if every(count.as_ref(), false) && every(offset.as_ref(), true) {
+        return plan_logical(st, &l.input);
+    }
     let fraction = st.wanted.take().map_or(0.0, |w| w.share().fraction);
     let share = Share::of_limit(l.count.as_ref(), l.offset.as_ref(), st.ctx.param_values.as_deref(), fraction);
     let top_n = top_n_for(l.with_ties, l.count.as_ref(), l.offset.as_ref());
@@ -281,7 +300,7 @@ pub fn plan_limit(st: &mut PlannerState, l: &LogicalLimit) -> Result<PlanNode> {
 fn hashable(st: &PlannerState, keys: &[BoundExpr]) -> Result<bool> {
     let mut hashable = true;
     for key in keys {
-        hashable &= key.ty.oid != pgarbor_types::oids::RECORD && pgarbor_types::compare::has_equality_key(st.ctx.env, key.ty)?;
+        hashable &= pgarbor_types::compare::is_hashable(st.ctx.env, key.ty)?;
     }
     Ok(hashable)
 }
@@ -313,7 +332,7 @@ pub fn plan_distinct(st: &mut PlannerState, d: &LogicalDistinct) -> Result<PlanN
             order: Vec::new(),
             share,
         };
-        st.wanted = Some(Wanted { keys, then: Then::Group(grouping), loops: None });
+        st.wanted = Some(Wanted { keys, then: Then::Group(grouping), loops: None, pick: None });
     } else {
         st.wanted = Some(Wanted::some(Share { fraction: share.fraction, ..Share::default() }));
     }

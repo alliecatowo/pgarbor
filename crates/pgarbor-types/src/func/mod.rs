@@ -229,6 +229,10 @@ pub const SESSION_STATE_SRCS: &[&str] = &[
 /// Server signalling functions that `ImplModule` leaves unsupported and the executor implements.
 const SIGNAL_PROCS: &[&str] = &["pg_rotate_logfile"];
 
+/// The statistics import functions write the catalog, so the executor implements them.
+const STATS_IMPORT_PROCS: &[&str] =
+    &["pg_restore_relation_stats", "pg_restore_attribute_stats", "pg_clear_relation_stats", "pg_clear_attribute_stats"];
+
 /// Large-object functions need the transaction, so the executor implements them. `lo_import` and
 /// `lo_export` (server files) are not supported.
 /// The SQL/XML mapping functions, which run queries and so belong to the executor.
@@ -315,6 +319,7 @@ fn module_lookup(p: &BuiltinProc) -> Option<FuncImpl> {
             .or_else(|| WAL_POSITION_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| SERVER_FILE_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| SIGNAL_PROCS.contains(&p.name).then_some(FuncImpl::External))
+            .or_else(|| STATS_IMPORT_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| LARGE_OBJECT_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| TRIGGER_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| EVENT_TRIGGER_LISTING_PROCS.contains(&p.name).then_some(FuncImpl::External))

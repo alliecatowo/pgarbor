@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::ops::Bound;
 
 use pgarbor_catalog::model::{acl_mode, IndexMethod, ObjClass, Persistence, RelKind};
+use pgarbor_catalog::builtin;
 use pgarbor_catalog::partition;
 use pgarbor_catalog::snapshot::{CatalogSnapshot, ClassRef};
 use pgarbor_common::kv::{KvIter, KvRead};
@@ -91,7 +92,7 @@ fn still_meant(cx: &ExecContext, oid: Oid) -> Result<bool> {
     if !cx.txn.catalog_moved_on()? {
         return Ok(true);
     }
-    let latest = CatalogSnapshot::load(&LatestKv(&*cx.txn))?;
+    let latest = latest_catalog(cx)?;
     let (Some(bound), Some(now)) = (cx.se.env.snapshot().relation(oid), latest.relation(oid)) else { return Ok(false) };
     Ok((&bound.name, bound.namespace, &bound.view) == (&now.name, now.namespace, &now.view))
 }
@@ -136,7 +137,7 @@ fn lock_view_sources(cx: &mut ExecContext, root: Oid, l: &BoundLock, mode: CoreL
 fn lock_descendants(cx: &mut ExecContext, root: Oid, mode: CoreLockMode, policy: WaitPolicy) -> Result<()> {
     let mut locked = HashSet::new();
     loop {
-        let snap = CatalogSnapshot::load(&LatestKv(&*cx.txn))?;
+        let snap = latest_catalog(cx)?;
         let held = locked.len();
         let mut pending = snap.inheritance_children(root);
         let mut seen = HashSet::new();
@@ -157,6 +158,11 @@ fn lock_descendants(cx: &mut ExecContext, root: Oid, mode: CoreLockMode, policy:
             return Ok(());
         }
     }
+}
+
+/// The catalog as committed now, with the transaction's own changes.
+pub(crate) fn latest_catalog(cx: &ExecContext) -> Result<CatalogSnapshot> {
+    CatalogSnapshot::load(&LatestKv(&*cx.txn))
 }
 
 /// The latest committed data merged with the transaction's writes, whatever its snapshot is.
@@ -292,8 +298,18 @@ pub(crate) fn restart_transaction(
             "cannot perform transaction commands inside a cursor loop that is not read-only",
         ));
     }
+    crate::cursors::hold_pinned(cx)?;
     if commit {
-        crate::after::fire_deferred(cx, true)?;
+        // A deferred trigger may declare a cursor, and the query of a cursor may postpone triggers.
+        loop {
+            crate::after::fire_deferred(cx, true)?;
+            if !crate::cursors::hold_declared(cx)? {
+                break;
+            }
+        }
+    }
+    crate::cursors::end_transaction(cx.se.services.session_key());
+    if commit {
         crate::temp::on_commit(cx)?;
     }
     cx.stmt.ended_transaction = true;
@@ -307,13 +323,36 @@ pub(crate) fn restart_transaction(
     })?;
     if commit {
         cx.se.env = cx.se.env.clone().with_committed(None);
-        cx.stmt.boundary_env = Some(cx.se.env.clone());
     } else if let Some(env) = &cx.stmt.boundary_env {
         cx.se.env = env.clone();
+    }
+    // The boundary ended `SET LOCAL` values, so the rest of the procedure runs as what is left.
+    adopt_session_role(cx)?;
+    if commit {
+        cx.stmt.boundary_env = Some(cx.se.env.clone());
     }
     cx.stmt.deferred.end_transaction();
     cx.stmt.tables.borrow_mut().clear();
     cx.stmt.view = None;
+    crate::spi::follow_catalog(cx)?;
+    Ok(())
+}
+
+/// Re-read the current user and `search_path` from the session settings.
+fn adopt_session_role(cx: &mut ExecContext) -> Result<()> {
+    let Some(role) = cx.se.guc.get("role_oid") else {
+        return Err(PgError::internal("session settings have no role_oid"));
+    };
+    let user = match role.parse::<Oid>() {
+        Ok(0) => cx.se.env.session_user(),
+        Ok(oid) => oid,
+        Err(_) => return Err(PgError::internal("role_oid setting is not an OID")),
+    };
+    let Some(path) = cx.se.guc.get("search_path") else {
+        return Err(PgError::internal("session settings have no search_path"));
+    };
+    let path = pgarbor_catalog::search_path::SearchPath::parse(&path)?;
+    cx.se.env = cx.se.env.with_current_user(user, &path)?;
     Ok(())
 }
 
@@ -337,7 +376,7 @@ pub fn exec_maintenance(
         }
         // Every relation such a command names is one of the system, and those stay where they are.
         MaintenanceKind::ReindexMultiple("REINDEX SYSTEM") if tablespace.is_some() => {
-            reindex_tablespace(cx, targets, tablespace)?;
+            reindex_tablespace(cx, tablespace)?;
             let e = PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, "cannot move system relations, skipping all");
             cx.notice(e.with_severity(Severity::Warning));
             Ok(ExecResult::command("REINDEX"))
@@ -346,7 +385,7 @@ pub fn exec_maintenance(
         MaintenanceKind::ReindexMultiple(_) => reindex(cx, targets, false, true, tablespace),
         MaintenanceKind::ReindexConcurrently { multiple } => reindex(cx, targets, true, multiple, tablespace),
         MaintenanceKind::ReindexEmptySchema { .. } => {
-            reindex_tablespace(cx, targets, tablespace)?;
+            reindex_tablespace(cx, tablespace)?;
             Ok(ExecResult::command("REINDEX"))
         }
         MaintenanceKind::ReindexNotOwner { schema, .. } => {
@@ -409,7 +448,7 @@ fn require_maintenance_rights(cx: &ExecContext, kind: MaintenanceKind, targets: 
 /// processed.
 fn cluster(cx: &mut ExecContext, targets: &[Oid], verbose: bool) -> Result<ExecResult> {
     if let Some(&table) = targets.first() {
-        crate::after::check_no_pending_events(cx, cx.se.env.snapshot(), table, "CLUSTER")?;
+        crate::after::check_not_in_use(cx, cx.se.env.snapshot(), table, "CLUSTER")?;
     }
     // The leaf partitions of a partitioned table that the role may MAINTAIN.
     let mut partitions: Option<Vec<Oid>> = None;
@@ -467,6 +506,7 @@ fn cluster(cx: &mut ExecContext, targets: &[Oid], verbose: bool) -> Result<ExecR
         cx.txn.ensure_rewrite_snapshot(&[table])?;
         cluster_table(cx, table, verbose)?;
         sizes::cluster(cx, table)?;
+        rebuild_after_rewrite(cx, table)?;
         rewritten(cx, table)?;
     }
     Ok(ExecResult::command("CLUSTER"))
@@ -858,6 +898,12 @@ fn partition_items(
     Ok(())
 }
 
+/// The indexes that REINDEX INDEX of `index` rebuilds: those of the partitions, or the index itself.
+pub(crate) fn rebuilt_for_index(snap: &CatalogSnapshot, index: Oid) -> Result<Vec<Oid>> {
+    let items = reindex_plan(snap, &[index])?;
+    Ok(items.into_iter().flat_map(|item| item.indexes).collect())
+}
+
 /// Resolve the REINDEX targets against the catalog snapshot into owned work items (no borrow of the
 /// snapshot survives the call). Empty `targets` = every user table, in OID order.
 fn reindex_plan(snap: &CatalogSnapshot, targets: &[Oid]) -> Result<Vec<ReindexItem>> {
@@ -945,16 +991,31 @@ fn reindex(
     multiple: bool,
     tablespace: Option<&str>,
 ) -> Result<ExecResult> {
-    let space = reindex_tablespace(cx, targets, tablespace)?;
+    if !multiple {
+        check_system_targets(cx.se.env.snapshot(), targets, concurrently, tablespace.is_some())?;
+    }
+    let space = reindex_tablespace(cx, tablespace)?;
     let items = reindex_plan(cx.se.env.snapshot(), targets)?;
+    // An index the command names is rebuilt alone, without that of the TOAST table.
+    let whole = targets.iter().all(|target| cx.se.env.snapshot().index(*target).is_none());
     // The one table REINDEX TABLE names; it says when there was nothing to do.
     let named_table = targets.first().copied().filter(|_| !multiple);
+    let mut catalog_warned = false;
     for item in &items {
         cx.txn.check_interrupts()?;
+        // A catalog table is skipped by a multi-table REINDEX CONCURRENTLY, with one warning (PG ReindexMultipleTables).
+        if concurrently && multiple && item.table < builtin::FIRST_UNPINNED_OID {
+            if !catalog_warned {
+                let warning = PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "cannot reindex system catalogs concurrently, skipping all");
+                cx.notice(warning.with_severity(Severity::Warning));
+                catalog_warned = true;
+            }
+            continue;
+        }
         let temporary =
             cx.se.env.snapshot().relation(item.table).is_some_and(|r| r.persistence == Persistence::Temp);
         if concurrently && !temporary {
-            if !reindex_concurrently(cx, item, targets, space)? && named_table == Some(item.table) {
+            if !reindex_concurrently(cx, item, targets, space, whole)? && named_table == Some(item.table) {
                 nothing_to_reindex(cx, item, "that can be reindexed concurrently")?;
             }
             continue;
@@ -970,6 +1031,9 @@ fn reindex(
         let built = build_indexes(cx, item.table, &item.indexes)?;
         sizes::record_builds(cx, item.table, &built, Origin::Rebuilt)?;
         new_filenodes(cx, item.indexes.clone())?;
+        if whole {
+            run_ddl(cx, |ddl| ddl.rebuilt_toast_index(item.table, false))?;
+        }
         move_indexes(cx, &item.indexes, space)?;
         if built.is_empty() && named_table == Some(item.table) {
             nothing_to_reindex(cx, item, "to reindex")?;
@@ -978,17 +1042,36 @@ fn reindex(
     Ok(ExecResult::command("REINDEX"))
 }
 
-/// The tablespace of `REINDEX (TABLESPACE name)`. A system index the command names cannot move.
-fn reindex_tablespace(cx: &mut ExecContext, targets: &[Oid], name: Option<&str>) -> Result<Option<Oid>> {
+/// The tablespace of `REINDEX (TABLESPACE name)`.
+fn reindex_tablespace(cx: &mut ExecContext, name: Option<&str>) -> Result<Option<Oid>> {
     let Some(name) = name else { return Ok(None) };
-    let (space, _) = crate::ddl_driver::run_ddl(cx, |ddl| ddl.target_tablespace(name))?;
+    Ok(Some(crate::ddl_driver::run_ddl(cx, |ddl| ddl.target_tablespace(name))?.0))
+}
+
+/// What REINDEX refuses to do to a system catalog, a TOAST table or an index of either that it names
+/// (PG `ReindexRelationConcurrently`, `reindex_index`).
+fn check_system_targets(snap: &CatalogSnapshot, targets: &[Oid], concurrently: bool, moves: bool) -> Result<()> {
+    let refused = |message: String| Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, message));
     for &target in targets {
-        let first = pgarbor_catalog::builtin::first_index_of(target);
-        if let Some(system) = first {
-            move_indexes(cx, &[system], Some(space))?;
+        let table = match snap.class(target) {
+            Some(ClassRef::Index(_)) => snap.index(target).map_or(target, |i| i.table),
+            Some(ClassRef::SystemIndex(_)) => builtin::system_rel(target).and_then(builtin::table_of_index).unwrap_or(target),
+            _ => target,
+        };
+        let catalog = table < builtin::FIRST_UNPINNED_OID;
+        if concurrently && catalog {
+            return refused("cannot reindex system catalogs concurrently".into());
+        }
+        if moves && (catalog || snap.relation(table).is_some_and(|r| r.kind == RelKind::Toast)) {
+            // A concurrent rebuild looks at the table first, the other one at each index.
+            let toast_index = || snap.indexes_of(table).first().map(|i| i.oid);
+            let index = builtin::first_index_of(target).or_else(toast_index).unwrap_or(target);
+            let named = if concurrently || target != table { target } else { index };
+            let name = snap.class_identity(named).map(|c| c.1).unwrap_or_default();
+            return refused(format!("cannot move system relation \"{name}\""));
         }
     }
-    Ok(Some(space))
+    Ok(())
 }
 
 fn move_indexes(cx: &mut ExecContext, indexes: &[Oid], space: Option<Oid>) -> Result<()> {
@@ -1003,6 +1086,13 @@ fn new_filenodes(cx: &mut ExecContext, objects: Vec<Oid>) -> Result<()> {
         return Ok(());
     }
     run_ddl(cx, move |d| objects.iter().try_for_each(|&oid| d.new_filenode(oid))).map(|_| ())
+}
+
+/// Fill the indexes of a table that CLUSTER or VACUUM FULL has rewritten. PG `reindex_relation` builds
+/// every index again from the rows, so index expressions run once per row.
+pub(crate) fn rebuild_after_rewrite(cx: &mut ExecContext, table: Oid) -> Result<()> {
+    let indexes: Vec<Oid> = cx.se.env.snapshot().indexes_of(table).iter().map(|i| i.oid).collect();
+    build_indexes(cx, table, &indexes).map(|_| ())
 }
 
 /// The new file nodes of a rewritten `table` and its indexes (CLUSTER, VACUUM FULL).
@@ -1089,13 +1179,19 @@ fn concurrent_indexes(cx: &mut ExecContext, item: &ReindexItem, targets: &[Oid],
 }
 
 /// REINDEX CONCURRENTLY of one table: see `concurrent_index`. Returns whether there was an index to rebuild.
-fn reindex_concurrently(cx: &mut ExecContext, item: &ReindexItem, targets: &[Oid], space: Option<Oid>) -> Result<bool> {
+fn reindex_concurrently(
+    cx: &mut ExecContext,
+    item: &ReindexItem,
+    targets: &[Oid],
+    space: Option<Oid>,
+    whole: bool,
+) -> Result<bool> {
     // The table before this one is done with.
     let later = cx.stmt.ended_transaction;
     if later {
         concurrent_index::next_transaction(cx, true)?;
     }
-    crate::rel_locks::lock_relation(cx, item.table, CoreLockMode::ShareUpdateExclusive)?;
+    concurrent_index::lock_table(cx, item.table)?;
     if later {
         // Other sessions may have dropped the table or some of its indexes since the command was planned.
         concurrent_index::refresh(cx)?;
@@ -1107,7 +1203,11 @@ fn reindex_concurrently(cx: &mut ExecContext, item: &ReindexItem, targets: &[Oid
     if indexes.is_empty() {
         return Ok(false);
     }
-    concurrent_index::rebuild(cx, item.table, &indexes, space)?;
+    if space == Some(builtin::GLOBAL_TABLESPACE) {
+        let e = "cannot move non-shared relation to tablespace \"pg_global\"";
+        return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, e));
+    }
+    concurrent_index::rebuild(cx, item.table, &indexes, space, whole)?;
     Ok(true)
 }
 

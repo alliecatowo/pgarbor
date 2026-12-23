@@ -91,6 +91,10 @@ pub fn plan_dml_statement(st: &mut PlannerState, stmt: &BoundStatement) -> Resul
         BoundStatement::Delete(del) => Ok((plan_delete(st, del)?, PlanKind::Delete)),
         BoundStatement::Merge(m) => Ok((crate::build_merge::plan_merge(st, m)?, PlanKind::Merge)),
         BoundStatement::CreateTableAs(ctas) => Ok((plan_create_table_as(st, ctas)?, PlanKind::Populate)),
+        // Only EXPLAIN plans CREATE MATERIALIZED VIEW: its execution binds the stored definition.
+        BoundStatement::CreateView(v) if v.spec.materialized => {
+            Ok((planner::plan_query_node(st, &v.query)?, PlanKind::Populate))
+        }
         _ => Err(PgError::internal("statement is not plannable")),
     }
 }
@@ -231,6 +235,7 @@ pub(crate) fn note_expr_deps(st: &mut PlannerState, e: &BoundExpr) {
 
 /// `tableoid` system column attnum.
 pub(crate) const TABLEOID_ATTNUM: i16 = -6;
+use crate::planner::CTID_ATTNUM;
 
 /// Slot of a column of the DML target row (`attnum - 1`). Whole-row references and the system columns
 /// of a row that is not read from a scan or changed by the statement are not supported.
@@ -565,12 +570,23 @@ pub(crate) fn target_checks(target: &TargetTable) -> Result<Vec<(Oid, String, Bo
     Ok(out)
 }
 
+/// The new row is checked before it has a place: its `ctid` is (InvalidBlockNumber,0).
+fn unstored_ctid(mut e: BoundExpr) -> Result<BoundExpr> {
+    pgarbor_sql::binder::rule_walk::walk_expr(&mut e, 0, &mut |x, depth| {
+        if matches!(&x.kind, ExprKind::Column(c) if c.levels_up == depth && c.rt_index == 1 && c.attnum == CTID_ATTNUM) {
+            *x = BoundExpr::constant(pgarbor_types::Datum::Int8(i64::from(u32::MAX) << 16), TypeId::TID);
+        }
+        Ok(false)
+    })?;
+    Ok(e)
+}
+
 /// WITH CHECK OPTIONs over the NEW row (`InputRef(attnum-1)`), sub-links planned.
 pub(crate) fn target_wco(st: &mut PlannerState, target: &TargetTable) -> Result<Vec<pgarbor_sql::ir::TargetWco>> {
     let ncols = target.columns.len() as u32;
     let mut out = Vec::with_capacity(target.wco.len());
     for w in target.wco.iter() {
-        let e = simplify::simplify_expr(st, w.expr.clone())?;
+        let e = simplify::simplify_expr(st, unstored_ctid(w.expr.clone())?)?;
         let e = target_row(subplan::process_sublinks(st, e)?, target)?;
         let e = remap_columns(e, &|cr: &ColumnRef| target_slot(cr, 1, ncols))?;
         out.push(pgarbor_sql::ir::TargetWco { kind: w.kind, relname: w.relname.clone(), polname: w.polname.clone(), expr: e });
@@ -805,7 +821,7 @@ pub(crate) fn target_system(vars: &[BoundExpr], first: u32, target_rt: u32) -> V
 fn project_input(st: &mut PlannerState, input: PlanNode, exprs: Vec<BoundExpr>, out: Vec<OutCol>) -> PlanNode {
     let est = input.est;
     let ordering = input.ordering.clone();
-    let mut projected = st.new_node(NodeKind::Project(Box::new(ProjectNode { input, exprs: exprs.clone() })), out);
+    let mut projected = st.new_node(NodeKind::Project(Box::new(ProjectNode::new(input, exprs.clone()))), out);
     projected.vars = exprs;
     projected.est = est;
     projected.ordering = ordering;
@@ -839,7 +855,7 @@ fn plan_insert_inner(st: &mut PlannerState, ins: &BoundInsert) -> Result<PlanNod
             query_input(st, q, ins, &kept)?
         }
         InsertSource::DefaultValues => {
-            st.new_node(NodeKind::Result(ResultNode { exprs: Vec::new(), one_time_filter: None }), Vec::new())
+            st.new_node(NodeKind::Result(ResultNode { exprs: Vec::new(), one_time_filter: None, unscanned: Vec::new() }), Vec::new())
         }
     };
 
@@ -877,6 +893,7 @@ fn plan_insert_inner(st: &mut PlannerState, ins: &BoundInsert) -> Result<PlanNod
                         pairs.extend(lower_assignment(st, target, a)?);
                     }
                     let excluded_rt = oc.excluded_rt;
+                    st.dml_rows.entry(st.current_level()).or_default().excluded_rt = excluded_rt;
                     let map = |c: &ColumnRef| conflict_slot(c, excluded_rt, ncols, &conflict_system);
                     let rows = WholeRows { target, versions: &[(1, false), (excluded_rt, false)], input: &[] };
                     let mut mapped = Vec::with_capacity(pairs.len());
@@ -908,6 +925,8 @@ fn plan_insert_inner(st: &mut PlannerState, ins: &BoundInsert) -> Result<PlanNod
     // `tableoid` reads the slot the executor appends after the RETURNING input (the relation
     // that stored the row, e.g. the leaf partition; amendment pgarbor-plan-05).
     let system = returning_system(&ins.returning, &[1, ins.old_rt, ins.new_rt])?;
+    let level = st.current_level();
+    st.dml_rows.entry(level).or_default().returning(1, ins.old_rt, ins.new_rt, Vec::new(), &system);
     let ret_map = |c: &ColumnRef| {
         let base = ncols + 1 + system.len() as u32;
         if let Some(slot) = version_slot(c, ins.old_rt, ins.new_rt, base, ncols, &system) {
@@ -922,9 +941,10 @@ fn plan_insert_inner(st: &mut PlannerState, ins: &BoundInsert) -> Result<PlanNod
     let (returning, out) = lower_returning(st, &ins.returning, &rows, &ret_map)?;
 
     let table = table_ref(target, &target_alias(&ins.range_table, 1, &target.name));
+    let members = Vec::new();
     let node = ModifyTableNode {
         op: ModifyOp::Insert,
-        target: ModifyTarget { table, meta: target.clone(), checks: target_checks(target)?, wco: target_wco(st, target)? },
+        target: ModifyTarget { table, rt: 1, members, meta: target.clone(), checks: target_checks(target)?, wco: target_wco(st, target)? },
         input,
         rowid_slot: None,
         insert: Some(InsertSpec { columns: kept_attnums, defaults, supplied_checks, generated, on_conflict }),
@@ -964,7 +984,7 @@ fn values_input(st: &mut PlannerState, ins: &BoundInsert, rows: &[Vec<BoundExpr>
     // row's expressions (EXPLAIN shows `Result`, not `Values Scan`).
     if out_rows.len() == 1 {
         let exprs = out_rows.remove(0);
-        return Ok(st.new_node(NodeKind::Result(ResultNode { exprs, one_time_filter: None }), out));
+        return Ok(st.new_node(NodeKind::Result(ResultNode { exprs, one_time_filter: None, unscanned: Vec::new() }), out));
     }
     Ok(st.new_node(NodeKind::ValuesScan(ValuesScan { rows: out_rows, filter: None }), out))
 }
@@ -1023,7 +1043,7 @@ fn query_input(st: &mut PlannerState, q: &BoundQuery, ins: &BoundInsert, kept: &
         exprs.push(BoundExpr::input_ref(p as u32, c.ty));
         out.push(c.clone());
     }
-    Ok(st.new_node(NodeKind::Project(Box::new(ProjectNode { input: root, exprs })), out))
+    Ok(st.new_node(NodeKind::Project(Box::new(ProjectNode::new(root, exprs))), out))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1055,6 +1075,8 @@ fn plan_update_inner(st: &mut PlannerState, upd: &BoundUpdate) -> Result<PlanNod
     let generated = generated_exprs(st, target)?;
 
     let system = returning_system(&upd.returning, &[upd.target_rt, upd.old_rt, upd.new_rt])?;
+    let level = st.current_level();
+    st.dml_rows.entry(level).or_default().returning(upd.target_rt, upd.old_rt, upd.new_rt, from_vars.clone(), &system);
     let ret_map = |c: &ColumnRef| {
         let base = ncols + from_vars.len() as u32 + 1 + system.len() as u32;
         version_slot(c, upd.old_rt, upd.new_rt, base, ncols, &system)
@@ -1063,10 +1085,11 @@ fn plan_update_inner(st: &mut PlannerState, upd: &BoundUpdate) -> Result<PlanNod
     let (returning, out) = lower_returning(st, &upd.returning, &rows, &ret_map)?;
 
     let table = table_ref(target, &target_alias(&upd.range_table, upd.target_rt, &target.name));
-    crate::inherit::name_only_member(&mut input, &table);
+    let mut members = Vec::new();
+    crate::inherit::changed_members(st, &input, upd.target_rt, &mut members);
     let node = ModifyTableNode {
         op: ModifyOp::Update,
-        target: ModifyTarget { table, meta: target.clone(), checks: target_checks(target)?, wco: target_wco(st, target)? },
+        target: ModifyTarget { table, rt: upd.target_rt, members, meta: target.clone(), checks: target_checks(target)?, wco: target_wco(st, target)? },
         input,
         rowid_slot: Some(ncols),
         insert: None,
@@ -1091,6 +1114,8 @@ fn plan_delete_inner(st: &mut PlannerState, del: &BoundDelete) -> Result<PlanNod
     let (mut input, from_vars) = dml_input(st, &del.range_table, del.target_rt, &del.using, &del.policies, del.where_.as_ref(), &extras)?;
 
     let system = returning_system(&del.returning, &[del.target_rt, del.old_rt, del.new_rt])?;
+    let level = st.current_level();
+    st.dml_rows.entry(level).or_default().returning(del.target_rt, del.old_rt, del.new_rt, from_vars.clone(), &system);
     let ret_map = |c: &ColumnRef| {
         let base = ncols + from_vars.len() as u32 + 1 + system.len() as u32;
         version_slot(c, del.old_rt, del.new_rt, base, ncols, &system)
@@ -1101,10 +1126,11 @@ fn plan_delete_inner(st: &mut PlannerState, del: &BoundDelete) -> Result<PlanNod
     let (returning, out) = lower_returning(st, &del.returning, &rows, &ret_map)?;
 
     let table = table_ref(target, &target_alias(&del.range_table, del.target_rt, &target.name));
-    crate::inherit::name_only_member(&mut input, &table);
+    let mut members = Vec::new();
+    crate::inherit::changed_members(st, &input, del.target_rt, &mut members);
     let node = ModifyTableNode {
         op: ModifyOp::Delete,
-        target: ModifyTarget { table, meta: target.clone(), checks: target_checks(target)?, wco: target_wco(st, target)? },
+        target: ModifyTarget { table, rt: del.target_rt, members, meta: target.clone(), checks: target_checks(target)?, wco: target_wco(st, target)? },
         input,
         rowid_slot: Some(ncols),
         insert: None,

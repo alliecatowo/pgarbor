@@ -11,10 +11,12 @@
 //! # Conflict rule (PG lock.c LockCheckConflicts + ProcSleep queue rules)
 //! A request (session S, mode M) on tag T is grantable iff:
 //! 1. M conflicts with no granted mode on T held by a session OTHER than S; and
-//! 2. M conflicts with no mode requested by a waiter already queued on T, EXCEPT when S already
-//!    holds a granted lock on T that conflicts with that waiter's mode (then S would deadlock the
-//!    waiter by queueing behind it; PG inserts ahead — we grant immediately if (1) holds).
-//!    A new request for a ROW lock skips this rule: PG `heap_lock_tuple` first looks at the row's
+//! 2. M conflicts with no mode requested by a waiter already queued on T.
+//!    When S holds a lock on T that a waiter W waits for, S would block W and itself by queueing
+//!    behind it. So S goes before the first such W, and only the waiters before W count for (2)
+//!    (`join`, PG `JoinWaitQueue`). If W in turn holds a lock that conflicts with M, neither can go
+//!    on: S gets the 40P01 error at once, without a wait.
+//!    A new request for a ROW lock skips rule 2: PG `heap_lock_tuple` first looks at the row's
 //!    holders alone, and only a request that conflicts with one of them queues (`LockTuple`). So a
 //!    second FOR SHARE does not wait behind an UPDATE that waits for the first.
 //!    Same-session grants never conflict. Re-requesting an already held (session, scope, mode)
@@ -24,8 +26,7 @@
 //! # acquire (policy Block)
 //! 1. Lock table. Grantable → push/increment `Grant`, update `held_by`, return Acquired.
 //! 2. `NoWait`/`SkipLocked` → return `NotAvailable` (nothing queued).
-//! 3. Enqueue `Waiter{slot: WaitSlot::new(), since: now}` at the queue tail, or before the first
-//!    waiter that waits for a lock S holds (else S and that waiter would block each other), set `waiting_on[S]`,
+//! 3. Enqueue `Waiter{slot: WaitSlot::new(), since: now}` where `join` says, set `waiting_on[S]`,
 //!    `session_txn[S]` (from scope), unlock table, set session activity
 //!    `wait = Some(WaitEvent{event_type:"Lock", event: tag.wait_event()})`.
 //! 4. Loop: wait on `slot.cv` with timeout = min(100ms interrupt poll, time until deadlock check,
@@ -35,7 +36,8 @@
 //!    c. `limits.lock_timeout_ms > 0` and waited >= it → cancel_wait, `error::lock_timeout()`.
 //!    d. deadline passed → cancel_wait, `error::statement_timeout()`.
 //!    e. waited >= `deadlock_timeout_ms` and the check has not run yet for this wait: lock table,
-//!    `deadlock::wait_for_edges(&table)` + `deadlock::find_cycle(&edges, S)`; Some(cycle) →
+//!    `deadlock::check(&table, S)`. `Rearrange` → put the queues in the new order and grant what
+//!    that allows. `Deadlock(cycle)` →
 //!    remove own waiter, unlock, return `deadlock::deadlock_error(&cycle)` (the session whose
 //!    timer fires first aborts itself — PG semantics; oracle: the earlier waiter is the victim).
 //!    Run the check once per wait (PG reruns only on new waits).
@@ -52,7 +54,7 @@
 //! Wake-up race rule: a Granted waiter that then times out must observe Granted first (check slot
 //! status before evaluating timeouts) — a granted lock is never silently dropped.
 use crate::error;
-use crate::locks::deadlock;
+use crate::locks::deadlock::{self, Verdict, WaitForEdge};
 use crate::locks::mode::LockMode;
 use crate::locks::table::{
     KeyWait, Grant, LockEntry, LockInfo, LockScope, LockTable, LockTagInfo, WaitSlot, WaitStatus, Waiter,
@@ -95,49 +97,70 @@ fn check_mode(tag: &LockTag, mode: LockMode) -> Result<()> {
 // Table-level logic (no threads, no waiting): testable on a bare `LockTable`.
 // ---------------------------------------------------------------------------------------------
 
-/// Whether a request (`session`, `mode`) is grantable against `granted` and the waiters `ahead`
-/// of it in the queue (module docs, conflict rule).
-fn grantable<'a>(
-    granted: &[Grant],
-    ahead: impl Iterator<Item = &'a Waiter>,
-    session: SessionId,
-    mode: LockMode,
-) -> Result<bool> {
+/// Whether another session than `session` holds a lock in `granted` that conflicts with `mode`.
+fn held_by_others(granted: &[Grant], session: SessionId, mode: LockMode) -> Result<bool> {
     for g in granted {
         if g.session != session && mode.conflicts_with(g.mode)? {
-            return Ok(false);
+            return Ok(true);
         }
     }
-    for w in ahead {
-        if w.session == session || !mode.conflicts_with(w.mode)? {
-            continue;
-        }
-        // Queueing behind `w` would deadlock it if we already hold something it needs.
-        let mut holds_conflicting = false;
-        for g in granted {
-            if g.session == session && g.mode.conflicts_with(w.mode)? {
-                holds_conflicting = true;
-                break;
-            }
-        }
-        if !holds_conflicting {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    Ok(false)
 }
 
-/// Where a new request of `session` goes in the queue: before the first waiter that already waits for a
-/// lock `session` holds (PG `ProcSleep`), else at the end.
-fn place_in_queue(entry: &LockEntry, session: SessionId) -> Result<usize> {
-    for (i, w) in entry.waiters.iter().enumerate() {
-        for g in &entry.granted {
-            if g.session == session && w.session != session && g.mode.conflicts_with(w.mode)? {
-                return Ok(i);
-            }
+/// Whether `session` itself holds a lock in `granted` that conflicts with `mode`.
+fn held_by_self(granted: &[Grant], session: SessionId, mode: LockMode) -> Result<bool> {
+    for g in granted {
+        if g.session == session && mode.conflicts_with(g.mode)? {
+            return Ok(true);
         }
     }
-    Ok(entry.waiters.len())
+    Ok(false)
+}
+
+/// What becomes of a new request.
+#[derive(Debug, PartialEq, Eq)]
+enum Join {
+    Grant,
+    /// Wait, at this place in the queue.
+    Wait(usize),
+    /// The waiter at this place and the requester each hold what the other one asks for.
+    Deadlock(usize),
+}
+
+/// Decide a new request of `session` for `mode` (module docs, conflict rule).
+fn join(entry: &LockEntry, session: SessionId, mode: LockMode) -> Result<Join> {
+    let free = !held_by_others(&entry.granted, session, mode)?;
+    if free && mode.is_row_mode() {
+        return Ok(Join::Grant);
+    }
+    // Whether a waiter before the place looked at asks for a conflicting mode.
+    let mut behind = false;
+    for (i, w) in entry.waiters.iter().enumerate() {
+        if w.session == session {
+            continue;
+        }
+        if held_by_self(&entry.granted, session, w.mode)? {
+            // For a row the two meet at PG's tuple lock, and the deadlock check finds that later.
+            if !mode.is_row_mode() && held_by_self(&entry.granted, w.session, mode)? {
+                return Ok(Join::Deadlock(i));
+            }
+            return Ok(if free && !behind { Join::Grant } else { Join::Wait(i) });
+        }
+        behind |= mode.conflicts_with(w.mode)?;
+    }
+    Ok(if free && !behind { Join::Grant } else { Join::Wait(entry.waiters.len()) })
+}
+
+/// The error for a request that would deadlock at once with waiter `w` of the same tag (PG
+/// `RememberSimpleDeadLock`).
+fn simple_deadlock(table: &LockTable, tag: &LockTag, session: SessionId, scope: LockScope, mode: LockMode, w: &Waiter) -> Result<PgError> {
+    let txn = |s: LockScope| match s {
+        LockScope::Transaction { txn, .. } => Some(txn),
+        LockScope::Session => None,
+    };
+    let (me, other) = (deadlock::process_of(table, session), deadlock::process_of(table, w.session));
+    let edge = |waiter, blocker, mode, blocker_txn| WaitForEdge { waiter, blocker, tag: tag.clone(), mode, blocker_txn, soft: false };
+    deadlock::deadlock_error(&[edge(me, other, mode, txn(w.scope)), edge(other, me, w.mode, txn(scope))])
 }
 
 /// Add one count of (session, scope, mode) on `tag`. Returns true when a new `Grant` was created.
@@ -185,6 +208,20 @@ fn release_one_in(table: &mut LockTable, session: SessionId, scope: LockScope, t
     true
 }
 
+/// Whether a waiter can have `mode` now: no other session holds a conflicting lock, and none of those `ahead`
+/// asks for one.
+fn grantable(granted: &[Grant], ahead: &VecDeque<Waiter>, session: SessionId, mode: LockMode) -> Result<bool> {
+    if held_by_others(granted, session, mode)? {
+        return Ok(false);
+    }
+    for w in ahead {
+        if w.session != session && mode.conflicts_with(w.mode)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Grant every queued waiter on `tag` that is grantable against the granted set and the waiters
 /// still ahead of it; wake them. Removes the entry when empty.
 fn grant_waiters(table: &mut LockTable, tag: &LockTag) -> Result<()> {
@@ -196,10 +233,8 @@ fn grant_waiters(table: &mut LockTable, tag: &LockTag) -> Result<()> {
     let mut iter = queue.into_iter();
     let mut failure: Option<PgError> = None;
     while let Some(w) = iter.next() {
-        let verdict = match table.entries.get(tag) {
-            Some(e) => grantable(&e.granted, kept.iter(), w.session, w.mode),
-            None => Ok(true),
-        };
+        let granted = table.entries.get(tag).map(|e| e.granted.as_slice()).unwrap_or_default();
+        let verdict = grantable(granted, &kept, w.session, w.mode);
         match verdict {
             Ok(true) => {
                 add_grant(table, tag, w.session, w.scope, w.mode);
@@ -340,19 +375,23 @@ impl LockManager {
                     g.count = g.count.saturating_add(1);
                     return Ok(AcquireResult::Acquired { newly: false });
                 }
-            let ok = match t.entries.get(tag) {
-                // Row lock: only the holders count (module docs, conflict rule).
-                Some(e) if mode.is_row_mode() => grantable(&e.granted, std::iter::empty(), sid, mode)?,
-                Some(e) => grantable(&e.granted, e.waiters.iter(), sid, mode)?,
-                None => true,
+            let joined = match t.entries.get(tag) {
+                Some(e) => join(e, sid, mode)?,
+                None => Join::Grant,
             };
-            if ok {
-                let newly = add_grant(t, tag, sid, scope, mode);
-                return Ok(AcquireResult::Acquired { newly });
-            }
-            if policy != WaitPolicy::Block {
-                return Ok(AcquireResult::NotAvailable);
-            }
+            let place = match joined {
+                Join::Grant => {
+                    let newly = add_grant(t, tag, sid, scope, mode);
+                    return Ok(AcquireResult::Acquired { newly });
+                }
+                _ if policy != WaitPolicy::Block => return Ok(AcquireResult::NotAvailable),
+                Join::Deadlock(i) => {
+                    let other = t.entries.get(tag).and_then(|e| e.waiters.get(i));
+                    let other = other.ok_or_else(|| error::internal("the waiter of a deadlock is gone".to_string()))?;
+                    return Err(simple_deadlock(t, tag, sid, scope, mode, other)?);
+                }
+                Join::Wait(place) => place,
+            };
             event = tag.wait_event()?;
             slot = WaitSlot::new();
             let waiter = Waiter {
@@ -364,7 +403,6 @@ impl LockManager {
                 since_unix_ms: unix_ms(),
             };
             let entry: &mut LockEntry = t.entries.entry(tag.clone()).or_default();
-            let place = place_in_queue(entry, sid)?;
             entry.waiters.insert(place, waiter);
             t.waiting_on.insert(sid, tag.clone());
             if let LockScope::Transaction { txn, .. } = scope {
@@ -391,6 +429,8 @@ impl LockManager {
         let deadlock_at = start + Duration::from_millis(limits.deadlock_timeout_ms);
         let lock_deadline = (limits.lock_timeout_ms > 0).then(|| start + Duration::from_millis(limits.lock_timeout_ms));
         let mut deadlock_checked = false;
+        // (Only reached when the lock was not free.)
+        pgarbor_common::block_hook::about_to_block();
         loop {
             let guard = lock_slot(slot);
             // Granted is observed BEFORE any timeout / interrupt evaluation.
@@ -455,17 +495,29 @@ impl LockManager {
         }
     }
 
-    /// Run the deadlock check for `sid`; when it is the victim, its waiter is already removed.
+    /// Run the deadlock check for `sid`: reorder the queues when that avoids the deadlock. When it is the
+    /// victim, its waiter is already removed.
     fn deadlock_check(&self, sid: SessionId, tag: &LockTag, slot: &Arc<WaitSlot>) -> Result<DeadlockOutcome> {
         let mut guard = self.lock();
         let t: &mut LockTable = &mut guard;
         if *lock_slot(slot) == WaitStatus::Granted {
             return Ok(DeadlockOutcome::Granted);
         }
-        let edges = deadlock::wait_for_edges(t)?;
-        match deadlock::find_cycle(&edges, deadlock::process_of(t, sid))? {
-            None => Ok(DeadlockOutcome::Clear),
-            Some(cycle) => {
+        match deadlock::check(t, sid)? {
+            Verdict::Clear => Ok(DeadlockOutcome::Clear),
+            Verdict::Rearrange(orders) => {
+                for (tag, order) in &orders {
+                    if let Some(e) = t.entries.get_mut(tag) {
+                        e.waiters = order.iter().filter_map(|i| e.waiters.get(*i).cloned()).collect();
+                    }
+                }
+                for tag in orders.keys() {
+                    grant_waiters(t, tag)?;
+                }
+                // The loop of the wait sees it when one of the grants is its own.
+                Ok(DeadlockOutcome::Clear)
+            }
+            Verdict::Deadlock(cycle) => {
                 let err = deadlock::deadlock_error(&cycle)?;
                 t.waiting_on.remove(&sid);
                 remove_waiter(t, tag, slot);

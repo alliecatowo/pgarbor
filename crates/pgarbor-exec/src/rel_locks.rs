@@ -2,6 +2,7 @@
 //! the end of the transaction; waiting honours lock_timeout, statement_timeout, cancel and the
 //! deadlock detector (core lock manager).
 
+use pgarbor_types::Datum;
 use pgarbor_catalog::ddl::alter_column::ColumnAttribute;
 use pgarbor_catalog::ddl::drop_stmt::{DropKind, DropTarget};
 use pgarbor_catalog::ddl::spec::{ConstraintSpecKind, CreateTableSpec};
@@ -10,7 +11,7 @@ use pgarbor_catalog::snapshot::{CatalogSnapshot, ClassRef};
 use pgarbor_common::{Oid, Result};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
-use pgarbor_sql::ir::stmt::AlterTableCmd;
+use pgarbor_sql::ir::stmt::{AlterTableCmd, DetachMode};
 
 use crate::context::ExecContext;
 use crate::error;
@@ -20,6 +21,20 @@ use crate::error;
 pub(crate) fn lock_relation(cx: &mut ExecContext, oid: Oid, mode: LockMode) -> Result<()> {
     let env = cx.se.env.clone();
     wait_for(cx, env.snapshot(), oid, mode)
+}
+
+/// The rows of `pg_get_publication_tables` (relation second), each table locked as PG's
+/// `try_table_open` does: one that a concurrent DROP removed while this waited is left out.
+pub(crate) fn lock_published(cx: &mut ExecContext, rows: Vec<Datum>) -> Result<Vec<Datum>> {
+    let relation = |row: &Datum| match row {
+        Datum::Record(fields) => fields.get(1).and_then(Datum::as_oid),
+        _ => None,
+    };
+    for oid in rows.iter().filter_map(relation) {
+        lock_relation(cx, oid, LockMode::AccessShare)?;
+    }
+    let latest = crate::utility::latest_catalog(cx)?;
+    Ok(rows.into_iter().filter(|row| relation(row).is_some_and(|oid| latest.relation(oid).is_some())).collect())
 }
 
 fn wait_for(cx: &mut ExecContext, snap: &CatalogSnapshot, oid: Oid, mode: LockMode) -> Result<()> {
@@ -44,11 +59,21 @@ pub(crate) fn lock_drop_targets(cx: &mut ExecContext, kind: DropKind, targets: &
         let Some(class) = env.lookup_class(target.schema.as_deref(), &target.name)? else { continue };
         let oid = pgarbor_catalog::ddl::drop_stmt::check_drop_relation_kind(env.snapshot(), kind, class, &target.name)?;
         if !matches!(class, ClassRef::SystemIndex(_)) {
-            // DROP INDEX locks the table first (PG `RangeVarCallbackForDropRelation`).
-            if let Some(table) = env.snapshot().index(oid).map(|i| i.table) {
-                lock_relation(cx, table, LockMode::AccessExclusive)?;
+            // DROP INDEX locks the table first, and the drop of a partition its parent, whose list of
+            // partitions changes (PG `RangeVarCallbackForDropRelation`).
+            let indexed = env.snapshot().index(oid).map(|i| i.table);
+            let parent = env.snapshot().relation(oid).and_then(|r| r.partition_of.as_ref()).map(|(p, _)| *p);
+            for first in indexed.into_iter().chain(parent) {
+                lock_relation(cx, first, LockMode::AccessExclusive)?;
             }
             lock_relation(cx, oid, LockMode::AccessExclusive)?;
+            // The index goes from every partition too. The tables come before their indexes, as in every
+            // other statement, or the two could wait for each other.
+            if let Some(table) = indexed.filter(|_| env.snapshot().is_partitioned(oid)) {
+                for member in env.snapshot().inheritance_tree(table).into_iter().skip(1) {
+                    lock_relation(cx, member, LockMode::AccessExclusive)?;
+                }
+            }
         }
     }
     Ok(())
@@ -60,14 +85,43 @@ pub(crate) fn lock_dropped(cx: &mut ExecContext, before: &CatalogSnapshot, dropp
     for address in dropped {
         if address.class == ObjClass::Relation && address.sub_id == 0 {
             wait_for(cx, before, address.oid, LockMode::AccessExclusive)?;
+            // The default partition takes over the rows of a partition that goes (PG
+            // `heap_drop_with_catalog`).
+            let Some((parent, _)) = before.relation(address.oid).and_then(|r| r.partition_of.as_ref()) else { continue };
+            wait_for(cx, before, *parent, LockMode::AccessExclusive)?;
+            if let Some(default) = default_partition(before, *parent)? {
+                wait_for(cx, before, default, LockMode::AccessExclusive)?;
+            }
         }
     }
     Ok(())
 }
 
-/// `CREATE TABLE`: its inheritance parents (SHARE UPDATE EXCLUSIVE) and the tables its foreign keys
-/// reference (SHARE ROW EXCLUSIVE). OIDs that stand for the new table itself are not relations yet.
+/// The default partition of `parent`.
+pub(crate) fn default_partition(snap: &CatalogSnapshot, parent: Oid) -> Result<Option<Oid>> {
+    let partitions = pgarbor_catalog::partition::partitions_of(snap, parent)?;
+    Ok(partitions.into_iter().find(|(_, bound)| bound.is_default()).map(|(oid, _)| oid))
+}
+
+/// Lock the default partition of `parent` and all below it before the bounds of the others change,
+/// because it takes the rows they leave.
+fn lock_default_partition(cx: &mut ExecContext, parent: Oid) -> Result<()> {
+    let env = cx.se.env.clone();
+    let Some(default) = default_partition(env.snapshot(), parent)? else { return Ok(()) };
+    for member in env.snapshot().inheritance_tree(default) {
+        lock_relation(cx, member, LockMode::AccessExclusive)?;
+    }
+    Ok(())
+}
+
+/// `CREATE TABLE`: its inheritance parents (SHARE UPDATE EXCLUSIVE), or the table it is a partition of
+/// with the default partition (ACCESS EXCLUSIVE), and the tables its foreign keys reference (SHARE ROW
+/// EXCLUSIVE). OIDs that stand for the new table itself are not relations yet.
 pub(crate) fn lock_create_table(cx: &mut ExecContext, spec: &CreateTableSpec) -> Result<()> {
+    if let Some(of) = &spec.extra.partition_of {
+        lock_relation(cx, of.parent, LockMode::AccessExclusive)?;
+        lock_default_partition(cx, of.parent)?;
+    }
     for &parent in &spec.inherits {
         lock_relation(cx, parent, LockMode::ShareUpdateExclusive)?;
     }
@@ -81,6 +135,26 @@ pub(crate) fn lock_create_table(cx: &mut ExecContext, spec: &CreateTableSpec) ->
     Ok(())
 }
 
+/// ATTACH PARTITION clones onto the new partition the foreign keys declared on `table` or above it,
+/// and those referencing it. PG locks the table at the other end of each, and its partitions, in
+/// SHARE ROW EXCLUSIVE mode.
+fn lock_cloned_key_tables(cx: &mut ExecContext, table: Oid) -> Result<()> {
+    let env = cx.se.env.clone();
+    let snapshot = env.snapshot();
+    let mut others = Vec::new();
+    for owner in std::iter::once(table).chain(snapshot.partition_ancestors(table)) {
+        for c in snapshot.constraints_of(owner) {
+            if let Some(fk) = c.fk.as_ref().filter(|_| c.kind == ConstraintKind::ForeignKey) {
+                others.extend(snapshot.inheritance_tree(fk.ref_table));
+            }
+        }
+        for c in snapshot.foreign_keys_referencing(owner) {
+            others.extend(snapshot.inheritance_tree(c.table));
+        }
+    }
+    others.into_iter().try_for_each(|other| lock_relation(cx, other, LockMode::ShareRowExclusive))
+}
+
 /// PG `AlterTableGetLockLevel` for one command.
 fn command_mode(cmd: &AlterTableCmd) -> LockMode {
     match cmd {
@@ -92,8 +166,14 @@ fn command_mode(cmd: &AlterTableCmd) -> LockMode {
         | AlterTableCmd::ValidateConstraint { .. }
         | AlterTableCmd::ClusterOn { .. }
         | AlterTableCmd::AttachPartition { .. }
+        | AlterTableCmd::DetachPartition { mode: DetachMode::Concurrently | DetachMode::Finalize, .. }
         | AlterTableCmd::AttachIndexPartition { .. } => LockMode::ShareUpdateExclusive,
+        // Bound for another table: the constraint that a concurrent detach leaves on the partition.
+        AlterTableCmd::OnTypedTable { cmd, .. } if matches!(**cmd, AlterTableCmd::AddConstraint(_)) => {
+            LockMode::ShareUpdateExclusive
+        }
         AlterTableCmd::EnableTrigger { .. } => LockMode::ShareRowExclusive,
+        AlterTableCmd::SetRuleEnabled { .. } => LockMode::AccessExclusive,
         AlterTableCmd::AddConstraint(spec) if matches!(spec.kind, ConstraintSpecKind::ForeignKey { .. }) => {
             LockMode::ShareRowExclusive
         }
@@ -136,6 +216,7 @@ fn recurses(snapshot: &CatalogSnapshot, table: Oid, cmd: &AlterTableCmd) -> bool
         AlterTableCmd::AddIdentity { .. } | AlterTableCmd::DropIdentity { .. } => partitioned,
         AlterTableCmd::SetIdentity { kind, .. } => partitioned && kind.is_some(),
         AlterTableCmd::EnableTrigger { .. } => partitioned,
+        AlterTableCmd::SetRuleEnabled { .. } => partitioned,
         AlterTableCmd::DropConstraint { name, .. } => constraint(name).is_some_and(|c| partitioned || inherited(c)),
         AlterTableCmd::RenameConstraint { old, .. } => constraint(old).is_some_and(inherited),
         AlterTableCmd::ValidateConstraint { name } => constraint(name).is_some_and(|c| !c.validated && inherited(c)),
@@ -147,6 +228,7 @@ fn recurses(snapshot: &CatalogSnapshot, table: Oid, cmd: &AlterTableCmd) -> bool
         | AlterTableCmd::SetTablespace(_)
         | AlterTableCmd::ReplicaIdentity(_)
         | AlterTableCmd::Inherit { .. }
+        | AlterTableCmd::OfType(_)
         | AlterTableCmd::AttachPartition { .. }
         | AlterTableCmd::AttachIndexPartition { .. }
         | AlterTableCmd::DetachPartition { .. }
@@ -156,15 +238,64 @@ fn recurses(snapshot: &CatalogSnapshot, table: Oid, cmd: &AlterTableCmd) -> bool
     }
 }
 
+/// The tables with a foreign key to partitioned table `parent` or one above it.
+fn referencing_tables(snap: &CatalogSnapshot, parent: Oid) -> Vec<Oid> {
+    let line = std::iter::once(parent).chain(snap.partition_ancestors(parent));
+    let keys = line.flat_map(|referenced| snap.foreign_keys_referencing(referenced));
+    keys.filter(|k| k.kind == ConstraintKind::ForeignKey && k.parent == 0).map(|k| k.table).collect()
+}
+
+/// DETACH PARTITION: writers of the partition may go on while CONCURRENTLY marks it. Tables with a
+/// foreign key to the partitioned table keep their rows until the check that none refers to the partition
+/// is committed (PG `ATDetachCheckNoForeignKeyRefs`).
+fn lock_detach(cx: &mut ExecContext, parent: Oid, partition: Oid, mode: DetachMode) -> Result<()> {
+    if mode == DetachMode::Plain {
+        // Its rows still fit when it takes more, so what is below it is not read.
+        if let Some(default) = default_partition(cx.se.env.clone().snapshot(), parent)? {
+            lock_relation(cx, default, LockMode::AccessExclusive)?;
+        }
+    }
+    let own = if mode == DetachMode::Concurrently { LockMode::ShareUpdateExclusive } else { LockMode::AccessExclusive };
+    lock_relation(cx, partition, own)?;
+    if mode != DetachMode::Finalize {
+        for table in referencing_tables(cx.se.env.clone().snapshot(), parent) {
+            lock_relation(cx, table, LockMode::Share)?;
+        }
+    }
+    if mode == DetachMode::Concurrently { Ok(()) } else { lock_removed_references(cx, parent) }
+}
+
+/// A partition that leaves `parent` for good takes a part of each foreign key to it with it: a change of the
+/// tables that have the key (PG `RemoveConstraintById`).
+pub(crate) fn lock_removed_references(cx: &mut ExecContext, parent: Oid) -> Result<()> {
+    for table in referencing_tables(cx.se.env.clone().snapshot(), parent) {
+        lock_relation(cx, table, LockMode::AccessExclusive)?;
+    }
+    Ok(())
+}
+
 /// `ALTER TABLE`: the strongest level of its commands, on the table and, when one of them recurses
 /// (and not `ONLY`), on every inheritance descendant.
 pub(crate) fn lock_alter_table(cx: &mut ExecContext, table: Oid, commands: &[AlterTableCmd], only: bool) -> Result<()> {
-    let Some(mode) = commands.iter().map(command_mode).max_by_key(|m| level(*m)) else { return Ok(()) };
+    // A view's options change what its query means (PG `AlterTableGetRelOptionsLockLevel`).
+    let view = cx.se.env.snapshot().relation(table).is_some_and(|r| r.kind == RelKind::View);
+    let mode_of = |cmd: &AlterTableCmd| match cmd {
+        AlterTableCmd::SetOptions { .. } if view => LockMode::AccessExclusive,
+        _ => command_mode(cmd),
+    };
+    let Some(mode) = commands.iter().map(mode_of).max_by_key(|m| level(*m)) else { return Ok(()) };
     lock_relation(cx, table, mode)?;
     // Adding a foreign key also locks the referenced table against writers.
     for cmd in commands {
         if let AlterTableCmd::AttachPartition { child, .. } = cmd {
-            lock_relation(cx, *child, LockMode::AccessExclusive)?;
+            lock_default_partition(cx, table)?;
+            for member in cx.se.env.clone().snapshot().inheritance_tree(*child) {
+                lock_relation(cx, member, LockMode::AccessExclusive)?;
+            }
+            lock_cloned_key_tables(cx, table)?;
+        }
+        if let AlterTableCmd::DetachPartition { partition, mode } = cmd {
+            lock_detach(cx, table, *partition, *mode)?;
         }
         let AlterTableCmd::AddConstraint(spec) = cmd else { continue };
         if let ConstraintSpecKind::ForeignKey { ref_table, .. } = &spec.kind {

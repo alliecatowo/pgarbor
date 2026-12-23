@@ -27,6 +27,11 @@ pub struct CatalogEnv {
     check_function_bodies: bool,
     /// The `icu_validation_level` GUC; `None` = `disabled`.
     icu_validation_level: Option<Severity>,
+    /// `plpgsql.extra_errors` and `plpgsql.extra_warnings` as bits (`CatalogEnv::XCHECK_*`).
+    plpgsql_extra_errors: u8,
+    plpgsql_extra_warnings: u8,
+    /// The output GUCs (DateStyle, TimeZone, ...) that printed definitions re-bind and print with.
+    io_config: pgarbor_types::IoConfig,
     /// Non-empty while re-binding stored text (`stored_names`).
     pub(crate) stored: crate::stored_names::NameFrames,
     /// Conversions recorded by the stored expressions being re-bound, innermost last.
@@ -125,15 +130,22 @@ impl CatalogEnv {
         self.branch_catalogs.as_ref()
     }
 
+    /// What stored text sees: it was written under an empty search_path, where the session's temporary relations are
+    /// still visible without their schema.
+    fn stored_search_path(temp_namespace: Option<Oid>) -> ResolvedSearchPath {
+        let catalog = crate::builtin::PG_CATALOG_NAMESPACE;
+        ResolvedSearchPath {
+            explicit: Vec::new(),
+            effective: vec![catalog],
+            effective_for_relations: temp_namespace.into_iter().chain([catalog]).collect(),
+            creation_namespace: None,
+            temp_namespace,
+        }
+    }
+
     /// Build from an already resolved path (session_user = current_user, database = 5).
     pub fn with_resolved(snapshot: CatalogSnapshot, path: ResolvedSearchPath, current_user: Oid) -> CatalogEnv {
-        let stored_path = ResolvedSearchPath {
-            explicit: Vec::new(),
-            effective: vec![crate::builtin::PG_CATALOG_NAMESPACE],
-            effective_for_relations: vec![crate::builtin::PG_CATALOG_NAMESPACE],
-            creation_namespace: None,
-            temp_namespace: path.temp_namespace,
-        };
+        let stored_path = Self::stored_search_path(path.temp_namespace);
         CatalogEnv {
             snapshot,
             setting: None,
@@ -145,6 +157,9 @@ impl CatalogEnv {
             row_security: true,
             check_function_bodies: true,
             icu_validation_level: Some(Severity::Warning),
+            plpgsql_extra_errors: 0,
+            plpgsql_extra_warnings: 0,
+            io_config: pgarbor_types::IoConfig::default(),
             stored: Default::default(),
             stored_casts: Default::default(),
             pending: Default::default(),
@@ -197,12 +212,28 @@ impl CatalogEnv {
     /// Same env for the session whose temporary namespace is `temp` (the namespace need not exist
     /// yet); `path` is the setting this env was resolved from.
     pub fn with_temp_namespace(mut self, temp: Oid, path: &SearchPath) -> Result<CatalogEnv> {
-        self.stored_path = Arc::new(ResolvedSearchPath { temp_namespace: Some(temp), ..(*self.stored_path).clone() });
+        // Stored text writes a temporary relation without a schema, as one that is always in sight.
+        self.stored_path = Arc::new(ResolvedSearchPath {
+            temp_namespace: Some(temp),
+            effective_for_relations: vec![temp, crate::builtin::PG_CATALOG_NAMESPACE],
+            ..(*self.stored_path).clone()
+        });
         self.path = Arc::new(ResolvedSearchPath { temp_namespace: Some(temp), ..(*self.path).clone() });
         Ok(self.with_setting(path))
     }
 
     /// The session's temporary namespace, when it has been created.
+    /// `tables` without the temporary tables of other sessions, which no statement reads through
+    /// their permanent parents (PG `RELATION_IS_OTHER_TEMP` in `expand_inherited_rtentry`).
+    pub fn without_other_temp(&self, mut tables: Vec<Oid>) -> Vec<Oid> {
+        let own = self.path.temp_namespace;
+        tables.retain(|oid| {
+            self.snapshot.relation(*oid).is_none_or(|r| {
+                r.persistence != crate::model::Persistence::Temp || Some(r.namespace) == own
+            })
+        });
+        tables
+    }
     pub fn existing_temp_namespace(&self) -> Option<Oid> {
         self.path.temp_namespace.filter(|t| self.snapshot.namespace(*t).is_some())
     }
@@ -220,6 +251,40 @@ impl CatalogEnv {
         // The owner of the database holds the privileges of `pg_database_owner`.
         self.resolve_path();
         self
+    }
+
+    /// PL/pgSQL extra checks PG `plpgsql_extra_errors` / `plpgsql_extra_warnings` name (bits of the consts).
+    pub const XCHECK_SHADOWVAR: u8 = 1 << 1;
+    pub const XCHECK_TOOMANYROWS: u8 = 1 << 2;
+    pub const XCHECK_STRICTMULTIASSIGNMENT: u8 = 1 << 3;
+
+    /// Same env with the `plpgsql.extra_errors` and `plpgsql.extra_warnings` checks.
+    pub fn with_plpgsql_extra_checks(mut self, errors: u8, warnings: u8) -> CatalogEnv {
+        self.plpgsql_extra_errors = errors;
+        self.plpgsql_extra_warnings = warnings;
+        self
+    }
+
+    /// The checks of `plpgsql.extra_errors` (raised as errors).
+    pub fn plpgsql_extra_errors(&self) -> u8 {
+        self.plpgsql_extra_errors
+    }
+
+    /// The checks of `plpgsql.extra_warnings` (raised as warnings).
+    pub fn plpgsql_extra_warnings(&self) -> u8 {
+        self.plpgsql_extra_warnings
+    }
+
+    /// The session's output settings: a definition printed for this environment is bound and printed
+    /// with them (PG prints a stored parse tree through the reading session's output functions).
+    pub fn with_io_config(mut self, io: pgarbor_types::IoConfig) -> CatalogEnv {
+        self.io_config = io;
+        self
+    }
+
+    /// The output settings of [`CatalogEnv::with_io_config`].
+    pub fn io_config(&self) -> &pgarbor_types::IoConfig {
+        &self.io_config
     }
 
     /// Same env with the `icu_validation_level` setting (`None` = `disabled`).

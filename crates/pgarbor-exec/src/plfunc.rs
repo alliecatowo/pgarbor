@@ -138,7 +138,7 @@ pub fn call_user_function_shaped(
     const_args: bool,
 ) -> Result<CallOutput> {
     let f = lookup(cx, oid)?;
-    crate::perm::require_function_privilege(&cx.se, &f)?;
+    crate::perm::require_call(cx, &f)?;
     call_checked_function(cx, f, args, arg_types, result_type, want_set, const_args)
 }
 
@@ -235,11 +235,15 @@ pub(crate) fn with_function_context<T>(
     f: &Function,
     body: impl FnOnce(&mut ExecContext) -> Result<T>,
 ) -> Result<T> {
-    if !f.security_definer {
-        return with_proconfig(cx, f, body);
-    }
-    // A definer function may not change the role, by its SET clause either.
-    as_user(cx, f.owner, |cx| with_proconfig(cx, f, body))
+    let of_caller = std::mem::take(&mut cx.stmt.executable);
+    let out = if f.security_definer {
+        // A definer function may not change the role, by its SET clause either.
+        as_user(cx, f.owner, |cx| with_proconfig(cx, f, body))
+    } else {
+        with_proconfig(cx, f, body)
+    };
+    cx.stmt.executable = of_caller;
+    out
 }
 
 /// Run `body` as `user`, who may not change the role meanwhile (PG `SECURITY_LOCAL_USERID_CHANGE`).
@@ -363,6 +367,9 @@ impl PlVarHook for SqlFnHook {
     fn conflict(&self) -> PlConflict {
         PlConflict::UseColumn
     }
+    fn composite_params(&self) -> bool {
+        true
+    }
 }
 
 /// Input parameters (IN, INOUT, VARIADIC) of `f` in order with their names.
@@ -427,7 +434,9 @@ pub fn coerce_value(cx: &mut ExecContext, value: Datum, from: TypeId, to: TypeId
         return check_domain(cx, value, to);
     }
     if from.oid == to.oid && (to.typmod < 0 || from.typmod == to.typmod) {
-        return Ok(value);
+        // A variable of a domain type checks the domain's constraints on every assignment (PG
+        // `exec_cast_value`), even when the value already has that type.
+        return check_domain(cx, value, to);
     }
     if to.oid == oids::RECORD || to.oid == 0 || to.oid == oids::ANYELEMENT || from.oid == oids::UNKNOWN && to.oid == oids::TEXT {
         if let (Datum::Text(_), true) = (&value, from.oid == oids::UNKNOWN) {
@@ -543,8 +552,12 @@ pub fn call_sql_function(
         // Analysis errors of a single statement, and folding errors of an inlinable body, are raised while PG
         // inlines it into the caller's plan; run-time errors of an inlined expression carry no CONTEXT line.
         let in_statement = |e: PgError| sql_fn_context(e, f, i + 1, Some(&raw.text));
-        let analysis = |e: PgError| if early_analysis { body_error(e, f, Purpose::Inline) } else { in_statement(e) };
-        let step = (|| -> Result<spi::SpiResult> {
+        // Row security is applied by query rewrite, which inlining does not do, so what it refuses (42501)
+        // is reported by the statement that runs.
+        let analysis = |e: PgError| {
+            if early_analysis && e.sqlstate != SqlState::INSUFFICIENT_PRIVILEGE { body_error(e, f, Purpose::Inline) } else { in_statement(e) }
+        };
+        let mut run = |cx: &mut ExecContext| -> Result<spi::SpiResult> {
             let bound = {
                 // A SQL-standard body was analyzed when the function was created: it keeps the objects it
                 // named then, whatever the caller's search_path.
@@ -556,7 +569,7 @@ pub fn call_sql_function(
             };
             spi::lock_views(cx, &bound)?;
             check_sql_statement(f, &bound.statement).map_err(in_statement)?;
-            inline = early_analysis && inlinable_value(f, &bound.statement).is_some();
+            inline = early_analysis && inlinable_value(f, &bound.statement, Purpose::Inline).is_some();
             let ptypes = spi::merged_types(arg_types, &bound.param_types);
             let folded_args = (inline && const_args).then_some(args);
             let plan = spi::plan_custom(cx, &bound.statement, &ptypes, folded_args)
@@ -568,7 +581,8 @@ pub fn call_sql_function(
                     sql_fn_context(e, f, i + 1, Some(&raw.text))
                 }
             })
-        })();
+        };
+        let step = if f.volatility == FuncVolatility::Volatile { spi::in_own_snapshot(cx, run) } else { run(cx) };
         match step {
             Ok(r) => {
                 if i + 1 == n {
@@ -712,6 +726,20 @@ fn shape_result_row(
                     return crate::eval_cast::cast_value(cx, v, t, result_type, CastContext::Assignment);
                 }
             }
+            // A ROW(...) final column keeps its field types in its typmod: each field converts to the
+            // declared field by assignment, as PG coerces a ROW to the composite it is returned as.
+            if row.len() == 1 && fields.len() != 1 && t.oid == oids::RECORD {
+                let shape = pgarbor_types::anon_record::field_types(&cx.se.env, t);
+                if let (Datum::Record(inner), Some(src)) = (&row[0], shape) {
+                    if inner.len() == fields.len() && src.len() == fields.len() {
+                        let mut vals = Vec::with_capacity(fields.len());
+                        for ((v, src_t), (_, ft)) in inner.clone().into_iter().zip(src.iter()).zip(fields.iter()) {
+                            vals.push(coerce_value(cx, v, *src_t, *ft)?);
+                        }
+                        return Ok(Datum::Record(vals));
+                    }
+                }
+            }
             if row.len() == 1 && fields.len() != 1 {
                 if t.oid == result_type.oid || t.oid == oids::RECORD || matches!(row[0], Datum::Record(_) | Datum::Null) {
                     return Ok(row.pop().unwrap_or(Datum::Null));
@@ -734,6 +762,14 @@ fn shape_result_row(
             let mut vals = Vec::with_capacity(fields.len());
             for ((v, (_, ft)), ct) in row.into_iter().zip(fields.iter()).zip(col_types.iter()) {
                 vals.push(coerce_value(cx, v, *ct, *ft)?);
+            }
+            // A value of a named row type has a place for each attribute, the dropped ones too.
+            if let Some(desc) = cx.se.env.composite_fields(result_type.oid) {
+                let mut live = vals.into_iter();
+                vals = desc
+                    .iter()
+                    .map(|a| if a.dropped { Datum::Null } else { live.next().unwrap_or(Datum::Null) })
+                    .collect();
             }
             Ok(Datum::Record(vals))
         }

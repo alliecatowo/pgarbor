@@ -56,7 +56,7 @@ pub use pgarbor_types::text::format::quote_identifier;
 pub use pgarbor_exec::copy::{CopyChannel, MemChannel};
 pub use pgarbor_sql::ir::CopyDirection;
 pub use guc::{GucScope, GucSource, GucTable};
-pub use session::Session;
+pub use session::{NoticeSink, Session};
 pub use pgarbor_branches::{BranchRef, DiffBase};
 pub use pgarbor_catalog::diff::{render_diff, ChangeKind, SchemaChange};
 pub use types::{

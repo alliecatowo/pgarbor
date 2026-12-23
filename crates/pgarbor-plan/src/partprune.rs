@@ -1,0 +1,662 @@
+//! Which partitions of a table can have rows with given keys (PG `partprune.c` `get_matching_partitions`,
+//! `partbounds.c`). The planner asks with the constants of a query, the executor with values it knows when it runs:
+//! both follow the same [`PruneStep`]s over the same [`PartitionBounds`].
+use std::cmp::Ordering;
+use std::collections::BTreeSet;
+
+use pgarbor_catalog::model::Relation;
+use pgarbor_catalog::partition::{self, PartitionBound, RangeDatum, ResolvedBound};
+use pgarbor_catalog::{CatalogEnv, CatalogSnapshot};
+use pgarbor_common::{Oid, PgError, Result};
+use pgarbor_sql::ir::{BoundExpr, ExprKind};
+use pgarbor_types::{Datum, TypeId};
+
+/// Strategies of btree operator classes. Hash classes only have equality.
+pub const LESS: i16 = 1;
+pub const LESS_EQUAL: i16 = 2;
+pub const EQUAL: i16 = 3;
+pub const GREATER_EQUAL: i16 = 4;
+pub const GREATER: i16 = 5;
+
+/// One value that a step compares with a key column.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PruneValue {
+    pub expr: BoundExpr,
+    /// Support function to use: the comparison of the key's type with that of `expr`, or the function that hashes
+    /// `expr`. 0 is the comparison of two values of the key's own type.
+    pub proc: Oid,
+}
+
+/// What the executor needs to leave out subplans of an `Append` over a partitioned table (PG `PartitionPruneInfo`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PruneTree {
+    pub bounds: std::sync::Arc<PartitionBounds>,
+    /// Run once, when the plan starts: what they leave out is not part of the running plan.
+    pub start: Vec<PruneStep>,
+    /// Run at every start of the scan: what they leave out is not executed.
+    pub scan: Vec<PruneStep>,
+    /// Each partition the plan reads: its place in [`PartitionBounds::parts`] and what reads it.
+    pub members: Vec<(usize, PruneMember)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PruneMember {
+    /// The child of the `Append` with this number.
+    Child(usize),
+    /// A partitioned partition: its own partitions are children of the same `Append`.
+    Below(Box<PruneTree>),
+}
+
+impl PruneTree {
+    pub fn each_expr_mut(&mut self, f: &mut dyn FnMut(&mut BoundExpr) -> Result<()>) -> Result<()> {
+        for step in self.start.iter_mut().chain(self.scan.iter_mut()) {
+            for e in step.exprs_mut() {
+                f(e)?;
+            }
+        }
+        for (_, member) in &mut self.members {
+            if let PruneMember::Below(tree) = member {
+                tree.each_expr_mut(f)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn exprs<'a>(&'a self, out: &mut Vec<&'a BoundExpr>) {
+        out.extend(self.start.iter().chain(&self.scan).flat_map(PruneStep::exprs));
+        for (_, member) in &self.members {
+            if let PruneMember::Below(tree) = member {
+                tree.exprs(out);
+            }
+        }
+    }
+
+    /// Whether any level has steps of the given kind.
+    /// The sub-plans without arguments that the steps read.
+    pub(crate) fn init_plans(&self, out: &mut Vec<u32>) {
+        for e in self.start.iter().chain(&self.scan).flat_map(PruneStep::exprs) {
+            e.walk(&mut |x| {
+                if let ExprKind::SubPlan(sp) = &x.kind {
+                    if sp.args.is_empty() && sp.test.is_none() {
+                        out.push(sp.plan_id);
+                    }
+                }
+                true
+            });
+        }
+        for (_, member) in &self.members {
+            if let PruneMember::Below(tree) = member {
+                tree.init_plans(out);
+            }
+        }
+    }
+
+    pub fn any_steps(&self, start: bool) -> bool {
+        let own = if start { &self.start } else { &self.scan };
+        !own.is_empty() || self.members.iter().any(|(_, m)| matches!(m, PruneMember::Below(t) if t.any_steps(start)))
+    }
+
+    /// The children that can have rows, by the start steps or else the scan steps.
+    pub fn matching(&self, env: &CatalogEnv, start: bool, calls: &mut dyn PruneCalls, out: &mut BTreeSet<usize>) -> Result<()> {
+        let steps = if start { &self.start } else { &self.scan };
+        let found = if steps.is_empty() { None } else { Some(self.bounds.matching(env, steps, calls)?) };
+        for (place, member) in &self.members {
+            if found.as_ref().is_some_and(|f| !f.contains(place)) {
+                continue;
+            }
+            match member {
+                PruneMember::Child(i) => {
+                    out.insert(*i);
+                }
+                PruneMember::Below(tree) => tree.matching(env, start, calls, out)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Forget the start steps and the children not in `kept`, and number the others anew.
+    pub fn keep(&mut self, kept: &BTreeSet<usize>) {
+        self.start.clear();
+        self.members.retain_mut(|(_, member)| match member {
+            PruneMember::Child(i) => {
+                let at = kept.range(..*i).count();
+                let stays = kept.contains(i);
+                *i = at;
+                stays
+            }
+            PruneMember::Below(tree) => {
+                tree.keep(kept);
+                true
+            }
+        });
+    }
+}
+
+/// One step of finding partitions. The result of the last one counts.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub enum PruneStep {
+    /// The partitions with keys that compare like this with `values`, which belong to the first key columns, in order.
+    /// Those in `nulls` (hash partitions) are NULL and have no value.
+    Compare {
+        /// `None` is `<>`, or no comparison at all if there are no values: all keys that are not NULL.
+        strategy: Option<i16>,
+        values: Vec<PruneValue>,
+        nulls: Vec<usize>,
+    },
+    /// The partitions that any or all of these earlier steps found. None at all stand for every partition.
+    Combine { any: bool, of: Vec<usize> },
+}
+
+impl PruneStep {
+    pub fn exprs(&self) -> impl Iterator<Item = &BoundExpr> {
+        let values: &[PruneValue] = match self {
+            PruneStep::Compare { values, .. } => values,
+            PruneStep::Combine { .. } => &[],
+        };
+        values.iter().map(|v| &v.expr)
+    }
+    pub fn exprs_mut(&mut self) -> impl Iterator<Item = &mut BoundExpr> {
+        let values: &mut [PruneValue] = match self {
+            PruneStep::Compare { values, .. } => values,
+            PruneStep::Combine { .. } => &mut [],
+        };
+        values.iter_mut().map(|v| &mut v.expr)
+    }
+}
+
+/// How a step gets at values and support functions.
+pub trait PruneCalls {
+    fn value(&mut self, e: &BoundExpr) -> Result<Datum>;
+    /// Call support function `proc`, which takes no NULL.
+    fn call(&mut self, proc: Oid, collation: Oid, args: [(Datum, TypeId); 2], result: TypeId) -> Result<Datum>;
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Bounds {
+    /// Every value in order with the partition that takes it.
+    List(Vec<(Datum, usize)>),
+    /// Every different bound in order; `owners[i]` takes the keys below `bounds[i]`, down to the bound before it. The last
+    /// owner is that of the keys above all bounds: none.
+    Range { bounds: Vec<Vec<RangeDatum>>, owners: Vec<Option<usize>> },
+    /// The partition of each remainder of the greatest modulus.
+    Hash(Vec<Option<usize>>),
+}
+
+/// The bounds of all partitions of a table (PG `PartitionBoundInfo`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PartitionBounds {
+    /// The partitions in the order of PG's partition descriptor.
+    pub parts: Vec<Oid>,
+    /// The partition that takes the keys no other one does.
+    pub default: Option<usize>,
+    /// The list partition that takes NULL.
+    null: Option<usize>,
+    keys: Vec<(TypeId, Oid)>,
+    bounds: Bounds,
+}
+
+/// Where the keys looked for may be: positions in the arrays of [`Bounds`], and the partitions for the other keys.
+#[derive(Clone, Debug, Default)]
+struct Found {
+    at: BTreeSet<usize>,
+    null: bool,
+    default: bool,
+}
+
+/// What a search among the bounds is for.
+struct Lookup<'v> {
+    strategy: Option<i16>,
+    values: &'v [(Datum, TypeId, Oid)],
+}
+
+impl PartitionBounds {
+    /// The partitions of several tables that can have equal keys, in the order of their keys: for each such set the
+    /// place of each table's partition, if it has one. `None` if the tables do not divide the keys in a way that lets
+    /// their partitions be joined by pairs (PG `partition_bounds_merge`).
+    pub(crate) fn merge(env: &CatalogEnv, tables: &[&PartitionBounds]) -> Result<Option<Vec<Vec<Option<usize>>>>> {
+        let Some(first) = tables.first() else { return Ok(None) };
+        if tables.iter().all(|t| first.same_as(t)) {
+            return Ok(Some((0..first.parts.len()).map(|place| vec![Some(place); tables.len()]).collect()));
+        }
+        // What default partitions and remainders take depends on the other partitions: only equal bounds are paired.
+        let alike = |t: &&PartitionBounds| {
+            t.default.is_none() && t.keys == first.keys && std::mem::discriminant(&t.bounds) == std::mem::discriminant(&first.bounds)
+        };
+        if !tables.iter().all(alike) || matches!(first.bounds, Bounds::Hash(_)) {
+            return Ok(None);
+        }
+        let parts: Vec<(usize, usize)> = tables.iter().enumerate().flat_map(|(t, b)| (0..b.parts.len()).map(move |p| (t, p))).collect();
+        let mut set: Vec<usize> = (0..parts.len()).collect();
+        for (i, &(t, p)) in parts.iter().enumerate() {
+            for (j, &(u, q)) in parts.iter().enumerate().take(i) {
+                if t != u && tables[t].overlaps(env, p, tables[u], q)? {
+                    let (from, to) = (set[i], set[j]);
+                    set.iter_mut().filter(|s| **s == from).for_each(|s| *s = to);
+                }
+            }
+        }
+        let mut groups: Vec<(Vec<Option<usize>>, (usize, usize))> = Vec::new();
+        let mut done = Vec::new();
+        for (i, &(t, p)) in parts.iter().enumerate() {
+            if done.contains(&set[i]) {
+                continue;
+            }
+            done.push(set[i]);
+            let mut group = vec![None; tables.len()];
+            let mut least = (t, p);
+            for (j, &(u, q)) in parts.iter().enumerate() {
+                if set[j] != set[i] {
+                    continue;
+                }
+                if group[u].replace(q).is_some() {
+                    return Ok(None);
+                }
+                if tables[u].before(env, q, tables[least.0], least.1)? {
+                    least = (u, q);
+                }
+            }
+            groups.push((group, least));
+        }
+        let mut out: Vec<(Vec<Option<usize>>, (usize, usize))> = Vec::with_capacity(groups.len());
+        for (group, (t, p)) in groups {
+            let mut at = out.len();
+            while at > 0 && tables[t].before(env, p, tables[out[at - 1].1 .0], out[at - 1].1 .1)? {
+                at -= 1;
+            }
+            out.insert(at, (group, (t, p)));
+        }
+        Ok(Some(out.into_iter().map(|(group, _)| group).collect()))
+    }
+
+    /// The range of partition `place`, from its first bound up to the one it ends before.
+    fn range(&self, place: usize) -> Option<(&[RangeDatum], &[RangeDatum])> {
+        let Bounds::Range { bounds, owners } = &self.bounds else { return None };
+        let end = owners.iter().position(|o| *o == Some(place))?;
+        Some((bounds.get(end.checked_sub(1)?)?, bounds.get(end)?))
+    }
+
+    /// The least value of list partition `place`.
+    fn least(&self, place: usize) -> Option<&Datum> {
+        let Bounds::List(values) = &self.bounds else { return None };
+        values.iter().find(|v| v.1 == place).map(|v| &v.0)
+    }
+
+    fn overlaps(&self, env: &CatalogEnv, place: usize, other: &PartitionBounds, at: usize) -> Result<bool> {
+        if let (Some(a), Some(b)) = (self.range(place), other.range(at)) {
+            return Ok(partition::cmp_bounds(env, &self.keys, a.0, b.1)?.is_lt() && partition::cmp_bounds(env, &self.keys, b.0, a.1)?.is_lt());
+        }
+        if self.null == Some(place) && other.null == Some(at) {
+            return Ok(true);
+        }
+        let (Bounds::List(a), Bounds::List(b)) = (&self.bounds, &other.bounds) else { return Ok(false) };
+        for x in a.iter().filter(|v| v.1 == place) {
+            for y in b.iter().filter(|v| v.1 == at) {
+                if partition::cmp_key(env, &self.keys, 0, &x.0, &y.0)?.is_eq() {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether the keys of partition `place` begin before those of partition `at` of `other`. NULL comes last.
+    fn before(&self, env: &CatalogEnv, place: usize, other: &PartitionBounds, at: usize) -> Result<bool> {
+        if let (Some(a), Some(b)) = (self.range(place), other.range(at)) {
+            return Ok(partition::cmp_bounds(env, &self.keys, a.0, b.0)?.is_lt());
+        }
+        Ok(match (self.least(place), other.least(at)) {
+            (Some(a), Some(b)) => partition::cmp_key(env, &self.keys, 0, a, b)?.is_lt(),
+            (a, b) => a.is_some() && b.is_none(),
+        })
+    }
+
+    /// Whether the partition in each place takes the same keys in both.
+    pub(crate) fn same_as(&self, other: &PartitionBounds) -> bool {
+        self.parts.len() == other.parts.len()
+            && self.default == other.default
+            && self.null == other.null
+            && self.keys == other.keys
+            && self.bounds == other.bounds
+    }
+
+    pub fn of(env: &CatalogEnv, snap: &CatalogSnapshot, rel: &Relation) -> Result<PartitionBounds> {
+        let keys = partition::key_orders(env, rel);
+        let types: Vec<TypeId> = keys.iter().map(|k| k.0).collect();
+        let mut parts = Vec::new();
+        let mut resolved = Vec::new();
+        for child in snap.ordered_children(rel.oid) {
+            let Some((_, text)) = snap.relation(child).and_then(|r| r.partition_of.as_ref()) else { continue };
+            parts.push(child);
+            resolved.push(PartitionBound::parse(text)?.resolve(env, &types)?);
+        }
+        let default = resolved.iter().position(|b| matches!(b, ResolvedBound::Default));
+        let mut null = None;
+        let strategy = rel.partition_key.as_ref().map_or(b'r', |key| key.strategy);
+        let bounds = match strategy {
+            b'l' => {
+                let mut values: Vec<(Datum, usize)> = Vec::new();
+                for (i, bound) in resolved.iter().enumerate() {
+                    let ResolvedBound::List(list) = bound else { continue };
+                    for v in list {
+                        if v.is_null() {
+                            null = Some(i);
+                        } else {
+                            values.push((v.clone(), i));
+                        }
+                    }
+                }
+                sort(&mut values, |a, b| partition::cmp_key(env, &keys, 0, &a.0, &b.0))?;
+                Bounds::List(values)
+            }
+            b'h' => {
+                let modulus = |b: &ResolvedBound| match b {
+                    ResolvedBound::Hash { modulus, remainder } => {
+                        Some((usize::try_from(*modulus).ok().filter(|m| *m > 0)?, usize::try_from(*remainder).ok()?))
+                    }
+                    _ => None,
+                };
+                let greatest = resolved.iter().filter_map(modulus).map(|(m, _)| m).max().unwrap_or(0);
+                let mut owners = vec![None; greatest];
+                for (i, bound) in resolved.iter().enumerate() {
+                    let Some((modulus, remainder)) = modulus(bound) else { continue };
+                    owners.iter_mut().skip(remainder).step_by(modulus).for_each(|owner| *owner = Some(i));
+                }
+                Bounds::Hash(owners)
+            }
+            _ => {
+                let mut ends: Vec<(Vec<RangeDatum>, Option<usize>)> = Vec::new();
+                for (i, bound) in resolved.iter().enumerate() {
+                    let ResolvedBound::Range { lower, upper } = bound else { continue };
+                    ends.push((lower.clone(), None));
+                    ends.push((upper.clone(), Some(i)));
+                }
+                // Where one partition ends and the next begins, the end comes first and stands for both.
+                sort(&mut ends, |a, b| Ok(partition::cmp_bounds(env, &keys, &a.0, &b.0)?.then(b.1.is_some().cmp(&a.1.is_some()))))?;
+                let (mut bounds, mut owners): (Vec<Vec<RangeDatum>>, Vec<Option<usize>>) = (Vec::new(), Vec::new());
+                for (bound, owner) in ends {
+                    if let Some(last) = bounds.last() {
+                        if partition::cmp_bounds(env, &keys, last, &bound)? == Ordering::Equal {
+                            continue;
+                        }
+                    }
+                    bounds.push(bound);
+                    owners.push(owner);
+                }
+                owners.push(None);
+                Bounds::Range { bounds, owners }
+            }
+        };
+        Ok(PartitionBounds { parts, default, null, keys, bounds })
+    }
+
+    /// The partitions, by their place in `parts`, that `steps` leave.
+    pub fn matching(&self, env: &CatalogEnv, steps: &[PruneStep], calls: &mut dyn PruneCalls) -> Result<BTreeSet<usize>> {
+        let mut results: Vec<Found> = Vec::with_capacity(steps.len());
+        for step in steps {
+            let found = match step {
+                PruneStep::Compare { strategy, values, nulls } => self.compare(env, *strategy, values, nulls, calls)?,
+                PruneStep::Combine { of, .. } if of.is_empty() => {
+                    Found { at: (0..self.len()).collect(), null: self.null.is_some(), default: self.default.is_some() }
+                }
+                PruneStep::Combine { any, of } => {
+                    let mut found = of.iter().map(|i| results.get(*i).ok_or_else(|| PgError::internal("invalid pruning step reference")));
+                    let mut all = found.next().transpose()?.cloned().unwrap_or_default();
+                    for one in found {
+                        let one = one?;
+                        if *any {
+                            all.at.extend(&one.at);
+                            all.null |= one.null;
+                            all.default |= one.default;
+                        } else {
+                            all.at.retain(|i| one.at.contains(i));
+                            all.null &= one.null;
+                            all.default &= one.default;
+                        }
+                    }
+                    all
+                }
+            };
+            results.push(found);
+        }
+        let Some(found) = results.pop() else { return Ok((0..self.parts.len()).collect()) };
+        let mut out = BTreeSet::new();
+        let mut default = found.default;
+        for i in found.at {
+            let owner = match &self.bounds {
+                Bounds::List(values) => values.get(i).map(|v| v.1),
+                Bounds::Range { owners, .. } => {
+                    let owner = owners.get(i).copied().flatten();
+                    // The default partition has the keys between the bounds of the others.
+                    default |= owner.is_none();
+                    owner
+                }
+                Bounds::Hash(owners) => owners.get(i).copied().flatten(),
+            };
+            out.extend(owner);
+        }
+        out.extend(self.null.filter(|_| found.null));
+        out.extend(self.default.filter(|_| default));
+        Ok(out)
+    }
+
+    fn len(&self) -> usize {
+        match &self.bounds {
+            Bounds::List(values) => values.len(),
+            Bounds::Range { owners, .. } => owners.len(),
+            Bounds::Hash(owners) => owners.len(),
+        }
+    }
+
+    fn compare(&self, env: &CatalogEnv, strategy: Option<i16>, values: &[PruneValue], nulls: &[usize], calls: &mut dyn PruneCalls) -> Result<Found> {
+        let mut known = Vec::with_capacity(values.len());
+        for v in values {
+            let value = calls.value(&v.expr)?;
+            // Every operator here is strict.
+            if value.is_null() {
+                return Ok(Found::default());
+            }
+            known.push((value, v.expr.ty, v.proc));
+        }
+        let lookup = Lookup { strategy, values: &known };
+        match &self.bounds {
+            Bounds::Hash(owners) => self.with_hash(owners, &lookup, nulls, calls),
+            Bounds::List(list) => self.in_list(env, list, &lookup, !nulls.is_empty(), calls),
+            Bounds::Range { bounds, owners } => self.in_ranges(env, bounds, owners, &lookup, !nulls.is_empty(), calls),
+        }
+    }
+
+    fn with_hash(&self, owners: &[Option<usize>], lookup: &Lookup<'_>, nulls: &[usize], calls: &mut dyn PruneCalls) -> Result<Found> {
+        if lookup.values.len() + nulls.len() != self.keys.len() || owners.is_empty() {
+            return Ok(Found { at: (0..owners.len()).collect(), ..Found::default() });
+        }
+        let mut hash = 0u64;
+        let columns = self.keys.iter().enumerate().filter(|(i, _)| !nulls.contains(i));
+        for ((_, (_, collation)), (value, ty, proc)) in columns.zip(lookup.values) {
+            let seed = Datum::Int8(partition::HASH_PARTITION_SEED as i64);
+            let Datum::Int8(h) = calls.call(*proc, *collation, [(value.clone(), *ty), (seed, TypeId::INT8)], TypeId::INT8)? else {
+                return Err(PgError::internal("extended hash function did not return bigint"));
+            };
+            hash = partition::hash_combine64(hash, h as u64);
+        }
+        Ok(Found { at: BTreeSet::from([(hash % owners.len() as u64) as usize]), ..Found::default() })
+    }
+
+    /// `bound`, a value of key column `i`, against the value to look for.
+    fn against(&self, env: &CatalogEnv, i: usize, bound: &Datum, value: &(Datum, TypeId, Oid), calls: &mut dyn PruneCalls) -> Result<Ordering> {
+        let (value, ty, proc) = value;
+        if *proc == 0 {
+            return partition::cmp_key(env, &self.keys, i, bound, value);
+        }
+        let (key, collation) = self.keys.get(i).copied().unwrap_or((TypeId::TEXT, 0));
+        match calls.call(*proc, collation, [(bound.clone(), key), (value.clone(), *ty)], TypeId::INT4)? {
+            Datum::Int4(n) => Ok(n.cmp(&0)),
+            _ => Err(PgError::internal("comparison function did not return integer")),
+        }
+    }
+
+    fn in_list(&self, env: &CatalogEnv, list: &[(Datum, usize)], lookup: &Lookup<'_>, null: bool, calls: &mut dyn PruneCalls) -> Result<Found> {
+        let default = self.default.is_some();
+        if null {
+            return Ok(Found { null: self.null.is_some(), default: self.null.is_none() && default, ..Found::default() });
+        }
+        if list.is_empty() {
+            return Ok(Found { default, ..Found::default() });
+        }
+        let Some(value) = lookup.values.first() else {
+            return Ok(Found { at: (0..list.len()).collect(), default, null: false });
+        };
+        let (last, same) = last_not_above(list.len(), |i| self.against(env, 0, &list[i].0, value, calls))?;
+        let at: BTreeSet<usize> = match lookup.strategy {
+            None => {
+                let mut at: BTreeSet<usize> = (0..list.len()).collect();
+                if let Some(i) = last.filter(|_| same) {
+                    at.remove(&i);
+                }
+                at
+            }
+            Some(EQUAL) => {
+                let at: BTreeSet<usize> = last.filter(|_| same).into_iter().collect();
+                return Ok(Found { default: at.is_empty() && default, at, null: false });
+            }
+            Some(strategy @ (GREATER | GREATER_EQUAL)) => {
+                let first = last.map_or(0, |i| if same && strategy == GREATER_EQUAL { i } else { i + 1 });
+                (first..list.len()).collect()
+            }
+            Some(strategy) => {
+                let end = last.map_or(0, |i| if same && strategy == LESS { i } else { i + 1 });
+                (0..end).collect()
+            }
+        };
+        // Between the values of a list there may always be others.
+        Ok(Found { at, default, null: false })
+    }
+
+    fn in_ranges(
+        &self,
+        env: &CatalogEnv,
+        bounds: &[Vec<RangeDatum>],
+        owners: &[Option<usize>],
+        lookup: &Lookup<'_>,
+        null: bool,
+        calls: &mut dyn PruneCalls,
+    ) -> Result<Found> {
+        let values = lookup.values;
+        let default = self.default.is_some();
+        // A row with a NULL in its key is in no range.
+        if bounds.is_empty() || null {
+            return Ok(Found { default, ..Found::default() });
+        }
+        let (mut first, mut last) = (0, bounds.len());
+        // Every key that is not NULL: the gaps are part of the result, so that an intersection with other steps
+        // keeps the ranges that only the default partition has.
+        if values.is_empty() {
+            return Ok(Found { at: (first..=last).collect(), default, null: false });
+        }
+        let partial = values.len() < self.keys.len();
+        let mut cmp = |i: usize| -> Result<Ordering> {
+            for (n, value) in values.iter().enumerate() {
+                let o = match bounds[i].get(n) {
+                    Some(RangeDatum::MinValue) => Ordering::Less,
+                    Some(RangeDatum::MaxValue) | None => Ordering::Greater,
+                    Some(RangeDatum::Value(bound)) => self.against(env, n, bound, value, calls)?,
+                };
+                if o != Ordering::Equal {
+                    return Ok(o);
+                }
+            }
+            Ok(Ordering::Equal)
+        };
+        let (at, same) = last_not_above(bounds.len(), &mut cmp)?;
+        // With values for the first columns only, several bounds in a row may begin with them. `at` is one of these.
+        let mut walk = |from: usize, up: bool, stop: bool| -> Result<usize> {
+            let mut i = from;
+            // As in PostgreSQL a search for one end of a range does not leave the first or the last bound.
+            while !stop || (i >= 1 && i + 1 < bounds.len()) {
+                let next = if up { Some(i + 1).filter(|n| *n < bounds.len()) } else { i.checked_sub(1) };
+                match next {
+                    Some(n) if cmp(n)? == Ordering::Equal => i = n,
+                    _ => break,
+                }
+            }
+            Ok(i)
+        };
+        match (lookup.strategy, at) {
+            (Some(EQUAL), Some(i)) if same && partial => {
+                let (low, high) = (walk(i, false, false)?, walk(i, true, false)?);
+                // The keys below the first of these bounds do not begin with the values if it is the least such key.
+                let least = matches!(bounds[low].get(values.len()), Some(RangeDatum::MinValue));
+                let at = (low + usize::from(least)..=high + 1).collect();
+                return Ok(Found { at, default, null: false });
+            }
+            (Some(EQUAL), at) => {
+                return Ok(Found { at: BTreeSet::from([at.map_or(0, |i| i + 1)]), default: partial && default, null: false });
+            }
+            (Some(GREATER_EQUAL), Some(i)) if same && partial => first = walk(i, false, true)?,
+            (Some(GREATER), Some(i)) if same && partial => first = walk(i, true, true)? + 1,
+            (Some(GREATER | GREATER_EQUAL), at) => first = at.map_or(0, |i| i + 1),
+            (Some(LESS_EQUAL), Some(i)) if same && partial => last = walk(i, true, true)? + 1,
+            (Some(LESS), Some(i)) if same && partial => last = walk(i, false, true)?,
+            (Some(LESS), Some(i)) if same => last = i,
+            (Some(LESS | LESS_EQUAL), at) => last = at.map_or(0, |i| i + 1),
+            _ => return Err(PgError::internal("invalid strategy number for range partitions")),
+        }
+        // No key is below MINVALUE or above MAXVALUE: that is no room for the default partition.
+        let column = values.len() - 1;
+        if first < bounds.len() && owners[first].is_none() && matches!(bounds[first].get(column), Some(RangeDatum::MinValue)) {
+            first += 1;
+        }
+        if last >= 1 && owners[last].is_none() && matches!(bounds[last - 1].get(column), Some(RangeDatum::MaxValue)) {
+            last -= 1;
+        }
+        Ok(Found { at: (first..=last).collect(), default: partial && default, null: false })
+    }
+}
+
+/// The last of `n` bounds in ascending order that is not above the value looked for, and whether it is equal to it.
+/// `cmp` tells the order of a bound against the value.
+fn last_not_above(n: usize, mut cmp: impl FnMut(usize) -> Result<Ordering>) -> Result<(Option<usize>, bool)> {
+    // `low` bounds are not above the value, those from `high` on are.
+    let (mut low, mut high) = (0, n);
+    while low < high {
+        let middle = (low + high - 1) / 2;
+        match cmp(middle)? {
+            Ordering::Equal => return Ok((Some(middle), true)),
+            Ordering::Less => low = middle + 1,
+            Ordering::Greater => high = middle,
+        }
+    }
+    Ok((low.checked_sub(1), false))
+}
+
+/// Sort by a comparison that can fail.
+fn sort<T>(items: &mut [T], mut cmp: impl FnMut(&T, &T) -> Result<Ordering>) -> Result<()> {
+    let mut failed = Ok(());
+    items.sort_by(|a, b| {
+        cmp(a, b).unwrap_or_else(|e| {
+            failed = Err(e);
+            Ordering::Equal
+        })
+    });
+    failed
+}
+
+#[cfg(test)]
+mod prune_tree_tests {
+    use super::*;
+
+    fn bounds() -> std::sync::Arc<PartitionBounds> {
+        std::sync::Arc::new(PartitionBounds { parts: Vec::new(), default: None, null: None, keys: Vec::new(), bounds: Bounds::Hash(Vec::new()) })
+    }
+
+    /// PostgreSQL's `Subplans Removed`: the children that stay are numbered anew, at every level.
+    #[test]
+    fn keeping_children_renumbers_them() {
+        let tree = |members| PruneTree { bounds: bounds(), start: Vec::new(), scan: Vec::new(), members };
+        let below = tree(vec![(0, PruneMember::Child(1)), (1, PruneMember::Child(2))]);
+        let mut top = tree(vec![(0, PruneMember::Child(0)), (1, PruneMember::Below(Box::new(below))), (2, PruneMember::Child(3))]);
+        top.keep(&BTreeSet::from([2, 3]));
+        let below = tree(vec![(1, PruneMember::Child(0))]);
+        assert_eq!(top, tree(vec![(1, PruneMember::Below(Box::new(below))), (2, PruneMember::Child(1))]));
+    }
+}

@@ -237,6 +237,7 @@ fn class_row(r: &Relation) -> (usize, bool, Relation) {
         rules: Vec::new(),
         inherits: Vec::new(),
         foreign: None,
+        detach_pending: false,
         had_subclass: false,
         had_index: false,
             had_trigger: false,

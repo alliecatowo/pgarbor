@@ -103,6 +103,8 @@ pub struct ColumnSpec {
     pub ndims: i32,
     /// Column-level `NOT NULL [name]` (the optional constraint name from `CONSTRAINT n NOT NULL`).
     pub not_null: Option<Option<String>>,
+    /// The column-level `NOT NULL` was written `NO INHERIT`.
+    pub not_null_no_inherit: bool,
     /// `DEFAULT expr`.
     pub default: Option<StoredExpr>,
     pub serial: Option<SerialKind>,
@@ -132,6 +134,7 @@ impl ColumnSpec {
             collation: None,
             ndims: 0,
             not_null: None,
+            not_null_no_inherit: false,
             default: None,
             serial: None,
             identity: None,
@@ -222,6 +225,12 @@ pub struct ConstraintSpec {
     /// For a CHECK that reads the whole row: the expression as written, bound again in each descendant of the
     /// table (oid, stored expression and referenced columns, or why it does not bind there).
     pub child_checks: Vec<ChildCheck>,
+    /// Cursor position of the constraint as written (its `CONSTRAINT` keyword or its key keyword), for errors
+    /// that PG reports at the constraint's location (`USING INDEX` checks).
+    pub position: Option<u32>,
+    /// A CHECK also reads a system column or the whole row. PG counts that as another Var when it names an
+    /// unnamed CHECK, so the name is `table_check` rather than `table_column_check`.
+    pub check_system_vars: bool,
 }
 
 /// One entry of `ConstraintSpec::child_checks`.
@@ -241,6 +250,8 @@ impl ConstraintSpec {
             index_options: Vec::new(),
             index_tablespace: None,
             child_checks: Vec::new(),
+            position: None,
+            check_system_vars: false,
         }
     }
 }
@@ -449,6 +460,8 @@ pub struct IndexKeySpec {
     pub opclass: Option<Oid>,
     /// Explicit `COLLATE`; None = column's / expression's collation.
     pub collation: Option<Oid>,
+    /// The collation an expression key derives (PG `exprCollation`), 0 for that of its type.
+    pub expr_collation: Oid,
     pub descending: bool,
     /// `ASC` or `DESC` was written: an access method without an order refuses even the default.
     pub sort_written: bool,
@@ -592,6 +605,16 @@ pub struct CreateRoleSpec {
     pub members: Vec<Oid>,
     /// `ADMIN a, b` (members WITH ADMIN OPTION).
     pub admins: Vec<Oid>,
+    /// What `createrole_self_grant` asks for: a creator who is not a superuser also grants the role to
+    /// itself, with these options.
+    pub self_grant: Option<SelfGrant>,
+}
+
+/// The options that `createrole_self_grant` lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SelfGrant {
+    pub inherit: bool,
+    pub set: bool,
 }
 
 impl CreateRoleSpec {
@@ -613,6 +636,7 @@ impl CreateRoleSpec {
             in_roles: Vec::new(),
             members: Vec::new(),
             admins: Vec::new(),
+            self_grant: None,
         }
     }
 }
@@ -632,6 +656,16 @@ pub struct RoleChanges {
     /// `Some(None)` = `PASSWORD NULL`.
     pub password: Option<Option<String>>,
     pub valid_until: Option<Option<i64>>,
+    /// `ALTER ROLE r USER m, ...` and `ALTER GROUP g ADD | DROP USER m, ...`.
+    pub members: Option<RoleMembersChange>,
+}
+
+/// Members that `ALTER ROLE` or `ALTER GROUP` adds or drops. Their names are looked up after the check that
+/// the user may change the role (PG `AlterRole`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoleMembersChange {
+    pub drop: bool,
+    pub members: Vec<String>,
 }
 
 /// Privilege request set.
@@ -719,8 +753,9 @@ pub enum FollowUp {
     /// ADD FOREIGN KEY (not NOT VALID) -> 23503 `insert or update on table "t" violates foreign key constraint "c"`.
     ValidateForeignKey { table: Oid, constraint: Oid },
     /// DETACH PARTITION from a referenced table: no row of `table` may still point into the
-    /// departed `partition`. `name` is the constraint PostgreSQL reports for it.
-    CheckPartitionRemoval { table: Oid, constraint: Oid, partition: String, name: String },
+    /// `departed` partition, called `partition`. `name` is the constraint PostgreSQL reports for it and
+    /// `referencing` the table it was declared on.
+    CheckPartitionRemoval { table: Oid, constraint: Oid, departed: Oid, partition: String, name: String, referencing: String },
     /// Rewrite every row of the table (ALTER COLUMN TYPE with a real conversion, ADD COLUMN with a
     /// volatile default, STORED generated column added/changed) then rebuild all indexes.
     RewriteTable { table: Oid },
@@ -734,14 +769,9 @@ pub enum FollowUp {
     RestartSequence { sequence: Oid, value: i64 },
     /// REFRESH MATERIALIZED VIEW / WITH DATA: (re)populate the matview from its query.
     PopulateMatView { relation: Oid },
-    /// ALTER TYPE (composite) ADD/DROP/ALTER ATTRIBUTE while `table.attnum` is declared with that
-    /// composite type: PG allows it only when the table holds no rows (its
-    /// `find_composite_type_dependencies` skips empty tables; oracle-verified). The executor raises
-    /// 0A000 `cannot alter type "c" because column "u.c" uses it` (`errors::cannot_alter_type_column_uses_it`)
-    /// when the table is not empty. `origin_table` is true when the change was ALTER TABLE on the
-    /// table whose row type is `type_oid` (ADD COLUMN that rewrites), which raises 0A000
-    /// `cannot alter table "t" because column "u.c" uses its row type` (`errors::cannot_alter_table_column_uses_row_type`).
-    RequireEmptyTable { table: Oid, attnum: i16, type_oid: Oid, origin_table: bool },
+    /// The command fails with this error where PostgreSQL raises it, in the pass over the data (phase 3 of ALTER
+    /// TABLE): 0A000 `cannot alter table "t" because column "u.c" uses its row type`.
+    Refuse(Box<pgarbor_common::PgError>),
     /// ALTER TYPE ADD/DROP ATTRIBUTE: reshape the values of composite `type_oid` stored (at any depth)
     /// in column `attnum` of `table`. The flags are "is dropped" per attribute, before and after.
     /// Once an attribute is dropped, stored values carry every attribute position.
@@ -750,8 +780,9 @@ pub enum FollowUp {
     /// when partitioned) must satisfy `table`'s partition constraint as the catalog now describes it.
     /// Violation -> 23514 `updated partition constraint for default partition "t" would be
     /// violated by some row` (`default_update`) or `partition constraint of relation "t" is
-    /// violated by some row` (ATTACH PARTITION).
-    ValidatePartitionRows { table: Oid, default_update: bool },
+    /// violated by some row` (ATTACH PARTITION). ATTACH PARTITION (`attaching`) names the partition the
+    /// row is stored in, CREATE TABLE ... PARTITION OF names `table`.
+    ValidatePartitionRows { table: Oid, default_update: bool, attaching: bool },
 }
 
 /// A name change that invalidates the CANONICAL TEXT of stored expressions (defaults, CHECK bodies,

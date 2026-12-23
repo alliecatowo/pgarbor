@@ -24,7 +24,8 @@
 //! * EXPLAIN naming: `Append`, `HashAggregate` (union distinct), `HashSetOp Intersect`, `HashSetOp
 //!   Except All`.
 use pgarbor_common::{Oid, PgError, Result};
-use pgarbor_sql::ir::{BoundExpr, SetOpBody, SetOpKind};
+use pgarbor_sql::ir::{BoundExpr, CastExpr, CoercionForm, ExprKind, SetOpBody, SetOpKind};
+use pgarbor_types::cast::{CastContext, CastPlan, CastStep};
 use pgarbor_types::TypeId;
 
 use crate::build;
@@ -73,7 +74,7 @@ fn wrap_setop(op: SetOpKind, all: bool, types: &[TypeId], collations: &[Oid], le
         .zip(types.iter())
         .map(|(c, ty)| OutCol { name: c.name.clone(), ty: *ty })
         .collect();
-    let vars = collated(left.vars.clone(), collations);
+    let vars = distinguishable(collated(left.vars.clone(), collations));
     let level = left.level;
     let collations = collations.to_vec();
 
@@ -122,25 +123,42 @@ fn plan_append(st: &mut PlannerState, s: &LogicalSetOp) -> Result<PlanNode> {
         check_same_row_shape(first, child)?;
     }
     let out = first.out.clone();
-    let vars = collated(first.vars.clone(), &s.collations);
+    let vars = distinguishable(collated(first.vars.clone(), &s.collations));
     let est = append_estimate(&children)?;
 
-    let mut node = st.new_node(NodeKind::Append(AppendNode { children }), out);
+    let mut node = st.new_node(NodeKind::Append(AppendNode { children, rels: Vec::new(), prune: None, removed: 0 }), out);
     node.vars = vars;
     node.est = est;
     Ok(node)
 }
 
-/// Append a planned child to `children`, splicing in the children of an `Append` (the only node kind
-/// that a UNION ALL produces, so the flattening is exact).
 /// The output columns of a set operation: those of its left input under the common collations.
 fn collated(vars: Vec<BoundExpr>, collations: &[Oid]) -> Vec<BoundExpr> {
     let collations = collations.iter().copied().chain(std::iter::repeat(0));
     vars.into_iter().zip(collations).map(|(v, c)| v.collated(c)).collect()
 }
 
+/// The left input may give one value twice (`SELECT x, x ... UNION ALL SELECT 1, 2`), but in the result they are two
+/// columns. The nodes above find a column by its expression, so a repeated one gets a relabeling that changes neither
+/// its value nor how EXPLAIN shows it.
+fn distinguishable(vars: Vec<BoundExpr>) -> Vec<BoundExpr> {
+    let mut out: Vec<BoundExpr> = Vec::with_capacity(vars.len());
+    for mut var in vars {
+        while out.contains(&var) {
+            let (ty, collation) = (var.ty, var.collation);
+            let plan = CastPlan { from: ty, to: ty, context: CastContext::Implicit, steps: vec![CastStep::Relabel] };
+            var = BoundExpr::new(ExprKind::Cast(Box::new(CastExpr { arg: var, plan, form: CoercionForm::Implicit })), ty).collated(collation);
+        }
+        out.push(var);
+    }
+    out
+}
+
+/// Append a planned child to `children`, splicing in the children of an `Append` (the only node kind
+/// that a UNION ALL produces, so the flattening is exact).
 fn push_flat(children: &mut Vec<PlanNode>, node: PlanNode) {
-    if matches!(node.kind, NodeKind::Append(_)) {
+    // One that prunes its children at run time stays as it is.
+    if matches!(&node.kind, NodeKind::Append(a) if a.prune.is_none()) {
         if let NodeKind::Append(a) = node.kind {
             children.extend(a.children);
         }
@@ -158,7 +176,7 @@ fn plan_hashed_setop(st: &mut PlannerState, cmd: SetOpCmd, s: &LogicalSetOp) -> 
 
     let est = setop_estimate(cmd, &left.est, &right.est, left.est.width);
     let out = left.out.clone();
-    let vars = collated(left.vars.clone(), &s.collations);
+    let vars = distinguishable(collated(left.vars.clone(), &s.collations));
 
     let mut node = st.new_node(NodeKind::SetOp(Box::new(SetOpNode { cmd, left, right, collations: s.collations.clone() })), out);
     node.vars = vars;
@@ -218,7 +236,6 @@ mod tests {
     use super::*;
 
     use pgarbor_catalog::testing;
-    use pgarbor_sql::ir::{BoundExpr, ExprKind};
     use pgarbor_types::Datum;
 
     use crate::context::{PlanContext, PlanOptions};
@@ -254,7 +271,7 @@ mod tests {
             .zip(types.iter())
             .map(|(n, t)| OutCol { name: n.to_string(), ty: *t })
             .collect();
-        let mut n = PlanNode::new(NodeKind::Result(ResultNode { exprs: Vec::new(), one_time_filter: None }), out);
+        let mut n = PlanNode::new(NodeKind::Result(ResultNode { exprs: Vec::new(), one_time_filter: None, unscanned: Vec::new() }), out);
         n.vars = types.iter().map(|t| konst(*t)).collect();
         n.est = Estimate { startup_cost: 0.0, total_cost: rows, rows, width: 8 };
         n
@@ -262,7 +279,7 @@ mod tests {
 
     fn append_of(children: Vec<PlanNode>) -> PlanNode {
         let out = children.first().map(|c| c.out.clone()).unwrap_or_default();
-        PlanNode::new(NodeKind::Append(AppendNode { children }), out)
+        PlanNode::new(NodeKind::Append(AppendNode { children, rels: Vec::new(), prune: None, removed: 0 }), out)
     }
 
     fn setop_kind(p: &LogicalPlan) -> Option<LogicalSetKind> {
@@ -315,6 +332,24 @@ mod tests {
             let r = leaf_plan(&["a"], &types);
             let p = wrap_setop(op, all, &types, &[], l, r)?;
             assert_eq!(setop_kind(&p), Some(LogicalSetKind::Setop(cmd)));
+        }
+        Ok(())
+    }
+
+    /// `SELECT 7, 7 UNION ALL SELECT ...`: the second column is not the first.
+    #[test]
+    fn equal_columns_of_the_left_input_stay_two_columns() -> Result<()> {
+        let ty = TypeId::INT4;
+        let left = || {
+            let mut plan = leaf_plan(&["a", "b", "c"], &[ty, ty, ty]);
+            plan.vars = vec![konst(ty), konst(ty), konst(ty)];
+            plan
+        };
+        for all in [true, false] {
+            for op in [SetOpKind::Union, SetOpKind::Intersect, SetOpKind::Except] {
+                let vars = wrap_setop(op, all, &[ty, ty, ty], &[], left(), left())?.vars;
+                assert!(vars[0] == konst(ty) && vars[1] != vars[0] && vars[2] != vars[0] && vars[2] != vars[1]);
+            }
         }
         Ok(())
     }

@@ -28,6 +28,7 @@ use pgarbor_common::time::{SystemTime, UNIX_EPOCH};
 
 use pgarbor_catalog::session::{ActivityRow, BranchOp, BranchRow, BranchRows, BranchTable, CursorRow, LockRow, PreparedStatementRow, SettingRow};
 use pgarbor_catalog::acl::{has_parameter_privilege, RoleGraph};
+use pgarbor_catalog::builtin::BOOTSTRAP_SUPERUSER;
 use pgarbor_catalog::model::acl_mode;
 use pgarbor_catalog::{CatalogEnv, CatalogSnapshot};
 use pgarbor_common::{Oid, PgError, Result, Severity};
@@ -65,6 +66,10 @@ pub trait GucAccess {
     /// setting stack say no.
     fn set_outlives_local(&self, _name: &str) -> bool {
         false
+    }
+    /// The value `RESET name` brings back, when the adapter keeps one.
+    fn reset_value(&self, _name: &str) -> Option<String> {
+        None
     }
     /// Record an already authorized change of the current role: the `role` setting becomes `name`
     /// and `role_oid` (`0` = none) is what transaction and savepoint ends restore.
@@ -149,7 +154,7 @@ impl ParameterRights {
 
     /// The rights of `user`, connected to `database`.
     pub fn of_role(snap: &CatalogSnapshot, database: Oid, user: Oid) -> Result<ParameterRights> {
-        if snap.role(user).is_some_and(|r| r.superuser) {
+        if user == BOOTSTRAP_SUPERUSER || snap.role(user).is_some_and(|r| r.superuser) {
             return Ok(ParameterRights { superuser: true, granted: Vec::new() });
         }
         let mut granted = Vec::new();
@@ -238,6 +243,9 @@ pub struct SessionPrepared {
     pub param_types: Vec<pgarbor_types::TypeId>,
 }
 
+/// [`EngineServices::session_key`].
+pub type SessionKey = usize;
+
 /// Engine/session services that never need the transaction (implemented by the `pgarbor` crate
 /// over `pgarbor_core::{diag, Engine}` and the session's own tables). Defaults describe "nothing
 /// there" so tests only override what they exercise.
@@ -281,6 +289,11 @@ pub trait EngineServices {
         Err(PgError::unimplemented("EXE-06", "DEALLOCATE inside a function"))
     }
     /// `pg_backend_pid()`.
+    /// Tells the sessions of this process apart, whatever their databases: what a session keeps outside its
+    /// transactions, such as cursors, goes by it.
+    fn session_key(&self) -> SessionKey {
+        self.backend_pid() as SessionKey
+    }
     fn backend_pid(&self) -> i32 {
         0
     }
@@ -337,14 +350,22 @@ pub trait EngineServices {
     fn current_query(&self) -> Option<String> {
         None
     }
+    /// The name of the role that the backend `pid` logged in as; `None` when this session sees no such backend.
+    fn backend_role(&self, _pid: i32) -> Option<String> {
+        None
+    }
     /// `pg_cancel_backend(pid)` (`terminate = false`) / `pg_terminate_backend(pid)` (`true`).
-    /// Returns false when no such backend.
+    /// Returns false when no such backend. The caller has checked the rights of the current user.
     fn cancel_backend(&self, _pid: i32, _terminate: bool) -> Result<bool> {
         Ok(false)
     }
     /// `pg_notify(channel, payload)` / `NOTIFY`: queue until the transaction commits.
     fn notify(&self, _channel: &str, _payload: &str) -> Result<()> {
         Ok(())
+    }
+    /// `pg_notification_queue_usage()`.
+    fn notification_queue_usage(&self) -> f64 {
+        0.0
     }
     /// `pg_listening_channels()`.
     fn listening_channels(&self) -> Vec<String> {
@@ -397,7 +418,8 @@ pub struct SessionEnv<'a> {
     /// Session PRNG state (`pgarbor_types::prng`), shared across statements so `setseed` persists.
     pub rng: &'a Cell<u128>,
     /// Notices raised during execution, in order.
-    pub notices: RefCell<Vec<PgError>>,
+    /// Shared with the hook that sends them ahead of a lock wait.
+    pub notices: std::rc::Rc<RefCell<Vec<PgError>>>,
     pub options: ExecOptions,
 }
 
@@ -447,7 +469,7 @@ impl<'a> SessionEnv<'a> {
             statement_ts,
             txn_ts,
             rng,
-            notices: RefCell::new(Vec::new()),
+            notices: Default::default(),
             options: ExecOptions::default(),
         }
     }
@@ -511,16 +533,15 @@ pub struct StmtState {
     /// Set for a statement whose client takes the rows of the SELECTs that rules add to it (a simple
     /// Query message): `crate::rewritten` puts them here.
     pub rule_rows: Option<Vec<crate::rewritten::RuleRows>>,
-    /// The next plan to run is a cursor's query: its row positions go to `positions`.
+    /// The next plan to run is the query of a cursor or of a PL/pgSQL loop: it is only opened, and goes to
+    /// `cursor_source`.
     pub for_cursor: bool,
+    pub cursor_source: Option<crate::cursors::Source>,
     /// Whether the plan of the PL/pgSQL cursor being opened can be read backwards.
     pub cursor_backward: bool,
     /// `EXPLAIN EXECUTE` shows the generic plan: plan without the parameter values, which ANALYZE
     /// still runs with, and for the table sizes the kept plan was made with.
     pub generic_plan: Option<Rc<pgarbor_plan::context::PlannedSizes>>,
-    pub positions: Vec<Vec<crate::runtime::RowPosition>>,
-    /// The cursor's query, if it locks rows: it runs as they are fetched.
-    pub unfetched: Option<crate::cursors::Unfetched>,
     /// Some statement changed the catalog (DDL ran): the session must refresh/replace its snapshot.
     pub catalog_changed: bool,
     /// Nesting depth of running `SECURITY DEFINER` functions.
@@ -552,6 +573,9 @@ pub struct StmtState {
     /// The session runs this `CALL` / `DO` as a top-level, non-atomic statement: procedural code may
     /// COMMIT / ROLLBACK (amendment pgarbor-exec-procedural). Taken by `utility::exec_call` / `exec_do`.
     pub nonatomic: bool,
+    /// The functions of the running plan, whose EXECUTE right was checked when the plan started. The body of
+    /// a function has a list of its own.
+    pub(crate) executable: Rc<[Oid]>,
     /// Running PL/pgSQL exception blocks (subtransactions): no transaction control inside.
     pub subxact_depth: u32,
     /// Running PL/pgSQL query loops whose query writes: no transaction control inside.
@@ -561,6 +585,8 @@ pub struct StmtState {
     pub boundary_env: Option<CatalogEnv>,
     /// Procedural code committed or rolled back: the statement must not be run again.
     pub ended_transaction: bool,
+    /// The catalog last read because other sessions had changed it (`spi::follow_catalog`).
+    pub followed_catalog: Option<pgarbor_catalog::CatalogSnapshot>,
     /// Procedural code started a new transaction and has run no query in it, so `SET TRANSACTION`
     /// may still change its characteristics.
     pub snapshot_unused: bool,
@@ -591,6 +617,14 @@ impl<'a> ExecContext<'a> {
         self.stmt.tables.borrow_mut().clear();
         *self.stmt.partitions.borrow_mut() = crate::partition::PartCache::default();
         self.stmt.catalog_changed = true;
+    }
+
+    /// Read the definitions of relations from `snapshot`, which other sessions made, for the rest of
+    /// the statement. The partitions it chooses from stay (`crate::partition`).
+    pub(crate) fn read_newer_catalog(&mut self, snapshot: pgarbor_catalog::CatalogSnapshot) {
+        self.se.env = self.se.env.with_snapshot(snapshot);
+        self.stmt.tables.borrow_mut().clear();
+        self.stmt.partitions.borrow_mut().keep_choices();
     }
 
     /// Poll for cancel / statement timeout (delegates to the transaction).

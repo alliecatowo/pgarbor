@@ -45,7 +45,7 @@
 //!   BODY ascending), then end marker `0x01`, then ndims (u8), then per dim length and lower bound as
 //!   i32 BE sign-flipped. (Matches btarraycmp: elements first, then count, then dims.)
 //! - record/composite: each field encoded as a full column (tag + body, NULLS LAST, ascending) using
-//!   `env.composite_fields` types.
+//!   `env.composite_fields` types, each under the collation its field declares.
 //! - range: empty `0x00`; otherwise `0x01`, then the lower bound (unbounded `0x00`, else `0x01` + subtype
 //!   BODY + `0x00` inclusive / `0x01` exclusive), then the upper bound (`0x01` + subtype BODY + `0x00`
 //!   exclusive / `0x01` inclusive, else unbounded `0x02`).
@@ -484,6 +484,17 @@ pub fn keys_sort(env: &dyn TypeEnv, oid: Oid) -> bool {
     }
 }
 
+/// Whether the collation of a column of type `oid` can call values equal that their keys tell apart. The keys
+/// of citext end in its folded bytes, which its `=` compares, but its order under a nondeterministic collation
+/// ignores them; so for citext and arrays of it.
+pub fn keys_split_ties(env: &dyn TypeEnv, oid: Oid) -> bool {
+    let base = registry::base_type(env, oid);
+    if let Some(order) = env.type_order(base) {
+        return order == Order::Citext;
+    }
+    env.type_info(base).is_some_and(|info| info.is_array() && keys_split_ties(env, info.elem))
+}
+
 /// Encode the BODY of a non-NULL value of type `oid` (domains are followed here).
 fn encode_body(
     env: &dyn TypeEnv,
@@ -766,7 +777,9 @@ fn put_record(
             continue;
         }
         // Composite keys outside an anonymous record are persisted: their encoding must not change.
-        encode_typed_value(env, &KeyColumn::asc(def.type_id), v, declared_elems, out)?;
+        with_collation(env, def.collation, |env| {
+            encode_typed_value(env, &KeyColumn::asc(def.type_id), v, declared_elems, out)
+        })?;
     }
     Ok(())
 }

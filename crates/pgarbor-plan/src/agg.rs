@@ -34,6 +34,7 @@
 //! * Output `out`: names `group key` / aggregate names; estimates: groups = min(input rows,
 //!   `cost::estimate_groups`).
 //! * `ordering`: `Sorted` -> the group keys; `Hashed` -> none.
+use crate::plan::AppendNode;
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_sql::binder::rule_walk::walk_expr;
 use pgarbor_sql::ir::{BoundExpr, BoundSelect, ColumnRef, ExprKind, GroupingExpr, SortExpr};
@@ -100,6 +101,15 @@ pub fn lift_outer_aggregates(st: &mut PlannerState, sel: &mut BoundSelect) -> Re
                     }
                 };
                 *e = BoundExpr::column(depth, OUTER_AGG_RT + index, 1, ty);
+                return Ok(true);
+            }
+            ExprKind::Grouping(g) if depth > 0 && g.levels_up == depth => {
+                // Its arguments are positions in this level's GROUP BY, so only the level changes.
+                let call = BoundExpr::new(ExprKind::Grouping(Box::new(GroupingExpr { levels_up: 0, ..(**g).clone() })), e.ty);
+                let index = u32::try_from(st.outer_aggs.len())
+                    .map_err(|_| PgError::internal("too many aggregates of enclosing queries"))?;
+                st.outer_aggs.push(call);
+                *e = BoundExpr::column(depth, OUTER_AGG_RT + index, 1, e.ty);
                 return Ok(true);
             }
             _ => {}
@@ -392,7 +402,7 @@ pub fn plan_aggregate(st: &mut PlannerState, a: &LogicalAggregate) -> Result<Pla
             // Conditions on the groups leave an unknown part of them.
             share: if having.is_none() { wanted.share() } else { Share::default() },
         };
-        st.wanted = Some(Wanted { keys: keys.clone(), then: Then::Group(grouping), loops: None });
+        st.wanted = Some(Wanted { keys: keys.clone(), then: Then::Group(grouping), loops: None, pick: None });
     }
     let child = plan_logical(st, &a.input)?;
     if let Some(node) = crate::minmax::by_index(st, a, &child, transitions(st, a), having.as_ref())? {
@@ -422,7 +432,7 @@ pub fn plan_aggregate(st: &mut PlannerState, a: &LogicalAggregate) -> Result<Pla
             } else if !compare::is_orderable(env, g.ty)? {
                 return Err(no_equality_error(env, g.ty));
             }
-            hashable &= compare::has_equality_key(env, g.ty)?;
+            hashable &= compare::is_hashable(env, g.ty)?;
         }
         // Streaming grouping delimits groups with the comparison operators, which ignore a record's
         // declared column types; hashing keys such a record by them.
@@ -481,7 +491,97 @@ pub fn plan_aggregate(st: &mut PlannerState, a: &LogicalAggregate) -> Result<Pla
     node.vars = vars;
     node.est = est;
     node.ordering = ordering;
+    by_partition(st, a.input.level, node)
+}
+
+/// `enable_partitionwise_aggregate`: if every group has its rows in one partition, as the grouping keys include the
+/// partition key, each partition is aggregated by itself and the results are appended (PG
+/// `create_partitionwise_grouping_paths`, `PARTITIONWISE_AGGREGATE_FULL`).
+fn by_partition(st: &mut PlannerState, level: u32, mut node: PlanNode) -> Result<PlanNode> {
+    if !st.ctx.options.enable_partitionwise_aggregate || !splits(st, level, &node) {
+        return Ok(node);
+    }
+    let NodeKind::Aggregate(mut aggregate) = node.kind else { return Ok(node) };
+    let empty = || PlanNode::new(NodeKind::Append(AppendNode { children: Vec::new(), rels: Vec::new(), prune: None, removed: 0 }), Vec::new());
+    let mut input = std::mem::replace(&mut aggregate.input, empty());
+    // A sort below the aggregate is done for each partition.
+    let sort = match input.kind {
+        NodeKind::Sort(mut s) => {
+            let below = std::mem::replace(&mut s.input, empty());
+            let shell = PlanNode { kind: NodeKind::Sort(s), ..input };
+            input = below;
+            Some(shell)
+        }
+        kind => {
+            input.kind = kind;
+            None
+        }
+    };
+    let NodeKind::Append(mut append) = input.kind else {
+        return Err(PgError::internal("a partitioned scan is not an Append"));
+    };
+    // This Append has the groups of the parts, not the rows of the table: the table itself takes no name in EXPLAIN.
+    append.rels.clear();
+    let share = 1.0 / append.children.len().max(1) as f64;
+    aggregate.expected_groups.iter_mut().for_each(|g| *g = (*g * share).max(1.0));
+    let children = std::mem::take(&mut append.children);
+    let mut ests = Vec::with_capacity(children.len());
+    for child in children {
+        let mut one = aggregate.clone();
+        one.input = match &sort {
+            Some(shell) => {
+                let mut sorted = shell.clone();
+                sorted.est = Estimate { rows: child.est.rows, ..sorted.est };
+                if let NodeKind::Sort(s) = &mut sorted.kind {
+                    s.input = child;
+                }
+                sorted
+            }
+            None => child,
+        };
+        let mut est = node.est;
+        est.rows = (est.rows * share).max(1.0);
+        est.startup_cost *= share;
+        est.total_cost *= share;
+        ests.push(est);
+        let mut part = st.new_node(NodeKind::Aggregate(one), node.out.clone());
+        part.vars = node.vars.clone();
+        part.ordering = node.ordering.clone();
+        part.est = est;
+        append.children.push(part);
+    }
+    let rows = ests.iter().map(|e| e.rows).sum();
+    node.est = cost::cost_node("append", rows, node.est.width, &ests)?;
+    node.kind = NodeKind::Append(append);
+    node.ordering = Vec::new();
     Ok(node)
+}
+
+/// Whether the aggregate `node` reads a partitioned table, grouped by all of its partition key.
+fn splits(st: &PlannerState, level: u32, node: &PlanNode) -> bool {
+    let NodeKind::Aggregate(a) = &node.kind else { return false };
+    if a.grouping_sets.is_some() || a.group_keys.is_empty() {
+        return false;
+    }
+    let input = match &a.input.kind {
+        NodeKind::Sort(s) => &s.input,
+        _ => &a.input,
+    };
+    let NodeKind::Append(append) = &input.kind else { return false };
+    // The tables of the scan, or of the join that is done partition by partition.
+    let by_key = |rt: &u32| {
+        let grouped = |attnum: &i16| {
+            a.group_keys
+                .iter()
+                .any(|g| matches!(&g.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == *rt && c.attnum == *attnum))
+        };
+        st.partitioned_scans.get(&(level, *rt)).is_some_and(|key| key.iter().all(grouped))
+    };
+    // A sub-query belongs to one node of the plan.
+    let sub_queries = a.aggs.iter().flat_map(|c| &c.args).chain(&a.having).any(|e| {
+        e.any(&mut |x| matches!(x.kind, ExprKind::SubPlan(_)))
+    });
+    append.rels.iter().any(by_key) && !sub_queries
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -563,7 +663,7 @@ fn output_cols(st: &PlannerState, level: u32, group_exprs: &[BoundExpr], aggrefs
 /// The var of the grouping mask column of an aggregation with grouping sets. No query can write a
 /// `GROUPING` without arguments, so it equals no other expression.
 pub fn grouping_mask() -> BoundExpr {
-    BoundExpr::new(ExprKind::Grouping(Box::new(GroupingExpr { args: Vec::new(), mask_slot: None })), TypeId::INT8)
+    BoundExpr::new(ExprKind::Grouping(Box::new(GroupingExpr { args: Vec::new(), mask_slot: None, levels_up: 0 })), TypeId::INT8)
 }
 
 /// Name of a plain local column from the range table of `level`; `?column?` otherwise.
@@ -694,6 +794,7 @@ mod tests {
                 star,
                 variadic: false,
                 levels_up: 0,
+                json: None,
             })),
             TypeId::INT8,
         )

@@ -116,3 +116,30 @@ fn a_view_keeps_the_names_of_outer_columns_in_its_with_queries() {
     let got = rows(&mut s, "SELECT string_agg(v::text, ' ' ORDER BY id) FROM v");
     assert_eq!(got, vec![vec![Datum::Text("(1,15) (2,)".into())]]);
 }
+
+#[test]
+fn with_items_inside_a_recursive_term_are_made_anew_each_iteration() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = pgarbor::Database::create(dir.path().join("t.db"), Default::default()).unwrap();
+    let mut s = crate::support::session(&db, "main");
+    let sql = "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL \
+               (WITH a AS MATERIALIZED (SELECT n + 1 AS m FROM r), b AS MATERIALIZED (SELECT m FROM a) \
+                SELECT m FROM b WHERE m <= 4)) SELECT sum(n) FROM r";
+    assert_eq!(crate::support::seen(&mut s, sql), "10");
+}
+
+#[test]
+fn a_rule_action_reaches_a_temporary_table_it_names_without_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = pgarbor::Database::create(dir.path().join("t.db"), Default::default()).unwrap();
+    let mut s = crate::support::session(&db, "main");
+    for sql in [
+        "CREATE TEMP TABLE a (i int)",
+        "CREATE TEMP TABLE b (i int)",
+        "CREATE RULE r AS ON INSERT TO a DO INSTEAD INSERT INTO b VALUES (new.i)",
+        "INSERT INTO a VALUES (1)",
+    ] {
+        crate::support::execute(&mut s, sql);
+    }
+    assert_eq!(crate::support::seen(&mut s, "SELECT i FROM b"), "1");
+}

@@ -32,3 +32,14 @@ fn xmltext_escapes_quotes() {
     let got = rows(&mut s, "select xmltext(E'a\"b''c<>&\\r')::text");
     assert_eq!(got, vec![vec![Datum::Text("a&quot;b'c&lt;&gt;&amp;&#13;".into())]]);
 }
+
+#[test]
+fn distinct_aggregate_arguments_and_record_bases_take_their_types_as_postgres_does() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let got = rows(
+        &mut s,
+        "select jsonb_object_agg(distinct 'a', 'abc')::text, json_populate_record(row(1,2), '{\"f2\": 7}')::text",
+    );
+    assert_eq!(got, vec![vec![Datum::Text("{\"a\": \"abc\"}".into()), Datum::Text("(1,7)".into())]]);
+}

@@ -1,6 +1,6 @@
 //! scan.l's rule that a comment opener inside a run of operator characters ends the operator
 //! there (`~/*x*/` is `~` and a comment), which sqlparser's tokenizer does not apply. The text is
-//! cut before each such opener and every piece is tokenized once.
+//! cut before each such opener, and after each operator `&>`, and every piece is tokenized once.
 
 use pgarbor_common::Result;
 use sqlparser::dialect::PostgreSqlDialect;
@@ -42,8 +42,8 @@ pub(crate) fn tokenize(sql: &str, src: &SourceMap) -> Result<Vec<TokenWithSpan>>
     Ok(tokens)
 }
 
-/// The byte offsets of the comment openers that directly follow an operator character, outside
-/// literals, quoted names and comments.
+/// The byte offsets of the comment openers that directly follow an operator character, and of what follows `&>`,
+/// outside literals, quoted names and comments.
 fn cuts(sql: &str) -> Vec<usize> {
     let b = sql.as_bytes();
     let mut cuts = Vec::new();
@@ -55,13 +55,22 @@ fn cuts(sql: &str) -> Vec<usize> {
             b'"' | b'\'' => i = quoted_end(b, i, false),
             b'$' => i = dollar_end(b, i),
             c if OPERATOR_CHARS.contains(&c) => {
+                let run = i;
                 i += 1;
-                while i < b.len() && OPERATOR_CHARS.contains(&b[i]) {
-                    if b[i..].starts_with(b"/*") || b[i..].starts_with(b"--") {
-                        cuts.push(i);
-                        break;
-                    }
-                    i += 1;
+                let mut cut = false;
+                while !cut && i < b.len() && OPERATOR_CHARS.contains(&b[i]) {
+                    cut = b[i..].starts_with(b"/*") || b[i..].starts_with(b"--");
+                    i += usize::from(!cut);
+                }
+                // The tokenizer makes the character after `&>` part of the operator, whatever it is.
+                if cut || &b[run..i] == b"&>" {
+                    cuts.push(i);
+                }
+                // Names sqlparser only knows as the start of a longer operator; the parser joins the
+                // tokens of a run again (`parser::spell_operator_runs`).
+                if matches!(&b[run..i], b"|&" | b"|>" | b"@-") {
+                    let at = cuts.partition_point(|c| *c <= run + 1);
+                    cuts.insert(at, run + 1);
                 }
             }
             // A word is read whole: `a$$` is a name, and only the word `e` starts an escape string.

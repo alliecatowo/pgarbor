@@ -86,3 +86,23 @@ fn search_and_cycle_pass_on_repeated_column_names_they_do_not_name() {
     let failed = format!("{out:?}");
     assert!(failed.contains("column reference \\\"x\\\" is ambiguous"), "{failed}");
 }
+
+#[test]
+fn the_cycle_mark_takes_the_common_type_of_both_values() {
+    let cycle = |mark: &str, select: &str| {
+        format!(
+            "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n % 3 + 1 FROM t) \
+             CYCLE n SET hit TO {mark} USING path SELECT {select} FROM t"
+        )
+    };
+    for (mark, seed, closing) in [("1.5 DEFAULT 0", "0", "1.5"), ("1 DEFAULT 2.5", "2.5", "1"), ("'2' DEFAULT 0", "0", "2")] {
+        let got = rows(&cycle(mark, "hit::text"));
+        let want: Vec<_> = [seed, seed, seed, closing].iter().map(|v| vec![Datum::text(*v)]).collect();
+        assert_eq!(got, want, "{mark}");
+    }
+    let db = Database::in_memory().expect("create");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let e = s.simple_query(&cycle("1 DEFAULT true", "hit")).expect_err("no common type");
+    assert_eq!(e.sqlstate.0, *b"42804");
+    assert_eq!(e.message, "CYCLE types integer and boolean cannot be matched");
+}

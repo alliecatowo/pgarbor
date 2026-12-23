@@ -186,7 +186,14 @@ pub fn is_document(value: &str) -> bool {
 
 /// PG `xmltotext_with_options` with `INDENT`.
 pub fn indent(value: &str, document: bool) -> Result<String> {
-    let parsed = parse_value(value, document, true)?;
+    // PG `xmltotext_with_options` reports any rejection of its parse as "not an XML document".
+    let parsed = parse_value(value, document, true).map_err(|e| {
+        if e.sqlstate == INVALID_DOCUMENT || e.sqlstate == INVALID_CONTENT {
+            PgError::new(SqlState(*b"2200L"), "not an XML document")
+        } else {
+            e
+        }
+    })?;
     let doc = &parsed.doc;
     if doc.has_internal_subset {
         return Err(PgError::unimplemented("TYP-42", "XMLSERIALIZE INDENT of XML with an internal DTD subset"));
@@ -448,4 +455,17 @@ pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
 
 pub fn send(ctx: &IoCtx, _ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
     Ok(ctx.codec().encode(&output(value_of(d)?))?.into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn indent_reports_a_rejected_document_as_not_an_xml_document() {
+        // PG `xmltotext_with_options`: the parser's own message is replaced by 2200L "not an XML document".
+        let err = indent("<a>", true).err().expect("rejected");
+        assert_eq!(err.message, "not an XML document");
+        assert_eq!(err.sqlstate, SqlState(*b"2200L"));
+    }
 }

@@ -23,7 +23,7 @@
 //! | `pg_input_is_valid(text, text)`, `pg_input_error_info(text, text)` | parse the type name with `names::parse_type_string`, call `io::input`; `is_valid` -> bool; `error_info` -> record `(message, detail, hint, sql_error_code)` (all NULL when valid); type-name errors still raise |
 //! | `_pg_truetypid(attribute record, type oid)`, `_pg_truetypmod(...)` | base type OID / typmod through domains (used by information_schema: arguments arrive as (atttypid, atttypmod)-derived values per `information_schema.sql`; implement `registry::base_type_and_typmod`) |
 //! | `pg_partition_tree`, `pg_partition_ancestors`, `pg_partition_root` | over the partition edges; tables and indexes; empty / NULL unless the argument is partitioned or a partition |
-//! | `pg_get_catalog_foreign_keys()` (SRF) | `Err(unimplemented)` |
+//! | `pg_get_catalog_foreign_keys()` (SRF) | rows `(fktable regclass, fkcols text[], pktable regclass, pkcols text[], is_array, is_opt)` from `catalog_fk::CATALOG_FKS`, in PG's order |
 use super::CatalogCallCtx;
 use crate::acl::{acldefault, AclObject};
 use crate::builtin::{DEFAULT_TABLESPACE, GLOBAL_TABLESPACE};
@@ -64,6 +64,7 @@ pub const NAMES: &[&str] = &[
     "_pg_truetypmod",
     "pg_partition_root",
     "pg_get_keywords",
+    "pg_get_publication_tables",
     "pg_options_to_table",
     "pg_partition_tree",
     "pg_partition_ancestors",
@@ -76,12 +77,14 @@ pub const NAMES: &[&str] = &[
     "aclinsert",
     "aclremove",
     "hash_aclitem",
+    "hash_aclitem_extended",
 ];
 
 /// Set-returning procs among [`NAMES`].
 // CONTRACT
 pub const SET_NAMES: &[&str] = &[
     "pg_get_keywords",
+    "pg_get_publication_tables",
     "pg_options_to_table",
     "pg_partition_tree",
     "pg_partition_ancestors",
@@ -115,6 +118,7 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
             format!("{} is no longer supported", proc.name),
         )),
         "hash_aclitem" => hash_aclitem(ctx, args),
+        "hash_aclitem_extended" => hash_aclitem_extended(ctx, args),
         "pg_tablespace_location" => tablespace_location(ctx, args),
         "pg_indexam_has_property" => indexam_has_property(ctx, args),
         "pg_index_has_property" => index_has_property(ctx, args),
@@ -136,7 +140,7 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
             true_type(ctx, args).map(|found| found.map_or(Datum::Null, |(_, typmod)| Datum::Int4(typmod)))
         }
         "pg_partition_root" => Ok(partition_member(ctx, args).map_or(Datum::Null, |rel| {
-            let root = ctx.env.snapshot().partition_ancestors(rel).last().copied().unwrap_or(rel);
+            let root = ctx.env.snapshot().attached_ancestors(rel).last().copied().unwrap_or(rel);
             Datum::Oid(root)
         })),
         other => Err(PgError::internal(format!("function {other} is not a scalar introspection function"))),
@@ -149,15 +153,14 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
 pub fn call_set(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<Vec<Datum>> {
     match proc.name {
         "pg_get_keywords" => keyword_rows(),
+        "pg_get_publication_tables" => publication_table_rows(ctx, args),
         "pg_options_to_table" => options_rows(args),
         "aclexplode" => aclexplode_rows(ctx, args),
         "pg_partition_tree" => Ok(partition_member(ctx, args).map_or_else(Vec::new, |rel| partition_tree_rows(ctx, rel))),
         "pg_partition_ancestors" => Ok(partition_member(ctx, args).map_or_else(Vec::new, |rel| {
-            std::iter::once(rel).chain(ctx.env.snapshot().partition_ancestors(rel)).map(Datum::Oid).collect()
+            std::iter::once(rel).chain(ctx.env.snapshot().attached_ancestors(rel)).map(Datum::Oid).collect()
         })),
-        "pg_get_catalog_foreign_keys" => {
-            Err(PgError::unimplemented("CAT-49", "pg_get_catalog_foreign_keys (catalog foreign-key metadata)"))
-        }
+        "pg_get_catalog_foreign_keys" => Ok(catalog_fk_rows()),
         other => Err(PgError::internal(format!("function {other} is not a set-returning introspection function"))),
     }
 }
@@ -174,7 +177,7 @@ fn partition_member(ctx: &CatalogCallCtx, args: &[Datum]) -> Option<Oid> {
 /// partitions of one parent in OID order (PG `find_all_inheritors`).
 fn partition_tree_rows(ctx: &CatalogCallCtx, root: Oid) -> Vec<Datum> {
     let snap = ctx.env.snapshot();
-    let mut tree = vec![(root, snap.partition_parent(root), 0i32)];
+    let mut tree = vec![(root, snap.attached_ancestors(root).first().copied(), 0i32)];
     let mut next = 0;
     while let Some(&(parent, _, level)) = tree.get(next) {
         for child in snap.partition_children(parent) {
@@ -339,8 +342,13 @@ fn filenode_relation(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
     let first = snap.filenode_of(filenode) == filenode
         && snap.class_identity(filenode).is_some_and(|(_, _, kind)| kind.has_storage());
     let owner = if first { Some(filenode) } else { rewritten().filter(|_| filenode != 0) };
+    // Temporary relations are not found by file node (`RelidByFilenode` skips them).
+    let temp = |oid: Oid| match snap.relation(oid) {
+        Some(r) => r.persistence == crate::model::Persistence::Temp,
+        None => snap.index(oid).and_then(|i| snap.relation(i.table)).is_some_and(|t| t.persistence == crate::model::Persistence::Temp),
+    };
     Ok(match owner {
-        Some(oid) if tablespace == relation_tablespace(ctx.env, oid) => Datum::Oid(oid),
+        Some(oid) if tablespace == relation_tablespace(ctx.env, oid) && !temp(oid) => Datum::Oid(oid),
         _ => Datum::Null,
     })
 }
@@ -348,7 +356,7 @@ fn filenode_relation(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
 /// The tablespace that holds the relation or index `oid`.
 fn relation_tablespace(env: &CatalogEnv, oid: Oid) -> Oid {
     let snap = env.snapshot();
-    if crate::vrel::pg_class::SHARED_CATALOGS.contains(&oid) {
+    if crate::builtin::is_shared_relation(oid) {
         return GLOBAL_TABLESPACE;
     }
     let index = || snap.index(oid).or_else(|| snap.toast_indexes().find(|i| i.oid == oid)).map(|i| i.tablespace);
@@ -493,31 +501,14 @@ fn column_property(env: &CatalogEnv, method: IndexMethod, part: KeyPart, prop: &
         "orderable" => Some(am.order && part.opclass.is_some()),
         "distance_orderable" if am.order_by_op => part.opclass.map(|class| distance_orderable(env, method, class)),
         "distance_orderable" => Some(false),
-        "returnable" => match method {
-            IndexMethod::Btree => Some(true),
-            IndexMethod::Gist => part.opclass.map(|class| {
-                index_am::support_proc(env, class, GIST_FETCH).is_some()
-                    || index_am::support_proc(env, class, GIST_COMPRESS).is_none()
-            }),
-            // PG `spgcanreturn`: INCLUDE columns always, the key when its leaf values are not lossy.
-            IndexMethod::SpGist => Some(match part.opclass.filter(|_| part.position == 1) {
-                Some(class) => index_am::support_proc(env, class, SPGIST_CONFIG)
-                    .and_then(|config| env.internal_symbol(config))
-                    .is_some_and(|config| config != "spg_bbox_quad_config"),
-                None => true,
-            }),
-            IndexMethod::Hash | IndexMethod::Gin | IndexMethod::Brin => Some(false),
-        },
+        "returnable" => index_am::returnable(env, method, part.position, part.opclass),
         "search_array" => of_key(am.search_array),
         "search_nulls" => of_key(am.search_nulls),
         _ => None,
     }
 }
 
-const GIST_COMPRESS: i16 = 3;
 const GIST_DISTANCE: i16 = 8;
-const GIST_FETCH: i16 = 9;
-const SPGIST_CONFIG: i16 = 1;
 
 /// Whether an index column can return its rows by distance: a GiST class needs the distance function,
 /// an SP-GiST family an ordering operator on the input type.
@@ -696,13 +687,32 @@ fn input_error(ctx: &CatalogCallCtx, value: &str, type_name: &str) -> Result<Opt
     io_ctx.now = ctx.session.transaction_timestamp();
     match io::input(&io_ctx, ty, value) {
         Ok(_) => Ok(None),
-        Err(err) if is_hard_error(&err) => Err(err),
+        Err(err) if is_hard_error(&err) || is_hard_name_error(ty, &err) => Err(err),
         Err(err) => Ok(Some(err)),
     }
 }
 
 fn is_hard_error(err: &PgError) -> bool {
     matches!(err.sqlstate.class(), "XX" | "53" | "54" | "57" | "58" | "0A")
+}
+
+/// PostgreSQL's `reg*` input functions report only some failures softly. The type-name grammar, type
+/// modifiers and over-long qualified names raise even here; a blank or `SETOF` name is the soft one.
+fn is_hard_name_error(ty: pgarbor_types::TypeId, err: &PgError) -> bool {
+    use pgarbor_types::oids;
+    let reads_names = matches!(
+        ty.oid,
+        oids::REGTYPE
+            | oids::REGPROC
+            | oids::REGPROCEDURE
+            | oids::REGOPER
+            | oids::REGOPERATOR
+            | oids::REGCLASS
+            | oids::REGCOLLATION
+    );
+    reads_names
+        && (err.sqlstate == SqlState::SYNTAX_ERROR && !err.message.starts_with("invalid type name")
+            || err.sqlstate == SqlState::INVALID_PARAMETER_VALUE)
 }
 
 fn input_is_valid(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
@@ -855,10 +865,15 @@ fn acldefault_fn(_ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
 
 /// The items of an `aclitem[]` argument (PG `check_acl`); `None` for a NULL argument.
 fn acl_arg(ctx: &CatalogCallCtx, args: &[Datum], i: usize) -> Result<Option<Vec<AclItem>>> {
-    let arr = match args.get(i) {
-        None | Some(Datum::Null) => return Ok(None),
-        Some(Datum::Array(arr)) => arr,
-        Some(other) => return Err(PgError::internal(format!("expected aclitem[], got {}", other.variant_name()))),
+    args.get(i).map_or(Ok(None), |d| acl_from_datum(ctx.env, d))
+}
+
+/// The items of an `aclitem[]` value; `None` for NULL.
+pub(crate) fn acl_from_datum(env: &CatalogEnv, value: &Datum) -> Result<Option<Vec<AclItem>>> {
+    let arr = match value {
+        Datum::Null => return Ok(None),
+        Datum::Array(arr) => arr,
+        other => return Err(PgError::internal(format!("expected aclitem[], got {}", other.variant_name()))),
     };
     if arr.ndims() != 1 {
         return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "ACL arrays must be one-dimensional"));
@@ -866,20 +881,20 @@ fn acl_arg(ctx: &CatalogCallCtx, args: &[Datum], i: usize) -> Result<Option<Vec<
     if arr.items.iter().any(Datum::is_null) {
         return Err(PgError::new(SqlState::NULL_VALUE_NOT_ALLOWED, "ACL arrays must not contain null values"));
     }
-    arr.items.iter().map(|d| acl_item(ctx, d)).collect::<Result<Vec<_>>>().map(Some)
+    arr.items.iter().map(|d| acl_item(env, d)).collect::<Result<Vec<_>>>().map(Some)
 }
 
 fn acl_item_arg(ctx: &CatalogCallCtx, args: &[Datum], i: usize) -> Result<Option<AclItem>> {
-    args.get(i).filter(|d| !d.is_null()).map(|d| acl_item(ctx, d)).transpose()
+    args.get(i).filter(|d| !d.is_null()).map(|d| acl_item(ctx.env, d)).transpose()
 }
 
 /// The item behind an `aclitem` value, which is kept in its output form.
-fn acl_item(ctx: &CatalogCallCtx, d: &Datum) -> Result<AclItem> {
+fn acl_item(env: &CatalogEnv, d: &Datum) -> Result<AclItem> {
     let text =
         d.as_str().ok_or_else(|| PgError::internal(format!("expected aclitem, got {}", d.variant_name())))?;
     let role_oid = |name: &str| match name.strip_prefix(ACL_ROLE_OID) {
         Some(oid) => oid.parse().ok(),
-        None => ctx.env.role_oid(name).ok(),
+        None => env.role_oid(name).ok(),
     };
     parse_acl_item(text, text, &role_oid)
 }
@@ -904,6 +919,16 @@ fn hash_aclitem(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
     }))
 }
 
+/// `hash_aclitem_extended(aclitem, seed)`: the sum of `hash_aclitem` widened to 64 bits; a zero seed
+/// keeps the sum, any other seed hashes it (PG `hash_aclitem_extended`).
+fn hash_aclitem_extended(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
+    let Some(item) = acl_item_arg(ctx, args, 0)? else { return Ok(Datum::Null) };
+    let Some(seed) = args.get(1).and_then(|d| d.as_i64()) else { return Ok(Datum::Null) };
+    let sum = item.privileges.wrapping_add(item.grantee).wrapping_add(item.grantor) as u32;
+    let hash = if seed == 0 { u64::from(sum) } else { pgarbor_types::compare::pg_hash_uint32_extended(sum, seed as u64)? };
+    Ok(Datum::Int8(hash as i64))
+}
+
 /// `aclexplode(aclitem[])`: one row (grantor, grantee, privilege_type, is_grantable) per privilege
 /// bit of each item, items in array order and privileges in ascending acl bit (PG `aclexplode`).
 fn aclexplode_rows(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Vec<Datum>> {
@@ -924,8 +949,54 @@ fn aclexplode_rows(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Vec<Datum>> {
     Ok(rows)
 }
 
+/// `pg_get_catalog_foreign_keys()`: one row per catalog foreign key, in the order of PG's table.
+fn catalog_fk_rows() -> Vec<Datum> {
+    let text_array = |cols: &[&str]| Datum::array(Array::from_vec(25, cols.iter().map(|c| Datum::text(*c)).collect()));
+    super::catalog_fk::CATALOG_FKS
+        .iter()
+        .map(|fk| {
+            Datum::Record(vec![
+                Datum::Oid(fk.fk_table),
+                text_array(fk.fk_cols),
+                Datum::Oid(fk.pk_table),
+                text_array(fk.pk_cols),
+                Datum::Bool(fk.is_array),
+                Datum::Bool(fk.is_opt),
+            ])
+        })
+        .collect()
+}
+
 /// `pg_options_to_table(text[])`: `name=value` elements split at the first `=`; a missing value is NULL.
 /// NULL elements are skipped (PG `untransformRelOptions`).
+fn publication_table_rows(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Vec<Datum>> {
+    use crate::vrel::pg_publication::{filter_text, published_tables};
+    let Some(Datum::Array(names)) = args.first() else { return Ok(Vec::new()) };
+    let snap = ctx.env.snapshot();
+    let publications = snap.publications();
+    let mut wanted = Vec::with_capacity(names.items.len());
+    for item in &names.items {
+        let Datum::Text(name) = item else { continue };
+        let found = publications.iter().find(|p| p.name == name.as_str()).copied().ok_or_else(|| {
+            PgError::new(SqlState::UNDEFINED_OBJECT, format!("publication \"{name}\" does not exist"))
+        })?;
+        wanted.push(found);
+    }
+    Ok(published_tables(snap, &wanted)
+        .into_iter()
+        .map(|t| {
+            let attnums = t.attnums();
+            let attrs = if attnums.is_empty() { Datum::Null } else { crate::vrel::rowbuild::d::int2vector(&attnums) };
+            Datum::Record(vec![
+                Datum::Oid(t.publication.oid),
+                Datum::Oid(t.relation.oid),
+                attrs,
+                filter_text(ctx.env, t.member),
+            ])
+        })
+        .collect())
+}
+
 fn options_rows(args: &[Datum]) -> Result<Vec<Datum>> {
     let arr = match args.first() {
         None | Some(Datum::Null) => return Ok(Vec::new()),
@@ -974,6 +1045,19 @@ mod tests {
         let io_config = IoConfig::default();
         let ctx = CatalogCallCtx { env, session: &NullSessionInfo, io_config: &io_config };
         call(&ctx, proc_named(name), args)
+    }
+
+    #[test]
+    fn catalog_foreign_keys_keep_pg_order() {
+        let rows = catalog_fk_rows();
+        assert_eq!(rows.len(), 219);
+        // PG: first pg_proc.pronamespace => pg_namespace.oid, last pg_subscription_rel.srrelid => pg_class.oid.
+        let Datum::Record(first) = &rows[0] else { panic!("expected a record") };
+        assert!(matches!(first[0], Datum::Oid(1255)));
+        assert!(matches!(first[2], Datum::Oid(2615)));
+        let Datum::Record(last) = &rows[218] else { panic!("expected a record") };
+        assert!(matches!(last[0], Datum::Oid(6102)));
+        assert!(matches!(last[2], Datum::Oid(1259)));
     }
 
     #[test]
@@ -1040,6 +1124,10 @@ mod tests {
         assert_eq!(empty.message, "ACL arrays must be one-dimensional");
         // PostgreSQL 18.6: hash_aclitem(makeaclitem(0, 10, 'SELECT,INSERT', true)) = 13
         assert_eq!(call_named(&env, "hash_aclitem", &[Datum::text("=a*r*/postgres")])?, Datum::Int4(13));
+        // seed 0 keeps the 32-bit sum; other seeds hash it (hash_func: extended0 = standard).
+        let item = Datum::text("=a*r*/postgres");
+        assert_eq!(call_named(&env, "hash_aclitem_extended", &[item.clone(), Datum::Int8(0)])?, Datum::Int8(13));
+        assert_ne!(call_named(&env, "hash_aclitem_extended", &[item, Datum::Int8(1)])?, Datum::Int8(13));
         Ok(())
     }
 

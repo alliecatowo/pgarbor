@@ -548,6 +548,21 @@ fn search_and_cycle_work_in_a_view_and_with_a_wildcard_self_reference() {
 }
 
 #[test]
+fn a_view_keeps_the_cycle_mark_values_of_their_common_type() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(
+        &mut s,
+        "CREATE VIEW v AS WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT t.n + 1 FROM t WHERE n < 3) \
+         CYCLE n SET looped TO 1 DEFAULT 2.5 USING path SELECT looped::text FROM t",
+    );
+    assert_eq!(rows(&mut s, "SELECT * FROM v"), vec![vec![Datum::Text("2.5".into())]; 3]);
+    let def = rows(&mut s, "SELECT pg_get_viewdef('v')");
+    let Some(Datum::Text(def)) = def.first().and_then(|r| r.first()) else { panic!("no definition") };
+    assert!(def.contains("CYCLE n SET looped TO 1 DEFAULT 2.5 USING path"), "{def}");
+}
+
+#[test]
 fn a_case_nested_in_an_expression_breaks_its_lines_in_a_view_definition() {
     let db = Database::in_memory().unwrap();
     let mut s = session(&db, "main");

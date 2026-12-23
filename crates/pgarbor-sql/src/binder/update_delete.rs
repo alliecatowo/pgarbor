@@ -47,13 +47,15 @@
 use pgarbor_catalog::model::IdentityKind;
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::{oids, TypeId};
+use sqlparser::ast::helpers::attached_token::AttachedToken;
 use sqlparser::ast::{
+    TableWithJoins,
     Assignment, AssignmentTarget, Delete, Expr, FromTable, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
     Ident, ObjectName, ObjectNamePart, Query, Spanned, TableFactor, Update, UpdateTableFromKind,
 };
 
 use super::coerce::coerce_assignment;
-use super::context::{Binder, ExprCtx};
+use super::context::{Binder, BoundArg, ExprCtx};
 use super::expr::{bind_arg, bind_boolean};
 use super::expr_sublink::bind_nested_query;
 use super::from::bind_from_clause;
@@ -62,7 +64,8 @@ use super::scope::{mark_access, AccessKind, QueryScope, ScopeKind};
 use super::target_table::{open_target_table, DmlKind};
 use crate::diag;
 use crate::ir::{
-    AssignTarget, Assignment as BoundAssignment, BoundDelete, BoundExpr, BoundStatement, BoundUpdate, ExprKind,
+    FromItem,
+    AssignTarget, Assignment as BoundAssignment, BoundDelete, BoundExpr, BoundStatement, BoundUpdate, DistinctSpec, ExprKind, QueryBody,
     RangeEntry, RowExpr, SubLink, SubLinkKind, TargetColumn, TargetTable,
 };
 
@@ -215,11 +218,27 @@ fn current_of_cursor(e: &Expr) -> Option<&Ident> {
     }
 }
 
+/// The FROM or USING items of an UPDATE or DELETE, which cannot read the target table (PG `transformUpdateStmt`).
+fn bind_beside_target(b: &mut Binder, items: &[TableWithJoins]) -> Result<Vec<FromItem>> {
+    let target = b.scope()?.namespace.len();
+    let hide = |b: &mut Binder, hidden: bool| -> Result<()> {
+        for item in b.scope_mut()?.namespace.iter_mut().take(target) {
+            item.lateral_only = hidden;
+            item.lateral_ok = !hidden;
+        }
+        Ok(())
+    };
+    hide(b, true)?;
+    let from = bind_from_clause(b, items)?;
+    hide(b, false)?;
+    Ok(from)
+}
+
 fn bind_update_in_scope(b: &mut Binder, u: &Update, name: &ObjectName, alias: Option<&Ident>) -> Result<BoundStatement> {
     let (mut target, target_rt) = open_target_table(b, name, alias, DmlKind::Update, false)?;
     // `open_target_table` already put the target in the namespace (SET, WHERE, RETURNING); FROM items follow.
     let from = match &u.from {
-        Some(UpdateTableFromKind::BeforeSet(items)) | Some(UpdateTableFromKind::AfterSet(items)) => bind_from_clause(b, items)?,
+        Some(UpdateTableFromKind::BeforeSet(items)) | Some(UpdateTableFromKind::AfterSet(items)) => bind_beside_target(b, items)?,
         None => Vec::new(),
     };
     let assignments = bind_assignments(b, &u.assignments, &target, target_rt)?;
@@ -251,7 +270,7 @@ fn bind_update_in_scope(b: &mut Binder, u: &Update, name: &ObjectName, alias: Op
 fn bind_delete_in_scope(b: &mut Binder, d: &Delete, name: &ObjectName, alias: Option<&Ident>) -> Result<BoundStatement> {
     let (target, target_rt) = open_target_table(b, name, alias, DmlKind::Delete, false)?;
     let using = match &d.using {
-        Some(items) => bind_from_clause(b, items)?,
+        Some(items) => bind_beside_target(b, items)?,
         None => Vec::new(),
     };
     let where_ = match &d.selection {
@@ -461,15 +480,19 @@ fn bind_set_value(b: &mut Binder, value: &Expr, col: &SetCol) -> Result<BoundExp
 /// a sub-SELECT (PG `transformMultiAssignRef`).
 fn bind_multi_source(b: &mut Binder, a: &Assignment, cols: &[SetCol]) -> Result<BoundExpr> {
     let pos = b.pos(&a.value);
-    let items: Option<Vec<&Expr>> = match &a.value {
-        Expr::Tuple(items) => Some(items.iter().collect()),
-        Expr::Nested(e) if cols.len() == 1 => Some(vec![e.as_ref()]),
+    let items: Option<Vec<Expr>> = match &a.value {
+        Expr::Tuple(items) => Some(items.clone()),
+        Expr::Nested(e) if cols.len() == 1 => Some(vec![e.as_ref().clone()]),
         Expr::Function(f) => row_function_args(f),
         Expr::Subquery(q) => return bind_subquery_source(b, q, cols, pos),
         _ => None,
     };
     match items {
-        Some(items) => bind_row_items(b, &items, cols, pos),
+        Some(items) => {
+            let items = expand_row_stars(b, items)?;
+            let refs: Vec<&Expr> = items.iter().collect();
+            bind_row_items(b, &refs, cols, pos)
+        }
         None => Err(diag::with_position(
             PgError::new(
                 SqlState::FEATURE_NOT_SUPPORTED,
@@ -480,18 +503,48 @@ fn bind_multi_source(b: &mut Binder, a: &Assignment, cols: &[SetCol]) -> Result<
     }
 }
 
+/// Each `t.*` item of a row source becomes the columns of `t` (PG `transformExpressionList`). A name that is
+/// no FROM item stays a whole-row value.
+fn expand_row_stars(b: &mut Binder, items: Vec<Expr>) -> Result<Vec<Expr>> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Expr::QualifiedWildcard(name, _) = &item else {
+            out.push(item);
+            continue;
+        };
+        let qualifier = b.qual(name)?;
+        if super::scope::find_rel_item(b, qualifier.schema_str(), &qualifier.name, qualifier.pos)?.is_none() {
+            out.push(item);
+            continue;
+        }
+        let written: Vec<Ident> = name.0.iter().filter_map(|part| part.as_ident().cloned()).collect();
+        let span = written.first().map_or_else(sqlparser::tokenizer::Span::empty, |id| id.span);
+        for (column, _) in super::scope::expand_star(b, Some(&qualifier), qualifier.pos)? {
+            let mut path = written.clone();
+            let mut field = Ident::with_quote('"', column);
+            field.span = span;
+            path.push(field);
+            out.push(Expr::CompoundIdentifier(path));
+        }
+    }
+    Ok(out)
+}
+
 /// `ROW(e1, e2, ..)` arguments when `f` is the unquoted function `row`.
-fn row_function_args(f: &Function) -> Option<Vec<&Expr>> {
+fn row_function_args(f: &Function) -> Option<Vec<Expr>> {
     if !super::expr_func::is_row_keyword(f) {
         return None;
     }
     match &f.args {
         FunctionArguments::None => Some(Vec::new()),
         FunctionArguments::List(list) => {
-            let mut out: Vec<&Expr> = Vec::with_capacity(list.args.len());
+            let mut out: Vec<Expr> = Vec::with_capacity(list.args.len());
             for arg in &list.args {
                 match arg {
-                    FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => out.push(e),
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => out.push(e.clone()),
+                    FunctionArg::Unnamed(FunctionArgExpr::QualifiedWildcard(name)) => {
+                        out.push(Expr::QualifiedWildcard(name.clone(), AttachedToken::empty()))
+                    }
                     _ => return None,
                 }
             }
@@ -523,19 +576,33 @@ fn bind_row_items(b: &mut Binder, items: &[&Expr], cols: &[SetCol], pos: Option<
     Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false })), TypeId::of(oids::RECORD)))
 }
 
-/// Sub-SELECT source: `SubLink{kind: Row}`. The sub-query's output must already have the target
-/// types, because the projection is not rewritten here (a type mismatch is 0A000 until the binder
-/// can coerce the projection of a sub-query in place).
+/// Sub-SELECT source: `SubLink{kind: Row}`. An output that is not of its column's type is
+/// assignment-coerced in the projection of a plain sub-SELECT. Under DISTINCT, ORDER BY or a set
+/// operation the coercion would change the rows chosen, which is 0A000.
 fn bind_subquery_source(b: &mut Binder, q: &Query, cols: &[SetCol], pos: Option<u32>) -> Result<BoundExpr> {
-    let bq = bind_nested_query(b, q, ExprCtx::update_set())?;
+    let mut bq = bind_nested_query(b, q, ExprCtx::update_set())?;
     if bq.output.len() != cols.len() {
         return Err(diag::syntax("number of columns does not match number of values", pos));
     }
-    for (out, col) in bq.output.iter().zip(cols.iter()) {
-        if out.ty.oid != col.ty.oid || (col.ty.typmod != -1 && out.ty.typmod != col.ty.typmod) {
-            return Err(diag::unsupported_construct("type coercion of a multiple-column UPDATE sub-SELECT", pos));
-        }
+    for (n, col) in cols.iter().enumerate() {
         check_default_only(col, false)?;
+        let Some(ty) = bq.output.get(n).map(|out| out.ty) else { continue };
+        if ty.oid == col.ty.oid && (col.ty.typmod == -1 || ty.typmod == col.ty.typmod) {
+            continue;
+        }
+        let unsupported = || diag::unsupported_construct("type coercion of a multiple-column UPDATE sub-SELECT", pos);
+        let plain = bq.order_by.is_empty();
+        let QueryBody::Select(select) = &mut bq.body else { return Err(unsupported()) };
+        if !plain || !matches!(select.distinct, DistinctSpec::None) {
+            return Err(unsupported());
+        }
+        let target = select.target_list.iter_mut().filter(|t| !t.junk).nth(n).ok_or_else(unsupported)?;
+        let arg = BoundArg { expr: target.expr.clone(), pos };
+        let coerced = coerce_assignment(b, &arg, &col.name, col.ty)?;
+        target.expr = coerced;
+        if let Some(out) = bq.output.get_mut(n) {
+            out.ty = col.ty;
+        }
     }
     b.scope_mut()?.has_sublinks = true;
     Ok(BoundExpr::new(

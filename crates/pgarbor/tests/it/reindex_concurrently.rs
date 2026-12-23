@@ -83,12 +83,16 @@ fn a_drop_of_the_original_deadlocks_and_the_rebuild_goes_on() {
     execute(&mut writer, "CREATE INDEX y_a ON y (a)");
     execute(&mut writer, "BEGIN");
     execute(&mut writer, "INSERT INTO y VALUES (1)");
+    // Does not panic: the scope below joins threads that wait for the writer, which must commit first.
     let mut until_waiting = |n: i64| {
         let start = Instant::now();
         while rows(&mut watcher, "SELECT count(*) FROM pg_locks WHERE NOT granted") != [[Datum::Int8(n)]] {
-            assert!(start.elapsed() < Duration::from_secs(20), "{n} waiters never appeared");
+            if start.elapsed() >= Duration::from_secs(20) {
+                return false;
+            }
             std::thread::sleep(Duration::from_millis(5));
         }
+        true
     };
     std::thread::scope(|scope| {
         let run = |sql: &'static str| {
@@ -96,9 +100,9 @@ fn a_drop_of_the_original_deadlocks_and_the_rebuild_goes_on() {
             scope.spawn(move || session(db, "main").simple_query(sql).map(|_| ()).map_err(|e| e.message))
         };
         let reindex = run("REINDEX INDEX CONCURRENTLY y_a");
-        until_waiting(1);
+        let reindex_waited = until_waiting(1);
         let drop = run("DROP INDEX y_a");
-        until_waiting(2);
+        let drop_waited = reindex_waited && until_waiting(2);
         // The rebuild waits for the drop once the writer is gone. By then the drop has waited long enough that a late
         // wake-up does not turn the order of the two deadlock checks around.
         let longest = "SELECT max(clock_timestamp() - waitstart) > interval '300 ms' FROM pg_locks WHERE mode = 'AccessExclusiveLock' AND NOT granted";
@@ -108,6 +112,8 @@ fn a_drop_of_the_original_deadlocks_and_the_rebuild_goes_on() {
             std::thread::sleep(Duration::from_millis(5));
         }
         execute(&mut writer, "COMMIT");
+        assert!(reindex_waited, "REINDEX did not wait for the writer");
+        assert!(drop_waited, "DROP INDEX did not wait behind REINDEX");
         assert_eq!(reindex.join().expect("reindex thread"), Ok(()));
         // The rebuild then waits for the snapshot of the drop, which waits for the rebuild's lock. PG 18.6 ends the
         // drop, whose wait is the older one.

@@ -29,8 +29,8 @@
 //! `btrim`/`ltrim`/`rtrim`; `x AT TIME ZONE z` -> `timezone`; `COLLATE` -> operand's name; sub-select
 //! scalar `(select a)` -> the sub-select's FIRST output column name; `interval '1 day'` ->
 //! `interval`; a typed literal `date '2020-01-01'` -> `date`; `GROUPING(..)` -> `grouping`; `x ->>
-//! 'a'` -> `?column?`; boolean tests -> `?column?`; `NOT x` -> `?column?`; `TRUE` -> `bool`;
-//! numeric/string literals -> `?column?`. Verify each against the oracle with `select <expr>` and
+//! 'a'` -> `?column?`; boolean tests -> `?column?`; `NOT x` -> `?column?`; `TRUE`/`FALSE`,
+//! numeric and string literals -> `?column?`. Verify each against the oracle with `select <expr>` and
 //! `\gdesc`-style column names before relying on a rule.
 //!
 //! ## Column origin (`markTargetListOrigin`)
@@ -60,7 +60,11 @@ type Fig = (u8, Option<String>);
 /// consumer can type them, PG `p_resolve_unknowns = false`).
 pub fn bind_target_list(b: &mut Binder, items: &[SelectItem], ec: ExprCtx, keep_unknown: bool) -> Result<Vec<TargetEntry>> {
     let mut out: Vec<TargetEntry> = Vec::with_capacity(items.len());
+    b.scope_mut()?.target_calls.clear();
     for item in items {
+        let scope = b.scope_mut()?;
+        scope.target_calls.resize(out.len(), [None; 2]);
+        scope.item_calls = [None; 2];
         match item {
             SelectItem::UnnamedExpr(e) => {
                 let pos = b.pos(e);
@@ -76,6 +80,7 @@ pub fn bind_target_list(b: &mut Binder, items: &[SelectItem], ec: ExprCtx, keep_
                 let bound = if keep_unknown { bound } else { finish_output(b, bound, pos)? };
                 note_srf(b, &bound)?;
                 push_target(b, &mut out, bound, name)?;
+                note_calls(b)?;
             }
             SelectItem::ExprWithAlias { expr: e, alias } => {
                 // sqlparser takes `'foo' 'bar'` (string constants on one line) as `'foo' AS 'bar'`;
@@ -96,6 +101,7 @@ pub fn bind_target_list(b: &mut Binder, items: &[SelectItem], ec: ExprCtx, keep_
                 let bound = if keep_unknown { bound } else { finish_output(b, bound, pos)? };
                 note_srf(b, &bound)?;
                 push_target(b, &mut out, bound, name)?;
+                note_calls(b)?;
             }
             SelectItem::ExprWithAliases { .. } => {
                 let pos = b.pos(item);
@@ -116,6 +122,13 @@ pub fn bind_target_list(b: &mut Binder, items: &[SelectItem], ec: ExprCtx, keep_
         }
     }
     Ok(out)
+}
+
+/// Remember where the item just bound calls aggregates and window functions, for GROUP BY to report.
+fn note_calls(b: &mut Binder) -> Result<()> {
+    let scope = b.scope_mut()?;
+    scope.target_calls.push(scope.item_calls);
+    Ok(())
 }
 
 /// The expression a `(expr).*` select item expands: `e` is a field access whose last step is the parser's
@@ -311,7 +324,8 @@ pub(super) fn bind_qualified_star(
             }
             match q.schema.clone() {
                 None => {
-                    if scope::find_relation_alias(b, &q.name)?.is_some() {
+                    // A table or the alias of a join.
+                    if scope::find_rel_item(b, None, &q.name, pos)?.is_some() {
                         return scope::expand_star(b, Some(&q), pos);
                     }
                     // A relation that is in FROM but not visible here (hidden by a join alias) is an
@@ -485,11 +499,8 @@ fn figure_inner(b: &mut Binder, e: &Expr, bound: Option<&BoundExpr>) -> Result<F
             };
             (2, Some(name))
         }
-        Expr::Value(v) => match &v.value {
-            // PG makes TRUE/FALSE a boolean constant whose type name is `bool`.
-            Value::Boolean(_) => (1, Some("bool".to_string())),
-            _ => (0, None),
-        },
+        // TRUE and FALSE are constants like any other (PG 15 on): only `bool 't'` is named for its type.
+        Expr::Value(_) => (0, None),
         Expr::TypedString(ts) => {
             let pos = b.pos(e);
             (1, Some(type_colname(b, &ts.data_type, pos)?))
@@ -598,7 +609,7 @@ mod tests {
     fn names_of_case_and_literals() {
         assert_eq!(colname("case when true then 1 end"), "case");
         assert_eq!(colname("case when true then 1 else a end"), "a");
-        assert_eq!(colname("true"), "bool");
+        assert_eq!(colname("true"), "?column?");
         assert_eq!(colname("1 + 1"), "?column?");
         assert_eq!(colname("a is null"), "?column?");
         assert_eq!(colname("not a"), "?column?");

@@ -4,7 +4,7 @@
 //! `comment.c` (`CommentObject`), `user.c` (`DropOwnedObjects`, `ReassignOwnedObjects`),
 //! `dbcommands.c` (`dropdb`), `gram.y` (`DropStmt`).
 //!
-//! **DROP carries NAMES, not OIDs** (`BoundDrop { kind, targets: Vec<DropTarget>, if_exists, cascade }`):
+//! **DROP carries NAMES, not OIDs** (`BoundDrop { kind, targets: Vec<DropTarget>, if_exists, cascade, concurrently: false }`):
 //! the catalog's `CatalogTxn::drop_by_names` resolves them because NOTICE/ERROR wording depends on the
 //! lookup outcome. The binder only converts syntax:
 //! * `Statement::Drop { object_type, if_exists, names, cascade, restrict, purge, temporary, table }`:
@@ -45,7 +45,7 @@ use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_catalog::{builtin, errors, CatalogEnv};
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
 use pgarbor_types::catalog_data::ProcKind;
-use pgarbor_types::names::format_type;
+use pgarbor_types::names::{display_name, format_type};
 use sqlparser::ast::{
     ArgMode, CascadeOption, CommentObject, DropBehavior, FunctionDesc, Ident, ObjectName, ObjectNamePart, ObjectType,
     OperateFunctionArg, Spanned, Statement, TruncateIdentityOption,
@@ -205,7 +205,7 @@ fn arg_type_oids(b: &mut Binder, list: &[OperateFunctionArg], pos: Option<u32>) 
 
 /// Targets of `DROP FUNCTION f(...)`, `DROP PROCEDURE p(...)`: `args` is `None` when the argument
 /// list was omitted.
-fn routine_targets(b: &mut Binder, descs: &[FunctionDesc]) -> Result<Vec<DropTarget>> {
+fn routine_targets(b: &mut Binder, descs: &[FunctionDesc], if_exists: bool) -> Result<Vec<DropTarget>> {
     let mut out = Vec::with_capacity(descs.len());
     for desc in descs {
         let q = name_of(b, &desc.name)?;
@@ -213,7 +213,15 @@ fn routine_targets(b: &mut Binder, descs: &[FunctionDesc]) -> Result<Vec<DropTar
         // carries no position.
         let (args, arg_spellings) = match &desc.args {
             None => (None, None),
-            Some(list) => (Some(arg_type_oids(b, list, None)?), Some(arg_type_spellings(b, list, None)?)),
+            Some(list) => match arg_type_oids(b, list, None) {
+                Ok(types) => (Some(types), Some(arg_type_spellings(b, list, None)?)),
+                // IF EXISTS skips a routine whose argument types are not there.
+                Err(e) if if_exists && matches!(e.sqlstate, SqlState::UNDEFINED_OBJECT | SqlState::INVALID_SCHEMA_NAME) => {
+                    b.notice(notice(format!("{}, skipping", e.message)));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            },
         };
         // PG `LookupFuncWithArgs`: a non-empty list with no parameter mode at all (no IN/OUT/INOUT/VARIADIC).
         let all_args_lookup = desc.args.as_ref().is_some_and(|list| !list.is_empty() && list.iter().all(|a| a.mode.is_none()));
@@ -223,7 +231,7 @@ fn routine_targets(b: &mut Binder, descs: &[FunctionDesc]) -> Result<Vec<DropTar
 }
 
 fn drop_bound(kind: DropKind, targets: Vec<DropTarget>, if_exists: bool, cascade: bool) -> BoundStatement {
-    BoundStatement::Drop(Box::new(BoundDrop { kind, targets, if_exists, cascade }))
+    BoundStatement::Drop(Box::new(BoundDrop { kind, targets, if_exists, cascade, concurrently: false }))
 }
 
 /// `DROP DATABASE [IF EXISTS] name` (one name, no CASCADE/RESTRICT in PG's grammar).
@@ -279,13 +287,19 @@ pub fn bind_drop(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> {
             Ok(drop_bound(kind, targets, *if_exists, *cascade))
         }
         Statement::DropFunction(d) => {
-            let targets = routine_targets(b, &d.func_desc)?;
+            let targets = routine_targets(b, &d.func_desc, d.if_exists)?;
+            if targets.is_empty() {
+                return Ok(BoundStatement::Noop { tag: "DROP FUNCTION".to_string(), notices: Vec::new() });
+            }
             // `DROP ROUTINE` (PG `OBJECT_ROUTINE`) matches a function or a procedure of any kind.
             let kind = if b.scratch.contains_key(DROP_ROUTINE_KEY) { DropKind::Routine } else { DropKind::Function };
             Ok(drop_bound(kind, targets, d.if_exists, is_cascade(&d.drop_behavior)))
         }
         Statement::DropProcedure { if_exists, proc_desc, drop_behavior } => {
-            let targets = routine_targets(b, proc_desc)?;
+            let targets = routine_targets(b, proc_desc, *if_exists)?;
+            if targets.is_empty() {
+                return Ok(BoundStatement::Noop { tag: "DROP PROCEDURE".to_string(), notices: Vec::new() });
+            }
             Ok(drop_bound(DropKind::Procedure, targets, *if_exists, is_cascade(drop_behavior)))
         }
         Statement::DropDomain(d) => {
@@ -367,7 +381,7 @@ pub fn bind_truncate(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement>
         let oid = truncate_target(env, &q, target.only)?;
         // Without ONLY the statement also truncates every inheritance and partition descendant
         // (PG `find_all_inheritors`), appended after the named table in tree order.
-        let members = if target.only { vec![oid] } else { env.snapshot().inheritance_tree(oid) };
+        let members = if target.only { vec![oid] } else { env.without_other_temp(env.snapshot().inheritance_tree(oid)) };
         for member in members {
             if !tables.contains(&member) {
                 tables.push(member);
@@ -581,7 +595,7 @@ fn comment_routine(
     };
     let types = arg_type_oids(b, list, q.pos)?;
     let Some(cand) = cands.iter().filter(|c| c.arg_types == types).min_by_key(|c| c.path_pos) else {
-        let sig = format!("{}({})", q.display(), oid_type_names(env, &types)?);
+        let sig = format!("{}({})", q.display(), oid_type_names(env, &types));
         if if_exists {
             return Ok(Resolved::Skip(notice(format!("{word} {sig} does not exist, skipping"))));
         }
@@ -592,7 +606,7 @@ fn comment_routine(
         return Err(at(err, q.pos));
     };
     if !kind_matches(kind, &cand.kind) {
-        let sig = format!("{}({})", q.display(), oid_type_names(env, &types)?);
+        let sig = format!("{}({})", q.display(), oid_type_names(env, &types));
         return Err(at(errors::wrong_routine_kind(&sig, word), q.pos));
     }
     Ok(Resolved::Addr(ObjectAddress::proc(cand.oid)))
@@ -607,13 +621,10 @@ fn kind_matches(kind: RoutineKind, proc_kind: &ProcKind) -> bool {
     }
 }
 
-/// Type names of an argument list for messages (`integer, text`).
-fn oid_type_names(env: &CatalogEnv, oids: &[Oid]) -> Result<String> {
-    let mut names = Vec::with_capacity(oids.len());
-    for oid in oids {
-        names.push(format_type(env, *oid, -1)?);
-    }
-    Ok(names.join(", "))
+/// Type names of an argument list for messages (`integer, text`): PG `func_signature_string` uses
+/// `format_type_be`, so `bpchar` shows as `character`.
+fn oid_type_names(env: &CatalogEnv, oids: &[Oid]) -> String {
+    oids.iter().map(|oid| display_name(env, *oid)).collect::<Vec<_>>().join(", ")
 }
 
 /// COMMENT ON ROLE / USER name.
@@ -945,6 +956,19 @@ mod tests {
         assert_eq!(d.targets, vec![DropTarget::simple("a"), DropTarget::simple("b")]);
         assert!(d.if_exists);
         assert!(d.cascade);
+        Ok(())
+    }
+
+    #[test]
+    fn drop_group_is_drop_role() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        // `DROP GROUP` is a spelling the parser front end rewrites, so the statement goes through it.
+        let parsed = crate::parser::parse("drop group r")?;
+        let statement = parsed[0].as_ast().expect("an AST statement").clone();
+        let out = with_binder(&env, "drop role r", |b, _| bind_drop(b, &statement))?;
+        let BoundStatement::Drop(d) = out else { panic!("expected a Drop statement") };
+        assert_eq!(d.kind, DropKind::Role);
+        assert_eq!(d.targets, vec![DropTarget::simple("r")]);
         Ok(())
     }
 

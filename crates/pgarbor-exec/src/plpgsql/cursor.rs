@@ -14,8 +14,8 @@ use crate::context::ExecContext;
 use crate::cursors::{self, Direction, Portal};
 use crate::spi::SpiResult;
 
-fn pid(cx: &ExecContext) -> i32 {
-    cx.se.services.backend_pid()
+fn session(cx: &ExecContext) -> crate::context::SessionKey {
+    cx.se.services.session_key()
 }
 
 impl Interp {
@@ -63,24 +63,31 @@ impl Interp {
         }
         // Positional or named (`name := value` / `name => value`) arguments.
         let mut values: Vec<Option<String>> = vec![None; decl.args.len()];
-        let mut positional = 0usize;
-        for g in &given {
+        // PG `read_cursor_args`: a named argument goes to its parameter, a positional one to the slot of
+        // its own place in the list (so `c1(p1 := 1, 2)` gives 2 to the second parameter); a slot filled twice
+        // is an error.
+        for (idx, g) in given.iter().enumerate() {
             let named = g.find(":=").map(|p| (p, 2)).or_else(|| g.find("=>").map(|p| (p, 2)));
-            match named {
+            let (k, value) = match named {
                 Some((p, l)) if g[..p].trim().chars().all(|c| c.is_alphanumeric() || c == '_') => {
                     let n = g[..p].trim().to_lowercase();
                     let k = decl.args.iter().position(|(an, _)| *an == n).ok_or_else(|| {
                         PgError::new(SqlState::SYNTAX_ERROR, format!("cursor \"{cname}\" has no argument named \"{n}\""))
                     })?;
-                    values[k] = Some(g[p + l..].trim().to_string());
+                    (k, g[p + l..].trim().to_string())
                 }
-                _ => {
-                    if positional < values.len() {
-                        values[positional] = Some(g.trim().to_string());
-                    }
-                    positional += 1;
-                }
+                _ => (idx, g.trim().to_string()),
+            };
+            // Positional arguments past the last parameter are reported as too many below.
+            let Some(slot) = values.get_mut(k) else { continue };
+            if slot.is_some() {
+                let name = decl.args[k].0.clone();
+                return Err(PgError::new(
+                    SqlState::SYNTAX_ERROR,
+                    format!("value for parameter \"{name}\" of cursor \"{cname}\" specified more than once"),
+                ));
             }
+            *slot = Some(value);
         }
         if given.len() > decl.args.len() {
             return Err(PgError::new(SqlState::SYNTAX_ERROR, format!("too many arguments for cursor \"{cname}\"")));
@@ -134,42 +141,76 @@ impl Interp {
         Ok((r?, decl.scroll, decl.query.text.clone()))
     }
 
-    /// Register the portal of a cursor whose query has just run.
+    /// Register the cursor whose query [`Self::open_query`] has just opened. Without SCROLL or NO SCROLL the plan
+    /// decides which it is (PG `SPI_cursor_open_internal`).
     fn open_portal(&mut self, cx: &mut ExecContext, name: &str, rows: SpiResult, scroll: Option<bool>, text: String) -> Result<()> {
-        let txn = cx.txn.txn_id();
-        let mut portal = Portal::new(name, rows.columns, rows.rows, txn);
-        // Without SCROLL or NO SCROLL the plan decides (PG `SPI_cursor_open_internal`).
-        portal.scroll = scroll.unwrap_or(cx.stmt.cursor_backward);
-        portal.no_scroll = !portal.scroll;
+        let source = cx.stmt.cursor_source.take().unwrap_or_else(|| cursors::Source::rows(rows.rows));
+        let mut portal = Portal::new(name, rows.columns, source, scroll.unwrap_or(cx.stmt.cursor_backward), cx.txn.txn_id());
         portal.statement = text;
         portal.creation_ts = cx.se.statement_ts;
-        portal.positions = Rc::new(cursors::CursorPositions(std::mem::take(&mut cx.stmt.positions)));
-        portal.rest = Rc::new(RefCell::new(cursors::Rest::new(cx.stmt.unfetched.take())));
-        cursors::open(pid(cx), txn, portal, true)
+        if cursors::exists(session(cx), cx.txn.txn_id(), name) {
+            return Err(cursors::already_in_use(name));
+        }
+        cursors::open(session(cx), portal)
     }
 
-    /// The portal of a FOR loop over a query: it takes a name and is listed, but the loop reads its rows.
-    pub(super) fn open_loop_portal(&mut self, cx: &mut ExecContext, text: String) -> Result<String> {
-        let name = cursors::unnamed_name(pid(cx), cx.txn.txn_id());
-        let txn = cx.txn.txn_id();
-        self.open_portal(cx, &name, SpiResult::default(), Some(false), text)?;
-        cursors::with_portal(pid(cx), txn, &name, |p| {
-            p.pinned = true;
-            Ok(())
-        })?;
-        Ok(name)
+    /// A FOR loop over a query (PG `exec_for_query`). Its cursor takes a name and is listed. The loop reads ahead as
+    /// PostgreSQL does, but in a routine that may commit: what is still to be read then runs before the commit.
+    pub(super) fn exec_for_query(&mut self, cx: &mut ExecContext, label: &Option<String>, targets: &[PlTarget], query: &PlQuery, body: &[PlStmt]) -> Result<Flow> {
+        // The cursor cannot be carried across a commit unless its query is a SELECT that changes nothing (PG
+        // `PORTAL_ONE_SELECT`).
+        let writes = Cell::new(false);
+        let (text, args) = self.query_text(cx, query)?;
+        let name = cursors::unnamed_name(session(cx), cx.txn.txn_id());
+        let mut portal = Portal::new(&name, Vec::new(), cursors::Source::rows(Vec::new()), false, cx.txn.txn_id());
+        (portal.statement, portal.creation_ts, portal.pinned) = (text.clone(), cx.se.statement_ts, true);
+        cursors::open(session(cx), portal)?;
+        self.opening_cursor = true;
+        let opened = self.run_query(cx, query, &text, &args, &|stmt| writes.set(modifies(stmt)), false);
+        self.opening_cursor = false;
+        let flow = opened.and_then(|rows| {
+            self.flush_notices(cx);
+            let types: Vec<TypeId> = rows.columns.iter().map(|c| c.type_id).collect();
+            let names: Vec<String> = rows.columns.iter().map(|c| c.name.clone()).collect();
+            let source = cx.stmt.cursor_source.take().unwrap_or_else(|| cursors::Source::rows(rows.rows));
+            cursors::start(session(cx), cx.txn.txn_id(), &name, rows.columns, source)?;
+            let (mut ahead, then) = if self.atomic { (10, 50) } else { (1, 1) };
+            let mut read = Vec::new().into_iter();
+            let mut next = |cx: &mut ExecContext| {
+                if read.len() == 0 {
+                    read = cursors::fetch(cx, &name, Direction::Forward, ahead, true)?.0.into_iter();
+                    ahead = then;
+                }
+                Ok(read.next())
+            };
+            cx.stmt.writable_loops += u32::from(writes.get());
+            let flow = self.loop_over(cx, label, targets, &types, &names, &mut next, body);
+            cx.stmt.writable_loops -= u32::from(writes.get());
+            flow
+        });
+        cursors::end_loop(session(cx), &name);
+        flow
     }
 
     pub fn exec_open(&mut self, cx: &mut ExecContext, cursor: &str, scroll: Option<bool>, query: Option<&PlQuery>, args: Option<&PlSql>) -> Result<Flow> {
         let idx = self.cursor_var(cursor)?;
+        // PG `exec_stmt_open`: a CONSTANT cursor variable that already names a portal is only read; one
+        // that is NULL must be assigned the new portal's name, which a CONSTANT variable refuses.
+        let unnamed = matches!(self.var_value(idx), Datum::Null);
+        if let Some(var) = self.vars.borrow().get(idx).filter(|var| var.constant && unnamed) {
+            return Err(PgError::new(
+                SqlState::from_code("22005").unwrap_or(SqlState::SYNTAX_ERROR),
+                format!("variable \"{}\" is declared CONSTANT", var.name),
+            ));
+        }
         let txn = cx.txn.txn_id();
         // Portal name: the variable's value, else a generated one.
         let named = match self.var_value(idx) {
             Datum::Text(s) => Some(s),
             _ => None,
         };
-        if let Some(name) = named.as_ref().filter(|n| cursors::exists(pid(cx), txn, n)) {
-            return Err(PgError::new(SqlState::from_code("42P03").unwrap_or(SqlState::DUPLICATE_OBJECT), format!("cursor \"{name}\" already in use")));
+        if let Some(name) = named.as_ref().filter(|n| cursors::exists(session(cx), txn, n)) {
+            return Err(cursors::already_in_use(name));
         }
         let (rows, scroll, text) = match query {
             Some(q) => {
@@ -188,7 +229,7 @@ impl Interp {
                 (r, s, t)
             }
         };
-        let name = named.unwrap_or_else(|| cursors::unnamed_name(pid(cx), txn));
+        let name = named.unwrap_or_else(|| cursors::unnamed_name(session(cx), txn));
         self.open_portal(cx, &name, rows, scroll, text)?;
         self.vars.borrow_mut()[idx].value = Datum::Text(name);
         Ok(Flow::Normal)
@@ -199,11 +240,8 @@ impl Interp {
         let name = self.portal_name(idx)?;
         let (dir, count) = self.direction(cx, direction)?;
         let txn = cx.txn.txn_id();
-        cursors::advance(cx, &name, dir, count)?;
-        let (rows, n, columns) = cursors::with_portal(pid(cx), txn, &name, |p| {
-            let (rows, n) = p.fetch(dir, count, !is_move)?;
-            Ok((rows, n, p.columns.clone()))
-        })?;
+        let columns = cursors::with_portal(session(cx), txn, &name, |p| Ok(p.columns.clone()))?;
+        let (rows, n) = cursors::fetch(cx, &name, dir, count, !is_move)?;
         self.row_count = n;
         if is_move {
             self.set_found(n > 0);
@@ -252,9 +290,7 @@ impl Interp {
     pub fn exec_close(&mut self, cx: &mut ExecContext, cursor: &str) -> Result<Flow> {
         let idx = self.cursor_var(cursor)?;
         let name = self.portal_name(idx)?;
-        if !cursors::close(pid(cx), cx.txn.txn_id(), &name) {
-            return Err(cursors::missing(&name));
-        }
+        cursors::close(session(cx), cx.txn.txn_id(), &name)?;
         Ok(Flow::Normal)
     }
 
@@ -263,17 +299,17 @@ impl Interp {
         let txn = cx.txn.txn_id();
         let name = match self.var_value(idx) {
             Datum::Text(s) => s,
-            _ => cursors::unnamed_name(pid(cx), txn),
+            _ => cursors::unnamed_name(session(cx), txn),
         };
-        if cursors::exists(pid(cx), txn, &name) {
-            return Err(PgError::new(SqlState::from_code("42P03").unwrap_or(SqlState::DUPLICATE_OBJECT), format!("cursor \"{name}\" already in use")));
+        if cursors::exists(session(cx), txn, &name) {
+            return Err(cursors::already_in_use(&name));
         }
         let writes = Cell::new(false);
         let (rows, scroll, text) = self.bound_cursor_rows(cx, idx, args, &|stmt| writes.set(modifies(stmt)))?;
         let types: Vec<TypeId> = rows.columns.iter().map(|c| c.type_id).collect();
         let names: Vec<String> = rows.columns.iter().map(|c| c.name.clone()).collect();
         self.open_portal(cx, &name, rows, scroll, text)?;
-        cursors::with_portal(pid(cx), txn, &name, |p| {
+        cursors::with_portal(session(cx), txn, &name, |p| {
             p.pinned = true;
             Ok(())
         })?;
@@ -289,9 +325,7 @@ impl Interp {
             let t = PlTarget { name: vec![target.to_string()], subscripts: Vec::new(), text: target.to_string(), offset: 0 };
             // One row at a time, so that `WHERE CURRENT OF` means the loop's row.
             let mut next = |cx: &mut ExecContext| {
-                cursors::advance(cx, &name, Direction::Forward, 1)?;
-                let (mut rows, _) = cursors::with_portal(pid(cx), txn, &name, |p| p.fetch(Direction::Forward, 1, true))?;
-                Ok(rows.pop())
+                Ok(cursors::fetch(cx, &name, Direction::Forward, 1, true)?.0.pop())
             };
             cx.stmt.writable_loops += u32::from(writes.get());
             let flow = self.loop_over(cx, label, &[t], &types, &names, &mut next, body);
@@ -299,7 +333,7 @@ impl Interp {
             flow
         })();
         self.pop_scope();
-        cursors::close(pid(cx), txn, &name);
+        cursors::end_loop(session(cx), &name);
         if unnamed {
             self.vars.borrow_mut()[idx].value = Datum::Null;
         }
@@ -319,11 +353,6 @@ fn check_scroll_for_update(scroll: Option<bool>, text: &str) -> Result<()> {
         }
     }
     Ok(())
-}
-
-/// End the portal of a FOR loop.
-pub(super) fn close_portal(cx: &ExecContext, name: &str) {
-    cursors::close(pid(cx), cx.txn.txn_id(), name);
 }
 
 /// Split a comma-separated argument list at depth 0 (quotes respected).

@@ -54,7 +54,7 @@ use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_core::types::{IsolationLevel, TxnState};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::{AcquireResult, BackendState, Txn, WaitPolicy};
-use pgarbor_catalog::model::RelKind;
+use pgarbor_catalog::model::{ObjClass, Persistence, RelKind};
 use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_exec::error::is_catalog_retry;
 use pgarbor_exec::eval::eval_standalone;
@@ -86,7 +86,8 @@ pub struct ParamValues {
 pub(crate) const MAX_CATALOG_ATTEMPTS: u32 = 100;
 
 impl Session {
-    /// A partitioned index cannot be dropped CONCURRENTLY (PostgreSQL `RemoveRelations`).
+    /// A partitioned index cannot be dropped CONCURRENTLY (PostgreSQL `RemoveRelations`), except that of a
+    /// temporary table, which no other session can use: the word means nothing there.
     fn reject_concurrent_partitioned_drop(&mut self, drop: &BoundDrop) -> Result<()> {
         let env = self.refresh_env()?;
         for target in &drop.targets {
@@ -95,7 +96,7 @@ impl Session {
                     let snap = env.snapshot();
                     snap.index(oid)
                         .and_then(|i| snap.relation(i.table))
-                        .is_some_and(|t| t.kind == RelKind::PartitionedTable)
+                        .is_some_and(|t| t.kind == RelKind::PartitionedTable && t.persistence != Persistence::Temp)
                 }
                 _ => false,
             };
@@ -203,15 +204,43 @@ impl Session {
     /// ALTER of a view wait for its readers. A wait means the statement was bound against a catalog
     /// the lock holder may have changed: bind it again.
     fn lock_views(&mut self, views: &[pgarbor_common::Oid]) -> Result<()> {
-        if views.is_empty() || self.block == BlockState::Failed {
+        self.lock_named(views.iter().map(|view| (*view, LockMode::AccessShare)).collect())
+    }
+
+    /// Lock the relations that `bound` names, which is prepared but does not run now, as PG's analysis
+    /// does. Fails like [`Session::lock_views`] if `bound` may be out of date.
+    pub(crate) fn lock_prepared(&mut self, bound: &BoundStatement) -> Result<()> {
+        if self.txn.as_ref().map_or(true, |t| !t.has_snapshot()) {
+            return Ok(());
+        }
+        let Some(env) = self.env.clone() else { return Ok(()) };
+        let written = match bound {
+            BoundStatement::Insert(i) => Some(i.target.oid),
+            BoundStatement::Update(u) => Some(u.target.oid),
+            BoundStatement::Delete(d) => Some(d.target.oid),
+            BoundStatement::Merge(m) => Some(m.target.oid),
+            BoundStatement::Query(_) => None,
+            _ => return Ok(()),
+        };
+        let mut locks: Vec<_> = written.map(|oid| (oid, LockMode::RowExclusive)).into_iter().collect();
+        for object in pgarbor_sql::deparse::query::statement_dependencies(&env, bound)? {
+            let relation = object.class == ObjClass::Relation && env.snapshot().relation(object.oid).is_some();
+            if relation && !locks.iter().any(|(oid, _)| *oid == object.oid) {
+                locks.push((object.oid, LockMode::AccessShare));
+            }
+        }
+        self.lock_named(locks)
+    }
+
+    fn lock_named(&mut self, locks: Vec<(pgarbor_common::Oid, LockMode)>) -> Result<()> {
+        if locks.is_empty() || self.block == BlockState::Failed {
             return Ok(());
         }
         let txn = self.live_txn()?;
         let mut waited = false;
-        for &view in views {
-            let mode = LockMode::AccessShare;
-            if txn.lock_relation(view, mode, WaitPolicy::NoWait)? == AcquireResult::NotAvailable {
-                txn.lock_relation(view, mode, WaitPolicy::Block)?;
+        for (relation, mode) in locks {
+            if txn.lock_relation(relation, mode, WaitPolicy::NoWait)? == AcquireResult::NotAvailable {
+                txn.lock_relation(relation, mode, WaitPolicy::Block)?;
                 waited = true;
             }
         }
@@ -326,7 +355,7 @@ impl Session {
             self.refresh_env()?;
             self.bind_statement(raw, &params.types)?
         };
-        let BindOutput { statement, param_types, notices: bind_notices, views, .. } = bound;
+        let BindOutput { mut statement, param_types, notices: bind_notices, views, .. } = bound;
         notices.extend(bind_notices);
         if let BoundStatement::Explain(explain) = &statement {
             if let Some((n, position)) = explain.options.unbound_param {
@@ -340,9 +369,10 @@ impl Session {
         }
         self.lock_views(&views)?;
 
-        if let BoundStatement::Drop(drop) = &statement {
+        if let BoundStatement::Drop(drop) = &mut statement {
             if raw.drops_index_concurrently()? {
                 self.reject_concurrent_partitioned_drop(drop)?;
+                drop.concurrently = true;
             }
         }
 
@@ -393,6 +423,12 @@ impl Session {
             BoundStatement::AlterTable(alter) if alter.commands.iter().any(|c| matches!(c,
                 pgarbor_sql::ir::AlterTableCmd::DetachPartition { mode: pgarbor_sql::ir::DetachMode::Concurrently, .. })) => {
                 self.prevent_in_transaction_block("ALTER TABLE ... DETACH CONCURRENTLY")?
+            }
+            BoundStatement::Ext(ext) => {
+                let env = self.refresh_env()?;
+                if let Some(command) = pgarbor_exec::ddl_ext::subscription_outside_block(&env, ext) {
+                    self.prevent_in_transaction_block(command)?
+                }
             }
             BoundStatement::CreateDatabase(_) => self.prevent_in_transaction_block("CREATE DATABASE")?,
             BoundStatement::DropDatabase { .. } => self.prevent_in_transaction_block("DROP DATABASE")?,
@@ -469,11 +505,9 @@ impl Session {
             earlier.append(&mut self.pending_notices);
         }
         let mut channel = self.copy_channel.take();
-        let for_cursor = self.cursor_positions.is_some();
-        if for_cursor {
-            self.cursor_backward = plan.as_ref().is_some_and(|p| p.root.supports_backward_scan());
-        }
-        let (mut positions, mut unfetched) = (Vec::new(), None);
+        let for_cursor = self.declaring.is_some();
+        let backward = plan.as_ref().is_some_and(|p| p.root.supports_backward_scan());
+        let mut source = None;
         let takes_rows = self.rule_results.is_some() && matches!(statement, BoundStatement::Rewritten(_));
         let mut rule_rows = takes_rows.then(Vec::new);
         let executed = self.with_exec(command, &env, values, types.clone(), |cx| {
@@ -485,15 +519,10 @@ impl Session {
                 Some(chan) => execute_with_channel(&statement, plan.as_ref(), cx, chan),
                 None => execute_with_channel(&statement, plan.as_ref(), cx, &mut NoCopyChannel),
             };
-            positions = std::mem::take(&mut cx.stmt.positions);
-            unfetched = cx.stmt.unfetched.take();
+            source = cx.stmt.cursor_source.take();
             rule_rows = cx.stmt.rule_rows.take();
             result
         });
-        if for_cursor {
-            self.cursor_unfetched = unfetched;
-            self.cursor_positions = Some(positions);
-        }
         // Put the COPY channel back on success and on error alike.
         self.copy_channel = channel;
         notices.append(&mut earlier);
@@ -506,6 +535,9 @@ impl Session {
             ExecResult::Command { tag } => Ok(StatementResult::Command { tag }),
             ExecResult::Rows { desc, rows, tag } => {
                 let columns = self.column_infos(&env, &desc)?;
+                if for_cursor {
+                    self.declaring = Some(crate::portal::DeclaredQuery { columns: desc, source, backward });
+                }
                 Ok(StatementResult::Rows { columns, rows, tag })
             }
         }
@@ -543,7 +575,7 @@ impl Session {
             let mut attempt = 0;
             loop {
                 attempt += 1;
-                if own_transactions {
+                if own_transactions || attempt > 1 {
                     self.ensure_txn()?;
                     let txn = self.live_txn()?;
                     txn.set_limits(limits);
@@ -555,8 +587,9 @@ impl Session {
                         notices.extend(side.notices);
                         break;
                     }
-                    // Only this relation is redone: the ones before it are committed.
-                    Err(e) if own_transactions && attempt < MAX_CATALOG_ATTEMPTS && is_catalog_retry(&e) && self.read_committed() => {
+                    // Only this relation is redone: the ones before it are committed. The name is not looked up again
+                    // either: a relation dropped while its lock was waited for is skipped with a warning.
+                    Err(e) if attempt < MAX_CATALOG_ATTEMPTS && is_catalog_retry(&e) && self.read_committed() => {
                         self.end_transaction(false)?;
                     }
                     Err(e) => return Err(e),

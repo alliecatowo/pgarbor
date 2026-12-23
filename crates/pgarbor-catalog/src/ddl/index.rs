@@ -87,6 +87,7 @@ struct PreKey {
     expr: Option<StoredExpr>,
     type_id: TypeId,
     collation: Oid,
+    expr_collation: Oid,
     opclass: Oid,
     descending: bool,
     nulls_first: bool,
@@ -182,6 +183,17 @@ impl<'a> CatalogTxn<'a> {
         })
     }
 
+    /// The first step of a concurrent drop (PG `INDEX_DROP_CLEAR_VALID`): queries stop using `index`, and it stays
+    /// maintained, and so a unique one enforced, for as long as it was.
+    pub fn clear_index_valid(&mut self, index: Oid) -> Result<()> {
+        self.update_index(index, |i| {
+            if i.valid {
+                (i.valid, i.state) = (false, IndexState::Ready);
+            }
+            Ok(())
+        })
+    }
+
     /// Move an index that is not valid to another stage of its concurrent build or removal (PG
     /// `index_set_state_flags`).
     pub fn set_index_state(&mut self, index: Oid, state: IndexState) -> Result<()> {
@@ -213,6 +225,8 @@ impl<'a> CatalogTxn<'a> {
             replident: false,
             constraint: None,
             parent: 0,
+            // It has storage of its own.
+            filenode: 0,
             ..source
         }))?;
         Ok(oid)
@@ -241,7 +255,9 @@ impl<'a> CatalogTxn<'a> {
             parent: 0,
             ..source.clone()
         }))?;
-        self.put(CatalogObject::Index(Index { oid: copy, valid: true, state: IndexState::Unready, tablespace, ..source }))?;
+        // The copy brings its own storage, not that of a rewrite of the old index.
+        let filenode = self.data().indexes.get(&copy).map_or(0, |i| i.filenode);
+        self.put(CatalogObject::Index(Index { oid: copy, valid: true, state: IndexState::Unready, tablespace, filenode, ..source }))?;
         // The constraint of the index, and the foreign keys that use it.
         let users: Vec<Oid> = self.data().constraints.values().filter(|c| c.index == index).map(|c| c.oid).collect();
         for constraint in users {
@@ -625,6 +641,21 @@ pub(super) fn entry_collation(env: &CatalogEnv, collation: Oid, opclass: Oid) ->
     if env.is_icu_collation(collation) && !PATTERN_OPCLASSES.contains(&opclass) { collation } else { 0 }
 }
 
+/// The `*_pattern_ops` classes compare bytes, which a nondeterministic collation does not order (PG `index_create`).
+pub(super) fn require_deterministic_pattern(env: &CatalogEnv, collation: Oid, opclass: Oid) -> Result<()> {
+    let name = match opclass {
+        4217 => "text_pattern_ops",
+        4218 => "varchar_pattern_ops",
+        4219 => "bpchar_pattern_ops",
+        _ => return Ok(()),
+    };
+    if env.collation_info(collation).is_some_and(|c| !c.deterministic) {
+        let msg = format!("nondeterministic collations are not supported for operator class \"{name}\"");
+        return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, msg));
+    }
+    Ok(())
+}
+
 /// PG `ComputeIndexAttrs` for one expression or column key (collation, opclass, sort options).
 fn resolve_key(env: &CatalogEnv, rel: &Relation, ks: &IndexKeySpec, am: Oid) -> Result<PreKey> {
     let descending = ks.descending;
@@ -647,6 +678,7 @@ fn resolve_key(env: &CatalogEnv, rel: &Relation, ks: &IndexKeySpec, am: Oid) -> 
             expr: None,
             type_id: c.type_id,
             collation,
+            expr_collation: 0,
             opclass,
             descending,
             nulls_first,
@@ -679,6 +711,7 @@ fn resolve_key(env: &CatalogEnv, rel: &Relation, ks: &IndexKeySpec, am: Oid) -> 
             expr: Some(expr.clone()),
             type_id: ty,
             collation,
+            expr_collation: ks.expr_collation,
             opclass,
             descending,
             nulls_first,
@@ -706,6 +739,10 @@ fn resolve_index_keys(env: &CatalogEnv, rel: &Relation, spec: &IndexSpec) -> Res
             let name = env.access_method_display_name(am).ok_or_else(|| errors::cache_lookup_failed("access method", am))?;
             return Err(index_am::unsupported(&name, what));
         }
+        if spec.method == IndexMethod::Btree {
+            index_am::require_key_order(env, entry_collation(env, key.collation, key.opclass), key.type_id)?;
+            require_deterministic_pattern(env, key.collation, key.opclass)?;
+        }
         pre.push(key);
     }
     for name in &spec.include {
@@ -715,6 +752,7 @@ fn resolve_index_keys(env: &CatalogEnv, rel: &Relation, spec: &IndexSpec) -> Res
             expr: None,
             type_id: c.type_id,
             collation: c.collation,
+            expr_collation: 0,
             opclass: 0,
             descending: false,
             nulls_first: false,
@@ -726,6 +764,9 @@ fn resolve_index_keys(env: &CatalogEnv, rel: &Relation, spec: &IndexSpec) -> Res
     if names.len() != pre.len() {
         return Err(PgError::internal("index attribute name count mismatch"));
     }
+    for (p, name) in pre.iter().zip(&names).filter(|(p, _)| p.expr.is_some()) {
+        super::common::check_not_pseudo(env, name, p.type_id.oid)?;
+    }
     let n_key = spec.keys.len() as u16;
     let keys = pre
         .into_iter()
@@ -736,6 +777,7 @@ fn resolve_index_keys(env: &CatalogEnv, rel: &Relation, spec: &IndexSpec) -> Res
             name,
             type_id: p.type_id,
             collation: p.collation,
+            expr_collation: p.expr_collation,
             opclass: p.opclass,
             descending: p.descending,
             nulls_first: p.nulls_first,
@@ -767,6 +809,7 @@ mod tests {
             expr_type: None,
             opclass: None,
             collation: None,
+            expr_collation: 0,
             descending: false,
             sort_written: false,
             nulls_first: None,

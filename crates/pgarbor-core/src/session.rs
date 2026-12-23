@@ -15,7 +15,7 @@ use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, Weak};
 use pgarbor_common::time::{Instant, SystemTime, UNIX_EPOCH};
 
 // CONTRACT
@@ -46,6 +46,12 @@ impl Interrupts {
     }
     pub fn is_terminating(&self) -> bool {
         self.terminate.load(Ordering::SeqCst)
+    }
+    /// The session is ending: the signal that ends it has done its work and must not stop the cleanup.
+    pub fn begin_exit(&self) {
+        self.terminate.store(false, Ordering::SeqCst);
+        self.cancel.store(false, Ordering::SeqCst);
+        self.end_statement();
     }
     /// Start of each statement: clear a stale cancel (PG ignores a cancel that arrives while idle)
     /// and arm `statement_timeout` (`None` = no timeout).
@@ -151,6 +157,8 @@ pub struct Activity {
     pub state_change_ms: u64,
     /// Set once the current transaction has written (PG assigns an xid on first write).
     pub backend_xid: Option<TxnId>,
+    /// Set while the transaction is committing: the sequence number its head is published under.
+    pub xid_commit_seq: Option<CommitSeq>,
     /// Current transaction (for virtualtransaction / pg_locks), if any.
     pub txn: Option<TxnId>,
     pub wait: Option<WaitEvent>,
@@ -167,6 +175,8 @@ pub struct SessionShared {
     pub database_oid: Oid,
     pub database_name: String,
     pub user: String,
+    /// `SessionRequest::authenticated_role`.
+    pub authenticated_role: Oid,
     /// `SessionRequest::internal`.
     pub internal: bool,
     pub application_name: Mutex<String>,
@@ -199,6 +209,8 @@ pub struct Running {
 #[derive(Clone, Copy, Debug)]
 pub struct HeldSnapshot {
     pub commit_seq: CommitSeq,
+    /// Transactions with a lower id were over when it was taken ([`crate::txn::XidSnapshot::xmin`]).
+    pub xmin: u64,
     /// Kept to the end of the transaction, not only by statements (REPEATABLE READ and SERIALIZABLE).
     pub whole_transaction: bool,
 }
@@ -249,13 +261,25 @@ impl SessionShared {
 
     /// The transaction this session is in, if it reads under a snapshot taken at `limit` or before.
     pub fn transaction_reading_as_of(&self, limit: CommitSeq) -> Option<TxnId> {
+        self.snapshot_in_use().filter(|(_, s)| s.commit_seq <= limit).map(|(txn, _)| txn)
+    }
+
+    /// The transaction this session is in and the oldest snapshot it still reads under.
+    fn snapshot_in_use(&self) -> Option<(TxnId, HeldSnapshot)> {
         let (txn, snapshot, cursors) = {
             let running = self.running();
             let r = running.as_ref()?;
             (r.txn, r.snapshot?, r.cursors.load(Ordering::SeqCst))
         };
         let in_use = snapshot.whole_transaction || cursors > 0 || self.activity().state == BackendState::Active;
-        (in_use && snapshot.commit_seq <= limit).then_some(txn)
+        in_use.then_some((txn, snapshot))
+    }
+
+    /// What transactions with this id or a higher one deleted, this session may still see or, when it is one of
+    /// them, take back. `None` when it holds nothing back.
+    pub(crate) fn oldest_needed_xid(&self) -> Option<u64> {
+        let own = self.activity().backend_xid.map(|x| x.0);
+        own.into_iter().chain(self.snapshot_in_use().map(|(_, s)| s.xmin)).min()
     }
     pub fn branch_name(&self) -> String {
         self.branch_name.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -269,18 +293,29 @@ pub struct SessionRegistry {
     pub(crate) sessions: RwLock<HashMap<SessionId, Arc<SessionShared>>>,
     /// Next pid candidate.
     pub(crate) next_pid: Mutex<i32>,
+    /// Databases being dropped or copied from, which admit no session until that transaction ends
+    /// (PG's lock on the database object). Locked before `sessions`.
+    closed: Mutex<Vec<(TxnId, BranchId, Oid)>>,
+    reopened: Condvar,
 }
 
 impl SessionRegistry {
     pub fn new() -> SessionRegistry {
-        SessionRegistry { sessions: RwLock::new(HashMap::new()), next_pid: Mutex::new(FIRST_PID) }
+        SessionRegistry {
+            sessions: RwLock::new(HashMap::new()),
+            next_pid: Mutex::new(FIRST_PID),
+            closed: Mutex::new(Vec::new()),
+            reopened: Condvar::new(),
+        }
     }
 
     /// Register a session bound to `branch` (already resolved by the engine).
     /// - more than `max_sessions` live sessions → FATAL 53300 `sorry, too many clients already`;
     /// - pid: take `next_pid`, skip pids in use, wrap from `i32::MAX` back to `FIRST_PID`;
     /// - cancel key: `key_len` bytes (clamped to 4..=256) from `random_bytes`;
-    /// - activity: state Idle, empty query, `state_change_ms = backend_start_ms = now`.
+    /// - activity: state Idle, empty query, `state_change_ms = backend_start_ms = now`;
+    /// - waits while the database is closed by a drop or a copy. The caller then checks that it still
+    ///   exists.
     #[allow(clippy::too_many_arguments)]
     pub fn register(
         &self,
@@ -290,6 +325,11 @@ impl SessionRegistry {
         max_sessions: usize,
         now_ms: u64,
     ) -> Result<Arc<SessionShared>> {
+        let mut closed = self.closed.lock().unwrap_or_else(|e| e.into_inner());
+        while closed.iter().any(|(_, b, db)| *b == branch && *db == req.database_oid) {
+            closed = self.reopened.wait(closed).unwrap_or_else(|e| e.into_inner());
+        }
+        // `closed` stays locked until the session is listed, so a drop or copy either sees it or blocks it.
         let mut sessions = self.sessions.write().unwrap_or_else(|e| e.into_inner());
         if sessions.len() >= max_sessions {
             return Err(PgError::new(SqlState::TOO_MANY_CONNECTIONS, "sorry, too many clients already")
@@ -324,6 +364,7 @@ impl SessionRegistry {
             database_oid: req.database_oid,
             database_name: req.database_name.clone(),
             user: req.user.clone(),
+            authenticated_role: req.authenticated_role,
             internal: req.internal,
             application_name: Mutex::new(req.application_name.clone()),
             client_addr: req.client_addr.clone(),
@@ -340,6 +381,7 @@ impl SessionRegistry {
                 xact_start_us: None,
                 state_change_ms: now_ms,
                 backend_xid: None,
+                xid_commit_seq: None,
                 txn: None,
                 wait: None,
             }),
@@ -351,6 +393,35 @@ impl SessionRegistry {
     }
 
     /// Remove a session; returns whether it was registered.
+    /// Admit no new session to `database` of `branch` until `reopen(owner)`, and return the
+    /// sessions connected to it other than `except`.
+    pub(crate) fn close_database(&self, owner: TxnId, branch: BranchId, database: Oid, except: SessionId) -> Vec<Arc<SessionShared>> {
+        let mut closed = self.closed.lock().unwrap_or_else(|e| e.into_inner());
+        closed.push((owner, branch, database));
+        let mut others = self.on_branch(&branch, Some(except));
+        others.retain(|s| s.database_oid == database);
+        others
+    }
+
+    /// Take back one `close_database` of `owner`. The database stays closed while another one holds.
+    pub(crate) fn reopen_one(&self, owner: TxnId, branch: BranchId, database: Oid) {
+        let mut closed = self.closed.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = closed.iter().rposition(|gate| *gate == (owner, branch, database)) {
+            closed.remove(at);
+            self.reopened.notify_all();
+        }
+    }
+
+    /// Admit sessions again to the databases `owner` closed.
+    pub(crate) fn reopen(&self, owner: TxnId) {
+        let mut closed = self.closed.lock().unwrap_or_else(|e| e.into_inner());
+        let before = closed.len();
+        closed.retain(|(txn, _, _)| *txn != owner);
+        if closed.len() != before {
+            self.reopened.notify_all();
+        }
+    }
+
     pub fn unregister(&self, id: SessionId) -> Result<bool> {
         let mut sessions = self.sessions.write().unwrap_or_else(|e| e.into_inner());
         Ok(sessions.remove(&id).is_some())

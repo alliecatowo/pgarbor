@@ -22,7 +22,7 @@
 //! All functions are pure over their arguments.
 use pgarbor_common::{PgError, Result};
 use pgarbor_sql::ir::{BoolOp, BoundExpr, ColumnRef, ExprKind, OpExpr};
-use pgarbor_types::Datum;
+use pgarbor_types::{oids, Datum};
 
 use crate::context::PlannerState;
 use crate::relstats::RelEstimate;
@@ -172,12 +172,28 @@ fn op_selectivity(o: &OpExpr) -> f64 {
     if o.args.len() != 2 {
         return DEFAULT_UNK_SEL;
     }
+    if let Some(sel) = geometric_selectivity(o) {
+        return sel;
+    }
     match o.op.name.as_str() {
         "=" => DEFAULT_EQ_SEL,
         "<>" => NOT_EQ_SEL,
         "<" | "<=" | ">" | ">=" => DEFAULT_INEQ_SEL,
         "~~" | "!~~" | "~~*" | "!~~*" | "~" | "!~" | "~*" | "!~*" => DEFAULT_MATCH_SEL,
         _ => DEFAULT_UNK_SEL,
+    }
+}
+
+/// PG's stubs for the operators of the geometric types: `contsel` and `positionsel` 0.001, `areasel` 0.005.
+fn geometric_selectivity(o: &OpExpr) -> Option<f64> {
+    let geometric = |e: &BoundExpr| matches!(e.ty.oid, oids::POINT | oids::LSEG | oids::PATH | oids::BOX | oids::POLYGON | oids::LINE | oids::CIRCLE);
+    if !o.args.iter().all(geometric) {
+        return None;
+    }
+    match o.op.name.as_str() {
+        "<@" | "@>" | "<<" | ">>" | "&<" | "&>" | "<<|" | "|>>" | "&<|" | "|&>" => Some(0.001),
+        "&&" => Some(0.005),
+        _ => None,
     }
 }
 
@@ -469,7 +485,8 @@ pub fn cost_node(shape: &str, rows: f64, width: u32, children: &[Estimate]) -> R
             (startup, startup + rows * CPU_TUPLE_COST)
         }
         "materialize" => (c0.startup_cost, c0.total_cost + c0.rows * CPU_OPERATOR_COST),
-        "values" => (0.0, rows * CPU_OPERATOR_COST),
+        // PG cost_valuesscan: one operator eval and one tuple cost per row (3 VALUES rows cost 0.04).
+        "values" => (0.0, rows * (CPU_OPERATOR_COST + CPU_TUPLE_COST)),
         "function" => (0.0, rows * CPU_TUPLE_COST),
         // PG create_result_path: a one-row Result costs one cpu_tuple_cost (EXPLAIN SELECT 1 shows 0.01).
         "result" => (0.0, CPU_TUPLE_COST),
@@ -666,6 +683,16 @@ mod tests {
         assert!(close(e.total_cost, 1000.0 * 100.0 / 8192.0 + 1000.0 * 0.01));
         assert!(close(e.rows, 1000.0));
         assert!(cost_node("no-such-shape", 1.0, 0, &[]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn values_scan_costs_operator_and_tuple_per_row() -> Result<()> {
+        // PG: EXPLAIN of a 3-row VALUES list is 0.00..0.04, of a 2-row one 0.00..0.03 (cost_valuesscan).
+        let three = cost_node("values", 3.0, 4, &[])?;
+        let two = cost_node("values", 2.0, 16, &[])?;
+        assert!(close(three.total_cost, 0.0375));
+        assert!(close(two.total_cost, 0.025));
         Ok(())
     }
 }

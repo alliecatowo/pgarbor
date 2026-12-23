@@ -173,6 +173,9 @@ pub struct Plan {
     /// Privileges that no scan checks: `SELECT` on relations the query names in a part the plan dropped, and
     /// `UPDATE` on relations whose rows it locks.
     pub unscanned: Vec<pgarbor_sql::ir::RulePrivilege>,
+    /// Partitioned tables the plan reads partitions of. They are locked before it runs: DETACH PARTITION
+    /// CONCURRENTLY waits for their readers (amendment pgarbor-plan-partitioned-tables).
+    pub partitioned: Vec<Oid>,
     /// Catalog snapshot version the plan was made against.
     pub catalog_version: CatalogVersion,
 }
@@ -208,6 +211,13 @@ impl PlanNode {
     pub fn new(kind: NodeKind, out: Vec<OutCol>) -> PlanNode {
         PlanNode { kind, out, est: Estimate::default(), props: Vec::new(), vars: Vec::new(), ordering: Vec::new(), level: 0 }
     }
+    /// The query level whose range table names the columns in `vars`.
+    pub fn vars_level(&self) -> u32 {
+        match &self.kind {
+            NodeKind::Project(p) => p.scan.as_ref().map_or(self.level, |scan| scan.level),
+            _ => self.level,
+        }
+    }
     /// Number of produced slots.
     pub fn width(&self) -> usize {
         self.out.len()
@@ -222,16 +232,22 @@ impl PlanNode {
     pub fn supports_backward_scan(&self) -> bool {
         let children = self.children();
         match &self.kind {
-            NodeKind::SeqScan(_)
-            | NodeKind::IndexScan(_)
-            | NodeKind::VirtualScan(_)
+            // A sample scan cannot go back.
+            NodeKind::SeqScan(scan) => scan.sample.is_none(),
+            NodeKind::IndexScan(s) => s.method.as_ref().is_none_or(|m| m.backward),
+            NodeKind::VirtualScan(_)
             | NodeKind::ValuesScan(_)
-            | NodeKind::FunctionScan(_)
             | NodeKind::CteScan(_)
             | NodeKind::WorkTableScan(_)
             | NodeKind::TransitionScan(_)
             | NodeKind::Sort(_)
             | NodeKind::Materialize(_) => true,
+            // PostgreSQL's scan of JSON_TABLE and XMLTABLE (`TableFuncScan`) cannot go back.
+            NodeKind::FunctionScan(scan) => !scan.funcs.iter().any(|f| match &f.expr.kind {
+                ExprKind::JsonTable(_) => true,
+                ExprKind::Xml(xml) => matches!(xml.op, pgarbor_sql::ir::XmlOp::Table { .. }),
+                _ => false,
+            }),
             // These pass the question to their input; a `Result` without one cannot go back.
             NodeKind::Result(_)
             | NodeKind::Filter(_)
@@ -407,6 +423,17 @@ pub struct TableRef {
 pub struct ResultNode {
     pub exprs: Vec<BoundExpr>,
     pub one_time_filter: Option<BoundExpr>,
+    /// Relations whose scans this node replaces: never opened, but their `SELECT` privileges are
+    /// still checked (PG `ExecCheckPermissions` covers the whole range table).
+    pub unscanned: Vec<UnscannedRelation>,
+}
+
+/// What the privilege check of a removed scan needs.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnscannedRelation {
+    pub table: TableRef,
+    pub is_virtual: bool,
 }
 
 /// Sequential scan. Output row: table row (`ncols` slots) [+ rowid]. `filter` is evaluated over the
@@ -574,6 +601,32 @@ pub struct IndexScan {
     pub needed: Vec<bool>,
     /// `Index Only Scan`: nothing above the scan or in its quals reads a column outside the index.
     pub index_only: Option<IndexOnly>,
+    /// How to search an index of another method than btree, which has no `bounds`.
+    pub method: Option<MethodSearch>,
+}
+
+/// Index scan of a method that returns rows one at a time (`amgettuple`) but keeps them in no order of its own:
+/// hash, GiST and SP-GiST.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub struct MethodSearch {
+    /// The conditions behind `index_cond`; the whole index is read without any.
+    pub probes: Vec<IndexProbe>,
+    /// `key OP value` over the table row (EXPLAIN `Order By`). The rows come by ascending result, NULL last, the
+    /// first expression before the others; in no particular order when empty.
+    pub order_by: Vec<BoundExpr>,
+    /// PG `amcanbackward`: hash indexes, not GiST or SP-GiST.
+    pub backward: bool,
+}
+
+impl MethodSearch {
+    /// The values of the conditions, evaluated before the scan.
+    pub fn values(&self) -> impl Iterator<Item = &BoundExpr> {
+        self.probes.iter().filter_map(|p| p.test.value())
+    }
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut BoundExpr> {
+        self.probes.iter_mut().filter_map(|p| p.test.value_mut())
+    }
 }
 
 /// What an index-only scan reads.
@@ -654,9 +707,9 @@ pub struct IndexProbe {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ProbeTest {
     /// `key OP value`.
-    Op { strategy: i16, value: BoundExpr },
+    Op { op: OpRef, strategy: i16, value: BoundExpr },
     /// `key OP ANY (array)`: the value is the array.
-    AnyOf { strategy: i16, values: BoundExpr },
+    AnyOf { op: OpRef, strategy: i16, values: BoundExpr },
     /// `key IS NULL` (true) / `key IS NOT NULL` (false).
     Null(bool),
 }
@@ -800,6 +853,40 @@ pub struct FilterNode {
 pub struct ProjectNode {
     pub input: PlanNode,
     pub exprs: Vec<BoundExpr>,
+    /// Set if this is the boundary of a sub-select in FROM.
+    pub scan: Option<Box<SubqueryScan>>,
+    /// How EXPLAIN shows it; `None` makes it part of the node below, and leaves the executor free to drop it.
+    pub shown: Option<ShownProject>,
+}
+
+impl ProjectNode {
+    pub fn new(input: PlanNode, exprs: Vec<BoundExpr>) -> ProjectNode {
+        ProjectNode { input, exprs, scan: None, shown: None }
+    }
+}
+
+/// The boundary between a sub-select in FROM and the query around it (PG `SubqueryScan`). The projection evaluates the
+/// sub-select's terms; its `vars` are the columns of the range entry, terms of the query around it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SubqueryScan {
+    /// Query level of the range entry, and its number there.
+    pub level: u32,
+    pub rt_index: u32,
+    /// Columns of the sub-select's plan, with those it only sorts by.
+    pub width: usize,
+    /// PostgreSQL makes a sub-select like this one part of the query around it.
+    pub merged: bool,
+    /// The parent takes the rows as they are, whatever columns it reads (PG `use_physical_tlist`).
+    pub whole: bool,
+}
+
+/// The node PostgreSQL has where a projection of ours stands.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ShownProject {
+    /// `Subquery Scan on alias`.
+    Subquery { alias: String },
+    /// `Result`: a projection on a node that cannot project itself.
+    Result,
 }
 
 /// Projection with set-returning functions. For each input row evaluate all `exprs`; an expression
@@ -1086,6 +1173,12 @@ pub struct SetOpNode {
 #[derive(Clone, Debug, PartialEq)]
 pub struct AppendNode {
     pub children: Vec<PlanNode>,
+    /// Planner scratch: the range entries whose rows the children have together (PG `apprelids`). None for `UNION`.
+    pub rels: Vec<u32>,
+    /// How the executor finds the children it can leave out.
+    pub prune: Option<Box<crate::partprune::PruneTree>>,
+    /// Children left out when the plan started (EXPLAIN `Subplans Removed`).
+    pub removed: usize,
 }
 
 /// Materialize.
@@ -1216,11 +1309,23 @@ pub struct UpdateSpec {
     pub generated: Vec<(i16, BoundExpr)>,
 }
 
+/// A member of an inheritance tree that a statement on its parent changes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChangedMember {
+    /// Its range entry.
+    pub rt: u32,
+    pub table: TableRef,
+}
+
 /// Table-level facts needed by DML execution (from `pgarbor_sql::ir::TargetTable` plus planner output).
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModifyTarget {
     pub table: TableRef,
+    /// Range entry of `table`.
+    pub rt: u32,
+    /// The members of the inheritance tree of `table` whose rows can change, for EXPLAIN.
+    pub members: Vec<ChangedMember>,
     /// Full target description (names, not-null flags, identity) for error messages and constraint
     /// reporting.
     pub meta: TargetTable,

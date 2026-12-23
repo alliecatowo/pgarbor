@@ -75,6 +75,7 @@ use pgarbor_types::catalog_data::{self, CastContext, ProcKind, Volatility};
 use pgarbor_types::oids;
 use pgarbor_types::registry;
 use pgarbor_types::resolve::func::{self, FuncCall, FuncCandidate, ResolvedFunc};
+use pgarbor_types::resolve::polymorphic;
 use pgarbor_types::{Datum, TypeEnv, TypeId};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::tokenizer::{Token, Tokenizer};
@@ -332,7 +333,7 @@ pub fn bind_function_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<B
             }
             return Err(misplaced_order_by(e, f));
         }
-        Err(e) => return Err(misplaced_order_by(e, f)),
+        Err(e) => return Err(misplaced_order_by(variadic_array_error(b, e, f), f)),
     };
 
     // PG `assign_collations_walker`: the arguments of one call merge their collations, and two
@@ -377,10 +378,14 @@ pub fn bind_function_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<B
                     pos,
                 ));
             }
+            reject_nested_from_srf(b, &args, ec)?;
             check_srf_placement(b, resolved.retset, ec, pos)?;
             build_call(b, &resolved, &name, args, variadic_kw, false, pos, ec)
         }
         ProcKind::Aggregate => {
+            if args.is_empty() && !is_star_call(f) && f.within_group.is_empty() {
+                return Err(wrong_kind(format!("{qdisp}(*) must be used to call a parameterless aggregate function"), pos));
+            }
             match &f.over {
                 Some(over) => {
                     if !ec.windows_ok {
@@ -441,6 +446,7 @@ pub fn resolve_and_build_call(
             ));
         }
     }
+    reject_nested_from_srf(b, &args, ec)?;
     check_srf_placement(b, resolved.retset, ec, pos)?;
     build_call(b, &resolved, name, args, variadic_kw, false, pos, ec)
 }
@@ -465,6 +471,21 @@ pub fn build_call(
     if resolved.coerce_to.len() != nargs {
         return Err(PgError::internal("binder: coercion list does not match the call arguments"));
     }
+
+    // A polymorphic call that omits arguments is made consistent here, over the supplied argument
+    // types and the types of the defaults that fill the other parameters.
+    let mut default_targets = declared.clone();
+    let poly;
+    let resolved = if resolved.ndefaults_used > 0
+        && (registry::is_polymorphic(info.ret) || declared.iter().any(|t| registry::is_polymorphic(*t)))
+    {
+        let (call, targets) = resolve_defaulted_call(b, resolved, &info, &declared, &args)?;
+        default_targets = targets;
+        poly = call;
+        &poly
+    } else {
+        resolved
+    };
 
     // Coerce every supplied argument (call order) to the resolved input type.
     let mut coerced: Vec<Option<BoundExpr>> = Vec::with_capacity(nargs);
@@ -498,6 +519,9 @@ pub fn build_call(
                 is_cast_call,
                 sql_extract: false,
                 sql_normalize: false,
+                sql_at_time_zone: false,
+                sql_at_local: false,
+                identity_next: false,
                 input_collation: 0,
                 packed_arg: false,
             })),
@@ -568,11 +592,18 @@ pub fn build_call(
             return Err(PgError::internal(format!("binder: no value for argument {} of {name}", p + 1)));
         }
         let bound = bind_default(b, &info.arg_defaults[p - first_default])?;
+        // A polymorphic parameter keeps its default as it is, but an untyped one gets the type the
+        // call resolved for the parameter.
+        if registry::is_polymorphic(declared[p]) && bound.ty.oid != oids::UNKNOWN {
+            slots[p] = Some(bound);
+            continue;
+        }
         let v = coerce::coerce_strict(
             b,
             &BoundArg::new(bound, None),
-            TypeId::of(declared[p]),
-            CastContext::Implicit,
+            TypeId::of(default_targets[p]),
+            // The stored text is as written; CREATE accepted it by assignment.
+            CastContext::Assignment,
             CoercionForm::Implicit,
         )?;
         slots[p] = Some(v);
@@ -617,11 +648,62 @@ pub fn build_call(
             is_cast_call,
             sql_extract: false,
             sql_normalize: false,
+            sql_at_time_zone: false,
+            sql_at_local: false,
+            identity_next: false,
             input_collation,
             packed_arg,
         })),
         ret,
     ))
+}
+
+/// The call of a polymorphic function that leaves parameters to their defaults: the resolved call
+/// and, per declared parameter, the type it resolved to.
+fn resolve_defaulted_call(
+    b: &mut Binder,
+    resolved: &ResolvedFunc,
+    info: &ProcInfo,
+    declared: &[Oid],
+    args: &[BoundArg],
+) -> Result<(ResolvedFunc, Vec<Oid>)> {
+    let nparams = declared.len();
+    let param_of = |j: usize| {
+        if resolved.arg_order.len() == nparams {
+            resolved.arg_order.iter().position(|i| *i == j)
+        } else {
+            Some(j)
+        }
+    };
+    let mut actual: Vec<Option<Oid>> = vec![None; nparams];
+    for (j, a) in args.iter().enumerate() {
+        match param_of(j).and_then(|p| actual.get_mut(p)) {
+            Some(slot) => *slot = Some(a.ty().oid),
+            None => return Err(PgError::internal("binder: argument without a parameter")),
+        }
+    }
+    let first_default = nparams.saturating_sub(info.arg_defaults.len());
+    let mut types = Vec::with_capacity(nparams);
+    for (p, t) in actual.into_iter().enumerate() {
+        types.push(match t {
+            Some(t) => t,
+            None => match p.checked_sub(first_default).and_then(|i| info.arg_defaults.get(i)) {
+                Some(stored) => bind_default(b, stored)?.ty.oid,
+                None => return Err(PgError::internal("binder: argument without a default")),
+            },
+        });
+    }
+    let (targets, ret) =
+        pgarbor_types::resolve::polymorphic::enforce_generic_type_consistency(b.env, &types, declared, info.ret)?;
+    let mut call = resolved.clone();
+    call.ret = TypeId::of(ret);
+    for (j, to) in call.coerce_to.iter_mut().enumerate() {
+        match param_of(j).and_then(|p| targets.get(p)) {
+            Some(t) if *to != oids::ANY => *to = *t,
+            _ => {}
+        }
+    }
+    Ok((call, targets))
 }
 
 /// `pg_catalog.<name>(args...)` for internal rewrites (args positional, Implicit coercions).
@@ -910,7 +992,21 @@ fn refs<'e>(exprs: &'e [Cow<'_, Expr>]) -> Vec<&'e Expr> {
 /// a relation name). An unknown `t` reports the PG missing-FROM-entry error.
 pub(super) fn whole_row_arg(b: &mut Binder, name: &ObjectName) -> Result<BoundArg> {
     let q = b.qual(name)?;
+    if q.catalog.is_none() && q.schema.is_none() {
+        // `rec.*` names a PL/pgSQL row or record variable's whole row before any FROM item (PG
+        // `plpgsql_post_column_ref`).
+        let var = super::plhook::resolve_with_hook(b.src, std::slice::from_ref(&q.name), "*", q.pos, || Ok(None))?;
+        if let Some(e) = var {
+            return Ok(BoundArg::new(e, q.pos));
+        }
+    }
     if q.catalog.is_none() {
+        // `f.p.*` names the parameter `p` of the routine `f` (PG `sql_fn_post_column_ref`): its whole value.
+        if let Some(routine) = q.schema.clone() {
+            if let Some(param) = super::plhook::resolve_with_hook(b.src, &[routine], &q.name, q.pos, || Ok(None))? {
+                return Ok(BoundArg::new(param, q.pos));
+            }
+        }
         if let Some(row) = scope::whole_row_qualified(b, q.schema_str(), &q.name, q.pos)? {
             return Ok(BoundArg::new(row.expr, q.pos));
         }
@@ -1218,7 +1314,7 @@ fn bind_call_args(b: &mut Binder, f: &Function, ec: ExprCtx, pos: Option<u32>) -
 
 /// Explicit collation of a call argument (PG `COLLATE_EXPLICIT` strength): the `COLLATE` clause
 /// itself. Explicit collations flowing out of other operators and functions are not tracked yet.
-fn explicit_collation(e: &BoundExpr) -> Option<Oid> {
+pub(super) fn explicit_collation(e: &BoundExpr) -> Option<Oid> {
     match &e.kind {
         ExprKind::Collate(c) => Some(c.collation),
         _ => None,
@@ -1292,10 +1388,25 @@ fn resolve_with(
     pos: Option<u32>,
 ) -> Result<ResolvedFunc> {
     let call = FuncCall { name: name.to_string(), arg_types, arg_names, variadic_keyword: variadic_kw };
-    func::resolve_function(b.env, &call, cands).map_err(|e| {
+    let found = func::resolve_function(b.env, &call, cands).map_err(|e| {
         // PG `enforce_generic_type_consistency` reports no error position.
         if e.sqlstate == SqlState::DATATYPE_MISMATCH { e } else { diag::with_position(e, pos) }
-    })
+    })?;
+    // A call in a query, unlike the lookup of a support function by declared types, needs the element
+    // type of an `anyarray` value.
+    if call.arg_types.contains(&oids::ANYARRAY) && found.ndefaults_used == 0 && found.nvariadic == 0 {
+        if let Some(cand) = cands.iter().find(|c| c.oid == found.oid) {
+            // Named arguments: the declared types by call position.
+            let mut declared = cand.arg_types.clone();
+            for (param, arg) in found.arg_order.iter().enumerate() {
+                if let (Some(slot), Some(t)) = (declared.get_mut(*arg), cand.arg_types.get(param)) {
+                    *slot = *t;
+                }
+            }
+            polymorphic::check_pseudo_anyarray_input(&call.arg_types, &declared, cand.ret)?;
+        }
+    }
+    Ok(found)
 }
 
 /// `pg_catalog.<name>(args)` through [`resolve_and_build_call`].
@@ -1307,7 +1418,7 @@ fn pg_call(b: &mut Binder, name: &str, args: Vec<BoundArg>, pos: Option<u32>, ec
 /// PG `FuncNameAsType` cast call `type(arg)`: when the name is a type and a cast path exists in
 /// the explicit context. `Ok(None)` leaves ordinary function resolution to the caller.
 fn function_style_cast(b: &mut Binder, schema: Option<&str>, name: &str, arg: &BoundArg) -> Result<Option<BoundExpr>> {
-    let Some(oid) = b.env.lookup_type(schema, name)? else {
+    let Some(oid) = b.env.lookup_cast_type(schema, name)? else {
         return Ok(None);
     };
     let source = arg.ty().oid;
@@ -1362,6 +1473,27 @@ fn complex_projection(
 
 /// PG `ParseFuncOrColumn`: an undefined aggregate call with more than one ORDER BY item is a
 /// misplaced ORDER BY (`string_agg(k ORDER BY k, ',')`), reported with its own HINT.
+/// PG reports `VARIADIC argument must be an array` at the argument that is not an array (the one
+/// after `VARIADIC`, which is the last argument of the call).
+fn variadic_array_error(b: &Binder, e: PgError, f: &Function) -> PgError {
+    if e.message != func::VARIADIC_NOT_ARRAY {
+        return e;
+    }
+    let FunctionArguments::List(list) = &f.args else {
+        return e;
+    };
+    let pos = list.args.last().and_then(|a| {
+        let arg = match a {
+            FunctionArg::Named { arg, .. } | FunctionArg::ExprNamed { arg, .. } | FunctionArg::Unnamed(arg) => arg,
+        };
+        match arg {
+            FunctionArgExpr::Expr(x) => b.pos(x),
+            _ => None,
+        }
+    });
+    diag::with_position(e, pos)
+}
+
 fn misplaced_order_by(e: PgError, f: &Function) -> PgError {
     let FunctionArguments::List(list) = &f.args else {
         return e;
@@ -1380,6 +1512,15 @@ fn misplaced_order_by(e: PgError, f: &Function) -> PgError {
         );
     }
     e
+}
+
+/// A set in a function of FROM can only be that function itself (PG `transformRangeFunction`).
+fn reject_nested_from_srf(b: &Binder, args: &[BoundArg], ec: ExprCtx) -> Result<()> {
+    if matches!(ec.clause, ExprClause::FunctionInFrom) && args.iter().any(|a| a.expr.contains_srf()) {
+        let msg = "set-returning functions must appear at top level of FROM";
+        return Err(diag::with_position(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, msg), b.last_srf_pos));
+    }
+    Ok(())
 }
 
 /// PG `check_srf_call_placement` for a call that returns a set.

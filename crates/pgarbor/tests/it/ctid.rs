@@ -81,3 +81,24 @@ fn merge_reads_the_ctid_of_a_source_table() {
                     RETURNING s.ctid::text || ' ' || tt.a::text";
     assert_eq!(text(&mut s, inserted), "(0,2) 5");
 }
+
+#[test]
+fn merge_when_conditions_read_a_source_ctid_only_through_a_sub_select() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE tt (a int)");
+    execute(&mut s, "INSERT INTO tt VALUES (1), (2)");
+    execute(&mut s, "CREATE TABLE src (a int)");
+    execute(&mut s, "INSERT INTO src VALUES (1), (2), (3), (4)");
+    for reference in ["s.ctid", "tt.ctid"] {
+        let direct = format!("MERGE INTO tt USING src s ON tt.a = s.a WHEN MATCHED AND {reference} = '(0,1)' THEN DELETE");
+        let error = s.simple_query(&direct).unwrap_err();
+        assert_eq!(error.sqlstate.code(), "42P10", "{direct}: {error:?}");
+        assert_eq!(error.message, "cannot use system column \"ctid\" in MERGE WHEN condition");
+    }
+    let merged = "MERGE INTO tt USING src s ON tt.a = s.a \
+                  WHEN MATCHED AND (SELECT s.ctid) = '(0,1)'::tid THEN DELETE \
+                  WHEN NOT MATCHED AND (SELECT s.ctid) = '(0,4)'::tid THEN INSERT VALUES (s.a)";
+    execute(&mut s, merged);
+    assert_eq!(text(&mut s, "SELECT string_agg(a::text, ',' ORDER BY a) FROM tt"), "2,4");
+}

@@ -22,6 +22,7 @@ use pgarbor_types::TypeId;
 use sqlparser::ast::{DataType, ObjectName};
 
 use super::context::Binder;
+use super::type_usage;
 use super::types;
 use crate::diag;
 use crate::table_layout::{LikeClause, LikeOptions};
@@ -62,7 +63,19 @@ fn reject_whole_row(e: &StoredExpr, rel: &Relation, what: impl FnOnce() -> Strin
 }
 
 /// Moves the column dependencies of `e` from `rel` to the table being created, whose columns are `scope`.
-fn move_expr(e: &StoredExpr, rel: &Relation, scope: &[(String, TypeId)]) -> StoredExpr {
+/// The user needs USAGE on the types that it names.
+fn move_expr(b: &Binder, e: &StoredExpr, rel: &Relation, scope: &[(String, TypeId)]) -> Result<StoredExpr> {
+    type_usage::require(b.env, &type_usage::copied(b, e, rel.oid)?)?;
+    Ok(remap(e, rel, scope))
+}
+
+/// [`move_expr`] for a key or the predicate of an index.
+fn move_index_expr(b: &Binder, e: &StoredExpr, rel: &Relation, scope: &[(String, TypeId)]) -> Result<StoredExpr> {
+    type_usage::require_for_index(b.env, &type_usage::copied(b, e, rel.oid)?)?;
+    Ok(remap(e, rel, scope))
+}
+
+fn remap(e: &StoredExpr, rel: &Relation, scope: &[(String, TypeId)]) -> StoredExpr {
     remap_expr(e, rel.oid, SELF_REL, &|attnum| {
         let name = &rel.column(attnum)?.name;
         scope.iter().position(|(n, _)| n == name).and_then(|i| i16::try_from(i + 1).ok())
@@ -88,7 +101,8 @@ pub(super) fn like_columns(b: &Binder, src: &LikeSource, comments: &mut Vec<Like
         spec.collation = (c.collation != 0).then_some(c.collation);
         spec.ndims = c.ndims;
         if o.storage {
-            spec.storage = c.storage;
+            // PG copies attstorage, which is the type's default when the column has no own setting.
+            spec.storage = c.storage.or_else(|| pgarbor_types::TypeEnv::type_info(b.env, c.type_id.oid).map(|t| t.storage));
         }
         if o.compression {
             spec.compression = c.compression;
@@ -120,12 +134,10 @@ pub(super) fn like_columns(b: &Binder, src: &LikeSource, comments: &mut Vec<Like
         if con.kind != ConstraintKind::NotNull {
             continue;
         }
-        if con.no_inherit {
-            return Err(PgError::unimplemented("SQL-30", "LIKE of a table with a NOT NULL NO INHERIT constraint"));
-        }
         let column = con.columns.first().and_then(|a| src.rel.column(*a)).map(|c| c.name.as_str());
         if let Some(spec) = out.iter_mut().find(|s| Some(s.name.as_str()) == column) {
             spec.not_null = Some(Some(con.name.clone()));
+            spec.not_null_no_inherit = con.no_inherit;
             if o.comments {
                 if let Some(text) = comment_of(b, ObjectAddress::constraint(con.oid)) {
                     comments.push(LikeComment::Constraint { name: con.name.clone(), text });
@@ -137,7 +149,7 @@ pub(super) fn like_columns(b: &Binder, src: &LikeSource, comments: &mut Vec<Like
 }
 
 /// `INCLUDING DEFAULTS` / `INCLUDING GENERATED`: the default or generation expression of column `name`.
-pub(super) fn like_defaults(src: &LikeSource, scope: &[(String, TypeId)], column: &mut ColumnSpec) -> Result<()> {
+pub(super) fn like_defaults(b: &Binder, src: &LikeSource, scope: &[(String, TypeId)], column: &mut ColumnSpec) -> Result<()> {
     let Some(c) = src.rel.column_by_name(&column.name) else { return Ok(()) };
     let Some(d) = &c.default else { return Ok(()) };
     match c.generated {
@@ -148,9 +160,9 @@ pub(super) fn like_defaults(src: &LikeSource, scope: &[(String, TypeId)], column
                     c.name, src.rel.name
                 )
             })?;
-            column.generated = Some(GeneratedSpec { kind, expr: move_expr(&d.expr, src.rel, scope) });
+            column.generated = Some(GeneratedSpec { kind, expr: move_expr(b, &d.expr, src.rel, scope)? });
         }
-        None if src.options.defaults => column.default = Some(move_expr(&d.expr, src.rel, scope)),
+        None if src.options.defaults => column.default = Some(move_expr(b, &d.expr, src.rel, scope)?),
         _ => {}
     }
     Ok(())
@@ -171,7 +183,7 @@ pub(super) fn like_objects(b: &Binder, src: &LikeSource, scope: &[(String, TypeI
                 format!("Constraint \"{}\" contains a whole-row reference to table \"{}\".", c.name, rel.name)
             })?;
             let mut spec = ConstraintSpec::new(ConstraintSpecKind::Check {
-                expr: move_expr(expr, rel, scope),
+                expr: move_expr(b, expr, rel, scope)?,
                 columns: column_names(rel, &c.columns),
                 no_inherit: c.no_inherit,
             });
@@ -199,7 +211,7 @@ pub(super) fn like_objects(b: &Binder, src: &LikeSource, scope: &[(String, TypeI
                 reject_whole_row(e, rel, || {
                     format!("Statistics object \"{}\" contains a whole-row table reference.", s.name)
                 })?;
-                exprs.push(move_expr(e, rel, scope));
+                exprs.push(move_expr(b, e, rel, scope)?);
             }
             let source = LikeObjectSource::Statistics {
                 kinds: s.kinds.clone(),
@@ -237,7 +249,7 @@ fn clone_index(b: &Binder, rel: &Relation, ix: &Index, scope: &[(String, TypeId)
                 nulls_not_distinct: ix.nulls_not_distinct,
             },
             ConstraintKind::Exclusion => {
-                let (keys, predicate) = clone_keys(rel, ix, scope)?;
+                let (keys, predicate) = clone_keys(b, rel, ix, scope)?;
                 ConstraintSpecKind::Exclusion {
                     method: ix.method,
                     user_am: ix.user_am,
@@ -257,7 +269,7 @@ fn clone_index(b: &Binder, rel: &Relation, ix: &Index, scope: &[(String, TypeId)
         spec.index_tablespace = tablespace;
         return Ok(LikeObjectSource::Constraint(spec));
     }
-    let (keys, predicate) = clone_keys(rel, ix, scope)?;
+    let (keys, predicate) = clone_keys(b, rel, ix, scope)?;
     Ok(LikeObjectSource::Index(IndexSpec {
         table: SELF_REL,
         name: None,
@@ -283,6 +295,7 @@ fn key_names(rel: &Relation, ix: &Index) -> Vec<String> {
 
 /// The key columns and predicate of `ix`, moved to the new table.
 fn clone_keys(
+    b: &Binder,
     rel: &Relation,
     ix: &Index,
     scope: &[(String, TypeId)],
@@ -295,7 +308,7 @@ fn clone_keys(
         let expr = match &k.expr {
             Some(e) => {
                 reject_whole_row(e, rel, whole_row)?;
-                Some(move_expr(e, rel, scope))
+                Some(move_index_expr(b, e, rel, scope)?)
             }
             None => None,
         };
@@ -306,6 +319,7 @@ fn clone_keys(
             expr,
             opclass: Some(k.opclass),
             collation: (k.collation != 0).then_some(k.collation),
+            expr_collation: k.expr_collation,
             descending: k.descending,
             sort_written: false,
             nulls_first: Some(k.nulls_first),
@@ -314,7 +328,7 @@ fn clone_keys(
     let predicate = match &ix.predicate {
         Some(p) => {
             reject_whole_row(p, rel, whole_row)?;
-            Some(move_expr(p, rel, scope))
+            Some(move_index_expr(b, p, rel, scope)?)
         }
         None => None,
     };

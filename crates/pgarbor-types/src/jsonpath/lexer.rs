@@ -60,35 +60,71 @@ impl<'a> Cursor<'a> {
         src.get(start..self.pos).unwrap_or("")
     }
 
-    fn hex(&mut self, n: usize) -> Option<u32> {
-        let mut v = 0;
-        for _ in 0..n {
-            v = v * 16 + self.bump()?.to_digit(16)?;
+    /// Consume up to `n` hexadecimal digits: their value and how many there were.
+    fn hex(&mut self, n: usize) -> (u32, usize) {
+        let (mut v, mut len) = (0, 0);
+        while len < n {
+            let Some(d) = self.peek().and_then(|c| c.to_digit(16)) else { break };
+            self.bump();
+            v = v * 16 + d;
+            len += 1;
         }
+        (v, len)
+    }
+
+    /// The code unit after `\u`: `XXXX` or `{X..}`; `None` leaves the cursor after the
+    /// longest prefix of one.
+    fn code_unit(&mut self) -> Option<u32> {
+        if self.peek() != Some('{') {
+            let (v, len) = self.hex(4);
+            return (len == 4).then_some(v);
+        }
+        self.bump();
+        let (v, len) = self.hex(6);
+        if len == 0 || self.peek() != Some('}') {
+            return None;
+        }
+        self.bump();
         Some(v)
     }
 
-    /// The code point after `\u`: `XXXX` or `{X..}`.
-    fn code_point(&mut self) -> Result<u32> {
-        let bad = || syntax("invalid Unicode escape sequence");
-        if self.peek() != Some('{') {
-            return self.hex(4).ok_or_else(bad);
+    /// A run of adjacent `\u` escapes, the first `\u` already consumed. PG's scanner matches
+    /// the whole run at once, so a malformed member is reported with those before it, and
+    /// surrogate pairs are matched within it.
+    fn unicode(&mut self, start: usize, out: &mut String) -> Result<()> {
+        let mut units = Vec::new();
+        loop {
+            let Some(v) = self.code_unit() else {
+                return Err(near("invalid Unicode escape sequence", self.since(start)));
+            };
+            units.push(v);
+            if !self.src.get(self.pos..).is_some_and(|rest| rest.starts_with("\\u")) {
+                break;
+            }
+            self.pos += 2;
         }
-        self.bump();
-        let mut v = 0u32;
-        let mut n = 0;
-        while let Some(d) = self.peek().and_then(|c| c.to_digit(16)) {
-            self.bump();
-            v = v * 16 + d;
-            n += 1;
-            if n > 6 {
-                return Err(bad());
+        let surrogate = |detail: &str| {
+            PgError::new(SqlState::INVALID_TEXT_REPRESENTATION, "invalid input syntax for type jsonpath")
+                .with_detail(detail.to_string())
+        };
+        let low_needed = || surrogate("Unicode low surrogate must follow a high surrogate.");
+        let mut high = None;
+        for unit in units {
+            match (unit, high) {
+                (0xD800..=0xDBFF, None) => high = Some(unit),
+                (0xD800..=0xDBFF, Some(_)) => return Err(surrogate("Unicode high surrogate must not follow a high surrogate.")),
+                (0xDC00..=0xDFFF, Some(h)) => {
+                    push_code(out, 0x10000 + ((h - 0xD800) << 10) + (unit - 0xDC00))?;
+                    high = None;
+                }
+                (0xDC00..=0xDFFF, None) | (_, Some(_)) => return Err(low_needed()),
+                (_, None) => push_code(out, unit)?,
             }
         }
-        if n == 0 || self.bump() != Some('}') {
-            return Err(bad());
+        if high.is_some() {
+            return Err(low_needed());
         }
-        Ok(v)
+        Ok(())
     }
 
     /// Decode the escape after a backslash into `out`.
@@ -103,24 +139,13 @@ impl<'a> Cursor<'a> {
             't' => out.push('\t'),
             'v' => out.push('\u{0b}'),
             'x' => {
-                let v = self.hex(2).ok_or_else(|| near("invalid hexadecimal character sequence", self.since(start)))?;
-                push_code(out, v)?;
-            }
-            'u' => {
-                let mut v = self.code_point()?;
-                if (0xD800..=0xDBFF).contains(&v) {
-                    let low = if self.bump() == Some('\\') && self.bump() == Some('u') { self.code_point()? } else { 0 };
-                    if !(0xDC00..=0xDFFF).contains(&low) {
-                        return Err(PgError::new(SqlState::INVALID_TEXT_REPRESENTATION, "invalid input syntax for type jsonpath")
-                            .with_detail("Unicode low surrogate must follow a high surrogate."));
-                    }
-                    v = 0x10000 + ((v - 0xD800) << 10) + (low - 0xDC00);
-                } else if (0xDC00..=0xDFFF).contains(&v) {
-                    return Err(PgError::new(SqlState::INVALID_TEXT_REPRESENTATION, "invalid input syntax for type jsonpath")
-                        .with_detail("Unicode low surrogate must follow a high surrogate."));
+                let (v, len) = self.hex(2);
+                if len < 2 {
+                    return Err(near("invalid hexadecimal character sequence", self.since(start)));
                 }
                 push_code(out, v)?;
             }
+            'u' => self.unicode(start, out)?,
             other => out.push(other),
         }
         Ok(())
@@ -171,74 +196,105 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    fn number(&mut self) -> Result<String> {
+    /// The numeric rules of PG's scanner: the longest match wins, and among equally long ones
+    /// the earlier rule. Returns `None` when the bare-word rule is the longest.
+    fn number(&mut self) -> Result<Option<String>> {
         let start = self.pos;
-        let mut out = String::new();
+        // Where a match starting at `start` with each rule would end.
         let radix = match (self.peek(), self.peek2()) {
             (Some('0'), Some('x' | 'X')) => 16,
             (Some('0'), Some('o' | 'O')) => 8,
             (Some('0'), Some('b' | 'B')) => 2,
             _ => 10,
         };
+        let mut digits = String::new();
+        let mut radix_end = None;
         if radix != 10 {
             self.bump();
             self.bump();
-            if self.digits(radix, &mut out) {
-                let prefix = match radix {
-                    16 => "0x",
-                    8 => "0o",
-                    _ => "0b",
-                };
-                out = format_numeric(&parse_numeric(&format!("{prefix}{out}"))?)?;
-                return self.no_junk(start, out);
+            if self.digits(radix, &mut digits) {
+                radix_end = Some(self.pos);
             }
-            return self.junk(start);
+            self.pos = start;
         }
-        if self.peek() == Some('0') {
-            self.bump();
-            out.push('0');
-        } else {
-            self.digits(10, &mut out);
-        }
+        let mut out = String::new();
+        let integer_end = match self.peek() {
+            Some('0') => {
+                self.bump();
+                out.push('0');
+                Some(self.pos)
+            }
+            _ => self.digits(10, &mut out).then_some(self.pos),
+        };
+        let mut decimal_end = None;
         if self.peek() == Some('.') {
             self.bump();
             if out.is_empty() {
                 out.push('0');
             }
             out.push('.');
-            if !self.digits(10, &mut out) {
+            if self.digits(10, &mut out) {
+                decimal_end = Some(self.pos);
+            } else {
                 out.pop();
+                decimal_end = integer_end.map(|_| self.pos);
             }
         }
+        let base_end = decimal_end.or(integer_end).unwrap_or(start);
+        self.pos = base_end;
+        let (mut real_end, mut fail_end) = (None, None);
+        let mut exponent = String::from("e");
         if matches!(self.peek(), Some('e' | 'E')) {
             self.bump();
-            out.push('e');
-            if let Some(sign @ ('+' | '-')) = self.peek() {
+            let sign = self.peek().filter(|c| matches!(c, '+' | '-'));
+            if let Some(sign) = sign {
                 self.bump();
-                out.push(sign);
+                exponent.push(sign);
             }
-            if !self.digits(10, &mut out) {
-                return Err(near("invalid numeric literal", self.since(start)));
+            let after_sign = self.pos;
+            if self.digits(10, &mut exponent) {
+                real_end = Some(self.pos);
+            } else if sign.is_some() {
+                fail_end = Some(after_sign);
             }
         }
-        self.no_junk(start, out)
-    }
-
-    fn no_junk(&mut self, start: usize, out: String) -> Result<String> {
-        if self.peek().is_some_and(|c| !is_special(c)) {
-            return self.junk(start);
+        let number_end = real_end.max(radix_end).unwrap_or(base_end);
+        // One character that could continue a bare word, directly after a decimal literal.
+        let junk_end = [integer_end, decimal_end, real_end]
+            .into_iter()
+            .flatten()
+            .filter_map(|end| {
+                let next = self.src.get(end..)?.chars().next().filter(|c| !is_special(*c))?;
+                Some(end + next.len_utf8())
+            })
+            .max();
+        let word_end = self.src.get(start..).filter(|rest| rest.starts_with(|c: char| c.is_ascii_digit())).map(|rest| {
+            start + rest.find(is_special).unwrap_or(rest.len())
+        });
+        let longest = [Some(number_end), fail_end, junk_end, word_end].into_iter().flatten().max().unwrap_or(start);
+        self.pos = longest;
+        if longest == number_end {
+            if radix_end == Some(longest) {
+                let prefix = match radix {
+                    16 => "0x",
+                    8 => "0o",
+                    _ => "0b",
+                };
+                return Ok(Some(format_numeric(&parse_numeric(&format!("{prefix}{digits}"))?)?));
+            }
+            if real_end == Some(longest) {
+                out.push_str(&exponent);
+            }
+            return Ok(Some(out));
         }
-        Ok(out)
-    }
-
-    fn junk(&mut self, start: usize) -> Result<String> {
-        self.bump();
-        // PG's scanner keeps going after flagging junk, so with input left over the parser's own
-        // "at end of input" error is the one reported.
-        if self.peek().is_some() {
-            return Err(syntax("syntax error at end of jsonpath input"));
+        if fail_end == Some(longest) {
+            return Err(near("invalid numeric literal", self.since(start)));
         }
-        Err(near("trailing junk after numeric literal", self.since(start)))
+        if junk_end == Some(longest) {
+            return Err(near("trailing junk after numeric literal", self.since(start)));
+        }
+        self.pos = start;
+        Ok(None)
     }
 }
 
@@ -277,11 +333,13 @@ pub(super) fn lex(src: &str) -> Result<Vec<Lexed>> {
         let single = ["(", ")", "[", "]", "{", "}", ",", ".", "*", "?", ":", "@", "+", "-", "/", "%", "!", "<", ">"]
             .into_iter()
             .find(|p| p.starts_with(ch));
+        let numeric = ch.is_ascii_digit() || (ch == '.' && c.peek2().is_some_and(|d| d.is_ascii_digit()));
+        let number = if numeric { c.number()? } else { None };
         let tok = if let Some(p) = double {
             c.pos += p.len();
             Tok::Punct(p)
-        } else if ch.is_ascii_digit() || (ch == '.' && c.peek2().is_some_and(|d| d.is_ascii_digit())) {
-            Tok::Number(c.number()?)
+        } else if let Some(n) = number {
+            Tok::Number(n)
         } else if let Some(p) = single {
             c.pos += 1;
             Tok::Punct(p)

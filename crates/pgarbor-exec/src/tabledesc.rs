@@ -21,14 +21,15 @@
 //! * non-btree indexes and invalid indexes (`valid == false`) are skipped for maintenance.
 //! Errors: unknown OID or a non-table relation kind -> XX000 `cache lookup failed for relation N`
 //! (`error::relation_vanished`).
+use crate::plfunc::{LANG_C, LANG_INTERNAL};
 use std::rc::Rc;
 
-use pgarbor_catalog::index_am::{key_rule, support_proc, KeyRule, key_check, KeyCheck};
+use pgarbor_catalog::index_am::{key_rule, support_proc, KeyRule, key_check, KeyCheck, returnable};
 use pgarbor_catalog::model::{
     Column, Constraint, ConstraintKind, FkAction, FkMatch, GeneratedKind, IdentityKind, Index, IndexKey, IndexMethod,
     RelKind, StoredExpr,
 };
-use pgarbor_catalog::partition::partitions_of;
+use pgarbor_catalog::partition::all_partitions_of;
 use pgarbor_catalog::{CatalogEnv, CatalogSnapshot};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::binder::coerce::coerce_assignment;
@@ -66,7 +67,7 @@ pub struct ColDesc {
 
 impl From<&ColDesc> for StoredColumn {
     fn from(c: &ColDesc) -> StoredColumn {
-        StoredColumn { ty: c.ty, storage: c.storage, compression: c.compression.unwrap_or_default(), compressed: false }
+        StoredColumn { ty: c.ty, storage: c.storage, compression: c.compression.unwrap_or_default(), compressed: false, toast_target: None }
     }
 }
 
@@ -123,6 +124,9 @@ pub struct IndexDesc {
     pub support: Vec<Option<OpRef>>,
     /// Keys each operator class refuses, parallel to `keys`; empty when none does.
     pub checks: Vec<Option<KeyCheck>>,
+    /// Whether the entries of a GiST or SP-GiST index hold the value of each key, parallel to `keys`
+    /// (`index_am::returnable`); empty for other methods.
+    pub returned: Vec<bool>,
     /// Storage parameters, `name=value`.
     pub options: Vec<String>,
     /// Operators of the exclusion constraint this index backs, parallel to `keys`; else empty.
@@ -207,6 +211,8 @@ pub struct TableDesc {
     pub fks_in: Vec<FkDesc>,
     /// Set when enum labels were renamed after the transaction's snapshot.
     pub renamed_labels: Option<Rc<RenamedLabels>>,
+    /// The `toast_tuple_target` storage parameter.
+    pub toast_target: Option<u16>,
 }
 
 /// PG stores the OID of an enum label, so that a renamed one has its new name in every row at once. Rows here store
@@ -386,6 +392,7 @@ pub fn build_table_desc(se: &SessionEnv, oid: Oid) -> Result<TableDesc> {
         fks_out,
         fks_in,
         renamed_labels: RenamedLabels::of(&se.env),
+        toast_target: rel.options.iter().find_map(|o| o.strip_prefix("toast_tuple_target=")?.parse().ok()),
     })
 }
 
@@ -453,13 +460,13 @@ fn incoming_fks(snap: &CatalogSnapshot, oid: Oid) -> Result<Vec<FkDesc>> {
     Ok(out)
 }
 
-/// All partitions below `table`, at any depth.
+/// All partitions below `table`, at any depth, also those that are being detached.
 fn partition_descendants(snap: &CatalogSnapshot, table: Oid) -> Result<Vec<Oid>> {
-    let mut out: Vec<Oid> = partitions_of(snap, table)?.into_iter().map(|(c, _)| c).collect();
+    let mut out: Vec<Oid> = all_partitions_of(snap, table)?.into_iter().map(|(c, _)| c).collect();
     let mut next = 0;
     while let Some(&child) = out.get(next) {
         next += 1;
-        for (grandchild, _) in partitions_of(snap, child)? {
+        for (grandchild, _) in all_partitions_of(snap, child)? {
             if !out.contains(&grandchild) {
                 out.push(grandchild);
             }
@@ -468,10 +475,16 @@ fn partition_descendants(snap: &CatalogSnapshot, table: Oid) -> Result<Vec<Oid>>
     Ok(out)
 }
 
-/// The partitions below `table` that store rows.
+/// The partitions below `table` that store rows, as foreign keys see them. Their queries always use a new
+/// snapshot (PG `ri_PerformCheck`), so a partition that is being detached is no longer one.
 pub(crate) fn leaf_partitions(snap: &CatalogSnapshot, table: Oid) -> Result<Vec<Oid>> {
     let mut all = partition_descendants(snap, table)?;
+    let leaving = |oid: Oid| oid != table && snap.relation(oid).is_some_and(|r| r.detach_pending);
     all.retain(|t| snap.relation(*t).is_some_and(|r| r.kind != RelKind::PartitionedTable));
+    all.retain(|t| {
+        let mut line = std::iter::once(*t).chain(snap.partition_ancestors(*t)).take_while(|oid| *oid != table);
+        !line.any(leaving)
+    });
     Ok(all)
 }
 
@@ -603,7 +616,7 @@ fn index_desc(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid, i: &Index) ->
         })?;
         rules.push(rule);
         support.push(match rule {
-            KeyRule::Compared | KeyRule::HashBy => Some(support_function(se, k.opclass, &i.name)?),
+            KeyRule::Compared | KeyRule::HashBy => Some(support_function(se, k.opclass, k.entry_collation, &i.name)?),
             _ => None,
         });
         checks.push(key_check(&se.env, k.opclass));
@@ -614,6 +627,13 @@ fn index_desc(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid, i: &Index) ->
     for k in i.include_columns() {
         include.push(index_key_desc(se, table, k)?);
     }
+    let returned = match i.method {
+        IndexMethod::Gist | IndexMethod::SpGist => {
+            let classes = i.key_columns().iter().enumerate();
+            classes.map(|(n, k)| returnable(&se.env, i.method, n + 1, Some(k.opclass)) == Some(true)).collect()
+        }
+        _ => Vec::new(),
+    };
     let predicate = i.predicate.as_ref().map(|p| bound_row_expr(se, p, table)).transpose()?;
     let constraint = i.constraint.and_then(|co| snap.constraint(co).map(|c| (co, c.name.clone())));
     let mut exclusion = Vec::new();
@@ -648,23 +668,33 @@ fn index_desc(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid, i: &Index) ->
         method: i.method,
         rules,
         support,
+        returned,
         options: i.options.clone(),
     })
 }
 
-/// Support function 1 of a user operator class. Like PostgreSQL, index code calls it without looking
-/// at EXECUTE.
-fn support_function(se: &SessionEnv, opclass: Oid, index: &str) -> Result<OpRef> {
+/// Support function 1 of a user or extension operator class. Like PostgreSQL, index code calls it with the collation
+/// of the key (`indcollation`; 0 for those in code point order) and without looking at EXECUTE.
+fn support_function(se: &SessionEnv, opclass: Oid, collation: Oid, index: &str) -> Result<OpRef> {
     let proc = support_proc(&se.env, opclass, 1)
         .ok_or_else(|| PgError::internal(format!("missing support function 1 for index \"{index}\"")))?;
-    Ok(OpRef { op: 0, proc, name: format!("support function {proc}"), volatility: Volatility::Immutable, strict: false, collation: 0 })
+    // The body of a user-defined routine does not learn the collation of its call. The functions of an
+    // extension (C) are built in and do.
+    let has_body = || se.env.snapshot().function(proc).is_none_or(|f| ![LANG_INTERNAL, LANG_C].contains(&f.language));
+    if collation != 0 && proc >= crate::eval_call::FIRST_USER_OID && has_body() {
+        return Err(PgError::unimplemented("SQL-14", "user-defined functions and operators with ICU collations"));
+    }
+    Ok(OpRef { op: 0, proc, name: format!("support function {proc}"), volatility: Volatility::Immutable, strict: false, collation })
 }
 
 fn index_key_desc(se: &SessionEnv, table: Oid, k: &IndexKey) -> Result<IdxKeyDesc> {
     let (expr, label) = match &k.expr {
         Some(stored) => {
             // Errors name the functions of a key as the current search path needs them (PG `pg_get_indexdef_columns`).
-            let shown = se.env.list_stored(pgarbor_catalog::printer::TextOwner::Relation(table), stored);
+            // The detail prints the key in pretty mode (PG `pg_get_indexdef_columns(oid, true)`): `c2::circle`, not `(c2)::circle`.
+            let pretty = pgarbor_catalog::printer::PrintStyle::new(true);
+            let owner = pgarbor_catalog::printer::TextOwner::Relation(table);
+            let shown = se.env.print_stored(owner, stored, pretty).unwrap_or(std::borrow::Cow::Borrowed(&stored.sql));
             (Some(bound_row_expr(se, stored, table)?), pgarbor_catalog::deparse::index_expr_detail_text(&shown))
         }
         None => (None, pgarbor_types::text::format::quote_identifier(&k.name)?),

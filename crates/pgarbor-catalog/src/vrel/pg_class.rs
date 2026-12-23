@@ -24,8 +24,8 @@
 //! | relfilenode | the relation's OID for relkinds with storage (r, m, i, S, t); 0 for views and composite types (oracle) |
 //! | reltablespace | that of the object; 1664 for the shared catalogs |
 //! | relpages / reltuples | tables, matviews: 0 / -1.0; indexes: 1 / 0.0 (partitioned: 0 / 0.0); sequences: 1 / 1.0; views, composite: 0 / -1.0 (`Float4`) |
-//! | relallvisible, relallfrozen | 0 |
-//! | reltoastrelid | the catalog-only TOAST table (`Relation::toast`); 0 for temporary tables and system catalogs, where PG has one |
+//! | relallvisible, relallfrozen | the stored statistics, else 0 |
+//! | reltoastrelid | the catalog-only TOAST table (`Relation::toast`); 0 for temporary tables; a system catalog that PG gives a TOAST table reports it (`builtin::system_toasts`) |
 //! | relhasindex | `!snapshot.indexes_of(oid).is_empty()` for tables (partitioned too) and matviews; false otherwise. System catalogs: `system_objects::has_index` |
 //! | relisshared | true only for the shared catalogs `pg_authid, pg_auth_members, pg_database, pg_tablespace, pg_shdepend, pg_shdescription, pg_db_role_setting, pg_replication_origin, pg_subscription, pg_parameter_acl, pg_shseclabel` and their indexes |
 //! | relpersistence | `Persistence::as_char`; system 'p' |
@@ -444,6 +444,7 @@ fn system_class_cols(r: &SystemRel) -> ClassCols {
     // Only the information_schema tables have the default replica identity.
     c.relreplident = if r.kind == b'r' && r.namespace != 11 { b'd' } else { b'n' };
     c.relhasindex = crate::system_objects::has_index(r.oid);
+    c.reltoastrelid = builtin::system_toasts::toast_of(r.oid).map_or(0, |t| t.table);
     // pg_stats, pg_stats_ext and pg_stats_ext_exprs.
     if matches!(r.oid, 12053 | 12058 | 12063) {
         c.reloptions = d::text_array(&["security_barrier=true".to_string()]);
@@ -472,6 +473,7 @@ fn relation_class_cols(snap: &CatalogSnapshot, rel: &Relation) -> ClassCols {
         c.relpages = stats.pages;
         c.reltuples = stats.tuples;
         c.relallvisible = stats.all_visible;
+        c.relallfrozen = stats.all_frozen;
     }
     c.relfilenode = match rel.kind.has_storage() {
         false => 0,
@@ -480,6 +482,7 @@ fn relation_class_cols(snap: &CatalogSnapshot, rel: &Relation) -> ClassCols {
     };
     c.relpersistence = rel.persistence.as_char();
     c.reltablespace = rel.tablespace;
+    c.relisshared = builtin::is_shared_relation(rel.oid);
     c.relnatts = count16(rel.columns.len());
     c.relchecks = count16(snap.constraints_of(rel.oid).into_iter().filter(|k| k.kind == ConstraintKind::Check).count());
     c.relhasindex = (storage || rel.kind == RelKind::PartitionedTable) && (rel.had_index || !snap.indexes_of(rel.oid).is_empty());
@@ -504,6 +507,7 @@ fn relation_class_cols(snap: &CatalogSnapshot, rel: &Relation) -> ClassCols {
         c.relfrozenxid = FIRST_NORMAL_XID;
         c.relminmxid = FIRST_MULTIXACT_ID;
     }
+    c.relisshared = builtin::is_shared_relation(rel.oid);
     c.relacl = d::acl_array(rel.acl.as_ref());
     let own: Vec<String> = rel.options.iter().filter(|o| !o.starts_with(TOAST_OPTION)).cloned().collect();
     c.reloptions = text_or_null(&own);
@@ -530,14 +534,16 @@ fn index_class_cols(snap: &CatalogSnapshot, idx: &Index) -> ClassCols {
     // An index created on an empty table has its first pages.
     c.relpages = if partitioned { 0 } else { index_pages(idx.method, 0, 0) };
     c.reltuples = if idx.method == IndexMethod::Brin && !partitioned { 1.0 } else { 0.0 };
-    if let Some(stats) = snap.relation_stats(idx.table).filter(|_| !partitioned).and_then(|t| t.index(idx.oid)) {
+    if let Some(stats) = snap.relation_stats(idx.table).and_then(|t| t.index(idx.oid)) {
         c.relpages = stats.pages;
         c.reltuples = stats.tuples;
     }
     c.relpersistence = idx.persistence.as_char();
     c.relnatts = count16(idx.keys.len());
     c.reloptions = text_or_null(&idx.options);
+    c.relisshared = builtin::is_shared_relation(idx.oid);
     c.reltablespace = idx.tablespace;
+    c.relisshared = builtin::is_shared_relation(idx.oid);
     c
 }
 
@@ -600,7 +606,7 @@ fn pg_inherits_rows(ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
         b.set("inhrelid", d::oid(child));
         b.set("inhparent", d::oid(parent));
         b.set("inhseqno", d::int4(seqno));
-        b.set("inhdetachpending", d::bool_(false));
+        b.set("inhdetachpending", d::bool_(snap.relation(child).is_some_and(|r| r.detach_pending)));
         rows.push(b.finish()?);
     }
     Ok(rows)
@@ -746,7 +752,7 @@ mod tests {
     fn relation(oid: Oid, name: &str, kind: RelKind, ncols: i16) -> Relation {
         Relation { filenode: 0,
             tablespace: 0,
-            had_subclass: false, had_index: false, had_trigger: false, system_acls: Vec::new(),
+            detach_pending: false, had_subclass: false, had_index: false, had_trigger: false, system_acls: Vec::new(),
             oid,
             name: name.to_string(),
             namespace: 2200,
@@ -825,6 +831,7 @@ mod tests {
                 name: "c1".to_string(),
                 type_id: TypeId::new(23, -1),
                 collation: 0,
+                expr_collation: 0,
                 opclass: 1978,
                 descending: false,
                 nulls_first: false,

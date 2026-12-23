@@ -176,6 +176,8 @@ impl CatalogTxn<'_> {
             None => rel.namespace,
         };
         self.require_schema_create(namespace)?;
+        // `pg_temp.name` may be the first object of the session's temporary schema.
+        self.ensure_temp_namespace(namespace)?;
         let name = match &spec.name {
             Some(n) => n.name.clone(),
             None => {

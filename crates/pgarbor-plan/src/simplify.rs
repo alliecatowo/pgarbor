@@ -39,6 +39,7 @@ use std::cmp::Ordering;
 
 use pgarbor_common::{Oid, Result};
 use pgarbor_sql::ir::{
+    JsonCtorKind,
     BoolExpr, BoolOp, BoolTestKind, BooleanTest, BoundExpr, CaseArm, CaseExpr, CastExpr, DistinctFrom,
     CollateExpr, ExprKind, NullTest, OpExpr, OpRef, ScalarArrayOp,
 };
@@ -74,11 +75,29 @@ pub fn simplify_quals(st: &mut PlannerState, quals: Vec<BoundExpr>) -> Result<Ve
                 if part.is_false_const() || part.is_null_const() {
                     return Ok(vec![BoundExpr::bool_const(false)]);
                 }
-                out.push(part);
+                match without_unmet_arms(part) {
+                    Some(part) => out.push(part),
+                    None => return Ok(vec![BoundExpr::bool_const(false)]),
+                }
             }
         }
     }
     Ok(out)
+}
+
+/// A condition without the arms of its OR that are never TRUE, `None` if that is all of them. FALSE and NULL do the
+/// same in a condition (PG `canonicalize_qual`).
+fn without_unmet_arms(mut q: BoundExpr) -> Option<BoundExpr> {
+    use pgarbor_sql::ir::{BoolOp, ExprKind};
+    if let ExprKind::Bool(b) = &mut q.kind {
+        if b.op == BoolOp::Or {
+            b.args.retain(|a| !a.is_false_const() && !a.is_null_const());
+            if b.args.len() < 2 {
+                return b.args.pop();
+            }
+        }
+    }
+    Some(q)
 }
 
 /// Split an expression into its top-level AND conjuncts (`a AND (b AND c)` -> `[a, b, c]`; any other
@@ -120,7 +139,12 @@ fn simp(ctx: &PlanContext, e: BoundExpr, case_val: Option<&Datum>) -> Result<Bou
         _ => None,
     };
     let collation = e.collation;
-    let simplified = simp_node(ctx, e, case_val)?.keep_collation(collation);
+    let prunes = matches!(&e.kind, ExprKind::Case(_) | ExprKind::Coalesce(_));
+    let mut simplified = simp_node(ctx, e, case_val)?.keep_collation(collation);
+    // Inputs with conflicting implicit collations leave the result with none, whichever of them survives.
+    if prunes && collation == pgarbor_types::oids::INDETERMINATE_COLLATION {
+        simplified.collation = collation;
+    }
     // CASE and COALESCE determine their result collation before pruning unreachable inputs.
     // The selected expression may carry no explicit collation even when the original did.
     if let Some(explicit) = explicit {
@@ -162,6 +186,9 @@ fn simp_node(ctx: &PlanContext, e: BoundExpr, case_val: Option<&Datum>) -> Resul
             }
             if let ExprKind::Op(op) = &e.kind {
                 if let Some(value) = crate::inline::simplify_operator(ctx, op, ty, e.collation)? {
+                    return Ok(value);
+                }
+                if let Some(value) = crate::range_support::simplify_containment(ctx, op)? {
                     return Ok(value);
                 }
             }
@@ -351,6 +378,18 @@ fn try_fold(ctx: &PlanContext, e: &BoundExpr) -> Result<Option<Datum>> {
             Ok(Some(if matches!(eq, Datum::Bool(true)) { Datum::Null } else { l.clone() }))
         }
         ExprKind::ScalarArrayOp(s) => fold_saop(ctx, s),
+        // A text read as json is a cast through input and output functions (PG folds it the same
+        // way); a `bytea` one goes through `convert_from`, which is stable.
+        ExprKind::JsonCtor(j) if matches!(j.kind, JsonCtorKind::Format { .. }) => {
+            match j.args.first().and_then(|a| a.as_const()) {
+                Some(Datum::Text(text)) => {
+                    pgarbor_types::json::parse::validate_json(text)?;
+                    Ok(Some(Datum::Json(text.clone())))
+                }
+                Some(Datum::Null) => Ok(Some(Datum::Null)),
+                _ => Ok(None),
+            }
+        }
         ExprKind::Cast(c) => {
             let v = match c.arg.as_const() {
                 Some(v) => v,
@@ -621,7 +660,9 @@ fn step_foldable(step: &CastStep) -> bool {
                 && !(is_text_like(from.oid) && to.oid == TypeId::INTERVAL.oid)
                 && from.oid != TypeId::BYTEA.oid
         }
-        CastStep::ArrayCoerce { elem_plan } => cast_foldable(elem_plan),
+        // PG eval_const_expressions simplifies an ArrayCoerceExpr's arguments but never evaluates it, so the
+        // element function's EXECUTE check runs when the executor starts (see `require_element_functions`).
+        CastStep::ArrayCoerce { .. } => false,
     }
 }
 
@@ -665,9 +706,37 @@ fn rewrite(e: BoundExpr) -> BoundExpr {
             }
         }
         ExprKind::Cast(c) => rewrite_cast(*c, ty),
+        ExprKind::Op(o) => truth_comparison(*o).unwrap_or_else(|o| BoundExpr { kind: ExprKind::Op(Box::new(o)), ty, collation }),
         kind => BoundExpr { kind, ty, collation },
     }
 }
+
+/// `x = true`, `x <> false` as `x`, and `x = false`, `x <> true` as `NOT x` (PG `simplify_boolean_equality`).
+fn truth_comparison(mut o: OpExpr) -> std::result::Result<BoundExpr, OpExpr> {
+    let equal = match o.op.op {
+        BOOL_EQUAL => true,
+        BOOL_NOT_EQUAL => false,
+        _ => return Err(o),
+    };
+    let constant = |e: &BoundExpr| match e.as_const() {
+        Some(Datum::Bool(b)) => Some(*b),
+        _ => None,
+    };
+    let (at, truth) = match o.args.as_slice() {
+        [left, right] => match (constant(left), constant(right)) {
+            (Some(truth), _) => (1, truth),
+            (None, Some(truth)) => (0, truth),
+            (None, None) => return Err(o),
+        },
+        _ => return Err(o),
+    };
+    let tested = o.args.swap_remove(at);
+    Ok(if truth == equal { tested } else { negate(tested) })
+}
+
+/// `boolean = boolean` and `boolean <> boolean`.
+const BOOL_EQUAL: Oid = 91;
+const BOOL_NOT_EQUAL: Oid = 85;
 
 /// AND (`is_and`) or OR of `args`: flatten same-operator children, absorb constants.
 fn simplify_bool(args: Vec<BoundExpr>, ty: TypeId, is_and: bool) -> BoundExpr {
@@ -838,7 +907,17 @@ fn negated_op(op: &OpRef, left: Oid, right: Option<Oid>) -> Option<OpRef> {
 /// Cast cleanup for a node whose children are already simplified: identity casts disappear and a
 /// relabel over a relabel is collapsed into one cast from the innermost operand.
 fn rewrite_cast(c: CastExpr, ty: TypeId) -> BoundExpr {
-    let CastExpr { arg, plan, form } = c;
+    let CastExpr { mut arg, mut plan, form } = c;
+    // PG converts a row type to another directly, whatever row types it passed through on the way.
+    let converts = |p: &CastPlan| p.from.oid != pgarbor_types::oids::RECORD && matches!(p.steps.as_slice(), [CastStep::RecordCoerce { .. }]);
+    while converts(&plan) && matches!(&arg.kind, ExprKind::Cast(inner) if converts(&inner.plan)) {
+        let BoundExpr { kind, ty: aty, collation } = arg;
+        arg = match kind {
+            ExprKind::Cast(inner) => inner.arg,
+            other => BoundExpr { kind: other, ty: aty, collation },
+        };
+        plan.from = arg.ty;
+    }
     if !plan.is_noop() {
         return BoundExpr { kind: ExprKind::Cast(Box::new(CastExpr { arg, plan, form })), ty, collation: 0 };
     }
@@ -1004,6 +1083,9 @@ mod tests {
                 is_cast_call: false,
                 sql_extract: false,
                 sql_normalize: false,
+                sql_at_time_zone: false,
+                sql_at_local: false,
+                identity_next: false,
                 input_collation: 0,
                 packed_arg: false,
             })),

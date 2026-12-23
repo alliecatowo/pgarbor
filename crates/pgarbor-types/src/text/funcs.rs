@@ -488,29 +488,40 @@ fn name_bpchar(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     Ok(Datum::Text(text_arg(a, 0)?.to_string()))
 }
 
-/// `text_char`: first byte of the string, or 0 for ''.
+/// `text_char` (PG `text_char`): a `\ooo` octal escape gives its byte, otherwise the first byte, or 0 for ''.
 fn text_char(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let s = text_arg(a, 0)?;
-    Ok(Datum::Char(ctx.server_bytes(s).first().copied().unwrap_or(0)))
+    let b = ctx.server_bytes(s);
+    let b: &[u8] = &b;
+    let octal = |c: u8| (b'0'..=b'7').contains(&c);
+    let byte = match b {
+        [b'\\', x, y, z] if octal(*x) && octal(*y) && octal(*z) => ((u32::from(*x - b'0') << 6) | (u32::from(*y - b'0') << 3) | u32::from(*z - b'0')) as u8,
+        _ => b.first().copied().unwrap_or(0),
+    };
+    Ok(Datum::Char(byte))
 }
 
-/// A `"char"` byte as text. Bytes >= 0x80 are not valid UTF-8 on their own, so they are rejected.
-fn char_to_string(c: u8) -> Result<String> {
-    if c == 0 {
-        Ok(String::new())
-    } else if c < 0x80 {
-        Ok((c as char).to_string())
-    } else {
-        Err(invalid_utf8_byte(c))
+/// A `"char"` byte as text (PG `char_text`, the conversion rules of `charout`): 0 is the empty string,
+/// a byte with the high bit set is its `\ooo` octal escape, and any other byte is itself.
+fn char_to_string(c: u8) -> String {
+    match c {
+        0 => String::new(),
+        0x80..=0xff => format!("\\{c:03o}"),
+        _ => (c as char).to_string(),
     }
 }
 
 fn char_text(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
-    Ok(Datum::Text(char_to_string(char_arg(a, 0)?)?))
+    Ok(Datum::Text(char_to_string(char_arg(a, 0)?)))
 }
 
 fn char_bpchar(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
-    Ok(Datum::Text(char_to_string(char_arg(a, 0)?)?))
+    // The byte itself, not its escape: a high-bit byte is not valid UTF-8 on its own.
+    let c = char_arg(a, 0)?;
+    if c >= 0x80 {
+        return Err(invalid_utf8_byte(c));
+    }
+    Ok(Datum::Text(char_to_string(c)))
 }
 
 /// `chartoi4`: `(int32) (int8) c`, so bytes >= 0x80 are negative.
@@ -1277,5 +1288,19 @@ mod tests {
     #[test]
     fn hash_fixture() {
         assert_eq!(call(400, &[t("abc")], &[]).unwrap(), i(-785388649));
+    }
+}
+
+#[cfg(test)]
+mod char_escape_tests {
+    use super::char_to_string;
+
+    #[test]
+    fn high_bit_char_is_its_octal_escape_as_text() {
+        // PG: '\377'::"char"::text is the four characters \377 (char_text, the rules of charout).
+        assert_eq!(char_to_string(0xff), "\\377");
+        assert_eq!(char_to_string(0x80), "\\200");
+        assert_eq!(char_to_string(0), "");
+        assert_eq!(char_to_string(b'a'), "a");
     }
 }

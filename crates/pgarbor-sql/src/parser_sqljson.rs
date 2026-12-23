@@ -11,7 +11,7 @@
 //!   becomes `"\0jsonctor"(x)`; `JSON_ARRAY(query ..)` becomes the `"\0sqljson"` call above.
 use std::collections::HashSet;
 
-use pgarbor_common::{PgError, Result};
+use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::json::Jsonb;
 use pgarbor_types::numeric::Numeric;
 use sqlparser::dialect::PostgreSqlDialect;
@@ -26,6 +26,12 @@ pub const SQLJSON_MARKER: &str = "\0sqljson";
 pub const IS_JSON_MARKER: &str = "\0isjson";
 /// Function name standing for `JSON(x ...)` with `WITH UNIQUE KEYS`.
 pub const JSON_CTOR_UNIQUE_MARKER: &str = "\0jsonunique";
+
+/// Name of the call wrapping a constructor argument that has `FORMAT JSON`; its second argument is
+/// `"<position> <encoding>"`, the encoding `0` when none was written.
+pub const VALUE_FORMAT_MARKER: &str = "\0jsonformat";
+/// Separates a constructor's name from the note of its `RETURNING type FORMAT JSON` clause.
+pub const OUTPUT_FORMAT_MARKER: &str = "\0format ";
 
 /// Rewrite the SQL/JSON syntax of a statement; `None` when it has none.
 pub(crate) fn rewrite(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Option<Vec<TokenWithSpan>>> {
@@ -229,6 +235,15 @@ fn quoted(name: &str, like: &TokenWithSpan) -> TokenWithSpan {
     synth(Token::Word(Word { value: name.to_string(), quote_style: Some('"'), keyword: Keyword::NoKeyword }), like)
 }
 
+/// Quote character of the alias of a sub-query in FROM that must have exactly one column. The tokenizer never
+/// makes it from SQL text, so no statement can ask for the check.
+pub(crate) const ONE_COLUMN_ALIAS: char = '[';
+
+fn one_column_alias(name: &str, like: &TokenWithSpan) -> TokenWithSpan {
+    let quote_style = Some(ONE_COLUMN_ALIAS);
+    synth(Token::Word(Word { value: name.to_string(), quote_style, keyword: Keyword::NoKeyword }), like)
+}
+
 fn keyword(name: &str, like: &TokenWithSpan) -> TokenWithSpan {
     synth(Token::make_keyword(name), like)
 }
@@ -281,18 +296,29 @@ impl Rewriter<'_> {
                     continue;
                 }
             }
+            let table_ref = i > 0 && (matches!(toks[i - 1].token, Token::Comma) || matches!(word(&toks[i - 1]).as_deref(), Some("FROM" | "JOIN" | "LATERAL")));
             let qualified = i > 0 && matches!(toks[i - 1].token, Token::Period | Token::DoubleColon);
             // `AS name(...)` is an alias, not a call.
             let alias = i > 0 && word(&toks[i - 1]).as_deref() == Some("AS");
             let call = !qualified && !alias && !cte_names.contains(&i)
                 && matches!(toks.get(i + 1).map(|t| &t.token), Some(Token::LParen));
             let end = if call { close_of(toks, i + 1) } else { None };
-            if let (Some(name), Some(end)) = (w.as_deref(), end) {
+            // `WITH UNIQUE KEYS` has already renamed its constructor.
+            let marked = match &t.token {
+                Token::Word(w) => w.value.strip_suffix(crate::parser::JSON_UNIQUE_KEYS_MARKER).map(str::to_ascii_uppercase),
+                _ => None,
+            };
+            if let (Some(name), Some(end)) = (marked.as_deref().or(w.as_deref()), end) {
                 let inner = &toks[i + 2..end];
                 let replaced = match name {
                     "JSON_VALUE" | "JSON_QUERY" | "JSON_EXISTS" => {
                         let inner = self.expand(inner)?;
                         Some(self.query_function(name, t, &inner)?)
+                    }
+                    // Only a table reference can be JSON_TABLE; anywhere else the grammar stops at its `(`.
+                    "JSON_TABLE" if !table_ref => {
+                        let at = toks.get(i + 1).unwrap_or(t);
+                        return Err(self.error_at(PgError::syntax("syntax error at or near \"(\"", None), at));
                     }
                     "JSON_TABLE" => {
                         let inner = self.expand(inner)?;
@@ -302,15 +328,31 @@ impl Rewriter<'_> {
                         let inner = self.expand(inner)?;
                         Some(self.array_query(t, &inner)?)
                     }
+                    "JSON" if inner.is_empty() => {
+                        // PG `json_expr`: the grammar wants a value before the `)`.
+                        let close = toks.get(end).unwrap_or(t);
+                        return Err(self.error_at(PgError::syntax("syntax error at or near \")\"", None), close));
+                    }
                     "JSON" => {
                         let inner = self.expand(inner)?;
                         self.constructor(t, &inner)?
                     }
                     "JSON_ARRAY" | "JSON_OBJECT" | "JSON_ARRAYAGG" | "JSON_OBJECTAGG" | "JSON_SERIALIZE" => {
                         let inner = self.expand(inner)?;
-                        let mut call = vec![t.clone(), toks[i + 1].clone()];
                         let object = matches!(name, "JSON_OBJECT" | "JSON_OBJECTAGG");
-                        call.extend(format_as_cast(&inner, object));
+                        let (args, output) = self.format_values(&inner, object)?;
+                        let named = match output {
+                            Some(note) => {
+                                let base = match &t.token {
+                                    Token::Word(w) if marked.is_some() => w.value.clone(),
+                                    _ => name.to_ascii_lowercase(),
+                                };
+                                quoted(&format!("{base}{OUTPUT_FORMAT_MARKER}{note}"), t)
+                            }
+                            None => t.clone(),
+                        };
+                        let mut call = vec![named, toks[i + 1].clone()];
+                        call.extend(args);
                         call.push(toks[end].clone());
                         Some(call)
                     }
@@ -487,8 +529,9 @@ impl Rewriter<'_> {
         if func != "JSON_EXISTS" && c.eat("RETURNING") {
             let ty = c.until(starts_clause);
             pairs.push(("returning", self.type_arg(&mut args, ty, name)?));
-            if eat_format(&mut c) {
+            if let Some((_, format)) = self.format_note(&mut c)? {
                 pairs.push(("format", Jsonb::Bool(true)));
+                pairs.push(("format_at", num_value(u64::from(self.position(&format)))));
             }
         }
         if func == "JSON_QUERY" && self.wrapper_quotes(&mut c, name, &mut pairs)? {
@@ -651,21 +694,36 @@ impl Rewriter<'_> {
     fn array_query(&self, name: &TokenWithSpan, inner: &[TokenWithSpan]) -> Result<Vec<TokenWithSpan>> {
         let mut c = Cursor { toks: inner, at: 0 };
         let query = c.until(|c| c.is(0, "RETURNING") || (c.is(0, "FORMAT") && c.is(1, "JSON")));
-        eat_format(&mut c);
-        let mut args = Args::default();
-        let mut array = vec![keyword("ARRAY", name), synth(Token::LParen, name)];
-        array.extend_from_slice(query);
-        array.push(synth(Token::RParen, name));
-        let mut pairs = vec![("fn", str_value("JSON_ARRAY_QUERY")), ("at", num_value(u64::from(self.position(name))))];
-        pairs.push(("context", self.expr_arg(&mut args, &array, name)?));
+        self.format_note(&mut c)?;
+        let clauses = c.toks.get(c.at..).unwrap_or_default();
         if c.eat("RETURNING") {
-            let ty = c.until(|c| c.is(0, "FORMAT") && c.is(1, "JSON"));
-            pairs.push(("returning", self.type_arg(&mut args, ty, name)?));
-            eat_format(&mut c);
+            c.until(|c| c.is(0, "FORMAT") && c.is(1, "JSON"));
+            self.format_note(&mut c)?;
         }
         if !c.done() {
             return Err(self.near(&c, name));
         }
+        let word = |w: &str| quoted(w, name);
+        let punct = |t: Token| synth(t, name);
+        // `(SELECT JSON_ARRAYAGG(q.a ...) FROM (query) AS q (a))`
+        let mut call = vec![keyword("JSON_ARRAYAGG", name), punct(Token::LParen), word("q"), punct(Token::Period), word("a")];
+        call.extend_from_slice(clauses);
+        call.push(punct(Token::RParen));
+        let (args_of_call, output) = self.format_values(&call[2..call.len() - 1], false)?;
+        if let Some(note) = output {
+            call[0] = quoted(&format!("json_arrayagg{OUTPUT_FORMAT_MARKER}{note}"), name);
+        }
+        call.splice(2..call.len() - 1, args_of_call);
+        let mut aggregate = vec![punct(Token::LParen), keyword("SELECT", name)];
+        aggregate.extend(call);
+        aggregate.extend([keyword("FROM", name), punct(Token::LParen)]);
+        aggregate.extend_from_slice(query);
+        aggregate.extend([punct(Token::RParen), keyword("AS", name), one_column_alias("q", name), punct(Token::LParen), word("a")]);
+        aggregate.extend([punct(Token::RParen), punct(Token::RParen)]);
+
+        let mut args = Args::default();
+        let mut pairs = vec![("fn", str_value("JSON_ARRAY_QUERY")), ("at", num_value(u64::from(self.position(name))))];
+        pairs.push(("aggregate", self.expr_arg(&mut args, &aggregate, name)?));
         self.call(name, object(pairs), args)
     }
 
@@ -677,7 +735,7 @@ impl Rewriter<'_> {
         if c.done() {
             return Ok(None);
         }
-        eat_format(&mut c);
+        let format = self.format_note(&mut c)?;
         let mut unique = false;
         if matches!(c.word(0).as_deref(), Some("WITH" | "WITHOUT")) && c.is(1, "UNIQUE") {
             unique = c.is(0, "WITH");
@@ -689,7 +747,10 @@ impl Rewriter<'_> {
         }
         let mut out = if unique { vec![quoted(JSON_CTOR_UNIQUE_MARKER, name)] } else { vec![name.clone()] };
         out.push(synth(Token::LParen, name));
-        out.extend_from_slice(value);
+        match format {
+            Some((note, t)) => out.extend(value_format(value.to_vec(), note, &t)),
+            None => out.extend_from_slice(value),
+        }
         out.push(synth(Token::RParen, name));
         Ok(Some(out))
     }
@@ -708,41 +769,85 @@ fn object_key_separator(toks: &[TokenWithSpan], start: usize) -> Option<usize> {
         .then(|| start + parser.get_current_index())
 }
 
-/// `value FORMAT JSON [ENCODING e]` inside a constructor becomes `CAST(value AS json)`, where
-/// `value` is the whole argument. `object` says that `:` and `VALUE` separate a key from its value.
-fn format_as_cast(toks: &[TokenWithSpan], object: bool) -> Vec<TokenWithSpan> {
-    let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len());
-    let mut c = Cursor { toks, at: 0 };
-    let mut depth = 0usize;
-    // Where the current argument starts in `out`.
-    let mut start = 0;
-    let mut separator = if object { object_key_separator(toks, 0) } else { None };
-    while let Some(t) = toks.get(c.at) {
-        // `RETURNING type FORMAT JSON` names the output format, which is the only one there is.
-        let after_returning = c.at >= 2 && word(&toks[c.at - 2]).as_deref() == Some("RETURNING");
-        if depth == 0 && eat_format(&mut c) {
-            if !after_returning {
-                let value = out.split_off(start);
-                out.extend([keyword("CAST", t), synth(Token::LParen, t)]);
-                out.extend(value);
-                out.extend([keyword("AS", t), keyword("JSON", t), synth(Token::RParen, t)]);
-            }
-            continue;
-        }
-        out.push(t.clone());
-        c.at += 1;
-        match t.token {
-            Token::LParen | Token::LBracket => depth += 1,
-            Token::RParen | Token::RBracket => depth = depth.saturating_sub(1),
-            Token::Comma if depth == 0 => {
-                start = out.len();
-                separator = if object { object_key_separator(toks, c.at) } else { None };
-            }
-            _ if depth == 0 && separator == Some(c.at - 1) => start = out.len(),
-            _ => {}
-        }
-    }
+/// `"\0jsonformat"(value, note)`
+fn value_format(value: Vec<TokenWithSpan>, note: String, at: &TokenWithSpan) -> Vec<TokenWithSpan> {
+    let mut out = vec![quoted(VALUE_FORMAT_MARKER, at), synth(Token::LParen, at)];
+    out.extend(value);
+    out.push(synth(Token::Comma, at));
+    out.push(synth(Token::SingleQuotedString(note), at));
+    out.push(synth(Token::RParen, at));
     out
+}
+
+impl Rewriter<'_> {
+    /// Eat `FORMAT JSON [ENCODING name]`: its note and its first token.
+    fn format_note(&self, c: &mut Cursor) -> Result<Option<(String, TokenWithSpan)>> {
+        let Some(start) = c.toks.get(c.at).cloned() else { return Ok(None) };
+        if !(c.is(0, "FORMAT") && c.is(1, "JSON")) {
+            return Ok(None);
+        }
+        c.at += 2;
+        let mut encoding = 0;
+        if c.eat("ENCODING") {
+            let Some(t) = c.toks.get(c.at) else { return Err(self.near(c, &start)) };
+            let name = match &t.token {
+                Token::Word(w) if w.quote_style.is_none() => w.value.to_ascii_lowercase(),
+                Token::Word(w) => w.value.clone(),
+                other => other.to_string(),
+            };
+            encoding = match name.to_ascii_lowercase().as_str() {
+                "utf8" => 8,
+                "utf16" => 16,
+                "utf32" => 32,
+                _ => {
+                    let e = PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("unrecognized JSON encoding: {name}"));
+                    return Err(self.error_at(e, t));
+                }
+            };
+            c.at += 1;
+        }
+        Ok(Some((format!("{} {encoding}", self.position(&start)), start)))
+    }
+
+    /// The arguments of a constructor with each `value FORMAT JSON` wrapped, and the note of a
+    /// `RETURNING type FORMAT JSON`. `object` says that `:` and `VALUE` separate a key from its value.
+    fn format_values(&self, toks: &[TokenWithSpan], object: bool) -> Result<(Vec<TokenWithSpan>, Option<String>)> {
+        let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len());
+        let mut c = Cursor { toks, at: 0 };
+        let mut depth = 0usize;
+        // Where the current argument starts in `out`.
+        let mut start = 0;
+        let mut separator = if object { object_key_separator(toks, 0) } else { None };
+        let mut returning = false;
+        let mut output = None;
+        while let Some(t) = toks.get(c.at) {
+            if depth == 0 {
+                if let Some((note, at)) = self.format_note(&mut c)? {
+                    if returning {
+                        output = Some(note);
+                    } else {
+                        let value = out.split_off(start);
+                        out.extend(value_format(value, note, &at));
+                    }
+                    continue;
+                }
+                returning |= word(t).as_deref() == Some("RETURNING");
+            }
+            out.push(t.clone());
+            c.at += 1;
+            match t.token {
+                Token::LParen | Token::LBracket => depth += 1,
+                Token::RParen | Token::RBracket => depth = depth.saturating_sub(1),
+                Token::Comma if depth == 0 => {
+                    start = out.len();
+                    separator = if object { object_key_separator(toks, c.at) } else { None };
+                }
+                _ if depth == 0 && separator == Some(c.at - 1) => start = out.len(),
+                _ => {}
+            }
+        }
+        Ok((out, output))
+    }
 }
 
 /// `IS [NOT] JSON [VALUE|SCALAR|ARRAY|OBJECT] [(WITH|WITHOUT) UNIQUE [KEYS]]` at the start of `toks`:
@@ -786,5 +891,26 @@ mod tests {
             Token::Word(w) if w.quote_style == Some('"') && w.value == SQLJSON_MARKER)).count();
         assert_eq!(calls, levels);
         Ok(())
+    }
+
+    #[test]
+    fn json_table_outside_a_table_reference_stops_at_its_parenthesis() {
+        // PG: `SELECT JSON_TABLE('[]', '$')` is a syntax error at the `(` that follows the name.
+        let query = "SELECT JSON_TABLE('[]', '$')";
+        let src = SourceMap::new(query);
+        let tokens = Tokenizer::new(&PostgreSqlDialect {}, query).tokenize_with_location().expect("tokenize");
+        let err = rewrite(&tokens, &src).err().expect("syntax error");
+        assert_eq!(err.message, "syntax error at or near \"(\"");
+        assert_eq!(err.position, Some(18));
+    }
+
+    #[test]
+    fn json_without_an_argument_is_a_syntax_error_at_the_closing_parenthesis() {
+        let query = "SELECT JSON()";
+        let src = SourceMap::new(query);
+        let tokens = Tokenizer::new(&PostgreSqlDialect {}, query).tokenize_with_location().expect("tokenize");
+        let err = rewrite(&tokens, &src).err().expect("syntax error");
+        assert_eq!(err.message, "syntax error at or near \")\"");
+        assert_eq!(err.position, Some(13));
     }
 }

@@ -54,6 +54,8 @@ pub struct SessionRequest {
     pub database_oid: Oid,
     pub database_name: String,
     pub user: String,
+    /// OID of the role that logged in, which a later `ALTER ROLE ... RENAME` does not change.
+    pub authenticated_role: Oid,
     pub application_name: String,
     /// `pg_stat_activity.client_addr` (None = local/embedded).
     pub client_addr: Option<String>,
@@ -76,6 +78,7 @@ impl SessionRequest {
             database_oid: pgarbor_branches::POSTGRES_DATABASE_OID,
             database_name: "postgres".to_string(),
             user: "postgres".to_string(),
+            authenticated_role: 10,
             application_name: String::new(),
             client_addr: None,
             client_port: None,

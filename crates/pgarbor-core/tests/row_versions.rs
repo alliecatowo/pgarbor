@@ -242,3 +242,22 @@ fn a_kept_snapshot_reads_the_catalog_as_of_the_statement() {
     assert_eq!(before.get(&keys[0]).unwrap(), Some(b"old".to_vec()));
     assert_eq!(before.get(&keys[5]).unwrap(), Some(b"old".to_vec()));
 }
+
+/// `combocid`: a row lock keeps the command id that a rolled back delete left on the version.
+#[test]
+fn a_row_lock_keeps_the_command_of_a_rolled_back_delete() {
+    let (_vfs, e) = new_engine();
+    let s = session(&e);
+    let mut t = begin(&e, &s);
+    let (_, v) = insert(&mut t);
+    t.commit().unwrap();
+    let mut t = begin(&e, &s);
+    let _ = t.next_command().unwrap();
+    let cid = t.next_command().unwrap();
+    t.end_version(T, &v, cid, LockMode::ForUpdate);
+    t.rollback().unwrap();
+    let mut t = begin(&e, &s);
+    t.lock_version(T, &v, LockMode::ForUpdate);
+    assert_eq!(t.version_state(T, &v), (t.xid().unwrap().0, cid));
+    t.rollback().unwrap();
+}

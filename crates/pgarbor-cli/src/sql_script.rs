@@ -24,6 +24,16 @@ pub enum ItemKind {
     Meta,
 }
 
+/// The query psql sends for a statement ended by `;`: the blank and `--` comment lines before it are
+/// not part of the query, and the `;` is.
+pub fn query_text(statement: &str) -> String {
+    let mut rest = statement.trim_start();
+    while rest.starts_with("--") {
+        rest = rest.split_once('\n').map_or("", |(_, after)| after).trim_start();
+    }
+    format!("{rest};")
+}
+
 /// psql's restricted mode. `pg_dump` opens it at the start of a script with `\restrict KEY` and
 /// closes it at the end with `\unrestrict KEY`, so that data from the dumped server cannot run
 /// backslash commands on the client.
@@ -333,6 +343,16 @@ impl ScriptSplitter {
             let item = ScriptItem { kind: ItemKind::Statement, text: std::mem::take(&mut self.buf).trim().to_owned(), line: self.start_line, index: self.item_no };
             Ok(vec![item])
         } else { self.buf.clear(); Ok(Vec::new()) }
+    }
+
+    /// The buffered text when the input ended inside a quote or a `/*` comment.
+    pub fn unfinished(&self) -> Option<String> {
+        if self.copy_data.is_some() { return None; }
+        let open = matches!(lex(&self.buf).1, LexState::Single(_) | LexState::Double | LexState::Dollar(_) | LexState::Block(_));
+        open.then(|| {
+            let query = query_text(&self.buf);
+            query.strip_suffix(';').unwrap_or(&query).trim_end_matches(['\n', '\r']).to_owned()
+        })
     }
 
     pub fn state(&self) -> SplitState {

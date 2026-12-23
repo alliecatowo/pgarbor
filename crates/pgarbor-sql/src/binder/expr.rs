@@ -240,6 +240,13 @@ fn dispatch(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
                 let op = if *negated { BinaryOperator::PGNotLikeMatch } else { BinaryOperator::PGLikeMatch };
                 return bind_any_all(b, expr, &op, pattern, false, ec);
             }
+            if let Some(array) = all_operand(pattern) {
+                if escape_char.is_some() {
+                    return Err(diag::syntax_error_near("ESCAPE", pos));
+                }
+                let op = if *negated { BinaryOperator::PGNotLikeMatch } else { BinaryOperator::PGLikeMatch };
+                return bind_any_all(b, expr, &op, &array, true, ec);
+            }
             expr_ops::bind_like(b, 0, *negated, expr, pattern, escape_char.as_deref(), ec)
         }
         Expr::ILike { negated, any, expr, pattern, escape_char } => {
@@ -250,6 +257,13 @@ fn dispatch(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
                 }
                 let op = if *negated { BinaryOperator::PGNotILikeMatch } else { BinaryOperator::PGILikeMatch };
                 return bind_any_all(b, expr, &op, pattern, false, ec);
+            }
+            if let Some(array) = all_operand(pattern) {
+                if escape_char.is_some() {
+                    return Err(diag::syntax_error_near("ESCAPE", pos));
+                }
+                let op = if *negated { BinaryOperator::PGNotILikeMatch } else { BinaryOperator::PGILikeMatch };
+                return bind_any_all(b, expr, &op, &array, true, ec);
             }
             expr_ops::bind_like(b, 1, *negated, expr, pattern, escape_char.as_deref(), ec)
         }
@@ -431,7 +445,6 @@ fn reject_stored_system_column(ec: ExprCtx, e: BoundExpr, pos: Option<u32>) -> R
         | ExprClause::IndexExpression
         | ExprClause::IndexPredicate
         | ExprClause::StatisticsExpression
-        | ExprClause::PolicyExpression
         | ExprClause::CopyWhere
         | ExprClause::ConflictTarget
         | ExprClause::AlterColumnType => PgError::new(
@@ -466,6 +479,11 @@ fn resolve_name(b: &mut Binder, qualifier: &[String], name: &str, pos: Option<u3
         })?;
         if let Some(e) = found {
             return Ok(e);
+        }
+        if let Some(param) = super::plhook::composite_param(src, qualifier)? {
+            if let Some(field) = expr_misc::named_field(b, param, name) {
+                return Ok(field);
+            }
         }
     } else if let Some(found) = scope::resolve_column(b, qualifier, name, pos, false)? {
         return Ok(found.expr);
@@ -512,6 +530,16 @@ pub fn bind_cast(
             let type_pos = type_pos_after(b.src, operand).or(pos);
             let target = types::resolve_data_type(b, data_type, type_pos)?.id;
             if let Some(empty) = expr_misc::cast_empty_array(b, target) {
+                // `check_valid_oidvector`: a vector type has exactly one dimension, which an empty
+                // array lacks.
+                if let Some(name) = match target.oid {
+                    pgarbor_types::oids::OIDVECTOR => Some("oidvector"),
+                    pgarbor_types::oids::INT2VECTOR => Some("int2vector"),
+                    _ => None,
+                } {
+                    let msg = format!("array is not a valid {name}");
+                    return Err(PgError::new(SqlState::DATATYPE_MISMATCH, msg));
+                }
                 return Ok(empty);
             }
         }
@@ -575,6 +603,15 @@ pub fn bind_cast(
     } else {
         coerce::try_coerce(b, &arg, resolved.id, CastContext::Explicit, CoercionForm::Explicit)?
     };
+    // PG `coerce_type_typmod`: a cast naming no type modifier still forgets the operand's one, with a
+    // `RelabelType`, so `numeric(18,3)` cast to `numeric` is a plain `numeric`.
+    if resolved.id.typmod < 0 && !arg.is_unknown() && arg.ty().oid == resolved.id.oid && arg.ty().typmod >= 0 {
+        if let Some(e) = coerced.as_ref().filter(|e| e.ty == arg.ty()) {
+            let env = b.env as &dyn pgarbor_types::TypeEnv;
+            let plan = pgarbor_types::cast::plan_cast(env, e.ty, resolved.id, CastContext::Explicit)?;
+            return Ok(coerce::make_cast_node(e.clone(), plan, CoercionForm::Explicit));
+        }
+    }
     coerced.ok_or_else(|| {
             // `CAST(x AS t)` is reported at CAST, `x::t` at the `::`.
             let cast_pos = match kind {
@@ -594,6 +631,24 @@ fn check_sublink(ec: ExprCtx, pos: Option<u32>) -> Result<()> {
     expr_sublink::check_sublinks_allowed(ec, pos)
 }
 
+/// The operand of `x LIKE ALL (..)`. The parser reads it as a call of `all`, which is a reserved
+/// word and so can name no function.
+fn all_operand(pattern: &Expr) -> Option<Expr> {
+    let Expr::Function(f) = pattern else { return None };
+    let [sqlparser::ast::ObjectNamePart::Identifier(name)] = f.name.0.as_slice() else { return None };
+    if name.quote_style.is_some() || !name.value.eq_ignore_ascii_case("all") {
+        return None;
+    }
+    match &f.args {
+        sqlparser::ast::FunctionArguments::Subquery(q) => Some(Expr::Subquery(q.clone())),
+        sqlparser::ast::FunctionArguments::List(list) => match list.args.as_slice() {
+            [sqlparser::ast::FunctionArg::Unnamed(sqlparser::ast::FunctionArgExpr::Expr(e))] => Some(e.clone()),
+            _ => None,
+        },
+        sqlparser::ast::FunctionArguments::None => None,
+    }
+}
+
 /// `left op ANY (..)` / `left op ALL (..)`: a subquery right side goes to `expr_sublink`, anything
 /// else to the array form in `expr_ops`.
 fn bind_any_all(
@@ -605,8 +660,21 @@ fn bind_any_all(
     ec: ExprCtx,
 ) -> Result<BoundExpr> {
     let op_pos = binary_op_pos(b.src, left);
-    if let Expr::Subquery(q) = right {
-        return expr_sublink::bind_any_all_subquery(b, left, op, q, is_all, op_pos, ec);
+    let marked = expr_ops::marked_quantifier(op, right);
+    let operand = match marked {
+        Some((_, _, [operand])) => {
+            let mut operand = operand;
+            // `ANY ((SELECT ..))` is a sub-query too.
+            while let Expr::Nested(inner) = operand {
+                operand = inner;
+            }
+            operand
+        }
+        _ => right,
+    };
+    if let Expr::Subquery(q) = operand {
+        let name = marked.map(|(name, ..)| name);
+        return expr_sublink::bind_any_all_subquery(b, left, op, name, q, is_all, op_pos, ec);
     }
     expr_ops::bind_any_all_array(b, left, op, right, is_all, op_pos, ec)
 }
@@ -629,8 +697,12 @@ fn byte_after_end(src: &SourceMap, e: &Expr) -> Option<usize> {
     let off = src.byte_offset(e.span().end)?;
     let text = src.text();
     Some(match text.get(off..).and_then(|rest| rest.chars().next()) {
-        Some(c) => off + c.len_utf8(),
-        None => off,
+        // Some spans end just before the operand's last character and others just after it. An operator character
+        // at `off` is the operator itself, so it is not stepped over.
+        Some(c) if !matches!(c, '+' | '-' | '*' | '/' | '<' | '>' | '=' | '~' | '!' | '@' | '#' | '%' | '^' | '&' | '|' | '?') => {
+            off + c.len_utf8()
+        }
+        _ => off,
     })
 }
 
@@ -969,13 +1041,17 @@ fn cast_keyword_pos(src: &SourceMap, operand: &Expr) -> Option<u32> {
             _ => 0,
         }
     }
-    // A typed literal (`point '(1,2)'`) has a span that starts at its string, so the type name written
-    // before that string (one or two words, e.g. `double precision`) is stepped over as well.
-    let typed = matches!(operand, Expr::TypedString { .. });
+    // A typed literal (`point '(1,2)'`, `time with time zone '01:02-08'`) has a span that starts at its
+    // string, so the type name written before that string is stepped over as well, whatever its
+    // number of words; an `INTERVAL` literal has the one word `interval`.
+    let mut type_words = match operand {
+        Expr::TypedString { .. } => usize::MAX,
+        Expr::Interval(_) => 1,
+        _ => 0,
+    };
     let bytes = src.text().as_bytes();
     let mut own = leading_casts(operand);
     let mut i = src.byte_offset(operand.span().start)?.min(bytes.len());
-    let mut type_words = if typed { 2 } else { 0 };
     loop {
         while i > 0 && (is_blank(bytes[i - 1]) || bytes[i - 1] == b'(') {
             i -= 1;
@@ -1065,6 +1141,18 @@ mod tests {
         let expr = parse(sql);
         let mut b = Binder::new(&ctx, &src);
         f(&mut b, &expr)
+    }
+
+    #[test]
+    fn failed_cast_of_a_typed_literal_points_at_cast() {
+        // PG reports 42846 at the CAST keyword, whatever the operand's type name looks like.
+        for sql in ["CAST(time with time zone '01:02-08' AS interval)", "CAST(interval '02:03' AS time with time zone)"] {
+            with_binder(sql, |b, expr| {
+                let err = bind_expr(b, expr, ExprCtx::select_list()).err().expect("no cast pathway");
+                assert_eq!(err.sqlstate, SqlState::CANNOT_COERCE, "{sql}");
+                assert_eq!(err.position, Some(1), "{sql}");
+            });
+        }
     }
 
     #[test]

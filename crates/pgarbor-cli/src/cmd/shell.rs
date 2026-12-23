@@ -6,15 +6,16 @@ use std::io::{BufRead, IsTerminal, Read, Write};
 use std::time::Instant;
 
 use pgarbor::{Session, SessionOptions, TxnStatus};
-use pgarbor_common::PgError;
 
 use crate::cli::ShellArgs;
+use crate::config::{self, Config};
 use crate::line_edit;
 use crate::ctx::{CliError, CliResult, Ctx};
 use crate::exit::Exit;
 use crate::{open, paths, render, sql_script};
 use rustyline::error::ReadlineError;
 use crate::cmd::shell_meta::{self, MetaOutcome, ShellSettings};
+use crate::cmd::shell_tools;
 use crate::sql_script::{ItemKind, ScriptItem, ScriptSplitter, SplitState};
 
 pub fn run(ctx: &mut Ctx, args: &ShellArgs) -> CliResult<Exit> {
@@ -40,22 +41,69 @@ pub fn run(ctx: &mut Ctx, args: &ShellArgs) -> CliResult<Exit> {
         ..SessionOptions::default()
     }) {
         Ok(session) => session,
-        Err(error) => { let _ = db.close(); return Err(CliError::from(error)); }
+        Err(error) => {
+            let error = crate::paths::terminal_branch_hint(&db, CliError::from(error));
+            let _ = db.close();
+            return Err(error);
+        }
     };
 
-    let result = run_mode(ctx, args, &mut session, &branch, interactive);
+    // The file is read only for an interactive shell: scripted and piped runs never depend on it.
+    let config = if interactive { load_config(ctx) } else { Config::default() };
+    let result = run_mode(ctx, args, &mut session, &branch, interactive, &config);
     close_after(result, || {
         session.close();
         db.close().map_err(CliError::from)
     })
 }
 
-fn run_mode(ctx: &mut Ctx, args: &ShellArgs, session: &mut Session, branch: &str, interactive: bool) -> CliResult<Exit> {
+/// Read the configuration file and print its warnings. Warnings never stop the shell.
+fn load_config(ctx: &mut Ctx) -> Config {
+    let (config, warnings) = config::load();
+    for warning in warnings {
+        let _ = writeln!(ctx.err, "warning: {warning}");
+    }
+    config
+}
+
+/// The settings a new interactive session starts with.
+fn initial_settings(config: &Config) -> ShellSettings {
+    let mut settings = ShellSettings { timing: config.timing, interactive: true, ..ShellSettings::default() };
+    settings.display.pager = config.pager;
+    settings.display.style.null = config.null.clone();
+    if config.expanded {
+        settings.display.style.expanded = crate::table::Expanded::On;
+    }
+    settings
+}
+
+/// Run the startup file (`~/.pgarborrc`) once, before the first prompt. Returns `true` when it
+/// quit the shell. A missing file is normal; an unreadable one is a warning.
+fn run_startup(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, branch: &str) -> CliResult<bool> {
+    let Some(path) = config::rc_path() else { return Ok(false) };
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            writeln!(ctx.err, "warning: could not read startup file {}: {e}", path.display()).map_err(CliError::from)?;
+            return Ok(false);
+        }
+    };
+    match sql_script::split_script(&text) {
+        Ok(items) => process_items(ctx, session, settings, branch, items),
+        Err(e) => {
+            e.render(ctx);
+            Ok(false)
+        }
+    }
+}
+
+fn run_mode(ctx: &mut Ctx, args: &ShellArgs, session: &mut Session, branch: &str, interactive: bool, config: &Config) -> CliResult<Exit> {
     if let Some(sql) = &args.command {
-        Ok(run_script(ctx, session, sql, crate::cli::FormatArg::Table, false))
+        Ok(run_command(ctx, session, sql, branch))
     } else if let Some(path) = &args.script {
         Ok(match std::fs::read_to_string(path) {
-            Ok(text) => run_script(ctx, session, &text, crate::cli::FormatArg::Table, false),
+            Ok(text) => run_script(ctx, session, &text, branch, Some(path.clone())),
             Err(e) => {
                 let err = CliError::io(&format!("could not read {}", path.display()), &e);
                 let status = err.exit;
@@ -64,9 +112,9 @@ fn run_mode(ctx: &mut Ctx, args: &ShellArgs, session: &mut Session, branch: &str
             }
         })
     } else if interactive && line_edit::terminal_supports_editing() {
-        edit_loop(ctx, session, &args.database, branch)
+        edit_loop(ctx, session, &args.database, branch, config)
     } else if interactive {
-        interactive_loop(ctx, session, &args.database, branch)
+        interactive_loop(ctx, session, &args.database, branch, config)
     } else {
         let mut text = String::new();
         if let Err(e) = std::io::stdin().read_to_string(&mut text) {
@@ -75,7 +123,7 @@ fn run_mode(ctx: &mut Ctx, args: &ShellArgs, session: &mut Session, branch: &str
             err.render(ctx);
             return Ok(status);
         }
-        Ok(run_script(ctx, session, &text, crate::cli::FormatArg::Table, false))
+        Ok(run_script(ctx, session, &text, branch, None))
     }
 }
 
@@ -90,58 +138,196 @@ fn close_after(result: CliResult<Exit>, close: impl FnOnce() -> CliResult<()>) -
     }
 }
 
-fn run_script(ctx: &mut Ctx, session: &mut Session, text: &str, fmt: crate::cli::FormatArg, continue_on_error: bool) -> Exit {
-    let items = match sql_script::split_script(text) {
-        Ok(items) => items,
-        Err(e) => { e.render(ctx); return e.exit; }
-    };
-    let mut failed = false;
+/// Runs `-c`: a backslash command, or the whole string sent as one query, as psql does.
+fn run_command(ctx: &mut Ctx, session: &mut Session, text: &str, branch: &str) -> Exit {
     let mut settings = ShellSettings::default();
-    for item in items {
-        match item.kind {
-            ItemKind::Statement | ItemKind::CopyFromStdin { .. } => {
-                let started = Instant::now();
-                let copy = crate::copy_io::install(session, &item);
-                let out = session.simple_query_raw(&item.text);
-                session.set_copy_channel(None);
-                if ctx.out.write_all(&copy.take()).is_err() { return Exit::FAILURE; }
-                for statement in &out.statements {
-                    if let Err(e) = render::print_result(ctx, session, statement, fmt) {
-                        e.render(ctx);
-                        failed = true;
-                    }
-                }
-                if settings.timing {
-                    ctx.info(&format!("Time: {:.3} ms", started.elapsed().as_secs_f64() * 1000.0));
-                }
-                if let Some(err) = out.error {
-                    let _ = render::print_error(ctx, &item.text, &err);
-                    failed = true;
-                    if !continue_on_error { return Exit::FAILURE; }
-                }
-            }
-            ItemKind::Meta => {
-                let branch = session.branch_name();
-                match shell_meta::run_meta(ctx, session, &mut settings, &branch, &item.text) {
-                    Ok(MetaOutcome::Continue) => (),
-                    Ok(MetaOutcome::Quit) => return if failed { Exit::FAILURE } else { Exit::OK },
-                    Err(e) => { e.render(ctx); failed = true; if !continue_on_error { return e.exit; } }
-                }
-            }
+    ctx.failed = false;
+    if text.trim_start().starts_with('\\') {
+        if let Err(e) = shell_meta::run_meta(ctx, session, &mut settings, branch, text) {
+            e.render(ctx);
+            return e.exit;
+        }
+    } else {
+        let item = ScriptItem { kind: ItemKind::Statement, text: text.to_string(), line: 1, index: 1 };
+        if let Err(e) = run_statement(ctx, session, &mut settings, &item, text) {
+            e.render(ctx);
+            return e.exit;
         }
     }
-    if failed { Exit::FAILURE } else { Exit::OK }
+    if ctx.failed { Exit::FAILURE } else { Exit::OK }
 }
 
-fn interactive_loop(ctx: &mut Ctx, session: &mut Session, database: &str, branch: &str) -> CliResult<Exit> {
+/// psql's `ON_ERROR_STOP`: off unless set to something other than a false value.
+fn stops_on_error(settings: &ShellSettings) -> bool {
+    settings.variables.get("ON_ERROR_STOP").is_some_and(|value| {
+        !matches!(value.to_ascii_lowercase().as_str(), "off" | "false" | "no" | "0")
+    })
+}
+
+/// How [`run_lines`] ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Flow {
+    Done,
+    Quit,
+    /// An error with `ON_ERROR_STOP` set.
+    Stop,
+}
+
+/// Runs a script (a file, `\i` or piped input) line by line as psql reads it. `file` names the
+/// script in messages.
+pub(crate) fn run_lines(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, branch: &str, text: &str, file: Option<&str>) -> CliResult<Flow> {
+    let mut splitter = ScriptSplitter::new();
+    let outer = std::mem::take(&mut ctx.at);
+    let mut lines = text.split_inclusive('\n');
+    let mut number = 0u64;
+    let flow = 'script: loop {
+        let (items, terminated) = match lines.next() {
+            Some(line) => {
+                number += 1;
+                (splitter.push_line(line), true)
+            }
+            None => {
+                // At the end of its input psql sends what it holds, complete or not: the server
+                // then reports an open quote or comment.
+                let held = splitter.unfinished().map(|query| {
+                    vec![ScriptItem { kind: ItemKind::Statement, text: query, line: number, index: 0 }]
+                });
+                (held.map_or_else(|| splitter.finish(), Ok), false)
+            }
+        };
+        ctx.at = file.map(|file| format!("psql:{file}:{number}: ")).unwrap_or_default();
+        let items = match items {
+            Ok(items) => items,
+            Err(e) => {
+                e.render(ctx);
+                ctx.failed = true;
+                break if stops_on_error(settings) { Flow::Stop } else { Flow::Done };
+            }
+        };
+        for item in items {
+            ctx.failed = false;
+            match item.kind {
+                ItemKind::Statement | ItemKind::CopyFromStdin { .. } if settings.skipping() => {}
+                ItemKind::Statement | ItemKind::CopyFromStdin { .. } => {
+                    let query = if terminated && item.kind == ItemKind::Statement { sql_script::query_text(&item.text) } else { item.text.clone() };
+                    run_statement(ctx, session, settings, &item, &query)?;
+                }
+                ItemKind::Meta => match shell_meta::run_meta(ctx, session, settings, branch, &item.text) {
+                    Ok(MetaOutcome::Continue) => (),
+                    Ok(MetaOutcome::Quit) => break 'script Flow::Quit,
+                    Err(e) => { e.render(ctx); ctx.failed = true; }
+                },
+            }
+            if ctx.failed && stops_on_error(settings) {
+                break 'script Flow::Stop;
+            }
+        }
+        if !terminated {
+            break Flow::Done;
+        }
+    };
+    ctx.at = outer;
+    Ok(flow)
+}
+
+/// Runs piped input or `-f`. `script` is the file it was read from, if any. As in psql the status
+/// is 0 after SQL errors, and 3 when `ON_ERROR_STOP` ends the script.
+fn run_script(ctx: &mut Ctx, session: &mut Session, text: &str, branch: &str, script: Option<std::path::PathBuf>) -> Exit {
+    let file = script.as_ref().map(|path| path.display().to_string());
+    let mut settings = ShellSettings { current_script: script, ..ShellSettings::default() };
+    let flow = match run_lines(ctx, session, &mut settings, branch, text, file.as_deref()) {
+        Ok(flow) => flow,
+        Err(e) => { e.render(ctx); return e.exit; }
+    };
+    if flow == Flow::Done && !settings.conditionals.is_empty() {
+        let _ = writeln!(ctx.err, "\\if: no matching \\endif");
+        if stops_on_error(&settings) { return Exit(3); }
+    }
+    if flow == Flow::Stop { Exit(3) } else { Exit::OK }
+}
+
+/// Runs a statement typed at a prompt: Ctrl-C cancels it, as in psql, and the shell goes on.
+fn query_until_interrupted(session: &mut Session, sql: &str) -> pgarbor::SimpleQueryOutput {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    // Without a handler Ctrl-C keeps its default, so a failure to install one is not fatal.
+    let Ok(_guard) = crate::signals::guard_interrupt() else { return session.simple_query_raw(sql) };
+    let token = session.cancel_token();
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
+            while !done.load(Ordering::SeqCst) {
+                if crate::signals::shutdown_requested() {
+                    token.cancel();
+                    break;
+                }
+                std::thread::park_timeout(std::time::Duration::from_millis(50));
+            }
+        });
+        let out = session.simple_query_raw(sql);
+        done.store(true, Ordering::SeqCst);
+        watcher.thread().unpark();
+        out
+    })
+}
+
+/// psql's `\timing` line: milliseconds, and from a second on also minutes and larger units.
+pub(crate) fn timing_line(ms: f64) -> String {
+    if ms < 1000.0 {
+        return format!("Time: {ms:.3} ms");
+    }
+    let seconds = ms / 1000.0;
+    let minutes = (seconds / 60.0).floor();
+    let seconds = seconds - 60.0 * minutes;
+    if minutes < 60.0 {
+        return format!("Time: {ms:.3} ms ({minutes:02.0}:{seconds:06.3})");
+    }
+    let hours = (minutes / 60.0).floor();
+    let minutes = minutes - 60.0 * hours;
+    if hours < 24.0 {
+        return format!("Time: {ms:.3} ms ({hours:02.0}:{minutes:02.0}:{seconds:06.3})");
+    }
+    let days = (hours / 24.0).floor();
+    let hours = hours - 24.0 * days;
+    format!("Time: {ms:.3} ms ({days:.0} d {hours:02.0}:{minutes:02.0}:{seconds:06.3})")
+}
+
+/// Runs one statement and prints what it returned.
+fn run_statement(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, item: &ScriptItem, query: &str) -> CliResult<()> {
+    let start = Instant::now();
+    let copy = crate::copy_io::install(session, item);
+    let text = shell_meta::interpolate(query, &settings.variables);
+    let mut out = if settings.interactive {
+        query_until_interrupted(session, &text)
+    } else {
+        session.simple_query_raw(&text)
+    };
+    session.set_copy_channel(None);
+    crate::copy_io::hide_stdout_tags(&text, &mut out);
+    ctx.out.write_all(&copy.take()).map_err(|e| CliError::io("could not write COPY data", &e))?;
+    let format = settings.format.unwrap_or(crate::cli::FormatArg::Table);
+    for statement in &out.statements {
+        render::print_result_with(ctx, session, statement, format, &settings.display)?;
+    }
+    if matches!(item.kind, ItemKind::Statement) {
+        shell_tools::remember(settings, &item.text, out.statements);
+    }
+    if let Some(err) = out.error {
+        render::print_error_in(ctx, session, &text, &err)?;
+    }
+    if settings.timing { ctx.out_line(&timing_line(start.elapsed().as_secs_f64() * 1000.0)); }
+    Ok(())
+}
+
+fn interactive_loop(ctx: &mut Ctx, session: &mut Session, database: &str, branch: &str, config: &Config) -> CliResult<Exit> {
     let stdin = std::io::stdin();
     let mut input = stdin.lock();
     let mut splitter = ScriptSplitter::new();
-    let mut settings = ShellSettings::default();
+    let mut settings = initial_settings(config);
+    if run_startup(ctx, session, &mut settings, branch)? { return Ok(Exit::OK); }
     let mut line = String::new();
     loop {
         let superuser = session.setting("is_superuser").map(|s| s != "off").unwrap_or(true);
-        let prompt = prompt(splitter.state(), database, branch, session.txn_status(), superuser);
+        let prompt = prompt(splitter.state(), database, &session.branch_name(), session.txn_status(), superuser);
         write!(ctx.err, "{prompt}").map_err(CliError::from)?;
         ctx.err.flush().map_err(CliError::from)?;
         line.clear();
@@ -164,15 +350,16 @@ fn interactive_loop(ctx: &mut Ctx, session: &mut Session, database: &str, branch
 
 /// Interactive input through the line editor (terminals only): same splitting and execution as
 /// [`interactive_loop`], plus history, highlighting and completion.
-fn edit_loop(ctx: &mut Ctx, session: &mut Session, database: &str, branch: &str) -> CliResult<Exit> {
-    let mut editor = line_edit::editor()?;
+fn edit_loop(ctx: &mut Ctx, session: &mut Session, database: &str, branch: &str, config: &Config) -> CliResult<Exit> {
+    let mut editor = line_edit::editor(config, ctx.color_out)?;
     let history = line_edit::history_path();
     if let Some(path) = &history {
         // A missing history file is the normal first run.
         let _ = editor.load_history(path);
     }
     let mut splitter = ScriptSplitter::new();
-    let mut settings = ShellSettings::default();
+    let mut settings = initial_settings(config);
+    if run_startup(ctx, session, &mut settings, branch)? { return Ok(Exit::OK); }
     let mut names = line_edit::Names::default();
     // Lines of the statement being typed, stored as one history entry like psql.
     let mut entry = String::new();
@@ -183,10 +370,10 @@ fn edit_loop(ctx: &mut Ctx, session: &mut Session, database: &str, branch: &str)
             names.refresh(session);
         }
         if let Some(helper) = editor.helper_mut() {
-            helper.update(names.clone(), splitter.state());
+            helper.update(names.clone(), splitter.state(), entry.clone());
         }
         let superuser = session.setting("is_superuser").map(|s| s != "off").unwrap_or(true);
-        let prompt = prompt(splitter.state(), database, branch, session.txn_status(), superuser);
+        let prompt = prompt_styled(splitter.state(), database, &session.branch_name(), session.txn_status(), superuser, ctx.color_out);
         let mut line: String = match editor.readline(prompt.as_str()) {
             Ok(line) => line,
             Err(ReadlineError::Interrupted) => {
@@ -251,22 +438,14 @@ fn history_entry(entry: &mut String, line: &str, before: &SplitState, after: &Sp
     (!done.trim().is_empty()).then(|| done.to_string())
 }
 
-fn process_items(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, branch: &str, items: Vec<ScriptItem>) -> CliResult<bool> {
+/// Runs the items typed at a prompt in order. Returns `true` when a `\q` asked to stop.
+pub(crate) fn process_items(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, branch: &str, items: Vec<ScriptItem>) -> CliResult<bool> {
     for item in items {
         match item.kind {
+            ItemKind::Statement | ItemKind::CopyFromStdin { .. } if settings.skipping() => {}
             ItemKind::Statement | ItemKind::CopyFromStdin { .. } => {
-                let start = Instant::now();
-                let copy = crate::copy_io::install(session, &item);
-                let out = session.simple_query_raw(&item.text);
-                session.set_copy_channel(None);
-                ctx.out.write_all(&copy.take()).map_err(|e| CliError::io("could not write COPY data", &e))?;
-                for statement in &out.statements {
-                    render::print_result(ctx, session, statement, crate::cli::FormatArg::Table)?;
-                }
-                if let Some(err) = out.error {
-                    render::print_error(ctx, &item.text, &err)?;
-                }
-                if settings.timing { ctx.info(&format!("Time: {:.3} ms", start.elapsed().as_secs_f64() * 1000.0)); }
+                let query = if item.kind == ItemKind::Statement { sql_script::query_text(&item.text) } else { item.text.clone() };
+                run_statement(ctx, session, settings, &item, &query)?;
             }
             ItemKind::Meta => if shell_meta::run_meta(ctx, session, settings, branch, &item.text)? == MetaOutcome::Quit { return Ok(true); },
         }
@@ -275,7 +454,19 @@ fn process_items(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSetti
 }
 
 fn prompt(state: SplitState, database: &str, branch: &str, txn_status: TxnStatus, superuser: bool) -> String {
-    let txn = match txn_status { TxnStatus::Idle => "", TxnStatus::InTransaction => "*", TxnStatus::Failed => "!" };
+    prompt_styled(state, database, branch, txn_status, superuser, false)
+}
+
+/// The prompt, with the transaction marker colored when `color` is set: yellow `*` inside a
+/// transaction block, red `!` after a failed statement. Without color the text is `prompt`'s.
+fn prompt_styled(state: SplitState, database: &str, branch: &str, txn_status: TxnStatus, superuser: bool, color: bool) -> String {
+    let txn = match (txn_status, color) {
+        (TxnStatus::Idle, _) => "",
+        (TxnStatus::InTransaction, false) => "*",
+        (TxnStatus::Failed, false) => "!",
+        (TxnStatus::InTransaction, true) => "\x1b[33m*\x1b[0m",
+        (TxnStatus::Failed, true) => "\x1b[1;31m!\x1b[0m",
+    };
     let marker = if superuser { "=# " } else { "=> " };
     match state {
         SplitState::Empty => format!("{database}[{branch}]{txn}{marker}"),
@@ -293,6 +484,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn timing_lines_are_psqls() {
+        assert_eq!(timing_line(0.5), "Time: 0.500 ms");
+        assert_eq!(timing_line(61_234.0), "Time: 61234.000 ms (01:01.234)");
+        assert_eq!(timing_line(3_600_000.0), "Time: 3600000.000 ms (01:00:00.000)");
+        assert_eq!(timing_line(90_000_000.0), "Time: 90000000.000 ms (1 d 01:00:00.000)");
+    }
+
+    #[test]
     fn prompt_formats_primary_states() {
         assert_eq!(prompt(SplitState::Empty, "postgres", "main", TxnStatus::Idle, true), "postgres[main]=# ");
         assert_eq!(prompt(SplitState::Empty, "postgres", "main", TxnStatus::InTransaction, true), "postgres[main]*=# ");
@@ -303,6 +502,18 @@ mod tests {
         assert_eq!(prompt(SplitState::InDollarQuote("tag".into()), "db", "b", TxnStatus::Idle, true), "db[b]...$# ");
         assert_eq!(prompt(SplitState::InBlockComment(1), "db", "b", TxnStatus::Idle, true), "db[b]...*# ");
         assert_eq!(prompt(SplitState::InParen(1), "db", "b", TxnStatus::Idle, true), "db[b]...(# ");
+    }
+
+    #[test]
+    fn styled_prompt_colors_only_the_transaction_marker() {
+        let plain = prompt_styled(SplitState::Empty, "postgres", "main", TxnStatus::InTransaction, true, false);
+        assert_eq!(plain, prompt(SplitState::Empty, "postgres", "main", TxnStatus::InTransaction, true));
+        let styled = prompt_styled(SplitState::Empty, "postgres", "main", TxnStatus::InTransaction, true, true);
+        assert_eq!(styled, "postgres[main]\x1b[33m*\x1b[0m=# ");
+        let failed = prompt_styled(SplitState::Empty, "postgres", "main", TxnStatus::Failed, false, true);
+        assert_eq!(failed, "postgres[main]\x1b[1;31m!\x1b[0m=> ");
+        let idle = prompt_styled(SplitState::Empty, "postgres", "main", TxnStatus::Idle, true, true);
+        assert_eq!(idle, "postgres[main]=# ");
     }
 
     #[test]
@@ -338,5 +549,30 @@ mod tests {
         let result = close_after(Ok(Exit::FAILURE), || { closed = true; Ok(()) });
         assert!(closed);
         assert_eq!(result.ok(), Some(Exit::FAILURE));
+    }
+}
+
+#[cfg(test)]
+mod interrupt_tests {
+    use super::*;
+
+    // What Ctrl-C at the prompt does: the handler sets the flag and the statement is cancelled.
+    #[test]
+    fn an_interrupt_cancels_the_statement_and_the_session_goes_on() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("i.pga");
+        let db = pgarbor::Database::create(&path, pgarbor::OpenOptions::default()).expect("create");
+        let mut session = db.session("main", SessionOptions::default()).expect("session");
+        let out = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                crate::signals::request_shutdown();
+            });
+            query_until_interrupted(&mut session, "select pg_sleep(30)")
+        });
+        assert_eq!(out.error.map(|e| e.message), Some("canceling statement due to user request".to_string()));
+        assert!(session.simple_query_raw("select 1").error.is_none());
+        session.close();
+        db.close().expect("close");
     }
 }

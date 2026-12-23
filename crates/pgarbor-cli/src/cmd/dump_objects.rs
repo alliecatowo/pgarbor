@@ -174,6 +174,9 @@ pub(super) fn views(s: &mut pgarbor::Session, relations: &[Row], blockers: &mut 
             ids.insert(required(&row, slot)?.to_owned(), view.to_owned());
         }
     }
+    // The relation that each column default belongs to. A view's default depends on that view itself.
+    let default_owner: HashMap<String, String> = text_rows(s, "SELECT oid, adrelid FROM pg_attrdef")?
+        .into_iter().map(|r| Ok((required(&r, 0)?.to_owned(), required(&r, 1)?.to_owned()))).collect::<CliResult<_>>()?;
     let mut needs: HashMap<String, Vec<String>> = HashMap::new();
     for row in text_rows(s, "SELECT classid, objid, refobjid FROM pg_depend WHERE refclassid IN (1259, 1247)")? {
         let (class, object, referenced) = (required(&row, 0)?, required(&row, 1)?, required(&row, 2)?);
@@ -182,13 +185,15 @@ pub(super) fn views(s: &mut pgarbor::Session, relations: &[Row], blockers: &mut 
             if view != object {
                 needs.entry(object.to_owned()).or_default().push(view.clone());
             }
-        } else if matches!(class, "1255" | "2604" | "2606") || (class == "1259" && kinds.get(object).is_some_and(|k| k == "r")) {
+        } else if matches!(class, "1255" | "2606") || (class == "2604" && default_owner.get(object).is_none_or(|owner| owner != referenced))
+            || (class == "1259" && kinds.get(object).is_some_and(|k| k == "r")) {
             blockers.push(format!("object oid {object}: uses a view, which the dump creates later"));
         }
     }
+    // A view's column defaults are set once the view exists (see dump::view_column_defaults).
     for d in text_rows(s, "SELECT adrelid FROM pg_attrdef")? {
-        if is_view(required(&d, 0)?) {
-            blockers.push(format!("view oid {} (view): column default", required(&d, 0)?));
+        if kinds.get(required(&d, 0)?).is_some_and(|k| k == "m") {
+            blockers.push(format!("view oid {} (materialized view): column default", required(&d, 0)?));
         }
     }
     let populated: HashSet<String> = text_rows(s, "SELECT oid FROM pg_class WHERE relkind='m' AND relispopulated")?

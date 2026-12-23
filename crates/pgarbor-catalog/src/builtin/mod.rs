@@ -28,6 +28,7 @@ pub mod proc_support;
 pub mod rel_acl;
 pub mod ext_rows;
 pub mod system_indexes;
+pub mod system_toasts;
 pub mod system_rels;
 
 pub use descriptions::BUILTIN_DESCRIPTIONS;
@@ -257,7 +258,7 @@ pub fn first_index_of(oid: Oid) -> Option<Oid> {
     SYSTEM_RELS.iter().find(|r| r.kind == b'i' && table_of_index(r) == Some(oid)).map(|r| r.oid)
 }
 
-/// The shared catalogs and their indexes, by OID.
+/// The shared catalogs, their TOAST tables and the indexes of both, by OID.
 pub fn is_shared_relation(oid: Oid) -> bool {
     static SHARED: std::sync::OnceLock<Vec<Oid>> = std::sync::OnceLock::new();
     let shared = SHARED.get_or_init(|| {
@@ -267,7 +268,10 @@ pub fn is_shared_relation(oid: Oid) -> bool {
             b'i' => table_of_index(r).is_some_and(|table| catalogs.contains(&table)),
             _ => false,
         };
-        SYSTEM_RELS.iter().filter(is_shared).map(|r| r.oid).collect()
+        let toasts = catalogs.iter().filter_map(|c| system_toasts::toast_of(*c)).flat_map(|t| [t.table, t.index]);
+        let mut shared: Vec<Oid> = SYSTEM_RELS.iter().filter(is_shared).map(|r| r.oid).chain(toasts).collect();
+        shared.sort_unstable();
+        shared
     });
     shared.binary_search(&oid).is_ok()
 }
@@ -312,7 +316,7 @@ pub fn builtin_relations() -> &'static [Relation] {
                 let kind = if r.kind == b'v' { RelKind::View } else { RelKind::Table };
                 Relation { filenode: 0,
     tablespace: if is_shared_relation(r.oid) { GLOBAL_TABLESPACE } else { 0 },
-    had_subclass: false, had_index: false, had_trigger: false, system_acls: Vec::new(),
+    detach_pending: false, had_subclass: false, had_index: false, had_trigger: false, system_acls: Vec::new(),
                     oid: r.oid,
                     name: r.name.to_string(),
                     namespace: r.namespace,
@@ -333,7 +337,7 @@ pub fn builtin_relations() -> &'static [Relation] {
                     },
                     row_security: false,
                     force_row_security: false,
-                    toast: None,
+                    toast: system_toasts::toast_of(r.oid),
                     policies: Vec::new(),
                     rules: Vec::new(),
                     foreign: None,

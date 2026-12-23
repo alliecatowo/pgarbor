@@ -23,7 +23,12 @@ use crate::{control_client, paths, serve_registry};
 #[serde(rename_all = "snake_case")]
 pub enum BranchOp {
     Create { name: String, from: Option<String>, snapshot: Option<String>, copy_snapshots: bool },
-    List { all: bool, space: bool },
+    List {
+        all: bool,
+        space: bool,
+        #[serde(default)]
+        tree: bool,
+    },
     Diff { name: String, against: Option<String>, snapshot: Option<String> },
     Rename { old: String, new: String },
     Delete { name: String, force: bool, purge: bool },
@@ -67,8 +72,8 @@ fn dispatch(ctx: &mut Ctx, db: &Database, path: &str, op: &BranchOp) -> CliResul
         BranchOp::Create { name, from, snapshot, copy_snapshots } => basic::create_on(ctx, db, &BranchCreateArgs {
             name: name.clone(), from: from.clone(), snapshot: snapshot.clone(), copy_snapshots: *copy_snapshots, db: flag(),
         }),
-        BranchOp::List { all, space } => {
-            basic::list_on(ctx, db, path, &BranchListArgs { all: *all, space: *space, db: flag() })
+        BranchOp::List { all, space, tree } => {
+            basic::list_on(ctx, db, path, &BranchListArgs { all: *all, space: *space, tree: *tree, db: flag() })
         }
         BranchOp::Diff { name, against, snapshot } => diff::diff_on(ctx, db, &BranchDiffArgs {
             name: name.clone(), against: against.clone(), snapshot: snapshot.clone(), db: flag(),

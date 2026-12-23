@@ -88,13 +88,17 @@ pub fn push_down_quals(
     collect_implied_sources(&plan, false, &mut sources);
     let derived = derive_constant_quals(st, &sources)?;
     conj.extend(derived);
+    drop_implied_equalities(&mut conj);
 
     // Constant quals (and quals referencing relations outside this tree) stay at the top.
     let mut top: Vec<BoundExpr> = Vec::new();
     let mut work: Vec<BoundExpr> = Vec::new();
     for q in conj {
         let ids = expr_relids(&q);
-        if ids.is_empty() || !subset(&ids, &plan.rels) {
+        // A volatile condition that reads no column belongs to the only table there is (PG
+        // `distribute_qual_to_rels`), where it takes its turn among the other conditions of the scan.
+        let of_the_table = ids.is_empty() && matches!(plan.node, LogicalNode::Scan(_)) && is_volatile(&q);
+        if !of_the_table && (ids.is_empty() || !subset(&ids, &plan.rels)) {
             top.push(q);
         } else {
             work.push(q);
@@ -179,6 +183,34 @@ pub fn derive_constant_quals(st: &mut PlannerState, quals: &[BoundExpr]) -> Resu
         }
     }
     Ok(out)
+}
+
+/// Remove `a = b` among conjuncts that already compare `a` and `b` with the same constant, which leaves nothing for
+/// it to decide (PG generates no join clause from an equivalence class that holds a constant).
+fn drop_implied_equalities(conj: &mut Vec<BoundExpr>) {
+    let equality = |q: &BoundExpr| match &q.kind {
+        ExprKind::Op(o) if o.op.name == "=" && o.op.strict && o.op.collation == 0 && o.args.len() == 2 => {
+            Some((o.args[0].clone(), o.args[1].clone(), o.op.clone()))
+        }
+        _ => None,
+    };
+    let implied: Vec<bool> = conj
+        .iter()
+        .map(|q| {
+            let Some((a, b, op)) = equality(q) else { return false };
+            if a.ty.oid != b.ty.oid || plain_column(&a).is_none() || plain_column(&b).is_none() {
+                return false;
+            }
+            conj.iter().filter_map(equality).any(|(left, value, _)| {
+                left == a && is_nonnull_const(&value) && {
+                    let other = make_eq(op.clone(), b.clone(), value);
+                    conj.iter().any(|q| is_same_eq(q, &other))
+                }
+            })
+        })
+        .collect();
+    let mut implied = implied.into_iter();
+    conj.retain(|_| !implied.next().unwrap_or(false));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -306,7 +338,7 @@ fn distribute(plan: LogicalPlan, quals: Vec<BoundExpr>) -> Result<LogicalPlan> {
             let mut keep: Vec<BoundExpr> = Vec::new();
             for q in quals {
                 let ids = expr_relids(&q);
-                if ids.is_empty() || !subset(&ids, &rels) {
+                if (ids.is_empty() && !is_volatile(&q)) || !subset(&ids, &rels) {
                     keep.push(q);
                 } else {
                     s.quals.push(q);

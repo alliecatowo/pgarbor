@@ -11,20 +11,23 @@ use rand::{Rng, SeedableRng};
 
 use pgarbor_catalog::model::stats::*;
 use pgarbor_catalog::model::{acl_mode, GeneratedKind, IndexMethod, RelKind, Relation};
+use pgarbor_catalog::acl::RoleGraph;
+use pgarbor_catalog::builtin::is_shared_relation;
+use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_catalog::CatalogSnapshot;
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
-use pgarbor_sql::ir::{BoundExpr, BoundVacuum, IndexCleanup, VacuumTarget};
+use pgarbor_sql::ir::{BoundExpr, BoundVacuum, IndexCleanup};
 use pgarbor_types::physical::{stored_row, value_size};
 use pgarbor_types::{Datum, TypeEnv, TypeId};
 
 use self::column::{column_stats, ColumnSpec};
 use self::extended::Dimension;
 use crate::context::ExecContext;
-use crate::heap_space::{self, Cleanup, HeapSpace, Vacuumed};
+use crate::heap_space::{self, stored_columns, Cleanup, HeapSpace, Survey, Vacuumed};
 use crate::row_order::{self, UsedSlots};
-use crate::index_method::{self, brin};
+use crate::index_method::{self, brin, compared};
 use crate::rowstore::HeapCursor;
 use crate::runtime::{Executor, Runtime};
 use crate::tabledesc::{self, IndexDesc, TableDesc};
@@ -33,6 +36,9 @@ use crate::{error, eval, perm, ExecResult};
 /// One relation to process.
 pub struct VacuumWork {
     relation: Oid,
+    /// The name the statement gave it. `None` for one found by another way (a partition, a child, every table of
+    /// the database): nothing is said when that one is locked or gone by the time it is processed.
+    named: Option<String>,
     /// Column names (empty = all).
     columns: Vec<String>,
     /// Also collect the statistics of the whole inheritance tree.
@@ -72,77 +78,106 @@ fn warning(cx: &mut ExecContext, sqlstate: SqlState, message: String) {
     cx.notice(PgError::new(sqlstate, message).with_severity(Severity::Warning));
 }
 
-/// Expand the written targets to partitions and inheritance children and drop what cannot be
-/// processed, with PG's warnings.
+fn verb(v: &BoundVacuum) -> &'static str {
+    if v.vacuum { "vacuum" } else { "analyze" }
+}
+
+fn lock_skipped(cx: &mut ExecContext, v: &BoundVacuum, name: &str) {
+    let message = format!("skipping {} of \"{name}\" --- lock not available", verb(v));
+    warning(cx, SqlState::LOCK_NOT_AVAILABLE, message);
+}
+
+/// PG `vacuum_is_permitted_for_relation`: whether the role may process the relation `oid`, with a WARNING that
+/// `name` is skipped if not. The owner of the database may process everything but the shared catalogs.
+fn is_permitted(cx: &mut ExecContext, v: &BoundVacuum, snap: &CatalogSnapshot, oid: Oid, name: &str) -> Result<bool> {
+    let user = cx.se.env.current_user();
+    let database = cx.se.env.database();
+    let graph = RoleGraph::build(snap, database)?;
+    let owns = |owner: Option<Oid>| owner.map_or(Ok(false), |o| graph.has_privs_of_role(user, o));
+    if !is_shared_relation(oid) && owns(snap.database(database).map(|d| d.owner))? {
+        return Ok(true);
+    }
+    let permitted = match snap.class(oid) {
+        Some(ClassRef::Relation(_)) => match perm::require_relation_privilege(&cx.se, oid, acl_mode::MAINTAIN, &[]) {
+            Ok(()) => true,
+            Err(e) if e.sqlstate == SqlState::INSUFFICIENT_PRIVILEGE => false,
+            Err(e) => return Err(e),
+        },
+        Some(ClassRef::Index(_)) => {
+            owns(snap.index(oid).and_then(|i| snap.relation(i.table)).map(|r| r.owner))?
+        }
+        Some(ClassRef::Sequence(_)) => owns(snap.sequence(oid).map(|s| s.owner))?,
+        Some(ClassRef::SystemIndex(_)) | None => graph.is_superuser(user),
+    };
+    if !permitted {
+        warning(cx, SqlState::WARNING, format!("permission denied to {} \"{name}\", skipping it", verb(v)));
+    }
+    Ok(permitted)
+}
+
+/// PG `do_analyze_rel` always samples a partitioned table with its inheritance tree (inh), so its row count
+/// follows its partitions even when it has none left.
+fn is_inherited(snap: &CatalogSnapshot, oid: Oid) -> bool {
+    snap.relation(oid).is_some_and(|r| r.kind == RelKind::PartitionedTable) || snap.inheritance_tree(oid).len() > 1
+}
+
+/// Expand the written targets to partitions and inheritance children (PG `expand_vacuum_rel`,
+/// `get_all_vacuum_rels`). What cannot be processed is found out, and said, by [`vacuum_relation`].
 pub fn vacuum_work_list(cx: &mut ExecContext, v: &BoundVacuum) -> Result<Vec<VacuumWork>> {
     if v.only_database_stats {
         return Ok(Vec::new());
     }
-    let verb = if v.vacuum { "vacuum" } else { "analyze" };
     let snap = cx.se.env.snapshot().clone();
-    let explicit = !v.targets.is_empty();
-    let targets = if explicit {
-        v.targets.clone()
-    } else {
-        let mut all: Vec<Oid> = snap
+    let mut out = Vec::new();
+    if v.targets.is_empty() {
+        let mut all: Vec<&Relation> = snap
             .user_relations()
             .filter(|r| matches!(r.kind, RelKind::Table | RelKind::MatView | RelKind::PartitionedTable))
-            .map(|r| r.oid)
             .collect();
-        all.sort_unstable();
-        all.into_iter().map(|relation| VacuumTarget { relation, only: true, columns: Vec::new() }).collect()
-    };
-    let mut out = Vec::new();
-    for target in targets {
-        let Some(rel) = snap.relation(target.relation) else {
-            let name = snap.index(target.relation).map(|i| i.name.clone()).unwrap_or_default();
-            warning(cx, SqlState::WARNING, format!("skipping \"{name}\" --- cannot {verb} non-tables or special system tables"));
-            continue;
-        };
-        if rel.kind == RelKind::ForeignTable && verb == "analyze" {
-            return Err(pgarbor_catalog::ddl::foreign::no_access(&snap, rel.oid));
-        }
-        if let Some(owner) = snap.toast_owner(rel.oid).filter(|_| v.vacuum) {
-            out.push(VacuumWork { relation: owner.oid, columns: Vec::new(), inherited: false, toast: Some(rel.oid) });
-            continue;
-        }
-        if !matches!(rel.kind, RelKind::Table | RelKind::MatView | RelKind::PartitionedTable) {
-            warning(cx, SqlState::WARNING, format!("skipping \"{}\" --- cannot {verb} non-tables or special system tables", rel.name));
-            continue;
-        }
-        // `expand_vacuum_rel` looks at a named table under a momentary lock: when it cannot get
-        // one, nothing derived from that name is processed. Members that can be locked here but
-        // not for the work itself are skipped one by one.
-        if explicit && v.skip_locked {
-            if !cx.txn.lock_relation(rel.oid, LockMode::AccessShare, WaitPolicy::SkipLocked)? {
-                let message = format!("skipping {verb} of \"{}\" --- lock not available", rel.name);
-                warning(cx, SqlState::LOCK_NOT_AVAILABLE, message);
-                continue;
+        all.sort_unstable_by_key(|r| r.oid);
+        for (relation, name) in all.into_iter().map(|r| (r.oid, r.name.as_str())) {
+            if is_permitted(cx, v, &snap, relation, name)? {
+                let inherited = is_inherited(&snap, relation);
+                out.push(VacuumWork { relation, named: None, columns: Vec::new(), inherited, toast: None });
             }
-            cx.txn.unlock_relation(rel.oid, LockMode::AccessShare)?;
         }
-        let partitioned = rel.kind == RelKind::PartitionedTable;
-        if target.only && explicit && partitioned && v.vacuum && !v.analyze {
-            warning(cx, SqlState::WARNING, format!("VACUUM ONLY of partitioned table \"{}\" has no effect", rel.name));
+        return Ok(out);
+    }
+    for target in &v.targets {
+        let oid = target.relation;
+        let name = snap.class_identity(oid).map(|(_, name, _)| name.to_string()).unwrap_or_default();
+        if let Some(owner) = snap.toast_owner(oid).filter(|_| v.vacuum) {
+            let named = Some(name);
+            out.push(VacuumWork { relation: owner.oid, named, columns: Vec::new(), inherited: false, toast: Some(oid) });
             continue;
         }
-        // Without ONLY the children are processed after the parent, with all their columns named alike.
-        let members = if target.only { vec![rel.oid] } else { snap.inheritance_tree(rel.oid) };
-        for oid in members {
-            let Some(member) = snap.relation(oid) else { continue };
-            match perm::require_relation_privilege(&cx.se, oid, acl_mode::MAINTAIN, &[]) {
-                Ok(()) => {}
-                Err(e) if e.sqlstate == SqlState::INSUFFICIENT_PRIVILEGE => {
-                    let message = format!("permission denied to {verb} \"{}\", skipping it", member.name);
-                    warning(cx, SqlState::WARNING, message);
-                    continue;
-                }
-                Err(e) => return Err(e),
+        // A named table is looked at under a momentary lock: with SKIP_LOCKED, nothing derived from that name is
+        // processed when it cannot be had. Members that can be locked here but not for the work itself are
+        // skipped one by one.
+        let policy = if v.skip_locked { WaitPolicy::SkipLocked } else { WaitPolicy::Block };
+        if !cx.txn.lock_relation(oid, LockMode::AccessShare, policy)? {
+            if !v.skip_locked {
+                return Err(error::relation_lock_not_available(&name));
             }
-            // PG `do_analyze_rel`: names are resolved only for a relation the role may process.
-            check_columns(&member.name, member, &target.columns)?;
-            let inherited = snap.inheritance_tree(oid).len() > 1;
-            out.push(VacuumWork { relation: oid, columns: target.columns.clone(), inherited, toast: None });
+            lock_skipped(cx, v, &name);
+            continue;
+        }
+        cx.txn.unlock_relation(oid, LockMode::AccessShare)?;
+        if is_permitted(cx, v, &snap, oid, &name)? {
+            let inherited = is_inherited(&snap, oid);
+            let named = Some(name.clone());
+            out.push(VacuumWork { relation: oid, named, columns: target.columns.clone(), inherited, toast: None });
+        }
+        if target.only {
+            if v.vacuum && snap.relation(oid).is_some_and(|r| r.kind == RelKind::PartitionedTable) {
+                warning(cx, SqlState::WARNING, format!("VACUUM ONLY of partitioned table \"{name}\" has no effect"));
+            }
+            continue;
+        }
+        // The children are processed after the parent, with all their columns named alike.
+        for child in snap.inheritance_tree(oid).into_iter().filter(|c| *c != oid) {
+            let inherited = is_inherited(&snap, child);
+            out.push(VacuumWork { relation: child, named: None, columns: target.columns.clone(), inherited, toast: None });
         }
     }
     Ok(out)
@@ -232,7 +267,8 @@ fn read_rows(
     mut used: Option<&mut UsedSlots>,
 ) -> Result<HeapSpace> {
     sampler.tables += 1;
-    heap_space::survey(ex, td, |version, row| {
+    let removable_before = heap_space::removable_before(ex.cx, td.oid);
+    heap_space::survey(ex, td, removable_before, |version, row| {
         if let Some(used) = &mut used {
             used.add(version);
         }
@@ -253,7 +289,7 @@ fn tree_rows(ex: &mut Executor, snap: &CatalogSnapshot, td: &TableDesc, want: us
     let mut sampler = Sampler::new(want, u64::from(td.oid));
     let mut pages = 0u32;
     let mut dead_rows = 0;
-    for oid in snap.inheritance_tree(td.oid) {
+    for oid in ex.cx.se.env.without_other_temp(snap.inheritance_tree(td.oid)) {
         if snap.relation(oid).is_none_or(|r| !matches!(r.kind, RelKind::Table)) {
             continue;
         }
@@ -419,6 +455,23 @@ fn evaluate(cx: &mut ExecContext, e: &BoundExpr, rows: &[Vec<Datum>]) -> Result<
         .collect()
 }
 
+/// A sample of the rows of `td` that satisfy `predicate`, and how many do. The rows are read one at
+/// a time: a rebuild must not need memory in proportion to the table.
+fn matching_rows(cx: &mut ExecContext, td: &TableDesc, predicate: &BoundExpr) -> Result<(Vec<Vec<Datum>>, usize)> {
+    let mut rt = Runtime::default();
+    let mut ex = Executor::new(&mut rt, cx);
+    let mut sampler = Sampler::new(SAMPLE_ROWS, u64::from(td.oid));
+    let mut cursor = HeapCursor::new(td.oid);
+    let mut ticks = 0u32;
+    while let Some((slot, row)) = cursor.next(&mut ex, td, None)? {
+        ex.tick(&mut ticks)?;
+        if eval::eval(&mut ex, predicate, &row)? == Datum::Bool(true) {
+            sampler.push(slot, row, None);
+        }
+    }
+    Ok(sampler.finish())
+}
+
 /// Rows sampled where no statistics target asks for more (PG `default_statistics_target` 100).
 const SAMPLE_ROWS: usize = 30_000;
 
@@ -443,10 +496,7 @@ impl Scope {
 
     /// How many rows [`own_rows`] must keep for this scope, outside of ANALYZE.
     fn want(self, td: &TableDesc) -> usize {
-        // Only all rows tell how many of them such a partial index holds.
-        if self == Scope::Rebuilt && td.indexes.iter().any(|i| index_method::handles(i) && i.predicate.is_some()) {
-            usize::MAX
-        } else if td.indexes.iter().any(|i| self.reads_rows(i)) {
+        if td.indexes.iter().any(|i| self.reads_rows(i)) {
             SAMPLE_ROWS
         } else {
             0
@@ -493,15 +543,21 @@ fn index_stats(
             sizes.push(size);
             continue;
         }
-        let mut kept = Vec::new();
-        match &idx.predicate {
+        // A rebuilt partial index holds an exact number of entries, which no sample tells.
+        let (kept, matching) = match &idx.predicate {
+            Some(p) if scope == Scope::Rebuilt => {
+                let (kept, matching) = matching_rows(cx, td, p)?;
+                (kept, Some(matching))
+            }
             Some(p) => {
                 let verdicts = evaluate(cx, p, rows)?;
-                kept.extend(rows.iter().zip(verdicts).filter(|(_, v)| *v == Datum::Bool(true)).map(|(r, _)| r.clone()));
+                let kept = rows.iter().zip(verdicts).filter(|(_, v)| *v == Datum::Bool(true)).map(|(r, _)| r.clone());
+                (kept.collect(), None)
             }
-            None => kept.extend_from_slice(rows),
-        }
-        let entries = (kept.len() as f64 * own.total as f64 / rows.len().max(1) as f64).ceil() as usize;
+            None => (rows.clone(), None),
+        };
+        let entries = matching
+            .unwrap_or_else(|| (kept.len() as f64 * own.total as f64 / rows.len().max(1) as f64).ceil() as usize);
         // No rows, or expression keys that are not to be evaluated: only the count is new.
         if scope == Scope::Sample && (rows.is_empty() || (target.is_none() && has_expr)) {
             let (stats, size) = stored_index_stats(cx, td.oid, own, idx)?;
@@ -549,9 +605,10 @@ fn index_stats(
 }
 
 /// The estimates of an index whose expressions or predicate are not evaluated again: from its stored
-/// entries, or the existing ones for an access method that does not store one entry for each row.
+/// entries, or the existing ones for an access method that does not store one entry for each row. A
+/// compared btree does store one, with its keys in the value.
 fn stored_index_stats(cx: &ExecContext, table: Oid, own: &Rows, idx: &IndexDesc) -> Result<(IndexStats, IndexSize)> {
-    let (size, tuples) = if index_method::handles(idx) {
+    let (size, tuples) = if index_method::handles(idx) && !idx.is_compared() {
         let snap = cx.se.env.snapshot();
         let old = snap.relation_stats(table).and_then(|s| s.index(idx.oid));
         let pages = u32::try_from(old.map_or_else(|| index_pages(idx.method, 0, 0), |s| s.pages)).unwrap_or(0);
@@ -561,8 +618,16 @@ fn stored_index_stats(cx: &ExecContext, table: Oid, own: &Rows, idx: &IndexDesc)
         let mut bytes = 0;
         let mut entries = 0;
         for entry in cx.txn.scan_prefix(&idx.oid.to_be_bytes())? {
-            let (key, _) = entry?;
-            bytes += key.len().saturating_sub(if idx.unique { 4 } else { 12 });
+            let (key, value) = entry?;
+            bytes += if idx.is_compared() {
+                let mut width = 0;
+                for (v, k) in compared::decode(&value)?.keys.iter().zip(&idx.keys).filter(|(v, _)| !v.is_null()) {
+                    width += value_size(&cx.se.env, k.ty.oid, v)?;
+                }
+                width
+            } else {
+                key.len().saturating_sub(if idx.unique { 4 } else { 12 })
+            };
             entries += 1;
         }
         (index_size(cx, own, idx, entries, bytes / entries.max(1))?, entries as f32)
@@ -571,9 +636,36 @@ fn stored_index_stats(cx: &ExecContext, table: Oid, own: &Rows, idx: &IndexDesc)
     Ok((IndexStats { index: idx.oid, pages, tuples, columns: Vec::new() }, size))
 }
 
+thread_local! {
+    /// PG `vacuum()`'s `in_vacuum`: a session's statements run on one thread.
+    static IN_VACUUM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks that a VACUUM or ANALYZE runs, until dropped.
+struct Running;
+
+impl Running {
+    /// A function of an index expression may not start another one.
+    fn enter(v: &BoundVacuum) -> Result<Running> {
+        if IN_VACUUM.replace(true) {
+            let kind = if v.vacuum { "VACUUM" } else { "ANALYZE" };
+            let message = format!("{kind} cannot be executed from VACUUM or ANALYZE");
+            return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, message));
+        }
+        Ok(Running)
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        IN_VACUUM.set(false);
+    }
+}
+
 /// Process one item of [`vacuum_work_list`]. Its locks last as long as the transaction: outside a
 /// transaction block the session gives every item its own (PG `vacuum`, `use_own_xacts`).
 pub fn vacuum_relation(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<()> {
+    let _running = Running::enter(v)?;
     match work.toast {
         Some(toast) => vacuum_toast(cx, v, work, toast),
         None => process(cx, v, work),
@@ -582,24 +674,57 @@ pub fn vacuum_relation(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork)
 
 fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<()> {
     let oid = work.relation;
+    // What messages name.
+    let shown = work.toast.unwrap_or(oid);
     let snap = cx.se.env.snapshot().clone();
-    let Some(rel) = snap.relation(oid) else { return Ok(()) };
     let wait = if v.skip_locked { WaitPolicy::SkipLocked } else { WaitPolicy::Block };
     // VACUUM FULL rewrites the table (PG `vacuum_rel`); everything else runs alongside readers and writers.
     let mode = if v.vacuum && v.full { LockMode::AccessExclusive } else { LockMode::ShareUpdateExclusive };
     if !cx.txn.lock_relation(oid, mode, wait)? {
-        let verb = if v.vacuum { "vacuum" } else { "analyze" };
-        if v.skip_locked {
-            let message = format!("skipping {verb} of \"{}\" --- lock not available", rel.name);
-            warning(cx, SqlState::LOCK_NOT_AVAILABLE, message);
-            return Ok(());
+        let name = snap.class_identity(shown).map(|(_, name, _)| name).unwrap_or_default();
+        if !v.skip_locked {
+            return Err(error::relation_lock_not_available(name));
         }
-        return Err(error::relation_lock_not_available(&rel.name));
+        if let Some(name) = &work.named {
+            lock_skipped(cx, v, name);
+        }
+        return Ok(());
     }
+    // The holder it waited for may have changed or dropped the relation: look again.
+    if cx.txn.catalog_moved_on()? {
+        return Err(error::catalog_retry());
+    }
+    let Some((_, name, kind)) = snap.class_identity(shown) else {
+        if let Some(name) = &work.named {
+            let message = format!("skipping {} of \"{name}\" --- relation no longer exists", verb(v));
+            warning(cx, SqlState::UNDEFINED_TABLE, message);
+        }
+        return Ok(());
+    };
+    if !is_permitted(cx, v, &snap, oid, name)? {
+        return Ok(());
+    }
+    if kind == RelKind::ForeignTable && !v.vacuum {
+        return Err(pgarbor_catalog::ddl::foreign::no_access(&snap, oid));
+    }
+    let table = snap.relation(oid).filter(|r| matches!(r.kind, RelKind::Table | RelKind::MatView | RelKind::PartitionedTable));
+    let Some(rel) = table else {
+        let message = format!("skipping \"{name}\" --- cannot {} non-tables or special system tables", verb(v));
+        warning(cx, SqlState::WARNING, message);
+        return Ok(());
+    };
     let partitioned = rel.kind == RelKind::PartitionedTable;
     // VACUUM alone has nothing to do for a partitioned table: its partitions are separate items.
     if partitioned && !v.analyze {
         return Ok(());
+    }
+    // PG `vacuum_rel`: temporary tables are vacuumed by their own backend, never in parallel.
+    if v.parallel_workers > 0 && rel.persistence == pgarbor_catalog::model::Persistence::Temp {
+        let message = format!(
+            "disabling parallel option of vacuum on \"{}\" --- cannot vacuum temporary tables in parallel",
+            rel.name
+        );
+        warning(cx, SqlState(*b"01000"), message);
     }
     if let Some(database) = &v.verbose {
         // PG vacuum.c / analyze.c: INFO with the qualified name, before the work of the table.
@@ -612,6 +737,7 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<(
             info(cx, format!("analyzing \"{schema}.{}\"{tree}", rel.name));
         }
     }
+    check_columns(&rel.name, rel, &work.columns)?;
     let started = std::time::Instant::now();
     // PROCESS_MAIN FALSE, and naming the TOAST table, leave the table itself where it is.
     if v.vacuum && v.full && v.process_main && !partitioned {
@@ -637,6 +763,7 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<(
         crate::ddl_driver::run_ddl(cx, move |d| d.update_stats(toast.relation, |s| *s = toast))?;
     }
     if v.vacuum && v.full && v.process_main && !partitioned {
+        crate::utility::rebuild_after_rewrite(cx, oid)?;
         crate::utility::rewritten(cx, oid)?;
     }
     // After the catalog: taking its lock may restart the statement, which must not have written yet.
@@ -867,7 +994,7 @@ fn collect(
                     own.pages = outcome.pages;
                     dead_rows = outcome.dead_rows;
                     stats.all_visible = i32::try_from(outcome.all_visible).unwrap_or(i32::MAX);
-                    stats.visible_below = space.horizon;
+                    stats.visible_below = space.visible_after_vacuum();
                 }
                 let free = used.take().map(|used| used.free(outcome.keeps_dead()));
                 change = SpaceChange::Vacuumed(outcome, index_sizes, free);

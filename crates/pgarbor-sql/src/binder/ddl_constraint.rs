@@ -55,7 +55,7 @@ use sqlparser::ast::{ConstraintUsingIndex,
 
 use super::coerce;
 use super::context::{Binder, BoundArg, ExprCtx};
-use crate::ir::ExprKind;
+use crate::ir::{ColumnRef, ExprKind};
 use super::stored;
 use crate::diag::{self, ExprClause};
 use crate::temporal_keys::{PERIOD, WITHOUT_OVERLAPS};
@@ -128,10 +128,42 @@ fn using_index_spec(b: &mut Binder, c: &ConstraintUsingIndex, primary: bool) -> 
     let index = b.ident(&c.index_name);
     let (deferrable, initially_deferred) = key_deferrability(c.characteristics.as_ref())?;
     let mut spec = ConstraintSpec::new(ConstraintSpecKind::UsingIndex { index, primary });
+    spec.position = using_index_position(b, c.name.as_ref(), &c.index_name);
     spec.name = name;
     spec.deferrable = deferrable;
     spec.initially_deferred = initially_deferred;
     Ok(spec)
+}
+
+/// Cursor position of `[CONSTRAINT name] PRIMARY KEY|UNIQUE USING INDEX idx` (gram.y `constraint->location`):
+/// the `CONSTRAINT` keyword when the constraint is named, else its `PRIMARY` or `UNIQUE` keyword. Read from
+/// the words written before the name (or before the index name).
+fn using_index_position(b: &Binder, name: Option<&Ident>, index: &Ident) -> Option<u32> {
+    let text = b.src.text();
+    // The word that ends at byte `end` (after whitespace): its start byte and text.
+    let word_before = |end: usize| -> Option<(usize, &str)> {
+        let head = text.get(..end)?.trim_end();
+        let start = head.char_indices().rev().take_while(|(_, c)| c.is_alphanumeric() || *c == '_').last()?.0;
+        Some((start, &head[start..]))
+    };
+    match name {
+        Some(n) => {
+            let (at, word) = word_before(b.src.byte_offset(n.span.start)?)?;
+            word.eq_ignore_ascii_case("CONSTRAINT").then(|| b.src.pos_of_byte(at))
+        }
+        None => {
+            // `... PRIMARY KEY USING INDEX idx`: at most `INDEX`, `USING`, `KEY` lie between the keyword and `idx`.
+            let mut end = b.src.byte_offset(index.span.start)?;
+            for _ in 0..4 {
+                let (at, word) = word_before(end)?;
+                if word.eq_ignore_ascii_case("PRIMARY") || word.eq_ignore_ascii_case("UNIQUE") {
+                    return Some(b.src.pos_of_byte(at));
+                }
+                end = at;
+            }
+            None
+        }
+    }
 }
 
 use super::ddl_index::IndexAm;
@@ -244,6 +276,7 @@ fn exclusion_parts(
             expr_type,
             opclass,
             collation,
+            expr_collation: 0,
             descending: matches!(options.sort, Some(OrderBySort::Desc)),
             sort_written: false,
             nulls_first: options.nulls_first,
@@ -546,13 +579,6 @@ fn fk_spec(
 
     let (columns, period) = period_columns(columns);
     let (ref_columns, ref_period) = period_columns(ident_list(b, &fk.referred_columns));
-    if !ref_columns.is_empty() && ref_columns.len() != columns.len() {
-        return Err(PgError::new(
-            SqlState::INVALID_FOREIGN_KEY,
-            "number of referencing and referenced columns for foreign key disagree",
-        ));
-    }
-
     let one_sided = match (period, ref_period) {
         (false, true) => Some("foreign key uses PERIOD on the referenced table but not the referencing table"),
         (true, false) if !ref_columns.is_empty() => {
@@ -562,6 +588,12 @@ fn fk_spec(
     };
     if let Some(message) = one_sided {
         return Err(PgError::new(SqlState::INVALID_FOREIGN_KEY, message));
+    }
+    if !ref_columns.is_empty() && ref_columns.len() != columns.len() {
+        return Err(PgError::new(
+            SqlState::INVALID_FOREIGN_KEY,
+            "number of referencing and referenced columns for foreign key disagree",
+        ));
     }
 
     let match_type = fk_match(fk.match_kind.as_ref())?;
@@ -611,7 +643,7 @@ fn check_spec(
             }
         }
     }
-    let (stored_expr, columns) = bind_check_in(b, expr, tctx)?;
+    let (stored_expr, columns, system_columns) = bind_check_in(b, expr, tctx)?;
     let child_checks = match tctx.table_oid {
         Some(oid) if reads_whole_row(&stored_expr, oid) => bind_check_below(b, expr, oid, tctx),
         _ => Vec::new(),
@@ -622,6 +654,7 @@ fn check_spec(
     let mut spec = ConstraintSpec::new(kind);
     spec.name = name;
     spec.child_checks = child_checks;
+    spec.check_system_vars = system_columns;
     spec.enforced = enforced;
     // PG: NOT ENFORCED constraints are always created NOT VALID.
     spec.not_valid = !enforced;
@@ -629,7 +662,7 @@ fn check_spec(
 }
 
 /// Binds a CHECK expression over the table `tctx` describes.
-fn bind_check_in(b: &mut Binder, expr: &Expr, tctx: &ConstraintTableCtx) -> Result<(StoredExpr, Vec<String>)> {
+fn bind_check_in(b: &mut Binder, expr: &Expr, tctx: &ConstraintTableCtx) -> Result<(StoredExpr, Vec<String>, bool)> {
     let row = tctx.table_oid.and_then(|oid| stored::row_type_of(b, oid));
     stored::table_row_scope(b, &tctx.table_name, &tctx.columns, row)?;
     let bound = bind_check_body(b, expr, tctx);
@@ -659,7 +692,7 @@ fn bind_check_below(b: &mut Binder, expr: &Expr, table: Oid, tctx: &ConstraintTa
             }
         }
         let child = ConstraintTableCtx { table_name: rel.name.clone(), table_oid: Some(oid), columns, schema: None };
-        let bound = bind_check_in(b, expr, &child).map_err(|mut e| {
+        let bound = bind_check_in(b, expr, &child).map(|(stored, columns, _)| (stored, columns)).map_err(|mut e| {
             e.position = None;
             e
         });
@@ -670,12 +703,17 @@ fn bind_check_below(b: &mut Binder, expr: &Expr, table: Oid, tctx: &ConstraintTa
 
 /// Binds the CHECK expression (the caller has pushed the table scope) and returns the stored text and the
 /// referenced column names in order of first reference.
-fn bind_check_body(b: &mut Binder, expr: &Expr, tctx: &ConstraintTableCtx) -> Result<(StoredExpr, Vec<String>)> {
+fn bind_check_body(b: &mut Binder, expr: &Expr, tctx: &ConstraintTableCtx) -> Result<(StoredExpr, Vec<String>, bool)> {
     let names = |attnum: i16| -> Option<String> { column_name_of(tctx, attnum) };
     let mut attnums: Vec<i16> = Vec::new();
     let pos = b.pos(expr);
     let (bound, stored_expr) =
         stored::bind_ddl_expr(b, expr, ExprCtx::check(), None, Some(tctx.table_oid.unwrap_or(SELF_REL)), &mut attnums, &names)?;
+    // PG names an unnamed CHECK after its one referenced column only when that is the only Var of the
+    // expression: a system column or a whole-row reference counts as another one.
+    let mut refs: Vec<ColumnRef> = Vec::new();
+    bound.collect_columns(0, &mut refs);
+    let system_columns = refs.iter().any(|r| r.rt_index == 1 && r.attnum <= 0);
     // A CHECK body must be boolean: 42804 `argument of CHECK must be type boolean, not type X`.
     let _checked = coerce::coerce_to_boolean(b, &BoundArg::new(bound, pos), "CHECK")?;
 
@@ -687,7 +725,7 @@ fn bind_check_body(b: &mut Binder, expr: &Expr, tctx: &ConstraintTableCtx) -> Re
             columns.push(name);
         }
     }
-    Ok((stored_expr, columns))
+    Ok((stored_expr, columns, system_columns))
 }
 
 #[cfg(test)]

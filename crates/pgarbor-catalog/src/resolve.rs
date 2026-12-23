@@ -279,6 +279,34 @@ impl CatalogEnv {
         }
     }
 
+    /// USAGE on a type for the current user (42501 `permission denied for type t`). Arrays go by their element
+    /// type, which the message then names (PG `aclcheck_error_type`), as `names` sees it.
+    pub fn require_type_usage(&self, oid: Oid, names: &CatalogEnv) -> Result<()> {
+        use crate::acl::{effective_acl, has_privilege, AclObject, RoleGraph};
+        use crate::snapshot::UserTypeRef;
+        let snap = self.snapshot();
+        let element = snap.privilege_type(oid);
+        let Some((owner, acl)) = snap.type_owner_acl(element) else { return Ok(()) };
+        let user = self.current_user();
+        // The default ACL lets everyone use the type.
+        if acl.is_none() || snap.role(user).is_some_and(|r| r.superuser) {
+            return Ok(());
+        }
+        let graph = RoleGraph::build(snap, self.database())?;
+        let acl = effective_acl(AclObject::Type, owner, acl)?;
+        if has_privilege(&graph, user, owner, &acl, crate::model::acl_mode::USAGE)? {
+            return Ok(());
+        }
+        let shown = match snap.user_type(oid) {
+            Some(UserTypeRef::TypeArray(array_of)) => array_of,
+            Some(UserTypeRef::RowTypeArray(_)) => element,
+            None if pgarbor_types::catalog_data::builtin_type(oid).is_some_and(|t| t.category == b'A') => element,
+            _ => oid,
+        };
+        let shown = pgarbor_types::names::display_name(names, shown);
+        Err(crate::errors::permission_denied_for(AclObject::Type.word(), &shown))
+    }
+
     /// `rel` has row-level security, for the roles it applies to.
     pub fn has_row_security(rel: &crate::model::Relation) -> bool {
         use crate::model::RelKind;
@@ -341,7 +369,9 @@ impl CatalogEnv {
                 if let Some(t) = self.stored_type(typname)? {
                     return Ok(Some(t));
                 }
-                for ns in &self.path().effective {
+                // PG `TypenameGetTypidExtended` walks the active path, which holds the temp schema first
+                // when it exists: a temp table's row type is named by its table name.
+                for ns in &self.path().effective_for_relations {
                     if let Some(t) = self.type_in_ns(*ns, typname) {
                         return Ok(Some(t));
                     }
@@ -349,6 +379,18 @@ impl CatalogEnv {
                 Ok(None)
             }
         }
+    }
+
+    /// The type a function-style cast `name(x)` names (PG `LookupTypeNameExtended` without `temp_ok`):
+    /// like functions, an unqualified one is never looked up in the temporary schema.
+    pub fn lookup_cast_type(&self, schema: Option<&str>, typname: &str) -> Result<Option<Oid>> {
+        if schema.is_some() {
+            return self.lookup_type(schema, typname);
+        }
+        if let Some(t) = self.stored_type(typname)? {
+            return Ok(Some(t));
+        }
+        Ok(self.path().routine_path().find_map(|ns| self.type_in_ns(ns, typname)))
     }
 
     /// Candidate functions/procedures/aggregates named `name` (module docs).

@@ -26,6 +26,7 @@ use pgarbor_common::time::{Instant};
 use pgarbor_catalog::SearchPath;
 use pgarbor_common::{PgError, Result, Severity, SqlState};
 use pgarbor_core::{IsolationLevel, TxnKind, TxnOptions, WaitLimits};
+use pgarbor_plan::context::ConstraintExclusion;
 use pgarbor_plan::PlanOptions;
 use pgarbor_types::context::{ByteaOutput, DateOrder, DateStyle, IntervalStyle, TimeZoneSetting};
 use pgarbor_types::datetime::tz::parse_timezone_setting;
@@ -92,6 +93,7 @@ pub fn plan_options(g: &GucTable) -> Result<PlanOptions> {
     Ok(PlanOptions {
         enable_seqscan: bool_setting(g, "enable_seqscan")?,
         enable_indexscan: bool_setting(g, "enable_indexscan")?,
+        enable_self_join_elimination: bool_setting(g, "enable_self_join_elimination")?,
         enable_indexonlyscan: bool_setting(g, "enable_indexonlyscan")?,
         enable_bitmapscan: bool_setting(g, "enable_bitmapscan")?,
         enable_tidscan: bool_setting(g, "enable_tidscan")?,
@@ -102,6 +104,10 @@ pub fn plan_options(g: &GucTable) -> Result<PlanOptions> {
         enable_sort: bool_setting(g, "enable_sort")?,
         enable_material: bool_setting(g, "enable_material")?,
         enable_memoize: bool_setting(g, "enable_memoize")?,
+        enable_partition_pruning: bool_setting(g, "enable_partition_pruning")?,
+        enable_partitionwise_join: bool_setting(g, "enable_partitionwise_join")?,
+        enable_partitionwise_aggregate: bool_setting(g, "enable_partitionwise_aggregate")?,
+        constraint_exclusion: ConstraintExclusion::named(&g.show("constraint_exclusion")?),
         work_mem: int_setting(g, "work_mem")? as f64 * 1024.0,
         hash_mem: int_setting(g, "work_mem")? as f64 * 1024.0 * g.show("hash_mem_multiplier")?.parse::<f64>().unwrap_or(2.0),
         ..PlanOptions::default()
@@ -116,6 +122,22 @@ pub fn row_security(g: &GucTable) -> Result<bool> {
 /// `check_function_bodies`.
 pub fn check_function_bodies(g: &GucTable) -> Result<bool> {
     bool_setting(g, "check_function_bodies")
+}
+
+/// A PL/pgSQL extra-check list GUC (`plpgsql.extra_errors`, `plpgsql.extra_warnings`) as bits of
+/// `CatalogEnv::XCHECK_*`; `all` names every check. An unset or unreadable list checks nothing.
+pub fn plpgsql_extra_checks(g: &GucTable, name: &str) -> u8 {
+    use pgarbor_catalog::CatalogEnv;
+    let Ok(text) = g.show(name) else { return 0 };
+    text.split(',').fold(0, |bits, key| {
+        bits | match key.trim().to_ascii_lowercase().as_str() {
+            "all" => CatalogEnv::XCHECK_SHADOWVAR | CatalogEnv::XCHECK_TOOMANYROWS | CatalogEnv::XCHECK_STRICTMULTIASSIGNMENT,
+            "shadowed_variables" => CatalogEnv::XCHECK_SHADOWVAR,
+            "too_many_rows" => CatalogEnv::XCHECK_TOOMANYROWS,
+            "strict_multi_assignment" => CatalogEnv::XCHECK_STRICTMULTIASSIGNMENT,
+            _ => 0,
+        }
+    })
 }
 
 /// `icu_validation_level`: how to report a doubtful ICU locale, `None` = not at all.

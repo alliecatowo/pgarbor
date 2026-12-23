@@ -139,11 +139,17 @@ pub struct QueryScope {
     pub kind: ScopeKind,
     pub range_table: Vec<RangeEntry>,
     pub namespace: Vec<NsItem>,
+    /// Where in `namespace` the items of the innermost aliased join that is being bound begin.
+    pub alias_floor: usize,
     pub grouping: GroupingInfo,
     /// Argument expressions of `GROUPING(..)` calls seen so far (see `expr_agg`, `group`).
     pub pending_grouping: Vec<BoundExpr>,
     /// Source position of each `pending_grouping` entry (first occurrence), for the 42803 error.
     pub pending_grouping_pos: Vec<Option<u32>>,
+    /// Positions of the first aggregate and the first window function of this level in the select-list item
+    /// being bound, and in each target entry bound before.
+    pub item_calls: [Option<u32>; 2],
+    pub target_calls: Vec<[Option<u32>; 2]>,
     /// Named windows from the `WINDOW` clause (merged definitions), by index.
     pub windows: Vec<WindowDef>,
     pub has_aggs: bool,
@@ -178,9 +184,12 @@ impl QueryScope {
             kind,
             range_table: Vec::new(),
             namespace: Vec::new(),
+            alias_floor: 0,
             grouping: GroupingInfo::default(),
             pending_grouping: Vec::new(),
             pending_grouping_pos: Vec::new(),
+            item_calls: [None; 2],
+            target_calls: Vec::new(),
             windows: Vec::new(),
             has_aggs: false,
             has_windows: false,
@@ -221,6 +230,13 @@ pub fn add_range_entry(b: &mut Binder, entry: RangeEntry) -> Result<u32> {
 /// alias uniqueness within the current FROM list: 42712 `table name "t" specified more than once`
 /// (`diag::duplicate_alias`; items hidden by a join alias do not count).
 pub fn add_namespace_for_range(b: &mut Binder, rt_index: u32, rel_visible: bool, cols_visible: bool) -> Result<()> {
+    add_namespace_item(b, rt_index, rel_visible, cols_visible, true)
+}
+
+/// [`add_namespace_for_range`] with the alias check made optional: PG adds the `excluded` relation of
+/// ON CONFLICT without `checkNameSpaceConflicts`, so a target named `excluded` only makes a reference to
+/// it ambiguous (`find_rel_item`).
+pub fn add_namespace_item(b: &mut Binder, rt_index: u32, rel_visible: bool, cols_visible: bool, check_alias: bool) -> Result<()> {
     let mut item = range_nsitem(b.scope()?, rt_index, rel_visible, cols_visible)?;
     // PG expand_generated_columns_in_expr: a VIRTUAL generated column of a stored relation reads as its
     // generation expression (table expression scopes keep the stored slots: that is where the
@@ -244,13 +260,15 @@ pub fn add_namespace_for_range(b: &mut Binder, rt_index: u32, rel_visible: bool,
             }
         }
     }
-    if rel_visible {
+    if rel_visible && check_alias {
         if let Some(alias) = item.alias.as_deref() {
             // PG checkNameSpaceConflicts: two visible relation items with the same name in one FROM list.
-            let clash = b
-                .scope()?
+            // Names outside an aliased join are hidden by its alias, so they do not clash with names inside it.
+            let scope = b.scope()?;
+            let clash = scope
                 .namespace
                 .iter()
+                .skip(scope.alias_floor)
                 .any(|ns| ns.rel_visible && (ns.cols_visible || ns.using_alias) && ns.alias.as_deref() == Some(alias));
             if clash {
                 return Err(diag::duplicate_alias(alias, None));
@@ -857,17 +875,18 @@ pub(super) fn whole_row_qualified(b: &mut Binder, schema: Option<&str>, name: &s
     let (refs, alias, expr, origin) = {
         let scope = scope_at(b, level)?;
         let item = scope.namespace.get(ii).ok_or_else(|| PgError::internal("binder: namespace index out of range"))?;
-        let rt = match item.rt_index {
-            Some(rt) => rt,
-            None => {
-                return Err(at(
-                    PgError::new(
-                        SqlState::FEATURE_NOT_SUPPORTED,
-                        format!("whole-row reference to join \"{name}\" is not supported by PGArbor yet"),
-                    ),
-                    pos,
-                ));
-            }
+        let Some(rt) = item.rt_index else {
+            // The whole row of a join alias is a row of the columns it shows (PG `expandRecordVariable`).
+            let shown: Vec<_> = item.columns.iter().filter(|c| !c.dropped && !c.hidden_from_star).collect();
+            let columns = shown.iter().map(|c| (c.name.clone(), c.expr.ty));
+            let ty = pgarbor_types::TypeEnv::record_shapes(b.env).named_record_type(columns)?;
+            let args = shown.iter().map(|c| c.expr.clone()).collect();
+            let names = shown.iter().map(|c| c.name.clone()).collect();
+            let row = crate::ir::RowExpr { args, names, explicit_cast: false };
+            let expr = BoundExpr::new(ExprKind::Row(Box::new(row)), ty);
+            let refs = whole_row_refs(item)?;
+            let found = Found { level, expr, refs, display: (name.to_string(), name.to_string()) };
+            return finalize(b, found, pos).map(Some);
         };
         let entry = entry_at(scope, rt).ok_or_else(|| PgError::internal("binder: range table index out of range"))?;
         let ty = match item.view {
@@ -1080,6 +1099,8 @@ fn fuzzy_search(b: &Binder, qualifier: Option<&str>, name: &str) -> FuzzyState {
                 }
                 update_fuzzy(&mut st, penalty, &rte.alias, &col.name, name);
             }
+            // A table has its system columns too.
+            exact |= system_attnum(name).is_some() && matches!(rte.kind, RangeKind::Relation { pseudo: None, .. });
             if exact && penalty == 0 {
                 let entry = (rte.alias.clone(), name.to_string());
                 if st.exact1.is_none() {
@@ -1114,7 +1135,11 @@ fn error_missing_column(b: &Binder, qualifier: Option<&str>, name: &str, pos: Op
             let e = base.with_detail(format!(
                 "There is a column named \"{name}\" in table \"{alias}\", but it cannot be referenced from this part of the query."
             ));
-            if qualifier.is_none() {
+            // PG gives this hint only where the qualified name would do.
+            let hidden = b.scopes.iter().flat_map(|sc| &sc.namespace).any(|item| item.alias.as_deref() == Some(alias) && lateral_hidden(item));
+            if qualifier.is_none() && lateral_hint_applies(b, alias) {
+                e.with_hint("To reference that column, you must mark this subquery with LATERAL.")
+            } else if qualifier.is_none() && !hidden {
                 e.with_hint("To reference that column, you must use a table-qualified name.")
             } else {
                 e
@@ -1276,6 +1301,19 @@ mod tests {
             assert_eq!(r.expr.ty.oid, pgarbor_types::oids::RECORD);
             let ExprKind::Column(c) = r.expr.kind else { panic!("expected a column reference") };
             assert_eq!((c.rt_index, c.attnum), (1, 0));
+        });
+    }
+
+    #[test]
+    fn excluded_relation_may_share_the_target_name_and_makes_references_ambiguous() {
+        // PG adds the ON CONFLICT `excluded` relation without checkNameSpaceConflicts (insert_conflict).
+        with_binder(|b| {
+            add_table(b, "excluded", &[("a", false)]);
+            let idx = add_range_entry(b, values_entry("excluded", &[("b", false)])).unwrap();
+            add_namespace_item(b, idx, true, true, false).unwrap();
+            let e = find_rel_item(b, None, "excluded", None).unwrap_err();
+            assert_eq!(e.sqlstate, AMBIGUOUS_ALIAS);
+            assert_eq!(e.message, "table reference \"excluded\" is ambiguous");
         });
     }
 

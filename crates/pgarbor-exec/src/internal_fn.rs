@@ -4,7 +4,8 @@
 //! PostgreSQL hands the arguments to the C function without looking at the declared signature, so
 //! a wrong declaration reads memory as the wrong type. PGArbor runs a symbol only when the declared
 //! signature fits a builtin that has it (the same types, `text`/`varchar` interchanged, a domain
-//! argument over the type, or a concrete type for a polymorphic one); anything else is 0A000.
+//! argument over the type, or a concrete type for a polymorphic one); anything else is 0A000. A builtin that
+//! returns `void` leaves a zero word, so a declared result that is passed by value reads as zero.
 
 use std::cell::RefCell;
 
@@ -20,6 +21,7 @@ use pgarbor_types::{oids, Datum, TypeId};
 use crate::context::ExecContext;
 use crate::eval_call::with_func_ctx;
 use crate::plfunc::CallOutput;
+use crate::runtime::{Executor, Runtime};
 use crate::session_fns;
 use crate::spi;
 
@@ -84,9 +86,24 @@ impl Polymorphs {
             ANYMULTIRANGE => self.multirange == Some(ty),
             oids::TEXT => ty == oids::VARCHAR || physical(env, ty) == oids::TEXT,
             oids::VARCHAR => ty == oids::VARCHAR || ty == oids::TEXT,
+            oids::VOID => ty == oids::VOID || zero(ty).is_some(),
             _ => ty == builtin,
         }
     }
+}
+
+/// The value of a type passed by value whose word is zero.
+fn zero(ty: Oid) -> Option<Datum> {
+    Some(match ty {
+        oids::BOOL => Datum::Bool(false),
+        oids::INT2 => Datum::Int2(0),
+        oids::INT4 => Datum::Int4(0),
+        oids::INT8 => Datum::Int8(0),
+        oids::OID => Datum::Oid(0),
+        oids::FLOAT4 => Datum::Float4(0.0),
+        oids::FLOAT8 => Datum::Float8(0.0),
+        _ => return None,
+    })
 }
 
 /// Whether a constructor of the range or multirange type `ret` may take `inputs`, where `builtin`
@@ -187,8 +204,8 @@ fn resolve(cx: &ExecContext, f: &Function) -> Result<func::FuncHandle> {
         .find(|p| signature_fits(&cx.se.env, f, p))
         .ok_or_else(unsupported)?;
     let handle = func::implementation_for(proc)?;
-    // Builtins that need the executor itself are not reachable through an alias.
-    if session_fns::handles(proc) || matches!(handle.imp, FuncImpl::Aggregate | FuncImpl::Window) {
+    // The sets of the executor itself are not reachable through an alias.
+    if proc.retset && session_fns::handles(proc) || matches!(handle.imp, FuncImpl::Aggregate | FuncImpl::Window) {
         return Err(unsupported());
     }
     Ok(handle)
@@ -221,6 +238,14 @@ pub(crate) fn call(
         let rows = with_func_ctx(cx, arg_types, result_type, |ctx| handle.call_set(args, ctx)?.collect())?;
         return Ok(CallOutput::Set(rows));
     }
-    let value = with_func_ctx(cx, arg_types, result_type, |ctx| handle.call(args, ctx))?;
+    let value = if session_fns::handles(handle.proc) {
+        session_fns::call(&mut Executor::new(&mut Runtime::default(), cx), handle.proc, args, arg_types)?
+    } else {
+        with_func_ctx(cx, arg_types, result_type, |ctx| handle.call(args, ctx))?
+    };
+    let value = match zero(f.ret) {
+        Some(zero) if handle.proc.ret == oids::VOID => zero,
+        _ => value,
+    };
     Ok(if want_set { CallOutput::Set(vec![value]) } else { CallOutput::Scalar(value) })
 }

@@ -194,3 +194,64 @@ fn refresh_finds_a_sequence_named_without_a_schema() {
         s.simple_query(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
     }
 }
+
+#[test]
+fn concurrent_refresh_tells_apart_values_that_print_alike() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    run(&mut s, &[
+        "SET extra_float_digits = 0",
+        "CREATE TABLE src (x float8)",
+        "INSERT INTO src VALUES ('1.0000000000000002'), ('1.0000000000000004')",
+        "CREATE MATERIALIZED VIEW mv AS SELECT x FROM src",
+        "CREATE UNIQUE INDEX ON mv (x)",
+        "REFRESH MATERIALIZED VIEW CONCURRENTLY mv",
+    ]);
+    assert_eq!(one(&mut s, "SELECT x FROM mv").len(), 2);
+}
+
+#[test]
+fn refresh_larger_than_the_spool_memory_keeps_every_row_and_reads_the_old_contents() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    run(&mut s, &[
+        "CREATE TABLE t (a int)",
+        "INSERT INTO t SELECT generate_series(1, 6000)",
+    ]);
+    run(&mut s, &[
+        "CREATE FUNCTION count_old() RETURNS bigint LANGUAGE plpgsql AS $$ BEGIN RETURN 0; END $$",
+        "CREATE MATERIALIZED VIEW mv AS SELECT a, repeat('x', 1000) AS pad, (SELECT count_old()) AS old FROM t",
+        "CREATE OR REPLACE FUNCTION count_old() RETURNS bigint LANGUAGE plpgsql AS \
+         $$ BEGIN RETURN (SELECT count(*) FROM public.mv); END $$",
+        "REFRESH MATERIALIZED VIEW mv",
+    ]);
+    assert_rows(
+        &mut s,
+        "SELECT count(*), sum(a), sum(length(pad)), min(old), max(old) FROM mv",
+        "SELECT 6000::bigint, 18003000::bigint, 6000000::bigint, 6000::bigint, 6000::bigint",
+    );
+}
+
+#[test]
+fn refresh_runs_each_index_predicate_and_expression_once_per_row() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    run(&mut s, &[
+        "CREATE FUNCTION p(a int[]) RETURNS bool IMMUTABLE LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE NOTICE 'p %', a[1]; RETURN a[1] > 1; END $$",
+        "CREATE TABLE t (a int[])",
+        "INSERT INTO t VALUES ('{1,7}'), ('{2,7}'), ('{3,7}')",
+        "CREATE MATERIALIZED VIEW mv AS SELECT a FROM t",
+        "CREATE INDEX g ON mv USING gin (a) WHERE p(a)",
+        "CREATE INDEX br ON mv USING brin ((a[1])) WHERE p(a)",
+        "CREATE INDEX h ON mv USING hash ((a[1])) WHERE p(a)",
+        "CREATE INDEX b ON mv ((a[1])) WHERE p(a)",
+    ]);
+    let notices = s.simple_query("REFRESH MATERIALIZED VIEW mv").unwrap().remove(0).notices;
+    assert_eq!(notices.len(), 4 * 3, "{:?}", notices.iter().map(|n| &n.message).collect::<Vec<_>>());
+    assert_rows(
+        &mut s,
+        "SELECT relname::text, reltuples FROM pg_class WHERE relname IN ('b', 'br', 'g', 'h') ORDER BY 1",
+        "VALUES ('b'::text, 2::real), ('br', 1), ('g', 2), ('h', 2)",
+    );
+}

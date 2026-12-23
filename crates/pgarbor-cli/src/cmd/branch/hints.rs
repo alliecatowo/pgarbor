@@ -9,6 +9,7 @@
 //!
 //! Edit distance is at most `max(2, len/3)`, ties broken by name. Exit codes are not changed here
 //! (`Exit::NOT_FOUND` / `Exit::EXISTS` / `Exit::LOCKED` come from the SQLSTATE).
+use crate::suggest::closest;
 use pgarbor::{BranchInfo, Database, PgError};
 
 use crate::ctx::CliError;
@@ -96,33 +97,6 @@ pub fn explain_branch_error(mut err: CliError, db: &Database, restoring: bool) -
 /// `map_err` adapter for commands that open the database themselves.
 pub fn explain(db: &Database) -> impl Fn(PgError) -> CliError + '_ {
     move |error| explain_branch_error(CliError::from(error), db, false)
-}
-
-/// The candidate closest to `name` within `max(2, len/3)` edits; exact matches are not suggestions.
-fn closest(name: &str, candidates: &[String]) -> Option<String> {
-    let limit = std::cmp::max(2, name.chars().count() / 3);
-    candidates
-        .iter()
-        .filter(|c| c.as_str() != name)
-        .map(|c| (distance(name, c), c))
-        .filter(|(d, _)| *d <= limit)
-        .min_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)))
-        .map(|(_, c)| c.clone())
-}
-
-/// Levenshtein distance over characters with unit costs.
-fn distance(a: &str, b: &str) -> usize {
-    let b: Vec<char> = b.chars().collect();
-    let mut prev: Vec<usize> = (0..=b.len()).collect();
-    for (i, ca) in a.chars().enumerate() {
-        let mut cur = vec![i + 1; b.len() + 1];
-        for (j, cb) in b.iter().enumerate() {
-            let cost = if ca == *cb { 0 } else { 1 };
-            cur[j + 1] = (prev[j + 1] + 1).min(cur[j] + 1).min(prev[j] + cost);
-        }
-        prev = cur;
-    }
-    prev[b.len()]
 }
 
 #[cfg(test)]

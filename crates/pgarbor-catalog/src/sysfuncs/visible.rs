@@ -280,6 +280,10 @@ fn regclass_input(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
         Some(oid) => Ok(Datum::Oid(oid)),
         None => {
             let parts = split_qualified_name(name, ctx.env.database_text().encoding)?;
+            // PG `RangeVarGetRelid` looks the schema up first: a missing one is 3F000, not a missing relation.
+            if let [schema, _] = parts.as_slice() {
+                ctx.env.explicit_namespace_oid(schema)?;
+            }
             Err(missing_relation_error(&parts))
         }
     }
@@ -394,7 +398,7 @@ mod tests {
             Ok(_) => panic!("regclass of a missing relation must fail"),
         }
         match call_named(&env, "regclass", &[text("nos.x")]) {
-            Err(e) => assert_eq!(e.message, "relation \"nos.x\" does not exist"),
+            Err(e) => assert_eq!(e.message, "schema \"nos\" does not exist"),
             Ok(_) => panic!("regclass of a missing relation must fail"),
         }
         Ok(())

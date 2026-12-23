@@ -246,11 +246,14 @@ impl Session {
             .with_temp_namespace(self.temp_namespace_oid(), &path)?
             .with_session(session, self.database_oid)
             .with_row_security(crate::guc_derive::row_security(&self.guc)?)
+            .with_io_config(crate::guc_derive::io_config(&self.guc)?)
             .with_check_function_bodies(crate::guc_derive::check_function_bodies(&self.guc)?)
             .with_icu_validation_level(crate::guc_derive::icu_validation_level(&self.guc)?)
             .with_printer(std::sync::Arc::new(pgarbor_sql::printer::SqlPrinter))
             .with_branch_catalogs(crate::table_at::catalogs(&self.db, &path, current, self.database_oid))
-            .with_record_shapes(self.record_shapes.clone());
+            .with_record_shapes(self.record_shapes.clone())
+            // Within a transaction this tells what it has added itself (`check_safe_enum_use`).
+            .with_committed(base.committed().cloned());
         self.env = Some(env);
         Ok(())
     }
@@ -317,12 +320,13 @@ impl Session {
         let env = if self.txn.is_some() {
             self.refresh_env()?
         } else {
-            let (_, snapshot) = crate::bootstrap::read_catalog(&self.db, &self.branch_name())?;
+            let snapshot = self.committed_catalog()?;
             let path = SearchPath::parse(&self.guc.show("search_path")?)?;
             CatalogEnv::new(snapshot, &path, current)?
                 .with_temp_namespace(self.temp_namespace_oid(), &path)?
                 .with_session(session, self.database_oid)
                 .with_row_security(crate::guc_derive::row_security(&self.guc)?)
+                .with_io_config(crate::guc_derive::io_config(&self.guc)?)
                 .with_check_function_bodies(crate::guc_derive::check_function_bodies(&self.guc)?)
                 .with_icu_validation_level(crate::guc_derive::icu_validation_level(&self.guc)?)
                 .with_printer(std::sync::Arc::new(pgarbor_sql::printer::SqlPrinter))
@@ -526,6 +530,7 @@ impl Session {
         self.prevent_in_transaction_block("DISCARD ALL")?;
         self.ensure_txn()?;
         self.portals.clear();
+        pgarbor_exec::cursors::close_all(self.session_key())?;
         self.prepared.clear();
         pgarbor_exec::plpgsql::hook::forget_statements(self.pid());
         self.guc.reset_all()?;

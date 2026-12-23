@@ -40,6 +40,9 @@ use crate::prepared::PreparedStore;
 use crate::txn_block::BlockState;
 use crate::types::{CancelToken, Notification, SessionOptions, TxnStatus};
 
+/// Receives notices ahead of a statement's result (see [`Session::set_notice_sink`]).
+pub type NoticeSink = std::rc::Rc<dyn Fn(Vec<PgError>)>;
+
 /// A client session (module docs).
 pub struct Session {
     pub(crate) db: Database,
@@ -63,12 +66,8 @@ pub struct Session {
     pub(crate) reads_role_oids: bool,
     pub(crate) prepared: PreparedStore,
     pub(crate) portals: PortalStore,
-    /// Set while DECLARE runs its query, which leaves the row positions here.
-    pub(crate) cursor_positions: Option<Vec<Vec<pgarbor_exec::runtime::RowPosition>>>,
-    /// Whether the plan of the last `DECLARE` query can also be read backwards.
-    pub(crate) cursor_backward: bool,
-    /// The query of the cursor being declared, if it locks rows.
-    pub(crate) cursor_unfetched: Option<pgarbor_exec::cursors::Unfetched>,
+    /// Set while DECLARE opens its query.
+    pub(crate) declaring: Option<crate::portal::DeclaredQuery>,
     /// Set while a statement of a simple Query message runs: the results of the SELECTs that rules
     /// added to it. The extended protocol does not send those.
     pub(crate) rule_results: Option<Vec<crate::types::StatementResult>>,
@@ -89,6 +88,8 @@ pub struct Session {
     /// COPY endpoint installed by the wire layer / embedder for `COPY ... STDIN/STDOUT` statements
     /// (see [`Session::set_copy_channel`]); `None` = `pgarbor_exec::execute::NoCopyChannel` (0A000 on use).
     pub(crate) copy_channel: Option<Box<dyn pgarbor_exec::copy::CopyChannel>>,
+    /// Sends notices while their statement is still running (see [`Session::set_notice_sink`]).
+    pub(crate) notice_sink: Option<NoticeSink>,
     /// Constraint checks the current transaction postponed to its commit, and its `SET CONSTRAINTS`
     /// modes. Lent to each statement (`ctx_build::run_exec`), empty between transactions.
     pub(crate) deferred: pgarbor_exec::after::DeferredState,
@@ -216,6 +217,12 @@ impl Session {
         self.guc.show(name)
     }
 
+    /// Install where the notices of a running statement go when it has to wait for a lock. Without a
+    /// sink they arrive with the statement's result.
+    pub fn set_notice_sink(&mut self, sink: Option<NoticeSink>) {
+        self.notice_sink = sink;
+    }
+
     /// Install the channel `COPY FROM STDIN` reads from / `COPY TO STDOUT` writes to for the next
     /// statements (the wire layer wraps CopyData messages; embedders may use
     /// `pgarbor_exec::copy::MemChannel`). `None` removes it.
@@ -245,11 +252,13 @@ impl Session {
         }
         self.closed = true;
         self.portals.clear();
+        pgarbor_exec::cursors::forget(self.session_key());
         pgarbor_exec::plpgsql::hook::forget_statements(self.pid());
         if let Some(t) = self.txn.take() {
             let _ = t.rollback();
         }
         self.block = BlockState::Idle;
+        self.handle.shared().interrupts.begin_exit();
         // Session end cannot report an error; what stays behind is removed by the next session
         // that gets this backend id.
         let _ = self.remove_temp_objects();

@@ -186,6 +186,12 @@ pub(crate) fn build_scan(n: &VirtualScan, b: &BuildCtx) -> Result<Option<Box<dyn
         &[],
         n.table.check_as,
     )?;
+    // The rows of a catalog are made when it is read, so its long values have no chunks. Only `pg_statistic`,
+    // `pg_proc` and `pg_rewrite` keep some out of line in PostgreSQL from the start; the other TOAST tables of
+    // a new database are empty.
+    if [2619, 1255, 2618].contains(&owner) {
+        return Err(PgError::unimplemented("CAT-49", "reading the TOAST table of a system catalog"));
+    }
     if n.system.iter().any(|a| !matches!(*a, CTID | XMAX)) {
         return Err(PgError::unimplemented("CAT-49", "xmin, cmin and cmax of a TOAST table"));
     }

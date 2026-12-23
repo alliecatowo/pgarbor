@@ -30,7 +30,7 @@ use pgarbor_types::{Datum, TypeEnv};
 use crate::build::BuildCtx;
 use crate::eval::{eval, eval_opt_qual};
 use crate::eval_srf::{contains_srf, expand_record, open_srf, open_srf_desc, SrfIter};
-use crate::runtime::{Executor, Row, RowSource};
+use crate::runtime::{Executor, Row, RowSource, Trail};
 use crate::store_space::SharedStore;
 
 /// `FunctionScan` operator. Owns copies of the function items and the filter (runtime docs).
@@ -48,6 +48,52 @@ struct FunctionScanOp {
     ticks: u32,
     /// With statistics: what `JSON_TABLE` or `XMLTABLE` keeps (PG `TableFuncScan`).
     store: Option<SharedStore>,
+    /// The rows read so far, when the scan also goes backwards.
+    trail: Option<Trail<Row>>,
+}
+
+/// PG `tupledesc_match`: a returned record has the attributes the column definition list promises. A
+/// value carries no type name, so only the types that have a representation of their own are told apart.
+fn check_returned_row(ex: &mut Executor, fields: &[Datum], columns: &[pgarbor_types::TypeId]) -> Result<()> {
+    use pgarbor_types::oids;
+    let mismatch = |detail: String| {
+        pgarbor_common::PgError::new(
+            pgarbor_common::SqlState::DATATYPE_MISMATCH,
+            "function return row and query-specified return row do not match",
+        )
+        .with_detail(detail)
+    };
+    if fields.len() != columns.len() {
+        let plural = if fields.len() == 1 { "" } else { "s" };
+        return Err(mismatch(format!(
+            "Returned row contains {} attribute{plural}, but query expects {}.",
+            fields.len(),
+            columns.len()
+        )));
+    }
+    let env = &ex.se().env;
+    for (i, (value, column)) in fields.iter().zip(columns).enumerate() {
+        let returned = match value {
+            Datum::Bool(_) => oids::BOOL,
+            Datum::Int2(_) => oids::INT2,
+            Datum::Int4(_) => oids::INT4,
+            Datum::Int8(_) => oids::INT8,
+            Datum::Float4(_) => oids::FLOAT4,
+            Datum::Float8(_) => oids::FLOAT8,
+            Datum::Numeric(_) => oids::NUMERIC,
+            _ => continue,
+        };
+        let expected = pgarbor_types::registry::base_type(env, column.oid);
+        if expected != returned {
+            return Err(mismatch(format!(
+                "Returned type {} at ordinal position {}, but query expects {}.",
+                pgarbor_types::names::display_name(env, returned),
+                i + 1,
+                pgarbor_types::names::display_name(env, column.oid)
+            )));
+        }
+    }
+    Ok(())
 }
 
 impl FunctionScanOp {
@@ -105,8 +151,20 @@ impl FunctionScanOp {
                     let composite = item.expr.ty.oid == pgarbor_types::oids::RECORD
                         || ex.se().env.composite_fields(item.expr.ty.oid).is_some();
                     if composite {
+                        if let (pgarbor_types::oids::RECORD, Datum::Record(fields)) = (item.expr.ty.oid, &value) {
+                            check_returned_row(ex, fields, &item.columns)?;
+                        }
                         match value {
                             Datum::Record(fields) if fields.len() == width => row.extend(fields),
+                            // A row built from the live attributes only: the columns of the item
+                            // keep a place for each dropped one.
+                            Datum::Record(fields) if ex.se().env.composite_fields(item.expr.ty.oid).is_some_and(|desc| {
+                                desc.len() == width && desc.iter().filter(|a| !a.dropped).count() == fields.len()
+                            }) => {
+                                let desc = ex.se().env.composite_fields(item.expr.ty.oid).unwrap_or_default();
+                                let mut live = fields.into_iter();
+                                row.extend(desc.iter().map(|a| if a.dropped { Datum::Null } else { live.next().unwrap_or(Datum::Null) }));
+                            }
                             Datum::Null => row.extend(vec![Datum::Null; width]),
                             _ => return Err(pgarbor_common::PgError::internal("function composite result does not match its declared columns")),
                         }
@@ -144,13 +202,23 @@ impl FunctionScanOp {
 impl RowSource for FunctionScanOp {
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
         loop {
-            if self.done {
-                return Ok(None);
-            }
-            ex.tick(&mut self.ticks)?;
-            let row = match self.pull(ex)? {
-                Some(r) => r,
-                None => return Ok(None),
+            let row = match self.trail.as_mut().and_then(Trail::next) {
+                Some(seen) => seen,
+                None => {
+                    if self.done {
+                        self.trail.iter_mut().for_each(Trail::end);
+                        return Ok(None);
+                    }
+                    ex.tick(&mut self.ticks)?;
+                    let Some(row) = self.pull(ex)? else {
+                        self.trail.iter_mut().for_each(Trail::end);
+                        return Ok(None);
+                    };
+                    if let Some(trail) = &mut self.trail {
+                        trail.add(row.clone());
+                    }
+                    row
+                }
             };
             if eval_opt_qual(ex, &self.filter, &row)? {
                 return Ok(Some(row));
@@ -158,7 +226,26 @@ impl RowSource for FunctionScanOp {
         }
     }
 
-    fn rescan(&mut self, _ex: &mut Executor, _params: &[Datum]) -> Result<()> {
+    fn read_both_ways(&mut self) -> bool {
+        self.trail.get_or_insert_with(Trail::new);
+        true
+    }
+
+    fn prev(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
+        while let Some(row) = self.trail.as_mut().and_then(Trail::prev) {
+            if eval_opt_qual(ex, &self.filter, &row)? {
+                return Ok(Some(row));
+            }
+        }
+        Ok(None)
+    }
+
+    fn rescan(&mut self, _ex: &mut Executor, params: &[Datum]) -> Result<()> {
+        // PG calls the functions again only for other parameters.
+        if let Some(trail) = self.trail.as_mut().filter(|_| params.is_empty()) {
+            trail.rewind();
+            return Ok(());
+        }
         // The functions are re-evaluated on the next pull, so `OuterRef`s in their arguments see the
         // parameter frame in force then (runtime docs: the parent pushes it with `with_outer`).
         self.iters = None;
@@ -372,6 +459,7 @@ pub fn build_function_scan(node: &PlanNode, n: &FunctionScan, b: &mut BuildCtx) 
         ordinal: 0,
         ticks: 0,
         store,
+        trail: None,
     });
     if !volatile {
         return Ok(scan);
@@ -430,6 +518,9 @@ mod tests {
                 is_cast_call: false,
                 sql_extract: false,
                 sql_normalize: false,
+                sql_at_time_zone: false,
+                sql_at_local: false,
+                identity_next: false,
                 input_collation: 0,
                 packed_arg: false,
             })),
@@ -488,7 +579,7 @@ mod tests {
             iters: None,
             done: false,
             ordinal: 0,
-            store: None, ticks: 0,
+            store: None, ticks: 0, trail: None,
         }
     }
 

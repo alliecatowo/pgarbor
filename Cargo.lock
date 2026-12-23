@@ -790,8 +790,10 @@ dependencies = [
 name = "pgarbor-cli"
 version = "0.1.0"
 dependencies = [
+ "anstyle-query",
  "clap",
  "clap_complete",
+ "libc",
  "pgarbor",
  "pgarbor-branches",
  "pgarbor-common",
@@ -801,6 +803,8 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "toml_edit",
+ "unicode-width",
 ]
 
 [[package]]
@@ -844,6 +848,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "sqlparser",
+ "tempfile",
 ]
 
 [[package]]

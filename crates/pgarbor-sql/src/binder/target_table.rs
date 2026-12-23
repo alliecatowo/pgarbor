@@ -12,7 +12,7 @@
 //!   supported by PGArbor yet` (auto-updatable views are later work; document in the inventory); a
 //!   materialized view: 42809 `cannot change materialized view "v"`; a sequence: 42809 `cannot change
 //!   sequence "s"`; an index/composite type: 42809 `"x" is not a table`; a system catalog / virtual
-//!   relation (OID < 16384): 42501 `permission denied: "pg_class" is a system catalog` (PGArbor catalogs are read-only), except that `pg_collation` opens;
+//!   relation (OID < 16384): 42501 `permission denied: "pg_class" is a system catalog` (PGArbor catalogs are read-only), except that `pg_class` and `pg_collation` open;
 //!   foreign table: 0A000.
 //! * Alias: `UPDATE t AS x` / `INSERT INTO t AS x` -> the range entry's alias (columns referenced
 //!   as `x.c`; `t.c` is then invalid: 42P01 `invalid reference to FROM-clause entry for table "t"`
@@ -51,7 +51,6 @@
 use pgarbor_catalog::model::{acl_mode, Column, ConstraintKind, RelKind, TypeDef};
 use pgarbor_catalog::snapshot::{ClassRef, UserTypeRef};
 use pgarbor_catalog::{Relation, StoredExpr};
-use pgarbor_catalog::builtin::system_rels::relid;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::{builtin_proc, Volatility};
 use pgarbor_types::{oids, Datum, TypeId};
@@ -121,10 +120,9 @@ pub fn open_target_table(
     }
     let rel = env.resolve_relation(schema, &qn.name).map_err(|e| with_position(e, pos))?;
 
-    // Catalog and virtual relations are read-only (OID below FIRST_NORMAL_OID). `pg_collation` opens
-    // so that the executor can apply PostgreSQL's privilege check and a superuser's UPDATE.
-    let writable_catalog = rel.oid == relid::PG_COLLATION && kind != DmlKind::Copy;
-    if rel.is_virtual() && !writable_catalog {
+    // System catalogs open like tables: the executor checks the privilege and applies or rejects the
+    // change (`catalog_update`). COPY has no such path, and system views are read-only here.
+    if rel.is_virtual() && (kind == DmlKind::Copy || !matches!(rel.kind, RelKind::Table | RelKind::Toast)) {
         return Err(reject(
             SqlState::INSUFFICIENT_PRIVILEGE,
             format!("permission denied: \"{}\" is a system catalog", rel.name),
@@ -134,6 +132,8 @@ pub fn open_target_table(
 
     match rel.kind {
         RelKind::Table | RelKind::PartitionedTable => {}
+        // Rejected by the executor, after the check of the user's rights.
+        RelKind::Toast if kind != DmlKind::Copy => {}
         RelKind::View if b.storing_definition => {}
         RelKind::View => {
             if kind == DmlKind::Copy {
@@ -163,7 +163,7 @@ pub fn open_target_table(
             return Err(pgarbor_catalog::ddl::foreign::no_access(b.env.snapshot(), rel.oid));
         }
         RelKind::Toast => {
-            return Err(reject(SqlState::WRONG_OBJECT_TYPE, format!("cannot change TOAST relation \"{}\"", rel.name), pos));
+            return Err(reject(SqlState::WRONG_OBJECT_TYPE, format!("cannot change TOAST relation \"{}\"", rel.name), None));
         }
         RelKind::Index | RelKind::PartitionedIndex | RelKind::Sequence | RelKind::CompositeType => {
             return Err(reject(SqlState::WRONG_OBJECT_TYPE, format!("\"{}\" is not a table", rel.name), pos));
@@ -322,7 +322,10 @@ fn column_default(b: &mut Binder, rel: &Relation, c: &Column) -> Result<Option<B
             Some(s) => s.oid,
             None => identity.sequence,
         };
-        let call = nextval_call(seq)?;
+        let mut call = nextval_call(seq)?;
+        if let ExprKind::FuncCall(f) = &mut call.kind {
+            f.identity_next = true;
+        }
         let coerced = coerce_assignment(b, &BoundArg::new(call, None), &c.name, c.type_id)?;
         return Ok(Some(coerced));
     }
@@ -346,8 +349,12 @@ fn column_default(b: &mut Binder, rel: &Relation, c: &Column) -> Result<Option<B
 
 /// The default a column of type `ty` takes without one of its own (PG `get_typdefault`): a domain's
 /// stored expression, or a base type's `DEFAULT` text as a literal for its input function.
-pub(super) fn type_default(b: &Binder, ty: Oid) -> Option<StoredExpr> {
-    let snap = b.env.snapshot();
+pub fn type_default(b: &Binder, ty: Oid) -> Option<StoredExpr> {
+    type_default_of(b.env.snapshot(), ty)
+}
+
+/// [`type_default`] in a catalog snapshot.
+pub fn type_default_of(snap: &pgarbor_catalog::CatalogSnapshot, ty: Oid) -> Option<StoredExpr> {
     let Some(UserTypeRef::Type(t)) = snap.user_type(ty) else { return None };
     let obj = snap.type_obj(t)?;
     match &obj.def {
@@ -381,6 +388,9 @@ fn nextval_call(seq: Oid) -> Result<BoundExpr> {
         is_cast_call: false,
         sql_extract: false,
         sql_normalize: false,
+        sql_at_time_zone: false,
+        sql_at_local: false,
+        identity_next: false,
         input_collation: 0,
         packed_arg: false,
     };
@@ -425,15 +435,18 @@ mod tests {
     }
 
     #[test]
-    fn system_catalog_is_read_only() {
+    fn system_catalogs_open_and_system_views_do_not() {
         let (_kv, env) = testing::bootstrapped().unwrap();
         let ctx = bind_ctx(&env);
-        let src = SourceMap::new("delete from pg_class");
+        let src = SourceMap::new("delete from pg_proc");
         let mut b = Binder::new(&ctx, &src);
-        let name = ObjectName::from(Ident::new("pg_class"));
+        b.scopes.push(QueryScope::new(ScopeKind::Insert));
+        // Whether the user may write it is the executor's check, as in PostgreSQL.
+        assert_eq!(open_target_table(&mut b, &ObjectName::from(Ident::new("pg_class")), None, DmlKind::Delete, false).err(), None);
+        let name = ObjectName::from(Ident::new("pg_roles"));
         let err = open_target_table(&mut b, &name, None, DmlKind::Delete, false).err().expect("error expected");
         assert_eq!(err.sqlstate, SqlState::INSUFFICIENT_PRIVILEGE);
-        assert_eq!(err.message, "permission denied: \"pg_class\" is a system catalog");
+        assert_eq!(err.message, "permission denied: \"pg_roles\" is a system catalog");
     }
 
     #[test]

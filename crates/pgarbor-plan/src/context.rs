@@ -6,7 +6,7 @@ use pgarbor_catalog::model::stats::RowsWritten;
 use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{Oid, Result};
 use pgarbor_sql::ir::{BoundCte, BoundExpr};
-use pgarbor_types::{Datum, TypeId};
+use pgarbor_types::{Datum, IoConfig, TypeId};
 
 use crate::plan::{CteBind, CteDef, SubPlanDef};
 use crate::wanted::Wanted;
@@ -15,8 +15,11 @@ use crate::wanted::Wanted;
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlanOptions {
+    /// For EXPLAIN of a generic plan: the values of the parameters, by which partitions are left out as when it starts.
+    pub start_params: Option<Vec<pgarbor_types::Datum>>,
     pub enable_seqscan: bool,
     pub enable_indexscan: bool,
+    pub enable_self_join_elimination: bool,
     pub enable_indexonlyscan: bool,
     pub enable_bitmapscan: bool,
     pub enable_tidscan: bool,
@@ -27,6 +30,10 @@ pub struct PlanOptions {
     pub enable_sort: bool,
     pub enable_material: bool,
     pub enable_memoize: bool,
+    pub enable_partition_pruning: bool,
+    pub enable_partitionwise_join: bool,
+    pub enable_partitionwise_aggregate: bool,
+    pub constraint_exclusion: ConstraintExclusion,
     /// Collect EXPLAIN properties (`explain::annotate_plan` runs before setrefs). Set when planning the
     /// inner statement of EXPLAIN.
     pub for_explain: bool,
@@ -37,17 +44,43 @@ pub struct PlanOptions {
     /// The share of the rows a cursor is expected to fetch (`cursor_tuple_fraction`) while planning the query of
     /// `DECLARE`; 0 when all rows are read.
     pub cursor_fraction: f64,
+    /// The query is that of a `SCROLL` cursor: the plan must support going backwards.
+    pub cursor_scroll: bool,
     /// `work_mem` in bytes.
     pub work_mem: f64,
     /// What a hash table may take, in bytes: `work_mem * hash_mem_multiplier`.
     pub hash_mem: f64,
+    /// Session output settings: EXPLAIN prints constants (`'01-01-1997'::date`) the way the session shows them.
+    pub io_config: IoConfig,
+}
+
+/// `constraint_exclusion`: which tables are left out of a plan because their constraints contradict the query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConstraintExclusion {
+    Off,
+    /// The members of inheritance trees.
+    Partition,
+    On,
+}
+
+impl ConstraintExclusion {
+    /// The value of the setting: the name `partition` or a boolean.
+    pub fn named(setting: &str) -> ConstraintExclusion {
+        match setting.to_ascii_lowercase().as_str() {
+            "partition" => ConstraintExclusion::Partition,
+            "on" | "true" | "yes" | "1" => ConstraintExclusion::On,
+            _ => ConstraintExclusion::Off,
+        }
+    }
 }
 
 impl Default for PlanOptions {
     fn default() -> PlanOptions {
         PlanOptions {
+            start_params: None,
             enable_seqscan: true,
             enable_indexscan: true,
+            enable_self_join_elimination: true,
             enable_indexonlyscan: true,
             enable_bitmapscan: true,
             enable_tidscan: true,
@@ -58,12 +91,18 @@ impl Default for PlanOptions {
             enable_sort: true,
             enable_material: true,
             enable_memoize: true,
+            enable_partition_pruning: true,
+            enable_partitionwise_join: false,
+            enable_partitionwise_aggregate: false,
+            constraint_exclusion: ConstraintExclusion::Partition,
             for_explain: false,
             verbose: false,
             default_table_rows: 1000.0,
             cursor_fraction: 0.0,
+            cursor_scroll: false,
             work_mem: 4_194_304.0,
             hash_mem: 8_388_608.0,
+            io_config: IoConfig::default(),
         }
     }
 }
@@ -142,6 +181,8 @@ pub struct PlannerState<'a> {
     pub level_cte_scopes: Vec<Vec<std::sync::Arc<CteScope>>>,
     /// What relations the plan names but does not scan require (`Plan::unscanned`).
     pub unscanned: Vec<pgarbor_sql::ir::RulePrivilege>,
+    /// Partitioned tables the plan reads partitions of (`Plan::partitioned`).
+    pub partitioned: Vec<pgarbor_common::Oid>,
     /// Views the plan reads (for `Plan::view_access`).
     pub view_access: Vec<crate::plan::ViewAccess>,
     /// See `Plan::depends_on_role`.
@@ -175,8 +216,32 @@ pub struct PlannerState<'a> {
     /// `(level, rt_index)` of table scans that include inheritance children / partitions
     /// (`inherit.rs`, amendment pgarbor-plan-05).
     pub inherit_scans: Vec<(u32, u32)>,
+    /// By query level and range entry: the entries that `inherit::expand` made for members of inheritance trees. They
+    /// follow those of the query in `range_names`.
+    pub append_rels: std::collections::BTreeMap<(u32, u32), crate::inherit::AppendRel>,
+    /// The bounds of the partitioned tables of the plan.
+    /// Partitioned tables scanned partition by partition: by query level and range entry, the columns of the
+    /// partition key. Only those with one level of partitions and plain columns as keys.
+    pub(crate) partitioned_scans: HashMap<(u32, u32), Vec<i16>>,
+    bounds: HashMap<Oid, std::rc::Rc<crate::partprune::PartitionBounds>>,
+    /// For EXPLAIN: see `explain_names::stand_ins`, for the node that is shown next.
+    pub(crate) stand_ins: HashMap<(u32, u32), u32>,
     /// By query level and range entry: the columns the query names, in that order. Only for EXPLAIN VERBOSE.
     pub named_columns: std::collections::HashMap<(u32, u32), Vec<i16>>,
+    /// Some table of the statement has row security conditions (PG `qual_security_level > 0`): the
+    /// other conditions of every table are then above level 0.
+    pub row_secured: bool,
+    /// Levels of the sub-selects that PostgreSQL makes part of the query around them. Only for EXPLAIN.
+    pub merged_levels: std::collections::HashSet<u32>,
+    /// `(level, rt_index)` of the views whose conditions must not mix with those of the query around them.
+    pub barrier_scans: std::collections::HashSet<(u32, u32)>,
+    /// What the columns of the sub-selects in FROM are called that EXPLAIN shows no node for.
+    pub(crate) scan_terms: crate::explain_scan::ScanTerms,
+    /// By query level of a data-modifying statement: how its rows of more than one version are laid out. Only for EXPLAIN.
+    pub(crate) dml_rows: std::collections::HashMap<u32, crate::explain_rows::DmlRows>,
+    /// By query level and range entry of a sub-select without FROM: its outputs that read no column, by
+    /// attnum-1. It runs as a bare `Result`, and EXPLAIN shows a reference to one as `(expression)`.
+    pub result_outputs: std::collections::HashMap<(u32, u32), Vec<Option<pgarbor_sql::ir::BoundExpr>>>,
     /// What the nodes above the one that is planned next want of its rows. Taken by the first node that decides
     /// itself what it reads.
     pub wanted: Option<Wanted>,
@@ -191,10 +256,12 @@ impl<'a> PlannerState<'a> {
             cte_binds: Vec::new(),
             converted: Vec::new(),
             wanted: None,
+            result_outputs: Default::default(),
             cte_scopes: Vec::new(),
             level_cte_scopes: Vec::new(),
-            unscanned: Vec::new(),
+            partitioned: Vec::new(),
             view_access: Vec::new(),
+            unscanned: Vec::new(),
             depends_on_role: false,
             dep_relations: Vec::new(),
             dep_types: Vec::new(),
@@ -209,10 +276,34 @@ impl<'a> PlannerState<'a> {
             cur_level: 0,
             scratch: HashMap::new(),
             inherit_scans: Vec::new(),
+            append_rels: Default::default(),
+            partitioned_scans: Default::default(),
+            bounds: HashMap::new(),
+            stand_ins: HashMap::new(),
             named_columns: Default::default(),
+            row_secured: false,
+            merged_levels: Default::default(),
+            barrier_scans: Default::default(),
+            scan_terms: Default::default(),
+            dml_rows: Default::default(),
         }
     }
+    /// The bounds of the partitions of `rel`.
+    pub(crate) fn partition_bounds(&mut self, rel: &pgarbor_catalog::model::Relation) -> pgarbor_common::Result<std::rc::Rc<crate::partprune::PartitionBounds>> {
+        if let Some(known) = self.bounds.get(&rel.oid) {
+            return Ok(known.clone());
+        }
+        let env = self.ctx.env;
+        let bounds = std::rc::Rc::new(crate::partprune::PartitionBounds::of(env, env.snapshot(), rel)?);
+        self.bounds.insert(rel.oid, bounds.clone());
+        Ok(bounds)
+    }
     /// The scan of range entry `rt_index` at query level `level` expands to its inheritance tree.
+    pub(crate) fn note_inherit_scan(&mut self, level: u32, rt_index: u32) {
+        if !self.inherit_scans.contains(&(level, rt_index)) {
+            self.inherit_scans.push((level, rt_index));
+        }
+    }
     pub fn is_inherit_scan(&self, level: u32, rt_index: u32) -> bool {
         self.inherit_scans.contains(&(level, rt_index))
     }

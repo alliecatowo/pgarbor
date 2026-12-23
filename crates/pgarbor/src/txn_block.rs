@@ -175,12 +175,17 @@ pub fn allowed_in_failed_block(stmt: &BoundStatement) -> bool {
 impl Session {
     /// `Idle` -> `Started` (module docs).
     pub(crate) fn ensure_txn(&mut self) -> Result<()> {
+        self.ensure_txn_with(|defaults| defaults)
+    }
+
+    /// [`Self::ensure_txn`] with what `options` makes of the session's defaults.
+    fn ensure_txn_with(&mut self, options: impl FnOnce(TxnOptions) -> TxnOptions) -> Result<()> {
         if self.block != BlockState::Idle {
             return Ok(());
         }
         // Session defaults (GUC-derived) for an implicit transaction (xact.c StartTransactionCommand).
         let defaults = guc_derive::txn_defaults(&self.guc)?;
-        let opts = TxnOptions { kind: TxnKind::Implicit, ..defaults };
+        let opts = TxnOptions { kind: TxnKind::Implicit, ..options(defaults) };
         let txn = self.db.engine().begin(&self.handle, &opts)?;
         // If this fails the new transaction is dropped (its locks are released by `Drop`).
         self.guc.at_txn_start()?;
@@ -194,14 +199,14 @@ impl Session {
     /// postponed constraint checks, and is a rollback if one fails. The block becomes `Idle` before
     /// anything else can fail.
     pub(crate) fn end_transaction(&mut self, commit: bool) -> Result<CommitOutcome> {
-        let checked = if commit { self.run_deferred().and_then(|()| self.run_on_commit()) } else { Ok(()) };
+        let checked = if commit { self.prepare_commit() } else { Ok(()) };
         let ended = self.end_core_transaction(commit && checked.is_ok(), &[]);
         checked?;
         ended.map(|(outcome, _)| outcome)
     }
 
     pub(crate) fn commit_branch_apply(&mut self, merges: &[pgarbor_core::sequence::SequenceMerge]) -> Result<u64> {
-        let checked = self.run_deferred().and_then(|()| self.run_on_commit());
+        let checked = self.prepare_commit();
         let ended = self.end_core_transaction(checked.is_ok(), merges);
         checked?;
         let (outcome, merged) = ended?;
@@ -209,6 +214,24 @@ impl Session {
             CommitOutcome::Committed { .. } => Ok(merged),
             CommitOutcome::RolledBack => Err(PgError::internal("branch apply transaction rolled back")),
         }
+    }
+
+    /// What a transaction still has to do before it commits. The query of a held cursor may cause more
+    /// deferred events. A failed block has nothing to do: its commit is a rollback.
+    fn prepare_commit(&mut self) -> Result<()> {
+        if self.block == BlockState::Failed {
+            return Ok(());
+        }
+        loop {
+            self.run_deferred()?;
+            if !self.hold_cursors()? {
+                break;
+            }
+        }
+        // Nothing uses the tables that ON COMMIT empties or drops any more.
+        self.portals.clear();
+        cursors::end_transaction(self.session_key());
+        self.run_on_commit()
     }
 
     /// Fire the events the transaction postponed to its commit (xact.c `CommitTransaction`,
@@ -260,19 +283,49 @@ impl Session {
         Ok(())
     }
 
+    /// Fire the `login` event triggers in a transaction of their own, before the client's first
+    /// statement. An error ends the connection.
+    pub(crate) fn run_login_triggers(&mut self) -> Result<()> {
+        let (_, snapshot) = crate::bootstrap::read_catalog_in(&self.db, &self.branch_name(), self.database_oid)?;
+        if !snapshot.event_triggers().any(|t| t.event == "login") {
+            return Ok(());
+        }
+        self.ensure_txn_with(|defaults| defaults)?;
+        let ran = self.run_login_action();
+        match ran {
+            Ok(()) => self.end_core_transaction(true, &[]).map(drop),
+            Err(e) => self.end_core_transaction(false, &[]).and(Err(e)),
+        }
+    }
+
+    fn run_login_action(&mut self) -> Result<()> {
+        self.current_txn_mut()?.begin_statement()?;
+        let env = self.refresh_env()?;
+        let ((), side) = self.with_exec("LOGIN", &env, Vec::new(), Vec::new(), pgarbor_exec::fire_login)?;
+        self.pending_notices.extend(side.notices);
+        Ok(())
+    }
+
     /// Drop the temporary objects in a transaction of their own, when the branch has any namespace
     /// for this backend: at session end, and at session start for one a dead process left behind.
     pub(crate) fn remove_temp_objects(&mut self) -> Result<()> {
-        let (_, snapshot) = crate::bootstrap::read_catalog(&self.db, &self.branch_name())?;
+        let snapshot = self.committed_catalog()?;
         if snapshot.namespace(self.temp_namespace_oid()).is_none() {
             return Ok(());
         }
-        self.ensure_txn()?;
-        match self.run_temp_action("DISCARD TEMP", pgarbor_exec::temp::drop_temp_objects) {
-            Ok(()) => self.end_core_transaction(true, &[]).map(drop),
-            Err(e) => {
-                self.end_core_transaction(false, &[])?;
-                Err(e)
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            // What the session chose for its own transactions must not keep its objects alive.
+            self.ensure_txn_with(|defaults| TxnOptions { isolation: IsolationLevel::ReadCommitted, read_only: false, ..defaults })?;
+            let removed = match self.run_temp_action("DISCARD TEMP", pgarbor_exec::temp::drop_temp_objects) {
+                Ok(()) => self.end_core_transaction(true, &[]).map(drop),
+                Err(e) => self.end_core_transaction(false, &[]).and(Err(e)),
+            };
+            match removed {
+                // Another session changed the catalog in the meantime.
+                Err(e) if attempt < MAX_CATALOG_ATTEMPTS && is_catalog_retry(&e) => continue,
+                other => return other,
             }
         }
     }
@@ -300,13 +353,13 @@ impl Session {
 
     /// Per-end cleanup shared by every transaction end (module docs).
     fn finish_transaction(&mut self, committed: bool, wrote: bool) -> Result<()> {
-        self.portals.end_cursors(committed);
+        self.portals.clear();
         // The next transaction compares against its own committed catalog; until it reads one, the
         // cached env must not treat labels this transaction added as uncommitted.
         self.env = self.env.take().map(|env| env.with_committed(None));
         let pid = self.pid();
         large_object::end_transaction(pid);
-        cursors::end_transaction(pid);
+        cursors::end_transaction(self.session_key());
         {
             let mut listen = self.listen.borrow_mut();
             if committed {
@@ -358,7 +411,7 @@ impl Session {
     }
 
     /// The core transaction of the current state, for statements that need it.
-    fn current_txn_mut(&mut self) -> Result<&mut Txn> {
+    pub(crate) fn current_txn_mut(&mut self) -> Result<&mut Txn> {
         self.txn.as_mut().ok_or_else(no_txn_err)
     }
 
@@ -469,7 +522,7 @@ impl Session {
         if let Err(e) = self.run_deferred() {
             return e;
         }
-        if self.portals.has_new_holdable_cursor() {
+        if cursors::has_new_holdable(self.session_key()) {
             return refuse("created a cursor WITH HOLD");
         }
         if let Err(e) = self.run_on_commit() {
@@ -543,10 +596,10 @@ impl Session {
         self.current_txn_mut()?.savepoint(name)?;
         self.guc.at_savepoint(name)?;
         self.deferred.savepoint(name);
-        self.portals.cursor_savepoints.push(name.to_owned());
+        self.portals.begin_savepoint(name);
         large_object::savepoint(self.pid(), name);
         self.listen.borrow_mut().begin_level(Some(name));
-        cursors::begin_level(self.pid(), Some(name));
+        cursors::begin_level(self.session_key(), Some(name));
         Ok(command("SAVEPOINT"))
     }
 
@@ -554,11 +607,11 @@ impl Session {
     fn release_statement(&mut self, name: &str) -> Result<StatementResult> {
         self.require_transaction_block("RELEASE SAVEPOINT")?;
         self.current_txn_mut()?.release_savepoint(name)?;
-        self.portals.unwind_cursors(name, false);
+        self.portals.end_savepoint(name, false);
         self.deferred.release_savepoint(name);
         large_object::release(self.pid(), name);
         self.listen.borrow_mut().release_level(Some(name));
-        cursors::end_savepoint(self.pid(), name, false);
+        cursors::end_savepoint(self.session_key(), name, false);
         self.guc.at_release(name)?;
         Ok(command("RELEASE"))
     }
@@ -568,11 +621,11 @@ impl Session {
         self.require_transaction_block("ROLLBACK TO SAVEPOINT")?;
         let wrote = self.current_txn_mut()?.has_written();
         self.current_txn_mut()?.rollback_to_savepoint(name)?;
-        self.portals.unwind_cursors(name, true);
+        self.portals.end_savepoint(name, true);
         self.deferred.rollback_to_savepoint(name);
         large_object::rollback_to(self.pid(), name);
         self.listen.borrow_mut().rollback_level(Some(name));
-        cursors::end_savepoint(self.pid(), name, true);
+        cursors::end_savepoint(self.session_key(), name, true);
         self.block = BlockState::InBlock;
         self.revert_identity_with(wrote, |guc| guc.at_rollback_to(name))?;
         Ok(command("ROLLBACK"))
@@ -654,7 +707,7 @@ impl Session {
         match self.block {
             BlockState::Idle => {
                 // No transaction to end: discard portals and pending LISTEN/NOTIFY work only.
-                self.portals.end_cursors(false);
+                self.portals.clear();
                 self.listen.borrow_mut().at_abort();
                 Ok(())
             }

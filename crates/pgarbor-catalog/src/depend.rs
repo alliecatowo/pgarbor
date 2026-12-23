@@ -205,19 +205,27 @@ pub fn role_dependencies(snapshot: &CatalogSnapshot, role: Oid) -> Result<Vec<Sh
         note(ObjectAddress::namespace(n.oid), Some(n.owner), n.acl.as_ref());
     }
     for r in data.relations.values() {
-        note(ObjectAddress::relation(r.oid), Some(r.owner), r.acl.as_ref());
+        // A composite type's relation has no owner row: PG's heap_create_with_catalog skips
+        // recordDependencyOnOwner for RELKIND_COMPOSITE_TYPE, and the type row carries the owner.
+        if r.kind == RelKind::CompositeType {
+            note(ObjectAddress::type_(r.rowtype), Some(r.owner), None);
+        } else {
+            note(ObjectAddress::relation(r.oid), Some(r.owner), r.acl.as_ref());
+        }
         for (attnum, acl) in r.column_acls() {
             note(ObjectAddress::column(r.oid, attnum), None, Some(acl));
         }
     }
-    for i in data.indexes.values() {
-        note(ObjectAddress::relation(i.oid), Some(i.owner), None);
-    }
+    // Indexes get no shared dependency: PG creates them with heap_create, which skips
+    // recordDependencyOnOwner (only heap_create_with_catalog records it), so pg_shdepend has no owner
+    // row for them. The index is dropped with its table or constraint instead.
     for s in data.sequences.values() {
         note(ObjectAddress::relation(s.oid), Some(s.owner), s.acl.as_ref());
     }
     for t in data.types.values() {
-        note(ObjectAddress::type_(t.oid), Some(t.owner), t.acl.as_ref());
+        // A multirange is a dependent type (PG `TypeCreate`: isDependentType), so it has no owner row.
+        let owner = (!matches!(t.def, TypeDef::Multirange { .. })).then_some(t.owner);
+        note(ObjectAddress::type_(t.oid), owner, t.acl.as_ref());
     }
     for f in data.functions.values() {
         note(ObjectAddress::proc(f.oid), Some(f.owner), f.acl.as_ref());
@@ -261,6 +269,7 @@ pub fn role_dependencies(snapshot: &CatalogSnapshot, role: Oid) -> Result<Vec<Sh
                 continue;
             }
             ExtObject::EventTrigger(t) => (ObjClass::EventTrigger, t.oid, t.owner, None),
+            ExtObject::Publication(p) => (ObjClass::Publication, p.oid, p.owner, None),
             ExtObject::ForeignDataWrapper(w) => (ObjClass::ForeignDataWrapper, w.oid, w.owner, w.acl.as_ref()),
             ExtObject::ForeignServer(s) => (ObjClass::ForeignServer, s.oid, s.owner, s.acl.as_ref()),
             // The mapping of PUBLIC (user 0) belongs to no role.
@@ -276,6 +285,8 @@ pub fn role_dependencies(snapshot: &CatalogSnapshot, role: Oid) -> Result<Vec<Sh
             // No owner column: PG looks at the types, the functions or the pg_proc row instead.
             ExtObject::Aggregate(_) | ExtObject::Cast(_) | ExtObject::Transform(_) | ExtObject::AccessMethod(_)
             | ExtObject::RoleSetting(_) => continue,
+            ExtObject::PublicationRel(_) | ExtObject::PublicationSchema(_) => continue,
+            ExtObject::Subscription(s) => (ObjClass::Subscription, s.oid, s.owner, None),
             // `drop_role` words these lines itself.
             ExtObject::DefaultAcl(_) => continue,
         };
@@ -385,7 +396,13 @@ fn derive_relation(snapshot: &CatalogSnapshot, r: &Relation, out: &mut Vec<DepEn
         push(out, addr, me, DepType::Auto);
         for e in [&policy.using, &policy.with_check].into_iter().flatten() {
             for d in e.depends_on.iter().filter(|d| !(d.class == ObjClass::Relation && d.oid == r.oid && d.sub_id == 0)) {
-                push(out, addr, *d, DepType::Normal);
+                // PG `eliminate_duplicate_dependencies`: a column of an object stands for the whole of it.
+                let covered = d.class == ObjClass::Relation
+                    && d.sub_id == 0
+                    && e.depends_on.iter().any(|c| c.class == d.class && c.oid == d.oid && c.sub_id != 0);
+                if !covered {
+                    push(out, addr, *d, DepType::Normal);
+                }
             }
         }
     }
@@ -686,6 +703,26 @@ fn derive_ext(snapshot: &CatalogSnapshot, e: &ExtObject, out: &mut Vec<DepEntry>
     match e {
         // Entries of a dropped schema are removed when the statement finishes.
         ExtObject::DefaultAcl(_) => {}
+        ExtObject::Publication(_) | ExtObject::Subscription(_) => {}
+        // PG `publication_add_relation`: the row goes with its publication or its table; the columns
+        // of the column list and what the row filter names block a DROP, or take the row under CASCADE.
+        ExtObject::PublicationRel(p) => {
+            let me = ObjectAddress::new(ObjClass::PublicationRel, p.oid);
+            push(out, me, ObjectAddress::new(ObjClass::Publication, p.publication), DepType::Auto);
+            push(out, me, ObjectAddress::relation(p.relid), DepType::Auto);
+            for attnum in p.columns.iter().flatten() {
+                push(out, me, ObjectAddress::column(p.relid, *attnum), DepType::Normal);
+            }
+            let own = |d: &ObjectAddress| d.class == ObjClass::Relation && d.oid == p.relid && d.sub_id == 0;
+            for d in p.qual.iter().flat_map(|q| &q.depends_on).filter(|d| !own(d)) {
+                push(out, me, *d, DepType::Normal);
+            }
+        }
+        ExtObject::PublicationSchema(p) => {
+            let me = ObjectAddress::new(ObjClass::PublicationNamespace, p.oid);
+            push(out, me, ObjectAddress::new(ObjClass::Publication, p.publication), DepType::Auto);
+            push(out, me, ObjectAddress::namespace(p.schema), DepType::Auto);
+        }
         ExtObject::Operator(o) => {
             let me = opr(o.oid);
             push(out, me, ObjectAddress::namespace(o.namespace), DepType::Normal);
@@ -916,7 +953,7 @@ mod derive_tests {
     fn rel(oid: Oid, name: &str, cols: Vec<Column>) -> Relation {
         Relation { filenode: 0,
             tablespace: 0,
-            had_subclass: false, had_index: false, had_trigger: false, system_acls: Vec::new(),
+            detach_pending: false, had_subclass: false, had_index: false, had_trigger: false, system_acls: Vec::new(),
             oid,
             name: name.into(),
             namespace: NS,
@@ -1044,6 +1081,7 @@ mod derive_tests {
                     name: "id".into(),
                     type_id: TypeId::INT4,
                     collation: 0,
+                    expr_collation: 0,
                     opclass: 1978,
                     descending: false,
                     nulls_first: false,

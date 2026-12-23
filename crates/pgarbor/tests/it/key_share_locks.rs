@@ -142,3 +142,28 @@ fn a_later_version_replaced_under_for_update_is_a_change() {
         assert_eq!(read, expected, "{first:?}, repeatable read: {repeatable}");
     }
 }
+
+/// PostgreSQL's isolation test `tuplelock-partition`: ON CONFLICT DO UPDATE locks the key only when it assigns a
+/// key column of the partition the row is in, whatever the value and wherever that column is.
+#[test]
+fn on_conflict_do_update_locks_the_key_only_when_it_assigns_one() {
+    let db = Database::in_memory().expect("create");
+    let (mut a, mut b) = (session(&db, "main"), session(&db, "main"));
+    for sql in [
+        "CREATE TABLE p (v text, id int PRIMARY KEY) PARTITION BY LIST (id)",
+        "CREATE TABLE p1 (id int PRIMARY KEY, v text)",
+        "ALTER TABLE p ATTACH PARTITION p1 FOR VALUES IN (1)",
+        "INSERT INTO p (id, v) VALUES (1, 'a')",
+    ] {
+        execute(&mut a, sql);
+    }
+    let read = "SELECT id FROM p FOR KEY SHARE NOWAIT";
+    execute(&mut a, "BEGIN");
+    execute(&mut a, "INSERT INTO p (id, v) VALUES (1, 'a') ON CONFLICT (id) DO UPDATE SET v = 'x'");
+    assert_eq!(rows(&mut b, read), vec![vec![Datum::Int4(1)]]);
+    execute(&mut a, "ROLLBACK; BEGIN");
+    execute(&mut a, "INSERT INTO p (id, v) VALUES (1, 'a') ON CONFLICT (id) DO UPDATE SET id = 1");
+    let e = b.simple_query(read).expect_err("locked");
+    assert_eq!(e.message, "could not obtain lock on row in relation \"p1\"");
+    execute(&mut a, "ROLLBACK");
+}

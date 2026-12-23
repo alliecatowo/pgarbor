@@ -16,10 +16,12 @@ use std::sync::Arc;
 use pgarbor_catalog::acl::RoleGraph;
 use pgarbor_catalog::branch_read::{BranchCatalogs, BranchCatalogsRef};
 use pgarbor_catalog::env::CatalogEnv;
+use pgarbor_catalog::CatalogSnapshot;
 use pgarbor_common::{BranchId, Oid, PgError, Result, SqlState};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use pgarbor_plan::plan::ColumnDesc;
+use pgarbor_plan::context::ConstraintExclusion;
 use pgarbor_plan::inline::FunctionInlining;
 use pgarbor_plan::{PlanContext, PlanOptions};
 use pgarbor_sql::binder::plhook::{bind_with_hook, PlVarHook};
@@ -28,6 +30,7 @@ use pgarbor_sql::{BindContext, BindOutput, BindSession, RawStatement};
 use pgarbor_types::{Datum, TypeId};
 
 use crate::context::{ExecContext, ParameterRights};
+use crate::error::is_catalog_retry;
 use crate::execute::execute;
 use crate::result::ExecResult;
 
@@ -173,6 +176,7 @@ pub fn plan_options(cx: &ExecContext) -> PlanOptions {
     PlanOptions {
         enable_seqscan: on("enable_seqscan"),
         enable_indexscan: on("enable_indexscan"),
+        enable_self_join_elimination: on("enable_self_join_elimination"),
         enable_indexonlyscan: on("enable_indexonlyscan"),
         enable_bitmapscan: on("enable_bitmapscan"),
         enable_tidscan: on("enable_tidscan"),
@@ -183,10 +187,21 @@ pub fn plan_options(cx: &ExecContext) -> PlanOptions {
         enable_sort: on("enable_sort"),
         enable_material: on("enable_material"),
         enable_memoize: on("enable_memoize"),
+        enable_partition_pruning: on("enable_partition_pruning"),
+        enable_partitionwise_join: on("enable_partitionwise_join"),
+        enable_partitionwise_aggregate: on("enable_partitionwise_aggregate"),
+        constraint_exclusion: g.get("constraint_exclusion").map_or(standard.constraint_exclusion, |v| ConstraintExclusion::named(&v)),
         hash_mem: crate::memory_model::hash_mem(cx) as f64,
         work_mem: g.get("work_mem").and_then(|v| crate::memory_model::bytes(&v)).map_or(standard.work_mem, |b| b as f64),
+        io_config: cx.se.io.clone(),
         ..standard
     }
+}
+
+/// `cursor_tuple_fraction`: the share of its rows the query of a cursor is planned for.
+pub(crate) fn cursor_fraction(cx: &ExecContext) -> Result<f64> {
+    let Some(text) = cx.se.guc.get("cursor_tuple_fraction") else { return Ok(0.0) };
+    text.parse().map_err(|_| PgError::internal(format!("cursor_tuple_fraction is \"{text}\"")))
 }
 
 /// Plan `stmt` when it reads data (plannable statements and `COPY (query) TO`).
@@ -234,6 +249,72 @@ pub fn unsupported_transaction_command() -> PgError {
     PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "unsupported transaction command in PL/pgSQL")
 }
 
+/// Run `statement`, one statement of a routine that is not read-only, from its analysis to its end. Under
+/// READ COMMITTED it reads what is committed when it starts, table definitions included; the calling
+/// statement then goes on with its own snapshot.
+///
+/// A statement that finds the catalog changed while it waited for a lock starts again. The session does
+/// that for the whole command, but not once the routine has committed, and there is no need to when the
+/// statement has written nothing.
+pub(crate) fn in_own_snapshot<T>(
+    cx: &mut ExecContext,
+    mut statement: impl FnMut(&mut ExecContext) -> Result<T>,
+) -> Result<T> {
+    let mut retry = None;
+    loop {
+        let outer = cx.txn.push_statement_snapshot()?;
+        if let (Some(e), None) = (retry.take(), &outer) {
+            return Err(e);
+        }
+        let caller = match outer.is_some().then(|| follow_catalog(cx)).transpose() {
+            Ok(caller) => caller.flatten(),
+            Err(e) => {
+                outer.into_iter().for_each(|o| cx.txn.pop_statement_snapshot(o));
+                return Err(e);
+            }
+        };
+        let (writes, notices) = (cx.txn.writes_so_far(), cx.se.notices.borrow().len());
+        let out = statement(cx);
+        outer.into_iter().for_each(|o| cx.txn.pop_statement_snapshot(o));
+        // What the statement itself did to the catalog stays.
+        if let Some((env, followed)) = caller
+            && cx.se.env.snapshot().ptr_eq(&followed)
+        {
+            cx.se.env = cx.se.env.with_snapshot(env);
+            cx.stmt.tables.borrow_mut().clear();
+            *cx.stmt.partitions.borrow_mut() = crate::partition::PartCache::default();
+        }
+        match out {
+            Err(e) if crate::error::is_catalog_retry(&e) && cx.txn.writes_so_far() == writes => {
+                cx.check_interrupts()?;
+                cx.se.notices.borrow_mut().truncate(notices);
+                retry = Some(e);
+            }
+            out => return out,
+        }
+    }
+}
+
+/// Take the catalog from the transaction's snapshot if other sessions have changed it since `cx.se.env` was
+/// made. Returns the catalog before and after.
+pub(crate) fn follow_catalog(cx: &mut ExecContext) -> Result<Option<(CatalogSnapshot, CatalogSnapshot)>> {
+    let version = pgarbor_catalog::persist::read_version(&*cx.txn)?;
+    let before = cx.se.env.snapshot().clone();
+    if before.version() == version {
+        return Ok(None);
+    }
+    let known = cx.stmt.followed_catalog.take().filter(|c| c.version() == version);
+    let after = match known {
+        Some(known) => known,
+        None => CatalogSnapshot::load(&*cx.txn)?,
+    };
+    cx.stmt.followed_catalog = Some(after.clone());
+    cx.se.env = cx.se.env.with_snapshot(after.clone());
+    cx.stmt.tables.borrow_mut().clear();
+    *cx.stmt.partitions.borrow_mut() = crate::partition::PartCache::default();
+    Ok(Some((before, after)))
+}
+
 /// Execute a bound (and, when plannable, planned) statement with `$n` = `values` (module docs).
 pub fn execute_bound(
     cx: &mut ExecContext,
@@ -270,6 +351,22 @@ pub fn execute_bound(
             SpiResult { columns: desc, rows, tag, processed, returns_rows: true }
         }
     })
+}
+
+/// Run one statement of a procedure or DO block. Once that has ended a transaction it cannot start again as a whole
+/// when another session has changed the catalog, so this statement does, if it has not written anything.
+pub(crate) fn run_current<T>(cx: &mut ExecContext, run: &mut dyn FnMut(&mut ExecContext) -> Result<T>) -> Result<T> {
+    loop {
+        let (writes, notices) = (cx.txn.writes_so_far(), cx.se.notices.borrow().len());
+        match run(cx) {
+            Err(e) if is_catalog_retry(&e) && cx.stmt.ended_transaction && cx.txn.writes_so_far() == writes => {
+                cx.txn.check_interrupts()?;
+                cx.se.notices.borrow_mut().truncate(notices);
+                crate::concurrent_index::refresh(cx)?;
+            }
+            result => return result,
+        }
+    }
 }
 
 /// The trailing row count of a command tag (`INSERT 0 3` -> 3), 0 when there is none.
@@ -436,6 +533,15 @@ fn reject_restricted_identity_change(cx: &ExecContext, name: &str) -> Result<()>
     ))
 }
 
+/// `RESET ROLE`: back to the role of the login (a stored or startup `role` setting), which was authorized then.
+fn reset_role(cx: &mut ExecContext) -> Result<()> {
+    reject_restricted_identity_change(cx, "role")?;
+    let value = cx.se.guc.reset_value("role").unwrap_or_else(|| "none".to_string());
+    // The login recorded the role's OID, which still names it after a rename.
+    let user = cx.se.guc.connection_value("role_oid").and_then(|v| v.parse().ok()).unwrap_or(0);
+    switch_role(cx, &value, user, false)
+}
+
 /// Act as `user`, with `value` as the `role` setting. The caller has authorized it.
 pub(crate) fn switch_role(cx: &mut ExecContext, value: &str, user: Oid, local: bool) -> Result<()> {
     let session_user = cx.se.env.session_user();
@@ -509,6 +615,10 @@ fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> Result<Opti
         {
             Err(PgError::new(SqlState::ACTIVE_SQL_TRANSACTION, "ALTER TABLE ... DETACH CONCURRENTLY cannot be executed from a function"))
         }
+        S::Ext(ext) if crate::ddl_ext::subscription_outside_block(&cx.se.env, ext).is_some() => {
+            let command = crate::ddl_ext::subscription_outside_block(&cx.se.env, ext).unwrap_or_default();
+            Err(PgError::new(SqlState::ACTIVE_SQL_TRANSACTION, format!("{command} cannot be executed from a function")))
+        }
         S::CreateDatabase(_) => Err(PgError::new(SqlState::ACTIVE_SQL_TRANSACTION, "CREATE DATABASE cannot be executed from a function")),
         S::DropDatabase { .. } => Err(PgError::new(SqlState::ACTIVE_SQL_TRANSACTION, "DROP DATABASE cannot be executed from a function")),
         S::CreateTablespace(_) => {
@@ -527,6 +637,10 @@ fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> Result<Opti
         S::SetSessionAuthorization { .. } => {
             reject_restricted_identity_change(cx, "session_authorization")?;
             Err(PgError::unimplemented("EXE-06", "SET SESSION AUTHORIZATION inside a function"))
+        }
+        S::Reset(Some(name)) if name == "role" => {
+            reset_role(cx)?;
+            Ok(Some(SpiResult { tag: "RESET".into(), ..SpiResult::default() }))
         }
         S::Reset(_)
         | S::Show(None)
@@ -553,6 +667,15 @@ fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> Result<Opti
 /// After `SET search_path` the environment's search path must follow (later statements of the
 /// same routine resolve names with it).
 pub fn refresh_search_path(cx: &mut ExecContext, name: &str) -> Result<()> {
+    // Query rewrite reads `row_security`: a statement analyzed from here on follows the new value.
+    if name.eq_ignore_ascii_case("row_security") {
+        if let Some(value) = cx.se.guc.get("row_security") {
+            let on = !matches!(value.as_str(), "off");
+            cx.se.env = cx.se.env.clone().with_row_security(on);
+            cx.stmt.tables.borrow_mut().clear();
+        }
+        return Ok(());
+    }
     if !name.eq_ignore_ascii_case("search_path") {
         return Ok(());
     }
@@ -564,6 +687,7 @@ pub fn refresh_search_path(cx: &mut ExecContext, name: &str) -> Result<()> {
     }
     let env = env
         .with_session(cx.se.env.session_user(), cx.se.env.database())
+        .with_row_security(cx.se.env.row_security())
         .with_committed(cx.se.env.committed().cloned())
         .with_printer(std::sync::Arc::new(pgarbor_sql::printer::SqlPrinter))
         .with_record_shapes(cx.se.env.shared_record_shapes());

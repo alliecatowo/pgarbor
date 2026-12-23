@@ -36,7 +36,7 @@ use crate::predicate::implied_by;
 use pgarbor_catalog::Index;
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
-use pgarbor_catalog::builtin::system_rels::relid;
+use pgarbor_catalog::builtin::FIRST_UNPINNED_OID;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use sqlparser::ast::{ConflictTarget, Expr, Ident, ObjectName, OnConflict, OnConflictAction};
 
@@ -44,11 +44,11 @@ use super::coerce::coerce_to_boolean;
 use super::context::{Binder, ExprCtx};
 use super::expr::bind_arg;
 use super::from::relation_range_entry;
-use super::scope::{add_namespace_for_range, add_range_entry, mark_access, AccessKind};
+use super::scope::{add_namespace_for_range, add_namespace_item, add_range_entry, mark_access, AccessKind};
 use super::stored::{bind_relation_expr, bind_stored_expr};
 use super::update_delete::bind_assignments;
 use crate::diag;
-use crate::ir::{Arbiter, ArbiterSpec, BoundExpr, BoundOnConflict, ConflictAction, ExprKind, InferenceQual, PseudoRelation, RangeKind, TargetTable};
+use crate::ir::{AccessNeeded, Arbiter, ArbiterSpec, BoundExpr, BoundOnConflict, ConflictAction, ExprKind, InferenceQual, PseudoRelation, RangeKind, TargetTable};
 use crate::parser::{parse_expr_text, CONFLICT_EXPR_MARKER, CONFLICT_NO_TARGET_MARKER, CONFLICT_TARGET_MARKER, CONFLICT_WHERE_MARKER};
 
 /// Range-table index of the DML target in the INSERT scope (`open_target_table` registers the
@@ -231,6 +231,11 @@ pub(super) fn match_arbiters(
         }
     }
     if matched.is_empty() {
+        // PG rewrites the statement before the planner infers the arbiter indexes, so rules that refuse
+        // ON CONFLICT are reported first.
+        if env.snapshot().relation(target.oid).is_some_and(super::rule_rewrite::rules_refuse_on_conflict) {
+            return Err(super::rule_rewrite::on_conflict_over_rules());
+        }
         return Err(no_arbiter_error());
     }
     check_arbiters_immediate(&matched, target)?;
@@ -400,7 +405,7 @@ fn bind_inference_expr(b: &mut Binder, text: &str, id: &Ident, target: &TargetTa
 /// reported at the element).
 /// PG `transformOnConflictArbiter`: a system catalog cannot take ON CONFLICT.
 fn reject_catalog_target(b: &Binder, target: &TargetTable) -> Result<()> {
-    if target.oid != relid::PG_COLLATION {
+    if target.oid >= FIRST_UNPINNED_OID {
         return Ok(());
     }
     let err = PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "ON CONFLICT is not supported with system catalog tables");
@@ -469,7 +474,7 @@ fn bind_excluded(b: &mut Binder, target: &TargetTable) -> Result<u32> {
         *pseudo = Some(PseudoRelation::Excluded);
     }
     let rt = add_range_entry(b, entry)?;
-    add_namespace_for_range(b, rt, true, true)?;
+    add_namespace_item(b, rt, true, true, false)?;
     Ok(rt)
 }
 
@@ -496,11 +501,19 @@ pub(super) fn mark_reads(b: &mut Binder, on_conflict: &BoundOnConflict, target_r
         read.extend(std::mem::take(&mut excluded.access.select_cols));
     }
     if let Some(target) = scope.range_table.get_mut(index(target_rt)) {
-        for attnum in read {
-            mark_access(&mut target.access, AccessKind::Select, attnum);
-        }
+        let live = (1i16..).zip(&target.columns).filter(|(_, c)| !c.dropped).map(|(attnum, _)| attnum);
+        mark_target_reads(&mut target.access, &read, live);
     }
     Ok(())
+}
+
+/// Record `SELECT` on `read`. Attribute 0, an expression key of a named constraint, is the whole row, so
+/// it reads each of the `live` columns.
+fn mark_target_reads(access: &mut AccessNeeded, read: &[i16], live: impl Iterator<Item = i16>) {
+    let whole_row = if read.contains(&0) { live.collect() } else { Vec::new() };
+    for &attnum in read.iter().chain(&whole_row) {
+        mark_access(access, AccessKind::Select, attnum);
+    }
 }
 
 /// Make sure the target (rt 1) is visible in the namespace for the SET and WHERE expressions.
@@ -523,6 +536,15 @@ mod tests {
         assert_eq!(candidate_key_set(true, false, false, false, &[Some(1)]), None);
         assert_eq!(candidate_key_set(true, false, true, true, &[Some(1)]), None);
         assert_eq!(candidate_key_set(true, false, true, false, &[]), None);
+    }
+
+    #[test]
+    fn an_expression_key_of_a_constraint_reads_the_whole_row() {
+        let mut access = AccessNeeded::default();
+        mark_target_reads(&mut access, &[2], [1, 2, 4].into_iter());
+        assert_eq!(access.select_cols, vec![2]);
+        mark_target_reads(&mut access, &[2, 0], [1, 2, 4].into_iter());
+        assert_eq!(access.select_cols, vec![1, 2, 4]);
     }
 
     #[test]

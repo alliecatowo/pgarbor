@@ -58,6 +58,14 @@ fn syntax_errors() {
         ("$[abc/*c*/]", "syntax error at or near \"]\" of jsonpath input"),
         ("$ $", "syntax error at or near \"$\" of jsonpath input"),
         ("1a", "trailing junk after numeric literal at or near \"1a\" of jsonpath input"),
+        ("1e", "trailing junk after numeric literal at or near \"1e\" of jsonpath input"),
+        ("1e+", "invalid numeric literal at or near \"1e+\" of jsonpath input"),
+        ("1.type()", "trailing junk after numeric literal at or near \"1.t\" of jsonpath input"),
+        ("1_000_.5", "trailing junk after numeric literal at or near \"1_000_\" of jsonpath input"),
+        ("0x0y", "syntax error at end of jsonpath input"),
+        (r#""\u""#, r#"invalid Unicode escape sequence at or near "\u" of jsonpath input"#),
+        (r#""\u0041\u00""#, r#"invalid Unicode escape sequence at or near "\u0041\u00" of jsonpath input"#),
+        (r#""\x1""#, r#"invalid hexadecimal character sequence at or near "\x1" of jsonpath input"#),
         ("$.boo()", "syntax error at or near \"(\" of jsonpath input"),
         ("\"abc", "unterminated quoted string at end of jsonpath input"),
     ] {
@@ -142,4 +150,25 @@ fn like_regex_classes_are_those_of_the_database_locale() {
     let unicode = crate::jsonpath::exec::compile_regex(pattern, "", Ctype::Unicode).expect("compiles");
     assert!(!crate::text::regex::is_match(&ascii, "\u{e9}").expect("runs"));
     assert!(crate::text::regex::is_match(&unicode, "\u{e9}").expect("runs"));
+}
+
+#[test]
+fn method_precision_is_range_checked_when_the_path_runs() {
+    let io = IoConfig::default();
+    let path = super::parse("$.time(12345678901)").expect("the scanner takes any unsigned integer");
+    let zone = Zone { io: &io, use_tz: false, ctype: Default::default() };
+    let doc = Item::owned(crate::json::Jsonb::String("12:34:56".into()));
+    let error = super::exec::execute(&path, doc, &Default::default(), zone, false).map(|_| ()).unwrap_err();
+    assert_eq!(error.message, "time precision of jsonpath item method .time() is out of range for type integer");
+}
+
+#[test]
+fn datetime_takes_zone_abbreviations_and_compares_dates_past_the_timestamp_range() {
+    let io = IoConfig::default();
+    let zone = || Zone { io: &io, use_tz: false, ctype: Default::default() };
+    let parsed = super::datetime::Dt::parse("2017-03-10T12:34:56.789EST").expect("an abbreviation is a zone");
+    assert_eq!(parsed.format().unwrap(), "2017-03-10T12:34:56.789-05:00");
+    let late = super::datetime::Dt::parse("1000000-01-01").expect("date");
+    let early = super::datetime::Dt::parse("2020-01-01 12:00:00").expect("timestamp");
+    assert_eq!(late.compare(early, &zone()).unwrap(), Some(std::cmp::Ordering::Greater));
 }

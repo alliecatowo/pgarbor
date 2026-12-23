@@ -182,7 +182,8 @@ impl CatalogEnv {
     }
 
     /// The text search object an unqualified `name` means in the stored text being re-bound.
-    /// `identity` gives the namespace and name of a recorded dependency.
+    /// `identity` gives the namespace and name of a recorded dependency. Stored text records every
+    /// such reference, built-in ones too; only older definitions miss and use the session's path.
     fn stored_ts_object(
         &self,
         class: ObjClass,
@@ -198,12 +199,6 @@ impl CatalogEnv {
         self.unique_stored(name, found, kind)
     }
 
-    /// Namespaces searched for an unqualified text search object. In stored text that is `pg_catalog`,
-    /// then the session's path for definitions stored before these dependencies were recorded.
-    fn ts_search_path(&self) -> impl Iterator<Item = &Oid> {
-        self.path().effective.iter().chain(&self.session_path().effective)
-    }
-
     /// Qualified name or first match on the non-relation search path.
     pub fn lookup_ts_config(&self, name: &QName) -> Result<Option<TsConfig>> {
         if let Some(schema) = &name.schema {
@@ -216,7 +211,7 @@ impl CatalogEnv {
         if let Some(oid) = recorded {
             return Ok(self.ts_config_by_oid(oid));
         }
-        for ns in self.ts_search_path() {
+        for ns in &self.session_path().effective {
             if let Some(config) = self.ts_config_in_namespace(*ns, &name.name) {
                 return Ok(Some(config));
             }
@@ -258,7 +253,7 @@ impl CatalogEnv {
         if let Some(oid) = recorded {
             return Ok(self.ts_dict_by_oid(oid));
         }
-        for ns in self.ts_search_path() {
+        for ns in &self.session_path().effective {
             if let Some(dict) = self.ts_dict_in_namespace(*ns, &name.name) {
                 return Ok(Some(dict));
             }
@@ -777,6 +772,33 @@ impl CatalogTxn<'_> {
     pub fn alter_ts_dict(&mut self, name: &QName, action: &AlterExt) -> Result<()> {
         let dict = self.owned_ts_dict(name)?;
         self.alter_ext_generic(&ObjectAddress::new(ObjClass::TsDictionary, dict.oid), action)
+    }
+
+    /// `DROP TEXT SEARCH PARSER | TEMPLATE`. No statement makes either, so one that exists is built in.
+    pub fn drop_ts_parsers(&mut self, template: bool, names: &[QName], if_exists: bool) -> Result<()> {
+        let kind = if template { "template" } else { "parser" };
+        let env = self.env()?;
+        for name in names {
+            if let Some(schema) = &name.schema {
+                if if_exists && env.explicit_namespace(schema).is_none() {
+                    self.notice(crate::errors::schema_does_not_exist_skipping(schema));
+                    continue;
+                }
+            }
+            let builtin = env.ts_builtin_namespace(name)?
+                && if template { TEMPLATES.iter().any(|t| t.1 == name.name) } else { name.name == "default" };
+            if builtin {
+                return Err(PgError::new(
+                    SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+                    format!("cannot drop text search {kind} {} because it is required by the database system", name.name),
+                ));
+            }
+            if !if_exists {
+                return Err(missing(kind, name));
+            }
+            self.notice(PgError::notice(format!("text search {kind} \"{}\" does not exist, skipping", name.display())));
+        }
+        Ok(())
     }
 
     pub fn drop_ts_dicts(&mut self, names: &[QName], if_exists: bool, cascade: bool) -> Result<()> {

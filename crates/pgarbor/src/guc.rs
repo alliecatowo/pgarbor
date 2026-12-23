@@ -583,6 +583,10 @@ impl pgarbor_exec::GucAccess for GucTable {
         let level = inner.levels.len();
         inner.saved.iter().any(|e| e.level == level && !e.local && e.name.eq_ignore_ascii_case(name))
     }
+    fn reset_value(&self, name: &str) -> Option<String> {
+        let inner = self.inner.borrow();
+        lookup(&inner, name).ok().map(|i| inner.slots[i].reset_val.clone())
+    }
     fn transaction_boundary(&self, committed: bool) -> Result<pgarbor_core::types::TxnOptions> {
         self.at_txn_end(committed)?;
         self.at_txn_start()?;
@@ -911,11 +915,32 @@ fn validate_value(inner: &GucInner, idx: usize, text: &str) -> Result<String> {
     if name.eq_ignore_ascii_case("transaction_isolation") || name.eq_ignore_ascii_case("default_transaction_isolation") {
         return isolation_value(def, text);
     }
+    if name.eq_ignore_ascii_case("createrole_self_grant") {
+        check_key_words(def, text, &["set", "inherit"])?;
+    }
     let value = guc_value::normalize(def, text)?;
+    // PG `check_default_with_oids`: tables cannot be declared WITH OIDS, so only `off` is accepted.
+    if name.eq_ignore_ascii_case("default_with_oids") && value == "on" {
+        return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "tables declared WITH OIDS are not supported"));
+    }
     if name.eq_ignore_ascii_case("application_name") {
         return Ok(clean_ascii(&value));
     }
     Ok(value)
+}
+
+/// The hook of a setting that lists key words (PG `check_createrole_self_grant`).
+fn check_key_words(def: &GucDef, text: &str, words: &[&str]) -> Result<()> {
+    let invalid = |detail: String| {
+        PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("invalid value for parameter \"{}\": \"{text}\"", def.name))
+            .with_detail(detail)
+    };
+    let list = pgarbor_catalog::search_path::split_identifier_string(text)
+        .ok_or_else(|| invalid("List syntax is invalid.".to_string()))?;
+    match list.iter().find(|item| !words.iter().any(|w| item.eq_ignore_ascii_case(w))) {
+        Some(item) => Err(invalid(format!("Unrecognized key word: \"{item}\"."))),
+        None => Ok(()),
+    }
 }
 
 /// `TimeZone` hook: the types crate resolves the zone and its SHOW form is returned. The keywords
@@ -1404,6 +1429,16 @@ mod tests {
     }
 
     #[test]
+    fn createrole_self_grant_lists_set_and_inherit() {
+        let g = GucTable::new(true);
+        let mut set = |v: &str| g.set("createrole_self_grant", &[v.to_string()], GucScope::Session);
+        assert!(set("Set, inherit").is_ok() && set("").is_ok());
+        let detail = |r: Result<String>| r.expect_err("rejected").detail.unwrap_or_default();
+        assert_eq!(detail(set("set,foo")), "Unrecognized key word: \"foo\".");
+        assert_eq!(detail(set(",set")), "List syntax is invalid.");
+    }
+
+    #[test]
     fn datestyle_parts_and_defaults() {
         assert_eq!(parse_datestyle("SQL, DMY", "ISO, MDY").expect("valid"), "SQL, DMY");
         assert_eq!(parse_datestyle("SQL", "ISO, MDY").expect("valid"), "SQL, MDY");
@@ -1707,5 +1742,14 @@ mod tests {
         let table = GucTable::new(true);
         table.set("application_name", &["x y".to_string()], GucScope::Session).expect("set");
         assert_eq!(table.take_reported_changes(), vec![("application_name".to_string(), "x y".to_string())]);
+    }
+
+    #[test]
+    fn default_with_oids_accepts_only_off() {
+        let table = GucTable::new(true);
+        table.set("default_with_oids", &["off".to_string()], GucScope::Session).expect("off is accepted");
+        let err = table.set("default_with_oids", &["on".to_string()], GucScope::Session).expect_err("on is refused");
+        assert_eq!(err.sqlstate, SqlState::FEATURE_NOT_SUPPORTED);
+        assert_eq!(err.message, "tables declared WITH OIDS are not supported");
     }
 }

@@ -60,7 +60,7 @@ pub fn open_srf_desc(
 
     if call.func >= crate::plfunc::FIRST_USER_OID {
         let f = crate::plfunc::lookup(&*ex.cx, call.func)?;
-        crate::perm::require_function_privilege(&ex.cx.se, &f)?;
+        crate::perm::require_call(&*ex.cx, &f)?;
         if f.language == crate::plfunc::LANG_INTERNAL && f.retset {
             if f.strict && args.iter().any(Datum::is_null) {
                 return Ok(values_iter(Vec::new()));
@@ -142,6 +142,9 @@ pub fn open_srf_desc(
                 let sess = ExecSessionInfo::new(&cx.se, &*cx.txn);
                 let cctx = CatalogCallCtx { env: &cx.se.env, session: &sess, io_config: &cx.se.io };
                 let vals = sysfuncs::call_set(&cctx, proc, &args)?;
+                if proc.name == "pg_get_publication_tables" {
+                    return Ok(values_iter(crate::rel_locks::lock_published(&mut *ex.cx, vals)?));
+                }
                 return Ok(values_iter(vals));
             }
             Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("function {} is not supported", proc.name)))
@@ -245,6 +248,9 @@ mod tests {
             is_cast_call: false,
             sql_extract: false,
             sql_normalize: false,
+            sql_at_time_zone: false,
+            sql_at_local: false,
+            identity_next: false,
             input_collation: 0,
             packed_arg: false,
         }

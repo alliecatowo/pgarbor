@@ -69,7 +69,6 @@ pub fn eval_subplan(ex: &mut Executor, sp: &SubPlanRef, row: &[Datum]) -> Result
         SubLinkKind::Scalar => eval_scalar(ex, idx, args, cacheable),
         SubLinkKind::Row => eval_row(ex, idx, args, cacheable),
         SubLinkKind::Array => eval_array(ex, idx, args, cacheable),
-        SubLinkKind::JsonArray => eval_json_array(ex, idx, args, cacheable),
         SubLinkKind::Any => eval_quantified(ex, sp, idx, row, args, cacheable, false),
         SubLinkKind::All => eval_quantified(ex, sp, idx, row, args, cacheable, true),
     }
@@ -247,40 +246,6 @@ fn check_accumulated_arrays(items: &[Datum]) -> Result<()> {
     Ok(())
 }
 
-/// JSON_ARRAY(query) over arrays or composites aggregates each row independently with the
-/// built-in strict JSON aggregate instead of trying to build one multidimensional SQL array.
-fn eval_json_array(ex: &mut Executor, idx: usize, args: Vec<Datum>, cacheable: bool) -> Result<Datum> {
-    if cacheable {
-        if let Some(SubPlanCache::Value(v)) = get_cache(ex, idx) {
-            return Ok(v.clone());
-        }
-    }
-    let elem = out_types(ex, idx).first().copied()
-        .ok_or_else(|| PgError::internal("JSON_ARRAY sub-plan has no output column"))?;
-    let spec = pgarbor_types::agg::AggSpec {
-        agg_oid: 6276, // pg_catalog.json_agg_strict
-        sort_orders: Vec::new(),
-        arg_types: vec![elem],
-        result_type: TypeId::of(pgarbor_types::oids::JSON),
-        direct_args: Vec::new(),
-    };
-    let mut state = eval_call::with_func_ctx(&*ex.cx, &spec.arg_types, spec.result_type, |ctx| {
-        pgarbor_types::agg::make_aggregate(&spec, ctx)
-    })?;
-    drive_subplan(ex, idx, args, |ex, r| {
-        let value = first_column(&r)?;
-        eval_call::with_func_ctx(&*ex.cx, &spec.arg_types, spec.result_type, |ctx| {
-            state.transition(&[value], ctx)
-        })?;
-        Ok(true)
-    })?;
-    let value = eval_call::with_func_ctx(&*ex.cx, &spec.arg_types, spec.result_type, |ctx| state.finalize(ctx))?;
-    if cacheable {
-        set_cache(ex, idx, SubPlanCache::Value(value.clone()));
-    }
-    Ok(value)
-}
-
 /// Split the evaluated ANY/ALL test into one value per compared column.
 fn split_test(v: Datum, n: usize) -> Result<Vec<Datum>> {
     if n == 1 {
@@ -308,7 +273,7 @@ fn to_tv(d: &Datum) -> Result<Option<bool>> {
 /// Compare the test values with one sub-plan row (three-valued), as PG `make_row_comparison_op` builds
 /// the test: `=` holds when every column does (AND), `<>` when any column does (OR), and an ordering
 /// operator (`sp.eq_ops` given) is decided by the first unequal column.
-fn row_matches(ex: &mut Executor, sp: &SubPlanRef, tys: &[TypeId], test: &[Datum], r: &[Datum]) -> Result<Option<bool>> {
+fn row_matches(ex: &mut Executor, sp: &SubPlanRef, tys: &[(TypeId, TypeId)], test: &[Datum], r: &[Datum]) -> Result<Option<bool>> {
     let ops: &[OpRef] = &sp.ops;
     let n = ops.len();
     if tys.len() < n || test.len() < n || r.len() < n {
@@ -343,11 +308,11 @@ fn row_matches(ex: &mut Executor, sp: &SubPlanRef, tys: &[TypeId], test: &[Datum
 
 /// `l op r` for one column. A NULL on either side gives NULL (the comparison operators are strict) and
 /// the operator is not called for it.
-fn column_matches(ex: &mut Executor, op: &OpRef, ty: TypeId, l: &Datum, r: &Datum) -> Result<Option<bool>> {
+fn column_matches(ex: &mut Executor, op: &OpRef, (lty, rty): (TypeId, TypeId), l: &Datum, r: &Datum) -> Result<Option<bool>> {
     if l.is_null() || r.is_null() {
         return Ok(None);
     }
-    let d = eval_call::call_operator(ex, op, &[l.clone(), r.clone()], &[ty, ty], TypeId::BOOL)?;
+    let d = eval_call::call_operator(ex, op, &[l.clone(), r.clone()], &[lty, rty], TypeId::BOOL)?;
     to_tv(&d)
 }
 
@@ -364,7 +329,7 @@ struct QState {
 fn quant_step(
     ex: &mut Executor,
     sp: &SubPlanRef,
-    tys: &[TypeId],
+    tys: &[(TypeId, TypeId)],
     test: &[Datum],
     r: &[Datum],
     is_all: bool,
@@ -490,6 +455,14 @@ fn eval_quantified(
         return eval_hashed_any(ex, idx, args, &test, &cols);
     }
 
+    // The operators of a comparison across types take the tested value's type on the left.
+    let lefts: Vec<TypeId> = match &test_expr.kind {
+        pgarbor_sql::ir::ExprKind::Row(row) if n > 1 => row.args.iter().map(|a| a.ty).collect(),
+        // A row folded to one value: each column is compared as the type it is compared with.
+        _ if n > 1 => tys.clone(),
+        _ => vec![test_expr.ty],
+    };
+    let tys: Vec<(TypeId, TypeId)> = lefts.into_iter().zip(tys).collect();
     let mut st = QState::default();
     if cacheable {
         let rows = cached_rows(ex, idx, args)?;

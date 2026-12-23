@@ -42,7 +42,7 @@
 //! First successful write (TxnKv put/delete) sets `wrote = true` and the session activity
 //! `backend_xid = Some(id)`.
 pub use pgarbor_storage::WriteBatch;
-use crate::engine::Engine;
+use crate::engine::{BranchHead, Engine};
 use crate::error;
 use crate::later::LaterCatalog;
 use crate::locks::mode::LockMode;
@@ -83,6 +83,14 @@ pub struct TxnSnapshot {
     pub commit_seq: CommitSeq,
     /// What is read as of a later commit (amendment pgarbor-core-later-catalog).
     pub later: Option<Arc<LaterCatalog>>,
+}
+
+/// The snapshot of a statement that waits for one it called ([`Txn::push_statement_snapshot`]).
+#[derive(Debug)]
+pub struct OuterSnapshot {
+    txn: TxnId,
+    snapshot: TxnSnapshot,
+    xids: Option<XidSnapshot>,
 }
 
 impl TxnSnapshot {
@@ -237,6 +245,8 @@ pub struct Txn {
     pub(crate) initial: TxnOptions,
     /// Set while a statement writes a temporary relation, which a read-only transaction allows.
     pub(crate) temp_writes: bool,
+    /// Reads are not those of a SERIALIZABLE transaction ([`Txn::set_untracked_reads`]).
+    pub(crate) untracked_reads: bool,
     pub(crate) deferrable: bool,
     pub(crate) state: TxnState,
     /// None until the first `begin_statement` (PG "FirstSnapshotSet").
@@ -310,6 +320,7 @@ impl Txn {
             a.xact_start_us = Some(self.started_unix_us);
             a.txn = Some(self.id);
             a.backend_xid = None;
+            a.xid_commit_seq = None;
             a.wait = None;
         });
         let cursors = Arc::clone(&self.cursors);
@@ -336,6 +347,7 @@ impl Txn {
         }
         running.snapshot = self.snapshot.as_ref().filter(|_| !self.snapshot_hidden).map(|s| crate::session::HeldSnapshot {
             commit_seq: s.commit_seq,
+            xmin: self.xid_snapshot.as_ref().map_or(0, |x| x.xmin),
             whole_transaction: !self.isolation.uses_statement_snapshot(),
         });
     }
@@ -361,6 +373,7 @@ impl Txn {
             initial: opts.clone(),
             read_only,
             temp_writes: false,
+            untracked_reads: false,
             deferrable: opts.deferrable,
             state: TxnState::InProgress,
             snapshot: None,
@@ -450,10 +463,15 @@ impl Txn {
         Ok(())
     }
 
-    /// Wait for the transactions of this database that read under a snapshot as old as `limit` (PG
-    /// `WaitForOlderSnapshots`). Gives up this transaction's snapshot like [`Txn::wait_for_lockers`].
+    /// [`Txn::wait_for_readers_as_of`]. Gives up this transaction's snapshot like [`Txn::wait_for_lockers`].
     pub fn wait_for_older_snapshots(&mut self, limit: CommitSeq) -> Result<()> {
         self.release_snapshot();
+        self.wait_for_readers_as_of(limit)
+    }
+
+    /// Wait for the transactions of this database that read under a snapshot as old as `limit` (PG
+    /// `WaitForOlderSnapshots`).
+    pub fn wait_for_readers_as_of(&mut self, limit: CommitSeq) -> Result<()> {
         let readers: Vec<_> = self
             .engine
             .sessions()
@@ -521,10 +539,13 @@ impl Txn {
     /// Add the data tree of database `oid` when this transaction commits.
     // CONTRACT
     pub fn create_database(&mut self, oid: Oid, source: DatabaseSource) -> Result<()> {
+        self.prevent_in_subtransaction("CREATE DATABASE")?;
         if let DatabaseSource::Copy(template) = source {
-            let others = self.other_database_sessions(template);
+            // Closed until this transaction ends, so that the copy holds no later write.
+            let others = self.close_database(template);
             if !others.is_empty() {
                 let name = others.first().map(|s| s.database_name.clone()).unwrap_or_default();
+                self.reopen_database(template);
                 return Err(database_in_use(
                     format!("source database \"{name}\" is being accessed by other users"),
                     others.len(),
@@ -539,9 +560,12 @@ impl Txn {
     /// the other sessions connected to it.
     // CONTRACT
     pub fn drop_database(&mut self, oid: Oid, name: &str, force: bool) -> Result<()> {
-        let others = self.other_database_sessions(oid);
+        self.prevent_in_subtransaction("DROP DATABASE")?;
+        // Closed before looking, so that nobody connects between this check and the commit.
+        let others = self.close_database(oid);
         if !others.is_empty() {
             if !force {
+                self.reopen_database(oid);
                 return Err(database_in_use(format!("database \"{name}\" is being accessed by other users"), others.len()));
             }
             self.engine.terminate_sessions(&others);
@@ -565,16 +589,36 @@ impl Txn {
         head.record.database_root(oid).map(|root| head.snapshot.tree(root)).transpose()
     }
 
-    /// Roles of the other sessions connected to database `oid` (who a forced drop would terminate).
+    /// Authenticated roles of the other sessions connected to database `oid` (who a forced drop would terminate).
+    /// Closes the database to new sessions until this transaction ends, so the list stays complete.
     // CONTRACT
-    pub fn other_database_session_users(&self, oid: Oid) -> Vec<String> {
-        self.other_database_sessions(oid).iter().map(|s| s.user.clone()).collect()
+    pub fn other_database_session_roles(&self, oid: Oid) -> Vec<Oid> {
+        self.close_database(oid).iter().map(|s| s.authenticated_role).collect()
+    }
+
+    /// The queued database operations are not undone by `ROLLBACK TO`, so none is taken inside a
+    /// savepoint (xact.c PreventInTransactionBlock).
+    fn prevent_in_subtransaction(&self, command: &str) -> Result<()> {
+        if self.savepoints.is_empty() {
+            return Ok(());
+        }
+        Err(error::cannot_run_in_subtransaction(command))
     }
 
     fn other_database_sessions(&self, oid: Oid) -> Vec<Arc<SessionShared>> {
         let mut sessions = self.engine.sessions().on_branch(&self.branch, None);
         sessions.retain(|s| s.database_oid == oid && s.id != self.session.id);
         sessions
+    }
+
+    fn close_database(&self, oid: Oid) -> Vec<Arc<SessionShared>> {
+        self.engine.sessions().close_database(self.id, self.branch, oid, self.session.id)
+    }
+
+    /// Undo one `close_database`: a failed operation gives up only the gate it took itself, so those
+    /// of the operations already queued stay closed.
+    fn reopen_database(&self, oid: Oid) {
+        self.engine.sessions().reopen_one(self.id, self.branch, oid);
     }
 
     pub fn database(&self) -> Oid {
@@ -605,6 +649,16 @@ impl Txn {
     /// PG `GetTopTransactionIdIfAny()`: set once a write or an explicit xid request assigned one.
     pub fn xid(&self) -> Option<TxnId> {
         self.xid
+    }
+    /// PG clog lookup for `txid_status`: whether the transaction `id` was rolled back.
+    pub fn was_rolled_back(&self, id: u64) -> bool {
+        self.engine.aborted.contains(id)
+    }
+    /// Records the top-level id of a transaction that ends without a commit (PG `TransactionIdAbort`).
+    fn record_rolled_back(&self) {
+        if let Some(xid) = self.xid {
+            self.engine.aborted.record(xid.0);
+        }
     }
     /// PG `GetTopTransactionId()`: assign the top-level transaction id now, without a write.
     pub fn request_xid(&mut self) -> TxnId {
@@ -675,6 +729,11 @@ impl Txn {
     pub fn set_temp_writes(&mut self, on: bool) -> bool {
         std::mem::replace(&mut self.temp_writes, on)
     }
+    /// Read without counting as a reader (or count again), for a scan that looks at more than the query asks
+    /// for: the caller reports what the query read (`TxnKv::note_read`). Returns the previous setting.
+    pub fn set_untracked_reads(&mut self, on: bool) -> bool {
+        std::mem::replace(&mut self.untracked_reads, on)
+    }
     /// 25006 `cannot execute <command> in a read-only transaction` when read-only.
     pub fn check_writable(&self, command: &str) -> Result<()> {
         if self.read_only {
@@ -685,10 +744,61 @@ impl Txn {
 
     /// PG `pg_current_snapshot`: the transaction ids in flight when the data snapshot was taken.
     pub fn xid_snapshot(&self) -> XidSnapshot {
-        self.xid_snapshot.clone().unwrap_or_else(|| self.current_xids())
+        self.xid_snapshot.clone().unwrap_or_else(|| self.current_xids(self.engine.container().snapshot().commit_seq()))
     }
 
-    fn current_xids(&self) -> XidSnapshot {
+    /// The head of the branch together with the ids in flight at it (PG `GetSnapshotData` takes both
+    /// under `ProcArrayLock`). A commit that lands in between may have cleared its id already, so
+    /// both are taken again. `between` is where the test commits.
+    fn paired_snapshot(&self, between: &mut dyn FnMut()) -> Result<(TxnSnapshot, XidSnapshot)> {
+        loop {
+            let head = fresh_head(self)?;
+            let commit_seq = head.snapshot.commit_seq();
+            between();
+            let xids = self.current_xids(commit_seq);
+            if self.engine.container().snapshot().commit_seq() == commit_seq {
+                return Ok((TxnSnapshot { tree: head.tree, shared: head.shared, commit_seq, later: None }, xids));
+            }
+        }
+    }
+
+    /// Rows that transactions with a lower id deleted are gone for every session (PG
+    /// `GetOldestNonRemovableTransactionId`). A temporary table has no other readers, and its rows are gone with
+    /// the end of the transaction that deleted them.
+    pub fn removable_before(&self, temporary: bool) -> u64 {
+        let own = self.xid.map_or_else(|| self.engine.peek_next_txn_id(), |x| x.0);
+        if temporary {
+            return own;
+        }
+        let sessions = self.engine.sessions().all();
+        let others = sessions.iter().filter(|s| s.id != self.session.id && s.branch == self.branch && s.database_oid == self.database);
+        others.filter_map(|s| s.oldest_needed_xid()).fold(own.min(self.xid_snapshot().xmin), u64::min)
+    }
+
+    /// The entries of `index` of rows that transactions with a lower id deleted are marked: a scan passes over
+    /// them ([`Txn::mark_dead_entries`]).
+    pub fn dead_entries_marked_before(&self, index: Oid) -> u64 {
+        let marks = self.engine.dead_entry_marks.lock().unwrap_or_else(|e| e.into_inner());
+        marks.get(&(self.branch, self.database, index)).copied().unwrap_or(0)
+    }
+
+    /// A scan has seen every entry of `index` and marks those of rows that transactions before `xid` deleted
+    /// (PG `_bt_killitems`). A mark is a hint: it takes effect at once, for every session, and is not stored.
+    /// Returns whether that is later than the mark before it.
+    pub fn mark_dead_entries(&self, index: Oid, xid: u64) -> bool {
+        const LIMIT: usize = 1 << 16;
+        let mut marks = self.engine.dead_entry_marks.lock().unwrap_or_else(|e| e.into_inner());
+        if marks.len() >= LIMIT {
+            marks.clear();
+        }
+        let mark = marks.entry((self.branch, self.database, index)).or_insert(0);
+        let later = xid > *mark;
+        *mark = xid.max(*mark);
+        later
+    }
+
+    /// The ids in flight for a reader of the data as of `seen`.
+    fn current_xids(&self, seen: CommitSeq) -> XidSnapshot {
         let next = self.engine.peek_next_txn_id();
         let others = self
             .engine
@@ -696,7 +806,12 @@ impl Txn {
             .all()
             .iter()
             .filter(|s| s.id != self.session.id)
-            .filter_map(|s| s.activity().backend_xid.map(|x| x.0))
+            .filter_map(|s| {
+                let activity = s.activity();
+                // A commit publishes its head before it clears the id.
+                let finished = activity.xid_commit_seq.is_some_and(|seq| seq <= seen);
+                activity.backend_xid.filter(|_| !finished).map(|x| x.0)
+            })
             .collect();
         XidSnapshot::new(self.xid.map(|x| x.0), others, next)
     }
@@ -709,16 +824,18 @@ impl Txn {
         self.check_not_failed()?;
         self.end_passing_statement();
         if self.isolation.uses_statement_snapshot() || self.snapshot.is_none() {
-            let take = || {
-                let head = fresh_head(self)?;
-                Ok(TxnSnapshot { tree: head.tree, shared: head.shared, commit_seq: head.snapshot.commit_seq(), later: None })
+            let mut xids = None;
+            let mut take = || {
+                let (snapshot, in_flight) = self.paired_snapshot(&mut || {})?;
+                xids = Some(in_flight);
+                Ok(snapshot)
             };
             let keeps = !self.isolation.uses_statement_snapshot();
             if keeps {
                 self.engine.storage_changes.add_reader(self.id, CommitSeq(0));
             }
             let snapshot = if self.isolation == IsolationLevel::Serializable {
-                self.engine.ssi().begin(self, take)?
+                self.engine.ssi().begin(self, &mut take)?
             } else {
                 take()?
             };
@@ -726,8 +843,8 @@ impl Txn {
                 self.engine.storage_changes.add_reader(self.id, snapshot.commit_seq);
             }
             self.snapshot = Some(snapshot);
+            self.xid_snapshot = xids;
             self.publish_snapshot();
-            self.xid_snapshot = Some(self.current_xids());
         } else {
             self.renew_catalog()?;
         }
@@ -910,10 +1027,44 @@ impl Txn {
         if self.snapshot.is_none() {
             return Ok(());
         }
-        let head = fresh_head(self)?;
-        self.snapshot = Some(TxnSnapshot { tree: head.tree, shared: head.shared, commit_seq: head.snapshot.commit_seq(), later: None });
-        self.xid_snapshot = Some(self.current_xids());
+        let (snapshot, xids) = self.paired_snapshot(&mut || {})?;
+        self.snapshot = Some(snapshot);
+        self.xid_snapshot = Some(xids);
         Ok(())
+    }
+
+    /// Start of a statement run by a routine that is not read-only: under READ COMMITTED it reads what is
+    /// committed now (PG `_SPI_execute_plan` takes a snapshot for each). Returns the snapshot of the calling
+    /// statement for [`Txn::pop_statement_snapshot`], `None` when that one is still the latest.
+    pub fn push_statement_snapshot(&mut self) -> Result<Option<OuterSnapshot>> {
+        self.check_not_failed()?;
+        if !self.isolation.uses_statement_snapshot() || self.snapshot.is_none() {
+            return Ok(None);
+        }
+        let head = fresh_head(self)?;
+        let seq = head.snapshot.commit_seq();
+        if self.snapshot.as_ref().is_some_and(|s| s.commit_seq == seq) {
+            return Ok(None);
+        }
+        // What the session publishes stays the calling statement's snapshot, which is the older one.
+        let (latest, xids) = self.paired_snapshot(&mut || {})?;
+        let outer = self.snapshot.replace(latest);
+        let outer_xids = self.xid_snapshot.replace(xids);
+        Ok(outer.map(|snapshot| OuterSnapshot { txn: self.id, snapshot, xids: outer_xids }))
+    }
+
+    /// The statement [`Txn::push_statement_snapshot`] started is over. Nothing goes back once the routine has
+    /// ended the transaction the snapshot belonged to.
+    pub fn pop_statement_snapshot(&mut self, outer: OuterSnapshot) {
+        if outer.txn == self.id && self.snapshot.is_some() {
+            self.snapshot = Some(outer.snapshot);
+            self.xid_snapshot = outer.xids;
+        }
+    }
+
+    /// How many writes this transaction has made so far, rolled-back ones included.
+    pub fn writes_so_far(&self) -> u64 {
+        self.overlay.writes
     }
 
     /// Whether the rows of `relid` in this transaction's snapshot are those of the latest commit.
@@ -1106,11 +1257,13 @@ impl Txn {
     /// `backend_xid = None`. Sequence state is not touched (non-transactional).
     pub fn rollback(mut self) -> Result<()> {
         crate::ssi::finish_txn(&self, false);
+        self.record_rolled_back();
         let res = self.release_all();
         self.session.update_activity(|a| {
             a.xact_start_us = None;
             a.txn = None;
             a.backend_xid = None;
+            a.xid_commit_seq = None;
             a.wait = None;
         });
         res
@@ -1133,6 +1286,7 @@ impl Txn {
             self.engine.exported.forget(self.id);
         }
         let res = self.engine.locks().release_txn(self.session.id, self.id);
+        self.engine.sessions().reopen(self.id);
         self.finished = true;
         res
     }
@@ -1179,6 +1333,7 @@ impl Drop for Txn {
     fn drop(&mut self) {
         if !self.finished {
             crate::ssi::finish_txn(&*self, false);
+            self.record_rolled_back();
             let _ = self.release_all();
         }
     }
@@ -1201,5 +1356,38 @@ mod tests {
         for l in [IsolationLevel::ReadCommitted, IsolationLevel::RepeatableRead, IsolationLevel::Serializable] {
             assert_eq!(IsolationLevel::parse(l.as_pg_str()).unwrap(), l);
         }
+    }
+}
+
+#[cfg(test)]
+mod paired_snapshot_tests {
+    use super::*;
+    use crate::options::{EngineOptions, SessionRequest};
+    use pgarbor_storage::MemVfs;
+
+    #[test]
+    fn a_commit_while_the_snapshot_is_taken_is_in_the_data_and_not_in_flight() {
+        let opts = EngineOptions { vfs: Some(Arc::new(MemVfs::new())), ..EngineOptions::default() };
+        let engine = Engine::create("xid-test.pga".as_ref(), &opts).unwrap();
+        let writer_session = engine.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let reader_session = engine.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let mut writer = engine.begin(&writer_session, &TxnOptions::default()).unwrap();
+        writer.overlay.put(b"a", b"1").unwrap();
+        writer.request_xid();
+        let xid = writer.id.0;
+        let reader = engine.begin(&reader_session, &TxnOptions::default()).unwrap();
+
+        let mut writer = Some(writer);
+        let (data, xids) = reader
+            .paired_snapshot(&mut || {
+                if let Some(writer) = writer.take() {
+                    writer.commit().unwrap();
+                }
+            })
+            .unwrap();
+
+        assert!(writer.is_none());
+        assert_eq!(data.commit_seq, engine.container().snapshot().commit_seq());
+        assert!(xid < xids.xmax && !xids.running.contains(&xid), "{xids:?}");
     }
 }

@@ -44,7 +44,7 @@
 use pgarbor_common::{PgError, Result};
 use pgarbor_sql::ir::{BoundExpr, ExprKind, FrameBound, OpRef, OuterRef, SubLink, SubLinkKind, SubPlanRef};
 use pgarbor_types::catalog_data::Volatility;
-use pgarbor_types::compare::{has_equality_key, is_orderable};
+use pgarbor_types::compare::{is_hashable, is_orderable};
 use pgarbor_types::{oids, TypeId};
 
 use crate::context::{PlannerState, OUTER_AGG_RT};
@@ -85,7 +85,7 @@ pub fn process_sublinks_over(st: &mut PlannerState, vars: &[BoundExpr], e: Bound
     }
     let BoundExpr { kind, ty, collation } = process_parts_over(st, vars, e)?;
     match kind {
-        ExprKind::SubLink(sl) => make_subplan(st, *sl, ty),
+        ExprKind::SubLink(sl) => Ok(make_subplan(st, *sl, ty)?.keep_collation(collation)),
         kind => Ok(BoundExpr { kind, ty, collation }),
     }
 }
@@ -113,9 +113,9 @@ pub fn compute_keys<'k>(st: &mut PlannerState, child: PlanNode, keys: impl Itera
     }
     let mut out = child.out.clone();
     out.extend(vars[child.vars.len()..].iter().map(|v| OutCol { name: "?column?".to_string(), ty: v.ty }));
-    let (mut est, ordering, level) = (child.est, child.ordering.clone(), child.level);
+    let (mut est, ordering, level) = (child.est, child.ordering.clone(), child.vars_level());
     est.total_cost += crate::cost::projection_cost(st, &exprs, est.rows);
-    let mut node = st.new_node(NodeKind::Project(Box::new(ProjectNode { input: child, exprs })), out);
+    let mut node = st.new_node(NodeKind::Project(Box::new(ProjectNode::new(child, exprs))), out);
     (node.vars, node.est, node.ordering, node.level) = (vars, est, ordering, level);
     Ok(node)
 }
@@ -239,7 +239,7 @@ fn hash_ok(st: &PlannerState, test: Option<&BoundExpr>, ops: &[OpRef], root: &Pl
         if left.ty.oid != col.ty.oid || left.ty.oid == oids::RECORD {
             return Ok(false);
         }
-        if !is_orderable(st.ctx.env, left.ty)? || !has_equality_key(st.ctx.env, left.ty)? {
+        if !is_orderable(st.ctx.env, left.ty)? || !is_hashable(st.ctx.env, left.ty)? {
             return Ok(false);
         }
     }
@@ -407,6 +407,12 @@ fn visit_kind_exprs_mut(kind: &mut NodeKind, f: &mut dyn FnMut(&mut BoundExpr) -
             if let Some(r) = &mut n.bounds.upper {
                 f(&mut r.value)?;
             }
+            if let Some(m) = &mut n.method {
+                for value in m.values_mut() {
+                    f(value)?;
+                }
+                visit_vec(&mut m.order_by, f)?;
+            }
             visit_vec(&mut n.index_cond, f)?;
             visit_opt(&mut n.filter, f)?;
         }
@@ -563,7 +569,12 @@ fn visit_kind_exprs_mut(kind: &mut NodeKind, f: &mut dyn FnMut(&mut BoundExpr) -
         }
         NodeKind::Memoize(n) => visit_vec(&mut n.keys, f)?,
         // Nodes whose only children are plan nodes (no expressions of their own).
-        NodeKind::Distinct(_) | NodeKind::SetOp(_) | NodeKind::Append(_) | NodeKind::Materialize(_) | NodeKind::LockRows(_) => {}
+        NodeKind::Append(n) => {
+            if let Some(prune) = &mut n.prune {
+                prune.each_expr_mut(&mut |e| f(e))?;
+            }
+        }
+        NodeKind::Distinct(_) | NodeKind::SetOp(_) | NodeKind::Materialize(_) | NodeKind::LockRows(_) => {}
     }
     Ok(())
 }
@@ -588,7 +599,7 @@ mod tests {
 
     fn result_node(exprs: Vec<BoundExpr>) -> PlanNode {
         let out: Vec<OutCol> = exprs.iter().map(|_| OutCol { name: "c".to_string(), ty: INT4 }).collect();
-        PlanNode::new(NodeKind::Result(ResultNode { exprs, one_time_filter: None }), out)
+        PlanNode::new(NodeKind::Result(ResultNode { exprs, one_time_filter: None, unscanned: Vec::new() }), out)
     }
 
     fn result_exprs(node: &PlanNode) -> Vec<BoundExpr> {
@@ -763,6 +774,20 @@ mod tests {
         assert_eq!(st.subplans.len(), 1);
         assert!(st.subplans[0].is_initplan);
         assert!(sp.args.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn sub_plan_keeps_the_collation_of_the_sub_link() -> PgResult<()> {
+        let env = two_tables()?;
+        let q = bind_query(&env, "select (select max(d) from u)")?;
+        let link = q.as_select().and_then(|s| s.target_list.first().map(|t| t.expr.clone()));
+        let Some(link) = link else { return Err(PgError::internal("test query has no target")) };
+        let ctx = plan_ctx(&env);
+        let mut st = PlannerState::new(&ctx);
+        let out = process_sublinks(&mut st, link.collated(950))?;
+        assert!(matches!(out.kind, ExprKind::SubPlan(_)));
+        assert_eq!(out.collation, 950);
         Ok(())
     }
 

@@ -21,6 +21,7 @@ use super::expr::BoundExpr;
 use super::query::{BoundCte, BoundQuery, FromItem, OutputColumn, RangeEntry, TargetEntry};
 use pgarbor_catalog::ddl::alter_column::{ColumnAttribute, ReplicaIdentitySetting};
 use pgarbor_catalog::ddl::drop_stmt::{DropKind, DropTarget};
+use pgarbor_catalog::ddl::ext_spec::QName;
 use pgarbor_catalog::ddl::function::FunctionChanges;
 use pgarbor_catalog::ddl::spec::*;
 use pgarbor_catalog::ddl::tablespace::MovedKind;
@@ -523,6 +524,8 @@ pub enum AlterTableCmd {
     ReplicaIdentity(ReplicaIdentitySetting),
     /// `INHERIT parent` / `NO INHERIT parent`: `add_inherit` / `drop_inherit`.
     Inherit { parent: Oid, inherit: bool },
+    /// `OF type` (the composite type) / `NOT OF`: `set_of_type`.
+    OfType(Option<Oid>),
     /// `DETACH PARTITION`: `detach_partition(relation, partition)`.
     DetachPartition { partition: Oid, mode: DetachMode },
     /// `set_row_security(table, enable, force)`.
@@ -531,6 +534,8 @@ pub enum AlterTableCmd {
     ClusterOn { index: Option<Oid> },
     /// `ENABLE [REPLICA|ALWAYS] TRIGGER` / `DISABLE TRIGGER`: `set_trigger_enabled`.
     EnableTrigger { which: TriggerSelector, mode: TriggerEnabled },
+    /// `ENABLE [REPLICA|ALWAYS] RULE name` / `DISABLE RULE name`: `set_rule_enabled` (PG `EnableDisableRule`).
+    SetRuleEnabled { name: String, mode: TriggerEnabled },
 }
 
 /// `ALTER TABLE`/`VIEW`/`MATERIALIZED VIEW`/`TYPE (composite)` with a command list.
@@ -761,6 +766,9 @@ pub struct BoundCreateFunction {
     /// The user function that is the validator of the routine's language: called with the routine's OID
     /// once the routine exists. Builtin validators have already run in the binder.
     pub validator: Option<Oid>,
+    /// The undefined return type, named as written: the executor creates its shell type first and puts that
+    /// OID in `function.ret` (PG `compute_return_type`). `function.ret` is 0 until then.
+    pub new_shell_return: Option<QName>,
 }
 
 /// One `SET` / `RESET` clause of a routine, or one stored for a role or a database. Applying it needs the session settings (current values,
@@ -783,6 +791,8 @@ pub struct BoundDrop {
     pub targets: Vec<DropTarget>,
     pub if_exists: bool,
     pub cascade: bool,
+    /// `DROP INDEX CONCURRENTLY`; the session sets it (the binder never sees the keyword).
+    pub concurrently: bool,
 }
 
 /// CREATE DATABASE (PGArbor databases are catalog rows; a single container hosts `postgres`).
@@ -1005,6 +1015,13 @@ pub enum ExplainSerialize {
     Binary,
 }
 
+/// How the query of an explained `DECLARE` is planned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CursorPlan {
+    /// `SCROLL` was given: the plan must be able to go backwards.
+    pub scroll: bool,
+}
+
 /// EXPLAIN options (PG defaults: COSTS on, others off).
 // CONTRACT
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1023,12 +1040,15 @@ pub struct ExplainOptions {
     /// The first `$n` the explained statement mentions (number, position), unless GENERIC_PLAN was
     /// given: the session refuses it when no value was bound for it.
     pub unbound_param: Option<(u32, Option<u32>)>,
+    /// The statement is `DECLARE CURSOR`; what is explained is its query.
+    pub cursor: Option<CursorPlan>,
 }
 
 impl Default for ExplainOptions {
     fn default() -> ExplainOptions {
         ExplainOptions {
             unbound_param: None,
+            cursor: None,
             analyze: false,
             verbose: false,
             costs: true,
@@ -1193,6 +1213,8 @@ pub struct BoundVacuum {
     pub truncate: Option<bool>,
     /// `INDEX_CLEANUP`; `None` = as the table's `vacuum_index_cleanup` says, else automatic.
     pub index_cleanup: Option<IndexCleanup>,
+    /// `PARALLEL n` worker count (0 when not given; PG `VacuumParams.nworkers`).
+    pub parallel_workers: i64,
     /// `VERBOSE`: the current database name, which the `vacuuming` line of each table shows.
     pub verbose: Option<String>,
     /// Empty = every table the role may maintain.

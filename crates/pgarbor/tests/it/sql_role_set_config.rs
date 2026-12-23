@@ -184,3 +184,24 @@ fn a_setting_stored_under_a_parameter_grant_outlives_the_grant() {
         assert_eq!(shown(&db), value, "{place}");
     }
 }
+
+#[test]
+fn reset_role_in_a_routine_returns_to_the_stored_role() {
+    let (db, mut admin) = setup();
+    execute(&mut admin, "CREATE ROLE other; GRANT other TO low");
+    execute(&mut admin, "CREATE FUNCTION pl() RETURNS text LANGUAGE plpgsql AS $$ BEGIN RESET ROLE; RETURN current_user; END $$");
+    execute(&mut admin, "CREATE FUNCTION sq() RETURNS text LANGUAGE sql AS $$ RESET ROLE; SELECT current_user::text $$");
+    execute(&mut admin, "ALTER ROLE low SET role = 'mem'");
+    let mut s = session(&db, "low");
+    for function in ["pl", "sq"] {
+        execute(&mut s, "SET ROLE other");
+        assert_eq!(text(&mut s, &format!("SELECT {function}()")), "mem");
+        assert_eq!(text(&mut s, WHO), "mem mem");
+    }
+    execute(&mut s, "SET ROLE NONE");
+    assert_eq!(text(&mut s, "SELECT pl()"), "mem");
+    // As for a RESET ROLE statement, the login's role needs no new permission.
+    execute(&mut admin, "REVOKE mem FROM low");
+    execute(&mut s, "SET ROLE NONE");
+    assert_eq!(text(&mut s, "SELECT pl()"), "mem");
+}

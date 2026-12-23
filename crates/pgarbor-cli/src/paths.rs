@@ -135,6 +135,12 @@ pub fn bind_branch(db: &Database, target: &Target) -> CliResult<String> {
     select_branch(&db.list_branches(false)?, target.requested_name(), handle.as_ref().map(|(id, hint)| (id.as_str(), *hint)))
 }
 
+/// The "did you mean" hint for an unknown branch name, on a terminal only: plain output keeps the
+/// error as the engine reports it. `error` is the failure from opening the branch.
+pub fn terminal_branch_hint(db: &Database, error: CliError) -> CliError {
+    if crate::suggest::stderr_extras() { crate::cmd::branch::hints::explain_branch_error(error, db, false) } else { error }
+}
+
 /// A branch bound by identity, with the name it had at that moment.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BoundBranch {
@@ -145,7 +151,7 @@ pub struct BoundBranch {
 /// [`bind_branch`] for a listener, which outlives the name: the branch must exist and is bound by id.
 pub fn bind_listener_branch(db: &Database, target: &Target) -> CliResult<BoundBranch> {
     let name = bind_branch(db, target)?;
-    find_active(&db.list_branches(false)?, &name)
+    find_active(&db.list_branches(false)?, &name).map_err(|e| terminal_branch_hint(db, e))
 }
 
 /// The active branch called `name`.

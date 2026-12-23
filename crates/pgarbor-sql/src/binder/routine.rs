@@ -21,6 +21,7 @@ use std::sync::Arc;
 use pgarbor_catalog::ddl::function::output_row;
 use pgarbor_catalog::acl::RoleGraph;
 use pgarbor_catalog::builtin::PLPGSQL_VALIDATOR;
+use pgarbor_catalog::ddl::ext_spec::QName;
 use pgarbor_catalog::ext::LanguageEngine;
 use pgarbor_catalog::model::{ArgMode, FuncArg, FuncKind, FuncVolatility, Function, Language};
 use pgarbor_catalog::search_path::SearchPathItem;
@@ -34,8 +35,9 @@ use pgarbor_types::resolve::polymorphic::undetermined_result_detail;
 use pgarbor_types::TypeId;
 use sqlparser::ast::DataType;
 
-use super::coerce::coerce_to_specific;
+use super::coerce::{coerce_to_specific, try_coerce};
 use super::context::{BindContext, Binder, BoundArg, ExprCtx};
+use super::ddl_ext::type_as_qname;
 use super::ddl_function::{check_plpgsql_body, invalid_fn_def, with_empty_scope, INVALID_FUNCTION_DEFINITION};
 use super::expr::bind_expr;
 use super::plhook::{bind_with_hook, is_analyzed, PlConflict, PlVarHook};
@@ -47,7 +49,7 @@ use crate::extra_stmt::{
     CreateRoutine, RoutineBody, RoutineOption, RoutineOptionKind, RoutineParam, RoutineParamMode, RoutineReturns,
     RoutineSetting, RoutineStmt, RoutineString,
 };
-use crate::ir::{BoundCreateFunction, BoundExpr, BoundStatement, ConfigChange, ExprKind, QueryBody, TargetEntry};
+use crate::ir::{BoundCreateFunction, BoundExpr, BoundStatement, CoercionForm, ConfigChange, ExprKind, QueryBody, TargetEntry};
 use crate::nesting;
 use crate::parser::{parse, parse_routine_body, RawStatement};
 use crate::source::SourceMap;
@@ -87,6 +89,9 @@ impl PlVarHook for SqlFunctionHook {
     }
     fn conflict(&self) -> PlConflict {
         PlConflict::UseColumn
+    }
+    fn composite_params(&self) -> bool {
+        true
     }
     fn param_count(&self) -> Option<u32> {
         Some(self.types.len() as u32)
@@ -469,7 +474,7 @@ fn interpret_params(
             param.default = Some(with_empty_scope(b, |b| {
                 // A name is looked up, and not found, where a column default refuses it (PG `transformColumnRef`).
                 let bound = bind_expr(b, e, ExprCtx { columns_ok: true, ..ExprCtx::column_default() })?;
-                let bound = coerce_to_specific(b, &BoundArg::new(bound, pos), TypeId::of(ty), "DEFAULT")?;
+                let bound = default_for_parameter(b, bound, ty, pos)?;
                 store_expr(b, &bound, None, &|_| None)
             })?);
             have_defaults = true;
@@ -486,33 +491,82 @@ fn interpret_params(
     Ok((out, required))
 }
 
-/// `(result type, returns a set)`.
-fn result_type(b: &mut Binder<'_>, cr: &CreateRoutine, required: Option<Oid>, lang: Oid) -> Result<(Oid, bool)> {
+/// The default of a parameter of type `ty`: assigned to that type, or for a polymorphic one kept as
+/// written when the pseudo-type accepts it (PG `coerce_type`).
+fn default_for_parameter(b: &mut Binder<'_>, bound: BoundExpr, ty: Oid, pos: Option<u32>) -> Result<BoundExpr> {
+    if pgarbor_types::registry::is_polymorphic(ty)
+        && (bound.ty.oid == oids::UNKNOWN
+            || pgarbor_types::resolve::polymorphic::check_generic_type_consistency(b.env, &[bound.ty.oid], &[ty])?)
+    {
+        return Ok(bound);
+    }
+    coerce_to_specific(b, &BoundArg::new(bound, pos), TypeId::of(ty), "DEFAULT")
+}
+
+/// `(result type, returns a set, shell type to create first)`. The last is set when the result type is
+/// undefined: the executor creates the shell and stores its OID in place of the 0 returned here.
+fn result_type(
+    b: &mut Binder<'_>,
+    cr: &CreateRoutine,
+    required: Option<Oid>,
+    lang: Oid,
+) -> Result<(Oid, bool, Option<QName>)> {
     match (&cr.returns, required) {
         (Some(RoutineReturns::Type { data_type, setof }), _) => {
             // PG `compute_return_type`.
-            let ret = lookup_data_type(b, data_type, None)
-                .map_err(|mut e| {
+            let ret = match lookup_data_type(b, data_type, None) {
+                Ok(r) => r.id.oid,
+                Err(e) if required.is_none() && matches!(lang, LANG_INTERNAL | LANG_C) && is_undefined_type(&e) => {
+                    return shell_return_type(b, data_type, *setof);
+                }
+                Err(mut e) => {
                     e.position = None;
-                    e
-                })?
-                .id
-                .oid;
+                    return Err(e);
+                }
+            };
             check_shell(b, ret, data_type, lang, ShellSide::Return, None)?;
             match required {
                 Some(req) if req != ret => Err(invalid_fn_def(format!(
                     "function result type must be {} because of OUT parameters",
                     b.type_name(TypeId::of(req))
                 ))),
-                _ => Ok((ret, *setof)),
+                _ => Ok((ret, *setof, None)),
             }
         }
         // One column gives its type, several a record; both were computed from the parameter list.
-        (Some(RoutineReturns::Table(_)), Some(ty)) => Ok((ty, true)),
-        (None, Some(ty)) => Ok((ty, false)),
-        (None, None) if cr.is_procedure => Ok((oids::VOID, false)),
+        (Some(RoutineReturns::Table(_)), Some(ty)) => Ok((ty, true, None)),
+        (None, Some(ty)) => Ok((ty, false, None)),
+        (None, None) if cr.is_procedure => Ok((oids::VOID, false, None)),
         (_, None) => Err(invalid_fn_def("function result type must be specified")),
     }
+}
+
+/// `type "x" does not exist` from a type lookup (not a missing schema).
+fn is_undefined_type(e: &PgError) -> bool {
+    e.sqlstate == SqlState::UNDEFINED_OBJECT && e.message.starts_with("type \"")
+}
+
+/// PG `compute_return_type` for an undefined name in a C or internal function: a NOTICE and a shell type
+/// to be created by the executor. A type modifier is refused, as PG does.
+fn shell_return_type(b: &mut Binder<'_>, dt: &DataType, setof: bool) -> Result<(Oid, bool, Option<QName>)> {
+    if let DataType::Custom(_, mods) = dt {
+        if !mods.is_empty() {
+            let mut e = PgError::new(
+                SqlState::SYNTAX_ERROR,
+                format!("type modifier cannot be specified for shell type \"{}\"", type_name_text(dt)),
+            );
+            e.position = None;
+            return Err(e);
+        }
+    }
+    let Some(qn) = type_as_qname(b, dt) else {
+        return Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("type \"{}\" does not exist", type_name_text(dt))));
+    };
+    let mut notice = PgError::notice(format!("type \"{}\" is not yet defined", type_name_text(dt)));
+    notice.sqlstate = SqlState::UNDEFINED_OBJECT;
+    notice.detail = Some("Creating a shell type definition.".to_string());
+    b.notice(notice);
+    Ok((0, setof, Some(qn)))
 }
 
 /// PG `check_valid_polymorphic_signature` (ProcedureCreate): a polymorphic result type needs an input
@@ -643,7 +697,7 @@ pub fn bind_create_routine(b: &mut Binder<'_>, cr: &CreateRoutine) -> Result<Bou
     let mut written: Vec<(&RoutineParam, ArgMode)> = cr.params.iter().map(|p| (p, mode_of(p.mode))).collect();
     written.extend(table_columns.iter().map(|c| (c, ArgMode::Table)));
     let (params, required) = interpret_params(b, &written, cr.is_procedure, lang.oid)?;
-    let (ret, retset) = result_type(b, cr, required, lang.oid)?;
+    let (ret, retset, new_shell_return) = result_type(b, cr, required, lang.oid)?;
 
     let mut function = Function {
         oid: 0,
@@ -735,9 +789,13 @@ pub fn bind_create_routine(b: &mut Binder<'_>, cr: &CreateRoutine) -> Result<Bou
         check_replace(env, old, &Function { kind: new_kind, ..function.clone() })?;
     }
     if attrs.window {
-        // Only a C function can use the window-function API. Reported after ProcedureCreate's checks, so a
-        // WINDOW definition that PG refuses for other reasons (such as a changed routine kind) keeps PG's error.
-        return Err(PgError::unimplemented("SQL-37", "user-defined window functions (WINDOW)"));
+        // Only a compiled function can use the window-function API, and the only ones there are here are the
+        // built-in ones under another declaration. Reported after ProcedureCreate's checks, so a WINDOW definition
+        // that PG refuses for other reasons (such as a changed routine kind) keeps PG's error.
+        if lang.oid != LANG_INTERNAL || !function.body.starts_with("window_") {
+            return Err(PgError::unimplemented("SQL-37", "user-defined window functions (WINDOW)"));
+        }
+        function.kind = FuncKind::Window;
     }
     match body_env(b.env, &config, analyzed.is_some())? {
         Some(env) => validate_in(b, &env, &function, &lang, source.as_ref())?,
@@ -749,6 +807,7 @@ pub fn bind_create_routine(b: &mut Binder<'_>, cr: &CreateRoutine) -> Result<Bou
         or_replace: cr.or_replace,
         config,
         validator,
+        new_shell_return,
     })))
 }
 
@@ -1013,7 +1072,38 @@ pub(super) fn bind_called_statement(
     if out.depends_on_role {
         b.depends_on_role.set(true);
     }
-    Ok(out.statement)
+    let mut statement = out.statement;
+    // The stored text keeps the body as written; only the bound form that runs is coerced.
+    if !storing {
+        coerce_anonymous_row_result(b, f, &mut statement)?;
+    }
+    Ok(statement)
+}
+
+/// PG `check_sql_fn_retval` on a final `SELECT ROW(...)` whose one column is an anonymous record: the
+/// row takes the declared composite type field by field, as `coerce_to_target_type` gives it, so that
+/// each field keeps its own type. Without it the value would reach the result with no field types.
+fn coerce_anonymous_row_result(b: &mut Binder<'_>, f: &Function, stmt: &mut BoundStatement) -> Result<()> {
+    if f.ret == oids::RECORD || pgarbor_types::registry::type_info(b.env, f.ret)?.typtype != b'c' {
+        return Ok(());
+    }
+    let BoundStatement::Query(q) = stmt else { return Ok(()) };
+    let QueryBody::Select(s) = &mut q.body else { return Ok(()) };
+    let mut visible = s.target_list.iter_mut().filter(|t| !t.junk);
+    let (Some(entry), None) = (visible.next(), visible.next()) else { return Ok(()) };
+    if entry.expr.ty.oid != oids::RECORD || !matches!(entry.expr.kind, ExprKind::Row(_)) {
+        return Ok(());
+    }
+    let target = TypeId::of(f.ret);
+    let arg = BoundArg::new(entry.expr.clone(), None);
+    let Some(coerced) = try_coerce(b, &arg, target, CastContext::Assignment, CoercionForm::Implicit)? else {
+        return Ok(());
+    };
+    entry.expr = coerced;
+    if let [column] = q.output.as_mut_slice() {
+        column.ty = target;
+    }
+    Ok(())
 }
 
 /// The stored body of `f` after a rename: bound with the old names and printed with the current ones.
@@ -1027,7 +1117,7 @@ pub(crate) fn reprint_body(b: &mut Binder<'_>, new: &CatalogEnv, f: &Function, b
     for w in written {
         stmts.push((bind_body_statement(b, f, &w.to_raw(&source), true)?, w.is_return));
     }
-    deparse_routine_body(new, atomic, &stmts)
+    deparse_routine_body(new, &b.ctx.io_config, atomic, &stmts)
 }
 
 /// PG `check_sql_fn_statements`.
@@ -1081,7 +1171,7 @@ fn standard_body(b: &mut Binder<'_>, f: &mut Function, body: &RoutineBody) -> Re
         }
         stmts.push((bound, w.is_return));
     }
-    let sql = nesting::readable(deparse_routine_body(b.env, atomic, &stmts)?, parse_routine_body)?;
+    let sql = nesting::readable(deparse_routine_body(b.env, &b.ctx.io_config, atomic, &stmts)?, parse_routine_body)?;
     let mut depends_on = Vec::new();
     let mut casts = Vec::new();
     let mut xml = Vec::new();
@@ -1114,6 +1204,7 @@ impl RoutineStmt {
             view_trailer: None,
             table_layout: None,
             schema_elements: Vec::new(),
+            explained_cursor: None,
             overriding: self.overriding,
             cte_overriding: self.cte_overriding.clone(),
             byte_start: self.byte_start,

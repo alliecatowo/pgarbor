@@ -232,6 +232,8 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
                         continue;
                     }
                     let last = row_sources.get(number).copied().unwrap_or(a);
+                    // PG plans every item's sub-select, also one whose row another item replaces.
+                    let own = if std::ptr::eq(a, last) { None } else { Some(plan_row_source(st, a)?) };
                     let row = match planned_rows.get(number).cloned().flatten() {
                         Some(row) => row,
                         None => plan_row_source(st, last)?,
@@ -240,11 +242,8 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
                         *slot = Some(row.clone());
                     }
                     number += 1;
-                    if reads_last_row(a, last, &row, number)? {
-                        pairs.extend(assign_fields(a, &row));
-                    } else {
-                        pairs.extend(lower_assignment(st, target, a)?);
-                    }
+                    let whole = if reads_last_row(a, last, &row, number)? { &row } else { own.as_ref().unwrap_or(&row) };
+                    pairs.extend(assign_fields(a, whole));
                 }
                 let mut mapped = Vec::with_capacity(pairs.len());
                 for (attnum, e) in pairs {
@@ -334,10 +333,11 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
     let (returning, out) = lower_returning(st, &m.returning, &rows, &ret_map)?;
 
     let table = table_ref(target, &target_alias(&m.range_table, m.target_rt, &target.name));
-    crate::inherit::name_only_member(&mut input, &table);
+    let mut members = Vec::new();
+    crate::inherit::changed_members(st, &input, m.target_rt, &mut members);
     let node = ModifyTableNode {
         op: ModifyOp::Merge,
-        target: ModifyTarget { table, meta: target.clone(), checks: target_checks(target)?, wco: crate::build_dml::target_wco(st, target)? },
+        target: ModifyTarget { table, rt: m.target_rt, members, meta: target.clone(), checks: target_checks(target)?, wco: crate::build_dml::target_wco(st, target)? },
         input,
         rowid_slot: Some(rowid_slot),
         insert: None,

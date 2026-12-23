@@ -6,7 +6,7 @@ use pgarbor_types::{oids, Datum, TypeId};
 use super::expr::{expr, operand, own_paren, simple_quote_literal, type_display_name, Parent};
 use super::DeparseCtx;
 use crate::ir::{
-    BoundExpr, ExprKind, IsJsonExpr, IsJsonKind, JsonBehavior, JsonCtorExpr, JsonCtorKind, JsonTableColumn, JsonTableExpr,
+    BoundExpr, ExprKind, IsJsonExpr, IsJsonKind, JsonAgg, JsonBehavior, JsonCtorExpr, JsonCtorKind, JsonTableColumn, JsonTableExpr,
     JsonTableLevel, JsonWrapper, SqlJsonExpr, SqlJsonOp,
 };
 
@@ -132,38 +132,79 @@ pub(super) fn is_json(ctx: &DeparseCtx, e: &IsJsonExpr, out: &mut String) -> Res
     Ok(())
 }
 
-pub(super) fn constructor(ctx: &DeparseCtx, e: &JsonCtorExpr, ty: TypeId, out: &mut String) -> Result<()> {
-    if e.kind == JsonCtorKind::Encode && e.absent_on_null {
-        if let Some(ExprKind::JsonCtor(inner)) = e.args.first().map(|a| &a.kind) {
-            return constructor(ctx, inner, ty, out);
-        }
+/// The clauses that follow the arguments of `JSON_ARRAYAGG` and `JSON_OBJECTAGG`.
+pub(super) fn aggregate_clauses(ctx: &DeparseCtx, json: JsonAgg, out: &mut String) -> Result<()> {
+    if json.object && json.absent_on_null {
+        out.push_str(" ABSENT ON NULL");
     }
-    let (head, tail) = match e.kind {
-        JsonCtorKind::Object => ("JSON_OBJECT(", ""),
-        JsonCtorKind::Array | JsonCtorKind::ArrayQuery => ("JSON_ARRAY(", ""),
-        JsonCtorKind::UniqueKeys => ("JSON(", " WITH UNIQUE KEYS)"),
-        JsonCtorKind::Encode => ("JSON_SERIALIZE(", " RETURNING bytea)"),
-        JsonCtorKind::Decode => ("JSON(", " FORMAT JSON ENCODING UTF8)"),
+    if !json.object && !json.absent_on_null {
+        out.push_str(" NULL ON NULL");
+    }
+    if json.unique_keys {
+        out.push_str(" WITH UNIQUE KEYS");
+    }
+    out.push_str(" RETURNING ");
+    out.push_str(&type_display_name(ctx, json.returning)?);
+    Ok(())
+}
+
+pub(super) fn constructor(ctx: &DeparseCtx, e: &JsonCtorExpr, ty: TypeId, out: &mut String) -> Result<()> {
+    let head = match e.kind {
+        JsonCtorKind::Object => "JSON_OBJECT(",
+        JsonCtorKind::Array => "JSON_ARRAY(",
+        JsonCtorKind::Parse => "JSON(",
+        JsonCtorKind::Scalar => "JSON_SCALAR(",
+        JsonCtorKind::Serialize => "JSON_SERIALIZE(",
+        JsonCtorKind::Format { explicit, encoding } => {
+            if let Some(a) = e.args.first() {
+                expr(ctx, a, out)?;
+            }
+            if explicit {
+                out.push_str(if encoding { " FORMAT JSON ENCODING UTF8" } else { " FORMAT JSON" });
+            }
+            return Ok(());
+        }
+        JsonCtorKind::Encode | JsonCtorKind::Output => {
+            let Some(a) = e.args.first() else { return Err(PgError::internal("a conversion without its value")) };
+            // The conversion belongs to the constructor under it, which shows the final type.
+            let mut found: Option<&BoundExpr> = None;
+            a.walk(&mut |x| {
+                let is_constructor = match &x.kind {
+                    ExprKind::JsonCtor(j) => !matches!(j.kind, JsonCtorKind::Encode | JsonCtorKind::Output),
+                    ExprKind::Aggref(a) => a.json.is_some(),
+                    ExprKind::WindowFunc(w) => w.json.is_some(),
+                    _ => false,
+                };
+                if is_constructor && found.is_none() {
+                    found = Some(x);
+                }
+                found.is_none()
+            });
+            return match found {
+                // An aggregate carries its `RETURNING` type itself.
+                Some(x) if !matches!(x.kind, ExprKind::JsonCtor(_)) => expr(ctx, x, out),
+                Some(x) => {
+                    let mut x = x.clone();
+                    x.ty = ty;
+                    expr(ctx, &x, out)
+                }
+                None => expr(ctx, a, out),
+            };
+        }
     };
     out.push_str(head);
-    if e.kind == JsonCtorKind::ArrayQuery {
-        let mut array = String::new();
-        if let Some(a) = e.args.first() {
-            expr(ctx, a, &mut array)?;
+    for (i, a) in e.args.iter().enumerate() {
+        if i > 0 {
+            out.push_str(if e.kind == JsonCtorKind::Object && i % 2 == 1 { " : " } else { ", " });
         }
-        let inner = array.strip_prefix("ARRAY(").and_then(|s| s.strip_suffix(')'));
-        out.push_str(inner.ok_or_else(|| PgError::internal("JSON_ARRAY query without its sublink"))?);
-    } else {
-        for (i, a) in e.args.iter().enumerate() {
-            if i > 0 {
-                out.push_str(if e.kind == JsonCtorKind::Object && i % 2 == 1 { " : " } else { ", " });
+        match &a.kind {
+            // PG leaves an untyped key literal unlabelled.
+            ExprKind::Const(d) if a.ty.oid == oids::UNKNOWN => {
+                let text = super::expr::deparse_const(ctx, d, a.ty)?;
+                out.push_str(text.strip_suffix("::unknown").unwrap_or(&text));
             }
-            expr(ctx, a, out)?;
+            _ => expr(ctx, a, out)?,
         }
-    }
-    if !tail.is_empty() {
-        out.push_str(tail);
-        return Ok(());
     }
     if e.kind == JsonCtorKind::Object && e.absent_on_null {
         out.push_str(" ABSENT ON NULL");
@@ -171,11 +212,13 @@ pub(super) fn constructor(ctx: &DeparseCtx, e: &JsonCtorExpr, ty: TypeId, out: &
     if e.kind == JsonCtorKind::Array && !e.absent_on_null {
         out.push_str(" NULL ON NULL");
     }
-    if e.kind == JsonCtorKind::Object && e.unique_keys {
+    if e.unique_keys {
         out.push_str(" WITH UNIQUE KEYS");
     }
-    out.push_str(" RETURNING ");
-    out.push_str(&type_display_name(ctx, ty)?);
+    if !matches!(e.kind, JsonCtorKind::Parse | JsonCtorKind::Scalar) {
+        out.push_str(" RETURNING ");
+        out.push_str(&type_display_name(ctx, ty)?);
+    }
     out.push(')');
     Ok(())
 }

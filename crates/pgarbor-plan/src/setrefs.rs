@@ -401,7 +401,7 @@ fn grouping_expr(args: Vec<usize>, ctx: &Ctx<'_>) -> Result<BoundExpr> {
         GroupingMode::Absent => Err(PgError::internal("GROUPING is not allowed in this context")),
         GroupingMode::Zero => Ok(BoundExpr::constant(Datum::Int4(0), TypeId::INT4)),
         GroupingMode::Slot(slot) => Ok(BoundExpr::new(
-            ExprKind::Grouping(Box::new(GroupingExpr { args, mask_slot: Some(slot) })),
+            ExprKind::Grouping(Box::new(GroupingExpr { args, mask_slot: Some(slot), levels_up: 0 })),
             TypeId::INT4,
         )),
     }
@@ -466,6 +466,12 @@ pub(crate) fn for_each_expr_mut(kind: &mut NodeKind, f: &mut ExprFn<'_>) -> Resu
             }
             if let Some(r) = n.bounds.upper.as_mut() {
                 f(&mut r.value, Scope::NoRow)?;
+            }
+            if let Some(m) = &mut n.method {
+                for value in m.values_mut() {
+                    f(value, Scope::NoRow)?;
+                }
+                each_vec(&mut m.order_by, Scope::Own, f)?;
             }
             each_vec(&mut n.index_cond, Scope::Own, f)?;
             each_opt(&mut n.filter, Scope::Own, f)?;
@@ -565,9 +571,13 @@ pub(crate) fn for_each_expr_mut(kind: &mut NodeKind, f: &mut ExprFn<'_>) -> Resu
         NodeKind::Memoize(n) => each_vec(&mut n.keys, Scope::NoRow, f)?,
         NodeKind::Distinct(_)
         | NodeKind::SetOp(_)
-        | NodeKind::Append(_)
         | NodeKind::Materialize(_)
         | NodeKind::LockRows(_) => {}
+        NodeKind::Append(n) => {
+            if let Some(prune) = &mut n.prune {
+                prune.each_expr_mut(&mut |e| f(e, Scope::NoRow))?;
+            }
+        }
         NodeKind::ModifyTable(n) => {
             // INSERT defaults/generated/ON CONFLICT and CHECK/RETURNING are pre-rewritten by the planner
             // to `InputRef` over the new row (build_dml.rs), so they are translated with no input row.
@@ -638,13 +648,20 @@ pub(crate) fn note_function_deps(plan: &mut Plan) {
         }
     }
     let mut called = Vec::new();
+    // A `regclass` constant names its relation: `nextval('s')` must look the name up again once
+    // that relation is gone.
+    let mut named = Vec::new();
     while let Some(node) = nodes.pop() {
         let mut exprs = Vec::new();
         collect_exprs(&node.kind, &mut exprs);
         for e in exprs {
             e.walk(&mut |x: &BoundExpr| {
-                if let ExprKind::FuncCall(f) = &x.kind {
-                    called.push(f.func);
+                match &x.kind {
+                    ExprKind::FuncCall(f) => called.push(f.func),
+                    ExprKind::Const(Datum::Oid(relation)) if x.ty.oid == pgarbor_types::oids::REGCLASS => {
+                        named.push(*relation)
+                    }
+                    _ => {}
                 }
                 true
             });
@@ -654,6 +671,12 @@ pub(crate) fn note_function_deps(plan: &mut Plan) {
     for f in called {
         if !plan.deps.functions.contains(&f) {
             plan.deps.functions.push(f);
+        }
+    }
+    // PG also depends on the views a query names, whose definitions the plan has in place.
+    for relation in named.into_iter().chain(plan.view_access.iter().map(|v| v.view)) {
+        if !plan.deps.relations.contains(&relation) {
+            plan.deps.relations.push(relation);
         }
     }
 }
@@ -683,6 +706,7 @@ pub(crate) fn collect_exprs<'a>(kind: &'a NodeKind, out: &mut Vec<&'a BoundExpr>
             if let Some(r) = &n.bounds.upper {
                 out.push(&r.value);
             }
+            out.extend(n.method.iter().flat_map(|m| m.values().chain(&m.order_by)));
             out.extend(n.index_cond.iter());
             out.extend(n.filter.iter());
         }
@@ -778,9 +802,13 @@ pub(crate) fn collect_exprs<'a>(kind: &'a NodeKind, out: &mut Vec<&'a BoundExpr>
         NodeKind::Memoize(n) => out.extend(n.keys.iter()),
         NodeKind::Distinct(_)
         | NodeKind::SetOp(_)
-        | NodeKind::Append(_)
         | NodeKind::Materialize(_)
         | NodeKind::LockRows(_) => {}
+        NodeKind::Append(n) => {
+            if let Some(prune) = &n.prune {
+                prune.exprs(out);
+            }
+        }
         NodeKind::ModifyTable(n) => {
             if let Some(ins) = &n.insert {
                 for (_, e) in &ins.defaults {
@@ -976,6 +1004,8 @@ fn fix_root(node: &mut PlanNode) -> Result<()> {
 /// pass-through projections of sub-query boundaries).
 fn is_identity_project(node: &PlanNode) -> bool {
     match &node.kind {
+        // EXPLAIN shows a node for it.
+        NodeKind::Project(p) if p.shown.is_some() => false,
         NodeKind::Project(p) => {
             p.exprs.len() == p.input.width()
                 && p.exprs.iter().enumerate().all(|(i, e)| matches!(&e.kind, ExprKind::InputRef(j) if *j as usize == i))
@@ -989,7 +1019,7 @@ fn elide_identity_project(node: &mut PlanNode) {
     if !is_identity_project(node) {
         return;
     }
-    let placeholder = PlanNode::new(NodeKind::Append(AppendNode { children: Vec::new() }), Vec::new());
+    let placeholder = PlanNode::new(NodeKind::Append(AppendNode { children: Vec::new(), rels: Vec::new(), prune: None, removed: 0 }), Vec::new());
     let old = std::mem::replace(node, placeholder);
     let PlanNode { kind, out, est, props, vars, ordering, level } = old;
     match kind {
@@ -1086,7 +1116,7 @@ mod tests {
     }
 
     fn project(input: PlanNode, exprs: Vec<BoundExpr>, out: Vec<OutCol>) -> PlanNode {
-        PlanNode::new(NodeKind::Project(Box::new(ProjectNode { input, exprs })), out)
+        PlanNode::new(NodeKind::Project(Box::new(ProjectNode::new(input, exprs))), out)
     }
 
     fn plan_of(root: PlanNode) -> Plan {
@@ -1101,6 +1131,7 @@ mod tests {
             depends_on_role: false,
             deps: PlanDeps::default(),
             unscanned: Vec::new(),
+            partitioned: Vec::new(),
             catalog_version: CatalogVersion::default(),
         }
     }
@@ -1119,6 +1150,7 @@ mod tests {
                 star: false,
                 variadic: false,
                 levels_up: 0,
+                json: None,
             })),
             TypeId::INT8,
         )
@@ -1222,7 +1254,7 @@ mod tests {
         );
         agg.vars = vec![col(1, 1), agg_expr.clone()];
         let grouping = BoundExpr::new(
-            ExprKind::Grouping(Box::new(GroupingExpr { args: vec![0], mask_slot: None })),
+            ExprKind::Grouping(Box::new(GroupingExpr { args: vec![0], mask_slot: None, levels_up: 0 })),
             TypeId::INT4,
         );
         let root = project(agg, vec![agg_expr.clone(), grouping], outs(2));
@@ -1234,7 +1266,7 @@ mod tests {
         assert_eq!(p.exprs[0].kind, ExprKind::InputRef(1));
         assert_eq!(
             p.exprs[1].kind,
-            ExprKind::Grouping(Box::new(GroupingExpr { args: vec![0], mask_slot: Some(2) }))
+            ExprKind::Grouping(Box::new(GroupingExpr { args: vec![0], mask_slot: Some(2), levels_up: 0 }))
         );
         let NodeKind::Aggregate(a) = &p.input.kind else {
             panic!("input is not an aggregate");
@@ -1274,6 +1306,7 @@ mod tests {
                 distinct: false,
                 filter: None,
                 ignore_nulls: false,
+                json: None,
                 window: 0,
             })),
             TypeId::INT8,

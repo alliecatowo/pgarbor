@@ -27,6 +27,7 @@ use crate::snapshot::CatalogSnapshot;
 use crate::txn::CatalogTxn;
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
 use pgarbor_types::text::collate::TextCollation;
+use pgarbor_types::Datum;
 use pgarbor_types::text::encoding::is_supported_server_encoding;
 use pgarbor_types::text::icu_rules::{self, RuleCheck};
 
@@ -77,7 +78,7 @@ pub fn check_database_size_access(snap: &CatalogSnapshot, database: Oid, role: O
     }
 }
 
-pub(super) fn check_database_create(snap: &CatalogSnapshot, graph: &RoleGraph, database: Oid, role: Oid) -> Result<()> {
+pub(crate) fn check_database_create(snap: &CatalogSnapshot, graph: &RoleGraph, database: Oid, role: Oid) -> Result<()> {
     let db = snap.database(database).ok_or_else(|| crate::errors::cache_lookup_failed("database", database))?;
     let acl = effective_acl(AclObject::Database, db.owner, db.acl.as_ref())?;
     if has_privilege(graph, role, db.owner, &acl, acl_mode::CREATE)? {
@@ -667,6 +668,19 @@ impl<'a> CatalogTxn<'a> {
         if oid == 5 {
             return Err(PgError::unimplemented("BS-6", "DROP DATABASE of the branch's primary database"));
         }
+        let subscriptions = snap.subscriptions().into_iter().filter(|s| s.database == oid).count();
+        if subscriptions > 0 {
+            let detail = if subscriptions == 1 {
+                "There is 1 subscription.".to_string()
+            } else {
+                format!("There are {subscriptions} subscriptions.")
+            };
+            return Err(PgError::new(
+                SqlState(*b"55006"),
+                format!("database \"{name}\" is being used by logical replication subscription"),
+            )
+            .with_detail(detail));
+        }
         let comments: Vec<DescriptionKey> =
             self.data.descriptions.keys().filter(|k| k.classoid == 1262 && k.objoid == oid).copied().collect();
         for key in comments {
@@ -818,6 +832,22 @@ impl<'a> CatalogTxn<'a> {
             d.tablespace = tablespace;
             Ok(())
         })
+    }
+
+    /// A superuser's `UPDATE pg_database SET datacl`. `false` when the database is gone.
+    pub fn set_database_acl(&mut self, oid: Oid, value: &Datum) -> Result<bool> {
+        let acl = crate::sysfuncs::introspect::acl_from_datum(&self.env()?, value)?;
+        if !self.data.databases.contains_key(&oid) {
+            if self.snapshot()?.database(oid).is_some() {
+                return Err(PgError::unimplemented("CAT-09", "updating a built-in template database"));
+            }
+            return Ok(false);
+        }
+        self.update_database(oid, |d| {
+            d.acl = acl;
+            Ok(())
+        })?;
+        Ok(true)
     }
 
     /// ALTER DATABASE ... ALLOW_CONNECTIONS / CONNECTION LIMIT / IS_TEMPLATE.

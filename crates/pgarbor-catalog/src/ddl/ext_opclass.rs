@@ -801,16 +801,8 @@ impl<'a> CatalogTxn<'a> {
     /// DROP OPERATOR FAMILY / CLASS.
     pub fn drop_opclasses(&mut self, is_family: bool, if_exists: bool, names: &[QName], method: &str, cascade: bool) -> Result<()> {
         let env = self.env()?;
-        let am = match env.access_method_oid(method) {
-            Some(a) => a,
-            None => {
-                if if_exists {
-                    self.notice(PgError::notice(format!("access method \"{method}\" does not exist, skipping")));
-                    return Ok(());
-                }
-                return Err(access_method_does_not_exist(method));
-            }
-        };
+        // IF EXISTS does not cover the access method (PG `get_object_address_opcf`).
+        let am = env.access_method_oid(method).ok_or_else(|| access_method_does_not_exist(method))?;
         let word = if is_family { "operator family" } else { "operator class" };
         let mut targets = Vec::new();
         for n in names {

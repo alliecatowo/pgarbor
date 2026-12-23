@@ -192,6 +192,8 @@ pub fn owner_of(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Oid> {
         | ObjClass::Statistic
         | ObjClass::Language
         | ObjClass::EventTrigger
+        | ObjClass::Publication
+        | ObjClass::Subscription
         | ObjClass::ForeignDataWrapper
         | ObjClass::ForeignServer
         | ObjClass::TsConfig
@@ -266,6 +268,8 @@ fn word_and_name(env: &CatalogEnv, addr: &ObjectAddress) -> Result<(&'static str
         | ObjClass::Statistic
         | ObjClass::Language
         | ObjClass::EventTrigger
+        | ObjClass::Publication
+        | ObjClass::Subscription
         | ObjClass::ForeignDataWrapper
         | ObjClass::ForeignServer
         | ObjClass::TsConfig
@@ -320,6 +324,10 @@ fn class_word(class: ObjClass) -> &'static str {
         ObjClass::Conversion => "conversion",
         ObjClass::TsConfig => "text search configuration",
         ObjClass::EventTrigger => "event trigger",
+        ObjClass::Publication => "publication",
+        ObjClass::PublicationRel => "publication relation",
+        ObjClass::PublicationNamespace => "publication namespace",
+        ObjClass::Subscription => "subscription",
         ObjClass::Statistic => "statistics object",
         ObjClass::TsDictionary => "text search dictionary",
         ObjClass::Transform => "transform",

@@ -220,7 +220,11 @@ impl<'a> CatalogTxn<'a> {
 
         let (mut len, mut byval, mut align, mut store) = (-1i16, false, b'i', b'p');
         if let Some(d) = option("like") {
-            let like = resolve_tn(&env, &def_typename(d)?.0)?;
+            // PG points an unknown LIKE type at the type name in the statement.
+            let like = resolve_tn(&env, &def_typename(d)?.0).map_err(|mut e| {
+                e.position = d.arg_pos;
+                e
+            })?;
             let info = env.type_info(like).ok_or_else(|| errors::cache_lookup_failed("type", like))?;
             (len, byval, align, store) = (info.len, info.byval, info.align, info.storage);
         }

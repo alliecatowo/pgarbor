@@ -28,6 +28,7 @@
 //! `commands/view.c`, `commands/matview.c` (`ExecRefreshMatView`), `commands/typecmds.c`,
 //! `commands/functioncmds.c`, `commands/user.c`, `commands/comment.c`, `catalog/aclchk.c`.
 use pgarbor_catalog::ddl::spec::{
+    SelfGrant,
     CreateCompositeSpec, CreateDomainSpec, CreateEnumSpec, CreateRoleSpec, CreateSequenceSpec, DefaultPrivilegesSpec, GrantSpec, GrantTarget, IndexSpec,
     MembershipOption, MembershipSpec,
 };
@@ -202,7 +203,7 @@ pub fn exec_create_index(cx: &mut ExecContext, spec: &IndexSpec) -> Result<ExecR
     if !concurrently {
         cx.txn.ensure_rewrite_snapshot(&[spec.table])?;
     }
-    crate::after::check_no_pending_events(cx, cx.se.env.snapshot(), spec.table, "CREATE INDEX")?;
+    crate::after::check_not_in_use(cx, cx.se.env.snapshot(), spec.table, "CREATE INDEX")?;
     if concurrently {
         return crate::concurrent_index::create(cx, spec);
     }
@@ -268,6 +269,9 @@ pub fn exec_create_function(cx: &mut ExecContext, f: &BoundCreateFunction) -> Re
     }
     let mut made = 0;
     let result = ddl_command(cx, function_tag(&function.kind), |ddl| {
+        if let Some(shell) = &f.new_shell_return {
+            function.ret = ddl.create_return_shell(shell)?;
+        }
         made = ddl.create_function(&function, f.or_replace)?;
         Ok(made)
     })?;
@@ -278,6 +282,24 @@ pub fn exec_create_function(cx: &mut ExecContext, f: &BoundCreateFunction) -> Re
         crate::plfunc::validate_function(cx, validator, made)?;
     }
     Ok(result)
+}
+
+/// PG `check_default_text_search_config` at CREATE FUNCTION (`PGC_S_TEST`): a configuration that does not exist
+/// is a NOTICE and the value is stored as written. With `check_function_bodies` on, the SET is validated for real
+/// and the statement fails. `Ok(None)`: not this case, the ordinary setting check applies.
+fn unknown_text_search_config(cx: &ExecContext, name: &str, values: &[String]) -> Result<Option<String>> {
+    let ([value], true) = (values, name.eq_ignore_ascii_case("default_text_search_config")) else { return Ok(None) };
+    if cx.se.env.ts_config_setting(value).is_ok() {
+        return Ok(None);
+    }
+    cx.notice(
+        PgError::new(SqlState::UNDEFINED_OBJECT, format!("text search configuration \"{value}\" does not exist"))
+            .with_severity(Severity::Notice),
+    );
+    if cx.se.env.check_function_bodies() {
+        cx.se.env.ts_config_setting(value)?;
+    }
+    Ok(Some(format!("default_text_search_config={value}")))
 }
 
 /// PG `check_role` and `check_session_authorization` for a setting that is only stored: the role may be made or
@@ -340,7 +362,10 @@ pub(crate) fn routine_config(cx: &ExecContext, mut config: Vec<String>, changes:
     for change in changes {
         match change {
             ConfigChange::Set { name, values } => {
-                let entry = cx.se.guc.routine_setting(name, values)?;
+                let entry = match unknown_text_search_config(cx, name, values)? {
+                    Some(entry) => entry,
+                    None => cx.se.guc.routine_setting(name, values)?,
+                };
                 notice_unusable_role(cx, &entry)?;
                 put(&mut config, entry);
             }
@@ -368,7 +393,15 @@ pub(crate) fn routine_config(cx: &ExecContext, mut config: Vec<String>, changes:
 pub fn exec_create_role(cx: &mut ExecContext, spec: &CreateRoleSpec) -> Result<ExecResult> {
     let mut spec = spec.clone();
     let role_name = spec.name.clone();
-    spec.password = spec.password.take().map(|p| crate::role_password::encrypt_password_for(&cx.se, &p, &role_name));
+    if let Some(p) = &mut spec.password {
+        *p = crate::role_password::encrypt_password_for(cx, p, &role_name)?;
+    }
+    let self_grant = cx.se.guc.get("createrole_self_grant").unwrap_or_default();
+    let self_grant = pgarbor_catalog::search_path::split_identifier_string(&self_grant).unwrap_or_default();
+    let listed = |word: &str| self_grant.iter().any(|w| w.eq_ignore_ascii_case(word));
+    if listed("set") || listed("inherit") {
+        spec.self_grant = Some(SelfGrant { inherit: listed("inherit"), set: listed("set") });
+    }
     ddl_command(cx, "CREATE ROLE", |ddl| ddl.create_role(&spec))
 }
 
@@ -510,6 +543,7 @@ pub fn exec_refresh_matview(cx: &mut ExecContext, view: Oid, with_data: bool, co
     // The new contents are computed with the snapshot taken before any lock wait.
     cx.txn.pin_snapshot();
     lock_for_refresh(cx, view, with_data, concurrently)?;
+    crate::after::check_not_in_use(cx, cx.se.env.snapshot(), view, "REFRESH MATERIALIZED VIEW")?;
     let (_, outcome) = run_ddl(cx, |ddl| {
         if concurrently {
             // PG (`ExecRefreshMatView`): not-populated is checked first, then the option conflict (42601),
@@ -528,10 +562,14 @@ pub fn exec_refresh_matview(cx: &mut ExecContext, view: Oid, with_data: bool, co
         }
         ddl.refresh_matview(view, with_data)
     })?;
+    let mut built = Vec::new();
     for follow_up in &outcome.follow_ups {
         match follow_up {
             pgarbor_catalog::FollowUp::PopulateMatView { relation } if concurrently => {
                 crate::ctas::populate_matview_concurrently(cx, *relation)?;
+            }
+            pgarbor_catalog::FollowUp::PopulateMatView { relation } => {
+                built = crate::ctas::refresh_matview_data(cx, *relation)?;
             }
             other => run_followups(cx, std::slice::from_ref(other), None, &[])?,
         }
@@ -539,7 +577,7 @@ pub fn exec_refresh_matview(cx: &mut ExecContext, view: Oid, with_data: bool, co
     cx.txn.unpin_snapshot();
     // CONCURRENTLY changes rows in place; the plain form swaps in new storage.
     if !concurrently {
-        crate::analyze::sizes::record_refresh(cx, view)?;
+        crate::analyze::sizes::record_refresh(cx, view, &built)?;
     }
     Ok(ExecResult::command("REFRESH MATERIALIZED VIEW"))
 }

@@ -259,7 +259,7 @@ fn matview_kind_check(rel: &Relation) -> Result<()> {
 }
 
 /// PG `is_usable_unique_index`: unique, immediate, valid, no predicate, every key a plain column.
-fn is_usable_unique_index(ix: &Index) -> bool {
+pub fn is_usable_unique_index(ix: &Index) -> bool {
     ix.unique
         && ix.immediate
         && ix.valid
@@ -359,7 +359,7 @@ impl<'a> CatalogTxn<'a> {
 
         let kind = if spec.materialized { RelKind::MatView } else { RelKind::View };
         let relation = Relation { filenode: 0,
-    had_subclass: false, had_index: false, had_trigger: false, system_acls: Vec::new(),
+    detach_pending: false, had_subclass: false, had_index: false, had_trigger: false, system_acls: Vec::new(),
             oid,
             name: spec.name.clone(),
             namespace: spec.namespace,
@@ -502,12 +502,8 @@ impl<'a> CatalogTxn<'a> {
 
         let mut entries = existing_entries(&rel.options);
         for name in reset {
-            match name.as_str() {
-                "security_barrier" | "security_invoker" | "check_option" => {
-                    entries.retain(|(n, _)| n.as_str() != name.as_str());
-                }
-                _ => return Err(errors::unrecognized_parameter(name)),
-            }
+            // PostgreSQL does not check the names it takes out.
+            entries.retain(|(n, _)| n.as_str() != name.as_str());
         }
         for (n, v) in parse_view_options(set)? {
             upsert(&mut entries, n, v);

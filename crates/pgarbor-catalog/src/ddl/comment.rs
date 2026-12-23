@@ -135,10 +135,10 @@ impl<'a> CatalogTxn<'a> {
     pub fn description_key_for(addr: &ObjectAddress) -> Option<DescriptionKey> {
         let classoid = match addr.class {
             ObjClass::Relation | ObjClass::Type | ObjClass::Proc | ObjClass::Namespace | ObjClass::Constraint
-            | ObjClass::Role | ObjClass::Database | ObjClass::Trigger | ObjClass::EventTrigger
+            | ObjClass::Role | ObjClass::Database | ObjClass::Trigger | ObjClass::EventTrigger | ObjClass::Publication | ObjClass::Subscription
             | ObjClass::Conversion | ObjClass::Rewrite | ObjClass::Policy | ObjClass::AccessMethod
             | ObjClass::TsConfig | ObjClass::TsDictionary | ObjClass::Language | ObjClass::ForeignDataWrapper
-            | ObjClass::ForeignServer | ObjClass::Tablespace => addr.class.classid(),
+            | ObjClass::ForeignServer | ObjClass::Tablespace | ObjClass::Statistic => addr.class.classid(),
             _ => return None,
         };
         Some(DescriptionKey { objoid: addr.oid, classoid, objsubid: addr.sub_id })
@@ -268,9 +268,13 @@ impl<'a> CatalogTxn<'a> {
                     ExtObject::TsDict(d) => d.owner,
                     ExtObject::Language(l) => l.owner,
                     ExtObject::EventTrigger(t) => t.owner,
+                    ExtObject::Publication(p) => p.owner,
+                    ExtObject::Subscription(s) => s.owner,
                     ExtObject::ForeignDataWrapper(w) => w.owner,
                     ExtObject::ForeignServer(s) => s.owner,
-                    ExtObject::Aggregate(_)
+                    ExtObject::PublicationRel(_)
+                    | ExtObject::PublicationSchema(_)
+                    | ExtObject::Aggregate(_)
                     | ExtObject::Cast(_)
                     | ExtObject::Statistic(_)
                     | ExtObject::Transform(_)
@@ -309,6 +313,16 @@ impl<'a> CatalogTxn<'a> {
                 }
                 ExtObject::ForeignServer(server) => {
                     self.set_server_owner(server, new_owner)?;
+                    continue;
+                }
+                ExtObject::Publication(mut publication) => {
+                    self.set_publication_owner(&mut publication, new_owner)?;
+                    self.put_ext(ExtObject::Publication(publication))?;
+                    continue;
+                }
+                ExtObject::Subscription(mut subscription) => {
+                    self.set_subscription_owner(&mut subscription, new_owner)?;
+                    self.put_ext(ExtObject::Subscription(subscription))?;
                     continue;
                 }
                 ExtObject::Operator(_) => ObjClass::Operator,
@@ -359,7 +373,9 @@ impl<'a> CatalogTxn<'a> {
             for &role in roles {
                 for dep in depend::role_dependencies(snapshot, role)? {
                     let object = dep.object;
-                    if dep.kind != SharedDepKind::Owner || matches!(object.class, ObjClass::Database | ObjClass::Tablespace) {
+                    // Subscriptions, databases and tablespaces are shared objects, which stay (PG `shdepDropOwned`).
+                    let shared = matches!(object.class, ObjClass::Database | ObjClass::Tablespace | ObjClass::Subscription);
+                    if dep.kind != SharedDepKind::Owner || shared {
                         continue;
                     }
                     // PostgreSQL indexes have no pg_shdepend ownership entry. They are
@@ -367,6 +383,15 @@ impl<'a> CatalogTxn<'a> {
                     if object.class == ObjClass::Relation && snapshot.index(object.oid).is_some() {
                         continue;
                     }
+                    // A composite type's row goes with its relation: PG performDeletion of the pg_type
+                    // row finds the INTERNAL dependency on the relation and deletes that instead.
+                    let object = match object.class {
+                        ObjClass::Type => snapshot
+                            .user_relations()
+                            .find(|r| r.kind == RelKind::CompositeType && r.rowtype == object.oid)
+                            .map_or(object, |r| ObjectAddress::relation(r.oid)),
+                        _ => object,
+                    };
                     targets.insert(object.whole());
                 }
             }

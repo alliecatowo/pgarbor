@@ -42,6 +42,9 @@ use pgarbor_sql::ir::{
     RangeKind, SetOpKind,
 };
 use pgarbor_types::catalog_data::Volatility;
+use pgarbor_types::compare::is_hashable;
+use pgarbor_types::datum::TypeId;
+use pgarbor_types::oids;
 
 use crate::build;
 use crate::build_dml;
@@ -89,10 +92,28 @@ pub fn register_ctes(st: &mut PlannerState, ctes: &[BoundCte]) -> Result<()> {
             .checked_add(rank_before(&decs, i)?)
             .ok_or_else(|| PgError::internal("too many CTEs in one WITH list"))?;
         let def = plan_cte_body(st, cte, id)?;
+        // A WITH item inside a recursive term that reads the rows of the last step has other rows at each step.
+        let each_step = matches!(&def.body, CteBodyPlan::Query(n) if reads_worktable(n)?);
+        if each_step && !st.cte_binds.iter().any(|b| b.cte_id == id) {
+            st.cte_binds.push(CteBind { cte_id: id, params: Vec::new() });
+        }
         let slot = st.ctes.get_mut(id as usize).ok_or_else(|| PgError::internal("CTE slot was not reserved"))?;
         *slot = def;
     }
     Ok(())
+}
+
+fn reads_worktable(node: &PlanNode) -> Result<bool> {
+    pgarbor_common::stack::check()?;
+    if matches!(node.kind, NodeKind::WorkTableScan(_)) {
+        return Ok(true);
+    }
+    for child in node.children() {
+        if reads_worktable(child)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Leave the query level: pop the scope pushed by `register_ctes`. Returns its CTEs that read outer columns.
@@ -303,7 +324,22 @@ fn plan_recursive_body(st: &mut PlannerState, q: &BoundQuery) -> Result<CteBodyP
     };
     let non_recursive = planner::plan_query_node(st, &so.left)?;
     let recursive = planner::plan_query_node(st, &so.right)?;
+    if !so.all {
+        check_recursive_union(st, &so.types)?;
+    }
     Ok(CteBodyPlan::Recursive { non_recursive, recursive, union_all: so.all, collations: so.collations.clone() })
+}
+
+/// The rows of all iterations are told apart in one hash table (`generate_recursion_path`). Whether an anonymous
+/// record can be hashed shows with its fields (`makeSortGroupClauseForSetOp`).
+fn check_recursive_union(st: &PlannerState, types: &[TypeId]) -> Result<()> {
+    for &ty in types {
+        if !matches!(ty.oid, oids::RECORD | oids::RECORD_ARRAY) && !is_hashable(st.ctx.env, ty)? {
+            return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "could not implement recursive UNION")
+                .with_detail("All column datatypes must be hashable."));
+        }
+    }
+    Ok(())
 }
 
 /// Placeholder for a reserved slot until its body is planned.
@@ -311,7 +347,7 @@ fn placeholder(id: u32, name: &str) -> CteDef {
     CteDef {
         id,
         name: name.to_string(),
-        body: CteBodyPlan::Query(PlanNode::new(NodeKind::Append(AppendNode { children: Vec::new() }), Vec::new())),
+        body: CteBodyPlan::Query(PlanNode::new(NodeKind::Append(AppendNode { children: Vec::new(), rels: Vec::new(), prune: None, removed: 0 }), Vec::new())),
         columns: Vec::new(),
         materialize: true,
     }
@@ -574,6 +610,7 @@ mod tests {
     fn query_cte(ref_count: u32, materialized: Option<bool>) -> BoundCte {
         BoundCte {
             search_cycle: None,
+            aliases: 0,
             name: "c".to_string(),
             columns: Vec::<OutputColumn>::new(),
             body: CteBody::Query(std::sync::Arc::new(empty_query())),

@@ -25,6 +25,11 @@ pub fn outside_transaction_block(command: &str) -> PgError {
     PgError::new(SqlState::NO_ACTIVE_SQL_TRANSACTION, format!("{command} can only be used in transaction blocks"))
 }
 
+/// 25001 `<command> cannot run inside a subtransaction` (xact.c PreventInTransactionBlock).
+pub fn cannot_run_in_subtransaction(command: &str) -> PgError {
+    PgError::new(SqlState::ACTIVE_SQL_TRANSACTION, format!("{command} cannot run inside a subtransaction"))
+}
+
 /// 3B001 `savepoint "<name>" does not exist` (xact.c ReleaseSavepoint/RollbackToSavepoint).
 pub fn savepoint_does_not_exist(name: &str) -> PgError {
     PgError::new(INVALID_SAVEPOINT_SPECIFICATION, format!("savepoint \"{name}\" does not exist"))

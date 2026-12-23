@@ -10,22 +10,20 @@
 //!   (NULL handling still by `nulls_first`); equal = neither `op(a,b)` nor `op(b,a)`. Text
 //!   is compared under the collation of the key expression.
 //! * [`sort_rows`]: sort `rows` in place with keys evaluated ONCE per row (decorate-sort-undecorate:
-//!   evaluate `keys[i].expr` over each row up front), STABLE (ties keep input order; PG does not
-//!   promise stability but determinism helps tests). Errors from comparisons propagate (collect the
-//!   first error in a cell and return it after sorting).
+//!   evaluate `keys[i].expr` over each row up front), with rows of equal keys in the order PostgreSQL's
+//!   own sort leaves them ([`tuple_sort`]). Errors from comparisons propagate.
 //! * [`TopN`]: bounded collection for `Sort { limit: Some(n) }`: keeps the best `n` rows by the keys
-//!   (binary heap or periodic truncation), `into_sorted()` returns them ordered; `n == 0` keeps nothing.
+//!   (the bounded heap of `tuplesort.c`), `into_sorted()` returns them ordered; `n == 0` keeps nothing.
 //! * [`row_key_bytes`]: `keycodec::encode_key_vec` over selected slots of a row with ascending
 //!   NULLS-equal semantics: equal SQL values (NULL = NULL) <=> equal bytes; used as hash keys by
 //!   DISTINCT, set operations, aggregation, hash join.
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_plan::plan::SortKeySpec;
 use pgarbor_sql::ir::{BoundExpr, OpRef};
-use pgarbor_types::compare::{cmp_sort, has_total_order, try_sort_by};
+use pgarbor_types::compare::cmp_sort;
 use pgarbor_types::keycodec::{encode_key_vec, KeyColumn};
 use pgarbor_types::text::collate::with_collation;
 use pgarbor_types::{Datum, TypeId};
-use std::cell::RefCell;
 use std::cmp::Ordering;
 
 use crate::eval::eval;
@@ -117,36 +115,133 @@ pub fn eval_keys(ex: &mut Executor, keys: &[SortKeyRt], row: &[Datum]) -> Result
     Ok(out)
 }
 
-/// Stable sort of keyed rows. The comparator stores the first error and reports Equal afterwards, so
-/// the sort finishes; the error is returned once the sort is done. The standard sort may panic when an
-/// order contradicts itself, so the keys whose order can do that use a merge sort of our own.
-fn sort_pairs(ex: &mut Executor, keys: &[SortKeyRt], pairs: &mut [KeyedRow]) -> Result<()> {
-    for key in keys {
-        if key.using_op.is_some() || !has_total_order(&ex.se().env, key.ty)? {
-            return try_sort_by(pairs, |x, y| compare_keys(&mut *ex, keys, &x.0, &y.0));
+/// The middle one of three positions by value; which one it is when values are equal matters.
+fn median_of_three<T>(items: &[T], at: [usize; 3], cmp: &mut impl FnMut(&T, &T) -> Result<Ordering>) -> Result<usize> {
+    let [a, b, c] = at;
+    Ok(if cmp(&items[a], &items[b])?.is_lt() {
+        if cmp(&items[b], &items[c])?.is_lt() {
+            b
+        } else if cmp(&items[a], &items[c])?.is_lt() {
+            c
+        } else {
+            a
         }
-    }
-    let first_err: RefCell<Option<PgError>> = RefCell::new(None);
-    pairs.sort_by(|x, y| {
-        let failed = first_err.borrow().is_some();
-        if failed {
-            return Ordering::Equal;
-        }
-        match compare_keys(&mut *ex, keys, &x.0, &y.0) {
-            Ok(o) => o,
-            Err(e) => {
-                *first_err.borrow_mut() = Some(e);
-                Ordering::Equal
-            }
-        }
-    });
-    match first_err.into_inner() {
-        Some(e) => Err(e),
-        None => Ok(()),
+    } else if cmp(&items[b], &items[c])?.is_gt() {
+        b
+    } else if cmp(&items[a], &items[c])?.is_lt() {
+        a
+    } else {
+        c
+    })
+}
+
+/// Swap the `n` items from `a` on with those from `b` on, first with first.
+fn swap_ranges<T>(items: &mut [T], a: usize, b: usize, n: usize) {
+    for i in 0..n {
+        items.swap(a + i, b + i);
     }
 }
 
-/// Stable in-memory sort (module docs). Keys are evaluated once per row; on error `rows` is left
+/// Sort in memory the way PostgreSQL's `tuplesort.c` does. SQL leaves the order of rows with equal keys
+/// open, but a user sees it (`ORDER BY` a column that repeats, `row_number()`, the frame of `ROWS`), so
+/// the sort takes the same steps as the quicksort of Bentley and McIlroy in `sort_template.h`:
+/// insertion sort below 7 items, nothing to do for sorted input, the pivot a median of 3 (of 9 above 40
+/// items), a partition in three parts. It is not stable. An order that contradicts itself gives some
+/// order; an error of the comparison ends the sort with the items in an unspecified order.
+pub(crate) fn tuple_sort<T>(items: &mut [T], cmp: &mut impl FnMut(&T, &T) -> Result<Ordering>) -> Result<()> {
+    let mut rest = items;
+    loop {
+        let n = rest.len();
+        if n < 7 {
+            for i in 1..n {
+                let mut at = i;
+                while at > 0 && cmp(&rest[at - 1], &rest[at])?.is_gt() {
+                    rest.swap(at, at - 1);
+                    at -= 1;
+                }
+            }
+            return Ok(());
+        }
+        let mut sorted = true;
+        for i in 1..n {
+            if cmp(&rest[i - 1], &rest[i])?.is_gt() {
+                sorted = false;
+                break;
+            }
+        }
+        if sorted {
+            return Ok(());
+        }
+        let mut pivot = n / 2;
+        if n > 7 {
+            let (mut low, mut high) = (0, n - 1);
+            if n > 40 {
+                let d = n / 8;
+                low = median_of_three(rest, [low, low + d, low + 2 * d], cmp)?;
+                pivot = median_of_three(rest, [pivot - d, pivot, pivot + d], cmp)?;
+                high = median_of_three(rest, [high - 2 * d, high - d, high], cmp)?;
+            }
+            pivot = median_of_three(rest, [low, pivot, high], cmp)?;
+        }
+        rest.swap(0, pivot);
+        // Items equal to the pivot gather at both ends: `..equal_low` and `equal_high..`. `low..high` is
+        // what is not looked at yet.
+        let (mut equal_low, mut low) = (1, 1);
+        let (mut high, mut equal_high) = (n, n);
+        loop {
+            while low < high {
+                match cmp(&rest[low], &rest[0])? {
+                    Ordering::Greater => break,
+                    Ordering::Equal => {
+                        rest.swap(equal_low, low);
+                        equal_low += 1;
+                    }
+                    Ordering::Less => {}
+                }
+                low += 1;
+            }
+            while low < high {
+                match cmp(&rest[high - 1], &rest[0])? {
+                    Ordering::Less => break,
+                    Ordering::Equal => {
+                        rest.swap(high - 1, equal_high - 1);
+                        equal_high -= 1;
+                    }
+                    Ordering::Greater => {}
+                }
+                high -= 1;
+            }
+            if low >= high {
+                break;
+            }
+            rest.swap(low, high - 1);
+            low += 1;
+            high -= 1;
+        }
+        let (less, greater) = (low - equal_low, equal_high - high);
+        let moved = equal_low.min(less);
+        swap_ranges(rest, 0, low - moved, moved);
+        let moved = greater.min(n - equal_high);
+        swap_ranges(rest, low, n - moved, moved);
+        // The shorter part recurses, so the stack stays shallow.
+        let (front, back) = rest.split_at_mut(n - greater);
+        let front = &mut front[..less];
+        let (short, long) = if less <= greater { (front, back) } else { (back, front) };
+        tuple_sort(short, cmp)?;
+        rest = long;
+    }
+}
+
+/// [`tuple_sort`] of rows with their keys.
+pub(crate) fn sort_pairs<R>(ex: &mut Executor, keys: &[SortKeyRt], pairs: &mut [(Vec<Datum>, R)]) -> Result<()> {
+    let mut ticks = 0;
+    tuple_sort(pairs, &mut |x: &(Vec<Datum>, R), y: &(Vec<Datum>, R)| {
+        ex.tick(&mut ticks)?;
+        compare_keys(&mut *ex, keys, &x.0, &y.0)
+    })
+}
+
+/// In-memory sort (module docs). Keys are evaluated once per row; on error `rows` is left
 /// holding the same rows (in unspecified order).
 pub fn sort_rows(ex: &mut Executor, keys: &[SortKeyRt], rows: &mut Vec<Row>) -> Result<()> {
     let mut key_vectors: Vec<Vec<Datum>> = Vec::with_capacity(rows.len());
@@ -167,37 +262,90 @@ pub struct TopN {
     pub limit: usize,
     /// `(evaluated key vector, row)` kept so far (unordered until `into_sorted`).
     pub items: Vec<(Vec<Datum>, Row)>,
+    /// `items` holds `limit` rows as a heap with the last of them in key order at the root.
+    heap: bool,
 }
 
 impl TopN {
     pub fn new(limit: usize) -> TopN {
-        TopN { limit, items: Vec::new() }
+        TopN { limit, items: Vec::new(), heap: false }
     }
 
-    /// Offer a row with its evaluated keys.
-    ///
-    /// The buffer is trimmed to the best `limit` rows whenever it reaches `2 * limit` entries. The trim
-    /// is a stable sort, and rows that arrived earlier stay ahead of later rows with equal keys, so the
-    /// result equals the first `limit` rows of a full stable sort.
+    /// Offer a row with its evaluated keys. As in `tuplesort.c` (the order of rows with equal keys
+    /// depends on it) the rows are only collected until there are more than `2 * limit`; from then on a
+    /// heap keeps the best `limit`.
     pub fn push(&mut self, ex: &mut Executor, keys: &[SortKeyRt], key_values: Vec<Datum>, row: Row) -> Result<()> {
         if self.limit == 0 {
             return Ok(());
         }
+        if self.heap {
+            return self.offer(ex, keys, (key_values, row));
+        }
         self.items.push((key_values, row));
-        if self.items.len() >= self.limit.saturating_mul(2) {
-            sort_pairs(ex, keys, &mut self.items)?;
-            self.items.truncate(self.limit);
+        if self.items.len() > self.limit.saturating_mul(2) {
+            let all = std::mem::take(&mut self.items);
+            self.heap = true;
+            for item in all {
+                self.offer(ex, keys, item)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Put a row into the heap, in the place of the last one when it is full.
+    fn offer(&mut self, ex: &mut Executor, keys: &[SortKeyRt], item: KeyedRow) -> Result<()> {
+        if self.items.len() < self.limit {
+            let mut at = self.items.len();
+            self.items.push(item);
+            while at > 0 {
+                let parent = (at - 1) / 2;
+                if compare_keys(ex, keys, &self.items[at].0, &self.items[parent].0)?.is_le() {
+                    break;
+                }
+                self.items.swap(at, parent);
+                at = parent;
+            }
+            return Ok(());
+        }
+        if compare_keys(ex, keys, &item.0, &self.items[0].0)?.is_lt() {
+            self.items[0] = item;
+            sift_down(ex, keys, &mut self.items)?;
         }
         Ok(())
     }
 
     /// The kept rows ordered by the keys.
     pub fn into_sorted(self, ex: &mut Executor, keys: &[SortKeyRt]) -> Result<Vec<Row>> {
-        let limit = self.limit;
         let mut items = self.items;
-        sort_pairs(ex, keys, &mut items)?;
-        items.truncate(limit);
+        if self.heap {
+            for end in (1..items.len()).rev() {
+                items.swap(0, end);
+                sift_down(ex, keys, &mut items[..end])?;
+            }
+        } else {
+            sort_pairs(ex, keys, &mut items)?;
+            items.truncate(self.limit);
+        }
         Ok(items.into_iter().map(|(_, row)| row).collect())
+    }
+}
+
+/// Move the root of a heap (see [`TopN`]) down to its place.
+fn sift_down(ex: &mut Executor, keys: &[SortKeyRt], heap: &mut [KeyedRow]) -> Result<()> {
+    let mut at = 0;
+    loop {
+        let mut child = 2 * at + 1;
+        if child >= heap.len() {
+            return Ok(());
+        }
+        if child + 1 < heap.len() && compare_keys(ex, keys, &heap[child].0, &heap[child + 1].0)?.is_lt() {
+            child += 1;
+        }
+        if compare_keys(ex, keys, &heap[at].0, &heap[child].0)?.is_ge() {
+            return Ok(());
+        }
+        heap.swap(at, child);
+        at = child;
     }
 }
 
@@ -309,6 +457,54 @@ mod tests {
             assert_eq!(tags(&pairs), vec![0, 1, 2]);
             Ok(())
         })
+    }
+
+    const EQUAL_KEYS: &[(i32, i32, &[i32])] = &[
+        (10, 3, &[0, 3, 6, 9, 4, 1, 7, 5, 8, 2]),
+        (
+            50,
+            4,
+            &[
+                4, 28, 24, 16, 48, 20, 40, 0, 8, 44, 36, 32, 12, 37, 1, 5, 9, 13, 17, 21, 25, 29, 33, 41, 45, 49, 26, 14, 2,
+                30, 46, 34, 10, 38, 6, 42, 18, 22, 43, 27, 39, 3, 47, 31, 11, 23, 19, 35, 15, 7,
+            ],
+        ),
+    ];
+    const TOP_4: &[i32] = &[0, 6, 3, 9];
+    const TOP_5: &[i32] = &[0, 3, 6, 9, 4];
+
+    /// The order PostgreSQL 18.6 gives `SELECT i FROM generate_series(0, n - 1) i ORDER BY i % m`.
+    #[test]
+    fn equal_keys_come_in_the_order_of_postgresql() -> Result<()> {
+        let keys = vec![key(TypeId::INT4, false, false)];
+        for (n, m, expected) in EQUAL_KEYS {
+            let values: Vec<Datum> = (0..*n).map(|i| Datum::Int4(i % m)).collect();
+            with_executor(|ex| {
+                let mut pairs = keyed(&values);
+                sort_pairs(ex, &keys, &mut pairs)?;
+                assert_eq!(tags(&pairs), *expected, "{n} rows");
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// `... ORDER BY i % 3 LIMIT 4` of 10 rows goes through the bounded heap, `LIMIT 5` does not.
+    #[test]
+    fn a_limit_keeps_the_rows_postgresql_keeps() -> Result<()> {
+        let keys = vec![key(TypeId::INT4, false, false)];
+        for (limit, expected) in [(4, TOP_4), (5, TOP_5)] {
+            with_executor(|ex| {
+                let mut top = TopN::new(limit);
+                for i in 0..10 {
+                    top.push(ex, &keys, vec![Datum::Int4(i % 3)], vec![Datum::Int4(i)])?;
+                }
+                let rows = top.into_sorted(ex, &keys)?;
+                assert_eq!(rows, expected.iter().map(|i| vec![Datum::Int4(*i)]).collect::<Vec<Row>>());
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     #[test]

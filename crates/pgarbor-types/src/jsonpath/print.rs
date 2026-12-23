@@ -199,7 +199,7 @@ fn step(out: &mut String, s: &Step) -> Result<()> {
                 }
                 Method::Datetime(Some(t)) => out.push_str(&escape_json(t)),
                 Method::Time(Some(p)) | Method::TimeTz(Some(p)) | Method::Timestamp(Some(p)) | Method::TimestampTz(Some(p)) => {
-                    out.push_str(&p.to_string());
+                    out.push_str(&format_numeric(p)?);
                 }
                 _ => {}
             }

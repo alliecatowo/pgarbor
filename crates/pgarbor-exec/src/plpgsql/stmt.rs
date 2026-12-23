@@ -102,13 +102,13 @@ impl Interp {
         let pid = cx.se.services.backend_pid();
         crate::large_object::begin_block(pid);
         cx.se.services.subtransaction_started();
-        crate::cursors::begin_level(pid, None);
+        crate::cursors::begin_level(cx.se.services.session_key(), None);
         cx.stmt.subxact_depth += 1;
         let body = self.exec_stmts(cx, &block.body);
         cx.stmt.subxact_depth -= 1;
         crate::large_object::end_block(pid, body.is_err());
         cx.se.services.subtransaction_ended(body.is_err());
-        crate::cursors::end_block(pid, body.is_err());
+        crate::cursors::end_block(cx.se.services.session_key(), body.is_err());
         match body {
             Ok(flow) => {
                 cx.txn.subxact_release(token)?;
@@ -147,32 +147,47 @@ impl Interp {
         }
     }
 
+    /// The error of a failed variable initialization, with its CONTEXT line (PG `exec_stmt_block`).
+    fn init_failed(&mut self, block_line: u32, e: PgError) -> PgError {
+        self.set_site(ErrSite::Stmt { line: block_line, what: "statement block" });
+        self.set_site(ErrSite::Text(format!("line {block_line} during statement block local variable initialization")));
+        e
+    }
+
     /// One declaration (PG `exec_stmt_block` variable initialization).
     fn declare(&mut self, cx: &mut ExecContext, d: &PlDecl, block_line: u32) -> Result<()> {
         match d {
             PlDecl::Var { name, constant, ty, not_null, default, .. } => {
                 let tid = self.resolve_type(cx, ty)?;
+                // PG evaluates the default before the variable's name is in scope, so `x int := x + 1`
+                // does not see the variable itself.
+                let init = match default {
+                    Some(def) => Some(self.eval_expr(cx, def, None).map_err(|e| self.init_failed(block_line, e))?),
+                    None => None,
+                };
                 let idx = self.declare_var(cx, name, tid, Datum::Null)?;
                 {
                     let mut vars = self.vars.borrow_mut();
                     vars[idx].not_null = *not_null;
                 }
-                if let Some(def) = default {
-                    let r = (|| -> Result<()> {
-                        let (v, t) = self.eval_expr(cx, def, None)?;
-                        // A NOT NULL default that evaluates to NULL.
-                        self.assign_var(cx, idx, v, t)
-                    })();
-                    if let Err(e) = r {
-                        self.set_site(ErrSite::Stmt { line: block_line, what: "statement block" });
-                        self.set_site(ErrSite::Text(format!("line {block_line} during statement block local variable initialization")));
-                        return Err(e);
-                    }
+                if let Some((v, t)) = init {
+                    // A NOT NULL default that evaluates to NULL.
+                    self.assign_var(cx, idx, v, t).map_err(|e| self.init_failed(block_line, e))?;
                 } else if tid.oid != oids::RECORD {
                     // Row variables start as a row of NULLs.
                     let fields = self.vars.borrow()[idx].rec_fields.clone();
                     if fields.is_some() {
                         self.vars.borrow_mut()[idx].value = Datum::Null;
+                    } else {
+                        // PG assigns NULL to every variable without a default, so a domain can reject it
+                        // (`does not allow null values`, a NOT NULL domain). The value is UNKNOWN, so no
+                        // coercion runs first.
+                        let r = plfunc::coerce_value(cx, Datum::Null, TypeId::of(oids::UNKNOWN), tid).map(|_| ());
+                        if let Err(e) = r {
+                            self.set_site(ErrSite::Stmt { line: block_line, what: "statement block" });
+                            self.set_site(ErrSite::Text(format!("line {block_line} during statement block local variable initialization")));
+                            return Err(e);
+                        }
                     }
                 }
                 self.vars.borrow_mut()[idx].constant = *constant;
@@ -329,17 +344,7 @@ impl Interp {
                 self.exec_fori(cx, label, var, *reverse, lower, upper, step.as_ref(), body)
             }
             PlStmtKind::ForQuery { label, targets, query, body } => {
-                // The loop's portal cannot be carried across a commit unless it is a SELECT that
-                // changes nothing (PG `PORTAL_ONE_SELECT`).
-                let writes = Cell::new(false);
-                let (text, args) = self.query_text(cx, query)?;
-                let portal = self.open_loop_portal(cx, text.clone())?;
-                let flow = self.run_query(cx, query, &text, &args, &|stmt| writes.set(modifies(stmt))).and_then(|rows| {
-                    self.flush_notices(cx);
-                    self.loop_over_portal(cx, label, targets, rows, writes.get(), body)
-                });
-                super::cursor::close_portal(cx, &portal);
-                flow
+                self.exec_for_query(cx, label, targets, query, body)
             }
             PlStmtKind::ForCursor { label, target, cursor, args, body } => {
                 self.exec_for_cursor(cx, label, target, cursor, args.as_ref(), body)
@@ -540,22 +545,6 @@ impl Interp {
         Ok(r)
     }
 
-    /// [`Self::loop_over_rows`] over a loop's portal. One that `writes` refuses COMMIT and ROLLBACK.
-    pub(super) fn loop_over_portal(&mut self, cx: &mut ExecContext, label: &Option<String>, targets: &[PlTarget], rows: SpiResult, writes: bool, body: &[PlStmt]) -> Result<Flow> {
-        cx.stmt.writable_loops += u32::from(writes);
-        let flow = self.loop_over_rows(cx, label, targets, rows, body);
-        cx.stmt.writable_loops -= u32::from(writes);
-        flow
-    }
-
-    /// Run a loop body over materialized rows (FOR over query).
-    pub fn loop_over_rows(&mut self, cx: &mut ExecContext, label: &Option<String>, targets: &[PlTarget], rows: SpiResult, body: &[PlStmt]) -> Result<Flow> {
-        let types: Vec<TypeId> = rows.columns.iter().map(|c| c.type_id).collect();
-        let names: Vec<String> = rows.columns.iter().map(|c| c.name.clone()).collect();
-        let mut rows = rows.rows.into_iter();
-        self.loop_over(cx, label, targets, &types, &names, &mut |_| Ok(rows.next()), body)
-    }
-
     /// Run `body` for each row `next` gives, assigned to `targets`.
     #[allow(clippy::too_many_arguments)]
     pub fn loop_over(
@@ -572,7 +561,9 @@ impl Interp {
         self.push_scope(label.clone());
         let mut out = Ok(Flow::Normal);
         loop {
-            let row = match next(cx) {
+            let next = next(cx);
+            self.flush_notices(cx);
+            let row = match next {
                 Ok(Some(row)) => row,
                 Ok(None) => break,
                 Err(e) => {
@@ -706,12 +697,12 @@ impl Interp {
         let opening = std::mem::take(&mut self.opening_cursor);
         let (text, args) = self.query_text(cx, q)?;
         self.opening_cursor = opening;
-        Ok((self.run_query(cx, q, &text, &args, &|_| {})?, text))
+        Ok((self.run_query(cx, q, &text, &args, &|_| {}, opening)?, text))
     }
 
     /// The text of the query, and the arguments of EXECUTE.
     #[allow(clippy::type_complexity)]
-    fn query_text(&mut self, cx: &mut ExecContext, q: &PlQuery) -> Result<(String, Vec<(Datum, TypeId)>)> {
+    pub(super) fn query_text(&mut self, cx: &mut ExecContext, q: &PlQuery) -> Result<(String, Vec<(Datum, TypeId)>)> {
         Ok(match q {
             PlQuery::Static(sql) => (sql.text.clone(), Vec::new()),
             PlQuery::Execute { query, using } => (self.eval_query_string(cx, query)?, self.eval_using(cx, using)?),
@@ -719,25 +710,23 @@ impl Interp {
     }
 
     /// Run a query with what [`Self::query_text`] gave, showing the bound statement to `observe` before it runs.
-    fn run_query(
+    pub(super) fn run_query(
         &mut self,
         cx: &mut ExecContext,
         q: &PlQuery,
         text: &str,
         args: &[(Datum, TypeId)],
         observe: &dyn Fn(&BoundStatement),
+        cursor: bool,
     ) -> Result<SpiResult> {
         match q {
             PlQuery::Static(sql) => self.run_sql(cx, &sql.text, sql.offset, &|stmt| {
                 observe(stmt);
-                if !matches!(stmt, BoundStatement::Query(_)) && !stmt_returns_rows(stmt) {
-                    return Err(PgError::new(SqlState::SYNTAX_ERROR, "cannot open a non-SELECT query as cursor"));
-                }
-                Ok(())
+                check_returns_tuples(stmt, cursor).map_err(|e| e.with_context_line(format!("SQL statement \"{}\"", sql.text)))
             }),
             PlQuery::Execute { .. } => self.run_dynamic(cx, text, args, &|stmt| {
                 observe(stmt);
-                Ok(())
+                check_returns_tuples(stmt, cursor).map_err(|e| e.with_context_line(format!("SQL statement \"{text}\"")))
             }),
         }
     }
@@ -800,6 +789,16 @@ impl Interp {
                         return Ok(());
                     }
                     let fields = fields.unwrap_or_default();
+                    // PG `exec_move_row_from_fields` under strict_multi_assignment: each field with no
+                    // source value, and the source values past the last field, are reported.
+                    if let Some(sev) = extra_check(cx, "strict_multi_assignment") {
+                        for _ in row.len()..fields.len() {
+                            raise_strict_multi(cx, sev)?;
+                        }
+                        if row.len() > fields.len() {
+                            raise_strict_multi(cx, sev)?;
+                        }
+                    }
                     let mut vals = Vec::with_capacity(fields.len());
                     let mut it = row.into_iter();
                     for (k, (_, ft)) in fields.iter().enumerate() {
@@ -811,15 +810,35 @@ impl Interp {
                     return Ok(());
                 }
             }
+            // PG `exec_move_row`: a scalar target takes the first column, which strict_multi_assignment
+            // reports when the query has more than one.
+            if types.len() > 1 {
+                if let Some(sev) = extra_check(cx, "strict_multi_assignment") {
+                    raise_strict_multi(cx, sev)?;
+                }
+            }
             let v = row.into_iter().next().unwrap_or(Datum::Null);
             let ty = types.first().copied().unwrap_or(TypeId::UNKNOWN);
             return self.assign_target(cx, t, v, ty);
         }
+        // PG `exec_move_row`: with the extra check strict_multi_assignment, a target with no source
+        // column, or a source column with no target, is reported once for each.
+        let strict_multi = extra_check(cx, "strict_multi_assignment");
         let mut it = row.into_iter();
         for (k, t) in targets.iter().enumerate() {
+            if k >= types.len() {
+                if let Some(sev) = strict_multi {
+                    raise_strict_multi(cx, sev)?;
+                }
+            }
             let v = it.next().unwrap_or(Datum::Null);
             let ty = types.get(k).copied().unwrap_or(TypeId::UNKNOWN);
             self.assign_target(cx, t, v, ty)?;
+        }
+        if let Some(sev) = strict_multi {
+            if targets.len() < types.len() {
+                raise_strict_multi(cx, sev)?;
+            }
         }
         Ok(())
     }
@@ -866,13 +885,21 @@ impl Interp {
             }
             return self.assign_nulls(cx, targets, &types, &names);
         }
-        if n > 1 && (strict || is_dml) {
+        // PG `exec_stmt_execsql`: several rows are an error for STRICT and DML; the extra check
+        // too_many_rows makes them an error or a warning for any other statement.
+        let too_many = extra_check(cx, "too_many_rows");
+        if n > 1 && (strict || is_dml || too_many.is_some()) {
+            let sev = if strict || is_dml { Severity::Error } else { too_many.unwrap_or(Severity::Warning) };
             let mut e = PgError::new(sqlstate("P0003"), "query returned more than one row");
             // EXECUTE reports the bare error; static statements add the hint.
             if !dynamic {
                 e = e.with_hint("Make sure the query returns a single row, or use LIMIT 1.");
             }
-            return Err(with_optional_detail(e, self.strict_params_detail(cx, params)?));
+            let e = with_optional_detail(e, self.strict_params_detail(cx, params)?);
+            if matches!(sev, Severity::Error) {
+                return Err(e);
+            }
+            cx.notice(e.with_severity(Severity::Warning));
         }
         let row = r.rows.into_iter().next().unwrap_or_default();
         self.assign_row(cx, targets, row, &types, &names)
@@ -1071,7 +1098,8 @@ impl Interp {
         }
         if rt.oid == oids::RECORD {
             if let (Some(desc), Datum::Record(vals)) = (&self.record_desc, &v) {
-                check_record_value(cx, vals, t, desc)?;
+                let got = super::rowmatch::RowColumns::of(cx, t, var_fields.as_deref());
+                check_record_value(cx, vals, &got, desc, mismatch)?;
             }
             return Ok(v);
         }
@@ -1398,6 +1426,30 @@ fn stmt_returns_rows(stmt: &BoundStatement) -> bool {
     stmt.result_columns().is_some_and(|c| !c.is_empty())
 }
 
+/// The statement of a FOR, RETURN QUERY or OPEN must return tuples: a `SELECT INTO` (which makes a table
+/// and returns none) or another command with no result columns is refused before it runs.
+fn check_returns_tuples(stmt: &BoundStatement, cursor: bool) -> Result<()> {
+    let select_into = matches!(stmt, BoundStatement::CreateTableAs(c) if c.select_into);
+    if select_into || (!matches!(stmt, BoundStatement::Query(_)) && !stmt_returns_rows(stmt)) {
+        return Err(not_a_query_error(stmt, cursor));
+    }
+    Ok(())
+}
+
+/// A query that returns no rows, where the PL/pgSQL statement needs some: OPEN of a cursor says it cannot
+/// be opened; RETURN QUERY and FOR say the command does not return tuples (PG `_SPI_cursor_open` and
+/// `SPI_execute_plan`'s `must_return_tuples` check, `SELECT INTO` for a SELECT that makes a table).
+fn not_a_query_error(stmt: &BoundStatement, cursor: bool) -> PgError {
+    if cursor {
+        return PgError::new(SqlState::SYNTAX_ERROR, "cannot open a non-SELECT query as cursor");
+    }
+    let tag = match stmt {
+        BoundStatement::CreateTableAs(ctas) if ctas.select_into => "SELECT INTO".to_string(),
+        other => other.tag(),
+    };
+    PgError::new(SqlState::SYNTAX_ERROR, format!("{tag} query does not return tuples"))
+}
+
 /// Resolve a SQL type name through the binder (`integer`, `varchar(10)`, `t%rowtype` handled elsewhere).
 pub fn resolve_type_name(cx: &mut ExecContext, text: &str) -> Result<TypeId> {
     let lower = text.trim().to_ascii_lowercase();
@@ -1462,14 +1514,17 @@ fn column_mismatch(cx: &ExecContext, from: TypeId, to: TypeId, name: &str, posit
 }
 
 /// PG `convert_tuples_by_position`: a returned row must have the column definition list's columns,
-/// type for type. The fields of an anonymous record are those registered for its type. Where none are,
-/// they are read from the values; a value that only reads as text may be of any string-like type and
+/// type for type, type modifiers included. `got` is what is known of the row's type. Where nothing is,
+/// the types are read from the values; a value that only reads as text may be of any string-like type and
 /// is compared only with types that are never text.
-fn check_record_value(cx: &ExecContext, vals: &[Datum], from: TypeId, desc: &[(String, TypeId)]) -> Result<()> {
-    let mismatch = |detail: String| {
-        Err(PgError::new(SqlState::DATATYPE_MISMATCH, "returned record type does not match expected record type")
-            .with_detail(detail))
-    };
+fn check_record_value(
+    cx: &ExecContext,
+    vals: &[Datum],
+    got: &super::rowmatch::RowColumns,
+    desc: &[(String, TypeId)],
+    message: &str,
+) -> Result<()> {
+    let mismatch = |detail: String| Err(PgError::new(SqlState::DATATYPE_MISMATCH, message).with_detail(detail));
     if vals.len() != desc.len() {
         return mismatch(format!(
             "Number of returned columns ({}) does not match expected column count ({}).",
@@ -1477,13 +1532,10 @@ fn check_record_value(cx: &ExecContext, vals: &[Datum], from: TypeId, desc: &[(S
             desc.len()
         ));
     }
-    let named = plfunc::composite_fields(cx, from.oid)
-        .map(|f| f.into_iter().map(|(_, t)| t).collect::<Vec<_>>())
-        .or_else(|| anon_record::field_types(&cx.se.env, from).map(|t| t.to_vec()));
     let fixed = [oids::BOOL, oids::INT2, oids::INT4, oids::INT8, oids::FLOAT4, oids::FLOAT8, oids::NUMERIC];
     for (k, (value, (name, to))) in vals.iter().zip(desc).enumerate() {
-        let got = match named.as_ref().and_then(|f| f.get(k)) {
-            Some(ty) => *ty,
+        let have = match got.column(k) {
+            Some(ty) => ty,
             None if matches!(value, Datum::Null) => continue,
             None => {
                 let guess = super::state::datum_type(value);
@@ -1493,14 +1545,39 @@ fn check_record_value(cx: &ExecContext, vals: &[Datum], from: TypeId, desc: &[(S
                 TypeId::of(guess)
             }
         };
-        if got.oid != to.oid {
-            return mismatch(format!(
-                "Returned type {} does not match expected type {} in column \"{name}\" (position {}).",
-                plfunc::type_name(cx, got),
-                plfunc::type_name(cx, *to),
-                k + 1
-            ));
+        if have.oid != to.oid || got.typmod_differs(have, *to) {
+            return mismatch(super::rowmatch::column_mismatch(cx, have, *to, name, k + 1)?);
         }
     }
+    Ok(())
+}
+
+/// The severity of the PL/pgSQL extra check `check` (PG `plpgsql_extra_errors` takes precedence over
+/// `plpgsql_extra_warnings`): `Error`, `Warning`, or `None` when the check is off. `all` names every check.
+pub(super) fn extra_check(cx: &ExecContext, check: &str) -> Option<Severity> {
+    let listed = |key: &str| {
+        cx.se.guc.get(key).is_some_and(|v| {
+            v.split(',').map(str::trim).any(|k| k.eq_ignore_ascii_case(check) || k.eq_ignore_ascii_case("all"))
+        })
+    };
+    if listed("plpgsql.extra_errors") {
+        Some(Severity::Error)
+    } else if listed("plpgsql.extra_warnings") {
+        Some(Severity::Warning)
+    } else {
+        None
+    }
+}
+
+/// PG `exec_move_row` strict_multi_assignment report: an error, or a warning that execution survives.
+fn raise_strict_multi(cx: &mut ExecContext, sev: Severity) -> Result<()> {
+    let which = if matches!(sev, Severity::Error) { "extra_errors" } else { "extra_warnings" };
+    let e = PgError::new(SqlState::DATATYPE_MISMATCH, "number of source and target fields in assignment does not match")
+        .with_detail(format!("strict_multi_assignment check of {which} is active."))
+        .with_hint("Make sure the query returns the exact list of columns.");
+    if matches!(sev, Severity::Error) {
+        return Err(e);
+    }
+    cx.notice(e.with_severity(Severity::Warning));
     Ok(())
 }

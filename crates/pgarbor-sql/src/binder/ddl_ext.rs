@@ -44,7 +44,7 @@ fn tn(b: &mut Binder, dt: &DataType) -> Result<TypeName> {
 }
 
 /// The simple-name reading of a `func_type` def_arg (PG `TypeName.names`).
-fn type_as_qname(b: &mut Binder, dt: &DataType) -> Option<QName> {
+pub(super) fn type_as_qname(b: &mut Binder, dt: &DataType) -> Option<QName> {
     match dt {
         DataType::Custom(obj, mods) if mods.is_empty() => {
             let parts: Vec<&Ident> = obj
@@ -84,7 +84,7 @@ fn def_items(b: &mut Binder, defs: &[DefElem]) -> Result<Vec<DefItem>> {
             Some(DefArg::String(s)) => Some(DefVal::Str(s.clone())),
             Some(DefArg::Keyword(k)) => Some(DefVal::Str(k.clone())),
         };
-        out.push(DefItem { name: d.name.clone(), value, pos: d.pos });
+        out.push(DefItem { name: d.name.clone(), value, pos: d.pos, arg_pos: d.arg_pos });
     }
     Ok(out)
 }
@@ -383,6 +383,8 @@ fn ext_obj_ref(b: &mut Binder, o: &ObjectRef) -> Result<Option<ExtObjRef>> {
         ObjectRef::Cast { source, target } => ExtObjRef::Cast { source: tn(b, source)?, target: tn(b, target)? },
         ObjectRef::Conversion(n) => ExtObjRef::Conversion(qname(b, n)?),
         ObjectRef::EventTrigger(n) => ExtObjRef::EventTrigger(b.ident(n)),
+        ObjectRef::Publication(n) => ExtObjRef::Publication(b.ident(n)),
+        ObjectRef::Subscription(n) => ExtObjRef::Subscription(b.ident(n)),
         ObjectRef::Collation(n) => ExtObjRef::Collation(qname(b, n)?),
         ObjectRef::Extension(n) => ExtObjRef::Extension(b.ident(n)),
         ObjectRef::Statistics(n) => ExtObjRef::Statistic(qname(b, n)?),
@@ -569,6 +571,11 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
             if_exists: *if_exists,
             cascade: *cascade,
         })),
+        ExtStmt::DropTsParsers { template, names, if_exists } => Ok(ext(ExtDdl::DropTsParsers {
+            template: *template,
+            names: names.iter().map(|n| qname(b, n)).collect::<Result<_>>()?,
+            if_exists: *if_exists,
+        })),
         ExtStmt::CreateOperator { name, defs } => {
             let name = oper_qname(b, name);
             let defs = def_items(b, defs)?;
@@ -631,6 +638,11 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
                             skip = true;
                             break;
                         }
+                        Err(e) if *if_exists && e.sqlstate == SqlState::INVALID_SCHEMA_NAME => {
+                            notices.push(PgError::notice(format!("{}, skipping", e.message)));
+                            skip = true;
+                            break;
+                        }
                         Err(e) => return Err(e),
                     }
                 }
@@ -649,7 +661,7 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
                 kind: DropKind::Aggregate,
                 targets,
                 if_exists: *if_exists,
-                cascade: *cascade,
+                cascade: *cascade, concurrently: false
             })))
         }
         ExtStmt::CreateOpFamily { name, method } => {
@@ -732,6 +744,72 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
                 None => None,
             };
             Ok(ext(ExtDdl::AlterEventTrigger { name: b.ident(name), enabled: *enabled, action }))
+        }
+        ExtStmt::CreatePublication { name, members, options } => {
+            let defs = def_items(b, options)?;
+            let (tables, schemas) = match members {
+                PublicationMembers::Listed(objects) => {
+                    let via_root = pgarbor_catalog::ddl::publication::via_partition_root(&defs)?;
+                    super::ddl_publication::bind_objects(b, objects, Some(via_root))?
+                }
+                PublicationMembers::None | PublicationMembers::AllTables => (Vec::new(), Vec::new()),
+            };
+            Ok(ext(ExtDdl::CreatePublication {
+                name: b.ident(name),
+                all_tables: *members == PublicationMembers::AllTables,
+                defs,
+                tables,
+                schemas,
+            }))
+        }
+        ExtStmt::AlterPublicationOptions { name, options } => {
+            Ok(ext(ExtDdl::AlterPublicationOptions { name: b.ident(name), defs: def_items(b, options)? }))
+        }
+        ExtStmt::AlterPublication { name, action } => {
+            Ok(ext(ExtDdl::AlterPublication { name: b.ident(name), action: alter_ext(b, action)? }))
+        }
+        ExtStmt::AlterPublicationMembers { name, op, objects } => {
+            let name = b.ident(name);
+            // A missing publication is reported by the catalog, before anything is looked at here.
+            let found = b.env.snapshot().publications().into_iter().find(|p| p.name == name).map(|p| p.via_partition_root);
+            let (tables, schemas) = match found {
+                Some(via_root) => {
+                    super::ddl_publication::bind_objects(b, objects, (*op != PubMemberOp::Drop).then_some(via_root))?
+                }
+                None => (Vec::new(), Vec::new()),
+            };
+            Ok(ext(ExtDdl::AlterPublicationMembers { name, op: *op, tables, schemas }))
+        }
+        ExtStmt::CreateSubscription { name, conninfo, publications, options } => {
+            Ok(ext(ExtDdl::CreateSubscription {
+                name: b.ident(name),
+                conninfo: conninfo.clone(),
+                publications: publications.iter().map(|p| b.ident(p)).collect(),
+                defs: def_items(b, options)?,
+            }))
+        }
+        ExtStmt::AlterSubscription { name, change } => {
+            let change = match change {
+                SubscriptionChange::Set(o) => AlterSubscription::Set(def_items(b, o)?),
+                SubscriptionChange::Enable(on) => AlterSubscription::Enable(*on),
+                SubscriptionChange::Connection(c) => AlterSubscription::Connection(c.clone()),
+                SubscriptionChange::Publications { add, publications, options } => AlterSubscription::Publications {
+                    add: *add,
+                    publications: publications.iter().map(|p| b.ident(p)).collect(),
+                    options: def_items(b, options)?,
+                },
+                SubscriptionChange::Refresh(o) => AlterSubscription::Refresh { options: def_items(b, o)? },
+                SubscriptionChange::Skip(o) => AlterSubscription::Skip(def_items(b, o)?),
+                SubscriptionChange::Object(action) => AlterSubscription::Object(alter_ext(b, action)?),
+            };
+            Ok(ext(ExtDdl::AlterSubscription { name: b.ident(name), change }))
+        }
+        ExtStmt::DropSubscription { name, if_exists } => {
+            Ok(ext(ExtDdl::DropSubscription { name: b.ident(name), if_exists: *if_exists }))
+        }
+        ExtStmt::DropPublication { if_exists, names, cascade } => {
+            let names = names.iter().map(|n| b.ident(n)).collect();
+            Ok(ext(ExtDdl::DropPublications { if_exists: *if_exists, names, cascade: *cascade }))
         }
         ExtStmt::DropEventTrigger { if_exists, names, cascade } => {
             let names = names.iter().map(|n| b.ident(n)).collect();

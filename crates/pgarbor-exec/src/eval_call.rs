@@ -61,7 +61,7 @@ use crate::session_fns;
 const LEASE: &str = "EXE-06";
 
 /// First OID handed out to user-created objects; smaller OIDs are catalog builtins.
-const FIRST_USER_OID: u32 = 16384;
+pub(crate) const FIRST_USER_OID: u32 = 16384;
 
 /// Resolve (and cache in `ex.rt.funcs`) the builtin `pg_proc` implementation. User functions
 /// (`oid >= 16384`) -> 0A000 via `error::user_function_unsupported`. The first use by each effective role
@@ -74,7 +74,9 @@ pub fn resolve_handle(ex: &mut Executor, proc_oid: u32, name: &str) -> Result<Fu
     if let Some(h) = ex.rt.funcs.get(&key) {
         return Ok(*h);
     }
-    crate::perm::require_builtin_privilege(&ex.cx.se, proc_oid)?;
+    if !ex.cx.stmt.executable.contains(&proc_oid) {
+        crate::perm::require_builtin_privilege(&ex.cx.se, proc_oid)?;
+    }
     let h = func::implementation(proc_oid)?;
     ex.rt.funcs.insert(key, h);
     Ok(h)
@@ -330,6 +332,28 @@ pub fn call_collated(
     invoke_collated(ex, handle, false, args, arg_types, result_type, collation)
 }
 
+/// Call support function `proc` of an operator class, a built-in function or one of a user. PostgreSQL asks for no EXECUTE
+/// privilege on it: that was needed to make the class.
+pub(crate) fn call_support_proc(
+    ex: &mut Executor,
+    proc: Oid,
+    args: &[Datum],
+    arg_types: &[TypeId],
+    result_type: TypeId,
+    collation: Oid,
+) -> Result<Datum> {
+    if proc < FIRST_USER_OID {
+        let handle = resolve_support_handle(ex, proc)?;
+        return call_collated(ex, &handle, args, arg_types, result_type, collation);
+    }
+    let f = ex.cx.se.env.snapshot().function(proc).cloned();
+    let f = f.ok_or_else(|| PgError::internal(format!("cache lookup failed for function {proc}")))?;
+    ex.cx.stmt.call_collation = collation;
+    let out = crate::plfunc::call_checked_function(&mut *ex.cx, f, args.to_vec(), arg_types.to_vec(), result_type, false, false);
+    ex.cx.stmt.call_collation = 0;
+    out.map(|o| o.into_scalar())
+}
+
 /// An argument PG would have folded to a constant at plan time: a literal, possibly cast, or an
 /// ARRAY of such literals.
 fn is_constant_arg(arg: &BoundExpr) -> bool {
@@ -352,8 +376,17 @@ pub fn eval_func_call(ex: &mut Executor, f: &FuncCallExpr, result_type: TypeId, 
         ex.cx.stmt.call_collation = 0;
         return out.map(|o| o.into_scalar());
     }
+    if f.func == crate::partition::SATISFIES_HASH_PARTITION {
+        let (args, arg_types) = eval_args(ex, &f.args, row)?;
+        return crate::partition::satisfies_hash_partition(ex, &args, &arg_types, f.variadic);
+    }
     let handle = resolve_handle(ex, f.func, &f.name)?;
     let (mut args, mut arg_types) = eval_args(ex, &f.args, row)?;
+    if f.identity_next {
+        if let [Datum::Oid(sequence)] = args.as_slice() {
+            return session_fns::identity_nextval(ex, *sequence);
+        }
+    }
     if f.packed_arg {
         match args.as_slice() {
             [Datum::Null, ..] => return Ok(Datum::Null),

@@ -80,7 +80,7 @@ use crate::txn::CatalogTxn;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::physical::{needs_toast_table, StoredColumn};
 use pgarbor_types::{TypeEnv, TypeId};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// A serial/identity sequence to create after the table row exists.
 struct SeqPlan {
@@ -92,14 +92,69 @@ struct SeqPlan {
     identity: Option<IdentityKind>,
 }
 
+/// The NOT NULL constraints of a new table, one per column (PG `AddRelationNotNullConstraints`): those of
+/// the column definitions (`columns`: index and written name), then the table constraints.
+fn merge_not_nulls(spec: &CreateTableSpec, columns: &[(usize, Option<String>)]) -> Result<Vec<ConstraintSpec>> {
+    let conflict = |column: &str| {
+        PgError::new(
+            SqlState::SYNTAX_ERROR,
+            format!("conflicting NO INHERIT declaration for not-null constraint on column \"{column}\""),
+        )
+    };
+    let mut written: Vec<ConstraintSpec> = Vec::new();
+    for (i, name) in columns {
+        let column = &spec.columns[*i];
+        let no_inherit = column.not_null_no_inherit;
+        let mut c = ConstraintSpec::new(ConstraintSpecKind::NotNull { column: column.name.clone(), no_inherit });
+        c.name = name.clone();
+        written.push(c);
+    }
+    written.extend(spec.constraints.iter().filter(|c| matches!(c.kind, ConstraintSpecKind::NotNull { .. })).cloned());
+    let mut out: Vec<ConstraintSpec> = Vec::with_capacity(written.len());
+    for c in written {
+        // A NO INHERIT not-null on a partitioned table is refused when it is added, after the CHECKs (PG order).
+        let ConstraintSpecKind::NotNull { column, no_inherit } = &c.kind else { continue };
+        let same = |o: &&mut ConstraintSpec| matches!(&o.kind, ConstraintSpecKind::NotNull { column: k, .. } if k == column);
+        let Some(prior) = out.iter_mut().find(same) else {
+            out.push(c);
+            continue;
+        };
+        if !matches!(&prior.kind, ConstraintSpecKind::NotNull { no_inherit: n, .. } if n == no_inherit) {
+            return Err(conflict(column));
+        }
+        match (&prior.name, c.name) {
+            (None, name) => prior.name = name,
+            (Some(a), Some(b)) if *a != b => {
+                return Err(PgError::new(
+                    SqlState::SYNTAX_ERROR,
+                    format!("conflicting not-null constraint names \"{a}\" and \"{b}\""),
+                ))
+            }
+            _ => {}
+        }
+    }
+    // The primary key needs constraints that are inherited.
+    for c in &out {
+        let ConstraintSpecKind::NotNull { column, no_inherit: true } = &c.kind else { continue };
+        let is_key = |k: &ConstraintSpec| {
+            matches!(&k.kind, ConstraintSpecKind::PrimaryKey { columns, .. } if columns.contains(column))
+        };
+        if spec.constraints.iter().any(is_key) {
+            return Err(conflict(column));
+        }
+    }
+    Ok(out)
+}
+
 /// Pure statement-level sanity checks of the constraint list (module docs, step 1).
 fn validate_constraint_list(table: &str, columns: &[ColumnSpec], constraints: &[ConstraintSpec]) -> Result<()> {
     let col_exists = |n: &str| columns.iter().any(|c| c.name == n);
     let mut pk_seen = false;
-    let mut names: HashSet<&str> = HashSet::new();
+    // Each name with the column it is the not-null constraint of: one column's not-null clauses merge.
+    let mut names: HashMap<&str, Option<&str>> = HashMap::new();
     for c in columns {
         if let Some(Some(n)) = &c.not_null {
-            names.insert(n.as_str());
+            names.insert(n.as_str(), Some(c.name.as_str()));
         }
     }
     for c in constraints {
@@ -119,6 +174,9 @@ fn validate_constraint_list(table: &str, columns: &[ColumnSpec], constraints: &[
             }
             ConstraintSpecKind::ForeignKey { columns: cols, delete_set_columns, .. } => {
                 for n in cols.iter().chain(delete_set_columns.iter()) {
+                    if super::common::is_system_column_name(n) {
+                        return Err(errors::fk_system_column());
+                    }
                     if !col_exists(n) {
                         return Err(PgError::new(
                             SqlState::UNDEFINED_COLUMN,
@@ -136,7 +194,12 @@ fn validate_constraint_list(table: &str, columns: &[ColumnSpec], constraints: &[
             ConstraintSpecKind::Exclusion { .. } => {}
         }
         if let Some(n) = &c.name {
-            if !names.insert(n.as_str()) {
+            let not_null_of = match &c.kind {
+                ConstraintSpecKind::NotNull { column, .. } => Some(column.as_str()),
+                _ => None,
+            };
+            let taken = names.insert(n.as_str(), not_null_of);
+            if taken.is_some_and(|other| other.is_none() || other != not_null_of) {
                 return Err(if matches!(c.kind, ConstraintSpecKind::Check { .. }) {
                     errors::check_constraint_already_exists(n)
                 } else {
@@ -347,14 +410,15 @@ impl<'a> CatalogTxn<'a> {
             columns.push(col);
         }
 
-        let access_method = match &spec.extra.access_method {
-            None => 0,
-            Some(name) => self.table_access_method(name)?,
-        };
+        let access_method = self.new_table_access_method(
+            spec.extra.access_method.as_deref(),
+            spec.extra.partition_of.as_ref().map(|p| p.parent),
+            spec.kind == RelKind::PartitionedTable,
+        )?;
 
         // 4. the relation row. NOT NULL flags are set by the constraint creator (and re-asserted below).
         self.put(CatalogObject::Relation(Relation { filenode: 0,
-    had_subclass: false, had_index: false, had_trigger: false, system_acls: Vec::new(),
+    detach_pending: false, had_subclass: false, had_index: false, had_trigger: false, system_acls: Vec::new(),
             oid: table_oid,
             name: spec.name.clone(),
             namespace: ns,
@@ -438,32 +502,15 @@ impl<'a> CatalogTxn<'a> {
                 specs.push(c.clone());
             }
         }
-        let explicit_nn: HashSet<&str> = spec
-            .constraints
+        let not_nulls = merge_not_nulls(spec, &notnull_cols)?;
+        let nn_columns: Vec<usize> = not_nulls
             .iter()
             .filter_map(|c| match &c.kind {
-                ConstraintSpecKind::NotNull { column, .. } => Some(column.as_str()),
+                ConstraintSpecKind::NotNull { column, .. } => spec.columns.iter().position(|x| &x.name == column),
                 _ => None,
             })
             .collect();
-        let mut nn_columns: Vec<usize> = Vec::new();
-        for (i, name) in &notnull_cols {
-            if explicit_nn.contains(spec.columns[*i].name.as_str()) {
-                continue;
-            }
-            nn_columns.push(*i);
-            let mut cs = ConstraintSpec::new(ConstraintSpecKind::NotNull { column: spec.columns[*i].name.clone(), no_inherit: false });
-            cs.name = name.clone();
-            specs.push(cs);
-        }
-        for c in &spec.constraints {
-            if let ConstraintSpecKind::NotNull { column, .. } = &c.kind {
-                if let Some(i) = spec.columns.iter().position(|x| &x.name == column) {
-                    nn_columns.push(i);
-                }
-                specs.push(c.clone());
-            }
-        }
+        specs.extend(not_nulls);
         for c in &spec.constraints {
             if matches!(c.kind, ConstraintSpecKind::PrimaryKey { .. } | ConstraintSpecKind::Unique { .. }) {
                 specs.push(c.clone());
@@ -487,8 +534,16 @@ impl<'a> CatalogTxn<'a> {
             own.extend(foreign_keys.iter().cloned());
         }
         // The objects of LIKE clauses come between the table's own indexes and its foreign keys.
+        // PG adds the CHECKs of LIKE clauses before the NOT NULLs, so a NO INHERIT not-null on a partitioned
+        // table is refused only after the LIKE objects (a NO INHERIT CHECK there is refused first).
+        let (refused_not_nulls, specs): (Vec<ConstraintSpec>, Vec<ConstraintSpec>) = specs.into_iter().partition(|c| {
+            spec.kind == RelKind::PartitionedTable && matches!(c.kind, ConstraintSpecKind::NotNull { no_inherit: true, .. })
+        });
         let mut constraints = self.add_constraints_to_new_table(table_oid, &specs)?;
         constraints.extend(self.create_like_objects(table_oid, &spec.extra.like_objects)?);
+        if !refused_not_nulls.is_empty() {
+            return Err(errors::partitioned_not_null_no_inherit());
+        }
         if spec.extra.partition_of.is_none() {
             // Indexes that do not cover the partition key are refused before any foreign key is looked at.
             if spec.extra.partition_key.is_some() {
@@ -553,7 +608,7 @@ impl<'a> CatalogTxn<'a> {
         if !needs_toast_table(&self.env()?, &columns)? {
             return Ok(());
         }
-        let toast = crate::model::relation::ToastTable { table: self.new_oid()?, index: self.new_oid()? };
+        let toast = crate::model::relation::ToastTable { table: self.new_oid()?, index: self.new_oid()?, index_filenode: 0 };
         self.update_relation(relation, |r| {
             r.toast = Some(toast);
             Ok(())

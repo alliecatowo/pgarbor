@@ -12,8 +12,8 @@ pub const SHARED_VERSION_NAME: &[u8] = b"cat:shared_version";
 pub const SHARED_CLASSES: [Oid; 7] = [1213, 1260, 1261, 1262, 6000, 6100, 6243];
 
 /// Kind bytes (space 1) of the shared object rows: tablespace, role, database, membership,
-/// parameter privileges. Sorted.
-pub const SHARED_KINDS: [u8; 5] = [b'T', b'a', b'd', b'm', b'p'];
+/// parameter privileges, subscription. Sorted.
+pub const SHARED_KINDS: [u8; 6] = [b'T', b'a', b'd', b'm', b'p', b'u'];
 pub const DESCRIPTION_KIND: u8 = b'D';
 
 pub fn shared_version_key() -> Vec<u8> {

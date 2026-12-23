@@ -117,7 +117,7 @@ fn check_column_options(c: &crate::ddl::spec::ColumnSpec, table: &str) -> Result
 
 /// PG `CheckAttributeType` for pseudo-types: the column type itself, or (for arrays) its element
 /// type, must not be a pseudo-type. The message names the offending type.
-fn check_not_pseudo(env: &dyn TypeEnv, column: &str, type_oid: Oid) -> Result<()> {
+pub(crate) fn check_not_pseudo(env: &dyn TypeEnv, column: &str, type_oid: Oid) -> Result<()> {
     let mut oid = type_oid;
     loop {
         let info = registry::type_info(env, oid)?;

@@ -20,13 +20,15 @@ pub(crate) mod compared;
 pub mod entries;
 pub mod functions;
 mod jsonpath;
+pub(crate) mod serializable;
 
 use std::ops::Bound;
 
 use pgarbor_catalog::index_am::KeyRule;
 use pgarbor_catalog::model::IndexMethod;
 use pgarbor_common::{KvRead, PgError, Result};
-use pgarbor_types::Datum;
+use pgarbor_sql::ir::OpRef;
+use pgarbor_types::{Datum, TypeId};
 
 pub use bitmap::{Bitmap, Span};
 
@@ -40,6 +42,8 @@ use crate::txn::kv_scan_vec;
 pub struct Search {
     pub column: usize,
     pub test: SearchTest,
+    /// The operator of `test`, unless that is a NULL test, and the type of its right operand.
+    pub op: Option<(OpRef, TypeId)>,
 }
 
 #[derive(Clone, Debug)]
@@ -75,8 +79,9 @@ pub fn insert(ex: &mut Executor, idx: &IndexDesc, rowid: u64, row: &[Datum]) -> 
         return compared::insert(ex, idx, rowid, row);
     }
     let Some(keys) = keys_of(ex, idx, row)? else { return Ok(()) };
+    serializable::note_insert(ex, idx, &keys)?;
     match idx.method {
-        IndexMethod::Hash | IndexMethod::Gin | IndexMethod::Gist | IndexMethod::SpGist => entries::insert(ex, idx, rowid, &keys),
+        IndexMethod::Hash | IndexMethod::Gin | IndexMethod::Gist | IndexMethod::SpGist => entries::insert(ex, idx, rowid, (&keys, row)),
         IndexMethod::Brin => brin::put_row(ex, idx, rowid, &keys, true),
         _ => Err(not_here(idx)),
     }
@@ -102,8 +107,13 @@ pub fn update(ex: &mut Executor, idx: &IndexDesc, rowid: u64, old_row: &[Datum],
     }
     let old = keys_of(ex, idx, old_row)?;
     let new = keys_of(ex, idx, new_row)?;
+    if let Some(keys) = &new {
+        serializable::note_insert(ex, idx, keys)?;
+    }
     match idx.method {
-        IndexMethod::Hash | IndexMethod::Gin | IndexMethod::Gist | IndexMethod::SpGist => entries::update(ex, idx, rowid, old.as_deref(), new.as_deref()),
+        IndexMethod::Hash | IndexMethod::Gin | IndexMethod::Gist | IndexMethod::SpGist => {
+            entries::update(ex, idx, rowid, old.as_deref().map(|k| (k, old_row)), new.as_deref().map(|k| (k, new_row)))
+        }
         IndexMethod::Brin => match new {
             Some(keys) => brin::put_row(ex, idx, rowid, &keys, false),
             None => brin::remove_row(ex, idx, rowid),
@@ -119,7 +129,7 @@ pub(crate) fn row_entries(ex: &mut Executor, idx: &IndexDesc, rowid: u64, row: &
         return Ok(vec![compared::entry(ex, idx, rowid, row, &keys)?]);
     }
     match idx.method {
-        IndexMethod::Hash | IndexMethod::Gin | IndexMethod::Gist | IndexMethod::SpGist => entries::row_entries(ex, idx, rowid, &keys),
+        IndexMethod::Hash | IndexMethod::Gin | IndexMethod::Gist | IndexMethod::SpGist => entries::row_entries(ex, idx, rowid, (&keys, row)),
         IndexMethod::Brin => Ok(brin::row_entry(ex, idx, rowid, &keys)?.into_iter().collect()),
         _ => Err(not_here(idx)),
     }
@@ -154,6 +164,13 @@ pub fn build(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<u64> 
     }
 }
 
+/// Every row a GiST or SP-GiST index has.
+pub fn everything(ex: &mut Executor, idx: &IndexDesc) -> Result<Bitmap> {
+    let with = search(ex, idx, &[Search { column: 0, test: SearchTest::Null(false), op: None }])?;
+    let without = search(ex, idx, &[Search { column: 0, test: SearchTest::Null(true), op: None }])?;
+    Ok(with.union(&without))
+}
+
 /// Rows that pass every condition. Without conditions the search is a planner error.
 pub fn search(ex: &mut Executor, idx: &IndexDesc, conds: &[Search]) -> Result<Bitmap> {
     if conds.is_empty() {
@@ -164,7 +181,14 @@ pub fn search(ex: &mut Executor, idx: &IndexDesc, conds: &[Search]) -> Result<Bi
         return Ok(Bitmap::default());
     }
     match idx.method {
-        IndexMethod::Hash | IndexMethod::Gin | IndexMethod::Gist | IndexMethod::SpGist => entries::search(ex, idx, conds),
+        IndexMethod::Hash => entries::search(ex, idx, conds),
+        IndexMethod::Gin | IndexMethod::Gist | IndexMethod::SpGist => {
+            serializable::note_search(ex, idx, conds)?;
+            if serializable::reads_every_entry(idx) {
+                return ex.untracked(|ex| entries::search(ex, idx, conds));
+            }
+            entries::search(ex, idx, conds)
+        }
         IndexMethod::Brin => brin::search(ex, idx, conds),
         _ => Err(not_here(idx)),
     }
@@ -179,7 +203,7 @@ pub(crate) fn rule(idx: &IndexDesc, column: usize) -> Result<KeyRule> {
 }
 
 /// Range scan of index data as the running query sees it (`StmtState::view`).
-fn query_scan(ex: &Executor, lower: Bound<&[u8]>, upper: Bound<&[u8]>, limit: usize) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+pub(crate) fn query_scan(ex: &Executor, lower: Bound<&[u8]>, upper: Bound<&[u8]>, limit: usize) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
     match ex.cx.stmt.view.as_ref() {
         Some(view) => ex.cx.txn.view_scan_vec(view, lower, upper, limit),
         None => kv_scan_vec(&*ex.cx.txn, lower, upper, limit),

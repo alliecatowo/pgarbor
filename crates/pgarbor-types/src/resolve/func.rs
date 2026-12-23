@@ -71,6 +71,9 @@ pub struct FuncCandidate {
     pub path_pos: u32,
 }
 
+/// The message of the error for a VARIADIC argument that is not an array (PG parse_func.c).
+pub const VARIADIC_NOT_ARRAY: &str = "VARIADIC argument must be an array";
+
 /// The call being resolved.
 // CONTRACT
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -347,11 +350,13 @@ pub fn resolve_function(env: &dyn TypeEnv, call: &FuncCall, candidates: &[FuncCa
     if call.variadic_keyword && c.variadic == oids::ANY && nargs > 0 {
         let last = registry::base_type(env, call.arg_types[nargs - 1]);
         if registry::element_type_of(env, last).is_none() {
-            return Err(PgError::new(SqlState::DATATYPE_MISMATCH, "VARIADIC argument must be an array"));
+            return Err(PgError::new(SqlState::DATATYPE_MISMATCH, VARIADIC_NOT_ARRAY));
         }
     }
     let needs_poly = registry::is_polymorphic(c.ret) || e.args.iter().any(|t| registry::is_polymorphic(*t));
-    let (mut coerce_to, ret) = if needs_poly {
+    // With omitted arguments the types of their defaults take part too (PG `ParseFuncOrColumn`),
+    // and only the binder has the default expressions: it enforces consistency then.
+    let (mut coerce_to, ret) = if needs_poly && e.ndef == 0 {
         polymorphic::enforce_generic_type_consistency(env, &call.arg_types, &e.args, c.ret)?
     } else {
         (e.args.clone(), c.ret)
@@ -634,6 +639,13 @@ mod tests {
         assert_eq!(r.nvariadic, 0);
         let two = resolve("int4multirange", &[oids::INT4RANGE, oids::INT4RANGE]).unwrap();
         assert_eq!(two.nvariadic, 2);
+    }
+
+    #[test]
+    fn variadic_array_passed_as_array_matches_no_function() {
+        // PG 18.6: `function int4multirange(int4range[]) does not exist`; only VARIADIC passes the array.
+        let e = resolve("int4multirange", &[oids::INT4RANGE_ARRAY]).unwrap_err();
+        assert_eq!(e.sqlstate, SqlState::UNDEFINED_FUNCTION);
     }
 
     #[test]

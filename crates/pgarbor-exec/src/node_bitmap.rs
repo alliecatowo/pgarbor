@@ -10,9 +10,9 @@ use pgarbor_catalog::index_am::KeyRule;
 use pgarbor_catalog::model::common::acl_mode;
 use pgarbor_common::{PgError, Result, RowHeader};
 use pgarbor_plan::explain_fmt::ScanCounters;
-use pgarbor_plan::plan::{BitmapHeapScan, BitmapIndexScan, IndexProbe, PlanNode, ProbeTest};
-use pgarbor_sql::ir::BoundExpr;
-use pgarbor_types::{Datum, TypeId};
+use pgarbor_plan::plan::{BitmapHeapScan, BitmapIndexScan, IndexProbe, NodeKind, PlanNode, ProbeTest};
+use pgarbor_sql::ir::{BoundExpr, OpRef};
+use pgarbor_types::{registry, Datum, TypeId};
 
 use crate::build::BuildCtx;
 use crate::eval::{eval, eval_opt_qual, eval_qual};
@@ -20,9 +20,9 @@ use crate::index_method::{self, Bitmap, Search, SearchTest, Span};
 use crate::node_scan::{assign_cast, lock_scan_relation, needed_mask, require_scannable, RowidSource};
 use crate::perm;
 use crate::row_order::has_moved_rows;
-use crate::rowstore::{get_row_for_query, HeapCursor};
+use crate::rowstore::{get_row_for_query, row_key, HeapCursor};
 use crate::runtime::{Executor, Row, RowPosition, RowSource};
-use crate::tabledesc::TableDesc;
+use crate::tabledesc::{IndexDesc, TableDesc};
 
 fn span_row(s: &Span) -> Row {
     vec![Datum::Int8(s.lo as i64), Datum::Int8(s.hi as i64), Datum::Bool(s.recheck)]
@@ -58,23 +58,7 @@ enum Producer {
 impl Producer {
     fn compute(&mut self, ex: &mut Executor) -> Result<Bitmap> {
         match self {
-            Producer::Index { td, index, probes } => {
-                let idx = &td.indexes[*index];
-                let mut conds = Vec::with_capacity(probes.len());
-                for p in probes.iter() {
-                    let column = usize::from(p.column);
-                    let ty = idx.key_cols.get(column).map(|k| k.ty).ok_or_else(|| {
-                        PgError::internal(format!("index \"{}\" has no key column {column}", idx.name))
-                    })?;
-                    // These methods store the key itself (or its hash), so values are compared in its type.
-                    let by_key = matches!(index_method::rule(idx, column)?, KeyRule::Hash | KeyRule::HashBy | KeyRule::MinMax);
-                    match search_test(ex, &p.test, by_key.then_some(ty))? {
-                        Some(test) => conds.push(Search { column, test }),
-                        None => return Ok(Bitmap::default()),
-                    }
-                }
-                index_method::search(ex, idx, &conds)
-            }
+            Producer::Index { td, index, probes } => probed(ex, &td.indexes[*index], probes),
             Producer::Range(source) => Ok(Bitmap::from_sorted(source.rowids(ex)?, false)),
             Producer::Or(inputs) => {
                 let mut all = Bitmap::default();
@@ -98,6 +82,28 @@ impl Producer {
     }
 }
 
+/// The rows of `idx` that pass `probes`, whose values are evaluated now.
+pub(crate) fn probed(ex: &mut Executor, idx: &IndexDesc, probes: &[IndexProbe]) -> Result<Bitmap> {
+    // Planned for an index that is read whole, which only GiST and SP-GiST are.
+    if probes.is_empty() {
+        return index_method::everything(ex, idx);
+    }
+    let mut conds = Vec::with_capacity(probes.len());
+    for p in probes {
+        let column = usize::from(p.column);
+        let ty = idx.key_cols.get(column).map(|k| k.ty).ok_or_else(|| {
+            PgError::internal(format!("index \"{}\" has no key column {column}", idx.name))
+        })?;
+        // These methods store the key itself (or its hash), so values are compared in its type.
+        let by_key = matches!(index_method::rule(idx, column)?, KeyRule::Hash | KeyRule::HashBy | KeyRule::MinMax);
+        match search_test(ex, &p.test, by_key.then_some(ty))? {
+            Some(test) => conds.push(Search { column, test, op: operator(ex, &p.test)? }),
+            None => return Ok(Bitmap::default()),
+        }
+    }
+    index_method::search(ex, idx, &conds)
+}
+
 /// Everything a bitmap producer has.
 fn bitmap_of(input: &mut Box<dyn RowSource>, ex: &mut Executor) -> Result<Bitmap> {
     let mut all = Bitmap::default();
@@ -107,17 +113,30 @@ fn bitmap_of(input: &mut Box<dyn RowSource>, ex: &mut Executor) -> Result<Bitmap
     Ok(all)
 }
 
+/// The operator of a condition and the type of its right operand.
+fn operator(ex: &Executor, test: &ProbeTest) -> Result<Option<(OpRef, TypeId)>> {
+    Ok(match test {
+        ProbeTest::Null(_) => None,
+        ProbeTest::Op { op, value, .. } => Some((op.clone(), value.ty)),
+        ProbeTest::AnyOf { op, values, .. } => {
+            let env = &ex.cx.se.env;
+            let elem = registry::type_info(env, registry::base_type(env, values.ty.oid))?.elem;
+            Some((op.clone(), TypeId::of(elem)))
+        }
+    })
+}
+
 /// Evaluate the value of a condition; `None` when it is NULL, which matches nothing. The elements of
 /// `ANY (array)` are brought to type `key`, or stay operands of the operator when there is none.
 fn search_test(ex: &mut Executor, test: &ProbeTest, key: Option<TypeId>) -> Result<Option<SearchTest>> {
     match test {
         ProbeTest::Null(is_null) => Ok(Some(SearchTest::Null(*is_null))),
         // The planner has already brought the value to a type the operator class compares.
-        ProbeTest::Op { strategy, value } => {
+        ProbeTest::Op { strategy, value, .. } => {
             let v = eval(ex, value, &[])?;
             Ok((!v.is_null()).then_some(SearchTest::Op(*strategy, v)))
         }
-        ProbeTest::AnyOf { strategy, values } => match eval(ex, values, &[])? {
+        ProbeTest::AnyOf { strategy, values, .. } => match eval(ex, values, &[])? {
             Datum::Null => Ok(None),
             Datum::Array(a) => {
                 let elem = TypeId::of(a.elem);
@@ -198,6 +217,9 @@ pub fn build_bitmap_or(inputs: &[PlanNode], b: &mut BuildCtx) -> Result<Box<dyn 
 struct BitmapHeapSource {
     /// Row id of the row fetched last.
     last: Option<u64>,
+    /// The search gives rows PostgreSQL's would not: a SERIALIZABLE transaction has read only those that pass
+    /// the recheck.
+    finds_extra: bool,
     td: Rc<TableDesc>,
     source: Box<dyn RowSource>,
     recheck: Vec<BoundExpr>,
@@ -232,7 +254,7 @@ struct BitmapHeapSource {
 impl BitmapHeapSource {
     /// Move to the next range of the bitmap; `None` at its end.
     fn next_range(&mut self, ex: &mut Executor) -> Result<Option<bool>> {
-        let Some(row) = self.source.next(ex)? else { return Ok(None) };
+        let Some(row) = ex.tracked(|ex| self.source.next(ex))? else { return Ok(None) };
         let span = row_span(&row)?;
         self.cursor.seek(span.lo, span.hi);
         Ok(Some(span.recheck))
@@ -281,7 +303,8 @@ impl BitmapHeapSource {
     /// Next row of the bitmap that passes the recheck, or `None` at its end.
     fn next_match(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
         loop {
-            let Some((rowid, version, mut row, recheck)) = self.next_row(ex)? else { return Ok(None) };
+            let next = if self.finds_extra { ex.untracked(|ex| self.next_row(ex))? } else { self.next_row(ex)? };
+            let Some((rowid, version, mut row, recheck)) = next else { return Ok(None) };
             self.last = Some(rowid);
             let block = Some(version.slot.saturating_sub(1) / self.rows_per_page);
             if block != self.block {
@@ -294,6 +317,9 @@ impl BitmapHeapSource {
             ex.push_system_columns(&mut row, self.td.oid, &version, &self.system)?;
             crate::toast::add_stored_forms(ex, &mut row, &self.td, rowid, &self.system)?;
             if !recheck || passes(ex, &self.recheck, &row)? {
+                if self.finds_extra {
+                    ex.txn().note_read(&row_key(self.td.oid, rowid))?;
+                }
                 return Ok(Some(row));
             }
             self.rechecked += 1;
@@ -301,7 +327,7 @@ impl BitmapHeapSource {
     }
 }
 
-fn passes(ex: &mut Executor, conds: &[BoundExpr], row: &[Datum]) -> Result<bool> {
+pub(crate) fn passes(ex: &mut Executor, conds: &[BoundExpr], row: &[Datum]) -> Result<bool> {
     for c in conds {
         if !eval_qual(ex, c, row)? {
             return Ok(false);
@@ -357,6 +383,16 @@ impl RowSource for BitmapHeapSource {
     }
 }
 
+/// Whether an index search below `source` gives rows PostgreSQL's would not.
+fn finds_extra(td: &TableDesc, source: &PlanNode) -> bool {
+    match &source.kind {
+        NodeKind::BitmapIndexScan(n) => {
+            td.indexes.iter().any(|i| i.oid == n.index.oid && index_method::serializable::reads_every_entry(i))
+        }
+        _ => source.children().into_iter().any(|c| finds_extra(td, c)),
+    }
+}
+
 pub fn build_bitmap_heap_scan(n: &BitmapHeapScan, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
     perm::require_scan_select(&b.cx.se, &n.table)?;
     require_scannable(b, n.table.oid, &n.table.name)?;
@@ -373,6 +409,7 @@ pub fn build_bitmap_heap_scan(n: &BitmapHeapScan, b: &mut BuildCtx) -> Result<Bo
         system: n.system.clone(),
         needed: needed_mask(&n.needed),
         cursor: HeapCursor::for_query(n.table.oid),
+        finds_extra: finds_extra(&td, &n.source),
         td,
         current: None,
         started: false,

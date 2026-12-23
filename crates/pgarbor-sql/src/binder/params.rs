@@ -138,6 +138,9 @@ pub fn bind_param(b: &mut Binder, text: &str, pos: Option<u32>) -> Result<BoundE
     if super::plhook::param_limit(b.src).is_some_and(|limit| n > limit) {
         return Err(no_such_param(&n.to_string(), pos));
     }
+    if let Some(variable) = super::plhook::numbered_variable(b.src, n, pos)? {
+        return Ok(variable);
+    }
     ensure_slots(&mut b.params, n);
     b.first_param_ref.get_or_insert((n, pos));
     if n > b.params.max_referenced {
@@ -305,6 +308,22 @@ mod tests {
         assert_eq!(err.message, "inconsistent types deduced for parameter $1");
         assert_eq!(err.detail.as_deref(), Some("integer versus text"));
         assert_eq!(err.position, Some(30));
+        Ok(())
+    }
+
+    #[test]
+    fn unlimited_params_lift_the_routine_limit() -> Result<()> {
+        // Inside a utility statement of a routine every `$n` is 42P02 (no values); an EXPLAIN (GENERIC_PLAN)
+        // is bound with its `$n` unbound, so the limit is lifted for that scope only.
+        let (_kv, env) = testing::bootstrapped()?;
+        let ctx = ctx_for(&env, vec![]);
+        let src = SourceMap::new("");
+        assert_eq!(super::super::plhook::param_limit(&src), None);
+        super::super::plhook::unlimited_params(&src, || {
+            assert_eq!(super::super::plhook::param_limit(&src), None);
+        });
+        let mut b = Binder::new(&ctx, &src);
+        assert!(bind_param(&mut b, "$1", Some(1)).is_ok());
         Ok(())
     }
 

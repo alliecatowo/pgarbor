@@ -99,8 +99,9 @@ Every other consumer:
    - Waits are FIFO with PG's "already holds a conflicting lock" exception.
 8. **Deadlocks.**
    - Each waiter checks the wait-for graph (hard and soft edges) once, after `deadlock_timeout`.
-   - If the checking session is on a cycle, it aborts itself with 40P01 (PG victim choice,
-     oracle-verified).
+   - If the checking session is on a cycle that another order of the queues avoids, the queues get that
+     order (`amendments/pgarbor-core-soft-deadlocks.md`).
+   - Else it aborts itself with 40P01 (PG victim choice, oracle-verified).
 9. **Sequences.**
    - Non-transactional. State is persisted by a mini-commit only when PG would WAL-log
      (SEQ_LOG_VALS = 32 prefetch).
@@ -145,8 +146,9 @@ Every other consumer:
 
 - **SSI is not implemented.** SERIALIZABLE degrades to RR plus write conflicts (CORE-16,
   inventory `serializable_ssi = UNIMPLEMENTED`). READ ONLY DEFERRABLE has no effect.
-- **No soft-edge queue rearrangement** in deadlock resolution. Rare cases report 40P01 where PG
-  would reorder the queue instead.
+- **No parallel workers.** A query that PG would run in a worker (`debug_parallel_query`) runs in the
+  session, so the transaction-level advisory locks its functions take last until the transaction ends;
+  PG gives a worker's locks back when the worker exits.
 - **Key locks are held in memory** until the transaction ends. Bulk UPDATE of N rows holds N lock
   entries (PG stores row locks in tuples). Inserts avoid this through `put_fresh`.
 - **Commit cost**: one commit = 2 fsyncs, with no group commit. Sequences do one mini-commit per 32

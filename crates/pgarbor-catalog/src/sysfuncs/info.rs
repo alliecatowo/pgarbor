@@ -206,7 +206,7 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
                 _ => Datum::Record(vec![Datum::text(missing_type_word(addr.class)), Datum::Null, Datum::Null]),
             })
         }
-        "pg_get_object_address" => Err(PgError::unimplemented("CAT-46", "pg_get_object_address")),
+        "pg_get_object_address" => object_address_record(env, args),
         "obj_description" => {
             if args.len() < 2 {
                 // Deprecated one-argument form: searched every catalog; PGArbor returns NULL.
@@ -310,6 +310,80 @@ fn nsname_or_temp(env: &CatalogEnv, ns: Oid) -> String {
 }
 
 /// `(classid, objid, objsubid)` argument triple. Unknown class -> XX000 like `getObjectDescription`.
+/// Object type words PG accepts (`ObjectTypeMap` in `catalog/objectaddress.c`).
+const OBJECT_TYPE_WORDS: &[&str] = &[
+    "table", "index", "sequence", "view", "materialized view", "foreign table", "table column",
+    "foreign table column", "aggregate", "function", "procedure", "type", "cast", "collation",
+    "table constraint", "domain constraint", "conversion", "default value", "language", "large object",
+    "operator", "operator class", "operator family", "access method", "operator of access method",
+    "function of access method", "rule", "trigger", "schema", "text search parser", "text search dictionary",
+    "text search template", "text search configuration", "role", "database", "tablespace",
+    "foreign-data wrapper", "server", "user mapping", "default acl", "extension", "event trigger",
+    "parameter ACL", "policy", "publication", "publication namespace", "publication relation", "subscription",
+    "transform", "statistics object",
+];
+
+/// `pg_get_object_address(type, names, args)` (PG `pg_get_object_address`, `get_object_address_unqualified`).
+/// Only the types named by a one-element name list that PGArbor models are resolved here; the args array
+/// is not used by these types, as in PG. Other known types stay CAT-46 work and are unimplemented.
+fn object_address_record(env: &CatalogEnv, args: &[Datum]) -> Result<Datum> {
+    let (Some(Datum::Text(ttype)), Some(Datum::Array(names))) = (args.first(), args.get(1)) else {
+        return Ok(Datum::Null);
+    };
+    if !OBJECT_TYPE_WORDS.contains(&ttype.as_str()) {
+        return Err(PgError::new(
+            SqlState::INVALID_PARAMETER_VALUE,
+            format!("unrecognized object type \"{ttype}\""),
+        ));
+    }
+    if names.items.iter().any(Datum::is_null) {
+        return Err(PgError::new(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "name or argument lists may not contain nulls",
+        ));
+    }
+    if names.items.is_empty() {
+        return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "name list length must be at least 1"));
+    }
+    let [Datum::Text(name)] = names.items.as_slice() else {
+        if names.items.len() != 1 && matches!(ttype.as_str(), "event trigger" | "role" | "database" | "schema") {
+            return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "name list length must be exactly 1"));
+        }
+        return Err(PgError::unimplemented("CAT-46", format!("pg_get_object_address for {ttype}")));
+    };
+    let snap = env.snapshot();
+    let (class, oid) = match ttype.as_str() {
+        "event trigger" => match snap.event_triggers().find(|t| t.name == *name) {
+            Some(t) => (ObjClass::EventTrigger, t.oid),
+            None => {
+                return Err(PgError::new(
+                    SqlState::UNDEFINED_OBJECT,
+                    format!("event trigger \"{name}\" does not exist"),
+                ))
+            }
+        },
+        "role" => match snap.role_by_name(name) {
+            Some(r) => (ObjClass::Role, r.oid),
+            None => return Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("role \"{name}\" does not exist"))),
+        },
+        "database" => match snap.database_by_name(name) {
+            Some(d) => (ObjClass::Database, d.oid),
+            None => {
+                return Err(PgError::new(
+                    SqlState(*b"3D000"),
+                    format!("database \"{name}\" does not exist"),
+                ))
+            }
+        },
+        "schema" => match snap.namespace_by_name(name) {
+            Some(n) => (ObjClass::Namespace, n.oid),
+            None => return Err(PgError::new(SqlState(*b"3F000"), format!("schema \"{name}\" does not exist"))),
+        },
+        _ => return Err(PgError::unimplemented("CAT-46", format!("pg_get_object_address for {ttype}"))),
+    };
+    Ok(Datum::Record(vec![Datum::Oid(class.classid()), Datum::Oid(oid), Datum::Int4(0)]))
+}
+
 fn address_args(args: &[Datum]) -> Result<Option<ObjectAddress>> {
     let (Some(classid), Some(objid), Some(sub)) = (arg_oid(args, 0), arg_oid(args, 1), arg_int(args, 2)) else {
         return Ok(None);
@@ -332,6 +406,10 @@ fn catalog_classoid(name: &str) -> Option<Oid> {
         "pg_constraint" => class_oid::PG_CONSTRAINT,
         "pg_conversion" => ObjClass::Conversion.classid(),
         "pg_event_trigger" => ObjClass::EventTrigger.classid(),
+        "pg_publication" => ObjClass::Publication.classid(),
+        "pg_publication_rel" => ObjClass::PublicationRel.classid(),
+        "pg_publication_namespace" => ObjClass::PublicationNamespace.classid(),
+        "pg_subscription" => ObjClass::Subscription.classid(),
         "pg_foreign_data_wrapper" => ObjClass::ForeignDataWrapper.classid(),
         "pg_foreign_server" => ObjClass::ForeignServer.classid(),
         "pg_user_mapping" => ObjClass::UserMapping.classid(),
@@ -687,6 +765,10 @@ fn missing_type_word(class: ObjClass) -> &'static str {
         ObjClass::Conversion => "conversion",
         ObjClass::TsConfig => "text search configuration",
         ObjClass::EventTrigger => "event trigger",
+        ObjClass::Publication => "publication",
+        ObjClass::PublicationRel => "publication relation",
+        ObjClass::PublicationNamespace => "publication namespace",
+        ObjClass::Subscription => "subscription",
         ObjClass::Statistic => "statistics object",
         ObjClass::TsDictionary => "text search dictionary",
         ObjClass::Transform => "transform",
@@ -806,6 +888,55 @@ fn identify(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Ident>> {
                 identity: quote_identifier(&name)?,
                 names: vec![name],
                 args: Vec::new(),
+            }))
+        }
+        ObjClass::Publication => {
+            let Some(name) = snap.publications().into_iter().find(|p| p.oid == addr.oid).map(|p| p.name.clone()) else {
+                return Ok(None);
+            };
+            Ok(Some(Ident {
+                schema: None,
+                name: Some(name.clone()),
+                identity: quote_identifier(&name)?,
+                names: vec![name],
+                args: Vec::new(),
+            }))
+        }
+        ObjClass::Subscription => {
+            let Some(name) = snap.subscriptions().into_iter().find(|s| s.oid == addr.oid).map(|s| s.name.clone()) else {
+                return Ok(None);
+            };
+            Ok(Some(Ident {
+                schema: None,
+                name: Some(name.clone()),
+                identity: quote_identifier(&name)?,
+                names: vec![name],
+                args: Vec::new(),
+            }))
+        }
+        ObjClass::PublicationRel | ObjClass::PublicationNamespace => {
+            let row = if addr.class == ObjClass::PublicationRel {
+                let found = snap.publication_rels().into_iter().find(|p| p.oid == addr.oid);
+                found.and_then(|row| {
+                    let relation = snap.relation(row.relid)?;
+                    let schema = snap.namespace(relation.namespace)?.name.clone();
+                    Some((row.publication, vec![schema, relation.name.clone()]))
+                })
+            } else {
+                let found = snap.publication_schemas().into_iter().find(|p| p.oid == addr.oid);
+                found.and_then(|row| Some((row.publication, vec![snap.namespace(row.schema)?.name.clone()])))
+            };
+            let Some((publication, names)) = row else { return Ok(None) };
+            let Some(pubname) = snap.publications().into_iter().find(|p| p.oid == publication).map(|p| p.name.clone()) else {
+                return Ok(None);
+            };
+            let quoted = names.iter().map(|n| quote_identifier(n)).collect::<Result<Vec<_>>>()?.join(".");
+            Ok(Some(Ident {
+                schema: None,
+                name: None,
+                identity: format!("{quoted} in publication {pubname}"),
+                names,
+                args: vec![pubname],
             }))
         }
         ObjClass::Transform => {
@@ -1168,5 +1299,54 @@ mod tests {
     fn missing_type_words() {
         assert_eq!(missing_type_word(ObjClass::Relation), "relation");
         assert_eq!(missing_type_word(ObjClass::Namespace), "schema");
+    }
+
+    #[test]
+    fn partkeydef_of_an_older_expression_key_has_one_collate_clause() -> Result<()> {
+        use crate::model::relation::PartitionKey;
+        use crate::model::StoredExpr;
+        use crate::ddl::spec::{ColumnSpec, CreateTableSpec};
+        use crate::model::relation::{Persistence, RelKind};
+        let (mut kv, env) = testing::bootstrapped()?;
+        let mut oid = 0;
+        let spec = CreateTableSpec {
+            namespace: 2200,
+            name: "t".into(),
+            owner: 10,
+            kind: RelKind::Table,
+            persistence: Persistence::Permanent,
+            columns: vec![ColumnSpec::new("b", pgarbor_types::TypeId::TEXT)],
+            constraints: Vec::new(),
+            options: Vec::new(),
+            if_not_exists: false,
+            inherits: Vec::new(),
+            extra: Default::default(),
+        };
+        let (_, mut env) = testing::run(&mut kv, &env, |t| {
+            oid = t.create_table(&spec)?.ok_or_else(|| PgError::internal("no table"))?.table;
+            Ok(())
+        })?;
+        let c = 950;
+        // As written before `expr_collations`: the expression's collation is in `collations`.
+        for sql in ["(lower(b) COLLATE \"C\")", "lower(b)"] {
+            let (_, next) = testing::run(&mut kv, &env, |t| {
+                t.update_relation(oid, |r| {
+                    r.partition_key = Some(PartitionKey {
+                        strategy: b'r',
+                        columns: vec![0],
+                        exprs: vec![StoredExpr::new(sql)],
+                        expr_types: vec![pgarbor_types::TypeId::TEXT],
+                        expr_collations: Vec::new(),
+                        collations: vec![c],
+                        opclasses: Vec::new(),
+                    });
+                    Ok(())
+                })
+            })?;
+            let expected = if sql.contains("COLLATE") { format!("RANGE (({sql}))") } else { format!("RANGE ({sql})") };
+            assert_eq!(partkeydef(&next, oid)?, Some(expected));
+            env = next;
+        }
+        Ok(())
     }
 }

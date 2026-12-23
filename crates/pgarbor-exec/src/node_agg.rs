@@ -41,20 +41,20 @@
 //! * `order_by` non-empty (ordered-set `WITHIN GROUP` or `agg(x ORDER BY ...)`), or DISTINCT with an
 //!   order-sensitive aggregate: do not transition yet; buffer `(sort key values, arg values)` per
 //!   group and at finalization sort the buffer with
-//!   `sortutil::compare_keys` and feed the sorted rows to `transition`;
+//!   `sortutil::sort_pairs` and feed the sorted rows to `transition`;
 //! * otherwise `state.transition(&arg_values, &FuncCtx)` immediately.
 //! * Finalize the state, using FINALFUNC when specified for a catalog aggregate.
 //! The `FuncCtx` is built like the evaluator's (`eval_call::with_func_ctx`) with `arg_types =
 //! call.arg_types`, `result_type = call.result_type`.
 //! Memory: all groups are held in memory (no spilling in v1). Call `ex.check_interrupts()` at least
 //! every 1024 input rows.
-use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 
 use pgarbor_catalog::model::{FuncKind, Function};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_plan::explain_fmt::ScanCounters;
-use pgarbor_plan::plan::{AggCall, AggStrategy, AggregateNode, NodeKind, PlanNode, SortKeySpec};
+use pgarbor_plan::plan::{AggCall, AggStrategy, AggregateNode, NodeKind, PlanNode, SortKeySpec, WindowCall};
+use crate::node_window::WindowInput;
 use pgarbor_sql::ir::BoundExpr;
 use pgarbor_types::text::collate::with_collation;
 use pgarbor_types::agg::{make_aggregate, AggSpec, AggState, SortOrder};
@@ -72,7 +72,7 @@ use crate::eval::{eval, eval_exprs, eval_opt_qual, eval_qual};
 use crate::hash_memory::HashMemory;
 use crate::eval_call::{call_function, resolve_support_handle, with_collated_ctx};
 use crate::runtime::{Executor, Row, RowSource};
-use crate::sortutil::{compare_keys, SortKeyRt};
+use crate::sortutil::{sort_pairs, SortKeyRt};
 
 /// Grouping masks are `int8` bit sets: at most this many group keys can be told apart.
 const MAX_MASK_KEYS: usize = 63;
@@ -113,6 +113,9 @@ struct AggCallRt {
     /// Input collation.
     collation: Oid,
     distinct_cols: Vec<KeyColumn>,
+    /// Earlier call of the same node whose transition state this call shares (PG `find_compatible_aggref`):
+    /// this call is not fed, and at finalization it takes that call's transition value.
+    share_from: Option<usize>,
 }
 
 /// One grouping set: the group-key positions it groups by, their encodings and its mask.
@@ -120,6 +123,8 @@ struct SetDef {
     members: Vec<usize>,
     key_cols: Vec<KeyColumn>,
     mask: i64,
+    /// Input columns that are keys outside this set: they are NULL where a direct argument reads them.
+    nulled: Vec<usize>,
 }
 
 /// State of one aggregate call within one group.
@@ -364,29 +369,42 @@ impl CatalogCall {
     }
 }
 
-/// Result of a user-defined aggregate window call for every row of a partition. `vals` holds the
-/// arguments of each row (`None` when FILTER rejects it). A frame whose head moves uses the
-/// moving-aggregate functions, as nodeWindowAgg.c does.
+/// Result of a user-defined aggregate window call for every row of a partition. A frame whose head
+/// moves uses the moving-aggregate functions, as nodeWindowAgg.c does; `head_moves` is false when
+/// the call may not use them. With `peers_share_result` (the frame ends at CURRENT ROW or UNBOUNDED
+/// FOLLOWING and excludes nothing) a row whose frame has the same head as the previous one and
+/// already covers it takes that result without another final-function call. `restarts` reads every
+/// frame again from its rows.
 pub(crate) fn user_window_aggregate(
     ex: &mut Executor,
-    agg: Oid,
-    arg_types: &[TypeId],
-    result_type: TypeId,
+    call: &WindowCall,
     head_moves: bool,
-    vals: &[Option<Vec<Datum>>],
+    peers_share_result: bool,
+    restarts: bool,
+    input: &WindowInput,
     frames: &[WinFrame],
 ) -> Result<Vec<Datum>> {
-    let catalog = CatalogCall::lookup(ex.cx, agg, &[], arg_types, result_type, head_moves)?;
-    let mut out = Vec::with_capacity(frames.len());
+    let catalog = CatalogCall::lookup(ex.cx, call.func, &[], &call.arg_types, call.result_type, head_moves)?;
+    let mut out: Vec<Datum> = Vec::with_capacity(frames.len());
     let mut state = catalog.start();
     // The state covers `[lo, hi)`.
     let (mut lo, mut hi) = (0usize, 0usize);
     let mut counter = 0u32;
-    for f in frames {
-        let mut reuse = f.excluded.is_empty() && f.start >= lo && f.start <= hi && f.end >= hi;
+    for (current, f) in frames.iter().enumerate() {
+        if peers_share_result && f.start == lo && current < hi {
+            if let Some(previous) = out.last().cloned() {
+                out.push(previous);
+                continue;
+            }
+        }
+        // A head that moved needs the inverse function, even when FILTER rejected every row that
+        // left (nodeWindowAgg.c restarts such a frame).
+        let head_kept = f.start == lo || (catalog.inverse.is_some() && f.start > lo && f.start < hi);
+        let mut reuse = !restarts && f.excluded.is_empty() && head_kept && f.end >= hi;
         if reuse {
-            for args in vals[lo..f.start].iter().flatten() {
-                if !catalog.remove(ex, &mut state, args)? {
+            for row in lo..f.start {
+                let Some(args) = input.args(ex, row)? else { continue };
+                if !catalog.remove(ex, &mut state, &args)? {
                     reuse = false;
                     break;
                 }
@@ -399,8 +417,8 @@ pub(crate) fn user_window_aggregate(
         for row in hi..f.end {
             ex.tick(&mut counter)?;
             if f.excluded.binary_search(&row).is_err() {
-                if let Some(args) = &vals[row] {
-                    catalog.add(ex, &mut state, args)?;
+                if let Some(args) = input.args(ex, row)? {
+                    catalog.add(ex, &mut state, &args)?;
                 }
             }
         }
@@ -488,6 +506,10 @@ pub fn build_aggregate(node: &PlanNode, n: &AggregateNode, b: &mut BuildCtx) -> 
             crate::perm::require_builtin_privilege(&b.cx.se, call.agg)?;
         }
         calls.push(rt);
+    }
+    for i in 1..calls.len() {
+        let share = (0..i).find(|&j| shares_transition(b.cx, &calls[j], &calls[i]));
+        calls[i].share_from = share;
     }
     let memory = if b.stats.is_some() && matches!(n.strategy, AggStrategy::Hashed) {
         let mut hashed = Vec::with_capacity(sets.len());
@@ -578,6 +600,45 @@ fn build_call(c: &AggCall) -> AggCallRt {
         // An ordered-set aggregate takes its values from the sort.
         collation: c.args.iter().chain(c.order_by.iter().map(|o| &o.expr)).map(|e| e.collation).find(|c| *c != 0).unwrap_or(0),
         distinct_cols: c.args.iter().map(|a| KeyColumn::asc(a.ty).collated(a.collation)).collect(),
+        share_from: None,
+    }
+}
+
+/// PG `find_compatible_aggref`: two catalog aggregate calls over the same input, with the same filter,
+/// DISTINCT and ORDER BY, and the same transition function, state type and initial value, keep one
+/// transition state between them.
+fn shares_transition(cx: &ExecContext, a: &AggCallRt, b: &AggCallRt) -> bool {
+    let (Some(ca), Some(cb)) = (&a.catalog, &b.catalog) else {
+        return false;
+    };
+    if ca.ordered_set || cb.ordered_set || ca.inverse.is_some() || cb.inverse.is_some() {
+        return false;
+    }
+    let (x, y) = (&a.call, &b.call);
+    if !x.direct_args.is_empty() || !y.direct_args.is_empty() || a.collation != b.collation {
+        return false;
+    }
+    if x.args != y.args
+        || x.filter != y.filter
+        || x.star != y.star
+        || x.arg_types != y.arg_types
+        || x.distinct != y.distinct
+        || x.order_by != y.order_by
+    {
+        return false;
+    }
+    // A volatile input is evaluated for each aggregate that names it (PG `find_compatible_agg`).
+    let inputs = x.args.iter().chain(&x.filter).chain(x.order_by.iter().map(|k| &k.expr));
+    if inputs.into_iter().any(pgarbor_plan::pushdown::is_volatile) {
+        return false;
+    }
+    if ca.transition.oid != cb.transition.oid || ca.state_type != cb.state_type {
+        return false;
+    }
+    let snap = cx.se.env.snapshot();
+    match (snap.aggregate_def(x.agg), snap.aggregate_def(y.agg)) {
+        (Some(p), Some(q)) => p.initval == q.initval,
+        _ => false,
     }
 }
 
@@ -596,7 +657,13 @@ fn make_set(members: &[usize], keys: &[BoundExpr]) -> Result<SetDef> {
             mask |= 1u64 << k;
         }
     }
-    Ok(SetDef { members: members.to_vec(), key_cols, mask: mask as i64 })
+    let column = |k: &BoundExpr| match k.kind {
+        pgarbor_sql::ir::ExprKind::InputRef(slot) => Some(slot as usize),
+        _ => None,
+    };
+    let kept: Vec<usize> = members.iter().filter_map(|&k| keys.get(k).and_then(column)).collect();
+    let nulled = keys.iter().filter_map(column).filter(|slot| !kept.contains(slot)).collect();
+    Ok(SetDef { members: members.to_vec(), key_cols, mask: mask as i64, nulled })
 }
 
 /// Fresh states for every aggregate call of a new group. Direct arguments are evaluated only at
@@ -678,6 +745,9 @@ fn feed_row(
     mut memory: Option<(&mut HashMemory, usize, usize)>,
 ) -> Result<()> {
     for (i, (c, inst)) in calls.iter().zip(insts.iter_mut()).enumerate() {
+        if c.share_from.is_some() {
+            continue;
+        }
         if let Some(filter) = &c.call.filter {
             if !eval_qual(ex, filter, row)? {
                 continue;
@@ -709,34 +779,6 @@ fn feed_row(
     Ok(())
 }
 
-/// Stable merge sort of buffered ordered-aggregate rows (fallible comparison, no panics).
-fn sort_items(ex: &mut Executor, keys: &[SortKeyRt], mut items: Vec<SortItem>) -> Result<Vec<SortItem>> {
-    if items.len() <= 1 {
-        return Ok(items);
-    }
-    let mid = items.len() / 2;
-    let right_part = items.split_off(mid);
-    let left = sort_items(ex, keys, items)?;
-    let right = sort_items(ex, keys, right_part)?;
-    let mut l: VecDeque<SortItem> = left.into();
-    let mut r: VecDeque<SortItem> = right.into();
-    let mut out = Vec::with_capacity(l.len() + r.len());
-    loop {
-        let take_right = match (l.front(), r.front()) {
-            (Some(a), Some(b)) => compare_keys(&mut *ex, keys, &a.0, &b.0)? == Ordering::Greater,
-            (Some(_), None) => false,
-            (None, Some(_)) => true,
-            (None, None) => break,
-        };
-        let next = if take_right { r.pop_front() } else { l.pop_front() };
-        match next {
-            Some(item) => out.push(item),
-            None => break,
-        }
-    }
-    Ok(out)
-}
-
 /// Finalize one aggregate call of a group: sort and feed the buffered rows when it has sort keys,
 /// then produce the result.
 fn finish_instance(ex: &mut Executor, c: &AggCallRt, inst: &mut AggInstance) -> Result<Datum> {
@@ -746,7 +788,8 @@ fn finish_instance(ex: &mut Executor, c: &AggCallRt, inst: &mut AggInstance) -> 
     }
     if !c.sort_keys.is_empty() {
         let items = std::mem::take(&mut inst.buf);
-        let sorted = sort_items(ex, &c.sort_keys, items)?;
+        let mut sorted = items;
+        sort_pairs(ex, &c.sort_keys, &mut sorted)?;
         for (_, args) in sorted.iter() {
             inst.transition(ex, c, args)?;
         }
@@ -775,8 +818,23 @@ fn emit_group(
 ) -> Result<Option<Row>> {
     let mut out: Row = Vec::with_capacity(group.keys.len() + calls.len() + 1);
     out.extend(group.keys.iter().cloned());
-    for (c, inst) in calls.iter().zip(group.insts.iter_mut()) {
-        let value = finish_instance(ex, c, inst)?;
+    for (i, c) in calls.iter().enumerate() {
+        if let Some(j) = c.share_from {
+            // The source call precedes this one, so it is already finished: copy its transition value.
+            let shared = match &group.insts[j].state {
+                GroupState::Catalog { value, no_transition_value } => {
+                    GroupState::Catalog { value: value.clone(), no_transition_value: *no_transition_value }
+                }
+                _ => return Err(PgError::internal("a shared aggregate transition state is not a catalog state")),
+            };
+            group.insts[i].state = shared;
+        }
+        for &slot in &set.nulled {
+            if let Some(value) = group.insts[i].direct_row.get_mut(slot) {
+                *value = Datum::Null;
+            }
+        }
+        let value = finish_instance(ex, c, &mut group.insts[i])?;
         out.push(value);
     }
     if grouping {
@@ -969,6 +1027,7 @@ impl RowSource for AggregateOp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
     use std::cell::Cell;
 
     use pgarbor_common::Oid;

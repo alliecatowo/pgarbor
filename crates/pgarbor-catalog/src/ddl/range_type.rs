@@ -10,8 +10,8 @@
 //! and the constructors depend INTERNALly on the type they serve (`depend.rs`).
 use super::ext_operator::{def_qname, def_typename, func_rettype, func_signature, lookup_func_exact, resolve_tn};
 use super::ext_spec::{DefItem, QName};
-use crate::index_am::{builtin_default, default_opclass, equivalent_btree_opclass};
-use crate::builtin::LANG_INTERNAL;
+use crate::index_am::{default_opclass, support_proc, type_opclass};
+use crate::builtin::{BOOTSTRAP_SUPERUSER, LANG_INTERNAL};
 use crate::env::CatalogEnv;
 use crate::errors;
 use crate::model::*;
@@ -133,7 +133,9 @@ fn range_opclass(env: &CatalogEnv, written: Option<&DefItem>, subtype: Oid) -> R
 /// the subtype's default btree order. Text compares by code point under every collation, so the
 /// `*_pattern_ops` classes agree with it.
 fn check_opclass_order(env: &CatalogEnv, opclass: Oid, subtype: Oid) -> Result<()> {
-    if equivalent_btree_opclass(env, opclass).is_some_and(|c| builtin_default(env, subtype, BTREE_AM) == Some(c)) {
+    let compare = |class: Oid| support_proc(env, class, 1);
+    let own = type_opclass(env, subtype, BTREE_AM);
+    if own.is_some_and(|own| own == opclass || compare(own).is_some() && compare(own) == compare(opclass)) {
         return Ok(());
     }
     let info = env.opclass_info(opclass);
@@ -198,6 +200,16 @@ impl<'a> CatalogTxn<'a> {
         self.put_shell_type(ns, &name.name)
     }
 
+    /// The shell that CREATE FUNCTION makes for an undefined return type (PG `compute_return_type`): it needs
+    /// CREATE on the schema and no superuser, unlike `CREATE TYPE name;`.
+    pub fn create_return_shell(&mut self, name: &QName) -> Result<Oid> {
+        let env = self.env()?;
+        let ns = env.creation_namespace_for(name.schema.as_deref(), &name.name)?;
+        self.require_schema_create(ns)?;
+        self.check_type_name_free(ns, &name.name)?;
+        self.put_shell_type(ns, &name.name)
+    }
+
     pub(super) fn require_superuser_for_base_type(&mut self) -> Result<()> {
         let cur = self.current_user();
         if self.is_superuser(cur)? {
@@ -244,6 +256,21 @@ impl<'a> CatalogTxn<'a> {
                 "subtype" => subtype = resolve_tn(&env, &def_typename(d)?.0)?,
                 "multirange_type_name" => {
                     let q = def_qname(d)?;
+                    // A type keyword is read as a type name, which gram.y spells with the catalog's name.
+                    let keyword = match q.name.as_str() {
+                        "int" | "integer" => Some("int4"),
+                        "smallint" => Some("int2"),
+                        "bigint" => Some("int8"),
+                        "real" => Some("float4"),
+                        "float" => Some("float8"),
+                        "decimal" | "dec" => Some("numeric"),
+                        "boolean" => Some("bool"),
+                        _ => None,
+                    };
+                    // That type is taken, which PostgreSQL says before it looks at who may create there.
+                    if let (None, Some(name)) = (&q.schema, keyword) {
+                        return Err(errors::type_already_exists(name, false));
+                    }
                     let multi_ns = env.creation_namespace_for(q.schema.as_deref(), &q.name)?;
                     self.require_schema_create(multi_ns)?;
                     multirange_name = Some((multi_ns, q.name));
@@ -386,11 +413,11 @@ impl<'a> CatalogTxn<'a> {
         ];
         let mut range_ctors = Vec::new();
         for f in &of_range {
-            range_ctors.push(self.store_function(f, false)?);
+            range_ctors.push(self.store_function_owned(f, false, BOOTSTRAP_SUPERUSER)?);
         }
         let mut multi_ctors = Vec::new();
         for f in &of_multirange {
-            multi_ctors.push(self.store_function(f, false)?);
+            multi_ctors.push(self.store_function_owned(f, false, BOOTSTRAP_SUPERUSER)?);
         }
         self.update_type(range, |t| {
             if let TypeDef::Range(r) = &mut t.def {

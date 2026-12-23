@@ -49,3 +49,38 @@ fn changing_an_attribute_type_converts_the_rows_and_defaults_of_typed_tables() {
     assert_eq!(error.sqlstate.code(), "42804");
     assert_eq!(error.message, "column \"b\" cannot be cast automatically to type integer");
 }
+
+/// `ALTER TABLE ... OF` and `NOT OF`. Messages are PostgreSQL 18.6's.
+#[test]
+fn a_table_takes_and_leaves_a_type() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(
+        &mut s,
+        "CREATE TYPE c AS (a int, b text); CREATE TYPE c2 AS (a int, x text); CREATE TYPE c3 AS (a int); \
+         CREATE TYPE c4 AS (a int, b varchar); CREATE TYPE c5 AS (a int, b text, z int); CREATE TYPE e AS ENUM ('x'); \
+         CREATE TABLE t (a int, gone int, b text); ALTER TABLE t DROP COLUMN gone; CREATE TABLE p (a int, b text); \
+         CREATE TABLE ch () INHERITS (p); CREATE VIEW v AS SELECT 1 AS a",
+    );
+    for (sql, state, message) in [
+        ("ALTER TABLE t OF e", "42809", "type e is not a composite type"),
+        ("ALTER TABLE t OF nope", "42704", "type \"nope\" does not exist"),
+        ("ALTER TABLE t OF p", "42809", "type p is the row type of another table"),
+        ("ALTER TABLE v OF c", "42809", "ALTER action OF cannot be performed on relation \"v\""),
+        ("ALTER TABLE ch OF c", "42809", "typed tables cannot inherit"),
+        ("ALTER TABLE t OF c2", "42804", "table has column \"b\" where type requires \"x\""),
+        ("ALTER TABLE t OF c3", "42804", "table has extra column \"b\""),
+        ("ALTER TABLE t OF c4", "42804", "table \"t\" has different type for column \"b\""),
+        ("ALTER TABLE t OF c5", "42804", "table is missing column \"z\""),
+        ("ALTER TABLE t NOT OF", "42809", "\"t\" is not a typed table"),
+    ] {
+        let e = s.simple_query(sql).expect_err(sql);
+        assert_eq!((e.sqlstate.code(), e.message.as_str()), (state, message), "{sql}");
+    }
+    let of = "SELECT reloftype::regtype::text FROM pg_class WHERE relname = 't'";
+    execute(&mut s, "ALTER TABLE t OF c");
+    assert_eq!(rows(&mut s, of), [[Datum::Text("c".into())]]);
+    assert!(s.simple_query("ALTER TABLE t ADD COLUMN q int").is_err(), "a typed table has the columns of its type");
+    execute(&mut s, "ALTER TABLE t NOT OF; ALTER TABLE t ADD COLUMN q int");
+    assert_eq!(rows(&mut s, of), [[Datum::Text("-".into())]]);
+}

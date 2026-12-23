@@ -57,6 +57,25 @@ fn at(e: PgError, pos: Option<u32>) -> PgError {
     diag::with_position(e, pos.filter(|&p| p > 0))
 }
 
+/// PG `transformJsonBehavior`: a DEFAULT expression must have the collation that the RETURNING type gives the
+/// JSON result (42P21 `collation of DEFAULT expression conflicts with RETURNING clause`, detail `"x" versus "y"`).
+fn check_default_collation(b: &Binder, value: &BoundExpr, returning: TypeId, pos: Option<u32>) -> Result<()> {
+    let target = TypeEnv::type_info(b.env, returning.oid).map_or(0, |t| t.collation);
+    // A `COLLATE` that orders as the default stays on its own node only.
+    let got = match (&value.kind, value.collation) {
+        (ExprKind::Collate(c), _) => c.collation,
+        (_, 0) => TypeEnv::type_info(b.env, value.ty.oid).map_or(0, |t| t.collation),
+        (_, c) => c,
+    };
+    if target == 0 || got == 0 || got == target {
+        return Ok(());
+    }
+    let name = |c: u32| b.env.collation_info(c).map_or_else(String::new, |info| info.name);
+    let err = PgError::new(SqlState::COLLATION_MISMATCH, "collation of DEFAULT expression conflicts with RETURNING clause")
+        .with_detail(format!("\"{}\" versus \"{}\"", name(got), name(target)));
+    Err(at(err, pos))
+}
+
 impl<'a> Call<'a> {
     fn of(f: &'a Function) -> Result<Option<Call<'a>>> {
         let [ObjectNamePart::Identifier(id)] = f.name.0.as_slice() else { return Ok(None) };
@@ -105,6 +124,31 @@ fn pseudo_returning() -> PgError {
     PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "returning pseudo-types is not supported in SQL/JSON functions")
 }
 
+/// PG `ValidJsonBehaviorDefaultExpr` and the two checks after it: a DEFAULT is a constant, a function or an
+/// operator (under casts and domain checks), with no column reference and no set.
+fn check_default_expr(e: &BoundExpr, pos: Option<u32>) -> Result<()> {
+    fn valid_shape(e: &BoundExpr) -> bool {
+        match &e.kind {
+            ExprKind::Const(_) | ExprKind::FuncCall(_) | ExprKind::Op(_) => true,
+            ExprKind::Cast(c) => valid_shape(&c.arg),
+            ExprKind::CoerceToDomain(c) => valid_shape(&c.arg),
+            ExprKind::Collate(c) => valid_shape(&c.arg),
+            _ => false,
+        }
+    }
+    let data = |msg: &str| at(PgError::new(SqlState(*b"42804"), msg), pos);
+    if !valid_shape(e) {
+        return Err(data("can only specify a constant, non-aggregate function, or operator expression for DEFAULT"));
+    }
+    if e.any(&mut |x| matches!(x.kind, ExprKind::Column(_))) {
+        return Err(data("DEFAULT expression must not contain column references"));
+    }
+    if e.contains_srf() {
+        return Err(data("DEFAULT expression must not return a set"));
+    }
+    Ok(())
+}
+
 fn is_string(env: &dyn TypeEnv, oid: u32) -> bool {
     let base = base_type_and_typmod(env, oid, -1).0;
     pgarbor_types::registry::type_category(env, base) == b'S'
@@ -134,10 +178,28 @@ fn path_item(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
     coerce::coerce_strict(b, &arg, TypeId::of(oids::JSONPATH), CastContext::Explicit, CoercionForm::Implicit)
 }
 
+/// A `PASSING` value: a type that jsonpath has no item for is passed as its JSON (PG
+/// `transformJsonValueExpr` with `isarg`).
+fn passing_value(b: &mut Binder, e: &sqlparser::ast::Expr, ec: ExprCtx) -> Result<BoundArg> {
+    let arg = bind_arg(b, e, ec)?;
+    let ty = arg.expr.ty;
+    let native = matches!(
+        ty.oid,
+        oids::BOOL | oids::NUMERIC | oids::INT2 | oids::INT4 | oids::INT8 | oids::FLOAT4 | oids::FLOAT8 | oids::TEXT | oids::VARCHAR
+            | oids::DATE | oids::TIME | oids::TIMETZ | oids::TIMESTAMP | oids::TIMESTAMPTZ | oids::JSON | oids::JSONB | oids::UNKNOWN
+    ) || pgarbor_types::registry::type_category(b.env, ty.oid) == b'S';
+    if native {
+        return Ok(arg);
+    }
+    let kind = JsonCtorKind::Format { explicit: false, encoding: false };
+    let ctor = JsonCtorExpr { kind, args: vec![arg.expr], absent_on_null: false, unique_keys: false };
+    Ok(BoundArg::new(BoundExpr::new(ExprKind::JsonCtor(Box::new(ctor)), TypeId::of(oids::JSON)), arg.pos))
+}
+
 fn passing(b: &mut Binder, call: &Call, spec: &Jsonb, ec: ExprCtx) -> Result<Vec<(String, BoundExpr)>> {
     let mut out = Vec::new();
     for p in list(spec, "passing") {
-        let arg = bind_arg(b, call.expr(number(p, "arg"))?, ec)?;
+        let arg = passing_value(b, call.expr(number(p, "arg"))?, ec)?;
         let value = coerce::resolve_unknown_output(b, &arg)?;
         out.push((text(p, "name").ok_or_else(broken)?.to_string(), value));
     }
@@ -187,13 +249,29 @@ fn behavior(
         ("empty_object", SqlJsonOp::Query) => Some(JsonBehavior::EmptyObject),
         ("default", SqlJsonOp::Value | SqlJsonOp::Query) => {
             let arg = bind_arg(b, call.expr(number(item, "arg"))?, ec)?;
-            let value = match coerce::try_coerce(b, &arg, returning, CastContext::Assignment, CoercionForm::Implicit)? {
+            check_default_expr(&arg.expr, arg.pos)?;
+            // PG `transformJsonBehavior`: a string or bit target takes an assignment cast, any other an explicit one.
+            let env: &dyn TypeEnv = b.env;
+            let base = base_type_and_typmod(env, returning.oid, -1).0;
+            let context = if is_string(env, base) || matches!(base, oids::BIT | oids::VARBIT) {
+                CastContext::Assignment
+            } else {
+                CastContext::Explicit
+            };
+            let value = match coerce::try_coerce(b, &arg, returning, context, CoercionForm::Implicit)? {
                 Some(v) => v,
+                // A jsonb value is coerced at run time (`json_populate_type`), so it is not refused here.
+                None if arg.ty().oid == oids::JSONB => {
+                    let plan = pgarbor_types::cast::CastPlan { from: arg.ty(), to: returning, context: CastContext::Explicit, steps: Vec::new() };
+                    coerce::make_cast_node(arg.expr.clone(), plan, CoercionForm::Implicit)
+                }
                 None => {
                     let msg = format!("cannot cast behavior expression of type {} to {}", b.type_name(arg.ty()), b.type_name(returning));
-                    return Err(at(PgError::new(SqlState(*b"42846"), msg), arg.pos));
+                    let hint = format!("You will need to explicitly cast the expression to type {}.", b.type_name(returning));
+                    return Err(at(PgError::new(SqlState(*b"42846"), msg).with_hint(hint), arg.pos));
                 }
             };
+            check_default_collation(b, &value, returning, arg.pos)?;
             Some(JsonBehavior::Default(Box::new(value)))
         }
         _ => None,
@@ -247,6 +325,9 @@ pub(super) fn column_name(f: &Function) -> Option<String> {
     if id.value == crate::parser_sqljson::JSON_CTOR_UNIQUE_MARKER {
         return Some("json".to_string());
     }
+    if let Some((name, _)) = id.value.split_once(crate::parser_sqljson::OUTPUT_FORMAT_MARKER).filter(|(n, _)| !n.is_empty()) {
+        return Some(name.trim_end_matches(crate::parser::JSON_UNIQUE_KEYS_MARKER).to_ascii_lowercase());
+    }
     let call = Call::of(f).ok()??;
     let name = text(&call.spec, "fn")?.to_ascii_lowercase();
     Some(name.strip_suffix("_query").filter(|n| *n == "json_array").map_or(name.clone(), str::to_string))
@@ -271,6 +352,10 @@ pub(super) fn bind_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<Opt
     };
     let context = context_item(b, call.expr(number(spec, "context"))?, ec)?;
     let path = path_item(b, call.expr(number(spec, "path"))?, ec)?;
+    if func == "JSON_VALUE" && matches!(spec.get_key("format"), Some(Jsonb::Bool(true))) {
+        let e = PgError::syntax("cannot specify FORMAT JSON in RETURNING clause of JSON_VALUE()", None);
+        return Err(at(e, number(spec, "format_at")));
+    }
     let passing = passing(b, &call, spec, ec)?;
     let returning = match number(spec, "returning") {
         Some(i) => call.returning(b, Some(i))?,
@@ -299,72 +384,44 @@ pub(super) fn bind_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<Opt
     Ok(Some(BoundExpr::new(ExprKind::SqlJson(Box::new(expr)), returning)))
 }
 
-/// `JSON_ARRAY(query)`: the rewritten argument is `ARRAY(query)`.
+/// `JSON_ARRAY(query)`: the parser made the `JSON_ARRAYAGG` sub-query that PG makes of it
+/// (`transformJsonArrayQueryConstructor`), which holds the query once; binding its alias checks that the query
+/// has one column.
 fn bind_array_query(b: &mut Binder, call: &Call, ec: ExprCtx) -> Result<BoundExpr> {
-    let array = bind_arg(b, call.expr(number(&call.spec, "context"))?, ec).map_err(|e| {
+    let bound = bind_arg(b, call.expr(number(&call.spec, "aggregate"))?, ec).map_err(|e| {
         if e.message == "subquery must return only one column" {
             at(PgError { position: None, ..e }, number(&call.spec, "at"))
         } else {
             e
         }
     })?;
-    let explicit = match number(&call.spec, "returning") {
-        Some(i) => Some(call.returning(b, Some(i))?),
-        None => None,
-    };
-    // An array or composite column is aggregated without building an array of the rows.
-    let nested = match &array.expr.kind {
-        ExprKind::SubLink(link) => link.subquery.output.first().is_some_and(|c| {
-            c.ty == TypeId::RECORD
-                || pgarbor_types::registry::element_type_of(b.env, c.ty.oid).is_some()
-                || pgarbor_types::registry::type_category(b.env, c.ty.oid) == b'C'
-        }),
-        _ => false,
-    };
-    if nested {
-        let mut expr = array.expr;
-        let ExprKind::SubLink(link) = &mut expr.kind else { return Err(broken()) };
-        link.kind = SubLinkKind::JsonArray;
-        expr.ty = TypeId::of(oids::JSON);
-        return cast_ctor_result(b, expr, explicit.unwrap_or(TypeId::of(oids::JSON)));
-    }
-    let returning = match explicit {
-        Some(ty) => ty,
-        None if registry_is_jsonb_array(b.env, array.ty().oid) => TypeId::of(oids::JSONB),
-        None => TypeId::of(oids::JSON),
-    };
-    let ctor = JsonCtorExpr {
-        kind: JsonCtorKind::ArrayQuery,
-        args: vec![array.expr],
-        absent_on_null: true,
-        unique_keys: false,
-    };
-    finish_ctor(b, ctor, returning)
+    Ok(bound.expr)
 }
 
-fn registry_is_jsonb_array(env: &dyn TypeEnv, oid: u32) -> bool {
-    pgarbor_types::registry::element_type_of(env, oid) == Some(oids::JSONB)
-}
-
-/// Build a constructor node, casting its json result to a non-json `RETURNING` type.
+/// Build a constructor node, converting its json result to a non-json `RETURNING` type.
 pub(super) fn finish_ctor(b: &mut Binder, ctor: JsonCtorExpr, returning: TypeId) -> Result<BoundExpr> {
     let natural = TypeId::of(if returning.oid == oids::JSONB { oids::JSONB } else { oids::JSON });
     let node = BoundExpr::new(ExprKind::JsonCtor(Box::new(ctor)), natural);
     cast_ctor_result(b, node, returning)
 }
 
-/// Convert a constructor's `json` (or `jsonb`) result to its `RETURNING` type.
-fn cast_ctor_result(b: &mut Binder, node: BoundExpr, returning: TypeId) -> Result<BoundExpr> {
+fn plumbing(kind: JsonCtorKind, arg: BoundExpr, ty: TypeId) -> BoundExpr {
+    let ctor = JsonCtorExpr { kind, args: vec![arg], absent_on_null: false, unique_keys: false };
+    BoundExpr::new(ExprKind::JsonCtor(Box::new(ctor)), ty)
+}
+
+/// Convert a constructor's result to its `RETURNING` type, by assignment (PG `coerceJsonFuncExpr`).
+pub(super) fn cast_ctor_result(b: &mut Binder, node: BoundExpr, returning: TypeId) -> Result<BoundExpr> {
     if returning == node.ty {
         return Ok(node);
     }
-    if returning.oid == oids::BYTEA {
-        // `absent_on_null` tells deparse that the encoding is the constructor's own `RETURNING`.
-        let ctor = JsonCtorExpr { kind: JsonCtorKind::Encode, args: vec![node], absent_on_null: true, unique_keys: false };
-        return Ok(BoundExpr::new(ExprKind::JsonCtor(Box::new(ctor)), returning));
-    }
-    let arg = BoundArg::new(node, None);
-    coerce::coerce_strict(b, &arg, returning, CastContext::Explicit, CoercionForm::Explicit)
+    let converted = if returning.oid == oids::BYTEA {
+        plumbing(JsonCtorKind::Encode, node, returning)
+    } else {
+        let arg = BoundArg::new(node, None);
+        coerce::coerce_strict(b, &arg, returning, CastContext::Assignment, CoercionForm::Implicit)?
+    };
+    Ok(plumbing(JsonCtorKind::Output, converted, returning))
 }
 
 /// `FROM JSON_TABLE(..)`: the expression and its output columns, or `None` for any other function.
@@ -481,7 +538,9 @@ fn level(
             on_error,
             column: Some(name),
         };
-        columns.push(JsonTableColumn::Value { expr: Box::new(expr), ty, format_json });
+        // PG `get_json_table_columns`: only a string column of a query prints its FORMAT JSON.
+        let printed = format_json && kind != "exists" && pgarbor_types::registry::type_category(b.env, ty.oid) == b'S';
+        columns.push(JsonTableColumn::Value { expr: Box::new(expr), ty, format_json: printed });
     }
     columns.append(&mut nested_columns);
     out.append(&mut nested_out);
@@ -510,9 +569,17 @@ pub(super) fn bind_is_json(b: &mut Binder, left: &Expr, list: &[Expr], ec: ExprC
     let env: &dyn TypeEnv = b.env;
     let base = base_type_and_typmod(env, ty.oid, -1).0;
     if !matches!(base, oids::JSON | oids::JSONB | oids::BYTEA) && !is_string(env, base) {
+        // PG `transformJsonIsPredicate` gives this error no position.
         let msg = format!("cannot use type {} in IS JSON predicate", b.type_name(ty));
-        return Err(at(PgError::new(SqlState(*b"42804"), msg), arg.pos));
+        return Err(PgError::new(SqlState(*b"42804"), msg));
     }
+    // PG `transformJsonParseArg`: a string-category input is coerced implicitly to text, and a type without
+    // that cast is refused (42846) at the argument.
+    let value = if is_string(env, base) {
+        coerce::coerce_strict(b, &BoundArg::new(value, arg.pos), TypeId::of(oids::TEXT), CastContext::Implicit, CoercionForm::Implicit)?
+    } else {
+        value
+    };
     let node = IsJsonExpr { arg: value, negated, kind, unique_keys };
     Ok(Some(BoundExpr::new(ExprKind::IsJson(Box::new(node)), TypeId::BOOL)))
 }

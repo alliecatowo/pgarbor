@@ -48,7 +48,7 @@
 //! - Dropping the last visible column is allowed (zero-column table).
 //!
 //! Composite types (`RelKind::CompositeType`, reached through ALTER TYPE ... ATTRIBUTE) are accepted by
-//! all four functions; ALTER TYPE queues `FollowUp::RequireEmptyTable` and ADD/DROP ATTRIBUTE may queue
+//! all four functions; ALTER ATTRIBUTE TYPE refuses while a column stores the type and ADD/DROP ATTRIBUTE may queue
 //! `FollowUp::ConformComposite` for each table column that stores the composite type (see `typedef.rs`).
 //!
 //! ## RENAME COLUMN ([`CatalogTxn::rename_column`])
@@ -82,7 +82,7 @@
 //!   0A000 `errors::cannot_alter_type_used_by_generated`, and by partition keys (later);
 //! - re-derives index keys that are plain references to the column (`IndexKey::type_id`, `collation`,
 //!   `opclass` = default btree opclass of the new type, 42704 `errors::no_default_opclass` if none);
-//!   indexes with expression/predicate on the column: left as is (the binder re-validates);
+//!   indexes with expression/predicate on the column: rebuilt when the collation of the column changes;
 //! - re-validates FKs on both sides (referencing column type changed, or referenced column type
 //!   changed): pair compatibility as in `add_constraint`, else 42804 `errors::fk_cannot_be_implemented`;
 //!   `ForeignKey::*_eq_ops` recomputed or cleared;
@@ -261,9 +261,9 @@ impl<'a> CatalogTxn<'a> {
         Ok(StoredExpr::new(sql).with_deps(vec![ObjectAddress::relation(seq)]))
     }
 
-    /// Every table column that stores values of `composite`, directly or inside an array, domain,
-    /// range, multirange or other composite type (PG `find_composite_type_dependencies`).
-    fn columns_storing(&mut self, composite: &Relation) -> Result<Vec<(Oid, i16)>> {
+    /// The row type of `composite` and every type that holds values of it: arrays, domains, ranges,
+    /// multiranges, composite types and the row types of tables and views.
+    fn types_containing(&mut self, composite: &Relation) -> Result<BTreeSet<Oid>> {
         let snap = self.snapshot()?;
         let mut containing = BTreeSet::from([composite.rowtype]);
         if composite.array_type != 0 {
@@ -285,7 +285,7 @@ impl<'a> CatalogTxn<'a> {
                     }
                 }
             }
-            for r in snap.user_relations().filter(|r| r.kind == RelKind::CompositeType) {
+            for r in snap.user_relations().filter(|r| r.rowtype != 0) {
                 if r.visible_columns().any(|c| containing.contains(&c.type_id.oid)) {
                     containing.insert(r.rowtype);
                     if r.array_type != 0 {
@@ -297,20 +297,59 @@ impl<'a> CatalogTxn<'a> {
                 break;
             }
         }
-        Ok(snap
+        Ok(containing)
+    }
+
+    /// Every table column that stores values of `composite` (see [`Self::types_containing`]).
+    fn columns_storing(&mut self, composite: &Relation) -> Result<Vec<(Oid, i16)>> {
+        let containing = self.types_containing(composite)?;
+        Ok(self
+            .snapshot()?
             .user_relations()
             .filter(|r| matches!(r.kind, RelKind::Table | RelKind::PartitionedTable | RelKind::MatView))
             .flat_map(|r| r.visible_columns().filter(|c| containing.contains(&c.type_id.oid)).map(|c| (r.oid, c.attnum)))
             .collect())
     }
 
-    /// Composite type changed: every table column that stores it must be empty (executor check).
-    fn queue_composite_followups(&mut self, composite: &Relation) -> Result<()> {
-        let origin_table = composite.kind != RelKind::CompositeType;
-        for (table, attnum) in self.columns_storing(composite)? {
-            self.follow_up(FollowUp::RequireEmptyTable { table, attnum, type_oid: composite.rowtype, origin_table });
+    /// The first column, `table.column`, whose stored values are or hold rows of `composite`; the columns of
+    /// an index with key expressions count (PG `find_composite_type_dependencies`).
+    fn row_type_use(&mut self, composite: &Relation) -> Result<Option<String>> {
+        let name = |relation: &str, column: &str| format!("{relation}.{column}");
+        if let Some(&(user, attnum)) = self.columns_storing(composite)?.first() {
+            let table = self.data().relations.get(&user);
+            let column = table.and_then(|t| t.column(attnum).map(|c| name(&t.name, &c.name)));
+            return column.map(Some).ok_or_else(|| errors::cache_lookup_failed("relation", user));
         }
+        let containing = self.types_containing(composite)?;
+        Ok(self.data().indexes.values().find_map(|i| {
+            let key = i.keys.iter().find(|k| k.expr.is_some() && containing.contains(&k.type_id.oid));
+            key.map(|k| name(&i.name, &k.name))
+        }))
+    }
+
+    /// A change of `composite` that rewrites its rows is refused while a column stores such rows, whether or
+    /// not there are any. For a table PostgreSQL finds this out when it rewrites the table.
+    pub(crate) fn refuse_row_type_use(&mut self, composite: &Relation) -> Result<()> {
+        let Some(column) = self.row_type_use(composite)? else { return Ok(()) };
+        if composite.kind == RelKind::CompositeType {
+            return Err(errors::cannot_alter_type_column_uses_it(&composite.name, &column));
+        }
+        let refusal = errors::cannot_alter_table_column_uses_row_type(&composite.name, &column);
+        self.follow_up(FollowUp::Refuse(Box::new(refusal)));
         Ok(())
+    }
+
+    /// `ty`, the type of a column of `rel`, may not hold rows of `rel` (PG `CheckAttributeType`).
+    fn check_not_member_of_itself(&mut self, rel: &Relation, ty: Oid) -> Result<()> {
+        let containing = self.types_containing(rel)?;
+        if rel.rowtype == 0 || !containing.contains(&ty) {
+            return Ok(());
+        }
+        let name = pgarbor_types::names::display_name(&self.env()?, rel.rowtype);
+        Err(PgError::new(
+            SqlState::INVALID_TABLE_DEFINITION,
+            format!("composite type {name} cannot be made a member of itself"),
+        ))
     }
 
     /// A composite type gained or lost an attribute: rewrite the values already stored.
@@ -374,6 +413,7 @@ impl<'a> CatalogTxn<'a> {
         let info = env
             .type_info(column.type_id.oid)
             .ok_or_else(|| errors::cache_lookup_failed("type", column.type_id.oid))?;
+        self.check_not_member_of_itself(&rel, column.type_id.oid)?;
         let attnum = rel.next_attnum();
         let collation = column.collation.unwrap_or(info.collation);
         let mut col = Column::new(attnum, column.name.clone(), column.type_id, collation);
@@ -403,15 +443,27 @@ impl<'a> CatalogTxn<'a> {
                 col.default = Some(ColumnDefault { oid, expr: Self::bind_self_deps(d, table) });
                 if column.default_is_volatile {
                     rewrite = true;
-                } else {
+                } else if rel.kind.has_storage() {
+                    // Only stored rows can lack the column.
                     col.missing_value = column.fast_default.clone();
                 }
                 plain_default = true;
-            } else if column.fast_default.is_some() {
+            } else if column.default_is_volatile {
+                // The default of the type, or NULL for its constraints to check.
+                rewrite = true;
+                plain_default = true;
+            } else if column.fast_default.is_some() && rel.kind.has_storage() {
                 // The domain's DEFAULT is the missing value of existing rows.
                 col.missing_value = column.fast_default.clone();
                 plain_default = true;
             }
+        }
+
+        // PG `ATExecAddColumn`: a domain with constraints has every row's value checked, so the rows
+        // are rewritten and none reads a missing value.
+        if !composite && column.generated.is_none() && self.snapshot()?.is_constrained_domain(column.type_id.oid) {
+            rewrite = true;
+            col.missing_value = None;
         }
 
         self.update_relation(table, move |r| {
@@ -480,7 +532,17 @@ impl<'a> CatalogTxn<'a> {
             }
             // NOT NULL constraint (t_a_not_null).
             if let Some(name) = &want_not_null {
-                self.ensure_not_null(table, attnum, name.as_deref(), false)?;
+                let no_inherit = column.not_null_no_inherit;
+                if no_inherit && rel.kind == RelKind::PartitionedTable {
+                    return Err(errors::partitioned_not_null_no_inherit());
+                }
+                let (oid, _) = self.ensure_not_null(table, attnum, name.as_deref(), false)?;
+                if no_inherit {
+                    self.update_constraint(oid, |c| {
+                        c.no_inherit = true;
+                        Ok(())
+                    })?;
+                }
             }
         }
 
@@ -495,8 +557,8 @@ impl<'a> CatalogTxn<'a> {
             self.follow_up(FollowUp::ValidateNotNull { table, attnum });
         }
         // ADD ATTRIBUTE on a composite leaves stored values alone (oracle: succeeds with rows present).
-        if !composite && (rewrite || column.fast_default.is_some()) {
-            self.queue_composite_followups(&rel)?;
+        if !composite && (rewrite || column.fast_default.is_some() || column.generated.is_some() || plain_default) {
+            self.refuse_row_type_use(&rel)?;
         }
         if composite {
             self.queue_composite_conform(&rel)?;
@@ -720,6 +782,28 @@ impl<'a> CatalogTxn<'a> {
         })
     }
 
+    /// Give expression key `pos` of `index` the collations its expression derives since a column it
+    /// reads was altered. The statement that altered the column rebuilds the index.
+    pub fn set_index_key_collation(&mut self, index: Oid, pos: usize, collation: Oid, expr_collation: Oid) -> Result<()> {
+        let snap = self.snapshot()?;
+        let env = self.env()?;
+        let ix = snap.index(index).ok_or_else(|| errors::cache_lookup_failed("index", index))?;
+        let key = ix.keys.get(pos).ok_or_else(|| errors::cache_lookup_failed("index key", index))?;
+        let entry = super::index::entry_collation(&env, collation, key.opclass);
+        if ix.method == IndexMethod::Btree && pos < ix.n_key_columns as usize {
+            index_am::require_key_order(&env, entry, key.type_id)?;
+            super::index::require_deterministic_pattern(&env, collation, key.opclass)?;
+        }
+        self.update_index(index, move |ix| {
+            if let Some(k) = ix.keys.get_mut(pos) {
+                k.collation = collation;
+                k.expr_collation = expr_collation;
+                k.entry_collation = entry;
+            }
+            Ok(())
+        })
+    }
+
     /// ALTER TABLE ALTER COLUMN TYPE (module docs).
     // CONTRACT
     #[allow(clippy::too_many_arguments)]
@@ -775,6 +859,7 @@ impl<'a> CatalogTxn<'a> {
             }
         }
 
+
         // New type metadata.
         let info = env
             .type_info(new_type.oid)
@@ -782,6 +867,7 @@ impl<'a> CatalogTxn<'a> {
         if info.typtype == b'p' {
             return Err(errors::column_has_pseudo_type(column, &info.name));
         }
+        self.check_not_member_of_itself(&rel, new_type.oid)?;
         let collation = new_collation.unwrap_or(info.collation);
 
         // Identity sequence follows the column type.
@@ -863,20 +949,27 @@ impl<'a> CatalogTxn<'a> {
             fk_updates.push((c.oid, pf, pp, ff));
         }
 
-        // Plain index keys on the column.
-        let mut index_updates: Vec<(Oid, Vec<usize>)> = Vec::new();
+        // Plain index keys on the column. Expression keys take their collations from the expression as it
+        // binds to the altered table, which the caller does ([`Self::set_index_key_collation`]).
+        let mut index_updates: Vec<(Oid, Vec<usize>, bool)> = Vec::new();
         for ix in snap.indexes_of(table) {
             let positions: Vec<usize> =
                 ix.keys.iter().enumerate().filter(|(_, k)| k.column == Some(attnum)).map(|(i, _)| i).collect();
-            if !positions.is_empty() {
-                index_updates.push((ix.oid, positions));
+            // Another collation can change what an expression or predicate over the column says of a row,
+            // even where the entries stay in the same order (`a = 'x'`).
+            let reads = |e: &StoredExpr| e.depends_on.contains(&addr);
+            let reevaluate = collation != old_col.collation
+                && (ix.predicate.as_ref().is_some_and(reads)
+                    || ix.keys.iter().any(|k| k.expr.as_ref().is_some_and(reads)));
+            if !positions.is_empty() || reevaluate {
+                index_updates.push((ix.oid, positions, reevaluate));
             }
         }
         // Each index is rebuilt for the new type, under its own access method (PG `ResolveOpClass`
         // over the definition `pg_get_indexdef` prints, which omits a default operator class).
         let tid = TypeId::new(new_type.oid, new_type.typmod);
         let mut new_opclasses: Vec<(Oid, usize, Oid)> = Vec::new();
-        for (ix_oid, positions) in &index_updates {
+        for (ix_oid, positions, ..) in &index_updates {
             let Some(ix) = snap.index(*ix_oid) else { continue };
             let constraint = ix.constraint.filter(|_| ix.exclusion).and_then(|c| snap.constraint(c));
             if constraint.is_some_and(|c| c.period) && positions.contains(&(usize::from(ix.n_key_columns) - 1)) {
@@ -939,7 +1032,7 @@ impl<'a> CatalogTxn<'a> {
         };
 
         // ---- writes ----
-        for (ix_oid, positions) in index_updates {
+        for (ix_oid, positions, reevaluate) in index_updates {
             let classes: Vec<(usize, Oid)> =
                 new_opclasses.iter().filter(|(i, _, _)| *i == ix_oid).map(|(_, p, o)| (*p, *o)).collect();
             let old_collation = old_col.collation;
@@ -948,18 +1041,30 @@ impl<'a> CatalogTxn<'a> {
                 None => return Err(errors::cache_lookup_failed("index", ix_oid)),
             };
             let env = self.env()?;
-            let entry_collations: Vec<Oid> = orders
+            let declared: Vec<(Oid, Oid)> = orders
                 .iter()
                 .enumerate()
                 .map(|(p, (own, opclass))| {
-                    let own = if positions.contains(&p) && (*own == old_collation || collation == 0) { collation } else { *own };
-                    let opclass = classes.iter().find(|(at, _)| *at == p).map_or(*opclass, |(_, o)| *o);
-                    super::index::entry_collation(&env, own, opclass)
+                    let follows = positions.contains(&p) && (*own == old_collation || collation == 0);
+                    let own = if follows { collation } else { *own };
+                    (own, classes.iter().find(|(at, _)| *at == p).map_or(*opclass, |(_, o)| *o))
                 })
                 .collect();
-            // The entries are in another order than before: write them again (a rewrite does it anyway).
+            let entry_collations: Vec<Oid> =
+                declared.iter().map(|&(own, opclass)| super::index::entry_collation(&env, own, opclass)).collect();
+            if let Some(ix) = self.data.indexes.get(&ix_oid).filter(|ix| ix.method == IndexMethod::Btree) {
+                for &p in positions.iter().filter(|p| **p < ix.n_key_columns as usize) {
+                    if let Some(entry) = entry_collations.get(p) {
+                        index_am::require_key_order(&env, *entry, tid)?;
+                    }
+                    if let Some(&(own, opclass)) = declared.get(p) {
+                        super::index::require_deterministic_pattern(&env, own, opclass)?;
+                    }
+                }
+            }
+            // The entries are no longer right or in order: write them again (a rewrite does it anyway).
             let stale = |ix: &Index| ix.keys.iter().zip(&entry_collations).any(|(k, c)| k.entry_collation != *c);
-            if !needs_rewrite && rel.kind.has_storage() && self.data.indexes.get(&ix_oid).is_some_and(stale) {
+            if !needs_rewrite && rel.kind.has_storage() && self.data.indexes.get(&ix_oid).is_some_and(|ix| reevaluate || stale(ix)) {
                 self.follow_up(FollowUp::DropRelationData { relation: ix_oid });
                 self.follow_up(FollowUp::BuildIndex { index: ix_oid, table });
             }
@@ -1018,15 +1123,9 @@ impl<'a> CatalogTxn<'a> {
         })?;
         self.stats_after_type_change(table, attnum, needs_rewrite)?;
 
-        if rel.kind == RelKind::CompositeType {
-            // PostgreSQL refuses this whether or not the tables have rows.
-            if let Some(&(user, attnum)) = self.columns_storing(&rel)?.first() {
-                let table = self.data().relations.get(&user);
-                let column = table.and_then(|t| t.visible_columns().find(|c| c.attnum == attnum).map(|c| format!("{}.{}", t.name, c.name)));
-                let column = column.ok_or_else(|| PgError::internal(format!("cache lookup failed for relation {user}")))?;
-                return Err(errors::cannot_alter_type_column_uses_it(&rel.name, &column));
-            }
-        } else if needs_rewrite && rel.kind.has_storage() {
+        // Even a change that keeps the stored bytes counts, as in PostgreSQL.
+        self.refuse_row_type_use(&rel)?;
+        if rel.kind != RelKind::CompositeType && needs_rewrite && rel.kind.has_storage() {
             self.follow_up(FollowUp::RewriteTable { table });
         }
         Ok(())

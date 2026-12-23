@@ -5,7 +5,7 @@
 //! 1. **Namespaces**: insert the builtin schemas from `builtin::NAMESPACES` EXCEPT `public` (2200)
 //!    as `Namespace{oid, name, owner, acl: parse_acl_text(acl)}`; then every `data.namespaces`
 //!    entry (persisted `public` included). `namespace_by_name` maps name → oid.
-//! 2. **Roles**: builtin `builtin::ROLES` except `postgres` (10) as `Role` (password None,
+//! 2. **Roles**: builtin `builtin::ROLES` except `postgres` (10) when the data has it, as `Role` (password None,
 //!    valid_until None, config empty), then `data.roles`. `role_by_name`.
 //! 3. **Databases**: builtin `builtin::DATABASES` except `postgres` (5) as `Database`
 //!    (acl parsed, locale from the row, config empty), then `data.databases`. `database_by_name`.
@@ -143,8 +143,10 @@ impl CatalogSnapshot {
             idx.namespace_by_name.insert(n.name.clone(), n.oid);
         }
 
-        // 2. roles
-        for r in builtin::ROLES.iter().filter(|r| r.oid != builtin::BOOTSTRAP_SUPERUSER) {
+        // 2. roles. The bootstrap superuser is a row of the data; a database whose data holds no row for it still
+        // knows it as its builtin default (roles are cluster-wide, so every session connects as one).
+        let data_has_bootstrap = data.roles.contains_key(&builtin::BOOTSTRAP_SUPERUSER);
+        for r in builtin::ROLES.iter().filter(|r| r.oid != builtin::BOOTSTRAP_SUPERUSER || !data_has_bootstrap) {
             idx.roles.insert(
                 r.oid,
                 Role {
@@ -277,6 +279,11 @@ impl CatalogSnapshot {
             if let Some(owner) = s.owned_by {
                 idx.sequences_by_owner.entry(owner).or_default().push(s.oid);
             }
+        }
+        for (table, index) in crate::builtin::system_toasts::system_toasts() {
+            insert_class(&mut idx, table.namespace, &table.name, ClassRef::Relation(table.oid))?;
+            insert_class(&mut idx, index.namespace, &index.name, ClassRef::Index(index.oid))?;
+            idx.indexes_by_table.entry(table.oid).or_default().push(index.oid);
         }
         for (table, index) in data.relations.values().filter_map(|r| r.toast_objects()) {
             insert_class(&mut idx, table.namespace, &table.name, ClassRef::Relation(table.oid))?;
@@ -628,6 +635,14 @@ mod tests {
     }
 
     #[test]
+    fn bootstrap_superuser_is_known_without_its_data_row() {
+        // A database other than "postgres" holds no row for the bootstrap superuser: its builtin default still answers.
+        let s = CatalogSnapshot::build(CatalogVersion::ZERO, CatalogData::default()).unwrap();
+        let role = s.role_by_name("postgres").expect("bootstrap superuser");
+        assert_eq!((role.oid, role.superuser), (10, true));
+    }
+
+    #[test]
     fn builtin_only_lookups() {
         let s = CatalogSnapshot::builtin_only().unwrap();
         assert_eq!(s.namespace_by_name("pg_catalog").map(|n| n.oid), Some(11));
@@ -636,7 +651,8 @@ mod tests {
         assert!(s.namespace_by_name("public").is_none());
         assert_eq!(s.class_in_namespace(11, "pg_class"), Some(ClassRef::Relation(1259)));
         assert!(matches!(s.class_in_namespace(11, "pg_class_oid_index"), Some(ClassRef::SystemIndex(_))));
-        assert!(s.role_by_name("postgres").is_none());
+        // Every cluster has its bootstrap superuser, whether or not the data holds its row.
+        assert_eq!(s.role_by_name("postgres").map(|r| r.oid), Some(10));
         assert!(s.role_by_name("pg_monitor").is_some());
         assert!(s.database_by_name("template1").is_some());
         assert!(s.database_by_name("postgres").is_none());

@@ -886,6 +886,7 @@ mod tests {
             virtual_not_null: Vec::new(),
             stored_generated: Vec::new(),
             renamed_labels: None,
+            toast_target: None,
             fks_out: Vec::new(),
             fks_in: Vec::new(),
         }

@@ -49,5 +49,6 @@ pub fn run(ctx: &mut Ctx, args: &InitArgs) -> CliResult<Exit> {
     let report = crate::reports::InitReport { path: args.file.display().to_string(), db_uuid: uuid.to_hyphenated(), branch: args.branch.clone(), page_size, created };
     if ctx.json { ctx.emit_json(&report)?; }
     else if !ctx.quiet { ctx.out_line(&format!("{} {} (branch {}, page size {}, id {})", if created { "created" } else { "exists" }, report.path, report.branch, report.page_size, report.db_uuid)); }
+    if created { ctx.hint(&crate::next_steps::next_after_init(&report.path)); }
     Ok(Exit::OK)
 }

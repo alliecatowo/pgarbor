@@ -21,7 +21,8 @@
 //! the cached plan's `Plan::deps`, or all-true if no plan) re-bind from `raw` (same declared types) and drop
 //! the cached plan. The same happens when the resolved search path changed (`SET search_path`, `SET ROLE`,
 //! a schema or a grant came or went), as names may now mean something else, and when the role or `row_security`
-//! changed and the statement uses a table with row-level security. If the new result columns differ in count or type from the old ones:
+//! changed and the statement uses a table with row-level security; such a statement is also re-bound after any
+//! catalog change. If the new result columns differ in count or type from the old ones:
 //! 0A000 `cached plan must not change result type` (only if the client already received a
 //! RowDescription, i.e. always for protocol statements; SQL PREPARE statements re-describe silently).
 //! Plan choice: the first 5 executions use CUSTOM plans (`param_values = Some(values)`), then the GENERIC
@@ -45,6 +46,7 @@ use pgarbor_catalog::{invalidation, CatalogEnv, CatalogSnapshot, CatalogVersion,
 use pgarbor_common::{stack, Oid, PgError, Result, SqlState};
 use pgarbor_exec::execute::NoCopyChannel;
 use pgarbor_exec::context::{PlAnalysis, PlStatementKey};
+use pgarbor_exec::error::is_catalog_retry;
 use pgarbor_exec::ExecResult;
 use pgarbor_plan::plan::{ColumnDesc, Plan};
 use pgarbor_sql::ir::{BoundExecute, BoundPrepare, BoundStatement};
@@ -52,7 +54,7 @@ use pgarbor_sql::parser::cursor::{parse_simple_client, SimpleStatement};
 use pgarbor_sql::{BindOutput, Lexing, RawStatement, SourceMap};
 use pgarbor_types::{Datum, TypeId};
 
-use crate::run_stmt::{statement_needs_snapshot, statement_reads_in_passing, ParamValues};
+use crate::run_stmt::{statement_needs_snapshot, statement_reads_in_passing, ParamValues, MAX_CATALOG_ATTEMPTS};
 use crate::session::Session;
 use crate::txn_block::{allowed_in_failed_block, BlockState};
 use crate::types::{ColumnInfo, StatementDescription, StatementResult};
@@ -346,32 +348,37 @@ impl Session {
             if !self.failed_block_accepts(raw.as_ref(), declared)? {
                 return Err(pgarbor_core::error::in_failed_transaction());
             }
-        } else if let Some(txn) = self.txn.as_mut() {
-            if raw.as_ref().is_some_and(statement_needs_snapshot) {
-                txn.begin_statement()?;
-            } else if raw.as_ref().is_some_and(statement_reads_in_passing) {
-                txn.begin_passing_statement()?;
-            }
         }
-        let env = self.refresh_env();
-        if let Some(txn) = self.txn.as_mut() {
-            txn.end_passing_statement();
-        }
-        let env = env?;
-        let (bound, param_types, columns, notices, bound_role) = match raw.as_ref() {
-            Some(r) => {
-                let mut lost = Vec::new();
-                let bound = self.bind_context(&env, declared.to_vec()).and_then(|ctx| pgarbor_sql::bind_keeping_notices(r, &ctx, &mut lost));
-                self.pending_notices.append(&mut lost);
-                if bound.is_err() {
-                    self.check_lock_table_block(r)?;
+        let mut attempt = 0;
+        let (env, bound, param_types, columns, notices, bound_role) = loop {
+            attempt += 1;
+            if let Some(txn) = self.txn.as_mut().filter(|_| self.block != BlockState::Failed) {
+                if raw.as_ref().is_some_and(statement_needs_snapshot) {
+                    txn.begin_statement()?;
+                } else if raw.as_ref().is_some_and(statement_reads_in_passing) {
+                    txn.begin_passing_statement()?;
                 }
-                let out = bound?;
-                let columns = self.describe_columns(&env, &out.statement)?;
-                let role = plan_role(&env, out.depends_on_role);
-                (Some(out.statement), out.param_types, columns, out.notices, role)
             }
-            None => (None, Vec::new(), None, Vec::new(), None),
+            let env = self.refresh_env();
+            if let Some(txn) = self.txn.as_mut() {
+                txn.end_passing_statement();
+            }
+            let env = env?;
+            let Some(r) = raw.as_ref() else { break (env, None, Vec::new(), None, Vec::new(), None) };
+            let mut lost = Vec::new();
+            let bound = self.bind_context(&env, declared.to_vec()).and_then(|ctx| pgarbor_sql::bind_keeping_notices(r, &ctx, &mut lost));
+            self.pending_notices.append(&mut lost);
+            if bound.is_err() {
+                self.check_lock_table_block(r)?;
+            }
+            let out = bound?;
+            match self.lock_prepared(&out.statement) {
+                Err(e) if attempt < MAX_CATALOG_ATTEMPTS && is_catalog_retry(&e) => continue,
+                locked => locked?,
+            }
+            let columns = self.describe_columns(&env, &out.statement)?;
+            let role = plan_role(&env, out.depends_on_role);
+            break (env, Some(out.statement), out.param_types, columns, out.notices, role);
         };
         self.pending_notices.extend(notices);
         let catalog_version = env.snapshot().version();
@@ -475,7 +482,9 @@ impl Session {
             let path_changed = ps.bound_path != *env.path();
             let role_changed = ps.bound_role.is_some_and(|role| Some(role) != plan_role(&env, true));
             match ps.raw.as_ref() {
-                Some(raw) if path_changed || role_changed || version_changed && needs_rebind(ps, snap) => {
+                // With row-level security any catalog change counts: a role's attributes and memberships
+                // decide which policies apply, and no plan dependency records them.
+                Some(raw) if path_changed || role_changed || version_changed && (ps.bound_role.is_some() || needs_rebind(ps, snap)) => {
                     let (out, columns) =
                         self.rebind(&env, raw, ps.declared.clone(), ps.from_sql, ps.columns.as_deref())?;
                     let role = plan_role(&env, out.depends_on_role);
@@ -657,6 +666,7 @@ impl Session {
             return Err(duplicate_statement(&p.name));
         }
         let raw = raw.cloned().ok_or_else(|| PgError::internal("PREPARE run without its parsed statement"))?;
+        self.lock_prepared(&p.statement)?;
         let env = self.refresh_env()?;
         // The binder already bound the inner statement with the final parameter types: reuse it.
         let columns = self.describe_columns(&env, &p.statement)?;
@@ -707,8 +717,10 @@ impl Session {
                 .enumerate()
                 .map(|(i, arg)| {
                     pgarbor_exec::eval::eval_standalone(cx, arg, &[]).map_err(|mut err| {
-                        // A failing argument (e.g. 22P02 on `'abc'` -> int) points at its source text.
-                        if err.position.is_none() {
+                        // A failing argument (e.g. 22P02 on `'abc'` -> int) points at its source text. A domain
+                        // check runs at execution, where PG has no source position for it.
+                        let at_run = matches!(arg.kind, pgarbor_sql::ir::ExprKind::CoerceToDomain(_));
+                        if err.position.is_none() && !at_run {
                             err.position = e.arg_positions.get(i).copied().flatten();
                         }
                         err

@@ -183,6 +183,14 @@ fn boundary(rel: &RelEstimate, idx: &Index, predicate: &[BoundExpr], m: &IndexMa
     (m.conds.len(), searches)
 }
 
+/// PG `add_predicate_to_index_quals`: the parts of a partial index's predicate that the conditions do not imply,
+/// and the conditions. What the predicate already says does not narrow the search further.
+fn with_predicate(predicate: &[BoundExpr], conds: &[BoundExpr]) -> Vec<BoundExpr> {
+    let mut quals: Vec<BoundExpr> = predicate.iter().filter(|p| !implied_by(conds, p)).cloned().collect();
+    quals.extend_from_slice(conds);
+    quals
+}
+
 /// `btcostestimate`. `m` is `None` for a scan of the whole index.
 pub(crate) fn btree_search(rel: &RelEstimate, idx: &Index, predicate: &[BoundExpr], m: Option<&IndexMatch>) -> IndexSearch {
     let predicate_sel = if predicate.is_empty() { 1.0 } else { rel.conjunction(predicate) };
@@ -192,11 +200,7 @@ pub(crate) fn btree_search(rel: &RelEstimate, idx: &Index, predicate: &[BoundExp
     // Descents to nearby pages are combined.
     let searches = searches.min((pages / 3.0).ceil()).max(1.0);
     let unique = m.is_some_and(|m| m.unique_point);
-    // What the predicate already says does not narrow the search further.
-    let share = |conds: &[BoundExpr]| {
-        let new: Vec<BoundExpr> = conds.iter().filter(|c| !implied_by(predicate, c)).cloned().collect();
-        predicate_sel * rel.conjunction(&new)
-    };
+    let share = |conds: &[BoundExpr]| rel.conjunction(&with_predicate(predicate, conds));
     let selectivity = if unique { 1.0 / rel.tuples.max(1.0) } else { share(conds) };
     let rows = clamp_rows(rel.tuples * selectivity);
     let entries = if unique { 1.0 } else { clamp_rows(rel.tuples * share(&conds[..bounding]) / searches).min(tuples.max(1.0)) };
@@ -221,14 +225,53 @@ pub(crate) fn btree_search(rel: &RelEstimate, idx: &Index, predicate: &[BoundExp
     IndexSearch { cost: Cost { startup: descent, total }, rows, selectivity, correlation }
 }
 
+/// `gistcostestimate` and `spgcostestimate`: `genericcostestimate` (the index pages of the rows found,
+/// the index tuples CPU cost) plus one descent of the tree. `quals` counts the index conditions and
+/// `distances` the ordering operators. Arguments other than the indexed column are constants here,
+/// so their evaluation costs nothing.
+fn tree_search(rel: &RelEstimate, pages: f64, tuples: f64, selectivity: f64, quals_and_orders: usize) -> IndexSearch {
+    let rows = (selectivity * rel.tuples).round_ties_even().min(tuples).max(1.0);
+    let index_pages = if pages > 1.0 && tuples > 1.0 { (rows * pages / tuples).ceil() } else { 1.0 };
+    let loops = rel.loops;
+    let page_io = if loops > 1.0 {
+        fetched(index_pages * loops, pages) * RANDOM_PAGE_COST / loops
+    } else {
+        index_pages * RANDOM_PAGE_COST
+    };
+    let qual_op_cost = CPU_OPERATOR_COST * quals_and_orders as f64;
+    let mut startup = 0.0;
+    let mut total = page_io + rows * (CPU_INDEX_TUPLE_COST + qual_op_cost);
+    if tuples > 1.0 {
+        let descent = tuples.ln().ceil() * CPU_OPERATOR_COST;
+        startup += descent;
+        total += descent;
+    }
+    let height = if pages > 1.0 { (pages.ln() / 100f64.ln()).floor() } else { 0.0 };
+    let descent = (height + 1.0) * PAGE_CPU * CPU_OPERATOR_COST;
+    startup += descent;
+    total += descent;
+    IndexSearch { cost: Cost { startup, total }, rows, selectivity, correlation: 0.0 }
+}
+
 /// Search of an index of another method than btree for the rows that pass `conds` (`gincostestimate`,
 /// `gistcostestimate`, `spgcostestimate`, `hashcostestimate`, `brincostestimate`).
-pub(crate) fn method_search(rel: &RelEstimate, idx: &Index, predicate: &[BoundExpr], conds: &[BoundExpr]) -> IndexSearch {
+/// `distances` counts the ordering operators evaluated per entry.
+pub(crate) fn method_search(
+    rel: &RelEstimate,
+    idx: &Index,
+    predicate: &[BoundExpr],
+    conds: &[BoundExpr],
+    distances: usize,
+) -> IndexSearch {
     let predicate_sel = if predicate.is_empty() { 1.0 } else { rel.conjunction(predicate) };
-    let new: Vec<BoundExpr> = conds.iter().filter(|c| !implied_by(predicate, c)).cloned().collect();
-    let selectivity = predicate_sel * rel.conjunction(&new);
+    // `brincostestimate` alone goes by the conditions only.
+    let selectivity = if idx.method == IndexMethod::Brin {
+        rel.conjunction(conds)
+    } else {
+        rel.conjunction(&with_predicate(predicate, conds))
+    };
     let (pages, tuples) = rel.index_size(idx, predicate_sel);
-    let test = conds.len() as f64 * CPU_OPERATOR_COST;
+    let test = (conds.len() + distances) as f64 * CPU_OPERATOR_COST;
     let searches: f64 = conds
         .iter()
         .map(|c| if let ExprKind::ScalarArrayOp(s) = &c.kind { array_length(&s.right).max(1.0) } else { 1.0 })
@@ -272,6 +315,7 @@ pub(crate) fn method_search(rel: &RelEstimate, idx: &Index, predicate: &[BoundEx
                 + tuples * selectivity * CPU_INDEX_TUPLE_COST;
             of(Cost { startup, total: total * searches }, selectivity)
         }
+        IndexMethod::Gist | IndexMethod::SpGist => tree_search(rel, pages, tuples, selectivity, conds.len() + distances),
         _ => {
             let entries = clamp_rows(rel.tuples * selectivity / searches).min(tuples.max(1.0));
             let read = if pages > 1.0 && tuples > 1.0 { (entries * pages / tuples).ceil() } else { 1.0 };

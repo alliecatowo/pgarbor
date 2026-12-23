@@ -289,7 +289,9 @@ fn dependencies(
         let mut sel = BoundSelect::empty();
         sel.range_table = rows.to_vec();
         sel.where_ = Some(q.clone());
-        add(query_dependencies(env, &query_over(sel))?);
+        let q = query_over(sel);
+        super::type_usage::require_in_query(env, &q, &[])?;
+        add(query_dependencies(env, &q)?);
     }
     for action in actions {
         let mut inner = BoundSelect::empty();
@@ -332,7 +334,9 @@ fn dependencies(
         let mut outer = BoundSelect::empty();
         outer.range_table = rows.to_vec();
         outer.range_table.push(nested(query_over(inner))?);
-        add(query_dependencies(env, &query_over(outer))?.into_iter().filter(|d| d.class != ObjClass::Rewrite).collect());
+        let q = query_over(outer);
+        super::type_usage::require_in_query(env, &q, &[])?;
+        add(query_dependencies(env, &q)?.into_iter().filter(|d| d.class != ObjClass::Rewrite).collect());
     }
     Ok(deps)
 }
@@ -342,7 +346,7 @@ fn deparse_qual(env: &CatalogEnv, rows: &[String], qual: &BoundExpr, opts: Depar
         scopes: vec![vec![("old".to_string(), rows.to_vec()), ("new".to_string(), rows.to_vec())]],
         qualify: true,
     };
-    let ctx = DeparseCtx { env, catalog: env, namer: &namer, opts };
+    let ctx = DeparseCtx { env, catalog: env, namer: &namer, opts, io: &pgarbor_types::IoConfig::default() };
     nesting::readable(deparse_expr(&ctx, qual)?, parse_expr_text)
 }
 
@@ -378,8 +382,8 @@ pub(crate) fn reprint_rule(
     out.exec_actions.clear();
     for text in &rule.exec_actions {
         let part = bind_action(&ctx, rel, text, true)?;
-        out.actions.push(deparse_rule_action(new, &part.bound.stmt, &row_names, opts)?);
-        out.exec_actions.push(deparse_rule_action(&qualified, &part.bound.stmt, &row_names, DeparseOptions::default())?);
+        out.actions.push(deparse_rule_action(new, &part.bound.stmt, &row_names, opts, &pgarbor_types::IoConfig::default())?);
+        out.exec_actions.push(deparse_rule_action(&qualified, &part.bound.stmt, &row_names, DeparseOptions::default(), &pgarbor_types::IoConfig::default())?);
     }
     Ok(out)
 }
@@ -400,6 +404,15 @@ pub fn bind_rule(b: &mut Binder, rule: &RuleSyntax) -> Result<BoundStatement> {
         }
         RuleSyntax::Drop { if_exists, name, table } => {
             let name = b.ident(name);
+            let schema = b.qual(table)?.schema;
+            if let Some(schema) = schema.filter(|s| b.env.namespace_oid(s).is_err()) {
+                let message = format!("schema \"{schema}\" does not exist");
+                if *if_exists {
+                    let notices = vec![PgError::notice(format!("{message}, skipping"))];
+                    return Ok(BoundStatement::Noop { tag: "DROP RULE".to_string(), notices });
+                }
+                return Err(PgError::new(SqlState::INVALID_SCHEMA_NAME, message));
+            }
             match relation(b, table) {
                 Ok(rel) => Ok(BoundStatement::Rule(Box::new(RuleStmt::Drop { table: rel.oid, name, if_exists: *if_exists }))),
                 Err(e) if *if_exists && (e.sqlstate == SqlState::UNDEFINED_TABLE || e.sqlstate == SqlState::INVALID_SCHEMA_NAME) => {
@@ -500,8 +513,8 @@ fn bind_create(
         stored.exec_qual = Some(deparse_qual(&qualified, &row_names, q, DeparseOptions::default())?);
     }
     for action in &bound_actions {
-        stored.actions.push(nesting::readable(deparse_rule_action(b.env, action, &row_names, DeparseOptions::default())?, parse)?);
-        stored.exec_actions.push(nesting::readable(deparse_rule_action(&qualified, action, &row_names, DeparseOptions::default())?, parse)?);
+        stored.actions.push(nesting::readable(deparse_rule_action(b.env, action, &row_names, DeparseOptions::default(), &b.ctx.io_config)?, parse)?);
+        stored.exec_actions.push(nesting::readable(deparse_rule_action(&qualified, action, &row_names, DeparseOptions::default(), &b.ctx.io_config)?, parse)?);
     }
     Ok(BoundStatement::Rule(Box::new(RuleStmt::Create { table: rel.oid, rule: Box::new(stored), or_replace })))
 }
@@ -551,7 +564,8 @@ fn bind_select_rule(
     for (out, name) in bq.output.iter_mut().zip(&names) {
         out.name.clone_from(name);
     }
-    let sql = nesting::readable(deparse_viewdef(b.env, &bq, &names, DeparseOptions::default())?, parse)?;
+    let sql = nesting::readable(deparse_viewdef(b.env, &bq, &names, DeparseOptions::default(), &b.ctx.io_config)?, parse)?;
+    super::type_usage::require_in_query(b.env, &bq, &[])?;
     let mut depends_on = query_dependencies(b.env, &bq)?;
     for dep in sub.deps.split_off(mark.min(sub.deps.len())) {
         if !depends_on.contains(&dep) {

@@ -39,7 +39,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::rc::Rc;
 
-use pgarbor_catalog::model::{acl_mode, Persistence, TriggerEvent};
+use pgarbor_catalog::model::{acl_mode, Persistence, RelKind, TriggerEvent};
 use pgarbor_common::{PgError, Result};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
@@ -47,8 +47,9 @@ use pgarbor_plan::plan::{
     ConflictPlanAction, InsertSpec, MergePlanActionKind, MergeSpec, ModifyOp, ModifyTableNode, ModifyTarget, NodeKind,
     PlanNode, UpdateSpec,
 };
+use pgarbor_plan::explain_fmt::{MergeTuples, ScanCounters};
 use pgarbor_sql::ir::MergeMatchKind;
-use pgarbor_sql::ir::BoundExpr;
+use pgarbor_sql::ir::{BoundExpr, ExprKind};
 use pgarbor_types::Datum;
 use crate::rowstore::{self, RowLock};
 use crate::rowver::Version;
@@ -91,8 +92,91 @@ struct ModifyTableOp {
     progress: Option<Progress>,
     /// Rows inserted / updated / deleted.
     affected: u64,
+    /// What a MERGE that has run did with its input rows (`EXPLAIN ANALYZE`).
+    merge_tuples: Option<MergeTuples>,
     /// RETURNING rows not yet handed out.
     queue: VecDeque<Row>,
+}
+
+/// What the statement needs besides writing its target table: reading it, and the views it came through.
+pub(crate) fn require_target(se: &crate::context::SessionEnv, n: &ModifyTableNode) -> Result<()> {
+    n.target.meta.requires.iter().try_for_each(|need| perm::require(se, need))
+}
+
+/// Whether a constant condition shows that `node` produces no row.
+fn returns_nothing(node: &PlanNode) -> bool {
+    let is_false = |e: &BoundExpr| matches!(e.kind, ExprKind::Const(Datum::Bool(false) | Datum::Null));
+    match &node.kind {
+        NodeKind::Result(r) => r.one_time_filter.as_ref().is_some_and(is_false),
+        NodeKind::Filter(f) => is_false(&f.predicate) || returns_nothing(&f.input),
+        NodeKind::Project(p) => returns_nothing(&p.input),
+        NodeKind::Append(a) => a.children.iter().all(returns_nothing),
+        _ => scan_quals(node).is_some_and(|(_, quals, _)| quals.iter().any(is_false)),
+    }
+}
+
+/// The tables whose rows `node` reads with their row identity, to change them.
+fn target_scans(node: &PlanNode, out: &mut Vec<pgarbor_common::Oid>) {
+    if returns_nothing(node) {
+        return;
+    }
+    out.extend(scan_quals(node).map(|(table, ..)| table));
+    node.children().into_iter().for_each(|child| target_scans(child, out));
+}
+
+/// PG `CheckValidResultRel`: every table the statement may update or delete rows of must be able to
+/// replicate the change.
+fn check_publications(se: &crate::context::SessionEnv, n: &ModifyTableNode) -> Result<()> {
+    use pgarbor_catalog::publication_dml::{check_replica_identity, RowChange};
+    let mut changes = Vec::new();
+    match n.op {
+        ModifyOp::Update => changes.push(RowChange::Update),
+        ModifyOp::Delete => changes.push(RowChange::Delete),
+        ModifyOp::Merge => {
+            for action in n.merge.iter().flat_map(|m| &m.actions) {
+                match action.kind {
+                    MergePlanActionKind::Update(_) => changes.push(RowChange::Update),
+                    MergePlanActionKind::Delete => changes.push(RowChange::Delete),
+                    MergePlanActionKind::Insert { .. } | MergePlanActionKind::DoNothing => {}
+                }
+            }
+        }
+        ModifyOp::Insert => {
+            let conflict = n.insert.as_ref().and_then(|i| i.on_conflict.as_ref());
+            if conflict.is_some_and(|c| matches!(c.action, ConflictPlanAction::DoUpdate { .. })) {
+                changes.push(RowChange::Update);
+            }
+        }
+    }
+    if changes.is_empty() {
+        return Ok(());
+    }
+    let snap = se.env.snapshot();
+    let mut tables = vec![n.target.table.oid];
+    let mut next = 0;
+    while let Some(&table) = tables.get(next) {
+        next += 1;
+        let children =
+            if snap.is_partitioned(table) { snap.partition_children(table) } else { snap.inheritance_children(table) };
+        for child in children {
+            if !tables.contains(&child) {
+                tables.push(child);
+            }
+        }
+    }
+    // An UPDATE or DELETE changes rows of the tables it scans for them: not those left out by ONLY, by pruning or
+    // by a constant-false condition.
+    if !matches!(n.op, ModifyOp::Insert) {
+        let mut scanned = Vec::new();
+        target_scans(&n.input, &mut scanned);
+        tables.retain(|t| scanned.contains(t));
+    }
+    for table in tables {
+        for &change in &changes {
+            check_replica_identity(snap, table, change)?;
+        }
+    }
+    Ok(())
 }
 
 /// A statement between its first and its last input row.
@@ -106,6 +190,8 @@ struct Progress {
     ticks: u32,
     /// Set when a data-modifying CTE queued AFTER events while the input was read.
     order: Option<EventOrder>,
+    /// Each input row is read when its turn comes.
+    pull: bool,
 }
 
 /// PG writes each row as the plan below produces it, so a row's AFTER events precede whatever the
@@ -133,11 +219,6 @@ impl EventOrder {
     }
 }
 
-/// What the statement needs besides writing its target table: reading it, and the views it came through.
-pub(crate) fn require_target(se: &crate::context::SessionEnv, n: &ModifyTableNode) -> Result<()> {
-    n.target.meta.requires.iter().try_for_each(|need| perm::require(se, need))
-}
-
 /// Build the ModifyTable operator (module docs). Privilege, read-only and ON CONFLICT UPDATE privilege
 /// checks happen here; the table lock and all writes happen in the first `next`.
 pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
@@ -147,7 +228,7 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
     let oid = n.target.table.oid;
     let as_user = n.target.table.check_as;
     require_target(&b.cx.se, n)?;
-    if oid == pgarbor_catalog::builtin::system_rels::relid::PG_COLLATION {
+    if b.cx.se.env.snapshot().relation(oid).is_some_and(|r| r.is_virtual() || r.kind == RelKind::Toast) {
         return crate::catalog_update::build(n, b);
     }
     let (command, mode, columns): (&str, u32, Vec<i16>) = match n.op {
@@ -192,6 +273,7 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
     if mode != 0 {
         perm::require_columns(&b.cx.se, oid, mode, &columns, as_user)?;
     }
+    check_publications(&b.cx.se, n)?;
     if let Some(spec) = &n.insert {
         if let Some(conflict) = &spec.on_conflict {
             if let ConflictPlanAction::DoUpdate { assignments, .. } = &conflict.action {
@@ -239,6 +321,7 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
         progress: None,
         affected: 0,
         queue: VecDeque::new(),
+        merge_tuples: None,
     }))
 }
 
@@ -319,7 +402,15 @@ impl ModifyTableOp {
         let mut ticks: u32 = 0;
         let queued = ex.cx.stmt.after.len();
         let mut marks = Vec::new();
-        while let Some(row) = self.input.next(ex)? {
+        // PG changes each row as it is read, so what the query says or waits for while reading one
+        // row comes between the changes of its neighbors. A read view (there is one when functions
+        // or subqueries could tell) keeps the scan from seeing those changes; without one the input
+        // is read first.
+        let pull = matches!(self.op, ModifyOp::Update | ModifyOp::Delete)
+            && ex.cx.stmt.view.is_some()
+            && td.kind == pgarbor_catalog::model::RelKind::Table;
+        while !pull {
+            let Some(row) = self.input.next(ex)? else { break };
             ex.tick(&mut ticks)?;
             input_rows.push(row);
             marks.push(ex.cx.stmt.after.len());
@@ -335,12 +426,17 @@ impl ModifyTableOp {
             conflict: ConflictState::default(),
             ticks,
             order,
+            pull,
         };
         if self.op == ModifyOp::Merge {
             let spec = self.merge.as_ref().ok_or_else(|| PgError::internal("MERGE ModifyTable without a merge spec"))?;
             let want_returning = !self.returning.is_empty();
             let mut kept: Vec<Row> = Vec::new();
-            p.count = run_merge(ex, &p.td, &self.target, spec, self.rowid_slot, (&self.policy.system, &self.returning_system), &input_rows, want_returning, &mut kept, &mut p.ticks)?;
+            let (done, split) = run_merge(ex, &p.td, &self.target, spec, self.rowid_slot, (&self.policy.system, &self.returning_system), &input_rows, want_returning, &mut kept, &mut p.ticks)?;
+            p.count = done.iter().sum();
+            let [inserted, updated, deleted] = done;
+            let skipped = (input_rows.len() as u64 + split).saturating_sub(p.count);
+            self.merge_tuples = Some(MergeTuples { inserted, updated, deleted, skipped, split });
             self.finish(ex, &p)?;
             for row in &kept {
                 ex.tick(&mut p.ticks)?;
@@ -378,7 +474,7 @@ impl ModifyTableOp {
                         crate::triggers::record_change(ex.cx, &p.td, event, inserted.old.as_deref(), Some(&inserted.row));
                         if inserted.old.is_some() {
                             // Another part of the statement must not write the updated row again.
-                            ex.rt.modified_rows.insert((inserted.table, inserted.rowid));
+                            mark_modified(ex, inserted.table, inserted.rowid)?;
                         }
                         if want_returning {
                             let image = if self.returning_versions { inserted.row.clone() } else { Vec::new() };
@@ -401,7 +497,7 @@ impl ModifyTableOp {
                         None => return Ok(None),
                     };
                     // First match wins: a target row matched by several input rows is updated once.
-                    if !p.seen.insert((member, rowid)) || ex.rt.modified_rows.contains(&(member, rowid)) {
+                    if !p.seen.insert((member, rowid)) || written_by_statement(ex, member, rowid, "updated")? {
                         return Ok(None);
                     }
                     let updated = if member == oid {
@@ -414,7 +510,7 @@ impl ModifyTableOp {
                     {
                         p.count += 1;
                         crate::triggers::record_change(ex.cx, &p.td, TriggerEvent::Update, Some(&old_row), Some(&new_row));
-                        ex.rt.modified_rows.insert((member, rowid));
+                        mark_modified(ex, member, rowid)?;
                         if want_returning {
                             let image = if self.returning_versions { new_row.clone() } else { Vec::new() };
                             let mut r = returning_input(new_row, input_row, extra_from);
@@ -430,7 +526,7 @@ impl ModifyTableOp {
                         Some(id) => id,
                         None => return Ok(None),
                     };
-                    if !p.seen.insert((member, rowid)) || ex.rt.modified_rows.contains(&(member, rowid)) {
+                    if !p.seen.insert((member, rowid)) || written_by_statement(ex, member, rowid, "deleted")? {
                         return Ok(None);
                     }
                     let deleted = if member == oid {
@@ -441,7 +537,7 @@ impl ModifyTableOp {
                     if let Some((stored_in, deleted)) = deleted {
                         p.count += 1;
                         crate::triggers::record_change(ex.cx, &p.td, TriggerEvent::Delete, Some(&deleted), None);
-                        ex.rt.modified_rows.insert((member, rowid));
+                        mark_modified(ex, member, rowid)?;
                         if want_returning {
                             let image = if self.returning_versions { deleted.clone() } else { Vec::new() };
                             let mut r = returning_input(deleted, input_row, extra_from);
@@ -523,7 +619,11 @@ impl ModifyTableOp {
         }
         let Some(mut p) = self.progress.take() else { return Ok(()) };
         while !(self.streaming && !self.queue.is_empty()) {
-            let Some(input_row) = p.input_rows.next() else {
+            let next = match p.pull {
+                true => self.input.next(ex)?,
+                false => p.input_rows.next(),
+            };
+            let Some(input_row) = next else {
                 return self.finish(ex, &p);
             };
             ex.tick(&mut p.ticks)?;
@@ -602,6 +702,10 @@ impl RowSource for ModifyTableOp {
     fn affected_rows(&self) -> Option<u64> {
         Some(self.affected)
     }
+
+    fn scan_counters(&self) -> ScanCounters {
+        ScanCounters { merge_tuples: self.merge_tuples, ..ScanCounters::default() }
+    }
 }
 
 /// 21000 for a MERGE that updates or deletes the same target row twice (PG `ExecMergeMatched`).
@@ -610,8 +714,13 @@ fn merge_twice() -> PgError {
         .with_hint("Ensure that not more than one source row matches any one target row.")
 }
 
+/// Places in the counts [`run_merge`] returns.
+const INSERTED: usize = 0;
+const UPDATED: usize = 1;
+const DELETED: usize = 2;
+
 /// MERGE: classify each joined input row, run the first applicable WHEN action (plan.rs `MergeSpec`).
-/// Returns the number of rows inserted/updated/deleted; RETURNING input rows go to `kept`.
+/// Returns the numbers of rows inserted, updated and deleted; RETURNING input rows go to `kept`.
 ///
 /// READ COMMITTED EvalPlanQual (see [`lock_merge_target`]): when a concurrent transaction deleted the
 /// target row, its source row is re-classified as NOT MATCHED BY TARGET; when it updated the row and
@@ -628,12 +737,16 @@ fn run_merge(
     want_returning: bool,
     kept: &mut Vec<Row>,
     ticks: &mut u32,
-) -> Result<u64> {
+) -> Result<([u64; 3], u64)> {
     let ncols = td.ncols();
     let marker = spec.source_marker_slot as usize;
     let mut touched: HashSet<(pgarbor_common::Oid, u64)> = HashSet::new();
     let mut conflict = ConflictState::default();
-    let mut count: u64 = 0;
+    let mut count = [0u64; 3];
+    let mut split = 0u64;
+    let both = [MergeMatchKind::NotMatchedBySource, MergeMatchKind::NotMatchedByTarget]
+        .iter()
+        .all(|kind| spec.actions.iter().any(|a| a.match_kind == *kind));
     // A view's rows have no rowid; its INSTEAD OF triggers carry out the changes, however often a row
     // is matched.
     let view = td.kind == pgarbor_catalog::model::RelKind::View;
@@ -705,7 +818,7 @@ fn run_merge(
                         let new = dml_update::build_new_row(ex, td, target, u, &old, input_row)?;
                         if let Some(image) = crate::triggers::instead_of_row(ex.cx, td, Some(&old), Some(new))? {
                             crate::constraints::check_rls_wco(ex, td, &image, pgarbor_sql::ir::WcoKind::ViewCheck)?;
-                            count += 1;
+                            count[UPDATED] += 1;
                             ex.cx.stmt.rows_modified += 1;
                             if want_returning {
                                 kept.push(with_system(ex, ret_row(&image, &old, &image, input_row, "UPDATE", td.oid))?);
@@ -715,7 +828,7 @@ fn run_merge(
                     MergePlanActionKind::Delete if view => {
                         let old = view_row(input_row)?;
                         if crate::triggers::instead_of_row(ex.cx, td, Some(&old), None)?.is_some() {
-                            count += 1;
+                            count[DELETED] += 1;
                             ex.cx.stmt.rows_modified += 1;
                             if want_returning {
                                 kept.push(with_system(ex, ret_row(&old, &old, &nulls, input_row, "DELETE", td.oid))?);
@@ -725,7 +838,7 @@ fn run_merge(
                     MergePlanActionKind::Update(u) => {
                         let rowid = rowid.ok_or_else(|| PgError::internal("MERGE UPDATE without a target row"))?;
                         // As in PostgreSQL, a row this statement already wrote (a CTE) is an error too.
-                        if touched.contains(&(member, rowid)) || ex.rt.modified_rows.contains(&(member, rowid)) {
+                        if touched.contains(&(member, rowid)) || ex.rt.modified_rows.contains_key(&(member, rowid)) {
                             return Err(merge_twice());
                         }
                         if member != td.oid {
@@ -746,9 +859,9 @@ fn run_merge(
                             touched.insert((member, rowid));
                             let wco = Some(pgarbor_sql::ir::WcoKind::RlsMergeUpdate);
                             if let Some((_, old, stored_in, new_row)) = crate::dml_inherit::update_locked_member(ex, td, target, u, input_row, &mtd, rowid, old, wco)? {
-                                count += 1;
+                                count[UPDATED] += 1;
                                 crate::triggers::record_change(ex.cx, td, TriggerEvent::Update, Some(&old), Some(&new_row));
-                                ex.rt.modified_rows.insert((member, rowid));
+                                mark_modified(ex, member, rowid)?;
                                 if want_returning {
                                     kept.push(with_system(ex, ret_row(&new_row, &old, &new_row, input_row, "UPDATE", stored_in))?);
                                 }
@@ -774,9 +887,9 @@ fn run_merge(
                         touched.insert((member, rowid));
                         crate::constraints::check_rls_wco(ex, td, &old, pgarbor_sql::ir::WcoKind::RlsMergeUpdate)?;
                         if let Some((stored, new_row)) = dml_update::update_locked(ex, td, target, u, input_row, rowid, old.clone(), "updated or deleted")? {
-                            count += 1;
+                            count[UPDATED] += 1;
                             crate::triggers::record_change(ex.cx, td, TriggerEvent::Update, Some(&stored), Some(&new_row));
-                            ex.rt.modified_rows.insert((member, rowid));
+                            mark_modified(ex, member, rowid)?;
                             if want_returning {
                                 kept.push(with_system(ex, ret_row(&new_row, &old, &new_row, input_row, "UPDATE", td.oid))?);
                             }
@@ -784,7 +897,7 @@ fn run_merge(
                     }
                     MergePlanActionKind::Delete => {
                         let rowid = rowid.ok_or_else(|| PgError::internal("MERGE DELETE without a target row"))?;
-                        if touched.contains(&(member, rowid)) || ex.rt.modified_rows.contains(&(member, rowid)) {
+                        if touched.contains(&(member, rowid)) || ex.rt.modified_rows.contains_key(&(member, rowid)) {
                             return Err(merge_twice());
                         }
                         if member != td.oid {
@@ -805,9 +918,9 @@ fn run_merge(
                             touched.insert((member, rowid));
                             let wco = Some(pgarbor_sql::ir::WcoKind::RlsMergeDelete);
                             if let Some((_, old)) = crate::dml_inherit::delete_locked_member(ex, td, &mtd, rowid, &old, wco)? {
-                                count += 1;
+                                count[DELETED] += 1;
                                 crate::triggers::record_change(ex.cx, td, TriggerEvent::Delete, Some(&old), None);
-                                ex.rt.modified_rows.insert((member, rowid));
+                                mark_modified(ex, member, rowid)?;
                                 if want_returning {
                                     kept.push(with_system(ex, ret_row(&old, &old, &nulls, input_row, "DELETE", member))?);
                                 }
@@ -830,9 +943,9 @@ fn run_merge(
                         touched.insert((member, rowid));
                         crate::constraints::check_rls_wco(ex, td, &existing, pgarbor_sql::ir::WcoKind::RlsMergeDelete)?;
                         if dml_delete::apply_delete(ex, td, rowid, &existing, "updated or deleted")? {
-                            count += 1;
+                            count[DELETED] += 1;
                             crate::triggers::record_change(ex.cx, td, TriggerEvent::Delete, Some(&existing), None);
-                            ex.rt.modified_rows.insert((member, rowid));
+                            mark_modified(ex, member, rowid)?;
                             if want_returning {
                                 kept.push(with_system(ex, ret_row(&existing, &existing, &nulls, input_row, "DELETE", td.oid))?);
                             }
@@ -841,7 +954,7 @@ fn run_merge(
                     MergePlanActionKind::Insert { values, spec: ins } => {
                         let vals = eval::eval_exprs(ex, values, input_row)?;
                         if let Some(inserted) = dml_insert::insert_input_row(ex, td, ins, &vals, &mut conflict)? {
-                            count += 1;
+                            count[INSERTED] += 1;
                             crate::triggers::record_change(ex.cx, td, TriggerEvent::Insert, None, Some(&inserted.row));
                             if want_returning {
                                 kept.push(with_system(ex, ret_row(&inserted.row, &nulls, &inserted.row, input_row, "INSERT", inserted.table))?);
@@ -856,6 +969,7 @@ fn run_merge(
         // PG `ExecMerge`: after the target row's NOT MATCHED BY SOURCE action, the source row is
         // NOT MATCHED BY TARGET.
         if unjoined {
+            split += u64::from(both);
             let input_row = null_target(spec, rowid_slot, target_system, restarted.as_deref().unwrap_or(source_row))?;
             for a in spec.actions.iter().filter(|a| a.match_kind == MergeMatchKind::NotMatchedByTarget) {
                 if let Some(c) = &a.condition {
@@ -866,7 +980,7 @@ fn run_merge(
                 if let MergePlanActionKind::Insert { values, spec: ins } = &a.kind {
                     let vals = eval::eval_exprs(ex, values, &input_row)?;
                     if let Some(inserted) = dml_insert::insert_input_row(ex, td, ins, &vals, &mut conflict)? {
-                        count += 1;
+                        count[INSERTED] += 1;
                         crate::triggers::record_change(ex.cx, td, TriggerEvent::Insert, None, Some(&inserted.row));
                         if want_returning {
                             kept.push(with_system(ex, ret_row(&inserted.row, &nulls, &inserted.row, &input_row, "INSERT", inserted.table))?);
@@ -877,7 +991,7 @@ fn run_merge(
             }
         }
     }
-    Ok(count)
+    Ok((count, split))
 }
 
 /// What a MERGE action does with its target row after locking it (EvalPlanQual).
@@ -1061,6 +1175,27 @@ fn finish_quals(mut quals: Vec<BoundExpr>, filters_top_down: &[&BoundExpr]) -> V
     quals
 }
 
+/// Note that a data-modifying part of the running query wrote a row, and what it left there.
+fn mark_modified(ex: &mut Executor, table: pgarbor_common::Oid, rowid: u64) -> Result<()> {
+    let left = row_image(ex, table, rowid)?;
+    ex.rt.modified_rows.insert((table, rowid), left);
+    Ok(())
+}
+
+fn row_image(ex: &Executor, table: pgarbor_common::Oid, rowid: u64) -> Result<Option<Vec<u8>>> {
+    Ok(ex.cx.txn.get(&crate::rowstore::row_key(table, rowid))?.map(|v| v.to_vec()))
+}
+
+/// Whether another part of this query wrote the row, which is then left alone. PG `TM_SelfModified`:
+/// it is an error if a command nested in the query wrote it again since.
+fn written_by_statement(ex: &Executor, table: pgarbor_common::Oid, rowid: u64, change: &str) -> Result<bool> {
+    let Some(left) = ex.rt.modified_rows.get(&(table, rowid)) else { return Ok(false) };
+    if *left != row_image(ex, table, rowid)? {
+        return Err(crate::error::tuple_already_modified(change));
+    }
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1111,7 +1246,7 @@ mod tests {
 
     #[test]
     fn epq_join_like_input_has_no_quals() {
-        let res = PlanNode::new(NodeKind::Result(ResultNode { exprs: vec![], one_time_filter: None }), vec![]);
+        let res = PlanNode::new(NodeKind::Result(ResultNode { exprs: vec![], one_time_filter: None, unscanned: Vec::new() }), vec![]);
         assert!(epq_policy(&res).unwrap().quals.is_none());
     }
 

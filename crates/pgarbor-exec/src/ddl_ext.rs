@@ -5,8 +5,9 @@
 use pgarbor_catalog::ddl::contrib::ExtensionPlan;
 use pgarbor_catalog::ddl::ext_spec::ExtDdl;
 use pgarbor_catalog::ddl::foreign::ForeignDdl;
+use pgarbor_catalog::env::CatalogEnv;
 use pgarbor_catalog::model::ObjClass;
-use pgarbor_common::{Oid, PgError, Result, Severity};
+use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
 use pgarbor_core::locks::LockMode;
 use pgarbor_sql::rewrite::SqlExprRewriter;
 
@@ -53,22 +54,61 @@ pub fn exec_ext(cx: &mut ExecContext, stmt: &ExtDdl) -> Result<ExecResult> {
         return Ok(ExecResult::command(tag));
     }
     let before = cx.se.env.clone();
-    let (_, outcome) = run_ddl(cx, |ddl| match stmt {
+    let applied = run_ddl(cx, |ddl| match stmt {
         // Moving member objects rewrites stored expression text.
         ExtDdl::AlterExtensionSchema { name, schema } => ddl.alter_extension_schema(name, schema, &SqlExprRewriter),
         ExtDdl::AlterTsConfig { .. } | ExtDdl::AlterTsDictionary { .. } => {
             ddl.alter_ts_following(stmt, &SqlExprRewriter)
         }
         other => ddl.run_ext(other),
-    })?;
+    });
+    let (_, outcome) = match applied {
+        Ok(applied) => applied,
+        Err(error) => {
+            // An OPTIONS action is validated before the next one is applied, so a validator may reject an
+            // earlier one first. An error from before the actions, such as a permission check, stands.
+            if let ExtDdl::Foreign(ForeignDdl::TableOptions { table, changes, .. }) = stmt {
+                let (checks, failure) = pgarbor_catalog::ddl::foreign::altered_option_checks(&before, table, changes)?;
+                if failure.is_some_and(|f| f.sqlstate == error.sqlstate && f.message == error.message) {
+                    for check in checks {
+                        crate::plfunc::validate_options(cx, &check)?;
+                    }
+                }
+            }
+            return Err(error);
+        }
+    };
     run_followups(cx, &outcome.follow_ups, None, &[])?;
+    if matches!(stmt, ExtDdl::CreatePublication { .. }) && cx.se.guc.get("wal_level").as_deref() != Some("logical") {
+        let warning = PgError::new(
+            SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "\"wal_level\" is insufficient to publish logical changes",
+        )
+        .with_hint("Set \"wal_level\" to \"logical\" before creating subscriptions.")
+        .with_severity(Severity::Warning);
+        cx.notice(warning);
+    }
     if let ExtDdl::Foreign(ForeignDdl::TableOptions { table, changes, .. }) = stmt {
         // A failure undoes the statement that has just stored the options.
-        for check in pgarbor_catalog::ddl::foreign::altered_option_checks(&before, table, changes)? {
+        for check in pgarbor_catalog::ddl::foreign::altered_option_checks(&before, table, changes)?.0 {
             crate::plfunc::validate_options(cx, &check)?;
         }
     }
     Ok(ExecResult::command(tag))
+}
+
+/// The command a subscription statement is named by when it cannot run inside a transaction block
+/// or a function: it would have to make or drop a slot at the publisher.
+pub fn subscription_outside_block(env: &CatalogEnv, stmt: &ExtDdl) -> Option<&'static str> {
+    use pgarbor_catalog::ddl::subscription::{create_outside_block_only, outside_block_only};
+    match stmt {
+        ExtDdl::CreateSubscription { defs, .. } => create_outside_block_only(defs),
+        ExtDdl::AlterSubscription { name, change } => {
+            outside_block_only(env.snapshot(), env.database(), name, Some(change))
+        }
+        ExtDdl::DropSubscription { name, .. } => outside_block_only(env.snapshot(), env.database(), name, None),
+        _ => None,
+    }
 }
 
 /// Call the user-defined option validator for the options of a new foreign table and of its columns. A failure
