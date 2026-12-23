@@ -211,42 +211,9 @@ pub fn render_csv(t: &Table) -> Result<String, CliError> {
     Ok(out)
 }
 
-/// psql's CSV (`print.c`, `print_csv_text` and `print_csv_vertical`): NULL prints the `\pset null`
-/// text, an empty string is not quoted, `\t` drops the header, and `\x` prints `name,value` lines.
+/// psql's CSV (`\pset format csv`, [`crate::printer::csv`]).
 pub fn render_psql_csv(t: &Table, style: &Style) -> String {
-    let mut out = String::new();
-    let cell = |row: &Vec<Option<String>>, i: usize| row.get(i).and_then(Option::as_ref).unwrap_or(&style.null).clone();
-    let mut record = |fields: &[&str]| {
-        for (i, field) in fields.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            if field.contains([',', '"', '\n', '\r']) || *field == "\\." {
-                out.push('"');
-                out.push_str(&field.replace('"', "\"\""));
-                out.push('"');
-            } else {
-                out.push_str(field);
-            }
-        }
-        out.push('\n');
-    };
-    if style.expanded == Expanded::On {
-        for row in &t.rows {
-            for (i, header) in t.headers.iter().enumerate() {
-                record(&[header, &cell(row, i)]);
-            }
-        }
-    } else {
-        if !style.tuples_only {
-            record(&t.headers.iter().map(String::as_str).collect::<Vec<_>>());
-        }
-        for row in &t.rows {
-            let cells: Vec<String> = (0..t.headers.len()).map(|i| cell(row, i)).collect();
-            record(&cells.iter().map(String::as_str).collect::<Vec<_>>());
-        }
-    }
-    out
+    crate::printer::csv(t, style)
 }
 
 /// Expanded output (module docs).

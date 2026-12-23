@@ -932,7 +932,162 @@ pub fn print_table(t: &Table, style: &Style, columns: usize) -> Result<String, C
     match style.format {
         Format::Aligned | Format::Wrapped => Ok(if expanded_on { aligned_vertical(t, style, columns) } else { aligned(t, style, columns) }),
         Format::Unaligned => Ok(if expanded_on { unaligned_vertical(t, style) } else { unaligned(t, style) }),
-        Format::Csv => Ok(crate::table::render_psql_csv(t, style)),
+        Format::Csv => Ok(csv(t, style)),
+        Format::Html => Ok(html(t, style)),
         other => Err(CliError::from(PgError::unimplemented("CLI-PSET-FORMAT", format!("format {}", format_name(other))))),
     }
+}
+
+/// psql `csv_print_field`: a field is quoted when it holds the separator, a quote or a line break,
+/// is `\.`, or the separator is a backslash or a dot. Quotes inside are doubled.
+fn csv_field(out: &mut String, field: &str, sep: u8) {
+    let sep = sep as char;
+    let needs_quotes = field.contains(sep) || field.contains(['\r', '\n', '"']) || field == "\\." || sep == '\\' || sep == '.';
+    if needs_quotes {
+        out.push('"');
+        out.push_str(&field.replace('"', "\"\""));
+        out.push('"');
+    } else {
+        out.push_str(field);
+    }
+}
+
+/// psql `print_csv_text` and `print_csv_vertical` (`\pset format csv`): the header unless
+/// tuples only, one line per row, fields separated by `\pset csv_fieldsep`. No footer or title.
+pub fn csv(t: &Table, style: &Style) -> String {
+    let sep = style.csv_field_sep;
+    let null = style.null.as_str();
+    let ncol = t.headers.len();
+    let mut out = String::new();
+    if style.expanded == Expanded::On {
+        for row in &t.rows {
+            for i in 0..ncol {
+                csv_field(&mut out, &t.headers[i], sep);
+                out.push(sep as char);
+                csv_field(&mut out, cell_text(row, i, null), sep);
+                out.push('\n');
+            }
+        }
+        return out;
+    }
+    if !style.tuples_only {
+        for (i, header) in t.headers.iter().enumerate() {
+            if i > 0 {
+                out.push(sep as char);
+            }
+            csv_field(&mut out, header, sep);
+        }
+        out.push('\n');
+    }
+    for row in &t.rows {
+        for i in 0..ncol {
+            csv_field(&mut out, cell_text(row, i, null), sep);
+            out.push(if i + 1 < ncol { sep as char } else { '\n' });
+        }
+    }
+    out
+}
+
+/// psql `html_escaped_print`: `&`, `<`, `>`, `"` escaped, a newline is `<br />`, leading blanks
+/// are `&nbsp;`.
+fn html_escape(out: &mut String, input: &str) {
+    let mut leading = true;
+    for c in input.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\n' => out.push_str("<br />\n"),
+            '"' => out.push_str("&quot;"),
+            ' ' => out.push_str(if leading { "&nbsp;" } else { " " }),
+            c => out.push(c),
+        }
+        if c != ' ' {
+            leading = false;
+        }
+    }
+}
+
+/// A value that is only blanks or tabs (psql shows it as `&nbsp; `).
+fn html_blank(value: &str) -> bool {
+    value.chars().all(|c| c == ' ' || c == '\t')
+}
+
+/// psql `print_html_text` and `print_html_vertical` (`\pset format html`, `\x` for records).
+pub fn html(t: &Table, style: &Style) -> String {
+    let null = style.null.as_str();
+    let ncol = t.headers.len();
+    let tuples_only = style.tuples_only;
+    let vertical = style.expanded == Expanded::On;
+    let mut out = format!("<table border=\"{}\"", style.border);
+    if let Some(attr) = &style.table_attr {
+        out.push(' ');
+        out.push_str(attr);
+    }
+    out.push_str(">\n");
+    if let Some(title) = style.title.as_deref().filter(|_| !tuples_only) {
+        out.push_str("  <caption>");
+        html_escape(&mut out, title);
+        out.push_str("</caption>\n");
+    }
+    if vertical {
+        let mut record = 1usize;
+        for row in &t.rows {
+            for i in 0..ncol {
+                if i == 0 {
+                    if tuples_only {
+                        out.push_str("\n  <tr><td colspan=\"2\">&nbsp;</td></tr>\n");
+                    } else {
+                        out.push_str(&format!("\n  <tr><td colspan=\"2\" align=\"center\">Record {record}</td></tr>\n"));
+                        record += 1;
+                    }
+                }
+                out.push_str("  <tr valign=\"top\">\n    <th>");
+                html_escape(&mut out, &t.headers[i]);
+                out.push_str("</th>\n");
+                out.push_str(if right_aligned(t, i) { "    <td align=\"right\">" } else { "    <td align=\"left\">" });
+                let value = cell_text(row, i, null);
+                if html_blank(value) {
+                    out.push_str("&nbsp; ");
+                } else {
+                    html_escape(&mut out, value);
+                }
+                out.push_str("</td>\n  </tr>\n");
+            }
+        }
+        // Only explicit footers are printed in the expanded layout, and there are none.
+        out.push_str("</table>\n\n");
+        return out;
+    }
+    if !tuples_only {
+        out.push_str("  <tr>\n");
+        for header in &t.headers {
+            out.push_str("    <th align=\"center\">");
+            html_escape(&mut out, header);
+            out.push_str("</th>\n");
+        }
+        out.push_str("  </tr>\n");
+    }
+    for row in &t.rows {
+        out.push_str("  <tr valign=\"top\">\n");
+        for i in 0..ncol {
+            out.push_str(if right_aligned(t, i) { "    <td align=\"right\">" } else { "    <td align=\"left\">" });
+            let value = cell_text(row, i, null);
+            if html_blank(value) {
+                out.push_str("&nbsp; ");
+            } else {
+                html_escape(&mut out, value);
+            }
+            out.push_str("</td>\n");
+        }
+        out.push_str("  </tr>\n");
+    }
+    out.push_str("</table>\n");
+    if let Some(footer) = footer_line(t.rows.len(), style).filter(|_| !tuples_only) {
+        out.push_str("<p>");
+        html_escape(&mut out, &footer);
+        out.push_str("<br />\n</p>");
+    }
+    out.push('\n');
+    out
 }
