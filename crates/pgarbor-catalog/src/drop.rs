@@ -1197,7 +1197,10 @@ mod tests {
         };
         let (res, _env) = testing::run(&mut kv, &env, |t| t.apply_plan(&plan))?;
         assert!(res.snapshot.index(IDX).is_none() && res.snapshot.constraint(UQ).is_none());
-        assert_eq!(res.outcome.follow_ups, vec![FollowUp::DropRelationData { relation: IDX }]);
+        assert_eq!(
+            res.outcome.follow_ups,
+            vec![FollowUp::DropRelationData { relation: IDX }, FollowUp::DropStats { function: false, oid: IDX }]
+        );
         assert_eq!(res.outcome.dropped, vec![ObjectAddress::relation(IDX), ObjectAddress::constraint(UQ)]);
         Ok(())
     }
