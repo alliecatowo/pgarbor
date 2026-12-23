@@ -239,3 +239,29 @@ fn each_inheritance_parent_keeps_its_own_row_version() {
     let second = "SELECT xmin::text FROM pg_inherits WHERE inhparent = 'p2'::regclass";
     assert_ne!(rows(&mut s, second), before);
 }
+
+/// PostgreSQL 18.6: a later grant to another role adds a `pg_shdepend` row and leaves the first.
+#[test]
+fn each_shared_dependency_keeps_its_own_row_version() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    for sql in ["CREATE ROLE a", "CREATE ROLE b", "CREATE TABLE g (i int)"] {
+        execute(&mut s, sql);
+    }
+    for object in ["SCHEMA pg_catalog", "TABLE g"] {
+        let privilege = if object == "TABLE g" { "SELECT" } else { "CREATE" };
+        let version = |role: &str| format!("SELECT xmin::text FROM pg_shdepend WHERE refobjid = '{role}'::regrole AND deptype = 'a' ORDER BY objid DESC LIMIT 1");
+        execute(&mut s, &format!("GRANT {privilege} ON {object} TO a"));
+        let a = rows(&mut s, &version("a"));
+        execute(&mut s, &format!("GRANT {privilege} ON {object} TO b"));
+        assert_eq!(rows(&mut s, &version("a")), a, "{object}");
+        assert_ne!(rows(&mut s, &version("b")), a, "{object}");
+    }
+    // A new owner rewrites the owner's row only.
+    let kept = "SELECT xmin::text FROM pg_shdepend WHERE objid = 'g'::regclass AND refobjid = 'a'::regrole";
+    let before = rows(&mut s, kept);
+    execute(&mut s, "ALTER TABLE g OWNER TO b");
+    assert_eq!(rows(&mut s, kept), before);
+    let owner = "SELECT xmin::text FROM pg_shdepend WHERE objid = 'g'::regclass AND deptype = 'o'";
+    assert_ne!(rows(&mut s, owner), before);
+}
