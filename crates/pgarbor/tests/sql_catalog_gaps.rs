@@ -74,15 +74,31 @@ fn exclusion_elements_take_expressions_and_collations() {
 fn large_objects_move_to_and_from_server_files() {
     let db = Database::in_memory().unwrap();
     let mut s = session(&db, "main");
-    let path = std::env::temp_dir().join(format!("pgarbor-lo-{}", std::process::id()));
-    let path = path.display();
+    // The name is doubled for the literal: the temporary directory may hold an apostrophe.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("it's").display().to_string().replace('\'', "''");
     execute(&mut s, "SELECT lo_from_bytea(9100, 'abc')");
     execute(&mut s, &format!("SELECT lo_export(9100, '{path}')"));
     execute(&mut s, &format!("SELECT lo_import('{path}', 9101)"));
     assert_eq!(rows(&mut s, "SELECT lo_get(9101) = 'abc'"), vec![vec![Datum::Bool(true)]]);
-    let _ = std::fs::remove_file(path.to_string());
     let err = s.simple_query("SELECT lo_import('/nonexistent/x')").unwrap_err();
     assert_eq!(err.sqlstate, pgarbor_common::SqlState::UNDEFINED_FILE);
+}
+
+/// More than one chunk of `lo_import`, ending inside a page.
+#[test]
+fn large_object_import_streams_long_files() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("long");
+    let data: Vec<u8> = (0..200_003u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&file, &data).unwrap();
+    execute(&mut s, &format!("SELECT lo_import('{}', 9102)", file.display()));
+    assert_eq!(rows(&mut s, "SELECT lo_get(9102)"), vec![vec![Datum::Bytea(data)]]);
+    // A file that cannot be read leaves no object behind.
+    assert!(s.simple_query(&format!("SELECT lo_import('{}', 9103)", dir.path().display())).is_err());
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_largeobject_metadata WHERE oid = 9103"), vec![vec![Datum::Int8(0)]]);
 }
 
 #[cfg(unix)]
@@ -105,56 +121,6 @@ fn server_files_never_overwrite_the_database_under_another_name() {
     std::fs::write(&other, "something longer").unwrap();
     execute(&mut s, &format!("SELECT lo_export(9100, '{}')", other.display()));
     assert_eq!(std::fs::read(&other).unwrap(), b"abc");
-}
-
-/// More than one chunk of `lo_import`, ending inside a page.
-#[test]
-fn large_object_import_streams_long_files() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("long");
-    let data: Vec<u8> = (0..200_003u32).map(|i| (i % 251) as u8).collect();
-    std::fs::write(&file, &data).unwrap();
-    execute(&mut s, &format!("SELECT lo_import('{}', 9102)", file.display()));
-    assert_eq!(rows(&mut s, "SELECT lo_get(9102)"), vec![vec![Datum::Bytea(data)]]);
-    // A file that cannot be read leaves no object behind.
-    assert!(s.simple_query(&format!("SELECT lo_import('{}', 9103)", dir.path().display())).is_err());
-    assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_largeobject_metadata WHERE oid = 9103"), vec![vec![Datum::Int8(0)]]);
-}
-
-/// PostgreSQL 18.6 marks only `int4_dist(integer, integer)`.
-#[test]
-fn extension_update_alters_the_signatures_its_script_names() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
-    execute(&mut s, "CREATE EXTENSION btree_gist VERSION '1.5'");
-    execute(&mut s, "CREATE FUNCTION int4_dist(text, text) RETURNS int LANGUAGE sql AS 'SELECT 1'");
-    execute(&mut s, "ALTER EXTENSION btree_gist ADD FUNCTION int4_dist(text, text)");
-    execute(&mut s, "ALTER EXTENSION btree_gist UPDATE TO '1.6'");
-    assert_eq!(
-        rows(&mut s, "SELECT proparallel::text FROM pg_proc WHERE proname = 'int4_dist' ORDER BY pronargs, proargtypes[0]::regtype::text"),
-        vec![vec![text("s")], vec![text("u")]]
-    );
-}
-
-/// PostgreSQL 18.6 reports 6 for a changed type beside a volatile default.
-#[test]
-fn a_rewrite_reports_all_its_reasons() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
-    execute(&mut s, "CREATE TABLE t (id int)");
-    execute(&mut s, "CREATE FUNCTION r() RETURNS event_trigger LANGUAGE plpgsql AS \
-        $$ BEGIN RAISE NOTICE 'reason %', pg_event_trigger_table_rewrite_reason(); END $$");
-    execute(&mut s, "CREATE EVENT TRIGGER e ON table_rewrite EXECUTE FUNCTION r()");
-    for sql in [
-        "ALTER TABLE t ALTER id TYPE bigint, ADD x float8 DEFAULT random()",
-        "ALTER TABLE t ALTER id TYPE int, ADD y int GENERATED ALWAYS AS (1) STORED",
-    ] {
-        let results = s.simple_query(sql).unwrap();
-        let notices: Vec<&str> = results.iter().flat_map(|r| &r.notices).map(|n| n.message.as_str()).collect();
-        assert_eq!(notices, ["reason 6"], "{sql}");
-    }
 }
 
 /// PostgreSQL 18.6: the rows of a TOAST table and its index do not change with their table's name or
@@ -183,6 +149,40 @@ fn toast_relations_keep_their_own_versions() {
     let owned = versions(&mut s, "u");
     assert_ne!(owned[0], set[0]);
     assert_ne!(owned[1], set[1]);
+}
+
+/// PostgreSQL 18.6 reports 6 for a changed type beside a volatile default.
+#[test]
+fn a_rewrite_reports_all_its_reasons() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t (id int)");
+    execute(&mut s, "CREATE FUNCTION r() RETURNS event_trigger LANGUAGE plpgsql AS \
+        $$ BEGIN RAISE NOTICE 'reason %', pg_event_trigger_table_rewrite_reason(); END $$");
+    execute(&mut s, "CREATE EVENT TRIGGER e ON table_rewrite EXECUTE FUNCTION r()");
+    for sql in [
+        "ALTER TABLE t ALTER id TYPE bigint, ADD x float8 DEFAULT random()",
+        "ALTER TABLE t ALTER id TYPE int, ADD y int GENERATED ALWAYS AS (1) STORED",
+    ] {
+        let results = s.simple_query(sql).unwrap();
+        let notices: Vec<&str> = results.iter().flat_map(|r| &r.notices).map(|n| n.message.as_str()).collect();
+        assert_eq!(notices, ["reason 6"], "{sql}");
+    }
+}
+
+/// PostgreSQL 18.6 marks only `int4_dist(integer, integer)`.
+#[test]
+fn extension_update_alters_the_signatures_its_script_names() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE EXTENSION btree_gist VERSION '1.5'");
+    execute(&mut s, "CREATE FUNCTION int4_dist(text, text) RETURNS int LANGUAGE sql AS 'SELECT 1'");
+    execute(&mut s, "ALTER EXTENSION btree_gist ADD FUNCTION int4_dist(text, text)");
+    execute(&mut s, "ALTER EXTENSION btree_gist UPDATE TO '1.6'");
+    assert_eq!(
+        rows(&mut s, "SELECT proparallel::text FROM pg_proc WHERE proname = 'int4_dist' ORDER BY pronargs, proargtypes[0]::regtype::text"),
+        vec![vec![text("s")], vec![text("u")]]
+    );
 }
 
 /// PostgreSQL 18.6: "collations are not supported by type boolean".
