@@ -636,3 +636,12 @@ fn a_schema_with_a_moved_builtin_operator_class_is_not_dropped() {
         );
     }
 }
+
+#[test]
+fn a_wildcard_self_reference_uses_its_column_aliases() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let sql = "WITH RECURSIVE t(n, m) AS (SELECT 1, 2 UNION ALL SELECT r.* FROM t AS r(n, renamed) WHERE n < 0) \
+               SEARCH DEPTH FIRST BY n SET seq SELECT n, m FROM t";
+    assert_eq!(rows(&mut s, sql), [[Datum::Int4(1), Datum::Int4(2)]]);
+}
