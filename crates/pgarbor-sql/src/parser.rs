@@ -4615,7 +4615,14 @@ fn conflict_element(
     // ordering, which analysis checks.
     let expr_end = first + parser.index().min(elem_toks_len);
     let mut opclass = String::new();
-    if matches!(&parser.peek_token().token, Token::Word(w) if !matches!(w.value.to_ascii_uppercase().as_str(), "ASC" | "DESC" | "NULLS")) {
+    // gram.y reads `NULLS` as the ordering only before `FIRST` or `LAST`; elsewhere it is a plain name.
+    let nulls_order = |parser: &sqlparser::parser::Parser| {
+        matches!(&parser.peek_nth_token(0).token, Token::Word(w) if w.keyword == Keyword::NULLS)
+            && matches!(&parser.peek_nth_token(1).token, Token::Word(w) if matches!(w.keyword, Keyword::FIRST | Keyword::LAST))
+    };
+    if matches!(&parser.peek_token().token, Token::Word(w) if !matches!(w.value.to_ascii_uppercase().as_str(), "ASC" | "DESC"))
+        && !nulls_order(&parser)
+    {
         if let Ok(name) = parser.parse_object_name(false) {
             opclass = name.to_string();
         }
@@ -4624,10 +4631,20 @@ fn conflict_element(
     if parser.parse_one_of_keywords(&[Keyword::ASC, Keyword::DESC]).is_some() {
         order = "ASC/DESC";
     }
-    if parser.parse_keyword(Keyword::NULLS) && parser.parse_one_of_keywords(&[Keyword::FIRST, Keyword::LAST]).is_some()
-        && order.is_empty()
-    {
-        order = "NULLS FIRST/LAST";
+    if nulls_order(&parser) {
+        parser.next_token();
+        parser.next_token();
+        if order.is_empty() {
+            order = "NULLS FIRST/LAST";
+        }
+    }
+    let next = parser.peek_token();
+    if matches!(&next.token, Token::Word(w) if w.keyword == Keyword::NULLS) {
+        let err = PgError::new(pgarbor_common::SqlState::SYNTAX_ERROR, format!("syntax error at or near \"{}\"", next.token));
+        return Err(match src.char_pos(next.span.start) {
+            Some(pos) => err.with_position(pos),
+            None => err,
+        });
     }
     if !matches!(parser.peek_token().token, Token::EOF) {
         let err = PgError::unimplemented("SQL-01", "ON CONFLICT inference element with operator class parameters");
