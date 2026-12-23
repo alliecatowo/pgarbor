@@ -45,6 +45,7 @@
 //! `ColumnDesc { name, type_id, table_oid, column_attnum }` from `BoundQuery::output` (`origin`).
 use pgarbor_catalog::invalidation::PlanDeps;
 use pgarbor_common::{PgError, Result, FIRST_NORMAL_OID};
+use pgarbor_sql::binder::rule_walk::walk_expr;
 use pgarbor_sql::ir::{BoolOp, BoundExpr, BoundQuery, BoundStatement, ExprKind, FrameBound, FrameExclusion, FrameUnits, OpExpr, OpRef, TargetEntry};
 use pgarbor_types::resolve::oper::resolve_builtin_operator;
 use pgarbor_types::TypeId;
@@ -776,7 +777,11 @@ fn push_into_subquery(
     // partition also says where the window can stop (PG `check_and_push_window_quals`).
     let mut run = Vec::new();
     quals.retain(|q| {
-        let safe = (!barrier || qual_order::leakproof(env, q)) && !crate::cte::expr_volatile(q);
+        // Below `DISTINCT ON`, only a column it keeps apart may be filtered on.
+        let distinct_on = keys.is_some_and(|keys| {
+            q.any(&mut |e| matches!(&e.kind, ExprKind::Column(c) if output(e) && !keys.iter().any(|k| i32::from(*k as i16) + 1 == i32::from(c.attnum))))
+        });
+        let safe = !distinct_on && (!barrier || qual_order::leakproof(env, q)) && !crate::cte::expr_volatile(q);
         match safe.then(|| window::run_condition(env, &project.input, &project.exprs, scan.1, q)).flatten() {
             Some((condition, keep)) => {
                 run.push(condition);
@@ -801,7 +806,16 @@ fn push_into_subquery(
     if !values.is_empty() {
         restrict(st, &mut restricted, values)?;
     }
-    for condition in run {
+    for mut condition in run {
+        // The condition goes one query level down, so what it reads from around this query is one level further.
+        walk_expr(&mut condition, 0, &mut |e, depth| {
+            if let ExprKind::Column(c) = &mut e.kind {
+                if c.levels_up >= depth.max(1) {
+                    c.levels_up += 1;
+                }
+            }
+            Ok(false)
+        })?;
         window::attach_run_condition(&mut restricted, condition);
     }
     Ok(Some(restricted))

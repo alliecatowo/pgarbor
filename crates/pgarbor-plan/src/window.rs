@@ -23,6 +23,7 @@
 use pgarbor_catalog::{index_am, CatalogEnv};
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::cast::CastStep;
+use pgarbor_sql::binder::rule_walk::walk_expr;
 use pgarbor_sql::ir::{
     BoundExpr, BoundSelect, DistinctSpec, ExprKind, FrameBound, FrameExclusion, FrameUnits, OpExpr, OpRef, SortExpr, SortKey,
     WindowDef, WindowFunc,
@@ -499,7 +500,7 @@ pub(crate) fn run_condition(
         let value = exprs.get(usize::try_from(c.attnum).ok()?.checked_sub(1)?)?;
         let ExprKind::WindowFunc(f) = &value.kind else { return None };
         // PG `check_output_expressions` and `find_window_run_conditions`.
-        if crate::cte::expr_volatile(value) || value.contains_sublink() {
+        if crate::cte::expr_volatile(value) || value.contains_sublink() || correlated_sublink(other) {
             return None;
         }
         let mut node = input;
@@ -532,6 +533,17 @@ pub(crate) fn run_condition(
         let kind = ExprKind::Op(Box::new(OpExpr { op, args }));
         Some((BoundExpr { kind, ty: q.ty, collation: q.collation }, keep))
     })
+}
+
+/// Whether a sub-select of `e` reads a column from outside itself (PG would make it a `SubPlan`, which
+/// keeps a condition from being pushed down).
+fn correlated_sublink(e: &BoundExpr) -> bool {
+    let mut found = false;
+    let walked = walk_expr(&mut e.clone(), 0, &mut |x, depth| {
+        found |= depth > 0 && matches!(&x.kind, ExprKind::Column(c) if c.levels_up >= depth);
+        Ok(false)
+    });
+    found || walked.is_err()
 }
 
 /// Give `condition` to the window of the sub-select `plan` whose function it compares.
@@ -624,7 +636,7 @@ pub fn plan_window(st: &mut PlannerState, w: &LogicalWindow) -> Result<PlanNode>
             let mut c = c.clone();
             if let ExprKind::Op(o) = &mut c.kind {
                 for arg in o.args.iter_mut().filter(|a| !matches!(a.kind, ExprKind::WindowFunc(_))) {
-                    *arg = subplan::process_parts_over(st, &vars, arg.clone())?;
+                    *arg = subplan::process_sublinks_over(st, &vars, arg.clone())?;
                 }
             }
             all.push(c);
