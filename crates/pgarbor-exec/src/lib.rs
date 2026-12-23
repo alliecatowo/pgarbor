@@ -95,6 +95,7 @@ pub mod node_join;
 pub mod node_lock;
 pub mod node_memoize;
 pub mod node_mergejoin;
+mod node_method_scan;
 pub mod node_scan;
 pub mod node_setops;
 pub mod node_sort;

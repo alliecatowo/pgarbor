@@ -3,8 +3,11 @@
 //! ## Layout (ON-DISK FORMAT)
 //! ```text
 //! entry key   := [index oid u32 BE] [key column u8] [item] [rowid u64 BE]
-//! entry value := rowid u64 BE
+//! entry value := rowid u64 BE [held columns]
 //! ```
+//! The entries of the first key column of a GiST or SP-GiST index also hold the columns an index-only scan returns
+//! (`index_key::method_entry_value`, amendment `exec-method-index-scans`).
+//!
 //! An item is a prefix-free byte string, so `[oid][column][item]` is the prefix of exactly the rows that
 //! have the item (the posting list), in rowid order.
 //!
@@ -21,7 +24,7 @@
 //! operator these methods answer is strict. An item longer than [`MAX_ITEM`] is cut and completed with a
 //! hash of the whole; a search for such an item is always rechecked. PostgreSQL instead refuses an
 //! array element that does not fit an index tuple.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 
 use pgarbor_catalog::index_am::KeyRule;
@@ -37,7 +40,7 @@ use pgarbor_types::{registry, Datum, TypeId};
 use super::jsonpath::{self, Need};
 use super::{keys_of, query_get, query_scan, rule, Bitmap, Search, SearchTest};
 use crate::eval_call::call_operator;
-use crate::index_key::{entry_value, index_prefix, rowid_of_entry_value};
+use crate::index_key::{self, entry_value, index_prefix, rowid_of_entry_value};
 use crate::rowstore::{HeapCursor, SCAN_BATCH};
 use crate::runtime::Executor;
 use crate::tabledesc::{IndexDesc, TableDesc};
@@ -275,13 +278,34 @@ fn entry_key(prefix: &[u8], item: &[u8], rowid: u64) -> Vec<u8> {
 
 // ---------------------------------------------------------------------------------- maintenance
 
-pub(super) fn row_entries(ex: &mut Executor, idx: &IndexDesc, rowid: u64, keys: &[Datum]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-    Ok(entry_keys(ex, idx, rowid, keys)?.into_iter().map(|key| (key, entry_value(rowid).to_vec())).collect())
+/// The entries of row `rowid`. Those of the first key column of a GiST or SP-GiST index, one per row, also hold
+/// what an index-only scan returns.
+fn entries_of(ex: &mut Executor, idx: &IndexDesc, rowid: u64, keys: &[Datum], row: &[Datum]) -> Result<BTreeMap<Vec<u8>, Vec<u8>>> {
+    let entries = entry_keys(ex, idx, rowid, keys)?;
+    let holds = idx.rules.first() == Some(&KeyRule::Scan);
+    let first = column_prefix(idx, 0)?;
+    let mut out = BTreeMap::new();
+    for key in entries {
+        let value = if holds && key.starts_with(&first) {
+            index_key::method_entry_value(idx, rowid, keys, row)?
+        } else {
+            entry_value(rowid).to_vec()
+        };
+        out.insert(key, value);
+    }
+    Ok(out)
 }
 
-pub(super) fn insert(ex: &mut Executor, idx: &IndexDesc, rowid: u64, keys: &[Datum]) -> Result<()> {
-    for key in entry_keys(ex, idx, rowid, keys)? {
-        ex.txn().put_fresh(&key, &entry_value(rowid))?;
+/// The keys of a row in the index, and the row.
+pub(super) type Indexed<'r> = (&'r [Datum], &'r [Datum]);
+
+pub(super) fn row_entries(ex: &mut Executor, idx: &IndexDesc, rowid: u64, (keys, row): Indexed) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    Ok(entries_of(ex, idx, rowid, keys, row)?.into_iter().collect())
+}
+
+pub(super) fn insert(ex: &mut Executor, idx: &IndexDesc, rowid: u64, (keys, row): Indexed) -> Result<()> {
+    for (key, value) in entries_of(ex, idx, rowid, keys, row)? {
+        ex.txn().put_fresh(&key, &value)?;
     }
     Ok(())
 }
@@ -297,19 +321,19 @@ pub(super) fn update(
     ex: &mut Executor,
     idx: &IndexDesc,
     rowid: u64,
-    old: Option<&[Datum]>,
-    new: Option<&[Datum]>,
+    old: Option<Indexed>,
+    new: Option<Indexed>,
 ) -> Result<()> {
-    let mut entries = |keys: Option<&[Datum]>| match keys {
-        Some(keys) => entry_keys(ex, idx, rowid, keys),
-        None => Ok(BTreeSet::new()),
+    let mut entries = |indexed: Option<Indexed>| match indexed {
+        Some((keys, row)) => entries_of(ex, idx, rowid, keys, row),
+        None => Ok(BTreeMap::new()),
     };
     let (old, new) = (entries(old)?, entries(new)?);
-    for key in old.difference(&new) {
+    for key in old.keys().filter(|key| !new.contains_key(*key)) {
         ex.txn().delete(key)?;
     }
-    for key in new.difference(&old) {
-        ex.txn().put(key, &entry_value(rowid))?;
+    for (key, value) in new.iter().filter(|(key, value)| old.get(*key) != Some(*value)) {
+        ex.txn().put(key, value)?;
     }
     Ok(())
 }
@@ -320,11 +344,48 @@ pub(super) fn build(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Resul
     while let Some((rowid, row)) = cursor.next(ex, td, None)? {
         ex.tick(&mut ticks)?;
         if let Some(keys) = keys_of(ex, idx, &row)? {
-            insert(ex, idx, rowid, &keys)?;
+            insert(ex, idx, rowid, (&keys, &row))?;
             rows += 1;
         }
     }
     Ok(rows)
+}
+
+/// Every row of a GiST or SP-GiST index, with the columns its entries hold.
+pub(crate) struct HeldRows {
+    prefix: Vec<u8>,
+    batch: std::vec::IntoIter<(Vec<u8>, Vec<u8>)>,
+    last_key: Option<Vec<u8>>,
+    done: bool,
+}
+
+impl HeldRows {
+    pub fn of(idx: &IndexDesc) -> Result<HeldRows> {
+        if super::rule(idx, 0)? != KeyRule::Scan {
+            return Err(PgError::internal(format!("the entries of index \"{}\" do not hold its columns", idx.name)));
+        }
+        Ok(HeldRows { prefix: column_prefix(idx, 0)?, batch: Vec::new().into_iter(), last_key: None, done: false })
+    }
+
+    /// Row id and value (`index_key::method_entry_row`) of the next entry.
+    pub fn next(&mut self, ex: &Executor) -> Result<Option<(u64, Vec<u8>)>> {
+        loop {
+            if let Some((key, value)) = self.batch.next() {
+                let rowid = rowid_of_entry_value(&value)?;
+                self.last_key = Some(key);
+                return Ok(Some((rowid, value)));
+            }
+            if self.done {
+                return Ok(None);
+            }
+            ex.check_interrupts()?;
+            let upper = prefix_upper_bound(&self.prefix);
+            let from = self.last_key.as_deref().map_or(Bound::Included(self.prefix.as_slice()), Bound::Excluded);
+            let batch = query_scan(ex, from, upper.as_deref().map_or(Bound::Unbounded, Bound::Excluded), SCAN_BATCH)?;
+            self.done = batch.len() < SCAN_BATCH;
+            self.batch = batch.into_iter();
+        }
+    }
 }
 
 // --------------------------------------------------------------------------------------- search

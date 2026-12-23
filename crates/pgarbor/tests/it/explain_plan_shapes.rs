@@ -62,3 +62,146 @@ fn a_sub_select_shows_the_aggregate_it_is_given() {
         &["Aggregate", "  Output: (SubPlan 1)", "  SubPlan 1", "          Output: count(t.id)"],
     );
 }
+
+#[test]
+fn a_hash_index_predicate_that_the_condition_implies_is_not_counted_again() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE TABLE ht (x int)",
+        "INSERT INTO ht SELECT g % 100 FROM generate_series(1, 20000) g",
+        "CREATE INDEX ht_x ON ht USING hash (x) WHERE x > 49",
+        "ANALYZE ht",
+        "SET enable_seqscan = off",
+        "SET enable_indexscan = off",
+    ] {
+        s.simple_query(sql).unwrap();
+    }
+    assert_lines(&mut s, "EXPLAIN SELECT * FROM ht WHERE x = 70", &["Bitmap Heap Scan on ht", "rows=200 width=0"]);
+}
+
+#[test]
+fn a_left_join_to_a_unique_key_that_nothing_reads_is_removed() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    s.simple_query("CREATE TABLE ra (id int PRIMARY KEY, b_id int)").unwrap();
+    s.simple_query("CREATE TABLE rb (id int PRIMARY KEY, c_id int)").unwrap();
+    let plan = rows(&mut s, "EXPLAIN (COSTS OFF) SELECT ra.* FROM ra LEFT JOIN rb ON rb.id = ra.b_id");
+    assert_eq!(plan.len(), 1, "{plan:?}");
+    assert_lines(&mut s, "EXPLAIN (COSTS OFF) SELECT rb.* FROM ra LEFT JOIN rb ON rb.id = ra.b_id", &["Join", "ra", "rb"]);
+}
+
+#[test]
+fn an_int8_value_of_another_table_searches_an_int4_index() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE TABLE narrow_key (k int PRIMARY KEY)",
+        "INSERT INTO narrow_key SELECT g FROM generate_series(1, 10000) g",
+        "CREATE TABLE wide (v bigint)",
+        "INSERT INTO wide VALUES (5), (5000000000), (NULL)",
+        "ANALYZE",
+    ] {
+        s.simple_query(sql).unwrap();
+    }
+    let join = "SELECT k FROM wide, narrow_key WHERE k = v";
+    assert_lines(&mut s, &format!("EXPLAIN (COSTS OFF) {join}"), &["Nested Loop", "Index Only Scan", "Index Cond: (k = wide.v)"]);
+    assert_eq!(rows(&mut s, join).len(), 1);
+}
+
+#[test]
+fn an_or_across_tables_gives_each_table_a_condition_of_its_own() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    s.simple_query("CREATE TABLE oa (x int, y int)").unwrap();
+    s.simple_query("CREATE TABLE ob (x int, y int)").unwrap();
+    let sql = "EXPLAIN (COSTS OFF) SELECT * FROM oa, ob WHERE (oa.x = 1 AND ob.x = 2) OR (oa.y = 3 AND ob.y = 4)";
+    assert_lines(&mut s, sql, &["Filter: ((x = 1) OR (y = 3))"]);
+    assert_lines(&mut s, sql, &["Filter: ((x = 2) OR (y = 4))"]);
+}
+
+#[test]
+fn a_left_join_to_a_grouped_sub_query_that_nothing_reads_is_removed() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    s.simple_query("CREATE TABLE ga (id int)").unwrap();
+    s.simple_query("CREATE TABLE gb (c int)").unwrap();
+    let sql = "EXPLAIN (COSTS OFF) SELECT ga.* FROM ga LEFT JOIN (SELECT c FROM gb GROUP BY c) s ON ga.id = s.c";
+    let plan = rows(&mut s, sql);
+    assert_eq!(plan.len(), 1, "{plan:?}");
+}
+
+#[test]
+fn simple_sub_queries_of_from_become_part_of_the_query() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    s.simple_query("CREATE TABLE pu (a int, b int)").unwrap();
+    assert_lines(
+        &mut s,
+        "EXPLAIN (VERBOSE, COSTS OFF) SELECT x + 1 FROM (SELECT a AS x FROM pu WHERE b > 0) s",
+        &["Seq Scan on public.pu", "  Output: (pu.a + 1)", "  Filter: (pu.b > 0)"],
+    );
+}
+
+#[test]
+fn a_condition_of_exists_on_the_outer_rows_alone_joins_them() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    s.simple_query("CREATE TABLE na (a int); CREATE TABLE nb (b int); CREATE TABLE nc (c int)").unwrap();
+    assert_lines(
+        &mut s,
+        "EXPLAIN (COSTS OFF) SELECT * FROM na WHERE EXISTS \
+         (SELECT 1 FROM nb WHERE b = a AND NOT EXISTS (SELECT 1 FROM nc WHERE c = a))",
+        &["Anti Join"],
+    );
+}
+
+#[test]
+fn explain_names_sub_plans_as_their_results_are_used() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    s.simple_query("CREATE TABLE sa (a int); CREATE TABLE sb (b int)").unwrap();
+    assert_lines(
+        &mut s,
+        "EXPLAIN (COSTS OFF) SELECT * FROM sa WHERE a IN (SELECT b FROM sb) OR a = (SELECT max(b) FROM sb)",
+        &["(ANY (a = (hashed SubPlan 1).col1))", "(InitPlan 2).col1", "InitPlan 2", "SubPlan 1"],
+    );
+}
+
+#[test]
+fn a_rule_reaches_temporary_relations() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    s.simple_query(
+        "CREATE TEMP TABLE rt (v int); CREATE TEMP VIEW rv AS SELECT v FROM rt; \
+         CREATE RULE rv_ins AS ON INSERT TO rv DO INSTEAD INSERT INTO rt VALUES (new.v + 1); INSERT INTO rv VALUES (1)",
+    )
+    .unwrap();
+    assert!(format!("{:?}", rows(&mut s, "SELECT v FROM rv")).contains('2'));
+}
+
+#[test]
+fn a_window_function_over_a_built_in_one_takes_its_defaults() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    s.simple_query(
+        "CREATE FUNCTION nth_def(val anyelement, n integer = 1) RETURNS anyelement \
+         LANGUAGE internal WINDOW IMMUTABLE STRICT AS 'window_nth_value'",
+    )
+    .unwrap();
+    assert!(format!("{:?}", rows(&mut s, "SELECT nth_def(n := 2, val := v) OVER () FROM (VALUES (7), (8)) t(v)")).contains('8'));
+    // A sum shows the scale of the rows that are still in its frame.
+    let sums = "SELECT sum(v) OVER (ORDER BY i ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) \
+                FROM (VALUES (1, 1.01), (2, 2), (3, 3)) t(i, v)";
+    assert!(!format!("{:?}", rows(&mut s, sums)).contains("5.00"));
+}
+
+#[test]
+fn a_with_item_inside_a_recursive_term_follows_each_step() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let sql = "WITH RECURSIVE x(a) AS ((VALUES ('a'), ('b')) UNION ALL \
+               (WITH z AS (SELECT * FROM x) SELECT z.a || z1.a FROM z CROSS JOIN z AS z1 WHERE length(z.a || z1.a) < 5)) \
+               SELECT count(*) FROM x";
+    assert!(format!("{:?}", rows(&mut s, sql)).contains("22"));
+}

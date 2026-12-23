@@ -1,0 +1,622 @@
+//! Which expressions are equal in every row (PG `equivclass.c`).
+//!
+//! Each `a = b` that filters rows puts its operands in one class. The conditions are then made again from the classes:
+//! every member is compared with the constant of its class, or with one member of each input of a join.
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+use pgarbor_catalog::env::CatalogEnv;
+use pgarbor_common::{Oid, Result};
+use pgarbor_sql::ir::{BoundExpr, ExprKind, OpExpr};
+use pgarbor_sql::predicate::strip_relabel;
+use pgarbor_types::TypeId;
+
+use super::problem::{is_column, Clause, Problem, Special};
+use super::relids::Relids;
+use crate::context::PlannerState;
+use crate::pushdown::is_volatile;
+
+const BTREE: Oid = 403;
+const EQUAL: i16 = 3;
+
+/// What the catalog says about an operator that a join could use.
+#[derive(Clone, Debug)]
+pub(crate) struct Facts {
+    pub commutator: Oid,
+    /// Btree families in which it is the equality. Empty if it cannot be used for a merge join.
+    pub families: Rc<Vec<Oid>>,
+    pub hashes: bool,
+    pub left: Oid,
+    pub right: Oid,
+}
+
+/// The operators the planner asked about, and what it learned.
+#[derive(Debug, Default)]
+pub(crate) struct Operators {
+    facts: HashMap<Oid, Option<Rc<Facts>>>,
+    equal: HashMap<(Oid, Oid, Oid), Option<Oid>>,
+}
+
+impl Operators {
+    pub fn facts(&mut self, st: &PlannerState, op: Oid) -> Option<Rc<Facts>> {
+        if let Some(known) = self.facts.get(&op) {
+            return known.clone();
+        }
+        let env = st.ctx.env;
+        let found = env.operator_info(op).map(|o| {
+            let families = if o.can_merge { env.families_of(op, BTREE, EQUAL) } else { Vec::new() };
+            Rc::new(Facts { commutator: o.commutator, families: Rc::new(families), hashes: o.can_hash, left: o.left, right: o.right })
+        });
+        self.facts.insert(op, found.clone());
+        found
+    }
+
+    /// The equality of `family` for these operand types.
+    pub fn equality(&mut self, env: &CatalogEnv, family: Oid, left: Oid, right: Oid) -> Option<Oid> {
+        *self.equal.entry((family, left, right)).or_insert_with(|| {
+            let of = |f| env.family_operators(f).into_iter().find(|e| e.purpose == b's' && e.strategy == EQUAL && (e.lefttype, e.righttype) == (left, right));
+            of(family).map(|e| e.operator)
+        })
+    }
+}
+
+/// One of several equal expressions.
+#[derive(Clone, Debug)]
+pub(crate) struct Member {
+    pub expr: BoundExpr,
+    pub relids: Relids,
+    pub constant: bool,
+    /// The operand type of the operators that compare it.
+    pub ty: Oid,
+    /// For a constant: where it is equal to the others.
+    pub domain: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Class {
+    pub families: Rc<Vec<Oid>>,
+    pub collation: Oid,
+    pub members: Vec<Member>,
+    /// The conditions it was made from.
+    pub sources: Vec<usize>,
+    /// Conditions made from it, by the two members and whether they stand for all others.
+    derived: Vec<((usize, usize, bool), usize)>,
+    pub relids: Relids,
+    pub has_const: bool,
+    /// Its families have no operator for some pair of members.
+    pub broken: bool,
+    security: (u32, u32),
+    merged: Option<usize>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Classes {
+    all: Vec<Class>,
+    /// Those that were not merged into others, in the order in which they were made.
+    pub live: Vec<usize>,
+    /// Columns declared `NOT NULL`.
+    pub not_null: HashSet<(u32, i16)>,
+}
+
+impl Classes {
+    pub fn known(&self, mut id: usize) -> usize {
+        while let Some(into) = self.all.get(id).and_then(|c| c.merged) {
+            id = into;
+        }
+        id
+    }
+
+    pub fn get(&self, id: usize) -> &Class {
+        &self.all[self.known(id)]
+    }
+
+    pub fn each(&self) -> impl Iterator<Item = (usize, &Class)> {
+        self.live.iter().map(|id| (*id, &self.all[*id]))
+    }
+
+    fn change(&mut self, id: usize) -> &mut Class {
+        let id = self.known(id);
+        &mut self.all[id]
+    }
+
+    fn add(&mut self, class: Class) -> usize {
+        self.all.push(class);
+        self.live.push(self.all.len() - 1);
+        self.all.len() - 1
+    }
+}
+
+fn same(a: &BoundExpr, b: &BoundExpr) -> bool {
+    strip_relabel(a) == strip_relabel(b)
+}
+
+/// `left op right`.
+pub(crate) fn operation(env: &CatalogEnv, op: Oid, collation: Oid, left: BoundExpr, right: BoundExpr) -> Option<BoundExpr> {
+    let op = crate::index::op_ref(env, op, collation)?;
+    Some(BoundExpr::new(ExprKind::Op(Box::new(OpExpr { op, args: vec![left, right] })), TypeId::BOOL))
+}
+
+impl Problem {
+    /// Put the operands of an equality in a class (PG `process_equivalence`). Gives the condition back if it is still
+    /// needed as it is.
+    pub fn equate(&mut self, st: &PlannerState, mut clause: Clause, domain: usize) -> Result<Option<Clause>> {
+        if clause.security > 0 && !crate::qual_order::leakproof(st.ctx.env, &clause.expr) {
+            return Ok(Some(clause));
+        }
+        let ExprKind::Op(o) = &clause.expr.kind else { return Ok(Some(clause)) };
+        let (op, collation) = (o.op.op, o.op.collation);
+        let Some((a, b)) = clause.operands().map(|(a, b)| (a.clone(), b.clone())) else { return Ok(Some(clause)) };
+        if same(&a, &b) {
+            if o.op.strict {
+                // `x = x` only drops the rows in which x is NULL.
+                let mut test = self.condition(st, Problem::not_null(a), clause.required);
+                (test.filters, test.constant, test.security) = (clause.filters, clause.constant, clause.security);
+                (test.incompatible, test.outer) = (clause.incompatible, clause.outer);
+                clause = test;
+            }
+            return Ok(Some(clause));
+        }
+        let Some(facts) = self.ops.facts(st, op) else { return Ok(Some(clause)) };
+        let (left, right, security) = (clause.left, clause.right, clause.security);
+        let find = |classes: &Classes, e: &BoundExpr, ty: Oid| {
+            classes.each().find_map(|(id, c)| {
+                let known = c.families == clause.families && c.collation == collation;
+                let at = c.members.iter().position(|m| m.ty == ty && (!m.constant || m.domain == domain) && same(&m.expr, e));
+                at.filter(|_| known).map(|_| id)
+            })
+        };
+        let first = find(&self.classes, &a, facts.left);
+        let second = find(&self.classes, &b, facts.right);
+        let new = |expr: BoundExpr, relids: Relids, ty: Oid| Member { expr, relids, constant: relids.is_empty(), ty, domain };
+        let class = match (first, second) {
+            (Some(one), Some(two)) if one == two => one,
+            (Some(one), Some(two)) => {
+                let gone = std::mem::take(&mut self.classes.all[two]);
+                self.classes.all[two].merged = Some(one);
+                self.classes.live.retain(|id| *id != two);
+                let into = &mut self.classes.all[one];
+                into.members.extend(gone.members);
+                into.sources.extend(gone.sources);
+                into.relids = into.relids.or(gone.relids);
+                into.has_const |= gone.has_const;
+                into.security = (into.security.0.min(gone.security.0), into.security.1.max(gone.security.1));
+                one
+            }
+            (Some(one), None) => {
+                self.classes.all[one].members.push(new(b, right, facts.right));
+                one
+            }
+            (None, Some(two)) => {
+                self.classes.all[two].members.push(new(a, left, facts.left));
+                two
+            }
+            (None, None) => self.classes.add(Class {
+                families: clause.families.clone(),
+                collation,
+                members: vec![new(a, left, facts.left), new(b, right, facts.right)],
+                security: (security, security),
+                ..Class::default()
+            }),
+        };
+        (clause.left_class, clause.right_class) = (Some(class), Some(class));
+        self.clauses.push(clause);
+        let source = self.clauses.len() - 1;
+        let class = &mut self.classes.all[class];
+        class.sources.push(source);
+        class.relids = class.relids.or(left).or(right);
+        class.has_const = class.members.iter().any(|m| m.constant);
+        class.security = (class.security.0.min(security), class.security.1.max(security));
+        Ok(None)
+    }
+
+    /// The classes of the operands of a merge join condition (PG `initialize_mergeclause_eclasses`).
+    pub fn find_classes(&mut self, st: &PlannerState, clause: &mut Clause) {
+        let Some((a, b)) = clause.operands().map(|(a, b)| (a.clone(), b.clone())) else { return };
+        let ExprKind::Op(o) = &clause.expr.kind else { return };
+        let (op, collation) = (o.op.op, o.op.collation);
+        let Some(facts) = self.ops.facts(st, op) else { return };
+        clause.left_class = Some(self.class_of(&a, facts.left, &clause.families, collation));
+        clause.right_class = Some(self.class_of(&b, facts.right, &clause.families, collation));
+    }
+
+    /// The class of an expression that rows are sorted by, if there is one.
+    pub fn find_class(&self, e: &BoundExpr, ty: Oid, families: &Rc<Vec<Oid>>, collation: Oid) -> Option<usize> {
+        self.classes.each().find_map(|(id, c)| {
+            let known = c.families == *families && c.collation == collation;
+            (known && c.members.iter().any(|m| m.ty == ty && (!m.constant || m.domain == 0) && same(&m.expr, e))).then_some(id)
+        })
+    }
+
+    /// The same; a new one if there is none (PG `get_eclass_for_sort_expr`).
+    pub fn class_of(&mut self, e: &BoundExpr, ty: Oid, families: &Rc<Vec<Oid>>, collation: Oid) -> usize {
+        if let Some(known) = self.find_class(e, ty, families, collation) {
+            return known;
+        }
+        let relids = self.relids(e);
+        let constant = relids.is_empty() && !is_volatile(e);
+        self.classes.add(Class {
+            families: families.clone(),
+            collation,
+            members: vec![Member { expr: e.clone(), relids, constant, ty, domain: 0 }],
+            relids,
+            has_const: constant,
+            ..Class::default()
+        })
+    }
+
+    /// PG `select_equality_operator`.
+    fn equality(&mut self, st: &PlannerState, class: usize, left: Oid, right: Oid) -> Option<Oid> {
+        let (families, max) = {
+            let c = self.classes.get(class);
+            (c.families.clone(), c.security.1)
+        };
+        families.iter().find_map(|f| {
+            let op = self.ops.equality(st.ctx.env, *f, left, right)?;
+            (max == 0 || crate::qual_order::operator_leakproof(st.ctx.env, op)).then_some(op)
+        })
+    }
+
+    /// The conditions on single entries that the classes imply (PG `generate_base_implied_equalities`).
+    pub fn base_equalities(&mut self, st: &PlannerState) -> Result<()> {
+        for id in self.classes.live.clone() {
+            if self.classes.get(id).members.len() < 2 {
+                continue;
+            }
+            if self.classes.get(id).has_const {
+                self.equal_to_const(st, id)?;
+            } else {
+                self.equal_within_entries(st, id)?;
+            }
+            if self.classes.get(id).broken {
+                for source in self.classes.get(id).sources.clone() {
+                    if self.clauses[source].required.len() < 2 {
+                        self.assign_known(source)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn equal_to_const(&mut self, st: &PlannerState, id: usize) -> Result<()> {
+        let class = self.classes.get(id).clone();
+        if let ([_, _], [source]) = (class.members.as_slice(), class.sources.as_slice()) {
+            if self.clauses[*source].required.len() < 2 {
+                return self.assign_known(*source);
+            }
+        }
+        let literal = |m: &&Member| matches!(m.expr.kind, ExprKind::Const(_));
+        let constants = || class.members.iter().filter(|m| m.constant);
+        let Some(constant) = constants().find(literal).or_else(|| constants().next()) else { return Ok(()) };
+        for m in class.members.iter().filter(|m| !std::ptr::eq(*m, constant)) {
+            let Some(op) = self.equality(st, id, m.ty, constant.ty) else {
+                self.classes.change(id).broken = true;
+                break;
+            };
+            let made = self.implied(st, op, class.collation, (m, constant), class.relids, class.security.0, m.constant)?;
+            if let Some(clause) = made.filter(|c| !self.clauses[*c].families.is_empty()) {
+                (self.clauses[clause].left_class, self.clauses[clause].right_class) = (Some(id), Some(id));
+            }
+        }
+        Ok(())
+    }
+
+    fn equal_within_entries(&mut self, st: &PlannerState, id: usize) -> Result<()> {
+        let class = self.classes.get(id).clone();
+        let mut last: HashMap<Relids, &Member> = HashMap::new();
+        for m in &class.members {
+            if m.relids.len() != 1 {
+                continue;
+            }
+            if let Some(before) = last.get(&m.relids) {
+                let Some(op) = self.equality(st, id, before.ty, m.ty) else {
+                    self.classes.change(id).broken = true;
+                    break;
+                };
+                let made = self.implied(st, op, class.collation, (before, m), m.relids, class.security.0, false)?;
+                if let Some(clause) = made.filter(|c| !self.clauses[*c].families.is_empty()) {
+                    (self.clauses[clause].left_class, self.clauses[clause].right_class) = (Some(id), Some(id));
+                }
+            }
+            last.insert(m.relids, m);
+        }
+        for m in &class.members {
+            self.note_needed(&m.expr, class.relids);
+        }
+        Ok(())
+    }
+
+    /// PG `process_implied_equality`.
+    fn implied(&mut self, st: &PlannerState, op: Oid, collation: Oid, of: (&Member, &Member), scope: Relids, security: u32, both_const: bool) -> Result<Option<usize>> {
+        let Some(mut e) = operation(st.ctx.env, op, collation, of.0.expr.clone(), of.1.expr.clone()) else { return Ok(None) };
+        if both_const {
+            e = crate::simplify::simplify_node(st.ctx, e)?;
+            if matches!(&e.kind, ExprKind::Const(pgarbor_types::Datum::Bool(true))) {
+                return Ok(None);
+            }
+        }
+        let named = self.relids(&e);
+        let constant = named.is_empty();
+        let required = if constant { self.domain_least(scope) } else { named };
+        let mut clause = self.condition(st, e, required);
+        (clause.constant, clause.security) = (constant, security);
+        if required.len() > 1 {
+            let e = clause.expr.clone();
+            self.note_needed(&e, required);
+        }
+        self.assign(clause)?;
+        Ok(Some(self.clauses.len() - 1))
+    }
+
+    /// Where a condition without columns is evaluated: before an outer join that may leave this part of the FROM clause
+    /// (PG `get_join_domain_min_rels`).
+    pub fn domain_least(&self, domain: Relids) -> Relids {
+        if domain == self.base.or(self.outer) {
+            return domain;
+        }
+        let movable = self.specials.iter().filter(|s| s.kind == super::problem::Kind::Left && s.id != 0);
+        movable.fold(domain, |d, s| if d.has(s.id) { d.without(s.id).minus(s.right) } else { d })
+    }
+
+    /// The condition that compares two members of a class (PG `create_join_clause`).
+    fn compare(&mut self, st: &PlannerState, id: usize, op: Oid, pair: (usize, usize), for_all: bool) -> Option<usize> {
+        let class = self.classes.get(id);
+        let known = |k: &(usize, usize, bool)| k.2 == for_all && ((k.0, k.1) == pair || (k.1, k.0) == pair);
+        if let Some((_, clause)) = class.derived.iter().find(|(k, _)| known(k)) {
+            return Some(*clause);
+        }
+        let (a, b) = (class.members.get(pair.0)?.clone(), class.members.get(pair.1)?.clone());
+        // A condition of the statement serves for itself where no other can take its place.
+        if !for_all {
+            let is_it = |c: &Clause| c.operands().is_some_and(|(x, y)| (x == &a.expr && y == &b.expr) || (x == &b.expr && y == &a.expr));
+            if let Some(source) = class.sources.iter().find(|s| is_it(&self.clauses[**s])) {
+                return Some(*source);
+            }
+        }
+        let (collation, security) = (class.collation, class.security.0);
+        let e = operation(st.ctx.env, op, collation, a.expr, b.expr)?;
+        let mut clause = self.condition(st, e, a.relids.or(b.relids));
+        clause.security = security;
+        clause.made_for = for_all.then_some(id);
+        (clause.left_class, clause.right_class) = (Some(id), Some(id));
+        self.clauses.push(clause);
+        let clause = self.clauses.len() - 1;
+        self.classes.change(id).derived.push(((pair.0, pair.1, for_all), clause));
+        Some(clause)
+    }
+
+    /// The equalities to check when `outer` and `inner` are joined to `join` (PG `generate_join_implied_equalities`).
+    pub fn join_equalities(&mut self, st: &PlannerState, join: Relids, outer: Relids, inner: Relids, outer_join: bool) -> Vec<usize> {
+        let mut out = Vec::new();
+        for id in self.classes.live.clone() {
+            let class = self.classes.get(id);
+            let touches = if outer_join { class.relids.meets(join) } else { class.relids.meets(outer) && class.relids.meets(inner) };
+            if touches {
+                self.class_equalities(st, id, join, outer, inner, &mut out);
+            }
+        }
+        out
+    }
+
+    /// The same for one class.
+    pub fn class_equalities(&mut self, st: &PlannerState, id: usize, join: Relids, outer: Relids, inner: Relids, out: &mut Vec<usize>) {
+        let class = self.classes.get(id);
+        if class.has_const || class.members.len() < 2 {
+            return;
+        }
+        let from = out.len();
+        if !class.broken && self.join_equalities_of(st, id, join, outer, inner, out).is_none() {
+            out.truncate(from);
+            self.classes.change(id).broken = true;
+        }
+        if self.classes.get(id).broken {
+            for source in &self.classes.get(id).sources {
+                let named = self.clauses[*source].relids;
+                if named.within(join) && !named.within(outer) && !named.within(inner) {
+                    out.push(*source);
+                }
+            }
+        }
+    }
+
+    /// `None` if there is no operator for a pair of members that has to be compared.
+    fn join_equalities_of(&mut self, st: &PlannerState, id: usize, join: Relids, outer: Relids, inner: Relids, out: &mut Vec<usize>) -> Option<()> {
+        let members: Vec<(Relids, Oid, bool)> = self.classes.get(id).members.iter().map(|m| (m.relids, m.ty, is_column(&m.expr))).collect();
+        let (mut outers, mut inners, mut others) = (Vec::new(), Vec::new(), Vec::new());
+        for (i, m) in members.iter().enumerate().filter(|(_, m)| m.0.within(join)) {
+            if m.0.within(outer) {
+                outers.push(i);
+            } else if m.0.within(inner) {
+                inners.push(i);
+            } else {
+                others.push(i);
+            }
+        }
+        if !outers.is_empty() && !inners.is_empty() {
+            let mut best: Option<(u32, Oid, usize, usize)> = None;
+            'search: for &o in &outers {
+                for &i in &inners {
+                    let Some(op) = self.equality(st, id, members[o].1, members[i].1) else { continue };
+                    let hashes = self.ops.facts(st, op).is_some_and(|f| f.hashes);
+                    let score = u32::from(members[o].2) + u32::from(members[i].2) + u32::from(hashes);
+                    if best.is_none_or(|b| score > b.0) {
+                        best = Some((score, op, o, i));
+                        if score == 3 {
+                            break 'search;
+                        }
+                    }
+                }
+            }
+            let (_, op, o, i) = best?;
+            out.push(self.compare(st, id, op, (o, i), true)?);
+        }
+        if !others.is_empty() {
+            others.extend(outers.first().or(inners.first()));
+            for pair in others.windows(2) {
+                let op = self.equality(st, id, members[pair[0]].1, members[pair[1]].1)?;
+                out.push(self.compare(st, id, op, (pair[0], pair[1]), true)?);
+            }
+        }
+        Some(())
+    }
+
+    /// Conditions that compare an expression of `entry` for which `wanted` holds with members of other entries (PG
+    /// `generate_implied_equalities_for_column`).
+    pub fn column_equalities(&mut self, st: &PlannerState, entry: u32, banned: Relids, wanted: &dyn Fn(&BoundExpr, Oid, &Class) -> bool) -> Vec<usize> {
+        let own = Relids::one(entry);
+        let mut out = Vec::new();
+        for id in self.classes.live.clone() {
+            let class = self.classes.get(id);
+            if class.has_const || class.members.len() < 2 || !class.relids.has(entry) {
+                continue;
+            }
+            let Some(at) = class.members.iter().position(|m| m.relids == own && wanted(&m.expr, m.ty, class)) else { continue };
+            let others: Vec<(usize, Oid)> = class.members.iter().enumerate().filter(|(_, m)| !m.relids.meets(own) && !m.relids.meets(banned)).map(|(i, m)| (i, m.ty)).collect();
+            let ty = class.members[at].ty;
+            for (other, other_ty) in others {
+                if let Some(op) = self.equality(st, id, ty, other_ty) {
+                    out.extend(self.compare(st, id, op, (at, other), true));
+                }
+            }
+            if !out.is_empty() {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Whether some class compares `a` with `b` (PG `have_relevant_eclass_joinclause`).
+    pub fn classes_join(&self, a: Relids, b: Relids) -> bool {
+        self.classes.each().any(|(_, c)| c.members.len() > 1 && c.relids.meets(a) && c.relids.meets(b))
+    }
+
+    /// Whether some class compares `a` with anything else (PG `has_relevant_eclass_joinclause`).
+    pub fn classes_leave(&self, a: Relids) -> bool {
+        self.classes.each().any(|(_, c)| c.members.len() > 1 && c.relids.meets(a) && !c.relids.within(a))
+    }
+
+    /// PG `eclass_useful_for_merging`.
+    pub fn useful_for_merging(&self, id: usize, rel: Relids) -> bool {
+        let c = self.classes.get(id);
+        !c.has_const && c.members.len() > 1 && !c.relids.within(rel) && c.members.iter().any(|m| !m.relids.meets(rel))
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Conditions of outer joins
+    // -----------------------------------------------------------------------------------------
+
+    /// If the kept side of an outer join condition is a constant, so is the other side as far as the join looks at it
+    /// (PG `reconsider_outer_join_clauses`).
+    pub(super) fn reconsider_waiting(&mut self, st: &PlannerState) -> Result<()> {
+        loop {
+            let mut found = false;
+            for side in 0..3 {
+                for (id, special) in std::mem::take(&mut self.waiting[side]) {
+                    let settled = if side == 2 { self.reconsider_full(st, id, &special)? } else { self.reconsider_left(st, id, &special, side == 0)? };
+                    if !settled {
+                        self.waiting[side].push((id, special));
+                        continue;
+                    }
+                    found = true;
+                    // The join still has a condition, so that it does not look like one without.
+                    let old = self.clauses[id].clone();
+                    let mut clause = self.condition(st, BoundExpr::bool_const(true), old.required);
+                    (clause.filters, clause.security) = (old.filters, 0);
+                    (clause.has_clone, clause.is_clone) = (old.has_clone, old.is_clone);
+                    (clause.incompatible, clause.outer) = (old.incompatible, old.outer);
+                    self.assign(clause)?;
+                }
+            }
+            if !found {
+                break;
+            }
+        }
+        for side in 0..3 {
+            for (id, _) in std::mem::take(&mut self.waiting[side]) {
+                self.assign_known(id)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The first part of the FROM clause that lies within `within`.
+    fn domain_in(&self, within: Relids) -> usize {
+        self.domains.iter().position(|d| d.within(within)).unwrap_or(0)
+    }
+
+    /// `e = c` for each constant of `class`. Whether one of them could be used.
+    fn equate_with_constants(&mut self, st: &PlannerState, class: usize, e: &BoundExpr, ty: Oid, side: Relids) -> Result<bool> {
+        let relids = self.relids(e);
+        let c = self.classes.get(class);
+        let (collation, security) = (c.collation, c.security.0);
+        let constants: Vec<Member> = c.members.iter().filter(|m| m.constant).cloned().collect();
+        let mut used = false;
+        for m in constants {
+            let Some(op) = self.equality(st, class, ty, m.ty) else { continue };
+            let Some(new) = operation(st.ctx.env, op, collation, e.clone(), m.expr) else { continue };
+            let mut clause = self.condition(st, new, relids);
+            clause.security = security;
+            let domain = self.domain_in(side);
+            used |= self.equate(st, clause, domain)?.is_none();
+        }
+        Ok(used)
+    }
+
+    fn matching_class(&self, clause: &Clause, holds: &dyn Fn(&Member) -> bool) -> Option<(usize, usize)> {
+        let ExprKind::Op(o) = &clause.expr.kind else { return None };
+        self.classes.each().find_map(|(id, c)| {
+            let fits = c.has_const && c.collation == o.op.collation && c.families == clause.families;
+            let at = c.members.iter().position(holds);
+            at.filter(|_| fits).map(|at| (id, at))
+        })
+    }
+
+    fn operand_types(&mut self, st: &PlannerState, clause: &Clause) -> Option<Rc<Facts>> {
+        match &clause.expr.kind {
+            ExprKind::Op(o) => self.ops.facts(st, o.op.op),
+            _ => None,
+        }
+    }
+
+    fn reconsider_left(&mut self, st: &PlannerState, id: usize, special: &Special, kept_on_left: bool) -> Result<bool> {
+        let clause = self.clauses[id].clone();
+        let (Some(facts), Some((a, b))) = (self.operand_types(st, &clause), clause.operands()) else { return Ok(false) };
+        let (kept, other, ty) = if kept_on_left { (a, b, facts.right) } else { (b, a, facts.left) };
+        let Some((class, _)) = self.matching_class(&clause, &|m| same(&m.expr, kept)) else { return Ok(false) };
+        self.equate_with_constants(st, class, other, ty, special.right)
+    }
+
+    fn reconsider_full(&mut self, st: &PlannerState, id: usize, special: &Special) -> Result<bool> {
+        let clause = self.clauses[id].clone();
+        let (Some(facts), Some((a, b))) = (self.operand_types(st, &clause), clause.operands()) else { return Ok(false) };
+        let own = Relids::one(special.id);
+        let mut merged = Vec::new();
+        for (class, c) in self.classes.each() {
+            for (at, m) in c.members.iter().enumerate() {
+                if let ExprKind::Coalesce(args) = &strip_relabel(&m.expr).kind {
+                    if let [x, y] = args.as_slice() {
+                        merged.push((class, at, x.clone(), y.clone()));
+                    }
+                }
+            }
+        }
+        for (class, at, x, y) in merged {
+            let (x, y) = (self.renull(x, None, Relids::EMPTY, own)?, self.renull(y, None, Relids::EMPTY, own)?);
+            if !(same(&x, a) && same(&y, b)) || self.matching_class(&clause, &|_| true).is_none() {
+                continue;
+            }
+            let c = self.classes.get(class);
+            if !c.has_const || c.families != clause.families {
+                continue;
+            }
+            let left = self.equate_with_constants(st, class, a, facts.left, special.left)?;
+            let right = self.equate_with_constants(st, class, b, facts.right, special.right)?;
+            if left && right {
+                self.classes.change(class).members.remove(at);
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        Ok(false)
+    }
+}

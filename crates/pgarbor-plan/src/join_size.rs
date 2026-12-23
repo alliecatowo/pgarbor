@@ -20,13 +20,13 @@ use crate::relstats::{clamp_rows, order, RelEstimate};
 const DEFAULT_DISTINCT: f64 = 200.0;
 
 /// What is known of the values an expression has in the rows of one side of a join.
-struct Values<'a> {
-    column: Option<(RelEstimate<'a>, i16)>,
+pub(crate) struct Values<'a> {
+    pub column: Option<(RelEstimate<'a>, i16)>,
     /// Rows of its relation, before and after the conditions on it.
-    tuples: f64,
-    rows: f64,
+    pub tuples: f64,
+    pub rows: f64,
     /// Every value comes once.
-    unique: bool,
+    pub unique: bool,
 }
 
 impl Values<'_> {
@@ -48,7 +48,7 @@ impl Values<'_> {
         (slot.values.len() == slot.numbers.len()).then_some((slot.values.as_slice(), slot.numbers.as_slice()))
     }
 
-    fn nulls(&self) -> f64 {
+    pub fn nulls(&self) -> f64 {
         let stats = self.column.as_ref().and_then(|(rel, attnum)| rel.column(*attnum));
         stats.map_or(0.0, |s| f64::from(s.null_frac))
     }
@@ -113,7 +113,7 @@ fn from_part(plan: &LogicalPlan) -> &LogicalPlan {
     }
 }
 
-fn values_of_scan<'a>(st: &PlannerState<'a>, scan: &LogicalScan, attnum: i16) -> Result<Values<'a>> {
+pub(crate) fn values_of_scan<'a>(st: &PlannerState<'a>, scan: &LogicalScan, attnum: i16) -> Result<Values<'a>> {
     let rows = cost::estimate_scan_rows(st, scan)?;
     if let ScanSource::Table { table, is_virtual: false } | ScanSource::Sample { table, .. } = &scan.source {
         if let Some(rel) = RelEstimate::of(st, table.oid)? {
@@ -150,7 +150,7 @@ fn values<'a>(st: &PlannerState<'a>, side: &LogicalPlan, e: &BoundExpr, side_row
 
 /// Selectivity of `a = b` for a join of the sides they belong to. `semi` asks for the share of `a`'s rows with a partner
 /// among the `inner_rows` rows of `b`'s side instead.
-fn equal(a: &Values<'_>, b: &Values<'_>, semi: Option<f64>) -> f64 {
+pub(crate) fn equal(a: &Values<'_>, b: &Values<'_>, semi: Option<f64>) -> f64 {
     let ((n1, guess1), (mut n2, mut guess2)) = (a.distinct(), b.distinct());
     let (nulls1, nulls2) = (a.nulls(), b.nulls());
     if let Some(inner_rows) = semi {
@@ -261,11 +261,15 @@ pub(crate) fn join_rows(st: &PlannerState<'_>, join: JoinType, quals: &[BoundExp
 
 /// Share of the inner rows in the hash bucket of a value of `key`, with `buckets` buckets.
 pub(crate) fn bucket_share(st: &PlannerState<'_>, side: &LogicalPlan, key: &BoundExpr, side_rows: f64, buckets: f64) -> Result<f64> {
-    let key = values(st, side, key, side_rows)?;
+    Ok(share_of_bucket(&values(st, side, key, side_rows)?, buckets))
+}
+
+/// The same for the values `key`.
+pub(crate) fn share_of_bucket(key: &Values<'_>, buckets: f64) -> f64 {
     let (mut distinct, guess) = key.distinct();
     let most = key.common().and_then(|(_, f)| f.first()).map_or(0.0, |f| f64::from(*f));
     if guess {
-        return Ok(most.max(0.1));
+        return most.max(0.1);
     }
     let average = (1.0 - key.nulls()) / distinct;
     if key.tuples > 0.0 {
@@ -275,16 +279,21 @@ pub(crate) fn bucket_share(st: &PlannerState<'_>, side: &LogicalPlan, key: &Boun
     if average > 0.0 && most > average {
         share *= most / average;
     }
-    Ok(share.clamp(1e-6, 1.0))
+    share.clamp(1e-6, 1.0)
 }
 
 /// The parts of the two sorted inputs that a merge join on `keys` reads.
 pub(crate) fn merge_spans(st: &PlannerState<'_>, join: JoinType, keys: (&BoundExpr, &BoundExpr), sides: (&LogicalPlan, &LogicalPlan), rows: (f64, f64)) -> Result<[Span; 2]> {
-    let (left, right) = (values(st, sides.0, keys.0, rows.0)?, values(st, sides.1, keys.1, rows.1)?);
+    let of = (values(st, sides.0, keys.0, rows.0)?, values(st, sides.1, keys.1, rows.1)?);
+    spans_of(join, (&of.0, &of.1), (keys.0.ty, keys.1.ty))
+}
+
+/// The same for the values of the first keys.
+pub(crate) fn spans_of(join: JoinType, (left, right): (&Values<'_>, &Values<'_>), types: (TypeId, TypeId)) -> Result<[Span; 2]> {
     let whole = Span { start: 0.0, end: 1.0 };
     let found = left.range().zip(right.range()).and_then(|((low1, high1), (low2, high2))| {
-        let mut l = Span { start: left.share("<", low2, keys.1.ty)?, end: left.share("<=", high2, keys.1.ty)? };
-        let mut r = Span { start: right.share("<", low1, keys.0.ty)?, end: right.share("<=", high1, keys.0.ty)? };
+        let mut l = Span { start: left.share("<", low2, types.1)?, end: left.share("<=", high2, types.1)? };
+        let mut r = Span { start: right.share("<", low1, types.0)?, end: right.share("<=", high1, types.0)? };
         // Only one of the inputs has rows the other one is through with, at either end.
         let (starts, ends) = ((l.start, r.start), (l.end, r.end));
         if starts.0 <= starts.1 {

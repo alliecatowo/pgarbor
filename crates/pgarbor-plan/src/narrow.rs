@@ -295,7 +295,15 @@ impl Cutter<'_, '_> {
                     NodeKind::ProjectSet(n) => &n.exprs,
                     _ => return Err(PgError::internal("not a projection")),
                 };
-                let kept = kept_targets(exprs, need);
+                let boundary = match &node.kind {
+                    NodeKind::Project(n) => n.scan.as_ref().map(|scan| (scan.level, scan.rt_index)),
+                    _ => None,
+                };
+                let apart = matches!(&node.kind, NodeKind::Project(n) if n.scan.as_ref().is_some_and(|scan| !scan.merged));
+                let kept = match boundary.filter(|_| mode == Mode::Small) {
+                    Some(entry) => kept_targets(exprs, &self.in_named_order(entry, &node.vars, need)),
+                    None => kept_targets(exprs, need),
+                };
                 let exprs = pick(exprs, &kept);
                 let (input, slot) = match &mut node.kind {
                     NodeKind::Project(n) => (&mut n.input, &mut n.exprs),
@@ -303,13 +311,15 @@ impl Cutter<'_, '_> {
                     _ => return Err(PgError::internal("not a projection")),
                 };
                 *slot = exprs;
+                let whole = mode == Mode::Loose;
                 let mut read = Slots::default();
                 for e in slot.iter() {
                     mark(e, &[(&input.vars, 0)], &mut read);
                 }
-                // The node below has the columns for sorting among its targets, as in PostgreSQL.
-                if shows_junk {
-                    read.add_all(0..input.width());
+                // The node below has the columns for sorting among its targets, as in PostgreSQL. A sub-select planned on its
+                // own returns all its columns; those nobody reads are NULL already.
+                if shows_junk || (apart && self.st.ctx.options.for_explain) {
+                    read = Slots((0..input.width()).collect());
                 }
                 let cut = self.cut(input, &read.0, Mode::Projects)?;
                 let vars = input.vars.clone();
@@ -320,6 +330,11 @@ impl Cutter<'_, '_> {
                     _ => return Err(PgError::internal("not a projection")),
                 };
                 let widths = exprs.iter().map(|e| self.width_of(e, &vars, &cut.widths)).collect();
+                if let NodeKind::Project(n) = &mut node.kind
+                    && let Some(scan) = &mut n.scan
+                {
+                    scan.whole = whole;
+                }
                 (retarget(node, &kept, widths), mode)
             }
             NodeKind::NestedLoop(_) | NodeKind::HashJoin(_) | NodeKind::MergeJoin(_) => {
@@ -465,6 +480,17 @@ impl Cutter<'_, '_> {
         both.into_iter().unzip()
     }
 
+    /// The slots `need` of the scan of a sub-select, in the order in which the query names its columns.
+    fn in_named_order(&self, entry: (u32, u32), vars: &[BoundExpr], need: &[usize]) -> Vec<usize> {
+        let place = |slot: usize| {
+            let ExprKind::Column(c) = &vars.get(slot)?.kind else { return None };
+            self.st.named_columns.get(&entry)?.iter().position(|a| *a == c.attnum)
+        };
+        let mut need = need.to_vec();
+        need.sort_by_key(|&s| place(s).unwrap_or(usize::MAX));
+        need
+    }
+
     /// Put a projection to the slots `need` on `node` if `mode` asks for one, and note how wide the rows are.
     fn finish(&mut self, node: &mut PlanNode, cut: Cut, need: &[usize], mode: Mode) -> Result<Cut> {
         let slots = need.iter().map(|&s| cut.slot(s)).collect::<Result<Vec<usize>>>()?;
@@ -483,10 +509,10 @@ impl Cutter<'_, '_> {
         let (need, slots) = if mode == Mode::Small { self.in_shown_order(node, need, slots) } else { (need.to_vec(), slots) };
         let exprs = pick(&node.vars, &slots);
         let out = pick(&node.out, &slots);
-        let (est, level) = (node.est, node.level);
+        let (est, level) = (node.est, node.vars_level());
         let placeholder = PlanNode::new(NodeKind::BitmapOr(Vec::new()), Vec::new());
         let input = std::mem::replace(node, placeholder);
-        *node = PlanNode::new(NodeKind::Project(Box::new(ProjectNode { input, exprs: exprs.clone() })), out);
+        *node = PlanNode::new(NodeKind::Project(Box::new(ProjectNode::new(input, exprs.clone()))), out);
         node.vars = exprs;
         node.est = est;
         node.est.width = bytes(&mut slots.iter().map(|&s| cut.widths[s]));

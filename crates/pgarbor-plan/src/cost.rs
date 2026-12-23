@@ -22,7 +22,7 @@
 //! All functions are pure over their arguments.
 use pgarbor_common::{PgError, Result};
 use pgarbor_sql::ir::{BoolOp, BoundExpr, ColumnRef, ExprKind, OpExpr};
-use pgarbor_types::Datum;
+use pgarbor_types::{oids, Datum};
 
 use crate::context::PlannerState;
 use crate::relstats::RelEstimate;
@@ -172,12 +172,28 @@ fn op_selectivity(o: &OpExpr) -> f64 {
     if o.args.len() != 2 {
         return DEFAULT_UNK_SEL;
     }
+    if let Some(sel) = geometric_selectivity(o) {
+        return sel;
+    }
     match o.op.name.as_str() {
         "=" => DEFAULT_EQ_SEL,
         "<>" => NOT_EQ_SEL,
         "<" | "<=" | ">" | ">=" => DEFAULT_INEQ_SEL,
         "~~" | "!~~" | "~~*" | "!~~*" | "~" | "!~" | "~*" | "!~*" => DEFAULT_MATCH_SEL,
         _ => DEFAULT_UNK_SEL,
+    }
+}
+
+/// PG's stubs for the operators of the geometric types: `contsel` and `positionsel` 0.001, `areasel` 0.005.
+fn geometric_selectivity(o: &OpExpr) -> Option<f64> {
+    let geometric = |e: &BoundExpr| matches!(e.ty.oid, oids::POINT | oids::LSEG | oids::PATH | oids::BOX | oids::POLYGON | oids::LINE | oids::CIRCLE);
+    if !o.args.iter().all(geometric) {
+        return None;
+    }
+    match o.op.name.as_str() {
+        "<@" | "@>" | "<<" | ">>" | "&<" | "&>" | "<<|" | "|>>" | "&<|" | "|&>" => Some(0.001),
+        "&&" => Some(0.005),
+        _ => None,
     }
 }
 

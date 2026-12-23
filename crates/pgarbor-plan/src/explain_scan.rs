@@ -1,0 +1,145 @@
+//! How EXPLAIN shows a sub-select in FROM. PostgreSQL either makes it part of the query around it
+//! (`pull_up_subqueries`), or plans it on its own and reads it through a `SubqueryScan`, which it drops again if that
+//! only hands the rows on (`trivial_subqueryscan`). We always have a projection there ([`SubqueryScan`]):
+//! [`mark_shown`] decides whether it is shown. The columns of one that is not shown are called what the sub-select calls
+//! their values ([`ScanTerms`]).
+use std::collections::HashMap;
+
+use pgarbor_common::{stack, Result};
+use pgarbor_sql::ir::{BoundExpr, ExprKind};
+
+use crate::explain::drops_junk;
+use crate::plan::{DistinctStrategy, NodeKind, PlanNode, ProjectNode, ShownProject, SubqueryScan};
+
+/// By query level and range entry: the columns of a sub-select whose scan is not shown, by `attnum - 1`.
+pub(crate) type ScanTerms = HashMap<(u32, u32), Vec<Option<Term>>>;
+
+/// The value of a sub-select's column, as the sub-select writes it.
+#[derive(Clone, Debug)]
+pub(crate) struct Term {
+    pub bare: String,
+    pub qualified: String,
+    /// A plain column, or in parentheses already.
+    pub simple: bool,
+    /// Its sub-select is part of the query around it, so a node there may be the one that computes it.
+    pub merged: bool,
+}
+
+/// The query level whose range table names the columns in the terms of `node`: its `vars` and, unless it is the scan of a
+/// sub-select, its expressions. Those of a set operation are the terms of its first arm.
+pub(crate) fn terms_level(node: &PlanNode) -> u32 {
+    let input = match &node.kind {
+        NodeKind::Project(p) if p.scan.is_some() => None,
+        NodeKind::BitmapHeapScan(_) | NodeKind::ModifyTable(_) => None,
+        _ => node.children().into_iter().next(),
+    };
+    input.map_or(node.vars_level(), terms_level)
+}
+
+/// Decide which projections under `node` are shown. `filtered`: a condition above `node` is shown on the next node, and
+/// `output` what is evaluated there, if that is not what the node itself returns. `names` are the range tables by level.
+pub(crate) fn mark_shown(names: &[Vec<(String, Vec<String>)>], node: &mut PlanNode, filtered: bool, output: Option<Vec<BoundExpr>>) -> Result<()> {
+    stack::check()?;
+    let passes_on = drops_junk(node);
+    match &mut node.kind {
+        NodeKind::Filter(f) => mark_shown(names, &mut f.input, true, output),
+        NodeKind::BindCtes(b) => mark_shown(names, &mut b.input, filtered, output),
+        NodeKind::Project(p) if passes_on => mark_shown(names, &mut p.input, filtered, output),
+        NodeKind::Project(p) => {
+            let ProjectNode { input, exprs, scan, shown } = p.as_mut();
+            let below = match scan {
+                Some(scan) if scan.merged => {
+                    let value = |e: BoundExpr| match node.vars.iter().position(|v| *v == e) {
+                        Some(i) => exprs.get(i).cloned().unwrap_or(e),
+                        None => e,
+                    };
+                    let output = output.map(|list| list.into_iter().map(value).collect());
+                    Some(output.unwrap_or_else(|| exprs.clone()))
+                }
+                Some(scan) => {
+                    if filtered || !hands_on(scan, output.as_deref().unwrap_or(&node.vars), output.is_none()) {
+                        *shown = Some(ShownProject::Subquery { alias: alias(names, scan) });
+                    }
+                    None
+                }
+                None if computes(input, exprs) && !projects(input) => {
+                    *shown = Some(ShownProject::Result);
+                    None
+                }
+                None => Some(output.unwrap_or_else(|| exprs.iter().map(|e| over_input(e, input)).collect())),
+            };
+            mark_shown(names, input, filtered && shown.is_none(), below)
+        }
+        _ => {
+            for child in node.children_mut() {
+                mark_shown(names, child, false, None)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn alias(names: &[Vec<(String, Vec<String>)>], scan: &SubqueryScan) -> String {
+    let entry = usize::try_from(scan.rt_index).ok().and_then(|rt| rt.checked_sub(1));
+    entry.and_then(|at| names.get(scan.level as usize)?.get(at)).map(|(alias, _)| alias.clone()).unwrap_or_default()
+}
+
+/// Whether `output` is all columns of the sub-select's plan in their order (PG `trivial_subqueryscan`).
+fn hands_on(scan: &SubqueryScan, output: &[BoundExpr], own: bool) -> bool {
+    let is_column = |(e, attnum): (&BoundExpr, usize)| match &e.kind {
+        ExprKind::Column(c) => c.levels_up == 0 && c.rt_index == scan.rt_index && usize::try_from(c.attnum) == Ok(attnum),
+        _ => false,
+    };
+    (own && scan.whole) || (output.len() == scan.width && output.iter().zip(1..).all(is_column))
+}
+
+/// `e` as it reads where it refers to a slot of `input`.
+pub(crate) fn over_input(e: &BoundExpr, input: &PlanNode) -> BoundExpr {
+    over_row(e, &input.vars)
+}
+
+/// `e` with the slots it reads by position written as the terms `row` has there.
+pub(crate) fn over_row(e: &BoundExpr, row: &[BoundExpr]) -> BoundExpr {
+    if !e.any(&mut |x| matches!(x.kind, ExprKind::InputRef(_))) {
+        return e.clone();
+    }
+    let named = e.clone().transform(&mut |x: BoundExpr| {
+        Ok(match &x.kind {
+            ExprKind::InputRef(i) => row.get(*i as usize).cloned().unwrap_or(x),
+            _ => x,
+        })
+    });
+    named.unwrap_or_else(|_| e.clone())
+}
+
+/// Whether one of `exprs` is no value that `input` returns.
+fn computes(input: &PlanNode, exprs: &[BoundExpr]) -> bool {
+    let given = |e: &BoundExpr| matches!(e.kind, ExprKind::InputRef(_) | ExprKind::Column(_) | ExprKind::Const(_)) || input.vars.contains(e);
+    !exprs.iter().all(given)
+}
+
+/// Whether the node that `input` is shown as evaluates expressions (PG `is_projection_capable_plan`).
+fn projects(input: &PlanNode) -> bool {
+    match &input.kind {
+        NodeKind::ProjectSet(_) | NodeKind::Sort(_) | NodeKind::Limit(_) | NodeKind::Materialize(_) | NodeKind::SetOp(_) => false,
+        NodeKind::Distinct(d) => matches!(d.strategy, DistinctStrategy::Hashed),
+        // The rows of a union in FROM.
+        NodeKind::Project(p) if p.scan.as_ref().is_some_and(|scan| scan.merged) => !matches!(p.input.kind, NodeKind::Append(_)),
+        _ => true,
+    }
+}
+
+/// Whether `node` returns the values of its input as they are, so that it computes none.
+pub(crate) fn only_reads(node: &PlanNode) -> bool {
+    match &node.kind {
+        NodeKind::Sort(_)
+        | NodeKind::Limit(_)
+        | NodeKind::Materialize(_)
+        | NodeKind::Memoize(_)
+        | NodeKind::LockRows(_)
+        | NodeKind::Append(_)
+        | NodeKind::SetOp(_) => true,
+        NodeKind::Distinct(d) => matches!(d.strategy, DistinctStrategy::Sorted),
+        _ => false,
+    }
+}

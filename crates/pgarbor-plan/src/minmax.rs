@@ -88,7 +88,7 @@ pub(crate) fn by_index(
         let cost = cost_of(&plan);
         let est = Estimate { startup_cost: cost.startup, total_cost: cost.total, rows: 1.0, width: plan.est.width };
         let out = vec![OutCol { name: call.name.clone(), ty: arg.ty }];
-        let mut value = PlanNode::new(NodeKind::Project(Box::new(ProjectNode { input: plan, exprs: vec![arg.clone()] })), out.clone());
+        let mut value = PlanNode::new(NodeKind::Project(Box::new(ProjectNode::new(plan, vec![arg.clone()]))), out.clone());
         value.vars = vec![arg.clone()];
         value.est = value_est(&value);
         value.level = level;

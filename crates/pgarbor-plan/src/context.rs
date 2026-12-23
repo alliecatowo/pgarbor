@@ -181,6 +181,17 @@ pub struct PlannerState<'a> {
     pub inherit_scans: Vec<(u32, u32)>,
     /// By query level and range entry: the columns the query names, in that order. Only for EXPLAIN VERBOSE.
     pub named_columns: std::collections::HashMap<(u32, u32), Vec<i16>>,
+    /// Levels of the sub-selects that PostgreSQL makes part of the query around them. Only for EXPLAIN.
+    pub merged_levels: std::collections::HashSet<u32>,
+    /// `(level, rt_index)` of the views whose conditions must not mix with those of the query around them.
+    pub barrier_scans: std::collections::HashSet<(u32, u32)>,
+    /// What the columns of the sub-selects in FROM are called that EXPLAIN shows no node for.
+    pub(crate) scan_terms: crate::explain_scan::ScanTerms,
+    /// By query level and member of an inheritance tree: what its columns are called, by its own `attnum - 1`, if that
+    /// differs from the parent. Only for EXPLAIN.
+    pub(crate) member_names: std::collections::HashMap<(u32, pgarbor_common::Oid), Vec<String>>,
+    /// By query level of a data-modifying statement: how its rows of more than one version are laid out. Only for EXPLAIN.
+    pub(crate) dml_rows: std::collections::HashMap<u32, crate::explain_rows::DmlRows>,
     /// What the nodes above the one that is planned next want of its rows. Taken by the first node that decides
     /// itself what it reads.
     pub wanted: Option<Wanted>,
@@ -214,6 +225,11 @@ impl<'a> PlannerState<'a> {
             scratch: HashMap::new(),
             inherit_scans: Vec::new(),
             named_columns: Default::default(),
+            merged_levels: Default::default(),
+            barrier_scans: Default::default(),
+            scan_terms: Default::default(),
+            dml_rows: Default::default(),
+            member_names: Default::default(),
         }
     }
     /// The scan of range entry `rt_index` at query level `level` expands to its inheritance tree.

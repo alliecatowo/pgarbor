@@ -35,3 +35,19 @@ fn recursive_union_needs_hash_functions() {
         assert_eq!(rows(&mut s, &sql).len(), 1, "{sql}");
     }
 }
+
+#[test]
+fn unhashable_values_are_sorted() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(
+        &mut s,
+        "CREATE TABLE bt(a varbit, b money, c int);
+         INSERT INTO bt SELECT g::bit(12)::varbit, g::money, g FROM generate_series(1, 3000) g;
+         ANALYZE bt",
+    );
+    assert_eq!(plan(&mut s, "SELECT a, count(*) FROM bt GROUP BY a")[0], "GroupAggregate");
+    assert_eq!(plan(&mut s, "SELECT DISTINCT b FROM bt")[0], "Unique");
+    assert_eq!(plan(&mut s, "SELECT 1 FROM bt x JOIN bt y ON x.a = y.a")[0], "Merge Join");
+    assert_eq!(plan(&mut s, "SELECT 1 FROM bt x JOIN bt y ON x.b = y.b")[0], "Merge Join");
+}
