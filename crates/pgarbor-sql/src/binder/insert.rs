@@ -95,8 +95,10 @@ pub fn bind_insert(b: &mut Binder, ins: &Insert) -> Result<BoundStatement> {
         } else if b.plain_view != Some(bound.target.oid)
             && bound.on_conflict.as_ref().is_some_and(|c| matches!(c.arbiter.spec, ArbiterSpec::Inferred { .. }))
         {
-            // The view stays the target, and a view has no index to arbitrate with.
-            return Err(on_conflict::no_arbiter_error());
+            // The view stays the target, and a view has no index to arbitrate with. PG's rewriter refuses
+            // ON CONFLICT under the view's own rules before the planner looks for an arbiter.
+            let refused = env.snapshot().relation(bound.target.oid).is_some_and(super::rule_rewrite::rules_refuse_on_conflict);
+            return Err(if refused { super::rule_rewrite::on_conflict_over_rules() } else { on_conflict::no_arbiter_error() });
         }
     }
     target_table::require_reads(&mut bound.target, bound.range_table.first());
