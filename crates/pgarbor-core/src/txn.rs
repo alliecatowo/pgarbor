@@ -212,6 +212,8 @@ pub struct Txn {
     pub(crate) detached_sequences: Option<HashMap<RelId, SequenceState>>,
     pub(crate) savepoints: Vec<Savepoint>,
     pub(crate) new_storage: crate::savepoint::NewStorage,
+    /// Format features of the data written ([`Txn::require_feature`]).
+    pub(crate) features: u64,
     /// Last subxact id handed out (ids start at 1; 0 = top level).
     pub(crate) last_subxact: u32,
     pub(crate) held_keys: HashMap<Vec<u8>, HeldKey>,
@@ -283,6 +285,7 @@ impl Txn {
             overlay: Overlay::new(),
             savepoints: Vec::new(),
             new_storage: Default::default(),
+            features: 0,
             last_subxact: 0,
             held_keys: HashMap::new(),
             announced_keys: Default::default(),
