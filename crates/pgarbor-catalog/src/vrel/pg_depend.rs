@@ -32,7 +32,7 @@ use super::rowbuild::{d, RowBuilder};
 use super::{Row, ScanContext, ScanRequest, VirtualRelation};
 use crate::builtin::{self, relid, SystemRel, POSTGRES_DATABASE};
 use crate::depend::{self, DepEntry, DepGraph, SharedDepKind};
-use crate::model::{DepType, ObjectAddress};
+use crate::model::{DepType, ObjClass, ObjectAddress};
 use crate::model::{class_oid, DescriptionKey};
 use crate::snapshot::CatalogSnapshot;
 use pgarbor_common::{Oid, Result, FIRST_NORMAL_OID};
@@ -136,27 +136,37 @@ fn depend_rows(snapshot: &CatalogSnapshot, req: &ScanRequest, schema: &'static S
         .filter(|e| !e.referenced.is_pinned() || e.deptype == DepType::AutoExtension)
         .filter(|e| keep(req, 1, e.dependent.oid) && keep(req, 4, e.referenced.oid))
         .collect();
-    edges.sort_by_key(|e| {
-        (
-            e.dependent.class.classid(),
-            e.dependent.oid,
-            e.dependent.sub_id,
-            e.referenced.class.classid(),
-            e.referenced.oid,
-            e.referenced.sub_id,
-            e.deptype.as_char(),
-        )
-    });
-    let mut rows = Vec::with_capacity(edges.len());
+    // PG records a view's query dependencies on its `_RETURN` rule (pg_rewrite, whose OID is the view's
+    // OID), and the rule depends on the view itself (internal). Relation-level edges of a view are the former.
+    let mut found = Vec::with_capacity(edges.len());
     for e in edges {
+        // The relation's own namespace edge stays on the relation.
+        let rule_of_view = e.dependent.class == ObjClass::Relation
+            && e.deptype == DepType::Normal
+            && e.referenced.class != ObjClass::Namespace
+            && snapshot.relation(e.dependent.oid).is_some_and(|r| r.view.is_some());
+        let (classid, sub_id) = match rule_of_view {
+            true => (class_oid::PG_REWRITE, 0),
+            false => (e.dependent.class.classid(), e.dependent.sub_id),
+        };
+        found.push((classid, e.dependent.oid, sub_id, e.referenced.class.classid(), e.referenced.oid, e.referenced.sub_id, e.deptype.as_char()));
+    }
+    for view in snapshot.user_relations().into_iter().filter(|r| r.view.is_some()) {
+        if keep(req, 1, view.oid) && keep(req, 4, view.oid) {
+            found.push((class_oid::PG_REWRITE, view.oid, 0, class_oid::PG_CLASS, view.oid, 0, DepType::Internal.as_char()));
+        }
+    }
+    found.sort_by_key(|f| (f.0, f.1, f.2, f.3, f.4, f.5, f.6));
+    let mut rows = Vec::with_capacity(found.len());
+    for (classid, objid, objsubid, refclassid, refobjid, refobjsubid, deptype) in found {
         let mut b = RowBuilder::new(schema);
-        b.set("classid", d::oid(e.dependent.class.classid()))
-            .set("objid", d::oid(e.dependent.oid))
-            .set("objsubid", d::int4(e.dependent.sub_id))
-            .set("refclassid", d::oid(e.referenced.class.classid()))
-            .set("refobjid", d::oid(e.referenced.oid))
-            .set("refobjsubid", d::int4(e.referenced.sub_id))
-            .set("deptype", d::char_(e.deptype.as_char()));
+        b.set("classid", d::oid(classid))
+            .set("objid", d::oid(objid))
+            .set("objsubid", d::int4(objsubid))
+            .set("refclassid", d::oid(refclassid))
+            .set("refobjid", d::oid(refobjid))
+            .set("refobjsubid", d::int4(refobjsubid))
+            .set("deptype", d::char_(deptype));
         rows.push(b.finish()?);
     }
     Ok(rows)
