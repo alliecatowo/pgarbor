@@ -375,6 +375,9 @@ fn parse_ranges(
 /// Stage the statement in `tokens[start..end]`. PostgreSQL's parser sees the `;` that ends a statement, so
 /// a statement that stops too early is a syntax error at that `;`.
 pub(crate) fn stage_statement(src: &SourceMap, tokens: &[TokenWithSpan], start: usize, end: usize) -> Result<Staged> {
+    if let Some(err) = cursor::explain_grammar_error(src, tokens, start, end) {
+        return Err(err);
+    }
     if let Some(staged) = cursor::stage_explained(src, tokens, start, end)? {
         return Ok(staged);
     }
@@ -9380,6 +9383,20 @@ mod tests {
     fn parse_one_requires_exactly_one() {
         assert!(parse_one("select 1; select 2").is_err());
         assert!(parse_one("select 1").is_ok());
+    }
+
+    #[test]
+    fn explain_refuses_a_body_that_is_not_explainable_at_its_first_word() {
+        // PG ExplainableStmt has no PREPARE or COMMIT: the error is at the word after EXPLAIN [options].
+        for (sql, word, pos) in [
+            ("explain prepare transaction 'x'", "prepare", 9),
+            ("explain commit prepared 'x'", "commit", 9),
+            ("explain analyze verbose commit", "commit", 25),
+        ] {
+            let err = parse_one(sql).expect_err(sql);
+            assert_eq!(err.message, format!("syntax error at or near \"{word}\""), "{sql}");
+            assert_eq!(err.position, Some(pos), "{sql}");
+        }
     }
 
     #[test]

@@ -846,6 +846,19 @@ fn type_identity(env: &CatalogEnv, oid: Oid) -> Result<String> {
     qual(&nsname_or_temp(env, info.namespace), &info.name)
 }
 
+/// A cast's type in its identity: built-in types are always schema-qualified (`pg_catalog.date`), keyword
+/// types keep their keyword (`integer`).
+fn cast_type_identity(env: &CatalogEnv, oid: Oid) -> Result<String> {
+    let Some(info) = env.type_info(oid) else { return Ok(oid.to_string()) };
+    if info.namespace == crate::builtin::PG_CATALOG_NAMESPACE {
+        return pgarbor_types::names::format_type_be_qualified(env, oid);
+    }
+    if info.is_array() {
+        return Ok(format!("{}[]", cast_type_identity(env, info.elem)?));
+    }
+    qual(&nsname_or_temp(env, info.namespace), &info.name)
+}
+
 fn simple_ident(schema: Option<String>, name: &str) -> Result<Ident> {
     Ok(Ident {
         schema,
@@ -1216,7 +1229,8 @@ fn identify(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Ident>> {
         }
         ObjClass::Cast => {
             let Some(cast) = env.cast_info(addr.oid) else { return Ok(None) };
-            let (source, target) = (type_identity(env, cast.source)?, type_identity(env, cast.target)?);
+            // PG `getObjectIdentity` for a cast formats both types with format_type_be_qualified.
+            let (source, target) = (cast_type_identity(env, cast.source)?, cast_type_identity(env, cast.target)?);
             Ok(Some(Ident {
                 schema: None,
                 name: None,

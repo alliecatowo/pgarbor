@@ -510,8 +510,9 @@ fn comment_column(b: &mut Binder, name: &ObjectName, if_exists: bool) -> Result<
     };
     let snap = env.snapshot();
     let rel = snap.relation(oid).ok_or_else(|| at(errors::cache_lookup_failed("relation", oid), pos))?;
-    match rel.column_by_name(column) {
-        Some(col) => Ok(Resolved::Addr(ObjectAddress::column(oid, col.attnum))),
+    // PG's attribute lookup also finds the system columns (ctid, xmin, ...) of relations that have rows.
+    match rel.column_by_name(column).map(|col| col.attnum).or_else(|| rel.system_column(column)) {
+        Some(attnum) => Ok(Resolved::Addr(ObjectAddress::column(oid, attnum))),
         None => {
             if if_exists {
                 return Ok(Resolved::Skip(errors::column_of_relation_does_not_exist_skipping(column, &rel.name)));
