@@ -283,6 +283,23 @@ fn jsonb_key_lookups_search_in_the_database_order() {
 }
 
 #[test]
+fn binary_xml_follows_the_declared_encoding() {
+    // PostgreSQL 18.6 xml_recv: the bytes are read in the declared encoding (UTF-8 without one) and converted to the
+    // database's, whatever the client encoding. The three values are the same character "é" in LATIN1.
+    let db = Database::in_memory().unwrap();
+    let mut s = latin(&db, "l1", "LATIN1");
+    execute(&mut s, "SET client_encoding = 'LATIN1'");
+    for (sent, stored) in [
+        (&b"<x>\xc3\xa9</x>"[..], "<x>\u{e9}</x>"),
+        (&b"<?xml version=\"1.0\" encoding=\"LATIN1\"?><x>\xe9</x>"[..], "<?xml version=\"1.0\" encoding=\"LATIN1\"?><x>\u{e9}</x>"),
+        (&b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><x>\xc3\xa9</x>"[..], "<?xml version=\"1.0\" encoding=\"UTF-8\"?><x>\u{e9}</x>"),
+    ] {
+        let got = s.decode_param(TypeId::of(oids::XML), Some(sent), FormatCode::Binary).unwrap();
+        assert_eq!(got, Datum::Text(stored.into()));
+    }
+}
+
+#[test]
 fn a_parameter_the_encoding_lacks_aborts_the_transaction() {
     let db = Database::in_memory().unwrap();
     let mut s = latin(&db, "l1", "LATIN1");
