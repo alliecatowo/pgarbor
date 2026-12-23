@@ -281,3 +281,22 @@ fn an_inference_element_takes_nulls_only_with_first_or_last() {
     let err = s.simple_query("INSERT INTO c VALUES (1) ON CONFLICT (id nulls) DO NOTHING").unwrap_err();
     assert_eq!(err.message, "operator class \"nulls\" does not exist for access method \"btree\"");
 }
+
+/// PostgreSQL 18.6 leaves the chunks of the second row where they are. Their places are not known here.
+#[test]
+fn toast_ctids_are_refused_once_rows_were_removed() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE tt (id int, v text)");
+    execute(&mut s, "ALTER TABLE tt ALTER v SET STORAGE EXTERNAL");
+    execute(&mut s, "INSERT INTO tt VALUES (1, repeat('x', 3000)), (2, repeat('y', 3000))");
+    let toast = match &rows(&mut s, "SELECT reltoastrelid::regclass::text FROM pg_class WHERE oid = 'tt'::regclass")[0][0] {
+        Datum::Text(name) => name.to_string(),
+        other => panic!("{other:?}"),
+    };
+    let places = format!("SELECT ctid::text FROM {toast}");
+    assert_eq!(rows(&mut s, &places), [["(0,1)"], ["(0,2)"], ["(0,3)"], ["(0,4)"]].map(|r| vec![text(r[0])]));
+    execute(&mut s, "DELETE FROM tt WHERE id = 1");
+    assert_eq!(s.simple_query(&places).unwrap_err().sqlstate, pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED);
+    assert_eq!(rows(&mut s, &format!("SELECT count(*) FROM {toast}")), vec![vec![Datum::Int8(2)]]);
+}
