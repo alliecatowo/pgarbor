@@ -591,7 +591,12 @@ fn splits(st: &PlannerState, level: u32, node: &PlanNode) -> bool {
 /// Whether PG sorts the rows of `child` to group them although it may hash. Only scans of stored tables
 /// have costs that follow PG's; any other input is hashed.
 fn sorts_to_group(st: &PlannerState, child: &PlanNode, a: &LogicalAggregate) -> Result<bool> {
-    let table = match &child.kind {
+    // A projection that only computes keys leaves it the same scan.
+    let scan = match &child.kind {
+        NodeKind::Project(p) if p.scan.is_none() => &p.input,
+        _ => child,
+    };
+    let table = match &scan.kind {
         NodeKind::SeqScan(s) if s.sample.is_none() => s.table.oid,
         NodeKind::IndexScan(s) => s.table.oid,
         NodeKind::BitmapHeapScan(s) => s.table.oid,

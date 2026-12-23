@@ -295,6 +295,11 @@ fn update_in_place(
             .with_detail("The result tuple would appear in a different partition than the original tuple."));
     }
     let written = assigned.and_then(|cols| written_columns(ex.cx, td, cols));
+    // A part of this statement that its expressions ran (a WITH query read by SET) wrote the row in the meantime:
+    // it is left as that wrote it (PG `TM_SelfModified` by the statement's own command).
+    if crate::modify::written_by_statement(ex, td.oid, rowid, change)? {
+        return Ok(None);
+    }
     store_update(ex, td, rowid, old_row, new_row, written.as_deref(), updated, change).map(Some)
 }
 

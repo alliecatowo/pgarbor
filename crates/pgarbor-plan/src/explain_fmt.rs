@@ -920,7 +920,7 @@ impl<'a> Builder<'a> {
                 if let Some(name) = s.function_name() {
                     x.push(("Function Name", vstr(name)));
                     if verbose {
-                        x.push(("Schema", vstr(&s.schema)));
+                        x.push(("Schema", vstr(crate::explain::schema_shown(&s.schema))));
                     }
                 }
                 x.push(("Alias", vstr(&s.alias)));
@@ -1023,7 +1023,7 @@ fn join_name(join: JoinType) -> &'static str {
 fn table_extra(table: &TableRef, verbose: bool) -> Vec<(&'static str, Val)> {
     let mut x = vec![("Relation Name", vstr(&table.name))];
     if verbose {
-        x.push(("Schema", vstr(&table.schema)));
+        x.push(("Schema", vstr(crate::explain::schema_shown(&table.schema))));
     }
     x.push(("Alias", vstr(&table.alias)));
     x

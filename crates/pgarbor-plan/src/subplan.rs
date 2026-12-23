@@ -100,7 +100,9 @@ pub fn process_parts_over(st: &mut PlannerState, vars: &[BoundExpr], e: BoundExp
 pub fn compute_keys<'k>(st: &mut PlannerState, child: PlanNode, keys: impl Iterator<Item = &'k BoundExpr>) -> Result<PlanNode> {
     let mut vars = child.vars.clone();
     for key in keys {
-        if has_sublink(key) && !vars.contains(key) {
+        // A volatile key must be computed once per row: what sorts on it and what groups by it read the same value.
+        let once = has_sublink(key) || key.volatility() == Volatility::Volatile;
+        if once && !vars.contains(key) {
             vars.push(key.clone());
         }
     }
@@ -185,7 +187,15 @@ fn plan_sublink(st: &mut PlannerState, sl: SubLink, ty: TypeId) -> Result<BoundE
         SubLinkKind::Any | SubLinkKind::All => 0.5,
         _ => 0.0,
     };
-    let mut root = planner::plan_query_share(&mut *st, &subquery, fraction)?;
+    // The levels entered for the sub-query are below the one whose expression holds it: what tells how far out of
+    // a sub-plan a column is (`PlannerState::levels_out`).
+    let around = st.level_stack.clone();
+    if around.last() != Some(&st.cur_level) {
+        st.level_stack.push(st.cur_level);
+    }
+    let planned = planner::plan_query_share(&mut *st, &subquery, fraction);
+    st.level_stack = around;
+    let mut root = planned?;
     let mut corr = Correlation::default();
     correlate_body(st, &mut root, &mut corr)?;
     // An aggregate this level evaluates for the sub-query is a result of its Aggregate node.
@@ -271,16 +281,15 @@ impl Default for Correlation {
 pub(crate) fn correlate_body(st: &PlannerState, root: &mut PlanNode, corr: &mut Correlation) -> Result<()> {
     let root_level = root.level;
     // Levels of derived tables and WITH queries inside the sub-query itself are not outer levels.
-    correlate_tree(root, &|level| st.levels_below(level, root_level), corr)
+    correlate_tree(root, &|level, levels_up| st.levels_out(level, root_level, levels_up), corr)
 }
 
-/// [`correlate_body`]; `below` tells how many query levels a node's level is under the root's.
-fn correlate_tree(root: &mut PlanNode, below: &dyn Fn(u32) -> u32, corr: &mut Correlation) -> Result<()> {
+/// [`correlate_body`]; `out` tells how many levels out of the root's a column of a node's level is (0: not outside).
+fn correlate_tree(root: &mut PlanNode, out: &dyn Fn(u32, u32) -> u32, corr: &mut Correlation) -> Result<()> {
     let Correlation { keys, args, volatility } = corr;
     visit_node_exprs_mut(root, 0, &mut |x: &mut BoundExpr, level: u32, loops: u32| -> Result<()> {
-        let below = below(level);
         let taken = std::mem::replace(x, BoundExpr::bool_const(false));
-        let rewritten = taken.transform(&mut |n: BoundExpr| -> Result<BoundExpr> { correlate_column(n, below, loops, keys, args) })?;
+        let rewritten = taken.transform(&mut |n: BoundExpr| -> Result<BoundExpr> { correlate_column(n, &|levels_up| out(level, levels_up), loops, keys, args) })?;
         let v = rewritten.volatility();
         if v > *volatility {
             *volatility = v;
@@ -291,24 +300,24 @@ fn correlate_tree(root: &mut PlanNode, below: &dyn Fn(u32) -> u32, corr: &mut Co
 }
 
 /// Replace one reference to a column outside the sub-query by a parameter reference (other expressions
-/// are returned as is). The expression sits `below` levels under the sub-query's own and on the inner
-/// side of `loops` nested loops, each of which puts its own parameters before the sub-plan's.
+/// are returned as is). `out` maps its `levels_up` to the levels out of the sub-query's own, and the expression sits
+/// on the inner side of `loops` nested loops, each of which puts its own parameters before the sub-plan's.
 fn correlate_column(
     n: BoundExpr,
-    below: u32,
+    out: &dyn Fn(u32) -> u32,
     loops: u32,
     keys: &mut Vec<(u32, u32, i16)>,
     args: &mut Vec<BoundExpr>,
 ) -> Result<BoundExpr> {
     let col = match &n.kind {
-        ExprKind::Column(c) if c.levels_up > below => Some(*c),
+        ExprKind::Column(c) => Some((*c, out(c.levels_up))),
         _ => None,
     };
-    let c = match col {
-        Some(c) => c,
-        None => return Ok(n),
+    let (c, levels) = match col {
+        Some((c, levels)) if levels > 0 => (c, levels),
+        _ => return Ok(n),
     };
-    let key = (c.levels_up - below, c.rt_index, c.attnum);
+    let key = (levels, c.rt_index, c.attnum);
     let index = match keys.iter().position(|k| *k == key) {
         Some(i) => i,
         None => {
@@ -613,7 +622,7 @@ mod tests {
     fn outer_columns_become_parameters() -> PgResult<()> {
         let mut root = result_node(vec![col(1, 1, 2), col(2, 3, 1), col(1, 1, 2), col(0, 1, 1)]);
         let mut corr = Correlation::default();
-        correlate_tree(&mut root, &|_| 0, &mut corr)?;
+        correlate_tree(&mut root, &|_, levels_up| levels_up, &mut corr)?;
         assert_eq!(corr.args, vec![col(0, 1, 2), col(1, 3, 1)]);
         assert_eq!(corr.volatility, Volatility::Immutable);
         let exprs = result_exprs(&root);
@@ -640,7 +649,7 @@ mod tests {
         let scan = |attnum| result_node(vec![col(1, 1, attnum)]);
         let mut root = nested_loop(scan(1), nested_loop(scan(2), scan(1)));
         let mut corr = Correlation::default();
-        correlate_tree(&mut root, &|_| 0, &mut corr)?;
+        correlate_tree(&mut root, &|_, levels_up| levels_up, &mut corr)?;
         assert_eq!(corr.args, vec![col(0, 1, 1), col(0, 1, 2)]);
         let NodeKind::NestedLoop(top) = &root.kind else { return Err(PgError::internal("not a nested loop")) };
         let NodeKind::NestedLoop(low) = &top.inner.kind else { return Err(PgError::internal("not a nested loop")) };
@@ -668,7 +677,7 @@ mod tests {
         );
         let mut root = result_node(vec![nested]);
         let mut corr = Correlation::default();
-        correlate_tree(&mut root, &|_| 0, &mut corr)?;
+        correlate_tree(&mut root, &|_, levels_up| levels_up, &mut corr)?;
         assert_eq!(corr.args, vec![col(1, 5, 3)]);
         let exprs = result_exprs(&root);
         match &exprs[0].kind {
@@ -684,7 +693,7 @@ mod tests {
     fn plain_expressions_are_untouched() -> PgResult<()> {
         let mut root = result_node(vec![BoundExpr::constant(pgarbor_types::Datum::Null, INT4)]);
         let mut corr = Correlation::default();
-        correlate_tree(&mut root, &|_| 0, &mut corr)?;
+        correlate_tree(&mut root, &|_, levels_up| levels_up, &mut corr)?;
         assert!(corr.args.is_empty());
         assert_eq!(result_exprs(&root)[0].kind, ExprKind::Const(pgarbor_types::Datum::Null));
         Ok(())

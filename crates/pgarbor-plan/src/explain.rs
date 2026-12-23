@@ -123,7 +123,7 @@ use pgarbor_types::TypeId;
 use crate::context::{PlannerState, OUTER_AGG_RT};
 use crate::agg::key_expr;
 use crate::explain_scan::{mark_shown, only_reads, over_input, terms_level, Term, over_row};
-use crate::plan::{
+use crate::plan::{MergePlanActionKind, 
     AggCall, AggStrategy, AggregateNode, AppendNode, CteBodyPlan, ConflictPlanAction, DistinctStrategy, FrameSpec,
     HashJoinNode, IndexScan, JoinType, MergeJoinNode, ModifyOp, NodeKind, Plan, PlanNode, ProjectNode, Prop, PropValue, ScanDirection, SeqScan,
     SetOpCmd, ShownProject, SortKeySpec, TableRef, WindowAggNode,
@@ -175,12 +175,18 @@ pub fn node_label(node: &PlanNode, verbose: bool) -> Result<String> {
     label_of(node, verbose)
 }
 
+/// PG `get_namespace_name_or_temp`: a plan names the session's temporary schema `pg_temp`. No other session's can be
+/// read.
+pub(crate) fn schema_shown(schema: &str) -> &str {
+    if schema.starts_with("pg_temp_") { "pg_temp" } else { schema }
+}
+
 /// `schema.name alias` for a relation (PG `ExplainTargetRel`): schema only in VERBOSE, alias only when it
 /// differs from the relation name. Every identifier is quoted with `quote_identifier`.
 pub(crate) fn rel_display(table: &TableRef, verbose: bool) -> Result<String> {
     let mut text = String::new();
     if verbose && !table.schema.is_empty() {
-        text.push_str(&quote_identifier(&table.schema)?);
+        text.push_str(&quote_identifier(schema_shown(&table.schema))?);
         text.push('.');
     }
     text.push_str(&quote_identifier(&table.name)?);
@@ -242,7 +248,7 @@ fn label_of(node: &PlanNode, verbose: bool) -> Result<String> {
         NodeKind::FunctionScan(f) => {
             let mut text = "Function Scan on".to_string();
             if let Some(name) = f.function_name() {
-                let schema = if verbose { format!("{}.", quote_identifier(&f.schema)?) } else { String::new() };
+                let schema = if verbose { format!("{}.", quote_identifier(schema_shown(&f.schema))?) } else { String::new() };
                 text.push_str(&format!(" {schema}{}", quote_identifier(name)?));
             }
             if f.function_name() != Some(f.alias.as_str()) {
@@ -985,6 +991,17 @@ fn owned_subplan_refs(node: &PlanNode) -> Vec<SubPlanRef> {
                 }
                 for (_, e) in &upd.generated {
                     exprs.push(e);
+                }
+            }
+            for action in m.merge.iter().flat_map(|mg| &mg.actions) {
+                exprs.extend(action.condition.iter());
+                match &action.kind {
+                    MergePlanActionKind::Update(u) => exprs.extend(u.assignments.iter().chain(&u.generated).map(|(_, e)| e)),
+                    MergePlanActionKind::Insert { values, spec } => {
+                        exprs.extend(values);
+                        exprs.extend(spec.defaults.iter().chain(&spec.generated).map(|(_, e)| e));
+                    }
+                    _ => {}
                 }
             }
             exprs.extend(m.returning.iter());

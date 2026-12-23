@@ -658,6 +658,8 @@ fn register_derived(b: &mut Binder, entry: RangeEntry, named: bool) -> Result<Fr
     if named {
         return register_entry(b, entry);
     }
+    // Nor can a locking clause name it, whatever name it is printed under.
+    let entry = RangeEntry { visible: false, ..entry };
     let rt = scope::add_range_entry(b, entry)?;
     scope::add_namespace_for_range(b, rt, false, true)?;
     if let Some(ns) = b.scope_mut()?.namespace.last_mut() {

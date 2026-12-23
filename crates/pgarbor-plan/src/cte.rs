@@ -267,6 +267,7 @@ pub fn plan_cte_reference(st: &mut PlannerState, kind: &RangeKind) -> Result<(Sc
 
 /// Plan the body of a materialized CTE into its reserved slot `id`.
 fn plan_cte_body(st: &mut PlannerState, cte: &BoundCte, id: u32) -> Result<CteDef> {
+    st.unscanned.extend(cte.requires.iter().cloned());
     let mut body = match &cte.body {
         CteBody::Modify(stmt) => {
             let (node, _kind) = build_dml::plan_dml_statement(st, stmt)?;
@@ -611,6 +612,7 @@ mod tests {
         BoundCte {
             search_cycle: None,
             aliases: 0,
+            requires: Vec::new(),
             name: "c".to_string(),
             columns: Vec::<OutputColumn>::new(),
             body: CteBody::Query(std::sync::Arc::new(empty_query())),

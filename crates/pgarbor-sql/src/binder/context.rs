@@ -228,6 +228,10 @@ pub struct Binder<'a> {
     pub agg_depth: u32,
     /// Position of the last set-returning call bound so far (PG `p_last_srf`).
     pub last_srf_pos: Option<u32>,
+    /// `(CteFrame::scope, name)` of every WITH item referenced so far, in binding order.
+    pub cte_uses: Vec<(usize, String)>,
+    /// Length of `cte_uses` before the arguments of the aggregate call being bound.
+    pub agg_cte_mark: usize,
     /// `(owning scope index, position)` of every aggregate bound for an enclosing query level.
     pub outer_agg_pos: Vec<(usize, Option<u32>)>,
     /// Free-form per-statement cache: stored-expression rebinding results, view expansion guard
@@ -317,6 +321,8 @@ impl<'a> Binder<'a> {
             depth: 0,
             agg_depth: 0,
             last_srf_pos: None,
+            cte_uses: Vec::new(),
+            agg_cte_mark: 0,
             outer_agg_pos: Vec::new(),
             expanding_views: Vec::new(),
             expanding_policies: Vec::new(),

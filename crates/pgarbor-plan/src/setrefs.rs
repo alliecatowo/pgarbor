@@ -980,7 +980,16 @@ fn fix_node(node: &mut PlanNode) -> Result<()> {
             *e = translate(taken, scopes.get(scope))?;
             Ok(())
         };
-        for_each_expr_mut(&mut node.kind, &mut visit)?;
+        match &mut node.kind {
+            // A projection that hands its input on column by column, as a sub-query scan does, reads them by
+            // position: two of them may be written the same way (`SELECT random() x, random() y`).
+            NodeKind::Project(n) if child_vars.first().is_some_and(|vars| *vars == n.exprs) => {
+                for (slot, e) in (0u32..).zip(n.exprs.iter_mut()) {
+                    *e = BoundExpr::input_ref(slot, e.ty);
+                }
+            }
+            kind => for_each_expr_mut(kind, &mut visit)?,
+        }
     }
 
     for (child, vars) in node.children_mut().into_iter().zip(child_vars.into_iter()) {

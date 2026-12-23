@@ -299,6 +299,7 @@ pub fn bind_function_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<B
 
     // Step 3: bind the arguments. Only grouped aggregates enter the aggregate context.
     // An OVER call can take a grouped aggregate result as its input.
+    let cte_mark = b.cte_uses.len();
     let (args, names): (Vec<BoundArg>, Vec<Option<String>>) = if star {
         (Vec::new(), Vec::new())
     } else {
@@ -393,7 +394,10 @@ pub fn bind_function_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<B
                     }
                     expr_agg::bind_window_call(b, f, &resolved, args, over, ec)
                 }
-                None => expr_agg::bind_aggregate(b, f, &resolved, args, ec),
+                None => {
+                    b.agg_cte_mark = cte_mark;
+                    expr_agg::bind_aggregate(b, f, &resolved, args, ec)
+                }
             }
         }
         ProcKind::Window => {

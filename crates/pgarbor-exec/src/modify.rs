@@ -1194,7 +1194,7 @@ fn row_image(ex: &Executor, table: pgarbor_common::Oid, rowid: u64) -> Result<Op
 
 /// Whether another part of this query wrote the row, which is then left alone. PG `TM_SelfModified`:
 /// it is an error if a command nested in the query wrote it again since.
-fn written_by_statement(ex: &Executor, table: pgarbor_common::Oid, rowid: u64, change: &str) -> Result<bool> {
+pub(crate) fn written_by_statement(ex: &Executor, table: pgarbor_common::Oid, rowid: u64, change: &str) -> Result<bool> {
     let Some(left) = ex.rt.modified_rows.get(&(table, rowid)) else { return Ok(false) };
     if *left != row_image(ex, table, rowid)? {
         return Err(crate::error::tuple_already_modified(change));

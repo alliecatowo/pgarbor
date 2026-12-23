@@ -93,6 +93,8 @@ use crate::ir::{
 /// WITHIN GROUP keys (one per `f.within_group` item); when the keys are absent they are bound here.
 /// `resolved.coerce_to` covers direct arguments then aggregated keys, in that order.
 pub fn bind_aggregate(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, args: Vec<BoundArg>, ec: ExprCtx) -> Result<BoundExpr> {
+    // Before nested calls in FILTER or ORDER BY set their own.
+    let cte_mark = b.agg_cte_mark;
     let pos = b.pos(f);
     let call_name = qualified_name(&f.name);
     let snapshot = b.env.snapshot();
@@ -337,6 +339,14 @@ pub fn bind_aggregate(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, arg
     };
     if scan.agg_levels.contains(&level) {
         return Err(diag::nested_aggregate(nested_position(b, owner, pos)));
+    }
+    // An aggregate of an outer query is evaluated there, where a WITH item of a level between it and the call is not
+    // to be had.
+    let between = owner + 1..b.scopes.len();
+    if let Some((_, cte)) = b.cte_uses.get(cte_mark..).into_iter().flatten().find(|(scope, _)| between.contains(scope)) {
+        let e = PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "outer-level aggregate cannot use a nested CTE")
+            .with_detail(format!("CTE \"{cte}\" is below the aggregate's semantic level."));
+        return Err(at(e, pos));
     }
     let mut direct_scan = LevelScan::default();
     for e in &direct_out {
