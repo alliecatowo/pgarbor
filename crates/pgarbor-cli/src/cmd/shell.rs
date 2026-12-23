@@ -415,6 +415,11 @@ fn run_statement(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSetti
     ctx.out.write_all(&copy.take()).map_err(|e| CliError::io("could not write COPY data", &e))?;
     let format = settings.format.unwrap_or(crate::cli::FormatArg::Table);
     for statement in &out.statements {
+        // psql -q prints no command tag (`INSERT 0 1`); rows and notices still print.
+        let tag_only = matches!(statement.result, pgarbor::StatementResult::Command { .. } | pgarbor::StatementResult::Empty);
+        if settings.quiet && tag_only && statement.earlier.is_empty() && statement.notices.is_empty() {
+            continue;
+        }
         render::print_result_with(ctx, session, statement, format, &settings.display)?;
     }
     if matches!(item.kind, ItemKind::Statement) {

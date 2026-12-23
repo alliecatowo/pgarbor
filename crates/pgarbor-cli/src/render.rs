@@ -106,16 +106,20 @@ fn result_lines(session: &Session, result: &StatementResult, fmt: FormatArg, dis
     match result {
         StatementResult::Empty => Ok(Vec::new()),
         StatementResult::Command { tag } => Ok(vec![tag.clone()]),
-        StatementResult::Rows { columns, rows, .. } => match fmt {
+        StatementResult::Rows { columns, rows, tag } => match fmt {
             FormatArg::Table => {
                 let t = rows_to_table(session, columns, rows)?;
                 let width = if display.style.expanded == Expanded::Auto || display.style.wrapped { display::width_for(display) } else { 0 };
-                Ok(table::render(&t, &display.style, width)?.split_terminator('\n').map(str::to_string).collect())
+                let mut lines: Vec<String> = table::render(&t, &display.style, width)?.split_terminator('\n').map(str::to_string).collect();
+                lines.extend(dml_tag(tag));
+                Ok(lines)
             }
             FormatArg::Csv => {
                 let t = rows_to_table(session, columns, rows)?;
                 let text = if display.style.psql_csv { table::render_psql_csv(&t, &display.style) } else { table::render_csv(&t)? };
-                Ok(text.split_terminator('\n').map(str::to_string).collect())
+                let mut lines: Vec<String> = text.split_terminator('\n').map(str::to_string).collect();
+                lines.extend(dml_tag(tag));
+                Ok(lines)
             }
             FormatArg::Json => {
                 let objects = rows_to_json(session, columns, rows)?;
@@ -124,6 +128,12 @@ fn result_lines(session: &Session, result: &StatementResult, fmt: FormatArg, dis
             }
         },
     }
+}
+
+/// psql prints the command tag after the rows of an INSERT, UPDATE, DELETE or MERGE that has
+/// RETURNING (`INSERT 0 1`); the tag of a SELECT is not printed.
+fn dml_tag(tag: &str) -> Option<String> {
+    ["INSERT", "UPDATE", "DELETE", "MERGE"].iter().any(|word| tag.starts_with(word)).then(|| tag.to_string())
 }
 
 /// Print an error for statement text `sql` (module docs).
