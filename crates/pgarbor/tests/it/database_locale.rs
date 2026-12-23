@@ -220,3 +220,30 @@ fn sql_function_bodies_are_read_in_the_database_encoding() {
     execute(&mut s, "CREATE FUNCTION h() RETURNS text LANGUAGE sql RETURN E'\\xE9'");
     assert_eq!(text(&mut s, "SELECT h()"), "\u{e9}");
 }
+
+#[test]
+fn jsonb_keys_are_ordered_by_their_bytes_in_the_database() {
+    let db = Database::in_memory().unwrap();
+    let mut s = latin(&db, "l1", "LATIN1");
+    execute(&mut s, "CREATE TABLE j(v jsonb); INSERT INTO j VALUES ('{\"zz\":1,\"\u{e9}\":2,\"a\":3}')");
+    let row = "SELECT concat_ws('|', v, v->'\u{e9}', v ? 'zz', v - '\u{e9}', v #- '{zz}', jsonb_set(v, '{\u{e9}}', '5'), \
+        jsonb_insert(v, '{yy}', '6'), v > '{\"\u{e9}\":1,\"zz\":2,\"a\":3}') FROM j";
+    let expected = "{\"a\": 3, \"\u{e9}\": 2, \"zz\": 1}|2|t|{\"a\": 3, \"zz\": 1}|{\"a\": 3, \"\u{e9}\": 2}|\
+        {\"a\": 3, \"\u{e9}\": 5, \"zz\": 1}|{\"a\": 3, \"\u{e9}\": 2, \"yy\": 6, \"zz\": 1}|t";
+    assert_eq!(text(&mut s, row), expected);
+    for sql in [
+        "SELECT '{\"zz\":1}'::jsonb || '{\"\u{e9}\":2}'",
+        "SELECT jsonb_build_object('zz', 1, '\u{e9}', 2)",
+        "SELECT '{\"zz\":1,\"\u{e9}\":2}'::json::jsonb",
+        "SELECT to_jsonb(r) FROM (SELECT 1 AS zz, 2 AS \"\u{e9}\") r",
+        "SELECT jsonb_object_agg(k, v) FROM (VALUES ('zz', 1), ('\u{e9}', 2)) t(k, v)",
+        "SELECT jsonb_set('{\"zz\":1}', '{\u{e9}}', '2')",
+        "SELECT hstore_to_jsonb_loose('zz=>1,\u{e9}=>2')",
+    ] {
+        if sql.contains("hstore") {
+            execute(&mut s, "CREATE EXTENSION hstore");
+        }
+        let as_text = format!("SELECT ({sql})::text");
+        assert_eq!(text(&mut s, &as_text), "{\"\u{e9}\": 2, \"zz\": 1}", "{sql}");
+    }
+}

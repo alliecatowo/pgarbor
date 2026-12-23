@@ -39,7 +39,7 @@ fn passing(ex: &mut Executor, list: &[(String, BoundExpr)], row: &[Datum]) -> Re
             Datum::Null => Item::owned(Jsonb::Null),
             Datum::Bool(b) => Item::owned(Jsonb::Bool(*b)),
             Datum::Jsonb(j) => Item::owned(j.clone()),
-            Datum::Json(s) => Item::owned(parse::parse_jsonb(s)?),
+            Datum::Json(s) => Item::owned(parse::parse_jsonb_in(ex.cx.se.io_ctx().env.database_text().encoding, s)?),
             Datum::Text(s) => Item::owned(Jsonb::String(s.clone())),
             other => match Dt::from_datum(other, &zone)? {
                 Some(dt) => Item::Datetime(dt),
