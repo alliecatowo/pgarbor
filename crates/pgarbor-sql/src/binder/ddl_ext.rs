@@ -958,7 +958,10 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
                 ObjectRef::Relation { keyword, name }
                     if matches!(keyword.as_str(), "TABLE" | "VIEW" | "MATERIALIZED VIEW" | "SEQUENCE" | "FOREIGN TABLE") =>
                 {
-                    ExtObjRef::Relation { keyword: keyword.to_ascii_lowercase(), name: qname(b, name)? }
+                    match qname(b, name) {
+                        Ok(name) => ExtObjRef::Relation { keyword: keyword.to_ascii_lowercase(), name },
+                        Err(e) => ExtObjRef::Unresolved(Box::new(e)),
+                    }
                 }
                 ObjectRef::Schema(name) => ExtObjRef::Schema(b.ident(name)),
                 // A tablespace resolves like COMMENT ON; a failed lookup waits for the provider check.
@@ -975,12 +978,20 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
                     Err(e) => ExtObjRef::Unresolved(Box::new(e)),
                 },
                 ObjectRef::Column(name) => {
+                    // An unqualified column name fails after the provider check, as in PG's get_object_address.
                     let mut parts = name.0.clone();
                     let column = match parts.pop() {
-                        Some(ObjectNamePart::Identifier(column)) if !parts.is_empty() => column,
-                        _ => return Err(PgError::new(SqlState::SYNTAX_ERROR, "column name must be qualified")),
+                        Some(ObjectNamePart::Identifier(column)) if !parts.is_empty() => Some(column),
+                        _ => None,
                     };
-                    ExtObjRef::Column { table: qname(b, &ObjectName(parts))?, column: b.ident(&column) }
+                    match (column, qname(b, &ObjectName(parts))) {
+                        (Some(column), Ok(table)) => ExtObjRef::Column { table, column: b.ident(&column) },
+                        (None, _) => ExtObjRef::Unresolved(Box::new(PgError::new(
+                            SqlState::SYNTAX_ERROR,
+                            "column name must be qualified",
+                        ))),
+                        (Some(_), Err(e)) => ExtObjRef::Unresolved(Box::new(e)),
+                    }
                 }
                 _ => ExtObjRef::Unresolved(Box::new(PgError::unimplemented(
                     "SEC-LABEL-KIND",
