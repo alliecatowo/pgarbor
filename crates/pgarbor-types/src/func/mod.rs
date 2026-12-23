@@ -211,6 +211,10 @@ pub const SERVER_FILE_PROCS: &[&str] = &[
 
 /// Functions over session and transaction state, ACL columns and sizes, matched by `prosrc` (`age` also
 /// names the datetime functions).
+/// The builtin language validators (PG `fmgr_internal_validator`, `fmgr_c_validator`,
+/// `fmgr_sql_validator`, `plpgsql_validator`). The executor checks the function and its language.
+pub const VALIDATOR_PROCS: &[&str] = &["fmgr_internal_validator", "fmgr_c_validator", "fmgr_sql_validator", "plpgsql_validator"];
+
 pub const SESSION_STATE_SRCS: &[&str] = &[
     "inet_client_addr",
     "inet_client_port",
@@ -325,6 +329,7 @@ fn module_lookup(p: &BuiltinProc) -> Option<FuncImpl> {
             .or_else(|| EVENT_TRIGGER_LISTING_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| EVENT_TRIGGER_REWRITE_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| SESSION_STATE_SRCS.contains(&p.prosrc).then_some(FuncImpl::External))
+            .or_else(|| VALIDATOR_PROCS.contains(&p.prosrc).then_some(FuncImpl::External))
             .or_else(|| extra_types::lookup(p))
             .or_else(|| io_procs::lookup(p))
             .or_else(|| helpers::lookup(p)),
