@@ -5,6 +5,7 @@ use pgarbor_catalog::model::{acl_mode, ArgMode, FuncKind, FuncVolatility, Functi
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::{builtin_proc, CastContext, Volatility};
 use pgarbor_types::cast::CastStep;
+use pgarbor_types::context::TypeEnv;
 use pgarbor_types::{oids, TypeId};
 
 use super::coerce;
@@ -16,7 +17,7 @@ use super::scope::shift_levels;
 use crate::ir::{
     BoundExpr, BoundQuery, BoundStatement, CoercionForm, CteBody, DistinctSpec, ExprKind, FuncCallExpr, QueryBody, RangeColumn,
 };
-use crate::parser::{parse, parse_routine_body};
+use crate::parser::{parse_in, parse_routine_body_in};
 use crate::source::SourceMap;
 
 pub(super) const LANG_SQL: Oid = 14;
@@ -123,8 +124,8 @@ fn analyze_body(b: &mut Binder, f: &Function, call: &FuncCallExpr, purpose: Purp
 /// The body of `f` if it is one statement, with the argument types of `call`.
 fn analyze_statement(b: &mut Binder, f: &Function, call: &FuncCallExpr) -> Result<Option<BoundStatement>> {
     let statements = match &f.sql_body {
-        Some(body) => parse_routine_body(&body.sql)?,
-        None => parse(&f.body)?,
+        Some(body) => parse_routine_body_in(TypeEnv::database_text(b.env).encoding, &body.sql)?,
+        None => parse_in(TypeEnv::database_text(b.env).encoding, &f.body)?,
     };
     let [statement] = statements.as_slice() else { return Ok(None) };
     if !is_analyzed(&statement.parsed) {
