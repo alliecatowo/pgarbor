@@ -121,7 +121,12 @@ fn execute_items(ctx: &mut Ctx, args: &ExecArgs, session: &mut Session, branch: 
             },
             ItemKind::CopyFromStdin { .. } | ItemKind::Statement => {
                 let copy = crate::copy_io::install(session, item);
-                let mut output = session.simple_query_raw(&item.text);
+                // Under --watch the loop owns Ctrl-C, so a Ctrl-C cancels the run in progress.
+                let mut output = if args.watch.is_some() {
+                    crate::cmd::shell::query_until_interrupted(session, &item.text)
+                } else {
+                    session.simple_query_raw(&item.text)
+                };
                 session.set_copy_channel(None);
                 if !ctx.json { crate::copy_io::hide_stdout_tags(&item.text, &mut output); }
                 let copied = copy.take();

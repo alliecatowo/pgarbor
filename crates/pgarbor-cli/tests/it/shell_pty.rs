@@ -72,3 +72,18 @@ fn ctrl_c_in_the_pause_of_watch_stops_it_at_once() {
     pty.send("\\q\r").unwrap();
     assert_eq!(pty.wait_exit(WAIT).and_then(|s| s.code()), Some(0));
 }
+
+#[test]
+fn ctrl_c_cancels_a_running_query_of_exec_watch_at_once() {
+    let c = Cli::new();
+    c.init();
+    let mut command = c.command();
+    command.args(["exec", path(&c.db), "--watch", "5", "-c", "select pg_sleep(60)"]).env("TERM", "xterm-256color");
+    let mut pty = Pty::spawn(command, 80, 24).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let pressed = Instant::now();
+    pty.interrupt().unwrap();
+    pty.expect(CANCELLED, Duration::from_secs(10)).unwrap();
+    assert!(pressed.elapsed() < Duration::from_secs(5), "the cancel took {:?}", pressed.elapsed());
+    assert!(pty.wait_exit(Duration::from_secs(5)).is_some(), "exec --watch kept running after Ctrl-C");
+}
