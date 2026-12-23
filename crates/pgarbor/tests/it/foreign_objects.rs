@@ -504,3 +504,26 @@ fn the_warning_about_a_new_validator_precedes_its_call() {
         ]
     );
 }
+
+#[test]
+fn truncate_over_a_foreign_member_fails_and_keeps_every_row() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db);
+    run(
+        &mut s,
+        "CREATE FOREIGN DATA WRAPPER fw;
+         CREATE SERVER fs FOREIGN DATA WRAPPER fw;
+         CREATE TABLE par (a int); INSERT INTO par VALUES (1);
+         CREATE FOREIGN TABLE ch (a int) SERVER fs;
+         ALTER FOREIGN TABLE ch INHERIT par;
+         CREATE TABLE q (a int) PARTITION BY LIST (a);
+         CREATE FOREIGN TABLE fq PARTITION OF q FOR VALUES IN (1) SERVER fs;
+         CREATE TABLE q2 PARTITION OF q FOR VALUES IN (2); INSERT INTO q VALUES (2)",
+    );
+    for sql in ["TRUNCATE par", "TRUNCATE q"] {
+        expect(&mut s, sql, "55000", "foreign-data wrapper \"fw\" has no handler");
+    }
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM q2"), ["1"]);
+    run(&mut s, "ALTER FOREIGN TABLE ch NO INHERIT par");
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM par"), ["1"]);
+}

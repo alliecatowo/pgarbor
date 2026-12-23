@@ -211,6 +211,11 @@ pub fn exec_truncate(cx: &mut ExecContext, t: &BoundTruncate) -> Result<ExecResu
             continue;
         }
         let name = relation_name(snap, oid)?;
+        // PG `truncate_check_rel`: a foreign child or partition cannot be emptied without its wrapper, and the
+        // statement keeps every row.
+        if snap.relation(oid).is_some_and(|r| r.kind == pgarbor_catalog::RelKind::ForeignTable) {
+            return Err(pgarbor_catalog::ddl::foreign::no_access(snap, oid));
+        }
         // PG `RangeVarCallbackForTruncate`: a role that may not truncate does not wait for the lock.
         // Inheritance and partition descendants are not checked (PG `ExecuteTruncate`).
         if t.named.contains(&oid) {
