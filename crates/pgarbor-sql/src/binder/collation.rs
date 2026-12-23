@@ -329,11 +329,14 @@ impl Assign<'_, '_> {
             }
             ExprKind::Aggref(a) => {
                 self.apart(a.filter.as_deref_mut())?;
-                let args = self.all(&mut a.args)?;
-                let mut inputs = args;
+                let mut inputs = State::None;
                 match a.kind {
-                    AggKind::Normal => self.apart(a.order_by.iter_mut().map(|o| &mut o.expr))?,
+                    AggKind::Normal => {
+                        inputs = self.all(&mut a.args)?;
+                        self.apart(a.order_by.iter_mut().map(|o| &mut o.expr))?;
+                    }
                     AggKind::OrderedSet => {
+                        inputs = self.all(&mut a.args)?;
                         let sorted = self.all(a.order_by.iter_mut().map(|o| &mut o.expr))?;
                         if a.order_by.len() == 1 {
                             inputs = self.merge(inputs, sorted)?;
@@ -341,10 +344,16 @@ impl Assign<'_, '_> {
                         let direct = self.all(&mut a.direct_args)?;
                         inputs = self.merge(inputs, direct)?;
                     }
-                    // Each direct argument is compared with the values of the sort column in its place.
+                    // Each direct argument is compared with the values of the sort column in its place, so the pairs
+                    // share no collation. The built-in aggregates are variadic, so none passes up to the call
+                    // either (PG `assign_hypothetical_collations`).
                     AggKind::Hypothetical => {
-                        for (direct, sort) in a.direct_args.iter_mut().zip(&mut a.order_by) {
-                            let pair = self.all([&mut *direct, &mut sort.expr])?;
+                        let extra = a.direct_args.len().saturating_sub(a.order_by.len());
+                        let (plain, hypothetical) = a.direct_args.split_at_mut(extra);
+                        inputs = self.all(plain)?;
+                        for (direct, sort) in hypothetical.iter_mut().zip(&mut a.order_by) {
+                            let pair = self.all([direct, &mut sort.expr])?;
+                            self.check_routine(a.agg, pair)?;
                             self.relabel(&mut sort.expr, pair);
                         }
                         // `args` repeats the sort columns: these are the values that are collected and ranked.

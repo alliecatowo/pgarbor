@@ -577,8 +577,12 @@ fn build_call(c: &AggCall) -> AggCallRt {
         catalog: None,
         order_exprs,
         sort_keys,
-        // An ordered-set aggregate takes its values from the sort.
-        collation: c.args.iter().chain(c.order_by.iter().map(|o| &o.expr)).map(|e| e.collation).find(|c| *c != 0).unwrap_or(0),
+        // An ordered-set aggregate takes its values from the sort. A hypothetical-set one compares each column
+        // under its own collation (`SortOrder::collation`).
+        collation: match builtin_aggregate(c.agg).map(|a| a.kind) {
+            Some(AggKind::Hypothetical) => 0,
+            _ => c.args.iter().chain(c.order_by.iter().map(|o| &o.expr)).map(|e| e.collation).find(|c| *c != 0).unwrap_or(0),
+        },
         distinct_cols: c.args.iter().map(|a| KeyColumn::asc(a.ty).collated(a.collation)).collect(),
     }
 }
@@ -629,7 +633,7 @@ fn builtin_state(ex: &mut Executor, c: &AggCallRt, direct_args: Vec<Datum>) -> R
             .call
             .order_by
             .iter()
-            .map(|k| SortOrder { descending: k.descending, nulls_first: k.nulls_first })
+            .map(|k| SortOrder { descending: k.descending, nulls_first: k.nulls_first, collation: k.expr.collation })
             .collect(),
     };
     Ok(GroupState::Builtin(with_collated_ctx(&*ex.cx, c.collation, &c.call.arg_types, c.call.result_type, |fc| {

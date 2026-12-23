@@ -640,3 +640,27 @@ fn an_undecided_expression_key_keeps_its_collate_clause() {
     let altered = "CREATE INDEX d_altered ON public.d USING btree (((a || c)))";
     assert_eq!(lines(&mut s, "SELECT pg_get_indexdef('d_altered'::regclass)"), [altered]);
 }
+
+#[test]
+fn each_pair_of_a_hypothetical_set_aggregate_has_its_own_collation() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, SETUP);
+    execute(&mut s, "CREATE COLLATION en (provider = icu, locale = 'en'); CREATE TABLE u(x text, y text)");
+    execute(&mut s, "INSERT INTO u VALUES ('a', 'a'), ('a', 'Z'), ('A', 'b'), ('m', 'm')");
+    for (call, result) in [
+        ("rank('a', 'b') WITHIN GROUP (ORDER BY x COLLATE \"C\", y COLLATE \"POSIX\")", "4"),
+        ("rank('a' COLLATE \"C\", 'b') WITHIN GROUP (ORDER BY x, y COLLATE \"POSIX\")", "4"),
+        ("rank('a', 'b') WITHIN GROUP (ORDER BY x COLLATE \"C\", y COLLATE en)", "3"),
+        ("rank('a', 'a') WITHIN GROUP (ORDER BY x COLLATE ci, y COLLATE \"C\")", "2"),
+        ("rank('b', 'a') WITHIN GROUP (ORDER BY y COLLATE \"C\", x COLLATE ci)", "3"),
+        ("dense_rank('b', 'a') WITHIN GROUP (ORDER BY x COLLATE en, y COLLATE \"C\")", "4"),
+        ("cume_dist('a', 'Z') WITHIN GROUP (ORDER BY x COLLATE ci, y COLLATE en)", "0.8"),
+        ("rank('m', 'a') WITHIN GROUP (ORDER BY x COLLATE \"C\", y COLLATE ci)", "4"),
+        ("dense_rank('z', 'z') WITHIN GROUP (ORDER BY x COLLATE ci, y COLLATE \"C\")", "5"),
+    ] {
+        assert_eq!(lines(&mut s, &format!("SELECT ({call})::text FROM u")), [result], "{call}");
+    }
+    let e = s.simple_query("SELECT rank('a' COLLATE \"C\") WITHIN GROUP (ORDER BY x COLLATE \"POSIX\") FROM u").unwrap_err();
+    assert_eq!(e.sqlstate.code(), "42P21", "{}", e.message);
+}

@@ -62,6 +62,8 @@ pub struct AggSpec {
 pub struct SortOrder {
     pub descending: bool,
     pub nulls_first: bool,
+    /// The collation this column compares under; 0 is the one of the database.
+    pub collation: Oid,
 }
 
 /// Instantiate a fresh state for `spec.agg_oid`.
