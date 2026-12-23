@@ -1,7 +1,7 @@
 //! Copy-on-write delete with rebalancing (STORE-08). Lease STO-09 (sonnet).
 use crate::btree::node::{
     decode_node, node_capacity, underflow_threshold, write_node, InternalEntry, InternalNode, LeafEntry, LeafNode,
-    InternalView, LeafValue, Node, INTERNAL_HEADER_LEN, LEAF_HEADER_LEN,
+    InternalView, LeafValue, LeafValueRef, LeafView, Node, leaf_splice, INTERNAL_HEADER_LEN, LEAF_HEADER_LEN,
 };
 use crate::btree::overflow::release_overflow;
 use crate::format::consts::PageKind;
@@ -58,8 +58,8 @@ pub fn delete(sink: &mut dyn PageSink, root: PageId, key: &[u8]) -> Result<Delet
     }
     let out = match del_rec(sink, root, key, None, 0)? {
         None => return Ok(DeleteResult { root, existed: false }),
-        Some(None) => return Ok(DeleteResult { root, existed: true }),
-        Some(Some(node)) => node,
+        Some(Deleted::Written(id)) => return Ok(DeleteResult { root: id, existed: true }),
+        Some(Deleted::Rewrite(node)) => node,
     };
     let new_root = match out {
         Node::Leaf(l) if l.entries.is_empty() => {
@@ -128,6 +128,14 @@ pub fn delete_range(
     Ok(RangeDeleteResult { root, deleted })
 }
 
+/// What deleting from one subtree left to do in its parent.
+enum Deleted {
+    /// The subtree's node is written, under this id.
+    Written(PageId),
+    /// The node is changed and not written yet: the parent writes or rebalances it.
+    Rewrite(Node),
+}
+
 /// Maximum descent depth before declaring a cycle (same bound as `read::get`).
 const MAX_DEPTH: usize = 64;
 
@@ -152,7 +160,7 @@ fn del_rec(
     key: &[u8],
     expect_level: Option<u16>,
     depth: usize,
-) -> Result<Option<Option<Node>>> {
+) -> Result<Option<Deleted>> {
     if depth > MAX_DEPTH {
         return Err(error::invalid_page(page, "b-tree too deep, possible cycle"));
     }
@@ -161,7 +169,24 @@ fn del_rec(
         _ => Ok(()),
     };
     let pg = sink.read_page(page)?;
+    let thr = underflow_threshold(sink.page_size());
     if pg.kind != PageKind::Internal {
+        if pg.kind == PageKind::Leaf && expect_level.is_none_or(|e| e == 0) {
+            let view = LeafView::parse(pg.id, &pg.payload)?;
+            let Ok(i) = view.search(key) else { return Ok(None) };
+            let cap = node_capacity(sink.page_size());
+            // A leaf that stays full enough is changed on the page bytes.
+            if let Some(payload) = leaf_splice(&pg.payload, view.spans(), i, true, None, cap)
+                && view.len() > 1
+                && payload.len() >= thr
+            {
+                if let LeafValueRef::Overflow { first, len } = view.value(i) {
+                    release_overflow(sink, first, len)?;
+                }
+                drop(pg);
+                return Ok(Some(Deleted::Written(sink.cow_write(page, PageKind::Leaf, payload)?)));
+            }
+        }
         let mut node = decode_node(&pg)?;
         check_level(node_level(&node))?;
         let Node::Leaf(l) = &mut node else { return Err(error::invalid_page(page, "expected a b-tree leaf")) };
@@ -170,28 +195,37 @@ fn del_rec(
         if let LeafValue::Overflow { first, len } = e.value {
             release_overflow(sink, first, len)?;
         }
-        return Ok(Some(Some(node)));
+        return Ok(Some(Deleted::Rewrite(node)));
     }
     // Most deletes leave the internal nodes as they are, so they are searched in place and only
-    // decoded (every separator copied) when a child changes.
+    // decoded (every separator copied) when one of them underflows or must be rebalanced.
     let view = InternalView::parse(pg.id, &pg.payload)?;
     check_level(view.level())?;
     let i = view.child_index(key);
     let cp = view.child(i);
     let child_level = view.level().checked_sub(1).ok_or_else(|| error::invalid_page(page, "internal node with level 0"))?;
     let Some(out) = del_rec(sink, cp, key, Some(child_level), depth + 1)? else { return Ok(None) };
-    let Some(child) = out else { return Ok(Some(None)) };
-    let underflow = is_underflow(&child, sink.page_size());
-    let written = if underflow { None } else { Some(write_node(sink, cp, &child)?) };
+    let (written, child) = match out {
+        Deleted::Written(id) => (Some(id), None),
+        Deleted::Rewrite(child) if is_underflow(&child, sink.page_size()) => (None, Some(child)),
+        Deleted::Rewrite(child) => (Some(write_node(sink, cp, &child)?), None),
+    };
     if written == Some(cp) {
-        return Ok(Some(None));
+        return Ok(Some(Deleted::Written(page)));
+    }
+    if let Some(nid) = written
+        && pg.payload.len() >= thr
+    {
+        let payload = view.with_child(i, nid);
+        return Ok(Some(Deleted::Written(sink.cow_write(page, PageKind::Internal, payload)?)));
     }
     let mut n = view.to_owned_node();
-    match written {
-        Some(nid) => n.set_child(i, nid),
-        None => rebalance(sink, &mut n, i, cp, child)?,
+    match (written, child) {
+        (Some(nid), _) => n.set_child(i, nid),
+        (None, Some(child)) => rebalance(sink, &mut n, i, cp, child)?,
+        (None, None) => return Err(PgError::internal("b-tree delete: child neither written nor returned")),
     }
-    Ok(Some(Some(Node::Internal(n))))
+    Ok(Some(Deleted::Rewrite(Node::Internal(n))))
 }
 
 /// Pick the split index. Entries have encoded sizes `sizes`; `skip` is 0 for leaves (the entry at
