@@ -645,3 +645,17 @@ fn a_wildcard_self_reference_uses_its_column_aliases() {
                SEARCH DEPTH FIRST BY n SET seq SELECT n, m FROM t";
     assert_eq!(rows(&mut s, sql), [[Datum::Int4(1), Datum::Int4(2)]]);
 }
+
+/// Results from PostgreSQL 18.6.
+#[test]
+fn continued_escape_strings_are_decoded_as_one() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let text = Datum::Text("é".into());
+    assert_eq!(rows(&mut s, "SELECT E'\\xC3'\n'\\xA9', E'\\303'\n''\n'\\251'"), [[text.clone(), text]]);
+    let e = s.simple_query("SELECT E'\\xC3'\n'x'").unwrap_err();
+    assert_eq!((e.sqlstate.code(), e.position), ("22021", None));
+    // Text after the literal is not part of it.
+    let a = Datum::Text("aA".into());
+    assert_eq!(rows(&mut s, "SELECT E'a'\n'\\x41', 1"), [[a, Datum::Int4(1)]]);
+}
