@@ -356,7 +356,8 @@ impl<'a> CatalogTxn<'a> {
         }
         apply(&mut r)?;
         let columns = r.column_acls().map(|(attnum, acl)| (attnum, acl.clone())).collect();
-        let stored = crate::model::BuiltinRelationAcl { oid, acl: r.acl, columns };
+        let tablespace = Some(r.tablespace).filter(|space| *space != builtin.tablespace);
+        let stored = crate::model::BuiltinRelationAcl { oid, acl: r.acl, columns, tablespace };
         self.put(CatalogObject::Ext(crate::model::ExtObject::BuiltinRelationAcl(stored)))
     }
 
