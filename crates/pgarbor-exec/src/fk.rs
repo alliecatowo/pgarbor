@@ -335,15 +335,19 @@ pub fn validate_foreign_key(ex: &mut Executor, table: Oid, constraint: Oid) -> R
     let fk_td = table_desc(&*ex.cx, table)?;
     if fk_td.kind == RelKind::PartitionedTable {
         for leaf in leaf_partitions(ex.cx.se.env.snapshot(), table)? {
-            // Each partition validates its own constraint, the one whose `conparentid` is this constraint.
-            let own = ex
-                .cx
-                .se
-                .env
-                .snapshot()
+            // Each partition validates its own constraint, the one `conparentid` leads from to this
+            // constraint (through those of the partitioned tables in between).
+            let snap = ex.cx.se.env.snapshot();
+            let derived = |mut parent: Oid| {
+                while parent != 0 && parent != constraint {
+                    parent = snap.constraint(parent).map_or(0, |c| c.parent);
+                }
+                parent == constraint
+            };
+            let own = snap
                 .constraints_of(leaf)
                 .into_iter()
-                .find(|c| c.parent == constraint)
+                .find(|c| derived(c.parent))
                 .map(|c| c.oid)
                 .ok_or_else(|| PgError::internal(format!("foreign key {constraint} has no constraint in partition {leaf}")))?;
             validate_foreign_key(ex, leaf, own)?;

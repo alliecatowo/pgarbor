@@ -43,3 +43,21 @@ fn identity_options_choose_the_sequence_persistence() {
     let q = "SELECT relname || ' ' || relpersistence::text FROM pg_class WHERE relkind = 'S' ORDER BY 1";
     assert_eq!(rows(&mut s, q), text(&["t_a_seq p", "t_b_seq u"]));
 }
+
+#[test]
+fn a_foreign_key_added_over_two_partition_levels_is_validated_in_the_leaves() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE TABLE pk (a int PRIMARY KEY)",
+        "CREATE TABLE fk (a int) PARTITION BY RANGE (a)",
+        "CREATE TABLE fk1 PARTITION OF fk FOR VALUES FROM (0) TO (10) PARTITION BY RANGE (a)",
+        "CREATE TABLE fk11 PARTITION OF fk1 FOR VALUES FROM (0) TO (10)",
+        "INSERT INTO pk VALUES (1)",
+        "INSERT INTO fk VALUES (1)",
+        "ALTER TABLE fk ADD FOREIGN KEY (a) REFERENCES pk",
+    ] {
+        execute(&mut s, sql);
+    }
+    assert!(s.simple_query("INSERT INTO fk VALUES (2)").is_err());
+}
