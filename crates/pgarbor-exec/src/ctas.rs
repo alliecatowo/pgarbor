@@ -355,6 +355,12 @@ fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<(
             }
         }
 
+        // The rows that were there are gone, as with a new heap (PG `pgstat_count_truncate`).
+        let (_, subxact) = cx.txn.writer_id();
+        if let Some(stats) = cx.txn.stats() {
+            stats.truncated(subxact, relation);
+        }
+
         let distinct = concurrently.then(HashSet::new);
         // A plain REFRESH builds the indexes after the rows are in, as PG's rebuild of the new heap
         // does, so duplicates are reported by the index build. CONCURRENTLY keeps them as it goes.
