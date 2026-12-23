@@ -144,7 +144,7 @@ pub fn run_meta(
             redirect_output(ctx, arg);
             Ok(MetaOutcome::Continue)
         }
-        "du" | "dg" | "dx" | "dT" | "dD" | "dm" | "dE" | "df" => {
+        "du" | "dg" | "dx" | "dT" | "dD" | "dm" | "dE" | "df" | "dp" | "z" => {
             use crate::cmd::shell_describe::{run_listing, Listing};
             let listing = match command.as_str() {
                 "du" | "dg" => Listing::Roles,
@@ -152,6 +152,7 @@ pub fn run_meta(
                 "dT" => Listing::Types,
                 "dD" => Listing::Domains,
                 "dm" => Listing::MaterializedViews,
+                "dp" | "z" => Listing::Privileges,
                 "dE" => Listing::ForeignTables,
                 _ => Listing::Functions,
             };

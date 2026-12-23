@@ -17,6 +17,7 @@ use crate::table::Table;
 /// One of the `\d` listings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Listing {
+    Privileges,
     Roles,
     Extensions,
     Types,
@@ -139,6 +140,7 @@ pub fn listing_sql_with(listing: Listing, plus: bool, system: bool, pattern: &st
             )
         }
         Listing::MaterializedViews => relations_sql("'m'", false, pattern, plus, system),
+        Listing::Privileges => privileges_sql(pattern, system),
         Listing::ForeignTables => {
             let kind = 'f';
             let type_name = "foreign table";
@@ -180,6 +182,7 @@ pub fn listing_title(listing: Listing) -> &'static str {
         Listing::Relations => "List of relations",
         Listing::Schemas => "List of schemas",
         Listing::Databases => "List of databases",
+        Listing::Privileges => "Access privileges",
     }
 }
 
@@ -721,6 +724,19 @@ fn relations_sql(kinds: &str, indexes: bool, pattern: &str, plus: bool, system: 
         } else {
             name_clause(pattern, "n.nspname", "c.relname", "pg_catalog.pg_table_is_visible(c.oid)")
         }
+    )
+}
+
+/// `\dp` (psql's `listPrivileges`): the access privileges of the tables, views, materialized views,
+/// sequences, foreign tables and partitioned tables, with the column privileges and the policies.
+fn privileges_sql(pattern: &str, system: bool) -> String {
+    let filter = if system && pattern.is_empty() {
+        "AND pg_catalog.pg_table_is_visible(c.oid)".to_string()
+    } else {
+        name_clause(pattern, "n.nspname", "c.relname", "pg_catalog.pg_table_is_visible(c.oid)")
+    };
+    format!(
+        r#"SELECT n.nspname AS "Schema", c.relname AS "Name", CASE c.relkind WHEN 'r' THEN 'table' WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' WHEN 'S' THEN 'sequence' WHEN 'f' THEN 'foreign table' WHEN 'p' THEN 'partitioned table' END AS "Type", CASE WHEN pg_catalog.array_length(c.relacl, 1) = 0 THEN '(none)' ELSE pg_catalog.array_to_string(c.relacl, E'\n') END AS "Access privileges", pg_catalog.array_to_string(ARRAY(SELECT a.attname || E':\n  ' || pg_catalog.array_to_string(a.attacl, E'\n  ') FROM pg_catalog.pg_attribute a WHERE a.attrelid = c.oid AND NOT a.attisdropped AND a.attacl IS NOT NULL), E'\n') AS "Column privileges", pg_catalog.array_to_string(ARRAY(SELECT pol.polname || CASE WHEN NOT pol.polpermissive THEN E' (RESTRICTIVE)' ELSE '' END || CASE WHEN pol.polcmd != '*' THEN E' (' || pol.polcmd::pg_catalog.text || E'):' ELSE E':' END || CASE WHEN pol.polqual IS NOT NULL THEN E'\n  (u): ' || pg_catalog.pg_get_expr(pol.polqual, pol.polrelid) ELSE E'' END || CASE WHEN pol.polwithcheck IS NOT NULL THEN E'\n  (c): ' || pg_catalog.pg_get_expr(pol.polwithcheck, pol.polrelid) ELSE E'' END || CASE WHEN pol.polroles <> '{{0}}' THEN E'\n  to: ' || pg_catalog.array_to_string(ARRAY(SELECT rolname FROM pg_catalog.pg_roles WHERE oid = ANY (pol.polroles) ORDER BY 1), E', ') ELSE E'' END FROM pg_catalog.pg_policy pol WHERE pol.polrelid = c.oid), E'\n') AS "Policies" FROM pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r', 'v', 'm', 'S', 'f', 'p') {filter} ORDER BY 1, 2"#
     )
 }
 
