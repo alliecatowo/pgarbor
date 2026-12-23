@@ -39,7 +39,7 @@
 use super::core::*;
 use crate::builtin;
 use crate::data::CatalogData;
-use crate::model::{Acl, AclItem, Database, ExtObject, Namespace, Role, Tablespace, TypeDef, ACL_ALL_RIGHTS_STR};
+use crate::model::{Acl, AclItem, Database, ExtObject, Namespace, ObjClass, Role, Tablespace, TypeDef, ACL_ALL_RIGHTS_STR};
 use crate::naming;
 use crate::persist::CatalogVersion;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
@@ -205,12 +205,20 @@ impl CatalogSnapshot {
             idx.database_by_name.insert(d.name.clone(), d.oid);
         }
 
+        // A built-in tablespace's ACL that GRANT changed before its row was persisted lives in the built-in
+        // object ACL; the persisted row below takes precedence once one is written.
+        let builtin_acl = |oid: Oid| {
+            data.ext.values().find_map(|object| match object {
+                ExtObject::BuiltinObjectAcl(a) if a.class == ObjClass::Tablespace && a.oid == oid => Some(a.acl.clone()),
+                _ => None,
+            })
+        };
         for t in builtin::TABLESPACES {
             let made_in = Tablespace {
                 oid: t.oid,
                 name: t.name.to_string(),
                 owner: t.owner,
-                acl: None,
+                acl: builtin_acl(t.oid),
                 options: Vec::new(),
             };
             idx.tablespaces.insert(t.oid, made_in);
@@ -727,4 +735,23 @@ mod tests {
         check_graph_both_paths(chain(MAX_TYPE_RESOLUTION_DEPTH + 1), false);
     }
 
+    /// PostgreSQL keeps `spcacl` in pg_tablespace: a GRANT on the built-in pg_default made before its row was
+    /// persisted must still show, and a persisted row wins over the legacy object ACL.
+    #[test]
+    fn built_in_tablespace_keeps_its_legacy_acl() {
+        use crate::acl::{acldefault, AclObject};
+        use crate::model::BuiltinObjectAcl;
+        let legacy = acldefault(AclObject::Tablespace, 10).unwrap();
+        let mut data = CatalogData::default();
+        let object = ExtObject::BuiltinObjectAcl(BuiltinObjectAcl { class: ObjClass::Tablespace, oid: 1663, acl: legacy.clone() });
+        data.ext.insert(1663, object);
+        let snap = CatalogSnapshot::build(CatalogVersion::ZERO, data.clone()).unwrap();
+        assert_eq!(snap.tablespace(1663).unwrap().acl.as_ref(), Some(&legacy));
+        assert_eq!(snap.tablespace(1664).unwrap().acl, None);
+        let mut persisted = snap.tablespace(1663).unwrap().clone();
+        persisted.acl = None;
+        data.tablespaces.insert(1663, persisted);
+        let snap = CatalogSnapshot::build(CatalogVersion::ZERO, data).unwrap();
+        assert_eq!(snap.tablespace(1663).unwrap().acl, None);
+    }
 }
