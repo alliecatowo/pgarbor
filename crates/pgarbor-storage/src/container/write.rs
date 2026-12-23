@@ -203,9 +203,9 @@ impl<'c> WriteTxn<'c> {
     }
 
     /// A build that does not know [`long_key`] must not open the file.
-    fn note_long_key(&self, long: bool) {
+    fn note_long_key(&mut self, long: bool) {
         if long {
-            self.inner.required_features.fetch_or(crate::format::consts::FEATURE_LONG_KEYS, std::sync::atomic::Ordering::SeqCst);
+            self.require_feature(crate::format::consts::FEATURE_LONG_KEYS);
         }
     }
 
