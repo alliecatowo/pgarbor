@@ -159,3 +159,15 @@ fn a_partitioned_unique_key_error_comes_before_a_missing_reference_target() {
         "{report}"
     );
 }
+
+#[test]
+fn a_partitioned_table_checks_the_named_index_before_refusing_using_index() {
+    let c = Cli::new();
+    c.init();
+    json_ok(c.sql(
+        "main",
+        "CREATE TABLE pt(a int, b int) PARTITION BY RANGE(a); CREATE INDEX pti ON pt(b)",
+    ));
+    sqlstate(c.sql("main", "ALTER TABLE pt ADD PRIMARY KEY USING INDEX nosuch"), "42704");
+    sqlstate(c.sql("main", "ALTER TABLE pt ADD PRIMARY KEY USING INDEX pti"), "42809");
+}

@@ -503,12 +503,6 @@ impl<'a> CatalogTxn<'a> {
         creating: bool,
     ) -> Result<Vec<Oid>> {
         let rel = self.con_rel(table)?;
-        if rel.kind == RelKind::PartitionedTable {
-            return Err(PgError::new(
-                SqlState::FEATURE_NOT_SUPPORTED,
-                "ALTER TABLE / ADD CONSTRAINT USING INDEX is not supported on partitioned tables",
-            ));
-        }
         let snap = self.snapshot()?;
         let env = self.env()?;
         // PG `transformIndexConstraint` reports every check on the index at the constraint's location.
@@ -572,6 +566,13 @@ impl<'a> CatalogTxn<'a> {
                 )));
             }
             columns.push(column.name.clone());
+        }
+        // PG checks the index in the parser (above) before ATExecAddIndexConstraint refuses partitioned tables.
+        if rel.kind == RelKind::PartitionedTable {
+            return Err(PgError::new(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                "ALTER TABLE / ADD CONSTRAINT USING INDEX is not supported on partitioned tables",
+            ));
         }
         let (index, nulls_not_distinct) = (idx.oid, idx.nulls_not_distinct);
         self.con_add_index_constraint(table, spec, &columns, &include, primary, nulls_not_distinct, Some(index), creating)
