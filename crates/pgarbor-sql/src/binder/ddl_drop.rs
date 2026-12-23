@@ -335,7 +335,8 @@ fn truncate_target(env: &CatalogEnv, q: &QualName, only: bool) -> Result<Oid> {
         return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, "cannot truncate only a partitioned table")
             .with_hint("Do not specify the ONLY keyword, or use TRUNCATE ONLY on the partitions directly."));
     }
-    if rel.namespace == builtin::PG_CATALOG_NAMESPACE || rel.namespace == builtin::INFORMATION_SCHEMA_NAMESPACE {
+    // PG truncate_check_rel: `IsSystemRelation` is the catalog OID range. A user table moved into pg_catalog is not one.
+    if rel.oid < pgarbor_common::FIRST_NORMAL_OID || rel.namespace == builtin::INFORMATION_SCHEMA_NAMESPACE {
         return Err(errors::system_catalog_permission(&q.name));
     }
     Ok(oid)

@@ -197,7 +197,9 @@ fn resolve_table<'a>(b: &mut Binder<'a>, n: &ObjectName) -> Result<&'a Relation>
     let env: &'a CatalogEnv = b.env;
     // DefineIndex looks the table up without a parse location: no POSITION field.
     let rel = env.resolve_relation(qn.schema_str(), &qn.name)?;
-    if rel.oid < FIRST_NORMAL_OID || rel.namespace == builtin::PG_CATALOG_NAMESPACE || rel.namespace == builtin::PG_TOAST_NAMESPACE {
+    // PG DefineIndex: `IsSystemRelation` is the catalog OID range or a TOAST relation. A user table moved into
+    // pg_catalog keeps its normal OID and stays indexable.
+    if rel.oid < FIRST_NORMAL_OID || rel.namespace == builtin::PG_TOAST_NAMESPACE {
         return Err(at(catalog_errors::system_catalog_permission(&rel.name), qn.pos));
     }
     if !matches!(rel.kind, RelKind::Table | RelKind::MatView | RelKind::PartitionedTable) {

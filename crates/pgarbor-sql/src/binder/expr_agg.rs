@@ -328,11 +328,13 @@ pub fn bind_aggregate(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, arg
         scan_expr(e, 0, &mut scan);
     }
     let level = scan.min_level.unwrap_or(0);
-    let owner = b
-        .scopes
-        .len()
-        .checked_sub(1 + level as usize)
-        .ok_or_else(|| PgError::internal("aggregate level exceeds the open query scopes"))?;
+    let owner = match b.scopes.len().checked_sub(1 + level as usize) {
+        Some(owner) => owner,
+        // No query level is open (a partition bound binds outside any FROM scope). Only a call that
+        // references no column can be here, and its own clause decides whether it is allowed.
+        None if level == 0 && !ec.aggs_ok => return Err(diag::agg_not_allowed(ec.clause, pos)),
+        None => return Err(PgError::internal("aggregate level exceeds the open query scopes")),
+    };
     if scan.agg_levels.contains(&level) {
         return Err(diag::nested_aggregate(nested_position(b, owner, pos)));
     }

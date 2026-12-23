@@ -978,6 +978,10 @@ fn bind_column_def(b: &mut Binder, cd: &ColumnDef, ev: &Evolving) -> Result<Boun
                                 ),
                             ));
                     }
+                    // heap.c CheckAttributeType with CHKATYPE_IS_VIRTUAL: a VIRTUAL column needs a plain type.
+                    if !matches!(generation_expr_mode, Some(GeneratedExpressionMode::Stored)) {
+                        super::ddl_table::check_virtual_generated_type(b.env, &name, type_id.oid)?;
+                    }
                     let oid = ev.oid;
                     let ty = type_id;
                     let col_names = |attnum: i16| scope_col_name(&base_cols, attnum);

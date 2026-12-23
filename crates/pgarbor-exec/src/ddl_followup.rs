@@ -214,13 +214,25 @@ fn run_one(ex: &mut Executor, fu: &FollowUp) -> Result<()> {
                 PgError::internal(format!("attnum {attnum} of relation {table} does not exist"))
             })?;
             let slot = slot_index(*attnum)?;
+            // A VIRTUAL generated column stores no value: its NULL-ness is that of its expression.
+            let virtual_expr = if col.generated == Some(pgarbor_catalog::model::GeneratedKind::Virtual) {
+                let expr = td.virtual_not_null.iter().find(|(s, _)| *s == slot).map(|(_, e)| e);
+                Some(expr.ok_or_else(|| {
+                    PgError::internal(format!("virtual column {attnum} of relation {table} has no generation expression"))
+                })?)
+            } else {
+                None
+            };
             let mut cursor = HeapCursor::new(*table);
             let mut counter: u32 = 0;
             while let Some((_rowid, row)) = cursor.next(ex, &td, None)? {
                 ex.tick(&mut counter)?;
-                let is_null = match row.get(slot) {
-                    Some(d) => d.is_null(),
-                    None => true,
+                let is_null = match virtual_expr {
+                    Some(expr) => eval::eval(ex, expr, &row)?.is_null(),
+                    None => match row.get(slot) {
+                        Some(d) => d.is_null(),
+                        None => true,
+                    },
                 };
                 if is_null {
                     return Err(error::column_contains_nulls(&td.schema, &td.name, &col.name));
@@ -364,7 +376,7 @@ fn rewrite_table_in(ex: &mut Executor, table: Oid, rewrites: &[ColumnRewrite]) -
                 set_slot(&mut new_row, *attnum, v)?;
             }
         }
-        constraints::check_not_null(ex, &td, &new_row)?;
+        constraints::check_not_null_on_rewrite(ex, &td, &new_row)?;
         // PostgreSQL tablecmds.c (ATRewriteTable) reports CHECK failures on existing rows.
         for check in &td.checks {
             if eval::eval_bool3(ex, &check.expr, &new_row)? == Some(false) {
