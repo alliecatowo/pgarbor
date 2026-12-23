@@ -196,7 +196,9 @@ fn changed_parts(old: &CatalogObject, new: &CatalogObject, members: &mut Vec<Oid
             let before = crate::txn::parents(old);
             for p in crate::txn::parents(new) {
                 members.push(p);
-                note(p, !before.contains(&p));
+                // DETACH .. CONCURRENTLY marks the row of the partition edge.
+                let marked = old.detach_pending != new.detach_pending && new.partition_of.as_ref().is_some_and(|(q, _)| *q == p);
+                note(p, !before.contains(&p) || marked);
             }
             note(VIEW_RULE, old.view.as_ref().map(|v| &v.query) != new.view.as_ref().map(|v| &v.query));
             let foreign = |r: &Relation| r.foreign.as_ref().map(|f| (f.server, f.options.clone()));
