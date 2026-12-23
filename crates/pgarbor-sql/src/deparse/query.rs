@@ -2054,12 +2054,15 @@ fn without_search_cycle(bq: &BoundQuery, spec: &SearchCycle) -> Result<WrittenCt
     let added = usize::from(spec.search.is_some()) + 2 * usize::from(spec.cycle.is_some());
     let mut mark_values = None;
     if spec.cycle.is_some() {
-        // The recursive wrapper ends `..., CASE .. THEN to ELSE default END AS mark, path`.
+        // The recursive wrapper ends `..., CASE .. THEN to ELSE default END AS mark, path`, where each of the
+        // two is `CASE WHEN .. THEN default ELSE to END`, which gives the values their common type.
         let QueryBody::Select(sel) = &set.right.body else { return Err(shape()) };
         let mark = sel.target_list.len().checked_sub(2).and_then(|i| sel.target_list.get(i));
         let Some(ExprKind::Case(case)) = mark.map(|t| &t.expr.kind) else { return Err(shape()) };
         let (Some(arm), Some(default)) = (case.arms.first(), &case.default) else { return Err(shape()) };
-        mark_values = Some((arm.result.clone(), (**default).clone()));
+        let (ExprKind::Case(to), ExprKind::Case(default)) = (&arm.result.kind, &default.kind) else { return Err(shape()) };
+        let (Some(to), Some(default)) = (&to.default, default.arms.first()) else { return Err(shape()) };
+        mark_values = Some(((**to).clone(), default.result.clone()));
     }
     let left = term(&set.left)?.clone();
     let mut right = term(&set.right)?.clone();
