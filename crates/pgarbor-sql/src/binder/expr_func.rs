@@ -335,6 +335,7 @@ pub fn bind_function_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<B
         }
         Err(e) => return Err(misplaced_order_by(variadic_array_error(b, e, f), f)),
     };
+    reject_internal_signature(b, &resolved, pos)?;
 
     // PG `assign_collations_walker`: the arguments of one call merge their collations, and two
     // different explicit collations conflict (42P21). Ordered-set aggregates (WITHIN GROUP) merge
@@ -412,6 +413,27 @@ pub fn bind_function_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<B
     }
 }
 
+/// PG `ParseFuncOrColumn`: a function that takes or returns type `internal` cannot be called from
+/// SQL. Checked on the resolved signature, after the polymorphic types are known.
+fn reject_internal_signature(b: &Binder, resolved: &ResolvedFunc, pos: Option<u32>) -> Result<()> {
+    let refuse = |what: &str| {
+        Err(diag::with_position(
+            PgError::new(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                format!("functions {what} type \"internal\" cannot be called explicitly"),
+            ),
+            pos,
+        ))
+    };
+    if declared_arg_types(b, resolved.oid)?.contains(&oids::INTERNAL) {
+        return refuse("accepting");
+    }
+    if resolved.ret.oid == oids::INTERNAL {
+        return refuse("returning");
+    }
+    Ok(())
+}
+
 /// Resolve and build a plain (non-aggregate) call from already bound arguments:
 /// `resolve_function` + [`build_call`]. `arg_names[i]` is the named-notation name of argument i.
 /// `variadic_kw` = call used `VARIADIC`. Aggregates/windows must not come through here.
@@ -433,6 +455,7 @@ pub fn resolve_and_build_call(
     // PG names a function it cannot resolve the way the call did, schema included.
     let shown = schema.map_or_else(|| name.to_string(), |s| format!("{s}.{name}"));
     let resolved = resolve_with(b, &cands, &shown, arg_oids.clone(), arg_names, variadic_kw, pos)?;
+    reject_internal_signature(b, &resolved, pos)?;
     match resolved.kind {
         ProcKind::Function => {}
         ProcKind::Aggregate => return Err(diag::agg_not_allowed(ec.clause, pos)),
