@@ -52,7 +52,8 @@ pub(crate) fn paths(st: &mut PlannerState, lp: &LogicalPlan, goal: Goal) -> Resu
         LogicalNode::Distinct(d) => crate::sort_limit::distinct_paths(st, d, goal),
         LogicalNode::SetOp(s) => crate::setop::setop_paths(st, s, goal),
         LogicalNode::LockRows(l) => {
-            let input = paths(st, &l.input, goal)?;
+            // A row that is skipped does not count for a `LIMIT` above, so the input may not stop at its count.
+            let input = paths(st, &l.input, Goal { kept: None, ..goal })?;
             input.map(|path| {
                 let l = l.clone();
                 let cost = Cost { total: path.cost.total + cost::CPU_TUPLE_COST * path.rows, ..path.cost };
