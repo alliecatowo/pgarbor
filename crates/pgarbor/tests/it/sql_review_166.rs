@@ -1199,3 +1199,20 @@ fn column_definitions_inside_rows_from_take_no_alias_name() {
     let got=rows(&mut s,"SELECT * FROM ROWS FROM (generate_series(1,1), generate_series(2,2)), json_to_record('{\"c\":3}') AS (c int)");
     assert_eq!(got,vec![vec![Datum::Int4(1),Datum::Int4(2),Datum::Int4(3)]]);
 }
+
+/// A comma inside `[..]` separates array elements, not FROM items. Results from PostgreSQL 18.6.
+#[test]
+fn array_commas_in_a_join_condition_start_no_from_item() {
+    let db = pgarbor::Database::in_memory().unwrap();
+    let mut s = crate::support::session(&db, "main");
+    let one = pgarbor::Datum::Int4(1);
+    let from = "SELECT * FROM (VALUES (1)) AS t(x) JOIN (VALUES (1)) AS u(x) ON";
+    assert_eq!(
+        crate::support::rows(&mut s, &format!("{from} ARRAY[t.x, CAST(2 AS integer)] = ARRAY[u.x, 2]")),
+        vec![vec![one.clone(), one.clone()]]
+    );
+    assert_eq!(
+        crate::support::rows(&mut s, &format!("{from} (ARRAY[t.x, COALESCE(NULL, 2)])[2] = 2, CAST(7 AS int) AS v")),
+        vec![vec![one.clone(), one, pgarbor::Datum::Int4(7)]]
+    );
+}
