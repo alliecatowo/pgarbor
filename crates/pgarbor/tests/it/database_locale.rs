@@ -201,3 +201,25 @@ fn text_is_in_the_order_of_the_bytes_of_the_encoding() {
     let some = "SELECT string_agg(a, ' ') FROM (SELECT a FROM t WHERE a > '\u{141}' ORDER BY a) x";
     assert_eq!(text(&mut own, some), "\u{105} \u{e1}");
 }
+
+/// PG `t_isalnum` asks the C library, so the database's `LC_CTYPE` says what a word of `pg_trgm` is, whatever
+/// the provider of the default collation.
+#[test]
+fn pg_trgm_takes_its_words_from_lc_ctype() {
+    let db = Database::in_memory().unwrap();
+    let mut main = session(&db, "main");
+    let ascii = "{}|{\"  a\",\"  b\",\" a \",\" b \"}";
+    let unicode = "{0xe69b54,0xe82c48}|{0xa4f43b,\"  a\",\"  b\",\" b \",0x25e202}";
+    let databases = [
+        ("icu_c", "LOCALE_PROVIDER icu ICU_LOCALE 'und' LOCALE 'C'", ascii),
+        ("icu_latin1", "ENCODING 'LATIN1' LOCALE_PROVIDER icu ICU_LOCALE 'und' LOCALE 'C'", ascii),
+        ("builtin_c", "LOCALE_PROVIDER builtin BUILTIN_LOCALE 'C' LC_COLLATE 'C' LC_CTYPE 'C.utf8'", unicode),
+    ];
+    for (name, options, expected) in databases {
+        execute(&mut main, &format!("CREATE DATABASE {name} TEMPLATE template0 {options}"));
+        let mut s = connect(&db, name);
+        execute(&mut s, "CREATE EXTENSION pg_trgm");
+        let got = text(&mut s, "SELECT concat_ws('|', show_trgm('\u{e9}'), show_trgm('a\u{e9} b'))");
+        assert_eq!(got, expected, "{name}");
+    }
+}
