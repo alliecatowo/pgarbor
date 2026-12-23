@@ -109,3 +109,21 @@ fn rows_beyond_work_mem_are_gathered_in_order() {
         assert_eq!(&text(s, query), expected, "{query}");
     }
 }
+
+#[test]
+fn a_worker_runs_an_exception_block() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TABLE t(a int)");
+    execute(s, "INSERT INTO t SELECT g FROM generate_series(1, 5000) g");
+    execute(s, "ANALYZE t");
+    execute(
+        s,
+        "CREATE FUNCTION ex(x int) RETURNS int LANGUAGE plpgsql PARALLEL SAFE AS \
+         'BEGIN RETURN 10 / (x % 100); EXCEPTION WHEN division_by_zero THEN RETURN 0; END'",
+    );
+    parallel(s);
+    assert!(text(s, "EXPLAIN (COSTS OFF) SELECT sum(ex(a)) FROM t").contains("Gather"));
+    assert_eq!(text(s, "SELECT sum(ex(a)) FROM t"), "[[Int8(1350)]]");
+}

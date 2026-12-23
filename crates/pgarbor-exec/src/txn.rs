@@ -1220,6 +1220,16 @@ impl ExecTxn for Reader<'_> {
         }
         self.txn().check_interrupts().inspect_err(|_| self.stop.store(true, Ordering::Relaxed))
     }
+    // A worker writes nothing, so a subtransaction of its own has nothing to keep or undo.
+    fn subxact_begin(&mut self) -> Result<usize> {
+        Ok(0)
+    }
+    fn subxact_release(&mut self, _token: usize) -> Result<()> {
+        Ok(())
+    }
+    fn subxact_rollback(&mut self, _token: usize) -> Result<()> {
+        Ok(())
+    }
 
     fn alloc_rowids(&mut self, _relid: RelId, _n: u64) -> Result<Range<u64>> {
         Err(read_only_worker())
