@@ -21,6 +21,8 @@ fn sess(id: i32) -> Arc<SessionShared> {
         application_name: Mutex::new(String::new()),
         client_addr: None,
         client_port: None,
+        server_addr: None,
+        server_port: None,
         backend_start_ms: 0,
         cancel_key: vec![0; 4],
         interrupts: Interrupts::new(),

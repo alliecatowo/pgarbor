@@ -8,6 +8,9 @@
 //! itself is fetched by rowid. ON-DISK FORMAT: frozen at v1; changing it requires an index rebuild and
 //! an amendment.
 //!
+//! Some types do keep every value apart ([`reproduces`]), and [`decode_value`] reads those back for an
+//! index-only scan. An entry stores the values of all other columns beside its key.
+//!
 //! Byte format, per column (tags are never inverted):
 //! - NULL: one byte `0x00` if `nulls_first` else `0xFF`.
 //! - non-NULL: one byte `0x80`, then BODY; if `desc`, every byte of BODY is bitwise inverted (`!b`).
@@ -203,6 +206,99 @@ const TAG_VALUE: u8 = 0x80;
 const SIGN32: u32 = 0x8000_0000;
 const SIGN64: u64 = 0x8000_0000_0000_0000;
 const SIGN128: u128 = 1u128 << 127;
+
+/// Whether the key of every value of `col` leads back to exactly that value ([`decode_value`]). Not so for
+/// types with equal values that differ (`1.0` and `1.00`), nor for text under a collation of its own.
+pub fn reproduces(env: &dyn TypeEnv, col: &KeyColumn) -> bool {
+    col.collation == 0
+        && matches!(
+            registry::base_type(env, col.ty.oid),
+            oids::BOOL
+                | oids::INT2
+                | oids::INT4
+                | oids::INT8
+                | oids::OID
+                | oids::CHAR
+                | oids::TEXT
+                | oids::VARCHAR
+                | oids::NAME
+                | oids::BYTEA
+                | oids::UUID
+                | oids::DATE
+                | oids::TIME
+                | oids::TIMESTAMP
+                | oids::TIMESTAMPTZ
+        )
+}
+
+/// Read back the value of one column that [`reproduces`] its values from the front of `key`, and move `key`
+/// past it. XX001 for bytes [`encode_value`] does not write.
+pub fn decode_value(env: &dyn TypeEnv, col: &KeyColumn, key: &mut &[u8]) -> Result<Datum> {
+    let flip = if col.desc { 0xFF } else { 0 };
+    let null = if col.nulls_first { TAG_NULL_FIRST } else { TAG_NULL_LAST };
+    let [tag] = take(key, 0)?;
+    if tag == null {
+        return Ok(Datum::Null);
+    }
+    if tag != TAG_VALUE {
+        return Err(invalid_key());
+    }
+    let int4 = |b: [u8; 4]| (u32::from_be_bytes(b) ^ SIGN32) as i32;
+    let int8 = |b: [u8; 8]| (u64::from_be_bytes(b) ^ SIGN64) as i64;
+    Ok(match registry::base_type(env, col.ty.oid) {
+        oids::BOOL => match take(key, flip)? {
+            [0] => Datum::Bool(false),
+            [1] => Datum::Bool(true),
+            _ => return Err(invalid_key()),
+        },
+        oids::INT2 => Datum::Int2((u16::from_be_bytes(take(key, flip)?) ^ 0x8000) as i16),
+        oids::INT4 => Datum::Int4(int4(take(key, flip)?)),
+        oids::INT8 => Datum::Int8(int8(take(key, flip)?)),
+        oids::OID => Datum::Oid(u32::from_be_bytes(take(key, flip)?)),
+        oids::CHAR => {
+            let [byte] = take(key, flip)?;
+            Datum::Char(byte)
+        }
+        oids::TEXT | oids::VARCHAR | oids::NAME => {
+            Datum::Text(String::from_utf8(take_bytes(key, flip)?).map_err(|_| invalid_key())?)
+        }
+        oids::BYTEA => Datum::Bytea(take_bytes(key, flip)?),
+        oids::UUID => Datum::Uuid(take(key, flip)?),
+        oids::DATE => Datum::Date(int4(take(key, flip)?)),
+        oids::TIME => Datum::Time(int8(take(key, flip)?)),
+        oids::TIMESTAMP => Datum::Timestamp(int8(take(key, flip)?)),
+        oids::TIMESTAMPTZ => Datum::TimestampTz(int8(take(key, flip)?)),
+        other => return Err(PgError::internal(format!("index keys of type {other} do not lead back to their values"))),
+    })
+}
+
+fn invalid_key() -> PgError {
+    PgError::corruption("invalid key of an index entry")
+}
+
+/// The next `N` bytes of `key`, each combined with `flip`.
+fn take<const N: usize>(key: &mut &[u8], flip: u8) -> Result<[u8; N]> {
+    let (head, rest) = key.split_first_chunk::<N>().ok_or_else(invalid_key)?;
+    *key = rest;
+    Ok(head.map(|b| b ^ flip))
+}
+
+/// The byte string [`put_bytes`] wrote.
+fn take_bytes(key: &mut &[u8], flip: u8) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let [byte] = take(key, flip)?;
+        if byte != 0 {
+            out.push(byte);
+            continue;
+        }
+        match take(key, flip)? {
+            [0xFF] => out.push(0),
+            [0x01] => return Ok(out),
+            _ => return Err(invalid_key()),
+        }
+    }
+}
 
 #[inline]
 fn put_i16(out: &mut Vec<u8>, v: i16) {
@@ -837,6 +933,51 @@ mod tests {
         let encs: Vec<Vec<u8>> = vals.iter().map(|s| enc(TypeId::NUMERIC, &mk(s), false, false)).collect();
         for w in encs.windows(2) {
             assert!(w[0] < w[1]);
+        }
+    }
+
+    #[test]
+    fn reproducing_columns_read_their_values_back() {
+        let values = [
+            (oids::BOOL, vec![Datum::Bool(true), Datum::Bool(false)]),
+            (oids::INT2, vec![Datum::Int2(i16::MIN), Datum::Int2(-1), Datum::Int2(i16::MAX)]),
+            (oids::INT4, vec![Datum::Int4(i32::MIN), Datum::Int4(0), Datum::Int4(7)]),
+            (oids::INT8, vec![Datum::Int8(i64::MIN), Datum::Int8(-9), Datum::Int8(i64::MAX)]),
+            (oids::OID, vec![Datum::Oid(0), Datum::Oid(u32::MAX)]),
+            (oids::CHAR, vec![Datum::Char(0), Datum::Char(255)]),
+            (oids::TEXT, vec![Datum::Text(String::new()), Datum::Text("a\u{0}b".into()), Datum::Text("\u{ff}z ".into())]),
+            (oids::BYTEA, vec![Datum::Bytea(vec![0, 1, 0xFF, 0]), Datum::Bytea(Vec::new())]),
+            (oids::UUID, vec![Datum::Uuid([0xA5; 16])]),
+            (oids::DATE, vec![Datum::Date(-1), Datum::Date(i32::MAX)]),
+            (oids::TIME, vec![Datum::Time(86_400_000_000)]),
+            (oids::TIMESTAMP, vec![Datum::Timestamp(-5)]),
+            (oids::TIMESTAMPTZ, vec![Datum::TimestampTz(5)]),
+        ];
+        for (oid, datums) in values {
+            for (desc, nulls_first) in [(false, false), (true, true), (true, false), (false, true)] {
+                let col = KeyColumn { ty: TypeId::of(oid), desc, nulls_first, collation: 0 };
+                assert!(reproduces(env(), &col));
+                for value in datums.iter().chain([&Datum::Null]) {
+                    let mut key = enc(col.ty, value, desc, nulls_first);
+                    key.push(0x5A);
+                    let mut rest = key.as_slice();
+                    assert_eq!(&decode_value(env(), &col, &mut rest).unwrap(), value);
+                    assert_eq!(rest, [0x5A], "{oid} {value:?}");
+                }
+            }
+        }
+        for oid in [oids::NUMERIC, oids::FLOAT8, oids::BPCHAR, oids::INTERVAL, oids::JSONB, oids::TIMETZ] {
+            assert!(!reproduces(env(), &KeyColumn::asc(TypeId::of(oid))));
+        }
+        assert!(!reproduces(env(), &KeyColumn::asc(TypeId::of(oids::TEXT)).collated(16500)));
+    }
+
+    #[test]
+    fn a_damaged_key_is_reported() {
+        let col = KeyColumn::asc(TypeId::of(oids::INT4));
+        for bytes in [&[][..], &[0x80, 1, 2][..], &[0x33, 0, 0, 0, 0][..]] {
+            let mut rest = bytes;
+            assert_eq!(decode_value(env(), &col, &mut rest).unwrap_err().sqlstate, SqlState::DATA_CORRUPTED);
         }
     }
 

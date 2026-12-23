@@ -68,7 +68,8 @@ use crate::build::BuildCtx;
 use crate::error;
 use crate::eval::{eval, eval_exprs, eval_opt_qual, eval_qual};
 use crate::exec_session::ExecSessionInfo;
-use crate::index_key::{entry_value, interval_for_bounds, rowid_of_entry_value, KeyInterval};
+use crate::heap_space::Visibility;
+use crate::index_key::{self, entry_value, interval_for_bounds, rowid_of_entry_value, KeyInterval};
 use crate::index_method::compared;
 use crate::perm;
 use crate::rowstore::{self, HeapCursor, SCAN_BATCH};
@@ -451,6 +452,11 @@ struct IndexScanSource {
     /// System columns after the identity slot ([`crate::rowver`]).
     system: Vec<i16>,
     needed: Option<Vec<bool>>,
+    /// Position in `td.indexes` of the index whose entries give the rows of an index-only scan.
+    entries: Option<usize>,
+    /// Counts the rows PostgreSQL would fetch from the heap (EXPLAIN ANALYZE of an index-only scan).
+    visibility: Option<Visibility>,
+    heap_fetches: u64,
 
     // ---- state of one pass (reset by `rescan`) ----
     started: bool,
@@ -619,6 +625,31 @@ impl IndexScanSource {
     }
 }
 
+impl IndexScanSource {
+    /// The row an index-only scan makes of the entry `(key, value)` of row `rowid`. `None` when the row has to
+    /// be fetched: for any other scan, and for an entry written without its stored columns.
+    ///
+    /// The entries come from the same snapshot as the rows, with the transaction's own writes, so an entry is
+    /// there exactly when its row is visible. The row counts as read, as in PostgreSQL, which locks its page
+    /// for a serializable transaction.
+    fn row_of_entry(&mut self, ex: &mut Executor, rowid: u64, key: &[u8], value: &[u8]) -> Result<Option<Row>> {
+        let Some(idx) = self.entries.and_then(|i| self.td.indexes.get(i)) else { return Ok(None) };
+        if ex.cx.se.options.collect_stats {
+            let visibility = match self.visibility.take() {
+                Some(v) => v,
+                None => Visibility::of(ex, &self.td)?,
+            };
+            self.heap_fetches += u64::from(!visibility.covers(rowid));
+            self.visibility = Some(visibility);
+        }
+        let row = index_key::entry_row(&ex.cx.se.env, idx, key, value, self.td.ncols())?;
+        if row.is_some() {
+            ex.cx.txn.note_read(&rowstore::row_key(self.td.oid, rowid))?;
+        }
+        Ok(row)
+    }
+}
+
 impl RowSource for IndexScanSource {
     fn positions(&self, out: &mut Vec<RowPosition>) {
         out.push(RowPosition { table: self.td.oid, rowid: self.last, locked: false });
@@ -637,7 +668,7 @@ impl RowSource for IndexScanSource {
         }
         loop {
             ex.tick(&mut self.counter)?;
-            let (_key, value) = match self.next_entry(ex)? {
+            let (key, value) = match self.next_entry(ex)? {
                 Some(entry) => entry,
                 None => {
                     self.last = None;
@@ -646,14 +677,19 @@ impl RowSource for IndexScanSource {
                 }
             };
             let rowid = rowid_of_entry_value(&value)?;
-            let (version, mut row) = match rowstore::get_row_for_query(ex, &self.td, rowid)? {
-                Some(r) => r,
-                None => continue, // stale index entry
+            let row = match self.row_of_entry(ex, rowid, &key, &value)? {
+                Some(row) => row,
+                None => match rowstore::get_row_for_query(ex, &self.td, rowid)? {
+                    Some((version, mut row)) => {
+                        if self.with_rowid {
+                            row.push(tid::from_rowid(rowid)?);
+                        }
+                        ex.push_system_columns(&mut row, self.td.oid, &version, &self.system)?;
+                        row
+                    }
+                    None => continue, // stale index entry
+                },
             };
-            if self.with_rowid {
-                row.push(tid::from_rowid(rowid)?);
-            }
-            ex.push_system_columns(&mut row, self.td.oid, &version, &self.system)?;
             let mut keep = true;
             if self.recheck {
                 for cond in &self.index_cond {
@@ -679,6 +715,7 @@ impl RowSource for IndexScanSource {
         ScanCounters {
             index_searches: Some(self.searches),
             removed_by_recheck: (!self.index_cond.is_empty()).then_some(self.rechecked),
+            heap_fetches: self.entries.map(|_| self.heap_fetches),
             ..ScanCounters::default()
         }
     }
@@ -719,6 +756,7 @@ impl RowidSource {
             with_rowid: false,
             system: Vec::new(),
             needed: vec![false; table.ncols as usize],
+            index_only: None,
         };
         index_scan_source(&scan, b).map(RowidSource)
     }
@@ -764,6 +802,15 @@ fn index_scan_source(n: &IndexScan, b: &mut BuildCtx) -> Result<IndexScanSource>
             n.index.name, nused, nkeys
         )));
     }
+    let entries = match &n.index_only {
+        Some(_) if n.with_rowid || !n.system.is_empty() => {
+            return Err(PgError::internal("an index-only scan has no row versions"));
+        }
+        Some(_) => Some(td.indexes.iter().position(|i| i.oid == n.index.oid).ok_or_else(|| {
+            PgError::internal(format!("cache lookup failed for index {}", n.index.oid))
+        })?),
+        None => None,
+    };
     let key_cols: Vec<KeyColumn> = n
         .index
         .keys
@@ -787,6 +834,9 @@ fn index_scan_source(n: &IndexScan, b: &mut BuildCtx) -> Result<IndexScanSource>
         with_rowid: n.with_rowid,
         system: n.system.clone(),
         needed: needed_mask(&n.needed),
+        entries,
+        visibility: None,
+        heap_fetches: 0,
         started: false,
         locked: false,
         done: false,

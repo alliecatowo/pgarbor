@@ -57,6 +57,11 @@ pub(crate) fn mask(sql: &str, src: &SourceMap, warn: bool, warnings: &mut Vec<Pg
                 }
                 if word.eq_ignore_ascii_case(b"e") {
                     i = escape_string_end(b, i);
+                    // Continuations of an `E''` string keep its escape rules.
+                    while let Some(next) = continuation(b, i) {
+                        i = escape_string_end(b, next);
+                        mask_pairs(b, next, i.saturating_sub(1), &mut out);
+                    }
                 } else if word.eq_ignore_ascii_case(b"n") {
                     i = literal(sql, src, start, i, true, warn, warnings, &mut out, &mut values)?;
                 } else if word.eq_ignore_ascii_case(b"b") || word.eq_ignore_ascii_case(b"x") {
@@ -68,6 +73,54 @@ pub(crate) fn mask(sql: &str, src: &SourceMap, warn: bool, warnings: &mut Vec<Pg
     }
     let text = String::from_utf8(out).map_err(|_| PgError::internal("masked query text is not UTF-8"))?;
     Ok(Masked { text, values })
+}
+
+/// `backslash_quote = off` (PG `scan.l`, `xequote`): `\'` is refused in an escape string, and in a
+/// plain literal when standard strings are off. The error points at the literal.
+pub(crate) fn forbid_backslash_quote(sql: &str, src: &SourceMap, standard_strings: bool) -> Result<()> {
+    let b = sql.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'-' if b.get(i + 1) == Some(&b'-') => i = line_end(b, i),
+            b'/' if b.get(i + 1) == Some(&b'*') => i = block_comment_end(b, i),
+            b'"' => i = plain_end(b, i),
+            b'$' => i = dollar_end(b, i),
+            b'\'' if standard_strings => i = plain_end(b, i),
+            b'\'' => i = checked_escape_end(b, src, i, i)?,
+            c if is_word_start(c) => {
+                let start = i;
+                while i < b.len() && (is_word_start(b[i]) || b[i].is_ascii_digit() || b[i] == b'$') {
+                    i += 1;
+                }
+                if b.get(i) == Some(&b'\'') && b[start..i].eq_ignore_ascii_case(b"e") {
+                    i = checked_escape_end(b, src, start, i)?;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    Ok(())
+}
+
+/// [`escape_string_end`] that refuses `\'`; `start` is where the literal's token begins.
+fn checked_escape_end(b: &[u8], src: &SourceMap, start: usize, open: usize) -> Result<usize> {
+    let end = escape_string_end(b, open);
+    let mut i = open + 1;
+    while i < end {
+        match b[i] {
+            b'\\' if b.get(i + 1) == Some(&b'\'') => {
+                let e = PgError::new(SqlState(*b"22P06"), "unsafe use of \\' in a string literal")
+                    .with_hint(
+                        "Use '' to write quotes in strings. \\' is insecure in client-only encodings.",
+                    );
+                return Err(diag::with_position(e, Some(src.pos_of_byte(start))));
+            }
+            b'\\' => i += 2,
+            _ => i += 1,
+        }
+    }
+    Ok(end)
 }
 
 /// One plain literal whose opening quote is at `quote`, with its continuations. Returns the byte
@@ -102,20 +155,7 @@ fn literal(
                 warnings.push(warning(body.as_bytes().get(slash + 1).copied(), position));
                 first = false;
             }
-            // Mask escape pairs, so an escaped backslash never takes the closing quote with it.
-            let mut k = quote + 1;
-            while k < body_end {
-                if b[k] != b'\\' {
-                    k += 1;
-                    continue;
-                }
-                out[k] = b'a';
-                if matches!(b.get(k + 1), Some(b'\'' | b'\\')) {
-                    out[k + 1] = b'a';
-                    k += 1;
-                }
-                k += 1;
-            }
+            mask_pairs(b, quote, body_end, out);
         }
         if closed {
             tokens.push(token);
@@ -136,6 +176,55 @@ fn literal(
             }
         }
     }
+}
+
+/// Mask the escape pairs of the literal body between `open` and `end`, so an escaped backslash
+/// never takes the closing quote with it.
+fn mask_pairs(b: &[u8], open: usize, end: usize, out: &mut [u8]) {
+    let mut k = open + 1;
+    while k < end {
+        if b[k] != b'\\' {
+            k += 1;
+            continue;
+        }
+        out[k] = b'a';
+        if matches!(b.get(k + 1), Some(b'\'' | b'\\')) {
+            out[k + 1] = b'a';
+            k += 1;
+        }
+        k += 1;
+    }
+}
+
+/// The text to tokenize under standard strings: the tokenizer reads a continuation of an `E''`
+/// string as a plain literal, so the escape pairs in it are masked. Values come from the source.
+pub(crate) fn mask_continued_escapes(sql: &str) -> Option<String> {
+    let b = sql.as_bytes();
+    let mut out = b.to_vec();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'-' if b.get(i + 1) == Some(&b'-') => i = line_end(b, i),
+            b'/' if b.get(i + 1) == Some(&b'*') => i = block_comment_end(b, i),
+            b'"' | b'\'' => i = plain_end(b, i),
+            b'$' => i = dollar_end(b, i),
+            c if is_word_start(c) => {
+                let start = i;
+                while i < b.len() && (is_word_start(b[i]) || b[i].is_ascii_digit() || b[i] == b'$') {
+                    i += 1;
+                }
+                if b[start..i].eq_ignore_ascii_case(b"e") && b.get(i) == Some(&b'\'') {
+                    i = escape_string_end(b, i);
+                    while let Some(next) = continuation(b, i) {
+                        i = escape_string_end(b, next);
+                        mask_pairs(b, next, i.saturating_sub(1), &mut out);
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    (out != b).then(|| String::from_utf8(out).ok()).flatten()
 }
 
 fn warning(escaped: Option<u8>, position: u32) -> PgError {
@@ -192,7 +281,7 @@ fn plain_end(b: &[u8], open: usize) -> usize {
 }
 
 /// The byte after the escape string whose opening quote is at `open`.
-fn escape_string_end(b: &[u8], open: usize) -> usize {
+pub(crate) fn escape_string_end(b: &[u8], open: usize) -> usize {
     let mut i = open + 1;
     while i < b.len() {
         match b[i] {
@@ -222,7 +311,7 @@ fn dollar_end(b: &[u8], open: usize) -> usize {
 
 /// The quote that continues a literal ending before `from`: whitespace and `--` comments holding
 /// at least one newline, then `'`.
-fn continuation(b: &[u8], from: usize) -> Option<usize> {
+pub(crate) fn continuation(b: &[u8], from: usize) -> Option<usize> {
     let (mut i, mut newline) = (from, false);
     while i < b.len() {
         match b[i] {

@@ -36,6 +36,7 @@ pub mod names;
 mod operator_cuts;
 pub mod parser;
 pub mod parser_extra;
+mod parser_from_expr;
 pub mod parser_hier;
 pub mod parser_returning;
 pub mod parser_sqljson;

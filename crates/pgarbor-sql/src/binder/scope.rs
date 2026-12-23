@@ -828,7 +828,7 @@ fn virtual_whole_row(item: &NsItem, rt: u32, ty: TypeId) -> BoundExpr {
         if c.dropped { BoundExpr::null(TypeId::TEXT) } else { c.expr.clone() }
     }).collect();
     let names = item.columns.iter().map(|c| c.name.clone()).collect();
-    let row = BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names })), ty);
+    let row = BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false })), ty);
     super::returning::null_unless_row(row, rt)
 }
 

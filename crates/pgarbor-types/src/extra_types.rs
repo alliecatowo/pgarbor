@@ -937,6 +937,8 @@ fn aclitem_in(ctx: &IoCtx, s: &str) -> Result<Datum> {
         i += 1;
     }
 
+    acl_require_role(ctx, &grantee)?;
+
     // Grantor. PG defaults a missing grantor to the bootstrap superuser with a WARNING; that name is
     // not known to this crate, so the input stays unimplemented rather than guessing it.
     let after_privs = skip_space(b, i);
@@ -953,6 +955,7 @@ fn aclitem_in(ctx: &IoCtx, s: &str) -> Result<Datum> {
     if grantor.is_empty() {
         return Err(PgError::new(SqlState::INVALID_TEXT_REPRESENTATION, "a name must follow the \"/\" sign"));
     }
+    acl_require_role(ctx, &grantor)?;
     if j < b.len() {
         return Err(PgError::new(SqlState::INVALID_TEXT_REPRESENTATION, "extra garbage at the end of the ACL specification"));
     }
@@ -974,6 +977,14 @@ fn aclitem_in(ctx: &IoCtx, s: &str) -> Result<Datum> {
     out.push('/');
     acl_put_value_role(&mut out, &grantor);
     Ok(Datum::Text(out))
+}
+
+/// PG `get_role_oid`: a role that [`acl_role_value`] left as a name was not found. PUBLIC is empty.
+fn acl_require_role(ctx: &IoCtx, role: &str) -> Result<()> {
+    if role.is_empty() || role.starts_with(ACL_ROLE_OID) || !ctx.env.knows_roles() {
+        return Ok(());
+    }
+    Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("role \"{role}\" does not exist")))
 }
 
 /// Append a role to a value: an OID form as is, a name quoted, PUBLIC (empty) as nothing.

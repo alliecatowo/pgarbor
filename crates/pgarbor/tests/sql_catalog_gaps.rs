@@ -1,0 +1,45 @@
+//! Catalog behaviour of detach, default ACLs, built-in operator classes, persistence and sticky flags.
+mod support;
+use pgarbor::Database;
+use pgarbor_types::Datum;
+use support::{execute, rows, session};
+
+fn text(s: &str) -> Datum {
+    Datum::Text(s.into())
+}
+
+#[test]
+fn concurrent_detach_keeps_the_bound_as_a_check() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE r (a int) PARTITION BY RANGE (a)");
+    execute(&mut s, "CREATE TABLE r1 PARTITION OF r FOR VALUES FROM (1) TO (10)");
+    execute(&mut s, "ALTER TABLE r DETACH PARTITION r1 CONCURRENTLY");
+    assert_eq!(
+        rows(&mut s, "SELECT count(*) FROM pg_constraint WHERE conrelid = 'r1'::regclass AND contype = 'c'"),
+        vec![vec![Datum::Int8(1)]]
+    );
+    assert_eq!(rows(&mut s, "SELECT relhassubclass FROM pg_class WHERE relname = 'r'"), vec![vec![Datum::Bool(true)]]);
+}
+
+#[test]
+fn default_acl_identity_builtin_rename_and_owned_sequences() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO public");
+    assert_eq!(
+        rows(&mut s, "SELECT (pg_identify_object('pg_default_acl'::regclass, oid, 0)).identity FROM pg_default_acl"),
+        vec![vec![text("for role postgres on tables")]]
+    );
+    execute(&mut s, "ALTER OPERATOR CLASS int4_ops USING btree RENAME TO zz");
+    assert_eq!(
+        rows(&mut s, "SELECT count(*) FROM pg_opclass WHERE opcname = 'zz'"),
+        vec![vec![Datum::Int8(1)]]
+    );
+    execute(&mut s, "CREATE TABLE t (a int GENERATED ALWAYS AS IDENTITY)");
+    execute(&mut s, "ALTER TABLE t SET UNLOGGED");
+    assert_eq!(
+        rows(&mut s, "SELECT count(*) FROM pg_class WHERE relname IN ('t', 't_a_seq') AND relpersistence = 'u'"),
+        vec![vec![Datum::Int8(2)]]
+    );
+}

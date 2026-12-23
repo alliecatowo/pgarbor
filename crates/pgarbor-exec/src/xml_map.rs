@@ -77,14 +77,8 @@ fn name_value(d: Option<&Datum>) -> Result<String> {
 
 /// PG's error for a statement that writes, run by a read-only SPI call.
 fn read_only_error(statement: &BoundStatement, sql: &str) -> PgError {
-    let command = match statement {
-        BoundStatement::Insert(_) => "INSERT",
-        BoundStatement::Update(_) => "UPDATE",
-        BoundStatement::Delete(_) => "DELETE",
-        BoundStatement::Merge(_) => "MERGE",
-        _ => return PgError::unimplemented(LEASE, "utility statements in XML mapping queries"),
-    };
-    not_in_read_only(command, sql)
+    let command = statement.tag();
+    not_in_read_only(&command, sql)
 }
 
 fn not_in_read_only(command: &str, sql: &str) -> PgError {

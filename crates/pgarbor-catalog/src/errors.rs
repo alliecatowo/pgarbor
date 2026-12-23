@@ -10,7 +10,7 @@
 //!   visible in the search path.
 //! - Notices are `PgError`s with severity Notice (SQLSTATE as shown by PG: `00000` for the
 //!   "does not exist, skipping" family, the duplicate-object code for "already exists, skipping").
-use pgarbor_common::{PgError, Severity, SqlState};
+use pgarbor_common::{Oid, PgError, Severity, SqlState};
 
 fn qualified(schema: Option<&str>, name: &str) -> String {
     match schema {
@@ -153,6 +153,16 @@ pub fn catalog_key_exists(table: &str, index: &str, detail: String) -> PgError {
 /// the `pg_namespace` row, so the clash surfaces at the unique index, not as 42P06.
 pub fn schema_name_committed_while_waiting(name: &str) -> PgError {
     catalog_key_exists("pg_namespace", "pg_namespace_nspname_index", format!("Key (nspname)=({name}) already exists."))
+}
+
+/// [`schema_name_committed_while_waiting`] for a name in `pg_type` (tables, views and types, which
+/// insert their type row first) or `pg_class` (sequences).
+pub fn object_name_committed_while_waiting(catalog: &str, prefix: &str, name: &str, namespace: Oid) -> PgError {
+    let constraint = format!("{catalog}_{prefix}name_nsp_index");
+    PgError::new(SqlState::UNIQUE_VIOLATION, format!("duplicate key value violates unique constraint \"{constraint}\""))
+        .with_detail(format!("Key ({prefix}name, {prefix}namespace)=({name}, {namespace}) already exists."))
+        .with_table("pg_catalog", catalog)
+        .with_constraint(&constraint)
 }
 
 /// NOTICE 42P06 `schema "s" already exists, skipping`.

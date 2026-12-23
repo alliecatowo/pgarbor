@@ -601,6 +601,7 @@ fn analyze_dml(
         recursive: false,
         materialized,
         ref_count: 0,
+        search_cycle: None,
     })
 }
 
@@ -625,6 +626,7 @@ fn finish_query(b: &mut Binder, i: usize, name: &str, bq: BoundQuery, recursive:
         recursive,
         materialized,
         ref_count: 0,
+        search_cycle: None,
     })
 }
 
@@ -763,7 +765,9 @@ fn analyze_recursive_union(
     check_recursive_clauses(&cte.query, def_pos)?;
     check_rt_context(&rt, name, self_pos)?;
     let bq = setop::bind_recursive_union(b, name, nr, rt, right, all)?;
-    finish_query(b, i, name, bq, true, materialized)
+    let mut bound = finish_query(b, i, name, bq, true, materialized)?;
+    bound.search_cycle = clauses.as_ref().map(|c| Box::new(c.bound()));
+    Ok(bound)
 }
 
 /// A record column of a recursive item keeps the shape of the non-recursive term only if the

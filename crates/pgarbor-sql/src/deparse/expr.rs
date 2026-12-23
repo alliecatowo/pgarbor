@@ -610,6 +610,10 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
             out.push_str("ROW(");
             expr_list(ctx, &r.args, out)?;
             out.push(')');
+            if r.explicit_cast {
+                out.push_str("::");
+                out.push_str(&type_display_name(ctx, TypeId::new(e.ty.oid, -1))?);
+            }
             Ok(())
         }
         ExprKind::FieldSelect(f) => {
@@ -821,13 +825,13 @@ fn bool_expr(ctx: &DeparseCtx, b: &BoolExpr, out: &mut String) -> Result<()> {
 }
 
 fn case_expr(ctx: &DeparseCtx, e: &BoundExpr, c: &CaseExpr, out: &mut String) -> Result<()> {
-    out.push_str("CASE");
+    let layout = super::query::CaseLayout::open(out);
     if let Some(arg) = &c.arg {
         out.push(' ');
         expr(ctx, arg, out)?;
     }
     for arm in &c.arms {
-        out.push_str(" WHEN ");
+        layout.branch(out, "WHEN");
         match (&c.arg, &arm.cond.kind) {
             // Simple form: the condition is `CaseTestValue = value`; print only the value.
             (Some(_), ExprKind::Op(op)) => match op.args.as_slice() {
@@ -839,12 +843,12 @@ fn case_expr(ctx: &DeparseCtx, e: &BoundExpr, c: &CaseExpr, out: &mut String) ->
         out.push_str(" THEN ");
         expr(ctx, &arm.result, out)?;
     }
-    out.push_str(" ELSE ");
+    layout.branch(out, "ELSE");
     match &c.default {
         Some(d) => expr(ctx, d, out)?,
         None => const_expr(ctx, &Datum::Null, e.ty, 0, out)?,
     }
-    out.push_str(" END");
+    layout.end(out);
     Ok(())
 }
 

@@ -509,3 +509,71 @@ fn pretty_rule_text_qualifies_a_shadowed_table() {
     let Datum::Text(def) = &def[0][0] else { panic!("expected text: {def:?}") };
     assert!(def.contains("ON INSERT TO s2.t"), "{def}");
 }
+
+#[test]
+fn a_rule_action_may_use_the_whole_old_or_new_row() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t (a int, b text)");
+    execute(&mut s, "CREATE TABLE lg (x text)");
+    execute(&mut s, "CREATE RULE r AS ON UPDATE TO t WHERE old.* IS DISTINCT FROM new.* DO ALSO INSERT INTO lg VALUES (old::text || new::text)");
+    let def = rows(&mut s, "SELECT pg_get_ruledef(oid) FROM pg_rewrite WHERE rulename = 'r'");
+    let Some(Datum::Text(def)) = def.first().and_then(|r| r.first()) else { panic!("no definition") };
+    assert!(def.contains("WHERE (old.* IS DISTINCT FROM new.*)"), "{def}");
+    assert!(def.contains("VALUES (((old.*)::text || (new.*)::text));"), "{def}");
+}
+
+#[test]
+fn search_and_cycle_work_in_a_view_and_with_a_wildcard_self_reference() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(
+        &mut s,
+        "CREATE VIEW v AS WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT t.n + 1 FROM t WHERE n < 3) \
+         SEARCH DEPTH FIRST BY n SET seq CYCLE n SET looped USING path SELECT n, looped FROM t",
+    );
+    assert_eq!(rows(&mut s, "SELECT n FROM v ORDER BY n").len(), 3);
+    let def = rows(&mut s, "SELECT pg_get_viewdef('v')");
+    let Some(Datum::Text(def)) = def.first().and_then(|r| r.first()) else { panic!("no definition") };
+    assert!(def.contains("SEARCH DEPTH FIRST BY n SET seq CYCLE n SET looped USING path"), "{def}");
+    assert_eq!(
+        rows(
+            &mut s,
+            "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT t.* FROM t WHERE n < 1) \
+             SEARCH BREADTH FIRST BY n SET seq SELECT n FROM t",
+        )
+        .len(),
+        1
+    );
+}
+
+#[test]
+fn a_case_nested_in_an_expression_breaks_its_lines_in_a_view_definition() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE VIEW c AS SELECT coalesce(CASE WHEN 1 > 0 THEN 1 END, 2) AS x");
+    let def = rows(&mut s, "SELECT pg_get_viewdef('c', true)");
+    let Some(Datum::Text(def)) = def.first().and_then(|r| r.first()) else { panic!("no definition") };
+    assert!(def.contains("CASE\n") && def.contains("END, 2) AS x"), "{def}");
+}
+
+#[test]
+fn a_rule_keeps_returning_aliases_that_nothing_reads() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t (a int)");
+    execute(&mut s, "CREATE VIEW v AS SELECT a FROM t");
+    execute(&mut s, "CREATE RULE r AS ON INSERT TO v DO INSTEAD INSERT INTO t VALUES (new.a) RETURNING WITH (OLD AS o, NEW AS n) a");
+    let def = rows(&mut s, "SELECT pg_get_ruledef(oid) FROM pg_rewrite WHERE rulename = 'r'");
+    let Some(Datum::Text(def)) = def.first().and_then(|r| r.first()) else { panic!("no definition") };
+    assert!(def.contains("WITH (OLD AS o, NEW AS n)"), "{def}");
+}
+
+#[test]
+fn backslash_quote_off_refuses_an_escaped_quote() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "SET backslash_quote = off");
+    let e = s.simple_query("SELECT E'a\\'b'").unwrap_err();
+    assert_eq!(e.message, "unsafe use of \\' in a string literal");
+}

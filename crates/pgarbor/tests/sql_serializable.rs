@@ -233,3 +233,22 @@ fn deferrable_wait_is_cancelled_by_statement_timeout() {
     run(&mut b, "ROLLBACK");
     run(&mut a, "COMMIT");
 }
+
+/// PostgreSQL locks the heap page of a row that an index-only scan returns without a visit.
+#[test]
+fn an_index_only_scan_reads_the_row() {
+    let (_db, mut a, mut b) = pair(DOCTORS);
+    run(&mut a, "VACUUM ANALYZE doctors");
+    for s in [&mut a, &mut b] {
+        run(s, "SET enable_seqscan = off; SET enable_bitmapscan = off");
+        let shown = s.simple_query("EXPLAIN (COSTS OFF) SELECT id FROM doctors WHERE id = 1").expect("explain");
+        assert!(format!("{shown:?}").contains("Index Only Scan"), "{shown:?}");
+        run(s, BEGIN);
+    }
+    run(&mut a, "SELECT id FROM doctors WHERE id = 1");
+    run(&mut b, "SELECT id FROM doctors WHERE id = 2");
+    run(&mut a, "UPDATE doctors SET on_call = false WHERE id = 2");
+    run(&mut b, "UPDATE doctors SET on_call = false WHERE id = 1");
+    run(&mut a, "COMMIT");
+    assert_eq!(state(&mut b, "COMMIT").as_deref(), Some("40001"));
+}

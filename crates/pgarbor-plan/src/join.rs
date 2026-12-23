@@ -437,6 +437,7 @@ fn finish_join(st: &PlannerState, j: &LogicalJoin, node: PlanNode, swapped: bool
     out.extend(j.right.out.iter().cloned());
     let mut exprs = j.left.vars.clone();
     exprs.extend(j.right.vars.iter().cloned());
+    index::name_unread(&mut exprs, &node.vars);
     // Physical children may carry slots the logical vars do not list (a DML target's rowid): use
     // the children's own layouts, left child first.
     if node.vars.len() > exprs.len() && node.vars.len() == node.out.len() {
@@ -444,7 +445,7 @@ fn finish_join(st: &PlannerState, j: &LogicalJoin, node: PlanNode, swapped: bool
         // its range entries) and the rest, keeping each side's physical order.
         let in_left = |v: &BoundExpr| {
             j.left.vars.contains(v)
-                || matches!(&v.kind, ExprKind::Column(c) if c.levels_up == 0 && c.attnum == crate::planner::ROWID_ATTNUM && j.left.rels.contains(&c.rt_index))
+                || matches!(&v.kind, ExprKind::Column(c) if c.levels_up == 0 && (c.attnum == crate::planner::ROWID_ATTNUM || index::is_unread(v)) && j.left.rels.contains(&c.rt_index))
         };
         let (mut lv, mut lo, mut rv, mut ro) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for (v, o) in node.vars.iter().zip(node.out.iter()) {
@@ -1051,7 +1052,6 @@ mod tests {
     use pgarbor_common::Oid;
     use pgarbor_sql::ir::OpRef;
     use pgarbor_types::catalog_data::Volatility;
-    use std::collections::HashMap;
 
     const INT4_EQ: Oid = 96;
     const INT4_LT: Oid = 97;
@@ -1071,7 +1071,7 @@ mod tests {
                 rt_index: rt,
                 source: ScanSource::OneRow,
                 quals: Vec::new(),
-                with_rowid: false, system: Vec::new(),
+                with_rowid: false, system: Vec::new(), reads: None,
             })),
             vars: Vec::new(),
             out: Vec::new(),
@@ -1097,7 +1097,7 @@ mod tests {
                 rt_index: rt,
                 source: ScanSource::Table { table, is_virtual: false },
                 quals: Vec::new(),
-                with_rowid: false, system: Vec::new(),
+                with_rowid: false, system: Vec::new(), reads: None,
             })),
             vars: (1..=ncols as i16).map(|a| col(rt, a)).collect(),
             out: (1..=ncols).map(|a| crate::plan::OutCol { name: format!("c{a}"), ty: TypeId::INT4 }).collect(),
@@ -1114,7 +1114,7 @@ mod tests {
             param_types: Vec::new(),
             param_values: None,
             options: PlanOptions::default(),
-            table_rows: HashMap::new(),
+            rows_written: None,
             notices: Default::default()
         };
         let st = PlannerState::new(&ctx);
@@ -1144,7 +1144,7 @@ mod tests {
             param_types: Vec::new(),
             param_values: None,
             options: PlanOptions::default(),
-            table_rows: HashMap::new(),
+            rows_written: None,
             notices: Default::default()
         };
         let st = PlannerState::new(&ctx);
@@ -1163,7 +1163,7 @@ mod tests {
             param_types: Vec::new(),
             param_values: None,
             options: PlanOptions::default(),
-            table_rows: HashMap::new(),
+            rows_written: None,
             notices: Default::default()
         };
         let mut st = PlannerState::new(&ctx);
@@ -1203,13 +1203,18 @@ mod tests {
     #[test]
     fn equi_join_builds_hash_on_smaller_side() -> Result<()> {
         let (env, oids) = testing::with_tables(&[("t1", &[("a", INT4), ("b", INT4)]), ("t2", &[("a", INT4), ("b", INT4)])])?;
-        let table_rows = HashMap::from([(oids[0], 1000.0), (oids[1], 10.0)]);
+        use pgarbor_catalog::model::stats::RowsWritten;
+        let large = oids[0];
+        let written = move |t: Oid| {
+            let rows = if t == large { 1_000_000 } else { 10 };
+            Ok(Some(RowsWritten { rows, versions: rows }))
+        };
         let ctx = PlanContext {
             env: &env,
             param_types: Vec::new(),
             param_values: None,
             options: PlanOptions::default(),
-            table_rows,
+            rows_written: Some(Box::new(written)),
             notices: Default::default()
         };
         let mut st = PlannerState::new(&ctx);
@@ -1243,7 +1248,7 @@ mod tests {
             param_types: Vec::new(),
             param_values: None,
             options: PlanOptions::default(),
-            table_rows: HashMap::new(),
+            rows_written: None,
             notices: Default::default()
         };
         let mut st = PlannerState::new(&ctx);

@@ -430,7 +430,6 @@ mod tests {
     use crate::context::{PlanContext, PlanOptions};
     use pgarbor_catalog::testing;
     use pgarbor_sql::ir::{BoundSelect, OutputColumn};
-    use std::collections::HashMap;
 
     fn empty_query() -> BoundQuery {
         BoundQuery {
@@ -447,6 +446,7 @@ mod tests {
 
     fn query_cte(ref_count: u32, materialized: Option<bool>) -> BoundCte {
         BoundCte {
+            search_cycle: None,
             name: "c".to_string(),
             columns: Vec::<OutputColumn>::new(),
             body: CteBody::Query(std::sync::Arc::new(empty_query())),
@@ -534,7 +534,7 @@ mod tests {
             param_types: Vec::new(),
             param_values: None,
             options: PlanOptions::default(),
-            table_rows: HashMap::new(),
+            rows_written: None,
             notices: Default::default()
         };
         let mut st = PlannerState::new(&ctx);
@@ -556,7 +556,7 @@ mod tests {
             param_types: Vec::new(),
             param_values: None,
             options: PlanOptions::default(),
-            table_rows: HashMap::new(),
+            rows_written: None,
             notices: Default::default()
         };
         let mut st = PlannerState::new(&ctx);

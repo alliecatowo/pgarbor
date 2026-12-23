@@ -95,10 +95,9 @@ pub struct IndexDesc {
     /// (`index_maint`, "Deferrable unique indexes").
     pub deferrable: bool,
     pub nulls_not_distinct: bool,
-    /// Key columns only (INCLUDE columns are not part of the key and not stored).
+    /// Key columns only (INCLUDE columns are not part of the key).
     pub keys: Vec<IdxKeyDesc>,
-    /// INCLUDE columns (plain table columns). Not stored in the entry, but PG counts their values
-    /// toward the index tuple size limit (`index_key::check_tuple_size`).
+    /// INCLUDE columns (plain table columns), stored beside the key of a btree entry (`index_key`).
     pub include: Vec<IdxKeyDesc>,
     /// `keycodec` description parallel to `keys` (`ty`, `desc`, `nulls_first`).
     pub key_cols: Vec<KeyColumn>,
@@ -747,7 +746,7 @@ fn bind_stored_text_as(
         None => Ok(bound),
         // The text leaves the implicit cast to the column type out; the casts recorded with it do not.
         Some((name, ty)) => {
-            let _casts = env.enter_stored_casts(&stored.casts);
+            let _casts = env.enter_stored_casts(&stored);
             coerce_assignment(&mut binder, &BoundArg::new(bound, None), name, ty)
         }
     }

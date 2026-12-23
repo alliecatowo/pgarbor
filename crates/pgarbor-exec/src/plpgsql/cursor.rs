@@ -141,6 +141,9 @@ impl Interp {
         portal.scroll = matches!(scroll, Some(true));
         portal.statement = text;
         portal.positions = Rc::new(cursors::CursorPositions(std::mem::take(&mut cx.stmt.positions)));
+        if portal.positions.locks_rows() {
+            portal.opened = cx.txn.open_read_view();
+        }
         cursors::open(pid(cx), txn, portal, true)
     }
 

@@ -27,6 +27,7 @@ use pgarbor_catalog::snapshot::{CatalogSnapshot, ClassRef};
 use pgarbor_common::kv::{KvIter, KvRead};
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
 use pgarbor_types::physical::{stored_row, HeapLayout};
+use pgarbor_types::geometry::Geo;
 use pgarbor_types::{Datum, TypeId};
 use pgarbor_core::{LockMode as CoreLockMode, WaitPolicy};
 use pgarbor_sql::ir::{BoundCall, BoundDo, BoundLock, LockMode, MaintenanceKind};
@@ -434,7 +435,7 @@ fn cluster_table(cx: &mut ExecContext, table: Oid, verbose: bool) -> Result<()> 
     Ok(())
 }
 
-/// Move the rows of `td` into the key order of its btree index `index`. Returns the number of rows and
+/// Move the rows of `td` into the order of its btree or point GiST index `index`. Returns the number of rows and
 /// the pages they filled before.
 fn reorder_rows(ex: &mut Executor, td: &tabledesc::TableDesc, index: Oid) -> Result<(usize, u32)> {
     let columns = stored_columns(td);
@@ -448,37 +449,22 @@ fn reorder_rows(ex: &mut Executor, td: &tabledesc::TableDesc, index: Oid) -> Res
         rows.insert(rowid, (version, row));
     }
     let found = (rows.len(), layout.pages());
-    let btree = td.index(index).filter(|i| i.method == IndexMethod::Btree);
-    let interval = match btree {
-        Some(idx) => index_key::interval_for_bounds(&ex.cx.se.env, idx.oid, &idx.key_cols, &[], None, None)?,
-        None => None,
-    };
-    let (Some(idx), Some(interval)) = (btree, interval) else {
-        rowstore::renumber_rows(ex, td.oid)?;
-        return Ok(found);
-    };
     let slots: Vec<u64> = rows.keys().copied().collect();
-    let mut order = Vec::with_capacity(slots.len());
-    let mut after: Option<Vec<u8>> = None;
-    if idx.is_compared() {
-        order.extend(compared::search(ex, idx, &compared::Bounds::default())?.iter().map(|e| e.rowid));
-    }
-    while !idx.is_compared() {
-        ex.check_interrupts()?;
-        let lower = match &after {
-            Some(key) => Bound::Excluded(key.as_slice()),
-            None => interval.start.as_ref().map(Vec::as_slice),
-        };
-        let kv: &dyn pgarbor_common::KvRead = &*ex.txn();
-        let batch = kv_scan_vec(kv, lower, interval.end.as_ref().map(Vec::as_slice), INDEX_BATCH)?;
-        for (_, value) in &batch {
-            order.push(index_key::rowid_of_entry_value(value)?);
+    let order = match point_gist_order(ex, td, index, &rows)? {
+        Some(order) => order,
+        None => {
+            let btree = td.index(index).filter(|i| i.method == IndexMethod::Btree);
+            let interval = match btree {
+                Some(idx) => index_key::interval_for_bounds(&ex.cx.se.env, idx.oid, &idx.key_cols, &[], None, None)?,
+                None => None,
+            };
+            let (Some(idx), Some(interval)) = (btree, interval) else {
+                rowstore::renumber_rows(ex, td.oid)?;
+                return Ok(found);
+            };
+            btree_order(ex, idx, &interval)?
         }
-        match batch.into_iter().last() {
-            Some((key, _)) => after = Some(key),
-            None => break,
-        }
-    }
+    };
     let mut moved = false;
     let mut taken = slots.iter();
     let mut writes = Vec::new();
@@ -504,6 +490,102 @@ fn reorder_rows(ex: &mut Executor, td: &tabledesc::TableDesc, index: Oid) -> Res
         }
     }
     Ok(found)
+}
+
+/// Row ids in the key order of the btree index `idx`.
+fn btree_order(ex: &mut Executor, idx: &tabledesc::IndexDesc, interval: &index_key::KeyInterval) -> Result<Vec<u64>> {
+    let mut order = Vec::new();
+    let mut after: Option<Vec<u8>> = None;
+    if idx.is_compared() {
+        order.extend(compared::search(ex, idx, &compared::Bounds::default())?.iter().map(|e| e.rowid));
+    }
+    while !idx.is_compared() {
+        ex.check_interrupts()?;
+        let lower = match &after {
+            Some(key) => Bound::Excluded(key.as_slice()),
+            None => interval.start.as_ref().map(Vec::as_slice),
+        };
+        let kv: &dyn pgarbor_common::KvRead = &*ex.txn();
+        let batch = kv_scan_vec(kv, lower, interval.end.as_ref().map(Vec::as_slice), INDEX_BATCH)?;
+        for (_, value) in &batch {
+            order.push(index_key::rowid_of_entry_value(value)?);
+        }
+        match batch.into_iter().last() {
+            Some((key, _)) => after = Some(key),
+            None => break,
+        }
+    }
+    Ok(order)
+}
+
+/// The order of a GiST index over `point` keys, built from the rows already there: PostgreSQL sorts them
+/// along a Z-order curve (`gist_point_sortsupport`), NULL keys last. `None` for any other index.
+fn point_gist_order(
+    ex: &mut Executor,
+    td: &tabledesc::TableDesc,
+    index: Oid,
+    rows: &BTreeMap<u64, (pgarbor_common::RowHeader, Vec<Datum>)>,
+) -> Result<Option<Vec<u64>>> {
+    let Some(idx) = td.index(index).filter(|i| i.method == IndexMethod::Gist) else { return Ok(None) };
+    if idx.keys.iter().any(|k| k.ty.oid != pgarbor_types::oids::POINT) {
+        return Ok(None);
+    }
+    let mut keyed = Vec::with_capacity(rows.len());
+    for (&rowid, (_, row)) in rows {
+        ex.check_interrupts()?;
+        let mut key = Vec::with_capacity(idx.keys.len());
+        for k in &idx.keys {
+            let value = match (&k.expr, k.column) {
+                (Some(expr), _) => crate::eval::eval(ex, expr, row)?,
+                (None, Some(attnum)) => usize::try_from(attnum - 1)
+                    .ok()
+                    .and_then(|i| row.get(i))
+                    .cloned()
+                    .ok_or_else(|| PgError::internal("index key column out of range"))?,
+                (None, None) => return Err(PgError::internal("index key without a column or expression")),
+            };
+            // (is NULL, z-order): NULL sorts after every point.
+            key.push(match &value {
+                Datum::Geo(g) => match g.as_ref() {
+                    Geo::Point(p) => (false, z_order(p.x, p.y)),
+                    _ => return Err(PgError::internal("point index key of another geometric type")),
+                },
+                _ => (true, 0),
+            });
+        }
+        keyed.push((key, rowid));
+    }
+    keyed.sort();
+    Ok(Some(keyed.into_iter().map(|(_, rowid)| rowid).collect()))
+}
+
+/// Interleave the bits of the two coordinates, each cut to `float4` and mapped to an integer that orders
+/// as the number does (NaN above everything).
+fn z_order(x: f64, y: f64) -> u64 {
+    fn ordered(v: f64) -> u64 {
+        let f = v as f32;
+        let bits = f.to_bits();
+        u64::from(if f.is_nan() {
+            u32::MAX
+        } else if bits & 0x8000_0000 != 0 {
+            !bits
+        } else {
+            bits | 0x8000_0000
+        })
+    }
+    let spread = |mut v: u64| {
+        for (shift, mask) in [
+            (16, 0x0000_FFFF_0000_FFFF),
+            (8, 0x00FF_00FF_00FF_00FF),
+            (4, 0x0F0F_0F0F_0F0F_0F0F),
+            (2, 0x3333_3333_3333_3333),
+            (1, 0x5555_5555_5555_5555),
+        ] {
+            v = (v | (v << shift)) & mask;
+        }
+        v
+    };
+    spread(ordered(x)) | (spread(ordered(y)) << 1)
 }
 
 /// The relations `CLUSTER table` rewrites: the table, or the partitions of a partitioned table.

@@ -1295,6 +1295,15 @@ fn cmd_alter_column(
                     return cmd_alter_identity(&col, &calls, out);
                 }
             }
+            if let Some((marker, args)) = marker_call(value) {
+                let reset = marker == crate::parser::RESET_COLUMN_OPTIONS_MARKER;
+                if reset || marker == crate::parser::SET_COLUMN_OPTIONS_MARKER {
+                    let items = args.iter().map(|a| option_value_text(a)).collect::<Result<Vec<_>>>()?;
+                    let attr = if reset { ColumnAttribute::ResetOptions(items) } else { ColumnAttribute::Options(items) };
+                    out.push(AlterTableCmd::SetColumnAttribute { column: col.to_string(), attr });
+                    return Ok(());
+                }
+            }
             if let Some((marker, arg)) = expression_marker(value) {
                 return cmd_alter_expression(b, ev, idx, &col, marker, arg, out);
             }
@@ -1631,6 +1640,13 @@ fn bind_op(
             }
             let method = &name.value[SET_ACCESS_METHOD_MARKER.len()..];
             out.push(AlterTableCmd::SetAccessMethod((!method.is_empty()).then(|| method.to_string())));
+            Ok(())
+        }
+        AlterTableOperation::ValidateConstraint { name } if name.value.starts_with(crate::parser::CLUSTER_MARKER) => {
+            let mut written = name.value[crate::parser::CLUSTER_MARKER.len()..].chars();
+            let quoted = written.next();
+            let index = quoted.map(|q| Ident { value: written.as_str().to_string(), quote_style: (q == 'q').then_some('"'), span: name.span });
+            out.push(cluster_command(b, ev.oid, &ev.rel_name, index.as_ref())?);
             Ok(())
         }
         AlterTableOperation::ValidateConstraint { name } => {
@@ -2340,6 +2356,30 @@ pub(crate) fn check_index_is_clusterable(snap: &pgarbor_catalog::snapshot::Catal
     Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, reason))
 }
 
+/// The command of `CLUSTER ON index` (`Some`) or `SET WITHOUT CLUSTER` on the table `rel`.
+fn cluster_command(b: &mut Binder, rel: Oid, rel_name: &str, index: Option<&Ident>) -> Result<AlterTableCmd> {
+    let target = match index {
+        None => None,
+        Some(id) => {
+            let idx_name = b.ident(id);
+            let found = b.env.snapshot().indexes_of(rel).into_iter().find(|i| i.name == idx_name).map(|i| i.oid);
+            match found {
+                Some(i) => {
+                    check_index_is_clusterable(b.env.snapshot(), i)?;
+                    Some(i)
+                }
+                None => {
+                    return Err(PgError::new(
+                        SqlState::UNDEFINED_OBJECT,
+                        format!("index \"{idx_name}\" for table \"{}\" does not exist", rel_name),
+                    ))
+                }
+            }
+        }
+    };
+    Ok(AlterTableCmd::ClusterOn { index: target })
+}
+
 /// `ExtraStatement::AlterTableCluster`: `ALTER TABLE [IF EXISTS] t CLUSTER ON idx` / `SET WITHOUT CLUSTER`.
 /// The index is looked up in the table's namespace and must index this table (tablecmds.c
 /// `ATExecClusterOn`: 42704 `index "i" for table "t" does not exist`).
@@ -2361,29 +2401,11 @@ pub fn bind_alter_table_cluster(
         }
         None => return Err(b.env.missing_relation(qn.schema_str(), &qn.name)),
     };
-    let target = match index {
-        None => None,
-        Some(id) => {
-            let idx_name = b.ident(id);
-            let found = b.env.snapshot().indexes_of(oid).into_iter().find(|i| i.name == idx_name).map(|i| i.oid);
-            match found {
-                Some(i) => {
-                    check_index_is_clusterable(b.env.snapshot(), i)?;
-                    Some(i)
-                }
-                None => {
-                    return Err(PgError::new(
-                        SqlState::UNDEFINED_OBJECT,
-                        format!("index \"{idx_name}\" for table \"{}\" does not exist", qn.name),
-                    ))
-                }
-            }
-        }
-    };
+    let command = cluster_command(b, oid, &qn.name, index)?;
     Ok(BoundStatement::AlterTable(Box::new(BoundAlterTable {
         relation: oid,
         keyword: AlterRelKeyword::Table,
-        commands: vec![AlterTableCmd::ClusterOn { index: target }],
+        commands: vec![command],
         only: false,
     })))
 }
@@ -2421,12 +2443,55 @@ pub fn bind_alter_table_inherit(
     })))
 }
 
+/// The CHECK that a concurrent detach leaves on the former partition, repeating its partition
+/// constraint (PG `DetachAddConstraintIfNeeded`).
+fn detached_bound_check(b: &mut Binder, parent: Oid, child: Oid) -> Result<Vec<AlterTableCmd>> {
+    let snap = b.env.snapshot();
+    if snap.relation(parent).and_then(|r| r.partition_key.as_ref()).is_some_and(|k| k.strategy == b'h') {
+        return Err(PgError::unimplemented("SQL-14", "DETACH PARTITION CONCURRENTLY of a hash partition"));
+    }
+    let Some((namespace, name, _)) = snap.class_identity(child) else { return Ok(Vec::new()) };
+    let Some(schema) = snap.namespace(namespace).map(|n| n.name.clone()) else { return Ok(Vec::new()) };
+    let quoted = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    let table = format!("{}.{}", quoted(&schema), quoted(name));
+    let Some(def) = pgarbor_catalog::partition::constraint_def(b.env, child)? else { return Ok(Vec::new()) };
+    let parsed = crate::parser::parse(&format!("ALTER TABLE {table} ADD CHECK ({def})"))?;
+    let Some(crate::parser::Parsed::Ast(statement)) = parsed.into_iter().next().map(|r| r.parsed) else {
+        return Err(PgError::internal("partition constraint did not parse"));
+    };
+    let Statement::AlterTable(at) = *statement else {
+        return Err(PgError::internal("partition constraint did not parse"));
+    };
+    let BoundStatement::AlterTable(bound) = bind_alter_table(b, &at)? else {
+        return Err(PgError::internal("partition constraint did not bind"));
+    };
+    // A validated CHECK that already says the same thing makes a second one unnecessary.
+    let existing: Vec<String> = b
+        .env
+        .snapshot()
+        .constraints_of(child)
+        .into_iter()
+        .filter(|c| c.validated && c.enforced)
+        .filter_map(|c| c.check.as_ref().map(|e| e.sql.clone()))
+        .collect();
+    Ok(bound
+        .commands
+        .into_iter()
+        .filter(|cmd| {
+            !matches!(cmd, AlterTableCmd::AddConstraint(spec)
+                if matches!(&spec.kind, pgarbor_catalog::ddl::spec::ConstraintSpecKind::Check { expr, .. } if existing.contains(&expr.sql)))
+        })
+        .map(|cmd| AlterTableCmd::OnTypedTable { table: child, cmd: Box::new(cmd) })
+        .collect())
+}
+
 /// `ExtraStatement::DetachPartition`.
 pub fn bind_detach_partition(
     b: &mut Binder,
     if_exists: bool,
     name: &ObjectName,
     partition: &ObjectName,
+    mode: crate::ir::DetachMode,
 ) -> Result<BoundStatement> {
     let qn = qualify(b, name)?;
     let oid = match lookup_target(b, &qn)? {
@@ -2444,10 +2509,15 @@ pub fn bind_detach_partition(
         Some((p, _)) => p,
         None => return Err(b.env.missing_relation(pn.schema_str(), &pn.name)),
     };
+    let mut commands = vec![AlterTableCmd::DetachPartition { partition: child, mode }];
+    let is_partition = b.env.snapshot().relation(child).and_then(|r| r.partition_of.as_ref()).is_some_and(|(p, _)| *p == oid);
+    if mode == crate::ir::DetachMode::Concurrently && is_partition {
+        commands.extend(detached_bound_check(b, oid, child)?);
+    }
     Ok(BoundStatement::AlterTable(Box::new(BoundAlterTable {
         relation: oid,
         keyword: AlterRelKeyword::Table,
-        commands: vec![AlterTableCmd::DetachPartition { partition: child }],
+        commands,
         only: false,
     })))
 }

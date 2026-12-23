@@ -503,6 +503,17 @@ fn check_spec(
     enforced: Option<bool>,
     tctx: &ConstraintTableCtx,
 ) -> Result<ConstraintSpec> {
+    if let Expr::BinaryOp { left, right, .. } = expr {
+        if let (Expr::Identifier(marker), Expr::Identifier(column)) = (left.as_ref(), right.as_ref()) {
+            if marker.value == crate::parser::TABLE_NOT_NULL_MARKER {
+                let column = b.ident(column);
+                let mut spec = ConstraintSpec::new(ConstraintSpecKind::NotNull { column, no_inherit });
+                spec.name = name;
+                spec.enforced = enforced.unwrap_or(true);
+                return Ok(spec);
+            }
+        }
+    }
     let (stored_expr, columns) = bind_check_in(b, expr, tctx)?;
     let child_checks = match tctx.table_oid {
         Some(oid) if reads_whole_row(&stored_expr, oid) => bind_check_below(b, expr, oid, tctx),

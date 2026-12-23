@@ -996,6 +996,7 @@ mod tests {
 
     fn table(oid: Oid, name: &str, columns: Vec<Column>) -> Relation {
         Relation {
+            had_subclass: false, had_index: false,
             oid,
             name: name.to_string(),
             namespace: PUBLIC,

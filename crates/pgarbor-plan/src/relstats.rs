@@ -1,22 +1,25 @@
 //! Size of a base table and selectivity of its conditions, from what ANALYZE and VACUUM recorded (PG
 //! `optimizer/util/plancat.c` `estimate_rel_size`, `utils/adt/selfuncs.c`, `statistics/dependencies.c`).
 //!
-//! A table nobody has counted yet is taken to have ten pages filled with rows of its typical width, as
-//! PostgreSQL does for a small one. Where a column has no statistics the defaults of [`crate::cost`] hold.
+//! What was written since the last count ([`RowsWritten`]) makes a table grow by the pages it needs, with as many
+//! rows on each page as were counted. A table nobody has counted yet has at least ten pages filled with rows of
+//! its typical width. Where a column has no statistics the defaults of [`crate::cost`] hold.
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use pgarbor_catalog::model::stats::{
-    ColumnStats, RelationStats, KIND_CORRELATION, KIND_HISTOGRAM, KIND_MCV,
+    ColumnStats, RelationStats, RowsWritten, KIND_CORRELATION, KIND_HISTOGRAM, KIND_MCV,
 };
-use pgarbor_catalog::CatalogEnv;
-use pgarbor_common::Oid;
+use pgarbor_catalog::{CatalogEnv, Index};
+use pgarbor_catalog::Relation;
+use pgarbor_common::{Oid, Result};
 use pgarbor_sql::ir::{BoolOp, BoundExpr, ExprKind};
-use pgarbor_types::physical::rows_per_page;
+use pgarbor_types::physical::{btree_pages, rows_of_width, rows_per_page, typical_width};
 use pgarbor_types::Datum;
 
 use crate::context::PlannerState;
 use crate::cost;
+use crate::scan_cost::SMALL_INDEX_PAGES;
 use pgarbor_sql::predicate::strip_relabel;
 
 /// Pages assumed for a table without statistics.
@@ -32,6 +35,10 @@ pub(crate) struct RelEstimate<'a> {
     table: Oid,
     pub pages: f64,
     pub tuples: f64,
+    /// Share of the pages that VACUUM found to hold only visible rows (PG `allvisfrac`).
+    pub visible: f64,
+    /// Rows a full index has entries of, if that is known better than from its last count.
+    entries: Option<f64>,
     stats: Option<&'a RelationStats>,
 }
 
@@ -42,26 +49,84 @@ struct ColumnTest<'e> {
     value: &'e BoundExpr,
 }
 
+/// Pages and rows of `rel`, last counted as `stats` say, now that `now` has been written, and the rows its
+/// indexes have entries of if there are more. Rows are never taken off: deleted ones leave their pages.
+fn grown(env: &CatalogEnv, rel: &Relation, stats: &RelationStats, now: RowsWritten, per_page: f64) -> (f64, f64, Option<f64>) {
+    let (pages, tuples) = (f64::from(stats.pages.max(0)), f64::from(stats.tuples));
+    let Some(then) = stats.counted_at else { return (pages, tuples, None) };
+    let inserted = now.rows.saturating_sub(then.rows) as f64;
+    let versions = match now.versions.checked_sub(then.versions) {
+        Some(n) => n as f64,
+        // The table was rewritten: only its rows were left.
+        None => now.versions as f64 - tuples,
+    };
+    // An update puts a second version next to the row. Later ones find that space free again.
+    let added = versions.min(tuples + 2.0 * inserted);
+    if added <= 0.0 {
+        return (pages, tuples, None);
+    }
+    let width: usize = rel
+        .columns
+        .iter()
+        .filter(|c| c.is_visible())
+        .map(|c| match stats.column(c.attnum, false).map(|s| usize::try_from(s.width)) {
+            Some(Ok(known)) if known > 0 => known,
+            _ => typical_width(env, c.type_id),
+        })
+        .sum();
+    // The last page may have room.
+    let filled = (pages - 1.0).max(0.0) + added / f64::from(rows_of_width(width));
+    let now_pages = filled.ceil().max(pages);
+    let density = if pages > 0.0 { tuples / pages } else { per_page };
+    (now_pages, (density * now_pages).round_ties_even(), Some(tuples + inserted))
+}
+
 impl<'a> RelEstimate<'a> {
     /// `None` for a relation without stored rows (or, in tests, without a catalog entry).
-    pub fn of(st: &PlannerState<'a>, table: Oid) -> Option<RelEstimate<'a>> {
+    pub fn of(st: &PlannerState<'a>, table: Oid) -> Result<Option<RelEstimate<'a>>> {
         let env = st.ctx.env;
-        let rel = env.snapshot().relation(table).filter(|r| r.kind.has_storage())?;
+        let Some(rel) = env.snapshot().relation(table).filter(|r| r.kind.has_storage()) else { return Ok(None) };
         let stats = env.snapshot().relation_stats(table).map(|s| &**s);
-        let per_page = || f64::from(rows_per_page(env, rel.columns.iter().filter(|c| c.is_visible()).map(|c| c.type_id)));
-        let hint = st.ctx.table_rows.get(&table).copied().filter(|h| h.is_finite() && *h >= 0.0);
-        let (pages, tuples) = match (hint, stats.filter(|s| s.tuples >= 0.0)) {
-            (Some(rows), _) => ((rows / per_page()).ceil(), rows),
-            (None, Some(s)) => (f64::from(s.pages.max(0)), f64::from(s.tuples)),
-            (None, None) => (DEFAULT_PAGES, DEFAULT_PAGES * per_page()),
+        let written = st.ctx.rows_written.as_ref().map_or(Ok(None), |of| of(table))?;
+        let per_page = f64::from(rows_per_page(env, rel.columns.iter().filter(|c| c.is_visible()).map(|c| c.type_id)));
+        let counted = stats.filter(|s| s.tuples >= 0.0);
+        let (pages, tuples, entries) = match (counted, written) {
+            (Some(s), Some(now)) => grown(env, rel, s, now, per_page),
+            (Some(s), None) => (f64::from(s.pages.max(0)), f64::from(s.tuples), None),
+            (None, Some(now)) => {
+                // Pages of old row versions are used again.
+                let versions = now.versions.min(now.rows.saturating_mul(2)) as f64;
+                let pages = (versions / per_page).ceil().max(DEFAULT_PAGES);
+                (pages, pages * per_page, Some(now.rows.min(now.versions) as f64))
+            }
+            (None, None) => (DEFAULT_PAGES, DEFAULT_PAGES * per_page, None),
         };
-        Some(RelEstimate { env, params: st.ctx.param_values.as_deref(), table, pages, tuples, stats })
+        let visible = stats.map_or(0.0, |s| f64::from(s.all_visible.max(0)));
+        let visible = if pages > 0.0 { (visible / pages).min(1.0) } else { 0.0 };
+        Ok(Some(RelEstimate { env, params: st.ctx.param_values.as_deref(), table, pages, tuples, visible, entries, stats }))
     }
 
-    /// Pages and entries of an index; `None` when nothing has counted them since it was built.
-    pub fn index_size(&self, index: Oid) -> Option<(f64, f64)> {
-        let s = self.stats?.index(index).filter(|s| s.tuples >= 0.0)?;
-        Some((f64::from(s.pages.max(1)), f64::from(s.tuples)))
+    /// Pages and entries of a btree index whose predicate selects the share `selected` of the rows.
+    pub fn index_size(&self, idx: &Index, selected: f64) -> (f64, f64) {
+        let counted = self.stats.and_then(|s| s.index(idx.oid)).filter(|s| s.tuples >= 0.0);
+        let recorded = counted.map(|s| (f64::from(s.pages.max(1)), f64::from(s.tuples)));
+        let live = self.entries.map(|e| e * selected);
+        let needed = |entries: f64| {
+            let key: usize = idx.keys.iter().map(|k| typical_width(self.env, k.type_id)).sum();
+            f64::from(btree_pages(entries as u64, key))
+        };
+        let pages = match (recorded, live) {
+            (Some((pages, counted)), Some(live)) if live > counted => pages.max(needed(live)),
+            (Some((pages, _)), _) => pages,
+            (None, Some(live)) => needed(live),
+            (None, None) => SMALL_INDEX_PAGES,
+        };
+        // A full index has an entry for every row, a partial one as many on a page as were counted.
+        let entries = match recorded.filter(|_| idx.predicate.is_some()) {
+            Some((counted_pages, counted)) => (counted * pages / counted_pages).round_ties_even(),
+            None => clamp_rows(self.tuples * selected),
+        };
+        (pages, entries)
     }
 
     /// Rows passing every condition, at least one.

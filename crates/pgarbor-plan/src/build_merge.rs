@@ -17,6 +17,7 @@ use pgarbor_types::TypeId;
 
 use crate::build;
 use crate::build_dml::{
+    is_triggered_view, view_columns_read,
     assign_fields, check_update_targets, column_of, plan_row_source, row_source, default_expr, generated_exprs, in_level, lower_assignment, expand_whole_rows, lower_returning, TABLEOID_ATTNUM,
     lower_value, remap_columns, returning_system, table_ref, target_alias, target_checks, with_ctes,
 };
@@ -63,6 +64,23 @@ fn reads_last_row(a: &Assignment, last: &Assignment, row: &BoundExpr, number: us
 }
 
 /// MERGE.
+/// `input` with the constant `marker` appended to its columns; NULL after an outer join means no row.
+fn with_marker(st: &PlannerState, input: LogicalPlan, marker: BoundExpr, name: &str) -> LogicalPlan {
+    let mut vars = input.vars.clone();
+    vars.push(marker);
+    let mut out = input.out.clone();
+    out.push(OutCol { name: name.to_string(), ty: TypeId::BOOL });
+    let rels = input.rels.clone();
+    let n_visible = vars.len();
+    LogicalPlan {
+        node: LogicalNode::Project(Box::new(LogicalProject { input, exprs: vars.clone(), n_visible, has_srf: false })),
+        vars,
+        out,
+        rels,
+        level: st.current_level(),
+    }
+}
+
 pub fn plan_merge(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
     with_ctes(st, &m.ctes, |st| in_level(st, &m.range_table, |st| plan_merge_inner(st, m)))
 }
@@ -107,29 +125,17 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
         let quals = simplify::simplify_quals(st, m.target_quals.clone())?;
         scan.quals = quals.into_iter().map(|q| subplan::process_sublinks(st, q)).collect::<Result<_>>()?;
     }
-    let target_lp = build::scan_to_plan(st, &m.range_table, scan)?;
+    let mut target_lp = build::scan_to_plan(st, &m.range_table, scan)?;
+    // The rows of a view have no rowid: a marker of their own tells whether a target row joined.
+    let target_marker = is_triggered_view(&m.range_table, m.target_rt).then(|| BoundExpr::bool_const(false));
+    if let Some(marker) = &target_marker {
+        target_lp = with_marker(st, target_lp, marker.clone(), "?merge_target?");
+    }
     let source_lp = build::build_from_item(st, &m.range_table, &m.source, &extras)?;
     let marker = BoundExpr::bool_const(true);
-    let mut src_vars = source_lp.vars.clone();
-    src_vars.push(marker.clone());
-    let mut src_out = source_lp.out.clone();
-    src_out.push(OutCol { name: "?merge_source?".to_string(), ty: TypeId::BOOL });
-    let src_rels = source_lp.rels.clone();
-    let level = st.current_level();
-    let n_visible = src_vars.len();
-    let source_lp = LogicalPlan {
-        node: LogicalNode::Project(Box::new(LogicalProject {
-            input: source_lp,
-            exprs: src_vars.clone(),
-            n_visible,
-            has_srf: false,
-        })),
-        vars: src_vars,
-        out: src_out,
-        rels: src_rels,
-        level,
-    };
+    let source_lp = with_marker(st, source_lp, marker.clone(), "?merge_source?");
 
+    let level = st.current_level();
     let quals = simplify::simplify_quals(st, simplify::split_conjuncts(m.join_condition.clone()))?;
     let (left, right, join_type) = match (by_source, by_target) {
         (false, false) => (target_lp, source_lp, JoinType::Inner),
@@ -162,7 +168,10 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
     }
     let rowid_slot = in_vars
         .iter()
-        .position(|v| matches!(&v.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == m.target_rt && c.attnum == planner::ROWID_ATTNUM))
+        .position(|v| match &target_marker {
+            Some(marker) => v == marker,
+            None => matches!(&v.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == m.target_rt && c.attnum == planner::ROWID_ATTNUM),
+        })
         .ok_or_else(|| PgError::unimplemented("PLN-17", "MERGE with this join shape (target on the nullable side of a swapped join)"))? as u32;
     let marker_slot = in_vars
         .iter()
@@ -320,7 +329,8 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
     let entries = expand_whole_rows(&m.returning, target, &[(target_rt, false), (old_rt, true), (new_rt, true)])?;
     let (returning, out) = lower_returning(st, &entries, &ret_map)?;
 
-    let table = table_ref(target, &target_alias(&m.range_table, m.target_rt, &target.name));
+    let mut table = table_ref(target, &target_alias(&m.range_table, m.target_rt, &target.name));
+    table.select_cols = view_columns_read(&m.range_table, m.target_rt);
     let node = ModifyTableNode {
         op: ModifyOp::Merge,
         target: ModifyTarget { table, meta: target.clone(), checks: target_checks(target)?, wco: crate::build_dml::target_wco(st, target)? },

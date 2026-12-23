@@ -152,6 +152,11 @@ pub trait TypeEnv {
     fn reads_role_oids(&self) -> bool {
         false
     }
+    /// Whether this env knows every role, so that [`TypeEnv::reg_lookup`] finding none means the role
+    /// does not exist. The default knows no roles.
+    fn knows_roles(&self) -> bool {
+        false
+    }
     /// The text search configuration with this OID. The default knows the builtin ones.
     fn ts_config(&self, oid: Oid) -> Option<crate::tsearch::ConfigDef> {
         crate::tsearch::config::builtin_config(oid)

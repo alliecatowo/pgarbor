@@ -194,6 +194,14 @@ fn ssi_write(txn: &Txn, key: &[u8]) -> Result<()> {
     txn.engine().ssi().on_write(txn, key)
 }
 
+impl TxnKv<'_> {
+    /// The query used what it knows of `key` without reading it: a SERIALIZABLE transaction conflicts with
+    /// writers of the key as if it had.
+    pub fn note_read(&self, key: &[u8]) -> Result<()> {
+        ssi_read(&*self.txn, Bound::Included(key), Bound::Included(key))
+    }
+}
+
 impl KvRead for TxnKv<'_> {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let snap = self.txn.snapshot.as_ref().ok_or_else(no_snapshot)?;

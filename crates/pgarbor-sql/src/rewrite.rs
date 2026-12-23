@@ -99,7 +99,7 @@ impl ExprRewriter for SqlExprRewriter {
         new: &CatalogEnv,
     ) -> Result<StoredExpr> {
         let names = stored_names(old, &body.sql, &body.depends_on);
-        let _casts = names.enter_stored_casts(&body.casts);
+        let _casts = names.enter_stored_casts(body);
         let sql = with_binder(&names, &body.sql, |b| reprint_body(b, new, function, body))?;
         Ok(StoredExpr { sql, bound: None, ..body.clone() })
     }
@@ -153,7 +153,7 @@ fn reprint(
         b.bare_outer = bare_outer.then_some(false);
         let sql = if rel.view.is_some() {
             let query = stored_query(&stored.sql)?;
-            let _casts = names.enter_stored_casts(&stored.casts);
+            let _casts = names.enter_stored_casts(&stored);
             b.keep_virtual_columns = true;
             let bound = bind_subselect(b, &query, &[])?;
             let names: Vec<String> = rel.columns.iter().filter(|c| !c.dropped).map(|c| c.name.clone()).collect();
@@ -230,7 +230,7 @@ pub fn rewrite_stored_expr(expr: &StoredExpr, change: &NameChange, env: &Catalog
     } else {
         rewrite_expression(&expr.sql, change, env, &expr.depends_on)?
     };
-    Ok(StoredExpr { sql, bound: None, depends_on: expr.depends_on.clone(), casts: expr.casts.clone(), null_const: expr.null_const })
+    Ok(StoredExpr { sql, bound: None, depends_on: expr.depends_on.clone(), casts: expr.casts.clone(), xml_names: expr.xml_names.clone(), null_const: expr.null_const })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -244,6 +244,7 @@ fn needle_of(change: &NameChange, env: &CatalogEnv) -> Result<String> {
         | NameChange::Relation { old, .. }
         | NameChange::Schema { old, .. }
         | NameChange::Type { old, .. }
+        | NameChange::RegObject { old, .. }
         | NameChange::Function { old, .. } => old.clone(),
         NameChange::RelationSchema { oid, .. } => relation_name(env, *oid)?,
     })
@@ -440,13 +441,15 @@ fn apply_common_rules(
                         repl[idx] = Some(sql_literal(&value));
                     }
                 }
-            }
-            Token::Word(_) => match change {
-                NameChange::Type { old, new, .. } => {
-                    if name_is(Some(tok), old) && type_name_position(sig, j) {
-                        repl[idx] = Some(quote_identifier(new)?);
+                if let NameChange::RegObject { regtype, old_schema, old, new_schema, new } = change {
+                    if matches!(at(sig, j + 1), Some(Token::DoubleColon)) && is_kw(at(sig, j + 2), &[regtype]) {
+                        if let Some(value) = reg_object_value(s, [old_schema, old, new_schema, new])? {
+                            repl[idx] = Some(sql_literal(&value));
+                        }
                     }
                 }
+            }
+            Token::Word(_) => match change {
                 NameChange::Schema { old, new, .. } => {
                     let qualifier = matches!(at(sig, j + 1), Some(Token::Period))
                         && !matches!(before(sig, j), Some(Token::Period));
@@ -454,16 +457,78 @@ fn apply_common_rules(
                         repl[idx] = Some(quote_identifier(new)?);
                     }
                 }
-                NameChange::Function { old, new, .. } => {
-                    let call = matches!(at(sig, j + 1), Some(Token::LParen))
-                        && !matches!(before(sig, j), Some(Token::DoubleColon));
-                    if name_is(Some(tok), old) && call {
-                        repl[idx] = Some(quote_identifier(new)?);
+                NameChange::Type { old_schema, old, new_schema, new, .. } => {
+                    if name_is(Some(tok), old) && type_name_position(sig, j) {
+                        let found = |k: usize| type_name_position(sig, k);
+                        rename_object(sig, j, [old_schema, old, new_schema, new], &found, repl)?;
+                    }
+                }
+                NameChange::Function { old_schema, old, new_schema, new, .. } => {
+                    let call = |k: usize| {
+                        matches!(at(sig, k + 1), Some(Token::LParen))
+                            && !matches!(before(sig, k), Some(Token::DoubleColon))
+                    };
+                    if name_is(Some(tok), old) && call(j) {
+                        rename_object(sig, j, [old_schema, old, new_schema, new], &call, repl)?;
                     }
                 }
                 _ => {}
             },
             _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// The schema written before the name at `j`, with its sig index.
+fn qualifier_of<'a>(sig: &Sig<'a>, j: usize) -> Option<(usize, &'a str)> {
+    if !matches!(before(sig, j), Some(Token::Period)) {
+        return None;
+    }
+    let k = j.checked_sub(2)?;
+    word_of(at(sig, k)).map(|(v, _)| (k, v))
+}
+
+/// Rewrite the reference at `j` to the object that moved from `old_schema.old` to `new_schema.new`.
+/// `position` says whether a name sits where such an object is written. Another schema's object of
+/// the same name is left alone: a different qualifier is one, and so is an unqualified name when the
+/// text also spells the changed object with its schema (one text prints one object one way).
+fn rename_object(
+    sig: &Sig<'_>,
+    j: usize,
+    [old_schema, old, new_schema, new]: [&String; 4],
+    position: &dyn Fn(usize) -> bool,
+    repl: &mut [Option<String>],
+) -> Result<()> {
+    let Some(&(idx, _)) = sig.get(j) else { return Ok(()) };
+    match qualifier_of(sig, j) {
+        Some((k, schema)) => {
+            if schema == old_schema.as_str() {
+                repl[idx] = Some(quote_identifier(new)?);
+                if old_schema != new_schema {
+                    if let Some(&(schema_idx, _)) = sig.get(k) {
+                        repl[schema_idx] = Some(quote_identifier(new_schema)?);
+                    }
+                }
+            }
+        }
+        None => {
+            let spelled_qualified = (0..sig.len()).any(|k| {
+                name_is(at(sig, k), old)
+                    && position(k)
+                    && qualifier_of(sig, k).is_some_and(|(_, q)| q == old_schema.as_str())
+            });
+            if spelled_qualified {
+                return Ok(());
+            }
+            // A moved object is qualified unless the name may be a built-in one.
+            let builtin = pgarbor_types::registry::type_by_name(old).is_some()
+                || pgarbor_types::catalog_data::procs_named(old).next().is_some();
+            repl[idx] = Some(if old_schema != new_schema && !builtin {
+                qualified(new_schema, new)?
+            } else {
+                quote_identifier(new)?
+            });
         }
     }
     Ok(())
@@ -517,6 +582,20 @@ fn regclass_value(s: &str, change: &NameChange, env: &CatalogEnv) -> Result<Opti
         },
         _ => Ok(None),
     }
+}
+
+/// The new text of a `'...'::regconfig` or `::regdictionary` literal, or `None` when the literal
+/// does not name the object that moved from `old_schema.old`.
+fn reg_object_value(s: &str, [old_schema, old, new_schema, new]: [&String; 4]) -> Result<Option<String>> {
+    let Some(parts) = split_qualified(s) else {
+        return Ok(None);
+    };
+    Ok(match parts.as_slice() {
+        [name] if name == old && old_schema == new_schema => Some(quote_identifier(new)?),
+        [name] if name == old => Some(qualified(new_schema, new)?),
+        [schema, name] if schema == old_schema && name == old => Some(qualified(new_schema, new)?),
+        _ => None,
+    })
 }
 
 /// Split `public."My Seq"` into unquoted parts (unquoted parts fold to lower case, as regclass input
@@ -877,12 +956,48 @@ mod tests {
     }
 
     #[test]
+    fn text_search_renames_follow_reg_literals() -> Result<()> {
+        let change = NameChange::RegObject {
+            regtype: "regconfig",
+            old_schema: "public".to_string(),
+            old: "c1".to_string(),
+            new_schema: "public".to_string(),
+            new: "c2".to_string(),
+        };
+        assert_eq!(common("to_tsvector('c1'::regconfig, 'c1')", &change)?, "to_tsvector('c2'::regconfig, 'c1')");
+        assert_eq!(common("'s.c1'::regconfig", &change)?, "'s.c1'::regconfig");
+        Ok(())
+    }
+
+    #[test]
     fn function_and_type_renames_touch_only_their_positions() -> Result<()> {
-        let func = NameChange::Function { oid: 16400, old: "f".to_string(), new: "g".to_string() };
+        let func = NameChange::Function {
+            oid: 16400,
+            old_schema: "s".to_string(),
+            old: "f".to_string(),
+            new_schema: "s".to_string(),
+            new: "g".to_string(),
+        };
         assert_eq!(common("f(b) + lower(f)", &func)?, "g(b) + lower(f)");
-        let ty = NameChange::Type { oid: 16401, old: "mood".to_string(), new: "mood2".to_string() };
+        let ty = NameChange::Type {
+            oid: 16401,
+            old_schema: "s".to_string(),
+            old: "mood".to_string(),
+            new_schema: "s".to_string(),
+            new: "mood2".to_string(),
+        };
         assert_eq!(common("('a'::mood)", &ty)?, "('a'::mood2)");
         assert_eq!(common("(mood = 'a')", &ty)?, "(mood = 'a')");
+        assert_eq!(common("s.f() + two.f() + f()", &func)?, "s.g() + two.f() + f()");
+        let moved = NameChange::Function {
+            oid: 16400,
+            old_schema: "a".to_string(),
+            old: "f".to_string(),
+            new_schema: "b".to_string(),
+            new: "f".to_string(),
+        };
+        assert_eq!(common("a.f() + two.f()", &moved)?, "b.f() + two.f()");
+        assert_eq!(common("f() + 1", &moved)?, "b.f() + 1");
         Ok(())
     }
 

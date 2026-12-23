@@ -73,7 +73,7 @@ use crate::index_key::{self, EntryKey};
 use crate::index_method::{self, compared};
 use crate::rowstore::{self, HeapCursor, RowLock};
 use crate::runtime::Executor;
-use crate::tabledesc::{table_desc, IndexDesc, TableDesc};
+use crate::tabledesc::{table_desc, IdxKeyDesc, IndexDesc, TableDesc};
 use crate::txn::{kv_scan_vec, LatestRead};
 use crate::visible;
 
@@ -109,7 +109,7 @@ fn taken_key(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, values: &[Datum
 }
 
 fn put_entry(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, e: &EntryKey, rowid: u64, fresh_row: bool) -> Result<bool> {
-    let value = index_key::entry_value(rowid);
+    let value = &e.value;
     match &e.probe {
         Some(probe) if idx.deferrable => {
             let owned = match ex.txn().lock_and_read_latest(probe, LockMode::ForUpdate, WaitPolicy::SkipLocked)? {
@@ -117,7 +117,7 @@ fn put_entry(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, e: &EntryKey, r
                 LatestRead::NotAvailable => true,
             };
             let key = if owned { index_key::with_rowid(probe, rowid) } else { e.key.clone() };
-            ex.txn().put(&key, &value)?;
+            ex.txn().put(&key, value)?;
             Ok(owned)
         }
         Some(probe) => {
@@ -131,7 +131,7 @@ fn put_entry(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, e: &EntryKey, r
                 LatestRead::Locked { value: Some(_), .. } => {
                     Err(taken_key(ex, td, idx, &e.values)?)
                 }
-                LatestRead::Locked { value: None, .. } => ex.txn().put(&e.key, &value).map(|()| false),
+                LatestRead::Locked { value: None, .. } => ex.txn().put(&e.key, value).map(|()| false),
                 LatestRead::NotAvailable => Err(PgError::internal(format!(
                     "unique probe lock on index \"{}\" not available under a blocking wait",
                     idx.name
@@ -140,9 +140,9 @@ fn put_entry(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, e: &EntryKey, r
         }
         None => {
             if fresh_row {
-                ex.txn().put_fresh(&e.key, &value)?;
+                ex.txn().put_fresh(&e.key, value)?;
             } else {
-                ex.txn().put(&e.key, &value)?;
+                ex.txn().put(&e.key, value)?;
             }
             Ok(false)
         }
@@ -197,7 +197,7 @@ pub fn fire_unique_recheck(ex: &mut Executor, table: Oid, index: Oid, rowid: u64
         return Err(taken_key(ex, &td, idx, &e.values)?);
     }
     ex.txn().delete(&own)?;
-    ex.txn().put(&e.key, &index_key::entry_value(rowid))
+    ex.txn().put(&e.key, &e.value)
 }
 
 /// Insert the entries of a NEW heap row `rowid` into every index of `td` (module docs). On a unique
@@ -264,7 +264,9 @@ fn index_touched(idx: &IndexDesc, cols: &[i16]) -> bool {
     if idx.predicate.is_some() {
         return true;
     }
-    idx.keys.iter().any(|k| match k.column {
+    // Entries of the other access methods do not hold the INCLUDE columns.
+    let stored: &[IdxKeyDesc] = if index_method::handles(idx) { &[] } else { &idx.include };
+    idx.keys.iter().chain(stored).any(|k| match k.column {
         Some(attnum) => cols.contains(&attnum),
         None => true,
     })
@@ -304,7 +306,12 @@ pub fn update_entries(
         let new_e = index_key::make_entry(ex, idx, rowid, new_row)?;
         if let (Some(o), Some(n)) = (&old_e, &new_e) {
             if o.key == n.key {
-                // Same key bytes (same key values, same rowid): nothing to do.
+                // Same key bytes (equal key values, same rowid): at most the stored columns changed.
+                if o.value != n.value {
+                    let value = n.value.clone();
+                    let key = stored_key(ex, idx, n.clone(), rowid)?;
+                    ex.txn().put(&key, &value)?;
+                }
                 continue;
             }
         }
@@ -324,14 +331,23 @@ pub fn update_entries(
 }
 
 /// Find a live row conflicting with `row` on a unique index (module docs, "ON CONFLICT probing").
-pub fn find_conflict(ex: &mut Executor, td: &TableDesc, row: &[Datum], arbiters: Option<&[Oid]>) -> Result<Option<ConflictRow>> {
+///
+/// `lock_row = false` (DO NOTHING under READ COMMITTED) leaves the conflicting row of a unique index
+/// unlocked, as PG `ExecCheckIndexConstraints` does: its `ConflictRow::row` is then empty.
+pub fn find_conflict(
+    ex: &mut Executor,
+    td: &TableDesc,
+    row: &[Datum],
+    arbiters: Option<&[Oid]>,
+    lock_row: bool,
+) -> Result<Option<ConflictRow>> {
     let excluding = td.indexes.iter().any(|i| !i.exclusion.is_empty() && is_arbiter(i, arbiters));
     let mut ticks = 0u32;
     loop {
         ex.tick(&mut ticks)?;
         crate::exclusion::lock_all(ex, td)?;
         let mut probed = Vec::new();
-        let blocker = match probe_arbiters(ex, td, row, arbiters, &mut probed)? {
+        let blocker = match probe_arbiters(ex, td, row, arbiters, lock_row, &mut probed)? {
             Probe::Done(None) if excluding => match blocked_insert(ex, td, row, arbiters, &mut probed)? {
                 Some(blocker) => Some(blocker),
                 None => return Ok(None),
@@ -455,6 +471,7 @@ fn probe_arbiters(
     td: &TableDesc,
     row: &[Datum],
     arbiters: Option<&[Oid]>,
+    lock_row: bool,
     probed: &mut Vec<Vec<u8>>,
 ) -> Result<Probe> {
     let excluding = td.indexes.iter().any(|i| !i.exclusion.is_empty());
@@ -498,6 +515,10 @@ fn probe_arbiters(
             // No insert follows. The holder of the row may need any of these locks before it ends.
             for key in probed.drain(..) {
                 ex.txn().release_key(&key)?;
+            }
+            if !lock_row {
+                let found = ConflictRow { index: idx.oid, rowid: entry.rowid, row: Vec::new(), changed: false };
+                return Ok(Probe::Done(Some(found)));
             }
             let row_key = rowstore::row_key(td.oid, entry.rowid);
             let held = ex.txn().holds_key(&row_key);
@@ -543,6 +564,10 @@ fn probe_arbiters(
             }
         };
         let rowid = index_key::rowid_of_entry_value(&value)?;
+        if !lock_row {
+            crate::exclusion::release_all(ex, td)?;
+            return Ok(Probe::Done(Some(ConflictRow { index: idx.oid, rowid, row: Vec::new(), changed: false })));
+        }
         // A conflict: no insert follows, and the row may be locked by someone else.
         crate::exclusion::release_all(ex, td)?;
         return match conflicting_row(ex, td, idx, rowid)? {
@@ -657,11 +682,10 @@ fn build_index_in(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<
                 return Err(error::unique_build_violation(&td.schema, &td.name, &idx.name, &desc));
             }
         }
-        let value = index_key::entry_value(rowid);
         if fresh {
-            ex.txn().put_fresh(&e.key, &value)?;
+            ex.txn().put_fresh(&e.key, &e.value)?;
         } else {
-            ex.txn().put(&e.key, &value)?;
+            ex.txn().put(&e.key, &e.value)?;
         }
         written += 1;
     }
@@ -823,11 +847,11 @@ mod tests {
         run_with_ex(&mut txn, &mut |ex: &mut Executor<'_, '_, '_>| {
             let rowid = rowstore::insert_heap(ex, &td, &[Datum::Int4(9)])?;
             insert_entries(ex, &td, rowid, &[Datum::Int4(9)])?;
-            let found = find_conflict(ex, &td, &[Datum::Int4(9)], None)?;
+            let found = find_conflict(ex, &td, &[Datum::Int4(9)], None, true)?;
             let found = found.ok_or_else(|| PgError::internal("expected a conflicting row"))?;
             assert_eq!(found.rowid, rowid);
             assert_eq!(found.row, vec![Datum::Int4(9)]);
-            assert!(find_conflict(ex, &td, &[Datum::Int4(10)], None)?.is_none());
+            assert!(find_conflict(ex, &td, &[Datum::Int4(10)], None, true)?.is_none());
             Ok(())
         })
     }
@@ -849,7 +873,7 @@ mod tests {
                 .ok_or_else(|| PgError::internal("expected an entry"))?;
             ex.txn().put(&key.key, &index_key::entry_value(1))?;
             // No row is in the heap, so the arbiter is clear; `t_a_key` holds the key.
-            let found = find_conflict(ex, &td, &[Datum::Int4(9)], Some(&[16402]));
+            let found = find_conflict(ex, &td, &[Datum::Int4(9)], Some(&[16402]), true);
             assert_eq!(found.err().map(|e| e.sqlstate), Some(SqlState::UNIQUE_VIOLATION));
             Ok(())
         })

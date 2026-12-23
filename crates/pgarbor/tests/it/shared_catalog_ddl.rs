@@ -44,6 +44,8 @@ fn attach(db: &Database, database: Oid) -> SessionHandle {
             application_name: String::new(),
             client_addr: None,
             client_port: None,
+            server_addr: None,
+            server_port: None,
             cancel_key_len: 4,
             internal: false,
         })

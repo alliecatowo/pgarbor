@@ -80,6 +80,7 @@ fn lex(text: &str) -> (Vec<usize>, LexState, u32, bool) {
     let mut parens = 0u32;
     let mut semis = Vec::new();
     let mut meaningful = false;
+    let mut routine = RoutineWords::default();
     while i < c.len() {
         match &mut state {
             LexState::Normal => {
@@ -94,10 +95,17 @@ fn lex(text: &str) -> (Vec<usize>, LexState, u32, bool) {
                 if c[i] == '$' {
                     if let Some(tag) = dollar_delimiter(&c, i) { i += tag.chars().count(); state = LexState::Dollar(tag); meaningful = true; continue; }
                 }
+                if c[i].is_alphabetic() || c[i] == '_' || !c[i].is_ascii() {
+                    let start = i;
+                    while i < c.len() && (identifier_char(c[i]) || !c[i].is_ascii() && !c[i].is_whitespace()) { i += 1; }
+                    if parens == 0 { routine.word(&c[start..i]); }
+                    meaningful = true;
+                    continue;
+                }
                 match c[i] {
                     '(' => { parens = parens.saturating_add(1); meaningful = true; }
                     ')' => { parens = parens.saturating_sub(1); meaningful = true; }
-                    ';' if parens == 0 => semis.push(i),
+                    ';' if parens == 0 && routine.begin_depth == 0 => { semis.push(i); routine = RoutineWords::default(); }
                     _ => meaningful = true,
                 }
                 i += 1;
@@ -124,6 +132,37 @@ fn lex(text: &str) -> (Vec<usize>, LexState, u32, bool) {
     }
     let depth = parens;
     (semis, state, depth, meaningful)
+}
+
+/// psql's rule (psqlscan.l) for the `;` inside `BEGIN ATOMIC ... END`: in a statement that starts
+/// `CREATE [OR REPLACE] {FUNCTION | PROCEDURE}`, `BEGIN` opens a block, `CASE` nests inside one and
+/// `END` closes one.
+#[derive(Default)]
+struct RoutineWords {
+    /// The first letters of the statement's first four words.
+    first: [u8; 4],
+    count: usize,
+    begin_depth: u32,
+}
+
+impl RoutineWords {
+    fn word(&mut self, word: &[char]) {
+        let word: String = word.iter().map(char::to_ascii_lowercase).collect();
+        if self.count < self.first.len() {
+            if matches!(word.as_str(), "create" | "or" | "replace" | "function" | "procedure") {
+                self.first[self.count] = word.as_bytes()[0];
+            }
+            self.count += 1;
+        }
+        let routine = matches!(self.first, [b'c', b'f' | b'p', ..] | [b'c', b'o', b'r', b'f' | b'p']);
+        if !routine { return; }
+        match word.as_str() {
+            "begin" => self.begin_depth = self.begin_depth.saturating_add(1),
+            "case" if self.begin_depth > 0 => self.begin_depth = self.begin_depth.saturating_add(1),
+            "end" => self.begin_depth = self.begin_depth.saturating_sub(1),
+            _ => {}
+        }
+    }
 }
 
 /// True only for `COPY <table> [(cols)] FROM STDIN ...`. Words inside parentheses (column
@@ -448,4 +487,32 @@ pub fn split_script(text: &str) -> Result<Vec<ScriptItem>, CliError> {
     for line in text.split_inclusive('\n') { result.extend(splitter.push_line(line)?); }
     result.extend(splitter.finish()?);
     Ok(result)
+}
+
+#[cfg(test)]
+mod atomic_body_tests {
+    #[test]
+    fn begin_atomic_body_is_one_statement() {
+        let sql = "create or replace procedure p() language sql begin atomic select case when true then 1 end; select 2; end; select 3;";
+        assert_eq!(super::lex(sql).0.len(), 2);
+        assert_eq!(super::lex("begin; select 1; end;").0.len(), 3);
+    }
+
+    #[test]
+    fn atomic_routine_bodies_keep_their_semicolons() {
+        use super::{CliError, ScriptSplitter};
+        let split_script = |text: &str| {
+            let mut splitter = ScriptSplitter::new();
+            let mut items = Vec::new();
+            for line in text.split_inclusive('\n') {
+                items.extend(splitter.push_line(line)?);
+            }
+            items.extend(splitter.finish()?);
+            Ok::<_, CliError>(items)
+        };
+        let items = split_script("CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql\nBEGIN ATOMIC\n SELECT CASE WHEN true THEN 1 END;\n SELECT 2;\nEND;\nBEGIN; SELECT 3; END;").expect("script");
+        assert_eq!(items.len(), 4);
+        assert!(items[0].text.ends_with("SELECT 2;\nEND"), "{}", items[0].text);
+        assert_eq!(items[1].text, "BEGIN");
+    }
 }

@@ -234,6 +234,14 @@ pub struct PlAnalysis {
     pub deps: pgarbor_catalog::invalidation::PlanDeps,
 }
 
+/// What a function needs of a prepared statement to run it.
+#[derive(Clone, Debug)]
+pub struct SessionPrepared {
+    /// The statement's parse tree; `None` for an empty query.
+    pub statement: Option<pgarbor_sql::RawStatement>,
+    pub param_types: Vec<pgarbor_types::TypeId>,
+}
+
 /// Engine/session services that never need the transaction (implemented by the `pgarbor` crate
 /// over `pgarbor_core::{diag, Engine}` and the session's own tables). Defaults describe "nothing
 /// there" so tests only override what they exercise.
@@ -256,6 +264,18 @@ pub trait EngineServices {
     }
     /// Remember a successful analysis, for [`Self::plpgsql_analysis`].
     fn plpgsql_analyzed(&self, _key: PlStatementKey, _analysis: PlAnalysis) {}
+    /// `CREATE OR REPLACE FUNCTION` rewrote this routine: PG compiles it again even when nothing
+    /// in it changed, so its analyses are forgotten.
+    fn forget_plpgsql_analyses(&self, _function: Oid) {}
+    /// The session's prepared statement `name`, for `CREATE TABLE AS EXECUTE` run by a function.
+    fn prepared_statement(&self, _name: &str) -> Option<SessionPrepared> {
+        None
+    }
+    /// `PREPARE` run by a function: the session stores the statement once the running one ends.
+    /// 42P05 if the name is taken.
+    fn prepare_statement(&self, _prepare: pgarbor_sql::ir::BoundPrepare) -> Result<()> {
+        Err(PgError::unimplemented("EXE-06", "PREPARE inside a function"))
+    }
     /// `pg_backend_pid()`.
     fn backend_pid(&self) -> i32 {
         0
@@ -336,6 +356,9 @@ impl EngineServices for NoServices {}
 pub struct ExecOptions {
     /// `EXPLAIN ANALYZE`: operators record [`pgarbor_plan::explain_fmt::NodeActual`] (rows, loops, time).
     pub collect_stats: bool,
+    /// `EXPLAIN` without `ANALYZE` (PG `EXEC_FLAG_EXPLAIN_ONLY`): operators are built for their
+    /// permission checks and never run, so a read-only transaction may build a writing plan.
+    pub explain_only: bool,
 }
 
 /// Everything of the session environment that execution only READS (module docs).
@@ -476,8 +499,8 @@ pub struct StmtState {
     /// The next plan to run is a cursor's query: its row positions go to `positions`.
     pub for_cursor: bool,
     /// `EXPLAIN EXECUTE` shows the generic plan: plan without the parameter values, which ANALYZE
-    /// still runs with.
-    pub generic_plan: bool,
+    /// still runs with, and for the table sizes the kept plan was made with.
+    pub generic_plan: Option<Rc<pgarbor_plan::context::PlannedSizes>>,
     pub positions: Vec<Vec<crate::runtime::RowPosition>>,
     /// Some statement changed the catalog (DDL ran): the session must refresh/replace its snapshot.
     pub catalog_changed: bool,

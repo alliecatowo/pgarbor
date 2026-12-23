@@ -108,7 +108,9 @@ fn has_bypassrls(d: &CatalogData, oid: Oid) -> bool {
 }
 
 fn role_name_taken(d: &CatalogData, name: &str) -> bool {
-    d.roles.values().any(|r| r.name == name) || crate::builtin::ROLES.iter().any(|b| b.name == name)
+    // A stored row replaces its built-in one, so a renamed bootstrap role frees its old name.
+    d.roles.values().any(|r| r.name == name)
+        || crate::builtin::ROLES.iter().any(|b| b.name == name && !d.roles.contains_key(&b.oid))
 }
 
 fn notice_msg(state: SqlState, msg: String) -> PgError {

@@ -79,6 +79,29 @@ pub fn check(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
             }
         }
     }
+    // gram.y: every parenthesized list after WITH (`reloptions`, `definition`, COPY options) has at
+    // least one item.
+    for i in 0..sig.len().saturating_sub(2) {
+        if word(i) == "WITH" && matches!(sig[i + 1].token, Token::LParen) && matches!(sig[i + 2].token, Token::RParen) {
+            return Err(at_token(sig[i + 2], src));
+        }
+    }
+    // gram.y `relation_expr`: `ONLY` takes a relation name, never a function call.
+    for i in 0..sig.len() {
+        if !matches!(word(i).as_str(), "FROM" | "JOIN") || word(i + 1) != "ONLY" {
+            continue;
+        }
+        let mut k = i + 2;
+        while matches!(sig.get(k).map(|t| &t.token), Some(Token::Word(_))) {
+            if !matches!(sig.get(k + 1).map(|t| &t.token), Some(Token::Period)) {
+                if let Some(paren) = sig.get(k + 1).filter(|t| matches!(t.token, Token::LParen)) {
+                    return Err(at_token(paren, src));
+                }
+                break;
+            }
+            k += 2;
+        }
+    }
     // gram.y `into_clause` / `insert_target`: the relation name after `INTO` (for `SELECT INTO`, after
     // `[TEMP] [TABLE]`) is a qualified name, which a reserved word cannot begin (`MERGE INTO ONLY t` is the exception).
     for i in 0..sig.len() {
@@ -342,6 +365,19 @@ fn param_junk(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
     Ok(())
 }
 
+/// A string constant token of any quoting.
+fn is_string(token: &Token) -> bool {
+    matches!(
+        token,
+        Token::SingleQuotedString(_)
+            | Token::NationalStringLiteral(_)
+            | Token::EscapedStringLiteral(_)
+            | Token::UnicodeStringLiteral(_)
+            | Token::HexStringLiteral(_)
+            | Token::SingleQuotedByteStringLiteral(_)
+    )
+}
+
 /// gram.y has no production where a string constant is a column label, and an operand (constant,
 /// `)`, `]`, parameter) is never directly followed by another string constant, except in `DO`
 /// (`dostmt_opt_list`). sqlparser reads `'a' 'b'` as `'a' AS 'b'` and then fails at a later string,
@@ -373,11 +409,12 @@ fn string_after_operand(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
         if pair[0].token == Token::RBracket && i > 0 && sig[i - 1].token == Token::LBracket {
             continue;
         }
-        if matches!(pair[1].token, Token::SingleQuotedString(_))
-            && matches!(
-                pair[0].token,
-                Token::SingleQuotedString(_) | Token::Number(..) | Token::RParen | Token::RBracket | Token::Placeholder(_)
-            )
+        if is_string(&pair[1].token)
+            && (is_string(&pair[0].token)
+                || matches!(
+                    pair[0].token,
+                    Token::Number(..) | Token::RParen | Token::RBracket | Token::Placeholder(_)
+                ))
         {
             return Err(at_token(pair[1], src));
         }

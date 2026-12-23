@@ -19,11 +19,13 @@
 //!   occurrences of the key, emit the rest, i.e. decrement a remaining-right counter per key).
 //! Output order follows the left input (first occurrence order). Output row = left row layout.
 //! `rescan(params)` restarts both children and clears state.
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_plan::plan::{DistinctNode, DistinctStrategy, PlanNode, SetOpCmd, SetOpNode};
-use pgarbor_types::{Datum, TypeId};
+use pgarbor_types::compare::cmp_sort;
+use pgarbor_types::{oids, Datum, TypeId};
 
 use crate::build::BuildCtx;
 use crate::runtime::{Executor, Row, RowSource};
@@ -57,6 +59,19 @@ impl KeySpec {
         }
         Ok(true)
     }
+
+    /// Whether two rows have equal keys, stopping at the first column that differs as PG does.
+    fn same(&self, ex: &Executor, a: &[Datum], b: &[Datum]) -> Result<bool> {
+        for (ty, &slot) in self.types.iter().zip(&self.slots) {
+            let (Some(x), Some(y)) = (a.get(slot), b.get(slot)) else {
+                return Err(PgError::internal("row key: slot index out of range"));
+            };
+            if cmp_sort(&ex.se().env, *ty, x, y, false, false)? != Ordering::Equal {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
 /// DISTINCT / DISTINCT ON operator (module docs).
@@ -74,6 +89,8 @@ struct DistinctOp {
     emitted: Option<Row>,
     /// Whether the key types are such; looked up at the first row.
     by_comparison: Option<bool>,
+    /// Sorted mode over anonymous records: the previous input row, compared value by value.
+    last_row: Option<Row>,
     counter: u32,
 }
 
@@ -99,6 +116,17 @@ impl RowSource for DistinctOp {
                 None => return Ok(None),
             };
             ex.tick(&mut self.counter)?;
+            if !self.hashed && self.key.types.iter().any(|t| t.oid == oids::RECORD) {
+                let fresh = match &self.last_row {
+                    Some(last) => !self.key.same(ex, last, &row)?,
+                    None => true,
+                };
+                self.last_row = Some(row.clone());
+                if fresh {
+                    return Ok(Some(row));
+                }
+                continue;
+            }
             if !self.hashed && self.compares_rows(ex)? {
                 if let Some(last) = &self.emitted {
                     if self.key.not_distinct(ex, last, &row)? {
@@ -129,6 +157,7 @@ impl RowSource for DistinctOp {
         self.seen.clear();
         self.last = None;
         self.emitted = None;
+        self.last_row = None;
         Ok(())
     }
 }
@@ -242,6 +271,7 @@ pub fn build_distinct(node: &PlanNode, n: &DistinctNode, b: &mut BuildCtx) -> Re
         last: None,
         emitted: None,
         by_comparison: None,
+        last_row: None,
         counter: 0,
     }))
 }
@@ -339,6 +369,7 @@ mod tests {
             last: None,
             emitted: None,
             by_comparison: None,
+            last_row: None,
             counter: 0,
         }
     }

@@ -96,6 +96,8 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
         application_name: startup.application_name,
         client_addr: peer.client_addr(),
         client_port: peer.client_port(),
+        server_addr: io.local_addr().map(|a| a.ip().to_string()),
+        server_port: io.local_addr().map(|a| i32::from(a.port())),
         cancel_key_len: startup.cancel_key_len,
         startup_gucs: startup.startup_gucs,
     };

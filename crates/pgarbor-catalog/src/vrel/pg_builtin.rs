@@ -163,8 +163,21 @@ impl VirtualRelation for PgOpclass {
     }
     fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
         let mut rows = text_rows(ctx, &builtin::OPCLASSES, req)?;
+        apply_builtin_names(ctx, &mut rows);
         rows.extend(super::pg_ext::opclass_user_rows(ctx, req)?);
         Ok(rows)
+    }
+}
+
+/// Columns 2..=4 of `pg_opclass` and `pg_opfamily` rows are name, namespace and owner.
+fn apply_builtin_names(ctx: &ScanContext, rows: &mut [Row]) {
+    for row in rows {
+        let Some(&Datum::Oid(oid)) = row.first() else { continue };
+        let Some(b) = ctx.env.builtin_named(oid) else { continue };
+        if let [_, _, name, namespace, owner, ..] = row.as_mut_slice() {
+            *name = crate::vrel::rowbuild::d::name(&b.name);
+            (*namespace, *owner) = (Datum::Oid(b.namespace), Datum::Oid(b.owner));
+        }
     }
 }
 
@@ -178,6 +191,7 @@ impl VirtualRelation for PgOpfamily {
     }
     fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
         let mut rows = text_rows(ctx, &builtin::OPFAMILIES, req)?;
+        apply_builtin_names(ctx, &mut rows);
         rows.extend(super::pg_ext::opfamily_user_rows(ctx, req)?);
         Ok(rows)
     }

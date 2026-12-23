@@ -12,7 +12,7 @@
 //!   supported by PGArbor yet` (auto-updatable views are later work; document in the inventory); a
 //!   materialized view: 42809 `cannot change materialized view "v"`; a sequence: 42809 `cannot change
 //!   sequence "s"`; an index/composite type: 42809 `"x" is not a table`; a system catalog / virtual
-//!   relation (OID < 16384): 42501 `permission denied: "pg_class" is a system catalog` (PGArbor catalogs are read-only);
+//!   relation (OID < 16384): 42501 `permission denied: "pg_class" is a system catalog` (PGArbor catalogs are read-only), except that `pg_collation` opens;
 //!   foreign table: 0A000.
 //! * Alias: `UPDATE t AS x` / `INSERT INTO t AS x` -> the range entry's alias (columns referenced
 //!   as `x.c`; `t.c` is then invalid: 42P01 `invalid reference to FROM-clause entry for table "t"`
@@ -51,6 +51,7 @@
 use pgarbor_catalog::model::{acl_mode, Column, ConstraintKind, RelKind, TypeDef};
 use pgarbor_catalog::snapshot::{ClassRef, UserTypeRef};
 use pgarbor_catalog::{Relation, StoredExpr};
+use pgarbor_catalog::builtin::system_rels::relid;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::{builtin_proc, Volatility};
 use pgarbor_types::{oids, Datum, TypeId};
@@ -120,8 +121,10 @@ pub fn open_target_table(
     }
     let rel = env.resolve_relation(schema, &qn.name).map_err(|e| with_position(e, pos))?;
 
-    // Catalog and virtual relations are read-only (OID below FIRST_NORMAL_OID).
-    if rel.is_virtual() {
+    // Catalog and virtual relations are read-only (OID below FIRST_NORMAL_OID). `pg_collation` opens
+    // so that the executor can apply PostgreSQL's privilege check and a superuser's UPDATE.
+    let writable_catalog = rel.oid == relid::PG_COLLATION && kind != DmlKind::Copy;
+    if rel.is_virtual() && !writable_catalog {
         return Err(reject(
             SqlState::INSUFFICIENT_PRIVILEGE,
             format!("permission denied: \"{}\" is a system catalog", rel.name),
@@ -354,6 +357,7 @@ pub(super) fn type_default(b: &Binder, ty: Oid) -> Option<StoredExpr> {
             bound: None,
             depends_on: Vec::new(),
             casts: Default::default(),
+            xml_names: Default::default(),
             null_const: false,
         }),
         _ => None,

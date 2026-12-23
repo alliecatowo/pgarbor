@@ -175,14 +175,43 @@ impl<'a> CatalogTxn<'a> {
 
     /// Insert or replace an object (write-through).
     pub fn put(&mut self, obj: CatalogObject) -> Result<()> {
+        let lost = match &obj {
+            CatalogObject::Relation(new) => self.data.relations.get(&new.oid).map(|old| {
+                let kept = parents(new);
+                parents(old).into_iter().filter(|p| !kept.contains(p)).collect::<Vec<_>>()
+            }),
+            _ => None,
+        };
         persist::put_object(&mut *self.store, &obj)?;
         self.note_created_for_default_acl(&obj);
         let shared = pgarbor_common::shared_keys::is_shared_key(&persist::keys::object_key(obj.kind(), obj.oid()));
         self.changed_shared |= shared;
+        let analyzed = match &obj {
+            CatalogObject::Stats(stats) => Some(stats.relation),
+            _ => None,
+        };
         self.data.insert(obj);
         self.dirty = true;
         self.changed = true;
+        for parent in lost.unwrap_or_default() {
+            self.set_sticky_flags(parent, |r| r.had_subclass = true)?;
+        }
+        // ANALYZE brings both flags up to date.
+        if let Some(relation) = analyzed {
+            self.set_sticky_flags(relation, |r| (r.had_subclass, r.had_index) = (false, false))?;
+        }
         Ok(())
+    }
+
+    /// Apply `f` to a stored relation, writing it back only when that changes it.
+    fn set_sticky_flags(&mut self, oid: Oid, f: impl FnOnce(&mut Relation)) -> Result<()> {
+        let Some(old) = self.data.relations.get(&oid) else { return Ok(()) };
+        let mut new = Relation::clone(old);
+        f(&mut new);
+        if (new.had_subclass, new.had_index) == (old.had_subclass, old.had_index) {
+            return Ok(());
+        }
+        self.put(CatalogObject::Relation(new))
     }
 
     /// Delete an object (write-through); error `cache lookup failed` if it did not exist.
@@ -196,6 +225,14 @@ impl<'a> CatalogTxn<'a> {
             let acl = a.oid;
             self.remove(ObjKind::Ext, acl)?;
         }
+        let lost_parents = match kind {
+            ObjKind::Relation => self.data.relations.get(&oid).map(|r| parents(r)).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let indexed = match kind {
+            ObjKind::Index => self.data.indexes.get(&oid).map(|i| i.table),
+            _ => None,
+        };
         if !self.data.remove(kind, oid) {
             return Err(crate::errors::cache_lookup_failed(&format!("{kind:?}").to_lowercase(), oid));
         }
@@ -204,6 +241,12 @@ impl<'a> CatalogTxn<'a> {
         self.changed_shared |= pgarbor_common::shared_keys::is_shared_key(&persist::keys::object_key(kind, oid));
         self.dirty = true;
         self.changed = true;
+        for parent in lost_parents {
+            self.set_sticky_flags(parent, |r| r.had_subclass = true)?;
+        }
+        if let Some(table) = indexed {
+            self.set_sticky_flags(table, |r| r.had_index = true)?;
+        }
         Ok(())
     }
 
@@ -368,4 +411,9 @@ impl<'a> CatalogTxn<'a> {
         let snapshot = CatalogSnapshot::build(version, data)?;
         Ok(DdlResult { outcome, version, snapshot, changed })
     }
+}
+
+/// The inheritance and partition parents of a relation.
+fn parents(rel: &Relation) -> Vec<Oid> {
+    rel.inherits.iter().copied().chain(rel.partition_of.as_ref().map(|(p, _)| *p)).collect()
 }

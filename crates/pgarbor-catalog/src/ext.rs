@@ -960,7 +960,7 @@ impl CatalogEnv {
             });
         }
         if oid < pgarbor_common::FIRST_NORMAL_OID {
-            return builtin_opfamilies().into_iter().find(|f| f.oid == oid);
+            return builtin_opfamilies().into_iter().find(|f| f.oid == oid).map(|f| self.current_opfamily(f));
         }
         None
     }
@@ -989,14 +989,36 @@ impl CatalogEnv {
             });
         }
         if oid < pgarbor_common::FIRST_NORMAL_OID {
-            return builtin_opclasses().into_iter().find(|c| c.oid == oid);
+            return builtin_opclasses().into_iter().find(|c| c.oid == oid).map(|c| self.current_opclass(c));
         }
         None
     }
 
+    /// The stored name, schema and owner of a built-in that ALTER changed.
+    pub fn builtin_named(&self, oid: Oid) -> Option<&crate::model::BuiltinNamed> {
+        match self.snapshot().data().ext.get(&oid) {
+            Some(ExtObject::BuiltinNamed(b)) => Some(b),
+            _ => None,
+        }
+    }
+
+    fn current_opfamily(&self, mut f: OpFamilyInfo) -> OpFamilyInfo {
+        if let Some(b) = self.builtin_named(f.oid) {
+            (f.name, f.namespace, f.owner) = (b.name.clone(), b.namespace, b.owner);
+        }
+        f
+    }
+
+    fn current_opclass(&self, mut c: OpClassInfo) -> OpClassInfo {
+        if let Some(b) = self.builtin_named(c.oid) {
+            (c.name, c.namespace, c.owner) = (b.name.clone(), b.namespace, b.owner);
+        }
+        c
+    }
+
     /// All operator families (builtin then user).
     pub fn all_opfamilies(&self) -> Vec<OpFamilyInfo> {
-        let mut v = builtin_opfamilies();
+        let mut v: Vec<OpFamilyInfo> = builtin_opfamilies().into_iter().map(|f| self.current_opfamily(f)).collect();
         v.extend(self.snapshot().user_opfamilies().map(|f| OpFamilyInfo {
             oid: f.oid,
             method: f.method,
@@ -1009,7 +1031,7 @@ impl CatalogEnv {
 
     /// All operator classes (builtin then user).
     pub fn all_opclasses(&self) -> Vec<OpClassInfo> {
-        let mut v = builtin_opclasses();
+        let mut v: Vec<OpClassInfo> = builtin_opclasses().into_iter().map(|c| self.current_opclass(c)).collect();
         v.extend(self.snapshot().user_opclasses().filter_map(|c| self.opclass_info(c.oid)));
         v
     }

@@ -99,6 +99,8 @@ pub enum ObjClass {
     UserMapping,
     /// pg_parameter_acl (amendment pgarbor-catalog-parameter-acl).
     ParameterAcl,
+    /// pg_default_acl (amendment pgarbor-catalog-default-acl-address).
+    DefaultAcl,
 }
 
 impl ObjClass {
@@ -138,6 +140,7 @@ impl ObjClass {
             ObjClass::ForeignServer => PG_FOREIGN_SERVER,
             ObjClass::UserMapping => PG_USER_MAPPING,
             ObjClass::ParameterAcl => PG_PARAMETER_ACL,
+            ObjClass::DefaultAcl => crate::builtin::relid::PG_DEFAULT_ACL,
         }
     }
 
@@ -177,6 +180,7 @@ impl ObjClass {
             PG_FOREIGN_SERVER => ObjClass::ForeignServer,
             PG_USER_MAPPING => ObjClass::UserMapping,
             PG_PARAMETER_ACL => ObjClass::ParameterAcl,
+            crate::builtin::relid::PG_DEFAULT_ACL => ObjClass::DefaultAcl,
             _ => return None,
         })
     }
@@ -309,6 +313,11 @@ pub struct StoredExpr {
     ///   says `x::t`, so the choice is recorded here and used again on every re-bind.
     #[serde(default)]
     pub casts: Vec<StoredCast>,
+    /// XML element/attribute name lists (`XMLFOREST`, `XMLATTRIBUTES`) that the text alone does not
+    /// give back: names inferred from a column are escaped more (`:`, a leading `xml`) than the same
+    /// name written after `AS`, and the text writes `AS` for both, as PG prints them.
+    #[serde(default)]
+    pub xml_names: Vec<Vec<String>>,
     /// DDL-time only: the bound expression is a bare NULL constant. PG makes no pg_attrdef row for
     /// such a column default (`AddRelationNewConstraints`).
     #[serde(skip)]
@@ -331,7 +340,7 @@ pub struct StoredCast {
 impl StoredExpr {
     /// An expression without dependencies (constants).
     pub fn new(sql: impl Into<String>) -> StoredExpr {
-        StoredExpr { sql: sql.into(), bound: None, depends_on: Vec::new(), casts: Vec::new(), null_const: false }
+        StoredExpr { sql: sql.into(), bound: None, depends_on: Vec::new(), casts: Vec::new(), xml_names: Vec::new(), null_const: false }
     }
     /// Same expression with a dependency list.
     pub fn with_deps(mut self, deps: Vec<ObjectAddress>) -> StoredExpr {

@@ -731,7 +731,7 @@ fn bind_domain_check(se: &SessionEnv, base: TypeId, stored: &StoredExpr) -> Resu
     let sql = stored.sql.as_str();
     let env = se.stored_text_env();
     let _names = env.enter_stored(&stored.sql, &stored.depends_on);
-    let _casts = env.enter_stored_casts(&stored.casts);
+    let _casts = env.enter_stored_casts(&stored);
     let ctx = BindContext {
         env: &env,
         session: BindSession { database: EngineServices::database_name(se.services) },
@@ -847,7 +847,7 @@ mod tests {
                 int4(1),
                 BoundExpr::constant(Datum::Text("x".to_string()), TypeId::TEXT),
             ];
-            let row = RowExpr { args, names: vec!["a".to_string(), "b".to_string()] };
+            let row = RowExpr { args, names: vec!["a".to_string(), "b".to_string()], explicit_cast: false };
             let record = BoundExpr::new(ExprKind::Row(Box::new(row)), TypeId::of(2249));
             let sel = FieldSelect { arg: record, field: 2, field_name: "b".to_string() };
             match eval_field_select(ex, &sel, &[])? {

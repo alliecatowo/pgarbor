@@ -94,6 +94,13 @@ impl Stream {
             Stream::Unix(s) => s.shutdown(Shutdown::Both),
         }
     }
+    /// The server side of a TCP connection (`inet_server_addr()`); None for Unix sockets.
+    pub fn local_addr(&self) -> Option<SocketAddr> {
+        match self {
+            Stream::Tcp(s) => s.local_addr().ok(),
+            _ => None,
+        }
+    }
     pub fn peer_info(&self) -> PeerInfo {
         match self {
             #[cfg(test)]
