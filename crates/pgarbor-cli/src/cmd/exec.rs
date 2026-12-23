@@ -79,7 +79,6 @@ fn execute_items(ctx: &mut Ctx, args: &ExecArgs, session: &mut Session, branch: 
     let mut restricted = RestrictedMode::default();
     for item in items {
         match &item.kind {
-            ItemKind::Meta if item.text.trim() == "\\." => continue,
             ItemKind::Meta => match restricted.command(&item.text) {
                 Ok(true) => {}
                 Ok(false) => ctx.info(&format!("ignoring psql meta-command {}", item.text.trim())),
