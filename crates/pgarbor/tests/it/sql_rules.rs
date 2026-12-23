@@ -611,3 +611,12 @@ fn explain_of_a_catalog_update_runs_in_a_read_only_transaction() {
     assert_eq!(rows(&mut s, "EXPLAIN (COSTS OFF) UPDATE pg_collation SET collversion = NULL").len(), 2);
     execute(&mut s, "ROLLBACK");
 }
+
+#[test]
+fn a_wildcard_self_reference_uses_its_column_aliases() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let sql = "WITH RECURSIVE t(n, m) AS (SELECT 1, 2 UNION ALL SELECT r.* FROM t AS r(n, renamed) WHERE n < 0) \
+               SEARCH DEPTH FIRST BY n SET seq SELECT n, m FROM t";
+    assert_eq!(rows(&mut s, sql), [[Datum::Int4(1), Datum::Int4(2)]]);
+}
