@@ -351,7 +351,7 @@ fn default_value(ex: &mut Executor, e: &SqlJsonExpr, empty: bool, d: &BoundExpr,
     {
         let json = match eval(ex, &c.arg, row)? {
             Datum::Jsonb(j) => j,
-            Datum::Json(s) => parse::parse_jsonb(&s)?,
+            Datum::Json(s) => parse::parse_jsonb_in(ex.cx.se.io_ctx().env.database_text().encoding, &s)?,
             _ => return finish(ex, e, Datum::Null, row),
         };
         return coerce_item(ex, e, Some(Item::Json(Cow::Owned(json))), row).map_err(|err| coercion_error(err, empty, "DEFAULT"));
