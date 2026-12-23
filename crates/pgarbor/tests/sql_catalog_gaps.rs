@@ -300,3 +300,30 @@ fn toast_ctids_are_refused_once_rows_were_removed() {
     assert_eq!(s.simple_query(&places).unwrap_err().sqlstate, pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED);
     assert_eq!(rows(&mut s, &format!("SELECT count(*) FROM {toast}")), vec![vec![Datum::Int8(2)]]);
 }
+
+/// PostgreSQL 18.6: only an update that carries the stored value over keeps its chunk id.
+#[test]
+fn a_recomputed_long_value_gets_a_new_chunk_id() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE tt (id int PRIMARY KEY, v text)");
+    execute(&mut s, "ALTER TABLE tt ALTER v SET STORAGE EXTERNAL");
+    execute(&mut s, "INSERT INTO tt VALUES (1, repeat('x', 5000))");
+    let id = "SELECT pg_column_toast_chunk_id(v)::text FROM tt";
+    let mut held = rows(&mut s, id);
+    for value in ["v", "coalesce(v, 'a')", "CASE WHEN id = 1 THEN v END", "v::text", "(SELECT v FROM tt t2 WHERE t2.id = tt.id)"] {
+        execute(&mut s, &format!("UPDATE tt SET v = {value}"));
+        assert_eq!(rows(&mut s, id), held, "{value}");
+    }
+    for sql in [
+        "UPDATE tt SET v = v || ''",
+        "INSERT INTO tt VALUES (1, 'a') ON CONFLICT (id) DO UPDATE SET v = tt.v || ''",
+    ] {
+        execute(&mut s, sql);
+        let now = rows(&mut s, id);
+        assert_ne!(now, held, "{sql}");
+        held = now;
+    }
+    execute(&mut s, "INSERT INTO tt VALUES (1, 'a') ON CONFLICT (id) DO UPDATE SET v = tt.v");
+    assert_eq!(rows(&mut s, id), held);
+}

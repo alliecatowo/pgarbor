@@ -138,11 +138,15 @@ fn resolve_conflict(
     // SET expressions use the target layout. `apply_update` computes the stored generated columns of the
     // leaf, once, after its BEFORE UPDATE triggers.
     let new_row = partition::convert_row(root, td, &new_row);
-    let modified: Vec<i16> = assignments.iter()
-        .filter_map(|(attnum, _)| root.cols.iter().find(|c| c.attnum == *attnum))
-        .filter_map(|c| td.col_by_name(&c.name).map(|leaf| leaf.attnum))
-        .collect();
-    let Some(updated) = dml_update::apply_update(ex, td, rowid, &existing, new_row, Some(modified.as_slice()))? else {
+    let in_leaf = |attnum: &i16| {
+        let column = root.cols.iter().find(|c| c.attnum == *attnum)?;
+        td.col_by_name(&column.name).map(|leaf| leaf.attnum)
+    };
+    let modified: Vec<i16> = assignments.iter().filter_map(|(attnum, _)| in_leaf(attnum)).collect();
+    // The value of column `n` is slot `n - 1` of the existing row that starts `eval_row`.
+    let mut computed: Vec<i16> = dml_update::computed_attnums(assignments, &[]).iter().filter_map(in_leaf).collect();
+    computed.extend(dml_update::computed_attnums(&[], &td.stored_generated));
+    let Some(updated) = dml_update::apply_update(ex, td, rowid, &existing, new_row, Some(modified.as_slice()), &computed)? else {
         return Ok(ConflictOutcome::Skipped);
     };
     state.touched.insert((td.oid, rowid));
