@@ -916,6 +916,10 @@ fn validate_value(inner: &GucInner, idx: usize, text: &str) -> Result<String> {
         return isolation_value(def, text);
     }
     let value = guc_value::normalize(def, text)?;
+    // PG `check_default_with_oids`: tables cannot be declared WITH OIDS, so only `off` is accepted.
+    if name.eq_ignore_ascii_case("default_with_oids") && value == "on" {
+        return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "tables declared WITH OIDS are not supported"));
+    }
     if name.eq_ignore_ascii_case("application_name") {
         return Ok(clean_ascii(&value));
     }
@@ -1711,5 +1715,14 @@ mod tests {
         let table = GucTable::new(true);
         table.set("application_name", &["x y".to_string()], GucScope::Session).expect("set");
         assert_eq!(table.take_reported_changes(), vec![("application_name".to_string(), "x y".to_string())]);
+    }
+
+    #[test]
+    fn default_with_oids_accepts_only_off() {
+        let table = GucTable::new(true);
+        table.set("default_with_oids", &["off".to_string()], GucScope::Session).expect("off is accepted");
+        let err = table.set("default_with_oids", &["on".to_string()], GucScope::Session).expect_err("on is refused");
+        assert_eq!(err.sqlstate, SqlState::FEATURE_NOT_SUPPORTED);
+        assert_eq!(err.message, "tables declared WITH OIDS are not supported");
     }
 }

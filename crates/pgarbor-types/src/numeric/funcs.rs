@@ -128,7 +128,8 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
     let f: ScalarFn = match proc.oid {
         1708 => f_round_sql,
         1710 => f_trunc_sql,
-        1481 | 1741 => f_log10,
+        1481 => f_log10_sql_named,
+        1741 => f_log_sql_named,
         _ => match proc.prosrc {
             "hash_numeric" => f_hash_numeric,
             "hash_numeric_extended" => f_hash_numeric_extended,
@@ -339,6 +340,16 @@ fn f_trunc(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
 fn f_round_sql(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     let a = nm(arg(args, 0)?)?;
     Ok(Datum::Numeric(arith::round(a, 0)?))
+}
+
+/// SQL-language `log(numeric)` and `log10(numeric)` are `log(10, $1)` in PG's system_functions.sql,
+/// so an error they raise carries the CONTEXT line of that SQL function.
+fn f_log_sql_named(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    f_log10(args, ctx).map_err(|e| e.with_context_line("SQL function \"log\" statement 1"))
+}
+
+fn f_log10_sql_named(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    f_log10(args, ctx).map_err(|e| e.with_context_line("SQL function \"log10\" statement 1"))
 }
 
 /// SQL-language `trunc(numeric)` = trunc(x, 0).
@@ -628,7 +639,10 @@ fn f_lcm(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
             let q = xi / gi;
             let (yi, sy) = y.as_bigint_and_exponent();
             let prod = BigDecimal::new(yi, sy) * BigDecimal::new(q, 0);
-            Ok(Datum::Numeric(Numeric::Finite(prod.abs().with_scale(res_scale))))
+            // The product is stored like any other result: past the digit limit it overflows
+            // (`lcm(9999 * 10^131068 + (10^131068 - 1), 2)` in PostgreSQL's numeric test).
+            let res = Numeric::Finite(prod.abs().with_scale(res_scale));
+            Ok(Datum::Numeric(arith::check_range(res)?))
         }
         _ => Ok(Datum::Numeric(Numeric::NaN)),
     }
@@ -1048,6 +1062,27 @@ mod tests {
             assert_eq!(text_of(&l), "7.5");
             let l = f_lcm(&[Datum::Numeric(num("4")), Datum::Numeric(num("-6"))], ctx).expect("ok");
             assert_eq!(text_of(&l), "12");
+        });
+    }
+
+    /// PostgreSQL: `lcm(9999 * 10^131068 + (10^131068 - 1), 2)` is `value overflows numeric format`.
+    #[test]
+    fn lcm_past_the_digit_limit_overflows() {
+        with_ctx(|ctx| {
+            let big = format!("1{}", "0".repeat(131072));
+            let err = f_lcm(&[Datum::Numeric(num(&big)), Datum::Numeric(num("1"))], ctx).expect_err("overflow");
+            assert_eq!(err.message, "value overflows numeric format");
+        });
+    }
+
+    /// PostgreSQL numeric.sql: `select log(0.0)` is `cannot take logarithm of zero` with the CONTEXT
+    /// `SQL function "log" statement 1`, because log(numeric) is an SQL function.
+    #[test]
+    fn log_of_zero_carries_the_sql_function_context() {
+        with_ctx(|ctx| {
+            let err = f_log_sql_named(&[Datum::Numeric(num("0.0"))], ctx).expect_err("zero");
+            assert_eq!(err.message, "cannot take logarithm of zero");
+            assert_eq!(err.context.as_deref(), Some("SQL function \"log\" statement 1"));
         });
     }
 

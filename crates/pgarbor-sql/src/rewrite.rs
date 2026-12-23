@@ -157,7 +157,7 @@ fn reprint(
             b.keep_virtual_columns = true;
             let bound = bind_subselect(b, &query, &[])?;
             let names: Vec<String> = rel.columns.iter().filter(|c| !c.dropped).map(|c| c.name.clone()).collect();
-            deparse_viewdef(new, &bound, &names, DeparseOptions::default())?
+            deparse_viewdef(new, &bound, &names, DeparseOptions::default(), &pgarbor_types::IoConfig::default())?
         } else {
             let bound = bind_stored_expr(b, stored, owner, policy_ctx())?;
             with_binder(new, &stored.sql, |printer| store_expr(printer, &bound, Some(owner), &column))?.sql
@@ -659,7 +659,7 @@ fn rewrite_expression(sql: &str, change: &NameChange, env: &CatalogEnv, depends_
         bound
     })?;
     let namer = TableColumns { names: post_names, table: owner_name };
-    let dctx = DeparseCtx { env, catalog: env, namer: &namer, opts: DeparseOptions::default() };
+    let dctx = DeparseCtx { env, catalog: env, namer: &namer, opts: DeparseOptions::default(), io: &pgarbor_types::IoConfig::default() };
     deparse_expr(&dctx, &bound)
 }
 
@@ -838,7 +838,7 @@ pub(crate) fn bind_view_with(
             .map(|(old, col)| old.clone().unwrap_or_else(|| col.name.clone()))
             .collect()
     };
-    deparse_viewdef(env, &bq, &names, opts)
+    deparse_viewdef(env, &bq, &names, opts, &pgarbor_types::IoConfig::default())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -874,7 +874,7 @@ mod tests {
                 b.bare_outer = bare_outer;
                 let bound = bind_subselect(b, &*stored_query(sql)?, &[])?;
                 let names: Vec<String> = bound.output.iter().map(|c| c.name.clone()).collect();
-                Ok((deparse_viewdef(&env, &bound, &names, DeparseOptions::default())?, b.bare_outer))
+                Ok((deparse_viewdef(&env, &bound, &names, DeparseOptions::default(), &pgarbor_types::IoConfig::default())?, b.bare_outer))
             })
             .unwrap_or_else(|e| panic!("{sql}: {e:?}"))
         };

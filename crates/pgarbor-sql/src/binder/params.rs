@@ -309,6 +309,22 @@ mod tests {
     }
 
     #[test]
+    fn unlimited_params_lift_the_routine_limit() -> Result<()> {
+        // Inside a utility statement of a routine every `$n` is 42P02 (no values); an EXPLAIN (GENERIC_PLAN)
+        // is bound with its `$n` unbound, so the limit is lifted for that scope only.
+        let (_kv, env) = testing::bootstrapped()?;
+        let ctx = ctx_for(&env, vec![]);
+        let src = SourceMap::new("");
+        assert_eq!(super::super::plhook::param_limit(&src), None);
+        super::super::plhook::unlimited_params(&src, || {
+            assert_eq!(super::super::plhook::param_limit(&src), None);
+        });
+        let mut b = Binder::new(&ctx, &src);
+        assert!(bind_param(&mut b, "$1", Some(1)).is_ok());
+        Ok(())
+    }
+
+    #[test]
     fn placeholder_text_validation() -> Result<()> {
         let (_kv, env) = testing::bootstrapped()?;
         let ctx = ctx_for(&env, vec![]);

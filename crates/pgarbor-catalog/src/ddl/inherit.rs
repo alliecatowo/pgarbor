@@ -393,6 +393,7 @@ impl<'a> CatalogTxn<'a> {
                     }
                     if local.not_null.is_some() {
                         target.not_null = local.not_null.clone();
+                        target.not_null_no_inherit = local.not_null_no_inherit;
                     }
                     target.identity = local.identity.clone();
                     target.serial = local.serial;

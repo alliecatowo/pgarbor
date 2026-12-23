@@ -206,6 +206,8 @@ pub struct CteRt {
     pub(crate) store: Option<SharedStore>,
     /// With statistics: the `Recursive Union` node.
     pub(crate) union: Option<UnionStats>,
+    /// The recursive CTEs whose working tables the rows depend on: they are stale at the next iteration.
+    pub reads: Vec<usize>,
 }
 
 /// What a `Recursive Union` counts for EXPLAIN ANALYZE.
@@ -246,6 +248,8 @@ pub struct Runtime {
     pub support_funcs: HashMap<Oid, FuncHandle>,
     pub subplans: Vec<SubPlanRt>,
     pub ctes: Vec<CteRt>,
+    /// The CTEs whose bodies are running, by index into `ctes`, innermost last.
+    pub running_ctes: Vec<usize>,
     /// EXPLAIN ANALYZE actuals by pre-order node index (see [`Instrumented`]).
     pub stats: Option<Rc<RefCell<Vec<NodeActual>>>>,
     /// Stores whose space the nodes report, by node index. Several nodes can share one.
@@ -560,12 +564,15 @@ impl PlanStream {
         Ok(())
     }
 
-    /// Get the query of a cursor that locks rows ready to run later, row by row: it keeps its snapshot,
-    /// its command id and its table locks from now on. Returns the tables a `CURRENT OF` can name.
+    /// Get the query of a cursor ready to run later, as it is read: it keeps its snapshot,
+    /// the command id its row locks carry and its table locks from now on. Returns the tables a `CURRENT OF` can name.
     pub(crate) fn suspend(&mut self, plan: &pgarbor_plan::plan::Plan, cx: &mut ExecContext) -> Result<Vec<RowPosition>> {
         self.pin_snapshot(cx)?;
         let mut ex = Executor::new(&mut self.rt, cx);
-        ex.output_command()?;
+        // Only a query that locks rows marks them, which takes a command id.
+        if self.locks_rows {
+            ex.output_command()?;
+        }
         let subplans = plan.subplans.iter().map(|s| &s.plan);
         for node in std::iter::once(&plan.root).chain(subplans) {
             lock_tables(&mut ex, node)?;

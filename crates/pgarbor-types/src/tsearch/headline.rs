@@ -121,6 +121,12 @@ impl Options {
                 return fail("MaxFragments must be >= 0");
             }
         }
+        for (name, value) in [("StartSel", &o.start_sel), ("StopSel", &o.stop_sel), ("FragmentDelimiter", &o.delimiter)] {
+            if value.len() > i16::MAX as usize {
+                let msg = format!("value for \"{name}\" is too long");
+                return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, msg));
+            }
+        }
         Ok(o)
     }
 }

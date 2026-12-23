@@ -144,9 +144,6 @@ impl CatalogTxn<'_> {
                 format!("function {} must return type event_trigger", function.display()),
             ));
         }
-        if event == "login" {
-            return Err(PgError::unimplemented("CAT-EXT-03", "login event triggers"));
-        }
         let oid = self.new_oid()?;
         let owner = self.current_user();
         let trigger = EventTrigger { oid, name: name.into(), event: event.into(), owner, func, enabled: b'O', tags };

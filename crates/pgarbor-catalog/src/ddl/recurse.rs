@@ -334,7 +334,9 @@ impl<'a> CatalogTxn<'a> {
         let Some(attnum) = rel.column_by_name(column).map(|c| c.attnum) else { return Ok(false) };
         if let Some(con) = self.rec_not_null(child, attnum)? {
             if con.no_inherit {
-                return Err(self.no_inherit_conflict(&con)?);
+                let conflict = self.no_inherit_conflict(&con)?;
+                return Err(PgError::new(SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE, conflict.message)
+                    .with_hint("You might need to make the existing constraint inheritable using ALTER TABLE ... ALTER CONSTRAINT ... INHERIT."));
             }
             if valid && !con.validated {
                 self.follow_up(FollowUp::ValidateNotNull { table: child, attnum });
@@ -364,12 +366,6 @@ impl<'a> CatalogTxn<'a> {
             None => None,
         };
         let children = self.rec_children(table)?;
-        if only && con.is_some() && !children.is_empty() && rel.kind == RelKind::PartitionedTable {
-            return Err(table_definition(
-                "cannot remove constraint from only the partitioned table when partitions exist".into(),
-            )
-            .with_hint(NO_ONLY_HINT));
-        }
         self.drop_not_null(table, column)?;
         match con {
             Some(con) if !con.no_inherit => {
@@ -394,8 +390,7 @@ impl<'a> CatalogTxn<'a> {
                                 crel.name
                             )))
                         }
-                        Some(con) if con.no_inherit => return Err(self.no_inherit_conflict(&con)?),
-                        Some(_) => {}
+                        Some(con) => super::constraint::verify_not_null_for_key(&con, column, &crel.name)?,
                     }
                 }
             }
@@ -427,12 +422,6 @@ impl<'a> CatalogTxn<'a> {
         let inheritable = con.as_ref().is_some_and(|c| {
             matches!(c.kind, ConstraintKind::Check | ConstraintKind::NotNull) && !c.no_inherit
         });
-        if only && inheritable && !children.is_empty() && rel.kind == RelKind::PartitionedTable {
-            return Err(table_definition(
-                "cannot remove constraint from only the partitioned table when partitions exist".into(),
-            )
-            .with_hint(NO_ONLY_HINT));
-        }
         // A NOT NULL constraint is matched in the children by column, not by name.
         let column = con
             .as_ref()
@@ -534,25 +523,31 @@ impl<'a> CatalogTxn<'a> {
                 }
                 Ok(())
             }
-            ConstraintSpecKind::PrimaryKey { columns, .. } if !partitioned => {
+            ConstraintSpecKind::PrimaryKey { .. } | ConstraintSpecKind::UsingIndex { primary: true, .. }
+                if !partitioned =>
+            {
                 let children = self.rec_children(table)?;
                 let mut had = Vec::new();
-                for column in columns {
-                    let attnum = rel.column_by_name(column).map(|c| c.attnum);
-                    had.push(match attnum {
-                        Some(a) => self.rec_not_null(table, a)?.is_some(),
-                        None => false,
-                    });
+                for column in &rel.columns {
+                    if self.rec_not_null(table, column.attnum)?.is_some() {
+                        had.push(column.attnum);
+                    }
                 }
-                self.add_constraint(table, spec)?;
+                let created = self.add_constraint(table, spec)?;
                 if children.is_empty() {
                     return Ok(());
                 }
-                for (column, had) in columns.iter().zip(had) {
-                    let Some(attnum) = rel.column_by_name(column).map(|c| c.attnum) else { continue };
-                    if let (false, Some(con)) = (had, self.rec_not_null(table, attnum)?) {
+                let keys: Vec<i16> = created
+                    .iter()
+                    .filter_map(|c| self.data().constraints.get(c))
+                    .filter(|c| c.kind == ConstraintKind::PrimaryKey)
+                    .flat_map(|c| c.columns.clone())
+                    .collect();
+                for attnum in keys.into_iter().filter(|a| !had.contains(a)) {
+                    let Some(column) = rel.column(attnum) else { continue };
+                    if let Some(con) = self.rec_not_null(table, attnum)? {
                         for &child in &children {
-                            self.propagate_not_null(child, column, &con.name, con.validated)?;
+                            self.propagate_not_null(child, &column.name, &con.name, con.validated)?;
                         }
                     }
                 }
@@ -591,15 +586,16 @@ impl<'a> CatalogTxn<'a> {
             for &child in &children {
                 let crel = self.rec_rel(child)?;
                 let found = match crel.column_by_name(column).map(|c| c.attnum) {
-                    Some(a) => self.rec_not_null(child, a)?.is_some(),
-                    None => false,
+                    Some(a) => self.rec_not_null(child, a)?,
+                    None => None,
                 };
-                if !found {
+                let Some(found) = found else {
                     return Err(PgError::new(
                         SqlState::INTERNAL_ERROR,
                         format!("column \"{column}\" of table \"{}\" is not marked NOT NULL", crel.name),
                     ));
-                }
+                };
+                super::constraint::verify_not_null_for_key(&found, column, &crel.name)?;
             }
             self.not_null_recursing(rel.oid, column, false, false, |ddl| {
                 ddl.ensure_not_null(rel.oid, attnum, None, true).map(|_| ())

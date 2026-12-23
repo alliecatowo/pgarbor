@@ -449,13 +449,10 @@ impl Parser {
         }
     }
 
-    fn precision(&mut self) -> Result<Option<u32>> {
-        match self.peek().clone() {
-            Tok::Number(n) => {
-                let v = n.parse::<u32>().map_err(|_| self.error())?;
-                self.pos += 1;
-                Ok(Some(v))
-            }
+    /// The optional unsigned precision of a datetime method; its range is checked on execution.
+    fn precision(&mut self) -> Result<Option<crate::numeric::Numeric>> {
+        match self.peek() {
+            Tok::Number(_) => Ok(Some(self.int_arg()?)),
             _ => Ok(None),
         }
     }

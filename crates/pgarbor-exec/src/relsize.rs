@@ -18,7 +18,7 @@ use pgarbor_catalog::vrel::{self, ScanContext, ScanRequest};
 use pgarbor_catalog::acl::RoleGraph;
 use pgarbor_catalog::{builtin, CatalogEnv, CatalogSnapshot};
 use pgarbor_common::kv::prefix_upper_bound;
-use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_common::{Oid, PgError, Result, SqlState, FIRST_NORMAL_OID};
 use pgarbor_types::context::TypeEnv;
 use pgarbor_types::keycodec::{self, KeyColumn};
 use pgarbor_types::physical::{
@@ -199,6 +199,10 @@ fn index_pages(ex: &mut Executor, oid: Oid) -> Result<u32> {
 fn toast_owner_pages(ex: &mut Executor, toast: Oid) -> Result<(u32, u32)> {
     let owner = ex.cx.se.env.snapshot().toast_owner(toast).map(|r| r.oid);
     let owner = owner.ok_or_else(|| PgError::internal(format!("TOAST table {toast} has no owner")))?;
+    if owner < FIRST_NORMAL_OID {
+        // No value of a catalog is stored out of line: the table is empty, and its index has its first page.
+        return Ok((0, 1));
+    }
     Ok(table_pages(ex, owner, Indexes::None)?.toast)
 }
 

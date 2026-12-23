@@ -70,6 +70,7 @@ use pgarbor_types::registry;
 use pgarbor_types::cast::apply_cast;
 use pgarbor_types::catalog_data::{builtin_proc, CastContext, ImplModule, Volatility};
 use pgarbor_types::context::{FuncCtx, TestSession, TypeEnv};
+use pgarbor_types::datetime::tz::fixed_offset;
 use pgarbor_types::io::output_opt;
 use pgarbor_types::{oids, Datum, TypeId};
 use sqlparser::parser::Parser;
@@ -818,11 +819,9 @@ fn bind_column_def(b: &mut Binder, cd: &ColumnDef, ev: &Evolving) -> Result<Boun
         let option = &od.option;
         match option {
             ColumnOption::NotNull => {
-                let cname = match &od.name {
-                    Some(id) => Some(b.ident(id)),
-                    None => None,
-                };
+                let (cname, no_inherit) = super::ddl_table::not_null_clause(b, od.name.as_ref());
                 spec.not_null = Some(cname);
+                spec.not_null_no_inherit = no_inherit;
             }
             ColumnOption::Null => {
                 if spec.not_null.is_some() {
@@ -1112,9 +1111,8 @@ fn cmd_rename_column(
         Some(i) => i,
         None => return Err(errors::column_does_not_exist(&old)),
     };
-    if ev.find(&new).is_some() {
-        return Err(errors::column_already_exists(&new, &ev.rel_name));
-    }
+    // The name clash is checked by the catalog for each relation of the inheritance tree, children first (PG
+    // `renameatt_internal`), so the error names the first child that clashes, not always this relation.
     ev.cols[idx].name = new.clone();
     out.push(AlterTableCmd::RenameColumn { old, new });
     Ok(())
@@ -1168,7 +1166,22 @@ fn cmd_alter_column_type(
         }
     };
     let had_using = using.is_some();
-    let arg_expr = match using_bound {
+    let generated = generated_kind(b, ev.oid, col);
+    if generated == Some(GeneratedKind::Virtual) {
+        super::ddl_table::check_virtual_generated_type(b.env, col, new_ty.oid)?;
+    }
+    // A stored generated column is computed anew from its expression, not converted from its old value.
+    let generation = match generated {
+        Some(GeneratedKind::Stored) => {
+            let snap = b.env.snapshot().clone();
+            match snap.relation(ev.oid).and_then(|r| r.column_by_name(col)).and_then(|c| c.default.as_ref()) {
+                Some(d) => Some(bind_stored_expr(b, &d.expr, ev.oid, ExprCtx::check())?),
+                None => None,
+            }
+        }
+        _ => None,
+    };
+    let arg_expr = match using_bound.or(generation) {
         Some(x) => x,
         None => BoundExpr::column(0, 1, attnum, old_ty),
     };
@@ -1212,7 +1225,15 @@ fn cmd_alter_column_type(
             new_ty.oid,
         )?
     };
-    let needs_rewrite = rewrite_needed(old_ty, new_ty, binary, plain);
+    // The two timestamps are the same number while the session's zone has no offset and never had one (PG
+    // `ATColumnChangeRequiresRewrite`).
+    let same_instants = matches!(
+        (old_ty.oid, new_ty.oid),
+        (oids::TIMESTAMP, oids::TIMESTAMPTZ) | (oids::TIMESTAMPTZ, oids::TIMESTAMP)
+    ) && fixed_offset(&b.ctx.io_config.time_zone)? == Some(0);
+    // Nothing of a virtual column is stored.
+    let needs_rewrite =
+        generated != Some(GeneratedKind::Virtual) && rewrite_needed(old_ty, new_ty, binary || same_instants, plain);
 
     // The column default is re-bound to the new type (PG `RememberAllDependentForRebuilding`), in the
     // table and in every inheritor: an inheritor may have a default of its own.
@@ -1222,12 +1243,12 @@ fn cmd_alter_column_type(
         let snap = b.env.snapshot().clone();
         let own = snap.relation(ev.oid).and_then(|r| r.columns.get(idx)).and_then(|c| c.default.as_ref());
         if let Some(d) = own.filter(|_| ev.cols[idx].has_default) {
-            new_default = Some(Some(retyped_default(b, &d.expr, ev.oid, col, new_ty)?));
+            new_default = Some(Some(retyped_default(b, &d.expr, ev.oid, col, new_ty, generated.is_some())?));
         }
         for child in snap.inheritance_tree(ev.oid).into_iter().skip(1) {
             let default = snap.relation(child).and_then(|r| r.column_by_name(col)).and_then(|c| c.default.as_ref());
             if let Some(d) = default {
-                inheritor_defaults.push((child, retyped_default(b, &d.expr, child, col, new_ty)?));
+                inheritor_defaults.push((child, retyped_default(b, &d.expr, child, col, new_ty, generated.is_some())?));
             }
         }
     }
@@ -1269,8 +1290,10 @@ fn split_type_collation(using: Option<&Expr>) -> (Option<ObjectName>, Option<&Ex
 }
 
 /// The stored default `stored` of `table`, coerced to the new type of its column.
-fn retyped_default(b: &mut Binder, stored: &StoredExpr, table: Oid, col: &str, new_ty: TypeId) -> Result<StoredExpr> {
-    let bound = bind_stored_expr(b, stored, table, ExprCtx::column_default())?;
+fn retyped_default(b: &mut Binder, stored: &StoredExpr, table: Oid, col: &str, new_ty: TypeId, generated: bool) -> Result<StoredExpr> {
+    // A generation expression reads the columns of its row; a default reads none.
+    let context = if generated { ExprCtx::check() } else { ExprCtx::column_default() };
+    let bound = bind_stored_expr(b, stored, table, context)?;
     let arg = BoundArg::new(bound, None);
     match try_coerce(b, &arg, new_ty, CastContext::Assignment, CoercionForm::Implicit)? {
         Some(e) => store_expr(b, &e, Some(table), &no_names),
@@ -1279,6 +1302,10 @@ fn retyped_default(b: &mut Binder, stored: &StoredExpr, table: Oid, col: &str, n
             format!("default for column \"{col}\" cannot be cast automatically to type {}", b.type_name(new_ty)),
         )),
     }
+}
+
+fn generated_kind(b: &Binder, table: Oid, col: &str) -> Option<GeneratedKind> {
+    b.env.snapshot().relation(table).and_then(|r| r.column_by_name(col)).and_then(|c| c.generated)
 }
 
 /// Whether the ALTER TYPE rewrites the table (PG `ATColumnChangeRequiresRewrite`, simplified).
@@ -1393,6 +1420,15 @@ fn cmd_alter_column(
                         SqlState::INVALID_TABLE_DEFINITION,
                         format!("cannot alter inherited column \"{col}\""),
                     ),
+                    b.pos_span(column.span),
+                ));
+            }
+            // Neither is a USING for a generated column, which would not hold what its expression says.
+            let generated = generated_kind(b, ev.oid, &col).is_some();
+            if generated && using.as_ref().is_some_and(|e| split_type_collation(Some(e)).1.is_some()) {
+                return Err(diag::with_position(
+                    PgError::new(SqlState::INVALID_COLUMN_DEFINITION, "cannot specify USING when altering type of generated column")
+                        .with_detail(format!("Column \"{col}\" is a generated column.")),
                     b.pos_span(column.span),
                 ));
             }
@@ -1983,6 +2019,15 @@ pub fn bind_attach_partition(
         }
         return Err(b.env.missing_relation(qn.schema_str(), &qn.name));
     };
+    // `lookup_target` reports every index as `Index`; the catalog knows the partitioned ones.
+    let kind = match kind {
+        RelKind::Index => b.env.snapshot().class_identity(oid).map_or(kind, |(_, _, k)| k),
+        other => other,
+    };
+    if kind == RelKind::PartitionedIndex {
+        // ALTER TABLE accepts the index, but a partition of one has no bound (PG `transformPartitionCmd`).
+        return Err(PgError::new(SqlState::INVALID_OBJECT_DEFINITION, format!("\"{}\" is not a partitioned table", qn.name)));
+    }
     if kind != RelKind::PartitionedTable {
         return Err(errors::alter_action_not_supported("ATTACH PARTITION", &qn.name, kind_plural(kind)));
     }

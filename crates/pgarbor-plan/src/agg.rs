@@ -694,6 +694,7 @@ mod tests {
                 star,
                 variadic: false,
                 levels_up: 0,
+                json: None,
             })),
             TypeId::INT8,
         )

@@ -194,6 +194,7 @@ struct Walker<'v, 'a> {
     exists_at: u32,
     /// Soft errors are not reported: a silent call, or inside a predicate.
     quiet: bool,
+    warnings: Vec<PgError>,
     first_only: bool,
     /// How many `eval` calls are active; the path's own result list is filled at depth one.
     nesting: u32,
@@ -670,14 +671,19 @@ impl<'v, 'a> Walker<'v, 'a> {
                 };
                 finite(&n)?;
                 if let Method::Decimal(Some(precision), scale) = m {
-                    let precision = nfuncs::to_i32(precision)?;
+                    let precision = nfuncs::to_i32(precision).map_err(|_| {
+                        soft(b"22036", format!("precision of jsonpath item method .{name}() is out of range for type integer"))
+                    })?;
                     if !(1..=1000).contains(&precision) {
                         return Err(Fail::Soft(PgError::new(
                             SqlState::INVALID_PARAMETER_VALUE,
                             format!("NUMERIC precision {precision} must be between 1 and 1000"),
                         )));
                     }
-                    let scale = scale.as_ref().map(nfuncs::to_i32).transpose()?.unwrap_or(0);
+                    let scale = scale.as_ref().map(nfuncs::to_i32).transpose().map_err(|_| {
+                        soft(b"22036", format!("scale of jsonpath item method .{name}() is out of range for type integer"))
+                    })?;
+                    let scale = scale.unwrap_or(0);
                     if !(-1000..=1000).contains(&scale) {
                         return Err(Fail::Soft(PgError::new(
                             SqlState::INVALID_PARAMETER_VALUE,
@@ -747,10 +753,10 @@ impl<'v, 'a> Walker<'v, 'a> {
             Method::Date | Method::Time(_) | Method::TimeTz(_) | Method::Timestamp(_) | Method::TimestampTz(_) => {
                 let (kind, precision) = match m {
                     Method::Date => (Kind::Date, None),
-                    Method::Time(p) => (Kind::Time, *p),
-                    Method::TimeTz(p) => (Kind::TimeTz, *p),
-                    Method::Timestamp(p) => (Kind::Timestamp, *p),
-                    Method::TimestampTz(p) => (Kind::TimestampTz, *p),
+                    Method::Time(p) => (Kind::Time, p.as_ref()),
+                    Method::TimeTz(p) => (Kind::TimeTz, p.as_ref()),
+                    Method::Timestamp(p) => (Kind::Timestamp, p.as_ref()),
+                    Method::TimestampTz(p) => (Kind::TimestampTz, p.as_ref()),
                     _ => return Err(PgError::internal("jsonpath: not a datetime method").into()),
                 };
                 let s = item.string().ok_or_else(|| {
@@ -759,7 +765,20 @@ impl<'v, 'a> Walker<'v, 'a> {
                 let unrecognized = || soft(b"22031", format!("{name} format is not recognized: \"{s}\""));
                 let parsed = Dt::parse(s).ok_or_else(unrecognized)?;
                 let dt = parsed.cast(kind, &self.zone)?.ok_or_else(unrecognized)?;
-                Ok(vec![Item::Datetime(precision.map_or(dt, |p| dt.round(p)))])
+                let Some(precision) = precision else { return Ok(vec![Item::Datetime(dt)]) };
+                let precision = nfuncs::to_i32(precision).map_err(|_| {
+                    soft(b"22031", format!("time precision of jsonpath item method .{name}() is out of range for type integer"))
+                })?;
+                // Dates take no precision, so the kinds here are those with a type modifier.
+                let oid = match kind {
+                    Kind::Time => crate::oids::TIME,
+                    Kind::TimeTz => crate::oids::TIMETZ,
+                    Kind::Timestamp => crate::oids::TIMESTAMP,
+                    _ => crate::oids::TIMESTAMPTZ,
+                };
+                let (precision, warnings) = crate::typmod::typmod_in(oid, &[precision])?;
+                self.warnings.extend(warnings);
+                Ok(vec![Item::Datetime(dt.round(precision.unsigned_abs()))])
             }
         }
     }
@@ -897,6 +916,8 @@ pub struct Found<'a> {
     pub items: Vec<Item<'a>>,
     /// An error that `silent` suppressed; `items` holds what was found before it.
     pub suppressed: bool,
+    /// Warnings raised on the way, for the caller to report.
+    pub warnings: Vec<PgError>,
 }
 
 /// Evaluate `path` against `root`. With `silent`, suppressible errors end the sequence quietly.
@@ -923,12 +944,13 @@ fn evaluate<'a>(path: &JsonPath, root: Item<'a>, vars: &Vars<'a>, zone: Zone<'_>
         first_only,
         exists_at: u32::from(first_only),
         quiet: silent,
+        warnings: Vec::new(),
         nesting: 0,
     };
     let mut items = Vec::new();
     match walker.eval(&path.expr, &root, &mut items) {
-        Ok(()) | Err(Fail::Stop) => Ok(Found { items, suppressed: false }),
-        Err(Fail::Soft(_)) if silent => Ok(Found { items, suppressed: true }),
+        Ok(()) | Err(Fail::Stop) => Ok(Found { items, suppressed: false, warnings: walker.warnings }),
+        Err(Fail::Soft(_)) if silent => Ok(Found { items, suppressed: true, warnings: walker.warnings }),
         Err(Fail::Soft(e) | Fail::Hard(e)) => Err(e),
     }
 }

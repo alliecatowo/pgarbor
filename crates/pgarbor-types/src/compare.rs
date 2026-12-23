@@ -906,21 +906,72 @@ pub fn require_comparable(env: &dyn TypeEnv, oid: Oid, eq: bool) -> Result<()> {
 /// True if values of `ty` can be ordered (default btree opclass exists: false for json, xml, point...).
 // CONTRACT
 pub fn is_orderable(env: &dyn TypeEnv, ty: TypeId) -> Result<bool> {
+    // PG has no default btree operator class for xid or cid (only equality and hashing), although
+    // they are compared as unsigned integers here.
+    if matches!(ty.oid, oids::XID | oids::CID) {
+        return Ok(false);
+    }
     let kind = kind_of(env, ty)?;
     kind_orderable(env, &kind)
-}
-
-/// Whether [`cmp_datums`] is a total order for `ty`. The comparison of an extension type need not be:
-/// cubes with different numbers of dimensions can form a cycle.
-pub fn has_total_order(env: &dyn TypeEnv, ty: TypeId) -> Result<bool> {
-    // Ranges and records name the types of their values themselves, so nothing is known of them here.
-    kind_has_keys(env, &kind_of(env, ty)?, false, &mut HashSet::new())
 }
 
 /// Whether equal values of `ty` have equal keys, so that they can be matched by hashing. Not so for cube,
 /// for which PostgreSQL has no hash operator class: a NaN coordinate equals every number.
 pub fn has_equality_key(env: &dyn TypeEnv, ty: TypeId) -> Result<bool> {
-    kind_has_keys(env, &kind_of(env, ty)?, true, &mut HashSet::new())
+    kind_has_keys(env, &kind_of(env, ty)?, &mut HashSet::new())
+}
+
+/// Whether PostgreSQL finds a hash function for `ty` (the type cache's `hash_proc`), so that a plan can
+/// match its values by hashing. Several types that can be sorted have none. An anonymous record is not
+/// known to have one before its fields are seen.
+pub fn is_hashable(env: &dyn TypeEnv, ty: TypeId) -> Result<bool> {
+    hash_function(env, ty.oid)
+}
+
+fn hash_function(env: &dyn TypeEnv, oid: Oid) -> Result<bool> {
+    if oid == oids::RECORD || crate::array::funcs::lacks_hash_opclass(oid) {
+        return Ok(false);
+    }
+    Ok(match classify(env, oid)? {
+        Kind::Unsupported(_) | Kind::Unknown => false,
+        Kind::Extension(order) => order.has_sort_key(),
+        kind => {
+            let info = registry::type_info(env, oid)?;
+            if info.is_domain() {
+                return hash_function(env, info.basetype);
+            }
+            match kind {
+                Kind::Array(_) => hash_function(env, info.elem)?,
+                Kind::Composite(_) => {
+                    for f in env.composite_fields(oid).unwrap_or_default().iter().filter(|f| !f.dropped) {
+                        if !hash_function(env, f.type_id.oid)? {
+                            return Ok(false);
+                        }
+                    }
+                    true
+                }
+                Kind::Range => range::range_subtype_of(env, oid).map_or(Ok(true), |subtype| hash_function(env, subtype))?,
+                _ => true,
+            }
+        }
+    })
+}
+
+/// The 42883 of `hash_record` for an anonymous record, or an array of them, with a field that has no hash
+/// function.
+pub fn check_record_hash(env: &dyn TypeEnv, ty: TypeId) -> Result<()> {
+    if ty.oid == oids::RECORD_ARRAY {
+        return check_record_hash(env, anon_record::element_type(ty, oids::RECORD));
+    }
+    for field in anon_record::field_types(env, ty).iter().flat_map(|fields| fields.iter()) {
+        if matches!(field.oid, oids::RECORD | oids::RECORD_ARRAY) {
+            check_record_hash(env, *field)?;
+        } else if !is_hashable(env, *field)? {
+            let message = crate::array::funcs::missing_hash_function(&names::display_name(env, field.oid), false);
+            return Err(PgError::new(SqlState::UNDEFINED_FUNCTION, message));
+        }
+    }
+    Ok(())
 }
 
 /// Whether `ty` has equality and hashing but no ordering (`aclitem` and arrays of it), so that it
@@ -933,15 +984,14 @@ pub fn is_hash_only(env: &dyn TypeEnv, ty: TypeId) -> Result<bool> {
     Ok(matches!(kind, Kind::AclItem))
 }
 
-/// `opaque` is the answer for a kind that does not tell what it holds. `seen` holds the composite types
-/// already walked: nested types can share their members along exponentially many paths.
-fn kind_has_keys(env: &dyn TypeEnv, kind: &Kind, opaque: bool, seen: &mut HashSet<Oid>) -> Result<bool> {
+/// `seen` holds the composite types already walked: nested types can share their members along exponentially many paths.
+fn kind_has_keys(env: &dyn TypeEnv, kind: &Kind, seen: &mut HashSet<Oid>) -> Result<bool> {
     Ok(match kind {
         Kind::Extension(order) => order.has_sort_key(),
-        Kind::Array(k) => kind_has_keys(env, k, opaque, seen)?,
+        Kind::Array(k) => kind_has_keys(env, k, seen)?,
         Kind::Row(fields) => {
             for field in fields {
-                if !kind_has_keys(env, field, opaque, seen)? {
+                if !kind_has_keys(env, field, seen)? {
                     return Ok(false);
                 }
             }
@@ -951,13 +1001,13 @@ fn kind_has_keys(env: &dyn TypeEnv, kind: &Kind, opaque: bool, seen: &mut HashSe
         Kind::Composite(oid) if !seen.insert(*oid) => true,
         Kind::Composite(oid) => {
             for f in env.composite_fields(*oid).unwrap_or_default().iter().filter(|f| !f.dropped) {
-                if !kind_has_keys(env, &classify(env, f.type_id.oid)?, opaque, seen)? {
+                if !kind_has_keys(env, &classify(env, f.type_id.oid)?, seen)? {
                     return Ok(false);
                 }
             }
             true
         }
-        Kind::Range | Kind::Record => opaque,
+        // Ranges and records name the types of their values themselves, so nothing is known of them here.
         _ => true,
     })
 }
@@ -1246,6 +1296,8 @@ mod tests {
         let e = sql_eq(env(), TypeId::JSON, &j, &j).unwrap_err();
         assert_eq!(e.message, "could not identify an equality operator for type json");
         assert!(!is_orderable(env(), TypeId::JSON).unwrap());
+        // PG: xid has equality but no default btree operator class.
+        assert!(!is_orderable(env(), TypeId::of(oids::XID)).unwrap());
         assert!(is_orderable(env(), TypeId::INT4).unwrap());
         assert!(is_orderable(env(), TypeId::TEXT_ARRAY).unwrap());
     }

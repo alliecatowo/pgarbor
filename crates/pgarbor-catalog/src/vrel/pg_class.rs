@@ -25,7 +25,7 @@
 //! | reltablespace | that of the object; 1664 for the shared catalogs |
 //! | relpages / reltuples | tables, matviews: 0 / -1.0; indexes: 1 / 0.0 (partitioned: 0 / 0.0); sequences: 1 / 1.0; views, composite: 0 / -1.0 (`Float4`) |
 //! | relallvisible, relallfrozen | 0 |
-//! | reltoastrelid | the catalog-only TOAST table (`Relation::toast`); 0 for temporary tables and system catalogs, where PG has one |
+//! | reltoastrelid | the catalog-only TOAST table (`Relation::toast`); 0 for temporary tables; a system catalog that PG gives a TOAST table reports it (`builtin::system_toasts`) |
 //! | relhasindex | `!snapshot.indexes_of(oid).is_empty()` for tables (partitioned too) and matviews; false otherwise. System catalogs: `system_objects::has_index` |
 //! | relisshared | true only for the shared catalogs `pg_authid, pg_auth_members, pg_database, pg_tablespace, pg_shdepend, pg_shdescription, pg_db_role_setting, pg_replication_origin, pg_subscription, pg_parameter_acl, pg_shseclabel` and their indexes |
 //! | relpersistence | `Persistence::as_char`; system 'p' |
@@ -444,6 +444,7 @@ fn system_class_cols(r: &SystemRel) -> ClassCols {
     // Only the information_schema tables have the default replica identity.
     c.relreplident = if r.kind == b'r' && r.namespace != 11 { b'd' } else { b'n' };
     c.relhasindex = crate::system_objects::has_index(r.oid);
+    c.reltoastrelid = builtin::system_toasts::toast_of(r.oid).map_or(0, |t| t.table);
     // pg_stats, pg_stats_ext and pg_stats_ext_exprs.
     if matches!(r.oid, 12053 | 12058 | 12063) {
         c.reloptions = d::text_array(&["security_barrier=true".to_string()]);
@@ -504,6 +505,7 @@ fn relation_class_cols(snap: &CatalogSnapshot, rel: &Relation) -> ClassCols {
         c.relfrozenxid = FIRST_NORMAL_XID;
         c.relminmxid = FIRST_MULTIXACT_ID;
     }
+    c.relisshared = builtin::is_shared_relation(rel.oid);
     c.relacl = d::acl_array(rel.acl.as_ref());
     let own: Vec<String> = rel.options.iter().filter(|o| !o.starts_with(TOAST_OPTION)).cloned().collect();
     c.reloptions = text_or_null(&own);
@@ -537,6 +539,7 @@ fn index_class_cols(snap: &CatalogSnapshot, idx: &Index) -> ClassCols {
     c.relpersistence = idx.persistence.as_char();
     c.relnatts = count16(idx.keys.len());
     c.reloptions = text_or_null(&idx.options);
+    c.relisshared = builtin::is_shared_relation(idx.oid);
     c.reltablespace = idx.tablespace;
     c
 }

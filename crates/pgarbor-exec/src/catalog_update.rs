@@ -1,10 +1,13 @@
-//! A superuser's `UPDATE` of a system catalog (PG: ordinary heap DML on the catalog). Only
-//! `pg_collation.collversion` can be changed: the rows are catalog objects, so the change goes through
-//! the catalog transaction. Every other write to `pg_collation` is 0A000.
+//! A superuser's `UPDATE` of a system catalog (PG: ordinary heap DML on the catalog). The rows are catalog objects,
+//! so a change goes through the catalog transaction, and only some columns can be changed: `collversion` of
+//! `pg_collation`; of `pg_class`, for tables and materialized views, `reloptions` and what the planner knows about the
+//! size (`relpages`, `reltuples`, `relallvisible`). Every other write to the two is 0A000.
 
 use std::collections::{HashSet, VecDeque};
 
-use pgarbor_common::{PgError, Result};
+use pgarbor_catalog::builtin::system_rels::relid;
+use pgarbor_catalog::CatalogTxn;
+use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_plan::plan::{ModifyOp, ModifyTableNode};
 use pgarbor_sql::ir::BoundExpr;
 use pgarbor_types::Datum;
@@ -15,10 +18,10 @@ use crate::modify::{push_version, returning_input};
 
 struct CatalogUpdateOp {
     input: Box<dyn RowSource>,
-    /// `collversion`: its position in the row and the new value over the input row.
-    column: usize,
-    value: BoundExpr,
-    table: pgarbor_common::Oid,
+    /// The columns that change, by position in the row, and their new values over the input row.
+    columns: Vec<(usize, Column)>,
+    values: Vec<BoundExpr>,
+    table: Oid,
     ncols: usize,
     returning: Vec<BoundExpr>,
     returning_extra_from: Option<usize>,
@@ -28,7 +31,61 @@ struct CatalogUpdateOp {
     queue: VecDeque<Row>,
 }
 
-/// Check the privilege and the shape of a write to `pg_collation` and build its operator.
+/// A column that can be changed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Column {
+    CollationVersion,
+    Options,
+    Pages,
+    Tuples,
+    AllVisible,
+}
+
+impl Column {
+    fn of(catalog: Oid, name: &str) -> Option<Column> {
+        match (catalog, name) {
+            (relid::PG_COLLATION, "collversion") => Some(Column::CollationVersion),
+            (relid::PG_CLASS, "reloptions") => Some(Column::Options),
+            (relid::PG_CLASS, "relpages") => Some(Column::Pages),
+            (relid::PG_CLASS, "reltuples") => Some(Column::Tuples),
+            (relid::PG_CLASS, "relallvisible") => Some(Column::AllVisible),
+            _ => None,
+        }
+    }
+
+    /// Change the row `oid` of the catalog. `false` when it is gone.
+    fn set(self, ddl: &mut CatalogTxn, oid: Oid, value: &Datum) -> Result<bool> {
+        let unexpected = || PgError::internal(format!("unexpected value {value:?} for a catalog column"));
+        // The columns of `pg_class` it can be are NOT NULL, but for the options.
+        let not_null = |name: &str| {
+            let e = format!("null value in column \"{name}\" of relation \"pg_class\" violates not-null constraint");
+            PgError::new(SqlState::NOT_NULL_VIOLATION, e)
+        };
+        match (self, value) {
+            (Column::CollationVersion, Datum::Null) => ddl.set_collation_version(oid, None),
+            (Column::CollationVersion, Datum::Text(s)) => ddl.set_collation_version(oid, Some(s.to_string())),
+            (Column::Options, Datum::Null) => ddl.replace_relation_options(oid, Vec::new()),
+            (Column::Options, Datum::Array(a)) => {
+                let text = |d: &Datum| if let Datum::Text(s) = d { Ok(s.to_string()) } else { Err(unexpected()) };
+                ddl.replace_relation_options(oid, a.items.iter().map(text).collect::<Result<_>>()?)
+            }
+            (Column::Pages, Datum::Int4(n)) => ddl.replace_relation_size(oid, |s| s.pages = *n),
+            (Column::Pages, Datum::Null) => Err(not_null("relpages")),
+            (Column::Tuples, Datum::Float4(n)) => ddl.replace_relation_size(oid, |s| s.tuples = *n),
+            (Column::Tuples, Datum::Null) => Err(not_null("reltuples")),
+            (Column::AllVisible, Datum::Int4(n)) => ddl.replace_relation_size(oid, |s| s.all_visible = *n),
+            (Column::AllVisible, Datum::Null) => Err(not_null("relallvisible")),
+            _ => Err(unexpected()),
+        }
+    }
+}
+
+/// Whether writes to `table` come here.
+pub(crate) fn handles(table: Oid) -> bool {
+    matches!(table, relid::PG_CLASS | relid::PG_COLLATION)
+}
+
+/// Check the privilege and the shape of a write to a catalog and build its operator.
 pub(crate) fn build(n: &ModifyTableNode, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
     // PG `pg_class_aclmask`: only a superuser may write a system catalog, whatever was granted.
     let env = &b.cx.se.env;
@@ -36,12 +93,21 @@ pub(crate) fn build(n: &ModifyTableNode, b: &mut BuildCtx) -> Result<Box<dyn Row
     if !pgarbor_catalog::acl::RoleGraph::build(env.snapshot(), env.database())?.is_superuser(user) {
         return Err(pgarbor_catalog::errors::permission_denied_for("table", &n.target.table.name));
     }
-    let unsupported = || PgError::unimplemented("CAT-35", "writing pg_collation other than UPDATE of collversion");
+    let catalog = n.target.table.oid;
+    let unsupported = || {
+        let what = match catalog {
+            relid::PG_CLASS => "writing pg_class other than UPDATE of reloptions, relpages, reltuples and relallvisible",
+            _ => "writing pg_collation other than UPDATE of collversion",
+        };
+        PgError::unimplemented("CAT-35", what)
+    };
     let (ModifyOp::Update, Some(update)) = (n.op, n.update.as_ref()) else { return Err(unsupported()) };
-    let column = n.target.meta.columns.iter().position(|c| c.name == "collversion");
-    let (Some(column), [(attnum, value)]) = (column, update.assignments.as_slice()) else { return Err(unsupported()) };
-    if n.target.meta.columns.get(column).map(|c| c.attnum) != Some(*attnum) {
-        return Err(unsupported());
+    let (mut columns, mut values) = (Vec::new(), Vec::new());
+    for (attnum, value) in &update.assignments {
+        let slot = n.target.meta.columns.iter().position(|c| c.attnum == *attnum).ok_or_else(unsupported)?;
+        let name = n.target.meta.columns.get(slot).map_or("", |c| c.name.as_str());
+        columns.push((slot, Column::of(catalog, name).ok_or_else(unsupported)?));
+        values.push(value.clone());
     }
     // PG `ExecutorStart`: a plan that only EXPLAIN reads writes nothing.
     if !b.cx.se.options.explain_only {
@@ -49,8 +115,8 @@ pub(crate) fn build(n: &ModifyTableNode, b: &mut BuildCtx) -> Result<Box<dyn Row
     }
     Ok(Box::new(CatalogUpdateOp {
         input: b.child(&n.input)?,
-        column,
-        value: value.clone(),
+        columns,
+        values,
         table: n.target.table.oid,
         ncols: n.target.table.ncols as usize,
         returning: n.returning.clone(),
@@ -71,33 +137,39 @@ impl CatalogUpdateOp {
         while let Some(input) = self.input.next(ex)? {
             ex.tick(&mut ticks)?;
             let Some(Datum::Oid(oid)) = input.first() else {
-                return Err(PgError::internal("pg_collation row without an OID"));
+                return Err(PgError::internal("catalog row without an OID"));
             };
             let oid = *oid;
             if !seen.insert(oid) {
                 continue;
             }
-            let value = crate::eval::eval_exprs(ex, std::slice::from_ref(&self.value), &input)?;
-            let version = match value.into_iter().next() {
-                Some(Datum::Text(s)) => Some(s.to_string()),
-                Some(Datum::Null) => None,
-                _ => return Err(PgError::internal("collversion value is not text")),
-            };
-            changes.push((oid, version, input));
+            let values = crate::eval::eval_exprs(ex, &self.values, &input)?;
+            changes.push((oid, values, input));
         }
+        let columns = &self.columns;
         let (applied, _) = crate::ddl_driver::run_ddl(ex.cx, |ddl| {
-            changes.iter().map(|(oid, version, _)| ddl.set_collation_version(*oid, version.clone())).collect::<Result<Vec<_>>>()
+            let mut applied = Vec::with_capacity(changes.len());
+            for (oid, values, _) in &changes {
+                let mut there = true;
+                for ((_, column), value) in columns.iter().zip(values) {
+                    there &= column.set(ddl, *oid, value)?;
+                }
+                applied.push(there);
+            }
+            Ok(applied)
         })?;
-        for ((_, version, input), _) in changes.into_iter().zip(applied).filter(|(_, applied)| *applied) {
+        for ((_, values, input), _) in changes.into_iter().zip(applied).filter(|(_, applied)| *applied) {
             self.affected += 1;
             ex.cx.stmt.rows_modified += 1;
             if self.returning.is_empty() {
                 continue;
             }
-            let old = input.get(..self.ncols).ok_or_else(|| PgError::internal("pg_collation row is too narrow"))?;
+            let old = input.get(..self.ncols).ok_or_else(|| PgError::internal("catalog row is too narrow"))?;
             let mut new = old.to_vec();
-            if let Some(slot) = new.get_mut(self.column) {
-                *slot = version.map_or(Datum::Null, |v| Datum::Text(v.as_str().into()));
+            for ((slot, _), value) in self.columns.iter().zip(values) {
+                if let Some(slot) = new.get_mut(*slot) {
+                    *slot = value;
+                }
             }
             let mut row = returning_input(new.clone(), &input, self.returning_extra_from);
             row.push(Datum::Oid(self.table));

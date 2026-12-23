@@ -1196,6 +1196,8 @@ pub struct BoundVacuum {
     pub truncate: Option<bool>,
     /// `INDEX_CLEANUP`; `None` = as the table's `vacuum_index_cleanup` says, else automatic.
     pub index_cleanup: Option<IndexCleanup>,
+    /// `PARALLEL n` worker count (0 when not given; PG `VacuumParams.nworkers`).
+    pub parallel_workers: i64,
     /// `VERBOSE`: the current database name, which the `vacuuming` line of each table shows.
     pub verbose: Option<String>,
     /// Empty = every table the role may maintain.

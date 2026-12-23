@@ -46,7 +46,7 @@ use crate::result::ExecResult;
 use crate::rowstore::{self, row_key, rowid_of_key};
 use crate::runtime::{Executor, Runtime};
 use crate::tabledesc::{self, IndexDesc, TableDesc};
-use crate::{index_key, index_maint, index_method, rel_locks, utility};
+use crate::{index_key, index_maint, index_method, rel_locks, spi, utility};
 
 /// Rows corrected in one transaction. Writers of these rows wait for it.
 const ROWS_AT_ONCE: usize = 1000;
@@ -70,7 +70,7 @@ pub(crate) fn create(cx: &mut ExecContext, spec: &IndexSpec) -> Result<ExecResul
         fill(cx, spec.table, &[index], Origin::Created)?;
         next_transaction(cx, true)?;
         // Until the last commit this transaction holds the lock.
-        rel_locks::lock_relation(cx, spec.table, LockMode::ShareUpdateExclusive)?;
+        lock_table(cx, spec.table)?;
         change_catalog(cx, |ddl| ddl.set_index_valid(index, true))
     });
     held.release(cx).and(built)?;
@@ -78,14 +78,22 @@ pub(crate) fn create(cx: &mut ExecContext, spec: &IndexSpec) -> Result<ExecResul
 }
 
 /// REINDEX CONCURRENTLY of the indexes `indexes` of one table. Their copies take their place, and an
-/// error leaves whatever there is of the copies and originals by then.
-pub(crate) fn rebuild(cx: &mut ExecContext, table: Oid, indexes: &[Oid], space: Option<Oid>) -> Result<()> {
+/// error leaves whatever there is of the copies and originals by then. `whole`: the command names the table,
+/// so the index of its TOAST table is replaced too.
+pub(crate) fn rebuild(cx: &mut ExecContext, table: Oid, indexes: &[Oid], space: Option<Oid>, whole: bool) -> Result<()> {
     let mut held = SessionLocks::default();
-    let rebuilt = rebuild_under(cx, table, indexes, space, &mut held);
+    let rebuilt = rebuild_under(cx, table, indexes, space, whole, &mut held);
     held.release(cx).and(rebuilt)
 }
 
-fn rebuild_under(cx: &mut ExecContext, table: Oid, indexes: &[Oid], space: Option<Oid>, held: &mut SessionLocks) -> Result<()> {
+fn rebuild_under(
+    cx: &mut ExecContext,
+    table: Oid,
+    indexes: &[Oid],
+    space: Option<Oid>,
+    whole: bool,
+    held: &mut SessionLocks,
+) -> Result<()> {
     for &oid in [table].iter().chain(indexes) {
         held.lock(cx, oid)?;
     }
@@ -108,7 +116,10 @@ fn rebuild_under(cx: &mut ExecContext, table: Oid, indexes: &[Oid], space: Optio
     fill(cx, table, &copies, Origin::Rebuilt)?;
 
     next_transaction(cx, true)?;
-    change_catalog(cx, |ddl| indexes.iter().zip(&copies).try_for_each(|(index, copy)| ddl.swap_index(*index, *copy)))?;
+    change_catalog(cx, |ddl| {
+        indexes.iter().zip(&copies).try_for_each(|(index, copy)| ddl.swap_index(*index, *copy))?;
+        if whole { ddl.rebuilt_toast_index(table, true) } else { Ok(()) }
+    })?;
     next_transaction(cx, true)?;
     // Plans made before the swap may still read the old indexes, and writers keep them up to date.
     wait_for_lockers(cx, table, LockMode::AccessExclusive)?;
@@ -116,11 +127,13 @@ fn rebuild_under(cx: &mut ExecContext, table: Oid, indexes: &[Oid], space: Optio
     next_transaction(cx, true)?;
     // Writers that still did so.
     wait_for_lockers(cx, table, LockMode::AccessExclusive)?;
-    rel_locks::lock_relation(cx, table, LockMode::ShareUpdateExclusive)?;
+    lock_table(cx, table)?;
     change_catalog(cx, |ddl| indexes.iter().try_for_each(|index| ddl.drop_swapped_index(*index)))?;
     let mut rt = Runtime::default();
     let mut ex = Executor::new(&mut rt, cx);
-    indexes.iter().try_for_each(|index| rowstore::delete_relation_data(&mut ex, *index).map(drop))
+    indexes.iter().try_for_each(|index| rowstore::delete_relation_data(&mut ex, *index).map(drop))?;
+    // The old indexes are gone even if an event trigger that runs at the end of the command fails.
+    next_transaction(cx, true)
 }
 
 /// The relations the session has locked in ShareUpdateExclusive mode, over the transactions of a command.
@@ -179,6 +192,11 @@ pub(crate) fn change_catalog<T>(cx: &mut ExecContext, f: impl FnOnce(&mut Catalo
             Err(e) => return Err(e),
         }
     }
+}
+
+/// Lock `table` as the first work of a later transaction, which reads the catalog as it is with the lock in hand.
+pub(crate) fn lock_table(cx: &mut ExecContext, table: Oid) -> Result<()> {
+    spi::run_current(cx, &mut |cx| rel_locks::lock_relation(cx, table, LockMode::ShareUpdateExclusive))
 }
 
 /// Wait for the transactions that hold a lock on `table` which conflicts with `mode`. The transaction

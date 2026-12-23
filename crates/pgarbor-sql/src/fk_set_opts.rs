@@ -112,6 +112,26 @@ pub fn extract(toks: &[TokenWithSpan]) -> (Vec<TokenWithSpan>, Vec<FkSetGroup>) 
     (out, groups)
 }
 
+/// The first `ON UPDATE SET NULL|SET DEFAULT (` of `toks`: gram.y `key_update` accepts a column list only for
+/// ON DELETE, so the statement is refused. Returns the index of its `ON` token and whether the action is
+/// `SET DEFAULT`.
+pub fn update_column_list(toks: &[TokenWithSpan]) -> Option<(usize, bool)> {
+    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
+    (0..sig.len()).find_map(|k| {
+        if !(is_word(tok(toks, &sig, k), "ON") && is_word(tok(toks, &sig, k + 1), "UPDATE") && is_word(tok(toks, &sig, k + 2), "SET")) {
+            return None;
+        }
+        let set_default = if is_word(tok(toks, &sig, k + 3), "NULL") {
+            false
+        } else if is_word(tok(toks, &sig, k + 3), "DEFAULT") {
+            true
+        } else {
+            return None;
+        };
+        matches!(tok(toks, &sig, k + 4), Some(Token::LParen)).then_some((sig[k], set_default))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -148,5 +168,18 @@ mod tests {
         assert_eq!(groups.len(), 1);
         assert!(groups[0].columns.is_empty());
         assert!(out.iter().any(|t| matches!(t.token, Token::LParen)));
+    }
+
+    #[test]
+    fn update_action_list_is_found_at_its_on_token() {
+        let toks = lex("CREATE TABLE f (a int, FOREIGN KEY (a, a) REFERENCES p ON UPDATE SET NULL (a))");
+        let (at, set_default) = update_column_list(&toks).expect("ON UPDATE SET NULL (a) is refused");
+        assert_eq!(toks[at].token, Token::make_word("ON", None));
+        assert!(!set_default);
+        assert_eq!(update_column_list(&lex("CREATE TABLE f (a int REFERENCES p ON UPDATE SET DEFAULT)")), None);
+        assert_eq!(
+            update_column_list(&lex("CREATE TABLE f (a int REFERENCES p ON UPDATE SET DEFAULT (a))")).map(|(_, d)| d),
+            Some(true)
+        );
     }
 }

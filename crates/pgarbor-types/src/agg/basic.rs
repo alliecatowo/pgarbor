@@ -76,6 +76,8 @@ pub(crate) fn make(agg: &BuiltinAggregate, spec: &AggSpec, ctx: &FuncCtx) -> Res
                     pinf: 0,
                     ninf: 0,
                     avg,
+                    scale: 0,
+                    at_scale: 0,
                 })),
                 oids::FLOAT4 => {
                     if avg {
@@ -300,6 +302,10 @@ struct NumSum {
     pinf: i64,
     ninf: i64,
     avg: bool,
+    /// The largest display scale of the finite inputs, and how many have it. A sum shows that scale, so taking
+    /// the last such input out leaves a state that does not know which scale to show.
+    scale: i64,
+    at_scale: i64,
 }
 
 impl NumSum {
@@ -328,6 +334,13 @@ impl AggState for NumSum {
             return Ok(());
         }
         let x = numeric_arg(a)?;
+        if matches!(x, Numeric::Finite(_)) {
+            if x.dscale() > self.scale {
+                (self.scale, self.at_scale) = (x.dscale(), 1);
+            } else if x.dscale() == self.scale {
+                self.at_scale += 1;
+            }
+        }
         self.apply(x, 1)
     }
     fn retract(&mut self, args: &[Datum], _ctx: &FuncCtx) -> Result<bool> {
@@ -336,6 +349,18 @@ impl AggState for NumSum {
             return Ok(true);
         }
         let x = numeric_arg(a)?;
+        if matches!(x, Numeric::Finite(_)) && x.dscale() == self.scale {
+            if self.at_scale > 1 || self.scale == 0 {
+                self.at_scale -= 1;
+            } else if self.n - self.nan - self.pinf - self.ninf == 1 {
+                (self.scale, self.at_scale) = (0, 0);
+                self.finite = Numeric::from_i64(0);
+                self.n -= 1;
+                return Ok(true);
+            } else {
+                return Ok(false);
+            }
+        }
         self.apply(x, -1)?;
         Ok(true)
     }

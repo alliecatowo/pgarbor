@@ -349,6 +349,16 @@ fn set_ymd(tm: &mut Tm, jd: i32) {
 // DecodeTimezone / DecodeTime / DecodeNumber / DecodeNumberField / DecodeDate / ValidateDate
 // ---------------------------------------------------------------------------------------------
 
+/// PG `DecodeTimezone` on a zone string alone (`make_timestamptz`, `parse_sane_timezone`): seconds WEST,
+/// or the input error PG reports for it (`DTERR_BAD_FORMAT` falls through to a zone name there).
+pub fn decode_numeric_zone(s: &str) -> Result<std::result::Result<i32, DtErr>> {
+    match decode_timezone(s) {
+        Ok(west) => Ok(Ok(west)),
+        Err(E::Dt(e)) => Ok(Err(e)),
+        Err(E::Eng(e)) => Err(e),
+    }
+}
+
 /// PG `DecodeTimezone`: `+hh`, `+hhmm`, `+hh:mm`, `+hh:mm:ss` -> seconds WEST (PG sign).
 fn decode_timezone(s: &str) -> R<i32> {
     let b = s.as_bytes();
@@ -1361,6 +1371,17 @@ mod tests {
         let d = dt("1999-01-08 04:05:06 -8:00").unwrap();
         assert_eq!(d.tz, Some(8 * 3600));
         assert_eq!(dt("2020-01-01 00:00 +16:00"), Err(DtErr::TzDispOverflow));
+    }
+
+    #[test]
+    fn numeric_zone_strings_follow_decode_timezone() {
+        // PG `make_timestamptz` accepts the trailing-colon and bare-minute forms (seconds WEST).
+        assert_eq!(decode_numeric_zone("+1:").unwrap(), Ok(-3600));
+        assert_eq!(decode_numeric_zone("+1:0").unwrap(), Ok(-3600));
+        assert_eq!(decode_numeric_zone("+100").unwrap(), Ok(-3600));
+        assert_eq!(decode_numeric_zone("+10:00:1").unwrap(), Ok(-(10 * 3600 + 1)));
+        assert_eq!(decode_numeric_zone("+16").unwrap(), Err(DtErr::TzDispOverflow));
+        assert_eq!(decode_numeric_zone("PST8PDT").unwrap(), Err(DtErr::BadFormat));
     }
 
     #[test]

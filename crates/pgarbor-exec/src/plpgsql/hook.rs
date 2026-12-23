@@ -158,9 +158,15 @@ impl VarHook {
                 VarRef::Field(i, f) => field_of(&vars[*i], f)?,
             }
         };
+        // Every use of one variable in a statement is the same `$n` (PG `replace_nonsql_param` maps a datum
+        // to one parameter), so `unique1/p1` and `unique1/$1` of the same datum match in GROUP BY.
         let mut extra = self.extra.borrow_mut();
+        let mut refs = self.refs.borrow_mut();
+        if let Some(k) = refs.iter().position(|(seen, _)| *seen == r) {
+            return Ok(Some(BoundExpr::param(self.base + k as u32 + 1, ty)));
+        }
         extra.push((ty, value));
-        self.refs.borrow_mut().push((r.clone(), pos));
+        refs.push((r.clone(), pos));
         Ok(Some(BoundExpr::param(self.base + extra.len() as u32, ty)))
     }
 }
@@ -391,9 +397,38 @@ impl Interp {
         }))
     }
 
+    /// [`Self::run_once`], with the catalog as it is by now ([`spi::run_current`]).
+    fn run_bound_text(
+        &mut self,
+        cx: &mut ExecContext,
+        text: &str,
+        site: usize,
+        decorate: &dyn Fn(PgError, bool) -> PgError,
+        check: &dyn Fn(&BoundStatement) -> Result<()>,
+    ) -> Result<(SpiResult, bool)> {
+        self.run_in_transaction(cx, &mut |interp, cx| interp.run_once(cx, text, site, decorate, check))
+    }
+
+    /// Run one statement. Only a routine that may end its transaction has snapshots that the query around it does not
+    /// read under.
+    fn run_in_transaction<T>(
+        &mut self,
+        cx: &mut ExecContext,
+        run: &mut dyn FnMut(&mut Self, &mut ExecContext) -> Result<T>,
+    ) -> Result<T> {
+        if self.atomic {
+            return run(self, cx);
+        }
+        let opening = self.opening_cursor;
+        spi::run_current(cx, &mut |cx| {
+            self.opening_cursor = opening;
+            run(self, cx)
+        })
+    }
+
     /// Bind (with variables), plan and execute one statement; `decorate` labels errors.
     /// Returns the result and whether the statement was a simple expression.
-    fn run_bound_text(
+    fn run_once(
         &mut self,
         cx: &mut ExecContext,
         text: &str,
@@ -614,7 +649,7 @@ impl Interp {
         let mark = cx.se.notices.borrow().len();
         let types: Vec<TypeId> = using.iter().map(|(_, t)| *t).collect();
         let values: Vec<Datum> = using.iter().map(|(v, _)| v.clone()).collect();
-        let r = (|| -> Result<SpiResult> {
+        let r = self.run_in_transaction(cx, &mut |interp, cx| {
             let raws = parse_cached(cx, text).map_err(decorate)?;
             if raws.len() > 1 {
                 return Err(decorate(PgError::new(SqlState::SYNTAX_ERROR, "cannot insert multiple commands into a prepared statement")));
@@ -623,7 +658,7 @@ impl Interp {
                 return Ok(SpiResult::default());
             };
             // A `$n` beyond the USING values is 42P02.
-            let dynhook = Rc::new(DynamicHook(Rc::clone(&self.transition_tables), types.len() as u32)) as Rc<dyn PlVarHook>;
+            let dynhook = Rc::new(DynamicHook(Rc::clone(&interp.transition_tables), types.len() as u32)) as Rc<dyn PlVarHook>;
             let mut bound = spi::bind(cx, raw, &types, Some(dynhook)).map_err(decorate)?;
             // Utility DDL is analysed without parameters: `$1` in a DEFAULT or CHECK is 42P02.
             if !types.is_empty()
@@ -636,14 +671,14 @@ impl Interp {
             }
             // PL/pgSQL's refusal, not the statement's error: no `SQL statement` line.
             check(&bound.statement)?;
-            self.check_read_only(&bound.statement).map_err(decorate)?;
+            interp.check_read_only(&bound.statement).map_err(decorate)?;
             let ptypes = spi::merged_types(&types, &bound.param_types);
             let mut vals = values.clone();
             vals.resize(ptypes.len().max(vals.len()), Datum::Null);
             let plan = spi::plan(cx, &bound.statement, &ptypes).map_err(decorate)?;
-            self.note_positions(cx, plan.as_ref());
+            interp.note_positions(cx, plan.as_ref());
             spi::execute_bound(cx, &bound.statement, plan.as_ref(), &ptypes, &vals).map_err(decorate)
-        })();
+        });
         annotate_notices(cx, mark, &format!("SQL statement \"{}\"", text));
         r
     }

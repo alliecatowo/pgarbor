@@ -35,6 +35,7 @@
 //!   composite column goes through that type's input function; JSON arrays and objects are converted
 //!   recursively into array literals and row values.
 //! - Set functions are evaluated eagerly (`Vec` then `into_iter`), so every error is raised by the call.
+use crate::array::MAXDIM;
 use crate::catalog_data::BuiltinProc;
 use crate::context::{CompositeField, FuncCtx};
 use crate::datum::{type_mismatch, Datum, TypeId};
@@ -532,6 +533,51 @@ fn row_fields(ctx: &FuncCtx, row_ty: TypeId, name: &str) -> Result<Arc<[Composit
     .with_hint("Provide a non-null record argument, or call the function in the FROM clause using a column definition list."))
 }
 
+/// The row type of a function call. A non-null anonymous record passed as the base brings its
+/// own columns (`f1`, `f2`, ... for `ROW(...)`), which a column definition list has to agree with.
+fn target_fields(
+    ctx: &FuncCtx,
+    base: Option<&Datum>,
+    row_ty: TypeId,
+    name: &str,
+) -> Result<Arc<[CompositeField]>> {
+    let shapes = ctx.env.record_shapes();
+    let base_ty = ctx.arg_type(0);
+    let own: Option<Vec<(String, TypeId)>> = match (base, shapes.field_types(base_ty)) {
+        (Some(Datum::Record(_)), Some(types)) => Some(shapes.named_fields(base_ty).unwrap_or_else(|| {
+            types.iter().enumerate().map(|(i, ty)| (format!("f{}", i + 1), *ty)).collect()
+        })),
+        _ => None,
+    };
+    let Some(own) = own else { return row_fields(ctx, row_ty, name) };
+    if let Some(wanted) = shapes.named_fields(row_ty).filter(|_| row_ty != base_ty) {
+        let mismatch = |detail: String| {
+            PgError::new(SqlState::DATATYPE_MISMATCH, "function return row and query-specified return row do not match")
+                .with_detail(detail)
+        };
+        if own.len() != wanted.len() {
+            let plural = if own.len() == 1 { "attribute" } else { "attributes" };
+            return Err(mismatch(format!(
+                "Returned row contains {} {plural}, but query expects {}.",
+                own.len(),
+                wanted.len()
+            )));
+        }
+        for (i, ((_, returned), (_, expected))) in own.iter().zip(&wanted).enumerate() {
+            if returned.oid != expected.oid {
+                return Err(mismatch(format!(
+                    "Returned type {} at ordinal position {}, but query expects {}.",
+                    crate::names::format_type(ctx.env, returned.oid, -1)?,
+                    i + 1,
+                    crate::names::format_type(ctx.env, expected.oid, -1)?,
+                )));
+            }
+        }
+    }
+    let field = |(name, type_id)| CompositeField { name, type_id, dropped: false, collation: 0 };
+    Ok(own.into_iter().map(field).collect())
+}
+
 fn record_of(base: Option<&Datum>) -> Option<&[Datum]> {
     match base {
         Some(Datum::Record(v)) => Some(v.as_slice()),
@@ -579,6 +625,16 @@ fn expected_json_array(colname: Option<&str>) -> PgError {
     }
 }
 
+/// An element where a sub-array should be, after `sizes` elements of each enclosing array.
+fn expected_sub_array(colname: Option<&str>, sizes: &[usize]) -> PgError {
+    let indices: String = sizes.iter().map(|n| format!("[{n}]")).collect();
+    let hint = match colname {
+        Some(c) => format!("See the array element {indices} of key \"{c}\"."),
+        None => format!("See the array element {indices}."),
+    };
+    PgError::new(SqlState::INVALID_TEXT_REPRESENTATION, "expected JSON array").with_hint(hint)
+}
+
 /// `populate_record_field`: one JSON value into a column of type `ty`.
 fn populate_field(
     ctx: &FuncCtx,
@@ -593,6 +649,10 @@ fn populate_field(
     let env = ctx.env;
     let base_oid = registry::base_type(env, ty.oid);
     // A JSON string goes through the column type's input function instead of the structural path.
+    // PG `populate_array`: a JSON scalar, even a string, is not an array.
+    if matches!(node, Node::Str(_)) && registry::is_array_type(env, base_oid) {
+        return Err(expected_json_array(colname));
+    }
     if !matches!(node, Node::Str(_)) {
         if let Some(fields) = env.composite_fields(base_oid) {
             return match node {
@@ -608,7 +668,7 @@ fn populate_field(
                 Node::Array { items, .. } => {
                     let elem = registry::element_type_of(env, base_oid)
                         .ok_or_else(|| PgError::internal("array type without an element type"))?;
-                    let literal = array_literal(ctx, elem, items, colname)?;
+                    let literal = array_literal(ctx, TypeId::of(elem), items, colname)?;
                     io::input(&ctx.io_ctx(), ty, &literal)
                 }
                 _ => Err(expected_json_array(colname)),
@@ -635,30 +695,99 @@ pub fn populate_value(ctx: &FuncCtx, ty: TypeId, json: &str) -> Result<Datum> {
     populate_field(ctx, ty, &parse_root(json)?, None, None)
 }
 
-/// PG array literal for a JSON array whose elements have element type `elem`.
-fn array_literal(ctx: &FuncCtx, elem: Oid, items: &[Node<'_>], colname: Option<&str>) -> Result<String> {
-    let mut out = String::from("{");
+/// What `populate_array` knows about the array it is reading.
+#[derive(Default)]
+struct ArrayShape {
+    /// The number of dimensions, fixed by the first item that is not an array.
+    ndims: Option<usize>,
+    /// The length of each dimension, once one sub-array of it has ended.
+    dims: Vec<Option<usize>>,
+    /// Elements read so far in the current sub-array of each dimension.
+    sizes: Vec<usize>,
+}
+
+impl ArrayShape {
+    fn assign(&mut self, ndims: usize) -> usize {
+        *self.ndims.get_or_insert_with(|| {
+            self.dims = vec![None; ndims];
+            self.sizes = vec![0; ndims];
+            ndims
+        })
+    }
+}
+
+/// PG array literal for a JSON array whose elements have element type `elem` (PG
+/// `populate_array`). Arrays deeper than the dimensions are element values, as for `json[]`.
+fn array_literal(ctx: &FuncCtx, elem: TypeId, items: &[Node<'_>], colname: Option<&str>) -> Result<String> {
+    let mut shape = ArrayShape::default();
+    let mut out = String::new();
+    sub_array(ctx, elem, items, 0, &mut shape, colname, &mut out)?;
+    // A dimension of length zero leaves no elements at all.
+    Ok(if shape.dims.contains(&Some(0)) { "{}".to_string() } else { out })
+}
+
+/// The array nested `level` deep.
+fn sub_array(
+    ctx: &FuncCtx,
+    elem: TypeId,
+    items: &[Node<'_>],
+    level: usize,
+    shape: &mut ArrayShape,
+    colname: Option<&str>,
+    out: &mut String,
+) -> Result<()> {
+    if level >= MAXDIM {
+        return Err(PgError::new(
+            SqlState::PROGRAM_LIMIT_EXCEEDED,
+            format!("number of array dimensions exceeds the maximum allowed ({MAXDIM})"),
+        ));
+    }
+    let depth = level + 1;
+    out.push('{');
     for (i, item) in items.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
         match item {
-            Node::Null => out.push_str("NULL"),
-            Node::Array { items: sub, .. } => out.push_str(&array_literal(ctx, elem, sub, colname)?),
+            Node::Array { items, .. } if shape.ndims.is_none_or(|n| depth < n) => {
+                sub_array(ctx, elem, items, depth, shape, colname, out)?;
+            }
             _ => {
-                let ety = TypeId::of(elem);
-                let d = populate_field(ctx, ety, item, None, colname)?;
-                if d.is_null() {
+                let ndims = shape.assign(depth);
+                if depth < ndims {
+                    return Err(expected_sub_array(colname, shape.sizes.get(..depth).unwrap_or_default()));
+                }
+                let value = populate_field(ctx, elem, item, None, colname)?;
+                if value.is_null() {
                     out.push_str("NULL");
                 } else {
-                    let s = io::output(&ctx.io_ctx(), ety, &d)?;
-                    push_quoted(&mut out, &s);
+                    push_quoted(out, &io::output(&ctx.io_ctx(), elem, &value)?);
+                }
+                if let Some(n) = shape.sizes.get_mut(level) {
+                    *n += 1;
                 }
             }
         }
     }
     out.push('}');
-    Ok(out)
+    // The end of the array.
+    if level < shape.assign(depth) {
+        let size = shape.sizes.get(level).copied().unwrap_or(0);
+        if shape.dims.get(level).copied().flatten().is_some_and(|dim| dim != size) {
+            return Err(PgError::new(SqlState::INVALID_TEXT_REPRESENTATION, "malformed JSON array")
+                .with_detail("Multidimensional arrays must have sub-arrays with matching dimensions."));
+        }
+        if let Some(dim) = shape.dims.get_mut(level) {
+            *dim = Some(size);
+        }
+        if let Some(n) = shape.sizes.get_mut(level) {
+            *n = 0;
+        }
+        if let Some(parent) = level.checked_sub(1).and_then(|p| shape.sizes.get_mut(p)) {
+            *parent += 1;
+        }
+    }
+    Ok(())
 }
 
 fn push_quoted(out: &mut String, s: &str) {
@@ -681,7 +810,7 @@ fn populate_one(
     src: Src,
     name: &str,
 ) -> Result<Datum> {
-    let fields = row_fields(ctx, row_ty, name)?;
+    let fields = target_fields(ctx, base, row_ty, name)?;
     if json.is_null() {
         return Ok(base.cloned().unwrap_or(Datum::Null));
     }
@@ -704,7 +833,7 @@ fn populate_recordset_one(
     src: Src,
     name: &str,
 ) -> Result<SetIter> {
-    let fields = row_fields(ctx, row_ty, name)?;
+    let fields = target_fields(ctx, base, row_ty, name)?;
     if json.is_null() {
         return into_set(Vec::new());
     }
@@ -836,6 +965,21 @@ mod tests {
 
     fn jb(s: &str) -> Datum {
         Datum::Jsonb(parse_jsonb(s).expect("valid jsonb literal"))
+    }
+
+    #[test]
+    fn json_arrays_must_have_matching_dimensions() {
+        with_ctx(|ctx| {
+            let int_array = TypeId::of(oids::INT4_ARRAY);
+            let fail = |json| {
+                let e = populate_value(ctx, int_array, json).unwrap_err();
+                (e.message, e.hint)
+            };
+            assert_eq!(fail("[[1],2]"), ("expected JSON array".into(), Some("See the array element [1].".into())));
+            assert_eq!(fail("[[1],[2,3]]").0, "malformed JSON array");
+            let empty = populate_value(ctx, int_array, "[[],[]]").expect("no elements");
+            assert_eq!(empty, populate_value(ctx, int_array, "[]").expect("no elements"));
+        });
     }
 
     #[test]

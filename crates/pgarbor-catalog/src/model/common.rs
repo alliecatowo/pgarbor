@@ -41,6 +41,7 @@ pub mod class_oid {
     pub const PG_CONVERSION: Oid = 2607;
     pub const PG_TS_CONFIG: Oid = 3602;
     pub const PG_EVENT_TRIGGER: Oid = 3466;
+    pub const PG_PUBLICATION: Oid = 6104;
     pub const PG_STATISTIC_EXT: Oid = 3381;
     pub const PG_TS_DICT: Oid = 3600;
     pub const PG_TRANSFORM: Oid = 3576;
@@ -101,6 +102,8 @@ pub enum ObjClass {
     ParameterAcl,
     /// pg_default_acl (amendment pgarbor-catalog-default-acl-address).
     DefaultAcl,
+    /// pg_publication (CREATE / DROP PUBLICATION; amendment pgarbor-catalog-publication).
+    Publication,
 }
 
 impl ObjClass {
@@ -133,6 +136,7 @@ impl ObjClass {
             ObjClass::Conversion => PG_CONVERSION,
             ObjClass::TsConfig => PG_TS_CONFIG,
             ObjClass::EventTrigger => PG_EVENT_TRIGGER,
+            ObjClass::Publication => PG_PUBLICATION,
             ObjClass::Statistic => PG_STATISTIC_EXT,
             ObjClass::TsDictionary => PG_TS_DICT,
             ObjClass::Transform => PG_TRANSFORM,
@@ -160,6 +164,7 @@ impl ObjClass {
             PG_OPERATOR => ObjClass::Operator,
             PG_CAST => ObjClass::Cast,
             PG_EVENT_TRIGGER => ObjClass::EventTrigger,
+            PG_PUBLICATION => ObjClass::Publication,
             PG_LANGUAGE => ObjClass::Language,
             PG_AM => ObjClass::AccessMethod,
             PG_EXTENSION => ObjClass::Extension,

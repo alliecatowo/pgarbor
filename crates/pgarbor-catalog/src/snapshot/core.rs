@@ -14,7 +14,7 @@
 //! builtin rows (converted to model structs) plus persisted ones; relations fall back to
 //! `builtin::builtin_relation`; builtin TYPES/PROCS stay in `pgarbor_types::catalog_data` and are
 //! reached through `CatalogEnv` (TypeEnv) and `resolve`.
-use crate::builtin;
+use crate::builtin::{self, system_toasts};
 use crate::data::CatalogData;
 use crate::model::*;
 use crate::persist::{self, CatalogVersion};
@@ -181,24 +181,26 @@ impl CatalogSnapshot {
     }
 
     pub fn relation(&self, oid: Oid) -> Option<&Relation> {
-        let toast = || self.inner.idx.toast_tables.get(&oid);
+        let toast = || self.inner.idx.toast_tables.get(&oid).or_else(|| system_toasts::system_toast_table(oid));
         let builtin = || self.inner.idx.regranted.get(&oid).or_else(|| builtin::builtin_relation(oid));
         self.inner.data.relations.get(&oid).or_else(builtin).or_else(toast)
     }
     pub fn index(&self, oid: Oid) -> Option<&Index> {
-        self.inner.data.indexes.get(&oid).or_else(|| self.inner.idx.toast_indexes.get(&oid))
+        let toast = || self.inner.idx.toast_indexes.get(&oid).or_else(|| system_toasts::system_toast_index(oid));
+        self.inner.data.indexes.get(&oid).or_else(toast)
     }
-    /// The TOAST tables of user relations and their indexes, which `data` does not list.
+    /// The TOAST tables of all relations and their indexes, which `data` does not list.
     pub fn toast_tables(&self) -> impl Iterator<Item = &Relation> {
-        self.inner.idx.toast_tables.values()
+        self.inner.idx.toast_tables.values().chain(system_toasts::system_toasts().iter().map(|t| &t.0))
     }
     pub fn toast_indexes(&self) -> impl Iterator<Item = &Index> {
-        self.inner.idx.toast_indexes.values()
+        self.inner.idx.toast_indexes.values().chain(system_toasts::system_toasts().iter().map(|t| &t.1))
     }
     /// The relation whose TOAST table is `toast`.
     pub fn toast_owner(&self, toast: Oid) -> Option<&Relation> {
         let owned = |r: &&Relation| r.toast.is_some_and(|t| t.table == toast);
-        self.inner.data.relations.values().find(owned)
+        let system = || system_toasts::toasted_catalog(toast).and_then(builtin::builtin_relation);
+        self.inner.data.relations.values().find(owned).or_else(system)
     }
     pub fn sequence(&self, oid: Oid) -> Option<&Sequence> {
         self.inner.data.sequences.get(&oid)

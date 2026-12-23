@@ -43,7 +43,11 @@ fn run<T>(args: &[Datum], ctx: &FuncCtx, use_tz: bool, silent: bool, exists_only
     let vars = if args.len() > 2 { Vars::from_object(jsonb(2)?)? } else { Vars::default() };
     let zone = Zone { io: ctx.io, use_tz, ctype: ctx.env.database_text().ctype };
     let evaluate = if exists_only { execute_exists } else { execute };
-    let found = evaluate(&path, Item::Json(Cow::Borrowed(target)), &vars, zone, ctx.env.database_text().encoding, silent)?;
+    let encoding = ctx.env.database_text().encoding;
+    let mut found = evaluate(&path, Item::Json(Cow::Borrowed(target)), &vars, zone, encoding, silent)?;
+    for warning in found.warnings.drain(..) {
+        ctx.session.notice(warning);
+    }
     use_it(path.strict, found)
 }
 

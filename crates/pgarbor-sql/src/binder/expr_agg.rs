@@ -58,13 +58,15 @@
 //! INTO `pending_grouping`. `group::resolve_pending_groupings` (after GROUP BY is bound) rewrites
 //! every `Grouping` node of the query block so `args` index `GroupBy::exprs`, raising the 42P20
 //! error for an argument that is not a grouping expression.
+use pgarbor_common::ids::FIRST_NORMAL_OID;
 use pgarbor_types::oids;
 use pgarbor_catalog::index_am;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::{builtin_aggregate, AggKind, CastContext, ProcKind};
 use pgarbor_types::compare::{self, is_orderable};
+use pgarbor_types::resolve::coerce::select_common_type_at;
 use pgarbor_types::resolve::func::ResolvedFunc;
-use pgarbor_types::TypeId;
+use pgarbor_types::{TypeEnv, TypeId};
 use sqlparser::ast::{
     DuplicateTreatment, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArgumentList,
     FunctionArguments, Ident, NullTreatment, ObjectName, ObjectNamePart, OrderByExpr, OrderBySort, WindowType,
@@ -110,9 +112,6 @@ pub fn bind_aggregate(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, arg
             !matches!(arg, FunctionArg::Unnamed(_))
         })) {
             return Err(at(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "aggregates cannot use named arguments"), pos));
-        }
-        if args.is_empty() && !is_star_call(f) && def.kind == b'n' {
-            return Err(at(PgError::new(SqlState::WRONG_OBJECT_TYPE, "(*) must be used to call a parameterless aggregate function"), pos));
         }
         // parse_func.c: the call must split into as many direct arguments as declared.
         let direct = positional_count(f);
@@ -228,6 +227,32 @@ pub fn bind_aggregate(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, arg
         ));
     }
 
+    // PG `unify_hypothetical_args`: a hypothetical direct argument declared `any` and its aggregated key
+    // take one common type (the key's type preferred), so each is coerced to it.
+    let mut unified = resolved.clone();
+    if matches!(kind, AggKind::Hypothetical) {
+        let env: &dyn TypeEnv = b.env;
+        let snapshot = b.env.snapshot();
+        let declared_any = |pos: usize| {
+            builtin_aggregate(resolved.oid).is_some()
+                || snapshot.function(resolved.oid).and_then(|f| f.args.get(pos)).is_some_and(|a| a.type_oid == oids::ANY)
+        };
+        for (i, (hyp, key)) in direct.iter().zip(key_args.iter()).enumerate() {
+            let key_pos = direct.len() + i;
+            if !declared_any(i) || !declared_any(key_pos) {
+                continue;
+            }
+            let common = select_common_type_at(env, &[key.ty().oid, hyp.ty().oid], "WITHIN GROUP")
+                .map_err(|(at, e)| diag::with_position(e, if at == 0 { key.pos } else { hyp.pos }))?;
+            if key_pos >= unified.coerce_to.len() {
+                return Err(PgError::internal("aggregate call: missing argument coercion target"));
+            }
+            unified.coerce_to[i] = common;
+            unified.coerce_to[key_pos] = common;
+        }
+    }
+    let resolved = &unified;
+
     // Coercions (PG `transformAggregateCall`: args to the declared types).
     let direct_out = {
         let mut v = Vec::with_capacity(direct.len());
@@ -272,9 +297,15 @@ pub fn bind_aggregate(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, arg
         order_by.push(make_sort(b, item, expr, kpos)?);
     }
 
-    // PG `addTargetToGroupList` needs equality for a DISTINCT argument, then sorts the input.
+    // PG `addTargetToGroupList` needs equality for a DISTINCT argument, then sorts the input; an
+    // `unknown` one (an "any" parameter leaves a literal so) becomes `text` there.
+    let mut agg_out = agg_out;
     if distinct {
-        for (arg, out) in agg_args.iter().zip(&agg_out) {
+        for (arg, out) in agg_args.iter().zip(&mut agg_out) {
+            if out.ty.oid == oids::UNKNOWN {
+                let unresolved = BoundArg::new(out.clone(), arg.pos);
+                *out = super::coerce::resolve_unknown_output(b, &unresolved)?;
+            }
             super::order::require_equality_op(b, out.ty, arg.pos)?;
             if !compare::has_default_comparison(b.env, out.ty.oid) {
                 let msg = format!("could not identify an ordering operator for type {}", b.type_name(out.ty));
@@ -357,7 +388,13 @@ pub fn bind_aggregate(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, arg
             diag::agg_not_allowed(owner_ec.clause, pos)
         });
     }
+    // PG `parseCheckAggregates`.
+    if owner_scope.range_table.iter().any(|r| matches!(r.kind, crate::ir::RangeKind::Cte { recursive_self: true, .. })) {
+        let msg = "aggregate functions are not allowed in a recursive query's recursive term";
+        return Err(at(PgError::new(SqlState::INVALID_RECURSION, msg), pos));
+    }
     owner_scope.has_aggs = true;
+    owner_scope.item_calls[0] = owner_scope.item_calls[0].or(pos);
     if level > 0 {
         b.outer_agg_pos.push((owner, pos));
     }
@@ -381,6 +418,7 @@ pub fn bind_aggregate(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, arg
         star,
         variadic: false,
         levels_up: level,
+        json: None,
     };
     Ok(BoundExpr::new(ExprKind::Aggref(Box::new(aggref)), ret))
 }
@@ -453,6 +491,8 @@ pub fn bind_window_call(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, a
     }
 
     // Placement (PG `transformWindowFuncCall` / `check_agglevels_and_constraints`).
+    let calls = &mut b.scope_mut()?.item_calls;
+    calls[1] = calls[1].or(pos);
     if !ec.windows_ok {
         return Err(if b.agg_depth > 0 {
             at(
@@ -478,8 +518,18 @@ pub fn bind_window_call(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, a
 
     // Grouped aggregates in these arguments are evaluated before the window call.
     let mut arg_exprs = Vec::with_capacity(args.len());
-    for (i, a) in args.iter().enumerate() {
-        arg_exprs.push(coerce_arg(b, resolved, i, a)?);
+    if !is_agg && resolved.oid >= FIRST_NORMAL_OID {
+        // A declared window function takes named arguments and defaults as any function does.
+        let name = bare_name(&f.name);
+        let call = super::expr_func::build_call(b, resolved, &name, args.to_vec(), false, false, pos, ec)?;
+        let ExprKind::FuncCall(call) = call.kind else {
+            return Err(PgError::internal("a declared window function did not bind as a call"));
+        };
+        arg_exprs = call.args;
+    } else {
+        for (i, a) in args.iter().enumerate() {
+            arg_exprs.push(coerce_arg(b, resolved, i, a)?);
+        }
     }
     let filter = if is_agg {
         match clauses.filter {
@@ -505,6 +555,7 @@ pub fn bind_window_call(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, a
         distinct: false,
         filter: filter.map(Box::new),
         ignore_nulls: ignores,
+        json: None,
         window,
     };
     Ok(BoundExpr::new(ExprKind::WindowFunc(Box::new(wf)), resolved.ret))
@@ -874,6 +925,7 @@ fn make_sort(b: &mut Binder, item: &OrderByExpr, expr: BoundExpr, pos: Option<u3
         let msg = format!("could not identify an ordering operator for type {}", b.type_name(ty));
         return Err(at(PgError::new(SqlState::UNDEFINED_FUNCTION, msg), pos));
     }
+    super::order::check_sort_entry_collation(b, &expr, &item.expr)?;
     let nulls_first = item.options.nulls_first.unwrap_or(descending);
     Ok(SortExpr { expr, descending, nulls_first, using_op })
 }
@@ -1049,6 +1101,7 @@ mod tests {
                 star: false,
                 variadic: false,
                 levels_up: 1,
+                json: None,
             })),
             TypeId::INT8,
         );

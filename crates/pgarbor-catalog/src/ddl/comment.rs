@@ -135,7 +135,7 @@ impl<'a> CatalogTxn<'a> {
     pub fn description_key_for(addr: &ObjectAddress) -> Option<DescriptionKey> {
         let classoid = match addr.class {
             ObjClass::Relation | ObjClass::Type | ObjClass::Proc | ObjClass::Namespace | ObjClass::Constraint
-            | ObjClass::Role | ObjClass::Database | ObjClass::Trigger | ObjClass::EventTrigger
+            | ObjClass::Role | ObjClass::Database | ObjClass::Trigger | ObjClass::EventTrigger | ObjClass::Publication
             | ObjClass::Conversion | ObjClass::Rewrite | ObjClass::Policy | ObjClass::AccessMethod
             | ObjClass::TsConfig | ObjClass::TsDictionary | ObjClass::Language | ObjClass::ForeignDataWrapper
             | ObjClass::ForeignServer | ObjClass::Tablespace => addr.class.classid(),
@@ -268,6 +268,7 @@ impl<'a> CatalogTxn<'a> {
                     ExtObject::TsDict(d) => d.owner,
                     ExtObject::Language(l) => l.owner,
                     ExtObject::EventTrigger(t) => t.owner,
+                    ExtObject::Publication(p) => p.owner,
                     ExtObject::ForeignDataWrapper(w) => w.owner,
                     ExtObject::ForeignServer(s) => s.owner,
                     ExtObject::Aggregate(_)

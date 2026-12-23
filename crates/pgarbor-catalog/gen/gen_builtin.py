@@ -154,7 +154,12 @@ def gen_objects():
         fname = {"OPCLASSES": "pg_opclass", "OPFAMILIES": "pg_opfamily", "RANGES": "pg_range"}[name]
         out.append("/// %s rows as PG text output, columns in catalog order: %s.\n" % (fname, ", ".join(keys)))
         out.append("pub static %s: TextRows = TextRows { rel: %d, rows: &[\n" % (name, rel))
-        for r in L(fname):
+        rows = L(fname)
+        if name == "OPCLASSES":
+            # PG's physical order of pg_opclass is its bootstrap order (pg_opclass.dat), which a seq scan returns.
+            rank = {oid.strip(): i for i, oid in enumerate(open(os.path.join(ROOT, "crates", "pgarbor-catalog", "gen", "pg_opclass_order.txt")))}
+            rows = sorted(rows, key=lambda r: rank[r["oid"]])
+        for r in rows:
             out.append("    &[%s],\n" % ", ".join(opt_str(r[k]) for k in keys))
         out.append("] };\n\n")
     with open(os.path.join(OUT, "objects.rs"), "w") as f:

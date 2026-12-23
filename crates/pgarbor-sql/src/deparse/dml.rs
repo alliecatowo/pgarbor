@@ -42,16 +42,17 @@ pub fn deparse_routine_body(
     stmts: &[(BoundStatement, bool)],
 ) -> Result<String> {
     let opts = DeparseOptions::default();
+    let io = pgarbor_types::IoConfig::default();
     if !atomic {
         let [(stmt, _)] = stmts else {
             return Err(PgError::internal("RETURN body without exactly one statement"));
         };
-        let mut p = Printer::new(env, opts, false);
+        let mut p = Printer::new(env, &io, opts, false);
         p.is_return = true;
         p.statement(stmt, Some(&RoutineNamer), &[])?;
         return Ok(p.buf);
     }
-    let mut p = Printer::new(env, opts, true);
+    let mut p = Printer::new(env, &io, opts, true);
     p.buf.push_str("BEGIN ATOMIC\n");
     for (stmt, is_return) in stmts {
         p.level = 1;

@@ -103,6 +103,8 @@ pub struct ColumnSpec {
     pub ndims: i32,
     /// Column-level `NOT NULL [name]` (the optional constraint name from `CONSTRAINT n NOT NULL`).
     pub not_null: Option<Option<String>>,
+    /// The column's `NOT NULL` was written `NO INHERIT`.
+    pub not_null_no_inherit: bool,
     /// `DEFAULT expr`.
     pub default: Option<StoredExpr>,
     pub serial: Option<SerialKind>,
@@ -132,6 +134,7 @@ impl ColumnSpec {
             collation: None,
             ndims: 0,
             not_null: None,
+            not_null_no_inherit: false,
             default: None,
             serial: None,
             identity: None,
@@ -222,6 +225,12 @@ pub struct ConstraintSpec {
     /// For a CHECK that reads the whole row: the expression as written, bound again in each descendant of the
     /// table (oid, stored expression and referenced columns, or why it does not bind there).
     pub child_checks: Vec<ChildCheck>,
+    /// Cursor position of the constraint as written (its `CONSTRAINT` keyword or its key keyword), for errors
+    /// that PG reports at the constraint's location (`USING INDEX` checks).
+    pub position: Option<u32>,
+    /// A CHECK also reads a system column or the whole row. PG counts that as another Var when it names an
+    /// unnamed CHECK, so the name is `table_check` rather than `table_column_check`.
+    pub check_system_vars: bool,
 }
 
 /// One entry of `ConstraintSpec::child_checks`.
@@ -241,6 +250,8 @@ impl ConstraintSpec {
             index_options: Vec::new(),
             index_tablespace: None,
             child_checks: Vec::new(),
+            position: None,
+            check_system_vars: false,
         }
     }
 }

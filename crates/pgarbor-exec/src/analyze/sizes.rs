@@ -230,6 +230,7 @@ pub(crate) fn cluster(cx: &mut ExecContext, table: Oid) -> Result<()> {
         process_toast: true,
         truncate: None,
         index_cleanup: None,
+        parallel_workers: 0,
         verbose: None,
         targets: Vec::new(),
     };

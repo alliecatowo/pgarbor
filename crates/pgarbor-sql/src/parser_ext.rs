@@ -47,6 +47,9 @@ pub(super) fn is_ext_statement(tokens: &[TokenWithSpan]) -> bool {
     if verb && at(1, "EVENT") && at(2, "TRIGGER") {
         return true;
     }
+    if (at(0, "CREATE") || at(0, "ALTER") || at(0, "DROP")) && at(1, "PUBLICATION") {
+        return true;
+    }
     if is_foreign_object(&h) || alters_table_options(tokens) {
         return true;
     }
@@ -57,6 +60,9 @@ pub(super) fn is_ext_statement(tokens: &[TokenWithSpan]) -> bool {
         return true;
     }
     if at(0, "COMMENT") && at(1, "ON") && at(2, "EVENT") {
+        return true;
+    }
+    if at(0, "COMMENT") && at(1, "ON") && at(2, "PUBLICATION") {
         return true;
     }
     if (at(0, "CREATE") || at(0, "DROP")) && at(1, "TRANSFORM") {
@@ -309,6 +315,8 @@ pub(super) fn parse(cx: &mut Cx<'_>) -> Result<ExtStmt> {
         if !or_replace && cx.word("EVENT") {
             cx.expect_word("TRIGGER")?;
             parse_create_event_trigger(cx)?
+        } else if !or_replace && cx.word("PUBLICATION") {
+            parse_create_publication(cx)?
         } else if cx.word("OPERATOR") {
             if cx.word("FAMILY") {
                 let name = cx.object_name()?;
@@ -397,6 +405,8 @@ pub(super) fn parse(cx: &mut Cx<'_>) -> Result<ExtStmt> {
             let name = cx.object_name()?;
             let action = alter_act(cx, true, true, true)?;
             ExtStmt::AlterConversion { name, action }
+        } else if cx.word("PUBLICATION") {
+            parse_alter_publication(cx)?
         } else if cx.word("EVENT") {
             cx.expect_word("TRIGGER")?;
             parse_alter_event_trigger(cx)?
@@ -414,7 +424,12 @@ pub(super) fn parse(cx: &mut Cx<'_>) -> Result<ExtStmt> {
         }
     } else {
         cx.expect_word("DROP")?;
-        if cx.word("EVENT") {
+        if cx.word("PUBLICATION") {
+            let if_exists = parse_if_exists(cx)?;
+            let names = cx.comma_list(|c| c.ident())?;
+            let cascade = parse_drop_behavior(cx);
+            ExtStmt::DropPublication { if_exists, names, cascade }
+        } else if cx.word("EVENT") {
             cx.expect_word("TRIGGER")?;
             let if_exists = parse_if_exists(cx)?;
             let names = cx.comma_list(|c| c.ident())?;
@@ -812,8 +827,13 @@ fn def_elem(cx: &mut Cx<'_>) -> Result<DefElem> {
         _ => return Err(cx.fail_at(&t)),
     };
     cx.p.next_token();
-    let arg = if cx.token(&Token::Eq) { Some(def_arg(cx)?) } else { None };
-    Ok(DefElem { name, arg, pos })
+    let (arg, arg_pos) = if cx.token(&Token::Eq) {
+        let arg_pos = cx.src.pos_of_span(cx.peek().span.clone());
+        (Some(def_arg(cx)?), arg_pos)
+    } else {
+        (None, None)
+    };
+    Ok(DefElem { name, arg, pos, arg_pos })
 }
 
 /// Reserved keywords that `def_arg` accepts as plain strings (a subset: the ones that can appear).
@@ -864,6 +884,26 @@ fn def_arg(cx: &mut Cx<'_>) -> Result<DefArg> {
                 cx.p.next_token();
                 return Ok(DefArg::Keyword(lower));
             }
+        }
+    }
+    // A `Typename` whose type modifiers are expressions (`balkifnull(int8, int4)`, the function form
+    // some options take): PG's grammar accepts any expression list there, and the name is all that
+    // the option reads (`defGetQualifiedName`, `typenameTypeId`), so the expressions are parsed and
+    // not kept. Numeric and string modifiers stay type modifiers.
+    if let Token::Word(_) = t.token {
+        let modifiers_are_expressions = matches!(cx.p.peek_nth_token(1).token, Token::LParen)
+            && !matches!(cx.p.peek_nth_token(2).token, Token::Number(..) | Token::SingleQuotedString(_));
+        if modifiers_are_expressions {
+            let name = cx.object_name()?;
+            cx.expect_token(&Token::LParen)?;
+            loop {
+                cx.expr()?;
+                if !cx.token(&Token::Comma) {
+                    break;
+                }
+            }
+            cx.expect_token(&Token::RParen)?;
+            return Ok(DefArg::Type(DataType::Custom(name, Vec::new())));
         }
     }
     Ok(DefArg::Type(cx.data_type()?))
@@ -1205,6 +1245,54 @@ fn option_name(cx: &mut Cx<'_>) -> Result<Ident> {
 // ------------------------------------------------------------------------------------------------
 // statements
 
+/// `ALTER PUBLICATION name SET (definition) | RENAME TO | OWNER TO` (gram.y `AlterPublicationStmt`);
+/// the leading words are already consumed. Table and schema changes are read loosely.
+fn parse_alter_publication(cx: &mut Cx<'_>) -> Result<ExtStmt> {
+    let name = cx.ident()?;
+    if cx.word("SET") {
+        if matches!(cx.peek().token, Token::LParen) {
+            let options = definition(cx)?;
+            return Ok(ExtStmt::AlterPublicationOptions { name, options });
+        }
+        return skip_publication_members(cx);
+    }
+    if cx.word("ADD") || cx.word("DROP") {
+        return skip_publication_members(cx);
+    }
+    let action = alter_act(cx, true, true, false)?;
+    Ok(ExtStmt::AlterPublication { name, action })
+}
+
+/// The rest of an ALTER PUBLICATION that changes tables or schemas.
+fn skip_publication_members(cx: &mut Cx<'_>) -> Result<ExtStmt> {
+    while !is_eof(&cx.peek()) {
+        cx.p.next_token();
+    }
+    Ok(ExtStmt::AlterPublicationMembers)
+}
+
+/// `CREATE PUBLICATION name [FOR ALL TABLES | FOR TABLE/TABLES ...] [WITH (definition)]`
+/// (gram.y `CreatePublicationStmt`); the leading words are already consumed.
+fn parse_create_publication(cx: &mut Cx<'_>) -> Result<ExtStmt> {
+    let name = cx.ident()?;
+    let members = if cx.word("FOR") {
+        if cx.word("ALL") {
+            cx.expect_word("TABLES")?;
+            PublicationMembers::AllTables
+        } else {
+            // Table and schema lists are read loosely; the binder refuses them.
+            while !is_eof(&cx.peek()) && !is_word(&cx.peek(), "WITH") {
+                cx.p.next_token();
+            }
+            PublicationMembers::Listed
+        }
+    } else {
+        PublicationMembers::None
+    };
+    let options = if cx.word("WITH") { definition(cx)? } else { Vec::new() };
+    Ok(ExtStmt::CreatePublication { name, members, options })
+}
+
 /// `CREATE EVENT TRIGGER name ON event [WHEN var IN ('v', ..) [AND ..]] EXECUTE {FUNCTION|PROCEDURE} f()`
 /// (gram.y `CreateEventTrigStmt`); the leading words are already consumed.
 fn parse_create_event_trigger(cx: &mut Cx<'_>) -> Result<ExtStmt> {
@@ -1293,17 +1381,18 @@ fn operator_def_elem(cx: &mut Cx<'_>) -> Result<DefElem> {
         _ => return Err(cx.fail_at(&t)),
     };
     cx.p.next_token();
-    let arg = if cx.token(&Token::Eq) {
+    let (arg, arg_pos) = if cx.token(&Token::Eq) {
         if at_word(cx, "NONE") {
             cx.p.next_token();
-            None
+            (None, None)
         } else {
-            Some(def_arg(cx)?)
+            let arg_pos = cx.src.pos_of_span(cx.peek().span.clone());
+            (Some(def_arg(cx)?), arg_pos)
         }
     } else {
-        None
+        (None, None)
     };
-    Ok(DefElem { name, arg, pos })
+    Ok(DefElem { name, arg, pos, arg_pos })
 }
 
 fn parse_create_aggregate(cx: &mut Cx<'_>, or_replace: bool, pos: Option<u32>) -> Result<ExtStmt> {
@@ -1664,6 +1753,7 @@ fn object_ref(cx: &mut Cx<'_>) -> Result<ObjectRef> {
             cx.expect_word("TRIGGER")?;
             ObjectRef::EventTrigger(cx.ident()?)
         }
+        "PUBLICATION" => ObjectRef::Publication(cx.ident()?),
         "CAST" => {
             cx.expect_token(&Token::LParen)?;
             let source = cx.data_type()?;
@@ -1706,7 +1796,7 @@ fn object_ref(cx: &mut Cx<'_>) -> Result<ObjectRef> {
             }
         }
         "LANGUAGE" | "PROCEDURAL" | "TRANSFORM"
-        | "PUBLICATION" | "DATABASE" | "ROLE" | "SUBSCRIPTION" => {
+        | "DATABASE" | "ROLE" | "SUBSCRIPTION" => {
             // Consume the rest of the designator loosely; the binder reports 0A000 for these kinds.
             while !is_eof(&cx.peek()) && !is_word(&cx.peek(), "IS") {
                 cx.p.next_token();

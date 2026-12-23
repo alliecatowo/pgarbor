@@ -60,7 +60,11 @@ type Fig = (u8, Option<String>);
 /// consumer can type them, PG `p_resolve_unknowns = false`).
 pub fn bind_target_list(b: &mut Binder, items: &[SelectItem], ec: ExprCtx, keep_unknown: bool) -> Result<Vec<TargetEntry>> {
     let mut out: Vec<TargetEntry> = Vec::with_capacity(items.len());
+    b.scope_mut()?.target_calls.clear();
     for item in items {
+        let scope = b.scope_mut()?;
+        scope.target_calls.resize(out.len(), [None; 2]);
+        scope.item_calls = [None; 2];
         match item {
             SelectItem::UnnamedExpr(e) => {
                 let pos = b.pos(e);
@@ -76,6 +80,7 @@ pub fn bind_target_list(b: &mut Binder, items: &[SelectItem], ec: ExprCtx, keep_
                 let bound = if keep_unknown { bound } else { finish_output(b, bound, pos)? };
                 note_srf(b, &bound)?;
                 push_target(b, &mut out, bound, name)?;
+                note_calls(b)?;
             }
             SelectItem::ExprWithAlias { expr: e, alias } => {
                 // sqlparser takes `'foo' 'bar'` (string constants on one line) as `'foo' AS 'bar'`;
@@ -96,6 +101,7 @@ pub fn bind_target_list(b: &mut Binder, items: &[SelectItem], ec: ExprCtx, keep_
                 let bound = if keep_unknown { bound } else { finish_output(b, bound, pos)? };
                 note_srf(b, &bound)?;
                 push_target(b, &mut out, bound, name)?;
+                note_calls(b)?;
             }
             SelectItem::ExprWithAliases { .. } => {
                 let pos = b.pos(item);
@@ -116,6 +122,13 @@ pub fn bind_target_list(b: &mut Binder, items: &[SelectItem], ec: ExprCtx, keep_
         }
     }
     Ok(out)
+}
+
+/// Remember where the item just bound calls aggregates and window functions, for GROUP BY to report.
+fn note_calls(b: &mut Binder) -> Result<()> {
+    let scope = b.scope_mut()?;
+    scope.target_calls.push(scope.item_calls);
+    Ok(())
 }
 
 /// The expression a `(expr).*` select item expands: `e` is a field access whose last step is the parser's
@@ -311,7 +324,8 @@ pub(super) fn bind_qualified_star(
             }
             match q.schema.clone() {
                 None => {
-                    if scope::find_relation_alias(b, &q.name)?.is_some() {
+                    // A table or the alias of a join.
+                    if scope::find_rel_item(b, None, &q.name, pos)?.is_some() {
                         return scope::expand_star(b, Some(&q), pos);
                     }
                     // A relation that is in FROM but not visible here (hidden by a join alias) is an
@@ -485,11 +499,8 @@ fn figure_inner(b: &mut Binder, e: &Expr, bound: Option<&BoundExpr>) -> Result<F
             };
             (2, Some(name))
         }
-        Expr::Value(v) => match &v.value {
-            // PG makes TRUE/FALSE a boolean constant whose type name is `bool`.
-            Value::Boolean(_) => (1, Some("bool".to_string())),
-            _ => (0, None),
-        },
+        // PG `makeBoolAConst` is a bare A_Const, which FigureColnameInternal does not name: `?column?`.
+        Expr::Value(_) => (0, None),
         Expr::TypedString(ts) => {
             let pos = b.pos(e);
             (1, Some(type_colname(b, &ts.data_type, pos)?))

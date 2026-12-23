@@ -28,6 +28,7 @@ use pgarbor_sql::{BindContext, BindOutput, BindSession, RawStatement};
 use pgarbor_types::{Datum, TypeId};
 
 use crate::context::{ExecContext, ParameterRights};
+use crate::error::is_catalog_retry;
 use crate::execute::execute;
 use crate::result::ExecResult;
 
@@ -185,6 +186,7 @@ pub fn plan_options(cx: &ExecContext) -> PlanOptions {
         enable_memoize: on("enable_memoize"),
         hash_mem: crate::memory_model::hash_mem(cx) as f64,
         work_mem: g.get("work_mem").and_then(|v| crate::memory_model::bytes(&v)).map_or(standard.work_mem, |b| b as f64),
+        io_config: cx.se.io.clone(),
         ..standard
     }
 }
@@ -270,6 +272,22 @@ pub fn execute_bound(
             SpiResult { columns: desc, rows, tag, processed, returns_rows: true }
         }
     })
+}
+
+/// Run one statement of a procedure or DO block. Once that has ended a transaction it cannot start again as a whole
+/// when another session has changed the catalog, so this statement does, if it has not written anything.
+pub(crate) fn run_current<T>(cx: &mut ExecContext, run: &mut dyn FnMut(&mut ExecContext) -> Result<T>) -> Result<T> {
+    loop {
+        let (changes, notices) = (cx.txn.changes(), cx.se.notices.borrow().len());
+        match run(cx) {
+            Err(e) if is_catalog_retry(&e) && cx.stmt.ended_transaction && cx.txn.changes() == changes => {
+                cx.txn.check_interrupts()?;
+                cx.se.notices.borrow_mut().truncate(notices);
+                crate::concurrent_index::refresh(cx)?;
+            }
+            result => return result,
+        }
+    }
 }
 
 /// The trailing row count of a command tag (`INSERT 0 3` -> 3), 0 when there is none.

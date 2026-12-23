@@ -78,6 +78,8 @@ pub(crate) fn simplify_operator(ctx: &PlanContext, op: &OpExpr, result: TypeId, 
         is_cast_call: false,
         sql_extract: false,
         sql_normalize: false,
+        sql_at_time_zone: false,
+        sql_at_local: false,
         input_collation: op.op.collation,
         packed_arg: false,
     };

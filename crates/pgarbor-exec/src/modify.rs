@@ -147,7 +147,7 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
     let oid = n.target.table.oid;
     let as_user = n.target.table.check_as;
     require_target(&b.cx.se, n)?;
-    if oid == pgarbor_catalog::builtin::system_rels::relid::PG_COLLATION {
+    if crate::catalog_update::handles(oid) {
         return crate::catalog_update::build(n, b);
     }
     let (command, mode, columns): (&str, u32, Vec<i16>) = match n.op {

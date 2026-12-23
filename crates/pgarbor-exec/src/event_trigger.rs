@@ -280,6 +280,12 @@ fn fire(cx: &mut ExecContext, event: &str, tag: &str, listing: Listing) -> Resul
     result
 }
 
+/// Run the `login` event triggers of the database, for a session that has just connected (PG
+/// `EventTriggerOnLogin`).
+pub fn fire_login(cx: &mut ExecContext) -> Result<()> {
+    fire(cx, "login", "LOGIN", Listing::default())
+}
+
 fn run_functions(cx: &mut ExecContext, functions: Vec<pgarbor_common::Oid>, event: &str, tag: &str) -> Result<()> {
     for oid in functions {
         let function = cx

@@ -383,6 +383,13 @@ pub struct PartitionKey {
 pub struct ToastTable {
     pub table: Oid,
     pub index: Oid,
+    /// `relfilenode` of the index after a rebuild, otherwise 0: its OID.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub index_filenode: Oid,
+}
+
+fn is_zero(oid: &Oid) -> bool {
+    *oid == 0
 }
 
 /// Prefix of the storage parameters of a table that belong to its TOAST table.
@@ -415,7 +422,7 @@ impl Relation {
             nulls_first: false,
             stat_target: None,
         };
-        let index = Index { filenode: 0,
+        let index = Index { filenode: toast.index_filenode,
             oid: toast.index,
             name: format!("pg_toast_{}_index", self.oid),
             namespace: PG_TOAST_NAMESPACE,

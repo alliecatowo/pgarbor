@@ -35,6 +35,8 @@ pub struct DefElem {
     pub name: String,
     pub arg: Option<DefArg>,
     pub pos: Option<u32>,
+    /// Position of the argument's first token (PG reports errors about a type argument there).
+    pub arg_pos: Option<u32>,
 }
 
 /// One operand type of `oper_argtypes`; `None` for `NONE`.
@@ -126,6 +128,7 @@ pub enum ObjectRef {
     Cast { source: DataType, target: DataType },
     Conversion(ObjectName),
     EventTrigger(Ident),
+    Publication(Ident),
     Collation(ObjectName),
     Extension(Ident),
     Statistics(ObjectName),
@@ -233,6 +236,12 @@ pub enum ExtStmt {
     /// `enabled` is the new `evtenabled` letter; otherwise `action` is RENAME or OWNER.
     AlterEventTrigger { name: Ident, enabled: Option<u8>, action: Option<AlterAct> },
     DropEventTrigger { if_exists: bool, names: Vec<Ident>, cascade: bool },
+    CreatePublication { name: Ident, members: PublicationMembers, options: Vec<DefElem> },
+    DropPublication { if_exists: bool, names: Vec<Ident>, cascade: bool },
+    AlterPublicationOptions { name: Ident, options: Vec<DefElem> },
+    AlterPublication { name: Ident, action: AlterAct },
+    /// ADD / DROP / SET of tables or schemas: not modelled yet.
+    AlterPublicationMembers,
 
     Comment { object: ObjectRef, text: Option<String> },
 
@@ -352,4 +361,15 @@ pub enum ForeignStmt {
     Drop { server: bool, if_exists: bool, names: Vec<Ident>, cascade: bool },
     /// `ALTER [FOREIGN] TABLE t OPTIONS (...), ALTER c OPTIONS (...)`; `None` is the table itself.
     TableOptions { foreign: bool, if_exists: bool, table: ObjectName, actions: Vec<(Option<Ident>, Vec<OptionElem>)> },
+}
+
+/// What a CREATE PUBLICATION names after `FOR`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PublicationMembers {
+    /// No `FOR` clause.
+    None,
+    /// `FOR ALL TABLES`.
+    AllTables,
+    /// `FOR TABLE ...` or `FOR TABLES IN SCHEMA ...`: not modelled yet.
+    Listed,
 }

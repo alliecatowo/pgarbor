@@ -572,6 +572,18 @@ impl CatalogSnapshot {
     }
 
     /// Event triggers, in the order they fire (by name).
+    /// Every `pg_publication` row, ordered by name.
+    pub fn publications(&self) -> Vec<&crate::model::ext::Publication> {
+        let mut pubs: Vec<_> = self
+            .ext_objects()
+            .filter_map(|e| match e {
+                ExtObject::Publication(p) => Some(p),
+                _ => None,
+            })
+            .collect();
+        pubs.sort_by(|a, b| a.name.cmp(&b.name));
+        pubs
+    }
     pub fn event_triggers(&self) -> impl Iterator<Item = &crate::model::ext::EventTrigger> {
         let mut triggers: Vec<_> = self
             .ext_objects()
@@ -1160,6 +1172,14 @@ impl CatalogEnv {
             .collect()
     }
 
+    /// The families of access method `method` that have `operator` with this strategy number, oldest first.
+    pub fn families_of(&self, operator: Oid, method: Oid, strategy: i16) -> Vec<Oid> {
+        let search = |purpose: u8| purpose == b's';
+        let builtin = builtin::ext_rows::AMOPS.iter().filter(|r| r.6 == operator && r.7 == method && r.4 == strategy && search(r.5)).map(|r| r.1);
+        let own = |f: &&OpFamily| f.method == method && f.operators.iter().any(|o| o.operator == operator && o.strategy == strategy && search(o.purpose));
+        builtin.chain(self.snapshot().user_opfamilies().filter(own).map(|f| f.oid)).collect()
+    }
+
     /// `pg_amproc` rows of a family.
     pub fn family_procs(&self, family: Oid) -> Vec<AmProcEntry> {
         if let Some(f) = self.snapshot().user_opfamily(family) {
@@ -1470,6 +1490,9 @@ pub fn describe_ext(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Opt
         ObjClass::EventTrigger => {
             env.snapshot().event_triggers().find(|t| t.oid == oid).map(|t| format!("event trigger {}", t.name))
         }
+        ObjClass::Publication => {
+            env.snapshot().publications().into_iter().find(|p| p.oid == oid).map(|p| format!("publication {}", p.name))
+        }
         ObjClass::Conversion => env.format_conversion(oid).map(|n| format!("conversion {n}")),
         ObjClass::Collation => env.format_collation(oid).map(|n| format!("collation {n}")),
         ObjClass::Cast => match env.cast_info(oid) {
@@ -1525,6 +1548,7 @@ pub fn type_description_ext(env: &CatalogEnv, addr: &ObjectAddress) -> Option<Op
         ObjClass::AmProc => env.amproc_row(oid).map(|_| "function of access method"),
         ObjClass::Conversion => env.conversion_info(oid).map(|_| "conversion"),
         ObjClass::EventTrigger => env.snapshot().event_triggers().find(|t| t.oid == oid).map(|_| "event trigger"),
+        ObjClass::Publication => env.snapshot().publications().into_iter().find(|p| p.oid == oid).map(|_| "publication"),
         ObjClass::Collation => env.collation_info(oid).map(|_| "collation"),
         ObjClass::Cast => env.cast_info(oid).map(|_| "cast"),
         ObjClass::Extension => env.extension_name(oid).map(|_| "extension"),
@@ -1565,6 +1589,9 @@ impl CatalogEnv {
             }
             ObjClass::EventTrigger => {
                 self.snapshot().event_triggers().find(|t| t.oid == oid).map(|t| (t.owner, "event trigger", t.name.clone()))
+            }
+            ObjClass::Publication => {
+                self.snapshot().publications().into_iter().find(|p| p.oid == oid).map(|p| (p.owner, "publication", p.name.clone()))
             }
             ObjClass::TsDictionary => self.ts_dict_by_oid(oid).map(|d| (d.owner, "text search dictionary", d.name)),
             ObjClass::Language => self.snapshot().language(oid).map(|l| (l.owner, "language", l.name)),

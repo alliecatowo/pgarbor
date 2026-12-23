@@ -42,7 +42,7 @@ pub use function::{ArgMode, FuncArg, FuncKind, FuncVolatility, Function};
 pub use index::{Index, IndexKey, IndexMethod, IndexState};
 pub use namespace::{Database, Namespace, Role, RoleMembership, Tablespace};
 pub use object::{CatalogObject, ObjKind, ParameterAcl, Trigger, TriggerEnabled, TriggerEvent, TriggerTiming};
-pub use relation::{SYSTEM_COLUMNS, ForeignTable,
+pub use relation::{SYSTEM_COLUMNS, ForeignTable, ToastTable,
     Column, ColumnDefault, GeneratedKind, Identity, IdentityKind, PartitionKey, Persistence, Policy, RelKind, Relation,
     ReplicaIdentity, Rule, ViewDef,
 };

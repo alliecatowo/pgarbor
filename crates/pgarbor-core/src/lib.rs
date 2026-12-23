@@ -41,6 +41,7 @@ pub mod txn;
 pub mod txn_kv;
 pub mod types;
 pub mod versions;
+mod aborted;
 mod exported;
 mod free_slots;
 

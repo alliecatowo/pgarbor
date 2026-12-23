@@ -6,7 +6,7 @@ use pgarbor_catalog::model::stats::RowsWritten;
 use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{Oid, Result};
 use pgarbor_sql::ir::{BoundCte, BoundExpr};
-use pgarbor_types::{Datum, TypeId};
+use pgarbor_types::{Datum, IoConfig, TypeId};
 
 use crate::plan::{CteBind, CteDef, SubPlanDef};
 use crate::wanted::Wanted;
@@ -41,6 +41,8 @@ pub struct PlanOptions {
     pub work_mem: f64,
     /// What a hash table may take, in bytes: `work_mem * hash_mem_multiplier`.
     pub hash_mem: f64,
+    /// Session output settings: EXPLAIN prints constants (`'01-01-1997'::date`) the way the session shows them.
+    pub io_config: IoConfig,
 }
 
 impl Default for PlanOptions {
@@ -64,6 +66,7 @@ impl Default for PlanOptions {
             cursor_fraction: 0.0,
             work_mem: 4_194_304.0,
             hash_mem: 8_388_608.0,
+            io_config: IoConfig::default(),
         }
     }
 }

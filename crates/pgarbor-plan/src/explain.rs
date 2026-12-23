@@ -423,6 +423,7 @@ fn render_with_windows(
         catalog: st.ctx.env,
         namer: &namer,
         opts: DeparseOptions { explain: true, ..DeparseOptions::default() },
+        io: &st.ctx.options.io_config,
     };
     deparse_expr(&ctx, e)
 }

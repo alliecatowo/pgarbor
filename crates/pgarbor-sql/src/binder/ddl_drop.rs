@@ -45,7 +45,7 @@ use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_catalog::{builtin, errors, CatalogEnv};
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
 use pgarbor_types::catalog_data::ProcKind;
-use pgarbor_types::names::format_type;
+use pgarbor_types::names::{display_name, format_type};
 use sqlparser::ast::{
     ArgMode, CascadeOption, CommentObject, DropBehavior, FunctionDesc, Ident, ObjectName, ObjectNamePart, ObjectType,
     OperateFunctionArg, Spanned, Statement, TruncateIdentityOption,
@@ -581,7 +581,7 @@ fn comment_routine(
     };
     let types = arg_type_oids(b, list, q.pos)?;
     let Some(cand) = cands.iter().filter(|c| c.arg_types == types).min_by_key(|c| c.path_pos) else {
-        let sig = format!("{}({})", q.display(), oid_type_names(env, &types)?);
+        let sig = format!("{}({})", q.display(), oid_type_names(env, &types));
         if if_exists {
             return Ok(Resolved::Skip(notice(format!("{word} {sig} does not exist, skipping"))));
         }
@@ -592,7 +592,7 @@ fn comment_routine(
         return Err(at(err, q.pos));
     };
     if !kind_matches(kind, &cand.kind) {
-        let sig = format!("{}({})", q.display(), oid_type_names(env, &types)?);
+        let sig = format!("{}({})", q.display(), oid_type_names(env, &types));
         return Err(at(errors::wrong_routine_kind(&sig, word), q.pos));
     }
     Ok(Resolved::Addr(ObjectAddress::proc(cand.oid)))
@@ -607,13 +607,10 @@ fn kind_matches(kind: RoutineKind, proc_kind: &ProcKind) -> bool {
     }
 }
 
-/// Type names of an argument list for messages (`integer, text`).
-fn oid_type_names(env: &CatalogEnv, oids: &[Oid]) -> Result<String> {
-    let mut names = Vec::with_capacity(oids.len());
-    for oid in oids {
-        names.push(format_type(env, *oid, -1)?);
-    }
-    Ok(names.join(", "))
+/// Type names of an argument list for messages (`integer, text`): PG `func_signature_string` uses
+/// `format_type_be`, so `bpchar` shows as `character`.
+fn oid_type_names(env: &CatalogEnv, oids: &[Oid]) -> String {
+    oids.iter().map(|oid| display_name(env, *oid)).collect::<Vec<_>>().join(", ")
 }
 
 /// COMMENT ON ROLE / USER name.
@@ -945,6 +942,16 @@ mod tests {
         assert_eq!(d.targets, vec![DropTarget::simple("a"), DropTarget::simple("b")]);
         assert!(d.if_exists);
         assert!(d.cascade);
+        Ok(())
+    }
+
+    #[test]
+    fn drop_group_is_drop_role() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let out = with_binder(&env, "drop group r", bind_drop)?;
+        let BoundStatement::Drop(d) = out else { panic!("expected a Drop statement") };
+        assert_eq!(d.kind, DropKind::Role);
+        assert_eq!(d.targets, vec![DropTarget::simple("r")]);
         Ok(())
     }
 

@@ -40,6 +40,32 @@ pub fn system_column_attnum(name: &str) -> Option<i16> {
 /// Maximum columns per table (PG `MaxHeapAttributeNumber` 1600).
 pub const MAX_COLUMNS: usize = 1600;
 
+/// PG `CheckAttributeType`: a column of `rel` of type `ty` must not hold a row of `rel` again, directly or through
+/// domains, arrays, composite types and ranges (42P16).
+pub(crate) fn check_not_member_of_itself(env: &CatalogEnv, rel: &Relation, ty: Oid) -> Result<()> {
+    let mut seen = HashSet::new();
+    let mut todo = vec![ty];
+    while let Some(oid) = todo.pop() {
+        if !seen.insert(oid) {
+            continue;
+        }
+        let Some(info) = env.type_info(oid) else { continue };
+        if info.relid == rel.oid {
+            return Err(PgError::new(
+                SqlState::INVALID_TABLE_DEFINITION,
+                format!("composite type {} cannot be made a member of itself", rel.name),
+            ));
+        }
+        todo.extend([info.basetype, info.elem].into_iter().filter(|&t| t != 0));
+        todo.extend(pgarbor_types::range::range_subtype(env, oid));
+        todo.extend(env.range_of_multirange(oid));
+        if let Some(r) = env.snapshot().relation(info.relid) {
+            todo.extend(r.columns.iter().filter(|c| !c.dropped).map(|c| c.type_id.oid));
+        }
+    }
+    Ok(())
+}
+
 /// Validate a list of column definitions for a NEW relation or composite type
 /// (PG `DefineRelation` / `CheckAttributeNamesTypes`), before any write:
 /// - more than 1600 columns -> `errors::too_many_columns` (54011);
@@ -117,7 +143,7 @@ fn check_column_options(c: &crate::ddl::spec::ColumnSpec, table: &str) -> Result
 
 /// PG `CheckAttributeType` for pseudo-types: the column type itself, or (for arrays) its element
 /// type, must not be a pseudo-type. The message names the offending type.
-fn check_not_pseudo(env: &dyn TypeEnv, column: &str, type_oid: Oid) -> Result<()> {
+pub(crate) fn check_not_pseudo(env: &dyn TypeEnv, column: &str, type_oid: Oid) -> Result<()> {
     let mut oid = type_oid;
     loop {
         let info = registry::type_info(env, oid)?;

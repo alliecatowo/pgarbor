@@ -423,10 +423,20 @@ fn bind_values_source(
         }
         slots.push(cells);
     }
-    // One row plans as a target list over its expressions, which PG also evaluates column by column.
-    if slots.len() > 1 && parts_interleaved(used) {
-        if let Some(source) = evaluate_then_fold(b, target, used, &slots, overriding)? {
-            return Ok(source);
+    // A single row with a set-returning function is a target list (PG `EXPR_KIND_VALUES_SINGLE`
+    // plans it as a SELECT), so it takes the query path below. Several rows that interleave their
+    // columns evaluate their expressions one column at a time (PG plans them as a target list too).
+    let srf_row = slots.len() == 1 && slots[0].iter().any(BoundExpr::contains_srf);
+    if srf_row || (slots.len() > 1 && parts_interleaved(used)) {
+        match evaluate_then_fold(b, target, used, &slots, overriding, srf_row)? {
+            Some(source) => return Ok(source),
+            None if srf_row => {
+                return Err(PgError::unimplemented(
+                    "SQL-26",
+                    "set-returning function in INSERT ... VALUES for a view without column defaults",
+                ))
+            }
+            None => {}
         }
     }
     let mut rows: Vec<Vec<BoundExpr>> = Vec::with_capacity(slots.len());
@@ -452,6 +462,7 @@ fn evaluate_then_fold(
     used: &[InsertCol],
     slots: &[Vec<BoundExpr>],
     overriding: Option<Overriding>,
+    as_select: bool,
 ) -> Result<Option<(InsertSource, Vec<i16>)>> {
     // Columns the write computes itself (their cells can only mean DEFAULT) stay out of the source.
     let mut kept: Vec<usize> = Vec::with_capacity(used.len());
@@ -491,7 +502,19 @@ fn evaluate_then_fold(
     }
     let types: Vec<TypeId> = rows.first().map(|r| r.iter().map(|c| c.ty).collect()).unwrap_or_default();
     let output = types.iter().map(|ty| OutputColumn { name: "column".into(), ty: *ty, origin: None }).collect();
-    let inner = rule_rewrite::query_of(QueryBody::Values(BoundValues { rows, types }), output);
+    let body = if as_select {
+        let mut sel = BoundSelect::empty();
+        sel.has_target_srfs = rows.iter().flatten().any(BoundExpr::contains_srf);
+        sel.target_list = rows
+            .into_iter()
+            .flatten()
+            .map(|expr| TargetEntry { expr, name: "column".into(), junk: false, origin: None })
+            .collect();
+        QueryBody::Select(Box::new(sel))
+    } else {
+        QueryBody::Values(BoundValues { rows, types })
+    };
+    let inner = rule_rewrite::query_of(body, output);
     let entries: Vec<InsertCol> = kept.iter().map(|&i| used[i].clone()).collect();
     let attnums = insert_target::distinct_attnums(&entries);
     let q = coercing_projection(b, inner, target, &entries, &attnums, &vec![None; entries.len()])?;

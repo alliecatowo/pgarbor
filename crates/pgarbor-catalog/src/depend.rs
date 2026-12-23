@@ -261,6 +261,7 @@ pub fn role_dependencies(snapshot: &CatalogSnapshot, role: Oid) -> Result<Vec<Sh
                 continue;
             }
             ExtObject::EventTrigger(t) => (ObjClass::EventTrigger, t.oid, t.owner, None),
+            ExtObject::Publication(p) => (ObjClass::Publication, p.oid, p.owner, None),
             ExtObject::ForeignDataWrapper(w) => (ObjClass::ForeignDataWrapper, w.oid, w.owner, w.acl.as_ref()),
             ExtObject::ForeignServer(s) => (ObjClass::ForeignServer, s.oid, s.owner, s.acl.as_ref()),
             // The mapping of PUBLIC (user 0) belongs to no role.
@@ -686,6 +687,8 @@ fn derive_ext(snapshot: &CatalogSnapshot, e: &ExtObject, out: &mut Vec<DepEntry>
     match e {
         // Entries of a dropped schema are removed when the statement finishes.
         ExtObject::DefaultAcl(_) => {}
+        // A publication's member tables are not modelled yet; it depends on nothing else.
+        ExtObject::Publication(_) => {}
         ExtObject::Operator(o) => {
             let me = opr(o.oid);
             push(out, me, ObjectAddress::namespace(o.namespace), DepType::Normal);

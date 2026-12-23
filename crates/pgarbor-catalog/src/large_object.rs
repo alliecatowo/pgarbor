@@ -4,6 +4,7 @@
 //! Layout under `SpaceId::LARGE_OBJECTS`:
 //! - `[space][oid u32 BE][0]` → owner `u32 BE`, size `u64 BE`
 //! - `[space][oid u32 BE][1][page u64 BE]` → up to [`PAGE_SIZE`] bytes
+//! - `[space][oid u32 BE][2]` → the ACL, 16 bytes an item; absent for the default privileges
 //!
 //! Pages are sparse: a missing page, or the tail of a short one, reads as zeros. `size` is the end of
 //! the last page, as PostgreSQL derives it.
@@ -103,7 +104,8 @@ pub fn list(kv: &dyn KvRead) -> Result<Vec<(Oid, Meta)>> {
         let Some(entry) = kv.scan(Bound::Included(&lower), Bound::Excluded(&upper))?.next() else { break };
         let (key, value) = entry?;
         let oid = key.get(4..8).and_then(|b| b.try_into().ok()).map(u32::from_be_bytes).ok_or_else(corrupt)?;
-        if key.len() == 9 {
+        // Files written before `lo_unlink` removed the ACL can hold one without its object.
+        if key == meta_key(oid) {
             out.push((oid, decode_meta(&value)?));
         }
         next = oid.checked_add(1);
@@ -150,6 +152,18 @@ pub fn put_acl(kv: &mut dyn KvWrite, oid: Oid, acl: Option<&Acl>) -> Result<()> 
         }
     }
     kv.put(&acl_key(oid), &value)
+}
+
+/// Remove every entry of `oid`: its pages, its ACL and its metadata.
+pub fn delete(kv: &mut dyn KvWrite, oid: Oid) -> Result<()> {
+    for key in page_keys(kv, oid, 0)? {
+        kv.delete(&key)?;
+    }
+    if kv.get(&acl_key(oid))?.is_some() {
+        kv.delete(&acl_key(oid))?;
+    }
+    kv.delete(&meta_key(oid))?;
+    Ok(())
 }
 
 /// `pg_largeobject_metadata.lomacl`.
@@ -242,11 +256,7 @@ impl CatalogTxn<'_> {
 
     /// Delete a large object, its data and its comment. The caller has checked the privilege.
     pub fn unlink_large_object(&mut self, oid: Oid) -> Result<()> {
-        for key in page_keys(&*self.store, oid, 0)? {
-            self.store.delete(&key)?;
-        }
-        self.store.delete(&acl_key(oid))?;
-        self.store.delete(&meta_key(oid))?;
+        delete(&mut *self.store, oid)?;
         self.set_description(DescriptionKey { objoid: oid, classoid: CLASS_ID, objsubid: 0 }, None)
     }
 

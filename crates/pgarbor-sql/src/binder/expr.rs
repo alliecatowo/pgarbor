@@ -467,6 +467,11 @@ fn resolve_name(b: &mut Binder, qualifier: &[String], name: &str, pos: Option<u3
         if let Some(e) = found {
             return Ok(e);
         }
+        if let Some(param) = super::plhook::composite_param(src, qualifier)? {
+            if let Some(field) = expr_misc::named_field(b, param, name) {
+                return Ok(field);
+            }
+        }
     } else if let Some(found) = scope::resolve_column(b, qualifier, name, pos, false)? {
         return Ok(found.expr);
     }
@@ -982,13 +987,17 @@ fn cast_keyword_pos(src: &SourceMap, operand: &Expr) -> Option<u32> {
             _ => 0,
         }
     }
-    // A typed literal (`point '(1,2)'`) has a span that starts at its string, so the type name written
-    // before that string (one or two words, e.g. `double precision`) is stepped over as well.
-    let typed = matches!(operand, Expr::TypedString { .. });
+    // A typed literal (`point '(1,2)'`, `time with time zone '01:02-08'`) has a span that starts at its
+    // string, so the type name written before that string is stepped over as well, whatever its
+    // number of words; an `INTERVAL` literal has the one word `interval`.
+    let mut type_words = match operand {
+        Expr::TypedString { .. } => usize::MAX,
+        Expr::Interval(_) => 1,
+        _ => 0,
+    };
     let bytes = src.text().as_bytes();
     let mut own = leading_casts(operand);
     let mut i = src.byte_offset(operand.span().start)?.min(bytes.len());
-    let mut type_words = if typed { 2 } else { 0 };
     loop {
         while i > 0 && (is_blank(bytes[i - 1]) || bytes[i - 1] == b'(') {
             i -= 1;
@@ -1078,6 +1087,18 @@ mod tests {
         let expr = parse(sql);
         let mut b = Binder::new(&ctx, &src);
         f(&mut b, &expr)
+    }
+
+    #[test]
+    fn failed_cast_of_a_typed_literal_points_at_cast() {
+        // PG reports 42846 at the CAST keyword, whatever the operand's type name looks like.
+        for sql in ["CAST(time with time zone '01:02-08' AS interval)", "CAST(interval '02:03' AS time with time zone)"] {
+            with_binder(sql, |b, expr| {
+                let err = bind_expr(b, expr, ExprCtx::select_list()).err().expect("no cast pathway");
+                assert_eq!(err.sqlstate, SqlState::CANNOT_COERCE, "{sql}");
+                assert_eq!(err.position, Some(1), "{sql}");
+            });
+        }
     }
 
     #[test]

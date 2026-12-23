@@ -67,6 +67,8 @@ pub struct Session {
     pub(crate) cursor_positions: Option<Vec<Vec<pgarbor_exec::runtime::RowPosition>>>,
     /// Whether the plan of the last `DECLARE` query can also be read backwards.
     pub(crate) cursor_backward: bool,
+    /// The cursor being declared is not `WITH HOLD` (`StatementState::lazy_cursor`).
+    pub(crate) cursor_lazy: bool,
     /// The query of the cursor being declared, if it locks rows.
     pub(crate) cursor_unfetched: Option<pgarbor_exec::cursors::Unfetched>,
     /// Set while a statement of a simple Query message runs: the results of the SELECTs that rules

@@ -67,7 +67,9 @@ pub(crate) fn bootstrap_branch(db: &Database, branch: &BranchRef) -> Result<bool
 
 /// Build a connected session (module docs).
 pub(crate) fn connect_session(db: &Database, branch: &BranchRef, opts: SessionOptions) -> Result<Session> {
-    attach(db, branch, opts, Login::Client)
+    let mut session = attach(db, branch, opts, Login::Client)?;
+    session.run_login_triggers().map_err(fatal)?;
+    Ok(session)
 }
 
 /// A session serving a statement of an already connected one (`pgarbor_table_at`): the role needs
@@ -247,6 +249,7 @@ fn build_session(
         cursor_positions: None,
         cursor_backward: false,
         cursor_unfetched: None,
+        cursor_lazy: false,
         rule_results: None,
         rng: Cell::new(pgarbor_types::prng::seeded(seed)),
         pending_notices: notices,

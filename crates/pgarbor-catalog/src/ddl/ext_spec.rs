@@ -46,6 +46,8 @@ pub struct DefItem {
     pub value: Option<DefVal>,
     /// Position of the option in the statement.
     pub pos: Option<u32>,
+    /// Position of the value in the statement, where the value came from the SQL text.
+    pub arg_pos: Option<u32>,
 }
 
 /// A routine reference with an optional argument type list.
@@ -132,6 +134,7 @@ pub enum ExtObjRef {
     Cast { source: TypeName, target: TypeName },
     Conversion(QName),
     EventTrigger(String),
+    Publication(String),
     Collation(QName),
     Extension(String),
     Statistic(QName),
@@ -162,6 +165,7 @@ impl ExtObjRef {
                 (None, format!("{method}.{}", name.display()))
             }
             ExtObjRef::Conversion(n) | ExtObjRef::Collation(n) | ExtObjRef::Statistic(n) => (None, n.display()),
+            ExtObjRef::Publication(n) => (Some("publication"), n.clone()),
             ExtObjRef::Routine { keyword, func } => {
                 let word = match keyword.as_str() {
                     "PROCEDURE" => "procedure",
@@ -241,6 +245,10 @@ pub enum ExtDdl {
     CreateEventTrigger { name: String, event: String, filters: Vec<(String, Vec<String>)>, function: QName },
     AlterEventTrigger { name: String, enabled: Option<u8>, action: Option<AlterExt> },
     DropEventTriggers { if_exists: bool, names: Vec<String>, cascade: bool },
+    CreatePublication { name: String, all_tables: bool, defs: Vec<DefItem> },
+    DropPublications { if_exists: bool, names: Vec<String>, cascade: bool },
+    AlterPublicationOptions { name: String, defs: Vec<DefItem> },
+    AlterPublication { name: String, action: AlterExt },
     CreateCast { source: TypeName, target: TypeName, func: Option<FuncRef>, inout: bool, context: u8 },
     DropCast { if_exists: bool, source: TypeName, target: TypeName, cascade: bool },
 
@@ -355,6 +363,9 @@ impl ExtDdl {
             CreateEventTrigger { .. } => "CREATE EVENT TRIGGER",
             AlterEventTrigger { .. } => "ALTER EVENT TRIGGER",
             DropEventTriggers { .. } => "DROP EVENT TRIGGER",
+            CreatePublication { .. } => "CREATE PUBLICATION",
+            DropPublications { .. } => "DROP PUBLICATION",
+            AlterPublicationOptions { .. } | AlterPublication { .. } => "ALTER PUBLICATION",
             CreateCast { .. } => "CREATE CAST",
             DropCast { .. } => "DROP CAST",
             CreateConversion { .. } => "CREATE CONVERSION",

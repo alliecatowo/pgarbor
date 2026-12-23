@@ -188,6 +188,7 @@ impl Cell {
 /// INSERT source: per row, bind the cells (DEFAULT allowed), check the cell count against the target
 /// list (PG `transformInsertRow`), then assignment-coerce each cell to its own target column.
 fn bind_insert_source(b: &mut Binder, values: &Values, targets: &[InsertTargetCol]) -> Result<BoundValues> {
+    let ctx = if values.rows.len() == 1 { ExprCtx::values_single() } else { ExprCtx::values() };
     let mut rows: Vec<Vec<BoundExpr>> = Vec::with_capacity(values.rows.len());
     for row in &values.rows {
         let mut cells: Vec<Cell> = Vec::with_capacity(row.content.len());
@@ -202,13 +203,13 @@ fn bind_insert_source(b: &mut Binder, values: &Values, targets: &[InsertTargetCo
                 // A ROW literal for a composite column keeps its unknown fields unknown so each one
                 // is coerced to its field type (PG transformRowExpr + coerce_record_to_complex).
                 if is_composite_type(b, target.ty) {
-                    let row_expr = expr_misc::bind_composite_row_literal(b, &elems, ExprCtx::values())?;
+                    let row_expr = expr_misc::bind_composite_row_literal(b, &elems, ctx)?;
                     cells.push(Cell::Value(BoundArg::new(row_expr, b.pos(e))));
                 } else {
-                    cells.push(Cell::Value(expr::bind_arg(b, e, ExprCtx::values())?));
+                    cells.push(Cell::Value(expr::bind_arg(b, e, ctx)?));
                 }
             } else {
-                cells.push(Cell::Value(expr::bind_arg(b, e, ExprCtx::values())?));
+                cells.push(Cell::Value(expr::bind_arg(b, e, ctx)?));
             }
         }
         if cells.len() > targets.len() {

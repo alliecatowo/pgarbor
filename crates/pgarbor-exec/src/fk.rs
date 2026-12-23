@@ -334,7 +334,18 @@ pub fn validate_foreign_key(ex: &mut Executor, table: Oid, constraint: Oid) -> R
     let fk_td = table_desc(&*ex.cx, table)?;
     if fk_td.kind == RelKind::PartitionedTable {
         for leaf in leaf_partitions(ex.cx.se.env.snapshot(), table)? {
-            validate_foreign_key(ex, leaf, constraint)?;
+            // Each partition validates its own constraint, the one whose `conparentid` is this constraint.
+            let own = ex
+                .cx
+                .se
+                .env
+                .snapshot()
+                .constraints_of(leaf)
+                .into_iter()
+                .find(|c| c.parent == constraint)
+                .map(|c| c.oid)
+                .ok_or_else(|| PgError::internal(format!("foreign key {constraint} has no constraint in partition {leaf}")))?;
+            validate_foreign_key(ex, leaf, own)?;
         }
         return Ok(());
     }
@@ -1348,6 +1359,7 @@ mod tests {
             method: IndexMethod::Btree,
             checks: Vec::new(),
             rules: Vec::new(),
+            returned: Vec::new(),
             support: Vec::new(),
             options: Vec::new(),
         };
