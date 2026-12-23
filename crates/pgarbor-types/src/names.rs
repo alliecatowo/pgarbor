@@ -568,8 +568,8 @@ const RESERVED_KEYWORDS: &[&str] = &[
 /// their modifiers are read as integers, while every other name takes expression modifiers.
 const INT_TYPMOD_ONLY_NAMES: &[&str] = &[
     "char", "character", "character varying", "varchar", "nchar", "national character", "bit", "bit varying",
-    "varbit", "float", "time", "timestamp", "interval", "int", "integer", "smallint", "int2", "int4", "int8",
-    "bigint", "real", "float4", "float8", "double precision", "boolean", "bool",
+    "float", "time", "timestamp", "interval", "int", "integer", "smallint", "bigint", "real", "double precision",
+    "boolean",
 ];
 
 fn parse_type_name(s: &str) -> Result<TypeName> {

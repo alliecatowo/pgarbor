@@ -94,3 +94,13 @@ fn record_in_takes_only_composite_types() {
         refused(&mut s, &sql, b"42809", "type integer is not composite");
     }
 }
+
+#[test]
+fn internal_type_names_take_a_modifier_like_any_name() {
+    let db = Database::in_memory().expect("db");
+    let mut s = session(&db, "main");
+    for name in ["int2", "int4", "int8", "float4", "float8", "bool"] {
+        let message = format!("type modifier is not allowed for type \"{name}\"");
+        refused(&mut s, &format!("SELECT to_regtype('{name}(A)')"), b"42601", &message);
+    }
+}
