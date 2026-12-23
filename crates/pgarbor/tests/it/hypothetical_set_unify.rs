@@ -59,11 +59,11 @@ fn function_from_item_keeps_its_column_alias_list_in_view_text() {
 
 #[test]
 fn aggregate_order_by_using_names_its_nulls_placement_in_view_text() {
-    // PG `get_rule_orderby`: a USING operator always prints NULLS FIRST or NULLS LAST (aggregates.sql, aggfns).
+    // PG `get_rule_orderby`: the type's `>` prints as DESC; any other USING operator names its NULLS placement.
     let db = Database::in_memory().unwrap();
     let mut s = session(&db, "main");
     execute(&mut s, "CREATE VIEW using_view AS SELECT array_agg(x ORDER BY x USING >) AS a FROM (VALUES (1),(2)) v(x)");
     let found = rows(&mut s, "SELECT pg_get_viewdef('using_view'::regclass)");
     let text = found[0][0].as_str().unwrap_or_else(|| panic!("view text: {found:?}"));
-    assert!(text.contains("USING > NULLS LAST"), "{text}");
+    assert!(text.contains("array_agg(x ORDER BY x DESC) AS a"), "{text}");
 }

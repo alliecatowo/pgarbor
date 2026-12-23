@@ -372,21 +372,31 @@ fn sort_list(ctx: &DeparseCtx, items: &[SortExpr], out: &mut String) -> Result<(
             out.push_str(", ");
         }
         sort_key(ctx, &s.expr, out)?;
-        let default = index_am::user_sort_operator(ctx.catalog, s.expr.ty.oid, s.descending);
-        match s.using_op.as_ref().filter(|o| Some(o.op) != default) {
-            Some(op) => {
+        // The type's own `<` and `>`, however the order was written, print as nothing and `DESC`.
+        let is = |o: &OpRef, desc| match index_am::user_sort_operator(ctx.catalog, s.expr.ty.oid, desc) {
+            Some(operator) => o.op == operator,
+            None => o.name == if desc { ">" } else { "<" },
+        };
+        let descending = match s.using_op.as_ref() {
+            Some(o) if is(o, true) => Ok(true),
+            Some(o) if is(o, false) => Ok(false),
+            Some(o) => Err(o),
+            None => Ok(s.descending),
+        };
+        match descending {
+            Err(op) => {
                 // PG: a USING operator always names the NULLS placement, "to eliminate ambiguity".
                 out.push_str(" USING ");
                 out.push_str(&op_name(ctx, op, Some(s.expr.ty.oid), s.expr.ty.oid)?);
                 out.push_str(if s.nulls_first { " NULLS FIRST" } else { " NULLS LAST" });
             }
-            None => {
-                if s.descending {
+            Ok(descending) => {
+                if descending {
                     out.push_str(" DESC");
                 }
-                if s.descending && !s.nulls_first {
+                if descending && !s.nulls_first {
                     out.push_str(" NULLS LAST");
-                } else if !s.descending && s.nulls_first {
+                } else if !descending && s.nulls_first {
                     out.push_str(" NULLS FIRST");
                 }
             }
