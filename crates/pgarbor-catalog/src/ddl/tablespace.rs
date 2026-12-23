@@ -424,13 +424,15 @@ impl CatalogTxn<'_> {
             self.update_index(relation, |i| {
                 i.tablespace = new;
                 Ok(())
-            })
+            })?;
         } else {
             self.update_relation(relation, |r| {
                 r.tablespace = new;
                 Ok(())
-            })
+            })?;
         }
+        // PG `ATExecSetTableSpace` copies the storage into a new file in the new tablespace.
+        self.new_filenode(relation)
     }
 
     /// The relations `ALTER ... ALL IN TABLESPACE from [OWNED BY owners] SET TABLESPACE to` moves, by OID,
