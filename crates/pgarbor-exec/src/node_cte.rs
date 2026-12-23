@@ -45,14 +45,14 @@ use pgarbor_types::{oids, Datum, TypeId};
 
 use crate::build::BuildCtx;
 use crate::eval::{eval, eval_opt_qual};
-use crate::runtime::{CteBodyRt, CteRt, CteState, Executor, RecStream, Row, RowSource, UnionStats};
+use crate::runtime::{CteBodyRt, CteRt, CteState, Executor, RecStream, Row, RowSource, UnionStats, Walk};
 use crate::sortutil::row_key_bytes;
 
 /// `CteScan` operator (module docs).
 struct CteScanOp {
     cte_id: u32,
     filter: Option<BoundExpr>,
-    pos: usize,
+    walk: Walk,
     skipped: u32,
     /// Rows the filter rejected.
     removed: u64,
@@ -61,7 +61,7 @@ struct CteScanOp {
 impl RowSource for CteScanOp {
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
         let idx = cte_index(ex, self.cte_id)?;
-        if let Some(store) = ex.rt.ctes[idx].store.as_ref().filter(|_| self.pos == 0 && !ex.rt.ctes[idx].rows.is_empty()) {
+        if let Some(store) = ex.rt.ctes[idx].store.as_ref().filter(|_| self.walk.is_at_start() && !ex.rt.ctes[idx].rows.is_empty()) {
             store.borrow_mut().rewind();
         }
         loop {
@@ -69,14 +69,16 @@ impl RowSource for CteScanOp {
                 for table in ex.rt.ctes[idx].reads.clone() {
                     read_working_table(ex, table);
                 }
-                if let Some(r) = ex.rt.ctes[idx].rows.get(self.pos) {
-                    break r.clone();
+                let kept = &ex.rt.ctes[idx].rows;
+                if let Some(at) = self.walk.next(kept.len()) {
+                    break kept[at].clone();
                 }
                 match ex.rt.ctes[idx].state {
                     CteState::Done => {
                         for table in ex.rt.ctes[idx].reads.clone() {
                             read_working_table(ex, table);
                         }
+                        self.walk.end(ex.rt.ctes[idx].rows.len());
                         return Ok(None);
                     }
                     // The rows are made as they are read: a `LIMIT` above can leave the rest.
@@ -86,7 +88,6 @@ impl RowSource for CteScanOp {
                     _ => ensure_cte(ex, self.cte_id)?,
                 }
             };
-            self.pos += 1;
             if eval_opt_qual(ex, &self.filter, &row)? {
                 return Ok(Some(row));
             }
@@ -95,12 +96,29 @@ impl RowSource for CteScanOp {
         }
     }
 
+    fn read_both_ways(&mut self) -> bool {
+        true
+    }
+
+    fn prev(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
+        let idx = cte_index(ex, self.cte_id)?;
+        while let Some(at) = self.walk.prev() {
+            let row = ex.rt.ctes[idx].rows.get(at).cloned();
+            let row = row.ok_or_else(|| PgError::internal("a WITH query lost a row its reader has seen"))?;
+            if eval_opt_qual(ex, &self.filter, &row)? {
+                return Ok(Some(row));
+            }
+            ex.tick(&mut self.skipped)?;
+        }
+        Ok(None)
+    }
+
     fn removed_by_filter(&self) -> Option<u64> {
         self.filter.as_ref().map(|_| self.removed)
     }
 
     fn rescan(&mut self, _ex: &mut Executor, _params: &[Datum]) -> Result<()> {
-        self.pos = 0;
+        self.walk = Walk::default();
         Ok(())
     }
 }
@@ -187,6 +205,14 @@ impl RowSource for BindCtesOp {
             self.bind(ex)?;
         }
         self.input.next(ex)
+    }
+
+    fn read_both_ways(&mut self) -> bool {
+        self.input.read_both_ways()
+    }
+
+    fn prev(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
+        self.input.prev(ex)
     }
 
     fn rescan(&mut self, ex: &mut Executor, params: &[Datum]) -> Result<()> {
@@ -295,7 +321,7 @@ pub fn build_cte_scan(node: &PlanNode, n: &CteScan, b: &mut BuildCtx) -> Result<
     if let Some(store) = b.cte_store(def) {
         b.stores.push((b.node(), vec![store]));
     }
-    Ok(Box::new(CteScanOp { cte_id: n.cte_id, filter: n.filter.clone(), pos: 0, skipped: 0, removed: 0 }))
+    Ok(Box::new(CteScanOp { cte_id: n.cte_id, filter: n.filter.clone(), walk: Walk::default(), skipped: 0, removed: 0 }))
 }
 
 pub fn build_worktable_scan(node: &PlanNode, n: &WorkTableScan, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
@@ -718,7 +744,7 @@ mod tests {
         let q = Fixed { rows: vec![vec![Datum::Int4(1)], vec![Datum::Int4(2)]], pos: 0, calls };
         let wt = Rc::new(RefCell::new(Vec::new()));
         exec_ctes(vec![int_cte(0, CteBodyRt::Query(Box::new(q)), wt)], |ex| {
-            let mut op = CteScanOp { cte_id: 0, filter: None, pos: 0, skipped: 0, removed: 0 };
+            let mut op = CteScanOp { cte_id: 0, filter: None, walk: Walk::default(), skipped: 0, removed: 0 };
             let first = drain_rows(ex, &mut op)?;
             assert_eq!(first.len(), 2);
             op.rescan(ex, &[])?;

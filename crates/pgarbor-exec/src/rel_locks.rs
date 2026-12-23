@@ -120,6 +120,26 @@ pub(crate) fn lock_create_table(cx: &mut ExecContext, spec: &CreateTableSpec) ->
     Ok(())
 }
 
+/// ATTACH PARTITION clones onto the new partition the foreign keys declared on `table` or above it,
+/// and those referencing it. PG locks the table at the other end of each, and its partitions, in
+/// SHARE ROW EXCLUSIVE mode.
+fn lock_cloned_key_tables(cx: &mut ExecContext, table: Oid) -> Result<()> {
+    let env = cx.se.env.clone();
+    let snapshot = env.snapshot();
+    let mut others = Vec::new();
+    for owner in std::iter::once(table).chain(snapshot.partition_ancestors(table)) {
+        for c in snapshot.constraints_of(owner) {
+            if let Some(fk) = c.fk.as_ref().filter(|_| c.kind == ConstraintKind::ForeignKey) {
+                others.extend(snapshot.inheritance_tree(fk.ref_table));
+            }
+        }
+        for c in snapshot.foreign_keys_referencing(owner) {
+            others.extend(snapshot.inheritance_tree(c.table));
+        }
+    }
+    others.into_iter().try_for_each(|other| lock_relation(cx, other, LockMode::ShareRowExclusive))
+}
+
 /// PG `AlterTableGetLockLevel` for one command.
 fn command_mode(cmd: &AlterTableCmd) -> LockMode {
     match cmd {
@@ -257,6 +277,7 @@ pub(crate) fn lock_alter_table(cx: &mut ExecContext, table: Oid, commands: &[Alt
             for member in cx.se.env.clone().snapshot().inheritance_tree(*child) {
                 lock_relation(cx, member, LockMode::AccessExclusive)?;
             }
+            lock_cloned_key_tables(cx, table)?;
         }
         if let AlterTableCmd::DetachPartition { partition, mode } = cmd {
             lock_detach(cx, table, *partition, *mode)?;

@@ -74,7 +74,9 @@ pub fn resolve_handle(ex: &mut Executor, proc_oid: u32, name: &str) -> Result<Fu
     if let Some(h) = ex.rt.funcs.get(&key) {
         return Ok(*h);
     }
-    crate::perm::require_builtin_privilege(&ex.cx.se, proc_oid)?;
+    if !ex.cx.stmt.executable.contains(&proc_oid) {
+        crate::perm::require_builtin_privilege(&ex.cx.se, proc_oid)?;
+    }
     let h = func::implementation(proc_oid)?;
     ex.rt.funcs.insert(key, h);
     Ok(h)

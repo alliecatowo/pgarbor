@@ -53,7 +53,7 @@ use pgarbor_catalog::builtin::relid;
 use pgarbor_catalog::model::common::acl_mode;
 use pgarbor_catalog::row_versions::{RowVersions, FROZEN};
 use pgarbor_catalog::vrel::{scan as vrel_scan, ScanContext, ScanRequest};
-use pgarbor_common::{KvRead, Oid, PgError, Result, SqlState};
+use pgarbor_common::{KvRead, Oid, PgError, Result, RowHeader, SqlState};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use crate::tablesample::Sampler;
@@ -71,13 +71,13 @@ use crate::build::BuildCtx;
 use crate::error;
 use crate::eval::{eval, eval_exprs, eval_opt_qual, eval_qual};
 use crate::exec_session::ExecSessionInfo;
-use crate::heap_space::Visibility;
+use crate::heap_space::{self, Visibility};
 use crate::index_key::{self, entry_value, interval_for_bounds, non_null_interval, rowid_of_entry_value, KeyInterval};
 use crate::index_method::compared;
 use crate::perm;
 use crate::rowstore::{self, HeapCursor, SCAN_BATCH};
 use crate::rowver::{self, CMAX, CMIN, CTID, XMAX, XMIN};
-use crate::runtime::{Executor, Row, RowPosition, RowSource};
+use crate::runtime::{Executor, Row, RowPosition, RowSource, Trail, Walk};
 use pgarbor_sql::ir::ExprKind as IrKind;
 use crate::tabledesc::TableDesc;
 use crate::txn::kv_scan_vec;
@@ -120,7 +120,8 @@ pub(crate) fn lock_scan_relation(ex: &mut Executor, relid: Oid, table_name: &str
         None => return Err(error::relation_lock_not_available(table_name)),
     };
     let env = ex.cx.se.env.clone();
-    for index in env.snapshot().indexes_of(relid) {
+    // A dead index is waiting for its removal: nobody opens it any more (PG `indislive`).
+    for index in env.snapshot().indexes_of(relid).into_iter().filter(|i| i.state != pgarbor_catalog::model::IndexState::Dead) {
         stale |= ex.txn().lock_more(index.oid, mode)?;
     }
     // Read again what the holder committed.
@@ -341,6 +342,34 @@ struct SeqScanSource {
     counter: u32,
     /// Rows rejected by `filter` (EXPLAIN ANALYZE `Rows Removed by Filter`).
     removed: u64,
+    /// The row ids read so far, when the scan also goes backwards.
+    trail: Option<Trail<u64>>,
+}
+
+impl SeqScanSource {
+    /// The row the scan makes of a stored one, unless its filter rejects that.
+    fn output(&mut self, ex: &mut Executor, rowid: u64, version: &RowHeader, mut row: Row) -> Result<Option<Row>> {
+        if self.with_rowid {
+            row.push(tid::from_rowid(rowid)?);
+        }
+        ex.push_system_columns(&mut row, self.td.oid, version, &self.system)?;
+        crate::toast::add_stored_forms(ex, &mut row, &self.td, rowid, &self.system)?;
+        if eval_opt_qual(ex, &self.filter, &row)? {
+            self.last = Some(rowid);
+            return Ok(Some(row));
+        }
+        self.removed += u64::from(self.filter.is_some());
+        Ok(None)
+    }
+
+    /// [`Self::output`] of a row the scan has read before.
+    fn output_again(&mut self, ex: &mut Executor, rowid: u64) -> Result<Option<Row>> {
+        ex.tick(&mut self.counter)?;
+        match rowstore::get_row_for_query(ex, &self.td, rowid)? {
+            Some((version, row)) => self.output(ex, rowid, &version, row),
+            None => Ok(None),
+        }
+    }
 }
 
 impl RowSource for SeqScanSource {
@@ -348,8 +377,33 @@ impl RowSource for SeqScanSource {
         out.push(RowPosition { table: self.td.oid, rowid: self.last, locked: false });
     }
 
+    fn read_both_ways(&mut self) -> bool {
+        // PG: a sample is only read forward.
+        if self.sample.is_none() && self.trail.is_none() {
+            self.trail = Some(Trail::new());
+        }
+        self.trail.is_some()
+    }
+
+    fn prev(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
+        self.last = None;
+        while let Some(rowid) = self.trail.as_mut().and_then(Trail::prev) {
+            if let Some(row) = self.output_again(ex, rowid)? {
+                return Ok(Some(row));
+            }
+        }
+        Ok(None)
+    }
+
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
+        while let Some(rowid) = self.trail.as_mut().and_then(Trail::next) {
+            if let Some(row) = self.output_again(ex, rowid)? {
+                return Ok(Some(row));
+            }
+        }
         if self.done {
+            self.last = None;
+            self.trail.iter_mut().for_each(Trail::end);
             return Ok(None);
         }
         if !self.locked {
@@ -374,6 +428,7 @@ impl RowSource for SeqScanSource {
                 }
             } else {
                 self.done = true;
+                self.trail.iter_mut().for_each(Trail::end);
                 return Ok(None);
             }
         }
@@ -389,10 +444,11 @@ impl RowSource for SeqScanSource {
                 },
                 None => self.cursor.next_version(ex, &self.td, self.needed.as_deref())?,
             };
-            let (rowid, version, mut row) = match item {
+            let (rowid, version, row) = match item {
                 Some(item) => item,
                 None => {
                     self.done = true;
+                    self.trail.iter_mut().for_each(Trail::end);
                     return Ok(None);
                 }
             };
@@ -401,17 +457,11 @@ impl RowSource for SeqScanSource {
                     continue;
                 }
             }
-            if self.with_rowid {
-                row.push(tid::from_rowid(rowid)?);
+            if let Some(trail) = &mut self.trail {
+                trail.add(rowid);
             }
-            ex.push_system_columns(&mut row, self.td.oid, &version, &self.system)?;
-            crate::toast::add_stored_forms(ex, &mut row, &self.td, rowid, &self.system)?;
-            if eval_opt_qual(ex, &self.filter, &row)? {
-                self.last = Some(rowid);
+            if let Some(row) = self.output(ex, rowid, &version, row)? {
                 return Ok(Some(row));
-            }
-            if self.filter.is_some() {
-                self.removed += 1;
             }
         }
     }
@@ -430,6 +480,7 @@ impl RowSource for SeqScanSource {
         self.last = None;
         self.started = false;
         self.found = None;
+        self.trail = self.trail.take().map(|_| Trail::new());
         Ok(())
     }
 }
@@ -544,6 +595,7 @@ pub fn build_seq_scan(_node: &PlanNode, n: &SeqScan, b: &mut BuildCtx) -> Result
         done: false,
         counter: 0,
         removed: 0,
+        trail: None,
     }))
 }
 
@@ -552,6 +604,8 @@ pub fn build_seq_scan(_node: &PlanNode, n: &SeqScan, b: &mut BuildCtx) -> Result
 // ---------------------------------------------------------------------------------------------
 
 struct IndexScanSource {
+    /// The entries read so far, when the scan also goes backwards.
+    trail: Option<Trail<Entry>>,
     /// Row id of the row returned last.
     last: Option<u64>,
     relid: Oid,
@@ -581,6 +635,8 @@ struct IndexScanSource {
     entries: Option<usize>,
     /// Counts the rows PostgreSQL would fetch from the heap (EXPLAIN ANALYZE of an index-only scan).
     visibility: Option<Visibility>,
+    /// The entries of dead rows were marked in this statement ([`IndexScanSource::note_end`]).
+    marked: bool,
     heap_fetches: u64,
 
     // ---- state of one pass (reset by `rescan`) ----
@@ -791,16 +847,87 @@ impl IndexScanSource {
         passes(ex, &self.tested, row)
     }
 
+    /// The row an entry leads to, unless it is gone or a condition of the scan rejects it.
+    fn output(&mut self, ex: &mut Executor, (key, value): &Entry) -> Result<Option<Row>> {
+        ex.tick(&mut self.counter)?;
+        let rowid = rowid_of_entry_value(value)?;
+        let passes = self.entry_passes(ex, key, value)?;
+        if passes == Some(false) {
+            return Ok(None);
+        }
+        let made = self.row_of_entry(ex, key, value)?;
+        let unread = made.is_some();
+        let row = match made {
+            Some(row) => row,
+            None => match rowstore::get_row_for_query(ex, &self.td, rowid)? {
+                Some((version, mut row)) => {
+                    if self.with_rowid {
+                        row.push(tid::from_rowid(rowid)?);
+                    }
+                    ex.push_system_columns(&mut row, self.td.oid, &version, &self.system)?;
+                    crate::toast::add_stored_forms(ex, &mut row, &self.td, rowid, &self.system)?;
+                    row
+                }
+                None => return Ok(None), // stale index entry
+            },
+        };
+        if passes.is_none() && !self.row_passes(ex, &row)? {
+            return Ok(None);
+        }
+        self.note_entry(ex, rowid, unread)?;
+        if self.recheck {
+            for cond in &self.index_cond {
+                if !eval_qual(ex, cond, &row)? {
+                    // Index-condition rechecks are not qual removals; only the scan's own filter counts.
+                    self.rechecked += 1;
+                    return Ok(None);
+                }
+            }
+        }
+        if eval_opt_qual(ex, &self.filter, &row)? {
+            self.last = Some(rowid);
+            return Ok(Some(row));
+        }
+        self.removed += u64::from(self.filter.is_some());
+        Ok(None)
+    }
+
+    fn visibility(&mut self, ex: &mut Executor) -> Result<&Visibility> {
+        let visibility = match self.visibility.take() {
+            Some(v) => v,
+            None => Visibility::of(ex, &self.td, self.index_oid)?,
+        };
+        Ok(self.visibility.insert(visibility))
+    }
+
+    /// The scan is through. If it read the whole index, it has also met the entries of dead rows: PostgreSQL
+    /// visits the heap for each one, and marks those no session sees any more for the next scan.
+    fn note_end(&mut self, ex: &mut Executor) -> Result<()> {
+        let whole = self.eq.is_empty() && self.lower.is_none() && self.upper.is_none() && !self.not_null;
+        let counts = self.entries.is_some() && ex.cx.se.options.collect_stats;
+        // Repeated scans of one statement have little new to mark.
+        if !whole || self.marked && !counts {
+            return Ok(());
+        }
+        self.marked = true;
+        let td = Rc::clone(&self.td);
+        let mut dead = 0;
+        if let Some(idx) = self.entries.and_then(|i| td.indexes.get(i)).filter(|_| counts) {
+            self.visibility(ex)?;
+            dead = self.visibility.as_ref().map_or(Ok(0), |v| v.dead_entries(ex, idx))?;
+            self.heap_fetches += dead;
+        }
+        if heap_space::mark_dead_entries(ex.cx, td.oid, self.index_oid) && dead > 0 {
+            self.visibility = None;
+        }
+        Ok(())
+    }
+
     /// Count the visit to row `rowid` that an index-only scan makes in PostgreSQL. A row made of its entry
     /// (`unread`) counts as read, as in PostgreSQL, which locks its page for a serializable transaction.
     fn note_entry(&mut self, ex: &mut Executor, rowid: u64, unread: bool) -> Result<()> {
         if self.entries.is_some() && ex.cx.se.options.collect_stats {
-            let visibility = match self.visibility.take() {
-                Some(v) => v,
-                None => Visibility::of(ex, &self.td)?,
-            };
-            self.heap_fetches += u64::from(!visibility.covers(rowid));
-            self.visibility = Some(visibility);
+            self.heap_fetches += u64::from(!self.visibility(ex)?.covers(rowid));
         }
         if unread {
             ex.cx.txn.note_read(&rowstore::row_key(self.td.oid, rowid))?;
@@ -815,7 +942,14 @@ impl RowSource for IndexScanSource {
     }
 
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
+        while let Some(entry) = self.trail.as_mut().and_then(Trail::next) {
+            if let Some(row) = self.output(ex, &entry)? {
+                return Ok(Some(row));
+            }
+        }
         if self.done {
+            self.last = None;
+            self.trail.iter_mut().for_each(Trail::end);
             return Ok(None);
         }
         if !self.started {
@@ -826,59 +960,38 @@ impl RowSource for IndexScanSource {
             self.start(ex)?;
         }
         loop {
-            ex.tick(&mut self.counter)?;
-            let (key, value) = match self.next_entry(ex)? {
+            let entry = match self.next_entry(ex)? {
                 Some(entry) => entry,
                 None => {
                     self.last = None;
                     self.done = true;
+                    self.trail.iter_mut().for_each(Trail::end);
+                    self.note_end(ex)?;
                     return Ok(None);
                 }
             };
-            let rowid = rowid_of_entry_value(&value)?;
-            let passes = self.entry_passes(ex, &key, &value)?;
-            if passes == Some(false) {
-                continue;
+            if let Some(trail) = &mut self.trail {
+                trail.add(entry.clone());
             }
-            let made = self.row_of_entry(ex, &key, &value)?;
-            let unread = made.is_some();
-            let row = match made {
-                Some(row) => row,
-                None => match rowstore::get_row_for_query(ex, &self.td, rowid)? {
-                    Some((version, mut row)) => {
-                        if self.with_rowid {
-                            row.push(tid::from_rowid(rowid)?);
-                        }
-                        ex.push_system_columns(&mut row, self.td.oid, &version, &self.system)?;
-                        crate::toast::add_stored_forms(ex, &mut row, &self.td, rowid, &self.system)?;
-                        row
-                    }
-                    None => continue, // stale index entry
-                },
-            };
-            if passes.is_none() && !self.row_passes(ex, &row)? {
-                continue;
-            }
-            self.note_entry(ex, rowid, unread)?;
-            let mut keep = true;
-            if self.recheck {
-                for cond in &self.index_cond {
-                    if !eval_qual(ex, cond, &row)? {
-                        self.rechecked += 1;
-                        keep = false;
-                        break;
-                    }
-                }
-            }
-            if keep && eval_opt_qual(ex, &self.filter, &row)? {
-                self.last = Some(rowid);
+            if let Some(row) = self.output(ex, &entry)? {
                 return Ok(Some(row));
             }
-            // Index-condition rechecks are not qual removals; only the scan's own filter counts.
-            if keep && self.filter.is_some() {
-                self.removed += 1;
+        }
+    }
+
+    fn read_both_ways(&mut self) -> bool {
+        self.trail.get_or_insert_with(Trail::new);
+        true
+    }
+
+    fn prev(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
+        self.last = None;
+        while let Some(entry) = self.trail.as_mut().and_then(Trail::prev) {
+            if let Some(row) = self.output(ex, &entry)? {
+                return Ok(Some(row));
             }
         }
+        Ok(None)
     }
 
     fn scan_counters(&self) -> ScanCounters {
@@ -906,6 +1019,7 @@ impl RowSource for IndexScanSource {
         self.cur_done = false;
         self.after = None;
         self.buf.clear();
+        self.trail = self.trail.take().map(|_| Trail::new());
         Ok(())
     }
 }
@@ -1013,6 +1127,7 @@ fn index_scan_source(n: &IndexScan, b: &mut BuildCtx) -> Result<IndexScanSource>
         .map(|k| KeyColumn { ty: k.ty, desc: k.descending, nulls_first: k.nulls_first, collation: k.collation })
         .collect();
     Ok(IndexScanSource {
+        trail: None,
         last: None,
         relid: n.table.oid,
         table_name: n.table.name.clone(),
@@ -1034,6 +1149,7 @@ fn index_scan_source(n: &IndexScan, b: &mut BuildCtx) -> Result<IndexScanSource>
         needed: needed_mask(&n.needed),
         entries,
         visibility: None,
+        marked: false,
         heap_fetches: 0,
         started: false,
         locked: false,
@@ -1067,6 +1183,8 @@ struct VirtualScanSource {
     filter: Option<BoundExpr>,
     locked: bool,
     loaded: bool,
+    /// The rows read so far, when the scan also goes backwards.
+    trail: Option<Trail<Row>>,
     buf: VecDeque<Row>,
     counter: u32,
 }
@@ -1151,9 +1269,20 @@ impl RowSource for VirtualScanSource {
         }
         loop {
             ex.tick(&mut self.counter)?;
-            let row = match self.buf.pop_front() {
-                Some(r) => r,
-                None => return Ok(None),
+            let row = match self.trail.as_mut().and_then(Trail::next) {
+                Some(seen) => seen,
+                None => match self.buf.pop_front() {
+                    Some(row) => {
+                        if let Some(trail) = &mut self.trail {
+                            trail.add(row.clone());
+                        }
+                        row
+                    }
+                    None => {
+                        self.trail.iter_mut().for_each(Trail::end);
+                        return Ok(None);
+                    }
+                },
             };
             if row.len() != self.width + self.system.len() {
                 return Err(PgError::internal(format!(
@@ -1171,7 +1300,23 @@ impl RowSource for VirtualScanSource {
     fn rescan(&mut self, _ex: &mut Executor, _params: &[Datum]) -> Result<()> {
         self.loaded = false;
         self.buf.clear();
+        self.trail = self.trail.take().map(|_| Trail::new());
         Ok(())
+    }
+
+    fn read_both_ways(&mut self) -> bool {
+        self.trail.get_or_insert_with(Trail::new);
+        true
+    }
+
+    fn prev(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
+        while let Some(row) = self.trail.as_mut().and_then(Trail::prev) {
+            ex.tick(&mut self.counter)?;
+            if eval_opt_qual(ex, &self.filter, &row)? {
+                return Ok(Some(row));
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -1196,6 +1341,7 @@ pub fn build_virtual_scan(node: &PlanNode, n: &VirtualScan, b: &mut BuildCtx) ->
         filter: n.filter.clone(),
         locked: false,
         loaded: false,
+        trail: None,
         buf: VecDeque::new(),
         counter: 0,
     }))
@@ -1208,31 +1354,49 @@ pub fn build_virtual_scan(node: &PlanNode, n: &VirtualScan, b: &mut BuildCtx) ->
 struct ValuesScanSource {
     rows: Vec<Vec<BoundExpr>>,
     filter: Option<BoundExpr>,
-    idx: usize,
+    walk: Walk,
     counter: u32,
+}
+
+impl ValuesScanSource {
+    /// The list `at`, evaluated, unless the filter rejects it.
+    fn output(&mut self, ex: &mut Executor, at: usize) -> Result<Option<Row>> {
+        ex.tick(&mut self.counter)?;
+        let cells = &self.rows[at];
+        let mut row: Row = Vec::with_capacity(cells.len());
+        for cell in cells {
+            row.push(eval(ex, cell, &[])?);
+        }
+        Ok(eval_opt_qual(ex, &self.filter, &row)?.then_some(row))
+    }
 }
 
 impl RowSource for ValuesScanSource {
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
-        loop {
-            if self.idx >= self.rows.len() {
-                return Ok(None);
-            }
-            ex.tick(&mut self.counter)?;
-            let cells = &self.rows[self.idx];
-            self.idx += 1;
-            let mut row: Row = Vec::with_capacity(cells.len());
-            for cell in cells {
-                row.push(eval(ex, cell, &[])?);
-            }
-            if eval_opt_qual(ex, &self.filter, &row)? {
+        while let Some(at) = self.walk.next(self.rows.len()) {
+            if let Some(row) = self.output(ex, at)? {
                 return Ok(Some(row));
             }
         }
+        self.walk.end(self.rows.len());
+        Ok(None)
+    }
+
+    fn read_both_ways(&mut self) -> bool {
+        true
+    }
+
+    fn prev(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
+        while let Some(at) = self.walk.prev() {
+            if let Some(row) = self.output(ex, at)? {
+                return Ok(Some(row));
+            }
+        }
+        Ok(None)
     }
 
     fn rescan(&mut self, _ex: &mut Executor, _params: &[Datum]) -> Result<()> {
-        self.idx = 0;
+        self.walk = Walk::default();
         Ok(())
     }
 }
@@ -1268,7 +1432,7 @@ pub fn build_transition_scan(n: &TransitionScan) -> Result<Box<dyn RowSource>> {
 }
 
 pub fn build_values_scan(_node: &PlanNode, n: &ValuesScan, _b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
-    Ok(Box::new(ValuesScanSource { rows: n.rows.clone(), filter: n.filter.clone(), idx: 0, counter: 0 }))
+    Ok(Box::new(ValuesScanSource { rows: n.rows.clone(), filter: n.filter.clone(), walk: Walk::default(), counter: 0 }))
 }
 
 #[cfg(test)]
@@ -1344,7 +1508,7 @@ mod tests {
             let mut op = ValuesScanSource {
                 rows: vec![vec![int4_const(1), int4_const(2)], vec![int4_const(3), int4_const(4)]],
                 filter: None,
-                idx: 0,
+                walk: crate::runtime::Walk::default(),
                 counter: 0,
             };
             assert_eq!(op.next(ex)?, Some(vec![Datum::Int4(1), Datum::Int4(2)]));

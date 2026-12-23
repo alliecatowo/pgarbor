@@ -274,16 +274,15 @@ impl Interp {
         if read_only {
             return Ok(());
         }
-        Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("{} is not allowed in a non-volatile function", stmt.tag())))
+        Err(not_read_only(&stmt.tag()))
     }
 
-    /// Ask the execution that follows for its row positions when it is a cursor's query, and note whether
-    /// its plan can be read backwards.
-    fn note_positions(&mut self, cx: &mut ExecContext, plan: Option<&pgarbor_plan::Plan>) {
+    /// Ask the execution that follows only to open its query when that is the one of a cursor or a loop, and note
+    /// whether its plan can be read backwards.
+    fn announce_opening(&mut self, cx: &mut ExecContext, plan: Option<&pgarbor_plan::Plan>) {
         if std::mem::take(&mut self.opening_cursor) {
             cx.stmt.cursor_backward = plan.is_some_and(|p| p.root.supports_backward_scan());
-            cx.stmt.positions.clear();
-            cx.stmt.unfetched = None;
+            cx.stmt.cursor_source = None;
             cx.stmt.for_cursor = true;
         }
     }
@@ -441,8 +440,28 @@ impl Interp {
             let e = PgError::new(SqlState::SYNTAX_ERROR, "cannot insert multiple commands into a prepared statement");
             return Err(decorate(e, true));
         }
+        if self.read_only {
+            return self.run_parsed(cx, &raws[0], text, site, decorate, check);
+        }
+        let opening = self.opening_cursor;
+        spi::in_own_snapshot(cx, |cx| {
+            self.opening_cursor = opening;
+            self.run_parsed(cx, &raws[0], text, site, decorate, check)
+        })
+    }
+
+    /// [`Self::run_bound_text`] of the parsed statement, under the current snapshot.
+    fn run_parsed(
+        &mut self,
+        cx: &mut ExecContext,
+        raw: &RawStatement,
+        text: &str,
+        site: usize,
+        decorate: &dyn Fn(PgError, bool) -> PgError,
+        check: &dyn Fn(&BoundStatement) -> Result<()>,
+    ) -> Result<(SpiResult, bool)> {
         let (ptypes, pvalues) = self.param_values();
-        let (bound, hook) = self.bind_kept(cx, &raws[0], text, site, &ptypes).map_err(|e| decorate(e, true))?;
+        let (bound, hook) = self.bind_kept(cx, raw, text, site, &ptypes).map_err(|e| decorate(e, true))?;
         // A transaction statement is refused before it runs, so the error carries no `SQL statement` line.
         if matches!(&bound.statement, BoundStatement::Transaction(t) if !matches!(t, TransactionStmt::SetTransaction(_))) {
             return Err(spi::unsupported_transaction_command());
@@ -466,7 +485,7 @@ impl Interp {
         // (custom plan), so a strict operator on a NULL variable leaves its other side unevaluated.
         let folded = (!simple).then_some(values.as_slice());
         let plan = spi::plan_custom(cx, &bound.statement, &types, folded).map_err(|e| decorate(e, true))?;
-        self.note_positions(cx, plan.as_ref());
+        self.announce_opening(cx, plan.as_ref());
         let r = spi::execute_bound(cx, &bound.statement, plan.as_ref(), &types, &values);
         cx.stmt.for_cursor = false;
         let r = r.map_err(|e| decorate(e, false || !simple))?;
@@ -650,34 +669,48 @@ impl Interp {
         let types: Vec<TypeId> = using.iter().map(|(_, t)| *t).collect();
         let values: Vec<Datum> = using.iter().map(|(v, _)| v.clone()).collect();
         let r = self.run_in_transaction(cx, &mut |interp, cx| {
-            let raws = parse_cached(cx, text).map_err(decorate)?;
-            if raws.len() > 1 {
-                return Err(decorate(PgError::new(SqlState::SYNTAX_ERROR, "cannot insert multiple commands into a prepared statement")));
-            }
-            let Some(raw) = raws.first() else {
-                return Ok(SpiResult::default());
+            let (opening, read_only) = (interp.opening_cursor, interp.read_only);
+            let mut run = |cx: &mut ExecContext| -> Result<SpiResult> {
+                interp.opening_cursor = opening;
+                if let Some(command) = crate::cursor_commands::parse(cx, text).map_err(decorate)? {
+                    if interp.read_only {
+                        return Err(decorate(not_read_only(crate::cursor_commands::name(&command))));
+                    }
+                    let hook = Rc::new(DynamicHook(Rc::clone(&interp.transition_tables), types.len() as u32));
+                    return crate::cursor_commands::run(cx, &command, text, hook, using).map_err(decorate);
+                }
+                let raws = parse_cached(cx, text).map_err(decorate)?;
+                if raws.len() > 1 {
+                    return Err(decorate(PgError::new(SqlState::SYNTAX_ERROR, "cannot insert multiple commands into a prepared statement")));
+                }
+                let Some(raw) = raws.first() else {
+                    return Ok(SpiResult::default());
+                };
+                // A `$n` beyond the USING values is 42P02.
+                let dynhook = Rc::new(DynamicHook(Rc::clone(&interp.transition_tables), types.len() as u32)) as Rc<dyn PlVarHook>;
+                let mut bound = spi::bind(cx, raw, &types, Some(dynhook)).map_err(decorate)?;
+                // Utility DDL is analysed without parameters: `$1` in a DEFAULT or CHECK is 42P02.
+                if !types.is_empty()
+                    && matches!(
+                        bound.statement,
+                        BoundStatement::CreateTable(_) | BoundStatement::AlterTable(_) | BoundStatement::CreateIndex(_) | BoundStatement::CreateView(_)
+                    )
+                {
+                    bound = spi::bind(cx, raw, &[], Some(Rc::new(NoParams))).map_err(decorate)?;
+                }
+                // PL/pgSQL's refusal, not the statement's error: no `SQL statement` line.
+                check(&bound.statement)?;
+                interp.check_read_only(&bound.statement).map_err(decorate)?;
+                let ptypes = spi::merged_types(&types, &bound.param_types);
+                let mut vals = values.clone();
+                vals.resize(ptypes.len().max(vals.len()), Datum::Null);
+                let plan = spi::plan(cx, &bound.statement, &ptypes).map_err(decorate)?;
+                interp.announce_opening(cx, plan.as_ref());
+                let r = spi::execute_bound(cx, &bound.statement, plan.as_ref(), &ptypes, &vals);
+                cx.stmt.for_cursor = false;
+                r.map_err(decorate)
             };
-            // A `$n` beyond the USING values is 42P02.
-            let dynhook = Rc::new(DynamicHook(Rc::clone(&interp.transition_tables), types.len() as u32)) as Rc<dyn PlVarHook>;
-            let mut bound = spi::bind(cx, raw, &types, Some(dynhook)).map_err(decorate)?;
-            // Utility DDL is analysed without parameters: `$1` in a DEFAULT or CHECK is 42P02.
-            if !types.is_empty()
-                && matches!(
-                    bound.statement,
-                    BoundStatement::CreateTable(_) | BoundStatement::AlterTable(_) | BoundStatement::CreateIndex(_) | BoundStatement::CreateView(_)
-                )
-            {
-                bound = spi::bind(cx, raw, &[], Some(Rc::new(NoParams))).map_err(decorate)?;
-            }
-            // PL/pgSQL's refusal, not the statement's error: no `SQL statement` line.
-            check(&bound.statement)?;
-            interp.check_read_only(&bound.statement).map_err(decorate)?;
-            let ptypes = spi::merged_types(&types, &bound.param_types);
-            let mut vals = values.clone();
-            vals.resize(ptypes.len().max(vals.len()), Datum::Null);
-            let plan = spi::plan(cx, &bound.statement, &ptypes).map_err(decorate)?;
-            interp.note_positions(cx, plan.as_ref());
-            spi::execute_bound(cx, &bound.statement, plan.as_ref(), &ptypes, &vals).map_err(decorate)
+            if read_only { run(cx) } else { spi::in_own_snapshot(cx, run) }
         });
         annotate_notices(cx, mark, &format!("SQL statement \"{}\"", text));
         r
@@ -701,6 +734,10 @@ impl Interp {
         }
         self.notice_mark = len;
     }
+}
+
+fn not_read_only(command: &str) -> PgError {
+    PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("{command} is not allowed in a non-volatile function"))
 }
 
 /// Append a CONTEXT line to the notices queued since index `from`.

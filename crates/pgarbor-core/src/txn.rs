@@ -85,6 +85,14 @@ pub struct TxnSnapshot {
     pub later: Option<Arc<LaterCatalog>>,
 }
 
+/// The snapshot of a statement that waits for one it called ([`Txn::push_statement_snapshot`]).
+#[derive(Debug)]
+pub struct OuterSnapshot {
+    txn: TxnId,
+    snapshot: TxnSnapshot,
+    xids: Option<XidSnapshot>,
+}
+
 impl TxnSnapshot {
     /// Committed value of `key`, from the tree that owns it.
     pub(crate) fn base_get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -237,6 +245,8 @@ pub struct Txn {
     pub(crate) initial: TxnOptions,
     /// Set while a statement writes a temporary relation, which a read-only transaction allows.
     pub(crate) temp_writes: bool,
+    /// Reads are not those of a SERIALIZABLE transaction ([`Txn::set_untracked_reads`]).
+    pub(crate) untracked_reads: bool,
     pub(crate) deferrable: bool,
     pub(crate) state: TxnState,
     /// None until the first `begin_statement` (PG "FirstSnapshotSet").
@@ -341,6 +351,7 @@ impl Txn {
         }
         running.snapshot = self.snapshot.as_ref().filter(|_| !self.snapshot_hidden).map(|s| crate::session::HeldSnapshot {
             commit_seq: s.commit_seq,
+            xmin: self.xid_snapshot.as_ref().map_or(0, |x| x.xmin),
             whole_transaction: !self.isolation.uses_statement_snapshot(),
         });
     }
@@ -366,6 +377,7 @@ impl Txn {
             initial: opts.clone(),
             read_only,
             temp_writes: false,
+            untracked_reads: false,
             deferrable: opts.deferrable,
             state: TxnState::InProgress,
             snapshot: None,
@@ -720,6 +732,11 @@ impl Txn {
     pub fn set_temp_writes(&mut self, on: bool) -> bool {
         std::mem::replace(&mut self.temp_writes, on)
     }
+    /// Read without counting as a reader (or count again), for a scan that looks at more than the query asks
+    /// for: the caller reports what the query read (`TxnKv::note_read`). Returns the previous setting.
+    pub fn set_untracked_reads(&mut self, on: bool) -> bool {
+        std::mem::replace(&mut self.untracked_reads, on)
+    }
     /// 25006 `cannot execute <command> in a read-only transaction` when read-only.
     pub fn check_writable(&self, command: &str) -> Result<()> {
         if self.read_only {
@@ -746,6 +763,41 @@ impl Txn {
                 return Ok((TxnSnapshot { tree: head.tree, shared: head.shared, commit_seq, later: None }, xids));
             }
         }
+    }
+
+    /// Rows that transactions with a lower id deleted are gone for every session (PG
+    /// `GetOldestNonRemovableTransactionId`). A temporary table has no other readers, and its rows are gone with
+    /// the end of the transaction that deleted them.
+    pub fn removable_before(&self, temporary: bool) -> u64 {
+        let own = self.xid.map_or_else(|| self.engine.peek_next_txn_id(), |x| x.0);
+        if temporary {
+            return own;
+        }
+        let sessions = self.engine.sessions().all();
+        let others = sessions.iter().filter(|s| s.id != self.session.id && s.branch == self.branch && s.database_oid == self.database);
+        others.filter_map(|s| s.oldest_needed_xid()).fold(own.min(self.xid_snapshot().xmin), u64::min)
+    }
+
+    /// The entries of `index` of rows that transactions with a lower id deleted are marked: a scan passes over
+    /// them ([`Txn::mark_dead_entries`]).
+    pub fn dead_entries_marked_before(&self, index: Oid) -> u64 {
+        let marks = self.engine.dead_entry_marks.lock().unwrap_or_else(|e| e.into_inner());
+        marks.get(&(self.branch, self.database, index)).copied().unwrap_or(0)
+    }
+
+    /// A scan has seen every entry of `index` and marks those of rows that transactions before `xid` deleted
+    /// (PG `_bt_killitems`). A mark is a hint: it takes effect at once, for every session, and is not stored.
+    /// Returns whether that is later than the mark before it.
+    pub fn mark_dead_entries(&self, index: Oid, xid: u64) -> bool {
+        const LIMIT: usize = 1 << 16;
+        let mut marks = self.engine.dead_entry_marks.lock().unwrap_or_else(|e| e.into_inner());
+        if marks.len() >= LIMIT {
+            marks.clear();
+        }
+        let mark = marks.entry((self.branch, self.database, index)).or_insert(0);
+        let later = xid > *mark;
+        *mark = xid.max(*mark);
+        later
     }
 
     /// The ids in flight for a reader of the data as of `seen`.
@@ -791,8 +843,8 @@ impl Txn {
             };
             self.engine.storage_changes.add_reader(self.id, snapshot.commit_seq);
             self.snapshot = Some(snapshot);
-            self.publish_snapshot();
             self.xid_snapshot = xids;
+            self.publish_snapshot();
         } else {
             self.renew_catalog()?;
         }
@@ -983,6 +1035,40 @@ impl Txn {
         self.snapshot = Some(snapshot);
         self.xid_snapshot = Some(xids);
         Ok(())
+    }
+
+    /// Start of a statement run by a routine that is not read-only: under READ COMMITTED it reads what is
+    /// committed now (PG `_SPI_execute_plan` takes a snapshot for each). Returns the snapshot of the calling
+    /// statement for [`Txn::pop_statement_snapshot`], `None` when that one is still the latest.
+    pub fn push_statement_snapshot(&mut self) -> Result<Option<OuterSnapshot>> {
+        self.check_not_failed()?;
+        if !self.isolation.uses_statement_snapshot() || self.snapshot.is_none() {
+            return Ok(None);
+        }
+        let head = fresh_head(self)?;
+        let seq = head.snapshot.commit_seq();
+        if self.snapshot.as_ref().is_some_and(|s| s.commit_seq == seq) {
+            return Ok(None);
+        }
+        // What the session publishes stays the calling statement's snapshot, which is the older one.
+        let (latest, xids) = self.paired_snapshot(&mut || {})?;
+        let outer = self.snapshot.replace(latest);
+        let outer_xids = self.xid_snapshot.replace(xids);
+        Ok(outer.map(|snapshot| OuterSnapshot { txn: self.id, snapshot, xids: outer_xids }))
+    }
+
+    /// The statement [`Txn::push_statement_snapshot`] started is over. Nothing goes back once the routine has
+    /// ended the transaction the snapshot belonged to.
+    pub fn pop_statement_snapshot(&mut self, outer: OuterSnapshot) {
+        if outer.txn == self.id && self.snapshot.is_some() {
+            self.snapshot = Some(outer.snapshot);
+            self.xid_snapshot = outer.xids;
+        }
+    }
+
+    /// How many writes this transaction has made so far, rolled-back ones included.
+    pub fn writes_so_far(&self) -> u64 {
+        self.overlay.writes
     }
 
     /// Whether the rows of `relid` in this transaction's snapshot are those of the latest commit.

@@ -29,8 +29,8 @@
 //! `btrim`/`ltrim`/`rtrim`; `x AT TIME ZONE z` -> `timezone`; `COLLATE` -> operand's name; sub-select
 //! scalar `(select a)` -> the sub-select's FIRST output column name; `interval '1 day'` ->
 //! `interval`; a typed literal `date '2020-01-01'` -> `date`; `GROUPING(..)` -> `grouping`; `x ->>
-//! 'a'` -> `?column?`; boolean tests -> `?column?`; `NOT x` -> `?column?`; `TRUE` -> `bool`;
-//! numeric/string literals -> `?column?`. Verify each against the oracle with `select <expr>` and
+//! 'a'` -> `?column?`; boolean tests -> `?column?`; `NOT x` -> `?column?`; `TRUE`/`FALSE`,
+//! numeric and string literals -> `?column?`. Verify each against the oracle with `select <expr>` and
 //! `\gdesc`-style column names before relying on a rule.
 //!
 //! ## Column origin (`markTargetListOrigin`)

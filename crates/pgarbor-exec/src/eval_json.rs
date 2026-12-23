@@ -353,11 +353,14 @@ fn default_value(ex: &mut Executor, e: &SqlJsonExpr, empty: bool, d: &BoundExpr,
         };
         return coerce_item(ex, e, Some(Item::Json(Cow::Owned(json))), row).map_err(|err| coercion_error(err, empty, "DEFAULT"));
     }
-    let value = eval(ex, d, row);
-    if !matches!(d.kind, ExprKind::Cast(_) | ExprKind::CoerceToDomain(_)) {
-        return value;
-    }
-    value.map_err(|err| coercion_error(err, empty, "DEFAULT"))
+    // PG folds every other coercion of a constant while planning, so its error is raised as it is, and a
+    // null that a domain refuses is too. A CHECK constraint of a domain is met only here.
+    eval(ex, d, row).map_err(|err| match d.kind {
+        ExprKind::Cast(_) | ExprKind::CoerceToDomain(_) if err.sqlstate == SqlState::CHECK_VIOLATION => {
+            coercion_error(err, empty, "DEFAULT")
+        }
+        _ => err,
+    })
 }
 
 /// The error of a behavior value that does not coerce to the returning type.

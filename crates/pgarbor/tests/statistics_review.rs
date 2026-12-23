@@ -347,3 +347,76 @@ fn multi_relation_vacuum_runs_through_the_extended_protocol() {
     s.sync().unwrap();
     assert_eq!(rows(&mut s, "SELECT reltuples FROM pg_class WHERE relname = 'a'"), vec![vec![Datum::Float4(1.0)]]);
 }
+
+/// PostgreSQL's isolation tests `vacuum-skip-locked` and `vacuum-concurrent-drop`: only a relation the statement
+/// names gets a warning when it is locked, or gone by the time its turn comes.
+#[test]
+fn only_named_relations_are_reported_as_locked_or_dropped() {
+    let db = Database::in_memory().unwrap();
+    let mut owner = session(&db, "main");
+    let mut maintainer = session(&db, "main");
+    let messages = |s: &mut pgarbor::Session, sql: &str| -> Vec<String> {
+        s.simple_query(sql).unwrap()[0].notices.iter().map(|n| n.message.clone()).collect()
+    };
+    let setup = "DROP TABLE IF EXISTS pp; CREATE TABLE pp(a int) PARTITION BY LIST (a);
+         CREATE TABLE p1 PARTITION OF pp FOR VALUES IN (1); CREATE TABLE p2 PARTITION OF pp FOR VALUES IN (2)";
+    execute(&mut owner, setup);
+    execute(&mut owner, "BEGIN; LOCK p1 IN SHARE MODE");
+    assert_eq!(messages(&mut maintainer, "VACUUM (SKIP_LOCKED) pp"), Vec::<String>::new());
+    assert_eq!(messages(&mut maintainer, "VACUUM (SKIP_LOCKED) p1, p2"), ["skipping vacuum of \"p1\" --- lock not available"]);
+    execute(&mut owner, "ROLLBACK");
+
+    for (sql, expected) in [
+        ("VACUUM p1, p2", Some("skipping vacuum of \"p2\" --- relation no longer exists")),
+        ("ANALYZE p1, p2", Some("skipping analyze of \"p2\" --- relation no longer exists")),
+        ("VACUUM pp", None),
+        // Dropped while its own lock is waited for.
+        ("VACUUM p2", Some("skipping vacuum of \"p2\" --- relation no longer exists")),
+    ] {
+        execute(&mut owner, setup);
+        execute(&mut owner, "BEGIN; LOCK p1, p2 IN SHARE MODE");
+        let said = std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| {
+                let output = session(&db, "main").simple_query(sql).unwrap();
+                output[0].notices.iter().map(|n| n.message.clone()).collect::<Vec<_>>()
+            });
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while rows(&mut maintainer, "SELECT 1 FROM pg_locks WHERE NOT granted").is_empty() {
+                assert!(std::time::Instant::now() < end, "{sql} never waited");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            execute(&mut owner, "DROP TABLE p2; COMMIT");
+            waiting.join().unwrap()
+        });
+        assert_eq!(said, Vec::from_iter(expected), "{sql}");
+    }
+}
+
+/// Values from PostgreSQL 18.6: rights are checked per relation when its turn comes, and column names after them.
+#[test]
+fn vacuum_checks_rights_of_each_partition_and_of_the_database_owner() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let messages = |s: &mut pgarbor::Session, sql: &str| -> Vec<String> {
+        s.simple_query(sql).unwrap()[0].notices.iter().map(|n| n.message.clone()).collect()
+    };
+    execute(
+        &mut s,
+        "CREATE ROLE ra; CREATE ROLE rb; CREATE TABLE par(a int) PARTITION BY LIST (a); CREATE TABLE solo(a int);
+         CREATE TABLE par1 PARTITION OF par FOR VALUES IN (1); CREATE INDEX soloi ON solo(a); CREATE SEQUENCE sq;
+         ALTER TABLE par OWNER TO ra; ALTER TABLE par1 OWNER TO rb",
+    );
+    let not_a_table = |name: &str| format!("skipping \"{name}\" --- cannot vacuum non-tables or special system tables");
+    assert_eq!(messages(&mut s, "VACUUM soloi, sq"), [not_a_table("soloi"), not_a_table("sq")]);
+    execute(&mut s, "SET ROLE ra");
+    assert_eq!(messages(&mut s, "VACUUM ANALYZE par"), ["permission denied to vacuum \"par1\", skipping it"]);
+    assert_eq!(messages(&mut s, "ANALYZE solo(nosuch)"), ["permission denied to analyze \"solo\", skipping it"]);
+    assert_eq!(messages(&mut s, "VACUUM sq"), ["permission denied to vacuum \"sq\", skipping it"]);
+    assert_eq!(
+        messages(&mut s, "VACUUM ANALYZE ONLY par"),
+        ["VACUUM ONLY of partitioned table \"par\" has no effect"]
+    );
+    execute(&mut s, "RESET ROLE; ALTER DATABASE postgres OWNER TO rb; SET ROLE rb");
+    assert_eq!(messages(&mut s, "VACUUM par, solo"), Vec::<String>::new());
+    assert_eq!(messages(&mut s, "VACUUM pg_authid"), ["permission denied to vacuum \"pg_authid\", skipping it"]);
+}

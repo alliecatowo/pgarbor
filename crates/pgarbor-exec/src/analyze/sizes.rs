@@ -234,5 +234,5 @@ pub(crate) fn cluster(cx: &mut ExecContext, table: Oid) -> Result<()> {
         verbose: None,
         targets: Vec::new(),
     };
-    vacuum_relation(cx, &full, &VacuumWork { relation: table, columns: Vec::new(), inherited: false, toast: None })
+    vacuum_relation(cx, &full, &VacuumWork { relation: table, named: None, columns: Vec::new(), inherited: false, toast: None })
 }

@@ -737,10 +737,6 @@ impl Rewriter<'_> {
         if !c.done() {
             return Err(self.near(&c, name));
         }
-        let mut array = vec![keyword("ARRAY", name), synth(Token::LParen, name)];
-        array.extend_from_slice(query);
-        array.push(synth(Token::RParen, name));
-
         let word = |w: &str| quoted(w, name);
         let punct = |t: Token| synth(t, name);
         // `(SELECT JSON_ARRAYAGG(q.a ...) FROM (query) AS q (a))`

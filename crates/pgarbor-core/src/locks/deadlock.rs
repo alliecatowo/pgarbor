@@ -1,22 +1,31 @@
-//! Wait-for graph and deadlock detection (TXN-10). Lease CORE-10. `deadlock_error` is implemented.
+//! Wait-for graph and deadlock detection (TXN-10). Lease CORE-10.
 //!
 //! Called by `LockManager::acquire` with the table mutex held, after a waiter has slept
 //! `deadlock_timeout`. Graph nodes are sessions. Edges (PG deadlock.c "hard" and "soft" edges):
 //! - hard: waiter W on tag T → every OTHER session holding a granted mode on T that conflicts with
 //!   W's requested mode;
 //! - soft: W → every other session queued AHEAD of W on T whose requested mode conflicts with W's.
+//!   For a row (`LockTag::Key`) these edges are hard too: the first waiter for a row holds PG's
+//!   tuple lock, so those behind it wait for something it has.
+//!
 //! An internal session and the session it serves (`LockTable::serving`) are one node, named after
 //! the served session: its statement cannot go on until the internal one does.
-//!   A deadlock exists iff a cycle passes through the checking session. PG's queue rearrangement to
-//!   resolve soft-edge-only cycles is NOT implemented (documented gap: we report 40P01 where PG might
-//!   reorder the queue instead).
+//!
+//! A cycle through the checking session is a deadlock only when no order of the queues avoids it.
+//! [`check`] looks for such an order: for a cycle with soft edges it demands, one edge at a time, that
+//! the waiter comes before the one it waited behind, orders the queues so that every demand holds
+//! ([`ordered`]) and searches again, now also from the sessions that were moved. A cycle of hard edges
+//! alone, or demands that contradict each other, end that attempt.
 use crate::error;
 use crate::locks::mode::LockMode;
 use crate::locks::table::{LockScope, LockTable};
 use crate::locks::tag::LockTag;
 use crate::types::SessionId;
 use pgarbor_common::{PgError, Result, TxnId};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+/// The most demands one search makes at the same time (PG: one for each backend).
+const MAX_DEMANDS: usize = 128;
 
 // CONTRACT
 /// "waiter waits for `mode` on `tag`; blocked by `blocker`".
@@ -30,6 +39,22 @@ pub struct WaitForEdge {
     /// `Waiter`'s (soft edge) `LockScope::Transaction{txn, ..}`; None for Session-scope locks.
     /// (Do NOT use `LockTable::session_txn`, which only knows sessions that have waited.)
     pub blocker_txn: Option<TxnId>,
+    /// The blocker only stands ahead in the queue: another order of the queue removes the edge.
+    pub soft: bool,
+}
+
+/// New orders of queues: for each tag, the present positions of its waiters in their new order.
+pub type QueueOrders = BTreeMap<LockTag, Vec<usize>>;
+
+/// What [`check`] found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// No cycle passes through the session.
+    Clear,
+    /// These orders of the queues leave no cycle.
+    Rearrange(QueueOrders),
+    /// No order helps: the cycle, beginning with the session's own wait.
+    Deadlock(Vec<WaitForEdge>),
 }
 
 fn scope_txn(scope: &LockScope) -> Option<TxnId> {
@@ -49,65 +74,109 @@ pub fn process_of(table: &LockTable, mut id: SessionId) -> SessionId {
     id
 }
 
-/// All edges of the current table (module docs), ordered by (waiter, queue position, blocker).
-pub fn wait_for_edges(table: &LockTable) -> Result<Vec<WaitForEdge>> {
-    // (waiter, queue position, blocker, is_soft, edge)
-    let mut keyed: Vec<(SessionId, usize, SessionId, bool, WaitForEdge)> = Vec::new();
-    for (tag, entry) in &table.entries {
-        for (i, w) in entry.waiters.iter().enumerate() {
-            for g in &entry.granted {
-                if g.session != w.session && w.mode.conflicts_with(g.mode)? {
-                    keyed.push((
-                        w.session,
-                        i,
-                        g.session,
-                        false,
-                        WaitForEdge {
-                            waiter: w.session,
-                            blocker: g.session,
-                            tag: tag.clone(),
-                            mode: w.mode,
-                            blocker_txn: scope_txn(&g.scope),
-                        },
-                    ));
-                }
-            }
-            for ahead in entry.waiters.iter().take(i) {
-                if ahead.session != w.session && w.mode.conflicts_with(ahead.mode)? {
-                    keyed.push((
-                        w.session,
-                        i,
-                        ahead.session,
-                        true,
-                        WaitForEdge {
-                            waiter: w.session,
-                            blocker: ahead.session,
-                            tag: tag.clone(),
-                            mode: w.mode,
-                            blocker_txn: scope_txn(&ahead.scope),
-                        },
-                    ));
-                }
-            }
+/// Look for a deadlock that `session` is part of, and for the queue orders that avoid it (module docs).
+pub fn check(table: &LockTable, session: SessionId) -> Result<Verdict> {
+    let start = process_of(table, session);
+    match avoid(table, start, &mut Vec::new())? {
+        Some(orders) if orders.is_empty() => Ok(Verdict::Clear),
+        Some(orders) => Ok(Verdict::Rearrange(orders)),
+        None => {
+            let cycle = find_cycle(&wait_for_edges(table, &QueueOrders::new())?, start)?;
+            Ok(cycle.map_or(Verdict::Clear, Verdict::Deadlock))
         }
     }
-    // Hard edges sort before soft ones for the same blocker; duplicates (same waiter, position,
-    // blocker) are collapsed keeping the first.
-    for (waiter, _, blocker, _, edge) in &mut keyed {
-        (*waiter, *blocker) = (process_of(table, *waiter), process_of(table, *blocker));
-        (edge.waiter, edge.blocker) = (*waiter, *blocker);
-    }
-    keyed.sort_by_key(|a| (a.0, a.1, a.2, a.3));
-    let mut out: Vec<WaitForEdge> = Vec::with_capacity(keyed.len());
-    let mut last: Option<(SessionId, usize, SessionId)> = None;
-    for (waiter, pos, blocker, _soft, edge) in keyed {
-        if last == Some((waiter, pos, blocker)) {
+}
+
+/// Queue orders that satisfy `demands` (each edge's waiter goes before its blocker), and as many more as it
+/// takes to leave no cycle; `None` when there are none.
+fn avoid(table: &LockTable, start: SessionId, demands: &mut Vec<WaitForEdge>) -> Result<Option<QueueOrders>> {
+    let mut orders = QueueOrders::new();
+    for d in demands.iter() {
+        if orders.contains_key(&d.tag) {
             continue;
         }
-        last = Some((waiter, pos, blocker));
-        out.push(edge);
+        let Some(entry) = table.entries.get(&d.tag) else { continue };
+        let queue: Vec<SessionId> = entry.waiters.iter().map(|w| process_of(table, w.session)).collect();
+        let before: Vec<(SessionId, SessionId)> =
+            demands.iter().filter(|x| x.tag == d.tag).map(|x| (x.waiter, x.blocker)).collect();
+        let Some(order) = ordered(&queue, &before) else { return Ok(None) };
+        orders.insert(d.tag.clone(), order);
     }
-    Ok(out)
+    let edges = wait_for_edges(table, &orders)?;
+    // A moved session can close a cycle that `start` is not part of, so those are searched from as well.
+    let mut found = None;
+    for from in demands.iter().flat_map(|d| [d.waiter, d.blocker]).chain([start]) {
+        let Some(cycle) = find_cycle(&edges, from)? else { continue };
+        if !cycle.iter().any(|e| e.soft) {
+            return Ok(None);
+        }
+        found = Some(cycle);
+    }
+    let Some(cycle) = found else { return Ok(Some(orders)) };
+    if demands.len() >= MAX_DEMANDS {
+        return Ok(None);
+    }
+    // The edge farthest from the start of the search is tried first (PG order).
+    for edge in cycle.into_iter().rev().filter(|e| e.soft) {
+        demands.push(edge);
+        let orders = avoid(table, start, demands)?;
+        demands.pop();
+        if orders.is_some() {
+            return Ok(orders);
+        }
+    }
+    Ok(None)
+}
+
+/// The positions of `queue` in an order where, for each pair of `before`, every entry of the first process
+/// comes before those of the second; `None` when the pairs contradict each other. It is filled from the back
+/// with the last entry that may go there, so that the queue changes as little as possible.
+fn ordered(queue: &[SessionId], before: &[(SessionId, SessionId)]) -> Option<Vec<usize>> {
+    let mut left: Vec<usize> = (0..queue.len()).collect();
+    let mut order = Vec::with_capacity(queue.len());
+    while !left.is_empty() {
+        let free = |p: SessionId| !before.iter().any(|(a, b)| *a == p && left.iter().any(|i| queue[*i] == *b));
+        let next = left.iter().rev().map(|i| queue[*i]).find(|p| free(*p))?;
+        // The sessions of one process stay together.
+        order.extend(left.iter().rev().filter(|i| queue[**i] == next));
+        left.retain(|i| queue[*i] != next);
+    }
+    order.reverse();
+    Some(order)
+}
+
+/// All edges of the table with its queues in `orders`, grouped by waiter: first those to the holders, then
+/// those to the waiters ahead, front to back.
+pub fn wait_for_edges(table: &LockTable, orders: &QueueOrders) -> Result<Vec<WaitForEdge>> {
+    let mut out: Vec<(SessionId, WaitForEdge)> = Vec::new();
+    for (tag, entry) in &table.entries {
+        let present: Vec<usize>;
+        let order = match orders.get(tag) {
+            Some(o) => o,
+            None => {
+                present = (0..entry.waiters.len()).collect();
+                &present
+            }
+        };
+        let queue: Vec<_> = order.iter().filter_map(|i| entry.waiters.get(*i)).collect();
+        for (i, w) in queue.iter().enumerate() {
+            let waiter = process_of(table, w.session);
+            let holders = entry.granted.iter().map(|g| (g.session, g.mode, &g.scope, false));
+            let ahead = queue[..i].iter().map(|a| (a.session, a.mode, &a.scope, !w.mode.is_row_mode()));
+            for (session, mode, scope, soft) in holders.chain(ahead) {
+                let blocker = process_of(table, session);
+                if blocker != waiter && w.mode.conflicts_with(mode)? {
+                    let blocker_txn = scope_txn(scope);
+                    let edge = WaitForEdge { waiter, blocker, tag: tag.clone(), mode: w.mode, blocker_txn, soft };
+                    out.push((w.session, edge));
+                }
+            }
+        }
+    }
+    // Stable: the edges of one session keep their order. A process's own wait goes before those of the
+    // sessions that serve it.
+    out.sort_by_key(|(session, e)| (e.waiter, *session != e.waiter, *session));
+    Ok(out.into_iter().map(|(_, e)| e).collect())
 }
 
 /// Find a cycle through `start` by DFS over `edges` (iterative, visited set; graph size is bounded
@@ -202,7 +271,7 @@ mod tests {
         Waiter { session: s(sess), scope: scope(t), mode, slot: WaitSlot::new(), since: Instant::now(), since_unix_ms: 0 }
     }
     fn edge(w: i32, b: i32) -> WaitForEdge {
-        WaitForEdge { waiter: s(w), blocker: s(b), tag: rel(16384), mode: LockMode::AccessExclusive, blocker_txn: None }
+        WaitForEdge { waiter: s(w), blocker: s(b), tag: rel(16384), mode: LockMode::AccessExclusive, blocker_txn: None, soft: false }
     }
 
     #[test]
@@ -216,7 +285,7 @@ mod tests {
         e2.waiters.push_back(waiter(1, 100, LockMode::ForUpdate));
         t.entries.insert(key(1), e1);
         t.entries.insert(key(2), e2);
-        let edges = wait_for_edges(&t).unwrap();
+        let edges = wait_for_edges(&t, &QueueOrders::new()).unwrap();
         assert_eq!(edges.len(), 2);
         assert_eq!(edges[0].waiter, s(1));
         assert_eq!(edges[0].blocker, s(2));
@@ -254,7 +323,7 @@ mod tests {
         e2.granted.push(grant(3, 300, LockMode::AccessExclusive));
         e2.waiters.push_back(waiter(1, 100, LockMode::AccessShare));
         t.entries.insert(rel(16385), e2);
-        let edges = wait_for_edges(&t).unwrap();
+        let edges = wait_for_edges(&t, &QueueOrders::new()).unwrap();
         assert!(edges.iter().any(|e| e.waiter == s(3) && e.blocker == s(2)));
         // 1 -> 3 (hard on 16385), 3 -> 2 (soft), 2 -> 1 (hard)
         let c = find_cycle(&edges, s(1)).unwrap().unwrap();

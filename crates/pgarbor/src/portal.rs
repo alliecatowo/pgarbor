@@ -103,8 +103,8 @@ pub struct Portal {
 #[derive(Default)]
 pub struct PortalStore {
     pub(crate) map: HashMap<String, Portal>,
-    cursors: HashMap<String, SqlCursor>,
-    pub(crate) cursor_savepoints: Vec<String>,
+    /// The open savepoints: a portal goes with the one it was opened in.
+    savepoints: Vec<String>,
 }
 
 impl PortalStore {
@@ -120,10 +120,10 @@ impl PortalStore {
     pub fn remove(&mut self, name: &str) -> Option<Portal> {
         self.map.remove(name)
     }
+    /// The portals of a transaction that ends.
     pub fn clear(&mut self) {
         self.map.clear();
-        self.cursors.clear();
-        self.cursor_savepoints.clear();
+        self.savepoints.clear();
     }
     pub fn contains(&self, name: &str) -> bool {
         self.map.contains_key(name)
@@ -277,7 +277,7 @@ impl Session {
         result_formats: Vec<FormatCode>,
     ) -> Result<()> {
         // PG creates the portal (duplicate check) before looking the statement up.
-        if !portal_name.is_empty() && self.portals.name_taken(portal_name) {
+        if !portal_name.is_empty() && self.name_taken(portal_name) {
             return Err(PgError::new(SqlState(*b"42P03"), format!("cursor \"{portal_name}\" already exists")));
         }
         if self.prepared.get(stmt_name).is_none() {
@@ -318,7 +318,7 @@ impl Session {
             result_formats,
             columns,
             state: PortalState::Ready,
-            depth: self.portals.cursor_savepoints.len(),
+            depth: self.portals.depth(),
             raw: ps.raw,
             from_sql: ps.from_sql,
             bound_with,
@@ -868,68 +868,33 @@ mod tests {
     fn portals_disappear_at_commit() {}
 }
 
-// SQL cursors own the typed result, including its descriptor at EOF.
+// The cursors of SQL, which live in `pgarbor_exec::cursors` with those of PL/pgSQL.
+use pgarbor_exec::cursors;
 use pgarbor_sql::parser::cursor::{Direction, SimpleStatement};
 
-struct SqlCursor {
-    columns: Vec<ColumnInfo>,
-    rows: Vec<Vec<Datum>>,
-    // 0 precedes the first row, len + 1 follows the last.
-    position: i64,
-    scroll: bool,
-    hold: bool,
-    // BINARY: FETCH returns binary-format columns (PG `PerformCursorOpen` sets the portal format).
-    binary: bool,
-    // None means WITH HOLD committed in an earlier transaction.
-    depth: Option<usize>,
-    // `pg_cursors` columns: the DECLARE text as sent, and the query start (unix ms).
-    statement: String,
-    creation_us: u64,
-    /// The rows `WHERE CURRENT OF` means; follows `position` and `depth`.
-    place: std::rc::Rc<pgarbor_exec::cursors::CursorPlace>,
-    /// What the cursor has still to read, when its query locks rows.
-    rest: std::rc::Rc<std::cell::RefCell<pgarbor_exec::cursors::Rest>>,
+/// [`pgarbor_exec::context::EngineServices::session_key`] of this session: no other live session shares its state.
+pub(crate) fn session_key(shared: &std::sync::Arc<pgarbor_core::session::SessionShared>) -> pgarbor_exec::context::SessionKey {
+    std::sync::Arc::as_ptr(shared) as usize
+}
+
+/// What `DECLARE` gets of the query it opens.
+#[derive(Default)]
+pub(crate) struct DeclaredQuery {
+    pub(crate) columns: Vec<pgarbor_plan::plan::ColumnDesc>,
+    pub(crate) source: Option<cursors::Source>,
+    /// Its plan can be read backwards.
+    pub(crate) backward: bool,
 }
 
 impl PortalStore {
-    pub(crate) fn name_taken(&self, name: &str) -> bool {
-        self.contains(name) || self.cursors.contains_key(name)
+    pub(crate) fn begin_savepoint(&mut self, name: &str) {
+        self.savepoints.push(name.to_owned());
     }
 
-    /// `pg_cursors` rows for the SQL cursors of this session, in name order.
-    pub(crate) fn cursor_rows(&self) -> Vec<pgarbor_catalog::session::CursorRow> {
-        let mut rows: Vec<_> = self.cursors.iter().map(|(name, c)| pgarbor_catalog::session::CursorRow {
-            name: name.clone(),
-            statement: c.statement.clone(),
-            is_holdable: c.hold,
-            is_binary: c.binary,
-            is_scrollable: c.scroll,
-            creation_time: crate::engine_info::unix_us_to_timestamptz(c.creation_us),
-        }).collect();
-        rows.sort_by(|a, b| a.name.cmp(&b.name));
-        rows
-    }
-
-    /// Whether the open transaction declared a cursor WITH HOLD.
-    pub(crate) fn has_new_holdable_cursor(&self) -> bool {
-        self.cursors.values().any(|c| c.hold && c.depth.is_some())
-    }
-
-    pub(crate) fn end_cursors(&mut self, committed: bool) {
-        self.map.clear();
-        self.cursor_savepoints.clear();
-        self.cursors.retain(|_, c| {
-            if committed && c.hold {
-                c.depth = None;
-                c.place.held.set(true);
-            }
-            c.depth.is_none()
-        });
-    }
-
-    pub(crate) fn unwind_cursors(&mut self, name: &str, rollback: bool) {
-        if let Some(i) = self.cursor_savepoints.iter().rposition(|s| s == name) {
-            self.cursor_savepoints.truncate(i + usize::from(rollback));
+    /// `RELEASE name`, or `ROLLBACK TO name`, which closes the portals opened since.
+    pub(crate) fn end_savepoint(&mut self, name: &str, rollback: bool) {
+        if let Some(i) = self.savepoints.iter().rposition(|s| s == name) {
+            self.savepoints.truncate(i + usize::from(rollback));
             self.map.retain(|_, p| {
                 if p.depth > i {
                     if rollback { return false; }
@@ -937,68 +902,11 @@ impl PortalStore {
                 }
                 true
             });
-            self.cursors.retain(|_, c| {
-                if c.depth.is_some_and(|d| d > i) {
-                    if rollback { return false; }
-                    c.depth = Some(i);
-                }
-                true
-            });
         }
     }
-}
 
-impl SqlCursor {
-    /// The last row `read` looks at.
-    fn reach(&self, direction: Direction) -> usize {
-        let row = match direction {
-            Direction::Scan(n) | Direction::Relative(n) if n > 0 => self.position.saturating_add(n),
-            Direction::Absolute(n) if n > 0 => n,
-            // From the end.
-            Direction::Absolute(n) if n < 0 => i64::MAX,
-            _ => 0,
-        };
-        if row == i64::MAX { usize::MAX } else { usize::try_from(row).unwrap_or(0) }
-    }
-
-    fn read(&mut self, direction: Direction, moving: bool) -> Result<StatementResult> {
-        let end = self.rows.len() as i64 + 1;
-        let old = self.position;
-        let (target, scan) = match direction {
-            Direction::Scan(n) => (old.saturating_add(n), n != 0),
-            Direction::Relative(n) => (old.saturating_add(n), false),
-            Direction::Absolute(n) => (if n < 0 { end + n } else { n }, false),
-        };
-        let current = (1..end).contains(&old);
-        // PostgreSQL re-fetches the current row by first scanning backwards.
-        let backwards = match direction {
-            Direction::Absolute(n) => n < 0 || (old > 0 && n <= old),
-            Direction::Relative(n) | Direction::Scan(n) => n < 0 || (n == 0 && current && !moving),
-        };
-        if backwards && !self.scroll {
-            return Err(PgError::new(SqlState(*b"55000"), "cursor can only scan forward")
-                .with_hint("Declare it with SCROLL option to enable backward scan."));
-        }
-        self.position = target.clamp(0, end);
-        // Convert the traversed rows to a half-open, zero-based slice.
-        let (lo, hi) = if scan && target > old {
-            (old.min(end - 1), self.position.min(end - 1))
-        } else if scan {
-            ((self.position - 1).max(0), (old - 1).max(0))
-        } else if (1..end).contains(&target) {
-            (target - 1, target)
-        } else {
-            (0, 0)
-        };
-        let count = hi - lo;
-        if moving {
-            return Ok(StatementResult::Command { tag: format!("MOVE {count}") });
-        }
-        let mut rows = self.rows[lo as usize..hi as usize].to_vec();
-        if scan && target < old { rows.reverse(); }
-        Ok(StatementResult::Rows {
-            columns: self.columns.clone(), rows, tag: format!("FETCH {count}"),
-        })
+    pub(crate) fn depth(&self) -> usize {
+        self.savepoints.len()
     }
 }
 
@@ -1026,41 +934,41 @@ impl Session {
         self.with_exec("FETCH", &env, Vec::new(), Vec::new(), f)
     }
 
-    /// Run the query of a cursor that locks rows as far as this FETCH or MOVE reads it.
-    fn advance_cursor(&mut self, name: &str, direction: Direction) -> Result<()> {
-        let Some(cursor) = self.portals.cursors.get(name) else { return Ok(()) };
-        if matches!(&*cursor.rest.borrow(), pgarbor_exec::cursors::Rest::Nothing) {
-            return Ok(());
-        }
-        let rest = std::rc::Rc::clone(&cursor.rest);
-        let n = cursor.reach(direction).saturating_sub(cursor.rows.len());
-        let fetched = self.read_on(|cx| pgarbor_exec::cursors::Rest::read(&rest, cx, name, n))?;
-        if let Some(cursor) = self.portals.cursors.get_mut(name) {
-            cursor.rows.extend(fetched.rows);
-            cursor.place.positions.borrow_mut().0.extend(fetched.positions);
-        }
-        Ok(())
+    pub(crate) fn session_key(&self) -> pgarbor_exec::context::SessionKey {
+        session_key(self.handle.shared())
     }
 
-    /// SQL `FETCH` / `MOVE` on a portal opened by procedural code (PL/pgSQL `OPEN`).
-    fn read_procedural_cursor(&mut self, name: &str, direction: Direction, moving: bool) -> Result<StatementResult> {
-        use pgarbor_exec::cursors;
-        let missing = || cursors::missing(name);
-        let txn_id = self.txn.as_ref().ok_or_else(missing)?.id().0;
-        let (direction, count) = match direction {
-            Direction::Scan(n) => (cursors::Direction::Forward, n),
-            Direction::Relative(n) => (cursors::Direction::Relative, n),
-            Direction::Absolute(n) => (cursors::Direction::Absolute, n),
-        };
-        let count = count.max(-cursors::ALL);
-        let runs = |portal: &mut cursors::Portal| Ok(!matches!(&*portal.rest.borrow(), cursors::Rest::Nothing));
-        if cursors::with_portal(self.handle.id().0, txn_id, name, runs)? {
-            self.read_on(|cx| cursors::advance(cx, name, direction, count))?;
+    /// The transaction whose cursors can be read, besides those that are held.
+    fn cursor_txn(&self) -> u64 {
+        self.txn.as_ref().map_or(0, |t| t.id().0)
+    }
+
+    pub(crate) fn name_taken(&self, name: &str) -> bool {
+        self.portals.contains(name) || cursors::exists(self.session_key(), self.cursor_txn(), name)
+    }
+
+    /// Before a commit: read the rest of the cursors WITH HOLD it leaves open. Returns whether there were any.
+    pub(crate) fn hold_cursors(&mut self) -> Result<bool> {
+        if !cursors::has_new_holdable(self.session_key()) {
+            return Ok(false);
         }
-        let (columns, rows, processed) = cursors::with_portal(self.handle.id().0, txn_id, name, |portal| {
-            let (rows, processed) = portal.fetch(direction, count, !moving)?;
-            Ok((portal.columns.clone(), rows, processed))
-        })?;
+        self.current_txn_mut()?.begin_statement()?;
+        let env = self.refresh_env()?;
+        let (held, side) = self.with_exec("COMMIT", &env, Vec::new(), Vec::new(), cursors::hold_declared)?;
+        self.pending_notices.extend(side.notices);
+        Ok(held)
+    }
+
+    /// SQL `FETCH` / `MOVE`.
+    fn read_cursor(&mut self, name: &str, direction: Direction, moving: bool) -> Result<StatementResult> {
+        let (session, txn) = (self.session_key(), self.cursor_txn());
+        let (direction, count) = cursors::Direction::of(direction);
+        let columns = cursors::with_portal(session, txn, name, |portal| Ok(portal.columns.clone()))?;
+        let (rows, processed) = if cursors::runs_query(session, txn, name)? {
+            self.read_on(|cx| cursors::fetch(cx, name, direction, count, !moving))?
+        } else {
+            cursors::fetch_kept(session, txn, name, direction, count, !moving)?
+        };
         if moving {
             return Ok(StatementResult::Command { tag: format!("MOVE {processed}") });
         }
@@ -1072,18 +980,14 @@ impl Session {
     /// The row description of FETCH from the named cursor; `None` when no such cursor is open (the
     /// statement then fails when it runs).
     pub(crate) fn cursor_columns(&mut self, name: &str) -> Result<Option<Vec<ColumnInfo>>> {
-        if let Some(cursor) = self.portals.cursors.get(name) {
-            return Ok(Some(cursor.columns.clone()));
-        }
         if let Some(portal) = self.portals.get(name) {
             return Ok(portal.columns.clone());
         }
-        let Some(txn_id) = self.txn.as_ref().map(|t| t.id().0) else { return Ok(None) };
-        let pid = self.handle.id().0;
-        if !pgarbor_exec::cursors::exists(pid, txn_id, name) {
+        let (session, txn) = (self.session_key(), self.cursor_txn());
+        if !cursors::exists(session, txn, name) {
             return Ok(None);
         }
-        let columns = pgarbor_exec::cursors::with_portal(pid, txn_id, name, |portal| Ok(portal.columns.clone()))?;
+        let columns = cursors::with_portal(session, txn, name, |portal| Ok(portal.columns.clone()))?;
         let env = self.refresh_env()?;
         self.column_infos(&env, &columns).map(Some)
     }
@@ -1098,9 +1002,6 @@ impl Session {
         if self.block == BlockState::Failed {
             return Err(pgarbor_core::error::in_failed_transaction());
         }
-        let missing = |name: &str| PgError::new(
-            SqlState::INVALID_CURSOR_NAME, format!("cursor \"{name}\" does not exist"),
-        );
         // Formats of the result rows; only a FETCH from a BINARY cursor is not text.
         let mut result_formats = Vec::new();
         let result = match stmt {
@@ -1110,69 +1011,46 @@ impl Session {
                     self.analyze_statement(query, params)?;
                     return Err(outside);
                 }
-                if self.portals.name_taken(name)
-                    || self.txn.as_ref().is_some_and(|t| pgarbor_exec::cursors::exists(self.handle.id().0, t.id().0, name))
-                {
-                    return Err(PgError::new(SqlState(*b"42P03"), format!("cursor \"{name}\" already exists")));
+                if self.name_taken(name) {
+                    self.analyze_statement(query, params)?;
+                    return Err(cursors::already_exists(name));
                 }
-                self.cursor_positions = Some(Vec::new());
-                self.cursor_backward = false;
-                self.cursor_lazy = !*hold;
+                self.declaring = Some(DeclaredQuery::default());
                 let run = self.run_statement(query, params);
-                let positions = self.cursor_positions.take().unwrap_or_default();
-                let unfetched = self.cursor_unfetched.take();
+                let declared = self.declaring.take().unwrap_or_default();
                 let mut output = run?;
-                let StatementResult::Rows { columns, rows, .. } = output.result else {
+                let StatementResult::Rows { rows, .. } = output.result else {
                     return Err(PgError::internal("cursor query returned no row descriptor"));
                 };
-                let positions = pgarbor_exec::cursors::CursorPositions(positions);
-                let rest = std::rc::Rc::new(std::cell::RefCell::new(pgarbor_exec::cursors::Rest::new(unfetched)));
-                let shared = self.handle.shared().activity();
-                let place = std::rc::Rc::new(pgarbor_exec::cursors::CursorPlace {
-                    positions: std::cell::RefCell::new(positions),
-                    cur: std::cell::Cell::new(0),
-                    held: std::cell::Cell::new(false),
-                });
-                pgarbor_exec::cursors::share_place(self.handle.id().0, name, &place);
-                self.portals.cursors.insert(name.clone(), SqlCursor {
-                    place, rest,
-                    columns, rows, position: 0, hold: *hold, scroll: scroll.unwrap_or(self.cursor_backward), binary: *binary,
-                    depth: Some(self.portals.cursor_savepoints.len()),
-                    statement: shared.query,
-                    creation_us: shared.query_start_us.unwrap_or(0),
-                });
+                let source = declared.source.unwrap_or_else(|| cursors::Source::rows(rows));
+                let scroll = scroll.unwrap_or(declared.backward);
+                let mut portal = cursors::Portal::new(name, declared.columns, source, scroll, self.cursor_txn());
+                let activity = self.handle.shared().activity();
+                (portal.holdable, portal.binary, portal.statement) = (*hold, *binary, activity.query);
+                portal.creation_ts = crate::engine_info::unix_us_to_timestamptz(activity.query_start_us.unwrap_or(0));
+                cursors::open(self.session_key(), portal)?;
                 output.result = StatementResult::Command { tag: "DECLARE CURSOR".into() };
                 return Ok(output);
             }
             SimpleStatement::Read { name, direction, moving } => {
-                self.advance_cursor(name, *direction)?;
-                let protocol = self.portals.contains(name);
-                match self.portals.cursors.get_mut(name) {
-                    Some(cursor) => {
-                        if cursor.binary { result_formats = vec![FormatCode::Binary]; }
-                        let read = cursor.read(*direction, *moving);
-                        cursor.place.cur.set(usize::try_from(cursor.position).unwrap_or(0));
-                        read?
+                if self.portals.contains(name) {
+                    self.read_protocol_portal(name, *direction, *moving)?
+                } else {
+                    let read = self.read_cursor(name, *direction, *moving)?;
+                    if cursors::with_portal(self.session_key(), self.cursor_txn(), name, |p| Ok(p.binary))? {
+                        result_formats = vec![FormatCode::Binary];
                     }
-                    None if protocol => self.read_protocol_portal(name, *direction, *moving)?,
-                    None => self.read_procedural_cursor(name, *direction, *moving)?,
+                    read
                 }
             }
             SimpleStatement::Close(Some(name)) => {
-                if self.portals.cursors.remove(name).is_none() && self.portals.remove(name).is_none() {
-                    let closed = match self.txn.as_ref() {
-                        Some(t) => pgarbor_exec::cursors::close(self.handle.id().0, t.id().0, name)?,
-                        None => false,
-                    };
-                    if !closed {
-                        return Err(missing(name));
-                    }
+                if self.portals.remove(name).is_none() {
+                    cursors::close(self.session_key(), self.cursor_txn(), name)?;
                 }
                 StatementResult::Command { tag: "CLOSE CURSOR".into() }
             }
             SimpleStatement::Close(None) => {
-                self.portals.cursors.clear();
-                pgarbor_exec::cursors::close_all(self.handle.id().0);
+                cursors::close_all(self.session_key())?;
                 StatementResult::Command { tag: "CLOSE CURSOR ALL".into() }
             }
             SimpleStatement::Ordinary(_) => return Err(PgError::internal("expected cursor command")),
@@ -1180,37 +1058,5 @@ impl Session {
         Ok(StatementOutput {
             earlier: Vec::new(), result, notices: self.take_notices(), param_status: self.guc.take_reported_changes(), result_formats,
         })
-    }
-}
-
-#[cfg(test)]
-mod sql_cursor_rows_tests {
-    use super::*;
-
-    #[test]
-    fn cursor_rows_report_flags_and_statement_in_name_order() {
-        let mut store = PortalStore::default();
-        for (name, hold, scroll) in [("b", true, false), ("a", false, true)] {
-            store.cursors.insert(name.to_string(), SqlCursor {
-                rest: Default::default(),
-                place: Default::default(),
-                columns: Vec::new(),
-                rows: Vec::new(),
-                position: 0,
-                scroll,
-                hold,
-                binary: false,
-                depth: Some(0),
-                statement: format!("DECLARE {name} CURSOR FOR SELECT 1"),
-                creation_us: 946_684_800_000_000,
-            });
-        }
-        let rows = store.cursor_rows();
-        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
-        assert_eq!(names, ["a", "b"]);
-        assert!(rows[0].is_scrollable && !rows[0].is_holdable && !rows[0].is_binary);
-        assert!(rows[1].is_holdable && !rows[1].is_scrollable);
-        assert_eq!(rows[0].statement, "DECLARE a CURSOR FOR SELECT 1");
-        assert_eq!(rows[0].creation_time, 0);
     }
 }

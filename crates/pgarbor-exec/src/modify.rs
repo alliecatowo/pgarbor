@@ -47,6 +47,7 @@ use pgarbor_plan::plan::{
     ConflictPlanAction, InsertSpec, MergePlanActionKind, MergeSpec, ModifyOp, ModifyTableNode, ModifyTarget, NodeKind,
     PlanNode, UpdateSpec,
 };
+use pgarbor_plan::explain_fmt::{MergeTuples, ScanCounters};
 use pgarbor_sql::ir::MergeMatchKind;
 use pgarbor_sql::ir::BoundExpr;
 use pgarbor_types::Datum;
@@ -91,6 +92,8 @@ struct ModifyTableOp {
     progress: Option<Progress>,
     /// Rows inserted / updated / deleted.
     affected: u64,
+    /// What a MERGE that has run did with its input rows (`EXPLAIN ANALYZE`).
+    merge_tuples: Option<MergeTuples>,
     /// RETURNING rows not yet handed out.
     queue: VecDeque<Row>,
 }
@@ -248,6 +251,7 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
         progress: None,
         affected: 0,
         queue: VecDeque::new(),
+        merge_tuples: None,
     }))
 }
 
@@ -349,7 +353,11 @@ impl ModifyTableOp {
             let spec = self.merge.as_ref().ok_or_else(|| PgError::internal("MERGE ModifyTable without a merge spec"))?;
             let want_returning = !self.returning.is_empty();
             let mut kept: Vec<Row> = Vec::new();
-            p.count = run_merge(ex, &p.td, &self.target, spec, self.rowid_slot, (&self.policy.system, &self.returning_system), &input_rows, want_returning, &mut kept, &mut p.ticks)?;
+            let (done, split) = run_merge(ex, &p.td, &self.target, spec, self.rowid_slot, (&self.policy.system, &self.returning_system), &input_rows, want_returning, &mut kept, &mut p.ticks)?;
+            p.count = done.iter().sum();
+            let [inserted, updated, deleted] = done;
+            let skipped = (input_rows.len() as u64 + split).saturating_sub(p.count);
+            self.merge_tuples = Some(MergeTuples { inserted, updated, deleted, skipped, split });
             self.finish(ex, &p)?;
             for row in &kept {
                 ex.tick(&mut p.ticks)?;
@@ -611,6 +619,10 @@ impl RowSource for ModifyTableOp {
     fn affected_rows(&self) -> Option<u64> {
         Some(self.affected)
     }
+
+    fn scan_counters(&self) -> ScanCounters {
+        ScanCounters { merge_tuples: self.merge_tuples, ..ScanCounters::default() }
+    }
 }
 
 /// 21000 for a MERGE that updates or deletes the same target row twice (PG `ExecMergeMatched`).
@@ -619,8 +631,13 @@ fn merge_twice() -> PgError {
         .with_hint("Ensure that not more than one source row matches any one target row.")
 }
 
+/// Places in the counts [`run_merge`] returns.
+const INSERTED: usize = 0;
+const UPDATED: usize = 1;
+const DELETED: usize = 2;
+
 /// MERGE: classify each joined input row, run the first applicable WHEN action (plan.rs `MergeSpec`).
-/// Returns the number of rows inserted/updated/deleted; RETURNING input rows go to `kept`.
+/// Returns the numbers of rows inserted, updated and deleted; RETURNING input rows go to `kept`.
 ///
 /// READ COMMITTED EvalPlanQual (see [`lock_merge_target`]): when a concurrent transaction deleted the
 /// target row, its source row is re-classified as NOT MATCHED BY TARGET; when it updated the row and
@@ -637,12 +654,16 @@ fn run_merge(
     want_returning: bool,
     kept: &mut Vec<Row>,
     ticks: &mut u32,
-) -> Result<u64> {
+) -> Result<([u64; 3], u64)> {
     let ncols = td.ncols();
     let marker = spec.source_marker_slot as usize;
     let mut touched: HashSet<(pgarbor_common::Oid, u64)> = HashSet::new();
     let mut conflict = ConflictState::default();
-    let mut count: u64 = 0;
+    let mut count = [0u64; 3];
+    let mut split = 0u64;
+    let both = [MergeMatchKind::NotMatchedBySource, MergeMatchKind::NotMatchedByTarget]
+        .iter()
+        .all(|kind| spec.actions.iter().any(|a| a.match_kind == *kind));
     // A view's rows have no rowid; its INSTEAD OF triggers carry out the changes, however often a row
     // is matched.
     let view = td.kind == pgarbor_catalog::model::RelKind::View;
@@ -714,7 +735,7 @@ fn run_merge(
                         let new = dml_update::build_new_row(ex, td, target, u, &old, input_row)?;
                         if let Some(image) = crate::triggers::instead_of_row(ex.cx, td, Some(&old), Some(new))? {
                             crate::constraints::check_rls_wco(ex, td, &image, pgarbor_sql::ir::WcoKind::ViewCheck)?;
-                            count += 1;
+                            count[UPDATED] += 1;
                             ex.cx.stmt.rows_modified += 1;
                             if want_returning {
                                 kept.push(with_system(ex, ret_row(&image, &old, &image, input_row, "UPDATE", td.oid))?);
@@ -724,7 +745,7 @@ fn run_merge(
                     MergePlanActionKind::Delete if view => {
                         let old = view_row(input_row)?;
                         if crate::triggers::instead_of_row(ex.cx, td, Some(&old), None)?.is_some() {
-                            count += 1;
+                            count[DELETED] += 1;
                             ex.cx.stmt.rows_modified += 1;
                             if want_returning {
                                 kept.push(with_system(ex, ret_row(&old, &old, &nulls, input_row, "DELETE", td.oid))?);
@@ -755,7 +776,7 @@ fn run_merge(
                             touched.insert((member, rowid));
                             let wco = Some(pgarbor_sql::ir::WcoKind::RlsMergeUpdate);
                             if let Some((_, old, stored_in, new_row)) = crate::dml_inherit::update_locked_member(ex, td, target, u, input_row, &mtd, rowid, old, wco)? {
-                                count += 1;
+                                count[UPDATED] += 1;
                                 crate::triggers::record_change(ex.cx, td, TriggerEvent::Update, Some(&old), Some(&new_row));
                                 ex.rt.modified_rows.insert((member, rowid));
                                 if want_returning {
@@ -783,7 +804,7 @@ fn run_merge(
                         touched.insert((member, rowid));
                         crate::constraints::check_rls_wco(ex, td, &old, pgarbor_sql::ir::WcoKind::RlsMergeUpdate)?;
                         if let Some((stored, new_row)) = dml_update::update_locked(ex, td, target, u, input_row, rowid, old.clone(), "updated or deleted")? {
-                            count += 1;
+                            count[UPDATED] += 1;
                             crate::triggers::record_change(ex.cx, td, TriggerEvent::Update, Some(&stored), Some(&new_row));
                             ex.rt.modified_rows.insert((member, rowid));
                             if want_returning {
@@ -814,7 +835,7 @@ fn run_merge(
                             touched.insert((member, rowid));
                             let wco = Some(pgarbor_sql::ir::WcoKind::RlsMergeDelete);
                             if let Some((_, old)) = crate::dml_inherit::delete_locked_member(ex, td, &mtd, rowid, &old, wco)? {
-                                count += 1;
+                                count[DELETED] += 1;
                                 crate::triggers::record_change(ex.cx, td, TriggerEvent::Delete, Some(&old), None);
                                 ex.rt.modified_rows.insert((member, rowid));
                                 if want_returning {
@@ -839,7 +860,7 @@ fn run_merge(
                         touched.insert((member, rowid));
                         crate::constraints::check_rls_wco(ex, td, &existing, pgarbor_sql::ir::WcoKind::RlsMergeDelete)?;
                         if dml_delete::apply_delete(ex, td, rowid, &existing, "updated or deleted")? {
-                            count += 1;
+                            count[DELETED] += 1;
                             crate::triggers::record_change(ex.cx, td, TriggerEvent::Delete, Some(&existing), None);
                             ex.rt.modified_rows.insert((member, rowid));
                             if want_returning {
@@ -850,7 +871,7 @@ fn run_merge(
                     MergePlanActionKind::Insert { values, spec: ins } => {
                         let vals = eval::eval_exprs(ex, values, input_row)?;
                         if let Some(inserted) = dml_insert::insert_input_row(ex, td, ins, &vals, &mut conflict)? {
-                            count += 1;
+                            count[INSERTED] += 1;
                             crate::triggers::record_change(ex.cx, td, TriggerEvent::Insert, None, Some(&inserted.row));
                             if want_returning {
                                 kept.push(with_system(ex, ret_row(&inserted.row, &nulls, &inserted.row, input_row, "INSERT", inserted.table))?);
@@ -865,6 +886,7 @@ fn run_merge(
         // PG `ExecMerge`: after the target row's NOT MATCHED BY SOURCE action, the source row is
         // NOT MATCHED BY TARGET.
         if unjoined {
+            split += u64::from(both);
             let input_row = null_target(spec, rowid_slot, target_system, restarted.as_deref().unwrap_or(source_row))?;
             for a in spec.actions.iter().filter(|a| a.match_kind == MergeMatchKind::NotMatchedByTarget) {
                 if let Some(c) = &a.condition {
@@ -875,7 +897,7 @@ fn run_merge(
                 if let MergePlanActionKind::Insert { values, spec: ins } = &a.kind {
                     let vals = eval::eval_exprs(ex, values, &input_row)?;
                     if let Some(inserted) = dml_insert::insert_input_row(ex, td, ins, &vals, &mut conflict)? {
-                        count += 1;
+                        count[INSERTED] += 1;
                         crate::triggers::record_change(ex.cx, td, TriggerEvent::Insert, None, Some(&inserted.row));
                         if want_returning {
                             kept.push(with_system(ex, ret_row(&inserted.row, &nulls, &inserted.row, &input_row, "INSERT", inserted.table))?);
@@ -886,7 +908,7 @@ fn run_merge(
             }
         }
     }
-    Ok(count)
+    Ok((count, split))
 }
 
 /// What a MERGE action does with its target row after locking it (EvalPlanQual).

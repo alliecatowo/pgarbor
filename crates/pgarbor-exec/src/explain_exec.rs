@@ -109,8 +109,16 @@ fn explain_lines(cx: &mut ExecContext, stmt: &BoundStatement, opts: &ExplainOpti
     if explain_of_existing_relation(cx, stmt)? {
         return Ok(Vec::new());
     }
+    if opts.analyze && matches!(stmt, BoundStatement::CreateView(v) if v.spec.materialized) {
+        // ANALYZE runs the statement, which would fill the view: not modeled yet.
+        return Err(PgError::unimplemented("SQL-25", "EXPLAIN ANALYZE of CREATE MATERIALIZED VIEW"));
+    }
     // Step 2: plan the inner statement, timing the planner for EXPLAIN ANALYZE.
-    let planner = crate::spi::plan_options(cx);
+    let mut planner = crate::spi::plan_options(cx);
+    if let Some(cursor) = opts.cursor {
+        planner.cursor_fraction = crate::spi::cursor_fraction(cx)?;
+        planner.cursor_scroll = cursor.scroll;
+    }
     let t_plan = Instant::now();
     let plan = {
         // What the start of the plan leaves out is not shown, and takes no names.
@@ -155,16 +163,15 @@ fn explain_lines(cx: &mut ExecContext, stmt: &BoundStatement, opts: &ExplainOpti
         let checked = check_privileges_only(cx, &plan);
         cx.se.options.explain_only = false;
         checked?;
+        crate::runtime::lock_plan_tables(cx, &plan)?;
         pgarbor_plan::explain_plan(&plan, opts, &session)
     }
 }
 
 /// The permission checks of executor startup, which PostgreSQL also runs for a plan it only explains:
-/// view and relation privileges while the operators are built, then `EXECUTE` on every function the
-/// plan calls (execution itself checks those on first use).
+/// view and relation privileges while the operators are built, then `EXECUTE` on every function the plan calls.
 fn check_privileges_only(cx: &mut ExecContext, plan: &Plan) -> Result<()> {
-    open_plan(plan, cx)?;
-    crate::perm::require_plan_functions(&cx.se, plan)
+    open_plan(plan, cx).map(drop)
 }
 
 /// Step 1: only statements that read or write relation data can be explained (PG: every statement

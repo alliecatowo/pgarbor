@@ -57,3 +57,35 @@ fn repeatable_read_delete_sees_later_children() {
         assert_eq!(state(&mut b, "DELETE FROM p WHERE id = 1").as_deref(), Some(expected), "{action}");
     }
 }
+
+/// PG's `RI_FKey_check` reads the latest keys of a partitioned referenced table, so a parent
+/// committed after the transaction's snapshot counts (isolation/fk-snapshot).
+#[test]
+fn repeatable_read_insert_sees_a_later_partitioned_parent() {
+    let db = Database::in_memory().expect("database");
+    let mut a = db.session("main", SessionOptions::default()).expect("session a");
+    let mut b = db.session("main", SessionOptions::default()).expect("session b");
+    let setup = "CREATE TABLE p(id int primary key) PARTITION BY LIST (id); \
+                 CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1); CREATE TABLE c(r int REFERENCES p)";
+    assert_eq!(state(&mut a, setup), None);
+    assert_eq!(state(&mut b, "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM p"), None);
+    assert_eq!(state(&mut a, "INSERT INTO p VALUES (1)"), None);
+    assert_eq!(state(&mut b, "INSERT INTO c VALUES (1); COMMIT"), None);
+}
+
+/// The key a partition gets by ATTACH is validated over the rows it has, under the constraint's name.
+#[test]
+fn attach_partition_validates_the_cloned_key() {
+    let db = Database::in_memory().expect("database");
+    let mut a = db.session("main", SessionOptions::default()).expect("session a");
+    let setup = "CREATE TABLE p(id int primary key); \
+                 CREATE TABLE c(r int REFERENCES p) PARTITION BY LIST (r); \
+                 CREATE TABLE c1(r int); INSERT INTO c1 VALUES (1)";
+    assert_eq!(state(&mut a, setup), None);
+    let attach = "ALTER TABLE c ATTACH PARTITION c1 FOR VALUES IN (1)";
+    let error = a.simple_query(attach).err().expect("no parent");
+    assert_eq!(error.sqlstate.code(), "23503");
+    assert_eq!(error.message, "insert or update on table \"c1\" violates foreign key constraint \"c_r_fkey\"");
+    assert_eq!(state(&mut a, "INSERT INTO p VALUES (1)"), None);
+    assert_eq!(state(&mut a, attach), None);
+}

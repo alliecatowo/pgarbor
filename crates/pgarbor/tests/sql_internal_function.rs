@@ -89,3 +89,19 @@ fn internal_set_aliases_keep_polymorphic_signatures_and_stream_rows() {
     assert_eq!(rows(&mut s, "SELECT * FROM my_series(1, 1000000000) LIMIT 1"), vec![vec![Datum::Int4(1)]]);
     assert_eq!(rows(&mut s, "SELECT my_series(1, 1000000000) LIMIT 1"), vec![vec![Datum::Int4(1)]]);
 }
+
+/// As in PostgreSQL's isolation test `deadlock-parallel`: a builtin that returns `void` can be declared to return a
+/// number, which is then zero. The locks are the builtin's.
+#[test]
+fn a_void_builtin_can_be_declared_to_return_a_number() {
+    let (_db, mut s) = open();
+    execute(&mut s, "CREATE FUNCTION lock_excl(bigint) RETURNS int LANGUAGE internal STRICT AS 'pg_advisory_xact_lock_int8'");
+    execute(&mut s, "CREATE FUNCTION lock_off(bigint) RETURNS bool LANGUAGE internal STRICT AS 'pg_advisory_unlock_int8'");
+    execute(&mut s, "BEGIN");
+    assert_eq!(first(&mut s, "SELECT lock_excl(7), 1 - lock_excl(8)"), vec![Datum::Int4(0), Datum::Int4(1)]);
+    let held = "SELECT objid::int8 FROM pg_locks WHERE locktype = 'advisory' ORDER BY 1";
+    assert_eq!(rows(&mut s, held), vec![vec![Datum::Int8(7)], vec![Datum::Int8(8)]]);
+    execute(&mut s, "COMMIT");
+    assert!(rows(&mut s, held).is_empty());
+    assert_eq!(first(&mut s, "SELECT lock_off(7)"), vec![Datum::Bool(false)]);
+}

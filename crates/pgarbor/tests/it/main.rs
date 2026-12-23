@@ -239,3 +239,5 @@ mod barrier_views;
 mod pg_suite_plpgsql;
 mod publication_rights;
 mod sql_form_reading;
+mod cursor_execution;
+mod concurrent_ddl_visibility;

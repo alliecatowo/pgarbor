@@ -22,7 +22,7 @@ use std::ops::Bound;
 
 use pgarbor_common::{KvIter, KvRead, Result};
 
-use crate::after::check_no_pending_events;
+use crate::after::check_not_in_use;
 use crate::context::ExecContext;
 use crate::txn::{ExecCatalogStore, ExecTxn};
 
@@ -109,7 +109,7 @@ pub fn run_ddl<T>(
     }
     for f in &res.outcome.follow_ups {
         if let FollowUp::DropRelationData { relation } = f {
-            check_no_pending_events(cx, env.snapshot(), *relation, "DROP TABLE")?;
+            check_not_in_use(cx, env.snapshot(), *relation, "DROP TABLE")?;
         }
     }
     Ok((value, res.outcome))

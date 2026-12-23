@@ -60,7 +60,7 @@ pub fn open_srf_desc(
 
     if call.func >= crate::plfunc::FIRST_USER_OID {
         let f = crate::plfunc::lookup(&*ex.cx, call.func)?;
-        crate::perm::require_function_privilege(&ex.cx.se, &f)?;
+        crate::perm::require_call(&*ex.cx, &f)?;
         if f.language == crate::plfunc::LANG_INTERNAL && f.retset {
             if f.strict && args.iter().any(Datum::is_null) {
                 return Ok(values_iter(Vec::new()));

@@ -116,3 +116,21 @@ fn maintenance_needs_the_maintain_privilege() {
     let marked = "SELECT indrelid::regclass::text FROM pg_index WHERE indisclustered AND indrelid IN ('p1'::regclass, 'p2'::regclass)";
     assert_eq!(texts(&mut s, marked), ["p1"]);
 }
+
+/// SET ROLE and the other settings that name an object look it up in the catalog as it is now, not as this
+/// session's last statement saw it.
+#[test]
+fn a_setting_finds_what_another_session_just_created() {
+    let db = Database::in_memory().expect("database");
+    let (mut a, mut b) = (session(&db, "main"), session(&db, "main"));
+    rows(&mut b, "SELECT 1");
+    execute(&mut a, "CREATE ROLE later_role");
+    execute(&mut b, "SET ROLE later_role");
+    assert_eq!(texts(&mut b, "SELECT current_user::text"), ["later_role"]);
+    execute(&mut b, "RESET ROLE");
+    execute(&mut a, "CREATE TEXT SEARCH CONFIGURATION later_config (COPY = simple)");
+    execute(&mut b, "SET default_text_search_config = later_config");
+    execute(&mut a, "DROP ROLE later_role");
+    let e = b.simple_query("SET ROLE later_role").expect_err("dropped");
+    assert_eq!(e.message, "role \"later_role\" does not exist");
+}

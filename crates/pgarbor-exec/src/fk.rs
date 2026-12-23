@@ -434,7 +434,7 @@ fn holds_key(ex: &mut Executor, holders: &[Oid], fk_td: &TableDesc, fk: &FkDesc,
             })
             .map(|i| i.oid)
             .ok_or_else(|| PgError::internal(format!("relation {holder} lacks the referenced unique index")))?;
-        if referenced_row_exists(ex, &td, &there, &ref_types, &probe)? {
+        if referenced_row_exists(ex, &td, &there, &ref_types, &probe, false)? {
             return Ok(true);
         }
     }
@@ -833,14 +833,14 @@ fn find_referenced(ex: &mut Executor, fk: &FkDesc, ref_td: &TableDesc, ref_types
             let mut on_leaf = fk.clone();
             move_referenced_side(ex.cx.se.env.snapshot(), &mut on_leaf, leaf)?;
             let leaf_td = table_desc(&*ex.cx, leaf)?;
-            if referenced_row_exists(ex, &leaf_td, &on_leaf, ref_types, probe_ref)? {
+            if referenced_row_exists(ex, &leaf_td, &on_leaf, ref_types, probe_ref, true)? {
                 found = true;
                 break;
             }
         }
         found
     } else {
-        referenced_row_exists(ex, ref_td, fk, ref_types, probe_ref)?
+        referenced_row_exists(ex, ref_td, fk, ref_types, probe_ref, false)?
     })
 }
 
@@ -901,6 +901,7 @@ fn referenced_row_exists(
     fk: &FkDesc,
     ref_types: &[TypeId],
     probe_ref: &[Datum],
+    partitioned: bool,
 ) -> Result<bool> {
     let idx = ref_td.index(fk.ref_index).ok_or_else(|| {
         PgError::internal(format!("unique index {} of relation {} does not exist", fk.ref_index, ref_td.oid))
@@ -910,11 +911,19 @@ fn referenced_row_exists(
     let probe = reorder(probe_ref, &pos)?;
     // Under READ COMMITTED PG's check takes a new snapshot, so a parent committed during the
     // statement counts. A transaction snapshot stays as it is.
-    let found = if ex.txn().isolation().uses_statement_snapshot() {
+    // It does so too for a partitioned referenced table, whatever the isolation level
+    // (`RI_FKey_check` passes `detectNewRows`), to find the partitions' latest keys.
+    let renews = ex.txn().isolation().uses_statement_snapshot();
+    let found = if renews || partitioned {
         with_latest_read(ex, |ex| index_maint::lookup_unique(ex, idx, &probe))?
     } else {
         index_maint::lookup_unique(ex, idx, &probe)?
     };
+    if partitioned && !renews {
+        let Some(rowid) = found else { return Ok(false) };
+        let Some(img) = share_row(ex, ref_td, rowid, true)? else { return Ok(false) };
+        return key_matches(&ex.cx.se.env, &img, &fk.ref_cols, ref_types, probe_ref);
+    }
     Ok(match found {
         None => false,
         Some(rowid) => match rowstore::lock_row_for_select(ex, ref_td, rowid, LockMode::ForKeyShare, WaitPolicy::Block)

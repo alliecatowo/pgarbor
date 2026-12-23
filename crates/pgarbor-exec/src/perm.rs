@@ -260,8 +260,15 @@ pub(crate) fn require_function_privilege_as(
     Err(permission_denied_for(word, &f.name))
 }
 
-/// Require `EXECUTE` on the built-in routine `oid` for the current user. Nearly every built-in routine has the
-/// default ACL, which lets everyone call it.
+/// `EXECUTE` on user function `f`, which is about to run. PG checks the functions of a plan when it starts the plan,
+/// not again when a cursor runs on under another role.
+pub(crate) fn require_call(cx: &crate::context::ExecContext, f: &pgarbor_catalog::model::Function) -> Result<()> {
+    if cx.stmt.executable.contains(&f.oid) {
+        return Ok(());
+    }
+    require_function_privilege(&cx.se, f)
+}
+
 /// `EXECUTE` on every function `plan` calls, which PG checks when it starts the plan (`ExecInitFunc`),
 /// whether a row reaches the call or not.
 pub(crate) fn require_plan_functions(se: &SessionEnv, plan: &pgarbor_plan::plan::Plan) -> Result<()> {
@@ -279,6 +286,8 @@ pub(crate) fn require_plan_functions(se: &SessionEnv, plan: &pgarbor_plan::plan:
     Ok(())
 }
 
+/// Require `EXECUTE` on the built-in routine `oid` for the current user. Nearly every built-in routine has the
+/// default ACL, which lets everyone call it.
 pub(crate) fn require_builtin_privilege(se: &SessionEnv, oid: Oid) -> Result<()> {
     require_builtin_privilege_as(se, oid, se.env.current_user())
 }

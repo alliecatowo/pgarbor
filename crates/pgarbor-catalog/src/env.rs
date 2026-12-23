@@ -219,6 +219,17 @@ impl CatalogEnv {
     }
 
     /// The session's temporary namespace, when it has been created.
+    /// `tables` without the temporary tables of other sessions, which no statement reads through
+    /// their permanent parents (PG `RELATION_IS_OTHER_TEMP` in `expand_inherited_rtentry`).
+    pub fn without_other_temp(&self, mut tables: Vec<Oid>) -> Vec<Oid> {
+        let own = self.path.temp_namespace;
+        tables.retain(|oid| {
+            self.snapshot.relation(*oid).is_none_or(|r| {
+                r.persistence != crate::model::Persistence::Temp || Some(r.namespace) == own
+            })
+        });
+        tables
+    }
     pub fn existing_temp_namespace(&self) -> Option<Oid> {
         self.path.temp_namespace.filter(|t| self.snapshot.namespace(*t).is_some())
     }

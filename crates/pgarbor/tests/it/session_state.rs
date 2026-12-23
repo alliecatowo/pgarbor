@@ -127,3 +127,15 @@ fn execute_all(run: &mut impl FnMut(&str) -> Vec<String>, statements: &[&str]) {
         run(sql);
     }
 }
+
+/// EXPLAIN shows the plan of the query of a cursor without declaring it, in or out of a transaction block.
+#[test]
+fn explain_declare_shows_the_plan_of_the_query() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t (a int)");
+    let query = rows(&mut s, "EXPLAIN (COSTS OFF) SELECT row_number() OVER () FROM t WHERE a > 0");
+    let declared = rows(&mut s, "EXPLAIN (COSTS OFF) DECLARE c NO SCROLL CURSOR FOR SELECT row_number() OVER () FROM t WHERE a > 0");
+    assert_eq!(declared, query);
+    is_error(&mut s, "FETCH FROM c", "34000", "cursor \"c\" does not exist");
+}
