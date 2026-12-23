@@ -676,6 +676,11 @@ impl Txn {
         self.xid
     }
     /// PG clog lookup for `txid_status`: whether the transaction `id` was rolled back.
+    /// Whether a session or a prepared transaction is running under the id `id`.
+    pub fn is_running_xid(&self, id: u64) -> bool {
+        let sessions = self.engine.transaction_sessions();
+        sessions.iter().any(|s| s.activity().backend_xid.is_some_and(|x| x.0 == id))
+    }
     pub fn was_rolled_back(&self, id: u64) -> bool {
         self.engine.aborted.contains(id)
     }

@@ -554,8 +554,7 @@ impl Session {
             return Err(PgError::new(SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE, "prepared transactions are disabled")
                 .with_hint("Set \"max_prepared_transactions\" to a nonzero value."));
         }
-        let listen = self.listen.borrow();
-        if !listen.ops.is_empty() || !listen.notifies.is_empty() {
+        if self.listen.borrow().blocks_prepare() {
             return refuse("executed LISTEN, UNLISTEN, or NOTIFY");
         }
         Ok(())
