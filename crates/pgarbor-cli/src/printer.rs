@@ -927,7 +927,10 @@ pub fn unaligned_vertical(t: &Table, style: &Style) -> String {
 }
 
 /// Print a table the way psql's `printTable` does for the format and `\x` of `style`.
-pub fn print_table(t: &Table, style: &Style, columns: usize) -> Result<String, CliError> {
+pub fn print_table(table: &Table, style: &Style, columns: usize) -> Result<String, CliError> {
+    // Every format has its printer; the result is the text psql writes for the table.
+    let localized = style.numeric_locale.then(|| with_numeric_locale(table));
+    let t = localized.as_ref().unwrap_or(table);
     let expanded_on = style.expanded == Expanded::On;
     match style.format {
         Format::Aligned | Format::Wrapped => Ok(if expanded_on { aligned_vertical(t, style, columns) } else { aligned(t, style, columns) }),
@@ -935,10 +938,12 @@ pub fn print_table(t: &Table, style: &Style, columns: usize) -> Result<String, C
         Format::Csv => Ok(csv(t, style)),
         Format::Html => Ok(html(t, style)),
         Format::Asciidoc => Ok(asciidoc(t, style)),
+        Format::TroffMs if style.expanded == Expanded::On => Ok(troff_vertical(t, style)),
+        Format::TroffMs => Ok(troff_tabular(t, style)),
         Format::Latex if style.expanded == Expanded::On => Ok(latex_vertical(t, style)),
         Format::Latex => Ok(latex_tabular(t, style)),
+        Format::LatexLongtable if style.expanded == Expanded::On => Ok(latex_vertical(t, style)),
         Format::LatexLongtable => Ok(latex_longtable(t, style)),
-        other => Err(CliError::from(PgError::unimplemented("CLI-PSET-FORMAT", format!("format {}", format_name(other))))),
     }
 }
 
@@ -1459,4 +1464,160 @@ fn latex_vertical(t: &Table, style: &Style) -> String {
     out.push_str("\\end{tabular}\n\n\\noindent ");
     out.push('\n');
     out
+}
+
+/// psql `troff_ms_escaped_print`: a backslash is written `\(rs`.
+fn troff_escape(out: &mut String, input: &str) {
+    for c in input.chars() {
+        if c == '\\' {
+            out.push_str("\\(rs");
+        } else {
+            out.push(c);
+        }
+    }
+}
+
+/// psql `print_troff_ms_text`: a `tbl` table in `.TS`/`.TE`, cells separated by tabs.
+fn troff_tabular(t: &Table, style: &Style) -> String {
+    let border = style.border.min(2);
+    let null = style.null.as_str();
+    let ncol = t.headers.len();
+    let tuples_only = style.tuples_only;
+    let mut out = String::new();
+    if let Some(title) = style.title.as_deref().filter(|_| !tuples_only) {
+        out.push_str(".LP\n.DS C\n");
+        troff_escape(&mut out, title);
+        out.push_str("\n.DE\n");
+    }
+    out.push_str(".LP\n.TS\n");
+    out.push_str(if border == 2 { "center box;\n" } else { "center;\n" });
+    for i in 0..ncol {
+        out.push(if right_aligned(t, i) { 'r' } else { 'l' });
+        if border > 0 && i + 1 < ncol {
+            out.push_str(" | ");
+        }
+    }
+    out.push_str(".\n");
+    if !tuples_only {
+        for (i, header) in t.headers.iter().enumerate() {
+            if i > 0 {
+                out.push('\t');
+            }
+            out.push_str("\\fI");
+            troff_escape(&mut out, header);
+            out.push_str("\\fP");
+        }
+        out.push_str("\n_\n");
+    }
+    for row in &t.rows {
+        for i in 0..ncol {
+            troff_escape(&mut out, cell_text(row, i, null));
+            out.push(if i + 1 == ncol { '\n' } else { '\t' });
+        }
+    }
+    out.push_str(".TE\n.DS L\n");
+    if let Some(footer) = footer_line(t.rows.len(), style).filter(|_| !tuples_only) {
+        troff_escape(&mut out, &footer);
+        out.push('\n');
+    }
+    out.push_str(".DE\n");
+    out
+}
+
+/// psql `print_troff_ms_vertical`: the expanded layout, a two-column table per record.
+fn troff_vertical(t: &Table, style: &Style) -> String {
+    let border = style.border.min(2);
+    let null = style.null.as_str();
+    let ncol = t.headers.len();
+    let tuples_only = style.tuples_only;
+    let mut out = String::new();
+    if let Some(title) = style.title.as_deref().filter(|_| !tuples_only) {
+        out.push_str(".LP\n.DS C\n");
+        troff_escape(&mut out, title);
+        out.push_str("\n.DE\n");
+    }
+    out.push_str(".LP\n.TS\n");
+    out.push_str(if border == 2 { "center box;\n" } else { "center;\n" });
+    if tuples_only {
+        out.push_str("c l;\n");
+    }
+    // 0 none, 1 record header, 2 body: the format line is written when the format changes.
+    let mut current = 0u8;
+    let mut record = 1usize;
+    for row in &t.rows {
+        for i in 0..ncol {
+            if i == 0 {
+                if !tuples_only {
+                    if current != 1 {
+                        if border == 2 && record > 1 {
+                            out.push_str("_\n");
+                        }
+                        if current != 0 {
+                            out.push_str(".T&\n");
+                        }
+                        out.push_str("c s.\n");
+                        current = 1;
+                    }
+                    out.push_str(&format!("\\fIRecord {record}\\fP\n"));
+                    record += 1;
+                }
+                if border >= 1 {
+                    out.push_str("_\n");
+                }
+            }
+            if !tuples_only && current != 2 {
+                if current != 0 {
+                    out.push_str(".T&\n");
+                }
+                out.push_str(if border != 1 { "c l.\n" } else { "c | l.\n" });
+                current = 2;
+            }
+            troff_escape(&mut out, &t.headers[i]);
+            out.push('\t');
+            troff_escape(&mut out, cell_text(row, i, null));
+            out.push('\n');
+        }
+    }
+    out.push_str(".TE\n.DS L\n");
+    out.push_str(".DE\n");
+    out
+}
+
+/// psql `format_numeric_locale` with the C locale's separators (`,` for thousands, `.` for the
+/// decimal point, groups of three): a value made only of numeric characters gets its integer
+/// digits grouped from the left, the first group being the remainder of the digit count.
+fn format_numeric_locale(value: &str) -> String {
+    if !value.chars().all(|c| "0123456789+-.eE".contains(c)) {
+        return value.to_string();
+    }
+    let (sign, rest) = match value.as_bytes().first() {
+        Some(b'-') | Some(b'+') => value.split_at(1),
+        _ => ("", value),
+    };
+    let int_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+    let (digits, tail) = rest.split_at(int_len);
+    let mut out = String::from(sign);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (int_len - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out.push_str(tail);
+    out
+}
+
+/// The table with `\pset numericlocale` applied: numeric columns show grouped digits.
+fn with_numeric_locale(t: &Table) -> Table {
+    let mut localized = t.clone();
+    for row in localized.rows.iter_mut() {
+        for (i, cell) in row.iter_mut().enumerate() {
+            if right_aligned(t, i) {
+                if let Some(value) = cell {
+                    *value = format_numeric_locale(value);
+                }
+            }
+        }
+    }
+    localized
 }
