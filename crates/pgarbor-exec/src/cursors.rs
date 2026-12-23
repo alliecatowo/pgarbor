@@ -121,20 +121,22 @@ pub fn skip_rewritten(opened: &ReadView, positions: &mut CursorPositions, rows: 
     if positions.0.len() <= rows.len() {
         return;
     }
-    let mut i = fetched.min(rows.len());
-    let mut left = forward;
-    while i < rows.len() && left > 0 {
-        let rewritten = positions.0[i + 1]
+    let start = fetched.min(rows.len());
+    // Rows `start..kept` stay and `kept..next` go: they are removed at once, which moves the rest only once.
+    let (mut kept, mut next) = (start, start);
+    while next < rows.len() && kept - start < forward {
+        let rewritten = positions.0[next + 1]
             .iter()
             .any(|p| p.locked && p.rowid.is_some_and(|rowid| opened.written(&row_key(p.table, rowid))));
-        if rewritten {
-            rows.remove(i);
-            positions.0.remove(i + 1);
-        } else {
-            i += 1;
-            left -= 1;
+        if !rewritten {
+            rows.swap(kept, next);
+            positions.0.swap(kept + 1, next + 1);
+            kept += 1;
         }
+        next += 1;
     }
+    rows.drain(kept..next);
+    positions.0.drain(kept + 1..next + 1);
 }
 
 fn cursor_state(message: String) -> PgError {
