@@ -8,12 +8,22 @@
 //! transaction that writes and ends the version. A scan in physical order then merges two streams, both in
 //! slot order: the rows of the tree that are in place, and [`MovedRows`].
 //!
+//! A scan must not read ahead to the next row in place to learn that the next moved row comes first: after
+//! an UPDATE of every row there is none, and finding that out reads the whole table. So a version that is
+//! deleted or replaced leaves a record of its slot (`rowver::vacated_key`). Where every slot before a moved
+//! row is that of a moved row, was left, or is free, no row in place can come first. VACUUM turns the
+//! records into its list of free slots. A slot that none of these cover (a rolled back insert, a file of
+//! an older PGArbor) only makes the scan read on to the next row in place.
+//!
 //! Rows an older PGArbor updated have a slot but no mark. They stay where their row id is until they are
 //! written again.
 use std::collections::VecDeque;
 use std::ops::{Bound, Range};
 
-use pgarbor_common::rowver::{encode_free_slots, position_key, position_value, positions_key, split_position};
+use pgarbor_common::rowver::{
+    decode_free_slots, encode_free_slots, position_key, position_value, positions_key, split_position, split_vacated,
+    vacated_key,
+};
 use pgarbor_common::{Oid, Result, RowHeader};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::txn::TxnSnapshot;
@@ -23,6 +33,9 @@ use crate::context::ExecContext;
 use crate::rowstore::{row_key, SCAN_BATCH};
 use crate::runtime::Executor;
 use crate::txn::kv_scan_vec;
+
+/// Most records of left slots read at once.
+const VACATED_BATCH: usize = 16 * SCAN_BATCH;
 
 /// Row ids this close to each other are read with one range scan.
 const NEAR: u64 = 4;
@@ -67,6 +80,14 @@ pub(crate) fn read_range(
 /// The rows of one table that are out of place, by slot.
 #[derive(Debug, Default)]
 pub(crate) struct MovedRows {
+    /// No row in place that the scan has yet to return has a slot below this.
+    below: u64,
+    /// The list of free slots, once read.
+    free: Option<Vec<Range<u64>>>,
+    /// Slots that were left, from `below` on.
+    vacated: VecDeque<u64>,
+    /// How many of them to read next: more while they follow one another, so that a long run takes few reads.
+    reach: usize,
     /// Key of the last record read.
     last: Option<Vec<u8>>,
     buf: VecDeque<StoredRow>,
@@ -82,7 +103,49 @@ impl MovedRows {
     }
 
     pub(crate) fn pop(&mut self) -> Option<StoredRow> {
-        self.buf.pop_front()
+        let row = self.buf.pop_front()?;
+        self.passed(row.version.slot);
+        Some(row)
+    }
+
+    /// The scan has returned the row at `slot`.
+    pub(crate) fn passed(&mut self, slot: u64) {
+        self.below = self.below.max(slot.saturating_add(1));
+    }
+
+    /// Whether the records alone tell that no row in place has a slot below `to`.
+    pub(crate) fn none_in_place_below(&mut self, ex: &Executor, relid: Oid, query: bool, to: u64) -> Result<bool> {
+        if self.free.is_none() {
+            let key = positions_key(relid);
+            let stored = read_range(ex, query, Bound::Included(&key), Bound::Included(&key), 1)?;
+            self.free = Some(stored.first().map_or(Ok(Vec::new()), |(_, runs)| decode_free_slots(runs))?);
+        }
+        // Slots are numbered from 1.
+        self.below = self.below.max(1);
+        while self.below < to {
+            let free = self.free.as_deref().unwrap_or_default();
+            if let Some(run) = free.get(free.partition_point(|run| run.end <= self.below)).filter(|run| run.start <= self.below) {
+                self.below = run.end;
+                continue;
+            }
+            while self.vacated.front().is_some_and(|slot| *slot < self.below) {
+                self.vacated.pop_front();
+            }
+            if self.vacated.is_empty() {
+                ex.check_interrupts()?;
+                let (from, end) = (vacated_key(relid, self.below), vacated_key(relid, u64::MAX));
+                self.reach = (self.reach * 4).clamp(16, VACATED_BATCH);
+                for (key, _) in read_range(ex, query, Bound::Included(&from), Bound::Included(&end), self.reach)? {
+                    self.vacated.push_back(split_vacated(&key)?);
+                }
+            }
+            if self.vacated.front() != Some(&self.below) {
+                self.reach = 0;
+                return Ok(false);
+            }
+            self.below += 1;
+        }
+        Ok(true)
     }
 
     fn refill(&mut self, ex: &Executor, relid: Oid, query: bool) -> Result<()> {
@@ -148,16 +211,17 @@ pub(crate) fn place(cx: &mut ExecContext, relid: Oid, rowid: u64, version: &RowH
 
 /// The version was deleted or replaced: its place is empty.
 pub(crate) fn leave(cx: &mut ExecContext, relid: Oid, version: &RowHeader) -> Result<()> {
-    if !version.moved {
-        return Ok(());
+    if version.moved {
+        cx.txn.delete_fresh(&position_key(relid, version.slot))?;
     }
-    cx.txn.delete_fresh(&position_key(relid, version.slot))
+    cx.txn.put_fresh(&vacated_key(relid, version.slot), &[])
 }
 
 /// Forget the places of all rows of `relid`, whose storage is replaced. `latest`: also what other
 /// transactions committed since the statement's snapshot.
 pub(crate) fn forget(cx: &mut ExecContext, relid: Oid, latest: bool) -> Result<()> {
-    delete_range(cx, Bound::Included(positions_key(relid)), Bound::Included(position_key(relid, u64::MAX)), latest)
+    delete_range(cx, Bound::Included(positions_key(relid)), Bound::Included(position_key(relid, u64::MAX)), latest)?;
+    delete_range(cx, Bound::Included(vacated_key(relid, 0)), Bound::Included(vacated_key(relid, u64::MAX)), latest)
 }
 
 /// Delete the keys of a range in batches.
@@ -250,6 +314,10 @@ pub(crate) fn reuse(cx: &mut ExecContext, relid: Oid, free: &[Range<u64>]) -> Re
         cx.txn.put(&key, &encode_free_slots(free))?;
     } else if cx.txn.get(&key)?.is_some() {
         cx.txn.delete(&key)?;
+    }
+    // The list now says what their records said.
+    for run in free {
+        delete_range(cx, Bound::Included(vacated_key(relid, run.start)), Bound::Excluded(vacated_key(relid, run.end)), true)?;
     }
     cx.txn.free_slots(relid, free);
     Ok(())

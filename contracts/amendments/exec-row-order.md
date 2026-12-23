@@ -44,3 +44,14 @@ after the others, and that is where the next scan finds it. Rows stay keyed by r
   fillfactor below 100, or many updates that fill a page, the new version can be in another place, and a row that is
   too wide for the space VACUUM freed is put there all the same.
 - VACUUM frees no slot while any other session has a transaction open, even one without a snapshot.
+
+## Slots that were left
+
+A version that is deleted or replaced writes `"gap:" relid slot -> ""` in key space 3
+(`rowver::vacated_key`) in the same transaction. A sequential scan returns a moved row without reading on to
+the next row in place when every slot before it is that of a moved row, has such a record, or is in the list
+of free slots. So after an UPDATE of every row, `SELECT ... LIMIT 1` does not read the table's tree, and as
+in PostgreSQL it reads one dead space after another until VACUUM has run. VACUUM deletes the records of the
+slots it lists as free; TRUNCATE, rewrites and DROP delete all. The keys are not content
+(`is_version_key`). A slot without a record only makes the scan read on, so files of older builds need no
+change.
