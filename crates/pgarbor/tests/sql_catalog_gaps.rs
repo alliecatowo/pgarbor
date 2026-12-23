@@ -84,3 +84,25 @@ fn large_objects_move_to_and_from_server_files() {
     let err = s.simple_query("SELECT lo_import('/nonexistent/x')").unwrap_err();
     assert_eq!(err.sqlstate, pgarbor_common::SqlState::UNDEFINED_FILE);
 }
+
+#[cfg(unix)]
+#[test]
+fn server_files_never_overwrite_the_database_under_another_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = dir.path().join("x.pga");
+    let db = Database::create(&database, Default::default()).unwrap();
+    let mut s = session(&db, "main");
+    let link = dir.path().join("link");
+    std::fs::hard_link(&database, &link).unwrap();
+    execute(&mut s, "SELECT lo_from_bytea(9100, 'abc')");
+    let length = std::fs::metadata(&database).unwrap().len();
+    for sql in [format!("SELECT lo_export(9100, '{}')", link.display()), format!("COPY (SELECT 1) TO '{}'", link.display())] {
+        assert_eq!(s.simple_query(&sql).unwrap_err().sqlstate, pgarbor_common::SqlState::OBJECT_IN_USE, "{sql}");
+        assert_eq!(std::fs::metadata(&database).unwrap().len(), length);
+    }
+    // Another file is emptied before it is written.
+    let other = dir.path().join("other");
+    std::fs::write(&other, "something longer").unwrap();
+    execute(&mut s, &format!("SELECT lo_export(9100, '{}')", other.display()));
+    assert_eq!(std::fs::read(&other).unwrap(), b"abc");
+}

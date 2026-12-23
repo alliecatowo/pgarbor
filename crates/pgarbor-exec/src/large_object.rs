@@ -545,15 +545,42 @@ fn server_path(ex: &Executor, name: &str, action: &str) -> Result<PathBuf> {
 /// single file whose loss is the loss of the cluster, and truncating this one would be just that.
 fn create_server_file(ex: &Executor, name: &str) -> Result<std::fs::File> {
     let path = server_path(ex, name, "create")?;
-    if let (Some(database), Ok(target)) = (ex.cx.se.services.database_file(), path.canonicalize())
-        && database.canonicalize().is_ok_and(|database| database == target)
-    {
-        return Err(PgError::new(
+    match create_unless_database(&path, ex.cx.se.services.database_file().as_deref()) {
+        Ok(Some(file)) => Ok(file),
+        Ok(None) => Err(PgError::new(
             SqlState::OBJECT_IN_USE,
             format!("could not create server file \"{name}\": it is the open database"),
-        ));
+        )),
+        Err(e) => Err(file_error("create", name, &e)),
     }
-    std::fs::File::create(path).map_err(|e| file_error("create", name, &e))
+}
+
+/// [`std::fs::File::create`], or `None` when `path` is the file `database`, under whatever name. The file
+/// is opened as it is and emptied only once it is known to be another one.
+pub(crate) fn create_unless_database(path: &Path, database: Option<&Path>) -> std::io::Result<Option<std::fs::File>> {
+    let file = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(path)?;
+    let target = file.metadata()?;
+    if let Some(database) = database
+        && is_same_file(&target, path, database)
+    {
+        return Ok(None);
+    }
+    // Opening with truncation leaves devices and pipes alone; `set_len` would fail on them.
+    if target.is_file() {
+        file.set_len(0)?;
+    }
+    Ok(Some(file))
+}
+
+#[cfg(unix)]
+fn is_same_file(target: &std::fs::Metadata, _path: &Path, database: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(database).is_ok_and(|d| (d.dev(), d.ino()) == (target.dev(), target.ino()))
+}
+
+#[cfg(not(unix))]
+fn is_same_file(_target: &std::fs::Metadata, path: &Path, database: &Path) -> bool {
+    matches!((path.canonicalize(), database.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
 /// PG `errcode_for_file_access`, with the system's message without Rust's `(os error N)`.
