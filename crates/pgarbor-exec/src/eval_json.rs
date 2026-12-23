@@ -131,7 +131,8 @@ fn apply(
         let vars = Vars { named: vars.clone() };
         let zone = Zone { io: &ex.cx.se.io, use_tz: false };
         let evaluate = if e.op == SqlJsonOp::Exists { execute_exists } else { execute };
-        evaluate(path, Item::Json(Cow::Borrowed(context)), &vars, zone, !raise).and_then(|found| select(e, path.strict, found))
+        let encoding = ex.cx.se.io_ctx().env.database_text().encoding;
+        evaluate(path, Item::Json(Cow::Borrowed(context)), &vars, zone, encoding, !raise).and_then(|found| select(e, path.strict, found))
     };
     let result = match selected {
         Ok(Selected::Value(item)) => coerce_item(ex, e, item, row),
@@ -333,7 +334,8 @@ fn path_items(ex: &mut Executor, level: &JsonTableLevel, context: &Jsonb, vars: 
     let path = jsonpath::parse(&level.path)?;
     let vars = Vars { named: vars.clone() };
     let zone = Zone { io: &ex.cx.se.io, use_tz: false };
-    let found = execute(&path, Item::Json(Cow::Borrowed(context)), &vars, zone, !raise)?;
+    let encoding = ex.cx.se.io_ctx().env.database_text().encoding;
+    let found = execute(&path, Item::Json(Cow::Borrowed(context)), &vars, zone, encoding, !raise)?;
     if found.suppressed {
         return Ok(Vec::new());
     }

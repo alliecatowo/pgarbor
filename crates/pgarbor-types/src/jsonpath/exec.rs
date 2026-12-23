@@ -102,10 +102,10 @@ impl<'a> Item<'a> {
         }
     }
 
-    fn member(&self, key: &str) -> Option<Item<'a>> {
+    fn member(&self, encoding: i32, key: &str) -> Option<Item<'a>> {
         match self {
-            Item::Json(Cow::Borrowed(j)) => j.get_key(key).map(|v| Item::Json(Cow::Borrowed(v))),
-            Item::Json(Cow::Owned(j)) => j.get_key(key).map(|v| Item::owned(v.clone())),
+            Item::Json(Cow::Borrowed(j)) => j.get_key_in(encoding, key).map(|v| Item::Json(Cow::Borrowed(v))),
+            Item::Json(Cow::Owned(j)) => j.get_key_in(encoding, key).map(|v| Item::owned(v.clone())),
             Item::Datetime(_) => None,
         }
     }
@@ -180,6 +180,8 @@ struct Walker<'v, 'a> {
     root: Item<'a>,
     vars: &'v Vars<'a>,
     zone: Zone<'v>,
+    /// The database encoding: object keys are searched in its order.
+    encoding: i32,
     /// Inside `.**`, PG ignores structural errors even in strict mode.
     ignore_structural: bool,
     /// Size of the innermost subscripted array, for `last`.
@@ -472,7 +474,7 @@ impl<'v, 'a> Walker<'v, 'a> {
         let depth = depth + 1;
         match step {
             Step::Key(key) => match item.json() {
-                Some(Jsonb::Object(_)) => match item.member(key) {
+                Some(Jsonb::Object(_)) => match item.member(self.encoding, key) {
                     Some(v) => self.walk(rest, v, cur, out, depth)?,
                     None => self.structural(b"2203A", format!("JSON object does not contain key \"{key}\""))?,
                 },
@@ -878,22 +880,23 @@ pub struct Found<'a> {
 }
 
 /// Evaluate `path` against `root`. With `silent`, suppressible errors end the sequence quietly.
-pub fn execute<'a>(path: &JsonPath, root: Item<'a>, vars: &Vars<'a>, zone: Zone<'_>, silent: bool) -> Result<Found<'a>> {
-    evaluate(path, root, vars, zone, silent, false)
+pub fn execute<'a>(path: &JsonPath, root: Item<'a>, vars: &Vars<'a>, zone: Zone<'_>, encoding: i32, silent: bool) -> Result<Found<'a>> {
+    evaluate(path, root, vars, zone, encoding, silent, false)
 }
 
 /// Like [`execute`] for callers that only ask whether anything matches: lax mode stops at the
 /// first item, so nothing after it can raise. Strict mode still evaluates the whole path.
-pub fn execute_exists<'a>(path: &JsonPath, root: Item<'a>, vars: &Vars<'a>, zone: Zone<'_>, silent: bool) -> Result<Found<'a>> {
-    evaluate(path, root, vars, zone, silent, !path.strict)
+pub fn execute_exists<'a>(path: &JsonPath, root: Item<'a>, vars: &Vars<'a>, zone: Zone<'_>, encoding: i32, silent: bool) -> Result<Found<'a>> {
+    evaluate(path, root, vars, zone, encoding, silent, !path.strict)
 }
 
-fn evaluate<'a>(path: &JsonPath, root: Item<'a>, vars: &Vars<'a>, zone: Zone<'_>, silent: bool, first_only: bool) -> Result<Found<'a>> {
+fn evaluate<'a>(path: &JsonPath, root: Item<'a>, vars: &Vars<'a>, zone: Zone<'_>, encoding: i32, silent: bool, first_only: bool) -> Result<Found<'a>> {
     let mut walker = Walker {
         strict: path.strict,
         root: root.clone(),
         vars,
         zone,
+        encoding,
         ignore_structural: false,
         last: None,
         generated: vars.named.len() as i64,

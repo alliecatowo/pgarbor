@@ -1071,7 +1071,7 @@ fn set_path(encoding: i32, node: Jsonb, path: &[Option<&str>], level: usize, new
     let last = level + 1 == path.len();
     match node {
         Jsonb::Object(mut pairs) => {
-            match key_position(&pairs, elem) {
+            match key_position(encoding, &pairs, elem) {
                 Some(i) => {
                     if last {
                         match op {

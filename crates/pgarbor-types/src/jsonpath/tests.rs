@@ -14,6 +14,7 @@ fn run(doc: &str, path: &str) -> std::result::Result<Vec<String>, String> {
         Item::Json(Cow::Borrowed(&doc)),
         &Vars::default(),
         Zone { io: &io, use_tz: false },
+        crate::text::encoding::UTF8,
         false,
     )
     .map_err(|e| e.message)?;
@@ -122,7 +123,7 @@ fn lax_existence_checks_stop_at_the_first_item() {
         let vars = Vars::default();
         let io = IoConfig::default();
         let zone = Zone { io: &io, use_tz: false };
-        super::exec::execute_exists(&path, Item::owned(doc), &vars, zone, false).ok().map(|f| !f.items.is_empty())
+        super::exec::execute_exists(&path, Item::owned(doc), &vars, zone, crate::text::encoding::UTF8, false).ok().map(|f| !f.items.is_empty())
     };
     assert_eq!(exists(r#"[1, "x"]"#, "$[*].abs()"), Some(true));
     assert_eq!(exists(r#"[1, "x"]"#, "-$[*]"), Some(true));

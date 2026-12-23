@@ -377,7 +377,8 @@ pub fn eval_subscript(ex: &mut Executor, s: &SubscriptExpr, result_type: TypeId,
             let key = item.lower.as_ref().ok_or_else(|| PgError::internal("jsonb subscript without a key"))?;
             keys.push(eval(ex, key, row)?);
         }
-        return pgarbor_types::json::ops::jsonb_subscript(j, &keys);
+        let encoding = ex.cx.se.io_ctx().env.database_text().encoding;
+        return pgarbor_types::json::ops::jsonb_subscript(encoding, j, &keys);
     }
     // Every subscript is evaluated, even after one that is NULL.
     let mut subs: Vec<Option<Subscript>> = Vec::with_capacity(s.subscripts.len());
