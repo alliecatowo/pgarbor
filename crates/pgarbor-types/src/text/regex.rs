@@ -43,6 +43,7 @@
 //!   (a combination that is otherwise meaningless). See `contract_breaks` in the lease report.
 //! - Backtracking is bounded by a step budget; exhaustion raises 2201B
 //!   `regular expression failed: regular expression is too complex`.
+use crate::text::encoding::{server_bytes, SQL_ASCII, UTF8};
 use crate::array::Array;
 use crate::catalog_data::BuiltinProc;
 use crate::context::FuncCtx;
@@ -69,6 +70,8 @@ pub struct RegexFlags {
     pub basic: bool,
     /// Character classes and case of the collation the expression runs under.
     pub ctype: Ctype,
+    /// The single-byte encoding of the database, whose bytes order the ranges of a bracket expression.
+    pub byte_order: Option<i32>,
 }
 
 /// A compiled regular expression. Opaque: the private fields belong to lease TYP-17.
@@ -211,6 +214,8 @@ fn flag_bits(f: &RegexFlags) -> u16 {
         | (f.literal as u16) << 6
         | (f.basic as u16) << 7
         | (f.ctype as u16) << 8
+        // Encodings are numbered below 64.
+        | (f.byte_order.map_or(0, |e| e as u16 + 1)) << 10
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -280,11 +285,21 @@ struct CharSet {
     neg: bool,
     ranges: Vec<(char, char)>,
     classes: Vec<(Class, bool)>,
+    byte_order: Option<i32>,
+}
+
+/// The number PostgreSQL orders `c` by (`pg_wchar`): its byte in a single-byte database, else its code point.
+fn range_rank(c: char, byte_order: Option<i32>) -> u32 {
+    let byte = byte_order.filter(|_| !c.is_ascii()).and_then(|encoding| {
+        server_bytes(encoding, c.encode_utf8(&mut [0; 4])).first().copied()
+    });
+    byte.map_or(u32::from(c), u32::from)
 }
 
 impl CharSet {
     fn has(&self, c: char, ctype: Ctype) -> bool {
-        self.ranges.iter().any(|&(a, b)| a <= c && c <= b)
+        let rank = |c| range_rank(c, self.byte_order);
+        self.ranges.iter().any(|&(a, b)| (rank(a)..=rank(b)).contains(&rank(c)))
             || self.classes.iter().any(|&(cl, neg)| class_has(cl, c, ctype) != neg)
     }
     fn matches(&self, c: char, ctype: Ctype, icase: bool, nlstop: bool) -> bool {
@@ -365,6 +380,7 @@ struct Parser {
     defined: Vec<bool>,
     /// Groups the parser is inside of.
     depth: usize,
+    byte_order: Option<i32>,
 }
 
 /// PG 18.6 stops at this many nested groups, when its regex compiler has used `max_stack_depth`.
@@ -589,7 +605,7 @@ impl Parser {
                         match self.lexescape(false)? {
                             Esc::Ch(c) => atom = Node::Char(c),
                             Esc::Cls(cl, neg) => {
-                                atom = Node::Set(Arc::new(CharSet { neg: false, ranges: Vec::new(), classes: vec![(cl, neg)] }))
+                                atom = Node::Set(Arc::new(CharSet { neg: false, ranges: Vec::new(), classes: vec![(cl, neg)], byte_order: None }))
                             }
                             Esc::Assert(k) => return Ok(Some(Node::Assert(k))),
                             Esc::Backref(k) => atom = self.check_backref(k, look)?,
@@ -984,7 +1000,7 @@ impl Parser {
         } else {
             false
         };
-        let mut set = CharSet { neg, ranges: Vec::new(), classes: Vec::new() };
+        let mut set = CharSet { neg, ranges: Vec::new(), classes: Vec::new(), byte_order: self.byte_order };
         let mut first = true;
         loop {
             let c = self.peek().ok_or(E_BRACK)?;
@@ -1082,7 +1098,7 @@ impl Parser {
                     }
                     other => other,
                 };
-                if start > end {
+                if range_rank(start, self.byte_order) > range_rank(end, self.byte_order) {
                     return Err(E_ERANGE);
                 }
                 set.ranges.push((start, end));
@@ -1467,7 +1483,7 @@ fn build(pattern: &str, flags: RegexFlags) -> PResult<Program> {
             }
         }
     }
-    let mut p = Parser { c, i, flavor, expanded, nopen: 0, defined: vec![true], depth: 0 };
+    let mut p = Parser { c, i, flavor, expanded, nopen: 0, defined: vec![true], depth: 0, byte_order: flags.byte_order };
     let node = p.parse_alt(false, false)?;
     if !p.eof() {
         // Only reachable through an unmatched close in BRE/ARE contexts already reported above.
@@ -1939,12 +1955,16 @@ fn int(d: &Datum) -> Result<i32> {
     }
 }
 
+fn byte_order(ctx: &FuncCtx) -> Option<i32> {
+    Some(ctx.env.database_text().encoding).filter(|e| !matches!(*e, UTF8 | SQL_ASCII))
+}
+
 fn opt_flags(d: Option<&Datum>, ctx: &FuncCtx) -> Result<RegexFlags> {
     let flags = match d {
         Some(x) => parse_flags(txt(x)?)?,
         None => parse_flags("")?,
     };
-    Ok(RegexFlags { ctype: ctx.ctype(), ..flags })
+    Ok(RegexFlags { ctype: ctx.ctype(), byte_order: byte_order(ctx), ..flags })
 }
 
 fn no_global(f: &RegexFlags, fname: &str, hint: bool) -> Result<()> {
@@ -1969,7 +1989,7 @@ fn positive(name: &str, v: i32) -> Result<()> {
 }
 
 fn plain_flags(icase: bool, ctx: &FuncCtx) -> RegexFlags {
-    RegexFlags { case_insensitive: icase, ctype: ctx.ctype(), ..RegexFlags::default() }
+    RegexFlags { case_insensitive: icase, ctype: ctx.ctype(), byte_order: byte_order(ctx), ..RegexFlags::default() }
 }
 
 fn regex_op(args: &[Datum], ctx: &FuncCtx, icase: bool, negate: bool) -> Result<Datum> {
@@ -2389,7 +2409,7 @@ fn regexp_replace(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
                     ));
                 }
             }
-            let flags = RegexFlags { ctype: ctx.ctype(), ..parse_flags(opt)? };
+            let flags = RegexFlags { ctype: ctx.ctype(), byte_order: byte_order(ctx), ..parse_flags(opt)? };
             Ok(Datum::Text(replace_core(s, p, r, flags, 0, if flags.global { 0 } else { 1 })?))
         }
         _ => {
