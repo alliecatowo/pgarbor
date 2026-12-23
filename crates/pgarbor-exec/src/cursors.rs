@@ -113,15 +113,17 @@ pub fn current_row(ex: &mut Executor, args: &[BoundExpr]) -> Result<Option<u64>>
 
 /// PostgreSQL locks a `FOR UPDATE`/`FOR SHARE` cursor's rows as it fetches them, and passes over a
 /// row the cursor's own transaction has updated or deleted since the cursor opened
-/// (`heap_lock_tuple` reports `TM_SelfModified`). Drop such rows among those not fetched yet;
-/// `fetched` counts the rows already passed.
-pub fn skip_rewritten(opened: &ReadView, positions: &mut CursorPositions, rows: &mut Vec<Vec<Datum>>, fetched: usize) {
+/// (`heap_lock_tuple` reports `TM_SelfModified`). Drop such rows as the cursor reaches them: it moves
+/// `forward` rows past the `fetched` it has passed. A row it has not reached stays, as a rollback to a
+/// savepoint may restore it.
+pub fn skip_rewritten(opened: &ReadView, positions: &mut CursorPositions, rows: &mut Vec<Vec<Datum>>, fetched: usize, forward: usize) {
     // Entry 0 of the positions precedes the first row; entry `i + 1` belongs to `rows[i]`.
     if positions.0.len() <= rows.len() {
         return;
     }
     let mut i = fetched.min(rows.len());
-    while i < rows.len() {
+    let mut left = forward;
+    while i < rows.len() && left > 0 {
         let rewritten = positions.0[i + 1]
             .iter()
             .any(|p| p.locked && p.rowid.is_some_and(|rowid| opened.written(&row_key(p.table, rowid))));
@@ -130,6 +132,7 @@ pub fn skip_rewritten(opened: &ReadView, positions: &mut CursorPositions, rows: 
             positions.0.remove(i + 1);
         } else {
             i += 1;
+            left -= 1;
         }
     }
 }
@@ -267,7 +270,13 @@ impl Portal {
         let mut out: Option<Vec<Vec<Datum>>> = if fetch_rows { Some(Vec::new()) } else { None };
         let mut none: Option<Vec<Vec<Datum>>> = None;
         if let Some(opened) = &self.opened {
-            skip_rewritten(opened, Rc::make_mut(&mut self.positions), &mut self.rows, self.cur);
+            let forward = match dir {
+                Direction::Forward | Direction::Relative => count,
+                Direction::Backward => count.saturating_neg(),
+                Direction::Absolute => count.saturating_sub(i64::try_from(self.cur).unwrap_or(i64::MAX)),
+            };
+            let forward = usize::try_from(forward.max(0)).unwrap_or(usize::MAX);
+            skip_rewritten(opened, Rc::make_mut(&mut self.positions), &mut self.rows, self.cur, forward);
         }
         let mut dir = dir;
         let mut count = count;

@@ -817,12 +817,17 @@ impl PortalStore {
 
 impl SqlCursor {
     fn read(&mut self, direction: Direction, moving: bool) -> Result<StatementResult> {
+        let old = self.position;
         if let Some(opened) = &self.opened {
-            let fetched = usize::try_from(self.position).unwrap_or(0);
-            pgarbor_exec::cursors::skip_rewritten(opened, &mut self.place.positions.borrow_mut(), &mut self.rows, fetched);
+            let forward = match direction {
+                Direction::Scan(n) | Direction::Relative(n) => n,
+                Direction::Absolute(n) => n.saturating_sub(old),
+            };
+            let (fetched, forward) = (usize::try_from(old).unwrap_or(0), usize::try_from(forward).unwrap_or(0));
+            let mut positions = self.place.positions.borrow_mut();
+            pgarbor_exec::cursors::skip_rewritten(opened, &mut positions, &mut self.rows, fetched, forward);
         }
         let end = self.rows.len() as i64 + 1;
-        let old = self.position;
         let (target, scan) = match direction {
             Direction::Scan(n) => (old.saturating_add(n), n != 0),
             Direction::Relative(n) => (old.saturating_add(n), false),
