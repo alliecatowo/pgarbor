@@ -34,7 +34,8 @@ pub(super) fn is_ext_statement(tokens: &[TokenWithSpan]) -> bool {
     let h = heads(tokens);
     let at = |i: usize, w: &str| h.get(i).is_some_and(|x| x == w);
     let verb = at(0, "CREATE") || at(0, "ALTER") || at(0, "DROP");
-    if verb && at(1, "TEXT") && at(2, "SEARCH") && (at(3, "CONFIGURATION") || at(3, "DICTIONARY")) {
+    if verb && at(1, "TEXT") && at(2, "SEARCH") && (at(3, "CONFIGURATION") || at(3, "DICTIONARY") || (at(0, "DROP") && (at(3, "PARSER") || at(3, "TEMPLATE"))))
+    {
         return true;
     }
     if verb && (at(1, "OPERATOR") || at(1, "AGGREGATE") || at(1, "COLLATION") || at(1, "CONVERSION") || at(1, "EXTENSION"))
@@ -266,6 +267,20 @@ pub(super) fn parse(cx: &mut Cx<'_>) -> Result<ExtStmt> {
         let stmt = parse_ts_dictionary(cx, at(0, "CREATE"), at(0, "DROP"))?;
         cx.finish()?;
         return Ok(stmt);
+    }
+    if at(0, "DROP") && at(1, "TEXT") && at(2, "SEARCH") && (at(3, "PARSER") || at(3, "TEMPLATE")) {
+        for word in ["DROP", "TEXT", "SEARCH"] {
+            cx.expect_word(word)?;
+        }
+        let template = !cx.word("PARSER");
+        if template {
+            cx.expect_word("TEMPLATE")?;
+        }
+        let if_exists = parse_if_exists(cx)?;
+        let names = cx.comma_list(|cx| cx.object_name())?;
+        parse_drop_behavior(cx);
+        cx.finish()?;
+        return Ok(ExtStmt::DropTsParsers { template, names, if_exists });
     }
     if at(0, "CREATE") && at(1, "ACCESS") && at(2, "METHOD") {
         let stmt = parse_create_access_method(cx)?;

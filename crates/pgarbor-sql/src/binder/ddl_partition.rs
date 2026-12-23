@@ -25,7 +25,7 @@ use sqlparser::ast::{
     PartitionBoundValue,
 };
 
-use super::inline_volatility::inlined_volatility;
+use super::inline_volatility::{inlined_volatility, inlines_to_const};
 use super::coerce::coerce_assignment;
 use super::context::{Binder, BoundArg, ExprCtx};
 use super::ddl_index::{resolve_table_opclass, IndexAm};
@@ -99,6 +99,10 @@ fn open_parent<'r>(env: &'r CatalogEnv, qn: &QualName) -> Result<&'r Relation> {
 /// Resolve `INHERITS` parents and the `PARTITION OF` parent.
 pub(super) fn bind_hierarchy<'r>(b: &mut Binder<'r>, ct: &CreateTable) -> Result<Hierarchy<'r>> {
     let env = b.env;
+    // parse_utilcmd.c runs this check before any parent is looked up.
+    if ct.partition_by.is_some() && ct.partition_of.is_none() && ct.inherits.as_ref().is_some_and(|n| !n.is_empty()) {
+        return Err(PgError::new(SqlState::INVALID_OBJECT_DEFINITION, "cannot create partitioned table as inheritance child"));
+    }
     let mut inherits = Vec::new();
     if let Some(names) = &ct.inherits {
         for name in names {
@@ -246,16 +250,21 @@ pub(super) fn bind_partition_by(
                 _ => break,
             }
         }
-        let mut item = if let Expr::Identifier(id) = inner {
-            let name = b.ident(id);
+        // A parenthesized name that is no column is an expression: the table's whole row, say.
+        let mut refs: Vec<i16> = Vec::new();
+        let column_name = match inner {
+            Expr::Identifier(id) => {
+                let name = b.ident(id);
+                (!parenthesized || scope.iter().any(|(n, _)| n == &name) || is_system_column_name(&name)).then_some(name)
+            }
+            _ => None,
+        };
+        let mut item = if let Some(name) = column_name {
             if is_system_column_name(&name) {
                 if parenthesized {
                     return Err(invalid("partition key expressions cannot contain system column references".into()));
                 }
                 return Err(at(invalid(format!("cannot use system column \"{name}\" in partition key")), pos));
-            }
-            if parenthesized && !scope.iter().any(|(n, _)| n == &name) {
-                return Err(diag::undefined_column(None, &name, None));
             }
             if !scope.iter().any(|(n, _)| n == &name) {
                 return Err(at(
@@ -285,11 +294,24 @@ pub(super) fn bind_partition_by(
                 Expr::Collate { expr, .. } => expr,
                 _ => a,
             };
-            bind_partition_expr(b, key, i + 1, scope, &collation_of).map_err(|mut e| {
+            bind_partition_expr(b, key, i + 1, scope, &collation_of, &mut refs).map_err(|mut e| {
                 e.position = None;
                 e
             })?
         };
+        // A whole-row reference (attribute 0) reads every column.
+        let generated = columns.iter().find(|c| {
+            c.generated.is_some()
+                && (refs.contains(&0)
+                    || refs.iter().any(|a| scope_name(scope, *a) == Some(c.name.as_str())))
+        });
+        if let Some(c) = generated {
+            return Err(at(
+                invalid("cannot use generated column in partition key".into())
+                    .with_detail(format!("Column \"{}\" is a generated column.", c.name)),
+                pos,
+            ));
+        }
         let key_type = item.expr_type.or_else(|| {
             item.column.as_ref().and_then(|c| scope.iter().find(|(n, _)| n == c)).map(|(_, t)| *t)
         });
@@ -302,14 +324,15 @@ pub(super) fn bind_partition_by(
             let opclass = resolve_table_opclass(b, name, ty, IndexAm::builtin(method)).map_err(|e| {
                 if e.sqlstate == SqlState::FEATURE_NOT_SUPPORTED { at(unsupported(), pos) } else { e }
             })?;
-            if !partition::supports_opclass(b.env, ty, opclass, method) {
+            // A hash class without the function it needs is refused when a partition or a row first asks for it.
+            if method == IndexMethod::Btree && !partition::supports_opclass(b.env, ty, opclass, method) {
                 return Err(at(unsupported(), pos));
             }
             item.opclass = Some(opclass);
         } else if let Some(ty) = key_type {
             // The default class may be a user class with an order (or hash) of its own.
             let default = pgarbor_catalog::index_am::default_opclass(b.env, ty.oid, method);
-            if default.is_some_and(|class| !partition::supports_opclass(b.env, ty.oid, class, method)) {
+            if method == IndexMethod::Btree && default.is_some_and(|class| !partition::supports_opclass(b.env, ty.oid, class, method)) {
                 return Err(at(PgError::unimplemented("SQL-30", "a partition key with this operator class"), pos));
             }
         }
@@ -349,6 +372,7 @@ fn bind_partition_expr(
     number: usize,
     scope: &[(String, TypeId)],
     collation_of: &dyn Fn(i16) -> Option<Oid>,
+    refs: &mut Vec<i16>,
 ) -> Result<PartitionKeyItemSpec> {
     let invalid = |msg: &str| PgError::new(SqlState::INVALID_OBJECT_DEFINITION, msg);
     let names = |attnum: i16| scope_name(scope, attnum).map(str::to_string);
@@ -357,6 +381,9 @@ fn bind_partition_expr(
     if bound.any(&mut |x| matches!(&x.kind, ExprKind::Column(c) if c.levels_up == 0 && c.attnum < 0)) {
         return Err(invalid("partition key expressions cannot contain system column references"));
     }
+    let mut columns = Vec::new();
+    bound.collect_columns(0, &mut columns);
+    refs.extend(columns.iter().map(|c| c.attnum));
     let table = Some(pgarbor_catalog::ddl::spec::SELF_REL);
     // A collated column is a column key carrying that collation (PG strips top-level CollateExprs).
     let (mut inner, mut collation) = (&bound, None);
@@ -374,7 +401,7 @@ fn bind_partition_expr(
     if inlined_volatility(b, &bound)? != Volatility::Immutable {
         return Err(invalid("functions in partition key expression must be marked IMMUTABLE"));
     }
-    if matches!(inner.kind, ExprKind::Const(_)) {
+    if inlines_to_const(b, inner)? {
         return Err(invalid("cannot use constant expression as partition key"));
     }
     if collation.is_none() {
@@ -478,6 +505,9 @@ pub(super) fn bind_partition_bound(b: &mut Binder, parent: &Relation, fv: &ForVa
     let types = partition::key_types(parent);
     let names = partition::key_names(b.env, parent);
     let strategy = key.strategy;
+    if strategy == b'h' {
+        partition::hash_procs(b.env, parent)?;
+    }
     let bound = match fv {
         ForValues::Default => {
             if strategy == b'h' {
@@ -490,7 +520,7 @@ pub(super) fn bind_partition_bound(b: &mut Binder, parent: &Relation, fv: &ForVa
         }
         ForValues::With { modulus, remainder } => {
             if strategy != b'h' {
-                return Err(wrong_strategy(strategy));
+                return Err(diag::with_position(wrong_strategy(strategy), positions.spec));
             }
             if *modulus == 0 || *modulus > i32::MAX as u64 {
                 return Err(PgError::new(
@@ -508,7 +538,7 @@ pub(super) fn bind_partition_bound(b: &mut Binder, parent: &Relation, fv: &ForVa
         }
         ForValues::In(values) => {
             if strategy != b'l' {
-                return Err(wrong_strategy(strategy));
+                return Err(diag::with_position(wrong_strategy(strategy), positions.spec));
             }
             let ty = types.first().copied().unwrap_or(TypeId::TEXT);
             let name = names.first().cloned().unwrap_or_default();
@@ -526,7 +556,7 @@ pub(super) fn bind_partition_bound(b: &mut Binder, parent: &Relation, fv: &ForVa
         }
         ForValues::From { from, to } => {
             if strategy != b'r' {
-                return Err(wrong_strategy(strategy));
+                return Err(diag::with_position(wrong_strategy(strategy), positions.spec));
             }
             if from.len() != types.len() {
                 return Err(PgError::new(

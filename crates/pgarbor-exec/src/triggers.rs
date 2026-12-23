@@ -367,8 +367,16 @@ fn run_before_row(
                 }
                 // PL/pgSQL hands each BEFORE UPDATE trigger a NEW without generated values
                 // (`plpgsql_exec_trigger`); an INSERT carries over what the previous one assigned.
+                // What a trigger assigned to a virtual column is dropped at once
+                // (`check_modified_virtual_generated`).
                 if event == TriggerEvent::Update {
                     clear_generated(td, &mut row);
+                } else {
+                    for (slot, col) in row.iter_mut().zip(&td.cols) {
+                        if col.generated == Some(GeneratedKind::Virtual) {
+                            *slot = Datum::Null;
+                        }
+                    }
                 }
             }
             Some(_) => {}

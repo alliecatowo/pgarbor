@@ -63,20 +63,8 @@ impl<'a> CatalogTxn<'a> {
     /// USAGE on a type for the current user (42501 `permission denied for type t`). Arrays go by their element
     /// type, which the message then names (PG `aclcheck_error_type`).
     pub(crate) fn require_type_usage(&mut self, oid: Oid) -> Result<()> {
-        let snap = self.snapshot()?;
-        let Some((owner, acl)) = snap.type_owner_acl(snap.privilege_type(oid)) else { return Ok(()) };
-        // The default ACL lets everyone use the type.
-        if acl.is_none() {
-            return Ok(());
-        }
-        let shown = match snap.user_type(oid) {
-            Some(UserTypeRef::TypeArray(element)) => element,
-            Some(UserTypeRef::RowTypeArray(_)) => snap.privilege_type(oid),
-            None if pgarbor_types::catalog_data::builtin_type(oid).is_some_and(|t| t.category == b'A') => snap.privilege_type(oid),
-            _ => oid,
-        };
-        let name = pgarbor_types::names::display_name(&self.env()?, shown);
-        self.require_acl(&snap, AclObject::Type, owner, acl, acl_mode::USAGE, &name)
+        let env = self.env()?;
+        env.require_type_usage(oid, &env)
     }
 
     /// EXECUTE on a function for the current user (42501 `permission denied for function f`).

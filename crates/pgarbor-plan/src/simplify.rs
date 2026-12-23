@@ -704,9 +704,37 @@ fn rewrite(e: BoundExpr) -> BoundExpr {
             }
         }
         ExprKind::Cast(c) => rewrite_cast(*c, ty),
+        ExprKind::Op(o) => truth_comparison(*o).unwrap_or_else(|o| BoundExpr { kind: ExprKind::Op(Box::new(o)), ty, collation }),
         kind => BoundExpr { kind, ty, collation },
     }
 }
+
+/// `x = true`, `x <> false` as `x`, and `x = false`, `x <> true` as `NOT x` (PG `simplify_boolean_equality`).
+fn truth_comparison(mut o: OpExpr) -> std::result::Result<BoundExpr, OpExpr> {
+    let equal = match o.op.op {
+        BOOL_EQUAL => true,
+        BOOL_NOT_EQUAL => false,
+        _ => return Err(o),
+    };
+    let constant = |e: &BoundExpr| match e.as_const() {
+        Some(Datum::Bool(b)) => Some(*b),
+        _ => None,
+    };
+    let (at, truth) = match o.args.as_slice() {
+        [left, right] => match (constant(left), constant(right)) {
+            (Some(truth), _) => (1, truth),
+            (None, Some(truth)) => (0, truth),
+            (None, None) => return Err(o),
+        },
+        _ => return Err(o),
+    };
+    let tested = o.args.swap_remove(at);
+    Ok(if truth == equal { tested } else { negate(tested) })
+}
+
+/// `boolean = boolean` and `boolean <> boolean`.
+const BOOL_EQUAL: Oid = 91;
+const BOOL_NOT_EQUAL: Oid = 85;
 
 /// AND (`is_and`) or OR of `args`: flatten same-operator children, absorb constants.
 fn simplify_bool(args: Vec<BoundExpr>, ty: TypeId, is_and: bool) -> BoundExpr {
@@ -877,7 +905,17 @@ fn negated_op(op: &OpRef, left: Oid, right: Option<Oid>) -> Option<OpRef> {
 /// Cast cleanup for a node whose children are already simplified: identity casts disappear and a
 /// relabel over a relabel is collapsed into one cast from the innermost operand.
 fn rewrite_cast(c: CastExpr, ty: TypeId) -> BoundExpr {
-    let CastExpr { arg, plan, form } = c;
+    let CastExpr { mut arg, mut plan, form } = c;
+    // PG converts a row type to another directly, whatever row types it passed through on the way.
+    let converts = |p: &CastPlan| p.from.oid != pgarbor_types::oids::RECORD && matches!(p.steps.as_slice(), [CastStep::RecordCoerce { .. }]);
+    while converts(&plan) && matches!(&arg.kind, ExprKind::Cast(inner) if converts(&inner.plan)) {
+        let BoundExpr { kind, ty: aty, collation } = arg;
+        arg = match kind {
+            ExprKind::Cast(inner) => inner.arg,
+            other => BoundExpr { kind: other, ty: aty, collation },
+        };
+        plan.from = arg.ty;
+    }
     if !plan.is_noop() {
         return BoundExpr { kind: ExprKind::Cast(Box::new(CastExpr { arg, plan, form })), ty, collation: 0 };
     }
@@ -1045,6 +1083,7 @@ mod tests {
                 sql_normalize: false,
                 sql_at_time_zone: false,
                 sql_at_local: false,
+                identity_next: false,
                 input_collation: 0,
                 packed_arg: false,
             })),

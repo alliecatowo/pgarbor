@@ -6,6 +6,7 @@
 
 use super::common::is_system_column_name;
 use super::alter_column::ColumnAttribute;
+use super::constraint::NewCheck;
 use super::spec::ChildCheck;
 use super::inherit::{reads_whole_row, remap_expr};
 use super::spec::*;
@@ -101,7 +102,7 @@ impl<'a> CatalogTxn<'a> {
             .column(parent_attnum)
             .cloned()
             .ok_or_else(|| PgError::internal("added column missing from parent"))?;
-        let pnn = self.rec_not_null(parent, parent_attnum)?;
+        let pnn = self.rec_not_null(parent, parent_attnum)?.filter(|c| !c.no_inherit);
         for &child in children {
             let crel = self.rec_rel(child)?;
             if let Some(existing) = crel.column_by_name(&spec.name) {
@@ -129,7 +130,7 @@ impl<'a> CatalogTxn<'a> {
                     Ok(())
                 })?;
                 if let Some(nn) = &pnn {
-                    self.propagate_not_null(child, &spec.name, &nn.name, nn.validated)?;
+                    self.propagate_not_null(child, &spec.name, &nn.name, nn.validated, false)?;
                 }
                 continue;
             }
@@ -158,12 +159,13 @@ impl<'a> CatalogTxn<'a> {
                 }
                 Ok(())
             })?;
-            // Only this edge: the column recursion below counts every edge under `child`.
-            if let Some(nn) = &pnn {
-                self.inherit_not_null(child, &spec.name, &nn.name, nn.validated)?;
-            }
+            // The rows are filled from the sequence before NOT NULL is checked on them.
             if pcol.identity.is_some() {
                 self.follow_up(FollowUp::RewriteTable { table: child });
+            }
+            // Only this edge: the column recursion below counts every edge under `child`.
+            if let Some(nn) = &pnn {
+                self.inherit_not_null(child, &spec.name, &nn.name, nn.validated, false)?;
             }
             added.push((child, attnum));
             let below = self.rec_children(child)?;
@@ -249,7 +251,7 @@ impl<'a> CatalogTxn<'a> {
         }
         if !con.no_inherit {
             for child in children {
-                self.propagate_not_null(child, column, &con.name, con.validated)?;
+                self.propagate_not_null(child, column, &con.name, con.validated, true)?;
             }
         }
         Ok(())
@@ -301,7 +303,7 @@ impl<'a> CatalogTxn<'a> {
             .ok_or_else(|| PgError::internal("a NOT NULL constraint without its column"))?;
         for child in self.rec_children(rel.oid)? {
             if inherit {
-                self.propagate_not_null(child, &column, &con.name, con.validated)?;
+                self.propagate_not_null(child, &column, &con.name, con.validated, false)?;
                 continue;
             }
             let Some(attnum) = self.rec_rel(child)?.column_by_name(&column).map(|c| c.attnum) else { continue };
@@ -318,23 +320,27 @@ impl<'a> CatalogTxn<'a> {
 
     /// Give `child` the inherited NOT NULL constraint of `column`, merging into an existing one;
     /// a constraint new to `child` is inherited further down.
-    fn propagate_not_null(&mut self, child: Oid, column: &str, name: &str, valid: bool) -> Result<()> {
-        if self.inherit_not_null(child, column, name, valid)? {
+    fn propagate_not_null(&mut self, child: Oid, column: &str, name: &str, valid: bool, set_not_null: bool) -> Result<()> {
+        if self.inherit_not_null(child, column, name, valid, set_not_null)? {
             for grandchild in self.rec_children(child)? {
-                self.propagate_not_null(grandchild, column, name, valid)?;
+                self.propagate_not_null(grandchild, column, name, valid, set_not_null)?;
             }
         }
         Ok(())
     }
 
     /// Count one inheritance source of NOT NULL on `child` alone. True when the constraint is new.
-    fn inherit_not_null(&mut self, child: Oid, column: &str, name: &str, valid: bool) -> Result<bool> {
+    fn inherit_not_null(&mut self, child: Oid, column: &str, name: &str, valid: bool, set_not_null: bool) -> Result<bool> {
         self.require_owner(&ObjectAddress::relation(child))?;
         let rel = self.rec_rel(child)?;
         let Some(attnum) = rel.column_by_name(column).map(|c| c.attnum) else { return Ok(false) };
         if let Some(con) = self.rec_not_null(child, attnum)? {
             if con.no_inherit {
+                // PG `ATExecSetNotNull` refuses with a different code, and no hint, than `AdjustNotNullInheritance`.
                 let conflict = self.no_inherit_conflict(&con)?;
+                if set_not_null {
+                    return Err(conflict);
+                }
                 return Err(PgError::new(SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE, conflict.message)
                     .with_hint("You might need to make the existing constraint inheritable using ALTER TABLE ... ALTER CONSTRAINT ... INHERIT."));
             }
@@ -463,7 +469,7 @@ impl<'a> CatalogTxn<'a> {
             } else {
                 self.update_constraint(c.oid, |c| {
                     c.inh_count = (c.inh_count - 1).max(0);
-                    c.is_local |= only;
+                    c.is_local |= only && c.inh_count == 0;
                     Ok(())
                 })?;
             }
@@ -547,7 +553,7 @@ impl<'a> CatalogTxn<'a> {
                     let Some(column) = rel.column(attnum) else { continue };
                     if let Some(con) = self.rec_not_null(table, attnum)? {
                         for &child in &children {
-                            self.propagate_not_null(child, &column.name, &con.name, con.validated)?;
+                            self.propagate_not_null(child, &column.name, &con.name, con.validated, false)?;
                         }
                     }
                 }
@@ -627,35 +633,14 @@ impl<'a> CatalogTxn<'a> {
                 ),
             };
             if let Some(old) = self.rec_constraint(child, &con.name)? {
-                let same = old.kind == ConstraintKind::Check
-                    && old.check.as_ref().map(|e| &e.sql) == check.as_ref().map(|e| &e.sql);
-                if !same {
-                    return Err(crate::errors::constraint_already_exists(&con.name, &rel.name));
-                }
-                if old.no_inherit {
-                    return Err(PgError::new(
-                        SqlState::INVALID_OBJECT_DEFINITION,
-                        format!("constraint \"{}\" conflicts with non-inherited constraint on relation \"{}\"", con.name, rel.name),
-                    ));
-                }
-                // PG `MergeWithExistingConstraint`: only an enforced constraint can be NOT VALID.
-                if con.validated && old.enforced && !old.validated {
-                    return Err(PgError::new(
-                        SqlState::INVALID_OBJECT_DEFINITION,
-                        format!("constraint \"{}\" conflicts with NOT VALID constraint on relation \"{}\"", con.name, rel.name),
-                    ));
-                }
-                if con.enforced && !old.enforced {
-                    return Err(PgError::new(
-                        SqlState::INVALID_OBJECT_DEFINITION,
-                        format!("constraint \"{}\" conflicts with NOT ENFORCED constraint on relation \"{}\"", con.name, rel.name),
-                    ));
-                }
-                self.notice(PgError::notice(format!("merging constraint \"{}\" with inherited definition", con.name)));
-                self.update_constraint(old.oid, |c| {
-                    c.inh_count += 1;
-                    Ok(())
-                })?;
+                let new = NewCheck {
+                    sql: check.as_ref().map(|e| e.sql.as_str()).unwrap_or_default(),
+                    local: false,
+                    enforced: con.enforced,
+                    validated: con.validated,
+                    no_inherit: false,
+                };
+                self.merge_with_existing_check(&rel, &old, &new, true)?;
                 continue;
             }
             let oid = self.new_oid()?;
@@ -809,14 +794,26 @@ impl<'a> CatalogTxn<'a> {
         let pcol = parent.column_by_name(column).ok_or_else(missing)?;
         let stored = pcol.default.as_ref().map(|d| d.expr.clone()).ok_or_else(missing)?;
         let mut changed = vec![(table, pcol.attnum)];
-        if only {
-            return Ok(changed);
-        }
-        for (child, _) in self.inheritors_with_parents(table)? {
+        let inheritors = if only { Vec::new() } else { self.inheritors_with_parents(table)? };
+        for (child, _) in inheritors {
             let rel = self.rec_rel(child)?;
             let names = |n: i16| parent.column(n).and_then(|c| rel.column_by_name(&c.name)).map(|c| c.attnum);
             self.set_generation_expression(child, column, remap_expr(&stored, table, child, &names))?;
             changed.push((child, names(pcol.attnum).ok_or_else(missing)?));
+        }
+        // The new values are checked against the foreign keys of a rewritten column.
+        for &(relation, attnum) in &changed {
+            let keys: Vec<Oid> = self
+                .data()
+                .constraints
+                .values()
+                .filter(|c| c.table == relation && c.kind == ConstraintKind::ForeignKey)
+                .filter(|c| c.enforced && c.validated && c.columns.contains(&attnum))
+                .map(|c| c.oid)
+                .collect();
+            for constraint in keys {
+                self.follow_up(FollowUp::ValidateForeignKey { table: relation, constraint });
+            }
         }
         Ok(changed)
     }

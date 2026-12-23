@@ -107,7 +107,7 @@ DDL statement:
    with `stamp = random_u64() ^ txn_id` (must be unique per call).
 4. perform `DdlResult::outcome.follow_ups` in order (`BuildIndex`, `Validate*`, `RewriteTable`,
    `DropRelationData`, `CreateSequenceState`, `DropSequenceState`, `RestartSequence`, `PopulateMatView`,
-   `RequireEmptyTable`), forward `notices`, swap the session snapshot to `DdlResult::snapshot`.
+   `Refuse`), forward `notices`, swap the session snapshot to `DdlResult::snapshot`.
 5. rollback / ROLLBACK TO SAVEPOINT drop the overlay including the catalog rows and the version bump; the
    session's cached snapshot is then re-derived by step "statement start" (version differs -> reload).
 DDL is transactional exactly like data (it lives in the same tree): CREATE TABLE in an aborted transaction

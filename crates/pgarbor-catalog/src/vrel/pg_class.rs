@@ -481,6 +481,7 @@ fn relation_class_cols(snap: &CatalogSnapshot, rel: &Relation) -> ClassCols {
     };
     c.relpersistence = rel.persistence.as_char();
     c.reltablespace = rel.tablespace;
+    c.relisshared = builtin::is_shared_relation(rel.oid);
     c.relnatts = count16(rel.columns.len());
     c.relchecks = count16(snap.constraints_of(rel.oid).into_iter().filter(|k| k.kind == ConstraintKind::Check).count());
     c.relhasindex = (storage || rel.kind == RelKind::PartitionedTable) && (rel.had_index || !snap.indexes_of(rel.oid).is_empty());
@@ -541,6 +542,7 @@ fn index_class_cols(snap: &CatalogSnapshot, idx: &Index) -> ClassCols {
     c.reloptions = text_or_null(&idx.options);
     c.relisshared = builtin::is_shared_relation(idx.oid);
     c.reltablespace = idx.tablespace;
+    c.relisshared = builtin::is_shared_relation(idx.oid);
     c
 }
 
@@ -603,7 +605,7 @@ fn pg_inherits_rows(ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
         b.set("inhrelid", d::oid(child));
         b.set("inhparent", d::oid(parent));
         b.set("inhseqno", d::int4(seqno));
-        b.set("inhdetachpending", d::bool_(false));
+        b.set("inhdetachpending", d::bool_(snap.relation(child).is_some_and(|r| r.detach_pending)));
         rows.push(b.finish()?);
     }
     Ok(rows)
@@ -749,7 +751,7 @@ mod tests {
     fn relation(oid: Oid, name: &str, kind: RelKind, ncols: i16) -> Relation {
         Relation { filenode: 0,
             tablespace: 0,
-            had_subclass: false, had_index: false, had_trigger: false, system_acls: Vec::new(),
+            detach_pending: false, had_subclass: false, had_index: false, had_trigger: false, system_acls: Vec::new(),
             oid,
             name: name.to_string(),
             namespace: 2200,

@@ -1439,7 +1439,7 @@ fn sort_array(ctx: &FuncCtx, a: &Array, desc: bool, nulls_first: bool) -> Result
     }
     let env = ctx.env;
     let elem = TypeId::of(a.elem);
-    if !compare::is_orderable(env, elem)? {
+    if !compare::is_orderable(env, elem)? || !compare::has_default_comparison(env, a.elem) {
         return Err(PgError::new(
             SqlState::FEATURE_NOT_SUPPORTED,
             format!("could not identify a comparison function for type {}", display_name(env, a.elem)),

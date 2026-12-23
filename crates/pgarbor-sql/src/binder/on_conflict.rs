@@ -36,7 +36,7 @@ use crate::predicate::implied_by;
 use pgarbor_catalog::Index;
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
-use pgarbor_catalog::builtin::system_rels::relid;
+use pgarbor_catalog::builtin::FIRST_UNPINNED_OID;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use sqlparser::ast::{ConflictTarget, Expr, Ident, ObjectName, OnConflict, OnConflictAction};
 
@@ -44,7 +44,7 @@ use super::coerce::coerce_to_boolean;
 use super::context::{Binder, ExprCtx};
 use super::expr::bind_arg;
 use super::from::relation_range_entry;
-use super::scope::{add_namespace_for_range, add_range_entry, mark_access, AccessKind};
+use super::scope::{add_namespace_for_range, add_namespace_item, add_range_entry, mark_access, AccessKind};
 use super::stored::{bind_relation_expr, bind_stored_expr};
 use super::update_delete::bind_assignments;
 use crate::diag;
@@ -231,6 +231,11 @@ pub(super) fn match_arbiters(
         }
     }
     if matched.is_empty() {
+        // PG rewrites the statement before the planner infers the arbiter indexes, so rules that refuse
+        // ON CONFLICT are reported first.
+        if env.snapshot().relation(target.oid).is_some_and(super::rule_rewrite::rules_refuse_on_conflict) {
+            return Err(super::rule_rewrite::on_conflict_over_rules());
+        }
         return Err(no_arbiter_error());
     }
     check_arbiters_immediate(&matched, target)?;
@@ -400,7 +405,7 @@ fn bind_inference_expr(b: &mut Binder, text: &str, id: &Ident, target: &TargetTa
 /// reported at the element).
 /// PG `transformOnConflictArbiter`: a system catalog cannot take ON CONFLICT.
 fn reject_catalog_target(b: &Binder, target: &TargetTable) -> Result<()> {
-    if !matches!(target.oid, relid::PG_CLASS | relid::PG_COLLATION) {
+    if target.oid >= FIRST_UNPINNED_OID {
         return Ok(());
     }
     let err = PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "ON CONFLICT is not supported with system catalog tables");
@@ -469,7 +474,7 @@ fn bind_excluded(b: &mut Binder, target: &TargetTable) -> Result<u32> {
         *pseudo = Some(PseudoRelation::Excluded);
     }
     let rt = add_range_entry(b, entry)?;
-    add_namespace_for_range(b, rt, true, true)?;
+    add_namespace_item(b, rt, true, true, false)?;
     Ok(rt)
 }
 

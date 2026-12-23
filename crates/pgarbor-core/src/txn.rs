@@ -451,10 +451,15 @@ impl Txn {
         Ok(())
     }
 
-    /// Wait for the transactions of this database that read under a snapshot as old as `limit` (PG
-    /// `WaitForOlderSnapshots`). Gives up this transaction's snapshot like [`Txn::wait_for_lockers`].
+    /// [`Txn::wait_for_readers_as_of`]. Gives up this transaction's snapshot like [`Txn::wait_for_lockers`].
     pub fn wait_for_older_snapshots(&mut self, limit: CommitSeq) -> Result<()> {
         self.release_snapshot();
+        self.wait_for_readers_as_of(limit)
+    }
+
+    /// Wait for the transactions of this database that read under a snapshot as old as `limit` (PG
+    /// `WaitForOlderSnapshots`).
+    pub fn wait_for_readers_as_of(&mut self, limit: CommitSeq) -> Result<()> {
         let readers: Vec<_> = self
             .engine
             .sessions()

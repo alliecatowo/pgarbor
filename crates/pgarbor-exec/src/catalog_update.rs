@@ -1,12 +1,14 @@
-//! A superuser's `UPDATE` of a system catalog (PG: ordinary heap DML on the catalog). The rows are catalog objects,
-//! so a change goes through the catalog transaction, and only some columns can be changed: `collversion` of
-//! `pg_collation`; of `pg_class`, for tables and materialized views, `reloptions` and what the planner knows about the
-//! size (`relpages`, `reltuples`, `relallvisible`). Every other write to the two is 0A000.
+//! Writes to system catalogs (PG: ordinary heap DML on the catalog, for a superuser only). Catalog rows
+//! are catalog objects, so a change goes through the catalog transaction, and only some columns can be changed:
+//! `collversion` of `pg_collation`; `datacl` of `pg_database`; of `pg_class`, for tables and materialized views,
+//! `reloptions` and what the planner knows about the size (`relpages`, `reltuples`, `relallvisible`). Every other
+//! write by a superuser is 0A000.
 
 use std::collections::{HashSet, VecDeque};
 
 use pgarbor_catalog::builtin::system_rels::relid;
-use pgarbor_catalog::CatalogTxn;
+use pgarbor_catalog::model::RelKind;
+use pgarbor_catalog::txn::CatalogTxn;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_plan::plan::{ModifyOp, ModifyTableNode};
 use pgarbor_sql::ir::BoundExpr;
@@ -35,6 +37,7 @@ struct CatalogUpdateOp {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Column {
     CollationVersion,
+    DatabaseAcl,
     Options,
     Pages,
     Tuples,
@@ -45,6 +48,7 @@ impl Column {
     fn of(catalog: Oid, name: &str) -> Option<Column> {
         match (catalog, name) {
             (relid::PG_COLLATION, "collversion") => Some(Column::CollationVersion),
+            (relid::PG_DATABASE, "datacl") => Some(Column::DatabaseAcl),
             (relid::PG_CLASS, "reloptions") => Some(Column::Options),
             (relid::PG_CLASS, "relpages") => Some(Column::Pages),
             (relid::PG_CLASS, "reltuples") => Some(Column::Tuples),
@@ -64,6 +68,7 @@ impl Column {
         match (self, value) {
             (Column::CollationVersion, Datum::Null) => ddl.set_collation_version(oid, None),
             (Column::CollationVersion, Datum::Text(s)) => ddl.set_collation_version(oid, Some(s.to_string())),
+            (Column::DatabaseAcl, value) => ddl.set_database_acl(oid, value),
             (Column::Options, Datum::Null) => ddl.replace_relation_options(oid, Vec::new()),
             (Column::Options, Datum::Array(a)) => {
                 let text = |d: &Datum| if let Datum::Text(s) = d { Ok(s.to_string()) } else { Err(unexpected()) };
@@ -80,33 +85,34 @@ impl Column {
     }
 }
 
-/// Whether writes to `table` come here.
-pub(crate) fn handles(table: Oid) -> bool {
-    matches!(table, relid::PG_CLASS | relid::PG_COLLATION)
-}
-
-/// Check the privilege and the shape of a write to a catalog and build its operator.
+/// Check the privilege and the shape of a write to a system catalog or TOAST table and build its operator.
 pub(crate) fn build(n: &ModifyTableNode, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
     // PG `pg_class_aclmask`: only a superuser may write a system catalog, whatever was granted.
     let env = &b.cx.se.env;
-    let user = n.target.table.check_as.unwrap_or_else(|| env.current_user());
+    let table = &n.target.table;
+    let user = table.check_as.unwrap_or_else(|| env.current_user());
     if !pgarbor_catalog::acl::RoleGraph::build(env.snapshot(), env.database())?.is_superuser(user) {
-        return Err(pgarbor_catalog::errors::permission_denied_for("table", &n.target.table.name));
+        return Err(pgarbor_catalog::errors::permission_denied_for("table", &table.name));
     }
-    let catalog = n.target.table.oid;
-    let unsupported = || {
-        let what = match catalog {
-            relid::PG_CLASS => "writing pg_class other than UPDATE of reloptions, relpages, reltuples and relallvisible",
-            _ => "writing pg_collation other than UPDATE of collversion",
-        };
-        PgError::unimplemented("CAT-35", what)
+    if env.snapshot().relation(table.oid).is_some_and(|r| r.kind == RelKind::Toast) {
+        return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("cannot change TOAST relation \"{}\"", table.name)));
+    }
+    let catalog = table.oid;
+    let unsupported = |what: &str| PgError::unimplemented("CAT-35", format!("{what} system catalog \"{}\"", table.name));
+    let update = match (n.op, n.update.as_ref()) {
+        (ModifyOp::Update, Some(update)) => update,
+        (ModifyOp::Insert, _) => return Err(unsupported("inserting into")),
+        (ModifyOp::Delete, _) => return Err(unsupported("deleting from")),
+        _ => return Err(unsupported("merging into")),
     };
-    let (ModifyOp::Update, Some(update)) = (n.op, n.update.as_ref()) else { return Err(unsupported()) };
     let (mut columns, mut values) = (Vec::new(), Vec::new());
     for (attnum, value) in &update.assignments {
-        let slot = n.target.meta.columns.iter().position(|c| c.attnum == *attnum).ok_or_else(unsupported)?;
-        let name = n.target.meta.columns.get(slot).map_or("", |c| c.name.as_str());
-        columns.push((slot, Column::of(catalog, name).ok_or_else(unsupported)?));
+        let slot = n.target.meta.columns.iter().position(|c| c.attnum == *attnum);
+        let name = slot.and_then(|i| n.target.meta.columns.get(i)).map_or("", |c| c.name.as_str());
+        let (Some(slot), Some(column)) = (slot, Column::of(catalog, name)) else {
+            return Err(unsupported(&format!("updating column \"{name}\" of")));
+        };
+        columns.push((slot, column));
         values.push(value.clone());
     }
     b.cx.txn.check_writable("UPDATE")?;

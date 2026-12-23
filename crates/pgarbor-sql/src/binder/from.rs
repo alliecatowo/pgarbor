@@ -754,7 +754,8 @@ fn bind_function_factor(
     let all_typed = alias.map_or(false, |a| !a.columns.is_empty() && a.columns.iter().all(|c| c.data_type.is_some()));
     let outs = function_out_columns(b, func_oid, &call);
     let is_record = ret.oid == oids::RECORD;
-    let composite = !is_record && b.env.type_info(ret.oid).map_or(false, |t| t.is_composite());
+    let rowtype = pgarbor_types::registry::base_type(b.env, ret.oid);
+    let composite = !is_record && b.env.type_info(rowtype).map_or(false, |t| t.is_composite());
     // Errors about a column definition list that must not be there point at its first column.
     let defs_pos = alias.and_then(|a| a.columns.first()).and_then(|c| b.pos_span(c.name.span));
 
@@ -795,8 +796,8 @@ fn bind_function_factor(
         }
         let fields = b
             .env
-            .composite_fields(ret.oid)
-            .ok_or_else(|| PgError::internal(format!("no attributes known for composite type {}", ret.oid)))?;
+            .composite_fields(rowtype)
+            .ok_or_else(|| PgError::internal(format!("no attributes known for composite type {rowtype}")))?;
         fields
             .iter()
             .map(|f| RangeColumn { name: f.name.clone(), ty: f.type_id.clone(), dropped: f.dropped })
@@ -1237,7 +1238,8 @@ fn bind_rows_from(
         let ret = call.ty.clone();
         let outs = function_out_columns(b, func_oid, &call);
         let is_record = ret.oid == oids::RECORD;
-        let composite = !is_record && b.env.type_info(ret.oid).map_or(false, |t| t.is_composite());
+        let rowtype = pgarbor_types::registry::base_type(b.env, ret.oid);
+    let composite = !is_record && b.env.type_info(rowtype).map_or(false, |t| t.is_composite());
         let defs_pos = defs.first().and_then(|(name, _)| b.pos_span(name.span));
         let columns: Vec<RangeColumn> = if !outs.is_empty() {
             if !defs.is_empty() {
@@ -1264,8 +1266,8 @@ fn bind_rows_from(
             }
             let fields = b
                 .env
-                .composite_fields(ret.oid)
-                .ok_or_else(|| PgError::internal(format!("no attributes known for composite type {}", ret.oid)))?;
+                .composite_fields(rowtype)
+                .ok_or_else(|| PgError::internal(format!("no attributes known for composite type {rowtype}")))?;
             fields
                 .iter()
                 .map(|f| RangeColumn { name: f.name.clone(), ty: f.type_id.clone(), dropped: f.dropped })

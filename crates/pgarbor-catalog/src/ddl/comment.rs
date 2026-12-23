@@ -138,7 +138,7 @@ impl<'a> CatalogTxn<'a> {
             | ObjClass::Role | ObjClass::Database | ObjClass::Trigger | ObjClass::EventTrigger | ObjClass::Publication
             | ObjClass::Conversion | ObjClass::Rewrite | ObjClass::Policy | ObjClass::AccessMethod
             | ObjClass::TsConfig | ObjClass::TsDictionary | ObjClass::Language | ObjClass::ForeignDataWrapper
-            | ObjClass::ForeignServer | ObjClass::Tablespace => addr.class.classid(),
+            | ObjClass::ForeignServer | ObjClass::Tablespace | ObjClass::Statistic => addr.class.classid(),
             _ => return None,
         };
         Some(DescriptionKey { objoid: addr.oid, classoid, objsubid: addr.sub_id })

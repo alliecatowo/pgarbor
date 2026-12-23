@@ -140,6 +140,12 @@ impl<'a> CatalogTxn<'a> {
         if is_return(name) {
             return Err(PgError::new(SqlState::INVALID_OBJECT_DEFINITION, "renaming an ON SELECT rule is not allowed"));
         }
+        if new_name == RETURN_RULE {
+            return Err(PgError::new(
+                SqlState::INVALID_OBJECT_DEFINITION,
+                format!("non-view rule for \"{}\" must not be named \"{RETURN_RULE}\"", rel.name),
+            ));
+        }
         let (name, new_name) = (name.to_string(), new_name.to_string());
         self.update_relation(table, move |r| {
             if let Some(x) = r.rules.iter_mut().find(|x| x.name == name) {
@@ -183,5 +189,26 @@ impl<'a> CatalogTxn<'a> {
             self.record_dropped(ObjectAddress::new(ObjClass::Rewrite, oid));
         }
         Ok(())
+    }
+
+    /// ALTER TABLE .. ENABLE | DISABLE [REPLICA | ALWAYS] RULE name (PG `EnableDisableRule`): sets the rule's
+    /// `ev_enabled` to `mode` (`'O'`, `'D'`, `'R'` or `'A'`). Nothing changes when it already has that value.
+    pub fn set_rule_enabled(&mut self, table: Oid, name: &str, mode: u8) -> Result<()> {
+        let rel = self.rule_relation(table)?;
+        if rel.kind == RelKind::View && name == RETURN_RULE {
+            return Err(PgError::unimplemented("SQL-28", "ENABLE or DISABLE of the ON SELECT rule of a view"));
+        }
+        match rel.rules.iter().find(|r| r.name == name) {
+            None => return Err(missing_rule(name, &rel.name)),
+            Some(r) if r.enabled == mode => return Ok(()),
+            Some(_) => {}
+        }
+        let name = name.to_string();
+        self.update_relation(table, move |r| {
+            if let Some(x) = r.rules.iter_mut().find(|x| x.name == name) {
+                x.enabled = mode;
+            }
+            Ok(())
+        })
     }
 }

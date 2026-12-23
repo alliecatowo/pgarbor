@@ -156,6 +156,10 @@ impl Session {
             }
             None => (None, false),
         };
+        let snap = match &then {
+            Some(then) => snap.as_read_from(then),
+            None => snap,
+        };
 
         // Until the transaction writes, its view of the catalog is the committed one.
         let committed = if self.txn.as_ref().is_some_and(|t| t.has_written()) {
@@ -175,6 +179,7 @@ impl Session {
         // Step 3a: keep the current env when nothing it depends on changed.
         if let Some(old) = &self.env {
             if old.snapshot().ptr_eq(&snap)
+                && old.snapshot().reads_same_partitions(&snap)
                 && old.current_user() == user
                 && old.session_user() == session_user
                 && old.database() == database
@@ -190,7 +195,7 @@ impl Session {
 
         // Step 3b: rebuild. A changed snapshot marks the prepared statements for revalidation.
         if let Some(old) = &self.env {
-            if !old.snapshot().ptr_eq(&snap) {
+            if !old.snapshot().ptr_eq(&snap) || !old.snapshot().reads_same_partitions(&snap) {
                 let inv = invalidation::diff(old.snapshot(), &snap);
                 if !inv.is_empty() {
                     self.prepared.note_invalidation();

@@ -520,6 +520,7 @@ pub fn build_call(
                 sql_normalize: false,
                 sql_at_time_zone: false,
                 sql_at_local: false,
+                identity_next: false,
                 input_collation: 0,
                 packed_arg: false,
             })),
@@ -648,6 +649,7 @@ pub fn build_call(
             sql_normalize: false,
             sql_at_time_zone: false,
             sql_at_local: false,
+            identity_next: false,
             input_collation,
             packed_arg,
         })),
@@ -1386,7 +1388,7 @@ fn pg_call(b: &mut Binder, name: &str, args: Vec<BoundArg>, pos: Option<u32>, ec
 /// PG `FuncNameAsType` cast call `type(arg)`: when the name is a type and a cast path exists in
 /// the explicit context. `Ok(None)` leaves ordinary function resolution to the caller.
 fn function_style_cast(b: &mut Binder, schema: Option<&str>, name: &str, arg: &BoundArg) -> Result<Option<BoundExpr>> {
-    let Some(oid) = b.env.lookup_type(schema, name)? else {
+    let Some(oid) = b.env.lookup_cast_type(schema, name)? else {
         return Ok(None);
     };
     let source = arg.ty().oid;

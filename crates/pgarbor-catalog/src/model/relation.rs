@@ -464,6 +464,7 @@ impl Relation {
             view: None,
             partition_key: None,
             partition_of: None,
+            detach_pending: false,
             had_subclass: false,
             had_index: false,
             had_trigger: false,
@@ -533,6 +534,11 @@ pub struct Relation {
     /// `relispartition` + bound text (`FOR VALUES ...`) for partitions (later).
     #[serde(default)]
     pub partition_of: Option<(Oid, String)>,
+    /// `pg_inherits.inhdetachpending`: the first transaction of `DETACH PARTITION ... CONCURRENTLY` has
+    /// committed. Queries on the partitioned table leave the partition out, but its bound still holds
+    /// until the detach is completed (amendment pgarbor-catalog-detach-pending).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub detach_pending: bool,
     /// Parents in `pg_inherits` order (later).
     #[serde(default)]
     pub inherits: Vec<Oid>,

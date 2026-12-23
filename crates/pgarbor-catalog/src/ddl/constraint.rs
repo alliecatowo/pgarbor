@@ -258,6 +258,17 @@ fn acl_grants(acl: &Option<Acl>, user: Oid, bit: u32) -> bool {
     }
 }
 
+/// The CHECK constraint [`CatalogTxn::merge_with_existing_check`] merges into an existing one.
+pub(crate) struct NewCheck<'a> {
+    /// Its expression, over the columns of the relation.
+    pub sql: &'a str,
+    /// Declared on the relation itself, not inherited.
+    pub local: bool,
+    pub enforced: bool,
+    pub validated: bool,
+    pub no_inherit: bool,
+}
+
 /// The parts of a FOREIGN KEY spec.
 struct FkParams<'a> {
     columns: &'a [String],
@@ -391,6 +402,9 @@ impl<'a> CatalogTxn<'a> {
                     ));
                 }
                 let rel = self.con_rel(table)?;
+                if *no_inherit && rel.kind == RelKind::PartitionedTable {
+                    return Err(errors::partitioned_not_null_no_inherit());
+                }
                 let attnum = rel
                     .column_by_name(column)
                     .map(|c| c.attnum)
@@ -889,6 +903,17 @@ impl<'a> CatalogTxn<'a> {
         let name = match &spec.name {
             Some(n) => {
                 if let Some(existing) = self.con_find(table, n) {
+                    if !creating && existing.kind == ConstraintKind::Check {
+                        let new = NewCheck {
+                            sql: &Self::bind_self_deps(expr, table).sql,
+                            local: true,
+                            enforced: spec.enforced,
+                            validated: !spec.not_valid,
+                            no_inherit,
+                        };
+                        self.merge_with_existing_check(&rel, &existing, &new, false)?;
+                        return Ok(Vec::new());
+                    }
                     return Err(if creating && existing.kind == ConstraintKind::Check {
                         errors::check_constraint_already_exists(n)
                     } else {
@@ -945,6 +970,60 @@ impl<'a> CatalogTxn<'a> {
             self.follow_up(FollowUp::ValidateCheck { table, constraint: oid });
         }
         Ok(vec![oid])
+    }
+
+    /// A CHECK constraint `new` meets the constraint `old` of the same name (PG `MergeWithExistingConstraint`):
+    /// they become one, or `new` is refused.
+    pub(crate) fn merge_with_existing_check(
+        &mut self,
+        rel: &Relation,
+        old: &Constraint,
+        new: &NewCheck,
+        allow_merge: bool,
+    ) -> Result<()> {
+        let is_partition = rel.partition_of.is_some();
+        // A constraint that is only inherited takes a local definition as well.
+        let allowed = allow_merge || (new.local && !old.is_local && !is_partition);
+        let same = old.kind == ConstraintKind::Check && old.check.as_ref().is_some_and(|e| e.sql == new.sql);
+        if !same || !allowed {
+            return Err(errors::constraint_already_exists(&old.name, &rel.name));
+        }
+        let conflict = |with: &str| {
+            Err(PgError::new(
+                SqlState::INVALID_OBJECT_DEFINITION,
+                format!("constraint \"{}\" conflicts with {with} constraint on relation \"{}\"", old.name, rel.name),
+            ))
+        };
+        if old.no_inherit {
+            return conflict("non-inherited");
+        }
+        if old.inh_count > 0 && new.no_inherit {
+            return conflict("inherited");
+        }
+        if new.validated && old.enforced && !old.validated {
+            return conflict("NOT VALID");
+        }
+        if (!new.local && new.enforced && !old.enforced) || (new.local && !new.enforced && old.enforced) {
+            return conflict("NOT ENFORCED");
+        }
+        self.notice(PgError::notice(format!("merging constraint \"{}\" with inherited definition", old.name)));
+        let (local, enforced, no_inherit) = (new.local, new.enforced, new.no_inherit);
+        self.update_constraint(old.oid, |c| {
+            if is_partition {
+                c.inh_count = 1;
+                c.is_local = false;
+            } else if local {
+                c.is_local = true;
+            } else {
+                c.inh_count += 1;
+            }
+            c.no_inherit |= no_inherit;
+            if enforced && !c.enforced {
+                c.enforced = true;
+                c.validated = true;
+            }
+            Ok(())
+        })
     }
 
     /// Resolve FK column names against `rel`.
@@ -1462,6 +1541,18 @@ impl<'a> CatalogTxn<'a> {
                     .any(|c| c.table == table && c.kind == ConstraintKind::PrimaryKey && c.columns.contains(&attnum));
                 if in_pk {
                     return Err(errors::column_in_primary_key(&col_name));
+                }
+                let in_identity = rel.replica_identity == ReplicaIdentity::Index
+                    && self.data.indexes.values().any(|i| {
+                        i.table == table
+                            && i.replident
+                            && i.keys.iter().take(usize::from(i.n_key_columns)).any(|k| k.column == Some(attnum))
+                    });
+                if in_identity {
+                    return Err(PgError::new(
+                        SqlState::INVALID_TABLE_DEFINITION,
+                        format!("column \"{col_name}\" is in index used as replica identity"),
+                    ));
                 }
                 if rel.column(attnum).is_some_and(|c| c.identity.is_some()) {
                     return Err(PgError::new(

@@ -175,6 +175,16 @@ impl<'a> CatalogTxn<'a> {
                 Err(e) => Err(e),
             }
         };
+        // A type of a missing schema is reported as that (PG `type_in_list_does_not_exist_skipping`).
+        for tn in [source, target] {
+            match resolve_tn(&env, tn) {
+                Err(e) if if_exists && e.sqlstate == SqlState::INVALID_SCHEMA_NAME => {
+                    self.notice(PgError::notice(format!("{}, skipping", e.message)));
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
         let Some(s) = resolve(source)? else {
             self.notice(PgError::notice(format!("type \"{}\" does not exist, skipping", source.grammar_text())));
             return Ok(());

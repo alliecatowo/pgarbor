@@ -29,7 +29,7 @@ use pgarbor_catalog::model::{
     Column, Constraint, ConstraintKind, FkAction, FkMatch, GeneratedKind, IdentityKind, Index, IndexKey, IndexMethod,
     RelKind, StoredExpr,
 };
-use pgarbor_catalog::partition::partitions_of;
+use pgarbor_catalog::partition::all_partitions_of;
 use pgarbor_catalog::{CatalogEnv, CatalogSnapshot};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::binder::coerce::coerce_assignment;
@@ -460,13 +460,13 @@ fn incoming_fks(snap: &CatalogSnapshot, oid: Oid) -> Result<Vec<FkDesc>> {
     Ok(out)
 }
 
-/// All partitions below `table`, at any depth.
+/// All partitions below `table`, at any depth, also those that are being detached.
 fn partition_descendants(snap: &CatalogSnapshot, table: Oid) -> Result<Vec<Oid>> {
-    let mut out: Vec<Oid> = partitions_of(snap, table)?.into_iter().map(|(c, _)| c).collect();
+    let mut out: Vec<Oid> = all_partitions_of(snap, table)?.into_iter().map(|(c, _)| c).collect();
     let mut next = 0;
     while let Some(&child) = out.get(next) {
         next += 1;
-        for (grandchild, _) in partitions_of(snap, child)? {
+        for (grandchild, _) in all_partitions_of(snap, child)? {
             if !out.contains(&grandchild) {
                 out.push(grandchild);
             }
@@ -475,10 +475,16 @@ fn partition_descendants(snap: &CatalogSnapshot, table: Oid) -> Result<Vec<Oid>>
     Ok(out)
 }
 
-/// The partitions below `table` that store rows.
+/// The partitions below `table` that store rows, as foreign keys see them. Their queries always use a new
+/// snapshot (PG `ri_PerformCheck`), so a partition that is being detached is no longer one.
 pub(crate) fn leaf_partitions(snap: &CatalogSnapshot, table: Oid) -> Result<Vec<Oid>> {
     let mut all = partition_descendants(snap, table)?;
+    let leaving = |oid: Oid| oid != table && snap.relation(oid).is_some_and(|r| r.detach_pending);
     all.retain(|t| snap.relation(*t).is_some_and(|r| r.kind != RelKind::PartitionedTable));
+    all.retain(|t| {
+        let mut line = std::iter::once(*t).chain(snap.partition_ancestors(*t)).take_while(|oid| *oid != table);
+        !line.any(leaving)
+    });
     Ok(all)
 }
 

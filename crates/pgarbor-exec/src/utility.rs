@@ -92,7 +92,7 @@ fn still_meant(cx: &ExecContext, oid: Oid) -> Result<bool> {
     if !cx.txn.catalog_moved_on()? {
         return Ok(true);
     }
-    let latest = CatalogSnapshot::load(&LatestKv(&*cx.txn))?;
+    let latest = latest_catalog(cx)?;
     let (Some(bound), Some(now)) = (cx.se.env.snapshot().relation(oid), latest.relation(oid)) else { return Ok(false) };
     Ok((&bound.name, bound.namespace, &bound.view) == (&now.name, now.namespace, &now.view))
 }
@@ -137,7 +137,7 @@ fn lock_view_sources(cx: &mut ExecContext, root: Oid, l: &BoundLock, mode: CoreL
 fn lock_descendants(cx: &mut ExecContext, root: Oid, mode: CoreLockMode, policy: WaitPolicy) -> Result<()> {
     let mut locked = HashSet::new();
     loop {
-        let snap = CatalogSnapshot::load(&LatestKv(&*cx.txn))?;
+        let snap = latest_catalog(cx)?;
         let held = locked.len();
         let mut pending = snap.inheritance_children(root);
         let mut seen = HashSet::new();
@@ -158,6 +158,11 @@ fn lock_descendants(cx: &mut ExecContext, root: Oid, mode: CoreLockMode, policy:
             return Ok(());
         }
     }
+}
+
+/// The catalog as committed now, with the transaction's own changes.
+pub(crate) fn latest_catalog(cx: &ExecContext) -> Result<CatalogSnapshot> {
+    CatalogSnapshot::load(&LatestKv(&*cx.txn))
 }
 
 /// The latest committed data merged with the transaction's writes, whatever its snapshot is.

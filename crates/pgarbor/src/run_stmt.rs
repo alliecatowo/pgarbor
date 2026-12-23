@@ -54,7 +54,7 @@ use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_core::types::{IsolationLevel, TxnState};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::{AcquireResult, BackendState, Txn, WaitPolicy};
-use pgarbor_catalog::model::{Persistence, RelKind};
+use pgarbor_catalog::model::{ObjClass, Persistence, RelKind};
 use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_exec::error::is_catalog_retry;
 use pgarbor_exec::eval::eval_standalone;
@@ -204,15 +204,43 @@ impl Session {
     /// ALTER of a view wait for its readers. A wait means the statement was bound against a catalog
     /// the lock holder may have changed: bind it again.
     fn lock_views(&mut self, views: &[pgarbor_common::Oid]) -> Result<()> {
-        if views.is_empty() || self.block == BlockState::Failed {
+        self.lock_named(views.iter().map(|view| (*view, LockMode::AccessShare)).collect())
+    }
+
+    /// Lock the relations that `bound` names, which is prepared but does not run now, as PG's analysis
+    /// does. Fails like [`Session::lock_views`] if `bound` may be out of date.
+    pub(crate) fn lock_prepared(&mut self, bound: &BoundStatement) -> Result<()> {
+        if self.txn.as_ref().map_or(true, |t| !t.has_snapshot()) {
+            return Ok(());
+        }
+        let Some(env) = self.env.clone() else { return Ok(()) };
+        let written = match bound {
+            BoundStatement::Insert(i) => Some(i.target.oid),
+            BoundStatement::Update(u) => Some(u.target.oid),
+            BoundStatement::Delete(d) => Some(d.target.oid),
+            BoundStatement::Merge(m) => Some(m.target.oid),
+            BoundStatement::Query(_) => None,
+            _ => return Ok(()),
+        };
+        let mut locks: Vec<_> = written.map(|oid| (oid, LockMode::RowExclusive)).into_iter().collect();
+        for object in pgarbor_sql::deparse::query::statement_dependencies(&env, bound)? {
+            let relation = object.class == ObjClass::Relation && env.snapshot().relation(object.oid).is_some();
+            if relation && !locks.iter().any(|(oid, _)| *oid == object.oid) {
+                locks.push((object.oid, LockMode::AccessShare));
+            }
+        }
+        self.lock_named(locks)
+    }
+
+    fn lock_named(&mut self, locks: Vec<(pgarbor_common::Oid, LockMode)>) -> Result<()> {
+        if locks.is_empty() || self.block == BlockState::Failed {
             return Ok(());
         }
         let txn = self.live_txn()?;
         let mut waited = false;
-        for &view in views {
-            let mode = LockMode::AccessShare;
-            if txn.lock_relation(view, mode, WaitPolicy::NoWait)? == AcquireResult::NotAvailable {
-                txn.lock_relation(view, mode, WaitPolicy::Block)?;
+        for (relation, mode) in locks {
+            if txn.lock_relation(relation, mode, WaitPolicy::NoWait)? == AcquireResult::NotAvailable {
+                txn.lock_relation(relation, mode, WaitPolicy::Block)?;
                 waited = true;
             }
         }

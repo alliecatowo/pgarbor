@@ -774,6 +774,33 @@ impl CatalogTxn<'_> {
         self.alter_ext_generic(&ObjectAddress::new(ObjClass::TsDictionary, dict.oid), action)
     }
 
+    /// `DROP TEXT SEARCH PARSER | TEMPLATE`. No statement makes either, so one that exists is built in.
+    pub fn drop_ts_parsers(&mut self, template: bool, names: &[QName], if_exists: bool) -> Result<()> {
+        let kind = if template { "template" } else { "parser" };
+        let env = self.env()?;
+        for name in names {
+            if let Some(schema) = &name.schema {
+                if if_exists && env.explicit_namespace(schema).is_none() {
+                    self.notice(crate::errors::schema_does_not_exist_skipping(schema));
+                    continue;
+                }
+            }
+            let builtin = env.ts_builtin_namespace(name)?
+                && if template { TEMPLATES.iter().any(|t| t.1 == name.name) } else { name.name == "default" };
+            if builtin {
+                return Err(PgError::new(
+                    SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+                    format!("cannot drop text search {kind} {} because it is required by the database system", name.name),
+                ));
+            }
+            if !if_exists {
+                return Err(missing(kind, name));
+            }
+            self.notice(PgError::notice(format!("text search {kind} \"{}\" does not exist, skipping", name.display())));
+        }
+        Ok(())
+    }
+
     pub fn drop_ts_dicts(&mut self, names: &[QName], if_exists: bool, cascade: bool) -> Result<()> {
         let env = self.env()?;
         let mut targets = Vec::new();

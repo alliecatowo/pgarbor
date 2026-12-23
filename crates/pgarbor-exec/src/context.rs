@@ -341,8 +341,12 @@ pub trait EngineServices {
     fn current_query(&self) -> Option<String> {
         None
     }
+    /// The name of the role that the backend `pid` logged in as; `None` when this session sees no such backend.
+    fn backend_role(&self, _pid: i32) -> Option<String> {
+        None
+    }
     /// `pg_cancel_backend(pid)` (`terminate = false`) / `pg_terminate_backend(pid)` (`true`).
-    /// Returns false when no such backend.
+    /// Returns false when no such backend. The caller has checked the rights of the current user.
     fn cancel_backend(&self, _pid: i32, _terminate: bool) -> Result<bool> {
         Ok(false)
     }
@@ -598,6 +602,14 @@ impl<'a> ExecContext<'a> {
         self.stmt.tables.borrow_mut().clear();
         *self.stmt.partitions.borrow_mut() = crate::partition::PartCache::default();
         self.stmt.catalog_changed = true;
+    }
+
+    /// Read the definitions of relations from `snapshot`, which other sessions made, for the rest of
+    /// the statement. The partitions it chooses from stay (`crate::partition`).
+    pub(crate) fn read_newer_catalog(&mut self, snapshot: pgarbor_catalog::CatalogSnapshot) {
+        self.se.env = self.se.env.with_snapshot(snapshot);
+        self.stmt.tables.borrow_mut().clear();
+        self.stmt.partitions.borrow_mut().keep_choices();
     }
 
     /// Poll for cancel / statement timeout (delegates to the transaction).

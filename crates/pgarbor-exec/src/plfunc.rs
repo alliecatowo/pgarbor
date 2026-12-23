@@ -559,7 +559,7 @@ pub fn call_sql_function(
             };
             spi::lock_views(cx, &bound)?;
             check_sql_statement(f, &bound.statement).map_err(in_statement)?;
-            inline = early_analysis && inlinable_value(f, &bound.statement).is_some();
+            inline = early_analysis && inlinable_value(f, &bound.statement, Purpose::Inline).is_some();
             let ptypes = spi::merged_types(arg_types, &bound.param_types);
             let folded_args = (inline && const_args).then_some(args);
             let plan = spi::plan_custom(cx, &bound.statement, &ptypes, folded_args)
@@ -713,6 +713,20 @@ fn shape_result_row(
                 if cx.se.env.user_cast(t.oid, result_type.oid).is_some_and(|c| c.context <= CastContext::Assignment) {
                     let v = row.pop().unwrap_or(Datum::Null);
                     return crate::eval_cast::cast_value(cx, v, t, result_type, CastContext::Assignment);
+                }
+            }
+            // A ROW(...) final column keeps its field types in its typmod: each field converts to the
+            // declared field by assignment, as PG coerces a ROW to the composite it is returned as.
+            if row.len() == 1 && fields.len() != 1 && t.oid == oids::RECORD {
+                let shape = pgarbor_types::anon_record::field_types(&cx.se.env, t);
+                if let (Datum::Record(inner), Some(src)) = (&row[0], shape) {
+                    if inner.len() == fields.len() && src.len() == fields.len() {
+                        let mut vals = Vec::with_capacity(fields.len());
+                        for ((v, src_t), (_, ft)) in inner.clone().into_iter().zip(src.iter()).zip(fields.iter()) {
+                            vals.push(coerce_value(cx, v, *src_t, *ft)?);
+                        }
+                        return Ok(Datum::Record(vals));
+                    }
                 }
             }
             if row.len() == 1 && fields.len() != 1 {

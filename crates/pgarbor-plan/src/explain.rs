@@ -515,7 +515,7 @@ fn render_with_windows(
         let shown = e.clone().transform(&mut |part| Ok(key_expr(st, &part).clone()))?;
         return render_with_windows(st, &shown, sc, windows);
     }
-    let ranges = st.range_names.get(sc.level as usize).cloned().unwrap_or_default();
+    let ranges = ranges_of(st, e, sc.level);
     let grouping = e.any(&mut |part| matches!(part.kind, ExprKind::Grouping(_)));
     let keys = st.group_keys.get(&sc.level).filter(|_| grouping).map(Vec::as_slice).unwrap_or_default();
     let grouping_keys = keys.iter().map(|key| render_one(st, key, Scope { below: &[], ..sc })).collect::<Result<_>>()?;
@@ -529,6 +529,29 @@ fn render_with_windows(
         io: &st.ctx.options.io_config,
     };
     deparse_expr(&ctx, e)
+}
+
+/// The range entries of query level `level` that `e` names, by their place. The others are left empty.
+fn ranges_of(st: &PlannerState<'_>, e: &BoundExpr, level: u32) -> Vec<(String, Vec<String>)> {
+    let names = st.range_names.get(level as usize).map(Vec::as_slice).unwrap_or_default();
+    let mut out: Vec<(String, Vec<String>)> = Vec::new();
+    e.walk(&mut |part| {
+        let ExprKind::Column(c) = &part.kind else { return true };
+        let place = |rt: u32| (rt as usize).checked_sub(1).filter(|at| *at < names.len());
+        let Some(at) = place(c.rt_index).filter(|_| c.levels_up == 0) else { return true };
+        if out.len() <= at {
+            out.resize(at + 1, Default::default());
+        }
+        if out[at].0.is_empty() {
+            out[at] = names[at].clone();
+            // A member of an inheritance tree stands for all of it.
+            if let Some(member) = st.stand_ins.get(&(level, c.rt_index)).and_then(|rt| place(*rt)) {
+                out[at].0.clone_from(&names[member].0);
+            }
+        }
+        true
+    });
+    out
 }
 
 fn render_all(st: &PlannerState<'_>, exprs: &[BoundExpr], sc: Scope<'_>) -> Result<Vec<String>> {
@@ -1006,7 +1029,7 @@ fn ann_subplan_body(
     if let Some(v) = visited.get_mut(idx) {
         *v = true;
     }
-    let placeholder = PlanNode::new(NodeKind::Append(AppendNode { children: Vec::new() }), Vec::new());
+    let placeholder = PlanNode::new(NodeKind::Append(AppendNode { children: Vec::new(), rels: Vec::new(), prune: None, removed: 0 }), Vec::new());
     // The body is swapped out while it is annotated so that nested references can reach the vector.
     let mut plan = match st.subplans.get_mut(idx) {
         Some(def) => std::mem::replace(&mut def.plan, placeholder),
@@ -1092,7 +1115,7 @@ fn ann_owned_subplan(
 
 /// Annotate CTE body `i` (its nodes only; the CTE is swapped out while it is walked).
 fn ann_cte_body(st: &mut PlannerState<'_>, i: usize, outer: &mut Vec<Vec<String>>, visited: &mut [bool]) -> Result<()> {
-    let placeholder = CteBodyPlan::Query(PlanNode::new(NodeKind::Append(AppendNode { children: Vec::new() }), Vec::new()));
+    let placeholder = CteBodyPlan::Query(PlanNode::new(NodeKind::Append(AppendNode { children: Vec::new(), rels: Vec::new(), prune: None, removed: 0 }), Vec::new()));
     let mut body = match st.ctes.get_mut(i) {
         Some(cte) => std::mem::replace(&mut cte.body, placeholder),
         None => return Ok(()),
@@ -1185,7 +1208,6 @@ fn ann(
             }
         }
         _ => {
-            // A member of an inheritance tree names its columns its own way.
             let level = node.level;
             // GROUPING names its arguments as the planned keys, whose sub-selects are sub-plans by now.
             if let NodeKind::Aggregate(a) = &node.kind
@@ -1193,18 +1215,7 @@ fn ann(
             {
                 st.group_keys.insert(level, a.group_keys.iter().map(|key| over_input(key, &a.input)).collect());
             }
-            let rt = scanned(node).map(|(_, rt)| rt).filter(|rt| st.is_inherit_scan(level, *rt));
-            let Some((rt, table)) = rt.zip(scanned_table(node).map(|t| (t.oid, t.alias.clone()))) else {
-                return ann_shown(st, node, pend, outer, visited);
-            };
-            let (oid, alias) = table;
-            let columns = st.member_names.get(&(level, oid)).cloned();
-            let before = swap_names(st, level, rt, (alias, columns));
-            let shown = ann_shown(st, node, pend, outer, visited);
-            if let Some((alias, columns)) = before {
-                swap_names(st, level, rt, (alias, Some(columns)));
-            }
-            return shown;
+            return ann_shown(st, node, pend, outer, visited);
         }
     };
     node.props.clear();
@@ -1262,13 +1273,6 @@ pub(crate) fn drops_junk(node: &PlanNode) -> bool {
         && node.level == p.input.level
         && p.exprs.len() < p.input.width()
         && p.exprs.iter().enumerate().all(|(i, e)| matches!(&e.kind, ExprKind::InputRef(slot) if *slot as usize == i))
-}
-
-/// Give range entry `rt` of query level `level` the name and, if any, the column names `to`, and return those it had.
-fn swap_names(st: &mut PlannerState<'_>, level: u32, rt: u32, to: (String, Option<Vec<String>>)) -> Option<(String, Vec<String>)> {
-    let entry = st.range_names.get_mut(level as usize)?.get_mut((rt as usize).checked_sub(1)?)?;
-    let columns = to.1.unwrap_or_else(|| entry.1.clone());
-    Some(std::mem::replace(entry, (to.0, columns)))
 }
 
 /// Annotate a shown node: its children (the inner side of a nested loop runs with the rendered `inner_params` pushed),
@@ -1600,15 +1604,7 @@ pub fn annotate_plan(st: &mut PlannerState<'_>, root: &mut PlanNode) -> Result<(
         }
     });
     named?;
-    let names = st.range_names.clone();
-    let mut marked = Ok(());
-    each_tree(st, root, &mut |tree| {
-        if marked.is_ok() {
-            marked = mark_shown(&names, tree, false, None);
-        }
-    });
-    marked?;
-    name_scans(st, root);
+    crate::explain_names::name_ranges(st, root);
     let mut result = Ok(());
     each_tree(st, root, &mut |tree| {
         if result.is_ok() {
@@ -1682,55 +1678,8 @@ fn planned_aggregate(var: &BoundExpr, call: &AggCall) -> BoundExpr {
     planned
 }
 
-/// The range entry a leaf node reads, as `(query level, index)`.
-fn scanned(node: &PlanNode) -> Option<(u32, u32)> {
-    if let NodeKind::Project(p) = &node.kind {
-        let scan = p.scan.as_ref().filter(|_| p.shown.is_some())?;
-        return Some((scan.level, scan.rt_index));
-    }
-    let leaf = matches!(
-        node.kind,
-        NodeKind::SeqScan(_)
-            | NodeKind::IndexScan(_)
-            | NodeKind::BitmapHeapScan(_)
-            | NodeKind::VirtualScan(_)
-            | NodeKind::FunctionScan(_)
-            | NodeKind::ValuesScan(_)
-            | NodeKind::CteScan(_)
-            | NodeKind::WorkTableScan(_)
-    );
-    let of_column = |v: &BoundExpr| match &v.kind {
-        ExprKind::Column(c) if c.levels_up == 0 => Some((node.level, c.rt_index)),
-        _ => None,
-    };
-    node.vars.iter().filter(|_| leaf).find_map(of_column)
-}
-
-/// The name a scan of a WITH query or a sub-select goes by.
-fn query_alias(node: &mut PlanNode) -> Option<&mut String> {
-    match &mut node.kind {
-        NodeKind::CteScan(c) => Some(&mut c.alias),
-        NodeKind::WorkTableScan(w) => Some(&mut w.alias),
-        NodeKind::Project(p) => match &mut p.shown {
-            Some(ShownProject::Subquery { alias }) => Some(alias),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-fn scanned_table(node: &mut PlanNode) -> Option<&mut TableRef> {
-    match &mut node.kind {
-        NodeKind::SeqScan(s) => Some(&mut s.table),
-        NodeKind::IndexScan(s) => Some(&mut s.table),
-        NodeKind::BitmapHeapScan(s) => Some(&mut s.table),
-        NodeKind::VirtualScan(s) => Some(&mut s.table),
-        _ => None,
-    }
-}
-
 /// Every node of the plan, sub-plans after the tree that uses them.
-fn each_node(st: &mut PlannerState<'_>, root: &mut PlanNode, f: &mut dyn FnMut(&mut PlanNode)) {
+pub(crate) fn each_node(st: &mut PlannerState<'_>, root: &mut PlanNode, f: &mut dyn FnMut(&mut PlanNode)) {
     fn walk(node: &mut PlanNode, f: &mut dyn FnMut(&mut PlanNode)) {
         f(node);
         for child in node.children_mut() {
@@ -1755,55 +1704,6 @@ fn each_tree(st: &mut PlannerState<'_>, root: &mut PlanNode, walk: &mut dyn FnMu
             }
         }
     }
-}
-
-/// Give a table scan whose name another query level has taken one of its own, `t_1` (PG
-/// `select_rtable_names_for_explain`).
-fn name_scans(st: &mut PlannerState<'_>, root: &mut PlanNode) {
-    // Levels in the order in which the tree reaches them, and the entries of each that are read.
-    let mut levels: Vec<(u32, Vec<u32>)> = Vec::new();
-    let mut taken: Vec<String> = Vec::new();
-    each_node(st, root, &mut |node| {
-        let Some((level, rt)) = scanned(node) else { return };
-        // The names of the members of an inheritance tree differ already.
-        taken.extend(scanned_table(node).filter(|t| t.alias != t.name).map(|t| t.alias.clone()));
-        match levels.iter_mut().find(|(l, _)| *l == level) {
-            Some((_, rts)) if rts.contains(&rt) => {}
-            Some((_, rts)) => rts.push(rt),
-            None => levels.push((level, vec![rt])),
-        }
-    });
-    if levels.len() < 2 {
-        return;
-    }
-    let mut used: Vec<String> = Vec::new();
-    let mut renamed: Vec<((u32, u32), String, String)> = Vec::new();
-    for (level, mut rts) in levels {
-        rts.sort_unstable();
-        for rt in rts {
-            let at = usize::try_from(rt).ok().and_then(|rt| rt.checked_sub(1));
-            let entry = at.and_then(|at| st.range_names.get_mut(level as usize)?.get_mut(at));
-            let Some((name, _)) = entry else { continue };
-            if used.contains(name) {
-                let old = name.clone();
-                let free = (1u32..).map(|n| format!("{old}_{n}")).find(|n| !used.contains(n) && !taken.contains(n));
-                if let Some(new) = free {
-                    name.clone_from(&new);
-                    renamed.push(((level, rt), old, new));
-                }
-            }
-            used.push(name.clone());
-        }
-    }
-    each_node(st, root, &mut |node| {
-        let Some(key) = scanned(node) else { return };
-        let Some((_, old, new)) = renamed.iter().find(|(k, ..)| *k == key) else { return };
-        if let Some(table) = scanned_table(node).filter(|t| t.alias == *old) {
-            table.alias.clone_from(new);
-        } else if let Some(alias) = query_alias(node).filter(|a| *a == old) {
-            alias.clone_from(new);
-        }
-    });
 }
 
 /// Render a finalized plan as EXPLAIN output lines in the format of `options` (delegates to

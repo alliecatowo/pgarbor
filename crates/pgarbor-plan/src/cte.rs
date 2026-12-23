@@ -347,7 +347,7 @@ fn placeholder(id: u32, name: &str) -> CteDef {
     CteDef {
         id,
         name: name.to_string(),
-        body: CteBodyPlan::Query(PlanNode::new(NodeKind::Append(AppendNode { children: Vec::new() }), Vec::new())),
+        body: CteBodyPlan::Query(PlanNode::new(NodeKind::Append(AppendNode { children: Vec::new(), rels: Vec::new(), prune: None, removed: 0 }), Vec::new())),
         columns: Vec::new(),
         materialize: true,
     }

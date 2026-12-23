@@ -186,6 +186,10 @@ pub(crate) fn build_scan(n: &VirtualScan, b: &BuildCtx) -> Result<Option<Box<dyn
         &[],
         n.table.check_as,
     )?;
+    // The rows of a catalog are made when it is read, so its long values have no chunks.
+    if owner < FIRST_NORMAL_OID {
+        return Err(PgError::unimplemented("CAT-49", "reading the TOAST table of a system catalog"));
+    }
     if n.system.iter().any(|a| !matches!(*a, CTID | XMAX)) {
         return Err(PgError::unimplemented("CAT-49", "xmin, cmin and cmax of a TOAST table"));
     }

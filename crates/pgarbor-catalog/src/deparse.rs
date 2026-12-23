@@ -1537,7 +1537,7 @@ mod tests {
     fn relation_fixture(oid: Oid, name: &str, namespace: Oid) -> Relation {
         Relation { filenode: 0,
             tablespace: 0,
-            had_subclass: false, had_index: false, had_trigger: false, system_acls: Vec::new(),
+            detach_pending: false, had_subclass: false, had_index: false, had_trigger: false, system_acls: Vec::new(),
             oid,
             name: name.into(),
             namespace,

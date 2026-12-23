@@ -48,7 +48,7 @@
 //! - Dropping the last visible column is allowed (zero-column table).
 //!
 //! Composite types (`RelKind::CompositeType`, reached through ALTER TYPE ... ATTRIBUTE) are accepted by
-//! all four functions; ALTER TYPE queues `FollowUp::RequireEmptyTable` and ADD/DROP ATTRIBUTE may queue
+//! all four functions; ALTER ATTRIBUTE TYPE refuses while a column stores the type and ADD/DROP ATTRIBUTE may queue
 //! `FollowUp::ConformComposite` for each table column that stores the composite type (see `typedef.rs`).
 //!
 //! ## RENAME COLUMN ([`CatalogTxn::rename_column`])
@@ -96,7 +96,7 @@
 //! - queues `FollowUp::RewriteTable{table}` when `needs_rewrite` (indexes are rebuilt by the rewrite).
 use std::collections::BTreeSet;
 
-use super::common::{check_not_member_of_itself, is_system_column_name, validate_column_specs, MAX_COLUMNS};
+use super::common::{is_system_column_name, validate_column_specs, MAX_COLUMNS};
 use super::spec::*;
 use crate::env::CatalogEnv;
 use crate::errors;
@@ -261,9 +261,9 @@ impl<'a> CatalogTxn<'a> {
         Ok(StoredExpr::new(sql).with_deps(vec![ObjectAddress::relation(seq)]))
     }
 
-    /// Every table column that stores values of `composite`, directly or inside an array, domain,
-    /// range, multirange or other composite type (PG `find_composite_type_dependencies`).
-    fn columns_storing(&mut self, composite: &Relation) -> Result<Vec<(Oid, i16)>> {
+    /// The row type of `composite` and every type that holds values of it: arrays, domains, ranges,
+    /// multiranges, composite types and the row types of tables and views.
+    fn types_containing(&mut self, composite: &Relation) -> Result<BTreeSet<Oid>> {
         let snap = self.snapshot()?;
         let mut containing = BTreeSet::from([composite.rowtype]);
         if composite.array_type != 0 {
@@ -285,7 +285,7 @@ impl<'a> CatalogTxn<'a> {
                     }
                 }
             }
-            for r in snap.user_relations().filter(|r| r.kind == RelKind::CompositeType) {
+            for r in snap.user_relations().filter(|r| r.rowtype != 0) {
                 if r.visible_columns().any(|c| containing.contains(&c.type_id.oid)) {
                     containing.insert(r.rowtype);
                     if r.array_type != 0 {
@@ -297,20 +297,59 @@ impl<'a> CatalogTxn<'a> {
                 break;
             }
         }
-        Ok(snap
+        Ok(containing)
+    }
+
+    /// Every table column that stores values of `composite` (see [`Self::types_containing`]).
+    fn columns_storing(&mut self, composite: &Relation) -> Result<Vec<(Oid, i16)>> {
+        let containing = self.types_containing(composite)?;
+        Ok(self
+            .snapshot()?
             .user_relations()
             .filter(|r| matches!(r.kind, RelKind::Table | RelKind::PartitionedTable | RelKind::MatView))
             .flat_map(|r| r.visible_columns().filter(|c| containing.contains(&c.type_id.oid)).map(|c| (r.oid, c.attnum)))
             .collect())
     }
 
-    /// Composite type changed: every table column that stores it must be empty (executor check).
-    fn queue_composite_followups(&mut self, composite: &Relation) -> Result<()> {
-        let origin_table = composite.kind != RelKind::CompositeType;
-        for (table, attnum) in self.columns_storing(composite)? {
-            self.follow_up(FollowUp::RequireEmptyTable { table, attnum, type_oid: composite.rowtype, origin_table });
+    /// The first column, `table.column`, whose stored values are or hold rows of `composite`; the columns of
+    /// an index with key expressions count (PG `find_composite_type_dependencies`).
+    fn row_type_use(&mut self, composite: &Relation) -> Result<Option<String>> {
+        let name = |relation: &str, column: &str| format!("{relation}.{column}");
+        if let Some(&(user, attnum)) = self.columns_storing(composite)?.first() {
+            let table = self.data().relations.get(&user);
+            let column = table.and_then(|t| t.column(attnum).map(|c| name(&t.name, &c.name)));
+            return column.map(Some).ok_or_else(|| errors::cache_lookup_failed("relation", user));
         }
+        let containing = self.types_containing(composite)?;
+        Ok(self.data().indexes.values().find_map(|i| {
+            let key = i.keys.iter().find(|k| k.expr.is_some() && containing.contains(&k.type_id.oid));
+            key.map(|k| name(&i.name, &k.name))
+        }))
+    }
+
+    /// A change of `composite` that rewrites its rows is refused while a column stores such rows, whether or
+    /// not there are any. For a table PostgreSQL finds this out when it rewrites the table.
+    pub(crate) fn refuse_row_type_use(&mut self, composite: &Relation) -> Result<()> {
+        let Some(column) = self.row_type_use(composite)? else { return Ok(()) };
+        if composite.kind == RelKind::CompositeType {
+            return Err(errors::cannot_alter_type_column_uses_it(&composite.name, &column));
+        }
+        let refusal = errors::cannot_alter_table_column_uses_row_type(&composite.name, &column);
+        self.follow_up(FollowUp::Refuse(Box::new(refusal)));
         Ok(())
+    }
+
+    /// `ty`, the type of a column of `rel`, may not hold rows of `rel` (PG `CheckAttributeType`).
+    fn check_not_member_of_itself(&mut self, rel: &Relation, ty: Oid) -> Result<()> {
+        let containing = self.types_containing(rel)?;
+        if rel.rowtype == 0 || !containing.contains(&ty) {
+            return Ok(());
+        }
+        let name = pgarbor_types::names::display_name(&self.env()?, rel.rowtype);
+        Err(PgError::new(
+            SqlState::INVALID_TABLE_DEFINITION,
+            format!("composite type {name} cannot be made a member of itself"),
+        ))
     }
 
     /// A composite type gained or lost an attribute: rewrite the values already stored.
@@ -359,7 +398,6 @@ impl<'a> CatalogTxn<'a> {
         }
         validate_column_specs(&self.env()?, &rel.name, std::slice::from_ref(column))?;
         self.require_type_usage(column.type_id.oid)?;
-        check_not_member_of_itself(&self.env()?, &rel, column.type_id.oid)?;
 
         // Identity columns need an integer type (checked before any write).
         if !composite {
@@ -375,6 +413,7 @@ impl<'a> CatalogTxn<'a> {
         let info = env
             .type_info(column.type_id.oid)
             .ok_or_else(|| errors::cache_lookup_failed("type", column.type_id.oid))?;
+        self.check_not_member_of_itself(&rel, column.type_id.oid)?;
         let attnum = rel.next_attnum();
         let collation = column.collation.unwrap_or(info.collation);
         let mut col = Column::new(attnum, column.name.clone(), column.type_id, collation);
@@ -404,15 +443,27 @@ impl<'a> CatalogTxn<'a> {
                 col.default = Some(ColumnDefault { oid, expr: Self::bind_self_deps(d, table) });
                 if column.default_is_volatile {
                     rewrite = true;
-                } else {
+                } else if rel.kind.has_storage() {
+                    // Only stored rows can lack the column.
                     col.missing_value = column.fast_default.clone();
                 }
                 plain_default = true;
-            } else if column.fast_default.is_some() {
+            } else if column.default_is_volatile {
+                // The default of the type, or NULL for its constraints to check.
+                rewrite = true;
+                plain_default = true;
+            } else if column.fast_default.is_some() && rel.kind.has_storage() {
                 // The domain's DEFAULT is the missing value of existing rows.
                 col.missing_value = column.fast_default.clone();
                 plain_default = true;
             }
+        }
+
+        // PG `ATExecAddColumn`: a domain with constraints has every row's value checked, so the rows
+        // are rewritten and none reads a missing value.
+        if !composite && column.generated.is_none() && self.snapshot()?.is_constrained_domain(column.type_id.oid) {
+            rewrite = true;
+            col.missing_value = None;
         }
 
         self.update_relation(table, move |r| {
@@ -481,9 +532,13 @@ impl<'a> CatalogTxn<'a> {
             }
             // NOT NULL constraint (t_a_not_null).
             if let Some(name) = &want_not_null {
-                let (con, _) = self.ensure_not_null(table, attnum, name.as_deref(), false)?;
-                if column.not_null_no_inherit {
-                    self.update_constraint(con, |c| {
+                let no_inherit = column.not_null_no_inherit;
+                if no_inherit && rel.kind == RelKind::PartitionedTable {
+                    return Err(errors::partitioned_not_null_no_inherit());
+                }
+                let (oid, _) = self.ensure_not_null(table, attnum, name.as_deref(), false)?;
+                if no_inherit {
+                    self.update_constraint(oid, |c| {
                         c.no_inherit = true;
                         Ok(())
                     })?;
@@ -502,8 +557,8 @@ impl<'a> CatalogTxn<'a> {
             self.follow_up(FollowUp::ValidateNotNull { table, attnum });
         }
         // ADD ATTRIBUTE on a composite leaves stored values alone (oracle: succeeds with rows present).
-        if !composite && (rewrite || column.fast_default.is_some()) {
-            self.queue_composite_followups(&rel)?;
+        if !composite && (rewrite || column.fast_default.is_some() || column.generated.is_some() || plain_default) {
+            self.refuse_row_type_use(&rel)?;
         }
         if composite {
             self.queue_composite_conform(&rel)?;
@@ -804,7 +859,6 @@ impl<'a> CatalogTxn<'a> {
             }
         }
 
-        check_not_member_of_itself(&env, &rel, new_type.oid)?;
 
         // New type metadata.
         let info = env
@@ -813,6 +867,7 @@ impl<'a> CatalogTxn<'a> {
         if info.typtype == b'p' {
             return Err(errors::column_has_pseudo_type(column, &info.name));
         }
+        self.check_not_member_of_itself(&rel, new_type.oid)?;
         let collation = new_collation.unwrap_or(info.collation);
 
         // Identity sequence follows the column type.
@@ -1068,15 +1123,9 @@ impl<'a> CatalogTxn<'a> {
         })?;
         self.stats_after_type_change(table, attnum, needs_rewrite)?;
 
-        if rel.kind == RelKind::CompositeType {
-            // PostgreSQL refuses this whether or not the tables have rows.
-            if let Some(&(user, attnum)) = self.columns_storing(&rel)?.first() {
-                let table = self.data().relations.get(&user);
-                let column = table.and_then(|t| t.visible_columns().find(|c| c.attnum == attnum).map(|c| format!("{}.{}", t.name, c.name)));
-                let column = column.ok_or_else(|| PgError::internal(format!("cache lookup failed for relation {user}")))?;
-                return Err(errors::cannot_alter_type_column_uses_it(&rel.name, &column));
-            }
-        } else if needs_rewrite && rel.kind.has_storage() {
+        // Even a change that keeps the stored bytes counts, as in PostgreSQL.
+        self.refuse_row_type_use(&rel)?;
+        if rel.kind != RelKind::CompositeType && needs_rewrite && rel.kind.has_storage() {
             self.follow_up(FollowUp::RewriteTable { table });
         }
         Ok(())

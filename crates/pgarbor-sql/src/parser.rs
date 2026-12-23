@@ -489,7 +489,7 @@ fn stage_tokens(
         let toks = interval_precision_literals(toks);
         let toks = function_cost_attrs(toks);
         let toks = strip_frame_exclusion(prepare_frame_offsets(mark_group_quantifier(rewrite_fetch_expression(toks))));
-        let toks = create_table_oids(toks);
+        let toks = create_table_oids(toks, src)?;
         let toks = crate::temporal_keys::mark(toks, src)?;
         let toks = flatten_nested_grouping_sets(grouping_elements_in_parens(toks));
         let toks = unwrap_left_joins(toks);
@@ -1077,20 +1077,20 @@ fn flatten_nested_grouping_sets(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> 
 /// gram.y `OptWith` (`WITH OIDS` / `WITHOUT OIDS`, CREATE TABLE only): the legacy spellings of the storage
 /// options `WITH (oids = true)` / `WITH (oids = false)`. sqlparser has neither, so the clause is rewritten
 /// to the option form; the binder rejects `oids = true` (0A000) and accepts `oids = false`.
-fn create_table_oids(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+fn create_table_oids(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
     let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
     if word(0).as_deref() != Some("CREATE") {
-        return toks;
+        return Ok(toks);
     }
     let mut table_kw = 1;
     while matches!(word(table_kw).as_deref(), Some("TEMP" | "TEMPORARY" | "LOCAL" | "GLOBAL" | "UNLOGGED")) {
         table_kw += 1;
     }
     if word(table_kw).as_deref() != Some("TABLE") {
-        return toks;
+        return Ok(toks);
     }
-    // (sig index of WITH/WITHOUT, value of oids)
+    // (sig index of WITHOUT, value of oids)
     let mut found: Vec<(usize, bool)> = Vec::new();
     let mut depth = 0usize;
     for k in 0..sig.len() {
@@ -1099,7 +1099,18 @@ fn create_table_oids(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
             Token::LParen => depth += 1,
             Token::RParen => depth = depth.saturating_sub(1),
             _ if depth == 0 && word(k + 1).as_deref() == Some("OIDS") => match word(k).as_deref() {
-                Some("WITH") => found.push((k, true)),
+                // gram.y `OptWith` has no `WITH OIDS`: the OIDS after WITH is a syntax error there.
+                Some("WITH") => {
+                    let at = sig[k + 1];
+                    let err = PgError::new(
+                        pgarbor_common::SqlState::SYNTAX_ERROR,
+                        format!("syntax error at or near \"{}\"", toks[at].token),
+                    );
+                    return Err(match src.char_pos(toks[at].span.start) {
+                        Some(pos) => err.with_position(pos),
+                        None => err,
+                    });
+                }
                 Some("WITHOUT") => found.push((k, false)),
                 _ => {}
             },
@@ -1129,10 +1140,10 @@ fn create_table_oids(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
                 ));
             }
         }
-        return out;
+        return Ok(out);
     }
     if found.is_empty() {
-        return toks;
+        return Ok(toks);
     }
     let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len() + 4 * found.len());
     let mut next = 0usize;
@@ -1159,7 +1170,7 @@ fn create_table_oids(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
         out.push(toks[i].clone());
         i += 1;
     }
-    out
+    Ok(out)
 }
 
 /// Marker identifier that leads the items of a `GROUP BY DISTINCT` clause.
@@ -3709,6 +3720,10 @@ fn drop_domain_list_as_type(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
         if is_drop_domain && has_comma {
             out[*b] = TokenWithSpan::new(Token::make_keyword("TYPE"), toks[*b].span);
         }
+        // `DROP GROUP` is another spelling of `DROP ROLE`, which sqlparser knows.
+        if bare_word(&toks[*a].token).as_deref() == Some("DROP") && bare_word(&toks[*b].token).as_deref() == Some("GROUP") {
+            out[*b] = TokenWithSpan::new(Token::make_keyword("ROLE"), toks[*b].span);
+        }
     }
     out
 }
@@ -3755,6 +3770,18 @@ pub const DOMAIN_NOT_NULL_MARKER: &str = "\0pgarbor domain not null";
 /// Marker identifier standing for a domain `NULL` constraint (see [`DOMAIN_NOT_NULL_MARKER`]).
 pub const DOMAIN_NULL_MARKER: &str = "\0pgarbor domain null";
 
+/// Markers for the qualifiers `DefineDomain` refuses.
+pub const DOMAIN_NOT_NULL_NO_INHERIT_MARKER: &str = "\0pgarbor domain not null no inherit";
+pub const DOMAIN_CHECK_NO_INHERIT_MARKER: &str = "\0pgarbor domain check no inherit";
+pub const DOMAIN_UNIQUE_MARKER: &str = "\0pgarbor domain unique";
+pub const DOMAIN_PRIMARY_MARKER: &str = "\0pgarbor domain primary key";
+pub const DOMAIN_FOREIGN_MARKER: &str = "\0pgarbor domain foreign key";
+pub const DOMAIN_EXCLUSION_MARKER: &str = "\0pgarbor domain exclusion";
+pub const DOMAIN_DEFERRABILITY_MARKER: &str = "\0pgarbor domain deferrability";
+pub const DOMAIN_GENERATED_MARKER: &str = "\0pgarbor domain generated";
+pub const DOMAIN_ENFORCEABILITY_MARKER: &str = "\0pgarbor domain enforceability";
+pub const DOMAIN_SECOND_DEFAULT_MARKER: &str = "\0pgarbor domain second default";
+
 /// `CREATE DOMAIN` accepts `[CONSTRAINT n] NOT NULL`, `NULL`, and `DEFAULT` after the constraints (gram.y
 /// `ColQualList`), while sqlparser parses only `DEFAULT` then table constraints. Rewrites
 /// `NOT NULL` / `NULL` into `CHECK (marker)` and moves the `DEFAULT` clause before the first constraint.
@@ -3764,50 +3791,140 @@ fn domain_null_constraints(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
     if !(is(0, "CREATE") && is(1, "DOMAIN")) {
         return toks.to_vec();
     }
-    // Pass 1: replace NOT NULL / NULL (depth 0) by CHECK (marker).
-    let mut repl: Vec<(usize, usize, &'static str)> = Vec::new(); // (first token idx, last token idx, marker)
+    // Pass 1: replace by CHECK (marker) every depth-0 qualifier that sqlparser cannot read: NOT NULL,
+    // NULL, and those that `DefineDomain` refuses.
+    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
+    let starts_qualifier = |k: usize| match word(k).as_deref() {
+        // Not the `DEFAULT` of `GENERATED BY DEFAULT` or of a referential `SET DEFAULT`.
+        Some("DEFAULT") => !matches!(word(k.wrapping_sub(1)).as_deref(), Some("BY" | "SET")),
+        Some("CONSTRAINT" | "CHECK" | "UNIQUE" | "PRIMARY" | "REFERENCES" | "EXCLUDE") => true,
+        Some("DEFERRABLE" | "INITIALLY" | "GENERATED" | "ENFORCED") => true,
+        Some("NOT") => matches!(word(k + 1).as_deref(), Some("NULL" | "DEFERRABLE" | "ENFORCED")),
+        _ => false,
+    };
+    // Where the qualifier that starts at `k` and has no fixed length ends (exclusive).
+    let next_qualifier = |mut k: usize| {
+        let mut depth = 0usize;
+        k += 1;
+        while k < sig.len() {
+            match &toks[sig[k]].token {
+                Token::LParen => depth += 1,
+                Token::RParen => depth = depth.saturating_sub(1),
+                Token::SemiColon | Token::EOF => break,
+                _ if depth == 0 && starts_qualifier(k) => break,
+                _ => {}
+            }
+            k += 1;
+        }
+        k
+    };
+    // (first token idx, last token idx, marker, token whose position is reported)
+    let mut repl: Vec<(usize, usize, &'static str, usize)> = Vec::new();
+    let mut inserts: Vec<(usize, &'static str, usize)> = Vec::new(); // (after token idx, marker, position)
     let mut depth = 0usize;
-    let mut k = 2;
+    let mut k = 3;
+    let mut seen_default = false;
+    // The first token of the last CHECK constraint, its CONSTRAINT name included.
+    let mut check_start: Option<usize> = None;
     while k < sig.len() {
         let i = sig[k];
+        // A named constraint is reported at its CONSTRAINT keyword.
+        let at = if word(k.wrapping_sub(2)).as_deref() == Some("CONSTRAINT") { sig[k - 2] } else { i };
         match &toks[i].token {
             Token::LParen => depth += 1,
             Token::RParen => depth = depth.saturating_sub(1),
             _ if depth > 0 => {}
             _ => {
-                let prev = if k > 0 { Some(&toks[sig[k - 1]].token) } else { None };
+                let prev = Some(&toks[sig[k - 1]].token);
                 let prev_word = prev.and_then(bare_word);
-                if is(k, "NOT") && is(k + 1, "NULL") && prev_word.as_deref() != Some("IS") {
-                    repl.push((i, sig[k + 1], DOMAIN_NOT_NULL_MARKER));
-                    k += 1;
-                } else if is(k, "NULL") {
-                    const STOP: &[&str] = &[
-                        "DEFAULT", "AND", "OR", "NOT", "IS", "DISTINCT", "FROM", "THEN", "ELSE", "WHEN", "IN", "LIKE",
-                        "ILIKE", "BETWEEN", "CASE", "AS", "ESCAPE", "SIMILAR",
-                    ];
-                    let operand_end = match prev {
-                        Some(Token::Word(w)) => w.quote_style.is_some() || !STOP.contains(&w.value.to_ascii_uppercase().as_str()),
-                        Some(Token::RParen | Token::RBracket | Token::Number(..) | Token::SingleQuotedString(_)) => true,
-                        _ => false,
-                    };
-                    if operand_end {
-                        repl.push((i, i, DOMAIN_NULL_MARKER));
+                let fixed = |len: usize, marker| (sig[k + len - 1], marker, len);
+                let refused = match (word(k).as_deref(), word(k + 1).as_deref()) {
+                    (Some("NOT"), Some("NULL")) if prev_word.as_deref() != Some("IS") => {
+                        if word(k + 2).as_deref() == Some("NO") && word(k + 3).as_deref() == Some("INHERIT") {
+                            Some(fixed(4, DOMAIN_NOT_NULL_NO_INHERIT_MARKER))
+                        } else {
+                            Some(fixed(2, DOMAIN_NOT_NULL_MARKER))
+                        }
                     }
+                    (Some("NOT"), Some("DEFERRABLE")) => Some(fixed(2, DOMAIN_DEFERRABILITY_MARKER)),
+                    (Some("NOT"), Some("ENFORCED")) => Some(fixed(2, DOMAIN_ENFORCEABILITY_MARKER)),
+                    (Some("DEFERRABLE"), _) => Some(fixed(1, DOMAIN_DEFERRABILITY_MARKER)),
+                    (Some("INITIALLY"), Some("DEFERRED" | "IMMEDIATE")) => Some(fixed(2, DOMAIN_DEFERRABILITY_MARKER)),
+                    (Some("ENFORCED"), _) => Some(fixed(1, DOMAIN_ENFORCEABILITY_MARKER)),
+                    (Some("NO"), Some("INHERIT")) => {
+                        if let Some(start) = check_start {
+                            inserts.push((sig[k + 1], DOMAIN_CHECK_NO_INHERIT_MARKER, start));
+                            repl.push((i, sig[k + 1], "", i));
+                            k += 1;
+                        }
+                        None
+                    }
+                    (Some(w @ ("UNIQUE" | "PRIMARY" | "REFERENCES" | "EXCLUDE" | "GENERATED")), _) => {
+                        let marker = match w {
+                            "UNIQUE" => DOMAIN_UNIQUE_MARKER,
+                            "PRIMARY" => DOMAIN_PRIMARY_MARKER,
+                            "REFERENCES" => DOMAIN_FOREIGN_MARKER,
+                            "EXCLUDE" => DOMAIN_EXCLUSION_MARKER,
+                            _ => DOMAIN_GENERATED_MARKER,
+                        };
+                        let end = next_qualifier(k);
+                        Some((sig[end - 1], marker, end - k))
+                    }
+                    (Some("DEFAULT"), _) if seen_default && starts_qualifier(k) => {
+                        let end = next_qualifier(k);
+                        Some((sig[end - 1], DOMAIN_SECOND_DEFAULT_MARKER, end - k))
+                    }
+                    (Some("DEFAULT"), _) => {
+                        seen_default = true;
+                        None
+                    }
+                    (Some("CHECK"), _) => {
+                        check_start = Some(at);
+                        None
+                    }
+                    (Some("NULL"), _) => {
+                        const STOP: &[&str] = &[
+                            "DEFAULT", "AND", "OR", "NOT", "IS", "DISTINCT", "FROM", "THEN", "ELSE", "WHEN", "IN", "LIKE",
+                            "ILIKE", "BETWEEN", "CASE", "AS", "ESCAPE", "SIMILAR",
+                        ];
+                        let operand_end = match prev {
+                            Some(Token::Word(w)) => {
+                                w.quote_style.is_some() || !STOP.contains(&w.value.to_ascii_uppercase().as_str())
+                            }
+                            Some(Token::RParen | Token::RBracket | Token::Number(..) | Token::SingleQuotedString(_)) => true,
+                            _ => false,
+                        };
+                        operand_end.then(|| fixed(1, DOMAIN_NULL_MARKER))
+                    }
+                    _ => None,
+                };
+                if let Some((last, marker, len)) = refused {
+                    repl.push((i, last, marker, at));
+                    k += len - 1;
                 }
             }
         }
         k += 1;
     }
     let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len() + repl.len() * 3);
+    let push_marker = |out: &mut Vec<TokenWithSpan>, marker: &str, at: usize| {
+        let span = toks[at].span;
+        let word = Word { value: marker.to_string(), quote_style: Some('"'), keyword: Keyword::NoKeyword };
+        out.push(TokenWithSpan::new(Token::make_keyword("CHECK"), span));
+        out.push(TokenWithSpan::new(Token::LParen, span));
+        out.push(TokenWithSpan::new(Token::Word(word), span));
+        out.push(TokenWithSpan::new(Token::RParen, span));
+    };
     let mut i = 0;
     while i < toks.len() {
-        if let Some(&(first, last, marker)) = repl.iter().find(|r| r.0 == i) {
-            let span = toks[first].span;
-            let word = Word { value: marker.to_string(), quote_style: Some('"'), keyword: Keyword::NoKeyword };
-            out.push(TokenWithSpan::new(Token::make_keyword("CHECK"), span));
-            out.push(TokenWithSpan::new(Token::LParen, span));
-            out.push(TokenWithSpan::new(Token::Word(word), span));
-            out.push(TokenWithSpan::new(Token::RParen, span));
+        if let Some(&(first, last, marker, at)) = repl.iter().find(|r| r.0 == i) {
+            if !marker.is_empty() {
+                push_marker(&mut out, marker, at);
+            }
+            for &(after, marker, at) in inserts.iter().filter(|x| x.0 >= first && x.0 <= last) {
+                debug_assert_eq!(after, last);
+                push_marker(&mut out, marker, at);
+            }
             i = last + 1;
         } else {
             out.push(toks[i].clone());
@@ -5964,6 +6081,45 @@ fn strip_merge_target_star(mut toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     toks
 }
 
+/// `MERGE ... USING a JOIN b ON x ON y`: the source is any `table_ref` (gram.y `MergeStmt`), but sqlparser reads one
+/// table only there. Parentheses around the join, up to the `ON` of the MERGE itself, give it that.
+fn parenthesize_merge_join(mut toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let mut i = 0;
+    while i < toks.len() {
+        let merge = bare_word(&toks[i].token).as_deref() == Some("MERGE");
+        i += 1;
+        if !merge {
+            continue;
+        }
+        let (mut depth, mut using, mut on, mut joined) = (0i32, None, None, false);
+        for (k, t) in toks.iter().enumerate().skip(i) {
+            match t.token {
+                Token::LParen => depth += 1,
+                Token::RParen => depth -= 1,
+                Token::SemiColon if depth == 0 => break,
+                _ if depth == 0 => match bare_word(&t.token).as_deref() {
+                    Some("USING") if using.is_none() => using = Some(k),
+                    Some("JOIN") if using.is_some() => joined = true,
+                    Some("ON") if using.is_some() => on = Some(k),
+                    // The first WHEN after the condition; one in the condition is inside a CASE.
+                    Some("WHEN") if on.is_some() => break,
+                    _ => {}
+                },
+                _ => {}
+            }
+            if depth < 0 {
+                break;
+            }
+        }
+        if let (Some(using), Some(on), true) = (using, on, joined) {
+            let span = toks[using].span;
+            toks.insert(on, TokenWithSpan { token: Token::RParen, span });
+            toks.insert(using + 1, TokenWithSpan { token: Token::LParen, span });
+        }
+    }
+    toks
+}
+
 /// `TRUNCATE ... { RESTART | CONTINUE }` requires `IDENTITY` (gram.y `opt_restart_seqs`): PostgreSQL reads
 /// the first word and fails at whatever follows it, where sqlparser stops at the word itself.
 fn reject_truncate_identity_tail(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
@@ -6121,7 +6277,7 @@ fn ends_select_list(toks: &[TokenWithSpan], at: usize) -> bool {
             bare_word(token).as_deref(),
             Some(
                 "WHERE" | "GROUP" | "HAVING" | "WINDOW" | "UNION" | "INTERSECT" | "EXCEPT" | "ORDER" | "LIMIT" | "OFFSET"
-                    | "FETCH" | "FOR"
+                    | "FETCH" | "FOR" | "RETURNING"
             )
         ),
     }
@@ -6570,6 +6726,93 @@ pub const CLUSTER_MARKER: &str = "\0pgarbor cluster";
 /// inherit) and the parent's name follow.
 pub const INHERIT_MARKER: &str = "\0pgarbor inherit";
 
+/// `OF type` (the type's name follows) and `NOT OF` (nothing follows), written the same way.
+pub const OF_TYPE_MARKER: &str = "\0pgarbor of type:";
+
+/// `SET WITHOUT OIDS`, written the same way.
+pub const WITHOUT_OIDS_MARKER: &str = "\0pgarbor without oids";
+
+/// `VALIDATE CONSTRAINT "<marker>"`, which stands for a subcommand sqlparser lacks.
+fn marked_subcommand(marker: &str, span: Span) -> Vec<TokenWithSpan> {
+    let space = || TokenWithSpan::new(Token::Whitespace(sqlparser::tokenizer::Whitespace::Space), span);
+    vec![
+        TokenWithSpan::new(Token::make_keyword("VALIDATE"), span),
+        space(),
+        TokenWithSpan::new(Token::make_keyword("CONSTRAINT"), span),
+        space(),
+        alter_marker(marker, span),
+    ]
+}
+
+/// Does a subcommand of `ALTER TABLE` start at token `i`: after a comma or after the table's name?
+fn starts_subcommand(toks: &[TokenWithSpan], i: usize) -> bool {
+    let word = |k: usize, w: &str| toks.get(k).and_then(|t| bare_word(&t.token)).as_deref() == Some(w);
+    let before: Vec<usize> = (0..i).filter(|&k| !matches!(toks[k].token, Token::Whitespace(_))).collect();
+    let starts_list = || {
+        let mut k = 2;
+        if before.get(k).is_some_and(|&t| word(t, "IF")) {
+            k += 2;
+        }
+        if before.get(k).is_some_and(|&t| word(t, "ONLY")) {
+            k += 1;
+        }
+        k += 1;
+        while before.get(k).is_some_and(|&t| matches!(toks[t].token, Token::Period)) {
+            k += 2;
+        }
+        if before.get(k).is_some_and(|&t| matches!(toks[t].token, Token::Mul)) {
+            k += 1;
+        }
+        k == before.len()
+    };
+    before.last().is_some_and(|&t| matches!(toks[t].token, Token::Comma)) || starts_list()
+}
+
+/// A possibly qualified name that ends a subcommand, from token `at`: its text and last token.
+fn subcommand_name(toks: &[TokenWithSpan], at: usize) -> Option<(usize, String)> {
+    let mut last = at;
+    let mut name = String::new();
+    loop {
+        let Token::Word(w) = &toks.get(last)?.token else { return None };
+        name.push_str(&w.to_string());
+        match next_significant(toks, last + 1).filter(|&k| matches!(toks.get(k).map(|t| &t.token), Some(Token::Period))) {
+            Some(dot) => {
+                name.push('.');
+                last = next_significant(toks, dot + 1)?;
+            }
+            None => break,
+        }
+    }
+    ends_subcommand(toks, last).then_some((last, name))
+}
+
+/// Is token `last` the last one of its subcommand?
+fn ends_subcommand(toks: &[TokenWithSpan], last: usize) -> bool {
+    next_significant(toks, last + 1)
+        .and_then(|k| toks.get(k))
+        .is_none_or(|t| matches!(t.token, Token::Comma | Token::SemiColon | Token::EOF))
+}
+
+/// `OF type`, `NOT OF` or `SET WITHOUT OIDS` as a whole subcommand starting at token `i`.
+fn of_type_alter_at(toks: &[TokenWithSpan], i: usize) -> Option<(usize, Vec<TokenWithSpan>)> {
+    let word = |k: usize, w: &str| toks.get(k).and_then(|t| bare_word(&t.token)).as_deref() == Some(w);
+    if !(word(i, "OF") || word(i, "NOT") || word(i, "SET")) || !starts_subcommand(toks, i) {
+        return None;
+    }
+    let next = next_significant(toks, i + 1)?;
+    let (last, marker) = if word(i, "OF") {
+        let (last, name) = subcommand_name(toks, next)?;
+        (last, format!("{OF_TYPE_MARKER}{name}"))
+    } else if word(i, "NOT") && word(next, "OF") {
+        (next, OF_TYPE_MARKER.to_string())
+    } else if word(i, "SET") && word(next, "WITHOUT") {
+        (next_significant(toks, next + 1).filter(|&k| word(k, "OIDS"))?, WITHOUT_OIDS_MARKER.to_string())
+    } else {
+        return None;
+    };
+    ends_subcommand(toks, last).then(|| (last, marked_subcommand(&marker, toks[i].span)))
+}
+
 fn alter_marker(name: &str, span: Span) -> TokenWithSpan {
     TokenWithSpan::new(Token::Word(Word { value: name.to_string(), quote_style: Some('"'), keyword: Keyword::NoKeyword }), span)
 }
@@ -6656,57 +6899,12 @@ fn inherit_alter_at(toks: &[TokenWithSpan], i: usize) -> Option<(usize, Vec<Toke
     if !word(keyword, "INHERIT") {
         return None;
     }
-    // A subcommand starts after a comma or after the table's name.
-    let before: Vec<usize> = (0..i).filter(|&k| !matches!(toks[k].token, Token::Whitespace(_))).collect();
-    let starts_list = || {
-        let mut k = 2;
-        if before.get(k).is_some_and(|&t| word(t, "IF")) {
-            k += 2;
-        }
-        if before.get(k).is_some_and(|&t| word(t, "ONLY")) {
-            k += 1;
-        }
-        k += 1;
-        while before.get(k).is_some_and(|&t| matches!(toks[t].token, Token::Period)) {
-            k += 2;
-        }
-        if before.get(k).is_some_and(|&t| matches!(toks[t].token, Token::Mul)) {
-            k += 1;
-        }
-        k == before.len()
-    };
-    if !before.last().is_some_and(|&t| matches!(toks[t].token, Token::Comma)) && !starts_list() {
+    if !starts_subcommand(toks, i) {
         return None;
     }
-    let mut last = next_significant(toks, keyword + 1)?;
-    let mut parent = String::new();
-    loop {
-        let Token::Word(w) = &toks.get(last)?.token else { return None };
-        parent.push_str(&w.to_string());
-        match next_significant(toks, last + 1).filter(|&k| matches!(toks.get(k).map(|t| &t.token), Some(Token::Period))) {
-            Some(dot) => {
-                parent.push('.');
-                last = next_significant(toks, dot + 1)?;
-            }
-            None => break,
-        }
-    }
-    let ends = next_significant(toks, last + 1)
-        .and_then(|k| toks.get(k))
-        .is_none_or(|t| matches!(t.token, Token::Comma | Token::SemiColon | Token::EOF));
-    if !ends {
-        return None;
-    }
-    let span = toks[i].span;
-    let space = || TokenWithSpan::new(Token::Whitespace(sqlparser::tokenizer::Whitespace::Space), span);
-    let out = vec![
-        TokenWithSpan::new(Token::make_keyword("VALIDATE"), span),
-        space(),
-        TokenWithSpan::new(Token::make_keyword("CONSTRAINT"), span),
-        space(),
-        alter_marker(&format!("{INHERIT_MARKER}{}{parent}", if no { 'n' } else { 'i' }), span),
-    ];
-    Some((last, out))
+    let (last, parent) = subcommand_name(toks, next_significant(toks, keyword + 1)?)?;
+    let marker = format!("{INHERIT_MARKER}{}{parent}", if no { 'n' } else { 'i' });
+    Some((last, marked_subcommand(&marker, toks[i].span)))
 }
 
 /// Rewrite the expression subcommands of `ALTER TABLE` (see the marker constants) into
@@ -6721,7 +6919,7 @@ fn mark_expression_alters(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec
     while i < toks.len() {
         let marked = match column_options_at(toks, i, src)? {
             Some(marked) => Some(marked),
-            None => expression_alter_at(toks, i).or_else(|| cluster_alter_at(toks, i)).or_else(|| inherit_alter_at(toks, i)).or_else(|| identity_alter_at(toks, i)),
+            None => expression_alter_at(toks, i).or_else(|| cluster_alter_at(toks, i)).or_else(|| inherit_alter_at(toks, i)).or_else(|| of_type_alter_at(toks, i)).or_else(|| identity_alter_at(toks, i)),
         };
         match marked {
             Some((last, replacement)) => {
@@ -6787,7 +6985,7 @@ fn expression_alter_at(toks: &[TokenWithSpan], i: usize) -> Option<(usize, Vec<T
             Token::Word(w) => w.value.to_ascii_lowercase(),
             _ => return None,
         };
-        if !matches!(name.as_str(), "plain" | "external" | "extended" | "main") {
+        if !matches!(name.as_str(), "plain" | "external" | "extended" | "main" | "default") {
             return None;
         }
         let replacement = vec![
@@ -7657,57 +7855,54 @@ pub const ALTER_CONSTRAINT_MARKER: &str = "\0pgarbor alter constraint:";
 /// Marker identifier standing for a table constraint `NOT NULL column` inside `CHECK (marker + column)`.
 pub const TABLE_NOT_NULL_MARKER: &str = "\0pgarbor table not null";
 
-/// Prefix of the constraint name of a column `NOT NULL NO INHERIT`, which sqlparser lacks. One flag follows
-/// (`q` quoted name, `u` unquoted, `-` none), then the written name.
-pub const NOT_NULL_NO_INHERIT_MARKER: &str = "\0pgarbor not null no inherit:";
-
-/// Column constraint `[CONSTRAINT n] NOT NULL NO INHERIT`: the words `NO INHERIT` move into the constraint
-/// name as [`NOT_NULL_NO_INHERIT_MARKER`].
-fn mark_column_not_null_no_inherit(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+/// A column's `[CONSTRAINT n] NOT NULL NO INHERIT`, which sqlparser lacks, becomes the table constraint
+/// `[CONSTRAINT n] NOT NULL column NO INHERIT` behind that column (PG collects both in one list).
+fn column_not_null_no_inherit(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_) | Token::EOF)).collect();
     let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
     let head: Vec<String> = (0..6).filter_map(word).collect();
-    if !matches!(head.first().map(String::as_str), Some("CREATE" | "ALTER")) || !head.iter().any(|w| w == "TABLE") {
+    if head.first().is_none_or(|w| w != "CREATE") || head.iter().all(|w| w != "TABLE") {
         return toks;
     }
-    let is = |k: usize, w: &str| word(k).as_deref() == Some(w);
-    let found: Vec<usize> = (1..sig.len())
-        .filter(|&k| is(k, "NOT") && is(k + 1, "NULL") && is(k + 2, "NO") && is(k + 3, "INHERIT"))
-        // `NOT NULL no INHERIT` at the start of a table element names the column `no`.
-        .filter(|&k| !matches!(toks[sig[k - 1]].token, Token::LParen | Token::Comma) && !is(k - 1, "ADD"))
-        .collect();
-    if found.is_empty() {
-        return toks;
-    }
-    let mut out = toks.clone();
-    // Back to front, so earlier indices stay right while tokens are inserted.
-    for &k in found.iter().rev() {
-        let span = toks[sig[k]].span;
-        out.drain(sig[k + 1] + 1..=sig[k + 3]);
-        let named = k >= 2 && is(k - 2, "CONSTRAINT");
-        let written = named.then(|| match &toks[sig[k - 1]].token {
-            Token::Word(w) => Some(w),
-            _ => None,
-        });
-        match written.flatten() {
-            Some(w) => {
-                let flag = if w.quote_style.is_some() { 'q' } else { 'u' };
-                let marked = format!("{NOT_NULL_NO_INHERIT_MARKER}{flag}{}", w.value);
-                out[sig[k - 1]] = TokenWithSpan::new(Token::make_word(&marked, Some('"')), toks[sig[k - 1]].span);
-            }
-            None => {
-                let marked = format!("{NOT_NULL_NO_INHERIT_MARKER}-");
-                let space = TokenWithSpan::new(Token::Whitespace(sqlparser::tokenizer::Whitespace::Space), span);
-                let tokens = [
-                    TokenWithSpan::new(Token::make_word("CONSTRAINT", None), span),
-                    space.clone(),
-                    TokenWithSpan::new(Token::make_word(&marked, Some('"')), span),
-                    space,
-                ];
-                out.splice(sig[k]..sig[k], tokens);
-            }
+    let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len());
+    let mut moved: Vec<TokenWithSpan> = Vec::new();
+    let (mut copied, mut depth, mut column) = (0usize, 0i32, 0usize);
+    for k in 0..sig.len() {
+        let at = sig[k];
+        let ends = depth == 1 && matches!(toks[at].token, Token::Comma | Token::RParen);
+        if ends && !moved.is_empty() {
+            out.extend_from_slice(&toks[copied..at]);
+            out.append(&mut moved);
+            copied = at;
         }
+        match toks[at].token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth -= 1,
+            _ => {}
+        }
+        if depth == 1 && matches!(toks[at].token, Token::LParen | Token::Comma) {
+            column = k + 1;
+        }
+        let no_inherit = ["NOT", "NULL", "NO", "INHERIT"].iter().enumerate().all(|(n, w)| word(k + n).as_deref() == Some(*w));
+        if depth != 1 || !no_inherit {
+            continue;
+        }
+        let start = if k >= 2 && word(k - 2).as_deref() == Some("CONSTRAINT") { k - 2 } else { k };
+        // At the head of an element this is the table constraint itself.
+        if start <= column || sig[start] < copied {
+            continue;
+        }
+        let name = toks[sig[column]].clone();
+        let space = TokenWithSpan::new(Token::Whitespace(sqlparser::tokenizer::Whitespace::Space), name.span);
+        moved.push(TokenWithSpan::new(Token::Comma, name.span));
+        for &i in &sig[start..k + 2] {
+            moved.extend([toks[i].clone(), space.clone()]);
+        }
+        moved.extend([name, space.clone(), toks[sig[k + 2]].clone(), space, toks[sig[k + 3]].clone()]);
+        out.extend_from_slice(&toks[copied..sig[start]]);
+        copied = sig[k + 3] + 1;
     }
+    out.extend_from_slice(&toks[copied..]);
     out
 }
 
@@ -8519,13 +8714,16 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
     let toks = drop_external_security(&toks);
     let toks = strip_order_by_whole_row_star(&toks);
     let toks = strip_merge_target_star(toks);
+    let toks = parenthesize_merge_join(toks);
     reject_truncate_identity_tail(&toks, src)?;
     let toks = mark_expression_alters(&toks, src)?;
     let toks = mark_where_current_of(&toks, src)?;
     let toks = mark_using_alias(toks, src)?;
     let toks = mark_cte_search_cycle(toks, src);
     let toks = mark_alter_constraint(toks, src)?;
-    let toks = mark_column_not_null_no_inherit(mark_table_not_null(toks));
+    let toks = crate::parser_hier::strip_alter_table_descendants(toks);
+    let toks = column_not_null_no_inherit(toks);
+    let toks = mark_table_not_null(toks);
     let toks = mark_set_access_method(toks, src)?;
     reject_array_constructor_subscript(&toks, src)?;
     let toks = values_quantified_operand(&toks);

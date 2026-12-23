@@ -406,8 +406,12 @@ pub trait ExecTxn: KvWrite {
     fn wait_for_lockers(&mut self, _relids: &[RelId], _mode: LockMode) -> Result<()> {
         Ok(())
     }
-    /// Wait for the transactions that read under a snapshot as old as `limit`; the snapshot is gone
-    /// afterwards, as with [`ExecTxn::wait_for_lockers`].
+    /// Wait for the transactions that read under a snapshot as old as `limit`.
+    fn wait_for_readers_as_of(&mut self, _limit: &TxnSnapshot) -> Result<()> {
+        Ok(())
+    }
+    /// [`ExecTxn::wait_for_readers_as_of`]; the snapshot is gone afterwards, as with
+    /// [`ExecTxn::wait_for_lockers`].
     fn wait_for_older_snapshots(&mut self, _limit: &TxnSnapshot) -> Result<()> {
         Ok(())
     }
@@ -926,6 +930,10 @@ impl ExecTxn for TxnKv<'_> {
 
     fn wait_for_lockers(&mut self, relids: &[RelId], mode: LockMode) -> Result<()> {
         self.txn_mut().wait_for_lockers(relids, mode)
+    }
+
+    fn wait_for_readers_as_of(&mut self, limit: &TxnSnapshot) -> Result<()> {
+        self.txn_mut().wait_for_readers_as_of(limit.commit_seq)
     }
 
     fn wait_for_older_snapshots(&mut self, limit: &TxnSnapshot) -> Result<()> {

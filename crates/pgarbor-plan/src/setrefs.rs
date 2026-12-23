@@ -571,9 +571,13 @@ pub(crate) fn for_each_expr_mut(kind: &mut NodeKind, f: &mut ExprFn<'_>) -> Resu
         NodeKind::Memoize(n) => each_vec(&mut n.keys, Scope::NoRow, f)?,
         NodeKind::Distinct(_)
         | NodeKind::SetOp(_)
-        | NodeKind::Append(_)
         | NodeKind::Materialize(_)
         | NodeKind::LockRows(_) => {}
+        NodeKind::Append(n) => {
+            if let Some(prune) = &mut n.prune {
+                prune.each_expr_mut(&mut |e| f(e, Scope::NoRow))?;
+            }
+        }
         NodeKind::ModifyTable(n) => {
             // INSERT defaults/generated/ON CONFLICT and CHECK/RETURNING are pre-rewritten by the planner
             // to `InputRef` over the new row (build_dml.rs), so they are translated with no input row.
@@ -798,9 +802,13 @@ pub(crate) fn collect_exprs<'a>(kind: &'a NodeKind, out: &mut Vec<&'a BoundExpr>
         NodeKind::Memoize(n) => out.extend(n.keys.iter()),
         NodeKind::Distinct(_)
         | NodeKind::SetOp(_)
-        | NodeKind::Append(_)
         | NodeKind::Materialize(_)
         | NodeKind::LockRows(_) => {}
+        NodeKind::Append(n) => {
+            if let Some(prune) = &n.prune {
+                prune.exprs(out);
+            }
+        }
         NodeKind::ModifyTable(n) => {
             if let Some(ins) = &n.insert {
                 for (_, e) in &ins.defaults {
@@ -1011,7 +1019,7 @@ fn elide_identity_project(node: &mut PlanNode) {
     if !is_identity_project(node) {
         return;
     }
-    let placeholder = PlanNode::new(NodeKind::Append(AppendNode { children: Vec::new() }), Vec::new());
+    let placeholder = PlanNode::new(NodeKind::Append(AppendNode { children: Vec::new(), rels: Vec::new(), prune: None, removed: 0 }), Vec::new());
     let old = std::mem::replace(node, placeholder);
     let PlanNode { kind, out, est, props, vars, ordering, level } = old;
     match kind {
@@ -1123,6 +1131,7 @@ mod tests {
             depends_on_role: false,
             deps: PlanDeps::default(),
             unscanned: Vec::new(),
+            partitioned: Vec::new(),
             catalog_version: CatalogVersion::default(),
         }
     }

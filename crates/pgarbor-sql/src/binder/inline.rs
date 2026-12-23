@@ -62,7 +62,7 @@ pub fn body_error(mut e: PgError, f: &Function, purpose: Purpose) -> PgError {
 }
 
 /// The value `statement`, the whole body of `f`, returns, if it can stand in place of a call.
-pub fn inlinable_value<'s>(f: &Function, statement: &'s BoundStatement) -> Option<&'s BoundExpr> {
+pub fn inlinable_value<'s>(f: &Function, statement: &'s BoundStatement, purpose: Purpose) -> Option<&'s BoundExpr> {
     let BoundStatement::Query(query) = statement else { return None };
     let QueryBody::Select(select) = &query.body else { return None };
     let plain = query.ctes.is_empty()
@@ -85,7 +85,8 @@ pub fn inlinable_value<'s>(f: &Function, statement: &'s BoundStatement) -> Optio
     let fits = plain
         && is_candidate(f)
         && target.expr.volatility() <= declared_volatility(f)
-        && (!f.strict || is_strict_in_all(&target.expr, params));
+        // A function that is run has only arguments that are not NULL if it is strict.
+        && (!f.strict || matches!(purpose, Purpose::Evaluate) || is_strict_in_all(&target.expr, params));
     fits.then_some(&target.expr)
 }
 
@@ -96,12 +97,12 @@ fn is_input(mode: ArgMode) -> bool {
 /// The body of `f` as an expression over its parameters, converted to the declared result type. `None` if a call is
 /// not replaced by it. Errors have the context of [`body_error`].
 pub(super) fn body_value(b: &mut Binder, f: &Function, call: &FuncCallExpr, purpose: Purpose) -> Result<Option<BoundExpr>> {
-    analyze_body(b, f, call).map_err(|e| body_error(e, f, purpose))
+    analyze_body(b, f, call, purpose).map_err(|e| body_error(e, f, purpose))
 }
 
-fn analyze_body(b: &mut Binder, f: &Function, call: &FuncCallExpr) -> Result<Option<BoundExpr>> {
+fn analyze_body(b: &mut Binder, f: &Function, call: &FuncCallExpr, purpose: Purpose) -> Result<Option<BoundExpr>> {
     let Some(bound) = analyze_statement(b, f, call)? else { return Ok(None) };
-    let Some(value) = inlinable_value(f, &bound) else { return Ok(None) };
+    let Some(value) = inlinable_value(f, &bound, purpose) else { return Ok(None) };
     let result = call_result(f, value);
     if value.ty.oid == result {
         return Ok(Some(value.clone()));

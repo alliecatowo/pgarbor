@@ -570,6 +570,7 @@ fn collation_for_call(arg: BoundExpr) -> crate::ir::FuncCallExpr {
         sql_normalize: false,
         sql_at_time_zone: false,
         sql_at_local: false,
+        identity_next: false,
         input_collation: 0,
         packed_arg: false,
     }
@@ -1024,7 +1025,7 @@ pub(super) fn bind_subscripts(b: &mut Binder, cur: BoundArg, chain: &[AccessExpr
     let is_slice = chain.iter().any(|a| matches!(a, AccessExpr::Subscript(Subscript::Slice { .. })));
     if is_slice && fixed_length.is_some() {
         let msg = "slices of fixed-length arrays not implemented";
-        return Err(diag::with_position(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, msg), pos));
+        return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, msg));
     }
     let mut items: Vec<SubscriptItem> = Vec::with_capacity(chain.len());
     for access in chain {

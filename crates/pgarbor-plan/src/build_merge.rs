@@ -333,10 +333,11 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
     let (returning, out) = lower_returning(st, &m.returning, &rows, &ret_map)?;
 
     let table = table_ref(target, &target_alias(&m.range_table, m.target_rt, &target.name));
-    crate::inherit::name_only_member(&mut input, &table);
+    let mut members = Vec::new();
+    crate::inherit::changed_members(st, &input, m.target_rt, &mut members);
     let node = ModifyTableNode {
         op: ModifyOp::Merge,
-        target: ModifyTarget { table, meta: target.clone(), checks: target_checks(target)?, wco: crate::build_dml::target_wco(st, target)? },
+        target: ModifyTarget { table, rt: m.target_rt, members, meta: target.clone(), checks: target_checks(target)?, wco: crate::build_dml::target_wco(st, target)? },
         input,
         rowid_slot: Some(rowid_slot),
         insert: None,

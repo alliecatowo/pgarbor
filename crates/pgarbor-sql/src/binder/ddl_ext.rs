@@ -570,6 +570,11 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
             if_exists: *if_exists,
             cascade: *cascade,
         })),
+        ExtStmt::DropTsParsers { template, names, if_exists } => Ok(ext(ExtDdl::DropTsParsers {
+            template: *template,
+            names: names.iter().map(|n| qname(b, n)).collect::<Result<_>>()?,
+            if_exists: *if_exists,
+        })),
         ExtStmt::CreateOperator { name, defs } => {
             let name = oper_qname(b, name);
             let defs = def_items(b, defs)?;
@@ -629,6 +634,11 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
                             let mut n = PgError::notice(format!("type \"{}\" does not exist, skipping", a.ty.grammar_text()));
                             n.sqlstate = SqlState::SUCCESSFUL_COMPLETION;
                             notices.push(n);
+                            skip = true;
+                            break;
+                        }
+                        Err(e) if *if_exists && e.sqlstate == SqlState::INVALID_SCHEMA_NAME => {
+                            notices.push(PgError::notice(format!("{}, skipping", e.message)));
                             skip = true;
                             break;
                         }

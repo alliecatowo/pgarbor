@@ -569,6 +569,8 @@ struct Printer<'e> {
     cur_enc: Vec<String>,
     /// The next select list belongs to a routine's `RETURN expr` (PG `Query.isReturn`).
     is_return: bool,
+    /// Deparsing a routine body: output column names do not matter there (PG `colNamesVisible` false).
+    routine_body: bool,
 }
 
 impl<'e> Printer<'e> {
@@ -590,6 +592,7 @@ impl<'e> Printer<'e> {
             cur_grouping_keys: Vec::new(),
             cur_enc: Vec::new(),
             is_return: false,
+            routine_body: false,
         }
     }
 
@@ -1864,6 +1867,8 @@ struct DepCollector<'a> {
     views: Vec<Oid>,
     out: Vec<ObjAddr>,
     seen: HashSet<ObjAddr>,
+    /// The types that the expressions met name themselves (`binder::type_usage`).
+    named: Vec<Oid>,
     /// Plans of the casts met, for [`query_casts`].
     casts: Vec<CastPlan>,
     /// Name lists of the XML constructs met, for [`query_xml_names`].
@@ -1912,6 +1917,11 @@ pub fn view_dependencies(
     Ok(collect_references(env, q, views)?.out)
 }
 
+/// The user types that `q` names; `views` are the views expanded while binding it.
+pub(crate) fn query_named_types(env: &pgarbor_catalog::CatalogEnv, q: &BoundQuery, views: &[Oid]) -> Result<Vec<Oid>> {
+    Ok(collect_references(env, q, views)?.named)
+}
+
 /// The view (or relation) owning every output column of `query`, unless one of its own range entries
 /// shows the same one: the mark `from::expand_view` leaves on an expansion.
 fn expansion_owner(query: &BoundQuery) -> Option<Oid> {
@@ -1943,6 +1953,7 @@ pub fn statement_dependencies(env: &pgarbor_catalog::CatalogEnv, stmt: &BoundSta
         out: Vec::new(),
         seen: HashSet::new(),
         casts: Vec::new(),
+        named: Vec::new(),
         xml: Vec::new(),
         stored: false,
     };
@@ -2037,18 +2048,28 @@ pub(crate) fn reg_constant_dependency(env: &pgarbor_catalog::CatalogEnv, type_oi
 /// Dependencies of a sub-select inside an expression over the columns of `table` (a policy): the
 /// query level around it has that relation as its only entry.
 pub(crate) fn sublink_dependencies(env: &pgarbor_catalog::CatalogEnv, q: &BoundQuery, table: Option<Oid>) -> Result<Vec<ObjAddr>> {
+    Ok(sublink_references(env, q, table)?.0)
+}
+
+/// The user types that the sub-select `q` of an expression names.
+pub(crate) fn sublink_named_types(env: &pgarbor_catalog::CatalogEnv, q: &BoundQuery) -> Result<Vec<Oid>> {
+    Ok(sublink_references(env, q, None)?.1)
+}
+
+fn sublink_references(env: &pgarbor_catalog::CatalogEnv, q: &BoundQuery, table: Option<Oid>) -> Result<(Vec<ObjAddr>, Vec<Oid>)> {
     let mut d = DepCollector {
         env,
         out: Vec::new(),
         seen: HashSet::new(),
         casts: Vec::new(),
+        named: Vec::new(),
         xml: Vec::new(),
         outer_table: table,
         views: Vec::new(),
         stored: true,
     };
     collect_query(q, &mut vec![&[]], &mut d)?;
-    Ok(d.out)
+    Ok((d.out, d.named))
 }
 
 fn collect_references<'a>(
@@ -2063,6 +2084,7 @@ fn collect_references<'a>(
         out: Vec::new(),
         seen: HashSet::new(),
         casts: Vec::new(),
+        named: Vec::new(),
         stored: true,
         xml: Vec::new(),
     };
@@ -2234,6 +2256,7 @@ fn collect_range_entry<'q>(entry: &'q RangeEntry, stack: &mut Vec<&'q [RangeEntr
             // reads those columns.
             if needs_coldefs(d.env, &f.expr) {
                 f.columns.iter().for_each(|c| d.add_type(c.ty.oid));
+                d.named.extend(f.columns.iter().map(|c| c.ty.oid).filter(|oid| *oid >= FIRST_NORMAL_OBJECT_ID));
             }
             collect_expr(&f.expr, stack, d)
         }),
@@ -2355,6 +2378,7 @@ fn collect_expr<'q>(
                 columns.iter().for_each(|c| d.add_type(c.ty.oid));
             }
         }
+        d.named.extend(crate::binder::type_usage::named_type(node));
         for op in node_operators(&node.kind) {
             d.add_operator(op);
         }
@@ -2607,6 +2631,7 @@ mod tests {
                 sql_normalize: false,
                 sql_at_time_zone: false,
                 sql_at_local: false,
+                identity_next: false,
                 input_collation: 0,
                 packed_arg: false,
             })),

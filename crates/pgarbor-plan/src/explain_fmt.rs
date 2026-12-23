@@ -774,10 +774,8 @@ impl<'a> Builder<'a> {
         children.extend(sub_blocks);
         let mut members = Vec::new();
         if let NodeKind::ModifyTable(m) = &node.kind {
-            let mut tables = Vec::new();
-            crate::inherit::changed_members(&m.input, &m.target.table, &mut tables);
             let verb = label.split(' ').next().unwrap_or_default();
-            for table in tables {
+            for table in m.target.members.iter().map(|m| &m.table) {
                 members.push(format!("{verb} on {}", crate::explain::rel_display(table, self.opts.verbose)?));
             }
         }
@@ -800,6 +798,11 @@ impl<'a> Builder<'a> {
     fn runtime_props(&self, node: &PlanNode, actual: Option<NodeActual>) -> Vec<Prop> {
         let text = self.opts.format == ExplainFormat::Text;
         let mut props = with_removed_by_filter(&node.props, actual, text);
+        if let NodeKind::Append(a) = &node.kind {
+            if a.removed > 0 {
+                props.push(int_prop("Subplans Removed", a.removed as u64));
+            }
+        }
         let shown = |p: &Prop| !text || (self.opts.verbose && matches!(p.value, PropValue::Bool(true)));
         props.retain(|p| p.key != crate::explain::INNER_UNIQUE || shown(p));
         let int = int_prop;
@@ -1574,6 +1577,7 @@ mod tests {
             depends_on_role: false,
             deps: PlanDeps::default(),
             unscanned: Vec::new(),
+            partitioned: Vec::new(),
             catalog_version: CatalogVersion::default(),
         }
     }

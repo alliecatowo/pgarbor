@@ -519,6 +519,12 @@ pub fn returnable(env: &CatalogEnv, method: IndexMethod, position: usize, opclas
     }
 }
 
+/// Strategy of the built-in operator `op` in the built-in btree operator families.
+pub fn btree_strategy(op: Oid) -> Option<i16> {
+    let btree = IndexMethod::Btree.am_oid();
+    builtin::ext_rows::AMOPS.iter().find(|r| r.7 == btree && r.6 == op && r.5 == b's').map(|r| r.4)
+}
+
 /// Whether `op` can order rows (PG `get_ordering_op_properties`): the direction it sorts in, true for
 /// descending, when it is the `<` or `>` member of a btree operator family.
 pub fn ordering_operator(env: &CatalogEnv, op: Oid) -> Option<bool> {

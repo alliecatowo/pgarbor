@@ -69,7 +69,7 @@ use crate::binder::expr::bind_expr;
 use crate::binder::routine::reprint_body;
 use crate::binder::rule_ddl::reprint_rule;
 use crate::binder::select::bind_subselect;
-use crate::binder::stored::{bind_stored_expr, row_type_of, store_expr, table_row_scope};
+use crate::binder::stored::{bind_stored_expr, row_type_of, store_again, table_row_scope};
 use crate::deparse::expr::deparse_expr;
 use crate::deparse::query::deparse_viewdef;
 use crate::deparse::{DeparseCtx, DeparseOptions, TableColumns};
@@ -160,7 +160,7 @@ fn reprint(
             deparse_viewdef(new, &bound, &names, DeparseOptions::default(), &pgarbor_types::IoConfig::default())?
         } else {
             let bound = bind_stored_expr(b, stored, owner, policy_ctx())?;
-            with_binder(new, &stored.sql, |printer| store_expr(printer, &bound, Some(owner), &column))?.sql
+            with_binder(new, &stored.sql, |printer| store_again(printer, &bound, Some(owner), &column))?.sql
         };
         Ok((sql, b.bare_outer == Some(true)))
     })
@@ -269,15 +269,15 @@ const QUERY_START: &[&str] = &["SELECT", "VALUES", "WITH"];
 
 fn relation_name(env: &CatalogEnv, oid: Oid) -> Result<String> {
     env.snapshot()
-        .relation(oid)
-        .map(|r| r.name.clone())
+        .class_identity(oid)
+        .map(|(_, name, _)| name.to_string())
         .ok_or_else(|| PgError::internal(format!("relation {oid} not found while rewriting a stored expression")))
 }
 
 fn relation_namespace(env: &CatalogEnv, oid: Oid) -> Result<Oid> {
     env.snapshot()
-        .relation(oid)
-        .map(|r| r.namespace)
+        .class_identity(oid)
+        .map(|(namespace, _, _)| namespace)
         .ok_or_else(|| PgError::internal(format!("relation {oid} not found while rewriting a stored expression")))
 }
 

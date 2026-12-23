@@ -67,6 +67,9 @@ fn diff_map<K: Ord + Copy, V: PartialEq>(
 /// Compare two snapshots (module docs).
 pub fn diff(old: &CatalogSnapshot, new: &CatalogSnapshot) -> Invalidation {
     let mut inv = Invalidation::default();
+    if !old.reads_same_partitions(new) {
+        inv.changed.extend(old.still_read().chain(new.still_read()).map(ObjectAddress::relation));
+    }
     if old.ptr_eq(new) || old.version() == new.version() {
         return inv;
     }
@@ -137,11 +140,16 @@ pub fn plan_is_stale(deps: &PlanDeps, inv: &Invalidation, old: &CatalogSnapshot,
 }
 
 /// True when an index or constraint belonging to `table` is among the changed objects (a plan over
-/// `table` may have chosen or relied on it).
+/// `table` may have chosen or relied on it), or a table that is or was a child of it: a plan of a table
+/// lists its children, and has no other trace of one attached or created since.
 pub fn table_children_changed(table: Oid, inv: &Invalidation, old: &CatalogSnapshot, new: &CatalogSnapshot) -> bool {
     inv.changed.iter().any(|a| match a.class {
         ObjClass::Relation => {
-            new.index(a.oid).is_some_and(|i| i.table == table) || old.index(a.oid).is_some_and(|i| i.table == table)
+            let child = |snap: &CatalogSnapshot| snap.relation(a.oid).is_some_and(|r| r.inherits.contains(&table));
+            new.index(a.oid).is_some_and(|i| i.table == table)
+                || old.index(a.oid).is_some_and(|i| i.table == table)
+                || child(new)
+                || child(old)
         }
         ObjClass::Constraint => {
             new.constraint(a.oid).is_some_and(|c| c.table == table)

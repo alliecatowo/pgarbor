@@ -39,6 +39,7 @@ use crate::data::CatalogData;
 use crate::errors;
 use crate::model::*;
 use crate::txn::CatalogTxn;
+use pgarbor_types::crypto::{password_type, PasswordType};
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState, FIRST_NORMAL_OID};
 
 // ------------------------------------------------------------------ private helpers (free functions:
@@ -129,23 +130,20 @@ fn reserved_name(name: &str) -> bool {
     name.starts_with("pg_")
 }
 
-/// PG `get_password_type` classification: only verifiers are storable.
-fn is_hashed_password(p: &str) -> bool {
-    if p.starts_with("SCRAM-SHA-256$") {
-        return true;
-    }
-    p.len() == 35
-        && p.starts_with("md5")
-        && p.as_bytes()[3..].iter().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
-}
+/// The longest password hash that is stored (PG `MAX_ENCRYPTED_PASSWORD_LEN`).
+const MAX_ENCRYPTED_PASSWORD_LEN: usize = 512;
 
 /// Validate a password for storage. `Ok(None)` = cleared (empty string; the caller queues the NOTICE).
 fn check_password(p: &str) -> Result<Option<String>> {
     if p.is_empty() {
         return Ok(None);
     }
-    if !is_hashed_password(p) {
+    if password_type(p) == PasswordType::Plaintext {
         return Err(errors::password_not_hashed());
+    }
+    if p.len() > MAX_ENCRYPTED_PASSWORD_LEN {
+        return Err(PgError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, "encrypted password is too long")
+            .with_detail(format!("Encrypted passwords must be no longer than {MAX_ENCRYPTED_PASSWORD_LEN} bytes.")));
     }
     Ok(Some(p.to_string()))
 }
@@ -638,6 +636,10 @@ impl<'a> CatalogTxn<'a> {
         if !is_super(&self.data, cur) {
             let o = GrantOpts { admin: Some(true), inherit: Some(false), set: Some(false) };
             add_role_mems(self, BOOTSTRAP_SUPERUSER, oid, &[cur], BOOTSTRAP_SUPERUSER, o)?;
+            if let Some(g) = spec.self_grant {
+                let o = GrantOpts { admin: Some(false), inherit: Some(g.inherit), set: Some(g.set) };
+                add_role_mems(self, cur, oid, &[cur], cur, o)?;
+            }
         }
 
         if !spec.members.is_empty() {
@@ -663,6 +665,9 @@ impl<'a> CatalogTxn<'a> {
             check_conn_limit(l)?;
         }
         let target = attrs(&self.data, role).ok_or_else(|| errors::cache_lookup_failed("role", role))?;
+        if reserved_name(&target.name) {
+            return Err(errors::reserved_role_name(&target.name).with_detail("Cannot alter reserved roles."));
+        }
         if !self.data.roles.contains_key(&role) {
             return Err(builtin_role_error("alter role", &target.name));
         }
@@ -711,6 +716,13 @@ impl<'a> CatalogTxn<'a> {
             if changes.bypass_rls.is_some() && !has_bypassrls(&self.data, cur) {
                 return Err(change_attr("BYPASSRLS"));
             }
+        }
+
+        if changes.members.is_some() && !is_admin_of_role(&self.data, cur, role) {
+            return Err(errors::permission_denied_to("alter role").with_detail(format!(
+                "Only roles with the ADMIN option on role \"{}\" may add or drop members.",
+                target.name
+            )));
         }
 
         // PG raises ERRCODE_FEATURE_NOT_SUPPORTED (0A000) here (the doc comment above says 42501).
@@ -766,7 +778,16 @@ impl<'a> CatalogTxn<'a> {
                 r.valid_until = *v;
             }
             Ok(())
-        })
+        })?;
+
+        let Some(change) = &changes.members else { return Ok(()) };
+        let env = self.env()?;
+        let members = change.members.iter().map(|name| env.role_oid(name)).collect::<Result<Vec<_>>>()?;
+        if change.drop {
+            self.del_role_mems(role, &members, 0, None, false)
+        } else {
+            add_role_mems(self, cur, role, &members, 0, GrantOpts::default())
+        }
     }
 
     /// ALTER ROLE `role` RENAME TO `new_name`: duplicate 42710; `pg_` prefix 42939; the session /
@@ -1137,21 +1158,33 @@ impl<'a> CatalogTxn<'a> {
             return Err(errors::cache_lookup_failed("role", spec.role));
         }
         check_membership_authorization(&self.data, cur, spec.role, false)?;
-        let grantor = check_role_grantor(&self.data, cur, spec.role, normalize_grantor(cur, spec.grantor), false)?;
-        let rolename = name_of(&self.data, spec.role);
+        self.del_role_mems(spec.role, &[spec.member], normalize_grantor(cur, spec.grantor), option, cascade)
+    }
 
-        let mem: Vec<RoleMembership> = memberships(&self.data).into_iter().filter(|e| e.role == spec.role).collect();
+    /// PG `DelRoleMems`: every member is planned before any grant is removed.
+    fn del_role_mems(
+        &mut self,
+        role: Oid,
+        members: &[Oid],
+        grantor: Oid,
+        option: Option<MembershipOption>,
+        cascade: bool,
+    ) -> Result<()> {
+        let grantor = check_role_grantor(&self.data, self.current_user(), role, grantor, false)?;
+        let rolename = name_of(&self.data, role);
+
+        let mem: Vec<RoleMembership> = memberships(&self.data).into_iter().filter(|e| e.role == role).collect();
         let mut actions = vec![RevokeAction::Noop; mem.len()];
-        let found = plan_single_revoke(&mem, &mut actions, spec.member, grantor, option, cascade)?;
-        if !found {
-            let w = warning_msg(format!(
-                "role \"{}\" has not been granted membership in role \"{}\" by role \"{}\"",
-                name_of(&self.data, spec.member),
-                rolename,
-                name_of(&self.data, grantor)
-            ));
-            self.notice(w);
-            return Ok(());
+        for &member in members {
+            if !plan_single_revoke(&mem, &mut actions, member, grantor, option, cascade)? {
+                let w = warning_msg(format!(
+                    "role \"{}\" has not been granted membership in role \"{}\" by role \"{}\"",
+                    name_of(&self.data, member),
+                    rolename,
+                    name_of(&self.data, grantor)
+                ));
+                self.notice(w);
+            }
         }
 
         // Builtin memberships are not persisted and cannot be changed.
@@ -1204,12 +1237,18 @@ mod tests {
     }
 
     #[test]
-    fn password_classification() {
-        assert!(is_hashed_password("SCRAM-SHA-256$4096:abc$def:ghi"));
-        assert!(is_hashed_password(&format!("md5{}", "a".repeat(32))));
-        assert!(!is_hashed_password(&format!("md5{}", "A".repeat(32))));
-        assert!(!is_hashed_password("hunter2"));
-        assert!(!is_hashed_password("md5abc"));
+    fn only_complete_and_short_secrets_are_stored() {
+        let secret = |iterations: &str| {
+            format!("SCRAM-SHA-256${iterations}:wNFxNSk1hAXBkgub8py3bg==$65zC6E+R0U7tiYTC9+Wtq4Thw6gUDj3eDCINij8TflU=:rC1I7tcVugrHEY2DT0iPjGyjM4aJxkMM9n8WBxtUtHU=")
+        };
+        assert_eq!(check_password("").unwrap(), None);
+        assert_eq!(check_password(&secret("4096")).unwrap(), Some(secret("4096")));
+        assert!(check_password(&format!("md5{}", "a".repeat(32))).unwrap().is_some());
+        assert!(check_password("SCRAM-SHA-256$4096:abc$def:ghi").is_err());
+        assert!(check_password("hunter2").is_err());
+        let e = check_password(&secret(&format!("{}4096", "0".repeat(400)))).unwrap_err();
+        assert_eq!((e.sqlstate, e.message.as_str()), (SqlState::PROGRAM_LIMIT_EXCEEDED, "encrypted password is too long"));
+        assert_eq!(e.detail.as_deref(), Some("Encrypted passwords must be no longer than 512 bytes."));
     }
 
     #[test]
@@ -1253,6 +1292,26 @@ mod tests {
 
         p.password = Some(format!("md5{}", "0".repeat(32)));
         assert!(mk(&mut kv, &env, &p).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn a_creator_grants_the_role_to_itself_when_asked() -> Result<()> {
+        let (mut kv, env) = testing::bootstrapped()?;
+        let mut spec = CreateRoleSpec::new("creator");
+        spec.create_role = true;
+        let (creator, env) = mk(&mut kv, &env, &spec)?;
+        let env = env.with_current_user(creator, &crate::SearchPath::default())?;
+        let mut spec = CreateRoleSpec::new("made");
+        spec.self_grant = Some(SelfGrant { inherit: false, set: true });
+        let (made, env) = mk(&mut kv, &env, &spec)?;
+        let mut grants: Vec<_> = memberships(env.snapshot().data())
+            .into_iter()
+            .filter(|e| e.role == made)
+            .map(|e| (e.grantor, e.admin_option, e.inherit_option, e.set_option))
+            .collect();
+        grants.sort_unstable();
+        assert_eq!(grants, [(BOOTSTRAP_SUPERUSER, true, false, false), (creator, false, false, true)]);
         Ok(())
     }
 

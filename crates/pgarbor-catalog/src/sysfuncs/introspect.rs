@@ -136,7 +136,7 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
             true_type(ctx, args).map(|found| found.map_or(Datum::Null, |(_, typmod)| Datum::Int4(typmod)))
         }
         "pg_partition_root" => Ok(partition_member(ctx, args).map_or(Datum::Null, |rel| {
-            let root = ctx.env.snapshot().partition_ancestors(rel).last().copied().unwrap_or(rel);
+            let root = ctx.env.snapshot().attached_ancestors(rel).last().copied().unwrap_or(rel);
             Datum::Oid(root)
         })),
         other => Err(PgError::internal(format!("function {other} is not a scalar introspection function"))),
@@ -153,7 +153,7 @@ pub fn call_set(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Res
         "aclexplode" => aclexplode_rows(ctx, args),
         "pg_partition_tree" => Ok(partition_member(ctx, args).map_or_else(Vec::new, |rel| partition_tree_rows(ctx, rel))),
         "pg_partition_ancestors" => Ok(partition_member(ctx, args).map_or_else(Vec::new, |rel| {
-            std::iter::once(rel).chain(ctx.env.snapshot().partition_ancestors(rel)).map(Datum::Oid).collect()
+            std::iter::once(rel).chain(ctx.env.snapshot().attached_ancestors(rel)).map(Datum::Oid).collect()
         })),
         "pg_get_catalog_foreign_keys" => Ok(catalog_fk_rows()),
         other => Err(PgError::internal(format!("function {other} is not a set-returning introspection function"))),
@@ -172,7 +172,7 @@ fn partition_member(ctx: &CatalogCallCtx, args: &[Datum]) -> Option<Oid> {
 /// partitions of one parent in OID order (PG `find_all_inheritors`).
 fn partition_tree_rows(ctx: &CatalogCallCtx, root: Oid) -> Vec<Datum> {
     let snap = ctx.env.snapshot();
-    let mut tree = vec![(root, snap.partition_parent(root), 0i32)];
+    let mut tree = vec![(root, snap.attached_ancestors(root).first().copied(), 0i32)];
     let mut next = 0;
     while let Some(&(parent, _, level)) = tree.get(next) {
         for child in snap.partition_children(parent) {
@@ -337,8 +337,13 @@ fn filenode_relation(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
     let first = snap.filenode_of(filenode) == filenode
         && snap.class_identity(filenode).is_some_and(|(_, _, kind)| kind.has_storage());
     let owner = if first { Some(filenode) } else { rewritten().filter(|_| filenode != 0) };
+    // Temporary relations are not found by file node (`RelidByFilenode` skips them).
+    let temp = |oid: Oid| match snap.relation(oid) {
+        Some(r) => r.persistence == crate::model::Persistence::Temp,
+        None => snap.index(oid).and_then(|i| snap.relation(i.table)).is_some_and(|t| t.persistence == crate::model::Persistence::Temp),
+    };
     Ok(match owner {
-        Some(oid) if tablespace == relation_tablespace(ctx.env, oid) => Datum::Oid(oid),
+        Some(oid) if tablespace == relation_tablespace(ctx.env, oid) && !temp(oid) => Datum::Oid(oid),
         _ => Datum::Null,
     })
 }
@@ -346,7 +351,7 @@ fn filenode_relation(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
 /// The tablespace that holds the relation or index `oid`.
 fn relation_tablespace(env: &CatalogEnv, oid: Oid) -> Oid {
     let snap = env.snapshot();
-    if crate::vrel::pg_class::SHARED_CATALOGS.contains(&oid) {
+    if crate::builtin::is_shared_relation(oid) {
         return GLOBAL_TABLESPACE;
     }
     let index = || snap.index(oid).or_else(|| snap.toast_indexes().find(|i| i.oid == oid)).map(|i| i.tablespace);
@@ -677,13 +682,32 @@ fn input_error(ctx: &CatalogCallCtx, value: &str, type_name: &str) -> Result<Opt
     io_ctx.now = ctx.session.transaction_timestamp();
     match io::input(&io_ctx, ty, value) {
         Ok(_) => Ok(None),
-        Err(err) if is_hard_error(&err) => Err(err),
+        Err(err) if is_hard_error(&err) || is_hard_name_error(ty, &err) => Err(err),
         Err(err) => Ok(Some(err)),
     }
 }
 
 fn is_hard_error(err: &PgError) -> bool {
     matches!(err.sqlstate.class(), "XX" | "53" | "54" | "57" | "58" | "0A")
+}
+
+/// PostgreSQL's `reg*` input functions report only some failures softly. The type-name grammar, type
+/// modifiers and over-long qualified names raise even here; a blank or `SETOF` name is the soft one.
+fn is_hard_name_error(ty: pgarbor_types::TypeId, err: &PgError) -> bool {
+    use pgarbor_types::oids;
+    let reads_names = matches!(
+        ty.oid,
+        oids::REGTYPE
+            | oids::REGPROC
+            | oids::REGPROCEDURE
+            | oids::REGOPER
+            | oids::REGOPERATOR
+            | oids::REGCLASS
+            | oids::REGCOLLATION
+    );
+    reads_names
+        && (err.sqlstate == SqlState::SYNTAX_ERROR && !err.message.starts_with("invalid type name")
+            || err.sqlstate == SqlState::INVALID_PARAMETER_VALUE)
 }
 
 fn input_is_valid(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
@@ -836,10 +860,15 @@ fn acldefault_fn(_ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
 
 /// The items of an `aclitem[]` argument (PG `check_acl`); `None` for a NULL argument.
 fn acl_arg(ctx: &CatalogCallCtx, args: &[Datum], i: usize) -> Result<Option<Vec<AclItem>>> {
-    let arr = match args.get(i) {
-        None | Some(Datum::Null) => return Ok(None),
-        Some(Datum::Array(arr)) => arr,
-        Some(other) => return Err(PgError::internal(format!("expected aclitem[], got {}", other.variant_name()))),
+    args.get(i).map_or(Ok(None), |d| acl_from_datum(ctx.env, d))
+}
+
+/// The items of an `aclitem[]` value; `None` for NULL.
+pub(crate) fn acl_from_datum(env: &CatalogEnv, value: &Datum) -> Result<Option<Vec<AclItem>>> {
+    let arr = match value {
+        Datum::Null => return Ok(None),
+        Datum::Array(arr) => arr,
+        other => return Err(PgError::internal(format!("expected aclitem[], got {}", other.variant_name()))),
     };
     if arr.ndims() != 1 {
         return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "ACL arrays must be one-dimensional"));
@@ -847,20 +876,20 @@ fn acl_arg(ctx: &CatalogCallCtx, args: &[Datum], i: usize) -> Result<Option<Vec<
     if arr.items.iter().any(Datum::is_null) {
         return Err(PgError::new(SqlState::NULL_VALUE_NOT_ALLOWED, "ACL arrays must not contain null values"));
     }
-    arr.items.iter().map(|d| acl_item(ctx, d)).collect::<Result<Vec<_>>>().map(Some)
+    arr.items.iter().map(|d| acl_item(env, d)).collect::<Result<Vec<_>>>().map(Some)
 }
 
 fn acl_item_arg(ctx: &CatalogCallCtx, args: &[Datum], i: usize) -> Result<Option<AclItem>> {
-    args.get(i).filter(|d| !d.is_null()).map(|d| acl_item(ctx, d)).transpose()
+    args.get(i).filter(|d| !d.is_null()).map(|d| acl_item(ctx.env, d)).transpose()
 }
 
 /// The item behind an `aclitem` value, which is kept in its output form.
-fn acl_item(ctx: &CatalogCallCtx, d: &Datum) -> Result<AclItem> {
+fn acl_item(env: &CatalogEnv, d: &Datum) -> Result<AclItem> {
     let text =
         d.as_str().ok_or_else(|| PgError::internal(format!("expected aclitem, got {}", d.variant_name())))?;
     let role_oid = |name: &str| match name.strip_prefix(ACL_ROLE_OID) {
         Some(oid) => oid.parse().ok(),
-        None => ctx.env.role_oid(name).ok(),
+        None => env.role_oid(name).ok(),
     };
     parse_acl_item(text, text, &role_oid)
 }

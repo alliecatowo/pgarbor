@@ -1,442 +1,674 @@
-//! Partitions that cannot have a row a query asks for (PG `prune_append_rel_partitions`).
+//! Partitions that cannot have a row a query asks for (PG `partprune.c`): the conditions on a partitioned table become
+//! [`PruneStep`]s, which [`PartitionBounds`] answers.
 //!
-//! Only conditions that compare a key column with a constant count. A partition stays unless its bound and the conditions
-//! contradict each other, so what is not understood here costs a scan and nothing else.
-use std::cmp::Ordering;
-use std::collections::HashSet;
+//! * [`matching`] does it while planning, with constants.
+//! * [`run_time`] makes the steps for the values that are known only when the plan runs.
+use std::collections::BTreeSet;
 
+use pgarbor_catalog::model::{AmOpEntry, AmProcEntry};
 use pgarbor_catalog::index_am;
+use pgarbor_catalog::model::common::StoredExpr;
 use pgarbor_catalog::model::Relation;
-use pgarbor_catalog::partition::{self, KeyItem, RangeDatum, ResolvedBound};
-use pgarbor_common::{Oid, Result};
-use pgarbor_sql::ir::{BoolOp, BoundExpr, ExprKind, OpExpr};
-use pgarbor_sql::predicate::strip_relabel;
-use pgarbor_types::{oids, Datum, TypeId};
+use pgarbor_catalog::partition::{self, KeyItem};
+use pgarbor_common::{Oid, PgError, Result, FIRST_NORMAL_OID};
+use pgarbor_sql::ir::{BoolOp, BoolTestKind, BooleanTest, BoundExpr, ExprKind, FuncCallExpr, NullTest, OpExpr, OpRef};
+use pgarbor_types::catalog_data::Volatility;
+use pgarbor_types::{Datum, TypeId};
 
-use crate::context::PlannerState;
-use crate::inherit::{attribute_map, map_columns};
-use crate::simplify::{fold_call, split_conjuncts};
+use crate::bitmap::key_expr;
+use crate::context::{PlanContext, PlannerState};
+use crate::plan::{NodeKind, PlanNode};
+use pgarbor_catalog::CatalogEnv;
+use crate::partprune::{self, PartitionBounds, PruneCalls, PruneStep, PruneValue};
+use crate::proof;
+use crate::pushdown::is_volatile;
+use crate::simplify::{fold_call, simplify_expr, simplify_node, split_conjuncts};
 
 /// `pg_collation` row `default`.
 const DEFAULT_COLLATION: Oid = 100;
-/// So many combinations of values given for the key columns are looked at.
-const MOST_KEYS: usize = 1000;
+/// Operator families of boolean, btree and hash.
+const BOOL_FAMILIES: [Oid; 2] = [424, 2222];
 
+/// When the steps are run, which decides what they may read.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Test {
-    Lt,
-    Le,
-    Eq,
-    Ge,
-    Gt,
+enum When {
+    /// While planning: constants.
+    Planning,
+    /// When the plan starts: also parameters of the statement and stable functions.
+    Start,
+    /// Whenever the scan starts: also values of other parts of the plan.
+    Scan,
 }
 
-impl Test {
-    fn named(op: &str) -> Option<Test> {
-        Some(match op {
-            "<" => Test::Lt,
-            "<=" => Test::Le,
-            "=" => Test::Eq,
-            ">=" => Test::Ge,
-            ">" => Test::Gt,
-            _ => return None,
+struct KeyColumn {
+    /// The key as conditions have it; `None` if its text no longer binds.
+    expr: Option<BoundExpr>,
+    item: KeyItem,
+    /// `opcintype`.
+    input: Oid,
+    family: Oid,
+    operators: Vec<AmOpEntry>,
+    procs: Vec<AmProcEntry>,
+}
+
+struct Key {
+    strategy: u8,
+    columns: Vec<KeyColumn>,
+}
+
+impl Key {
+    /// The key of `rel`, which is range entry `rt`.
+    fn of(st: &mut PlannerState, rel: &Relation, rt: u32) -> Result<Option<Key>> {
+        let Some(key) = &rel.partition_key else { return Ok(None) };
+        let env = st.ctx.env;
+        let mut exprs = key.exprs.iter();
+        let mut columns = Vec::with_capacity(key.columns.len());
+        for (attnum, item) in key.columns.iter().zip(partition::key_items(env, rel)) {
+            let expr = match *attnum {
+                a if a > 0 => Some(BoundExpr::column(0, rt, a, item.ty)),
+                _ => match exprs.next() {
+                    Some(stored) => key_expr(st, stored, rel.oid, rt)?,
+                    None => None,
+                },
+            };
+            let family = index_am::opclass_family(env, item.opclass).unwrap_or(0);
+            columns.push(KeyColumn {
+                expr,
+                item,
+                input: index_am::opclass_input_type(env, item.opclass).unwrap_or(0),
+                family,
+                operators: env.family_operators(family),
+                procs: env.family_procs(family),
+            });
+        }
+        Ok(Some(Key { strategy: key.strategy, columns }))
+    }
+}
+
+/// The partitions of `rel`, range entry `rt`, that can have rows passing `quals`: places in `bounds.parts`.
+pub(crate) fn matching(st: &mut PlannerState, rel: &Relation, rt: u32, bounds: &PartitionBounds, quals: &[BoundExpr]) -> Result<BTreeSet<usize>> {
+    let all = || (0..bounds.parts.len()).collect();
+    if quals.is_empty() || bounds.parts.is_empty() || !st.ctx.options.enable_partition_pruning {
+        return Ok(all());
+    }
+    let Some(steps) = generate(st, rel, rt, bounds, quals, When::Planning)? else { return Ok(BTreeSet::new()) };
+    let mut calls = Constants { ctx: st.ctx, unknown: false };
+    let found = bounds.matching(st.ctx.env, &steps.steps, &mut calls);
+    // A support function that cannot be called here leaves the choice to the executor.
+    if calls.unknown {
+        return Ok(all());
+    }
+    found
+}
+
+/// Steps for the executor.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct RunTimeSteps {
+    pub start: Vec<PruneStep>,
+    pub scan: Vec<PruneStep>,
+}
+
+/// The steps by which the executor can leave out partitions of `rel` that [`matching`] had to keep, if there are any.
+pub(crate) fn run_time(st: &mut PlannerState, rel: &Relation, rt: u32, bounds: &PartitionBounds, quals: &[BoundExpr]) -> Result<Option<RunTimeSteps>> {
+    if quals.is_empty() || bounds.parts.is_empty() || !st.ctx.options.enable_partition_pruning {
+        return Ok(Some(RunTimeSteps::default()));
+    }
+    let Some(at_start) = generate(st, rel, rt, bounds, quals, When::Start)? else { return Ok(None) };
+    let mut out = RunTimeSteps::default();
+    if at_start.mutable {
+        out.start = at_start.steps;
+    }
+    if at_start.reads_plan {
+        let Some(in_scan) = generate(st, rel, rt, bounds, quals, When::Scan)? else { return Ok(None) };
+        if in_scan.steps.iter().flat_map(PruneStep::exprs).any(reads_plan) {
+            out.scan = in_scan.steps;
+        }
+    }
+    Ok(Some(out))
+}
+
+struct Generated {
+    steps: Vec<PruneStep>,
+    mutable: bool,
+    reads_plan: bool,
+}
+
+/// `None` if the conditions contradict each other.
+fn generate(st: &mut PlannerState, rel: &Relation, rt: u32, bounds: &PartitionBounds, quals: &[BoundExpr], when: When) -> Result<Option<Generated>> {
+    let none = Generated { steps: Vec::new(), mutable: false, reads_plan: false };
+    let Some(key) = Key::of(st, rel, rt)? else { return Ok(Some(none)) };
+    let mut quals: Vec<BoundExpr> = quals.iter().cloned().flat_map(split_conjuncts).collect();
+    // What is true of all rows of the table tells more about its default partition.
+    let own = match rel.partition_of {
+        Some(_) if bounds.default.is_some() => partition_qual(st, rel, rt)?,
+        _ => Vec::new(),
+    };
+    quals.extend(own.iter().cloned());
+    let mut b = Builder { rel, rt, st, key: &key, own, when, steps: Vec::new(), mutable: false, reads_plan: false };
+    if b.conjunction(&quals)?.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(Generated { steps: b.steps, mutable: b.mutable, reads_plan: b.reads_plan }))
+}
+
+/// The conditions that all rows of partition `rel` pass by its bound and those of the tables above it.
+pub(crate) fn partition_qual(st: &mut PlannerState, rel: &Relation, rt: u32) -> Result<Vec<BoundExpr>> {
+    let Some(text) = partition::constraint_def(st.ctx.env, rel.oid)? else { return Ok(Vec::new()) };
+    Ok(key_expr(st, &StoredExpr::new(text), rel.oid, rt)?.map(split_conjuncts).unwrap_or_default())
+}
+
+/// A comparison of a key column with a value.
+#[derive(Clone)]
+struct Comparison {
+    column: usize,
+    strategy: i16,
+    /// The operator is `<>`, the negation of equality.
+    not_equal: bool,
+    value: PruneValue,
+}
+
+/// What a condition says about one key column.
+enum Match {
+    Compare(Comparison),
+    /// It is NULL (`true`) or not.
+    Null(bool),
+    /// These steps, added already.
+    Steps(Vec<usize>),
+    Contradiction,
+    /// Nothing, but maybe about another column.
+    No,
+    /// Nothing, and no other column needs to be tried.
+    Never,
+}
+
+struct Builder<'a, 'c> {
+    st: &'a mut PlannerState<'c>,
+    /// The table, and its range entry.
+    rel: &'a Relation,
+    rt: u32,
+    key: &'a Key,
+    /// The conditions of the bounds of the table itself, if it has a default partition.
+    own: Vec<BoundExpr>,
+    when: When,
+    steps: Vec<PruneStep>,
+    /// A condition reads a value that is known when the plan starts, but not before.
+    mutable: bool,
+    /// A condition reads a value of another part of the plan.
+    reads_plan: bool,
+}
+
+impl Builder<'_, '_> {
+    fn add(&mut self, step: PruneStep) -> usize {
+        self.steps.push(step);
+        self.steps.len() - 1
+    }
+
+    /// Steps for all of `clauses` together: the last one has the result (PG `gen_partprune_steps_internal`). `None` if
+    /// no row passes them.
+    fn conjunction(&mut self, clauses: &[BoundExpr]) -> Result<Option<Vec<usize>>> {
+        pgarbor_common::stack::check()?;
+        let columns = self.key.columns.len();
+        if !self.own.is_empty() && proof::refuted(self.st.ctx.env, &self.own, clauses, false) {
+            return Ok(None);
+        }
+        let mut result: Vec<usize> = Vec::new();
+        let mut compared: Vec<Vec<Comparison>> = vec![Vec::new(); columns];
+        let (mut nulls, mut not_nulls) = (BTreeSet::new(), BTreeSet::new());
+        for clause in clauses {
+            if clause.is_false_const() || clause.is_null_const() {
+                return Ok(None);
+            }
+            match &clause.kind {
+                ExprKind::Bool(b) if b.op == BoolOp::Or => {
+                    let mut arms = Vec::new();
+                    let mut possible = false;
+                    for arm in &b.args {
+                        let Some(steps) = self.conjunction(std::slice::from_ref(arm))? else { continue };
+                        possible = true;
+                        // An arm that says nothing about the key leaves every partition.
+                        let last = steps.last().copied();
+                        arms.push(last.unwrap_or_else(|| self.add(PruneStep::Combine { any: true, of: Vec::new() })));
+                    }
+                    if !possible {
+                        return Ok(None);
+                    }
+                    result.push(self.add(PruneStep::Combine { any: true, of: arms }));
+                    continue;
+                }
+                ExprKind::Bool(b) if b.op == BoolOp::And => {
+                    let Some(steps) = self.conjunction(&b.args)? else { return Ok(None) };
+                    result.extend(steps.last());
+                    continue;
+                }
+                _ => {}
+            }
+            for i in 0..columns {
+                match self.match_clause(clause, i)? {
+                    Match::Compare(c) => {
+                        if nulls.contains(&i) {
+                            return Ok(None);
+                        }
+                        compared[i].push(c);
+                    }
+                    Match::Null(true) => {
+                        if not_nulls.contains(&i) || !compared[i].is_empty() {
+                            return Ok(None);
+                        }
+                        nulls.insert(i);
+                    }
+                    Match::Null(false) => {
+                        if nulls.contains(&i) {
+                            return Ok(None);
+                        }
+                        not_nulls.insert(i);
+                    }
+                    Match::Steps(steps) => result.extend(steps),
+                    Match::Contradiction => return Ok(None),
+                    Match::No => continue,
+                    Match::Never => {}
+                }
+                break;
+            }
+        }
+        let hash = self.key.strategy == b'h';
+        if !nulls.is_empty() && (!hash || nulls.len() == columns) {
+            result.push(self.add(PruneStep::Compare { strategy: None, values: Vec::new(), nulls: nulls.into_iter().collect() }));
+        } else if compared.iter().any(|c| !c.is_empty()) {
+            let steps = if hash { self.hash_steps(&compared, &nulls) } else { self.ordered_steps(&compared) };
+            result.extend(steps);
+        } else if not_nulls.len() == columns {
+            result.push(self.add(PruneStep::Compare { strategy: None, values: Vec::new(), nulls: Vec::new() }));
+        }
+        if result.len() > 1 {
+            let of = result.clone();
+            result.push(self.add(PruneStep::Combine { any: false, of }));
+        }
+        Ok(Some(result))
+    }
+
+    /// Steps from comparisons by order (PG `gen_prune_steps_from_opexps`): one for each comparison, with the comparisons
+    /// of the columns before it that go with it.
+    fn ordered_steps(&mut self, compared: &[Vec<Comparison>]) -> Vec<usize> {
+        let mut usable: Vec<&Comparison> = Vec::new();
+        for column in compared {
+            if column.is_empty() && self.key.strategy == b'r' {
+                break;
+            }
+            usable.extend(column);
+            // Columns after one that is only known not to be equal say nothing.
+            if column.iter().any(|c| matches!(c.strategy, partprune::LESS | partprune::GREATER)) {
+                break;
+            }
+        }
+        let mut out = Vec::new();
+        for strategy in partprune::LESS..=partprune::GREATER {
+            for last in usable.iter().filter(|c| c.strategy == strategy) {
+                let mut before: Vec<Vec<&Comparison>> = Vec::new();
+                for column in 0..last.column {
+                    let goes_with = |c: &&&Comparison| {
+                        c.column == column
+                            && match c.strategy {
+                                partprune::EQUAL => true,
+                                partprune::LESS_EQUAL => strategy <= partprune::LESS_EQUAL,
+                                partprune::GREATER_EQUAL => strategy >= partprune::GREATER_EQUAL,
+                                _ => false,
+                            }
+                    };
+                    before.push(usable.iter().filter(goes_with).copied().collect());
+                }
+                if before.iter().any(Vec::is_empty) {
+                    break;
+                }
+                out.extend(self.combinations(before, last, Vec::new()));
+            }
+        }
+        out
+    }
+
+    /// Steps from equality with hashed keys: a value or NULL is needed for every column.
+    fn hash_steps(&mut self, compared: &[Vec<Comparison>], nulls: &BTreeSet<usize>) -> Vec<usize> {
+        if compared.iter().enumerate().any(|(i, c)| c.is_empty() && !nulls.contains(&i)) {
+            return Vec::new();
+        }
+        let mut given: Vec<Vec<&Comparison>> = compared.iter().filter(|c| !c.is_empty()).map(|c| c.iter().collect()).collect();
+        let Some(last) = given.pop() else { return Vec::new() };
+        last.into_iter().flat_map(|last| self.combinations(given.clone(), last, nulls.iter().copied().collect())).collect()
+    }
+
+    /// One step for each way to choose one comparison from every list in `before`, then `last` (PG
+    /// `get_steps_using_prefix`).
+    fn combinations(&mut self, before: Vec<Vec<&Comparison>>, last: &Comparison, nulls: Vec<usize>) -> Vec<usize> {
+        let mut rows: Vec<Vec<PruneValue>> = vec![Vec::new()];
+        for column in before {
+            let longer = |row: &Vec<PruneValue>| {
+                let row = row.clone();
+                column.iter().map(move |c| row.iter().cloned().chain([c.value.clone()]).collect::<Vec<_>>()).collect::<Vec<_>>()
+            };
+            rows = rows.iter().flat_map(longer).collect();
+        }
+        let strategy = Some(last.strategy).filter(|_| !last.not_equal);
+        let step = |mut values: Vec<PruneValue>| {
+            values.push(last.value.clone());
+            PruneStep::Compare { strategy, values, nulls: nulls.clone() }
+        };
+        rows.into_iter().map(|values| self.add(step(values))).collect()
+    }
+
+    /// PG `match_clause_to_partition_key`.
+    fn match_clause(&mut self, clause: &BoundExpr, i: usize) -> Result<Match> {
+        let key = self.key;
+        let column = &key.columns[i];
+        let Some(expr) = &column.expr else { return Ok(Match::No) };
+        let boolean = self.match_boolean(clause, i, expr)?;
+        if !matches!(boolean, Match::No | Match::Never) {
+            return Ok(boolean);
+        }
+        match &clause.kind {
+            ExprKind::Op(o) => {
+                let [left, right] = o.args.as_slice() else { return Ok(boolean) };
+                let (value, op) = if strip(left) == strip(expr) {
+                    (right, o.op.op)
+                } else if strip(right) == strip(expr) {
+                    let commutator = self.st.ctx.env.operator_info(o.op.op).map_or(0, |op| op.commutator);
+                    if commutator == 0 {
+                        return Ok(Match::Never);
+                    }
+                    (left, commutator)
+                } else {
+                    return Ok(Match::No);
+                };
+                if !same_collation(&column.item, self.collation(&o.op, &o.args)) {
+                    return Ok(Match::No);
+                }
+                let Some((member, not_equal)) = self.member(column, op) else { return Ok(Match::No) };
+                if !o.op.strict {
+                    return Ok(Match::Never);
+                }
+                if !self.usable(value, &o.op) {
+                    return Ok(Match::Never);
+                }
+                let right = self.st.ctx.env.operator_info(op).map_or(member.righttype, |op| op.right);
+                let hash = key.strategy == b'h';
+                let proc = if right == column.input && !hash {
+                    0
+                } else {
+                    let (left, number) = if hash { (right, partition::HASH_EXTENDED_PROC) } else { (column.input, 1) };
+                    match column.procs.iter().find(|p| p.lefttype == left && p.righttype == right && p.procnum == number) {
+                        Some(p) => p.proc,
+                        None => return Ok(Match::No),
+                    }
+                };
+                let value = PruneValue { expr: strip(value).clone(), proc };
+                Ok(Match::Compare(Comparison { column: i, strategy: if hash { partprune::EQUAL } else { member.strategy }, not_equal, value }))
+            }
+            ExprKind::ScalarArrayOp(s) => {
+                if strip(&s.left) != strip(expr) || !same_collation(&column.item, self.collation(&s.op, [&s.left, &s.right])) {
+                    return Ok(Match::No);
+                }
+                if self.member(column, s.op.op).is_none() {
+                    return Ok(Match::No);
+                }
+                if !s.op.strict || !self.usable(&s.right, &s.op) {
+                    return Ok(Match::Never);
+                }
+                let values: Vec<BoundExpr> = match &strip(&s.right).kind {
+                    ExprKind::Const(Datum::Null) => return Ok(Match::Contradiction),
+                    ExprKind::Const(Datum::Array(a)) => {
+                        // The operator is strict: a NULL adds nothing to ANY, and no value passes ALL with one.
+                        if !s.use_or && a.items.iter().any(Datum::is_null) {
+                            return Ok(Match::Contradiction);
+                        }
+                        let given = a.items.iter().filter(|d| !d.is_null());
+                        given.map(|d| BoundExpr::constant(d.clone(), TypeId::of(a.elem))).collect()
+                    }
+                    ExprKind::Array(a) if !a.multidims => a.elements.clone(),
+                    _ => return Ok(Match::Never),
+                };
+                let op = |v| BoundExpr::new(ExprKind::Op(Box::new(OpExpr { op: s.op.clone(), args: vec![s.left.clone(), v] })), TypeId::BOOL);
+                let mut each: Vec<BoundExpr> = values.into_iter().map(op).collect();
+                if s.use_or && each.len() > 1 {
+                    each = vec![BoundExpr::or_all(each)];
+                }
+                self.steps_of(&each)
+            }
+            ExprKind::NullTest(t) if !t.row_semantics => {
+                Ok(if strip(&t.arg) == strip(expr) { Match::Null(t.is_null) } else { Match::No })
+            }
+            _ => Ok(boolean),
+        }
+    }
+
+    /// The steps of conditions that stand for one.
+    fn steps_of(&mut self, clauses: &[BoundExpr]) -> Result<Match> {
+        Ok(match self.conjunction(clauses)? {
+            None => Match::Contradiction,
+            Some(steps) if steps.is_empty() => Match::Never,
+            Some(steps) => Match::Steps(steps),
         })
     }
 
-    /// The same test with its sides exchanged.
-    fn turned(self) -> Test {
-        match self {
-            Test::Lt => Test::Gt,
-            Test::Le => Test::Ge,
-            Test::Eq => Test::Eq,
-            Test::Ge => Test::Le,
-            Test::Gt => Test::Lt,
+    /// Conditions that a boolean key is by itself (PG `match_boolean_partition_clause`).
+    fn match_boolean(&mut self, clause: &BoundExpr, i: usize, expr: &BoundExpr) -> Result<Match> {
+        if !BOOL_FAMILIES.contains(&self.key.columns[i].family) {
+            return Ok(Match::Never);
         }
+        let is = |value: bool, key: &Key| {
+            let hash = key.strategy == b'h';
+            let own = key.columns[i].procs.iter().find(|p| p.procnum == partition::HASH_EXTENDED_PROC);
+            let proc = if hash { own.map_or(0, |p| p.proc) } else { 0 };
+            let value = PruneValue { expr: BoundExpr::bool_const(value), proc };
+            Match::Compare(Comparison { column: i, strategy: partprune::EQUAL, not_equal: false, value })
+        };
+        if let ExprKind::BooleanTest(t) = &clause.kind {
+            if strip(&t.arg) != strip(expr) {
+                return Ok(Match::No);
+            }
+            let or_null = |test: BoolTestKind| {
+                let test = BoundExpr::new(ExprKind::BooleanTest(Box::new(BooleanTest { arg: t.arg.clone(), test })), TypeId::BOOL);
+                let null = NullTest { arg: t.arg.clone(), is_null: true, row_semantics: false };
+                BoundExpr::or_all(vec![test, BoundExpr::new(ExprKind::NullTest(Box::new(null)), TypeId::BOOL)])
+            };
+            return Ok(match t.test {
+                BoolTestKind::IsTrue => is(true, self.key),
+                BoolTestKind::IsFalse => is(false, self.key),
+                BoolTestKind::IsUnknown => Match::Null(true),
+                BoolTestKind::IsNotUnknown => Match::Null(false),
+                BoolTestKind::IsNotTrue => self.steps_of(&[or_null(BoolTestKind::IsFalse)])?,
+                BoolTestKind::IsNotFalse => self.steps_of(&[or_null(BoolTestKind::IsTrue)])?,
+            });
+        }
+        let (part, not) = match &clause.kind {
+            ExprKind::Bool(b) if b.op == BoolOp::Not => (b.args.first().unwrap_or(clause), true),
+            _ => (clause, false),
+        };
+        if strip(part) == strip(expr) {
+            return Ok(is(!not, self.key));
+        }
+        let opposite = simplify_expr(self.st, BoundExpr::not(strip(part).clone()))?;
+        Ok(if strip(&opposite) == strip(expr) { is(not, self.key) } else { Match::No })
     }
 
-    fn holds(self, o: Ordering) -> bool {
-        match self {
-            Test::Lt => o == Ordering::Less,
-            Test::Le => o != Ordering::Greater,
-            Test::Eq => o == Ordering::Equal,
-            Test::Ge => o != Ordering::Less,
-            Test::Gt => o == Ordering::Greater,
+    /// The member of the operator family of `column` that `op` is, or for lists that `op` is the negation of if that is
+    /// equality.
+    fn member<'k>(&self, column: &'k KeyColumn, op: Oid) -> Option<(&'k AmOpEntry, bool)> {
+        let find = |op: Oid| column.operators.iter().find(|o| o.operator == op && o.purpose == b's');
+        if let Some(member) = find(op) {
+            return Some((member, false));
         }
+        let negator = self.st.ctx.env.operator_info(op).map(|o| o.negator).filter(|n| *n != 0 && self.key.strategy == b'l')?;
+        find(negator).filter(|o| o.strategy == partprune::EQUAL).map(|o| (o, true))
+    }
+
+    /// The collation `op` uses: that of a `COLLATE` in its operands `args`, or else that of their columns.
+    fn collation<'e>(&self, op: &OpRef, args: impl IntoIterator<Item = &'e BoundExpr> + Clone) -> Oid {
+        if op.collation != 0 {
+            return op.collation;
+        }
+        if let Some(written) = args.clone().into_iter().find_map(|a| a.explicit_result_collation()) {
+            return written;
+        }
+        let mut found = 0;
+        for arg in args {
+            arg.walk(&mut |e| {
+                if let ExprKind::Column(c) = &e.kind {
+                    let own = usize::try_from(c.attnum).ok().and_then(|n| self.rel.columns.get(n.checked_sub(1)?));
+                    if let Some(own) = own.filter(|_| found == 0 && c.levels_up == 0 && c.rt_index == self.rt) {
+                        found = own.collation;
+                    }
+                }
+                true
+            });
+        }
+        found
+    }
+
+    /// Whether `value` can be compared by `op` at the time the steps are for. Notes what an earlier or later time would
+    /// make possible.
+    fn usable(&mut self, value: &BoundExpr, op: &OpRef) -> bool {
+        if !strip(value).is_const() {
+            if self.when == When::Planning {
+                return false;
+            }
+            let row = value.any(&mut |e| match &e.kind {
+                ExprKind::Column(c) => c.levels_up == 0,
+                ExprKind::SubPlan(s) => !s.args.is_empty() || s.test.is_some(),
+                ExprKind::InputRef(_) | ExprKind::SubLink(_) | ExprKind::Aggref(_) | ExprKind::WindowFunc(_) | ExprKind::Grouping(_) => true,
+                _ => false,
+            });
+            if row || is_volatile(value) {
+                return false;
+            }
+            if reads_plan(value) {
+                self.reads_plan = true;
+                if self.when != When::Scan {
+                    return false;
+                }
+            } else {
+                self.mutable = true;
+            }
+        }
+        if op.volatility != Volatility::Immutable {
+            self.mutable = true;
+            return self.when != When::Planning;
+        }
+        true
     }
 }
 
-/// What the conditions say about one key column.
-#[derive(Clone, Debug, Default)]
-struct Wanted {
-    /// It has one of these values.
-    among: Option<Vec<Datum>>,
-    tests: Vec<(Test, Datum)>,
-    null: bool,
-    not_null: bool,
+/// Whether `e` reads a value of another part of the plan (PG: a `PARAM_EXEC` parameter).
+fn reads_plan(e: &BoundExpr) -> bool {
+    e.any(&mut |e| matches!(&e.kind, ExprKind::OuterRef(_) | ExprKind::SubPlan(_)) || matches!(&e.kind, ExprKind::Column(c) if c.levels_up > 0))
 }
 
-struct Key<'a> {
-    rel: &'a Relation,
-    rt: u32,
-    attnums: Vec<i16>,
-    items: Vec<KeyItem>,
-    orders: Vec<(TypeId, Oid)>,
-}
-
-/// The tables of the tree below `parent` whose rows cannot pass `quals`, conditions on range entry `rt`.
-pub(crate) fn excluded(st: &mut PlannerState, parent: &Relation, rt: u32, quals: &[BoundExpr]) -> Result<HashSet<Oid>> {
-    let mut out = HashSet::new();
-    let quals: Vec<BoundExpr> = quals.iter().cloned().flat_map(split_conjuncts).collect();
-    exclude(st, parent, rt, &quals, &mut out)?;
-    Ok(out)
-}
-
-fn exclude(st: &mut PlannerState, parent: &Relation, rt: u32, quals: &[BoundExpr], out: &mut HashSet<Oid>) -> Result<()> {
-    pgarbor_common::stack::check()?;
-    let Some(key) = &parent.partition_key else { return Ok(()) };
-    let env = st.ctx.env;
-    let snap = env.snapshot().clone();
-    let types = partition::key_types(parent);
-    let key = Key {
-        rel: parent,
-        rt,
-        attnums: key.columns.clone(),
-        items: partition::key_items(env, parent),
-        orders: partition::key_orders(env, parent),
-    };
-    let mut bounds = Vec::new();
-    for (oid, bound) in partition::partitions_of(&snap, parent.oid)? {
-        bounds.push((oid, bound.resolve(env, &types)?));
+/// `e` without what only gives it another type or collation.
+fn strip(e: &BoundExpr) -> &BoundExpr {
+    let mut e = e;
+    loop {
+        e = match &e.kind {
+            ExprKind::Cast(c) if c.plan.is_noop() => &c.arg,
+            ExprKind::Collate(c) => &c.arg,
+            _ => return e,
+        };
     }
-    for (oid, bound) in &bounds {
-        let Some(child) = snap.relation(*oid) else { continue };
-        if !matches(st, &key, bound, &bounds, quals)? {
-            out.extend(snap.inheritance_tree(*oid));
-        } else if child.partition_key.is_some() {
-            let map = attribute_map(parent, child);
-            let below = quals.iter().map(|q| map_columns(q.clone(), rt, &map)).collect::<Result<Vec<_>>>()?;
-            exclude(st, child, rt, &below, out)?;
+}
+
+/// An operator without a collation of its own uses the default one.
+fn same_collation(item: &KeyItem, collation: Oid) -> bool {
+    let collation = if collation == 0 { DEFAULT_COLLATION } else { collation };
+    item.collation == 0 || item.collation == collation
+}
+
+/// Values and support functions while planning.
+struct Constants<'a, 'c> {
+    ctx: &'a PlanContext<'c>,
+    /// A function could not be called.
+    unknown: bool,
+}
+
+/// Leave out of every `Append` below `node` the children that its start steps rule out.
+pub fn prune_at_start(env: &CatalogEnv, node: &mut PlanNode, calls: &mut dyn PruneCalls) -> Result<()> {
+    if let NodeKind::Append(a) = &mut node.kind {
+        if let Some(tree) = a.prune.as_mut().filter(|p| p.any_steps(true)) {
+            let mut kept = BTreeSet::new();
+            tree.matching(env, true, calls, &mut kept)?;
+            tree.keep(&kept);
+            a.removed += a.children.len() - kept.len();
+            let mut i = 0;
+            a.children.retain(|_| {
+                i += 1;
+                kept.contains(&(i - 1))
+            });
         }
+    }
+    for child in node.children_mut() {
+        prune_at_start(env, child, calls)?;
     }
     Ok(())
 }
 
-/// Whether a row of the partition with `bound` can pass all of `quals`.
-fn matches(st: &mut PlannerState, key: &Key<'_>, bound: &ResolvedBound, all: &[(Oid, ResolvedBound)], quals: &[BoundExpr]) -> Result<bool> {
-    let mut wanted = vec![Wanted::default(); key.attnums.len()];
-    for q in quals {
-        if q.is_false_const() || q.is_null_const() {
-            return Ok(false);
-        }
-        if let ExprKind::Bool(b) = &q.kind {
-            if b.op == BoolOp::Or {
-                let mut any = false;
-                for arm in &b.args {
-                    any = any || matches(st, key, bound, all, &split_conjuncts(arm.clone()))?;
-                }
-                if !any {
-                    return Ok(false);
+/// Values for EXPLAIN of a generic plan: the parameters are known, functions are not called.
+pub(crate) struct Parameters<'a, 'c> {
+    pub ctx: &'a PlanContext<'c>,
+    pub values: &'a [Datum],
+}
+
+impl PruneCalls for Parameters<'_, '_> {
+    fn value(&mut self, e: &BoundExpr) -> Result<Datum> {
+        let known = e.clone().transform(&mut |x: BoundExpr| -> Result<BoundExpr> {
+            if let ExprKind::Param(n) = x.kind {
+                if let Some(v) = (n as usize).checked_sub(1).and_then(|i| self.values.get(i)) {
+                    return Ok(BoundExpr::constant(v.clone(), x.ty).collated(x.collation));
                 }
             }
-            continue;
-        }
-        // Each value stands for itself, without regard to the other conditions, as PostgreSQL has it.
-        if let Some(arms) = one_by_one(q) {
-            let mut any = false;
-            for arm in arms {
-                any = any || matches(st, key, bound, all, &[arm])?;
-            }
-            if !any {
-                return Ok(false);
-            }
-            continue;
-        }
-        key.note(st, q, &mut wanted)?;
+            simplify_node(self.ctx, x)
+        })?;
+        strip(&known).as_const().cloned().ok_or_else(|| PgError::internal("a value to prune partitions with is not constant"))
     }
-    if wanted.iter().any(|w| w.null && (w.not_null || w.among.is_some() || !w.tests.is_empty())) {
-        return Ok(false);
-    }
-    match bound {
-        ResolvedBound::List(values) => {
-            for v in values {
-                if key.passes(st, 0, v, &wanted[0])? {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
-        }
-        ResolvedBound::Range { lower, upper } => key.in_range(st, lower, upper, &wanted),
-        ResolvedBound::Hash { .. } => {
-            let Some(rows) = key.rows(st, &wanted)? else { return Ok(true) };
-            for row in &rows {
-                if key.accepted(st, bound, row)? {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
-        }
-        ResolvedBound::Default => {
-            let Some(rows) = key.rows(st, &wanted)? else { return Ok(true) };
-            for row in &rows {
-                let mut elsewhere = false;
-                for (_, other) in all {
-                    elsewhere = elsewhere || key.accepted(st, other, row)?;
-                }
-                if !elsewhere {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
-        }
+
+    fn call(&mut self, proc: Oid, collation: Oid, args: [(Datum, TypeId); 2], result: TypeId) -> Result<Datum> {
+        Constants { ctx: self.ctx, unknown: false }.call(proc, collation, args, result)
     }
 }
 
-/// `a = ANY (constants)` as the comparisons with each of them. None is with NULL, which no row passes.
-fn one_by_one(q: &BoundExpr) -> Option<Vec<BoundExpr>> {
-    let ExprKind::ScalarArrayOp(s) = &q.kind else { return None };
-    if !s.use_or || s.op.name != "=" {
-        return None;
-    }
-    let values: Vec<BoundExpr> = match &strip_relabel(&s.right).kind {
-        ExprKind::Const(Datum::Array(a)) => a.items.iter().map(|d| BoundExpr::constant(d.clone(), TypeId::of(a.elem))).collect(),
-        ExprKind::Array(a) => a.elements.iter().map(|e| strip_relabel(e).clone()).collect(),
-        _ => return None,
+/// The call of support function `proc` with these values.
+pub fn support_call(env: &CatalogEnv, proc: Oid, collation: Oid, args: [(Datum, TypeId); 2], result: TypeId) -> BoundExpr {
+    let args = args.into_iter().map(|(d, ty)| BoundExpr::constant(d, ty)).collect();
+    let function = env.snapshot().function(proc);
+    let call = FuncCallExpr {
+        func: proc,
+        name: function.map(|f| f.name.clone()).unwrap_or_default(),
+        args,
+        variadic: false,
+        retset: false,
+        volatility: function.map_or(Volatility::Immutable, |f| f.volatility.to_types()),
+        strict: function.is_none_or(|f| f.strict),
+        is_cast_call: false,
+        sql_extract: false,
+        sql_normalize: false,
+        input_collation: collation,
+        packed_arg: false,
+        identity_next: false,
+        sql_at_time_zone: false,
+        sql_at_local: false,
     };
-    if !values.iter().all(|v| matches!(v.kind, ExprKind::Const(_))) {
-        return None;
-    }
-    let compared = |v: BoundExpr| {
-        let op = OpExpr { op: s.op.clone(), args: vec![s.left.clone(), v] };
-        BoundExpr::new(ExprKind::Op(Box::new(op)), TypeId::BOOL)
-    };
-    Some(values.into_iter().filter(|v| !v.is_null_const()).map(compared).collect())
+    BoundExpr::new(ExprKind::FuncCall(Box::new(call)), result)
 }
 
-impl Key<'_> {
-    /// Which key column `e` is.
-    fn position(&self, e: &BoundExpr) -> Option<usize> {
-        let ExprKind::Column(c) = &strip_relabel(e).kind else { return None };
-        if c.levels_up != 0 || c.rt_index != self.rt || c.attnum <= 0 {
-            return None;
-        }
-        self.attnums.iter().position(|a| *a == c.attnum)
+impl PruneCalls for Constants<'_, '_> {
+    fn value(&mut self, e: &BoundExpr) -> Result<Datum> {
+        strip(e).as_const().cloned().ok_or_else(|| PgError::internal("a value to prune partitions with is not constant"))
     }
 
-    /// `value` as one of key column `i`, if the operator orders both as the key does.
-    fn value(&self, st: &PlannerState, i: usize, value: &Datum, ty: TypeId, op: Oid, collation: Oid) -> Option<Datum> {
-        let item = self.items.get(i)?;
-        let method = partition::key_method(self.rel.partition_key.as_ref()?);
-        let usual = index_am::default_opclass(st.ctx.env, item.ty.oid, method).unwrap_or(0) == item.opclass;
-        // An operator without a collation of its own uses the default one.
-        let collation = if collation == 0 { DEFAULT_COLLATION } else { collation };
-        if op >= pgarbor_common::FIRST_NORMAL_OID || !usual || (item.collation != 0 && collation != item.collation) {
-            return None;
-        }
-        let whole = match value {
-            Datum::Int2(n) => Some(i64::from(*n)),
-            Datum::Int4(n) => Some(i64::from(*n)),
-            Datum::Int8(n) => Some(*n),
-            _ => None,
+    fn call(&mut self, proc: Oid, collation: Oid, args: [(Datum, TypeId); 2], result: TypeId) -> Result<Datum> {
+        let value = if proc < FIRST_NORMAL_OID {
+            let args: Vec<BoundExpr> = args.into_iter().map(|(d, ty)| BoundExpr::constant(d, ty)).collect();
+            fold_call(self.ctx, proc, collation, &args, result)?
+        } else {
+            simplify_node(self.ctx, support_call(self.ctx.env, proc, collation, args, result))?.as_const().cloned()
         };
-        let text = |oid: Oid| matches!(oid, oids::TEXT | oids::VARCHAR);
-        match (item.ty.oid, whole) {
-            _ if ty.oid == item.ty.oid => Some(value.clone()),
-            (oids::INT2, Some(n)) => i16::try_from(n).ok().map(Datum::Int2),
-            (oids::INT4, Some(n)) => i32::try_from(n).ok().map(Datum::Int4),
-            (oids::INT8, Some(n)) => Some(Datum::Int8(n)),
-            (key, _) if text(key) && text(ty.oid) => Some(value.clone()),
-            _ => None,
-        }
-    }
-
-    /// Add what `q` says about the key columns to `wanted`.
-    fn note(&self, st: &PlannerState, q: &BoundExpr, wanted: &mut [Wanted]) -> Result<()> {
-        match &q.kind {
-            ExprKind::Op(o) => {
-                let ([a, b], Some(test)) = (o.args.as_slice(), Test::named(&o.op.name)) else { return Ok(()) };
-                let (i, other, test) = match (self.position(a), self.position(b)) {
-                    (Some(i), None) => (i, b, test),
-                    (None, Some(i)) => (i, a, test.turned()),
-                    _ => return Ok(()),
-                };
-                let other = strip_relabel(other);
-                let ExprKind::Const(value) = &other.kind else { return Ok(()) };
-                if value.is_null() {
-                    return Ok(());
-                }
-                let Some(value) = self.value(st, i, value, other.ty, o.op.op, o.op.collation) else { return Ok(()) };
-                wanted[i].not_null = true;
-                if test == Test::Eq && wanted[i].among.is_none() {
-                    wanted[i].among = Some(vec![value]);
-                } else {
-                    wanted[i].tests.push((test, value));
-                }
-            }
-            ExprKind::NullTest(t) if !t.row_semantics => {
-                if let Some(i) = self.position(&t.arg) {
-                    wanted[i].null |= t.is_null;
-                    wanted[i].not_null |= !t.is_null;
-                }
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
-    fn compare(&self, st: &PlannerState, i: usize, a: &Datum, b: &Datum) -> Result<Ordering> {
-        partition::cmp_key(st.ctx.env, &self.orders, i, a, b)
-    }
-
-    /// Whether key column `i` may have the value `v`.
-    fn passes(&self, st: &PlannerState, i: usize, v: &Datum, wanted: &Wanted) -> Result<bool> {
-        if v.is_null() {
-            return Ok(!wanted.not_null);
-        }
-        if wanted.null {
-            return Ok(false);
-        }
-        for (test, value) in &wanted.tests {
-            if !test.holds(self.compare(st, i, v, value)?) {
-                return Ok(false);
-            }
-        }
-        let Some(among) = &wanted.among else { return Ok(true) };
-        for value in among {
-            if self.compare(st, i, v, value)? == Ordering::Equal {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    /// The values the first key columns can have, as long as they are given, for at most `columns` of them.
-    fn given(&self, st: &PlannerState, wanted: &[Wanted], columns: usize) -> Result<Vec<Vec<Datum>>> {
-        let mut rows: Vec<Vec<Datum>> = vec![Vec::new()];
-        for (i, w) in wanted.iter().enumerate().take(columns) {
-            let values = match &w.among {
-                _ if w.null => vec![Datum::Null],
-                Some(among) => among.clone(),
-                None => break,
-            };
-            let mut kept = Vec::with_capacity(values.len());
-            for v in values {
-                if v.is_null() || self.passes(st, i, &v, w)? {
-                    kept.push(v);
-                }
-            }
-            if rows.len() * kept.len() > MOST_KEYS {
-                break;
-            }
-            rows = rows.iter().flat_map(|row| kept.iter().map(|v| row.iter().cloned().chain([v.clone()]).collect())).collect();
-        }
-        Ok(rows)
-    }
-
-    /// All keys the conditions allow, if they give all columns.
-    fn rows(&self, st: &PlannerState, wanted: &[Wanted]) -> Result<Option<Vec<Vec<Datum>>>> {
-        if wanted.iter().any(|w| !w.null && w.among.is_none()) {
-            return Ok(None);
-        }
-        let rows = self.given(st, wanted, wanted.len())?;
-        Ok(rows.iter().all(|r| r.len() == wanted.len()).then_some(rows))
-    }
-
-    fn accepted(&self, st: &mut PlannerState, bound: &ResolvedBound, row: &[Datum]) -> Result<bool> {
-        let hash = match bound {
-            ResolvedBound::Hash { .. } => match self.hash(st, row)? {
-                Some(hash) => hash,
-                // It cannot be told: the partition stays.
-                None => return Ok(true),
-            },
-            _ => 0,
-        };
-        partition::bound_accepts(st.ctx.env, &self.orders, bound, row, &mut || Ok(hash))
-    }
-
-    /// `compute_partition_hash_value`.
-    fn hash(&self, st: &mut PlannerState, row: &[Datum]) -> Result<Option<u64>> {
-        let mut hash = 0u64;
-        for (v, (ty, collation)) in row.iter().zip(&self.orders).filter(|(v, _)| !v.is_null()) {
-            let Some(func) = partition::hash_extended_proc(st.ctx.env, ty.oid) else { return Ok(None) };
-            let args = [
-                BoundExpr::constant(v.clone(), *ty),
-                BoundExpr::constant(Datum::Int8(partition::HASH_PARTITION_SEED as i64), TypeId::INT8),
-            ];
-            let Some(Datum::Int8(h)) = fold_call(st.ctx, func, *collation, &args, TypeId::INT8)? else { return Ok(None) };
-            hash = partition::hash_combine64(hash, h as u64);
-        }
-        Ok(Some(hash))
-    }
-
-    /// Whether a key from `lower` up to but not including `upper` can pass the conditions.
-    fn in_range(&self, st: &PlannerState, lower: &[RangeDatum], upper: &[RangeDatum], wanted: &[Wanted]) -> Result<bool> {
-        // Rows with a NULL in the key are in the default partition.
-        if wanted.iter().any(|w| w.null) {
-            return Ok(false);
-        }
-        for row in self.given(st, wanted, wanted.len())? {
-            let n = row.len();
-            let (low, high) = (self.against(st, &row, lower)?, self.against(st, &row, upper)?);
-            if low == Ordering::Less || high == Ordering::Greater || (n == wanted.len() && high == Ordering::Equal) {
-                continue;
-            }
-            let Some(next) = wanted.get(n) else { return Ok(true) };
-            // The bounds say something about the next column if the columns before it are all equal to them.
-            let mut possible = true;
-            if low == Ordering::Equal {
-                possible &= match lower.get(n) {
-                    Some(RangeDatum::Value(from)) => self.allows(st, n, next, from, Test::Ge)?,
-                    Some(RangeDatum::MaxValue) => false,
-                    _ => true,
-                };
-            }
-            if high == Ordering::Equal {
-                // Keys with the value of the bound itself may be in the range if there is a later column. PostgreSQL does
-                // not look at the bound of that.
-                let itself = n + 1 < upper.len();
-                possible &= match upper.get(n) {
-                    Some(RangeDatum::Value(to)) => self.allows(st, n, next, to, if itself { Test::Le } else { Test::Lt })?,
-                    Some(RangeDatum::MinValue) => false,
-                    _ => true,
-                };
-            }
-            if possible {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    /// The first columns of a key against those of a bound.
-    fn against(&self, st: &PlannerState, row: &[Datum], bound: &[RangeDatum]) -> Result<Ordering> {
-        for (i, (v, b)) in row.iter().zip(bound).enumerate() {
-            let o = match b {
-                RangeDatum::MinValue => Ordering::Greater,
-                RangeDatum::MaxValue => Ordering::Less,
-                RangeDatum::Value(b) => self.compare(st, i, v, b)?,
-            };
-            if o != Ordering::Equal {
-                return Ok(o);
-            }
-        }
-        Ok(Ordering::Equal)
-    }
-
-    /// Whether a value of column `i` that is `side` of `bound` can pass each of the conditions.
-    fn allows(&self, st: &PlannerState, i: usize, wanted: &Wanted, bound: &Datum, side: Test) -> Result<bool> {
-        for (test, value) in &wanted.tests {
-            let o = self.compare(st, i, value, bound)?;
-            let possible = match (side, test) {
-                (Test::Ge, Test::Lt) => o == Ordering::Greater,
-                (Test::Ge, Test::Le | Test::Eq) => o != Ordering::Less,
-                (Test::Lt, Test::Gt | Test::Ge | Test::Eq) | (Test::Le, Test::Gt) => o == Ordering::Less,
-                (Test::Le, Test::Ge | Test::Eq) => o != Ordering::Greater,
-                _ => true,
-            };
-            if !possible {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        Ok(value.unwrap_or_else(|| {
+            self.unknown = true;
+            if result.oid == TypeId::INT8.oid { Datum::Int8(0) } else { Datum::Int4(0) }
+        }))
     }
 }

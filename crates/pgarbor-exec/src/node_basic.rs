@@ -19,6 +19,8 @@
 //!
 //! PG reference (read only, not copied): `src/backend/executor/nodeResult.c` (qual handling),
 //! `nodeAppend.c` (child switching and rescan), `nodeMaterial.c` (tuplestore replay and rescan).
+use std::collections::BTreeSet;
+use pgarbor_plan::partprune::PruneTree;
 use pgarbor_common::{PgError, Result};
 use pgarbor_plan::plan::{AppendNode, FilterNode, MaterializeNode, PlanNode, ProjectNode};
 use pgarbor_sql::ir::{BoundExpr, ExprKind};
@@ -123,6 +125,10 @@ struct AppendOp {
     children: Vec<Box<dyn RowSource>>,
     /// Index of the child currently being drained; `children.len()` once everything is exhausted.
     idx: usize,
+    /// Steps that leave out children whenever the scan starts.
+    prune: Option<Box<PruneTree>>,
+    /// The children to read in this pass, once the steps have run.
+    live: Option<BTreeSet<usize>>,
 }
 
 impl RowSource for AppendOp {
@@ -131,7 +137,14 @@ impl RowSource for AppendOp {
     }
 
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
+        if let (Some(tree), None) = (&self.prune, &self.live) {
+            self.live = Some(crate::part_prune::live_children(ex, tree)?);
+        }
         while self.idx < self.children.len() {
+            if self.live.as_ref().is_some_and(|live| !live.contains(&self.idx)) {
+                self.idx += 1;
+                continue;
+            }
             match self.children[self.idx].next(ex)? {
                 Some(row) => return Ok(Some(row)),
                 None => self.idx += 1,
@@ -145,6 +158,7 @@ impl RowSource for AppendOp {
             child.rescan(ex, params)?;
         }
         self.idx = 0;
+        self.live = None;
         Ok(())
     }
 
@@ -253,7 +267,8 @@ pub fn build_append(_node: &PlanNode, n: &AppendNode, b: &mut BuildCtx) -> Resul
     for c in &n.children {
         children.push(b.child(c)?);
     }
-    Ok(Box::new(AppendOp { children, idx: 0 }))
+    let prune = n.prune.as_ref().filter(|p| p.any_steps(false)).cloned();
+    Ok(Box::new(AppendOp { children, idx: 0, prune, live: None }))
 }
 
 /// Builds a Materialize operator (module docs).
@@ -350,6 +365,8 @@ mod tests {
                     VecSource::boxed(vec![int_row(3)], &p2, &r2),
                 ],
                 idx: 0,
+                prune: None,
+                live: None,
             };
             let first = drain(&mut op, ex)?;
             assert_eq!(first, vec![int_row(1), int_row(2), int_row(3)]);
@@ -366,7 +383,7 @@ mod tests {
     #[test]
     fn append_with_no_children_is_empty() -> Result<()> {
         with_ex(|ex| {
-            let mut op = AppendOp { children: Vec::new(), idx: 0 };
+            let mut op = AppendOp { children: Vec::new(), idx: 0, prune: None, live: None };
             assert_eq!(op.next(ex)?, None);
             op.rescan(ex, &[])?;
             assert_eq!(op.next(ex)?, None);

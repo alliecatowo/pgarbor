@@ -552,6 +552,7 @@ fn extensibility(
         | E::DropPublications { .. }
         | E::DropTsConfig { .. }
         | E::DropTsDictionaries { .. }
+        | E::DropTsParsers { .. }
         | E::DropOperators { .. }
         | E::DropOpFamilies { .. }
         | E::DropOpClasses { .. }

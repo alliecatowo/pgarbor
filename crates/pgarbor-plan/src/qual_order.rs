@@ -1,8 +1,9 @@
 //! What conditions cost, which of them may see a row before row security has passed it, and the order in which they are
 //! evaluated (PG `cost_qual_eval`, `contain_leaked_vars`, `order_qual_clauses`).
+use pgarbor_catalog::model::Relation;
 use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{Oid, Result};
-use pgarbor_sql::ir::{BoundExpr, ExprKind};
+use pgarbor_sql::ir::{BoundExpr, CollateExpr, ExprKind};
 use pgarbor_types::cast::CastStep;
 use pgarbor_types::catalog_data::{builtin_cost, builtin_leakproof, builtin_proc};
 
@@ -117,6 +118,39 @@ pub(crate) fn leakproof(env: &CatalogEnv, e: &BoundExpr) -> bool {
 pub(crate) fn may_go_first(env: &CatalogEnv, policies: &[Policy], q: &BoundExpr) -> bool {
     let lowest = policies.iter().map(|p| p.level).min();
     lowest.is_none_or(|lowest| policies.iter().any(|p| p.level == lowest && p.qual == *q)) || leakproof(env, q)
+}
+
+/// `quals` with the equalities PG makes equivalence classes of after the others: it takes them out of the conditions of a
+/// scan and puts what follows from the classes at their end (`process_equivalence`, `generate_base_implied_equalities`).
+pub(crate) fn equalities_last(env: &CatalogEnv, secured: bool, quals: Vec<BoundExpr>) -> Vec<BoundExpr> {
+    let in_class = |q: &BoundExpr| match &q.kind {
+        ExprKind::Op(o) if o.args.len() == 2 => {
+            env.operator_info(o.op.op).is_some_and(|info| info.can_merge)
+                && pgarbor_catalog::index_am::btree_strategy(o.op.op).is_none_or(|strategy| strategy == 3)
+                && o.args[0] != o.args[1]
+                && !crate::pushdown::is_volatile(q)
+                && (!secured || leakproof(env, q))
+        }
+        _ => false,
+    };
+    let (classes, mut out): (Vec<_>, Vec<_>) = quals.into_iter().partition(in_class);
+    out.extend(classes);
+    out
+}
+
+/// `e`, a condition on `rel` as range entry `rt`, without the `COLLATE` clauses that give a column the collation it has.
+/// Every operator and function already knows the collation it uses.
+pub(crate) fn without_own_collations(rel: &Relation, rt: u32, e: BoundExpr) -> Result<BoundExpr> {
+    e.transform_down(&mut |e| match e.kind {
+        ExprKind::Collate(c) if is_own(rel, rt, &c) => Ok((c.arg, true)),
+        _ => Ok((e, true)),
+    })
+}
+
+fn is_own(rel: &Relation, rt: u32, c: &CollateExpr) -> bool {
+    let ExprKind::Column(column) = &c.arg.kind else { return false };
+    let own = usize::try_from(column.attnum).ok().and_then(|n| rel.columns.get(n.checked_sub(1)?));
+    column.levels_up == 0 && column.rt_index == rt && own.is_some_and(|own| own.collation == c.collation)
 }
 
 /// `quals` in the order in which they are tested: by security level, then the cheap ones first.
