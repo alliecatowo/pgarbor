@@ -15,7 +15,7 @@ const FORMS: &[&str] = &[
     "XMLSERIALIZE",
 ];
 
-/// One level of parentheses.
+/// One level of parentheses or brackets.
 #[derive(Clone, Copy, Default)]
 struct Level {
     /// Arguments of a call in which `FROM` is part of the syntax, not a clause.
@@ -77,6 +77,13 @@ pub(crate) fn mark(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
                 let from_is_argument = matches!(previous.as_deref(), Some("EXTRACT" | "OVERLAY" | "SUBSTRING" | "TRIM"));
                 levels.push(Level { from_is_argument, in_from_list: was_at_item, closes_item: was_at_item || was_after_item });
                 at_item = was_at_item;
+            }
+            // The commas of `ARRAY[..]` and of subscripts separate no FROM items.
+            Token::LBracket => levels.push(Level::default()),
+            Token::RBracket => {
+                if levels.len() > 1 {
+                    levels.pop();
+                }
             }
             Token::RParen => {
                 if levels.len() > 1 {
