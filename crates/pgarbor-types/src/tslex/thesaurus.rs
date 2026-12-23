@@ -40,7 +40,7 @@ fn config_error(message: String) -> PgError {
 }
 
 impl Thesaurus {
-    pub(super) fn load(text: &str, sub: Dictionary) -> Result<Thesaurus> {
+    pub(super) fn load(ctype: Ctype, text: &str, sub: Dictionary) -> Result<Thesaurus> {
         let mut rules = Vec::new();
         let lines = text.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#'));
         for (number, line) in lines.enumerate() {
@@ -54,7 +54,7 @@ impl Thesaurus {
                     if word == "?" {
                         return Ok(Sample::Stop);
                     }
-                    match sub.lexize(Ctype::Unicode, word) {
+                    match sub.lexize(ctype, word) {
                         None => Err(config_error(format!(
                             "thesaurus sample word \"{word}\" isn't recognized by subdictionary (rule {number})"
                         ))),
@@ -73,7 +73,7 @@ impl Thesaurus {
             for word in substitute.split_whitespace() {
                 let found = match word.strip_prefix('*') {
                     Some(literal) => vec![Lexeme::new(literal)],
-                    None => match sub.lexize(Ctype::Unicode, word) {
+                    None => match sub.lexize(ctype, word) {
                         None => {
                             return Err(config_error(format!(
                                 "thesaurus substitute word \"{word}\" isn't recognized by subdictionary (rule {number})"

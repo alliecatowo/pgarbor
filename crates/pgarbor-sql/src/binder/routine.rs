@@ -28,6 +28,7 @@ use pgarbor_catalog::search_path::SearchPathItem;
 use pgarbor_catalog::{CatalogEnv, CatalogSnapshot, SearchPath, StoredExpr};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::CastContext;
+use pgarbor_types::context::TypeEnv;
 use pgarbor_types::oids;
 use pgarbor_types::registry::{is_array_type, is_polymorphic};
 use pgarbor_types::resolve::coerce::can_coerce_type;
@@ -51,7 +52,7 @@ use crate::extra_stmt::{
 };
 use crate::ir::{BoundCreateFunction, BoundExpr, BoundStatement, CoercionForm, ConfigChange, ExprKind, QueryBody, TargetEntry};
 use crate::nesting;
-use crate::parser::{parse, parse_routine_body, RawStatement};
+use crate::parser::{parse_in, parse_routine_body_in, RawStatement};
 use crate::source::SourceMap;
 
 /// `pg_language` OIDs (builtin::LANGUAGES).
@@ -980,7 +981,7 @@ fn validate_sql(
         (None, None) => return Ok(()),
         (None, Some(_)) if !b.env.check_function_bodies() => return Ok(()),
         (None, Some(source)) => {
-            let raw = parse(&source.text).map_err(|e| source.transpose(e, &context))?;
+            let raw = parse_in(TypeEnv::database_text(b.env).encoding, &source.text).map_err(|e| source.transpose(e, &context))?;
             // With a polymorphic argument the body can be analyzed only for actual argument types.
             if in_types.iter().any(|t| is_polymorphic(*t)) {
                 return Ok(());
@@ -1108,7 +1109,7 @@ fn coerce_anonymous_row_result(b: &mut Binder<'_>, f: &Function, stmt: &mut Boun
 
 /// The stored body of `f` after a rename: bound with the old names and printed with the current ones.
 pub(crate) fn reprint_body(b: &mut Binder<'_>, new: &CatalogEnv, f: &Function, body: &StoredExpr) -> Result<String> {
-    let (form, source) = crate::parser::parse_routine_body_form(&body.sql)?;
+    let (form, source) = crate::parser::parse_routine_body_form(TypeEnv::database_text(b.env).encoding, &body.sql)?;
     let (atomic, written) = match &form {
         RoutineBody::Return(stmt) => (false, std::slice::from_ref(stmt)),
         RoutineBody::Atomic(stmts) => (true, stmts.as_slice()),
@@ -1171,7 +1172,9 @@ fn standard_body(b: &mut Binder<'_>, f: &mut Function, body: &RoutineBody) -> Re
         }
         stmts.push((bound, w.is_return));
     }
-    let sql = nesting::readable(deparse_routine_body(b.env, &b.ctx.io_config, atomic, &stmts)?, parse_routine_body)?;
+    let encoding = TypeEnv::database_text(b.env).encoding;
+    let body = deparse_routine_body(b.env, &b.ctx.io_config, atomic, &stmts)?;
+    let sql = nesting::readable(body, |sql| parse_routine_body_in(encoding, sql))?;
     let mut depends_on = Vec::new();
     let mut casts = Vec::new();
     let mut xml = Vec::new();

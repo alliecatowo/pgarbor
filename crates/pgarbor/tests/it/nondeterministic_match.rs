@@ -49,3 +49,21 @@ fn other_matching_is_rejected() {
     let e = s.simple_query("SELECT 'a' COLLATE ci LIKE 'a' COLLATE ip").expect_err("two collations");
     assert_eq!((e.sqlstate.code(), e.message.as_str()), ("42P21", "collation mismatch between explicit collations \"ci\" and \"ip\""));
 }
+
+#[test]
+fn an_equality_under_another_collation_does_not_make_a_column_constant() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, COLLATIONS);
+    execute(&mut s, "CREATE TABLE t(x text); INSERT INTO t VALUES ('a'), ('A'), ('b')");
+    let text = |v: &str| Datum::Text(v.into());
+    for sql in [
+        "SELECT DISTINCT x FROM t WHERE x = 'a' COLLATE ci ORDER BY x",
+        "SELECT x FROM t WHERE 'a' COLLATE ci = x GROUP BY x ORDER BY x",
+        "SELECT x FROM t WHERE x = 'a' COLLATE ci ORDER BY x, x COLLATE \"C\"",
+    ] {
+        let mut found = rows(&mut s, sql);
+        found.sort_by_key(|row| format!("{row:?}"));
+        assert_eq!(found, vec![vec![text("A")], vec![text("a")]], "{sql}");
+    }
+}
