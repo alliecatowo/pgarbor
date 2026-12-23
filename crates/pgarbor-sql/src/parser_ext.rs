@@ -2064,6 +2064,11 @@ fn security_label_object(cx: &mut Cx<'_>) -> Result<ObjectRef> {
         cx.object_name()?;
         return Ok(ObjectRef::Other { keyword: "STATISTICS".into() });
     }
+    for kw in ["DATABASE", "ROLE", "TABLESPACE"] {
+        if cx.word(kw) {
+            return Ok(ObjectRef::Named { keyword: kw.into(), name: ObjectName::from(vec![cx.ident()?]) });
+        }
+    }
     let named = if cx.word("ACCESS") {
         cx.expect_word("METHOD")?;
         true

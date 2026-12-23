@@ -961,6 +961,19 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
                     ExtObjRef::Relation { keyword: keyword.to_ascii_lowercase(), name: qname(b, name)? }
                 }
                 ObjectRef::Schema(name) => ExtObjRef::Schema(b.ident(name)),
+                // A tablespace resolves like COMMENT ON; a failed lookup waits for the provider check.
+                // Roles and databases resolve through COMMENT ON's own binder, which is not shared yet.
+                ObjectRef::Named { keyword, .. } if keyword == "TABLESPACE" => {
+                    match comment_address(b, object) {
+                        Ok(addr) => ExtObjRef::Address(addr),
+                        Err(e) => ExtObjRef::Unresolved(Box::new(e)),
+                    }
+                }
+                ObjectRef::Type { keyword, ty } => match tn(b, ty) {
+                    Ok(name) if keyword == "DOMAIN" => ExtObjRef::Domain(name),
+                    Ok(name) => ExtObjRef::Type { domain: false, name },
+                    Err(e) => ExtObjRef::Unresolved(Box::new(e)),
+                },
                 ObjectRef::Column(name) => {
                     let mut parts = name.0.clone();
                     let column = match parts.pop() {

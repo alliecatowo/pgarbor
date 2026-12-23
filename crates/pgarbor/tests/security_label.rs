@@ -64,6 +64,12 @@ fn a_registered_provider_stores_replaces_removes_and_forgets_labels() {
     let not_owner_column = s.simple_query("SECURITY LABEL ON COLUMN sl_lab.id IS 'x'").unwrap_err();
     assert_eq!(not_owner_column.message, "must be owner of relation sl_lab");
     execute(&mut s, "RESET ROLE");
+    execute(&mut s, "CREATE DOMAIN sl_dom AS int");
+    execute(&mut s, "SECURITY LABEL ON DOMAIN sl_dom IS 'dom-label'");
+    assert_eq!(
+        rows(&mut s, "SELECT objtype, objname, label FROM pg_seclabels WHERE objname = 'sl_dom'"),
+        vec![vec![text("domain"), text("sl_dom"), text("dom-label")]]
+    );
     execute(&mut s, "SECURITY LABEL ON COLUMN sl_lab.id IS 'col-label'");
     assert_eq!(
         rows(&mut s, "SELECT objtype, objname, label FROM pg_seclabels WHERE objoid = 'sl_lab'::regclass AND objsubid = 1"),

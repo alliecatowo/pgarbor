@@ -264,7 +264,9 @@ fn seclabels_view_rows(env: &CatalogEnv, req: &ScanRequest, schema: &'static Sys
         if !keep(req, 0, t.objoid) {
             continue;
         }
-        let (objtype, objnamespace, objname) = if t.classoid == class_oid::PG_CLASS && t.objsubid != 0 {
+        let (objtype, objnamespace, objname): (&str, Option<Oid>, String) = if t.classoid == class_oid::PG_CLASS
+            && t.objsubid != 0
+        {
             let Some((ns, _, _)) = snapshot.class_identity(t.objoid) else { continue };
             let attnum = t.objsubid as i16;
             let column = match snapshot.relation(t.objoid) {
@@ -273,7 +275,7 @@ fn seclabels_view_rows(env: &CatalogEnv, req: &ScanRequest, schema: &'static Sys
             };
             let Some(column) = column else { continue };
             let qualified = env.qualified_class_name(t.objoid)?;
-            ("column", ns, format!("{qualified}.{}", pgarbor_types::text::format::quote_identifier(&column)?))
+            ("column", Some(ns), format!("{qualified}.{}", pgarbor_types::text::format::quote_identifier(&column)?))
         } else if t.classoid == class_oid::PG_CLASS {
             let Some((ns, _, kind)) = snapshot.class_identity(t.objoid) else { continue };
             let objtype = match kind {
@@ -284,10 +286,29 @@ fn seclabels_view_rows(env: &CatalogEnv, req: &ScanRequest, schema: &'static Sys
                 RelKind::ForeignTable => "foreign table",
                 _ => continue,
             };
-            (objtype, ns, env.qualified_class_name(t.objoid)?)
+            (objtype, Some(ns), env.qualified_class_name(t.objoid)?)
         } else if t.classoid == class_oid::PG_NAMESPACE {
             let Some(namespace) = snapshot.namespace(t.objoid) else { continue };
-            ("schema", t.objoid, pgarbor_types::text::format::quote_identifier(&namespace.name)?)
+            ("schema", Some(t.objoid), pgarbor_types::text::format::quote_identifier(&namespace.name)?)
+        } else if t.classoid == class_oid::PG_AUTHID {
+            let Some(role) = snapshot.data().roles.get(&t.objoid) else { continue };
+            ("role", None, pgarbor_types::text::format::quote_identifier(&role.name)?)
+        } else if t.classoid == class_oid::PG_DATABASE {
+            let Some(database) = snapshot.data().databases.get(&t.objoid) else { continue };
+            ("database", None, pgarbor_types::text::format::quote_identifier(&database.name)?)
+        } else if t.classoid == class_oid::PG_TABLESPACE {
+            let Some(space) = snapshot.data().tablespaces.get(&t.objoid) else { continue };
+            ("tablespace", None, pgarbor_types::text::format::quote_identifier(&space.name)?)
+        } else if t.classoid == class_oid::PG_TYPE {
+            let Some(ty) = snapshot.type_obj(t.objoid) else { continue };
+            let name = pgarbor_types::text::format::quote_identifier(&ty.name)?;
+            let objname = if env.type_is_visible(t.objoid)? {
+                name
+            } else {
+                let Some(namespace) = snapshot.namespace(ty.namespace) else { continue };
+                format!("{}.{name}", pgarbor_types::text::format::quote_identifier(&namespace.name)?)
+            };
+            (if ty.is_domain() { "domain" } else { "type" }, Some(ty.namespace), objname)
         } else {
             continue;
         };
@@ -295,9 +316,11 @@ fn seclabels_view_rows(env: &CatalogEnv, req: &ScanRequest, schema: &'static Sys
         b.set("objoid", d::oid(t.objoid))
             .set("classoid", d::oid(t.classoid))
             .set("objsubid", d::int4(t.objsubid))
-            .set("objtype", d::text(objtype))
-            .set("objnamespace", d::oid(objnamespace))
-            .set("objname", d::text(&objname))
+            .set("objtype", d::text(objtype));
+        if let Some(namespace) = objnamespace {
+            b.set("objnamespace", d::oid(namespace));
+        }
+        b.set("objname", d::text(&objname))
             .set("provider", d::text(&key.provider))
             .set("label", d::text(label));
         rows.push(b.finish()?);
