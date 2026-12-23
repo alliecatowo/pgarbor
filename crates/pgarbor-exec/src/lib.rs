@@ -142,5 +142,3 @@ pub use execute::{execute, execute_plan, execute_with_channel};
 pub use result::ExecResult;
 pub use runtime::{Executor, PlanStream, Row, RowSource, Runtime};
 pub use txn::{ExecTxn, LatestRead};
-
-

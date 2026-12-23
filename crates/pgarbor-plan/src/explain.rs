@@ -123,7 +123,7 @@ use pgarbor_types::TypeId;
 use crate::context::{PlannerState, OUTER_AGG_RT};
 use crate::agg::key_expr;
 use crate::explain_scan::{mark_shown, only_reads, over_input, terms_level, Term, over_row};
-use crate::plan::{AggSplit, MergePlanActionKind, 
+use crate::plan::{AggSplit, MergePlanActionKind,
     AggCall, AggStrategy, AggregateNode, AppendNode, CteBodyPlan, ConflictPlanAction, DistinctStrategy, FrameSpec,
     HashJoinNode, IndexScan, JoinType, MergeJoinNode, ModifyOp, NodeKind, Plan, PlanNode, ProjectNode, Prop, PropValue, ScanDirection, SeqScan,
     SetOpCmd, ShownProject, SortKeySpec, TableRef, WindowAggNode,
