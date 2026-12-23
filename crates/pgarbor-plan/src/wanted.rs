@@ -2,7 +2,7 @@
 //! `create_ordered_paths`, `create_grouping_paths`, `create_limit_path`, `get_cheapest_fractional_path`).
 use std::cmp::Ordering;
 
-use pgarbor_common::FIRST_NORMAL_OID;
+use pgarbor_common::{Oid, FIRST_NORMAL_OID};
 use pgarbor_sql::ir::{BoundExpr, ExprKind};
 use pgarbor_sql::predicate::strip_relabel;
 use pgarbor_types::catalog_data::Volatility;
@@ -379,8 +379,24 @@ impl<W> Ways<W> {
 /// equivalence classes).
 #[derive(Debug, Default)]
 pub(crate) struct Equal {
-    /// Members of each class, and whether a constant is among them.
-    classes: Vec<(Vec<BoundExpr>, bool)>,
+    classes: Vec<Class>,
+}
+
+/// Values that are equal under one collation. Another collation may tell them apart.
+#[derive(Debug)]
+struct Class {
+    members: Vec<BoundExpr>,
+    /// A constant is among them.
+    constant: bool,
+    /// The input collation of the equalities (PG `ec_collation`).
+    collation: Oid,
+}
+
+impl Class {
+    /// Whether `e` is a member, with the collation that the class compares by.
+    fn holds(&self, e: &BoundExpr) -> bool {
+        e.collation == self.collation && self.members.contains(e)
+    }
 }
 
 impl Equal {
@@ -412,37 +428,38 @@ impl Equal {
                 _ => false,
             })
         };
-        let mut class = (Vec::new(), false);
+        let mut class = Class { members: Vec::new(), constant: false, collation: o.op.collation };
         for e in [l, r] {
             if same_in_all_rows(e) {
-                class.1 = true;
+                class.constant = true;
             } else {
-                class.0.push(e.clone());
+                class.members.push(e.clone());
             }
         }
-        if class.0.is_empty() {
+        if class.members.is_empty() {
             return;
         }
-        // Classes with a member in common are one.
-        let (joined, apart): (Vec<_>, Vec<_>) =
-            std::mem::take(&mut self.classes).into_iter().partition(|(members, _)| members.iter().any(|m| class.0.contains(m)));
-        for (members, constant) in joined {
-            class.0.extend(members);
-            class.1 |= constant;
+        // Classes of one collation with a member in common are one.
+        let (joined, apart): (Vec<_>, Vec<_>) = std::mem::take(&mut self.classes)
+            .into_iter()
+            .partition(|c| c.collation == class.collation && c.members.iter().any(|m| class.members.contains(m)));
+        for c in joined {
+            class.members.extend(c.members);
+            class.constant |= c.constant;
         }
         self.classes = apart;
         self.classes.push(class);
     }
 
-    fn class_of(&self, e: &BoundExpr) -> Option<&(Vec<BoundExpr>, bool)> {
-        self.classes.iter().find(|(members, _)| members.contains(e))
+    fn class_of(&self, e: &BoundExpr) -> Option<&Class> {
+        self.classes.iter().find(|c| c.holds(e))
     }
 
     /// Whether `e` says nothing about the order of rows that `before` already decide.
     fn adds_nothing<'e>(&self, e: &BoundExpr, before: impl IntoIterator<Item = &'e BoundExpr>) -> bool {
         let class = self.class_of(e);
-        class.is_some_and(|(_, constant)| *constant)
-            || before.into_iter().any(|b| b == e || class.is_some_and(|(members, _)| members.contains(b)))
+        class.is_some_and(|c| c.constant)
+            || before.into_iter().any(|b| (b == e && b.collation == e.collation) || class.is_some_and(|c| c.holds(b)))
     }
 
     /// The sort keys that matter (PG `make_pathkeys_for_sortclauses`).
