@@ -161,16 +161,34 @@ fn ddl_sees_the_rows_committed_while_it_waited() {
                     s.simple_query(&format!("SET default_transaction_isolation = '{isolation}'")).expect("isolation");
                     s.simple_query(ddl).map(|_| ())
                 });
-                while text(&mut writer, "SELECT count(*)::text FROM pg_locks WHERE NOT granted") == "0" {
+                // Wait until the statement blocks on the writer's lock. A statement rejected before it locks
+                // finishes instead, and the deadline keeps a stuck run from spinning forever.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                while !waiting.is_finished()
+                    && std::time::Instant::now() < deadline
+                    && text(&mut writer, "SELECT count(*)::text FROM pg_locks WHERE NOT granted") == "0"
+                {
                     std::thread::yield_now();
                 }
-                writer.simple_query("COMMIT").expect("commit");
-                waiting.join().expect("thread").unwrap_or_else(|e| panic!("{ddl} ({isolation}): {e:?}"));
+                // Release the writer before joining, so that a failed wait cannot block the join.
+                let committed = writer.simple_query("COMMIT").map(drop);
+                let result = waiting.join().expect("thread");
+                committed.expect("commit");
+                result.unwrap_or_else(|e| panic!("{ddl} ({isolation}): {e:?}"));
             });
             let rows = "SELECT count(*) || ' ' || coalesce(max(a)::text, '-') FROM t WHERE a > 0";
             assert_eq!(text(&mut writer, rows), left, "{ddl} ({isolation})");
             writer.simple_query("SET enable_seqscan = off").expect("setting");
             assert_eq!(text(&mut writer, rows), left, "{ddl} ({isolation}), by index");
+            if ddl.starts_with("CREATE INDEX") {
+                // The index on b must hold the row committed during the wait, so look up that row through it.
+                let plan = match &writer.simple_query("EXPLAIN (COSTS OFF) SELECT a FROM t WHERE b = 'y'").expect("plan")[0].result {
+                    StatementResult::Rows { rows, .. } => format!("{rows:?}"),
+                    other => panic!("{other:?}"),
+                };
+                assert!(plan.contains("Bitmap Index Scan on ix"), "{ddl} ({isolation}): {plan}");
+                assert_eq!(text(&mut writer, "SELECT count(*)::text FROM t WHERE b = 'y'"), "1", "{ddl} ({isolation})");
+            }
         }
     }
 }
