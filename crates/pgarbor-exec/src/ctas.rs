@@ -160,7 +160,8 @@ fn create_table_as_execute(cx: &mut ExecContext, bound: &BoundCreateTableAs) -> 
     let pgarbor_sql::ir::BoundStatement::Query(query) = inner else {
         return Err(not_select());
     };
-    ctas.table.columns = pgarbor_sql::binder::ddl_table::ctas_columns(&query, &aliases)?;
+    let bctx = crate::spi::bind_context(cx, &cx.se.env, &[], crate::spi::transform_null_equals(cx));
+    ctas.table.columns = pgarbor_sql::binder::ddl_table::ctas_columns_in(&bctx, &query, &aliases)?;
     ctas.query = query;
     ctas.from_execute = true;
     let statement = pgarbor_sql::ir::BoundStatement::CreateTableAs(Box::new(ctas));
