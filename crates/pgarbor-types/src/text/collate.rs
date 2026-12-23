@@ -102,7 +102,8 @@ impl TextCollation {
     }
 
     /// The first substring of `text` that equals the non-empty `needle`, as a byte range: the longest one that
-    /// starts there (PG `text_position_next` for a nondeterministic collation).
+    /// starts there (PG `text_position_next` for a nondeterministic collation). A match is never empty, even of a
+    /// needle the collation ignores.
     pub fn find(&self, text: &str, needle: &str) -> Option<(usize, usize)> {
         if let Some(custom) = &self.icu.custom {
             return custom.find(text, needle);
@@ -112,7 +113,8 @@ impl TextCollation {
             let rest = &text[start..];
             // Without this bound, every position compares every prefix of what follows.
             let reach = self.icu.reach(rest, limit);
-            let ends = std::iter::once(reach).chain(rest[..reach].char_indices().rev().map(|(i, _)| i));
+            let shorter = rest[..reach].char_indices().rev().map(|(i, _)| i).filter(|&i| i > 0);
+            let ends = std::iter::once(reach).chain(shorter);
             ends.map(|end| (start, start + end)).find(|&(start, end)| self.compare(&text[start..end], needle).is_eq())
         })
     }
@@ -120,8 +122,7 @@ impl TextCollation {
     /// `text` split at every match of the non-empty `separator`.
     pub fn split<'t>(&self, mut text: &'t str, separator: &str) -> Vec<&'t str> {
         let mut parts = Vec::new();
-        // An empty match (of a separator the collation ignores) would never advance.
-        while let Some((start, end)) = self.find(text, separator).filter(|(start, end)| end > start) {
+        while let Some((start, end)) = self.find(text, separator) {
             parts.push(&text[..start]);
             text = &text[end..];
         }
@@ -665,6 +666,9 @@ mod tests {
             ("und-u-kn", "a007b", "7", Some((1, 4))),
             ("und-u-kn", "a007b", "a7", Some((0, 4))),
             ("und", "abc", "abcd", None),
+            // A needle the collation ignores matches only characters, never the empty string.
+            ("und", "a", "\u{ad}", None),
+            ("und", "a\u{ad}\u{ad}b", "\u{ad}", Some((1, 5))),
             // Letters outside ASCII, an ignorable run, an expansion and Thai vowels written before their consonant.
             ("und", "x\u{436}\u{438}\u{306}", "\u{439}", Some((3, 7))),
             ("und", "-a\u{ad}\u{ad}\u{ad}\u{ad}\u{ad}\u{ad}\u{ad}\u{ad}\u{ad}-", "a", Some((1, 20))),

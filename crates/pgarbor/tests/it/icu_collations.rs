@@ -685,3 +685,22 @@ fn position_under_custom_rules_searches_without_trying_every_substring() {
         assert_eq!(lines(&mut s, &format!("SELECT ({call})::text")), [result], "{call}");
     }
 }
+
+/// Results from PostgreSQL 18.6.
+#[test]
+fn an_ignorable_needle_matches_characters_and_never_the_empty_string() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE COLLATION n (provider = icu, locale = 'und', deterministic = false)");
+    execute(&mut s, "CREATE COLLATION r (provider = icu, locale = 'und', deterministic = false, rules = '&b < c')");
+    for c in ["n", "r"] {
+        let sql = format!(
+            "SELECT concat_ws('|', position(U&'\\00AD' IN ('a' COLLATE {c})), position(U&'\\00AD' IN ('' COLLATE {c})), \
+             position(U&'\\00AD' IN (U&'\\00ADa' COLLATE {c})), strpos(U&'a\\00AD\\00ADb' COLLATE {c}, U&'\\00AD'), \
+             replace('ab' COLLATE {c}, U&'\\00AD', 'X'), replace(U&'a\\00ADb' COLLATE {c}, U&'\\00AD', 'X'), \
+             split_part(U&'a\\00ADb' COLLATE {c}, U&'\\00AD', 2), \
+             array_length(string_to_array(U&'a\\00ADb' COLLATE {c}, U&'\\00AD'), 1))"
+        );
+        assert_eq!(lines(&mut s, &sql), ["0|0|1|2|ab|aXb|b|2"], "{c}");
+    }
+}
