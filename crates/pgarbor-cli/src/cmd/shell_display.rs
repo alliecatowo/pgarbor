@@ -39,7 +39,8 @@ pub fn run(ctx: &mut Ctx, settings: &mut ShellSettings, command: &str, arg: &str
         _ => Ok(String::new()),
     };
     match outcome {
-        Ok(message) if message.is_empty() => {}
+        // psql -q: the settings report nothing; errors are still printed.
+        Ok(message) if message.is_empty() || settings.quiet => {}
         Ok(message) => ctx.out_line(&message),
         Err(message) => crate::cmd::shell_meta::write_diagnostic(ctx, &message),
     }

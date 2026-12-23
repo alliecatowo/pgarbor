@@ -27,7 +27,16 @@ pub fn sources_in_order(matches: &ArgMatches) -> Vec<ShellSource> {
 /// The settings a run starts with. The flags are applied as psql applies them at startup: the
 /// output flags as the `\pset` they stand for (without messages), then `-P`, then `-v`.
 pub fn settings_for(args: &ShellArgs, quiet: bool) -> CliResult<ShellSettings> {
-    let mut settings = ShellSettings { quiet, echo_queries: args.echo_queries, echo_all: args.echo_all, echo_errors: args.echo_errors, single_step: args.single_step, ..ShellSettings::default() };
+    // psql keeps one echo mode, and the last of -a, -b and -e given wins. The flags do not keep
+    // their order, so here -a beats -b and -b beats -e.
+    let (echo_all, echo_errors, echo_queries) = if args.echo_all {
+        (true, false, false)
+    } else if args.echo_errors {
+        (false, true, false)
+    } else {
+        (false, false, args.echo_queries)
+    };
+    let mut settings = ShellSettings { quiet, echo_queries, echo_all, echo_errors, single_step: args.single_step, ..ShellSettings::default() };
     if args.html {
         return Err(CliError::from(PgError::unimplemented("CLI-29", "-H (HTML output) is not supported by PGArbor yet")));
     }

@@ -115,7 +115,7 @@ fn run_mode(ctx: &mut Ctx, args: &ShellArgs, session: &mut Session, branch: &str
             err.render(ctx);
             return Ok(status);
         }
-        Ok(run_script(ctx, session, settings, &text, branch, None))
+        Ok(run_script(ctx, session, settings, &text, branch, None, None))
     }
 }
 
@@ -195,7 +195,8 @@ fn run_action_file(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSet
         }
     };
     let script = (path != std::path::Path::new("-")).then(|| path.to_path_buf());
-    run_script_in(ctx, session, settings, &text, branch, script)
+    let name = if path == std::path::Path::new("-") { "<stdin>".to_string() } else { path.display().to_string() };
+    run_script_in(ctx, session, settings, &text, branch, script, Some(&name))
 }
 
 /// Runs `BEGIN`, `COMMIT` or `ROLLBACK` for `-1`. Prints the error if there is one; false on error.
@@ -267,6 +268,10 @@ pub(crate) fn run_lines(ctx: &mut Ctx, session: &mut Session, settings: &mut She
         let (items, terminated) = match lines.next() {
             Some(line) => {
                 number += 1;
+                // psql -a prints the line as it is read, and its own newline follows it.
+                if settings.echo_all {
+                    let _ = write!(ctx.out, "{}\n", line.strip_suffix('\n').unwrap_or(line));
+                }
                 (splitter.push_line(line), true)
             }
             None => {
@@ -314,18 +319,16 @@ pub(crate) fn run_lines(ctx: &mut Ctx, session: &mut Session, settings: &mut She
 }
 
 /// Runs piped input. `settings` carries the flags the run was started with.
-fn run_script(ctx: &mut Ctx, session: &mut Session, settings: ShellSettings, text: &str, branch: &str, script: Option<std::path::PathBuf>) -> Exit {
+fn run_script(ctx: &mut Ctx, session: &mut Session, settings: ShellSettings, text: &str, branch: &str, script: Option<std::path::PathBuf>, name: Option<&str>) -> Exit {
     let mut settings = settings;
-    settings.current_script = script.clone();
-    run_script_in(ctx, session, &mut settings, text, branch, script)
+    run_script_in(ctx, session, &mut settings, text, branch, script, name)
 }
 
 /// Runs one script with `settings`. As in psql the status is 0 after SQL errors, and 3 when
 /// `ON_ERROR_STOP` ends the script.
-fn run_script_in(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, text: &str, branch: &str, script: Option<std::path::PathBuf>) -> Exit {
-    let file = script.as_ref().map(|path| path.display().to_string());
+fn run_script_in(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, text: &str, branch: &str, script: Option<std::path::PathBuf>, name: Option<&str>) -> Exit {
     settings.current_script = script;
-    let flow = match run_lines(ctx, session, settings, branch, text, file.as_deref()) {
+    let flow = match run_lines(ctx, session, settings, branch, text, name) {
         Ok(flow) => flow,
         Err(e) => { e.render(ctx); return e.exit; }
     };
@@ -420,7 +423,7 @@ fn run_statement(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSetti
     if let Some(err) = out.error {
         render::print_error_in(ctx, session, &text, &err)?;
         if settings.echo_errors {
-            let _ = writeln!(ctx.err, "STATEMENT:  {text}");
+            let _ = writeln!(ctx.err, "{}STATEMENT:  {text}", ctx.at);
         }
     }
     if settings.timing { ctx.out_line(&timing_line(start.elapsed().as_secs_f64() * 1000.0)); }
