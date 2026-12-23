@@ -432,8 +432,13 @@ pub struct BoundCreateView {
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
 pub struct BoundTruncate {
-    /// Resolved tables (permission/kind checked by the executor), in written order.
+    /// Resolved tables (kind checked by the executor), in written order: the named tables, each
+    /// followed by its inheritance and partition descendants.
     pub tables: Vec<Oid>,
+    /// The tables the statement names, in written order. Only these get the TRUNCATE privilege
+    /// check; descendants are not checked (PG `ExecuteTruncate`: "Inherited TRUNCATE commands
+    /// perform access permission checks on the parent table only").
+    pub named: Vec<Oid>,
     pub restart_identity: bool,
     pub cascade: bool,
 }

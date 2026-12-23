@@ -211,7 +211,10 @@ pub fn exec_truncate(cx: &mut ExecContext, t: &BoundTruncate) -> Result<ExecResu
         }
         let name = relation_name(snap, oid)?;
         // PG `RangeVarCallbackForTruncate`: a role that may not truncate does not wait for the lock.
-        truncate_perm(cx, oid)?;
+        // Inheritance and partition descendants are not checked (PG `ExecuteTruncate`).
+        if t.named.contains(&oid) {
+            truncate_perm(cx, oid)?;
+        }
         lock_for_truncate(cx, &name, oid)?;
         check_not_in_use(cx, snap, oid, "TRUNCATE")?;
         rels.push(oid);
@@ -369,7 +372,7 @@ mod tests {
         let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
         let mut txn = MemTxn::new();
         let mut cx = ExecContext::new(&mut txn, se);
-        let t = BoundTruncate { tables: vec![999_999_999], restart_identity: false, cascade: false };
+        let t = BoundTruncate { tables: vec![999_999_999], named: vec![999_999_999], restart_identity: false, cascade: false };
         assert!(exec_truncate(&mut cx, &t).is_err());
     }
 }

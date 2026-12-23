@@ -10,6 +10,7 @@ mod enum_new_value;
 mod lock_view;
 mod multirange_types;
 mod network_index;
+mod predefined_data_roles;
 mod range_support;
 mod locking_clauses;
 mod locking_clause_errors;

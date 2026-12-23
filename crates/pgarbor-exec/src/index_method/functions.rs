@@ -69,7 +69,8 @@ fn block_number(block: i64, max: u32) -> Result<u32> {
 
 fn summarize(ex: &mut Executor, index: Oid, what: Ranges) -> Result<Datum> {
     let made = match open(ex, index, IndexMethod::Brin)? {
-        Some((td, i)) => brin::summarize(ex, &td, &td.indexes[i], what)?,
+        // PG `brinsummarize`: index expressions run as the table owner.
+        Some((td, i)) => crate::fk::as_owner(ex, td.oid, |ex| brin::summarize(ex, &td, &td.indexes[i], what))?,
         None => 0,
     };
     let made = i32::try_from(made).map_err(|_| PgError::internal("too many BRIN ranges"))?;

@@ -196,11 +196,11 @@ fn parse_privs(text: &str, words: &[(&str, u32)], admin_option: bool) -> Result<
 
 /// True when `mask` holds for `user` on an object with the given effective ACL and owner (PG
 /// `aclmask(...) != 0` with ACLMASK_ANY, grant-option bits counted only when held WITH GRANT OPTION).
-fn mask_any(graph: &RoleGraph, user: Oid, owner: Oid, acl: &Acl, mask: PrivMask) -> Result<bool> {
-    if mask.plain != 0 && acl::privilege_mask(graph, user, owner, acl, mask.plain, false)? != 0 {
+fn mask_any(graph: &RoleGraph, kind: AclObject, user: Oid, owner: Oid, acl: &Acl, mask: PrivMask) -> Result<bool> {
+    if mask.plain != 0 && acl::privilege_mask_of(kind, graph, user, owner, acl, mask.plain, false)? != 0 {
         return Ok(true);
     }
-    if mask.grant != 0 && acl::privilege_mask(graph, user, owner, acl, mask.grant, true)? != 0 {
+    if mask.grant != 0 && acl::privilege_mask_of(kind, graph, user, owner, acl, mask.grant, true)? != 0 {
         return Ok(true);
     }
     Ok(false)
@@ -332,7 +332,7 @@ impl Owned {
             return Ok(true);
         }
         let eff = acl::effective_acl(self.kind, self.owner, self.acl.as_ref())?;
-        mask_any(graph, user, self.owner, &eff, mask)
+        mask_any(graph, self.kind, user, self.owner, &eff, mask)
     }
 }
 
@@ -441,7 +441,7 @@ fn column_check(
             return Ok(None);
         };
         let col_acl = acl::effective_acl(AclObject::Column, rel.owner, col_acl)?;
-        if mask_any(graph, user, rel.owner, &col_acl, mask)? {
+        if mask_any(graph, AclObject::Column, user, rel.owner, &col_acl, mask)? {
             return Ok(Some(true));
         }
     }
@@ -518,7 +518,7 @@ fn has_any_column(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
     if let Some(rel) = snap.relation(oid) {
         for col in rel.columns.iter().filter(|c| !c.dropped) {
             let col_acl = acl::effective_acl(AclObject::Column, rel.owner, col.acl.as_ref())?;
-            if mask_any(&graph, user, rel.owner, &col_acl, mask)? {
+            if mask_any(&graph, AclObject::Column, user, rel.owner, &col_acl, mask)? {
                 return Ok(Datum::Bool(true));
             }
         }
@@ -728,7 +728,7 @@ fn has_parameter(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
         return Ok(Datum::Bool(true));
     }
     let Some(row) = snap.parameter_acl(&acl::parameter_acl_name(parameter)) else { return Ok(Datum::Bool(false)) };
-    Ok(Datum::Bool(mask_any(&graph, user, builtin::BOOTSTRAP_SUPERUSER, &row.acl, mask)?))
+    Ok(Datum::Bool(mask_any(&graph, AclObject::Parameter, user, builtin::BOOTSTRAP_SUPERUSER, &row.acl, mask)?))
 }
 
 // ------------------------------------------------------------------------------------------------

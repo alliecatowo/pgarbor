@@ -82,6 +82,12 @@ pub enum AclObject {
 }
 
 impl AclObject {
+    /// Whether the predefined data roles (`pg_read_all_data`, `pg_write_all_data`, `pg_maintain`)
+    /// hold this kind's privileges: relations and their columns (PG `pg_class_aclmask_ext`).
+    pub fn has_data_roles(self) -> bool {
+        matches!(self, AclObject::Table | AclObject::Sequence | AclObject::Column)
+    }
+
     /// Privileges applicable to the kind (`ACL_ALL_RIGHTS_*`): `acl_mode::ALL_RELATION` for tables,
     /// `ALL_SEQUENCE`, `ALL_COLUMN`, `ALL_DATABASE`, `ALL_FUNCTION`, `ALL_LANGUAGE`, `ALL_SCHEMA`,
     /// `ALL_TYPE`, tablespace `CREATE`.
@@ -447,8 +453,8 @@ fn exec_grant(req: &AclRequest, is_grant: bool, column_of: Option<(&str, &Acl)>)
     // With no grant options, having any privilege at all on the object gets you by.
     if avail_goptions == 0 {
         let whole = req.kind.all_privileges();
-        let any = privilege_mask(&graph, grantor, req.owner, &held, whole, false)?
-            | privilege_mask(&graph, grantor, req.owner, &held, whole, true)?;
+        let any = privilege_mask_of(req.kind, &graph, grantor, req.owner, &held, whole, false)?
+            | privilege_mask_of(req.kind, &graph, grantor, req.owner, &held, whole, true)?;
         if any == 0 {
             return Err(match column_of {
                 Some((relation, _)) => PgError::new(
@@ -788,9 +794,25 @@ pub fn privilege_mask(
     mask: u32,
     with_grant_option: bool,
 ) -> Result<u32> {
-    Ok(held_privileges(graph, role, owner, acl, mask, with_grant_option))
+    Ok(held_privileges(graph, role, owner, acl, mask, with_grant_option, true))
 }
 
+/// [`privilege_mask`] for an object of `kind`. The predefined data roles hold bits only on relations
+/// and their columns (PG `pg_class_aclmask_ext`), so a large object does not get `SELECT` from
+/// `pg_read_all_data`.
+pub fn privilege_mask_of(
+    kind: AclObject,
+    graph: &RoleGraph,
+    role: Oid,
+    owner: Oid,
+    acl: &Acl,
+    mask: u32,
+    with_grant_option: bool,
+) -> Result<u32> {
+    Ok(held_privileges(graph, role, owner, acl, mask, with_grant_option, kind.has_data_roles()))
+}
+
+/// `data_roles`: the predefined data roles count (relations and their columns only).
 fn held_privileges(
     graph: &RoleGraph,
     role: Oid,
@@ -798,6 +820,7 @@ fn held_privileges(
     acl: &[AclItem],
     mask: u32,
     with_grant_option: bool,
+    data_roles: bool,
 ) -> u32 {
     if mask == 0 {
         return 0;
@@ -813,7 +836,7 @@ fn held_privileges(
     // PG `pg_class_aclmask_ext`: the data roles hold these on every relation and sequence; no other
     // object is asked about these bits.
     let mut result = 0u32;
-    if !with_grant_option {
+    if data_roles && !with_grant_option {
         for (data_role, held) in [
             (PG_READ_ALL_DATA, acl_mode::SELECT),
             (PG_WRITE_ALL_DATA, acl_mode::INSERT | acl_mode::UPDATE | acl_mode::DELETE),
@@ -889,7 +912,7 @@ impl<'a> SchemaRights<'a> {
             return true;
         }
         let graph = self.graph.get_or_init(|| RoleGraph::of(self.snapshot, self.database));
-        let mut held = held_privileges(graph, self.role, schema.owner, acl, mode, false);
+        let mut held = held_privileges(graph, self.role, schema.owner, acl, mode, false, false);
         if graph.uses_every_schema(self.role) {
             held |= mode & acl_mode::USAGE;
         }

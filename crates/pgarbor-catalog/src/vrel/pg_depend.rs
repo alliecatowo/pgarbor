@@ -25,7 +25,7 @@
 //! `depend::role_dependencies` for every role with at least one dependency: `dbid` = the database
 //! OID (5), `classid` = class of the dependent object, `objid`, `objsubid` (column ACLs: attnum, else
 //! 0), `refclassid` 1260 (pg_authid), `refobjid` = role OID, `deptype` 'o' (owner) or 'a' (ACL).
-//! Owner rows for pinned/builtin roles of builtin objects are omitted. Ordered by
+//! Default ACLs (`pg_default_acl`) add 'o' and 'a' rows too. Owner rows for pinned/builtin roles of builtin objects are omitted. Ordered by
 //! (classid, objid, objsubid, refobjid). Partitioned tables and indexes with a tablespace of their own have a
 //! 't' row for it.
 use super::rowbuild::{d, RowBuilder};
@@ -223,6 +223,22 @@ fn shdepend_rows(snapshot: &CatalogSnapshot, schema: &'static SystemRel) -> Resu
     for policy in snapshot.user_relations().flat_map(|r| &r.policies) {
         for role in policy.roles.iter().filter(|role| **role >= FIRST_NORMAL_OID) {
             found.push((class_oid::PG_POLICY, policy.oid, 0, class_oid::PG_AUTHID, *role, b'r'));
+        }
+    }
+    // PG `SetDefaultACL`: a default ACL depends on its owner ('o') and on each other role its ACL
+    // names ('a'), like any other object (`recordDependencyOnOwner`, `updateAclDependencies`).
+    for default in snapshot.default_acls() {
+        if default.role >= FIRST_NORMAL_OID {
+            found.push((relid::PG_DEFAULT_ACL, default.oid, 0, class_oid::PG_AUTHID, default.role, b'o'));
+        }
+        let grantees: BTreeSet<Oid> = default
+            .acl
+            .iter()
+            .flat_map(|a| [a.grantee, a.grantor])
+            .filter(|role| *role >= FIRST_NORMAL_OID && *role != default.role)
+            .collect();
+        for role in grantees {
+            found.push((relid::PG_DEFAULT_ACL, default.oid, 0, class_oid::PG_AUTHID, role, b'a'));
         }
     }
     found.sort();

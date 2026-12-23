@@ -269,8 +269,9 @@ pub fn fire_action(ex: &mut Executor, table: Oid, fk: Oid, old_key: &[Datum], ne
     result
 }
 
-/// Run `body` as the owner of `table`, as PG runs referential actions.
-fn as_owner(ex: &mut Executor, table: Oid, body: impl FnOnce(&mut Executor) -> Result<()>) -> Result<()> {
+/// Run `body` as the owner of `table`, as PG runs referential actions and index maintenance
+/// (`brinsummarize` switches to the table owner's user id, so index expressions run as that user).
+pub(crate) fn as_owner<T>(ex: &mut Executor, table: Oid, body: impl FnOnce(&mut Executor) -> Result<T>) -> Result<T> {
     let owner = ex
         .cx
         .se
