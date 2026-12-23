@@ -18,6 +18,7 @@ use crate::table::Table;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Listing {
     Privileges,
+    DefaultPrivileges,
     Roles,
     Extensions,
     Types,
@@ -141,6 +142,7 @@ pub fn listing_sql_with(listing: Listing, plus: bool, system: bool, pattern: &st
         }
         Listing::MaterializedViews => relations_sql("'m'", false, pattern, plus, system),
         Listing::Privileges => privileges_sql(pattern, system),
+        Listing::DefaultPrivileges => default_privileges_sql(pattern),
         Listing::ForeignTables => {
             let kind = 'f';
             let type_name = "foreign table";
@@ -183,6 +185,7 @@ pub fn listing_title(listing: Listing) -> &'static str {
         Listing::Schemas => "List of schemas",
         Listing::Databases => "List of databases",
         Listing::Privileges => "Access privileges",
+        Listing::DefaultPrivileges => "Default access privileges",
     }
 }
 
@@ -724,6 +727,20 @@ fn relations_sql(kinds: &str, indexes: bool, pattern: &str, plus: bool, system: 
         } else {
             name_clause(pattern, "n.nspname", "c.relname", "pg_catalog.pg_table_is_visible(c.oid)")
         }
+    )
+}
+
+/// `\ddp` (psql's `listDefaultACLs`): the default access privileges per owner, schema and object type.
+/// A pattern matches the schema name or the owner name.
+fn default_privileges_sql(pattern: &str) -> String {
+    let filter = if pattern.is_empty() {
+        String::new()
+    } else {
+        let regex = sql_literal(&pattern_to_regex(pattern));
+        format!(" WHERE (n.nspname ~ {regex} OR pg_catalog.pg_get_userbyid(d.defaclrole) ~ {regex})")
+    };
+    format!(
+        r#"SELECT pg_catalog.pg_get_userbyid(d.defaclrole) AS "Owner", n.nspname AS "Schema", CASE d.defaclobjtype WHEN 'r' THEN 'table' WHEN 'S' THEN 'sequence' WHEN 'f' THEN 'function' WHEN 'T' THEN 'type' WHEN 'n' THEN 'schema' WHEN 'L' THEN 'large object' END AS "Type", CASE WHEN pg_catalog.array_length(d.defaclacl, 1) = 0 THEN '(none)' ELSE pg_catalog.array_to_string(d.defaclacl, E'\n') END AS "Access privileges" FROM pg_catalog.pg_default_acl d LEFT JOIN pg_catalog.pg_namespace n ON n.oid = d.defaclnamespace{filter} ORDER BY 1, 2, 3"#
     )
 }
 
