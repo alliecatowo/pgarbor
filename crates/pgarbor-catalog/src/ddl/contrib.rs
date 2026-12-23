@@ -479,6 +479,7 @@ impl Installing {
             typmods: Vec::new(),
             array_dims: dims,
             interval_range: None,
+            deferred_typmod: None,
         }
     }
 }
