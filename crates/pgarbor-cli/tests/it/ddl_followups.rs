@@ -132,3 +132,16 @@ fn partitioned_tables_and_indexes_refuse_persistence_and_storage_parameters() {
     sqlstate(c.sql("main", "ALTER INDEX t_pkey RESET (fillfactor)"), "42809");
     json_ok(c.sql("main", "ALTER TABLE t RESET (fillfactor)"));
 }
+
+#[test]
+fn a_schema_qualified_column_reference_in_a_table_expression_reads_that_table() {
+    let c = Cli::new();
+    c.init();
+    json_ok(c.sql(
+        "main",
+        "CREATE TABLE public.t(a int, b int generated always as (public.t.a * 2) stored); \
+         CREATE INDEX ON t ((public.t.a + 1)); CREATE TABLE u(a int, CHECK (public.u.a > 0))",
+    ));
+    json_ok(c.sql("main", "INSERT INTO t(a) VALUES (2)"));
+    assert_eq!(c.rows("main", "SELECT a, b FROM t"), json!([[2, 4]]));
+}

@@ -180,7 +180,7 @@ fn exclusion_spec(b: &mut Binder, x: &ExcludeConstraint, tctx: &ConstraintTableC
     reject_key_enforced("EXCLUDE", x.characteristics.as_ref())?;
     let (deferrable, initially_deferred) = key_deferrability(x.characteristics.as_ref())?;
     let row = tctx.table_oid.and_then(|oid| stored::row_type_of(b, oid));
-    stored::table_row_scope(b, &tctx.table_name, &tctx.columns, row)?;
+    stored::table_row_scope_in(b, tctx.schema.as_deref(), &tctx.table_name, &tctx.columns, row)?;
     let parts = exclusion_parts(b, x, tctx, am);
     b.scopes.pop();
     let (keys, operators, predicate) = parts?;
@@ -664,7 +664,7 @@ fn check_spec(
 /// Binds a CHECK expression over the table `tctx` describes.
 fn bind_check_in(b: &mut Binder, expr: &Expr, tctx: &ConstraintTableCtx) -> Result<(StoredExpr, Vec<String>, bool)> {
     let row = tctx.table_oid.and_then(|oid| stored::row_type_of(b, oid));
-    stored::table_row_scope(b, &tctx.table_name, &tctx.columns, row)?;
+    stored::table_row_scope_in(b, tctx.schema.as_deref(), &tctx.table_name, &tctx.columns, row)?;
     let bound = bind_check_body(b, expr, tctx);
     b.scopes.pop();
     bound
