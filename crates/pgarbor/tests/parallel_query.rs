@@ -41,3 +41,30 @@ fn workers_give_the_rows_of_the_serial_plan() {
     assert!(run.contains("Workers Launched: 0"), "{run}");
     assert_eq!(text(s, queries[0]), serial[0]);
 }
+
+fn parallel(s: &mut Session) {
+    for setting in ["parallel_setup_cost = 0", "parallel_tuple_cost = 0", "min_parallel_table_scan_size = 0", "max_parallel_workers_per_gather = 4"] {
+        execute(s, &format!("SET {setting}"));
+    }
+}
+
+#[test]
+fn bit_string_states_of_all_workers_are_combined() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TABLE bb(k int, v bit(16), w bit(8))");
+    execute(
+        s,
+        "INSERT INTO bb SELECT g % 2, CASE g WHEN 4000 THEN B'1111111111111111' WHEN 4001 THEN B'0000000000000000' \
+         ELSE B'0000000011111111' END, (g % 256)::bit(8) FROM generate_series(1, 6000) g",
+    );
+    execute(s, "ANALYZE bb");
+    parallel(s);
+    let query = "SELECT bit_or(v)::text, bit_and(v)::text, bit_xor(w)::text FROM bb";
+    assert!(text(s, &format!("EXPLAIN (COSTS OFF) {query}")).contains("Partial Aggregate"));
+    let result = text(s, query);
+    for expected in ["1111111111111111", "0000000000000000", "01110000"] {
+        assert!(result.contains(expected), "{expected}: {result}");
+    }
+}
