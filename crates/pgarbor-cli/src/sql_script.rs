@@ -263,6 +263,14 @@ impl ScriptSplitter {
             return Ok(Vec::new());
         }
         if line.trim_start().starts_with('\\') && self.between_statements() {
+            if let Some(sql) = crate::copy_io::stdin_copy_sql(line) {
+                // `\copy ... from stdin` takes the lines after it as its rows, like COPY FROM STDIN.
+                self.buf.clear();
+                self.start_line = self.line_no;
+                self.copy_data = Some(Vec::new());
+                self.copy_sql = Some(sql);
+                return Ok(Vec::new());
+            }
             self.buf.clear();
             self.item_no += 1;
             return Ok(vec![ScriptItem { kind: ItemKind::Meta, text: line.trim_end_matches(['\n', '\r']).to_owned(), line: self.line_no, index: self.item_no }]);

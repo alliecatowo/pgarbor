@@ -88,6 +88,21 @@ pub struct MetaCopy {
     pub options: String,
 }
 
+/// The COPY statement of a `\copy TABLE FROM stdin ...` line, which reads its rows from the
+/// script that holds it (as psql does) up to a line `\.`. `None` for any other line.
+pub fn stdin_copy_sql(line: &str) -> Option<String> {
+    let rest = line.trim_start().strip_prefix("\\copy")?;
+    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let meta = parse_meta_copy(rest).ok()?;
+    if !meta.stdio || meta.to {
+        return None;
+    }
+    let options = if meta.options.is_empty() { String::new() } else { format!(" {}", meta.options) };
+    Some(format!("COPY {} FROM STDIN{options}", meta.target))
+}
+
 /// Parses the argument of `\copy`. Errors are psql-style messages.
 pub fn parse_meta_copy(arg: &str) -> std::result::Result<MetaCopy, String> {
     let arg = arg.trim();

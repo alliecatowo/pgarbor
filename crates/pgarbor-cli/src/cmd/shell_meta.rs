@@ -11,6 +11,7 @@ use crate::suggest::closest;
 use pgarbor::Session;
 
 use crate::cli::FormatArg;
+use crate::cmd::shell_echo;
 use crate::cmd::shell_tools;
 use crate::ctx::{CliError, Ctx};
 use crate::display::Display;
@@ -57,6 +58,8 @@ pub struct ShellSettings {
     pub echo_all: bool,
     /// psql `-b`: a failed command is printed after its error.
     pub echo_errors: bool,
+    /// `\setenv` values: `Some` sets the variable, `None` unsets it, for `\getenv` and `\!`.
+    pub env: BTreeMap<String, Option<String>>,
     /// psql `-s`: each query waits for a line on standard input before it is sent.
     pub single_step: bool,
 }
@@ -124,8 +127,42 @@ pub fn run_meta(
             shell_display::run(ctx, settings, &command, arg);
             Ok(MetaOutcome::Continue)
         }
-        "echo" => {
-            ctx.out_line(&interpolate(arg, &settings.variables));
+        "echo" | "qecho" => {
+            // \qecho writes to the query output (\o), \echo to standard output.
+            let (text, newline) = shell_echo::echo_text(&interpolate(arg, &settings.variables));
+            let _ = write!(ctx.out, "{text}{}", if newline { "\n" } else { "" });
+            let _ = ctx.out.flush();
+            Ok(MetaOutcome::Continue)
+        }
+        "warn" => {
+            let (text, newline) = shell_echo::echo_text(&interpolate(arg, &settings.variables));
+            let _ = write!(ctx.err, "{text}{}", if newline { "\n" } else { "" });
+            Ok(MetaOutcome::Continue)
+        }
+        "setenv" => {
+            let words = shell_echo::words(&interpolate(arg, &settings.variables));
+            match words.as_slice() {
+                [] => write_diagnostic(ctx, "\\setenv: missing required argument"),
+                [name] => { settings.env.insert(name.clone(), None); }
+                [name, value] => { settings.env.insert(name.clone(), Some(value.clone())); }
+                _ => write_diagnostic(ctx, "\\setenv: too many arguments"),
+            }
+            Ok(MetaOutcome::Continue)
+        }
+        "getenv" => {
+            let words = shell_echo::words(&interpolate(arg, &settings.variables));
+            match words.as_slice() {
+                [var, env] => {
+                    let value = match settings.env.get(env) {
+                        Some(value) => value.clone(),
+                        None => std::env::var(env).ok(),
+                    };
+                    if let Some(value) = value {
+                        settings.variables.insert(var.clone(), value);
+                    }
+                }
+                _ => write_diagnostic(ctx, "\\getenv: missing required argument"),
+            }
             Ok(MetaOutcome::Continue)
         }
         "set" => {
