@@ -223,10 +223,66 @@ pub fn region_offset_at_utc(word: &str, utc_ts: i64) -> Result<i32> {
 /// Offset (seconds EAST) of a region word for a local wall-clock time.
 pub fn region_offset_at_local(word: &str, local_ts: i64) -> Result<i32> {
     let (rules, abbrev) = region(word)?;
-    let local = unix_seconds(local_ts);
+    Ok(zone_abbrev_east_at_local(rules, abbrev, unix_seconds(local_ts)))
+}
+
+/// PG `DetermineTimeZoneAbbrevOffset`: the zone's offset (seconds east) for a local time, or, when the
+/// zone used `abbrev` at the instant that local time implies, what `abbrev` meant then.
+fn zone_abbrev_east_at_local(rules: &Zone, abbrev: Option<&str>, local: i64) -> i32 {
     let by_zone = rules.at_local(local);
     let instant = local - i64::from(by_zone.east);
-    Ok(abbrev.and_then(|a| rules.abbrev_at(a, instant)).unwrap_or(by_zone).east)
+    abbrev.and_then(|a| rules.abbrev_at(a, instant)).unwrap_or(by_zone).east
+}
+
+/// What the session zone's history says about a time zone abbreviation (PG `TimeZoneAbbrevIsKnown`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionAbbrev {
+    /// The session zone never used the abbreviation.
+    Unknown,
+    /// Every type of the zone that carries it has this offset (seconds east) and DST flag.
+    Fixed(i32),
+    /// Its types disagree on the offset or DST flag, so the offset depends on the time.
+    Dynamic,
+}
+
+/// The zone of the session setting, `None` for a fixed offset (which has no history).
+fn session_rules(setting: &TimeZoneSetting) -> Result<Option<&'static Zone>> {
+    match setting {
+        TimeZoneSetting::Utc => session_zone("UTC").map(Some),
+        TimeZoneSetting::Fixed { .. } => Ok(None),
+        TimeZoneSetting::Named(name) => session_zone(name).map(Some),
+    }
+}
+
+/// How the session zone knows `word` (any case), for `to_timestamp`'s TZ field (PG checks the session zone
+/// before the abbreviation tables).
+pub fn session_abbrev(setting: &TimeZoneSetting, word: &str) -> Result<SessionAbbrev> {
+    let Some(rules) = session_rules(setting)? else { return Ok(SessionAbbrev::Unknown) };
+    let mut first: Option<(i32, bool)> = None;
+    let mut differs = false;
+    for kind in rules.all_types().filter(|k| k.abbrev.eq_ignore_ascii_case(word)) {
+        match first {
+            None => first = Some((kind.east, kind.dst)),
+            Some(seen) => differs |= seen != (kind.east, kind.dst),
+        }
+    }
+    Ok(match first {
+        None => SessionAbbrev::Unknown,
+        Some(_) if differs => SessionAbbrev::Dynamic,
+        Some((east, _)) => SessionAbbrev::Fixed(east),
+    })
+}
+
+/// Offset (seconds EAST) of a dynamic abbreviation `word` for a LOCAL wall-clock time. With `session`, the
+/// zone is the session zone; otherwise the zone the abbreviation belongs to (PG `DetermineTimeZoneAbbrevOffset`).
+pub fn dyn_abbrev_offset_at_local(setting: &TimeZoneSetting, word: &str, session: bool, local_ts: i64) -> Result<i32> {
+    let local = unix_seconds(local_ts);
+    if !session {
+        let (rules, abbrev) = region(word)?;
+        return Ok(zone_abbrev_east_at_local(rules, abbrev, local));
+    }
+    let rules = session_rules(setting)?.ok_or_else(|| PgError::internal("a fixed offset session has no abbreviation history"))?;
+    Ok(zone_abbrev_east_at_local(rules, Some(word), local))
 }
 
 /// The offset of a region word that has only ever had one (PG `pg_get_timezone_offset`).
@@ -899,5 +955,27 @@ mod tests {
     #[test]
     fn tables_are_sorted_and_unique() {
         assert!(DEFAULT_ABBREVS.windows(2).all(|w| fold_cmp(w[0].0, w[1].0) == Ordering::Less));
+    }
+}
+
+#[cfg(test)]
+mod dyn_abbrev_tests {
+    use super::*;
+
+    /// 2011-12-18 00:00 as a local PostgreSQL timestamp (microseconds since 2000-01-01).
+    const DEC_18_2011: i64 = (1_324_166_400 - 946_684_800) * 1_000_000;
+
+    #[test]
+    fn session_zone_knows_its_lmt_as_a_fixed_offset() {
+        // America/Los_Angeles LMT is -07:52:58 and was used once, so the abbreviation is fixed (PG isfixed).
+        let pst = TimeZoneSetting::Named("PST8PDT".to_string());
+        assert_eq!(session_abbrev(&pst, "lmt").unwrap(), SessionAbbrev::Fixed(-28_378));
+        assert_eq!(session_abbrev(&pst, "zzz").unwrap(), SessionAbbrev::Unknown);
+    }
+
+    #[test]
+    fn zone_abbreviation_follows_its_zone_at_the_local_time() {
+        // MSK belongs to Europe/Moscow, which was at +04 in December 2011.
+        assert_eq!(dyn_abbrev_offset_at_local(&TimeZoneSetting::Utc, "msk", false, DEC_18_2011).unwrap(), 14_400);
     }
 }

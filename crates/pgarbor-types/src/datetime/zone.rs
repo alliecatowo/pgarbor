@@ -339,7 +339,7 @@ impl Zone {
         }
     }
 
-    fn all_types(&self) -> impl Iterator<Item = &LocalType> {
+    pub(crate) fn all_types(&self) -> impl Iterator<Item = &LocalType> {
         let rule = self.rule.iter().flat_map(|r| std::iter::once(&r.std).chain(r.daylight.iter().map(|d| &d.local)));
         self.types.iter().chain(rule)
     }
@@ -392,8 +392,16 @@ fn position(name: &str) -> Option<usize> {
 }
 
 /// Names a PostgreSQL installation's zone directory links to another zone: the server's local time
-/// (UTC here) and the rules POSIX strings default to.
-const LINKS: [(&str, &str); 2] = [("localtime", "UTC"), ("posixrules", "America/New_York")];
+/// (UTC here), the rules POSIX strings default to, and the four US DST zones that tzdata 2024b made links
+/// (so their history is that of the city zone, e.g. `PST8PDT` has the LMT of Los Angeles).
+const LINKS: [(&str, &str); 6] = [
+    ("localtime", "UTC"),
+    ("posixrules", "America/New_York"),
+    ("EST5EDT", "America/New_York"),
+    ("CST6CDT", "America/Chicago"),
+    ("MST7MDT", "America/Denver"),
+    ("PST8PDT", "America/Los_Angeles"),
+];
 
 fn link(name: &str) -> Option<&'static (&'static str, &'static str)> {
     LINKS.iter().find(|(alias, _)| alias.eq_ignore_ascii_case(name))

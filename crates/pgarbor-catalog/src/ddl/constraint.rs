@@ -676,6 +676,7 @@ impl<'a> CatalogTxn<'a> {
                 expr_func_name: None,
                 expr_type: None,
                 opclass: None,
+                opclass_options: Vec::new(),
                 collation: None,
                 expr_collation: 0,
                 descending: false,
@@ -2187,6 +2188,7 @@ mod tests {
             descending: false,
             nulls_first: false,
             stat_target: None,
+            opclass_options: Vec::new(),
             entry_collation: 0,
         };
         let mk = |oid: Oid, cols: &[i16], primary: bool, unique: bool| Index { filenode: 0,

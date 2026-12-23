@@ -1086,6 +1086,7 @@ mod derive_tests {
                     descending: false,
                     nulls_first: false,
                     stat_target: None,
+                    opclass_options: Vec::new(),
                     entry_collation: 0,
                 }],
                 n_key_columns: 1,

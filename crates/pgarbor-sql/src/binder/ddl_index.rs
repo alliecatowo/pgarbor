@@ -121,6 +121,13 @@ fn bind_parts(b: &mut Binder, rel: &Relation, ci: &CreateIndex, name: Option<Str
     for ic in &ci.columns {
         keys.push(bind_key(b, rel, ic, am)?);
     }
+    // The operator class options the parser took out of the key list (`parser::IndexOpclassOpts`).
+    for o in &b.index_opclass_opts {
+        let Some(key) = keys.get_mut(o.key) else {
+            return Err(PgError::internal("operator class options name a key that the index does not have"));
+        };
+        key.opclass_options = o.options.clone();
+    }
     let include = bind_include(b, rel, &ci.include)?;
     let predicate = match &ci.predicate {
         Some(e) => Some(bind_predicate(b, rel, e)?),
@@ -315,6 +322,7 @@ fn bind_key(b: &mut Binder, rel: &Relation, ic: &IndexColumn, am: IndexAm) -> Re
             expr_func_name: None,
             expr_type: None,
             opclass,
+            opclass_options: Vec::new(),
             collation: collation_oid,
             expr_collation: 0,
             descending,
@@ -378,6 +386,7 @@ fn bind_key(b: &mut Binder, rel: &Relation, ic: &IndexColumn, am: IndexAm) -> Re
                 expr_func_name: None,
                 expr_type: None,
                 opclass,
+                opclass_options: Vec::new(),
                 // A column written as an expression follows the column, like any other column key.
                 collation: key_collation,
                 expr_collation: 0,
@@ -406,6 +415,7 @@ fn bind_key(b: &mut Binder, rel: &Relation, ic: &IndexColumn, am: IndexAm) -> Re
         expr_func_name: func_name,
         expr_type: Some(expr_type),
         opclass,
+        opclass_options: Vec::new(),
         collation: key_collation,
         expr_collation,
         descending,

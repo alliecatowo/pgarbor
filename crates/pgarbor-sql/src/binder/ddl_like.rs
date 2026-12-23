@@ -318,11 +318,14 @@ fn clone_keys(
             column,
             expr,
             opclass: Some(k.opclass),
+            opclass_options: k.opclass_options.clone(),
             collation: (k.collation != 0).then_some(k.collation),
             expr_collation: k.expr_collation,
             descending: k.descending,
             sort_written: false,
-            nulls_first: Some(k.nulls_first),
+            // The default placement (NULLS LAST for ASC, NULLS FIRST for DESC) is left unwritten, as
+            // `CREATE INDEX` does, so an access method without that option (GiST) still accepts it.
+            nulls_first: (k.nulls_first != k.descending).then_some(k.nulls_first),
         });
     }
     let predicate = match &ix.predicate {

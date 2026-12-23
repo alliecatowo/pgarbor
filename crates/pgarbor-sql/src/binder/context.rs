@@ -276,6 +276,9 @@ pub struct Binder<'a> {
     /// Trailing `WITH [NO] DATA` / `WITH [CASCADED|LOCAL] CHECK OPTION` of a CREATE [MATERIALIZED] VIEW
     /// (`view_trailer_opts`), read by `ddl_view::bind_create_view`.
     pub view_trailer: Option<crate::view_trailer_opts::ViewTrailer>,
+    /// Operator class options of the index keys of a CREATE INDEX (`parser::IndexOpclassOpts`), read by
+    /// `ddl_index` when it binds the keys.
+    pub index_opclass_opts: Vec<crate::parser::IndexOpclassOpts>,
     /// `OVERRIDING {SYSTEM|USER} VALUE` of the top-level INSERT (`parser::extract_insert_overriding`), taken by
     /// `insert::bind_insert_in_scope`.
     pub overriding: Option<crate::ir::stmt::Overriding>,
@@ -332,6 +335,7 @@ impl<'a> Binder<'a> {
             identity_groups: VecDeque::new(),
             fk_set_groups: Vec::new(),
             view_trailer: None,
+            index_opclass_opts: Vec::new(),
             overriding: None,
             cte_overriding: Vec::new(),
             table_layout: None,

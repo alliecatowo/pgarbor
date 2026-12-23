@@ -417,6 +417,7 @@ impl Relation {
             descending: false,
             nulls_first: false,
             stat_target: None,
+            opclass_options: Vec::new(),
         };
         let index = Index { filenode: toast.index_filenode,
             oid: toast.index,

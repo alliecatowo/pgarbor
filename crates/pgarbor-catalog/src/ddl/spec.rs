@@ -458,6 +458,9 @@ pub struct IndexKeySpec {
     /// Explicit operator class OID; None = default btree opclass of the key type
     /// (42704 `data type X has no default operator class for access method "btree"`).
     pub opclass: Option<Oid>,
+    /// Operator class options of the key (`tsvector_ops (siglen = n)`), as `(name, value)` pairs in the
+    /// order written; empty for none. Recorded in the index, printed by `pg_get_indexdef`.
+    pub opclass_options: Vec<(String, String)>,
     /// Explicit `COLLATE`; None = column's / expression's collation.
     pub collation: Option<Oid>,
     /// The collation an expression key derives (PG `exprCollation`), 0 for that of its type.
