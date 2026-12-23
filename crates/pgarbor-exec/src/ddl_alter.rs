@@ -206,7 +206,9 @@ pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResu
         }
         AlterAction::SetFunctionSchema { func, new_schema } => {
             let (func, new_schema) = (*func, *new_schema);
-            run_plain(cx, |d| d.set_function_schema(func, new_schema, &rw))?;
+            run_plain(cx, |d| d.set_function_schema(func, new_schema, &rw)).map_err(|e| {
+                crate::ddl_objects::reference_lost_wait(cx, &[crate::ddl_objects::Reference::Schema(new_schema)], e)
+            })?;
             cx.se.services.forget_plpgsql_analyses(func);
         }
         AlterAction::FunctionExtension { func, extension, remove } => {

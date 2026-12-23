@@ -335,9 +335,13 @@ impl FileChannel {
         }
     }
 
-    fn create(path: &str) -> Result<FileChannel> {
-        match std::fs::File::create(path) {
-            Ok(file) => Ok(FileChannel { file }),
+    fn create(path: &str, database: Option<&std::path::Path>) -> Result<FileChannel> {
+        match crate::large_object::create_unless_database(std::path::Path::new(path), database) {
+            Ok(Some(file)) => Ok(FileChannel { file }),
+            Ok(None) => Err(PgError::new(
+                SqlState::OBJECT_IN_USE,
+                format!("could not open file \"{path}\" for writing: it is the open database"),
+            )),
             Err(e) => Err(open_error(&format!("could not open file \"{path}\" for writing"), &e)),
         }
     }
@@ -1042,7 +1046,7 @@ fn exec_copy_to(cx: &mut ExecContext, c: &BoundCopy, plan: Option<&Plan>, chan: 
         CopyTarget::Query(_) => None,
     };
     let mut file_out = match &c.endpoint {
-        CopyEndpoint::File(p) => Some(FileChannel::create(p)?),
+        CopyEndpoint::File(p) => Some(FileChannel::create(p, cx.se.services.database_file().as_deref())?),
         _ => None,
     };
     let binary = fmt.format == CopyFormat::Binary;

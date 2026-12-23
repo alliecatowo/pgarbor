@@ -432,7 +432,12 @@ fn tablespace_size(ex: &mut Executor, args: &[Datum]) -> Result<Datum> {
         }
         return Ok(bytes(total));
     }
-    // What other databases keep in `pg_default` is not counted, as `pg_database_size` cannot tell it.
+    // PG adds up every database, and another one's size cannot be told here.
+    let others = snap.data().databases.values().map(|d| d.oid);
+    let mut others = others.filter(|&oid| oid != current && oid >= pgarbor_common::FIRST_NORMAL_OID);
+    if space.oid == builtin::DEFAULT_TABLESPACE && others.next().is_some() {
+        return Err(PgError::unimplemented("CAT-49", "size of a tablespace that another database uses"));
+    }
     if space.oid >= pgarbor_common::FIRST_NORMAL_OID {
         let elsewhere = crate::tablespace::databases_in(ex.cx, space.oid)?;
         if elsewhere.iter().any(|d| d.as_oid() != Some(current)) {
