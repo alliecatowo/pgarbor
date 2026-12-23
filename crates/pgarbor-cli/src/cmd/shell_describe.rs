@@ -44,11 +44,11 @@ pub enum Definition {
 /// Builds the SQL of a listing. `plus` is the `+` modifier (roles also show system roles).
 pub fn listing_sql(listing: Listing, plus: bool, pattern: &str) -> String {
     match listing {
-        Listing::Tables => relations_sql("'r', 'p'", false, pattern),
-        Listing::Indexes => relations_sql("'i', 'I'", true, pattern),
-        Listing::Views => relations_sql("'v'", false, pattern),
-        Listing::Sequences => relations_sql("'S'", false, pattern),
-        Listing::Relations => relations_sql("'r', 'p', 'v', 'm', 'S', 'f'", false, pattern),
+        Listing::Tables => relations_sql("'r', 'p'", false, pattern, plus),
+        Listing::Indexes => relations_sql("'i', 'I'", true, pattern, plus),
+        Listing::Views => relations_sql("'v'", false, pattern, plus),
+        Listing::Sequences => relations_sql("'S'", false, pattern, plus),
+        Listing::Relations => relations_sql("'r', 'p', 'v', 'm', 'S', 'f'", false, pattern, plus),
         Listing::Schemas => {
             let filter = if pattern.is_empty() {
                 "nspname !~ '^pg_' AND nspname <> 'information_schema'".to_string()
@@ -127,9 +127,10 @@ pub fn listing_sql(listing: Listing, plus: bool, pattern: &str) -> String {
                  WHERE t.typtype = 'd' {filter} ORDER BY 1, 2"
             )
         }
-        Listing::MaterializedViews | Listing::ForeignTables => {
-            let kind = if listing == Listing::MaterializedViews { 'm' } else { 'f' };
-            let type_name = if listing == Listing::MaterializedViews { "materialized view" } else { "foreign table" };
+        Listing::MaterializedViews => relations_sql("'m'", false, pattern, plus),
+        Listing::ForeignTables => {
+            let kind = 'f';
+            let type_name = "foreign table";
             let filter = name_clause(pattern, "n.nspname", "c.relname", "pg_catalog.pg_table_is_visible(c.oid)");
             format!(
                 "SELECT n.nspname AS \"Schema\", c.relname AS \"Name\", '{type_name}'::text AS \"Type\", \
@@ -680,17 +681,28 @@ pub fn show_definition(ctx: &mut Ctx, session: &mut Session, definition: Definit
 
 /// `\dt`, `\di`, `\dv`, `\ds` and `\d` (psql `listTables`). Without a pattern the system schemas are
 /// left out.
-fn relations_sql(kinds: &str, indexes: bool, pattern: &str) -> String {
-    let (table, join) = if indexes {
-        (", t.relname AS \"Table\"", "LEFT JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid LEFT JOIN pg_catalog.pg_class t ON t.oid = i.indrelid ")
+fn relations_sql(kinds: &str, indexes: bool, pattern: &str, plus: bool) -> String {
+    let (table, mut join) = if indexes {
+        (", t.relname AS \"Table\"", "LEFT JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid LEFT JOIN pg_catalog.pg_class t ON t.oid = i.indrelid ".to_string())
     } else {
-        ("", "")
+        ("", String::new())
     };
+    // The `+` columns of psql's listTables: Persistence, then Access method where tables, indexes or
+    // materialized views are listed, then Size and Description.
+    let mut extra = String::new();
+    if plus {
+        extra.push_str(", CASE c.relpersistence WHEN 'p' THEN 'permanent' WHEN 't' THEN 'temporary' WHEN 'u' THEN 'unlogged' END AS \"Persistence\"");
+        if kinds.contains("'r'") || kinds.contains("'m'") || indexes {
+            join.push_str("LEFT JOIN pg_catalog.pg_am am ON am.oid = c.relam ");
+            extra.push_str(", am.amname AS \"Access method\"");
+        }
+        extra.push_str(", pg_catalog.pg_size_pretty(pg_catalog.pg_table_size(c.oid)) AS \"Size\", pg_catalog.obj_description(c.oid, 'pg_class') AS \"Description\"");
+    }
     format!(
         "SELECT n.nspname AS \"Schema\", c.relname AS \"Name\", CASE c.relkind WHEN 'r' THEN 'table' WHEN 'v' THEN 'view' \
          WHEN 'm' THEN 'materialized view' WHEN 'i' THEN 'index' WHEN 'S' THEN 'sequence' WHEN 't' THEN 'TOAST table' \
          WHEN 'f' THEN 'foreign table' WHEN 'p' THEN 'partitioned table' WHEN 'I' THEN 'partitioned index' END AS \"Type\", \
-         pg_catalog.pg_get_userbyid(c.relowner) AS \"Owner\"{table} FROM pg_catalog.pg_class c \
+         pg_catalog.pg_get_userbyid(c.relowner) AS \"Owner\"{table}{extra} FROM pg_catalog.pg_class c \
          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace {join}WHERE c.relkind IN ({kinds}) {} ORDER BY 1, 2",
         name_clause(pattern, "n.nspname", "c.relname", "pg_catalog.pg_table_is_visible(c.oid)")
     )

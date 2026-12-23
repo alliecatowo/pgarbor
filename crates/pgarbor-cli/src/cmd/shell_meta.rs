@@ -92,7 +92,7 @@ pub fn run_meta(
         return Ok(MetaOutcome::Continue);
     }
     // The `+` modifier (extra columns) is only implemented for `\du` and `\dg`; elsewhere it is refused.
-    if plus && !matches!(command.as_str(), "du" | "dg" | "d") {
+    if plus && !matches!(command.as_str(), "du" | "dg" | "d" | "dt" | "dv" | "di" | "ds" | "dm") {
         return Err(CliError::from(pgarbor_common::PgError::unimplemented("CLI-09", &format!("\\{command}+"))));
     }
     match command.as_str() {

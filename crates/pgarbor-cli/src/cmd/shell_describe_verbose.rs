@@ -131,3 +131,22 @@ pub(crate) fn footers_after_partitions(ctx: &mut Ctx, session: &mut Session, rel
 pub(crate) fn unimplemented(what: &str) -> CliError {
     CliError::from(PgError::unimplemented("CLI-09", what))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verbose_columns_follow_psql_per_kind() {
+        let table = verbose_columns("r");
+        assert!(table.contains("AS \"Compression\"") && table.contains("AS \"Stats target\""));
+        assert!(table.ends_with("AS \"Description\""));
+        // A view has Storage and Description only.
+        let view = verbose_columns("v");
+        assert!(!view.contains("Compression") && !view.contains("Stats target") && view.contains("AS \"Description\""));
+        // An index has Storage and Stats target, and no Description.
+        let index = verbose_columns("i");
+        assert!(index.contains("AS \"Storage\"") && index.contains("AS \"Stats target\""));
+        assert!(!index.contains("Description") && !index.contains("Compression"));
+    }
+}
