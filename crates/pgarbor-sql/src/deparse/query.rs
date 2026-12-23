@@ -2890,4 +2890,23 @@ mod tests {
         );
         Ok(())
     }
+
+    /// PG `set_using_names`: the input columns a USING join names keep the names it was written with;
+    /// columns that no USING list names are not marked.
+    #[test]
+    fn using_join_marks_only_the_named_input_columns() {
+        let left = rel_entry(16400, "a", &["k2", "x"]);
+        let right = rel_entry(16401, "b", &["k", "y"]);
+        let rt = vec![left, right];
+        let join = JoinItem {
+            kind: JoinKind::Inner,
+            left: FromItem::Range(1),
+            right: FromItem::Range(2),
+            quals: None,
+            using: vec![("k".to_string(), BoundExpr::new(ExprKind::Const(Datum::Null), TypeId::TEXT))],
+            using_alias: None,
+        };
+        let shown = using_shown(&[FromItem::Join(Box::new(join))], &rt);
+        assert_eq!(shown, vec![vec![false, false], vec![true, false]]);
+    }
 }
