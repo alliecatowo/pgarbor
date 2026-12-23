@@ -253,3 +253,16 @@ fn a_cursor_on_a_view_reads_under_the_role_of_the_moment_and_a_revoke_comes_too_
         "55006 cannot ALTER TABLE \"t\" because it is being used by active queries in this session"
     );
 }
+
+#[test]
+fn a_cursor_parameter_that_needs_quoting_can_be_passed() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(
+        &mut s,
+        r#"CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $$
+           DECLARE c CURSOR ("My Arg" int) FOR SELECT "My Arg"; x int;
+           BEGIN OPEN c(5); FETCH c INTO x; CLOSE c; RETURN x; END $$"#,
+    );
+    assert_eq!(seen(&mut s, "SELECT f()"), "5");
+}
