@@ -734,8 +734,8 @@ impl<'e> Printer<'e> {
         result_names: Option<&[String]>,
         col_names_visible: bool,
     ) -> Result<()> {
-        let scope_dyn: &dyn ColumnNamer = scope;
-        self.with_items(&q.ctes, Some(scope_dyn), enc)?;
+        // A WITH query sees the columns of the queries around this one, not those of this one.
+        self.with_items(&q.ctes, scope.outer, enc)?;
         match &q.body {
             QueryBody::Select(sel) => {
                 self.basic_select(sel, scope, enc, result_names, col_names_visible)?;

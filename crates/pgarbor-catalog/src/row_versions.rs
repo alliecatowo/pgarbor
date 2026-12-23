@@ -218,7 +218,7 @@ fn changed_parts(old: &CatalogObject, new: &CatalogObject, members: &mut Vec<Oid
             for (i, key) in new.keys.iter().enumerate() {
                 note(i as u32 + 1, old.keys.get(i) != Some(key));
             }
-            let flags = |i: &Index| (i.clustered, i.valid, i.replident, i.unique, i.primary, i.exclusion, i.immediate);
+            let flags = |i: &Index| (i.clustered, (i.valid, i.is_ready(), i.is_live()), i.replident, i.unique, i.primary, i.exclusion, i.immediate);
             note(INDEX_ROW, flags(old) != flags(new) || old.predicate != new.predicate);
             let class = |i: &Index| (i.name.clone(), i.namespace, i.owner, i.options.clone(), i.persistence, i.parent);
             note(MAIN, class(old) != class(new));

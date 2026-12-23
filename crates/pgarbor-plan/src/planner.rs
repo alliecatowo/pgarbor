@@ -56,7 +56,7 @@ use crate::cost;
 use crate::explain;
 use crate::index;
 use crate::join;
-use crate::logical::{LogicalFilter, LogicalLockRows, LogicalNode, LogicalPlan, LogicalProject, LogicalScan, Policy, ScanSource};
+use crate::logical::{LockedTable, LogicalFilter, LogicalLockRows, LogicalNode, LogicalPlan, LogicalProject, LogicalScan, Policy, ScanSource};
 use crate::plan::{
     ColumnDesc, CteScan, FilterNode, FunctionItem, FunctionScan, JoinType, LockRowsNode, LockTarget, NodeKind, OutCol,
     Plan, PlanKind, PlanNode, ProjectNode, ProjectSetNode, ResultNode, SortKeySpec, TableRef, TransitionScan, UnscannedRelation, ValuesScan, WorkTableScan,
@@ -191,10 +191,11 @@ pub fn plan_project(st: &mut PlannerState, p: &LogicalProject) -> Result<PlanNod
         if let Some(slot) = child.vars.iter().position(|v| v == e) {
             simplified.push(BoundExpr::input_ref(slot as u32, e.ty));
         } else {
-            simplified.push(simplify::simplify_expr(st, e.clone())?);
+            let e = simplify::simplify_expr(st, e.clone())?;
+            simplified.push(subplan::process_sublinks_over(st, &child.vars, e)?);
         }
     }
-    let exprs = subplan::process_sublinks_in(st, simplified)?;
+    let exprs = simplified;
     // Output names are fixed by the caller (`set_names`); the types are the expression types.
     let outs: Vec<OutCol> = exprs.iter().map(|e| OutCol { name: "?column?".to_string(), ty: e.ty }).collect();
     let width = cost::output_width(&outs);
@@ -288,7 +289,7 @@ fn plan_logical_node(st: &mut PlannerState, lp: &LogicalPlan) -> Result<PlanNode
     let passes_on = match &lp.node {
         LogicalNode::Project(p) => !p.has_srf,
         LogicalNode::Scan(_) | LogicalNode::Aggregate(_) | LogicalNode::Sort(_) => true,
-        LogicalNode::Limit(_) | LogicalNode::Distinct(_) | LogicalNode::LockRows(_) => true,
+        LogicalNode::Limit(_) | LogicalNode::Distinct(_) | LogicalNode::LockRows(_) | LogicalNode::BindCtes(_) => true,
         LogicalNode::Join(_) | LogicalNode::Filter(_) | LogicalNode::Window(_) | LogicalNode::SetOp(_) => false,
     };
     if passes_on {
@@ -346,6 +347,7 @@ fn plan_logical_node(st: &mut PlannerState, lp: &LogicalPlan) -> Result<PlanNode
             Ok(node)
         }
         LogicalNode::LockRows(l) => plan_lock_rows(st, l),
+        LogicalNode::BindCtes(b) => crate::cte::plan_bind_ctes(st, b),
     }
 }
 
@@ -490,6 +492,9 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
 
 /// Sub-query in FROM: the child plan under a pass-through projection (module docs).
 fn plan_subquery_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan, child_lp: &LogicalPlan) -> Result<PlanNode> {
+    let mut scan_quals = scan.quals.clone();
+    let narrowed = push_below_locks(st, scan.rt_index, &mut scan_quals, child_lp)?;
+    let child_lp = narrowed.as_ref().unwrap_or(child_lp);
     let child = plan_logical(st, child_lp)?;
     if child.vars.len() != child.width() || child.vars.len() != lp.out.len() {
         return Err(PgError::internal("sub-query plan output does not match its range entry"));
@@ -516,8 +521,8 @@ fn plan_subquery_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalSca
 
     // Quals pushed onto the sub-query scan (outer WHERE on its columns) apply on top of the projection.
     // The filter carries the sub-query's level, so its outer references count from there.
-    let below = st.levels_below(child_lp.level, lp.level).unwrap_or(0);
-    let mut quals = subplan::process_sublinks_in(st, scan.quals.clone())?;
+    let below = st.levels_below(child_lp.level, lp.level);
+    let mut quals = subplan::process_sublinks_in(st, scan_quals)?;
     for q in &mut quals {
         *q = std::mem::replace(q, BoundExpr::bool_const(true)).transform(&mut |mut e: BoundExpr| {
             if let ExprKind::Column(c) = &mut e.kind {
@@ -543,10 +548,59 @@ fn plan_subquery_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalSca
     Ok(filtered)
 }
 
+/// Conditions on the sub-select `rt_index` that locks rows belong below its locks: it locks the rows that pass (PG
+/// `subquery_push_qual`). Takes those that can move from `quals`; `None` when there are none.
+fn push_below_locks(
+    st: &mut PlannerState,
+    rt_index: u32,
+    quals: &mut Vec<BoundExpr>,
+    child: &LogicalPlan,
+) -> Result<Option<LogicalPlan>> {
+    let LogicalNode::Project(project) = &child.node else { return Ok(None) };
+    let LogicalNode::LockRows(lock) = &project.input.node else { return Ok(None) };
+    if project.has_srf || project.exprs.iter().any(|e| e.contains_sublink() || crate::cte::expr_volatile(e)) {
+        return Ok(None);
+    }
+    let movable = |q: &BoundExpr| {
+        let fixed = |e: &BoundExpr| match &e.kind {
+            ExprKind::Column(c) => {
+                let known = usize::try_from(c.attnum).is_ok_and(|n| (1..=project.exprs.len()).contains(&n));
+                c.levels_up != 0 || c.rt_index != rt_index || !known
+            }
+            _ => false,
+        };
+        !q.contains_sublink() && !crate::cte::expr_volatile(q) && !q.any(&mut |e| fixed(e))
+    };
+    let (down, rest): (Vec<_>, Vec<_>) = std::mem::take(quals).into_iter().partition(movable);
+    *quals = rest;
+    if down.is_empty() {
+        return Ok(None);
+    }
+    let mut below = Vec::with_capacity(down.len());
+    for q in down {
+        below.push(q.transform(&mut |e: BoundExpr| {
+            Ok(match &e.kind {
+                ExprKind::Column(c) => usize::try_from(c.attnum - 1).ok().and_then(|i| project.exprs.get(i)).cloned().unwrap_or(e),
+                _ => e,
+            })
+        })?);
+    }
+    let mut child = child.clone();
+    if let LogicalNode::Project(project) = &mut child.node
+        && let LogicalNode::LockRows(lock_rows) = &mut project.input.node
+    {
+        lock_rows.input = crate::pushdown::push_down_quals(st, lock.input.clone(), below)?;
+    }
+    Ok(Some(child))
+}
+
 /// Residual filter (module docs, `Filter`).
 fn plan_filter(st: &mut PlannerState, f: &LogicalFilter) -> Result<PlanNode> {
     let child = plan_logical(st, &f.input)?;
-    let quals = subplan::process_sublinks_in(st, f.quals.clone())?;
+    let mut quals = Vec::with_capacity(f.quals.len());
+    for q in &f.quals {
+        quals.push(subplan::process_sublinks_over(st, &child.vars, q.clone())?);
+    }
     let predicate = match qual_order::filter(st, quals) {
         Some(p) => p,
         None => return Ok(child),
@@ -658,11 +712,22 @@ fn unscanned_relations(node: &PlanNode, out: &mut Vec<UnscannedRelation>) {
 fn plan_lock_rows(st: &mut PlannerState, l: &LogicalLockRows) -> Result<PlanNode> {
     let child = plan_logical(st, &l.input)?;
     let mut targets = Vec::with_capacity(l.tables.len());
-    for (table_oid, rt_index) in &l.tables {
+    for LockedTable { table, rt_index, strength, wait, check_as } in &l.tables {
         match find_rowid_slot(&child, *rt_index) {
             Some(rowid_slot) => {
                 let system = crate::build_dml::target_system(&child.vars, 0, *rt_index);
-                targets.push(LockTarget { table_oid: *table_oid, rowid_slot, system });
+                let inherited = st.is_inherit_scan(st.cur_level, *rt_index);
+                let start = first_column_slot(st, &child, *table, rowid_slot)?;
+                targets.push(LockTarget {
+                    table_oid: *table,
+                    rowid_slot,
+                    start,
+                    system,
+                    inherited,
+                    strength: *strength,
+                    wait: *wait,
+                    check_as: *check_as,
+                });
             }
             None => {
                 return Err(PgError::internal(format!(
@@ -677,8 +742,6 @@ fn plan_lock_rows(st: &mut PlannerState, l: &LogicalLockRows) -> Result<PlanNode
     let out = child.out.clone();
     let kind = NodeKind::LockRows(Box::new(LockRowsNode {
         input: child,
-        strength: l.strength.clone(),
-        wait: l.wait.clone(),
         targets,
     }));
     let mut node = st.new_node(kind, out);
@@ -686,6 +749,17 @@ fn plan_lock_rows(st: &mut PlannerState, l: &LogicalLockRows) -> Result<PlanNode
     node.ordering = ordering;
     node.est = est;
     Ok(node)
+}
+
+/// The slot of a locked table's first column: its columns, then perhaps system columns, come before the row identity.
+fn first_column_slot(st: &PlannerState, node: &PlanNode, table: pgarbor_common::Oid, rowid_slot: u32) -> Result<u32> {
+    let columns = st.ctx.env.snapshot().relation(table).map(|r| r.columns.len());
+    let before = node.vars.get(..rowid_slot as usize).unwrap_or_default();
+    let system = |v: &&BoundExpr| matches!(&v.kind, ExprKind::Column(c) if (-6..0).contains(&c.attnum));
+    columns
+        .and_then(|n| before.len().checked_sub(n + before.iter().rev().take_while(system).count()))
+        .and_then(|slot| u32::try_from(slot).ok())
+        .ok_or_else(|| PgError::internal(format!("columns of table {table} are not available for row locking")))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -783,6 +857,7 @@ fn find_rowid_slot(node: &PlanNode, rt: u32) -> Option<u32> {
         | NodeKind::Limit(_)
         | NodeKind::Distinct(_)
         | NodeKind::LockRows(_)
+        | NodeKind::BindCtes(_)
         | NodeKind::Materialize(_) => node.children().first().and_then(|c| find_rowid_slot(*c, rt)),
         NodeKind::NestedLoop(_) | NodeKind::HashJoin(_) | NodeKind::MergeJoin(_) => {
             let join_type = match &node.kind {
@@ -804,8 +879,9 @@ fn find_rowid_slot(node: &PlanNode, rt: u32) -> Option<u32> {
             }
             find_rowid_slot(children[1], rt).map(|slot| slot + outer.width() as u32)
         }
-        // The `Project` that puts the sides of a swapped join back in order.
-        NodeKind::Project(_) => node
+        // The `Project` that puts the sides of a swapped join back in order, and the members of an inheritance tree
+        // (`Result` if there is none), whose rows are all in the layout of their parent.
+        NodeKind::Project(_) | NodeKind::Append(_) | NodeKind::Result(_) => node
             .vars
             .iter()
             .position(|v| matches!(&v.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == rt && c.attnum == ROWID_ATTNUM))

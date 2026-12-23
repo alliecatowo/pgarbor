@@ -24,6 +24,7 @@ use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_sql::ir::{BoundExpr, BoundSelect, ExprKind, FrameBound, FrameExclusion, FrameUnits, SortExpr, WindowDef, WindowFunc};
 
 use crate::context::PlannerState;
+use crate::subplan;
 use crate::logical::{LogicalNode, LogicalPlan, LogicalProject, LogicalWindow};
 use crate::plan::{FrameSpec, NodeKind, OutCol, PlanNode, SortKeySpec, SortNode, WindowAggNode, WindowCall};
 use crate::{planner, sort_limit};
@@ -324,6 +325,7 @@ pub fn plan_window(st: &mut PlannerState, w: &LogicalWindow) -> Result<PlanNode>
     // Required input order: partition keys then ORDER BY keys. Sort only when the child does not
     // already provide it.
     let required = required_keys(&w.partition_by, &w.order_by);
+    let child = subplan::compute_keys(st, child, required.iter().map(|k| &k.expr))?;
     let input = if sort_limit::ordering_satisfies(&child.ordering, &required)? {
         child
     } else {
@@ -340,7 +342,7 @@ pub fn plan_window(st: &mut PlannerState, w: &LogicalWindow) -> Result<PlanNode>
 
     let mut calls = Vec::with_capacity(w.funcs.len());
     for f in &w.funcs {
-        calls.push(window_call(f)?);
+        calls.push(window_call(&subplan::process_parts_over(st, &input.vars, f.clone())?)?);
     }
     let mut out = input.out.clone();
     for f in &w.funcs {
@@ -351,14 +353,16 @@ pub fn plan_window(st: &mut PlannerState, w: &LogicalWindow) -> Result<PlanNode>
     vars.extend(w.funcs.iter().cloned());
     let ordering = input.ordering.clone();
 
+    let start = frame_bound(st, &input, &w.start)?;
+    let end = frame_bound(st, &input, &w.end)?;
     let node = WindowAggNode {
         input,
         partition_by: w.partition_by.clone(),
         order_by: w.order_by.clone(),
         frame: FrameSpec {
             units: w.units,
-            start: w.start.clone(),
-            end: w.end.clone(),
+            start,
+            end,
             exclusion: w.exclusion,
             is_default: w.frame_is_default,
             between: w.between,
@@ -370,6 +374,16 @@ pub fn plan_window(st: &mut PlannerState, w: &LogicalWindow) -> Result<PlanNode>
     result.vars = vars;
     result.ordering = ordering;
     Ok(result)
+}
+
+/// A frame bound whose offset may hold sub-selects.
+fn frame_bound(st: &mut PlannerState, input: &PlanNode, bound: &FrameBound) -> Result<FrameBound> {
+    let mut offset = |e: &BoundExpr| subplan::process_sublinks_over(st, &input.vars, e.clone());
+    Ok(match bound {
+        FrameBound::Preceding(e) => FrameBound::Preceding(offset(e)?),
+        FrameBound::Following(e) => FrameBound::Following(offset(e)?),
+        other => other.clone(),
+    })
 }
 
 #[cfg(test)]

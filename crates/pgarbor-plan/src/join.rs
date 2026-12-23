@@ -1001,6 +1001,11 @@ fn map_kind_exprs(kind: &mut NodeKind, f: &mut dyn FnMut(BoundExpr) -> Result<Bo
         NodeKind::Filter(n) => map_in_place(&mut n.predicate, f)?,
         NodeKind::Project(n) => map_list(&mut n.exprs, f)?,
         NodeKind::ProjectSet(n) => map_list(&mut n.exprs, f)?,
+        NodeKind::BindCtes(n) => {
+            for bind in &mut n.binds {
+                map_list(&mut bind.params, f)?;
+            }
+        }
         NodeKind::NestedLoop(n) => {
             map_opt(&mut n.qual, f)?;
             map_list(&mut n.inner_params, f)?;

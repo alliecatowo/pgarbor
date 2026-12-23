@@ -428,6 +428,7 @@ impl Relation {
             immediate: true,
             clustered: false,
             valid: true,
+            state: Default::default(),
             replident: false,
             predicate: None,
             constraint: None,

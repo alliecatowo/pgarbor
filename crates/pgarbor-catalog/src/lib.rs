@@ -55,6 +55,7 @@ pub mod model;
 pub mod naming;
 pub mod partition;
 pub mod persist;
+pub mod printer;
 pub mod resolve;
 pub mod row_versions;
 pub mod search_path;

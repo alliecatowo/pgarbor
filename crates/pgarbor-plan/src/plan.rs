@@ -234,7 +234,12 @@ impl PlanNode {
             | NodeKind::Sort(_)
             | NodeKind::Materialize(_) => true,
             // These pass the question to their input; a `Result` without one cannot go back.
-            NodeKind::Result(_) | NodeKind::Filter(_) | NodeKind::Project(_) | NodeKind::Limit(_) | NodeKind::Append(_) => {
+            NodeKind::Result(_)
+            | NodeKind::Filter(_)
+            | NodeKind::Project(_)
+            | NodeKind::BindCtes(_)
+            | NodeKind::Limit(_)
+            | NodeKind::Append(_) => {
                 !children.is_empty() && children.iter().all(|c| c.supports_backward_scan())
             }
             _ => false,
@@ -270,6 +275,7 @@ impl PlanNode {
             NodeKind::Append(n) => n.children.iter().collect(),
             NodeKind::Materialize(n) => vec![&n.input],
             NodeKind::LockRows(n) => vec![&n.input],
+            NodeKind::BindCtes(n) => vec![&n.input],
             NodeKind::ModifyTable(n) => vec![&n.input],
         }
     }
@@ -303,6 +309,7 @@ impl PlanNode {
             NodeKind::Append(n) => n.children.iter_mut().collect(),
             NodeKind::Materialize(n) => vec![&mut n.input],
             NodeKind::LockRows(n) => vec![&mut n.input],
+            NodeKind::BindCtes(n) => vec![&mut n.input],
             NodeKind::ModifyTable(n) => vec![&mut n.input],
         }
     }
@@ -362,6 +369,8 @@ pub enum NodeKind {
     Materialize(Box<MaterializeNode>),
     /// `SELECT ... FOR UPDATE/SHARE`.
     LockRows(Box<LockRowsNode>),
+    /// Gives the WITH queries of a level the outer columns they read.
+    BindCtes(Box<BindCtesNode>),
     ModifyTable(Box<ModifyTableNode>),
 }
 
@@ -742,6 +751,26 @@ pub struct CteScan {
     pub filter: Option<BoundExpr>,
 }
 
+/// Top of a query level whose WITH queries read columns from around it: every (re)start of the level gives them the
+/// present values of those columns and forgets what they, and what depends on them, returned for the values before.
+/// Output row = the input's. EXPLAIN does not show it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BindCtesNode {
+    pub input: PlanNode,
+    pub binds: Vec<CteBind>,
+    /// Every CTE of the level that depends on the values: those of `binds` and the ones that read them.
+    pub ctes: Vec<u32>,
+    /// The sub-plans of the level that depend on the values in the same way.
+    pub subplans: Vec<u32>,
+}
+
+/// The body of CTE `cte_id` reads `params[i]` as `OuterRef { levels_up: 0, index: i }`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CteBind {
+    pub cte_id: u32,
+    pub params: Vec<BoundExpr>,
+}
+
 /// Working-table scan (only inside the recursive term of `CteDef::Recursive`).
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
@@ -1061,10 +1090,19 @@ pub use pgarbor_sql::ir::{LockStrength, LockWait};
 #[derive(Clone, Debug, PartialEq)]
 pub struct LockTarget {
     pub table_oid: Oid,
-    /// Input slot holding that table's rowid.
+    /// Input slot holding that table's rowid. For a row of another member of the table's inheritance tree it is
+    /// `ROW(member oid, rowid)`, as for UPDATE.
     pub rowid_slot: u32,
+    /// Input slot of its first column.
+    pub start: u32,
     /// Input slots holding system columns of the row, with their `attnum`.
     pub system: Vec<(u32, i16)>,
+    /// The rows can come from any member of the table's inheritance tree.
+    pub inherited: bool,
+    pub strength: LockStrength,
+    pub wait: LockWait,
+    /// Whose UPDATE privilege counts, if not that of the current user: the owner of the view that reads the table.
+    pub check_as: Option<Oid>,
 }
 
 /// `FOR UPDATE ...`: for each input row take a key lock (`KvWrite` row lock via the txn's lock hook) on
@@ -1074,8 +1112,6 @@ pub struct LockTarget {
 #[derive(Clone, Debug, PartialEq)]
 pub struct LockRowsNode {
     pub input: PlanNode,
-    pub strength: LockStrength,
-    pub wait: LockWait,
     pub targets: Vec<LockTarget>,
 }
 

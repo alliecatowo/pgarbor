@@ -1,6 +1,9 @@
 //! `pg_policy`, `pg_policies` and `pg_rules` (amendment pgarbor-catalog-policies-rules): rows from
 //! `Relation::policies` and `Relation::rules`. PG reference: `catalog/system_views.sql` (`pg_policies`,
 //! `pg_rules`), `utils/adt/ruleutils.c` (`pg_get_ruledef`).
+use crate::model::StoredExpr;
+use crate::vrel::rowbuild::opt_expr;
+use crate::printer::{PrintStyle, TextOwner};
 use super::rowbuild::{d, RowBuilder};
 use super::{Row, ScanContext, ScanRequest, VirtualRelation};
 use crate::builtin::relid;
@@ -50,6 +53,7 @@ impl VirtualRelation for PgPolicy {
         let schema = self.schema()?;
         let mut out = Vec::new();
         for rel in snap.user_relations() {
+            let shown = |e: &Option<StoredExpr>| opt_expr(ctx.env, TextOwner::Relation(rel.oid), e.as_ref());
             for p in &rel.policies {
                 let mut b = RowBuilder::new(schema);
                 b.set("oid", d::oid(p.oid))
@@ -58,8 +62,8 @@ impl VirtualRelation for PgPolicy {
                     .set("polcmd", d::char_(p.cmd))
                     .set("polpermissive", d::bool_(p.permissive))
                     .set("polroles", d::oid_array(&p.roles))
-                    .set("polqual", d::opt_text(p.using.as_ref().map(|e| e.sql.as_str())))
-                    .set("polwithcheck", d::opt_text(p.with_check.as_ref().map(|e| e.sql.as_str())));
+                    .set("polqual", shown(&p.using))
+                    .set("polwithcheck", shown(&p.with_check));
                 out.push(b.finish()?);
             }
         }
@@ -84,6 +88,7 @@ impl VirtualRelation for PgPolicies {
                 continue;
             }
             let schemaname = schema_name(snap, rel.namespace)?;
+            let shown = |e: &Option<StoredExpr>| opt_expr(ctx.env, TextOwner::Relation(rel.oid), e.as_ref());
             for p in &rel.policies {
                 let mut b = RowBuilder::new(schema);
                 b.set("schemaname", d::name(&schemaname))
@@ -92,8 +97,8 @@ impl VirtualRelation for PgPolicies {
                     .set("permissive", d::text(if p.permissive { "PERMISSIVE" } else { "RESTRICTIVE" }))
                     .set("roles", d::name_array(&policy_role_names(snap, p)))
                     .set("cmd", d::text(policy_cmd_name(p.cmd)))
-                    .set("qual", d::opt_text(p.using.as_ref().map(|e| e.sql.as_str())))
-                    .set("with_check", d::opt_text(p.with_check.as_ref().map(|e| e.sql.as_str())));
+                    .set("qual", shown(&p.using))
+                    .set("with_check", shown(&p.with_check));
                 out.push(b.finish()?);
             }
         }
@@ -116,6 +121,7 @@ pub fn rule_event_name(event: u8) -> &'static str {
 pub fn rule_definition(ctx_env: &crate::env::CatalogEnv, rel: &Relation, rule: &Rule, pretty: bool) -> Result<String> {
     let snap = ctx_env.snapshot();
     use pgarbor_types::text::format::quote_identifier;
+    let rule = ctx_env.print_rule(rel.oid, rule, PrintStyle::new(pretty))?;
     let table = if pretty && ctx_env.relation_is_visible(rel.oid)? {
         quote_identifier(&rel.name)?
     } else {
@@ -159,7 +165,8 @@ impl VirtualRelation for PgRules {
         relid::PG_RULES
     }
     fn scan(&self, ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
-        let snap = ctx.env.snapshot();
+        let env = ctx.env.for_listing();
+        let snap = env.snapshot();
         let schema = self.schema()?;
         let mut out = Vec::new();
         for rel in snap.user_relations() {
@@ -168,7 +175,7 @@ impl VirtualRelation for PgRules {
             }
             let schemaname = schema_name(snap, rel.namespace)?;
             for r in &rel.rules {
-                let def = rule_definition(ctx.env, rel, r, false)?;
+                let def = rule_definition(&env, rel, r, false)?;
                 let mut b = RowBuilder::new(schema);
                 b.set("schemaname", d::name(&schemaname))
                     .set("tablename", d::name(&rel.name))

@@ -901,7 +901,7 @@ impl<'a> Builder<'a> {
                 x.extend(table_extra(&m.target.table, verbose));
                 ("ModifyTable", x)
             }
-            NodeKind::Filter(_) | NodeKind::Project(_) => {
+            NodeKind::Filter(_) | NodeKind::Project(_) | NodeKind::BindCtes(_) => {
                 return Err(PgError::new(
                     SqlState::INTERNAL_ERROR,
                     "EXPLAIN: a hidden plan node reached the renderer",
@@ -959,6 +959,7 @@ fn hidden_input(kind: &NodeKind) -> Option<&PlanNode> {
     match kind {
         NodeKind::Project(p) => Some(&p.input),
         NodeKind::Filter(f) => Some(&f.input),
+        NodeKind::BindCtes(b) => Some(&b.input),
         _ => None,
     }
 }
@@ -1022,6 +1023,7 @@ fn node_exprs(kind: &NodeKind) -> Vec<&BoundExpr> {
         NodeKind::WorkTableScan(n) => v.extend(n.filter.iter()),
         NodeKind::TransitionScan(n) => v.extend(n.filter.iter()),
         NodeKind::Filter(n) => v.push(&n.predicate),
+        NodeKind::BindCtes(n) => v.extend(n.binds.iter().flat_map(|b| &b.params)),
         NodeKind::Project(n) => v.extend(n.exprs.iter()),
         NodeKind::ProjectSet(n) => v.extend(n.exprs.iter()),
         NodeKind::NestedLoop(n) => {

@@ -267,8 +267,13 @@ fn tag_info(tag: &LockTag, locktype: &'static str) -> LockTagInfo {
         LockTag::Key { .. } => (tag.key_relation(), None, None, None),
         LockTag::Advisory { key1, key2, field4, .. } => (None, Some(*key1), Some(*key2), Some(i32::from(*field4))),
         LockTag::Object { classid, objid, objsubid, .. } => (None, Some(*classid), Some(*objid), Some(*objsubid)),
+        LockTag::VirtualTransaction { .. } => (None, None, None, None),
     };
-    LockTagInfo { locktype, database: tag.database(), relation, classid, objid, objsubid }
+    let transaction = match tag {
+        LockTag::VirtualTransaction { session, txn, .. } => Some((*session, *txn)),
+        _ => None,
+    };
+    LockTagInfo { locktype, database: tag.database(), relation, classid, objid, objsubid, transaction }
 }
 
 enum Step {
@@ -481,6 +486,50 @@ impl LockManager {
         }
         grant_waiters(t, tag)?;
         Ok(true)
+    }
+
+    /// The transactions of other sessions that hold a lock on `tag` which conflicts with `mode` (PG
+    /// `GetLockConflicts`). Those still waiting for one are not among them.
+    pub fn conflicting_transactions(&self, session: SessionId, tag: &LockTag, mode: LockMode) -> Result<Vec<(SessionId, TxnId)>> {
+        check_mode(tag, mode)?;
+        let guard = self.lock();
+        let mut out = Vec::new();
+        for g in guard.entries.get(tag).map(|e| e.granted.as_slice()).unwrap_or_default() {
+            let LockScope::Transaction { txn, .. } = g.scope else { continue };
+            if g.session != session && mode.conflicts_with(g.mode)? && !out.contains(&(g.session, txn)) {
+                out.push((g.session, txn));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Wait until transaction `txn` of `holder` has ended (PG `VirtualXactLock`). It is a lock wait like
+    /// any other: `lock_timeout`, a cancel and the deadlock check end it too.
+    pub fn wait_for_transaction(
+        &self,
+        session: &SessionShared,
+        scope: LockScope,
+        holder: &SessionShared,
+        txn: TxnId,
+        limits: &WaitLimits,
+    ) -> Result<()> {
+        let tag = LockTag::VirtualTransaction { branch: holder.branch, database: holder.database_oid, session: holder.id, txn };
+        {
+            let mut guard = self.lock();
+            // A transaction stops running before it gives its locks back (`Txn::stop_running`), which needs
+            // this mutex: either it is seen to be over, or it releases the grant made here.
+            if holder.running_transaction() != Some(txn) {
+                return Ok(());
+            }
+            let held = guard.entries.get(&tag).is_some_and(|e| e.granted.iter().any(|g| g.session == holder.id));
+            if !held {
+                let own = LockScope::Transaction { txn, subxact: SubXactId::TOP };
+                add_grant(&mut guard, &tag, holder.id, own, LockMode::Exclusive);
+            }
+        }
+        self.acquire(session, scope, &tag, LockMode::Share, WaitPolicy::Block, limits)?;
+        self.release_one(session.id, scope, &tag, LockMode::Share)?;
+        Ok(())
     }
 
     /// Release every Transaction-scope grant of `txn` (commit/abort). Also drops

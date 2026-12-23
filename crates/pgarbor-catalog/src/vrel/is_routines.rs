@@ -50,6 +50,8 @@
 //!   privilege mask decides.
 //! - `nameconcatoid(name, oid)` clips the NAME part so that the result stays under NAMEDATALEN (64).
 //! - All rows are de-duplicated (`SELECT DISTINCT` in the views) and sorted for the usage views.
+use std::borrow::Cow;
+use crate::printer::TextOwner;
 use super::rowbuild::{d, RowBuilder};
 use super::{Row, ScanContext, ScanRequest, VirtualRelation};
 use crate::acl::{self, RoleGraph};
@@ -240,7 +242,7 @@ struct ProcArg<'a> {
     name: Option<&'a str>,
     /// `pg_get_function_arg_default(oid, n)`: None for OUT/TABLE parameters and parameters without
     /// a default.
-    default: Option<&'a str>,
+    default: Option<Cow<'a, str>>,
 }
 
 impl<'a> ProcRef<'a> {
@@ -340,7 +342,7 @@ impl<'a> ProcRef<'a> {
     }
 
     /// The parameters in `proallargtypes` order (IN, OUT, INOUT, VARIADIC, TABLE as declared).
-    fn args(self) -> Vec<ProcArg<'a>> {
+    fn args(self, env: &CatalogEnv) -> Vec<ProcArg<'a>> {
         match self {
             ProcRef::Builtin(b) => builtin_args(b),
             ProcRef::User(f) => f
@@ -353,7 +355,7 @@ impl<'a> ProcRef<'a> {
                         mode,
                         name: (!a.name.is_empty()).then_some(a.name.as_str()),
                         default: if is_input(mode) {
-                            a.default.as_ref().map(|e| e.sql.as_str())
+                            a.default.as_ref().map(|e| env.list_stored(TextOwner::Constant, e))
                         } else {
                             None
                         },
@@ -385,7 +387,7 @@ fn builtin_args(b: &'static BuiltinProc) -> Vec<ProcArg<'static>> {
             let k = input_idx;
             input_idx += 1;
             if k >= first_default {
-                defaults.get(k - first_default).copied()
+                defaults.get(k - first_default).copied().map(Cow::Borrowed)
             } else {
                 None
             }
@@ -655,7 +657,7 @@ fn parameters(ctx: &ScanContext) -> Result<Vec<Row>> {
             continue;
         }
         let pname = p.name();
-        for (i, a) in p.args().into_iter().enumerate() {
+        for (i, a) in p.args(sc.env).into_iter().enumerate() {
             // JOIN pg_type t / pg_namespace nt: parameters whose type is unknown are dropped.
             let Some(info) = sc.type_info(a.type_oid) else { continue };
             let Some(tns) = sc.nsp(info.namespace) else { continue };
@@ -674,7 +676,7 @@ fn parameters(ctx: &ScanContext) -> Result<Vec<Row>> {
                 .set("udt_schema", d::text(tns))
                 .set("udt_name", d::text(&info.name))
                 .set("dtd_identifier", d::text(&n.to_string()))
-                .set("parameter_default", d::opt_text(if owner_ok { a.default } else { None }));
+                .set("parameter_default", d::opt_text(if owner_ok { a.default.as_deref() } else { None }));
             rows.push(b.finish()?);
         }
     }

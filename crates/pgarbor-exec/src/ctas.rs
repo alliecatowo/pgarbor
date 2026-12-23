@@ -249,6 +249,7 @@ fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<(
     let td = tabledesc::table_desc(&*cx, relation)?;
     let owner_env = CatalogEnv::with_resolved(cx.se.env.snapshot().clone(), cx.se.env.path().clone(), owner)
         .with_committed(cx.se.env.committed().cloned())
+        .with_row_security(cx.se.env.row_security())
         .for_stored_text(&query.sql, &query.depends_on);
     let raw = pgarbor_sql::parse_one(&query.sql)?;
     let bound = {
@@ -298,7 +299,7 @@ fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<(
             let mut rt = Runtime::default();
             let mut ex = Executor::new(&mut rt, &mut *cx);
             rowstore::delete_relation_data_latest(&mut ex, relation)?;
-            for idx in &td.indexes {
+            for idx in td.indexes.iter().chain(&td.unfinished) {
                 rowstore::delete_relation_data_latest(&mut ex, idx.oid)?;
             }
         }
@@ -347,6 +348,7 @@ pub(crate) fn with_restricted_search_path<T>(
         .with_check_function_bodies(caller.check_function_bodies())
         .with_icu_validation_level(caller.icu_validation_level())
         .with_committed(caller.committed().cloned())
+        .with_printer(std::sync::Arc::new(pgarbor_sql::printer::SqlPrinter))
         .with_record_shapes(caller.shared_record_shapes());
     // Embedded test sessions have no GUC store; they keep only the env below.
     cx.se.guc.push_nest()?;

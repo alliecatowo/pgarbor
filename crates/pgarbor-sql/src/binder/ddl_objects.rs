@@ -753,7 +753,7 @@ fn bind_domain_check(b: &mut Binder, e: &Expr, base: TypeId, domain_name: &str) 
         let shown = b.type_name(bound.ty);
         return Err(diag::not_boolean("CHECK", &shown, None));
     }
-    stored_expr.sql = stored::deparse_domain_check(b, &bound)?;
+    stored_expr.sql = stored::deparse_domain_check(b.env, &bound, crate::deparse::DeparseOptions::default())?;
     Ok(stored_expr)
 }
 
