@@ -57,6 +57,11 @@ pub trait DefinitionPrinter: Debug + Send + Sync {
     fn restyle(&self, env: &CatalogEnv, rel: Oid, text: &str, style: PrintStyle) -> Result<String>;
     /// `rule` of relation `table` with its shown condition and actions printed for `env`.
     fn print_rule(&self, env: &CatalogEnv, table: Oid, rule: &Rule, style: PrintStyle) -> Result<Rule>;
+    /// PG `pg_get_expr` over a relation: `text` may read the variables of that relation only. Text that reads
+    /// another one (a trigger condition's `new` row) is an error. Stored text is trusted when this is not overridden.
+    fn check_relations(&self, _text: &str) -> Result<()> {
+        Ok(())
+    }
 }
 
 impl CatalogEnv {
@@ -94,6 +99,14 @@ impl CatalogEnv {
     /// An expression a catalog column showed, printed in `style` (`pg_get_expr(text, rel, pretty)`).
     pub fn restyle_text(&self, rel: Oid, text: &str, style: PrintStyle) -> Result<String> {
         self.printer.as_ref().ok_or_else(no_printer)?.restyle(self, rel, text, style)
+    }
+
+    /// PG `pg_get_expr` with a valid relation: `text` must read only that relation's variables.
+    pub fn check_expr_relations(&self, text: &str) -> Result<()> {
+        match &self.printer {
+            Some(printer) => printer.check_relations(text),
+            None => Ok(()),
+        }
     }
 
     /// `rule` of `table` with the texts `pg_get_ruledef` shows here.
