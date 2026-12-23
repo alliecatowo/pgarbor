@@ -209,8 +209,12 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
         "pg_get_object_address" => object_address_record(env, args),
         "obj_description" => {
             if args.len() < 2 {
-                // Deprecated one-argument form: searched every catalog; PGArbor returns NULL.
-                return Ok(Datum::Null);
+                // Deprecated one-argument form: any catalog's object-level row for this oid.
+                let Some(oid) = arg_oid(args, 0) else { return Ok(Datum::Null) };
+                return Ok(match env.snapshot().description_of_object(oid) {
+                    Some(s) => Datum::Text(s.to_string()),
+                    None => Datum::Null,
+                });
             }
             let (Some(oid), Some(cat)) = (arg_oid(args, 0), args[1].as_str()) else { return Ok(Datum::Null) };
             Ok(match catalog_classoid(cat) {
