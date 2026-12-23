@@ -1618,6 +1618,8 @@ impl<'e> Printer<'e> {
                 }
                 let text = match sel {
                     Some(s) => self.order_ref_text(s, scope, k.target_idx, result_names)?,
+                    // A VALUES list sorts by its own column, which has the name `columnN` (PG `*VALUES*` RTE).
+                    None if matches!(q.body, QueryBody::Values(_)) => format!("column{}", k.target_idx + 1),
                     None => (k.target_idx + 1).to_string(),
                 };
                 self.buf.push_str(&text);
