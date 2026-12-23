@@ -528,13 +528,11 @@ fn record_cmp(env: &dyn TypeEnv, kind: &Kind, x: &[Datum], y: &[Datum], eq: bool
         }
         return Ok(Ordering::Equal);
     }
-    if x.len() != y.len() {
-        return Err(PgError::new(
-            SqlState::DATATYPE_MISMATCH,
-            "cannot compare record types with different numbers of columns",
-        ));
-    }
     for (column, (a, b)) in x.iter().zip(y.iter()).enumerate() {
+        // PG looks the column type's function up before it looks at the values.
+        if matches!(kind, Kind::Row(kinds) if matches!(kinds.get(column), Some(Kind::Unknown))) {
+            return Err(unknown_err(eq));
+        }
         if a.is_null() && b.is_null() {
             continue;
         }
@@ -549,6 +547,13 @@ fn record_cmp(env: &dyn TypeEnv, kind: &Kind, x: &[Datum], y: &[Datum], eq: bool
         if o != Ordering::Equal {
             return Ok(o);
         }
+    }
+    // Only rows that agree on every column they share are told that their widths differ.
+    if x.len() != y.len() {
+        return Err(PgError::new(
+            SqlState::DATATYPE_MISMATCH,
+            "cannot compare record types with different numbers of columns",
+        ));
     }
     Ok(Ordering::Equal)
 }

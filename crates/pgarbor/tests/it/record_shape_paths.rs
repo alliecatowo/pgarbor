@@ -21,18 +21,18 @@ const WIDENED: &str = "WITH RECURSIVE t(n,r) AS (SELECT 1, row(1) UNION ALL \
 fn recursive_cte_columns_drop_shapes_the_recursive_term_changes() {
     let db = Database::in_memory().unwrap();
     let mut s = session(&db, "main");
-    // DISTINCT compares shapeless records value by value; grouping still needs a key, which they lack.
+    // Records of the two shapes agree on their first column, so comparing them finds the widths differ.
     assert_eq!(
         rows(&mut s, &format!("{TRIMMED}SELECT count(*) FROM (SELECT DISTINCT r FROM t WHERE n>1) u")),
         vec![vec![Datum::Int8(2)]]
     );
-    assert_eq!(sqlstate(&mut s, &format!("{WIDENED}SELECT count(*) FROM t GROUP BY r")), "0A000");
+    assert_eq!(sqlstate(&mut s, &format!("{WIDENED}SELECT count(*) FROM t GROUP BY r")), "42804");
     // Each column is copied into the next, so the first one's new shape reaches them all.
     let shifting = "WITH RECURSIVE t(n,a,b,c,d) AS (SELECT 1, row(1), row(1), row(1), row(1) UNION ALL \
                     SELECT n+1, row(n, 2), a, b, c FROM t WHERE n<6) ";
     for column in ["a", "b", "c", "d"] {
         let sql = format!("{shifting}SELECT count(*) FROM t GROUP BY {column}");
-        assert_eq!(sqlstate(&mut s, &sql), "0A000", "{sql}");
+        assert_eq!(sqlstate(&mut s, &sql), "42804", "{sql}");
     }
     assert_eq!(
         rows(&mut s, &format!("{shifting}SELECT d::text FROM t WHERE n=6")),
@@ -53,10 +53,10 @@ fn recursive_cte_columns_drop_shapes_the_recursive_term_changes() {
 fn rows_with_unknown_fields_are_not_keys() {
     let db = Database::in_memory().unwrap();
     let mut s = session(&db, "main");
-    // PG raises 42883 here; keying such a row is unsupported and must not return groups.
+    // PG raises 42883 here, and no groups come back.
     for field in ["NULL", "'x'"] {
         let sql = format!("SELECT count(*) FROM (VALUES(1),(1),(2)) t(a) GROUP BY row(a,{field})");
-        assert_eq!(sqlstate(&mut s, &sql), "0A000", "{sql}");
+        assert_eq!(sqlstate(&mut s, &sql), "42883", "{sql}");
     }
 }
 

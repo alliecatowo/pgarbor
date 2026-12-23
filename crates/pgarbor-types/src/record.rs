@@ -501,7 +501,14 @@ fn two(args: &[Datum]) -> Result<(&Datum, &Datum)> {
 /// `None` when a side does not name its column types.
 fn typed_record_cmp(ctx: &FuncCtx, x: &[Datum], y: &[Datum], eq: bool) -> Result<Option<Ordering>> {
     let env = ctx.env;
-    let shape = |i: usize, n: usize| anon_record::field_types(env, ctx.arg_type(i)).filter(|t| t.len() == n);
+    let shape = |i: usize, n: usize| {
+        let ty = ctx.arg_type(i);
+        let declared = || {
+            let fields = env.composite_fields(ty.oid)?;
+            Some(fields.iter().filter(|f| !f.dropped).map(|f| f.type_id).collect())
+        };
+        anon_record::field_types(env, ty).or_else(declared).filter(|t| t.len() == n)
+    };
     let (Some(left), Some(right)) = (shape(0, x.len()), shape(1, y.len())) else { return Ok(None) };
     for (column, ((l, r), (a, b))) in left.iter().zip(right.iter()).zip(x.iter().zip(y)).enumerate() {
         if l.oid != r.oid {
@@ -540,17 +547,21 @@ fn typed_record_cmp(ctx: &FuncCtx, x: &[Datum], y: &[Datum], eq: bool) -> Result
 /// Anonymous records without declared column types: columns are compared in order up to the first NULL; a
 /// NULL column has no known type, so reaching one gives 42883 (PG's lookup of the unknown column's
 /// equality operator).
-/// PG `record_cmp` and `record_eq` compare the column counts of the two values before anything else,
-/// even when the operands have different composite types (`row(1, 2)::t2 < row(1)::t1`).
-fn check_column_counts(a: &Datum, b: &Datum) -> Result<()> {
+/// Values of different widths. PG `record_cmp` and `record_eq` compare column by column and report the widths
+/// only when every shared column is equal. `None` when the widths agree.
+fn compare_uneven(ctx: &FuncCtx, a: &Datum, b: &Datum, eq: bool) -> Result<Option<Ordering>> {
     match (a, b) {
-        (Datum::Record(x), Datum::Record(y)) if x.len() != y.len() => Err(column_count_error()),
-        _ => Ok(()),
+        (Datum::Record(x), Datum::Record(y)) if x.len() != y.len() => {
+            typed_record_cmp(ctx, x, y, eq)?.map(Some).ok_or_else(column_count_error)
+        }
+        _ => Ok(None),
     }
 }
 
 fn record_eq_value(ctx: &FuncCtx, a: &Datum, b: &Datum) -> Result<bool> {
-    check_column_counts(a, b)?;
+    if let Some(order) = compare_uneven(ctx, a, b, true)? {
+        return Ok(order == Ordering::Equal);
+    }
     let ty = rec_type(ctx);
     if ty.oid != oids::RECORD {
         return Ok(compare::sql_eq(ctx.env, ty, a, b)?.unwrap_or(false));
@@ -583,7 +594,9 @@ fn record_eq_value(ctx: &FuncCtx, a: &Datum, b: &Datum) -> Result<bool> {
 
 /// `record_cmp` semantics (NULL sorts after non-NULL; NULL = NULL).
 fn record_ord_value(ctx: &FuncCtx, a: &Datum, b: &Datum) -> Result<Ordering> {
-    check_column_counts(a, b)?;
+    if let Some(order) = compare_uneven(ctx, a, b, false)? {
+        return Ok(order);
+    }
     if !a.is_null() && !b.is_null() && rec_type(ctx).oid == oids::RECORD {
         let (x, y) = record_pair(a, b)?;
         if let Some(order) = typed_record_cmp(ctx, x, y, false)? {

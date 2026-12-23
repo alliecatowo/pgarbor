@@ -178,7 +178,8 @@ fn dead_rows_stay_while_a_snapshot_sees_them() {
         assert_eq!([fetches(&mut s, &query), fetches(&mut s, &query)], [2, 2]);
         execute(&mut s, "COMMIT");
         assert_eq!([fetches(&mut s, &query), fetches(&mut s, &query)], after, "{table}");
-        execute(&mut s, &format!("INSERT INTO {table} VALUES (3), (4); DELETE FROM {table}; VACUUM {table}"));
+        execute(&mut s, &format!("INSERT INTO {table} VALUES (3), (4); DELETE FROM {table}"));
+        execute(&mut s, &format!("VACUUM {table}"));
         assert_eq!(fetches(&mut s, &query), if table == "p" { 4 } else { 0 }, "{table}");
         execute(&mut other, "COMMIT");
     }
