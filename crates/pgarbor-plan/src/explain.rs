@@ -622,15 +622,17 @@ fn encloses_whole(text: &str) -> bool {
 /// `expr [DESC] [USING op] [NULLS FIRST|LAST]`, non-default parts only (PG `show_sortorder_options`).
 fn sort_key_text(st: &PlannerState<'_>, k: &SortKeySpec, sc: Scope<'_>) -> Result<String> {
     // A `COLLATE` written on the key is its sort collation: PG keeps the collation beside the expression.
-    let base = match &k.expr.kind {
-        ExprKind::Collate(c) => &c.arg,
-        _ => &k.expr,
+    // A collation that orders as the default is named by the clause alone: the expression does not carry it.
+    let (base, written) = match &k.expr.kind {
+        ExprKind::Collate(c) => (&c.arg, c.collation),
+        _ => (&k.expr, k.expr.collation),
     };
+    let collation = if k.collation != 0 { k.collation } else { written };
     let mut text = key_text(st, base, sc)?;
     // PG `show_sortorder_options`: COLLATE unless the collation is the default of the key's type.
     let type_collation = st.ctx.env.type_info(k.expr.ty.oid).map_or(0, |t| t.collation);
-    if k.expr.collation != 0 && k.expr.collation != type_collation {
-        let name = st.ctx.env.format_collation(k.expr.collation).ok_or_else(|| PgError::internal("collation not found"))?;
+    if collation != 0 && collation != type_collation {
+        let name = st.ctx.env.format_collation(collation).ok_or_else(|| PgError::internal("collation not found"))?;
         text.push_str(" COLLATE ");
         text.push_str(&name);
     }

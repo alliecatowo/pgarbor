@@ -56,7 +56,7 @@ impl Problem {
         };
         let fitting = class.members.iter().filter(|m| m.relids.within(relids) && !m.relids.is_empty());
         let member = fitting.min_by_key(|m| place(&m.expr)).ok_or_else(|| PgError::internal("could not find pathkey item to sort"))?;
-        let expr = self.plain(&member.expr)?.collated(class.collation);
+        let expr = crate::join::sort_key(&self.plain(&member.expr)?, class.collation);
         self.spec(st, key, expr, member.ty, class.collation)
     }
 
@@ -263,8 +263,8 @@ impl Search<'_> {
             let Some((a, b)) = clause.operands() else { continue };
             let swapped = clause.sides(join.outer.relids, join.inner.relids) == Some(false);
             let (a, b) = if swapped { (b, a) } else { (a, b) };
-            outer.push(self.p.plain(a)?.collated(o.op.collation));
-            inner.push(self.p.plain(b)?.collated(o.op.collation));
+            outer.push(crate::join::sort_key(&self.p.plain(a)?, o.op.collation));
+            inner.push(crate::join::sort_key(&self.p.plain(b)?, o.op.collation));
             let commuted = if swapped { self.p.ops.facts(st, o.op.op).map(|f| f.commutator).filter(|c| *c != o.op.op) } else { None };
             ops.push(commuted.and_then(|c| crate::index::op_ref(st.ctx.env, c, o.op.collation)).unwrap_or_else(|| o.op.clone()));
         }

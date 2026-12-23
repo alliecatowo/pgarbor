@@ -61,9 +61,11 @@ fn at(e: PgError, pos: Option<u32>) -> PgError {
 /// JSON result (42P21 `collation of DEFAULT expression conflicts with RETURNING clause`, detail `"x" versus "y"`).
 fn check_default_collation(b: &Binder, value: &BoundExpr, returning: TypeId, pos: Option<u32>) -> Result<()> {
     let target = TypeEnv::type_info(b.env, returning.oid).map_or(0, |t| t.collation);
-    let got = match value.collation {
-        0 => TypeEnv::type_info(b.env, value.ty.oid).map_or(0, |t| t.collation),
-        c => c,
+    // A `COLLATE` that orders as the default stays on its own node only.
+    let got = match (&value.kind, value.collation) {
+        (ExprKind::Collate(c), _) => c.collation,
+        (_, 0) => TypeEnv::type_info(b.env, value.ty.oid).map_or(0, |t| t.collation),
+        (_, c) => c,
     };
     if target == 0 || got == 0 || got == target {
         return Ok(());

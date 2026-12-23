@@ -663,7 +663,7 @@ pub(crate) fn full_join_error() -> PgError {
 
 /// `e` as a sort key under `collation`. The operand itself stays as it is: its collation also decides
 /// what it computes (`GREATEST`).
-fn sort_key(e: &BoundExpr, collation: Oid) -> BoundExpr {
+pub(crate) fn sort_key(e: &BoundExpr, collation: Oid) -> BoundExpr {
     if e.collation == collation {
         return e.clone();
     }
