@@ -3655,6 +3655,74 @@ fn ctas_column_name_list(toks: &[TokenWithSpan]) -> Option<(usize, usize, Vec<sq
     }
 }
 
+/// gram.y `CREATE TABLE qualified_name '(' OptTableElementList ')' ..`: a parenthesized list that is not a bare
+/// name list is the table-element form, and that form takes no `AS`. Returns the index in `toks` of the first
+/// `AS` after the closing parenthesis (outside parentheses), when the list is not a CTAS name list.
+fn ctas_as_after_element_list(toks: &[TokenWithSpan]) -> Option<usize> {
+    if ctas_column_name_list(toks).is_some() {
+        return None;
+    }
+    let sig: Vec<usize> =
+        (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_) | Token::EOF)).collect();
+    let tok = |k: usize| sig.get(k).map(|&i| &toks[i].token);
+    let word = |k: usize| tok(k).and_then(bare_word);
+    let start = if word(0).as_deref() == Some("EXPLAIN") {
+        (1..sig.len()).find(|&j| word(j).as_deref() == Some("CREATE"))?
+    } else {
+        0
+    };
+    if word(start).as_deref() != Some("CREATE") {
+        return None;
+    }
+    let mut k = start + 1;
+    while matches!(word(k).as_deref(), Some("GLOBAL" | "LOCAL" | "TEMP" | "TEMPORARY" | "UNLOGGED")) {
+        k += 1;
+    }
+    if word(k).as_deref() != Some("TABLE") {
+        return None;
+    }
+    k += 1;
+    if word(k).as_deref() == Some("IF") && word(k + 1).as_deref() == Some("NOT") && word(k + 2).as_deref() == Some("EXISTS") {
+        k += 3;
+    }
+    if !matches!(tok(k), Some(Token::Word(_))) {
+        return None;
+    }
+    k += 1;
+    while matches!(tok(k), Some(Token::Period)) && matches!(tok(k + 1), Some(Token::Word(_))) {
+        k += 2;
+    }
+    if !matches!(tok(k), Some(Token::LParen)) {
+        return None;
+    }
+    // The element list ends at the parenthesis that closes the first `(`.
+    let mut depth = 0usize;
+    let mut close = k;
+    loop {
+        match tok(close)? {
+            Token::LParen => depth += 1,
+            Token::RParen => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+        close += 1;
+    }
+    let mut depth = 0usize;
+    for m in close + 1..sig.len() {
+        match tok(m)? {
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            _ if depth == 0 && word(m).as_deref() == Some("AS") => return Some(sig[m]),
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Stands for the empty target list of `SELECT INTO t FROM ..`, which sqlparser 0.63 reads only before FROM.
 const NO_TARGETS_MARKER: &str = "\0pgarbor no targets\0";
 
@@ -8665,6 +8733,17 @@ fn cast_collate_as_nested(toks: &[TokenWithSpan]) -> Option<Vec<TokenWithSpan>> 
 
 /// The sqlparser parse of one chunk (see [`parse_ast_chunk`]).
 pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement> {
+    if let Some(at) = ctas_as_after_element_list(toks) {
+        // The element form is read first, so its own errors come before the `AS` that cannot follow it.
+        let mut head = toks[..at].to_vec();
+        head.push(TokenWithSpan::new(Token::EOF, toks[at].span));
+        parse_ast_tokens(&head, src)?;
+        let near = match &toks[at].token {
+            Token::Word(w) => w.value.clone(),
+            _ => "AS".to_string(),
+        };
+        return Err(diag::syntax_error_near(&near, src.char_pos(toks[at].span.start)));
+    }
     let (toks, ctas_names) = match ctas_column_name_list(toks) {
         Some((from, to, names)) => {
             let kept: Vec<TokenWithSpan> = toks[..from].iter().chain(&toks[to + 1..]).cloned().collect();
@@ -9765,6 +9844,18 @@ mod tests {
         assert_eq!(options("ALTER TABLE t SET (autovacuum_enabled, fillfactor = 32)"), "SET (autovacuum_enabled = true, fillfactor = 32)");
         assert_eq!(options("CREATE INDEX i ON t (a) WITH (nn.fillfactor = 2, fastupdate)"), "\"nn.fillfactor\" = 2, fastupdate = true");
         assert!(parse("CREATE TABLE p1 PARTITION OF p FOR VALUES WITH (MODULUS 4, REMAINDER 0)").is_ok());
+    }
+
+    #[test]
+    fn typed_element_list_takes_no_as_and_fails_at_that_as() {
+        // gram.y: `(a int)` is the table-element form, which cannot be followed by AS (oracle: at or near "as").
+        let err = parse("CREATE TABLE w (a int) AS SELECT 1").err().expect("typed list takes no AS");
+        assert_eq!(err.message, "syntax error at or near \"AS\"");
+        assert_eq!(err.position, Some(24));
+        let err = parse("CREATE TABLE w(a int) WITH (fillfactor=10) AS SELECT 1").err().expect("WITH does not change it");
+        assert_eq!(err.message, "syntax error at or near \"AS\"");
+        // A bare name list is still a CTAS column list.
+        assert!(parse("CREATE TABLE w (a) AS SELECT 1").is_ok());
     }
 
     #[test]
