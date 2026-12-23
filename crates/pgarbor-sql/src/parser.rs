@@ -9354,6 +9354,19 @@ mod tests {
     }
 
     #[test]
+    fn not_without_null_in_column_list_is_reported_after_not() {
+        // errors.sql: PostgreSQL reports the token after NOT (bison ColConstraintElem).
+        for (sql, near) in [
+            ("CREATE TABLE foo(id INT4 NOT NUL, id4 INT4)", "NUL"),
+            ("CREATE TABLE foo(id INT4 NOT)", ")"),
+            ("CREATE TEMP TABLE foo (id INT4 UNIQUE NOT NUL)", "NUL"),
+        ] {
+            let err = parse_one(sql).err();
+            assert_eq!(err.map(|e| e.message), Some(format!("syntax error at or near \"{near}\"")), "{sql}");
+        }
+    }
+
+    #[test]
     fn where_current_of_is_the_whole_clause_of_update_and_delete() {
         for sql in [
             "DELETE FROM t WHERE CURRENT OF c",
