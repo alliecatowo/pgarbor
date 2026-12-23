@@ -794,6 +794,49 @@ pub fn format_type(env: &dyn TypeEnv, oid: Oid, typmod: i32) -> Result<String> {
     format_type_impl(env, oid, typmod, true)
 }
 
+/// PG `format_type_be_qualified` (FORMAT_TYPE_FORCE_QUALIFY, used by object identities such as a cast's):
+/// a type with a keyword name keeps it (`integer`, `double precision`); any other type is schema-qualified
+/// even when it is visible (`pg_catalog.date`, `pg_catalog.date[]`).
+pub fn format_type_be_qualified(env: &dyn TypeEnv, oid: Oid) -> Result<String> {
+    let Some(info) = env.type_info(oid) else { return format_type(env, oid, -1) };
+    if info.is_array() && info.storage != b'p' {
+        return Ok(format!("{}[]", format_type_be_qualified(env, info.elem)?));
+    }
+    let keyword = matches!(
+        oid,
+        oids::BIT
+            | oids::BOOL
+            | oids::BPCHAR
+            | oids::FLOAT4
+            | oids::FLOAT8
+            | oids::INT2
+            | oids::INT4
+            | oids::INT8
+            | oids::NUMERIC
+            | oids::INTERVAL
+            | oids::TIME
+            | oids::TIMETZ
+            | oids::TIMESTAMP
+            | oids::TIMESTAMPTZ
+            | oids::VARBIT
+            | oids::VARCHAR
+            | oids::CHAR
+            | oids::JSON
+    );
+    if keyword {
+        return format_base(env, &info, -1, false);
+    }
+    let nsp = if info.namespace == oids::PG_CATALOG_NAMESPACE {
+        Some("pg_catalog".to_string())
+    } else {
+        env.reg_name(RegKind::Namespace, info.namespace)
+    };
+    Ok(match nsp {
+        Some(n) => format!("{}.{}", n, quote_ident(&info.name)),
+        None => quote_ident(&info.name),
+    })
+}
+
 /// Short display name used inside error messages for builtin types (PG uses `format_type_be`, i.e.
 /// `format_type` without typmod): `integer`, `text`, `double precision`, `timestamp with time zone`.
 pub fn display_name(env: &dyn TypeEnv, oid: Oid) -> String {
@@ -812,8 +855,22 @@ mod tests {
         let env = builtin_env();
         let e = parse_type_string(env, "syntax error ((").expect_err("syntax error expected");
         assert_eq!(e.sqlstate, SqlState::SYNTAX_ERROR);
-        assert_eq!(e.position, Some(8));
+        // The offset inside the string is not a statement position: the caller places the error.
+        assert_eq!(e.position, None);
         assert_eq!(e.context.as_deref(), Some("invalid type name \"syntax error ((\""));
+    }
+
+    #[test]
+    fn forced_qualification_keeps_keyword_types_bare() {
+        let env = builtin_env();
+        for (oid, expected) in [
+            (oids::INT4, "integer"),
+            (oids::FLOAT8, "double precision"),
+            (oids::DATE, "pg_catalog.date"),
+            (oids::TEXT, "pg_catalog.text"),
+        ] {
+            assert_eq!(format_type_be_qualified(env, oid).expect("type"), expected, "oid {oid}");
+        }
     }
 
     #[test]
