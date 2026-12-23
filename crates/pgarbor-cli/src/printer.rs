@@ -934,6 +934,7 @@ pub fn print_table(t: &Table, style: &Style, columns: usize) -> Result<String, C
         Format::Unaligned => Ok(if expanded_on { unaligned_vertical(t, style) } else { unaligned(t, style) }),
         Format::Csv => Ok(csv(t, style)),
         Format::Html => Ok(html(t, style)),
+        Format::Asciidoc => Ok(asciidoc(t, style)),
         other => Err(CliError::from(PgError::unimplemented("CLI-PSET-FORMAT", format!("format {}", format_name(other))))),
     }
 }
@@ -1089,5 +1090,117 @@ pub fn html(t: &Table, style: &Style) -> String {
         out.push_str("<br />\n</p>");
     }
     out.push('\n');
+    out
+}
+
+/// The frame and grid attributes of the asciidoc and troff-free table tags, by `\pset border`.
+fn asciidoc_frame(border: u16) -> &'static str {
+    match border {
+        0 => ",frame=\"none\",grid=\"none\"",
+        1 => ",frame=\"none\"",
+        2 => ",frame=\"all\",grid=\"all\"",
+        _ => "",
+    }
+}
+
+/// psql `asciidoc_escaped_print`: a bar is written `\|`.
+fn asciidoc_escape(out: &mut String, input: &str) {
+    for c in input.chars() {
+        if c == '|' {
+            out.push_str("\\|");
+        } else {
+            out.push(c);
+        }
+    }
+}
+
+/// psql `print_asciidoc_text` and `print_asciidoc_vertical` (`\pset format asciidoc`).
+pub fn asciidoc(t: &Table, style: &Style) -> String {
+    let null = style.null.as_str();
+    let ncol = t.headers.len();
+    let tuples_only = style.tuples_only;
+    let mut out = String::from("\n");
+    if let Some(title) = style.title.as_deref().filter(|_| !tuples_only) {
+        out.push('.');
+        out.push_str(title);
+        out.push('\n');
+    }
+    if style.expanded == Expanded::On {
+        out.push_str("[cols=\"h,l\"");
+        out.push_str(asciidoc_frame(style.border));
+        out.push_str("]\n|====\n");
+        let mut record = 1usize;
+        for row in &t.rows {
+            for i in 0..ncol {
+                if i == 0 {
+                    if tuples_only {
+                        out.push_str("2+|\n");
+                    } else {
+                        out.push_str(&format!("2+^|Record {record}\n"));
+                        record += 1;
+                    }
+                }
+                out.push_str("<l|");
+                asciidoc_escape(&mut out, &t.headers[i]);
+                out.push_str(if right_aligned(t, i) { " >l|" } else { " <l|" });
+                let value = cell_text(row, i, null);
+                if value.chars().all(|c| c == ' ' || c == '\t') {
+                    out.push(' ');
+                } else {
+                    asciidoc_escape(&mut out, value);
+                }
+                out.push('\n');
+            }
+        }
+        out.push_str("|====\n");
+        // The expanded layout prints no footer block: psql has only explicit footers there.
+        return out;
+    } else {
+        out.push_str(if tuples_only { "[cols=\"" } else { "[options=\"header\",cols=\"" });
+        for i in 0..ncol {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(if right_aligned(t, i) { ">l" } else { "<l" });
+        }
+        out.push('"');
+        out.push_str(asciidoc_frame(style.border));
+        out.push_str("]\n|====\n");
+        if !tuples_only {
+            for (i, header) in t.headers.iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                out.push_str("^l|");
+                asciidoc_escape(&mut out, header);
+            }
+            out.push('\n');
+        }
+        for row in &t.rows {
+            for i in 0..ncol {
+                if i > 0 {
+                    out.push(' ');
+                }
+                out.push('|');
+                let value = cell_text(row, i, null);
+                if value.chars().all(|c| c == ' ' || c == '\t') {
+                    if i + 1 != ncol {
+                        out.push(' ');
+                    }
+                } else {
+                    asciidoc_escape(&mut out, value);
+                }
+                if i + 1 == ncol {
+                    out.push('\n');
+                }
+            }
+        }
+        out.push_str("|====\n");
+    }
+    if let Some(footer) = footer_line(t.rows.len(), style).filter(|_| !tuples_only) {
+        out.push_str("\n....\n");
+        out.push_str(&footer);
+        out.push_str("\n....\n");
+    }
     out
 }
