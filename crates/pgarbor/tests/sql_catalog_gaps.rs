@@ -122,3 +122,18 @@ fn large_object_import_streams_long_files() {
     assert!(s.simple_query(&format!("SELECT lo_import('{}', 9103)", dir.path().display())).is_err());
     assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_largeobject_metadata WHERE oid = 9103"), vec![vec![Datum::Int8(0)]]);
 }
+
+/// PostgreSQL 18.6 marks only `int4_dist(integer, integer)`.
+#[test]
+fn extension_update_alters_the_signatures_its_script_names() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE EXTENSION btree_gist VERSION '1.5'");
+    execute(&mut s, "CREATE FUNCTION int4_dist(text, text) RETURNS int LANGUAGE sql AS 'SELECT 1'");
+    execute(&mut s, "ALTER EXTENSION btree_gist ADD FUNCTION int4_dist(text, text)");
+    execute(&mut s, "ALTER EXTENSION btree_gist UPDATE TO '1.6'");
+    assert_eq!(
+        rows(&mut s, "SELECT proparallel::text FROM pg_proc WHERE proname = 'int4_dist' ORDER BY pronargs, proargtypes[0]::regtype::text"),
+        vec![vec![text("s")], vec![text("u")]]
+    );
+}
