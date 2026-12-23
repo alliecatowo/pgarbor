@@ -40,6 +40,8 @@ const NAMES: &[&str] = &[
     "lo_creat", "lo_create", "lo_open", "lo_close", "loread", "lowrite", "lo_lseek", "lo_lseek64",
     "lo_tell", "lo_tell64", "lo_truncate", "lo_truncate64", "lo_unlink", "lo_from_bytea", "lo_get",
     "lo_put", "has_largeobject_privilege", "lo_import", "lo_export",
+    // Only the executor can tell whether a large object exists.
+    "pg_get_object_address",
 ];
 
 pub(crate) fn handles(name: &str) -> bool {
@@ -592,6 +594,12 @@ pub(crate) fn call(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datu
                 let kv = if as_of_statement { AsOfStatement::new(&*ex.cx) } else { AsOfStatement::latest(&*ex.cx.txn) };
                 let Some(meta) = lo::get(&kv, oid)? else { return Ok(None) };
                 Ok(Some((meta.owner, lo::get_acl(&kv, oid)?)))
+            })
+        }
+        "pg_get_object_address" => {
+            let cx = &*ex.cx;
+            pgarbor_catalog::sysfuncs::object_address::object_address(&cx.se.env, args, &|oid| {
+                Ok(lo::get(&AsOfStatement::latest(&*cx.txn), oid)?.is_some())
             })
         }
         "lo_import" => {

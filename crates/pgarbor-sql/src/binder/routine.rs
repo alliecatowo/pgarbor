@@ -682,16 +682,21 @@ pub fn bind_create_routine(b: &mut Binder<'_>, cr: &CreateRoutine) -> Result<Bou
     if leakproof {
         require_leakproof_right(b)?;
     }
-    if let Some(dt) = attrs.transforms.and_then(|t| t.first()) {
-        // No transform can exist: CREATE TRANSFORM is not supported.
+    // PG records the transform of each listed type as a dependency; `protrftypes` is read from those.
+    let mut transforms = Vec::new();
+    for dt in attrs.transforms.unwrap_or_default() {
         let ty = resolve_data_type(b, dt, None).map_err(|mut e| {
             e.position = None;
             e
         })?;
-        return Err(PgError::new(
-            SqlState::UNDEFINED_OBJECT,
-            format!("transform for type {} language \"{lang_name}\" does not exist", b.type_name(ty.id)),
-        ));
+        let Some(transform) = env.snapshot().transform_for(ty.id.oid, lang.oid) else {
+            return Err(PgError::new(
+                SqlState::UNDEFINED_OBJECT,
+                format!("transform for type {} language \"{lang_name}\" does not exist", b.type_name(ty.id)),
+            ));
+        };
+        use pgarbor_catalog::model::{ObjClass, ObjectAddress};
+        transforms.push(ObjectAddress::new(ObjClass::Transform, transform.oid));
     }
 
     let mut written: Vec<(&RoutineParam, ArgMode)> = cr.params.iter().map(|p| (p, mode_of(p.mode))).collect();
@@ -773,6 +778,7 @@ pub fn bind_create_routine(b: &mut Binder<'_>, cr: &CreateRoutine) -> Result<Bou
     if lang.oid == LANG_INTERNAL && function.body.is_empty() {
         function.body = function.name.clone();
     }
+    function.depends_on.extend(transforms);
     let existing = env
         .snapshot()
         .functions_in_namespace(namespace, &qn.name)

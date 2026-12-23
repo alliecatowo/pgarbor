@@ -27,6 +27,7 @@
 mod amvalidate;
 mod catalog_fk;
 pub mod info;
+pub mod object_address;
 pub mod introspect;
 pub mod mcv;
 pub mod privs;

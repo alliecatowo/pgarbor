@@ -446,6 +446,29 @@ L.append("];\n")
 with open(os.path.join(OUT, 'catalog_data', 'aggregates.rs'), 'w') as f:
     f.write('\n'.join(L))
 
+# ---------------------------------------------------------------------------------------------
+# estimators.rs
+# ---------------------------------------------------------------------------------------------
+sel = rd(os.path.join(CRATE, 'gen', 'pg_operator_selectivity.csv'))
+sorts = rd(os.path.join(CRATE, 'gen', 'pg_aggregate_sortop.csv'))
+L = [HEADER, "//! `pg_operator.oprrest` / `oprjoin` and `pg_aggregate.aggsortop` of the built-in rows that have one.",
+     "", "use pgarbor_common::Oid;", "", "/// `(oid, oprrest, oprjoin)`, sorted by OID.",
+     "static SELECTIVITY: &[(Oid, Oid, Oid)] = &["]
+L += ["    (%s, %s, %s)," % (r['oid'], r['rest'], r['join']) for r in sel]
+L += ["];", "", "/// `(aggfnoid, aggsortop)`, sorted by aggfnoid.", "static SORT_OPERATORS: &[(Oid, Oid)] = &["]
+L += ["    (%s, %s)," % (r['aggfnoid'], r['aggsortop']) for r in sorts]
+L += ["];", "",
+      "/// The restriction and join estimators of a built-in operator, 0 for none.",
+      "pub fn operator_selectivity(oid: Oid) -> (Oid, Oid) {",
+      "    SELECTIVITY.binary_search_by_key(&oid, |r| r.0).map_or((0, 0), |i| (SELECTIVITY[i].1, SELECTIVITY[i].2))",
+      "}", "",
+      "/// The sort operator of a built-in `min`-like aggregate, 0 for the others.",
+      "pub fn aggregate_sort_operator(oid: Oid) -> Oid {",
+      "    SORT_OPERATORS.binary_search_by_key(&oid, |r| r.0).map_or(0, |i| SORT_OPERATORS[i].1)",
+      "}", ""]
+with open(os.path.join(OUT, 'catalog_data', 'estimators.rs'), 'w') as f:
+    f.write('\n'.join(L))
+
 if '-v' in sys.argv:
     for k, v in sorted(counts.items()):
         print(f'{k:16} {v}')

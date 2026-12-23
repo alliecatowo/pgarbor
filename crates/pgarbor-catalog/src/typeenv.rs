@@ -1035,7 +1035,10 @@ impl TypeEnv for CatalogEnv {
         })
     }
     fn ts_config(&self, oid: Oid) -> Option<ConfigDef> {
-        self.ts_config_by_oid(oid).map(|c| ConfigDef { mappings: c.mappings })
+        self.ts_config_by_oid(oid).map(|c| {
+            let headline = self.ts_parser_by_oid(c.parser).is_some_and(|p| p.headline != 0);
+            ConfigDef { mappings: c.mappings, headline }
+        })
     }
     fn ts_dictionary(&self, oid: Oid) -> Result<Option<std::sync::Arc<pgarbor_types::tslex::Dictionary>>> {
         if self.ts_dict_by_oid(oid).is_none() {

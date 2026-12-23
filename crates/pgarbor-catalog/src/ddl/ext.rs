@@ -119,6 +119,8 @@ impl<'a> CatalogTxn<'a> {
             Some(ExtObject::TsConfig(c)) => Ok((c.namespace, c.owner)),
             Some(ExtObject::Statistic(s)) => Ok((s.namespace, s.owner)),
             Some(ExtObject::TsDict(d)) => Ok((d.namespace, d.owner)),
+            Some(ExtObject::TsParser(p)) => Ok((p.namespace, crate::builtin::BOOTSTRAP_SUPERUSER)),
+            Some(ExtObject::TsTemplate(t)) => Ok((t.namespace, crate::builtin::BOOTSTRAP_SUPERUSER)),
             _ => Err(errors::cache_lookup_failed("object", addr.oid)),
         }
     }
@@ -204,6 +206,20 @@ impl<'a> CatalogTxn<'a> {
                     )));
                 }
             }
+            Some(ExtObject::TsParser(p)) => {
+                if env.ts_parser_in_namespace(ns, name).is_some_and(|other| other.oid != p.oid) {
+                    return Err(PgError::new(SqlState::DUPLICATE_OBJECT, format!(
+                        "text search parser \"{name}\" already exists in schema \"{ns_name}\"",
+                    )));
+                }
+            }
+            Some(ExtObject::TsTemplate(t)) => {
+                if env.ts_template_in_namespace(ns, name).is_some_and(|other| other.oid != t.oid) {
+                    return Err(PgError::new(SqlState::DUPLICATE_OBJECT, format!(
+                        "text search template \"{name}\" already exists in schema \"{ns_name}\"",
+                    )));
+                }
+            }
             Some(ExtObject::Operator(o)) => {
                 if env.operator_in_namespace(ns, name, o.left, o.right).is_some_and(|f| f != o.oid) {
                     return Err(PgError::new(
@@ -221,6 +237,12 @@ impl<'a> CatalogTxn<'a> {
             _ => {}
         }
         Ok(())
+    }
+
+    /// PG's refusal to alter an object that has no owner column.
+    fn superuser_only(&mut self, addr: &ObjectAddress, verb: &str) -> Result<PgError> {
+        let shown = crate::describe::describe(&self.env()?, addr)?.unwrap_or_default();
+        Ok(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("must be superuser to {verb} {shown}")))
     }
 
     /// Generic ALTER ... OWNER TO for operators, operator classes/families, conversions, collations.
@@ -267,6 +289,9 @@ impl<'a> CatalogTxn<'a> {
         let (ns, _) = self.ext_ns_owner(addr)?;
         let cur = self.current_user();
         if !self.is_superuser(cur)? {
+            if matches!(addr.class, ObjClass::TsParser | ObjClass::TsTemplate) {
+                return Err(self.superuser_only(addr, "rename")?);
+            }
             self.require_owner(addr)?;
             self.require_schema_create_for(cur, ns)?;
         }
@@ -284,6 +309,8 @@ impl<'a> CatalogTxn<'a> {
             ExtObject::TsConfig(c) => c.name = new_name.to_string(),
             ExtObject::Statistic(s) => s.name = new_name.to_string(),
             ExtObject::TsDict(d) => d.name = new_name.to_string(),
+            ExtObject::TsParser(p) => p.name = new_name.to_string(),
+            ExtObject::TsTemplate(t) => t.name = new_name.to_string(),
             ExtObject::Operator(o) => o.name = new_name.to_string(),
             _ => return Err(PgError::internal("RENAME on an object without a name")),
         }
@@ -296,6 +323,10 @@ impl<'a> CatalogTxn<'a> {
     pub fn set_ext_schema(&mut self, addr: &ObjectAddress, new_ns: Oid) -> Result<()> {
         let (old_ns, _) = self.ext_ns_owner(addr)?;
         self.require_schema_create_for(self.current_user(), new_ns)?;
+        let cur = self.current_user();
+        if matches!(addr.class, ObjClass::TsParser | ObjClass::TsTemplate) && !self.is_superuser(cur)? {
+            return Err(self.superuser_only(addr, "set schema of")?);
+        }
         if old_ns == new_ns {
             return Ok(());
         }
@@ -311,6 +342,8 @@ impl<'a> CatalogTxn<'a> {
             Some(ExtObject::TsConfig(c)) => c.name.clone(),
             Some(ExtObject::Statistic(s)) => s.name.clone(),
             Some(ExtObject::TsDict(d)) => d.name.clone(),
+            Some(ExtObject::TsParser(p)) => p.name.clone(),
+            Some(ExtObject::TsTemplate(t)) => t.name.clone(),
             _ => return Err(errors::cache_lookup_failed("object", addr.oid)),
         };
         self.check_ext_name_free(addr, &name, new_ns)?;
@@ -327,6 +360,8 @@ impl<'a> CatalogTxn<'a> {
             ExtObject::TsConfig(c) => c.namespace = new_ns,
             ExtObject::Statistic(s) => s.namespace = new_ns,
             ExtObject::TsDict(d) => d.namespace = new_ns,
+            ExtObject::TsParser(p) => p.namespace = new_ns,
+            ExtObject::TsTemplate(t) => t.namespace = new_ns,
             _ => return Err(PgError::internal("SET SCHEMA on an object without schema")),
         }
         self.put_ext(obj)

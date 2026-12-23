@@ -278,6 +278,8 @@ impl<'a> CatalogTxn<'a> {
                     | ExtObject::Cast(_)
                     | ExtObject::Statistic(_)
                     | ExtObject::Transform(_)
+                    | ExtObject::TsParser(_)
+                    | ExtObject::TsTemplate(_)
                     | ExtObject::AccessMethod(_)
                     // REASSIGN OWNED leaves default privileges and user mappings to DROP OWNED.
                     | ExtObject::UserMapping(_)

@@ -640,7 +640,7 @@ pub fn build_call(
     } else {
         resolved.ret
     };
-    Ok(BoundExpr::new(
+    let mut call = BoundExpr::new(
         ExprKind::FuncCall(Box::new(FuncCallExpr {
             func: resolved.oid,
             name: name.to_string(),
@@ -659,7 +659,17 @@ pub fn build_call(
             packed_arg,
         })),
         ret,
-    ))
+    );
+    // A record of declared OUT columns names them and their types (PG `get_expr_result_type`), which
+    // comparing two such values needs.
+    if call.ty.oid == oids::RECORD && !info.retset {
+        let columns = super::from::function_out_columns(b, Some(resolved.oid), &call);
+        if columns.len() > 1 {
+            let columns = columns.into_iter().map(|(name, ty)| (name, pgarbor_types::TypeId::of(ty)));
+            call.ty = pgarbor_types::TypeEnv::record_shapes(b.env).named_record_type(columns)?;
+        }
+    }
+    Ok(call)
 }
 
 /// The call of a polymorphic function that leaves parameters to their defaults: the resolved call

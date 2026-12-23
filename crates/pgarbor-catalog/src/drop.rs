@@ -633,6 +633,8 @@ impl<'a> CatalogTxn<'a> {
                 | ObjClass::EventTrigger
                 | ObjClass::Statistic
                 | ObjClass::TsDictionary
+                | ObjClass::TsParser
+                | ObjClass::TsTemplate
                 | ObjClass::OpClass
                 | ObjClass::OpFamily
                 | ObjClass::AmOp

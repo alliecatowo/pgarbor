@@ -486,7 +486,8 @@ fn push_system_index_rows(ctx: &ScanContext, schema: &'static SystemRel, sr: &Sy
                 dropped: false,
                 is_local: true,
                 inh_count: 0,
-                collation: info.collation,
+                // Catalog columns are all in the "C" collation (genbki), and so are their indexes.
+                collation: if info.collation == 0 { 0 } else { 950 },
                 stat_target: None,
                 acl: Datum::Null,
                 options: Datum::Null,
