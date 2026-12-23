@@ -6,7 +6,7 @@ use crate::btree::node::{
     LeafNode, LeafValue, Node, INTERNAL_CELL_OVERHEAD, INTERNAL_HEADER_LEN, LEAF_HEADER_LEN, SLOT_LEN,
 };
 #[allow(unused_imports)]
-use crate::btree::{delete::delete, insert::put, overflow::write_overflow};
+use crate::btree::{delete::delete_sorted, insert::put, overflow::write_overflow};
 use crate::batch::WriteBatch;
 use crate::error;
 use crate::pager::{PageSink};
@@ -38,13 +38,21 @@ pub fn apply_batch(sink: &mut dyn PageSink, root: PageId, batch: &WriteBatch) ->
         return build_from_sorted(sink, &mut items);
     }
     let mut root = root;
+    // Deletes next to each other are made together.
+    let mut gone: Vec<&[u8]> = Vec::new();
     for (key, value) in batch.iter() {
-        root = match value {
-            Some(v) => put(sink, root, key, v)?.root,
-            None => delete(sink, root, key)?.root,
-        };
+        match value {
+            None => gone.push(key),
+            Some(v) => {
+                if !gone.is_empty() {
+                    root = delete_sorted(sink, root, &gone)?.0;
+                    gone.clear();
+                }
+                root = put(sink, root, key, v)?.root;
+            }
+        }
     }
-    Ok(root)
+    Ok(delete_sorted(sink, root, &gone)?.0)
 }
 
 // CONTRACT
@@ -632,7 +640,7 @@ mod tests {
         for (k, v) in batch.iter() {
             seq = match v {
                 Some(v) => put(&mut sink, seq, k, v).unwrap().root,
-                None => delete(&mut sink, seq, k).unwrap().root,
+                None => crate::btree::delete::delete(&mut sink, seq, k).unwrap().root,
             };
         }
         assert_eq!(scan(&sink, batched).unwrap(), scan(&sink, seq).unwrap());
