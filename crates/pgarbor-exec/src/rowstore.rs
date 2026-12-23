@@ -311,8 +311,17 @@ pub(crate) fn write_row_locked(
         ex.rt.versions.wrote(td.oid, rowid, header);
         return Ok(());
     };
-    if placement.heap_only && page.is_some_and(|page| page.contains(&slot)) {
+    let same_page = page.is_some_and(|page| page.contains(&slot));
+    if placement.heap_only && same_page {
         header.root = old.root;
+    }
+    if let Some(stats) = ex.txn().stats() {
+        let counter = stats.reads(td.oid);
+        if !same_page {
+            counter.newpage_updated.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else if placement.heap_only {
+            counter.hot_updated.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
     // Both writes take the same lock: a plain `put` would raise a no-key-update lock.
     let put = |ex: &mut Executor, value: &[u8]| match mode {

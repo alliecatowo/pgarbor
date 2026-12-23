@@ -1,85 +1,203 @@
-//! Statistics relation schemas are exposed, but scans fail closed until counters are collected.
-//! Lease CAT-39. See accepted amendment pgarbor-catalog-07-statistics-fail-closed.
-//! Returning synthetic zero counters would misrepresent an unmeasured database.
-use super::{Row, ScanContext, ScanRequest, VirtualRelation};
-use crate::builtin::relid;
+//! The `pg_stat_*` views of tables, indexes and functions, made of the cumulative statistics
+//! (`pgarbor_common::relstats`). System catalogs are not listed: what reads them is not counted.
+//! The `pg_statio_*` views fail closed, as no block reads are counted (lease CAT-39, amendment
+//! pgarbor-catalog-07-statistics-fail-closed).
+use pgarbor_common::relstats::{RelStats, TxnStats};
 use pgarbor_common::{Oid, PgError, Result};
 
-/// Producer for `pg_stat_all_tables`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgStatAllTables;
+use super::rowbuild::{d, RowBuilder};
+use super::{Row, ScanContext, ScanRequest, VirtualRelation};
+use crate::builtin::relid;
+use crate::model::{Relation, RelKind};
+use crate::sysfuncs::stats::{collected, consistency};
+use crate::sysfuncs::CatalogCallCtx;
 
-impl VirtualRelation for PgStatAllTables {
-    fn oid(&self) -> Oid {
-        relid::PG_STAT_ALL_TABLES
+/// Which schemas a view lists.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Schemas {
+    All,
+    User,
+    System,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum View {
+    Tables,
+    Indexes,
+    XactTables,
+    Functions,
+    XactFunctions,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Counted {
+    oid: Oid,
+    view: View,
+    schemas: Schemas,
+}
+
+/// The sum and the latest scan of the indexes of a table, `None` without any.
+struct IndexTotals {
+    scans: i64,
+    fetched: i64,
+    lastscan: Option<i64>,
+}
+
+fn counts(stats: &TxnStats, ctx: &CatalogCallCtx, view: View, oid: Oid) -> Result<RelStats> {
+    if view == View::XactTables {
+        let [numscans, returned, fetched, inserted, updated, deleted, hot, newpage] = stats.xact_relation(oid);
+        return Ok(RelStats {
+            numscans,
+            tuples_returned: returned,
+            tuples_fetched: fetched,
+            tuples_inserted: inserted,
+            tuples_updated: updated,
+            tuples_deleted: deleted,
+            tuples_hot_updated: hot,
+            tuples_newpage_updated: newpage,
+            ..RelStats::default()
+        });
     }
-    fn scan(&self, _ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
-        Err(PgError::unimplemented("CAT-39", "statistics counter collection"))
+    Ok(stats.relation(oid, consistency(ctx)?).unwrap_or_default())
+}
+
+impl Counted {
+    fn lists(&self, schema: &str) -> bool {
+        let system = schema == "pg_catalog" || schema == "information_schema" || schema.starts_with("pg_toast");
+        match self.schemas {
+            Schemas::All => true,
+            Schemas::User => !system,
+            Schemas::System => system,
+        }
+    }
+
+    fn table_rows(&self, ctx: &CatalogCallCtx, stats: &TxnStats, table: &Relation, schema: &str) -> Result<Vec<Row>> {
+        let snap = ctx.env.snapshot();
+        let indexes = snap.indexes_of(table.oid);
+        if self.view == View::Indexes {
+            let mut rows = Vec::with_capacity(indexes.len());
+            for index in indexes {
+                let s = counts(stats, ctx, self.view, index.oid)?;
+                let mut row = RowBuilder::new(self.schema()?);
+                row.set("relid", d::oid(table.oid))
+                    .set("indexrelid", d::oid(index.oid))
+                    .set("schemaname", d::name(schema))
+                    .set("relname", d::name(&table.name))
+                    .set("indexrelname", d::name(&index.name))
+                    .set("idx_scan", d::int8(s.numscans))
+                    .set("last_idx_scan", d::opt_tstz(s.lastscan))
+                    .set("idx_tup_read", d::int8(s.tuples_returned))
+                    .set("idx_tup_fetch", d::int8(s.tuples_fetched));
+                rows.push(row.finish()?);
+            }
+            return Ok(rows);
+        }
+        let own = counts(stats, ctx, self.view, table.oid)?;
+        let mut totals: Option<IndexTotals> = None;
+        for index in indexes {
+            let s = counts(stats, ctx, self.view, index.oid)?;
+            let t = totals.get_or_insert(IndexTotals { scans: 0, fetched: own.tuples_fetched, lastscan: None });
+            t.scans += s.numscans;
+            t.fetched += s.tuples_fetched;
+            t.lastscan = t.lastscan.max(s.lastscan);
+        }
+        let mut row = RowBuilder::new(self.schema()?);
+        row.set("relid", d::oid(table.oid))
+            .set("schemaname", d::name(schema))
+            .set("relname", d::name(&table.name))
+            .set("seq_scan", d::int8(own.numscans))
+            .set("seq_tup_read", d::int8(own.tuples_returned))
+            .set("idx_scan", d::opt_int8(totals.as_ref().map(|t| t.scans)))
+            .set("idx_tup_fetch", d::opt_int8(totals.as_ref().map(|t| t.fetched)))
+            .set("n_tup_ins", d::int8(own.tuples_inserted))
+            .set("n_tup_upd", d::int8(own.tuples_updated))
+            .set("n_tup_del", d::int8(own.tuples_deleted))
+            .set("n_tup_hot_upd", d::int8(own.tuples_hot_updated))
+            .set("n_tup_newpage_upd", d::int8(own.tuples_newpage_updated));
+        if self.view == View::Tables {
+            let millis = |us: i64| pgarbor_types::Datum::Float8(us as f64 / 1000.0);
+            row.set("last_seq_scan", d::opt_tstz(own.lastscan))
+                .set("last_idx_scan", d::opt_tstz(totals.as_ref().and_then(|t| t.lastscan)))
+                .set("n_live_tup", d::int8(own.live_tuples))
+                .set("n_dead_tup", d::int8(own.dead_tuples))
+                .set("n_mod_since_analyze", d::int8(own.mod_since_analyze))
+                .set("n_ins_since_vacuum", d::int8(own.ins_since_vacuum))
+                .set("last_vacuum", d::opt_tstz(own.last_vacuum))
+                .set("last_autovacuum", d::opt_tstz(None))
+                .set("last_analyze", d::opt_tstz(own.last_analyze))
+                .set("last_autoanalyze", d::opt_tstz(None))
+                .set("vacuum_count", d::int8(own.vacuum_count))
+                .set("autovacuum_count", d::int8(0))
+                .set("analyze_count", d::int8(own.analyze_count))
+                .set("autoanalyze_count", d::int8(0))
+                .set("total_vacuum_time", millis(own.total_vacuum_us))
+                .set("total_autovacuum_time", millis(0))
+                .set("total_analyze_time", millis(own.total_analyze_us))
+                .set("total_autoanalyze_time", millis(0));
+        }
+        Ok(vec![row.finish()?])
+    }
+
+    fn function_rows(&self, ctx: &CatalogCallCtx, stats: &TxnStats) -> Result<Vec<Row>> {
+        let snap = ctx.env.snapshot();
+        let mut rows = Vec::new();
+        for function in snap.data().functions.values() {
+            let counted = if self.view == View::XactFunctions {
+                stats.xact_function(function.oid)
+            } else {
+                stats.function(function.oid, consistency(ctx)?)
+            };
+            let Some(counted) = counted else { continue };
+            let schema = snap.namespace(function.namespace).map(|n| n.name.as_str()).unwrap_or_default();
+            let millis = |us: i64| pgarbor_types::Datum::Float8(us as f64 / 1000.0);
+            let mut row = RowBuilder::new(self.schema()?);
+            row.set("funcid", d::oid(function.oid))
+                .set("schemaname", d::name(schema))
+                .set("funcname", d::name(&function.name))
+                .set("calls", d::int8(counted.calls))
+                .set("total_time", millis(counted.total_us))
+                .set("self_time", millis(counted.self_us));
+            rows.push(row.finish()?);
+        }
+        Ok(rows)
     }
 }
 
-/// Producer for `pg_stat_user_tables`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgStatUserTables;
-
-impl VirtualRelation for PgStatUserTables {
+impl VirtualRelation for Counted {
     fn oid(&self) -> Oid {
-        relid::PG_STAT_USER_TABLES
+        self.oid
     }
-    fn scan(&self, _ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
-        Err(PgError::unimplemented("CAT-39", "statistics counter collection"))
-    }
-}
 
-/// Producer for `pg_stat_sys_tables`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgStatSysTables;
-
-impl VirtualRelation for PgStatSysTables {
-    fn oid(&self) -> Oid {
-        relid::PG_STAT_SYS_TABLES
-    }
-    fn scan(&self, _ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
-        Err(PgError::unimplemented("CAT-39", "statistics counter collection"))
-    }
-}
-
-/// Producer for `pg_stat_all_indexes`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgStatAllIndexes;
-
-impl VirtualRelation for PgStatAllIndexes {
-    fn oid(&self) -> Oid {
-        relid::PG_STAT_ALL_INDEXES
-    }
-    fn scan(&self, _ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
-        Err(PgError::unimplemented("CAT-39", "statistics counter collection"))
-    }
-}
-
-/// Producer for `pg_stat_user_indexes`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgStatUserIndexes;
-
-impl VirtualRelation for PgStatUserIndexes {
-    fn oid(&self) -> Oid {
-        relid::PG_STAT_USER_INDEXES
-    }
-    fn scan(&self, _ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
-        Err(PgError::unimplemented("CAT-39", "statistics counter collection"))
-    }
-}
-
-/// Producer for `pg_stat_sys_indexes`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgStatSysIndexes;
-
-impl VirtualRelation for PgStatSysIndexes {
-    fn oid(&self) -> Oid {
-        relid::PG_STAT_SYS_INDEXES
-    }
-    fn scan(&self, _ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
-        Err(PgError::unimplemented("CAT-39", "statistics counter collection"))
+    fn scan(&self, ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
+        let ctx = CatalogCallCtx { env: ctx.env, session: ctx.session, io_config: ctx.io_config };
+        let stats = collected(&ctx)?;
+        if matches!(self.view, View::Functions | View::XactFunctions) {
+            return self.function_rows(&ctx, stats);
+        }
+        let snap = ctx.env.snapshot();
+        let mut rows = Vec::new();
+        for table in snap.data().relations.values() {
+            if !matches!(table.kind, RelKind::Table | RelKind::MatView | RelKind::PartitionedTable) {
+                continue;
+            }
+            let schema = snap.namespace(table.namespace).map(|n| n.name.as_str()).unwrap_or_default();
+            if self.lists(schema) {
+                rows.extend(self.table_rows(&ctx, stats, table, schema)?);
+            }
+            // The TOAST table of a relation exists in the catalog only. Its VACUUMs are counted, not what is
+            // done to its rows: those columns are NULL.
+            if let Some(toast) = table.toast.as_ref().filter(|_| self.view == View::Tables && self.lists("pg_toast")) {
+                let s = counts(stats, &ctx, self.view, toast.table)?;
+                let mut row = RowBuilder::new(self.schema()?);
+                row.set("relid", d::oid(toast.table))
+                    .set("schemaname", d::name("pg_toast"))
+                    .set("relname", d::name(&toast.name.clone().unwrap_or_else(|| format!("pg_toast_{}", table.oid))))
+                    .set("last_vacuum", d::opt_tstz(s.last_vacuum))
+                    .set("vacuum_count", d::int8(s.vacuum_count));
+                rows.push(row.finish()?);
+            }
+        }
+        Ok(rows)
     }
 }
 
@@ -200,54 +318,19 @@ impl VirtualRelation for PgStatioSysSequences {
     }
 }
 
-/// Producer for `pg_stat_xact_all_tables`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgStatXactAllTables;
-
-impl VirtualRelation for PgStatXactAllTables {
-    fn oid(&self) -> Oid {
-        relid::PG_STAT_XACT_ALL_TABLES
-    }
-    fn scan(&self, _ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
-        Err(PgError::unimplemented("CAT-39", "statistics counter collection"))
-    }
-}
-
-/// Producer for `pg_stat_xact_user_tables`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgStatXactUserTables;
-
-impl VirtualRelation for PgStatXactUserTables {
-    fn oid(&self) -> Oid {
-        relid::PG_STAT_XACT_USER_TABLES
-    }
-    fn scan(&self, _ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
-        Err(PgError::unimplemented("CAT-39", "statistics counter collection"))
-    }
-}
-
-/// Producer for `pg_stat_xact_sys_tables`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgStatXactSysTables;
-
-impl VirtualRelation for PgStatXactSysTables {
-    fn oid(&self) -> Oid {
-        relid::PG_STAT_XACT_SYS_TABLES
-    }
-    fn scan(&self, _ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
-        Err(PgError::unimplemented("CAT-39", "statistics counter collection"))
-    }
-}
-
-
 /// Registry slice.
 pub static RELATIONS: &[&dyn VirtualRelation] = &[
-    &PgStatAllTables,
-    &PgStatUserTables,
-    &PgStatSysTables,
-    &PgStatAllIndexes,
-    &PgStatUserIndexes,
-    &PgStatSysIndexes,
+    &Counted { oid: relid::PG_STAT_ALL_TABLES, view: View::Tables, schemas: Schemas::All },
+    &Counted { oid: relid::PG_STAT_USER_TABLES, view: View::Tables, schemas: Schemas::User },
+    &Counted { oid: relid::PG_STAT_SYS_TABLES, view: View::Tables, schemas: Schemas::System },
+    &Counted { oid: relid::PG_STAT_ALL_INDEXES, view: View::Indexes, schemas: Schemas::All },
+    &Counted { oid: relid::PG_STAT_USER_INDEXES, view: View::Indexes, schemas: Schemas::User },
+    &Counted { oid: relid::PG_STAT_SYS_INDEXES, view: View::Indexes, schemas: Schemas::System },
+    &Counted { oid: relid::PG_STAT_XACT_ALL_TABLES, view: View::XactTables, schemas: Schemas::All },
+    &Counted { oid: relid::PG_STAT_XACT_USER_TABLES, view: View::XactTables, schemas: Schemas::User },
+    &Counted { oid: relid::PG_STAT_XACT_SYS_TABLES, view: View::XactTables, schemas: Schemas::System },
+    &Counted { oid: relid::PG_STAT_USER_FUNCTIONS, view: View::Functions, schemas: Schemas::All },
+    &Counted { oid: relid::PG_STAT_XACT_USER_FUNCTIONS, view: View::XactFunctions, schemas: Schemas::All },
     &PgStatioAllTables,
     &PgStatioUserTables,
     &PgStatioSysTables,
@@ -257,66 +340,4 @@ pub static RELATIONS: &[&dyn VirtualRelation] = &[
     &PgStatioAllSequences,
     &PgStatioUserSequences,
     &PgStatioSysSequences,
-    &PgStatXactAllTables,
-    &PgStatXactUserTables,
-    &PgStatXactSysTables,
 ];
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::builtin::{BOOTSTRAP_SUPERUSER, PUBLIC_NAMESPACE};
-    use crate::ddl::spec::{ColumnSpec, ConstraintSpec, ConstraintSpecKind, CreateTableSpec};
-    use crate::env::CatalogEnv;
-    use crate::model::{Persistence, RelKind};
-    use crate::session::NullSessionInfo;
-    use crate::testing;
-    use pgarbor_types::{IoConfig, TypeId};
-
-    /// `CREATE TABLE <name> (id int4 [, PRIMARY KEY (id)])` in `public`.
-    fn table_spec(name: &str, primary_key: bool) -> CreateTableSpec {
-        let constraints = if primary_key {
-            vec![ConstraintSpec::new(ConstraintSpecKind::PrimaryKey {
-                columns: vec!["id".to_string()],
-                include: Vec::new(),
-            })]
-        } else {
-            Vec::new()
-        };
-        CreateTableSpec {
-            namespace: PUBLIC_NAMESPACE,
-            name: name.to_string(),
-            owner: BOOTSTRAP_SUPERUSER,
-            kind: RelKind::Table,
-            persistence: Persistence::Permanent,
-            columns: vec![ColumnSpec::new("id", TypeId { oid: 23, typmod: -1 })],
-            constraints,
-            options: Vec::new(),
-            if_not_exists: false,
-            inherits: Vec::new(),
-            extra: Default::default(),
-        }
-    }
-
-    fn scan_rows(env: &CatalogEnv, oid: Oid) -> Result<Vec<Row>> {
-        let io = IoConfig::default();
-        let ctx = ScanContext { env, session: &NullSessionInfo, io_config: &io };
-        crate::vrel::scan(&ctx, oid, &ScanRequest::all())
-    }
-
-
-    #[test]
-    fn every_statistics_scan_fails_closed_with_or_without_relations() -> Result<()> {
-        let (mut kv, env) = testing::bootstrapped()?;
-        let (_, with_table) = testing::run(&mut kv, &env, |t| t.create_table(&table_spec("t1", true)).map(|_| ()))?;
-        for env in [&env, &with_table] {
-            for relation in RELATIONS {
-                assert!(!relation.schema()?.columns.is_empty());
-                let error = scan_rows(env, relation.oid()).expect_err("uncollected counters must not produce rows");
-                assert_eq!(error.sqlstate.code(), "0A000");
-                assert!(error.detail.as_deref().unwrap_or_default().contains("CAT-39"));
-            }
-        }
-        Ok(())
-    }
-}

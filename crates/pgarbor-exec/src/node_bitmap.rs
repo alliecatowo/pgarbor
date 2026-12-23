@@ -215,6 +215,8 @@ pub fn build_bitmap_or(inputs: &[PlanNode], b: &mut BuildCtx) -> Result<Box<dyn 
 // ------------------------------------------------------------------------------------- heap side
 
 struct BitmapHeapSource {
+    /// Where the rows fetched are counted.
+    reads: Option<std::sync::Arc<pgarbor_common::relstats::ScanCounter>>,
     /// Row id of the row fetched last.
     last: Option<u64>,
     /// The search gives rows PostgreSQL's would not: a SERIALIZABLE transaction has read only those that pass
@@ -284,6 +286,7 @@ impl BitmapHeapSource {
             if let Some(placed) = &mut self.placed {
                 let Some((rowid, recheck)) = placed.next() else { return Ok(None) };
                 let Some((version, row)) = get_row_for_query(ex, &self.td, rowid)? else { continue };
+                crate::stat_counts::add(&self.reads, |c| &c.fetched);
                 return Ok(Some((rowid, version, row, recheck)));
             }
             let recheck = match self.current {
@@ -294,7 +297,10 @@ impl BitmapHeapSource {
                 }
             };
             match self.cursor.next_version(ex, &self.td, self.needed.as_deref())? {
-                Some((rowid, version, row)) => return Ok(Some((rowid, version, row, recheck))),
+                Some((rowid, version, row)) => {
+                    crate::stat_counts::add(&self.reads, |c| &c.fetched);
+                    return Ok(Some((rowid, version, row, recheck)));
+                }
                 None => self.current = None,
             }
         }
@@ -348,6 +354,7 @@ impl RowSource for BitmapHeapSource {
         if !self.locked {
             lock_scan_relation(ex, self.td.oid, &self.td.name)?;
             self.locked = true;
+            self.reads = crate::stat_counts::reads(ex, self.td.oid);
         }
         while let Some(row) = self.next_match(ex)? {
             if eval_opt_qual(ex, &self.filter, &row)? {
@@ -418,6 +425,7 @@ pub fn build_bitmap_heap_scan(n: &BitmapHeapScan, b: &mut BuildCtx) -> Result<Bo
         done: false,
         removed: 0,
         rechecked: 0,
+        reads: None,
         blocks: 0,
         block: None,
         rows_per_page,

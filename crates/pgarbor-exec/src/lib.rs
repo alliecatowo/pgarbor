@@ -32,6 +32,7 @@ mod analyze;
 mod cursor_commands;
 mod in_use;
 pub mod after;
+mod stat_counts;
 mod trigger_stats;
 mod triggers;
 mod tsvector_trigger;

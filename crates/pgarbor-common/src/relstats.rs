@@ -1,0 +1,490 @@
+//! The cumulative statistics of relations and functions (PG `pgstat_relation.c`, `pgstat_function.c`).
+//!
+//! A transaction keeps what it counted in [`TxnStats`] and hands it to the [`StatsStore`] of the
+//! engine when it ends, as a backend flushes its pending statistics. Counts of rows changed follow
+//! the transaction and its subtransactions: those of rolled back changes leave dead rows behind.
+//! Counts of reads and of function calls stand however the transaction ends. The store lives in
+//! memory: a database opened again starts counting anew.
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use crate::time::{SystemTime, UNIX_EPOCH};
+use crate::{BranchId, Oid};
+
+/// What one database of one branch counts apart from the others.
+pub type StatScope = (BranchId, Oid);
+
+/// The counters of one table or index. Times are microseconds since 2000-01-01.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RelStats {
+    pub numscans: i64,
+    pub lastscan: Option<i64>,
+    pub tuples_returned: i64,
+    pub tuples_fetched: i64,
+    pub tuples_inserted: i64,
+    pub tuples_updated: i64,
+    pub tuples_deleted: i64,
+    pub tuples_hot_updated: i64,
+    pub tuples_newpage_updated: i64,
+    pub live_tuples: i64,
+    pub dead_tuples: i64,
+    pub mod_since_analyze: i64,
+    pub ins_since_vacuum: i64,
+    pub last_vacuum: Option<i64>,
+    pub last_analyze: Option<i64>,
+    pub vacuum_count: i64,
+    pub analyze_count: i64,
+    /// Microseconds spent in VACUUM and in ANALYZE.
+    pub total_vacuum_us: i64,
+    pub total_analyze_us: i64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FunctionStats {
+    pub calls: i64,
+    pub total_us: i64,
+    pub self_us: i64,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Data {
+    relations: HashMap<(StatScope, Oid), RelStats>,
+    functions: HashMap<(StatScope, Oid), FunctionStats>,
+    /// Dropped objects, whether a function: what a session counted before it saw the drop is not kept.
+    gone: HashSet<(StatScope, bool, Oid)>,
+}
+
+/// The statistics all sessions of an engine share.
+#[derive(Debug, Default)]
+pub struct StatsStore {
+    data: Mutex<Data>,
+}
+
+/// Reads of one relation by the running transaction, counted by the scans that hold it.
+#[derive(Debug, Default)]
+pub struct ScanCounter {
+    pub scans: AtomicI64,
+    pub returned: AtomicI64,
+    pub fetched: AtomicI64,
+    pub hot_updated: AtomicI64,
+    pub newpage_updated: AtomicI64,
+}
+
+impl ScanCounter {
+    fn load(&self) -> [i64; 5] {
+        [&self.scans, &self.returned, &self.fetched, &self.hot_updated, &self.newpage_updated]
+            .map(|c| c.load(Ordering::Relaxed))
+    }
+}
+
+/// Rows a subtransaction changed in one relation.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Changes {
+    inserted: i64,
+    updated: i64,
+    deleted: i64,
+    /// The relation was truncated: the counts above are those made since, and these those before.
+    truncated: Option<(i64, i64, i64)>,
+}
+
+impl Changes {
+    /// Take back a TRUNCATE that does not stay.
+    fn untruncate(&mut self) {
+        if let Some((inserted, updated, deleted)) = self.truncated.take() {
+            (self.inserted, self.updated, self.deleted) = (inserted, updated, deleted);
+        }
+    }
+}
+
+/// What rolled back changes leave: they happened, and their rows are dead.
+#[derive(Clone, Copy, Debug, Default)]
+struct Aborted {
+    inserted: i64,
+    updated: i64,
+    deleted: i64,
+}
+
+#[derive(Debug, Default)]
+struct RelPending {
+    /// Ascending by subtransaction, one entry each.
+    levels: Vec<(u32, Changes)>,
+    aborted: Aborted,
+}
+
+impl RelPending {
+    fn level(&mut self, subxact: u32) -> &mut Changes {
+        if self.levels.last().is_none_or(|(s, _)| *s != subxact) {
+            self.levels.push((subxact, Changes::default()));
+        }
+        let at = self.levels.len() - 1;
+        &mut self.levels[at].1
+    }
+
+    fn abort(&mut self, mut changes: Changes) {
+        changes.untruncate();
+        self.aborted.inserted += changes.inserted;
+        self.aborted.updated += changes.updated;
+        self.aborted.deleted += changes.deleted;
+    }
+
+    fn rollback_to(&mut self, from: u32) {
+        while let Some(&(subxact, changes)) = self.levels.last() {
+            if subxact < from {
+                break;
+            }
+            self.levels.pop();
+            self.abort(changes);
+        }
+    }
+
+    fn release(&mut self, from: u32, parent: u32) {
+        let at = self.levels.partition_point(|(s, _)| *s < from);
+        let children: Vec<(u32, Changes)> = self.levels.drain(at..).collect();
+        for (_, child) in children {
+            let into = self.level(parent);
+            if child.truncated.is_some() {
+                let before = into.truncated.unwrap_or((into.inserted, into.updated, into.deleted));
+                *into = Changes { truncated: Some(before), ..child };
+            } else {
+                into.inserted += child.inserted;
+                into.updated += child.updated;
+                into.deleted += child.deleted;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct Pending {
+    changes: HashMap<Oid, RelPending>,
+    reads: HashMap<Oid, Arc<ScanCounter>>,
+    functions: HashMap<Oid, FunctionStats>,
+    /// Time the calls made by the running tracked function have taken.
+    nested_us: i64,
+    /// Objects the transaction dropped, by subtransaction: their statistics go away when the drop commits.
+    dropped: Vec<(u32, bool, Oid)>,
+    /// What `stats_fetch_consistency` makes the transaction keep seeing.
+    seen_relations: HashMap<Oid, Option<RelStats>>,
+    seen_functions: HashMap<Oid, Option<FunctionStats>>,
+    snapshot: Option<(i64, Arc<Data>)>,
+}
+
+/// `stats_fetch_consistency`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Consistency {
+    None,
+    Cache,
+    Snapshot,
+}
+
+/// Now, in microseconds since 2000-01-01.
+fn now_us() -> i64 {
+    const PG_EPOCH_OFFSET_US: i64 = 946_684_800_000_000;
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_micros() as i64).unwrap_or(0) - PG_EPOCH_OFFSET_US
+}
+
+/// The statistics of one transaction.
+#[derive(Debug)]
+pub struct TxnStats {
+    store: Arc<StatsStore>,
+    scope: StatScope,
+    pending: Mutex<Pending>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl TxnStats {
+    pub fn new(store: Arc<StatsStore>, scope: StatScope) -> TxnStats {
+        TxnStats { store, scope, pending: Mutex::default() }
+    }
+
+    // ---- counting ------------------------------------------------------------------------------
+
+    /// The read counter of a relation.
+    pub fn reads(&self, rel: Oid) -> Arc<ScanCounter> {
+        Arc::clone(lock(&self.pending).reads.entry(rel).or_default())
+    }
+
+    /// Rows inserted, updated and deleted by subtransaction `subxact`.
+    pub fn changed(&self, subxact: u32, rel: Oid, inserted: i64, updated: i64, deleted: i64) {
+        let mut pending = lock(&self.pending);
+        let changes = pending.changes.entry(rel).or_default().level(subxact);
+        changes.inserted += inserted;
+        changes.updated += updated;
+        changes.deleted += deleted;
+    }
+
+    pub fn truncated(&self, subxact: u32, rel: Oid) {
+        let mut pending = lock(&self.pending);
+        let changes = pending.changes.entry(rel).or_default().level(subxact);
+        let before = changes.truncated.unwrap_or((changes.inserted, changes.updated, changes.deleted));
+        *changes = Changes { truncated: Some(before), ..Changes::default() };
+    }
+
+    /// A tracked function starts. The result goes to [`Self::leave_call`].
+    pub fn enter_call(&self, function: Oid) -> i64 {
+        // PG `pgstat_init_function_usage`: the function has statistics from its first call on.
+        let key = (self.scope, function);
+        let mut data = lock(&self.store.data);
+        if !data.gone.contains(&(self.scope, true, function)) {
+            data.functions.entry(key).or_default();
+        }
+        drop(data);
+        std::mem::take(&mut lock(&self.pending).nested_us)
+    }
+
+    pub fn leave_call(&self, function: Oid, before: i64, total_us: i64, count: bool) {
+        let mut pending = lock(&self.pending);
+        let nested = std::mem::replace(&mut pending.nested_us, before + total_us);
+        if count {
+            let f = pending.functions.entry(function).or_default();
+            f.calls += 1;
+            f.total_us += total_us;
+            f.self_us += (total_us - nested).max(0);
+        }
+    }
+
+    pub fn dropped(&self, subxact: u32, function: bool, oid: Oid) {
+        lock(&self.pending).dropped.push((subxact, function, oid));
+    }
+
+    // ---- transaction boundaries ----------------------------------------------------------------
+
+    pub fn release_subxacts(&self, from: u32, parent: u32) {
+        let mut pending = lock(&self.pending);
+        pending.changes.values_mut().for_each(|c| c.release(from, parent));
+        for entry in &mut pending.dropped {
+            if entry.0 >= from {
+                entry.0 = parent;
+            }
+        }
+    }
+
+    pub fn rollback_subxacts(&self, from: u32) {
+        let mut pending = lock(&self.pending);
+        pending.changes.values_mut().for_each(|c| c.rollback_to(from));
+        pending.dropped.retain(|d| d.0 < from);
+    }
+
+    /// The end of the transaction: flush what it counted.
+    pub fn finish(&self, committed: bool) {
+        let pending = std::mem::take(&mut *lock(&self.pending));
+        let now = now_us();
+        let mut data = lock(&self.store.data);
+        for (rel, counter) in &pending.reads {
+            let [scans, returned, fetched, hot, newpage] = counter.load();
+            if [scans, returned, fetched, hot, newpage] == [0; 5] || data.gone.contains(&(self.scope, false, *rel)) {
+                continue;
+            }
+            let s = data.relations.entry((self.scope, *rel)).or_default();
+            s.numscans += scans;
+            s.tuples_returned += returned;
+            s.tuples_fetched += fetched;
+            s.tuples_hot_updated += hot;
+            s.tuples_newpage_updated += newpage;
+            if scans > 0 {
+                s.lastscan = Some(now);
+            }
+        }
+        for (rel, p) in pending.changes {
+            if data.gone.contains(&(self.scope, false, rel)) {
+                continue;
+            }
+            let s = data.relations.entry((self.scope, rel)).or_default();
+            let Aborted { inserted, updated, deleted } = p.aborted;
+            s.tuples_inserted += inserted;
+            s.tuples_updated += updated;
+            s.tuples_deleted += deleted;
+            s.dead_tuples += inserted + updated;
+            for (_, mut c) in p.levels {
+                if !committed {
+                    c.untruncate();
+                }
+                s.tuples_inserted += c.inserted;
+                s.tuples_updated += c.updated;
+                s.tuples_deleted += c.deleted;
+                if committed {
+                    if c.truncated.is_some() {
+                        (s.live_tuples, s.dead_tuples, s.ins_since_vacuum) = (0, 0, 0);
+                    }
+                    s.live_tuples = (s.live_tuples + c.inserted - c.deleted).max(0);
+                    s.dead_tuples += c.updated + c.deleted;
+                    s.mod_since_analyze += c.inserted + c.updated + c.deleted;
+                } else {
+                    s.dead_tuples += c.inserted + c.updated;
+                }
+                s.ins_since_vacuum += c.inserted;
+            }
+            s.ins_since_vacuum += inserted;
+        }
+        for (oid, f) in pending.functions {
+            if data.gone.contains(&(self.scope, true, oid)) {
+                continue;
+            }
+            let s = data.functions.entry((self.scope, oid)).or_default();
+            s.calls += f.calls;
+            s.total_us += f.total_us;
+            s.self_us += f.self_us;
+        }
+        for (_, function, oid) in pending.dropped.into_iter().filter(|_| committed) {
+            data.gone.insert((self.scope, function, oid));
+            if function {
+                data.functions.remove(&(self.scope, oid));
+            } else {
+                data.relations.remove(&(self.scope, oid));
+            }
+        }
+    }
+
+    /// VACUUM of a relation that now holds `live` rows. Not transactional.
+    pub fn vacuumed(&self, rel: Oid, live: i64, dead: i64, elapsed_us: i64) {
+        let mut data = lock(&self.store.data);
+        let s = data.relations.entry((self.scope, rel)).or_default();
+        s.live_tuples = live;
+        s.dead_tuples = dead;
+        s.ins_since_vacuum = 0;
+        s.last_vacuum = Some(now_us());
+        s.vacuum_count += 1;
+        s.total_vacuum_us += elapsed_us;
+    }
+
+    /// VACUUM of a TOAST relation, whose rows are not counted.
+    pub fn vacuum_counted(&self, rel: Oid, elapsed_us: i64) {
+        let mut data = lock(&self.store.data);
+        let s = data.relations.entry((self.scope, rel)).or_default();
+        s.ins_since_vacuum = 0;
+        s.last_vacuum = Some(now_us());
+        s.vacuum_count += 1;
+        s.total_vacuum_us += elapsed_us;
+    }
+
+    /// ANALYZE of a relation with `live` rows. Not transactional.
+    pub fn analyzed(&self, rel: Oid, live: i64, dead: i64, elapsed_us: i64) {
+        let mut data = lock(&self.store.data);
+        let s = data.relations.entry((self.scope, rel)).or_default();
+        s.live_tuples = live;
+        s.dead_tuples = dead;
+        s.mod_since_analyze = 0;
+        s.last_analyze = Some(now_us());
+        s.analyze_count += 1;
+        s.total_analyze_us += elapsed_us;
+    }
+
+    // ---- reading -------------------------------------------------------------------------------
+
+    fn read<T: Copy>(
+        &self,
+        consistency: Consistency,
+        oid: Oid,
+        seen: fn(&mut Pending) -> &mut HashMap<Oid, Option<T>>,
+        of: fn(&Data) -> &HashMap<(StatScope, Oid), T>,
+    ) -> Option<T> {
+        let mut pending = lock(&self.pending);
+        match consistency {
+            Consistency::None => of(&lock(&self.store.data)).get(&(self.scope, oid)).copied(),
+            Consistency::Cache => *seen(&mut pending)
+                .entry(oid)
+                .or_insert_with(|| of(&lock(&self.store.data)).get(&(self.scope, oid)).copied()),
+            Consistency::Snapshot => {
+                let (_, data) =
+                    pending.snapshot.get_or_insert_with(|| (now_us(), Arc::new(lock(&self.store.data).clone())));
+                of(data).get(&(self.scope, oid)).copied()
+            }
+        }
+    }
+
+    pub fn relation(&self, rel: Oid, consistency: Consistency) -> Option<RelStats> {
+        self.read(consistency, rel, |p| &mut p.seen_relations, |d| &d.relations)
+    }
+
+    pub fn function(&self, function: Oid, consistency: Consistency) -> Option<FunctionStats> {
+        self.read(consistency, function, |p| &mut p.seen_functions, |d| &d.functions)
+    }
+
+    /// The counts of this transaction alone: `[scans, returned, fetched, inserted, updated, deleted, hot updated, new-page updated]`.
+    pub fn xact_relation(&self, rel: Oid) -> [i64; 8] {
+        let pending = lock(&self.pending);
+        let mut out = [0; 8];
+        if let Some(c) = pending.reads.get(&rel) {
+            [out[0], out[1], out[2], out[6], out[7]] = c.load();
+        }
+        if let Some(p) = pending.changes.get(&rel) {
+            let Aborted { inserted, updated, deleted } = p.aborted;
+            (out[3], out[4], out[5]) = (inserted, updated, deleted);
+            for (_, c) in &p.levels {
+                out[3] += c.inserted;
+                out[4] += c.updated;
+                out[5] += c.deleted;
+            }
+        }
+        out
+    }
+
+    pub fn xact_function(&self, function: Oid) -> Option<FunctionStats> {
+        lock(&self.pending).functions.get(&function).copied()
+    }
+
+    /// Whether the store holds statistics of the object.
+    pub fn exists(&self, function: bool, oid: Oid) -> bool {
+        let data = lock(&self.store.data);
+        if function {
+            data.functions.contains_key(&(self.scope, oid))
+        } else {
+            data.relations.contains_key(&(self.scope, oid))
+        }
+    }
+
+    pub fn snapshot_time(&self) -> Option<i64> {
+        lock(&self.pending).snapshot.as_ref().map(|(at, _)| *at)
+    }
+
+    /// `pg_stat_clear_snapshot()`.
+    pub fn clear_snapshot(&self) {
+        let mut pending = lock(&self.pending);
+        pending.seen_relations.clear();
+        pending.seen_functions.clear();
+        pending.snapshot = None;
+    }
+
+    /// `pg_stat_reset()`: everything this database counted starts again at zero.
+    pub fn reset(&self) {
+        let mut data = lock(&self.store.data);
+        data.relations.iter_mut().filter(|(k, _)| k.0 == self.scope).for_each(|(_, s)| *s = RelStats::default());
+        data.functions.iter_mut().filter(|(k, _)| k.0 == self.scope).for_each(|(_, s)| *s = FunctionStats::default());
+    }
+
+    /// `pg_stat_reset_single_table_counters` / `_function_counters`.
+    pub fn reset_one(&self, function: bool, oid: Oid) {
+        let mut data = lock(&self.store.data);
+        let key = (self.scope, oid);
+        if function {
+            data.functions.entry(key).and_modify(|s| *s = FunctionStats::default());
+        } else {
+            data.relations.entry(key).and_modify(|s| *s = RelStats::default());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rolled_back_and_truncated_changes_count_as_postgresql_does() {
+        let store = Arc::new(StatsStore::default());
+        let scope = (BranchId([1; 16]), 5);
+        let stats = TxnStats::new(Arc::clone(&store), scope);
+        let rel = 100;
+        stats.changed(0, rel, 2, 0, 0);
+        stats.truncated(0, rel);
+        stats.changed(0, rel, 1, 0, 0);
+        stats.changed(1, rel, 3, 1, 0);
+        stats.rollback_subxacts(1);
+        stats.finish(true);
+        let s = TxnStats::new(store, scope).relation(rel, Consistency::None).unwrap_or_default();
+        assert_eq!((s.tuples_inserted, s.tuples_updated, s.live_tuples, s.dead_tuples), (4, 1, 1, 0));
+    }
+}

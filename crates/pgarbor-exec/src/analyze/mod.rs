@@ -787,6 +787,19 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<(
             analyze_report(cx, database, schema, &rel.name, f64::from(rows), dead_rows, pages, started);
         }
     }
+    if let Some(stats) = cx.txn.stats() {
+        let elapsed = i64::try_from(started.elapsed().as_micros()).unwrap_or(i64::MAX);
+        let (live, dead) = (rows.round() as i64, i64::try_from(dead_rows).unwrap_or(i64::MAX));
+        if v.vacuum && v.process_main && !partitioned {
+            stats.vacuumed(oid, live, dead, elapsed);
+        }
+        if let Some(toast) = rel.toast.as_ref().filter(|_| v.vacuum && v.process_toast && !v.full) {
+            stats.vacuum_counted(toast.table, elapsed);
+        }
+        if v.analyze {
+            stats.analyzed(oid, live, dead, elapsed);
+        }
+    }
     Ok(())
 }
 

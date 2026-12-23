@@ -529,6 +529,11 @@ pub trait ExecTxn: KvWrite {
 
     // ---- internal subtransactions (amendment exec-10) ----------------------------------------
     /// Start an internal subtransaction (PL/pgSQL exception block); legal in implicit transactions.
+    /// The cumulative statistics, `None` for a view that keeps none.
+    fn stats(&self) -> Option<&pgarbor_common::relstats::TxnStats> {
+        None
+    }
+
     /// Returns the token for [`ExecTxn::subxact_release`] / [`ExecTxn::subxact_rollback`].
     fn subxact_begin(&mut self) -> Result<usize> {
         Err(PgError::unimplemented("EXE-06", "subtransactions in this transaction view"))
@@ -812,6 +817,10 @@ impl ExecTxn for TxnKv<'_> {
 
     fn announced_by_others(&self, key: &[u8]) -> Vec<(u64, std::sync::Arc<[u8]>)> {
         self.txn().announced_by_others(key)
+    }
+
+    fn stats(&self) -> Option<&pgarbor_common::relstats::TxnStats> {
+        Some(self.txn().stats())
     }
 
     fn writer_id(&self) -> (u64, u32) {

@@ -342,6 +342,8 @@ struct SeqScanSource {
     counter: u32,
     /// Rows rejected by `filter` (EXPLAIN ANALYZE `Rows Removed by Filter`).
     removed: u64,
+    /// Where the rows read are counted for the cumulative statistics.
+    reads: Option<std::sync::Arc<pgarbor_common::relstats::ScanCounter>>,
     /// The row ids read so far, when the scan also goes backwards.
     trail: Option<Trail<u64>>,
 }
@@ -409,6 +411,8 @@ impl RowSource for SeqScanSource {
         if !self.locked {
             lock_scan_relation(ex, self.relid, &self.table_name)?;
             self.locked = true;
+            self.reads = crate::stat_counts::reads(ex, self.td.oid);
+            crate::stat_counts::add(&self.reads, |c| &c.scans);
         }
         if let Some(sample) = &mut self.sample {
             sample.start(ex)?;
@@ -457,6 +461,7 @@ impl RowSource for SeqScanSource {
                     continue;
                 }
             }
+            crate::stat_counts::add(&self.reads, |c| &c.returned);
             if let Some(trail) = &mut self.trail {
                 trail.add(rowid);
             }
@@ -595,6 +600,7 @@ pub fn build_seq_scan(_node: &PlanNode, n: &SeqScan, b: &mut BuildCtx) -> Result
         done: false,
         counter: 0,
         removed: 0,
+        reads: None,
         trail: None,
     }))
 }
@@ -604,6 +610,8 @@ pub fn build_seq_scan(_node: &PlanNode, n: &SeqScan, b: &mut BuildCtx) -> Result
 // ---------------------------------------------------------------------------------------------
 
 struct IndexScanSource {
+    /// Where the index entries read and the rows fetched through them are counted.
+    reads: Option<std::sync::Arc<pgarbor_common::relstats::ScanCounter>>,
     /// The entries read so far, when the scan also goes backwards.
     trail: Option<Trail<Entry>>,
     /// Row id of the row returned last.
@@ -670,6 +678,8 @@ struct IndexScanSource {
 impl IndexScanSource {
     /// Evaluate the bounds (module docs) and reset the per-pass cursor.
     fn start(&mut self, ex: &mut Executor) -> Result<()> {
+        self.reads = crate::stat_counts::reads(ex, self.index_oid);
+        crate::stat_counts::add(&self.reads, |c| &c.scans);
         self.buf.clear();
         let td = Rc::clone(&self.td);
         let compared = td.index(self.index_oid).filter(|i| i.is_compared());
@@ -765,6 +775,7 @@ impl IndexScanSource {
         loop {
             let popped = if self.backward { self.buf.pop_back() } else { self.buf.pop_front() };
             if popped.is_some() {
+                crate::stat_counts::add(&self.reads, |c| &c.returned);
                 return Ok(popped);
             }
             if self.cur.is_some() && self.cur_done {
@@ -866,6 +877,7 @@ impl IndexScanSource {
                     }
                     ex.push_system_columns(&mut row, self.td.oid, &version, &self.system)?;
                     crate::toast::add_stored_forms(ex, &mut row, &self.td, rowid, &self.system)?;
+                    crate::stat_counts::add(&self.reads, |c| &c.fetched);
                     row
                 }
                 None => return Ok(None), // stale index entry
@@ -1127,6 +1139,7 @@ fn index_scan_source(n: &IndexScan, b: &mut BuildCtx) -> Result<IndexScanSource>
         .map(|k| KeyColumn { ty: k.ty, desc: k.descending, nulls_first: k.nulls_first, collation: k.collation })
         .collect();
     Ok(IndexScanSource {
+        reads: None,
         trail: None,
         last: None,
         relid: n.table.oid,

@@ -109,6 +109,7 @@ pub struct Engine {
     pub(crate) locks: LockManager,
     pub(crate) announcements: crate::announce::Announcements,
     pub(crate) storage_changes: crate::later::StorageChanges,
+    pub(crate) stats: Arc<pgarbor_common::relstats::StatsStore>,
     /// See [`crate::txn::Txn::mark_dead_entries`].
     pub(crate) dead_entry_marks: std::sync::Mutex<std::collections::HashMap<(BranchId, Oid, Oid), u64>>,
     pub(crate) exported: crate::exported::ExportedSnapshots,
@@ -142,6 +143,7 @@ impl Engine {
             locks: LockManager::new(),
             announcements: Default::default(),
             storage_changes: Default::default(),
+            stats: Default::default(),
             dead_entry_marks: Default::default(),
             exported: Default::default(),
             sessions: SessionRegistry::new(),

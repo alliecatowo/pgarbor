@@ -31,6 +31,7 @@ pub mod introspect;
 pub mod mcv;
 pub mod privs;
 pub mod server_files;
+pub(crate) mod stats;
 pub mod session_fns;
 pub mod text_search;
 pub mod visible;
@@ -59,6 +60,7 @@ pub fn handles(proc: &BuiltinProc) -> bool {
         || text_search::NAMES.contains(&proc.name)
         || mcv::NAMES.contains(&proc.name)
         || server_files::NAMES.contains(&proc.name)
+        || stats::NAMES.contains(&proc.name)
 }
 
 /// True if `proc` is set-returning and implemented here (then use [`call_set`]).
@@ -80,6 +82,8 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
         session_fns::call(ctx, proc, args)
     } else if text_search::NAMES.contains(&proc.name) {
         text_search::call(ctx, proc, args)
+    } else if stats::NAMES.contains(&proc.name) {
+        stats::call(ctx, proc, args)
     } else if server_files::NAMES.contains(&proc.name) {
         server_files::call(ctx, proc, args)
     } else {

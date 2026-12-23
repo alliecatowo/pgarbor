@@ -206,12 +206,14 @@ pub(crate) fn call_checked_function(
         // The engine follows the language's handler (a CREATE LANGUAGE one may run PL/pgSQL).
         let engine = cx.se.env.snapshot().language(f.language).map(|l| l.engine());
         let out = match engine {
-            Some(LanguageEngine::Sql) => {
+            Some(LanguageEngine::Sql) => crate::stat_counts::call(cx, f.oid, false, |cx| {
                 // Arguments that conflict give the body no collation.
                 let collation = if collation == pgarbor_types::oids::INDETERMINATE_COLLATION { 0 } else { collation };
                 call_sql_function(cx, &f, &args, &arg_types, result_type, collation, want_set, const_args)
-            }
-            Some(LanguageEngine::PlPgSql) => crate::plpgsql::call_function(cx, &f, args, arg_types, result_type),
+            }),
+            Some(LanguageEngine::PlPgSql) => crate::stat_counts::call(cx, f.oid, true, |cx| {
+                crate::plpgsql::call_function(cx, &f, args, arg_types, result_type)
+            }),
             Some(LanguageEngine::Internal) => {
                 crate::internal_fn::call(cx, &f, &args, &arg_types, result_type, want_set, collation)
             }

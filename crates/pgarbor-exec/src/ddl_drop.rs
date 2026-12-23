@@ -268,6 +268,10 @@ pub fn exec_truncate(cx: &mut ExecContext, t: &BoundTruncate) -> Result<ExecResu
     // 4. Delete every heap row and every index entry through the transaction view (ROLLBACK restores).
     truncate_storage(cx, snap, &rels)?;
     for &oid in &rels {
+        let (_, subxact) = cx.txn.writer_id();
+        if let Some(stats) = cx.txn.stats() {
+            stats.truncated(subxact, oid);
+        }
         crate::triggers::queue_after_statement(cx, oid, TriggerEvent::Truncate, &[])?;
     }
     crate::after::finish_query(cx)?;

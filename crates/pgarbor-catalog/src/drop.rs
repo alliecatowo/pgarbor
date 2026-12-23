@@ -583,6 +583,7 @@ impl<'a> CatalogTxn<'a> {
                         self.remove(ObjKind::Ext, a.oid)?;
                     }
                     self.clear_descriptions(class_oid::PG_PROC, a.oid)?;
+                    self.follow_up(FollowUp::DropStats { function: true, oid: a.oid });
                     true
                 }
                 ObjClass::Namespace => {
@@ -688,6 +689,7 @@ impl<'a> CatalogTxn<'a> {
             }
             if matches!(kind, RelKind::Table | RelKind::MatView) {
                 self.follow_up(FollowUp::DropRelationData { relation: oid });
+            self.follow_up(FollowUp::DropStats { function: false, oid });
             }
             for ty in [rowtype, array] {
                 if ty != 0 {
@@ -698,6 +700,7 @@ impl<'a> CatalogTxn<'a> {
             self.remove(ObjKind::Index, oid)?;
             self.forget_index_stats(table, oid)?;
             self.follow_up(FollowUp::DropRelationData { relation: oid });
+            self.follow_up(FollowUp::DropStats { function: false, oid });
         } else if self.data.sequences.contains_key(&oid) {
             self.remove(ObjKind::Sequence, oid)?;
             self.follow_up(FollowUp::DropSequenceState { sequence: oid });
