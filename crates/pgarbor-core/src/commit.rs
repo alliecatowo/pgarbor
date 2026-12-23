@@ -22,7 +22,7 @@
 //! 5. AFTER durability: `engine.sequences().invalidate_keys(branch, db, overlay space-2 keys)`
 //!    (DROP SEQUENCE / ALTER SEQUENCE committed), then `release_all()` — releasing key locks only
 //!    now guarantees a woken waiter's fresh head already contains our commit.
-//! 6. Session activity: `xact_start_ms = None`, `txn = None`, `backend_xid = None`.
+//! 6. Session activity: `xact_start_us = None`, `txn = None`, `backend_xid = None`.
 //! 7. `Ok(Committed{seq: Some(seq)})`.
 //!
 //! Group commit / fsync batching is out of scope for v1 (2 fsyncs per writing commit).
@@ -62,7 +62,7 @@ impl Txn {
     /// Clear the session activity fields owned by the transaction.
     fn clear_activity(&self) {
         self.session.update_activity(|a| {
-            a.xact_start_ms = None;
+            a.xact_start_us = None;
             a.txn = None;
             a.backend_xid = None;
             a.xid_commit_seq = None;

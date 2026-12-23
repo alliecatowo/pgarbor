@@ -62,6 +62,7 @@ pub mod error;
 pub mod error_fields;
 pub mod extended;
 pub mod framing;
+mod function_call;
 pub mod frontend;
 pub mod limits;
 pub mod listener;

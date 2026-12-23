@@ -185,11 +185,17 @@ pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
 pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
     let info = routine_info(ctx, ty)?;
     match info.receive {
+        "pg_snapshot_recv" | "txid_snapshot_recv" => crate::txid_snapshot::recv(buf),
         "jsonpath_recv" => crate::jsonpath::funcs::recv(ctx.codec(), buf),
         "bit_recv" | "varbit_recv" => bit_recv(ty, buf),
         "tidrecv" => crate::tid::recv(buf),
         "cash_recv" => money_recv(buf),
+        // Both start with a four-byte count.
+        "tsvectorrecv" | "tsqueryrecv" if buf.len() < 4 => {
+            Err(PgError::new(SqlState::PROTOCOL_VIOLATION, "insufficient data left in message"))
+        }
         "tsvectorrecv" => {
+            pg_io::fixed::<4>(buf.get(..4).unwrap_or(buf))?;
             let vector = TsVector::recv(buf).ok_or_else(|| pg_io::invalid_binary(""))?;
             // No text form has one, so the value could not be read back.
             if vector.lexemes().iter().any(|l| l.word.is_empty()) {
@@ -197,21 +203,25 @@ pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
             }
             Ok(Datum::TsVector(Box::new(vector)))
         }
-        "tsqueryrecv" => TsQuery::recv(buf)
-            .map(|q| Datum::TsQuery(Box::new(q)))
-            .ok_or_else(|| pg_io::invalid_binary("")),
+        "tsqueryrecv" => {
+            // No nodes at all has no root operand, which PostgreSQL's operand search refuses.
+            if pg_io::fixed::<4>(buf.get(..4).unwrap_or(buf))? == [0; 4] {
+                return Err(PgError::internal("malformed tsquery: operand not found"));
+            }
+            TsQuery::recv(buf).map(|q| Datum::TsQuery(Box::new(q))).ok_or_else(|| pg_io::invalid_binary(""))
+        }
         "point_recv" | "line_recv" | "lseg_recv" | "box_recv" | "path_recv" | "poly_recv" | "circle_recv" => {
             geometry::recv(ty, buf)
         }
         "inet_recv" => network::inet_recv(buf, false),
         "cidr_recv" => network::inet_recv(buf, true),
         "macaddr_recv" => {
-            buf.try_into().map(Datum::MacAddr).map_err(|_| pg_io::invalid_binary(""))
+            pg_io::bytes(buf).map(Datum::MacAddr)
         }
         "macaddr8_recv" => match *buf {
             // Six bytes are accepted and widened, as for text input.
             [a, b, c, d, e, f] => Ok(Datum::MacAddr8([a, b, c, 0xff, 0xfe, d, e, f])),
-            _ => buf.try_into().map(Datum::MacAddr8).map_err(|_| pg_io::invalid_binary("")),
+            _ => pg_io::bytes(buf).map(Datum::MacAddr8),
         },
         "-" => Err(no_binary_function(&type_name(ctx, ty), true)),
         _ if info.typtype == PSEUDO_TYPTYPE => Err(pseudo_error(&type_name(ctx, ty), "accept")),
@@ -226,6 +236,7 @@ pub fn send(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
         "jsonpath_send" => crate::jsonpath::funcs::send(ctx.codec(), d),
         "bit_send" | "varbit_send" => bit_send(d),
         "tidsend" => crate::tid::send(d),
+        "pg_snapshot_send" | "txid_snapshot_send" => crate::txid_snapshot::send(d),
         "cash_send" => money_send(d),
         "tsvectorsend" => match d {
             Datum::TsVector(v) => Ok(v.send()),
@@ -264,6 +275,7 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
         return Some(found);
     }
     let function: ScalarFn = match proc.prosrc {
+        "record_out" => |args, ctx| pg_io::output(&ctx.io_ctx(), TypeId::new(oids::RECORD, -1), &args[0]).map(Datum::Text),
         "biteq" => |args, _| bit_compare(args, |o| o.is_eq()),
         "bitne" => |args, _| bit_compare(args, |o| o.is_ne()),
         "bitlt" => |args, _| bit_compare(args, |o| o.is_lt()),
@@ -371,7 +383,14 @@ fn bit_recv(ty: TypeId, buf: &[u8]) -> Result<Datum> {
     let (header, packed) = buf.split_first_chunk::<4>().ok_or_else(|| {
         PgError::new(SqlState::PROTOCOL_VIOLATION, "insufficient data left in message")
     })?;
-    let len = u32::try_from(i32::from_be_bytes(*header)).map_err(|_| pg_io::invalid_binary(""))?;
+    // PG's VARBITMAXLEN is the last multiple of 8 an int32 holds.
+    let len = u32::try_from(i32::from_be_bytes(*header))
+        .ok()
+        .filter(|len| *len <= (i32::MAX as u32) / 8 * 8)
+        .ok_or_else(|| {
+            let message = "invalid length in external bit string";
+            PgError::new(SqlState::INVALID_BINARY_REPRESENTATION, message)
+        })?;
     let expected = (len as usize).div_ceil(8);
     if packed.len() < expected {
         return Err(PgError::new(SqlState::PROTOCOL_VIOLATION, "insufficient data left in message"));

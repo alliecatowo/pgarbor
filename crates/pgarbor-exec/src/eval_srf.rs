@@ -105,6 +105,13 @@ pub fn open_srf_desc(
         FuncImpl::Set(_) => {
             // The iterator is 'static: the FuncCtx only lives for the duration of `call_set`.
             let it = eval_call::with_collated_ctx(&*ex.cx, call.input_collation, &arg_types, result_type, |fctx| handle.call_set(&args, fctx))?;
+            if eval_call::is_populate_record(proc.name) {
+                let rows = it.collect::<Result<Vec<_>>>()?;
+                for row in &rows {
+                    eval_call::check_populated_record(ex, result_type, row)?;
+                }
+                return Ok(values_iter(rows));
+            }
             Ok(it)
         }
         FuncImpl::External => {

@@ -282,7 +282,16 @@ pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
             continue;
         }
         let bytes = r.take(itemlen as usize)?;
-        values[i] = io::recv(ctx, f.type_id, bytes)?;
+        values[i] = io::recv(ctx, f.type_id, bytes).map_err(|e| {
+            if !io::is_unread_binary(&e) {
+                return e;
+            }
+            let message = format!("improper binary format in record column {}", i + 1);
+            PgError::new(SqlState::INVALID_BINARY_REPRESENTATION, message)
+        })?;
+    }
+    if r.remaining() > 0 {
+        return Err(io::invalid_binary(""));
     }
     Ok(Datum::Record(values))
 }

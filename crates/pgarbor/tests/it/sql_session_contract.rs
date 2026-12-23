@@ -519,3 +519,31 @@ fn a_cursor_over_a_sample_scan_is_scrollable_only_with_scroll() {
         s.simple_query("ROLLBACK").expect("rollback");
     }
 }
+
+#[test]
+fn simple_query_destroys_the_unnamed_prepared_statement() {
+    let db = Database::in_memory().expect("create");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    s.parse("", "select 1", &[]).expect("parse");
+    s.sync().expect("sync");
+    s.simple_query("select 2").expect("query");
+    let error = s.bind("", "", &[], &[], &[]).expect_err("the statement is gone");
+    assert_eq!(error.message, "unnamed prepared statement does not exist");
+}
+
+#[test]
+fn sql_fetch_reads_a_protocol_portal() {
+    let db = Database::in_memory().expect("create");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    s.simple_query("begin").expect("begin");
+    s.parse("", "select * from generate_series(1, 5)", &[]).expect("parse");
+    s.bind("p", "", &[], &[], &[]).expect("bind");
+    s.execute("p", 2).expect("execute");
+    let out = s.simple_query("fetch 2 from p").expect("fetch");
+    match &out[0].result {
+        StatementResult::Rows { rows, .. } => assert_eq!(rows, &[vec![Datum::Int4(3)], vec![Datum::Int4(4)]]),
+        other => panic!("expected rows, got {other:?}"),
+    }
+    let error = s.simple_query("fetch backward 1 from p").expect_err("forward only");
+    assert_eq!(error.message, "cursor can only scan forward");
+}

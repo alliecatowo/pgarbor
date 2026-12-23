@@ -142,6 +142,14 @@ fn status_for(tag: &str) -> PortalStatus {
     }
 }
 
+/// The command tag of a run that returns no rows: a trailing row count becomes 0.
+fn no_rows_tag(tag: &str) -> String {
+    match tag.rsplit_once(' ') {
+        Some((command, count)) if count.parse::<u64>().is_ok() => format!("{command} 0"),
+        _ => tag.to_string(),
+    }
+}
+
 /// Command name used in 25006 read-only errors for a streamed plan (`PG CommandCounterIncrement` style
 /// names as the executor prints them).
 fn plan_command(kind: PlanKind) -> &'static str {
@@ -266,12 +274,7 @@ impl Session {
             return Err(PgError::new(SqlState(*b"42P03"), format!("cursor \"{portal_name}\" already exists")));
         }
         if self.prepared.get(stmt_name).is_none() {
-            let msg = if stmt_name.is_empty() {
-                "unnamed prepared statement does not exist".to_string()
-            } else {
-                format!("prepared statement \"{stmt_name}\" does not exist")
-            };
-            return Err(PgError::new(SqlState::INVALID_SQL_STATEMENT_NAME, msg));
+            return Err(crate::prepared::missing_statement(stmt_name));
         }
         // Revalidate against catalog changes (Bind plans against the current catalog).
         let ps = self.ensure_current(stmt_name)?;
@@ -291,8 +294,10 @@ impl Session {
             Some(SimpleStatement::Read { name, moving: false, .. }) => self.cursor_columns(name)?,
             _ => ps.columns.clone(),
         };
-        let ncols = columns.as_ref().map_or(0, |c| c.len());
-        column_formats(ncols, &result_formats)?;
+        // A statement that returns no rows ignores the result formats (PG `PortalSetResultFormat`).
+        if let Some(columns) = columns.as_ref() {
+            column_formats(columns.len(), &result_formats)?;
+        }
         let plan = self.plan_for(&ps, &params.values)?;
         // Parse's tree is kept: the lexing settings may differ by the time of Execute.
         let raw = match (&plan, &ps.bound) {
@@ -417,10 +422,18 @@ impl Session {
         let limit: Option<usize> = if max_rows == 0 { None } else { Some(max_rows as usize) };
         let notices: Vec<PgError> = std::mem::take(&mut self.pending_notices);
         match state {
-            PortalState::Done { tag } => Ok((
-                PortalState::Done { tag: tag.clone() },
-                portal_output(Vec::new(), status_for(&tag), notices, Vec::new()),
-            )),
+            // PG `PortalRun`: only a portal that returns rows can be run again, finding none left;
+            // any other finished command is done for good (an empty query answers as before).
+            PortalState::Done { tag } => {
+                if portal.columns.is_none() && !tag.is_empty() {
+                    return Err(PgError::new(
+                        SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                        format!("portal \"{}\" cannot be run", portal.name),
+                    ));
+                }
+                let output = portal_output(Vec::new(), status_for(&no_rows_tag(&tag)), notices, Vec::new());
+                Ok((PortalState::Done { tag }, output))
+            }
             PortalState::Buffered { rows, tag } => self.serve_buffered(portal, rows, tag, limit, notices, Vec::new()),
             PortalState::Streaming(stream) => self.fetch_stream(portal, stream, limit, notices, Vec::new()),
             PortalState::Ready => match (portal.plan.as_ref(), portal.statement.as_ref()) {
@@ -501,6 +514,81 @@ impl Session {
             self.portals.insert(portal);
         }
         Ok((rows, done))
+    }
+
+    /// SQL `FETCH` / `MOVE` on a portal that a Bind message opened. It shares the position with
+    /// Execute and, like any portal declared without SCROLL, only goes forward.
+    fn read_protocol_portal(&mut self, name: &str, direction: Direction, moving: bool) -> Result<StatementResult> {
+        let backward = || {
+            PgError::new(SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE, "cursor can only scan forward")
+                .with_hint("Declare it with SCROLL option to enable backward scan.")
+        };
+        let on_row = self.portals.get(name).is_some_and(|p| {
+            matches!(p.state, PortalState::Streaming(_) | PortalState::Buffered { .. })
+        });
+        // Rows to step over, then rows to return (`None`: all of them).
+        let (skip, take) = match direction {
+            Direction::Scan(0) | Direction::Relative(0) if !on_row => (0, Some(0)),
+            Direction::Scan(n) if n > 0 => (0, (n < i64::MAX).then_some(n as usize)),
+            Direction::Relative(n) if n > 0 => (n as usize - 1, Some(1)),
+            _ => return Err(backward()),
+        };
+        let mut portal = self.portals.remove(name).ok_or_else(|| PgError::internal("the portal is gone"))?;
+        let read = self.pull_portal(&mut portal, skip, take);
+        let columns = portal.columns.clone().unwrap_or_default();
+        self.portals.insert(portal);
+        let rows = read?;
+        Ok(if moving {
+            StatementResult::Command { tag: format!("MOVE {}", rows.len()) }
+        } else {
+            let tag = format!("FETCH {}", rows.len());
+            StatementResult::Rows { columns, rows, tag }
+        })
+    }
+
+    /// The next `take` rows of `portal` after `skip` others, as values.
+    fn pull_portal(&mut self, portal: &mut Portal, skip: usize, take: Option<usize>) -> Result<Vec<Row>> {
+        let wanted = take.map(|n| n.saturating_add(skip));
+        if wanted == Some(0) {
+            return Ok(Vec::new());
+        }
+        let mut rows = match std::mem::replace(&mut portal.state, PortalState::Done { tag: "SELECT 0".into() }) {
+            PortalState::Done { tag } => {
+                portal.state = PortalState::Done { tag };
+                Vec::new()
+            }
+            PortalState::Buffered { mut rows, tag } => {
+                let n = wanted.map_or(rows.len(), |n| n.min(rows.len()));
+                let chunk: Vec<Row> = rows.drain(..n).collect();
+                portal.state = PortalState::Buffered { rows, tag };
+                chunk
+            }
+            state => {
+                let mut notices = Vec::new();
+                let mut stream = match state {
+                    PortalState::Streaming(stream) => stream,
+                    _ => match (portal.plan.clone(), portal.statement.as_ref()) {
+                        (Some(plan), Some(BoundStatement::Query(_))) => {
+                            self.open_stream(portal, &plan, true, &mut notices)?
+                        }
+                        _ => {
+                            return Err(PgError::unimplemented(
+                                "PROTO-04",
+                                "FETCH from a protocol portal that is not a query",
+                            ))
+                        }
+                    },
+                };
+                let rows = self.pull_stream(portal, &mut stream, wanted, &mut notices)?;
+                self.pending_notices.append(&mut notices);
+                if !stream.is_done() {
+                    portal.state = PortalState::Streaming(stream);
+                }
+                rows
+            }
+        };
+        rows.drain(..skip.min(rows.len()));
+        Ok(rows)
     }
 
     /// Pull up to `limit` rows from a running plan (PG `PortalRunSelect`: the portal is at its end only
@@ -610,7 +698,10 @@ impl Session {
             Some(c) => c.as_slice(),
             None => &[],
         };
-        let formats = column_formats(columns.len(), &portal.result_formats)?;
+        let formats = match portal.columns {
+            Some(_) => column_formats(columns.len(), &portal.result_formats)?,
+            None => Vec::new(),
+        };
         let cfg = guc_derive::io_config(&self.guc)?;
         let ctx = self.io_ctx(&cfg);
         rows.iter().map(|row| encode_row_with(&ctx, columns, &formats, row)).collect()
@@ -736,7 +827,7 @@ struct SqlCursor {
     depth: Option<usize>,
     // `pg_cursors` columns: the DECLARE text as sent, and the query start (unix ms).
     statement: String,
-    creation_ms: u64,
+    creation_us: u64,
     /// The rows `WHERE CURRENT OF` means; follows `position` and `depth`.
     place: std::rc::Rc<pgarbor_exec::cursors::CursorPlace>,
     /// What the cursor has still to read, when its query locks rows.
@@ -756,7 +847,7 @@ impl PortalStore {
             is_holdable: c.hold,
             is_binary: c.binary,
             is_scrollable: c.scroll,
-            creation_time: crate::engine_info::unix_ms_to_timestamptz(c.creation_ms),
+            creation_time: crate::engine_info::unix_us_to_timestamptz(c.creation_us),
         }).collect();
         rows.sort_by(|a, b| a.name.cmp(&b.name));
         rows
@@ -927,6 +1018,9 @@ impl Session {
         if let Some(cursor) = self.portals.cursors.get(name) {
             return Ok(Some(cursor.columns.clone()));
         }
+        if let Some(portal) = self.portals.get(name) {
+            return Ok(portal.columns.clone());
+        }
         let Some(txn_id) = self.txn.as_ref().map(|t| t.id().0) else { return Ok(None) };
         let pid = self.handle.id().0;
         if !pgarbor_exec::cursors::exists(pid, txn_id, name) {
@@ -987,13 +1081,14 @@ impl Session {
                     columns, rows, position: 0, hold: *hold, scroll: scroll.unwrap_or(self.cursor_backward), binary: *binary,
                     depth: Some(self.portals.cursor_savepoints.len()),
                     statement: shared.query,
-                    creation_ms: shared.query_start_ms.unwrap_or(0),
+                    creation_us: shared.query_start_us.unwrap_or(0),
                 });
                 output.result = StatementResult::Command { tag: "DECLARE CURSOR".into() };
                 return Ok(output);
             }
             SimpleStatement::Read { name, direction, moving } => {
                 self.advance_cursor(name, *direction)?;
+                let protocol = self.portals.contains(name);
                 match self.portals.cursors.get_mut(name) {
                     Some(cursor) => {
                         if cursor.binary { result_formats = vec![FormatCode::Binary]; }
@@ -1001,11 +1096,12 @@ impl Session {
                         cursor.place.cur.set(usize::try_from(cursor.position).unwrap_or(0));
                         read?
                     }
+                    None if protocol => self.read_protocol_portal(name, *direction, *moving)?,
                     None => self.read_procedural_cursor(name, *direction, *moving)?,
                 }
             }
             SimpleStatement::Close(Some(name)) => {
-                if self.portals.cursors.remove(name).is_none() {
+                if self.portals.cursors.remove(name).is_none() && self.portals.remove(name).is_none() {
                     let closed = match self.txn.as_ref() {
                         Some(t) => pgarbor_exec::cursors::close(self.handle.id().0, t.id().0, name)?,
                         None => false,
@@ -1048,7 +1144,7 @@ mod sql_cursor_rows_tests {
                 binary: false,
                 depth: Some(0),
                 statement: format!("DECLARE {name} CURSOR FOR SELECT 1"),
-                creation_ms: 946_684_800_000,
+                creation_us: 946_684_800_000_000,
             });
         }
         let rows = store.cursor_rows();

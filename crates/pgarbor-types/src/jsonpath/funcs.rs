@@ -14,7 +14,7 @@ use std::borrow::Cow;
 /// `jsonpath_recv`: a version byte (1) followed by the text form.
 pub fn recv(codec: TextCodec, buf: &[u8]) -> Result<Datum> {
     let Some((&version, text)) = buf.split_first() else {
-        return Err(PgError::new(SqlState::PROTOCOL_VIOLATION, "no data left in message"));
+        return Err(PgError::new(SqlState::PROTOCOL_VIOLATION, "insufficient data left in message"));
     };
     if version != 1 {
         return Err(PgError::internal(format!("unsupported jsonpath version number: {version}")));

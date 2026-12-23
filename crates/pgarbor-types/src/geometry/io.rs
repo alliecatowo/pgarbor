@@ -333,7 +333,8 @@ impl Binary<'_> {
 
     fn points(&mut self, type_name: &str) -> Result<Vec<Point>> {
         let n = i32::from_be_bytes(self.take()?);
-        if n <= 0 || n as usize > self.buf.len() / 16 {
+        // PG rejects only a count too large to allocate; a short message is found while reading.
+        if n <= 0 || n >= i32::MAX / 16 {
             return Err(PgError::new(
                 SqlState::INVALID_BINARY_REPRESENTATION,
                 format!("invalid number of points in external \"{type_name}\" value"),
@@ -362,6 +363,9 @@ pub fn recv(ty: TypeId, buf: &[u8]) -> Result<Datum> {
             Geo::Line { a, b, c }
         }
         oids::PATH => {
+            if input.buf.is_empty() {
+                return Err(PgError::new(SqlState::PROTOCOL_VIOLATION, "no data left in message"));
+            }
             let closed = input.take::<1>()? != [0];
             Geo::Path { closed, points: input.points(name)? }
         }

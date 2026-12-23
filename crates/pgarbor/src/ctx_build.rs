@@ -29,7 +29,7 @@
 //!   descriptor).
 //! * [`Session::txn_timestamp`]/[`Session::statement_timestamp`]: timestamptz microseconds since
 //!   2000-01-01 UTC: transaction start = captured when the core transaction starts (store it in the
-//!   `Session`... derive from `Txn`'s start time `started_unix_ms` via activity `xact_start_ms`);
+//!   `Session`... derive from `Txn`'s start time `started_unix_us` via activity `xact_start_us`);
 //!   statement = now at statement start. (`now()` must be stable inside a transaction.)
 use pgarbor_sql::printer::SqlPrinter;
 use pgarbor_common::time::{SystemTime, UNIX_EPOCH};
@@ -213,8 +213,8 @@ impl Session {
         self.handle
             .shared()
             .activity()
-            .xact_start_ms
-            .map(|ms| (ms as i64) * 1000 - PG_EPOCH_OFFSET_US)
+            .xact_start_us
+            .map(|us| (us as i64) - PG_EPOCH_OFFSET_US)
             .unwrap_or(0)
     }
 
@@ -224,8 +224,8 @@ impl Session {
             .handle
             .shared()
             .activity()
-            .query_start_ms
-            .map(|ms| (ms as i64) * 1000 - PG_EPOCH_OFFSET_US)
+            .query_start_us
+            .map(|us| (us as i64) - PG_EPOCH_OFFSET_US)
             .filter(|&ts| ts >= self.txn_timestamp());
         match started {
             Some(ts) => Ok(ts),
