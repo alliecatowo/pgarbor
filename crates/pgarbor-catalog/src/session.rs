@@ -103,6 +103,17 @@ pub struct LockRow {
 }
 
 /// One `pg_prepared_statements` row (this session's prepared statements, SQL-level and protocol-level).
+/// One row of `pg_prepared_xacts`.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct PreparedXactRow {
+    pub transaction: u64,
+    pub gid: String,
+    /// timestamptz: microseconds since 2000-01-01.
+    pub prepared: i64,
+    pub owner: Oid,
+    pub database: Oid,
+}
+
 // CONTRACT
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct PreparedStatementRow {
@@ -230,6 +241,10 @@ pub trait SessionInfo {
     fn branch_admin(&self, op: BranchOp, role: &str) -> Result<()> {
         let _ = (op, role);
         Err(PgError::new(pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED, "branches cannot be changed in this session"))
+    }
+    /// The prepared transactions of the branch (two-phase commit).
+    fn prepared_xacts(&self) -> Result<Vec<PreparedXactRow>> {
+        Ok(Vec::new())
     }
     /// This session's prepared statements.
     fn prepared_statements(&self) -> Result<Vec<PreparedStatementRow>> {

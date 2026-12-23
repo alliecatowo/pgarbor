@@ -202,6 +202,47 @@ pub fn store_next_xid(dir: &mut dyn KvWrite, next: u64) -> Result<()> {
     dir.put(&keys::meta_key(meta::META_NEXT_XID), &next.to_le_bytes())
 }
 
+/// Key prefix of the transactions of two-phase commit that are prepared and not yet resolved. A value
+/// starts with a format byte, the branch id and the database of the transaction.
+const PREPARED: &str = "prepared:";
+
+/// Every prepared transaction as `(gid, record)`, in gid order.
+pub fn prepared_records(dir: &dyn KvRead) -> Result<Vec<(String, Vec<u8>)>> {
+    let prefix = keys::meta_key(PREPARED);
+    let mut out = Vec::new();
+    for entry in dir.scan(std::ops::Bound::Included(&prefix), std::ops::Bound::Unbounded)? {
+        let (key, value) = entry?;
+        let Some(gid) = key.strip_prefix(prefix.as_slice()) else { break };
+        let gid = String::from_utf8(gid.to_vec())
+            .map_err(|_| PgError::corruption("invalid identifier of a prepared transaction"))?;
+        out.push((gid, value.to_vec()));
+    }
+    Ok(out)
+}
+
+pub fn store_prepared(dir: &mut dyn KvWrite, gid: &str, record: &[u8]) -> Result<()> {
+    dir.put(&keys::meta_key(&format!("{PREPARED}{gid}")), record)
+}
+
+pub fn remove_prepared(dir: &mut dyn KvWrite, gid: &str) -> Result<()> {
+    dir.delete(&keys::meta_key(&format!("{PREPARED}{gid}")))?;
+    Ok(())
+}
+
+/// Refuse to delete or move a branch that a prepared transaction has still to commit into.
+pub fn require_no_prepared(dir: &dyn KvRead, branch: &BranchId, name: &str) -> Result<()> {
+    let count = prepared_records(dir)?.iter().filter(|(_, r)| r.get(1..17) == Some(&branch.0[..])).count();
+    if count == 0 {
+        return Ok(());
+    }
+    let detail = match count {
+        1 => "There is 1 prepared transaction using the branch.".to_string(),
+        n => format!("There are {n} prepared transactions using the branch."),
+    };
+    Err(PgError::new(pgarbor_common::SqlState(*b"55006"), format!("branch \"{name}\" is being used by prepared transactions"))
+        .with_detail(detail))
+}
+
 /// Write `Morigin`.
 pub fn store_origin(dir: &mut dyn KvWrite, origin: &ExportOrigin) -> Result<()> {
     dir.put(&keys::meta_key(meta::META_ORIGIN), &origin.to_json())

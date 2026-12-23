@@ -68,6 +68,10 @@ pub trait ExecTxn: KvWrite {
     fn was_rolled_back(&self, _id: u64) -> bool {
         false
     }
+    /// Whether another transaction, a prepared one too, is running under the id `id`.
+    fn is_running_xid(&self, _id: u64) -> bool {
+        false
+    }
     /// `(xmin, xmax, running ids)` of the current snapshot (`pg_current_snapshot`).
     fn xid_snapshot(&self) -> (u64, u64, Vec<u64>) {
         (self.txn_id(), self.txn_id(), Vec::new())
@@ -623,6 +627,9 @@ impl ExecTxn for TxnKv<'_> {
     }
     fn was_rolled_back(&self, id: u64) -> bool {
         self.txn().was_rolled_back(id)
+    }
+    fn is_running_xid(&self, id: u64) -> bool {
+        self.txn().is_running_xid(id)
     }
     fn request_xid(&mut self) -> u64 {
         self.txn_mut().request_xid().0

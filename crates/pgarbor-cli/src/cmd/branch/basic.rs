@@ -186,7 +186,7 @@ pub fn delete(ctx: &mut Ctx, args: &BranchDeleteArgs) -> CliResult<Exit> {
 pub(crate) fn delete_on(ctx: &mut Ctx, db: &Database, args: &BranchDeleteArgs) -> CliResult<Exit> {
         let info = db.delete_branch(&args.name, args.force).map_err(|e| {
             let mut ce = CliError::from(e);
-            if ce.sqlstate.as_deref() == Some("55006") { ce.hint = Some("pass --force to end those sessions".into()); }
+            if ce.sqlstate.as_deref() == Some("55006") && !ce.message.ends_with("prepared transactions") { ce.hint = Some("pass --force to end those sessions".into()); }
             if ce.message.contains("cannot delete the default branch") { ce.exit = Exit::REFUSED; }
             ce
         })?;

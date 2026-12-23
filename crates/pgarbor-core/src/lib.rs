@@ -31,6 +31,7 @@ pub mod later;
 pub mod locks;
 pub mod options;
 pub mod overlay;
+pub mod twophase;
 pub mod rowmarks;
 pub mod savepoint;
 pub mod sequence;
