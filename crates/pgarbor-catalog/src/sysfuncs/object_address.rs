@@ -11,7 +11,7 @@ use super::info::{resolve_relation_text, OBJECT_TYPE_WORDS};
 use crate::ddl::ext_spec::QName;
 use crate::env::CatalogEnv;
 use crate::errors;
-use crate::model::{ObjClass, ObjectAddress, RelKind};
+use crate::model::{SYSTEM_COLUMNS, ObjClass, ObjectAddress, RelKind};
 
 /// Words of `pg_get_object_address` that name something PostgreSQL has no address for.
 const UNSUPPORTED_WORDS: &[&str] = &[
@@ -90,6 +90,9 @@ fn column(env: &CatalogEnv, names: &[String]) -> Result<(Oid, i16)> {
         .relation(oid)
         .and_then(|r| r.columns.iter().position(|c| !c.dropped && c.name == *column))
         .and_then(|at| i16::try_from(at + 1).ok());
+    // A relation with storage has the system columns too.
+    let system = env.snapshot().relation(oid).filter(|r| r.kind.has_storage());
+    let number = number.or_else(|| system.and_then(|_| SYSTEM_COLUMNS.iter().find(|(_, name)| name == column).map(|(n, _)| *n)));
     number.map(|n| (oid, n)).ok_or_else(|| {
         PgError::new(
             SqlState::UNDEFINED_COLUMN,
