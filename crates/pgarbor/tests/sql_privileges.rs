@@ -319,7 +319,7 @@ fn privileges_come_before_policies_and_maintenance_defers_no_trigger() {
         &mut s,
         "CREATE CONSTRAINT TRIGGER late AFTER INSERT ON log INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION noop()",
     );
-    execute(&mut s, "CREATE FUNCTION writes() RETURNS bool LANGUAGE sql AS 'INSERT INTO log VALUES (1); SELECT true'");
+    execute(&mut s, "CREATE FUNCTION writes() RETURNS bool LANGUAGE sql AS 'INSERT INTO public.log VALUES (1); SELECT true'");
     assert_eq!(
         error(&mut s, "CREATE MATERIALIZED VIEW m AS SELECT writes()"),
         ("42501".to_string(), "cannot fire deferred trigger within security-restricted operation".to_string())

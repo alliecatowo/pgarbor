@@ -656,9 +656,6 @@ pub fn bind_explain(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> 
         return Err(syntax_error_at(b, pos));
     }
     // EXPLAIN DECLARE explains the query of the cursor, as PG `ExplainOneUtility` does for DeclareCursorStmt.
-    // EXPLAIN CREATE MATERIALIZED VIEW explains the query the view would store (PG `ExplainOneQuery` on the
-    // CreateTableAsStmt); its target is not created, so the statement's own name is never looked up.
-    let matview = matches!(inner, Statement::CreateView(cv) if cv.materialized);
     let declared: Statement;
     let inner: &Statement = match inner {
         Statement::Declare { stmts } => match stmts.as_slice() {
@@ -668,10 +665,6 @@ pub fn bind_explain(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> 
             }
             _ => return Err(diag::unsupported_construct("DECLARE (cursors)", None)),
         },
-        Statement::CreateView(cv) if cv.materialized => {
-            declared = Statement::Query(cv.query.clone());
-            &declared
-        }
         other => other,
     };
     let mut explain_options = match options {
@@ -687,10 +680,6 @@ pub fn bind_explain(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> 
             o
         }
     };
-    if matview && explain_options.analyze {
-        // ANALYZE runs the statement, which would fill the view: not modeled yet.
-        return Err(diag::unsupported_construct("EXPLAIN ANALYZE of CREATE MATERIALIZED VIEW", None));
-    }
     let bound = if matches!(inner, Statement::Execute { .. }) {
         super::plhook::without_variables(b.src, || bind_execute(b, inner))?
     } else {
