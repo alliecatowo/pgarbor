@@ -81,4 +81,6 @@ fn a_registered_provider_stores_replaces_removes_and_forgets_labels() {
     let on_sequence = s.simple_query("SECURITY LABEL ON COLUMN sl_seq.last_value IS 'x'").unwrap_err();
     assert_eq!(on_sequence.message, "cannot set security label on relation \"sl_seq\"");
     assert_eq!(on_sequence.detail.as_deref(), Some("This operation is not supported for sequences."));
+    execute(&mut s, "ALTER TABLE sl_lab DROP COLUMN id");
+    assert_eq!(rows(&mut s, "SELECT label FROM pg_seclabel WHERE objoid = 'sl_lab'::regclass AND objsubid = 1"), Vec::<Vec<Datum>>::new());
 }
