@@ -19,5 +19,6 @@ resolved, and its database cannot be dropped or copied (55006). An export does n
 are unique across the file; `pg_prepared_xacts` lists those of the session's branch.
 
 ## Known gap
-Serializable read sets are not stored: after a restart, a serializable transaction that overlapped a
-prepared serializable one is not canceled for conflicts with what that one had read.
+The record of a serializable transaction holds its read ranges and written keys. After a restart it counts
+as having a conflict out, as in PostgreSQL, so a transaction that reads what it wrote is canceled. Searches of
+indexes without an order are stored as the index only: any later use of the index conflicts.

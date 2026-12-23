@@ -82,3 +82,27 @@ fn rollback_prepared_and_the_limits() {
     execute(&mut s, "INSERT INTO p VALUES (97, 1)");
     assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_prepared_xacts"), vec![vec![Datum::Int8(0)]]);
 }
+
+#[test]
+fn a_prepared_serializable_transaction_is_protected_after_a_crash() {
+    let vfs = FaultVfs::new(FaultPlan::none(1));
+    let db = Database::create(PATH, options(&vfs)).expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE d(id int PRIMARY KEY, oncall bool)");
+    execute(&mut s, "INSERT INTO d VALUES (1, true), (2, true)");
+    execute(&mut s, "BEGIN ISOLATION LEVEL SERIALIZABLE");
+    execute(&mut s, "SELECT count(*) FROM d WHERE oncall");
+    execute(&mut s, "UPDATE d SET oncall = false WHERE id = 1");
+    execute(&mut s, "PREPARE TRANSACTION 's1'");
+
+    let image = vfs.live_image().expect("image");
+    let vfs = FaultVfs::from_image(&image, FaultPlan::none(1));
+    let db = Database::open(PATH, options(&vfs)).expect("reopen");
+    let mut s = session(&db, "main");
+    execute(&mut s, "BEGIN ISOLATION LEVEL SERIALIZABLE");
+    // PG 18.6 recovers the transaction with a conflict out: reading what it wrote fails.
+    refused(&mut s, "SELECT count(*) FROM d WHERE oncall", b"40001");
+    execute(&mut s, "ROLLBACK");
+    execute(&mut s, "COMMIT PREPARED 's1'");
+    assert_eq!(rows(&mut s, "SELECT id FROM d WHERE oncall"), vec![vec![Datum::Int4(2)]]);
+}

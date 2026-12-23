@@ -94,11 +94,24 @@ enum Status {
     Committed,
 }
 
+/// What a prepared serializable transaction has to keep over a restart (PG
+/// `TwoPhasePredicateLockRecord`).
+#[derive(Debug, Default)]
+pub(crate) struct PreparedReads {
+    pub(crate) reads: Vec<KeyRange>,
+    /// Keys written, which a later reader must not miss.
+    pub(crate) writes: BTreeSet<Vec<u8>>,
+    /// Indexes without an order that it searched, and those it stored keys in. The searches and keys
+    /// themselves cannot be stored, so after a restart any use of such an index conflicts.
+    pub(crate) searched: Vec<Oid>,
+    pub(crate) keyed: Vec<Oid>,
+}
+
 /// An owned key range (SIREAD lock).
 #[derive(Clone, Debug)]
-struct KeyRange {
-    lo: Bound<Vec<u8>>,
-    hi: Bound<Vec<u8>>,
+pub(crate) struct KeyRange {
+    pub(crate) lo: Bound<Vec<u8>>,
+    pub(crate) hi: Bound<Vec<u8>>,
 }
 
 fn own(b: Bound<&[u8]>) -> Bound<Vec<u8>> {
@@ -219,6 +232,9 @@ struct Xact {
     /// Writers W with `self -> W`.
     outs: HashSet<TxnId>,
     doomed: Option<String>,
+    /// Taken up again after a restart: the indexes it searched and stored keys in.
+    searched_before: Vec<Oid>,
+    keyed_before: Vec<Oid>,
     /// Internal commit order; `NEVER` until `pre_commit`.
     order: u64,
     commit_lo: u64,
@@ -295,6 +311,8 @@ impl Inner {
             ins: HashSet::new(),
             outs: HashSet::new(),
             doomed: None,
+            searched_before: Vec::new(),
+            keyed_before: Vec::new(),
             order: NEVER,
             commit_lo: 0,
             commit_hi: NEVER,
@@ -422,6 +440,8 @@ impl Inner {
         if let Some(me) = self.xacts.get_mut(&id) {
             me.searches.entry(index).or_default().push(search);
         }
+        let restored = self.restored(id, scope, |x| x.keyed_before.contains(&index));
+        restored.into_iter().try_for_each(|w| self.add_edge(id, w, id, Phase::Read))?;
         Ok(self.items(id, |x| if x.scope == scope && x.concurrent_with(snap) { x.index_keys.get(&index) } else { None }))
     }
 
@@ -432,7 +452,15 @@ impl Inner {
         if let Some(me) = self.xacts.get_mut(&id) {
             me.index_keys.entry(index).or_default().push(key);
         }
+        let restored = self.restored(id, scope, |x| x.searched_before.contains(&index));
+        restored.into_iter().try_for_each(|r| self.add_edge(r, id, id, Phase::Write))?;
         Ok(self.items(id, |x| if x.scope == scope && x.read_concurrently_with(snap) { x.searches.get(&index) } else { None }))
+    }
+
+    /// The unfinished transactions of `scope` other than `id` that `of` picks.
+    fn restored(&self, id: TxnId, scope: Scope, of: impl Fn(&Xact) -> bool) -> Vec<TxnId> {
+        let others = self.xacts.iter().filter(|(other, x)| **other != id && x.scope == scope && x.status != Status::Committed);
+        others.filter(|(_, x)| of(x)).map(|(other, _)| *other).collect()
     }
 
     fn items<'a>(&'a self, id: TxnId, of: impl Fn(&'a Xact) -> Option<&'a Vec<IndexItem>>) -> IndexItems {
@@ -735,6 +763,33 @@ impl SsiTracker {
 
     pub fn conflict_with_reader(&self, txn: &Txn, reader: TxnId) -> Result<()> {
         self.lock().add_edge(reader, txn.id(), txn.id(), Phase::Write)
+    }
+
+    /// What the record of a prepared transaction stores of its conflicts.
+    pub(crate) fn prepared_reads(&self, id: TxnId) -> PreparedReads {
+        let inner = self.lock();
+        let Some(x) = inner.xacts.get(&id) else { return PreparedReads::default() };
+        let mut searched: Vec<Oid> = x.searches.keys().copied().collect();
+        let mut keyed: Vec<Oid> = x.index_keys.keys().copied().collect();
+        searched.sort_unstable();
+        keyed.sort_unstable();
+        PreparedReads { reads: x.reads.clone(), writes: x.writes.clone(), searched, keyed }
+    }
+
+    /// Track a prepared transaction again after a restart. Who it had conflicts with is lost, so as in
+    /// PG `predicatelock_twophase_recover` it counts as having one out: whoever reads what it wrote fails.
+    pub(crate) fn restore(&self, id: TxnId, scope: Scope, snap_seq: u64, state: PreparedReads) {
+        let mut inner = self.lock();
+        inner.register(id, scope, snap_seq, false);
+        if let Some(x) = inner.xacts.get_mut(&id) {
+            x.status = Status::Committing;
+            x.reads = state.reads;
+            x.writes = state.writes;
+            x.searched_before = state.searched;
+            x.keyed_before = state.keyed;
+            // A transaction that committed before all others.
+            x.gone_out = Some((0, 0));
+        }
     }
 
     /// Dangerous-structure check at commit.

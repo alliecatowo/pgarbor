@@ -4,6 +4,7 @@
 //! transaction's locks to a stand-in session. Nothing of the transaction is in a tree until `COMMIT
 //! PREPARED`, which builds a transaction from the record and commits it as any other; the same storage
 //! transaction removes the record. A restart therefore changes nothing but who holds the memory.
+use std::ops::Bound;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -15,6 +16,7 @@ use crate::later::StorageChange;
 use crate::locks::{LockMode, LockTag};
 use crate::rowmarks::{EndedRun, Marked, StorageKey};
 use crate::session::SessionShared;
+use crate::ssi::{KeyRange, PreparedReads};
 use crate::txn::{GuardedWrite, Txn};
 use crate::types::{IsolationLevel, SessionId, SubXactId, TxnKind, TxnOptions};
 use crate::versions::{NewStorage, TxnVersions};
@@ -50,6 +52,8 @@ struct Record {
     /// `(table, next row id, next slot)`.
     counters: Vec<(RelId, u64, u64)>,
     next_oid: Option<Oid>,
+    /// Of a SERIALIZABLE transaction.
+    conflicts: PreparedReads,
 }
 
 #[derive(Debug)]
@@ -179,6 +183,7 @@ impl Txn {
             counters: engine.ids().counters(self.branch, self.database),
             next_oid: engine.ids().next_oid_of(self.branch, self.database),
             versions: std::mem::take(&mut self.versions),
+            conflicts: engine.ssi().prepared_reads(self.id),
         });
         let bytes = encode(&record)?;
         if let Err(e) = store(&engine, &self.branch, &self.branch_name, self.generation, gid, Some(&bytes)) {
@@ -344,6 +349,10 @@ impl Engine {
             let head = self.branch_head(&branch, database)?;
             let session = self.prepared.stand_in(branch, &head.record.name, database);
             publish(&session, &record);
+            if record.isolation == IsolationLevel::Serializable {
+                let state = decode(&gid, &bytes)?.conflicts;
+                self.ssi().restore(record.id, (branch, database), self.container().commit_seq().0, state);
+            }
             self.locks().adopt_locks(None, session.id, record.id, &record.locks)?;
             for (tag, subxact, item, value) in &record.announced {
                 self.announcements.add(tag.clone(), record.id, *subxact, *item, value.clone());
@@ -408,6 +417,20 @@ impl Out {
     fn optional(&mut self, v: Option<&[u8]>) -> Result<()> {
         self.u8(u8::from(v.is_some()));
         v.map_or(Ok(()), |v| self.bytes(v))
+    }
+    fn bound(&mut self, bound: &Bound<Vec<u8>>) -> Result<()> {
+        match bound {
+            Bound::Unbounded => self.u8(0),
+            Bound::Included(key) => {
+                self.u8(1);
+                self.bytes(key)?;
+            }
+            Bound::Excluded(key) => {
+                self.u8(2);
+                self.bytes(key)?;
+            }
+        }
+        Ok(())
     }
     fn tag(&mut self, tag: &LockTag) -> Result<()> {
         match tag {
@@ -514,6 +537,14 @@ impl<'a> In<'a> {
     fn bytes(&mut self) -> Result<Vec<u8>> {
         let n = self.u32()? as usize;
         Ok(self.take(n)?.to_vec())
+    }
+    fn bound(&mut self) -> Result<Bound<Vec<u8>>> {
+        match self.u8()? {
+            0 => Ok(Bound::Unbounded),
+            1 => Ok(Bound::Included(self.bytes()?)),
+            2 => Ok(Bound::Excluded(self.bytes()?)),
+            _ => Err(corrupted()),
+        }
     }
     fn optional(&mut self) -> Result<Option<Vec<u8>>> {
         match self.u8()? {
@@ -644,6 +675,20 @@ fn encode(r: &Record) -> Result<Vec<u8>> {
         o.u64(*slot);
     }
     o.u32(r.next_oid.unwrap_or(0));
+    let c = &r.conflicts;
+    o.len(c.reads.len())?;
+    for range in &c.reads {
+        o.bound(&range.lo)?;
+        o.bound(&range.hi)?;
+    }
+    o.len(c.writes.len())?;
+    for key in &c.writes {
+        o.bytes(key)?;
+    }
+    o.len(c.searched.len())?;
+    c.searched.iter().for_each(|index| o.u32(*index));
+    o.len(c.keyed.len())?;
+    c.keyed.iter().for_each(|index| o.u32(*index));
     Ok(o.0)
 }
 
@@ -698,6 +743,12 @@ fn decode(gid: &str, bytes: &[u8]) -> Result<Record> {
     })?;
     let counters = i.many(|r| Ok((r.u32()?, r.u64()?, r.u64()?)))?;
     let next_oid = Some(i.u32()?).filter(|o| *o != 0);
+    let conflicts = PreparedReads {
+        reads: i.many(|r| Ok(KeyRange { lo: r.bound()?, hi: r.bound()? }))?,
+        writes: i.many(In::bytes)?.into_iter().collect(),
+        searched: i.many(In::u32)?,
+        keyed: i.many(In::u32)?,
+    };
     if !i.0.is_empty() {
         return Err(corrupted());
     }
@@ -715,5 +766,6 @@ fn decode(gid: &str, bytes: &[u8]) -> Result<Record> {
         storage_changes,
         counters,
         next_oid,
+        conflicts,
     })
 }
