@@ -17,6 +17,20 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
         .map(FuncImpl::Scalar)
 }
 
+/// `btvarstrequalimage(opcintype oid)`: whether the call's collation is deterministic, so equal
+/// strings are equal bytes and the btree opclass may use deduplication. A call with no collation
+/// (`'100'::oid` has none) is refused, as PG's `check_collation_set` refuses it.
+fn btvarstrequalimage(_args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    if ctx.collation == 0 || ctx.collation == oids::INDETERMINATE_COLLATION {
+        return Err(crate::text::collate::indeterminate("comparison"));
+    }
+    let deterministic = match ctx.env.open_collation(ctx.collation)? {
+        Some(collation) => collation.deterministic,
+        None => true,
+    };
+    Ok(Datum::Bool(deterministic))
+}
+
 /// `gin_compare_jsonb(text, text)`: `bttextcmp` under the C collation, the order of jsonb keys in a GIN index.
 fn gin_compare_jsonb(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     let (Some(Datum::Text(a)), Some(Datum::Text(b))) = (args.first(), args.get(1)) else {
@@ -76,6 +90,7 @@ fn gist_translate_cmptype_common(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum
 
 fn by_name(prosrc: &str) -> Option<ScalarFn> {
     Some(match prosrc {
+        "btvarstrequalimage" => btvarstrequalimage,
         "gin_compare_jsonb" => gin_compare_jsonb,
         "gin_cmp_tslexeme" => gin_cmp_tslexeme,
         "gist_translate_cmptype_common" => gist_translate_cmptype_common,
