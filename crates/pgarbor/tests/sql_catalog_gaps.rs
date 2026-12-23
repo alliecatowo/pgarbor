@@ -156,3 +156,31 @@ fn a_rewrite_reports_all_its_reasons() {
         assert_eq!(notices, ["reason 6"], "{sql}");
     }
 }
+
+/// PostgreSQL 18.6: the rows of a TOAST table and its index do not change with their table's name or
+/// columns; its owner changes both, storage parameters only the table's.
+#[test]
+fn toast_relations_keep_their_own_versions() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE ROLE r");
+    execute(&mut s, "CREATE TABLE t (a text)");
+    let mut versions = |s: &mut _, table: &str| {
+        let toast = format!("(SELECT reltoastrelid FROM pg_class WHERE oid = '{table}'::regclass)");
+        rows(s, &format!("SELECT xmin::text FROM pg_class WHERE oid = {toast} UNION ALL \
+            SELECT c.xmin::text FROM pg_class c, pg_index i WHERE c.oid = i.indexrelid AND i.indrelid = {toast}"))
+    };
+    let created = versions(&mut s, "t");
+    assert_eq!(created.len(), 2);
+    execute(&mut s, "ALTER TABLE t RENAME TO u");
+    execute(&mut s, "ALTER TABLE u ADD COLUMN b int");
+    assert_eq!(versions(&mut s, "u"), created);
+    execute(&mut s, "ALTER TABLE u SET (fillfactor = 70)");
+    let set = versions(&mut s, "u");
+    assert_ne!(set[0], created[0]);
+    assert_eq!(set[1], created[1]);
+    execute(&mut s, "ALTER TABLE u OWNER TO r");
+    let owned = versions(&mut s, "u");
+    assert_ne!(owned[0], set[0]);
+    assert_ne!(owned[1], set[1]);
+}
