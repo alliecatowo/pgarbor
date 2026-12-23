@@ -137,3 +137,22 @@ fn extension_update_alters_the_signatures_its_script_names() {
         vec![vec![text("s")], vec![text("u")]]
     );
 }
+
+/// PostgreSQL 18.6 reports 6 for a changed type beside a volatile default.
+#[test]
+fn a_rewrite_reports_all_its_reasons() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t (id int)");
+    execute(&mut s, "CREATE FUNCTION r() RETURNS event_trigger LANGUAGE plpgsql AS \
+        $$ BEGIN RAISE NOTICE 'reason %', pg_event_trigger_table_rewrite_reason(); END $$");
+    execute(&mut s, "CREATE EVENT TRIGGER e ON table_rewrite EXECUTE FUNCTION r()");
+    for sql in [
+        "ALTER TABLE t ALTER id TYPE bigint, ADD x float8 DEFAULT random()",
+        "ALTER TABLE t ALTER id TYPE int, ADD y int GENERATED ALWAYS AS (1) STORED",
+    ] {
+        let results = s.simple_query(sql).unwrap();
+        let notices: Vec<&str> = results.iter().flat_map(|r| &r.notices).map(|n| n.message.as_str()).collect();
+        assert_eq!(notices, ["reason 6"], "{sql}");
+    }
+}
