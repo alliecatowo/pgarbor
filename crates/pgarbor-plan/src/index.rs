@@ -1671,6 +1671,7 @@ mod tests {
                     collation: None,
                     expr_collation: 0,
                     descending: false,
+                    sort_written: false,
                     nulls_first: None,
                 })
                 .collect();

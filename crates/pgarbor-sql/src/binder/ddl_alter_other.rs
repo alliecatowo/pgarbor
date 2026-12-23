@@ -122,7 +122,7 @@ pub fn bind_alter_type(b: &mut Binder, stmt: &Statement) -> Result<BoundStatemen
                 AlterTypeTarget::Composite(rel) => {
                     Ok(alter(AlterAction::RenameRelation { rel, new_name: nn, keyword: AlterRelKeyword::Type }))
                 }
-                AlterTypeTarget::Enum | AlterTypeTarget::Domain => {
+                AlterTypeTarget::Enum | AlterTypeTarget::Domain | AlterTypeTarget::Plain => {
                     Ok(alter(AlterAction::RenameType { ty, new_name: nn }))
                 }
             }
@@ -347,6 +347,20 @@ pub fn bind_alter_type_owner(b: &mut Binder, name: &ObjectName, role: &Ident) ->
         .lookup_type(qn.schema_str(), &qn.name)?
         .ok_or_else(|| errors::type_does_not_exist(&qn.display()))?;
     classify_alter_type(env, ty, &qn.display())?;
+    // A multirange type changes owner only along with its range type.
+    let snap = env.snapshot();
+    if let Some(UserTypeRef::Type(t)) = snap.user_type(ty) {
+        if let Some(TypeDef::Multirange { range, .. }) = snap.type_obj(t).map(|o| &o.def) {
+            return Err(PgError::new(
+                SqlState::WRONG_OBJECT_TYPE,
+                format!("cannot alter multirange type {}", pgarbor_types::names::display_name(env, ty)),
+            )
+            .with_hint(format!(
+                "You can alter type {}, which will alter the multirange type as well.",
+                pgarbor_types::names::display_name(env, *range)
+            )));
+        }
+    }
     Ok(alter(AlterAction::TypeOwner { ty, new_owner }))
 }
 
@@ -757,6 +771,8 @@ fn column_attribute(b: &mut Binder, action: &ColumnAttrAction) -> Result<ColumnA
 enum AlterTypeTarget {
     Enum,
     Domain,
+    /// Base, shell, range or multirange type.
+    Plain,
     /// Composite type; payload = the pg_class OID of its relation.
     Composite(Oid),
 }
@@ -1093,7 +1109,9 @@ fn classify_alter_type(env: &CatalogEnv, ty: Oid, name: &str) -> Result<AlterTyp
             match &obj.def {
                 TypeDef::Enum { .. } => Ok(AlterTypeTarget::Enum),
                 TypeDef::Domain { .. } => Ok(AlterTypeTarget::Domain),
-                _ => Err(unsupported(&format!("ALTER TYPE on {name}"))),
+                TypeDef::Shell | TypeDef::Base(_) | TypeDef::Range(_) | TypeDef::Multirange { .. } => {
+                    Ok(AlterTypeTarget::Plain)
+                }
             }
         }
         Some(UserTypeRef::RowType(rel)) => {

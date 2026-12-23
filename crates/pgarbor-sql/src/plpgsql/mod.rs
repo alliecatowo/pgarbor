@@ -3,6 +3,8 @@ pub mod ast;
 pub mod errcodes;
 pub mod lex;
 pub mod parse;
+pub mod returns;
 
 pub use ast::*;
 pub use parse::{parse_body, PlParseError};
+pub use returns::ReturnShape;

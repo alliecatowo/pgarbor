@@ -136,6 +136,7 @@ impl<'e> Printer<'e> {
             transparent: false,
             has_range_table: true,
             merge_action_rt,
+            merged: Vec::new(),
         };
         let mut child_enc: Vec<String> = enclosing.to_vec();
         child_enc.extend(scope.names.iter().cloned());
@@ -393,7 +394,8 @@ impl<'e> Printer<'e> {
             self.buf.push(')');
         }
         let sel = BoundSelect { range_table: range_table.to_vec(), target_list: list.to_vec(), ..BoundSelect::empty() };
-        self.target_list(&sel, scope, None, false)
+        // A RETURNING column that is no plain column is named, as PG prints it (`AS "?column?"`).
+        self.target_list(&sel, scope, None, true)
     }
 
     /// `get_update_query_targetlist_def`: `(a, b) = (e1, e2)` prints as separate assignments, a multi-column
@@ -446,6 +448,7 @@ impl<'e> Printer<'e> {
                     transparent: false,
                     has_range_table: true,
                     merge_action_rt: 0,
+            merged: Vec::new(),
                 };
                 self.buf.push('(');
                 for (i, element) in elements.iter().enumerate() {

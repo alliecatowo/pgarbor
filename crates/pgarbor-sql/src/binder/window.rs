@@ -259,6 +259,13 @@ pub fn bind_window_clause(b: &mut Binder, named: &[NamedWindowDefinition]) -> Re
     Ok(())
 }
 
+/// The frame rules of the grammar for an `OVER (...)`, which hold ahead of any analysis error.
+pub fn check_inline_frame(b: &Binder, over: &WindowType, call: Span) -> Result<()> {
+    let WindowType::WindowSpec(spec) = over else { return Ok(()) };
+    let Some(f) = spec.window_frame.as_ref() else { return Ok(()) };
+    check_frame_shape(&f.start_bound, f.end_bound.as_ref()).map_err(|e| frame_err(b, SpecSite::Over(call), e))
+}
+
 /// Bind one `OVER` specification; returns its index in `QueryScope::windows`.
 ///
 /// `OVER w` returns the index of the named definition. An inline `OVER (...)` is merged and
@@ -298,6 +305,7 @@ fn same_window(a: &WindowDef, b: &WindowDef) -> bool {
         && a.exclusion == b.exclusion
         && a.frame_is_default == b.frame_is_default
         && a.between == b.between
+        && a.copies == b.copies
 }
 
 fn is_offset_bound(bound: &WindowFrameBound) -> bool {
@@ -472,6 +480,8 @@ fn resolve_spec(b: &mut Binder, spec: &WindowSpec, name: Option<String>, site: S
         exclusion,
         frame_is_default,
         between: frame.is_some_and(|f| f.end_bound.is_some()),
+        copied_order: !has_own_order && refwc.as_ref().is_some_and(|(_, rdef)| !rdef.order_by.is_empty()),
+        copies: refwc.map(|(ref_name, _)| ref_name),
     })
 }
 
@@ -490,7 +500,7 @@ fn bind_sort_item(b: &mut Binder, item: &OrderByExpr) -> Result<SortExpr> {
     };
     let nulls_first = item.options.nulls_first.unwrap_or(default_nulls_first);
     let env: &dyn TypeEnv = b.env;
-    if !compare::is_orderable(env, expr.ty)? {
+    if !compare::is_orderable(env, expr.ty)? || !compare::has_default_comparison(env, expr.ty.oid) {
         return Err(PgError::new(
             SqlState::UNDEFINED_FUNCTION,
             format!("could not identify an ordering operator for type {}", b.type_name(expr.ty)),
@@ -505,31 +515,13 @@ fn bind_partition_item(b: &mut Binder, e: &Expr) -> Result<BoundExpr> {
     let expr = bind_expr(b, e, ExprCtx::window_def(ExprClause::PartitionBy))?;
     let expr = if expr.ty.oid == oids::UNKNOWN { resolve_unknown_output(b, &BoundArg::new(expr, pos))? } else { expr };
     let env: &dyn TypeEnv = b.env;
-    if !has_equality(env, expr.ty.oid) {
+    if !compare::has_equality(env, expr.ty.oid) {
         return Err(PgError::new(
             SqlState::UNDEFINED_FUNCTION,
             format!("could not identify an equality operator for type {}", b.type_name(expr.ty)),
         ));
     }
     Ok(expr)
-}
-
-/// Whether values of the type have an equality operator. json and xml have none; arrays and
-/// composites inherit the restriction from their elements / fields.
-fn has_equality(env: &dyn TypeEnv, oid: Oid) -> bool {
-    let base = registry::base_type(env, oid);
-    if base == oids::JSON || base == oids::XML {
-        return false;
-    }
-    if let Some(info) = env.type_info(base) {
-        if info.is_array() {
-            return has_equality(env, info.elem);
-        }
-    }
-    if let Some(fields) = env.composite_fields(base) {
-        return fields.iter().filter(|f| !f.dropped).all(|f| has_equality(env, f.type_id.oid));
-    }
-    true
 }
 
 /// One frame bound (`start` or `end`); offsets are bound and typed here.

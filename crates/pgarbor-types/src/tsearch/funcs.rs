@@ -551,8 +551,13 @@ impl TsRewriteRows {
 }
 
 fn ts_rewrite(args: &[Datum], _: &FuncCtx) -> TsResult<Datum> {
-    let mut rewriter = rewrite::Rewriter::new(query(&args[0])?);
-    rewriter.apply(query(&args[1])?, query(&args[2])?, false)?;
+    let (original, target) = (query(&args[0])?, query(&args[1])?);
+    // With nothing to look for, the query comes back as it was, not in canonical order.
+    if target.root.is_none() {
+        return Ok(args[0].clone());
+    }
+    let mut rewriter = rewrite::Rewriter::new(original);
+    rewriter.apply(target, query(&args[2])?, false)?;
     Ok(new_query(rewriter.finish()?))
 }
 

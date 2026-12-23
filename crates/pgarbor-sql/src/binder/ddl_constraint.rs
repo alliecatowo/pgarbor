@@ -207,9 +207,7 @@ fn exclusion_parts(
                 if let Some(c) = collation {
                     super::ddl_index::check_key_collation(b, c, am.method, None)?;
                 }
-                if let ExprKind::FuncCall(f) = &bound.kind {
-                    expr_func_name = (!f.is_cast_call).then(|| f.name.clone());
-                }
+                expr_func_name = super::target::figure_index_colname(b, base)?;
                 expr = Some(stored_expr);
                 expr_type = Some(bound.ty);
                 bound.ty
@@ -239,6 +237,7 @@ fn exclusion_parts(
             collation,
             expr_collation: 0,
             descending: matches!(options.sort, Some(OrderBySort::Desc)),
+            sort_written: false,
             nulls_first: options.nulls_first,
         });
         operators.push(applied.op.op);

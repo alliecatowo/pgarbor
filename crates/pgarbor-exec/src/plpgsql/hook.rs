@@ -428,7 +428,10 @@ impl Interp {
             types.push(*t);
             values.push(v.clone());
         }
-        let plan = spi::plan(cx, &bound.statement, &types).map_err(|e| decorate(e, true))?;
+        // PG plans a statement that is not a simple expression with the variables' current values as constants
+        // (custom plan), so a strict operator on a NULL variable leaves its other side unevaluated.
+        let folded = (!simple).then_some(values.as_slice());
+        let plan = spi::plan_custom(cx, &bound.statement, &types, folded).map_err(|e| decorate(e, true))?;
         self.note_positions(cx);
         let r = spi::execute_bound(cx, &bound.statement, plan.as_ref(), &types, &values);
         cx.stmt.for_cursor = false;
@@ -620,9 +623,9 @@ impl Interp {
             let Some(raw) = raws.first() else {
                 return Ok(SpiResult::default());
             };
-            let tables = &self.transition_tables;
-            let dynhook = (!tables.is_empty()).then(|| Rc::new(DynamicHook(Rc::clone(tables))) as Rc<dyn PlVarHook>);
-            let mut bound = spi::bind(cx, raw, &types, dynhook).map_err(decorate)?;
+            // A `$n` beyond the USING values is 42P02.
+            let dynhook = Rc::new(DynamicHook(Rc::clone(&self.transition_tables), types.len() as u32)) as Rc<dyn PlVarHook>;
+            let mut bound = spi::bind(cx, raw, &types, Some(dynhook)).map_err(decorate)?;
             // Utility DDL is analysed without parameters: `$1` in a DEFAULT or CHECK is 42P02.
             if !types.is_empty()
                 && matches!(
@@ -632,7 +635,8 @@ impl Interp {
             {
                 bound = spi::bind(cx, raw, &[], Some(Rc::new(NoParams))).map_err(decorate)?;
             }
-            check(&bound.statement).map_err(decorate)?;
+            // PL/pgSQL refuses the statement itself, outside SPI and its context line.
+            check(&bound.statement)?;
             self.check_read_only(&bound.statement).map_err(decorate)?;
             let ptypes = spi::merged_types(&types, &bound.param_types);
             let mut vals = values.clone();
@@ -676,7 +680,7 @@ pub fn annotate_notices(cx: &ExecContext, from: usize, line: &str) {
 }
 
 /// Binds dynamic SQL (EXECUTE), which sees the function's transition tables but not its variables.
-struct DynamicHook(Rc<TransitionTables>);
+struct DynamicHook(Rc<TransitionTables>, u32);
 
 impl PlVarHook for DynamicHook {
     fn resolve(&self, _qualifier: &[String], _name: &str, _pos: Option<u32>) -> Result<Option<BoundExpr>> {
@@ -687,6 +691,9 @@ impl PlVarHook for DynamicHook {
     }
     fn transition_table(&self, name: &str) -> Option<TransitionTable> {
         self.0.get(name)
+    }
+    fn param_count(&self) -> Option<u32> {
+        Some(self.1)
     }
 }
 

@@ -230,6 +230,8 @@ fn renumber(item: &FromItem, offset: u32) -> FromItem {
             left: renumber(&j.left, offset),
             right: renumber(&j.right, offset),
             quals: j.quals.clone(),
+            using: j.using.clone(),
+            using_alias: j.using_alias.clone(),
         })),
     }
 }
@@ -238,14 +240,14 @@ fn renumber(item: &FromItem, offset: u32) -> FromItem {
 fn replace_range(item: FromItem, rt: u32, from: &[FromItem]) -> FromItem {
     match item {
         FromItem::Range(i) if i == rt => {
-            let cross = |left, right| FromItem::Join(Box::new(JoinItem { kind: JoinKind::Inner, left, right, quals: None }));
+            let cross = |left, right| FromItem::Join(Box::new(JoinItem { kind: JoinKind::Inner, left, right, quals: None, using: Vec::new(), using_alias: None }));
             from.iter().cloned().reduce(cross).unwrap_or(FromItem::Range(i))
         }
         FromItem::Range(i) => FromItem::Range(i),
         FromItem::Join(j) => {
-            let JoinItem { kind, left, right, quals } = *j;
+            let JoinItem { kind, left, right, quals, using, using_alias } = *j;
             let (left, right) = (replace_range(left, rt, from), replace_range(right, rt, from));
-            FromItem::Join(Box::new(JoinItem { kind, left, right, quals }))
+            FromItem::Join(Box::new(JoinItem { kind, left, right, quals, using, using_alias }))
         }
     }
 }

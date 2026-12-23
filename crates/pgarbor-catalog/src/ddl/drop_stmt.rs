@@ -166,7 +166,7 @@ fn notice_type_name(env: &CatalogEnv, oid: Oid) -> Result<String> {
         }
         return Ok(notice_type_name_builtin(b));
     }
-    format_type(env, oid, -1)
+    Ok(pgarbor_types::names::display_name(env, oid))
 }
 
 /// Spelling of a builtin type in the skip NOTICE (system types get the `pg_catalog.` prefix).

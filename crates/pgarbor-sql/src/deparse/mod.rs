@@ -49,6 +49,10 @@ pub trait ColumnNamer {
     fn refnames(&self) -> Vec<String> {
         Vec::new()
     }
+    /// The quoted name of the merged `USING` column of a join that reads as `e`.
+    fn merged_column(&self, _e: &crate::ir::BoundExpr) -> Option<String> {
+        None
+    }
     /// Text for a plan-time input slot (`a`, `t.a`, or `INNER_VAR.col`-style for join outputs).
     fn input_ref(&self, index: u32) -> Option<String>;
     /// The text of a window function call, for callers that know the window names (EXPLAIN).

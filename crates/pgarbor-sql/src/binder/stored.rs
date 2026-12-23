@@ -32,6 +32,7 @@
 //! PG references (behavior only, no code copied): `src/backend/catalog/dependency.c`
 //! (`find_expr_references_walker`, `recordDependencyOnSingleRelExpr`), `src/backend/catalog/heap.c`
 //! (`StoreRelCheck`, `StoreAttrDefault`), `src/backend/parser/parse_expr.c`.
+use std::borrow::Cow;
 use pgarbor_catalog::model::common::ObjClass;
 use pgarbor_catalog::model::{GeneratedKind, RelKind, Relation};
 use pgarbor_catalog::{CatalogEnv, ObjectAddress, StoredCast, StoredExpr};
@@ -76,6 +77,27 @@ pub fn bind_stored_expr_collation(
             let mut bound = bind_text_in_scope(b, &stored.sql, ec)?;
             let collation = super::collation::assign_in_scope(b, &mut bound)?;
             Ok((bound, collation))
+        })
+    })
+}
+
+/// Bind the stored expression of relation `rel_oid` again and print it with `opts`.
+pub(crate) fn print_stored_expr(b: &mut Binder, stored: &StoredExpr, rel_oid: Oid, opts: DeparseOptions) -> Result<String> {
+    let _names = b.env.enter_stored(&stored.sql, &stored.depends_on);
+    let _casts = b.env.enter_stored_casts(stored);
+    b.in_stored_text(|b| {
+        with_relation_scope(b, rel_oid, |b| {
+            let mut bound = bind_text_in_scope(b, &stored.sql, ExprCtx::check())?;
+            super::collation::assign_in_scope(b, &mut bound)?;
+            let rel = b.env.snapshot().relation(rel_oid).ok_or_else(|| PgError::internal("relation not found"))?;
+            let names = |attnum: i16| rel.column(attnum).map(|c| quote_identifier(&c.name)).and_then(Result::ok);
+            let namer = StoredColumnNamer {
+                table: Some(&rel.name),
+                names: &names,
+                row: Some(quote_identifier(&rel.name)?),
+            };
+            let ctx = DeparseCtx { env: b.env as &dyn TypeEnv, catalog: b.env, namer: &namer, opts };
+            deparse_expr(&ctx, &bound)
         })
     })
 }
@@ -483,8 +505,21 @@ fn bind_ddl_expr_impl(
             columns_ref.push(r.attnum);
         }
     }
-    let mut stored = store_expr(b, &bound, table, column_names)?;
-    stored.null_const = matches!(bound.kind, ExprKind::Const(Datum::Null));
+    // For a bare NULL the length conversion is implicit, so the constant under it prints without the typmod.
+    let mut literal = e;
+    while let Expr::Nested(inner) = literal {
+        literal = inner;
+    }
+    let bare_null = matches!(literal, Expr::Value(v) if matches!(v.value, sqlparser::ast::Value::Null));
+    let mut printed = Cow::Borrowed(&bound);
+    if bare_null && matches!(bound.kind, ExprKind::Const(Datum::Null)) {
+        printed.to_mut().ty.typmod = -1;
+    }
+    let mut stored = store_expr(b, &printed, table, column_names)?;
+    // PG drops a default that is a bare null constant. A typmod puts a length conversion around the
+    // constant, except for a scalar interval, whose input function takes the typmod.
+    let length_checked = target.is_some_and(|t| t.typmod >= 0 && t.oid != pgarbor_types::oids::INTERVAL);
+    stored.null_const = matches!(bound.kind, ExprKind::Const(Datum::Null)) && !length_checked;
     Ok((bound, stored))
 }
 
@@ -517,11 +552,18 @@ fn push_range(b: &mut Binder, alias: &str, kind: RangeKind, columns: Vec<RangeCo
     add_namespace_for_range(b, rt_index, true, true)
 }
 
-/// Parse and bind stored text in the current (already pushed) scope. Any failure is internal: the
-/// text came from our own deparser (XX000 `could not bind stored expression`).
+/// Parse and bind stored text in the current (already pushed) scope. The text came from our own
+/// deparser, so a failure is internal (XX000 `could not bind stored expression`), except that an
+/// expression which stopped type-checking (a column changed type) reports its class 42 error.
 fn bind_text_in_scope(b: &mut Binder, sql: &str, ec: ExprCtx) -> Result<BoundExpr> {
     let ast = parse_expr_text(sql).map_err(internal_stored)?;
-    bind_expr(b, &ast, ec).map_err(internal_stored)
+    bind_expr(b, &ast, ec).map_err(|mut e| {
+        if e.sqlstate.class() != "42" {
+            return internal_stored(e);
+        }
+        e.position = None;
+        e
+    })
 }
 
 fn internal_stored(e: PgError) -> PgError {

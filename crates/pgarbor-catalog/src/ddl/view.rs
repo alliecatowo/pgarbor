@@ -176,21 +176,12 @@ fn view_options(spec: &ViewSpec) -> Result<(Vec<String>, Option<String>)> {
 }
 
 /// Output columns of a view as stored: attnum = position + 1, collation = the explicit one or the
-/// type's default. Checks zero columns, the 1600 limit, duplicate names (42701) and pseudo-type
+/// type's default. A view may have no columns (of a table with none). Checks the 1600 limit, duplicate names (42701) and pseudo-type
 /// columns (42P16). System column names are allowed for views (PG `CheckAttributeNamesTypes`
 /// skips them for `RELKIND_VIEW`).
 fn view_columns(env: &CatalogEnv, columns: &[ColumnSpec]) -> Result<Vec<Column>> {
-    if columns.is_empty() {
-        return Err(PgError::new(SqlState::INVALID_TABLE_DEFINITION, "view must have at least one column"));
-    }
     if columns.len() > MAX_COLUMNS {
         return Err(errors::too_many_columns());
-    }
-    let mut seen: HashSet<&str> = HashSet::with_capacity(columns.len());
-    for c in columns {
-        if !seen.insert(c.name.as_str()) {
-            return Err(errors::column_specified_more_than_once(&c.name));
-        }
     }
     let mut out = Vec::with_capacity(columns.len());
     for (i, c) in columns.iter().enumerate() {
@@ -339,6 +330,10 @@ impl<'a> CatalogTxn<'a> {
         if spec.materialized {
             self.require_view_column_types(spec)?;
         }
+        let mut seen: HashSet<&str> = HashSet::with_capacity(spec.columns.len());
+        if let Some(c) = spec.columns.iter().find(|c| !seen.insert(c.name.as_str())) {
+            return Err(errors::column_specified_more_than_once(&c.name));
+        }
         let columns = view_columns(&env, &spec.columns)?;
         let (options, check_option) = view_options(spec)?;
         if !spec.materialized && !self.check_new_relation_name(spec.namespace, &spec.name, spec.if_not_exists)? {
@@ -357,7 +352,7 @@ impl<'a> CatalogTxn<'a> {
 
         let kind = if spec.materialized { RelKind::MatView } else { RelKind::View };
         let relation = Relation {
-    had_subclass: false, had_index: false,
+    had_subclass: false, had_index: false, had_trigger: false,
             oid,
             name: spec.name.clone(),
             namespace: spec.namespace,
@@ -421,19 +416,16 @@ impl<'a> CatalogTxn<'a> {
 
         let columns = view_columns(env, &spec.columns)?;
         check_replace_columns(&old.columns, &columns, env)?;
-
-        // Options not given are kept (without the old check option, which is replaced).
-        let mut entries = if spec.options.is_empty() && spec.check_option.is_none() {
-            existing_entries(&old.options).into_iter().filter(|(n, _)| n.as_str() != "check_option").collect()
-        } else {
-            parse_view_options(&spec.options)?
-        };
-        if let Some(co) = &spec.check_option {
-            let (n, v) = normalize_view_option("check_option", Some(co.as_str()))?;
-            upsert(&mut entries, n, v);
+        // The columns past the old ones are added one by one (PG `ATExecAddColumn`).
+        let mut names: HashSet<&str> = old.columns.iter().map(|c| c.name.as_str()).collect();
+        for c in columns.iter().skip(old.columns.len()) {
+            if !names.insert(c.name.as_str()) {
+                return Err(errors::column_already_exists(&c.name, &old.name));
+            }
         }
-        let check_option = check_option_of(&entries);
-        let options = render_options(&entries);
+
+        // The new definition replaces the options as a whole (PG `DefineVirtualRelation`, `AT_ReplaceRelOptions`).
+        let (options, check_option) = view_options(spec)?;
         let populated = old.view.as_ref().map(|v| v.populated).unwrap_or(true);
         let query = Self::bind_self_deps(&spec.query, oid);
         let added: Vec<Column> = columns[old.columns.len()..].to_vec();
@@ -602,11 +594,8 @@ mod tests {
     }
 
     #[test]
-    fn zero_and_duplicate_columns_are_rejected() -> Result<()> {
+    fn duplicate_columns_are_rejected() -> Result<()> {
         let (mut kv, env) = testing::bootstrapped()?;
-        let e = expect_err(testing::run(&mut kv, &env, |t| t.create_view(&view_spec("v", vec![], false)).map(|_| ())));
-        assert_eq!(e.sqlstate.code(), "42P16");
-        assert_eq!(e.message, "view must have at least one column");
         let dup = vec![int_col("a"), int_col("a")];
         let e = expect_err(testing::run(&mut kv, &env, |t| t.create_view(&view_spec("v", dup, false)).map(|_| ())));
         assert_eq!(e.sqlstate.code(), "42701");
