@@ -367,3 +367,17 @@ fn rows_dead_before_an_index_was_built_do_not_hide_later_ones() {
         assert_eq!(sizes(&mut s, table)[2], 8192, "{table} truncated");
     }
 }
+
+#[test]
+fn an_unknown_fork_name_of_a_missing_relation_is_null() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    let missing = "SELECT pg_relation_size(0::oid, 'bogus'), pg_relation_size(999999::oid, 'bogus')";
+    assert_eq!(rows(&mut s, missing), [[Datum::Null, Datum::Null]]);
+    execute(&mut s, "CREATE TABLE forks (id int4)");
+    for rel in ["forks", "pg_class", "pg_class_oid_index"] {
+        let sql = format!("SELECT pg_relation_size('{rel}', 'bogus')");
+        let refused = s.simple_query(&sql).expect_err(&sql);
+        assert_eq!((refused.sqlstate.code(), refused.message.as_str()), ("22023", "invalid fork name"), "{rel}");
+    }
+}

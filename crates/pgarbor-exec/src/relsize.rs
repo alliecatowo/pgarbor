@@ -62,6 +62,10 @@ pub(crate) fn call(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datu
         return database_size(ex, args);
     }
     let oid = args.first().and_then(Datum::as_oid).ok_or_else(|| PgError::internal("missing relation argument"))?;
+    // A missing relation is NULL whatever the fork name says.
+    let Some((_, _, kind)) = ex.cx.se.env.snapshot().class_identity(oid) else {
+        return Ok(Datum::Null);
+    };
     let fork = match args.get(1).and_then(Datum::as_str) {
         None => "main",
         Some(fork @ ("main" | "fsm" | "vm" | "init")) => fork,
@@ -69,9 +73,6 @@ pub(crate) fn call(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datu
             return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "invalid fork name")
                 .with_hint("Valid fork names are \"main\", \"fsm\", \"vm\", and \"init\"."))
         }
-    };
-    let Some((_, _, kind)) = ex.cx.se.env.snapshot().class_identity(oid) else {
-        return Ok(Datum::Null);
     };
     if fork == "init" {
         return Ok(bytes(init_fork(&ex.cx.se.env, oid)));
