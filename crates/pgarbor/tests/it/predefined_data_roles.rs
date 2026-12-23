@@ -26,6 +26,12 @@ fn data_roles_do_not_reach_large_objects() {
     // Large objects do not.
     assert_eq!(seen(&mut s, "SELECT has_largeobject_privilege('rd', 1008, 'SELECT')"), "f");
     assert_eq!(seen(&mut s, "SELECT has_largeobject_privilege('wr', 1008, 'UPDATE')"), "f");
+    // Nor when the object is opened.
+    execute(&mut s, "GRANT pg_write_all_data TO rd");
+    execute(&mut s, "SET ROLE rd");
+    for sql in ["SELECT lo_get(1008)", "SELECT lo_put(1008, 0, 'zzz')"] {
+        assert_eq!(seen(&mut s, sql), "42501 permission denied for large object 1008");
+    }
 }
 
 #[test]
