@@ -93,6 +93,7 @@ mod unhashable_types;
 mod partition_index_validity;
 mod session_end_temp;
 mod catalog_toast_tables;
+mod catalog_ddl_p17;
 mod copy_freeze;
 mod copy_error_context;
 mod row_versions;
