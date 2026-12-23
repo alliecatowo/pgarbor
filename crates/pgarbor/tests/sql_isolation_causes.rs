@@ -84,3 +84,29 @@ fn a_session_terminating_itself_removes_its_temporary_objects() {
     let mut other = session(&db);
     assert_eq!(run(&mut other, "DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_class WHERE relname = 'scratch') THEN RAISE 'left behind'; END IF; END $$"), None);
 }
+
+/// EvalPlanQual of a join: an UPDATE ... FROM and a DELETE ... USING that waited apply to the latest version.
+#[test]
+fn a_join_writer_runs_again_over_the_latest_row_version() {
+    let db = std::sync::Arc::new(Database::in_memory().expect("database"));
+    let mut a = session(&db);
+    let setup = "CREATE TABLE t(k int PRIMARY KEY, v int); INSERT INTO t VALUES (1, 1), (2, 2); \
+        CREATE TABLE u(k int); INSERT INTO u VALUES (1), (2)";
+    assert_eq!(run(&mut a, setup), None);
+    let writes = [
+        "UPDATE t SET v = v * 10 FROM u WHERE t.k = u.k AND t.v < 3",
+        "DELETE FROM t USING u WHERE t.k = u.k AND t.v >= 20",
+    ];
+    for write in writes {
+        assert_eq!(run(&mut a, "BEGIN; UPDATE t SET v = v + 1"), None);
+        let theirs = db.clone();
+        let waiter = std::thread::spawn(move || run(&mut session(&theirs), write));
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(run(&mut a, "COMMIT"), None);
+        assert_eq!(waiter.join().expect("waiter"), None, "{write}");
+    }
+    // 1: 2, then 20, then 21 and deleted. 2: 3 no longer met `v < 3`, then 4.
+    let gone = "DO $$ BEGIN IF (SELECT string_agg(k || ':' || v, ',' ORDER BY k) FROM t) <> '2:4' \
+        THEN RAISE 'wrong rows'; END IF; END $$";
+    assert_eq!(run(&mut a, gone), None);
+}

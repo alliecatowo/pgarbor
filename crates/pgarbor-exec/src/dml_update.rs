@@ -12,7 +12,7 @@
 //!    * `Gone` -> skip the row (concurrently deleted); returns `None`.
 //!    * `Current(img)` -> old image `img`.
 //!    * `Changed(latest)` (READ COMMITTED) -> EvalPlanQual per [`EpqPolicy`]: if `policy.quals` is `None`
-//!      (joins / FROM) return the 40001 error `could not serialize access due to concurrent update`;
+//!      (joins / FROM) run the plan again ([`rerun_input`]), or return 40001 if it cannot;
 //!      else evaluate every qual over `latest` (`eval::eval_qual`); any false -> skip the row (`None`);
 //!      otherwise rebuild the input row as `latest ++ rowid ++ <extra columns unchanged>` and continue
 //!      with `latest` as the old image (assignments are re-evaluated against it).
@@ -26,6 +26,8 @@
 //!    `index_maint::update_entries(.., modified_cols)` -> `after::queue_row_events`. Returns the new image.
 //! A target row matched by SEVERAL input rows is updated once (first match): the caller
 //! (`modify`) dedups by rowid before calling.
+use std::rc::Rc;
+
 use pgarbor_sql::ir::WcoKind;
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_core::locks::LockMode;
@@ -41,6 +43,7 @@ use crate::after;
 use crate::index_maint;
 use crate::rowstore::{self, RowLock};
 use crate::context::ExecContext;
+use crate::recheck::Recheck;
 use crate::runtime::Executor;
 use crate::tabledesc::TableDesc;
 
@@ -49,7 +52,7 @@ use crate::tabledesc::TableDesc;
 #[derive(Clone, Debug, Default)]
 pub struct EpqPolicy {
     /// Qualifications to re-check against the latest row version (expressions over a TABLE row,
-    /// `InputRef(attnum-1)`); `None` = EPQ unsupported for this plan shape (joins): 40001.
+    /// `InputRef(attnum-1)`); `None` for joins, which use `again`, else 40001.
     pub quals: Option<Vec<BoundExpr>>,
     /// The writer is a MERGE, which names its change differently in 27000 errors.
     pub merge: bool,
@@ -58,6 +61,8 @@ pub struct EpqPolicy {
     /// Instead of `quals` for a target whose rows are read from several tables: the conditions on the rows
     /// of each, by table. A table that is not listed is one EPQ does not support.
     pub members: Vec<(pgarbor_common::Oid, MemberQuals)>,
+    /// For a plan with joins: how to run it again over the input row with the latest version of the target.
+    pub(crate) again: Option<Rc<Recheck>>,
 }
 
 /// The conditions of a scan of one inheritance member (or of the target itself, among its members).
@@ -136,9 +141,10 @@ pub fn update_one(
                     let Some(rebuilt) = again else { return Ok(None) };
                     return update_locked(ex, td, target, spec, &rebuilt, rowid, latest, change);
                 }
-                let quals = match &policy.quals {
-                    Some(q) => q,
-                    None => return Err(serialization_failure()),
+                let Some(quals) = &policy.quals else {
+                    let again = rerun_input(ex, td, td, policy, &latest, input, rowid, mode)?;
+                    let Some(rebuilt) = again else { return Ok(None) };
+                    return update_locked(ex, td, target, spec, &rebuilt, rowid, latest, change);
                 };
                 if latest.len() != n {
                     return Err(PgError::internal(format!(
@@ -163,6 +169,28 @@ pub fn update_one(
         None => input,
     };
     update_locked(ex, td, target, spec, eval_row, rowid, old_row, change)
+}
+
+/// EvalPlanQual of a plan with joins: `latest`, a later version of a row of `mtd` (the target `td` or a member of
+/// it), takes the place of the version the plan read, and the joins' conditions are tested again with the rows of
+/// the other tables as they were. `None` when the row no longer meets them; 40001 for a plan that cannot run again.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rerun_input(
+    ex: &mut Executor,
+    td: &TableDesc,
+    mtd: &TableDesc,
+    policy: &EpqPolicy,
+    latest: &[Datum],
+    input: &[Datum],
+    rowid: u64,
+    mode: LockMode,
+) -> Result<Option<Vec<Datum>>> {
+    let again = policy.again.clone().ok_or_else(serialization_failure)?;
+    rowstore::mark_locked(ex, mtd.oid, rowid, mode)?;
+    let mut row = if mtd.oid == td.oid { latest.to_vec() } else { crate::partition::convert_row(mtd, td, latest) };
+    row.extend_from_slice(input.get(td.ncols()..).unwrap_or_default());
+    ex.refresh_system_columns(&mut row, mtd.oid, rowid, &policy.system)?;
+    again.run(ex, &row)
 }
 
 /// The input row over again for the version `latest` of its target row: that image, then the input's

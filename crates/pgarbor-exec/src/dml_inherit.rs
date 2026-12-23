@@ -67,7 +67,9 @@ pub(crate) fn changed_input(
     rowid: u64,
     mode: LockMode,
 ) -> Result<Option<Vec<Datum>>> {
-    let quals = policy.member(mtd.oid).ok_or_else(concurrent_update)?;
+    let Some(quals) = policy.member(mtd.oid) else {
+        return crate::dml_update::rerun_input(ex, td, mtd, policy, latest, input, rowid, mode);
+    };
     rowstore::mark_locked(ex, mtd.oid, rowid, mode)?;
     let mut scanned = latest.to_vec();
     scanned.push(tid::from_rowid(rowid)?);

@@ -74,6 +74,11 @@ pub fn delete_one(
                 if crate::dml_inherit::changed_input(ex, td, td, policy, &latest, input, rowid, mode)?.is_none() {
                     return Ok(None);
                 }
+            } else if policy.quals.is_none() {
+                let mode = LockMode::ForUpdate;
+                if crate::dml_update::rerun_input(ex, td, td, policy, &latest, input, rowid, mode)?.is_none() {
+                    return Ok(None);
+                }
             } else {
                 let quals = epq_quals(policy)?;
                 rowstore::mark_locked(ex, td.oid, rowid, LockMode::ForUpdate)?;

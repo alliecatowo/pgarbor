@@ -30,12 +30,13 @@
 //! target table (`with_rowid`) with nothing else (no joins, no `ProjectSet`, no sub-queries as the
 //! scan source) is "simple": the quals to re-check are the scan `filter`, the `index_cond`s (when the scan
 //! is an `IndexScan`) and every `Filter::predicate`, all expressed over the target table row. Anything
-//! else yields `EpqPolicy { quals: None }`.
+//! else yields `EpqPolicy { quals: None }`, with the whole plan to run again ([`Recheck`]) when it reaches the target.
 //! `InputRef` slots in those quals index the scan's output = the table row, so they can be evaluated
 //! directly over a `latest` image.
 //! A target with inheritance members reads an `Append` of such scans, each under a projection to the target's
 //! layout, or the only one that pruning left: `EpqPolicy::members` has the quals of each member.
 //! MERGE tests a changed row, of the target or a member, with its own join condition (`lock_merge_target`).
+use crate::recheck::Recheck;
 use std::collections::{HashSet, VecDeque};
 use std::rc::Rc;
 
@@ -1128,10 +1129,12 @@ pub fn epq_policy(input: &PlanNode) -> Result<EpqPolicy> {
         NodeKind::Append(a) => a.children.as_slice(),
         // The only member that is left.
         NodeKind::Project(_) => std::slice::from_ref(scan),
-        _ => return Ok(EpqPolicy::default()),
+        _ => &[],
     };
-    let members = children.iter().filter_map(|child| member_quals(child, &filters)).collect();
-    Ok(EpqPolicy { members, ..EpqPolicy::default() })
+    let members: Vec<_> = children.iter().filter_map(|child| member_quals(child, &filters)).collect();
+    // Anything else, such as joins, runs again as a whole.
+    let again = members.is_empty().then(|| Recheck::of(input)).filter(Recheck::reaches_target).map(Rc::new);
+    Ok(EpqPolicy { members, again, ..EpqPolicy::default() })
 }
 
 fn below_filters<'a>(mut node: &'a PlanNode, filters: &mut Vec<&'a BoundExpr>) -> &'a PlanNode {
