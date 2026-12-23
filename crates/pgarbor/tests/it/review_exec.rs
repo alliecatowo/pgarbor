@@ -37,3 +37,32 @@ fn a_table_function_is_scanned_forward_only() {
         execute(&mut s, "ROLLBACK");
     }
 }
+
+#[test]
+fn only_an_owner_drops_an_index_concurrently() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    for sql in ["CREATE TABLE u(x int)", "CREATE UNIQUE INDEX ux ON u((x + 0))", "CREATE ROLE other", "SET ROLE other"] {
+        execute(&mut s, sql);
+    }
+    assert_eq!(seen(&mut s, "DROP INDEX CONCURRENTLY ux"), "42501 must be owner of index ux");
+    execute(&mut s, "RESET ROLE");
+    execute(&mut s, "INSERT INTO u VALUES (1)");
+    assert_eq!(seen(&mut s, "INSERT INTO u VALUES (1)"), "23505 duplicate key value violates unique constraint \"ux\"");
+    assert_eq!(seen(&mut s, "SELECT indisvalid, indisready, indislive FROM pg_index WHERE indexrelid = 'ux'::regclass"), "t|t|t");
+}
+
+#[test]
+fn a_concurrent_drop_that_gives_up_leaves_the_index_enforced() {
+    let db = Database::in_memory().expect("create");
+    let mut holder = session(&db, "main");
+    for sql in ["CREATE TABLE u(x int)", "CREATE UNIQUE INDEX ux ON u(x)", "BEGIN", "INSERT INTO u VALUES (1)"] {
+        execute(&mut holder, sql);
+    }
+    let mut s = session(&db, "main");
+    execute(&mut s, "SET lock_timeout = '100ms'");
+    assert_eq!(seen(&mut s, "DROP INDEX CONCURRENTLY ux"), "55P03 canceling statement due to lock timeout");
+    execute(&mut holder, "COMMIT");
+    assert_eq!(seen(&mut s, "SELECT indisvalid, indisready, indislive FROM pg_index WHERE indexrelid = 'ux'::regclass"), "f|t|t");
+    assert_eq!(seen(&mut s, "INSERT INTO u VALUES (1)"), "23505 duplicate key value violates unique constraint \"ux\"");
+}
