@@ -139,3 +139,16 @@ fn explain_declare_shows_the_plan_of_the_query() {
     assert_eq!(declared, query);
     is_error(&mut s, "FETCH FROM c", "34000", "cursor \"c\" does not exist");
 }
+
+#[test]
+fn lock_table_in_a_multi_statement_string_runs_in_the_implicit_block() {
+    // PG: a simple query with several statements is one implicit transaction block, so LOCK TABLE is
+    // allowed there and its relation check (42809, materialized views cannot be locked) comes first.
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t(a int)");
+    execute(&mut s, "CREATE MATERIALIZED VIEW mv AS SELECT 1 AS x");
+    assert!(s.simple_query("LOCK TABLE t; SELECT 1").is_ok());
+    let e = s.simple_query("LOCK TABLE mv; BEGIN; VACUUM t").expect_err("materialized view");
+    assert_eq!((e.sqlstate.code(), e.message.as_str()), ("42809", "cannot lock relation \"mv\""));
+}

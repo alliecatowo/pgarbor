@@ -1133,15 +1133,8 @@ fn bind_reindex(
     concurrently: bool,
 ) -> Result<BoundStatement> {
     let opts = reindex_options(options)?;
-    if let Some(name) = &opts.tablespace {
-        use pgarbor_catalog::errors;
-        let (snap, database) = (b.env.snapshot(), b.env.database());
-        let space = snap.tablespace_by_name(name).ok_or_else(|| errors::tablespace_does_not_exist(name))?;
-        let is_default = space.oid == snap.default_tablespace_of(database);
-        if !is_default && !snap.may_create_in_tablespace(space, database, b.env.current_user())? {
-            return Err(errors::permission_denied_for("tablespace", name));
-        }
-    }
+    // The tablespace is looked up and its CREATE right checked when the command runs (PG `ExecReindex`), after
+    // the event triggers for the command have fired.
     let tablespace = opts.tablespace.clone();
     let concurrently = concurrently || opts.concurrently;
     // indexcmds.c `ExecReindex`: system catalogs cannot be rebuilt concurrently.

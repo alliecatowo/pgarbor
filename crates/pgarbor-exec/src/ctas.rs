@@ -86,6 +86,11 @@ pub fn exec_create_table_as(cx: &mut ExecContext, bound: &BoundCreateTableAs, pl
         return Err(PgError::internal("CREATE TABLE AS requires a plan"));
     }
     let existed = cx.se.env.snapshot().class_in_namespace(spec.namespace, &spec.name).is_some();
+    // PG creates the table, which checks CREATE on its schema (an error without a position), before the query
+    // runs. An existing name was refused or skipped by the binder, so only a free name gets the check.
+    if !existed {
+        cx.se.env.check_schema_create(spec.namespace)?;
+    }
     // The query runs before the table exists, so it cannot see the table it creates (PG runs the query on the
     // snapshot taken before the command's own catalog changes). Its rows are spooled and inserted afterwards.
     let spooled = match plan {

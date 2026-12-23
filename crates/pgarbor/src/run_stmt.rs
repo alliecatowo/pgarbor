@@ -749,6 +749,7 @@ fn command_name(stmt: &BoundStatement) -> &'static str {
         S::Update(_) => "UPDATE",
         S::Delete(_) => "DELETE",
         S::Merge(_) => "MERGE",
+        S::CreateTableAs(c) if c.select_into => "SELECT INTO",
         S::CreateTableAs(_) => "CREATE TABLE AS",
         S::Truncate(_) => "TRUNCATE",
         S::CreateSchema { .. } => "CREATE SCHEMA",

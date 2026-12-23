@@ -46,7 +46,7 @@ use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use pgarbor_plan::plan::{
     ConflictPlanAction, InsertSpec, MergePlanActionKind, MergeSpec, ModifyOp, ModifyTableNode, ModifyTarget, NodeKind,
-    PlanNode, UpdateSpec,
+    PlanKind, PlanNode, UpdateSpec,
 };
 use pgarbor_plan::explain_fmt::{MergeTuples, ScanCounters};
 use pgarbor_sql::ir::MergeMatchKind;
@@ -288,7 +288,17 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
     // It asks for the rights the statement needs: a MERGE whose actions all do nothing only reads.
     let writes = n.merge.as_ref().is_none_or(|m| m.actions.iter().any(|a| !matches!(a.kind, MergePlanActionKind::DoNothing)));
     if writes && !temp_target && !b.cx.se.options.explain_only {
-        b.cx.txn.check_writable(command)?;
+        // PG `ExecCheckXactReadOnly` names the whole statement (`CreateCommandName` of the top plan), so a
+        // data-modifying CTE under a SELECT is refused as `SELECT`.
+        let top = match b.plan.kind {
+            PlanKind::Select => "SELECT",
+            PlanKind::Insert => "INSERT",
+            PlanKind::Update => "UPDATE",
+            PlanKind::Delete => "DELETE",
+            PlanKind::Merge => "MERGE",
+            PlanKind::Populate => command,
+        };
+        b.cx.txn.check_writable(top)?;
     }
     let input = b.child(&n.input)?;
     let mut policy = match n.op {

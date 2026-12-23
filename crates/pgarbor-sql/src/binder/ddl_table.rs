@@ -1420,10 +1420,11 @@ pub(super) fn remember_identity_table(b: &mut Binder, namespace: Oid, relname: &
     b.scratch.insert("identity_relname", relname.to_string());
 }
 
+/// The schema and persistence a CREATE TABLE AS / SELECT INTO creates in. The CREATE privilege on the schema is
+/// not checked here: PG checks it when the table is created, after the query is planned and after the target name
+/// is found taken (`ExecCreateTableAs`), so `exec_create_table_as` makes that check.
 fn ctas_creation_target(b: &Binder, qn: &QualName, persistence: Persistence) -> Result<(Oid, Persistence)> {
-    let (ns, persistence) = b.env.relation_creation_target(qn.schema.as_deref(), &qn.name, persistence)?;
-    b.env.check_schema_create(ns)?;
-    Ok((ns, persistence))
+    b.env.relation_creation_target(qn.schema.as_deref(), &qn.name, persistence)
 }
 
 /// Target of `SELECT ... INTO name`: one to three identifiers.

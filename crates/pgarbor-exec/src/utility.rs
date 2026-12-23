@@ -991,10 +991,11 @@ fn reindex(
     multiple: bool,
     tablespace: Option<&str>,
 ) -> Result<ExecResult> {
+    // PG `ExecReindex` looks the tablespace up and checks its CREATE right before it looks at the targets.
+    let space = reindex_tablespace(cx, tablespace)?;
     if !multiple {
         check_system_targets(cx.se.env.snapshot(), targets, concurrently, tablespace.is_some())?;
     }
-    let space = reindex_tablespace(cx, tablespace)?;
     let items = reindex_plan(cx.se.env.snapshot(), targets)?;
     // An index the command names is rebuilt alone, without that of the TOAST table.
     let whole = targets.iter().all(|target| cx.se.env.snapshot().index(*target).is_none());
