@@ -67,7 +67,14 @@ pub(crate) fn changed_input(
     rowid: u64,
     mode: LockMode,
 ) -> Result<Option<Vec<Datum>>> {
-    let quals = policy.member(mtd.oid).ok_or_else(concurrent_update)?;
+    let Some(quals) = policy.member(mtd.oid) else {
+        let join = policy.join.as_ref().ok_or_else(concurrent_update)?;
+        rowstore::mark_locked(ex, mtd.oid, rowid, mode)?;
+        let mut row = partition::convert_row(mtd, td, latest);
+        row.extend_from_slice(input.get(td.ncols()..).unwrap_or_default());
+        ex.refresh_system_columns(&mut row, mtd.oid, rowid, &policy.system)?;
+        return join.run(ex, &row);
+    };
     rowstore::mark_locked(ex, mtd.oid, rowid, mode)?;
     let mut scanned = latest.to_vec();
     scanned.push(tid::from_rowid(rowid)?);

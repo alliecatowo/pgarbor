@@ -297,6 +297,12 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
         ModifyOp::Merge => EpqPolicy { merge: true, ..EpqPolicy::default() },
     };
     policy.system.clone_from(&n.target_system);
+    if matches!(n.op, ModifyOp::Update | ModifyOp::Delete)
+        && policy.quals.is_none()
+        && let Some(slot) = n.rowid_slot
+    {
+        policy.join = crate::recheck::Recheck::of_join(&n.input, slot as usize).map(Rc::new);
+    }
     // Anything else in the input row, a joined table's columns say, belongs to the version that was read.
     if n.input.width() != b.table_desc(oid)?.ncols() + 1 + policy.system.len() {
         policy.members.clear();
@@ -709,7 +715,7 @@ impl RowSource for ModifyTableOp {
 }
 
 /// 21000 for a MERGE that updates or deletes the same target row twice (PG `ExecMergeMatched`).
-fn merge_twice() -> PgError {
+pub(crate) fn merge_twice() -> PgError {
     PgError::new(pgarbor_common::SqlState::CARDINALITY_VIOLATION, "MERGE command cannot affect row a second time")
         .with_hint("Ensure that not more than one source row matches any one target row.")
 }

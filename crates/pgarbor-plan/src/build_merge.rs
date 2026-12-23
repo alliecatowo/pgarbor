@@ -125,10 +125,13 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
     if !m.target_quals.is_empty() {
         scan.policies = crate::qual_order::policies(st, m.target_quals.clone())?;
     }
+    // The rows of a system catalog have no rowid either: the executor finds them by OID.
+    let catalog = matches!(scan.source, crate::logical::ScanSource::Table { is_virtual: true, .. });
+    scan.with_rowid &= !catalog;
     let mut target_lp = build::scan_to_plan(st, &m.range_table, scan)?;
     build::add_table_identity(&mut target_lp, &extras.identity, by_target);
-    // The rows of a view have no rowid: a marker of their own tells whether a target row joined.
-    let target_marker = is_triggered_view(&m.range_table, m.target_rt).then(|| BoundExpr::bool_const(false));
+    // The rows of a view or a catalog have no rowid: a marker of their own tells whether a target row joined.
+    let target_marker = (catalog || is_triggered_view(&m.range_table, m.target_rt)).then(|| BoundExpr::bool_const(false));
     if let Some(marker) = &target_marker {
         target_lp = with_marker(st, target_lp, marker.clone(), "?merge_target?");
     }

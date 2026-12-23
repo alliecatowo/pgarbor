@@ -58,6 +58,9 @@ pub struct EpqPolicy {
     /// Instead of `quals` for a target whose rows are read from several tables: the conditions on the rows
     /// of each, by table. A table that is not listed is one EPQ does not support.
     pub members: Vec<(pgarbor_common::Oid, MemberQuals)>,
+    /// For a target that is joined, which `quals` and `members` do not describe: the plan below, to run
+    /// again with the latest version of the target row.
+    pub join: Option<std::rc::Rc<crate::recheck::Recheck>>,
 }
 
 /// The conditions of a scan of one inheritance member (or of the target itself, among its members).
@@ -134,6 +137,12 @@ pub fn update_one(
                 if policy.member(td.oid).is_some() {
                     let again = crate::dml_inherit::changed_input(ex, td, td, policy, &latest, input, rowid, mode)?;
                     let Some(rebuilt) = again else { return Ok(None) };
+                    return update_locked(ex, td, target, spec, &rebuilt, rowid, latest, change);
+                }
+                if let (None, Some(join)) = (&policy.quals, &policy.join) {
+                    rowstore::mark_locked(ex, td.oid, rowid, mode)?;
+                    let rebuilt = latest_input(ex, td, &policy.system, &latest, input, rowid)?;
+                    let Some(rebuilt) = join.run(ex, &rebuilt)? else { return Ok(None) };
                     return update_locked(ex, td, target, spec, &rebuilt, rowid, latest, change);
                 }
                 let quals = match &policy.quals {

@@ -252,3 +252,24 @@ fn an_index_only_scan_reads_the_row() {
     run(&mut a, "COMMIT");
     assert_eq!(state(&mut b, "COMMIT").as_deref(), Some("40001"));
 }
+
+/// PostgreSQL's spec `multiple-row-versions`, cut down: the third transaction replaces a version the
+/// first one never read, so it is not a pivot and commits.
+#[test]
+fn replacing_an_unseen_version_is_no_conflict_with_its_reader() {
+    let (db, mut a, mut b) = pair("CREATE TABLE t(id int primary key, v int); INSERT INTO t VALUES(1,0),(2,0)");
+    let mut c = db.session("main", SessionOptions::default()).expect("session c");
+    let mut d = db.session("main", SessionOptions::default()).expect("session d");
+    run(&mut a, BEGIN);
+    run(&mut a, "SELECT * FROM t WHERE id=1");
+    run(&mut b, BEGIN);
+    run(&mut b, "UPDATE t SET v=1 WHERE id=1");
+    run(&mut b, "COMMIT");
+    run(&mut c, BEGIN);
+    run(&mut c, "UPDATE t SET v=2 WHERE id=1");
+    run(&mut c, "SELECT * FROM t WHERE id=2");
+    run(&mut d, BEGIN);
+    run(&mut d, "UPDATE t SET v=3 WHERE id=2");
+    run(&mut d, "COMMIT");
+    run(&mut c, "COMMIT");
+}
