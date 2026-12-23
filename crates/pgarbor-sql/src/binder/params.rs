@@ -138,6 +138,9 @@ pub fn bind_param(b: &mut Binder, text: &str, pos: Option<u32>) -> Result<BoundE
     if super::plhook::param_limit(b.src).is_some_and(|limit| n > limit) {
         return Err(no_such_param(&n.to_string(), pos));
     }
+    if let Some(variable) = super::plhook::numbered_variable(b.src, n, pos)? {
+        return Ok(variable);
+    }
     ensure_slots(&mut b.params, n);
     b.first_param_ref.get_or_insert((n, pos));
     if n > b.params.max_referenced {
