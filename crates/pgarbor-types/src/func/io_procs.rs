@@ -54,19 +54,19 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
     let f: ScalarFn = if proc.nargs == 1 && proc.ret == BYTEA
         // The array, range and record routines serve a pseudo-type argument.
         && TYPES.iter().any(|t| {
-            t.send == proc.prosrc
+            routine_is(t.send, proc)
                 || t.oid == first && ["array_send", "range_send", "multirange_send"].contains(&proc.prosrc)
         })
     {
         send
-    } else if proc.nargs == 1 && proc.ret == CSTRING && TYPES.iter().any(|t| t.output == proc.prosrc) {
+    } else if proc.nargs == 1 && proc.ret == CSTRING && TYPES.iter().any(|t| routine_is(t.output, proc)) {
         output
     } else if proc.prosrc == "domain_in" && proc.nargs == 3 {
         domain_input
     } else if first == CSTRING
         && matches!(proc.nargs, 1 | 3)
         // A routine shared by many types (`array_in`, `enum_in`, ...) does not name its result type.
-        && TYPES.iter().any(|t| t.oid == proc.ret && t.input == proc.prosrc)
+        && TYPES.iter().any(|t| t.oid == proc.ret && routine_is(t.input, proc))
     {
         input
     } else {
@@ -80,6 +80,13 @@ fn argument<'a>(args: &'a [Datum], ctx: &FuncCtx) -> Result<(&'a Datum, TypeId)>
         (Some(d), Some(ty)) => Ok((d, *ty)),
         _ => Err(PgError::internal("type I/O function called without a resolved argument")),
     }
+}
+
+/// Whether `routine`, the I/O routine a type names in pg_type, is `proc`. The name is the SQL name
+/// of the routine (`txid_snapshot_in`) and the C symbol is `prosrc` (`pg_snapshot_in`): PG aliases
+/// share one symbol, so either can be the one the type records.
+fn routine_is(routine: &str, proc: &BuiltinProc) -> bool {
+    routine == proc.name || routine == proc.prosrc
 }
 
 fn send(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
