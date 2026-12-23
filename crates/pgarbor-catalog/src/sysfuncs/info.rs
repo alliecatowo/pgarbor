@@ -209,8 +209,12 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
         "pg_get_object_address" => object_address_record(env, args),
         "obj_description" => {
             if args.len() < 2 {
-                // Deprecated one-argument form: searched every catalog; PGArbor returns NULL.
-                return Ok(Datum::Null);
+                // Deprecated one-argument form: any catalog's object-level row for this oid.
+                let Some(oid) = arg_oid(args, 0) else { return Ok(Datum::Null) };
+                return Ok(match env.snapshot().description_of_object(oid) {
+                    Some(s) => Datum::Text(s.to_string()),
+                    None => Datum::Null,
+                });
             }
             let (Some(oid), Some(cat)) = (arg_oid(args, 0), args[1].as_str()) else { return Ok(Datum::Null) };
             Ok(match catalog_classoid(cat) {
@@ -345,6 +349,10 @@ fn object_address_record(env: &CatalogEnv, args: &[Datum]) -> Result<Datum> {
     if names.items.is_empty() {
         return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "name list length must be at least 1"));
     }
+    let parts: Vec<String> = names.items.iter().filter_map(|d| d.as_str().map(str::to_string)).collect();
+    if let Some(address) = relation_object_address(env, ttype, &parts)? {
+        return Ok(address);
+    }
     let [Datum::Text(name)] = names.items.as_slice() else {
         if names.items.len() != 1 && matches!(ttype.as_str(), "event trigger" | "role" | "database" | "schema") {
             return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "name list length must be exactly 1"));
@@ -382,6 +390,54 @@ fn object_address_record(env: &CatalogEnv, args: &[Datum]) -> Result<Datum> {
         _ => return Err(PgError::unimplemented("CAT-46", format!("pg_get_object_address for {ttype}"))),
     };
     Ok(Datum::Record(vec![Datum::Oid(class.classid()), Datum::Oid(oid), Datum::Int4(0)]))
+}
+
+/// `pg_get_object_address` for the relation kinds and `table column` (PG `get_object_address_relobject`,
+/// `get_object_address_attribute`): the relation must exist and have the kind the type word names.
+/// `None` for any other type word.
+fn relation_object_address(env: &CatalogEnv, ttype: &str, parts: &[String]) -> Result<Option<Datum>> {
+    let kinds: &[RelKind] = match ttype {
+        "table" => &[RelKind::Table, RelKind::PartitionedTable],
+        "index" => &[RelKind::Index, RelKind::PartitionedIndex],
+        "sequence" => &[RelKind::Sequence],
+        "view" => &[RelKind::View],
+        "materialized view" => &[RelKind::MatView],
+        "foreign table" => &[RelKind::ForeignTable],
+        "table column" => return column_object_address(env, parts).map(Some),
+        _ => return Ok(None),
+    };
+    let (oid, name) = resolve_relation_text(env, &quoted_qualified_name(parts))?;
+    let snap = env.snapshot();
+    let Some(rel) = snap.relation(oid) else { return Ok(None) };
+    if !kinds.contains(&rel.kind) {
+        let article = if ttype.starts_with(['a', 'e', 'i', 'o', 'u']) { "an" } else { "a" };
+        return Err(PgError::new(
+            SqlState::WRONG_OBJECT_TYPE,
+            format!("\"{name}\" is not {article} {ttype}"),
+        ));
+    }
+    Ok(Some(Datum::Record(vec![Datum::Oid(class_oid::PG_CLASS), Datum::Oid(oid), Datum::Int4(0)])))
+}
+
+/// `table column` of `pg_get_object_address`: the last name is the column, the others name its relation.
+fn column_object_address(env: &CatalogEnv, parts: &[String]) -> Result<Datum> {
+    let Some((column, relation)) = parts.split_last().filter(|(_, rel)| !rel.is_empty()) else {
+        return Err(PgError::new(SqlState::SYNTAX_ERROR, "column name must be qualified"));
+    };
+    let (oid, _) = resolve_relation_text(env, &quoted_qualified_name(relation))?;
+    let snap = env.snapshot();
+    let Some(attnum) = snap.relation(oid).and_then(|rel| rel.column_by_name(column)).map(|c| c.attnum) else {
+        return Err(PgError::new(
+            SqlState::UNDEFINED_COLUMN,
+            format!("column \"{column}\" of relation \"{}\" does not exist", relation.join(".")),
+        ));
+    };
+    Ok(Datum::Record(vec![Datum::Oid(class_oid::PG_CLASS), Datum::Oid(oid), Datum::Int4(i32::from(attnum))]))
+}
+
+/// A qualified name as SQL text, every part double-quoted, for the name resolvers that take text.
+fn quoted_qualified_name(parts: &[String]) -> String {
+    parts.iter().map(|p| format!("\"{}\"", p.replace('"', "\"\""))).collect::<Vec<_>>().join(".")
 }
 
 fn address_args(args: &[Datum]) -> Result<Option<ObjectAddress>> {

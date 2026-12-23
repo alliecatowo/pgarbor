@@ -290,7 +290,7 @@ fn take_chars(s: &str, skip: usize, take: Option<usize>) -> &str {
 }
 
 /// `varstr_cmp` under the C collation: `memcmp` on the common prefix, then the shorter string first.
-fn str_cmp(x: &[u8], y: &[u8]) -> i32 {
+pub(crate) fn str_cmp(x: &[u8], y: &[u8]) -> i32 {
     let common = crate::compare::pg_memcmp(x, y);
     if common != 0 {
         return common;
