@@ -200,9 +200,11 @@ pub fn exec_create_index(cx: &mut ExecContext, spec: &IndexSpec) -> Result<ExecR
     if !cx.txn.lock_relation(spec.table, mode, WaitPolicy::Block)? {
         return Err(crate::error::relation_lock_not_available(&spec.table.to_string()));
     }
-    if !concurrently {
-        cx.txn.ensure_rewrite_snapshot(&[spec.table])?;
-    }
+    let read: &[pgarbor_common::Oid] = if concurrently { &[] } else { std::slice::from_ref(&spec.table) };
+    crate::ddl_followup::with_table_rows(cx, read, |cx| create_index(cx, spec, concurrently))
+}
+
+fn create_index(cx: &mut ExecContext, spec: &IndexSpec, concurrently: bool) -> Result<ExecResult> {
     crate::after::check_not_in_use(cx, cx.se.env.snapshot(), spec.table, "CREATE INDEX")?;
     if concurrently {
         return crate::concurrent_index::create(cx, spec);

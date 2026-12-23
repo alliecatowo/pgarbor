@@ -77,6 +77,16 @@ impl Txn {
         tables.insert(table, subxact);
     }
 
+    /// An index of `table` is being built from newer rows than the transaction's snapshot shows, so it
+    /// may not lead to all of those (PG `indcheckxmin`).
+    pub fn note_indexed_later(&mut self, table: RelId) {
+        self.indexed_later.insert(table);
+    }
+
+    pub fn indexed_later(&self) -> impl Iterator<Item = RelId> + '_ {
+        self.indexed_later.iter().copied()
+    }
+
     /// What the relation holds for older snapshots changes when the current subtransaction commits.
     pub fn note_storage_change(&mut self, relation: RelId, change: StorageChange) {
         self.storage_changes.push((self.current_subxact(), relation, change));

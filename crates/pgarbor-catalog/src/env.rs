@@ -40,6 +40,8 @@ pub struct CatalogEnv {
     committed: Option<CatalogSnapshot>,
     /// See [`CatalogEnv::with_transaction_catalog`].
     transaction_catalog: Option<CatalogSnapshot>,
+    /// See [`CatalogEnv::with_indexed_later`].
+    indexed_later: Vec<Oid>,
     changed_catalog: bool,
     /// Catalogs of other branches; `None` without a database behind the environment.
     branch_catalogs: Option<crate::branch_read::BranchCatalogsRef>,
@@ -165,6 +167,7 @@ impl CatalogEnv {
             pending: Default::default(),
             committed: None,
             transaction_catalog: None,
+            indexed_later: Vec::new(),
             changed_catalog: false,
             branch_catalogs: None,
             record_shapes: Arc::default(),
@@ -348,6 +351,12 @@ impl CatalogEnv {
         self
     }
 
+    /// Tables this transaction indexed from rows newer than its snapshot: their indexes may miss rows it sees.
+    pub fn with_indexed_later(mut self, tables: Vec<Oid>) -> CatalogEnv {
+        self.indexed_later = tables;
+        self
+    }
+
     /// Same env for a transaction whose snapshot is older than the catalog it looks names up in: `catalog` is
     /// the committed one as of that snapshot. `changed`: the transaction itself changed the catalog.
     pub fn with_transaction_catalog(mut self, catalog: Option<CatalogSnapshot>, changed: bool) -> CatalogEnv {
@@ -376,6 +385,10 @@ impl CatalogEnv {
     /// Whether `index` leads to all rows of its table that the transaction's snapshot shows. One made after
     /// that snapshot does not, unless its table is as new or this transaction made it.
     pub fn index_covers_snapshot(&self, index: &crate::model::Index) -> bool {
+        // Indexed by this transaction from rows newer than its snapshot.
+        if self.indexed_later.contains(&index.table) {
+            return false;
+        }
         self.transaction_catalog.as_ref().is_none_or(|then| {
             then.index(index.oid).is_some()
                 || then.relation(index.table).is_none()

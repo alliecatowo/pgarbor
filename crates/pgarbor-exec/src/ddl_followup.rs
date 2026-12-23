@@ -98,9 +98,45 @@ pub(crate) fn run_followups_by_table(
     let mut scanned: Vec<Oid> = follow_ups.iter().filter_map(scanned_table).collect();
     scanned.sort_unstable();
     scanned.dedup();
-    if !scanned.is_empty() {
-        cx.txn.ensure_rewrite_snapshot(&scanned)?;
+    // Composite values are changed in place: the latest rows would then show as this transaction's own.
+    let changed_in_place: Vec<Oid> = (follow_ups.iter())
+        .filter_map(|f| match f {
+            FollowUp::ConformComposite { table, .. } => Some(*table),
+            _ => None,
+        })
+        .collect();
+    if !changed_in_place.is_empty() {
+        cx.txn.ensure_rewrite_snapshot(&changed_in_place)?;
     }
+    with_table_rows(cx, &scanned, |cx| run_followups_on_rows(cx, follow_ups, rewrites))
+}
+
+/// Run `work`, which reads all rows of `tables` and of their partitions and children.
+pub(crate) fn with_table_rows<T>(
+    cx: &mut ExecContext,
+    tables: &[Oid],
+    work: impl FnOnce(&mut ExecContext) -> Result<T>,
+) -> Result<T> {
+    let snap = cx.se.env.snapshot();
+    let mut all: Vec<Oid> = tables.iter().flat_map(|t| snap.inheritance_tree(*t)).chain(tables.iter().copied()).collect();
+    all.sort_unstable();
+    all.dedup();
+    let prior = match all.is_empty() {
+        true => None,
+        false => cx.txn.begin_table_read(&all)?,
+    };
+    let result = work(cx);
+    if let Some(prior) = prior {
+        cx.txn.end_latest_read(prior);
+    }
+    result
+}
+
+fn run_followups_on_rows(
+    cx: &mut ExecContext,
+    follow_ups: &[FollowUp],
+    rewrites: &[(Oid, ColumnRewrite)],
+) -> Result<()> {
     // Several sub-commands of one ALTER TABLE each queue a rewrite, but `rewrites` already holds
     // every column change: rewrite each table once (tablecmds.c phase 3), or the USING expressions
     // would be applied again to already converted rows.

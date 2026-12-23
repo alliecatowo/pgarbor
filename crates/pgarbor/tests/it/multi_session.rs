@@ -490,3 +490,27 @@ fn every_gin_search_reads_the_pending_list() {
         (2, "COMMIT", ""),
     ]);
 }
+
+#[test]
+fn ddl_under_a_transaction_snapshot_reads_the_latest_rows() {
+    let setup = "CREATE TABLE t(a int primary key, b int); INSERT INTO t VALUES (1,1),(2,2),(3,3); \
+                 CREATE TABLE u(a int, b int); INSERT INTO u VALUES (1,1)";
+    run(setup, &[
+        (1, RR, "1"),
+        (2, "DELETE FROM t WHERE a = 1; UPDATE t SET b = 20 WHERE a = 2; INSERT INTO t VALUES (4,4)", ""),
+        (2, "INSERT INTO u VALUES (2,2)", ""),
+        // An index gets every row, and the transaction still sees its own snapshot's.
+        (1, "CREATE INDEX ON u(a)", ""),
+        (1, "SELECT * FROM u ORDER BY a", "1|1"),
+        (1, "SAVEPOINT s", ""),
+        (1, "ALTER TABLE t ALTER COLUMN b TYPE bigint", ""),
+        (1, "SELECT * FROM t ORDER BY a", "2|20; 3|3; 4|4"),
+        (1, "ROLLBACK TO s", ""),
+        (1, "SELECT * FROM t ORDER BY a", "1|1; 2|2; 3|3"),
+        (1, "ALTER TABLE t ALTER COLUMN b TYPE bigint", ""),
+        (1, "SELECT * FROM t ORDER BY a", "2|20; 3|3; 4|4"),
+        (1, "COMMIT", ""),
+        (2, "SELECT * FROM t ORDER BY a", "2|20; 3|3; 4|4"),
+        (2, "SET enable_seqscan = off; SELECT * FROM u WHERE a = 2", "2|2"),
+    ]);
+}
