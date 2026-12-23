@@ -536,6 +536,9 @@ fn pg_get_expr(env: &CatalogEnv, args: &[Datum]) -> Result<Datum> {
     if rel != 0 && snap.class_identity(rel).is_none() {
         return Ok(Datum::Null);
     }
+    if rel != 0 {
+        env.check_expr_relations(text)?;
+    }
     // A partition bound holds constants only.
     if !pretty_arg(args, 2) || text.starts_with("FOR VALUES") || text == "DEFAULT" {
         return Ok(Datum::text(&deparse::case_layout(text)));
