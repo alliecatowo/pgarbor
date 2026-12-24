@@ -25,7 +25,7 @@ use pgarbor_types::{Datum, TypeEnv, TypeId};
 use self::column::{column_stats, ColumnSpec};
 use self::extended::Dimension;
 use crate::context::ExecContext;
-use crate::heap_space::{self, Cleanup, HeapSpace, Vacuumed};
+use crate::heap_space::{self, stored_columns, Cleanup, HeapSpace, Survey, Vacuumed};
 use crate::row_order::{self, UsedSlots};
 use crate::index_method::{self, brin, compared};
 use crate::rowstore::HeapCursor;
@@ -463,10 +463,10 @@ fn matching_rows(cx: &mut ExecContext, td: &TableDesc, predicate: &BoundExpr) ->
     let mut sampler = Sampler::new(SAMPLE_ROWS, u64::from(td.oid));
     let mut cursor = HeapCursor::new(td.oid);
     let mut ticks = 0u32;
-    while let Some((_, row)) = cursor.next(&mut ex, td, None)? {
+    while let Some((slot, row)) = cursor.next(&mut ex, td, None)? {
         ex.tick(&mut ticks)?;
         if eval::eval(&mut ex, predicate, &row)? == Datum::Bool(true) {
-            sampler.push(sampler.total as u64, row, None);
+            sampler.push(slot, row, None);
         }
     }
     Ok(sampler.finish())

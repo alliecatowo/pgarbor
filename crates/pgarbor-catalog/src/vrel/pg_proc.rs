@@ -349,7 +349,7 @@ fn builtin_proc_row(schema: &'static SystemRel, p: &BuiltinProc, snap: &CatalogS
         .set("proisstrict", d::bool_(p.strict))
         .set("proretset", d::bool_(p.retset))
         .set("provolatile", d::char_(p.volatility.as_char() as u8))
-        .set("proparallel", d::char_(catalog_data::builtin_parallel(p.oid)))
+        .set("proparallel", d::char_(pgarbor_types::catalog_data::builtin_parallel(p.oid)))
         .set("pronargs", d::int2(p.nargs as i16))
         .set("pronargdefaults", d::int2(p.ndefaults as i16))
         .set("prorettype", d::oid(p.ret))

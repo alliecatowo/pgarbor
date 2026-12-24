@@ -17,9 +17,8 @@ use super::scope::shift_levels;
 use crate::ir::{
     BoundExpr, BoundQuery, BoundStatement, CoercionForm, CteBody, DistinctSpec, ExprKind, FuncCallExpr, QueryBody, RangeColumn,
 };
-use crate::parser::{parse_in, parse_routine_body_in, Parsed, RawStatement};
+use crate::parser::{parse_in, parse_routine_body_in};
 use crate::source::SourceMap;
-use sqlparser::ast::Statement;
 
 pub(super) const LANG_SQL: Oid = 14;
 
@@ -120,11 +119,6 @@ fn analyze_body(b: &mut Binder, f: &Function, call: &FuncCallExpr, purpose: Purp
                 .with_detail(format!("Actual return type is {}.", name(value.ty.oid))))
         }
     }
-}
-
-fn is_query_or_dml(statement: &RawStatement) -> bool {
-    let Parsed::Ast(ast) = &statement.parsed else { return false };
-    matches!(**ast, Statement::Query(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::Merge(_))
 }
 
 /// The body of `f` if it is one statement, with the argument types of `call`.

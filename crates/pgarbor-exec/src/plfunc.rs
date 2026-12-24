@@ -207,6 +207,8 @@ pub(crate) fn call_checked_function(
         let engine = cx.se.env.snapshot().language(f.language).map(|l| l.engine());
         let out = match engine {
             Some(LanguageEngine::Sql) => {
+                // Arguments that conflict give the body no collation.
+                let collation = if collation == pgarbor_types::oids::INDETERMINATE_COLLATION { 0 } else { collation };
                 call_sql_function(cx, &f, &args, &arg_types, result_type, collation, want_set, const_args)
             }
             Some(LanguageEngine::PlPgSql) => crate::plpgsql::call_function(cx, &f, args, arg_types, result_type),
@@ -557,10 +559,11 @@ pub fn call_sql_function(
         };
         let mut run = |cx: &mut ExecContext| -> Result<spi::SpiResult> {
             let bound = {
-                // A SQL-standard body keeps the objects it was created with, whatever the caller's
-                // search_path reaches; a string body is read again by its names.
-                let _names = f.sql_body.as_ref().map(|body| cx.se.env.enter_stored(&body.sql, &body.depends_on));
-                let _casts = f.sql_body.as_ref().map(|body| cx.se.env.enter_stored_casts(body));
+                // A SQL-standard body was analyzed when the function was created: it keeps the objects it
+                // named then, whatever the caller's search_path.
+                let _stored = f.sql_body.as_ref().map(|body| {
+                    (cx.se.env.enter_stored(&body.sql, &body.depends_on), cx.se.env.enter_stored_casts(&body))
+                });
                 let transform = spi::transform_null_equals(cx);
                 spi::analyze(cx, raw, arg_types, Some(Rc::clone(&hook)), transform).map_err(analysis)?
             };

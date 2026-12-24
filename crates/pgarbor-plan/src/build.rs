@@ -47,7 +47,7 @@
 //! block is built; every node created for the block carries that level id in `LogicalPlan::level`.
 //! `build_select`, `build_range_scan`, `build_from_item` and `scan_to_plan` do not enter levels: they
 //! run inside the level opened by `build_query`.
-use pgarbor_catalog::model::acl_mode;
+use pgarbor_sql::predicate::strip_relabel;
 use pgarbor_catalog::model::RelKind;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::binder::rls::security_levels;
@@ -57,7 +57,7 @@ use crate::planner::{
 };
 use pgarbor_sql::ir::{
     BoundExpr, BoundQuery, BoundSelect, BoundValues, DistinctSpec, ExprKind, FromItem, JoinKind, QueryBody, RangeEntry, RangeKind,
-    SetOpBody, RulePrivilege,
+    SetOpBody,
 };
 use pgarbor_types::catalog_data::Volatility;
 use pgarbor_types::{Datum, TypeId};

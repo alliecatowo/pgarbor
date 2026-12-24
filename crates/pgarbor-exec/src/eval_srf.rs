@@ -72,7 +72,7 @@ pub fn open_srf_desc(
                 if f.volatility == pgarbor_catalog::model::FuncVolatility::Volatile {
                     cx.stmt.view = None;
                 }
-                let iter = crate::internal_fn::open_set(&*cx, &f, &args, &arg_types, result_type);
+                let iter = crate::internal_fn::open_set(&*cx, &f, &args, &arg_types, result_type, call.input_collation);
                 cx.stmt.view = caller_view;
                 iter
             });

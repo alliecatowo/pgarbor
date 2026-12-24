@@ -174,13 +174,7 @@ pub(super) fn null_unless_row(expr: BoundExpr, rt: u32) -> BoundExpr {
 
 /// Take the row versions out of the namespace once the list is bound, and out of the range table when nothing
 /// reads them. What was read of them counts as read from the target. Returns whether they are kept: read, or `declared` under other names.
-fn close_row_versions(
-    b: &mut Binder,
-    target_rt: u32,
-    rts: &[u32],
-    mut read: bool,
-    declared: bool,
-) -> Result<bool> {
+fn close_row_versions(b: &mut Binder, target_rt: u32, rts: &[u32], mut read: bool, declared: bool) -> Result<bool> {
     let scope = b.scope_mut()?;
     scope.namespace.retain(|item| !item.rt_index.is_some_and(|rt| rts.contains(&rt)));
     let mut columns = Vec::new();

@@ -264,8 +264,12 @@ pub(crate) fn method_search(
     distances: usize,
 ) -> IndexSearch {
     let predicate_sel = if predicate.is_empty() { 1.0 } else { rel.conjunction(predicate) };
-    // PG `add_predicate_to_index_quals`: the predicate conjuncts the conditions do not imply join the conditions.
-    let selectivity = rel.conjunction(&with_predicate(predicate, conds));
+    // `brincostestimate` alone goes by the conditions only.
+    let selectivity = if idx.method == IndexMethod::Brin {
+        rel.conjunction(conds)
+    } else {
+        rel.conjunction(&with_predicate(predicate, conds))
+    };
     let (pages, tuples) = rel.index_size(idx, predicate_sel);
     let test = (conds.len() + distances) as f64 * CPU_OPERATOR_COST;
     let searches: f64 = conds

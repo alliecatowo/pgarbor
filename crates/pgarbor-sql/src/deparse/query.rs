@@ -2197,12 +2197,12 @@ pub(crate) fn xml_name_record(lists: &[Vec<String>]) -> Result<Vec<Vec<String>>>
 /// The object a `reg*` constant names (PG `find_expr_references_walker`).
 pub(crate) fn reg_constant_dependency(env: &pgarbor_catalog::CatalogEnv, type_oid: Oid, value: Oid) -> Option<ObjAddr> {
     use pgarbor_types::oids;
+    // `public` has a built-in OID but is not pinned: it can be dropped, so it is depended on.
+    let public = type_oid == oids::REGNAMESPACE && value == oids::PUBLIC_NAMESPACE;
     // A built-in text search object is recorded too: that is how a re-bind tells it from a user's
     // object of the same name (`lookup_ts_config`). pg_depend still gets no row for a pinned one.
     let text_search = matches!(type_oid, oids::REGCONFIG | oids::REGDICTIONARY);
-    let public = type_oid == oids::REGNAMESPACE && value == oids::PUBLIC_NAMESPACE;
-    // `public` has a built-in OID but is not pinned: it can be dropped, so it is depended on.
-    if value < FIRST_NORMAL_OBJECT_ID && !text_search && !public {
+    if value < FIRST_NORMAL_OBJECT_ID && !public && !text_search {
         return None;
     }
     let class = match type_oid {

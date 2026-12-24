@@ -8699,8 +8699,8 @@ fn is_alias_prone_type(name: &str) -> bool {
 }
 
 /// Parse one chunk (tokens end with EOF) with sqlparser; the whole chunk must be one statement. A chunk that
-/// fails as written is retried with its typed literals rewritten ([`typed_literal_as_cast`]); a retry is
-/// used only when it parses, otherwise the original error is returned.
+/// fails as written is retried with its typed literals rewritten ([`typed_literal_as_cast`]); the retry is used
+/// only when it parses, otherwise the original error is returned.
 fn parse_ast_chunk(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement> {
     let err = match parse_ast_tokens(toks, src) {
         Ok(stmt) => return Ok(stmt),

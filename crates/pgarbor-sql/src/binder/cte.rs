@@ -376,7 +376,14 @@ pub fn bind_with(b: &mut Binder, with: &With, top_level: bool) -> Result<Vec<Bou
         let order = dependency_order(n, &reads).map_err(|stuck| {
             not_impl("mutual recursion between WITH items", b.pos_span(written.cte_tables[stuck].alias.name.span))
         })?;
-        let with = &With { cte_tables: order.iter().map(|&i| written.cte_tables[i].clone()).collect(), ..written.clone() };
+        // Every level of nested WITH clauses is alive at once, so a copy of the clause here holds
+        // the whole tree below it once per level. Copy only a list that has to be reordered.
+        let reordered = (!order.iter().copied().eq(0..n)).then(|| With {
+            with_token: written.with_token.clone(),
+            recursive: written.recursive,
+            cte_tables: order.iter().map(|&i| written.cte_tables[i].clone()).collect(),
+        });
+        let with = reordered.as_ref().unwrap_or(written);
         let names: Vec<String> = order.iter().map(|&i| written_names[i].clone()).collect();
         let mark = take_mark(b);
         b.cte_frames.push(CteFrame { names: names.clone(), ..CteFrame::default() });

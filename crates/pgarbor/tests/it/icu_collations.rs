@@ -641,6 +641,18 @@ fn an_undecided_expression_key_keeps_its_collate_clause() {
     assert_eq!(lines(&mut s, "SELECT pg_get_indexdef('d_altered'::regclass)"), [altered]);
 }
 
+/// The result of a sub-select keeps its collation inside an aggregate argument.
+#[test]
+fn a_sub_select_in_an_aggregate_argument_compares_under_its_collation() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, SETUP);
+    for argument in ["(SELECT q.k COLLATE ci)", "CASE WHEN true THEN (SELECT q.k COLLATE ci) END"] {
+        let sql = format!("SELECT count(DISTINCT {argument}) FROM q");
+        assert_eq!(rows(&mut s, &sql), vec![vec![Datum::Int8(3)]], "{argument}");
+    }
+}
+
 #[test]
 fn each_pair_of_a_hypothetical_set_aggregate_has_its_own_collation() {
     let db = Database::in_memory().unwrap();

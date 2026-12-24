@@ -85,7 +85,7 @@ pub fn process_sublinks_over(st: &mut PlannerState, vars: &[BoundExpr], e: Bound
     }
     let BoundExpr { kind, ty, collation } = process_parts_over(st, vars, e)?;
     match kind {
-        ExprKind::SubLink(sl) => make_subplan(st, *sl, ty),
+        ExprKind::SubLink(sl) => Ok(make_subplan(st, *sl, ty)?.keep_collation(collation)),
         kind => Ok(BoundExpr { kind, ty, collation }),
     }
 }
