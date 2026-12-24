@@ -1190,7 +1190,7 @@ fn plan_update_inner(st: &mut PlannerState, upd: &BoundUpdate) -> Result<PlanNod
         target_system: target_system(&from_vars, ncols + 1, upd.target_rt),
         returning_system: system,
         returning_versions: upd.old_rt != 0 || upd.new_rt != 0,
-        returning_routed_system: false,
+        returning_routed_system: reads_routed_system(st, upd.target.oid, &upd.returning, &[upd.target_rt, upd.new_rt])?,
         merge: None,
     };
     Ok(st.new_node(NodeKind::ModifyTable(Box::new(node)), out))
