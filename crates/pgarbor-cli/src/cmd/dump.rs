@@ -848,7 +848,7 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
                 _=>blockers.push(format!("{qualified} (table): constraint {} has an unsupported type",quote_ident(required(&c,0)?)?)),
             }
         }
-        for i in text_rows(s,&format!("SELECT pg_get_indexdef(i.indexrelid) FROM pg_index i LEFT JOIN pg_constraint c ON c.conindid=i.indexrelid WHERE i.indrelid={oid} AND c.oid IS NULL ORDER BY i.indexrelid"))? {indexes.push(format!("{};\n",required(&i,0)?));}
+        for i in text_rows(s,&format!("SELECT pg_get_indexdef(i.indexrelid) FROM pg_index i LEFT JOIN pg_constraint c ON c.conindid=i.indexrelid AND c.contype IN ('p','u','x') WHERE i.indrelid={oid} AND c.oid IS NULL ORDER BY i.indexrelid"))? {indexes.push(format!("{};\n",required(&i,0)?));}
         // A table with no columns at all is loaded as DEFAULT VALUES rows; one whose columns are all
         // generated has no way to receive its rows yet.
         if names.is_empty() && !zero_columns {
@@ -857,9 +857,9 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
         // A partitioned table holds no rows of its own; its partitions are dumped instead.
         if kind=="r" {tables.push(super::dump_data::TableRef {schema,name,columns:names,identity_always});}
     }
-    // A partition's index joins its parent's index once both exist. An index that backs a constraint
-    // is attached by the constraint itself.
-    let constraint_indexes:std::collections::HashSet<String>=text_rows(s,"SELECT conindid FROM pg_constraint WHERE conindid<>0")?.iter().map(|r|required(r,0).map(str::to_owned)).collect::<CliResult<_>>()?;
+    // A partition's index joins its parent's index once both exist. A constraint that creates an index
+    // attaches it itself. A foreign key only names one, so it does not count here or above.
+    let constraint_indexes:std::collections::HashSet<String>=text_rows(s,"SELECT conindid FROM pg_constraint WHERE contype IN ('p','u','x')")?.iter().map(|r|required(r,0).map(str::to_owned)).collect::<CliResult<_>>()?;
     for row in text_rows(s,"SELECT i.inhparent, i.inhrelid FROM pg_inherits i JOIN pg_class c ON c.oid=i.inhrelid WHERE c.relkind IN ('i','I') ORDER BY i.inhrelid")? {
         if constraint_indexes.contains(required(&row,0)?) {continue;}
         let name=|oid:&str|->CliResult<String>{

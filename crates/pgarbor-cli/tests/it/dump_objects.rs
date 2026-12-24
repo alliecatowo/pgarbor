@@ -273,3 +273,20 @@ fn a_check_that_calls_a_definer_routine_sees_the_routine_owner_the_source_had() 
     };
     assert_eq!(ask(&c.db), ask(&copy), "{}", std::fs::read_to_string(&dump).unwrap());
 }
+
+/// A foreign key names a unique index that no constraint owns. The index and its partitions'
+/// attachments are still the dump's to write.
+#[test]
+fn a_reload_keeps_unique_indexes_that_only_a_foreign_key_names() {
+    reloads_alike(
+        "CREATE TABLE p(a int) PARTITION BY RANGE (a); CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10); \
+         CREATE UNIQUE INDEX pi ON p(a); CREATE TABLE cp(a int REFERENCES p(a)); \
+         CREATE TABLE s(a int); CREATE UNIQUE INDEX si ON s(a); CREATE TABLE cs(a int REFERENCES s(a)); \
+         INSERT INTO p VALUES (1); INSERT INTO cp VALUES (1); INSERT INTO s VALUES (1); INSERT INTO cs VALUES (1)",
+        &[
+            "SELECT indexrelid::regclass::text, indisvalid, indisunique FROM pg_index WHERE indrelid::regclass::text IN ('p','p1','s') ORDER BY 1",
+            "SELECT conrelid::regclass::text, conname, conindid::regclass::text FROM pg_constraint WHERE contype='f' ORDER BY 1, 2",
+            "SELECT inhrelid::regclass::text, inhparent::regclass::text FROM pg_inherits ORDER BY 1",
+        ],
+    );
+}
