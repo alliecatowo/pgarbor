@@ -226,3 +226,19 @@ fn a_key_locks_only_the_partitions_that_can_hold_it() {
     execute(&mut other, "ROLLBACK");
     assert_eq!(keys(&mut s), [11]);
 }
+
+#[test]
+fn a_snapshot_insert_that_waited_for_a_dropped_key_writes_its_row_once() {
+    let (_dir, db, mut s) = database(&[
+        "CREATE TABLE p (k int PRIMARY KEY)",
+        "CREATE TABLE ch (id int PRIMARY KEY, k int REFERENCES p)",
+        "CREATE TABLE o (k int REFERENCES p)",
+        "INSERT INTO p VALUES (1)",
+    ]);
+    execute(&mut s, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+    let (waited, error) = beside(&db, &mut s, &["DROP TABLE o"], "INSERT INTO ch VALUES (1, 1)");
+    assert!(waited);
+    assert_eq!(error, None);
+    execute(&mut s, "COMMIT");
+    assert_eq!(keys(&mut s), [1]);
+}
