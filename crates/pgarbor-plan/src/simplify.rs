@@ -180,8 +180,8 @@ fn simp_node(ctx: &PlanContext, e: BoundExpr, case_val: Option<&Datum>) -> Resul
             if never_called(&e) {
                 // The plan holds no call, and still depends on the function: CREATE OR REPLACE can end its strictness.
                 match &e.kind {
-                    ExprKind::FuncCall(f) => ctx.functions.used.borrow_mut().push(f.func),
-                    ExprKind::Op(o) => ctx.functions.used.borrow_mut().push(o.op.proc),
+                    ExprKind::FuncCall(f) => ctx.functions.note_folded(f.func),
+                    ExprKind::Op(o) => ctx.functions.note_folded(o.op.proc),
                     _ => {}
                 }
                 return Ok(BoundExpr::constant(Datum::Null, ty));

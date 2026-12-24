@@ -655,7 +655,9 @@ impl Search {
             }
             out.push(*id);
         }
-        (out, !others || hashed || !matches!(how, Match::Right | Match::Full))
+        // A clause that only hashes leaves no hash keys here: a merge join without them stands in for PG's hash join.
+        let stands_in = hashed && !out.iter().any(|c| self.p.clauses[*c].hashes);
+        (out, !others || stands_in || !matches!(how, Match::Right | Match::Full))
     }
 
     /// The classes of the operands of `clause` for these sides, the outer one first.
