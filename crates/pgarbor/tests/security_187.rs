@@ -373,3 +373,27 @@ fn a_trigger_ends_its_own_cursors_only() {
     execute(&mut s, "BEGIN; INSERT INTO m VALUES (1)");
     check(&mut s, &[("FETCH ALL FROM k2", "7")]);
 }
+
+/// A field that a SQL-standard function body reads is not dropped from under it.
+#[test]
+fn a_function_body_depends_on_the_fields_it_reads() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TYPE c7 AS (a int, b int); CREATE FUNCTION f7() RETURNS int LANGUAGE sql RETURN (ROW(1,2)::c7).a");
+    execute(&mut s, "CREATE TABLE tt9(a int, b int); CREATE FUNCTION f9(x tt9) RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT (x).a; END");
+    check(
+        &mut s,
+        &[
+            (
+                "ALTER TYPE c7 DROP ATTRIBUTE a",
+                "2BP01 cannot drop column a of composite type c7 because other objects depend on it",
+            ),
+            (
+                "ALTER TABLE tt9 DROP COLUMN a",
+                "2BP01 cannot drop column a of table tt9 because other objects depend on it",
+            ),
+            ("ALTER TYPE c7 DROP ATTRIBUTE b", ""),
+            ("ALTER TABLE tt9 DROP COLUMN b", ""),
+        ],
+    );
+}
