@@ -41,6 +41,7 @@
 //!   reference to two levels out must become a parameter of the nested sub-plan (its `args`), which the
 //!   enclosing walk then resolves in turn.
 //! * `pull_up_sublinks` does not convert anything (the contract allows it); see the function docs.
+use pgarbor_catalog::model::IndexMethod;
 use pgarbor_common::{PgError, Result};
 use crate::semijoin::keeps_a_row;
 use pgarbor_types::keycodec::common_hash_type;
@@ -361,7 +362,12 @@ fn hash_ok(st: &PlannerState, test: Option<&BoundExpr>, ops: &[OpRef], root: &Pl
         Some(t) => t,
         None => return Ok(false),
     };
-    if ops.is_empty() || ops.iter().any(|o| o.name != "=") {
+    // Equal keys answer for an operator only if it is the equality of an operator class: any other is called.
+    let equality = |o: &OpRef| {
+        let member = |method: IndexMethod, strategy| !st.ctx.env.families_of(o.op, method.am_oid(), strategy).is_empty();
+        o.name == "=" && (member(IndexMethod::Btree, 3) || member(IndexMethod::Hash, 1))
+    };
+    if ops.is_empty() || !ops.iter().all(equality) {
         return Ok(false);
     }
     let lefts: Vec<&BoundExpr> = match &test.kind {
