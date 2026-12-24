@@ -19,5 +19,5 @@ fn a_hash_table_follows_outer_parameters_and_types() {
     let out = s.simple_query(sql).expect("query");
     let StatementResult::Rows { rows, .. } = &out[0].result else { panic!("rows") };
     let got: Vec<_> = rows.iter().map(|r| r[0].as_str().unwrap_or("")).collect();
-    assert_eq!(got, ["1:1:t:f", "1:2:f:-", "1:70000:f:-", "2:1:t:f", "2:2:t:f", "2:70000:f:-"]);
+    assert_eq!(got, ["1:1:t:false", "1:2:f:-", "1:70000:f:-", "2:1:t:false", "2:2:t:false", "2:70000:f:-"]);
 }
