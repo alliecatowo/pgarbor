@@ -13,17 +13,18 @@ use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::Oid;
 use pgarbor_sql::binder::context::{BindContext, BindSession, Binder, ExprCtx};
 use pgarbor_sql::binder::stored::bind_stored_expr;
-use pgarbor_sql::ir::{BoolOp, BoundExpr, ColumnRef, ExprKind};
+use pgarbor_sql::ir::{BoolOp, BoundExpr, CoercionForm, ColumnRef, ExprKind};
 use pgarbor_sql::predicate::strip_relabel;
 use pgarbor_sql::source::SourceMap;
+use pgarbor_types::catalog_data::CastContext;
 use pgarbor_types::compare::cmp_datums;
 use pgarbor_types::context::IoConfig;
 use pgarbor_types::{Datum, TypeId};
 
 use super::{column_test, order, RelEstimate};
-use crate::context::PlanContext;
+use crate::context::{PlanContext, PlannerState};
 use crate::index::strip_collate;
-use crate::simplify::simplify_node;
+use crate::simplify::simplify_expr;
 
 /// Number of the first expression; the next ones count down from it, past every system column.
 const EXPRESSION: i16 = -1000;
@@ -57,8 +58,11 @@ impl Object<'_> {
 fn at_rel_zero(e: &BoundExpr) -> Option<BoundExpr> {
     e.clone()
         .transform(&mut |mut e: BoundExpr| {
-            if let ExprKind::Column(c) = &mut e.kind {
-                c.rt_index = 0;
+            match &mut e.kind {
+                ExprKind::Column(c) => c.rt_index = 0,
+                // Expressions that differ only in how a cast was written are equal.
+                ExprKind::Cast(c) => (c.form, c.plan.context) = (CoercionForm::Implicit, CastContext::Implicit),
+                _ => {}
             }
             Ok(e)
         })
@@ -79,8 +83,8 @@ fn bind(plan: &PlanContext<'_>, stored: &StoredExpr, table: Oid) -> Option<Bound
     let src = SourceMap::new(&stored.sql);
     let mut binder = Binder::new(&ctx, &src);
     let bound = bind_stored_expr(&mut binder, stored, table, ExprCtx::index_expr()).ok()?;
-    // Constants are folded as in the conditions they are compared with.
-    at_rel_zero(&bound.transform(&mut |e| simplify_node(plan, e)).ok()?)
+    // Folded and inlined as the conditions it is compared with are.
+    at_rel_zero(&simplify_expr(&mut PlannerState::new(plan), bound).ok()?)
 }
 
 impl<'a> Extended<'a> {
