@@ -334,3 +334,21 @@ fn a_reload_keeps_empty_privileges() {
         ],
     );
 }
+
+/// A collation's ICU rules are part of its sort order: after a reload that dropped them, `b` and `a` sort as
+/// they do without a tailoring. The original sorts b, z, a (PostgreSQL 18.6 gives the same).
+#[test]
+fn a_reload_keeps_the_icu_rules_that_set_a_collations_sort_order() {
+    let question = "SELECT string_agg(x, ',' ORDER BY x COLLATE public.rev) FROM (VALUES ('a'),('b'),('z')) v(x)";
+    let setup = "CREATE COLLATION public.rev (provider = icu, locale = 'und', rules = '&z<a')";
+    let c = Cli::new();
+    c.init();
+    json_ok(c.sql("main", setup));
+    let rows = json_ok(c.run(&["--json", "exec", path(&c.db), "--branch", "main", "-c", question]))["statements"][0]["rows"].to_string();
+    assert!(rows.contains("b,z,a"), "{rows}");
+    let dump = c.dir.path().join("dump.sql");
+    ok(c.run(&["dump", path(&c.db), "--output", path(&dump)]));
+    let text = std::fs::read_to_string(&dump).unwrap();
+    assert!(text.contains("CREATE COLLATION public.rev (provider = icu, locale = 'und', rules = '&z<a');"), "{text}");
+    reloads_alike(setup, &[question]);
+}
