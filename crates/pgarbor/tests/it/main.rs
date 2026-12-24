@@ -27,7 +27,6 @@ mod epq_sublinks;
 mod numa_shmem_view;
 mod activity_query_id;
 mod inheritance_child_dropped;
-||||||| 5f1f99717
 mod restricted_relation_kind;
 mod query_identifier;
 mod catalog_lock_waits;
