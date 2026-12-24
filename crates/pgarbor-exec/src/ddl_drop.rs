@@ -247,6 +247,17 @@ pub fn exec_truncate(cx: &mut ExecContext, t: &BoundTruncate) -> Result<ExecResu
         check_fk_restrict(snap, &rels)?;
     }
 
+    // PG `ExecuteTruncateGuts`: each sequence that starts again is locked, so no other session draws from it.
+    if t.restart_identity {
+        for rel in rels.iter().filter_map(|&oid| snap.relation(oid)) {
+            for col in &rel.columns {
+                for seq in snap.sequences_owned_by(rel.oid, col.attnum) {
+                    crate::rel_locks::lock_relation(cx, seq.oid, LockMode::AccessExclusive)?;
+                }
+            }
+        }
+    }
+
     // Before anything is written: this may take the catalog lock.
     crate::analyze::sizes::before_truncate(cx, &rels)?;
     for &oid in &rels {

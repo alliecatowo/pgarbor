@@ -848,6 +848,10 @@ impl Session {
         stack::deep(|| {
             self.run_in_implicit_txn(|s| {
                 let values = s.database_values(params)?;
+                let types = s.ensure_current(name)?.param_types;
+                for (ty, value) in types.iter().zip(&values) {
+                    s.check_param_domains(*ty, value)?;
+                }
                 s.run_prepared(name, ParamValues { types: Vec::new(), values })
             })
         })
