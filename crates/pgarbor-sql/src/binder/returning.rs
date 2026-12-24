@@ -87,7 +87,8 @@ pub fn bind_returning(b: &mut Binder, items: Option<&[SelectItem]>, target_rt: u
 
 /// A relation of the statement (not of an enclosing query) can be referenced as `name`.
 fn names_relation(b: &Binder, name: &str) -> Result<bool> {
-    Ok(b.scope()?.namespace.iter().any(|item| item.rel_visible && item.alias.as_deref() == Some(name)))
+    b.scope()?;
+    Ok(b.scopes.iter().any(|s| s.namespace.iter().any(|item| item.rel_visible && item.alias.as_deref() == Some(name))))
 }
 
 /// Add the range entry and the namespace item of one row version of the target.

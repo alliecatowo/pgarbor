@@ -363,12 +363,13 @@ pub fn build_table_desc(se: &SessionEnv, oid: Oid) -> Result<TableDesc> {
     // Row storage is what DML and table-shaped DDL need; views, indexes, sequences, ... have none.
     // A partitioned table has no rows of its own: DML routes them to partitions (`crate::partition`),
     // so its (partitioned) indexes and outgoing foreign keys are maintained on the partitions.
-    // A view has no rows either, but its triggers are handed the view's row shape.
-    let triggered_view = rel.kind == RelKind::View && snap.triggers_of(oid).next().is_some();
+    // A view has no rows either, but a write takes its row shape: for its triggers, and for a MERGE whose
+    // actions all do nothing.
+    let view = rel.kind == RelKind::View;
     if rel.kind == RelKind::ForeignTable {
         return Err(pgarbor_catalog::ddl::foreign::no_access(snap, oid));
     }
-    if !triggered_view && !matches!(rel.kind, RelKind::Table | RelKind::MatView | RelKind::PartitionedTable) {
+    if !view && !matches!(rel.kind, RelKind::Table | RelKind::MatView | RelKind::PartitionedTable) {
         return Err(relation_vanished(oid));
     }
     let partitioned = rel.kind == RelKind::PartitionedTable;

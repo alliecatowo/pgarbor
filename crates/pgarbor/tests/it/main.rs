@@ -268,6 +268,7 @@ mod system_column_rights;
 mod function_rights;
 mod rls_system_columns;
 mod secured_table_reads;
+mod multiassign_indirection;
 mod multi_session;
 mod barrier_views;
 mod pg_suite_plpgsql;

@@ -43,6 +43,8 @@ pub struct ViewLevel {
     pub check_option: Option<String>,
     /// Statement-level reason the view is not auto-updatable (check_cols = false).
     pub stmt_detail: Option<&'static str>,
+    /// The level reads its FROM relation with `ONLY`.
+    from_only: bool,
     pub has_updatable_col: bool,
     /// Per view attnum (index = attnum - 1): name, reason the column is not updatable, and the attnum
     /// of the next level (the inner view's column or the base column).
@@ -268,7 +270,16 @@ fn level_events(ctx: &BindContext, chain: &ViewChain, i: usize, include_triggers
     };
     let auto = if updatable { UPDATE | INSERT | DELETE } else { DELETE };
     if i + 1 < chain.levels.len() {
-        events |= auto & level_events(ctx, chain, i + 1, include_triggers, mapped);
+        // The view underneath is asked about the columns that are updatable here (PG `include_cols`).
+        let inner = match mapped {
+            Some(mapped) => level_events(ctx, chain, i + 1, include_triggers, Some(mapped)),
+            None => {
+                let columns = level.col_map.iter().copied().filter(Option::is_some);
+                let none = level_events(ctx, chain, i + 1, include_triggers, Some(None));
+                columns.fold(none, |all, c| all | level_events(ctx, chain, i + 1, include_triggers, Some(c)))
+            }
+        };
+        events |= auto & inner;
     } else if chain.base.is_some() {
         events |= auto;
     }
@@ -292,6 +303,7 @@ fn view_chain(b: &mut Binder, rel: &Relation, kind: Option<DmlKind>) -> Result<V
             view_name: cur.name.clone(),
             check_option,
             stmt_detail: query_detail(&q),
+            from_only: false,
             has_updatable_col: false,
             col_names,
             col_details: vec![Some("View columns that are not columns of their base relation are not updatable."); ncols],
@@ -359,6 +371,7 @@ fn view_chain(b: &mut Binder, rel: &Relation, kind: Option<DmlKind>) -> Result<V
             break;
         };
         level.from_alias = entry.alias.clone();
+        level.from_only = matches!(entry.kind, RangeKind::Relation { only: true, .. });
         level.read_cols = entry.access.select_cols.clone();
         // Columns: the non-junk target entries map to the non-dropped view columns in order.
         let mut exprs: Vec<Option<BoundExpr>> = vec![None; ncols];
@@ -439,7 +452,13 @@ fn compose_view(
             });
         }
         if let Some(q) = levels[idx].qual.take() {
-            levels[idx].qual = Some(subst(q, from_rt, inner_cols.as_deref())?);
+            levels[idx].qual = match subst(q, from_rt, inner_cols.as_deref()) {
+                Ok(q) => Some(q),
+                // A view underneath that is not updatable has no column to give. The statement is
+                // refused for that view (`check_updatable`), so this condition is never read.
+                Err(_) if levels.iter().any(|l| l.stmt_detail.is_some()) => None,
+                Err(e) => return Err(e),
+            };
         }
         inner_cols = Some(composed);
     }
@@ -759,6 +778,10 @@ fn require_levels(info: &ViewInfo, tt: &mut TargetTable, entry: Option<&mut Rang
     if entry.access.select {
         writes.push((acl_mode::SELECT, std::mem::take(&mut entry.access.select_cols)));
     }
+    // The base relation is read as the innermost view reads it, whatever the statement says of the view.
+    if let (RangeKind::Relation { only, .. }, Some(level)) = (&mut entry.kind, info.levels.last()) {
+        *only = level.from_only;
+    }
     let mut check_as = entry.access.check_as;
     for level in &info.levels {
         for (mode, columns) in &mut writes {
@@ -1073,11 +1096,27 @@ pub fn rewrite_delete(b: &mut Binder, del: &mut BoundDelete) -> Result<()> {
 pub fn rewrite_merge(b: &mut Binder, m: &mut crate::ir::BoundMerge) -> Result<()> {
     use crate::ir::MergeActionKind;
     let view = view_relation(b, m.target.oid)?.clone();
-    let info = analyze_view(b, &view, None)?;
     // PG refuses a MERGE into any relation of the chain that has rules, the outer view first.
-    for level in info.levels.iter() {
+    for level in view_chain(b, &view, None)?.levels {
         super::rule_rewrite::reject_merge(b, level.view_oid)?;
     }
+    // A view underneath whose triggers carry out every change of the statement takes it, so the chain
+    // ends there.
+    let changes: Vec<DmlKind> = m
+        .whens
+        .iter()
+        .filter_map(|w| match w.action {
+            MergeActionKind::Update { .. } => Some(DmlKind::Update),
+            MergeActionKind::Insert { .. } => Some(DmlKind::Insert),
+            MergeActionKind::Delete => Some(DmlKind::Delete),
+            MergeActionKind::DoNothing => None,
+        })
+        .collect();
+    let first = changes.first().copied();
+    let saved = std::mem::replace(&mut b.merge_kinds, Some(changes));
+    let info = analyze_view(b, &view, first);
+    b.merge_kinds = saved;
+    let info = info?;
     let mut kinds: Vec<DmlKind> = Vec::new();
     let mut modified: Vec<i16> = Vec::new();
     let mut writes: Vec<(u32, Vec<i16>)> = Vec::new();
@@ -1106,9 +1145,9 @@ pub fn rewrite_merge(b: &mut Binder, m: &mut crate::ir::BoundMerge) -> Result<()
         if !kinds.iter().any(triggered) {
             continue;
         }
-        if kinds.iter().all(triggered) {
-            // A view underneath the target: MERGE does not retarget onto triggers yet.
-            return Err(super::rule_rewrite::unsupported_instead_of());
+        // PG first asks whether the view is updatable at all, for the first action that no trigger takes.
+        if let (Some(d), Some(k)) = (level.stmt_detail, kinds.iter().copied().find(|k| !triggered(k))) {
+            return Err(view_error(k, true, &level.view_name, d));
         }
         return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("cannot merge into view \"{}\"", level.view_name))
             .with_detail("MERGE is not supported for views with INSTEAD OF triggers for some actions but not all.")
