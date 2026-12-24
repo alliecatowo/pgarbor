@@ -74,8 +74,8 @@ fn conditions_inside_them_are_joined_below() {
 fn grouped_and_combined_sub_queries_are_joined_as_they_are() {
     check(&[
         (
-            "EXPLAIN (COSTS OFF) SELECT a FROM t WHERE a IN (SELECT max(b) FROM u GROUP BY a)",
-            "Hash Join   Hash Cond: (t.a = \"ANY_subquery\".max)   ->  Seq Scan on t   ->  Hash         ->  HashAggregate               Group Key: \"ANY_subquery\".max               ->  Subquery Scan on \"ANY_subquery\"                     ->  HashAggregate                           Group Key: u.a                           ->  Seq Scan on u",
+            "SET enable_hashjoin = off; SET enable_mergejoin = off; EXPLAIN (COSTS OFF) SELECT a FROM t WHERE a IN (SELECT b FROM u UNION SELECT a FROM v)",
+            "Nested Loop   Join Filter: (t.a = u.b)   ->  Seq Scan on t   ->  Materialize         ->  HashAggregate               Group Key: u.b               ->  Append                     ->  Seq Scan on u                     ->  Seq Scan on v",
         ),
         (
             "SELECT r::text FROM (SELECT a FROM t WHERE a IN (SELECT max(b) FROM u GROUP BY a) ORDER BY 1) r",

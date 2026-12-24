@@ -47,3 +47,17 @@ fn each_part_of_the_join_computes_its_own() {
         ),
     ]);
 }
+
+#[test]
+fn partitions_test_what_a_value_from_other_rows_is_compared_with() {
+    check(&[
+        (
+            "SELECT r::text FROM (SELECT p.a, s.a AS sa, s.pb FROM p LEFT JOIN LATERAL (SELECT p.b AS pb, q.* FROM q) s ON p.a = s.a WHERE s.pb = s.b - 2 ORDER BY 1) r",
+            "(4,4,4)",
+        ),
+        (
+            "SET enable_partitionwise_join = on; SELECT r::text FROM (SELECT p.a, s.a AS sa, s.pb FROM p LEFT JOIN LATERAL (SELECT p.b AS pb, q.* FROM q) s ON p.a = s.a WHERE s.pb = s.b - 2 ORDER BY 1) r",
+            "(4,4,4)",
+        ),
+    ]);
+}

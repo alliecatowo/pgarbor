@@ -25,6 +25,8 @@ name like a column of a table.
 | join order | `joins/search.rs`, `base.rs` | a join that would need a part of the members is not legal; width and cost of the value count at the relation that computes it; a parameterized inner side reads the value from the outer rows, also when a part of it comes from a loop further out |
 | plan | `joins/make.rs` | a projection over the first node that has the members, merged into a projection right above it |
 | no join search | `placeholder::in_projections` | the same for a `FROM` clause that is a single entry or has no search |
+| conditions of joins | `semijoin.rs` | `EXISTS` and `IN` in the condition of a join become `JoinKind::Semi` and `JoinKind::Anti` items of the `FROM` clause, on the side an outer join fills; `IN` over a grouped, sorted, combined or limited sub-query joins it as it is; the sub-queries inside are merged first |
+| partitions | `partitionwise.rs` | each part of the join has values of its own, translated like its conditions; their names meet again above the `Append` |
 | grouping | `agg.rs` | a constant grouping key is read from the rows of the group, so it is NULL in the group of no rows |
 | `EXPLAIN` | `explain.rs` | the expression where it is computed, the expression in parentheses above |
 
@@ -34,7 +36,11 @@ PostgreSQL.
 
 ## Not covered
 
-- Partitionwise joins are not tried for a `FROM` clause with computed values.
+- Partitionwise joins are not tried where the value is a whole row, or a side is not a partitioned table.
+- The output columns of a join are listed in the order of its inputs in `EXPLAIN VERBOSE`, where PostgreSQL has the order of
+  the first pair of inputs that it tried.
+- In `MERGE`, a whole row of a table inside a source that is a join is NULL without a partner; PostgreSQL gives a row of
+  NULLs with the VIRTUAL columns computed from them.
 - UPDATE, DELETE and MERGE do not merge the sub-queries of their `FROM` clause.
 - A `UNION ALL` in `FROM` keeps its inputs as sub-queries where they compute something.
 

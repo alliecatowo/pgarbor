@@ -303,7 +303,8 @@ fn restate(st: &PlannerState, lp: &mut LogicalPlan, parts: &[(&Table, &Member)],
                 return Err(PgError::internal("a partitioned table without a partition"));
             };
             **scan = inherit::member_scan(st, scan, t.table, m)?;
-            true
+            // A condition can read a value of a merged sub-query that is computed there.
+            translate_all(&mut scan.quals, to)?
         }
         _ => false,
     })

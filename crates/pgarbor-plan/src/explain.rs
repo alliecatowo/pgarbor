@@ -886,6 +886,9 @@ fn prop_text(key: &str, text: String) -> Prop {
     Prop { key: key.to_string(), value: PropValue::Text(text) }
 }
 
+/// What [`hash_output`] leaves with the join for the node that only the printed plan has.
+pub(crate) const HASH_OUTPUT: &str = "Hash Output";
+
 fn prop_list(key: &str, items: Vec<String>) -> Prop {
     Prop { key: key.to_string(), value: PropValue::List(items) }
 }
@@ -1544,7 +1547,13 @@ fn ann_shown(
     for scan in std::mem::take(&mut pend.scans).iter().rev() {
         note_terms(st, scan, Scope { level: scan.within, qualify, outer: outer.as_slice(), below: &under, reads }, &windows)?;
     }
-    let props = node_props(st, node, &pend, outer.as_slice(), &under, &input, &windows)?;
+    let mut props = node_props(st, node, &pend, outer.as_slice(), &under, &input, &windows)?;
+    if let NodeKind::HashJoin(h) = &node.kind
+        && st.ctx.options.verbose
+    {
+        let scope = Scope { level, qualify, outer: outer.as_slice(), below: &under, reads: false };
+        props.extend(hash_output(st, &h.inner, scope)?);
+    }
     node.props = props;
     ann_owned_subplans(st, node, &under, outer, visited)?;
     let computed = |v: &BoundExpr| match &node.kind {
@@ -1569,6 +1578,26 @@ fn ann_shown(
         }
     }
     Ok(Given { under, out, windows, reads })
+}
+
+/// The output of the `Hash` node over `inner`: the same columns, by the names that `scope` has for what is computed there.
+fn hash_output(st: &PlannerState<'_>, inner: &PlanNode, scope: Scope<'_>) -> Result<Option<Prop>> {
+    let shown = |p: &&Prop| p.key == "Output";
+    // A projection has no node of its own, the one below it shows its columns.
+    let mut below = inner;
+    while let (None, NodeKind::Project(p)) = (below.props.iter().find(shown), &below.kind) {
+        below = &p.input;
+    }
+    let Some(own) = below.props.iter().find(shown) else { return Ok(None) };
+    let columns: Vec<&BoundExpr> = inner.vars.iter().filter(|e| !crate::index::is_unread(e)).collect();
+    let same = matches!(&own.value, PropValue::List(items) if items.len() == columns.len());
+    let value = if same {
+        let scope = Scope { qualify: multi_relation(st), ..scope };
+        PropValue::List(columns.into_iter().map(|e| render_one(st, e, scope)).collect::<Result<_>>()?)
+    } else {
+        own.value.clone()
+    };
+    Ok(Some(Prop { key: HASH_OUTPUT.into(), value }))
 }
 
 /// Note what the columns of the sub-select read by `scan` are called, now that the node `scope` is known for that computes

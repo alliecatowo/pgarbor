@@ -356,7 +356,14 @@ impl Problem {
                     _ => 1.0,
                 };
             } else {
+                // The members of an inheritance tree test what a value read from other rows is compared with, too.
+                let members = matches!(plan.node, LogicalNode::Scan(_)) && st.is_inherit_scan(plan.level, id);
+                let (of_others, quals): (Vec<_>, Vec<_>) = quals.into_iter().partition(|q| members && crate::pushdown::expr_relids(q).iter().any(|r| *r != id));
                 plan = crate::pushdown::push_down_quals(st, plan, quals)?;
+                match &mut plan.node {
+                    LogicalNode::Scan(scan) => scan.quals.extend(of_others),
+                    _ => plan = crate::pushdown::push_down_quals(st, plan, of_others)?,
+                }
                 let goal = Goal { every_order: true, ..Goal::default() };
                 let rel = crate::planner::at_level(st, plan.level, |st| crate::upper::paths(st, &plan, goal))?;
                 let best = Rc::clone(rel.cheapest()?);
