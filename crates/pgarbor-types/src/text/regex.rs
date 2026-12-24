@@ -1855,9 +1855,11 @@ fn search_copy_of(g: &Node) -> Node {
 /// `makesearch` builds the search NFA. `groups[k]` holds group k as already expanded.
 fn expand_backrefs(n: &Node, groups: &mut Vec<Option<Node>>) -> PResult<Node> {
     Ok(match n {
+        // A group the parser dropped (`(x){0}`) is no group to copy: a back reference to it never
+        // matches in the real search, so the approximation may read it as empty.
         Node::Backref(k) => match groups.get(*k).and_then(|g| g.as_ref()) {
             Some(g) => search_copy_of(g),
-            None => return Err(E_SUBREG),
+            None => Node::Empty,
         },
         Node::Group(b, k) => {
             let e = expand_backrefs(b, groups)?;
@@ -2753,6 +2755,12 @@ mod tests {
         assert!(m("x*$|(a)\\1", "abab"));
         assert!(m("(a)(b)\\2|$", "ab"));
         assert!(!m("(a)(b)\\2|x", "ab"));
+        // Oracle (PostgreSQL 18.6): groups dropped by {0} and back references to them.
+        assert!(!m("(.){0}(\\1)", "xxx"));
+        assert!(!m("((.)){0}(\\2)", "xxx"));
+        assert!(m("((.)){0}(\\2){0}", "xyz"));
+        assert!(!m("^(.)\\1|\\1.", "abcdef"));
+        assert!(!m("^((.)\\2|..)\\2", "abadef"));
     }
 
     #[test]
