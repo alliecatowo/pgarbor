@@ -129,7 +129,12 @@ impl Session {
     ) -> Result<StatementOutput> {
         let shared = Arc::clone(self.handle.shared());
         let text = raw.source.text().to_string();
+        let setting = |name| self.guc.show(name).ok();
+        let identified = matches!(setting("compute_query_id").as_deref(), Some("on" | "regress"))
+            && setting("track_activities").as_deref() != Some("off");
+        let query_id = identified.then(|| crate::query_id::query_id(&text));
         shared.update_activity(|a| {
+            a.query_id = query_id;
             a.state = BackendState::Active;
             a.query = text;
             a.query_start_us = Some(started);
