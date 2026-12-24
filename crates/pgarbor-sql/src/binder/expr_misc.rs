@@ -312,20 +312,6 @@ pub fn bind_row(b: &mut Binder, elems: &[Expr], ec: ExprCtx) -> Result<BoundExpr
     row_from_args(b, bound)
 }
 
-/// A `ROW` constructor whose unknown-typed fields stay unknown (row-wise comparisons resolve each
-/// field pair like any other operator call; callers that keep the row as a value must resolve it).
-pub fn bind_row_keep_unknown(b: &mut Binder, elems: &[Expr], ec: ExprCtx) -> Result<BoundExpr> {
-    let mut args: Vec<BoundExpr> = Vec::with_capacity(elems.len());
-    for e in elems {
-        args.push(bind_arg(b, e, ec)?.expr);
-    }
-    // An unresolved literal may still take another type, so such a row has no shape yet.
-    let ty = record_type(b.env, args.iter().map(|a| a.ty))?;
-    let mut row = row_keep_unknown(args);
-    row.ty = ty;
-    Ok(row)
-}
-
 /// A `ROW` constructor over bound fields, each kept as bound (no unknown-literal resolution).
 pub fn row_keep_unknown(args: Vec<BoundExpr>) -> BoundExpr {
     let names: Vec<String> = (1..=args.len()).map(|i| format!("f{i}")).collect();
@@ -368,21 +354,13 @@ pub fn bind_composite_row_literal(b: &mut Binder, elems: &[Expr], ec: ExprCtx) -
     Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false })), TypeId::of(oids::RECORD)))
 }
 
-/// A `ROW` constructor over already bound arguments (unknown literals resolve to text).
-///
-/// The record shape comes from the types before that resolution: PG keeps such a field `unknown` and
-/// cannot compare it, so a row holding one has no shape.
+/// A `ROW` constructor over already bound arguments. As in PostgreSQL an unknown literal stays
+/// unknown until something gives the row, or the field, a type.
 pub fn row_from_args(b: &mut Binder, bound: Vec<BoundArg>) -> Result<BoundExpr> {
     let ty = record_type(b.env, bound.iter().map(BoundArg::ty))?;
-    let mut args: Vec<BoundExpr> = Vec::with_capacity(bound.len());
-    for a in bound {
-        // A parameter stays unknown, as in PostgreSQL: only a later coercion of the row can type it.
-        let literal = a.ty().oid == oids::UNKNOWN && !matches!(a.expr.kind, ExprKind::Param(_));
-        let expr = if literal { coerce::resolve_unknown_output(b, &a)? } else { a.expr };
-        args.push(expr);
-    }
-    let names: Vec<String> = (1..=args.len()).map(|i| format!("f{i}")).collect();
-    Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false })), ty))
+    let mut row = row_keep_unknown(bound.into_iter().map(|a| a.expr).collect());
+    row.ty = ty;
+    Ok(row)
 }
 
 /// `Expr::CompoundFieldAccess` (subscripts and `.field` chains) and `Expr::Subscript`-like forms.
@@ -460,6 +438,10 @@ pub fn bind_field_access(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundE
 /// `(composite_expr).field`.
 pub fn select_field(b: &mut Binder, arg: BoundExpr, field: &Ident, pos: Option<u32>) -> Result<BoundExpr> {
     let name = b.ident(field);
+    if name == crate::parser::STAR_MARKER {
+        let error = PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "row expansion via \"*\" is not supported here");
+        return Err(diag::with_position(error, pos));
+    }
     let attrs = composite_attrs(b, &arg, &name, pos)?;
     match attrs.iter().position(|a| !a.dropped && a.name == name) {
         Some(i) => {
@@ -830,13 +812,31 @@ fn composite_attrs(b: &Binder<'_>, arg: &BoundExpr, what: &str, pos: Option<u32>
         if let Some(fields) = super::record_fields::fields_of(b, arg) {
             return Ok(fields.into_iter().map(|(name, ty)| CompositeAttr { name, ty, dropped: false }).collect());
         }
-        if let Some(fields) = super::record_shape::record_fields(b, arg) {
-            return Ok(fields
-                .into_iter()
-                .map(|(name, ty)| CompositeAttr { name, ty, dropped: false })
-                .collect());
-        }
-        return Err(diag::unsupported_construct("field selection from a record of unknown structure", pos));
+        // PG follows a column down to what makes it, and fails there if that has no row type. Of
+        // any other expression it only asks for the row type.
+        let shape = super::record_shape::record_fields(b, arg);
+        let column = matches!(arg.kind, ExprKind::Column(_));
+        let error = match shape {
+            super::record_shape::Shape::Fields(fields) => {
+                return Ok(fields
+                    .into_iter()
+                    .map(|(name, ty)| CompositeAttr { name, ty, dropped: false })
+                    .collect());
+            }
+            super::record_shape::Shape::Unknown if column => {
+                return Err(diag::unsupported_construct("field selection from a record of unknown structure", pos));
+            }
+            _ if column || what == "*" => {
+                PgError::new(SqlState::WRONG_OBJECT_TYPE, "record type has not been registered")
+            }
+            _ => PgError::new(
+                SqlState::UNDEFINED_COLUMN,
+                format!("could not identify column \"{what}\" in record data type"),
+            ),
+        };
+        // PG's "record type has not been registered" has no position.
+        let pos = if error.sqlstate == SqlState::UNDEFINED_COLUMN { pos } else { None };
+        return Err(diag::with_position(error, pos));
     }
     let is_composite = env.type_info(base).map(|t| t.is_composite()).unwrap_or(false);
     if !is_composite {

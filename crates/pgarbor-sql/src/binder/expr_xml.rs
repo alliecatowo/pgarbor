@@ -57,20 +57,11 @@ fn typed(b: &mut Binder, e: &Expr, target: u32, what: &str, ec: ExprCtx) -> Resu
     coerce::coerce_to_specific(b, &arg, TypeId::of(target), what)
 }
 
-/// A value XML is made of. PG leaves a string literal of `XMLELEMENT` and `XMLFOREST` of type `unknown`,
-/// which is why a stored view writes it without a type.
+/// A value XML is made of, with its cursor position. PostgreSQL coerces none of these, so an unknown
+/// literal stays unknown, which is why a stored view writes it without a type.
 fn content(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<(BoundExpr, Option<u32>)> {
     let arg = bind_arg(b, e, ec)?;
-    if arg.is_unknown() && matches!(&arg.expr.kind, ExprKind::Const(_)) {
-        return Ok((arg.expr, arg.pos));
-    }
-    Ok((coerce::resolve_unknown_output(b, &arg)?, arg.pos))
-}
-
-/// An argument of any type, with its cursor position.
-fn any(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<(BoundExpr, Option<u32>)> {
-    let arg = bind_arg(b, e, ec)?;
-    Ok((coerce::resolve_unknown_output(b, &arg)?, arg.pos))
+    Ok((arg.expr, arg.pos))
 }
 
 /// The XML name of a labelled value: the label, else the name of the column it references.
