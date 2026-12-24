@@ -308,7 +308,7 @@ fn parse_v6(s: &str) -> Option<Inet> {
     Some(Inet::new(true, bits, text.parse::<Ipv6Addr>().ok()?.octets()))
 }
 
-pub(crate) fn parse_inet(s: &str, cidr: bool) -> Result<Inet> {
+pub fn parse_inet(s: &str, cidr: bool) -> Result<Inet> {
     let type_name = if cidr { "cidr" } else { "inet" };
     let parsed = if s.contains(':') { parse_v6(s) } else { parse_v4(s, cidr) };
     let value = parsed.ok_or_else(|| {

@@ -100,6 +100,7 @@ fn activity_from_diag(r: pgarbor_core::diag::ActivityRow) -> ActivityRow {
         datid: r.datid,
         datname: r.datname,
         pid: r.pid,
+        number: r.number,
         leader_pid: r.leader_pid,
         usesysid: r.usesysid,
         usename: r.usename,
