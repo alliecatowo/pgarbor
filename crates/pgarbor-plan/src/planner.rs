@@ -468,7 +468,7 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
             if !is_virtual {
                 st.note_relation(table.oid)?;
             }
-            let (policies, quals) = scan_conditions(st, scan)?;
+            let (policies, quals) = scan_conditions(st, lp.level, scan)?;
             let scan_with_quals = LogicalScan {
                 rt_index: scan.rt_index,
                 source: source.clone(),
@@ -841,10 +841,10 @@ fn plan_filter(st: &mut PlannerState, f: &LogicalFilter) -> Result<PlanNode> {
 
 /// The collapsed form `simplify_quals` gives a qual list that can never be TRUE.
 /// The row security conditions of a table scan, and all its conditions with these first, ready to be evaluated.
-pub(crate) fn scan_conditions(st: &mut PlannerState, scan: &LogicalScan) -> Result<(Vec<Policy>, Vec<BoundExpr>)> {
+pub(crate) fn scan_conditions(st: &mut PlannerState, level: u32, scan: &LogicalScan) -> Result<(Vec<Policy>, Vec<BoundExpr>)> {
     let mut quals = scan.quals.clone();
-    // The members of an inheritance tree may disagree on what cannot be NULL.
-    if !st.is_inherit_scan(st.current_level(), scan.rt_index) {
+    // The members of an inheritance tree may disagree on what cannot be NULL. `level` is the query level of the scan.
+    if !st.is_inherit_scan(level, scan.rt_index) {
         drop_null_tests(st, scan, &mut quals);
     }
     let mut policies = scan.policies.clone();
@@ -886,7 +886,7 @@ fn collect_never_nulled(st: &PlannerState, plan: &LogicalPlan, out: &mut Vec<(u3
     match &plan.node {
         LogicalNode::Scan(scan) => {
             if let ScanSource::Table { table, is_virtual: false } = &scan.source {
-                if !st.is_inherit_scan(st.current_level(), scan.rt_index) {
+                if !st.is_inherit_scan(plan.level, scan.rt_index) {
                     out.push((scan.rt_index, table.oid));
                 }
             }

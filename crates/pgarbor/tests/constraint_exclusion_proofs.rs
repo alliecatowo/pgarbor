@@ -70,6 +70,31 @@ fn a_not_null_that_is_not_inherited_keeps_the_null_tests() {
     }
 }
 
+/// The same where the table is read below the top query level.
+#[test]
+fn a_not_null_that_is_not_inherited_keeps_the_null_tests_below_the_top_level() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE p (id int, b int, NOT NULL b NO INHERIT);
+        CREATE TABLE ch () INHERITS (p);
+        INSERT INTO ch VALUES (1, NULL);
+        INSERT INTO p VALUES (2, 3);
+        CREATE TABLE t (id int);
+        INSERT INTO t VALUES (1), (2)");
+    let cases = [
+        ("(SELECT id FROM p WHERE b IS NOT NULL OFFSET 0) s", 1),
+        ("(SELECT id FROM p WHERE b IS NULL UNION ALL SELECT id FROM t) s", 3),
+        ("(WITH c AS (SELECT id FROM p WHERE b IS NULL) SELECT * FROM c) s", 1),
+        ("t WHERE EXISTS (SELECT 1 FROM p WHERE b IS NULL)", 2),
+        ("t WHERE 1 IN (SELECT id FROM p WHERE b IS NULL)", 2),
+    ];
+    for (from, n) in cases {
+        assert_eq!(count(&mut s, from), Datum::Int8(n), "{from}");
+    }
+    execute(&mut s, "DELETE FROM t USING (SELECT id FROM p WHERE b IS NOT NULL OFFSET 0) s WHERE t.id = s.id");
+    assert_eq!(rows(&mut s, "SELECT id FROM t"), [[Datum::Int4(1)]]);
+}
+
 /// DETACH CONCURRENTLY leaves the partition constraint as a CHECK unless one that is there says the same. A CHECK that
 /// is NULL for a NULL does not say IS NOT NULL.
 #[test]

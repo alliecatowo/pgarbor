@@ -303,7 +303,7 @@ pub(crate) fn members(st: &mut PlannerState, scan: &LogicalScan, parent: &TableR
 fn members_and_conditions(st: &mut PlannerState, scan: &LogicalScan, parent: &TableRef) -> Result<(Vec<Member>, Vec<BoundExpr>)> {
     let snap = st.ctx.env.snapshot().clone();
     let rel = snap.relation(parent.oid).ok_or_else(|| PgError::internal(format!("could not open relation with OID {}", parent.oid)))?;
-    let (policies, quals) = crate::planner::scan_conditions(st, scan)?;
+    let (policies, quals) = crate::planner::scan_conditions(st, st.cur_level, scan)?;
     note_partitioned(st, &snap, parent.oid);
     if quals.iter().any(BoundExpr::is_false_const) {
         note_tree(st, &snap, parent.oid)?;

@@ -318,7 +318,7 @@ impl Problem {
                             scan.quals.push(restriction);
                         }
                     }
-                    let (policies, all) = crate::planner::scan_conditions(st, scan)?;
+                    let (policies, all) = crate::planner::scan_conditions(st, plan.level, scan)?;
                     (scan.policies, scan.quals) = (policies, all);
                 }
             }
