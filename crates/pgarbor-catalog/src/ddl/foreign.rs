@@ -864,6 +864,10 @@ pub fn altered_option_checks(
 
 fn foreign_column(snap: &CatalogSnapshot, table: Oid, name: &str) -> Result<i16> {
     let rel = snap.relation(table).ok_or_else(|| errors::cache_lookup_failed("relation", table))?;
+    // PG `ATExecAlterColumnGenericOptions`: a system attribute is found by name and refused.
+    if rel.kind.has_system_columns() && super::common::is_system_column_name(name) {
+        return Err(errors::cannot_alter_system_column(name));
+    }
     rel.columns.iter().find(|c| !c.dropped && c.name == name).map(|c| c.attnum).ok_or_else(|| {
         PgError::new(
             SqlState::UNDEFINED_COLUMN,
