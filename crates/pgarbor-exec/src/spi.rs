@@ -271,13 +271,14 @@ pub(crate) fn in_own_snapshot<T>(
         let caller = match outer.is_some().then(|| follow_catalog(cx)).transpose() {
             Ok(caller) => caller.flatten(),
             Err(e) => {
-                outer.into_iter().for_each(|o| cx.txn.pop_statement_snapshot(o));
+                outer.map_or(Ok(()), |o| cx.txn.pop_statement_snapshot(o))?;
                 return Err(e);
             }
         };
         let (writes, notices) = (cx.txn.writes_so_far(), cx.se.notices.borrow().len());
         let out = statement(cx);
-        outer.into_iter().for_each(|o| cx.txn.pop_statement_snapshot(o));
+        let popped = outer.map_or(Ok(()), |o| cx.txn.pop_statement_snapshot(o));
+        let out = out.and_then(|value| popped.map(|()| value));
         // What the statement itself did to the catalog stays.
         if let Some((env, followed)) = caller
             && cx.se.env.snapshot().ptr_eq(&followed)
