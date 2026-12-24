@@ -465,7 +465,7 @@ fn correct_row(
             }
         } else if let (Some(row), true, false) = (&row, idx.is_compared(), idx.deferrable) {
             // Waiting here would hold this batch's row locks, which the writer of the other row may need.
-            if let Some(key) = index_unfinished::compared_undecided(ex, td, idx, rowid, row)? {
+            if let Some(key) = index_unfinished::compared_undecided(ex, td, idx, rowid, row, &e.value)? {
                 return Ok(Outcome::Unsettled(key));
             }
         }

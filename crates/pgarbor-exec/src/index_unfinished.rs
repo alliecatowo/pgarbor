@@ -251,12 +251,20 @@ fn equal_row(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, own: Option<u64
 }
 
 /// [`check_compared`] without waiting, for a row whose correction is queued in a batch: `Some(key)` if
-/// the transaction that writes `key` decides, so that the caller must commit and wait for it first.
-pub(crate) fn compared_undecided(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, rowid: u64, row: &[Datum]) -> Result<Option<Vec<u8>>> {
+/// the transaction that writes `key` decides, so that the caller must commit and wait for it first. Else
+/// other writers' checks see `entry`, the one the caller queues, until that commit.
+pub(crate) fn compared_undecided(
+    ex: &mut Executor,
+    td: &TableDesc,
+    idx: &IndexDesc,
+    rowid: u64,
+    row: &[Datum],
+    entry: &[u8],
+) -> Result<Option<Vec<u8>>> {
     if !idx.unique {
         return Ok(None);
     }
-    match compared::find_equal_once(ex, idx, Some(rowid), row, &mut |ex, key, value, other| entry_count(ex, td, idx, key, value, other))? {
+    match compared::find_equal_once(ex, idx, Some(rowid), row, Some(entry), &mut |ex, key, value, other| entry_count(ex, td, idx, key, value, other))? {
         compared::Look::Clear => Ok(None),
         compared::Look::Conflict(_, values) => Err(taken_key(ex, td, idx, &values)?),
         compared::Look::Wait(key) => Ok(Some(key)),
