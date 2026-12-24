@@ -522,7 +522,8 @@ fn const_expr(ctx: &DeparseCtx, d: &Datum, ty: TypeId, showtype: i32, out: &mut 
         }
         _ => {
             simple_quote_literal(out, &text);
-            true
+            // A literal still of type unknown is written as it was.
+            ty.oid != oids::UNKNOWN
         }
     };
     if showtype < 0 {

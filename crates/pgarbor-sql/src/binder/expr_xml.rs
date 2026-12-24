@@ -57,10 +57,11 @@ fn typed(b: &mut Binder, e: &Expr, target: u32, what: &str, ec: ExprCtx) -> Resu
     coerce::coerce_to_specific(b, &arg, TypeId::of(target), what)
 }
 
-/// An argument of any type, with its cursor position.
+/// An argument of any type, with its cursor position. PostgreSQL coerces none of these, so an
+/// unknown literal stays unknown.
 fn any(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<(BoundExpr, Option<u32>)> {
     let arg = bind_arg(b, e, ec)?;
-    Ok((coerce::resolve_unknown_output(b, &arg)?, arg.pos))
+    Ok((arg.expr, arg.pos))
 }
 
 /// The XML name of a labelled value: the label, else the name of the column it references.

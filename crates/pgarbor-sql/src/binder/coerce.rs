@@ -367,6 +367,15 @@ fn coerce_unknown(
             let collate = CollateExpr { arg: coerced, collation: c.collation };
             return Ok(Some(BoundExpr::new(ExprKind::Collate(Box::new(collate)), target)));
         }
+        // PG `coerce_type`: only a literal or a parameter of type unknown can be converted. A field
+        // read out of a `ROW(..)` that kept its literal unknown is neither.
+        _ if arg.expr.ty.oid == oids::UNKNOWN && target.oid != oids::UNKNOWN => {
+            let to = pgarbor_types::names::format_type(env, target.oid, -1)?;
+            return Err(PgError::new(
+                SqlState::INTERNAL_ERROR,
+                format!("failed to find conversion function from unknown to {to}"),
+            ));
+        }
         _ => return coerce_expr_to(b, &arg.expr, target, cctx, form),
     };
     let node = match coerce_plain(env, &node, base, cctx, form)? {
