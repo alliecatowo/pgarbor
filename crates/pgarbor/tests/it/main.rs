@@ -1,5 +1,6 @@
 //! One test binary for this crate: each linked binary costs about 60 MB. Add new tests as a module here.
 
+mod set_operation_column_names;
 mod sorted_group_key_text;
 #[path = "../support/mod.rs"]
 mod support;

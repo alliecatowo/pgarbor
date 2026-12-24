@@ -976,7 +976,12 @@ fn multi_relation(st: &PlannerState<'_>) -> bool {
     st.range_names.iter().flatten().map(|(alias, _)| 1 + usize::from(alias == "*VALUES*")).sum::<usize>() > 1
         || !st.inherit_scans.is_empty()
         || st.scratch.contains_key(INSERTS_ROWS)
+        || st.scratch.contains_key(SET_OPERATION)
 }
+
+/// Set in `PlannerState::scratch` for a set operation: PostgreSQL's range table has an entry for each of its members,
+/// also for one that reads no table.
+pub(crate) const SET_OPERATION: &str = "explain.set_operation";
 
 /// Set in `PlannerState::scratch` for an INSERT of a list of rows: PostgreSQL's range table has the list beside the
 /// table written, and `range_names` has neither.
