@@ -663,7 +663,7 @@ fn rename_stored_enum_label(cx: &mut ExecContext, enum_oid: Oid, old: &str, new:
             }
         }
         if changed_any {
-            index_maint::rebuild_all(&mut ex, &td)?;
+            index_maint::rebuild_unchecked(&mut ex, &td)?;
         }
     }
     Ok(())

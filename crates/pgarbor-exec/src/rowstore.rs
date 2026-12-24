@@ -81,6 +81,15 @@ pub fn encode_row(td: &TableDesc, row: &[Datum]) -> Result<Vec<u8>> {
     tuple::encode_row(row)
 }
 
+/// [`encode_row`] of a row that is written to the file.
+fn encode_for_storage(ex: &mut Executor, td: &TableDesc, row: &[Datum]) -> Result<Vec<u8>> {
+    let tuple = encode_row(td, row)?;
+    if tuple::has_stamps(row, &tuple) {
+        ex.txn().note_composite_versions();
+    }
+    Ok(tuple)
+}
+
 /// Decode a stored row and complete it to `td.ncols()` values (module docs). `needed`: when
 /// `Some`, slots whose flag is false are left `Null` (may use `tuple::decode_columns`).
 ///
@@ -151,7 +160,7 @@ fn stored(header: &RowHeader, rowid: u64, values: &[LongValue], tuple: &[u8]) ->
 /// indexes, constraints or foreign keys (`dml_insert` orchestrates those).
 pub fn insert_heap(ex: &mut Executor, td: &TableDesc, row: &[Datum]) -> Result<u64> {
     // Encode first so that a malformed row burns no row id.
-    let tuple = encode_row(td, row)?;
+    let tuple = encode_for_storage(ex, td, row)?;
     let values = toast::long_values(ex, td, row, tuple.len(), None, &[])?;
     let cid = ex.output_command()?;
     let size = tuple_len(ex, td, row)?;
@@ -172,7 +181,7 @@ pub fn insert_heap_batch(ex: &mut Executor, td: &TableDesc, rows: &[Vec<Datum>])
     // Encode everything first so that a malformed row burns no row ids.
     let mut values: Vec<Vec<u8>> = Vec::with_capacity(rows.len());
     for row in rows {
-        values.push(encode_row(td, row)?);
+        values.push(encode_for_storage(ex, td, row)?);
     }
     let mut sizes = Vec::with_capacity(rows.len());
     for row in rows {
@@ -300,7 +309,7 @@ pub(crate) fn write_row_locked(
     placement: Placement,
     computed: &[i16],
 ) -> Result<()> {
-    let tuple = encode_row(td, row)?;
+    let tuple = encode_for_storage(ex, td, row)?;
     let old = current_version(ex, td.oid, rowid)?;
     let key = row_key(td.oid, rowid);
     let values = toast::long_values(ex, td, row, tuple.len(), Some(&key), computed)?;
@@ -356,7 +365,7 @@ pub(crate) fn write_row_locked(
 pub fn rewrite_row(ex: &mut Executor, td: &TableDesc, rowid: u64, at: &RowHeader, row: &[Datum]) -> Result<()> {
     let (xmin, cid) = (ex.txn().write_xid(), ex.output_command()?);
     let header = RowHeader { xmin, cid, xmax: 0, ..*at };
-    let tuple = encode_row(td, row)?;
+    let tuple = encode_for_storage(ex, td, row)?;
     // The new TOAST table gets the values anew.
     let values = toast::long_values(ex, td, row, tuple.len(), None, &[])?;
     ex.txn().put(&row_key(td.oid, rowid), &stored(&header, rowid, &values, &tuple))?;
@@ -385,7 +394,7 @@ pub fn move_row(
 ) -> Result<()> {
     let size = tuple_len(ex, td, row)?;
     let slot = placed_slot(ex, td, size)?;
-    let tuple = encode_row(td, row)?;
+    let tuple = encode_for_storage(ex, td, row)?;
     let version = RowHeader::new(version.xmin, version.cid, slot);
     let values = toast::moved_values(ex, td, row, tuple.len(), values.to_vec())?;
     ex.txn().put(&row_key(td.oid, rowid), &stored(&version, rowid, &values, &tuple))?;
@@ -452,7 +461,7 @@ pub fn renumber_rows(ex: &mut Executor, relid: Oid, stored_as: Option<&TableDesc
 /// Store a row under a given version header: a change of how a value is stored that PG does not make
 /// (it keeps an enum label's OID in the row), so the version must not change, nor its place.
 pub fn store_version(ex: &mut Executor, td: &TableDesc, rowid: u64, version: &RowHeader, row: &[Datum]) -> Result<()> {
-    let tuple = encode_row(td, row)?;
+    let tuple = encode_for_storage(ex, td, row)?;
     let key = row_key(td.oid, rowid);
     let values = toast::long_values(ex, td, row, tuple.len(), Some(&key), &[])?;
     ex.txn().put(&key, &stored(version, rowid, &values, &tuple))?;

@@ -789,13 +789,34 @@ fn other_changes(base: &CatalogSnapshot, side: &CatalogSnapshot) -> Result<BTree
 }
 
 /// Whether two catalogs define the same objects. What ANALYZE collected and who wrote the rows is not part
-/// of a definition.
+/// of a definition, and neither are the versions of attributes that no stored value names: those of a row
+/// type that no column or type is made of.
 fn same_schema(a: &CatalogData, b: &CatalogData) -> bool {
-    let definitions = |data: &CatalogData| CatalogData {
-        stats: BTreeMap::new(),
-        stats_stamp: (0, 0),
-        versions: Default::default(),
-        ..data.clone()
+    let used: BTreeSet<Oid> = [a, b]
+        .into_iter()
+        .flat_map(|data| {
+            let columns = data.relations.values().flat_map(|r| r.columns.iter().map(|c| c.type_id.oid));
+            let types = data.types.values().filter_map(|t| match &t.def {
+                TypeDef::Domain { base, .. } => Some(base.oid),
+                TypeDef::Range(range) => Some(range.subtype),
+                _ => None,
+            });
+            columns.chain(types)
+        })
+        .collect();
+    let definitions = |data: &CatalogData| {
+        let mut definitions = CatalogData {
+            stats: BTreeMap::new(),
+            stats_stamp: (0, 0),
+            versions: Default::default(),
+            ..data.clone()
+        };
+        for relation in definitions.relations.values_mut() {
+            if !used.contains(&relation.rowtype) && !used.contains(&relation.array_type) {
+                relation.columns.iter_mut().for_each(|c| c.version = 0);
+            }
+        }
+        definitions
     };
     definitions(a) == definitions(b)
 }

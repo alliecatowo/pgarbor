@@ -54,6 +54,7 @@ use pgarbor_sql::ir::{
 use pgarbor_types::cast::{cast_datum, CastContext};
 use pgarbor_types::compare::{cmp_datums, has_default_comparison};
 use pgarbor_types::names::display_name;
+use pgarbor_types::record_version;
 use pgarbor_types::text::collate::with_collation;
 use pgarbor_types::logic::{and3, bool3_to_datum, datum_to_bool3, is_false, is_true, is_unknown, not3, or3, qualifies};
 use pgarbor_types::{Datum, TypeId};
@@ -100,7 +101,7 @@ pub fn eval(ex: &mut Executor, e: &BoundExpr, row: &[Datum]) -> Result<Datum> {
         ExprKind::CoerceToDomain(c) => eval_cast::eval_coerce_to_domain(ex, c, e.ty, row),
         ExprKind::Collate(c) => eval(ex, &c.arg, row),
         ExprKind::Array(a) => eval_cast::eval_array(ex, a, row),
-        ExprKind::Row(r) => eval_cast::eval_row(ex, r, row),
+        ExprKind::Row(r) => eval_cast::eval_row(ex, r, e.ty, row),
         ExprKind::FieldSelect(f) => eval_cast::eval_field_select(ex, f, e.ty, row),
         ExprKind::Subscript(s) => eval_cast::eval_subscript(ex, s, e.ty, row),
         ExprKind::SubscriptAssign(s) => eval_cast::eval_subscript_assign(ex, s, row),
@@ -178,12 +179,16 @@ fn eval_null_test(ex: &mut Executor, n: &NullTest, row: &[Datum]) -> Result<Datu
         match &v {
             Datum::Record(fields) => {
                 // A composite value keeps a slot for each dropped attribute of its type, which the
-                // test skips. The names of those slots are ordinary names, so ask the catalog.
+                // test skips, and has none for an attribute added after it was made, which is NULL.
                 let env = &ex.cx.se.env;
                 let ty = pgarbor_types::registry::base_type(env, n.arg.ty.oid);
-                let attrs = pgarbor_types::TypeEnv::composite_fields(env, ty);
-                let dropped = |i: usize| attrs.as_ref().and_then(|a| a.get(i)).is_some_and(|a| a.dropped);
-                let mut live = fields.iter().enumerate().filter(|(i, _)| !dropped(*i)).map(|(_, f)| f);
+                let ty = record_version::own_type(ty, fields);
+                let live: Vec<&Datum> = if pgarbor_types::TypeEnv::composite_fields(env, ty).is_some() {
+                    record_version::attributes_as(env, ty, fields, |_| ())?.into_iter().map(|(_, v)| v).collect()
+                } else {
+                    fields.iter().collect()
+                };
+                let mut live = live.into_iter();
                 if n.is_null {
                     live.all(|f| f.is_null())
                 } else {
@@ -586,11 +591,11 @@ mod tests {
         assert_eq!(run(&null_test(i4(1), true, false)).unwrap(), Datum::Bool(false));
         assert_eq!(run(&null_test(i4(1), false, false)).unwrap(), Datum::Bool(true));
         // ROW(1, NULL): neither IS NULL nor IS NOT NULL.
-        let row = BoundExpr::constant(Datum::Record(vec![Datum::Int4(1), Datum::Null]), TypeId::RECORD);
+        let row = BoundExpr::constant(Datum::record(vec![Datum::Int4(1), Datum::Null]), TypeId::RECORD);
         assert_eq!(run(&null_test(row.clone(), true, true)).unwrap(), Datum::Bool(false));
         assert_eq!(run(&null_test(row, false, true)).unwrap(), Datum::Bool(false));
         // ROW(NULL, NULL) IS NULL is true.
-        let all_null = BoundExpr::constant(Datum::Record(vec![Datum::Null, Datum::Null]), TypeId::RECORD);
+        let all_null = BoundExpr::constant(Datum::record(vec![Datum::Null, Datum::Null]), TypeId::RECORD);
         assert_eq!(run(&null_test(all_null, true, true)).unwrap(), Datum::Bool(true));
     }
 

@@ -40,6 +40,7 @@
 //! bpchar, interval `'1 mon' = '30 days'`) live in `crate::compare`. `Datum` is deliberately not
 //! `Eq`/`Hash`; use `compare::hash_datum` for hash tables.
 use crate::array::Array;
+pub use crate::composite::Record;
 use crate::geometry::Geo;
 use crate::json::Jsonb;
 use crate::numeric::Numeric;
@@ -184,7 +185,7 @@ pub enum Datum {
     Array(Box<Array>),
     Oid(u32),
     Char(u8),
-    Record(Vec<Datum>),
+    Record(Record),
     TsVector(Box<crate::tsearch::TsVector>),
     TsQuery(Box<crate::tsearch::TsQuery>),
     Range(Box<Range>),
@@ -299,6 +300,16 @@ pub const TIMESTAMP_INFINITY: i64 = i64::MAX;
 pub const TIMESTAMP_NEG_INFINITY: i64 = i64::MIN;
 
 impl Datum {
+    /// A composite value without a stamp ([`Record`]).
+    pub fn record(fields: Vec<Datum>) -> Datum {
+        Datum::Record(fields.into())
+    }
+    pub fn as_record(&self) -> Option<&Record> {
+        match self {
+            Datum::Record(record) => Some(record),
+            _ => None,
+        }
+    }
     pub fn is_null(&self) -> bool {
         matches!(self, Datum::Null)
     }

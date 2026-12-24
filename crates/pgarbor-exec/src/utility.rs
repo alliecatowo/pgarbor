@@ -264,12 +264,12 @@ pub fn exec_call(cx: &mut ExecContext, c: &BoundCall) -> Result<ExecResult> {
                 Vec::new()
             } else if outs.len() == 1 {
                 match out {
-                    Datum::Record(mut v) if v.len() == 1 => vec![v.pop().unwrap_or(Datum::Null)],
+                    Datum::Record(v) if v.len() == 1 => v.into_fields(),
                     other => vec![other],
                 }
             } else {
                 match out {
-                    Datum::Record(v) => v,
+                    Datum::Record(v) => v.into_fields(),
                     _ => vec![Datum::Null; outs.len()],
                 }
             }
@@ -657,7 +657,7 @@ fn reorder_rows(ex: &mut Executor, td: &tabledesc::TableDesc, index: Oid) -> Res
         rowstore::move_row(ex, td, to, r.version, &r.values, &r.row)?;
     }
     if moved {
-        index_maint::rebuild_all(ex, td)?;
+        index_maint::rebuild_unchecked(ex, td)?;
     }
     Ok(found)
 }
@@ -1110,7 +1110,7 @@ fn reindex(
         for index in item.indexes.iter().copied().filter(invalid).collect::<Vec<_>>() {
             crate::ddl_driver::run_ddl(cx, |ddl| ddl.set_index_valid(index, true))?;
         }
-        let built = build_indexes(cx, item.table, &item.indexes)?;
+        let built = build_indexes(cx, item.table, &item.indexes, true)?;
         sizes::record_builds(cx, item.table, &built, Origin::Rebuilt)?;
         new_filenodes(cx, item.indexes.clone())?;
         if whole {
@@ -1205,7 +1205,7 @@ pub(crate) fn rebuild_after_rewrite(cx: &mut ExecContext, table: Oid) -> Result<
         run_ddl(cx, |ddl| ddl.set_index_valid(oid, true))?;
     }
     let oids: Vec<Oid> = built.iter().map(|i| i.oid).collect();
-    build_indexes(cx, table, &oids)?;
+    build_indexes(cx, table, &oids, false)?;
     if unchecked.is_empty() {
         return Ok(());
     }
@@ -1264,7 +1264,8 @@ fn lock_for_reindex(cx: &mut ExecContext, item: &ReindexItem) -> Result<()> {
 }
 
 /// Fill `indexes` of `table` from its rows, in place of what they hold.
-fn build_indexes(cx: &mut ExecContext, table: Oid, indexes: &[Oid]) -> Result<Vec<sizes::BuiltIndex>> {
+/// `check`: whether the constraints of the indexes are checked, as for REINDEX.
+fn build_indexes(cx: &mut ExecContext, table: Oid, indexes: &[Oid], check: bool) -> Result<Vec<sizes::BuiltIndex>> {
     let mut rt = Runtime::default();
     let mut ex = Executor::new(&mut rt, cx);
     for &index in indexes {
@@ -1280,7 +1281,7 @@ fn build_indexes(cx: &mut ExecContext, table: Oid, indexes: &[Oid]) -> Result<Ve
     for &index in indexes {
         let idx = td.index(index).ok_or_else(|| error::relation_vanished(index))?;
         rowstore::delete_relation_data(&mut ex, index)?;
-        built.push(index_maint::build_index(&mut ex, &td, idx)?);
+        built.push(index_maint::build_checking(&mut ex, &td, idx, check)?);
     }
     Ok(built)
 }

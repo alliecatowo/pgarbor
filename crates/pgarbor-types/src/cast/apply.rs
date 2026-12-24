@@ -192,7 +192,7 @@ fn apply_record(plan: &CastPlan, to: TypeId, value: Datum, ctx: &FuncCtx) -> Res
             None => Datum::Null,
         });
     }
-    Ok(Datum::Record(out))
+    Ok(Datum::Record(crate::record_version::stamped(ctx.env, to.oid, out)))
 }
 
 /// The cast and source value of each attribute a `RecordCoerce { to }` step produces.
@@ -205,10 +205,9 @@ pub fn record_field_casts(
     value: Datum,
     ctx: &FuncCtx,
 ) -> Result<Vec<Option<(CastPlan, Datum)>>> {
-    let values = match value {
-        Datum::Record(v) => v,
-        other => return Err(type_mismatch("Record", &other)),
-    };
+    let Datum::Record(values) = value else { return Err(type_mismatch("Record", &value)) };
+    let from = crate::record_version::own_type(plan.from.oid, &values);
+    let values = crate::record_version::readable(ctx.env, ctx.io.composite_mismatch, from, &values)?.into_owned();
     if to.oid == oids::RECORD {
         // Datum::Record does not retain a tuple descriptor for an anonymous result.
         return Err(PgError::unimplemented("TYP-53", "coercion to anonymous record without a tuple descriptor"));
@@ -219,7 +218,7 @@ pub fn record_field_casts(
     // A `ROW(...)` result carries its field types in the typmod of `record`.
     let shape: Vec<CompositeField>;
     let named;
-    let from_fields: &[CompositeField] = match ctx.env.composite_fields(plan.from.oid) {
+    let from_fields: &[CompositeField] = match ctx.env.composite_fields(from) {
         Some(f) => {
             named = f;
             &named

@@ -531,7 +531,7 @@ impl<'a> CatalogTxn<'a> {
         for it in &plan.items {
             let a = it.address;
             if a.class == ObjClass::Relation && a.sub_id != 0 && !rel_set.contains(&a.oid) {
-                if let Some(r) = self.data.relations.get(&a.oid).filter(|r| r.kind == RelKind::CompositeType) {
+                if let Some(r) = self.data.relations.get(&a.oid).filter(|r| r.kind.has_rowtype()) {
                     reshaped.entry(a.oid).or_insert_with(|| Relation::clone(r));
                 }
             }

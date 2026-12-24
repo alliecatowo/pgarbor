@@ -846,7 +846,10 @@ fn feed_row(
                 continue;
             }
         }
-        let args: Vec<Datum> = if c.call.star { Vec::new() } else { eval_exprs(ex, &c.call.args, row)? };
+        let mut args: Vec<Datum> = if c.call.star { Vec::new() } else { eval_exprs(ex, &c.call.args, row)? };
+        if c.call.result_type.oid == oids::RECORD {
+            crate::record_check::name_record_inputs(ex.cx, &c.call.args, &mut args)?;
+        }
         // A sort key with its own operator can tell apart values that `=` does not (`USING *<` against `<`), so
         // the repeats of such a call are found after the sort (`drop_repeats`), not as the rows come.
         if c.call.distinct && !c.sorts_by_operator() {

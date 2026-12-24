@@ -535,6 +535,9 @@ pub struct RowExpr {
     pub explicit_cast: bool,
     /// The row is the whole row of the aliased join of this name, which deparses as `alias.*`.
     pub join_alias: Option<String>,
+    /// The version the named composite type had when the row was coerced to it, which the row it makes gets
+    /// even if the type is altered before it is evaluated. `None`: that at evaluation.
+    pub version: Option<u64>,
 }
 
 /// `(composite).field` (PG `FieldSelect`). `ty` is the field type.
