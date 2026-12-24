@@ -28,6 +28,7 @@ struct Settings {
     naptime: Duration,
     thresholds: Thresholds,
     log_min_duration_ms: i64,
+    max_workers: usize,
 }
 
 /// The server's settings as they are now.
@@ -44,6 +45,7 @@ fn settings(db: &Database) -> Result<Settings> {
     Ok(Settings {
         enabled: guc.show("autovacuum")? == "on" && guc.show("track_counts")? == "on",
         log_min_duration_ms: int("log_autovacuum_min_duration")?,
+        max_workers: int("autovacuum_max_workers")?.max(1) as usize,
         naptime: Duration::from_secs(int("autovacuum_naptime")?.max(1) as u64),
         thresholds: Thresholds {
             vacuum_threshold: number("autovacuum_vacuum_threshold")?,
@@ -99,7 +101,7 @@ fn nap(shared: &Shared, db: &Weak<DbInner>) -> bool {
     }
 }
 
-pub(super) fn run(shared: &Shared, db: &Weak<DbInner>) {
+pub(super) fn run(shared: &Arc<Shared>, db: &Weak<DbInner>) {
     while nap(shared, db) {
         let Some(inner) = db.upgrade() else { return };
         // What fails is left as it was, logged, and looked at again after the next nap.
@@ -110,7 +112,7 @@ pub(super) fn run(shared: &Shared, db: &Weak<DbInner>) {
     }
 }
 
-fn round(shared: &Shared, db: &Database) -> Result<()> {
+fn round(shared: &Arc<Shared>, db: &Database) -> Result<()> {
     let settings = settings(db)?;
     let engine = &db.inner.engine;
     // Changed tables, and every database somebody is connected to for its tables' ages.
@@ -146,7 +148,7 @@ struct Table {
 }
 
 fn one_database(
-    shared: &Shared,
+    shared: &Arc<Shared>,
     db: &Database,
     settings: &Settings,
     branch: &BranchRef,
@@ -195,12 +197,52 @@ fn one_database(
     ] {
         options.startup_gucs.push((name.to_string(), value.to_string()));
     }
-    let mut session = bootstrap::connect_autovacuum(db, branch, options)?;
+    let mut session = bootstrap::connect_autovacuum(db, branch, options.clone())?;
+    let branch_id = session.handle.shared().branch;
     for table in tables {
         if shared.stopping() || session.handle.shared().interrupts.is_terminating() {
             break;
         }
-        work_on(shared, db, &mut session, &database_name, &table);
+        let key = (branch_id, database, table.oid);
+        if shared.state().apart.contains(&key) {
+            continue;
+        }
+        // A table running out of ids is waited for by a worker of its own, so that whoever holds its
+        // lock keeps no other table from being looked at.
+        if table.work.wraparound {
+            let mut state = shared.state();
+            state.workers.retain(|w| !w.is_finished());
+            // One worker stays free for everything else.
+            if !state.stop && state.apart.len() + 1 < settings.max_workers {
+                let (shared_too, inner) = (Arc::clone(shared), Arc::downgrade(&db.inner));
+                let (branch, options, name) = (branch.clone(), options.clone(), database_name.clone());
+                let spawned = std::thread::Builder::new().name("pgarbor-autovacuum-worker".into()).spawn(move || {
+                    if let Some(inner) = inner.upgrade() {
+                        let db = Database::background(inner);
+                        let worked = pgarbor_common::stack::deep(|| {
+                            let mut session = bootstrap::connect_autovacuum(&db, &branch, options)?;
+                            work_on(&shared_too, &db, &mut session, &name, &table, true);
+                            Ok::<_, pgarbor_common::PgError>(())
+                        });
+                        // A database dropped before the worker connected is no error.
+                        if let Err(e) = worked
+                            && e.sqlstate != SqlState::INVALID_CATALOG_NAME
+                            && !shared_too.stopping()
+                        {
+                            db.server_log(&format!("ERROR:  {}\nCONTEXT:  autovacuum of database {database}", e.message));
+                        }
+                    }
+                    shared_too.state().apart.remove(&key);
+                });
+                // Without a thread the table is left for the next nap.
+                if let Ok(worker) = spawned {
+                    state.apart.insert(key);
+                    state.workers.push(worker);
+                }
+                continue;
+            }
+        }
+        work_on(shared, db, &mut session, &database_name, &table, false);
     }
     Ok(())
 }
@@ -209,7 +251,8 @@ fn quoted(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-fn work_on(shared: &Shared, db: &Database, session: &mut Session, database: &str, table: &Table) {
+/// `may_wait`: the worker is the table's own, which waits for its lock.
+fn work_on(shared: &Shared, db: &Database, session: &mut Session, database: &str, table: &Table, may_wait: bool) {
     let Work { vacuum, analyze, wraparound } = table.work;
     let (schema, name) = (&table.schema, &table.name);
     let verb = match (vacuum, analyze) {
@@ -220,7 +263,7 @@ fn work_on(shared: &Shared, db: &Database, session: &mut Session, database: &str
     let suffix = if wraparound { " (to prevent wraparound)" } else { "" };
     // Whoever holds a conflicting lock keeps the table for now, unless it is running out of ids.
     let mut options = Vec::new();
-    if !wraparound {
+    if !may_wait {
         options.push("SKIP_LOCKED");
     }
     if vacuum && analyze {
@@ -242,17 +285,17 @@ fn work_on(shared: &Shared, db: &Database, session: &mut Session, database: &str
         if state.stop {
             worker.interrupts.request_terminate();
         }
-        state.running = Some(Arc::clone(&worker));
+        state.running.push(Arc::clone(&worker));
     }
     // An error (a cancel, a table dropped meanwhile) ends this table only: its counts remain.
     // PostgreSQL's workers write a table's estimates in place; ours update catalog rows, which an open
     // transaction that changed the schema keeps. The worker does not queue behind it.
-    let patience = if wraparound { "0" } else { "200ms" };
+    let patience = if may_wait { "0" } else { "200ms" };
     let _ = session.simple_query(&format!("SET lock_timeout = '{patience}'"));
     let counts = || engine.stats().relation((worker.branch, worker.database_oid), table.oid).unwrap_or_default();
     let before = counts();
     let result = session.simple_query(&sql);
-    shared.state().running = None;
+    shared.state().running.retain(|w| !Arc::ptr_eq(w, &worker));
     let full_name = format!("{database}.{schema}.{name}");
     let subject = Subject { table: &full_name, min_duration_ms: table.log_min_duration_ms, wraparound };
     match result {

@@ -261,6 +261,31 @@ fn vacuum_freezes_at_half_of_a_low_freeze_max_age() {
     assert!((40_000..=40_020).contains(&after), "{after}");
 }
 
+/// PostgreSQL's other workers go on while one waits for the lock of a table it must vacuum.
+#[test]
+fn a_locked_table_that_must_be_vacuumed_keeps_no_other_table_waiting() {
+    let mut options = OpenOptions::in_memory();
+    options.settings.push(("autovacuum_naptime".into(), "1s".into()));
+    options.settings.push(("autovacuum_freeze_max_age".into(), "100000".into()));
+    let db = Database::create("wraparound.pga", options).unwrap();
+    let mut holder = session(&db, "main");
+    execute(&mut holder, "CREATE TABLE held (a int)");
+    execute(&mut holder, "BEGIN");
+    execute(&mut holder, "LOCK TABLE held IN ACCESS EXCLUSIVE MODE");
+    let mut s = session(&db, "main");
+    burn_ids(&mut s, 55_000);
+    let waiting = "SELECT count(*) FROM pg_stat_activity WHERE query LIKE '%public.held (to prevent wraparound)' \
+                   AND wait_event_type = 'Lock'";
+    wait_for(&mut s, waiting);
+    execute(&mut s, "CREATE TABLE t (a int)");
+    execute(&mut s, "INSERT INTO t SELECT generate_series(1, 1000)");
+    execute(&mut s, "DELETE FROM t WHERE a < 500");
+    wait_for(&mut s, &format!("{VACUUMED} AND autovacuum_count > 0 AND n_dead_tup = 0"));
+    assert_eq!(count(&mut s, waiting), 1);
+    execute(&mut holder, "COMMIT");
+    wait_for(&mut s, "SELECT autovacuum_count FROM pg_stat_user_tables WHERE relname = 'held'");
+}
+
 /// PostgreSQL's launcher makes its schedule anew when the settings are reloaded.
 #[test]
 fn a_reload_starts_the_nap_again() {

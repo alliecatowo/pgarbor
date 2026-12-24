@@ -9,10 +9,13 @@ mod choose;
 mod log;
 mod round;
 
+use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
+use pgarbor_common::Oid;
 use pgarbor_core::session::SessionShared;
+use pgarbor_common::BranchId;
 
 use crate::database::Database;
 pub(crate) use round::launcher_row;
@@ -23,8 +26,12 @@ struct State {
     stop: bool,
     /// The settings were reloaded: the nap is measured anew.
     reloaded: bool,
-    /// The worker session that is running a command.
-    running: Option<Arc<SessionShared>>,
+    /// The worker sessions that are running a command.
+    running: Vec<Arc<SessionShared>>,
+    /// The tables that have a worker of their own, which may be waiting for its lock.
+    apart: HashSet<(BranchId, Oid, Oid)>,
+    /// The threads of those workers.
+    workers: Vec<std::thread::JoinHandle<()>>,
 }
 
 #[derive(Default)]
@@ -81,7 +88,7 @@ impl Autovacuum {
         {
             let mut state = self.shared.state();
             state.stop = true;
-            if let Some(worker) = &state.running {
+            for worker in &state.running {
                 worker.interrupts.request_terminate();
             }
         }
@@ -90,6 +97,13 @@ impl Autovacuum {
         if let Some(thread) = thread.filter(|t| t.thread().id() != std::thread::current().id()) {
             // A worker that panicked has nothing left to wait for.
             let _ = thread.join();
+        }
+        // No more are started once `stop` is set.
+        let workers = std::mem::take(&mut self.shared.state().workers);
+        for worker in workers {
+            if worker.thread().id() != std::thread::current().id() {
+                let _ = worker.join();
+            }
         }
     }
 }

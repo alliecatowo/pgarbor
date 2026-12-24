@@ -861,6 +861,9 @@ impl Txn {
         }
         let sessions = self.engine.transaction_sessions();
         let others = sessions.iter().filter(|s| s.id != self.session.id && s.branch == self.branch && s.database_oid == self.database);
+        // As PG `ComputeXidHorizons` passes over vacuums (`PROC_IN_VACUUM`): a worker that waits for one
+        // table's lock keeps no dead rows of another.
+        let others = others.filter(|s| !s.autovacuum);
         others.filter_map(|s| s.oldest_needed_xid()).fold(own.min(self.xid_snapshot().xmin), u64::min)
     }
 
