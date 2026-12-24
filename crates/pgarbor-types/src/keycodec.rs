@@ -772,10 +772,10 @@ fn put_record(
     out: &mut Vec<u8>,
 ) -> Result<()> {
     // An attribute the value was made without counts as NULL, as in a comparison.
-    for (def, v) in crate::record_version::attributes(env, type_oid, value)? {
+    for ((ty, collation), v) in crate::record_version::attributes_as(env, type_oid, value, |f| (f.type_id, f.collation))? {
         // Composite keys outside an anonymous record are persisted: their encoding must not change.
-        with_collation(env, def.collation, |env| {
-            encode_typed_value(env, &KeyColumn::asc(def.type_id), v, declared_elems, out)
+        with_collation(env, collation, |env| {
+            encode_typed_value(env, &KeyColumn::asc(ty), v, declared_elems, out)
         })?;
     }
     Ok(())

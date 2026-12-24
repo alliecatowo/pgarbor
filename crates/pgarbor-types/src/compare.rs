@@ -429,8 +429,7 @@ fn array_cmp(env: &dyn TypeEnv, elem: &Kind, x: &Array, y: &Array, eq: bool) -> 
 /// The type and declared collation of each live (non-dropped) field of composite `oid`, paired with the
 /// matching values.
 fn composite_pairs<'a>(env: &dyn TypeEnv, oid: Oid, vals: &'a crate::datum::Record) -> Result<Vec<((Oid, Oid), &'a Datum)>> {
-    let attributes = crate::record_version::attributes(env, oid, vals)?;
-    Ok(attributes.into_iter().map(|(f, v)| ((f.type_id.oid, f.collation), v)).collect())
+    crate::record_version::attributes_as(env, oid, vals, |f| (f.type_id.oid, f.collation))
 }
 
 /// The type name of a column of an anonymous record, which carries no descriptor: the usual type of the

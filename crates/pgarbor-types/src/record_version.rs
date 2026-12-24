@@ -185,11 +185,27 @@ pub fn slots(fields: &[CompositeField], oid: Oid, value: &Record) -> Result<Vec<
 
 /// The live attributes of composite type `oid` with the field of `value` for each.
 pub fn attributes<'v>(env: &dyn TypeEnv, oid: Oid, value: &'v Record) -> Result<Vec<(CompositeField, &'v Datum)>> {
+    attributes_as(env, oid, value, CompositeField::clone)
+}
+
+/// [`attributes`] with only what `of` takes of each, for what runs once per row.
+pub fn attributes_as<'v, T>(
+    env: &dyn TypeEnv,
+    oid: Oid,
+    value: &'v Record,
+    of: impl Fn(&CompositeField) -> T,
+) -> Result<Vec<(T, &'v Datum)>> {
     static MISSING: Datum = Datum::Null;
     let fields =
         env.composite_fields(oid).ok_or_else(|| PgError::internal(format!("cache lookup failed for composite type {oid}")))?;
-    let slots = slots(&fields, oid, value)?;
-    Ok(slots.into_iter().map(|(i, slot)| (fields[i].clone(), value.get(slot).unwrap_or(&MISSING))).collect())
+    let mut out = Vec::with_capacity(fields.len());
+    if value.len() == fields.len() {
+        out.extend(fields.iter().zip(value.iter()).filter(|(f, _)| !f.dropped).map(|(f, v)| (of(f), v)));
+    } else {
+        let slots = slots(&fields, oid, value)?;
+        out.extend(slots.into_iter().map(|(i, slot)| (of(&fields[i]), value.get(slot).unwrap_or(&MISSING))));
+    }
+    Ok(out)
 }
 
 const ALTERED: &str = "row type of datum tuple was altered after the datum's creation";

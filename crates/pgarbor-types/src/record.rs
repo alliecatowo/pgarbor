@@ -440,8 +440,7 @@ fn typed_columns<'a>(ctx: &FuncCtx, i: usize, value: &'a Record) -> Option<Vec<(
     if let Some(types) = anon_record::field_types(ctx.env, ty) {
         return (types.len() == value.len()).then(|| types.iter().copied().zip(value).collect());
     }
-    let fields = record_version::attributes(ctx.env, ty.oid, value).ok()?;
-    Some(fields.into_iter().map(|(f, v)| (f.type_id, v)).collect())
+    record_version::attributes_as(ctx.env, ty.oid, value, |f| f.type_id).ok()
 }
 
 /// Type used for comparisons: the binder's argument type, with `unknown` read as anonymous `record`.
