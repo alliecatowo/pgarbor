@@ -2,6 +2,7 @@
 //! record the statistics in the catalog.
 mod column;
 mod extended;
+mod freeze;
 pub(crate) mod sizes;
 
 use std::collections::HashSet;
@@ -52,6 +53,7 @@ pub(crate) fn exec_vacuum(cx: &mut ExecContext, v: &BoundVacuum) -> Result<ExecR
     for work in vacuum_work_list(cx, v)? {
         vacuum_relation(cx, v, &work)?;
     }
+    freeze::finish(cx, v)?;
     Ok(ExecResult::command(tag))
 }
 
@@ -68,6 +70,11 @@ fn vacuum_toast(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork, toast:
         warning(cx, SqlState::WARNING, message);
     }
     Ok(())
+}
+
+/// What VACUUM records once all its relations are done.
+pub fn finish_vacuum(cx: &mut ExecContext, v: &BoundVacuum) -> Result<()> {
+    freeze::finish(cx, v)
 }
 
 fn info(cx: &mut ExecContext, message: String) {
@@ -753,14 +760,32 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<(
     })?;
     let Collected { stats, toast, dead_rows, space } = stats;
     let (rows, pages) = (stats.tuples.max(0.0), stats.pages);
+    // VACUUM FULL froze the table when it rewrote it.
+    let frozen = if v.vacuum && !v.full && v.process_main && !partitioned {
+        let td = tabledesc::build_table_desc(&cx.se, oid)?;
+        Some(freeze::table(cx, v, &td)?)
+    } else {
+        None
+    };
     if v.analyze || v.process_main {
         crate::ddl_driver::run_ddl(cx, move |d| {
-            d.update_stats(oid, |s| *s = stats)?;
+            d.update_stats(oid, |s| {
+                let kept = (s.frozen_xid, s.freeze_limit);
+                *s = stats;
+                (s.frozen_xid, s.freeze_limit) = frozen.map_or(kept, |f| (f.frozen_xid, f.freeze_limit));
+            })?;
             d.clear_sticky_flags(oid)
         })?;
     }
     if let Some(toast) = toast {
-        crate::ddl_driver::run_ddl(cx, move |d| d.update_stats(toast.relation, |s| *s = toast))?;
+        crate::ddl_driver::run_ddl(cx, move |d| {
+            d.update_stats(toast.relation, |s| {
+                *s = toast;
+                if let Some(f) = frozen {
+                    (s.frozen_xid, s.freeze_limit) = (f.frozen_xid, f.freeze_limit);
+                }
+            })
+        })?;
     }
     if v.vacuum && v.full && v.process_main && !partitioned {
         crate::utility::rebuild_after_rewrite(cx, oid)?;

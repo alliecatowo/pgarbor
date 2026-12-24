@@ -1218,6 +1218,10 @@ pub struct BoundVacuum {
     pub skip_locked: bool,
     /// `VACUUM (ONLY_DATABASE_STATS)`: no table is processed.
     pub only_database_stats: bool,
+    /// `VACUUM (FREEZE)`: freeze the rows of every finished transaction.
+    pub freeze: bool,
+    /// `VACUUM (SKIP_DATABASE_STATS)`: `datfrozenxid` stays as it is.
+    pub skip_database_stats: bool,
     /// `PROCESS_MAIN` and `PROCESS_TOAST`: clean the table itself, its TOAST table.
     pub process_main: bool,
     pub process_toast: bool,
@@ -1356,6 +1360,8 @@ pub enum BoundStatement {
     Unlisten(Option<String>),
     Notify { channel: String, payload: Option<String> },
     Discard(DiscardKind),
+    /// `LOAD 'filename'`.
+    Load(String),
     Lock(BoundLock),
     SetConstraints(ConstraintsSet),
     Do(BoundDo),
@@ -1474,6 +1480,7 @@ impl BoundStatement {
             BoundStatement::Listen(_) => "LISTEN".into(),
             BoundStatement::Unlisten(_) => "UNLISTEN".into(),
             BoundStatement::Notify { .. } => "NOTIFY".into(),
+            BoundStatement::Load(_) => "LOAD".into(),
             BoundStatement::Discard(d) => match d {
                 DiscardKind::All => "DISCARD ALL".into(),
                 DiscardKind::Plans => "DISCARD PLANS".into(),

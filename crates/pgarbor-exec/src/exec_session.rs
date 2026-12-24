@@ -143,6 +143,9 @@ fn seq_state_row(st: SequenceState, start_value: i64) -> SequenceStateRow {
 }
 
 impl pgarbor_catalog::SessionInfo for ExecSessionInfo<'_, '_> {
+    fn oldest_xid(&self) -> u64 {
+        self.txn.oldest_xid()
+    }
     fn statistics(&self) -> Option<&pgarbor_common::relstats::TxnStats> {
         self.txn.stats()
     }

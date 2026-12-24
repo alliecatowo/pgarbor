@@ -114,6 +114,7 @@ pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResu
         AlterAction::Sequence { sequence, options, owned_by } => {
             let sequence = *sequence;
             let owned_by = *owned_by;
+            crate::temp::check_not_other_temp(&cx.se.env, sequence, "access")?;
             let ((), outcome) = run_ddl(cx, |d| d.alter_sequence(sequence, options, owned_by))?;
             run_followups(cx, &outcome.follow_ups, None, &[])?;
         }

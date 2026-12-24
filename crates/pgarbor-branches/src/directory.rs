@@ -197,6 +197,16 @@ pub fn next_xid(dir: &dyn KvRead) -> Result<Option<u64>> {
     dir.get(&keys::meta_key(meta::META_NEXT_XID))?.map(|v| meta::decode_next_xid(&v)).transpose()
 }
 
+/// `Moldest_xid` decoded; `None` in files that began at `FirstNormalTransactionId`.
+pub fn oldest_xid(dir: &dyn KvRead) -> Result<Option<u64>> {
+    dir.get(&keys::meta_key(meta::META_OLDEST_XID))?.map(|v| meta::decode_next_xid(&v)).transpose()
+}
+
+/// Write `Moldest_xid`.
+pub fn store_oldest_xid(dir: &mut dyn KvWrite, oldest: u64) -> Result<()> {
+    dir.put(&keys::meta_key(meta::META_OLDEST_XID), &oldest.to_le_bytes())
+}
+
 /// Write `Mnext_xid`.
 pub fn store_next_xid(dir: &mut dyn KvWrite, next: u64) -> Result<()> {
     dir.put(&keys::meta_key(meta::META_NEXT_XID), &next.to_le_bytes())

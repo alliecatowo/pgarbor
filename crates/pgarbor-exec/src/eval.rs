@@ -364,6 +364,7 @@ fn eval_sql_value(ex: &mut Executor, op: SqlValueOp, ty: TypeId) -> Result<Datum
         }
         SqlValueOp::CurrentCatalog => Ok(Datum::Text(ex.se().services.database_name())),
         SqlValueOp::CurrentSchema => {
+            crate::temp::init_pending_namespace(ex.cx)?;
             let se = ex.se();
             let env = &se.env;
             for oid in &env.path().explicit {

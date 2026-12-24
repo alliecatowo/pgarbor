@@ -80,6 +80,8 @@ pub struct CteEntry {
     pub no_returning: bool,
     /// References seen so far (incremented by `find_cte`); copied into `BoundCte::ref_count`.
     pub ref_count: u32,
+    /// The fields of its `record` columns, by column position (`binder::record_fields`).
+    pub record_fields: Vec<(usize, super::record_fields::Fields)>,
     /// Bound body of a finished non-recursive query item (PG `ctequery`): field selection on a
     /// record column of the item reads the `ROW(..)` it returns. `None` while analyzed and for
     /// recursive and data-modifying items.
@@ -261,6 +263,7 @@ fn pending_entry(name: &str) -> CteEntry {
         in_progress: false,
         no_returning: false,
         ref_count: 0,
+        record_fields: Vec::new(),
         body: None,
     }
 }
@@ -549,6 +552,7 @@ fn analyze_dml(
         in_progress: false,
         no_returning,
         ref_count: 0,
+        record_fields: Vec::new(),
         body: None,
     };
     publish(b, i, entry)?;
@@ -578,6 +582,7 @@ fn finish_query(b: &mut Binder, i: usize, name: &str, bq: BoundQuery, recursive:
         in_progress: false,
         no_returning: false,
         ref_count: 0,
+        record_fields: super::record_fields::of_outputs(b, &bq),
         body: Some(shared.clone()),
     };
     publish(b, i, entry)?;

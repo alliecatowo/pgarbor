@@ -128,6 +128,8 @@ pub(crate) fn mark(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
                         at_item = true;
                     }
                     "LATERAL" => at_item = was_at_item,
+                    // The second word of `COLLATION FOR (..)` as an item.
+                    "FOR" if previous.as_deref() == Some("COLLATION") => {}
                     "SELECT" | "VALUES" | "WHERE" | "GROUP" | "HAVING" | "ORDER" | "WINDOW" | "LIMIT" | "OFFSET"
                     | "UNION" | "INTERSECT" | "EXCEPT" | "RETURNING" | "SET" | "FOR" => level.in_from_list = false,
                     _ => after_item = was_at_item,
