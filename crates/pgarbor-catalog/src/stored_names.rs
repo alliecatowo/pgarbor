@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 
 use crate::env::CatalogEnv;
-use crate::model::{ObjClass, ObjectAddress, StoredCast, StoredExpr};
+use crate::model::{ObjClass, ObjectAddress, RelShape, StoredCast, StoredExpr};
+use crate::snapshot::UserTypeRef;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Frame {
@@ -62,7 +63,7 @@ impl Drop for StoredScope {
 }
 
 /// The recorded casts and XML name lists of one stored expression.
-type CastFrame = (Vec<StoredCast>, Vec<Vec<String>>);
+type CastFrame = (Vec<StoredCast>, Vec<Vec<String>>, Vec<RelShape>);
 
 /// Conversions and XML names of the stored expressions being re-bound. A clone starts from a copy, so an env never
 /// sees the frames of another one.
@@ -346,8 +347,52 @@ impl CatalogEnv {
     /// Until the result is dropped, the conversions a stored expression recorded (`StoredExpr::casts`)
     /// take the place of the `pg_cast` rows for the same types, and its `xml_names` are in force.
     pub fn enter_stored_casts(&self, stored: &StoredExpr) -> StoredCastScope<'_> {
-        self.stored_casts.lock().push((stored.casts.clone(), stored.xml_names.clone()));
+        self.stored_casts.lock().push((stored.casts.clone(), stored.xml_names.clone(), stored.shapes.clone()));
         StoredCastScope(&self.stored_casts)
+    }
+
+    /// The columns `rel` had when the innermost stored text being re-bound was written.
+    pub fn stored_shape(&self, rel: Oid) -> Option<RelShape> {
+        self.stored_casts.lock().last()?.2.iter().find(|s| s.rel == rel).cloned()
+    }
+
+    /// `StoredExpr::shapes` for a text that depends on `deps`: the relations it names, and the composite
+    /// types it reads rows of.
+    pub fn shapes_of(&self, deps: &[ObjectAddress]) -> Vec<RelShape> {
+        let snapshot = self.snapshot();
+        let row_type = |oid: Oid| match snapshot.user_type(oid) {
+            Some(UserTypeRef::RowType(relid)) => Some(relid),
+            _ => None,
+        };
+        let mut out: Vec<RelShape> = Vec::new();
+        for dep in deps {
+            let relid = match dep.class {
+                ObjClass::Relation => Some(dep.oid),
+                ObjClass::Type => row_type(dep.oid),
+                ObjClass::Proc => snapshot.function(dep.oid).and_then(|f| row_type(f.ret)),
+                _ => None,
+            };
+            match relid {
+                Some(rel) if !out.iter().any(|s| s.rel == rel) => out.extend(self.shape_now(rel)),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// The shapes to record for a text printed again for this catalog, which writes every column there
+    /// is now.
+    pub fn shapes_of_reprinted(&self, recorded: &[RelShape]) -> Vec<RelShape> {
+        recorded.iter().map(|old| self.shape_now(old.rel).unwrap_or_else(|| old.clone())).collect()
+    }
+
+    fn shape_now(&self, rel: Oid) -> Option<RelShape> {
+        let rel = self.snapshot().relation(rel)?;
+        Some(RelShape {
+            rel: rel.oid,
+            natts: rel.columns.iter().map(|c| c.attnum).max().unwrap_or(0),
+            dropped: rel.columns.iter().filter(|c| c.dropped).map(|c| c.attnum).collect(),
+        })
     }
 
     /// `StoredExpr::xml_names` of the innermost stored expression being re-bound.
@@ -401,6 +446,13 @@ impl CatalogEnv {
     /// User type named `name` among the recorded dependencies (or the element of a recorded array).
     pub(crate) fn stored_type(&self, name: &str) -> Result<Option<Oid>> {
         let Some(mut deps) = self.stored_deps(ObjClass::Type) else { return Ok(None) };
+        // A whole row prints its relation's row type, or the composite a function it calls returns.
+        for relid in self.stored_deps(ObjClass::Relation).unwrap_or_default() {
+            deps.extend(self.snapshot().relation(relid).map(|r| r.rowtype).filter(|t| *t != 0));
+        }
+        for proc in self.stored_deps(ObjClass::Proc).unwrap_or_default() {
+            deps.extend(self.snapshot().function(proc).map(|f| f.ret));
+        }
         let elements: Vec<Oid> = deps
             .iter()
             .filter_map(|oid| pgarbor_types::registry::element_type_of(self, *oid))

@@ -39,6 +39,8 @@ pub struct Portal {
     pub binary: bool,
     /// Transaction that created the cursor.
     pub txn_id: u64,
+    /// Which cursor this is, for a later one may take its name.
+    serial: u64,
     /// A running FOR loop reads it (PG `PinPortal`): it is held when a procedure ends the transaction in the loop.
     pub pinned: bool,
     /// How many savepoints and exception blocks were open when it was created: rolling one back closes it.
@@ -365,6 +367,7 @@ impl Portal {
             holdable: false,
             binary: false,
             txn_id,
+            serial: 0,
             pinned: false,
             level: 0,
             statement: String::new(),
@@ -621,8 +624,11 @@ pub(crate) fn already_in_use(name: &str) -> PgError {
     PgError::new(SqlState(*b"42P03"), format!("cursor \"{name}\" already in use"))
 }
 
-/// Register a new cursor.
-pub fn open(session: SessionKey, mut portal: Portal) -> Result<()> {
+/// Register a new cursor, and say which one it is (see [`drop_portal`]).
+pub fn open(session: SessionKey, mut portal: Portal) -> Result<u64> {
+    static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    portal.serial = serial;
     prune(session, portal.txn_id);
     portal.level = LEVELS.with(|l| l.borrow().get(&session).map_or(0, Vec::len));
     REGISTRY.with(|r| {
@@ -632,7 +638,7 @@ pub fn open(session: SessionKey, mut portal: Portal) -> Result<()> {
             return Err(already_exists(&portal.name));
         }
         registry.insert(key, portal);
-        Ok(())
+        Ok(serial)
     })
 }
 
@@ -678,6 +684,17 @@ pub fn close(session: SessionKey, txn_id: u64, name: &str) -> Result<()> {
     with_portal(session, txn_id, name, |p| busy(p).map_or(Ok(()), Err))?;
     end_loop(session, name);
     Ok(())
+}
+
+/// End the cursor `serial`, unless it has ended already.
+pub(crate) fn drop_portal(session: SessionKey, name: &str, serial: u64) {
+    let portal = REGISTRY.with(|r| {
+        let mut registry = r.borrow_mut();
+        let key = (session, name.to_string());
+        let same = registry.get(&key).is_some_and(|p| p.serial == serial);
+        same.then(|| registry.remove(&key)).flatten()
+    });
+    drop(portal);
 }
 
 /// Close the cursor of a loop that ends.

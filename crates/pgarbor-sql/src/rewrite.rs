@@ -88,7 +88,7 @@ impl ExprRewriter for SqlExprRewriter {
 
     fn rewrite_query(&self, owner: Oid, expr: &StoredExpr, old: &CatalogEnv, new: &CatalogEnv) -> Result<StoredExpr> {
         let (sql, _) = reprint(owner, expr, old, new, false)?;
-        Ok(StoredExpr { sql, bound: None, ..expr.clone() })
+        Ok(StoredExpr { sql, bound: None, shapes: new.shapes_of_reprinted(&expr.shapes), ..expr.clone() })
     }
 
     fn rewrite_routine_body(
@@ -103,7 +103,7 @@ impl ExprRewriter for SqlExprRewriter {
         // The rewritten text is stored: canonical I/O settings, as in `store_expr_as`.
         let io = IoConfig::default();
         let sql = with_binder(&names, &body.sql, |b| reprint_body(b, new, function, body, &io))?;
-        Ok(StoredExpr { sql, bound: None, ..body.clone() })
+        Ok(StoredExpr { sql, bound: None, shapes: new.shapes_of_reprinted(&body.shapes), ..body.clone() })
     }
 
     fn rewrite_trigger_condition(&self, expr: &StoredExpr, change: &NameChange, env: &CatalogEnv) -> Result<StoredExpr> {
@@ -227,12 +227,14 @@ pub fn rewrite_stored_expr(expr: &StoredExpr, change: &NameChange, env: &Catalog
     if !mentions(&expr.sql, &needle) {
         return Ok(expr.clone());
     }
+    // A `ROW(...)` of a named type has the fields its text was written for.
+    let _casts = env.enter_stored_casts(expr);
     let sql = if is_view_query(&expr.sql) {
         rewrite_view(&expr.sql, change, env, &expr.depends_on)?
     } else {
         rewrite_expression(&expr.sql, change, env, &expr.depends_on)?
     };
-    Ok(StoredExpr { sql, bound: None, depends_on: expr.depends_on.clone(), casts: expr.casts.clone(), xml_names: expr.xml_names.clone(), null_const: expr.null_const })
+    Ok(StoredExpr { sql, bound: None, depends_on: expr.depends_on.clone(), casts: expr.casts.clone(), xml_names: expr.xml_names.clone(), shapes: env.shapes_of_reprinted(&expr.shapes), null_const: expr.null_const })
 }
 
 // ---------------------------------------------------------------------------------------------

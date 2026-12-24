@@ -265,14 +265,6 @@ pub fn bind_create_view(b: &mut Binder, stmt: &Statement) -> Result<BoundStateme
             deps.push(dep);
         }
     }
-    for out in &bq.output {
-        if out.ty.oid >= FIRST_NORMAL_OID {
-            let dep = ObjectAddress::new(ObjClass::Type, out.ty.oid);
-            if !deps.contains(&dep) {
-                deps.push(dep);
-            }
-        }
-    }
 
     // A view over a temporary relation is itself temporary (PG `DefineView`, `isQueryUsingTempRelation`).
     let uses_temp = deps.iter().any(|d| {
@@ -287,6 +279,7 @@ pub fn bind_create_view(b: &mut Binder, stmt: &Statement) -> Result<BoundStateme
     }
     let persistence = if cv.temporary || uses_temp { Persistence::Temp } else { Persistence::Permanent };
     let (namespace, _) = b.env.relation_creation_target(qn.schema_str(), &qn.name, persistence)?;
+    let shapes = b.env.shapes_of(&deps);
     let spec = ViewSpec {
         namespace,
         name: qn.name.clone(),
@@ -294,6 +287,7 @@ pub fn bind_create_view(b: &mut Binder, stmt: &Statement) -> Result<BoundStateme
         columns,
         query: StoredExpr {
             xml_names: query_xml_names(b.env, &bq)?,
+            shapes,
             ..StoredExpr::new(sql).with_deps(deps).with_casts(query_casts(b.env, &bq)?)
         },
         or_replace: cv.or_replace,

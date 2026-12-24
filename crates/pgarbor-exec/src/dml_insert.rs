@@ -160,7 +160,7 @@ pub(crate) fn store_new_row_with(
     let rowid = rowstore::insert_heap(ex, td, row)?;
     let rechecks = index_maint::insert_entries_with(ex, td, rowid, row, ready)?;
     after::queue_row_events(ex, td, rowid, None, Some(row), &rechecks, &[])?;
-    constraints::check_rls_wco(ex, td, row, WcoKind::ViewCheck)?;
+    constraints::check_stored_wco(ex, td, rowid, row, WcoKind::ViewCheck)?;
     ex.cx.stmt.rows_modified += 1;
     Ok(rowid)
 }

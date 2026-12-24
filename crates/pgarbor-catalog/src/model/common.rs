@@ -338,6 +338,11 @@ pub struct StoredExpr {
     /// name written after `AS`, and the text writes `AS` for both, as PG prints them.
     #[serde(default)]
     pub xml_names: Vec<Vec<String>>,
+    /// The columns each composite type (and relation) had when the text was written. PG stores a row's
+    /// fields by column number, so one added or dropped later must not change what the text means.
+    /// Empty for text written before this was recorded (amendment pgarbor-catalog-stored-shapes).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shapes: Vec<RelShape>,
     /// DDL-time only: the bound expression is a bare NULL constant. PG makes no pg_attrdef row for
     /// such a column default (`AddRelationNewConstraints`).
     #[serde(skip)]
@@ -357,10 +362,21 @@ pub struct StoredCast {
     pub method: u8,
 }
 
+/// The columns of one relation as a stored text saw them (see `StoredExpr::shapes`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelShape {
+    pub rel: Oid,
+    /// The highest column number then.
+    pub natts: i16,
+    /// The column numbers already dropped then.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dropped: Vec<i16>,
+}
+
 impl StoredExpr {
     /// An expression without dependencies (constants).
     pub fn new(sql: impl Into<String>) -> StoredExpr {
-        StoredExpr { sql: sql.into(), bound: None, depends_on: Vec::new(), casts: Vec::new(), xml_names: Vec::new(), null_const: false }
+        StoredExpr { sql: sql.into(), bound: None, depends_on: Vec::new(), casts: Vec::new(), xml_names: Vec::new(), shapes: Vec::new(), null_const: false }
     }
     /// Same expression with a dependency list.
     pub fn with_deps(mut self, deps: Vec<ObjectAddress>) -> StoredExpr {

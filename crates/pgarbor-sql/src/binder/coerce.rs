@@ -83,7 +83,10 @@ pub fn try_coerce(
             return Ok(Some(arg.expr.clone()));
         }
     }
-    check_row_arity(b, arg, target)?;
+    let stored = stored_row_fields(b, arg, target);
+    if stored.is_none() {
+        check_row_arity(b, arg, target)?;
+    }
     if arg.ty().oid == oids::RECORD {
         if let ExprKind::Row(row) = &arg.expr.kind {
             let env: &dyn TypeEnv = b.env;
@@ -93,12 +96,29 @@ pub fn try_coerce(
                     let mut args = Vec::with_capacity(fields.len());
                     let mut names = Vec::with_capacity(fields.len());
                     let mut source = row.args.iter();
-                    for field in fields.iter() {
+                    for (i, field) in fields.iter().enumerate() {
                         names.push(field.name.clone());
                         if field.dropped {
                             args.push(BoundExpr::null(field.type_id));
                         } else {
-                            let value = source.next().ok_or_else(|| PgError::internal("record arity changed after validation"))?;
+                            let value = match &stored {
+                                Some(places) => match places.get(i).copied().flatten() {
+                                    Some(place) => row.args.get(place),
+                                    // The type gained this attribute after the text was written. The NULL has
+                                    // no type of its own, which tells the deparser to write it bare.
+                                    None => {
+                                        args.push(BoundExpr::null(TypeId::UNKNOWN));
+                                        continue;
+                                    }
+                                },
+                                None => source.next(),
+                            };
+                            let value = value.ok_or_else(|| PgError::internal("record arity changed after validation"))?;
+                            // Printed again since the type gained this attribute: still a bare NULL.
+                            if stored.is_some() && value.ty == TypeId::UNKNOWN && matches!(value.kind, ExprKind::Const(Datum::Null)) {
+                                args.push(value.clone());
+                                continue;
+                            }
                             let field_arg = BoundArg::new(value.clone(), arg.pos);
                             args.push(coerce_strict(b, &field_arg, field.type_id, cctx, form)?);
                         }
@@ -410,6 +430,27 @@ fn coerce_plain(
     }
     let plan = plan_cast(env, from, target, cctx)?;
     Ok(Some(make_cast_node(expr.clone(), plan, form)))
+}
+
+/// For stored text being bound again: where each attribute that the composite type `target` has now is
+/// among the fields of a `ROW(...)` written for the attributes it had then. PG stores a field for each
+/// attribute number, so one added since is NULL and one dropped since is left out. `None` when `arg` is
+/// not such a row.
+fn stored_row_fields(b: &Binder, arg: &BoundArg, target: TypeId) -> Option<Vec<Option<usize>>> {
+    let env: &dyn TypeEnv = b.env;
+    let row = match &arg.expr.kind {
+        ExprKind::Row(r) if arg.expr.ty.oid == oids::RECORD => r,
+        _ => return None,
+    };
+    let composite = if is_domain(env, target.oid) { domain_base(env, target) } else { target };
+    let relid = env.type_info(composite.oid).filter(|t| t.typtype == b'c')?.relid;
+    let shape = b.env.stored_shape(relid)?;
+    let written: Vec<i16> = (1..=shape.natts).filter(|a| !shape.dropped.contains(a)).collect();
+    if written.len() != row.args.len() {
+        return None;
+    }
+    let fields = env.composite_fields(composite.oid)?;
+    Some((1..=fields.len()).map(|attnum| written.iter().position(|a| usize::try_from(*a) == Ok(attnum))).collect())
 }
 
 /// PG `coerce_record_to_complex` arity rule (rule 7): a `ROW(...)` coerced to a composite type must

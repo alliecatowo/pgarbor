@@ -62,6 +62,11 @@ pub fn temp_namespace_oid(pid: i32) -> Oid {
     TEMP_NAMESPACE_BASE.wrapping_add(pid.unsigned_abs())
 }
 
+/// The name of the temporary schema `ns`.
+pub(crate) fn temp_namespace_name(ns: Oid) -> String {
+    format!("pg_temp_{}", ns.wrapping_sub(TEMP_NAMESPACE_BASE))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SearchPathItem {
     /// `$user`
