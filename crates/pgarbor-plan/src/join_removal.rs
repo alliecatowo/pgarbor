@@ -7,7 +7,7 @@ use pgarbor_common::Result;
 use pgarbor_sql::ir::{BoundExpr, ExprKind, RulePrivilege};
 
 use crate::context::PlannerState;
-use crate::join::{collations_agree, is_unique_by, sort_key};
+use crate::join::{collations_agree, equality_families, is_unique_by, sort_key};
 use crate::logical::{LogicalNode, LogicalPlan, LogicalSetKind, ScanSource};
 use crate::plan::{JoinType, SetOpCmd, TableRef};
 use crate::narrow;
@@ -60,13 +60,13 @@ fn remove_one(st: &mut PlannerState, plan: &mut LogicalPlan) -> Result<bool> {
                 return Ok(false);
             }
             // The columns of the other side that a condition equates with something from the kept side.
-            let keys: Vec<BoundExpr> = j.quals.iter().filter_map(|q| equated(q, rt)).collect();
+            let keys: Vec<_> = j.quals.iter().filter_map(|q| equated(q, rt)).map(|(k, op)| (k, equality_families(st, op))).collect();
             // The tables that are no longer read, which the statement still needs the right to read.
             let mut tables = Vec::new();
             match &scan.source {
                 ScanSource::Table { table, is_virtual: false } if is_unique_by(st, other, &keys) => tables.push(table.clone()),
                 ScanSource::Subquery(query) => {
-                    let slot = |k: &BoundExpr| {
+                    let slot = |(k, _): &(BoundExpr, Vec<pgarbor_common::Oid>)| {
                         let column = match &k.kind {
                             ExprKind::Collate(c) => &c.arg,
                             _ => k,
@@ -154,7 +154,7 @@ fn plain_reads(query: &LogicalPlan, tables: &mut Vec<TableRef>) -> bool {
 }
 
 /// The column of range entry `rt` in `rt.column = value`, where `value` does not read `rt`.
-fn equated(q: &BoundExpr, rt: u32) -> Option<BoundExpr> {
+fn equated(q: &BoundExpr, rt: u32) -> Option<(BoundExpr, pgarbor_common::Oid)> {
     let ExprKind::Op(o) = &q.kind else { return None };
     if o.op.name != "=" || o.op.op >= pgarbor_common::FIRST_NORMAL_OID || is_volatile(q) {
         return None;
@@ -163,8 +163,8 @@ fn equated(q: &BoundExpr, rt: u32) -> Option<BoundExpr> {
     let column = |e: &BoundExpr| matches!(&e.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == rt);
     let free = |e: &BoundExpr| !expr_relids(e).contains(&rt);
     match (column(a) && free(b), column(b) && free(a)) {
-        (true, _) => Some(sort_key(a, o.op.collation)),
-        (_, true) => Some(sort_key(b, o.op.collation)),
+        (true, _) => Some((sort_key(a, o.op.collation), o.op.op)),
+        (_, true) => Some((sort_key(b, o.op.collation), o.op.op)),
         _ => None,
     }
 }
