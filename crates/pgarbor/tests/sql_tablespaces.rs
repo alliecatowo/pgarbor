@@ -148,3 +148,12 @@ fn an_unlogged_index_moves_its_init_fork_with_it() {
     assert_eq!(text(&mut s, "SELECT pg_relation_size('uf_i', 'init')::text"), vec!["8192"]);
     assert_eq!(text(&mut s, "SELECT pg_tablespace_size('uf')::text"), vec!["16384"]);
 }
+
+/// `public.tablespace` names a table called tablespace: the storage clauses are not read from its name.
+#[test]
+fn a_qualified_table_named_tablespace_is_created() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE public.tablespace (id integer)");
+    assert_eq!(text(&mut s, "SELECT 'tablespace'::regclass::text"), vec!["tablespace"]);
+}
