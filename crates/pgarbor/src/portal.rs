@@ -1056,6 +1056,15 @@ impl Session {
         self.column_infos(&env, &columns).map(Some)
     }
 
+    /// The protocol's Close of a portal that `DECLARE` made; a name that is not open is no error.
+    pub(crate) fn close_cursor_if_open(&mut self, name: &str) -> Result<()> {
+        let (session, txn) = (self.session_key(), self.cursor_txn());
+        if cursors::exists(session, txn, name) {
+            cursors::close(session, txn, name)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn run_cursor(&mut self, stmt: &SimpleStatement) -> Result<StatementOutput> {
         self.run_cursor_with(stmt, &ParamValues::default())
     }
