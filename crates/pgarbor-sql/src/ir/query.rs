@@ -202,6 +202,9 @@ pub struct RangeEntry {
     /// The name used to qualify its columns (`t`, or the alias). Anonymous VALUES / subqueries
     /// without alias use PG's generated names (`*VALUES*`, `unnamed_subquery`).
     pub alias: String,
+    /// The statement wrote that name (PG `rte->alias != NULL`). Kept for table functions written as
+    /// syntax (`JSON_TABLE`, `XMLTABLE`), whose definition prints it even when it is the default one.
+    pub written_alias: bool,
     /// Visible columns in order. For `Relation`: one per attnum slot including dropped ones
     /// (`RangeColumn::dropped`). Column `i` has attnum `i + 1`.
     pub columns: Vec<RangeColumn>,

@@ -66,3 +66,16 @@ fn a_stored_view_prints_the_cast_of_a_default() {
         assert_eq!(rows(&mut s, &found), rows(&mut s, "select true"), "{default} as {returning}");
     }
 }
+
+/// PG prints the alias of a JSON_TABLE whenever one was written, also the default name.
+#[test]
+fn a_written_alias_of_json_table_is_printed() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    let table = "json_table(jsonb '1', '$' columns (v int path '$'))";
+    for (view, alias, printed) in [("a", " as json_table", r#") "json_table";"#), ("b", "", ");")] {
+        s.simple_query(&format!("create view {view} as select v from {table}{alias}")).expect("view");
+        let found = format!("select right(pg_get_viewdef('{view}'), {}) = $p${printed}$p$", printed.len());
+        assert_eq!(rows(&mut s, &found), rows(&mut s, "select true"), "{alias}");
+    }
+}

@@ -1256,6 +1256,7 @@ mod tests {
             columns: vec![int4_column(col)],
             lateral: false,
             visible: true,
+            written_alias: false,
             access: AccessNeeded::default(),
         }
     }
@@ -1383,6 +1384,7 @@ mod tests {
             columns: Vec::new(),
             lateral: false,
             visible: true,
+            written_alias: false,
             access: AccessNeeded::default(),
         }];
         let scan = build_range_scan(&mut st, &entries, 1, &ScanExtras::default())?;
@@ -1425,6 +1427,7 @@ mod tests {
             columns: Vec::new(),
             lateral: false,
             visible: true,
+            written_alias: false,
             access: AccessNeeded::default(),
         }];
         assert!(build_range_scan(&mut st, &entries, 1, &ScanExtras::default()).is_err());
@@ -1446,6 +1449,7 @@ mod tests {
             columns: vec![int4_column("pct")],
             lateral: false,
             visible: true,
+            written_alias: false,
             access: AccessNeeded::default(),
         };
         let names = range_names(&[values]);

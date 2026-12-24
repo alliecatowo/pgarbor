@@ -691,6 +691,7 @@ fn coercing_projection(
         columns: range_columns,
         lateral: false,
         visible: true,
+        written_alias: false,
         access: AccessNeeded::default(),
     };
     let sel = BoundSelect {

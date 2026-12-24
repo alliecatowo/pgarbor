@@ -1077,6 +1077,7 @@ mod tests {
             columns: Vec::new(),
             lateral: false,
             visible: true,
+            written_alias: false,
             access: crate::ir::AccessNeeded::default(),
         }
     }

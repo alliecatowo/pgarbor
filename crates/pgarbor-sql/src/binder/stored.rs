@@ -575,6 +575,7 @@ fn push_range(b: &mut Binder, alias: &str, kind: RangeKind, columns: Vec<RangeCo
         columns,
         lateral: false,
         visible: true,
+        written_alias: false,
         access: AccessNeeded::default(),
     };
     add_range_entry(b, entry)?;
