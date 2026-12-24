@@ -238,6 +238,9 @@ fn call_function(
     if let Some(config) = crate::tsvector_trigger::ConfigSource::of(trigger.function) {
         return crate::tsvector_trigger::run(cx, config, trigger, td, event, new, updated);
     }
+    if let Some(function) = cx.se.env.snapshot().function(trigger.function).filter(|f| f.probin.is_some()).cloned() {
+        return crate::native::call_trigger(cx, &function, trigger, td, event, old, new);
+    }
     crate::stat_counts::call(cx, trigger.function, true, |cx| {
         crate::plpgsql::call_trigger(cx, trigger, td, event, old, new, tables)
     })

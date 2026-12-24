@@ -1631,6 +1631,18 @@ fn cmd_alter_column(
             }
             let new_ty = cmd_alter_column_type(b, ev, idx, &col, data_type, using.as_ref(), out)?;
             ev.cols[idx].type_id = new_ty;
+            // PG prepares each inheritor after its parent, and says of the same place what is wrong there.
+            let snap = b.env.snapshot();
+            let keyed = snap.inheritance_tree(ev.oid).into_iter().skip(1).filter_map(|t| snap.relation(t)).find(|r| {
+                let column = r.column_by_name(&col);
+                column.is_some_and(|c| pgarbor_catalog::ddl::alter_table::in_partition_key(r, c.attnum))
+            });
+            if let Some(child) = keyed {
+                return Err(diag::with_position(
+                    pgarbor_catalog::errors::column_in_partition_key("alter", &col, &child.name),
+                    b.pos_span(column.span),
+                ));
+            }
         }
         AlterColumnOperation::AddGenerated {
             generated_as,

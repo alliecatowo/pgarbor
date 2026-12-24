@@ -1683,12 +1683,15 @@ impl<'e> Printer<'e> {
                 // The names are always listed: the function may change how it calls its columns.
                 // PG does not list an attribute the composite type gained since.
                 let shown = scope.cols.get(i).map(|c| c.as_slice()).unwrap_or(&[]);
+                // Nor one that is dropped now, when the text is printed again for the catalog after the drop.
+                let dropped_now = |position| composite_attribute(self.env, funcs, position).is_some_and(|(_, _, dropped)| dropped);
                 let col_names: Vec<String> = entry
                     .columns
                     .iter()
                     .zip(shown)
-                    .filter(|(c, _)| !c.dropped && c.mark != ColumnMark::Newer)
-                    .map(|(_, name)| name.clone())
+                    .enumerate()
+                    .filter(|(position, (c, _))| !c.dropped && c.mark != ColumnMark::Newer && !dropped_now(*position))
+                    .map(|(_, (_, name))| name.clone())
                     .collect();
                 // PG `set_relation_column_names`: a function RTE always gets its complete
                 // column alias list ("to protect against possible instability of the default column
@@ -2972,7 +2975,17 @@ fn add_column_dep(c: &ColumnRef, stack: &[&[RangeEntry]], d: &mut DepCollector) 
 /// The attribute behind column `attnum` of a `FROM` function that returns a composite type: reading it
 /// uses that attribute (18.6 `process_function_rte_ref`).
 fn function_attribute(env: &pgarbor_catalog::CatalogEnv, funcs: &[RangeFunction], attnum: i16) -> Option<ObjAddr> {
-    let mut position = usize::try_from(attnum).ok()?.checked_sub(1)?;
+    let position = usize::try_from(attnum).ok()?.checked_sub(1)?;
+    match composite_attribute(env, funcs, position)? {
+        (relid, attnum, false) => Some(ObjAddr::column(relid, attnum)),
+        _ => None,
+    }
+}
+
+/// The attribute of the composite type that column `position` (from 0) of a `FROM` item's functions is:
+/// its relation, its number and whether it is dropped. The columns are numbered as the attributes are,
+/// dropped ones included.
+fn composite_attribute(env: &pgarbor_catalog::CatalogEnv, funcs: &[RangeFunction], mut position: usize) -> Option<(Oid, i16, bool)> {
     let func = funcs.iter().find(|f| match position.checked_sub(f.columns.len()) {
         Some(rest) => {
             position = rest;
@@ -2982,9 +2995,8 @@ fn function_attribute(env: &pgarbor_catalog::CatalogEnv, funcs: &[RangeFunction]
     })?;
     let composite = crate::binder::expr_misc::field_dependency(env, func.expr.ty.oid, 1)?;
     let snapshot = env.snapshot();
-    let mut attributes = snapshot.relation(composite.oid)?.columns.iter().enumerate().filter(|(_, c)| !c.dropped);
-    let (index, _) = attributes.nth(position)?;
-    Some(ObjAddr::column(composite.oid, i16::try_from(index + 1).ok()?))
+    let attribute = snapshot.relation(composite.oid)?.columns.get(position)?;
+    Some((composite.oid, attribute.attnum, attribute.dropped))
 }
 
 #[cfg(test)]

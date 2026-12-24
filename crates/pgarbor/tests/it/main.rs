@@ -1,5 +1,6 @@
 //! One test binary for this crate: each linked binary costs about 60 MB. Add new tests as a module here.
 
+mod c_functions;
 mod partition_whole_row_key;
 mod group_key_unique_index;
 mod pushdown_below_windows;
@@ -71,6 +72,7 @@ mod locking_clauses;
 mod locking_clause_errors;
 mod load_library;
 mod session_state;
+mod user_range_constructor_fold;
 mod snapshot_export;
 mod snapshot_review_204;
 mod function_scan_rescan;
@@ -413,6 +415,7 @@ mod index_build_statistics;
 mod vacuum_cost_delay;
 mod view_only;
 mod view_generated_aliases;
+mod view_function_row_columns;
 mod procedural_execute;
 mod update_array_targets;
 mod sql_function_shape_context;

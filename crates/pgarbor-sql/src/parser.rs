@@ -1869,7 +1869,8 @@ fn alter_column_type_collation(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     };
     // Raw token ranges to drop and raw positions to insert tokens before.
     let mut drop: Vec<(usize, usize)> = Vec::new();
-    let mut insert: Vec<(usize, Vec<Token>)> = Vec::new();
+    // A token that keeps a span of its own says where it was written; the others take that of their place.
+    let mut insert: Vec<(usize, Vec<(Token, Option<Span>)>)> = Vec::new();
     let mut k = 2;
     while k < sig.len() {
         if word(k).as_deref() != Some("ALTER") {
@@ -1900,7 +1901,8 @@ fn alter_column_type_collation(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
         });
         let end = action_end(t + 1, None);
         if let Some(c) = collate.filter(|&c| c + 1 < head_end) {
-            let name: Vec<Token> = (c + 1..head_end).filter_map(|n| kind(n).cloned()).collect();
+            let name: Vec<(Token, Option<Span>)> =
+                (c + 1..head_end).filter_map(|n| sig.get(n).map(|&i| (toks[i].token.clone(), Some(toks[i].span)))).collect();
             drop.push((sig[c], sig[head_end - 1]));
             let space = Token::Whitespace(sqlparser::tokenizer::Whitespace::Space);
             let marker = Token::Word(Word {
@@ -1908,18 +1910,18 @@ fn alter_column_type_collation(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
                 quote_style: Some('"'),
                 keyword: Keyword::NoKeyword,
             });
-            let mut open = vec![marker, Token::LParen];
+            let mut open = vec![(marker, None), (Token::LParen, None)];
             open.extend(name);
             let has_using = word(head_end).as_deref() == Some("USING") && head_end + 1 < end;
             let at = sig.get(end).copied().unwrap_or_else(|| sig[end - 1] + 1);
             if has_using {
-                open.push(Token::Comma);
-                open.insert(0, space);
+                open.push((Token::Comma, None));
+                open.insert(0, (space, None));
                 insert.push((sig[head_end] + 1, open));
-                insert.push((at, vec![Token::RParen]));
+                insert.push((at, vec![(Token::RParen, None)]));
             } else {
-                open.splice(0..0, [space.clone(), Token::make_keyword("USING"), space]);
-                open.push(Token::RParen);
+                open.splice(0..0, [(space.clone(), None), (Token::make_keyword("USING"), None), (space, None)]);
+                open.push((Token::RParen, None));
                 insert.push((at, open));
             }
         }
@@ -1932,7 +1934,7 @@ fn alter_column_type_collation(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     for i in 0..=toks.len() {
         let span = toks.get(i).or_else(|| toks.last()).map(|t| t.span).unwrap_or_else(Span::empty);
         for (_, new) in insert.iter().filter(|(at, _)| *at == i) {
-            out.extend(new.iter().map(|t| TokenWithSpan::new(t.clone(), span)));
+            out.extend(new.iter().map(|(t, own)| TokenWithSpan::new(t.clone(), own.unwrap_or(span))));
         }
         if let Some(t) = toks.get(i) {
             if !drop.iter().any(|(a, b)| i >= *a && i <= *b) {

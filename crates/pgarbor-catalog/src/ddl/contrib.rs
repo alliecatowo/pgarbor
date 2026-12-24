@@ -944,6 +944,7 @@ impl<'a> CatalogTxn<'a> {
             args.push(FuncArg { name: name.to_string(), type_oid: self.script_type(x, ty)?, mode, default: None });
         }
         let function = Function {
+            probin: None,
             oid: 0,
             name: spec.name.to_string(),
             namespace: x.namespace,

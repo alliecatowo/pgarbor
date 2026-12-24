@@ -13,7 +13,7 @@ mod trig;
 pub(crate) use funcs::lookup;
 pub use gist::gist_reaches;
 pub use io::{input, output, recv, send};
-pub use ops::bounding_box;
+pub use ops::{bounding_box, distance, seg_intersection};
 
 use crate::datum::Datum;
 use serde::{Deserialize, Serialize};

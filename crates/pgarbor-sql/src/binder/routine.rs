@@ -710,6 +710,7 @@ pub fn bind_create_routine(b: &mut Binder<'_>, cr: &CreateRoutine) -> Result<Bou
     let (ret, retset, new_shell_return) = result_type(b, cr, required, lang.oid)?;
 
     let mut function = Function {
+        probin: None,
         oid: 0,
         name: qn.name.clone(),
         namespace,
@@ -752,13 +753,20 @@ pub fn bind_create_routine(b: &mut Binder<'_>, cr: &CreateRoutine) -> Result<Bou
         }
         (None, Some((body, link))) => {
             if lang.oid == LANG_C {
-                return Err(PgError::unimplemented("SQL-37", "C language functions"));
+                if !pgarbor_catalog::native::any() {
+                    return Err(PgError::unimplemented("SQL-37", "C language functions"));
+                }
+                // PG `interpret_AS_clause`: the file, then the symbol, else the function's name.
+                function.probin = Some(body.value.clone());
+                function.body = link.as_ref().map_or_else(|| qn.name.clone(), |l| l.value.clone());
+                None
+            } else {
+                if link.is_some() {
+                    return Err(invalid_fn_def(format!("only one AS item needed for language \"{lang_name}\"")));
+                }
+                function.body = body.value.clone();
+                Some(BodySource::new(b.src, body))
             }
-            if link.is_some() {
-                return Err(invalid_fn_def(format!("only one AS item needed for language \"{lang_name}\"")));
-            }
-            function.body = body.value.clone();
-            Some(BodySource::new(b.src, body))
         }
     };
     if rows.is_some() && !retset {
@@ -947,6 +955,10 @@ fn validate(
         return Ok(());
     }
     if validator == Validator::C {
+        // The executor looks the file and symbol up, once the function is in the catalog.
+        if f.probin.is_some() {
+            return Ok(());
+        }
         return Err(PgError::unimplemented("SQL-37", "C language functions"));
     }
     let Some(source) = source else { return Ok(()) };

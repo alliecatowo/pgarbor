@@ -310,3 +310,21 @@ fn a_for_loop_over_a_dynamic_cursor_command_is_refused_and_a_standalone_one_runs
     execute(&mut s, "ROLLBACK TO s2");
     execute(&mut s, "COMMIT");
 }
+
+#[test]
+fn a_refresh_may_not_put_a_multirange_into_the_temporary_schema() {
+    let db = pgarbor::Database::in_memory().expect("create");
+    let mut s = crate::support::session(&db, "main");
+    for sql in [
+        "create function mr_action() returns bool language sql as 'select true'",
+        "create materialized view mr_mv as select mr_action() with no data",
+        "create or replace function mr_action() returns bool language sql as \
+         'create type public.mr_range as range (subtype = int4, multirange_type_name = pg_temp.mr_multi); select true'",
+    ] {
+        crate::support::execute(&mut s, sql);
+    }
+    assert_eq!(
+        crate::support::seen(&mut s, "refresh materialized view mr_mv"),
+        "42501 cannot create a type in a temporary schema within security-restricted operation"
+    );
+}
