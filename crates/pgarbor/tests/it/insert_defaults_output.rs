@@ -27,3 +27,29 @@ fn insert_single_row_lists_defaults_in_column_order() {
         ]
     );
 }
+
+#[test]
+fn insert_of_a_list_of_rows_names_the_list_columns_with_their_table() {
+    let db = Database::in_memory().expect("create");
+    let mut s = crate::support::session(&db, "main");
+    execute(&mut s, "CREATE TABLE it1 (a int, b int DEFAULT 7, c text)");
+    let defaults = plan(&mut s, "EXPLAIN (VERBOSE, COSTS OFF) INSERT INTO it1 (c, a) VALUES ('p', 1), ('q', 2)");
+    assert_eq!(
+        defaults,
+        [
+            "Insert on public.it1",
+            "  ->  Values Scan on \"*VALUES*\"",
+            "        Output: \"*VALUES*\".column2, 7, \"*VALUES*\".column1",
+        ]
+    );
+    let returned = plan(&mut s, "EXPLAIN (VERBOSE, COSTS OFF) INSERT INTO it1 VALUES (1), (2) RETURNING a");
+    assert_eq!(
+        returned,
+        [
+            "Insert on public.it1",
+            "  Output: it1.a",
+            "  ->  Values Scan on \"*VALUES*\"",
+            "        Output: \"*VALUES*\".column1, 7, NULL::text",
+        ]
+    );
+}

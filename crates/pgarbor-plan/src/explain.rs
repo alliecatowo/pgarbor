@@ -958,7 +958,12 @@ fn multi_relation(st: &PlannerState<'_>) -> bool {
     // PostgreSQL reads a VALUES list in FROM as a sub-query, so its range table has an entry for each of the two.
     st.range_names.iter().flatten().map(|(alias, _)| 1 + usize::from(alias == "*VALUES*")).sum::<usize>() > 1
         || !st.inherit_scans.is_empty()
+        || st.scratch.contains_key(INSERTS_ROWS)
 }
+
+/// Set in `PlannerState::scratch` for an INSERT of a list of rows: PostgreSQL's range table has the list beside the
+/// table written, and `range_names` has neither.
+const INSERTS_ROWS: &str = "explain.inserts_rows";
 
 /// Every expression a node owns (not its children's), used to find the sub-plans it references.
 fn owned_subplan_refs(node: &PlanNode) -> Vec<SubPlanRef> {
@@ -1140,6 +1145,9 @@ struct HiddenScan {
 /// Annotate the whole plan: the root, the sub-plans it references, every CTE body, and any sub-plan no
 /// node references. Each sub-plan is annotated once, with the parameter values of its first reference.
 fn annotate_all(st: &mut PlannerState<'_>, root: &mut PlanNode) -> Result<()> {
+    if matches!(&root.kind, NodeKind::ModifyTable(m) if m.op == ModifyOp::Insert && matches!(m.input.kind, NodeKind::ValuesScan(_))) {
+        st.scratch.insert(INSERTS_ROWS, 1);
+    }
     let n = st.subplans.len();
     let mut visited = vec![false; n];
     let mut outer: Vec<Vec<String>> = Vec::new();
