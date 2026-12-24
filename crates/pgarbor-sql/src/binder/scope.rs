@@ -113,6 +113,17 @@ pub struct NsItem {
     /// The item is a `USING .. AS x` alias. No range entry goes by that name, so where it cannot be
     /// referenced it does not exist.
     pub using_alias: bool,
+    /// Set on a join that has an alias.
+    pub join_row: Option<JoinRow>,
+}
+
+/// What a whole-row reference to a join alias needs to be NULL where an outer join fills the join with NULLs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JoinRow {
+    /// Range entries of which one at least has a row in every row of the join.
+    pub present: Vec<u32>,
+    /// An outer join above the alias may fill it with NULLs.
+    pub nulled: bool,
 }
 
 /// The view behind a DML target item.
@@ -547,6 +558,7 @@ fn range_nsitem(scope: &QueryScope, rt_index: u32, rel_visible: bool, cols_visib
         lateral_ok: false,
         view: None,
         using_alias: false,
+        join_row: None,
     })
 }
 
@@ -848,6 +860,24 @@ fn whole_row_type(b: &Binder, scope: &QueryScope, entry: &RangeEntry, pos: Optio
     }
 }
 
+/// `row`, or NULL when none of the range entries `present` has a row: the whole row of a relation filled with NULLs
+/// by an outer join is NULL itself, and a row of NULL columns is not.
+fn null_unless_join_row(row: BoundExpr, present: &[u32]) -> BoundExpr {
+    let ty = row.ty;
+    let missing = present.iter().map(|&rt| {
+        let arg = BoundExpr::column(0, rt, 0, TypeId::RECORD);
+        BoundExpr::new(ExprKind::NullTest(Box::new(crate::ir::NullTest { arg, is_null: true, row_semantics: false })), TypeId::BOOL)
+    });
+    let Some(cond) = missing.reduce(|a, b| {
+        BoundExpr::new(ExprKind::Bool(Box::new(crate::ir::BoolExpr { op: crate::ir::BoolOp::And, args: vec![a, b] })), TypeId::BOOL)
+    }) else {
+        return row;
+    };
+    let arms = vec![crate::ir::CaseArm { cond, result: BoundExpr::null(ty) }];
+    let case = crate::ir::CaseExpr { arg: None, arms, default: Some(Box::new(row)) };
+    BoundExpr::new(ExprKind::Case(Box::new(case)), ty)
+}
+
 /// The whole row of an item whose columns are not all stored: a view that is a DML target, or a table with
 /// virtual columns.
 /// The scan's physical tuple stores NULL in virtual slots. Use the namespace expressions
@@ -885,7 +915,10 @@ pub(super) fn whole_row_qualified(b: &mut Binder, schema: Option<&str>, name: &s
             let args = shown.iter().map(|c| c.expr.clone()).collect();
             let names = shown.iter().map(|c| c.name.clone()).collect();
             let row = crate::ir::RowExpr { args, names, explicit_cast: false };
-            let expr = BoundExpr::new(ExprKind::Row(Box::new(row)), ty);
+            let mut expr = BoundExpr::new(ExprKind::Row(Box::new(row)), ty);
+            if let Some(join) = item.join_row.as_ref().filter(|j| j.nulled) {
+                expr = null_unless_join_row(expr, &join.present);
+            }
             let refs = whole_row_refs(item)?;
             let found = Found { level, expr, refs, display: (name.to_string(), name.to_string()) };
             return finalize(b, found, pos).map(Some);

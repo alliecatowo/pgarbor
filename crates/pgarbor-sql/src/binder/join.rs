@@ -49,7 +49,7 @@ use super::context::{Binder, BoundArg, ExprCtx};
 use super::expr;
 use super::expr_ops;
 use super::from;
-use super::scope::{self, AccessKind, NsColumn, NsItem};
+use super::scope::{self, AccessKind, JoinRow, NsColumn, NsItem};
 use crate::parser::USING_ALIAS_MARKER;
 use crate::diag;
 use crate::ir::{BoundExpr, ExprKind, FromItem, JoinItem, JoinKind};
@@ -131,6 +131,20 @@ pub fn bind_join(b: &mut Binder, left: FromItem, join: &Join) -> Result<FromItem
         JoinConstraint::None => (None, plain_output(&left_cols, &right_cols)),
     };
 
+    // The alias of a join on a side that this one fills with NULLs is filled with them, too.
+    let mut nulled = Vec::new();
+    if matches!(kind, JoinKind::Right | JoinKind::Full) {
+        nulled.extend_from_slice(&left_set);
+    }
+    if matches!(kind, JoinKind::Left | JoinKind::Full) {
+        nulled.extend_from_slice(&right_set);
+    }
+    for i in nulled {
+        if let Some(row) = b.scope_mut()?.namespace.get_mut(i).and_then(|item| item.join_row.as_mut()) {
+            row.nulled = true;
+        }
+    }
+
     let using = output.iter().take(merged_count).map(|c| (c.name.clone(), c.expr.clone())).collect();
     let using_alias_name = using_alias.as_ref().map(|(alias, _)| alias.clone());
 
@@ -163,6 +177,7 @@ pub fn bind_join(b: &mut Binder, left: FromItem, join: &Join) -> Result<FromItem
             lateral_ok: true,
             view: None,
             using_alias: true,
+            join_row: None,
         });
     }
     b.scope_mut()?.namespace.push(NsItem {
@@ -176,13 +191,14 @@ pub fn bind_join(b: &mut Binder, left: FromItem, join: &Join) -> Result<FromItem
         lateral_ok: true,
         view: None,
         using_alias: false,
+        join_row: None,
     });
     Ok(FromItem::Join(Box::new(JoinItem { kind, left, right, quals, using, using_alias: using_alias_name })))
 }
 
 /// `(a JOIN b ...) AS alias [(cols)]` (PG transformFromClauseItem): the alias names the join's output
 /// columns and hides every name inside the parentheses, which are the namespace items from `base` on.
-pub(super) fn apply_join_alias(b: &mut Binder, base: usize, alias: &TableAlias) -> Result<()> {
+pub(super) fn apply_join_alias(b: &mut Binder, base: usize, alias: &TableAlias, join: &FromItem) -> Result<()> {
     let name = b.ident(&alias.name);
     let columns: Vec<String> = alias.columns.iter().map(|c| b.ident(&c.name)).collect();
     if let Some(dt) = alias.columns.iter().find_map(|c| c.data_type.as_ref()) {
@@ -218,6 +234,27 @@ pub(super) fn apply_join_alias(b: &mut Binder, base: usize, alias: &TableAlias) 
     }
     top.alias = Some(name);
     top.rel_visible = true;
+    let mut present = Vec::new();
+    rows_present(join, &mut present)?;
+    top.join_row = Some(JoinRow { present, nulled: false });
+    Ok(())
+}
+
+/// Range entries of which one at least has a row in every row of `item`.
+fn rows_present(item: &FromItem, out: &mut Vec<u32>) -> Result<()> {
+    pgarbor_common::stack::check()?;
+    match item {
+        FromItem::Range(rt) => out.push(*rt),
+        FromItem::Join(j) => {
+            if j.kind != JoinKind::Right {
+                rows_present(&j.left, out)?;
+            }
+            // Either side of an inner join will do.
+            if matches!(j.kind, JoinKind::Right | JoinKind::Full) {
+                rows_present(&j.right, out)?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -681,6 +718,7 @@ mod tests {
             lateral_ok: true,
             view: None,
             using_alias: false,
+            join_row: None,
         };
         // a (rt 1), b (rt 2), join(a, b) output (index 2), c (rt 3)
         let ns = vec![item(Some(1)), item(Some(2)), item(None), item(Some(3))];
