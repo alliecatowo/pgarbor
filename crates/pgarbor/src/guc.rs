@@ -368,6 +368,7 @@ impl GucTable {
         if is_placeholder_name(name) {
             check_new_custom_name(inner, name)?;
             let value = values.join(", ");
+            check_library_value(inner, name, Some(&value))?;
             assign_placeholder(inner, name, value.clone(), scope);
             return Ok(value);
         }
@@ -438,7 +439,13 @@ impl GucTable {
         let inner: &mut GucInner = &mut guard;
         if is_placeholder_name(name) {
             check_new_custom_name(inner, name)?;
+            check_library_value(inner, name, None)?;
             let value = inner.placeholders.get(&name.to_ascii_lowercase()).map(|p| p.reset.clone()).unwrap_or_default();
+            // The default pgcrypto gives its setting.
+            let value = match value.is_empty() && name.eq_ignore_ascii_case("pgcrypto.builtin_crypto_enabled") {
+                true => "on".to_string(),
+                false => value,
+            };
             assign_placeholder(inner, name, value.clone(), scope);
             return Ok(value);
         }
@@ -744,6 +751,7 @@ impl pgarbor_exec::GucAccess for GucTable {
         let guard = self.inner.borrow();
         let inner: &GucInner = &guard;
         if is_placeholder_name(name) {
+            check_library_value(inner, name, None)?;
             return check_stored_custom_name(inner, name);
         }
         let idx = lookup(inner, name)?;
@@ -796,6 +804,7 @@ impl pgarbor_exec::GucAccess for GucTable {
         let guard = self.inner.borrow();
         let inner: &GucInner = &guard;
         if is_placeholder_name(name) {
+            check_library_value(inner, name, Some(value))?;
             return check_stored_custom_name(inner, name);
         }
         let idx = lookup(inner, name)?;
@@ -868,6 +877,21 @@ fn is_library_setting(name: &str) -> bool {
         "plpgsql.variable_conflict",
     ];
     PLPGSQL.iter().any(|known| known.eq_ignore_ascii_case(name))
+}
+
+/// What pgcrypto says about its one setting when it defines it: only a superuser sets it, to one of three words.
+fn check_library_value(inner: &GucInner, name: &str, value: Option<&str>) -> Result<()> {
+    if !name.eq_ignore_ascii_case("pgcrypto.builtin_crypto_enabled") {
+        return Ok(());
+    }
+    check_superuser_context(name, &inner.rights)?;
+    match value {
+        Some(value) if !["on", "off", "fips"].iter().any(|word| word.eq_ignore_ascii_case(value)) => {
+            let message = format!("invalid value for parameter \"{name}\": \"{value}\"");
+            Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, message).with_hint("Available values: on, off, fips."))
+        }
+        _ => Ok(()),
+    }
 }
 
 fn invalid_reserved_name(name: &str) -> PgError {
