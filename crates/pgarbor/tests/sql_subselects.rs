@@ -154,3 +154,28 @@ fn a_column_that_only_orders_the_result_keeps_the_scan_of_a_sub_select() {
         ]
     );
 }
+
+#[test]
+fn init_plans_of_a_sub_select_are_shown_inside_its_scan() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE e (n int)");
+    let sql = "EXPLAIN (COSTS OFF) SELECT * FROM (SELECT n, count((SELECT 1)) OVER (ORDER BY n DESC) c FROM e) s \
+               WHERE c = 1";
+    let plan = text(rows(&mut s, sql));
+    // PostgreSQL 18.7.
+    assert_eq!(
+        plan.iter().map(|line| line.trim()).collect::<Vec<_>>(),
+        [
+            "Subquery Scan on s",
+            "Filter: (s.c = 1)",
+            "->  WindowAgg",
+            "Window: w1 AS (ORDER BY e.n)",
+            "InitPlan 1",
+            "->  Result",
+            "->  Sort",
+            "Sort Key: e.n DESC",
+            "->  Seq Scan on e",
+        ]
+    );
+}

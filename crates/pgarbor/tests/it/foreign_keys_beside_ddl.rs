@@ -242,3 +242,64 @@ fn a_snapshot_insert_that_waited_for_a_dropped_key_writes_its_row_once() {
     execute(&mut s, "COMMIT");
     assert_eq!(keys(&mut s), [1]);
 }
+
+/// A check or action leaves a partition whose detach is pending out of its query, so it does not lock it,
+/// under either isolation level and whatever the transaction's own queries still read.
+#[test]
+fn a_partition_with_a_pending_detach_is_not_locked() {
+    for isolation in ["READ COMMITTED", "REPEATABLE READ"] {
+        let (_dir, db, mut s) = database(&[
+            "CREATE TABLE pk (k int PRIMARY KEY) PARTITION BY LIST (k)",
+            "CREATE TABLE pk1 PARTITION OF pk FOR VALUES IN (1)",
+            "CREATE TABLE pk2 PARTITION OF pk FOR VALUES IN (2)",
+            "CREATE TABLE ch (k int REFERENCES pk)",
+            "INSERT INTO pk VALUES (1), (2)",
+            "INSERT INTO ch VALUES (2)",
+        ]);
+        execute(&mut s, &format!("BEGIN ISOLATION LEVEL {isolation}"));
+        execute(&mut s, "SELECT * FROM pk");
+
+        // The detach commits that it is pending, then gives up waiting for the reader.
+        let mut other = session(&db, "main");
+        execute(&mut other, "SET statement_timeout = '200ms'");
+        let gave_up = other.simple_query("ALTER TABLE pk DETACH PARTITION pk1 CONCURRENTLY").err();
+        assert_eq!(gave_up.map(|e| e.message).as_deref(), Some("canceling statement due to statement timeout"));
+        execute(&mut other, "BEGIN");
+        execute(&mut other, "LOCK TABLE pk1 IN EXCLUSIVE MODE");
+
+        execute(&mut s, "SET statement_timeout = '20s'");
+        execute(&mut s, "INSERT INTO ch VALUES (2)");
+        let error = s.simple_query("UPDATE ch SET k = 1").err().map(|e| e.message);
+        let refused = "insert or update on table \"ch\" violates foreign key constraint \"ch_k_fkey\"";
+        assert_eq!(error.as_deref(), Some(refused), "{isolation}");
+        execute(&mut other, "ROLLBACK");
+        execute(&mut s, "ROLLBACK");
+    }
+}
+
+#[test]
+fn an_action_does_not_lock_a_referencing_partition_with_a_pending_detach() {
+    let (_dir, db, mut s) = database(&[
+        "CREATE TABLE pk (k int PRIMARY KEY)",
+        "CREATE TABLE ch (k int REFERENCES pk ON DELETE CASCADE) PARTITION BY LIST ((k % 10))",
+        "CREATE TABLE ch1 PARTITION OF ch FOR VALUES IN (1)",
+        "CREATE TABLE ch2 PARTITION OF ch FOR VALUES IN (2)",
+        "INSERT INTO pk VALUES (1), (2)",
+        "INSERT INTO ch VALUES (2)",
+    ]);
+    // The transaction that deletes still reads the partition in its own queries.
+    execute(&mut s, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+    execute(&mut s, "SELECT * FROM ch");
+    let mut other = session(&db, "main");
+    execute(&mut other, "SET statement_timeout = '200ms'");
+    let gave_up = other.simple_query("ALTER TABLE ch DETACH PARTITION ch1 CONCURRENTLY").err();
+    assert_eq!(gave_up.map(|e| e.message).as_deref(), Some("canceling statement due to statement timeout"));
+    execute(&mut other, "BEGIN");
+    execute(&mut other, "LOCK TABLE ch1 IN EXCLUSIVE MODE");
+
+    execute(&mut s, "SET statement_timeout = '20s'");
+    execute(&mut s, "DELETE FROM pk");
+    assert_eq!(keys(&mut s), Vec::<i64>::new());
+    execute(&mut other, "ROLLBACK");
+    execute(&mut s, "ROLLBACK");
+}
