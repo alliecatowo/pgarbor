@@ -1885,7 +1885,13 @@ fn yaml_scalar(v: &Val) -> String {
 
 /// The tables that the scans under `node` read, and whether an `Append` there lost children when the plan started.
 fn scans_below(node: &PlanNode, tables: &mut Vec<pgarbor_common::Oid>, removed: &mut bool) {
-    tables.extend(crate::explain_names::scanned_table(node).map(|(table, _)| table.oid));
+    // Not `scanned_table`: a scan that returns no column of its table still reads it.
+    tables.extend(match &node.kind {
+        NodeKind::SeqScan(scan) => Some(scan.table.oid),
+        NodeKind::IndexScan(scan) => Some(scan.table.oid),
+        NodeKind::BitmapHeapScan(scan) => Some(scan.table.oid),
+        _ => None,
+    });
     *removed |= matches!(&node.kind, NodeKind::Append(a) if a.removed > 0);
     for child in node.children() {
         scans_below(child, tables, removed);
