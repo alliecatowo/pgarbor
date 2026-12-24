@@ -684,6 +684,7 @@ pub fn member_rowid(member: Oid, rowid: BoundExpr) -> BoundExpr {
             args: vec![BoundExpr::constant(Datum::Oid(member), TypeId::OID), rowid],
             names: vec!["f1".to_string(), "f2".to_string()],
             explicit_cast: false,
+            join_alias: None,
         })),
         TypeId::of(pgarbor_types::oids::RECORD),
     )

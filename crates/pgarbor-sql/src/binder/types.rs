@@ -349,7 +349,7 @@ fn float_precision_position(src: &crate::source::SourceMap, pos: Option<u32>) ->
 }
 
 /// The parts of a `rel.col%TYPE` reference (`parser::pct_type_refs` writes it as one marker identifier).
-fn pct_type_parts(name: &ObjectName) -> Option<Vec<String>> {
+pub(super) fn pct_type_parts(name: &ObjectName) -> Option<Vec<String>> {
     match name.0.as_slice() {
         [ObjectNamePart::Identifier(id)] => id
             .value

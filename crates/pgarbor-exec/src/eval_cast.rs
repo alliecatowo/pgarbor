@@ -893,7 +893,7 @@ mod tests {
                 int4(1),
                 BoundExpr::constant(Datum::Text("x".to_string()), TypeId::TEXT),
             ];
-            let row = RowExpr { args, names: vec!["a".to_string(), "b".to_string()], explicit_cast: false };
+            let row = RowExpr { args, names: vec!["a".to_string(), "b".to_string()], explicit_cast: false, join_alias: None };
             let record = BoundExpr::new(ExprKind::Row(Box::new(row)), TypeId::of(2249));
             let sel = FieldSelect { arg: record, field: 2, field_name: "b".to_string() };
             match eval_field_select(ex, &sel, &[])? {

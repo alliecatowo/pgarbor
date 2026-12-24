@@ -319,11 +319,17 @@ pub(crate) fn reduce_outer_joins(plan: &mut LogicalPlan, ctx: &mut Vec<BoundExpr
                 },
                 other => other,
             };
+            // The condition of a join also rejects rows of a side that the join does not keep (PG
+            // `reduce_outer_joins_pass2` passes its strict relations down there).
             let mark = ctx.len();
-            if j.join_type == JoinType::Inner {
+            if matches!(j.join_type, JoinType::Inner | JoinType::Right) {
                 ctx.extend(j.quals.iter().cloned());
             }
             reduce_outer_joins(&mut j.left, ctx);
+            ctx.truncate(mark);
+            if matches!(j.join_type, JoinType::Inner | JoinType::Left) {
+                ctx.extend(j.quals.iter().cloned());
+            }
             reduce_outer_joins(&mut j.right, ctx);
             ctx.truncate(mark);
         }

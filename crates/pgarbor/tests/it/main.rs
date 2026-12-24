@@ -5,6 +5,8 @@ mod support;
 
 mod after_trigger_role;
 mod epq_sublinks;
+mod review_187;
+mod old_opclass_keys;
 mod with_statement_rules;
 mod brin_opclasses;
 mod planner_review_repairs;
@@ -235,6 +237,7 @@ mod sql_review_164;
 mod sql_review_165;
 mod sql_review_166;
 mod sql_review_178_binder;
+mod pg187_order;
 mod sql_xml_mapping;
 mod subtransaction_state;
 mod bundled_extensions;
@@ -297,3 +300,5 @@ mod composite_constant_row;
 mod subplan_materialize;
 mod partial_index_proofs;
 mod pseudoconstant_join;
+
+mod vacuum_cost_delay;
