@@ -46,8 +46,8 @@ fn added_member_of_builtin_family_is_listed_and_others_stay() {
     assert_eq!(
         rows(
             &mut s,
-            "SELECT EXISTS (SELECT 1 FROM pg_amop WHERE amopfamily = 1976 AND amoplefttype = 'int4'::regtype \
-             AND amoprighttype = 'int4'::regtype AND amopstrategy = 3)"
+            "SELECT count(*) = 1 FROM pg_amop WHERE amopfamily = 1976 AND amoplefttype = 'int4'::regtype \
+             AND amoprighttype = 'int4'::regtype AND amopstrategy = 3"
         ),
         [[Datum::Bool(true)]]
     );
