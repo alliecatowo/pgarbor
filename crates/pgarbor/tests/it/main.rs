@@ -27,6 +27,7 @@ mod snapshot_review_204;
 mod function_scan_rescan;
 mod aggregate_input_order;
 mod returning_routed_system;
+mod semijoin_param_path;
 mod agg_distinct_order;
 mod hypothetical_set_unify;
 mod domain_add_column;

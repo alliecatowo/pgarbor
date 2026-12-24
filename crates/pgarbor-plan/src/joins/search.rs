@@ -979,6 +979,10 @@ impl Search {
         if !needs.is_empty() && !needs.meets(extra.sources) && !star {
             return Ok(());
         }
+        // The outer rows have nothing of the right side of a semijoin done in them to look up by.
+        if i.needs.meets(self.p.not_passed_on(o.relids)) {
+            return Ok(());
+        }
         let mut clauses = extra.clauses.to_vec();
         if i.needs.meets(o.relids) {
             let known = i.relids.or(i.needs);
