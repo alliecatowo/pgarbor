@@ -21,7 +21,7 @@
 //!   inner_cost`.
 //! All functions are pure over their arguments.
 use pgarbor_common::{PgError, Result};
-use pgarbor_sql::ir::{BoolTestKind, BoolOp, BoundExpr, ColumnRef, ExprKind, OpExpr};
+use pgarbor_sql::ir::{BoolTestKind, BoolOp, BoundExpr, ColumnRef, ExprKind, OpExpr, SubLinkKind};
 use pgarbor_types::{oids, Datum};
 
 use crate::context::PlannerState;
@@ -165,6 +165,9 @@ pub(crate) fn sel_of(e: &BoundExpr) -> f64 {
         // `boolvarsel` without statistics, `function_selectivity`.
         ExprKind::Column(_) | ExprKind::Param(_) => 0.5,
         ExprKind::FuncCall(_) => 0.333_333_3,
+        // A row compared with a sub-select is one sub-plan to PG's `clause_selectivity`, which knows nothing of it.
+        ExprKind::SubLink(link) if link.kind == SubLinkKind::Row => 0.5,
+        ExprKind::SubPlan(sub) if sub.kind == SubLinkKind::Row => 0.5,
         _ => DEFAULT_UNK_SEL,
     }
 }
