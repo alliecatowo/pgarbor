@@ -547,6 +547,8 @@ pub struct StmtState {
     /// `cursor_source`.
     pub for_cursor: bool,
     pub cursor_source: Option<crate::cursors::Source>,
+    /// Takes the rows of the client's query while it runs ([`crate::outlet`]).
+    pub outlet: Option<crate::outlet::SharedOutlet>,
     /// Whether the plan of the PL/pgSQL cursor being opened can be read backwards.
     pub cursor_backward: bool,
     /// `EXPLAIN EXECUTE` shows the generic plan: plan without the parameter values, which ANALYZE

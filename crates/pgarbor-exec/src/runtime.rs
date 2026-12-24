@@ -586,6 +586,8 @@ pub struct PlanStream {
     pub(crate) rt: Runtime,
     /// Statement kind (command tag).
     pub kind: PlanKind,
+    /// The rows a fetch had produced when it failed.
+    partial: Vec<Row>,
     /// Result columns (RowDescription); empty for DML without RETURNING.
     pub desc: Vec<ColumnDesc>,
     pub(crate) done: bool,
@@ -668,7 +670,7 @@ fn lock_tables(ex: &mut Executor, node: &pgarbor_plan::plan::PlanNode) -> Result
 
 impl PlanStream {
     pub(crate) fn from_parts(root: Box<dyn RowSource>, rt: Runtime, kind: PlanKind, desc: Vec<ColumnDesc>) -> PlanStream {
-        PlanStream { root, rt, in_use: None, functions: Rc::default(), trigger_stats: None, kind, desc, done: false, returned: 0, affected: None, view: None, both_ways: false, hold_after: false, after_view: None, after: Vec::new(), changes: Vec::new(), writes: false, locks_rows: false, ran: false }
+        PlanStream { partial: Vec::new(), root, rt, in_use: None, functions: Rc::default(), trigger_stats: None, kind, desc, done: false, returned: 0, affected: None, view: None, both_ways: false, hold_after: false, after_view: None, after: Vec::new(), changes: Vec::new(), writes: false, locks_rows: false, ran: false }
     }
 
     /// Fetch up to `max_rows` rows (`None` = all). Sets `is_done()` when the operator returned
@@ -678,6 +680,11 @@ impl PlanStream {
     /// Safe to call again after completion (returns nothing).
     pub fn fetch(&mut self, cx: &mut ExecContext, max_rows: Option<usize>) -> Result<Vec<Row>> {
         self.fetch_with(cx, max_rows, true)
+    }
+
+    /// What the failed [`Self::fetch`] had produced before its error.
+    pub(crate) fn take_partial(&mut self) -> Vec<Row> {
+        std::mem::take(&mut self.partial)
     }
 
     /// `fetch` for a caller that writes each row out before the statement's row events fire: PG streams
@@ -847,7 +854,14 @@ impl PlanStream {
                     break;
                 }
             }
-            match root.next(&mut ex)? {
+            let next = match root.next(&mut ex) {
+                Ok(next) => next,
+                Err(error) => {
+                    self.partial = out;
+                    return Err(error);
+                }
+            };
+            match next {
                 Some(r) => out.push(r),
                 None => {
                     self.done = true;

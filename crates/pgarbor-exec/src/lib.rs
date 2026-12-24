@@ -37,6 +37,7 @@ mod trigger_stats;
 mod triggers;
 mod tsvector_trigger;
 pub mod build;
+pub mod outlet;
 mod hash_join_space;
 mod gist_order;
 mod hash_memory;

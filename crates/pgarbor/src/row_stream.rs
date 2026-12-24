@@ -1,0 +1,90 @@
+//! Delivery of a query's rows while it runs ([`pgarbor_exec::outlet`]): they are encoded here and
+//! passed to the [`RowSink`] the wire layer installed.
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use pgarbor_common::Result;
+use pgarbor_exec::context::{reaches_client, ExecContext};
+use pgarbor_exec::outlet::{RowOutlet, SharedOutlet};
+use pgarbor_exec::Row;
+
+use crate::portal::{column_formats, encode_row_with};
+use crate::session::Session;
+use pgarbor_types::text::encoding::TextCodec;
+use crate::{ColumnInfo, EncodedRow, FormatCode, PgError};
+
+/// One batch of a result that is still being produced.
+pub struct RowBatch<'a> {
+    /// The columns, when no Describe has announced them: the RowDescription goes before the first batch.
+    pub header: Option<(&'a [ColumnInfo], &'a [FormatCode])>,
+    /// Raised before these rows.
+    pub notices: Vec<PgError>,
+    pub codec: TextCodec,
+    pub rows: Vec<EncodedRow>,
+}
+
+/// The client's end of a streamed result.
+pub trait RowSink {
+    /// Deliver a batch. Blocks while the client does not read; an error ends the query.
+    fn send(&mut self, batch: RowBatch<'_>) -> Result<()>;
+}
+
+/// The [`RowOutlet`] of one statement.
+pub(crate) struct Outlet {
+    sink: Rc<RefCell<dyn RowSink>>,
+    columns: Vec<ColumnInfo>,
+    formats: Vec<FormatCode>,
+    /// Send the columns with the first batch.
+    header: bool,
+    codec: TextCodec,
+    client_min: String,
+    /// Something reached the client: the statement cannot be run again.
+    pub(crate) sent: bool,
+    /// Rows delivered.
+    pub(crate) rows: usize,
+}
+
+impl RowOutlet for Outlet {
+    fn put(&mut self, cx: &mut ExecContext, rows: Vec<Row>) -> Result<()> {
+        let ctx = cx.se.io_ctx();
+        // A row that cannot be encoded ends the result; the rows before it have left.
+        let mut encoded = Vec::with_capacity(rows.len());
+        let mut failed = None;
+        for row in &rows {
+            match encode_row_with(&ctx, &self.columns, &self.formats, row) {
+                Ok(row) => encoded.push(row),
+                Err(error) => {
+                    failed = Some(error);
+                    break;
+                }
+            }
+        }
+        let mut notices = cx.se.take_notices();
+        notices.retain(|n| reaches_client(n.severity, &self.client_min));
+        self.sent = true;
+        self.rows += encoded.len();
+        let header = std::mem::take(&mut self.header).then_some((self.columns.as_slice(), self.formats.as_slice()));
+        self.sink.borrow_mut().send(RowBatch { header, notices, codec: self.codec, rows: encoded })?;
+        failed.map_or(Ok(()), Err)
+    }
+}
+
+impl Session {
+    /// Where the rows of a running query go (`None` = results are returned whole).
+    pub fn set_row_sink(&mut self, sink: Option<Rc<RefCell<dyn RowSink>>>) {
+        self.row_sink = sink;
+    }
+
+    /// The outlet for one query with these result columns, if the session has a sink.
+    pub(crate) fn row_outlet(&self, columns: Vec<ColumnInfo>, formats: &[FormatCode], header: bool) -> Result<Option<Rc<RefCell<Outlet>>>> {
+        let Some(sink) = self.row_sink.clone() else { return Ok(None) };
+        let formats = column_formats(columns.len(), formats)?;
+        let codec = self.text_codec()?;
+        let client_min = self.guc.show("client_min_messages").unwrap_or_default();
+        Ok(Some(Rc::new(RefCell::new(Outlet { sink, columns, formats, header, codec, client_min, sent: false, rows: 0 }))))
+    }
+}
+
+pub(crate) fn as_exec(outlet: &Rc<RefCell<Outlet>>) -> SharedOutlet {
+    outlet.clone()
+}
