@@ -334,3 +334,43 @@ fn a_reload_keeps_empty_privileges() {
         ],
     );
 }
+
+/// A collation's ICU rules are part of its sort order: after a reload that dropped them, `b` and `a` sort as
+/// they do without a tailoring. The original sorts b, z, a (PostgreSQL 18.6 gives the same).
+#[test]
+fn a_reload_keeps_the_icu_rules_that_set_a_collations_sort_order() {
+    let question = "SELECT string_agg(x, ',' ORDER BY x COLLATE public.rev) FROM (VALUES ('a'),('b'),('z')) v(x)";
+    let setup = "CREATE COLLATION public.rev (provider = icu, locale = 'und', rules = '&z<a')";
+    let c = Cli::new();
+    c.init();
+    json_ok(c.sql("main", setup));
+    let rows = json_ok(c.run(&["--json", "exec", path(&c.db), "--branch", "main", "-c", question]))["statements"][0]["rows"].to_string();
+    assert!(rows.contains("b,z,a"), "{rows}");
+    let dump = c.dir.path().join("dump.sql");
+    ok(c.run(&["dump", path(&c.db), "--output", path(&dump)]));
+    let text = std::fs::read_to_string(&dump).unwrap();
+    assert!(text.contains("CREATE COLLATION public.rev (provider = icu, locale = 'und', rules = '&z<a');"), "{text}");
+    reloads_alike(setup, &[question]);
+}
+
+/// The owner of an event trigger comes back on reload, after the trigger's state, as pg_dump writes it.
+#[test]
+fn a_reload_gives_an_event_trigger_back_its_owner() {
+    let setup = "CREATE FUNCTION public.evf() RETURNS event_trigger LANGUAGE plpgsql AS 'BEGIN END'; \
+                 CREATE EVENT TRIGGER et ON ddl_command_start EXECUTE FUNCTION public.evf(); \
+                 ALTER EVENT TRIGGER et OWNER TO fix_connect_owner; ALTER EVENT TRIGGER et DISABLE";
+    let c = Cli::new();
+    c.init();
+    json_ok(c.sql("main", "CREATE ROLE fix_connect_owner SUPERUSER"));
+    json_ok(c.sql("main", setup));
+    let dump = c.dir.path().join("dump.sql");
+    ok(c.run(&["dump", path(&c.db), "--output", path(&dump)]));
+    let text = std::fs::read_to_string(&dump).unwrap();
+    let at = |line: &str| text.find(line).unwrap_or_else(|| panic!("missing `{line}` in:\n{text}"));
+    assert!(at("ALTER EVENT TRIGGER et DISABLE;") < at("ALTER EVENT TRIGGER et OWNER TO fix_connect_owner;"), "{text}");
+    reloads_alike_into(
+        "CREATE ROLE fix_connect_owner SUPERUSER",
+        setup,
+        &["SELECT e.evtname, r.rolname, e.evtenabled FROM pg_event_trigger e JOIN pg_roles r ON r.oid = e.evtowner"],
+    );
+}

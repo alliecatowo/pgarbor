@@ -183,8 +183,9 @@ pub(super) fn row_security(s: &mut pgarbor::Session) -> CliResult<Vec<String>> {
 /// `CREATE EVENT TRIGGER` for every event trigger, with its tag filter and its enabled state. They
 /// come last, so that no trigger fires while the rest of the dump is loaded.
 pub(super) fn event_triggers(s: &mut pgarbor::Session) -> CliResult<Vec<String>> {
+    let roles = role_names(s)?;
     let mut statements = Vec::new();
-    for r in text_rows(s, "SELECT e.evtname, e.evtevent, array_to_string(e.evttags, ','), e.evtenabled, pn.nspname, p.proname FROM pg_event_trigger e JOIN pg_proc p ON p.oid=e.evtfoid JOIN pg_namespace pn ON pn.oid=p.pronamespace ORDER BY e.oid")? {
+    for r in text_rows(s, "SELECT e.evtname, e.evtevent, array_to_string(e.evttags, ','), e.evtenabled, pn.nspname, p.proname, e.evtowner FROM pg_event_trigger e JOIN pg_proc p ON p.oid=e.evtfoid JOIN pg_namespace pn ON pn.oid=p.pronamespace ORDER BY e.oid")? {
         let name = quote_ident(required(&r, 0)?)?;
         let mut sql = format!("CREATE EVENT TRIGGER {name} ON {}", required(&r, 1)?);
         if let Some(tags) = r.get(2).and_then(|v| v.as_deref()).filter(|t| !t.is_empty()) {
@@ -205,6 +206,12 @@ pub(super) fn event_triggers(s: &mut pgarbor::Session) -> CliResult<Vec<String>>
         };
         if let Some(state) = state {
             statements.push(format!("ALTER EVENT TRIGGER {name} {state};\n"));
+        }
+        // The owner comes after the state, as pg_dump writes it. The bootstrap superuser is the default owner.
+        let owner = required(&r, 6)?;
+        if owner != OWNER {
+            let role = roles.get(owner).ok_or_else(|| CliError::internal("event trigger names a missing owner"))?;
+            statements.push(format!("ALTER EVENT TRIGGER {name} OWNER TO {};\n", quote_ident(role)?));
         }
     }
     Ok(statements)
@@ -235,43 +242,43 @@ pub(super) fn rules(s: &mut pgarbor::Session, blockers: &mut Vec<String>) -> Cli
     Ok(statements)
 }
 
-/// `CREATE COLLATION` for the user collations. They come after the schemas and before the types and
-/// tables that may name them.
+/// `CREATE COLLATION` for the user collations, with the options pg_dump writes: the provider, `deterministic
+/// = false` when it is not deterministic, the locale (or the two `lc_` settings of libc), and the ICU rules
+/// that tailor the sort order. A collation without its rules sorts differently after a reload. The version
+/// is not written: pg_dump leaves it out, and the reload records the version of its own library. They come
+/// after the schemas and before the types and tables that may name them.
 pub(super) fn collations(s: &mut pgarbor::Session, blockers: &mut Vec<String>) -> CliResult<String> {
     let mut text = String::new();
-    for r in text_rows(s, "SELECT n.nspname, c.collname, c.collowner, c.collprovider, c.collisdeterministic, c.collcollate, c.collctype, c.colllocale FROM pg_collation c JOIN pg_namespace n ON n.oid=c.collnamespace WHERE c.oid >= 16384 ORDER BY c.oid")? {
+    for r in text_rows(s, "SELECT n.nspname, c.collname, c.collowner, c.collprovider, c.collisdeterministic, c.collcollate, c.collctype, c.colllocale, c.collicurules FROM pg_collation c JOIN pg_namespace n ON n.oid=c.collnamespace WHERE c.oid >= 16384 ORDER BY c.oid")? {
         let name = qualified_name(required(&r, 0)?, required(&r, 1)?)?;
         if required(&r, 2)? != OWNER {
             blockers.push(format!("{name} (collation): custom ownership"));
             continue;
         }
-        let mut options = Vec::new();
-        match required(&r, 3)? {
+        let (provider, locale) = match required(&r, 3)? {
             "c" => {
-                options.push("provider = libc".to_owned());
                 let (collate, ctype) = (required(&r, 5)?, required(&r, 6)?);
-                if collate == ctype {
-                    options.push(format!("locale = {}", quote_literal(collate)?));
+                let locale = if collate == ctype {
+                    format!("locale = {}", quote_literal(collate)?)
                 } else {
-                    options.push(format!("lc_collate = {}", quote_literal(collate)?));
-                    options.push(format!("lc_ctype = {}", quote_literal(ctype)?));
-                }
+                    format!("lc_collate = {}, lc_ctype = {}", quote_literal(collate)?, quote_literal(ctype)?)
+                };
+                ("libc", locale)
             }
-            "i" => {
-                options.push("provider = icu".to_owned());
-                options.push(format!("locale = {}", quote_literal(required(&r, 7)?)?));
-            }
-            "b" => {
-                options.push("provider = builtin".to_owned());
-                options.push(format!("locale = {}", quote_literal(required(&r, 7)?)?));
-            }
+            "i" => ("icu", format!("locale = {}", quote_literal(required(&r, 7)?)?)),
+            "b" => ("builtin", format!("locale = {}", quote_literal(required(&r, 7)?)?)),
             _ => {
                 blockers.push(format!("{name} (collation): the default provider"));
                 continue;
             }
-        }
+        };
+        let mut options = vec![format!("provider = {provider}")];
         if required(&r, 4)? == "f" {
             options.push("deterministic = false".to_owned());
+        }
+        options.push(locale);
+        if let Some(rules) = r.get(8).and_then(|v| v.as_deref()) {
+            options.push(format!("rules = {}", quote_literal(rules)?));
         }
         text.push_str(&format!("CREATE COLLATION {name} ({});\n", options.join(", ")));
     }
