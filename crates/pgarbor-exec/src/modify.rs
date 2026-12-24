@@ -152,9 +152,13 @@ fn check_publications(se: &crate::context::SessionEnv, n: &ModifyTableNode) -> R
         return Ok(());
     }
     let snap = se.env.snapshot();
+    // An upsert changes rows of the table it names only: an inheritance child is not a result relation of
+    // INSERT (PG `ExecInitModifyTable`). A partitioned table routes each row to a leaf, which this check does not
+    // follow, so its partitions are still checked up front.
     let mut tables = vec![n.target.table.oid];
+    let descend = !matches!(n.op, ModifyOp::Insert) || snap.is_partitioned(n.target.table.oid);
     let mut next = 0;
-    while let Some(&table) = tables.get(next) {
+    while let Some(&table) = tables.get(next).filter(|_| descend) {
         next += 1;
         let children =
             if snap.is_partitioned(table) { snap.partition_children(table) } else { snap.inheritance_children(table) };
