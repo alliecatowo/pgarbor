@@ -337,6 +337,32 @@ pub(super) fn rewrite_copy_query(b: &mut Binder, levels: Levels) -> Result<(Boun
 /// What `stmt` itself needs on its target, whatever its rules replace it with. PG keeps the original
 /// range table in every query it produces, so these checks stay with the invoking role.
 fn privileges_of(stmt: &BoundStatement) -> Vec<RulePrivilege> {
+    let mut needs = target_privileges(stmt);
+    // PG checks the whole range table of the statement as written, in order: the FROM relations that
+    // a rule replaces away still need SELECT before anything a rule action needs.
+    let (range_table, target_rt) = match stmt {
+        BoundStatement::Update(u) => (&u.range_table, u.target_rt),
+        BoundStatement::Delete(d) => (&d.range_table, d.target_rt),
+        _ => return needs,
+    };
+    for (at, entry) in (1u32..).zip(range_table) {
+        if at == target_rt || !entry.access.select {
+            continue;
+        }
+        if let RangeKind::Relation { oid, pseudo: None, .. } = &entry.kind {
+            needs.push(RulePrivilege {
+                table: *oid,
+                mode: acl_mode::SELECT,
+                columns: entry.access.select_cols.clone(),
+                check_as: entry.access.check_as,
+            });
+        }
+    }
+    needs
+}
+
+/// The target's own privileges, and what it requires of its relation first.
+fn target_privileges(stmt: &BoundStatement) -> Vec<RulePrivilege> {
     let (target, mode, columns) = match stmt {
         BoundStatement::Insert(i) => (&i.target, acl_mode::INSERT, i.columns.clone()),
         BoundStatement::Update(u) => {
