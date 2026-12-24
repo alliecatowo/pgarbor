@@ -24,6 +24,9 @@ pub enum TextOwner<'a> {
     Relation(Oid),
     /// An expression without variables: the default of a type or of a parameter.
     Constant,
+    /// The default of a parameter of this type. It has no variables either; a `ROW(...)` in it has a field
+    /// for each attribute the composite type has now.
+    Argument(Oid),
     /// A CHECK of this domain, over `VALUE`.
     Domain(Oid),
     /// The WHEN condition of a trigger on this relation, over `old` and `new`.

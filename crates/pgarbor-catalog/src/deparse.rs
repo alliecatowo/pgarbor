@@ -856,7 +856,7 @@ struct ProcView {
 fn proc_view(env: &CatalogEnv, func: Oid, defaults: bool) -> Result<Option<ProcView>> {
     if let Some(f) = env.snapshot().function(func) {
         let default = |a: &FuncArg| -> Result<Option<String>> {
-            let shown = a.default.as_ref().filter(|_| defaults).map(|d| env.print_stored(TextOwner::Constant, d, PrintStyle::default()));
+            let shown = a.default.as_ref().filter(|_| defaults).map(|d| env.print_stored(TextOwner::Argument(a.type_oid), d, PrintStyle::default()));
             Ok(shown.transpose()?.map(|text| text.into_owned()))
         };
         return Ok(Some(ProcView {

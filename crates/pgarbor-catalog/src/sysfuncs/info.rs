@@ -554,8 +554,9 @@ fn function_arg_default(env: &CatalogEnv, oid: Oid, nth: i32) -> Result<Option<S
     let idx = (nth - 1) as usize;
     if let Some(f) = env.snapshot().function(oid) {
         let input = |a: &&FuncArg| matches!(a.mode, ArgMode::In | ArgMode::InOut | ArgMode::Variadic);
-        let default = f.args.get(idx).filter(input).and_then(|a| a.default.as_ref());
-        let shown = default.map(|d| env.print_stored(TextOwner::Constant, d, PrintStyle::default()));
+        let arg = f.args.get(idx).filter(input);
+        let default = arg.and_then(|a| Some((a.default.as_ref()?, a.type_oid)));
+        let shown = default.map(|(d, ty)| env.print_stored(TextOwner::Argument(ty), d, PrintStyle::default()));
         return Ok(shown.transpose()?.map(|text| text.into_owned()));
     }
     Ok(builtin_arg_default(oid, idx))

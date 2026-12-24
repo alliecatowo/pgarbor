@@ -652,3 +652,26 @@ fn padding_and_repeat_stop_at_the_limit() {
         ],
     );
 }
+
+/// An argument default written as an uncast `ROW(...)` has a field for each attribute its type has now.
+#[test]
+fn a_row_argument_default_follows_the_attributes_of_its_type() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TYPE t AS (a int, b int); CREATE TYPE u AS (a int, b int); CREATE DOMAIN du AS u");
+    execute(&mut s, "CREATE FUNCTION f(x t DEFAULT row(4,5)) RETURNS text LANGUAGE sql AS 'select x::text'");
+    execute(&mut s, "CREATE FUNCTION g(x du DEFAULT row(4,5)) RETURNS text LANGUAGE sql AS 'select x::text'");
+    execute(&mut s, "CREATE TABLE tu(k int, x u DEFAULT row(4,5))");
+    execute(&mut s, "ALTER TYPE t ADD ATTRIBUTE c int; ALTER TYPE u DROP ATTRIBUTE a, ADD ATTRIBUTE c text");
+    check(
+        &mut s,
+        &[
+            ("SELECT f()", "(4,5,)"),
+            ("SELECT g()", "(5,)"),
+            ("SELECT pg_get_function_arguments('f'::regproc)", "x t DEFAULT ROW(4, 5, NULL)"),
+            ("SELECT pg_get_function_arguments('g'::regproc)", "x du DEFAULT ROW(5, NULL)"),
+            ("SELECT proargdefaults FROM pg_proc WHERE proname = 'f'", "ROW(4, 5, NULL)"),
+            ("SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'tu'::regclass", "ROW(5, NULL)"),
+        ],
+    );
+}
