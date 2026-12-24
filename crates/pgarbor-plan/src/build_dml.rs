@@ -863,6 +863,7 @@ fn dml_input(
             quals: join_quals,
             lateral: false,
             above: None,
+            from_list: None,
         })),
         vars,
         out,

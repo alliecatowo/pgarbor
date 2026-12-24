@@ -85,6 +85,23 @@ const MAX_REORDER_ITEMS: usize = 8;
 /// far above any real query nesting depth so it never collides with a correlated reference.
 pub(crate) const MARK_LEVEL: u32 = 1 << 30;
 
+fn take_first(parts: &mut impl Iterator<Item = LogicalPlan>) -> Result<LogicalPlan> {
+    parts.next().ok_or_else(|| PgError::internal("join tree without FROM items"))
+}
+
+/// Note on the joins that combine the `n` items of a FROM list that they are its commas.
+fn mark_from_list(st: &mut PlannerState, plan: &mut LogicalPlan, n: usize) {
+    st.from_lists += 1;
+    let list = st.from_lists;
+    let mut at = plan;
+    // The joins form a left-deep chain: the one at the top has no item after its right side.
+    for after in 0..n.saturating_sub(1) {
+        let LogicalNode::Join(j) = &mut at.node else { break };
+        j.from_list = Some((list, after));
+        at = &mut j.left;
+    }
+}
+
 /// Combine independent FROM items and AND-ed quals into a join tree (module docs "Join ordering").
 /// Returns the plan and the quals that were not attached (the caller hands them to pushdown).
 pub fn order_join_tree(st: &mut PlannerState, items: Vec<LogicalPlan>, quals: Vec<BoundExpr>) -> Result<(LogicalPlan, Vec<BoundExpr>)> {
@@ -102,18 +119,29 @@ pub fn order_join_tree(st: &mut PlannerState, items: Vec<LogicalPlan>, quals: Ve
     all.push(first);
     all.extend(rest);
 
-    // Dependent items (LATERAL, table functions, VALUES and derived tables may reference earlier FROM
-    // items) and large FROM lists keep the syntactic left-deep order.
-    if n > MAX_REORDER_ITEMS || all.iter().any(item_is_dependent) {
+    // The join search orders the items itself and, like PostgreSQL, takes them as written.
+    let mut seen = Vec::new();
+    if all.iter().all(|p| crate::joins::is_known(p, p.level, &mut seen)) {
         let mut parts = all.into_iter();
-        let mut cur = match parts.next() {
-            Some(p) => p,
-            None => return Err(PgError::internal("join tree without FROM items")),
-        };
+        let mut cur = take_first(&mut parts)?;
         for p in parts {
             let lateral = item_is_dependent(&p);
             cur = make_join(cur, p, Vec::new(), lateral);
         }
+        mark_from_list(st, &mut cur, n);
+        return Ok((cur, quals));
+    }
+
+    // Dependent items (LATERAL, table functions, VALUES and derived tables may reference earlier FROM
+    // items) and large FROM lists keep the syntactic left-deep order.
+    if n > MAX_REORDER_ITEMS || all.iter().any(item_is_dependent) {
+        let mut parts = all.into_iter();
+        let mut cur = take_first(&mut parts)?;
+        for p in parts {
+            let lateral = item_is_dependent(&p);
+            cur = make_join(cur, p, Vec::new(), lateral);
+        }
+        mark_from_list(st, &mut cur, n);
         return Ok((cur, quals));
     }
 
@@ -161,6 +189,7 @@ pub fn order_join_tree(st: &mut PlannerState, items: Vec<LogicalPlan>, quals: Ve
         let next = take_item(&mut slots, i)?;
         cur = make_join(cur, next, Vec::new(), false);
     }
+    mark_from_list(st, &mut cur, n);
     Ok((cur, quals))
 }
 
@@ -636,7 +665,7 @@ fn make_join(left: LogicalPlan, right: LogicalPlan, quals: Vec<BoundExpr>, later
     rels.dedup();
     let level = left.level;
     LogicalPlan {
-        node: LogicalNode::Join(Box::new(LogicalJoin { join_type: JoinType::Inner, left, right, quals, lateral, above: None })),
+        node: LogicalNode::Join(Box::new(LogicalJoin { join_type: JoinType::Inner, left, right, quals, lateral, above: None, from_list: None })),
         vars,
         out,
         rels,

@@ -28,7 +28,7 @@ use crate::logical::{LogicalNode, LogicalPlan, ScanSource};
 use crate::paths::{Goal, Rel};
 use crate::plan::SortKeySpec;
 use crate::wanted::Equal;
-use problem::is_known;
+pub(crate) use problem::is_known;
 use search::Search;
 
 /// The paths for `lp`, joins and conditions over scans. `None` if it has parts that this planner does not know, or is one

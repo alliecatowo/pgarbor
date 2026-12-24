@@ -19,10 +19,6 @@ use crate::plan::JoinType;
 use crate::pushdown::is_volatile;
 use crate::relstats::clamp_rows;
 use crate::scan_cost::{Cost, SortSize};
-
-/// From this many members on, not every order is looked at.
-const TOO_MANY: usize = 12;
-
 pub(crate) struct Search {
     pub p: Problem,
     pub from: Rc<LogicalPlan>,
@@ -79,7 +75,8 @@ impl Search {
         match initial.as_slice() {
             [] => Err(PgError::internal("nothing to join")),
             [one] => Ok(*one),
-            _ if initial.len() >= TOO_MANY => self.join_greedily(st, initial),
+            // PostgreSQL's genetic search (`geqo`) picks an order by chance; here the cheapest next join is taken.
+            _ if initial.len() >= st.ctx.options.geqo_threshold.max(2) => self.join_greedily(st, initial),
             _ => self.join_levels(st, initial),
         }
     }

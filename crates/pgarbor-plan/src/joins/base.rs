@@ -51,7 +51,7 @@ pub(crate) fn problem(st: &mut PlannerState, lp: &LogicalPlan) -> Result<Option<
         security: 0,
         last_serial: 0,
         waiting: Default::default(),
-        limits: (8, 8),
+        limits: (st.ctx.options.from_collapse_limit, st.ctx.options.join_collapse_limit),
     };
     let mut ids = Vec::new();
     entries_of(lp, &mut ids);
@@ -118,7 +118,7 @@ impl Problem {
                 } else if kind == Kind::Inner {
                     visible.extend(others);
                 }
-                Ok((Tree::Join { kind, left: Box::new(left), right: Box::new(right), quals, id }, visible))
+                Ok((Tree::Join { kind, left: Box::new(left), right: Box::new(right), quals, id, list: j.from_list }, visible))
             }
             LogicalNode::Filter(f) => {
                 let LogicalFilter { input, quals } = f.as_ref();

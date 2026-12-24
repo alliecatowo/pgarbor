@@ -34,6 +34,11 @@ pub struct PlanOptions {
     pub enable_distinct_reordering: bool,
     pub enable_material: bool,
     pub enable_memoize: bool,
+    /// How long a FROM list may get by merging its parts, how long a list of explicit joins, and from how many items
+    /// on the search is not exhaustive (`geqo`, `geqo_threshold`; `usize::MAX` with `geqo` off).
+    pub from_collapse_limit: usize,
+    pub join_collapse_limit: usize,
+    pub geqo_threshold: usize,
     pub enable_partition_pruning: bool,
     pub enable_partitionwise_join: bool,
     pub enable_partitionwise_aggregate: bool,
@@ -100,6 +105,9 @@ impl Default for PlanOptions {
             enable_distinct_reordering: true,
             enable_material: true,
             enable_memoize: true,
+            from_collapse_limit: 8,
+            join_collapse_limit: 8,
+            geqo_threshold: 12,
             enable_partition_pruning: true,
             enable_partitionwise_join: false,
             enable_partitionwise_aggregate: false,
@@ -174,6 +182,8 @@ pub struct CteScope {
 /// Mutable state threaded through the planner modules for one statement.
 pub struct PlannerState<'a> {
     pub ctx: &'a PlanContext<'a>,
+    /// FROM lists met so far (`LogicalJoin::from_list`).
+    pub(crate) from_lists: u32,
     /// Sub-plans created so far (index = `plan_id`).
     pub subplans: Vec<SubPlanDef>,
     /// CTEs planned so far (index = `cte_id`).
@@ -287,6 +297,7 @@ pub struct PlannerState<'a> {
 impl<'a> PlannerState<'a> {
     pub fn new(ctx: &'a PlanContext<'a>) -> PlannerState<'a> {
         PlannerState {
+            from_lists: 0,
             ctx,
             subplans: Vec::new(),
             initplan_cost: 0.0,

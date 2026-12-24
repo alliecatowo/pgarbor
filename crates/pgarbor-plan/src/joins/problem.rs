@@ -41,8 +41,19 @@ impl Kind {
 pub(crate) enum Tree {
     Entry(u32),
     /// `id` is the member number of an outer join, 0 for one that makes no column NULL.
-    Join { kind: Kind, left: Box<Tree>, right: Box<Tree>, quals: Vec<BoundExpr>, id: u32 },
+    Join { kind: Kind, left: Box<Tree>, right: Box<Tree>, quals: Vec<BoundExpr>, id: u32, list: Option<(u32, usize)> },
     Where { input: Box<Tree>, quals: Vec<BoundExpr> },
+}
+
+impl Tree {
+    /// The FROM list whose comma is the join at the top.
+    fn from_list(&self) -> Option<u32> {
+        match self {
+            Tree::Entry(_) => None,
+            Tree::Where { input, .. } => input.from_list(),
+            Tree::Join { list, .. } => list.map(|(of, _)| of),
+        }
+    }
 }
 
 /// A range entry of the FROM clause.
@@ -434,7 +445,7 @@ impl Problem {
                 items.push(Item { scope, inner, quals, ..blank });
                 Ok(groups)
             }
-            Tree::Join { kind, left, right, quals, id } => {
+            Tree::Join { kind, left, right, quals, id, list } => {
                 let new_domain = |p: &mut Problem| {
                     p.domains.push(Relids::EMPTY);
                     p.domains.len() - 1
@@ -444,6 +455,7 @@ impl Problem {
                     Kind::Full => new_domain(self),
                     _ => domain,
                 };
+                let extends_list = list.is_some_and(|(of, _)| left.from_list() == Some(of));
                 let mut groups = self.collect(*left, left_domain, items)?;
                 let l = items.len() - 1;
                 let right_domain = match kind {
@@ -485,6 +497,25 @@ impl Problem {
                 let most = self.limits.1;
                 if kind == Kind::Full {
                     return Ok(vec![Group::Of(vec![Group::Of(groups), Group::Of(right_groups)])]);
+                }
+                if let Some((_, after)) = list {
+                    // PG `deconstruct_recurse` for a `FromExpr`: a part with several members is merged while the
+                    // list, with the items still to come, stays within `from_collapse_limit`.
+                    let mut all = Vec::new();
+                    let add = |all: &mut Vec<Group>, mut part: Vec<Group>, left_over: usize| {
+                        if part.len() <= 1 || all.len() + part.len() + left_over <= self.limits.0 {
+                            all.append(&mut part);
+                        } else {
+                            all.push(Group::Of(part));
+                        }
+                    };
+                    if extends_list {
+                        all = groups;
+                    } else {
+                        add(&mut all, groups, after + 1);
+                    }
+                    add(&mut all, right_groups, after);
+                    return Ok(all);
                 }
                 if groups.len() + right_groups.len() <= most {
                     groups.extend(right_groups);
