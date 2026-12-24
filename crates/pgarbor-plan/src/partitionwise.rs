@@ -73,13 +73,14 @@ fn has_subquery(e: &BoundExpr) -> bool {
 
 /// `e` without casts that leave the value as it is.
 fn bare(mut e: &BoundExpr) -> &BoundExpr {
-    while let ExprKind::Cast(cast) = &e.kind {
-        if !cast.plan.is_noop() {
-            break;
-        }
-        e = &cast.arg;
+    loop {
+        e = match &e.kind {
+            ExprKind::Cast(cast) if cast.plan.is_noop() => &cast.arg,
+            // The comparison's collation is checked against the key's apart.
+            ExprKind::Collate(c) => &c.arg,
+            _ => return e,
+        };
     }
-    e
 }
 
 /// Which keys of which tables are known to be equal: for each key position, a set number by table.
@@ -97,6 +98,31 @@ impl Equal {
     fn all(&self, of: &[usize]) -> bool {
         self.0.iter().all(|sets| of.windows(2).all(|w| sets[w[0]] == sets[w[1]]))
     }
+}
+
+/// The collation a comparison of `args` uses, `own` being that of its operator: else that of a `COLLATE` written in
+/// them, or else that of their columns. 0 is the default one.
+fn clause_collation(st: &PlannerState, tables: &[Table], own: Oid, args: &[BoundExpr]) -> Oid {
+    if own != 0 {
+        return own;
+    }
+    if let Some(written) = args.iter().find_map(|a| a.explicit_result_collation()) {
+        return written;
+    }
+    let mut found = 0;
+    for arg in args {
+        arg.walk(&mut |e| {
+            if let ExprKind::Column(c) = &e.kind {
+                let rel = tables.iter().find(|t| c.levels_up == 0 && t.scan.rt_index == c.rt_index);
+                let rel = rel.and_then(|t| st.ctx.env.snapshot().relation(t.table.oid));
+                if let Some(column) = rel.and_then(|rel| rel.column(c.attnum)).filter(|_| found == 0) {
+                    found = column.collation;
+                }
+            }
+            true
+        });
+    }
+    found
 }
 
 /// The pairs of (key position, table, table) that the conjuncts of `quals` say are equal.
@@ -130,6 +156,7 @@ fn equalities(st: &PlannerState, tables: &[Table], quals: &[BoundExpr], out: &mu
             // PG `have_partkey_equi_join`: the clause's collation is the key's `partcollation`, and its operator
             // belongs to the key's operator family. Rows the clause calls equal then share a partition.
             let families: Vec<Oid> = EQUALITIES.iter().flat_map(|(am, s)| st.ctx.env.families_of(o.op.op, *am, *s)).collect();
+            let collation = clause_collation(st, tables, o.op.collation, &o.args);
             let agrees = |t: usize| {
                 let Some(rel) = tables.get(t).and_then(|table| st.ctx.env.snapshot().relation(table.table.oid)) else {
                     return false;
@@ -139,7 +166,7 @@ fn equalities(st: &PlannerState, tables: &[Table], quals: &[BoundExpr], out: &mu
                 let placed = key_orders(st.ctx.env, rel);
                 key_items(st.ctx.env, rel).get(i).zip(placed.get(i)).is_some_and(|(item, &(_, placed))| {
                     item.collation == placed
-                        && item.collation == o.op.collation
+                        && crate::prune::same_collation(item, collation)
                         && index_am::opclass_family(st.ctx.env, item.opclass).is_some_and(|f| families.contains(&f))
                 })
             };

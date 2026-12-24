@@ -594,8 +594,9 @@ fn strip(e: &BoundExpr) -> &BoundExpr {
     }
 }
 
-/// An operator without a collation of its own uses the default one.
-fn same_collation(item: &KeyItem, collation: Oid) -> bool {
+/// Whether an operator compares under the collation of the key item. An operator without a collation of its own uses
+/// the default one.
+pub(crate) fn same_collation(item: &KeyItem, collation: Oid) -> bool {
     let collation = if collation == 0 { DEFAULT_COLLATION } else { collation };
     item.collation == 0 || item.collation == collation
 }
