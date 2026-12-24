@@ -667,7 +667,6 @@ impl<'a> RelEstimate<'a> {
     /// `scalarineqsel` as the reader of the table sees it: an operator that may not be shown the values takes
     /// half of the rows that are not NULL, if the column has statistics at all.
     fn ordered(&self, t: &ColumnTest) -> Option<f64> {
-        eprintln!("ORD attnum={} call={} col={} sorted={}", t.attnum, self.may_call(t.attnum, t.proc), self.column(t.attnum).is_some(), t.sorted);
         if self.may_call(t.attnum, t.proc) {
             return self.inequality(t);
         }
