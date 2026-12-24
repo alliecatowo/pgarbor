@@ -127,3 +127,20 @@ fn rows_written_after_an_enum_rename_keep_their_labels() {
     execute(&mut old, "INSERT INTO en VALUES ('a')");
     assert_eq!(text(&mut old, "SELECT v::text AS t FROM en ORDER BY en.v"), ["c", "a", "a"]);
 }
+
+#[test]
+fn a_deferred_key_freed_before_the_check_is_no_duplicate() {
+    let db = Database::in_memory().expect("create");
+    let mut old = session(&db, "main");
+    let mut other = session(&db, "main");
+    execute(&mut other, "CREATE TABLE u (k int UNIQUE DEFERRABLE INITIALLY DEFERRED)");
+    execute(&mut other, "INSERT INTO u VALUES (1)");
+    execute(&mut old, RR);
+    execute(&mut old, "SELECT * FROM u");
+    execute(&mut other, "BEGIN");
+    execute(&mut other, "DELETE FROM u");
+    execute(&mut old, "INSERT INTO u VALUES (1)");
+    execute(&mut other, "COMMIT");
+    execute(&mut old, "COMMIT");
+    assert_eq!(rows(&mut old, "SELECT k FROM u"), [[Datum::Int4(1)]]);
+}
