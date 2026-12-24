@@ -492,7 +492,6 @@ impl<'a> RelEstimate<'a> {
     }
 
     fn comparison(&self, e: &BoundExpr) -> f64 {
-        eprintln!("CMP {:?}", match &e.kind { ExprKind::Op(o) => format!("{:?}", o.args[0].kind), _ => String::new() });
         let Some(t) = column_test(self.env, e) else {
             // Not a column against a value: a user's estimator then has its default to give.
             return match &e.kind {
