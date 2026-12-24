@@ -2,6 +2,7 @@
 //! others. `false` means "not proven". Only constants take part.
 use std::cmp::Ordering;
 
+use crate::pushdown::strict_cast;
 use pgarbor_catalog::{index_am, CatalogEnv};
 use pgarbor_sql::predicate::implied_by;
 use pgarbor_sql::ir::{BoolOp, BoolTestKind, BoundExpr, ExprKind, OpExpr, OpRef};
@@ -107,7 +108,7 @@ fn implies(env: &CatalogEnv, clause: &BoundExpr, predicate: &BoundExpr, weak: bo
                 return true;
             }
             if let ExprKind::NullTest(t) = &predicate.kind {
-                return !t.is_null && !t.row_semantics && !weak && strict_for(clause, &t.arg, true);
+                return !t.is_null && !t.row_semantics && !weak && strict_for(env, clause, &t.arg, true);
             }
             operators(env, clause, predicate, false, weak)
         }
@@ -134,36 +135,39 @@ fn refutes_simply(env: &CatalogEnv, clause: &BoundExpr, predicate: &BoundExpr, w
     if let ExprKind::NullTest(t) = &predicate.kind {
         if t.is_null {
             let not_null = matches!(&clause.kind, ExprKind::NullTest(c) if !c.is_null && !c.row_semantics && c.arg == t.arg);
-            return !t.row_semantics && (not_null || strict_for(clause, &t.arg, true));
+            return !t.row_semantics && (not_null || strict_for(env, clause, &t.arg, true));
         }
     }
     if let ExprKind::NullTest(t) = &clause.kind {
         if t.is_null {
             let not_null = matches!(&predicate.kind, ExprKind::NullTest(p) if !p.is_null && !p.row_semantics && p.arg == t.arg);
-            return !t.row_semantics && (not_null || (weak && strict_for(predicate, &t.arg, true)));
+            return !t.row_semantics && (not_null || (weak && strict_for(env, predicate, &t.arg, true)));
         }
     }
     operators(env, clause, predicate, true, weak)
 }
 
 /// Whether `e` is NULL, or with `or_false` maybe false, where `part` is NULL.
-fn strict_for(e: &BoundExpr, part: &BoundExpr, or_false: bool) -> bool {
+fn strict_for(env: &CatalogEnv, e: &BoundExpr, part: &BoundExpr, or_false: bool) -> bool {
     let (e, part) = (strip_relabel(e), strip_relabel(part));
     if e == part {
         return true;
     }
     match &e.kind {
-        ExprKind::Op(o) => o.op.strict && o.args.iter().any(|a| strict_for(a, part, false)),
-        ExprKind::FuncCall(f) => f.strict && f.args.iter().any(|a| strict_for(a, part, false)),
-        ExprKind::Cast(c) => strict_for(&c.arg, part, false),
+        ExprKind::Op(o) => o.op.strict && o.args.iter().any(|a| strict_for(env, a, part, false)),
+        ExprKind::FuncCall(f) => f.strict && f.args.iter().any(|a| strict_for(env, a, part, false)),
+        ExprKind::Cast(c) => {
+            let user = |proc| env.snapshot().function(proc).is_some_and(|f| f.strict);
+            strict_cast(&c.plan, user) && strict_for(env, &c.arg, part, false)
+        }
         ExprKind::ScalarArrayOp(s) => {
             // Without elements the result is known whatever the operand is: false for ANY.
             let filled = matches!(&s.right.kind, ExprKind::Const(Datum::Array(a)) if !a.items.is_empty())
                 || matches!(&s.right.kind, ExprKind::Array(a) if !a.multidims && !a.elements.is_empty());
-            s.op.strict && (filled || (or_false && s.use_or)) && strict_for(&s.left, part, false)
+            s.op.strict && (filled || (or_false && s.use_or)) && strict_for(env, &s.left, part, false)
         }
         ExprKind::BooleanTest(t) if or_false => {
-            matches!(t.test, BoolTestKind::IsTrue | BoolTestKind::IsFalse | BoolTestKind::IsNotUnknown) && strict_for(&t.arg, part, false)
+            matches!(t.test, BoolTestKind::IsTrue | BoolTestKind::IsFalse | BoolTestKind::IsNotUnknown) && strict_for(env, &t.arg, part, false)
         }
         ExprKind::Const(d) => d.is_null(),
         _ => false,

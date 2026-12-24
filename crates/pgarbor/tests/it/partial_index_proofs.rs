@@ -48,3 +48,22 @@ fn operands_relabeled_to_another_type_are_other_operands() {
     assert_eq!(shown(&mut s, "SELECT id FROM u WHERE a::bpchar = b::bpchar AND id < 0"), ["Int4(-1)"]);
     assert_eq!(shown(&mut s, "SELECT id FROM v WHERE i::oid < j::oid AND id < 0"), Vec::<String>::new());
 }
+
+#[test]
+fn a_cast_through_a_function_that_is_not_strict_excludes_no_null() {
+    let (_db, mut s) = session_with(&[
+        "CREATE TYPE myt AS (n int)",
+        "CREATE FUNCTION i2m(i int4) RETURNS myt LANGUAGE sql IMMUTABLE AS $$ SELECT row(coalesce(i, 7))::myt $$",
+        "CREATE CAST (int4 AS myt) WITH FUNCTION i2m(int4)",
+        "CREATE TABLE w (id int, x int)",
+        "INSERT INTO w SELECT g, g FROM generate_series(1, 1000) g",
+        "INSERT INTO w VALUES (-1, NULL)",
+        "CREATE INDEX pw ON w (id) WHERE x IS NOT NULL",
+        "ANALYZE w",
+    ]);
+    let passing = "SELECT id FROM w WHERE x::myt = row(7)::myt AND id < 8 ORDER BY id";
+    assert_eq!(shown(&mut s, passing), ["Int4(-1)", "Int4(7)"]);
+    // Nor does it turn an outer join into an inner one.
+    let joined = "SELECT g FROM generate_series(1001, 1002) g LEFT JOIN w ON w.id = g WHERE w.x::myt = row(7)::myt ORDER BY g";
+    assert_eq!(shown(&mut s, joined), ["Int4(1001)", "Int4(1002)"]);
+}
