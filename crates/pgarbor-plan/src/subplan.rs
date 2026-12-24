@@ -287,8 +287,13 @@ fn plan_one_sublink(st: &mut PlannerState, sl: SubLink, ty: TypeId) -> Result<Bo
     let is_initplan = n_params == 0;
     let use_hash = kind == SubLinkKind::Any && is_initplan && hash_ok(st, test.as_deref(), &ops, &root)?;
     // PG `build_subplan`: rows read again for every outer row are kept, unless the plan's top keeps them itself.
+    // A scan computes its target list itself in PostgreSQL: a projection over one computes anew over the kept rows.
+    let top = match &root.kind {
+        NodeKind::Project(p) if matches!(p.input.kind, NodeKind::FunctionScan(_) | NodeKind::CteScan(_) | NodeKind::WorkTableScan(_)) => &p.input.kind,
+        kind => kind,
+    };
     let kept = matches!(
-        root.kind,
+        top,
         NodeKind::Materialize(_) | NodeKind::FunctionScan(_) | NodeKind::CteScan(_) | NodeKind::WorkTableScan(_) | NodeKind::Sort(_)
     );
     if is_initplan && !use_hash && !kept && matches!(kind, SubLinkKind::Any | SubLinkKind::All) {
