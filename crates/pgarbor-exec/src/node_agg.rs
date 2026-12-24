@@ -1224,6 +1224,8 @@ mod tests {
         let source = VecSource { original: input.clone(), rows: input.into() };
         Ok(AggregateOp {
             input: Box::new(source),
+            rollups: Vec::new(),
+            queue: Default::default(),
             sorted_mode: sorted && !grouping_flag && nkeys > 0,
             keys,
             key_types,

@@ -1267,6 +1267,8 @@ mod tests {
                     arg_types: vec![TypeId::INT4],
                 }],
                 grouping_sets: Some(vec![vec![0]]),
+                rollups: Vec::new(),
+                dependent: Vec::new(),
                 expected_groups: vec![1.0],
                 having: Some(agg_expr.clone()),
             })),
