@@ -1259,7 +1259,9 @@ pub fn bind_at_time_zone(
 ) -> Result<BoundExpr> {
     // The grammar locates the call at the `AT` keyword.
     let pos = at_time_zone_pos(b.src, b.pos(time_zone)).or_else(|| b.pos(timestamp));
-    if keyword_at(b.src, b.pos(time_zone), "local") {
+    // Only the parser's own `current_setting` call: a column may be named `local` too.
+    let written_by_parser = matches!(time_zone, Expr::Function(f) if f.name.to_string() == "current_setting");
+    if written_by_parser && keyword_at(b.src, b.pos(time_zone), "local") {
         let ts = bind_operand(b, timestamp, ec)?;
         return expr_func::call_function_by_name(b, "timezone", vec![ts], pos, ec).map(mark_sql_at_local);
     }
