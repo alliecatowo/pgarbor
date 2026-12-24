@@ -100,7 +100,7 @@ fn entry_mut(sel: &mut BoundSelect, rt: u32) -> Result<&mut pgarbor_sql::ir::Ran
 }
 
 /// The range entries a FROM list names, in order.
-fn ranges(from: &[FromItem]) -> Vec<u32> {
+pub(crate) fn ranges(from: &[FromItem]) -> Vec<u32> {
     let mut out = Vec::new();
     for item in from {
         collect(item, false, &mut |rt, _| out.push(rt));
