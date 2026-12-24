@@ -44,6 +44,7 @@
 //! ## `output_columns(q)`
 //! `ColumnDesc { name, type_id, table_oid, column_attnum }` from `BoundQuery::output` (`origin`).
 use pgarbor_catalog::invalidation::PlanDeps;
+use pgarbor_catalog::{CatalogSnapshot, ConstraintKind, Relation};
 use pgarbor_common::{PgError, Result, FIRST_NORMAL_OID};
 use pgarbor_sql::ir::{BoolOp, BoundExpr, BoundQuery, BoundStatement, ExprKind, FrameBound, FrameExclusion, FrameUnits, OpExpr, OpRef, TargetEntry};
 use pgarbor_types::resolve::oper::resolve_builtin_operator;
@@ -903,12 +904,24 @@ fn collect_never_nulled(st: &PlannerState, plan: &LogicalPlan, out: &mut Vec<(u3
     }
 }
 
+/// The columns of `rel` that no row has NULL in. A NOT NULL constraint that is NOT VALID says nothing about the rows that
+/// were there before it (PG `ATTNULLABLE_VALID`).
+pub(crate) fn not_null_columns<'a>(snap: &'a CatalogSnapshot, rel: &'a Relation) -> impl Iterator<Item = i16> + 'a {
+    let unproven: Vec<i16> = snap
+        .constraints_of(rel.oid)
+        .into_iter()
+        .filter(|c| c.kind == ConstraintKind::NotNull && !c.validated)
+        .flat_map(|c| c.columns.iter().copied())
+        .collect();
+    rel.columns.iter().filter(move |c| c.not_null && !unproven.contains(&c.attnum)).map(|c| c.attnum)
+}
+
 pub(crate) fn decide_null_tests(st: &PlannerState, tables: &[(u32, pgarbor_common::Oid)], quals: &mut Vec<BoundExpr>) {
     let never_null = |e: &BoundExpr| match &e.kind {
         ExprKind::Column(c) if c.levels_up == 0 => tables.iter().any(|&(rt, oid)| {
             c.rt_index == rt
                 && st.ctx.env.snapshot().relation(oid).is_some_and(|rel| {
-                    c.attnum < 0 || rel.columns.iter().any(|k| k.attnum == c.attnum && k.not_null)
+                    c.attnum < 0 || not_null_columns(st.ctx.env.snapshot(), rel).any(|attnum| attnum == c.attnum)
                 })
         }),
         _ => false,

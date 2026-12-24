@@ -120,8 +120,13 @@ impl Problem {
                     }
                     quals.retain(|q| !own.policies.iter().any(|p| p.qual == *q));
                     if let ScanSource::Table { table, .. } = &own.source {
-                        let columns = st.ctx.env.snapshot().relation(table.oid).map(|r| r.columns.as_slice()).unwrap_or_default();
-                        self.classes.not_null.extend(columns.iter().filter(|c| c.not_null).map(|c| (id, c.attnum)));
+                        let snap = st.ctx.env.snapshot();
+                        // The members of an inheritance tree need not have the constraints of their parent; partitions
+                        // have them.
+                        let rel = snap.relation(table.oid);
+                        if let Some(rel) = rel.filter(|r| r.partition_key.is_some() || !st.is_inherit_scan(lp.level, scan.rt_index)) {
+                            self.classes.not_null.extend(crate::planner::not_null_columns(snap, rel).map(|attnum| (id, attnum)));
+                        }
                     }
                 }
                 let entry = Entry {

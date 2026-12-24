@@ -262,7 +262,7 @@ fn contradicts_constraints(st: &mut PlannerState, rel: &Relation, member: &Membe
         known.extend(key_expr(st, check, rel.oid, member.rt)?.map(split_conjuncts).unwrap_or_default());
     }
     known.retain(|q| fixed(&q));
-    Ok(proof::refuted(env, &member.quals, &known, false))
+    Ok(proof::refuted(env, &known, &member.quals, false))
 }
 
 /// The scan of one member for `scan` of the table the query names.
