@@ -669,12 +669,19 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
         let mut ddl_columns=Vec::new();let mut names=Vec::new();let mut identity_always=Vec::new();
         let typed=match required(r,12)? {"0"=>None,of=>Some(text_rows(s,&format!("SELECT format_type({of}::pg_catalog.oid, NULL)"))?.into_iter().next().and_then(|r|r.into_iter().next().flatten())
             .ok_or_else(||CliError::internal("typed table without a type"))?)};
-        // PARTITION OF gives a partition its parent's column order. One that has another is created on its own
-        // and attached.
+        // PARTITION OF gives a partition its parent's column order and generation expressions. One that has
+        // other ones is created on its own and attached.
         let reordered=match partition_of.get(&oid.to_string()) {
             Some((parent,_))=>{
-                let above=text_rows(s,&format!("SELECT attname FROM pg_attribute WHERE attrelid={parent} AND attnum>0 AND NOT attisdropped ORDER BY attnum"))?;
+                let above=text_rows(s,&format!("SELECT a.attname, a.attgenerated, pg_get_expr(d.adbin, d.adrelid) FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum WHERE a.attrelid={parent} AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum"))?;
+                // The kind and the expression of a generated column; a plain one has neither.
+                let generation=|row:&[Option<String>],kind:usize,expression:usize|{
+                    let kind=row.get(kind).cloned().flatten().unwrap_or_default();
+                    let expression=if kind.is_empty() {None} else {row.get(expression).cloned().flatten()};
+                    (kind,expression)
+                };
                 above.iter().map(|r|r.first()).ne(columns.iter().map(|c|c.first()))
+                    || above.iter().zip(&columns).any(|(p,c)|generation(p,1,2)!=generation(c,5,3))
             }
             None=>false,
         };

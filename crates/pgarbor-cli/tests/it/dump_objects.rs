@@ -92,3 +92,19 @@ fn a_reload_keeps_the_privileges_of_an_aggregate() {
         &["SELECT proname, proacl::text FROM pg_proc WHERE proname IN ('agg', 'sf') ORDER BY 1"],
     );
 }
+
+#[test]
+fn a_reload_keeps_the_generation_expression_of_a_partition() {
+    // PostgreSQL 18.6: a partition may have its own generation expression; the row inserted through the
+    // parent is stored as (2, 6) in the partition, where the parent's expression would give 4.
+    reloads_alike(
+        "CREATE TABLE gp(a int, g int GENERATED ALWAYS AS (a * 2) STORED) PARTITION BY RANGE (a); \
+         CREATE TABLE gc(a int, g int GENERATED ALWAYS AS (a * 3) STORED); \
+         ALTER TABLE gp ATTACH PARTITION gc FOR VALUES FROM (0) TO (10); \
+         INSERT INTO gp VALUES (2)",
+        &[
+            "SELECT tableoid::regclass::text, a, g FROM gp ORDER BY 1, 2",
+            "SELECT adrelid::regclass::text, pg_get_expr(adbin, adrelid) FROM pg_attrdef ORDER BY 1, 2",
+        ],
+    );
+}
