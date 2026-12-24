@@ -262,7 +262,11 @@ impl Search {
             } else {
                 None
             };
-            if matched.is_some() {
+            if let Some((_, swapped, _)) = matched {
+                // The condition reads its left side, which may not have done a semijoin that leaves out what it reads.
+                if left.meets(self.p.not_passed_on(if swapped { y } else { x })) {
+                    return Ok(None);
+                }
                 if found.is_some() {
                     return Ok(None);
                 }
@@ -1208,6 +1212,17 @@ impl Search {
             return Ok(None);
         }
         (by.exprs, by.ops) = (exprs, ops);
+        // A condition above may have been made for any other member of a key's class. Those of this side are equal to
+        // the key in every row, so they stay in the output.
+        let side = self.rels[rel].relids;
+        let side = side.minus(self.p.not_passed_on(side));
+        for class in classes {
+            for m in &self.p.classes.get(class).members {
+                if !m.constant && !m.relids.is_empty() && m.relids.within(side) && !by.exprs.contains(&m.expr) && !by.same.contains(&m.expr) {
+                    by.same.push(m.expr.clone());
+                }
+            }
+        }
         let mut plain = Vec::with_capacity(by.exprs.len());
         for e in &by.exprs {
             plain.push(self.p.plain(e)?);

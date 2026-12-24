@@ -54,7 +54,8 @@ impl Problem {
             ExprKind::Column(c) => named.iter().position(|n| *n == (super::relids::NullSets::entry(c.rt_index), c.attnum)).unwrap_or(named.len()),
             _ => named.len(),
         };
-        let fitting = class.members.iter().filter(|m| m.relids.within(relids) && !m.relids.is_empty());
+        let gone = self.not_passed_on(relids);
+        let fitting = class.members.iter().filter(|m| m.relids.within(relids) && !m.relids.meets(gone) && !m.relids.is_empty());
         let member = fitting.min_by_key(|m| place(&m.expr)).ok_or_else(|| PgError::internal("could not find pathkey item to sort"))?;
         let expr = crate::join::sort_key(&self.plain(&member.expr)?, class.collation);
         self.spec(st, key, expr, member.ty, class.collation)
