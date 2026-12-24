@@ -546,6 +546,9 @@ impl<'a> CatalogTxn<'a> {
             Ok(())
         })?;
         let idx = (attnum - 1) as usize;
+        if !column.fdw_options.is_empty() {
+            self.set_added_column_options(table, attnum, &column.fdw_options)?;
+        }
 
         if !composite {
             // serial: sequence + nextval default.

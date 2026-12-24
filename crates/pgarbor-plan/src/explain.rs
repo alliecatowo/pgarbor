@@ -151,6 +151,9 @@ impl ColumnNamer for PlanColumnNamer {
             return None;
         }
         let (alias, cols) = self.ranges.get((col.rt_index as usize).checked_sub(1)?)?;
+        if alias == "*MERGE ACTION*" {
+            return Some("MERGE_ACTION()".to_string());
+        }
         let name = pgarbor_types::text::format::quote_identifier(cols.get(col.attnum as usize - 1)?).ok()?;
         if self.qualify {
             Some(format!("{}.{}", pgarbor_types::text::format::quote_identifier(alias).ok()?, name))
