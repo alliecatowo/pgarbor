@@ -186,6 +186,9 @@ pub struct PlannerState<'a> {
     pub converted: Vec<(u32, BoundExpr, BoundExpr)>,
     /// Sub-links planned before their node is made, so that a path can be costed with them: level, as written, planned.
     pub(crate) preplanned: Vec<(u32, BoundExpr, BoundExpr)>,
+    /// Set while a row comparison with a sub-select is planned: the sub-plan its fields read, once one of them
+    /// has been planned.
+    pub(crate) row_shared: Option<Option<(std::sync::Arc<pgarbor_sql::ir::BoundQuery>, pgarbor_sql::ir::SubPlanRef)>>,
     pub(crate) planning_ahead: bool,
     /// CTEs of the WITH lists being planned whose bodies read outer columns, with those columns as the level that owns
     /// the list names them (`cte::unregister_ctes` hands them to `BindCtes`).
@@ -254,6 +257,9 @@ pub struct PlannerState<'a> {
     pub row_secured: bool,
     /// Levels of the sub-selects that PostgreSQL makes part of the query around them. Only for EXPLAIN.
     pub merged_levels: std::collections::HashSet<u32>,
+    /// Levels of the inputs of set operations, each with whether it is one relation without conditions, which
+    /// PostgreSQL makes a member of the `UNION ALL` itself (`is_safe_append_member`).
+    pub(crate) setop_inputs: std::collections::HashMap<u32, bool>,
     /// `(level, rt_index)` of the views whose conditions must not mix with those of the query around them.
     pub barrier_scans: std::collections::HashSet<(u32, u32)>,
     /// What the columns of the sub-selects in FROM are called that EXPLAIN shows no node for.
@@ -281,6 +287,7 @@ impl<'a> PlannerState<'a> {
             cte_binds: Vec::new(),
             converted: Vec::new(),
             preplanned: Vec::new(),
+            row_shared: None,
             planning_ahead: false,
             wanted: None,
             orders_rows: false,
@@ -313,6 +320,7 @@ impl<'a> PlannerState<'a> {
             named_columns: Default::default(),
             row_secured: false,
             merged_levels: Default::default(),
+            setop_inputs: Default::default(),
             barrier_scans: Default::default(),
             scan_terms: Default::default(),
             dml_rows: Default::default(),

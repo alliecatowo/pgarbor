@@ -270,6 +270,7 @@ fn label_of(node: &PlanNode, verbose: bool) -> Result<String> {
             // The CTE name lives in `Plan::ctes`, which a node label cannot reach (see contract_breaks).
             return Err(PgError::unimplemented("PLN-15", "EXPLAIN of a CTE scan (CTE name not available to the label)"));
         }
+        NodeKind::Filter(f) if f.gate => "Result".to_string(),
         NodeKind::Filter(f) => label_of(&f.input, verbose)?,
         NodeKind::Project(p) => match &p.shown {
             Some(ShownProject::Subquery { alias }) => format!("Subquery Scan on {}", quote_identifier(alias)?),
@@ -929,9 +930,9 @@ fn all_of(st: &PlannerState<'_>, conds: &[(BoundExpr, u32)], sc: Scope<'_>) -> R
 
 /// True when PostgreSQL's flat range table holds more than one entry: the members of an inheritance tree have one each.
 fn multi_relation(st: &PlannerState<'_>) -> bool {
-    // PG's range table holds a FROM (VALUES ...) twice: as a subquery and as the values inside it.
-    let entries = |names: &[(String, Vec<String>)]| names.iter().map(|(name, _)| if name == "*VALUES*" { 2 } else { 1 }).sum::<usize>();
-    st.range_names.iter().map(|names| entries(names)).sum::<usize>() > 1 || !st.inherit_scans.is_empty()
+    // PostgreSQL reads a VALUES list in FROM as a sub-query, so its range table has an entry for each of the two.
+    st.range_names.iter().flatten().map(|(alias, _)| 1 + usize::from(alias == "*VALUES*")).sum::<usize>() > 1
+        || !st.inherit_scans.is_empty()
 }
 
 /// Every expression a node owns (not its children's), used to find the sub-plans it references.
@@ -1264,7 +1265,7 @@ fn ann(
     pgarbor_common::stack::check()?;
     let drops_junk = drops_junk(node);
     let given = match &mut node.kind {
-        NodeKind::Filter(f) => {
+        NodeKind::Filter(f) if !f.gate => {
             pend.filters.push((f.predicate.clone(), terms_level(&f.input)));
             ann(st, &mut f.input, pend, outer, visited)?
         }
@@ -1644,6 +1645,12 @@ fn node_props(
         props.push(Prop { key: INNER_UNIQUE.to_string(), value: PropValue::Bool(unique) });
     }
     match &node.kind {
+        NodeKind::Filter(f) if f.gate => {
+            if let Some(text) = all_of(st, &[(f.predicate.clone(), level)], sc_up)? {
+                props.push(prop_text("One-Time Filter", text));
+            }
+            push_filter(st, &mut props, "Filter", None, &pend_var, sc_up)?;
+        }
         NodeKind::Result(r) => {
             let once: Vec<(BoundExpr, u32)> = r.one_time_filter.iter().map(|f| (f.clone(), level)).chain(pend_const).collect();
             if let Some(text) = all_of(st, &once, sc_up)? {
@@ -1800,7 +1807,11 @@ fn node_props(
                         Some(e) => e,
                         None => return Err(PgError::new(SqlState::INTERNAL_ERROR, "could not deparse variable")),
                     };
-                    items.push(render_one(st, e, sc_keys)?);
+                    // A constant stays one above a scan or an inheritance tree (PG `fix_upper_expr`). Above the
+                    // members of a set operation it is a column of theirs, shown in parentheses like any other.
+                    let constant = matches!(e.kind, ExprKind::Const(_))
+                        && !matches!(&d.input.kind, NodeKind::Append(a) if a.rels.is_empty());
+                    items.push(if constant { render_one(st, e, sc_keys)? } else { key_text(st, e, sc_keys)? });
                 }
                 if !items.is_empty() {
                     props.push(prop_list("Group Key", items));
@@ -1986,7 +1997,8 @@ pub fn explain_plan(
 pub fn is_shown(kind: &NodeKind) -> bool {
     match kind {
         NodeKind::Project(p) => p.shown.is_some(),
-        NodeKind::Filter(_) | NodeKind::BindCtes(_) => false,
+        NodeKind::Filter(f) => f.gate,
+        NodeKind::BindCtes(_) => false,
         _ => true,
     }
 }
@@ -2152,7 +2164,7 @@ mod tests {
 
     #[test]
     fn filter_label_is_the_child_label() {
-        let filter = FilterNode { input: seq("t", "t"), predicate: BoundExpr::bool_const(true) };
+        let filter = FilterNode { input: seq("t", "t"), predicate: BoundExpr::bool_const(true), gate: false };
         let node = PlanNode::new(NodeKind::Filter(Box::new(filter)), Vec::new());
         assert_eq!(node_label(&node, false).unwrap(), "Seq Scan on t");
     }

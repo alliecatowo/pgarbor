@@ -20,7 +20,7 @@
 //! Output order follows the left input (first occurrence order). Output row = left row layout.
 //! `rescan(params)` restarts both children and clears state.
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_plan::explain_fmt::ScanCounters;
@@ -78,8 +78,10 @@ struct DistinctOp {
     hashed: bool,
     input: Box<dyn RowSource>,
     key: KeySpec,
-    /// Hashed mode: keys already emitted.
+    /// Hashed mode: keys already met.
     seen: HashSet<Vec<u8>>,
+    /// Hashed mode: the first row of each group, once all the input has been read.
+    groups: Option<VecDeque<Row>>,
     /// Sorted mode: key of the previous input row.
     last: Option<Vec<u8>>,
     /// Sorted mode over a type whose keys do not tell which values are equal (cube) or anonymous
@@ -106,8 +108,9 @@ impl DistinctOp {
     }
 }
 
-impl RowSource for DistinctOp {
-    fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
+impl DistinctOp {
+    /// The next input row that starts a group.
+    fn fresh(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
         loop {
             let row = match self.input.next(ex)? {
                 Some(r) => r,
@@ -145,9 +148,29 @@ impl RowSource for DistinctOp {
         }
     }
 
+}
+
+impl RowSource for DistinctOp {
+    fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
+        // A hash table is filled before the first group comes out, as PG's HashAggregate does, so that an error from
+        // a later row is raised under LIMIT too. Without keys there is one group, and PG stops at its first row.
+        if !self.hashed || self.key.slots.is_empty() {
+            return self.fresh(ex);
+        }
+        if self.groups.is_none() {
+            let mut groups = VecDeque::new();
+            while let Some(row) = self.fresh(ex)? {
+                groups.push_back(row);
+            }
+            self.groups = Some(groups);
+        }
+        Ok(self.groups.as_mut().and_then(VecDeque::pop_front))
+    }
+
     fn rescan(&mut self, ex: &mut Executor, params: &[Datum]) -> Result<()> {
         self.input.rescan(ex, params)?;
         self.seen.clear();
+        self.groups = None;
         self.last = None;
         self.emitted = None;
         if let Some(memory) = &mut self.memory {
@@ -355,6 +378,7 @@ pub fn build_distinct(node: &PlanNode, n: &DistinctNode, b: &mut BuildCtx) -> Re
         input,
         key: KeySpec { types, collations: n.collations.clone(), slots },
         seen: HashSet::new(),
+        groups: None,
         last: None,
         emitted: None,
         by_comparison: None,
@@ -465,6 +489,7 @@ mod tests {
             input: Box::new(VecSource { rows: input, pos: 0 }),
             key: key1(),
             seen: HashSet::new(),
+            groups: None,
             last: None,
             emitted: None,
             by_comparison: None,

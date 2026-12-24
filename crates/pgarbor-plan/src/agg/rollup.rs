@@ -243,19 +243,19 @@ impl Planning<'_> {
         let mut disabled = below.disabled;
         let nothing = Cost { startup: 0.0, total: 0.0 };
         let (mut rows, mut groups_in_all, mut first_sorted) = (0.0, 0.0, true);
+        let mixed = way.rollups.iter().any(|(_, hashed)| !*hashed);
         for (at, (chain, hashed)) in way.rollups.iter().enumerate() {
             let groups: f64 = chain.groups.iter().sum();
             let width = chain.keys.len();
             let from = if at == 0 { below.cost } else { nothing };
             let step = if *hashed {
                 disabled += u32::from(!st.ctx.options.enable_hashagg);
-                from.hashed(self.input_rows, groups, width, self.work).spilled(
-                    self.input_rows,
-                    below.width,
-                    groups,
-                    self.a.aggrefs.len(),
-                    st.ctx.options.hash_mem,
-                )
+                let mut step = from.hashed(self.input_rows, groups, width, self.work);
+                // A MixedAggregate hands out its sorted groups as its input comes (PG costs AGG_MIXED so).
+                if at == 0 && mixed {
+                    step.startup = from.startup;
+                }
+                step.spilled(self.input_rows, below.width, groups, self.a.aggrefs.len(), st.ctx.options.hash_mem)
             } else if at == 0 || first_sorted {
                 from.grouped(self.input_rows, groups, width, self.work, !self.a.aggrefs.is_empty())
             } else {
@@ -324,6 +324,8 @@ impl Planning<'_> {
 
         let input = crate::upper::paths(st, &self.a.input, goal.ordered(first_keys.clone(), true))?;
         self.input_rows = input.cheapest()?.rows.max(1.0);
+        // A key the input's conditions make constant, or equal to one before it, needs no sorting.
+        let first_keys = input.equal.needed(&first_keys);
         for set in self.a.grouping_sets.iter().flatten() {
             let exprs: Vec<BoundExpr> = set.iter().filter_map(|&i| self.a.group_exprs.get(i).cloned()).collect();
             let groups =
@@ -348,19 +350,25 @@ impl Planning<'_> {
                     continue;
                 }
                 // Hash the sets of as many of the further rollups as have room.
-                let all: f64 = chains.iter().filter(|c| c.hashable).flat_map(|c| &c.groups).sum();
-                let room = budget - self.table_bytes(sorted.width, all);
+                // What the sets that no sort can serve need comes off first.
+                let fixed: f64 = unsorted.iter().flat_map(|(c, _)| &c.groups).sum();
+                let room = budget - self.table_bytes(sorted.width, fixed);
+                // The sizes are counted in twentieths of the room per rollup, rounded down, as PostgreSQL packs them.
+                let scale = (room / (20.0 * chains.len() as f64)).max(1.0);
                 let weights: Vec<(usize, f64)> = chains
                     .iter()
                     .enumerate()
                     .skip(1)
                     .filter(|(_, c)| c.hashable)
-                    .map(|(i, c)| (i, self.table_bytes(sorted.width, c.groups.iter().sum())))
+                    .map(|(i, c)| (i, (self.table_bytes(sorted.width, c.groups.iter().sum()) / scale).floor()))
                     .collect();
-                let chosen = if room > 0.0 { lightest(&weights, room) } else { Vec::new() };
+                let chosen = if room > 0.0 && chains.len() > 1 { lightest(&weights, (room / scale).floor()) } else { Vec::new() };
                 if chosen.is_empty() && unsortable.is_empty() {
                     continue;
                 }
+                // Each table goes in front, so they print in the reverse of the order of their rollups.
+                let mut chosen = chosen;
+                chosen.sort_unstable();
                 let mut rollups = unsorted.clone();
                 for &i in &chosen {
                     for set in chains.get(i).into_iter().flat_map(|c| &c.sets) {

@@ -105,6 +105,12 @@ fn per_pair(filter: f64) -> f64 {
 /// A nested loop. `filter` counts the operators evaluated for each pair of rows. `searched` if the inner side finds the
 /// partners of an outer row by all the conditions.
 pub(crate) fn nested(outer: Input, inner: Input, pairs: Pairs, filter: f64, searched: bool) -> Cost {
+    // PG `initial_cost_nestloop`: a relation known to give no rows still counts as one here.
+    let one = |mut side: Input| {
+        side.rows = if side.rows <= 0.0 { 1.0 } else { side.rows };
+        side
+    };
+    let (outer, inner) = (one(outer), one(inner));
     let startup = outer.cost.startup + inner.cost.startup;
     let mut run = outer.run() + (outer.rows - 1.0).max(0.0) * inner.again.startup;
     let (first, again) = (inner.run(), inner.again.total - inner.again.startup);
