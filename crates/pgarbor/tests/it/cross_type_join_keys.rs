@@ -35,3 +35,18 @@ fn a_side_that_gives_no_rows_is_still_hashed() {
     let StatementResult::Rows { rows, .. } = &out.last().expect("a statement").result else { panic!("expected rows") };
     assert_eq!(rows[0][0], Datum::Text("Hash Left Join".into()), "{rows:?}");
 }
+
+/// PostgreSQL does not look into a sub-plan when it asks whether a join condition is volatile, so it can be hashed.
+#[test]
+fn a_condition_with_a_correlated_sub_select_is_hashed() {
+    let db = Database::in_memory().expect("create");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    s.simple_query(
+        "CREATE TABLE a(x int); CREATE TABLE b(x int); INSERT INTO a SELECT generate_series(1, 100); \
+         INSERT INTO b SELECT generate_series(1, 100); ANALYZE a; ANALYZE b; SET enable_nestloop = off; SET enable_mergejoin = off",
+    )
+    .expect("setup");
+    let out = s.simple_query("EXPLAIN (COSTS OFF) SELECT * FROM a, b WHERE a.x = (SELECT b.x)").expect("explain");
+    let StatementResult::Rows { rows, .. } = &out.last().expect("a statement").result else { panic!("expected rows") };
+    assert_eq!(rows[0][0], Datum::Text("Hash Join".into()), "{rows:?}");
+}

@@ -775,7 +775,8 @@ impl Problem {
             clause.joins = !left.is_empty() && !right.is_empty() && !left.meets(right);
             (clause.left, clause.right) = (left, right);
             if let ExprKind::Op(o) = &clause.expr.kind {
-                let volatile = is_volatile(&clause.expr);
+                // PG `check_hashjoinable`: what a sub-plan runs is not looked into.
+                let volatile = clause.expr.is_volatile_around_sublinks();
                 if let Some(facts) = self.ops.facts(st, o.op.op).filter(|_| !volatile) {
                     clause.families = facts.families.clone();
                     clause.hashes = facts.hashes && clause.joins;
