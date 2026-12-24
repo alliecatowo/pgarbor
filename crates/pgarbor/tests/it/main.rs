@@ -1,5 +1,6 @@
 //! One test binary for this crate: each linked binary costs about 60 MB. Add new tests as a module here.
 
+mod group_key_unique_index;
 mod pushdown_below_windows;
 mod set_operation_column_names;
 mod sorted_group_key_text;
@@ -22,6 +23,7 @@ mod subscription_stats_reset;
 mod indeterminate_collation_hashing;
 mod infinite_series_estimate;
 mod review_187;
+mod explain_subplan_under_limit;
 mod composite_sort_with_cast;
 mod foreign_key_cast_rights;
 mod inherited_update_result;
@@ -57,6 +59,7 @@ mod snapshot_review_204;
 mod function_scan_rescan;
 mod aggregate_input_order;
 mod alter_type_merges_check;
+mod alter_column_type_dependents;
 mod cascade_statement_trigger_tables;
 mod returning_routed_system;
 mod semijoin_param_path;

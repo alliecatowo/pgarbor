@@ -218,6 +218,7 @@ pub(super) fn like_objects(b: &Binder, src: &LikeSource, scope: &[(String, TypeI
                 kinds: s.kinds.clone(),
                 columns: column_names(rel, &s.keys),
                 exprs,
+                expr_types: s.expr_types.clone(),
             };
             let comment = if src.options.comments {
                 comment_of(b, ObjectAddress::new(ObjClass::Statistic, s.oid))
