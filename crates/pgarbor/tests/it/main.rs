@@ -17,6 +17,7 @@ mod network_index;
 mod predefined_data_roles;
 mod plan_costs;
 mod range_support;
+mod check_constraint_datestyle;
 mod locking_clauses;
 mod locking_clause_errors;
 mod load_library;
