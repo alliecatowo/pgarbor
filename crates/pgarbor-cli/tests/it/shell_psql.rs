@@ -292,6 +292,35 @@ fn a_failed_connect_given_to_c_exits_one() {
     }
 }
 
+/// At a prompt psql ends an included file whose `\c` fails, and is left without a connection.
+#[cfg(unix)]
+#[test]
+fn a_failed_connect_in_an_included_file_leaves_the_prompt_without_a_connection() {
+    use std::io::Write;
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let (mut main, mut side) = (0, 0);
+    // SAFETY: openpty writes two new descriptors, which are owned from here on.
+    let (main, side) = unsafe {
+        use std::ptr::null_mut;
+        assert_eq!(libc::openpty(&mut main, &mut side, null_mut(), null_mut(), null_mut()), 0);
+        (OwnedFd::from_raw_fd(main), OwnedFd::from_raw_fd(side))
+    };
+    let c = Cli::new();
+    c.init();
+    let inner = c.dir.path().join("inner.sql");
+    std::fs::write(&inner, "\\c no_such_branch\nselect 42 as ran_after;\n").unwrap();
+    let outer = c.dir.path().join("outer.sql");
+    std::fs::write(&outer, format!("\\i {}\nselect 43 as ran_after;\n", path(&inner))).unwrap();
+    let mut keys = std::fs::File::from(main);
+    write!(keys, "\\i {}\nselect 1 as still;\n\\dt\n\\c main\n\\echo end\n\\q\n", path(&outer)).unwrap();
+    let out = c.command().env("TERM", "dumb").env("HOME", c.dir.path()).stdin(side)
+        .args(["shell", path(&c.db)]).output().unwrap();
+    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert_eq!((out.status.code(), stdout.as_ref()), (Some(0), "end\n"), "{stderr}");
+    assert_eq!(stderr.matches("You are currently not connected to a database.").count(), 2, "{stderr}");
+    assert!(stderr.contains("No database connection exists to re-use parameters from"), "{stderr}");
+}
+
 #[test]
 fn a_failed_connect_inside_an_open_if_keeps_its_exit_status() {
     let (code, _, err) = shell("\\if true\n\\c no_such_branch\n\\endif\n");

@@ -90,7 +90,14 @@ fn run_startup(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSetting
         }
     };
     match sql_script::split_script(&text) {
-        Ok(items) => process_items(ctx, session, settings, branch, items),
+        Ok(items) => {
+            // A startup file is a file like any other: a failed `\c` ends it, not the shell.
+            settings.include_depth += 1;
+            let quit = process_items(ctx, session, settings, branch, items);
+            settings.include_depth -= 1;
+            settings.connect_failed = false;
+            quit
+        }
         Err(e) => {
             e.render(ctx);
             Ok(false)
@@ -330,6 +337,11 @@ pub(crate) fn timing_line(ms: f64) -> String {
 
 /// Runs one statement and prints what it returned.
 fn run_statement(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, item: &ScriptItem, query: &str) -> CliResult<()> {
+    if settings.disconnected {
+        writeln!(ctx.err, "{}", shell_meta::NOT_CONNECTED).map_err(CliError::from)?;
+        ctx.failed = true;
+        return Ok(());
+    }
     let start = Instant::now();
     let copy = crate::copy_io::install(session, item);
     let text = shell_meta::interpolate(query, &settings.variables);
@@ -364,7 +376,11 @@ fn interactive_loop(ctx: &mut Ctx, session: &mut Session, database: &str, branch
     let mut line = String::new();
     loop {
         let superuser = session.setting("is_superuser").map(|s| s != "off").unwrap_or(true);
-        let prompt = prompt(splitter.state(), database, &session.branch_name(), session.txn_status(), superuser);
+        let prompt = if settings.disconnected {
+            DISCONNECTED_PROMPT.to_owned()
+        } else {
+            prompt(splitter.state(), database, &session.branch_name(), session.txn_status(), superuser)
+        };
         write!(ctx.err, "{prompt}").map_err(CliError::from)?;
         ctx.err.flush().map_err(CliError::from)?;
         line.clear();
@@ -410,7 +426,11 @@ fn edit_loop(ctx: &mut Ctx, session: &mut Session, database: &str, branch: &str,
             helper.update(names.clone(), splitter.state(), entry.clone());
         }
         let superuser = session.setting("is_superuser").map(|s| s != "off").unwrap_or(true);
-        let prompt = prompt_styled(splitter.state(), database, &session.branch_name(), session.txn_status(), superuser, ctx.color_out);
+        let prompt = if settings.disconnected {
+            DISCONNECTED_PROMPT.to_owned()
+        } else {
+            prompt_styled(splitter.state(), database, &session.branch_name(), session.txn_status(), superuser, ctx.color_out)
+        };
         let mut line: String = match editor.readline(prompt.as_str()) {
             Ok(line) => line,
             Err(ReadlineError::Interrupted) => {
@@ -488,11 +508,18 @@ pub(crate) fn process_items(ctx: &mut Ctx, session: &mut Session, settings: &mut
         }
         // Not a `\q`: the caller sees the flag and ends its script with the status of the failure.
         if settings.connect_failed {
-            break;
+            // At a prompt the failed script has ended, and what was typed after it goes on.
+            if !settings.interactive || settings.reads_a_file() {
+                break;
+            }
+            settings.connect_failed = false;
         }
     }
     Ok(false)
 }
+
+/// psql's default prompt without a connection.
+const DISCONNECTED_PROMPT: &str = "!?> ";
 
 fn prompt(state: SplitState, database: &str, branch: &str, txn_status: TxnStatus, superuser: bool) -> String {
     prompt_styled(state, database, branch, txn_status, superuser, false)
