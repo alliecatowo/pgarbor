@@ -106,6 +106,11 @@ fn pull(q: &BoundExpr, rels: &[u32], sel: &mut BoundSelect, beside: &mut Vec<Pul
     }
     let exists = link.kind == SubLinkKind::Exists;
     let Some(sub) = simple(&link.subquery, exists) else { return Ok(None) };
+    // `IN` keeps the sort of its sub-query, which runs what is volatile in it. A hashed sub-plan runs it once, as the
+    // join of PostgreSQL does; only equalities are hashed.
+    if !exists && link.ops.iter().all(|op| op.name == "=") && any_volatile(sub.target_list.iter().filter(|t| t.junk).map(|t| &t.expr))? {
+        return Ok(None);
+    }
     let mut tests = Vec::new();
     if !exists {
         let Some(found) = equalities(link, sub) else { return Ok(None) };
