@@ -33,14 +33,19 @@ pub(crate) fn remove_useless_joins(st: &mut PlannerState, plan: &mut LogicalPlan
 /// other tables are gone only now.
 fn only_the_contradiction(st: &PlannerState, plan: &mut LogicalPlan) {
     let LogicalNode::Filter(filter) = &mut plan.node else { return };
+    let Some(never) = filter.quals.iter().find(|q| q.is_false_const()).cloned() else { return };
     let level = filter.input.level;
     let LogicalNode::Scan(scan) = &mut filter.input.node else { return };
-    if st.is_inherit_scan(level, scan.rt_index) {
+    if !st.is_inherit_scan(level, scan.rt_index) {
+        scan.quals.clear();
+        filter.quals = vec![never];
         return;
     }
-    if let Some(never) = filter.quals.iter().find(|q| q.is_false_const()).cloned() {
-        filter.quals = vec![never];
-        scan.quals.clear();
+    // The conditions of a table with partitions or children stay, so that pruning leaves those out unplanned.
+    scan.quals.push(never);
+    filter.quals.retain(|q| !q.is_false_const());
+    if filter.quals.is_empty() {
+        *plan = filter.input.clone();
     }
 }
 

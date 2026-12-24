@@ -13,3 +13,17 @@ fn a_contradiction_stays_alone_over_the_table_that_is_left() {
     let plan: Vec<Datum> = rows(&mut s, sql).into_iter().flatten().collect();
     assert_eq!(plan, ["Result", "  One-Time Filter: false"].map(Datum::text));
 }
+
+/// A partitioned table shows the contradiction once, with or without a removed join.
+#[test]
+fn a_contradiction_over_a_partitioned_table_is_shown_once() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE parent (k int PRIMARY KEY) PARTITION BY RANGE (k);
+        CREATE TABLE parent_1 PARTITION OF parent FOR VALUES FROM (0) TO (10); CREATE TABLE child (k int PRIMARY KEY)");
+    for from in ["parent p", "parent p LEFT JOIN child c ON c.k = p.k"] {
+        let sql = format!("EXPLAIN (COSTS OFF) SELECT p.* FROM {from} WHERE p.k = 1 AND p.k = 2");
+        let plan: Vec<Datum> = rows(&mut s, &sql).into_iter().flatten().collect();
+        assert_eq!(plan, ["Result", "  One-Time Filter: false"].map(Datum::text), "{from}");
+    }
+}
