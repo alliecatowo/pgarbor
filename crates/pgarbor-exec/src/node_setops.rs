@@ -489,6 +489,7 @@ mod tests {
             input: Box::new(VecSource { rows: input, pos: 0 }),
             key: key1(),
             seen: HashSet::new(),
+            groups: None,
             last: None,
             emitted: None,
             by_comparison: None,
