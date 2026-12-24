@@ -35,6 +35,9 @@ pub struct CatalogEnv {
     committed: Option<CatalogSnapshot>,
     /// See [`CatalogEnv::with_transaction_catalog`].
     transaction_catalog: Option<CatalogSnapshot>,
+    /// The ids in flight when the transaction's snapshot was taken: the first id past the finished ones, and
+    /// those below it that still ran.
+    snapshot_xids: Option<(u64, Vec<u64>)>,
     changed_catalog: bool,
     /// Catalogs of other branches; `None` without a database behind the environment.
     branch_catalogs: Option<crate::branch_read::BranchCatalogsRef>,
@@ -150,6 +153,7 @@ impl CatalogEnv {
             pending: Default::default(),
             committed: None,
             transaction_catalog: None,
+            snapshot_xids: None,
             changed_catalog: false,
             branch_catalogs: None,
             record_shapes: Arc::default(),
@@ -281,6 +285,17 @@ impl CatalogEnv {
     pub fn with_committed(mut self, committed: Option<CatalogSnapshot>) -> CatalogEnv {
         self.committed = committed;
         self
+    }
+
+    /// The ids in flight at the transaction's snapshot, for [`CatalogEnv::snapshot_shows`].
+    pub fn with_snapshot_xids(mut self, xids: Option<(u64, Vec<u64>)>) -> CatalogEnv {
+        self.snapshot_xids = xids;
+        self
+    }
+
+    /// Whether the transaction's snapshot shows what `xid` wrote, once it committed.
+    pub fn snapshot_shows(&self, xid: u64) -> bool {
+        self.snapshot_xids.as_ref().is_none_or(|(xmax, running)| xid < *xmax && !running.contains(&xid))
     }
 
     /// Same env for a transaction whose snapshot is older than the catalog it looks names up in: `catalog` is

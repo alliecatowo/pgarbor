@@ -374,8 +374,8 @@ impl CatalogSnapshot {
     pub fn type_obj(&self, oid: Oid) -> Option<&TypeObj> {
         self.inner.data.types.get(&oid)
     }
-    /// The enum labels that got another name between `then` and this catalog, as (type, old name, new name). A name
-    /// that another label of the type has now is left out: it does not tell which one a stored value means.
+    /// The enum labels that got another name between `then` and this catalog, as (type, old name, new name), for
+    /// values stored as `then` had them. A name may be among both the old and the new ones.
     pub fn labels_renamed_since(&self, then: &CatalogSnapshot) -> Vec<(Oid, String, String)> {
         let mut out = Vec::new();
         for (oid, before) in &then.inner.data.types {
@@ -384,8 +384,8 @@ impl CatalogSnapshot {
             else {
                 continue;
             };
-            for old in before.iter().filter(|old| now.iter().all(|l| l.label != old.label)) {
-                if let Some(new) = now.iter().find(|l| l.oid == old.oid) {
+            for old in before {
+                if let Some(new) = now.iter().find(|l| l.oid == old.oid && l.label != old.label) {
                     out.push((*oid, old.label.clone(), new.label.clone()));
                 }
             }

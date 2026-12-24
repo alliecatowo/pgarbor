@@ -86,14 +86,16 @@ pub fn encode_row(td: &TableDesc, row: &[Datum]) -> Result<Vec<u8>> {
 /// rows shorter than `ncols()` get the column `missing` value for every slot they lack (only for
 /// slots that are needed, when a mask is given). Dropped slots are always `Null`.
 pub fn decode_row(td: &TableDesc, bytes: &[u8], needed: Option<&[bool]>) -> Result<Vec<Datum>> {
-    decode_tuple(td, RowHeader::content(bytes)?, needed)
+    // The row id only fills in the header of a row stored without one.
+    let (header, tuple) = RowHeader::split(0, bytes)?;
+    decode_tuple(td, &header, tuple, needed)
 }
 
 /// [`decode_row`] of the bytes after the version header.
-fn decode_tuple(td: &TableDesc, bytes: &[u8], needed: Option<&[bool]>) -> Result<Vec<Datum>> {
+fn decode_tuple(td: &TableDesc, header: &RowHeader, bytes: &[u8], needed: Option<&[bool]>) -> Result<Vec<Datum>> {
     let mut row = stored_values(td, bytes, needed)?;
     if let Some(renamed) = &td.renamed_labels {
-        renamed.apply(td, &mut row)?;
+        renamed.apply(td, header.xmin, &mut row)?;
     }
     Ok(row)
 }
@@ -230,7 +232,7 @@ pub fn get_row_for_query(ex: &mut Executor, td: &TableDesc, rowid: u64) -> Resul
     };
     let Some(value) = value else { return Ok(None) };
     let (header, tuple) = RowHeader::split(rowid, &value)?;
-    Ok(Some((header, decode_tuple(td, tuple, None)?)))
+    Ok(Some((header, decode_tuple(td, &header, tuple, None)?)))
 }
 
 /// Whether a command nested in the running query (a trigger's or a volatile function's) wrote the row
@@ -418,7 +420,7 @@ pub fn renumber_rows(ex: &mut Executor, relid: Oid) -> Result<()> {
                 Some(td) => td,
                 None => crate::tabledesc::build_table_desc(ex.se(), relid)?,
             };
-            let values = toast::moved_values(ex, &td, &decode_tuple(&td, tuple, None)?, tuple.len(), RowHeader::long_values(&value)?)?;
+            let values = toast::moved_values(ex, &td, &decode_tuple(&td, &old, tuple, None)?, tuple.len(), RowHeader::long_values(&value)?)?;
             described = Some(td);
             values
         };
@@ -511,7 +513,7 @@ fn classify(ex: &mut Executor, td: &TableDesc, rowid: u64, read: LatestRead) -> 
         LatestRead::Locked { value: None, .. } => Ok(RowLock::Gone),
         LatestRead::Locked { value: Some(bytes), changed } => {
             let (header, tuple) = RowHeader::split(rowid, &bytes)?;
-            let row = decode_tuple(td, tuple, None)?;
+            let row = decode_tuple(td, &header, tuple, None)?;
             ex.rt.versions.locked(td.oid, rowid, header);
             if changed {
                 Ok(RowLock::Changed(row))
@@ -565,11 +567,11 @@ fn lock_row_key_share(ex: &mut Executor, td: &TableDesc, rowid: u64, policy: Wai
     if let Some(bytes) = &latest {
         let (header, tuple) = RowHeader::split(rowid, bytes)?;
         ex.rt.versions.locked(td.oid, rowid, header);
-        let row = decode_tuple(td, tuple, None)?;
+        let row = decode_tuple(td, &header, tuple, None)?;
         // A row this transaction changed itself has its own rules, and they are the callers'.
         let read = read.filter(|(version, _)| *version != header && !ex.cx.txn.is_own_xid(header.xmin));
         if let Some((version, tuple)) = read {
-            let old = decode_tuple(td, tuple, None)?;
+            let old = decode_tuple(td, &version, tuple, None)?;
             // The version read, and those between it and the newest one.
             let key_kept = ex.cx.txn.version_replaced(td.oid, &version).is_none_or(|r| r.key_kept)
                 && !ex.cx.txn.rekeyed_since_snapshot(td.oid, rowid);
@@ -800,7 +802,7 @@ impl HeapCursor {
         }
         let Some(row) = self.next_stored(ex)? else { return Ok(None) };
         self.long_values = row.long_values()?;
-        let values = decode_tuple(td, row.tuple(), needed)?;
+        let values = decode_tuple(td, &row.version, row.tuple(), needed)?;
         Ok(Some((row.rowid, row.version, values)))
     }
 
