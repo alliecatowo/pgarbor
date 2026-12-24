@@ -356,7 +356,6 @@ const UNSUPPORTED_HEADS: &[(&[&str], &str)] = &[
     (&["DROP", "SUBSCRIPTION"], "DROP SUBSCRIPTION"),
     (&["DROP", "CONVERSION"], "DROP CONVERSION"),
     (&["DROP", "AGGREGATE"], "DROP AGGREGATE"),
-    (&["IMPORT", "FOREIGN", "SCHEMA"], "IMPORT FOREIGN SCHEMA"),
 ];
 
 /// Upper-cased unquoted words of the chunk's first significant tokens (`(` for itself, `""` for any other token),
@@ -3250,6 +3249,25 @@ mod tests {
     fn run(sql: &str) -> Result<ExtraStatement> {
         let src = SourceMap::new(sql);
         parse_extra(lex(sql), &src)
+    }
+
+    #[test]
+    fn import_foreign_schema_parses_its_filter_and_options() {
+        use crate::ext_stmt::{ExtStmt, ForeignStmt, ImportLimit};
+        let ExtraStatement::Ext(ExtStmt::Foreign(ForeignStmt::ImportSchema { limit, local_schema, options, .. })) =
+            ok("IMPORT FOREIGN SCHEMA s1 EXCEPT (t1, t2) FROM SERVER s9 INTO public OPTIONS (option1 'value1')")
+        else {
+            panic!("IMPORT FOREIGN SCHEMA is not parsed as a foreign statement");
+        };
+        assert_eq!(limit, ImportLimit::Except(vec![ident("t1"), ident("t2")]));
+        assert_eq!(local_schema, ident("public"));
+        assert_eq!(options.len(), 1);
+        let ExtraStatement::Ext(ExtStmt::Foreign(ForeignStmt::ImportSchema { limit, .. })) =
+            ok("IMPORT FOREIGN SCHEMA s1 FROM SERVER s9 INTO public")
+        else {
+            panic!("IMPORT FOREIGN SCHEMA is not parsed as a foreign statement");
+        };
+        assert_eq!(limit, ImportLimit::All);
     }
 
     #[test]

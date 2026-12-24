@@ -375,6 +375,48 @@ fn truncate_follows_keys_through_partitions() {
 }
 
 #[test]
+fn a_key_is_added_to_a_table_partitioned_over_several_levels() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TABLE r(id int PRIMARY KEY) PARTITION BY RANGE (id);
+        CREATE TABLE r1 PARTITION OF r FOR VALUES FROM (0) TO (20);
+        CREATE TABLE p(id int PRIMARY KEY, up int, ref int) PARTITION BY RANGE (id);
+        CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (10) TO (20) PARTITION BY RANGE (id);
+        CREATE TABLE p21 PARTITION OF p2 FOR VALUES FROM (10) TO (20);
+        INSERT INTO r VALUES (1);
+        INSERT INTO p VALUES (11, 11, 1), (12, 19, 5)");
+    let refused = |name: &str| format!("insert or update on table \"p21\" violates foreign key constraint \"{name}\"");
+    fails(s, "ALTER TABLE p ADD CONSTRAINT f FOREIGN KEY (ref) REFERENCES r", "23503", &refused("f"));
+    fails(s, "ALTER TABLE p ADD CONSTRAINT self FOREIGN KEY (up) REFERENCES p", "23503", &refused("self"));
+    execute(s, "UPDATE p SET up = 11, ref = 1;
+        ALTER TABLE p ADD CONSTRAINT f FOREIGN KEY (ref) REFERENCES r;
+        ALTER TABLE p ADD CONSTRAINT self FOREIGN KEY (up) REFERENCES p");
+}
+
+#[test]
+fn detach_checks_a_partitioned_tables_key_on_the_departing_partition() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TABLE c(id int PRIMARY KEY) PARTITION BY RANGE (id);
+        CREATE TABLE c1 PARTITION OF c FOR VALUES FROM (0) TO (10);
+        CREATE TABLE b(x int) PARTITION BY RANGE (x);
+        CREATE TABLE b0 PARTITION OF b FOR VALUES FROM (0) TO (100) PARTITION BY RANGE (x);
+        CREATE TABLE b00 PARTITION OF b0 FOR VALUES FROM (0) TO (100);
+        ALTER TABLE b ADD CONSTRAINT fk FOREIGN KEY (x) REFERENCES c1;
+        INSERT INTO c VALUES (1);
+        INSERT INTO b VALUES (1)");
+    let refused = "removing partition \"c1\" violates foreign key constraint \"fk\"";
+    for sql in ["ALTER TABLE c DETACH PARTITION c1", "ALTER TABLE c DETACH PARTITION c1 CONCURRENTLY"] {
+        let err = s.simple_query(sql).expect_err(sql);
+        assert_eq!((err.sqlstate.code(), err.message.as_str()), ("23503", refused), "{sql}");
+        assert_eq!(err.detail.as_deref(), Some("Key (x)=(1) is still referenced from table \"b0\"."), "{sql}");
+    }
+    execute(s, "DELETE FROM b; ALTER TABLE c DETACH PARTITION c1");
+}
+
+#[test]
 fn referenced_partitions_have_their_own_rows_and_triggers() {
     let db = Database::in_memory().unwrap();
     let mut s = session(&db, "main");

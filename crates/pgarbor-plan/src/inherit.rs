@@ -563,7 +563,7 @@ fn partition_order_of(
     let Some(rel) = snap.relation(parent.oid) else { return Ok(None) };
     let Some(key) = &rel.partition_key else { return Ok(None) };
     let bounds = st.partition_bounds(rel)?;
-    if !bounds.in_order(&tree.iter().map(|m| m.place).collect::<Vec<_>>()) {
+    if !bounds.by_type() || !bounds.in_order(&tree.iter().map(|m| m.place).collect::<Vec<_>>()) {
         return Ok(None);
     }
     let mut exprs = key.exprs.iter();

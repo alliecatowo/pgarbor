@@ -279,6 +279,8 @@ pub struct Txn {
     pub(crate) statements: u64,
     /// The statement (`statements`) that last wrote a catalog row.
     pub(crate) catalog_written_in: Option<u64>,
+    /// An object a statement named before it had to start again: the name and what it was then.
+    named_before_restart: Option<(String, u32)>,
     /// The running statement changes only objects that other catalog writers cannot touch.
     parallel_ddl: bool,
     pub(crate) overlay: Overlay,
@@ -424,6 +426,7 @@ impl Txn {
             pinned_snapshot: None,
             indexed_later: Default::default(),
             statements: 0,
+            named_before_restart: None,
             catalog_written_in: None,
             parallel_ddl: false,
             database_ops: Vec::new(),
@@ -982,6 +985,15 @@ impl Txn {
     /// `view` ([`Txn::snapshot_with_catalog`]) with what this transaction has written itself.
     pub fn with_own_writes<'a>(&'a self, view: &'a TxnSnapshot) -> OwnView<'a> {
         OwnView { view, overlay: &self.overlay }
+    }
+
+    /// Keep what `name` meant to a statement that is about to start again, or take it back.
+    pub fn set_named_before_restart(&mut self, named: Option<(String, u32)>) {
+        self.named_before_restart = named;
+    }
+
+    pub fn take_named_before_restart(&mut self) -> Option<(String, u32)> {
+        self.named_before_restart.take()
     }
 
     /// Whether rows or COPY data of the running statement have reached the client. It cannot be run again

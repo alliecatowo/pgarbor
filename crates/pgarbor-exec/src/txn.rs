@@ -110,6 +110,8 @@ pub trait ExecTxn: KvWrite {
     /// Rows with long values were written: builds that do not know their header must refuse the file.
     /// Nothing to do for a view that is not backed by a database file.
     fn note_long_values(&mut self) {}
+    /// A built-in operator family got a stored copy: builds that do not know such copies must refuse the file.
+    fn note_builtin_family_members(&mut self) {}
     /// Composite values with a version were written: builds that do not know them must refuse the file.
     fn note_composite_versions(&mut self) {}
     /// Isolation level of the transaction.
@@ -552,6 +554,11 @@ pub trait ExecTxn: KvWrite {
     fn set_output_left(&mut self, _left: bool) -> bool {
         false
     }
+    /// See `Txn::set_named_before_restart`.
+    fn set_named_before_restart(&mut self, _named: Option<(String, u32)>) {}
+    fn take_named_before_restart(&mut self) -> Option<(String, u32)> {
+        None
+    }
     /// See `Txn::writes_so_far`.
     fn writes_so_far(&self) -> u64 {
         0
@@ -971,6 +978,14 @@ macro_rules! read_methods {
 impl ExecTxn for TxnKv<'_> {
     read_methods!();
 
+    fn set_named_before_restart(&mut self, named: Option<(String, u32)>) {
+        self.txn_mut().set_named_before_restart(named)
+    }
+
+    fn take_named_before_restart(&mut self) -> Option<(String, u32)> {
+        self.txn_mut().take_named_before_restart()
+    }
+
     fn output_left(&self) -> bool {
         self.txn().output_left()
     }
@@ -995,6 +1010,9 @@ impl ExecTxn for TxnKv<'_> {
     }
     fn note_long_values(&mut self) {
         self.txn_mut().require_feature(pgarbor_core::FEATURE_LONG_VALUES);
+    }
+    fn note_builtin_family_members(&mut self) {
+        self.txn_mut().require_feature(pgarbor_core::FEATURE_BUILTIN_FAMILY_MEMBERS);
     }
     fn note_composite_versions(&mut self) {
         self.txn_mut().require_feature(pgarbor_core::FEATURE_COMPOSITE_VERSIONS);

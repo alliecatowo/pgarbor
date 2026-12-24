@@ -267,6 +267,12 @@ pub fn run_ddl<T>(
         let res = ddl.finish_statement(stamp)?;
         (value, res)
     };
+    let stored_builtin = |a: &ObjectAddress| {
+        a.class == ObjClass::OpFamily && a.oid < pgarbor_common::FIRST_NORMAL_OID && res.snapshot.user_opfamily(a.oid).is_some()
+    };
+    if res.outcome.written.iter().any(stored_builtin) {
+        cx.txn.note_builtin_family_members();
+    }
     if parallel {
         check_new_names(cx, &res.snapshot, &res.outcome.created)?;
     }
