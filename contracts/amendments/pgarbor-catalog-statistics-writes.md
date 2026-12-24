@@ -18,3 +18,4 @@ Planner statistics are written without the schema-change lock and are no change 
 
 Differences from PostgreSQL that remain: the sizes in `pg_class` roll back with the transaction (PostgreSQL
 updates them in place); a run of autovacuum is a commit of the branch, which moves its commit number.
+VACUUM still takes the schema lock to move `datfrozenxid` or to clear a sticky flag of `pg_class`.

@@ -129,3 +129,16 @@ fn analyze_is_no_difference_between_branches() {
     same(&mut session(&db, "child"), COLUMNS, "SELECT 1::int8");
     same(&mut main, COLUMNS, "SELECT 0::int8");
 }
+
+#[test]
+fn analyze_again_of_a_column_with_nan() {
+    let db = Database::in_memory().unwrap();
+    let mut a = session(&db, "main");
+    let a = &mut a;
+    execute(a, "CREATE TABLE y(a float8)");
+    execute(a, "INSERT INTO y VALUES ('NaN'), ('NaN'), (1), (2)");
+    execute(a, "ANALYZE y");
+    execute(a, "ANALYZE y");
+    execute(a, "VACUUM ANALYZE y");
+    same(a, SIZE, "SELECT 4::int8");
+}

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use pgarbor_catalog::model::{CatalogObject, RelationStats};
 use pgarbor_catalog::persist::{codec, stats};
-use pgarbor_common::{Oid, Result};
+use pgarbor_common::{KvRead, Oid, Result};
 
 use crate::context::ExecContext;
 use crate::ddl_driver::LatestCatalog;
@@ -15,9 +15,11 @@ fn latest(cx: &ExecContext, table: Oid) -> Result<Option<Arc<RelationStats>>> {
     stats::read_stats(&LatestCatalog { txn: &*cx.txn }, table)
 }
 
-/// Whether another session changed the statistics of `table` since the statement read the catalog.
+/// Whether another session changed the statistics of `table` since the statement's snapshot, which the caller
+/// cannot have seen before it held the lock. The bytes are compared: a histogram may hold NaN.
 pub(crate) fn moved_on(cx: &ExecContext, table: Oid) -> Result<bool> {
-    Ok(latest(cx, table)? != cx.se.env.snapshot().relation_stats(table).cloned())
+    let key = stats::stats_key(table);
+    Ok(LatestCatalog { txn: &*cx.txn }.get(&key)? != cx.txn.get(&key)?)
 }
 
 /// Change the statistics of `table`, creating the row when there is none.
