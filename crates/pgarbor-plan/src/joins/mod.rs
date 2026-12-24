@@ -84,7 +84,11 @@ pub(crate) fn paths(st: &mut PlannerState, lp: &LogicalPlan, goal: &Goal, equal:
 fn is_stored_table(st: &PlannerState, lp: &LogicalPlan) -> bool {
     match &lp.node {
         LogicalNode::Filter(f) => is_stored_table(st, &f.input),
-        LogicalNode::Scan(scan) => matches!(scan.source, ScanSource::Table { is_virtual: false, .. }) && !st.is_inherit_scan(lp.level, scan.rt_index),
+        LogicalNode::Scan(scan) => match &scan.source {
+            ScanSource::Table { is_virtual: false, .. } => !st.is_inherit_scan(lp.level, scan.rt_index),
+            ScanSource::Table { table, .. } => crate::system_index::scans_by_index(scan, table),
+            _ => false,
+        },
         _ => false,
     }
 }

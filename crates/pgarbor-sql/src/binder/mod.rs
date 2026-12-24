@@ -94,6 +94,7 @@ pub mod utility;
 pub mod utility_session;
 pub mod values;
 pub mod view_dml;
+mod virtual_wrap;
 pub mod window;
 
 pub use context::{BindContext, BindOutput, BindSession, Binder, BoundArg, ExprCtx};

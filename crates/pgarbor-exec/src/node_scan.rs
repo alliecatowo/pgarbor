@@ -461,7 +461,7 @@ impl RowSource for SeqScanSource {
                 }
             };
             if let Some(sample) = &mut self.sample {
-                if !sample.keep(&row)? {
+                if !sample.keep(version.slot)? {
                     continue;
                 }
             }
@@ -577,15 +577,10 @@ pub fn build_seq_scan(node: &PlanNode, n: &SeqScan, b: &mut BuildCtx) -> Result<
     require_scannable(b, n.table.oid, &n.table.name)?;
     let td = b.table_desc(n.table.oid)?;
     let sample = match &n.sample {
-        Some(spec) => {
-            let env = &b.cx.se.env;
-            let options = env.snapshot().relation(n.table.oid).map(|r| r.options.clone()).unwrap_or_default();
-            Some(Sampler::new(spec, &td, env, &options)?)
-        }
+        Some(spec) => Some(Sampler::new(spec)),
         None => None,
     };
-    // Tuple sizes need every column.
-    let needed = if sample.is_some() { None } else { needed_mask(&n.needed) };
+    let needed = needed_mask(&n.needed);
     Ok(Box::new(SeqScanSource {
         relid: n.table.oid,
         table_name: n.table.name.clone(),
@@ -1109,6 +1104,9 @@ impl RowidSource {
 }
 
 pub fn build_index_scan(node: &PlanNode, n: &IndexScan, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
+    if pgarbor_plan::system_index::is_indexed_catalog(n.table.oid) {
+        return build_catalog_index_scan(node, n, b);
+    }
     perm::require_scan_select(&b.cx.se, &n.table)?;
     require_scannable(b, n.table.oid, &n.table.name)?;
     if let Some(search) = &n.method {
@@ -1208,6 +1206,8 @@ struct VirtualScanSource {
     oid: Oid,
     /// Relation columns, checked against every produced row.
     width: usize,
+    /// The index whose conditions and order the rows are to follow.
+    index: Option<crate::catalog_index::CatalogIndex>,
     /// System columns after them.
     system: Vec<i16>,
     eq_filters: Vec<(i16, BoundExpr)>,
@@ -1256,6 +1256,9 @@ impl VirtualScanSource {
         };
         if !self.system.is_empty() {
             self.add_system_columns(ex, &mut rows, is_sequence)?;
+        }
+        if let Some(index) = &self.index {
+            index.apply(ex, &mut rows)?;
         }
         self.buf = rows.into();
         Ok(())
@@ -1352,6 +1355,44 @@ impl RowSource for VirtualScanSource {
     }
 }
 
+/// The rows of a system catalog that a bitmap of its indexes finds, in the order of a sequential scan.
+pub(crate) fn build_catalog_bitmap_scan(node: &PlanNode, n: &pgarbor_plan::plan::BitmapHeapScan, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
+    require_virtual_select(b, &n.table)?;
+    // The conditions to recheck say what the bitmap finds.
+    let conditions = n.recheck.iter().chain(&n.filter).cloned().collect();
+    Ok(Box::new(VirtualScanSource {
+        oid: n.table.oid,
+        index: None,
+        width: node.width(),
+        system: Vec::new(),
+        eq_filters: Vec::new(),
+        filter: pgarbor_plan::system_index::all_of(conditions),
+        locked: false,
+        loaded: false,
+        trail: None,
+        buf: VecDeque::new(),
+        counter: 0,
+    }))
+}
+
+/// The rows of a system catalog through one of its indexes.
+fn build_catalog_index_scan(node: &PlanNode, n: &IndexScan, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
+    require_virtual_select(b, &n.table)?;
+    Ok(Box::new(VirtualScanSource {
+        oid: n.table.oid,
+        index: Some(crate::catalog_index::CatalogIndex::new(n)),
+        width: node.width(),
+        system: Vec::new(),
+        eq_filters: crate::catalog_index::equalities(n),
+        filter: n.filter.clone(),
+        locked: false,
+        loaded: false,
+        trail: None,
+        buf: VecDeque::new(),
+        counter: 0,
+    }))
+}
+
 fn require_virtual_select(b: &BuildCtx, table: &TableRef) -> Result<()> {
     // `SELECT ... FROM seq` needs SELECT on the sequence (USAGE alone is not enough).
     if b.cx.se.env.snapshot().sequence(table.oid).is_some() {
@@ -1367,6 +1408,7 @@ pub fn build_virtual_scan(node: &PlanNode, n: &VirtualScan, b: &mut BuildCtx) ->
     require_virtual_select(b, &n.table)?;
     Ok(Box::new(VirtualScanSource {
         oid: n.table.oid,
+        index: None,
         width: node.width().saturating_sub(n.system.len()),
         system: n.system.clone(),
         eq_filters: n.eq_filters.clone(),

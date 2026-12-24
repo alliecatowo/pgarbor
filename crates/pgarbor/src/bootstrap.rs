@@ -254,6 +254,11 @@ fn build_session(
     }
     guc.set_parameter_rights(ParameterRights::of_role(snapshot, database.oid, role.oid).map_err(fatal)?);
     let collation = database.collation_version_warning().map_err(fatal)?;
+    let server_settings = db.inner.server.current();
+    guc.reload_file_settings(&[], &server_settings.entries).map_err(fatal)?;
+    for (name, value) in &db.inner.opts.settings {
+        guc.apply_command_line(name, value).map_err(fatal)?;
+    }
     let mut notices = apply_startup_gucs(&guc, &opts, snapshot, role, database).map_err(fatal)?;
     notices.splice(0..0, collation);
     let user_oid = apply_login_role(&guc, snapshot, role, database).map_err(fatal)?;
@@ -268,6 +273,7 @@ fn build_session(
         txn: None,
         block: BlockState::Idle,
         guc,
+        server_settings,
         env: None,
         record_shapes: Default::default(),
         reads_role_oids: false,

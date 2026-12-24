@@ -103,9 +103,8 @@ fn cast_evaluated(ex: &mut Executor, c: &CastExpr, result_type: TypeId, value: D
     Ok(out)
 }
 
-/// PG `ExecInitFunc` checks EXECUTE on every function an expression calls, and an array coercion keeps
-/// its element function as a call (eval_const_expressions never folds it). So the caller needs EXECUTE on
-/// each function the element steps of an array cast call.
+/// PG `ExecInitFunc` checks EXECUTE on every function an expression calls, the element function of an array
+/// coercion included (the planner leaves such a cast unfolded when the function's privileges were changed).
 fn require_element_functions(cx: &ExecContext, plan: &CastPlan) -> Result<()> {
     if !plan.steps.iter().any(|s| matches!(s, CastStep::ArrayCoerce { .. })) {
         return Ok(());

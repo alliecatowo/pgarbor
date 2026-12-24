@@ -299,6 +299,7 @@ impl Problem {
     }
 
     pub fn settle_entries(&mut self, st: &mut PlannerState) -> Result<()> {
+        let alone = self.entries.iter().flatten().count() == 1;
         for id in self.base.iter() {
             let Some(entry) = self.entry(id) else { continue };
             let mut quals = Vec::with_capacity(entry.quals.len());
@@ -313,7 +314,12 @@ impl Problem {
             let mut plan = entry.plan.clone();
             let mut table = false;
             if let LogicalNode::Scan(scan) = &mut plan.node {
-                table = matches!(scan.source, ScanSource::Table { is_virtual: false, .. }) && !st.is_inherit_scan(plan.level, id);
+                table = match &scan.source {
+                    ScanSource::Table { is_virtual: false, .. } => !st.is_inherit_scan(plan.level, id),
+                    // A catalog that is alone is read through an index where that gives the wanted order.
+                    ScanSource::Table { table, .. } => alone && crate::system_index::scans_by_index(scan, table),
+                    _ => false,
+                };
                 if table {
                     scan.quals = quals.clone();
                     for (clause, restriction) in derived {
@@ -336,7 +342,12 @@ impl Problem {
             let mut others = Vec::new();
             if table {
                 rows = match &plan.node {
-                    LogicalNode::Scan(scan) => crate::cost::estimate_scan_rows(st, scan)?,
+                    LogicalNode::Scan(scan) => match scan.source {
+                        ScanSource::Table { ref table, is_virtual: true } => {
+                            crate::system_index::estimate(st, table.oid).map_or(1.0, |rel| rel.rows(&scan.quals))
+                        }
+                        _ => crate::cost::estimate_scan_rows(st, scan)?,
+                    },
                     _ => 1.0,
                 };
             } else {
@@ -485,7 +496,7 @@ impl Search {
         };
         let Some(node) = node else { return Ok(()) };
         let checks = if needs.is_empty() { Vec::new() } else { self.checks(st, id, needs) };
-        if matches!(&node.kind, NodeKind::Result(r) if r.one_time_filter.as_ref().is_some_and(BoundExpr::is_false_const)) {
+        if returns_nothing(&node) {
             self.nothing(at, node);
             return Ok(());
         }
@@ -689,7 +700,11 @@ impl Search {
             return Ok(());
         }
         let names = self.names(id);
-        let choices = index::choices(st, &scan, &table, &names, None)?;
+        let catalog = crate::system_index::scans_by_index(&scan, &table);
+        let choices = match catalog {
+            true => index::catalog_choices(st, &scan, &table, &names)?,
+            false => index::choices(st, &scan, &table, &names, None)?,
+        };
         let current = matches!(choices.as_slice(), [only] if matches!(only.pick, Pick::Tid(_)));
         let rows = self.rels[at].rows;
         for choice in choices {
@@ -914,3 +929,14 @@ pub(crate) fn read(st: &mut PlannerState, plan: &LogicalPlan, s: &Scanned) -> Re
     st.wanted = Some(Wanted { keys: s.names.clone(), loops: s.loops, pick: Some(s.pick.clone()), ..Wanted::default() });
     crate::planner::plan_logical(st, &plan)
 }
+
+/// PG `is_dummy_rel`: a `Result` that never runs, also with set-returning functions computed over it.
+fn returns_nothing(node: &PlanNode) -> bool {
+    match &node.kind {
+        NodeKind::Result(r) => r.one_time_filter.as_ref().is_some_and(BoundExpr::is_false_const),
+        NodeKind::ProjectSet(p) => returns_nothing(&p.input),
+        NodeKind::Project(p) => returns_nothing(&p.input),
+        _ => false,
+    }
+}
+

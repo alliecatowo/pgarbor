@@ -20,9 +20,11 @@
 //!   its key layout; core does not), clamped to >= `FIRST_NORMAL_OID`. Exhaustion (u32::MAX) →
 //!   54000 `OID counter exhausted in branch "<name>"` (PG wraps around and probes for unused OIDs;
 //!   documented gap).
-use crate::free_slots::FreeSlots;
+use crate::page_space::PageSpace;
 use crate::shared_keys::SHARED_DATABASE_OID;
 use crate::txn::Txn;
+use pgarbor_common::page;
+use pgarbor_common::page::PageFill;
 use pgarbor_common::{BranchId, KvRead, Oid, PgError, RelId, Result, SpaceId, SqlState, FIRST_NORMAL_OID};
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
@@ -56,7 +58,22 @@ pub(crate) struct RowCounters {
     /// one, no row has a slot above the largest row id.
     saved: Option<u64>,
     /// Slots below `slot` that versions fill first.
-    free: FreeSlots,
+    space: PageSpace,
+    target: Target,
+    /// Ends of pages the table has grown past that no version ever had, not yet saved.
+    gaps: Vec<Range<u64>>,
+    /// Fill of the page of the last slot.
+    fill: PageFill,
+}
+
+/// Where the next insert looks first (PostgreSQL's `rd_targblock`).
+#[derive(Clone, Copy, Debug, Default)]
+enum Target {
+    /// Nothing is cached: ask the free space map.
+    #[default]
+    Unknown,
+    End,
+    Page(u64),
 }
 
 impl IdAllocator {
@@ -93,11 +110,27 @@ impl IdAllocator {
     }
 
     /// Replace the table's free slots, if its counters are in use. Returns the old ones.
-    pub(crate) fn set_free_slots(&self, table: &TableKey, free: FreeSlots) -> FreeSlots {
+    pub(crate) fn set_page_space(&self, table: &TableKey, space: PageSpace) -> PageSpace {
         match self.tables().get_mut(table) {
-            Some(c) => std::mem::replace(&mut c.free, free),
-            None => FreeSlots::default(),
+            Some(c) => {
+                // The page at the end is filled by the counter, which takes over what VACUUM found there.
+                c.fill = PageFill::default();
+                c.target = Target::default();
+                std::mem::replace(&mut c.space, space)
+            }
+            None => PageSpace::default(),
         }
+    }
+
+    /// Versions ended by a committed transaction: `(slot, transaction, heap-only)`.
+    pub(crate) fn versions_ended(&self, table: &TableKey, ended: impl Iterator<Item = (u64, u64, bool)>) {
+        if let Some(c) = self.tables().get_mut(table) {
+            ended.for_each(|(slot, xid, heap_only)| c.space.ended(slot, xid, heap_only));
+        }
+    }
+
+    pub(crate) fn take_gaps(&self, table: &TableKey) -> Vec<Range<u64>> {
+        self.tables().get_mut(table).map(|c| std::mem::take(&mut c.gaps)).unwrap_or_default()
     }
 
     pub(crate) fn slots_saved(&self, table: &TableKey, next: u64) {
@@ -113,7 +146,9 @@ impl IdAllocator {
         if let Some(c) = self.tables().get_mut(table) {
             c.slot = slot;
             c.saved = None;
-            c.free = FreeSlots::default();
+            c.fill = PageFill::default();
+            c.space = PageSpace::default();
+            c.target = Target::default();
         }
         self.installed().insert(*table, id).unwrap_or(0)
     }
@@ -146,13 +181,14 @@ impl IdAllocator {
                     Some(m) => m.checked_add(1).ok_or_else(|| exhausted_rowids(relid))?,
                 };
                 let saved = head.get(&pgarbor_common::rowver::slot_counter_key(relid))?.map(|v| decode_slots(&v)).transpose()?;
-                e.insert(RowCounters { rowid: stored, slot: saved.unwrap_or(stored), saved, free: FreeSlots::default() })
+                e.insert(RowCounters { rowid: stored, slot: saved.unwrap_or(stored), saved, space: PageSpace::default(), target: Target::default(), gaps: Vec::new(), fill: PageFill::default() })
             }
         };
         c.rowid = c.rowid.max(rowid);
         c.slot = c.slot.max(slot);
+        c.fill = PageFill::default();
         // Freed slots may be among those it took; they are found again by the next VACUUM.
-        c.free = FreeSlots::default();
+        c.space = PageSpace::default();
         Ok(())
     }
 
@@ -182,6 +218,172 @@ pub fn next_rowids(txn: &Txn, relid: RelId, n: u64) -> Result<Range<u64>> {
 /// `rowids` row ids and `slots` slots, both consecutive, and whether the tree stores a slot counter
 /// for the table.
 pub(crate) fn next_rows(txn: &Txn, relid: RelId, rowids: u64, slots: u64) -> Result<(Range<u64>, Range<u64>, bool)> {
+    with_counters(txn, relid, |c| {
+        let taken = |start: u64, n: u64| start.checked_add(n).map(|end| start..end).ok_or_else(|| exhausted_rowids(relid));
+        let (rowids, slots) = (taken(c.rowid, rowids)?, taken(c.slot, slots)?);
+        (c.rowid, c.slot) = (rowids.end, slots.end);
+        if !slots.is_empty() {
+            c.fill = PageFill::default();
+        }
+        Ok((rowids, slots, c.saved.is_some()))
+    })
+}
+
+/// Row ids and slots of new rows with tuples of `sizes` bytes, as `(row id, slot, out of place)`. The first
+/// `reused.len()` rows take those freed slots; the others are placed after all slots, on pages filled with
+/// `reserve` bytes left free, or, if the transaction gave the table new storage, on its pages. A row placed
+/// after all others takes its slot as row id where that is still free, so that block numbers agree between
+/// what reads slots and what reads row ids. Also whether the tree stores a slot counter for the table.
+impl RowCounters {
+    /// The page of the last slot handed out.
+    fn last_page(&self) -> Option<u64> {
+        (self.slot > 1).then(|| page::block_of(self.slot - 1))
+    }
+
+    /// The page space learns what the counter knows of the page at the end of the table.
+    fn sync_last(&mut self) {
+        if let Some(block) = self.last_page() {
+            self.space.at_end(block, self.fill.free(), page::offset_of(self.slot - 1) + 1);
+        }
+    }
+
+    /// `slot` was taken from the page space: the counter follows if it is on the page at the end.
+    fn took(&mut self, slot: u64) {
+        let block = page::block_of(slot);
+        if slot >= self.slot {
+            self.slot = slot + 1;
+        }
+        if self.last_page() == Some(block) {
+            self.fill = PageFill::of(self.space.free(block));
+        }
+    }
+
+    /// A slot the counter has not handed out, as PG `RelationGetBufferForTuple` picks its page: the one the
+    /// last row went to while it has room, then a page listed with room, then the end of the table.
+    fn place(&mut self, relid: RelId, size: u32, reserve: u32) -> Result<(u64, bool)> {
+        let (len, wanted) = (size.next_multiple_of(8), page::wanted(size, reserve));
+        let fits_at_end = |c: &RowCounters| c.fill.free().is_none_or(|free| wanted + page::LINE_POINTER <= free);
+        let slot = match self.target {
+            Target::Page(block) => self.space.take_on(block, len, wanted + page::LINE_POINTER),
+            _ => None,
+        };
+        let slot = slot.or_else(|| {
+            if matches!(self.target, Target::End) && fits_at_end(self) {
+                return None;
+            }
+            // PG `RecordAndGetPageWithFreeSpace`: the page left behind is listed with what it has.
+            if let Some((last, free)) = self.last_page().zip(self.fill.free()) {
+                self.space.left(last, free, page::offset_of(self.slot - 1) + 1, true);
+            }
+            if !self.space.lists_pages() {
+                return None;
+            }
+            self.sync_last();
+            self.space.take(len, wanted)
+        });
+        if let Some(slot) = slot {
+            self.target = Target::Page(page::block_of(slot));
+            self.took(slot);
+            return Ok((slot, true));
+        }
+        self.target = Target::End;
+        let (next, free, last) = (self.slot, self.fill.free(), self.last_page());
+        let slot = self.fill.place(next, size, reserve);
+        if let (Some(free), Some(last)) = (free, last.filter(|last| *last != page::block_of(slot))) {
+            self.space.left(last, free, page::offset_of(next - 1) + 1, false);
+        }
+        if let Some(last) = last.filter(|last| *last != page::block_of(slot)) {
+            let unused = next..page::slot_at(last + 1, 1);
+            if !unused.is_empty() {
+                self.gaps.push(unused);
+            }
+        }
+        self.space.appended(page::block_of(slot), page::offset_of(slot));
+        self.slot = slot.checked_add(1).ok_or_else(|| exhausted_rowids(relid))?;
+        Ok((slot, false))
+    }
+
+    /// A slot on page `block` for an update of one of its rows, pruning it with `horizon` if given. Also
+    /// tells whether the page is due to be pruned (PG `heap_page_prune_opt`).
+    fn place_on(&mut self, block: u64, size: u32, reserve: u32, horizon: Option<u64>, freed: &mut Vec<u64>) -> (Option<u64>, bool) {
+        let len = size.next_multiple_of(8);
+        if self.last_page() == Some(block) {
+            self.sync_last();
+        }
+        // PG prunes a page with less free than the fill factor keeps, or a tenth of the page.
+        let due = self.space.due(block, reserve.max(8192 / 10).max(len + page::LINE_POINTER));
+        if due && let Some(horizon) = horizon {
+            let offsets = self.space.prune(block, horizon, len);
+            freed.extend(offsets.into_iter().map(|offset| page::slot_at(block, offset)));
+            if self.last_page() == Some(block) {
+                self.fill = PageFill::of(self.space.free(block));
+            }
+        } else if due {
+            return (None, true);
+        }
+        let slot = self.space.take_on(block, len, len);
+        if let Some(slot) = slot {
+            self.took(slot);
+        }
+        (slot, false)
+    }
+}
+
+/// Row ids, slots, and whether the row id does not tell the slot, for new rows of `sizes` bytes.
+pub(crate) fn place_rows(
+    txn: &Txn,
+    relid: RelId,
+    sizes: &[u32],
+    reserve: u32,
+    mut storage: Option<(&mut u64, &mut PageFill)>,
+) -> Result<(Vec<(u64, u64, bool)>, bool)> {
+    with_counters(txn, relid, |c| {
+        let mut rows = Vec::with_capacity(sizes.len());
+        for size in sizes {
+            let (slot, rowid, moved) = match &mut storage {
+                Some((next, fill)) => {
+                    let slot = fill.place(**next, *size, reserve);
+                    **next = slot.checked_add(1).ok_or_else(|| exhausted_rowids(relid))?;
+                    (slot, c.rowid, false)
+                }
+                None => {
+                    let end = c.slot;
+                    let (slot, listed) = c.place(relid, *size, reserve)?;
+                    // A slot VACUUM freed places the row before rows with lower row ids. Every slot of a
+                    // listed page is recorded: a restart learns from the records what has been filled.
+                    let rowid = if slot < end { c.rowid } else { c.rowid.max(slot) };
+                    (slot, rowid, listed || slot < end)
+                }
+            };
+            c.rowid = rowid.checked_add(1).ok_or_else(|| exhausted_rowids(relid))?;
+            rows.push((rowid, slot, moved));
+        }
+        Ok((rows, c.saved.is_some()))
+    })
+}
+
+pub(crate) fn place_slot(txn: &Txn, relid: RelId, size: u32, reserve: u32) -> Result<u64> {
+    with_counters(txn, relid, |c| Ok(c.place(relid, size, reserve)?.0))
+}
+
+/// A slot on page `block` of `relid` for an update of a row there, and the slots whose line pointers pruning
+/// freed. The flag asks to call again with a horizon: nothing was taken, the page is due to be pruned.
+pub(crate) fn place_on_page(
+    txn: &Txn,
+    relid: RelId,
+    block: u64,
+    size: u32,
+    reserve: u32,
+    horizon: Option<u64>,
+) -> Result<(Option<u64>, Vec<u64>, bool)> {
+    with_counters(txn, relid, |c| {
+        let mut freed = Vec::new();
+        let (slot, due) = c.place_on(block, size, reserve, horizon, &mut freed);
+        Ok((slot, freed, due))
+    })
+}
+
+fn with_counters<T>(txn: &Txn, relid: RelId, take: impl FnOnce(&mut RowCounters) -> Result<T>) -> Result<T> {
     let engine = txn.engine();
     let key = (txn.branch(), txn.database(), relid);
     // The mutex is held while seeding so two sessions never seed the same counter twice.
@@ -195,25 +397,14 @@ pub(crate) fn next_rows(txn: &Txn, relid: RelId, rowids: u64, slots: u64) -> Res
                 Some(m) => m.checked_add(1).ok_or_else(|| exhausted_rowids(relid))?,
             };
             let saved = head.tree.get(&pgarbor_common::rowver::slot_counter_key(relid))?.map(|v| decode_slots(&v)).transpose()?;
-            let free = FreeSlots::load(&head.tree, relid)?;
-            e.insert(RowCounters { rowid, slot: saved.unwrap_or(rowid), saved, free })
+            let free = PageSpace::load(&head.tree, relid, saved.unwrap_or(rowid))?;
+            e.insert(RowCounters { rowid, slot: saved.unwrap_or(rowid), saved, space: free, target: Target::default(), gaps: Vec::new(), fill: PageFill::default() })
         }
     };
-    let taken = |start: u64, n: u64| start.checked_add(n).map(|end| start..end).ok_or_else(|| exhausted_rowids(relid));
-    let (rowids, slots) = (taken(c.rowid, rowids)?, taken(c.slot, slots)?);
-    (c.rowid, c.slot) = (rowids.end, slots.end);
-    Ok((rowids, slots, c.saved.is_some()))
+    take(c)
 }
 
 /// Up to `n` free slots of the table in `within`, the first ones.
-pub(crate) fn take_free_slots(txn: &Txn, relid: RelId, within: Range<u64>, n: u64) -> Result<Vec<u64>> {
-    // Reads the counters from the tree on first use.
-    next_rows(txn, relid, 0, 0)?;
-    let mut map = txn.engine().ids().tables();
-    let Some(c) = map.get_mut(&(txn.branch(), txn.database(), relid)) else { return Ok(Vec::new()) };
-    Ok((0..n).map_while(|_| c.free.take(within.clone())).collect())
-}
-
 fn decode_slots(value: &[u8]) -> Result<u64> {
     value.try_into().map(u64::from_be_bytes).map_err(|_| PgError::corruption("invalid slot counter of a table"))
 }
@@ -393,7 +584,7 @@ mod tests {
         let a = IdAllocator::new();
         let b1 = BranchId([1; 16]);
         let b2 = BranchId([2; 16]);
-        let counters = |rowid| RowCounters { rowid, slot: rowid, saved: None, free: FreeSlots::default() };
+        let counters = |rowid| RowCounters { rowid, slot: rowid, saved: None, space: PageSpace::default(), target: Target::default(), gaps: Vec::new(), fill: PageFill::default() };
         a.tables().insert((b1, 1, 16384), counters(7));
         a.tables().insert((b2, 1, 16384), counters(9));
         a.oids.lock().unwrap().insert((b1, 1), 20000);
