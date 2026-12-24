@@ -30,6 +30,7 @@ pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, sql: &str) -> Wir
     // session executes; the sink below runs only between statements.
     let io = ctx.io.clone();
     let copy = ctx.copy.clone();
+    let streamed = ctx.rows.clone();
     let reporter = &mut ctx.reporter;
     let mut transport_error = None;
     let prepared = std::cell::RefCell::new(None);
@@ -43,6 +44,10 @@ pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, sql: &str) -> Wir
                 copy.finish_statement(true, &io)?;
             }
             let rows = prepared.borrow_mut().take().ok_or_else(|| WireError::Pg(PgError::internal("missing checked result")))?;
+            if streamed.as_ref().is_some_and(|s| s.borrow_mut().take_header_sent()) {
+                // Its RowDescription and rows are on the way: only the end is left.
+                return crate::result_encode::send_streamed_end(&mut io.borrow_mut(), reporter, &statement);
+            }
             crate::result_encode::send_prepared_statement_output(&mut io.borrow_mut(), reporter, &statement, rows)
         })();
         match sent {
@@ -56,6 +61,10 @@ pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, sql: &str) -> Wir
             }
         }
     });
+    if let Some(sink) = &ctx.rows {
+        // A failed statement leaves its mark behind.
+        sink.borrow_mut().take_header_sent();
+    }
     if let Some(e) = transport_error {
         return Err(e);
     }

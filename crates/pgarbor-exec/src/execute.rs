@@ -41,8 +41,15 @@ pub fn execute_plan(plan: &Plan, cx: &mut ExecContext) -> Result<ExecResult> {
         cx.stmt.cursor_source = Some(source);
         return Ok(ExecResult::Rows { desc: plan.output.clone(), rows: Vec::new(), tag: "SELECT 0".to_string() });
     }
+    // Only the client's own query has the outlet: what this one calls finds none.
+    let outlet = cx.stmt.outlet.take();
     let mut stream = open_plan(plan, cx)?;
-    let rows = stream.fetch(cx, None)?;
+    let rows = match outlet {
+        Some(outlet) if matches!(plan.kind, PlanKind::Select) && !crate::build::plan_writes(plan) => {
+            crate::outlet::fetch_through(&mut stream, cx, None, &outlet)?
+        }
+        _ => stream.fetch(cx, None)?,
+    };
     let tag = stream.command_tag();
     let has_result = matches!(plan.kind, PlanKind::Select) || !plan.output.is_empty();
     if has_result {
