@@ -535,6 +535,14 @@ impl Problem {
                         continue;
                     }
                     found = true;
+                    // A version of a condition of joins that change places may be checked where a row already has its
+                    // NULLs and nothing else says so, so it stays, as a condition that leaves out no further rows (PG
+                    // 18.7).
+                    if self.clauses[id].has_clone || self.clauses[id].is_clone {
+                        self.clauses[id].selectivity = Some(1.0);
+                        self.assign_known(id)?;
+                        continue;
+                    }
                     // The join still has a condition, so that it does not look like one without.
                     let old = self.clauses[id].clone();
                     let mut clause = self.condition(st, BoundExpr::bool_const(true), old.required);
