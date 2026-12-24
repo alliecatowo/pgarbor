@@ -1,15 +1,23 @@
 //! psql's text and environment commands: `\echo`, `\qecho`, `\warn`, `\setenv` and `\getenv`.
 
-/// The words of a command's argument: split at white space, with single quotes keeping white
-/// space inside a word (a doubled quote inside quotes is one quote). Quotes are removed.
+/// The words of a command's argument: split at white space outside quotes. Single quotes keep white
+/// space inside a word, and a doubled quote inside them is one quote; the quotes are removed. Double
+/// quotes stay in the word with their white space, as psql keeps a quoted identifier whole.
 pub fn words(arg: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut word = String::new();
     let mut in_word = false;
     let mut quoted = false;
+    let mut dquoted = false;
     let mut chars = arg.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
+            '"' if !quoted => {
+                dquoted = !dquoted;
+                word.push('"');
+                in_word = true;
+            }
+            '\'' if dquoted => word.push('\''),
             '\'' if quoted && chars.peek() == Some(&'\'') => {
                 chars.next();
                 word.push('\'');
@@ -18,7 +26,7 @@ pub fn words(arg: &str) -> Vec<String> {
                 quoted = !quoted;
                 in_word = true;
             }
-            c if c.is_whitespace() && !quoted => {
+            c if c.is_whitespace() && !quoted && !dquoted => {
                 if in_word {
                     words.push(std::mem::take(&mut word));
                     in_word = false;
@@ -78,5 +86,13 @@ mod tests {
         assert_eq!(echo_text(&format!("x{}y", quote_word("  c  "))), ("x  c  y".to_string(), true));
         assert_eq!(echo_text(&format!("a {}", quote_word(""))), ("a".to_string(), true));
         assert_eq!(echo_text(&quote_word("it's")), ("it's".to_string(), true));
+    }
+
+    #[test]
+    fn double_quotes_keep_white_space_and_quotes() {
+        // psql: `\set a 'p q' r "s t"` then `\echo [:a]` prints `[p qr"s t"]`; a quoted identifier stays whole.
+        assert_eq!(words("a 'p q' r \"s t\""), ["a", "p q", "r", "\"s t\""]);
+        assert_eq!(words("\"My Col\""), ["\"My Col\""]);
+        assert_eq!(words("\"it's\" 'x'"), ["\"it's\"", "x"]);
     }
 }
