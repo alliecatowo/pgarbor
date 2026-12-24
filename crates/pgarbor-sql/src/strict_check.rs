@@ -234,6 +234,31 @@ pub fn check(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
         if let Some(open) = open.filter(|&open| word(open + 1) == "WITH" && word(open.saturating_sub(1)) != "AS" && !as_query(open)) {
             return Err(at_token(sig[open + 1], src));
         }
+        // The same list in CTAS (`CREATE TABLE t (a) AS query`): `USING` is reserved, so it begins no element.
+        if let Some(open) = open.filter(|&open| word(open.saturating_sub(1)) != "AS" && !as_query(open)) {
+            let mut depth = 1usize;
+            let mut element_start = true;
+            for (j, t) in sig.iter().enumerate().skip(open + 1) {
+                match t.token {
+                    Token::LParen => depth += 1,
+                    Token::RParen => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    Token::Comma if depth == 1 => {
+                        element_start = true;
+                        continue;
+                    }
+                    _ => {}
+                }
+                if element_start && depth == 1 && word(j) == "USING" {
+                    return Err(at_token(t, src));
+                }
+                element_start = false;
+            }
+        }
     }
     // gram.y `opt_cycle_clause`: `SET mark TO AexprConst DEFAULT AexprConst`, where a constant is a
     // literal or `typename 'string'`, never a cast, a sign or a parenthesis.

@@ -38,3 +38,14 @@ fn storage_clauses_in_gram_y_order_are_accepted() {
         execute(&mut s, sql);
     }
 }
+
+#[test]
+fn using_is_reserved_and_names_no_column() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    for sql in ["CREATE TABLE tsx3 (using int)", "CREATE TABLE m12 (x int, using int)", "CREATE TABLE ctas_b5 (using) AS SELECT 1"] {
+        let message = s.simple_query(sql).expect_err(sql).message;
+        assert_eq!(message, "syntax error at or near \"using\"", "{sql}");
+    }
+    execute(&mut s, "CREATE TABLE m13 (\"using\" int)");
+}
