@@ -57,6 +57,7 @@ fn keys_of(ex: &mut Executor, idx: &IndexDesc, row: &[Datum]) -> Result<Option<V
     if !index_key::row_in_index(ex, idx, row)? {
         return Ok(None);
     }
+    idx.check_usable()?;
     index_key::index_values(ex, idx, row).map(Some)
 }
 

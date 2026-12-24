@@ -328,6 +328,11 @@ impl RowMarks {
         }
     }
 
+    /// The slots `first..=last` hold no version any more.
+    pub(crate) fn forget_slots(&self, key: &StorageKey, first: u64, last: u64) {
+        self.lock().clear(key, first, last);
+    }
+
     /// The storage no longer exists.
     pub(crate) fn forget_storage(&self, key: &StorageKey) {
         self.lock().forget(|k| k == key);

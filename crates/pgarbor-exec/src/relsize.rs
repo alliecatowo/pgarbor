@@ -232,7 +232,7 @@ fn table_pages(ex: &mut Executor, oid: Oid, indexes: Indexes) -> Result<Pages> {
     // Entries and total key bytes of each measured index.
     let mut keys = vec![(0u64, 0u64); measured.len()];
     let stored = measured.iter().map(|&i| stored_entries(ex, &td.indexes[i])).collect::<Result<Vec<_>>>()?;
-    let mut cursor = HeapCursor::new(oid);
+    let mut cursor = HeapCursor::by_rowid(oid);
     let mut ticks = 0u32;
     while let Some((rowid, row)) = cursor.next(ex, &td, None)? {
         ex.tick(&mut ticks)?;
@@ -395,7 +395,7 @@ fn catalog_pages(ex: &mut Executor, oid: Oid) -> Result<Pages> {
 }
 
 /// `pg_tablespace_size(name | oid)`. `pg_default` holds the whole database, and is refused when one a user
-/// created would add to it; `pg_default` and
+/// created would add to it; `pg_global` holds the shared catalogs; `pg_default` and
 /// `pg_global` are the only tablespaces, and an OID that names neither gives NULL, as PG does when
 /// its directory is missing.
 fn tablespace_size(ex: &mut Executor, args: &[Datum]) -> Result<Datum> {
@@ -423,7 +423,13 @@ fn tablespace_size(ex: &mut Executor, args: &[Datum]) -> Result<Datum> {
         }
         GLOBAL_TABLESPACE => {
             require_read_all_stats(ex, "tablespace pg_global")?;
-            Err(PgError::unimplemented("CAT-49", "size of the pg_global tablespace"))
+            // The cluster-wide catalogs live there.
+            let mut total = 0u64;
+            for &oid in vrel::pg_class::SHARED_CATALOGS {
+                let t = table_pages(ex, oid, Indexes::All)?;
+                total += u64::from(t.heap) + u64::from(t.toast_total()) + u64::from(t.index_total());
+            }
+            Ok(bytes(total))
         }
         // The two built-in tablespaces are the only ones there are.
         _ => Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("tablespace with OID {oid} does not exist"))),

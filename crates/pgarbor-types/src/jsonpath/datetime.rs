@@ -1,5 +1,6 @@
 //! SQL/JSON datetime items: the ISO formats PG's `executeDateTimeMethod` recognizes, casts between
 //! them and comparison.
+use crate::text::locale::Ctype;
 use crate::context::IoConfig;
 use crate::datum::{Datum, TypeId};
 use crate::datetime::{calendar, tz, Tm, POSTGRES_EPOCH_JDATE};
@@ -46,6 +47,8 @@ impl Kind {
 pub struct Zone<'a> {
     pub io: &'a IoConfig,
     pub use_tz: bool,
+    /// Character classes of the database's default collation, which `like_regex` runs under.
+    pub ctype: Ctype,
 }
 
 fn out_of_range() -> PgError {

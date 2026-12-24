@@ -768,6 +768,7 @@ fn referencing_rowids(ex: &mut Executor, idx: &IndexDesc, n: usize, key: &[Datum
         .key_cols
         .get(..n)
         .ok_or_else(|| PgError::internal("index key description is shorter than the foreign key"))?;
+    idx.check_usable()?;
     let mut prefix = index_prefix(idx.oid).to_vec();
     let enc = keycodec::encode_key_vec(&ex.cx.se.env, cols, key)?;
     prefix.extend_from_slice(&enc);
@@ -1116,6 +1117,7 @@ mod tests {
             label: format!("c{attnum}"),
         };
         let idx = IndexDesc {
+            stale: false,
             exclusion: Vec::new(),
             oid: 4000,
             name: "p_pkey".to_string(),

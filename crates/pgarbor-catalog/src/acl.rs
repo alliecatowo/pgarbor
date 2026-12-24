@@ -125,7 +125,7 @@ impl AclObject {
 /// The `pg_catalog` relations PUBLIC may not read (PG revokes it in `system_views.sql`), with the word
 /// their 42501 uses and whether `pg_read_all_stats` is granted SELECT. `pg_subscription` is absent:
 /// PUBLIC may read every column of it but `subconninfo`.
-const RESTRICTED_CATALOGS: &[(&str, &str, bool)] = &[
+pub(crate) const RESTRICTED_CATALOGS: &[(&str, &str, bool)] = &[
     ("pg_authid", "table", false),
     ("pg_largeobject", "table", false),
     ("pg_statistic", "table", false),
@@ -148,18 +148,11 @@ pub fn catalog_object_word(name: &str) -> &'static str {
     RESTRICTED_CATALOGS.iter().find(|(n, ..)| *n == name).map_or("table", |(_, word, _)| word)
 }
 
-/// Whether `role` may `SELECT` the built-in relation `name` without an explicit `GRANT`: the whole
-/// relation (`column` is `None`) or one column of it. `pg_read_all_data` covers all of them.
-pub fn catalog_initial_select(graph: &RoleGraph, role: Oid, name: &str, column: Option<&str>) -> Result<bool> {
-    const PG_READ_ALL_STATS: Oid = 3375;
-    if name == "pg_subscription" {
-        return Ok(column.is_some_and(|c| c != "subconninfo") || graph.has_privs_of_role(role, PG_READ_ALL_DATA)?);
-    }
-    match RESTRICTED_CATALOGS.iter().find(|(n, ..)| *n == name) {
-        None => Ok(true),
-        Some(_) if graph.has_privs_of_role(role, PG_READ_ALL_DATA)? => Ok(true),
-        Some(&(_, _, stats)) => Ok(stats && graph.has_privs_of_role(role, PG_READ_ALL_STATS)?),
-    }
+/// The privileges PG `pg_class_aclmask` withholds on system catalogs from everyone but superusers.
+pub const CATALOG_WRITE: u32 = acl_mode::INSERT | acl_mode::UPDATE | acl_mode::DELETE | acl_mode::TRUNCATE | acl_mode::USAGE;
+
+pub fn is_catalog_table(rel: &crate::model::Relation) -> bool {
+    rel.oid < pgarbor_common::FIRST_NORMAL_OID && rel.kind == crate::model::RelKind::Table
 }
 
 /// The name `pg_parameter_acl` keeps for a parameter (PG `convert_GUC_name_for_parameter_acl`): old spellings
@@ -767,7 +760,20 @@ pub fn privilege_mask(
     mask: u32,
     with_grant_option: bool,
 ) -> Result<u32> {
-    Ok(held_privileges(graph, role, owner, acl, mask, with_grant_option))
+    Ok(held_privileges(graph, role, owner, acl, mask, with_grant_option, true))
+}
+
+/// PG `pg_attribute_aclmask`: [`privilege_mask`] for the ACL of one column, on which the data roles hold
+/// nothing. What they hold of the column they hold through its relation.
+pub fn column_privilege_mask(
+    graph: &RoleGraph,
+    role: Oid,
+    owner: Oid,
+    acl: &Acl,
+    mask: u32,
+    with_grant_option: bool,
+) -> Result<u32> {
+    Ok(held_privileges(graph, role, owner, acl, mask, with_grant_option, false))
 }
 
 fn held_privileges(
@@ -777,6 +783,7 @@ fn held_privileges(
     acl: &[AclItem],
     mask: u32,
     with_grant_option: bool,
+    data_roles: bool,
 ) -> u32 {
     if mask == 0 {
         return 0;
@@ -792,7 +799,7 @@ fn held_privileges(
     // PG `pg_class_aclmask_ext`: the data roles hold these on every relation and sequence; no other
     // object is asked about these bits.
     let mut result = 0u32;
-    if !with_grant_option {
+    if data_roles && !with_grant_option {
         for (data_role, held) in [
             (PG_READ_ALL_DATA, acl_mode::SELECT),
             (PG_WRITE_ALL_DATA, acl_mode::INSERT | acl_mode::UPDATE | acl_mode::DELETE),
@@ -868,7 +875,7 @@ impl<'a> SchemaRights<'a> {
             return true;
         }
         let graph = self.graph.get_or_init(|| RoleGraph::of(self.snapshot, self.database));
-        let mut held = held_privileges(graph, self.role, schema.owner, acl, mode, false);
+        let mut held = held_privileges(graph, self.role, schema.owner, acl, mode, false, true);
         if graph.uses_every_schema(self.role) {
             held |= mode & acl_mode::USAGE;
         }

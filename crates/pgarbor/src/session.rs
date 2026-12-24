@@ -67,6 +67,8 @@ pub struct Session {
     pub(crate) cursor_positions: Option<Vec<Vec<pgarbor_exec::runtime::RowPosition>>>,
     /// Whether the plan of the last `DECLARE` query can also be read backwards.
     pub(crate) cursor_backward: bool,
+    /// The query of the cursor being declared, if it locks rows.
+    pub(crate) cursor_unfetched: Option<pgarbor_exec::cursors::Unfetched>,
     /// Session PRNG state for `random()` (seeded from OS entropy at startup; `setseed` rewrites it).
     pub(crate) rng: Cell<u128>,
     /// Notices raised outside statement execution (parse, transaction control) awaiting attachment

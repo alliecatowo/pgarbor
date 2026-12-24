@@ -43,12 +43,12 @@ pub struct Superblock {
 }
 
 impl Superblock {
-    /// Superblock of a brand-new container: version 1, no features, commit_seq 1, empty
+    /// Superblock of a brand-new container: version 1, [`FEATURE_ROW_PLACEMENT`], commit_seq 1, empty
     /// directory, zero pages, no freelist.
     pub fn new_empty(page_size: u32, db_uuid: DatabaseUuid, created_unix_ms: u64) -> Superblock {
         Superblock {
             format_version: FORMAT_VERSION,
-            feature_flags: 0,
+            feature_flags: FEATURE_ROW_PLACEMENT,
             page_size,
             db_uuid,
             commit_seq: CommitSeq(1),

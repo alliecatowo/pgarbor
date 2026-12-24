@@ -1,6 +1,6 @@
 //! PL/pgSQL cursors: OPEN / FETCH / MOVE / CLOSE and FOR over a bound cursor (PG `exec_stmt_open`,
 //! `exec_stmt_fetch`, `exec_stmt_close`, `exec_stmt_forc`) over [`crate::cursors`] portals.
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use pgarbor_common::{PgError, Result, SqlState};
@@ -141,9 +141,7 @@ impl Interp {
         portal.scroll = matches!(scroll, Some(true));
         portal.statement = text;
         portal.positions = Rc::new(cursors::CursorPositions(std::mem::take(&mut cx.stmt.positions)));
-        if portal.positions.locks_rows() {
-            portal.opened = cx.txn.open_read_view();
-        }
+        portal.rest = Rc::new(RefCell::new(cursors::Rest::new(cx.stmt.unfetched.take())));
         cursors::open(pid(cx), txn, portal, true)
     }
 
@@ -188,6 +186,7 @@ impl Interp {
         let name = self.portal_name(idx)?;
         let (dir, count) = self.direction(cx, direction)?;
         let txn = cx.txn.txn_id();
+        cursors::advance(cx, &name, dir, count)?;
         let (rows, n, columns) = cursors::with_portal(pid(cx), txn, &name, |p| {
             let (rows, n) = p.fetch(dir, count, !is_move)?;
             Ok((rows, n, p.columns.clone()))
@@ -291,6 +290,7 @@ impl Interp {
             let mut next = |cx: &mut ExecContext| {
                 // The body may have ended the transaction, which moves the pinned portal to the new one.
                 let txn = cx.txn.txn_id();
+                cursors::advance(cx, &name, Direction::Forward, 1)?;
                 let (mut rows, _) = cursors::with_portal(pid(cx), txn, &name, |p| p.fetch(Direction::Forward, 1, true))?;
                 Ok(rows.pop())
             };

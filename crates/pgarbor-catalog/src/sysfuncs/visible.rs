@@ -17,6 +17,7 @@
 //! | `current_schemas(bool)` | `name[]` of `path().explicit` names (false) or `effective` (true, includes implicit `pg_catalog`; oracle default: `{pg_catalog,public}` for true, `{public}` for false) |
 //! | `pg_my_temp_schema()` | `session.temp_namespace()` or 0 |
 //! | `pg_is_other_temp_schema(oid)` | false (no temp schemas of other sessions are visible) |
+use pgarbor_types::text::encoding::clip_identifier;
 use super::CatalogCallCtx;
 use crate::builtin::{OPCLASSES, OPFAMILIES, PG_CATALOG_NAMESPACE, TextRows};
 use crate::errors;
@@ -270,7 +271,7 @@ fn regclass_input(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
     match ctx.env.reg_lookup_impl(RegKind::Class, name)? {
         Some(oid) => Ok(Datum::Oid(oid)),
         None => {
-            let parts = split_qualified_name(name)?;
+            let parts = split_qualified_name(name, ctx.env.database_text().encoding)?;
             Err(missing_relation_error(&parts))
         }
     }
@@ -290,7 +291,7 @@ fn missing_relation_error(parts: &[String]) -> PgError {
 /// are down-cased (ASCII); `"..."` keeps case with `""` as an escaped quote; surrounding whitespace is
 /// ignored; anything else is 42602 `invalid name syntax`. Parts are truncated to 63 bytes
 /// (NAMEDATALEN - 1). The number of parts is NOT limited here (the reg lookup rejects > 2).
-fn split_qualified_name(text: &str) -> Result<Vec<String>> {
+fn split_qualified_name(text: &str, encoding: i32) -> Result<Vec<String>> {
     let b = text.as_bytes();
     let mut parts = Vec::new();
     let mut i = 0usize;
@@ -334,7 +335,7 @@ fn split_qualified_name(text: &str) -> Result<Vec<String>> {
             ident.extend(b[start..i].iter().map(|c| c.to_ascii_lowercase()));
         }
         let s = String::from_utf8(ident).map_err(|_| invalid_name())?;
-        parts.push(truncate_identifier(s));
+        parts.push(clip_identifier(encoding, &s).to_string());
         while i < b.len() && is_name_space(b[i]) {
             i += 1;
         }
@@ -360,18 +361,6 @@ fn is_name_space(c: u8) -> bool {
 
 fn is_ident_byte(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80
-}
-
-/// Clip to NAMEDATALEN - 1 = 63 bytes at a character boundary.
-fn truncate_identifier(mut s: String) -> String {
-    if s.len() > 63 {
-        let mut cut = 63;
-        while !s.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        s.truncate(cut);
-    }
-    s
 }
 
 // ---------------------------------------------------------------- current_schema(s)
@@ -525,13 +514,13 @@ mod tests {
 
     #[test]
     fn split_handles_quotes_case_and_dots() -> Result<()> {
-        assert_eq!(split_qualified_name("Public.T")?, vec!["public".to_string(), "t".to_string()]);
-        assert_eq!(split_qualified_name("\"Mixed\"")?, vec!["Mixed".to_string()]);
-        assert_eq!(split_qualified_name("\"a\"\"b\"")?, vec!["a\"b".to_string()]);
-        assert_eq!(split_qualified_name("  s . \"T\" ")?, vec!["s".to_string(), "T".to_string()]);
-        assert!(split_qualified_name("a b").is_err());
-        assert!(split_qualified_name("").is_err());
-        assert!(split_qualified_name("a.").is_err());
+        assert_eq!(split_qualified_name("Public.T", 6)?, vec!["public".to_string(), "t".to_string()]);
+        assert_eq!(split_qualified_name("\"Mixed\"", 6)?, vec!["Mixed".to_string()]);
+        assert_eq!(split_qualified_name("\"a\"\"b\"", 6)?, vec!["a\"b".to_string()]);
+        assert_eq!(split_qualified_name("  s . \"T\" ", 6)?, vec!["s".to_string(), "T".to_string()]);
+        assert!(split_qualified_name("a b", 6).is_err());
+        assert!(split_qualified_name("", 6).is_err());
+        assert!(split_qualified_name("a.", 6).is_err());
         Ok(())
     }
 }

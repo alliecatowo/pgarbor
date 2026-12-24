@@ -233,6 +233,7 @@ fn candidates<'c>(st: &mut PlannerState<'c>, table: &TableRef, rt: u32, quals: &
     let mut out = Vec::new();
     'next: for index in env.snapshot().indexes_of(table.oid) {
         if !index.valid
+            || index.stale_citext_fold(env)
             || index.method == IndexMethod::Btree
             || index.key_columns().iter().any(|k| key_rule(env, k.opclass).is_none_or(|r| r == KeyRule::Ordered))
         {

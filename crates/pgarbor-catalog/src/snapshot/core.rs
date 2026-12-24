@@ -75,6 +75,8 @@ pub struct SnapshotIndexes {
     pub indexes_by_table: HashMap<Oid, Vec<Oid>>,
     /// The TOAST tables of `data.relations` and their indexes, by their own OIDs.
     pub toast_tables: HashMap<Oid, Relation>,
+    /// Built-in relations with the ACLs GRANT and REVOKE left on them.
+    pub regranted: HashMap<Oid, Relation>,
     pub toast_indexes: HashMap<Oid, Index>,
     /// table OID → its constraints (sorted by OID).
     pub constraints_by_table: HashMap<Oid, Vec<Oid>>,
@@ -172,7 +174,8 @@ impl CatalogSnapshot {
     /// User relation or builtin system table/view.
     pub fn relation(&self, oid: Oid) -> Option<&Relation> {
         let toast = || self.inner.idx.toast_tables.get(&oid);
-        self.inner.data.relations.get(&oid).or_else(|| builtin::builtin_relation(oid)).or_else(toast)
+        let builtin = || self.inner.idx.regranted.get(&oid).or_else(|| builtin::builtin_relation(oid));
+        self.inner.data.relations.get(&oid).or_else(builtin).or_else(toast)
     }
     pub fn index(&self, oid: Oid) -> Option<&Index> {
         self.inner.data.indexes.get(&oid).or_else(|| self.inner.idx.toast_indexes.get(&oid))

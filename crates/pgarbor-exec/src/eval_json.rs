@@ -33,7 +33,8 @@ fn passing(ex: &mut Executor, list: &[(String, BoundExpr)], row: &[Datum]) -> Re
     let mut out = Vec::with_capacity(list.len());
     for (name, e) in list {
         let value = eval(ex, e, row)?;
-        let zone = Zone { io: &ex.cx.se.io, use_tz: false };
+        let ctype = ex.se().io_ctx().env.database_text().ctype;
+        let zone = Zone { io: &ex.cx.se.io, use_tz: false, ctype };
         let item = match &value {
             Datum::Null => Item::owned(Jsonb::Null),
             Datum::Bool(b) => Item::owned(Jsonb::Bool(*b)),
@@ -129,7 +130,8 @@ fn apply(
     let raise = matches!(e.on_error, Some(JsonBehavior::Error));
     let selected = {
         let vars = Vars { named: vars.clone() };
-        let zone = Zone { io: &ex.cx.se.io, use_tz: false };
+        let ctype = ex.se().io_ctx().env.database_text().ctype;
+        let zone = Zone { io: &ex.cx.se.io, use_tz: false, ctype };
         let evaluate = if e.op == SqlJsonOp::Exists { execute_exists } else { execute };
         let encoding = ex.cx.se.io_ctx().env.database_text().encoding;
         evaluate(path, Item::Json(Cow::Borrowed(context)), &vars, zone, encoding, !raise).and_then(|found| select(e, path.strict, found))
@@ -333,8 +335,9 @@ pub fn json_table_rows(ex: &mut Executor, t: &JsonTableExpr, row: &[Datum]) -> R
 fn path_items(ex: &mut Executor, level: &JsonTableLevel, context: &Jsonb, vars: &Passing, raise: bool) -> Result<Vec<Jsonb>> {
     let path = jsonpath::parse(&level.path)?;
     let vars = Vars { named: vars.clone() };
-    let zone = Zone { io: &ex.cx.se.io, use_tz: false };
+    let ctype = ex.se().io_ctx().env.database_text().ctype;
     let encoding = ex.cx.se.io_ctx().env.database_text().encoding;
+    let zone = Zone { io: &ex.cx.se.io, use_tz: false, ctype };
     let found = execute(&path, Item::Json(Cow::Borrowed(context)), &vars, zone, encoding, !raise)?;
     if found.suppressed {
         return Ok(Vec::new());

@@ -36,6 +36,8 @@ pub struct PartInfo {
     pub name: String,
     pub strategy: u8,
     pub key_types: Vec<TypeId>,
+    /// `key_types` with the collation of each item.
+    pub key_orders: Vec<(TypeId, Oid)>,
     pub key_names: Vec<String>,
     /// Non-default partitions with their bounds, in descriptor order.
     pub children: Vec<(Oid, ResolvedBound)>,
@@ -79,6 +81,7 @@ pub fn part_info(cx: &ExecContext, oid: Oid) -> Result<Rc<PartInfo>> {
     let key_types = partition::key_types(rel);
     let key_names = partition::key_names(rel);
     let env = &cx.se.env;
+    let key_orders = partition::key_orders(env, rel);
     let mut children = Vec::new();
     let mut default = None;
     let ordered = snap.ordered_children(oid);
@@ -105,6 +108,7 @@ pub fn part_info(cx: &ExecContext, oid: Oid) -> Result<Rc<PartInfo>> {
         name: rel.name.clone(),
         strategy: key.strategy,
         key_types,
+        key_orders,
         key_names,
         children,
         default,
@@ -196,7 +200,7 @@ pub fn find_partition(ex: &mut Executor, info: &PartInfo, key: &[Datum]) -> Resu
         }
         let h = hash.unwrap_or(0);
         let env = ex.cx.se.env.clone();
-        if partition::bound_accepts(&env, &info.key_types, bound, key, &mut || Ok(h))? {
+        if partition::bound_accepts(&env, &info.key_orders, bound, key, &mut || Ok(h))? {
             return Ok(Some(*oid));
         }
     }

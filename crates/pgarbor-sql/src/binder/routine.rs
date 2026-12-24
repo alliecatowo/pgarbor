@@ -23,7 +23,8 @@ use pgarbor_catalog::acl::RoleGraph;
 use pgarbor_catalog::builtin::PLPGSQL_VALIDATOR;
 use pgarbor_catalog::ext::LanguageEngine;
 use pgarbor_catalog::model::{ArgMode, FuncArg, FuncKind, FuncVolatility, Function, Language};
-use pgarbor_catalog::{CatalogEnv, CatalogSnapshot, StoredExpr};
+use pgarbor_catalog::search_path::SearchPathItem;
+use pgarbor_catalog::{CatalogEnv, CatalogSnapshot, SearchPath, StoredExpr};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::CastContext;
 use pgarbor_types::context::TypeEnv;
@@ -730,7 +731,10 @@ pub fn bind_create_routine(b: &mut Binder<'_>, cr: &CreateRoutine) -> Result<Bou
         // WINDOW definition that PG refuses for other reasons (such as a changed routine kind) keeps PG's error.
         return Err(PgError::unimplemented("SQL-37", "user-defined window functions (WINDOW)"));
     }
-    validate(b, &function, &lang, source.as_ref(), analyzed)?;
+    match body_env(b.env, &config, analyzed.is_some())? {
+        Some(env) => validate_in(b, &env, &function, &lang, source.as_ref())?,
+        None => validate(b, &function, &lang, source.as_ref(), analyzed)?,
+    }
     let validator = Some(lang.validator).filter(|v| *v != 0 && Validator::of(b.env, *v) == Validator::User);
     Ok(BoundStatement::CreateFunction(Box::new(BoundCreateFunction {
         function,
@@ -738,6 +742,55 @@ pub fn bind_create_routine(b: &mut Binder<'_>, cr: &CreateRoutine) -> Result<Bou
         config,
         validator,
     })))
+}
+
+/// The environment a string body is checked in when the routine has its own `search_path`: PG
+/// `ProcedureCreate` runs the validator with the SET clauses in effect, unless
+/// `check_function_bodies` is off. A SQL-standard body is analyzed before that, with the session's
+/// path, and `FROM CURRENT` / `RESET` leave the session's path in effect.
+fn body_env(env: &CatalogEnv, config: &[ConfigChange], standard_body: bool) -> Result<Option<CatalogEnv>> {
+    if standard_body || !env.check_function_bodies() {
+        return Ok(None);
+    }
+    let mut values = None;
+    for change in config {
+        match change {
+            ConfigChange::Set { name, values: v } if name.eq_ignore_ascii_case("search_path") => values = Some(v),
+            ConfigChange::FromCurrent { name } | ConfigChange::Reset { name } if name.eq_ignore_ascii_case("search_path") => {
+                values = None
+            }
+            ConfigChange::ResetAll => values = None,
+            _ => {}
+        }
+    }
+    let Some(values) = values else { return Ok(None) };
+    let items = values
+        .iter()
+        .map(|v| if v == "$user" { SearchPathItem::CurrentUser } else { SearchPathItem::Name(v.clone()) })
+        .collect();
+    Ok(Some(env.with_current_user(env.current_user(), &SearchPath { items })?))
+}
+
+/// [`validate`] under `env` instead of the statement's environment.
+fn validate_in(
+    b: &mut Binder<'_>,
+    env: &CatalogEnv,
+    f: &Function,
+    lang: &Language,
+    source: Option<&BodySource>,
+) -> Result<()> {
+    let ctx = BindContext {
+        env,
+        session: b.ctx.session.clone(),
+        io_config: b.ctx.io_config.clone(),
+        statement_timestamp: b.ctx.statement_timestamp,
+        declared_params: Vec::new(),
+        transform_null_equals: b.ctx.transform_null_equals,
+    };
+    let mut inner = Binder::new(&ctx, b.src);
+    let checked = validate(&mut inner, f, lang, source, None);
+    b.notices.append(&mut inner.notices);
+    checked
 }
 
 /// What `pg_language.lanvalidator` names. PostgreSQL calls that function whatever the handler is.

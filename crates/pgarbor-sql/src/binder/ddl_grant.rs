@@ -367,7 +367,7 @@ fn default_acl_privilege(name: &Ident) -> Result<(&'static str, u32)> {
 /// A grantee of `ALTER DEFAULT PRIVILEGES`: unquoted `PUBLIC` is OID 0, other names go through
 /// [`role_from_ident`] (42704 for unknown roles).
 fn default_acl_grantee(b: &mut Binder, id: &Ident) -> Result<Oid> {
-    if id.quote_style.is_none() && id.value.eq_ignore_ascii_case("public") {
+    if id.value == "public" || (id.quote_style.is_none() && id.value.eq_ignore_ascii_case("public")) {
         return Ok(0);
     }
     role_from_ident(b, id)
@@ -667,7 +667,8 @@ fn grantee_oid(b: &mut Binder, grantee: &Grantee) -> Result<Oid> {
     match &grantee.name {
         Some(GranteeName::ObjectName(name)) => match name.0.as_slice() {
             [ObjectNamePart::Identifier(id)] => {
-                if id.quote_style.is_none() && id.value.eq_ignore_ascii_case("public") {
+                // PG reads `"public"` as PUBLIC too.
+                if id.value == "public" || (id.quote_style.is_none() && id.value.eq_ignore_ascii_case("public")) {
                     return Ok(0);
                 }
                 role_from_ident(b, id)
