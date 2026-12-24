@@ -555,7 +555,7 @@ fn auto_updatable_error(q: &BoundQuery) -> Option<&'static str> {
     if !q.ctes.is_empty() {
         return Some("Views containing WITH are not automatically updatable.");
     }
-    if q.limit.is_some() || q.offset.is_some() {
+    if q.limit.is_some() || q.limit_all || q.offset.is_some() {
         return Some("Views containing LIMIT or OFFSET are not automatically updatable.");
     }
     let sel = match &q.body {
