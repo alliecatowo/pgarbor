@@ -24,7 +24,7 @@ fn two_open_transactions_change_different_objects() {
     b.simple_query("COMMIT").expect("commit b");
 
     // Both commits are in the catalog every session reads.
-    a.simple_query("SELECT k FROM a, b").expect("a sees both");
+    a.simple_query("SELECT a.k, b.k FROM a, b").expect("a sees both");
     for gone in ["SELECT * FROM old_a", "SELECT * FROM old_b"] {
         let error = a.simple_query(gone).expect_err(gone);
         assert_eq!(error.sqlstate.code(), "42P01", "{gone}");
