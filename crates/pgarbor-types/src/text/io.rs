@@ -190,7 +190,7 @@ pub(crate) fn text_from_wire(buf: &[u8]) -> Result<String> {
 }
 
 /// Validate a binary text payload: UTF-8 and no NUL bytes. The first offending byte wins.
-fn verify_utf8(buf: &[u8]) -> Result<&str> {
+pub fn verify_utf8(buf: &[u8]) -> Result<&str> {
     let nul = buf.iter().position(|&b| b == 0);
     match std::str::from_utf8(buf) {
         Ok(s) => match nul {
