@@ -437,3 +437,19 @@ fn a_single_out_record_is_the_result() {
         ],
     );
 }
+
+/// A field or an element of an expression is an index element only inside parentheses of its own.
+#[test]
+fn an_index_element_takes_parentheses_around_a_field() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TYPE r AS (a int, b int); CREATE TABLE t(a int, b int, c int[])");
+    check(
+        &mut s,
+        &[
+            ("CREATE INDEX ON t ((ROW(a, b)::r).a)", "42601 syntax error at or near \".\""),
+            ("CREATE INDEX ON t ((c)[1])", "42601 syntax error at or near \"[\""),
+            ("CREATE INDEX ON t (((ROW(a, b)::r).a), (c[1]), abs(a))", ""),
+        ],
+    );
+}
