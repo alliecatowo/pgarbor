@@ -945,7 +945,7 @@ pub(super) fn default_sort_op(b: &mut Binder, ty: TypeId, descending: bool, pos:
 fn check_default_sort_ops(b: &mut Binder, ty: TypeId, descending: bool, pos: Option<u32>) -> Result<()> {
     let lt = if descending { ">" } else { "<" };
     let op_ty = comparison_type(b.env, ty);
-    if lookup_op(b, lt, op_ty, pos)?.is_none() || !compare::has_default_comparison(b.env, op_ty.oid) {
+    if lookup_op(b, lt, op_ty, pos)?.is_none() || !compare::has_default_comparison(b.env, sort_group_type(b.env, ty).oid) {
         return Err(no_ordering_op(b.type_name(ty), pos));
     }
     check_equality_op(b, ty, pos)
@@ -959,7 +959,7 @@ pub(super) fn require_equality_op(b: &mut Binder, ty: TypeId, pos: Option<u32>) 
 fn check_equality_op(b: &mut Binder, ty: TypeId, pos: Option<u32>) -> Result<()> {
     let op_ty = comparison_type(b.env, ty);
     // `=` on an array or composite resolves whatever it holds; the type has equality only if that does.
-    if lookup_op(b, "=", op_ty, pos)?.is_none() || !compare::has_equality(b.env, op_ty.oid) {
+    if lookup_op(b, "=", op_ty, pos)?.is_none() || !compare::has_equality(b.env, sort_group_type(b.env, ty).oid) {
         return Err(no_equality_op(b.type_name(ty), pos));
     }
     Ok(())

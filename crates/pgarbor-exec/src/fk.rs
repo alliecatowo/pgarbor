@@ -638,9 +638,13 @@ fn changed_through_casts(ex: &mut Executor, td: &TableDesc, fk: &FkDesc, old: &[
     if casts.iter().all(Option::is_none) {
         return Ok(None);
     }
+    // A key with a NULL is checked (or, MATCH FULL, refused) without calling anything.
+    if key_vals(new, &fk.cols)?.iter().any(Datum::is_null) {
+        return Ok(Some(true));
+    }
     for ((attnum, from), cast) in fk.cols.iter().zip(&fk_types).zip(casts) {
         let (was, is) = (col_val(old, *attnum)?, col_val(new, *attnum)?);
-        if was.is_null() || is.is_null() {
+        if was.is_null() {
             return Ok(Some(true));
         }
         let equal = match cast {
@@ -651,7 +655,7 @@ fn changed_through_casts(ex: &mut Executor, td: &TableDesc, fk: &FkDesc, old: &[
                 }
                 let is = crate::eval_cast::cast_value(ex.cx, is, *from, to, CastContext::Implicit)?;
                 let was = crate::eval_cast::cast_value(ex.cx, was, *from, to, CastContext::Implicit)?;
-                not_distinct(&ex.cx.se.env, to, &was, &is)?
+                !is.is_null() && not_distinct(&ex.cx.se.env, to, &was, &is)?
             }
             None => not_distinct(&ex.cx.se.env, *from, &was, &is)?,
         };

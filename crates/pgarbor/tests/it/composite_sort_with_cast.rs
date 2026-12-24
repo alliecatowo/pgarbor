@@ -20,4 +20,9 @@ fn an_implicit_cast_does_not_make_the_sort_operator_ambiguous() {
     let found = rows(&mut s, "SELECT c_to_int(a), count(*) FROM t GROUP BY a ORDER BY a DESC");
     assert_eq!(found, [[Datum::Int4(2), Datum::Int8(2)], [Datum::Int4(1), Datum::Int8(1)]]);
     assert_eq!(rows(&mut s, "SELECT DISTINCT a FROM t").len(), 2);
+    // A column that cannot be compared still says so, whatever rows there are.
+    execute(&mut s, "CREATE TYPE j AS (x json)");
+    execute(&mut s, "CREATE TABLE jt(a j)");
+    let error = s.simple_query("SELECT * FROM jt ORDER BY a").expect_err("json has no order");
+    assert_eq!(error.message, "could not identify an ordering operator for type j");
 }
