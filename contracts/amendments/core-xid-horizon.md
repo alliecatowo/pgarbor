@@ -7,3 +7,4 @@
   `freeze_limit`, all defaulting to 0.
 - `standalone_directory_entries` takes the oldest id.
 - `SessionInfo` and `ExecTxn` gain `oldest_xid`.
+- `BoundVacuum` gains `freeze` and `skip_database_stats`.
