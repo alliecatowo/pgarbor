@@ -206,16 +206,26 @@ else
 fi
 
 # --- 5. PostgreSQL source reference (REL_18_7) ----------------------------------------------
+# The version is read from configure.ac (AC_INIT([PostgreSQL], [x.y])). An existing checkout of
+# another version (for example 18.6 from before the move) is moved aside and replaced.
+pg_src_version() {
+  sed -n 's/^AC_INIT(\[PostgreSQL\], \[\([^]]*\)\].*/\1/p' "$1/configure.ac" 2>/dev/null | head -1
+}
 say "PG source reference"
-if [ -d "$PG_SRC_DIR/src" ]; then
-  ok "PG source present at $PG_SRC_DIR"
+if [ -d "$PG_SRC_DIR/src" ] && [ "$(pg_src_version "$PG_SRC_DIR")" = "$PG_WANT" ]; then
+  ok "PG source $PG_WANT present at $PG_SRC_DIR"
 elif [ "${SKIP_PG_SOURCE:-0}" = 1 ]; then
   warn "PG source skipped (SKIP_PG_SOURCE=1)"
 else
+  if [ -d "$PG_SRC_DIR/src" ]; then
+    old="$(pg_src_version "$PG_SRC_DIR")"; old="${old:-unknown}"
+    warn "PG source at $PG_SRC_DIR is $old, want $PG_WANT; moving it aside to $PG_SRC_DIR.$old"
+    rm -rf "$PG_SRC_DIR.$old"; mv "$PG_SRC_DIR" "$PG_SRC_DIR.$old"
+  fi
   mkdir -p "$(dirname "$PG_SRC_DIR")"; rm -rf "$PG_SRC_DIR.partial"
-  if timeout 240 git clone -q --depth 1 --branch REL_18_7 https://github.com/postgres/postgres.git "$PG_SRC_DIR.partial" \
+  if timeout 240 git clone -q --depth 1 --branch "REL_${PG_WANT//./_}" https://github.com/postgres/postgres.git "$PG_SRC_DIR.partial" \
      && mv "$PG_SRC_DIR.partial" "$PG_SRC_DIR"; then
-    ok "PG source REL_18_7 cloned to $PG_SRC_DIR"
+    ok "PG source REL_${PG_WANT//./_} cloned to $PG_SRC_DIR"
   else
     rm -rf "$PG_SRC_DIR.partial"; warn "PG source clone failed (optional for most work)"
   fi

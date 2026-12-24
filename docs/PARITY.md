@@ -1,6 +1,6 @@
-# PostgreSQL 18.6 parity tracker
+# PostgreSQL 18.7 parity tracker
 
-The goal is complete behavioral parity with PostgreSQL 18.6, plus live branching from one `.pga` file.
+The goal is complete behavioral parity with PostgreSQL 18.7, plus live branching from one `.pga` file.
 Every number here comes from a real run of the recorded PostgreSQL corpus (`./check`).
 
 ## Score

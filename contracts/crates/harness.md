@@ -6,7 +6,7 @@ removed; see `contracts/amendments/harness-05-factory-removal.md`.
 ## 1. Purpose
 
 - **`pgarbor_harness`**: the independent, deterministic verifier (RFC 002 §2A). It:
-  - runs the pinned PostgreSQL 18.6 oracle;
+  - runs the pinned PostgreSQL 18.7 oracle;
   - records reference behavior;
   - runs the same cases against PGArbor over the PG wire;
   - compares exactly and classifies every item into one Outcome;
@@ -44,8 +44,8 @@ do, on recorded PG output.
 
 ## 4. Pinned oracle (ARCHITECTURE §0.6)
 
-- Image: `docker.io/library/postgres@sha256:74935e72241653ca55e0414067e6d8763aceb8a810eb51b452253ec3dcfc4336`.
-  `server_version` is `18.6 (Debian 18.6-1.pgdg13+2)`.
+- Image: `docker.io/library/postgres@sha256:ee424c089b6914364967a22e5a14775073126c4ac9e6b4b2e377d48dfea46f4f`.
+  `server_version` is `18.7 (Debian 18.7-1.pgdg13+5)`.
 - initdb: `--encoding=UTF8 --locale-provider=builtin --locale=C.UTF-8`.
 - Server GUCs: `TimeZone=UTC`, `DateStyle=ISO, MDY`, `IntervalStyle=postgres`,
   `extra_float_digits=1`, `lc_messages=C.UTF-8`, `autovacuum=off`, plus performance-only
@@ -90,7 +90,7 @@ Example (abridged):
   "case_sha256": "<sha256 of the yaml bytes>",
   "format": "pgarbor-expected/1",
   "reference": {"fingerprint_sha256": "<sha>", "image_digest": "sha256:74935e72...",
-                "server_version": "18.6 (Debian 18.6-1.pgdg13+2)"},
+                "server_version": "18.7 (Debian 18.7-1.pgdg13+5)"},
   "transcript": {
     "case_id": "errors.unique-violation-extended", "endpoint": "reference",
     "setup": [{"index": 0, "session": "setup", "kind": "sql", "txn_status": "I",

@@ -152,6 +152,7 @@ cargo test --workspace                          # from the repo root
 
 - [`docs/rfcs/PGARBOR_RFC_001.md`](docs/rfcs/PGARBOR_RFC_001.md): vision and architecture
 - [`docs/rfcs/PGARBOR_RFC_002_AUTONOMOUS_VERIFICATION.md`](docs/rfcs/PGARBOR_RFC_002_AUTONOMOUS_VERIFICATION.md): verification
+- [`docs/upgrading.md`](docs/upgrading.md): which files older builds cannot open, and what to do after an upgrade
 - [`contracts/ARCHITECTURE.md`](contracts/ARCHITECTURE.md): frozen architecture contract
 - `contracts/crates/*.md`: per-crate contracts
 
