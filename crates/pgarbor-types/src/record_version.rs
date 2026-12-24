@@ -158,6 +158,23 @@ pub fn readable<'a>(env: &dyn TypeEnv, mode: CompositeMismatch, type_oid: Oid, v
     })
 }
 
+/// `value`, of type `type_oid` and without a stamp, saying which type it has, for where that type is no longer
+/// known. It is read as [`check_fields`] reads it, with NULL for each attribute added since. A value of no
+/// composite type stays as it is.
+pub fn named(env: &dyn TypeEnv, mode: CompositeMismatch, type_oid: Oid, value: Record) -> Result<Record> {
+    let Some((type_oid, now)) = composite_version(env, type_oid) else {
+        return Ok(value);
+    };
+    let mut fields = match check_fields(env, mode, type_oid, &value)? {
+        Some(fields) => fields,
+        None => value.into_fields(),
+    };
+    if fields.len() < now.natts {
+        fields.resize(now.natts, Datum::Null);
+    }
+    Ok(stamped(env, type_oid, fields))
+}
+
 /// The type that names the fields of `value`, which an expression of type `type_oid` gave: a value of a
 /// named type stays one where it is seen as `record` or as a domain (PG reads the type from the datum).
 pub fn own_type(type_oid: Oid, value: &Record) -> Oid {

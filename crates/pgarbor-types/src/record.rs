@@ -676,22 +676,27 @@ fn btrecordcmp(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     Ok(Datum::Int4(v))
 }
 
+/// Argument `i` as the `record` result: it keeps the name of its type.
+fn given_back(ctx: &FuncCtx, i: usize, value: &Datum) -> Result<Datum> {
+    match value {
+        Datum::Record(record) if record.stamp().is_none() && ctx.arg_type(i).oid != crate::oids::RECORD => {
+            let type_oid = crate::registry::base_type(ctx.env, ctx.arg_type(i).oid);
+            record_version::named(ctx.env, ctx.io.composite_mismatch, type_oid, record.clone()).map(Datum::Record)
+        }
+        _ => Ok(value.clone()),
+    }
+}
+
 fn record_larger(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let (a, b) = two(args)?;
-    if record_ord_value(ctx, a, b)? == Ordering::Greater {
-        Ok(a.clone())
-    } else {
-        Ok(b.clone())
-    }
+    let i = if record_ord_value(ctx, a, b)? == Ordering::Greater { 0 } else { 1 };
+    given_back(ctx, i, if i == 0 { a } else { b })
 }
 
 fn record_smaller(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let (a, b) = two(args)?;
-    if record_ord_value(ctx, a, b)? == Ordering::Less {
-        Ok(a.clone())
-    } else {
-        Ok(b.clone())
-    }
+    let i = if record_ord_value(ctx, a, b)? == Ordering::Less { 0 } else { 1 };
+    given_back(ctx, i, if i == 0 { a } else { b })
 }
 
 // ---------------------------------------------------------------------------------------------

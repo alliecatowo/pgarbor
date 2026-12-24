@@ -297,3 +297,14 @@ fn a_row_goes_into_a_variable_that_holds_none_after_its_type_changed() {
     execute(&mut s, "CREATE FUNCTION g() RETURNS text LANGUAGE plpgsql AS $$ DECLARE v u; n u; BEGIN v := row(1,2); EXECUTE 'ALTER TYPE u DROP ATTRIBUTE a'; n := v; RETURN n::text; END $$");
     assert_eq!(seen(&mut s, "SELECT g()"), "(2)");
 }
+
+#[test]
+fn an_old_value_seen_as_a_record_has_the_attributes_added_since() {
+    let (_dir, db) = old_reshaped_file();
+    let mut s = session(&db, "main");
+    execute(&mut s, "ALTER TYPE m ADD ATTRIBUTE c int");
+    assert_eq!(seen(&mut s, "SELECT max(v)::text || min(v)::text FROM hm"), "(300,2,)(1,2,)");
+    assert_eq!(seen(&mut s, "SELECT to_jsonb(max(v)) ? 'f3' OR to_jsonb(max(v)) ? 'c' FROM hm"), "t");
+    execute(&mut s, "CREATE FUNCTION f() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN SELECT max(v) INTO r FROM hm; RETURN r::text; END $$");
+    assert_eq!(seen(&mut s, "SELECT f()"), r#"("(300,2,)")"#);
+}

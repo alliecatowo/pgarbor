@@ -5,9 +5,10 @@ use std::rc::Rc;
 
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::composite::Stamp;
+use pgarbor_sql::ir::BoundExpr;
 use pgarbor_types::context::TypeEnv;
 use pgarbor_types::datum::Record;
-use pgarbor_types::{record_version, Datum, TypeId};
+use pgarbor_types::{oids, record_version, Datum, TypeId};
 
 use crate::context::ExecContext;
 
@@ -117,4 +118,19 @@ pub(crate) fn check_field_type(cx: &ExecContext, type_oid: Oid, field: usize, ex
         ))),
         _ => Ok(()),
     }
+}
+
+/// An aggregate over `record` gives back one of its inputs, whose type its result no longer names: the values
+/// of a composite type that do not say it themselves (from a file without stamps) get their stamp here.
+pub(crate) fn name_record_inputs(cx: &ExecContext, inputs: &[BoundExpr], values: &mut [Datum]) -> Result<()> {
+    for (input, value) in inputs.iter().zip(values) {
+        if let Datum::Record(record) = value {
+            if record.stamp().is_none() && input.ty.oid != oids::RECORD {
+                let type_oid = pgarbor_types::registry::base_type(&cx.se.env, input.ty.oid);
+                let io = cx.se.io_ctx();
+                *record = record_version::named(io.env, io.config.composite_mismatch, type_oid, std::mem::replace(record, Record::from(Vec::new())))?;
+            }
+        }
+    }
+    Ok(())
 }
