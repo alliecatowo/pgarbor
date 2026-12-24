@@ -21,7 +21,6 @@ use crate::spi;
 pub fn exec_ext(cx: &mut ExecContext, stmt: &ExtDdl) -> Result<ExecResult> {
     crate::rel_locks::lock_ext_tables(cx, stmt)?;
     let tag = stmt.tag();
-    cx.txn.check_writable(tag)?;
     if let ExtDdl::AlterExtensionSchema { name, schema } = stmt {
         let env = cx.se.env.clone();
         let snap = env.snapshot();

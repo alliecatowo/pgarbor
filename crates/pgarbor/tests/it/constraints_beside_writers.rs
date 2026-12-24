@@ -360,3 +360,78 @@ fn a_domain_held_inside_another_value_refuses_a_checking_change() {
         assert_eq!(error.message, format!("cannot alter type \"d\" because column \"{column}\" uses it"), "{container}");
     }
 }
+
+/// PostgreSQL refuses a statement in a read-only transaction before it locks anything, so who holds the
+/// tables makes no difference.
+#[test]
+fn a_read_only_transaction_is_refused_before_any_lock() {
+    let (db, mut s) = database(&[
+        "CREATE TABLE t (i int, j int)",
+        "CREATE TABLE ref (k int PRIMARY KEY)",
+        "CREATE TABLE fkt (k int)",
+        "ALTER TABLE fkt ADD CONSTRAINT fk FOREIGN KEY (k) REFERENCES ref NOT VALID",
+        "CREATE VIEW v AS SELECT i FROM t",
+        "CREATE STATISTICS st0 ON i, j FROM t",
+        "CREATE PUBLICATION pub0 FOR TABLE t",
+        "CREATE POLICY p0 ON t USING (true)",
+        "CREATE FUNCTION tf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN new; END'",
+        "CREATE TRIGGER tr0 BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION tf()",
+        "CREATE FUNCTION f(int) RETURNS bool LANGUAGE sql IMMUTABLE AS 'SELECT true'",
+        "CREATE DOMAIN d AS int CONSTRAINT c0 CHECK (VALUE > -100)",
+        "CREATE DOMAIN d2 AS int",
+        "CREATE SCHEMA sc",
+        "CREATE TABLE sc.u (x int)",
+        "CREATE TYPE e AS ENUM ('a')",
+        "CREATE TABLE pt (i int) PARTITION BY RANGE (i)",
+        "CREATE TABLE pt1 PARTITION OF pt FOR VALUES FROM (0) TO (10)",
+        "CREATE TABLE typed (a d, b d2, c e, z int CHECK (f(z)))",
+        "CREATE TABLE ser (n serial)",
+    ]);
+    let mut holder = session(&db, "main");
+    execute(&mut holder, "BEGIN");
+    execute(&mut holder, "LOCK TABLE t, v, ref, fkt, pt1, typed, sc.u, ser IN ACCESS EXCLUSIVE MODE");
+    execute(&mut s, "SET lock_timeout = '200ms'");
+
+    let mut wrong = Vec::new();
+    for (command, statement) in [
+        ("CREATE STATISTICS", "CREATE STATISTICS st ON i, j FROM t"),
+        ("ALTER STATISTICS", "ALTER STATISTICS st0 SET STATISTICS 10"),
+        ("DROP STATISTICS", "DROP STATISTICS st0"),
+        ("CREATE PUBLICATION", "CREATE PUBLICATION pub FOR TABLE t"),
+        ("ALTER PUBLICATION", "ALTER PUBLICATION pub0 SET TABLE t"),
+        ("ALTER PUBLICATION", "ALTER PUBLICATION pub0 SET (publish = 'insert')"),
+        ("DROP PUBLICATION", "DROP PUBLICATION pub0"),
+        ("CREATE POLICY", "CREATE POLICY p ON t USING (true)"),
+        ("ALTER POLICY", "ALTER POLICY p0 ON t USING (false)"),
+        ("DROP POLICY", "DROP POLICY p0 ON t"),
+        ("CREATE TRIGGER", "CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION tf()"),
+        ("ALTER TRIGGER", "ALTER TRIGGER tr0 ON t RENAME TO tr1"),
+        ("ALTER TABLE", "ALTER TABLE t DISABLE TRIGGER tr0"),
+        ("DROP TRIGGER", "DROP TRIGGER tr0 ON t"),
+        ("CREATE VIEW", "CREATE VIEW v2 AS SELECT i FROM t"),
+        ("CREATE VIEW", "CREATE OR REPLACE VIEW v AS SELECT i FROM t"),
+        ("DROP VIEW", "DROP VIEW v"),
+        ("CREATE INDEX", "CREATE INDEX ON pt (i)"),
+        ("ALTER DOMAIN", "ALTER DOMAIN d ADD CHECK (VALUE > 0)"),
+        ("ALTER DOMAIN", "ALTER DOMAIN d SET NOT NULL"),
+        ("ALTER DOMAIN", "ALTER DOMAIN d VALIDATE CONSTRAINT c0"),
+        ("DROP DOMAIN", "DROP DOMAIN d CASCADE"),
+        ("DROP DOMAIN", "DROP DOMAIN d2 CASCADE"),
+        ("DROP TYPE", "DROP TYPE e CASCADE"),
+        ("DROP FUNCTION", "DROP FUNCTION f(int) CASCADE"),
+        ("DROP FUNCTION", "DROP FUNCTION tf() CASCADE"),
+        ("DROP SCHEMA", "DROP SCHEMA sc CASCADE"),
+        ("DROP TABLE", "DROP TABLE t CASCADE"),
+        ("ALTER TABLE", "ALTER TABLE fkt VALIDATE CONSTRAINT fk"),
+        ("TRUNCATE TABLE", "TRUNCATE ser RESTART IDENTITY"),
+    ] {
+        execute(&mut s, "BEGIN READ ONLY");
+        let expected = format!("25006 cannot execute {command} in a read-only transaction");
+        let got = s.simple_query(statement).err().map(|e| format!("{} {}", e.sqlstate.code(), e.message));
+        if got.as_deref() != Some(expected.as_str()) {
+            wrong.push(format!("{statement}: {got:?}"));
+        }
+        execute(&mut s, "ROLLBACK");
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
