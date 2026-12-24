@@ -153,6 +153,11 @@ pub fn exec_drop(cx: &mut ExecContext, d: &BoundDrop) -> Result<ExecResult> {
     let before = cx.se.env.clone();
     let (_, outcome) = run_ddl(cx, |ddl| ddl.drop_by_names(d.kind, &d.targets, d.if_exists, behavior))?;
     crate::rel_locks::lock_dropped(cx, before.snapshot(), &outcome.dropped)?;
+    let temp = before.existing_temp_namespace();
+    let was_temp = |oid| before.snapshot().relation(oid).is_some_and(|r| Some(r.namespace) == temp);
+    if outcome.dropped.iter().any(|a| a.class == pgarbor_catalog::model::ObjClass::Relation && was_temp(a.oid)) {
+        cx.txn.note_temp_drop();
+    }
     run_followups(cx, &outcome.follow_ups, None, &[])?;
     Ok(ExecResult::command(tag))
 }

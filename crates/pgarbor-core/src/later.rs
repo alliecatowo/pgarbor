@@ -24,13 +24,29 @@ pub enum StorageChange {
     Frozen,
 }
 
-type Changed = BTreeMap<RelId, StorageChange>;
+type Changed = BTreeMap<RelId, Change>;
+
+/// The last storage change of a relation.
+#[derive(Clone, Debug)]
+pub(crate) struct Change {
+    at: CommitSeq,
+    kind: StorageChange,
+    /// The database and the shared tree as the commit left them, where a frozen relation's rows are read:
+    /// later commits change them under ids an older snapshot does not see.
+    tree: Option<(TreeSnapshot, Option<TreeSnapshot>)>,
+}
+
+impl PartialEq for Change {
+    fn eq(&self, other: &Change) -> bool {
+        (self.at, self.kind) == (other.at, other.kind)
+    }
+}
 
 #[derive(Debug, Default)]
 struct Inner {
     /// Transactions with a snapshot of their own, by id, and when it was taken (0: about to be).
     readers: HashMap<TxnId, CommitSeq>,
-    changes: HashMap<(BranchId, Oid, RelId), (CommitSeq, StorageChange)>,
+    changes: HashMap<(BranchId, Oid, RelId), Change>,
 }
 
 /// Committed storage changes that a running transaction may have to know.
@@ -47,6 +63,13 @@ impl StorageChanges {
         self.inner().readers.insert(txn, taken);
     }
 
+    /// Transaction `txn` has to know the changes after `taken` until it ends.
+    pub(crate) fn keep_since(&self, txn: TxnId, taken: CommitSeq) {
+        let mut inner = self.inner();
+        let kept = inner.readers.entry(txn).or_insert(taken);
+        *kept = (*kept).min(taken);
+    }
+
     pub(crate) fn remove_reader(&self, txn: TxnId) {
         let mut inner = self.inner();
         if inner.readers.remove(&txn).is_none() {
@@ -54,32 +77,44 @@ impl StorageChanges {
         }
         match inner.readers.values().min().copied() {
             None => inner.changes.clear(),
-            Some(oldest) => inner.changes.retain(|_, (seq, _)| *seq > oldest),
+            Some(oldest) => inner.changes.retain(|_, change| change.at > oldest),
         }
     }
 
     /// The commit `seq` made `changes`. Called before its table locks go, so whoever gets one sees them.
-    pub(crate) fn publish(&self, branch: BranchId, database: Oid, seq: CommitSeq, changes: &[(SubXactId, RelId, StorageChange)]) {
+    /// `head` reads the trees the commit left; it is called only when a reader needs them.
+    pub(crate) fn publish(
+        &self,
+        branch: BranchId,
+        database: Oid,
+        seq: CommitSeq,
+        changes: &[(SubXactId, RelId, StorageChange)],
+        head: impl FnOnce() -> Option<(TreeSnapshot, Option<TreeSnapshot>)>,
+    ) {
         let mut inner = self.inner();
         if inner.readers.is_empty() {
             return;
         }
-        for (_, relid, change) in changes {
-            inner.changes.insert((branch, database, *relid), (seq, *change));
+        let head = changes.iter().any(|c| c.2 == StorageChange::Frozen).then(head).flatten();
+        for (_, relid, kind) in changes {
+            let tree = head.clone().filter(|_| *kind == StorageChange::Frozen);
+            inner.changes.insert((branch, database, *relid), Change { at: seq, kind: *kind, tree });
         }
     }
 
     pub(crate) fn since(&self, branch: BranchId, database: Oid, seq: CommitSeq) -> Changed {
         let inner = self.inner();
-        let of_database = inner.changes.iter().filter(|((b, d, _), (at, _))| *b == branch && *d == database && *at > seq);
-        of_database.map(|((_, _, relid), (_, change))| (*relid, *change)).collect()
+        let of_database = inner.changes.iter().filter(|((b, d, _), c)| *b == branch && *d == database && c.at > seq);
+        of_database.map(|((_, _, relid), change)| (*relid, change.clone())).collect()
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 enum Source {
     Later,
     Nowhere,
+    /// The trees as one commit left them.
+    At(TreeSnapshot, Option<TreeSnapshot>),
 }
 
 /// Committed data newer than a transaction's snapshot, and the keys that are read from it.
@@ -90,28 +125,39 @@ pub struct LaterCatalog {
     commit_seq: CommitSeq,
     changed: Changed,
     /// What this transaction has emptied or rewritten itself, which no other has been told of yet.
-    own: Changed,
+    own: BTreeMap<RelId, StorageChange>,
     /// Disjoint key ranges `[low, high)` in key order that are not read from the snapshot.
     ranges: Vec<(Vec<u8>, Vec<u8>, Source)>,
 }
 
 impl LaterCatalog {
-    pub(crate) fn new(tree: TreeSnapshot, shared: Option<TreeSnapshot>, commit_seq: CommitSeq, changed: Changed, own: Changed) -> LaterCatalog {
+    pub(crate) fn new(tree: TreeSnapshot, shared: Option<TreeSnapshot>, commit_seq: CommitSeq, changed: Changed, own: BTreeMap<RelId, StorageChange>) -> LaterCatalog {
         // Sequences are not versioned: their state is always the latest.
         let latest = (SpaceId::CATALOG.prefix().to_vec(), SpaceId(SpaceId::SEQUENCES.0 + 1).prefix().to_vec());
         // The versions of the catalog, `cat:version` and so on, are beside it.
         let version = |end: &[u8]| [&SpaceId::BRANCH_META.prefix()[..], end].concat();
         let mut ranges = vec![(latest.0, latest.1, Source::Later), (version(b"cat:"), version(b"cat;"), Source::Later)];
-        for (relid, change) in changed.iter().filter(|(relid, _)| !own.contains_key(relid)).chain(&own) {
-            let source = match change {
+        let committed = changed.iter().filter(|(relid, _)| !own.contains_key(relid)).map(|(relid, change)| {
+            let source = match (change.kind, &change.tree) {
+                (StorageChange::Emptied, _) => Source::Nowhere,
+                (StorageChange::Frozen, Some((tree, shared))) => Source::At(tree.clone(), shared.clone()),
+                (StorageChange::Frozen, None) => Source::Later,
+            };
+            (relid, source)
+        });
+        let mine = own.iter().map(|(relid, kind)| {
+            let source = match kind {
                 StorageChange::Emptied => Source::Nowhere,
                 StorageChange::Frozen => Source::Later,
             };
+            (relid, source)
+        });
+        for (relid, source) in committed.chain(mine) {
             // The rows or entries, and where moved rows are.
             for first in [relid.to_be_bytes().to_vec(), positions_key(*relid)] {
                 let mut end = if first.len() == 4 { [&first[..], &[0xff; 9]].concat() } else { position_key(*relid, u64::MAX) };
                 end.push(0);
-                ranges.push((first, end, source));
+                ranges.push((first, end, source.clone()));
             }
         }
         ranges.sort_by(|a, b| a.0.cmp(&b.0));
@@ -122,7 +168,7 @@ impl LaterCatalog {
         self.commit_seq
     }
 
-    pub(crate) fn own(&self) -> &Changed {
+    pub(crate) fn own(&self) -> &BTreeMap<RelId, StorageChange> {
         &self.own
     }
 
@@ -137,6 +183,7 @@ impl LaterCatalog {
             None => Ok(None),
             Some((_, _, Source::Nowhere)) => Ok(Some(None)),
             Some((_, _, Source::Later)) => crate::txn::base_get(&self.tree, self.shared.as_ref(), key).map(Some),
+            Some((_, _, Source::At(tree, shared))) => crate::txn::base_get(tree, shared.as_ref(), key).map(Some),
         }
     }
 
@@ -153,10 +200,15 @@ impl LaterCatalog {
             if let Some((lower, upper)) = shared_keys::clip(lower, upper, from, low) {
                 out.push(crate::txn::base_scan(own.0, own.1, lower, upper)?);
             }
+            let there = match source {
+                Source::Later => Some((&self.tree, self.shared.as_ref())),
+                Source::Nowhere => None,
+                Source::At(tree, shared) => Some((tree, shared.as_ref())),
+            };
             if let Some((lower, upper)) = shared_keys::clip(lower, upper, low, high)
-                && *source == Source::Later
+                && let Some((tree, shared)) = there
             {
-                out.push(crate::txn::base_scan(&self.tree, self.shared.as_ref(), lower, upper)?);
+                out.push(crate::txn::base_scan(tree, shared, lower, upper)?);
             }
             from = high;
         }

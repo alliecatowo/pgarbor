@@ -95,6 +95,17 @@ impl Txn {
         self.indexed_later.iter().copied()
     }
 
+    /// The transaction dropped a temporary relation: no catalog shows any more that it used one. A rollback
+    /// to a savepoint does not undo that, as PG's `XACT_FLAGS_ACCESSEDTEMPNAMESPACE` stays.
+    pub fn note_temp_drop(&mut self) {
+        self.dropped_temp = true;
+    }
+
+    /// Whether [`Txn::note_temp_drop`] was called.
+    pub fn has_dropped_temp(&self) -> bool {
+        self.dropped_temp
+    }
+
     /// What the relation holds for older snapshots changes when the current subtransaction commits.
     pub fn note_storage_change(&mut self, relation: RelId, change: StorageChange) {
         self.storage_changes.push((self.current_subxact(), relation, change));

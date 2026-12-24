@@ -563,6 +563,9 @@ impl Session {
     /// Whether the open transaction created a temporary relation or holds a lock on one (PG
     /// `XACT_FLAGS_ACCESSEDTEMPNAMESPACE`).
     fn used_temp_relations(&mut self) -> Result<bool> {
+        if self.txn.as_ref().is_some_and(|t| t.has_dropped_temp()) {
+            return Ok(true);
+        }
         let session = self.handle.id();
         let env = self.refresh_env()?;
         let Some(temp) = env.existing_temp_namespace() else { return Ok(false) };

@@ -3464,7 +3464,19 @@ fn table_storage_clauses(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec<
     let mut remove: Vec<usize> = Vec::new();
     let mut user_am: Option<String> = None;
     let mut tablespace: Option<String> = None;
-    let mut n = 0;
+    // The relation name is not a clause: `public.tablespace` names a table called tablespace, so the scan
+    // starts after the name, which is one identifier or several joined by dots.
+    let is_name = |n: usize| sig.get(n).is_some_and(|&j| ident_text(&toks[j].token).is_some());
+    let mut n = if is_table { k + 1 } else { k + 2 };
+    if words.get(n).map(String::as_str) == Some("IF") {
+        n += 3;
+    }
+    if is_name(n) {
+        n += 1;
+        while sig.get(n).is_some_and(|&j| matches!(toks[j].token, Token::Period)) && is_name(n + 1) {
+            n += 2;
+        }
+    }
     while n < sig.len() {
         let i = sig[n];
         match &toks[i].token {
@@ -6519,7 +6531,7 @@ pub(crate) const NO_FROM_MARKER: &str = "\0pgarbor no from";
 fn mark_empty_select_list(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     let word = |i: Option<usize>| i.and_then(|i| bare_word(&toks[i].token));
     let mut out = Vec::with_capacity(toks.len());
-    // Whether a SELECT was seen at each level of parentheses: `AS SELECT` after one is a column label.
+    // Whether a SELECT or RETURNING was seen at each level of parentheses: `AS SELECT` after one is a column label.
     let mut selects = vec![false];
     let mut first = None;
     let (mut previous, mut marked) = (None, None);
@@ -6556,6 +6568,10 @@ fn mark_empty_select_list(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
                 *top = true;
             }
             marked = Some(i);
+        } else if word(Some(i)).as_deref() == Some("RETURNING") {
+            if let Some(top) = selects.last_mut() {
+                *top = true;
+            }
         } else if word(Some(i)).as_deref() == Some("ALL") && previous.is_some() && previous == marked {
             marked = Some(i);
         }

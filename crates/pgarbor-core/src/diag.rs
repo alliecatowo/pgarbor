@@ -211,11 +211,13 @@ pub fn lock_rows(engine: &Engine, branch_filter: Option<pgarbor_common::BranchId
     let mut rows = Vec::new();
 
     let locks = engine.locks().snapshot()?;
-    // PG moves the weak locks of a relation out of the fast path when a stronger one is asked for.
-    let strong: HashSet<(u32, Option<u32>)> = locks
+    // PG moves the weak locks of a relation out of the fast path when a stronger one is asked for. A
+    // relation is one of its branch: branches share oids.
+    let branch_of = |session| sessions.get(session).map(|s| s.branch);
+    let strong: HashSet<_> = locks
         .iter()
         .filter(|info| info.tag.locktype == "relation" && info.mode > LockMode::ShareUpdateExclusive)
-        .map(|info| (info.tag.database, info.tag.relation))
+        .map(|info| (branch_of(info.session), info.tag.database, info.tag.relation))
         .collect();
     let mut shown: HashSet<(SessionId, LockTagInfo, LockMode)> = HashSet::new();
     // LockInfo carries no branch, so the branch comes from the owning session (a lock's tag always belongs to its
@@ -250,7 +252,7 @@ pub fn lock_rows(engine: &Engine, branch_filter: Option<pgarbor_common::BranchId
             fastpath: relation
                 && info.granted
                 && info.mode < LockMode::ShareUpdateExclusive
-                && !strong.contains(&(info.tag.database, info.tag.relation)),
+                && !strong.contains(&(owner.as_ref().map(|s| s.branch), info.tag.database, info.tag.relation)),
             waitstart_ms: if info.granted { None } else { info.wait_start_unix_ms },
             ..lock_row(info.tag.locktype, info.session, owner.as_deref().and_then(current_txn), info.mode)?
         });

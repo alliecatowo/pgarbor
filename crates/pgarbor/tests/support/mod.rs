@@ -60,9 +60,16 @@ pub fn seen(s: &mut Session, sql: &str) -> String {
 /// Runs `statements` in a session of its own, `then` once that session waits for a lock, and returns what
 /// each statement showed ([`seen`]).
 pub fn while_waiting(db: &Database, statements: &[&str], then: impl FnOnce()) -> Vec<String> {
+    while_waiting_at_most(db, "60s", statements, then)
+}
+
+/// [`while_waiting`] whose session gives up a lock after `limit`: a failure of `then`, which leaves the lock
+/// held by its caller, would otherwise never be reported, as the scope joins that session first.
+pub fn while_waiting_at_most(db: &Database, limit: &str, statements: &[&str], then: impl FnOnce()) -> Vec<String> {
     std::thread::scope(|scope| {
         let waiting = scope.spawn(|| {
             let mut s = session(db, "main");
+            execute(&mut s, &format!("SET lock_timeout = '{limit}'"));
             statements.iter().map(|sql| seen(&mut s, sql)).collect()
         });
         let mut observer = session(db, "main");
