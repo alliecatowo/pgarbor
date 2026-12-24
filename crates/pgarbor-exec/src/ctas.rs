@@ -508,26 +508,27 @@ fn calls_volatile_function(cx: &ExecContext, plan: &Plan) -> bool {
 }
 
 /// [`insert_query_rows`] into a relation this command has just made. The query keeps reading the catalog
-/// `before` it, while a command run by one of its volatile functions sees the relation and the rows so far: each
-/// row is inserted before the next one is computed (PG: the `DestIntoRel` receiver).
+/// `before` it. A command run by one of its volatile functions sees the relation and the rows so far, so then
+/// each row is inserted before the next one is computed (PG: the `DestIntoRel` receiver).
 fn insert_beside_nested(
     cx: &mut ExecContext,
     plan: &Plan,
     td: &TableDesc,
     before: &CatalogSnapshot,
 ) -> Result<(u64, Option<Vec<NodeActual>>)> {
-    if !calls_volatile_function(cx, plan) {
-        return insert_query_rows(cx, plan, td, None);
-    }
     let after = cx.se.env.snapshot().clone();
-    let behind = std::mem::replace(&mut cx.stmt.catalog_behind, true);
-    cx.stmt.followed_catalog = Some(after.clone());
-    let _in_use = crate::in_use::InUse::new(cx.se.services.session_key(), vec![td.oid]);
+    let behind = cx.stmt.catalog_behind;
+    let beside = calls_volatile_function(cx, plan).then(|| {
+        cx.stmt.catalog_behind = true;
+        cx.stmt.followed_catalog = Some(after.clone());
+        crate::in_use::InUse::new(cx.se.services.session_key(), vec![td.oid])
+    });
+    let batch = if beside.is_some() { 1 } else { FETCH_BATCH };
     cx.se.env = cx.se.env.with_snapshot(before.clone());
     let result = open_plan(plan, &mut *cx).and_then(|mut stream| {
         let inserted = insert_batches(cx, td, None, &carried::slots(&plan.root.out), |cx| {
             cx.se.env = cx.se.env.with_snapshot(before.clone());
-            let rows = stream.fetch(cx, Some(1));
+            let rows = stream.fetch(cx, Some(batch));
             cx.se.env = cx.se.env.with_snapshot(after.clone());
             rows
         })?;

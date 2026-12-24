@@ -31,3 +31,18 @@ fn volatile_functions_see_the_destination_and_its_rows_so_far() {
     execute(&mut s, "REFRESH MATERIALIZED VIEW dest");
     assert_eq!(rows(&mut s, "SELECT g, c FROM dest ORDER BY g"), pairs(&[(1, 3), (2, 3), (3, 3)]));
 }
+
+#[test]
+fn explain_analyze_runs_the_query_before_the_destination_exists() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create(dir.path().join("ctas.pga"), OpenOptions::default()).unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE src (x int)");
+    execute(&mut s, "INSERT INTO src VALUES (1), (2)");
+
+    for kind in ["TABLE", "MATERIALIZED VIEW"] {
+        execute(&mut s, &format!("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) CREATE {kind} dest AS SELECT x, (SELECT count(*)::int FROM pg_class WHERE relname = 'dest') seen FROM src"));
+        assert_eq!(rows(&mut s, "SELECT x, seen FROM dest ORDER BY x"), pairs(&[(1, 0), (2, 0)]), "{kind}");
+        execute(&mut s, &format!("DROP {kind} dest"));
+    }
+}
