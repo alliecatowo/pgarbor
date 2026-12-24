@@ -25,6 +25,7 @@ mod plpgsql_body_escape_warnings;
 mod epq_sublinks;
 mod numa_shmem_view;
 mod activity_query_id;
+mod restricted_relation_kind;
 mod query_identifier;
 mod catalog_lock_waits;
 mod view_limit_all;

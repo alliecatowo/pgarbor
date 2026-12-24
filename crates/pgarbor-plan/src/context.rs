@@ -448,6 +448,7 @@ impl<'a> PlannerState<'a> {
     pub fn note_relation(&mut self, oid: Oid) -> pgarbor_common::Result<()> {
         let snap = self.ctx.env.snapshot();
         if snap.relation(oid).is_some_and(|r| r.kind == pgarbor_catalog::model::RelKind::ForeignTable) {
+            self.ctx.env.check_foreign_table_access(oid)?;
             return Err(pgarbor_catalog::ddl::foreign::no_access(snap, oid));
         }
         self.note_dependency(oid);
