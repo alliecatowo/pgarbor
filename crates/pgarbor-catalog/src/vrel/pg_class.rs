@@ -591,7 +591,13 @@ fn class_row(snap: &CatalogSnapshot, ctx: &ScanContext, entry: &ClassEntry<'_>, 
         ClassEntry::Relation(rel) => {
             let mut c = relation_class_cols(snap, rel);
             if c.relfrozenxid != 0 {
-                c.relfrozenxid = oid_of(snap.relfrozenxid(rel, ctx.session.oldest_xid()));
+                let oldest = ctx.session.oldest_xid();
+                // The TOAST tables of the system catalogs are frozen with them.
+                c.relfrozenxid = oid_of(if rel.oid < pgarbor_common::FIRST_NORMAL_OID {
+                    snap.catalog_relfrozenxid(ctx.env.database(), oldest)
+                } else {
+                    snap.relfrozenxid(rel, oldest)
+                });
             }
             c.relpartbound = partition_bound_datum(snap, ctx.env, ctx.io_config, rel)?;
             c
