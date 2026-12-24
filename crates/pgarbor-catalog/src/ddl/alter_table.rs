@@ -408,7 +408,49 @@ impl<'a> CatalogTxn<'a> {
                 }
             }
         }
+        // PG `find_missing_composite_type_dependencies`: a partition key, or a statistics object, whose expression
+        // yields one of these types is not in the dependency graph as a use of it.
+        for &ty in &containing {
+            let partitioned = snapshot.user_relations().filter(|r| {
+                r.partition_key.as_ref().is_some_and(|k| k.expr_types.iter().any(|t| t.oid == ty))
+            });
+            if let Some(r) = partitioned.map(|r| r.oid).next() {
+                if let Some(object) = crate::describe::describe(&env, &ObjectAddress::relation(r))? {
+                    return Ok(Some(object));
+                }
+            }
+            let statistic = self.data().statistics_objects().find(|s| s.expr_types.iter().any(|t| t.oid == ty));
+            if let Some(s) = statistic {
+                if let Some(object) = crate::describe::describe(&env, &ObjectAddress::new(ObjClass::Statistic, s.oid))? {
+                    return Ok(Some(object));
+                }
+            }
+        }
         Ok(None)
+    }
+
+    /// A relation other than an index or sequence that depends directly on `column` (a partition key reading a
+    /// field of it). PG `RememberAllDependentForRebuilding` cannot rebuild such a relation, so it fails with an
+    /// internal error rather than a refusal. Indexes are rebuilt and sequences do not care.
+    fn refuse_column_relation_dependents(&mut self, column: &ObjectAddress) -> Result<()> {
+        let env = self.env()?;
+        let graph = crate::depend::graph_for(&env)?;
+        let snapshot = env.snapshot();
+        for edge in graph.dependents_of(column) {
+            let dependent = edge.dependent;
+            if dependent.class != ObjClass::Relation || dependent.sub_id != 0 {
+                continue;
+            }
+            // Indexes and sequences are not relations of the snapshot's table map; only tables and views are.
+            let Some(r) = snapshot.relation(dependent.oid) else { continue };
+            if matches!(r.kind, RelKind::Index | RelKind::Sequence) {
+                continue;
+            }
+            if let Some(object) = crate::describe::describe(&env, &dependent)? {
+                return Err(PgError::internal(format!("unexpected object depending on column: {object}")));
+            }
+        }
+        Ok(())
     }
 
     /// `ty`, the type of a column of `rel`, may not hold rows of `rel` (PG `CheckAttributeType`).
@@ -960,6 +1002,8 @@ impl<'a> CatalogTxn<'a> {
             }
         }
 
+
+        self.refuse_column_relation_dependents(&addr)?;
 
         // New type metadata.
         let info = env

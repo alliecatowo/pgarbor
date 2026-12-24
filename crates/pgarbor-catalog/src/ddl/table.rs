@@ -659,8 +659,8 @@ impl<'a> CatalogTxn<'a> {
                         _ => ObjectAddress::constraint(*oid),
                     })
                 }
-                LikeObjectSource::Statistics { kinds, columns, exprs } => {
-                    Some(self.create_like_statistics(table, kinds, columns, exprs)?)
+                LikeObjectSource::Statistics { kinds, columns, exprs, expr_types } => {
+                    Some(self.create_like_statistics(table, kinds, columns, exprs, expr_types)?)
                 }
                 LikeObjectSource::Index(ix) => {
                     ix.table = table;
