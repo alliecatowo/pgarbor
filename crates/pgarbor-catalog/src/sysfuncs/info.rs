@@ -417,7 +417,7 @@ fn split_qualified_name(s: &str) -> Result<Vec<String>> {
 
 /// Resolve a relation name given as text (`RangeVarGetRelid(.., missing_ok = false)`); also returns
 /// the bare relation name for messages.
-pub(super) fn resolve_relation_text(env: &CatalogEnv, text: &str) -> Result<(Oid, String)> {
+pub fn resolve_relation_text(env: &CatalogEnv, text: &str) -> Result<(Oid, String)> {
     let parts = split_qualified_name(text)?;
     let (schema, name) = env.relation_name(&parts)?;
     match env.reg_lookup_impl(RegKind::Class, text)? {

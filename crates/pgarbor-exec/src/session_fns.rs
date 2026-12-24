@@ -120,6 +120,7 @@ pub fn handles(proc: &BuiltinProc) -> bool {
         || crate::stats_import::NAMES.contains(&proc.name)
         || crate::xml_map::handles(proc.name)
         || crate::relsize::NAMES.contains(&proc.name)
+        || proc.name == crate::currtid::NAME
         || index_method::functions::NAMES.contains(&proc.name)
         || crate::event_trigger::LISTING_FNS.contains(&proc.name)
         || pgarbor_types::func::WAL_POSITION_PROCS.contains(&proc.name)
@@ -162,6 +163,9 @@ pub fn call(ex: &mut Executor, proc: &BuiltinProc, args: &[Datum], arg_types: &[
     }
     if crate::relsize::NAMES.contains(&proc.name) {
         return crate::relsize::call(ex, proc.name, args);
+    }
+    if proc.name == crate::currtid::NAME {
+        return crate::currtid::call(ex, args);
     }
     call_named(ex, proc.name, args)
 }

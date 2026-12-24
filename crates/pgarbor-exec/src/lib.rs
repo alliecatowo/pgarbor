@@ -117,6 +117,7 @@ pub mod plfunc;
 mod recheck;
 mod rel_locks;
 mod relsize;
+mod currtid;
 pub mod plpgsql;
 pub mod result;
 pub mod role_password;
