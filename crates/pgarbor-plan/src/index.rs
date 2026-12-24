@@ -145,6 +145,9 @@ struct QualInfo {
     key: KeyIdentity,
     /// Type of the key column.
     key_ty: TypeId,
+    /// Type of the key side as the operator sees it: `col::bpchar` is a relabel of a text column, and the
+    /// operator (`bpchar = bpchar`) belongs to another operator family than `text = text`.
+    operand: Oid,
     /// What the builtin operator classes take the operator for; `None` for any other operator, which
     /// only a user operator class can know ([`key_cmp`]).
     cmp: Option<Cmp>,
@@ -188,6 +191,13 @@ fn key_cmp(env: &CatalogEnv, q: &QualInfo, key: &IndexKey, column_collation: Opt
     }
     if builtin_opclass(key.opclass).is_none() {
         return user_class_cmp(env, q, key.opclass);
+    }
+    // The text types have operators of their own families: `text = text` is not `bpchar_ops`'s equality
+    // (which ignores trailing spaces), so a text-like key only takes the operators of its own class.
+    let text_like = |oid: Oid| matches!(oid, oids::TEXT | oids::VARCHAR | oids::BPCHAR);
+    let input = builtin_opclass(key.opclass).map(|c| c.input_type)?;
+    if text_like(input) && text_like(q.operand) && q.operand != input {
+        return None;
     }
     let range = matches!(q.cmp?, Cmp::Lt | Cmp::Le | Cmp::Gt | Cmp::Ge);
     q.cmp.filter(|_| !range || q.pattern_op == PATTERN_OPCLASSES.contains(&key.opclass))
@@ -545,7 +555,7 @@ fn classify(
         let op = builtin_op("=", oids::BOOL)?;
         let (cmp, id) = (Some(Cmp::Eq), op.op);
         let cond = BoundExpr::new(ExprKind::Op(Box::new(OpExpr { op, args: vec![arg.clone(), value.clone()] })), TypeId::BOOL);
-        return Some(QualInfo { pos, key, key_ty, cmp, op: id, commuted: false, value, pattern_op: false, collation: None, icu_collation: 0, cond, exact });
+        return Some(QualInfo { pos, key, key_ty, operand: key_ty.oid, cmp, op: id, commuted: false, value, pattern_op: false, collation: None, icu_collation: 0, cond, exact });
     }
     match &e.kind {
         ExprKind::Op(o) if o.args.len() == 2 => {
@@ -570,6 +580,7 @@ fn classify(
                 pos,
                 key,
                 key_ty,
+                operand: key_side.ty.oid,
                 cmp: if commuted { cmp.map(Cmp::commute) } else { cmp },
                 op: o.op.op,
                 commuted,
@@ -599,7 +610,7 @@ fn classify(
             let value = s.right.clone();
             let (cmp, op) = (Some(Cmp::AnyEq), s.op.op);
             let icu_collation = s.op.collation;
-            Some(QualInfo { pos, key, key_ty, cmp, op, commuted: false, value, pattern_op: false, collation, icu_collation, cond: e.clone(), exact: true })
+            Some(QualInfo { pos, key, key_ty, operand: s.left.ty.oid, cmp, op, commuted: false, value, pattern_op: false, collation, icu_collation, cond: e.clone(), exact: true })
         }
         // `key < ANY (array)` is the comparison with the greatest element, `>` with the least.
         ExprKind::ScalarArrayOp(s) if s.use_or && s.op.op < pgarbor_common::FIRST_NORMAL_OID => {
@@ -628,7 +639,7 @@ fn classify(
             };
             let value = BoundExpr::constant(end?.1.clone(), TypeId::of(elem_type));
             let (cmp, op) = (Some(cmp), s.op.op);
-            Some(QualInfo { pos, key, key_ty, cmp, op, commuted: false, value, pattern_op: false, collation: None, icu_collation: 0, cond: e.clone(), exact: true })
+            Some(QualInfo { pos, key, key_ty, operand: key_ty.oid, cmp, op, commuted: false, value, pattern_op: false, collation: None, icu_collation: 0, cond: e.clone(), exact: true })
         }
         ExprKind::Bool(b) if b.op == BoolOp::Or => {
             let any = any_of_arms(env, &b.args, rt, key_of)?;
@@ -638,7 +649,7 @@ fn classify(
             let (key, key_ty) = key_of(&t.arg)?;
             let value = BoundExpr::constant(Datum::Null, key_ty);
             let cmp = Some(if t.is_null { Cmp::IsNull } else { Cmp::NotNull });
-            Some(QualInfo { pos, key, key_ty, cmp, op: 0, commuted: false, value, pattern_op: false, collation: None, icu_collation: 0, cond: e.clone(), exact: true })
+            Some(QualInfo { pos, key, key_ty, operand: key_ty.oid, cmp, op: 0, commuted: false, value, pattern_op: false, collation: None, icu_collation: 0, cond: e.clone(), exact: true })
         }
         _ => None,
     }
