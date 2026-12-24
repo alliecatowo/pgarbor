@@ -75,6 +75,9 @@ pub enum ColumnRewrite {
 /// PG `tab->rewrite`: AT_REWRITE_DEFAULT_VAL (2) for an added volatile default or a generated column,
 /// with AT_REWRITE_COLUMN_REWRITE (4) for a changed type: one statement may give both.
 fn rewrite_reason(rewrites: &[ColumnRewrite]) -> i32 {
+    if rewrites.is_empty() {
+        return 1;
+    }
     let reason = rewrites.iter().fold(0, |reason, r| {
         reason
             | match r {
