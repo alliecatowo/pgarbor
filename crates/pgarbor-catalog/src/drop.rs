@@ -885,6 +885,7 @@ mod tests {
             inh_count: 0,
             exclusion_ops: Vec::new(),
             detached: false,
+            referenced_side: false,
             no_inherit: false,
             period: false,
             fk: None,

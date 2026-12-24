@@ -754,6 +754,7 @@ impl<'a> CatalogTxn<'a> {
             inh_count: 0,
             exclusion_ops,
             detached: false,
+            referenced_side: false,
             no_inherit: true,
             period: spec.period,
             fk: None,
@@ -865,6 +866,7 @@ impl<'a> CatalogTxn<'a> {
             inh_count: 0,
             exclusion_ops: p.operators.to_vec(),
             detached: false,
+            referenced_side: false,
             no_inherit: true,
             period: false,
             fk: None,
@@ -969,6 +971,7 @@ impl<'a> CatalogTxn<'a> {
             inh_count: 0,
             exclusion_ops: Vec::new(),
             detached: false,
+            referenced_side: false,
             no_inherit,
             period: false,
             fk: None,
@@ -1337,6 +1340,7 @@ impl<'a> CatalogTxn<'a> {
             inh_count: 0,
             exclusion_ops: Vec::new(),
             detached: false,
+            referenced_side: false,
             no_inherit: false,
             period: spec.period,
             fk: Some(ForeignKey {
@@ -1359,12 +1363,20 @@ impl<'a> CatalogTxn<'a> {
             parent: 0,
             triggers: Vec::new(),
         };
-        con.triggers = self.trigger_oids(&con)?;
-        self.put(CatalogObject::Constraint(con))?;
+        // PG makes the triggers on the referenced table, then the rows for its partitions, then the
+        // triggers on the referencing table.
+        let count = con.trigger_count();
+        con.triggers = (0..count / 2).map(|_| self.new_oid()).collect::<Result<_>>()?;
+        self.put(CatalogObject::Constraint(con.clone()))?;
         self.record_created(ObjectAddress::constraint(oid));
         if !creating && validated {
             self.follow_up(FollowUp::ValidateForeignKey { table, constraint: oid });
         }
+        self.add_referenced_rows(oid, None)?;
+        for _ in con.triggers.len()..count {
+            con.triggers.push(self.new_oid()?);
+        }
+        self.put(CatalogObject::Constraint(con))?;
         if rel.kind == RelKind::PartitionedTable {
             self.clone_foreign_key_to_partitions(oid)?;
         }
@@ -1524,6 +1536,7 @@ impl<'a> CatalogTxn<'a> {
             inh_count: 0,
             exclusion_ops: Vec::new(),
             detached: false,
+            referenced_side: false,
             no_inherit: false,
             period: false,
             fk: None,
@@ -1837,7 +1850,8 @@ impl<'a> CatalogTxn<'a> {
         let below = self.derived_foreign_keys(con.oid);
         for oid in std::iter::once(con.oid).chain(below) {
             // PG makes the triggers of a key that is enforced from now on, and drops those of one that no longer is.
-            let as_enforced = Constraint { enforced: new_enforced, ..con.clone() };
+            let row = self.data.constraints.get(&oid).cloned().unwrap_or_else(|| con.clone());
+            let as_enforced = Constraint { enforced: new_enforced, ..row };
             let triggers = if new_enforced == con.enforced { None } else { Some(self.trigger_oids(&as_enforced)?) };
             self.update_constraint(oid, |c| {
                 c.deferrable = new_deferrable;

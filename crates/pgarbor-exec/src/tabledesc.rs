@@ -454,10 +454,9 @@ fn incoming_fks(snap: &CatalogSnapshot, oid: Oid) -> Result<Vec<FkDesc>> {
             }
             let mut fk = fk_desc(snap, c)?;
             if table != oid {
-                let mut clones = partition_descendants(snap, table)?;
-                clones.sort_unstable();
-                let n = clones.iter().position(|t| *t == oid).map_or(1, |i| i + 1);
-                fk.name = format!("{}_{n}", fk.name);
+                if let Some(row) = snap.referenced_side_row(c.oid, oid) {
+                    fk.name = row.name.clone();
+                }
                 move_referenced_side(snap, &mut fk, oid)?;
             }
             let leaves = if snap.relation(c.table).is_some_and(|r| r.kind == RelKind::PartitionedTable) {

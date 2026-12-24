@@ -150,6 +150,7 @@ impl<'a> CatalogTxn<'a> {
             check: None,
             exclusion_ops: Vec::new(),
             detached: false,
+            referenced_side: false,
             parent: 0,
             triggers: Vec::new(),
         }))?;
@@ -288,7 +289,7 @@ impl<'a> CatalogTxn<'a> {
         let snap = self.snapshot()?;
         let mut tables = vec![relation];
         tables.extend(snap.partition_ancestors(relation));
-        let checks = tables.iter().flat_map(|t| snap.constraints_of(*t)).filter(|c| c.kind == ConstraintKind::ForeignKey);
+        let checks = tables.iter().flat_map(|t| snap.constraints_of(*t)).filter(|c| c.kind == ConstraintKind::ForeignKey && !c.referenced_side);
         let actions = tables.iter().flat_map(|t| snap.foreign_keys_referencing(*t));
         let mut touched: Vec<Oid> = checks.chain(actions).map(|c| c.oid).collect();
         touched.dedup();
@@ -299,8 +300,9 @@ impl<'a> CatalogTxn<'a> {
             .filter_map(|oid| snap.constraint(*oid))
             .filter(|c| c.trigger_count() > 0)
             .flat_map(|c| {
-                let checks = tables.contains(&c.table).then_some(2);
-                let actions = c.fk.as_ref().filter(|fk| tables.contains(&fk.ref_table)).map(|_| 0);
+                let has = |nth| c.kind != ConstraintKind::ForeignKey || c.ri_triggers().contains(&nth);
+                let checks = (tables.contains(&c.table) && has(2)).then_some(2);
+                let actions = c.fk.as_ref().filter(|fk| tables.contains(&fk.ref_table) && has(0)).map(|_| 0);
                 checks.into_iter().chain(actions).map(|nth| c.trigger_name(nth)).collect::<Vec<_>>()
             })
             .chain(snap.constraints_of(relation).into_iter().filter(|c| c.trigger_count() == 1).map(|c| c.trigger_name(0)))
