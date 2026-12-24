@@ -88,3 +88,14 @@ fn grouping_sorts_in_the_direction_order_by_asks_for() {
     let plan = text(rows(&mut s, sql));
     assert!(plan.iter().any(|line| line.trim() == "Sort Key: a DESC"), "{plan:?}");
 }
+
+/// Set-returning functions over no rows leave nothing to join: the whole join is a `Result` that never runs.
+#[test]
+fn set_returning_functions_over_no_rows_make_the_join_empty() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE f (id int)");
+    let sql = "EXPLAIN (COSTS OFF) SELECT * FROM f, (SELECT unnest(ARRAY[1,2]) FROM f WHERE false OFFSET 0) ss";
+    let plan = text(rows(&mut s, sql));
+    assert_eq!(plan.iter().map(|l| l.trim()).collect::<Vec<_>>(), ["Result", "One-Time Filter: false"]);
+}
