@@ -930,8 +930,8 @@ fn text_right(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     let s = text_arg(a, 0)?;
     let n = int4_arg(a, 1)? as i64;
     let skip: usize = if n < 0 {
-        // PostgreSQL negates in int4: the smallest value stays negative and skips nothing.
-        (n as i32).wrapping_neg().max(0) as usize
+        // The negation is done in 64 bits, so the smallest int4 skips every character (18.7).
+        (-n) as usize
     } else {
         let len = s.chars().count() as i64;
         if n >= len {
@@ -1202,7 +1202,8 @@ mod tests {
         assert_eq!(call(3061, &[t("abcd"), i(2)], &[]).unwrap(), t("cd"));
         assert_eq!(call(3061, &[t("abcd"), i(-1)], &[]).unwrap(), t("bcd"));
         assert_eq!(call(3061, &[t("abc"), i(5)], &[]).unwrap(), t("abc"));
-        assert_eq!(call(3061, &[t("abc"), i(i32::MIN)], &[]).unwrap(), t("abc"));
+        // Value from PostgreSQL 18.7: the negation of INT_MIN no longer wraps, so it skips everything.
+        assert_eq!(call(3061, &[t("abc"), i(i32::MIN)], &[]).unwrap(), t(""));
         assert_eq!(call(3061, &[t("abc"), i(i32::MIN + 1)], &[]).unwrap(), t(""));
     }
 
