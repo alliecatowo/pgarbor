@@ -131,7 +131,8 @@ fn postpone_targets(st: &PlannerState, projected: LogicalPlan, sel: &BoundSelect
         other => other.clone(),
     };
     for (i, e) in p.exprs.iter().enumerate() {
-        if !later(i) && !e.contains_srf() && !p.input.vars.contains(e) && !e.contains_sublink() {
+        // A set that is not left for later is expanded below, in step with those of the keys.
+        if !later(i) && !p.input.vars.contains(e) && !e.contains_sublink() {
             slot_of(i);
         }
     }
@@ -140,9 +141,10 @@ fn postpone_targets(st: &PlannerState, projected: LogicalPlan, sel: &BoundSelect
         .zip(lower_out)
         .map(|(e, o)| o.unwrap_or_else(|| crate::plan::OutCol { name: "?column?".into(), ty: e.type_id() }))
         .collect();
-    let has_srf = p.exprs.iter().any(makes_set);
+    let below_has_srf = lower.iter().skip(p.input.vars.len()).any(makes_set);
+    let has_srf = p.exprs.iter().enumerate().any(|(i, e)| later(i) && makes_set(e));
     let kept = Postponed { exprs: p.exprs.clone(), out: projected.out.clone(), order_by, distinct, has_srf };
-    let below = LogicalProject { input: p.input.clone(), n_visible: lower.len(), exprs: lower.clone(), has_srf: false };
+    let below = LogicalProject { input: p.input.clone(), n_visible: lower.len(), exprs: lower.clone(), has_srf: below_has_srf };
     let plan = LogicalPlan {
         node: LogicalNode::Project(Box::new(below)),
         vars: lower,
