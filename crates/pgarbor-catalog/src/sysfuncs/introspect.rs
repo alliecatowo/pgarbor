@@ -870,7 +870,7 @@ fn acldefault_fn(_ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
         other => return Err(PgError::internal(format!("unrecognized object type abbreviation: {other}"))),
     };
     let items = acldefault(kind, owner)?.iter().map(|i| Datum::Text(aclitem_text(i))).collect();
-    Ok(Datum::array(Array::from_vec(pgarbor_types::oids::ACLITEM, items)))
+    Ok(Datum::array(crate::vrel::rowbuild::acl_vector(items)))
 }
 
 /// The items of an `aclitem[]` argument (PG `check_acl`); `None` for a NULL argument.

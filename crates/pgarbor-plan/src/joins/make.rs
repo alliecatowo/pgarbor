@@ -9,6 +9,7 @@ use super::relids::Relids;
 use super::search::{join_type, Search};
 use pgarbor_types::compare::{has_equality_key, is_orderable};
 
+use crate::pushdown::is_volatile;
 use crate::context::PlannerState;
 use crate::plan::{
     AggStrategy, AggregateNode, DistinctNode, DistinctStrategy, Estimate, FilterNode, HashJoinNode, MaterializeNode, MemoizeNode, MergeJoinNode, MergeKey,
@@ -224,7 +225,7 @@ impl Search {
                 continue;
             }
             let to = if join.how.is_outer() && c.filters_in(join.relids) { &mut above } else { &mut own };
-            if !to.contains(&e) {
+            if is_volatile(&e) || !to.contains(&e) {
                 to.push(e);
             }
         }
@@ -285,6 +286,7 @@ impl Search {
             let Some((a, b)) = clause.operands() else { continue };
             let swapped = clause.sides(join.outer.relids, join.inner.relids) == Some(false);
             let (a, b) = if swapped { (b, a) } else { (a, b) };
+            // The operator's collation wraps the operand: an operand that has a collation of its own keeps it.
             outer.push(crate::join::sort_key(&self.p.plain(a)?, o.op.collation));
             inner.push(crate::join::sort_key(&self.p.plain(b)?, o.op.collation));
             let commuted = if swapped { self.p.ops.facts(st, o.op.op).map(|f| f.commutator).filter(|c| *c != o.op.op) } else { None };

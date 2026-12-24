@@ -42,10 +42,16 @@ pub struct ShellSettings {
     pub current_script: Option<PathBuf>,
     /// How many `\i` / `\ir` levels are running.
     pub include_depth: u32,
+    /// The saved queries that `\run` is inside of, so that none re-enters itself.
+    pub running_saved: Vec<String>,
     /// Open `\if` blocks, innermost last.
     pub conditionals: Vec<Conditional>,
     /// Output format set by `\pset format` or `\csv`; `None` keeps the format the caller chose.
     pub format: Option<FormatArg>,
+    /// Set when `\c` could not connect in a script: the script ends (psql's non-interactive rule).
+    pub connect_failed: bool,
+    /// Set when that script was run from a prompt: the session stays, without a connection.
+    pub disconnected: bool,
     /// The most recent statement text (`\e`, `\save`, `\watch` use it).
     pub last_sql: Option<String>,
     /// The result of the most recent statement, for `\export`.
@@ -73,6 +79,8 @@ pub struct ShellSettings {
 pub struct Conditional {
     pub active: bool,
     pub taken: bool,
+    /// `\else` was read, so no other branch may follow.
+    pub seen_else: bool,
 }
 
 impl ShellSettings {
@@ -80,6 +88,23 @@ impl ShellSettings {
     pub fn skipping(&self) -> bool {
         self.conditionals.iter().any(|block| !block.active)
     }
+
+    /// True while the commands come from a file or a saved query, not from the prompt or `-c`.
+    pub fn reads_a_file(&self) -> bool {
+        self.include_depth > 0 || !self.running_saved.is_empty()
+    }
+}
+
+/// What psql prints for a statement or command that needs a connection it does not have.
+pub(crate) const NOT_CONNECTED: &str = "You are currently not connected to a database.";
+
+/// The commands that look at the database, and so need a connection.
+fn reads_the_database(command: &str) -> bool {
+    matches!(
+        command,
+        "conninfo" | "du" | "dg" | "dx" | "dT" | "dD" | "dm" | "dE" | "df" | "dp" | "z" | "ddp" | "dy" | "sf" | "sv" | "ef" | "copy"
+            | "branch" | "l" | "dn" | "dt" | "di" | "dv" | "ds" | "d"
+    )
 }
 
 /// Deepest `\i` nesting before the command refuses (a script that includes itself).
@@ -124,6 +149,13 @@ pub fn run_meta(
     }
     if plus && !matches!(command.as_str(), "du" | "dg" | "d" | "dt" | "dv" | "di" | "ds" | "dm" | "dn" | "dy") {
         return Err(CliError::from(pgarbor_common::PgError::unimplemented("CLI-09", &format!("\\{command}+"))));
+    }
+    if settings.disconnected && reads_the_database(&command) {
+        // psql's words: its definition commands fail inside libpq, the others check first.
+        let message = if matches!(command.as_str(), "sf" | "sv" | "ef") { "ERROR:  (not available)" } else { NOT_CONNECTED };
+        write_diagnostic(ctx, message);
+        ctx.failed = true;
+        return Ok(MetaOutcome::Continue);
     }
     match command.as_str() {
         "q" | "quit" => Ok(MetaOutcome::Quit),
@@ -237,7 +269,7 @@ pub fn run_meta(
             sql_help(ctx, arg);
             Ok(MetaOutcome::Continue)
         }
-        "c" => switch_branch(ctx, session, arg),
+        "c" => switch_branch(ctx, session, settings, arg),
         "!" => {
             run_shell_command(ctx, settings, arg);
             Ok(MetaOutcome::Continue)
@@ -410,12 +442,13 @@ fn conditional(ctx: &mut Ctx, settings: &mut ShellSettings, command: &str, arg: 
             let running = !settings.skipping();
             let value = if running { evaluate(ctx, arg) } else { Some(false) };
             settings.conditionals.push(match value {
-                Some(value) => Conditional { active: value && running, taken: value || !running },
-                None => Conditional { active: false, taken: true },
+                Some(value) => Conditional { active: value && running, taken: value || !running, seen_else: false },
+                None => Conditional { active: false, taken: true, seen_else: false },
             });
         }
         "elif" => match settings.conditionals.last().copied() {
             None => write_diagnostic(ctx, "\\elif: no matching \\if"),
+            Some(block) if block.seen_else => write_diagnostic(ctx, "\\elif: cannot occur after \\else"),
             Some(block) if block.taken => {
                 if let Some(top) = settings.conditionals.last_mut() {
                     top.active = false;
@@ -425,16 +458,16 @@ fn conditional(ctx: &mut Ctx, settings: &mut ShellSettings, command: &str, arg: 
                 let value = evaluate(ctx, arg);
                 if let Some(top) = settings.conditionals.last_mut() {
                     *top = match value {
-                        Some(value) => Conditional { active: value, taken: value },
-                        None => Conditional { active: false, taken: true },
+                        Some(value) => Conditional { active: value, taken: value, seen_else: false },
+                        None => Conditional { active: false, taken: true, seen_else: false },
                     };
                 }
             }
         },
         "else" => match settings.conditionals.last_mut() {
             None => write_diagnostic(ctx, "\\else: no matching \\if"),
-            Some(top) if top.taken => top.active = false,
-            Some(top) => *top = Conditional { active: true, taken: true },
+            Some(top) if top.seen_else => write_diagnostic(ctx, "\\else: cannot occur after \\else"),
+            Some(top) => *top = Conditional { active: !top.taken, taken: true, seen_else: true },
         },
         _ => {
             if settings.conditionals.pop().is_none() {
@@ -695,9 +728,15 @@ fn change_directory(ctx: &mut Ctx, target: &str) {
 }
 
 /// `\c BRANCH` (`\c` alone reconnects to the current branch): the session moves to another branch
-/// of this file, and the old session is closed. A branch that cannot be opened is reported and the
-/// shell keeps the current session.
-fn switch_branch(ctx: &mut Ctx, session: &mut Session, target: &str) -> Result<MetaOutcome, CliError> {
+/// of this file, and the old session is closed. A branch that cannot be opened is reported: typed at
+/// a prompt it leaves the current session, and in a script it ends the script.
+fn switch_branch(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, target: &str) -> Result<MetaOutcome, CliError> {
+    // psql takes what it needs to connect from the connection it has; after losing it, none works.
+    if settings.disconnected {
+        write_diagnostic(ctx, "No database connection exists to re-use parameters from");
+        ctx.failed = true;
+        return Ok(MetaOutcome::Continue);
+    }
     let target = if target.is_empty() { session.branch_name() } else { unquote_argument(target).to_owned() };
     let options = pgarbor::SessionOptions {
         user: session.user_name().to_owned(),
@@ -711,7 +750,20 @@ fn switch_branch(ctx: &mut Ctx, session: &mut Session, target: &str) -> Result<M
             previous.close();
             ctx.out_line(&format!("You are now connected to branch \"{target}\"."));
         }
-        Err(error) => CliError::from(error).render(ctx),
+        Err(error) => {
+            CliError::from(error).render(ctx);
+            // As in psql: a script ends when `\c` cannot connect, and nothing after it (not the next `-c`
+            // or `-f` either) runs on the old connection. A `\c` typed at a prompt keeps the connection it has.
+            if !settings.interactive || settings.reads_a_file() {
+                ctx.failed = true;
+                settings.connect_failed = true;
+                // The connection is gone, and its transaction with it.
+                if session.txn_status() != pgarbor::TxnStatus::Idle {
+                    session.simple_query_raw("rollback");
+                }
+                settings.disconnected = true;
+            }
+        }
     }
     Ok(MetaOutcome::Continue)
 }

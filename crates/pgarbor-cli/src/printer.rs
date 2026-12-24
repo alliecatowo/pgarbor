@@ -1646,3 +1646,23 @@ mod tests {
         assert_eq!(out, "\"a;b\";\"say \"\"hi\"\"\"");
     }
 }
+
+#[cfg(test)]
+mod tab_tests {
+    use super::lines_of;
+
+    #[test]
+    fn a_tab_advances_to_the_next_multiple_of_eight_columns() {
+        // PostgreSQL 18.6, psql: E'a\tb' is shown as "a", seven spaces, "b"; a tab at a stop takes eight.
+        assert_eq!(lines_of("a\tb"), vec!["a       b".to_owned()]);
+        assert_eq!(lines_of("\t"), vec![" ".repeat(8)]);
+        assert_eq!(lines_of("12345678\tx"), vec![format!("12345678{}x", " ".repeat(8))]);
+        assert_eq!(lines_of("\u{e9}\tx"), vec!["\u{e9}       x".to_owned()]);
+    }
+
+    #[test]
+    fn a_cell_of_many_tabs_is_expanded_in_linear_time() {
+        let shown = lines_of(&"\t".repeat(50_000)).pop().unwrap();
+        assert_eq!(shown.len(), 8 * 50_000);
+    }
+}

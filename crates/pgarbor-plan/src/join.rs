@@ -506,6 +506,8 @@ pub(crate) fn is_unique_by(st: &PlannerState, side: &LogicalPlan, keys: &[(Bound
     if st.is_inherit_scan(side.level, scan.rt_index) && !partitioned() {
         return false;
     }
+    // A key is equal to a value only when the collations agree: a unique index under a case-sensitive collation may
+    // hold both `a` and `A`, which a case-insensitive equality makes equal.
     let column = |e: &BoundExpr, attnum: i16| {
         let e = match &e.kind {
             ExprKind::Collate(c) => &c.arg,
@@ -699,6 +701,7 @@ pub(crate) fn sort_key(e: &BoundExpr, collation: Oid) -> BoundExpr {
     let kind = ExprKind::Collate(Box::new(CollateExpr { arg: e.clone(), collation }));
     BoundExpr { kind, ty: e.ty, collation }
 }
+
 /// Does `ordering` begin with `keys` (ascending, NULLS LAST)?
 fn ordering_matches(ordering: &[SortKeySpec], keys: &[BoundExpr]) -> bool {
     ordering.len() >= keys.len()

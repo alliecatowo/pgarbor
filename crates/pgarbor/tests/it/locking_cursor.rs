@@ -145,3 +145,39 @@ fn for_update_cursor_keeps_rows_a_savepoint_rollback_restores() {
     assert_eq!(rows(s, "FETCH ALL FROM c"), vec![vec![Datum::Int4(4)], vec![Datum::Int4(5)]]);
     execute(s, "COMMIT");
 }
+
+/// A long run of rewritten rows is passed over in one fetch. Results from PostgreSQL 18.6.
+#[test]
+fn for_update_cursor_passes_over_a_long_run_of_rewritten_rows() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TABLE t(a int)");
+    execute(s, "INSERT INTO t SELECT generate_series(1, 1000)");
+    execute(s, "BEGIN");
+    execute(s, "DECLARE c CURSOR FOR SELECT a FROM t FOR UPDATE");
+    assert_eq!(rows(s, "FETCH 1 FROM c"), vec![vec![Datum::Int4(1)]]);
+    execute(s, "SAVEPOINT p");
+    execute(s, "DELETE FROM t WHERE a BETWEEN 2 AND 900");
+    assert_eq!(rows(s, "FETCH 2 FROM c"), vec![vec![Datum::Int4(901)], vec![Datum::Int4(902)]]);
+    execute(s, "ROLLBACK TO p");
+    assert_eq!(rows(s, "FETCH 1 FROM c"), vec![vec![Datum::Int4(903)]]);
+    execute(s, "COMMIT");
+}
+
+#[test]
+fn a_cursor_cannot_be_closed_while_its_query_runs() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    five_rows(&mut s);
+    execute(&mut s, "CREATE FUNCTION closing(i int) RETURNS int LANGUAGE plpgsql AS $$
+        DECLARE c refcursor := 'c'; BEGIN CLOSE c; RETURN i; END $$");
+    execute(&mut s, "CREATE FUNCTION caught() RETURNS text LANGUAGE plpgsql AS $$
+        DECLARE c refcursor := 'c'; r record; BEGIN
+          OPEN c FOR SELECT closing(a) FROM t FOR UPDATE;
+          BEGIN FETCH c INTO r; EXCEPTION WHEN OTHERS THEN CLOSE c; RETURN SQLSTATE || ' ' || SQLERRM; END;
+          RETURN 'fetched';
+        END $$");
+    let got = rows(&mut s, "SELECT caught()");
+    assert_eq!(got, vec![vec![Datum::Text("24000 cannot drop active portal \"c\"".into())]]);
+}
