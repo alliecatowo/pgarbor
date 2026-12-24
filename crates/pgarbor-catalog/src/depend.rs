@@ -141,14 +141,17 @@ impl DepGraph {
     }
 
     /// Edges referencing the WHOLE object `addr.whole()` or any column of it (what dropping the
-    /// object must consider): for a relation also `col(R,n)` references.
+    /// object must consider): for a relation or a sequence also `col(R,n)` references.
     pub fn dependents_of_object_and_columns(&self, snapshot: &CatalogSnapshot, addr: &ObjectAddress) -> Vec<&DepEntry> {
         let mut out = self.dependents_of(&addr.whole());
         if addr.class == ObjClass::Relation && addr.sub_id == 0 {
-            if let Some(r) = snapshot.relation(addr.oid) {
-                for c in &r.columns {
-                    out.extend(self.dependents_of(&ObjectAddress::column(addr.oid, c.attnum)));
-                }
+            let columns: Vec<i16> = match snapshot.relation(addr.oid) {
+                Some(r) => r.columns.iter().map(|c| c.attnum).collect(),
+                None if snapshot.sequence(addr.oid).is_some() => (1..).take(crate::ddl::seclabel::SEQUENCE_COLUMNS.len()).collect(),
+                None => Vec::new(),
+            };
+            for attnum in columns {
+                out.extend(self.dependents_of(&ObjectAddress::column(addr.oid, attnum)));
             }
         }
         out

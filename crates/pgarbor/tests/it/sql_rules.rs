@@ -659,3 +659,32 @@ fn continued_escape_strings_are_decoded_as_one() {
     let a = Datum::Text("aA".into());
     assert_eq!(rows(&mut s, "SELECT E'a'\n'\\x41', 1"), [[a, Datum::Int4(1)]]);
 }
+
+/// PostgreSQL 18.6: a view reads the columns of a sequence, so the sequence is not dropped under it.
+#[test]
+fn a_sequence_read_by_a_view_is_dropped_only_with_it() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE SEQUENCE seq");
+    execute(&mut s, "CREATE VIEW v1 AS SELECT * FROM seq");
+    execute(&mut s, "CREATE VIEW v2 AS SELECT last_value FROM seq");
+    let e = s.simple_query("DROP SEQUENCE seq").unwrap_err();
+    assert_eq!((e.sqlstate.code(), e.message.as_str()), ("2BP01", "cannot drop sequence seq because other objects depend on it"));
+    assert_eq!(e.detail.as_deref(), Some("view v1 depends on sequence seq\nview v2 depends on sequence seq"));
+    execute(&mut s, "DROP SEQUENCE seq CASCADE");
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_class WHERE relname IN ('v1', 'v2')"), [[Datum::Int8(0)]]);
+}
+
+/// What a materialized view's query reads belongs to its rule, its access method to the view itself.
+#[test]
+fn a_materialized_view_depends_on_its_access_method_itself() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE ACCESS METHOD heap2 TYPE TABLE HANDLER heap_tableam_handler");
+    execute(&mut s, "CREATE TABLE base (a int)");
+    execute(&mut s, "CREATE MATERIALIZED VIEW mv USING heap2 AS SELECT a FROM base");
+    let dependents = "SELECT string_agg(pg_describe_object(classid, objid, objsubid), ', ') FROM pg_depend WHERE deptype = 'n' AND ";
+    let mut of = |on: &str| support::seen(&mut s, &format!("{dependents}{on}"));
+    assert_eq!(of("refclassid = 'pg_am'::regclass"), "materialized view mv");
+    assert_eq!(of("refobjid = 'base'::regclass"), "rule _RETURN on materialized view mv");
+}

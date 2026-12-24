@@ -117,3 +117,46 @@ fn a_changed_row_of_an_inheritance_tree_is_tested_again() {
     assert_eq!(waited, ["kid|2|112"]);
     assert_eq!(seen(&mut s, "SELECT * FROM par ORDER BY a"), "1|11; 2|112");
 }
+
+/// PostgreSQL 18.6 truncates here: a table created meanwhile by another session is no error, and so none
+/// that the function's handler could see.
+#[test]
+fn truncate_in_an_exception_block_waits_for_other_ddl() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t(a int)");
+    execute(&mut s, "INSERT INTO t VALUES (1), (2)");
+    execute(
+        &mut s,
+        "CREATE FUNCTION empty_t() RETURNS text LANGUAGE plpgsql AS $$ \
+         BEGIN TRUNCATE t; RETURN 'truncated'; EXCEPTION WHEN OTHERS THEN RETURN sqlerrm; END $$",
+    );
+    execute(&mut s, "BEGIN");
+    execute(&mut s, "CREATE TABLE other(a int)");
+    let shown = while_waiting(&db, &["BEGIN", "INSERT INTO t VALUES (3)", "SELECT empty_t()", "SELECT count(*) FROM t", "COMMIT"], || {
+        execute(&mut s, "COMMIT");
+    });
+    assert_eq!(shown[2..4], ["truncated", "0"]);
+}
+
+/// A function that changes the catalog after another session did, in one statement of a longer transaction:
+/// what the other session created stays there for everyone.
+#[test]
+fn a_function_that_changes_the_catalog_keeps_the_tables_of_others() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(
+        &mut s,
+        "CREATE FUNCTION make_mine() RETURNS text LANGUAGE plpgsql AS $$ \
+         BEGIN PERFORM pg_advisory_xact_lock(1); CREATE TABLE mine(a int); RETURN 'made'; END $$",
+    );
+    execute(&mut s, "SELECT pg_advisory_lock(1)");
+    let statements = ["BEGIN", "SELECT make_mine()", "COMMIT", "SELECT count(*) FROM theirs"];
+    let shown = while_waiting(&db, &statements, || {
+        execute(&mut s, "CREATE TABLE theirs(a int)");
+        execute(&mut s, "SELECT pg_advisory_unlock(1)");
+    });
+    assert_eq!([&shown[1], &shown[3]], ["made", "0"]);
+    assert_eq!(seen(&mut s, "SELECT count(*) FROM theirs"), "0");
+    assert_eq!(seen(&mut s, "SELECT count(*) FROM mine"), "0");
+}
