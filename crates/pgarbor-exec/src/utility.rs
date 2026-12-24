@@ -386,8 +386,12 @@ pub fn exec_maintenance(
         MaintenanceKind::Reindex => reindex(cx, targets, false, false, tablespace),
         MaintenanceKind::ReindexMultiple(_) => reindex(cx, targets, false, true, tablespace),
         MaintenanceKind::ReindexConcurrently { multiple } => reindex(cx, targets, true, multiple, tablespace),
-        MaintenanceKind::ReindexEmptySchema { .. } => {
+        MaintenanceKind::ReindexEmptySchema { concurrently, catalogs } => {
             reindex_tablespace(cx, tablespace)?;
+            if concurrently && catalogs {
+                let warning = PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "cannot reindex system catalogs concurrently, skipping all");
+                cx.notice(warning.with_severity(Severity::Warning));
+            }
             Ok(ExecResult::command("REINDEX"))
         }
         MaintenanceKind::ReindexNotOwner { schema, .. } => {
