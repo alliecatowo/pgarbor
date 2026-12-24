@@ -24,6 +24,7 @@ use super::scope::{QueryScope, ScopeKind};
 use super::target_table::{open_target_table, DmlKind};
 use super::insert_target::InsertCol;
 use super::returning::{bind_returning, BoundReturning};
+use super::virtual_wrap;
 use super::update_delete::{bind_assignments, over_target, plain_table_target};
 use super::values::{self, InsertTargetCol};
 use crate::diag::{self, ExprClause};
@@ -179,7 +180,9 @@ fn bind_merge_in_scope(b: &mut Binder, m: &Merge) -> Result<BoundMerge> {
     // The source cannot see the target; the PG duplicate-name check below replaces checkNameSpaceConflicts.
     set_visibility(b, target_rt, false, false)?;
     let before_source = b.scope_mut()?.namespace.len();
+    virtual_wrap::allow_merge_source(b, Some(&m.to_string()))?;
     let source_items = bind_from_clause(b, &[TableWithJoins { relation: m.source.clone(), joins: Vec::new() }])?;
+    virtual_wrap::allow_merge_source(b, None)?;
     let source = match source_items.into_iter().next() {
         Some(item) => item,
         None => return Err(PgError::internal("binder: MERGE source produced no FROM item")),
@@ -245,6 +248,9 @@ fn bind_merge_in_scope(b: &mut Binder, m: &Merge) -> Result<BoundMerge> {
     }
     set_visibility(b, target_rt, true, true)?;
     set_source_visibility(b, source_from, &source_names, true)?;
+
+    // Every marked table becomes a sub-select, so there are no expressions to put in place.
+    virtual_wrap::wrap_marked(b)?;
 
     Ok(BoundMerge {
         target,

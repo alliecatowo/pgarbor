@@ -235,9 +235,9 @@ fn bind_beside_target(b: &mut Binder, items: &[TableWithJoins]) -> Result<Vec<Fr
         Ok(())
     };
     hide(b, true)?;
-    virtual_wrap::allow_beside_target(b, items, true)?;
+    virtual_wrap::allow_beside_target(b, true)?;
     let from = bind_from_clause(b, items)?;
-    virtual_wrap::allow_beside_target(b, items, false)?;
+    virtual_wrap::allow_beside_target(b, false)?;
     hide(b, false)?;
     Ok(from)
 }

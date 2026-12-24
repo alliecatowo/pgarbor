@@ -9,37 +9,45 @@ use sqlparser::ast::{GroupByExpr, JoinOperator, Select, TableWithJoins, Expr};
 use super::context::Binder;
 use super::inline::is_strict_in_all;
 use super::rule_walk::{walk_expr, walk_select, walk_delete, walk_update};
+use super::scope::{system_name, system_type};
 use super::stored::virtual_generation_exprs;
 use crate::ir::{
     AccessNeeded, BoundExpr, BoundQuery, BoundSelect, BoundDelete, BoundUpdate, ColumnOrigin, ExprKind, FromItem, OutputColumn, QueryBody, RangeKind,
-    TargetEntry,
+    TargetEntry, RangeColumn,
 };
 
-/// Whether every table of this `SELECT` is wrapped: it has grouping sets. A statement that names a system column keeps
-/// the expansion in place, since a sub-select has no system columns.
+/// Every table of a `SELECT` with grouping sets is wrapped; one a join can fill with NULLs is in any query.
 pub(super) fn begin_select(b: &mut Binder, sel: &Select) -> Result<()> {
-    let system = names_system_column(&sel.to_string());
     let grouping_sets = matches!(&sel.group_by, GroupByExpr::Expressions(items, _) if items.iter().any(|item| match item {
         Expr::GroupingSets(_) | Expr::Rollup(_) | Expr::Cube(_) => true,
         Expr::Tuple(members) => members.is_empty(),
         _ => false,
     }));
     let scope = b.scope_mut()?;
-    scope.virtual_wrap.allowed = !system;
+    scope.virtual_wrap.allowed = true;
     scope.virtual_wrap.all = grouping_sets;
     Ok(())
 }
 
-fn names_system_column(statement: &str) -> bool {
-    let text = statement.to_ascii_lowercase();
-    ["ctid", "xmin", "xmax", "cmin", "cmax", "tableoid"].iter().any(|name| text.contains(name))
+/// Whether the tables bound from here on may be wrapped: those an UPDATE or DELETE reads beside its target, unless
+/// the statement is stored for later.
+pub(super) fn allow_beside_target(b: &mut Binder, allow: bool) -> Result<()> {
+    let allowed = allow && !b.storing_definition;
+    b.scope_mut()?.virtual_wrap.allowed = allowed;
+    Ok(())
 }
 
-/// Whether the tables bound from here on may be wrapped: those an UPDATE or DELETE reads beside its target, unless
-/// the statement names a system column or is stored for later.
-pub(super) fn allow_beside_target(b: &mut Binder, items: &[TableWithJoins], allow: bool) -> Result<()> {
-    let allowed = allow && !b.storing_definition && !items.iter().any(|i| names_system_column(&i.to_string()));
-    b.scope_mut()?.virtual_wrap.allowed = allowed;
+/// Whether the tables of the source of `MERGE` are wrapped, all of them: an action or `RETURNING` can read the
+/// source where the target has no row for it, and the other way round. A statement that names a system column
+/// keeps the expansion in place.
+pub(super) fn allow_merge_source(b: &mut Binder, statement: Option<&str>) -> Result<()> {
+    let allowed = !b.storing_definition
+        && statement.is_some_and(|text| {
+            let text = text.to_ascii_lowercase();
+            !["ctid", "xmin", "xmax", "cmin", "cmax", "tableoid"].iter().any(|name| text.contains(name))
+        });
+    let wrap = &mut b.scope_mut()?.virtual_wrap;
+    (wrap.allowed, wrap.all) = (allowed, allowed);
     Ok(())
 }
 
@@ -62,7 +70,7 @@ pub(super) fn nullable_factors(twj: &TableWithJoins) -> Vec<bool> {
 }
 
 /// Expressions to put in place of columns of one range entry once the `SELECT` is put together.
-pub(super) type Expansions = Vec<(u32, Vec<(usize, BoundExpr)>)>;
+pub(super) type Expansions = Vec<(u32, Vec<(i16, BoundExpr)>)>;
 
 /// Deal with the tables that were marked while the `SELECT` was bound. Where an outer join is all there is to it and
 /// each VIRTUAL column that is read is NULL when what it is computed from is, the expressions can take the places of
@@ -81,7 +89,14 @@ pub(super) fn wrap_marked(b: &mut Binder) -> Result<Expansions> {
             || whole.contains(&rt)
             || generated.iter().any(|(slot, e)| read.iter().any(|a| usize::try_from(*a) == Ok(slot + 1)) && !null_from_null(e));
         if !keep {
-            expansions.push((rt, virtual_generation_exprs(b, oid, rt)?));
+            expansions.push((rt, by_attnum(virtual_generation_exprs(b, oid, rt)?)));
+            continue;
+        }
+        // The sub-select returns the system columns that are read after those of the table, and the references are
+        // moved there. A whole row would take them in, so it keeps the expansion instead.
+        let system: Vec<i16> = read.iter().copied().filter(|attnum| *attnum < 0).collect();
+        if !system.is_empty() && whole.contains(&rt) {
+            expansions.push((rt, by_attnum(virtual_generation_exprs(b, oid, rt)?)));
             continue;
         }
         let mut targets = Vec::with_capacity(entry.columns.len());
@@ -96,6 +111,20 @@ pub(super) fn wrap_marked(b: &mut Binder) -> Result<Expansions> {
                 .map_or_else(|| BoundExpr::column(0, 1, attnum, ty), |(_, e)| e.clone());
             targets.push(TargetEntry { expr, name: column.name.clone(), junk: false, origin });
             output.push(OutputColumn { name: column.name.clone(), ty, origin });
+        }
+        let mut moved = Vec::with_capacity(system.len());
+        let mut added = Vec::with_capacity(system.len());
+        for attnum in system {
+            let (ty, name) = (system_type(attnum), system_name(attnum).unwrap_or("?column?").to_string());
+            let place = i16::try_from(targets.len() + 1).unwrap_or(i16::MAX);
+            let origin = Some(ColumnOrigin { table: oid, attnum });
+            targets.push(TargetEntry { expr: BoundExpr::column(0, 1, attnum, ty), name: name.clone(), junk: false, origin });
+            output.push(OutputColumn { name: name.clone(), ty, origin });
+            added.push(RangeColumn { name, ty, dropped: false, mark: Default::default() });
+            moved.push((attnum, BoundExpr::column(0, rt, place, ty)));
+        }
+        if !moved.is_empty() {
+            expansions.push((rt, moved));
         }
         let mut inner = entry.clone();
         inner.visible = true;
@@ -121,9 +150,15 @@ pub(super) fn wrap_marked(b: &mut Binder) -> Result<Expansions> {
         if let Some(entry) = b.scope_mut()?.range_table.get_mut(index) {
             entry.kind = RangeKind::Subquery { query: Box::new(query) };
             entry.access = AccessNeeded::default();
+            entry.columns.extend(added);
         }
     }
     Ok(expansions)
+}
+
+/// Generation expressions, by the attribute numbers of their columns.
+fn by_attnum(generated: Vec<(usize, BoundExpr)>) -> Vec<(i16, BoundExpr)> {
+    generated.into_iter().map(|(slot, e)| (i16::try_from(slot + 1).unwrap_or(i16::MAX), e)).collect()
 }
 
 fn null_from_null(e: &BoundExpr) -> bool {
@@ -156,9 +191,8 @@ fn replace(expansions: &Expansions, e: &mut BoundExpr, depth: u32) -> Result<boo
     if c.levels_up != depth {
         return Ok(false);
     }
-    let slot = usize::try_from(c.attnum).ok().and_then(|n| n.checked_sub(1));
     let columns = expansions.iter().find(|(rt, _)| *rt == c.rt_index);
-    let Some((_, found)) = columns.and_then(|(_, list)| list.iter().find(|(s, _)| Some(*s) == slot)) else {
+    let Some((_, found)) = columns.and_then(|(_, list)| list.iter().find(|(attnum, _)| *attnum == c.attnum)) else {
         return Ok(false);
     };
     let mut found = found.clone();
