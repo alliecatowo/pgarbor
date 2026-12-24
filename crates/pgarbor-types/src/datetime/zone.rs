@@ -132,9 +132,9 @@ impl<'a> Cursor<'a> {
         Some(String::from_utf8_lossy(&self.bytes[start..end]).into_owned())
     }
     fn rule_day(&mut self) -> Option<(RuleDay, i64)> {
-        let day = if self.eat(b'J') {
+        let day = if self.eat(b'J') || self.eat(b'j') {
             RuleDay::Julian(i32::try_from(self.number()?).ok().filter(|d| (1..=365).contains(d))?)
-        } else if self.eat(b'M') {
+        } else if self.eat(b'M') || self.eat(b'm') {
             let month = self.number()?;
             self.eat(b'.').then_some(())?;
             let week = self.number()?;
@@ -451,5 +451,16 @@ mod tests {
         assert_eq!(ny.at_local(unix(2024, 11, 3, 1) + 1800).abbrev, "EST");
         let custom = Zone::posix("XYZ3ABC,M3.2.0,M11.1.0").unwrap();
         assert_eq!(custom.at(unix(2024, 7, 1, 0)).east, -2 * 3600);
+        // The rule markers J and M match in either case, as PostgreSQL's zone parser does.
+        for spec in ["EST5EDT,J60,J300", "est5edt,j60,j300", "EST5EDT,j60,J300"] {
+            let zone = Zone::posix(spec).unwrap();
+            assert_eq!(zone.at(unix(2024, 3, 5, 12)).east, -4 * 3600, "{spec}");
+            assert_eq!(zone.at(unix(2024, 10, 30, 12)).east, -5 * 3600, "{spec}");
+        }
+        for spec in ["EST5EDT,M3.2.0,M11.1.0", "est5edt,m3.2.0,m11.1.0"] {
+            let zone = Zone::posix(spec).unwrap();
+            assert_eq!(zone.at(unix(2024, 3, 5, 12)).east, -5 * 3600, "{spec}");
+            assert_eq!(zone.at(unix(2024, 10, 30, 12)).east, -4 * 3600, "{spec}");
+        }
     }
 }
