@@ -5465,6 +5465,41 @@ fn not_valid_last(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     let attribute_after = |k: usize| {
         matches!(word(k).as_deref(), Some("NOT" | "ENFORCED" | "DEFERRABLE" | "INITIALLY" | "DEFERRED" | "IMMEDIATE"))
     };
+    // The first action follows `ALTER TABLE [IF EXISTS] [ONLY] name [*]`, where name may be `ONLY (name)`.
+    let mut action = {
+        let is = |j: usize, t: fn(&Token) -> bool| sig.get(j).is_some_and(|&i| t(&toks[i].token));
+        let mut j = 2;
+        if word(j).as_deref() == Some("IF") && word(j + 1).as_deref() == Some("EXISTS") {
+            j += 2;
+        }
+        let only = word(j).as_deref() == Some("ONLY");
+        if only {
+            j += 1;
+        }
+        if only && is(j, |t| matches!(t, Token::LParen)) {
+            let mut depth = 0i32;
+            while j < sig.len() {
+                match toks[sig[j]].token {
+                    Token::LParen => depth += 1,
+                    Token::RParen => depth -= 1,
+                    _ => {}
+                }
+                j += 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+        } else {
+            j += 1;
+            while is(j, |t| matches!(t, Token::Period)) {
+                j += 2;
+            }
+        }
+        if is(j, |t| matches!(t, Token::Mul)) {
+            j += 1;
+        }
+        j
+    };
     // Each (start, end) pair in significant tokens: `NOT VALID` at start, the action's end token at end.
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
     let mut k = 0;
@@ -5474,10 +5509,15 @@ fn not_valid_last(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
         match toks[sig[k]].token {
             Token::LParen => level += 1,
             Token::RParen => level -= 1,
+            Token::Comma if level == 0 => action = k + 1,
             _ => {}
         }
+        // Only ADD CONSTRAINT and ALTER CONSTRAINT actions take constraint attributes. In `ALTER COLUMN c TYPE t
+        // USING NOT c NOT IN (...)` the `NOT c` is an expression, and it stays where it is.
+        let constraint_action = (word(action).as_deref() == Some("ADD") && word(action + 1).as_deref() != Some("COLUMN"))
+            || (word(action).as_deref() == Some("ALTER") && word(action + 1).as_deref() == Some("CONSTRAINT"));
         let not_valid = word(k).as_deref() == Some("NOT") && word(k + 1).as_deref() == Some("VALID");
-        if level == 0 && not_valid && attribute_after(k + 2) {
+        if level == 0 && not_valid && constraint_action && attribute_after(k + 2) {
             let mut depth = 0i32;
             let mut end = k + 2;
             while end < sig.len() {
@@ -9460,6 +9500,15 @@ mod tests {
         assert_eq!(
             tokens_after_not_valid_last("ALTER TABLE t ADD CHECK (true) NOT VALID"),
             ["ALTER", "TABLE", "T", "ADD", "CHECK", "(", "TRUE", ")", "NOT", "VALID"]
+        );
+    }
+
+    #[test]
+    fn not_valid_inside_an_alter_column_expression_stays_put() {
+        // `USING NOT valid NOT IN (true)` is an expression: the first NOT is not a constraint attribute.
+        assert_eq!(
+            tokens_after_not_valid_last("ALTER TABLE t ALTER COLUMN valid TYPE boolean USING NOT valid NOT IN (true)"),
+            ["ALTER", "TABLE", "T", "ALTER", "COLUMN", "VALID", "TYPE", "BOOLEAN", "USING", "NOT", "VALID", "NOT", "IN", "(", "TRUE", ")"]
         );
     }
 
