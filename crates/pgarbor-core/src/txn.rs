@@ -1375,9 +1375,7 @@ impl Txn {
         self.announced_keys.clear();
         self.stop_running();
         // In this order: an importer that still finds the snapshot registers while the changes are kept.
-        if self.has_exported_snapshots() {
-            self.engine.exported.forget(self.id);
-        }
+        self.engine.exported.forget(self.id);
         self.engine.storage_changes.remove_reader(self.id);
         let res = self.engine.locks().release_txn(self.session.id, self.id);
         self.engine.sessions().reopen(self.id);
