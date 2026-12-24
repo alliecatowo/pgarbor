@@ -224,3 +224,13 @@ fn built_strings_stop_at_the_limit() {
         assert!(shown.starts_with("54000 string buffer exceeds maximum allowed length (1073741823 bytes)"), "{sql}: {shown}");
     }
 }
+
+/// CVE-2026-6467: no extension goes into a temporary schema.
+#[test]
+fn extensions_are_not_installed_in_temporary_schemas() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TEMP TABLE tt(i int)");
+    let shown = seen(&mut s, "DO $$ BEGIN EXECUTE format('CREATE EXTENSION citext SCHEMA %I', (SELECT nspname FROM pg_namespace WHERE oid = pg_my_temp_schema())); END $$");
+    assert!(shown.starts_with("42939 unacceptable extension schema name \"pg_temp_"), "{shown}");
+}

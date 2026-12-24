@@ -604,6 +604,14 @@ impl<'a> CatalogTxn<'a> {
             (None, Some(fixed)) => env.namespace_oid(fixed)?,
             (None, None) => env.creation_namespace()?,
         };
+        // Objects in a temporary schema could be replaced by anyone who later gets that schema (18.7
+        // `extension_search_path_element_check`, CVE-2026-6467).
+        if let Some(n) = env.snapshot().namespace(namespace) {
+            if n.name == "$user" || n.name == "pg_temp" || n.name.starts_with("pg_temp_") || n.name.starts_with("pg_toast_temp_") {
+                let message = format!("unacceptable extension schema name \"{}\"", n.name);
+                return Err(PgError::new(SqlState(*b"42939"), message));
+            }
+        }
         let mut missing = Vec::new();
         for dep in control.requires {
             if env.extension_oid(dep).is_some() {
