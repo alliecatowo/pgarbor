@@ -226,7 +226,7 @@ fn string_value(b: &Binder, v: &ValueWithSpan) -> Result<String> {
                 let mut bytes = Vec::new();
                 parts
                     .into_iter()
-                    .try_for_each(|body| decode_escape_bytes(body, encoding, &mut bytes))
+                    .try_for_each(|body| decode_escape_bytes(body, encoding, &mut bytes).map_err(|(e, _)| e))
                     .and_then(|()| escaped_text(&bytes, encoding))
                     // PostgreSQL gives no position for bytes that are not text in the encoding.
                     .map_err(|e| {

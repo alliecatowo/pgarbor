@@ -159,7 +159,7 @@ fn method_precision_is_range_checked_when_the_path_runs() {
     let path = super::parse("$.time(12345678901)").expect("the scanner takes any unsigned integer");
     let zone = Zone { io: &io, use_tz: false, ctype: Default::default() };
     let doc = Item::owned(crate::json::Jsonb::String("12:34:56".into()));
-    let error = super::exec::execute(&path, doc, &Default::default(), zone, false).map(|_| ()).unwrap_err();
+    let error = super::exec::execute(&path, doc, &Default::default(), zone, crate::text::encoding::UTF8, false).map(|_| ()).unwrap_err();
     assert_eq!(error.message, "time precision of jsonpath item method .time() is out of range for type integer");
 }
 
