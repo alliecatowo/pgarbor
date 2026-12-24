@@ -23,6 +23,7 @@ mod agg_distinct_order;
 mod hypothetical_set_unify;
 mod domain_add_column;
 mod sql_function_row_result;
+mod sql_function_cursor;
 mod temp_table_rowtype;
 mod record_column_count;
 mod jsonpath_soft_errors;
