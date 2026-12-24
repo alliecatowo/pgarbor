@@ -174,8 +174,9 @@ fn io_row(row: &(&str, &str, &str, &str), counts: IoCounts, reset: Datum) -> Vec
         "relation" => (
             counts.reads,
             counts.read_bytes,
-            counts.writes.saturating_sub(counts.extends),
-            counts.write_bytes.saturating_sub(counts.extend_bytes),
+            // A page that makes the file longer is extended and written.
+            counts.writes,
+            counts.write_bytes,
             counts.extends,
             counts.extend_bytes,
             counts.hits,

@@ -179,7 +179,10 @@ pub(super) fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> 
             }
             stats.server().reset_database(scope, false);
         }
-        "pg_stat_get_snapshot_timestamp" => return Ok(time(stats.snapshot_time())),
+        "pg_stat_get_snapshot_timestamp" => {
+            let taken = stats.snapshot_time().filter(|_| matches!(consistency(ctx), Ok(Consistency::Snapshot)));
+            return Ok(time(taken));
+        }
         name => {
             let oid = oid_arg(args)?;
             let name = name.trim_start_matches("pg_stat_get_");
