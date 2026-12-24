@@ -403,6 +403,10 @@ pub fn resolve_declared_type(cx: &ExecContext, f: &Function, declared: Oid, actu
 /// (resolved). `None` for a scalar result.
 pub fn result_fields(cx: &ExecContext, f: &Function, result_type: TypeId, arg_types: &[TypeId]) -> Option<Vec<(String, TypeId)>> {
     let outs = out_params(f);
+    // A function's only output parameter of type record is its result, not a field of a row around it.
+    if f.kind != FuncKind::Procedure && matches!(outs.as_slice(), [one] if one.type_oid == oids::RECORD) {
+        return None;
+    }
     if outs.len() >= 2 || (result_type.oid == oids::RECORD && !outs.is_empty()) {
         return Some(
             outs.iter()
