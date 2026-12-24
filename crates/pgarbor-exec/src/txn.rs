@@ -1150,9 +1150,16 @@ impl ExecTxn for TxnKv<'_> {
                 &pgarbor_catalog::ddl_lock_key(),
                 &pgarbor_catalog::shared_ddl_lock_key(),
             ])?;
-        // A statement that holds a catalog lock may have written, so it cannot start again.
-        if (stale_reader || stale_writer) && !self.txn().catalog_written_this_statement() {
-            return Err(crate::error::catalog_retry());
+        // A statement that has written cannot start again: its writes would stay, and be made twice. It goes
+        // on, as PG does, which locked its tables before writing. After a wait for this table it cannot: the
+        // lock holder may have changed the table this statement was planned for.
+        if stale_reader || stale_writer {
+            if !self.txn().written_this_statement() {
+                return Err(crate::error::catalog_retry());
+            }
+            if waited && !self.txn().catalog_written_this_statement() {
+                return Err(PgError::new(pgarbor_common::SqlState::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update"));
+            }
         }
         let utility = matches!(
             mode,

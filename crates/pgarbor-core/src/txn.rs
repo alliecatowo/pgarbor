@@ -279,6 +279,8 @@ pub struct Txn {
     pub(crate) statements: u64,
     /// The statement (`statements`) that last wrote a catalog row.
     catalog_written_in: Option<u64>,
+    /// The last statement that wrote anything.
+    written_in: Option<u64>,
     /// The running statement changes only objects that other catalog writers cannot touch.
     parallel_ddl: bool,
     pub(crate) overlay: Overlay,
@@ -424,6 +426,7 @@ impl Txn {
             indexed_later: Default::default(),
             statements: 0,
             catalog_written_in: None,
+            written_in: None,
             parallel_ddl: false,
             database_ops: Vec::new(),
             detached_sequences: None,
@@ -984,6 +987,16 @@ impl Txn {
     /// has merely taken a catalog lock has written nothing and can still start again.
     pub fn catalog_written_this_statement(&self) -> bool {
         self.catalog_written_in == Some(self.statements)
+    }
+
+    /// Whether the running statement has written rows or catalog rows.
+    pub fn written_this_statement(&self) -> bool {
+        self.written_in == Some(self.statements)
+    }
+
+    /// Record a write of the running statement (see [`Txn::written_this_statement`]).
+    pub fn note_statement_write(&mut self) {
+        self.written_in = Some(self.statements);
     }
 
     /// Record a catalog row written by the running statement (see [`Txn::catalog_written_this_statement`]).
