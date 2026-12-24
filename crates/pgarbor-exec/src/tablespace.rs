@@ -33,6 +33,8 @@ pub(crate) fn committed_catalog(cx: &ExecContext, oid: Oid) -> Result<Option<Cat
 fn other_catalogs(cx: &ExecContext) -> Result<Vec<(Oid, CatalogData)>> {
     let current = cx.se.env.database();
     let mut oids: Vec<Oid> = cx.se.env.snapshot().indexes().databases.keys().copied().collect();
+    // `template1` has a tree once someone connected to it, but no row of its own.
+    oids.push(crate::ddl_objects::TEMPLATE1_DATABASE);
     oids.sort_unstable();
     let mut out = Vec::new();
     for oid in oids.into_iter().filter(|oid| *oid != current) {

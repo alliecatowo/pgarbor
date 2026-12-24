@@ -18,11 +18,13 @@
 //! ## Physical
 //! * `UnionAll` -> `Append(children)`; children are planned independently; type/width equality asserted.
 //! * Distinct over Append -> `Distinct { Hashed }` unless the caller needs sorted output (ORDER BY on all
-//!   columns) -> `Sort`+`Distinct{Sorted}` (`sort_limit::plan_distinct` decides).
-//! * `Intersect`/`Except`: `SetOpNode { cmd, left, right, collations: s.collations.clone() }` (executor hashes both sides).
+//!   columns) -> `Sort`+`Distinct{Sorted}` (`union_paths` offers both, and the cheaper one is kept).
+//! * `Intersect`/`Except`: `SetOpNode { cmd, sorted: false, left, right, collations: s.collations.clone() }` (executor hashes both sides).
 //! * Estimates: Append sums; INTERSECT min; EXCEPT left.
 //! * EXPLAIN naming: `Append`, `HashAggregate` (union distinct), `HashSetOp Intersect`, `HashSetOp
 //!   Except All`.
+use std::rc::Rc;
+
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_sql::ir::{BoundExpr, CastExpr, CoercionForm, ExprKind, SetOpBody, SetOpKind};
 use pgarbor_types::cast::{CastContext, CastPlan, CastStep};
@@ -31,11 +33,13 @@ use pgarbor_types::TypeId;
 use crate::build;
 use crate::context::PlannerState;
 use crate::logical::{LogicalDistinct, LogicalNode, LogicalPlan, LogicalSetKind, LogicalSetOp};
-use crate::plan::{AppendNode, Estimate, NodeKind, OutCol, PlanNode, SetOpCmd, SetOpNode};
-use crate::planner::plan_logical;
-
-/// Per-row CPU cost used for the set-operation estimates (same unit as `cost.rs`, `cpu_tuple_cost`).
-const CPU_TUPLE_COST: f64 = 0.01;
+use crate::append::{Input, Shape};
+use crate::cost::CPU_OPERATOR_COST;
+use crate::paths::{Goal, Path, Rel};
+use crate::plan::{AppendNode, NodeKind, OutCol, PlanNode, SetOpCmd, SetOpNode, SortKeySpec};
+use crate::scan_cost::Cost;
+use crate::sort_limit::{has_groups, sortable};
+use crate::wanted::Equal;
 
 /// Logical plan of a set-operation body.
 pub fn build_setop(st: &mut PlannerState, body: &SetOpBody) -> Result<LogicalPlan> {
@@ -44,11 +48,15 @@ pub fn build_setop(st: &mut PlannerState, body: &SetOpBody) -> Result<LogicalPla
     wrap_setop(body.op, body.all, &body.types, &body.collations, left, right)
 }
 
-/// Physical plan of a `LogicalSetOp`.
-pub fn plan_setop(st: &mut PlannerState, s: &LogicalSetOp) -> Result<PlanNode> {
+/// The paths of a `LogicalSetOp`.
+pub(crate) fn setop_paths(st: &mut PlannerState, s: &LogicalSetOp, goal: Goal) -> Result<Rel> {
     match s.kind {
-        LogicalSetKind::UnionAll => plan_append(st, s),
-        LogicalSetKind::Setop(cmd) => plan_hashed_setop(st, cmd, s),
+        LogicalSetKind::UnionAll => {
+            let mut leaves = Vec::new();
+            union_leaves(s, false, &mut leaves);
+            union_all_paths(st, s, &leaves, &goal)
+        }
+        LogicalSetKind::Setop(cmd) => matched_paths(st, s, cmd, goal),
     }
 }
 
@@ -109,27 +117,97 @@ fn wrap_setop(op: SetOpKind, all: bool, types: &[TypeId], collations: &[Oid], le
 // Physical construction
 // ---------------------------------------------------------------------------------------------
 
-/// `UNION ALL`: one `Append` over the (flattened) children. PG `generate_union_paths` /
-/// `create_append_plan`: a nested UNION ALL child contributes its own children directly.
-fn plan_append(st: &mut PlannerState, s: &LogicalSetOp) -> Result<PlanNode> {
-    let mut children: Vec<PlanNode> = Vec::new();
-    let left = plan_logical(st, &s.left)?;
-    push_flat(&mut children, left);
-    let right = plan_logical(st, &s.right)?;
-    push_flat(&mut children, right);
-
-    let first = children.first().ok_or_else(|| PgError::internal("UNION ALL without children (planner)"))?;
-    for child in children.iter().skip(1) {
-        check_same_row_shape(first, child)?;
+/// The inputs of a tree of `UNION`s that are done in one step (PG `plan_union_children`): `UNION ALL` below another one, and
+/// any `UNION` below one that removes duplicates.
+pub(crate) fn union_leaves<'p>(s: &'p LogicalSetOp, distinct: bool, out: &mut Vec<&'p LogicalPlan>) {
+    for side in [&s.left, &s.right] {
+        let below = match &side.node {
+            LogicalNode::SetOp(below) => Some(below),
+            LogicalNode::Distinct(d) if distinct && !d.on => match &d.input.node {
+                LogicalNode::SetOp(below) => Some(below),
+                _ => None,
+            },
+            _ => None,
+        };
+        let same = |below: &&Box<LogicalSetOp>| {
+            let types = |lp: &LogicalPlan| lp.out.iter().map(|c| c.ty).collect::<Vec<_>>();
+            below.kind == LogicalSetKind::UnionAll && below.collations == s.collations && types(&below.left) == types(&s.left)
+        };
+        match below.filter(same) {
+            Some(below) => union_leaves(below, distinct, out),
+            None => out.push(side),
+        }
     }
-    let out = first.out.clone();
-    let vars = distinguishable(collated(first.vars.clone(), &s.collations));
-    let est = append_estimate(&children)?;
+}
 
-    let mut node = st.new_node(NodeKind::Append(AppendNode { children, rels: Vec::new(), prune: None, removed: 0 }), out);
-    node.vars = vars;
-    node.est = est;
-    Ok(node)
+/// An input of a set operation.
+pub(crate) struct Child {
+    pub rel: Rel,
+    /// The order of all its columns, ascending.
+    pub columns: Vec<SortKeySpec>,
+    /// Those of them that are not the same in all rows.
+    pub keys: Vec<SortKeySpec>,
+    /// Different rows among its rows.
+    pub groups: f64,
+}
+
+/// The paths of the inputs of a set operation (PG `build_setop_child_paths`): with `sorts` also in the order of all columns.
+pub(crate) fn children(st: &mut PlannerState, inputs: &[&LogicalPlan], collations: &[Oid], sorts: bool) -> Result<Vec<Child>> {
+    let mut out = Vec::with_capacity(inputs.len());
+    for lp in inputs {
+        out.push(crate::planner::at_level(st, lp.level, |st| child(st, lp, collations, sorts))?);
+    }
+    Ok(out)
+}
+
+fn child(st: &mut PlannerState, lp: &LogicalPlan, collations: &[Oid], sorts: bool) -> Result<Child> {
+    let spec = |expr: BoundExpr| SortKeySpec { expr, descending: false, nulls_first: false, collation: 0, using_op: None };
+    let columns: Vec<SortKeySpec> = collated(lp.vars.clone(), collations).into_iter().map(spec).collect();
+    // Rows that come sorted by all columns need no sort of their own (PG `setop_pathkeys`).
+    let goal = if sorts { Goal::default().ordered(columns.clone(), false) } else { Goal::default() };
+    let rel = crate::upper::paths(st, lp, goal)?;
+    let equal = Rc::clone(&rel.equal);
+    let keys = equal.needed(&columns);
+    let cheapest = Rc::clone(rel.cheapest()?);
+    let mut all = rel.next();
+    all.add(Path::clone(&cheapest));
+    if sorts && !keys.is_empty() {
+        for path in &rel.paths {
+            if let Some(sorted) = crate::upper::in_order(st, lp, &rel, path, &keys, None)? {
+                all.add(sorted);
+            }
+        }
+    }
+    let groups = match has_groups(lp) {
+        true => cheapest.rows,
+        false => crate::join_size::groups(st, lp, &lp.vars, cheapest.rows)?.0,
+    };
+    Ok(Child { rel: all, columns, keys, groups })
+}
+
+/// The columns of a node.
+type Layout = Rc<(Vec<BoundExpr>, Vec<OutCol>)>;
+
+/// `UNION ALL`, whose inputs PostgreSQL treats like the members of an inheritance tree (`flatten_simple_union_all`).
+fn union_all_paths(st: &mut PlannerState, s: &LogicalSetOp, leaves: &[&LogicalPlan], goal: &Goal) -> Result<Rel> {
+    let first = *leaves.first().ok_or_else(|| PgError::internal("UNION ALL without children (planner)"))?;
+    let vars = distinguishable(collated(first.vars.clone(), &s.collations));
+    let shape = Shape { vars, out: first.out.clone(), ..Shape::default() };
+    // The keys that are columns of the result.
+    let slots: Vec<usize> = goal.order.iter().map_while(|k| shape.vars.iter().position(|v| k.orders(v))).collect();
+    let mut read: Vec<&LogicalPlan> = leaves.iter().copied().filter(|lp| !crate::append::is_empty(lp)).collect();
+    if read.is_empty() {
+        read.push(first);
+    }
+    let mut inputs = Vec::with_capacity(read.len());
+    for lp in read {
+        let own = collated(lp.vars.clone(), &s.collations);
+        let key = |(slot, k): (&usize, &SortKeySpec)| own.get(*slot).map(|expr| SortKeySpec { expr: expr.clone(), ..k.clone() });
+        let keys: Vec<SortKeySpec> = slots.iter().zip(&goal.order).filter_map(key).collect();
+        let below = Goal { order: keys.clone(), order_by: Vec::new(), every_order: false, ..goal.clone() };
+        inputs.push(Input { rel: crate::upper::paths(st, lp, below)?, keys });
+    }
+    crate::append::paths(st, &inputs, goal, shape)
 }
 
 /// The output columns of a set operation: those of its left input under the common collations.
@@ -154,34 +232,77 @@ fn distinguishable(vars: Vec<BoundExpr>) -> Vec<BoundExpr> {
     out
 }
 
-/// Append a planned child to `children`, splicing in the children of an `Append` (the only node kind
-/// that a UNION ALL produces, so the flattening is exact).
-fn push_flat(children: &mut Vec<PlanNode>, node: PlanNode) {
-    // One that prunes its children at run time stays as it is.
-    if matches!(&node.kind, NodeKind::Append(a) if a.prune.is_none()) {
-        if let NodeKind::Append(a) = node.kind {
-            children.extend(a.children);
-        }
-    } else {
-        children.push(node);
+/// INTERSECT / EXCEPT [ALL] (PG `generate_nonunion_paths`): a `SetOpNode` that hashes, or merges sorted inputs. The output
+/// row has the layout of the left input.
+fn matched_paths(st: &mut PlannerState, s: &LogicalSetOp, cmd: SetOpCmd, goal: Goal) -> Result<Rel> {
+    let exprs = collated(s.left.vars.clone(), &s.collations);
+    let sorts = sortable(st, &exprs)?;
+    let mut hashes = true;
+    for e in &exprs {
+        hashes &= pgarbor_types::compare::is_hashable(st.ctx.env, e.ty)?;
     }
-}
-
-/// INTERSECT / EXCEPT [ALL]: a `SetOpNode` over the planned left and right inputs. The output row has
-/// the layout of the left input (PG `generate_nonunion_paths`, `create_setop_plan`).
-fn plan_hashed_setop(st: &mut PlannerState, cmd: SetOpCmd, s: &LogicalSetOp) -> Result<PlanNode> {
-    let left = plan_logical(st, &s.left)?;
-    let right = plan_logical(st, &s.right)?;
-    check_same_row_shape(&left, &right)?;
-
-    let est = setop_estimate(cmd, &left.est, &right.est, left.est.width);
-    let out = left.out.clone();
-    let vars = distinguishable(collated(left.vars.clone(), &s.collations));
-
-    let mut node = st.new_node(NodeKind::SetOp(Box::new(SetOpNode { cmd, left, right, collations: s.collations.clone() })), out);
-    node.vars = vars;
-    node.est = est;
-    Ok(node)
+    // Sorting takes the columns of a record as they come; the hash table takes all types that can be compared.
+    let hashes = hashes || !sorts;
+    let sides = children(st, &[&s.left, &s.right], &s.collations, sorts)?;
+    let [left, right] = sides.as_slice() else { return Err(PgError::internal("a set operation without two inputs")) };
+    let (mut left, mut right) = (left, right);
+    let except = matches!(cmd, SetOpCmd::Except | SetOpCmd::ExceptAll);
+    // The input with fewer different rows first.
+    let swapped = !except && left.groups > right.groups;
+    if swapped {
+        std::mem::swap(&mut left, &mut right);
+    }
+    let (l, r) = (left.rel.cheapest()?, right.rel.cheapest()?);
+    let groups = left.groups;
+    let rows = match cmd {
+        SetOpCmd::Except | SetOpCmd::Intersect => groups,
+        SetOpCmd::ExceptAll => l.rows,
+        SetOpCmd::IntersectAll => l.rows.min(r.rows),
+    };
+    let columns = exprs.len() as f64;
+    let layout: Layout = Rc::new((distinguishable(exprs.clone()), s.left.out.clone()));
+    let mut out = Rel::new(goal.first_rows(), Rc::default());
+    let make = |st: &PlannerState, l: &Rc<Path>, r: &Rc<Path>, sorted: bool, cost: Cost| {
+        let (l, r, layout, collations) = (Rc::clone(l), Rc::clone(r), Rc::clone(&layout), s.collations.clone());
+        let (disabled, width) = (l.disabled + r.disabled, l.width);
+        let path = Path::new(st, cost, rows, width, move |st| {
+            // In the order of the query: the names of tables and sub-plans count from there.
+            let (left, right) = if swapped {
+                let right = r.build(st)?;
+                (l.build(st)?, right)
+            } else {
+                (l.build(st)?, r.build(st)?)
+            };
+            check_same_row_shape(&left, &right)?;
+            let kind = SetOpNode { cmd, sorted, left, right, collations: collations.clone() };
+            let mut node = st.new_node(NodeKind::SetOp(Box::new(kind)), layout.1.clone());
+            node.vars.clone_from(&layout.0);
+            Ok(node)
+        });
+        Path { disabled, ..path }
+    };
+    let compared = |l: &Path, r: &Path| CPU_OPERATOR_COST * (l.rows + r.rows) * columns;
+    if hashes {
+        let startup = l.cost.total + r.cost.total + compared(l, r);
+        let mut path = make(st, l, r, false, Cost { startup, total: startup + CPU_OPERATOR_COST * rows });
+        let entry = (l.width / 8.0).ceil() * 8.0 + 16.0;
+        path.disabled += u32::from(!st.ctx.options.enable_hashagg) + u32::from(entry * groups > st.ctx.options.hash_mem);
+        out.add(path);
+    }
+    if sorts {
+        // PostgreSQL takes no order for the right one if a column is the same in all rows.
+        let sorted = |st: &PlannerState, side: &Child, cheapest: &Path| match side.rel.sorted(&side.keys, false) {
+            Some(path) if side.keys.len() == side.columns.len() => Rc::clone(path),
+            _ => Rc::new(crate::paths::sort(st, cheapest, side.columns.clone(), 0, 1.0, None)),
+        };
+        let (l, r) = (sorted(st, left, l), sorted(st, right, r));
+        let total = l.cost.total + r.cost.total + compared(&l, &r) + CPU_OPERATOR_COST * rows;
+        let path = make(st, &l, &r, true, Cost { startup: l.cost.startup + r.cost.startup, total });
+        let spec = |expr: BoundExpr| SortKeySpec { expr, descending: false, nulls_first: false, collation: 0, using_op: None };
+        let order = Equal::default().needed(&distinguishable(exprs).into_iter().map(spec).collect::<Vec<_>>());
+        out.add(Path { order, ..path });
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -190,7 +311,7 @@ fn plan_hashed_setop(st: &mut PlannerState, cmd: SetOpCmd, s: &LogicalSetOp) -> 
 
 /// Both inputs of a set operation must produce the same number of columns and the same types (the
 /// binder inserted the casts; a mismatch here is a planner bug, reported as XX000).
-fn check_same_row_shape(a: &PlanNode, b: &PlanNode) -> Result<()> {
+pub(crate) fn check_same_row_shape(a: &PlanNode, b: &PlanNode) -> Result<()> {
     if a.width() != b.width() {
         return Err(PgError::internal(format!(
             "set operation inputs have {} and {} columns (planner)",
@@ -202,33 +323,6 @@ fn check_same_row_shape(a: &PlanNode, b: &PlanNode) -> Result<()> {
         return Err(PgError::internal("set operation inputs have different column types (planner)"));
     }
     Ok(())
-}
-
-/// Append: rows and total cost sum over the children, startup is the first child's startup, width is
-/// the widest child.
-fn append_estimate(children: &[PlanNode]) -> Result<Estimate> {
-    let first = children.first().ok_or_else(|| PgError::internal("Append without children (planner)"))?;
-    let mut total_cost = 0.0;
-    let mut rows = 0.0;
-    let mut width = 0u32;
-    for c in children {
-        total_cost += c.est.total_cost;
-        rows += c.est.rows;
-        width = width.max(c.est.width);
-    }
-    Ok(Estimate { startup_cost: first.est.startup_cost, total_cost, rows, width })
-}
-
-/// INTERSECT: rows bounded by the smaller input; EXCEPT: rows bounded by the left input. Both inputs
-/// are hashed before the first row is produced, so the startup cost includes both totals.
-fn setop_estimate(cmd: SetOpCmd, left: &Estimate, right: &Estimate, width: u32) -> Estimate {
-    let startup_cost = left.total_cost + right.total_cost;
-    let rows = match cmd {
-        SetOpCmd::Intersect | SetOpCmd::IntersectAll => left.rows.min(right.rows),
-        SetOpCmd::Except | SetOpCmd::ExceptAll => left.rows,
-    };
-    let total_cost = startup_cost + (left.rows + right.rows) * CPU_TUPLE_COST;
-    Estimate { startup_cost, total_cost, rows, width }
 }
 
 #[cfg(test)]
@@ -273,13 +367,8 @@ mod tests {
             .collect();
         let mut n = PlanNode::new(NodeKind::Result(ResultNode { exprs: Vec::new(), one_time_filter: None, unscanned: Vec::new() }), out);
         n.vars = types.iter().map(|t| konst(*t)).collect();
-        n.est = Estimate { startup_cost: 0.0, total_cost: rows, rows, width: 8 };
+        n.est = crate::plan::Estimate { startup_cost: 0.0, total_cost: rows, rows, width: 8 };
         n
-    }
-
-    fn append_of(children: Vec<PlanNode>) -> PlanNode {
-        let out = children.first().map(|c| c.out.clone()).unwrap_or_default();
-        PlanNode::new(NodeKind::Append(AppendNode { children, rels: Vec::new(), prune: None, removed: 0 }), out)
     }
 
     fn setop_kind(p: &LogicalPlan) -> Option<LogicalSetKind> {
@@ -363,40 +452,47 @@ mod tests {
     }
 
     #[test]
-    fn nested_union_all_children_are_flattened() -> Result<()> {
-        let a = phys_leaf(&["a"], &[TypeId::INT4], 10.0);
-        let b = phys_leaf(&["a"], &[TypeId::INT4], 20.0);
-        let c = phys_leaf(&["a"], &[TypeId::INT4], 30.0);
-        let inner = append_of(vec![a, b]);
-        let mut children = Vec::new();
-        push_flat(&mut children, inner);
-        push_flat(&mut children, c);
-        assert_eq!(children.len(), 3);
-        assert!(children.iter().all(|c| matches!(c.kind, NodeKind::Result(_))));
+    fn nested_unions_are_one_step() -> Result<()> {
+        let leaf = |name: &str| leaf_plan(&[name], &[TypeId::INT4]);
+        let count = |lp: &LogicalPlan, distinct: bool| {
+            let mut leaves = Vec::new();
+            match &lp.node {
+                LogicalNode::SetOp(s) => union_leaves(s, distinct, &mut leaves),
+                LogicalNode::Distinct(d) => match &d.input.node {
+                    LogicalNode::SetOp(s) => union_leaves(s, distinct, &mut leaves),
+                    _ => {}
+                },
+                _ => {}
+            }
+            leaves.len()
+        };
+        let union = |all, l, r| wrap_setop(SetOpKind::Union, all, &[TypeId::INT4], &[0; 1], l, r);
+        assert_eq!(count(&union(true, union(true, leaf("a"), leaf("b"))?, leaf("c"))?, false), 3);
+        // Duplicates are removed at the end, so an inner UNION need not do it.
+        assert_eq!(count(&union(false, union(false, leaf("a"), leaf("b"))?, leaf("c"))?, true), 3);
+        assert_eq!(count(&union(false, union(true, leaf("a"), leaf("b"))?, leaf("c"))?, true), 3);
+        // Below UNION ALL the inner UNION counts.
+        assert_eq!(count(&union(true, union(false, leaf("a"), leaf("b"))?, leaf("c"))?, false), 2);
         Ok(())
     }
 
-    #[test]
-    fn append_estimate_sums_rows_and_takes_widest() -> Result<()> {
-        let a = phys_leaf(&["a"], &[TypeId::INT4], 10.0);
-        let b = phys_leaf(&["a"], &[TypeId::INT4], 5.0);
-        let e = append_estimate(&[a, b])?;
-        assert_eq!(e.rows, 15.0);
-        assert_eq!(e.total_cost, 15.0);
-        assert_eq!(e.width, 8);
-        Ok(())
+    fn path(cost: Cost, rows: f64, width: f64) -> Rc<Path> {
+        let make = Rc::new(|_: &mut PlannerState<'_>| Err(PgError::internal("not to be built")));
+        Rc::new(Path { disabled: 0, cost, rows, width, order: Vec::new(), level: 0, parts: Vec::new(), make })
     }
 
+    /// PostgreSQL 18.6: `SELECT unique1 FROM tenk1 UNION ALL SELECT fivethous FROM tenk1` costs 0.29..815.29, and merging the
+    /// same rows, the second ones sorted, 1109.68..1604.68.
     #[test]
-    fn setop_estimates_follow_intersect_min_and_except_left() {
-        let l = Estimate { startup_cost: 0.0, total_cost: 10.0, rows: 10.0, width: 8 };
-        let r = Estimate { startup_cost: 0.0, total_cost: 4.0, rows: 4.0, width: 8 };
-        assert_eq!(setop_estimate(SetOpCmd::Intersect, &l, &r, 8).rows, 4.0);
-        assert_eq!(setop_estimate(SetOpCmd::IntersectAll, &l, &r, 8).rows, 4.0);
-        assert_eq!(setop_estimate(SetOpCmd::Except, &l, &r, 8).rows, 10.0);
-        assert_eq!(setop_estimate(SetOpCmd::ExceptAll, &l, &r, 8).rows, 10.0);
+    fn append_and_merge_append_cost_what_postgresql_says() {
+        let near = |a: f64, b: f64| (a - b).abs() < 0.006;
+        let by_index = path(Cost { startup: 0.285, total: 270.285 }, 10000.0, 4.0);
+        let (cost, rows) = crate::append::append_cost(&[Rc::clone(&by_index), path(Cost { startup: 0.0, total: 445.0 }, 10000.0, 4.0)], false);
+        assert!(near(cost.startup, 0.29) && near(cost.total, 815.29) && rows == 20000.0, "{cost:?}");
+        let sorted = path(Cost { startup: 1109.386, total: 1134.386 }, 10000.0, 4.0);
+        let (cost, rows) = crate::append::append_cost(&[by_index, sorted], true);
+        assert!(near(cost.startup, 1109.68) && near(cost.total, 1604.68) && rows == 20000.0, "{cost:?}");
     }
-
     #[test]
     fn differing_column_types_are_internal_error() {
         let a = phys_leaf(&["a"], &[TypeId::INT4], 1.0);
@@ -423,17 +519,12 @@ mod tests {
         let c = leaf_plan(&["c"], &[TypeId::INT4]);
         let inner = wrap_setop(SetOpKind::Union, true, &[TypeId::INT4], &[0; 1], a, b)?;
         let outer = wrap_setop(SetOpKind::Union, true, &[TypeId::INT4], &[0; 1], inner, c)?;
-        match &outer.node {
-            LogicalNode::SetOp(s) => {
-                let node = plan_setop(&mut st, s)?;
-                match &node.kind {
-                    NodeKind::Append(app) => assert_eq!(app.children.len(), 3),
-                    _ => panic!("UNION ALL must plan to Append"),
-                }
-                assert_eq!(node.out[0].name, "a");
-            }
-            _ => panic!("expected a SetOp logical node"),
+        let node = crate::planner::plan_logical(&mut st, &outer)?;
+        match &node.kind {
+            NodeKind::Append(app) => assert_eq!(app.children.len(), 3),
+            _ => panic!("UNION ALL must plan to Append"),
         }
+        assert_eq!(node.out[0].name, "a");
         Ok(())
     }
 }

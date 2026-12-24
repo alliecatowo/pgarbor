@@ -63,6 +63,8 @@ pub(crate) struct Entry {
     pub rows: f64,
     /// Its plan, if it is not a table with a choice of ways to read it.
     pub node: Option<crate::plan::PlanNode>,
+    /// The other ways to read it, each in an order that this plan does not have.
+    pub others: Vec<std::rc::Rc<crate::paths::Path>>,
 }
 
 impl Entry {
@@ -241,6 +243,9 @@ pub(crate) struct Problem {
     pub base: Relids,
     pub outer: Relids,
     pub specials: Vec<Special>,
+    /// Outer joins below a condition that reads what they make NULL: no join that has them on its right side goes below
+    /// such a condition, which would then take rows that the join has to keep.
+    pub fixed: Relids,
     pub clauses: Vec<Clause>,
     /// Parts of the FROM clause whose rows are not made NULL by a join within: where a constant is the same for all.
     pub domains: Vec<Relids>,
@@ -270,6 +275,11 @@ impl Problem {
 
     pub fn entry_mut(&mut self, id: u32) -> Option<&mut Entry> {
         self.entries.get_mut(id as usize).and_then(Option::as_mut)
+    }
+
+    /// Whether clause `id` holds a sub-select.
+    pub fn has_plan(&self, id: usize) -> bool {
+        self.clauses[id].expr.any(&mut |e| matches!(e.kind, ExprKind::SubPlan(_) | ExprKind::SubLink(_)))
     }
 
     pub fn computed(&self, entry: u32, attnum: i16) -> Option<&Computed> {
@@ -497,6 +507,12 @@ impl Problem {
             }
             special = Some(found);
         }
+        if items[i].kind.is_none() {
+            let named = quals.iter().fold(Relids::EMPTY, |all, q| all.or(self.relids(q)));
+            for below in self.specials.iter().filter(|s| s.id != 0 && scope.has(s.id) && named.meets(s.right)) {
+                self.fixed = self.fixed.with(below.id);
+            }
+        }
         for q in quals {
             let place = Place {
                 item: i,
@@ -649,6 +665,7 @@ impl Problem {
             }
             if right.meets(other.right) {
                 let other_half = matches!(other.kind, Kind::Semi | Kind::Anti);
+                let stuck = stuck || self.fixed.has(other.id);
                 if named.meets(other.right) || !named.meets(other.min_left) || stuck || half || other_half || !other.strict {
                     min_right = min_right.or(whole);
                 } else if kind == Kind::Left && other.kind == Kind::Left {
@@ -863,6 +880,11 @@ impl Problem {
         let Some(rt_index) = forced_null(e) else { return false };
         let joins = self.nulls.joins(rt_index);
         self.specials.iter().any(|s| s.kind == Kind::Anti && s.id != 0 && joins.has(s.id))
+    }
+
+    /// Whether the join of `outer` and `inner` into `joined` is where an antijoin that was written as a left join is made.
+    pub fn from_left_join(&self, joined: Relids, outer: Relids, inner: Relids) -> bool {
+        self.specials.iter().any(|s| s.kind == Kind::Anti && s.id != 0 && joined.has(s.id) && !outer.has(s.id) && !inner.has(s.id))
     }
 
     /// Give a condition to the entries it needs (PG `distribute_restrictinfo_to_rels`).

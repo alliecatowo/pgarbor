@@ -21,6 +21,8 @@
 #![allow(clippy::too_many_arguments)]
 
 pub mod agg;
+mod append;
+mod same_value;
 pub mod bitmap;
 mod bitmap_paths;
 pub mod build;
@@ -47,6 +49,7 @@ mod minmax;
 mod narrow;
 pub mod parallel;
 pub mod plan;
+pub(crate) mod paths;
 pub mod planner;
 mod join_cost;
 mod join_size;
@@ -69,6 +72,7 @@ pub mod sort_limit;
 pub mod subplan;
 mod tid;
 mod unscanned;
+mod upper;
 pub mod wanted;
 pub mod window;
 

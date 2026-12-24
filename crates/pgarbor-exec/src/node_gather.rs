@@ -197,17 +197,17 @@ struct Output {
 }
 
 /// One participant's run, and whether it gave up because another had failed.
-fn participate(leader: &Leader) -> (Result<Output>, bool) {
+fn participate(leader: &Leader, worker: bool) -> (Result<Output>, bool) {
     let stopped = Cell::new(false);
-    let output = run_plan(leader, &stopped);
+    let output = run_plan(leader, &stopped, worker);
     if output.is_err() {
         leader.stop.store(true, Ordering::Relaxed);
     }
     (output, stopped.get())
 }
 
-fn run_plan(leader: &Leader, stopped: &Cell<bool>) -> Result<Output> {
-    let mut txn = Reader::new(leader.txn, &leader.stop, stopped);
+fn run_plan(leader: &Leader, stopped: &Cell<bool>, worker: bool) -> Result<Output> {
+    let mut txn = Reader::new(leader.txn, &leader.stop, stopped, worker);
     let rng = Cell::new(1u128);
     let guc = WorkerGuc { values: RefCell::new(leader.settings.clone()), saved: RefCell::default() };
     let services = NoServices;
@@ -299,13 +299,13 @@ fn run_participants(leader: &Leader, launched: usize, lead: bool) -> Result<Vec<
             let thread = std::thread::Builder::new()
                 .name(format!("parallel worker {i}"))
                 .stack_size(pgarbor_common::stack::STACK_SIZE)
-                .spawn_scoped(scope, || participate(leader))
+                .spawn_scoped(scope, || participate(leader, true))
                 .map_err(|e| PgError::internal(format!("could not start a parallel worker: {e}")))?;
             threads.push(thread);
         }
         let mut outputs = Vec::with_capacity(launched + 1);
         if lead {
-            outputs.push(participate(leader));
+            outputs.push(participate(leader, false));
         }
         for thread in threads {
             outputs.push(thread.join().unwrap_or_else(|_| (Err(PgError::internal("a parallel worker failed")), false)));
@@ -322,7 +322,7 @@ fn gathered(mut outputs: Vec<(Result<Output>, bool)>) -> Result<Vec<Output>> {
 
 #[cfg(target_family = "wasm")]
 fn run_participants(leader: &Leader, _launched: usize, _lead: bool) -> Result<Vec<Output>> {
-    gathered(vec![participate(leader)])
+    gathered(vec![participate(leader, false)])
 }
 
 struct GatherOp {

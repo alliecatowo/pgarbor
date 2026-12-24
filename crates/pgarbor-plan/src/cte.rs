@@ -124,8 +124,8 @@ pub fn unregister_ctes(st: &mut PlannerState) -> Vec<CteBind> {
 }
 
 /// Physical form of [`LogicalBindCtes`].
-pub fn plan_bind_ctes(st: &mut PlannerState, b: &LogicalBindCtes) -> Result<PlanNode> {
-    let input = planner::plan_logical(st, &b.input)?;
+pub(crate) fn plan_bind_ctes(st: &mut PlannerState, b: &LogicalBindCtes, goal: crate::paths::Goal) -> Result<PlanNode> {
+    let input = planner::plan_goal(st, &b.input, goal)?;
     let (ctes, subplans) = dependents(st, &b.binds)?;
     let (vars, out, est, ordering) = (input.vars.clone(), input.out.clone(), input.est, input.ordering.clone());
     let bind = BindCtesNode { input, binds: b.binds.clone(), ctes, subplans };
@@ -348,7 +348,7 @@ fn placeholder(id: u32, name: &str) -> CteDef {
     CteDef {
         id,
         name: name.to_string(),
-        body: CteBodyPlan::Query(PlanNode::new(NodeKind::Append(AppendNode { children: Vec::new(), rels: Vec::new(), prune: None, removed: 0 }), Vec::new())),
+        body: CteBodyPlan::Query(PlanNode::new(NodeKind::Append(AppendNode::default()), Vec::new())),
         columns: Vec::new(),
         materialize: true,
     }

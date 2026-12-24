@@ -986,7 +986,7 @@ fn values_input(st: &mut PlannerState, ins: &BoundInsert, rows: &[Vec<BoundExpr>
         let exprs = out_rows.remove(0);
         return Ok(st.new_node(NodeKind::Result(ResultNode { exprs, one_time_filter: None, unscanned: Vec::new() }), out));
     }
-    Ok(st.new_node(NodeKind::ValuesScan(ValuesScan { rows: out_rows, filter: None }), out))
+    Ok(st.new_node(NodeKind::ValuesScan(ValuesScan::new(out_rows, None)), out))
 }
 
 /// PostgreSQL computes the new row's columns in attnum order, so a supplied value's domain check runs

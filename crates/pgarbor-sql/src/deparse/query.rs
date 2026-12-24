@@ -156,7 +156,7 @@ mod dml;
 pub use dml::{deparse_routine_body, statement_references};
 
 /// `PRETTYINDENT_STD` (ruleutils.c): indentation step of the pretty printer.
-const PRETTYINDENT_STD: i32 = 8;
+pub(crate) const PRETTYINDENT_STD: i32 = 8;
 /// `PRETTYINDENT_JOIN`: extra indent of a join keyword.
 const PRETTYINDENT_JOIN: i32 = 4;
 /// `PRETTYINDENT_VAR`: extra indent of a wrapped list item.
@@ -598,8 +598,15 @@ impl Drop for InlinePop {
 /// [`deparse_expr`] with the line breaks of `PRETTYFLAG_INDENT`, which PostgreSQL's catalog functions always set:
 /// sub-queries and CASE start new lines.
 pub fn deparse_expr_in_lines(ctx: &DeparseCtx, e: &BoundExpr) -> Result<String> {
-    let frame =
-        InlineFrame { pretty: true, level: 0, enclosing: ctx.namer.refnames(), cte_stack: Vec::new(), windows: Vec::new(), grouping_keys: Vec::new() };
+    deparse_expr_avoiding(ctx, e, &[], 0)
+}
+
+/// [`deparse_expr_in_lines`] where the relations named `taken` are in sight as well, so a sub-query's
+/// entry of the same name is told apart, starting at indent `level`.
+pub(crate) fn deparse_expr_avoiding(ctx: &DeparseCtx, e: &BoundExpr, taken: &[String], level: i32) -> Result<String> {
+    let mut enclosing = ctx.namer.refnames();
+    enclosing.extend_from_slice(taken);
+    let frame = InlineFrame { pretty: true, level, enclosing, cte_stack: Vec::new(), windows: Vec::new(), grouping_keys: Vec::new() };
     INLINE_FRAMES.with(|f| f.borrow_mut().push(frame));
     let _pop = InlinePop;
     deparse_expr(ctx, e)

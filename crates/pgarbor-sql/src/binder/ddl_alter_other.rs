@@ -1545,6 +1545,7 @@ fn alter_sequence_options(
         restart,
         cache: if cache_opt.is_some() { r.cache.or(Some(cur.cache)) } else { None },
         cycle: cycle_opt,
+        logged: None,
     };
     Ok((options, owned_by))
 }

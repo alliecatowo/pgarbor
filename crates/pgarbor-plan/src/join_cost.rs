@@ -65,7 +65,8 @@ fn rescanned(node: &PlanNode, cost: Cost, rows: f64) -> Cost {
         NodeKind::Project(n) => rescanned(&n.input, cost, rows),
         NodeKind::FunctionScan(_) | NodeKind::HashJoin(_) => Cost { startup: 0.0, total: cost.total - cost.startup },
         NodeKind::CteScan(_) | NodeKind::WorkTableScan(_) => kept(CPU_TUPLE_COST),
-        NodeKind::Materialize(_) | NodeKind::Sort(_) => kept(CPU_OPERATOR_COST),
+        NodeKind::Materialize(_) => kept(CPU_OPERATOR_COST),
+        NodeKind::Sort(n) if n.presorted == 0 => kept(CPU_OPERATOR_COST),
         _ => cost,
     }
 }
@@ -75,8 +76,9 @@ pub(crate) fn keeps_rows(node: &PlanNode) -> bool {
     match &node.kind {
         NodeKind::Filter(n) => keeps_rows(&n.input),
         NodeKind::Project(n) => keeps_rows(&n.input),
+        // An incremental sort keeps only the rows of one group.
+        NodeKind::Sort(n) => n.presorted == 0,
         NodeKind::Materialize(_)
-        | NodeKind::Sort(_)
         | NodeKind::FunctionScan(_)
         | NodeKind::CteScan(_)
         | NodeKind::WorkTableScan(_)

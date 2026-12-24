@@ -210,6 +210,8 @@ pub struct ScanCounters {
     pub hash_kilobytes: Option<u64>,
     /// How a sort was done (`Sort Method`).
     pub sort: Option<SortReport>,
+    /// How the batches of an incremental sort were done.
+    pub incremental: Option<IncrementalReport>,
     /// The table of a hash join, which stands under its `Hash` node (`Buckets`).
     pub hash_table: Option<HashTableReport>,
     /// Rows a node keeps to return them again, or until they are needed (`Storage`).
@@ -288,6 +290,69 @@ pub struct SortReport {
     pub space: Space,
 }
 
+/// The batches of one kind in an incremental sort (PG `IncrementalSortGroupInfo`).
+// CONTRACT
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GroupsReport {
+    pub groups: u64,
+    /// The methods used, in the order of [`GroupsReport::METHODS`].
+    methods: [bool; 5],
+    /// Kilobytes over all batches and of the largest one, in memory and on disk.
+    memory: (u64, u64),
+    disk: (u64, u64),
+}
+
+impl GroupsReport {
+    const METHODS: [SortMethod; 5] =
+        [SortMethod::InProgress, SortMethod::TopN, SortMethod::Quicksort, SortMethod::ExternalSort, SortMethod::ExternalMerge];
+
+    /// Count another batch. How it was sorted is not known where the size of a row is not.
+    pub fn note(&mut self, sort: Option<SortReport>) {
+        self.groups += 1;
+        let Some(SortReport { method, space }) = sort else { return };
+        for (used, known) in self.methods.iter_mut().zip(Self::METHODS) {
+            *used |= known == method;
+        }
+        let of = if space.disk { &mut self.disk } else { &mut self.memory };
+        *of = (of.0 + space.kilobytes, of.1.max(space.kilobytes));
+    }
+
+    /// PG `show_incremental_sort_group_info`.
+    fn prop(&self, label: &str, text: bool) -> Option<Prop> {
+        if self.groups == 0 {
+            return None;
+        }
+        let used = self.methods.iter().zip(Self::METHODS).filter(|(used, _)| **used);
+        let methods: Vec<String> = used.map(|(_, m)| m.name().to_string()).collect();
+        let spaces = [(false, self.memory), (true, self.disk)].into_iter().filter(|(_, space)| space.1 > 0);
+        let spaces = spaces.map(|(disk, (all, most))| (Space { disk, kilobytes: 0 }.name(), all / self.groups, most));
+        let value = if text {
+            let several = if methods.len() > 1 { "s" } else { "" };
+            let mut line = format!("{}  Sort Method{several}: {}", self.groups, methods.join(", "));
+            for (name, average, most) in spaces {
+                line.push_str(&format!("  Average {name}: {average}kB  Peak {name}: {most}kB"));
+            }
+            PropValue::Text(line)
+        } else {
+            let mut all = vec![int_prop("Group Count", self.groups), Prop { key: "Sort Methods Used".to_string(), value: PropValue::List(methods) }];
+            for (name, average, most) in spaces {
+                let sizes = vec![int_prop("Average Sort Space Used", average), int_prop("Peak Sort Space Used", most)];
+                all.push(Prop { key: format!("Sort Space {name}"), value: PropValue::Group(sizes) });
+            }
+            PropValue::Group(all)
+        };
+        Some(Prop { key: format!("{label} Groups"), value })
+    }
+}
+
+/// The batches of an incremental sort that were sorted by all keys, and those of rows equal on the presorted ones.
+// CONTRACT
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct IncrementalReport {
+    pub full: GroupsReport,
+    pub prefix: GroupsReport,
+}
+
 /// PG `HashInstrumentation`: the most of each over all builds. `first_*`: as planned.
 // CONTRACT
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -353,6 +418,10 @@ fn space_props(scan: &ScanCounters, text: bool) -> Vec<Prop> {
             props.push(int_prop("Sort Space Used", space.kilobytes));
             props.push(text_prop("Sort Space Type", space.name().to_string()));
         }
+    }
+    if let Some(IncrementalReport { full, prefix }) = scan.incremental {
+        props.extend(full.prop("Full-sort", text));
+        props.extend(prefix.prop("Pre-sorted", text));
     }
     if let Some(CacheReport { hits, misses, evictions, overflows, kilobytes }) = scan.cache {
         if text {
@@ -971,7 +1040,7 @@ impl<'a> Builder<'a> {
             NodeKind::BitmapOr(_) => ("BitmapOr", Vec::new()),
             NodeKind::BitmapAnd(_) => ("BitmapAnd", Vec::new()),
             NodeKind::VirtualScan(s) => ("Seq Scan", table_extra(&s.table, verbose)),
-            NodeKind::ValuesScan(_) => ("Values Scan", vec![("Alias", vstr("*VALUES*"))]),
+            NodeKind::ValuesScan(v) => ("Values Scan", vec![("Alias", vstr(&v.alias))]),
             NodeKind::FunctionScan(s) => {
                 let mut x = Vec::new();
                 if let Some(name) = s.function_name() {
@@ -1005,6 +1074,7 @@ impl<'a> Builder<'a> {
                 ("Aggregate", vec![("Strategy", vstr(strategy)), ("Partial Mode", vstr(partial_mode))])
             }
             NodeKind::WindowAgg(_) => ("WindowAgg", Vec::new()),
+            NodeKind::Sort(s) if s.presorted > 0 => ("Incremental Sort", Vec::new()),
             NodeKind::Sort(_) => ("Sort", Vec::new()),
             NodeKind::Limit(_) => ("Limit", Vec::new()),
             NodeKind::Distinct(d) => match &d.strategy {
@@ -1020,8 +1090,9 @@ impl<'a> Builder<'a> {
                     SetOpCmd::Except => "Except",
                     SetOpCmd::ExceptAll => "Except All",
                 };
-                ("SetOp", vec![("Strategy", vstr("Hashed")), ("Command", vstr(command))])
+                ("SetOp", vec![("Strategy", vstr(if s.sorted { "Sorted" } else { "Hashed" })), ("Command", vstr(command))])
             }
+            NodeKind::Append(a) if !a.merge.is_empty() => ("Merge Append", Vec::new()),
             NodeKind::Append(_) => ("Append", Vec::new()),
             NodeKind::Materialize(_) => ("Materialize", Vec::new()),
             NodeKind::Memoize(_) => ("Memoize", Vec::new()),
@@ -1063,8 +1134,8 @@ pub(crate) fn is_disabled(kind: &NodeKind, on: &PlanOptions) -> bool {
         NodeKind::MergeJoin(_) => !on.enable_mergejoin,
         NodeKind::Aggregate(a) => matches!(a.strategy, AggStrategy::Hashed) && !on.enable_hashagg,
         NodeKind::Distinct(d) => matches!(d.strategy, DistinctStrategy::Hashed) && !on.enable_hashagg,
-        NodeKind::SetOp(_) => !on.enable_hashagg,
-        NodeKind::Sort(_) => !on.enable_sort,
+        NodeKind::SetOp(s) => !s.sorted && !on.enable_hashagg,
+        NodeKind::Sort(s) => s.presorted == 0 && !on.enable_sort,
         NodeKind::Materialize(_) => !on.enable_material,
         NodeKind::Memoize(_) => !on.enable_memoize,
         _ => false,
@@ -1262,9 +1333,9 @@ fn node_exprs(kind: &NodeKind) -> Vec<&BoundExpr> {
         NodeKind::Memoize(n) => v.extend(n.keys.iter()),
         NodeKind::Distinct(_)
         | NodeKind::SetOp(_)
-        | NodeKind::Append(_)
         | NodeKind::Materialize(_)
         | NodeKind::LockRows(_) => {}
+        NodeKind::Append(n) => v.extend(n.merge.iter().map(|k| &k.expr)),
     }
     v
 }
@@ -1440,6 +1511,7 @@ fn prop_text(v: &PropValue) -> String {
         PropValue::List(items) => items.join(", "),
         PropValue::Int(i) => i.to_string(),
         PropValue::Bool(b) => b.to_string(),
+        PropValue::Group(props) => props.iter().map(|p| format!("{}: {}", p.key, prop_text(&p.value))).collect::<Vec<_>>().join("  "),
     }
 }
 
@@ -1449,6 +1521,7 @@ fn prop_val(v: &PropValue) -> Val {
         PropValue::List(items) => Val::Arr(items.iter().map(|s| Val::Str(s.clone())).collect()),
         PropValue::Int(i) => Val::Num(i.to_string()),
         PropValue::Bool(b) => Val::Bool(*b),
+        PropValue::Group(props) => Val::Obj(props.iter().map(|p| (p.key.clone(), prop_val(&p.value))).collect()),
     }
 }
 

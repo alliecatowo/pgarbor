@@ -22,4 +22,6 @@ mod dump_objects;
 mod stored_expr_text;
 mod sqljson;
 mod shell_psql;
+mod shell_pty;
+mod shell_piped;
 mod sugar_suggest;

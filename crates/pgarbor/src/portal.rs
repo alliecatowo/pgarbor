@@ -453,8 +453,11 @@ impl Session {
         notices: Vec<PgError>,
     ) -> Result<(PortalState, PortalOutput)> {
         let mut attempt = 0;
+        let queued = self.pending_notices.len();
         loop {
             attempt += 1;
+            // Only the last attempt's notices are reported.
+            self.pending_notices.truncate(queued);
             let mut raised = notices.clone();
             let run = self
                 .open_stream(portal, limit.is_some(), &mut raised)
