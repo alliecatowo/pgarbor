@@ -21,6 +21,8 @@ use pgarbor_types::{IoConfig, TypeEnv};
 use crate::ir::{ColumnRef, OuterRef};
 
 pub mod expr;
+pub(crate) mod join_alias;
+mod sql_syntax;
 mod json;
 mod xml;
 pub mod query;
@@ -48,6 +50,10 @@ pub trait ColumnNamer {
     /// The relation names of this level and the ones around it, which a nested query may not reuse.
     fn refnames(&self) -> Vec<String> {
         Vec::new()
+    }
+    /// The size of the largest merged column of this level and those around it: nothing larger can be one.
+    fn merged_size(&self) -> usize {
+        0
     }
     /// The quoted name of the merged `USING` column of a join that reads as `e`.
     fn merged_column(&self, _e: &crate::ir::BoundExpr) -> Option<String> {

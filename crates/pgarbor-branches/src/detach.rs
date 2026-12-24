@@ -265,7 +265,8 @@ pub fn prune_to_branch(
             .collect();
     }
     let next_xid = crate::directory::next_xid(&w.tree(w.directory_root()))?;
-    let entries = export::standalone_directory_entries(&new_rec, origin, next_xid)?;
+    let oldest_xid = crate::directory::oldest_xid(&w.tree(w.directory_root()))?;
+    let entries = export::standalone_directory_entries(&new_rec, origin, next_xid, oldest_xid)?;
     let dir = w.build_tree(&mut entries.into_iter().map(Ok::<(Vec<u8>, Vec<u8>), PgError>))?;
     w.set_directory_root(dir);
     let seq = w.commit()?;

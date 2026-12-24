@@ -337,12 +337,13 @@ pub(crate) fn put(item: FromItem, rt: u32, new: &mut Option<(Vec<FromItem>, Vec<
                     quals: None,
                     using: Vec::new(),
                     using_alias: None,
+                    alias: None,
                 }))
             })
         }
         FromItem::Range(_) => Some(item),
         FromItem::Join(j) => {
-            let JoinItem { kind, left, right, quals, using, using_alias } = *j;
+            let JoinItem { kind, left, right, quals, using, using_alias, alias } = *j;
             let (mut of_left, mut of_right) = (Vec::new(), Vec::new());
             let left = put(left, rt, new, &mut of_left);
             let right = put(right, rt, new, &mut of_right);
@@ -352,7 +353,7 @@ pub(crate) fn put(item: FromItem, rt: u32, new: &mut Option<(Vec<FromItem>, Vec<
             if kind == JoinKind::Right { above.append(&mut of_right) } else { own.append(&mut of_right) }
             match (left, right) {
                 (Some(left), Some(right)) => {
-                    Some(FromItem::Join(Box::new(JoinItem { kind, left, right, quals: conjunction(own), using, using_alias })))
+                    Some(FromItem::Join(Box::new(JoinItem { kind, left, right, quals: conjunction(own), using, using_alias, alias })))
                 }
                 (left, right) => {
                     above.append(&mut own);

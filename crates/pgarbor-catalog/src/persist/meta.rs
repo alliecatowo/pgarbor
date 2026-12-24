@@ -357,6 +357,8 @@ pub fn bootstrap(kv: &mut dyn KvWrite) -> Result<bool> {
             superuser_config: Vec::new(),
             icu_rules: db.icu_rules.map(str::to_string),
             coll_version: db.coll_version.map(str::to_string),
+            frozen_xid: 0,
+            catalog_frozen_xid: 0,
             tablespace: db.tablespace,
         }),
     )?;
