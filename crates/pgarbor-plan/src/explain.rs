@@ -1660,16 +1660,27 @@ fn ann_shown(
     let scope = Scope { level, qualify, outer: outer.as_slice(), below: &under, reads: false };
     let mut out = values_of(st, &node.vars, &under, scope, &windows, &computed)?;
     // MIN and MAX answered by InitPlans: the nodes above name the outputs, as PostgreSQL does, not the aggregates.
+    let mut answered: Vec<Known> = Vec::new();
     if let NodeKind::Result(r) = &node.kind {
         for (var, expr) in node.vars.iter().zip(&r.exprs) {
             let aggregates = var.any(&mut |e| matches!(e.kind, ExprKind::Aggref(_)));
             if aggregates && expr.any(&mut |e| matches!(e.kind, ExprKind::SubPlan(_))) {
                 let (bare, qualified) = both_texts(st, expr, scope, &windows)?;
-                for known in out.iter_mut().filter(|k| k.expr == *var) {
-                    (known.bare, known.qualified) = (format!("({bare})"), format!("({qualified})"));
-                }
+                // A lone parameter brings its own parentheses; PostgreSQL adds none.
+                let lone = matches!(expr.kind, ExprKind::SubPlan(_));
+                let wrap = |text: String| if lone { text } else { format!("({text})") };
+                let (bare, qualified) = (wrap(bare), wrap(qualified));
+                out.retain(|k| k.expr != *var);
+                let known = Known { level, expr: var.clone(), bare, qualified };
+                out.push(known.clone());
+                answered.push(known);
             }
         }
+    }
+    // The keys of a node above are named as its input has them (`node_props`), so both lists say it.
+    for known in answered {
+        under.retain(|k| k.expr != known.expr);
+        under.push(known);
     }
     Ok(Given { under, out, windows, reads })
 }
