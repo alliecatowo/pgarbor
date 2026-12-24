@@ -110,7 +110,10 @@ pub(crate) fn needed_mask(needed: &[bool]) -> Option<Vec<bool>> {
 /// Take the scan lock on the table (module docs), waiting for DDL only: `AccessShare`, or the lock the statement
 /// already has on it as a target. PG's planner opens every index of the table in the same mode.
 pub(crate) fn lock_scan_relation(ex: &mut Executor, relid: Oid, table_name: &str) -> Result<()> {
-    crate::temp::check_not_other_temp(&ex.cx.se.env, relid, "access")?;
+    // PG refuses when the rows are read, which a plain EXPLAIN never does.
+    if !ex.cx.se.options.explain_only {
+        crate::temp::check_not_other_temp(&ex.cx.se.env, relid, "access")?;
+    }
     let mut stale = false;
     let mode = match ex.target_lock(relid) {
         Some(mode) => {
@@ -1240,6 +1243,7 @@ impl VirtualScanSource {
         let is_sequence = ex.cx.se.env.snapshot().sequence(self.oid).is_some();
         let mut rows = if is_sequence {
             // `SELECT * FROM seq`: the one-row sequence state (last_value, log_cnt, is_called).
+            crate::temp::check_not_other_temp(&ex.cx.se.env, self.oid, "access")?;
             let st = ex.cx.txn.seq_state(self.oid)?;
             vec![vec![Datum::Int8(st.last_value), Datum::Int8(st.log_cnt), Datum::Bool(st.is_called)]]
         } else if let Some(rows) = crate::large_object::catalog_rows(&crate::large_object::AsOfStatement::new(&*ex.cx), self.oid)? {

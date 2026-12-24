@@ -1,6 +1,9 @@
 //! `LOAD` (PG `utility.c` `T_LoadStmt`, `dfmgr.c` `load_file`): PGArbor loads no shared libraries, so the
 //! libraries PostgreSQL brings are accepted where their feature is built in.
 
+use std::io::ErrorKind;
+use std::path::Path;
+
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_exec::GucAccess as _;
 
@@ -29,10 +32,22 @@ impl Session {
             }
         } else if ABSENT_LIBRARIES.contains(&name) || pgarbor_catalog::ddl::ext_misc::is_contrib_extension(name) {
             return Err(PgError::unimplemented("SQL-14", format!("LOAD '{file}'")));
+        } else if names_a_file(file) {
+            // PostgreSQL would hand the file to the dynamic loader, which there is none of here.
+            return Err(PgError::unimplemented("SQL-14", format!("LOAD '{file}'")));
         } else {
             let message = format!("could not access file \"{file}\": No such file or directory");
             return Err(PgError::new(SqlState::UNDEFINED_FILE, message));
         }
         Ok(StatementResult::Command { tag: "LOAD".into() })
     }
+}
+
+/// Whether something is, or may be, at the path: PG `expand_dynamic_library_name` tries the name as it is and
+/// with the library suffix. There is no data directory, so only an absolute path names a file.
+fn names_a_file(file: &str) -> bool {
+    let missing = |path: &str| {
+        matches!(std::fs::metadata(path), Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory))
+    };
+    Path::new(file).is_absolute() && !(missing(file) && missing(&format!("{file}.so")))
 }

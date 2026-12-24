@@ -252,12 +252,22 @@ impl ColumnNamer for ScopeNamer<'_> {
 
     fn merged_column(&self, e: &BoundExpr) -> Option<String> {
         let Some((_, name)) = self.merged.iter().find(|(value, _)| value == e) else {
-            // A merged column of an enclosing level, read from below it.
+            // A merged column of an enclosing level, read from below it. This is asked of every node, so
+            // only one small enough to be such a column is copied and looked through.
+            let limit = self.outer.map_or(0, |outer| outer.merged_size());
+            if limit == 0 || larger_than(e, limit) {
+                return None;
+            }
             let mut lowered = e.clone();
             return lower_levels(&mut lowered).then(|| self.outer?.merged_column(&lowered)).flatten();
         };
         let through = first_column(e).and_then(|id| self.join_reference(id, self.qualify));
         through.or_else(|| quote_identifier(name).ok())
+    }
+
+    fn merged_size(&self) -> usize {
+        let own = self.merged.iter().map(|(value, _)| node_count(value)).max().unwrap_or(0);
+        own.max(self.outer.map_or(0, |outer| outer.merged_size()))
     }
 
     fn column(&self, col: &ColumnRef) -> Option<String> {
@@ -521,6 +531,24 @@ fn level_column_names(env: &pgarbor_catalog::CatalogEnv, from: &[FromItem], rt: 
         .collect()
 }
 
+fn node_count(e: &BoundExpr) -> usize {
+    let mut n = 0;
+    e.walk(&mut |_| {
+        n += 1;
+        true
+    });
+    n
+}
+
+/// Whether `e` has more than `limit` nodes, looking at no more than that.
+fn larger_than(e: &BoundExpr, limit: usize) -> bool {
+    let mut n = 0;
+    e.any(&mut |_| {
+        n += 1;
+        n > limit
+    })
+}
+
 /// Move every column reference of `e` one query level inwards. False when some reference is to
 /// this level, or there is none.
 fn lower_levels(e: &mut BoundExpr) -> bool {
@@ -586,13 +614,22 @@ pub(super) fn collect_range_leaves(item: &FromItem, out: &mut Vec<u32>) {
 /// Plain set operation without ORDER BY / LIMIT / OFFSET / locking / WITH: PG `SetOperationStmt`.
 /// Output column names a query body produces before any alias list (PG `targetList` resnames).
 fn merged_columns(from: &[FromItem], rt: &[RangeEntry], cols: &[Vec<String>]) -> Vec<(BoundExpr, String)> {
-    let mut out = Vec::new();
-    let mut items: Vec<&FromItem> = from.iter().collect();
-    while let Some(item) = items.pop() {
-        if let FromItem::Join(j) = item {
-            out.extend(j.using.iter().map(|(name, value)| (value.clone(), using_name(j, name, rt, cols))));
-            items.extend([&j.left, &j.right]);
-        }
+    from.iter().flat_map(|item| visible_merges(item, rt, cols)).collect()
+}
+
+/// The merged columns a FROM item outputs. A join's `USING` column hides the same-named column of its
+/// inputs, so an inner merged column that an outer join merges again is not an output of the level
+/// (PG: only the outer join's merged column is visible, and a bare name binds to it).
+fn visible_merges(item: &FromItem, rt: &[RangeEntry], cols: &[Vec<String>]) -> Vec<(BoundExpr, String)> {
+    let FromItem::Join(j) = item else { return Vec::new() };
+    let mut out: Vec<(BoundExpr, String)> =
+        j.using.iter().map(|(name, value)| (value.clone(), using_name(j, name, rt, cols))).collect();
+    for input in [&j.left, &j.right] {
+        out.extend(
+            visible_merges(input, rt, cols)
+                .into_iter()
+                .filter(|(_, name)| !j.using.iter().any(|(using, _)| using == name)),
+        );
     }
     out
 }
@@ -1644,8 +1681,14 @@ impl<'e> Printer<'e> {
                     .ok_or_else(|| PgError::internal("CTE reference to a missing WITH item"))?;
                 let q = quote_identifier(&cte_name)?;
                 self.buf.push_str(&q);
-                if refname != cte_name {
+                // PG `get_column_alias_list`: a reference that renames columns keeps its list.
+                let renamed = entry.columns.iter().any(|c| c.mark == ColumnMark::Aliased);
+                if refname != cte_name || renamed {
                     self.push_alias(&refname)?;
+                }
+                if renamed {
+                    let shown = scope.cols.get(i).map(|c| c.as_slice()).unwrap_or(&[]);
+                    self.push_col_list(shown)?;
                 }
             }
             RangeKind::Transition { name, .. } => {

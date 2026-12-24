@@ -578,8 +578,9 @@ fn bind_create(
         stored.exec_qual = Some(deparse_qual(&qualified, &row_names, &bound_actions, q, DeparseOptions::default())?);
     }
     for action in &bound_actions {
-        stored.actions.push(nesting::readable(deparse_rule_action(b.env, action, &row_names, DeparseOptions::default(), &b.ctx.io_config)?, parse)?);
-        stored.exec_actions.push(nesting::readable(deparse_rule_action(&qualified, action, &row_names, DeparseOptions::default(), &b.ctx.io_config)?, parse)?);
+        let io = pgarbor_types::IoConfig::default();
+        stored.actions.push(nesting::readable(deparse_rule_action(b.env, action, &row_names, DeparseOptions::default(), &io)?, parse)?);
+        stored.exec_actions.push(nesting::readable(deparse_rule_action(&qualified, action, &row_names, DeparseOptions::default(), &io)?, parse)?);
     }
     Ok(BoundStatement::Rule(Box::new(RuleStmt::Create { table: rel.oid, rule: Box::new(stored), or_replace })))
 }
@@ -629,7 +630,7 @@ fn bind_select_rule(
     for (out, name) in bq.output.iter_mut().zip(&names) {
         out.name.clone_from(name);
     }
-    let sql = nesting::readable(deparse_viewdef(b.env, &bq, &names, DeparseOptions::default(), &b.ctx.io_config)?, parse)?;
+    let sql = nesting::readable(deparse_viewdef(b.env, &bq, &names, DeparseOptions::default(), &pgarbor_types::IoConfig::default())?, parse)?;
     super::type_usage::require_in_query(b.env, &bq, &[])?;
     let mut depends_on = query_dependencies(b.env, &bq)?;
     for dep in sub.deps.split_off(mark.min(sub.deps.len())) {

@@ -669,7 +669,8 @@ pub fn build_call(
         use pgarbor_catalog::model::{GeneratedKind, RelKind};
         match out.first().map(|arg| super::target::origin_of(b, arg)).transpose()?.flatten() {
             Some(origin) => b.env.snapshot().relation(origin.table).is_some_and(|rel| {
-                matches!(rel.kind, RelKind::Table | RelKind::MatView | RelKind::PartitionedTable)
+                // A view passes the stored value on; the planner sees what its column is.
+                matches!(rel.kind, RelKind::Table | RelKind::MatView | RelKind::PartitionedTable | RelKind::View)
                     && rel.column(origin.attnum).is_some_and(|c| c.generated != Some(GeneratedKind::Virtual))
             }),
             None => false,

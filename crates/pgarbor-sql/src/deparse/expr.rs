@@ -302,6 +302,7 @@ fn is_simple(ctx: &DeparseCtx, e: &BoundExpr, parent: Parent) -> bool {
         },
         ExprKind::DistinctFrom(d) if d.negated => bool_is_simple(BoolOp::Not, parent),
         ExprKind::IsJson(j) if j.negated => bool_is_simple(BoolOp::Not, parent),
+        ExprKind::Xml(x) if matches!(x.op, crate::ir::XmlOp::IsDocument { negated: true }) => bool_is_simple(BoolOp::Not, parent),
         ExprKind::SubLink(_)
         | ExprKind::NullTest(_)
         | ExprKind::BooleanTest(_)
@@ -524,6 +525,10 @@ fn const_expr(ctx: &DeparseCtx, d: &Datum, ty: TypeId, showtype: i32, out: &mut 
         }
         oids::BOOL => {
             out.push_str(if matches!(d, Datum::Bool(true)) { "true" } else { "false" });
+            false
+        }
+        oids::UNKNOWN => {
+            simple_quote_literal(out, &text);
             false
         }
         _ => {

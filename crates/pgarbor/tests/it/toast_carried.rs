@@ -37,3 +37,19 @@ fn passed_through_values_keep_their_method() {
         assert_eq!(method(&mut s, &sql), [Datum::Text("lz4".into())], "{table}");
     }
 }
+
+#[test]
+fn a_view_tells_how_the_values_of_its_table_are_stored() {
+    let db = pgarbor::Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE src (v text COMPRESSION lz4); INSERT INTO src VALUES (repeat('abc', 2000))");
+    execute(&mut s, "CREATE VIEW vw AS SELECT v FROM src; CREATE VIEW vv AS SELECT v AS z FROM vw");
+    execute(&mut s, "CREATE VIEW computed AS SELECT repeat(v, 2) AS v FROM src");
+    for (from, column, expected) in [
+        ("vw", "v", Datum::Text("lz4".into())),
+        ("vv", "z", Datum::Text("lz4".into())),
+        ("computed", "v", Datum::Null),
+    ] {
+        assert_eq!(method(&mut s, &format!("SELECT pg_column_compression({column}) FROM {from}")), [expected], "{from}");
+    }
+}

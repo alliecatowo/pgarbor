@@ -600,12 +600,7 @@ pub fn eval_json_ctor(ex: &mut Executor, e: &JsonCtorExpr, ty: TypeId, row: &[Da
             return match args.pop() {
                 Some(Datum::Json(s)) if bytes => Ok(Datum::Bytea(s.into_bytes())),
                 Some(Datum::Json(s)) => Ok(Datum::Text(s)),
-                // PG 18 returns the leading bytes of its binary `jsonb` here, which has no
-                // counterpart in this representation.
-                Some(Datum::Jsonb(_)) if bytes => {
-                    Err(PgError::unimplemented("SQL-10", "JSON_SERIALIZE of jsonb returning bytea"))
-                }
-                Some(Datum::Jsonb(j)) => Ok(Datum::Text(pgarbor_types::json::io::format_jsonb(&j)?)),
+                Some(Datum::Jsonb(j)) => serialized_jsonb(&j, bytes),
                 _ => Ok(Datum::Null),
             };
         }
@@ -615,4 +610,28 @@ pub fn eval_json_ctor(ex: &mut Executor, e: &JsonCtorExpr, ty: TypeId, row: &[Da
         let object = e.kind == JsonCtorKind::Object;
         pgarbor_types::json::build::sql_json_constructor(&args, f, object, e.absent_on_null, e.unique_keys, jsonb)
     })
+}
+
+/// `JSON_SERIALIZE` of a `jsonb`: PostgreSQL 18 hands on the binary value itself (`execExpr.c`,
+/// `JSCTOR_JSON_SERIALIZE`), which reads as text up to its first zero byte. That is inside the header of
+/// the outermost container, its number of members and its kind, unless it has 65793 members or more.
+fn serialized_jsonb(j: &Jsonb, bytea: bool) -> Result<Datum> {
+    // PG `JB_FOBJECT`, `JB_FARRAY`, and `JB_FSCALAR` for the one-element array a scalar is stored as.
+    let (kind, members) = match j {
+        Jsonb::Object(pairs) => (0x2000_0000u32, pairs.len()),
+        Jsonb::Array(items) => (0x4000_0000, items.len()),
+        _ => (0x5000_0000, 1),
+    };
+    let header = (kind | u32::try_from(members).unwrap_or(u32::MAX)).to_le_bytes();
+    let Some(end) = header.iter().position(|&b| b == 0) else {
+        return Err(PgError::unimplemented("SQL-10", "JSON_SERIALIZE of a jsonb with 65793 or more members"));
+    };
+    let value = &header[..end];
+    // Making `bytea` of it checks the encoding, `text` does not.
+    match (pgarbor_types::text::io::verify_utf8(value), bytea) {
+        (Ok(_), true) => Ok(Datum::Bytea(value.to_vec())),
+        (Ok(text), false) => Ok(Datum::Text(text.to_string())),
+        (Err(e), true) => Err(e),
+        (Err(_), false) => Err(PgError::unimplemented("SQL-10", "JSON_SERIALIZE of this jsonb as text that is not UTF-8")),
+    }
 }

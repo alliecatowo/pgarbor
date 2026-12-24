@@ -23,8 +23,7 @@ fn rows(s: &mut pgarbor::Session, sql: &str) -> Vec<String> {
 fn feature_flags(path: &std::path::Path) -> u64 {
     let bytes = std::fs::read(path).expect("read");
     let word = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().expect("word"));
-    // The commit sequence is at offset 48 of a superblock slot (format/superblock.rs); offset 24 holds page_size.
-    let seq = |slot: usize| word(slot + 48);
+    let seq = |slot: usize| word(slot + 48); // `commit_seq`
     let newest = if seq(4096) > seq(0) { 4096 } else { 0 };
     word(newest + 16)
 }

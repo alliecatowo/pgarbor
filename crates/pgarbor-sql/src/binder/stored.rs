@@ -313,14 +313,16 @@ pub fn store_again(b: &mut Binder, bound: &BoundExpr, table: Option<Oid>, column
     store_expr_as(b, bound, table, &StoredColumnNamer { table: table_name, names: column_names, row })
 }
 
-/// [`store_expr`] with the caller's names for the columns.
+/// [`store_expr`] with the caller's names for the columns. The catalog keeps the text, so the constants in it are
+/// written with the canonical I/O settings (`IoConfig::default()`), whatever the session's DateStyle, IntervalStyle,
+/// TimeZone, extra_float_digits or bytea_output: a later session reads the same values.
 pub(crate) fn store_expr_as(
     b: &Binder,
     bound: &BoundExpr,
     table: Option<Oid>,
     namer: &dyn ColumnNamer,
 ) -> Result<StoredExpr> {
-    let ctx = DeparseCtx { env: b.env as &dyn TypeEnv, catalog: b.env, namer, opts: DeparseOptions::default(), io: &b.ctx.io_config };
+    let ctx = DeparseCtx { env: b.env as &dyn TypeEnv, catalog: b.env, namer, opts: DeparseOptions::default(), io: &pgarbor_types::IoConfig::default() };
     let sql = nesting::readable(deparse_expr(&ctx, bound)?, parse_expr_text)?;
     let depends_on = collect_dependencies(b, bound, table)?;
     let mut casts = Vec::new();

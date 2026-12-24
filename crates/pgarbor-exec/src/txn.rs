@@ -87,6 +87,10 @@ pub trait ExecTxn: KvWrite {
     fn xid_snapshot(&self) -> (u64, u64, Vec<u64>) {
         (self.txn_id(), self.txn_id(), Vec::new())
     }
+    /// See `Txn::recent_xmin`.
+    fn recent_xmin(&self) -> u64 {
+        self.xid_snapshot().0
+    }
     /// The oldest transaction id of the database file.
     fn oldest_xid(&self) -> u64 {
         pgarbor_common::xid_horizon::FIRST_NORMAL_XID
@@ -707,6 +711,9 @@ macro_rules! read_methods {
     fn xid_snapshot(&self) -> (u64, u64, Vec<u64>) {
         let s = self.txn().xid_snapshot();
         (s.xmin, s.xmax, s.running)
+    }
+    fn recent_xmin(&self) -> u64 {
+        self.txn().recent_xmin()
     }
     fn oldest_xid(&self) -> u64 {
         self.txn().engine().oldest_xid()

@@ -1103,7 +1103,7 @@ mod tests {
             unfinished: Vec::new(),
             indexes: vec![IndexDesc {
                 valid: true,
-                stale: false,
+                stale: None,
                 oid: 16401,
                 name: "t_a_key".into(),
                 unique: true,
