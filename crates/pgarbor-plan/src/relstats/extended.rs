@@ -416,30 +416,35 @@ impl RelEstimate<'_> {
         related.iter().filter_map(|a| columns.get(a)).product::<f64>().clamp(0.0, 1.0)
     }
 
+    /// The columns among `vars` that one statistics object counted together, and their distinct count.
+    /// An object with most expressions among them wins, then one with most columns.
+    pub(crate) fn counted_together(&self, vars: &[i16]) -> Option<(Vec<i16>, f64)> {
+        let mut best: Option<(Vec<i16>, f64)> = None;
+        let mut matched = (0, 0);
+        for object in &self.extended.objects {
+            let Some(items) = object.data.ndistinct.as_deref() else { continue };
+            let shared: Vec<i16> = vars.iter().copied().filter(|a| object.dims.contains(a)).collect();
+            let exprs = shared.iter().filter(|a| **a <= EXPRESSION).count();
+            let of_kind = (exprs, shared.len() - exprs);
+            if shared.len() < 2 || of_kind <= matched {
+                continue;
+            }
+            let exact = items.iter().find(|i| i.attrs.len() == shared.len() && i.attrs.iter().all(|a| shared.contains(&object.id(*a))));
+            if let Some(item) = exact {
+                matched = of_kind;
+                best = Some((shared, item.ndistinct));
+            }
+        }
+        best
+    }
+
     /// The distinct counts to multiply for grouping by `vars`: one for each set of them that a statistics
     /// object counted together, one for each other (`estimate_multivariate_ndistinct`).
     pub(crate) fn distinct_factors(&self, vars: &[i16]) -> Vec<f64> {
         let mut left = vars.to_vec();
         let mut out = Vec::new();
         while left.len() > 1 {
-            // Most expressions first, then most columns.
-            let mut best: Option<(Vec<i16>, f64)> = None;
-            let mut matched = (0, 0);
-            for object in &self.extended.objects {
-                let Some(items) = object.data.ndistinct.as_deref() else { continue };
-                let shared: Vec<i16> = left.iter().copied().filter(|a| object.dims.contains(a)).collect();
-                let exprs = shared.iter().filter(|a| **a <= EXPRESSION).count();
-                let of_kind = (exprs, shared.len() - exprs);
-                if shared.len() < 2 || of_kind <= matched {
-                    continue;
-                }
-                let exact = items.iter().find(|i| i.attrs.len() == shared.len() && i.attrs.iter().all(|a| shared.contains(&object.id(*a))));
-                if let Some(item) = exact {
-                    matched = of_kind;
-                    best = Some((shared, item.ndistinct));
-                }
-            }
-            let Some((counted, n)) = best else { break };
+            let Some((counted, n)) = self.counted_together(&left) else { break };
             out.push(n);
             left.retain(|a| !counted.contains(a));
         }

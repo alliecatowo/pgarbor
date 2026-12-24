@@ -88,3 +88,25 @@ fn a_constant_among_the_elements_of_a_column_is_estimated_by_element_frequencies
     drop(db);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn hash_keys_counted_together_make_hash_join_buckets_small() {
+    let dir = std::env::temp_dir().join(format!("pgarbor-joint-bucket-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = Database::create(&dir.join("db.pga"), OpenOptions::default()).unwrap();
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE TABLE sb_1 AS SELECT gs % 10 AS x, gs % 10 AS y, gs % 10 AS z FROM generate_series(1, 1e4) AS gs",
+        "CREATE TABLE sb_2 AS SELECT gs % 49 AS x, gs % 51 AS y, gs % 73 AS z, 'abc' || gs AS payload FROM generate_series(1, 1e4) AS gs",
+        "CREATE STATISTICS extstat_sb_2 (ndistinct) ON x, y, z FROM sb_2",
+        "ANALYZE sb_1, sb_2",
+    ] {
+        execute(&mut s, sql);
+    }
+    let plan = format!("{:?}", rows(&mut s, "EXPLAIN (COSTS OFF) SELECT * FROM sb_1 a, sb_2 b WHERE a.x = b.x AND a.y = b.y AND a.z = b.z"));
+    assert!(plan.contains("Hash Join") && !plan.contains("Merge Join"), "{plan}");
+    drop(s);
+    db.close().unwrap();
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

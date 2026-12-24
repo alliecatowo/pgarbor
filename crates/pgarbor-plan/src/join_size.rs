@@ -274,6 +274,46 @@ pub(crate) fn join_rows(st: &PlannerState<'_>, join: JoinType, quals: &[BoundExp
     }))
 }
 
+/// `estimate_multivariate_bucketsize`: the share of a bucket that statistics over several hash keys of one
+/// table tell, and which keys they account for. `scan_of` finds the scan of a range entry of level `level`.
+pub(crate) fn joint_bucket<'p>(
+    st: &PlannerState<'_>,
+    level: u32,
+    keys: &[Option<&BoundExpr>],
+    scan_of: impl Fn(u32) -> Option<&'p LogicalScan>,
+) -> Result<(f64, Vec<bool>)> {
+    let mut used = vec![false; keys.len()];
+    let mut share = 1.0f64;
+    let columns: Vec<Option<ColumnRef>> = keys.iter().map(|k| k.and_then(local_column)).collect();
+    let mut tables: Vec<u32> = columns.iter().flatten().map(|c| c.rt_index).collect();
+    tables.sort_unstable();
+    tables.dedup();
+    for rt in tables {
+        let mut vars: Vec<i16> = columns.iter().flatten().filter(|c| c.rt_index == rt).map(|c| c.attnum).collect();
+        vars.sort_unstable();
+        vars.dedup();
+        let Some(scan) = scan_of(rt).filter(|_| vars.len() > 1) else { continue };
+        let rel = match (tree_of(st, level, scan)?, &scan.source) {
+            (Some(rel), _) => rel,
+            (None, ScanSource::Table { table, is_virtual: false }) => match RelEstimate::of(st, table.oid)? {
+                Some(rel) => rel,
+                None => continue,
+            },
+            _ => continue,
+        };
+        while let Some((counted, n)) = rel.counted_together(&vars) {
+            if n > 0.0 {
+                share = share.min(1.0 / n);
+            }
+            for (used, c) in used.iter_mut().zip(&columns) {
+                *used |= c.as_ref().is_some_and(|c| c.rt_index == rt && counted.contains(&c.attnum));
+            }
+            vars.retain(|a| !counted.contains(a));
+        }
+    }
+    Ok((share, used))
+}
+
 /// Share of the inner rows in the hash bucket of a value of `key`, with `buckets` buckets.
 pub(crate) fn bucket_share(st: &PlannerState<'_>, side: &LogicalPlan, key: &BoundExpr, side_rows: f64, buckets: f64) -> Result<f64> {
     Ok(share_of_bucket(&values(st, side, key, side_rows)?, buckets))
