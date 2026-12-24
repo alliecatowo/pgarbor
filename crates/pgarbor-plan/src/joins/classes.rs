@@ -268,8 +268,10 @@ impl Problem {
                 self.equal_within_entries(st, id)?;
             }
             if self.classes.get(id).broken {
+                // PG `generate_base_implied_equalities_broken`: a class with a constant restores all its sources.
+                let has_const = self.classes.get(id).has_const;
                 for source in self.classes.get(id).sources.clone() {
-                    if self.clauses[source].required.len() < 2 {
+                    if has_const || self.clauses[source].required.len() < 2 {
                         self.assign_known(source)?;
                     }
                 }
