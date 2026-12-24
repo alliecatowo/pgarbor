@@ -9,8 +9,9 @@
 
 use std::cell::RefCell;
 
+use pgarbor_catalog::ddl::ext_spec::QName;
 use pgarbor_catalog::model::{ArgMode, Function};
-use pgarbor_common::{Oid, PgError, Result};
+use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::{self, BuiltinProc, ProcKind};
 use pgarbor_types::context::TypeEnv;
 use pgarbor_types::contrib;
@@ -173,6 +174,10 @@ pub(crate) fn call_extension(
     want_set: bool,
     collation: Oid,
 ) -> Result<CallOutput> {
+    if f.body == "unaccent_dict" {
+        let value = unaccent(cx, f, args)?;
+        return Ok(if want_set { CallOutput::Set(vec![value]) } else { CallOutput::Scalar(value) });
+    }
     let changes: RefCell<Vec<(String, String)>> = RefCell::default();
     let output = with_collation(&cx.se.env, collation, |env| contrib::call(&contrib::Session {
         env,
@@ -192,6 +197,28 @@ pub(crate) fn call_extension(
         contrib::Output::Scalar(v) if want_set => CallOutput::Set(vec![v]),
         contrib::Output::Scalar(v) => CallOutput::Scalar(v),
     })
+}
+
+/// `unaccent([dictionary,] text)`: what the dictionary makes of the whole string, or the string. The
+/// form without a dictionary uses the one called `unaccent` in the function's schema.
+fn unaccent(cx: &ExecContext, f: &Function, args: &[Datum]) -> Result<Datum> {
+    let env = &cx.se.env;
+    let (dictionary, value) = match args {
+        [value] => {
+            let schema = env.snapshot().namespace(f.namespace).map(|n| n.name.clone()).unwrap_or_default();
+            let name = QName::new(Some(schema.clone()), "unaccent".to_string());
+            let found = env.lookup_ts_dict(&name)?.ok_or_else(|| {
+                let message = format!("text search dictionary \"{schema}.unaccent\" does not exist");
+                PgError::new(SqlState::UNDEFINED_OBJECT, message)
+            })?;
+            (found.oid, value)
+        }
+        [Datum::Oid(dictionary), value] => (*dictionary, value),
+        _ => return Err(PgError::internal("invalid arguments of unaccent")),
+    };
+    let text = value.as_str().ok_or_else(|| PgError::internal("unaccent argument is not text"))?;
+    let found = env.ts_dictionary(dictionary)?.lexize(env.database_text().ctype, text);
+    Ok(found.and_then(|lexemes| lexemes.into_iter().next()).map_or_else(|| value.clone(), |l| Datum::text(l.text)))
 }
 
 /// The builtin type whose values a user base type over builtin I/O holds.
