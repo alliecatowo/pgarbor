@@ -40,6 +40,7 @@ mod vacuum_full_toast_only;
 mod subscription_conninfo;
 mod index_only_output;
 mod subscription_stats_reset;
+mod open_relation_commands;
 mod indeterminate_collation_hashing;
 mod infinite_series_estimate;
 mod review_187;
