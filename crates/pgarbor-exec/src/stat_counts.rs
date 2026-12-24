@@ -30,6 +30,26 @@ pub(crate) fn add(counter: &Option<Arc<ScanCounter>>, of: fn(&ScanCounter) -> &A
     }
 }
 
+/// What the thread had of pages before some work on a relation.
+pub(crate) struct PageMark((u64, u64));
+
+pub(crate) fn mark_pages() -> PageMark {
+    PageMark(pgarbor_common::iocounts::pages())
+}
+
+impl PageMark {
+    /// Count the pages asked for since as those of the relation `counter` counts for.
+    pub(crate) fn count(self, counter: &Option<Arc<ScanCounter>>) {
+        let (hits, reads) = pgarbor_common::iocounts::pages();
+        let hit = hits.saturating_sub(self.0 .0);
+        let fetched = hit + reads.saturating_sub(self.0 .1);
+        if let Some(counter) = counter.as_ref().filter(|_| fetched > 0) {
+            counter.blocks_fetched.fetch_add(fetched as i64, Ordering::Relaxed);
+            counter.blocks_hit.fetch_add(hit as i64, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Run a function and count the call, as `track_functions` asks for it: `pl` counts functions of procedural
 /// languages only. A call that fails is not counted.
 /// One search of the index `index` for a key, and whether it led to a row.

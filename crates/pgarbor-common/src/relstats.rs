@@ -20,6 +20,9 @@ pub type StatScope = (BranchId, Oid);
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct RelStats {
     pub numscans: i64,
+    /// Pages of the relation asked for, and those of them found in the cache.
+    pub blocks_fetched: i64,
+    pub blocks_hit: i64,
     pub lastscan: Option<i64>,
     pub tuples_returned: i64,
     pub tuples_fetched: i64,
@@ -134,9 +137,16 @@ pub struct ScanCounter {
     pub fetched: AtomicI64,
     pub hot_updated: AtomicI64,
     pub newpage_updated: AtomicI64,
+    pub blocks_fetched: AtomicI64,
+    pub blocks_hit: AtomicI64,
 }
 
 impl ScanCounter {
+    /// Pages asked for and pages found in the cache.
+    fn blocks(&self) -> [i64; 2] {
+        [&self.blocks_fetched, &self.blocks_hit].map(|c| c.load(Ordering::Relaxed))
+    }
+
     fn load(&self) -> [i64; 5] {
         [&self.scans, &self.returned, &self.fetched, &self.hot_updated, &self.newpage_updated]
             .map(|c| c.load(Ordering::Relaxed))
@@ -454,13 +464,16 @@ impl TxnStats {
         let mut data = lock(&self.store.data);
         for (rel, counter) in &pending.reads {
             let [scans, returned, fetched, hot, newpage] = counter.load();
-            if [scans, returned, fetched, hot, newpage] == [0; 5] || data.gone.contains(&(self.scope, false, *rel)) {
+            let [blocks_fetched, blocks_hit] = counter.blocks();
+            if ([scans, returned, fetched, hot, newpage], blocks_fetched) == ([0; 5], 0) || data.gone.contains(&(self.scope, false, *rel)) {
                 continue;
             }
             db.tuples_returned += returned;
             db.tuples_fetched += fetched;
             let s = data.relations.entry((self.scope, *rel)).or_default();
             s.numscans += scans;
+            s.blocks_fetched += blocks_fetched;
+            s.blocks_hit += blocks_hit;
             s.tuples_returned += returned;
             s.tuples_fetched += fetched;
             s.tuples_hot_updated += hot;
@@ -622,6 +635,11 @@ impl TxnStats {
 
     pub fn function(&self, function: Oid, consistency: Consistency) -> Option<FunctionStats> {
         self.read(consistency, function, |p| &mut p.seen_functions, |d| &d.functions)
+    }
+
+    /// Pages of a relation that this transaction alone asked for, and those found in the cache.
+    pub fn xact_blocks(&self, rel: Oid) -> [i64; 2] {
+        lock(&self.pending).reads.get(&rel).map_or([0; 2], |c| c.blocks())
     }
 
     /// The counts of this transaction alone: `[scans, returned, fetched, inserted, updated, deleted, hot updated, new-page updated]`.

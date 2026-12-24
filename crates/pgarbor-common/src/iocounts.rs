@@ -88,6 +88,12 @@ pub fn current() -> IoCounts {
     COUNTS.with(Cell::get)
 }
 
+/// The pages the thread has found in the cache and has read from the file so far.
+pub fn pages() -> (u64, u64) {
+    let counts = current();
+    (counts.hits, counts.reads)
+}
+
 /// Add counts an earlier `take` returned to the next one.
 pub fn give_back(counts: IoCounts) {
     GIVEN_BACK.with(|g| g.set(g.get().plus(counts)));

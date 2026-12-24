@@ -21,3 +21,23 @@ fn explain_shows_planning_memory_and_buffers_without_analyze() {
     let timed = run("SET track_io_timing = on; EXPLAIN (ANALYZE, FORMAT JSON) SELECT 1");
     assert!(timed.contains("\"Shared I/O Read Time\": 0.000"), "{timed}");
 }
+
+#[test]
+fn a_scan_counts_the_pages_of_its_table_and_index() {
+    let c = Cli::new();
+    c.init();
+    // PostgreSQL 18.7: a scanned table and a searched index have asked for pages; a table without an
+    // index has NULL in the index columns.
+    let script = "CREATE TABLE io(a int PRIMARY KEY, b text); CREATE TABLE io_plain(a int);
+        INSERT INTO io SELECT g, repeat('x', 100) FROM generate_series(1, 2000) g;
+        SELECT count(*) FROM io; SET enable_seqscan = off; SET enable_bitmapscan = off;
+        SELECT b FROM io WHERE a = 7;
+        COMMIT;
+        SELECT heap_blks_read + heap_blks_hit > 0 AS heap, idx_blks_read + idx_blks_hit > 0 AS idx
+          FROM pg_statio_user_tables WHERE relname = 'io';
+        SELECT idx_blks_read IS NULL AS no_index FROM pg_statio_user_tables WHERE relname = 'io_plain';";
+    let out = c.run(&["exec", path(&c.db), "-c", script]);
+    code(&out, 0);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains(" t    | t") && text.contains("no_index \n----------\n t"), "{text}");
+}
