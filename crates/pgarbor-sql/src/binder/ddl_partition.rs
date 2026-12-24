@@ -495,7 +495,12 @@ fn bound_value(b: &mut Binder, e: &Expr, col_name: &str, ty: TypeId) -> Result<O
             _ => break,
         }
     }
-    Err(at(PgError::unimplemented("SQL-30", "non-constant partition bound expressions"), pos))
+    // Built from constants and built-in functions (`2 + 1`, `current_timestamp`): PG evaluates it now.
+    match super::ddl_alter::fold_bound_value(b, &coerced)? {
+        Some(d) if d.is_null() => Ok(None),
+        Some(d) => Ok(Some(datum_text(env, ty, &d)?)),
+        None => Err(at(PgError::unimplemented("SQL-30", "non-constant partition bound expressions"), pos)),
+    }
 }
 
 /// `FOR VALUES ...` / `DEFAULT` against the parent's partition key (PG `transformPartitionBound`).
