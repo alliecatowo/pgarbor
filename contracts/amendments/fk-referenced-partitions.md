@@ -19,3 +19,6 @@ partition exists, the edge is that row's and `derive_referenced_partitions` goes
   `pk`), so an edge to a partition is kept even when its ancestor is dropped by the same command.
 - No other operation reads these edges as a restriction: TRUNCATE, DETACH and DML checks are unchanged.
 - `pg_depend` shows the new rows, as PostgreSQL does.
+- Known difference in line order: PostgreSQL creates a referenced partition's row when the partition joins,
+  so a key made directly on a table before it was attached is listed ahead of the key on the root. PGArbor
+  lists them by the order in which the keys were made. The errors and the dropped objects are the same.
