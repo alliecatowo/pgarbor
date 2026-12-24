@@ -43,7 +43,7 @@ pub(crate) fn parser<'a>(dialect: &'a PostgreSqlDialect, tokens: Vec<TokenWithSp
 /// `UNION`, `INTERSECT` or `EXCEPT`. sqlparser 0.63 reads `TABLE name` by taking three tokens without
 /// looking at what follows, so `(TABLE t) AS s` fails. PostgreSQL's grammar makes `TABLE name` a plain
 /// select, so with `ORDER BY`, `LIMIT`, set operators or a closing parenthesis after the name it is the
-/// same query. Anything else after the name is left as sqlparser reads it.
+/// same query. Anything else after the name is a syntax error there.
 fn spell_table_queries(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     let mut i = 0;
     while i < tokens.len() {
@@ -87,6 +87,12 @@ fn spell_table_queries(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
             },
         };
         if !ends_query {
+            // PostgreSQL's grammar stops at whatever else follows the name, and sqlparser would skip over it.
+            // A token no query takes, at that place, makes it fail there.
+            if let Some(after) = next_significant(&tokens, end + 1) {
+                let span = tokens[after].span;
+                tokens.insert(after, TokenWithSpan { token: Token::RBracket, span });
+            }
             i += 1;
             continue;
         }
