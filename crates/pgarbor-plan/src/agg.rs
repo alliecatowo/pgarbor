@@ -34,6 +34,7 @@
 //! * Output `out`: names `group key` / aggregate names; estimates: groups = min(input rows,
 //!   `cost::estimate_groups`).
 //! * `ordering`: `Sorted` -> the group keys; `Hashed` -> none.
+mod presorted;
 mod rollup;
 mod useless;
 
@@ -438,7 +439,8 @@ pub(crate) fn aggregate_paths(st: &mut PlannerState, lp: &LogicalPlan, a: &Logic
             .filter(|&i| !distinct.contains(&&a.group_exprs[i]) || a.group_exprs[..i].contains(&a.group_exprs[i]))
             .collect()
     };
-    let wanted = if only_hashed { Vec::new() } else { keys.clone() };
+    let extra = presorted::extra_keys(st, a, &keys);
+    let wanted = if only_hashed { Vec::new() } else { keys.iter().chain(&extra).cloned().collect() };
     let input = crate::upper::paths(st, &a.input, goal.ordered(wanted, true))?;
     let input_rows = input.cheapest()?.rows.max(1.0);
     let expected_groups = vec![join_size::groups(st, &a.input, &deciding, input_rows)?.0];
@@ -472,9 +474,10 @@ pub(crate) fn aggregate_paths(st: &mut PlannerState, lp: &LogicalPlan, a: &Logic
     if !only_hashed {
         for path in &input.paths {
             for keys in sequences(st, &input.equal, path, &keys, &goal.order_by) {
-                let Some(sorted) = crate::upper::in_order(st, &a.input, &input, path, &keys, None)? else { continue };
+                let full: Vec<SortKeySpec> = keys.iter().chain(&extra).cloned().collect();
+                let Some(sorted) = crate::upper::in_order(st, &a.input, &input, path, &full, None)? else { continue };
                 let cost = sorted.cost.grouped(input_rows, groups, keys.len(), work, !a.aggrefs.is_empty());
-                out.add(grouped(st, &sorted, AggStrategy::Sorted, cost, keys));
+                out.add(grouped(st, &sorted, AggStrategy::Sorted, cost, full));
             }
         }
     }
@@ -628,7 +631,12 @@ fn plan_one_group(st: &mut PlannerState, a: &LogicalAggregate, goal: Goal) -> Re
         dependent: Vec::new(),
     };
     let having = parts.having(st)?;
-    let child = crate::planner::plan_goal(st, &a.input, Goal { fraction: 0.0, ..goal.ordered(Vec::new(), false) })?;
+    let extra = presorted::extra_keys(st, a, &[]);
+    let child = if extra.is_empty() {
+        crate::planner::plan_goal(st, &a.input, Goal { fraction: 0.0, ..goal.ordered(Vec::new(), false) })?
+    } else {
+        sorted_input(st, a, Goal { fraction: 0.0, ..goal.ordered(extra.clone(), true) }, &extra)?
+    };
     let work = transitions(st, a);
     if let Some(node) = crate::minmax::by_index(st, a, &child, work, having.as_ref())? {
         return Ok(node);
@@ -643,6 +651,18 @@ fn plan_one_group(st: &mut PlannerState, a: &LogicalAggregate, goal: Goal) -> Re
     let mut node = parts.over(st, AggStrategy::Plain, child, having)?;
     node.est = Estimate { startup_cost: cost.startup, total_cost: cost.total, rows, width: cost::output_width(&node.out) };
     Ok(node)
+}
+
+/// The cheapest way to the input of `a` in the order `keys`.
+fn sorted_input(st: &mut PlannerState, a: &LogicalAggregate, goal: Goal, keys: &[SortKeySpec]) -> Result<PlanNode> {
+    let input = crate::upper::paths(st, &a.input, goal)?;
+    let mut out = input.next();
+    for path in &input.paths {
+        if let Some(sorted) = crate::upper::in_order(st, &a.input, &input, path, keys, None)? {
+            out.add(sorted);
+        }
+    }
+    out.cheapest()?.build(st)
 }
 
 /// `enable_partitionwise_aggregate`: if every group has its rows in one partition, as the grouping keys include the
