@@ -420,6 +420,56 @@ impl Interp {
         Ok(())
     }
 
+    /// `target := expr`, where both are variables that hold a row of the same composite type: the row goes from
+    /// one to the other without a check of its version, as long as both know the type by the same attributes (PG
+    /// `exec_move_row_from_datum`). `false`: it is another assignment.
+    pub fn copy_row_variable(&mut self, cx: &mut ExecContext, target: &PlTarget, expr: &str) -> Result<bool> {
+        let name = expr.trim();
+        if !target.subscripts.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+            return Ok(false);
+        }
+        let (Some(VarRef::Var(to)), Some(VarRef::Var(from))) =
+            (self.resolve(&target.name), self.resolve(&[name.to_lowercase()]))
+        else {
+            return Ok(false);
+        };
+        let (Some(source), Some(held)) = (self.var(from), self.var(to)) else { return Ok(false) };
+        let (Some(layout), Some(fields), Datum::Record(_)) = (&source.layout, &source.rec_fields, &source.value) else {
+            return Ok(false);
+        };
+        let type_oid = layout.type_oid();
+        if held.not_null || !(held.is_record() || (held.rec_fields.is_some() && held.ty.oid == type_oid)) {
+            return Ok(false);
+        }
+        // A variable that was assigned keeps the definition its type had then.
+        let kept = match (&held.layout, &held.rec_fields, &held.value) {
+            (Some(l), Some(f), Datum::Record(_)) if l.type_oid() == type_oid => Some((l.clone(), f.clone())),
+            _ => None,
+        };
+        let Some((known, known_fields)) =
+            kept.or_else(|| Some((RowLayout::of_type(cx, type_oid)?, plfunc::composite_fields(cx, type_oid)?)))
+        else {
+            return Ok(false);
+        };
+        let same_type = |(a, b): (&TypeId, &TypeId)| a.oid == b.oid && (b.typmod < 0 || a.typmod == b.typmod);
+        if !layout.same_places(&known) || !fields.iter().map(|f| &f.1).zip(known_fields.iter().map(|f| &f.1)).all(same_type) {
+            return Err(PgError::new(
+                SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                "assigned value is incompatible with the variable's type",
+            )
+            .with_detail("A variable can retain the type definition established when it was first used."));
+        }
+        let mut vars = self.vars.borrow_mut();
+        let var = &mut vars[to];
+        if var.is_record() {
+            var.ty = source.ty;
+        }
+        var.value = source.value.clone();
+        var.layout = Some(layout.clone());
+        var.rec_fields = Some(known_fields);
+        Ok(true)
+    }
+
     /// The fields of row variable `idx`, for a new value: those its type has now (PG `revalidate_rectypeid`).
     pub fn current_fields(&self, cx: &ExecContext, idx: usize) -> Vec<(String, TypeId)> {
         let mut vars = self.vars.borrow_mut();

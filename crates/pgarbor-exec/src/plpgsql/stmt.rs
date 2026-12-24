@@ -297,12 +297,15 @@ impl Interp {
         match &s.kind {
             PlStmtKind::Block(b) => self.exec_block(cx, b),
             PlStmtKind::Assign { target, expr, full } => {
+                self.check_constant(target)?;
+                if self.copy_row_variable(cx, target, &expr.text)? {
+                    return Ok(Flow::Normal);
+                }
                 let (v, mut t) = self.eval_expr(cx, expr, Some(full))?;
                 // A lone string literal has no type yet: it is read as the type of the target.
                 if t.oid == oids::TEXT && target.subscripts.is_empty() && is_string_literal(&expr.text) {
                     t = TypeId::of(oids::UNKNOWN);
                 }
-                self.check_constant(target)?;
                 self.assign_target(cx, target, v, t).map_err(|e| {
                     // An unassigned record has no field to type the assignment by: PG fails while it
                     // prepares the assignment, under that statement's context.

@@ -656,7 +656,13 @@ impl<'a> CatalogTxn<'a> {
     /// A superuser's `UPDATE pg_attribute SET attoptions`, which changes the version of the attribute as well:
     /// without one it is as if made before attribute versions. `false` when the attribute is gone.
     pub fn replace_column_options(&mut self, table: Oid, attnum: i16, options: Vec<String>) -> Result<bool> {
-        let Some(rel) = self.updated_class(table)? else { return Ok(false) };
+        let snap = self.snapshot()?;
+        let Some(rel) = snap.relation(table) else {
+            return match snap.class_identity(table) {
+                None => Ok(false),
+                Some(_) => Err(PgError::unimplemented("CAT-35", "updating the options of a column of a system catalog")),
+            };
+        };
         if rel.column(attnum).is_none() {
             return Ok(false);
         }

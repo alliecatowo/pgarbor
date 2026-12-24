@@ -53,10 +53,11 @@ pub(super) fn extended_statistics(s: &mut pgarbor::Session, blockers: &mut Vec<S
 }
 
 /// `ALTER TABLE ... ALTER COLUMN` for the settings of table `oid` that `CREATE TABLE` leaves at
-/// their defaults: statistics target, storage, compression method and options.
+/// their defaults: statistics target, storage, compression method and options. The version of an attribute
+/// (`pg_attver`) is no setting: the restored table gives its own.
 pub(super) fn column_settings(s: &mut pgarbor::Session, oid: u32, table: &str, blockers: &mut Vec<String>) -> CliResult<Vec<String>> {
     let mut statements = Vec::new();
-    for r in text_rows(s, &format!("SELECT a.attname, a.attstattarget, CASE WHEN a.attstorage <> t.typstorage THEN a.attstorage END, a.attcompression, a.attoptions IS NOT NULL, a.attnum FROM pg_attribute a JOIN pg_type t ON t.oid=a.atttypid WHERE a.attrelid={oid} AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum"))? {
+    for r in text_rows(s, &format!("SELECT a.attname, a.attstattarget, CASE WHEN a.attstorage <> t.typstorage THEN a.attstorage END, a.attcompression, EXISTS (SELECT FROM pg_options_to_table(a.attoptions) o WHERE o.option_name <> 'pg_attver'), a.attnum FROM pg_attribute a JOIN pg_type t ON t.oid=a.atttypid WHERE a.attrelid={oid} AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum"))? {
         let column = quote_ident(required(&r, 0)?)?;
         let mut alter = |action: String| statements.push(format!("ALTER TABLE ONLY {table} ALTER COLUMN {column} {action};\n"));
         if let Some(target) = r.get(1).and_then(|v| v.as_deref()).filter(|t| !t.starts_with('-')) { alter(format!("SET STATISTICS {target}")); }
@@ -74,7 +75,7 @@ pub(super) fn column_settings(s: &mut pgarbor::Session, oid: u32, table: &str, b
         }
         if required(&r, 4)? == "t" {
             let mut options = Vec::new();
-            for o in text_rows(s, &format!("SELECT o.option_name, o.option_value FROM pg_attribute a, pg_options_to_table(a.attoptions) o WHERE a.attrelid={oid} AND a.attnum={}", required(&r, 5)?))? {
+            for o in text_rows(s, &format!("SELECT o.option_name, o.option_value FROM pg_attribute a, pg_options_to_table(a.attoptions) o WHERE a.attrelid={oid} AND a.attnum={} AND o.option_name <> 'pg_attver'", required(&r, 5)?))? {
                 options.push(format!("{}={}", quote_ident(required(&o, 0)?)?, quote_literal(required(&o, 1)?)?));
             }
             statements.push(format!("ALTER TABLE ONLY {table} ALTER COLUMN {column} SET ({});\n", options.join(", ")));

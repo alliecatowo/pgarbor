@@ -80,6 +80,15 @@ impl RowLayout {
         Datum::Record(Record::with_stamp(all.collect(), Some(self.stamp)))
     }
 
+    pub(crate) fn type_oid(&self) -> Oid {
+        self.stamp.type_oid()
+    }
+
+    /// Whether the two have an attribute, or a dropped one, at the same places.
+    pub(crate) fn same_places(&self, other: &RowLayout) -> bool {
+        self.dropped == other.dropped
+    }
+
     /// Whether the type still has the definition this was made from.
     pub(crate) fn is_current(&self, cx: &ExecContext) -> bool {
         let now = cx.se.env.row_version(self.stamp.type_oid(), usize::MAX);
