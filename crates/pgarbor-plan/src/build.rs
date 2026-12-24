@@ -1321,6 +1321,7 @@ mod tests {
             quals: None,
             using: Vec::new(),
             using_alias: None,
+            alias: None,
         }));
         let plan = build_from_item(&mut st, &entries, &item, &ScanExtras::default())?;
         assert_eq!(plan.rels, vec![1, 2]);
