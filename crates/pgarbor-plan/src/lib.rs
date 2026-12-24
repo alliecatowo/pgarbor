@@ -68,6 +68,7 @@ pub mod partprune;
 mod proof;
 mod prune;
 pub mod pushdown;
+mod result_joins;
 mod row_marks;
 pub mod setop;
 pub mod setrefs;

@@ -54,13 +54,13 @@ fn places(item: &FromItem, at: &Place, out: &mut Vec<Place>) {
 /// `sel` with the simple sub-queries of its `FROM` clause merged into it, `None` if there are none.
 pub(crate) fn pull_up_subqueries(st: &mut PlannerState, sel: &BoundSelect) -> Result<Option<BoundSelect>> {
     pgarbor_common::stack::check()?;
-    let candidate = |e: &RangeEntry| matches!(&e.kind, RangeKind::Subquery { .. } | RangeKind::Values { .. });
+    let candidate = |e: &RangeEntry| matches!(&e.kind, RangeKind::Subquery { .. } | RangeKind::Values { .. } | RangeKind::Function { .. });
     if !sel.range_table.iter().any(candidate) {
         return Ok(None);
     }
+    let mut out = crate::result_joins::drop_result_joins(sel)?;
     let mut found = Vec::new();
-    sel.from.iter().for_each(|item| places(item, &Place::default(), &mut found));
-    let mut out: Option<BoundSelect> = None;
+    out.as_ref().unwrap_or(sel).from.iter().for_each(|item| places(item, &Place::default(), &mut found));
     for place in found {
         let Some(entry) = (place.rt as usize).checked_sub(1).and_then(|i| sel.range_table.get(i)) else {
             return Err(PgError::internal("FROM item without a range table entry"));
@@ -111,6 +111,18 @@ fn simple_part(st: &mut PlannerState, entry: &RangeEntry, place: &Place) -> Resu
             };
             let outputs = std::mem::take(&mut sub.target_list).into_iter().filter(|t| !t.junk).map(|t| t.expr).collect();
             Part { sel: sub, outputs, same_level: false }
+        }
+        // PG `pull_up_constant_function`: a scalar function that folds to a constant is that constant.
+        RangeKind::Function { funcs, with_ordinality: false } => {
+            let [only] = funcs.as_slice() else { return Ok(None) };
+            if only.columns.len() != 1 {
+                return Ok(None);
+            }
+            let folded = crate::simplify::simplify_expr(st, only.expr.clone())?;
+            if !matches!(folded.kind, ExprKind::Const(_)) {
+                return Ok(None);
+            }
+            Part { sel: BoundSelect::empty(), outputs: vec![folded], same_level: true }
         }
         _ => return Ok(None),
     };
@@ -164,6 +176,9 @@ fn can_replace(sel: &BoundSelect, entry: &RangeEntry, part: &Part, place: &Place
         };
         let mut sub = part.sel.clone();
         walk_select(&mut sub, 0, &mut note)?;
+        if part.sel.from.iter().try_fold(false, |found, item| Ok::<_, PgError>(found || outer_join_reads_outside(item, false)?))? {
+            return Ok(false);
+        }
         for e in &part.outputs {
             walk_expr(&mut e.clone(), 0, &mut note)?;
         }
@@ -279,6 +294,23 @@ fn merge(sel: &mut BoundSelect, part: Part, rt: u32) -> Result<()> {
         *e = output;
         Ok(true)
     })
+}
+
+/// Whether a condition of an outer join, or of a join below one, names a relation of a query above (PG
+/// `jointree_contains_lateral_outer_refs`). Merged into that query it would leave the join it belongs to and filter the
+/// rows the join has to keep.
+fn outer_join_reads_outside(item: &FromItem, restricted: bool) -> Result<bool> {
+    pgarbor_common::stack::check()?;
+    let FromItem::Join(j) = item else { return Ok(false) };
+    let restricted = restricted || j.kind != JoinKind::Inner;
+    let mut outside = false;
+    if let Some(quals) = j.quals.as_ref().filter(|_| restricted) {
+        walk_expr(&mut quals.clone(), 0, &mut |e, depth| {
+            outside |= matches!(&e.kind, ExprKind::Column(c) if c.levels_up > depth);
+            Ok(false)
+        })?;
+    }
+    Ok(outside || outer_join_reads_outside(&j.left, restricted)? || outer_join_reads_outside(&j.right, restricted)?)
 }
 
 fn reads_outside(entry: &RangeEntry) -> Result<bool> {
