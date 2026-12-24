@@ -184,6 +184,9 @@ pub(super) fn views(s: &mut pgarbor::Session, relations: &[Row], blockers: &mut 
         if matches!(class, "1259" | "2618") && is_view(object) {
             if view != object {
                 needs.entry(object.to_owned()).or_default().push(view.clone());
+            } else {
+                // The view's definition reads the view itself. A plain CREATE VIEW cannot recreate it.
+                blockers.push(format!("view oid {object} (view): its definition reads the view itself"));
             }
         } else if matches!(class, "1255" | "2606") || (class == "2604" && default_owner.get(object).is_none_or(|owner| owner != referenced))
             || (class == "1259" && kinds.get(object).is_some_and(|k| k == "r")) {

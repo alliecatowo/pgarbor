@@ -74,8 +74,8 @@ impl OperInfo {
             proc: o.proc,
             commutator: o.commutator,
             negator: o.negator,
-            restrict: 0,
-            join: 0,
+            restrict: catalog_data::estimators::operator_selectivity(o.oid).0,
+            join: catalog_data::estimators::operator_selectivity(o.oid).1,
             can_merge: o.can_merge,
             can_hash: o.can_hash,
             builtin: true,
@@ -1573,6 +1573,14 @@ pub fn describe_ext(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Opt
             Some(d) => Some(format!("text search dictionary {}", env.ts_display_name(d.namespace, &d.name, env.ts_dict_is_visible(oid)?)?)),
             None => None,
         },
+        ObjClass::TsParser => match env.ts_parser_by_oid(oid) {
+            Some(p) => Some(format!("text search parser {}", env.ts_display_name(p.namespace, &p.name, env.ts_parser_is_visible(oid)?)?)),
+            None => None,
+        },
+        ObjClass::TsTemplate => match env.ts_template_by_oid(oid) {
+            Some(t) => Some(format!("text search template {}", env.ts_display_name(t.namespace, &t.name, env.ts_template_is_visible(oid)?)?)),
+            None => None,
+        },
         ObjClass::Statistic => env.format_statistic(oid)?.map(|n| format!("statistics object {n}")),
         ObjClass::Language => env.snapshot().language(oid).map(|l| format!("language {}", l.name)),
         ObjClass::ForeignDataWrapper => env.snapshot().foreign_wrapper(oid).map(|w| format!("foreign-data wrapper {}", w.name)),
@@ -1612,12 +1620,20 @@ pub fn type_description_ext(env: &CatalogEnv, addr: &ObjectAddress) -> Option<Op
         ObjClass::EventTrigger => env.snapshot().event_triggers().find(|t| t.oid == oid).map(|_| "event trigger"),
         ObjClass::Publication => env.snapshot().publications().into_iter().find(|p| p.oid == oid).map(|_| "publication"),
         ObjClass::Subscription => env.snapshot().subscriptions().into_iter().find(|s| s.oid == oid).map(|_| "subscription"),
+        ObjClass::PublicationRel => {
+            env.snapshot().publication_rels().into_iter().find(|p| p.oid == oid).map(|_| "publication relation")
+        }
+        ObjClass::PublicationNamespace => {
+            env.snapshot().publication_schemas().into_iter().find(|p| p.oid == oid).map(|_| "publication namespace")
+        }
         ObjClass::Collation => env.collation_info(oid).map(|_| "collation"),
         ObjClass::Cast => env.cast_info(oid).map(|_| "cast"),
         ObjClass::Extension => env.extension_name(oid).map(|_| "extension"),
         ObjClass::TsConfig => env.ts_config_by_oid(oid).map(|_| "text search configuration"),
         ObjClass::Statistic => env.snapshot().statistic_ext(oid).map(|_| "statistics object"),
         ObjClass::TsDictionary => env.ts_dict_by_oid(oid).map(|_| "text search dictionary"),
+        ObjClass::TsParser => env.ts_parser_by_oid(oid).map(|_| "text search parser"),
+        ObjClass::TsTemplate => env.ts_template_by_oid(oid).map(|_| "text search template"),
         ObjClass::Language => env.snapshot().language(oid).map(|_| "language"),
         ObjClass::Transform => env.snapshot().transform(oid).map(|_| "transform"),
         ObjClass::ForeignDataWrapper => env.snapshot().foreign_wrapper(oid).map(|_| "foreign-data wrapper"),

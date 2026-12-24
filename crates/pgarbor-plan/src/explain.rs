@@ -123,7 +123,7 @@ use pgarbor_types::TypeId;
 use crate::context::{PlannerState, OUTER_AGG_RT};
 use crate::agg::key_expr;
 use crate::explain_scan::{mark_shown, only_reads, over_input, terms_level, Term, over_row};
-use crate::plan::{
+use crate::plan::{AggSplit, MergePlanActionKind,
     AggCall, AggStrategy, AggregateNode, AppendNode, CteBodyPlan, ConflictPlanAction, DistinctStrategy, FrameSpec,
     HashJoinNode, IndexScan, JoinType, MergeJoinNode, ModifyOp, NodeKind, Plan, PlanNode, ProjectNode, Prop, PropValue, ScanDirection, SeqScan,
     SetOpCmd, ShownProject, SortKeySpec, TableRef, WindowAggNode,
@@ -175,12 +175,18 @@ pub fn node_label(node: &PlanNode, verbose: bool) -> Result<String> {
     label_of(node, verbose)
 }
 
+/// PG `get_namespace_name_or_temp`: a plan names the session's temporary schema `pg_temp`. No other session's can be
+/// read.
+pub(crate) fn schema_shown(schema: &str) -> &str {
+    if schema.starts_with("pg_temp_") { "pg_temp" } else { schema }
+}
+
 /// `schema.name alias` for a relation (PG `ExplainTargetRel`): schema only in VERBOSE, alias only when it
 /// differs from the relation name. Every identifier is quoted with `quote_identifier`.
 pub(crate) fn rel_display(table: &TableRef, verbose: bool) -> Result<String> {
     let mut text = String::new();
     if verbose && !table.schema.is_empty() {
-        text.push_str(&quote_identifier(&table.schema)?);
+        text.push_str(&quote_identifier(schema_shown(&table.schema))?);
         text.push('.');
     }
     text.push_str(&quote_identifier(&table.name)?);
@@ -220,6 +226,7 @@ pub(crate) fn seq_scan_name(s: &SeqScan) -> &'static str {
 
 fn label_of(node: &PlanNode, verbose: bool) -> Result<String> {
     let text = match &node.kind {
+        NodeKind::Gather(g) => if g.merge.is_empty() { "Gather" } else { "Gather Merge" }.to_string(),
         NodeKind::Result(_) => "Result".to_string(),
         NodeKind::SeqScan(s) => {
             let kind = seq_scan_name(s);
@@ -242,7 +249,7 @@ fn label_of(node: &PlanNode, verbose: bool) -> Result<String> {
         NodeKind::FunctionScan(f) => {
             let mut text = "Function Scan on".to_string();
             if let Some(name) = f.function_name() {
-                let schema = if verbose { format!("{}.", quote_identifier(&f.schema)?) } else { String::new() };
+                let schema = if verbose { format!("{}.", quote_identifier(schema_shown(&f.schema))?) } else { String::new() };
                 text.push_str(&format!(" {schema}{}", quote_identifier(name)?));
             }
             if f.function_name() != Some(f.alias.as_str()) {
@@ -275,6 +282,16 @@ fn label_of(node: &PlanNode, verbose: bool) -> Result<String> {
             None => "Merge Join".to_string(),
             Some(word) => format!("Merge {word} Join"),
         },
+        NodeKind::Aggregate(a) if a.split != AggSplit::Simple => {
+            let part = if a.split == AggSplit::Partial { "Partial" } else { "Finalize" };
+            let kind = match a.strategy {
+                AggStrategy::Plain => "Aggregate",
+                AggStrategy::Hashed => "HashAggregate",
+                AggStrategy::Sorted if a.aggs.is_empty() => "Group",
+                AggStrategy::Sorted => "GroupAggregate",
+            };
+            format!("{part} {kind}")
+        }
         NodeKind::Aggregate(a) => match a.strategy {
             AggStrategy::Plain => "Aggregate".to_string(),
             // The empty set takes no hash table.
@@ -285,6 +302,7 @@ fn label_of(node: &PlanNode, verbose: bool) -> Result<String> {
             AggStrategy::Sorted => "GroupAggregate".to_string(),
         },
         NodeKind::WindowAgg(_) => "WindowAgg".to_string(),
+        NodeKind::Sort(s) if s.presorted > 0 => "Incremental Sort".to_string(),
         NodeKind::Sort(_) => "Sort".to_string(),
         NodeKind::Limit(_) => "Limit".to_string(),
         NodeKind::Distinct(d) => match d.strategy {
@@ -873,6 +891,7 @@ fn multi_relation(st: &PlannerState<'_>) -> bool {
 fn owned_subplan_refs(node: &PlanNode) -> Vec<SubPlanRef> {
     let mut exprs: Vec<&BoundExpr> = Vec::new();
     match &node.kind {
+        NodeKind::Gather(_) => {}
         NodeKind::Result(r) => {
             exprs.extend(r.exprs.iter());
             exprs.extend(r.one_time_filter.iter());
@@ -948,6 +967,8 @@ fn owned_subplan_refs(node: &PlanNode) -> Vec<SubPlanRef> {
                 exprs.extend(call.args.iter());
                 exprs.extend(call.filter.iter());
             }
+            exprs.extend(w.run_condition.iter());
+            exprs.extend(w.filter.iter());
         }
         NodeKind::Sort(s) => exprs.extend(s.keys.iter().map(|k| &k.expr)),
         NodeKind::Limit(l) => {
@@ -982,6 +1003,17 @@ fn owned_subplan_refs(node: &PlanNode) -> Vec<SubPlanRef> {
                 }
                 for (_, e) in &upd.generated {
                     exprs.push(e);
+                }
+            }
+            for action in m.merge.iter().flat_map(|mg| &mg.actions) {
+                exprs.extend(action.condition.iter());
+                match &action.kind {
+                    MergePlanActionKind::Update(u) => exprs.extend(u.assignments.iter().chain(&u.generated).map(|(_, e)| e)),
+                    MergePlanActionKind::Insert { values, spec } => {
+                        exprs.extend(values);
+                        exprs.extend(spec.defaults.iter().chain(&spec.generated).map(|(_, e)| e));
+                    }
+                    _ => {}
                 }
             }
             exprs.extend(m.returning.iter());
@@ -1569,7 +1601,12 @@ fn node_props(
         }
         NodeKind::WindowAgg(w) => {
             props.push(prop_text("Window", window_text(st, w, sc_up)?));
-            push_filter(st, &mut props, "Filter", None, pend_all, sc_up)?;
+            if let Some(run) = &w.run_condition {
+                let text = render_with_windows(st, run, sc_up, windows.to_vec())?;
+                props.push(prop_text("Run Condition", text));
+            }
+            // The functions of the windows below are columns of the input, shown in parentheses.
+            push_filter(st, &mut props, "Filter", w.filter.as_ref(), pend_all, sc_up)?;
         }
         NodeKind::Memoize(m) => {
             let keys = render_all(st, &m.keys, Scope { qualify: true, ..sc_up })?;
@@ -1584,7 +1621,16 @@ fn node_props(
                 for k in &s.keys {
                     items.push(sort_key_text(st, k, sc_up)?);
                 }
+                let presorted: Vec<String> = items.iter().take(s.presorted).cloned().collect();
                 props.push(prop_list("Sort Key", items));
+                if !presorted.is_empty() {
+                    // PG shows the expressions alone, without the direction.
+                    let mut keys = Vec::with_capacity(presorted.len());
+                    for k in s.keys.iter().take(s.presorted) {
+                        keys.push(render_one(st, &k.expr, sc_up)?);
+                    }
+                    props.push(prop_list("Presorted Key", keys));
+                }
             }
             push_filter(st, &mut props, "Filter", None, pend_all, sc_up)?;
         }
@@ -1864,6 +1910,7 @@ mod tests {
 
     fn aggregate(strategy: AggStrategy) -> PlanNode {
         let agg = AggregateNode {
+            split: Default::default(),
             strategy,
             input: seq("t", "t"),
             group_keys: Vec::new(),

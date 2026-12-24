@@ -248,6 +248,7 @@ impl Cutter<'_, '_> {
         }
         let marks = read_slots(node)?;
         let (cut, mode) = match &mut node.kind {
+            NodeKind::Gather(_) => return Err(PgError::internal("Gather before its pass")),
             NodeKind::SeqScan(_) | NodeKind::IndexScan(_) | NodeKind::BitmapHeapScan(_) => {
                 let (table, needed) = match &mut node.kind {
                     NodeKind::SeqScan(n) => (&n.table, &mut n.needed),
@@ -656,8 +657,11 @@ fn renumber(kind: &mut NodeKind, cut: &Cut) -> Result<()> {
     if cut.map.iter().enumerate().all(|(i, s)| *s == Some(i)) {
         return Ok(());
     }
+    let window = matches!(kind, NodeKind::WindowAgg(_));
     for_each_expr_mut(kind, &mut |e, scope| {
-        if scope != Scope::Input || !e.any(&mut |x| matches!(x.kind, ExprKind::InputRef(_))) {
+        // A window's conditions read its own row, which is the input's and then the results.
+        let read = scope == Scope::Input || (window && scope == Scope::Own);
+        if !read || !e.any(&mut |x| matches!(x.kind, ExprKind::InputRef(_))) {
             return Ok(());
         }
         let old = std::mem::replace(e, BoundExpr::bool_const(false));

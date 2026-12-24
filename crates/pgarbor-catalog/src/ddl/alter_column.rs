@@ -1142,6 +1142,9 @@ impl<'a> CatalogTxn<'a> {
             return self.rename_index(rel, new_name);
         }
         self.require_owner(&ObjectAddress::relation(rel))?;
+        if kind == RelKind::Toast && self.system_table_mods {
+            return self.rename_toast(rel, new_name, false);
+        }
         if self.is_system_class(rel) {
             return Err(errors::system_catalog_permission(&old_name));
         }

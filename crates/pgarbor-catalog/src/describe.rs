@@ -114,6 +114,8 @@ pub fn describe(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<String>
         ObjClass::Extension
         | ObjClass::TsConfig
         | ObjClass::TsDictionary
+        | ObjClass::TsParser
+        | ObjClass::TsTemplate
         | ObjClass::Language
         | ObjClass::Transform
         | ObjClass::ForeignDataWrapper
@@ -202,6 +204,8 @@ pub fn type_description(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option
         | ObjClass::PublicationNamespace
         | ObjClass::Subscription
         | ObjClass::Statistic
+        | ObjClass::TsParser
+        | ObjClass::TsTemplate
         | ObjClass::TsDictionary
         | ObjClass::OpClass
         | ObjClass::OpFamily

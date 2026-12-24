@@ -30,14 +30,14 @@
 //! `regproc_oid(transfn)`, `aggfinalfn` = `regproc_oid(finalfn)` (0 for "-"), `aggcombinefn`,
 //! `aggserialfn`, `aggdeserialfn`, `aggmtransfn`, `aggminvtransfn`, `aggmfinalfn` = 0 (not recorded
 //! in `BuiltinAggregate`; gap), `aggfinalextra`/`aggmfinalextra` false, `aggfinalmodify`/
-//! `aggmfinalmodify` 'r', `aggsortop` 0, `aggtranstype` = `transtype`, `aggtransspace` 0,
+//! `aggmfinalmodify` 'r', `aggsortop` from `catalog_data::estimators`, `aggtranstype` = `transtype`, `aggtransspace` 0,
 //! `aggmtranstype` 0, `aggmtransspace` 0, `agginitval` = `initval`, `aggminitval` NULL. Ordered by
 //! `aggfnoid`. User-defined aggregates do not exist (CREATE AGGREGATE is unsupported).
 //!
 //! ## pg_operator
 //! `BuiltinOperator`: `oid`, `oprname`, `oprnamespace` 11, `oprowner` 10, `oprkind` ('b' infix, 'l'
 //! prefix), `oprcanmerge`, `oprcanhash`, `oprleft`, `oprright`, `oprresult`, `oprcom`, `oprnegate`,
-//! `oprcode` = `proc`, `oprrest` 0, `oprjoin` 0 (selectivity functions not recorded; gap).
+//! `oprcode` = `proc`, `oprrest` and `oprjoin` as recorded in `catalog_data::estimators`.
 //!
 //! ## pg_cast
 //! `BuiltinCast`: `oid`, `castsource`, `casttarget`, `castfunc`, `castcontext` ('i' implicit, 'a'
@@ -46,6 +46,7 @@
 //! ## pg_language
 //! `builtin::LANGUAGES` (internal 12, c 13, sql 14, plpgsql 13647): `oid, lanname, lanowner,
 //! lanispl, lanpltrusted, lanplcallfoid, laninline, lanvalidator, lanacl` (NULL).
+use pgarbor_types::catalog_data::estimators::{aggregate_sort_operator, operator_selectivity};
 use crate::env::CatalogEnv;
 use crate::vrel::rowbuild::expr_list;
 use crate::printer::TextOwner;
@@ -310,13 +311,15 @@ fn cast_method_char(method: CastMethod) -> u8 {
     }
 }
 
-/// `provariadic` of a user function: the element type of its VARIADIC parameter. Only builtin
-/// array types expose their element type here; a user array type reports 0 (documented gap).
-fn user_variadic_elem(f: &Function) -> Oid {
+/// `provariadic` of a user function: the element type of its VARIADIC parameter.
+fn user_variadic_elem(env: &CatalogEnv, f: &Function) -> Oid {
     f.args
         .iter()
         .find(|a| a.mode == ArgMode::Variadic)
-        .and_then(|a| registry::polymorphic_variadic_element(a.type_oid).or_else(|| catalog_data::builtin_type(a.type_oid).map(|t| t.elem)))
+        .and_then(|a| {
+            registry::polymorphic_variadic_element(a.type_oid)
+                .or_else(|| pgarbor_types::context::TypeEnv::type_info(env, a.type_oid).map(|t| t.elem))
+        })
         .unwrap_or(0)
 }
 
@@ -374,6 +377,17 @@ fn builtin_proc_row(schema: &'static SystemRel, p: &BuiltinProc, snap: &CatalogS
 }
 
 /// One `pg_proc` row for a user-defined function (module docs, `pg_proc`).
+/// `protrftypes`: the types whose transforms the function was created with.
+fn transform_types(env: &CatalogEnv, f: &Function) -> Datum {
+    let types: Vec<Oid> = f
+        .depends_on
+        .iter()
+        .filter(|a| a.class == crate::model::ObjClass::Transform)
+        .filter_map(|a| env.snapshot().transform(a.oid).map(|t| t.type_oid))
+        .collect();
+    if types.is_empty() { Datum::Null } else { d::oid_array(&types) }
+}
+
 fn user_proc_row(env: &CatalogEnv, schema: &'static SystemRel, f: &Function) -> Result<Row> {
     let in_types = f.in_arg_types();
     let all_types: Vec<Oid> = f.args.iter().map(|a| a.type_oid).collect();
@@ -402,7 +416,7 @@ fn user_proc_row(env: &CatalogEnv, schema: &'static SystemRel, f: &Function) -> 
         .set("prolang", d::oid(f.language))
         .set("procost", d::float4(f.cost))
         .set("prorows", d::float4(f.rows))
-        .set("provariadic", d::oid(user_variadic_elem(f)))
+        .set("provariadic", d::oid(user_variadic_elem(env, f)))
         .set("prosupport", d::oid(f.support))
         .set("prokind", d::char_(f.kind.to_types().as_char() as u8))
         .set("prosecdef", d::bool_(f.security_definer))
@@ -422,7 +436,7 @@ fn user_proc_row(env: &CatalogEnv, schema: &'static SystemRel, f: &Function) -> 
             "proargdefaults",
             defaults,
         )
-        .set("protrftypes", Datum::Null)
+        .set("protrftypes", transform_types(env, f))
         .set("prosrc", d::text(&f.body))
         .set("probin", module.as_deref().map_or(Datum::Null, d::text))
         .set("prosqlbody", sqlbody)
@@ -449,7 +463,7 @@ fn aggregate_row(schema: &'static SystemRel, a: &BuiltinAggregate) -> Result<Row
         .set("aggmfinalextra", d::bool_(false))
         .set("aggfinalmodify", d::char_(b'r'))
         .set("aggmfinalmodify", d::char_(b'r'))
-        .set("aggsortop", d::oid(0))
+        .set("aggsortop", d::oid(aggregate_sort_operator(a.oid)))
         .set("aggtranstype", d::oid(a.transtype))
         .set("aggtransspace", d::int4(0))
         .set("aggmtranstype", d::oid(0))
@@ -475,8 +489,8 @@ fn operator_row(schema: &'static SystemRel, o: &BuiltinOperator) -> Result<Row> 
         .set("oprcom", d::oid(o.commutator))
         .set("oprnegate", d::oid(o.negator))
         .set("oprcode", d::oid(o.proc))
-        .set("oprrest", d::oid(0))
-        .set("oprjoin", d::oid(0));
+        .set("oprrest", d::oid(operator_selectivity(o.oid).0))
+        .set("oprjoin", d::oid(operator_selectivity(o.oid).1));
     b.finish()
 }
 

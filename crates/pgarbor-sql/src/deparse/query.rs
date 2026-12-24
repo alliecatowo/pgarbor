@@ -2099,6 +2099,11 @@ fn collect_query<'q>(
             stack.push(&s.range_table[..]);
             true
         }
+        // A VALUES query is a level of its own (PG's `*VALUES*` query), with no range table to read.
+        QueryBody::Values(_) => {
+            stack.push(&[]);
+            true
+        }
         _ => false,
     };
     let result = collect_query_parts(q, stack, d);
@@ -2772,6 +2777,7 @@ mod tests {
             body: CteBody::Query(std::sync::Arc::new(cte_query)),
             search_cycle: None,
             aliases: 0,
+            requires: Vec::new(),
             recursive: false,
             materialized: None,
             ref_count: 1,

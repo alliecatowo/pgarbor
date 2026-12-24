@@ -13,6 +13,7 @@
 //! * `UseVariable`: the variable wins before columns are searched.
 //! * `UseColumn` (PL/pgSQL `#variable_conflict use_column`, SQL functions): columns win; the variable is
 //!   used only when no column matches.
+use pgarbor_types::TypeEnv;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -49,6 +50,11 @@ pub trait PlVarHook {
     /// `sql_fn_make_param`). 0: none.
     fn call_collation(&self) -> Oid {
         0
+    }
+    /// The collation `$number` has of its own (a PL/pgSQL variable declared with `COLLATE`). `None`: that
+    /// of the call, else of its type.
+    fn param_collation(&self, _number: u32, _env: &dyn TypeEnv) -> Option<Oid> {
+        None
     }
     /// The statement is bound to be stored as text (see `Binder::storing_definition`).
     fn storing_definition(&self) -> bool {
@@ -252,6 +258,11 @@ pub fn param_limit(src: &SourceMap) -> Option<u32> {
         return Some(0);
     }
     with_hook(src, |h| Ok(h.param_count())).ok().flatten()
+}
+
+/// [`PlVarHook::param_collation`] of the statement with source `src`.
+pub fn param_collation(src: &SourceMap, number: u32, env: &dyn TypeEnv) -> Option<Oid> {
+    with_hook(src, |h| Ok(h.param_collation(number, env))).ok().flatten()
 }
 
 /// Collation of the call that runs the statement with source `src` ([`PlVarHook::call_collation`]).

@@ -550,6 +550,8 @@ pub struct BoundCte {
     pub search_cycle: Option<Box<SearchCycle>>,
     /// How many of `columns` were named by a column-alias list, which a stored definition prints back.
     pub aliases: usize,
+    /// What the statement as written needs on its target when a rule put another in its place as the body.
+    pub requires: Vec<super::RulePrivilege>,
 }
 
 /// The `SEARCH` / `CYCLE` clauses of a recursive WITH item. PG `CTESearchClause` / `CTECycleClause`.

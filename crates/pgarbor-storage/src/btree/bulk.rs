@@ -17,6 +17,23 @@ use pgarbor_common::{PageId, PgError, Result};
 /// exceed `BULK_FILL_PERCENT`% of `node_capacity` (PG btree leaf fillfactor default is 90).
 pub const BULK_FILL_PERCENT: usize = 90;
 
+/// From this many operations on, a batch is applied in one walk of the tree.
+const ONE_WALK_MIN: usize = 16;
+
+fn check_sizes(page_size: u32, ops: &[(&[u8], Option<&[u8]>)]) -> Result<()> {
+    let max_key = max_stored_key_len(page_size);
+    for (key, value) in ops {
+        let Some(value) = value else { continue };
+        if key.len() > max_key {
+            return Err(error::key_too_large(key.len(), max_key));
+        }
+        if value.len() as u64 > u32::MAX as u64 {
+            return Err(error::value_too_large(value.len(), u32::MAX as u64));
+        }
+    }
+    Ok(())
+}
+
 // CONTRACT
 /// Apply every operation of `batch` (ascending key order) to the tree at `root`; returns the new
 /// root. `Some(v)` → `put`, `None` → `delete` (absent keys are fine). Fast path: when
@@ -36,6 +53,12 @@ pub fn apply_batch(sink: &mut dyn PageSink, root: PageId, batch: &WriteBatch) ->
             }
         });
         return build_from_sorted(sink, &mut items);
+    }
+    // Many operations are applied page by page.
+    if !root.is_none() && batch.len() >= ONE_WALK_MIN {
+        let ops: Vec<(&[u8], Option<&[u8]>)> = batch.iter().collect();
+        check_sizes(sink.page_size(), &ops)?;
+        return crate::btree::apply::apply_sorted(sink, root, &ops);
     }
     let mut root = root;
     for (key, value) in batch.iter() {
@@ -644,5 +667,52 @@ mod tests {
         let root = build(&mut sink, &items(10, 2)).unwrap();
         assert_eq!(apply_batch(&mut sink, root, &WriteBatch::new()).unwrap(), root);
         assert!(apply_batch(&mut sink, PageId::NONE, &WriteBatch::new()).unwrap().is_none());
+    }
+
+    #[test]
+    fn apply_batch_in_one_walk_matches_model() {
+        // Long keys make deep trees with few keys to a node.
+        for (ps, pad) in [(4096u32, 0usize), (8192, 0), (4096, 600), (4096, max_stored_key_len(4096) - 11)] {
+            let mut sink = MemSink::new(ps);
+            let mut model = std::collections::BTreeMap::new();
+            let mut root = PageId::NONE;
+            let mut seed = 7u64;
+            let mut next = move |n: u64| {
+                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                (seed >> 33) % n
+            };
+            for round in 0..60 {
+                let mut batch = WriteBatch::new();
+                // Appends, scattered changes, and runs of deletes that empty whole pages.
+                let from = next(20_000);
+                for i in 0..next(1500) + 16 {
+                    let n = match round % 3 {
+                        0 => 20_000 + round * 2000 + i,
+                        1 => next(20_000),
+                        _ => from + i,
+                    };
+                    let mut key = format!("key{n:08}").into_bytes();
+                    key.resize(key.len() + pad, b'x');
+                    if round % 3 == 2 || next(4) == 0 {
+                        batch.delete(&key);
+                        model.remove(&key);
+                    } else {
+                        let len = if next(200) == 0 { 6000 } else { next(60) as usize };
+                        let value = vec![(n % 251) as u8; len];
+                        batch.put(&key, &value);
+                        model.insert(key, value);
+                    }
+                }
+                root = apply_batch(&mut sink, root, &batch).unwrap();
+                check_tree(&sink, root).expect("invariants");
+                let got = scan(&sink, root).unwrap();
+                assert!(got.iter().map(|(k, v)| (k, v)).eq(model.iter()), "round {round}");
+            }
+            let mut batch = WriteBatch::new();
+            for key in model.keys() {
+                batch.delete(key);
+            }
+            assert!(apply_batch(&mut sink, root, &batch).unwrap().is_none());
+        }
     }
 }

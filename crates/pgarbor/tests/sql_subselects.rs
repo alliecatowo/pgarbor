@@ -46,13 +46,20 @@ fn conditions_on_a_sub_select_under_a_window() {
         plan.iter().map(|line| line.trim()).collect::<Vec<_>>(),
         [
             "Subquery Scan on s",
-            // PostgreSQL ends each partition early by a `Run Condition`, which is not built: what is shown is what runs.
-            "Filter: (s.r < 3)",
             "->  WindowAgg",
             "Window: w1 AS (PARTITION BY e.d ORDER BY e.n ROWS UNBOUNDED PRECEDING)",
+            // Each partition ends at the first row past the condition.
+            "Run Condition: (row_number() OVER w1 < 3)",
             "->  Sort",
             "Sort Key: e.d, e.n",
             "->  Seq Scan on e",
         ]
     );
+    execute(&mut s, "INSERT INTO e VALUES ('a', 1), ('a', 2), ('a', 3), ('b', 4)");
+    let kept = "SELECT n FROM (SELECT d, n, row_number() OVER (PARTITION BY d ORDER BY n) r FROM e) s WHERE r < 3";
+    assert_eq!(rows(&mut s, kept), vec![vec![Datum::Int4(1)], vec![Datum::Int4(2)], vec![Datum::Int4(4)]]);
+    // A partition key repeated by ORDER BY is sorted once, in that direction.
+    let repeated = "EXPLAIN (COSTS OFF) SELECT row_number() OVER (PARTITION BY n ORDER BY n DESC) FROM e";
+    let plan = text(rows(&mut s, repeated));
+    assert!(plan.iter().any(|line| line.trim() == "Sort Key: n DESC"), "{plan:?}");
 }

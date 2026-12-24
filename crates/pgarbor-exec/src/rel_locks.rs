@@ -67,6 +67,9 @@ pub(crate) fn lock_drop_targets(cx: &mut ExecContext, kind: DropKind, targets: &
                 lock_relation(cx, first, LockMode::AccessExclusive)?;
             }
             lock_relation(cx, oid, LockMode::AccessExclusive)?;
+            if let Some(toast) = env.snapshot().relation(oid).and_then(|r| r.toast.as_ref()) {
+                lock_relation(cx, toast.table, LockMode::AccessExclusive)?;
+            }
             // The index goes from every partition too. The tables come before their indexes, as in every
             // other statement, or the two could wait for each other.
             if let Some(table) = indexed.filter(|_| env.snapshot().is_partitioned(oid)) {
@@ -85,6 +88,9 @@ pub(crate) fn lock_dropped(cx: &mut ExecContext, before: &CatalogSnapshot, dropp
     for address in dropped {
         if address.class == ObjClass::Relation && address.sub_id == 0 {
             wait_for(cx, before, address.oid, LockMode::AccessExclusive)?;
+            if let Some(toast) = before.relation(address.oid).and_then(|r| r.toast.as_ref()) {
+                wait_for(cx, before, toast.table, LockMode::AccessExclusive)?;
+            }
             // The default partition takes over the rows of a partition that goes (PG
             // `heap_drop_with_catalog`).
             let Some((parent, _)) = before.relation(address.oid).and_then(|r| r.partition_of.as_ref()) else { continue };

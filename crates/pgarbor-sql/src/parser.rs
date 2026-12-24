@@ -860,6 +860,13 @@ fn gist_siglen_strip(toks: Vec<TokenWithSpan>, src: &SourceMap, opts: &mut Vec<I
                             ));
                         }
                     }
+                    if using.as_deref() == Some("BRIN") && end > k + 1 {
+                        let options = opclass_option_list(&toks, &sig[k + 1..end], src)?;
+                        opts.push(IndexOpclassOpts { key: key_no, options });
+                        for r in remove[sig[k]..=sig[end]].iter_mut() {
+                            *r = true;
+                        }
+                    }
                     if gist && word(k - 1).as_deref() == Some("TSVECTOR_OPS") {
                         let options = validate_tsvector_gist_options(&toks, &sig[k + 1..end], src)?;
                         opts.push(IndexOpclassOpts { key: key_no, options });
@@ -890,6 +897,50 @@ fn gist_siglen_strip(toks: Vec<TokenWithSpan>, src: &SourceMap, opts: &mut Vec<I
         return Ok(toks);
     }
     Ok(toks.into_iter().enumerate().filter(|(i, _)| !remove[*i]).map(|(_, t)| t).collect())
+}
+
+/// The `name = value` list of an operator class (`sig` holds the token indexes between the parentheses),
+/// as `(name, value)` pairs. The catalog checks names and values against the class.
+fn opclass_option_list(toks: &[TokenWithSpan], sig: &[usize], src: &SourceMap) -> Result<Vec<(String, String)>> {
+    let bad = |m: usize| match sig.get(m) {
+        Some(&i) => syntax_error::token_problem(&toks[i], src),
+        None => diag::syntax_error_near(")", None),
+    };
+    let token = |m: usize| sig.get(m).map(|&i| &toks[i].token);
+    let mut out = Vec::new();
+    let mut m = 0;
+    while m < sig.len() {
+        let name = match token(m) {
+            Some(Token::Word(w)) if w.quote_style.is_none() => w.value.to_ascii_lowercase(),
+            Some(Token::Word(w)) => w.value.clone(),
+            _ => return Err(bad(m)),
+        };
+        m += 1;
+        let mut value = String::from("true");
+        if matches!(token(m), Some(Token::Eq)) {
+            m += 1;
+            value.clear();
+            if matches!(token(m), Some(Token::Minus)) {
+                value.push('-');
+                m += 1;
+            }
+            match token(m) {
+                Some(Token::Number(n, _)) => value.push_str(n),
+                Some(Token::SingleQuotedString(v)) => value.push_str(v),
+                Some(Token::Word(w)) => value.push_str(&w.value),
+                _ => return Err(bad(m)),
+            }
+            m += 1;
+        }
+        out.push((name, value));
+        if m < sig.len() {
+            if !matches!(token(m), Some(Token::Comma)) {
+                return Err(bad(m));
+            }
+            m += 1;
+        }
+    }
+    Ok(out)
 }
 
 /// The `name = value` list of a GiST `tsvector_ops` class (`sig` holds the token indexes between the
@@ -3504,6 +3555,14 @@ fn index_tablespace_clause(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<
                 let Some(name) = sig.get(k + 1).and_then(|&i| ident_text(&toks[i].token)) else {
                     return Err(unexpected_token(&toks, sig.get(k + 1).copied().unwrap_or(toks.len() - 1), src));
                 };
+                // The grammar puts TABLESPACE after INCLUDE and WITH and before WHERE: anything else after it is
+                // a syntax error at that token, as PostgreSQL reports it.
+                if let Some(&after) = sig.get(k + 2) {
+                    let ends = matches!(toks[after].token, Token::SemiColon) || word(k + 2).as_deref() == Some("WHERE");
+                    if !ends {
+                        return Err(unexpected_token(&toks, after, src));
+                    }
+                }
                 let mut out = toks.clone();
                 out.drain(sig[k]..=sig[k + 1]);
                 insert_name_part(&mut out, sig[table], &format!("{TABLESPACE_MARKER}{name}"));
@@ -8179,6 +8238,14 @@ fn mark_alter_constraint(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Ve
         while flags[3] != Some(true) && j < sig.len() {
             let not = word(j).as_deref() == Some("NOT");
             let at = j + usize::from(not || word(j).as_deref() == Some("NO"));
+            if word(j).as_deref() == Some("NO") && word(at).as_deref() != Some("INHERIT") {
+                // gram.y takes `NO` only in `NO INHERIT`: `NO DEFERRABLE` fails at the word after `NO`.
+                let msg = match sig.get(at).map(|&i| toks[i].token.to_string()) {
+                    Some(written) => format!("syntax error at or near \"{written}\""),
+                    None => "syntax error at end of input".to_owned(),
+                };
+                return Err(PgError::syntax(msg, pos(at)));
+            }
             if not && word(at).as_deref() == Some("VALID") {
                 let err = PgError::new(pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED, "constraints cannot be altered to be NOT VALID");
                 return Err(match pos(j) {
@@ -10045,6 +10112,11 @@ mod tests {
         assert!(parse("ALTER TABLE fk ALTER CONSTRAINT fk_ne NO INHERIT").is_ok());
         let e = parse("ALTER TABLE fk ALTER CONSTRAINT fk_ne NOT VALID").err().expect("refused");
         assert_eq!(e.sqlstate.code(), "0A000");
+        // PostgreSQL 18.6: `NO` is only `NO INHERIT`; the error names the word after it.
+        let e = parse("ALTER TABLE fk ALTER CONSTRAINT fk_ne NO DEFERRABLE").err().expect("refused");
+        assert_eq!((e.sqlstate.code(), e.message.as_str()), ("42601", "syntax error at or near \"DEFERRABLE\""));
+        let e = parse("ALTER TABLE fk ALTER CONSTRAINT fk_ne NO").err().expect("refused");
+        assert_eq!((e.sqlstate.code(), e.message.as_str()), ("42601", "syntax error at end of input"));
     }
 
     #[test]

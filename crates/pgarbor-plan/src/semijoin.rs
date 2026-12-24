@@ -304,14 +304,22 @@ fn equalities(link: &SubLink, sub: &BoundSelect) -> Option<Vec<BoundExpr>> {
 
 /// Whether a WITH query is read in `q` or below. Its scope is found by the nesting of the query that reads it.
 fn note_ctes(q: &mut BoundQuery, found: &mut bool) -> Result<()> {
-    if let QueryBody::Select(s) = &mut q.body {
-        for entry in &mut s.range_table {
-            match &mut entry.kind {
-                RangeKind::Cte { .. } => *found = true,
-                RangeKind::Subquery { query } => note_ctes(query, found)?,
-                _ => {}
+    match &mut q.body {
+        QueryBody::Select(s) => {
+            for entry in &mut s.range_table {
+                match &mut entry.kind {
+                    RangeKind::Cte { .. } => *found = true,
+                    RangeKind::Subquery { query } => note_ctes(query, found)?,
+                    _ => {}
+                }
             }
         }
+        // Both operands of a set operation read the outer WITH the same way.
+        QueryBody::SetOp(op) => {
+            note_ctes(&mut op.left, found)?;
+            note_ctes(&mut op.right, found)?;
+        }
+        QueryBody::Values(_) => {}
     }
     let mut below: Vec<Arc<BoundQuery>> = Vec::new();
     walk_query(q, 0, &mut |e, _| {

@@ -206,12 +206,12 @@ pub(crate) fn call_checked_function(
         // The engine follows the language's handler (a CREATE LANGUAGE one may run PL/pgSQL).
         let engine = cx.se.env.snapshot().language(f.language).map(|l| l.engine());
         let out = match engine {
-            Some(LanguageEngine::Sql) => {
-                // Arguments that conflict give the body no collation.
-                let collation = if collation == pgarbor_types::oids::INDETERMINATE_COLLATION { 0 } else { collation };
-                call_sql_function(cx, &f, &args, &arg_types, result_type, collation, want_set, const_args)
-            }
-            Some(LanguageEngine::PlPgSql) => crate::plpgsql::call_function(cx, &f, args, arg_types, result_type),
+            Some(LanguageEngine::Sql) => crate::stat_counts::call(cx, f.oid, false, |cx| {
+                call_sql_function(cx, &f, &args, &arg_types, result_type, body_collation(collation), want_set, const_args)
+            }),
+            Some(LanguageEngine::PlPgSql) => crate::stat_counts::call(cx, f.oid, true, |cx| {
+                crate::plpgsql::call_function(cx, &f, args, arg_types, result_type, body_collation(collation))
+            }),
             Some(LanguageEngine::Internal) => {
                 crate::internal_fn::call(cx, &f, &args, &arg_types, result_type, want_set, collation)
             }
@@ -225,6 +225,14 @@ pub(crate) fn call_checked_function(
     });
     cx.txn.set_temp_writes(temp_writes);
     result
+}
+
+/// The collation a function body is bound with: arguments that conflict give it none.
+fn body_collation(call: Oid) -> Oid {
+    match call {
+        pgarbor_types::oids::INDETERMINATE_COLLATION => 0,
+        c => c,
+    }
 }
 
 /// Run `body` as routine `f` asks: a `SECURITY DEFINER` routine acts as its owner, and the
@@ -544,6 +552,8 @@ pub fn call_sql_function(
     let folded = const_args && f.volatility == FuncVolatility::Immutable;
     let early_analysis = !folded && f.kind != FuncKind::Procedure && analyzed_by_inlining(f, &stmts);
     let names: Vec<String> = in_params(f).iter().map(|a| a.name.clone()).collect();
+    // A SQL-standard body was analyzed when the function was created, so the caller's collation is not its own.
+    let collation = if f.sql_body.is_some() { 0 } else { collation };
     let hook: Rc<dyn PlVarHook> = Rc::new(SqlFnHook { fname: f.name.clone(), names, types: arg_types.to_vec(), collation });
     let n = stmts.len();
     let mut inline = false;

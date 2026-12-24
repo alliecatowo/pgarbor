@@ -342,7 +342,8 @@ pub fn plan_inherited_scan(
     }
     if let Some(rel) = snap.relation(parent.oid) {
         if let Some(key) = rel.partition_key.as_ref().filter(|k| k.columns.iter().all(|a| *a > 0)) {
-            if tree.iter().all(|m| !snap.is_partitioned(m.table)) {
+            let grouped_apart = !crate::partitionwise::groups_stay_together(st.ctx.env, rel);
+            if !grouped_apart && tree.iter().all(|m| !snap.is_partitioned(m.table)) {
                 st.partitioned_scans.insert((lp.level, scan.rt_index), key.columns.clone());
             }
         }

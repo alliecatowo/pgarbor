@@ -121,3 +121,30 @@ fn clauses_of_schema_elements_are_kept() {
                  WHERE relnamespace = 'app'::regnamespace ORDER BY 1";
     assert_eq!(text(&mut s, found), ["i:two", "t:one"]);
 }
+
+/// PostgreSQL finds the tablespace of a relation by its OID: after REINDEX the filenode is new, and the
+/// index still lives in the tablespace it was created in.
+#[test]
+fn filepath_of_a_reindexed_index_stays_in_its_tablespace() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "SET allow_in_place_tablespaces = on");
+    execute(&mut s, "CREATE TABLESPACE fp LOCATION ''");
+    execute(&mut s, "CREATE TABLE fp_t(a int); CREATE INDEX fp_i ON fp_t(a) TABLESPACE fp");
+    let check = "SELECT (pg_relation_filepath('fp_i') LIKE 'pg_tblspc/' || (SELECT oid FROM pg_tablespace WHERE spcname = 'fp')::text || '/%')::text";
+    assert_eq!(text(&mut s, check), vec!["true"]);
+    execute(&mut s, "REINDEX INDEX fp_i");
+    assert_eq!(text(&mut s, check), vec!["true"]);
+}
+
+/// The init fork of an unlogged index is a page of its own tablespace, as its main fork is.
+#[test]
+fn an_unlogged_index_moves_its_init_fork_with_it() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "SET allow_in_place_tablespaces = on");
+    execute(&mut s, "CREATE TABLESPACE uf LOCATION ''");
+    execute(&mut s, "CREATE UNLOGGED TABLE uf_t(a int); CREATE UNIQUE INDEX uf_i ON uf_t(a) TABLESPACE uf");
+    assert_eq!(text(&mut s, "SELECT pg_relation_size('uf_i', 'init')::text"), vec!["8192"]);
+    assert_eq!(text(&mut s, "SELECT pg_tablespace_size('uf')::text"), vec!["16384"]);
+}

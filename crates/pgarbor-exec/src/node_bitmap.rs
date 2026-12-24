@@ -14,6 +14,8 @@ use pgarbor_plan::plan::{BitmapHeapScan, BitmapIndexScan, IndexProbe, NodeKind, 
 use pgarbor_sql::ir::{BoundExpr, OpRef};
 use pgarbor_types::{registry, Datum, TypeId};
 
+use pgarbor_catalog::model::index::IndexMethod;
+use crate::index_method::brin;
 use crate::build::BuildCtx;
 use crate::eval::{eval, eval_opt_qual, eval_qual};
 use crate::index_method::{self, Bitmap, Search, SearchTest, Span};
@@ -103,7 +105,8 @@ pub(crate) fn conditions(ex: &mut Executor, idx: &IndexDesc, probes: &[IndexProb
             PgError::internal(format!("index \"{}\" has no key column {column}", idx.name))
         })?;
         // These methods store the key itself (or its hash), so values are compared in its type.
-        let by_key = matches!(index_method::rule(idx, column)?, KeyRule::Hash | KeyRule::HashBy | KeyRule::MinMax);
+        let rule = index_method::rule(idx, column)?;
+        let by_key = matches!(rule, KeyRule::Hash | KeyRule::HashBy) || rule.summarizes_values();
         match search_test(ex, &p.test, by_key.then_some(ty))? {
             Some(test) => conds.push(Search { column, test, op: operator(ex, &p.test)? }),
             None => return Ok(None),
@@ -170,7 +173,12 @@ impl RowSource for BitmapSource {
                     Producer::Index { .. } => self.searches += 1,
                     Producer::And(_) | Producer::Or(_) => {}
                 }
-                self.found += spans.iter().map(|s| (s.hi - s.lo).saturating_add(1)).sum::<u64>();
+                self.found += match &self.kind {
+                    Producer::Index { td, index, .. } if td.indexes[*index].method == IndexMethod::Brin => {
+                        brin::found_rows(ex, td, &td.indexes[*index], &spans)?
+                    }
+                    _ => spans.iter().map(|s| (s.hi - s.lo).saturating_add(1)).sum::<u64>(),
+                };
                 self.out.insert(spans.into_iter())
             }
         };
@@ -223,6 +231,8 @@ pub fn build_bitmap_or(inputs: &[PlanNode], b: &mut BuildCtx) -> Result<Box<dyn 
 // ------------------------------------------------------------------------------------- heap side
 
 struct BitmapHeapSource {
+    /// Where the rows fetched are counted.
+    reads: Option<std::sync::Arc<pgarbor_common::relstats::ScanCounter>>,
     /// Row id of the row fetched last.
     last: Option<u64>,
     /// The search gives rows PostgreSQL's would not: a SERIALIZABLE transaction has read only those that pass
@@ -292,6 +302,7 @@ impl BitmapHeapSource {
             if let Some(placed) = &mut self.placed {
                 let Some((rowid, recheck)) = placed.next() else { return Ok(None) };
                 let Some((version, row)) = get_row_for_query(ex, &self.td, rowid)? else { continue };
+                crate::stat_counts::add(&self.reads, |c| &c.fetched);
                 return Ok(Some((rowid, version, row, recheck)));
             }
             let recheck = match self.current {
@@ -302,7 +313,10 @@ impl BitmapHeapSource {
                 }
             };
             match self.cursor.next_version(ex, &self.td, self.needed.as_deref())? {
-                Some((rowid, version, row)) => return Ok(Some((rowid, version, row, recheck))),
+                Some((rowid, version, row)) => {
+                    crate::stat_counts::add(&self.reads, |c| &c.fetched);
+                    return Ok(Some((rowid, version, row, recheck)));
+                }
                 None => self.current = None,
             }
         }
@@ -356,6 +370,7 @@ impl RowSource for BitmapHeapSource {
         if !self.locked {
             lock_scan_relation(ex, self.td.oid, &self.td.name)?;
             self.locked = true;
+            self.reads = crate::stat_counts::reads(ex, self.td.oid);
         }
         while let Some(row) = self.next_match(ex)? {
             if eval_opt_qual(ex, &self.filter, &row)? {
@@ -426,6 +441,7 @@ pub fn build_bitmap_heap_scan(n: &BitmapHeapScan, b: &mut BuildCtx) -> Result<Bo
         done: false,
         removed: 0,
         rechecked: 0,
+        reads: None,
         blocks: 0,
         block: None,
         rows_per_page,

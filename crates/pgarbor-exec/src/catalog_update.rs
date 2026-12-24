@@ -10,8 +10,8 @@ use pgarbor_catalog::builtin::system_rels::relid;
 use pgarbor_catalog::model::RelKind;
 use pgarbor_catalog::txn::CatalogTxn;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
-use pgarbor_plan::plan::{ModifyOp, ModifyTableNode};
-use pgarbor_sql::ir::BoundExpr;
+use pgarbor_plan::plan::{MergePlanActionKind, ModifyOp, ModifyTableNode, UpdateSpec};
+use pgarbor_sql::ir::{BoundExpr, MergeMatchKind};
 use pgarbor_types::Datum;
 
 use crate::build::BuildCtx;
@@ -20,9 +20,10 @@ use crate::modify::{push_version, returning_input};
 
 struct CatalogUpdateOp {
     input: Box<dyn RowSource>,
-    /// The columns that change, by position in the row, and their new values over the input row.
-    columns: Vec<(usize, Column)>,
-    values: Vec<BoundExpr>,
+    /// The UPDATE, or each `WHEN MATCHED` clause of a MERGE: the first whose condition holds applies.
+    arms: Vec<Arm>,
+    /// MERGE: the input slot that is NULL for a row without a source, and the slot of the target's OID.
+    merge: Option<(usize, usize)>,
     table: Oid,
     ncols: usize,
     returning: Vec<BoundExpr>,
@@ -31,6 +32,15 @@ struct CatalogUpdateOp {
     started: bool,
     affected: u64,
     queue: VecDeque<Row>,
+}
+
+/// What happens to a matched row.
+struct Arm {
+    condition: Option<BoundExpr>,
+    /// The columns that change, by position in the row, and their new values over the input row. Empty
+    /// for DO NOTHING.
+    columns: Vec<(usize, Column)>,
+    values: Vec<BoundExpr>,
 }
 
 /// A column that can be changed.
@@ -99,30 +109,50 @@ pub(crate) fn build(n: &ModifyTableNode, b: &mut BuildCtx) -> Result<Box<dyn Row
     }
     let catalog = table.oid;
     let unsupported = |what: &str| PgError::unimplemented("CAT-35", format!("{what} system catalog \"{}\"", table.name));
-    let update = match (n.op, n.update.as_ref()) {
-        (ModifyOp::Update, Some(update)) => update,
-        (ModifyOp::Insert, _) => return Err(unsupported("inserting into")),
-        (ModifyOp::Delete, _) => return Err(unsupported("deleting from")),
+    let arm = |condition: &Option<BoundExpr>, update: &UpdateSpec| -> Result<Arm> {
+        let (mut columns, mut values) = (Vec::new(), Vec::new());
+        for (attnum, value) in &update.assignments {
+            let slot = n.target.meta.columns.iter().position(|c| c.attnum == *attnum);
+            let name = slot.and_then(|i| n.target.meta.columns.get(i)).map_or("", |c| c.name.as_str());
+            let (Some(slot), Some(column)) = (slot, Column::of(catalog, name)) else {
+                return Err(unsupported(&format!("updating column \"{name}\" of")));
+            };
+            columns.push((slot, column));
+            values.push(value.clone());
+        }
+        Ok(Arm { condition: condition.clone(), columns, values })
+    };
+    let (arms, merge) = match (n.op, n.update.as_ref(), n.merge.as_ref()) {
+        (ModifyOp::Update, Some(update), _) => (vec![arm(&None, update)?], None),
+        (ModifyOp::Insert, ..) => return Err(unsupported("inserting into")),
+        (ModifyOp::Delete, ..) => return Err(unsupported("deleting from")),
+        (ModifyOp::Merge, _, Some(spec)) if n.returning.is_empty() => {
+            let mut arms = Vec::new();
+            for action in &spec.actions {
+                match (&action.kind, action.match_kind) {
+                    (MergePlanActionKind::Update(update), MergeMatchKind::Matched) => {
+                        arms.push(arm(&action.condition, update)?);
+                    }
+                    (MergePlanActionKind::DoNothing, MergeMatchKind::Matched) => {
+                        arms.push(Arm { condition: action.condition.clone(), columns: Vec::new(), values: Vec::new() });
+                    }
+                    (MergePlanActionKind::DoNothing, _) => {}
+                    _ => return Err(unsupported("merging into")),
+                }
+            }
+            let Some(Some(oid)) = spec.target_slots.first() else { return Err(unsupported("merging into")) };
+            (arms, Some((spec.source_marker_slot as usize, *oid as usize)))
+        }
         _ => return Err(unsupported("merging into")),
     };
-    let (mut columns, mut values) = (Vec::new(), Vec::new());
-    for (attnum, value) in &update.assignments {
-        let slot = n.target.meta.columns.iter().position(|c| c.attnum == *attnum);
-        let name = slot.and_then(|i| n.target.meta.columns.get(i)).map_or("", |c| c.name.as_str());
-        let (Some(slot), Some(column)) = (slot, Column::of(catalog, name)) else {
-            return Err(unsupported(&format!("updating column \"{name}\" of")));
-        };
-        columns.push((slot, column));
-        values.push(value.clone());
-    }
     // PG `ExecutorStart`: a plan that only EXPLAIN reads writes nothing.
     if !b.cx.se.options.explain_only {
         b.cx.txn.check_writable("UPDATE")?;
     }
     Ok(Box::new(CatalogUpdateOp {
         input: b.child(&n.input)?,
-        columns,
-        values,
+        arms,
+        merge,
         table: n.target.table.oid,
         ncols: n.target.table.ncols as usize,
         returning: n.returning.clone(),
@@ -142,29 +172,50 @@ impl CatalogUpdateOp {
         let mut changes = Vec::new();
         while let Some(input) = self.input.next(ex)? {
             ex.tick(&mut ticks)?;
-            let Some(Datum::Oid(oid)) = input.first() else {
+            let oid = match self.merge {
+                // A source row without a target row, or the other way round, is not matched.
+                Some((source, _)) if input.get(source).is_none_or(Datum::is_null) => continue,
+                Some((_, slot)) if input.get(slot).is_none_or(Datum::is_null) => continue,
+                Some((_, slot)) => input.get(slot),
+                None => input.first(),
+            };
+            let Some(&Datum::Oid(oid)) = oid else {
                 return Err(PgError::internal("catalog row without an OID"));
             };
-            let oid = *oid;
-            if !seen.insert(oid) {
+            let mut arm = None;
+            for (i, a) in self.arms.iter().enumerate() {
+                if crate::eval::eval_opt_qual(ex, &a.condition, &input)? {
+                    arm = Some((i, a));
+                    break;
+                }
+            }
+            let Some((arm, Arm { values, columns, .. })) = arm else { continue };
+            if columns.is_empty() {
                 continue;
             }
-            let values = crate::eval::eval_exprs(ex, &self.values, &input)?;
-            changes.push((oid, values, input));
+            // The first match of a row wins for an UPDATE; MERGE may not change one twice.
+            if !seen.insert(oid) {
+                if self.merge.is_some() {
+                    return Err(crate::modify::merge_twice());
+                }
+                continue;
+            }
+            let values = crate::eval::eval_exprs(ex, values, &input)?;
+            changes.push((oid, arm, values, input));
         }
-        let columns = &self.columns;
+        let arms = &self.arms;
         let (applied, _) = crate::ddl_driver::run_ddl(ex.cx, |ddl| {
             let mut applied = Vec::with_capacity(changes.len());
-            for (oid, values, _) in &changes {
+            for (oid, arm, values, _) in &changes {
                 let mut there = true;
-                for ((_, column), value) in columns.iter().zip(values) {
+                for ((_, column), value) in arms.iter().nth(*arm).into_iter().flat_map(|a| &a.columns).zip(values) {
                     there &= column.set(ddl, *oid, value)?;
                 }
                 applied.push(there);
             }
             Ok(applied)
         })?;
-        for ((_, values, input), _) in changes.into_iter().zip(applied).filter(|(_, applied)| *applied) {
+        for ((_, arm, values, input), _) in changes.into_iter().zip(applied).filter(|(_, applied)| *applied) {
             self.affected += 1;
             ex.cx.stmt.rows_modified += 1;
             if self.returning.is_empty() {
@@ -172,7 +223,7 @@ impl CatalogUpdateOp {
             }
             let old = input.get(..self.ncols).ok_or_else(|| PgError::internal("catalog row is too narrow"))?;
             let mut new = old.to_vec();
-            for ((slot, _), value) in self.columns.iter().zip(values) {
+            for ((slot, _), value) in self.arms.iter().nth(arm).into_iter().flat_map(|a| &a.columns).zip(values) {
                 if let Some(slot) = new.get_mut(*slot) {
                     *slot = value;
                 }

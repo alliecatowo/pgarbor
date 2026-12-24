@@ -353,10 +353,6 @@ fn bind_key_collation(b: &mut Binder, name: &ObjectName, ty: Option<TypeId>) -> 
             ));
         }
     }
-    // Rows are hashed by their bytes, which keeps equal strings apart under these collations.
-    if b.env.collation_info(oid).is_some_and(|c| !c.builtin && !c.deterministic) {
-        return Err(PgError::unimplemented("SQL-14", "nondeterministic collations in partition keys"));
-    }
     Ok(oid)
 }
 

@@ -124,9 +124,9 @@ impl ExprCtx {
     pub const fn having() -> ExprCtx {
         ExprCtx { aggs_ok: true, ..ExprCtx::base(ExprClause::Having) }
     }
-    /// `GROUP BY`.
+    /// `GROUP BY` (a set-returning grouping expression is expanded below the grouping).
     pub const fn group_by() -> ExprCtx {
-        ExprCtx::base(ExprClause::GroupBy)
+        ExprCtx { srf_ok: true, ..ExprCtx::base(ExprClause::GroupBy) }
     }
     /// `ORDER BY` / `DISTINCT ON` of a query (aggregates and windows allowed like the target list).
     pub const fn order_by() -> ExprCtx {
@@ -187,7 +187,9 @@ impl ExprCtx {
     }
     /// Window `PARTITION BY` / `ORDER BY` / frame offsets.
     pub const fn window_def(clause: ExprClause) -> ExprCtx {
-        ExprCtx { aggs_ok: true, ..ExprCtx::base(clause) }
+        // Keys of a window are target entries, so they may be sets; frame offsets may not.
+        let srf_ok = matches!(clause, ExprClause::PartitionBy | ExprClause::WindowOrderBy);
+        ExprCtx { aggs_ok: true, srf_ok, ..ExprCtx::base(clause) }
     }
     /// The context of an aggregate's argument: no nested aggregates. A window call still binds here,
     /// so that the aggregate can reject it with its own grouping error.
@@ -226,6 +228,10 @@ pub struct Binder<'a> {
     pub agg_depth: u32,
     /// Position of the last set-returning call bound so far (PG `p_last_srf`).
     pub last_srf_pos: Option<u32>,
+    /// `(CteFrame::scope, name)` of every WITH item referenced so far, in binding order.
+    pub cte_uses: Vec<(usize, String)>,
+    /// Length of `cte_uses` before the arguments of the aggregate call being bound.
+    pub agg_cte_mark: usize,
     /// `(owning scope index, position)` of every aggregate bound for an enclosing query level.
     pub outer_agg_pos: Vec<(usize, Option<u32>)>,
     /// Free-form per-statement cache: stored-expression rebinding results, view expansion guard
@@ -315,6 +321,8 @@ impl<'a> Binder<'a> {
             depth: 0,
             agg_depth: 0,
             last_srf_pos: None,
+            cte_uses: Vec::new(),
+            agg_cte_mark: 0,
             outer_agg_pos: Vec::new(),
             expanding_views: Vec::new(),
             expanding_policies: Vec::new(),

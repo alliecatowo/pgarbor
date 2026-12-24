@@ -14,6 +14,7 @@ fn run(doc: &str, path: &str) -> std::result::Result<Vec<String>, String> {
         Item::Json(Cow::Borrowed(&doc)),
         &Vars::default(),
         Zone { io: &io, use_tz: false, ctype: Default::default() },
+        crate::text::encoding::UTF8,
         false,
     )
     .map_err(|e| e.message)?;
@@ -133,7 +134,7 @@ fn lax_existence_checks_stop_at_the_first_item() {
         let vars = Vars::default();
         let io = IoConfig::default();
         let zone = Zone { io: &io, use_tz: false, ctype: Default::default() };
-        super::exec::execute_exists(&path, Item::owned(doc), &vars, zone, false).ok().map(|f| !f.items.is_empty())
+        super::exec::execute_exists(&path, Item::owned(doc), &vars, zone, crate::text::encoding::UTF8, false).ok().map(|f| !f.items.is_empty())
     };
     assert_eq!(exists(r#"[1, "x"]"#, "$[*].abs()"), Some(true));
     assert_eq!(exists(r#"[1, "x"]"#, "-$[*]"), Some(true));
@@ -158,7 +159,7 @@ fn method_precision_is_range_checked_when_the_path_runs() {
     let path = super::parse("$.time(12345678901)").expect("the scanner takes any unsigned integer");
     let zone = Zone { io: &io, use_tz: false, ctype: Default::default() };
     let doc = Item::owned(crate::json::Jsonb::String("12:34:56".into()));
-    let error = super::exec::execute(&path, doc, &Default::default(), zone, false).map(|_| ()).unwrap_err();
+    let error = super::exec::execute(&path, doc, &Default::default(), zone, crate::text::encoding::UTF8, false).map(|_| ()).unwrap_err();
     assert_eq!(error.message, "time precision of jsonpath item method .time() is out of range for type integer");
 }
 

@@ -24,9 +24,7 @@ pub static EMPTY_RELATIONS: &[EmptyRelation] = &[
     EmptyRelation(relid::PG_STAT_REPLICATION),
     EmptyRelation(relid::PG_STAT_REPLICATION_SLOTS),
     EmptyRelation(relid::PG_STAT_SUBSCRIPTION),
-    EmptyRelation(relid::PG_STAT_USER_FUNCTIONS),
     EmptyRelation(relid::PG_STAT_WAL_RECEIVER),
-    EmptyRelation(relid::PG_STAT_XACT_USER_FUNCTIONS),
     EmptyRelation(relid::PG_SUBSCRIPTION_REL),
 ];
 
@@ -54,8 +52,6 @@ pub static EMPTY_REASONS: &[(Oid, &str, &str)] = &[
     (relid::PG_STAT_REPLICATION, "pg_catalog.pg_stat_replication", "no replication connections exist"),
     (relid::PG_STAT_REPLICATION_SLOTS, "pg_catalog.pg_stat_replication_slots", "replication is unsupported"),
     (relid::PG_STAT_SUBSCRIPTION, "pg_catalog.pg_stat_subscription", "logical replication is unsupported"),
-    (relid::PG_STAT_USER_FUNCTIONS, "pg_catalog.pg_stat_user_functions", "function call statistics are not collected (track_functions = none)"),
     (relid::PG_STAT_WAL_RECEIVER, "pg_catalog.pg_stat_wal_receiver", "no WAL receiver"),
-    (relid::PG_STAT_XACT_USER_FUNCTIONS, "pg_catalog.pg_stat_xact_user_functions", "function call statistics are not collected"),
     (relid::PG_SUBSCRIPTION_REL, "pg_catalog.pg_subscription_rel", "logical replication is unsupported"),
 ];

@@ -254,6 +254,31 @@ pub struct TsDict {
     pub options: Option<String>,
 }
 
+/// `pg_ts_parser` row. PostgreSQL keeps no owner; only superusers may change one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TsParser {
+    pub oid: Oid,
+    pub name: String,
+    pub namespace: Oid,
+    pub start: Oid,
+    pub token: Oid,
+    pub end: Oid,
+    pub lextype: Oid,
+    /// 0 = the parser cannot make headlines.
+    pub headline: Oid,
+}
+
+/// `pg_ts_template` row; no owner, like a parser.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TsTemplate {
+    pub oid: Oid,
+    pub name: String,
+    pub namespace: Oid,
+    /// 0 = the template takes no options.
+    pub init: Oid,
+    pub lexize: Oid,
+}
+
 /// `pg_language` row. Languages made with CREATE LANGUAGE have their own OID; a builtin language
 /// that was renamed, re-owned or granted is stored as a full row under its builtin OID and replaces
 /// the compiled-in one (amendment `pgarbor-catalog-languages`).
@@ -452,6 +477,9 @@ pub enum ExtObject {
     PublicationRel(PublicationRel),
     PublicationSchema(PublicationSchema),
     Subscription(Subscription),
+    // Appended after Subscription (persisted encoding).
+    TsParser(TsParser),
+    TsTemplate(TsTemplate),
 }
 
 /// One `pg_publication` row (CREATE PUBLICATION). Membership is in [`PublicationRel`] and
@@ -549,6 +577,8 @@ impl ExtObject {
             ExtObject::Subscription(s) => s.oid,
             ExtObject::Statistic(s) => s.oid,
             ExtObject::TsDict(d) => d.oid,
+            ExtObject::TsParser(p) => p.oid,
+            ExtObject::TsTemplate(t) => t.oid,
             ExtObject::Language(l) => l.oid,
             ExtObject::Transform(t) => t.oid,
             ExtObject::AccessMethod(a) => a.oid,
@@ -589,6 +619,8 @@ impl ExtObject {
             ExtObject::TsConfig(_) => ObjClass::TsConfig,
             ExtObject::Statistic(_) => ObjClass::Statistic,
             ExtObject::TsDict(_) => ObjClass::TsDictionary,
+            ExtObject::TsParser(_) => ObjClass::TsParser,
+            ExtObject::TsTemplate(_) => ObjClass::TsTemplate,
             ExtObject::Language(_) => ObjClass::Language,
             ExtObject::Transform(_) => ObjClass::Transform,
             ExtObject::EventTrigger(_) => ObjClass::EventTrigger,

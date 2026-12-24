@@ -526,6 +526,10 @@ pub(crate) fn find_conflict_holding(
                 None => return Ok(None),
             },
             Probe::Done(found) => {
+                if let Some(conflict) = &found {
+                    let counter = crate::stat_counts::reads(ex, conflict.index);
+                    crate::stat_counts::found_by_probe(&counter);
+                }
                 if found.is_none() && !hold {
                     for key in probed {
                         ex.txn().release_key(&key)?;
@@ -659,6 +663,7 @@ fn probe_arbiters(
 ) -> Result<Probe> {
     let excluding = td.indexes.iter().any(|i| !i.exclusion.is_empty());
     for idx in td.indexes.iter().filter(|i| is_arbiter(i, arbiters)) {
+        crate::stat_counts::index_probe(ex, idx.oid, false);
         if idx.deferrable {
             return Err(PgError::new(
                 SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
@@ -968,6 +973,7 @@ mod tests {
                 missing: None,
                 storage: None,
             compression: None,
+            collation: 0,
             }],
             unfinished: Vec::new(),
             indexes: vec![IndexDesc {
@@ -996,6 +1002,7 @@ mod tests {
                 without_overlaps: false,
                 checks: Vec::new(),
                 rules: vec![pgarbor_catalog::index_am::KeyRule::Ordered],
+                key_options: Vec::new(),
                 returned: Vec::new(),
                 support: vec![None],
                 options: Vec::new(),

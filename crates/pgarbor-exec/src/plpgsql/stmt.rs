@@ -157,7 +157,7 @@ impl Interp {
     /// One declaration (PG `exec_stmt_block` variable initialization).
     fn declare(&mut self, cx: &mut ExecContext, d: &PlDecl, block_line: u32) -> Result<()> {
         match d {
-            PlDecl::Var { name, constant, ty, not_null, default, .. } => {
+            PlDecl::Var { name, constant, ty, collate, not_null, default, .. } => {
                 let tid = self.resolve_type(cx, ty)?;
                 // PG evaluates the default before the variable's name is in scope, so `x int := x + 1`
                 // does not see the variable itself.
@@ -169,6 +169,9 @@ impl Interp {
                 {
                     let mut vars = self.vars.borrow_mut();
                     vars[idx].not_null = *not_null;
+                    if let Some((schema, collation)) = collate {
+                        vars[idx].collation = cx.se.env.collation_oid(schema.as_deref(), collation)?;
+                    }
                 }
                 if let Some((v, t)) = init {
                     // A NOT NULL default that evaluates to NULL.

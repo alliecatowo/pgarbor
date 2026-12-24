@@ -134,6 +134,10 @@ impl KeyRange {
         (lo, hi)
     }
 
+    fn is_point(&self) -> bool {
+        matches!((&self.lo, &self.hi), (Bound::Included(a), Bound::Included(b)) if a == b)
+    }
+
     fn contains(&self, key: &[u8]) -> bool {
         let lo_ok = match &self.lo {
             Bound::Unbounded => true,
@@ -439,6 +443,25 @@ impl Inner {
         self.xacts.iter().filter(|(other, _)| **other != id).filter_map(|(other, x)| Some((*other, of(x)?.clone()))).collect()
     }
 
+    /// Whether a write of `key` by `writer` changes something `reader` read. A read of the one key saw
+    /// one version of the row: when another transaction has committed a newer one since the reader's
+    /// snapshot, the write replaces that one, which the reader never saw (PG locks the tuple version).
+    /// The conflict is then with the other transaction only. A range read stays a conflict, as PG
+    /// locks the pages or the relation for those.
+    fn read_replaced(&self, writer: TxnId, reader: &Xact, key: &[u8]) -> bool {
+        let mut holding = reader.reads.iter().filter(|r| r.contains(key)).peekable();
+        if holding.peek().is_none() {
+            return false;
+        }
+        holding.any(|r| !r.is_point())
+            || !self.xacts.iter().any(|(oid, x)| {
+                *oid != writer
+                    && x.status == Status::Committed
+                    && x.commit_lo >= reader.snap_seq
+                    && x.writes.contains(key)
+            })
+    }
+
     fn write(&mut self, id: TxnId, key: &[u8]) -> Result<()> {
         let (scope, snap) = match self.xacts.get(&id) {
             Some(x) => (x.scope, x.snap_seq),
@@ -449,7 +472,7 @@ impl Inner {
             .xacts
             .iter()
             .filter(|(oid, x)| {
-                **oid != id && x.scope == scope && x.read_concurrently_with(snap) && x.reads.iter().any(|r| r.contains(key))
+                **oid != id && x.scope == scope && x.read_concurrently_with(snap) && self.read_replaced(id, x, key)
             })
             .map(|(oid, _)| *oid)
             .collect();

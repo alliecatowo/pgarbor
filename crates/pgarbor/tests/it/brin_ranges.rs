@@ -9,6 +9,8 @@ use support::{execute, rows, session};
 /// A count from `count(*)` (int8) or a `brin_summarize_*` call (int4, `prorettype => 'int4'`).
 fn count(out: Vec<Vec<Datum>>) -> i64 {
     match out.first().and_then(|r| r.first()) {
+        // The summarize functions return `integer`, `count(*)` returns `bigint`.
+        Some(Datum::Int4(n)) => i64::from(*n),
         Some(Datum::Int8(n)) => *n,
         Some(Datum::Int4(n)) => i64::from(*n),
         other => panic!("not a count: {other:?}"),

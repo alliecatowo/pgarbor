@@ -492,7 +492,7 @@ impl<'a> Parser<'a> {
                     [] => return Err(self.syntax_here()),
                 };
                 self.env.collation_oid(schema, collation).map_err(|e| self.nopos(e))?;
-                collate = Some(names.join("."));
+                collate = Some((schema.map(str::to_owned), collation.clone()));
             }
             let mut not_null = false;
             let not_null_at = self.peek().map_or(self.eof_offset(), |t| t.start);
