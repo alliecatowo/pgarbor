@@ -509,7 +509,10 @@ fn pick<T: Clone>(all: &[T], slots: &[usize]) -> Vec<T> {
 fn kept_targets(exprs: &[BoundExpr], need: &[usize]) -> Vec<usize> {
     let mut kept = Slots::of(need);
     kept.add_all(exprs.iter().enumerate().filter(|(_, e)| e.contains_srf() || is_volatile(e)).map(|(i, _)| i));
-    kept.0
+    // The kept targets stay in their list order: a volatile one runs in that order, as PostgreSQL runs it.
+    let mut kept = kept.0;
+    kept.sort_unstable();
+    kept
 }
 
 /// `node` returns the targets `kept` now.
