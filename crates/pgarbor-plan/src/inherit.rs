@@ -254,7 +254,16 @@ fn note_tree(st: &mut PlannerState, snap: &CatalogSnapshot, table: Oid) -> Resul
 /// Whether the CHECK and NOT NULL constraints of a member say that it has no row for the query (PG
 /// `relation_excluded_by_constraints`).
 fn contradicts_constraints(st: &mut PlannerState, rel: &Relation, member: &Member) -> Result<bool> {
-    if st.ctx.options.constraint_exclusion == ConstraintExclusion::Off || member.quals.is_empty() {
+    if st.ctx.options.constraint_exclusion == ConstraintExclusion::Off {
+        return Ok(false);
+    }
+    excluded(st, rel, member.rt, &member.quals, false)
+}
+
+/// Whether `quals` on `rel` as range entry `rt` contradict each other or its constraints. With `bound`, the bound of a
+/// partition is one of them: PG looks at it for a partition the query names, not for one it reaches through its parent.
+pub(crate) fn excluded(st: &mut PlannerState, rel: &Relation, rt: u32, quals: &[BoundExpr], bound: bool) -> Result<bool> {
+    if quals.is_empty() {
         return Ok(false);
     }
     // A condition that may have another result when it is evaluated proves nothing.
@@ -267,7 +276,7 @@ fn contradicts_constraints(st: &mut PlannerState, rel: &Relation, member: &Membe
             _ => false,
         })
     };
-    let asked: Vec<BoundExpr> = member.quals.iter().filter(fixed).cloned().collect();
+    let asked: Vec<BoundExpr> = quals.iter().filter(fixed).cloned().collect();
     let env = st.ctx.env;
     if proof::refuted(env, &asked, &asked, true) {
         return Ok(true);
@@ -276,10 +285,13 @@ fn contradicts_constraints(st: &mut PlannerState, rel: &Relation, member: &Membe
     let checks = snap.constraints_of(rel.oid).into_iter().filter(|c| c.kind == ConstraintKind::Check && c.validated && c.enforced);
     let mut known = Vec::new();
     for check in checks.filter_map(|c| c.check.as_ref()) {
-        known.extend(key_expr(st, check, rel.oid, member.rt)?.map(split_conjuncts).unwrap_or_default());
+        known.extend(key_expr(st, check, rel.oid, rt)?.map(split_conjuncts).unwrap_or_default());
+    }
+    if bound && rel.partition_of.is_some() {
+        known.extend(prune::partition_qual(st, rel, rt)?);
     }
     known.retain(|q| fixed(&q));
-    Ok(proof::refuted(env, &member.quals, &known, false))
+    Ok(proof::refuted(env, &known, quals, false))
 }
 
 /// The scan of one member for `scan` of the table the query names.

@@ -52,7 +52,7 @@ use std::rc::Rc;
 use crate::prune;
 use crate::build;
 use crate::build_dml;
-use crate::context::{PlanContext, PlannerState};
+use crate::context::{ConstraintExclusion, PlanContext, PlannerState};
 use crate::cost;
 use crate::explain;
 use crate::explain_scan;
@@ -1141,6 +1141,18 @@ pub(crate) fn scan_conditions(st: &mut PlannerState, scan: &LogicalScan) -> Resu
     all.extend(quals.into_iter().filter(|q| !policies.iter().any(|p| p.qual == *q)));
     if let Some(never) = all.iter().find(|q| is_const_false(std::slice::from_ref(q))) {
         return Ok((Vec::new(), vec![never.clone()]));
+    }
+    // `constraint_exclusion = on` looks at every table, not only at the members of an inheritance tree.
+    if let ScanSource::Table { table, .. } = &scan.source {
+        let entry = (st.current_level(), scan.rt_index);
+        if st.ctx.options.constraint_exclusion == ConstraintExclusion::On && !st.is_inherit_scan(entry.0, entry.1) && !st.append_rels.contains_key(&entry) {
+            let env = st.ctx.env;
+            if let Some(rel) = env.snapshot().relation(table.oid) {
+                if crate::inherit::excluded(st, rel, scan.rt_index, &all, true)? {
+                    return Ok((Vec::new(), vec![BoundExpr::bool_const(false)]));
+                }
+            }
+        }
     }
     Ok((policies, all))
 }
