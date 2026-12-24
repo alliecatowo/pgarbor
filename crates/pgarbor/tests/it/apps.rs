@@ -69,3 +69,18 @@ fn a_function_puts_a_setting_back_to_its_default() {
     );
     assert_eq!(rows(&mut s, "SELECT f()"), [[Datum::Text("4MB \"$user\", public".into())]]);
 }
+
+/// The default collation of the builtin provider orders by code point, so a unique index answers a
+/// prefix search (PG `collate_is_c`).
+#[test]
+fn a_prefix_pattern_searches_an_index_in_the_builtin_default_collation() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE u (email text UNIQUE)");
+    execute(&mut s, "SET enable_seqscan = off");
+    execute(&mut s, "SET enable_bitmapscan = off");
+    for sql in ["email LIKE 'u12%'", "email ~ '^u12'"] {
+        let plan = rows(&mut s, &format!("EXPLAIN (COSTS OFF) SELECT * FROM u WHERE {sql}"));
+        assert!(plan.contains(&vec![Datum::Text("  Index Cond: ((email >= 'u12'::text) AND (email < 'u13'::text))".into())]), "{plan:?}");
+    }
+}
