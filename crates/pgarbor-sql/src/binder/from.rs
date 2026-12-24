@@ -840,8 +840,11 @@ fn bind_function_factor(
             };
             let col_name = b.ident(&d.name);
             let ty = types::resolve_data_type(b, dt, types::custom_type_pos(b, dt))?.id;
-            // PG `BuildDescForRelation` -> `CheckAttributeType`: a column of a pseudo-type is refused (no position).
-            if pgarbor_types::registry::type_info(b.env, ty.oid)?.is_pseudo() {
+            // PG `addRangeTableEntryForFunction` -> `CheckAttributeNamesTypes(CHKATYPE_ANYRECORD)`: a column
+            // of a pseudo-type is refused (no position), except `record` and `record[]`, whose values
+            // carry their own structure at run time.
+            let anon_record = matches!(ty.oid, pgarbor_types::oids::RECORD | pgarbor_types::oids::RECORD_ARRAY);
+            if !anon_record && pgarbor_types::registry::type_info(b.env, ty.oid)?.is_pseudo() {
                 let shown = b.type_name(ty);
                 return Err(pgarbor_catalog::errors::column_has_pseudo_type(&col_name, &shown));
             }
