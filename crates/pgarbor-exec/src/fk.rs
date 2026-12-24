@@ -50,7 +50,7 @@ use pgarbor_catalog::model::{ConstraintKind, FkAction, FkMatch, IndexMethod, Rel
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
-use pgarbor_types::cast::{find_cast, CastContext};
+use pgarbor_types::cast::{find_cast, CastContext, CastPathway};
 use pgarbor_types::compare::{not_distinct, sql_eq};
 use pgarbor_types::context::TypeEnv;
 use pgarbor_types::keycodec;
@@ -93,8 +93,14 @@ pub fn queue_events(ex: &mut Executor, td: &TableDesc, rowid: u64, old: Option<&
             // The check of the INSERT does nothing for a row version that is no longer there, so this one must run also
             // if the key is the same.
             let ours = ex.rt.versions.ended_ours(td.oid, &*ex.cx.txn);
-            if !ours && !needs_new_parent(&ex.cx.se.env, td, fk, old, new)? {
-                continue;
+            if !ours {
+                let changed = match changed_through_casts(ex, td, fk, old, new)? {
+                    Some(changed) => changed,
+                    None => needs_new_parent(&ex.cx.se.env, td, fk, old, new)?,
+                };
+                if !changed {
+                    continue;
+                }
             }
         }
         ex.cx.stmt.after.push(AfterEvent::FkCheck { fk: fk.oid, table: td.oid, rowid, update: old.is_some() });
@@ -604,6 +610,60 @@ fn needs_new_parent(env: &dyn TypeEnv, td: &TableDesc, fk: &FkDesc, old: &[Datum
     };
     let (was, is) = (col_val(old, *period)?, col_val(new, *period)?);
     Ok(cols_changed(env, td, equal, old, new)? || was.is_null() || is.is_null() || !period::contained_by(env, &is, &was)?)
+}
+
+/// `needs_new_parent` for a key with a column that a cast function takes to the type the constraint compares (PG
+/// `ri_CompareWithCast`): the old and the new value are cast and compared, by a role that may execute the cast.
+/// `None` for every other key.
+fn changed_through_casts(ex: &mut Executor, td: &TableDesc, fk: &FkDesc, old: &[Datum], new: &[Datum]) -> Result<Option<bool>> {
+    if fk.period {
+        return Ok(None);
+    }
+    let fk_types = col_types(td, &fk.cols)?;
+    let snapshot = ex.cx.se.env.snapshot();
+    let Some(ops) = snapshot.constraint(fk.oid).and_then(|c| c.fk.as_ref()).map(|f| f.pf_eq_ops.clone()) else {
+        return Ok(None);
+    };
+    let mut casts = Vec::with_capacity(fk_types.len());
+    for (from, op) in fk_types.iter().zip(ops) {
+        let to = ex.cx.se.env.operator_info(op).map(|op| op.right);
+        casts.push(match to {
+            Some(to) => match find_cast(&ex.cx.se.env, from.oid, to, CastContext::Implicit)? {
+                Some(CastPathway::Func(function)) => Some((function, TypeId::of(to))),
+                _ => None,
+            },
+            None => None,
+        });
+    }
+    if casts.iter().all(Option::is_none) {
+        return Ok(None);
+    }
+    // A key with a NULL is checked (or, MATCH FULL, refused) without calling anything.
+    if key_vals(new, &fk.cols)?.iter().any(Datum::is_null) {
+        return Ok(Some(true));
+    }
+    for ((attnum, from), cast) in fk.cols.iter().zip(&fk_types).zip(casts) {
+        let (was, is) = (col_val(old, *attnum)?, col_val(new, *attnum)?);
+        if was.is_null() {
+            return Ok(Some(true));
+        }
+        let equal = match cast {
+            Some((function, to)) => {
+                match ex.cx.se.env.snapshot().function(function) {
+                    Some(f) => crate::perm::require_function_privilege(&ex.cx.se, f)?,
+                    None => crate::perm::require_builtin_privilege(&ex.cx.se, function)?,
+                }
+                let is = crate::eval_cast::cast_value(ex.cx, is, *from, to, CastContext::Implicit)?;
+                let was = crate::eval_cast::cast_value(ex.cx, was, *from, to, CastContext::Implicit)?;
+                !is.is_null() && not_distinct(&ex.cx.se.env, to, &was, &is)?
+            }
+            None => not_distinct(&ex.cx.se.env, *from, &was, &is)?,
+        };
+        if !equal {
+            return Ok(Some(true));
+        }
+    }
+    Ok(Some(false))
 }
 
 /// `key` matches the row's values of `attnums`: the last one overlaps, the others are equal. The row's

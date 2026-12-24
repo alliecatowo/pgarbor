@@ -37,3 +37,24 @@ fn an_index_answers_min_and_max_with_conditions() {
     let plan = lines(&mut s, "EXPLAIN (COSTS OFF) SELECT min(a) FROM t");
     assert_eq!(plan[0], "Aggregate", "{plan:?}");
 }
+
+/// PostgreSQL 18.7: the predicate of a partial index guarantees the test, a constant is looked up like a column, and the
+/// keys above name the init plan.
+#[test]
+fn lookups_over_a_partial_index_and_of_a_constant() {
+    let db = pgarbor::Database::in_memory().unwrap();
+    let mut s = db.session("main", pgarbor::SessionOptions::default()).unwrap();
+    s.simple_query("CREATE TABLE pm (f1 int, f2 int)").unwrap();
+    s.simple_query("CREATE INDEX pmi ON pm (f1) WHERE f1 IS NOT NULL").unwrap();
+    s.simple_query("INSERT INTO pm SELECT i, i FROM generate_series(1, 1000) i").unwrap();
+    s.simple_query("ANALYZE pm").unwrap();
+    let mut plan = |sql: &str| {
+        let out = s.simple_query(&format!("EXPLAIN (COSTS OFF) {sql}")).unwrap();
+        let pgarbor::StatementResult::Rows { rows, .. } = &out[0].result else { panic!("expected rows") };
+        rows.iter().map(|row| format!("{:?}", row[0])).collect::<Vec<_>>().join("\n")
+    };
+    let max = plan("SELECT max(f1) FROM pm ORDER BY max(f1) + 1");
+    assert!(max.contains("Sort Key: (((InitPlan 1).col1 + 1))") && !max.contains("Index Cond"), "{max}");
+    let constant = plan("SELECT max(100) FROM pm");
+    assert!(constant.contains("One-Time Filter: (100 IS NOT NULL)") && constant.contains("Seq Scan on pm"), "{constant}");
+}

@@ -1,6 +1,7 @@
 //! One test binary for this crate: each linked binary costs about 60 MB. Add new tests as a module here.
 
 mod group_key_unique_index;
+mod sorted_group_key_text;
 #[path = "../support/mod.rs"]
 mod support;
 mod rescanned_functions;
@@ -20,6 +21,8 @@ mod subscription_stats_reset;
 mod indeterminate_collation_hashing;
 mod infinite_series_estimate;
 mod review_187;
+mod composite_sort_with_cast;
+mod foreign_key_cast_rights;
 mod inherited_update_result;
 mod update_multiexpr_output;
 mod old_opclass_keys;
@@ -143,6 +146,7 @@ mod enum_uncommitted_label;
 mod event_trigger_commands;
 mod group_by_row;
 mod group_key_sequence;
+mod having_over_group_keys;
 mod hash_record_array;
 mod inheritance_not_null;
 mod large_objects;
@@ -409,3 +413,4 @@ mod constraint_exclusion_direct;
 mod partitionwise_computed_columns;
 mod removed_join_contradiction;
 mod session_start_beside_ddl;
+mod embed_query_after_create;
