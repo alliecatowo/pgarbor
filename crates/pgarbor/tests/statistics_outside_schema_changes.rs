@@ -184,3 +184,30 @@ fn vacuum_leaves_datfrozenxid_to_a_later_run_while_the_schema_is_locked() {
     execute(a, "VACUUM (FREEZE)");
     same(a, MOVED, "SELECT true");
 }
+
+const BOTH: &str = "SELECT reltuples::int8, (SELECT count(*) FROM pg_stats WHERE tablename = 'y')
+    FROM pg_class WHERE relname = 'y'";
+
+/// PostgreSQL 18.7: the command waits for the ANALYZE, which keeps its column statistics.
+#[test]
+fn a_command_that_waited_for_an_analyze_changes_what_it_committed() {
+    for (command, expected) in [
+        ("CREATE INDEX ON y(a)", "SELECT 1000::int8, 2::int8"),
+        ("ALTER TABLE y ADD PRIMARY KEY (a)", "SELECT 1000::int8, 2::int8"),
+        ("TRUNCATE y", "SELECT -1::int8, 2::int8"),
+    ] {
+        let db = Database::in_memory().unwrap();
+        let mut a = session(&db, "main");
+        execute(&mut a, "CREATE TABLE y(a int, b int)");
+        execute(&mut a, "INSERT INTO y SELECT g, g % 5 FROM generate_series(1, 1000) g");
+        execute(&mut a, "BEGIN");
+        execute(&mut a, "ANALYZE y");
+        std::thread::scope(|scope| {
+            let waits = scope.spawn(|| execute(&mut session(&db, "main"), command));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            execute(&mut a, "COMMIT");
+            waits.join().unwrap();
+        });
+        same(&mut a, BOTH, expected);
+    }
+}

@@ -12,6 +12,7 @@ use pgarbor_types::context::TypeEnv;
 use pgarbor_types::physical::value_size;
 use pgarbor_types::Datum;
 
+use super::store::{change, latest};
 use super::{index_stats, own_rows, slot, vacuum_relation, Scope, VacuumWork};
 use crate::context::ExecContext;
 use crate::heap_space;
@@ -119,17 +120,6 @@ fn forget_table_size(stats: &mut RelationStats) {
     stats.counted_at = None;
 }
 
-/// Change the recorded sizes of `table`. The catalog is written only when they differ.
-fn change(cx: &mut ExecContext, table: Oid, f: impl FnOnce(&mut RelationStats)) -> Result<()> {
-    let old = cx.se.env.snapshot().relation_stats(table).map_or_else(|| RelationStats::new(table), |s| (**s).clone());
-    let mut new = old.clone();
-    f(&mut new);
-    if new == old {
-        return Ok(());
-    }
-    super::store::store(cx, table, |s| *s = new)
-}
-
 /// Indexes of `table` were built. The table's own estimates are written too, unless autovacuum leaves
 /// it alone ([`super::heap_count`]).
 pub(crate) fn record_builds(cx: &mut ExecContext, table: Oid, built: &[BuiltIndex], origin: Origin) -> Result<()> {
@@ -206,14 +196,16 @@ pub(super) fn as_rebuilt(td: &TableDesc, heap_pages: u32, indexes: &mut [IndexSt
 pub(crate) fn before_truncate(cx: &mut ExecContext, tables: &[Oid]) -> Result<()> {
     let snap = cx.se.env.snapshot().clone();
     for &table in tables {
-        if let Some(toast) = snap.relation(table).and_then(|r| r.toast.as_ref()).filter(|t| snap.relation_stats(t.table).is_some()) {
-            change(cx, toast.table, |s| {
-                forget_table_size(s);
-                put_index(s, toast.index, 0, -1.0);
-            })?;
+        if let Some(toast) = snap.relation(table).and_then(|r| r.toast.as_ref()) {
+            if latest(cx, toast.table)?.is_some() {
+                change(cx, toast.table, |s| {
+                    forget_table_size(s);
+                    put_index(s, toast.index, 0, -1.0);
+                })?;
+            }
         }
         let storage = snap.relation(table).is_some_and(|r| r.kind == RelKind::Table);
-        if !storage || (snap.relation_stats(table).is_none() && snap.indexes_of(table).is_empty()) {
+        if !storage || (snap.indexes_of(table).is_empty() && latest(cx, table)?.is_none()) {
             continue;
         }
         let empty: Vec<BuiltIndex> = snap

@@ -11,7 +11,7 @@ use crate::context::ExecContext;
 use crate::ddl_driver::LatestCatalog;
 
 /// The statistics of `table` as committed now, with what this transaction wrote.
-fn latest(cx: &ExecContext, table: Oid) -> Result<Option<Arc<RelationStats>>> {
+pub(crate) fn latest(cx: &ExecContext, table: Oid) -> Result<Option<Arc<RelationStats>>> {
     stats::read_stats(&LatestCatalog { txn: &*cx.txn }, table)
 }
 
@@ -24,10 +24,21 @@ pub(crate) fn moved_on(cx: &ExecContext, table: Oid) -> Result<bool> {
 
 /// Change the statistics of `table`, creating the row when there is none.
 pub(crate) fn store(cx: &mut ExecContext, table: Oid, f: impl FnOnce(&mut RelationStats)) -> Result<()> {
+    write(cx, table, true, f)
+}
+
+/// [`store`] that creates no row for a change which leaves a new one as it was.
+pub(crate) fn change(cx: &mut ExecContext, table: Oid, f: impl FnOnce(&mut RelationStats)) -> Result<()> {
+    write(cx, table, false, f)
+}
+
+/// `f` is applied to the latest row, never to the one of the statement's snapshot: the table may have been
+/// analyzed while the statement waited for its lock, which does not start it again.
+fn write(cx: &mut ExecContext, table: Oid, create: bool, f: impl FnOnce(&mut RelationStats)) -> Result<()> {
     let old = latest(cx, table)?;
     let mut new = old.as_deref().cloned().unwrap_or_else(|| RelationStats::new(table));
     f(&mut new);
-    if old.as_deref() == Some(&new) {
+    if old.as_deref() == Some(&new) || (!create && old.is_none() && new == RelationStats::new(table)) {
         return Ok(());
     }
     let bytes = codec::encode_object(&CatalogObject::Stats(Arc::new(new.clone())))?;
