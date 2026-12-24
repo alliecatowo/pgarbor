@@ -253,6 +253,20 @@ pub(crate) fn mask_escapes(sql: &str) -> Option<String> {
     (out != b).then(|| String::from_utf8(out).ok()).flatten()
 }
 
+/// The `escape_string_warning` warnings of one plain `'...'` literal (PG `check_string_escape_warning`), as a
+/// PL/pgSQL body's lexer raises them: each is raised at the literal's start. Positions are not set.
+pub(crate) fn plain_literal_warnings(literal: &str) -> Vec<PgError> {
+    let mut warnings = Vec::new();
+    // A literal that is not a plain one is not scanned here: the caller passes token text only.
+    if literal.starts_with('\'') {
+        let _ = mask(literal, &SourceMap::new(literal), true, &mut warnings);
+    }
+    warnings.into_iter().map(|mut w| {
+        w.position = None;
+        w
+    }).collect()
+}
+
 fn warning(escaped: Option<u8>, position: u32) -> PgError {
     let (message, hint) = match escaped {
         Some(b'\'') => (

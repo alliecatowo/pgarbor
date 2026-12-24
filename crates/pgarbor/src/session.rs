@@ -261,6 +261,11 @@ impl Session {
         self.shutdown();
     }
 
+    /// Give up a session that has run nothing for a client, leaving the temporary objects it found.
+    pub(crate) fn abandon(&mut self) {
+        self.closed = true;
+    }
+
     pub(crate) fn shutdown(&mut self) {
         stack::deep(|| self.shutdown_deep())
     }
@@ -280,7 +285,7 @@ impl Session {
         self.handle.shared().interrupts.begin_exit();
         // Session end cannot report an error; what stays behind is removed by the next session
         // that gets this backend id.
-        let _ = self.remove_temp_objects();
+        let _ = self.remove_temp_objects(true);
         self.db.inner.notify.unregister(self.pid());
         // Plans are trees: drop them here, not with the fields on the caller's stack.
         self.prepared.clear();

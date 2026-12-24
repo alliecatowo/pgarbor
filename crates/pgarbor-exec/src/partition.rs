@@ -188,8 +188,9 @@ pub fn key_values(ex: &mut Executor, keyrel: Oid, row_rel: Oid, row: &[Datum]) -
 
 /// Lock the partitions of `table`, which is locked, that can hold a row with `values` in the columns
 /// `attnums`, and return the leaves among them: what PG's pruning leaves of the query of a foreign key. Each
-/// table is locked before it is described. A level whose partition key takes more than those columns, or
-/// that has a partition being detached, keeps all its partitions.
+/// table is locked before it is described. A level whose partition key takes more than those columns keeps
+/// all its partitions. A partition whose detach is pending is neither locked nor returned: these queries use
+/// a new snapshot (PG `find_inheritance_children_extended` omits it), whatever the transaction reads.
 pub(crate) fn lock_for_key(ex: &mut Executor, table: Oid, attnums: &[i16], values: &[Datum], mode: LockMode) -> Result<Vec<Oid>> {
     if relation(&*ex.cx, table)?.kind != RelKind::PartitionedTable {
         return Ok(vec![table]);
@@ -198,7 +199,7 @@ pub(crate) fn lock_for_key(ex: &mut Executor, table: Oid, attnums: &[i16], value
     let info = part_info(&*ex.cx, table)?;
     let items = key_items(&*ex.cx, table, table)?;
     let given = |item: &KeyItem| matches!(item, KeyItem::Slot(s) if attnums.iter().any(|a| *a as usize == s + 1));
-    let children = if info.leaving.is_none() && items.iter().all(given) {
+    let children = if items.iter().all(given) {
         let mut row = vec![Datum::Null; td.cols.len()];
         for (attnum, value) in attnums.iter().zip(values) {
             set_column(&mut row, *attnum, value.clone())?;
@@ -206,7 +207,10 @@ pub(crate) fn lock_for_key(ex: &mut Executor, table: Oid, attnums: &[i16], value
         let key = key_values(ex, table, table, &row)?;
         find_partition(ex, &info, &key, false)?.into_iter().collect()
     } else {
-        ex.cx.se.env.snapshot().inheritance_children(table)
+        let snap = ex.cx.se.env.snapshot();
+        let mut all = snap.inheritance_children(table);
+        all.retain(|c| snap.relation(*c).is_some_and(|r| !r.detach_pending));
+        all
     };
     let mut leaves = Vec::new();
     for child in children {

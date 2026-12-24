@@ -35,6 +35,7 @@ use std::cell::{Cell, RefCell};
 
 use pgarbor_branches::{BranchRef, POSTGRES_DATABASE_OID};
 use pgarbor_catalog::acl::RoleGraph;
+use pgarbor_catalog::search_path::temp_namespace_oid;
 use pgarbor_catalog::{persist, CatalogSnapshot};
 use pgarbor_catalog::{Database as CatDatabase, Role as CatRole};
 use pgarbor_common::{BranchId, Oid, PgError, Result, Severity, SqlState};
@@ -237,20 +238,40 @@ fn attach(db: &Database, branch: &BranchRef, mut opts: SessionOptions, login: Lo
         internal,
         autovacuum: matches!(login, Login::Autovacuum),
     };
-    let handle = engine.attach_session(&request).map_err(fatal)?;
+    // Numbers whose temporary objects a dead process left, when they cannot be dropped at once.
+    let mut avoid = Vec::new();
+    loop {
+        let handle = engine.attach_session_avoiding(&request, &avoid).map_err(fatal)?;
 
-    if let (false, Some(autovacuum)) = (internal, &db.autovacuum) {
-        autovacuum.start(db);
-    }
+        if let (false, Some(autovacuum)) = (internal, &db.autovacuum) {
+            autovacuum.start(db);
+        }
 
-    // 6: notification mailbox; undone if the rest of the connection setup fails.
-    let pid = handle.id().0;
-    db.inner.notify.register(pid, (branch_id, database.oid), None);
-    match build_session(db, handle, opts, &snapshot, &role, &database) {
-        Ok(session) => Ok(session),
-        Err(e) => {
-            db.inner.notify.unregister(pid);
-            Err(e)
+        // 6: notification mailbox; undone if the rest of the connection setup fails.
+        let pid = handle.id().0;
+        db.inner.notify.register(pid, (branch_id, database.oid), None);
+        let number = handle.shared().number;
+        let built = build_session(db, handle, opts.clone(), &snapshot, &role, &database).and_then(|mut session| {
+            // PG leaves them for the first temporary object; here the session would see them. It
+            // waits for a schema change only when no other number is free.
+            let removed = session.remove_temp_objects(avoid.contains(&number))?;
+            Ok((session, removed))
+        });
+        match built {
+            Ok((session, true)) => return Ok(session),
+            Ok((mut session, false)) => {
+                let catalog = session.committed_catalog().map_err(fatal)?;
+                let limit = i32::try_from(engine.options().max_sessions).unwrap_or(i32::MAX);
+                let left = |n: &i32| catalog.namespace(temp_namespace_oid(*n)).is_some();
+                avoid = (0..limit).filter(left).chain([number]).collect();
+                // Closing must not wait for the lock either: the objects are not this session's.
+                session.abandon();
+                db.inner.notify.unregister(pid);
+            }
+            Err(e) => {
+                db.inner.notify.unregister(pid);
+                return Err(e);
+            }
         }
     }
 }
@@ -314,8 +335,6 @@ fn build_session(
         notices_sent: 0,
         copied: false,
     };
-    // Temporary objects a dead process left under this backend id.
-    session.remove_temp_objects()?;
     Ok(session)
 }
 

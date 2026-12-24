@@ -5,6 +5,7 @@
 //! Names are resolved against the routine and its declarations while the body is read ([`super::compile`]),
 //! and each check is made where PostgreSQL makes it, so the first error of a body is PostgreSQL's.
 use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 
 use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{PgError, SqlState};
@@ -14,6 +15,7 @@ use super::ast::*;
 use super::compile::{self, LabelKind, Namespace, ResultShape, Routine, VarType, Variable};
 use super::errcodes;
 use super::lex::{tokenize_with, Tok, TokKind};
+use crate::legacy_strings;
 
 /// A compile error with the byte offset (in the body) it refers to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,6 +85,11 @@ struct LoopVariable {
 struct Parser<'a> {
     /// Warnings the body raised (PG `plpgsql.extra_warnings`), in the order they arose.
     warnings: Vec<PlParseError>,
+    /// `escape_string_warning` warnings of plain literals by token index, when the body is validated under
+    /// `standard_conforming_strings = off` (PG's scanner raises them as it lexes the body).
+    lex_marks: HashMap<usize, Vec<PgError>>,
+    /// Tokens of SQL expressions: PG checks each expression by lexing it again, so its warnings come twice.
+    dup_tokens: HashSet<usize>,
     src: &'a str,
     toks: Vec<Tok>,
     pos: usize,
@@ -95,6 +102,21 @@ struct Parser<'a> {
     /// The line of the declaration or statement PG recorded last, which an error names as `near line N` (PG
     /// `plpgsql_latest_lineno`). It records most statements when they are complete.
     line_read: u32,
+}
+
+/// The `escape_string_warning` warnings of each plain literal token of a body, by token index.
+fn escape_marks(src: &str, toks: &[Tok]) -> HashMap<usize, Vec<PgError>> {
+    let mut marks = HashMap::new();
+    for (idx, t) in toks.iter().enumerate() {
+        if t.kind != TokKind::Str {
+            continue;
+        }
+        let ws = src.get(t.start..t.end).map(legacy_strings::plain_literal_warnings).unwrap_or_default();
+        if !ws.is_empty() {
+            marks.insert(idx, ws);
+        }
+    }
+    marks
 }
 
 /// Compile the body of a routine.
@@ -110,8 +132,11 @@ pub fn compile_body(src: &str, cx: &Compile<'_>) -> std::result::Result<PlFuncti
             ns.alias(name, idx);
         }
     }
+    let lex_marks = if cx.check_syntax && !cx.env.standard_strings() { escape_marks(src, &toks) } else { HashMap::new() };
     let mut p = Parser {
         warnings: Vec::new(),
+        lex_marks,
+        dup_tokens: HashSet::new(),
         src,
         toks,
         pos: 0,
@@ -122,7 +147,10 @@ pub fn compile_body(src: &str, cx: &Compile<'_>) -> std::result::Result<PlFuncti
         at_end: Cell::new(false),
         line_read: 1,
     };
-    let parsed = p.parse_function().map_err(|e| PlParseError { line: p.line_read, ..e });
+    let mut parsed = p.parse_function().map_err(|e| PlParseError { line: p.line_read, ..e });
+    if let Ok(f) = parsed.as_mut() {
+        f.warnings = p.in_token_order(std::mem::take(&mut f.warnings));
+    }
     match lexical {
         // PG scans as it parses, so it meets the bad token only when nothing before it is wrong.
         Some((error, offset)) if parsed.is_ok() || p.at_end.get() => Err(perr(error, Some(offset))),
@@ -639,7 +667,27 @@ impl<'a> Parser<'a> {
     /// Read SQL text up to one of `until` (operators or words) at paren depth 0. Returns the fragment and
     /// the terminator token (consumed). `expected` names the terminator in errors.
     fn read_expr(&mut self, until: &[&str], expected: &str) -> PResult<(PlSql, Tok)> {
-        self.read_construct(until, expected, true)
+        let start = self.pos;
+        let read = self.read_construct(until, expected, true)?;
+        if self.check_syntax {
+            self.dup_tokens.extend(start..self.pos);
+        }
+        Ok(read)
+    }
+
+    /// The lexer's warnings (see `lex_marks`) with the other warnings, in token order: a token's lexer
+    /// warnings come before the warnings that follow it, and an expression's come a second time.
+    fn in_token_order(&self, rest: Vec<PlParseError>) -> Vec<PlParseError> {
+        let mut out = Vec::with_capacity(rest.len());
+        for (idx, tok) in self.toks.iter().enumerate() {
+            let Some(ws) = self.lex_marks.get(&idx) else { continue };
+            for _ in 0..(if self.dup_tokens.contains(&idx) { 2 } else { 1 }) {
+                out.extend(ws.iter().map(|w| PlParseError { error: w.clone(), offset: Some(tok.start), line: tok.line }));
+            }
+        }
+        out.extend(rest);
+        out.sort_by_key(|w| w.offset);
+        out
     }
 
     fn read_construct(&mut self, until: &[&str], expected: &str, is_expr: bool) -> PResult<(PlSql, Tok)> {

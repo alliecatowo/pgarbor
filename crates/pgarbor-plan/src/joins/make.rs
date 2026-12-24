@@ -195,6 +195,7 @@ impl Search {
                     grouping_sets: None,
                     rollups: Vec::new(),
                     dependent: Vec::new(),
+                    key_order: Vec::new(),
                     expected_groups: vec![path.rows],
                     having: None,
                 };
