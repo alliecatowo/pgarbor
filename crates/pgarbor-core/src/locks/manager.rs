@@ -75,6 +75,7 @@ const POLL: Duration = Duration::from_millis(100);
 #[derive(Debug, Default)]
 pub struct LockManager {
     pub(crate) table: Mutex<LockTable>,
+    pub(crate) yielding: crate::autovacuum::Yielding,
 }
 
 fn unix_ms() -> u64 {
@@ -481,7 +482,7 @@ impl LockManager {
                     drop(guard);
                     deadlock_checked = true;
                     match self.deadlock_check(sid, tag, slot) {
-                        Ok(DeadlockOutcome::Clear) => {}
+                        Ok(DeadlockOutcome::Clear) => self.cancel_yielding(sid),
                         Ok(DeadlockOutcome::Granted) => return Ok(AcquireResult::Acquired { newly: true }),
                         Ok(DeadlockOutcome::Victim(e)) => return Err(e),
                         Err(e) => {

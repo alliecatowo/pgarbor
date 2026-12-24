@@ -200,6 +200,10 @@ pub struct SessionShared {
     pub authenticated_role: Oid,
     /// `SessionRequest::internal`.
     pub internal: bool,
+    /// `SessionRequest::autovacuum`.
+    pub autovacuum: bool,
+    /// What an autovacuum worker is doing, which `pg_stat_activity` shows as its query.
+    pub autovacuum_task: Mutex<String>,
     pub application_name: Mutex<String>,
     pub client_addr: Option<String>,
     pub client_port: Option<i32>,
@@ -268,6 +272,8 @@ impl SessionShared {
             user: String::new(),
             authenticated_role: 0,
             internal: true,
+            autovacuum: false,
+            autovacuum_task: Mutex::default(),
             application_name: Mutex::new(String::new()),
             client_addr: None,
             client_port: None,
@@ -409,7 +415,7 @@ impl SessionRegistry {
         }
         // `closed` stays locked until the session is listed, so a drop or copy either sees it or blocks it.
         let mut sessions = self.sessions.write().unwrap_or_else(|e| e.into_inner());
-        if sessions.len() >= max_sessions {
+        if !req.autovacuum && sessions.values().filter(|s| !s.autovacuum).count() >= max_sessions {
             return Err(PgError::new(SqlState::TOO_MANY_CONNECTIONS, "sorry, too many clients already")
                 .with_severity(Severity::Fatal));
         }
@@ -444,6 +450,8 @@ impl SessionRegistry {
             user: req.user.clone(),
             authenticated_role: req.authenticated_role,
             internal: req.internal,
+            autovacuum: req.autovacuum,
+            autovacuum_task: Mutex::default(),
             application_name: Mutex::new(req.application_name.clone()),
             client_addr: req.client_addr.clone(),
             client_port: req.client_port,
@@ -472,10 +480,10 @@ impl SessionRegistry {
         Ok(shared)
     }
 
-    /// Remove a session; returns whether it was registered.
     /// Admit no new session to `database` of `branch` until `reopen(owner)`, and return the
     /// sessions connected to it other than `except`.
     pub(crate) fn close_database(&self, owner: TxnId, branch: BranchId, database: Oid, except: SessionId) -> Vec<Arc<SessionShared>> {
+        self.stop_autovacuum(&branch, Some(database));
         let mut closed = self.closed.lock().unwrap_or_else(|e| e.into_inner());
         closed.push((owner, branch, database));
         let mut others = self.on_branch(&branch, Some(except));
@@ -502,6 +510,7 @@ impl SessionRegistry {
         }
     }
 
+    /// Remove a session; returns whether it was registered.
     pub fn unregister(&self, id: SessionId) -> Result<bool> {
         let mut sessions = self.sessions.write().unwrap_or_else(|e| e.into_inner());
         Ok(sessions.remove(&id).is_some())

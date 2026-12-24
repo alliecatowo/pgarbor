@@ -255,6 +255,9 @@ impl Engine {
     pub fn branches(&self) -> &BranchManager {
         &self.branches
     }
+    pub fn stats(&self) -> &pgarbor_common::relstats::StatsStore {
+        &self.stats
+    }
     pub fn locks(&self) -> &LockManager {
         &self.locks
     }
@@ -433,6 +436,7 @@ impl Engine {
 
     /// Other sessions on `rec`'s branch that are not already terminating.
     fn live_sessions_on(&self, rec: &BranchRecord, admin: &BranchAdminOptions) -> Vec<Arc<SessionShared>> {
+        self.sessions.stop_autovacuum(&rec.id, None);
         self.sessions
             .on_branch(&rec.id, admin.caller)
             .into_iter()
@@ -615,6 +619,7 @@ mod tests {
             server_port: None,
             cancel_key_len: 4,
             internal: false,
+            autovacuum: false,
         };
         let session = e.attach_session(&req).unwrap();
         let params = SequenceParams {

@@ -676,6 +676,7 @@ impl Txn {
     }
 
     fn other_database_sessions(&self, oid: Oid) -> Vec<Arc<SessionShared>> {
+        self.engine.sessions().stop_autovacuum(&self.branch, Some(oid));
         let mut sessions = self.engine.sessions().on_branch(&self.branch, None);
         sessions.retain(|s| s.database_oid == oid && s.id != self.session.id);
         sessions
