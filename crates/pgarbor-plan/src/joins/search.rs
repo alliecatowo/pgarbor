@@ -250,7 +250,7 @@ impl Search {
             if semi && ((s.right.within(x) && s.right != x) || (s.right.within(y) && s.right != y)) {
                 continue;
             }
-            let (s_kind, s_right) = (s.kind, s.right);
+            let (s_kind, s_right, named) = (s.kind, s.right, s.named);
             let matched = if left.within(x) && right.within(y) {
                 Some((i, false, false))
             } else if left.within(y) && right.within(x) {
@@ -264,7 +264,8 @@ impl Search {
             };
             if let Some((_, swapped, _)) = matched {
                 // The condition reads its left side, which may not have done a semijoin that leaves out what it reads.
-                if left.meets(self.p.not_passed_on(if swapped { y } else { x })) {
+                // A side with all of a join below it has its semijoins, whose right rows are read by nothing here.
+                if left.and(named).meets(self.p.not_passed_on(if swapped { y } else { x })) {
                     return Ok(None);
                 }
                 if found.is_some() {
@@ -363,6 +364,7 @@ impl Search {
                 below_left: Relids::EMPTY,
                 below_right: Relids::EMPTY,
                 strict: false,
+                named: Relids::EMPTY,
                 unique: None,
             }
         });

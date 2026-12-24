@@ -97,6 +97,8 @@ pub(crate) struct Special {
     pub below_right: Relids,
     /// Its condition fails for a left row that is all NULL.
     pub strict: bool,
+    /// What its condition names. Empty for a full join, whose sides are needed as the statement has them.
+    pub named: Relids,
     /// For a semijoin whose right rows can be made unique first: the expressions, and the equality of each.
     pub unique: Option<UniqueBy>,
 }
@@ -633,6 +635,7 @@ impl Problem {
             below_left: Relids::EMPTY,
             below_right: Relids::EMPTY,
             strict: false,
+            named: Relids::EMPTY,
             unique: None,
         };
         if kind == Kind::Semi {
@@ -644,6 +647,7 @@ impl Problem {
         let named = quals.iter().fold(Relids::EMPTY, |all, q| all.or(self.relids(q)));
         let strict = self.not_all_null(quals)?;
         out.strict = strict.meets(left);
+        out.named = named;
         let mut min_left = named.and(left);
         let mut min_right = named.or(inner).and(right);
         let (mut below_left, mut below_right) = (Relids::EMPTY, Relids::EMPTY);

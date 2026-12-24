@@ -356,4 +356,5 @@ mod sub_queries_without_from;
 mod constant_grouping_keys;
 mod merge_virtual_source_columns;
 mod sub_selects_in_join_conditions;
+mod pulled_up_join_search;
 mod partitionwise_computed_columns;
