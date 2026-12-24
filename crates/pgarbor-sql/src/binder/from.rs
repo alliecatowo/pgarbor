@@ -655,6 +655,10 @@ pub(super) fn bind_view_query(b: &mut Binder, rel: &Relation, pos: Option<u32>) 
             b.deps.push(dep);
         }
     }
+    // Only a statement that would run the view is refused, not one that stores a reference to it.
+    if !b.storing_definition {
+        b.env.check_view_access(rel.oid, &rel.name)?;
+    }
     if !b.views.contains(&rel.oid) {
         b.views.push(rel.oid);
     }
@@ -1451,9 +1455,21 @@ fn bind_rows_from(
 /// types are resolved from the call's actual argument types; unnamed outputs are `columnN`.
 pub(super) fn function_out_columns(b: &Binder, func_oid: Option<Oid>, call: &BoundExpr) -> Vec<(String, Oid)> {
     let Some(oid) = func_oid else { return Vec::new() };
+    let actual: Vec<Oid> = match &call.kind {
+        ExprKind::FuncCall(fc) => fc.args.iter().map(|a| a.ty.oid).collect(),
+        _ => Vec::new(),
+    };
+    let resolved = |ty: Oid, declared_in: &[Oid]| {
+        if pgarbor_types::registry::is_polymorphic(ty) && actual.len() == declared_in.len() {
+            if let Ok(t) = pgarbor_types::resolve::polymorphic::enforce_generic_type_consistency(b.env, &actual, declared_in, ty) {
+                return t.1;
+            }
+        }
+        ty
+    };
     if oid < 16384 {
         return builtin_proc(oid)
-            .map(|p| p.out_columns().into_iter().map(|(n, t)| (n.to_string(), t)).collect())
+            .map(|p| p.out_columns().into_iter().map(|(n, t)| (n.to_string(), resolved(t, p.arg_types))).collect())
             .unwrap_or_default();
     }
     let Some(f) = b.env.snapshot().function(oid) else { return Vec::new() };
@@ -1468,19 +1484,10 @@ pub(super) fn function_out_columns(b: &Binder, func_oid: Option<Oid>, call: &Bou
         return Vec::new();
     }
     let declared_in: Vec<Oid> = f.in_arg_types();
-    let actual: Vec<Oid> = match &call.kind {
-        ExprKind::FuncCall(fc) => fc.args.iter().map(|a| a.ty.oid).collect(),
-        _ => Vec::new(),
-    };
     outs.iter()
         .enumerate()
         .map(|(i, (_, a))| {
-            let mut ty = a.type_oid;
-            if pgarbor_types::registry::is_polymorphic(ty) && actual.len() == declared_in.len() {
-                if let Ok(t) = pgarbor_types::resolve::polymorphic::enforce_generic_type_consistency(b.env, &actual, &declared_in, ty) {
-                    ty = t.1;
-                }
-            }
+            let ty = resolved(a.type_oid, &declared_in);
             let name = if a.name.is_empty() { format!("column{}", i + 1) } else { a.name.clone() };
             (name, ty)
         })

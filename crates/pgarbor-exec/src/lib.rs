@@ -120,6 +120,7 @@ pub mod node_setops;
 pub mod node_incremental_sort;
 pub mod node_merge_append;
 pub mod node_sort;
+mod tablefunc;
 mod tablesample;
 mod toast;
 pub mod node_window;

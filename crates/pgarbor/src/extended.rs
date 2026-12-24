@@ -256,7 +256,11 @@ impl Session {
     pub fn describe_portal(&mut self, name: &str) -> Result<Option<Vec<ColumnInfo>>> {
         stack::deep(|| {
             self.message(|s: &mut Session| {
-                let columns = s.portals.get(name).ok_or_else(|| no_portal(name))?.columns.clone();
+                // A cursor made by DECLARE is a portal too (libpq describes it by name).
+                let columns = match s.portals.get(name) {
+                    Some(portal) => portal.columns.clone(),
+                    None => Some(s.cursor_columns(name)?.ok_or_else(|| no_portal(name))?),
+                };
                 s.check_describe_allowed(columns.is_some())?;
                 Ok(columns)
             })
@@ -303,7 +307,9 @@ impl Session {
     pub fn close_portal(&mut self, name: &str) -> Result<()> {
         stack::deep(|| {
             self.message(|s: &mut Session| {
-                let _removed = s.portals.remove(name);
+                if s.portals.remove(name).is_none() {
+                    s.close_cursor_if_open(name)?;
+                }
                 Ok(())
             })
         })

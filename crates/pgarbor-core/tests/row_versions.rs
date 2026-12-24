@@ -262,3 +262,39 @@ fn a_row_lock_keeps_the_command_of_a_rolled_back_delete() {
     assert_eq!(t.version_state(T, &v), (t.xid().unwrap().0, cid));
     t.rollback().unwrap();
 }
+
+/// The autovacuum that a committed DELETE calls for must not still find it running (PG leaves the process
+/// array before it reports its counts). The lock of the server statistics stops the commit between the two.
+#[test]
+fn a_commit_holds_no_dead_row_once_its_counts_can_be_read() {
+    let (_vfs, e) = new_engine();
+    let (deleter, vacuum) = (session(&e), session(&e));
+    let mut t = begin(&e, &deleter);
+    let xid = t.write_xid();
+    insert(&mut t);
+    t.stats().changed(1, T, 0, 0, 1);
+    let mut v = begin(&e, &vacuum);
+    let scope = (deleter.shared().branch, deleter.shared().database_oid);
+    let (release, blocked) = std::sync::mpsc::channel::<()>();
+    let (held, holding) = std::sync::mpsc::channel::<()>();
+    let engine = Arc::clone(&e);
+    let blocker = std::thread::spawn(move || {
+        engine.stats().server().update_database(scope, |_| {
+            held.send(()).unwrap();
+            let _ = blocked.recv();
+        });
+    });
+    holding.recv().unwrap();
+    let commit = std::thread::spawn(move || t.commit().map(|_| ()));
+    let start = std::time::Instant::now();
+    while e.stats().relation(scope, T).is_none() {
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "no counts");
+        std::thread::yield_now();
+    }
+    let horizon = v.vacuum_removable_before(false);
+    release.send(()).unwrap();
+    blocker.join().unwrap();
+    commit.join().unwrap().unwrap();
+    v.rollback();
+    assert!(horizon > xid, "{horizon} {xid}");
+}

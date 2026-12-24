@@ -132,6 +132,7 @@ impl Txn {
         // 3. Nothing to write: no storage access at all. A queued database operation is a write.
         if self.prepared_gid.is_none() && self.overlay.is_empty() && self.guarded.is_empty() && self.database_ops.is_empty() {
             crate::ssi::finish_txn(&self, true);
+            self.stop_needing_rows();
             self.stats.finish(true);
             let r = self.release_all();
             self.clear_activity();
@@ -196,6 +197,7 @@ impl Txn {
             engine.branch_head(&self.branch, self.database).ok().map(|head| (head.tree, head.shared))
         });
         // The commit is durable; a lock-release failure cannot undo it.
+        self.stop_needing_rows();
         self.stats.finish(true);
         let _ = self.release_all();
         // 6. Session activity.

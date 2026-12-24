@@ -279,7 +279,10 @@ fn read_rows(
     mut used: Option<&mut UsedSlots>,
 ) -> Result<HeapSpace> {
     sampler.tables += 1;
-    let removable_before = heap_space::removable_before(ex.cx, td.oid);
+    let removable_before = match used {
+        Some(_) => heap_space::vacuum_removable_before(ex.cx, td.oid),
+        None => heap_space::removable_before(ex.cx, td.oid),
+    };
     heap_space::survey(ex, td, removable_before, |version, row, size| {
         if let Some(used) = &mut used {
             used.add(version, size);
@@ -1061,7 +1064,7 @@ fn collect(
                     stats.all_visible = i32::try_from(outcome.all_visible).unwrap_or(i32::MAX);
                     stats.visible_below = space.visible_after_vacuum();
                 }
-                let free = used.take().map(|used| used.free(outcome.keeps_dead()));
+                let free = used.take().map(|used| used.free(outcome.keeps_dead(), outcome.keeps_recent()));
                 change = SpaceChange::Vacuumed(outcome, index_sizes, free);
             }
         }
