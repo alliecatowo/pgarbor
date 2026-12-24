@@ -12,7 +12,7 @@ use super::common::StoredExpr;
 use super::IndexMethod;
 use pgarbor_common::Oid;
 use pgarbor_types::physical::{btree_pages, max_align, LINE_POINTER, PAGE_HEADER, PAGE_SIZE};
-use pgarbor_types::Datum;
+use pgarbor_types::{Datum, TypeId};
 use serde::{Deserialize, Serialize};
 
 /// `pg_statistic_ext` kinds.
@@ -46,6 +46,9 @@ pub struct StatisticExt {
     /// `stxexprs`: expressions in definition order.
     #[serde(default)]
     pub exprs: Vec<StoredExpr>,
+    /// Result type of each of `exprs`, parallel to it (PG reads `exprType` of `stxexprs` when a type is altered).
+    #[serde(default)]
+    pub expr_types: Vec<TypeId>,
     /// `stxstattarget` (None = NULL, the default).
     #[serde(default)]
     pub target: Option<i16>,

@@ -44,6 +44,7 @@ use pgarbor_catalog::index_am::opclass_family;
 use pgarbor_catalog::model::IndexMethod;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::ir::{BoundExpr, CollateExpr, ColumnRef, ExprKind, OpExpr, OpRef, OuterRef};
+use pgarbor_types::catalog_data::{builtin_operator, BuiltinOperator};
 use pgarbor_types::compare::{has_equality_key, is_hashable, is_orderable};
 use pgarbor_types::{oids, TypeId};
 
@@ -270,7 +271,14 @@ pub fn plan_join(st: &mut PlannerState, j: &LogicalJoin, fraction: f64) -> Resul
     // PG `select_mergejoin_clauses` disregards constant clauses, so `FULL JOIN .. ON TRUE` or `ON FALSE` is a join
     // without keys: a hash join with one bucket does it.
     let full = j.join_type == JoinType::Full;
-    if full && keys.is_empty() && !residual.iter().all(|q| matches!(q.kind, ExprKind::Const(_))) {
+    // An equality of two types (`date = timestamp`) is no key here. PG merges or hashes on it, so the join runs, with
+    // the equality as a join condition of the one bucket. A merge join takes no other kind of condition beside it.
+    let mergeable = |q: &BoundExpr| match two_types(q, &j.left.rels, &j.right.rels) {
+        Some(op) => op.can_merge,
+        None => matches!(q.kind, ExprKind::Const(_)),
+    };
+    let hashable = |q: &BoundExpr| two_types(q, &j.left.rels, &j.right.rels).is_some_and(|op| op.can_hash);
+    if full && keys.is_empty() && !residual.iter().all(mergeable) && !residual.iter().any(hashable) {
         return Err(full_join_error());
     }
     let left = planner::plan_logical(st, &left_side)?;
@@ -713,6 +721,24 @@ fn equi_candidate(st: &PlannerState, q: &BoundExpr, left_rels: &[u32], right_rel
         return Ok(None);
     };
     Ok(Some(EquiKey { left: left.clone(), right: right.clone(), op: op.op.clone() }))
+}
+
+/// The operator of `q` if it equates a value of one input with a value of another type of the other one and can merge
+/// or hash.
+pub(crate) fn two_types(q: &BoundExpr, left_rels: &[u32], right_rels: &[u32]) -> Option<&'static BuiltinOperator> {
+    let op = equality_of_two_types(q)?;
+    let ExprKind::Op(o) = &q.kind else { return None };
+    let [a, b] = o.args.as_slice() else { return None };
+    let (ra, rb) = (expr_relids(a), expr_relids(b));
+    let split = within(&ra, left_rels) && within(&rb, right_rels) || within(&ra, right_rels) && within(&rb, left_rels);
+    split.then_some(op)
+}
+
+/// The operator of `q` if it is an equality of two types that can merge or hash.
+pub(crate) fn equality_of_two_types(q: &BoundExpr) -> Option<&'static BuiltinOperator> {
+    let ExprKind::Op(o) = &q.kind else { return None };
+    let [a, b] = o.args.as_slice() else { return None };
+    builtin_operator(o.op.op).filter(|op| a.ty != b.ty && op.name == "=" && (op.can_merge || op.can_hash))
 }
 
 pub(crate) fn full_join_error() -> PgError {

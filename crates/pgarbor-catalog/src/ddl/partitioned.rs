@@ -104,11 +104,11 @@ impl<'a> CatalogTxn<'a> {
                     (None, Some(e)) => {
                         columns.push(0);
                         exprs.push(Self::bind_self_deps(e, table));
-                        // A whole-row key has the table's own rowtype, which exists now.
-                        expr_types.push(match item.expr_type {
-                            Some(t) if t == super::spec::SELF_ROWTYPE => pgarbor_types::TypeId::of(rel.rowtype),
-                            t => t.unwrap_or(pgarbor_types::TypeId::TEXT),
-                        });
+                        let ty = match item.expr_type {
+                            Some(_) if item.self_row => pgarbor_types::TypeId::of(rel.rowtype),
+                            ty => ty.unwrap_or(pgarbor_types::TypeId::TEXT),
+                        };
+                        expr_types.push(ty);
                         expr_collations.push(item.expr_collation);
                     }
                     (None, None) => return Err(PgError::internal("empty partition key item")),

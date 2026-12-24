@@ -294,18 +294,13 @@ pub enum OnCommitAction {
     Drop,
 }
 
-/// `expr_type` of a whole-row partition key (`PARTITION BY LIST (t)`): the table's own rowtype, which
-/// does not exist until the table is created. The catalog stores it as the table's rowtype
-/// (amendment pgarbor-catalog-partition-key-self-rowtype).
-pub const SELF_ROWTYPE: TypeId = TypeId::RECORD;
-
 /// One item of `PARTITION BY strategy (item, ...)`.
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
 pub struct PartitionKeyItemSpec {
     /// Plain column key (folded name).
     pub column: Option<String>,
-    /// Expression key (canonical text + dependencies) and its type; [`SELF_ROWTYPE`] for a whole-row key.
+    /// Expression key (canonical text + dependencies) and its type.
     pub expr: Option<StoredExpr>,
     pub expr_type: Option<TypeId>,
     /// Collation of the expression itself (0 when its type is not collatable).
@@ -314,6 +309,9 @@ pub struct PartitionKeyItemSpec {
     pub collation: Option<Oid>,
     /// Explicit operator class; `None` = the default class of the key type.
     pub opclass: Option<Oid>,
+    /// The whole row of the table being created. Its type is that table's row type once it exists (PG
+    /// `transformPartitionSpec` names the new relation), not the anonymous record its columns make here.
+    pub self_row: bool,
 }
 
 impl PartitionKeyItemSpec {
@@ -326,6 +324,7 @@ impl PartitionKeyItemSpec {
             expr_collation: 0,
             collation: None,
             opclass: None,
+            self_row: false,
         }
     }
 }
@@ -410,7 +409,7 @@ pub enum LikeObjectSource {
     /// CHECK, PRIMARY KEY, UNIQUE or EXCLUDE.
     Constraint(ConstraintSpec),
     /// An extended statistics object: its kinds as stored, its columns by name and its expressions.
-    Statistics { kinds: Vec<u8>, columns: Vec<String>, exprs: Vec<StoredExpr> },
+    Statistics { kinds: Vec<u8>, columns: Vec<String>, exprs: Vec<StoredExpr>, expr_types: Vec<TypeId> },
 }
 
 impl LikeObject {

@@ -412,10 +412,28 @@ impl<'a> CatalogTxn<'a> {
                 }
             }
         }
+        // PG `find_missing_composite_type_dependencies`: a partition key, or a statistics object, whose expression
+        // yields one of these types is not in the dependency graph as a use of it.
+        for &ty in &containing {
+            let partitioned = snapshot.user_relations().filter(|r| {
+                r.partition_key.as_ref().is_some_and(|k| k.expr_types.iter().any(|t| t.oid == ty))
+            });
+            if let Some(r) = partitioned.map(|r| r.oid).next() {
+                if let Some(object) = crate::describe::describe(&env, &ObjectAddress::relation(r))? {
+                    return Ok(Some(object));
+                }
+            }
+            let statistic = self.data().statistics_objects().find(|s| s.expr_types.iter().any(|t| t.oid == ty));
+            if let Some(s) = statistic {
+                if let Some(object) = crate::describe::describe(&env, &ObjectAddress::new(ObjClass::Statistic, s.oid))? {
+                    return Ok(Some(object));
+                }
+            }
+        }
         Ok(None)
     }
 
-    /// ADD or DROP COLUMN in a partition tree where some level keys itself by its own row. Such a level's
+    /// ADD or DROP COLUMN in a partition tree where some level with partitions keys itself by its own row. Such a level's
     /// bounds are row literals read against the row type as it is, and PGArbor stores them as text, so the
     /// change would leave them unreadable. Refused with 0A000 until bounds are read by column number.
     pub(crate) fn refuse_own_row_key_tree(&mut self, rel: &Relation) -> Result<()> {
@@ -430,7 +448,9 @@ impl<'a> CatalogTxn<'a> {
         let mut stack = vec![root.oid];
         while let Some(oid) = stack.pop() {
             let Some(r) = data.relations.get(&oid) else { continue };
-            if keys_by_own_row(r) {
+            // Only a level with partitions has bounds to strand; a table without any is changed freely.
+            let has_partitions = data.relations.values().any(|c| c.partition_of.as_ref().is_some_and(|(p, _)| *p == oid));
+            if keys_by_own_row(r) && has_partitions {
                 return Err(PgError::unimplemented(
                     "CAT-PART-ROWKEY",
                     "ADD or DROP COLUMN on a partition tree whose key is a whole row",
@@ -438,6 +458,30 @@ impl<'a> CatalogTxn<'a> {
                 .with_detail(format!("Table \"{}\" has a partition key of its own row type.", r.name)));
             }
             stack.extend(data.relations.values().filter(|c| c.partition_of.as_ref().is_some_and(|(p, _)| *p == oid)).map(|c| c.oid));
+        }
+        Ok(())
+    }
+
+    /// A relation other than an index or sequence that depends directly on `column` (a partition key reading a
+    /// field of it). PG `RememberAllDependentForRebuilding` cannot rebuild such a relation, so it fails with an
+    /// internal error rather than a refusal. Indexes are rebuilt and sequences do not care.
+    fn refuse_column_relation_dependents(&mut self, column: &ObjectAddress) -> Result<()> {
+        let env = self.env()?;
+        let graph = crate::depend::graph_for(&env)?;
+        let snapshot = env.snapshot();
+        for edge in graph.dependents_of(column) {
+            let dependent = edge.dependent;
+            if dependent.class != ObjClass::Relation || dependent.sub_id != 0 {
+                continue;
+            }
+            // Indexes and sequences are not relations of the snapshot's table map; only tables and views are.
+            let Some(r) = snapshot.relation(dependent.oid) else { continue };
+            if matches!(r.kind, RelKind::Index | RelKind::Sequence) {
+                continue;
+            }
+            if let Some(object) = crate::describe::describe(&env, &dependent)? {
+                return Err(PgError::internal(format!("unexpected object depending on column: {object}")));
+            }
         }
         Ok(())
     }
@@ -690,7 +734,11 @@ impl<'a> CatalogTxn<'a> {
             self.follow_up(FollowUp::ValidateNotNull { table, attnum });
         }
         // ADD ATTRIBUTE on a composite leaves stored values alone (oracle: succeeds with rows present).
-        if !composite && (rewrite || column.fast_default.is_some() || column.generated.is_some() || plain_default) {
+        // PG `ATRewriteTables` passes over a relation without storage, so a partitioned table is not checked here.
+        if !composite
+            && rel.kind.has_storage()
+            && (rewrite || column.fast_default.is_some() || column.generated.is_some() || plain_default)
+        {
             self.refuse_row_type_use(&rel)?;
         }
         self.queue_composite_conform(&rel)?;
@@ -995,6 +1043,8 @@ impl<'a> CatalogTxn<'a> {
             }
         }
 
+
+        self.refuse_column_relation_dependents(&addr)?;
 
         // New type metadata.
         let info = env

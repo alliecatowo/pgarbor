@@ -421,16 +421,14 @@ fn bind_partition_expr(
     }
     // That of the stored expression: none where only the stripped COLLATE settled it.
     let expr_collation = super::order::table_expr_collation(b, inner, collation_of)?.unwrap_or(0);
-    // A whole-row key is typed by the table's own rowtype (`SELF_ROWTYPE`): the binder has the row as RECORD.
-    let is_row = matches!(&inner.kind, ExprKind::Column(c) if c.levels_up == 0 && c.attnum == 0);
-    let expr_type = if is_row { pgarbor_catalog::ddl::spec::SELF_ROWTYPE } else { bound.ty };
     Ok(PartitionKeyItemSpec {
         column: None,
         expr: Some(stored_expr),
-        expr_type: Some(expr_type),
+        expr_type: Some(bound.ty),
         expr_collation,
         collation: None,
         opclass: None,
+        self_row: matches!(&inner.kind, ExprKind::Column(c) if c.levels_up == 0 && c.attnum == 0),
     })
 }
 
