@@ -12,6 +12,34 @@ fn ints(s: &mut pgarbor::Session, sql: &str) -> Vec<Vec<i64>> {
     rows(s, sql).iter().map(|r| r.iter().map(int).collect()).collect()
 }
 
+/// The statement's rows after `setval('sq', 10)`, and the sequence's value then.
+fn from_ten(s: &mut pgarbor::Session, sql: &str) -> (Vec<Vec<i64>>, i64) {
+    execute(s, "SELECT setval('sq', 10)");
+    let got = ints(s, sql);
+    let now = ints(s, "SELECT currval('sq')")[0][0];
+    (got, now)
+}
+
+#[test]
+fn a_volatile_target_runs_for_every_row_of_the_sets_and_once_at_their_end() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE SEQUENCE sq");
+    let from = "FROM (VALUES (1), (2)) v(a)";
+    let got = from_ten(&mut s, &format!("SELECT generate_series(1,2), nextval('sq') {from}"));
+    assert_eq!(got, (vec![vec![1, 11], vec![2, 12], vec![1, 14], vec![2, 15]], 16));
+    let got = from_ten(&mut s, &format!("SELECT nextval('sq'), generate_series(1,2), nextval('sq') {from}"));
+    assert_eq!(got, (vec![vec![11, 1, 12], vec![13, 2, 14], vec![17, 1, 18], vec![19, 2, 20]], 22));
+    // Over a set's result, it runs above the sets.
+    let got = from_ten(&mut s, &format!("SELECT generate_series(1,2) + 1, nextval('sq') {from}"));
+    assert_eq!(got, (vec![vec![2, 11], vec![3, 12], vec![2, 13], vec![3, 14]], 14));
+    let got = from_ten(&mut s, &format!("SELECT generate_series(1,0), nextval('sq') {from}"));
+    assert_eq!(got, (vec![], 12));
+    // Behind a sort it runs on the sorted rows.
+    let got = from_ten(&mut s, &format!("SELECT generate_series(1,2) s, nextval('sq') {from} ORDER BY s DESC LIMIT 3"));
+    assert_eq!(got, (vec![vec![2, 11], vec![2, 12], vec![1, 13]], 13));
+}
+
 #[test]
 fn a_volatile_target_waits_for_a_sort_by_a_set() {
     let db = Database::in_memory().expect("create");
