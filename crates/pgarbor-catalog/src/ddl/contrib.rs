@@ -360,6 +360,53 @@ pub(crate) static CONTROLS: &[Control] = &[
         ..NOTHING
     },
     Control {
+        name: "autoinc",
+        versions: &["1.0"],
+        comment: "functions for autoincrementing fields",
+        trusted: false,
+        scripts: scripts::autoinc::SCRIPTS,
+        ..NOTHING
+    },
+    Control {
+        name: "insert_username",
+        versions: &["1.0"],
+        comment: "functions for tracking who changed a table",
+        trusted: false,
+        scripts: scripts::insert_username::SCRIPTS,
+        ..NOTHING
+    },
+    Control {
+        name: "lo",
+        versions: &["1.2"],
+        comment: "Large Object maintenance",
+        scripts: scripts::lo::SCRIPTS,
+        sql: super::contrib_sql::LO,
+        ..NOTHING
+    },
+    Control {
+        name: "moddatetime",
+        versions: &["1.0"],
+        comment: "functions for tracking last modification time",
+        trusted: false,
+        scripts: scripts::moddatetime::SCRIPTS,
+        ..NOTHING
+    },
+    Control {
+        name: "refint",
+        versions: &["1.0"],
+        comment: "functions for implementing referential integrity (obsolete)",
+        trusted: false,
+        scripts: scripts::refint::SCRIPTS,
+        ..NOTHING
+    },
+    Control {
+        name: "tcn",
+        versions: &["1.0"],
+        comment: "Triggered change notifications",
+        scripts: scripts::tcn::SCRIPTS,
+        ..NOTHING
+    },
+    Control {
         name: "uuid-ossp",
         versions: &["1.1"],
         comment: "generate universally unique identifiers (UUIDs)",
