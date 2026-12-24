@@ -114,7 +114,7 @@ impl Session {
             .with_row_security(guc_derive::row_security(&self.guc)?)
             .with_replica_role(guc_derive::replica_role(&self.guc)?)
             .with_check_function_bodies(guc_derive::check_function_bodies(&self.guc)?)
-            .with_standard_strings(guc_derive::standard_conforming_strings(&self.guc)?)
+            .with_standard_strings(guc_derive::standard_conforming_strings(&self.guc)?).with_escape_string_warning(guc_derive::escape_string_warning(&self.guc)?)
             .with_icu_validation_level(guc_derive::icu_validation_level(&self.guc)?)
             .with_io_config(guc_derive::io_config(&self.guc)?)
             .with_plpgsql_extra_checks(
@@ -178,7 +178,7 @@ impl Session {
                 .with_row_security(guc_derive::row_security(&self.guc)?)
             .with_replica_role(guc_derive::replica_role(&self.guc)?)
                 .with_check_function_bodies(guc_derive::check_function_bodies(&self.guc)?)
-                .with_standard_strings(guc_derive::standard_conforming_strings(&self.guc)?)
+                .with_standard_strings(guc_derive::standard_conforming_strings(&self.guc)?).with_escape_string_warning(guc_derive::escape_string_warning(&self.guc)?)
                 .with_plpgsql_extra_checks(
                     guc_derive::plpgsql_extra_checks(&self.guc, "plpgsql.extra_errors"),
                     guc_derive::plpgsql_extra_checks(&self.guc, "plpgsql.extra_warnings"),
@@ -281,7 +281,7 @@ impl Session {
 
         // Step 3b: rebuild. A changed snapshot marks the prepared statements for revalidation.
         self.note_catalog_change(&snap);
-        let env = CatalogEnv::new(snap, &sp, user)?.with_temp_namespace(self.temp_namespace_oid(), &sp)?.with_session(session_user, database).with_row_security(row_security).with_replica_role(guc_derive::replica_role(&self.guc)?).with_check_function_bodies(check_bodies).with_standard_strings(guc_derive::standard_conforming_strings(&self.guc)?).with_plpgsql_extra_checks(xchecks_errors, xchecks_warnings).with_icu_validation_level(icu_validation).with_io_config(io).with_committed(Some(committed)).with_transaction_catalog(then, changed).with_snapshot_xids(snapshot_xids).with_indexed_later(indexed_later).with_shown_catalog(shown).with_printer(std::sync::Arc::new(SqlPrinter)).with_branch_catalogs(crate::table_at::catalogs(&self.db, &sp, self.user_oid, self.database_oid)).with_record_shapes(self.record_shapes.clone()).with_reads_role_oids(self.reads_role_oids);
+        let env = CatalogEnv::new(snap, &sp, user)?.with_temp_namespace(self.temp_namespace_oid(), &sp)?.with_session(session_user, database).with_row_security(row_security).with_replica_role(guc_derive::replica_role(&self.guc)?).with_check_function_bodies(check_bodies).with_standard_strings(guc_derive::standard_conforming_strings(&self.guc)?).with_escape_string_warning(guc_derive::escape_string_warning(&self.guc)?).with_plpgsql_extra_checks(xchecks_errors, xchecks_warnings).with_icu_validation_level(icu_validation).with_io_config(io).with_committed(Some(committed)).with_transaction_catalog(then, changed).with_snapshot_xids(snapshot_xids).with_indexed_later(indexed_later).with_shown_catalog(shown).with_printer(std::sync::Arc::new(SqlPrinter)).with_branch_catalogs(crate::table_at::catalogs(&self.db, &sp, self.user_oid, self.database_oid)).with_record_shapes(self.record_shapes.clone()).with_reads_role_oids(self.reads_role_oids);
         self.env = Some(env.clone());
         Ok(env)
     }

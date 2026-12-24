@@ -23,7 +23,7 @@ use pgarbor_catalog::model::{RelKind, Relation};
 use pgarbor_catalog::partition::{self, PartitionBound, ResolvedBound};
 use crate::plfunc::FIRST_USER_OID;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
-use pgarbor_sql::ir::{BoundExpr, ExprKind};
+use pgarbor_sql::ir::BoundExpr;
 use pgarbor_types::cast::lookup::is_binary_coercible;
 use pgarbor_types::{Datum, TypeId};
 
@@ -35,7 +35,7 @@ use crate::error::{relation_lock_not_available, relation_vanished};
 use crate::eval;
 use crate::eval_call::call_support_proc;
 use crate::runtime::Executor;
-use crate::tabledesc::{bind_stored_text, table_desc, TableDesc};
+use crate::tabledesc::{bind_stored_text, columns_to_input_refs, table_desc, TableDesc};
 
 /// One partitioned table's routing description.
 #[derive(Debug)]
@@ -141,28 +141,9 @@ pub fn part_info(cx: &ExecContext, oid: Oid) -> Result<Rc<PartInfo>> {
     Ok(info)
 }
 
-/// Key items of partitioned table `keyrel` computed over rows of `row_rel` (cached).
-/// `bound` (over the columns of `from`) with each column read from the input row of `to` by name. A
-/// key expression's columns are the same names in a partition, whatever its attribute numbers.
-fn columns_by_name(bound: BoundExpr, from: &Relation, to: &Relation) -> Result<BoundExpr> {
-    bound.transform(&mut |node: BoundExpr| -> Result<BoundExpr> {
-        let BoundExpr { kind, ty, collation } = node;
-        match kind {
-            ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == 1 && c.attnum >= 1 => {
-                let name = from.column(c.attnum).map(|col| col.name.as_str()).unwrap_or_default();
-                match to.column_by_name(name) {
-                    Some(col) => Ok(BoundExpr::input_ref((col.attnum - 1) as u32, ty)),
-                    None => Err(PgError::internal(format!("partition key column \"{name}\" is missing"))),
-                }
-            }
-            ExprKind::Column(_) | ExprKind::OuterRef(_) | ExprKind::SubLink(_) | ExprKind::SubPlan(_) => {
-                Err(PgError::internal("could not bind partition key expression: unexpected column reference"))
-            }
-            other => Ok(BoundExpr { kind: other, ty, collation }),
-        }
-    })
-}
-
+/// Key items of partitioned table `keyrel` computed over rows of `row_rel` (cached). A `Slot` is a
+/// position in `row_rel`'s layout. An `Expr` reads a row of `keyrel` itself: it is bound to that table,
+/// whose name and row type a whole-row reference takes (PG `FormPartitionKeyDatum`).
 fn key_items(cx: &ExecContext, keyrel: Oid, row_rel: Oid) -> Result<Rc<Vec<KeyItem>>> {
     if let Some(hit) = cx.stmt.partitions.borrow().keys.get(&(keyrel, row_rel)) {
         return Ok(Rc::clone(hit));
@@ -184,10 +165,8 @@ fn key_items(cx: &ExecContext, keyrel: Oid, row_rel: Oid) -> Result<Rc<Vec<KeyIt
             });
         } else {
             let e = exprs.next().ok_or_else(|| PgError::internal("partition key expression missing"))?;
-            // The text names the key's own table (a whole-row key says `parent.*`): bind it there, then
-            // read each column of the key table by name from the row of `row_rel`.
-            let bound = bind_stored_text(&cx.se, e, keyrel)?;
-            items.push(KeyItem::Expr(columns_by_name(bound, &krel, &rrel)?));
+            let bound = columns_to_input_refs(bind_stored_text(&cx.se, e, keyrel)?)?;
+            items.push(KeyItem::Expr(bound));
         }
     }
     let items = Rc::new(items);
@@ -199,11 +178,21 @@ fn key_items(cx: &ExecContext, keyrel: Oid, row_rel: Oid) -> Result<Rc<Vec<KeyIt
 pub fn key_values(ex: &mut Executor, keyrel: Oid, row_rel: Oid, row: &[Datum]) -> Result<Vec<Datum>> {
     let items = key_items(&*ex.cx, keyrel, row_rel)?;
     let mut out = Vec::with_capacity(items.len());
+    // The row in `keyrel`'s layout, for the expressions, when it is a row of one of its partitions.
+    let mut key_row: Option<Vec<Datum>> = None;
     for it in items.iter() {
         out.push(match it {
             KeyItem::Slot(s) => row.get(*s).cloned().unwrap_or(Datum::Null),
             KeyItem::Missing => Datum::Null,
-            KeyItem::Expr(e) => eval::eval(ex, e, row)?,
+            KeyItem::Expr(e) if row_rel == keyrel => eval::eval(ex, e, row)?,
+            KeyItem::Expr(e) => {
+                if key_row.is_none() {
+                    let from = table_desc(&*ex.cx, row_rel)?;
+                    let to = table_desc(&*ex.cx, keyrel)?;
+                    key_row = Some(convert_row(&from, &to, row));
+                }
+                eval::eval(ex, e, key_row.as_deref().unwrap_or(row))?
+            }
         });
     }
     Ok(out)

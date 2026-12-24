@@ -1199,6 +1199,12 @@ pub fn rewrite_merge(b: &mut Binder, m: &mut crate::ir::BoundMerge) -> Result<()
         }
     }
     let mut quals = view_quals(&info, m.target_rt)?;
+    // The triggers of a view underneath take the rows that the other views' conditions leave: those of
+    // `security_barrier` views get lost on the way, as in PostgreSQL 18.7 (`rewriteTargetView` hands them to the
+    // target's range entry, and `ApplyRetrieveRule` drops them there).
+    if view_relation(b, tt.oid)?.kind == RelKind::View {
+        quals.barrier.clear();
+    }
     quals.barrier.append(&mut quals.plain);
     m.target_quals = quals.barrier;
     // The pseudo `old`/`new` entries keep the VIEW's column numbering; RETURNING through them is not

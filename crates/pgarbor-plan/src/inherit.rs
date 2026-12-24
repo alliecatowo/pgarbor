@@ -18,10 +18,11 @@ use pgarbor_catalog::model::constraint::ConstraintKind;
 use pgarbor_catalog::model::Relation;
 use pgarbor_catalog::CatalogSnapshot;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
-use pgarbor_sql::ir::{BoolOp, BoundExpr, ExprKind, NullTest, RowExpr};
+use pgarbor_sql::ir::{BoolOp, BoundExpr, CastExpr, CoercionForm, ExprKind, NullTest, RowExpr};
 use pgarbor_catalog::model::relation::GeneratedKind;
 use pgarbor_types::catalog_data::Volatility;
-use pgarbor_types::{Datum, TypeId};
+use pgarbor_types::cast::{lookup::plan_cast, CastContext, CastPlan, CastStep};
+use pgarbor_types::{oids, Datum, TypeId};
 
 use crate::relstats::StatReader;
 use crate::bitmap::key_expr;
@@ -107,12 +108,21 @@ pub(crate) struct Translation {
     to: u32,
     /// Attribute numbers of the member by those of the other table less one.
     map: Vec<Option<i16>>,
+    /// The conversion of the member's whole row to the row type of the other table, when the two differ (PG
+    /// `ConvertRowtypeExpr`): the member may have more columns, or in another order.
+    row: Option<CastPlan>,
+}
+
+/// Whether `c` converts a row to the row type of a table it inherits from: the only implicit conversion
+/// between two row types (a cast that names another row type converts by position).
+fn is_row_conversion(c: &CastExpr) -> bool {
+    c.form == CoercionForm::Implicit && c.plan.to.oid != oids::RECORD && matches!(c.plan.steps.as_slice(), [CastStep::RecordCoerce { .. }])
 }
 
 impl Translation {
     /// The first `columns` columns of the entry `from` as those of the entry `to`.
     pub(crate) fn renamed(from: u32, to: u32, columns: i16) -> Translation {
-        Translation { from, to, map: (1..=columns).map(Some).collect() }
+        Translation { from, to, map: (1..=columns).map(Some).collect(), row: None }
     }
 
     pub(crate) fn entry(&self) -> u32 {
@@ -120,13 +130,31 @@ impl Translation {
     }
 
     pub(crate) fn apply(&self, e: BoundExpr) -> Result<BoundExpr> {
-        e.transform(&mut |x: BoundExpr| -> Result<BoundExpr> {
+        e.transform(&mut |mut x: BoundExpr| -> Result<BoundExpr> {
+            // A row that a level above converted: convert once, straight to that type (as PG does). Only
+            // into such a conversion: any other cast of the row (`::text`) reads the converted row.
+            if let (ExprKind::Cast(outer), Some(_)) = (&mut x.kind, &self.row) {
+                if let (true, ExprKind::Cast(inner)) = (is_row_conversion(outer), &outer.arg.kind) {
+                    if matches!(&inner.arg.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == self.to && c.attnum == 0)
+                        && inner.plan.to == outer.plan.from
+                    {
+                        outer.plan.from = inner.plan.from;
+                        outer.arg = inner.arg.clone();
+                    }
+                }
+                return Ok(x);
+            }
             let ExprKind::Column(c) = &x.kind else { return Ok(x) };
             if c.levels_up != 0 || c.rt_index != self.from {
                 return Ok(x);
             }
             let mut to = c.clone();
             to.rt_index = self.to;
+            if let (0, Some(plan)) = (c.attnum, &self.row) {
+                let own = BoundExpr { kind: ExprKind::Column(to), ty: plan.from, ..x };
+                let cast = CastExpr { arg: own, plan: plan.clone(), form: CoercionForm::Implicit };
+                return Ok(BoundExpr::new(ExprKind::Cast(Box::new(cast)), plan.to));
+            }
             if c.attnum > 0 {
                 let Some(attnum) = usize::try_from(c.attnum - 1).ok().and_then(|i| self.map.get(i).copied().flatten()) else {
                     return Ok(BoundExpr::null(x.ty));
@@ -144,7 +172,11 @@ impl Translation {
     /// First by `self`, then by `next`.
     fn then(&self, next: &Translation) -> Translation {
         let through = |a: &Option<i16>| a.and_then(|a| next.map.get(usize::try_from(a - 1).ok()?).copied().flatten());
-        Translation { from: self.from, to: next.to, map: self.map.iter().map(through).collect() }
+        let row = match (&self.row, &next.row) {
+            (Some(up), Some(down)) => Some(CastPlan { from: down.from, ..up.clone() }),
+            (up, down) => up.clone().or_else(|| down.clone()),
+        };
+        Translation { from: self.from, to: next.to, map: self.map.iter().map(through).collect(), row }
     }
 }
 
@@ -232,7 +264,11 @@ fn expand(st: &mut PlannerState, rel: &Relation, rt: u32, quals: &[BoundExpr], p
             check_translation(rel, child)?;
         }
         let map = attribute_map(rel, child);
-        let own = Translation { from: rt, to: member_entry(st, rt, child, &map), map };
+        let row = match child.rowtype == rel.rowtype {
+            true => None,
+            false => plan_cast(st.ctx.env, TypeId::of(child.rowtype), TypeId::of(rel.rowtype), CastContext::Implicit).ok(),
+        };
+        let own = Translation { from: rt, to: member_entry(st, rt, child, &map), map, row };
         let mut member = Member {
             rt: own.to,
             table,

@@ -798,7 +798,10 @@ fn dml_input(
     let (entries, extras) = (&joins.sel.range_table[..], &joins.extras);
     let where_ = joins.sel.where_.as_ref();
     let mut scan = build::build_range_scan(st, entries, target_rt, extras)?;
-    scan.policies = crate::qual_order::policies(st, policies.to_vec())?;
+    // PostgreSQL 18.7 loses the conditions of `security_barrier` views over a view whose triggers do the work.
+    if !is_triggered_view(entries, target_rt) {
+        scan.policies = crate::qual_order::policies(st, policies.to_vec())?;
+    }
     if let ScanSource::Table { table, .. } = &scan.source {
         st.stat_readers.iter_mut().filter(|r| r.table == table.oid).for_each(|r| r.secured |= !policies.is_empty());
     }

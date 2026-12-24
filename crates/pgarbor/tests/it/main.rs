@@ -5,6 +5,7 @@ mod group_key_unique_index;
 mod pushdown_below_windows;
 mod set_operation_column_names;
 mod sorted_group_key_text;
+mod sqljson_domain_null;
 #[path = "../support/mod.rs"]
 mod support;
 mod rescanned_functions;
@@ -118,6 +119,7 @@ mod user_opclass_index;
 mod rule_enable;
 mod view_virtual_columns;
 mod partition_key_collation;
+mod partition_key_whole_row;
 mod partitionwise_key_match;
 mod catalog_join_generator;
 mod partition_bound_folding;
