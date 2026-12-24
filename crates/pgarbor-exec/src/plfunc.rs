@@ -439,37 +439,6 @@ pub fn composite_fields(cx: &ExecContext, oid: Oid) -> Option<Vec<(String, TypeI
     Some(fields.iter().filter(|f| !f.dropped).map(|f| (f.name.clone(), f.type_id)).collect())
 }
 
-/// A value of a named composite type keeps a place for every dropped attribute of the type, and PL
-/// variables hold the live attributes only. This is the value as a variable of type `oid` holds it.
-pub fn live_attributes(cx: &ExecContext, oid: Oid, value: Datum) -> Datum {
-    match (cx.se.env.composite_fields(oid), value) {
-        (Some(fields), Datum::Record(values)) if values.len() == fields.len() && fields.iter().any(|f| f.dropped) => {
-            Datum::Record(values.into_iter().zip(fields.iter()).filter(|(_, f)| !f.dropped).map(|(v, _)| v).collect())
-        }
-        (_, value) => value,
-    }
-}
-
-/// The reverse of [`live_attributes`], for a row of composite type `oid` (not a domain).
-pub fn all_attributes(cx: &ExecContext, oid: Oid, value: Datum) -> Datum {
-    match (cx.se.env.composite_fields(oid), value) {
-        (Some(fields), Datum::Record(values))
-            if values.len() != fields.len() && values.len() == fields.iter().filter(|f| !f.dropped).count() =>
-        {
-            let mut live = values.into_iter();
-            let all = fields.iter().map(|f| if f.dropped { Datum::Null } else { live.next().unwrap_or(Datum::Null) });
-            Datum::Record(all.collect())
-        }
-        (_, value) => value,
-    }
-}
-
-/// Which attributes of composite type `oid` are dropped; `None` when none is.
-pub fn dropped_attributes(cx: &ExecContext, oid: Oid) -> Option<Rc<[bool]>> {
-    let fields = cx.se.env.composite_fields(oid)?;
-    fields.iter().any(|f| f.dropped).then(|| fields.iter().map(|f| f.dropped).collect())
-}
-
 /// Coerce `value` of type `from` to `to` with PL assignment rules (assignment cast, else I/O
 /// conversion, then domain constraints).
 pub fn coerce_value(cx: &mut ExecContext, value: Datum, from: TypeId, to: TypeId) -> Result<Datum> {
@@ -753,7 +722,7 @@ fn shape_result_row(
         None => {
             let (v, t) = match (row.len(), col_types.first()) {
                 (1, Some(t)) => (row.pop().unwrap_or(Datum::Null), *t),
-                (_, Some(_)) if result_type.oid == oids::RECORD => return Ok(Datum::Record(row)),
+                (_, Some(_)) if result_type.oid == oids::RECORD => return Ok(Datum::record(row)),
                 (_, Some(t)) => return Err(mismatch(cx, *t)),
                 (_, None) => return Ok(Datum::Null),
             };
@@ -761,7 +730,7 @@ fn shape_result_row(
                 return Ok(match v {
                     v @ (Datum::Record(_) | Datum::Null) => v,
                     v if t.oid == oids::RECORD => v,
-                    v => Datum::Record(vec![v]),
+                    v => Datum::record(vec![v]),
                 });
             }
             if t.oid == result_type.oid {
@@ -795,7 +764,7 @@ fn shape_result_row(
                         for ((v, src_t), (_, ft)) in inner.clone().into_iter().zip(src.iter()).zip(fields.iter()) {
                             vals.push(coerce_value(cx, v, *src_t, *ft)?);
                         }
-                        return Ok(Datum::Record(vals));
+                        return Ok(crate::record_check::new_row(cx, result_type.oid, vals));
                     }
                 }
             }
@@ -822,15 +791,7 @@ fn shape_result_row(
             for ((v, (_, ft)), ct) in row.into_iter().zip(fields.iter()).zip(col_types.iter()) {
                 vals.push(coerce_value(cx, v, *ct, *ft)?);
             }
-            // A value of a named row type has a place for each attribute, the dropped ones too.
-            if let Some(desc) = cx.se.env.composite_fields(result_type.oid) {
-                let mut live = vals.into_iter();
-                vals = desc
-                    .iter()
-                    .map(|a| if a.dropped { Datum::Null } else { live.next().unwrap_or(Datum::Null) })
-                    .collect();
-            }
-            Ok(Datum::Record(vals))
+            Ok(crate::record_check::new_row(cx, result_type.oid, vals))
         }
     }
 }

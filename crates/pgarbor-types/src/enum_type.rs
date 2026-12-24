@@ -206,8 +206,12 @@ fn rename_label_in(
         Datum::Record(vals) => {
             // Use the record codec's mapping for full and compact dropped-column layouts.
             let mut changed = false;
-            for (slot, field) in crate::record::named_fields(env, ty, vals.len())? {
-                changed |= rename_label_in(env, field.oid, enum_oid, old, new, &mut vals[slot], depth + 1)?;
+            let ty = crate::registry::base_type(env, ty);
+            let fields = env.composite_fields(ty).unwrap_or_default();
+            for (i, slot) in crate::record_version::slots(&fields, ty, vals)? {
+                if let Some(value) = vals.fields_mut().get_mut(slot) {
+                    changed |= rename_label_in(env, fields[i].type_id.oid, enum_oid, old, new, value, depth + 1)?;
+                }
             }
             Ok(changed)
         }
@@ -662,16 +666,16 @@ mod tests {
         assert!(!rename_stored_label(&env, crate::oids::TEXT, MOOD, "ok", "fine", &mut text).unwrap());
         assert_eq!(text, label("ok"));
 
-        let mut rec = Datum::Record(vec![label("ok")]);
+        let mut rec = Datum::record(vec![label("ok")]);
         assert!(rename_stored_label(&env, 4_000_000_001, MOOD, "ok", "fine", &mut rec).is_err());
-        assert_eq!(rec, Datum::Record(vec![label("ok")]));
+        assert_eq!(rec, Datum::record(vec![label("ok")]));
         for mut values in [vec![label("ok")], vec![Datum::Null, label("ok")]] {
             let mut rec = Datum::Record(values.clone());
             assert!(rename_stored_label(&env, 4_000_000_002, MOOD, "ok", "fine", &mut rec).unwrap());
             *values.last_mut().unwrap() = label("fine");
             assert_eq!(rec, Datum::Record(values));
         }
-        let mut invalid = Datum::Record(vec![]);
+        let mut invalid = Datum::record(vec![]);
         assert!(rename_stored_label(&env, 4_000_000_002, MOOD, "ok", "fine", &mut invalid).is_err());
     }
 

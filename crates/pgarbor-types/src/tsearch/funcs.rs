@@ -403,7 +403,7 @@ fn unnest(args: &[Datum], _: &FuncCtx) -> TsResult<SetIter> {
                     text_array(l.positions.iter().map(|p| weight_letter(weight_of(*p)).to_string())),
                 )
             };
-            Datum::Record(vec![Datum::Text(l.word.clone()), positions, weights])
+            Datum::record(vec![Datum::Text(l.word.clone()), positions, weights])
         })
         .collect();
     Ok(iterate(rows))
@@ -431,7 +431,7 @@ fn token_types(args: &[Datum], _: &FuncCtx) -> TsResult<SetIter> {
         .iter()
         .enumerate()
         .map(|(i, (alias, description))| {
-            Datum::Record(vec![Datum::Int4(i as i32 + 1), Datum::text(*alias), Datum::text(*description)])
+            Datum::record(vec![Datum::Int4(i as i32 + 1), Datum::text(*alias), Datum::text(*description)])
         })
         .collect();
     Ok(iterate(rows))
@@ -441,7 +441,7 @@ fn ts_parse(args: &[Datum], ctx: &FuncCtx) -> TsResult<SetIter> {
     check_parser(&args[0])?;
     let rows = parser::parse_in(ctx.env.database_text().encoding, text(&args[1])?)
         .into_iter()
-        .map(|t| Datum::Record(vec![Datum::Int4(i32::from(t.kind)), Datum::text(t.text)]))
+        .map(|t| Datum::record(vec![Datum::Int4(i32::from(t.kind)), Datum::text(t.text)]))
         .collect();
     Ok(iterate(rows))
 }
@@ -459,7 +459,7 @@ fn ts_debug(args: &[Datum], ctx: &FuncCtx) -> TsResult<SetIter> {
             Some((id, lexemes)) => (Datum::Oid(id), text_array(lexemes)),
             None => (Datum::Null, Datum::Null),
         };
-        rows.push(Datum::Record(vec![
+        rows.push(Datum::record(vec![
             Datum::text(alias),
             Datum::text(description),
             Datum::text(token.text),
@@ -514,7 +514,7 @@ pub fn ts_stat(types: &[u32], rows: &[Vec<Datum>], weights: Option<&str>) -> TsR
         .into_iter()
         .rev()
         .map(|(word, (docs, entries))| {
-            Datum::Record(vec![Datum::Text(word), Datum::Int4(docs), Datum::Int4(entries)])
+            Datum::record(vec![Datum::Text(word), Datum::Int4(docs), Datum::Int4(entries)])
         })
         .collect())
 }

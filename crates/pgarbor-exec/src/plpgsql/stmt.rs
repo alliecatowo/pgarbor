@@ -10,6 +10,7 @@ use pgarbor_sql::plpgsql::{
     RaiseOption, RaiseWhat,
 };
 use pgarbor_sql::plpgsql::lex::tokenize;
+use pgarbor_types::datum::Record;
 use pgarbor_types::registry::base_type;
 use pgarbor_types::context::TypeEnv;
 use pgarbor_types::{anon_record, oids, Datum, TypeId};
@@ -670,7 +671,7 @@ impl Interp {
                     Datum::Record(vals) => {
                         let types: Vec<TypeId> = vals.iter().map(|d| TypeId::of(super::state::datum_type(d))).collect();
                         let names: Vec<String> = (0..vals.len()).map(|i| format!("f{}", i + 1)).collect();
-                        self.assign_row(cx, targets, vals, &types, &names)
+                        self.assign_row(cx, targets, vals.into_fields(), &types, &names)
                     }
                     other => self.assign_target(cx, &targets[0], other, vt),
                 }
@@ -764,7 +765,8 @@ impl Interp {
     /// Text output of a value.
     pub fn to_text(&self, cx: &ExecContext, v: &Datum, t: TypeId) -> Result<String> {
         let io = cx.se.io_ctx();
-        if let (Datum::Record(vals), true) = (v, t.oid == oids::RECORD) {
+        let anonymous = |vals: &Record| t.oid == oids::RECORD && vals.stamp().is_none();
+        if let Some(vals) = v.as_record().filter(|vals| anonymous(vals)) {
             // A registered row type names the fields' types, nested composites included.
             let types: Vec<TypeId> = match pgarbor_types::anon_record::field_types(&cx.se.env, t).map(|f| f.to_vec()) {
                 Some(shape) if shape.len() == vals.len() && shape.iter().all(|t| t.oid != oids::UNKNOWN) => shape,
@@ -791,11 +793,12 @@ impl Interp {
                         let ty = anon_record::record_type(&cx.se.env, types.iter().copied())?;
                         let mut vars = self.vars.borrow_mut();
                         vars[*i].ty = ty;
-                        vars[*i].value = Datum::Record(row);
+                        vars[*i].value = Datum::record(row);
                         vars[*i].rec_fields = Some(rec_fields);
+                        vars[*i].layout = None;
                         return Ok(());
                     }
-                    let fields = fields.unwrap_or_default();
+                    let fields = self.current_fields(cx, *i);
                     // PG `exec_move_row_from_fields` under strict_multi_assignment: each field with no
                     // source value, and the source values past the last field, are reported.
                     if let Some(sev) = extra_check(cx, "strict_multi_assignment") {
@@ -813,7 +816,7 @@ impl Interp {
                         let st = types.get(k).copied().unwrap_or(*ft);
                         vals.push(plfunc::coerce_value(cx, v, st, *ft)?);
                     }
-                    self.vars.borrow_mut()[*i].value = Datum::Record(vals);
+                    self.vars.borrow_mut()[*i].value = Datum::record(vals);
                     return Ok(());
                 }
             }
@@ -862,14 +865,15 @@ impl Interp {
                     let ty = anon_record::record_type(&cx.se.env, types.iter().copied())?;
                     let mut vars = self.vars.borrow_mut();
                     vars[i].ty = ty;
-                    vars[i].value = Datum::Record(vec![Datum::Null; rec_fields.len()]);
+                    vars[i].value = Datum::record(vec![Datum::Null; rec_fields.len()]);
                     vars[i].rec_fields = Some(rec_fields);
+                    vars[i].layout = None;
                     return Ok(());
                 }
                 // A variable of a composite type becomes a row of NULLs as well.
-                let width = self.vars.borrow()[i].rec_fields.as_ref().map(Vec::len);
-                if let Some(width) = width {
-                    self.vars.borrow_mut()[i].value = Datum::Record(vec![Datum::Null; width]);
+                if self.vars.borrow()[i].rec_fields.is_some() {
+                    let width = self.current_fields(cx, i).len();
+                    self.vars.borrow_mut()[i].value = Datum::record(vec![Datum::Null; width]);
                     return Ok(());
                 }
             }
@@ -1094,16 +1098,20 @@ impl Interp {
         // A domain over a composite type takes a row as its base type does, then checks it.
         let base = base_type(&cx.se.env, rt.oid);
         if let Some(fields) = plfunc::composite_fields(cx, base) {
-            let row = match plfunc::live_attributes(cx, t.oid, v) {
+            let row = match crate::record_check::live_values(cx, t.oid, v) {
                 Datum::Null => Datum::Null,
                 Datum::Record(vals) if (t.oid == rt.oid || t.oid == base) && vals.len() == fields.len() => Datum::Record(vals),
                 Datum::Record(vals) => {
                     let got = super::rowmatch::RowColumns::of(cx, t, var_fields.as_deref());
-                    Datum::Record(super::rowmatch::convert_by_position(cx, vals, &got, &fields, mismatch)?)
+                    Datum::record(super::rowmatch::convert_by_position(cx, vals.into_fields(), &got, &fields, mismatch)?)
                 }
                 _ => return Err(PgError::new(SqlState::DATATYPE_MISMATCH, "cannot return non-composite value from function returning composite type")),
             };
-            return plfunc::check_domain(cx, plfunc::all_attributes(cx, base, row), rt);
+            let row = match row {
+                Datum::Record(fields) => crate::record_check::new_row(cx, base, fields.into_fields()),
+                other => other,
+            };
+            return plfunc::check_domain(cx, row, rt);
         }
         if rt.oid == oids::RECORD {
             if let (Some(desc), Datum::Record(vals)) = (&self.record_desc, &v) {
@@ -1147,7 +1155,7 @@ impl Interp {
                             return Err(mismatch(column_mismatch(cx, *st, *ft, name, k + 1)?));
                         }
                     }
-                    let record = plfunc::all_attributes(cx, base, Datum::Record(row));
+                    let record = crate::record_check::new_row(cx, base, row);
                     let record = plfunc::check_domain(cx, record, rt)?;
                     self.ret_rows.push(record);
                 }

@@ -76,7 +76,7 @@ fn wal_file_name(position: u64) -> String {
 fn wal_file_name_offset(args: &[Datum], _: &FuncCtx) -> Result<Datum> {
     let position = lsn(args, 0)?;
     let offset = (position % WAL_SEGMENT_SIZE) as i32;
-    Ok(Datum::Record(vec![Datum::text(wal_file_name(position)), Datum::Int4(offset)]))
+    Ok(Datum::record(vec![Datum::text(wal_file_name(position)), Datum::Int4(offset)]))
 }
 
 /// `pg_split_walfile_name`: segment number and timeline of a log file name in either case.
@@ -96,7 +96,7 @@ fn split_wal_file_name(args: &[Datum], _: &FuncCtx) -> Result<Datum> {
         return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("invalid WAL file name \"{name}\"")));
     };
     let number = u64::from(log) * SEGMENTS_PER_LOG_ID + u64::from(segment);
-    Ok(Datum::Record(vec![
+    Ok(Datum::record(vec![
         Datum::Numeric(Numeric::from_i128(i128::from(number))),
         Datum::Int8(i64::from(timeline)),
     ]))

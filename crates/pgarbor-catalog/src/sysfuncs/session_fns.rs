@@ -372,7 +372,7 @@ fn regtype_array(items: &[Oid]) -> Datum {
 }
 
 fn setting_record(s: SettingRow) -> Datum {
-    Datum::Record(vec![
+    Datum::record(vec![
         Datum::Text(s.name),
         opt_text(s.setting),
         opt_text(s.unit),
@@ -394,7 +394,7 @@ fn setting_record(s: SettingRow) -> Datum {
 }
 
 fn lock_record(l: &LockRow) -> Datum {
-    Datum::Record(vec![
+    Datum::record(vec![
         Datum::Text(l.locktype.clone()),
         opt_oid(l.database),
         opt_oid(l.relation),
@@ -439,7 +439,7 @@ pub(crate) fn timezone_clock(session: &dyn SessionInfo) -> Result<i64> {
 fn zone_record(name: Option<&str>, z: &tz::ZoneListing) -> Datum {
     let mut fields: Vec<Datum> = name.map(Datum::text).into_iter().collect();
     fields.extend([Datum::text(&z.abbrev), utc_offset(z), Datum::Bool(z.is_dst)]);
-    Datum::Record(fields)
+    Datum::record(fields)
 }
 
 /// `utc_offset` of the time zone listings.
@@ -449,7 +449,7 @@ pub(crate) fn utc_offset(z: &tz::ZoneListing) -> Datum {
 
 /// `pgarbor_branches()` OUT columns: name, parent, created, fork_point, size_bytes, is_default.
 fn branch_record(b: BranchRow) -> Datum {
-    Datum::Record(vec![
+    Datum::record(vec![
         Datum::text(b.name),
         b.parent.map_or(Datum::Null, Datum::text),
         Datum::TimestampTz(b.created),
@@ -460,7 +460,7 @@ fn branch_record(b: BranchRow) -> Datum {
 }
 
 fn cursor_record(c: CursorRow) -> Datum {
-    Datum::Record(vec![
+    Datum::record(vec![
         Datum::Text(c.name),
         Datum::Text(c.statement),
         Datum::Bool(c.is_holdable),
@@ -476,7 +476,7 @@ fn prepared_record(p: PreparedStatementRow) -> Datum {
         Some(v) => regtype_array(v),
         None => Datum::Null,
     };
-    Datum::Record(vec![
+    Datum::record(vec![
         Datum::Text(p.name),
         Datum::Text(p.statement),
         Datum::TimestampTz(p.prepare_time),
@@ -541,7 +541,7 @@ fn extension_records(versions: bool) -> Vec<Datum> {
     let mut out = Vec::new();
     for control in CONTROLS {
         if !versions {
-            out.push(Datum::Record(vec![
+            out.push(Datum::record(vec![
                 Datum::text(control.name),
                 Datum::text(control.default_version()),
                 Datum::text(control.comment),
@@ -549,7 +549,7 @@ fn extension_records(versions: bool) -> Vec<Datum> {
             continue;
         }
         for version in control.versions {
-            out.push(Datum::Record(vec![
+            out.push(Datum::record(vec![
                 Datum::text(control.name),
                 Datum::text(*version),
                 Datum::Bool(true),

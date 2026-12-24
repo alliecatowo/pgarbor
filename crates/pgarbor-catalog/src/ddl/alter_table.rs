@@ -1207,6 +1207,7 @@ impl<'a> CatalogTxn<'a> {
             }
             Ok(())
         })?;
+        self.renew_attribute_versions(table, attnum)?;
         self.stats_after_type_change(table, attnum, needs_rewrite)?;
 
         // Even a change that keeps the stored bytes counts, as in PostgreSQL.

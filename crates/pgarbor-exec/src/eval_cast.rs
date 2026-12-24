@@ -69,7 +69,7 @@ use pgarbor_types::array::Array;
 use pgarbor_types::cast::{apply_cast, plan_cast, record_field_casts, CastContext, CastPlan, CastStep};
 use pgarbor_types::datum::type_mismatch;
 use pgarbor_types::range::Range;
-use pgarbor_types::{oids, registry, Datum, TypeEnv, TypeId};
+use pgarbor_types::{oids, record_version, registry, Datum, TypeEnv, TypeId};
 
 use crate::context::{EngineServices, ExecContext, SessionEnv};
 use crate::eval::eval;
@@ -164,7 +164,7 @@ fn run_cast(cx: &mut ExecContext, plan: &CastPlan, value: Datum, arg_type: TypeI
                         None => Datum::Null,
                     });
                 }
-                Datum::Record(out)
+                crate::record_check::new_row(cx, to.oid, out)
             }
             step => {
                 let one = CastPlan { from: plan.from, to: plan.to, context: plan.context, steps: vec![step.clone()] };
@@ -354,13 +354,13 @@ pub fn eval_array(ex: &mut Executor, a: &ArrayExpr, row: &[Datum]) -> Result<Dat
     Ok(Datum::Array(Box::new(arr)))
 }
 
-/// `ROW(...)`: a record of the evaluated arguments in order.
-pub fn eval_row(ex: &mut Executor, r: &RowExpr, row: &[Datum]) -> Result<Datum> {
+/// `ROW(...)`: a row of type `ty` with the evaluated arguments in order.
+pub fn eval_row(ex: &mut Executor, r: &RowExpr, ty: TypeId, row: &[Datum]) -> Result<Datum> {
     let mut fields = Vec::with_capacity(r.args.len());
     for e in &r.args {
         fields.push(eval(ex, e, row)?);
     }
-    Ok(Datum::Record(fields))
+    Ok(crate::record_check::new_row(&ex.cx, ty.oid, fields))
 }
 
 /// `(composite).field`: NULL record -> NULL; otherwise the 1-based field of the record.
@@ -373,10 +373,10 @@ pub fn eval_field_select(ex: &mut Executor, f: &FieldSelect, result_type: TypeId
             let index = usize::try_from(idx).map_err(|_| PgError::internal("invalid composite field number"))?;
             crate::record_check::check_field_type(&ex.cx, f.arg.ty.oid, index, result_type)?;
             let io = ex.cx.se.io_ctx();
-            let reread = pgarbor_types::record_version::check_fields(io.env, io.config.composite_mismatch, f.arg.ty.oid, &fields)?;
-            let fields = reread.unwrap_or(fields);
-            if let Some(value) = fields.get(index) {
-                return Ok(value.clone());
+            let read = record_version::check_fields(io.env, io.config.composite_mismatch, f.arg.ty.oid, &fields)?;
+            let mut fields = read.unwrap_or_else(|| fields.into_fields());
+            if index < fields.len() {
+                return Ok(fields.swap_remove(index));
             }
             // Metadata-only ADD ATTRIBUTE can leave stored tuples physically shorter than the
             // current descriptor. PostgreSQL reads such trailing attributes as NULL.
@@ -574,26 +574,24 @@ pub fn eval_field_assign(ex: &mut Executor, f: &FieldAssignExpr, row: &[Datum]) 
 
 fn assign_field(ex: &mut Executor, f: &FieldAssignExpr, row: &[Datum], container: Datum) -> Result<Datum> {
     let index = usize::try_from(i64::from(f.field) - 1).map_err(|_| PgError::internal("invalid composite field number"))?;
-    let mut fields = match container {
-        Datum::Record(fields) => fields,
-        Datum::Null => {
-            let Some(desc) = ex.se().env.composite_fields(f.container.ty.oid) else {
-                return Err(PgError::internal("field assignment into a value without composite type"));
-            };
-            vec![Datum::Null; desc.len()]
-        }
+    let type_oid = f.container.ty.oid;
+    let Some(desc) = ex.se().env.composite_fields(type_oid) else {
+        return Err(PgError::internal("field assignment into a value without composite type"));
+    };
+    let mut fields = match crate::record_check::readable(&ex.cx, type_oid, container)? {
+        Datum::Record(fields) => fields.into_fields(),
+        Datum::Null => Vec::new(),
         other => return Err(type_mismatch("record", &other)),
     };
-    if fields.len() <= index {
-        fields.resize(index + 1, Datum::Null);
-    }
+    // A value made before the last attributes were added is shorter.
+    fields.resize(fields.len().max(desc.len()).max(index + 1), Datum::Null);
     fields[index] = if f.nested {
         let old = std::mem::replace(&mut fields[index], Datum::Null);
         assign_nested(ex, &f.value, row, old)?
     } else {
         eval(ex, &f.value, row)?
     };
-    Ok(Datum::Record(fields))
+    Ok(crate::record_check::new_row(&ex.cx, type_oid, fields))
 }
 
 /// Evaluate the next step of an assignment using the selected field or element of the parent.

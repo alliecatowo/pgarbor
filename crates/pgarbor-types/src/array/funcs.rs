@@ -1342,7 +1342,7 @@ fn pg_expandarray_fn(args: &[Datum], _ctx: &FuncCtx) -> Result<SetIter> {
         // `($1)[s]` with one subscript on a multi-dimensional array is NULL (fewer subscripts than dims).
         let x = if nd == 1 { a.items.get(k).cloned().unwrap_or(Datum::Null) } else { Datum::Null };
         let s = lb as i64 + k as i64;
-        out.push(Datum::Record(vec![x, Datum::Int4(s as i32)]));
+        out.push(Datum::record(vec![x, Datum::Int4(s as i32)]));
     }
     Ok(rows(out))
 }

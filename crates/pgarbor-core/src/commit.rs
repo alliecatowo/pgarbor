@@ -306,6 +306,7 @@ pub(crate) fn apply_commit(txn: &Txn, w: &mut WriteTxn<'_>) -> Result<pgarbor_co
             ops::remove_database(&mut t, &branch, oid)?;
         }
         directory::store_next_xid(&mut t, txn.engine.peek_next_txn_id())?;
+        txn.engine.store_attribute_version(&mut t)?;
         // In the same storage transaction as its writes: they are applied exactly once.
         if let Some(gid) = &txn.prepared_gid {
             directory::remove_prepared(&mut t, gid)?;

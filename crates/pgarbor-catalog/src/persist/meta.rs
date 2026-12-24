@@ -145,6 +145,11 @@ pub trait OidSource {
         Ok(())
     }
     fn next_oid(&mut self) -> Result<Oid>;
+    /// A new attribute version above `above` (PG `GetNextAttributeVersion`). A store kept in memory has no
+    /// values from before.
+    fn next_attribute_version(&mut self, above: u64) -> Result<u64> {
+        Ok(above + 1)
+    }
 }
 
 /// What `CatalogTxn::begin` needs: catalog writes plus OID allocation in one object (module docs).
@@ -195,6 +200,9 @@ impl OidSource for WithOids<'_> {
     }
     fn next_oid(&mut self) -> Result<Oid> {
         self.oids.next_oid()
+    }
+    fn next_attribute_version(&mut self, above: u64) -> Result<u64> {
+        self.oids.next_attribute_version(above)
     }
 }
 

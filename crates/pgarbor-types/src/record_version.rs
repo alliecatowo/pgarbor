@@ -1,19 +1,21 @@
 //! Composite values read after their row type was altered (PostgreSQL 18.7 `heaptuple.c`
-//! `heap_datum_check`, setting `composite_type_mismatch`).
+//! `heap_datum_check`, setting `composite_type_mismatch`; amendment `pgarbor-types-attribute-versions`).
 //!
-//! PostgreSQL stamps each composite datum with an attribute version and refuses to deform one whose
-//! version is stale. PGArbor's field values carry their own representation, so a value is stale when
-//! a field no longer has a representation its attribute's type can hold. A change that keeps the
-//! representation leaves the value readable.
+//! Every attribute of a composite type has a version, which grows when its type or that of an earlier
+//! attribute changes. A composite value carries the version its last attribute had when it was made
+//! ([`Stamp`]), so one comparison tells whether the current definition can read it.
 //!
 //! With `composite_type_mismatch = warn` PostgreSQL warns and deforms the old bytes with the current
 //! descriptor. That is done here by laying the old fields out as a PostgreSQL tuple does and reading
 //! the current types from those bytes. Where PostgreSQL would read past the tuple, follow a bogus
 //! pointer or hand out bytes that are not text, there is nothing to reproduce and the read is refused.
 
+use std::borrow::Cow;
+
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
 
-use crate::context::{CompositeMismatch, TypeEnv};
+use crate::composite::{Record, Stamp};
+use crate::context::{CompositeField, CompositeMismatch, RowTypeVersion, TypeEnv};
 use crate::datum::Datum;
 use crate::oids;
 
@@ -72,16 +74,145 @@ fn type_repr(env: &dyn TypeEnv, mut oid: Oid) -> Option<Repr> {
     })
 }
 
-/// Takes the fields of a value of composite type `type_oid` as its current definition reads them.
-/// `None`: as they are. A value that no longer fits is refused, or under `warn` reported and read
-/// again (`Some`). Other types (anonymous `record` included) are not checked.
+/// `fields` as a new value of composite type `type_oid`, or of a domain over one, stamped with the version
+/// the type has now. There is one field for each attribute, or one for each live one: the places of dropped
+/// attributes are then filled in. Fields of an anonymous row, or that do not fit the type, get no stamp.
+pub fn stamped(env: &dyn TypeEnv, type_oid: Oid, fields: Vec<Datum>) -> Record {
+    let Some((type_oid, now)) = composite_version(env, type_oid) else {
+        return fields.into();
+    };
+    let desc = if fields.len() == now.natts { None } else { env.composite_fields(type_oid) };
+    let fields = match desc {
+        Some(desc) if fields.len() == desc.iter().filter(|f| !f.dropped).count() => {
+            let mut live = fields.into_iter();
+            desc.iter().map(|f| if f.dropped { Datum::Null } else { live.next().unwrap_or(Datum::Null) }).collect()
+        }
+        _ => fields,
+    };
+    let stamp = if fields.len() == now.natts { Stamp::new(type_oid, now.version) } else { None };
+    Record::with_stamp(fields, stamp)
+}
+
+/// The composite type `oid` is or, as a domain, is over, and its version. An anonymous row has none.
+fn composite_version(env: &dyn TypeEnv, mut oid: Oid) -> Option<(Oid, RowTypeVersion)> {
+    loop {
+        if oid == oids::RECORD {
+            return None;
+        }
+        if let Some(now) = env.row_version(oid, usize::MAX) {
+            return Some((oid, now));
+        }
+        // Domains nest only finitely.
+        oid = env.type_info(oid).filter(|t| t.typtype == b'd')?.basetype;
+    }
+}
+
+/// Takes the fields of `value`, of composite type `type_oid`, as the type's definition reads them now: one
+/// for each attribute, dropped ones included. `None`: as they are. A value the type no longer fits is
+/// refused, or under `warn` reported and read again. Anonymous rows are not checked.
 ///
-/// A value holds its attributes by position, dropped ones included, possibly fewer than there are
-/// now, or the live attributes only (a PL/pgSQL row variable, a trigger's row). The field types tell
-/// which, and a value that is not of the full length can be given back filled up to it (`Some`), so
-/// that no reader takes it for the other layout. Where both layouts fit, as many fields as there are
-/// live attributes are taken for the live ones.
-pub fn check_fields(env: &dyn TypeEnv, mode: CompositeMismatch, type_oid: Oid, values: &[Datum]) -> Result<Option<Vec<Datum>>> {
+/// A value with a stamp says itself which type it has (PG `heap_datum_check`). One from a file written
+/// before attribute versions is judged by its field types ([`fit_by_types`]).
+pub fn check_fields(env: &dyn TypeEnv, mode: CompositeMismatch, type_oid: Oid, value: &Record) -> Result<Option<Vec<Datum>>> {
+    let Some(stamp) = value.stamp() else {
+        return fit_by_types(env, mode, type_oid, value);
+    };
+    // Of the last attribute the value has. Attributes added since do not matter.
+    let Some(now) = env.row_version(stamp.type_oid(), value.len()) else {
+        return Ok(None);
+    };
+    let filled = |mut read: Vec<Datum>| {
+        read.resize(now.natts, Datum::Null);
+        read
+    };
+    if value.is_empty() || (value.len() <= now.natts && now.version == stamp.version) {
+        return Ok((value.len() < now.natts).then(|| filled(value.to_vec())));
+    }
+    let altered = if stamp.version < now.version { ALTERED } else { OUTDATED };
+    report(env, mode, altered)?;
+    let expected: Vec<Option<Repr>> = match env.composite_fields(stamp.type_oid()) {
+        Some(fields) => fields.iter().map(|f| if f.dropped { None } else { type_repr(env, f.type_id.oid) }).collect(),
+        None => Vec::new(),
+    };
+    let values = &value[..value.len().min(now.natts)];
+    if fits(&expected, values) {
+        return Ok((value.len() != now.natts).then(|| filled(values.to_vec())));
+    }
+    reread(&expected, values).map(|read| Some(filled(read))).ok_or_else(unreadable)
+}
+
+/// `value` with the fields [`check_fields`] gives it, stamped with the version they now have.
+pub fn readable<'a>(env: &dyn TypeEnv, mode: CompositeMismatch, type_oid: Oid, value: &'a Record) -> Result<Cow<'a, Record>> {
+    Ok(match check_fields(env, mode, type_oid, value)? {
+        Some(fields) => Cow::Owned(stamped(env, own_type(type_oid, value), fields)),
+        None => Cow::Borrowed(value),
+    })
+}
+
+/// The type that names the fields of `value`, which an expression of type `type_oid` gave: a value of a
+/// named type stays one where it is seen as `record` or as a domain (PG reads the type from the datum).
+pub fn own_type(type_oid: Oid, value: &Record) -> Oid {
+    value.stamp().map_or(type_oid, |stamp| stamp.type_oid())
+}
+
+/// The live attributes of `fields`, the definition of composite type `oid`, by index, with the place of
+/// each in `value`. A value made before an attribute was added has no such place, and reads as NULL.
+pub fn slots(fields: &[CompositeField], oid: Oid, value: &Record) -> Result<Vec<(usize, usize)>> {
+    let live = fields.iter().enumerate().filter(|(_, f)| !f.dropped).map(|(i, _)| i);
+    if value.stamp().is_some() || value.len() == fields.len() {
+        return Ok(live.map(|i| (i, i)).collect());
+    }
+    let slots: Vec<(usize, usize)> = live.enumerate().map(|(slot, i)| (i, slot)).collect();
+    if value.len() > slots.len() {
+        return Err(PgError::internal(format!(
+            "record value has {} fields but composite type {oid} has {} columns",
+            value.len(),
+            slots.len()
+        )));
+    }
+    Ok(slots)
+}
+
+/// The live attributes of composite type `oid` with the field of `value` for each.
+pub fn attributes<'v>(env: &dyn TypeEnv, oid: Oid, value: &'v Record) -> Result<Vec<(CompositeField, &'v Datum)>> {
+    static MISSING: Datum = Datum::Null;
+    let fields =
+        env.composite_fields(oid).ok_or_else(|| PgError::internal(format!("cache lookup failed for composite type {oid}")))?;
+    let slots = slots(&fields, oid, value)?;
+    Ok(slots.into_iter().map(|(i, slot)| (fields[i].clone(), value.get(slot).unwrap_or(&MISSING))).collect())
+}
+
+const ALTERED: &str = "row type of datum tuple was altered after the datum's creation";
+const OUTDATED: &str = "using outdated tuple descriptor when deforming row type";
+
+/// The setting decides whether a value the type no longer fits is an error.
+fn report(env: &dyn TypeEnv, mode: CompositeMismatch, message: &str) -> Result<()> {
+    let error = PgError::new(SqlState(*b"22P07"), message).with_hint("See server log for additional details.");
+    match mode {
+        CompositeMismatch::Disabled => {}
+        CompositeMismatch::Warn => env.record_shapes().warn(error.with_severity(Severity::Warning)),
+        _ => return Err(error),
+    }
+    Ok(())
+}
+
+fn unreadable() -> PgError {
+    PgError::unimplemented("TYP-40", "this reading of an altered composite value with composite_type_mismatch = warn or disabled")
+}
+
+fn fits(expected: &[Option<Repr>], values: &[Datum]) -> bool {
+    !expected
+        .iter()
+        .zip(values)
+        .any(|(expected, value)| matches!((expected, value_repr(value)), (Some(e), Some(held)) if *e != held))
+}
+
+/// For a value of a file written before attribute versions. It holds its attributes by position, dropped
+/// ones included, possibly fewer than there are now, or the live attributes only (it was stored from a
+/// PL/pgSQL row variable or a trigger's row). The field types tell which, and a value that is not of the
+/// full length can be given back filled up to it (`Some`), so that no reader takes it for the other
+/// layout. Where both layouts fit, as many fields as there are live attributes are taken for the live ones.
+fn fit_by_types(env: &dyn TypeEnv, mode: CompositeMismatch, type_oid: Oid, values: &[Datum]) -> Result<Option<Vec<Datum>>> {
     if type_oid == oids::RECORD {
         return Ok(None);
     }
@@ -90,14 +221,8 @@ pub fn check_fields(env: &dyn TypeEnv, mode: CompositeMismatch, type_oid: Oid, v
     };
     let reprs: Vec<Option<Repr>> = fields.iter().map(|f| if f.dropped { None } else { type_repr(env, f.type_id.oid) }).collect();
     let live: Vec<Option<Repr>> = fields.iter().zip(&reprs).filter(|(f, _)| !f.dropped).map(|(_, r)| *r).collect();
-    let fits = |expected: &[Option<Repr>]| {
-        !expected
-            .iter()
-            .zip(values)
-            .any(|(expected, value)| matches!((expected, value_repr(value)), (Some(e), Some(held)) if *e != held))
-    };
     let dropped = live.len() != fields.len();
-    let live_only = dropped && values.len() <= live.len() && fits(&live) && (values.len() == live.len() || !fits(&reprs));
+    let live_only = dropped && values.len() <= live.len() && fits(&live, values) && (values.len() == live.len() || !fits(&reprs, values));
     let expected = if live_only { &live } else { &reprs };
     // Whether the value has to be rewritten to the full length.
     let refill = live_only || (dropped && values.len() == live.len());
@@ -113,22 +238,11 @@ pub fn check_fields(env: &dyn TypeEnv, mode: CompositeMismatch, type_oid: Oid, v
         full.extend(read);
         full
     };
-    if mode == CompositeMismatch::Disabled || fits(expected) {
+    if mode == CompositeMismatch::Disabled || fits(expected, values) {
         return Ok(refill.then(|| filled(values.to_vec())));
     }
-    let error = PgError::new(SqlState(*b"22P07"), "row type of datum tuple was altered after the datum's creation")
-        .with_hint("See server log for additional details.");
-    if mode != CompositeMismatch::Warn {
-        return Err(error);
-    }
-    env.record_shapes().warn(error.with_severity(Severity::Warning));
-    match reread(expected, values) {
-        Some(read) => Ok(Some(filled(read))),
-        None => Err(PgError::unimplemented(
-            "TYP-40",
-            "this reading of an altered composite value with composite_type_mismatch = warn",
-        )),
-    }
+    report(env, mode, ALTERED)?;
+    reread(expected, values).map(|read| Some(filled(read))).ok_or_else(unreadable)
 }
 
 /// `values` laid out as the data of a PostgreSQL tuple and deformed with the `expected` types

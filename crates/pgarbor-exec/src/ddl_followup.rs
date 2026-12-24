@@ -41,6 +41,7 @@ use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_core::sequence::SequenceParams;
 use pgarbor_sql::binder::target_table::type_default_of;
 use pgarbor_sql::ir::BoundExpr;
+use pgarbor_types::record_version;
 use pgarbor_types::range::{range_subtype_of, Range};
 use pgarbor_types::registry::base_type;
 use pgarbor_types::{Datum, TypeEnv, TypeId};
@@ -480,12 +481,12 @@ struct CompositeShape<'a> {
 
 impl CompositeShape<'_> {
     /// Move `fields` to the new attribute positions, NULL in dropped and added ones.
-    fn apply(&self, fields: &mut Vec<Datum>) {
+    fn apply(&self, mut fields: Vec<Datum>) -> Vec<Datum> {
         let live = self.old_dropped.iter().filter(|d| !**d).count();
         // A value built at run time may carry the live attributes only.
         if fields.len() == live && live < self.old_dropped.len() {
-            let mut values = std::mem::take(fields).into_iter();
-            *fields = self
+            let mut values = fields.into_iter();
+            fields = self
                 .old_dropped
                 .iter()
                 .map(|dropped| if *dropped { Datum::Null } else { values.next().unwrap_or(Datum::Null) })
@@ -497,20 +498,24 @@ impl CompositeShape<'_> {
                 *value = Datum::Null;
             }
         }
+        fields
     }
 
-    /// Reshape every value of the composite inside `value`, which has type `ty`.
-    fn walk(&self, env: &dyn TypeEnv, value: &mut Datum, ty: Oid) -> Result<()> {
+    /// Reshape every value of the composite inside `value`, which has type `ty`, that has no stamp to tell
+    /// which attributes it holds (it was written before attribute versions). Whether there was one.
+    fn walk(&self, env: &dyn TypeEnv, value: &mut Datum, ty: Oid) -> Result<bool> {
+        let mut changed = false;
         let ty = base_type(env, ty);
         match value {
             Datum::Record(fields) => {
-                if ty == self.type_oid {
-                    self.apply(fields);
+                if ty == self.type_oid && fields.stamp().is_none() {
+                    *fields = record_version::stamped(env, ty, self.apply(std::mem::take(fields).into_fields()));
+                    changed = true;
                 }
                 if let Some(defs) = env.composite_fields(ty) {
-                    for (field, def) in fields.iter_mut().zip(defs.iter()) {
+                    for (field, def) in fields.fields_mut().iter_mut().zip(defs.iter()) {
                         if !def.dropped {
-                            self.walk(env, field, def.type_id.oid)?;
+                            changed |= self.walk(env, field, def.type_id.oid)?;
                         }
                     }
                 }
@@ -518,36 +523,38 @@ impl CompositeShape<'_> {
             Datum::Array(array) => {
                 let elem = array.elem;
                 for item in &mut array.items {
-                    self.walk(env, item, elem)?;
+                    changed |= self.walk(env, item, elem)?;
                 }
             }
-            Datum::Range(range) => self.walk_range(env, range)?,
+            Datum::Range(range) => changed = self.walk_range(env, range)?,
             Datum::Multirange(multirange) => {
                 for range in &mut multirange.ranges {
-                    self.walk_range(env, range)?;
+                    changed |= self.walk_range(env, range)?;
                 }
             }
             _ => {}
         }
-        Ok(())
+        Ok(changed)
     }
 
-    fn walk_range(&self, env: &dyn TypeEnv, range: &mut Range) -> Result<()> {
+    fn walk_range(&self, env: &dyn TypeEnv, range: &mut Range) -> Result<bool> {
+        let mut changed = false;
         let Some(subtype) = range_subtype_of(env, range.type_oid) else {
             return Err(PgError::internal(format!("cache lookup failed for range type {}", range.type_oid)));
         };
         if let Some((lower, upper)) = &mut range.bounds {
             for bound in [lower, upper] {
                 if let Some(value) = &mut bound.value {
-                    self.walk(env, value, subtype)?;
+                    changed |= self.walk(env, value, subtype)?;
                 }
             }
         }
-        Ok(())
+        Ok(changed)
     }
 }
 
-/// Write every row of `table` again with column `attnum` reshaped, then rebuild its indexes.
+/// Write the rows of `table` again whose column `attnum` holds values without a stamp, reshaped and with
+/// one, then rebuild its indexes.
 fn conform_composite(ex: &mut Executor, table: Oid, attnum: i16, shape: &CompositeShape) -> Result<()> {
     let td = tabledesc::build_table_desc(ex.se(), table)?;
     let slot = slot_index(attnum)?;
@@ -563,9 +570,10 @@ fn conform_composite(ex: &mut Executor, table: Oid, attnum: i16, shape: &Composi
         let Some(value) = row.get_mut(slot) else {
             return Err(PgError::internal("row is shorter than its table"));
         };
-        shape.walk(&ex.se().env, value, column_type)?;
-        rowstore::store_version(ex, &td, rowid, &version, &row)?;
-        changed = true;
+        if shape.walk(&ex.se().env, value, column_type)? {
+            rowstore::store_version(ex, &td, rowid, &version, &row)?;
+            changed = true;
+        }
     }
     if changed {
         index_maint::rebuild_all(ex, &td)?;

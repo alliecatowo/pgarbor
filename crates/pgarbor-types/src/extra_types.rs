@@ -1103,7 +1103,7 @@ mod tests {
                     assert_eq!(pg_io::send(ctx, ty, &datum).unwrap(), packed);
                     assert_eq!(pg_io::recv(ctx, ty, &packed).unwrap(), datum);
 
-                    let row = vec![Datum::Null, Datum::Record(vec![datum])];
+                    let row = vec![Datum::Null, Datum::record(vec![datum])];
                     let tuple = crate::tuple::encode_row(&row).unwrap();
                     assert_eq!(tuple[0], 2);
                     assert_eq!(crate::tuple::decode_row(&tuple).unwrap(), row);

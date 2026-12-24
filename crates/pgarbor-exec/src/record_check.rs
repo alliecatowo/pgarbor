@@ -1,31 +1,89 @@
 //! Where the executor takes a composite value apart, it first makes sure the value can still be
 //! read with the current definition of its type (`pgarbor_types::record_version`).
 
+use std::rc::Rc;
+
 use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_types::composite::Stamp;
 use pgarbor_types::context::TypeEnv;
-use pgarbor_types::{Datum, TypeId};
+use pgarbor_types::datum::Record;
+use pgarbor_types::{record_version, Datum, TypeId};
 
 use crate::context::ExecContext;
 
+/// `fields`, one for each live attribute or for every one, as a new value of composite type `type_oid` or of a
+/// domain over it. For `record` they are an anonymous row.
+pub(crate) fn new_row(cx: &ExecContext, type_oid: Oid, fields: Vec<Datum>) -> Datum {
+    Datum::Record(record_version::stamped(&cx.se.env, type_oid, fields))
+}
+
 /// `value` as composite type `type_oid` now reads it; anything but a record passes.
 pub(crate) fn readable(cx: &ExecContext, type_oid: Oid, value: Datum) -> Result<Datum> {
-    let Datum::Record(fields) = value else {
+    let Datum::Record(value) = value else {
         return Ok(value);
     };
     let io = cx.se.io_ctx();
-    let reread = pgarbor_types::record_version::check_fields(io.env, io.config.composite_mismatch, type_oid, &fields)?;
-    Ok(Datum::Record(reread.unwrap_or(fields)))
+    let read = record_version::readable(io.env, io.config.composite_mismatch, type_oid, &value)?;
+    Ok(Datum::Record(match read {
+        std::borrow::Cow::Owned(read) => read,
+        std::borrow::Cow::Borrowed(_) => value,
+    }))
 }
 
-/// `value`, of composite type `type_oid`, without the places of dropped attributes. A value with as
-/// many fields as there are live attributes has none.
+/// `value`, which [`readable`] gave for type `type_oid`, as an anonymous row of the live attributes.
 pub(crate) fn live_values(cx: &ExecContext, type_oid: Oid, value: Datum) -> Datum {
-    match (value, cx.se.env.composite_fields(type_oid)) {
-        (Datum::Record(values), Some(fields)) if values.len() != fields.iter().filter(|f| !f.dropped).count() => {
-            let dropped = fields.iter().map(|f| f.dropped).chain(std::iter::repeat(false));
-            Datum::Record(values.into_iter().zip(dropped).filter(|(_, dropped)| !dropped).map(|(v, _)| v).collect())
+    let Datum::Record(value) = value else {
+        return value;
+    };
+    let type_oid = record_version::own_type(type_oid, &value);
+    let Some(fields) = cx.se.env.composite_fields(type_oid).filter(|fields| fields.iter().any(|f| f.dropped)) else {
+        return Datum::record(value.into_fields());
+    };
+    // Without a stamp, a value with as many fields as there are live attributes has no others.
+    if value.stamp().is_none() && value.len() == fields.iter().filter(|f| !f.dropped).count() {
+        return Datum::Record(value);
+    }
+    let dropped = fields.iter().map(|f| f.dropped).chain(std::iter::repeat(false));
+    Datum::Record(value.into_iter().zip(dropped).filter(|(_, dropped)| !dropped).map(|(v, _)| v).collect())
+}
+
+/// The definition of a composite type that the live fields of a PL/pgSQL variable follow: what a value
+/// that leaves the variable needs besides them.
+#[derive(Clone, Debug)]
+pub(crate) struct RowLayout {
+    stamp: Stamp,
+    /// Of every attribute.
+    dropped: Rc<[bool]>,
+}
+
+impl RowLayout {
+    /// The layout of a value of composite type `type_oid` made now; `None` for another type.
+    pub(crate) fn of_type(cx: &ExecContext, type_oid: Oid) -> Option<RowLayout> {
+        let version = cx.se.env.row_version(type_oid, usize::MAX)?.version;
+        let fields = cx.se.env.composite_fields(type_oid)?;
+        Some(RowLayout { stamp: Stamp::new(type_oid, version)?, dropped: fields.iter().map(|f| f.dropped).collect() })
+    }
+
+    /// The layout of `value`, which [`readable`] gave; `None` for an anonymous row.
+    pub(crate) fn of_value(cx: &ExecContext, value: &Datum) -> Option<RowLayout> {
+        let Datum::Record(value) = value else { return None };
+        RowLayout::of_type(cx, value.stamp()?.type_oid())
+    }
+
+    /// `live` as a value of the type, with a place for each dropped attribute.
+    pub(crate) fn outer_value(&self, live: &Record) -> Datum {
+        if live.len() != self.dropped.iter().filter(|dropped| !**dropped).count() {
+            return Datum::Record(live.clone());
         }
-        (value, _) => value,
+        let mut values = live.iter().cloned();
+        let all = self.dropped.iter().map(|dropped| if *dropped { Datum::Null } else { values.next().unwrap_or(Datum::Null) });
+        Datum::Record(Record::with_stamp(all.collect(), Some(self.stamp)))
+    }
+
+    /// Whether the type still has the definition this was made from.
+    pub(crate) fn is_current(&self, cx: &ExecContext) -> bool {
+        let now = cx.se.env.row_version(self.stamp.type_oid(), usize::MAX);
+        now.is_some_and(|now| now.version == self.stamp.version && now.natts == self.dropped.len())
     }
 }
 

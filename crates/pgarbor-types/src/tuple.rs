@@ -36,6 +36,7 @@
 //!     0x18 Bits       varint(bit count) packed MSB-first bytes
 //!     0x20 Range      varint(range type oid) u8(flags) value*(finite bounds, lower first)
 //!     0x21 Multirange varint(multirange type oid) varint(count) (0x20-tagged range)*count
+//!     0x22 Composite  varint(type oid) varint(version) varint(nfields) value*nfields  -- a record with a stamp
 //! range flags := 0x01 empty | 0x02 lower inclusive | 0x04 upper inclusive | 0x08 lower unbounded
 //!                | 0x10 upper unbounded
 //! ```
@@ -46,7 +47,8 @@
 //! `encode_row(decode_row(b)) == b` for every valid `b` (canonical encoding), tested with proptest.
 use crate::geometry::{Geo, GeoBox, Point};
 use crate::array::{Array, MAXDIM};
-use crate::datum::{Datum, Interval};
+use crate::composite::Stamp;
+use crate::datum::{Datum, Interval, Record};
 use crate::json::{jsonb_key_cmp, Jsonb};
 use crate::numeric::{Numeric, NUMERIC_MAX_DSCALE};
 use crate::range::{Multirange, Range};
@@ -94,6 +96,8 @@ const T_TSVECTOR: u8 = 0x1D;
 const T_TSQUERY: u8 = 0x1E;
 const T_RANGE: u8 = 0x20;
 const T_MULTIRANGE: u8 = 0x21;
+/// A record with a stamp (amendment `pgarbor-types-attribute-versions`).
+const T_COMPOSITE: u8 = 0x22;
 /// Followed by a shape byte and the shape's little-endian float8 fields (version 2 only).
 const T_GEO: u8 = 0x1C;
 const T_INET: u8 = 0x19;
@@ -325,7 +329,14 @@ fn put_value(value: &Datum, out: &mut Vec<u8>, depth: usize) -> Result<()> {
             out.push(*c);
         }
         Datum::Record(fields) => {
-            out.push(T_RECORD);
+            match fields.stamp() {
+                None => out.push(T_RECORD),
+                Some(stamp) => {
+                    out.push(T_COMPOSITE);
+                    put_varint(out, u64::from(stamp.type_oid()));
+                    put_varint(out, stamp.version);
+                }
+            }
             put_varint(out, fields.len() as u64);
             for f in fields {
                 put_value(f, out, depth + 1)?;
@@ -451,11 +462,25 @@ pub fn encode_row(values: &[Datum]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Whether some value in `row`, encoded as `encoded`, is a composite with a stamp, which older builds cannot read.
+pub fn has_stamps(row: &[Datum], encoded: &[u8]) -> bool {
+    fn stamped(value: &Datum) -> bool {
+        match value {
+            Datum::Array(array) => array.items.iter().any(stamped),
+            Datum::Record(fields) => fields.stamp().is_some() || fields.iter().any(stamped),
+            Datum::Range(range) => range.values().any(stamped),
+            Datum::Multirange(m) => m.ranges.iter().any(|range| range.values().any(stamped)),
+            _ => false,
+        }
+    }
+    encoded.first() == Some(&TUPLE_FORMAT_V2) && row.iter().any(stamped)
+}
+
 fn needs_v2(value: &Datum) -> bool {
     match value {
         Datum::Bits(_) | Datum::Geo(_) | Datum::Range(_) | Datum::Multirange(_) => true,
         Datum::Array(array) => array.items.iter().any(needs_v2),
-        Datum::Record(fields) => fields.iter().any(needs_v2),
+        Datum::Record(fields) => fields.stamp().is_some() || fields.iter().any(needs_v2),
         _ => false,
     }
 }
@@ -767,7 +792,11 @@ fn read_value(r: &mut Reader<'_>, depth: usize) -> Result<Datum> {
     match tag {
         T_JSONB => Ok(Datum::Jsonb(read_jsonb(r, depth + 1)?)),
         T_ARRAY => read_array(r, depth + 1),
-        T_RECORD => read_record(r, depth + 1),
+        T_RECORD => read_record(r, None, depth + 1),
+        T_COMPOSITE => {
+            let stamp = read_stamp(r)?;
+            read_record(r, Some(stamp), depth + 1)
+        }
         T_RANGE => Ok(Datum::Range(Box::new(read_range(r, depth + 1)?))),
         T_MULTIRANGE => read_multirange(r, depth + 1),
         _ => read_leaf(r, tag),
@@ -851,13 +880,24 @@ fn read_array(r: &mut Reader<'_>, depth: usize) -> Result<Datum> {
 }
 
 #[inline(never)]
-fn read_record(r: &mut Reader<'_>, depth: usize) -> Result<Datum> {
+fn read_record(r: &mut Reader<'_>, stamp: Option<Stamp>, depth: usize) -> Result<Datum> {
     let n = r.count()?;
     let mut fields = Vec::with_capacity(n);
     for _ in 0..n {
         fields.push(read_value(r, depth)?);
     }
-    Ok(Datum::Record(fields))
+    Ok(Datum::Record(Record::with_stamp(fields, stamp)))
+}
+
+/// Type and version in front of a stamped record.
+fn read_stamp(r: &mut Reader<'_>) -> Result<Stamp> {
+    if r.version != TUPLE_FORMAT_V2 {
+        return Err(bad("composite value requires tuple version 2"));
+    }
+    r.saw_v2 = true;
+    let type_oid = u32::try_from(r.varint()?).map_err(|_| bad("composite type oid out of range"))?;
+    let version = r.varint()?;
+    Stamp::new(type_oid, version).ok_or_else(|| bad("composite value without a type"))
 }
 
 /// Range header after the tag: type OID and flags.
@@ -918,6 +958,10 @@ fn skip_value(r: &mut Reader<'_>, depth: usize) -> Result<()> {
         T_JSONB => skip_jsonb(r, depth + 1),
         T_ARRAY => skip_array(r, depth + 1),
         T_RECORD => skip_record(r, depth + 1),
+        T_COMPOSITE => {
+            read_stamp(r)?;
+            skip_record(r, depth + 1)
+        }
         T_RANGE => skip_range(r, depth + 1),
         T_MULTIRANGE => skip_multirange(r, depth + 1),
         _ => skip_leaf(r, tag),
@@ -1099,7 +1143,7 @@ mod tests {
             }),
             Datum::Oid(u32::MAX),
             Datum::Char(0),
-            Datum::Record(vec![Datum::Int4(1), Datum::Record(vec![Datum::text("x"), Datum::Null])]),
+            Datum::record(vec![Datum::Int4(1), Datum::record(vec![Datum::text("x"), Datum::Null])]),
         ]
     }
 

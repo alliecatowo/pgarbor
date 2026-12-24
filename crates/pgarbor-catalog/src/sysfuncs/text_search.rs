@@ -31,7 +31,7 @@ pub fn call_set(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Res
                 .iter()
                 .enumerate()
                 .map(|(i, (alias, description))| {
-                    Datum::Record(vec![Datum::Int4(i as i32 + 1), text(alias), text(description)])
+                    Datum::record(vec![Datum::Int4(i as i32 + 1), text(alias), text(description)])
                 })
                 .collect())
         }
@@ -39,7 +39,7 @@ pub fn call_set(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Res
             check_parser(ctx, parser)?;
             Ok(parse(document)?
                 .into_iter()
-                .map(|t| Datum::Record(vec![Datum::Int4(i32::from(t.kind)), text(t.text)]))
+                .map(|t| Datum::record(vec![Datum::Int4(i32::from(t.kind)), text(t.text)]))
                 .collect())
         }
         ("ts_debug", [Datum::Oid(config), Datum::Text(document)]) => debug(ctx, *config, document),
@@ -106,7 +106,7 @@ fn debug(ctx: &CatalogCallCtx, config: Oid, document: &str) -> Result<Vec<Datum>
             Some((d, found)) => (Datum::Oid(d), found.map_or(Datum::Null, |f| array(oids::TEXT, f))),
             None => (Datum::Null, Datum::Null),
         };
-        rows.push(Datum::Record(vec![
+        rows.push(Datum::record(vec![
             text(alias),
             text(description),
             text(token.text),

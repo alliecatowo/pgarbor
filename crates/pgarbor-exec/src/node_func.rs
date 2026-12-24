@@ -129,12 +129,12 @@ impl FunctionScanOp {
                 ExprKind::JsonTable(table) => {
                     let rows = crate::eval_json::json_table_rows(ex, table, &[])?;
                     self.keep(ex, &rows);
-                    Box::new(rows.into_iter().map(|r| Ok(Datum::Record(r))))
+                    Box::new(rows.into_iter().map(|r| Ok(Datum::record(r))))
                 }
                 ExprKind::Xml(table) if matches!(table.op, XmlOp::Table { .. }) => {
                     let rows = crate::eval_xml::table_rows(ex, table, &[])?;
                     self.keep(ex, &rows);
-                    Box::new(rows.into_iter().map(|r| Ok(Datum::Record(r))))
+                    Box::new(rows.into_iter().map(|r| Ok(Datum::record(r))))
                 }
                 _ => {
                     // Not a call (defensive): a scalar expression yields exactly one row.
@@ -180,13 +180,20 @@ impl FunctionScanOp {
                     let composite = item.expr.ty.oid == pgarbor_types::oids::RECORD
                         || ex.se().env.composite_fields(item.expr.ty.oid).is_some();
                     if composite {
+                        let value = crate::record_check::readable(&ex.cx, item.expr.ty.oid, value)?;
+                        // The columns of a column definition list are live attributes. Those of a named type
+                        // keep a place for each dropped one.
+                        let value = if item.expr.ty.oid == pgarbor_types::oids::RECORD {
+                            crate::record_check::live_values(&ex.cx, item.expr.ty.oid, value)
+                        } else {
+                            value
+                        };
                         if let (pgarbor_types::oids::RECORD, Datum::Record(fields)) = (item.expr.ty.oid, &value) {
                             check_returned_row(ex, fields, &item.columns)?;
                         }
                         match value {
                             Datum::Record(fields) if fields.len() == width => row.extend(fields),
-                            // A row built from the live attributes only: the columns of the item
-                            // keep a place for each dropped one.
+                            // A row built from the live attributes only.
                             Datum::Record(fields) if ex.se().env.composite_fields(item.expr.ty.oid).is_some_and(|desc| {
                                 desc.len() == width && desc.iter().filter(|a| !a.dropped).count() == fields.len()
                             }) => {

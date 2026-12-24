@@ -35,7 +35,7 @@ pub fn call_set(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Res
                 Datum::Text(pgarbor_types::io::output(&io, ty, v)?)
             });
         }
-        rows.push(Datum::Record(vec![
+        rows.push(Datum::record(vec![
             Datum::Int4(i32::try_from(index).unwrap_or(i32::MAX)),
             Datum::array(Array::from_vec(TypeId::TEXT.oid, values)),
             Datum::array(Array::from_vec(TypeId::BOOL.oid, nulls)),

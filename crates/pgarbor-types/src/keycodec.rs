@@ -872,7 +872,7 @@ mod tests {
         let ty = anon_record::record_type(env(), [TypeId::of(oids::BPCHAR_ARRAY)]).unwrap();
         let key = |value: &str| {
             let array = Array::from_vec(oids::TEXT, vec![Datum::text(value)]);
-            encode_key_vec(env(), &[KeyColumn::asc(ty)], &[Datum::Record(vec![Datum::array(array)])]).unwrap()
+            encode_key_vec(env(), &[KeyColumn::asc(ty)], &[Datum::record(vec![Datum::array(array)])]).unwrap()
         };
         assert_eq!(key("x "), key("x"));
     }
@@ -900,7 +900,7 @@ mod tests {
     fn shaped_record_needs_a_comparison_for_a_null_column_too() {
         let ty = anon_record::record_type(env(), [TypeId::INT4, TypeId::of(oids::JSON)]).unwrap();
         let mut out = vec![42];
-        let value = Datum::Record(vec![Datum::Int4(1), Datum::Null]);
+        let value = Datum::record(vec![Datum::Int4(1), Datum::Null]);
         let err = encode_value(env(), &KeyColumn::asc(ty), &value, &mut out).unwrap_err();
         assert_eq!(err.sqlstate, SqlState::UNDEFINED_FUNCTION);
         assert_eq!(out, [42]);

@@ -119,6 +119,8 @@ pub struct CatalogTxn<'a> {
     pub(crate) new_storage: Vec<Oid>,
     /// Who writes the catalog rows ([`CatalogTxn::written_by`]).
     version: Option<RowVersion>,
+    /// Attribute versions for the next relation the statement creates ([`CatalogTxn::with_attribute_versions`]).
+    attribute_versions: Option<Vec<u64>>,
 }
 
 impl<'a> CatalogTxn<'a> {
@@ -145,6 +147,7 @@ impl<'a> CatalogTxn<'a> {
             version: None,
             recent_xmin: None,
             new_storage: Vec::new(),
+            attribute_versions: None,
         })
     }
 
@@ -202,6 +205,37 @@ impl<'a> CatalogTxn<'a> {
         Err(PgError::internal("OID source returned only in-use OIDs"))
     }
 
+    /// Versions for the attributes that `relation`, new or changed, has more than the stored one: a new
+    /// relation gets one for all its attributes, an added attribute one of its own (PG
+    /// `heap_create_with_catalog`, `ATExecAddColumn`).
+    fn give_attribute_versions(&mut self, relation: &mut Relation) -> Result<()> {
+        if !relation.kind.has_rowtype() {
+            return Ok(());
+        }
+        let Some(known) = self.data.relations.get(&relation.oid).map(|old| old.columns.len()) else {
+            if !relation.columns.is_empty() {
+                let version = self.store.next_attribute_version(0)?;
+                relation.columns.iter_mut().for_each(|c| c.version = version);
+            }
+            return Ok(());
+        };
+        for added in known..relation.columns.len() {
+            relation.columns[added].version = self.store.next_attribute_version(relation.last_version())?;
+        }
+        Ok(())
+    }
+
+    /// The type of attribute `attnum` of `relation` changed: it and every later one get a new version, as
+    /// values made before cannot be read past it (PG `ATExecAlterColumnType`).
+    pub(crate) fn renew_attribute_versions(&mut self, relation: Oid, attnum: i16) -> Result<()> {
+        let last = self.data.relations.get(&relation).map_or(0, Relation::last_version);
+        let version = self.store.next_attribute_version(last)?;
+        self.update_relation(relation, |r| {
+            r.columns.iter_mut().filter(|c| c.attnum >= attnum).for_each(|c| c.version = version);
+            Ok(())
+        })
+    }
+
     /// Insert or replace an object (write-through).
     /// The statistics of `relation` as the store shows them, which can be newer than `data`.
     pub(crate) fn stored_stats(&self, relation: Oid) -> Result<Option<std::sync::Arc<crate::model::RelationStats>>> {
@@ -209,7 +243,10 @@ impl<'a> CatalogTxn<'a> {
         persist::stats::read_table_stats(&*self.store, relation, indexes)
     }
 
-    pub fn put(&mut self, obj: CatalogObject) -> Result<()> {
+    pub fn put(&mut self, mut obj: CatalogObject) -> Result<()> {
+        if let CatalogObject::Relation(relation) = &mut obj {
+            self.give_attribute_versions(relation)?;
+        }
         // Statistics are no part of the schema: no version of the catalog changes with them.
         if matches!(obj, CatalogObject::Stats(_)) {
             persist::put_object_version(&mut *self.store, &obj, None)?;

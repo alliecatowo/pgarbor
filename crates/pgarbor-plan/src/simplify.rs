@@ -445,7 +445,10 @@ fn try_fold(ctx: &PlanContext, e: &BoundExpr) -> Result<Option<Datum>> {
             let arr = subscript::construct(a.elem_type, items, a.multidims)?;
             Ok(Some(Datum::Array(Box::new(arr))))
         }
-        ExprKind::Row(r) => Ok(const_values(&r.args).map(Datum::Record)),
+        ExprKind::Row(r) => {
+            let stamped = |values| Datum::Record(pgarbor_types::record_version::stamped(ctx.env, e.ty.oid, values));
+            Ok(const_values(&r.args).map(stamped))
+        }
         ExprKind::FieldSelect(f) => match f.arg.as_const() {
             None => Ok(None),
             Some(Datum::Null) => Ok(Some(Datum::Null)),

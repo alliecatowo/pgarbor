@@ -428,30 +428,9 @@ fn array_cmp(env: &dyn TypeEnv, elem: &Kind, x: &Array, y: &Array, eq: bool) -> 
 
 /// The type and declared collation of each live (non-dropped) field of composite `oid`, paired with the
 /// matching values.
-fn composite_pairs<'a>(env: &dyn TypeEnv, oid: Oid, vals: &'a [Datum]) -> Result<Vec<((Oid, Oid), &'a Datum)>> {
-    let fields = env
-        .composite_fields(oid)
-        .ok_or_else(|| PgError::internal(format!("cache lookup failed for composite type {oid}")))?;
-    let live = fields.iter().filter(|f| !f.dropped).count();
-    let mut out = Vec::with_capacity(live);
-    if vals.len() == fields.len() {
-        for (f, v) in fields.iter().zip(vals.iter()) {
-            if !f.dropped {
-                out.push(((f.type_id.oid, f.collation), v));
-            }
-        }
-    } else if vals.len() == live {
-        for (f, v) in fields.iter().filter(|f| !f.dropped).zip(vals.iter()) {
-            out.push(((f.type_id.oid, f.collation), v));
-        }
-    } else {
-        return Err(PgError::internal(format!(
-            "record value has {} fields but composite type {oid} has {} columns",
-            vals.len(),
-            live
-        )));
-    }
-    Ok(out)
+fn composite_pairs<'a>(env: &dyn TypeEnv, oid: Oid, vals: &'a crate::datum::Record) -> Result<Vec<((Oid, Oid), &'a Datum)>> {
+    let attributes = crate::record_version::attributes(env, oid, vals)?;
+    Ok(attributes.into_iter().map(|(f, v)| ((f.type_id.oid, f.collation), v)).collect())
 }
 
 /// The type name of a column of an anonymous record, which carries no descriptor: the usual type of the
@@ -509,7 +488,7 @@ fn check_similar_columns(a: &Datum, b: &Datum, column: usize) -> Result<()> {
     ))
 }
 
-fn record_cmp(env: &dyn TypeEnv, kind: &Kind, x: &[Datum], y: &[Datum], eq: bool) -> Result<Ordering> {
+fn record_cmp(env: &dyn TypeEnv, kind: &Kind, x: &crate::datum::Record, y: &crate::datum::Record, eq: bool) -> Result<Ordering> {
     if let Kind::Composite(oid) = kind {
         let px = composite_pairs(env, *oid, x)?;
         let py = composite_pairs(env, *oid, y)?;
@@ -1234,7 +1213,7 @@ mod tests {
     fn unknown_record_column_fails_only_when_reached() {
         // PG record_cmp: columns before the unknown one decide first; equal columns reach it and fail.
         let ty = crate::anon_record::record_type(env(), [TypeId::INT4, TypeId::of(oids::UNKNOWN)]).unwrap();
-        let row = |n: i32| Datum::Record(vec![Datum::Int4(n), Datum::text("a")]);
+        let row = |n: i32| Datum::record(vec![Datum::Int4(n), Datum::text("a")]);
         assert_eq!(cmp_datums(env(), ty, &row(1), &row(2)).unwrap(), Ordering::Less);
         let e = cmp_datums(env(), ty, &row(1), &row(1)).unwrap_err();
         assert_eq!(e.message, "could not identify a comparison function for type unknown");
@@ -1364,7 +1343,7 @@ mod tests {
     fn anonymous_records_compare_by_their_shape() {
         let env = crate::registry::builtin_env();
         let ty = anon_record::record_type(env, [TypeId::of(oids::BPCHAR)]).unwrap();
-        let row = |s: &str| Datum::Record(vec![Datum::Text(s.into())]);
+        let row = |s: &str| Datum::record(vec![Datum::Text(s.into())]);
         assert_eq!(cmp_datums(env, ty, &row("a "), &row("a")).unwrap(), Ordering::Equal);
     }
 

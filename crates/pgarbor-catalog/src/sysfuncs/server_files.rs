@@ -126,7 +126,7 @@ fn stat(ctx: &CatalogCallCtx, proc: &BuiltinProc, path: &Datum, missing_ok: bool
     match locate(&path) {
         Place::DataDirectory => {
             let started = Datum::TimestampTz(ctx.session.server_start_time());
-            Ok(Datum::Record(vec![
+            Ok(Datum::record(vec![
                 Datum::Int8(0),
                 started.clone(),
                 started.clone(),

@@ -51,7 +51,7 @@ mod autovacuum;
 mod exported;
 
 pub use alloc::IdAllocator;
-pub use pgarbor_storage::{FEATURE_LONG_VALUES, FEATURE_PAGE_ROOM};
+pub use pgarbor_storage::{FEATURE_COMPOSITE_VERSIONS, FEATURE_LONG_VALUES, FEATURE_PAGE_ROOM};
 pub use diag::{ActivityRow, LockRow};
 pub use engine::{BranchAdminOptions, BranchHead, Engine};
 pub use locks::{AdvisoryKey, AdvisoryMode, AdvisoryScope, LockManager, LockMode, LockTag, UnlockResult};

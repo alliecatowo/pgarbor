@@ -184,8 +184,8 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
             });
             Ok(match proc.name {
                 "pg_describe_object" => Datum::Null,
-                "pg_identify_object" => Datum::Record(vec![word, Datum::Null, Datum::Null, Datum::Null]),
-                _ => Datum::Record(vec![word, Datum::Null, Datum::Null]),
+                "pg_identify_object" => Datum::record(vec![word, Datum::Null, Datum::Null, Datum::Null]),
+                _ => Datum::record(vec![word, Datum::Null, Datum::Null]),
             })
         }
         "pg_describe_object" => {
@@ -200,13 +200,13 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
                 None => None,
             };
             Ok(match (ty, ident) {
-                (Some(t), Some(i)) => Datum::Record(vec![
+                (Some(t), Some(i)) => Datum::record(vec![
                     Datum::text(t),
                     opt_text(i.schema.map(|s| qi(&s)).transpose()?),
                     opt_text(i.name.map(|n| qi(&n)).transpose()?),
                     Datum::Text(i.identity),
                 ]),
-                (ty, _) => Datum::Record(vec![Datum::text(ty.unwrap_or(missing_type_word(addr.class))), Datum::Null, Datum::Null, Datum::Null]),
+                (ty, _) => Datum::record(vec![Datum::text(ty.unwrap_or(missing_type_word(addr.class))), Datum::Null, Datum::Null, Datum::Null]),
             })
         }
         "pg_identify_object_as_address" => {
@@ -217,8 +217,8 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
                 None => None,
             };
             Ok(match (ty, ident) {
-                (Some(t), Some(i)) => Datum::Record(vec![Datum::text(t), text_array(i.names), text_array(i.args)]),
-                (ty, _) => Datum::Record(vec![Datum::text(ty.unwrap_or(missing_type_word(addr.class))), Datum::Null, Datum::Null]),
+                (Some(t), Some(i)) => Datum::record(vec![Datum::text(t), text_array(i.names), text_array(i.args)]),
+                (ty, _) => Datum::record(vec![Datum::text(ty.unwrap_or(missing_type_word(addr.class))), Datum::Null, Datum::Null]),
             })
         }
         "pg_get_object_address" => {

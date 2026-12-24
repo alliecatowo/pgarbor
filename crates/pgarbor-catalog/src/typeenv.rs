@@ -63,7 +63,7 @@ use crate::model::{Column, RangeTypeDef, Relation, StoredCast, TypeDef, TypeObj}
 use crate::snapshot::UserTypeRef;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::{builtin_operator, builtin_proc};
-use pgarbor_types::context::{CompositeField, EnumLabel, RegKind, TypeEnv};
+use pgarbor_types::context::{CompositeField, EnumLabel, RegKind, RowTypeVersion, TypeEnv};
 use pgarbor_types::names::{display_name, parse_type_string};
 use pgarbor_types::range::{Canonical, RangeInfo};
 use pgarbor_types::registry::{self, TypeInfo};
@@ -970,6 +970,16 @@ impl TypeEnv for CatalogEnv {
     }
     fn composite_fields(&self, type_oid: Oid) -> Option<Arc<[CompositeField]>> {
         self.composite_fields_of(type_oid).ok().flatten()
+    }
+    fn row_version(&self, type_oid: Oid, attnum: usize) -> Option<RowTypeVersion> {
+        let Some(UserTypeRef::RowType(relid)) = self.snapshot().user_type(type_oid) else {
+            // The relations of the system are not versioned.
+            let fields = self.composite_fields(type_oid)?;
+            return Some(RowTypeVersion { natts: fields.len(), version: 0 });
+        };
+        let columns = &self.snapshot().relation(relid)?.columns;
+        let version = columns.get(attnum.wrapping_sub(1)).or(columns.last()).map_or(0, |c| c.version);
+        Some(RowTypeVersion { natts: columns.len(), version })
     }
     fn rowtype_inherits(&self, child: Oid, parent: Oid) -> bool {
         let snap = self.snapshot();

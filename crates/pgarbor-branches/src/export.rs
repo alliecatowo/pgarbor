@@ -200,7 +200,8 @@ fn write_export(
     // 6. Directory tree.
     let next_xid = crate::directory::next_xid(&snap.directory())?;
     let oldest_xid = crate::directory::oldest_xid(&snap.directory())?;
-    let entries = standalone_directory_entries(&new_rec, origin, next_xid, oldest_xid)?;
+    let version = crate::directory::attribute_version(&snap.directory())?;
+    let entries = standalone_directory_entries(&new_rec, origin, next_xid, oldest_xid, version)?;
     let dir = b.build_tree(&mut entries.into_iter().map(Ok))?;
     b.finish(dir)?;
     Ok(new_rec)
@@ -211,7 +212,7 @@ fn dest_exists(vfs: &Arc<dyn Vfs>, dest: &Path) -> Result<bool> {
 }
 
 /// Directory entries of a standalone file holding exactly `rec`, in ascending key order:
-/// `B`+id → `rec.encode()`, `Mdefault_branch` → id, `Mformat` → 1, `Mnext_xid` and `Moldest_xid` → the source's,
+/// `B`+id → `rec.encode()`, `Mattribute_version` if the source has it, `Mdefault_branch` → id, `Mformat` → 1, `Mnext_xid` and `Moldest_xid` → the source's,
 /// if it has them, `Morigin` → origin JSON, `N`+name → id. (Bytes: `B`=0x42 < `M`=0x4D < `N`=0x4E;
 /// `default_branch` < `format` < `next_xid` < `origin`.)
 pub fn standalone_directory_entries(
@@ -219,12 +220,16 @@ pub fn standalone_directory_entries(
     origin: &ExportOrigin,
     next_xid: Option<u64>,
     oldest_xid: Option<u64>,
+    attribute_version: Option<u64>,
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-    let mut entries = vec![
-        (keys::branch_key(&rec.id), rec.encode()?),
+    let mut entries = vec![(keys::branch_key(&rec.id), rec.encode()?)];
+    if let Some(version) = attribute_version {
+        entries.push((keys::meta_key(meta::META_ATTRIBUTE_VERSION), version.to_le_bytes().to_vec()));
+    }
+    entries.extend([
         (keys::meta_key(meta::META_DEFAULT_BRANCH), meta::encode_default_branch(&rec.id)),
         (keys::meta_key(meta::META_FORMAT), meta::encode_format(DIRECTORY_FORMAT_VERSION)),
-    ];
+    ]);
     if let Some(next) = next_xid {
         entries.push((keys::meta_key(meta::META_NEXT_XID), next.to_le_bytes().to_vec()));
     }
@@ -367,7 +372,7 @@ mod tests {
         };
         // Encoding is another lease; tolerate its absence but check ordering when it works.
         for next_xid in [None, Some(77)] {
-            if let Ok(e) = standalone_directory_entries(&rec, &origin, next_xid, None) {
+            if let Ok(e) = standalone_directory_entries(&rec, &origin, next_xid, None, None) {
                 assert_eq!(e.len(), 5 + usize::from(next_xid.is_some()));
                 assert!(e.windows(2).all(|w| w[0].0 < w[1].0));
                 assert_eq!(e.last().map(|(k, _)| k.as_slice()), Some(&b"Nmain"[..]));

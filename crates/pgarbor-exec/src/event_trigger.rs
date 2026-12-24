@@ -382,7 +382,7 @@ fn text_array(items: Vec<String>) -> Datum {
 
 /// One `pg_event_trigger_dropped_objects()` row (PG column order).
 fn dropped_row(l: &Listed) -> Datum {
-    Datum::Record(vec![
+    Datum::record(vec![
         Datum::Oid(l.addr.class.classid()),
         Datum::Oid(l.addr.oid),
         Datum::Int4(l.addr.sub_id),
@@ -433,7 +433,7 @@ fn command_rows(env: &CatalogEnv, commands: &[Command]) -> Result<Vec<Datum>> {
             Command::DefaultPrivileges { objects } => nameless("ALTER DEFAULT PRIVILEGES", objects),
         };
         row.extend([in_extension.clone(), Datum::Null]);
-        rows.push(Datum::Record(row));
+        rows.push(Datum::record(row));
     }
     Ok(rows)
 }

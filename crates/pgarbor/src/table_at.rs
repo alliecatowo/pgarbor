@@ -106,7 +106,7 @@ impl Iterator for Rows {
 
     fn next(&mut self) -> Option<Self::Item> {
         match self.pull() {
-            Ok(row) => row.map(|row| Ok(Datum::Record(row))),
+            Ok(row) => row.map(|row| Ok(Datum::record(row))),
             Err(error) => {
                 self.reader = None;
                 Some(Err(error))

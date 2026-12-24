@@ -6,10 +6,12 @@ use std::rc::Rc;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::plpgsql::{PlOptions, PlTarget, VarConflict};
 use pgarbor_types::context::TypeEnv;
+use pgarbor_types::datum::Record;
 use pgarbor_types::{anon_record, oids, Datum, TypeId};
 
 use crate::context::ExecContext;
 use crate::plfunc;
+use crate::record_check::RowLayout;
 
 /// One PL/pgSQL variable (scalar, row, record or cursor).
 #[derive(Clone, Debug)]
@@ -26,8 +28,9 @@ pub struct Var {
     pub collation: Oid,
     /// Bound cursor declaration (`c CURSOR (args) FOR query`).
     pub cursor: Option<Rc<CursorDecl>>,
-    /// Row variables of a composite type with dropped attributes: which attributes those are.
-    pub layout: Option<Rc<[bool]>>,
+    /// The composite type the value is of, with its definition when the value was assigned: the declared type
+    /// of a row variable, that of the value in a record variable. `None` for an anonymous row.
+    pub layout: Option<RowLayout>,
 }
 
 #[derive(Clone, Debug)]
@@ -41,13 +44,10 @@ pub struct CursorDecl {
 
 impl Var {
     /// The value as it leaves the function. A variable holds the live attributes only, a value of a
-    /// composite type keeps a place for every dropped one.
+    /// composite type keeps a place for every dropped one and knows its type.
     pub fn outer_value(&self) -> Datum {
         match (&self.layout, &self.value) {
-            (Some(dropped), Datum::Record(values)) if values.len() == dropped.iter().filter(|d| !**d).count() => {
-                let mut live = values.iter().cloned();
-                Datum::Record(dropped.iter().map(|d| if *d { Datum::Null } else { live.next().unwrap_or(Datum::Null) }).collect())
-            }
+            (Some(layout), Datum::Record(live)) => layout.outer_value(live),
             _ => self.value.clone(),
         }
     }
@@ -246,7 +246,7 @@ impl Interp {
         let rec_fields = if ty.oid == oids::RECORD { None } else { plfunc::composite_fields(cx, ty.oid) };
         let is_rec = ty.oid == oids::RECORD;
         // A row variable holds the live attributes only.
-        let layout = plfunc::dropped_attributes(cx, ty.oid);
+        let layout = RowLayout::of_type(cx, ty.oid);
         let value = crate::record_check::live_values(cx, ty.oid, value);
         let var = Var {
             layout,
@@ -339,6 +339,7 @@ impl Interp {
     pub fn assign_var(&mut self, cx: &mut ExecContext, idx: usize, value: Datum, from: TypeId) -> Result<()> {
         let var = self.var(idx).ok_or_else(|| PgError::internal("PL/pgSQL variable index out of range"))?;
         let mut value = crate::record_check::readable(cx, from.oid, value)?;
+        let layout = RowLayout::of_value(cx, &value);
         // Record and row variables hold the live attributes of a composite type only.
         if var.is_record() || var.rec_fields.is_some() {
             value = crate::record_check::live_values(cx, from.oid, value);
@@ -356,7 +357,10 @@ impl Interp {
                         let types = anon_record::field_types(&cx.se.env, from)?;
                         Some(types.iter().enumerate().map(|(i, t)| (format!("f{}", i + 1), *t)).collect())
                     })
-                    .or_else(|| record_fields_of(&value, from)),
+                    .or_else(|| match &value {
+                        Datum::Record(values) => record_fields_of(values, from),
+                        _ => None,
+                    }),
             };
             if !matches!(value, Datum::Record(_) | Datum::Null) {
                 return Err(PgError::new(SqlState::DATATYPE_MISMATCH, "cannot assign non-composite value to a record variable"));
@@ -372,21 +376,23 @@ impl Interp {
             v.value = value;
             v.ty = ty;
             v.rec_fields = fields;
+            v.layout = layout;
             return Ok(());
         }
-        if let Some(fields) = var.rec_fields.clone() {
+        if var.rec_fields.is_some() {
+            let fields = self.current_fields(cx, idx);
             // Row variable of a composite type: field-wise coercion.
             let new = match value {
                 Datum::Null => Datum::Null,
                 Datum::Record(vals) => {
-                    let src_fields = plfunc::composite_fields(cx, from.oid).or_else(|| record_fields_of(&Datum::Record(vals.clone()), from));
+                    let src_fields = plfunc::composite_fields(cx, from.oid).or_else(|| record_fields_of(&vals, from));
                     let mut out = Vec::with_capacity(fields.len());
                     for (i, (_, ft)) in fields.iter().enumerate() {
                         let v = vals.get(i).cloned().unwrap_or(Datum::Null);
                         let st = src_fields.as_ref().and_then(|s| s.get(i)).map(|s| s.1).unwrap_or(*ft);
                         out.push(plfunc::coerce_value(cx, v, st, *ft)?);
                     }
-                    Datum::Record(out)
+                    Datum::record(out)
                 }
                 _ => return Err(PgError::new(SqlState::DATATYPE_MISMATCH, "cannot assign non-composite value to a row variable")),
             };
@@ -404,6 +410,17 @@ impl Interp {
         Ok(())
     }
 
+    /// The fields of row variable `idx`, for a new value: those its type has now (PG `revalidate_rectypeid`).
+    pub fn current_fields(&self, cx: &ExecContext, idx: usize) -> Vec<(String, TypeId)> {
+        let mut vars = self.vars.borrow_mut();
+        let var = &mut vars[idx];
+        if var.layout.as_ref().is_some_and(|layout| !layout.is_current(cx)) {
+            var.layout = RowLayout::of_type(cx, var.ty.oid);
+            var.rec_fields = plfunc::composite_fields(cx, var.ty.oid);
+        }
+        var.rec_fields.clone().unwrap_or_default()
+    }
+
     fn assign_field(&mut self, cx: &mut ExecContext, idx: usize, field: &str, value: Datum, from: TypeId) -> Result<()> {
         let var = self.var(idx).ok_or_else(|| PgError::internal("PL/pgSQL variable index out of range"))?;
         let fields = match &var.rec_fields {
@@ -416,14 +433,14 @@ impl Interp {
         let mut vars = self.vars.borrow_mut();
         let target = &mut vars[idx];
         let mut vals = match std::mem::replace(&mut target.value, Datum::Null) {
-            Datum::Record(v) => v,
+            Datum::Record(v) => v.into_fields(),
             _ => vec![Datum::Null; fields.len()],
         };
         if vals.len() < fields.len() {
             vals.resize(fields.len(), Datum::Null);
         }
         vals[pos] = v;
-        target.value = Datum::Record(vals);
+        target.value = Datum::record(vals);
         Ok(())
     }
 
@@ -561,17 +578,9 @@ fn split_slice(text: &str) -> Option<(&str, &str)> {
 }
 
 /// Field names/types of an anonymous record value (`f1`, `f2`, ... with types read from the values).
-pub fn record_fields_of(value: &Datum, ty: TypeId) -> Option<Vec<(String, TypeId)>> {
+pub fn record_fields_of(values: &Record, ty: TypeId) -> Option<Vec<(String, TypeId)>> {
     let _ = ty;
-    match value {
-        Datum::Record(vals) => Some(
-            vals.iter()
-                .enumerate()
-                .map(|(i, v)| (format!("f{}", i + 1), TypeId::of(datum_type(v))))
-                .collect(),
-        ),
-        _ => None,
-    }
+    Some(values.iter().enumerate().map(|(i, v)| (format!("f{}", i + 1), TypeId::of(datum_type(v)))).collect())
 }
 
 /// A plausible type for a bare datum (anonymous record fields).

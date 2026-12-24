@@ -41,6 +41,15 @@ pub struct CompositeField {
     pub collation: Oid,
 }
 
+/// What [`TypeEnv::row_version`] knows about a composite type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowTypeVersion {
+    /// Number of attributes, dropped ones included.
+    pub natts: usize,
+    /// Version of the attribute asked for, or of the last one when there are fewer.
+    pub version: u64,
+}
+
 /// Which reg* namespace a name lookup targets.
 // CONTRACT
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -123,6 +132,12 @@ pub trait TypeEnv {
     /// Attributes of a composite type (by the composite TYPE oid), or None.
     fn composite_fields(&self, _type_oid: Oid) -> Option<Arc<[CompositeField]>> {
         None
+    }
+    /// Version of attribute `attnum` of composite type `type_oid`, or `None` for another type. Values are
+    /// made and checked with it, so it should not build [`Self::composite_fields`].
+    fn row_version(&self, type_oid: Oid, _attnum: usize) -> Option<RowTypeVersion> {
+        let fields = self.composite_fields(type_oid)?;
+        Some(RowTypeVersion { natts: fields.len(), version: 0 })
     }
     /// Whether the table of row type `child` inherits, directly or not, from the table of row type
     /// `parent` (PG `typeInheritsFrom`).
