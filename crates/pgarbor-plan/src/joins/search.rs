@@ -538,6 +538,39 @@ impl Search {
         Ok(unique)
     }
 
+    /// A semijoin whose right side is one relation with at most one row for each row of the left side is an inner
+    /// join (PG `reduce_unique_semijoins`).
+    pub fn reduce_unique_semijoins(&mut self, st: &PlannerState) -> Result<()> {
+        let mut at = 0;
+        while let Some(special) = self.p.specials.get(at) {
+            let (kind, x, y) = (special.kind, special.min_left, special.min_right);
+            let entry = y.single().filter(|_| kind == Kind::Semi);
+            let Some((rel, id)) = entry.and_then(|id| Some((*self.at.get(&y)?, id))) else {
+                at += 1;
+                continue;
+            };
+            let both = x.or(y);
+            let mut clauses: Vec<usize> = self.rels[rel].joins.clone();
+            clauses.retain(|c| self.p.clauses[*c].required.within(both));
+            clauses.extend(self.p.join_equalities(st, both, x, y, false));
+            let mut keys = Vec::new();
+            for c in clauses.iter().map(|c| &self.p.clauses[*c]) {
+                if !c.joins || c.families.is_empty() {
+                    continue;
+                }
+                let (Some(outer_is_left), Some((a, b))) = (c.sides(x, y), c.operands()) else { continue };
+                keys.push((self.p.plain(if outer_is_left { b } else { a })?, c.families.to_vec()));
+            }
+            match self.p.entry(id) {
+                Some(entry) if !keys.is_empty() && crate::join::is_unique_by(st, &entry.plan, &keys) => {
+                    self.p.specials.remove(at);
+                }
+                _ => at += 1,
+            }
+        }
+        Ok(())
+    }
+
     fn add_paths(
         &mut self,
         st: &mut PlannerState,

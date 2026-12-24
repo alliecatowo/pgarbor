@@ -261,6 +261,7 @@ mod values_list_operands;
 mod ctas_column_collation;
 mod distinct_volatile_keys;
 mod join_removal_collations;
+mod unique_semijoin;
 mod lateral_join_order;
 mod self_join_derived;
 mod range_containment_operator;

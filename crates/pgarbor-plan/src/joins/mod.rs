@@ -66,6 +66,7 @@ pub(crate) fn paths(st: &mut PlannerState, lp: &LogicalPlan, goal: &Goal, equal:
         s.keys = keys;
     }
     s.read_entries(st)?;
+    s.reduce_unique_semijoins(st)?;
     s.p.shares = Some(Default::default());
     let top = s.join_all(st, &groups)?;
     let (rows, width) = (s.rels[top].rows, s.rels[top].width);
