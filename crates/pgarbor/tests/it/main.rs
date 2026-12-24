@@ -10,6 +10,7 @@ mod numa_shmem_view;
 mod activity_query_id;
 mod currtid_relation_kinds;
 mod subscription_stats_reset;
+mod indeterminate_collation_hashing;
 mod with_statement_rules;
 mod brin_opclasses;
 mod planner_review_repairs;
