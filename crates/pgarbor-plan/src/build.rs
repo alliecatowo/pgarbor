@@ -149,7 +149,7 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
     let sel = with_forms.as_ref().unwrap_or(sel);
     let listed = crate::values_any::convert_select(st, sel)?;
     let sel = listed.as_ref().unwrap_or(sel);
-    let (without, pulled) = match semijoin::pull_up(sel)? {
+    let (without, pulled) = match semijoin::pull_up(st.ctx.env, sel)? {
         Some((sel, pulled)) => (Some(sel), pulled),
         None => (None, Vec::new()),
     };
