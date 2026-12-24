@@ -126,7 +126,17 @@ pub struct CatalogSnapshot {
     still_read: Option<Arc<BTreeSet<Oid>>>,
 }
 
+thread_local! {
+    static LOADS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 impl CatalogSnapshot {
+    /// How many catalogs this thread has read from storage, each at a cost that grows with the catalog.
+    /// Tests compare two readings to see that a statement builds no more than it needs.
+    pub fn loads_on_this_thread() -> u64 {
+        LOADS.with(std::cell::Cell::get)
+    }
+
     /// The columns of all the relations, which the planner asks for at each scan of `pg_attribute`.
     pub fn user_columns(&self) -> usize {
         *self.inner.user_columns.get_or_init(|| self.data().relations.values().map(|r| r.columns.len()).sum())
@@ -134,6 +144,7 @@ impl CatalogSnapshot {
 
     /// Load from storage: `read_version` + `load_data` + [`CatalogSnapshot::build`].
     pub fn load(kv: &dyn KvRead) -> Result<CatalogSnapshot> {
+        LOADS.with(|loads| loads.set(loads.get() + 1));
         let version = persist::read_version(kv)?;
         let data = persist::load_data(kv)?;
         crate::ri_rows::upgrade(version, CatalogSnapshot::build(version, data)?)
@@ -168,6 +179,11 @@ impl CatalogSnapshot {
         data.stats_stamp.1 = stamp;
         let inner = SnapshotInner { version: self.inner.version, data, idx: self.inner.idx.clone(), type_orders: Default::default(), user_columns: Default::default() };
         CatalogSnapshot { inner: Arc::new(inner), still_read: self.still_read.clone() }
+    }
+
+    /// Whether [`Self::as_read_from`] left a partition in that the catalog has as being detached.
+    pub fn reads_detaching(&self) -> bool {
+        self.still_read.is_some()
     }
 
     /// This catalog for a transaction that reads its rows as of an older snapshot, when the catalog was
