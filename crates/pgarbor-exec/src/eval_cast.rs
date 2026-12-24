@@ -90,7 +90,7 @@ fn cast_evaluated(ex: &mut Executor, c: &CastExpr, result_type: TypeId, value: D
     if value.is_null() && c.plan.user_functions().is_empty() {
         return Ok(Datum::Null);
     }
-    let out = run_cast(ex.cx, &c.plan, value, c.arg.ty, result_type)?;
+    let out = run_cast(ex.cx, &c.plan, value, c.arg.ty, result_type).inspect_err(|_| note_soft_failure(ex, c))?;
     // An I/O conversion builds its result as the target's input function does, which checks every
     // domain inside the value. The outer domain's check is already in the cast plan.
     if c.plan.steps.iter().any(|s| matches!(s, CastStep::ViaIo { .. }))
@@ -99,8 +99,16 @@ fn cast_evaluated(ex: &mut Executor, c: &CastExpr, result_type: TypeId, value: D
         let base = registry::base_type(&ex.se().env, result_type.oid);
         check_container_parts(ex, base, &out)?;
     }
-    check_cast_domains(ex, &c.plan.steps, &out)?;
+    check_cast_domains(ex, &c.plan.steps, &out).inspect_err(|_| note_soft_failure(ex, c))?;
     Ok(out)
+}
+
+fn note_soft_failure(ex: &mut Executor, c: &CastExpr) {
+    let mut soft = false;
+    c.plan.for_each_step(&mut |_, step| soft |= matches!(step, CastStep::ViaIo { .. } | CastStep::DomainCheck { .. }));
+    if soft {
+        ex.cx.stmt.soft_failed = Some(std::ptr::from_ref(c) as usize);
+    }
 }
 
 /// PG `ExecInitFunc` checks EXECUTE on every function an expression calls, and an array coercion keeps

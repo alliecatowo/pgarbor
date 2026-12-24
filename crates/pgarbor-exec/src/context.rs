@@ -545,6 +545,9 @@ pub struct StmtState {
     /// `TableDesc` cache for this statement (see `tabledesc::table_desc`). Invalidated when the
     /// catalog snapshot is replaced (DDL clears it).
     pub tables: RefCell<HashMap<Oid, Rc<TableDesc>>>,
+    /// The cast node (by address) whose I/O conversion or domain check failed last: the errors PG
+    /// reports softly, which `eval_json` needs to tell from the others.
+    pub(crate) soft_failed: Option<usize>,
     /// Set for a statement whose client takes the rows of the SELECTs that rules add to it (a simple
     /// Query message): `crate::rewritten` puts them here.
     pub rule_rows: Option<Vec<crate::rewritten::RuleRows>>,

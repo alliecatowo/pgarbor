@@ -2,10 +2,11 @@
 //! `ExecEvalJsonConstructor`, `nodeTableFuncscan.c` / `JsonTable*`).
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_sql::ir::{
-    BoundExpr, ExprKind, IsJsonExpr, IsJsonKind, JsonBehavior, JsonCtorExpr, JsonCtorKind, JsonTableColumn, JsonTableExpr, JsonTableLevel,
+    BoundExpr, CastExpr, ExprKind, IsJsonExpr, IsJsonKind, JsonBehavior, JsonCtorExpr, JsonCtorKind, JsonTableColumn, JsonTableExpr, JsonTableLevel,
     JsonWrapper, SqlJsonExpr, SqlJsonOp,
 };
 use pgarbor_types::text::encoding::{TextCodec, UTF8};
+use pgarbor_types::cast::CastStep;
 use pgarbor_types::json::parse::{self, JsonValue};
 use pgarbor_types::json::Jsonb;
 use pgarbor_types::jsonpath::datetime::{Dt, Zone};
@@ -377,28 +378,36 @@ fn default_value(ex: &mut Executor, e: &SqlJsonExpr, empty: bool, d: &BoundExpr,
         };
         return coerce_item(ex, e, Some(Item::Json(Cow::Owned(json))), row).map_err(|err| coercion_error(err, empty, "DEFAULT"));
     }
+    ex.cx.stmt.soft_failed = None;
     let value = eval(ex, d, row);
-    // With ERROR ON ERROR nothing here is a soft error. Otherwise PG `transformJsonBehavior` coerces a boolean
-    // default at run time (`json_populate_type`) unless the type is integer, and a domain is checked at run
-    // time too (a null it refuses as well); their errors name the clause. Any other cast is planned, and its
-    // error is raised as it is.
+    // With ERROR ON ERROR nothing here is a soft error. Otherwise PG `ExecInitJsonExpr` collects the soft
+    // errors of the default and rethrows them, naming the clause, only when its top node is an I/O
+    // conversion, a domain check or a coercion it runs itself: a boolean default of a type other than
+    // integer (`transformJsonBehavior`). Under any other node the default is silently NULL.
     if matches!(e.on_error, Some(JsonBehavior::Error)) {
         return value;
     }
-    value.map_err(|err| {
-        let runtime = match &d.kind {
-            ExprKind::CoerceToDomain(_) => true,
-            ExprKind::Cast(c) => {
-                let env: &dyn TypeEnv = &ex.cx.se.env;
-                err.sqlstate == SqlState::CHECK_VIOLATION
-                    // A cast that is not immutable is not folded by PG's planner: it fails softly, as it runs.
-                    || d.volatility() != pgarbor_types::catalog_data::Volatility::Immutable
-                    || (c.arg.ty.oid == oids::BOOL && pgarbor_types::registry::base_type(env, d.ty.oid) != oids::INT4)
-            }
-            _ => false,
-        };
-        if runtime { coercion_error(err, empty, "DEFAULT") } else { err }
-    })
+    let Err(err) = value else { return value };
+    // An immutable conversion is folded by PG's planner, so its error is raised as it is.
+    let stable = d.volatility() != pgarbor_types::catalog_data::Volatility::Immutable;
+    let rethrown = match &d.kind {
+        ExprKind::CoerceToDomain(_) => true,
+        ExprKind::Cast(c) => {
+            let env: &dyn TypeEnv = &ex.cx.se.env;
+            err.sqlstate == SqlState::CHECK_VIOLATION
+                || (stable && matches!(c.plan.steps.last(), Some(CastStep::ViaIo { .. } | CastStep::DomainCheck { .. })))
+                || (c.arg.ty.oid == oids::BOOL && pgarbor_types::registry::base_type(env, d.ty.oid) != oids::INT4)
+        }
+        _ => false,
+    };
+    if rethrown {
+        return Err(coercion_error(err, empty, "DEFAULT"));
+    }
+    let failed = ex.cx.stmt.soft_failed.take();
+    let soft = stable
+        && catchable(&err)
+        && d.any(&mut |x| matches!(&x.kind, ExprKind::Cast(c) if Some(std::ptr::from_ref::<CastExpr>(c) as usize) == failed));
+    if soft { Ok(Datum::Null) } else { Err(err) }
 }
 
 /// A bound expression that is the NULL constant (possibly under a cast).
