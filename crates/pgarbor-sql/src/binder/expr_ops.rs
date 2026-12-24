@@ -921,7 +921,7 @@ fn bind_in_items(
         }
     }
     for item in separate {
-        let (l, r) = match (in_row_fields(&x), in_row_fields(&item)) {
+        let (l, r) = match (row_fields_of(&x), row_fields_of(&item)) {
             (Some(l), Some(r)) => (CmpOperand::Row(l, pos), CmpOperand::Row(r, pos)),
             _ => (x.clone(), item),
         };
@@ -934,13 +934,17 @@ fn bind_in_items(
     })
 }
 
-/// The fields of a row operand as PG's `transformAExprIn` sees it: that code tests the transformed
-/// operands for `RowExpr`, so a composite cast of a row constructor (`ROW(1,NULL)::ct1`, bound as a
-/// row with coerced fields) compares field by field, unlike the `=` operator, which tests raw syntax.
-fn in_row_fields(op: &CmpOperand) -> Option<Vec<BoundArg>> {
-    let CmpOperand::Scalar(arg) = op else { return None };
-    let ExprKind::Row(row) = &arg.expr.kind else { return None };
-    Some(row.args.iter().map(|e| BoundArg::new(e.clone(), arg.pos)).collect())
+/// The fields of a row operand as PG's `transformAExprIn` and `transformAExprDistinct` see it: both test the
+/// transformed operands for `RowExpr`. A `ROW(...)` is one, and so is a composite cast of a row constructor
+/// (`ROW(1,NULL)::ct1`, bound as a row with coerced fields). The `=` operator tests raw syntax, so it does not.
+fn row_fields_of(op: &CmpOperand) -> Option<Vec<BoundArg>> {
+    match op {
+        CmpOperand::Row(fields, _) => Some(fields.clone()),
+        CmpOperand::Scalar(arg) => match &arg.expr.kind {
+            ExprKind::Row(row) => Some(row.args.iter().map(|e| BoundArg::new(e.clone(), arg.pos)).collect()),
+            _ => None,
+        },
+    }
 }
 
 /// Does the expression use a column of the query being bound (PG `contain_vars_of_level(.., 0)`)?
@@ -1151,6 +1155,10 @@ pub fn bind_distinct_from(
     let r = bind_cmp_operand(b, right, ec)?;
     // PG locates the A_Expr at the `IS` token.
     let pos = op_pos.or_else(|| b.pos(left));
+    let (l, r) = match (row_fields_of(&l), row_fields_of(&r)) {
+        (Some(lf), Some(rf)) => (CmpOperand::Row(lf, pos), CmpOperand::Row(rf, pos)),
+        _ => (l, r),
+    };
     match (l, r) {
         (CmpOperand::Row(l, _), CmpOperand::Row(r, _)) => {
             // PG `make_row_distinct_op`: zero-length rows are not distinct.

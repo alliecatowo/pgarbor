@@ -51,3 +51,22 @@ fn single_item_in_over_a_composite_compares_fields_like_postgres() {
     assert_eq!(rows(&mut s, "SELECT ROW(1,NULL)::in_ct1 IN (ROW(1,NULL)::in_ct1, ROW(2,NULL)::in_ct1)"), pgarbor_types::Datum::Bool(true));
     assert_eq!(rows(&mut s, "SELECT ROW(2,'a')::in_ct1 IN (ROW(1,'a')::in_ct1)"), pgarbor_types::Datum::Bool(false));
 }
+
+#[test]
+fn is_distinct_over_a_composite_compares_fields_like_postgres() {
+    // A composite cast of a row constructor is a RowExpr to PostgreSQL's IS DISTINCT FROM, compared field by field;
+    // two composites of different column types fail on the first column's operator. PostgreSQL 18: f, t, t, t, f, f
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TYPE dx_ct1 AS (a int, b text)");
+    execute(&mut s, "CREATE TYPE dx_ct2 AS (a text, b int)");
+    let rows = |s: &mut pgarbor::Session, q: &str| support::rows(s, q)[0][0].clone();
+    assert_eq!(rows(&mut s, "SELECT ROW(1,NULL)::dx_ct1 IS DISTINCT FROM ROW(1,NULL)::dx_ct1"), pgarbor_types::Datum::Bool(false));
+    assert_eq!(rows(&mut s, "SELECT ROW(1,'a')::dx_ct1 IS DISTINCT FROM ROW(1,NULL)::dx_ct1"), pgarbor_types::Datum::Bool(true));
+    assert_eq!(rows(&mut s, "SELECT ROW(1,NULL)::dx_ct1 IS NOT DISTINCT FROM ROW(1,NULL)::dx_ct1"), pgarbor_types::Datum::Bool(true));
+    assert_eq!(rows(&mut s, "SELECT ROW(1,NULL)::dx_ct1 IS DISTINCT FROM ROW(2,NULL)::dx_ct1"), pgarbor_types::Datum::Bool(true));
+    assert_eq!(rows(&mut s, "SELECT ROW(1,'a')::dx_ct1 IS DISTINCT FROM ROW(1,'a')::dx_ct1"), pgarbor_types::Datum::Bool(false));
+    assert_eq!(rows(&mut s, "SELECT ROW(1,NULL) IS DISTINCT FROM ROW(1,NULL)::dx_ct1"), pgarbor_types::Datum::Bool(false));
+    let message = s.simple_query("SELECT ROW(1,NULL)::dx_ct1 IS DISTINCT FROM ROW(1,NULL)::dx_ct2").expect_err("types").message;
+    assert_eq!(message, "operator does not exist: integer = text");
+}
