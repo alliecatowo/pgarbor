@@ -4,7 +4,7 @@ use pgarbor_sql::ir::{Aggref, BoundExpr, ExprKind, NullTest, SubLinkKind, SubPla
 use pgarbor_types::catalog_data::{AggKind, Volatility};
 use pgarbor_types::{oids, Datum, TypeId};
 
-use crate::context::PlannerState;
+use crate::context::{PlanOptions, PlannerState};
 use crate::index;
 use crate::logical::{LogicalAggregate, LogicalNode, LogicalPlan, LogicalScan, ScanReads, ScanSource};
 use crate::plan::{Estimate, LimitNode, NodeKind, OutCol, PlanNode, ProjectNode, ResultNode, SortKeySpec, SubPlanDef};
@@ -71,7 +71,15 @@ pub(crate) fn by_index(
     let per_row = crate::cost::CPU_OPERATOR_COST * transitions;
     let whole = child.est.total_cost + per_row * child.est.rows;
     let (indexed, all) = (lookups + crate::cost::CPU_TUPLE_COST, whole + crate::cost::CPU_TUPLE_COST);
-    if reading_all_wins(Cost { startup: whole, total: all }, Cost { startup: lookups, total: indexed }) {
+    // Fewer disabled nodes win before any cost.
+    let options = &st.ctx.options;
+    let disabled: usize = found.iter().map(|f| disabled_nodes(&f.scan, options)).sum();
+    let wins = match disabled_nodes(child, options).cmp(&disabled) {
+        std::cmp::Ordering::Less => true,
+        std::cmp::Ordering::Greater => false,
+        std::cmp::Ordering::Equal => reading_all_wins(Cost { startup: whole, total: all }, Cost { startup: lookups, total: indexed }),
+    };
+    if wins {
         return Ok(None);
     }
 
@@ -178,6 +186,11 @@ fn reading_all_wins(all: Cost, indexed: Cost) -> bool {
         return true;
     }
     all.total <= indexed.total * EXACT && indexed.startup > all.startup * EXACT
+}
+
+fn disabled_nodes(node: &PlanNode, options: &PlanOptions) -> usize {
+    let below: usize = node.children().into_iter().map(|c| disabled_nodes(c, options)).sum();
+    below + usize::from(crate::explain_fmt::is_disabled(&node.kind, options))
 }
 
 fn one_level_down(e: BoundExpr) -> Result<BoundExpr> {

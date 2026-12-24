@@ -31,4 +31,9 @@ fn an_index_answers_min_and_max_with_conditions() {
     assert!(plan.iter().any(|l| l.trim() == "InitPlan 1"), "{plan:?}");
     let values = lines(&mut s, "SELECT f || ':' || coalesce((SELECT min(a) FROM t WHERE a > f)::text, '-') FROM o ORDER BY f");
     assert_eq!(values, ["0:1", "5000:5001", "20000:-"]);
+    // A plan with disabled nodes loses to one without, whatever it costs.
+    execute(&mut s, "SET enable_indexscan = off");
+    execute(&mut s, "SET enable_indexonlyscan = off");
+    let plan = lines(&mut s, "EXPLAIN (COSTS OFF) SELECT min(a) FROM t");
+    assert_eq!(plan[0], "Aggregate", "{plan:?}");
 }
