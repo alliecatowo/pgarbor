@@ -9,6 +9,7 @@ mod support;
 mod rescanned_functions;
 mod review_215_queries;
 
+mod dml_dummy_relation;
 mod merge_on_pushdown;
 mod after_trigger_role;
 mod plpgsql_raise_legacy_strings;
