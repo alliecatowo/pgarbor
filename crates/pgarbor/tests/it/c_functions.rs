@@ -105,3 +105,17 @@ fn a_type_over_native_input_and_output_takes_modifiers_and_refuses_bad_text_outr
     let e = s.simple_query(sql).expect_err(sql);
     assert_eq!(e.message, "invalid input syntax for type widget: \"(1,2)\"");
 }
+
+/// A builtin input function reads the modifier, which a user type does not hand on yet.
+#[test]
+fn a_type_over_a_builtin_input_takes_no_modifier_functions() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TYPE money2");
+    execute(&mut s, "CREATE FUNCTION money2_in(cstring) RETURNS money2 LANGUAGE internal STRICT IMMUTABLE AS 'numeric_in'");
+    execute(&mut s, "CREATE FUNCTION money2_out(money2) RETURNS cstring LANGUAGE internal STRICT IMMUTABLE AS 'numeric_out'");
+    let sql = "CREATE TYPE money2 (input = money2_in, output = money2_out, \
+               typmod_in = numerictypmodin, typmod_out = numerictypmodout)";
+    let e = s.simple_query(sql).expect_err(sql);
+    assert_eq!((e.sqlstate.code(), e.message.as_str()), ("0A000", "CREATE TYPE option typmod_in is not supported by PGArbor yet"));
+}
