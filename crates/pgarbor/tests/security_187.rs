@@ -268,3 +268,67 @@ fn referential_actions_call_casts_as_the_owner_of_the_declaring_table() {
         &[("SELECT DISTINCT f, who FROM seen ORDER BY 1, 2", "k2t|b; t2k|b"), ("SELECT count(*) FROM f", "0")],
     );
 }
+
+/// `tableoid` of a row that a policy or a view checks is that of the partition that holds it.
+#[test]
+fn checks_see_the_tableoid_of_the_partition() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE p(k int PRIMARY KEY, secret int) PARTITION BY RANGE (k)");
+    execute(&mut s, "CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (0) TO (100); INSERT INTO p VALUES (1, 100)");
+    execute(&mut s, "CREATE VIEW vp AS SELECT * FROM p WHERE tableoid = 'p'::regclass");
+    execute(&mut s, "CREATE VIEW vp2 AS SELECT * FROM p WHERE tableoid = 'p2'::regclass");
+    check(
+        &mut s,
+        &[
+            (
+                "INSERT INTO vp VALUES (1, 1) ON CONFLICT (k) DO UPDATE SET secret = 4 RETURNING *",
+                "55000 conflicting row is not visible through view \"vp\"",
+            ),
+            ("INSERT INTO vp2 VALUES (1, 1) ON CONFLICT (k) DO UPDATE SET secret = 100 RETURNING *", "1|100"),
+        ],
+    );
+    execute(&mut s, "CREATE ROLE u; GRANT ALL ON p TO u; ALTER TABLE p ENABLE ROW LEVEL SECURITY");
+    execute(&mut s, "CREATE POLICY a ON p USING (tableoid = 'p'::regclass); SET ROLE u");
+    let refused = "42501 new row violates row-level security policy for table \"p\"";
+    check(
+        &mut s,
+        &[
+            ("SELECT * FROM p", ""),
+            ("INSERT INTO p VALUES (1, 1) ON CONFLICT (k) DO UPDATE SET secret = 1 / (p.secret - 100)", refused),
+            ("INSERT INTO p VALUES (1, 1) ON CONFLICT (k) DO UPDATE SET secret = 3", refused),
+            ("INSERT INTO p VALUES (2, 1)", refused),
+        ],
+    );
+    execute(&mut s, "RESET ROLE; DROP POLICY a ON p; CREATE POLICY b ON p USING (tableoid = 'p2'::regclass); SET ROLE u");
+    check(
+        &mut s,
+        &[
+            ("INSERT INTO p VALUES (1, 1) ON CONFLICT (k) DO UPDATE SET secret = 7 RETURNING tableoid::regclass::text, *", "p2|1|7"),
+            ("INSERT INTO p VALUES (3, 1) RETURNING tableoid::regclass::text, *", "p2|3|1"),
+        ],
+    );
+}
+
+/// A view condition may read the system columns of the conflicting row.
+#[test]
+fn on_conflict_through_a_view_over_system_columns() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t(k int PRIMARY KEY, secret int)");
+    execute(&mut s, "CREATE VIEW x AS SELECT * FROM t WHERE xmin::text <> '0'");
+    execute(&mut s, "CREATE VIEW xn AS SELECT * FROM t WHERE tableoid <> 't'::regclass");
+    execute(&mut s, "CREATE VIEW xw AS SELECT * FROM t WHERE t IS NOT NULL");
+    let upsert = |view: &str, n: i32| {
+        format!("INSERT INTO {view} VALUES (5, 1) ON CONFLICT (k) DO UPDATE SET secret = {n} RETURNING *")
+    };
+    check(
+        &mut s,
+        &[
+            (&upsert("x", 0), "5|1"),
+            (&upsert("x", 2), "5|2"),
+            (&upsert("xn", 3), "55000 conflicting row is not visible through view \"xn\""),
+            (&upsert("xw", 4), "5|4"),
+        ],
+    );
+}

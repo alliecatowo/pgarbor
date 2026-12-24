@@ -90,6 +90,10 @@ pub struct TargetTable {
     pub requires: Vec<RulePrivilege>,
 }
 
+/// The row a planned [`TargetWco`] reads is the table's columns followed by the system columns, the one
+/// with attnum `-k` at place `k - 1`: `ctid`, `xmin`, `cmin`, `xmax`, `cmax`, `tableoid`.
+pub const WCO_SYSTEM_COLUMNS: u32 = 6;
+
 /// Kind of a [`TargetWco`] (PG `WCOKind`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WcoKind {

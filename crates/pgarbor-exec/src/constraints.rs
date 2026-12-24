@@ -17,7 +17,7 @@
 //! PG reference: `src/backend/executor/execMain.c` (`ExecConstraints`, `ExecRelCheck`) and
 //! `src/backend/executor/execMain.c` (`ExecBuildSlotValueDescription`). The check order is the
 //! `CheckConstraintCmp` order (plain `strcmp` on the constraint name), which is byte order on `str`.
-use pgarbor_sql::ir::WcoKind;
+use pgarbor_sql::ir::{WcoKind, WCO_SYSTEM_COLUMNS};
 use pgarbor_common::Result;
 use pgarbor_types::Datum;
 
@@ -110,17 +110,24 @@ struct StatementWco {
 }
 
 impl StatementWco {
-    fn check(&self, ex: &mut Executor, td: &TableDesc, row: &[Datum], kind: WcoKind) -> Result<()> {
+    /// `stored`: the rowid, when `row` is a row that the table holds.
+    fn check(&self, ex: &mut Executor, td: &TableDesc, row: &[Datum], stored: Option<u64>, kind: WcoKind) -> Result<()> {
         if !self.wco.iter().any(|w| w.kind == kind) {
             return Ok(());
         }
-        match &self.target {
-            Some(target) => {
-                let row = crate::partition::convert_row(td, target, row);
-                check_wco(ex, target, &row, &self.wco, kind)
-            }
-            None => check_wco(ex, td, row, &self.wco, kind),
+        let (desc, mut row) = match &self.target {
+            Some(target) => (&**target, crate::partition::convert_row(td, target, row)),
+            None => (td, row.to_vec()),
+        };
+        let first = row.len();
+        row.resize(first + WCO_SYSTEM_COLUMNS as usize, Datum::Null);
+        if let Some(rowid) = stored {
+            let system: Vec<(u32, i16)> = (first as u32..).zip((1..=WCO_SYSTEM_COLUMNS as i16).map(|k| -k)).collect();
+            ex.refresh_system_columns(&mut row, td.oid, rowid, &system)?;
         }
+        // `tableoid`, the last of them, is that of the relation that holds the row.
+        row[first + WCO_SYSTEM_COLUMNS as usize - 1] = Datum::Oid(td.oid);
+        check_wco(ex, desc, &row, &self.wco, kind)
     }
 }
 
@@ -150,7 +157,12 @@ fn statement_wco(ex: &Executor, td: &TableDesc) -> Result<StatementWco> {
 /// stored row, the new row of an UPDATE that moves to another partition, or the existing row a MERGE /
 /// `ON CONFLICT DO UPDATE` is about to change.
 pub fn check_rls_wco(ex: &mut Executor, td: &TableDesc, row: &[Datum], kind: WcoKind) -> Result<()> {
-    statement_wco(ex, td)?.check(ex, td, row, kind)
+    statement_wco(ex, td)?.check(ex, td, row, None, kind)
+}
+
+/// [`check_rls_wco`] of the row `rowid` of `td`, whose system columns the conditions may read.
+pub fn check_stored_wco(ex: &mut Executor, td: &TableDesc, rowid: u64, row: &[Datum], kind: WcoKind) -> Result<()> {
+    statement_wco(ex, td)?.check(ex, td, row, Some(rowid), kind)
 }
 
 /// Evaluate the WITH CHECK OPTIONs of one kind.
@@ -165,7 +177,7 @@ fn check_wco(ex: &mut Executor, td: &TableDesc, row: &[Datum], wco: &[pgarbor_sq
                 pgarbor_common::SqlState(*b"44000"),
                 format!("new row violates check option for view \"{}\"", w.relname),
             );
-            return Err(visible::with_detail(e, visible::failing_row(ex, td, row)?));
+            return Err(visible::with_detail(e, visible::failing_row(ex, td, &row[..td.ncols()])?));
         }
         if kind == WcoKind::ViewConflict {
             let message = format!("conflicting row is not visible through view \"{}\"", w.relname);
