@@ -303,6 +303,7 @@ impl<'a> CatalogTxn<'a> {
                     | ExtObject::UserMapping(_)
                     | ExtObject::BuiltinRoutineAcl(_)
                     | ExtObject::BuiltinRelationAcl(_)
+                    | ExtObject::BuiltinSchemaAcl(_)
                     | ExtObject::DroppedBuiltin(_)
                     | ExtObject::TypeAcl(_)
                     | ExtObject::DefaultAcl(_)
@@ -408,6 +409,7 @@ impl<'a> CatalogTxn<'a> {
             for dep in depend::role_dependencies(env.snapshot(), role)? {
                 if dep.kind == SharedDepKind::Acl {
                     // Column ACLs keep their sub_id: they live in the column row, not the table ACL.
+                    self.outcome.revoked.push(dep.object);
                     acl_addrs.insert(dep.object);
                 }
             }
@@ -563,7 +565,7 @@ impl<'a> CatalogTxn<'a> {
         let whole = addr.whole();
         let (owner, kind, name, acl) = match addr.class {
             ObjClass::Namespace => {
-                let n = d.namespaces.get(&addr.oid)?;
+                let n = snap.namespace(addr.oid)?;
                 (n.owner, AclObject::Schema, n.name.clone(), n.acl.clone())
             }
             ObjClass::Relation => match d.relations.get(&addr.oid).or_else(|| snap.relation(addr.oid)) {
@@ -611,10 +613,17 @@ impl<'a> CatalogTxn<'a> {
     /// Write back the ACL of an address (`None` = equal to the default).
     fn store_acl(&mut self, addr: &ObjectAddress, acl: Option<Acl>) -> Result<()> {
         match addr.class {
-            ObjClass::Namespace => self.update_namespace(addr.oid, |n| {
-                n.acl = acl;
-                Ok(())
-            }),
+            ObjClass::Namespace if self.data().namespaces.contains_key(&addr.oid) => {
+                self.update_namespace(addr.oid, |n| {
+                    n.acl = acl;
+                    Ok(())
+                })
+            }
+            ObjClass::Namespace => {
+                let owner = self.snapshot()?.namespace(addr.oid).map(|n| n.owner);
+                let owner = owner.ok_or_else(|| errors::cache_lookup_failed("schema", addr.oid))?;
+                self.store_builtin_schema_acl(addr.oid, owner, acl)
+            }
             ObjClass::Relation => {
                 if self.data().relations.contains_key(&addr.oid) || builtin::builtin_relation(addr.oid).is_some() {
                     self.update_relation_acl(addr.oid, |r| {

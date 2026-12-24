@@ -168,6 +168,9 @@ impl FileIo for OsFile {
 pub struct OsVfs;
 
 impl Vfs for OsVfs {
+    fn host_path(&self, path: &Path) -> Option<std::path::PathBuf> {
+        std::path::absolute(path).ok()
+    }
     fn open(&self, path: &Path, mode: OpenMode) -> io::Result<Box<dyn FileIo>> {
         Ok(Box::new(OsFile::open(path, mode)?))
     }

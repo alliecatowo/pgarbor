@@ -711,6 +711,16 @@ fn lookup_matview(b: &mut Binder, if_exists: bool, name: &ObjectName) -> Result<
     }
 }
 
+/// The stored code of a `SET COMPRESSION` method name.
+pub(super) fn compression_code(name: &str) -> Result<u8> {
+    match name {
+        "pglz" => Ok(b'p'),
+        "lz4" => Ok(b'l'),
+        "default" => Ok(0),
+        _ => Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("invalid compression method \"{name}\""))),
+    }
+}
+
 /// `ColumnAttribute` of one `ALTER MATERIALIZED VIEW ... ALTER COLUMN` subcommand. STORAGE and
 /// COMPRESSION names are checked here (22023 with the written name); the catalog checks the rest.
 fn column_attribute(b: &mut Binder, action: &ColumnAttrAction) -> Result<ColumnAttribute> {
@@ -732,21 +742,7 @@ fn column_attribute(b: &mut Binder, action: &ColumnAttrAction) -> Result<ColumnA
             };
             ColumnAttribute::Storage(code)
         }
-        ColumnAttrAction::Compression(id) => {
-            let name = b.ident(id);
-            let code = match name.as_str() {
-                "pglz" => b'p',
-                "lz4" => b'l',
-                "default" => 0,
-                _ => {
-                    return Err(PgError::new(
-                        SqlState::INVALID_PARAMETER_VALUE,
-                        format!("invalid compression method \"{name}\""),
-                    ))
-                }
-            };
-            ColumnAttribute::Compression(code)
-        }
+        ColumnAttrAction::Compression(id) => ColumnAttribute::Compression(compression_code(&b.ident(id))?),
         ColumnAttrAction::Options(opts) => ColumnAttribute::Options(opts.clone()),
         ColumnAttrAction::ResetOptions(names) => ColumnAttribute::ResetOptions(names.clone()),
     })

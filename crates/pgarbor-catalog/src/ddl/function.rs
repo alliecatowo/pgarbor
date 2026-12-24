@@ -142,7 +142,7 @@ fn function_visible(env: &CatalogEnv, namespace: Oid, name: &str, arg_types: &[O
 
 /// PG `funcname_signature_string`: unquoted name, types joined by `, `, no schema (used by the
 /// "already exists in schema" messages).
-fn funcname_signature(env: &CatalogEnv, name: &str, arg_types: &[Oid]) -> Result<String> {
+pub(super) fn funcname_signature(env: &CatalogEnv, name: &str, arg_types: &[Oid]) -> Result<String> {
     let mut s = String::with_capacity(name.len() + 2 + arg_types.len() * 8);
     s.push_str(name);
     s.push('(');

@@ -39,6 +39,13 @@ pub fn exec_ext(cx: &mut ExecContext, stmt: &ExtDdl) -> Result<ExecResult> {
         create_extension(cx, *if_not_exists, name, schema.as_deref(), version.as_deref(), *cascade)?;
         return Ok(ExecResult::command(tag));
     }
+    if let ExtDdl::AlterExtensionUpdate { name, version } = stmt {
+        let (plan, _) = run_ddl(cx, |ddl| ddl.plan_extension_update(name, version.as_deref()))?;
+        if let Some(plan) = plan {
+            run_as_script(cx, &plan)?;
+        }
+        return Ok(ExecResult::command(tag));
+    }
     let before = cx.se.env.clone();
     let mut unvalidated = None;
     let applied = run_ddl(cx, |ddl| match stmt {
@@ -121,13 +128,18 @@ fn create_extension(
         // VERSION is the requesting extension's alone; SCHEMA is shared.
         create_extension(cx, false, dep, schema, None, true)?;
     }
+    run_as_script(cx, &plan)
+}
+
+/// [`run_script`] as the script role, on the script's search path.
+fn run_as_script(cx: &mut ExecContext, plan: &ExtensionPlan) -> Result<()> {
     let role = plan.script_role(&cx.se.env)?;
     let path = plan.script_path(&cx.se.env);
     let saved = cx.se.env.clone();
     let quiet_from = cx.se.notices.borrow().len();
     cx.se.env = saved.with_current_user(role, &path)?;
     cx.stmt.tables.borrow_mut().clear();
-    let done = run_script(cx, &plan);
+    let done = run_script(cx, plan);
     cx.se.env = saved.with_snapshot(cx.se.env.snapshot().clone());
     cx.stmt.tables.borrow_mut().clear();
     // PG runs the script with client_min_messages = warning.
@@ -139,8 +151,12 @@ fn create_extension(
     done
 }
 
-/// Create the extension's objects in the environment [`create_extension`] set up.
+/// Create or update the extension's objects in the environment [`run_as_script`] set up.
 fn run_script(cx: &mut ExecContext, plan: &ExtensionPlan) -> Result<()> {
+    if plan.is_update() {
+        let (_, outcome) = run_ddl(cx, |ddl| ddl.update_extension(plan))?;
+        return run_followups(cx, &outcome.follow_ups, None, &[]);
+    }
     let before = cx.se.env.snapshot().clone();
     let (statements, outcome) = run_ddl(cx, |ddl| ddl.install_extension(plan))?;
     run_followups(cx, &outcome.follow_ups, None, &[])?;
@@ -151,7 +167,9 @@ fn run_script(cx: &mut ExecContext, plan: &ExtensionPlan) -> Result<()> {
         for raw in spi::parse(text)? {
             let bound = spi::bind(cx, &raw, &[], None)?;
             let plan = spi::plan(cx, &bound.statement, &bound.param_types)?;
-            spi::execute_bound(cx, &bound.statement, plan.as_ref(), &bound.param_types, &[])?;
+            crate::event_trigger::in_extension(|| {
+                spi::execute_bound(cx, &bound.statement, plan.as_ref(), &bound.param_types, &[])
+            })?;
         }
     }
     run_ddl(cx, |ddl| ddl.adopt_script_objects(plan, &before)).map(|_| ())

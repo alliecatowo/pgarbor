@@ -71,6 +71,8 @@ pub struct WriteTxn<'c> {
     /// Committed pages released by CoW replacement (space accounting only).
     pub(crate) released_shared: u64,
     pub(crate) spill_threshold: usize,
+    /// [`WriteTxn::require_feature`] bits.
+    required_features: u64,
 }
 
 impl std::fmt::Debug for WriteTxn<'_> {
@@ -111,6 +113,7 @@ impl<'c> WriteTxn<'c> {
             dirty_bytes: 0,
             released_shared: 0,
             spill_threshold: inner.spill_threshold,
+            required_features: 0,
         })
     }
 
@@ -138,6 +141,11 @@ impl<'c> WriteTxn<'c> {
     }
     pub fn spilled_pages(&self) -> usize {
         self.spilled.len()
+    }
+
+    /// This commit writes data that only builds knowing `bits` can read: mark the file with it.
+    pub fn require_feature(&mut self, bits: u64) {
+        self.required_features |= bits;
     }
 
     /// Point lookup in any tree visible to this txn (committed or built in this txn).
@@ -253,8 +261,10 @@ impl<'c> WriteTxn<'c> {
             commit_seq: self.commit_seq,
             directory_root: self.directory_root,
             page_count,
-            // A file of an older build gets the feature with the first commit that may use it.
-            feature_flags: self.base.feature_flags | FEATURE_ROW_PLACEMENT,
+            // A file of an older build gets the row placement feature with the first commit that may use it.
+            feature_flags: self.base.feature_flags
+                | FEATURE_ROW_PLACEMENT
+                | self.required_features,
             ..self.base
         };
         let image = new_sb.encode()?;

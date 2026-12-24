@@ -42,6 +42,7 @@
 //! * Marks `RangeEntry::access.select_cols` (for the ACL check) on every successful reference.
 //! * JOIN USING merged columns: the NsColumn's `expr` is already the replacement expression
 //!   (`COALESCE(l.id, r.id)` for FULL JOIN, left column for INNER/LEFT, right for RIGHT).
+use pgarbor_catalog::model::RelKind;
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::anon_record::record_type;
 use pgarbor_types::cast::{CastContext, CastPlan, CastStep};
@@ -285,9 +286,6 @@ pub fn resolve_column(
     pos: Option<u32>,
     want_error: bool,
 ) -> Result<Option<ResolvedColumn>> {
-    if b.scopes.is_empty() {
-        return Err(PgError::internal("binder: column reference outside any query scope"));
-    }
     match qualifier {
         [] => {
             if let Some(found) = search_unqualified(b, name, pos)? {
@@ -545,7 +543,7 @@ pub(super) fn system_attnum(name: &str) -> Option<i16> {
 }
 
 /// The type of a system column (PG `SystemAttributeDefinition`).
-fn system_type(attnum: i16) -> TypeId {
+pub(super) fn system_type(attnum: i16) -> TypeId {
     match system_name(attnum) {
         Some("ctid") => TypeId::TID,
         Some("xmin" | "xmax") => TypeId::of(pgarbor_types::oids::XID),
@@ -649,7 +647,7 @@ fn finalize(b: &mut Binder, found: Found, pos: Option<u32>) -> Result<ResolvedCo
 }
 
 /// Look `name` up among the columns of one namespace item. `Ok(None)` when absent.
-fn item_column(scope: &QueryScope, level: usize, item: &NsItem, name: &str, pos: Option<u32>) -> Result<Option<Found>> {
+fn item_column(b: &Binder, scope: &QueryScope, level: usize, item: &NsItem, name: &str, pos: Option<u32>) -> Result<Option<Found>> {
     let mut hit: Option<(usize, &NsColumn)> = None;
     for (i, col) in item.columns.iter().enumerate() {
         if col.dropped || col.name != name {
@@ -669,8 +667,10 @@ fn item_column(scope: &QueryScope, level: usize, item: &NsItem, name: &str, pos:
     // System columns exist only for plain relations (PG `scanRTEForColumn`, RTE_RELATION).
     if let (Some(rt), Some(attnum)) = (item.rt_index, system_attnum(name)) {
         // `excluded` is a proposed row and not a stored one: it has none (PG gives it a composite type).
+        // A view has no system columns: `old` of its rules, or the view as the target of a statement.
         let is_relation = entry_at(scope, rt).is_some_and(|e| {
-            matches!(e.kind, RangeKind::Relation { pseudo, .. } if pseudo != Some(PseudoRelation::Excluded))
+            matches!(e.kind, RangeKind::Relation { pseudo, rel_kind, .. }
+                if pseudo != Some(PseudoRelation::Excluded) && rel_kind != RelKind::View)
         });
         if is_relation {
             let ty = system_type(attnum);
@@ -694,7 +694,7 @@ fn search_unqualified(b: &Binder, name: &str, pos: Option<u32>) -> Result<Option
             if b.bare_outer.is_some() && level > 0 && item.rt_index.is_some() {
                 continue;
             }
-            if let Some(found) = item_column(scope, level, item, name, pos)? {
+            if let Some(found) = item_column(b, scope, level, item, name, pos)? {
                 if hit.is_some() {
                     return Err(diag::ambiguous_column(name, pos));
                 }
@@ -761,7 +761,7 @@ fn qualified_column(
         Some((level, ii)) => {
             let scope = scope_at(b, level)?;
             let item = scope.namespace.get(ii).ok_or_else(|| PgError::internal("binder: namespace index out of range"))?;
-            item_column(scope, level, item, name, pos)?
+            item_column(b, scope, level, item, name, pos)?
         }
         None => {
             return if want_error { Err(error_missing_rte(b, schema, table, pos)) } else { Ok(None) };

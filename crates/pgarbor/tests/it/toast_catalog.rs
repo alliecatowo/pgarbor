@@ -44,8 +44,7 @@ fn a_toast_table_is_catalogued_with_its_owner() {
     assert_eq!(text(&mut s, &columns), ["chunk_id oid", "chunk_seq integer", "chunk_data bytea"]);
 
     let toast = toast_name(&mut s);
-    let e = s.simple_query(&format!("SELECT * FROM {toast}")).expect_err("chunks are not stored");
-    assert_eq!(e.sqlstate.0, *b"0A000");
+    assert_eq!(rows(&mut s, &format!("SELECT * FROM {toast}")), Vec::<Vec<Datum>>::new());
     let name = toast.trim_start_matches("pg_toast.").to_string();
     let denied = |name: &str| format!("permission denied: \"{name}\" is a system catalog");
     for (sql, message) in [

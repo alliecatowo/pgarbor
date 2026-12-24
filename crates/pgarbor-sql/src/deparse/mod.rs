@@ -104,6 +104,19 @@ pub struct DeparseCtx<'a> {
     pub opts: DeparseOptions,
 }
 
+/// PG `get_variable`: system columns print by their names.
+pub(crate) fn system_column_name(attnum: i16) -> Option<&'static str> {
+    match attnum {
+        -1 => Some("ctid"),
+        -2 => Some("xmin"),
+        -3 => Some("cmin"),
+        -4 => Some("xmax"),
+        -5 => Some("cmax"),
+        -6 => Some("tableoid"),
+        _ => None,
+    }
+}
+
 /// Namer for expressions over ONE table whose columns are known by position: `Column{attnum}` ->
 /// `names[attnum-1]` quoted when needed, unqualified. `levels_up > 0` or `rt_index != 1` -> `None`.
 // CONTRACT
@@ -116,8 +129,11 @@ pub struct TableColumns {
 
 impl ColumnNamer for TableColumns {
     fn column(&self, col: &ColumnRef) -> Option<String> {
-        if col.levels_up != 0 || col.rt_index != 1 || col.attnum < 0 {
+        if col.levels_up != 0 || col.rt_index != 1 {
             return None;
+        }
+        if col.attnum < 0 {
+            return system_column_name(col.attnum).map(str::to_string);
         }
         if col.attnum == 0 {
             return pgarbor_types::text::format::quote_identifier(&self.table).ok().map(|table| format!("{table}.*"));
@@ -143,14 +159,16 @@ pub struct RangeColumns {
 }
 
 impl RangeColumns {
-    fn entry(&self, col: &ColumnRef) -> Option<(&String, &String)> {
+    /// The alias of the range table entry `col` is in, and the unquoted name of its column.
+    fn entry(&self, col: &ColumnRef) -> Option<(&str, &str)> {
         let level = self.scopes.len().checked_sub(1 + col.levels_up as usize)?;
         let rt = self.scopes.get(level)?;
-        let (alias, cols) = rt.get(col.rt_index as usize - 1)?;
-        if col.attnum < 1 {
-            return None;
-        }
-        Some((alias, cols.get(col.attnum as usize - 1)?))
+        let (alias, cols) = rt.get((col.rt_index as usize).checked_sub(1)?)?;
+        let name = match system_column_name(col.attnum) {
+            Some(system) => system,
+            None => cols.get(usize::try_from(col.attnum).ok()?.checked_sub(1)?)?.as_str(),
+        };
+        Some((alias.as_str(), name))
     }
 
     /// `alias.*`: a whole row is qualified whatever `qualify` says (`old.*` in a rule).
@@ -177,7 +195,7 @@ impl ColumnNamer for RangeColumns {
         Some(format!("{}.{}", quote_identifier(alias).ok()?, quote_identifier(name).ok()?))
     }
     fn column_name(&self, col: &ColumnRef) -> Option<String> {
-        self.entry(col).map(|(_, name)| name.clone())
+        self.entry(col).map(|(_, name)| name.to_string())
     }
     fn refnames(&self) -> Vec<String> {
         self.scopes.iter().flatten().map(|(alias, _)| alias.clone()).collect()

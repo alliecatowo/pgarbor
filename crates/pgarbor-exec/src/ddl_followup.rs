@@ -68,6 +68,21 @@ pub enum ColumnRewrite {
     Generated { attnum: i16 },
 }
 
+/// PG `tab->rewrite`: AT_REWRITE_DEFAULT_VAL (2) for an added volatile default or a generated column,
+/// with AT_REWRITE_COLUMN_REWRITE (4) for a changed type: one statement may give both.
+fn rewrite_reason(rewrites: &[ColumnRewrite]) -> i32 {
+    if rewrites.is_empty() {
+        return 4;
+    }
+    rewrites.iter().fold(0, |reason, r| {
+        reason
+            | match r {
+                ColumnRewrite::FromDefault { .. } | ColumnRewrite::Generated { .. } => 2,
+                ColumnRewrite::Using { .. } => 4,
+            }
+    })
+}
+
 /// Execute `follow_ups` in order (module docs). `rewrites` applies to every `RewriteTable` among them
 /// whose table matches `rewrite_table_oid`; any other `RewriteTable` rebuilds its rows and indexes
 /// without column rewrites.
@@ -93,7 +108,13 @@ pub(crate) fn run_followups_by_table(
     // every column change: rewrite each table once (tablecmds.c phase 3), or the USING expressions
     // would be applied again to already converted rows.
     let mut rewritten: Vec<Oid> = Vec::new();
-    for fu in follow_ups {
+    // Every new sequence starts before the first rewrite: the one rewrite of a table draws from the
+    // sequences of all sub-commands (`ADD k serial, ADD l serial`).
+    let creates = |f: &&FollowUp| matches!(f, FollowUp::CreateSequenceState { .. });
+    for fu in follow_ups.iter().filter(creates) {
+        with_executor(&mut *cx, |ex| run_one(ex, fu))?;
+    }
+    for fu in follow_ups.iter().filter(|f| !creates(f)) {
         match fu {
             // These two take the `ExecContext` itself, so they run outside an `Executor`.
             FollowUp::PopulateMatView { relation } => {
@@ -106,7 +127,7 @@ pub(crate) fn run_followups_by_table(
                 rewritten.push(*table);
                 let rw: Vec<ColumnRewrite> =
                     rewrites.iter().filter(|(t, _)| t == table).map(|(_, r)| r.clone()).collect();
-                crate::event_trigger::table_rewrite(&mut *cx)?;
+                crate::event_trigger::table_rewrite(&mut *cx, *table, rewrite_reason(&rw))?;
                 let built = rewrite_table(&mut *cx, *table, &rw)?;
                 sizes::record_rewrite(&mut *cx, *table, &built)?;
             }

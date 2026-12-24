@@ -292,6 +292,22 @@ pub fn eval_func_call(ex: &mut Executor, f: &FuncCallExpr, result_type: TypeId, 
     }
     let handle = resolve_handle(ex, f.func, &f.name)?;
     let (mut args, mut arg_types) = eval_args(ex, &f.args, row)?;
+    if f.packed_arg {
+        match args.as_slice() {
+            [Datum::Null, ..] => return Ok(Datum::Null),
+            // The planner added how the row keeps its values, and the number of the column.
+            [_, forms, attnum] => return crate::toast::column_fact(f.func, forms, attnum),
+            [value, ..] if f.func != pgarbor_plan::PG_COLUMN_SIZE => {
+                let ty = arg_types.first().map_or(0, |t| t.oid);
+                let varlena = ex.se().env.type_info(ty).is_some_and(|i| i.len == -1);
+                if !varlena || pgarbor_types::physical::stored_size(&ex.se().env, ty, value)? <= pgarbor_types::physical::NEVER_MOVED {
+                    return Ok(Datum::Null);
+                }
+                return Err(PgError::unimplemented("TYP-60", format!("{} of a column read through a sub-query or in DML", f.name)));
+            }
+            _ => {}
+        }
+    }
     if f.func == 1269 && f.packed_arg {
         let varlena = arg_types.first().is_some_and(|t| ex.se().env.type_info(t.oid).is_some_and(|i| i.len == -1));
         if let (true, Some(value), Some(ty)) = (varlena, args.first().filter(|v| !v.is_null()), arg_types.first()) {

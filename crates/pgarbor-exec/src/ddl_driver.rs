@@ -16,6 +16,7 @@
 //! `outcome.follow_ups` with `ddl_followup::run_followups`.
 //! On any error nothing is cleaned up here: the surrounding transaction discards the statement's
 //! writes (implicit txn) or becomes failed (explicit txn).
+use pgarbor_catalog::row_versions::RowVersion;
 use pgarbor_catalog::{CatalogTxn, DdlOutcome, FollowUp};
 use std::ops::Bound;
 
@@ -74,10 +75,11 @@ pub fn run_ddl<T>(
 ) -> Result<(T, DdlOutcome)> {
     cx.txn.lock_ddl()?;
     let stamp = next_stamp(cx.txn.txn_id());
+    let version = RowVersion { xmin: cx.txn.write_xid(), cid: cx.txn.next_command()? };
     let env = cx.se.env.clone();
     let (value, res) = {
         let mut store = ExecCatalogStore::new(&mut *cx.txn);
-        let mut ddl = CatalogTxn::begin(&mut store, &env)?;
+        let mut ddl = CatalogTxn::begin(&mut store, &env)?.written_by(version);
         let value = match f(&mut ddl) {
             Ok(v) => v,
             Err(e) => {
@@ -94,7 +96,7 @@ pub fn run_ddl<T>(
     if !res.outcome.dropped.is_empty() {
         crate::event_trigger::note_drop();
     }
-    crate::event_trigger::record_ddl(&env, &cx.se.env, &res.outcome)?;
+    crate::event_trigger::record_ddl(&env, &res.outcome)?;
     // The catalog raises the MD5 deprecation warning without seeing settings.
     let md5_warnings = cx.se.guc.get("md5_password_warnings").as_deref() != Some("off");
     for n in &res.outcome.notices {

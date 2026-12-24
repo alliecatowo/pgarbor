@@ -337,18 +337,24 @@ fn dependencies(
     Ok(deps)
 }
 
-fn deparse_qual(env: &CatalogEnv, rows: &[String], qual: &BoundExpr) -> Result<String> {
+fn deparse_qual(env: &CatalogEnv, rows: &[String], qual: &BoundExpr, opts: DeparseOptions) -> Result<String> {
     let namer = RangeColumns {
         scopes: vec![vec![("old".to_string(), rows.to_vec()), ("new".to_string(), rows.to_vec())]],
         qualify: true,
     };
-    let ctx = DeparseCtx { env, catalog: env, namer: &namer, opts: DeparseOptions::default() };
+    let ctx = DeparseCtx { env, catalog: env, namer: &namer, opts: opts };
     nesting::readable(deparse_expr(&ctx, qual)?, parse_expr_text)
 }
 
 /// The stored texts of `rule` on relation `table` after a rename: bound against `old`, where the old
-/// names resolve, and printed against `new`.
-pub(crate) fn reprint_rule(old: &CatalogEnv, new: &CatalogEnv, table: Oid, rule: &Rule) -> Result<Rule> {
+/// names resolve, and printed against `new` with `opts`.
+pub(crate) fn reprint_rule(
+    old: &CatalogEnv,
+    new: &CatalogEnv,
+    table: Oid,
+    rule: &Rule,
+    opts: DeparseOptions,
+) -> Result<Rule> {
     let missing = || PgError::internal(format!("relation {table} not found while rewriting a rule"));
     let rel = old.snapshot().relation(table).ok_or_else(missing)?;
     let row_names: Vec<String> =
@@ -365,15 +371,15 @@ pub(crate) fn reprint_rule(old: &CatalogEnv, new: &CatalogEnv, table: Oid, rule:
     let mut out = rule.clone();
     if let Some(text) = &rule.exec_qual {
         let part = bind_qual(&ctx, rel, None, text)?;
-        out.qual = Some(deparse_qual(new, &row_names, &part.bound)?);
-        out.exec_qual = Some(deparse_qual(&qualified, &row_names, &part.bound)?);
+        out.qual = Some(deparse_qual(new, &row_names, &part.bound, opts)?);
+        out.exec_qual = Some(deparse_qual(&qualified, &row_names, &part.bound, DeparseOptions::default())?);
     }
     out.actions.clear();
     out.exec_actions.clear();
     for text in &rule.exec_actions {
         let part = bind_action(&ctx, rel, text, true)?;
-        out.actions.push(deparse_rule_action(new, &part.bound.stmt, &row_names)?);
-        out.exec_actions.push(deparse_rule_action(&qualified, &part.bound.stmt, &row_names)?);
+        out.actions.push(deparse_rule_action(new, &part.bound.stmt, &row_names, opts)?);
+        out.exec_actions.push(deparse_rule_action(&qualified, &part.bound.stmt, &row_names, DeparseOptions::default())?);
     }
     Ok(out)
 }
@@ -490,12 +496,12 @@ fn bind_create(
         depends_on: dependencies(b.env, &rows, bound_qual.as_ref(), &bound_actions)?,
     };
     if let Some(q) = &bound_qual {
-        stored.qual = Some(deparse_qual(b.env, &row_names, q)?);
-        stored.exec_qual = Some(deparse_qual(&qualified, &row_names, q)?);
+        stored.qual = Some(deparse_qual(b.env, &row_names, q, DeparseOptions::default())?);
+        stored.exec_qual = Some(deparse_qual(&qualified, &row_names, q, DeparseOptions::default())?);
     }
     for action in &bound_actions {
-        stored.actions.push(nesting::readable(deparse_rule_action(b.env, action, &row_names)?, parse)?);
-        stored.exec_actions.push(nesting::readable(deparse_rule_action(&qualified, action, &row_names)?, parse)?);
+        stored.actions.push(nesting::readable(deparse_rule_action(b.env, action, &row_names, DeparseOptions::default())?, parse)?);
+        stored.exec_actions.push(nesting::readable(deparse_rule_action(&qualified, action, &row_names, DeparseOptions::default())?, parse)?);
     }
     Ok(BoundStatement::Rule(Box::new(RuleStmt::Create { table: rel.oid, rule: Box::new(stored), or_replace })))
 }

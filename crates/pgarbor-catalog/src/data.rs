@@ -31,6 +31,8 @@ pub struct CatalogData {
     pub stats: BTreeMap<Oid, std::sync::Arc<RelationStats>>,
     /// Privileges on configuration parameters (amendment pgarbor-catalog-parameter-acl).
     pub parameter_acls: BTreeMap<Oid, ParameterAcl>,
+    /// Who wrote the rows of the objects and comments.
+    pub versions: crate::row_versions::CatalogVersions,
 }
 
 impl CatalogData {
@@ -85,6 +87,7 @@ impl CatalogData {
     /// Remove an object; returns whether it existed. `ObjKind::Description` is ignored (use
     /// `descriptions` directly).
     pub fn remove(&mut self, kind: ObjKind, oid: Oid) -> bool {
+        self.versions.objects.remove(&(oid, kind));
         match kind {
             ObjKind::Namespace => self.namespaces.remove(&oid).is_some(),
             ObjKind::Relation => self.relations.remove(&oid).is_some(),

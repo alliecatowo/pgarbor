@@ -582,7 +582,7 @@ pub fn build_call(
         870 | 871 | 872 | 6412 => super::order::call_input_collation(b, &out),
         _ => 0,
     };
-    let packed_arg = if resolved.oid == 1269 {
+    let packed_arg = if matches!(resolved.oid, 1269 | 2121 | 6316) {
         use pgarbor_catalog::model::{GeneratedKind, RelKind};
         match out.first().map(|arg| super::target::origin_of(b, arg)).transpose()?.flatten() {
             Some(origin) => b.env.snapshot().relation(origin.table).is_some_and(|rel| {

@@ -34,6 +34,8 @@
 //!   within the same command have duplicate constrained values.`
 use crate::predicate::implied_by;
 use pgarbor_catalog::Index;
+use sqlparser::dialect::PostgreSqlDialect;
+use sqlparser::parser::Parser;
 use pgarbor_catalog::builtin::system_rels::relid;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use sqlparser::ast::{ConflictTarget, Expr, Ident, ObjectName, OnConflict, OnConflictAction};
@@ -46,7 +48,7 @@ use super::scope::{add_namespace_for_range, add_range_entry, mark_access, Access
 use super::stored::{bind_relation_expr, bind_stored_expr};
 use super::update_delete::bind_assignments;
 use crate::diag;
-use crate::ir::{AccessNeeded, Arbiter, ArbiterSpec, BoundExpr, BoundOnConflict, ConflictAction, ExprKind, PseudoRelation, RangeKind, TargetTable};
+use crate::ir::{AccessNeeded, Arbiter, ArbiterSpec, BoundExpr, BoundOnConflict, ConflictAction, ExprKind, InferenceQual, PseudoRelation, RangeKind, TargetTable};
 use crate::parser::{parse_expr_text, CONFLICT_EXPR_MARKER, CONFLICT_NO_TARGET_MARKER, CONFLICT_TARGET_MARKER, CONFLICT_WHERE_MARKER};
 
 /// Range-table index of the DML target in the INSERT scope (`open_target_table` registers the
@@ -148,17 +150,34 @@ fn infer_by_columns(b: &mut Binder, idents: &[Ident], target: &TargetTable) -> R
     let mut exprs: Vec<BoundExpr> = Vec::new();
     let mut predicate: Option<BoundExpr> = None;
     let mut elements: Vec<BoundExpr> = Vec::with_capacity(idents.len());
+    let mut quals: Vec<InferenceQual> = Vec::new();
     let (pos, idents) = match idents.split_first() {
         Some((marker, rest)) if marker.value == CONFLICT_TARGET_MARKER => (b.pos_span(marker.span), rest),
         _ => (None, idents),
     };
     for id in idents {
         if let Some(text) = id.value.strip_prefix(CONFLICT_WHERE_MARKER) {
-            predicate = Some(bind_inference_expr(b, text, id, target)?);
+            // The predicate is bound as written: only an element's COLLATE says which index to match.
+            predicate = Some(bind_inference_text(b, parse_expr_text(text)?, id, target)?);
             continue;
         }
-        if let Some(text) = id.value.strip_prefix(CONFLICT_EXPR_MARKER) {
-            let bound = bind_inference_expr(b, text, id, target)?;
+        if let Some(element) = id.value.strip_prefix(CONFLICT_EXPR_MARKER) {
+            let mut parts = element.split('\0');
+            let text = parts.next().unwrap_or_default();
+            let (opclass, order) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
+            if !order.is_empty() {
+                let msg = format!("{order} is not allowed in ON CONFLICT clause");
+                let err = PgError::new(SqlState::INVALID_COLUMN_REFERENCE, msg);
+                return Err(match pos {
+                    Some(pos) => err.with_position(pos),
+                    None => err,
+                });
+            }
+            let (bound, collation) = bind_inference_expr(b, text, id, target)?;
+            let opclass = if opclass.is_empty() { 0 } else { resolve_inference_opclass(b, opclass)? };
+            if opclass != 0 || collation != 0 {
+                quals.push(InferenceQual { element: elements.len(), opclass, collation });
+            }
             elements.push(bound.clone());
             // A parenthesized column (`((c))`) is the plain column, as in PG's parse tree.
             let plain = match &bound.kind {
@@ -192,13 +211,13 @@ fn infer_by_columns(b: &mut Binder, idents: &[Ident], target: &TargetTable) -> R
         }
     }
     attnums.sort_unstable();
-    let spec = ArbiterSpec::Inferred { elements, predicate: predicate.clone() };
+    let spec = ArbiterSpec::Inferred { elements: elements.clone(), predicate: predicate.clone(), quals: quals.clone() };
     // PG picks the arbiter indexes when the statement is planned. Over a view they are those of its base
     // table, which `view_dml::rewrite_insert` matches once the view is expanded.
     if planned_later(b) || target.kind == pgarbor_catalog::model::RelKind::View {
         return Ok(Arbiter { indexes: Vec::new(), any_unique: false, index_predicate: None, spec });
     }
-    let indexes = match_arbiters(b, target, &attnums, &exprs, predicate.as_ref())?;
+    let indexes = match_arbiters(b, target, &attnums, &exprs, predicate.as_ref(), (&elements, &quals))?;
     Ok(Arbiter { indexes, any_unique: false, index_predicate: None, spec })
 }
 
@@ -214,6 +233,7 @@ pub(super) fn match_arbiters(
     attnums: &[i16],
     exprs: &[BoundExpr],
     predicate: Option<&BoundExpr>,
+    (elements, quals): (&[BoundExpr], &[InferenceQual]),
 ) -> Result<Vec<Oid>> {
     let env = b.env;
     let mut matched: Vec<&Index> = Vec::new();
@@ -229,7 +249,7 @@ pub(super) fn match_arbiters(
                 continue;
             }
         }
-        if index_expressions_match(b, idx, target, exprs)? {
+        if index_expressions_match(b, idx, target, exprs)? && index_quals_match(b, idx, target, elements, quals)? {
             matched.push(idx);
         }
     }
@@ -336,19 +356,68 @@ fn index_expressions_match(b: &mut Binder, idx: &Index, target: &TargetTable, ex
     Ok(keys.iter().all(|k| exprs.contains(k)) && exprs.iter().all(|e| keys.contains(e)))
 }
 
-/// Bind one expression element of an inference list. `text` is its source (see
-/// [`CONFLICT_EXPR_MARKER`]). A `COLLATE` clause is not matched against index collations yet (0A000
-/// SQL-27). Errors are positioned in the query, see [`rebase_position`].
-fn bind_inference_expr(b: &mut Binder, text: &str, id: &Ident, target: &TargetTable) -> Result<BoundExpr> {
-    let start = b.pos_span(id.span);
-    let ast: Expr = parse_expr_text(text)?;
-    if let Expr::Collate { .. } = ast {
-        let err = PgError::unimplemented("SQL-27", "ON CONFLICT inference element with a COLLATE clause");
-        return Err(match start {
-            Some(pos) => err.with_position(pos),
-            None => err,
-        });
+/// PG `infer_collation_opclass_match`: an element written with a collation or operator class needs a key
+/// of `idx` over the same column or expression with that collation, and that operator family and input type.
+fn index_quals_match(
+    b: &mut Binder,
+    idx: &Index,
+    target: &TargetTable,
+    elements: &[BoundExpr],
+    quals: &[InferenceQual],
+) -> Result<bool> {
+    let env = b.env;
+    let family = |opclass: Oid| env.opclass_info(opclass).map(|c| (c.family, c.input_type));
+    'quals: for qual in quals {
+        let Some(element) = elements.get(qual.element) else { return Ok(false) };
+        for key in idx.key_columns() {
+            if (qual.opclass != 0 && family(key.opclass) != family(qual.opclass))
+                || (qual.collation != 0 && key.collation != qual.collation)
+            {
+                continue;
+            }
+            let same = match (&element.kind, &key.expr) {
+                (ExprKind::Column(c), _) if c.levels_up == 0 && c.attnum >= 1 => key.column == Some(c.attnum),
+                (_, Some(stored)) => bind_stored_expr(b, stored, target.oid, ExprCtx::index_expr())? == *element,
+                _ => false,
+            };
+            if same {
+                continue 'quals;
+            }
+        }
+        return Ok(false);
     }
+    Ok(true)
+}
+
+/// The operator class of an inference element: PG looks it up among the btree ones.
+fn resolve_inference_opclass(b: &mut Binder, text: &str) -> Result<Oid> {
+    const BTREE_AM: Oid = 403;
+    let name = Parser::new(&PostgreSqlDialect {})
+        .try_with_sql(text)
+        .and_then(|mut p| p.parse_object_name(false))
+        .map_err(|_| PgError::internal(format!("could not parse operator class name \"{text}\"")))?;
+    let qn = b.qual(&name)?;
+    b.env
+        .lookup_opclass(BTREE_AM, qn.schema_str(), &qn.name)?
+        .ok_or_else(|| pgarbor_catalog::ext::opclass_does_not_exist(&qn.display(), "btree"))
+}
+
+/// Bind one expression element of an inference list. `text` is its source (see
+/// [`CONFLICT_EXPR_MARKER`]). Returns the expression and the collation written on it (0 = none). Errors
+/// are positioned in the query, see [`rebase_position`].
+fn bind_inference_expr(b: &mut Binder, text: &str, id: &Ident, target: &TargetTable) -> Result<(BoundExpr, Oid)> {
+    let (ast, collation) = match parse_expr_text(text)? {
+        Expr::Collate { expr, collation } => {
+            let qn = b.qual(&collation)?;
+            (*expr, b.env.collation_oid(qn.schema_str(), &qn.name)?)
+        }
+        ast => (ast, 0),
+    };
+    Ok((bind_inference_text(b, ast, id, target)?, collation))
+}
+
+fn bind_inference_text(b: &mut Binder, ast: Expr, id: &Ident, target: &TargetTable) -> Result<BoundExpr> {
+    let start = b.pos_span(id.span);
     bind_relation_expr(b, &ast, target.oid, ExprCtx::index_expr()).map_err(|e| rebase_position(e, start))
 }
 
@@ -439,7 +508,7 @@ pub(super) fn mark_reads(b: &mut Binder, on_conflict: &BoundOnConflict, target_r
         ArbiterSpec::Constraint { oid, .. } => {
             read.extend(b.env.snapshot().constraint(*oid).into_iter().flat_map(|c| c.columns.iter().copied()));
         }
-        ArbiterSpec::Inferred { elements, predicate } => {
+        ArbiterSpec::Inferred { elements, predicate, .. } => {
             let mut refs = Vec::new();
             for e in elements.iter().chain(predicate) {
                 e.collect_columns(0, &mut refs);

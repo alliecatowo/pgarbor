@@ -634,7 +634,7 @@ impl<'a> CatalogTxn<'a> {
         let env = self.env()?;
         let found = env.extension_oid(name).and_then(|oid| env.snapshot().user_extension(oid).cloned());
         // Errors and the built-in plpgsql are the general path's.
-        let Some(mut extension) = found else { return self.alter_extension(name, None, Some(schema)) };
+        let Some(mut extension) = found else { return self.check_extension_schema(name, schema) };
         // PG `LookupCreationNamespace` checks CREATE on the destination before ownership, and even
         // when no member has to move or the extension already is there.
         let target = env.namespace_oid(schema)?;
@@ -842,8 +842,8 @@ impl<'a> CatalogTxn<'a> {
         self.put_ext(ExtObject::Extension(ext))
     }
 
-    /// ALTER EXTENSION name UPDATE [TO version] / SET SCHEMA.
-    pub fn alter_extension(&mut self, name: &str, version: Option<&str>, schema: Option<&str>) -> Result<()> {
+    /// The checks of ALTER EXTENSION name SET SCHEMA for an extension without members to move.
+    pub fn check_extension_schema(&mut self, name: &str, schema: &str) -> Result<()> {
         let env = self.env()?;
         let Some(oid) = env.extension_oid(name) else {
             return Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("extension \"{name}\" does not exist")));
@@ -852,46 +852,23 @@ impl<'a> CatalogTxn<'a> {
         if self.require_owner(&addr).is_err() {
             return Err(errors::must_be_owner("extension", name));
         }
-        let (cur_version, ns, relocatable) = match env.snapshot().user_extension(oid) {
-            Some(e) => (e.version.clone(), e.namespace, e.relocatable),
+        let (namespace, relocatable) = match env.snapshot().user_extension(oid) {
+            Some(e) => (e.namespace, e.relocatable),
             None => match env.snapshot().builtin_extensions().find(|e| e.oid == oid) {
-                Some(e) => (e.version.to_string(), e.namespace, e.relocatable),
+                Some(e) => (e.namespace, e.relocatable),
                 None => return Err(errors::cache_lookup_failed("extension", oid)),
             },
         };
-        if let Some(s) = schema {
-            let target = env.namespace_oid(s)?;
-            if target == ns {
-                return Ok(());
-            }
-            if !relocatable {
-                return Err(PgError::new(
-                    SqlState::FEATURE_NOT_SUPPORTED,
-                    format!("extension \"{name}\" does not support SET SCHEMA"),
-                ));
-            }
-            return Err(PgError::unimplemented("CAT-EXT-07", "ALTER EXTENSION SET SCHEMA without an expression rewriter"));
-        }
-        let target = version.map(str::to_string).unwrap_or_else(|| cur_version.clone());
-        if target == cur_version {
-            self.notice(PgError::notice(format!("version \"{cur_version}\" of extension \"{name}\" is already installed")));
+        if env.namespace_oid(schema)? == namespace {
             return Ok(());
         }
-        // The bundled update scripts only lead forward, through `versions` in order.
-        let upgrade = contrib::control(name).is_some_and(|c| {
-            let position = |v: &str| c.versions.iter().position(|known| *known == v);
-            matches!((position(&cur_version), position(&target)), (Some(from), Some(to)) if from < to)
-        });
-        if upgrade {
-            return Err(PgError::unimplemented(
-                "CAT-EXT-05",
-                format!("updating extension \"{name}\" from version \"{cur_version}\" to version \"{target}\""),
+        if !relocatable {
+            return Err(PgError::new(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                format!("extension \"{name}\" does not support SET SCHEMA"),
             ));
         }
-        Err(PgError::new(
-            SqlState::INVALID_PARAMETER_VALUE,
-            format!("extension \"{name}\" has no update path from version \"{cur_version}\" to version \"{target}\""),
-        ))
+        Err(PgError::unimplemented("CAT-EXT-07", "ALTER EXTENSION SET SCHEMA without an expression rewriter"))
     }
 }
 

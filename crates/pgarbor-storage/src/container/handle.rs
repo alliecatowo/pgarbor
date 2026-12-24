@@ -22,6 +22,7 @@ use crate::container::write::WriteTxn;
 use crate::doctor::report::{DoctorReport, Issue, IssueSeverity, SpaceReport};
 use crate::gc::trace::ReachSet;
 use crate::error;
+use crate::format::consts::SUPERBLOCK_SLOT_SIZE;
 use crate::format::superblock::Superblock;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::io::OsVfs;
@@ -211,6 +212,10 @@ impl Container {
     pub fn path(&self) -> &Path {
         &self.inner.path
     }
+    /// Absolute host path of the file; `None` for a database that is not a host file (in memory).
+    pub fn host_path(&self) -> Option<std::path::PathBuf> {
+        self.inner.vfs.host_path(&self.inner.path)
+    }
     pub fn vfs(&self) -> &Arc<dyn Vfs> {
         &self.inner.vfs
     }
@@ -223,6 +228,12 @@ impl Container {
     /// Latest durable (acknowledged) commit.
     pub fn commit_seq(&self) -> CommitSeq {
         self.inner.current().sb.commit_seq
+    }
+    /// Position of the latest durable commit, in bytes of commit records: each commit writes exactly one
+    /// record, a superblock slot (amendment storage-wal-positions). It grows with every commit, never
+    /// goes back, and is the same after the file is closed and opened again.
+    pub fn commit_position(&self) -> u64 {
+        self.commit_seq().0.saturating_mul(SUPERBLOCK_SLOT_SIZE as u64)
     }
     pub fn db_uuid(&self) -> DatabaseUuid {
         self.inner.current().sb.db_uuid

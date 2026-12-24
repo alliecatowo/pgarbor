@@ -983,7 +983,7 @@ fn change_referencing_row(
             return Err(PgError::internal("unexpected referential action in cascade"));
         }
     };
-    if let Some((moved_to, stored)) = update_or_move(ex, declared, fk_td, rowid, &img, row, changed)? {
+    if let Some((moved_to, stored)) = update_or_move(ex, declared, fk_td, rowid, &img, row, changed, changed)? {
         let old = crate::partition::convert_row(fk_td, declared, &img);
         let new = crate::partition::convert_row(moved_to.as_deref().unwrap_or(fk_td), declared, &stored);
         crate::triggers::record_change(ex.cx, declared, TriggerEvent::Update, Some(&old), Some(&new));

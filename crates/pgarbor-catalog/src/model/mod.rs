@@ -33,7 +33,7 @@ pub use common::{
 };
 pub use ext::{
     BuiltinNamed,
-    AccessMethod, AggregateDef, AmOpEntry, AmProcEntry, BuiltinRelationAcl, BuiltinRoutineAcl, CastDef, Collation, Conversion, ExtObject, Extension, Language, OpClass,
+    AccessMethod, AggregateDef, AmOpEntry, AmProcEntry, BuiltinRelationAcl, BuiltinRoutineAcl, BuiltinSchemaAcl, CastDef, Collation, Conversion, ExtObject, Extension, Language, OpClass,
     OpFamily,
     ForeignDataWrapper, ForeignServer, GenericOptions, Operator, Transform, TypeAcl, UserMapping,
 };
