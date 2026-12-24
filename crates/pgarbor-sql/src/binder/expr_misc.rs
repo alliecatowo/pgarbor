@@ -438,6 +438,10 @@ pub fn bind_field_access(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundE
 /// `(composite_expr).field`.
 pub fn select_field(b: &mut Binder, arg: BoundExpr, field: &Ident, pos: Option<u32>) -> Result<BoundExpr> {
     let name = b.ident(field);
+    if name == crate::parser::STAR_MARKER {
+        let error = PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "row expansion via \"*\" is not supported here");
+        return Err(diag::with_position(error, pos));
+    }
     let attrs = composite_attrs(b, &arg, &name, pos)?;
     match attrs.iter().position(|a| !a.dropped && a.name == name) {
         Some(i) => {
@@ -808,13 +812,31 @@ fn composite_attrs(b: &Binder<'_>, arg: &BoundExpr, what: &str, pos: Option<u32>
         if let Some(fields) = super::record_fields::fields_of(b, arg) {
             return Ok(fields.into_iter().map(|(name, ty)| CompositeAttr { name, ty, dropped: false }).collect());
         }
-        if let Some(fields) = super::record_shape::record_fields(b, arg) {
-            return Ok(fields
-                .into_iter()
-                .map(|(name, ty)| CompositeAttr { name, ty, dropped: false })
-                .collect());
-        }
-        return Err(diag::unsupported_construct("field selection from a record of unknown structure", pos));
+        // PG follows a column down to what makes it, and fails there if that has no row type. Of
+        // any other expression it only asks for the row type.
+        let shape = super::record_shape::record_fields(b, arg);
+        let column = matches!(arg.kind, ExprKind::Column(_));
+        let error = match shape {
+            super::record_shape::Shape::Fields(fields) => {
+                return Ok(fields
+                    .into_iter()
+                    .map(|(name, ty)| CompositeAttr { name, ty, dropped: false })
+                    .collect());
+            }
+            super::record_shape::Shape::Unknown if column => {
+                return Err(diag::unsupported_construct("field selection from a record of unknown structure", pos));
+            }
+            _ if column || what == "*" => {
+                PgError::new(SqlState::WRONG_OBJECT_TYPE, "record type has not been registered")
+            }
+            _ => PgError::new(
+                SqlState::UNDEFINED_COLUMN,
+                format!("could not identify column \"{what}\" in record data type"),
+            ),
+        };
+        // PG's "record type has not been registered" has no position.
+        let pos = if error.sqlstate == SqlState::UNDEFINED_COLUMN { pos } else { None };
+        return Err(diag::with_position(error, pos));
     }
     let is_composite = env.type_info(base).map(|t| t.is_composite()).unwrap_or(false);
     if !is_composite {
