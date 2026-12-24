@@ -364,3 +364,48 @@ fn sequences_keep_their_order_over_three_attempts() {
     let after = "SELECT currval('x'), currval('y'), currval('z'), lastval(), nextval('x'), nextval('y'), nextval('z')";
     assert_eq!(seen(&mut a, after), "3|101|51|1|4|102|52");
 }
+
+/// A CHECK of a domain that is replaced leaves their number as it was: a statement bound before, here the action
+/// of a rule, that waited for its table must see the new one, also through a domain over that domain.
+#[test]
+fn a_writer_sees_a_replaced_domain_check() {
+    for column in ["d", "over"] {
+        let db = Database::in_memory().expect("create");
+        let mut a = session(&db, "main");
+        for sql in [
+            "CREATE DOMAIN d AS int CONSTRAINT loose CHECK (VALUE > 0)",
+            "CREATE DOMAIN over AS d",
+            &format!("CREATE TABLE t (v {column})"),
+            "CREATE TABLE src (i int)",
+            "CREATE RULE write AS ON INSERT TO src DO ALSO INSERT INTO t VALUES (5)",
+            // It keeps its snapshot across the wait, so only what `t` depends on decides about the binding.
+            "BEGIN ISOLATION LEVEL REPEATABLE READ",
+        ] {
+            execute(&mut a, sql);
+        }
+        let done = AtomicBool::new(false);
+        let outcome = std::thread::scope(|scope| {
+            let (locked, ready) = std::sync::mpsc::channel();
+            let (db, done) = (&db, &done);
+            scope.spawn(move || {
+                let mut b = session(db, "main");
+                let mut watcher = session(db, "main");
+                execute(&mut b, "BEGIN");
+                execute(&mut b, "ALTER DOMAIN d DROP CONSTRAINT loose");
+                execute(&mut b, "ALTER DOMAIN d ADD CONSTRAINT strict CHECK (VALUE > 10)");
+                execute(&mut b, "LOCK TABLE t IN EXCLUSIVE MODE");
+                locked.send(()).expect("statement");
+                let waited = waits_for(&mut watcher, done, "relation = 't'::regclass");
+                execute(&mut b, "COMMIT");
+                assert!(waited, "the statement does not wait");
+            });
+            ready.recv().expect("lock");
+            let outcome = a.simple_query("INSERT INTO src VALUES (1)");
+            done.store(true, Ordering::Relaxed);
+            outcome.map(|_| ())
+        });
+        assert_eq!(outcome.expect_err(column).sqlstate.code(), "23514", "{column}");
+        execute(&mut a, "ROLLBACK");
+        assert_eq!(seen(&mut a, "SELECT count(*) FROM t"), "0", "{column}");
+    }
+}
