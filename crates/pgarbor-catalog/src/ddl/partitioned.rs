@@ -312,7 +312,8 @@ impl<'a> CatalogTxn<'a> {
         Ok(())
     }
 
-    /// Queue the reference check for every foreign key pointing at `parent` or above it.
+    /// Queue the reference check for every foreign key pointing at `parent` or above it, and for the
+    /// keys of partitioned tables that point at `child` itself. They run in the order of the keys.
     fn check_partition_removal(&mut self, parent: Oid, child: Oid, child_name: &str) -> Result<()> {
         let snap = self.snapshot()?;
         let mut tables = vec![parent];
@@ -321,13 +322,33 @@ impl<'a> CatalogTxn<'a> {
         // numbered among its siblings: `fk_2`, then `fk_2_1` below that.
         let mut suffix = String::new();
         let mut below = child;
+        let mut checks: Vec<(Oid, Oid, Oid, String, String)> = Vec::new();
+        // A partitioned table's key on `child` is copied to its partitions, and PostgreSQL checks the
+        // rows of each copy, naming that partition. A plain table's key is not checked.
+        for key in snap.foreign_keys_referencing(child) {
+            if key.kind != ConstraintKind::ForeignKey || !key.enforced || key.parent != 0 {
+                continue;
+            }
+            let mut copies: Vec<_> = snap
+                .data()
+                .constraints
+                .values()
+                .filter(|c| c.parent == key.oid && c.table != key.table)
+                .collect();
+            copies.sort_unstable_by_key(|c| c.oid);
+            for copy in copies {
+                let referencing = snap.relation(copy.table).map(|r| r.name.clone()).unwrap_or_default();
+                // The departing partition's own copy becomes a key of its own.
+                let constraint = if copy.table == child { copy.oid } else { key.oid };
+                checks.push((key.oid, copy.table, constraint, key.name.clone(), referencing));
+            }
+        }
         for table in tables {
             let mut siblings: Vec<Oid> = partition::all_partitions_of(&snap, table)?.into_iter().map(|(c, _)| c).collect();
             siblings.sort_unstable();
             let n = siblings.iter().position(|t| *t == below).map_or(1, |i| i + 1);
             suffix.insert_str(0, &format!("_{n}"));
             below = table;
-            let mut keys: Vec<(Oid, Oid, String, String)> = Vec::new();
             for key in snap.foreign_keys_referencing(table) {
                 if key.kind != ConstraintKind::ForeignKey || !key.enforced || key.parent != 0 {
                     continue;
@@ -345,14 +366,15 @@ impl<'a> CatalogTxn<'a> {
                     above == key.oid
                 });
                 if let Some(derived) = derived {
-                    keys.push((child, derived.oid, name.clone(), referencing.clone()));
+                    checks.push((key.oid, child, derived.oid, name.clone(), referencing.clone()));
                 }
-                keys.push((key.table, key.oid, name, referencing));
+                checks.push((key.oid, key.table, key.oid, name, referencing));
             }
-            for (table, constraint, name, referencing) in keys {
-                let partition = child_name.to_string();
-                self.follow_up(FollowUp::CheckPartitionRemoval { table, constraint, departed: child, partition, name, referencing });
-            }
+        }
+        checks.sort_by_key(|check| check.0);
+        for (_, table, constraint, name, referencing) in checks {
+            let partition = child_name.to_string();
+            self.follow_up(FollowUp::CheckPartitionRemoval { table, constraint, departed: child, partition, name, referencing });
         }
         Ok(())
     }

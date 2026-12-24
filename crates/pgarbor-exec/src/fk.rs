@@ -469,6 +469,14 @@ pub fn check_partition_removal(ex: &mut Executor, table: Oid, constraint: Oid, d
         if key_vals(&row, &fk.cols)?.iter().any(Datum::is_null) {
             continue;
         }
+        // A key on the departed table itself still finds its rows there, but a partitioned
+        // referencing table may no longer use them (PG checks every partition's copy of the key).
+        if fk.ref_table == departed {
+            if holds_key(ex, &holders, &fk_td, &fk, &row)? {
+                return Err(missing_parent_error(ex, &fk_td, &fk, &key_vals(&row, &fk.cols)?)?);
+            }
+            continue;
+        }
         let Err(err) = check_row(ex, &fk_td, &fk, &row, false) else { continue };
         if err.sqlstate != SqlState::FOREIGN_KEY_VIOLATION || holds_key(ex, &holders, &fk_td, &fk, &row)? {
             return Err(err);
