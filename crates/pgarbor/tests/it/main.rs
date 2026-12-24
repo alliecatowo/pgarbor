@@ -204,6 +204,7 @@ mod sql_using_alias;
 mod sql_view_defaults;
 mod case_collation;
 mod strings_collate;
+mod collation_for_runtime;
 mod icu_collations;
 mod values_list_operands;
 mod ctas_column_collation;
