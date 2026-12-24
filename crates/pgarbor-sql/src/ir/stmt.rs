@@ -1071,6 +1071,9 @@ pub enum LockMode {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BoundLock {
     pub tables: Vec<Oid>,
+    /// The schema and name each of `tables` was written with: what they stand for is looked up again
+    /// after a wait for a lock.
+    pub names: Vec<(Option<String>, String)>,
     /// The named tables not written `ONLY`, and the tables the named views read with their children:
     /// their inheritance descendants are locked like them, without a privilege check of their own.
     pub recursive: Vec<Oid>,

@@ -59,3 +59,20 @@ fn a_lock_that_waited_sees_what_the_holder_committed() {
     let shown = while_waiting(&db, &[begin, "LOCK TABLE c"], || execute(&mut holder, "COMMIT"));
     assert_eq!(shown[1], "42P01 relation \"c\" does not exist");
 }
+
+#[test]
+fn lock_table_locks_what_its_name_stands_for_after_the_wait() {
+    let db = Database::in_memory().unwrap();
+    let mut a = session(&db, "main");
+    execute(&mut a, "CREATE SCHEMA s1; CREATE SCHEMA s2; CREATE TABLE s2.lk(x int)");
+    execute(&mut a, "BEGIN; LOCK TABLE s2.lk");
+    let waiter = [
+        "SET search_path = s1, s2",
+        "BEGIN",
+        "LOCK TABLE lk IN ACCESS SHARE MODE",
+        "SELECT relnamespace::regnamespace::text, mode FROM pg_locks l JOIN pg_class c ON c.oid = l.relation \
+         WHERE pid = pg_backend_pid() AND relname = 'lk'",
+    ];
+    let seen = while_waiting(&db, &waiter, || execute(&mut a, "CREATE TABLE s1.lk(x int); COMMIT"));
+    assert_eq!(seen[3], "s1|AccessShareLock");
+}
