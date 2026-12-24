@@ -1095,6 +1095,9 @@ pub fn rewrite_delete(b: &mut Binder, del: &mut BoundDelete) -> Result<()> {
 pub fn rewrite_merge(b: &mut Binder, m: &mut crate::ir::BoundMerge) -> Result<()> {
     use crate::ir::MergeActionKind;
     let view = view_relation(b, m.target.oid)?.clone();
+    // PG refuses a MERGE into a relation with rules before it looks at the view's columns, so the outer view
+    // is checked before the chain is analysed; the relations below it are checked after.
+    super::rule_rewrite::reject_merge(b, view.oid)?;
     // PG refuses a MERGE into any relation of the chain that has rules, the outer view first.
     for level in view_chain(b, &view, None)?.levels {
         super::rule_rewrite::reject_merge(b, level.view_oid)?;
