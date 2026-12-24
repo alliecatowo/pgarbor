@@ -324,10 +324,8 @@ fn privileges_come_before_policies_and_maintenance_defers_no_trigger() {
     assert_eq!(error(&mut s, "COPY t FROM STDIN"), refused);
     assert_eq!(error(&mut s, "COPY t TO STDOUT"), refused);
     execute(&mut s, "RESET ROLE; GRANT SELECT ON t, v TO reader; SET ROLE reader");
-    assert_eq!(
-        error(&mut s, "SELECT * FROM t"),
-        ("42P17".to_string(), "infinite recursion detected in policy for relation \"t\"".to_string())
-    );
+    // The policy reads `t` through a view, which reads it as its owner, a superuser: no policy applies there.
+    assert!(rows(&mut s, "SELECT * FROM t").is_empty());
 
     execute(&mut s, "RESET ROLE; CREATE TABLE log (a int)");
     execute(&mut s, "CREATE FUNCTION noop() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END'");
@@ -335,7 +333,7 @@ fn privileges_come_before_policies_and_maintenance_defers_no_trigger() {
         &mut s,
         "CREATE CONSTRAINT TRIGGER late AFTER INSERT ON log INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION noop()",
     );
-    execute(&mut s, "CREATE FUNCTION writes() RETURNS bool LANGUAGE sql AS 'INSERT INTO log VALUES (1); SELECT true'");
+    execute(&mut s, "CREATE FUNCTION writes() RETURNS bool LANGUAGE sql AS 'INSERT INTO public.log VALUES (1); SELECT true'");
     assert_eq!(
         error(&mut s, "CREATE MATERIALIZED VIEW m AS SELECT writes()"),
         ("42501".to_string(), "cannot fire deferred trigger within security-restricted operation".to_string())

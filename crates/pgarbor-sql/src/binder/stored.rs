@@ -579,7 +579,8 @@ fn bind_text_in_scope(b: &mut Binder, sql: &str, ec: ExprCtx) -> Result<BoundExp
 
 fn internal_stored(e: PgError) -> PgError {
     // The definition is sound by itself, but not where it is used: a policy or a view that reads itself.
-    if e.sqlstate == pgarbor_common::SqlState::INVALID_OBJECT_DEFINITION {
+    // Nor is what the place of use does not allow, such as the sub-select of a policy that is open already.
+    if matches!(e.sqlstate, pgarbor_common::SqlState::INVALID_OBJECT_DEFINITION | pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED) {
         return e;
     }
     PgError::internal("could not bind stored expression").with_detail(e.message)
