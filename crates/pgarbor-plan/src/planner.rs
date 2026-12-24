@@ -618,6 +618,10 @@ pub(crate) fn subquery_paths(st: &mut PlannerState, lp: &LogicalPlan, scan: &Log
     let mut quals = scan.quals.clone();
     let narrowed = push_below_locks(st, scan.rt_index, &mut quals, child_lp)?;
     let child_lp = narrowed.as_ref().unwrap_or(child_lp);
+    if crate::append::is_union_all(child_lp) {
+        // A sub-select that runs once is a value, which the inputs can be restricted by.
+        quals = subplan::process_sublinks_in(st, quals)?;
+    }
     let restricted = push_into_subquery(st, (lp.level, scan.rt_index), &mut quals, child_lp)?;
     let child_lp = restricted.as_ref().unwrap_or(child_lp);
     let outs: Vec<BoundExpr> =
@@ -782,7 +786,11 @@ fn push_into_subquery(
     let movable = |q: &BoundExpr| {
         q.any(&mut |e| matches!(e.kind, ExprKind::Column(_)))
             && (!barrier || qual_order::leakproof(env, q))
-            && !q.contains_sublink()
+            && !q.any(&mut |e| match &e.kind {
+                ExprKind::SubLink(_) => true,
+                ExprKind::SubPlan(s) => !st.subplans.get(s.plan_id as usize).is_some_and(|p| p.is_initplan),
+                _ => false,
+            })
             && !crate::cte::expr_volatile(q)
             && goes_into(st, q, scan.1, child, None)
     };
