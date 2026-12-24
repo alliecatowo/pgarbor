@@ -286,6 +286,7 @@ mod sql_form_reading;
 mod volatile_beside_sets;
 mod freeze_horizon;
 mod view_security_estimates;
+mod virtual_update_from;
 mod composite_constant_row;
 mod subplan_materialize;
 mod partial_index_proofs;

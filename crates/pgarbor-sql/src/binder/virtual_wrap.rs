@@ -8,18 +8,17 @@ use sqlparser::ast::{GroupByExpr, JoinOperator, Select, TableWithJoins, Expr};
 
 use super::context::Binder;
 use super::inline::is_strict_in_all;
-use super::rule_walk::{walk_expr, walk_select};
+use super::rule_walk::{walk_expr, walk_select, walk_delete, walk_update};
 use super::stored::virtual_generation_exprs;
 use crate::ir::{
-    AccessNeeded, BoundExpr, BoundQuery, BoundSelect, ColumnOrigin, ExprKind, FromItem, OutputColumn, QueryBody, RangeKind,
+    AccessNeeded, BoundExpr, BoundQuery, BoundSelect, BoundDelete, BoundUpdate, ColumnOrigin, ExprKind, FromItem, OutputColumn, QueryBody, RangeKind,
     TargetEntry,
 };
 
 /// Whether every table of this `SELECT` is wrapped: it has grouping sets. A statement that names a system column keeps
 /// the expansion in place, since a sub-select has no system columns.
 pub(super) fn begin_select(b: &mut Binder, sel: &Select) -> Result<()> {
-    let text = sel.to_string().to_ascii_lowercase();
-    let system = ["ctid", "xmin", "xmax", "cmin", "cmax", "tableoid"].iter().any(|name| text.contains(name));
+    let system = names_system_column(&sel.to_string());
     let grouping_sets = matches!(&sel.group_by, GroupByExpr::Expressions(items, _) if items.iter().any(|item| match item {
         Expr::GroupingSets(_) | Expr::Rollup(_) | Expr::Cube(_) => true,
         Expr::Tuple(members) => members.is_empty(),
@@ -28,6 +27,19 @@ pub(super) fn begin_select(b: &mut Binder, sel: &Select) -> Result<()> {
     let scope = b.scope_mut()?;
     scope.virtual_wrap.allowed = !system;
     scope.virtual_wrap.all = grouping_sets;
+    Ok(())
+}
+
+fn names_system_column(statement: &str) -> bool {
+    let text = statement.to_ascii_lowercase();
+    ["ctid", "xmin", "xmax", "cmin", "cmax", "tableoid"].iter().any(|name| text.contains(name))
+}
+
+/// Whether the tables bound from here on may be wrapped: those an UPDATE or DELETE reads beside its target, unless
+/// the statement names a system column or is stored for later.
+pub(super) fn allow_beside_target(b: &mut Binder, items: &[TableWithJoins], allow: bool) -> Result<()> {
+    let allowed = allow && !b.storing_definition && !items.iter().any(|i| names_system_column(&i.to_string()));
+    b.scope_mut()?.virtual_wrap.allowed = allowed;
     Ok(())
 }
 
@@ -125,26 +137,37 @@ pub(super) fn expand(sel: &mut BoundSelect, expansions: Expansions) -> Result<()
     if expansions.is_empty() {
         return Ok(());
     }
-    walk_select(sel, 0, &mut |e, depth| {
-        let ExprKind::Column(c) = &e.kind else { return Ok(false) };
-        if c.levels_up != depth {
-            return Ok(false);
+    walk_select(sel, 0, &mut |e, depth| replace(&expansions, e, depth))
+}
+
+pub(super) fn expand_update(u: &mut BoundUpdate, expansions: &Expansions) -> Result<()> {
+    walk_update(u, 0, &mut |e, depth| replace(expansions, e, depth))
+}
+
+pub(super) fn expand_delete(d: &mut BoundDelete, expansions: &Expansions) -> Result<()> {
+    walk_delete(d, 0, &mut |e, depth| replace(expansions, e, depth))
+}
+
+/// Put the expansion of the column that `e`, `depth` levels down, refers to in its place.
+fn replace(expansions: &Expansions, e: &mut BoundExpr, depth: u32) -> Result<bool> {
+    let ExprKind::Column(c) = &e.kind else { return Ok(false) };
+    if c.levels_up != depth {
+        return Ok(false);
+    }
+    let slot = usize::try_from(c.attnum).ok().and_then(|n| n.checked_sub(1));
+    let columns = expansions.iter().find(|(rt, _)| *rt == c.rt_index);
+    let Some((_, found)) = columns.and_then(|(_, list)| list.iter().find(|(s, _)| Some(*s) == slot)) else {
+        return Ok(false);
+    };
+    let mut found = found.clone();
+    walk_expr(&mut found, 0, &mut |e, below| {
+        if let ExprKind::Column(c) = &mut e.kind
+            && c.levels_up >= below
+        {
+            c.levels_up += depth;
         }
-        let slot = usize::try_from(c.attnum).ok().and_then(|n| n.checked_sub(1));
-        let columns = expansions.iter().find(|(rt, _)| *rt == c.rt_index);
-        let Some((_, found)) = columns.and_then(|(_, list)| list.iter().find(|(s, _)| Some(*s) == slot)) else {
-            return Ok(false);
-        };
-        let mut found = found.clone();
-        walk_expr(&mut found, 0, &mut |e, below| {
-            if let ExprKind::Column(c) = &mut e.kind
-                && c.levels_up >= below
-            {
-                c.levels_up += depth;
-            }
-            Ok(false)
-        })?;
-        *e = found;
-        Ok(true)
-    })
+        Ok(false)
+    })?;
+    *e = found;
+    Ok(true)
 }
