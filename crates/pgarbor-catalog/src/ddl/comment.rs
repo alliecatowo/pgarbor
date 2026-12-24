@@ -38,8 +38,8 @@
 //! (+ their indexes and owned sequences, which follow the table), types, functions, databases;
 //! each owner change rewrites that object's own ACL (`acl::aclnewowner`). Grants to or by
 //! `old_roles` on objects they do not own, and their default privileges, stay. Permission: the privileges of
-//! `old_roles` and of `new_owner` (42501 `permission denied to reassign objects` DETAIL `Only roles with
-//! privileges of role "r" may reassign objects owned by it.`). Roles that own nothing are skipped. The objects of
+//! `old_roles` (42501 `permission denied to reassign objects` DETAIL `Only roles with privileges of role
+//! "r" may reassign objects owned by it.`) and SET ROLE to `new_owner`. Roles that own nothing are skipped. The objects of
 //! `postgres` and of the predefined roles belong to the system: naming such a role is 2BP01.
 //!
 //! ## DROP OWNED BY roles [CASCADE]
@@ -529,11 +529,9 @@ impl<'a> CatalogTxn<'a> {
                 return denied(format!("Only roles with privileges of role \"{name}\" may {verb} objects owned by it."));
             }
         }
+        // As for ALTER ... OWNER TO (18.7 `shdepReassignOwned`).
         if let Some(new) = new_owner {
-            if !graph.has_privs_of_role(cur, new)? {
-                let name = role_name(snap, new)?;
-                return denied(format!("Only roles with privileges of role \"{name}\" may reassign objects to it."));
-            }
+            super::schema::check_can_set_role(snap, &graph, cur, new)?;
         }
         for &old in old_roles {
             if ObjectAddress::new(ObjClass::Role, old).is_pinned() {
