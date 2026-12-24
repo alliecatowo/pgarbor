@@ -127,6 +127,8 @@ pub(crate) struct HashMemory {
     calls: Vec<Option<usize>>,
     /// The most it took before a rescan emptied it.
     peak: usize,
+    /// A transition state could not be sized, so there is no figure to report.
+    unsized_state: bool,
 }
 
 impl HashMemory {
@@ -167,6 +169,7 @@ impl HashMemory {
             transitions,
             calls: followed,
             peak: 0,
+            unsized_state: false,
         })
     }
 
@@ -196,7 +199,20 @@ impl HashMemory {
     }
 
     /// Call `call` of group `group` took a row with the arguments `args`. `state` gives the transition value it has now.
+    /// A state whose size is not known here ends the report, never the query.
     pub(crate) fn transition(
+        &mut self,
+        cx: &ExecContext,
+        at: (usize, usize, usize),
+        args: &[Datum],
+        state: impl FnOnce() -> Result<Datum>,
+    ) {
+        if !self.unsized_state && self.follow(cx, at, args, state).is_err() {
+            self.unsized_state = true;
+        }
+    }
+
+    fn follow(
         &mut self,
         cx: &ExecContext,
         (table, group, call): (usize, usize, usize),
@@ -307,8 +323,8 @@ impl HashMemory {
         (self.meta.allocated() + self.contexts + self.tuples.allocated + self.values.allocated()).max(self.peak)
     }
 
-    pub(crate) fn kilobytes(&self) -> u64 {
-        self.bytes().div_ceil(1024) as u64
+    pub(crate) fn kilobytes(&self) -> Option<u64> {
+        (!self.unsized_state).then(|| self.bytes().div_ceil(1024) as u64)
     }
 }
 

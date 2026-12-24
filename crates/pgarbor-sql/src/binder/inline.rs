@@ -300,7 +300,7 @@ fn returns(b: &mut Binder, query: &mut BoundQuery, columns: &[RangeColumn]) -> R
     if types.len() != columns.len() {
         return Ok(false);
     }
-    if types.iter().zip(columns).all(|(ty, column)| ty.oid == column.ty.oid) {
+    if types.iter().zip(columns).all(|(ty, column)| has_type(*ty, column.ty)) {
         return Ok(true);
     }
     // What is sorted or compared is the value before the conversion.
@@ -310,17 +310,22 @@ fn returns(b: &mut Binder, query: &mut BoundQuery, columns: &[RangeColumn]) -> R
         return Ok(false);
     }
     for ((target, column), output) in select.target_list.iter_mut().zip(columns).zip(&mut query.output) {
-        if target.expr.ty.oid == column.ty.oid {
+        if has_type(target.expr.ty, column.ty) {
             continue;
         }
         let arg = BoundArg::new(target.expr.clone(), None);
-        let ty = TypeId::of(column.ty.oid);
-        let converted = coerce::try_coerce(b, &arg, ty, CastContext::Assignment, CoercionForm::Implicit)?;
+        let converted = coerce::try_coerce(b, &arg, column.ty, CastContext::Assignment, CoercionForm::Implicit)?;
         let Some(converted) = converted else { return Ok(false) };
         output.ty = converted.ty;
         target.expr = converted;
     }
     Ok(true)
+}
+
+/// Whether a value of type `ty` is one of `column` as it is, its type modifier included (`numeric(4,2)` of a named
+/// composite result rounds).
+fn has_type(ty: TypeId, column: TypeId) -> bool {
+    ty.oid == column.oid && (column.typmod < 0 || ty.typmod == column.typmod)
 }
 
 /// Without EXECUTE the call stays, to fail when it runs.
