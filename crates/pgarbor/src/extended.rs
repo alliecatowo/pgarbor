@@ -165,7 +165,9 @@ impl Session {
         let mut values: Vec<Datum> = Vec::with_capacity(params.len());
         for (index, (ty, bytes)) in ps.param_types.iter().zip(params.iter()).enumerate() {
             let format = param_format(param_formats, index);
-            let value = self.decode_param(*ty, bytes.as_deref(), format).map_err(|mut error| {
+            let decoded = self.decode_param(*ty, bytes.as_deref(), format);
+            let checked = decoded.and_then(|value| self.check_param_domains(*ty, &value).map(|()| value));
+            let value = checked.map_err(|mut error| {
                 if pgarbor_types::io::is_unread_binary(&error) {
                     error.message = format!("incorrect binary data format in bind parameter {}", index + 1);
                 }

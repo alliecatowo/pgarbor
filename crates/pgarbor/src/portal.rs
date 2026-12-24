@@ -397,6 +397,19 @@ impl Session {
         decode_with(&ctx, ty, bytes, format)
     }
 
+    /// Apply the domain constraints of `ty` to the value of a bound parameter, NULL included. PG does
+    /// this in the type's input or receive function (`domain_in`, `domain_recv`).
+    pub(crate) fn check_param_domains(&mut self, ty: TypeId, value: &Datum) -> Result<()> {
+        if !pgarbor_exec::eval_cast::holds_domain(self.type_env(), ty.oid) {
+            return Ok(());
+        }
+        let env = self.refresh_env()?;
+        let check = |cx: &mut pgarbor_exec::context::ExecContext| {
+            pgarbor_exec::eval_cast::check_param_domains(cx, ty, value)
+        };
+        self.with_exec("BIND", &env, Vec::new(), Vec::new(), check).map(|_| ())
+    }
+
     // -----------------------------------------------------------------------------------------
     // Execution helpers
     // -----------------------------------------------------------------------------------------
