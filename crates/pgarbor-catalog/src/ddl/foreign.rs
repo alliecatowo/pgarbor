@@ -249,7 +249,7 @@ pub fn postgresql_fdw_validator(options: &[String], catalog: Oid) -> Result<()> 
 }
 
 /// The first of `candidates` nearest to `name`: at most four edits, and at most half of its length.
-fn closest<'c>(name: &str, candidates: &[&'c str]) -> Option<&'c str> {
+pub fn closest<'c>(name: &str, candidates: &[&'c str]) -> Option<&'c str> {
     let limit = (name.len() / 2).min(4);
     let mut best: Option<(usize, &'c str)> = None;
     for candidate in candidates {
@@ -740,6 +740,32 @@ impl<'a> CatalogTxn<'a> {
     }
 }
 
+/// The wrappers PGArbor has the handler of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Handler {
+    File,
+}
+
+/// What the handler function `oid` of a wrapper is, if PGArbor has it.
+pub fn handler(snap: &CatalogSnapshot, oid: Oid) -> Option<Handler> {
+    match c_symbol(snap, oid)? {
+        "file_fdw_handler" => Some(Handler::File),
+        _ => None,
+    }
+}
+
+/// The symbol of the `LANGUAGE C` function `oid`.
+pub fn c_symbol(snap: &CatalogSnapshot, oid: Oid) -> Option<&str> {
+    let f = snap.function(oid)?;
+    (f.language == crate::builtin::LANG_C).then_some(f.body.as_str())
+}
+
+/// The wrapper's handler of foreign table `table`; `None` when its rows cannot be reached.
+pub fn table_handler(snap: &CatalogSnapshot, table: Oid) -> Option<Handler> {
+    let server = snap.foreign_server(snap.relation(table)?.foreign.as_ref()?.server)?;
+    handler(snap, snap.foreign_wrapper(server.wrapper)?.handler)
+}
+
 /// Why the rows of foreign table `table` cannot be reached: its wrapper has no handler (55000).
 pub fn no_access(snap: &CatalogSnapshot, table: Oid) -> PgError {
     let wrapper = snap
@@ -751,6 +777,11 @@ pub fn no_access(snap: &CatalogSnapshot, table: Oid) -> PgError {
         Some(w) if w.handler == 0 => PgError::new(
             SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
             format!("foreign-data wrapper \"{}\" has no handler", w.name),
+        ),
+        // What still asks here writes rows, which a handler PGArbor has does not.
+        Some(w) if handler(snap, w.handler).is_some() => PgError::new(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            format!("cannot insert into foreign table \"{}\"", snap.relation(table).map_or("", |r| r.name.as_str())),
         ),
         // A handler is a C function that returns callbacks.
         Some(_) => PgError::unimplemented("CAT-13", "foreign-data wrapper handlers"),

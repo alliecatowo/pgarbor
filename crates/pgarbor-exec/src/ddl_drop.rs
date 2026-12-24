@@ -263,6 +263,9 @@ fn truncate(cx: &mut ExecContext, t: &BoundTruncate) -> Result<ExecResult> {
         // PG `truncate_check_rel`: a foreign child or partition cannot be emptied without its wrapper, and the
         // statement keeps every row.
         if snap.relation(oid).is_some_and(|r| r.kind == pgarbor_catalog::RelKind::ForeignTable) {
+            if pgarbor_catalog::ddl::foreign::table_handler(snap, oid).is_some() {
+                return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("cannot truncate foreign table \"{name}\"")));
+            }
             return Err(pgarbor_catalog::ddl::foreign::no_access(snap, oid));
         }
         // PG `RangeVarCallbackForTruncate`: a role that may not truncate does not wait for the lock.

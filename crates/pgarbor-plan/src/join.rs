@@ -1264,6 +1264,7 @@ fn map_kind_exprs(kind: &mut NodeKind, f: &mut dyn FnMut(BoundExpr) -> Result<Bo
             map_list(&mut n.index_cond, f)?;
         }
         NodeKind::BitmapAnd(_) | NodeKind::BitmapOr(_) => {}
+        NodeKind::ForeignScan(n) => map_opt(&mut n.filter, f)?,
         NodeKind::VirtualScan(n) => {
             for (_, e) in n.eq_filters.iter_mut() {
                 map_in_place(e, f)?;

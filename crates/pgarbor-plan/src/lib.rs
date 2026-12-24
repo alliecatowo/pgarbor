@@ -38,6 +38,7 @@ pub mod explain_fmt;
 mod explain_rows;
 mod explain_scan;
 mod func_rows;
+mod foreign;
 pub mod index;
 pub mod inherit;
 mod gating;

@@ -40,6 +40,8 @@ pub fn row_identity(input: &[Datum], slot: Option<u32>, target: Oid) -> Result<O
     match input.get(slot) {
         Some(d @ Datum::Int8(_)) => Ok(Some((target, tid::to_rowid(d)?))),
         Some(Datum::Record(fields)) => match fields.as_slice() {
+            // A foreign member's row has no identity.
+            [Datum::Oid(_), Datum::Null] => Ok(None),
             [Datum::Oid(m), d @ Datum::Int8(_)] => Ok(Some((*m, tid::to_rowid(d)?))),
             _ => Err(PgError::internal("ModifyTable: malformed member row identity")),
         },

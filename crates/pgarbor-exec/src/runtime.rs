@@ -680,6 +680,7 @@ fn lock_tables(ex: &mut Executor, node: &pgarbor_plan::plan::PlanNode) -> Result
     use pgarbor_plan::plan::NodeKind;
     let table = match &node.kind {
         NodeKind::SeqScan(n) => Some(&n.table),
+        NodeKind::ForeignScan(n) => Some(&n.table),
         NodeKind::IndexScan(n) if pgarbor_plan::system_index::is_indexed_catalog(n.table.oid) => {
             return crate::node_scan::lock_virtual_relation(ex, n.table.oid)
         }
