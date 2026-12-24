@@ -12,6 +12,7 @@ use crate::join::{collations_agree, equality_families, is_unique_by, sort_key};
 use crate::logical::{LogicalNode, LogicalPlan, LogicalSetKind, ScanSource};
 use crate::plan::{JoinType, SetOpCmd, TableRef};
 use crate::narrow;
+use pgarbor_sql::binder::rule_walk::walk_expr;
 use crate::pushdown::{expr_relids, is_volatile};
 
 /// Take the useless joins out of `plan`. `above` are the columns read outside of WHERE and ON.
@@ -48,8 +49,23 @@ fn has_subquery(plan: &LogicalPlan) -> bool {
     match &plan.node {
         LogicalNode::Join(j) => in_quals(&j.quals) || has_subquery(&j.left) || has_subquery(&j.right),
         LogicalNode::Filter(f) => in_quals(&f.quals) || has_subquery(&f.input),
+        // A scan's own condition may hold a sub-query that reads another relation: that shows only when it is planned.
+        LogicalNode::Scan(scan) => scan.quals.iter().any(|q| reads_others(q, scan.rt_index)),
         _ => false,
     }
+}
+
+/// Whether a sub-query in `q` reads a relation of the query around it other than `rt`.
+fn reads_others(q: &BoundExpr, rt: u32) -> bool {
+    if !q.any(&mut |e| matches!(e.kind, ExprKind::SubLink(_) | ExprKind::SubPlan(_))) {
+        return false;
+    }
+    let mut others = false;
+    let walked = walk_expr(&mut q.clone(), 0, &mut |e, depth| {
+        others |= matches!(&e.kind, ExprKind::Column(c) if c.levels_up == depth && c.rt_index != rt);
+        Ok(false)
+    });
+    others || walked.is_err()
 }
 
 fn remove_one(st: &mut PlannerState, plan: &mut LogicalPlan) -> Result<bool> {

@@ -27,3 +27,26 @@ fn a_contradiction_over_a_partitioned_table_is_shown_once() {
         assert_eq!(plan, ["Result", "  One-Time Filter: false"].map(Datum::text), "{from}");
     }
 }
+
+#[test]
+fn a_join_that_a_nested_sub_select_reads_stays() {
+    let db = pgarbor::Database::in_memory().expect("database");
+    let mut s = crate::support::session(&db, "main");
+    for sql in [
+        "CREATE TABLE a (x int)",
+        "CREATE TABLE c (x int PRIMARY KEY, y int)",
+        "CREATE TABLE d (x int, y int)",
+        "CREATE UNIQUE INDEX ON a (x)",
+        "INSERT INTO a VALUES (1), (2), (3)",
+        "INSERT INTO c VALUES (1, 1), (2, 2), (3, 3)",
+        "INSERT INTO d VALUES (1, 1), (2, 2), (3, 9)",
+    ] {
+        crate::support::execute(&mut s, sql);
+    }
+    let nested = "EXISTS (SELECT 1 FROM c i WHERE i.y = r0.x AND i.x IN (SELECT q.x FROM d q WHERE q.y = r2.x))";
+    for (condition, expected) in [(nested.to_owned(), 2), (format!("NOT {nested}"), 1)] {
+        let sql = format!("SELECT count(*) FROM a r0 LEFT JOIN a r2 ON r0.x = r2.x WHERE {condition}");
+        let got = crate::support::rows(&mut s, &sql);
+        assert_eq!(got, [vec![pgarbor_types::Datum::Int8(expected)]], "{condition}");
+    }
+}
