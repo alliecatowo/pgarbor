@@ -201,8 +201,15 @@ impl MovedRows {
 
 /// How many of the first `(slot, row id)` pairs one range scan reads.
 fn run_length(places: &[(u64, u64)]) -> usize {
-    let near = |pair: &[(u64, u64)]| matches!(pair, [(_, a), (_, b)] if b.checked_sub(*a).is_some_and(|step| (1..=NEAR).contains(&step)));
+    let near = |pair: &[(u64, u64)]| matches!(pair, [(_, a), (_, b)] if ids_near(*a, *b));
     1 + places.windows(2).take_while(|pair| near(pair)).count()
+}
+
+/// Whether few rows lie between row ids `a` and `b`, which ascend. Row ids number heap pages of
+/// [`ROWS_PER_BLOCK`] each, of which a page fills only the first ones: the step to the start of the next page
+/// is long in numbers, and at most the rest of one page lies in it.
+fn ids_near(a: u64, b: u64) -> bool {
+    a < b && (b - a <= NEAR || (a > 0 && block_of(b) == block_of(a) + 1 && u64::from(offset_of(b)) <= NEAR))
 }
 
 /// Whether a row of the table is out of place for the running query.
@@ -417,6 +424,15 @@ mod tests {
         assert_eq!(stays(&[1, 2, 5]), [true, true, true]);
         assert_eq!(stays(&[1, 2, 4, 5, 3]), [true, true, true, true, false]);
         assert_eq!(stays(&[9, 1, 2, 3]), [false, true, true, true]);
+    }
+
+    #[test]
+    fn a_run_goes_on_at_the_start_of_the_next_page() {
+        let at = |ids: &[u64]| ids.iter().map(|id| (*id, *id)).collect::<Vec<_>>();
+        assert_eq!(run_length(&at(&[96, 97, slot_at(1, 1), slot_at(1, 2)])), 4);
+        assert_eq!(run_length(&at(&[97, slot_at(1, 40)])), 1);
+        assert_eq!(run_length(&at(&[97, slot_at(2, 1)])), 1);
+        assert_eq!(run_length(&at(&[slot_at(1, 1), 97])), 1);
     }
 
     #[test]
