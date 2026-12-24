@@ -504,6 +504,11 @@ fn const_expr(ctx: &DeparseCtx, d: &Datum, ty: TypeId, showtype: i32, out: &mut 
             out.push_str(if matches!(d, Datum::Bool(true)) { "true" } else { "false" });
             false
         }
+        // PG `get_const_expr`: an unknown-typed literal can be left unlabeled.
+        oids::UNKNOWN => {
+            simple_quote_literal(out, &text);
+            false
+        }
         _ => {
             simple_quote_literal(out, &text);
             true

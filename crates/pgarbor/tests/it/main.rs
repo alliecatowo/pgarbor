@@ -228,6 +228,7 @@ mod sql_review_164;
 mod sql_review_165;
 mod sql_review_166;
 mod sql_review_178_binder;
+mod p25_deparse;
 mod sql_xml_mapping;
 mod subtransaction_state;
 mod bundled_extensions;
