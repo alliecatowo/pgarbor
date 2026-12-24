@@ -71,6 +71,7 @@ mod locking_clauses;
 mod locking_clause_errors;
 mod load_library;
 mod session_state;
+mod user_range_constructor_fold;
 mod snapshot_export;
 mod snapshot_review_204;
 mod function_scan_rescan;
