@@ -43,3 +43,26 @@ fn a_soft_error_under_another_node_leaves_the_default_null() {
         assert_eq!(s.simple_query(&sql).unwrap_err().sqlstate.to_string(), state, "{sql}");
     }
 }
+
+/// PG adds the coercion of a DEFAULT as an explicit cast, so a stored view prints it.
+#[test]
+fn a_stored_view_prints_the_cast_of_a_default() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    for (i, (returning, default, printed)) in [
+        ("int", "'7'::text", "('7'::text)::integer"),
+        ("bigint", "1", "(1)::bigint"),
+        ("int", "'7'", "7"),
+        ("varchar(5)", "'abc'::text", "('abc'::text)::character varying(5)"),
+        ("int[]", "'{1}'::text", "('{1}'::text)::integer[]"),
+        ("int", "true", "(true)::integer"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        s.simple_query(&format!("create view v{i} as select json_value(jsonb '{{}}', '$.a' returning {returning} default {default} on empty) as c"))
+            .expect("view");
+        let found = format!("select position($p$DEFAULT {printed} ON EMPTY$p$ in pg_get_viewdef('v{i}')) > 0");
+        assert_eq!(rows(&mut s, &found), rows(&mut s, "select true"), "{default} as {returning}");
+    }
+}

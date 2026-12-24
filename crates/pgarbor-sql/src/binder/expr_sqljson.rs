@@ -260,7 +260,13 @@ fn behavior(
             } else {
                 CastContext::Explicit
             };
-            let value = match coerce::try_coerce(b, &arg, returning, context, CoercionForm::Implicit)? {
+            // The cast PG adds here is an explicit one, so the stored definition shows it. What it coerces at
+            // run time (a jsonb, a null, a boolean for other than integer) has none.
+            let at_run_time = arg.ty().oid == oids::JSONB
+                || arg.expr.as_const().is_some_and(Datum::is_null)
+                || (arg.ty().oid == oids::BOOL && base != oids::INT4);
+            let form = if at_run_time { CoercionForm::Implicit } else { CoercionForm::Explicit };
+            let value = match coerce::try_coerce(b, &arg, returning, context, form)? {
                 Some(v) => v,
                 // A jsonb value is coerced at run time (`json_populate_type`), so it is not refused here.
                 None if arg.ty().oid == oids::JSONB => {
