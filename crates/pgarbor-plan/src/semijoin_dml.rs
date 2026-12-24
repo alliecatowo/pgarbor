@@ -28,7 +28,7 @@ pub(crate) fn pull_up(
     sel.where_ = where_.cloned();
     sel.has_sublinks = true;
     let mut extras = extras.clone();
-    let Some((out, pulled)) = crate::semijoin::pull_up(st.ctx.env, &sel)? else {
+    let Some((out, pulled)) = crate::semijoin::pull_up(st, &sel)? else {
         return Ok(DmlPulled { sel, pulled: Vec::new(), extras });
     };
     let level = st.current_level() as usize;

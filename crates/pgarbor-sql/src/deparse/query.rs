@@ -1726,6 +1726,7 @@ impl<'e> Printer<'e> {
             (JoinKind::Left, _) => " LEFT JOIN ",
             (JoinKind::Right, _) => " RIGHT JOIN ",
             (JoinKind::Full, _) => " FULL JOIN ",
+            (JoinKind::Semi | JoinKind::Anti, _) => return Err(PgError::internal("a stored query with a planned join")),
         };
         self.keyword(
             keyword,

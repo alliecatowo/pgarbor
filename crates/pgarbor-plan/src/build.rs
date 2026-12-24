@@ -149,12 +149,13 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
     let sel = with_forms.as_ref().unwrap_or(sel);
     let listed = crate::values_any::convert_select(st, sel)?;
     let sel = listed.as_ref().unwrap_or(sel);
-    let (without, pulled) = match semijoin::pull_up(st.ctx.env, sel)? {
+    let (without, pulled) = match semijoin::pull_up(st, sel)? {
         Some((sel, pulled)) => (Some(sel), pulled),
         None => (None, Vec::new()),
     };
+    let joined_more = without.is_some();
     let sel = without.as_ref().unwrap_or(sel);
-    if !pulled.is_empty() {
+    if joined_more {
         let level = st.current_level() as usize;
         if let Some(names) = st.range_names.get_mut(level) {
             *names = range_names(&sel.range_table);
@@ -242,18 +243,23 @@ pub(crate) fn join_pulled(
         let mut right = build_from_clause(st, &BoundSelect { from: p.from.clone(), ..sel.clone() }, extras)?;
         add_table_identity(&mut right, &extras.identity, false);
         let quals = simplify::simplify_quals(st, p.quals.clone())?;
-        let (own, joining): (Vec<BoundExpr>, Vec<BoundExpr>) = quals.into_iter().partition(|q| {
-            let rels = pushdown::expr_relids(q);
-            !rels.is_empty() && rels.iter().all(|r| right.rels.contains(r))
-        });
-        if !own.is_empty() {
-            right = pushdown::push_down_quals(st, right, own)?;
-        }
+        let joining;
+        (right, joining) = with_own_quals(st, right, quals)?;
         right = join_pulled(st, right, sel, &p.below, extras)?;
         let join_type = if p.anti { JoinType::Anti } else { JoinType::Semi };
         plan = make_join(st, plan, right, join_type, joining, false);
     }
     Ok(plan)
+}
+
+/// `right`, the input of a semijoin with the conditions `quals`, with those that are about its rows alone, and the others.
+fn with_own_quals(st: &mut PlannerState, right: LogicalPlan, quals: Vec<BoundExpr>) -> Result<(LogicalPlan, Vec<BoundExpr>)> {
+    let (own, joining): (Vec<BoundExpr>, Vec<BoundExpr>) = quals.into_iter().partition(|q| {
+        let rels = pushdown::expr_relids(q);
+        !rels.is_empty() && rels.iter().all(|r| right.rels.contains(r))
+    });
+    let right = if own.is_empty() { right } else { pushdown::push_down_quals(st, right, own)? };
+    Ok((right, joining))
 }
 
 /// What `sel` reads of its range entries. Sublinks and LATERAL items see the same rows as the level itself, so their
@@ -805,7 +811,10 @@ pub fn build_from_item(st: &mut PlannerState, entries: &[RangeEntry], item: &Fro
                 JoinKind::Left => JoinType::Left,
                 JoinKind::Right => JoinType::Right,
                 JoinKind::Full => JoinType::Full,
+                JoinKind::Semi => JoinType::Semi,
+                JoinKind::Anti => JoinType::Anti,
             };
+            let (right, quals) = if matches!(join_type, JoinType::Semi | JoinType::Anti) { with_own_quals(st, right, quals)? } else { (right, quals) };
             let mut plan = make_join(st, left, right, join_type, quals, lateral);
             crate::placeholder::add_to(entries, &mut plan);
             Ok(plan)

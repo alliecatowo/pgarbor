@@ -34,7 +34,7 @@ fn gather(item: &FromItem, group: usize, groups: &mut Vec<Group>) {
                     here.quals.extend(j.quals.clone().map(split_conjuncts).unwrap_or_default());
                     (Some(group), Some(group))
                 }
-                JoinKind::Left => (Some(group), None),
+                JoinKind::Left | JoinKind::Semi | JoinKind::Anti => (Some(group), None),
                 JoinKind::Right => (None, Some(group)),
                 // A condition has nowhere to go from below a FULL JOIN.
                 JoinKind::Full => return,

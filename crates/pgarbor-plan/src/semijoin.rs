@@ -8,9 +8,11 @@ use std::sync::Arc;
 use pgarbor_common::Result;
 use pgarbor_sql::binder::rule_walk::{walk_expr, walk_from, walk_query, walk_range};
 use pgarbor_sql::ir::{
-    BoolOp, BoundExpr, BoundQuery, BoundSelect, DistinctSpec, ExprKind, FromItem, OpExpr, QueryBody, RangeKind, SubLink, SubLinkKind,
+    BoolOp, BoundExpr, BoundQuery, BoundSelect, DistinctSpec, ExprKind, FromItem, JoinItem, JoinKind, OpExpr, QueryBody, RangeEntry, RangeKind, SubLink,
+    SubLinkKind,
 };
 
+use crate::context::PlannerState;
 use crate::simplify::split_conjuncts;
 
 /// The sub-query of a condition as an input of a join.
@@ -36,35 +38,112 @@ impl PulledUp {
 }
 
 /// `sel` without the conditions that can be joins, but with their range entries, and what to join. `None` if there are
-/// no such conditions.
-pub(crate) fn pull_up(env: &pgarbor_catalog::CatalogEnv, sel: &BoundSelect) -> Result<Option<(BoundSelect, Vec<PulledUp>)>> {
-    let Some(where_) = sel.where_.as_ref().filter(|w| sel.has_sublinks && w.any(&mut |e| matches!(e.kind, ExprKind::SubLink(_)))) else {
-        return Ok(None);
-    };
-    if sel.from.is_empty() {
+/// none. A condition of a join in the `FROM` clause becomes a join there.
+pub(crate) fn pull_up(st: &mut PlannerState, sel: &BoundSelect) -> Result<Option<(BoundSelect, Vec<PulledUp>)>> {
+    let has_link = |e: &BoundExpr| e.any(&mut |e| matches!(e.kind, ExprKind::SubLink(_)));
+    let where_ = sel.where_.as_ref().filter(|w| has_link(w));
+    if !sel.has_sublinks || sel.from.is_empty() || where_.is_none() && !sel.from.iter().any(|item| asks(item, &has_link)) {
         return Ok(None);
     }
     let mut out = sel.clone();
+    let mut changed = false;
+    let mut from = Vec::with_capacity(sel.from.len());
+    for item in std::mem::take(&mut out.from) {
+        from.push(pull_in_joins(st, item, &mut out, &mut changed)?);
+    }
+    out.from = from;
     let (mut pulled, mut rest) = (Vec::new(), Vec::new());
+    if let Some(where_) = where_ {
+        let rels = rels_of(&out.from, &out.range_table);
+        for q in split_conjuncts(where_.clone()) {
+            match pull(st, &q, &rels, &mut out, &mut pulled)? {
+                Some(p) => pulled.push(p),
+                None => rest.push(q),
+            }
+        }
+    }
+    if pulled.is_empty() && !changed {
+        return Ok(None);
+    }
+    if !pulled.is_empty() {
+        out.where_ = conjunction(rest);
+    }
+    Ok(Some((out, pulled)))
+}
+
+/// Whether a condition of a join below `item` has what `f` looks for.
+fn asks(item: &FromItem, f: &dyn Fn(&BoundExpr) -> bool) -> bool {
+    match item {
+        FromItem::Range(_) => false,
+        FromItem::Join(j) => j.quals.as_ref().is_some_and(f) || asks(&j.left, f) || asks(&j.right, f),
+    }
+}
+
+/// The entries whose rows `items` give, with the merged sub-queries that all members are there of.
+fn rels_of(items: &[FromItem], range_table: &[RangeEntry]) -> Vec<u32> {
+    fn given(item: &FromItem, out: &mut Vec<u32>) {
+        match item {
+            FromItem::Range(rt) => out.push(*rt),
+            FromItem::Join(j) => {
+                given(&j.left, out);
+                if !matches!(j.kind, JoinKind::Semi | JoinKind::Anti) {
+                    given(&j.right, out);
+                }
+            }
+        }
+    }
     let mut rels = Vec::new();
-    sel.from.iter().for_each(|item| ranges_of(item, &mut rels));
-    // The columns of merged sub-queries are there as well.
-    for (rt, entry) in (1u32..).zip(&sel.range_table) {
-        if matches!(&entry.kind, RangeKind::Computed { members, .. } if members.iter().all(|m| rels.contains(m))) {
+    items.iter().for_each(|item| given(item, &mut rels));
+    for (rt, entry) in (1u32..).zip(range_table) {
+        if matches!(&entry.kind, RangeKind::Computed { members, .. } if !members.is_empty() && members.iter().all(|m| rels.contains(m))) {
             rels.push(rt);
         }
     }
-    for q in split_conjuncts(where_.clone()) {
-        match pull(env, &q, &rels, &mut out, &mut pulled)? {
+    rels
+}
+
+/// `item` with the conditions of its joins that can be joins themselves. Those of an outer join are about the rows of the
+/// side that it fills, those of a full join stay (PG `pull_up_sublinks_jointree_recurse`).
+fn pull_in_joins(st: &mut PlannerState, item: FromItem, sel: &mut BoundSelect, changed: &mut bool) -> Result<FromItem> {
+    pgarbor_common::stack::check()?;
+    let FromItem::Join(mut j) = item else { return Ok(item) };
+    j.left = pull_in_joins(st, j.left, sel, changed)?;
+    j.right = pull_in_joins(st, j.right, sel, changed)?;
+    let rels = match j.kind {
+        JoinKind::Inner => rels_of(&[j.left.clone(), j.right.clone()], &sel.range_table),
+        JoinKind::Left => rels_of(std::slice::from_ref(&j.right), &sel.range_table),
+        JoinKind::Right => rels_of(std::slice::from_ref(&j.left), &sel.range_table),
+        JoinKind::Full | JoinKind::Semi | JoinKind::Anti => return Ok(FromItem::Join(j)),
+    };
+    let (mut pulled, mut rest) = (Vec::new(), Vec::new());
+    for q in j.quals.take().map(split_conjuncts).unwrap_or_default() {
+        match pull(st, &q, &rels, sel, &mut pulled)? {
             Some(p) => pulled.push(p),
             None => rest.push(q),
         }
     }
-    if pulled.is_empty() {
-        return Ok(None);
-    }
-    out.where_ = conjunction(rest);
-    Ok(Some((out, pulled)))
+    *changed |= !pulled.is_empty();
+    j.quals = conjunction(rest);
+    Ok(match j.kind {
+        JoinKind::Left => {
+            j.right = joined(j.right, pulled);
+            FromItem::Join(j)
+        }
+        JoinKind::Right => {
+            j.left = joined(j.left, pulled);
+            FromItem::Join(j)
+        }
+        _ => joined(FromItem::Join(j), pulled),
+    })
+}
+
+/// `item` joined with each of `pulled`.
+fn joined(item: FromItem, pulled: Vec<PulledUp>) -> FromItem {
+    let join = |kind, left, right, quals| FromItem::Join(Box::new(JoinItem { kind, left, right, quals, using: Vec::new(), using_alias: None, alias: None }));
+    pulled.into_iter().fold(item, |left, p| {
+        let Some(right) = p.from.into_iter().reduce(|a, b| join(JoinKind::Inner, a, b, None)) else { return left };
+        join(if p.anti { JoinKind::Anti } else { JoinKind::Semi }, left, joined(right, p.below), conjunction(p.quals))
+    })
 }
 
 /// Whether one of `terms`, or of the sub-queries in them, is volatile.
@@ -95,7 +174,7 @@ pub(crate) fn ranges_of(item: &FromItem, out: &mut Vec<u32>) {
 
 /// The join `q` stands for, with the range entries it needs added to `sel`. `rels` are the entries its other side has.
 /// A condition inside an `EXISTS` or `IN` that reads only those entries is a join of that side, which goes to `beside`.
-fn pull(env: &pgarbor_catalog::CatalogEnv, q: &BoundExpr, rels: &[u32], sel: &mut BoundSelect, beside: &mut Vec<PulledUp>) -> Result<Option<PulledUp>> {
+fn pull(st: &mut PlannerState, q: &BoundExpr, rels: &[u32], sel: &mut BoundSelect, beside: &mut Vec<PulledUp>) -> Result<Option<PulledUp>> {
     pgarbor_common::stack::check()?;
     let (anti, link) = match &q.kind {
         ExprKind::SubLink(link) => (false, link),
@@ -114,7 +193,7 @@ fn pull(env: &pgarbor_catalog::CatalogEnv, q: &BoundExpr, rels: &[u32], sel: &mu
     let Some(sub) = simple(&link.subquery, exists) else { return Ok(None) };
     // `IN` keeps the sort of its sub-query, which runs what is volatile in it. A hashed sub-plan runs it once, as the
     // join of PostgreSQL does. A sub-plan that cannot be hashed would run it once per outer row, so that one is pulled up.
-    if !exists && any_volatile(sub.target_list.iter().filter(|t| t.junk).map(|t| &t.expr))? && hashed(env, link, sub)? {
+    if !exists && any_volatile(sub.target_list.iter().filter(|t| t.junk).map(|t| &t.expr))? && hashed(st.ctx.env, link, sub)? {
         return Ok(None);
     }
     let mut tests = Vec::new();
@@ -175,7 +254,23 @@ fn pull(env: &pgarbor_catalog::CatalogEnv, q: &BoundExpr, rels: &[u32], sel: &mu
         return Ok(None);
     }
 
+    // Sub-queries in the FROM clause of this one are merged like those of any other, and joins found in its conditions.
+    let merged = crate::pull_up::pull_up_subqueries(st, sub)?.filter(|merged| !merged.from.is_empty());
+    let sub = merged.as_ref().unwrap_or(sub);
+    let conditions: Vec<BoundExpr> = sub.where_.clone().map(split_conjuncts).unwrap_or_default();
+    let tests = if exists { Vec::new() } else { equalities(link, sub).unwrap_or_default() };
+    let mut inner = sub.clone();
+    let mut from = Vec::with_capacity(inner.from.len());
+    for item in std::mem::take(&mut inner.from) {
+        from.push(pull_in_joins(st, item, &mut inner, &mut false)?);
+    }
+
     let added = sel.range_table.len() as u32;
+    for entry in &mut inner.range_table {
+        if let RangeKind::Computed { members, .. } = &mut entry.kind {
+            members.iter_mut().for_each(|m| *m += added);
+        }
+    }
     // A term of the sub-query moves to the level around it, behind the entries that are there.
     let mut moved = |e: &mut BoundExpr, depth: u32| {
         if let ExprKind::Column(c) = &mut e.kind {
@@ -188,7 +283,6 @@ fn pull(env: &pgarbor_catalog::CatalogEnv, q: &BoundExpr, rels: &[u32], sel: &mu
         Ok(false)
     };
     walk_range(&mut inner.range_table, 0, &mut moved)?;
-    let mut from = inner.from;
     for item in &mut from {
         walk_from(item, 0, &mut moved)?;
         shift_ranges(item, added);
@@ -210,16 +304,15 @@ fn pull(env: &pgarbor_catalog::CatalogEnv, q: &BoundExpr, rels: &[u32], sel: &mu
     }
     sel.range_table.append(&mut inner.range_table);
 
-    let mut own = Vec::new();
-    from.iter().for_each(|item| ranges_of(item, &mut own));
+    let own = rels_of(&from, &sel.range_table);
     let (mut below, mut rest) = (Vec::new(), Vec::new());
     for q in quals {
-        if let Some(p) = pull(env, &q, &own, sel, &mut below)? {
+        if let Some(p) = pull(st, &q, &own, sel, &mut below)? {
             below.push(p);
             continue;
         }
         // `EXISTS (.. AND c)` with `c` about the outer rows only is `c AND EXISTS (..)`; `NOT EXISTS` is not.
-        match if anti { None } else { pull(env, &q, rels, sel, beside)? } {
+        match if anti { None } else { pull(st, &q, rels, sel, beside)? } {
             Some(p) => beside.push(p),
             None => rest.push(q),
         }

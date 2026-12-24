@@ -304,6 +304,10 @@ pub enum JoinKind {
     Left,
     Right,
     Full,
+    /// The rows of the left side that have a partner, once each. Only the planner makes these two.
+    Semi,
+    /// The rows of the left side that have none.
+    Anti,
 }
 
 /// An explicit JOIN in the FROM tree. `CROSS JOIN` = `Inner` with `quals: None`. `USING`/`NATURAL`

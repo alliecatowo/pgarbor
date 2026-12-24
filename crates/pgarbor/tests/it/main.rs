@@ -350,3 +350,4 @@ mod computed_outer_join_columns;
 mod sub_queries_without_from;
 mod constant_grouping_keys;
 mod merge_virtual_source_columns;
+mod sub_selects_in_join_conditions;
