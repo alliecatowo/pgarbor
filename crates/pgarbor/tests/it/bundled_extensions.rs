@@ -671,3 +671,44 @@ fn the_dictionaries_of_extensions_work_in_text_search() {
         ],
     );
 }
+
+#[test]
+fn tablefunc_turns_rows_into_columns_and_walks_trees() {
+    check(
+        &[
+            "CREATE EXTENSION tablefunc",
+            "CREATE TABLE s (k text, c int, v text)",
+            "INSERT INTO s VALUES ('a', 1, 'x'), ('a', 3, 'y'), ('b', 2, 'z')",
+            "CREATE TABLE t (id int, p int)",
+            "INSERT INTO t VALUES (2, 1), (3, 1), (4, 2)",
+            "CREATE FUNCTION mine(text) RETURNS SETOF record AS '$libdir/tablefunc', 'crosstab' LANGUAGE c STRICT",
+        ],
+        &[
+            (
+                "SELECT string_agg(x::text, ' ') FROM crosstab('SELECT k, c, v FROM s ORDER BY 1, 2') AS x(k text, a text, b text)",
+                "(a,x,y) (b,z,)",
+            ),
+            (
+                "SELECT string_agg(x::text, ' ') FROM crosstab('SELECT k, c, v FROM s ORDER BY 1, 2', \
+                 'SELECT g FROM generate_series(1, 3) g') AS x(k text, a text, b text, c text)",
+                "(a,x,,y) (b,,z,)",
+            ),
+            ("SELECT string_agg(x::text, ' ') FROM mine('SELECT k, c, v FROM s ORDER BY 1, 2') AS x(k text, a text)", "(a,x) (b,z)"),
+            ("SELECT count(*)::text FROM crosstab2('SELECT k, c::text, v FROM s ORDER BY 1, 2')", "2"),
+            (
+                "SELECT string_agg(branch || ':' || level, ' ') FROM connectby('t', 'id', 'p', '1', 0, '/') \
+                 AS x(id int, p int, level int, branch text)",
+                "1:0 1/2:1 1/2/4:2 1/3:1",
+            ),
+            ("SELECT count(*)::text FROM normal_rand(7, 0, 1)", "7"),
+        ],
+        &[
+            ("SELECT * FROM normal_rand(-1, 0, 1)", "22023 number of rows cannot be negative"),
+            (
+                "SELECT * FROM connectby('t', 'id', 'p', '1', 0) AS x(id int, p int)",
+                "42804 invalid connectby return type",
+            ),
+        ],
+    );
+    check(&["CREATE EXTENSION tablefunc", "DROP EXTENSION tablefunc", "CREATE EXTENSION tablefunc"], &[], &[]);
+}
