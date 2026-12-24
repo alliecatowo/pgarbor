@@ -314,8 +314,7 @@ impl Update {
     }
 
     pub(crate) fn placement(&self) -> crate::rowstore::Placement {
-        let per_page = CAPACITY / (max_align(self.size) + LINE_POINTER);
-        crate::rowstore::Placement { per_page: per_page as u64, heap_only: !self.entry }
+        crate::rowstore::Placement { heap_only: !self.entry }
     }
 }
 

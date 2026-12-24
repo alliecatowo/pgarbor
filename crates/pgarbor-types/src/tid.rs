@@ -4,8 +4,8 @@
 //! (block first, then offset) and the value is never negative.
 //!
 //! [`from_rowid`] and [`to_rowid`] map a table's storage row id to its `ctid`. A block holds
-//! [`OFFSETS_PER_BLOCK`] rows, the most a PostgreSQL heap page can (`MaxHeapTuplesPerPage` at 8 kB), so
-//! offsets stay in the range PG produces and row ids 1, 2, .. are `(0,1)`, `(0,2)`, ..
+//! [`OFFSETS_PER_BLOCK`] slots, the most a PostgreSQL heap page can (`MaxHeapTuplesPerPage` at 8 kB). A
+//! page takes only the versions that fit it (`pgarbor_common::page`), so slots skip the rest of a block.
 use crate::catalog_data::BuiltinProc;
 use crate::context::FuncCtx;
 use crate::datum::{type_mismatch, Datum};
@@ -15,7 +15,7 @@ use crate::scalar::oid_types::{hash_bytes, hash_bytes_ext};
 use pgarbor_common::{PgError, Result, SqlState};
 
 /// Rows per block of the `ctid` numbering.
-pub const OFFSETS_PER_BLOCK: u64 = 291;
+pub const OFFSETS_PER_BLOCK: u64 = pgarbor_common::page::ROWS_PER_BLOCK;
 
 fn pack(block: u32, offset: u16) -> Datum {
     Datum::Int8((i64::from(block) << 16) | i64::from(offset))

@@ -27,6 +27,7 @@ use std::collections::VecDeque;
 use std::ops::Bound;
 
 use crate::toast;
+use pgarbor_common::page::ROWS_PER_BLOCK;
 use pgarbor_common::{LongValue, Oid, PgError, Result, RowHeader, SqlState};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
@@ -34,6 +35,7 @@ use pgarbor_types::tuple;
 use pgarbor_types::Datum;
 
 use crate::row_order::{self, MovedRows, StoredRow};
+use crate::row_size::tuple_len;
 use crate::runtime::Executor;
 use crate::tabledesc::TableDesc;
 use crate::txn::{kv_scan_vec, LatestRead};
@@ -148,7 +150,9 @@ pub fn insert_heap(ex: &mut Executor, td: &TableDesc, row: &[Datum]) -> Result<u
     let tuple = encode_row(td, row)?;
     let values = toast::long_values(ex, td, row, tuple.len(), None, &[])?;
     let cid = ex.output_command()?;
-    let (rowid, slot, moved) = ex.txn().alloc_rows(td.oid, 1)?.row(0);
+    let size = tuple_len(ex, td, row)?;
+    let new = ex.txn().alloc_rows(td.oid, &[size], td.fill_reserve)?;
+    let &(rowid, slot, moved) = new.rows.first().ok_or_else(|| PgError::internal("no row id was allocated"))?;
     let header = RowHeader { moved, ..RowHeader::new(ex.txn().write_xid(), cid, slot) };
     ex.txn().put_fresh(&row_key(td.oid, rowid), &stored(&header, rowid, &values, &tuple))?;
     row_order::place(ex.cx, td.oid, rowid, &header)?;
@@ -166,17 +170,19 @@ pub fn insert_heap_batch(ex: &mut Executor, td: &TableDesc, rows: &[Vec<Datum>])
     for row in rows {
         values.push(encode_row(td, row)?);
     }
-    let n = rows.len() as u64;
+    let mut sizes = Vec::with_capacity(rows.len());
+    for row in rows {
+        sizes.push(tuple_len(ex, td, row)?);
+    }
     let cid = ex.output_command()?;
-    let new = ex.txn().alloc_rows(td.oid, n)?;
-    let range = &new.rowids;
+    let new = ex.txn().alloc_rows(td.oid, &sizes, td.fill_reserve)?;
     let xmin = ex.txn().write_xid();
-    if range.end.checked_sub(range.start) != Some(n) {
+    if new.rows.len() != rows.len() {
         return Err(PgError::internal(format!(
             "row id allocation for table {} returned {} ids instead of {}",
             td.oid,
-            range.end.wrapping_sub(range.start),
-            n
+            new.rows.len(),
+            rows.len()
         )));
     }
     let mut ids: Vec<u64> = Vec::with_capacity(rows.len());
@@ -184,7 +190,7 @@ pub fn insert_heap_batch(ex: &mut Executor, td: &TableDesc, rows: &[Vec<Datum>])
         if i > 0 && i % 1024 == 0 {
             ex.check_interrupts()?;
         }
-        let (rowid, slot, moved) = new.row(i);
+        let (rowid, slot, moved) = new.rows[i];
         let header = RowHeader { moved, ..RowHeader::new(xmin, cid, slot) };
         let long = toast::long_values(ex, td, &rows[i], value.len(), None, &[])?;
         ex.txn().put_fresh(&row_key(td.oid, rowid), &stored(&header, rowid, &long, value))?;
@@ -260,25 +266,22 @@ pub(crate) fn check_not_self_modified(ex: &Executor, relid: Oid, rowid: u64, cha
 /// Replace a row by a new version (UPDATE keeps the rowid, the version gets its own slot). Plain `put`
 /// (takes the key lock if not yet held).
 pub fn write_row(ex: &mut Executor, td: &TableDesc, rowid: u64, row: &[Datum]) -> Result<()> {
-    let anywhere = Placement { per_page: pgarbor_types::tid::OFFSETS_PER_BLOCK, heap_only: false };
+    let anywhere = Placement { heap_only: false };
     write_row_locked(ex, td, rowid, row, LockMode::ForUpdate, anywhere, &[])
 }
 
 /// Where an UPDATE may put the new version.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Placement {
-    /// Versions of its size that fit a page.
-    pub per_page: u64,
     /// No index needs an entry for it if it is on the page of the old one.
     pub heap_only: bool,
 }
 
 impl Placement {
     /// The slots on the page of `slot`.
-    fn page(&self, slot: u64) -> std::ops::Range<u64> {
-        let rows = self.per_page.max(1);
-        let start = slot.saturating_sub(1) / rows * rows + 1;
-        start..start.saturating_add(rows)
+    fn page(slot: u64) -> std::ops::Range<u64> {
+        let start = slot.saturating_sub(1) / ROWS_PER_BLOCK * ROWS_PER_BLOCK + 1;
+        start..start.saturating_add(ROWS_PER_BLOCK)
     }
 }
 
@@ -298,10 +301,11 @@ pub(crate) fn write_row_locked(
     let key = row_key(td.oid, rowid);
     let values = toast::long_values(ex, td, row, tuple.len(), Some(&key), computed)?;
     let cid = ex.output_command()?;
-    let page = old.map(|old| placement.page(old.slot));
+    let page = old.map(|old| Placement::page(old.slot));
+    let size = tuple_len(ex, td, row)?;
     let slot = match page.clone() {
-        Some(page) => ex.txn().alloc_slot_near(td.oid, page)?,
-        None => ex.txn().alloc_slots(td.oid, 1)?.start,
+        Some(page) => ex.txn().alloc_slot_near(td.oid, page, size, td.fill_reserve)?,
+        None => placed_slot(ex, td, size)?,
     };
     let xmin = ex.txn().write_xid();
     // The row id does not tell where the row is now.
@@ -375,7 +379,8 @@ pub fn move_row(
     values: &[LongValue],
     row: &[Datum],
 ) -> Result<()> {
-    let slot = ex.txn().alloc_slots(td.oid, 1)?.start;
+    let size = tuple_len(ex, td, row)?;
+    let slot = placed_slot(ex, td, size)?;
     let tuple = encode_row(td, row)?;
     let version = RowHeader::new(version.xmin, version.cid, slot);
     let values = toast::moved_values(ex, td, row, tuple.len(), values.to_vec())?;
@@ -408,28 +413,24 @@ pub fn renumber_rows(ex: &mut Executor, relid: Oid) -> Result<()> {
     }
     order.sort_unstable();
     start_storage(ex, relid)?;
-    let slots = ex.txn().alloc_slots(relid, order.len() as u64)?;
-    // Read when the first row long enough to have values out of line comes.
-    let mut described = None;
+    let described = if order.is_empty() { None } else { Some(crate::tabledesc::build_table_desc(ex.se(), relid)?) };
     let in_place = row_order::in_place(order.iter().map(|(_, rowid)| *rowid));
-    for ((slot, (_, rowid)), in_place) in slots.zip(order).zip(in_place) {
-        if slot % 1024 == 0 {
+    for (i, ((_, rowid), in_place)) in order.into_iter().zip(in_place).enumerate() {
+        if i % 1024 == 0 {
             ex.check_interrupts()?;
         }
+        let Some(td) = described.as_ref() else { break };
         let key = row_key(relid, rowid);
         let Some(value) = ex.txn().get(&key)? else { continue };
         let (old, tuple) = RowHeader::split(rowid, &value)?;
+        let row = decode_tuple(td, tuple, None)?;
+        let size = tuple_len(ex, td, &row)?;
+        let slot = placed_slot(ex, td, size)?;
         let new = RowHeader { moved: !in_place, ..RowHeader::new(old.xmin, old.cid, slot) };
         let values = if tuple.len() < toast::MAYBE_LONG {
             Vec::new()
         } else {
-            let td = match described.take() {
-                Some(td) => td,
-                None => crate::tabledesc::build_table_desc(ex.se(), relid)?,
-            };
-            let values = toast::moved_values(ex, &td, &decode_tuple(&td, tuple, None)?, tuple.len(), RowHeader::long_values(&value)?)?;
-            described = Some(td);
-            values
+            toast::moved_values(ex, td, &row, tuple.len(), RowHeader::long_values(&value)?)?
         };
         if new != old || !values.is_empty() {
             ex.txn().put(&key, &stored(&new, rowid, &values, tuple))?;
@@ -448,6 +449,12 @@ pub fn store_version(ex: &mut Executor, td: &TableDesc, rowid: u64, version: &Ro
     ex.txn().put(&key, &stored(version, rowid, &values, &tuple))?;
     ex.rt.versions.wrote(td.oid, rowid, *version);
     Ok(())
+}
+
+/// The slot of one more version with a tuple of `size` bytes, after all others.
+fn placed_slot(ex: &mut Executor, td: &TableDesc, size: u32) -> Result<u64> {
+    let slots = ex.txn().alloc_placed_slots(td.oid, &[size], td.fill_reserve)?;
+    slots.first().copied().ok_or_else(|| PgError::internal("no slot was allocated"))
 }
 
 /// Delete a row's heap key. Returns whether it existed in the transaction view.
@@ -938,6 +945,7 @@ mod tests {
             stored_generated: Vec::new(),
             renamed_labels: None,
             toast_target: None,
+            fill_reserve: 0,
             fks_out: Vec::new(),
             fks_in: Vec::new(),
         }
