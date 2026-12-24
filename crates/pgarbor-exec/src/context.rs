@@ -571,6 +571,9 @@ pub struct StmtState {
     pub generic_plan: Option<Rc<pgarbor_plan::context::PlannedSizes>>,
     /// Some statement changed the catalog (DDL ran): the session must refresh/replace its snapshot.
     pub catalog_changed: bool,
+    /// What the next attempt at the statement is to read as inheritance children
+    /// (`CatalogEnv::with_kept_members`).
+    pub kept_members: Vec<(Oid, Vec<Oid>)>,
     /// Nesting depth of running `SECURITY DEFINER` functions.
     pub security_definer_depth: u32,
     /// A maintenance operation (materialized view populate / refresh) is running (PG

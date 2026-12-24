@@ -120,8 +120,16 @@ pub(crate) fn lock_scan_relation(ex: &mut Executor, relid: Oid, table_name: &str
             stale |= ex.txn().lock_more(relid, mode)?;
             mode
         }
-        None if ex.txn().lock_relation(relid, LockMode::AccessShare, WaitPolicy::Block)? => LockMode::AccessShare,
-        None => return Err(error::relation_lock_not_available(table_name)),
+        None => match ex.txn().lock_relation(relid, LockMode::AccessShare, WaitPolicy::Block) {
+            Ok(true) => LockMode::AccessShare,
+            Ok(false) => return Err(error::relation_lock_not_available(table_name)),
+            Err(e) => {
+                if error::is_catalog_retry(&e) {
+                    keep_members(ex, relid);
+                }
+                return Err(e);
+            }
+        },
     };
     let env = ex.cx.se.env.clone();
     // A dead index is waiting for its removal: nobody opens it any more (PG `indislive`).
@@ -129,7 +137,46 @@ pub(crate) fn lock_scan_relation(ex: &mut Executor, relid: Oid, table_name: &str
         stale |= ex.txn().lock_more(index.oid, mode)?;
     }
     // Read again what the holder committed.
-    if stale && !ex.txn().output_left() { Err(error::catalog_retry()) } else { Ok(()) }
+    if stale && !ex.txn().output_left() {
+        keep_members(ex, relid);
+        Err(error::catalog_retry())
+    } else {
+        Ok(())
+    }
+}
+
+/// The statement waited for `relid` and begins again. If that is an inheritance child, the next attempt reads
+/// the children listed before the wait as this one did. PG `find_all_inheritors` lists and locks level by
+/// level: by the time it waits for `relid` it has listed the children of the tables before it, not of `relid`
+/// and what comes after.
+pub(crate) fn keep_members(ex: &mut Executor, relid: Oid) {
+    let env = ex.cx.se.env.clone();
+    let snap = env.snapshot();
+    let parents = |oid: Oid| snap.relation(oid).map(|r| r.inherits.clone()).unwrap_or_default();
+    let mut roots: Vec<Oid> = parents(relid).into_iter().filter(|p| !snap.is_partitioned(*p)).collect();
+    let mut next = 0;
+    while let Some(&table) = roots.get(next) {
+        let above = parents(table);
+        if above.is_empty() {
+            next += 1;
+        } else {
+            roots.remove(next);
+            roots.extend(above.into_iter().filter(|p| !roots.contains(p)).collect::<Vec<_>>());
+        }
+    }
+    for tree in roots.into_iter().map(|root| env.inheritance_members(root)) {
+        let Some(waited) = tree.iter().position(|m| *m == relid) else { continue };
+        for (place, &member) in tree.iter().enumerate().take(waited) {
+            // The parent of `relid` was listed before it, and so was every table ahead of that parent.
+            let listed = parents(relid).iter().any(|p| tree.iter().skip(place).any(|m| m == p));
+            if listed && !ex.cx.stmt.kept_members.iter().any(|(p, _)| *p == member) {
+                let mut children = env.inheritance_members(member);
+                // Only the direct ones: the others are in the list of their own parent.
+                children.retain(|c| parents(*c).contains(&member));
+                ex.cx.stmt.kept_members.push((member, children));
+            }
+        }
+    }
 }
 
 /// The lock of a scan of a catalog or a sequence.

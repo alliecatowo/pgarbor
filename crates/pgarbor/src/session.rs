@@ -78,6 +78,8 @@ pub struct Session {
     /// Notices raised outside statement execution (parse, transaction control) awaiting attachment
     /// to the next output.
     pub(crate) pending_notices: Vec<PgError>,
+    /// `CatalogEnv::with_kept_members` for the attempts at the running statement.
+    pub(crate) kept_members: pgarbor_catalog::env::KeptMembers,
     pub(crate) listen: RefCell<ListenState>,
     /// CONTEXT names of compiled functions (`EngineServices::compiled_signature`).
     pub(crate) signatures: RefCell<std::collections::HashMap<u64, String>>,

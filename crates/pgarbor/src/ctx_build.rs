@@ -127,6 +127,24 @@ impl Session {
 
     /// Statement-start catalog protocol (module docs). Returns a clone of the current env.
     pub(crate) fn refresh_env(&mut self) -> Result<CatalogEnv> {
+        let env = self.current_env()?;
+        if self.kept_members.is_empty() {
+            return Ok(env);
+        }
+        let env = env.with_kept_members(self.kept_members.clone());
+        self.env = Some(env.clone());
+        Ok(env)
+    }
+
+    /// A statement begins: nothing is kept from the attempts at the one before.
+    pub(crate) fn forget_kept_members(&mut self) {
+        if !self.kept_members.is_empty() {
+            self.kept_members = Default::default();
+            self.env = self.env.take().map(|env| env.with_kept_members(Default::default()));
+        }
+    }
+
+    fn current_env(&mut self) -> Result<CatalogEnv> {
         if self.txn.is_none() {
             // Step 1: no live transaction snapshot; reuse the last env.
             let Some(env) = self.env.clone() else {
@@ -389,7 +407,7 @@ impl Session {
         let client_min = self.guc.show("client_min_messages").unwrap_or_default();
         let notice_sink = self.notice_sink.clone();
         let (result, notices, catalog_changed, new_env) = {
-            let Session { txn, guc, rng, prepared, db, handle, listen, signatures, pending_notices, deferred, mid_statement_commit, notices_sent, .. } = self;
+            let Session { txn, guc, rng, prepared, db, handle, listen, signatures, pending_notices, deferred, mid_statement_commit, notices_sent, kept_members, .. } = self;
             let txn = txn
                 .as_mut()
                 .ok_or_else(|| PgError::internal("statement execution requested without a transaction"))?;
@@ -454,6 +472,12 @@ impl Session {
             let mut notices = cx.se.take_notices();
             let catalog_changed = cx.stmt.catalog_changed;
             let new_env = if catalog_changed { Some(cx.se.env.clone()) } else { None };
+            // An earlier attempt's list of a parent's children stands.
+            for (parent, children) in cx.stmt.kept_members.drain(..) {
+                if !kept_members.iter().any(|(p, _)| *p == parent) {
+                    Arc::make_mut(kept_members).push((parent, children));
+                }
+            }
             drop(cx);
             match abandoned {
                 true => {
