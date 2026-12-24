@@ -21,3 +21,26 @@ fn not_valid_not_null_is_enforced_for_new_rows_until_validated() {
     assert_eq!(rows(&mut s, state), vec![vec![Datum::Bool(true)]]);
     execute(&mut s, "CREATE TABLE u (a int, NOT NULL a NOT VALID)");
 }
+
+#[test]
+fn a_partitioned_table_answers_null_tests_from_its_own_constraint() {
+    let db = pgarbor::Database::in_memory().expect("create");
+    let mut s = crate::support::session(&db, "main");
+    for sql in [
+        "create table ntp (a int, b int) partition by list (b)",
+        "create table ntc partition of ntp for values in (1)",
+        "insert into ntp values (null, 1), (2, 1)",
+        "alter table ntc add constraint ntc_nn not null a not valid",
+        "alter table ntp alter column a set not null",
+    ] {
+        crate::support::execute(&mut s, sql);
+    }
+    for (sql, rows) in [
+        ("select count(*) from ntp where a is null", "0"),
+        ("select count(*) from ntc where a is null", "1"),
+        ("select count(*) from ntp where a is not null", "2"),
+        ("select count(*) from (values (1)) v(x) left join ntp on ntp.b = v.x where ntp.a is null", "1"),
+    ] {
+        assert_eq!(crate::support::seen(&mut s, sql), rows, "{sql}");
+    }
+}
