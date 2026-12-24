@@ -5,6 +5,7 @@
 use pgarbor_types::Datum;
 use pgarbor_catalog::ddl::alter_column::ColumnAttribute;
 use pgarbor_catalog::ddl::drop_stmt::{DropKind, DropTarget};
+use pgarbor_catalog::ddl::ext_spec::{ExtDdl, PubMemberOp};
 use pgarbor_catalog::ddl::spec::{ConstraintSpecKind, CreateTableSpec};
 use pgarbor_catalog::model::{Constraint, ConstraintKind, ObjClass, ObjectAddress, RelKind};
 use pgarbor_catalog::snapshot::{CatalogSnapshot, ClassRef};
@@ -108,6 +109,7 @@ pub(crate) fn lock_dropped(cx: &mut ExecContext, before: &CatalogSnapshot, dropp
             }
         }
     }
+    lock_owners_of_dropped(cx, before, dropped)?;
     Ok(())
 }
 
@@ -364,6 +366,7 @@ pub(crate) fn lock_alter_table(cx: &mut ExecContext, table: Oid, commands: &[Alt
             lock_relation(cx, *ref_table, LockMode::ShareRowExclusive)?;
         }
     }
+    lock_validated_keys(cx, table, commands)?;
     let env = cx.se.env.clone();
     if only || !commands.iter().any(|cmd| recurses(env.snapshot(), table, cmd)) {
         return Ok(());
@@ -373,4 +376,78 @@ pub(crate) fn lock_alter_table(cx: &mut ExecContext, table: Oid, commands: &[Alt
         lock_relation(cx, child, mode)?;
     }
     Ok(())
+}
+
+/// The descendants of `table`, each in `mode`, after the table itself (PG `find_all_inheritors`).
+pub(crate) fn lock_descendants(cx: &mut ExecContext, table: Oid, mode: LockMode) -> Result<()> {
+    let env = cx.se.env.clone();
+    env.snapshot().inheritance_tree(table).into_iter().skip(1).try_for_each(|member| lock_relation(cx, member, mode))
+}
+
+/// A column, default, trigger, policy, rule or constraint that goes by dependency changes what a write of its
+/// table must obey: ACCESS EXCLUSIVE on the table (PG `RemoveAttributeById`, `RemoveAttrDefaultById`,
+/// `RemoveTriggerById`, ...). Foreign keys are locked with the tables at both ends.
+fn lock_owners_of_dropped(cx: &mut ExecContext, before: &CatalogSnapshot, dropped: &[ObjectAddress]) -> Result<()> {
+    for address in dropped {
+        let owner = match address.class {
+            ObjClass::Relation if address.sub_id != 0 => Some(address.oid),
+            ObjClass::Trigger => before.trigger(address.oid).map(|t| t.relation),
+            ObjClass::AttrDefault => before.indexes().attrdef_owner.get(&address.oid).map(|(table, _)| *table),
+            ObjClass::Constraint => {
+                let found = before.constraint(address.oid).filter(|c| c.kind != ConstraintKind::ForeignKey);
+                found.map(|c| c.table).filter(|table| *table != 0)
+            }
+            ObjClass::Policy => {
+                let mut tables = before.data().relations.values();
+                tables.find(|r| r.policies.iter().any(|p| p.oid == address.oid)).map(|r| r.oid)
+            }
+            _ => None,
+        };
+        if let Some(owner) = owner {
+            wait_for(cx, before, owner, LockMode::AccessExclusive)?;
+        }
+    }
+    Ok(())
+}
+
+/// VALIDATE CONSTRAINT of a foreign key reads the referenced table with `FOR KEY SHARE`.
+fn lock_validated_keys(cx: &mut ExecContext, table: Oid, commands: &[AlterTableCmd]) -> Result<()> {
+    for cmd in commands {
+        let AlterTableCmd::ValidateConstraint { name } = cmd else { continue };
+        let env = cx.se.env.clone();
+        let found = env.snapshot().constraints_of(table).into_iter().find(|c| c.name == *name && !c.validated);
+        if let Some(fk) = found.and_then(|c| c.fk.as_ref()) {
+            lock_relation(cx, fk.ref_table, LockMode::RowShare)?;
+        }
+    }
+    Ok(())
+}
+
+/// The table locks of the statements on publications and statistics objects (PG `OpenTableList`,
+/// `CreateStatistics`, `RemoveStatisticsById`).
+pub(crate) fn lock_ext_tables(cx: &mut ExecContext, stmt: &ExtDdl) -> Result<()> {
+    let env = cx.se.env.clone();
+    let snapshot = env.snapshot();
+    let mut tables: Vec<Oid> = Vec::new();
+    match stmt {
+        ExtDdl::CreatePublication { tables: named, .. } => tables.extend(named.iter().map(|t| t.relid)),
+        ExtDdl::AlterPublicationMembers { name, op, tables: named, .. } => {
+            tables.extend(named.iter().map(|t| t.relid));
+            if *op == PubMemberOp::Set {
+                let publication = snapshot.publications().into_iter().find(|p| p.name == *name).map(|p| p.oid);
+                let members = snapshot.publication_rels().into_iter().filter(|r| Some(r.publication) == publication);
+                tables.extend(members.map(|r| r.relid));
+            }
+        }
+        ExtDdl::CreateStatistics(spec) => tables.push(spec.relation),
+        ExtDdl::DropStatistics { names, .. } => {
+            for name in names {
+                // A name that is not found is reported by the statement itself.
+                let found = env.lookup_statistic(name).ok().flatten().and_then(|oid| snapshot.statistic_ext(oid));
+                tables.extend(found.map(|s| s.relation));
+            }
+        }
+        _ => {}
+    }
+    tables.into_iter().try_for_each(|table| lock_relation(cx, table, LockMode::ShareUpdateExclusive))
 }

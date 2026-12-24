@@ -77,11 +77,13 @@ use crate::env::CatalogEnv;
 use crate::errors;
 use crate::model::*;
 use crate::naming;
+use crate::ownership;
+use crate::snapshot::CatalogSnapshot;
 use crate::txn::CatalogTxn;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::context::TypeEnv;
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// Maximum enum label length in bytes (`NAMEDATALEN - 1`).
 const MAX_ENUM_LABEL_BYTES: usize = 63;
@@ -1187,53 +1189,47 @@ impl<'a> CatalogTxn<'a> {
     /// (or an array of it) - used for validation lists.
     // CONTRACT
     pub fn domain_columns(&mut self, domain: Oid) -> Result<Vec<(Oid, i16)>> {
-        // The domain, its array type, and every domain (and array) layered on top of it.
-        let mut tys: BTreeSet<Oid> = BTreeSet::new();
-        tys.insert(domain);
-        if let Some(t) = self.data.types.get(&domain) {
-            tys.insert(t.array_type);
-        }
+        // The domain and every domain layered on top of it: their values are what is checked.
+        let mut tys: BTreeSet<Oid> = BTreeSet::from([domain]);
         loop {
-            let mut grew = false;
+            let before = tys.len();
             for t in self.data.types.values() {
-                if let TypeDef::Domain { base, .. } = &t.def {
-                    if tys.contains(&base.oid) && !tys.contains(&t.oid) {
-                        tys.insert(t.oid);
-                        tys.insert(t.array_type);
-                        grew = true;
-                    }
+                if matches!(&t.def, TypeDef::Domain { base, .. } if tys.contains(&base.oid)) {
+                    tys.insert(t.oid);
                 }
             }
-            if !grew {
+            if tys.len() == before {
                 break;
             }
         }
-        // Composite and range types that hold a value of the domain: PG cannot check values there
-        // either (`find_composite_type_dependencies`).
+        // Arrays, composite types (the row types of tables and views too) and ranges that hold a value of
+        // the domain, however deeply: PG cannot check values there (`find_composite_type_dependencies`).
+        // Each is kept with the domain it holds, which the error names.
         let snap = self.snapshot()?;
-        let mut wrapped: BTreeSet<Oid> = BTreeSet::new();
+        let arrays = tys.iter().filter_map(|oid| self.data.types.get(oid).map(|t| (t.array_type, *oid)));
+        let mut wrapped: BTreeMap<Oid, Oid> = arrays.filter(|(array, _)| *array != 0).collect();
         loop {
             let before = wrapped.len();
-            let holds = |wrapped: &BTreeSet<Oid>, oid: Oid| tys.contains(&oid) || wrapped.contains(&oid);
+            let held = |wrapped: &BTreeMap<Oid, Oid>, oid: Oid| tys.get(&oid).or_else(|| wrapped.get(&oid)).copied();
             for ty in self.data.types.values() {
                 let found = match &ty.def {
-                    TypeDef::Domain { base, .. } => wrapped.contains(&base.oid),
-                    TypeDef::Range(range) => holds(&wrapped, range.subtype),
-                    TypeDef::Multirange { range, .. } => wrapped.contains(range),
-                    _ => false,
+                    TypeDef::Domain { base, .. } => wrapped.get(&base.oid).copied(),
+                    TypeDef::Range(range) => held(&wrapped, range.subtype),
+                    TypeDef::Multirange { range, .. } => wrapped.get(range).copied(),
+                    _ => None,
                 };
-                if found {
-                    wrapped.insert(ty.oid);
+                if let Some(of) = found {
+                    wrapped.entry(ty.oid).or_insert(of);
                     if ty.array_type != 0 {
-                        wrapped.insert(ty.array_type);
+                        wrapped.entry(ty.array_type).or_insert(of);
                     }
                 }
             }
-            for r in snap.user_relations().filter(|r| r.kind == RelKind::CompositeType) {
-                if r.visible_columns().any(|c| holds(&wrapped, c.type_id.oid)) {
-                    wrapped.insert(r.rowtype);
+            for r in snap.user_relations().filter(|r| r.rowtype != 0) {
+                if let Some(of) = r.visible_columns().find_map(|c| held(&wrapped, c.type_id.oid)) {
+                    wrapped.entry(r.rowtype).or_insert(of);
                     if r.array_type != 0 {
-                        wrapped.insert(r.array_type);
+                        wrapped.entry(r.array_type).or_insert(of);
                     }
                 }
             }
@@ -1241,31 +1237,76 @@ impl<'a> CatalogTxn<'a> {
                 break;
             }
         }
-        let name = self.data.types.get(&domain).map(|t| t.name.clone()).unwrap_or_default();
         let mut out = Vec::new();
         for r in self.data.relations.values() {
             if !matches!(r.kind, RelKind::Table | RelKind::MatView | RelKind::PartitionedTable) {
                 continue;
             }
             for c in &r.columns {
-                if !c.dropped && wrapped.contains(&c.type_id.oid) {
+                if let Some(of) = wrapped.get(&c.type_id.oid).filter(|_| !c.dropped) {
+                    let name = self.data.types.get(of).map(|t| t.name.as_str()).unwrap_or_default();
                     let msg = format!("cannot alter type \"{name}\" because column \"{}.{}\" uses it", r.name, c.name);
                     return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, msg));
                 }
                 if !c.dropped && tys.contains(&c.type_id.oid) {
-                    // typecmds.c get_rels_with_domain: constraints cannot be validated through
-                    // an array container, even when the table currently contains no rows.
-                    if let Some(element) = self.data.types.values().find(|t| t.array_type == c.type_id.oid) {
-                        return Err(PgError::new(
-                            SqlState::FEATURE_NOT_SUPPORTED,
-                            format!("cannot alter type \"{}\" because column \"{}.{}\" uses it", element.name, r.name, c.name),
-                        ));
-                    }
                     out.push((r.oid, c.attnum));
                 }
             }
         }
         Ok(out)
+    }
+}
+
+/// The forms of ALTER DOMAIN that check stored values.
+pub enum DomainCheck<'a> {
+    SetNotNull,
+    /// ADD CONSTRAINT ... CHECK that is not NOT VALID, with the name if one is written.
+    Add(Option<&'a str>),
+    Validate(&'a str),
+}
+
+/// The relations PG `get_rels_with_domain` locks for `check`, in its order (what depends on a domain in the
+/// order it was made, a domain on top of it in its place). `true` marks a relation without stored rows, whose
+/// lock is given back at once. Nothing when the statement fails, or does nothing, before it reads any value.
+pub fn domain_check_locks(env: &CatalogEnv, domain: Oid, check: DomainCheck<'_>) -> Vec<(Oid, bool)> {
+    let data = env.snapshot().data();
+    let Some(TypeDef::Domain { not_null, .. }) = data.types.get(&domain).map(|t| &t.def) else { return Vec::new() };
+    if ownership::require(env, &ObjectAddress::type_(domain), None).is_err() {
+        return Vec::new();
+    }
+    let named = |name: &str| data.constraints.values().find(|c| c.domain == domain && c.name == name);
+    let reads = match check {
+        DomainCheck::SetNotNull => !*not_null,
+        DomainCheck::Add(name) => name.is_none_or(|name| named(name).is_none()),
+        DomainCheck::Validate(name) => named(name).is_some_and(|c| c.kind == ConstraintKind::Check),
+    };
+    let mut out = Vec::new();
+    if reads {
+        add_domain_users(env.snapshot(), domain, &mut out);
+    }
+    out
+}
+
+fn add_domain_users(snap: &CatalogSnapshot, domain: Oid, out: &mut Vec<(Oid, bool)>) {
+    let data = snap.data();
+    let domains = data.types.values().filter(|t| matches!(&t.def, TypeDef::Domain { base, .. } if base.oid == domain));
+    let mut users: Vec<(Oid, Option<bool>)> = domains.map(|t| (t.oid, None)).collect();
+    for r in snap.user_relations() {
+        let holds_rows = match r.kind {
+            RelKind::Table | RelKind::MatView => true,
+            RelKind::PartitionedTable | RelKind::View | RelKind::ForeignTable => false,
+            _ => continue,
+        };
+        if r.visible_columns().any(|c| c.type_id.oid == domain) {
+            users.push((r.oid, Some(!holds_rows)));
+        }
+    }
+    users.sort_unstable_by_key(|(oid, _)| *oid);
+    for (oid, momentary) in users {
+        match momentary {
+            Some(momentary) => out.push((oid, momentary)),
+            None => add_domain_users(snap, oid, out),
+        }
     }
 }
 

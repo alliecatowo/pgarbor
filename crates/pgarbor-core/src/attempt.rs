@@ -8,7 +8,7 @@
 //! advisory locks are counted by the lock manager (`locks::balance`).
 
 use std::any::Any;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use pgarbor_common::relstats::ChangeMark;
@@ -40,6 +40,9 @@ pub(crate) struct Attempts {
     /// Marks that are neither kept nor abandoned. The undo log stays while there is one.
     pub(crate) open: u32,
     sequences: HashMap<Oid, SequenceCalls>,
+    /// Sequences whose state an open attempt wrote (CREATE and ALTER SEQUENCE, RESTART). Abandoning it
+    /// discards that state with what was drawn from it, so those calls are made anew.
+    rewritten: HashSet<Oid>,
     /// The catalog the statement was bound against (opaque to core).
     basis: Option<Basis>,
     /// See [`Txn::output_left`].
@@ -74,6 +77,8 @@ pub struct AttemptMark {
     wrote: bool,
     /// `done` of each sequence.
     sequences: Vec<(Oid, usize)>,
+    /// The sequences the attempts around this one had written.
+    rewritten: HashSet<Oid>,
     advisory: usize,
     stats: ChangeMark,
     catalog_written_in: Option<u64>,
@@ -106,6 +111,7 @@ impl Txn {
             read_only: self.read_only,
             wrote: self.wrote,
             sequences: self.attempts.sequences.iter().map(|(relid, s)| (*relid, s.done)).collect(),
+            rewritten: self.attempts.rewritten.clone(),
             advisory: self.engine.locks().advisory_mark(self.session.id),
             stats: self.stats.mark_changes(),
             catalog_written_in: self.catalog_written_in,
@@ -122,6 +128,7 @@ impl Txn {
         }
         self.attempts.open = self.attempts.open.saturating_sub(1);
         if self.attempts.open == 0 {
+            self.attempts.rewritten.clear();
             for sequence in self.attempts.sequences.values_mut() {
                 sequence.calls.drain(..sequence.done);
                 sequence.done = 0;
@@ -165,6 +172,7 @@ impl Txn {
         for (relid, sequence) in &mut self.attempts.sequences {
             sequence.done = mark.sequences.iter().find(|(of, _)| of == relid).map_or(0, |(_, done)| *done);
         }
+        self.attempts.rewritten = mark.rewritten;
         self.engine.locks().advisory_rewind(self.session.id, mark.advisory);
         self.attempts.open = self.attempts.open.saturating_sub(1);
         if !mark.was_logging && self.savepoints.is_empty() {
@@ -190,6 +198,17 @@ impl Txn {
         }
     }
 
+    pub(crate) fn note_sequence_rewritten(&mut self, relid: Oid) {
+        if self.attempts.open > 0 {
+            self.attempts.rewritten.insert(relid);
+        }
+    }
+
+    /// Whether an open attempt wrote the state of `relid`.
+    pub(crate) fn sequence_rewritten(&self, relid: Oid) -> bool {
+        self.attempts.rewritten.contains(&relid)
+    }
+
     pub(crate) fn record_sequence_call(&mut self, relid: Oid, call: SequenceCall) {
         if self.attempts.open > 0 {
             let sequence = self.attempts.sequences.entry(relid).or_default();
@@ -201,6 +220,7 @@ impl Txn {
     /// The statement ended: nothing is run again.
     pub fn forget_attempts(&mut self) {
         self.attempts.sequences.clear();
+        self.attempts.rewritten.clear();
         self.attempts.basis = None;
         self.attempts.output_left = false;
     }
