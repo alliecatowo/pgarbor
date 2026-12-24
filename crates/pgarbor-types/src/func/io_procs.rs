@@ -61,6 +61,8 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
         send
     } else if proc.nargs == 1 && proc.ret == CSTRING && TYPES.iter().any(|t| routine_is(t.output, proc)) {
         output
+    } else if proc.prosrc == "array_in" && proc.nargs == 3 && first == CSTRING {
+        array_input
     } else if proc.prosrc == "domain_in" && proc.nargs == 3 {
         domain_input
     } else if first == CSTRING
@@ -128,6 +130,27 @@ fn input(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
         return io::input(&ctx.io_ctx(), TypeId { oid: *row, typmod }, text);
     }
     io::input(&ctx.io_ctx(), TypeId { oid: ctx.result_type.oid, typmod }, text)
+}
+
+/// `array_in(cstring, elemtype oid, typmod int4) returns anyarray` (PG `array_in`): the text is an
+/// array of the element type named by the second argument, and the result is that element's array type.
+fn array_input(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    let text = match args.first() {
+        Some(Datum::Text(text)) => text,
+        Some(Datum::Null) => return Ok(Datum::Null),
+        _ => return Err(PgError::internal("array_in expected a cstring argument")),
+    };
+    let Some(Datum::Oid(elem)) = args.get(1) else { return Ok(Datum::Null) };
+    let typmod = match args.get(2) {
+        Some(Datum::Int4(typmod)) => *typmod,
+        _ => -1,
+    };
+    let env = ctx.io_ctx().env;
+    let array = crate::registry::array_type_of(env, *elem).ok_or_else(|| {
+        let shown = crate::names::format_type(env, *elem, -1).unwrap_or_default();
+        PgError::new(SqlState::UNDEFINED_OBJECT, format!("could not find array type for data type {shown}"))
+    })?;
+    io::input(&ctx.io_ctx(), TypeId { oid: array, typmod }, text)
 }
 
 /// The catalog entry of a type named by an OID argument (PG `lookup_type_cache`: 42704 for an OID
