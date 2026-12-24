@@ -42,3 +42,24 @@ fn a_unique_index_under_another_equality_does_not_make_a_join_unique() {
         assert_eq!(rows(&mut s, sql), vec![vec![Datum::Int8(2)]], "{sql}");
     }
 }
+
+#[test]
+fn a_filter_under_another_collation_does_not_restrict_the_inputs_of_a_full_join() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)");
+    execute(&mut s, "CREATE TABLE a (t text COLLATE \"C\")");
+    execute(&mut s, "CREATE TABLE b (t text COLLATE \"C\")");
+    execute(&mut s, "CREATE TABLE c (t text COLLATE \"C\")");
+    execute(&mut s, "INSERT INTO a VALUES ('A')");
+    execute(&mut s, "INSERT INTO b VALUES ('a')");
+    execute(&mut s, "INSERT INTO c VALUES ('A')");
+    // `c.t = 'A'` brings in a class under the collation of the join.
+    let got = rows(
+        &mut s,
+        "SELECT a.t, b.t FROM a FULL JOIN b ON a.t = b.t CROSS JOIN c \
+         WHERE COALESCE(a.t, b.t) = 'a' COLLATE ci AND c.t = 'A' ORDER BY 1, 2",
+    );
+    let want = vec![vec![Datum::Text("A".into()), Datum::Null], vec![Datum::Null, Datum::Text("a".into())]];
+    assert_eq!(got, want);
+}
