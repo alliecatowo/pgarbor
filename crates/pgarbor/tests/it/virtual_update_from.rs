@@ -26,3 +26,23 @@ fn an_outer_join_beside_the_target_null_extends_virtual_columns() {
     let deleted = "DELETE FROM upd USING k LEFT JOIN g ON g.a = k.i WHERE k.i = upd.i AND g.b IS NULL RETURNING upd.i";
     assert_eq!(crate::support::rows(&mut s, deleted), vec![vec![int(3)]]);
 }
+
+#[test]
+fn the_whole_row_of_a_table_beside_its_own_copy_computes_virtual_columns() {
+    let db = pgarbor::Database::in_memory().unwrap();
+    let mut s = crate::support::session(&db, "main");
+    for sql in [
+        "CREATE TABLE g (a int, b int GENERATED ALWAYS AS (coalesce(a, 7)) VIRTUAL)",
+        "CREATE TABLE d (a int, b int GENERATED ALWAYS AS (a * 2) VIRTUAL)",
+        "INSERT INTO g (a) VALUES (1)",
+        "INSERT INTO d (a) VALUES (1)",
+    ] {
+        crate::support::execute(&mut s, sql);
+    }
+    let text = |s: &mut pgarbor::Session, table: &str| {
+        let query = format!("SELECT r::text, r.b FROM {table} l LEFT JOIN {table} r ON l.a = r.a");
+        crate::support::rows(s, &query)
+    };
+    assert_eq!(text(&mut s, "g"), vec![vec![Datum::Text("(1,1)".into()), Datum::Int4(1)]]);
+    assert_eq!(text(&mut s, "d"), vec![vec![Datum::Text("(1,2)".into()), Datum::Int4(2)]]);
+}

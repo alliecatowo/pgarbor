@@ -153,6 +153,8 @@ pub struct VirtualWrap {
     pub nullable: bool,
     /// Range table indexes to wrap.
     pub marked: Vec<u32>,
+    /// Those of them whose whole row is read, which only the sub-select can give.
+    pub whole: Vec<u32>,
 }
 
 /// One query level under construction.
@@ -924,6 +926,7 @@ pub(super) fn whole_row_qualified(b: &mut Binder, schema: Option<&str>, name: &s
     let Some((level, ii)) = find_rel_item(b, schema, name, pos)? else {
         return Ok(None);
     };
+    let mut whole_of_wrapped = None;
     let (refs, alias, expr, origin) = {
         let scope = scope_at(b, level)?;
         let item = scope.namespace.get(ii).ok_or_else(|| PgError::internal("binder: namespace index out of range"))?;
@@ -948,6 +951,8 @@ pub(super) fn whole_row_qualified(b: &mut Binder, schema: Option<&str>, name: &s
             Some(view) => TypeId::of(view.rowtype),
             None => whole_row_type(b, scope, entry, pos)?,
         };
+        // A table that is to be wrapped has the row of the sub-select, which computes its VIRTUAL columns.
+        whole_of_wrapped = scope.virtual_wrap.marked.contains(&rt).then_some(rt);
         let (expr, origin) = match &entry.table().kind {
             _ if item.view.is_some() => (virtual_whole_row(item, rt, ty), None),
             // A function in FROM that returns a base type: its whole row is that one value (PG
@@ -964,7 +969,7 @@ pub(super) fn whole_row_qualified(b: &mut Binder, schema: Option<&str>, name: &s
                 (BoundExpr::column(0, rt, 0, ty), None)
             }
             _ => match entry.table_oid() {
-                Some(table) if scope.virtual_origins.iter().any(|(_, origin)| origin.table == table) => {
+                Some(table) if whole_of_wrapped.is_none() && scope.virtual_origins.iter().any(|(_, origin)| origin.table == table) => {
                     (virtual_whole_row(item, rt, ty), Some(crate::ir::ColumnOrigin { table, attnum: 0 }))
                 }
                 _ => (BoundExpr::column(0, rt, 0, ty), None),
@@ -972,6 +977,9 @@ pub(super) fn whole_row_qualified(b: &mut Binder, schema: Option<&str>, name: &s
         };
         (whole_row_refs(item)?, item.alias.clone().unwrap_or_default(), expr, origin)
     };
+    if let (Some(rt), Some(scope)) = (whole_of_wrapped, b.scopes.get_mut(level)) {
+        scope.virtual_wrap.whole.push(rt);
+    }
     let found = Found { level, expr, refs, display: (alias, name.to_string()) };
     let resolved = finalize(b, found, pos)?;
     if let Some(origin) = origin {

@@ -69,6 +69,7 @@ pub(super) type Expansions = Vec<(u32, Vec<(usize, BoundExpr)>)>;
 /// the references after all ([`expand`]); otherwise a sub-select computes them.
 pub(super) fn wrap_marked(b: &mut Binder) -> Result<Expansions> {
     let mut expansions = Vec::new();
+    let whole = std::mem::take(&mut b.scope_mut()?.virtual_wrap.whole);
     for rt in std::mem::take(&mut b.scope_mut()?.virtual_wrap.marked) {
         let index = (rt as usize).saturating_sub(1);
         let Some(entry) = b.scope()?.range_table.get(index).cloned() else { continue };
@@ -77,6 +78,7 @@ pub(super) fn wrap_marked(b: &mut Binder) -> Result<Expansions> {
         let read = &entry.access.select_cols;
         let keep = b.scope()?.virtual_wrap.all
             || read.contains(&0)
+            || whole.contains(&rt)
             || generated.iter().any(|(slot, e)| read.iter().any(|a| usize::try_from(*a) == Ok(slot + 1)) && !null_from_null(e));
         if !keep {
             expansions.push((rt, virtual_generation_exprs(b, oid, rt)?));
