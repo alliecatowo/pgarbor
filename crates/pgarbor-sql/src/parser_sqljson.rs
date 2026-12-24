@@ -235,6 +235,15 @@ fn quoted(name: &str, like: &TokenWithSpan) -> TokenWithSpan {
     synth(Token::Word(Word { value: name.to_string(), quote_style: Some('"'), keyword: Keyword::NoKeyword }), like)
 }
 
+/// Quote character of the alias of a sub-query in FROM that must have exactly one column. The tokenizer never
+/// makes it from SQL text, so no statement can ask for the check.
+pub(crate) const ONE_COLUMN_ALIAS: char = '[';
+
+fn one_column_alias(name: &str, like: &TokenWithSpan) -> TokenWithSpan {
+    let quote_style = Some(ONE_COLUMN_ALIAS);
+    synth(Token::Word(Word { value: name.to_string(), quote_style, keyword: Keyword::NoKeyword }), like)
+}
+
 fn keyword(name: &str, like: &TokenWithSpan) -> TokenWithSpan {
     synth(Token::make_keyword(name), like)
 }
@@ -713,12 +722,11 @@ impl Rewriter<'_> {
         aggregate.extend(call);
         aggregate.extend([keyword("FROM", name), punct(Token::LParen)]);
         aggregate.extend_from_slice(query);
-        aggregate.extend([punct(Token::RParen), keyword("AS", name), word("q"), punct(Token::LParen), word("a")]);
+        aggregate.extend([punct(Token::RParen), keyword("AS", name), one_column_alias("q", name), punct(Token::LParen), word("a")]);
         aggregate.extend([punct(Token::RParen), punct(Token::RParen)]);
 
         let mut args = Args::default();
         let mut pairs = vec![("fn", str_value("JSON_ARRAY_QUERY")), ("at", num_value(u64::from(self.position(name))))];
-        pairs.push(("context", self.expr_arg(&mut args, &array, name)?));
         pairs.push(("aggregate", self.expr_arg(&mut args, &aggregate, name)?));
         self.call(name, object(pairs), args)
     }
