@@ -591,7 +591,8 @@ pub(super) fn large_objects(s: &mut pgarbor::Session, blockers: &mut Vec<String>
             definitions.push(format!("COMMENT ON LARGE OBJECT {oid} IS {};\n", quote_literal(required(&c, 0)?)?));
         }
         let source = format!("pg_largeobject_metadata m, aclexplode(m.lomacl) a WHERE m.oid={oid}");
-        if text_rows(s, &format!("SELECT 1 FROM {source}"))?.first().is_some() {
+        // An ACL without entries explodes to no rows, yet it takes the owner's rights away.
+        if !text_rows(s, &format!("SELECT 1 FROM pg_largeobject_metadata WHERE oid={oid} AND lomacl IS NOT NULL"))?.is_empty() {
             definitions.extend(acl_statements(s, &roles, &source, &object, owner, "LARGE OBJECT", "large object", blockers)?);
         }
     }
