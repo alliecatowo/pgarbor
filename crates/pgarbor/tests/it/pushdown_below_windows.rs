@@ -16,4 +16,6 @@ fn a_condition_is_not_checked_before_grouping_sets_or_windows() {
     assert_eq!(sets.len(), 1, "{sets:?}");
     let window = count("SELECT n FROM (SELECT coalesce(a, false) AS k, count(*) OVER () AS n FROM pw GROUP BY a) s WHERE k");
     assert!(window.len() == 1 && window[0].contains('3'), "{window:?}");
+    let sorted = count("SELECT n FROM (SELECT a AS v, count(*) OVER () AS n FROM pw ORDER BY a::int) s WHERE v");
+    assert!(sorted.len() == 1 && sorted[0].contains('3'), "{sorted:?}");
 }

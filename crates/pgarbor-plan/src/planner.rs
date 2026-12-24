@@ -911,6 +911,8 @@ fn windowed(node: &LogicalPlan) -> Option<(&LogicalProject, Option<&[u32]>)> {
         below = match &below.node {
             LogicalNode::Window(window) => &window.input,
             LogicalNode::Project(project) => &project.input,
+            LogicalNode::Sort(sort) => &sort.input,
+            LogicalNode::Distinct(distinct) => &distinct.input,
             _ => break,
         };
     }
@@ -951,6 +953,10 @@ fn goes_into(st: &PlannerState, q: &BoundExpr, rt_index: u32, node: &LogicalPlan
                 &window.input
             }
             LogicalNode::Project(project) => &project.input,
+            LogicalNode::Sort(sort) => &sort.input,
+            // Its keys are slots of a projection further down: nothing is moved past them.
+            LogicalNode::Distinct(distinct) if distinct.on => return false,
+            LogicalNode::Distinct(distinct) => &distinct.input,
             _ => break,
         };
     }
