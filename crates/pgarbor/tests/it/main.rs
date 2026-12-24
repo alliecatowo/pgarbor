@@ -115,6 +115,7 @@ mod temporal_keys;
 mod toast_catalog;
 mod toast_chunks;
 mod reindex_concurrently;
+mod reindex_copy_constraints;
 mod unhashable_types;
 mod partition_index_validity;
 mod session_end_temp;

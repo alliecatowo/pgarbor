@@ -224,6 +224,8 @@ impl<'a> CatalogTxn<'a> {
             parent: 0,
             // It has storage of its own.
             filenode: 0,
+            // A copy of a copy stands in for the same index as its source.
+            checked_with: if source.checked_with != 0 { source.checked_with } else { index },
             ..source
         }))?;
         Ok(oid)
@@ -250,11 +252,17 @@ impl<'a> CatalogTxn<'a> {
             replident: false,
             constraint: None,
             parent: 0,
+            checked_with: if source.checked_with != 0 { source.checked_with } else { copy },
             ..source.clone()
         }))?;
         // The copy brings its own storage, not that of a rewrite of the old index.
         let filenode = self.data().indexes.get(&copy).map_or(0, |i| i.filenode);
         self.put(CatalogObject::Index(Index { oid: copy, valid: true, state: IndexState::Unready, tablespace, filenode, ..source }))?;
+        // Copies an earlier command has left of this index now follow the one that takes its place.
+        let followers: Vec<Index> = self.data().indexes.values().filter(|i| i.checked_with == index).map(|i| Index::clone(i)).collect();
+        for follower in followers {
+            self.put(CatalogObject::Index(Index { checked_with: copy, ..follower }))?;
+        }
         // The constraint of the index, and the foreign keys that use it.
         let users: Vec<Oid> = self.data().constraints.values().filter(|c| c.index == index).map(|c| c.oid).collect();
         for constraint in users {
@@ -521,7 +529,7 @@ impl<'a> CatalogTxn<'a> {
             ));
         }
         let oid = self.new_oid()?;
-        let index = Index { filenode: 0,
+        let index = Index { checked_with: 0, filenode: 0,
             oid,
             name,
             namespace: rel.namespace,
