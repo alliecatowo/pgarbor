@@ -96,6 +96,18 @@ fn a_statement_run_again_after_writing_writes_once() {
     }
 }
 
+#[test]
+fn a_statement_run_again_counts_its_rows_once() {
+    let db = Database::in_memory().expect("create");
+    let mut a = writes_before_a_lock(&db);
+    execute(&mut a, "BEGIN");
+    run_across_a_change(&db, &mut a, CHANGE_S, WRITE_THEN_LOCK);
+    let counted = "SELECT string_agg(relname || ' ' || n_tup_ins, ', ' ORDER BY relname) FROM pg_stat_xact_user_tables
+                   WHERE n_tup_ins > 0";
+    assert_eq!(seen(&mut a, counted), "log 1, out 1");
+    execute(&mut a, "COMMIT");
+}
+
 /// An exception block does not catch the server's own signal to run the statement again.
 #[test]
 fn a_handler_does_not_see_the_restart() {
