@@ -336,6 +336,10 @@ pub fn execute_bound(
     if !matches!(stmt, S::Set(_) | S::SetRole { .. } | S::Show(_) | S::Transaction(_)) {
         cx.stmt.snapshot_unused = false;
     }
+    if let Some(prepared) = crate::execute_prepared::resolve(cx, stmt)? {
+        let plan = prepared.plan(cx)?;
+        return prepared.run(cx, plan.as_ref());
+    }
     if let Some(r) = session_statement(cx, stmt)? {
         return Ok(r);
     }
@@ -677,8 +681,7 @@ fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> Result<Opti
             Err(PgError::unimplemented("EXE-06", format!("{} inside a function", stmt.tag())))
         }
         S::Reset(_)
-        | S::Show(None)
-        | S::Execute(_) => Err(PgError::unimplemented("EXE-06", format!("{} inside a function", stmt.tag()))),
+        | S::Show(None) => Err(PgError::unimplemented("EXE-06", format!("{} inside a function", stmt.tag()))),
         S::Deallocate(name) => {
             restricted_operation(cx, "DEALLOCATE")?;
             cx.se.services.deallocate_statement(name.as_deref())?;

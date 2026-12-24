@@ -877,9 +877,19 @@ fn whole_row_type(b: &Binder, scope: &QueryScope, entry: &RangeEntry, pos: Optio
                 Some(rel) => Ok(TypeId::of(rel.rowtype)),
                 None => Err(PgError::internal(format!("binder: relation {oid} missing from catalog snapshot"))),
             },
-            None => Ok(TypeId::RECORD),
+            None => Ok(function_row_type(b, entry).unwrap_or(TypeId::RECORD)),
         },
     }
+}
+
+/// PG `makeWholeRowVar` of `RTE_FUNCTION`: a single function without ordinality that returns a named row
+/// type has rows of that type. A type with dropped attributes keeps `record`: the scan has no slot for them.
+fn function_row_type(b: &Binder, entry: &RangeEntry) -> Option<TypeId> {
+    let RangeKind::Function { funcs, with_ordinality: false } = &entry.table().kind else { return None };
+    let [only] = funcs.as_slice() else { return None };
+    let ty = only.expr.ty;
+    let fields = pgarbor_types::TypeEnv::composite_fields(b.env, ty.oid)?;
+    (fields.len() == only.columns.len() && fields.iter().all(|f| !f.dropped)).then_some(ty)
 }
 
 /// `row`, or NULL when none of the range entries `present` has a row: the whole row of a relation filled with NULLs

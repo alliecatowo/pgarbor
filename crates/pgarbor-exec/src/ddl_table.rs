@@ -226,6 +226,11 @@ fn alter_table(cx: &mut ExecContext, alter: &BoundAlterTable) -> Result<ExecResu
         redefine_statistics(cx, table, commands.iter().filter(|(t, _)| *t == table).map(|(_, cmd)| *cmd))?;
     }
     recollate_index_expressions(cx, &commands)?;
+    for (table, cmd) in &commands {
+        if matches!(cmd, AlterTableCmd::AddColumn { spec, .. } if !spec.fdw_options.is_empty()) {
+            crate::ddl_ext::validate_foreign_table(cx, *table)?;
+        }
+    }
     let retyped = commands.iter().any(|(_, cmd)| matches!(cmd, AlterTableCmd::AlterColumnType { .. }));
     let composite = |t: &Oid| {
         cx.se.env.snapshot().relation(*t).is_some_and(|r| r.kind == pgarbor_catalog::model::RelKind::CompositeType)

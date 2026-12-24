@@ -653,7 +653,8 @@ pub(crate) fn target_wco(st: &mut PlannerState, target: &TargetTable) -> Result<
     let mut out = Vec::with_capacity(target.wco.len());
     for w in target.wco.iter() {
         let e = simplify::simplify_expr(st, unstored_ctid(w.expr.clone())?)?;
-        let existing = matches!(w.kind, WcoKind::ViewConflict | WcoKind::RlsConflict);
+        // A view's check option reads the row after it is stored.
+        let existing = matches!(w.kind, WcoKind::ViewCheck | WcoKind::ViewConflict | WcoKind::RlsConflict);
         let e = target_row(wco_system_columns(subplan::process_sublinks(st, e)?, ncols, existing)?, target)?;
         let e = remap_columns(e, &|cr: &ColumnRef| target_slot(cr, 1, ncols))?;
         out.push(pgarbor_sql::ir::TargetWco { kind: w.kind, relname: w.relname.clone(), polname: w.polname.clone(), expr: e });

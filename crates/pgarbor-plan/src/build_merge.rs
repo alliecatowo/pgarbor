@@ -334,6 +334,13 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
         }
     };
     let (returning, out) = lower_returning(st, &m.returning, &rows, &ret_map)?;
+    let level = st.current_level();
+    st.dml_rows.entry(level).or_default().merge_returning(
+        &ModifyTarget { table: table_ref(target, &target.name), rt: target_rt, members: Vec::new(), meta: target.clone(), checks: Vec::new(), wco: Vec::new() },
+        [target_rt, old_rt, new_rt, action_rt],
+        &in_vars,
+        &system,
+    );
 
     let table = table_ref(target, &target_alias(&m.range_table, m.target_rt, &target.name));
     let mut members = Vec::new();

@@ -282,17 +282,8 @@ pub fn build_new_row(
         )));
     }
     let mut row: Vec<Datum> = old_row.to_vec();
-    with_row_memo(ex, |ex| assign_values(ex, td, target, spec, input, &mut row))?;
+    assign_values(ex, td, target, spec, input, &mut row)?;
     Ok(row)
-}
-
-/// Compute the new values of one row: the columns of `(a, b) = (SELECT ..)` select from one run of
-/// its sub-plan.
-pub(crate) fn with_row_memo<T>(ex: &mut Executor, compute: impl FnOnce(&mut Executor) -> Result<T>) -> Result<T> {
-    let outer = ex.rt.row_memo.replace(Vec::new());
-    let out = compute(ex);
-    ex.rt.row_memo = outer;
-    out
 }
 
 fn assign_values(
@@ -305,14 +296,17 @@ fn assign_values(
 ) -> Result<()> {
     let n = td.ncols();
     // Every assignment is evaluated over the INPUT row (the old values), so order does not matter.
-    for (attnum, expr) in spec.assignments.iter() {
-        let idx = slot(*attnum, n)?;
-        if td.cols[idx].dropped {
-            return Err(PgError::internal(format!("UPDATE assigns dropped attribute {attnum}")));
+    // The columns of one `(a, b) = (SELECT ..)` come from one run of its sub-select.
+    ex.per_row(|ex| {
+        for (attnum, expr) in spec.assignments.iter() {
+            let idx = slot(*attnum, n)?;
+            if td.cols[idx].dropped {
+                return Err(PgError::internal(format!("UPDATE assigns dropped attribute {attnum}")));
+            }
+            row[idx] = assignment_value(ex, target, expr, input)?;
         }
-        let value = assignment_value(ex, target, expr, input)?;
-        row[idx] = value;
-    }
+        Ok(())
+    })?;
     ex.rt.carried.clear();
     for (attnum, expr) in &spec.carried {
         let method = assignment_value(ex, target, expr, input)?;
@@ -425,7 +419,7 @@ pub(crate) fn store_update(
     crate::heap_space::updated(ex, td, rowid, old_row, &update)?;
     crate::stat_counts::changed(ex, td.oid, [0, 1, 0]);
     after::queue_row_events(ex, td, rowid, Some(old_row), Some(&new_row), &rechecks, updated)?;
-    constraints::check_rls_wco(ex, td, &new_row, WcoKind::ViewCheck)?;
+    constraints::check_stored_wco(ex, td, rowid, &new_row, WcoKind::ViewCheck)?;
     Ok(new_row)
 }
 

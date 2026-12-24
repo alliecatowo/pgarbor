@@ -794,15 +794,33 @@ impl Interp {
                 let dynhook = Rc::new(DynamicHook(Rc::clone(&interp.transition_tables), types.len() as u32, RefCell::default())) as Rc<dyn PlVarHook>;
                 let mut bound = spi::bind(cx, raw, &types, Some(dynhook)).map_err(decorate)?;
                 // Utility DDL is analysed without parameters: `$1` in a DEFAULT or CHECK is 42P02.
+                // Neither are the arguments of EXECUTE.
                 if !types.is_empty()
                     && matches!(
                         bound.statement,
-                        BoundStatement::CreateTable(_) | BoundStatement::AlterTable(_) | BoundStatement::CreateIndex(_) | BoundStatement::CreateView(_)
+                        BoundStatement::CreateTable(_) | BoundStatement::AlterTable(_) | BoundStatement::CreateIndex(_) | BoundStatement::CreateView(_) | BoundStatement::Execute(_)
                     )
                 {
                     bound = spi::bind(cx, raw, &[], Some(Rc::new(NoParams))).map_err(decorate)?;
                 }
                 // PL/pgSQL's refusal, not the statement's error: no `SQL statement` line.
+                if matches!(bound.statement, BoundStatement::Execute(_)) {
+                    interp.check_read_only(&bound.statement).map_err(decorate)?;
+                    let Some(prepared) = crate::execute_prepared::resolve(cx, &bound.statement).map_err(decorate)? else {
+                        return Err(PgError::internal("EXECUTE without a prepared statement"));
+                    };
+                    if opening && !crate::plpgsql::stmt::stmt_returns_rows(&prepared.statement) {
+                        let message = "cannot open EXECUTE query as cursor";
+                        return Err(PgError::new(SqlState(*b"42P11"), message));
+                    }
+                    // What it runs is what has to return rows.
+                    check(&prepared.statement)?;
+                    let plan = prepared.plan(cx).map_err(decorate)?;
+                    interp.announce_opening(cx, plan.as_ref());
+                    let r = prepared.run(cx, plan.as_ref());
+                    cx.stmt.for_cursor = false;
+                    return r.map_err(decorate);
+                }
                 check(&bound.statement)?;
                 interp.check_read_only(&bound.statement).map_err(decorate)?;
                 let ptypes = spi::merged_types(&types, &bound.param_types);

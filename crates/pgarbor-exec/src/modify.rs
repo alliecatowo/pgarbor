@@ -1382,7 +1382,7 @@ fn no_system_column() -> PgError {
 /// Fail as PG's `tts_virtual_getsysattr` does when `leaf` has the layout of the partitioned `root`: PG then
 /// returns the routed row from the slot the statement built. A partition that needs its rows converted
 /// has a slot of its own, which has the system columns.
-fn check_routed_system(ex: &Executor, root: pgarbor_common::Oid, leaf: pgarbor_common::Oid) -> Result<()> {
+pub(crate) fn check_routed_system(ex: &Executor, root: pgarbor_common::Oid, leaf: pgarbor_common::Oid) -> Result<()> {
     if has_layout_of(ex, leaf, root)? {
         return Err(no_system_column());
     }

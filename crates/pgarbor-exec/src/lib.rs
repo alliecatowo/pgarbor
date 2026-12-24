@@ -50,6 +50,7 @@ mod row_order;
 mod carried;
 mod row_size;
 mod catalog_index;
+mod execute_prepared;
 mod catalog_update;
 pub mod constraints;
 pub mod context;
