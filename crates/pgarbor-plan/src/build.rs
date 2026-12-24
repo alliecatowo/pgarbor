@@ -159,6 +159,7 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
         if let Some(names) = st.range_names.get_mut(level) {
             *names = range_names(&sel.range_table);
         }
+        note_tables(st, &sel.range_table);
     }
     let mut pulled = pulled;
     let single = match q.locking.is_empty() {
@@ -861,6 +862,7 @@ fn note_merged(st: &mut PlannerState, q: &BoundQuery) -> Result<()> {
 fn build_select_block(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) -> Result<LogicalPlan> {
     let names = range_names(&sel.range_table);
     in_level(st, names, |st| {
+        note_tables(st, &sel.range_table);
         note_merged(st, q)?;
         let projected = build_select(st, sel, q)?;
         let plan = sort_limit::build_sort_limit_distinct(st, projected, Some(sel), q)?;
@@ -1104,6 +1106,15 @@ fn entry_at(entries: &[RangeEntry], rt_index: u32) -> Result<&RangeEntry> {
         .checked_sub(1)
         .and_then(|i| entries.get(i as usize))
         .ok_or_else(|| internal(format!("range table entry {} does not exist", rt_index)))
+}
+
+fn note_tables(st: &mut PlannerState, entries: &[RangeEntry]) {
+    let level = st.current_level();
+    for (rt, e) in (1u32..).zip(entries) {
+        if let RangeKind::Relation { oid, .. } = e.kind {
+            st.range_tables.insert((level, rt), oid);
+        }
+    }
 }
 
 /// `(alias, column names by attnum-1)` of every entry, for `PlannerState::enter_level`.

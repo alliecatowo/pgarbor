@@ -666,6 +666,12 @@ fn encloses_whole(text: &str) -> bool {
     false
 }
 
+fn column_collation(st: &PlannerState<'_>, level: u32, rt_index: u32, attnum: i16) -> u32 {
+    let relation = st.range_tables.get(&(level, rt_index)).and_then(|oid| st.ctx.env.snapshot().relation(*oid));
+    let column = usize::try_from(attnum).ok().and_then(|n| relation?.columns.get(n.checked_sub(1)?));
+    column.map_or(0, |c| c.collation)
+}
+
 /// `expr [DESC] [USING op] [NULLS FIRST|LAST]`, non-default parts only (PG `show_sortorder_options`).
 fn sort_key_text(st: &PlannerState<'_>, k: &SortKeySpec, sc: Scope<'_>) -> Result<String> {
     // A `COLLATE` written on the key is its sort collation: PG keeps the collation beside the expression.
@@ -673,6 +679,11 @@ fn sort_key_text(st: &PlannerState<'_>, k: &SortKeySpec, sc: Scope<'_>) -> Resul
     let (base, written) = match &k.expr.kind {
         ExprKind::Collate(c) => (&c.arg, c.collation),
         _ => (&k.expr, k.expr.collation),
+    };
+    // A column expression does not carry the collation of its column.
+    let written = match &base.kind {
+        ExprKind::Column(c) if written == 0 && c.levels_up == 0 => column_collation(st, sc.level, c.rt_index, c.attnum),
+        _ => written,
     };
     let collation = if k.collation != 0 { k.collation } else { written };
     let mut text = key_text(st, base, sc)?;
@@ -1625,12 +1636,23 @@ fn node_props(
             push_filter(st, &mut props, "Filter", s.filter.as_ref(), pend_all, sc_scan)?;
         }
         NodeKind::IndexScan(s) => {
+            // An Index Only Scan reads an indexed expression from the index, which PG shows as a column of the index
+            // that is not a `Var`: in parentheses.
+            let mut read = below.to_vec();
+            if s.index_only.is_some() {
+                let order_by = s.method.iter().flat_map(|m| &m.order_by);
+                for key in s.index_cond.iter().chain(order_by).filter_map(indexed_expression) {
+                    let (bare, qualified) = both_texts(st, key, sc_scan, &[])?;
+                    read.push(Known { level, expr: key.clone(), bare: format!("({bare})"), qualified: format!("({qualified})") });
+                }
+            }
+            let sc_cond = Scope { below: &read, ..sc_scan };
             if !s.index_cond.is_empty() {
-                let text = render_one(st, &BoundExpr::and_all(s.index_cond.clone()), sc_scan)?;
+                let text = render_one(st, &BoundExpr::and_all(s.index_cond.clone()), sc_cond)?;
                 props.push(prop_text("Index Cond", text));
             }
             if let Some(m) = s.method.as_ref().filter(|m| !m.order_by.is_empty()) {
-                let texts = m.order_by.iter().map(|e| render_one(st, e, sc_scan)).collect::<Result<Vec<_>>>()?;
+                let texts = m.order_by.iter().map(|e| render_one(st, e, sc_cond)).collect::<Result<Vec<_>>>()?;
                 props.push(prop_text("Order By", texts.join(", ")));
             }
             push_filter(st, &mut props, "Filter", s.filter.as_ref(), pend_all, sc_scan)?;
@@ -1748,7 +1770,7 @@ fn node_props(
                         Some(e) => e,
                         None => return Err(PgError::new(SqlState::INTERNAL_ERROR, "could not deparse variable")),
                     };
-                    items.push(key_text(st, e, sc_keys)?);
+                    items.push(render_one(st, e, sc_keys)?);
                 }
                 if !items.is_empty() {
                     props.push(prop_list("Group Key", items));
@@ -1787,6 +1809,12 @@ fn node_props(
         _ => push_filter(st, &mut props, "Filter", None, pend_all, sc_up)?,
     }
     Ok(props)
+}
+
+/// The indexed expression an index condition or ordering operator compares, if it is not a plain column.
+fn indexed_expression(cond: &BoundExpr) -> Option<&BoundExpr> {
+    let ExprKind::Op(op) = &cond.kind else { return None };
+    op.args.first().filter(|key| matches!(key.kind, ExprKind::FuncCall(_) | ExprKind::Op(_)))
 }
 
 /// Annotate a whole finished (but not yet finalized) plan: root, every `SubPlanDef::plan`, every CTE body.
