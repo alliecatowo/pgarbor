@@ -648,3 +648,36 @@ fn the_dictionaries_of_extensions_work_in_text_search() {
         ],
     );
 }
+
+#[test]
+fn the_trigger_functions_of_extensions_fill_columns_and_check_keys() {
+    check(
+        &[
+            "CREATE EXTENSION moddatetime",
+            "CREATE EXTENSION autoinc",
+            "CREATE EXTENSION insert_username",
+            "CREATE EXTENSION refint",
+            "CREATE EXTENSION lo",
+            "CREATE SEQUENCE numbers",
+            "CREATE TABLE d (id int PRIMARY KEY, who text, m timestamp, o lo)",
+            "CREATE TRIGGER a BEFORE UPDATE ON d FOR EACH ROW EXECUTE FUNCTION moddatetime(m)",
+            "CREATE TRIGGER b BEFORE INSERT ON d FOR EACH ROW EXECUTE FUNCTION autoinc(id, 'numbers')",
+            "CREATE TRIGGER c BEFORE INSERT ON d FOR EACH ROW EXECUTE FUNCTION insert_username(who)",
+            "CREATE CONSTRAINT TRIGGER l AFTER UPDATE OR DELETE ON d DEFERRABLE INITIALLY DEFERRED \
+             FOR EACH ROW EXECUTE FUNCTION lo_manage(o)",
+            "CREATE TABLE c (d int)",
+            "CREATE TRIGGER k AFTER INSERT ON c FOR EACH ROW EXECUTE FUNCTION check_primary_key(d, 'd', id)",
+            "SELECT lo_create(5001), lo_create(5002)",
+            "INSERT INTO d (o) VALUES (5001)",
+            "UPDATE d SET o = 5002",
+        ],
+        &[
+            ("SELECT concat_ws(',', id, who, m IS NOT NULL) FROM d", "1,postgres,t"),
+            ("SELECT string_agg(oid::text, ',') FROM pg_largeobject_metadata", "5002"),
+        ],
+        &[
+            ("INSERT INTO c VALUES (7)", "09000 tuple references non-existent key"),
+            ("SELECT moddatetime()", "XX000 moddatetime: not fired by trigger manager"),
+        ],
+    );
+}
