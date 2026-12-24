@@ -1490,9 +1490,6 @@ impl Txn {
     /// Discard the overlay and release all transaction-scope locks (`locks.release_txn`).
     /// Idempotent; sets `finished = true`. Used by rollback, commit (after durability) and Drop.
     pub fn release_all(&mut self) -> Result<()> {
-        // A commit has flushed its counts already: these are those of a transaction that did not commit.
-        self.stop_needing_rows();
-        self.stats.finish(false);
         self.finish_versions(None);
         self.overlay.clear();
         self.guarded.clear();
@@ -1507,6 +1504,9 @@ impl Txn {
         // Before the locks go: a waiter must not see the announcements of an ended transaction.
         self.forget_announced(SubXactId::TOP);
         self.announced_keys.clear();
+        self.stop_needing_rows();
+        // A commit has flushed its counts already: these are those of a transaction that did not commit.
+        self.stats.finish(false);
         // In this order: an importer that still finds the snapshot registers while the changes are kept.
         self.engine.exported.forget(self.id);
         self.engine.storage_changes.remove_reader(self.id);
