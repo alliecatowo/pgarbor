@@ -17,8 +17,10 @@ use crate::{ColumnInfo, EncodedRow, FormatCode, PgError};
 pub struct RowBatch<'a> {
     /// The columns, when no Describe has announced them: the RowDescription goes before the first batch.
     pub header: Option<(&'a [ColumnInfo], &'a [FormatCode])>,
-    /// Raised before these rows.
-    pub notices: Vec<PgError>,
+    /// Raised before the query ran: they go before the header.
+    pub early: Vec<PgError>,
+    /// Each goes before the row of this index (`rows.len()`: after the last).
+    pub notices: Vec<(usize, PgError)>,
     pub codec: TextCodec,
     pub rows: Vec<EncodedRow>,
 }
@@ -45,7 +47,7 @@ pub(crate) struct Outlet {
 }
 
 impl RowOutlet for Outlet {
-    fn put(&mut self, cx: &mut ExecContext, rows: Vec<Row>) -> Result<()> {
+    fn put(&mut self, cx: &mut ExecContext, rows: Vec<Row>, early: usize, marks: &[(usize, usize)]) -> Result<()> {
         let ctx = cx.se.io_ctx();
         // A row that cannot be encoded ends the result; the rows before it have left.
         let mut encoded = Vec::with_capacity(rows.len());
@@ -59,12 +61,26 @@ impl RowOutlet for Outlet {
                 }
             }
         }
-        let mut notices = cx.se.take_notices();
-        notices.retain(|n| reaches_client(n.severity, &self.client_min));
+        let mut before = cx.se.take_notices();
+        let during = before.split_off(early.min(before.len()));
+        before.retain(|n| reaches_client(n.severity, &self.client_min));
+        let mut mark = 0;
+        let notices = during
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, notice)| {
+                while marks.get(mark).is_some_and(|&(raised, _)| raised <= early + i) {
+                    mark += 1;
+                }
+                let at = marks.get(mark).map_or(rows.len(), |&(_, row)| row);
+                // Nothing was raised after a row that could not be encoded.
+                (at <= encoded.len() && reaches_client(notice.severity, &self.client_min)).then_some((at, notice))
+            })
+            .collect();
         self.sent = true;
         self.rows += encoded.len();
         let header = std::mem::take(&mut self.header).then_some((self.columns.as_slice(), self.formats.as_slice()));
-        self.sink.borrow_mut().send(RowBatch { header, notices, codec: self.codec, rows: encoded })?;
+        self.sink.borrow_mut().send(RowBatch { header, early: before, notices, codec: self.codec, rows: encoded })?;
         failed.map_or(Ok(()), Err)
     }
 }
@@ -90,7 +106,7 @@ pub(crate) fn put_last(outlet: Option<&Rc<RefCell<Outlet>>>, cx: &mut ExecContex
     let (Some(outlet), Ok(ExecResult::Rows { rows, .. })) = (outlet, &mut *result) else { return };
     if outlet.borrow().sent {
         let last = std::mem::take(rows);
-        if let Err(error) = outlet.borrow_mut().put(cx, last) {
+        if let Err(error) = outlet.borrow_mut().put(cx, last, 0, &[]) {
             *result = Err(error);
         }
     }

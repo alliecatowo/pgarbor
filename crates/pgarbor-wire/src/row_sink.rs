@@ -24,13 +24,20 @@ impl WireRowSink {
     fn write(&mut self, batch: RowBatch<'_>) -> WireResult<()> {
         let mut io = self.io.borrow_mut();
         io.codec = batch.codec;
-        send_notices(&mut io, &batch.notices)?;
+        send_notices(&mut io, &batch.early)?;
         if let Some((columns, formats)) = batch.header {
             io.send(&Backend::RowDescription(row_fields(columns, formats)))?;
             self.header_sent = true;
         }
-        for row in batch.rows {
+        let mut notices = batch.notices.into_iter().peekable();
+        for (index, row) in batch.rows.into_iter().enumerate() {
+            while let Some((_, notice)) = notices.next_if(|(at, _)| *at <= index) {
+                send_notices(&mut io, std::slice::from_ref(&notice))?;
+            }
             io.send(&Backend::DataRow(row))?;
+        }
+        for (_, notice) in notices {
+            send_notices(&mut io, std::slice::from_ref(&notice))?;
         }
         Ok(())
     }

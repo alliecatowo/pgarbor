@@ -289,3 +289,48 @@ fn terminate_ends_a_statement_blocked_on_a_client_that_does_not_read() {
     assert_eq!(altered.error.as_ref().map(|error| error.sqlstate()), None);
     server.shutdown().expect("shutdown");
 }
+
+/// The message tags of one simple query, with a run of DataRows as its length.
+fn shape(client: &mut WireClient, sql: &str) -> String {
+    let mut query = vec![b'Q'];
+    query.extend((sql.len() as u32 + 5).to_be_bytes());
+    query.extend(sql.as_bytes());
+    query.push(0);
+    client.send_raw(&query).expect("send");
+    let (mut out, mut rows) = (String::new(), 0);
+    while let Some((tag, _)) = client.read_message().expect("read") {
+        if tag == b'D' {
+            rows += 1;
+            continue;
+        }
+        if rows > 0 {
+            out.push_str(&format!("{rows}D "));
+            rows = 0;
+        }
+        out.push(tag as char);
+        out.push(' ');
+        if tag == b'Z' {
+            break;
+        }
+    }
+    out.trim_end().to_string()
+}
+
+/// PostgreSQL 18.6 sends each notice just before the row whose computation raised it.
+#[test]
+fn a_notice_is_sent_in_its_place_among_the_rows() {
+    let (server, addr) = server();
+    let mut client = WireClient::connect_tcp(addr, "postgres", "postgres", None).expect("connect");
+    let made = client.simple_query(
+        "create function nf(i int) returns int language plpgsql as \
+         $$begin if i in (1,300,600) then raise notice 'n %', i; end if; return i; end$$",
+    );
+    assert!(made.expect("create").error.is_none());
+    let long = shape(&mut client, "select nf(i) from generate_series(1,1000) i");
+    assert_eq!(long, "T N 299D N 300D N 401D C Z");
+    let short = shape(&mut client, "select nf(i) from generate_series(299,301) i");
+    assert_eq!(short, "T 1D N 2D C Z");
+    let none = shape(&mut client, "select 1 from generate_series(1,1) i where nf(i) = 0");
+    assert_eq!(none, "T N C Z");
+    server.shutdown().expect("shutdown");
+}
