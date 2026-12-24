@@ -110,6 +110,17 @@ fn rows_behind_views_and_sub_selects_are_locked() {
 }
 
 #[test]
+fn for_read_only_stands_alone() {
+    let (_db, mut s) = table();
+    for (sql, near, at) in [
+        ("SELECT * FROM t FOR UPDATE FOR READ ONLY", "READ", 32),
+        ("SELECT * FROM t FOR UPDATE LIMIT 1 FOR READ ONLY", "FOR", 36),
+    ] {
+        is_error(&mut s, sql, "42601", &format!("syntax error at or near \"{near}\""), Some(at));
+    }
+}
+
+#[test]
 fn returning_takes_select_as_a_column_label() {
     let (_db, mut s) = table();
     execute(&mut s, "CREATE TABLE r (x int)");
