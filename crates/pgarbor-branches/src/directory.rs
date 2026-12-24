@@ -154,6 +154,20 @@ pub fn default_branch(dir: &dyn KvRead) -> Result<Option<BranchId>> {
     }
 }
 
+/// The `ALTER SYSTEM` settings under `Mauto_conf`.
+pub fn auto_conf(dir: &dyn KvRead) -> Result<Vec<(String, String)>> {
+    match dir.get(&keys::meta_key(meta::META_AUTO_CONF))? {
+        Some(value) => serde_json::from_slice(&value).map_err(|_| crate::error::directory_corrupt("bad server settings")),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// Write `Mauto_conf`.
+pub fn store_auto_conf(dir: &mut dyn KvWrite, settings: &[(String, String)]) -> Result<()> {
+    let bytes = serde_json::to_vec(settings).map_err(|_| PgError::internal("cannot encode server settings"))?;
+    dir.put(&keys::meta_key(meta::META_AUTO_CONF), &bytes)
+}
+
 /// `Morigin` decoded, if present.
 pub fn origin(dir: &dyn KvRead) -> Result<Option<ExportOrigin>> {
     match dir.get(&keys::meta_key(meta::META_ORIGIN))? {
