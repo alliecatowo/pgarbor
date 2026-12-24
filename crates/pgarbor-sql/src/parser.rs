@@ -5436,6 +5436,60 @@ fn is_conflict_clause(toks: &[TokenWithSpan], conflict: usize) -> bool {
     }
 }
 
+/// sqlparser reads the `ON` of `ON CONFLICT` as a column label where it follows the select list of
+/// the inserted query (`ON` is no label in PostgreSQL). `LIMIT ALL`, which leaves no trace in the
+/// tree, closes such a list; after any other clause the word is not at risk.
+fn end_select_list_before_on_conflict(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    if !has_insert(&toks) {
+        return toks;
+    }
+    let found: Vec<usize> = (0..toks.len())
+        .filter(|&on| {
+            bare_word(&toks[on].token).as_deref() == Some("ON")
+                && next_significant(&toks, on + 1).is_some_and(|c| is_conflict_clause(&toks, c))
+                && follows_select_list(&toks[..on])
+        })
+        .collect();
+    if found.is_empty() {
+        return toks;
+    }
+    let mut out = Vec::with_capacity(toks.len() + 4 * found.len());
+    let mut at = 0;
+    for on in found {
+        out.extend_from_slice(&toks[at..on]);
+        let span = toks[on].span;
+        for word in ["LIMIT", "ALL"] {
+            out.push(TokenWithSpan::new(Token::make_keyword(word), span));
+            out.push(TokenWithSpan::new(Token::Whitespace(sqlparser::tokenizer::Whitespace::Space), span));
+        }
+        at = on;
+    }
+    out.extend_from_slice(&toks[at..]);
+    out
+}
+
+/// Whether the last clause of the query that `toks` ends in is its select list.
+fn follows_select_list(toks: &[TokenWithSpan]) -> bool {
+    let mut depth = 0usize;
+    let mut words = toks.iter().rev().filter(|t| !matches!(t.token, Token::Whitespace(_))).peekable();
+    while let Some(t) = words.next() {
+        match t.token {
+            Token::RParen => depth += 1,
+            Token::LParen if depth == 0 => return false,
+            Token::LParen => depth -= 1,
+            _ if depth > 0 => {}
+            _ => match bare_word(&t.token).as_deref() {
+                Some("SELECT") => return true,
+                // Not the `FROM` of `IS DISTINCT FROM`.
+                Some("FROM") if words.peek().is_some_and(|p| bare_word(&p.token).as_deref() == Some("DISTINCT")) => {}
+                Some("FROM" | "WHERE" | "GROUP" | "HAVING" | "WINDOW" | "ORDER" | "LIMIT" | "OFFSET" | "FETCH" | "VALUES") => return false,
+                _ => {}
+            },
+        }
+    }
+    false
+}
+
 /// Name of the marker identifier that stands for one expression element of an `INSERT .. ON CONFLICT
 /// (elem, ..)` inference list (PG `index_elem` with an expression, `gram.y`). sqlparser 0.63's
 /// `ConflictTarget::Columns` takes identifiers only, so [`mark_conflict_expressions`] replaces such an
@@ -9418,6 +9472,7 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
     let toks = mark_conflict_target_positions(&toks);
     let toks = mark_conflict_without_target(&toks);
     let toks = mark_conflict_where(&toks, src)?;
+    let toks = end_select_list_before_on_conflict(toks);
     let toks = qualified_function_names(&substring_similar_args(&toks));
     let toks = crate::parser_from_expr::mark(&toks);
     let toks = crate::parser_xml::rewrite(&toks, src)?.unwrap_or(toks);

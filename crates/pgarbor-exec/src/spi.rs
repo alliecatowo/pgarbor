@@ -539,6 +539,21 @@ pub fn set_setting(cx: &mut ExecContext, name: &str, value: &str, local: bool) -
     Ok(value.to_string())
 }
 
+/// `RESET name` / `SET name TO DEFAULT` in a function.
+fn reset_setting(cx: &mut ExecContext, name: &str, local: bool) -> Result<()> {
+    if name.eq_ignore_ascii_case("role") {
+        return reset_role(cx, local);
+    }
+    if name.eq_ignore_ascii_case("session_authorization") {
+        reject_restricted_identity_change(cx, "session_authorization")?;
+        return Err(PgError::unimplemented("EXE-06", "RESET SESSION AUTHORIZATION inside a function"));
+    }
+    let rights = ParameterRights::of(&cx.se.env)?;
+    cx.se.guc.set_parameter_rights(rights);
+    cx.se.guc.reset_to_default(name, local)?;
+    refresh_search_path(cx, name)
+}
+
 /// Put back the value a function's `SET` clause replaced. The value was in force before, so the current user
 /// needs no right to set it.
 pub(crate) fn restore_setting(cx: &mut ExecContext, name: &str, value: &str) -> Result<()> {
@@ -582,12 +597,12 @@ pub(crate) fn restricted_operation(cx: &ExecContext, command: &str) -> Result<()
 }
 
 /// `RESET ROLE`: back to the role of the login (a stored or startup `role` setting), which was authorized then.
-fn reset_role(cx: &mut ExecContext) -> Result<()> {
+fn reset_role(cx: &mut ExecContext, local: bool) -> Result<()> {
     reject_restricted_identity_change(cx, "role")?;
     let value = cx.se.guc.reset_value("role").unwrap_or_else(|| "none".to_string());
     // The login recorded the role's OID, which still names it after a rename.
     let user = cx.se.guc.connection_value("role_oid").and_then(|v| v.parse().ok()).unwrap_or(0);
-    switch_role(cx, &value, user, false)
+    switch_role(cx, &value, user, local)
 }
 
 /// Act as `user`, with `value` as the `role` setting. The caller has authorized it.
@@ -621,9 +636,7 @@ fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> Result<Opti
                 SetValue::Values(v) => {
                     set_setting(cx, &s.name, &v.join(", "), local)?;
                 }
-                SetValue::Default => {
-                    return Err(PgError::unimplemented("EXE-06", "SET ... TO DEFAULT inside a function"));
-                }
+                SetValue::Default => reset_setting(cx, &s.name, local)?,
                 SetValue::FromCurrent => {}
             }
             Ok(Some(SpiResult { tag: "SET".into(), ..SpiResult::default() }))
@@ -686,8 +699,8 @@ fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> Result<Opti
             reject_restricted_identity_change(cx, "session_authorization")?;
             Err(PgError::unimplemented("EXE-06", "SET SESSION AUTHORIZATION inside a function"))
         }
-        S::Reset(Some(name)) if name == "role" => {
-            reset_role(cx)?;
+        S::Reset(Some(name)) => {
+            reset_setting(cx, name, false)?;
             Ok(Some(SpiResult { tag: "RESET".into(), ..SpiResult::default() }))
         }
         S::Load(_) => Err(PgError::unimplemented("SQL-14", "LOAD inside a function")),
