@@ -398,7 +398,7 @@ impl Txn {
         let now = now_unix_us();
         let read_only = opts.read_only || engine.is_read_only();
         let stats = pgarbor_common::relstats::TxnStats::new(Arc::clone(&engine.stats), (session.branch, session.database_oid));
-        if !session.internal {
+        if !session.internal || session.autovacuum {
             stats.set_backend(session.id.0);
         }
         Ok(Txn {

@@ -284,4 +284,5 @@ mod publication_rights;
 mod sql_form_reading;
 mod volatile_beside_sets;
 mod freeze_horizon;
+mod autovacuum;
 mod index_build_statistics;
