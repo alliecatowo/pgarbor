@@ -115,7 +115,7 @@ use pgarbor_sql::deparse::{ColumnNamer, DeparseCtx, DeparseOptions};
 use pgarbor_types::catalog_data::AggKind;
 use pgarbor_sql::ir::{
     Aggref, BoolOp, BoundExpr, ColumnRef, ExplainOptions, ExprKind, FrameBound, FrameExclusion, FrameUnits, OpExpr, OuterRef,
-    SubPlanRef, XmlOp,
+    SubLinkKind, SubPlanRef, XmlOp,
 };
 use pgarbor_types::text::format::quote_identifier;
 use pgarbor_types::TypeId;
@@ -1469,12 +1469,48 @@ fn dml_scan_output(op: ModifyOp, slot: Option<u32>, assigns: &[(i16, BoundExpr)]
         ModifyOp::Update => {
             let mut sorted: Vec<&(i16, BoundExpr)> = assigns.iter().collect();
             sorted.sort_by_key(|(attnum, _)| *attnum);
-            sorted.into_iter().map(|(_, value)| over_input(value, child)).collect()
+            let mut values: Vec<BoundExpr> = sorted.into_iter().map(|(_, value)| over_input(value, child)).collect();
+            let sources = row_sources(&values);
+            values.extend(sources);
+            values
         }
         ModifyOp::Insert | ModifyOp::Merge => return None,
     };
     exprs.push(rowid);
     Some((exprs, terms_level(child)))
+}
+
+/// What PostgreSQL's target list of an UPDATE has after the new column values: one hidden entry per `SET (a, b) =
+/// (SELECT ..)`, which runs the sub-select anew for each row (`MULTIEXPR_SUBLINK`). One that reads nothing of the row
+/// is an init plan and leaves a null behind.
+fn row_sources(values: &[BoundExpr]) -> Vec<BoundExpr> {
+    // Only a column the new value takes from the sub-select counts: a row comparison inside a value reads the
+    // columns of its sub-plan in the same way.
+    fn find(value: &BoundExpr, found: &mut std::collections::BTreeMap<u32, BoundExpr>) {
+        match &value.kind {
+            ExprKind::FieldSelect(f) => match &f.arg.kind {
+                ExprKind::SubPlan(p) if p.kind == SubLinkKind::Row && p.test.is_none() => {
+                    let entry = if p.args.is_empty() { BoundExpr::null(f.arg.ty) } else { f.arg.clone() };
+                    found.insert(p.plan_id, entry);
+                }
+                _ => find(&f.arg, found),
+            },
+            ExprKind::FieldAssign(f) => {
+                find(&f.container, found);
+                find(&f.value, found);
+            }
+            ExprKind::SubscriptAssign(s) => {
+                find(&s.container, found);
+                find(&s.value, found);
+            }
+            _ => {}
+        }
+    }
+    let mut found = std::collections::BTreeMap::new();
+    for value in values {
+        find(value, &mut found);
+    }
+    found.into_values().collect()
 }
 
 /// The output of the input of an INSERT, as PostgreSQL's target list has it: every column of the table in order, the
