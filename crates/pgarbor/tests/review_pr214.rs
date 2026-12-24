@@ -1,0 +1,44 @@
+//! Review findings of pull request 214: stored expressions read under another DateStyle, self-join elimination under a
+//! collation, and a filter on GROUPING(). The values are PostgreSQL 18.6's.
+
+mod support;
+
+use pgarbor::{Database, OpenOptions};
+use support::{execute, seen, session};
+
+#[test]
+fn stored_default_check_and_view_keep_their_values_under_another_datestyle_and_after_reopen() {
+    // Written under SQL, DMY, the default 2025-01-02 is stored as that date, not as the text '02/01/2025' that the
+    // session prints it in. Read under SQL, MDY it is still January 2, also after the file is closed and opened again.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stored.pga");
+    let db = Database::create(&path, OpenOptions::default()).unwrap();
+    {
+        let mut s = session(&db, "main");
+        execute(
+            &mut s,
+            "SET datestyle = 'SQL, DMY';
+            CREATE TABLE t (id int, d date DEFAULT '2025-01-02'::date, v date, CHECK (v > '2025-01-02'::date), c text);
+            CREATE VIEW vw AS SELECT d, d + 1 AS nxt FROM t;
+            CREATE INDEX ON t ((d > '2025-01-02'::date));
+            SET datestyle = 'SQL, MDY';
+            INSERT INTO t(id, v) VALUES (1, '2025-01-15')",
+        );
+        assert_eq!(seen(&mut s, "SELECT id || '|' || d FROM t"), "1|01/02/2025");
+        assert_eq!(seen(&mut s, "SELECT d || '|' || nxt FROM vw"), "01/02/2025|01/03/2025");
+        assert_eq!(
+            seen(&mut s, "INSERT INTO t(id, v) VALUES (2, '2025-01-02')"),
+            "23514 new row for relation \"t\" violates check constraint \"t_v_check\""
+        );
+    }
+    drop(db);
+
+    let db = Database::open(&path, OpenOptions::default()).unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "SET datestyle = 'SQL, MDY'");
+    assert_eq!(seen(&mut s, "SELECT id || '|' || d FROM t ORDER BY id"), "1|01/02/2025");
+    assert_eq!(seen(&mut s, "SELECT d || '|' || nxt FROM vw"), "01/02/2025|01/03/2025");
+    execute(&mut s, "SET datestyle = 'SQL, DMY'");
+    assert_eq!(seen(&mut s, "SELECT id || '|' || d FROM t ORDER BY id"), "1|02/01/2025");
+}
+

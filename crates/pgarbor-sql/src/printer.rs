@@ -105,7 +105,7 @@ fn print_as(
     if let TextOwner::View(view) = owner {
         let columns: Vec<Option<String>> =
             relation(env, view)?.columns.iter().filter(|c| !c.dropped).map(|c| Some(c.name.clone())).collect();
-        return bind_view_with(sql, &columns, names, env, opts);
+        return bind_view_with(sql, &columns, names, env, opts, env.io_config());
     }
     with_binder(names, sql, |b: &mut Binder| {
         b.storing_definition = true;
@@ -139,7 +139,10 @@ fn print_as(
                 deparse_domain_check(env, &bound?, opts)
             }
             TextOwner::Trigger(oid) => reprint_condition(b, env, sql, relation(env, oid)?, None, opts),
-            TextOwner::Routine(f) => reprint_body(b, env, f, stored),
+            TextOwner::Routine(f) => {
+                let io = b.ctx.io_config.clone();
+                reprint_body(b, env, f, stored, &io)
+            }
             TextOwner::View(_) => Err(PgError::internal("a view query is printed by itself")),
         }
     })
