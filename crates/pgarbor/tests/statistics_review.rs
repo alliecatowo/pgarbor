@@ -381,14 +381,20 @@ fn only_named_relations_are_reported_as_locked_or_dropped() {
                 output[0].notices.iter().map(|n| n.message.clone()).collect::<Vec<_>>()
             });
             let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            // A timeout is recorded, not asserted: the owner's locks must go before the waiter is joined.
+            let mut waited = true;
             while rows(&mut maintainer, "SELECT 1 FROM pg_locks WHERE NOT granted").is_empty() {
-                assert!(std::time::Instant::now() < end, "{sql} never waited");
+                if std::time::Instant::now() >= end {
+                    waited = false;
+                    break;
+                }
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            // The locks go whatever the DROP did: the waiting session cannot finish while `owner` holds them.
-            let dropped = owner.simple_query("DROP TABLE p2").map(drop).map_err(|e| format!("{e:?}"));
+            // The waiting session cannot finish while `owner` holds the locks, so they go first, whatever happened above.
+            let dropped = if waited { owner.simple_query("DROP TABLE p2").map(drop).map_err(|e| format!("{e:?}")) } else { Ok(()) };
             let _ = owner.simple_query("COMMIT");
             let said = waiting.join().unwrap();
+            assert!(waited, "{sql} never waited");
             dropped.unwrap_or_else(|e| panic!("DROP TABLE p2: {e}"));
             said
         });
