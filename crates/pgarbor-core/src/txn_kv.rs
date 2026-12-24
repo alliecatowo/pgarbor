@@ -156,7 +156,6 @@ impl<'t> TxnKv<'t> {
             self.txn.note_catalog_write();
         }
         self.txn.wrote = true;
-        self.txn.note_statement_write();
         self.txn.request_xid();
     }
 }

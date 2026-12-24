@@ -635,12 +635,12 @@ fn unstored_ctid(mut e: BoundExpr) -> Result<BoundExpr> {
 /// The system columns a check option reads, which follow the row's columns (see `WCO_SYSTEM_COLUMNS`).
 /// `tableoid` is that of the relation that holds the row, which may be a partition or a child of the
 /// target. The others are there for a stored row only.
-fn wco_system_columns(e: BoundExpr, ncols: u32, existing: bool) -> Result<BoundExpr> {
+fn wco_system_columns(e: BoundExpr, ncols: u32, stored: bool) -> Result<BoundExpr> {
     e.transform(&mut |x: BoundExpr| -> Result<BoundExpr> {
         let ExprKind::Column(c) = &x.kind else { return Ok(x) };
         let system = c.levels_up == 0 && c.rt_index == 1 && c.attnum < 0;
         let k = u32::from(c.attnum.unsigned_abs()).wrapping_sub(1);
-        if system && k < WCO_SYSTEM_COLUMNS && (existing || c.attnum == TABLEOID_ATTNUM) {
+        if system && k < WCO_SYSTEM_COLUMNS && (stored || c.attnum == TABLEOID_ATTNUM) {
             return Ok(BoundExpr::new(ExprKind::InputRef(ncols + k), x.ty));
         }
         Ok(x)
@@ -652,10 +652,12 @@ pub(crate) fn target_wco(st: &mut PlannerState, target: &TargetTable) -> Result<
     let ncols = target.columns.len() as u32;
     let mut out = Vec::with_capacity(target.wco.len());
     for w in target.wco.iter() {
-        let e = simplify::simplify_expr(st, unstored_ctid(w.expr.clone())?)?;
-        // A view's check option reads the row after it is stored.
-        let existing = matches!(w.kind, WcoKind::ViewCheck | WcoKind::ViewConflict | WcoKind::RlsConflict);
-        let e = target_row(wco_system_columns(subplan::process_sublinks(st, e)?, ncols, existing)?, target)?;
+        // A conflicting row is stored already, and a view's check option runs after the write: both read
+        // the system columns of the row. The policies check a new row before it is stored.
+        let stored = matches!(w.kind, WcoKind::ViewCheck | WcoKind::ViewConflict | WcoKind::RlsConflict);
+        let e = if stored { w.expr.clone() } else { unstored_ctid(w.expr.clone())? };
+        let e = simplify::simplify_expr(st, e)?;
+        let e = target_row(wco_system_columns(subplan::process_sublinks(st, e)?, ncols, stored)?, target)?;
         let e = remap_columns(e, &|cr: &ColumnRef| target_slot(cr, 1, ncols))?;
         out.push(pgarbor_sql::ir::TargetWco { kind: w.kind, relname: w.relname.clone(), polname: w.polname.clone(), expr: e });
     }

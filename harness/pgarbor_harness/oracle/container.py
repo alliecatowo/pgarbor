@@ -1,4 +1,4 @@
-"""ORACLE-01 / ORACLE-12: lifecycle of the ONE pinned PostgreSQL 18.6 container the harness owns.
+"""ORACLE-01 / ORACLE-12: lifecycle of the ONE pinned PostgreSQL 18.7 container the harness owns.
 
 Lease HAR-01. Uses the ``podman`` or ``docker`` CLI (``config.container_runtime()``) via
 ``subprocess`` (no Python container bindings). The examples below show podman; docker takes

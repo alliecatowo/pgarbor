@@ -8,7 +8,7 @@
 
 **PostgreSQL without the server.** PGArbor is a work-in-progress, single-file, branch-native
 relational database written in Rust. It aims for behavioral compatibility with PostgreSQL 18, and
-it checks that compatibility by running the same tests against a pinned, real PostgreSQL 18.6.
+it checks that compatibility by running the same tests against a pinned, real PostgreSQL 18.7.
 
 > **Pre-alpha.** The embedded SQL engine, PostgreSQL wire server and CLI are experimental.
 > PostgreSQL compatibility is incomplete. Use disposable data and keep the server off untrusted
@@ -30,7 +30,7 @@ it checks that compatibility by running the same tests against a pinned, real Po
 - **Transactional isolation**: MVCC snapshots, savepoints, row locks, deadlock detection, and experimental `SERIALIZABLE` conflict detection.
 - **PostgreSQL 18 surface**: Built-in `pg_catalog` and `information_schema`, SQL parser/binder/planner/executor, PostgreSQL wire protocol server (`pgarbor serve`), and interactive/scripted CLI (`pgarbor`).
 - **Multi-language & browser bindings**: Embedded Rust crate, C ABI (`libpgarbor_ffi`), Python (`ctypes`), Node (`koffi`), and in-memory WebAssembly (`MemVfs`).
-- **Differential oracle verification**: ~5,800 test cases verified against recorded outputs from a pinned PostgreSQL 18.6 container.
+- **Differential oracle verification**: ~5,800 test cases verified against recorded outputs from a pinned PostgreSQL 18.7 container.
 
 ## Quickstart
 
@@ -128,7 +128,7 @@ one engine.
 - `tests/cases/` holds about 5,800 differential test cases, authored from the PostgreSQL 18 docs
   and command reference.
 - `tests/expected/` holds their reference outputs, recorded **only** from a pinned
-  PostgreSQL 18.6 container (`postgres@sha256:74935e72…`). Expected outputs are never written
+  PostgreSQL 18.7 container (`postgres@sha256:ee424c08…`). Expected outputs are never written
   by hand.
 - `tests/apps/` holds unmodified client fixture apps (sqlx, node-postgres, Drizzle, Prisma)
   that pass against PostgreSQL 18 and will be pointed at PGArbor.

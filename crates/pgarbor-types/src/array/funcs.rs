@@ -1206,17 +1206,19 @@ fn array_to_text_internal(ctx: &FuncCtx, a: &Array, sep: &str, null_str: Option<
         if item.is_null() {
             if let Some(ns) = null_str {
                 if printed {
-                    crate::text::format::push_checked(&mut out, sep)?;
+                    crate::text::format::push_formatted(&mut out, sep, ns)?;
+                } else {
+                    crate::text::format::push_checked(&mut out, ns)?;
                 }
-                crate::text::format::push_checked(&mut out, ns)?;
                 printed = true;
             }
         } else {
             let s = io::output(&io_ctx, ty, item)?;
             if printed {
-                crate::text::format::push_checked(&mut out, sep)?;
+                crate::text::format::push_formatted(&mut out, sep, &s)?;
+            } else {
+                crate::text::format::push_checked(&mut out, &s)?;
             }
-            crate::text::format::push_checked(&mut out, &s)?;
             printed = true;
         }
     }

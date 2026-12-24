@@ -52,6 +52,7 @@ cluster_name,"",,Reporting and Logging / Process Title,string,postmaster,default
 commit_delay,0,,Write-Ahead Log / Settings,integer,superuser,default,0,100000,,0,0
 commit_siblings,5,,Write-Ahead Log / Settings,integer,user,default,0,1000,,5,5
 commit_timestamp_buffers,32,8kB,Resource Usage / Memory,integer,postmaster,default,0,131072,,0,32
+composite_type_mismatch,error,,Developer Options,enum,superuser,default,,,"{error,warn,disabled}",error,error
 compute_query_id,auto,,Statistics / Monitoring,enum,superuser,default,,,"{auto,regress,on,off}",auto,auto
 config_file,/var/lib/postgresql/18/docker/postgresql.conf,,File Locations,string,postmaster,override,,,,,/var/lib/postgresql/18/docker/postgresql.conf
 constraint_exclusion,partition,,Query Tuning / Other Planner Options,enum,user,default,,,"{partition,on,off}",partition,partition
@@ -290,8 +291,8 @@ send_abort_for_kill,off,,Developer Options,bool,sighup,default,,,,off,off
 seq_page_cost,1,,Query Tuning / Planner Cost Constants,real,user,default,0,1.79769e+308,,1,1
 serializable_buffers,32,8kB,Resource Usage / Memory,integer,postmaster,default,16,131072,,32,32
 server_encoding,UTF8,,Preset Options,string,internal,default,,,,SQL_ASCII,UTF8
-server_version,18.6 (Debian 18.6-1.pgdg13+2),,Preset Options,string,internal,default,,,,18.6 (Debian 18.6-1.pgdg13+2),18.6 (Debian 18.6-1.pgdg13+2)
-server_version_num,180006,,Preset Options,integer,internal,default,180006,180006,,180006,180006
+server_version,18.7 (Debian 18.7-1.pgdg13+5),,Preset Options,string,internal,default,,,,18.7 (Debian 18.7-1.pgdg13+5),18.7 (Debian 18.7-1.pgdg13+5)
+server_version_num,180007,,Preset Options,integer,internal,default,180007,180007,,180007,180007
 session_preload_libraries,"",,Client Connection Defaults / Shared Library Preloading,string,superuser,default,,,,"",""
 session_replication_role,origin,,Client Connection Defaults / Statement Behavior,enum,superuser,default,,,"{origin,replica,local}",origin,origin
 shared_buffers,16384,8kB,Resource Usage / Memory,integer,postmaster,configuration file,16,1073741823,,16384,16384

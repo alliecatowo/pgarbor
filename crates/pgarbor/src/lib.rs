@@ -26,6 +26,7 @@
 #![allow(dead_code)]
 
 pub mod apply;
+mod autovacuum;
 pub mod bootstrap;
 pub mod branches;
 pub mod ctx_build;

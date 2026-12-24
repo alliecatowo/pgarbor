@@ -279,8 +279,8 @@ pub struct Txn {
     pub(crate) statements: u64,
     /// The statement (`statements`) that last wrote a catalog row.
     catalog_written_in: Option<u64>,
-    /// The last statement that wrote anything.
-    written_in: Option<u64>,
+    /// `writes_so_far` when the running statement began: see [`Txn::may_restart_statement`].
+    pub(crate) restart_point: u64,
     /// The running statement changes only objects that other catalog writers cannot touch.
     parallel_ddl: bool,
     pub(crate) overlay: Overlay,
@@ -400,7 +400,7 @@ impl Txn {
         let now = now_unix_us();
         let read_only = opts.read_only || engine.is_read_only();
         let stats = pgarbor_common::relstats::TxnStats::new(Arc::clone(&engine.stats), (session.branch, session.database_oid));
-        if !session.internal {
+        if !session.internal || session.autovacuum {
             stats.set_backend(session.id.0);
         }
         Ok(Txn {
@@ -425,8 +425,8 @@ impl Txn {
             pinned_snapshot: None,
             indexed_later: Default::default(),
             statements: 0,
+            restart_point: 0,
             catalog_written_in: None,
-            written_in: None,
             parallel_ddl: false,
             database_ops: Vec::new(),
             detached_sequences: None,
@@ -861,6 +861,9 @@ impl Txn {
         }
         let sessions = self.engine.transaction_sessions();
         let others = sessions.iter().filter(|s| s.id != self.session.id && s.branch == self.branch && s.database_oid == self.database);
+        // As PG `ComputeXidHorizons` passes over vacuums (`PROC_IN_VACUUM`): a worker that waits for one
+        // table's lock keeps no dead rows of another.
+        let others = others.filter(|s| !s.autovacuum);
         others.filter_map(|s| s.oldest_needed_xid()).fold(own.min(self.xid_snapshot().xmin), u64::min)
     }
 
@@ -982,21 +985,27 @@ impl Txn {
         OwnView { view, overlay: &self.overlay }
     }
 
-    /// Whether the running statement has written catalog rows. A restart would not undo them, so only
-    /// then may a statement that found the catalog changed go on with its older snapshot. A statement that
-    /// has merely taken a catalog lock has written nothing and can still start again.
+    /// Whether the running statement can still be begun again, because it has written nothing. A restart
+    /// does not undo writes, so a statement that has made one goes on with the snapshot and catalog it has.
+    /// (The relations it wrote are locked, so their definitions cannot have changed.)
+    pub fn may_restart_statement(&self) -> bool {
+        self.overlay.writes == self.restart_point
+    }
+
+    /// A statement that can be restarted on its own begins here. Returns the point of the calling
+    /// statement, to give back to [`Txn::set_restart_point`] when this one is over.
+    pub fn mark_restart_point(&mut self) -> u64 {
+        std::mem::replace(&mut self.restart_point, self.overlay.writes)
+    }
+
+    pub fn set_restart_point(&mut self, point: u64) {
+        self.restart_point = point;
+    }
+
+    /// Whether the running statement has written catalog rows: then it goes on although another transaction
+    /// committed a catalog version, where a statement that has written none starts again or fails.
     pub fn catalog_written_this_statement(&self) -> bool {
         self.catalog_written_in == Some(self.statements)
-    }
-
-    /// Whether the running statement has written rows or catalog rows.
-    pub fn written_this_statement(&self) -> bool {
-        self.written_in == Some(self.statements)
-    }
-
-    /// Record a write of the running statement (see [`Txn::written_this_statement`]).
-    pub fn note_statement_write(&mut self) {
-        self.written_in = Some(self.statements);
     }
 
     /// Record a catalog row written by the running statement (see [`Txn::catalog_written_this_statement`]).

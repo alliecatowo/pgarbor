@@ -334,7 +334,11 @@ pub(crate) fn store_expr_as(
         }
         true
     });
-    Ok(StoredExpr { sql, bound: None, depends_on, casts, xml_names: xml_name_record(&xml)?, shapes: Vec::new(), null_const: false })
+    // Only a `ROW(...)` of a named type needs them here. The expression's own table is left out, so that the
+    // same expression stored for two tables is still equal (a partition's index and its parent's).
+    let types: Vec<ObjectAddress> = depends_on.iter().filter(|d| d.class != ObjClass::Relation).copied().collect();
+    let shapes = b.env.shapes_of(&types);
+    Ok(StoredExpr { sql, bound: None, depends_on, casts, xml_names: xml_name_record(&xml)?, shapes, null_const: false })
 }
 
 /// Add the conversions `plan` makes that a later CREATE or DROP CAST could change: those without a
@@ -782,7 +786,7 @@ fn visit_deps(env: &pgarbor_catalog::CatalogEnv, e: &BoundExpr, table: Option<Oi
     }
     // User types of any non-column node (casts, constants, arrays, enum/domain/composite results).
     // Column types are already owned by the table's own column entry, so columns add no edge here.
-    if !matches!(e.kind, ExprKind::Column(_)) && user(e.ty.oid) {
+    if crate::deparse::query::records_result_type(&e.kind) && user(e.ty.oid) {
         push_dep(out, ObjectAddress::type_(e.ty.oid));
     }
     let mut failure = None;

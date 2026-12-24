@@ -11,7 +11,7 @@ await init({ module_or_path: readFileSync(join(dir, 'pgarbor_wasm_bg.wasm')) });
 const run = (sql) => JSON.parse(exec(sql));
 const ver = version();
 console.log('engine', ver);
-assert.strictEqual(ver, '18.6');
+assert.strictEqual(ver, '18.7');
 
 let r = run('SELECT 1 AS one');
 assert.strictEqual(r.ok, true);
