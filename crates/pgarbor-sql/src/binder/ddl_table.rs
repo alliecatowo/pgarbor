@@ -254,7 +254,7 @@ fn bind_create_table_plain(b: &mut Binder, ct: &CreateTable) -> Result<BoundStat
     let mut likes: Vec<LikeSource> = Vec::with_capacity(layout.likes.len());
     for (i, def) in ct.columns.iter().enumerate() {
         for like in layout.likes.iter().filter(|l| l.columns_before == i) {
-            likes.push(add_like(b, like, &mut list, &mut comments)?);
+            likes.push(add_like(b, like, ct.partition_by.is_some(), &mut list, &mut comments)?);
         }
         let written = layout.column(i);
         if ct.partition_of.is_some() || spec.extra.of_type.is_some() {
@@ -267,7 +267,7 @@ fn bind_create_table_plain(b: &mut Binder, ct: &CreateTable) -> Result<BoundStat
         transform_column(b, def, written, ct, spec.extra.of_type.is_some(), &table, &mut list, i)?;
     }
     for like in layout.likes.iter().filter(|l| l.columns_before >= ct.columns.len()) {
-        likes.push(add_like(b, like, &mut list, &mut comments)?);
+        likes.push(add_like(b, like, ct.partition_by.is_some(), &mut list, &mut comments)?);
     }
     let hierarchy = ddl_partition::bind_hierarchy(b, ct)?;
     let mut columns = list.columns;
@@ -392,11 +392,17 @@ struct ColumnList {
 fn add_like<'r>(
     b: &mut Binder<'r>,
     like: &LikeClause,
+    partitioned: bool,
     list: &mut ColumnList,
     comments: &mut Vec<LikeComment>,
 ) -> Result<LikeSource<'r>> {
     let source = ddl_like::open_source(b, like)?;
     for c in ddl_like::like_columns(b, &source, comments)? {
+        // transformTableLikeClause: a copied NOT NULL NO INHERIT is refused while parsing, before the
+        // CHECK constraints of the same table are looked at.
+        if partitioned && c.not_null_no_inherit {
+            return Err(errors::partitioned_not_null_no_inherit());
+        }
         list.like_of.push((list.columns.len(), list.likes));
         list.columns.push(c);
     }

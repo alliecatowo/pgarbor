@@ -372,7 +372,7 @@ impl Interp {
                 if !self.retset {
                     return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "cannot use RETURN QUERY in a non-SETOF function"));
                 }
-                let (rows, _) = self.open_query(cx, query)?;
+                let (rows, _) = self.open_query(cx, query, &|_| {})?;
                 self.append_query_rows(cx, rows)?;
                 Ok(Flow::Normal)
             }
@@ -700,12 +700,12 @@ impl Interp {
     }
 
     /// Run the query of FOR / RETURN QUERY / OPEN.
-    pub fn open_query(&mut self, cx: &mut ExecContext, q: &PlQuery) -> Result<(SpiResult, String)> {
+    pub fn open_query(&mut self, cx: &mut ExecContext, q: &PlQuery, observe: &dyn Fn(&BoundStatement)) -> Result<(SpiResult, String)> {
         // The query string and the arguments are not the cursor's query.
         let opening = std::mem::take(&mut self.opening_cursor);
         let (text, args) = self.query_text(cx, q)?;
         self.opening_cursor = opening;
-        Ok((self.run_query(cx, q, &text, &args, &|_| {}, opening)?, text))
+        Ok((self.run_query(cx, q, &text, &args, observe, opening)?, text))
     }
 
     /// The text of the query, and the arguments of EXECUTE.
@@ -729,12 +729,14 @@ impl Interp {
     ) -> Result<SpiResult> {
         match q {
             PlQuery::Static(sql) => self.run_sql(cx, &sql.text, sql.offset, &|stmt| {
+                check_returns_tuples(stmt, cursor)?;
                 observe(stmt);
-                check_returns_tuples(stmt, cursor)
+                Ok(())
             }),
             PlQuery::Execute { .. } => self.run_dynamic(cx, text, args, &|stmt| {
+                check_returns_tuples(stmt, cursor).map_err(|e| e.with_context_line(format!("SQL statement \"{text}\"")))?;
                 observe(stmt);
-                check_returns_tuples(stmt, cursor).map_err(|e| e.with_context_line(format!("SQL statement \"{text}\"")))
+                Ok(())
             }),
         }
     }
@@ -1084,6 +1086,7 @@ impl Interp {
         var_fields: Option<Vec<(String, TypeId)>>,
         mismatch: &str,
     ) -> Result<Datum> {
+        let v = crate::record_check::readable(cx, t.oid, v)?;
         let rt = self.ret_type;
         if rt.oid == oids::VOID {
             return Ok(Datum::Null);
@@ -1091,7 +1094,7 @@ impl Interp {
         // A domain over a composite type takes a row as its base type does, then checks it.
         let base = base_type(&cx.se.env, rt.oid);
         if let Some(fields) = plfunc::composite_fields(cx, base) {
-            let row = match plfunc::live_attributes(cx, t.oid, v) {
+            let row = match crate::record_check::live_values(cx, t.oid, v) {
                 Datum::Null => Datum::Null,
                 Datum::Record(vals) if (t.oid == rt.oid || t.oid == base) && vals.len() == fields.len() => Datum::Record(vals),
                 Datum::Record(vals) => {

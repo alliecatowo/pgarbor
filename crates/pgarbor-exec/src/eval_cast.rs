@@ -364,13 +364,17 @@ pub fn eval_row(ex: &mut Executor, r: &RowExpr, row: &[Datum]) -> Result<Datum> 
 }
 
 /// `(composite).field`: NULL record -> NULL; otherwise the 1-based field of the record.
-pub fn eval_field_select(ex: &mut Executor, f: &FieldSelect, row: &[Datum]) -> Result<Datum> {
+pub fn eval_field_select(ex: &mut Executor, f: &FieldSelect, result_type: TypeId, row: &[Datum]) -> Result<Datum> {
     let value = eval(ex, &f.arg, row)?;
     match value {
         Datum::Null => Ok(Datum::Null),
         Datum::Record(fields) => {
             let idx = i64::from(f.field) - 1;
             let index = usize::try_from(idx).map_err(|_| PgError::internal("invalid composite field number"))?;
+            crate::record_check::check_field_type(&ex.cx, f.arg.ty.oid, index, result_type)?;
+            let io = ex.cx.se.io_ctx();
+            let reread = pgarbor_types::record_version::check_fields(io.env, io.config.composite_mismatch, f.arg.ty.oid, &fields)?;
+            let fields = reread.unwrap_or(fields);
             if let Some(value) = fields.get(index) {
                 return Ok(value.clone());
             }
@@ -896,7 +900,7 @@ mod tests {
             let row = RowExpr { args, names: vec!["a".to_string(), "b".to_string()], explicit_cast: false, join_alias: None };
             let record = BoundExpr::new(ExprKind::Row(Box::new(row)), TypeId::of(2249));
             let sel = FieldSelect { arg: record, field: 2, field_name: "b".to_string() };
-            match eval_field_select(ex, &sel, &[])? {
+            match eval_field_select(ex, &sel, TypeId::TEXT, &[])? {
                 Datum::Text(s) => assert_eq!(s, "x"),
                 other => panic!("expected text, got {other:?}"),
             }

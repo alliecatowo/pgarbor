@@ -439,18 +439,7 @@ pub fn composite_fields(cx: &ExecContext, oid: Oid) -> Option<Vec<(String, TypeI
     Some(fields.iter().filter(|f| !f.dropped).map(|f| (f.name.clone(), f.type_id)).collect())
 }
 
-/// A value of a named composite type keeps a place for every dropped attribute of the type, and PL
-/// variables hold the live attributes only. This is the value as a variable of type `oid` holds it.
-pub fn live_attributes(cx: &ExecContext, oid: Oid, value: Datum) -> Datum {
-    match (cx.se.env.composite_fields(oid), value) {
-        (Some(fields), Datum::Record(values)) if values.len() == fields.len() && fields.iter().any(|f| f.dropped) => {
-            Datum::Record(values.into_iter().zip(fields.iter()).filter(|(_, f)| !f.dropped).map(|(v, _)| v).collect())
-        }
-        (_, value) => value,
-    }
-}
-
-/// The reverse of [`live_attributes`], for a row of composite type `oid` (not a domain).
+/// The reverse of [`crate::record_check::live_values`], for a row of composite type `oid` (not a domain).
 pub fn all_attributes(cx: &ExecContext, oid: Oid, value: Datum) -> Datum {
     match (cx.se.env.composite_fields(oid), value) {
         (Some(fields), Datum::Record(values))

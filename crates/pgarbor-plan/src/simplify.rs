@@ -703,6 +703,9 @@ fn step_foldable(step: &CastStep) -> bool {
                 && !(from.oid == TypeId::INTERVAL.oid && is_text_like(to.oid))
                 && !(is_text_like(from.oid) && to.oid == TypeId::INTERVAL.oid)
                 && from.oid != TypeId::BYTEA.oid
+                // `record_out` is STABLE (as are the outputs of most other user-defined types):
+                // a composite constant is read with the definition its type has at run time.
+                && !((from.oid == TypeId::RECORD.oid || from.oid >= 10000) && is_text_like(to.oid))
                 // `array_in` and `array_out` are STABLE.
                 && !is_array(from.oid)
                 && !is_array(to.oid)

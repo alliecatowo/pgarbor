@@ -30,6 +30,7 @@ use pgarbor_plan::context::ConstraintExclusion;
 use pgarbor_plan::PlanOptions;
 use pgarbor_types::context::{ByteaOutput, DateOrder, DateStyle, IntervalStyle, TimeZoneSetting};
 use pgarbor_types::datetime::tz::parse_timezone_setting;
+use pgarbor_types::context::CompositeMismatch;
 use pgarbor_types::IoConfig;
 
 use crate::guc::GucTable;
@@ -56,6 +57,11 @@ pub fn io_config(g: &GucTable) -> Result<IoConfig> {
         xml_binary_hex,
         client_encoding: g.text_codec()?.client,
         max_stack_depth_kb: u32::try_from(int_setting(g, "max_stack_depth")?).unwrap_or(u32::MAX),
+        composite_mismatch: match g.show("composite_type_mismatch")?.as_str() {
+            "warn" => CompositeMismatch::Warn,
+            "disabled" => CompositeMismatch::Disabled,
+            _ => CompositeMismatch::Error,
+        },
     })
 }
 

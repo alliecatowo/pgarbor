@@ -150,6 +150,8 @@ pub(super) fn relkind_detail(kind: RelKind) -> &'static str {
 }
 
 fn bind_merge_in_scope(b: &mut Binder, m: &Merge) -> Result<BoundMerge> {
+    b.merge_overriding = crate::parser::merge_insert_overriding(b.src.text(), m.merge_token.0.span.start);
+    b.merge_insert_seq = 0;
     let (name, alias) = match &m.table {
         TableFactor::Table { name, alias, args: None, .. } => (name, alias.as_ref().map(|a| &a.name)),
         other => plain_table_target(other)?,
@@ -351,7 +353,9 @@ fn bind_action(b: &mut Binder, action: &MergeAction, target: &TargetTable, targe
                 let comma = b.pos_span(first.closing_token.0.span).map(|p| p + 1);
                 return Err(diag::syntax_error_near(",", comma));
             }
-            let overriding = b.overriding;
+            // Each INSERT action has its own OVERRIDING clause (gram.y `merge_insert`).
+            let overriding = b.merge_overriding.get(b.merge_insert_seq).copied().flatten();
+            b.merge_insert_seq += 1;
             let explicit = !ins.columns.is_empty();
             let entries: Vec<InsertCol> = if explicit {
                 insert::resolve_column_list(b, &ins.columns, target)?

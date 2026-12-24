@@ -57,6 +57,9 @@ pub enum AfterEvent {
         tables: Option<usize>,
         /// Current when the event was queued; the trigger runs as it.
         role: Oid,
+        /// The slots of the old and new row versions (PG `ate_ctid1`, `ate_ctid2`), whose pages stay
+        /// pinned while the trigger runs.
+        slots: [Option<u64>; 2],
     },
 }
 
@@ -271,7 +274,8 @@ pub fn queue_row_events(
 ) -> Result<()> {
     let start = ex.cx.stmt.after.len();
     queue_rechecks(ex, td, rowid, rechecks);
-    crate::triggers::queue_after_row(ex.cx, td, old, new, updated)?;
+    let slots = ex.rt.versions.changed_slots(td.oid, old.is_some(), new.is_some());
+    crate::triggers::queue_after_row(ex.cx, td, old, new, updated, slots)?;
     fk::queue_events(ex, td, rowid, old, new)?;
     let snap = ex.cx.se.env.snapshot();
     // Only sort this row's events, leaving earlier rows and statements ordered.
@@ -334,14 +338,17 @@ fn fire(ex: &mut Executor, event: AfterEvent) -> Result<()> {
 /// Fire `event`; only an AFTER trigger counts its own call.
 fn fire_uncounted(ex: &mut Executor, event: AfterEvent) -> Result<()> {
     match event {
-        AfterEvent::Trigger { trigger, table, event, old, new, tables, role } => {
+        AfterEvent::Trigger { trigger, table, event, old, new, tables, role, slots } => {
+            let pins = ex.cx.txn.pin_pages(table, slots);
             let run = |cx: &mut ExecContext| crate::triggers::fire_after(cx, trigger, table, event, old.as_deref(), new.as_deref(), tables);
             // PG `AfterTriggerExecute` switches roles only when the current one differs.
-            if ex.cx.se.env.current_user() == role {
+            let done = if ex.cx.se.env.current_user() == role {
                 run(ex.cx)
             } else {
                 crate::plfunc::as_user(ex.cx, role, run)
-            }
+            };
+            ex.cx.txn.unpin_pages(pins);
+            done
         }
         AfterEvent::FkCheck { fk, table, rowid, .. } => fk::fire_check(ex, table, fk, rowid),
         AfterEvent::FkAction { fk, table, old_key, new_key } => fk::fire_action(ex, table, fk, &old_key, new_key.as_deref()),

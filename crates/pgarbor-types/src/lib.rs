@@ -52,6 +52,7 @@ pub mod range;
 pub mod pg_lsn;
 pub mod prng;
 pub mod record;
+pub mod record_version;
 pub mod registry;
 pub mod resolve;
 pub mod scalar;

@@ -245,8 +245,9 @@ impl Interp {
     pub fn declare_var(&mut self, cx: &ExecContext, name: &str, ty: TypeId, value: Datum) -> Result<usize> {
         let rec_fields = if ty.oid == oids::RECORD { None } else { plfunc::composite_fields(cx, ty.oid) };
         let is_rec = ty.oid == oids::RECORD;
+        // A row variable holds the live attributes only.
         let layout = plfunc::dropped_attributes(cx, ty.oid);
-        let value = plfunc::live_attributes(cx, ty.oid, value);
+        let value = crate::record_check::live_values(cx, ty.oid, value);
         let var = Var {
             layout,
             name: name.to_string(),
@@ -337,6 +338,11 @@ impl Interp {
     /// Assign a whole variable.
     pub fn assign_var(&mut self, cx: &mut ExecContext, idx: usize, value: Datum, from: TypeId) -> Result<()> {
         let var = self.var(idx).ok_or_else(|| PgError::internal("PL/pgSQL variable index out of range"))?;
+        let mut value = crate::record_check::readable(cx, from.oid, value)?;
+        // Record and row variables hold the live attributes of a composite type only.
+        if var.is_record() || var.rec_fields.is_some() {
+            value = crate::record_check::live_values(cx, from.oid, value);
+        }
         if var.is_record() {
             // A record takes the value and its row type.
             let fields = match &value {
@@ -355,7 +361,6 @@ impl Interp {
             if !matches!(value, Datum::Record(_) | Datum::Null) {
                 return Err(PgError::new(SqlState::DATATYPE_MISMATCH, "cannot assign non-composite value to a record variable"));
             }
-            let value = plfunc::live_attributes(cx, from.oid, value);
             // The shape is that of the value held now, not of the first one.
             let ty = match &fields {
                 _ if from.oid == oids::RECORD && !value.is_null() => from,
@@ -371,7 +376,7 @@ impl Interp {
         }
         if let Some(fields) = var.rec_fields.clone() {
             // Row variable of a composite type: field-wise coercion.
-            let new = match plfunc::live_attributes(cx, from.oid, value) {
+            let new = match value {
                 Datum::Null => Datum::Null,
                 Datum::Record(vals) => {
                     let src_fields = plfunc::composite_fields(cx, from.oid).or_else(|| record_fields_of(&Datum::Record(vals.clone()), from));
