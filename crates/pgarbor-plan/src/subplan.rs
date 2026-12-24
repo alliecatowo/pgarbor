@@ -234,6 +234,22 @@ fn plan_sublink(st: &mut PlannerState, sl: SubLink, ty: TypeId) -> Result<BoundE
     let n_params = corr.args.len() as u32;
     let is_initplan = n_params == 0;
     let use_hash = kind == SubLinkKind::Any && is_initplan && hash_ok(st, test.as_deref(), &ops, &root)?;
+    // PG `build_subplan`: rows read again for every outer row are kept, unless the plan's top keeps them itself.
+    let kept = matches!(
+        root.kind,
+        NodeKind::Materialize(_) | NodeKind::FunctionScan(_) | NodeKind::CteScan(_) | NodeKind::WorkTableScan(_) | NodeKind::Sort(_)
+    );
+    if is_initplan && !use_hash && !kept && matches!(kind, SubLinkKind::Any | SubLinkKind::All) {
+        // EXPLAIN prints above a Result what it computes, not the sub-query as it was written.
+        let computed = match &root.kind {
+            NodeKind::Result(r) => Some(r.exprs.clone()),
+            _ => None,
+        };
+        root = crate::join::materialized(st, root)?;
+        if let Some(computed) = computed {
+            root.vars = computed;
+        }
+    }
     // Reserve the id after the body is planned: sub-plans created while planning the body come first.
     if is_initplan {
         crate::initplans::note_subplan(st, kind, use_hash, &root.est);
