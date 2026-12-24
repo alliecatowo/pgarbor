@@ -262,7 +262,11 @@ impl Search {
             } else {
                 None
             };
-            if matched.is_some() {
+            if let Some((_, swapped, _)) = matched {
+                // The condition reads its left side, which may not have done a semijoin that leaves out what it reads.
+                if left.meets(self.p.not_passed_on(if swapped { y } else { x })) {
+                    return Ok(None);
+                }
                 if found.is_some() {
                     return Ok(None);
                 }
@@ -1211,6 +1215,7 @@ impl Search {
         // A condition above may have been made for any other member of a key's class. Those of this side are equal to
         // the key in every row, so they stay in the output.
         let side = self.rels[rel].relids;
+        let side = side.minus(self.p.not_passed_on(side));
         for class in classes {
             for m in &self.p.classes.get(class).members {
                 if !m.constant && !m.relids.is_empty() && m.relids.within(side) && !by.exprs.contains(&m.expr) && !by.same.contains(&m.expr) {
