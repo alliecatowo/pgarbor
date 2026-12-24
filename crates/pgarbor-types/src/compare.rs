@@ -1307,7 +1307,7 @@ mod tests {
     #[test]
     fn anonymous_records() {
         let t = TypeId::RECORD;
-        let r = |v: Vec<Datum>| Datum::Record(v);
+        let r = |v: Vec<Datum>| Datum::record(v);
         assert_eq!(
             cmp_datums(
                 env(),

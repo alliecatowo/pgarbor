@@ -564,20 +564,17 @@ fn conform_composite(ex: &mut Executor, table: Oid, attnum: i16, shape: &Composi
     let column_type = column.ty.oid;
     let mut cursor = HeapCursor::new(table);
     let mut counter: u32 = 0;
-    let mut changed = false;
-    while let Some((rowid, version, mut row)) = cursor.next_version(ex, &td, None)? {
+    let dropped = shape.new_dropped.contains(&true);
+    while let Some((rowid, version, mut row)) = if dropped { cursor.next_version(ex, &td, None)? } else { None } {
         ex.tick(&mut counter)?;
         let Some(value) = row.get_mut(slot) else {
             return Err(PgError::internal("row is shorter than its table"));
         };
         if shape.walk(&ex.se().env, value, column_type)? {
             rowstore::store_version(ex, &td, rowid, &version, &row)?;
-            changed = true;
         }
     }
-    if changed {
-        index_maint::rebuild_all(ex, &td)?;
-    }
+    index_maint::rebuild_all(ex, &td)?;
     Ok(())
 }
 

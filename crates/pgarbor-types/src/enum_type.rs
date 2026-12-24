@@ -670,10 +670,10 @@ mod tests {
         assert!(rename_stored_label(&env, 4_000_000_001, MOOD, "ok", "fine", &mut rec).is_err());
         assert_eq!(rec, Datum::record(vec![label("ok")]));
         for mut values in [vec![label("ok")], vec![Datum::Null, label("ok")]] {
-            let mut rec = Datum::Record(values.clone());
+            let mut rec = Datum::record(values.clone());
             assert!(rename_stored_label(&env, 4_000_000_002, MOOD, "ok", "fine", &mut rec).unwrap());
             *values.last_mut().unwrap() = label("fine");
-            assert_eq!(rec, Datum::Record(values));
+            assert_eq!(rec, Datum::record(values));
         }
         let mut invalid = Datum::record(vec![]);
         assert!(rename_stored_label(&env, 4_000_000_002, MOOD, "ok", "fine", &mut invalid).is_err());

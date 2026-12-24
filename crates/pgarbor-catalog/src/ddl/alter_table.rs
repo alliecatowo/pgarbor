@@ -424,18 +424,19 @@ impl<'a> CatalogTxn<'a> {
         ))
     }
 
-    /// A composite type gained or lost an attribute: rewrite the values already stored.
+    /// A composite type gained or lost an attribute: rewrite the stored values that do not say with which
+    /// attributes they were made, and the index entries, whose keys have a part for each attribute.
     pub(crate) fn queue_composite_conform(&mut self, before: &Relation) -> Result<()> {
         let old_dropped = dropped_flags(before);
         let new_dropped = match self.snapshot()?.relation(before.oid) {
             Some(after) => dropped_flags(after),
             None => return Err(PgError::internal(format!("composite type relation {} vanished", before.oid))),
         };
-        // Without a dropped attribute a short value is unambiguous: it lacks trailing attributes.
-        if !new_dropped.contains(&true) {
-            return Ok(());
-        }
         for (table, attnum) in self.columns_storing(before)? {
+            // Without a dropped attribute a short value is unambiguous: it lacks trailing attributes.
+            if !new_dropped.contains(&true) && self.snapshot()?.indexes_of(table).is_empty() {
+                continue;
+            }
             self.follow_up(FollowUp::ConformComposite {
                 table,
                 attnum,

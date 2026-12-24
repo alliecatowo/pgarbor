@@ -172,7 +172,8 @@ pub fn slots(fields: &[CompositeField], oid: Oid, value: &Record) -> Result<Vec<
         return Ok(live.map(|i| (i, i)).collect());
     }
     let slots: Vec<(usize, usize)> = live.enumerate().map(|(slot, i)| (i, slot)).collect();
-    if value.len() > slots.len() {
+    // Beside a dropped attribute, a value without a stamp that is too short does not say which ones it lacks.
+    if value.len() > slots.len() || (value.len() < slots.len() && slots.len() < fields.len()) {
         return Err(PgError::internal(format!(
             "record value has {} fields but composite type {oid} has {} columns",
             value.len(),

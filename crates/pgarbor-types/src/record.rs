@@ -1164,7 +1164,7 @@ mod tests {
             result_type: TypeId::of(oids::INT4),
             collation: 0,
         };
-        let row = |v: Vec<Datum>| Datum::Record(v);
+        let row = |v: Vec<Datum>| Datum::record(v);
         let cmp = |a: Datum, b: Datum| image_ord_value(&fctx, &a, &b).unwrap();
         assert_eq!(cmp(row(vec![Datum::Int4(256)]), row(vec![Datum::Int4(1)])), Ordering::Greater);
         assert_eq!(cmp(row(vec![Datum::Int4(-1)]), row(vec![Datum::Int4(1)])), Ordering::Greater);
@@ -1200,7 +1200,7 @@ mod tests {
             result_type: TypeId::of(oids::BOOL),
             collation: 0,
         };
-        let r = |v: Vec<Datum>| Datum::Record(v);
+        let r = |v: Vec<Datum>| Datum::record(v);
         // Oracle: record_image_eq(row(1,2),row(3)) is false, record_image_lt(row(1,2),row(3)) is true,
         // record_image_gt(row(2),row(1,5)) is true, and record_image_eq(row(1),row(1,2)) is 42804.
         assert!(!image_eq_value(&fctx, &r(vec![Datum::Int4(1), Datum::Int4(2)]), &r(vec![Datum::Int4(3)])).unwrap());

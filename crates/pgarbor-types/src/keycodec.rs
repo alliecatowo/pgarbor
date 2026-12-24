@@ -57,6 +57,7 @@
 use crate::anon_record;
 use crate::array::Array;
 use crate::context::TypeEnv;
+use crate::datum::Record;
 use crate::datum::{type_mismatch, Datum, TypeId};
 use crate::enum_type;
 use crate::names;
@@ -766,32 +767,12 @@ fn put_range(env: &dyn TypeEnv, r: &Range, declared_elems: bool, out: &mut Vec<u
 fn put_record(
     env: &dyn TypeEnv,
     type_oid: Oid,
-    fields: &[Datum],
+    value: &Record,
     declared_elems: bool,
     out: &mut Vec<u8>,
 ) -> Result<()> {
-    let defs = env
-        .composite_fields(type_oid)
-        .ok_or_else(|| PgError::internal(format!("cache lookup failed for composite type {type_oid}")))?;
-    let live = defs.iter().filter(|f| !f.dropped).count();
-    let include_dropped = fields.len() == defs.len();
-    if !include_dropped && fields.len() != live {
-        return Err(PgError::internal(format!(
-            "record value has {} fields but composite type {} has {}",
-            fields.len(),
-            type_oid,
-            live
-        )));
-    }
-    let mut vals = fields.iter();
-    for def in defs.iter() {
-        if def.dropped && !include_dropped {
-            continue;
-        }
-        let v = vals.next().ok_or_else(|| PgError::internal("record field count mismatch"))?;
-        if def.dropped {
-            continue;
-        }
+    // An attribute the value was made without counts as NULL, as in a comparison.
+    for (def, v) in crate::record_version::attributes(env, type_oid, value)? {
         // Composite keys outside an anonymous record are persisted: their encoding must not change.
         with_collation(env, def.collation, |env| {
             encode_typed_value(env, &KeyColumn::asc(def.type_id), v, declared_elems, out)
@@ -881,7 +862,7 @@ mod tests {
     fn record_of_another_width_than_its_descriptor_has_no_shape() {
         let ty = anon_record::record_type(env(), [TypeId::INT4, TypeId::INT4]).unwrap();
         for fields in [vec![Datum::Int4(1)], vec![Datum::Int4(1); 3]] {
-            let err = encode_value(env(), &KeyColumn::asc(ty), &Datum::Record(fields), &mut Vec::new()).unwrap_err();
+            let err = encode_value(env(), &KeyColumn::asc(ty), &Datum::record(fields), &mut Vec::new()).unwrap_err();
             assert_eq!(err.sqlstate, SqlState::FEATURE_NOT_SUPPORTED);
         }
     }
@@ -891,7 +872,7 @@ mod tests {
         let ty = anon_record::record_type(env(), [TypeId::INT4, TypeId::INT4]).unwrap();
         let mut out = vec![42];
         for fields in [vec![Datum::Int4(1)], vec![Datum::Int4(1), Datum::Int8(2)]] {
-            assert!(encode_value(env(), &KeyColumn::asc(ty), &Datum::Record(fields), &mut out).is_err());
+            assert!(encode_value(env(), &KeyColumn::asc(ty), &Datum::record(fields), &mut out).is_err());
             assert_eq!(out, [42]);
         }
     }

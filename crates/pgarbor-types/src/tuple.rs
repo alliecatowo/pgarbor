@@ -1275,7 +1275,7 @@ mod tests {
         ];
         leaf.prop_recursive(3, 32, 4, |inner| {
             prop_oneof![
-                prop::collection::vec(inner.clone(), 0..4).prop_map(Datum::Record),
+                prop::collection::vec(inner.clone(), 0..4).prop_map(Datum::record),
                 (any::<u32>(), prop::collection::vec(inner, 0..4))
                     .prop_map(|(e, items)| Datum::array(Array::from_vec(e, items))),
             ]
