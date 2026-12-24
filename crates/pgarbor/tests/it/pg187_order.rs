@@ -36,3 +36,20 @@ fn a_unique_bpchar_index_on_a_text_column_rejects_values_bpchar_equality_matches
     let error = s.simple_query("INSERT INTO u55 VALUES ('a  ')").expect_err("unique violation");
     assert_eq!(error.sqlstate.code(), "23505");
 }
+
+#[test]
+fn a_distinct_aggregate_with_two_sort_keys_on_one_column_keeps_what_either_key_tells_apart() {
+    // 18.7: `USING *<` tells -0 from 0 and `USING <` does not, so both values stay; the repeated
+    // generate_series rows are the only repeats. 18.6 crashed on the first form and ignored the second sort key.
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    let v = "(values (row(-0.0::float8)), (row(0.0::float8))) v(r)";
+    for (sql, expected) in [
+        (format!("SELECT array_agg(DISTINCT r ORDER BY r USING <, r USING *<)::text FROM {v}, generate_series(1,2) i"), "{(0),(-0)}"),
+        (format!("SELECT array_agg(r ORDER BY r USING <, r USING *<)::text FROM {v}, generate_series(1,2) i"), "{(0),(0),(-0),(-0)}"),
+        (format!("SELECT array_agg(DISTINCT r ORDER BY r USING <, r USING *<)::text FROM {v}"), "{(0),(-0)}"),
+        (format!("SELECT array_agg(DISTINCT r ORDER BY r USING <)::text FROM {v}"), "{(-0)}"),
+    ] {
+        assert_eq!(rows(&mut s, &sql), [[Datum::Text(expected.into())]], "{sql}");
+    }
+}
