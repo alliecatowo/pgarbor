@@ -207,7 +207,7 @@ fi
 
 # --- 5. PostgreSQL source reference (REL_18_7) ----------------------------------------------
 # The version is read from configure.ac (AC_INIT([PostgreSQL], [x.y])). An existing checkout of
-# another version (for example 18.6 from before the move) is moved aside and replaced.
+# another version (for example 18.6 from before the move) is moved aside once the new one is cloned.
 pg_src_version() {
   sed -n 's/^AC_INIT(\[PostgreSQL\], \[\([^]]*\)\].*/\1/p' "$1/configure.ac" 2>/dev/null | head -1
 }
@@ -217,19 +217,26 @@ if [ -d "$PG_SRC_DIR/src" ] && [ "$(pg_src_version "$PG_SRC_DIR")" = "$PG_WANT" 
 elif [ "${SKIP_PG_SOURCE:-0}" = 1 ]; then
   warn "PG source skipped (SKIP_PG_SOURCE=1)"
 else
-  if [ -d "$PG_SRC_DIR/src" ]; then
-    old="$(pg_src_version "$PG_SRC_DIR")"; old="${old:-unknown}"
-    backup="$PG_SRC_DIR.$old"; n=1
-    while [ -e "$backup" ] || [ -L "$backup" ]; do n=$((n + 1)); backup="$PG_SRC_DIR.$old.$n"; done
-    warn "PG source at $PG_SRC_DIR is $old, want $PG_WANT; moving it aside to $backup"
-    mv "$PG_SRC_DIR" "$backup"
-  fi
-  mkdir -p "$(dirname "$PG_SRC_DIR")"; rm -rf "$PG_SRC_DIR.partial"
-  if timeout 240 git clone -q --depth 1 --branch "REL_${PG_WANT//./_}" https://github.com/postgres/postgres.git "$PG_SRC_DIR.partial" \
-     && mv "$PG_SRC_DIR.partial" "$PG_SRC_DIR"; then
-    ok "PG source REL_${PG_WANT//./_} cloned to $PG_SRC_DIR"
+  # Clone first: an existing checkout moves only once its replacement is here. Nothing that was there
+  # before this run is deleted.
+  mkdir -p "$(dirname "$PG_SRC_DIR")"
+  if tmp="$(mktemp -d "$PG_SRC_DIR.partial.XXXXXX")" \
+     && timeout 240 git clone -q --depth 1 --branch "REL_${PG_WANT//./_}" https://github.com/postgres/postgres.git "$tmp"; then
+    backup=""
+    if [ -e "$PG_SRC_DIR" ] || [ -L "$PG_SRC_DIR" ]; then
+      old="$(pg_src_version "$PG_SRC_DIR")"; old="${old:-unknown}"
+      backup="$PG_SRC_DIR.$old"; n=1
+      while [ -e "$backup" ] || [ -L "$backup" ]; do n=$((n + 1)); backup="$PG_SRC_DIR.$old.$n"; done
+      warn "PG source at $PG_SRC_DIR is $old, want $PG_WANT; moving it aside to $backup"
+    fi
+    if { [ -z "$backup" ] || mv "$PG_SRC_DIR" "$backup"; } && mv "$tmp" "$PG_SRC_DIR"; then
+      ok "PG source REL_${PG_WANT//./_} cloned to $PG_SRC_DIR"
+    else
+      warn "PG source cloned to $tmp but could not be moved to $PG_SRC_DIR"
+    fi
   else
-    rm -rf "$PG_SRC_DIR.partial"; warn "PG source clone failed (optional for most work)"
+    [ -z "${tmp:-}" ] || rm -rf "$tmp"
+    warn "PG source clone failed (optional for most work); $PG_SRC_DIR is unchanged"
   fi
 fi
 
