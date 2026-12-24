@@ -24,7 +24,7 @@
 use crate::plfunc::{LANG_C, LANG_INTERNAL};
 use std::rc::Rc;
 
-use pgarbor_catalog::index_am::{key_rule, support_proc, KeyRule, key_check, KeyCheck, returnable};
+use pgarbor_catalog::index_am::{key_rule, opclass_input_type, support_proc, KeyRule, key_check, KeyCheck, returnable};
 use pgarbor_catalog::model::{
     Column, Constraint, ConstraintKind, FkAction, FkMatch, GeneratedKind, IdentityKind, Index, IndexKey, IndexMethod,
     RelKind, StoredExpr,
@@ -41,7 +41,7 @@ use pgarbor_sql::source::SourceMap;
 use pgarbor_types::keycodec::KeyColumn;
 use pgarbor_types::varlena::Compression;
 use pgarbor_types::physical::StoredColumn;
-use pgarbor_types::{enum_type, Datum, TypeId};
+use pgarbor_types::{enum_type, oids, Datum, TypeId};
 
 use crate::context::{ExecContext, SessionEnv};
 use crate::error::relation_vanished;
@@ -633,6 +633,17 @@ fn index_group(i: &Index) -> u8 {
     }
 }
 
+/// The type whose encoding orders and matches the keys of an index column. PostgreSQL compares by the
+/// operator class, so `bpchar_ops` on a text column keys the values as bpchar does (trailing spaces
+/// ignored), and `text_ops` on a bpchar column keeps them. Both types hold the same `Datum::Text`.
+fn key_encoding_type(env: &CatalogEnv, column: TypeId, opclass: Oid) -> TypeId {
+    let text_like = |oid: Oid| matches!(oid, oids::TEXT | oids::VARCHAR | oids::BPCHAR);
+    match opclass_input_type(env, opclass) {
+        Some(input) if input != column.oid && text_like(input) && text_like(column.oid) => TypeId::of(input),
+        _ => column,
+    }
+}
+
 fn index_desc(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid, i: &Index) -> Result<IndexDesc> {
     let mut keys = Vec::with_capacity(i.key_columns().len());
     let mut key_cols = Vec::with_capacity(i.key_columns().len());
@@ -651,7 +662,12 @@ fn index_desc(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid, i: &Index) ->
         });
         checks.push(key_check(&se.env, k.opclass));
         keys.push(index_key_desc(se, table, k)?);
-        key_cols.push(KeyColumn { ty: k.type_id, desc: k.descending, nulls_first: k.nulls_first, collation: k.entry_collation });
+        key_cols.push(KeyColumn {
+            ty: key_encoding_type(&se.env, k.type_id, k.opclass),
+            desc: k.descending,
+            nulls_first: k.nulls_first,
+            collation: k.entry_collation,
+        });
     }
     let mut include = Vec::with_capacity(i.include_columns().len());
     for k in i.include_columns() {
