@@ -530,11 +530,9 @@ impl PartitionBounds {
             (Some(EQUAL), at) => {
                 return Ok(Found { at: BTreeSet::from([at.map_or(0, |i| i + 1)]), default: partial && default, null: false });
             }
-            (Some(GREATER_EQUAL), Some(i)) if same && partial => {
-                let low = walk(i, false)?;
-                // The keys below a bound that is exactly (prefix, MINVALUE) do not begin with the values.
-                first = low + usize::from(matches!(bounds[low].get(values.len()), Some(RangeDatum::MinValue)));
-            }
+            // The least bound that begins with the values is the upper bound of the partition that may hold them, even
+            // when it is exactly (prefix, MINVALUE) (PostgreSQL `get_matching_range_bounds`, BTGreaterEqualStrategyNumber).
+            (Some(GREATER_EQUAL), Some(i)) if same && partial => first = walk(i, false)?,
             (Some(GREATER), Some(i)) if same && partial => first = walk(i, true)? + 1,
             (Some(GREATER | GREATER_EQUAL), at) => first = at.map_or(0, |i| i + 1),
             (Some(LESS_EQUAL), Some(i)) if same && partial => {
