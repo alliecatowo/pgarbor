@@ -32,6 +32,9 @@ fn composite_type_is_not_altered_under_a_stored_expression() {
             ("ALTER TYPE b ADD ATTRIBUTE y int", ""),
         ],
     );
+    // A view that reads the attribute of a value it builds is told about the type.
+    execute(&mut s, "CREATE TYPE f AS (x int); CREATE VIEW vf AS SELECT (ROW(1)::f).x AS y");
+    check(&mut s, &[("ALTER TYPE f ALTER ATTRIBUTE x TYPE bigint", "0A000 cannot alter type \"f\" because rule _RETURN on view vf uses it")]);
     // A check of a domain over the type does not use it by being there.
     execute(&mut s, "CREATE TYPE e AS (x int); CREATE DOMAIN de AS e CHECK (VALUE IS NOT NULL)");
     execute(&mut s, "CREATE TABLE tt(x int); CREATE DOMAIN dt AS tt CHECK (VALUE IS NOT NULL)");
