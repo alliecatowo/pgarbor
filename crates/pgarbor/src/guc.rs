@@ -191,6 +191,8 @@ pub struct GucInner {
     rights: ParameterRights,
     /// Custom placeholder parameters (`a.b`, lower-cased name, value); known after the first SET/RESET.
     placeholders: std::collections::BTreeMap<String, Placeholder>,
+    /// Prefixes of loaded libraries: no custom parameter may be made under them.
+    pub(crate) reserved_prefixes: Vec<String>,
     /// Slots whose value does not come from the built-in default, oldest first (PG `guc_nondef_list`).
     nondefault: Vec<usize>,
     /// Value of the last `seed` assignment the session PRNG has not applied yet.
@@ -309,7 +311,7 @@ impl GucTable {
         let mut guard = self.inner.borrow_mut();
         let inner: &mut GucInner = &mut guard;
         if is_placeholder_name(name) {
-            check_custom_name(name)?;
+            check_new_custom_name(inner, name)?;
             let value = values.join(", ");
             assign_placeholder(inner, name, value.clone(), scope);
             return Ok(value);
@@ -380,7 +382,7 @@ impl GucTable {
         let mut guard = self.inner.borrow_mut();
         let inner: &mut GucInner = &mut guard;
         if is_placeholder_name(name) {
-            check_custom_name(name)?;
+            check_new_custom_name(inner, name)?;
             let value = inner.placeholders.get(&name.to_ascii_lowercase()).map(|p| p.reset.clone()).unwrap_or_default();
             assign_placeholder(inner, name, value.clone(), scope);
             return Ok(value);
@@ -689,11 +691,32 @@ impl pgarbor_exec::GucAccess for GucTable {
         self.inner.borrow_mut().rights = rights;
     }
 
+    fn reserve_prefix(&self, prefix: &str) -> Vec<PgError> {
+        let mut guard = self.inner.borrow_mut();
+        let inner: &mut GucInner = &mut guard;
+        if inner.reserved_prefixes.iter().any(|p| p.eq_ignore_ascii_case(prefix)) {
+            return Vec::new();
+        }
+        inner.reserved_prefixes.push(prefix.to_string());
+        let under = format!("{}.", prefix.to_ascii_lowercase());
+        let removed: Vec<String> = inner.placeholders.keys().filter(|k| k.starts_with(&under)).cloned().collect();
+        inner.saved.retain(|e| !removed.contains(&e.name));
+        removed
+            .iter()
+            .map(|name| {
+                inner.placeholders.remove(name);
+                let mut warning = invalid_reserved_name(name);
+                warning.message.push_str(", removing it");
+                warning.with_severity(Severity::Warning).with_detail(format!("\"{prefix}\" is now a reserved prefix."))
+            })
+            .collect()
+    }
+
     fn define_placeholder(&self, name: &str) -> Result<()> {
         if is_placeholder_name(name) {
-            check_custom_name(name)?;
             let mut guard = self.inner.borrow_mut();
             let inner: &mut GucInner = &mut guard;
+            check_new_custom_name(inner, name)?;
             inner.placeholders.entry(name.to_ascii_lowercase()).or_default();
         }
         Ok(())
@@ -752,10 +775,26 @@ fn check_custom_name(name: &str) -> Result<()> {
         .with_detail("Custom parameter names must be two or more simple identifiers separated by dots."))
 }
 
+/// A custom parameter about to be given a value: its prefix must not belong to a loaded library.
+fn check_new_custom_name(inner: &GucInner, name: &str) -> Result<()> {
+    check_custom_name(name)?;
+    let Some((prefix, _)) = name.split_once('.') else { return Ok(()) };
+    let reserved = inner.reserved_prefixes.iter().find(|p| p.eq_ignore_ascii_case(prefix));
+    match reserved {
+        Some(reserved) if !inner.placeholders.contains_key(&name.to_ascii_lowercase()) => Err(invalid_reserved_name(name)
+            .with_detail(format!("\"{reserved}\" is a reserved prefix."))),
+        _ => Ok(()),
+    }
+}
+
+fn invalid_reserved_name(name: &str) -> PgError {
+    PgError::new(SqlState::INVALID_NAME, format!("invalid configuration parameter name \"{name}\""))
+}
+
 /// A custom parameter named in a stored setting (`ALTER ROLE` / `DATABASE` / `FUNCTION .. SET`). Its context is not
 /// known, so PostgreSQL asks for the rights that a superuser-context parameter needs.
 fn check_stored_custom_name(inner: &GucInner, name: &str) -> Result<()> {
-    check_custom_name(name)?;
+    check_new_custom_name(inner, name)?;
     check_superuser_context(name, &inner.rights)
 }
 
@@ -843,7 +882,7 @@ fn check_superuser_context(name: &str, rights: &ParameterRights) -> Result<()> {
 /// check runs with `rights`, then the value is validated and stored as the session's reset value.
 fn apply_startup_as(inner: &mut GucInner, name: &str, value: &str, source: GucSource, rights: &ParameterRights) -> Result<()> {
     if is_placeholder_name(name) {
-        check_custom_name(name)?;
+        check_new_custom_name(inner, name)?;
         inner.placeholders.insert(name.to_ascii_lowercase(), Placeholder {
             value: value.to_string(),
             reset: value.to_string(),

@@ -186,6 +186,9 @@ fn invoke_collated(
         return rewrite.finish();
     }
     if let FuncImpl::External = handle.imp {
+        if matches!(proc.name, "current_schema" | "current_schemas") {
+            crate::temp::init_pending_namespace(ex.cx)?;
+        }
         if session_fns::handles(proc) {
             return session_fns::call(ex, proc, args, arg_types);
         }

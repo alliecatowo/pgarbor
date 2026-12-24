@@ -41,9 +41,17 @@ thread_local! {
     static COMPILED: RefCell<HashMap<String, Rc<PlFunction>>> = RefCell::new(HashMap::new());
 }
 
+/// What loading the PL/pgSQL library does to the session: its settings' prefix is reserved.
+pub fn load_library(cx: &ExecContext) {
+    for warning in cx.se.guc.reserve_prefix("plpgsql") {
+        cx.se.notice(warning);
+    }
+}
+
 /// Compile (cached) the body of a routine. `CREATE FUNCTION` and `DO` have done it before; what is refused
 /// here was created with `check_function_bodies` off, or names an object that is gone.
 fn compile(cx: &ExecContext, body: &str, routine: &Routine) -> Result<Rc<PlFunction>> {
+    load_library(cx);
     let key = format!("{routine:?}\n{body}");
     if let Some(f) = COMPILED.with(|p| p.borrow().get(&key).cloned()) {
         return Ok(f);

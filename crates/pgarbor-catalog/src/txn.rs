@@ -111,6 +111,10 @@ pub struct CatalogTxn<'a> {
     pub(crate) removed: std::collections::BTreeSet<Oid>,
     /// Where relations go that name no tablespace.
     pub(crate) tablespaces: crate::ddl::tablespace::TablespaceSettings,
+    /// The oldest transaction in flight ([`CatalogTxn::with_recent_xmin`]).
+    pub(crate) recent_xmin: Option<u64>,
+    /// Tables and materialized views the statement gave their first storage.
+    pub(crate) new_storage: Vec<Oid>,
     /// Who writes the catalog rows ([`CatalogTxn::written_by`]).
     version: Option<RowVersion>,
 }
@@ -136,6 +140,8 @@ impl<'a> CatalogTxn<'a> {
             outcome: DdlOutcome::default(),
             tablespaces: Default::default(),
             version: None,
+            recent_xmin: None,
+            new_storage: Vec::new(),
         })
     }
 
@@ -202,6 +208,11 @@ impl<'a> CatalogTxn<'a> {
             }),
             _ => None,
         };
+        if let CatalogObject::Relation(new) = &obj {
+            if matches!(new.kind, RelKind::Table | RelKind::MatView) && !self.data.relations.contains_key(&new.oid) {
+                self.new_storage.push(new.oid);
+            }
+        }
         let versions = self.version.map(|by| {
             let old = self.data.get(obj.kind(), obj.oid());
             self.data.versions.after_change(old.as_ref(), &obj, by)
@@ -551,6 +562,7 @@ impl<'a> CatalogTxn<'a> {
 
     pub fn finish_statement(mut self, stamp: u64) -> Result<DdlResult> {
         self.apply_default_acls()?;
+        self.record_new_storage_horizon()?;
         let CatalogTxn { store, data, outcome, changed, changed_shared, base_version, .. } = self;
         if changed_shared {
             persist::bump_shared_version(&mut *store, stamp)?;
