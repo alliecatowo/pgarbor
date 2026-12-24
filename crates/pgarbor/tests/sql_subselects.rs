@@ -76,3 +76,15 @@ fn virtual_columns_under_outer_joins_and_grouping_sets() {
     let sql = "SELECT c, b FROM g GROUP BY GROUPING SETS (c, b) HAVING c = 20";
     assert_eq!(rows(&mut s, sql), vec![vec![Datum::Int4(20), Datum::Null]]);
 }
+
+/// A grouping expression that `ORDER BY` names, wherever it names it, is sorted in that direction for the grouping.
+#[test]
+fn grouping_sorts_in_the_direction_order_by_asks_for() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t (a int, b int)");
+    execute(&mut s, "SET enable_hashagg = off");
+    let sql = "EXPLAIN (COSTS OFF) SELECT a, count(*) FROM t GROUP BY a ORDER BY count(*), a DESC";
+    let plan = text(rows(&mut s, sql));
+    assert!(plan.iter().any(|line| line.trim() == "Sort Key: a DESC"), "{plan:?}");
+}
