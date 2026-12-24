@@ -761,7 +761,8 @@ fn shape_result_row(
             // A single column that is, or converts by assignment to, the declared type is the result itself.
             let t = col_types.first().copied().unwrap_or(TypeId::UNKNOWN);
             if row.len() == 1 && result_type.oid != oids::RECORD {
-                if t.oid == result_type.oid || t.oid == oids::RECORD {
+                // A ROW(..) for a type of several columns is converted field by field below.
+                if t.oid == result_type.oid || (t.oid == oids::RECORD && fields.len() == 1) {
                     return Ok(row.pop().unwrap_or(Datum::Null));
                 }
                 if cx.se.env.user_cast(t.oid, result_type.oid).is_some_and(|c| c.context <= CastContext::Assignment) {
@@ -771,8 +772,8 @@ fn shape_result_row(
             }
             // A ROW(...) final column keeps its field types in its typmod: each field converts to the
             // declared field by assignment, as PG coerces a ROW to the composite it is returned as. A `record`
-            // result (OUT parameters) read in FROM is returned as it is: the scan checks its fields' types.
-            if row.len() == 1 && fields.len() != 1 && t.oid == oids::RECORD && !(as_returned && result_type.oid == oids::RECORD) {
+            // result (OUT parameters) is returned as it is: whoever reads a field checks its type.
+            if row.len() == 1 && fields.len() != 1 && t.oid == oids::RECORD && result_type.oid != oids::RECORD {
                 let shape = pgarbor_types::anon_record::field_types(&cx.se.env, t);
                 if let (Datum::Record(inner), Some(src)) = (&row[0], shape) {
                     if inner.len() == fields.len() && src.len() == fields.len() {

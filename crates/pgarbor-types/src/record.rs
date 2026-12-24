@@ -158,13 +158,21 @@ pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
         // Anonymous record (`ROW(1, 'x')`): each field prints as its type in the registered shape, else
         // as its datum's natural type; fields with neither stay unsupported.
         let shape = crate::anon_record::field_types(ctx.env, ty).filter(|fields| fields.len() == vals.len());
+        // What the value was made as comes first: a function's `record` result need not be what it declares.
+        let made = vals
+            .shape()
+            .and_then(|typmod| crate::anon_record::field_types(ctx.env, TypeId::new(oids::RECORD, typmod)))
+            .filter(|fields| fields.len() == vals.len());
         let mut parts = Vec::with_capacity(vals.len());
         for (i, v) in vals.iter().enumerate() {
             if v.is_null() {
                 parts.push(None);
                 continue;
             }
-            let declared = shape.as_ref().map(|fields| fields[i]).filter(|t| t.oid != oids::UNKNOWN);
+            let known = |fields: &Option<std::sync::Arc<[TypeId]>>| {
+                fields.as_ref().map(|fields| fields[i]).filter(|t| t.oid != oids::UNKNOWN)
+            };
+            let declared = known(&made).or_else(|| known(&shape));
             let tid = declared
                 .or_else(|| natural_type(v))
                 .or_else(|| match v {

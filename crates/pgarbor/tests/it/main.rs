@@ -444,3 +444,4 @@ mod removed_join_contradiction;
 mod session_start_beside_ddl;
 mod embed_query_after_create;
 mod typed_null_in_record;
+mod function_row_results;
