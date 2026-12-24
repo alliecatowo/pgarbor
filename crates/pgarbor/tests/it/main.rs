@@ -379,5 +379,6 @@ mod merge_virtual_source_columns;
 mod sub_selects_in_join_conditions;
 mod pulled_up_join_search;
 mod minmax_index_lookups;
+mod member_null_tests;
 mod constraint_exclusion_direct;
 mod partitionwise_computed_columns;

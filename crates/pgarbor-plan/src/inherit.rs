@@ -325,7 +325,7 @@ pub(crate) fn member_scan(st: &PlannerState, scan: &LogicalScan, parent: &TableR
         ncols: rel.columns.len() as u32,
         col_types: rel.columns.iter().map(|c| if c.dropped { TypeId::of(0) } else { c.type_id }).collect(),
     };
-    Ok(LogicalScan {
+    let mut member_scan = LogicalScan {
         rt_index: member.rt,
         source: match &scan.source {
             ScanSource::Sample { sample, .. } => ScanSource::Sample { table, sample: sample.clone() },
@@ -336,7 +336,12 @@ pub(crate) fn member_scan(st: &PlannerState, scan: &LogicalScan, parent: &TableR
         system: scan.system.clone(),
         policies: member.policies.clone(),
         reads: scan.reads.as_ref().map(|reads| member_reads(reads, &member.columns)).transpose()?,
-    })
+    };
+    // A null test that the NOT NULL constraints of this member decide (PG `apply_child_basequals`).
+    let mut quals = std::mem::take(&mut member_scan.quals);
+    crate::planner::drop_null_tests(st, &member_scan, &mut quals);
+    member_scan.quals = quals;
+    Ok(member_scan)
 }
 
 /// The members that the scan `scan` of the tree of `parent` reads.
