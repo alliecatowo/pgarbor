@@ -82,11 +82,11 @@ mod tests {
         let io = IoConfig::default();
         let session = NullSessionInfo;
         let ctx = ScanContext { env: &env, session: &session, io_config: &io };
-        let rel = UnsupportedRelation(relid::PG_STAT_BGWRITER);
-        let err = rel.scan(&ctx, &ScanRequest::all()).expect_err("pg_stat_bgwriter must not scan");
+        let rel = UnsupportedRelation(relid::PG_AIOS);
+        let err = rel.scan(&ctx, &ScanRequest::all()).expect_err("pg_aios must not scan");
         assert_eq!(err.sqlstate, SqlState::FEATURE_NOT_SUPPORTED);
-        assert!(err.message.contains("pg_catalog.pg_stat_bgwriter"), "message: {}", err.message);
-        assert!(err.message.contains("server-wide statistics are not collected"), "message: {}", err.message);
+        assert!(err.message.contains("pg_catalog.pg_aios"), "message: {}", err.message);
+        assert!(err.message.contains("asynchronous I/O is not implemented"), "message: {}", err.message);
         assert!(err.is_unimplemented());
     }
 

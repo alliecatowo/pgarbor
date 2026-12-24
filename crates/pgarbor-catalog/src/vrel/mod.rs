@@ -81,6 +81,7 @@ pub mod pg_views;
 pub mod rowbuild;
 pub mod runtime;
 pub mod stats;
+pub mod server_stats;
 pub mod unsupported;
 mod text_search;
 mod triggers;
@@ -175,6 +176,7 @@ const PRODUCERS: &[&[&dyn VirtualRelation]] = &[
     pg_views::RELATIONS,
     runtime::RELATIONS,
     stats::RELATIONS,
+    server_stats::RELATIONS,
     pg_statistic::RELATIONS,
     is_core::RELATIONS,
     is_columns::RELATIONS,

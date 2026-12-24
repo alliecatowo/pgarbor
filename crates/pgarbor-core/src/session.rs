@@ -105,6 +105,27 @@ impl Interrupts {
     }
 }
 
+/// Time spent in the states `pg_stat_database` sums, since the statistics last took it.
+#[derive(Debug, Default)]
+pub(crate) struct StateTimes {
+    since: Option<pgarbor_common::time::Instant>,
+    pub(crate) active_us: i64,
+    pub(crate) idle_in_xact_us: i64,
+}
+
+impl StateTimes {
+    /// The session leaves `state`.
+    fn left(&mut self, state: BackendState) {
+        let now = pgarbor_common::time::Instant::now();
+        let us = self.since.replace(now).map_or(0, |t| (now - t).as_micros() as i64);
+        match state {
+            BackendState::Active => self.active_us += us,
+            BackendState::IdleInTransaction | BackendState::IdleInTransactionAborted => self.idle_in_xact_us += us,
+            BackendState::Idle => {}
+        }
+    }
+}
+
 // CONTRACT
 /// `pg_stat_activity.state` values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
@@ -189,6 +210,8 @@ pub struct CopyProgress {
 /// Shared per-session state (one `Arc` held by the registry, the handle and every `Txn`).
 #[derive(Debug)]
 pub struct SessionShared {
+    /// How long the session has been in each state, for `pg_stat_database`.
+    pub(crate) state_times: Mutex<StateTimes>,
     pub id: SessionId,
     pub branch: BranchId,
     /// Branch name at attach time (refreshed by `Engine::rename_branch`; display only).
@@ -288,6 +311,7 @@ impl SessionShared {
             }),
             sequences: Mutex::new(SessionSequences::default()),
             running: Mutex::new(None),
+            state_times: Mutex::default(),
         })
     }
 
@@ -298,7 +322,11 @@ impl SessionShared {
     pub fn update_activity(&self, f: impl FnOnce(&mut Activity)) {
         let active = {
             let mut activity = self.activity.lock().unwrap_or_else(|e| e.into_inner());
+            let before = activity.state;
             f(&mut activity);
+            if before != activity.state {
+                self.state_times.lock().unwrap_or_else(|e| e.into_inner()).left(before);
+            }
             activity.state == BackendState::Active
         };
         // A statement's snapshot ends with the statement, unless a cursor still reads under it.
@@ -446,6 +474,7 @@ impl SessionRegistry {
             }),
             sequences: Mutex::new(SessionSequences::default()),
             running: Mutex::new(None),
+            state_times: Mutex::default(),
         });
         sessions.insert(id, Arc::clone(&shared));
         Ok(shared)

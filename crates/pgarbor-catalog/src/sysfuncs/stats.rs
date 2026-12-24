@@ -165,9 +165,14 @@ pub(super) fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> 
     let stats = collected(ctx)?;
     match proc.name {
         "pg_stat_clear_snapshot" => stats.clear_snapshot(),
-        "pg_stat_reset" => stats.reset(),
-        "pg_stat_reset_single_table_counters" => stats.reset_one(false, oid_arg(args)?),
-        "pg_stat_reset_single_function_counters" => stats.reset_one(true, oid_arg(args)?),
+        "pg_stat_reset" => {
+            stats.reset();
+            stats.server().reset_database(stats.scope(), true);
+        }
+        "pg_stat_reset_single_table_counters" | "pg_stat_reset_single_function_counters" => {
+            stats.reset_one(proc.name == "pg_stat_reset_single_function_counters", oid_arg(args)?);
+            stats.server().reset_database(stats.scope(), false);
+        }
         "pg_stat_get_snapshot_timestamp" => return Ok(time(stats.snapshot_time())),
         name => {
             let oid = oid_arg(args)?;

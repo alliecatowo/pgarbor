@@ -309,6 +309,12 @@ impl Engine {
             return Err(error::database_not_in_branch(req.database_oid, &rec.name));
         }
         let shared = self.sessions.register(rec.id, &rec.name, req, self.options.max_sessions, now_unix_ms())?;
+        if !req.internal {
+            // The counts of a session are those of its database on its branch.
+            pgarbor_common::relstats::TxnStats::new(Arc::clone(&self.stats), (rec.id, req.database_oid))
+                .server()
+                .session_started((rec.id, req.database_oid), shared.id.0);
+        }
         let handle = SessionHandle { engine: Arc::clone(self), shared };
         // Registration waits out a drop of the database: look again (PG `InitPostgres`). Dropping
         // the handle unregisters the session.

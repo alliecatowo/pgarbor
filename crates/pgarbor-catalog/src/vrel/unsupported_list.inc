@@ -11,14 +11,6 @@ pub static UNSUPPORTED_RELATIONS: &[UnsupportedRelation] = &[
     UnsupportedRelation(relid::PG_CONFIG),
     UnsupportedRelation(relid::PG_SHMEM_ALLOCATIONS),
     UnsupportedRelation(relid::PG_SHMEM_ALLOCATIONS_NUMA),
-    UnsupportedRelation(relid::PG_STAT_ARCHIVER),
-    UnsupportedRelation(relid::PG_STAT_BGWRITER),
-    UnsupportedRelation(relid::PG_STAT_CHECKPOINTER),
-    UnsupportedRelation(relid::PG_STAT_DATABASE),
-    UnsupportedRelation(relid::PG_STAT_DATABASE_CONFLICTS),
-    UnsupportedRelation(relid::PG_STAT_IO),
-    UnsupportedRelation(relid::PG_STAT_SLRU),
-    UnsupportedRelation(relid::PG_STAT_WAL),
     UnsupportedRelation(relid::PG_WAIT_EVENTS),
 ];
 
@@ -33,13 +25,5 @@ pub static UNSUPPORTED_REASONS: &[(Oid, &str, &str)] = &[
     (relid::PG_CONFIG, "pg_catalog.pg_config", "build configuration is not exposed"),
     (relid::PG_SHMEM_ALLOCATIONS, "pg_catalog.pg_shmem_allocations", "shared memory is not used"),
     (relid::PG_SHMEM_ALLOCATIONS_NUMA, "pg_catalog.pg_shmem_allocations_numa", "shared memory is not used"),
-    (relid::PG_STAT_ARCHIVER, "pg_catalog.pg_stat_archiver", "server-wide statistics are not collected"),
-    (relid::PG_STAT_BGWRITER, "pg_catalog.pg_stat_bgwriter", "server-wide statistics are not collected"),
-    (relid::PG_STAT_CHECKPOINTER, "pg_catalog.pg_stat_checkpointer", "server-wide statistics are not collected"),
-    (relid::PG_STAT_DATABASE, "pg_catalog.pg_stat_database", "per-database statistics are not collected"),
-    (relid::PG_STAT_DATABASE_CONFLICTS, "pg_catalog.pg_stat_database_conflicts", "per-database statistics are not collected"),
-    (relid::PG_STAT_IO, "pg_catalog.pg_stat_io", "I/O statistics are not collected"),
-    (relid::PG_STAT_SLRU, "pg_catalog.pg_stat_slru", "SLRU statistics are not collected"),
-    (relid::PG_STAT_WAL, "pg_catalog.pg_stat_wal", "WAL statistics are not collected"),
     (relid::PG_WAIT_EVENTS, "pg_catalog.pg_wait_events", "wait event catalog is not materialized"),
 ];

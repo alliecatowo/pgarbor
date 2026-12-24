@@ -391,6 +391,9 @@ impl Txn {
         let now = now_unix_us();
         let read_only = opts.read_only || engine.is_read_only();
         let stats = pgarbor_common::relstats::TxnStats::new(Arc::clone(&engine.stats), (session.branch, session.database_oid));
+        if !session.internal {
+            stats.set_backend(session.id.0);
+        }
         Ok(Txn {
             stats,
             engine,
@@ -1354,10 +1357,25 @@ impl Txn {
         res
     }
 
+    /// Hand the time the session spent working and idle in transaction to its database.
+    pub(crate) fn flush_state_times(&self) {
+        let (active, idle) = {
+            let mut times = self.session.state_times.lock().unwrap_or_else(|e| e.into_inner());
+            (std::mem::take(&mut times.active_us), std::mem::take(&mut times.idle_in_xact_us))
+        };
+        if active != 0 || idle != 0 {
+            self.stats.server().update_database(self.stats.scope(), |db| {
+                db.active_us += active;
+                db.idle_in_xact_us += idle;
+            });
+        }
+    }
+
     /// Discard the overlay and release all transaction-scope locks (`locks.release_txn`).
     /// Idempotent; sets `finished = true`. Used by rollback, commit (after durability) and Drop.
     pub fn release_all(&mut self) -> Result<()> {
         // A commit has flushed its counts already: these are those of a transaction that did not commit.
+        self.flush_state_times();
         self.stats.finish(false);
         self.finish_versions(None);
         self.overlay.clear();
