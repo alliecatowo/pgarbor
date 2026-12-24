@@ -24,6 +24,7 @@ mod view_join_alias;
 mod row_unknown;
 mod view_record_fields;
 mod shell_return_types;
+mod returned_values;
 mod view_sql_syntax;
 mod sqljson;
 mod shell_base_io;
