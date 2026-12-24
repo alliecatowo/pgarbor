@@ -145,6 +145,11 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
         return Err(error);
     }
     shared.registry.set_session(conn_id, session.cancel_token(), &options.user);
+    if let Err(error) = io.writer.end_on_terminate(session.cancel_token()) {
+        session.close();
+        io.shutdown();
+        return Err(error.into());
+    }
 
     let shared_io = std::rc::Rc::new(std::cell::RefCell::new(io));
     let copy_handle = crate::copy::install(&mut session, &shared_io, shared.config.idle_poll);

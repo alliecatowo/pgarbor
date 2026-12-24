@@ -266,3 +266,26 @@ fn listener_stays_on_its_branch_through_rename_and_name_reuse() {
     assert!(connect().is_err(), "a deleted branch must not be replaced by its name's new owner");
     server.shutdown().expect("shutdown");
 }
+
+/// PostgreSQL 18.6 ends a backend that `pg_terminate_backend` signals while its client does not read,
+/// and with it the locks of the running statement (`ProcessClientWriteInterrupt`).
+#[test]
+fn terminate_ends_a_statement_blocked_on_a_client_that_does_not_read() {
+    let (server, addr) = server();
+    let mut admin = WireClient::connect_tcp(addr, "postgres", "postgres", None).expect("connect");
+    let made = admin.simple_query("create table bb as select repeat('x', 200) v from generate_series(1, 100000)");
+    assert!(made.expect("create").error.is_none());
+    let mut stuck = WireClient::connect_tcp(addr, "postgres", "postgres", None).expect("connect");
+    let (pid, _) = stuck.backend_key().expect("backend key");
+    let sql = b"select * from bb for update\0";
+    let mut query = vec![b'Q'];
+    query.extend((sql.len() as u32 + 4).to_be_bytes());
+    query.extend(sql);
+    stuck.send_raw(&query).expect("send");
+    std::thread::sleep(Duration::from_secs(2));
+    let killed = admin.simple_query(&format!("select pg_terminate_backend({pid})")).expect("terminate");
+    assert!(killed.error.is_none());
+    let altered = admin.simple_query("set lock_timeout = '20s'; alter table bb add column n int").expect("alter");
+    assert_eq!(altered.error.as_ref().map(|error| error.sqlstate()), None);
+    server.shutdown().expect("shutdown");
+}
