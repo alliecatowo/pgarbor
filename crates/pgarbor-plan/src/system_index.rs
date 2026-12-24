@@ -5,7 +5,10 @@
 use pgarbor_catalog::builtin::{self, relid, system_statistics};
 use pgarbor_catalog::env::CatalogEnv;
 use pgarbor_catalog::model::Index;
-use pgarbor_common::{Oid, FIRST_NORMAL_OID};
+use pgarbor_common::{Oid, PgError, Result, FIRST_NORMAL_OID};
+use pgarbor_sql::ir::{BoundExpr, ExprKind};
+
+use pgarbor_types::catalog_data::Volatility;
 
 use crate::context::PlannerState;
 use crate::logical::LogicalScan;
@@ -27,14 +30,35 @@ pub(crate) fn scans_by_index(scan: &LogicalScan, table: &TableRef) -> bool {
 }
 
 /// The conjunction of `conditions`.
-pub fn all_of(conditions: Vec<pgarbor_sql::ir::BoundExpr>) -> Option<pgarbor_sql::ir::BoundExpr> {
+pub fn all_of(conditions: Vec<BoundExpr>) -> Option<BoundExpr> {
     crate::simplify::make_and(conditions)
 }
 
 /// The equalities that the producer of a catalog's rows may look up ([`crate::plan::VirtualScan`]'s
-/// `eq_filters`), from the conditions of an index or bitmap scan.
-pub fn equality_hints(env: &CatalogEnv, conditions: &[pgarbor_sql::ir::BoundExpr]) -> Vec<(i16, pgarbor_sql::ir::BoundExpr)> {
-    crate::index::catalog_equalities(env, conditions)
+/// `eq_filters`), from the conditions of an index or bitmap scan. A plan's conditions read the columns
+/// of the scanned row by their position ([`ExprKind::InputRef`]); the other side may be what a nested
+/// loop gives from its outer row ([`ExprKind::OuterRef`]), so it is evaluated at each scan.
+pub fn equality_hints(conditions: &[BoundExpr]) -> Vec<(i16, BoundExpr)> {
+    conditions.iter().filter_map(equality_hint).collect()
+}
+
+/// `column = value` with the column's own type, where `value` is the same for every row.
+fn equality_hint(condition: &BoundExpr) -> Option<(i16, BoundExpr)> {
+    let ExprKind::Op(o) = &condition.kind else { return None };
+    if o.op.name != "=" || o.op.op >= FIRST_NORMAL_OID {
+        return None;
+    }
+    let [left, right] = o.args.as_slice() else { return None };
+    let (at, key, value) = match (&left.kind, &right.kind) {
+        (ExprKind::InputRef(at), _) => (*at, left, right),
+        (_, ExprKind::InputRef(at)) => (*at, right, left),
+        _ => return None,
+    };
+    let per_row = value.any(&mut |n| matches!(n.kind, ExprKind::InputRef(_) | ExprKind::Column(_) | ExprKind::SubPlan(_) | ExprKind::SubLink(_)));
+    if per_row || value.volatility() == Volatility::Volatile || value.ty.oid != key.ty.oid || value.is_null_const() {
+        return None;
+    }
+    Some((i16::try_from(at + 1).ok()?, value.clone()))
 }
 
 /// The indexes of `table`, of the user's or of a system catalog.
@@ -61,7 +85,7 @@ fn added_rows(env: &CatalogEnv, table: Oid) -> f64 {
     let added = match table {
         relid::PG_CLASS => relations + indexes,
         // Six system columns besides the user's.
-        relid::PG_ATTRIBUTE => data.relations.values().map(|r| r.columns.len() + 6).sum::<usize>() + indexes,
+        relid::PG_ATTRIBUTE => env.snapshot().user_columns() + 6 * relations + indexes,
         // The row type and its array type.
         relid::PG_TYPE => 2 * relations,
         relid::PG_INDEX => indexes,
@@ -70,4 +94,31 @@ fn added_rows(env: &CatalogEnv, table: Oid) -> f64 {
         _ => 0,
     };
     added as f64
+}
+
+#[cfg(test)]
+mod tests {
+    use pgarbor_types::catalog_data::operators_named;
+    use pgarbor_types::{oids, Datum, TypeId};
+
+    use super::*;
+
+    fn op(name: &str, left: BoundExpr, right: BoundExpr) -> BoundExpr {
+        let found = operators_named(name).find(|o| o.left == oids::INT4 && o.right == oids::INT4).expect("int4 operator");
+        let op = pgarbor_sql::ir::OpRef { op: found.oid, proc: found.proc, name: name.into(), volatility: Volatility::Immutable, strict: true, collation: 0 };
+        BoundExpr::new(ExprKind::Op(Box::new(pgarbor_sql::ir::OpExpr { op, args: vec![left, right] })), TypeId::BOOL)
+    }
+
+    /// Index and bitmap scans of a catalog must not build every row for each lookup: every
+    /// `column = value` condition of the plan is looked up, whichever key column of the index it is,
+    /// and also when a nested loop gives the value.
+    #[test]
+    fn catalog_scans_look_up_each_equality() {
+        let col = |at| BoundExpr::new(ExprKind::InputRef(at), TypeId::INT4);
+        let int4 = |v| BoundExpr::constant(Datum::Int4(v), TypeId::INT4);
+        let outer = BoundExpr::new(ExprKind::OuterRef(pgarbor_sql::ir::OuterRef { levels_up: 0, index: 0 }), TypeId::INT4);
+        let conditions = [op("=", col(2), int4(7)), op("<", col(1), int4(9)), op("=", int4(5), col(0)), op("=", col(3), outer.clone()), op("=", col(4), col(5))];
+        assert_eq!(equality_hints(&conditions), [(3, int4(7)), (1, int4(5)), (4, outer)]);
+        assert!(equality_hints(&[]).is_empty());
+    }
 }
