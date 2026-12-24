@@ -1047,7 +1047,7 @@ fn dch_to_char(nodes: &[Node], is_interval: bool, tm: &TmToChar) -> Result<Strin
                 } else if is_interval {
                     interval_iso_date(tm.year, tm.mon, tm.mday).2
                 } else {
-                    calendar::date2isoyearday(tm.year, tm.mon, tm.mday)?
+                    calendar::iso_fields(tm.year, tm.mon, tm.mday).2 as i32
                 };
                 out.push_str(&apply_th(sfx, zpad(i64::from(v), if fm { 0 } else { 3 }))?);
             }
@@ -3303,7 +3303,7 @@ fn num_processor_from_char(nodes: &[Node], num: &mut NumDesc, input: &[u8]) -> R
 // Number to_char / to_number SQL functions
 // ---------------------------------------------------------------------------------------------
 
-/// C `%.{prec}f` of a double (glibc spelling of the non-finite values).
+/// PG's own `%.{prec}f` of a double (`src/port/snprintf.c` spells the non-finite values).
 fn c_fixed(v: f64, prec: usize) -> String {
     // PostgreSQL's own printf spells these out, which decides whether they fit the picture.
     if v.is_nan() {

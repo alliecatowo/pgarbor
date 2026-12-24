@@ -48,11 +48,11 @@ struct StepFailure {
     notices: Vec<PgError>,
 }
 
-/// Wall-clock time in unix milliseconds for `pg_stat_activity` (0 if the clock is before 1970).
-fn now_unix_ms() -> u64 {
+/// Wall-clock time in unix microseconds for `pg_stat_activity` (0 if the clock is before 1970).
+fn now_unix_us() -> u64 {
     pgarbor_common::time::SystemTime::now()
         .duration_since(pgarbor_common::time::UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .map(|d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX))
         .unwrap_or(0)
 }
 
@@ -169,6 +169,9 @@ impl Session {
         check_output: &mut impl FnMut(&Session, &StatementOutput) -> Result<()>,
         emit: &mut impl FnMut(&Session, StatementOutput) -> Result<()>,
     ) -> SimpleQueryOutput {
+        // A Query message destroys the unnamed prepared statement (PG `drop_unnamed_stmt`). The unnamed
+        // portal is replaced only by a statement that runs (`CreatePortal("")`), not by an empty string.
+        let _replaced = self.prepared.remove("");
         let text = self.database_text(sql);
         let started = self.set_activity(BackendState::Active, Some(text.as_deref().unwrap_or(sql)));
         let mut out = SimpleQueryOutput {
@@ -210,6 +213,8 @@ impl Session {
             }
             // Step 4: one implicit block when the string has several statements.
             Ok(statements) => {
+                // The first statement creates the unnamed portal, silently dropping an earlier one.
+                let _replaced_portal = self.portals.remove("");
                 let implicit = statements.len() > 1;
                 let count = statements.len();
                 for (index, raw) in statements.iter().enumerate() {
@@ -259,7 +264,7 @@ impl Session {
         // PostgreSQL: a transaction begun by a Query message starts when the message arrived, so
         // `now()` and `statement_timestamp()` agree there.
         if begins {
-            self.handle.shared().update_activity(|a| a.xact_start_ms = Some(started));
+            self.handle.shared().update_activity(|a| a.xact_start_us = Some(started));
         }
         // 4c: every statement of the string starts (or continues) the implicit block.
         if implicit {
@@ -335,13 +340,13 @@ impl Session {
 
     /// Update the `pg_stat_activity` row of this session (state, and the query text when given).
     fn set_activity(&self, state: BackendState, query: Option<&str>) -> u64 {
-        let now = now_unix_ms();
+        let now = now_unix_us();
         self.handle.shared().update_activity(|a| {
             a.state = state;
-            a.state_change_ms = now;
+            a.state_change_ms = now / 1000;
             if let Some(text) = query {
                 a.query = text.to_string();
-                a.query_start_ms = Some(now);
+                a.query_start_us = Some(now);
             }
         });
         now
@@ -567,7 +572,7 @@ mod tests {
 
     #[test]
     fn clock_is_after_2020() {
-        assert!(now_unix_ms() > 1_577_836_800_000);
+        assert!(now_unix_us() > 1_577_836_800_000_000);
     }
 
     #[test]
@@ -579,6 +584,19 @@ mod tests {
         assert_eq!(out.statements.len(), 1);
         assert_eq!(out.statements[0].result, StatementResult::Empty);
         assert_eq!(out.status, TxnStatus::Idle);
+    }
+
+    #[test]
+    fn empty_query_keeps_the_unnamed_portal() {
+        // PG exec_simple_query: only a statement that runs creates (and replaces) the unnamed portal.
+        let db = Database::in_memory().unwrap();
+        let mut s = db.session("main", SessionOptions::default()).unwrap();
+        assert!(s.simple_query_raw("BEGIN").error.is_none());
+        s.parse("", "select 42", &[]).unwrap();
+        s.bind("", "", &[], &[], &[]).unwrap();
+        assert!(s.simple_query_raw("  -- nothing\n").error.is_none());
+        let out = s.execute("", 0).unwrap();
+        assert_eq!(out.rows, vec![vec![Some(b"42".to_vec())]]);
     }
 
     #[test]

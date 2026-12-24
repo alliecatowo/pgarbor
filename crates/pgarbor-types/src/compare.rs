@@ -82,6 +82,8 @@ enum Kind {
     Interval,
     Json,
     Jsonb,
+    /// Has `=` and a hash function but no ordering.
+    AclItem,
     /// oid, reg*, xid, cid (unsigned 32-bit).
     Oid,
     Char,
@@ -127,6 +129,7 @@ impl Kind {
             Kind::Json => "Json",
             Kind::Jsonb => "Jsonb",
             Kind::Oid => "Oid",
+            Kind::AclItem => "aclitem",
             Kind::Char => "Char",
             Kind::Array(_) => "Array",
             Kind::Composite(_) | Kind::Record | Kind::Row(_) => "Record",
@@ -195,6 +198,7 @@ fn classify(env: &dyn TypeEnv, oid: Oid) -> Result<Kind> {
         oids::INTERVAL => Kind::Interval,
         oids::JSON => Kind::Json,
         oids::JSONB => Kind::Jsonb,
+        oids::ACLITEM => Kind::AclItem,
         oids::OID
         | oids::REGPROC
         | oids::REGPROCEDURE
@@ -325,6 +329,10 @@ fn cmp_kind(env: &dyn TypeEnv, kind: &Kind, a: &Datum, b: &Datum, eq: bool) -> R
         Kind::Json => return Err(json_err(eq)),
         Kind::Unsupported(name) => return Err(unsupported_err(name)),
         Kind::Unknown => return Err(unknown_err(eq)),
+        Kind::AclItem if !eq => {
+            let msg = "could not identify a comparison function for type aclitem";
+            return Err(PgError::new(SqlState::UNDEFINED_FUNCTION, msg));
+        }
         Kind::Extension(order) => {
             return match (a, b) {
                 (Datum::Text(x), Datum::Text(y)) if eq => order.compare_equality(env, x, y),
@@ -853,7 +861,7 @@ pub fn hash_datum(env: &dyn TypeEnv, ty: TypeId, d: &Datum, state: &mut dyn Hash
 
 fn kind_orderable(env: &dyn TypeEnv, kind: &Kind) -> Result<bool> {
     Ok(match kind {
-        Kind::Json | Kind::Unsupported(_) => false,
+        Kind::Json | Kind::AclItem | Kind::Unsupported(_) => false,
         Kind::Array(k) => kind_orderable(env, k)?,
         Kind::Composite(oid) => {
             let fields = env
@@ -913,6 +921,16 @@ pub fn has_total_order(env: &dyn TypeEnv, ty: TypeId) -> Result<bool> {
 /// for which PostgreSQL has no hash operator class: a NaN coordinate equals every number.
 pub fn has_equality_key(env: &dyn TypeEnv, ty: TypeId) -> Result<bool> {
     kind_has_keys(env, &kind_of(env, ty)?, true, &mut HashSet::new())
+}
+
+/// Whether `ty` has equality and hashing but no ordering (`aclitem` and arrays of it), so that it
+/// can only be grouped by hashing.
+pub fn is_hash_only(env: &dyn TypeEnv, ty: TypeId) -> Result<bool> {
+    let mut kind = kind_of(env, ty)?;
+    while let Kind::Array(elem) = kind {
+        kind = *elem;
+    }
+    Ok(matches!(kind, Kind::AclItem))
 }
 
 /// `opaque` is the answer for a kind that does not tell what it holds. `seen` holds the composite types

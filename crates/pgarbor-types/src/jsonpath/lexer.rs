@@ -25,7 +25,7 @@ pub(super) fn syntax(msg: impl Into<String>) -> PgError {
     PgError::new(SqlState::SYNTAX_ERROR, msg)
 }
 
-fn near(msg: &str, text: &str) -> PgError {
+pub(super) fn near(msg: &str, text: &str) -> PgError {
     if text.is_empty() {
         syntax(format!("{msg} at end of jsonpath input"))
     } else {

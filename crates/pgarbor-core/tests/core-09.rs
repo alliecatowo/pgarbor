@@ -29,8 +29,8 @@ fn sess(id: i32) -> Arc<SessionShared> {
         activity: Mutex::new(Activity {
             state: BackendState::Idle,
             query: String::new(),
-            query_start_ms: None,
-            xact_start_ms: None,
+            query_start_us: None,
+            xact_start_us: None,
             state_change_ms: 0,
             backend_xid: None,
             xid_commit_seq: None,

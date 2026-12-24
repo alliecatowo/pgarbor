@@ -187,6 +187,12 @@ pub fn element_type_of(env: &dyn TypeEnv, oid: Oid) -> Option<Oid> {
     env.type_info(oid).filter(|t| t.is_array()).map(|t| t.elem)
 }
 
+/// True if `ARRAY[]` over values of `oid` builds a further dimension (PG `transformArrayExpr`):
+/// every array type except `int2vector` and `oidvector`, which it treats as scalars.
+pub fn stacks_in_array_constructor(env: &dyn TypeEnv, oid: Oid) -> bool {
+    oid != oids::INT2VECTOR && oid != oids::OIDVECTOR && is_array_type(env, oid)
+}
+
 /// True if a value of type `oid` can hold a domain value: the type is a domain, or an array, range,
 /// multirange or composite type with such a type among its element, subtype or (non-dropped) field
 /// types, at any depth.

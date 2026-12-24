@@ -47,15 +47,11 @@ use pgarbor_common::{stack, Oid, PgError, Result, SqlState};
 
 use crate::portal::PortalState;
 use crate::prepared::PreparedStatement;
+use crate::prepared::missing_statement;
 use crate::run_stmt::ParamValues;
 use crate::session::Session;
 use crate::txn_block::{allowed_in_failed_block, BlockState};
 use crate::types::{ColumnInfo, Datum, FormatCode, PortalOutput, StatementDescription, TxnStatus, TypeId};
-
-/// `prepared statement "x" does not exist` (26000).
-fn no_statement(name: &str) -> PgError {
-    PgError::new(SqlState::INVALID_SQL_STATEMENT_NAME, format!("prepared statement \"{name}\" does not exist"))
-}
 
 /// `portal "x" does not exist` (34000).
 fn no_portal(name: &str) -> PgError {
@@ -126,7 +122,7 @@ impl Session {
 
     /// The prepared statement `name` as stored (no revalidation), or 26000.
     fn statement_ref(&self, name: &str) -> Result<&PreparedStatement> {
-        self.prepared.get(name).ok_or_else(|| no_statement(name))
+        self.prepared.get(name).ok_or_else(|| missing_statement(name))
     }
 
     /// PG `exec_describe_*_message`: a failed block cannot describe a result set.
@@ -138,7 +134,7 @@ impl Session {
     }
 
     /// Bind message body (module docs, "Bind").
-    fn bind_message(
+    pub(crate) fn bind_message(
         &mut self,
         portal: &str,
         statement: &str,
@@ -169,7 +165,10 @@ impl Session {
         let mut values: Vec<Datum> = Vec::with_capacity(params.len());
         for (index, (ty, bytes)) in ps.param_types.iter().zip(params.iter()).enumerate() {
             let format = param_format(param_formats, index);
-            let value = self.decode_param(*ty, bytes.as_deref(), format).map_err(|error| {
+            let value = self.decode_param(*ty, bytes.as_deref(), format).map_err(|mut error| {
+                if pgarbor_types::io::is_unread_binary(&error) {
+                    error.message = format!("incorrect binary data format in bind parameter {}", index + 1);
+                }
                 let text = bytes.as_deref().filter(|_| format == FormatCode::Text);
                 self.parameter_context(error, portal, index, text)
             })?;
@@ -483,6 +482,23 @@ mod tests {
         assert_eq!(out.rows, vec![vec![Some(b"42".to_vec())]]);
         assert_eq!(s.sync().unwrap(), TxnStatus::Idle);
         assert!(!s.in_error_state());
+    }
+
+    #[test]
+    fn zero_move_on_a_row_reports_it_without_moving() {
+        // PG PerformPortalFetch: `MOVE FORWARD 0` on a NO SCROLL cursor sitting on a row gives MOVE 1.
+        let db = Database::in_memory().unwrap();
+        let mut s = db.session("main", SessionOptions::default()).unwrap();
+        assert!(s.simple_query_raw("BEGIN").error.is_none());
+        s.parse("s", "SELECT g FROM generate_series(1, 3) g", &[]).unwrap();
+        s.bind("p", "s", &[], &[], &[]).unwrap();
+        let first = s.execute("p", 1).unwrap();
+        assert_eq!(first.rows, vec![vec![Some(b"1".to_vec())]]);
+        let moved = s.simple_query_raw("MOVE FORWARD 0 FROM p");
+        assert!(moved.error.is_none(), "{:?}", moved.error.as_ref().map(|e| e.message.clone()));
+        assert_eq!(moved.statements[0].result.tag(), "MOVE 1");
+        let rest = s.execute("p", 0).unwrap();
+        assert_eq!(rest.rows, vec![vec![Some(b"2".to_vec())], vec![Some(b"3".to_vec())]]);
     }
 
     #[test]

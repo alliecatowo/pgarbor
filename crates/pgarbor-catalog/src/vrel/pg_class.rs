@@ -26,7 +26,7 @@
 //! | relpages / reltuples | tables, matviews: 0 / -1.0; indexes: 1 / 0.0 (partitioned: 0 / 0.0); sequences: 1 / 1.0; views, composite: 0 / -1.0 (`Float4`) |
 //! | relallvisible, relallfrozen | 0 |
 //! | reltoastrelid | the catalog-only TOAST table (`Relation::toast`); 0 for temporary tables and system catalogs, where PG has one |
-//! | relhasindex | `!snapshot.indexes_of(oid).is_empty()` for tables (partitioned too) and matviews; false otherwise (system tables: false - system indexes are not linked to tables here) |
+//! | relhasindex | `!snapshot.indexes_of(oid).is_empty()` for tables (partitioned too) and matviews; false otherwise. System catalogs: `system_objects::has_index` |
 //! | relisshared | true only for the shared catalogs `pg_authid, pg_auth_members, pg_database, pg_tablespace, pg_shdepend, pg_shdescription, pg_db_role_setting, pg_replication_origin, pg_subscription, pg_parameter_acl, pg_shseclabel` and their indexes (not detectable: false) |
 //! | relpersistence | `Persistence::as_char`; system 'p' |
 //! | relkind | `RelKind::as_char` (r i S v m c f p I t) |
@@ -439,7 +439,13 @@ fn system_class_cols(r: &SystemRel) -> ClassCols {
     c.relhasrules = r.kind == b'v';
     // Only the shared catalogs themselves are flagged; their indexes are not detectable (false).
     c.relisshared = r.kind == b'r' && SHARED_CATALOGS.contains(&r.oid);
-    c.relreplident = if r.kind == b'r' { b'd' } else { b'n' };
+    // Only the information_schema tables have the default replica identity.
+    c.relreplident = if r.kind == b'r' && r.namespace != 11 { b'd' } else { b'n' };
+    c.relhasindex = crate::system_objects::has_index(r.oid);
+    // pg_stats, pg_stats_ext and pg_stats_ext_exprs.
+    if matches!(r.oid, 12053 | 12058 | 12063) {
+        c.reloptions = d::text_array(&["security_barrier=true".to_string()]);
+    }
     if r.kind == b'r' {
         c.relfrozenxid = FIRST_NORMAL_XID;
         c.relminmxid = FIRST_MULTIXACT_ID;
@@ -642,6 +648,12 @@ fn pg_rewrite_rows(ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
             let qual = r.qual.clone().unwrap_or_else(|| "<>".to_string());
             rules.push((r.oid, r.name.clone(), rel.oid, r.event, r.enabled, r.instead, qual, r.actions.join("; ")));
         }
+    }
+    for r in crate::system_objects::SYSTEM_RULES {
+        // The stored trees are not reproduced; `pg_get_ruledef` has the definitions.
+        let qual = if r.instead { "<>" } else { "(new.name = old.name)" };
+        let action = if r.instead { "" } else { "SELECT set_config(old.name, new.setting, false)" };
+        rules.push((r.oid, r.name.to_string(), r.relation, b'2', b'O', r.instead, qual.to_string(), action.to_string()));
     }
     rules.sort_by_key(|r| r.0);
     let mut rows = Vec::new();

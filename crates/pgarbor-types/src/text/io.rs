@@ -116,10 +116,8 @@ pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
 #[allow(unused_variables)]
 pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
     if ty.oid == oids::CHAR {
-        return match buf {
-            [b] => Ok(Datum::Char(*b)),
-            _ => Err(invalid_binary("")),
-        };
+        let [b] = crate::io::bytes::<1>(buf)?;
+        return Ok(Datum::Char(b));
     }
     let s = &*from_client(buf, ctx.config.client_encoding, ctx.env.database_text().encoding)?;
     match ty.oid {
@@ -299,7 +297,7 @@ mod tests {
         assert_eq!(output(&c, TypeId::CHAR, &Datum::Char(0)).unwrap(), "");
         assert_eq!(output(&c, TypeId::CHAR, &Datum::Char(b'z')).unwrap(), "z");
         assert_eq!(recv(&c, TypeId::CHAR, &[7]).unwrap(), Datum::Char(7));
-        assert_eq!(recv(&c, TypeId::CHAR, &[]).unwrap_err().sqlstate, SqlState::INVALID_BINARY_REPRESENTATION);
+        assert_eq!(recv(&c, TypeId::CHAR, &[]).unwrap_err().sqlstate, SqlState::PROTOCOL_VIOLATION);
         assert_eq!(send(&c, TypeId::CHAR, &Datum::Char(200)).unwrap(), vec![200]);
     }
 

@@ -31,11 +31,10 @@
 //!   domains via `_pg_truetypid` — callers pass the true type already).
 use crate::array::Array;
 use crate::catalog_data::BuiltinProc;
-use crate::context::{FuncCtx, TimeZoneSetting};
+use crate::context::{FuncCtx, RegKind, TimeZoneSetting};
 use crate::datum::{type_mismatch, Datum};
 use crate::func::FuncImpl;
 use crate::names;
-use crate::context::RegKind;
 use crate::scalar::oid_types::reg_numeric_input;
 use crate::numeric::arith;
 use crate::numeric::io as numeric_io;

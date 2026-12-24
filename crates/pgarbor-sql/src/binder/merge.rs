@@ -203,6 +203,13 @@ fn bind_merge_in_scope(b: &mut Binder, m: &Merge) -> Result<BoundMerge> {
         Some(OutputClause::Returning { select_items, .. }) => {
             let level = b.scopes.len().saturating_sub(1);
             b.scratch.insert(MERGE_ACTION_KEY, format!("{level}:{action_rt}"));
+            // PG puts the source in the namespace before the target, which `*` shows.
+            let level = b.scopes.len().saturating_sub(1);
+            let namespace = &mut b.scopes[level].namespace;
+            if let Some(i) = namespace.iter().position(|item| item.rt_index == Some(target_rt)) {
+                let item = namespace.remove(i);
+                namespace.push(item);
+            }
             let r = bind_returning(b, Some(select_items.as_slice()), target_rt);
             b.scratch.remove(MERGE_ACTION_KEY);
             r?

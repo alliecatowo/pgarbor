@@ -101,6 +101,8 @@ pub enum Backend {
     CloseComplete,
     ParameterDescription(Vec<u32>),
     NoData,
+    /// `V`: the result of a fast-path function call; `None` is SQL NULL.
+    FunctionCallResponse(Option<Vec<u8>>),
     PortalSuspended,
     CopyInResponse(CopyResponse),
     CopyOutResponse(CopyResponse),
@@ -135,6 +137,7 @@ impl Backend {
             Backend::CloseComplete => B_CLOSE_COMPLETE,
             Backend::ParameterDescription(_) => B_PARAMETER_DESCRIPTION,
             Backend::NoData => B_NO_DATA,
+            Backend::FunctionCallResponse(_) => b'V',
             Backend::PortalSuspended => B_PORTAL_SUSPENDED,
             Backend::CopyInResponse(_) => B_COPY_IN_RESPONSE,
             Backend::CopyOutResponse(_) => B_COPY_OUT_RESPONSE,
@@ -169,6 +172,7 @@ impl Backend {
             Backend::CloseComplete => "CloseComplete",
             Backend::ParameterDescription(_) => "ParameterDescription",
             Backend::NoData => "NoData",
+            Backend::FunctionCallResponse(_) => "FunctionCallResponse",
             Backend::PortalSuspended => "PortalSuspended",
             Backend::CopyInResponse(_) => "CopyInResponse",
             Backend::CopyOutResponse(_) => "CopyOutResponse",
@@ -310,6 +314,14 @@ pub fn encode_backend(msg: &Backend, codec: TextCodec, out: &mut Vec<u8>) -> Res
                     }
                 }
             }
+            Backend::FunctionCallResponse(value) => match value {
+                Some(bytes) => {
+                    let length = i32::try_from(bytes.len()).map_err(|_| limit("value too long for wire format"))?;
+                    w.put_i32(length);
+                    w.put_bytes(bytes);
+                }
+                None => w.put_i32(-1),
+            },
             Backend::CommandComplete { tag } => w.put_text(codec, tag)?,
             Backend::EmptyQueryResponse
             | Backend::ParseComplete

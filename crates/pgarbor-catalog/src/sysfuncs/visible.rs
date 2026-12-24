@@ -90,9 +90,13 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
             };
             Ok(visible.map_or(Datum::Null, Datum::Bool))
         }
-        "pg_conversion_is_visible"
-        | "pg_ts_parser_is_visible"
-        | "pg_ts_template_is_visible" => Ok(Datum::Null),
+        "pg_conversion_is_visible" => Ok(Datum::Null),
+        // Parsers and templates cannot be created, so the built-in ones in `pg_catalog`, which every
+        // search path reaches first, are all there are.
+        "pg_ts_parser_is_visible" => Ok(oid_arg(args, 0)?.filter(|o| *o == 3722).map_or(Datum::Null, |_| Datum::Bool(true))),
+        "pg_ts_template_is_visible" => Ok(oid_arg(args, 0)?
+            .filter(|o| matches!(o, 3727 | 3730 | 3733 | 3742 | 13234))
+            .map_or(Datum::Null, |_| Datum::Bool(true))),
         "to_regclass" => soft_reg(ctx, RegKind::Class, args),
         "to_regproc" => soft_reg(ctx, RegKind::Proc, args),
         "to_regprocedure" => soft_reg(ctx, RegKind::Procedure, args),
@@ -347,6 +351,16 @@ mod tests {
 
     fn text(s: &str) -> Datum {
         Datum::Text(s.to_string())
+    }
+
+    #[test]
+    fn to_reg_functions_take_numeric_oids_and_dash() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        assert_eq!(call_named(&env, "to_regclass", &[text("1259")])?, Datum::Oid(1259));
+        assert_eq!(call_named(&env, "to_regclass", &[text("-")])?, Datum::Oid(0));
+        assert_eq!(call_named(&env, "to_regclass", &[text("99999999999")])?, Datum::Null);
+        assert_eq!(call_named(&env, "to_regoper", &[text("5")])?, Datum::Oid(5));
+        Ok(())
     }
 
     #[test]
