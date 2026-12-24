@@ -38,7 +38,7 @@
 //! retries with a new snapshot if one of them committed with a conflict out to a transaction the
 //! snapshot sees (`GetSafeSnapshot`). The resulting safe snapshot is not tracked at all.
 use crate::txn::{Txn, TxnSnapshot};
-use crate::types::IsolationLevel;
+use crate::types::{IsolationLevel, SessionId};
 use pgarbor_common::{BranchId, Oid, PgError, Result, SqlState, TxnId, FIRST_NORMAL_OID};
 use std::any::Any;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -105,6 +105,14 @@ pub(crate) struct PreparedReads {
     /// themselves cannot be stored, so after a restart any use of such an index conflicts.
     pub(crate) searched: Vec<Oid>,
     pub(crate) keyed: Vec<Oid>,
+}
+
+/// The SIREAD ranges one transaction holds, as `pg_locks` shows them (mode SIReadLock).
+pub(crate) struct SireadHolder {
+    pub(crate) scope: Scope,
+    pub(crate) session: SessionId,
+    pub(crate) txn: TxnId,
+    pub(crate) reads: Vec<KeyRange>,
 }
 
 /// An owned key range (SIREAD lock).
@@ -223,6 +231,8 @@ impl KeyRange {
 #[derive(Debug)]
 struct Xact {
     scope: Scope,
+    /// Backend that runs it (pid of `pg_locks`); -1 for a prepared transaction.
+    session: SessionId,
     snap_seq: u64,
     read_only: bool,
     status: Status,
@@ -302,9 +312,10 @@ struct Inner {
 }
 
 impl Inner {
-    fn register(&mut self, id: TxnId, scope: Scope, snap_seq: u64, read_only: bool) {
+    fn register(&mut self, id: TxnId, scope: Scope, snap_seq: u64, read_only: bool, session: SessionId) {
         self.xacts.entry(id).or_insert_with(|| Xact {
             scope,
+            session,
             snap_seq,
             read_only,
             status: Status::Active,
@@ -698,7 +709,7 @@ impl SsiTracker {
             let snapshot = take()?;
             let snap_seq = snapshot.commit_seq.0;
             if !(txn.is_read_only() && txn.is_deferrable()) {
-                g.register(id, scope, snap_seq, txn.is_read_only());
+                g.register(id, scope, snap_seq, txn.is_read_only(), txn.session.id);
                 return Ok(snapshot);
             }
             let pending: HashSet<TxnId> = g
@@ -740,6 +751,19 @@ impl SsiTracker {
     /// `GetSafeSnapshotBlockingPids`); empty when `waiter` does not wait.
     pub fn safe_snapshot_blockers(&self, waiter: TxnId) -> Vec<TxnId> {
         self.lock().waiters.get(&waiter).map_or_else(Vec::new, |w| w.pending.iter().copied().collect())
+    }
+
+    /// The SIREAD ranges of every transaction the tracker still retains, by transaction id.
+    pub(crate) fn siread_holders(&self) -> Vec<SireadHolder> {
+        let mut holders: Vec<SireadHolder> = self
+            .lock()
+            .xacts
+            .iter()
+            .filter(|(_, x)| !x.reads.is_empty())
+            .map(|(id, x)| SireadHolder { scope: x.scope, session: x.session, txn: *id, reads: x.reads.clone() })
+            .collect();
+        holders.sort_by_key(|h| h.txn);
+        holders
     }
 
     /// Record a SIREAD range for a SERIALIZABLE txn.
@@ -803,7 +827,7 @@ impl SsiTracker {
     /// PG `predicatelock_twophase_recover` it counts as having one out: whoever reads what it wrote fails.
     pub(crate) fn restore(&self, id: TxnId, scope: Scope, snap_seq: u64, state: PreparedReads) {
         let mut inner = self.lock();
-        inner.register(id, scope, snap_seq, false);
+        inner.register(id, scope, snap_seq, false, SessionId(-1));
         if let Some(x) = inner.xacts.get_mut(&id) {
             x.status = Status::Committing;
             x.reads = state.reads;
@@ -853,7 +877,7 @@ mod tests {
     }
 
     fn reg(i: &mut Inner, id: u64, snap: u64, ro: bool) {
-        i.register(t(id), SC, snap, ro);
+        i.register(t(id), SC, snap, ro, SessionId(1));
     }
 
     fn rd(i: &mut Inner, id: u64, lo: &[u8], hi: &[u8]) -> Result<()> {
@@ -1104,7 +1128,7 @@ mod tests {
         assert!(seen(i.index_key(t(2), 8, item(21)).unwrap()).is_empty());
         assert_eq!(seen(i.search(t(1), 7, item(11), 0).unwrap()), [(2, vec![20])]);
         // Another database's index with that OID.
-        i.register(t(3), (BranchId([1; 16]), 6), 5, false);
+        i.register(t(3), (BranchId([1; 16]), 6), 5, false, SessionId(1));
         assert!(seen(i.search(t(3), 7, item(12), 0).unwrap()).is_empty());
         // 1 -> 2 and 2 -> 1: whoever is second to commit fails. An edge to one that rolled back is none.
         i.add_edge(t(1), t(2), t(1), Phase::Read).unwrap();
@@ -1131,5 +1155,41 @@ mod tests {
         assert!(i.xacts[&t(1)].reads.len() < 5);
         assert!(hit(&i, key(20, 7)) && hit(&i, key(30, 1)) && hit(&i, key(30, 4)));
         assert!(!hit(&i, key(20, 8)) && !hit(&i, key(25, 0)));
+    }
+}
+
+#[cfg(test)]
+mod siread_holder_tests {
+    use super::*;
+
+    const SC: Scope = (BranchId([1; 16]), 5);
+
+    fn row_key(relid: u32, rowid: u64) -> Vec<u8> {
+        let mut key = relid.to_be_bytes().to_vec();
+        key.extend_from_slice(&rowid.to_be_bytes());
+        key
+    }
+
+    #[test]
+    fn holders_carry_the_backend_and_go_with_the_transaction() {
+        let t = SsiTracker::new();
+        let point = row_key(16384, 7);
+        {
+            let mut g = t.lock();
+            g.register(TxnId(1), SC, 0, false, SessionId(42));
+            g.register(TxnId(2), SC, 0, false, SessionId(43));
+            g.read(TxnId(1), KeyRange { lo: Bound::Included(point.clone()), hi: Bound::Included(point) }, 0).unwrap();
+            let scan = KeyRange { lo: Bound::Included(16384u32.to_be_bytes().to_vec()), hi: Bound::Excluded(16385u32.to_be_bytes().to_vec()) };
+            g.read(TxnId(2), scan, 0).unwrap();
+        }
+        let holders = t.siread_holders();
+        assert_eq!(holders.len(), 2);
+        assert_eq!((holders[0].txn, holders[0].session, holders[0].scope), (TxnId(1), SessionId(42), SC));
+        assert_eq!((holders[1].txn, holders[1].session), (TxnId(2), SessionId(43)));
+        assert_eq!(holders[1].reads.len(), 1);
+        // A rolled back transaction releases its SIREAD ranges at once.
+        t.lock().finish(TxnId(1), false, 0);
+        let left = t.siread_holders();
+        assert_eq!(left.iter().map(|h| h.txn).collect::<Vec<_>>(), vec![TxnId(2)]);
     }
 }
