@@ -67,7 +67,7 @@ pub struct ColDesc {
 
 impl From<&ColDesc> for StoredColumn {
     fn from(c: &ColDesc) -> StoredColumn {
-        StoredColumn { ty: c.ty, storage: c.storage, compression: c.compression.unwrap_or_default(), compressed: false }
+        StoredColumn { ty: c.ty, storage: c.storage, compression: c.compression.unwrap_or_default(), compressed: false, pinned: false }
     }
 }
 

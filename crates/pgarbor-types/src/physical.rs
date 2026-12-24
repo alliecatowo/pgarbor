@@ -257,11 +257,14 @@ pub struct StoredColumn {
     pub compression: Compression,
     /// The value of the row arrives compressed, from the row version it is copied from.
     pub compressed: bool,
+    /// The value of the row is out of line already, by PostgreSQL's decision when it wrote the row: its
+    /// pointer stays, whatever the size of the row.
+    pub pinned: bool,
 }
 
 impl From<TypeId> for StoredColumn {
     fn from(ty: TypeId) -> StoredColumn {
-        StoredColumn { ty, storage: None, compression: Compression::default(), compressed: false }
+        StoredColumn { ty, storage: None, compression: Compression::default(), compressed: false, pinned: false }
     }
 }
 
@@ -272,6 +275,8 @@ struct MeasuredAttr {
     packed: bool,
     /// The compressed content, if the value is compressed.
     compressed: Option<Vec<u8>>,
+    /// Out of line already: its pointer stays.
+    pinned: bool,
     /// Bytes the value takes in the TOAST table, if it is there, and how many of the row's values were
     /// moved there before it.
     external: Option<(usize, usize)>,
@@ -340,13 +345,13 @@ fn measure(env: &dyn TypeEnv, columns: &[impl Copy + Into<StoredColumn>], row: &
     columns.iter().zip(row).map(|(column, d)| match d {
         Datum::Null => Ok(None),
         d => {
-            let StoredColumn { ty, storage, compression, compressed: arrives_compressed } = (*column).into();
+            let StoredColumn { ty, storage, compression, compressed: arrives_compressed, pinned } = (*column).into();
             let mut shape = shape(env, ty.oid)?;
             let size = stored_size(env, ty.oid, d)?;
             // The header follows the type: a query forms the row before it knows the column.
             let packed = shape.len == -1 && size <= MAX_SHORT + 1 && shape.storage != b'p';
             shape.storage = storage.unwrap_or(shape.storage);
-            let mut attr = MeasuredAttr { shape, compression, size, packed, compressed: None, external: None };
+            let mut attr = MeasuredAttr { shape, compression, size, packed, compressed: None, pinned, external: None };
             if arrives_compressed {
                 attr.compress(env, d)?;
             }
@@ -501,6 +506,15 @@ fn toast(
 ) -> Result<(usize, Vec<Option<MeasuredAttr>>)> {
     let mut attrs = measure(env, columns, row)?;
     let header = header_size(row);
+    // A pinned value keeps its pointer before any other value is moved: PostgreSQL does not look at its size.
+    for i in 0..attrs.len() {
+        if attrs[i].as_ref().is_some_and(|a| a.pinned && a.shape.len == -1) {
+            let moved = moved_out(&attrs);
+            if let Some(a) = attrs[i].as_mut() {
+                a.move_out(moved);
+            }
+        }
+    }
     for (target, main) in [(TOAST_THRESHOLD, false), (TOAST_TARGET_MAIN, true)] {
         // EXTENDED compression precedes externalization at the normal target; MAIN compression
         // is tried only after EXTENDED/EXTERNAL storage has done what it can.
