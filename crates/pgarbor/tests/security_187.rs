@@ -131,3 +131,18 @@ fn security_restricted_operations_create_no_temporary_types() {
         check(&mut s, &[(&format!("CREATE MATERIALIZED VIEW m{i} AS SELECT f{i}(i) FROM t"), &refused)]);
     }
 }
+
+/// CVE-2026-120148: no extended statistics on anonymous records.
+#[test]
+fn statistics_refuse_transient_types() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE s(a int, b int)");
+    check(
+        &mut s,
+        &[
+            ("CREATE STATISTICS s1 ON (row(a, b)), a FROM s", "42P16 expression has pseudo-type record"),
+            ("CREATE STATISTICS s2 ON (array[row(a, b)]), a FROM s", "42P16 expression has pseudo-type record[]"),
+        ],
+    );
+}
