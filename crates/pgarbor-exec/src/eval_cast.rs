@@ -360,7 +360,7 @@ pub fn eval_row(ex: &mut Executor, r: &RowExpr, ty: TypeId, row: &[Datum]) -> Re
     for e in &r.args {
         fields.push(eval(ex, e, row)?);
     }
-    Ok(crate::record_check::new_row(&ex.cx, ty.oid, fields))
+    Ok(Datum::Record(record_version::planned(&ex.cx.se.env, ty.oid, r.version, fields)))
 }
 
 /// `(composite).field`: NULL record -> NULL; otherwise the 1-based field of the record.
@@ -895,7 +895,7 @@ mod tests {
                 int4(1),
                 BoundExpr::constant(Datum::Text("x".to_string()), TypeId::TEXT),
             ];
-            let row = RowExpr { args, names: vec!["a".to_string(), "b".to_string()], explicit_cast: false, join_alias: None };
+            let row = RowExpr { args, names: vec!["a".to_string(), "b".to_string()], explicit_cast: false, join_alias: None, version: None };
             let record = BoundExpr::new(ExprKind::Row(Box::new(row)), TypeId::of(2249));
             let sel = FieldSelect { arg: record, field: 2, field_name: "b".to_string() };
             match eval_field_select(ex, &sel, TypeId::TEXT, &[])? {

@@ -700,6 +700,7 @@ pub fn member_rowid(member: Oid, rowid: BoundExpr) -> BoundExpr {
             names: vec!["f1".to_string(), "f2".to_string()],
             explicit_cast: false,
             join_alias: None,
+            version: None,
         })),
         TypeId::of(pgarbor_types::oids::RECORD),
     )

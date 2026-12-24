@@ -331,13 +331,23 @@ impl Interp {
     pub fn assign_ref(&mut self, cx: &mut ExecContext, r: &VarRef, value: Datum, from: TypeId) -> Result<()> {
         match r {
             VarRef::Var(idx) => self.assign_var(cx, *idx, value, from),
-            VarRef::Field(idx, field) => self.assign_field(cx, *idx, field, value, from),
+            VarRef::Field(idx, field) => {
+                let from = if from.oid == oids::UNKNOWN && matches!(value, Datum::Text(_)) { TypeId::TEXT } else { from };
+                self.assign_field(cx, *idx, field, value, from)
+            }
         }
     }
 
     /// Assign a whole variable.
     pub fn assign_var(&mut self, cx: &mut ExecContext, idx: usize, value: Datum, from: TypeId) -> Result<()> {
         let var = self.var(idx).ok_or_else(|| PgError::internal("PL/pgSQL variable index out of range"))?;
+        let of_row = !var.is_record() && var.rec_fields.is_some();
+        let (value, from) = match value {
+            Datum::Text(_) if of_row && from.oid == oids::UNKNOWN => (plfunc::coerce_value(cx, value, from, var.ty)?, var.ty),
+            // Any other variable takes a literal as text.
+            value if from.oid == oids::UNKNOWN && matches!(value, Datum::Text(_)) => (value, TypeId::TEXT),
+            value => (value, from),
+        };
         let mut value = crate::record_check::readable(cx, from.oid, value)?;
         let layout = RowLayout::of_value(cx, &value);
         // Record and row variables hold the live attributes of a composite type only.

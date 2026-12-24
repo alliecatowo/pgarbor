@@ -297,7 +297,11 @@ impl Interp {
         match &s.kind {
             PlStmtKind::Block(b) => self.exec_block(cx, b),
             PlStmtKind::Assign { target, expr, full } => {
-                let (v, t) = self.eval_expr(cx, expr, Some(full))?;
+                let (v, mut t) = self.eval_expr(cx, expr, Some(full))?;
+                // A lone string literal has no type yet: it is read as the type of the target.
+                if t.oid == oids::TEXT && target.subscripts.is_empty() && is_string_literal(&expr.text) {
+                    t = TypeId::of(oids::UNKNOWN);
+                }
                 self.check_constant(target)?;
                 self.assign_target(cx, target, v, t).map_err(|e| {
                     // An unassigned record has no field to type the assignment by: PG fails while it
@@ -1597,4 +1601,17 @@ fn raise_strict_multi(cx: &mut ExecContext, sev: Severity) -> Result<()> {
     }
     cx.notice(e.with_severity(Severity::Warning));
     Ok(())
+}
+
+/// Whether `expr` is nothing but a string literal.
+fn is_string_literal(expr: &str) -> bool {
+    use sqlparser::ast::{Expr, Value};
+    let start = expr.trim_start();
+    if !start.starts_with(['\'', 'E', 'e', '$']) {
+        return false;
+    }
+    let literal = |v: &Value| {
+        matches!(v, Value::SingleQuotedString(_) | Value::EscapedStringLiteral(_) | Value::DollarQuotedString(_))
+    };
+    matches!(pgarbor_sql::parse_expr_text(expr), Ok(Expr::Value(v)) if literal(&v.value))
 }

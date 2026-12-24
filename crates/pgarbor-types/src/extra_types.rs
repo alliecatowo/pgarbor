@@ -596,6 +596,13 @@ fn bit_to_int(value: &Datum, width: u32, name: &str) -> Result<u64> {
 
 /// 0A000 for unsupported procs.
 pub(crate) fn unsupported(proc: &BuiltinProc) -> PgError {
+    // What pg_upgrade alone may call: a server is never in that mode (PG `CHECK_IS_BINARY_UPGRADE`).
+    if proc.name.starts_with("binary_upgrade_") {
+        return PgError::new(
+            SqlState::CANT_CHANGE_RUNTIME_PARAM,
+            "function can only be called when server is in binary upgrade mode",
+        );
+    }
     PgError::unimplemented(LEASE, format!("function {}", proc.name))
 }
 

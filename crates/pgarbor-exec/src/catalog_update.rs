@@ -43,12 +43,19 @@ struct Arm {
     values: Vec<BoundExpr>,
 }
 
+/// A row of a catalog: the object's OID, or that of the relation with the number of the attribute.
+type RowKey = (Oid, i16);
+
+/// The place of `attnum` in a row of `pg_attribute`.
+const ATTNUM: usize = 4;
+
 /// A column that can be changed.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Column {
     CollationVersion,
     DatabaseAcl,
     Options,
+    AttributeOptions,
     Pages,
     Tuples,
     AllVisible,
@@ -60,6 +67,7 @@ impl Column {
             (relid::PG_COLLATION, "collversion") => Some(Column::CollationVersion),
             (relid::PG_DATABASE, "datacl") => Some(Column::DatabaseAcl),
             (relid::PG_CLASS, "reloptions") => Some(Column::Options),
+            (relid::PG_ATTRIBUTE, "attoptions") => Some(Column::AttributeOptions),
             (relid::PG_CLASS, "relpages") => Some(Column::Pages),
             (relid::PG_CLASS, "reltuples") => Some(Column::Tuples),
             (relid::PG_CLASS, "relallvisible") => Some(Column::AllVisible),
@@ -68,7 +76,7 @@ impl Column {
     }
 
     /// Change the row `oid` of the catalog. `false` when it is gone.
-    fn set(self, ddl: &mut CatalogTxn, oid: Oid, value: &Datum) -> Result<bool> {
+    fn set(self, ddl: &mut CatalogTxn, (oid, attnum): RowKey, value: &Datum) -> Result<bool> {
         let unexpected = || PgError::internal(format!("unexpected value {value:?} for a catalog column"));
         // The columns of `pg_class` it can be are NOT NULL, but for the options.
         let not_null = |name: &str| {
@@ -79,10 +87,15 @@ impl Column {
             (Column::CollationVersion, Datum::Null) => ddl.set_collation_version(oid, None),
             (Column::CollationVersion, Datum::Text(s)) => ddl.set_collation_version(oid, Some(s.to_string())),
             (Column::DatabaseAcl, value) => ddl.set_database_acl(oid, value),
+            (Column::AttributeOptions, Datum::Null) => ddl.replace_column_options(oid, attnum, Vec::new()),
             (Column::Options, Datum::Null) => ddl.replace_relation_options(oid, Vec::new()),
-            (Column::Options, Datum::Array(a)) => {
+            (Column::Options | Column::AttributeOptions, Datum::Array(a)) => {
                 let text = |d: &Datum| if let Datum::Text(s) = d { Ok(s.to_string()) } else { Err(unexpected()) };
-                ddl.replace_relation_options(oid, a.items.iter().map(text).collect::<Result<_>>()?)
+                let options = a.items.iter().map(text).collect::<Result<_>>()?;
+                match self {
+                    Column::AttributeOptions => ddl.replace_column_options(oid, attnum, options),
+                    _ => ddl.replace_relation_options(oid, options),
+                }
             }
             (Column::Pages, Datum::Int4(n)) => ddl.replace_relation_size(oid, |s| s.pages = *n),
             (Column::Pages, Datum::Null) => Err(not_null("relpages")),
@@ -172,6 +185,7 @@ impl CatalogUpdateOp {
         let mut changes = Vec::new();
         while let Some(input) = self.input.next(ex)? {
             ex.tick(&mut ticks)?;
+            let first = self.merge.map_or(0, |(_, slot)| slot);
             let oid = match self.merge {
                 // A source row without a target row, or the other way round, is not matched.
                 Some((source, _)) if input.get(source).is_none_or(Datum::is_null) => continue,
@@ -182,6 +196,11 @@ impl CatalogUpdateOp {
             let Some(&Datum::Oid(oid)) = oid else {
                 return Err(PgError::internal("catalog row without an OID"));
             };
+            let attnum = match input.get(first + ATTNUM) {
+                Some(Datum::Int2(attnum)) if self.table == relid::PG_ATTRIBUTE => *attnum,
+                _ => 0,
+            };
+            let oid = (oid, attnum);
             let mut arm = None;
             for (i, a) in self.arms.iter().enumerate() {
                 if crate::eval::eval_opt_qual(ex, &a.condition, &input)? {

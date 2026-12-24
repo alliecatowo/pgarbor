@@ -132,7 +132,7 @@ pub(super) fn wrap_marked(b: &mut Binder) -> Result<Expansions> {
                 _ => BoundExpr::null(TypeId::TEXT),
             });
             let names = entry.columns.iter().map(|c| c.name.clone()).collect();
-            let row = RowExpr { args: args.collect(), names, explicit_cast: false, join_alias: None };
+            let row = RowExpr { args: args.collect(), names, explicit_cast: false, join_alias: None, version: None };
             moved.push((0, null_unless(BoundExpr::new(ExprKind::Row(Box::new(row)), ty), identity)));
         }
         if !moved.is_empty() {

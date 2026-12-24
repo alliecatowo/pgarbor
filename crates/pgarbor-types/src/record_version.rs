@@ -93,6 +93,15 @@ pub fn stamped(env: &dyn TypeEnv, type_oid: Oid, fields: Vec<Datum>) -> Record {
     Record::with_stamp(fields, stamp)
 }
 
+/// `fields`, one for each attribute, as a value of composite type `type_oid` as it was at `version`, when the
+/// expression that makes the value was bound. Without one: as it is now ([`stamped`]).
+pub fn planned(env: &dyn TypeEnv, type_oid: Oid, version: Option<u64>, fields: Vec<Datum>) -> Record {
+    match version {
+        Some(version) => Record::with_stamp(fields, Stamp::new(type_oid, version)),
+        None => stamped(env, type_oid, fields),
+    }
+}
+
 /// The composite type `oid` is or, as a domain, is over, and its version. An anonymous row has none.
 fn composite_version(env: &dyn TypeEnv, mut oid: Oid) -> Option<(Oid, RowTypeVersion)> {
     loop {

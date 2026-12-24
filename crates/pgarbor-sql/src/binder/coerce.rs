@@ -123,7 +123,8 @@ pub fn try_coerce(
                             args.push(coerce_strict(b, &field_arg, field.type_id, cctx, form)?);
                         }
                     }
-                    let record = BoundExpr::new(ExprKind::Row(Box::new(crate::ir::RowExpr { args, names, explicit_cast: form != CoercionForm::Implicit, join_alias: None })), composite);
+                    let version = env.row_version(composite.oid, usize::MAX).map(|now| now.version);
+                    let record = BoundExpr::new(ExprKind::Row(Box::new(crate::ir::RowExpr { args, names, explicit_cast: form != CoercionForm::Implicit, join_alias: None, version })), composite);
                     return Ok(Some(if composite.oid != target.oid { wrap_domain(record, target, form) } else { record }));
                 }
             }

@@ -103,6 +103,7 @@ impl SqlState {
     pub const DEPENDENT_OBJECTS_STILL_EXIST: SqlState = SqlState(*b"2BP01");
     pub const OBJECT_NOT_IN_PREREQUISITE_STATE: SqlState = SqlState(*b"55000");
     pub const OBJECT_IN_USE: SqlState = SqlState(*b"55006");
+    pub const CANT_CHANGE_RUNTIME_PARAM: SqlState = SqlState(*b"55P02");
     pub const LOCK_NOT_AVAILABLE: SqlState = SqlState(*b"55P03");
     pub const QUERY_CANCELED: SqlState = SqlState(*b"57014");
     pub const ADMIN_SHUTDOWN: SqlState = SqlState(*b"57P01");

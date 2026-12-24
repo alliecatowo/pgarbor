@@ -653,6 +653,30 @@ impl<'a> CatalogTxn<'a> {
         Ok(true)
     }
 
+    /// A superuser's `UPDATE pg_attribute SET attoptions`, which changes the version of the attribute as well:
+    /// without one it is as if made before attribute versions. `false` when the attribute is gone.
+    pub fn replace_column_options(&mut self, table: Oid, attnum: i16, options: Vec<String>) -> Result<bool> {
+        let Some(rel) = self.updated_class(table)? else { return Ok(false) };
+        if rel.column(attnum).is_none() {
+            return Ok(false);
+        }
+        let prefix = format!("{}=", crate::model::relation::ATTRIBUTE_VERSION_OPTION);
+        let (version, options): (Vec<String>, Vec<String>) = options.into_iter().partition(|o| o.starts_with(&prefix));
+        let version = match version.first() {
+            None => 0,
+            Some(option) => option[prefix.len()..].parse().map_err(|_| {
+                PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("invalid value for attribute version: \"{option}\""))
+            })?,
+        };
+        self.update_relation(table, |r| {
+            if let Some(column) = r.columns.iter_mut().find(|c| c.attnum == attnum) {
+                (column.version, column.options) = (version, options);
+            }
+            Ok(())
+        })?;
+        Ok(true)
+    }
+
     /// A superuser's `UPDATE pg_class` of the size of a table. `false` when it is gone.
     pub fn replace_relation_size(&mut self, oid: Oid, set: impl FnOnce(&mut RelationStats)) -> Result<bool> {
         if self.updated_class(oid)?.is_none() {

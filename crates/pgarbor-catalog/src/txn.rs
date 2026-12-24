@@ -119,8 +119,6 @@ pub struct CatalogTxn<'a> {
     pub(crate) new_storage: Vec<Oid>,
     /// Who writes the catalog rows ([`CatalogTxn::written_by`]).
     version: Option<RowVersion>,
-    /// Attribute versions for the next relation the statement creates ([`CatalogTxn::with_attribute_versions`]).
-    attribute_versions: Option<Vec<u64>>,
 }
 
 impl<'a> CatalogTxn<'a> {
@@ -147,7 +145,6 @@ impl<'a> CatalogTxn<'a> {
             version: None,
             recent_xmin: None,
             new_storage: Vec::new(),
-            attribute_versions: None,
         })
     }
 
