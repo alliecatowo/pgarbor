@@ -932,7 +932,7 @@ impl Txn {
         // Rows this transaction emptied or rewrote are its own: whatever its snapshot had of them is gone.
         let own: std::collections::BTreeMap<_, _> = (self.storage_changes.iter())
             .filter(|(_, _, change)| *change == crate::later::StorageChange::Emptied)
-            .map(|(_, relid, change)| (*relid, *change))
+            .map(|(_, relid, change)| (*relid, change.clone()))
             .collect();
         let Some(snapshot) = self.snapshot.as_mut() else { return Ok(()) };
         if seq == snapshot.commit_seq {
