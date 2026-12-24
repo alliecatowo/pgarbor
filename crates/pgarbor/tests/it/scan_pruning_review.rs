@@ -69,3 +69,20 @@ fn equality_under_a_deterministic_collation_prunes_an_older_table() {
     let plan = lines(&mut s, "EXPLAIN (COSTS OFF) SELECT a FROM t WHERE a < 'b'");
     assert!(plan.iter().any(|l| l.contains("on p")), "{plan:?}");
 }
+
+#[test]
+fn a_retained_from_subquery_is_shown_as_a_subquery_scan() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE probe_p23_scans_b (a int, b int)");
+    // PostgreSQL 18.6 output for `EXPLAIN (COSTS OFF)` of a LIMIT subquery with an outer filter.
+    assert_eq!(
+        lines(&mut s, "EXPLAIN (COSTS OFF) SELECT * FROM (SELECT a, b FROM probe_p23_scans_b LIMIT 10) s WHERE s.b = 3"),
+        [
+            "Subquery Scan on s",
+            "  Filter: (s.b = 3)",
+            "  ->  Limit",
+            "        ->  Seq Scan on probe_p23_scans_b",
+        ]
+    );
+}
