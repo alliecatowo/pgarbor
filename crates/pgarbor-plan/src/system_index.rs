@@ -2,7 +2,7 @@
 //! statistics those `initdb` leaves. The executor answers such a scan from the rows the catalog shows
 //! ([`crate::plan::IndexScan`] on a catalog).
 
-use pgarbor_catalog::builtin::{self, system_statistics};
+use pgarbor_catalog::builtin::{self, relid, system_statistics};
 use pgarbor_catalog::env::CatalogEnv;
 use pgarbor_catalog::model::Index;
 use pgarbor_common::{Oid, FIRST_NORMAL_OID};
@@ -45,5 +45,23 @@ pub(crate) fn estimate<'a>(st: &PlannerState<'a>, table: Oid) -> Option<RelEstim
         return None;
     }
     let stats = system_statistics::system_relation_stats(table)?;
-    Some(RelEstimate::of_catalog(st, table, stats))
+    Some(RelEstimate::of_catalog(st, table, stats, added_rows(st.ctx.env, table)))
+}
+
+/// About the rows the user's objects have added to the catalog `table` since `initdb`.
+fn added_rows(env: &CatalogEnv, table: Oid) -> f64 {
+    let data = env.snapshot().data();
+    let (relations, indexes, constraints) = (data.relations.len(), data.indexes.len(), data.constraints.len());
+    let added = match table {
+        relid::PG_CLASS => relations + indexes,
+        // Six system columns besides the user's.
+        relid::PG_ATTRIBUTE => data.relations.values().map(|r| r.columns.len() + 6).sum::<usize>() + indexes,
+        // The row type and its array type.
+        relid::PG_TYPE => 2 * relations,
+        relid::PG_INDEX => indexes,
+        relid::PG_CONSTRAINT => constraints,
+        relid::PG_DEPEND => 3 * (relations + indexes + constraints),
+        _ => 0,
+    };
+    added as f64
 }

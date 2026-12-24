@@ -742,6 +742,10 @@ pub(crate) fn coerce_value(env: &CatalogEnv, value: &BoundExpr, key_ty: TypeId) 
     if from.oid == key_ty.oid {
         return Some(value.clone());
     }
+    // The class of `name` compares it with text as well, and both are stored alike.
+    if key_ty.oid == oids::NAME && matches!(from.oid, oids::TEXT | oids::VARCHAR) {
+        return Some(value.clone());
+    }
     let fam = family(from.oid)?;
     if family(key_ty.oid)? != fam {
         return None;

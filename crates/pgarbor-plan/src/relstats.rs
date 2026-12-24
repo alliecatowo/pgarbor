@@ -115,14 +115,16 @@ impl<'a> RelEstimate<'a> {
         Ok(Some(RelEstimate { extended, inherited: false, loops: 1.0, env, params: st.ctx.param_values.as_deref(), table, pages, tuples, visible, entries, stats }))
     }
 
-    /// A system catalog, as large as `stats` says.
-    pub(crate) fn of_catalog(st: &PlannerState<'a>, table: Oid, stats: &'a pgarbor_catalog::model::stats::RelationStats) -> RelEstimate<'a> {
+    /// A system catalog, as large as `stats` says and grown by `added` rows since.
+    pub(crate) fn of_catalog(st: &PlannerState<'a>, table: Oid, stats: &'a pgarbor_catalog::model::stats::RelationStats, added: f64) -> RelEstimate<'a> {
         let env = st.ctx.env;
-        let (pages, tuples) = (f64::from(stats.pages.max(1)), f64::from(stats.tuples.max(0.0)));
+        let (counted_pages, counted) = (f64::from(stats.pages.max(1)), f64::from(stats.tuples.max(1.0)));
+        let tuples = counted + added;
+        let pages = (counted_pages * tuples / counted).ceil();
         let visible = (f64::from(stats.all_visible.max(0)) / pages).min(1.0);
         let params = st.ctx.param_values.as_deref();
         let extended = extended::Extended::load(st.ctx, table, Some(stats), false);
-        RelEstimate { extended, inherited: false, loops: 1.0, env, params, table, pages, tuples, visible, entries: None, stats: Some(stats) }
+        RelEstimate { extended, inherited: false, loops: 1.0, env, params, table, pages, tuples, visible, entries: (added > 0.0).then_some(tuples), stats: Some(stats) }
     }
 
     /// A partitioned table, which has no rows of its own but `tuples` in its partitions, with the statistics taken
