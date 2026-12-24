@@ -180,6 +180,10 @@ fn check_wco(ex: &mut Executor, td: &TableDesc, row: &[Datum], wco: &[pgarbor_sq
             );
             return Err(visible::with_detail(e, visible::failing_row(ex, td, row)?));
         }
+        if kind == WcoKind::ViewConflict {
+            let message = format!("conflicting row is not visible through view \"{}\"", w.relname);
+            return Err(pgarbor_common::PgError::new(pgarbor_common::SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE, message));
+        }
         let policy = w.polname.as_ref().map(|p| format!(" \"{p}\"")).unwrap_or_default();
         let (subject, using) = match kind {
             WcoKind::RlsMergeUpdate | WcoKind::RlsMergeDelete => ("target", " (USING expression)"),
