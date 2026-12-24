@@ -18,11 +18,18 @@ what a client can see in the main groups; the list is not complete.
 | Area | 18.7 |
 |---|---|
 | `REASSIGN OWNED` | needs `SET ROLE` on the new owner, not only its privileges |
+| Column versions | columns of a new table or composite type carry `pg_attver=<WAL position>` in `pg_attribute.attoptions`, which `RESET` leaves in place. PGArbor does not write it |
 | `ALTER TYPE` on a row type | refused while stored expressions depend on it; reading an incompatible composite value is an error (`composite_type_mismatch`) |
 | Views and row security | `ON CONFLICT DO UPDATE` through a view refuses a hidden row |
 | Privileges | `DROP OWNED` warns about policies it may not touch; foreign key casts run as the table owner; no temporary types in security-restricted operations; extensions are refused in temporary schemas |
 | Functions and operators | SQL functions refuse pseudo-type `OUT` and `TABLE` arguments; commutator and negator result types must match; no extended statistics on `record` expressions; string builders stop at 1 GB |
 | Planner results | fixes for range partition pruning with several key columns or `MINVALUE`/`MAXVALUE`, dropped outer join clauses, whole-row references to unmatched join aliases, `NOT VALID` constraints used as facts, `bpchar_ops` indexes on `text` |
+
+**Recordings that stay from 18.6.** 18.7 answers three cases differently each time, so they cannot
+be recorded: `cmd-alter-materialized-view.attribute-options-n-distinct` and
+`cmd-alter-materialized-view.multi-action-atomic` show a WAL position (`pg_attver`), and
+`cmd-create-statistics.planner-row-estimate-dependencies` shows an estimate from a random sample
+(99 or 100 rows, on 18.6 as well).
 
 Naming a difference here does not mean PGArbor already has the 18.7 behavior: issue 218 and
 `docs/PARITY.md` say what is done.
