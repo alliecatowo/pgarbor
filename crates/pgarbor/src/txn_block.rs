@@ -67,6 +67,9 @@ use pgarbor_exec::{cursors, large_object};
 use pgarbor_common::{PgError, Result, Severity, SqlState};
 use pgarbor_core::{CommitOutcome, IsolationLevel, SubXactId, Txn, TxnKind, TxnOptions};
 use pgarbor_exec::after;
+use pgarbor_catalog::persist::keys;
+use pgarbor_catalog::model::ObjKind;
+use pgarbor_common::KvRead;
 use pgarbor_exec::error::is_catalog_retry;
 use pgarbor_sql::ir::{BoundStatement, IsolationLevel as SqlIsolation, TransactionStmt, TxnModes};
 
@@ -278,10 +281,13 @@ impl Session {
         action: fn(&mut pgarbor_exec::context::ExecContext) -> Result<()>,
     ) -> Result<()> {
         self.current_txn_mut()?.begin_statement()?;
-        let env = self.refresh_env()?;
-        if env.existing_temp_namespace().is_none() {
+        // Look the namespace up by itself first. A whole catalog built here would be thrown away: the commit
+        // that follows changes its key, and the next statement builds another.
+        let temp = keys::object_key(ObjKind::Namespace, self.temp_namespace_oid());
+        if self.current_txn_mut()?.kv("SELECT").get(&temp)?.is_none() {
             return Ok(());
         }
+        let env = self.refresh_env()?;
         let ((), side) = self.with_exec(tag, &env, Vec::new(), Vec::new(), action)?;
         self.pending_notices.extend(side.notices);
         Ok(())
@@ -897,6 +903,29 @@ mod tests {
         assert!(allowed_in_failed_block(&rb));
         assert!(allowed_in_failed_block(&rb_to));
         assert!(!allowed_in_failed_block(&sp));
+    }
+
+    /// A statement that changes the catalog builds it once, so that creating a table among thousands
+    /// does not read them all twice. A temporary table's `ON COMMIT` action still runs.
+    #[test]
+    fn a_committed_change_builds_the_catalog_once() -> Result<()> {
+        let db = Database::in_memory()?;
+        let mut s = db.session("main", SessionOptions::default())?;
+        s.simple_query("CREATE TABLE warmup (id int PRIMARY KEY)")?;
+        s.simple_query("SELECT 1 FROM warmup")?;
+        let before = db.inner.catalog_cache.loads();
+        for i in 0..10 {
+            s.simple_query(&format!("CREATE TABLE t{i} (id int PRIMARY KEY, a text)"))?;
+        }
+        s.simple_query("SELECT 1 FROM t9")?;
+        let loads = db.inner.catalog_cache.loads() - before;
+        assert!(loads <= 11, "10 tables built the catalog {loads} times");
+
+        s.simple_query("CREATE TEMP TABLE kept (a int) ON COMMIT DELETE ROWS")?;
+        s.simple_query("INSERT INTO kept VALUES (1)")?;
+        let count = s.simple_query("SELECT count(*) FROM kept")?;
+        assert_eq!(format!("{:?}", count[0].result.rows()), "[[Int8(0)]]");
+        Ok(())
     }
 
     #[test]
