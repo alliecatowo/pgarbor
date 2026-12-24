@@ -36,6 +36,18 @@ pub fn words(arg: &str) -> Vec<String> {
     words
 }
 
+/// Whether a command reads its argument as words (`words`), so that backtick output must be quoted
+/// to keep its white space.
+pub fn splits_words(command: &str) -> bool {
+    matches!(command, "echo" | "qecho" | "warn" | "set" | "setenv" | "getenv")
+}
+
+/// Backtick output as one word for `words`: quoted so its white space stays, with quotes doubled.
+/// Empty output adds no word.
+pub fn quote_word(output: &str) -> String {
+    if output.is_empty() { String::new() } else { format!("'{}'", output.replace('\'', "''")) }
+}
+
 /// The text `\echo` and `\qecho` print for an argument, and whether a newline follows it. A first
 /// word of `-n` suppresses the newline.
 pub fn echo_text(arg: &str) -> (String, bool) {
@@ -58,5 +70,13 @@ mod tests {
         assert_eq!(echo_text("-n x"), ("x".to_string(), false));
         assert_eq!(echo_text("'it''s'"), ("it's".to_string(), true));
         assert_eq!(echo_text(""), (String::new(), true));
+    }
+
+    #[test]
+    fn backtick_output_keeps_its_white_space() {
+        // psql: \echo x`printf '  c  '`y prints "x  c  y"; empty output adds no word.
+        assert_eq!(echo_text(&format!("x{}y", quote_word("  c  "))), ("x  c  y".to_string(), true));
+        assert_eq!(echo_text(&format!("a {}", quote_word(""))), ("a".to_string(), true));
+        assert_eq!(echo_text(&quote_word("it's")), ("it's".to_string(), true));
     }
 }
