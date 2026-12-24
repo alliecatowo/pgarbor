@@ -227,14 +227,16 @@ impl Node {
         a.send(out);
     }
 
-    /// Read one item of the binary form. Checks that PostgreSQL's `tsqueryrecv` makes raise
-    /// internal errors (XX000) with its own messages; a short or unknown item is malformed.
-    fn recv(r: &mut Wire<'_>, left: &mut usize) -> Result<Node> {
-        *left = left.checked_sub(1).ok_or_else(malformed_binary)?;
-        match r.u8().ok_or_else(malformed_binary)? {
+    /// Read one item of the binary form, in the order of PostgreSQL's `tsqueryrecv`: its checks raise
+    /// internal errors (XX000) with its own messages, a short value is a protocol violation (08P01).
+    fn recv_item(r: &mut Wire<'_>, last: bool) -> Result<Item> {
+        match r.u8().ok_or_else(insufficient_data)? {
             1 => {
-                let weight = r.u8().ok_or_else(malformed_binary)?;
-                let prefix = r.u8().ok_or_else(malformed_binary)? != 0;
+                let weight = r.u8().ok_or_else(insufficient_data)?;
+                let prefix = r.u8().ok_or_else(insufficient_data)? != 0;
+                if !r.buf.contains(&0) {
+                    return Err(PgError::new(SqlState::PROTOCOL_VIOLATION, "invalid string in message"));
+                }
                 let word = r.cstring().ok_or_else(malformed_binary)?;
                 if weight > 0xF {
                     return Err(PgError::internal("invalid tsquery: invalid weight bitmap"));
@@ -245,34 +247,52 @@ impl Node {
                 if word.len() > super::vector::MAX_LEXEME {
                     return Err(PgError::internal("invalid tsquery: operand too long"));
                 }
-                Ok(Node::Val(Operand { word, weight, prefix }))
+                Ok(Item::Val(Operand { word, weight, prefix }))
             }
             2 => {
-                let code = r.u8().ok_or_else(malformed_binary)?;
+                let code = r.u8().ok_or_else(insufficient_data)?;
                 if !matches!(code, 1..=4) {
                     return Err(PgError::internal(format!(
                         "invalid tsquery: unrecognized operator type {}",
                         code as i8
                     )));
                 }
-                if code == 1 {
-                    return Ok(Node::negate(Node::recv(r, left)?));
+                if last {
+                    return Err(PgError::internal("invalid pointer to right operand"));
                 }
-                let distance = if code == 4 { r.u16().ok_or_else(malformed_binary)? } else { 0 };
+                let distance = if code == 4 { r.u16().ok_or_else(insufficient_data)? } else { 0 };
                 if i32::from(distance) > MAX_DISTANCE {
                     return Err(PgError::internal(format!("invalid tsquery: invalid phrase distance {distance}")));
                 }
-                let b = Node::recv(r, left)?;
-                let a = Node::recv(r, left)?;
+                Ok(Item::Op { code, distance })
+            }
+            other => Err(PgError::internal(format!("unrecognized tsquery node type: {}", other as i8))),
+        }
+    }
+
+    /// The tree of items in prefix order, an operator's right operand before its left (PG `findoprnd`).
+    fn from_items(items: &mut std::vec::IntoIter<Item>) -> Result<Node> {
+        match items.next() {
+            None => Err(PgError::internal("malformed tsquery: operand not found")),
+            Some(Item::Val(operand)) => Ok(Node::Val(operand)),
+            Some(Item::Op { code: 1, .. }) => Ok(Node::negate(Node::from_items(items)?)),
+            Some(Item::Op { code, distance }) => {
+                let b = Node::from_items(items)?;
+                let a = Node::from_items(items)?;
                 Ok(match code {
                     2 => Node::and(a, b),
                     3 => Node::or(a, b),
                     _ => Node::phrase(a, b, distance),
                 })
             }
-            other => Err(PgError::internal(format!("unrecognized tsquery node type: {}", other as i8))),
         }
     }
+}
+
+/// An item of the binary form.
+enum Item {
+    Val(Operand),
+    Op { code: u8, distance: u16 },
 }
 
 /// Legacy CRC-32 of an operand, which PostgreSQL's `tsquery` ordering compares first.
@@ -439,12 +459,22 @@ impl TsQuery {
     /// Binary input. A zero item count is the empty value (accepted since PostgreSQL 18.7).
     pub fn recv(buf: &[u8]) -> Result<TsQuery> {
         let mut r = Wire { buf };
-        let n = r.i32().ok_or_else(malformed_binary)?;
+        let n = r.i32().ok_or_else(insufficient_data)?;
         let n = usize::try_from(n).map_err(|_| PgError::internal("invalid size of tsquery"))?;
-        let mut left = n.min(MAX_NODES);
-        let root = if n == 0 { None } else { Some(Node::recv(&mut r, &mut left)?) };
+        if n > MAX_NODES {
+            return Err(PgError::internal("invalid size of tsquery"));
+        }
+        let mut items = Vec::new();
+        for i in 0..n {
+            items.push(Node::recv_item(&mut r, i + 1 == n)?);
+        }
+        let mut items = items.into_iter();
+        let root = if n == 0 { None } else { Some(Node::from_items(&mut items)?) };
+        if items.next().is_some() {
+            return Err(PgError::internal("malformed tsquery: extra nodes"));
+        }
         let query = TsQuery { root };
-        if r.buf.is_empty() && query.numnode() == n {
+        if r.buf.is_empty() {
             Ok(query)
         } else {
             Err(malformed_binary())
@@ -514,6 +544,11 @@ impl TsQuery {
 /// The error for a binary value that is cut short or has an unknown shape.
 fn malformed_binary() -> PgError {
     crate::io::invalid_binary("")
+}
+
+/// The binary value ends inside an item (PG `pq_getmsgint`).
+fn insufficient_data() -> PgError {
+    PgError::new(SqlState::PROTOCOL_VIOLATION, "insufficient data left in message")
 }
 
 pub(crate) fn distance_error() -> PgError {
@@ -799,6 +834,24 @@ mod recv_tests {
         let err = TsQuery::recv(&phrase(16385)).unwrap_err();
         assert_eq!(err.message, "invalid tsquery: invalid phrase distance 16385");
         assert_eq!(err.sqlstate, SqlState::INTERNAL_ERROR);
+    }
+
+    #[test]
+    fn a_broken_tree_raises_the_errors_of_tsqueryrecv() {
+        // PostgreSQL 18.7: binary COPY of these bytes into a tsquery column.
+        let (and, or): ([u8; 2], [u8; 2]) = ([2, 2], [2, 3]);
+        let [a, b, c] = [val(b"a"), val(b"b"), val(b"c")];
+        for (size, items, message) in [
+            (1, and.to_vec(), "invalid pointer to right operand"),
+            (4, [&and[..], &a, &b, &c].concat(), "malformed tsquery: extra nodes"),
+            (2, [&a[..], &b].concat(), "malformed tsquery: extra nodes"),
+            (3, [&or[..], &and, &a].concat(), "malformed tsquery: operand not found"),
+        ] {
+            let err = TsQuery::recv(&query(size, &items)).unwrap_err();
+            assert_eq!((err.sqlstate, err.message.as_str()), (SqlState::INTERNAL_ERROR, message));
+        }
+        let err = TsQuery::recv(&query(2, &a)).unwrap_err();
+        assert_eq!((err.sqlstate, err.message.as_str()), (SqlState::PROTOCOL_VIOLATION, "insufficient data left in message"));
     }
 }
 
