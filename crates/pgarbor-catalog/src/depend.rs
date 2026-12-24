@@ -32,6 +32,7 @@
 //! | Constraint PK/UNIQUE/NOT NULL of table T | `col(T,k)` for each `columns` entry | Auto |
 //! | Constraint CHECK of T | `col(T,k)` for each `columns` entry | Auto; PLUS each `check.depends_on` entry | Normal (so a column referenced by a CHECK has BOTH an Auto and a Normal edge - oracle `t_c_check`) |
 //! | Constraint FOREIGN KEY of T | `col(T,k)` referencing columns | Auto; `col(RefT,j)` referenced columns | Normal; referenced index (`fk.ref_index`) | Normal |
+//! | Constraint FOREIGN KEY (not a partition's copy) whose `RefT` is partitioned | every partition of `RefT`, at any depth | Normal (see `derive_referenced_partitions`; `contracts/amendments/fk-referenced-partitions.md`) |
 //! | View/matview V | every `view.query.depends_on` entry | Normal |
 //! | Function F | namespace; every argument/return/default type (non-pinned); `depends_on`; default exprs' `depends_on` | Normal |
 //! Subtle (replicate): a Normal edge from a view to a COLUMN of a table is reported as "view v
@@ -52,7 +53,8 @@ use crate::env::CatalogEnv;
 use crate::model::*;
 use crate::snapshot::{CatalogSnapshot, UserTypeRef};
 use pgarbor_common::{Oid, Result};
-use std::collections::HashMap;
+use crate::data::CatalogData;
+use std::collections::{HashMap, HashSet};
 
 /// One dependency edge (a `pg_depend` row).
 // CONTRACT
@@ -93,6 +95,7 @@ impl DepGraph {
         for c in data.constraints.values() {
             derive_constraint(c, &mut out);
         }
+        derive_referenced_partitions(data, &mut out);
         for t in data.types.values() {
             derive_type(snapshot, t, &mut out);
         }
@@ -591,6 +594,37 @@ fn derive_constraint(c: &Constraint, out: &mut Vec<DepEntry>) {
             }
         }
         _ => {}
+    }
+}
+
+/// A foreign key that references a partitioned table depends on every partition below it, as PG records
+/// the constraint's dependency on each partition its rows can point into (PG `addFkRecurseReferenced`).
+/// PGArbor keeps one row per foreign key, so these edges stand in for the per-partition rows; see
+/// `contracts/amendments/fk-referenced-partitions.md`.
+fn derive_referenced_partitions(data: &CatalogData, out: &mut Vec<DepEntry>) {
+    let mut children: HashMap<Oid, Vec<Oid>> = HashMap::new();
+    for r in data.relations.values() {
+        if let Some((parent, _)) = &r.partition_of {
+            children.entry(*parent).or_default().push(r.oid);
+        }
+    }
+    for c in data.constraints.values() {
+        let Some(fk) = c.fk.as_ref() else { continue };
+        // The copies on partitions of a referencing table are not the constraint the user wrote.
+        if c.parent != 0 || !matches!(c.kind, ConstraintKind::ForeignKey) {
+            continue;
+        }
+        let me = ObjectAddress::constraint(c.oid);
+        let mut seen: HashSet<Oid> = HashSet::new();
+        let mut todo = vec![fk.ref_table];
+        while let Some(t) = todo.pop() {
+            for &p in children.get(&t).map(Vec::as_slice).unwrap_or(&[]) {
+                if seen.insert(p) {
+                    push(out, me, ObjectAddress::relation(p), DepType::Normal);
+                    todo.push(p);
+                }
+            }
+        }
     }
 }
 
