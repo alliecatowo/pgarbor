@@ -55,6 +55,8 @@ pub enum AfterEvent {
         old: Option<Vec<Datum>>,
         new: Option<Vec<Datum>>,
         tables: Option<usize>,
+        /// The columns the UPDATE assigned (PG `ats_modifiedcols`).
+        updated: Vec<i16>,
         /// Current when the event was queued; the trigger runs as it.
         role: Oid,
         /// The slots of the old and new row versions (PG `ate_ctid1`, `ate_ctid2`), whose pages stay
@@ -338,9 +340,9 @@ fn fire(ex: &mut Executor, event: AfterEvent) -> Result<()> {
 /// Fire `event`; only an AFTER trigger counts its own call.
 fn fire_uncounted(ex: &mut Executor, event: AfterEvent) -> Result<()> {
     match event {
-        AfterEvent::Trigger { trigger, table, event, old, new, tables, role, slots } => {
+        AfterEvent::Trigger { trigger, table, event, old, new, tables, updated, role, slots } => {
             let pins = ex.cx.txn.pin_pages(table, slots);
-            let run = |cx: &mut ExecContext| crate::triggers::fire_after(cx, trigger, table, event, old.as_deref(), new.as_deref(), tables);
+            let run = |cx: &mut ExecContext| crate::triggers::fire_after(cx, trigger, table, event, old.as_deref(), new.as_deref(), &updated, tables);
             // PG `AfterTriggerExecute` switches roles only when the current one differs.
             let done = if ex.cx.se.env.current_user() == role {
                 run(ex.cx)
