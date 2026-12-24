@@ -52,6 +52,7 @@
 //! entries remain valid and no value is skipped.
 //! `flush_all(engine)`: clean shutdown writes visible states of all branches in one commit (PG's
 //! shutdown checkpoint), so a clean reopen shows `log_cnt` as before.
+use crate::attempt::Effect;
 use crate::engine::Engine;
 use crate::error as core_error;
 use crate::sequence::state::{self, seq_key, Advance, SequenceParams, SequenceState};
@@ -381,6 +382,20 @@ impl Txn {
 
 /// `nextval(regclass)`.
 pub fn nextval(txn: &mut Txn, relid: RelId, params: &SequenceParams) -> Result<i64> {
+    let replayed = txn.replay_effect(|e| matches!(e, Effect::NextValue { relid: of, .. } if *of == relid));
+    if let Some(Effect::NextValue { value, .. }) = replayed {
+        let skey = (txn.database, relid);
+        let mut s = lock_session(txn);
+        s.last.insert(skey, value);
+        s.lastval = Some(skey);
+        return Ok(value);
+    }
+    let value = advance(txn, relid, params)?;
+    txn.record_effect(Effect::NextValue { relid, value });
+    Ok(value)
+}
+
+fn advance(txn: &mut Txn, relid: RelId, params: &SequenceParams) -> Result<i64> {
     txn.check_not_failed()?;
     // The caller sets `temp_writes` for a temporary sequence, which read-only transactions may advance.
     if !txn.temp_writes {
@@ -443,6 +458,8 @@ pub fn nextval(txn: &mut Txn, relid: RelId, params: &SequenceParams) -> Result<i
 
 /// `setval(regclass, bigint [, boolean])`; returns `value`.
 pub fn setval(txn: &mut Txn, relid: RelId, params: &SequenceParams, value: i64, is_called: bool) -> Result<i64> {
+    // What an abandoned attempt drew is no longer what comes next.
+    txn.forget_replay(|e| matches!(e, Effect::NextValue { relid: of, .. } if *of == relid));
     txn.check_not_failed()?;
     // The caller sets `temp_writes` for a temporary sequence, which read-only transactions may advance.
     if !txn.temp_writes {

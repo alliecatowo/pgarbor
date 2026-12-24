@@ -8,6 +8,7 @@
 //! each snapshot swap. Stale -> re-parse/re-bind/re-plan (PG: `cached plan must not change result
 //! type` 0A000 if the result descriptor changed for a protocol-level prepared statement; that
 //! check is the session layer's).
+use crate::data::CatalogData;
 use crate::model::{ObjClass, ObjectAddress};
 use crate::snapshot::CatalogSnapshot;
 use pgarbor_common::Oid;
@@ -158,3 +159,49 @@ pub fn table_children_changed(table: Oid, inv: &Invalidation, old: &CatalogSnaps
         _ => false,
     })
 }
+/// Whether what a statement relies on to write `table`, or a table under it, differs between `old` and `new`:
+/// the relation, its indexes, constraints, triggers and column types, and whatever is not tied to one
+/// relation (functions, rules and policies, roles). Other relations may have come and gone.
+pub fn writes_differ(old: &CatalogData, new: &CatalogData, table: Oid) -> bool {
+    if old.functions != new.functions || old.ext != new.ext || old.roles != new.roles || old.memberships != new.memberships {
+        return true;
+    }
+    let mut tables = vec![table];
+    let mut at = 0;
+    while let Some(table) = tables.get(at).copied() {
+        at += 1;
+        for data in [old, new] {
+            let children = data.relations.iter().filter(|(_, r)| r.inherits.contains(&table)).map(|(oid, _)| *oid);
+            let children: Vec<Oid> = children.filter(|oid| !tables.contains(oid)).collect();
+            tables.extend(children);
+        }
+        if old.relations.get(&table) != new.relations.get(&table) {
+            return true;
+        }
+        let types = old.relations.get(&table).into_iter().flat_map(|r| r.columns.iter().map(|c| c.type_id.oid));
+        for ty in types {
+            let domain = |data: &CatalogData| data.constraints.values().filter(|c| c.domain == ty).count();
+            if old.types.get(&ty) != new.types.get(&ty) || domain(old) != domain(new) {
+                return true;
+            }
+        }
+        let indexes = |data: &'_ CatalogData| data.indexes.iter().filter(|(_, i)| i.table == table).count();
+        let constraints = |data: &'_ CatalogData| {
+            data.constraints.values().filter(|c| c.table == table || c.fk.as_ref().is_some_and(|f| f.ref_table == table)).count()
+        };
+        let triggers = |data: &'_ CatalogData| data.triggers.values().filter(|t| t.relation == table).count();
+        if indexes(old) != indexes(new) || constraints(old) != constraints(new) || triggers(old) != triggers(new) {
+            return true;
+        }
+        let changed = old.indexes.iter().any(|(oid, i)| i.table == table && new.indexes.get(oid) != Some(i))
+            || old.constraints.iter().any(|(oid, c)| {
+                (c.table == table || c.fk.as_ref().is_some_and(|f| f.ref_table == table)) && new.constraints.get(oid) != Some(c)
+            })
+            || old.triggers.iter().any(|(oid, t)| t.relation == table && new.triggers.get(oid) != Some(t));
+        if changed {
+            return true;
+        }
+    }
+    false
+}
+

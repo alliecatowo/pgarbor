@@ -258,6 +258,7 @@ pub struct Txn {
     /// Statements that took a snapshot so far.
     pub(crate) statements: u64,
     pub(crate) overlay: Overlay,
+    pub(crate) attempts: crate::attempt::Attempts,
     /// Writes that depend on what is committed by then ([`Txn::write_if_unchanged`]).
     pub(crate) guarded: Vec<GuardedWrite>,
     /// Other sessions do not wait for this transaction's snapshot ([`Txn::hide_snapshot`]).
@@ -387,6 +388,7 @@ impl Txn {
             database_ops: Vec::new(),
             detached_sequences: None,
             overlay: Overlay::new(),
+            attempts: Default::default(),
             guarded: Vec::new(),
             snapshot_hidden: false,
             cursors: Default::default(),

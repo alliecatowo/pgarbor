@@ -51,7 +51,7 @@ pub struct Savepoint {
 
 /// Tables whose storage this transaction made, with the subtransaction that did (PG `rd_createSubid`
 /// and `rd_newRelfilelocatorSubid`). A committed subtransaction passes its tables on to its parent.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct NewStorage {
     created: HashMap<RelId, SubXactId>,
     replaced: HashMap<RelId, SubXactId>,
@@ -162,7 +162,7 @@ impl Txn {
         }
         self.read_only = self.savepoints[idx].read_only;
         self.savepoints.truncate(idx);
-        if self.savepoints.is_empty() {
+        if self.savepoints.is_empty() && self.attempts.open == 0 {
             self.overlay.set_logging(false)?;
         }
         Ok(())
@@ -237,7 +237,7 @@ impl Txn {
         }
         self.read_only = self.savepoints[idx].read_only;
         self.savepoints.truncate(idx);
-        if self.savepoints.is_empty() {
+        if self.savepoints.is_empty() && self.attempts.open == 0 {
             self.overlay.set_logging(false)?;
         }
         Ok(())
@@ -260,7 +260,7 @@ impl Txn {
         self.storage_changes.retain(|c| c.0 < from);
         self.read_only = self.savepoints[idx].read_only;
         self.savepoints.truncate(idx);
-        if self.savepoints.is_empty() {
+        if self.savepoints.is_empty() && self.attempts.open == 0 {
             self.overlay.set_logging(false)?;
         }
         if self.state == TxnState::Failed {

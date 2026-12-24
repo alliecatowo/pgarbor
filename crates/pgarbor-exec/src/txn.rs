@@ -17,6 +17,8 @@
 //!    * brand-new heap rows use [`ExecTxn::alloc_rowids`] + [`ExecTxn::put_fresh`] (no lock).
 //! 3. **Sequences and OIDs are non-transactional** (core `alloc`/`sequence::store`).
 //! 4. Every write method fails with 25P02 in a failed transaction and 25006 in a read-only one.
+use pgarbor_catalog::CatalogSnapshot;
+use pgarbor_core::attempt::Effect;
 use pgarbor_core::later::StorageChange;
 use pgarbor_core::ssi::{IndexItem, IndexItems};
 use pgarbor_core::txn::DatabaseSource;
@@ -489,6 +491,11 @@ pub trait ExecTxn: KvWrite {
     /// The latest committed rows of another database, `None` for one that stores none.
     fn committed_database(&self, oid: Oid) -> Result<Option<Box<dyn KvRead>>>;
 
+    /// Whether catalog changes committed since the statement was bound matter to writing `relid`.
+    fn catalog_change_concerns(&self, _relid: RelId) -> Result<bool> {
+        Ok(true)
+    }
+
     /// Whether catalog changes were committed since the statement read the catalog: it starts again
     /// (`error::catalog_retry`).
     fn catalog_moved_on(&self) -> Result<bool> {
@@ -586,6 +593,20 @@ fn lock_sequence(kv: &mut TxnKv<'_>, relid: RelId) -> Result<()> {
         return Err(crate::error::catalog_retry());
     }
     Ok(())
+}
+
+/// Whether catalog changes committed since the statement was bound matter to writing `relid`. Other sessions
+/// creating and dropping what the statement does not use must not start it again.
+pub fn catalog_change_concerns(kv: &TxnKv<'_>, relid: RelId) -> Result<bool> {
+    let (local, shared) = (pgarbor_catalog::ddl_lock_key(), pgarbor_catalog::shared_ddl_lock_key());
+    if kv.txn().catalog_matches_head(&[&local, &shared])? {
+        return Ok(false);
+    }
+    // With catalog changes of its own the transaction holds the lock: nobody else commits any.
+    let basis = kv.txn().statement_basis().filter(|_| !kv.txn().holds_key(&local));
+    let Some(bound) = basis.as_ref().and_then(|b| b.0.downcast_ref::<CatalogSnapshot>()) else { return Ok(true) };
+    let head = pgarbor_catalog::persist::load_data(&crate::ddl_driver::LatestCatalog { txn: kv })?;
+    Ok(pgarbor_catalog::invalidation::writes_differ(bound.data(), &head, relid))
 }
 
 /// Move the statement snapshot to the latest commit. If the catalog the statement was bound against
@@ -970,11 +991,8 @@ impl ExecTxn for TxnKv<'_> {
             && self.txn().isolation().uses_statement_snapshot()
             && !self.txn().snapshot_matches_head(None)?;
         let keeps_snapshot = !self.txn().isolation().uses_statement_snapshot();
-        let stale_writer = (mode == LockMode::RowExclusive || waited && keeps_snapshot)
-            && !self.txn().catalog_matches_head(&[
-                &pgarbor_catalog::ddl_lock_key(),
-                &pgarbor_catalog::shared_ddl_lock_key(),
-            ])?;
+        let stale_writer =
+            (mode == LockMode::RowExclusive || waited && keeps_snapshot) && catalog_change_concerns(self, relid)?;
         if stale_reader || stale_writer {
             return Err(crate::error::catalog_retry());
         }
@@ -992,6 +1010,10 @@ impl ExecTxn for TxnKv<'_> {
         Ok(true)
     }
 
+
+    fn catalog_change_concerns(&self, relid: RelId) -> Result<bool> {
+        catalog_change_concerns(self, relid)
+    }
 
     fn pin_snapshot(&mut self) {
         self.txn_mut().pin_snapshot();
@@ -1097,12 +1119,29 @@ impl ExecTxn for TxnKv<'_> {
     }
 
     fn advisory_lock(&mut self, key: AdvisoryKey, mode: AdvisoryMode, scope: AdvisoryScope, wait: bool) -> Result<bool> {
-        pgarbor_core::locks::advisory::lock(self.txn(), key, mode, scope, wait)
+        // A session lock is not given back when a statement is undone: the next attempt has it already.
+        let session = scope == AdvisoryScope::Session;
+        let wanted = |e: &Effect| matches!(e, Effect::AdvisoryLocked { key: k, mode: m } if *k == key && *m == mode);
+        if session && self.txn_mut().replay_effect(wanted).is_some() {
+            return Ok(true);
+        }
+        let got = pgarbor_core::locks::advisory::lock(self.txn(), key, mode, scope, wait)?;
+        if session && got {
+            self.txn_mut().record_effect(Effect::AdvisoryLocked { key, mode });
+        }
+        Ok(got)
     }
     fn advisory_unlock(&mut self, key: AdvisoryKey, mode: AdvisoryMode) -> Result<UnlockResult> {
-        pgarbor_core::locks::advisory::unlock(self.txn(), key, mode)
+        let wanted = |e: &Effect| matches!(e, Effect::AdvisoryUnlocked { key: k, mode: m, .. } if *k == key && *m == mode);
+        if let Some(Effect::AdvisoryUnlocked { result, .. }) = self.txn_mut().replay_effect(wanted) {
+            return Ok(result);
+        }
+        let result = pgarbor_core::locks::advisory::unlock(self.txn(), key, mode)?;
+        self.txn_mut().record_effect(Effect::AdvisoryUnlocked { key, mode, result: result.clone() });
+        Ok(result)
     }
     fn advisory_unlock_all(&mut self) -> Result<()> {
+        self.txn_mut().forget_replay(|e| !matches!(e, Effect::NextValue { .. }));
         pgarbor_core::locks::advisory::unlock_all(self.txn())
     }
 
