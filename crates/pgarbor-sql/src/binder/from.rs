@@ -810,6 +810,25 @@ fn bind_function_factor(
     let is_record = ret.oid == oids::RECORD;
     let rowtype = pgarbor_types::registry::base_type(b.env, ret.oid);
     let composite = !is_record && b.env.type_info(rowtype).map_or(false, |t| t.is_composite());
+    // PG `get_expr_result_type`: a pseudo-type result (not void, record or composite) gives the call no
+    // row description, so the function cannot be called in FROM. Pseudo-typed arrays such as `_record`
+    // are ordinary arrays and have an element type.
+    let pseudo_result = !is_record && !composite && outs.is_empty() && ret.oid != oids::VOID
+        && b.env.type_info(ret.oid).is_some_and(|t| t.typtype == b'p' && t.elem == 0);
+    if pseudo_result {
+        let fname = func_oid
+            .and_then(|f| match b.env.snapshot().function(f) {
+                Some(func) => Some(func.name.clone()),
+                None => pgarbor_types::catalog_data::builtin_proc(f).map(|p| p.name.to_string()),
+            })
+            .unwrap_or_default();
+        let mut e = PgError::new(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            format!("function \"{fname}\" in FROM has unsupported return type {}", pgarbor_types::names::display_name(b.env, ret.oid)),
+        );
+        e.position = pos;
+        return Err(e);
+    }
     // Errors about a column definition list that must not be there point at its first column.
     let defs_pos = alias.and_then(|a| a.columns.first()).and_then(|c| b.pos_span(c.name.span));
 
