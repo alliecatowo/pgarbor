@@ -18,6 +18,7 @@ mod subscription_stats_reset;
 mod indeterminate_collation_hashing;
 mod infinite_series_estimate;
 mod review_187;
+mod explain_subplan_under_limit;
 mod update_multiexpr_output;
 mod old_opclass_keys;
 mod with_statement_rules;
