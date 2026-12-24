@@ -86,11 +86,21 @@ pub fn encode_row(td: &TableDesc, row: &[Datum]) -> Result<Vec<u8>> {
 /// rows shorter than `ncols()` get the column `missing` value for every slot they lack (only for
 /// slots that are needed, when a mask is given). Dropped slots are always `Null`.
 pub fn decode_row(td: &TableDesc, bytes: &[u8], needed: Option<&[bool]>) -> Result<Vec<Datum>> {
-    decode_tuple(td, RowHeader::content(bytes)?, needed)
+    // The row id only fills in the header of a row stored without one.
+    let (header, tuple) = RowHeader::split(0, bytes)?;
+    decode_tuple(td, &header, tuple, needed)
 }
 
 /// [`decode_row`] of the bytes after the version header.
-fn decode_tuple(td: &TableDesc, bytes: &[u8], needed: Option<&[bool]>) -> Result<Vec<Datum>> {
+fn decode_tuple(td: &TableDesc, header: &RowHeader, bytes: &[u8], needed: Option<&[bool]>) -> Result<Vec<Datum>> {
+    let mut row = stored_values(td, bytes, needed)?;
+    if let Some(renamed) = &td.renamed_labels {
+        renamed.apply(td, header.xmin, &mut row)?;
+    }
+    Ok(row)
+}
+
+fn stored_values(td: &TableDesc, bytes: &[u8], needed: Option<&[bool]>) -> Result<Vec<Datum>> {
     let flags = match needed {
         None => {
             let stored = tuple::decode_row(bytes)?;
@@ -222,7 +232,7 @@ pub fn get_row_for_query(ex: &mut Executor, td: &TableDesc, rowid: u64) -> Resul
     };
     let Some(value) = value else { return Ok(None) };
     let (header, tuple) = RowHeader::split(rowid, &value)?;
-    Ok(Some((header, decode_tuple(td, tuple, None)?)))
+    Ok(Some((header, decode_tuple(td, &header, tuple, None)?)))
 }
 
 /// Whether a command nested in the running query (a trigger's or a volatile function's) wrote the row
@@ -274,7 +284,8 @@ impl Placement {
     }
 }
 
-/// Store a row using the mode selected by the current UPDATE.
+/// Store a row using the mode selected by the current UPDATE: `ForNoKeyUpdate` if the key stays, which the
+/// replaced version tells others.
 pub(crate) fn write_row_locked(
     ex: &mut Executor,
     td: &TableDesc,
@@ -313,7 +324,8 @@ pub(crate) fn write_row_locked(
     };
     put(ex, &stored(&header, rowid, &values, &tuple))?;
     // Now that this transaction holds the row, tell others that the old version ends.
-    header.xmax = ex.txn().end_version(td.oid, &old, cid);
+    header.xmax = ex.txn().end_version(td.oid, &old, cid, mode);
+    ex.txn().note_replaced(td.oid, rowid, &old);
     if header.xmax != 0 {
         put(ex, &stored(&header, rowid, &values, &tuple))?;
     }
@@ -408,7 +420,7 @@ pub fn renumber_rows(ex: &mut Executor, relid: Oid) -> Result<()> {
                 Some(td) => td,
                 None => crate::tabledesc::build_table_desc(ex.se(), relid)?,
             };
-            let values = toast::moved_values(ex, &td, &decode_tuple(&td, tuple, None)?, tuple.len(), RowHeader::long_values(&value)?)?;
+            let values = toast::moved_values(ex, &td, &decode_tuple(&td, &old, tuple, None)?, tuple.len(), RowHeader::long_values(&value)?)?;
             described = Some(td);
             values
         };
@@ -438,7 +450,7 @@ pub fn delete_heap(ex: &mut Executor, relid: Oid, rowid: u64) -> Result<bool> {
     let existed = ex.txn().delete(&row_key(relid, rowid))?;
     if let Some(old) = old {
         row_order::leave(ex.cx, relid, &old)?;
-        ex.txn().end_version(relid, &old, cid);
+        ex.txn().end_version(relid, &old, cid, LockMode::ForUpdate);
         ex.rt.versions.ended(relid, old);
     }
     Ok(existed)
@@ -471,15 +483,37 @@ pub enum RowLock {
 
 /// Lock the row `[td.oid][rowid]` and classify it (`ExecTxn::lock_and_read_latest`), decoding the
 /// returned bytes with [`decode_row`] (`needed = None`). Under REPEATABLE READ / SERIALIZABLE a
-/// concurrent change surfaces as the 40001 error of `lock_and_read_latest`.
+/// concurrent change surfaces as the 40001 error of `lock_and_read_latest`. For UPDATE and DELETE;
+/// see [`lock_row_for_select`].
 pub fn lock_row(ex: &mut Executor, td: &TableDesc, rowid: u64, mode: LockMode, policy: WaitPolicy) -> Result<RowLock> {
-    let key = row_key(td.oid, rowid);
-    match ex.txn().lock_and_read_latest(&key, mode, policy)? {
+    let read = ex
+        .txn()
+        .lock_and_read_latest(&row_key(td.oid, rowid), mode, policy)
+        .map_err(|e| moved_is_updated(ex, td.oid, rowid, e))?;
+    classify(ex, td, rowid, read)
+}
+
+/// [`lock_row`] for a SELECT with a locking clause and the queries of foreign keys, which PG runs as such
+/// (`nodeLockRows.c`): the 40001 error calls a concurrent deletion an update too. `ForKeyShare` ignores an
+/// UPDATE that keeps the key: [`lock_row_key_share`].
+pub fn lock_row_for_select(ex: &mut Executor, td: &TableDesc, rowid: u64, mode: LockMode, policy: WaitPolicy) -> Result<RowLock> {
+    if mode == LockMode::ForKeyShare {
+        return lock_row_key_share(ex, td, rowid, policy);
+    }
+    let read = ex.txn().lock_current(&row_key(td.oid, rowid), mode, policy)?;
+    if matches!(read, LatestRead::Locked { changed: true, .. }) && !ex.txn().isolation().uses_statement_snapshot() {
+        return Err(pgarbor_core::error::serialization_concurrent_update());
+    }
+    classify(ex, td, rowid, read)
+}
+
+fn classify(ex: &mut Executor, td: &TableDesc, rowid: u64, read: LatestRead) -> Result<RowLock> {
+    match read {
         LatestRead::NotAvailable => Ok(RowLock::NotAvailable),
         LatestRead::Locked { value: None, .. } => Ok(RowLock::Gone),
         LatestRead::Locked { value: Some(bytes), changed } => {
             let (header, tuple) = RowHeader::split(rowid, &bytes)?;
-            let row = decode_tuple(td, tuple, None)?;
+            let row = decode_tuple(td, &header, tuple, None)?;
             ex.rt.versions.locked(td.oid, rowid, header);
             if changed {
                 Ok(RowLock::Changed(row))
@@ -490,18 +524,122 @@ pub fn lock_row(ex: &mut Executor, td: &TableDesc, rowid: u64, mode: LockMode, p
     }
 }
 
+/// PG follows the versions of a row it locks, except into another partition: 40001 for a
+/// [`RowLock::Gone`] row that went there. Not for ON CONFLICT, which starts over.
+pub fn check_not_moved(ex: &mut Executor, relid: Oid, rowid: u64) -> Result<()> {
+    if ex.txn().row_moved_away(relid, rowid) {
+        return Err(PgError::new(
+            SqlState::SERIALIZATION_FAILURE,
+            "tuple to be locked was already moved to another partition due to concurrent update",
+        ));
+    }
+    Ok(())
+}
+
+/// Under a transaction snapshot a row that went to another partition is one that was updated.
+fn moved_is_updated(ex: &mut Executor, relid: Oid, rowid: u64, e: PgError) -> PgError {
+    if e.sqlstate == SqlState::SERIALIZATION_FAILURE && ex.txn().row_moved_away(relid, rowid) {
+        return pgarbor_core::error::serialization_concurrent_update();
+    }
+    e
+}
+
+/// PG `heap_lock_tuple` with `LockTupleKeyShare`. An UPDATE that keeps the key does not conflict with this
+/// lock, running or committed: the statement goes on with the version it read, whose values are the old
+/// ones, and a transaction snapshot raises no 40001. Only another key or a deletion counts as a change.
+fn lock_row_key_share(ex: &mut Executor, td: &TableDesc, rowid: u64, policy: WaitPolicy) -> Result<RowLock> {
+    let key = row_key(td.oid, rowid);
+    let read = get_stored(ex, td.oid, rowid)?;
+    let read = read.as_deref().map(|v| RowHeader::split(rowid, v)).transpose()?;
+    let mut lock = ex.txn().lock_current(&key, LockMode::ForKeyShare, policy)?;
+    if lock == LatestRead::NotAvailable
+        && let Some((version, _)) = &read
+        && conflict_is_with_later_version(ex, td.oid, &key, rowid, version)?
+    {
+        // PG `heap_lock_updated_tuple`: NOWAIT and SKIP LOCKED hold for the version read, not for the later
+        // ones, which it always waits for.
+        lock = ex.txn().lock_current(&key, LockMode::ForKeyShare, WaitPolicy::Block)?;
+    }
+    let (latest, mut changed) = match lock {
+        LatestRead::NotAvailable => return Ok(RowLock::NotAvailable),
+        LatestRead::Locked { value, changed } => (value, changed),
+    };
+    if let Some(bytes) = &latest {
+        let (header, tuple) = RowHeader::split(rowid, bytes)?;
+        ex.rt.versions.locked(td.oid, rowid, header);
+        let row = decode_tuple(td, &header, tuple, None)?;
+        // A row this transaction changed itself has its own rules, and they are the callers'.
+        let read = read.filter(|(version, _)| *version != header && !ex.cx.txn.is_own_xid(header.xmin));
+        if let Some((version, tuple)) = read {
+            let old = decode_tuple(td, &version, tuple, None)?;
+            // The version read, and those between it and the newest one.
+            let key_kept = ex.cx.txn.version_replaced(td.oid, &version).is_none_or(|r| r.key_kept)
+                && !ex.cx.txn.rekeyed_since_snapshot(td.oid, rowid);
+            if key_kept && !td.key_changed(&old, &row) {
+                return Ok(RowLock::Current(old));
+            }
+            changed = true;
+        }
+        if !changed {
+            return Ok(RowLock::Current(row));
+        }
+        if ex.txn().isolation().uses_statement_snapshot() {
+            return Ok(RowLock::Changed(row));
+        }
+    } else if !changed || ex.txn().isolation().uses_statement_snapshot() {
+        return Ok(RowLock::Gone);
+    }
+    Err(pgarbor_core::error::serialization_concurrent_update())
+}
+
+/// Whether the version of the row that the statement read was replaced under the same key, so that a lock
+/// FOR KEY SHARE has to wait for belongs to a later version of the row.
+fn conflict_is_with_later_version(
+    ex: &mut Executor,
+    relid: Oid,
+    key: &[u8],
+    rowid: u64,
+    read: &RowHeader,
+) -> Result<bool> {
+    let Some(replaced) = ex.txn().version_replaced(relid, read).filter(|r| r.key_kept) else { return Ok(false) };
+    if replaced.running {
+        return Ok(true);
+    }
+    // Whoever replaced it is done: with a commit there is a newer version, else this one is current.
+    let latest = ex.txn().latest_scan_vec(Bound::Included(key), Bound::Included(key), 1)?;
+    let latest = latest.first().map(|(_, v)| RowHeader::split(rowid, v)).transpose()?;
+    Ok(latest.is_none_or(|(header, _)| header != *read))
+}
+
 /// The CONTEXT PG gives an error raised while waiting for another transaction's row lock
 /// (`XactLockTableWaitErrorCb`): deadlock, lock timeout or cancellation. `action` is the operation
-/// that was waiting (`updating`, `deleting`).
-pub fn wait_context(e: PgError, td: &TableDesc, rowid: u64, action: &str) -> PgError {
-    let waiting = [SqlState::DEADLOCK_DETECTED, SqlState::LOCK_NOT_AVAILABLE, SqlState::QUERY_CANCELED];
-    if !waiting.contains(&e.sqlstate) {
+/// that was waiting (`updating`, `deleting`, `locking`, `inserting index`).
+pub fn wait_context(ex: &mut Executor, e: PgError, td: &TableDesc, rowid: u64, action: &str) -> PgError {
+    if !is_wait_error(&e) {
         return e;
     }
-    match pgarbor_types::tid::rowid_text(rowid) {
-        Ok(tid) => e.with_context_line(format!("while {action} tuple {tid} in relation \"{}\"", td.name)),
-        Err(_) => e,
+    let slot = newest_version(ex, td.oid, rowid).ok().flatten().map_or(rowid, |v| v.slot);
+    wait_context_at(e, slot, &td.name, action)
+}
+
+/// [`wait_context`] for the version in `slot` and a relation, or index, called `name`.
+pub fn wait_context_at(e: PgError, slot: u64, name: &str, action: &str) -> PgError {
+    match pgarbor_types::tid::rowid_text(slot) {
+        Ok(tid) if is_wait_error(&e) => e.with_context_line(format!("while {action} tuple {tid} in relation \"{name}\"")),
+        _ => e,
     }
+}
+
+/// Whether `e` ended a wait for a lock.
+fn is_wait_error(e: &PgError) -> bool {
+    [SqlState::DEADLOCK_DETECTED, SqlState::LOCK_NOT_AVAILABLE, SqlState::QUERY_CANCELED].contains(&e.sqlstate)
+}
+
+/// The newest committed version of a row, or this transaction's own.
+pub fn newest_version(ex: &mut Executor, relid: Oid, rowid: u64) -> Result<Option<RowHeader>> {
+    let key = row_key(relid, rowid);
+    let newest = ex.txn().latest_scan_vec(Bound::Included(&key), Bound::Included(&key), 1)?;
+    newest.first().map(|(_, stored)| RowHeader::split(rowid, stored).map(|(version, _)| version)).transpose()
 }
 
 /// Delete EVERY key whose first four bytes equal `relid` (a table's heap rows or an index's
@@ -547,7 +685,11 @@ fn delete_keys_of(ex: &mut Executor, relid: Oid, latest: bool) -> Result<u64> {
         };
         let n = batch.len();
         for (k, _) in batch {
-            if ex.txn().delete(&k)? {
+            if latest {
+                // Nobody else writes to the relation: the caller holds ACCESS EXCLUSIVE.
+                ex.txn().delete_fresh(&k)?;
+                deleted += 1;
+            } else if ex.txn().delete(&k)? {
                 deleted += 1;
             }
             last = Some(k);
@@ -660,7 +802,7 @@ impl HeapCursor {
         }
         let Some(row) = self.next_stored(ex)? else { return Ok(None) };
         self.long_values = row.long_values()?;
-        let values = decode_tuple(td, row.tuple(), needed)?;
+        let values = decode_tuple(td, &row.version, row.tuple(), needed)?;
         Ok(Some((row.rowid, row.version, values)))
     }
 
@@ -766,6 +908,7 @@ mod tests {
             checks: Vec::new(),
             virtual_not_null: Vec::new(),
             stored_generated: Vec::new(),
+            renamed_labels: None,
             fks_out: Vec::new(),
             fks_in: Vec::new(),
         }

@@ -3,10 +3,10 @@
 //! numbers (`ctid`) of the tables it rewrote.
 use crate::alloc;
 use crate::locks::mode::LockMode;
-use crate::rowmarks::{EndedRun, StorageKey};
+use crate::rowmarks::{EndedRun, Replaced, StorageKey};
 use crate::txn::Txn;
 use crate::types::SubXactId;
-use pgarbor_common::{PgError, RelId, Result, RowHeader, SqlState};
+use pgarbor_common::{CommitSeq, PgError, RelId, Result, RowHeader, SqlState};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 
@@ -33,6 +33,10 @@ pub(crate) struct TxnVersions {
     /// ended, which have room for one number only.
     combos: HashMap<(u32, u32), u32>,
     ended: Vec<EndedRun>,
+    /// Row ids of rows this transaction moved to another partition.
+    moved_away: Vec<EndedRun>,
+    /// Row ids of rows this transaction gave a version that FOR KEY SHARE of an older one conflicts with.
+    rekeyed: Vec<EndedRun>,
     storages: Storages,
     /// Tables that hold slots their row ids do not tell.
     moved: BTreeSet<RelId>,
@@ -66,15 +70,17 @@ impl TxnVersions {
         *self.combos.entry((cmin, cmax)).or_insert(next)
     }
 
-    fn note_ended(&mut self, xid: u64, key: StorageKey, slot: u64) {
-        if let Some(run) = self.ended.last_mut().filter(|r| r.xid == xid && r.key == key) {
-            if run.last.checked_add(1) == Some(slot) {
-                run.last = slot;
-                return;
-            }
+}
+
+/// Add `n` (a slot or a row id) to `runs`.
+fn extend(runs: &mut Vec<EndedRun>, xid: u64, key: StorageKey, n: u64) {
+    if let Some(run) = runs.last_mut().filter(|r| r.xid == xid && r.key == key) {
+        if run.last.checked_add(1) == Some(n) {
+            run.last = n;
+            return;
         }
-        self.ended.push(EndedRun { xid, key, first: slot, last: slot });
     }
+    runs.push(EndedRun { xid, key, first: n, last: n });
 }
 
 /// Row ids and slots of new rows: the first ones fill slots VACUUM freed, which places them before rows
@@ -221,14 +227,50 @@ impl Txn {
         self.engine.row_marks().lock_version(key, v.slot, v.xmax, xid, &own, mode);
     }
 
-    /// Command `cid` deletes or replaces the row version `v`. Returns the `xmax` a replacement is
+    /// Command `cid` deletes or replaces the row version `v`, which takes the row lock `mode`
+    /// (`ForNoKeyUpdate` if the replacement has the same key). Returns the `xmax` a replacement is
     /// written with.
-    pub fn end_version(&mut self, relid: RelId, v: &RowHeader, cid: u32) -> u64 {
+    pub fn end_version(&mut self, relid: RelId, v: &RowHeader, cid: u32, mode: LockMode) -> u64 {
         let xid = self.write_xid();
         let key = self.storage_key(relid);
         let cid = if self.versions.own.contains(&v.xmin) { self.versions.combo(v.cid, cid) } else { cid };
-        self.versions.note_ended(xid, key, v.slot);
-        self.engine.row_marks().end_version(key, v.slot, v.xmax, xid, cid)
+        extend(&mut self.versions.ended, xid, key, v.slot);
+        self.engine.row_marks().end_version(key, v.slot, v.xmax, xid, cid, mode)
+    }
+
+    /// How the row version `v` was replaced, `None` if it was not ([`crate::rowmarks::RowMarks::replaced`]).
+    pub fn version_replaced(&self, relid: RelId, v: &RowHeader) -> Option<Replaced> {
+        self.engine.row_marks().replaced(&self.storage_key(relid), v.slot)
+    }
+
+    /// The version `old` of row `rowid` was replaced by this transaction. If that took FOR UPDATE, because the key
+    /// changed or the version was locked so before, whoever read this version or an older one learns it from
+    /// [`Txn::rekeyed_since_snapshot`].
+    pub fn note_replaced(&mut self, relid: RelId, rowid: u64, old: &RowHeader) {
+        if self.version_replaced(relid, old).is_some_and(|r| !r.key_kept) {
+            let xid = self.write_xid();
+            let key = self.storage_key(relid);
+            extend(&mut self.versions.rekeyed, xid, key, rowid);
+        }
+    }
+
+    /// Whether a transaction that the snapshot does not see replaced a version of row `rowid` in a way that FOR KEY
+    /// SHARE conflicts with. PG `heap_lock_updated_tuple` finds that on the way to the newest version.
+    pub fn rekeyed_since_snapshot(&self, relid: RelId, rowid: u64) -> bool {
+        let Some(snapshot) = self.snapshot.as_ref() else { return false };
+        self.engine.row_marks().rekeyed_after(&self.storage_key(relid), rowid, snapshot.commit_seq)
+    }
+
+    /// This transaction deletes row `rowid` to store it in another partition.
+    pub fn move_row_away(&mut self, relid: RelId, rowid: u64) {
+        let xid = self.write_xid();
+        let key = self.storage_key(relid);
+        extend(&mut self.versions.moved_away, xid, key, rowid);
+    }
+
+    /// Whether a transaction that this one overlapped committed the move of row `rowid` to another partition.
+    pub fn row_moved_away(&self, relid: RelId, rowid: u64) -> bool {
+        self.engine.row_marks().moved_away(&self.storage_key(relid), rowid)
     }
 
     /// `xmax` and `cmin`/`cmax` of the row version `v` as of now. PostgreSQL stores one command id per
@@ -238,6 +280,12 @@ impl Txn {
             Some(mark) => (mark.xmax, mark.cid.unwrap_or(v.cid)),
             None => (v.xmax, v.cid),
         }
+    }
+
+    /// Whether another transaction that is still running deleted or replaced the row version `v`.
+    pub fn ended_by_other(&self, relid: RelId, v: &RowHeader) -> bool {
+        let own = |x: u64| self.versions.own.contains(&x);
+        self.engine.row_marks().being_ended(&self.storage_key(relid), v.slot, &own)
     }
 
     /// `ROLLBACK TO`: the subtransactions from `from` on are over. Commands and slots stay consumed.
@@ -255,6 +303,8 @@ impl Txn {
         }
         if !aborted.is_empty() {
             self.versions.ended.retain(|run| !aborted.contains(&run.xid));
+            self.versions.moved_away.retain(|run| !aborted.contains(&run.xid));
+            self.versions.rekeyed.retain(|run| !aborted.contains(&run.xid));
             self.engine.row_marks().finish(&aborted, 0, Vec::new());
         }
     }
@@ -297,8 +347,10 @@ impl Txn {
         }
     }
 
-    /// The transaction ended: other transactions stop seeing it as a holder of rows. Idempotent.
-    pub(crate) fn finish_versions(&mut self, committed: bool) {
+    /// The transaction ended, `seq` tells with which commit: other transactions stop seeing it as a holder of
+    /// rows. Idempotent.
+    pub(crate) fn finish_versions(&mut self, seq: Option<CommitSeq>) {
+        let committed = seq.is_some();
         let versions = std::mem::take(&mut self.versions);
         let marks = self.engine.row_marks();
         if !committed {
@@ -309,12 +361,19 @@ impl Txn {
         }
         if !versions.own.is_empty() {
             let own: Vec<u64> = versions.own.into_iter().collect();
-            marks.finish(&own, self.engine.peek_next_txn_id(), if committed { versions.ended } else { Vec::new() });
+            let horizon = self.engine.peek_next_txn_id();
+            if let Some(seq) = seq {
+                marks.rows_moved(horizon, versions.moved_away);
+                marks.rows_rekeyed(horizon, seq, versions.rekeyed);
+            }
+            marks.finish(&own, horizon, if committed { versions.ended } else { Vec::new() });
         }
         marks.prune(|| {
+            // Read first: an importer is listed before the exporter it copies is dropped.
+            let imported = self.engine.exported.horizon().unwrap_or(u64::MAX);
             let sessions = self.engine.sessions().all();
             let others = sessions.iter().filter(|s| s.id != self.session.id);
-            others.filter_map(|s| s.activity().txn).map(|x| x.0).min().unwrap_or(u64::MAX)
+            others.filter_map(|s| s.activity().txn).map(|x| x.0).min().unwrap_or(u64::MAX).min(imported)
         });
     }
 }

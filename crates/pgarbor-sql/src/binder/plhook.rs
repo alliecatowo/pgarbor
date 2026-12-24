@@ -17,10 +17,12 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use pgarbor_common::{Oid, PgError, Result, SqlState};
+use sqlparser::ast::Statement;
 
 use super::context::{BindContext, BindOutput};
+use crate::extra_stmt::ExtraStatement;
 use crate::ir::{BoundExpr, TransitionTable};
-use crate::parser::RawStatement;
+use crate::parser::{Parsed, RawStatement};
 use crate::source::SourceMap;
 
 /// Who wins when a name is both a column and a variable (module docs).
@@ -65,7 +67,14 @@ pub trait PlVarHook {
 struct Active {
     /// The statement the hook serves; null while no statement has one ([`suspend`]).
     src: *const SourceMap,
+    /// `None` with a `src`: a utility statement of a routine ([`is_analyzed`]).
     hook: Option<Rc<dyn PlVarHook>>,
+}
+
+impl Active {
+    fn serves(&self, src: &SourceMap) -> bool {
+        self.hook.is_some() && std::ptr::eq(self.src, src)
+    }
 }
 
 thread_local! {
@@ -86,10 +95,44 @@ impl Drop for Guard {
 
 /// Bind `stmt` (like [`super::bind`]) with `hook` resolving variable references (module docs).
 pub fn bind_with_hook(stmt: &RawStatement, ctx: &BindContext, hook: Rc<dyn PlVarHook>) -> Result<BindOutput> {
+    let hook = is_analyzed(&stmt.parsed).then_some(hook);
     // `src` is only compared by address, never dereferenced.
-    ACTIVE.with(|a| a.borrow_mut().push(Active { src: &*stmt.source as *const SourceMap, hook: Some(hook) }));
+    ACTIVE.with(|a| a.borrow_mut().push(Active { src: &*stmt.source as *const SourceMap, hook }));
     let _guard = Guard;
     super::dispatch::bind_statement(stmt, ctx)
+}
+
+/// Whether parse analysis transforms the expressions of `stmt` (PG `transformStmt`). Those of the other
+/// utility statements (a CHECK, a default, a view's query, ...) are transformed when the statement runs,
+/// where neither the variables nor the `$n` of the routine are known.
+pub fn is_analyzed(stmt: &Parsed) -> bool {
+    match stmt {
+        Parsed::Ast(ast) => match &**ast {
+            Statement::Query(_)
+            | Statement::Insert(_)
+            | Statement::Update(_)
+            | Statement::Delete(_)
+            | Statement::Merge(_)
+            | Statement::Explain { .. }
+            | Statement::Call(_) => true,
+            Statement::CreateTable(ct) => ct.query.is_some(),
+            Statement::CreateView(v) => v.materialized,
+            _ => false,
+        },
+        Parsed::Extra(ExtraStatement::CreateTableAsExecute { .. }) => true,
+        Parsed::Extra(_) => false,
+    }
+}
+
+/// Bind `f` with neither variables nor `$n` in scope: the arguments of an `EXECUTE` inside `EXPLAIN` or
+/// `CREATE TABLE AS`, which are transformed when it runs.
+pub(crate) fn without_variables<T>(src: &SourceMap, f: impl FnOnce() -> T) -> T {
+    if !hook_active(src) {
+        return f();
+    }
+    ACTIVE.with(|a| a.borrow_mut().push(Active { src, hook: None }));
+    let _guard = Guard;
+    f()
 }
 
 /// No name is a variable until the result is dropped: stored text is being bound
@@ -109,7 +152,7 @@ pub(crate) fn without_hook<T>(f: impl FnOnce() -> T) -> T {
 /// Run `f` with the hook active for the statement whose source is `src`, if any.
 fn with_hook<T>(src: &SourceMap, f: impl FnOnce(&dyn PlVarHook) -> Result<Option<T>>) -> Result<Option<T>> {
     let hook = ACTIVE.with(|a| {
-        a.borrow().last().filter(|act| std::ptr::eq(act.src, src as *const SourceMap)).and_then(|act| act.hook.clone())
+        a.borrow().last().filter(|act| act.serves(src)).and_then(|act| act.hook.clone())
     });
     match hook {
         Some(h) => f(&*h),
@@ -133,8 +176,7 @@ pub fn resolve_with_hook(
     column: impl FnOnce() -> Result<Option<BoundExpr>>,
 ) -> Result<Option<BoundExpr>> {
     let mut column = Some(column);
-    let active = ACTIVE.with(|a| a.borrow().last().is_some_and(|act| std::ptr::eq(act.src, src as *const SourceMap)));
-    if !active {
+    if !hook_active(src) {
         return match column.take() {
             Some(c) => c(),
             None => Ok(None),
@@ -169,6 +211,10 @@ pub fn resolve_with_hook(
 
 /// `$n` limit of the routine whose statement has source `src` ([`PlVarHook::param_count`]).
 pub fn param_limit(src: &SourceMap) -> Option<u32> {
+    let utility = ACTIVE.with(|a| a.borrow().last().is_some_and(|act| act.hook.is_none() && std::ptr::eq(act.src, src)));
+    if utility {
+        return Some(0);
+    }
     with_hook(src, |h| Ok(h.param_count())).ok().flatten()
 }
 
@@ -189,5 +235,5 @@ pub fn defer_arbiter_inference(src: &SourceMap) -> bool {
 
 /// True when a hook is active for the statement with source `src`.
 pub fn hook_active(src: &SourceMap) -> bool {
-    ACTIVE.with(|a| a.borrow().last().is_some_and(|act| std::ptr::eq(act.src, src as *const SourceMap)))
+    ACTIVE.with(|a| a.borrow().last().is_some_and(|act| act.serves(src)))
 }

@@ -102,6 +102,15 @@ pub fn check_alter_view_check_option(b: &mut Binder, view: pgarbor_common::Oid, 
     }
 }
 
+fn has_param(q: &mut BoundQuery) -> Result<bool> {
+    let mut found = false;
+    super::rule_walk::walk_query(q, 0, &mut |e, _| {
+        found |= matches!(e.kind, ExprKind::Param(_));
+        Ok(found)
+    })?;
+    Ok(found)
+}
+
 /// `Statement::CreateView`.
 ///
 /// PG reference: `commands/view.c` `DefineView` (parse analysis first, then the WITH CHECK OPTION
@@ -139,6 +148,13 @@ pub fn bind_create_view(b: &mut Binder, stmt: &Statement) -> Result<BoundStateme
     let bound = bind_subselect(b, &cv.query, &[]);
     b.keep_virtual_columns = keep_before;
     let mut bq = bound?;
+    // PG `transformCreateTableAsStmt`: the query is run again by REFRESH, when the values are gone.
+    if cv.materialized && super::plhook::hook_active(b.src) && has_param(&mut bq)? {
+        return Err(PgError::new(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            "materialized views may not be defined using bound parameters",
+        ));
+    }
     // Parameters are not allowed in a view definition (`fixed_paramref_hook` with zero parameters).
     if b.params.max_referenced > 0 {
         return Err(diag::no_such_parameter(b.params.max_referenced, None));

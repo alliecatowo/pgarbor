@@ -20,7 +20,7 @@ use crate::txn::TxnSnapshot;
 use pgarbor_common::{KvIter, PgError, Result};
 use pgarbor_storage::WriteBatch;
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::collections::btree_map;
 use std::iter::Peekable;
 use std::ops::Bound;
@@ -85,6 +85,8 @@ pub struct Overlay {
     pub(crate) map: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     pub(crate) undo: Vec<UndoRecord>,
     pub(crate) logging: bool,
+    /// Keys of `map` that only this transaction reads: a commit leaves them out ([`Overlay::put_private`]).
+    private: BTreeSet<Vec<u8>>,
     /// Open statement read views.
     views: Vec<Weak<Mutex<BeforeImages>>>,
     /// Sum of key + value lengths currently in `map` (diagnostics / memory limits).
@@ -224,6 +226,27 @@ impl Overlay {
         Ok(())
     }
 
+    /// `put` for a key no transaction ever commits: what this transaction still has to find although the
+    /// committed data has moved on.
+    pub fn put_private(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        self.private.insert(key.to_vec());
+        self.put(key, value)
+    }
+
+    /// Whether a commit leaves `key` out ([`Overlay::put_private`]).
+    pub(crate) fn is_private(&self, key: &[u8]) -> bool {
+        self.private.contains(key)
+    }
+
+    /// The entries a commit applies.
+    pub fn committed_entries(&self) -> BTreeMap<Vec<u8>, Option<Vec<u8>>> {
+        let mut map = self.map.clone();
+        for key in &self.private {
+            map.remove(key);
+        }
+        map
+    }
+
     /// Record a tombstone (`None` entry), logging as `put`. Always records the tombstone, even if
     /// the key is not in the snapshot (applying a delete of an absent key is harmless).
     pub fn delete(&mut self, key: &[u8]) -> Result<()> {
@@ -294,7 +317,7 @@ impl Overlay {
 
     /// Copy into a storage batch for commit (keys/values cloned; tombstones become deletes).
     pub fn to_batch(&self) -> Result<WriteBatch> {
-        Ok(WriteBatch::from_map(self.map.clone()))
+        Ok(WriteBatch::from_map(self.committed_entries()))
     }
 
     /// Drop everything (rollback).
@@ -306,6 +329,7 @@ impl Overlay {
             }
         }
         self.map.clear();
+        self.private.clear();
         self.undo.clear();
         self.bytes = 0;
     }

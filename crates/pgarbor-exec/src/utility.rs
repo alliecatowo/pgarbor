@@ -52,14 +52,11 @@ use crate::txn::ExecTxn;
 use crate::tabledesc;
 
 pub fn exec_lock(cx: &mut ExecContext, l: &BoundLock) -> Result<ExecResult> {
-    // lockcmds.c `LockTableCommand`: modes above ROW EXCLUSIVE are writes.
-    if lock_level(l.mode) > 3 {
-        cx.txn.check_writable("LOCK TABLE")?;
-    }
+    // Every mode is allowed in a read-only transaction (utility.c `ClassifyUtilityCommandAsReadOnly`).
     let core_mode = core_lock_mode(l.mode);
     let mask = lock_acl_mask(l.mode);
     let policy = if l.nowait { WaitPolicy::NoWait } else { WaitPolicy::Block };
-    for &oid in &l.tables {
+    for (&oid, (schema, written)) in l.tables.iter().zip(&l.names) {
         let name = {
             let rel = cx.se.env.snapshot().relation(oid).ok_or_else(|| error::relation_vanished(oid))?;
             if !lockable_kind(&rel.kind) {
@@ -73,8 +70,12 @@ pub fn exec_lock(cx: &mut ExecContext, l: &BoundLock) -> Result<ExecResult> {
         };
         perm::require_relation_privilege(&cx.se, oid, mask, &[])?;
         cx.check_interrupts()?;
-        if !cx.txn.lock_relation(oid, core_mode, policy)? {
+        if !cx.txn.lock_named_relation(oid, core_mode, policy)? {
             return Err(error::relation_lock_not_available(&name));
+        }
+        if !still_meant(cx, oid, schema.as_deref(), written, mask)? {
+            cx.txn.unlock_relation(oid, core_mode)?;
+            return Err(error::catalog_retry());
         }
         if l.recursive.contains(&oid) {
             lock_descendants(cx, oid, core_mode, policy)?;
@@ -82,6 +83,28 @@ pub fn exec_lock(cx: &mut ExecContext, l: &BoundLock) -> Result<ExecResult> {
         lock_view_sources(cx, oid, l, core_mode, policy, mask)?;
     }
     Ok(ExecResult::command("LOCK TABLE"))
+}
+
+/// Whether the relation just locked is still what the statement's name stands for (PG
+/// `RangeVarGetRelidExtended`): while this one waited, another transaction may have dropped or renamed it,
+/// or created one of that name earlier in the search path. A privilege revoked meanwhile is refused.
+fn still_meant(cx: &mut ExecContext, oid: Oid, schema: Option<&str>, name: &str, mask: u32) -> Result<bool> {
+    if !cx.txn.catalog_moved_on()? {
+        return Ok(true);
+    }
+    let latest = CatalogSnapshot::load(&LatestKv(&*cx.txn))?;
+    let latest = cx.se.env.with_snapshot(latest);
+    let named = latest.lookup_class(schema, name)? == Some(ClassRef::Relation(oid));
+    let (Some(bound), Some(now)) = (cx.se.env.snapshot().relation(oid), latest.snapshot().relation(oid)) else { return Ok(false) };
+    let same = named && bound.view == now.view;
+    if same {
+        // PG `RangeVarCallbackForLockTable` checks again against the catalog of now.
+        let bound = std::mem::replace(&mut cx.se.env, latest);
+        let allowed = perm::require_relation_privilege(&cx.se, oid, mask, &[]);
+        cx.se.env = bound;
+        allowed?;
+    }
+    Ok(same)
 }
 
 /// PG `LockViewRecurse`: locking a view locks the tables and views its query reads.
@@ -873,7 +896,6 @@ fn reindex_plan(snap: &CatalogSnapshot, targets: &[Oid]) -> Result<Vec<ReindexIt
 /// REINDEX: per item take ShareLock on the table (PG `reindex_relation`), then for each index
 /// delete its entry data and rebuild it from the heap. `multiple`: REINDEX SCHEMA, DATABASE or SYSTEM.
 fn reindex(cx: &mut ExecContext, targets: &[Oid], concurrently: bool, multiple: bool) -> Result<ExecResult> {
-    cx.txn.check_writable("REINDEX")?;
     // REINDEX TABLE and REINDEX INDEX need MAINTAIN on the table; SCHEMA and DATABASE skip the tables
     // the role may not maintain instead.
     if !multiple {
@@ -923,6 +945,10 @@ fn nothing_to_reindex(cx: &mut ExecContext, item: &ReindexItem, what: &str) -> R
 fn lock_for_reindex(cx: &mut ExecContext, item: &ReindexItem) -> Result<()> {
     if !cx.txn.lock_relation(item.table, CoreLockMode::Share, WaitPolicy::Block)? {
         return Err(error::relation_lock_not_available(&item.name));
+    }
+    // Readers of the table have its indexes locked until their transactions end.
+    for index in &item.indexes {
+        cx.txn.lock_more(*index, CoreLockMode::AccessExclusive)?;
     }
     Ok(())
 }
@@ -1102,7 +1128,7 @@ mod tests {
         let s = NoServices;
         let se = SessionEnv::new(env, IoConfig::default(), &g, &s, &cell, 0, 0);
         let mut cx = ExecContext::new(&mut txn, se);
-        let stmt = BoundLock { tables: vec![999_999], recursive: Vec::new(), mode: LockMode::AccessShare, nowait: false };
+        let stmt = BoundLock { tables: vec![999_999], names: vec![(None, "gone".into())], recursive: Vec::new(), mode: LockMode::AccessShare, nowait: false };
         assert!(exec_lock(&mut cx, &stmt).is_err());
     }
 
@@ -1116,7 +1142,7 @@ mod tests {
         let se = SessionEnv::new(env, IoConfig::default(), &g, &s, &cell, 0, 0);
         let mut cx = ExecContext::new(&mut txn, se);
         // pg_class is OID 1259 and readable by everyone.
-        let stmt = BoundLock { tables: vec![1259], recursive: Vec::new(), mode: LockMode::AccessShare, nowait: true };
+        let stmt = BoundLock { tables: vec![1259], names: vec![(None, "pg_class".into())], recursive: Vec::new(), mode: LockMode::AccessShare, nowait: true };
         assert_eq!(exec_lock(&mut cx, &stmt).unwrap().tag(), "LOCK TABLE");
     }
 

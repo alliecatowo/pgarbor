@@ -823,6 +823,12 @@ pub enum TransactionStmt {
     ImportSnapshot(String),
     /// `SET SESSION CHARACTERISTICS AS TRANSACTION ...`.
     SetSessionCharacteristics(TxnModes),
+    /// `PREPARE TRANSACTION 'gid'`.
+    PrepareTransaction(String),
+    /// `COMMIT PREPARED 'gid'`.
+    CommitPrepared(String),
+    /// `ROLLBACK PREPARED 'gid'`.
+    RollbackPrepared(String),
 }
 
 /// `SET` scope.
@@ -1065,6 +1071,9 @@ pub enum LockMode {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BoundLock {
     pub tables: Vec<Oid>,
+    /// The schema and name each of `tables` was written with: what they stand for is looked up again
+    /// after a wait for a lock.
+    pub names: Vec<(Option<String>, String)>,
     /// The named tables not written `ONLY`, and the tables the named views read with their children:
     /// their inheritance descendants are locked like them, without a privilege check of their own.
     pub recursive: Vec<Oid>,
@@ -1375,6 +1384,9 @@ impl BoundStatement {
                 TransactionStmt::SetTransaction(_)
                 | TransactionStmt::ImportSnapshot(_)
                 | TransactionStmt::SetSessionCharacteristics(_) => "SET".into(),
+                TransactionStmt::PrepareTransaction(_) => "PREPARE TRANSACTION".into(),
+                TransactionStmt::CommitPrepared(_) => "COMMIT PREPARED".into(),
+                TransactionStmt::RollbackPrepared(_) => "ROLLBACK PREPARED".into(),
             },
             BoundStatement::Set(_) | BoundStatement::SetRole { .. } | BoundStatement::SetSessionAuthorization { .. } => {
                 "SET".into()

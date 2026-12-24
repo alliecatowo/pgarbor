@@ -39,7 +39,7 @@ use super::coerce::coerce_to_specific;
 use super::context::{BindContext, Binder, BoundArg, ExprCtx};
 use super::ddl_function::{check_plpgsql_body, invalid_fn_def, with_empty_scope, INVALID_FUNCTION_DEFINITION};
 use super::expr::bind_expr;
-use super::plhook::{bind_with_hook, PlConflict, PlVarHook};
+use super::plhook::{bind_with_hook, is_analyzed, PlConflict, PlVarHook};
 use super::stored::store_expr;
 use super::types::{lookup_data_type, resolve_data_type};
 use crate::deparse::query::{deparse_routine_body, statement_references, xml_name_record};
@@ -468,7 +468,8 @@ fn interpret_params(
             }
             let pos = b.pos(e);
             param.default = Some(with_empty_scope(b, |b| {
-                let bound = bind_expr(b, e, ExprCtx::column_default())?;
+                // A name is looked up, and not found, where a column default refuses it (PG `transformColumnRef`).
+                let bound = bind_expr(b, e, ExprCtx { columns_ok: true, ..ExprCtx::column_default() })?;
                 let bound = coerce_to_specific(b, &BoundArg::new(bound, pos), TypeId::of(ty), "DEFAULT")?;
                 store_expr(b, &bound, None, &|_| None)
             })?);
@@ -884,7 +885,10 @@ fn validate(
         return Err(invalid_fn_def("event trigger functions cannot have declared arguments")
             .with_context_line(format!("compilation of PL/pgSQL function \"{}\" near line 1", f.name)));
     }
-    check_plpgsql_body(b, f, source, lang)
+    if lang.engine() != LanguageEngine::PlPgSql {
+        return Ok(());
+    }
+    check_plpgsql_body(b, f)
 }
 
 fn is_pseudo(b: &Binder<'_>, ty: Oid) -> Result<bool> {
@@ -914,7 +918,7 @@ fn validate_sql(
     }
     let context = format!("SQL function \"{}\"", f.name);
     let stmts = match (analyzed, source) {
-        (Some(stmts), _) => stmts,
+        (Some(stmts), _) => stmts.into_iter().map(Some).collect(),
         (None, None) => return Ok(()),
         (None, Some(_)) if !b.env.check_function_bodies() => return Ok(()),
         (None, Some(source)) => {
@@ -946,12 +950,15 @@ fn validate_sql(
         }
     };
     check_body_calls(b.env, &stmts)
-        .and_then(|()| check_sql_result(b, f, stmts.last()))
+        .and_then(|()| check_sql_result(b, f, stmts.last().and_then(Option::as_ref)))
         .map_err(|e| e.with_context_line(context))
 }
 
-fn bind_body(b: &mut Binder<'_>, f: &Function, raw: &[RawStatement]) -> Result<Vec<BoundStatement>> {
-    raw.iter().map(|r| bind_body_statement(b, f, r, false)).collect()
+/// `None` for a utility statement, which is not analyzed before it runs.
+fn bind_body(b: &mut Binder<'_>, f: &Function, raw: &[RawStatement]) -> Result<Vec<Option<BoundStatement>>> {
+    raw.iter()
+        .map(|r| is_analyzed(&r.parsed).then(|| bind_body_statement(b, f, r, false)).transpose())
+        .collect()
 }
 
 fn names_itself(body: &str, name: &str) -> bool {
@@ -1025,8 +1032,8 @@ pub(crate) fn reprint_body(b: &mut Binder<'_>, new: &CatalogEnv, f: &Function, b
 }
 
 /// PG `check_sql_fn_statements`.
-fn check_body_calls(env: &CatalogEnv, stmts: &[BoundStatement]) -> Result<()> {
-    for stmt in stmts {
+fn check_body_calls(env: &CatalogEnv, stmts: &[Option<BoundStatement>]) -> Result<()> {
+    for stmt in stmts.iter().flatten() {
         let BoundStatement::Call(call) = stmt else { continue };
         let has_output = env
             .snapshot()

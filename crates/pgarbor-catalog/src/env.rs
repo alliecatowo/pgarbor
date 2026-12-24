@@ -33,6 +33,12 @@ pub struct CatalogEnv {
     pub(crate) stored_casts: crate::stored_names::CastFrames,
     /// Catalog as last committed, to tell apart enum labels this transaction added itself.
     committed: Option<CatalogSnapshot>,
+    /// See [`CatalogEnv::with_transaction_catalog`].
+    transaction_catalog: Option<CatalogSnapshot>,
+    /// The ids in flight when the transaction's snapshot was taken: the first id past the finished ones, and
+    /// those below it that still ran.
+    snapshot_xids: Option<(u64, Vec<u64>)>,
+    changed_catalog: bool,
     /// Catalogs of other branches; `None` without a database behind the environment.
     branch_catalogs: Option<crate::branch_read::BranchCatalogsRef>,
     /// Anonymous record descriptors of the owning session (`TypeEnv::record_shapes`).
@@ -146,6 +152,9 @@ impl CatalogEnv {
             stored_casts: Default::default(),
             pending: Default::default(),
             committed: None,
+            transaction_catalog: None,
+            snapshot_xids: None,
+            changed_catalog: false,
             branch_catalogs: None,
             record_shapes: Arc::default(),
             reg_as_oid: false,
@@ -276,6 +285,52 @@ impl CatalogEnv {
     pub fn with_committed(mut self, committed: Option<CatalogSnapshot>) -> CatalogEnv {
         self.committed = committed;
         self
+    }
+
+    /// The ids in flight at the transaction's snapshot, for [`CatalogEnv::snapshot_shows`].
+    pub fn with_snapshot_xids(mut self, xids: Option<(u64, Vec<u64>)>) -> CatalogEnv {
+        self.snapshot_xids = xids;
+        self
+    }
+
+    /// Whether the transaction's snapshot shows what `xid` wrote, once it committed.
+    pub fn snapshot_shows(&self, xid: u64) -> bool {
+        self.snapshot_xids.as_ref().is_none_or(|(xmax, running)| xid < *xmax && !running.contains(&xid))
+    }
+
+    /// Same env for a transaction whose snapshot is older than the catalog it looks names up in: `catalog` is
+    /// the committed one as of that snapshot. `changed`: the transaction itself changed the catalog.
+    pub fn with_transaction_catalog(mut self, catalog: Option<CatalogSnapshot>, changed: bool) -> CatalogEnv {
+        self.transaction_catalog = catalog;
+        self.changed_catalog = changed;
+        self
+    }
+
+    /// The env that shows catalog tables read as tables: those follow the transaction's snapshot. A
+    /// transaction that changed the catalog sees its changes, and with them what others committed.
+    pub fn as_of_snapshot(&self) -> std::borrow::Cow<'_, CatalogEnv> {
+        match &self.transaction_catalog {
+            Some(catalog) if !self.changed_catalog => {
+                std::borrow::Cow::Owned(CatalogEnv { snapshot: catalog.clone(), ..self.clone() })
+            }
+            _ => std::borrow::Cow::Borrowed(self),
+        }
+    }
+
+    /// The enum labels renamed since the transaction's snapshot, whose rows still store the old names
+    /// ([`CatalogSnapshot::labels_renamed_since`]).
+    pub fn renamed_labels(&self) -> Vec<(Oid, String, String)> {
+        self.transaction_catalog.as_ref().map_or_else(Vec::new, |then| self.snapshot.labels_renamed_since(then))
+    }
+
+    /// Whether `index` leads to all rows of its table that the transaction's snapshot shows. One made after
+    /// that snapshot does not, unless its table is as new or this transaction made it.
+    pub fn index_covers_snapshot(&self, index: &crate::model::Index) -> bool {
+        self.transaction_catalog.as_ref().is_none_or(|then| {
+            then.index(index.oid).is_some()
+                || then.relation(index.table).is_none()
+                || self.committed.as_ref().is_some_and(|now| now.index(index.oid).is_none())
+        })
     }
 
     /// The last committed catalog set by [`CatalogEnv::with_committed`].

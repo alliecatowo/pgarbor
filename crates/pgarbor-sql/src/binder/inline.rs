@@ -10,6 +10,7 @@ use pgarbor_types::{oids, TypeId};
 
 use super::coerce;
 use super::context::{BindContext, Binder, BoundArg};
+use super::plhook::is_analyzed;
 use super::routine::bind_called_statement;
 use super::rule_walk::walk_query;
 use super::scope::shift_levels;
@@ -132,8 +133,7 @@ fn analyze_statement(b: &mut Binder, f: &Function, call: &FuncCallExpr) -> Resul
         None => parse_in(TypeEnv::database_text(b.env).encoding, &f.body)?,
     };
     let [statement] = statements.as_slice() else { return Ok(None) };
-    // PG does not analyze a utility statement here. Binding DDL could ask about this same call again.
-    if !is_query_or_dml(statement) {
+    if !is_analyzed(&statement.parsed) {
         return Ok(None);
     }
     // A polymorphic body is analyzed with the types of this call.

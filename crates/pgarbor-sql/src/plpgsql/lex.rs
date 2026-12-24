@@ -59,10 +59,20 @@ pub fn lex_error(msg: &str, at: usize) -> PgError {
     e
 }
 
-/// Tokenize `src` (comments and whitespace dropped).
-pub fn tokenize(src: &str) -> Result<Vec<Tok>> {
-    let bytes = src.as_bytes();
+/// Tokenize `src` (comments and whitespace dropped): the tokens before the first bad one, and the error of
+/// that one with its byte offset.
+pub fn tokenize(src: &str) -> (Vec<Tok>, Option<(PgError, usize)>) {
     let mut out = Vec::new();
+    let error = scan(src, &mut out).err().map(|mut e| {
+        let at = e.internal_position.take().map_or(0, |p| p as usize);
+        e.message = format!("{} at or near \"{}\"", e.message, src.get(at..).unwrap_or(""));
+        (e, at)
+    });
+    (out, error)
+}
+
+fn scan(src: &str, out: &mut Vec<Tok>) -> Result<()> {
+    let bytes = src.as_bytes();
     let mut i = 0usize;
     let mut line: u32 = 1;
     let n = bytes.len();
@@ -118,34 +128,34 @@ pub fn tokenize(src: &str) -> Result<Vec<Tok>> {
         let lower = c.to_ascii_lowercase();
         if (lower == b'e' || lower == b'b' || lower == b'x' || lower == b'n') && bytes.get(i + 1) == Some(&b'\'') {
             let escapes = lower == b'e';
-            let (val, end) = read_quoted(src, i + 1, escapes)?;
+            let (val, end) = read_quoted(src, i + 1, escapes).map_err(|e| lex_error(&e.message, start))?;
             line += count_lines(&src[i..end]);
             out.push(Tok { kind: TokKind::Str, text: val, start, end, line: start_line });
             i = end;
             continue;
         }
         if lower == b'u' && bytes.get(i + 1) == Some(&b'&') && bytes.get(i + 2) == Some(&b'\'') {
-            let (val, end) = read_quoted(src, i + 2, false)?;
+            let (val, end) = read_quoted(src, i + 2, false).map_err(|e| lex_error(&e.message, start))?;
             line += count_lines(&src[i..end]);
             out.push(Tok { kind: TokKind::Str, text: val, start, end, line: start_line });
             i = end;
             continue;
         }
         if lower == b'u' && bytes.get(i + 1) == Some(&b'&') && bytes.get(i + 2) == Some(&b'"') {
-            let (val, end) = read_quoted_ident(src, i + 2)?;
+            let (val, end) = read_quoted_ident(src, i + 2).map_err(|e| lex_error(&e.message, start))?;
             out.push(Tok { kind: TokKind::QuotedIdent, text: val, start, end, line: start_line });
             i = end;
             continue;
         }
         if c == b'\'' {
-            let (val, end) = read_quoted(src, i, false)?;
+            let (val, end) = read_quoted(src, i, false).map_err(|e| lex_error(&e.message, start))?;
             line += count_lines(&src[i..end]);
             out.push(Tok { kind: TokKind::Str, text: val, start, end, line: start_line });
             i = end;
             continue;
         }
         if c == b'"' {
-            let (val, end) = read_quoted_ident(src, i)?;
+            let (val, end) = read_quoted_ident(src, i).map_err(|e| lex_error(&e.message, start))?;
             line += count_lines(&src[i..end]);
             out.push(Tok { kind: TokKind::QuotedIdent, text: val, start, end, line: start_line });
             i = end;
@@ -276,7 +286,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Tok>> {
         out.push(Tok { kind: TokKind::Op, text, start, end: i + len, line: start_line });
         i += len;
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Read a '...' string starting at the quote at `q`; returns (decoded value, end byte).

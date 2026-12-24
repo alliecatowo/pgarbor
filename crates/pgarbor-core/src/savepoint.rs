@@ -25,10 +25,12 @@ use crate::overlay::OverlayMark;
 use crate::txn::Txn;
 use crate::types::SubXactId;
 use crate::error;
+use crate::later::StorageChange;
 use crate::types::{TxnKind, TxnState};
 use crate::versions::Storages;
 use pgarbor_common::{RelId, Result};
 use std::collections::HashMap;
+use std::ops::Bound;
 
 /// Name of the savepoint entries of internal subtransactions (cannot be written in SQL).
 const INTERNAL_SUBXACT: &str = "\u{0}internal subtransaction";
@@ -43,6 +45,8 @@ pub struct Savepoint {
     pub(crate) storages: Storages,
     /// [`Txn::require_feature`] bits at the savepoint.
     pub(crate) features: u64,
+    /// The enclosing level's read-only setting, which holds again once this one ends (PG `prevXactReadOnly`).
+    pub(crate) read_only: bool,
 }
 
 /// Tables whose storage this transaction made, with the subtransaction that did (PG `rd_createSubid`
@@ -82,6 +86,38 @@ impl Txn {
         tables.insert(table, subxact);
     }
 
+    /// The transaction dropped a temporary relation: no catalog shows any more that it used one. A rollback
+    /// to a savepoint does not undo that, as PG's `XACT_FLAGS_ACCESSEDTEMPNAMESPACE` stays.
+    pub fn note_temp_drop(&mut self) {
+        self.dropped_temp = true;
+    }
+
+    /// Whether [`Txn::note_temp_drop`] was called.
+    pub fn has_dropped_temp(&self) -> bool {
+        self.dropped_temp
+    }
+
+    /// Call before a change of `relation` that older snapshots see as any other: if this transaction froze
+    /// its contents, they are what those snapshots go on to read.
+    pub fn keep_frozen_contents(&mut self, relation: RelId) -> Result<()> {
+        let last = self.storage_changes.iter().rev().find(|c| c.1 == relation);
+        if !matches!(last, Some((_, _, StorageChange::Frozen))) {
+            return Ok(());
+        }
+        let mut entries = std::collections::BTreeMap::new();
+        for (low, high) in crate::later::relation_ranges(relation) {
+            let range = (Bound::Included(low.as_slice()), Bound::Excluded(high.as_slice()));
+            entries.extend(self.scan_latest(range.0, range.1, usize::MAX)?);
+        }
+        self.note_storage_change(relation, StorageChange::Kept(std::sync::Arc::new(entries)));
+        Ok(())
+    }
+
+    /// What the relation holds for older snapshots changes when the current subtransaction commits.
+    pub fn note_storage_change(&mut self, relation: RelId, change: StorageChange) {
+        self.storage_changes.push((self.current_subxact(), relation, change));
+    }
+
     /// Whether [`Txn::note_new_storage`] holds for the current subtransaction or a committed child.
     pub fn has_new_storage(&self, table: RelId) -> bool {
         let subxact = Some(self.current_subxact());
@@ -98,7 +134,7 @@ impl Txn {
         // Logging must be on before the mark is taken so the mark is meaningful.
         self.overlay.set_logging(true)?;
         self.last_subxact += 1;
-        let sp = Savepoint { name: name.to_string(), mark: self.overlay.mark(), subxact: SubXactId(self.last_subxact), storages: self.versions.storages(), features: self.features };
+        let sp = Savepoint { name: name.to_string(), mark: self.overlay.mark(), subxact: SubXactId(self.last_subxact), storages: self.versions.storages(), features: self.features, read_only: self.read_only };
         self.savepoints.push(sp);
         Ok(())
     }
@@ -118,11 +154,13 @@ impl Txn {
         let parent = if idx > 0 { self.savepoints[idx - 1].subxact } else { SubXactId::TOP };
         self.engine.locks().reassign_subxacts(self.session.id, self.id, from, parent)?;
         self.new_storage.release(from, parent);
+        self.storage_changes.iter_mut().filter(|c| c.0 >= from).for_each(|c| c.0 = parent);
         for h in self.held_keys.values_mut() {
             if h.subxact >= from {
                 h.subxact = parent;
             }
         }
+        self.read_only = self.savepoints[idx].read_only;
         self.savepoints.truncate(idx);
         if self.savepoints.is_empty() {
             self.overlay.set_logging(false)?;
@@ -150,6 +188,8 @@ impl Txn {
         self.held_keys.retain(|_, h| h.subxact < from);
         self.forget_announced(from);
         self.new_storage.rollback(from);
+        self.storage_changes.retain(|c| c.0 < from);
+        self.read_only = self.savepoints[idx].read_only;
         // Pop everything above the target; keep the target, re-armed with a fresh subxact id.
         self.savepoints.truncate(idx + 1);
         self.last_subxact += 1;
@@ -158,6 +198,11 @@ impl Txn {
             self.state = TxnState::InProgress;
         }
         Ok(())
+    }
+
+    /// The read-only setting of the transaction itself, whatever its open savepoints changed.
+    pub fn is_read_only_outside_savepoints(&self) -> bool {
+        self.savepoints.first().map_or(self.read_only, |s| s.read_only)
     }
 
     /// Number of active savepoints.
@@ -172,7 +217,7 @@ impl Txn {
         self.check_not_failed()?;
         self.overlay.set_logging(true)?;
         self.last_subxact += 1;
-        let sp = Savepoint { name: INTERNAL_SUBXACT.to_string(), mark: self.overlay.mark(), subxact: SubXactId(self.last_subxact), storages: self.versions.storages(), features: self.features };
+        let sp = Savepoint { name: INTERNAL_SUBXACT.to_string(), mark: self.overlay.mark(), subxact: SubXactId(self.last_subxact), storages: self.versions.storages(), features: self.features, read_only: self.read_only };
         self.savepoints.push(sp);
         Ok(self.savepoints.len())
     }
@@ -184,11 +229,13 @@ impl Txn {
         let parent = if idx > 0 { self.savepoints[idx - 1].subxact } else { SubXactId::TOP };
         self.engine.locks().reassign_subxacts(self.session.id, self.id, from, parent)?;
         self.new_storage.release(from, parent);
+        self.storage_changes.iter_mut().filter(|c| c.0 >= from).for_each(|c| c.0 = parent);
         for h in self.held_keys.values_mut() {
             if h.subxact >= from {
                 h.subxact = parent;
             }
         }
+        self.read_only = self.savepoints[idx].read_only;
         self.savepoints.truncate(idx);
         if self.savepoints.is_empty() {
             self.overlay.set_logging(false)?;
@@ -210,6 +257,8 @@ impl Txn {
         self.held_keys.retain(|_, h| h.subxact < from);
         self.forget_announced(from);
         self.new_storage.rollback(from);
+        self.storage_changes.retain(|c| c.0 < from);
+        self.read_only = self.savepoints[idx].read_only;
         self.savepoints.truncate(idx);
         if self.savepoints.is_empty() {
             self.overlay.set_logging(false)?;

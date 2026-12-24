@@ -47,7 +47,7 @@ fn store(t: &mut Txn, rowid: u64, header: &RowHeader) {
 
 fn update(t: &mut Txn, rowid: u64, old: &RowHeader) -> RowHeader {
     let cid = t.next_command().unwrap();
-    let xmax = t.end_version(T, old, cid);
+    let xmax = t.end_version(T, old, cid, LockMode::ForNoKeyUpdate);
     let new = RowHeader { xmax, ..RowHeader::new(t.write_xid(), cid, t.alloc_slots(T, 1).unwrap().start) };
     store(t, rowid, &new);
     new
@@ -110,7 +110,7 @@ fn others_see_who_deletes_a_row_and_who_tried() {
     for v in &rows {
         assert_eq!(reader.version_state(T, v), (0, v.cid));
         let cid = t.next_command().unwrap();
-        t.end_version(T, v, cid);
+        t.end_version(T, v, cid, LockMode::ForNoKeyUpdate);
         assert_eq!(reader.version_state(T, v), (xid, cid));
     }
     t.rollback().unwrap();
@@ -120,7 +120,7 @@ fn others_see_who_deletes_a_row_and_who_tried() {
     let mut t = begin(&e, &a);
     let xid = t.request_xid().0;
     let cid = t.next_command().unwrap();
-    t.end_version(T, &rows[0], cid);
+    t.end_version(T, &rows[0], cid, LockMode::ForNoKeyUpdate);
     t.kv("DELETE").delete(&row_key(T, 1)).unwrap();
     t.commit().unwrap();
     assert_eq!(reader.version_state(T, &rows[0]), (xid, 0));
@@ -139,7 +139,7 @@ fn a_version_written_and_ended_by_one_transaction_has_a_combo_command() {
     let (_, v) = insert(&mut t);
     let cid = t.next_command().unwrap();
     assert_eq!((v.cid, cid), (1, 2));
-    t.end_version(T, &v, cid);
+    t.end_version(T, &v, cid, LockMode::ForNoKeyUpdate);
     // PG numbers the (1, 2) pair 0.
     assert_eq!(t.version_state(T, &v), (t.xid().unwrap().0, 0));
 }
@@ -185,4 +185,60 @@ fn a_new_storage_numbers_slots_from_one_unless_rolled_back() {
     t.commit().unwrap();
     let mut t = begin(&e, &s);
     assert_eq!(insert(&mut t).1.slot, 2);
+}
+
+/// A transaction that keeps its snapshot reads the catalog and sequence spaces, the catalog version and a
+/// changed relation elsewhere (amendment `pgarbor-core-later-catalog`), by key and in scans over all of them.
+#[test]
+fn a_kept_snapshot_reads_the_catalog_as_of_the_statement() {
+    use pgarbor_common::KvRead;
+    use pgarbor_core::later::StorageChange;
+    use pgarbor_core::IsolationLevel;
+    use std::ops::Bound;
+
+    let (_vfs, e) = new_engine();
+    let (one, two) = (session(&e), session(&e));
+    let catalog = |name: &[u8]| [b"\0\0\0\x01", name].concat();
+    let version = b"\0\0\0\x03cat:version".to_vec();
+    let other = b"\0\0\0\x03other".to_vec();
+    let rows = |n: u32| row_key(T + n, 1).to_vec();
+    let keys = [catalog(b"a"), catalog(b"b"), version, other, rows(0), rows(1), rows(2), rows(3)];
+    let write = |value: &[u8], keys: &[Vec<u8>], changes: &[(u32, StorageChange)]| {
+        let mut t = begin(&e, &two);
+        for key in keys {
+            t.kv("INSERT").put(key, value).unwrap();
+        }
+        for (relation, change) in changes {
+            t.note_storage_change(*relation, change.clone());
+        }
+        t.commit().unwrap();
+    };
+    write(b"old", &[&keys[..1], &keys[2..]].concat(), &[]);
+    let options = TxnOptions { kind: TxnKind::Explicit, isolation: IsolationLevel::RepeatableRead, ..TxnOptions::default() };
+    let mut reader = e.begin(&one, &options).unwrap();
+    reader.begin_statement().unwrap();
+    write(b"new", &keys, &[(T + 1, StorageChange::Emptied), (T + 2, StorageChange::Frozen)]);
+
+    let seen = |reader: &mut Txn, lower: Bound<&[u8]>, upper: Bound<&[u8]>| -> Vec<(Vec<u8>, Vec<u8>)> {
+        reader.kv("SELECT").scan(lower, upper).unwrap().map(|r| r.unwrap()).filter(|(k, _)| keys.contains(k)).collect()
+    };
+    let all = |reader: &mut Txn| seen(reader, Bound::Unbounded, Bound::Unbounded);
+    let expect = |values: [Option<&str>; 8]| -> Vec<(Vec<u8>, Vec<u8>)> {
+        keys.iter().zip(values).filter_map(|(k, v)| Some((k.clone(), v?.as_bytes().to_vec()))).collect()
+    };
+    let (old, new) = (Some("old"), Some("new"));
+    // The running statement keeps what it began with.
+    assert_eq!(all(&mut reader), expect([old, None, old, old, old, old, old, old]));
+    reader.begin_statement().unwrap();
+    let later = expect([new, new, new, old, old, None, new, old]);
+    assert_eq!(all(&mut reader), later);
+    for key in &keys {
+        let value = later.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
+        assert_eq!(reader.kv("SELECT").get(key).unwrap(), value, "{key:?}");
+    }
+    let from = seen(&mut reader, Bound::Excluded(&keys[1]), Bound::Included(&keys[6]));
+    assert_eq!(from, later[2..6]);
+    let before = reader.snapshot_with_catalog().expect("a later catalog");
+    assert_eq!(before.get(&keys[0]).unwrap(), Some(b"old".to_vec()));
+    assert_eq!(before.get(&keys[5]).unwrap(), Some(b"old".to_vec()));
 }

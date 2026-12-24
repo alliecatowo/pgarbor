@@ -247,6 +247,7 @@ fn build_session(
         cursor_positions: None,
         cursor_backward: false,
         cursor_unfetched: None,
+        rule_results: None,
         rng: Cell::new(pgarbor_types::prng::seeded(seed)),
         pending_notices: notices,
         listen: RefCell::new(ListenState::default()),

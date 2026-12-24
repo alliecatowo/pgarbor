@@ -193,12 +193,24 @@ fn latest_image(ex: &mut Executor, td: &TableDesc, rowid: u64) -> Result<Option<
 /// `ExecCheckTIDVisible`): a later delete or update of the row does not matter. The
 /// row is not locked: a conflict with a row someone else has only locked is skipped at once.
 pub(crate) fn check_visible(ex: &mut Executor, td: &TableDesc, c: &Conflict) -> Result<()> {
-    if ex.txn().isolation() == IsolationLevel::ReadCommitted {
+    check_image_visible(ex, td, c.rowid, Some(&c.image))
+}
+
+/// [`check_visible`] for the newest version of row `rowid`.
+pub(crate) fn check_newest_visible(ex: &mut Executor, td: &TableDesc, rowid: u64) -> Result<()> {
+    if ex.txn().isolation().uses_statement_snapshot() {
         return Ok(());
     }
-    let key = rowstore::row_key(td.oid, c.rowid);
-    if ex.txn().get(&key)?.as_ref() != Some(&c.image) {
-        return Err(PgError::new(SqlState::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update"));
+    let image = latest_image(ex, td, rowid)?;
+    check_image_visible(ex, td, rowid, image.as_ref())
+}
+
+fn check_image_visible(ex: &mut Executor, td: &TableDesc, rowid: u64, image: Option<&Vec<u8>>) -> Result<()> {
+    // A row that is found in neither view was never seen.
+    if !ex.txn().isolation().uses_statement_snapshot()
+        && (image.is_none() || ex.txn().get(&rowstore::row_key(td.oid, rowid))?.as_ref() != image)
+    {
+        return Err(pgarbor_core::error::serialization_concurrent_update());
     }
     Ok(())
 }
@@ -362,6 +374,7 @@ mod tests {
             checks: Vec::new(),
             virtual_not_null: Vec::new(),
             stored_generated: Vec::new(),
+            renamed_labels: None,
             fks_out: Vec::new(),
             fks_in: Vec::new(),
         };
@@ -405,6 +418,9 @@ mod tests {
         check_visible(&mut ex, &td, &conflict(b"old")).unwrap();
         // A version from after the snapshot is not visible, whatever became of the row since.
         let error = check_visible(&mut ex, &td, &conflict(b"new")).unwrap_err();
+        assert_eq!(error.sqlstate, SqlState::SERIALIZATION_FAILURE);
+        // A row found in neither view was never seen, so its absence does not make it visible.
+        let error = check_newest_visible(&mut ex, &td, 99).unwrap_err();
         assert_eq!(error.sqlstate, SqlState::SERIALIZATION_FAILURE);
         drop(engine);
         let _ = std::fs::remove_file(&path);

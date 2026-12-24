@@ -4,13 +4,13 @@
 //! query its lock. A sub-select that only joins and filters becomes part of the query around it (PG
 //! `pull_up_simple_subquery`), so that just the rows of the joined result are locked; any other one locks its own rows.
 use pgarbor_catalog::model::common::acl_mode;
-use pgarbor_common::{Oid, PgError, Result, SqlState};
-use pgarbor_sql::binder::rule_walk::{walk_expr, walk_select};
+use pgarbor_common::{stack, Oid, PgError, Result, SqlState};
+use pgarbor_sql::binder::rule_walk::{walk_expr, walk_query, walk_select};
 use pgarbor_sql::ir::{
     BoundExpr, BoundQuery, BoundSelect, BoundValues, DistinctSpec, ExprKind, FromItem, JoinItem, JoinKind, LockStrength,
     LockWait, LockingClause, QueryBody, RangeKind, RowExpr, RulePrivilege,
 };
-use pgarbor_sql::locking::clause_name;
+use pgarbor_types::catalog_data::Volatility;
 
 use crate::context::PlannerState;
 use crate::logical::{LogicalNode, LogicalPlan};
@@ -38,7 +38,14 @@ pub(crate) fn spread(st: &mut PlannerState, q: &BoundQuery) -> Result<BoundQuery
             continue;
         }
         entry.access.update = true;
-        if !nullable && !is_barrier(st, entry.access.view) && is_simple(query)? {
+        let barrier = is_barrier(st, entry.access.view);
+        if !barrier && reads_no_table(query)? {
+            // It becomes part of the query around it too, and leaves no row to lock.
+            at -= 1;
+            marks.remove(at);
+            continue;
+        }
+        if !nullable && !barrier && !query.as_select().is_some_and(|s| s.from.is_empty()) && is_simple(query)? {
             if let Some(view) = entry.access.view {
                 let (select_cols, check_as) = (entry.access.select_cols.clone(), entry.access.check_as);
                 // PG checks the view before what it reads: these come before the needs of its tables.
@@ -121,13 +128,13 @@ fn collect(item: &FromItem, nullable: bool, found: &mut dyn FnMut(u32, bool)) {
 }
 
 /// The conditions of other queries must not be mixed with those of a `security_barrier` view.
-fn is_barrier(st: &PlannerState, view: Option<Oid>) -> bool {
+pub(crate) fn is_barrier(st: &PlannerState, view: Option<Oid>) -> bool {
     let view = view.and_then(|oid| st.ctx.env.snapshot().relation(oid));
     view.is_some_and(|rel| pgarbor_sql::binder::ddl_view::is_security_barrier(rel))
 }
 
-/// PG `is_simple_subquery`: joins and conditions only, no volatile output. Sub-links and aggregates of outer queries in
-/// its output stay where they are too.
+/// PG `is_simple_subquery`: joins and conditions only, no volatile output. A query that reads a WITH query, whose number
+/// counts the levels in between, or has an aggregate of an outer query stays where it is too.
 fn is_simple(query: &mut BoundQuery) -> Result<bool> {
     let plain = query.ctes.is_empty()
         && query.order_by.is_empty()
@@ -137,18 +144,87 @@ fn is_simple(query: &mut BoundQuery) -> Result<bool> {
     let QueryBody::Select(sel) = &mut query.body else { return Ok(false) };
     let grouped = sel.has_aggs || sel.having.is_some() || !sel.group_by.exprs.is_empty() || sel.group_by.sets.is_some();
     let distinct = !matches!(sel.distinct, DistinctSpec::None);
-    if !plain || grouped || distinct || sel.has_windows || sel.has_target_srfs || sel.from.is_empty() {
+    if !plain || grouped || distinct || sel.has_windows || sel.has_target_srfs {
         return Ok(false);
     }
-    if sel.target_list.iter().any(|t| t.expr.contains_sublink() || crate::cte::expr_volatile(&t.expr)) {
-        return Ok(false);
+    for target in &sel.target_list {
+        if calls_volatile(&target.expr)? {
+            return Ok(false);
+        }
     }
     let mut aggregates = false;
     walk_select(sel, 0, &mut |e, depth| {
         aggregates |= matches!(&e.kind, ExprKind::Aggref(a) if a.levels_up >= depth);
         Ok(false)
     })?;
-    Ok(!aggregates)
+    Ok(!aggregates && !reads_with(query)?)
+}
+
+/// Whether `query` is simple and neither it nor its sub-selects read a table.
+fn reads_no_table(query: &mut BoundQuery) -> Result<bool> {
+    stack::check()?;
+    if !is_simple(query)? {
+        return Ok(false);
+    }
+    let QueryBody::Select(sel) = &mut query.body else { return Ok(false) };
+    for entry in &mut sel.range_table {
+        let without = match &mut entry.kind {
+            RangeKind::Relation { .. } => false,
+            RangeKind::Subquery { query } => reads_no_table(query)?,
+            _ => true,
+        };
+        if !without {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether `e` calls a volatile function, in its sub-queries too.
+fn calls_volatile(e: &BoundExpr) -> Result<bool> {
+    if !e.contains_sublink() {
+        return Ok(crate::cte::expr_volatile(e));
+    }
+    let mut volatile = false;
+    walk_expr(&mut e.clone(), 0, &mut |e, _| {
+        let whole = !e.contains_sublink();
+        volatile |= match &e.kind {
+            _ if whole => crate::cte::expr_volatile(e),
+            ExprKind::FuncCall(f) => f.volatility == Volatility::Volatile,
+            ExprKind::Op(o) => o.op.volatility == Volatility::Volatile,
+            _ => false,
+        };
+        Ok(whole)
+    })?;
+    Ok(volatile)
+}
+
+/// Whether a WITH query is read anywhere in `q`.
+fn reads_with(q: &mut BoundQuery) -> Result<bool> {
+    stack::check()?;
+    let mut found = !q.ctes.is_empty();
+    if let QueryBody::SetOp(op) = &mut q.body {
+        found |= reads_with(&mut op.left)? || reads_with(&mut op.right)?;
+    }
+    if let QueryBody::Select(sel) = &mut q.body {
+        for entry in &mut sel.range_table {
+            found |= match &mut entry.kind {
+                RangeKind::Cte { .. } => true,
+                RangeKind::Subquery { query } => reads_with(query)?,
+                _ => false,
+            };
+        }
+    }
+    if found {
+        return Ok(true);
+    }
+    walk_query(q, 0, &mut |e, _| {
+        if let ExprKind::SubLink(link) = &e.kind {
+            found |= reads_with(&mut link.subquery.as_ref().clone())?;
+        }
+        Ok(found)
+    })?;
+    Ok(found)
 }
 
 /// Put the sub-select at `rt` in the place of its range entry. Returns the entries its FROM list names.
@@ -268,7 +344,7 @@ pub(crate) fn check_outer_joins(plan: &LogicalPlan, marks: &[LockingClause]) -> 
                 if left && within(&j.left) || right && within(&j.right) {
                     return Err(PgError::new(
                         SqlState::FEATURE_NOT_SUPPORTED,
-                        format!("{} cannot be applied to the nullable side of an outer join", clause_name(clause.strength)),
+                        format!("{} cannot be applied to the nullable side of an outer join", clause.strength.clause()),
                     ));
                 }
             }
