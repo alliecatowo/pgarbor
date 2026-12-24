@@ -11,6 +11,7 @@ mod locking_clauses;
 mod locking_clause_errors;
 mod session_state;
 mod snapshot_export;
+mod snapshot_review_204;
 mod function_scan_rescan;
 mod agg_distinct_order;
 mod jsonpath_soft_errors;

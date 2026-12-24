@@ -73,7 +73,7 @@ pub fn exec_lock(cx: &mut ExecContext, l: &BoundLock) -> Result<ExecResult> {
         if !cx.txn.lock_named_relation(oid, core_mode, policy)? {
             return Err(error::relation_lock_not_available(&name));
         }
-        if !still_meant(cx, oid, schema.as_deref(), written)? {
+        if !still_meant(cx, oid, schema.as_deref(), written, mask)? {
             cx.txn.unlock_relation(oid, core_mode)?;
             return Err(error::catalog_retry());
         }
@@ -87,8 +87,8 @@ pub fn exec_lock(cx: &mut ExecContext, l: &BoundLock) -> Result<ExecResult> {
 
 /// Whether the relation just locked is still what the statement's name stands for (PG
 /// `RangeVarGetRelidExtended`): while this one waited, another transaction may have dropped or renamed it,
-/// or created one of that name earlier in the search path.
-fn still_meant(cx: &ExecContext, oid: Oid, schema: Option<&str>, name: &str) -> Result<bool> {
+/// or created one of that name earlier in the search path. A privilege revoked meanwhile is refused.
+fn still_meant(cx: &mut ExecContext, oid: Oid, schema: Option<&str>, name: &str, mask: u32) -> Result<bool> {
     if !cx.txn.catalog_moved_on()? {
         return Ok(true);
     }
@@ -96,7 +96,15 @@ fn still_meant(cx: &ExecContext, oid: Oid, schema: Option<&str>, name: &str) -> 
     let latest = cx.se.env.with_snapshot(latest);
     let named = latest.lookup_class(schema, name)? == Some(ClassRef::Relation(oid));
     let (Some(bound), Some(now)) = (cx.se.env.snapshot().relation(oid), latest.snapshot().relation(oid)) else { return Ok(false) };
-    Ok(named && bound.view == now.view)
+    let same = named && bound.view == now.view;
+    if same {
+        // PG `RangeVarCallbackForLockTable` checks again against the catalog of now.
+        let bound = std::mem::replace(&mut cx.se.env, latest);
+        let allowed = perm::require_relation_privilege(&cx.se, oid, mask, &[]);
+        cx.se.env = bound;
+        allowed?;
+    }
+    Ok(same)
 }
 
 /// PG `LockViewRecurse`: locking a view locks the tables and views its query reads.
