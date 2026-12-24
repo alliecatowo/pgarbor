@@ -164,6 +164,9 @@ fn can_replace(sel: &BoundSelect, entry: &RangeEntry, part: &Part, place: &Place
         };
         let mut sub = part.sel.clone();
         walk_select(&mut sub, 0, &mut note)?;
+        if part.sel.from.iter().try_fold(false, |found, item| Ok::<_, PgError>(found || outer_join_reads_outside(item, false)?))? {
+            return Ok(false);
+        }
         for e in &part.outputs {
             walk_expr(&mut e.clone(), 0, &mut note)?;
         }
@@ -279,6 +282,23 @@ fn merge(sel: &mut BoundSelect, part: Part, rt: u32) -> Result<()> {
         *e = output;
         Ok(true)
     })
+}
+
+/// Whether a condition of an outer join, or of a join below one, names a relation of a query above (PG
+/// `jointree_contains_lateral_outer_refs`). Merged into that query it would leave the join it belongs to and filter the
+/// rows the join has to keep.
+fn outer_join_reads_outside(item: &FromItem, restricted: bool) -> Result<bool> {
+    pgarbor_common::stack::check()?;
+    let FromItem::Join(j) = item else { return Ok(false) };
+    let restricted = restricted || j.kind != JoinKind::Inner;
+    let mut outside = false;
+    if let Some(quals) = j.quals.as_ref().filter(|_| restricted) {
+        walk_expr(&mut quals.clone(), 0, &mut |e, depth| {
+            outside |= matches!(&e.kind, ExprKind::Column(c) if c.levels_up > depth);
+            Ok(false)
+        })?;
+    }
+    Ok(outside || outer_join_reads_outside(&j.left, restricted)? || outer_join_reads_outside(&j.right, restricted)?)
 }
 
 fn reads_outside(entry: &RangeEntry) -> Result<bool> {
