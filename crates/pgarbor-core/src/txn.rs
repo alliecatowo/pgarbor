@@ -281,6 +281,8 @@ pub struct Txn {
     catalog_written_in: Option<u64>,
     /// `writes_so_far` when the running statement began: see [`Txn::may_restart_statement`].
     pub(crate) restart_point: u64,
+    /// An object a statement named before it had to start again: the name and what it was then.
+    named_before_restart: Option<(String, u32)>,
     /// The running statement changes only objects that other catalog writers cannot touch.
     parallel_ddl: bool,
     pub(crate) overlay: Overlay,
@@ -426,6 +428,7 @@ impl Txn {
             indexed_later: Default::default(),
             statements: 0,
             restart_point: 0,
+            named_before_restart: None,
             catalog_written_in: None,
             parallel_ddl: false,
             database_ops: Vec::new(),
@@ -988,6 +991,15 @@ impl Txn {
     /// Whether the running statement can still be begun again, because it has written nothing. A restart
     /// does not undo writes, so a statement that has made one goes on with the snapshot and catalog it has.
     /// (The relations it wrote are locked, so their definitions cannot have changed.)
+    /// Keep what `name` meant to a statement that is about to start again, or take it back.
+    pub fn set_named_before_restart(&mut self, named: Option<(String, u32)>) {
+        self.named_before_restart = named;
+    }
+
+    pub fn take_named_before_restart(&mut self) -> Option<(String, u32)> {
+        self.named_before_restart.take()
+    }
+
     pub fn may_restart_statement(&self) -> bool {
         self.overlay.writes == self.restart_point
     }

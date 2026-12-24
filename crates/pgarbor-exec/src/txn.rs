@@ -550,6 +550,11 @@ pub trait ExecTxn: KvWrite {
         0
     }
     fn set_restart_point(&mut self, _point: u64) {}
+    /// See `Txn::set_named_before_restart`.
+    fn set_named_before_restart(&mut self, _named: Option<(String, u32)>) {}
+    fn take_named_before_restart(&mut self) -> Option<(String, u32)> {
+        None
+    }
     /// See `Txn::writes_so_far`.
     fn writes_so_far(&self) -> u64 {
         0
@@ -935,6 +940,14 @@ macro_rules! read_methods {
 
 impl ExecTxn for TxnKv<'_> {
     read_methods!();
+
+    fn set_named_before_restart(&mut self, named: Option<(String, u32)>) {
+        self.txn_mut().set_named_before_restart(named)
+    }
+
+    fn take_named_before_restart(&mut self) -> Option<(String, u32)> {
+        self.txn_mut().take_named_before_restart()
+    }
 
     fn may_restart_statement(&self) -> bool {
         self.txn().may_restart_statement()
