@@ -43,6 +43,8 @@ pub struct ViewLevel {
     pub check_option: Option<String>,
     /// Statement-level reason the view is not auto-updatable (check_cols = false).
     pub stmt_detail: Option<&'static str>,
+    /// The level reads its FROM relation with `ONLY`.
+    from_only: bool,
     pub has_updatable_col: bool,
     /// Per view attnum (index = attnum - 1): name, reason the column is not updatable, and the attnum
     /// of the next level (the inner view's column or the base column).
@@ -292,6 +294,7 @@ fn view_chain(b: &mut Binder, rel: &Relation, kind: Option<DmlKind>) -> Result<V
             view_name: cur.name.clone(),
             check_option,
             stmt_detail: query_detail(&q),
+            from_only: false,
             has_updatable_col: false,
             col_names,
             col_details: vec![Some("View columns that are not columns of their base relation are not updatable."); ncols],
@@ -359,6 +362,7 @@ fn view_chain(b: &mut Binder, rel: &Relation, kind: Option<DmlKind>) -> Result<V
             break;
         };
         level.from_alias = entry.alias.clone();
+        level.from_only = matches!(entry.kind, RangeKind::Relation { only: true, .. });
         level.read_cols = entry.access.select_cols.clone();
         // Columns: the non-junk target entries map to the non-dropped view columns in order.
         let mut exprs: Vec<Option<BoundExpr>> = vec![None; ncols];
@@ -754,6 +758,10 @@ fn require_levels(info: &ViewInfo, tt: &mut TargetTable, entry: Option<&mut Rang
     let entry = entry.ok_or_else(|| PgError::internal("view DML: target range entry missing"))?;
     if entry.access.select {
         writes.push((acl_mode::SELECT, std::mem::take(&mut entry.access.select_cols)));
+    }
+    // The base relation is read as the innermost view reads it, whatever the statement says of the view.
+    if let (RangeKind::Relation { only, .. }, Some(level)) = (&mut entry.kind, info.levels.last()) {
+        *only = level.from_only;
     }
     let mut check_as = entry.access.check_as;
     for level in &info.levels {
