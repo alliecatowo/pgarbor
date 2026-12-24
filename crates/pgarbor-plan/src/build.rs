@@ -875,7 +875,12 @@ fn build_select_block(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) 
 }
 
 fn build_values_block(st: &mut PlannerState, bv: &BoundValues, q: &BoundQuery) -> Result<LogicalPlan> {
-    in_level(st, Vec::new(), |st| {
+    // As the body of a view or sub-query the list is a range table entry of its own to EXPLAIN, beside the sub-query's.
+    let names = match st.range_names.is_empty() {
+        true => Vec::new(),
+        false => vec![("*VALUES*".to_string(), (1..=bv.types.len()).map(|n| format!("column{n}")).collect())],
+    };
+    in_level(st, names, |st| {
         note_merged(st, q)?;
         let rows = simplify_rows(st, &bv.rows)?;
         let vars: Vec<BoundExpr> = bv

@@ -49,3 +49,12 @@ fn a_rollup_does_not_sort_by_a_key_the_conditions_make_constant() {
     let got = plan(&mut s, "SELECT x, y FROM t WHERE x = 1 GROUP BY GROUPING SETS (x, y)");
     assert!(!got.windows(2).any(|w| w[0] == "->  Sort" && w[1] == "Sort Key: x"), "{got:?}");
 }
+
+#[test]
+fn values_behind_a_view_are_named_with_their_range_entry() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE VIEW v(a, b) AS VALUES (1, 2), (3, 4)");
+    let got = plan(&mut s, "SELECT a FROM v ORDER BY 1");
+    assert!(got.contains(&"Sort Key: \"*VALUES*\".column1".to_string()), "{got:?}");
+}
