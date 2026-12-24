@@ -325,6 +325,8 @@ impl Problem {
             let derived = self.restrictions_from_ors(st, id)?;
             let Some(entry) = self.entry(id) else { continue };
             let mut plan = entry.plan.clone();
+            // Its values are computed over the paths made here.
+            plan.rels.retain(|rt| *rt == id);
             let mut table = false;
             if let LogicalNode::Scan(scan) = &mut plan.node {
                 table = matches!(scan.source, ScanSource::Table { is_virtual: false, .. }) && !st.is_inherit_scan(plan.level, id);

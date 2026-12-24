@@ -410,7 +410,12 @@ struct PropNamer<'x, 'p> {
 
 impl PropNamer<'_, '_> {
     fn known(&self, e: &BoundExpr) -> Option<String> {
-        self.sc.below.iter().find(|k| k.level == self.sc.level && k.expr == *e).map(|k| k.text(self.sc))
+        let known = self.sc.below.iter().find(|k| k.level == self.sc.level && k.expr == *e).map(|k| k.text(self.sc));
+        // A grouping key without columns is read from the rows of the group.
+        known.or_else(|| {
+            let (_, key) = self.st.fixed_values.iter().find(|(value, _)| value == e)?;
+            render_one(self.st, key, self.sc).ok().map(|text| format!("({text})"))
+        })
     }
 
     /// The value of a merged sub-query: as a node below calls it, or the expression where this one computes it.

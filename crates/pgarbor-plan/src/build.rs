@@ -209,6 +209,8 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
     if grouped || !sel.windows.is_empty() {
         // Aggregate and window calls are collected from the target list and matched structurally
         // against the final projection, so both must see the same (simplified) expressions.
+        let with_keys = agg::read_fixed_keys(st, sel)?;
+        let sel = with_keys.as_ref().unwrap_or(sel);
         let mut simplified = simplify_select_exprs(st, sel)?;
         let lifted = if sel.has_aggs { agg::lift_outer_aggregates(st, &mut simplified)? } else { Vec::new() };
         if grouped {
