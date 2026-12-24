@@ -1045,6 +1045,8 @@ pub struct ExplainOptions {
     pub verbose: bool,
     pub costs: bool,
     pub buffers: bool,
+    /// What planning allocated.
+    pub memory: bool,
     pub timing: bool,
     pub summary: bool,
     pub settings: bool,
@@ -1068,6 +1070,7 @@ impl Default for ExplainOptions {
             verbose: false,
             costs: true,
             buffers: false,
+            memory: false,
             timing: false,
             summary: false,
             settings: false,

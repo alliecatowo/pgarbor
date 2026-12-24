@@ -357,6 +357,9 @@ fn row_args(ex: &mut Executor, call: &WindowCall, row: &Row) -> Result<Option<Ve
         return Ok(None);
     }
     let mut args = if call.star { Vec::new() } else { eval_exprs(ex, &call.args, row)? };
+    if call.result_type.oid == pgarbor_types::oids::RECORD {
+        crate::record_check::name_record_inputs(ex.cx, &call.args, &mut args)?;
+    }
     if let Some(layout) = crate::json_casts::builder(&call.name).filter(|_| call.func < pgarbor_common::ids::FIRST_NORMAL_OID) {
         if let Cow::Owned(converted) = crate::json_casts::convert_args(ex.cx, layout, &args, &call.arg_types)? {
             args = converted;

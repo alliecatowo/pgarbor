@@ -10,6 +10,7 @@ use pgarbor_sql::plpgsql::{
     RaiseOption, RaiseWhat,
 };
 use pgarbor_sql::plpgsql::lex::tokenize;
+use pgarbor_types::datum::Record;
 use pgarbor_types::registry::base_type;
 use pgarbor_types::context::TypeEnv;
 use pgarbor_types::{anon_record, oids, Datum, TypeId};
@@ -27,6 +28,10 @@ fn sqlstate(code: &str) -> SqlState {
 /// Does handler condition `c` catch `e`? (PG `exception_matches_conditions`: OTHERS catches everything
 /// but QUERY_CANCELED and ASSERT_FAILURE; a category code (`XX000`) matches its class.)
 fn condition_matches(c: &PlCondition, e: &PgError) -> bool {
+    // The server's own signal to run the statement again is not an error of the block.
+    if crate::error::is_catalog_retry(e) {
+        return false;
+    }
     let code = e.sqlstate.code();
     match c {
         PlCondition::Others => code != "57014" && code != "P0004",
@@ -296,8 +301,15 @@ impl Interp {
         match &s.kind {
             PlStmtKind::Block(b) => self.exec_block(cx, b),
             PlStmtKind::Assign { target, expr, full } => {
-                let (v, t) = self.eval_expr(cx, expr, Some(full))?;
                 self.check_constant(target)?;
+                if self.copy_row_variable(cx, target, &expr.text)? {
+                    return Ok(Flow::Normal);
+                }
+                let (v, mut t) = self.eval_expr(cx, expr, Some(full))?;
+                // A lone string literal has no type yet: it is read as the type of the target.
+                if t.oid == oids::TEXT && target.subscripts.is_empty() && is_string_literal(&expr.text) {
+                    t = TypeId::of(oids::UNKNOWN);
+                }
                 self.assign_target(cx, target, v, t).map_err(|e| {
                     // An unassigned record has no field to type the assignment by: PG fails while it
                     // prepares the assignment, under that statement's context.
@@ -670,7 +682,7 @@ impl Interp {
                     Datum::Record(vals) => {
                         let types: Vec<TypeId> = vals.iter().map(|d| TypeId::of(super::state::datum_type(d))).collect();
                         let names: Vec<String> = (0..vals.len()).map(|i| format!("f{}", i + 1)).collect();
-                        self.assign_row(cx, targets, vals, &types, &names)
+                        self.assign_row(cx, targets, vals.into_fields(), &types, &names)
                     }
                     other => self.assign_target(cx, &targets[0], other, vt),
                 }
@@ -764,8 +776,13 @@ impl Interp {
     /// Text output of a value.
     pub fn to_text(&self, cx: &ExecContext, v: &Datum, t: TypeId) -> Result<String> {
         let io = cx.se.io_ctx();
-        if let (Datum::Record(vals), true) = (v, t.oid == oids::RECORD) {
-            let types: Vec<TypeId> = vals.iter().map(|d| TypeId::of(super::state::datum_type(d))).collect();
+        let anonymous = |vals: &Record| t.oid == oids::RECORD && vals.stamp().is_none();
+        if let Some(vals) = v.as_record().filter(|vals| anonymous(vals)) {
+            // A registered row type names the fields' types, nested composites included.
+            let types: Vec<TypeId> = match pgarbor_types::anon_record::field_types(&cx.se.env, t).map(|f| f.to_vec()) {
+                Some(shape) if shape.len() == vals.len() && shape.iter().all(|t| t.oid != oids::UNKNOWN) => shape,
+                _ => vals.iter().map(|d| TypeId::of(super::state::datum_type(d))).collect(),
+            };
             return pgarbor_types::record::output_record(&io, &types, vals);
         }
         pgarbor_types::io::output(&io, t, v)
@@ -782,23 +799,17 @@ impl Interp {
                     (vars[*i].is_record(), vars[*i].rec_fields.clone())
                 };
                 if is_rec || fields.is_some() {
-                    // Single composite column assigned to a row/record target: expand it.
-                    if row.len() == 1 && (types.first().map(|t| t.oid == oids::RECORD || plfunc::composite_fields(cx, t.oid).is_some()).unwrap_or(false)) {
-                        let mut row = row;
-                        let v = row.pop().unwrap_or(Datum::Null);
-                        let ty = types[0];
-                        return self.assign_var(cx, *i, v, ty);
-                    }
                     if is_rec {
                         let rec_fields: Vec<(String, TypeId)> = names.iter().cloned().zip(types.iter().copied()).collect();
                         let ty = anon_record::record_type(&cx.se.env, types.iter().copied())?;
                         let mut vars = self.vars.borrow_mut();
                         vars[*i].ty = ty;
-                        vars[*i].value = Datum::Record(row);
+                        vars[*i].value = Datum::record(row);
                         vars[*i].rec_fields = Some(rec_fields);
+                        vars[*i].layout = None;
                         return Ok(());
                     }
-                    let fields = fields.unwrap_or_default();
+                    let fields = self.current_fields(cx, *i);
                     // PG `exec_move_row_from_fields` under strict_multi_assignment: each field with no
                     // source value, and the source values past the last field, are reported.
                     if let Some(sev) = extra_check(cx, "strict_multi_assignment") {
@@ -816,7 +827,7 @@ impl Interp {
                         let st = types.get(k).copied().unwrap_or(*ft);
                         vals.push(plfunc::coerce_value(cx, v, st, *ft)?);
                     }
-                    self.vars.borrow_mut()[*i].value = Datum::Record(vals);
+                    self.vars.borrow_mut()[*i].value = Datum::record(vals);
                     return Ok(());
                 }
             }
@@ -865,14 +876,15 @@ impl Interp {
                     let ty = anon_record::record_type(&cx.se.env, types.iter().copied())?;
                     let mut vars = self.vars.borrow_mut();
                     vars[i].ty = ty;
-                    vars[i].value = Datum::Record(vec![Datum::Null; rec_fields.len()]);
+                    vars[i].value = Datum::record(vec![Datum::Null; rec_fields.len()]);
                     vars[i].rec_fields = Some(rec_fields);
+                    vars[i].layout = None;
                     return Ok(());
                 }
                 // A variable of a composite type becomes a row of NULLs as well.
-                let width = self.vars.borrow()[i].rec_fields.as_ref().map(Vec::len);
-                if let Some(width) = width {
-                    self.vars.borrow_mut()[i].value = Datum::Record(vec![Datum::Null; width]);
+                if self.vars.borrow()[i].rec_fields.is_some() {
+                    let width = self.current_fields(cx, i).len();
+                    self.vars.borrow_mut()[i].value = Datum::record(vec![Datum::Null; width]);
                     return Ok(());
                 }
             }
@@ -1097,14 +1109,18 @@ impl Interp {
         // A domain over a composite type takes a row as its base type does, then checks it.
         let base = base_type(&cx.se.env, rt.oid);
         if let Some(fields) = plfunc::composite_fields(cx, base) {
-            let row = match v {
+            let row = match crate::record_check::live_values(cx, t.oid, v) {
                 Datum::Null => Datum::Null,
                 Datum::Record(vals) if (t.oid == rt.oid || t.oid == base) && vals.len() == fields.len() => Datum::Record(vals),
                 Datum::Record(vals) => {
                     let got = super::rowmatch::RowColumns::of(cx, t, var_fields.as_deref());
-                    Datum::Record(super::rowmatch::convert_by_position(cx, vals, &got, &fields, mismatch)?)
+                    Datum::record(super::rowmatch::convert_by_position(cx, vals.into_fields(), &got, &fields, mismatch)?)
                 }
                 _ => return Err(PgError::new(SqlState::DATATYPE_MISMATCH, "cannot return non-composite value from function returning composite type")),
+            };
+            let row = match row {
+                Datum::Record(fields) => crate::record_check::new_row(cx, base, fields.into_fields()),
+                other => other,
             };
             return plfunc::check_domain(cx, row, rt);
         }
@@ -1112,6 +1128,11 @@ impl Interp {
             if let (Some(desc), Datum::Record(vals)) = (&self.record_desc, &v) {
                 let got = super::rowmatch::RowColumns::of(cx, t, var_fields.as_deref());
                 check_record_value(cx, vals, &got, desc, mismatch)?;
+            }
+            // Without a column definition list nothing says what the fields are once the record
+            // has left the function, so composite values in it must not keep dropped attributes.
+            if self.record_desc.is_none() {
+                return Ok(crate::record_check::without_dropped(cx, t, v));
             }
             return Ok(v);
         }
@@ -1150,7 +1171,7 @@ impl Interp {
                             return Err(mismatch(column_mismatch(cx, *st, *ft, name, k + 1)?));
                         }
                     }
-                    let record = Datum::Record(row);
+                    let record = crate::record_check::new_row(cx, base, row);
                     let record = plfunc::check_domain(cx, record, rt)?;
                     self.ret_rows.push(record);
                 }
@@ -1592,4 +1613,17 @@ fn raise_strict_multi(cx: &mut ExecContext, sev: Severity) -> Result<()> {
     }
     cx.notice(e.with_severity(Severity::Warning));
     Ok(())
+}
+
+/// Whether `expr` is nothing but a string literal.
+fn is_string_literal(expr: &str) -> bool {
+    use sqlparser::ast::{Expr, Value};
+    let start = expr.trim_start();
+    if !start.starts_with(['\'', 'E', 'e', '$']) {
+        return false;
+    }
+    let literal = |v: &Value| {
+        matches!(v, Value::SingleQuotedString(_) | Value::EscapedStringLiteral(_) | Value::DollarQuotedString(_))
+    };
+    matches!(pgarbor_sql::parse_expr_text(expr), Ok(Expr::Value(v)) if literal(&v.value))
 }

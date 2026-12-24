@@ -369,6 +369,9 @@ impl TypeEnv for CollatedEnv<'_> {
     fn composite_fields(&self, type_oid: Oid) -> Option<Arc<[CompositeField]>> {
         self.env.composite_fields(type_oid)
     }
+    fn row_version(&self, type_oid: Oid, attnum: usize) -> Option<crate::context::RowTypeVersion> {
+        self.env.row_version(type_oid, attnum)
+    }
     fn rowtype_inherits(&self, child: Oid, parent: Oid) -> bool {
         self.env.rowtype_inherits(child, parent)
     }

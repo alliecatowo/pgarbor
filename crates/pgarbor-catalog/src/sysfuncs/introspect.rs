@@ -189,7 +189,7 @@ fn partition_tree_rows(ctx: &CatalogCallCtx, root: Oid) -> Vec<Datum> {
     }
     tree.into_iter()
         .map(|(rel, parent, level)| {
-            Datum::Record(vec![
+            Datum::record(vec![
                 Datum::Oid(rel),
                 parent.map_or(Datum::Null, Datum::Oid),
                 Datum::Bool(!snap.is_partitioned(rel)),
@@ -227,7 +227,7 @@ fn sequence_parameters(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
     let Some(seq) = ctx.env.snapshot().sequence(oid) else {
         return Err(errors::cache_lookup_failed("sequence", oid));
     };
-    Ok(Datum::Record(vec![
+    Ok(Datum::record(vec![
         Datum::Int8(seq.start),
         Datum::Int8(seq.min),
         Datum::Int8(seq.max),
@@ -257,14 +257,14 @@ fn sequence_data(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
         return Ok(Datum::Null);
     };
     let Some(seq) = ctx.env.snapshot().sequence(oid) else {
-        return Ok(Datum::Record(vec![Datum::Null, Datum::Null]));
+        return Ok(Datum::record(vec![Datum::Null, Datum::Null]));
     };
     let (last, called) = match ctx.session.sequence_state(oid)? {
         // The stored value also survives `setval(s, n, false)` and RESTART (is_called = false).
         Some(state) => (state.stored_value, state.is_called),
         None => (seq.start, false),
     };
-    Ok(Datum::Record(vec![Datum::Int8(last), Datum::Bool(called)]))
+    Ok(Datum::record(vec![Datum::Int8(last), Datum::Bool(called)]))
 }
 
 // ---------------------------------------------------------------- updatability
@@ -745,7 +745,7 @@ fn input_error_info(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
             Datum::text(err.sqlstate.code()),
         ],
     };
-    Ok(Datum::Record(fields))
+    Ok(Datum::record(fields))
 }
 
 // ---------------------------------------------------------------- information_schema helpers
@@ -803,7 +803,7 @@ fn keyword_rows() -> Result<Vec<Datum>> {
         .into_iter()
         .map(|(word, code, bare, catdesc)| {
             let baredesc = if bare { "can be bare label" } else { "requires AS" };
-            Datum::Record(vec![
+            Datum::record(vec![
                 Datum::text(word),
                 Datum::Char(code),
                 Datum::Bool(bare),
@@ -947,7 +947,7 @@ fn aclexplode_rows(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Vec<Datum>> {
         for (idx, name) in PRIV_NAMES.iter().enumerate() {
             let bit = 1u32 << idx;
             if item.privileges & bit != 0 {
-                rows.push(Datum::Record(vec![
+                rows.push(Datum::record(vec![
                     Datum::Oid(item.grantor),
                     Datum::Oid(item.grantee),
                     Datum::text(*name),
@@ -965,7 +965,7 @@ fn catalog_fk_rows() -> Vec<Datum> {
     super::catalog_fk::CATALOG_FKS
         .iter()
         .map(|fk| {
-            Datum::Record(vec![
+            Datum::record(vec![
                 Datum::Oid(fk.fk_table),
                 text_array(fk.fk_cols),
                 Datum::Oid(fk.pk_table),
@@ -997,7 +997,7 @@ fn publication_table_rows(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Vec<Da
         .map(|t| {
             let attnums = t.attnums();
             let attrs = if attnums.is_empty() { Datum::Null } else { crate::vrel::rowbuild::d::int2vector(&attnums) };
-            Datum::Record(vec![
+            Datum::record(vec![
                 Datum::Oid(t.publication.oid),
                 Datum::Oid(t.relation.oid),
                 attrs,
@@ -1031,8 +1031,8 @@ fn options_rows(args: &[Datum]) -> Result<Vec<Datum>> {
             }
         };
         rows.push(match text.split_once('=') {
-            Some((name, value)) => Datum::Record(vec![Datum::text(name), Datum::text(value)]),
-            None => Datum::Record(vec![Datum::text(text), Datum::Null]),
+            Some((name, value)) => Datum::record(vec![Datum::text(name), Datum::text(value)]),
+            None => Datum::record(vec![Datum::text(text), Datum::Null]),
         });
     }
     Ok(rows)

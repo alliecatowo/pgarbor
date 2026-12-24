@@ -202,7 +202,7 @@ fn eval_row(ex: &mut Executor, idx: usize, args: Vec<Datum>, cacheable: bool) ->
         if value.is_some() {
             return Err(error::scalar_subquery_multiple_rows());
         }
-        value = Some(Datum::Record(r));
+        value = Some(Datum::record(r));
         Ok(true)
     })?;
     let v = value.unwrap_or(Datum::Null);
@@ -275,7 +275,7 @@ fn split_test(v: Datum, n: usize) -> Result<Vec<Datum>> {
         return Ok(vec![v]);
     }
     match v {
-        Datum::Record(vs) if vs.len() == n => Ok(vs),
+        Datum::Record(vs) if vs.len() == n => Ok(vs.into_fields()),
         Datum::Null => Ok(vec![Datum::Null; n]),
         other => Err(PgError::internal(format!(
             "ANY/ALL test of {n} columns evaluated to {}",
@@ -501,7 +501,9 @@ fn eval_quantified(
         })?;
     }
 
-    if cacheable {
+    // PG hashes an uncorrelated `IN` across types and over several columns too: such a sub-plan runs once.
+    let hashed_by_pg = once && !is_all && sp.ops.iter().all(|op| op.name == "=");
+    if cacheable || hashed_by_pg {
         let rows = cached_rows(ex, idx, args)?;
         for r in rows.iter() {
             if !quant_step(ex, sp, &tys, &test, r, is_all, &mut st)? {
@@ -742,7 +744,7 @@ mod tests {
             let b = eval_subplan(ex, &s2, &[]);
             (a, b)
         });
-        assert_eq!(a.ok(), Some(Datum::Record(vec![int(1), int(2)])));
+        assert_eq!(a.ok(), Some(Datum::record(vec![int(1), int(2)])));
         assert!(b.is_err());
     }
 

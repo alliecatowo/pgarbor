@@ -185,6 +185,10 @@ fn io_row(row: &(&str, &str, &str, &str), counts: IoCounts, reset: Datum) -> Vec
             counts.syncs.saturating_sub(counts.wal_syncs),
         ),
         "wal" => (0, 0, counts.wal_records, counts.wal_bytes, 0, 0, 0, 0, counts.wal_syncs),
+        "temp relation" => {
+            let bytes = counts.read_bytes.checked_div(counts.reads + counts.local_reads).unwrap_or(0) * counts.local_reads;
+            (counts.local_reads, bytes, 0, 0, 0, 0, counts.local_hits, 0, 0)
+        }
         _ => (0, 0, 0, 0, 0, 0, 0, 0, 0),
     };
     let counted = |at: usize, value: Datum| if ops.as_bytes().get(at) == Some(&b'-') { Datum::Null } else { value };
@@ -359,14 +363,14 @@ pub(super) fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> 
         "pg_stat_reset_backend_stats" => server.reset_backend(pid_arg(args)?),
         "pg_stat_get_wal" => {
             let server = server.server();
-            return Ok(Datum::Record(wal_row(server.wal, Datum::TimestampTz(server.wal_reset))));
+            return Ok(Datum::record(wal_row(server.wal, Datum::TimestampTz(server.wal_reset))));
         }
         "pg_stat_get_backend_wal" => {
             return Ok(server
                 .backend(pid_arg(args)?)
-                .map_or(Datum::Null, |counts| Datum::Record(wal_row(counts, Datum::Null))));
+                .map_or(Datum::Null, |counts| Datum::record(wal_row(counts, Datum::Null))));
         }
-        "pg_stat_get_archiver" => return Ok(Datum::Record(archiver_row(&server.server()))),
+        "pg_stat_get_archiver" => return Ok(Datum::record(archiver_row(&server.server()))),
         name => {
             let name = name.trim_start_matches("pg_stat_get_");
             let value = match name.strip_prefix("db_") {
@@ -397,5 +401,5 @@ pub(super) fn call_set(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum])
         }
         _ => return Err(PgError::internal(format!("function {} is not a statistics set", proc.name))),
     };
-    Ok(rows.into_iter().map(Datum::Record).collect())
+    Ok(rows.into_iter().map(Datum::record).collect())
 }

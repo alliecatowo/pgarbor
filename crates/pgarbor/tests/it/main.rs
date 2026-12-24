@@ -2,6 +2,7 @@
 
 #[path = "../support/mod.rs"]
 mod support;
+mod rescanned_functions;
 
 mod after_trigger_role;
 mod plpgsql_raise_legacy_strings;
@@ -22,7 +23,9 @@ mod with_statement_rules;
 mod brin_opclasses;
 mod planner_review_repairs;
 mod concurrent_index_build;
+mod foreign_keys_beside_ddl;
 mod key_share_locks;
+mod restarted_statements;
 mod enum_new_value;
 mod lock_view;
 mod multirange_types;
@@ -89,6 +92,8 @@ mod user_opclass_index;
 mod rule_enable;
 mod view_virtual_columns;
 mod partition_key_collation;
+mod partitionwise_key_match;
+mod catalog_join_generator;
 mod partition_bound_folding;
 mod rule_set_operation_actions;
 mod sqljson_default_position;

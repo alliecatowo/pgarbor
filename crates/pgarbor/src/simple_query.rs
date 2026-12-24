@@ -582,7 +582,7 @@ mod tests {
 
     #[test]
     fn composite_params_are_rejected_0a000() {
-        let err = param_type_oid(&Datum::Record(Vec::new())).unwrap_err();
+        let err = param_type_oid(&Datum::record(Vec::new())).unwrap_err();
         assert_eq!(err.sqlstate.code(), "0A000");
         assert!(err.hint.is_some());
     }

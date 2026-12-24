@@ -306,7 +306,7 @@ fn pull_up(sel: &mut BoundSelect, rt: u32) -> Result<Vec<u32>> {
         }
         let mut value = match usize::try_from(c.attnum) {
             Ok(0) => {
-                let row = RowExpr { args: outputs.clone(), names: names.clone(), explicit_cast: false, join_alias: None };
+                let row = RowExpr { args: outputs.clone(), names: names.clone(), explicit_cast: false, join_alias: None, version: None };
                 BoundExpr::new(ExprKind::Row(Box::new(row)), e.ty)
             }
             Ok(n) if n <= outputs.len() => outputs[n - 1].clone(),

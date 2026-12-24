@@ -149,7 +149,7 @@ impl ScanInfo {
             args.push(BoundExpr::input_ref(i as u32, col.ty));
             names.push(col.name.clone());
         }
-        BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false, join_alias: None })), ty)
+        BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false, join_alias: None, version: None })), ty)
     }
 }
 
@@ -368,7 +368,7 @@ fn whole_row_from_sides(c: ColumnRef, ty: TypeId, ctx: &Ctx<'_>) -> Option<Bound
         if cty.oid == 0 { BoundExpr::null(TypeId::TEXT) } else { BoundExpr::input_ref(*slot, *cty) }
     }).collect();
     let names: Vec<String> = (1..=args.len()).map(|i| format!("f{i}")).collect();
-    let row = BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false, join_alias: None })), ty);
+    let row = BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false, join_alias: None, version: None })), ty);
     Some(match identity {
         Some(arg) => BoundExpr::new(ExprKind::Case(Box::new(CaseExpr {
             arg: None,

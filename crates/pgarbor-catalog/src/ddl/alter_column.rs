@@ -108,6 +108,7 @@ use super::ext_am::HEAP_OF_PARTITIONED;
 use super::spec::*;
 use crate::acl;
 use crate::errors;
+use crate::model::relation::ATTRIBUTE_VERSION_OPTION;
 use crate::model::*;
 use crate::naming;
 use crate::txn::CatalogTxn;
@@ -1124,7 +1125,10 @@ impl<'a> CatalogTxn<'a> {
             }
             ColumnAttribute::Options(set) => {
                 let idx = find_column(&rel, column)?;
-                let merged = merge_options(ATTRIBUTE_OPTIONS, &rel.columns[idx].options, set, &[])?;
+                // The version is not the user's to set: PG drops it from the list and applies the others.
+                let reserved = |option: &&String| split_option(option).0 == ATTRIBUTE_VERSION_OPTION;
+                let set: Vec<String> = set.iter().filter(|option| !reserved(option)).cloned().collect();
+                let merged = merge_options(ATTRIBUTE_OPTIONS, &rel.columns[idx].options, &set, &[])?;
                 self.update_relation(table, |r| {
                     r.columns[idx].options = merged;
                     Ok(())
@@ -1132,7 +1136,9 @@ impl<'a> CatalogTxn<'a> {
             }
             ColumnAttribute::ResetOptions(reset) => {
                 let idx = find_column(&rel, column)?;
-                let merged = merge_options(ATTRIBUTE_OPTIONS, &rel.columns[idx].options, &[], reset)?;
+                let reserved = |option: &&String| split_option(option).0 == ATTRIBUTE_VERSION_OPTION;
+                let reset: Vec<String> = reset.iter().filter(|option| !reserved(option)).cloned().collect();
+                let merged = merge_options(ATTRIBUTE_OPTIONS, &rel.columns[idx].options, &[], &reset)?;
                 self.update_relation(table, |r| {
                     r.columns[idx].options = merged;
                     Ok(())

@@ -43,6 +43,7 @@
 //! `oid` = `ColumnDefault::oid`, `adrelid`, `adnum` (attnum), `adbin` = the expression text
 //! (`StoredExpr::sql`; PG stores a node tree: `pg_get_expr(adbin, adrelid)` returns text unchanged,
 //! see `sysfuncs::info`). Fast path: eq on `adrelid` (col 1).
+use crate::model::relation::ATTRIBUTE_VERSION_OPTION;
 use crate::model::IndexMethod;
 use pgarbor_types::oids;
 use crate::env::CatalogEnv;
@@ -263,7 +264,7 @@ fn push_relation_rows(ctx: &ScanContext, schema: &'static SystemRel, rel: &Relat
 fn column_fields<'a>(ctx: &ScanContext, relid: Oid, col: &'a Column) -> Result<AttrFields<'a>> {
     if col.dropped {
         // PG heap.c RemoveAttributeById clears the type, not-null, missing, statistics, acl and
-        // options; the physical layout, compression and collation stay.
+        // options; the version, the physical layout, compression and collation stay.
         let (len, byval, align, storage) = col.dropped_layout.unwrap_or((0, false, b'i', b'p'));
         return Ok(AttrFields {
             relid,
@@ -289,7 +290,7 @@ fn column_fields<'a>(ctx: &ScanContext, relid: Oid, col: &'a Column) -> Result<A
             collation: col.collation,
             stat_target: None,
             acl: Datum::Null,
-            options: Datum::Null,
+            options: options_datum(col),
             fdw_options: Datum::Null,
         });
     }
@@ -305,7 +306,7 @@ fn column_fields<'a>(ctx: &ScanContext, relid: Oid, col: &'a Column) -> Result<A
         _ => Datum::Null,
     };
     let acl = d::acl_array(col.acl.as_ref());
-    let options = if col.options.is_empty() { Datum::Null } else { d::text_array(&col.options) };
+    let options = options_datum(col);
     let foreign = ctx.env.snapshot().relation(relid).and_then(|r| r.foreign.as_ref());
     let fdw_options = foreign.and_then(|f| f.columns.get(&col.attnum)).map_or(Datum::Null, |o| super::foreign::options_datum(o));
     Ok(AttrFields {
@@ -335,6 +336,13 @@ fn column_fields<'a>(ctx: &ScanContext, relid: Oid, col: &'a Column) -> Result<A
         options,
         fdw_options,
     })
+}
+
+/// `attoptions`, which hold the attribute version too (PG 18 `attoptions_set_version`).
+fn options_datum(col: &Column) -> Datum {
+    let version = (col.version != 0).then(|| format!("{ATTRIBUTE_VERSION_OPTION}={}", col.version));
+    let options: Vec<String> = version.into_iter().chain(col.options.iter().cloned()).collect();
+    if options.is_empty() { Datum::Null } else { d::text_array(&options) }
 }
 
 /// The six system columns of a relation (module docs table): all `attnotnull`, storage 'p'.

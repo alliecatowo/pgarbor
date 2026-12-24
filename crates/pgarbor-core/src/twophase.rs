@@ -241,6 +241,7 @@ fn store(engine: &Engine, branch: &BranchId, name: &str, generation: u64, gid: &
                 }
                 directory::store_prepared(&mut t, gid, record)?;
                 directory::store_next_xid(&mut t, engine.peek_next_txn_id())?;
+                engine.store_attribute_version(&mut t)?;
             }
             None => directory::remove_prepared(&mut t, gid)?,
         }

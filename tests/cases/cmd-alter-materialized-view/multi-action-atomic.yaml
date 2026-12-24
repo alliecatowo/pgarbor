@@ -1,4 +1,5 @@
 # A single ALTER MATERIALIZED VIEW may list several actions; if any one fails, none of them is applied.
+# pg_attver is a WAL position, another one in every run: only its digits are replaced by N.
 id: cmd-alter-materialized-view.multi-action-atomic
 title: "Comma-separated ALTER actions apply together and roll back together on failure"
 family: cmd-alter-materialized-view
@@ -39,7 +40,8 @@ steps:
     order: ordered
     comment: fillfactor is still 60, the failed statement applied nothing
   - sql: |
-      SELECT attoptions FROM pg_attribute WHERE attrelid = 'amv_ma_mv'::regclass AND attname = 'v'
+      SELECT regexp_replace(attoptions::text, '([{,]pg_attver=)[0-9]+([,}])', '\1N\2')::text[] AS attoptions
+        FROM pg_attribute WHERE attrelid = 'amv_ma_mv'::regclass AND attname = 'v'
     expect: rows
     order: ordered
     comment: n_distinct 9 from the failed statement was not applied

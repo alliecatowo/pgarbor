@@ -1,0 +1,131 @@
+//! What a statement changes outside the transaction's rows, undone with them when the statement is given up to
+//! be run again (amendment pgarbor-restart-01): settings, NOTIFY, large object descriptors and cursors.
+
+use std::cell::{Cell, RefCell};
+
+use pgarbor_common::{PgError, Severity};
+
+use crate::context::{reaches_client, ExecContext};
+
+/// The notices of the running statement that the session sent ahead of its result, before a lock wait.
+#[derive(Default)]
+pub struct SentAhead {
+    pub client_min: RefCell<String>,
+    /// Notices still to come that the client already has from an attempt given up.
+    pub skip: Cell<usize>,
+    /// Notices sent ahead by this execution.
+    pub sent: Cell<usize>,
+    /// How often the queue was emptied to send ahead.
+    pub drains: Cell<usize>,
+}
+
+impl SentAhead {
+    /// Take out of `notices` those the client has from an attempt given up.
+    pub fn drop_sent(&self, notices: &mut Vec<PgError>) {
+        notices.retain(|n| !self.take_sent(n.severity));
+    }
+
+    /// Whether the client has the next notice, of `severity`. Asked for each notice once, in order.
+    pub fn take_sent(&self, severity: Severity) -> bool {
+        let sent = self.skip.get() > 0 && reaches_client(severity, &self.client_min.borrow());
+        if sent {
+            self.skip.set(self.skip.get() - 1);
+        }
+        sent
+    }
+}
+
+/// Where the notices stood when an attempt began.
+struct Notices {
+    queued: usize,
+    reaching: usize,
+    skip: usize,
+    sent: usize,
+    drains: usize,
+}
+
+impl Notices {
+    fn mark(cx: &ExecContext) -> Self {
+        let ahead = &cx.stmt.sent_ahead;
+        let min = ahead.client_min.borrow();
+        let queue = cx.se.notices.borrow();
+        Notices {
+            queued: queue.len(),
+            reaching: queue.iter().filter(|n| reaches_client(n.severity, &min)).count(),
+            skip: ahead.skip.get(),
+            sent: ahead.sent.get(),
+            drains: ahead.drains.get(),
+        }
+    }
+
+    /// The next attempt raises the notices of this one again: drop those not sent yet, skip the others.
+    fn unraise(self, cx: &ExecContext) {
+        let ahead = &cx.stmt.sent_ahead;
+        let mut queue = cx.se.notices.borrow_mut();
+        if ahead.drains.get() == self.drains {
+            queue.truncate(self.queued);
+            return;
+        }
+        // Everything queued before the attempt has left the queue, so what is in it is the attempt's.
+        queue.clear();
+        let gone = (ahead.sent.get() - self.sent) + self.skip.saturating_sub(ahead.skip.get());
+        ahead.skip.set(ahead.skip.get() + gone.saturating_sub(self.reaching));
+    }
+}
+
+/// One attempt at a statement of a routine, which the routine runs again by itself. It is given up, with
+/// everything it did, if it fails to be run again and `again` agrees; the flag returned says so. A
+/// statement that ended a transaction is never given up.
+pub(crate) fn attempt<T>(
+    cx: &mut ExecContext,
+    again: impl FnOnce(&ExecContext) -> bool,
+    run: impl FnOnce(&mut ExecContext) -> pgarbor_common::Result<T>,
+) -> pgarbor_common::Result<(pgarbor_common::Result<T>, bool)> {
+    let boundaries = cx.stmt.boundaries;
+    let notices = Notices::mark(cx);
+    let mark = cx.txn.mark_attempt()?;
+    let deferred = cx.stmt.deferred.begin_level();
+    let level = begin(cx)?;
+    let out = run(cx);
+    let restart = matches!(&out, Err(e) if crate::error::is_catalog_retry(e));
+    let abandoned = restart && cx.stmt.boundaries == boundaries && again(cx);
+    match abandoned {
+        true => cx.stmt.deferred.rollback_level(deferred),
+        false => cx.stmt.deferred.release_level(deferred),
+    }
+    let ended = end(cx, level, abandoned);
+    cx.txn.end_attempt(mark, abandoned)?;
+    ended?;
+    if abandoned {
+        notices.unraise(cx);
+    }
+    Ok((out, abandoned))
+}
+
+/// The level opened before an attempt.
+#[must_use = "an attempt is ended"]
+pub struct Level {
+    /// [`crate::context::StmtState::boundaries`] when the level was opened.
+    boundaries: u64,
+}
+
+pub fn begin(cx: &mut ExecContext) -> pgarbor_common::Result<Level> {
+    cx.se.guc.push_nest()?;
+    crate::large_object::begin_block(cx.se.services.backend_pid());
+    cx.se.services.subtransaction_started();
+    crate::cursors::begin_level(cx.se.services.session_key(), None);
+    Ok(Level { boundaries: cx.stmt.boundaries })
+}
+
+pub fn end(cx: &mut ExecContext, level: Level, abandoned: bool) -> pgarbor_common::Result<()> {
+    crate::large_object::end_block(cx.se.services.backend_pid(), abandoned);
+    cx.se.services.subtransaction_ended(abandoned);
+    crate::cursors::end_block(cx.se.services.session_key(), abandoned);
+    // A statement that ended the transaction it began in (CONCURRENTLY, COMMIT in a procedure) left its
+    // settings level behind with it.
+    match level.boundaries == cx.stmt.boundaries {
+        true if abandoned => cx.se.guc.pop_nest(),
+        true => cx.se.guc.release_nest(),
+        false => Ok(()),
+    }
+}

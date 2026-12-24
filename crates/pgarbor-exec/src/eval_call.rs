@@ -220,7 +220,7 @@ fn invoke_collated(
         }
         "pg_input_error_info" if matches!(&out, Datum::Record(f) if f.iter().all(Datum::is_null)) => {
             Ok(match input_constraint_error(ex, args)? {
-                Some(e) => Datum::Record(vec![
+                Some(e) => Datum::record(vec![
                     Datum::Text(e.message.clone()),
                     e.detail.clone().map_or(Datum::Null, Datum::Text),
                     e.hint.clone().map_or(Datum::Null, Datum::Text),

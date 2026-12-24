@@ -279,7 +279,7 @@ fn contradicts_constraints(st: &mut PlannerState, rel: &Relation, member: &Membe
         known.extend(key_expr(st, check, rel.oid, member.rt)?.map(split_conjuncts).unwrap_or_default());
     }
     known.retain(|q| fixed(&q));
-    Ok(proof::refuted(env, &member.quals, &known, false))
+    Ok(proof::refuted(env, &known, &member.quals, false))
 }
 
 /// The scan of one member for `scan` of the table the query names.
@@ -331,7 +331,7 @@ pub(crate) fn members(st: &mut PlannerState, scan: &LogicalScan, parent: &TableR
 fn members_and_conditions(st: &mut PlannerState, scan: &LogicalScan, parent: &TableRef) -> Result<(Vec<Member>, Vec<BoundExpr>)> {
     let snap = st.ctx.env.snapshot().clone();
     let rel = snap.relation(parent.oid).ok_or_else(|| PgError::internal(format!("could not open relation with OID {}", parent.oid)))?;
-    let (policies, quals) = crate::planner::scan_conditions(st, scan)?;
+    let (policies, quals) = crate::planner::scan_conditions(st, st.cur_level, scan)?;
     note_partitioned(st, &snap, parent.oid);
     if quals.iter().any(BoundExpr::is_false_const) {
         note_tree(st, &snap, parent.oid)?;
@@ -709,6 +709,7 @@ pub fn member_rowid(member: Oid, rowid: BoundExpr) -> BoundExpr {
             names: vec!["f1".to_string(), "f2".to_string()],
             explicit_cast: false,
             join_alias: None,
+            version: None,
         })),
         TypeId::of(pgarbor_types::oids::RECORD),
     )
