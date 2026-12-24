@@ -109,3 +109,34 @@ fn a_whole_row_of_a_values_list_leaves_a_condition_free_to_move_above_an_outer_j
                ON q2.a = q3.column1 AND (CASE WHEN q3 IS NOT NULL THEN 6 END) <> q1.a) q6 ON true ORDER BY 1";
     assert_eq!(rows(&mut s, sql), "- - 1 1 2 2 3 3");
 }
+
+#[test]
+fn a_lateral_row_source_with_a_presence_marker_keeps_the_conditions_that_read_outer_rows() {
+    check(&[
+        (
+            "SELECT x.a::text || coalesce(q5::text, '-') FROM p x LEFT JOIN (t1 q2 JOIN LATERAL (SELECT q2.a + 0 AS k1 UNION ALL SELECT NULL::int) q5 \
+             ON q2.a = q5.k1) ON x.a = q2.a WHERE x.a < 3 ORDER BY 1",
+            "1(1) 1(1) 1(1) 1(1) 2(2)",
+        ),
+        (
+            "SELECT count(*)::text FROM (e q1 FULL JOIN (SELECT (SELECT max(q7.a) FROM t2 q7 WHERE q7.a IS NOT DISTINCT FROM \
+             (CASE WHEN q5 IS NOT NULL THEN 6 END)) AS k0 FROM (t1 q2 JOIN LATERAL (SELECT (CASE WHEN row(q2.a, (CASE WHEN row(1, 0) IS NULL \
+             THEN 1 ELSE 0 END)) IS NULL THEN 1 ELSE 0 END) AS k0, abs((CASE WHEN q2 IS NOT NULL THEN 6 END)) AS k1 FROM p q3 UNION ALL \
+             SELECT NULL::int, NULL::int) q5 ON q2.a = q5.k1)) q8 ON q1.a = q8.k0)",
+            "0",
+        ),
+    ]);
+}
+
+#[test]
+fn nested_lateral_sub_queries_under_not_exists_plan_without_recursing() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, TABLES);
+    execute(&mut s, "CREATE VIEW sb WITH (security_barrier) AS SELECT a, b, c FROM t1 WHERE a IS NOT NULL OR b > 1");
+    let sql = "SELECT coalesce(q6.k0::text, '-') FROM (t2 q1 LEFT JOIN (p q2 LEFT JOIN LATERAL (SELECT (CASE WHEN q3 IS NOT NULL THEN 6 END) AS k0, \
+               (SELECT (CASE WHEN 2 IS NULL THEN 9 END)) AS k1, q3.b AS k2 FROM sb q3 WHERE (q2.c = 'x' AND q3.b IN (SELECT q4.a + 0 FROM t3 q4 \
+               GROUP BY 1))) AS q6 ON NOT NOT (q2.b IS NOT NULL)) ON q2.c = q2.c) WHERE NOT EXISTS (SELECT 1 FROM sb q7 WHERE NOT (q6.k1 < NULL::int)) \
+               ORDER BY 1";
+    assert_eq!(rows(&mut s, sql), "- - - - - - - - - - - - 6 6 6 6");
+}

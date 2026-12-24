@@ -452,6 +452,16 @@ fn members(tree: &Tree) -> Relids {
 }
 
 /// The columns of `of` at query level `owner` that the nodes of the plan of another range entry read.
+/// The scan of the plan of a range entry, below what is put on it.
+fn scan_within(plan: &mut LogicalPlan) -> Option<&mut crate::logical::LogicalScan> {
+    match &mut plan.node {
+        LogicalNode::Scan(scan) => Some(scan),
+        LogicalNode::Filter(f) => scan_within(&mut f.input),
+        LogicalNode::Project(p) => scan_within(&mut p.input),
+        _ => None,
+    }
+}
+
 fn outer_columns(st: &PlannerState, node: &PlanNode, owner: u32, of: &dyn Fn(u32) -> bool, out: &mut Vec<BoundExpr>) {
     let mut exprs = Vec::new();
     crate::setrefs::collect_exprs(&node.kind, &mut exprs);
@@ -708,10 +718,13 @@ impl Search {
             Some(e) => e.plan.clone(),
             None => return Err(pgarbor_common::PgError::internal("an unknown range entry")),
         };
-        if let LogicalNode::Scan(scan) = &mut plan.node {
+        // A join leaves out what an entry checks, so every one of these has to be in the scan.
+        if let Some(scan) = scan_within(&mut plan) {
             for c in &checks {
                 scan.quals.push(self.marked(*c, id, needs)?);
             }
+        } else if !checks.is_empty() {
+            return Err(pgarbor_common::PgError::internal("a range entry without a scan to check a condition in"));
         }
         Ok((plan, checks))
     }
