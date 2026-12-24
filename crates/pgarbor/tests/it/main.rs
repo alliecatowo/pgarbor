@@ -6,6 +6,7 @@ mod support;
 mod after_trigger_role;
 mod with_statement_rules;
 mod brin_opclasses;
+mod planner_review_repairs;
 mod concurrent_index_build;
 mod key_share_locks;
 mod enum_new_value;

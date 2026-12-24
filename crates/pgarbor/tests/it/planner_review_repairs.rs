@@ -1,7 +1,6 @@
 //! Repairs of costed planning: each answer is what PostgreSQL 18.6 gives for the same statements.
-mod support;
 use pgarbor::{Database, Session};
-use support::{execute, seen, session};
+use crate::support::{execute, seen, session};
 
 fn plan(s: &mut Session, sql: &str) -> String {
     seen(s, sql).split("; ").collect::<Vec<_>>().join("\n")
