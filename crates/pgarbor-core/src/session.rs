@@ -417,6 +417,7 @@ impl SessionRegistry {
         branch_name: &str,
         req: &crate::options::SessionRequest,
         max_sessions: usize,
+        avoid_numbers: &[i32],
         now_ms: u64,
     ) -> Result<Arc<SessionShared>> {
         let mut closed = self.closed.lock().unwrap_or_else(|e| e.into_inner());
@@ -453,7 +454,7 @@ impl SessionRegistry {
         let cancel_key = random_bytes(req.cancel_key_len.clamp(4, 256))?;
         // Fewer than `max_sessions` sessions are live, so one of as many numbers is free.
         let limit = i32::try_from(max_sessions).unwrap_or(i32::MAX);
-        let number = self.numbers.lock().unwrap_or_else(|e| e.into_inner()).take(limit)
+        let number = self.numbers.lock().unwrap_or_else(|e| e.into_inner()).take(limit, avoid_numbers)
             .ok_or_else(|| PgError::internal("no free session number"))?;
         let shared = Arc::new(SessionShared {
             id,
@@ -624,20 +625,20 @@ mod tests {
     #[test]
     fn pids_unique_start_at_1000_and_wrap() {
         let reg = SessionRegistry::new();
-        let a = reg.register(branch(), "main", &req(), 100, 1).unwrap();
-        let b = reg.register(branch(), "main", &req(), 100, 1).unwrap();
-        let c = reg.register(branch(), "main", &req(), 100, 1).unwrap();
+        let a = reg.register(branch(), "main", &req(), 100, &[], 1).unwrap();
+        let b = reg.register(branch(), "main", &req(), 100, &[], 1).unwrap();
+        let c = reg.register(branch(), "main", &req(), 100, &[], 1).unwrap();
         assert_eq!(a.id, SessionId(FIRST_PID));
         assert_eq!(b.id, SessionId(FIRST_PID + 1));
         assert_eq!(c.id, SessionId(FIRST_PID + 2));
         // A freed pid is not reused immediately: allocation continues from next_pid.
         assert!(reg.unregister(a.id).unwrap());
-        let d = reg.register(branch(), "main", &req(), 100, 1).unwrap();
+        let d = reg.register(branch(), "main", &req(), 100, &[], 1).unwrap();
         assert_eq!(d.id, SessionId(FIRST_PID + 3));
         // Wrap: i32::MAX is handed out, then the next allocation returns to FIRST_PID.
         *reg.next_pid.lock().unwrap() = i32::MAX;
-        let e = reg.register(branch(), "main", &req(), 100, 1).unwrap();
-        let f = reg.register(branch(), "main", &req(), 100, 1).unwrap();
+        let e = reg.register(branch(), "main", &req(), 100, &[], 1).unwrap();
+        let f = reg.register(branch(), "main", &req(), 100, &[], 1).unwrap();
         assert_eq!(e.id, SessionId(i32::MAX));
         assert_eq!(f.id, SessionId(FIRST_PID));
         // Live ids are never duplicated.
@@ -651,18 +652,18 @@ mod tests {
     #[test]
     fn pid_skips_in_use() {
         let reg = SessionRegistry::new();
-        let _a = reg.register(branch(), "main", &req(), 100, 1).unwrap();
+        let _a = reg.register(branch(), "main", &req(), 100, &[], 1).unwrap();
         *reg.next_pid.lock().unwrap() = FIRST_PID;
-        let b = reg.register(branch(), "main", &req(), 100, 1).unwrap();
+        let b = reg.register(branch(), "main", &req(), 100, &[], 1).unwrap();
         assert_eq!(b.id, SessionId(FIRST_PID + 1));
     }
 
     #[test]
     fn max_sessions_enforced_fatal_53300() {
         let reg = SessionRegistry::new();
-        let _a = reg.register(branch(), "main", &req(), 2, 1).unwrap();
-        let _b = reg.register(branch(), "main", &req(), 2, 1).unwrap();
-        match reg.register(branch(), "main", &req(), 2, 1) {
+        let _a = reg.register(branch(), "main", &req(), 2, &[], 1).unwrap();
+        let _b = reg.register(branch(), "main", &req(), 2, &[], 1).unwrap();
+        match reg.register(branch(), "main", &req(), 2, &[], 1) {
             Ok(_) => panic!("third session must be refused"),
             Err(e) => {
                 assert!(e.sqlstate == SqlState::TOO_MANY_CONNECTIONS);
@@ -676,8 +677,8 @@ mod tests {
     #[test]
     fn interrupt_parent_cycles_check_each_session_once() {
         let reg = SessionRegistry::new();
-        let a = reg.register(branch(), "main", &req(), 10, 1).unwrap();
-        let b = reg.register(branch(), "main", &req(), 10, 1).unwrap();
+        let a = reg.register(branch(), "main", &req(), 10, &[], 1).unwrap();
+        let b = reg.register(branch(), "main", &req(), 10, &[], 1).unwrap();
         a.interrupts.set_parent(&a);
         assert!(a.interrupts.check().is_ok());
         a.interrupts.set_parent(&b);
@@ -690,7 +691,7 @@ mod tests {
     #[test]
     fn activity_initialized_idle() {
         let reg = SessionRegistry::new();
-        let s = reg.register(branch(), "main", &req(), 10, 42).unwrap();
+        let s = reg.register(branch(), "main", &req(), 10, &[], 42).unwrap();
         let act = s.activity();
         assert_eq!(act.state, BackendState::Idle);
         assert!(act.query.is_empty());
@@ -702,7 +703,7 @@ mod tests {
     #[test]
     fn cancel_requires_exact_key() {
         let reg = SessionRegistry::new();
-        let s = reg.register(branch(), "main", &req(), 10, 1).unwrap();
+        let s = reg.register(branch(), "main", &req(), 10, &[], 1).unwrap();
         let pid = s.id.0;
         let key = s.cancel_key.clone();
         let mut wrong = key.clone();

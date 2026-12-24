@@ -2056,10 +2056,11 @@ pub fn annotate_plan(st: &mut PlannerState<'_>, root: &mut PlanNode) -> Result<(
     let mut marked = Ok(());
     each_tree(st, root, &mut |tree| {
         if marked.is_ok() {
-            marked = mark_shown(&names, tree, false, None);
+            marked = mark_shown(&names, tree, false, None, None);
         }
     });
     marked?;
+    each_tree(st, root, &mut |tree| show_inherited_projection(tree));
     crate::explain_names::name_ranges(st, root);
     let mut result = Ok(());
     each_tree(st, root, &mut |tree| {
@@ -2069,6 +2070,38 @@ pub fn annotate_plan(st: &mut PlannerState<'_>, root: &mut PlanNode) -> Result<(
     });
     result?;
     annotate_all(st, root)
+}
+
+/// PostgreSQL computes the new values of an UPDATE above the `Append` of an inheritance tree, in a `Result` of its
+/// own, because an `Append` computes nothing. A partitioned table has them computed by each member's scan.
+fn show_inherited_projection(node: &mut PlanNode) {
+    for child in node.children_mut() {
+        show_inherited_projection(child);
+    }
+    let NodeKind::ModifyTable(m) = &mut node.kind else { return };
+    let inherited = !m.target.members.is_empty() && m.target.meta.kind != pgarbor_catalog::model::RelKind::PartitionedTable;
+    let computes = m.update.as_ref().is_some_and(|u| {
+        u.assignments.iter().any(|(_, value)| !matches!(value.kind, ExprKind::InputRef(_) | ExprKind::Column(_)))
+    });
+    // A join or a scan computes the values itself, but the scans of an inheritance tree are planned apart from them.
+    let mut shown = &m.input;
+    while let NodeKind::Project(p) = &shown.kind
+        && p.shown.is_none()
+    {
+        shown = &p.input;
+    }
+    let apart = matches!(shown.kind, NodeKind::Append(_) | NodeKind::SeqScan(_) | NodeKind::IndexScan(_) | NodeKind::BitmapHeapScan(_));
+    if !inherited || !computes || !apart {
+        return;
+    }
+    let (vars, out, est) = (m.input.vars.clone(), m.input.out.clone(), m.input.est);
+    let exprs = (0u32..).zip(&out).map(|(i, col)| BoundExpr::new(ExprKind::InputRef(i), col.ty)).collect();
+    let input = std::mem::replace(&mut m.input, PlanNode::new(NodeKind::Append(AppendNode::default()), Vec::new()));
+    let mut project = ProjectNode::new(input, exprs);
+    project.shown = Some(ShownProject::Result);
+    m.input = PlanNode::new(NodeKind::Project(Box::new(project)), out);
+    m.input.vars = vars;
+    m.input.est = est;
 }
 
 /// A node finds what a lower node computed by the expression as it was written. Where that holds a

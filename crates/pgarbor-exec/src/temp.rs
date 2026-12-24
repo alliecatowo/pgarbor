@@ -138,6 +138,15 @@ pub fn drop_temp_objects(cx: &mut ExecContext) -> Result<()> {
     run_followups(cx, &outcome.follow_ups, None, &[])
 }
 
+/// [`drop_temp_objects`] for a session that is starting and finds what a dead one left: it waits
+/// for nobody's schema change, and fails with 55P03 instead.
+pub fn drop_temp_objects_if_free(cx: &mut ExecContext) -> Result<()> {
+    if !cx.txn.try_lock_ddl(true)? {
+        return Err(PgError::new(SqlState::LOCK_NOT_AVAILABLE, "could not obtain lock on the catalog"));
+    }
+    drop_temp_objects(cx)
+}
+
 /// `DISCARD TEMP`: everything temporary goes, the session's temporary schemas stay.
 pub fn discard_temp_objects(cx: &mut ExecContext) -> Result<()> {
     let Some(temp) = cx.se.env.existing_temp_namespace() else { return Ok(()) };
