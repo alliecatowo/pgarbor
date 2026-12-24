@@ -55,7 +55,8 @@ pub struct CopyProgressRow {
     pub datid: Oid,
     pub datname: String,
     /// The role that runs the COPY, by name (the view resolves its OID).
-    pub usename: String,
+    /// The role that logged in.
+    pub usesysid: Oid,
     pub relid: Oid,
     /// `COPY FROM` (true) or `COPY TO` (false).
     pub from: bool,

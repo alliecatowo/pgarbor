@@ -38,8 +38,7 @@ fn visible(ctx: &CatalogCallCtx, backend: &ActivityRow) -> Result<bool> {
     let snap = ctx.env.snapshot();
     let graph = RoleGraph::build(snap, 5)?;
     let me = ctx.env.current_user();
-    let owner = snap.role_by_name(&backend.usename).map_or(backend.usesysid, |r| r.oid);
-    Ok(graph.has_privs_of_role(me, owner)? || graph.has_privs_of_role(me, PG_READ_ALL_STATS)?)
+    Ok(graph.has_privs_of_role(me, backend.usesysid)? || graph.has_privs_of_role(me, PG_READ_ALL_STATS)?)
 }
 
 pub(super) fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<Datum> {

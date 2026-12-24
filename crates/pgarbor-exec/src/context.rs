@@ -366,7 +366,7 @@ pub trait EngineServices {
         None
     }
     /// The name of the role that the backend `pid` logged in as; `None` when this session sees no such backend.
-    fn backend_role(&self, _pid: i32) -> Option<String> {
+    fn backend_role(&self, _pid: i32) -> Option<Oid> {
         None
     }
     /// `pg_cancel_backend(pid)` (`terminate = false`) / `pg_terminate_backend(pid)` (`true`).

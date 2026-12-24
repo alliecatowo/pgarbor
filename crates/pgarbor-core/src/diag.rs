@@ -16,7 +16,6 @@ use std::collections::{BTreeSet, HashSet};
 use std::ops::Bound;
 
 /// `pg_authid` OID of the bootstrap superuser `postgres` (every v1 session runs as it).
-const BOOTSTRAP_SUPERUSER_OID: u32 = 10;
 
 /// Whether a session belongs to the viewer's branch (`None` = no filter, every branch).
 fn in_scope(s: &SessionShared, branch_filter: Option<pgarbor_common::BranchId>) -> bool {
@@ -110,7 +109,8 @@ pub struct CopyRow {
     pub pid: i32,
     pub datid: pgarbor_common::Oid,
     pub datname: String,
-    pub usename: String,
+    /// The role that logged in.
+    pub usesysid: pgarbor_common::Oid,
     pub progress: crate::session::CopyProgress,
 }
 
@@ -123,7 +123,7 @@ pub fn copy_rows(engine: &Engine, branch_filter: Option<pgarbor_common::BranchId
         .filter(|s| in_scope(s, branch_filter))
         .filter_map(|s| {
             let progress = s.activity().copy?;
-            Some(CopyRow { pid: s.id.0, datid: s.database_oid, datname: s.database_name.clone(), usename: s.user.clone(), progress })
+            Some(CopyRow { pid: s.id.0, datid: s.database_oid, datname: s.database_name.clone(), usesysid: s.authenticated_role, progress })
         })
         .collect()
 }
@@ -146,7 +146,8 @@ pub fn activity_rows(engine: &Engine, branch_filter: Option<pgarbor_common::Bran
             pid: s.id.0,
             number: s.number,
             leader_pid: None,
-            usesysid: BOOTSTRAP_SUPERUSER_OID,
+            // The role that logged in, by OID: a new role of the same name is another role.
+            usesysid: s.authenticated_role,
             usename: s.user.clone(),
             application_name: s.application_name.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             client_addr: s.client_addr.clone(),
