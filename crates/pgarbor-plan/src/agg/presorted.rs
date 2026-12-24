@@ -46,7 +46,15 @@ fn wanted(st: &PlannerState, e: &BoundExpr, grouped: &[SortKeySpec]) -> Option<V
         return None;
     }
     // A filter may be there to keep an argument from failing: only plain values are computed for all rows.
-    let plain = |x: &BoundExpr| matches!(x.kind, ExprKind::Column(_) | ExprKind::Const(_));
+    let plain = |mut x: &BoundExpr| {
+        while let ExprKind::Cast(cast) = &x.kind {
+            if !cast.plan.is_noop() {
+                break;
+            }
+            x = &cast.arg;
+        }
+        matches!(x.kind, ExprKind::Column(_) | ExprKind::Const(_))
+    };
     if call.filter.is_some() && !call.args.iter().all(plain) {
         return None;
     }
