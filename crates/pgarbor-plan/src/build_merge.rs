@@ -246,14 +246,14 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
                     }
                     number += 1;
                     let whole = if reads_last_row(a, last, &row, number)? { &row } else { own.as_ref().unwrap_or(&row) };
-                    pairs.extend(assign_fields(a, whole));
+                    pairs.extend(assign_fields(st, target, a, whole)?);
                 }
                 let mut mapped = Vec::with_capacity(pairs.len());
                 for (attnum, e) in pairs {
                     mapped.push((attnum, remap_columns(rows.spell_out(e)?, &input_map)?));
                 }
                 let generated = generated_exprs(st, target)?;
-                MergePlanActionKind::Update(UpdateSpec { assignments: mapped, generated })
+                MergePlanActionKind::Update(UpdateSpec { assignments: mapped, generated, carried: Vec::new() })
             }
             MergeActionKind::Insert { columns, values, overriding } => {
                 let mut kept_cols: Vec<i16> = Vec::with_capacity(columns.len());

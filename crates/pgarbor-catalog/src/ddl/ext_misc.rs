@@ -43,6 +43,11 @@ pub(super) const CONTRIB_EXTENSIONS: &[&str] = &[
     "tsm_system_time", "unaccent", "uuid-ossp", "xml2",
 ];
 
+/// Whether `name` is one of the [`CONTRIB_EXTENSIONS`].
+pub fn is_contrib_extension(name: &str) -> bool {
+    CONTRIB_EXTENSIONS.contains(&name)
+}
+
 impl<'a> CatalogTxn<'a> {
     // ---------------------------------------------------------------- casts
 

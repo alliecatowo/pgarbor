@@ -22,7 +22,7 @@
 //!   `builtin::AUTH_MEMBERS` (`TextRows`: convert cells with `io::input`). Ordered by `oid`.
 //! - **pg_database**: `snapshot.indexes().databases` (template1 1, template0 4, postgres 5):
 //!   `oid, datname, datdba, encoding, datlocprovider` (`Char`), `datistemplate, datallowconn,
-//!   dathasloginevt` (false), `datconnlimit, datfrozenxid` (`Oid(3)` for persisted rows; builtin
+//!   dathasloginevt` (false), `datconnlimit, datfrozenxid` (`crate::frozen_xid`; `datminmxid` of builtin
 //!   `frozen_xid`), `datminmxid` (1 / builtin `min_mxid`), `dattablespace`, `datcollate, datctype, datlocale, daticurules` NULL, `datcollversion` NULL,
 //!   `datacl`.
 //! - **pg_db_role_setting**: one row per non-empty `Database::config` (`setdatabase` = db OID,
@@ -42,8 +42,7 @@ use std::collections::HashMap;
 /// The password mask shown by `pg_roles.rolpassword` and `pg_user.passwd` (PG view literal).
 const PASSWORD_MASK: &str = "********";
 
-/// `pg_database.datfrozenxid` / `datminmxid` for databases written by the bootstrap (not builtin).
-const PERSISTED_FROZEN_XID: Oid = 3;
+/// `pg_database.datminmxid` for databases written by the bootstrap (not builtin).
 const PERSISTED_MIN_MXID: Oid = 1;
 
 const NO_MEMBERS: &[Oid] = &[];
@@ -230,13 +229,13 @@ impl VirtualRelation for PgDatabase {
         let snap = ctx.env.snapshot();
         let mut rows = Vec::new();
         for db in databases_sorted(snap) {
-            // Persisted databases (the bootstrap `postgres` row) carry PGArbor's own xid values;
-            // compiled-in templates carry the PG 18.6 values.
-            let persisted = snap.data().databases.contains_key(&db.oid);
             let builtin_row = builtin::DATABASES.iter().find(|b| b.oid == db.oid);
-            let (frozen_xid, min_mxid) = match builtin_row {
-                Some(b) if !persisted => (b.frozen_xid, b.min_mxid),
-                _ => (PERSISTED_FROZEN_XID, PERSISTED_MIN_MXID),
+            let frozen_xid = snap.datfrozenxid(db.oid, ctx.session.oldest_xid()) as u32;
+            // Persisted databases (the bootstrap `postgres` row) carry PGArbor's own values; the
+            // compiled-in templates carry the PG 18.6 ones.
+            let min_mxid = match builtin_row {
+                Some(b) if !snap.data().databases.contains_key(&db.oid) => b.min_mxid,
+                _ => PERSISTED_MIN_MXID,
             };
             let coll_version = db.coll_version.as_deref().or(builtin_row.and_then(|b| b.coll_version));
 

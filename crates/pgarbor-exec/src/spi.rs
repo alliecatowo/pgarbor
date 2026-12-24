@@ -660,6 +660,7 @@ fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> Result<Opti
             reset_role(cx)?;
             Ok(Some(SpiResult { tag: "RESET".into(), ..SpiResult::default() }))
         }
+        S::Load(_) => Err(PgError::unimplemented("SQL-14", "LOAD inside a function")),
         S::Discard(_) => {
             restricted_operation(cx, "DISCARD")?;
             Err(PgError::unimplemented("EXE-06", format!("{} inside a function", stmt.tag())))

@@ -129,6 +129,8 @@
 //! `deparse_viewdef` returns the full text WITH the trailing `;`. `deparse_query_inline` is the form
 //! used inside parentheses by sub-links and sub-selects (no leading space, no `;`, single line
 //! separators as PG's `get_query_def` with `PRETTYFLAG` off and `startIndent` 0).
+use std::cell::RefCell;
+use super::join_alias::{first_column, join_names, ColumnId, JoinNames};
 use pgarbor_catalog::index_am;
 use std::collections::{HashMap, HashSet};
 
@@ -145,7 +147,7 @@ use pgarbor_types::{IoConfig, TypeEnv, TypeId};
 use super::expr::{deparse_expr, sort_key, type_display_name};
 use super::{ColumnNamer, DeparseCtx, DeparseOptions, RangeColumns};
 use crate::binder::stored::record_casts;
-use crate::ir::{XmlOp, GroupingItem,
+use crate::ir::{CoercionForm, XmlOp, GroupingItem,
     BoundCte, BoundExpr, BoundQuery, BoundSelect, BoundStatement, BoundValues, ColumnRef, CteBody, SearchCycle, DistinctSpec,
     ExprKind, FrameBound, FrameExclusion, FrameUnits, FromItem, JoinItem, JoinKind, LockStrength,
     LockWait, OpRef, OuterRef, PseudoRelation, QueryBody, RangeColumn, RangeEntry, RangeKind, SetOpBody, SetOpKind, WindowDef,
@@ -185,9 +187,30 @@ struct ScopeNamer<'a> {
     merge_action_rt: u32,
     /// Merged `USING` columns of this level's joins.
     merged: Vec<(BoundExpr, String)>,
+    joins: Vec<JoinNames>,
+    /// The entries under the join being printed: inside it, its own alias and those around it do not
+    /// exist.
+    inside: RefCell<Vec<u32>>,
 }
 
 impl ScopeNamer<'_> {
+    /// The aliased join a reference to `id` goes through, with the column's name there.
+    fn through_join(&self, id: ColumnId) -> Option<(&JoinNames, &str)> {
+        let inside = self.inside.borrow();
+        let visible = |j: &&JoinNames| inside.is_empty() || !inside.iter().all(|leaf| j.leaves.contains(leaf));
+        let join = self.joins.iter().rev().filter(|j| j.leaves.contains(&id.0)).find(visible)?;
+        Some((join, join.column(id)?))
+    }
+
+    fn join_reference(&self, id: ColumnId, qualify: bool) -> Option<String> {
+        let (join, name) = self.through_join(id)?;
+        let name = quote_identifier(name).ok()?;
+        if !qualify {
+            return Some(name);
+        }
+        Some(format!("{}.{name}", quote_identifier(&join.refname).ok()?))
+    }
+
     /// PG `get_variable`. References to an enclosing level are qualified whether or not that level
     /// qualifies its own.
     fn reference(&self, col: &ColumnRef, qualify: bool) -> Option<String> {
@@ -196,6 +219,10 @@ impl ScopeNamer<'_> {
         }
         if self.merge_action_rt != 0 && col.rt_index == self.merge_action_rt {
             return Some("MERGE_ACTION()".to_string());
+        }
+        let id = u32::try_from(col.attnum).ok().filter(|a| *a > 0).map(|a| (col.rt_index, a));
+        if let Some(through) = id.and_then(|id| self.join_reference(id, qualify)) {
+            return Some(through);
         }
         let idx = (col.rt_index as usize).checked_sub(1)?;
         let alias = quote_identifier(self.names.get(idx)?).ok()?;
@@ -217,8 +244,13 @@ impl ScopeNamer<'_> {
 
 impl ColumnNamer for ScopeNamer<'_> {
     fn merged_column(&self, e: &BoundExpr) -> Option<String> {
-        let (_, name) = self.merged.iter().find(|(value, _)| value == e)?;
-        quote_identifier(name).ok()
+        let Some((_, name)) = self.merged.iter().find(|(value, _)| value == e) else {
+            // A merged column of an enclosing level, read from below it.
+            let mut lowered = e.clone();
+            return lower_levels(&mut lowered).then(|| self.outer?.merged_column(&lowered)).flatten();
+        };
+        let through = first_column(e).and_then(|id| self.join_reference(id, self.qualify));
+        through.or_else(|| quote_identifier(name).ok())
     }
 
     fn column(&self, col: &ColumnRef) -> Option<String> {
@@ -240,6 +272,10 @@ impl ColumnNamer for ScopeNamer<'_> {
             -5 => "cmax",
             -6 => "tableoid",
             _ => {
+                let attnum = u32::try_from(col.attnum).ok()?;
+                if let Some((_, name)) = self.through_join((col.rt_index, attnum)) {
+                    return Some(name.to_string());
+                }
                 let cols = self.cols.get((col.rt_index as usize).checked_sub(1)?)?;
                 let name = cols.get(usize::try_from(col.attnum).ok()?.checked_sub(1)?)?;
                 return (!name.is_empty()).then(|| name.clone());
@@ -282,6 +318,16 @@ fn entry_alias(env: &pgarbor_catalog::CatalogEnv, entry: &RangeEntry) -> String 
 /// Unique refnames of a range table (PG `set_rtable_names`): an alias already used by an enclosing level
 /// or an earlier entry gets `_1`, `_2`, ... appended.
 fn make_names(rt: &[RangeEntry], alias: impl Fn(&RangeEntry) -> String, enclosing: &[String]) -> Vec<String> {
+    make_names_with_joins(rt, alias, enclosing, &mut [])
+}
+
+/// `make_names`, also naming the aliased joins: each follows the last entry under it.
+pub(super) fn make_names_with_joins(
+    rt: &[RangeEntry],
+    alias: impl Fn(&RangeEntry) -> String,
+    enclosing: &[String],
+    joins: &mut [JoinNames],
+) -> Vec<String> {
     let mut taken: HashMap<String, u32> = HashMap::new();
     for name in enclosing {
         taken.insert(name.clone(), 0);
@@ -291,14 +337,22 @@ fn make_names(rt: &[RangeEntry], alias: impl Fn(&RangeEntry) -> String, enclosin
         taken.insert("excluded".to_string(), 0);
     }
     let mut out = Vec::with_capacity(rt.len());
-    for entry in rt {
+    for (entry, index) in rt.iter().zip(1u32..) {
         // ON CONFLICT's undeclared pseudo-relation always has this qualifier.
         if excluded(entry) {
             out.push("excluded".to_string());
             continue;
         }
-        let base = alias(entry);
-        let name = if taken.contains_key(&base) {
+        out.push(take_name(&mut taken, alias(entry)));
+        for join in joins.iter_mut().filter(|j| j.leaves.iter().max() == Some(&index)) {
+            join.refname = take_name(&mut taken, join.alias.clone());
+        }
+    }
+    out
+}
+
+fn take_name(taken: &mut HashMap<String, u32>, base: String) -> String {
+        if taken.contains_key(&base) {
             let candidate = loop {
                 let counter = taken.entry(base.clone()).or_insert(0);
                 *counter += 1;
@@ -312,10 +366,7 @@ fn make_names(rt: &[RangeEntry], alias: impl Fn(&RangeEntry) -> String, enclosin
         } else {
             taken.insert(base.clone(), 0);
             base
-        };
-        out.push(name);
-    }
-    out
+        }
 }
 
 /// Column names of a range-table entry by attnum, as the relation calls them now (dropped columns become
@@ -335,7 +386,10 @@ fn entry_cols(env: &pgarbor_catalog::CatalogEnv, entry: &RangeEntry) -> Vec<Stri
             } else if c.mark == ColumnMark::Aliased {
                 c.name.clone()
             } else {
-                relation.and_then(|r| r.columns.get(i)).map_or_else(|| c.name.clone(), |now| now.name.clone())
+                relation.and_then(|r| r.columns.get(i)).map_or_else(
+                    || c.name.clone(),
+                    |now| if now.dropped { String::new() } else { now.name.clone() },
+                )
             }
         })
         .collect();
@@ -351,7 +405,7 @@ fn merges(column: &RangeColumn, name: &str) -> bool {
 }
 
 /// PG `make_colname_unique`: `name`, or the first `name_N` that `taken` does not hold.
-fn unique_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
+pub(super) fn unique_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
     let mut shown = name.to_string();
     let mut n = 0u32;
     while taken(&shown) {
@@ -460,8 +514,46 @@ fn level_column_names(env: &pgarbor_catalog::CatalogEnv, from: &[FromItem], rt: 
         .collect()
 }
 
+/// Move every column reference of `e` one query level inwards. False when some reference is to
+/// this level, or there is none.
+fn lower_levels(e: &mut BoundExpr) -> bool {
+    if let ExprKind::Column(c) = &mut e.kind {
+        let outer = c.levels_up > 0;
+        c.levels_up = c.levels_up.saturating_sub(1);
+        return outer;
+    }
+    let (mut columns, mut all) = (false, true);
+    e.for_each_child_mut(&mut |child| {
+        let lowered = lower_levels(child);
+        columns |= lowered;
+        all &= lowered || !child.any(&mut |x| matches!(x.kind, ExprKind::Column(_)));
+    });
+    columns && all
+}
+
+/// PG `looks_like_function`: whether the expression prints as `func_expr_windowless`.
+fn looks_like_function(e: &BoundExpr) -> bool {
+    match &e.kind {
+        ExprKind::FuncCall(_)
+        | ExprKind::Coalesce(_)
+        | ExprKind::NullIf(_)
+        | ExprKind::MinMax(_)
+        | ExprKind::SqlValue(_)
+        | ExprKind::Xml(_)
+        | ExprKind::SqlJson(_)
+        | ExprKind::JsonTable(_)
+        | ExprKind::JsonCtor(_) => true,
+        ExprKind::Cast(c) => c.form == CoercionForm::ExplicitCall,
+        _ => false,
+    }
+}
+
+fn same_entries(a: &[u32], b: &[u32]) -> bool {
+    a.len() == b.len() && a.iter().all(|x| b.contains(x))
+}
+
 /// The name a `USING` column of `join` shows: that of the input column it merges.
-fn using_name(join: &JoinItem, name: &str, rt: &[RangeEntry], cols: &[Vec<String>]) -> String {
+pub(super) fn using_name(join: &JoinItem, name: &str, rt: &[RangeEntry], cols: &[Vec<String>]) -> String {
     let mut leaves = Vec::new();
     collect_range_leaves(&join.left, &mut leaves);
     leaves
@@ -474,7 +566,7 @@ fn using_name(join: &JoinItem, name: &str, rt: &[RangeEntry], cols: &[Vec<String
         .unwrap_or_else(|| name.to_string())
 }
 
-fn collect_range_leaves(item: &FromItem, out: &mut Vec<u32>) {
+pub(super) fn collect_range_leaves(item: &FromItem, out: &mut Vec<u32>) {
     match item {
         FromItem::Range(idx) => out.push(*idx),
         FromItem::Join(j) => {
@@ -904,11 +996,15 @@ impl<'e> Printer<'e> {
             QueryBody::Values(_) => 1,
             QueryBody::SetOp(_) => 2,
         };
-        let names = make_names(rt, |e| entry_alias(self.env, e), enclosing);
         let cols: Vec<Vec<String>> = match &q.body {
             QueryBody::Select(sel) => level_column_names(self.env, &sel.from, rt),
             _ => rt.iter().map(|e| entry_cols(self.env, e)).collect(),
         };
+        let mut joins = match &q.body {
+            QueryBody::Select(sel) => join_names(&sel.from, rt, &cols),
+            _ => Vec::new(),
+        };
+        let names = make_names_with_joins(rt, |e| entry_alias(self.env, e), enclosing, &mut joins);
         let merged = match &q.body {
             QueryBody::Select(sel) => merged_columns(&sel.from, rt, &cols),
             _ => Vec::new(),
@@ -922,9 +1018,12 @@ impl<'e> Printer<'e> {
             has_range_table: rt_size > 0,
             merge_action_rt: 0,
             merged,
+            joins,
+            inside: RefCell::default(),
         };
         let mut child_enc: Vec<String> = enclosing.to_vec();
         child_enc.extend(scope.names.iter().cloned());
+        child_enc.extend(scope.joins.iter().map(|j| j.refname.clone()));
         self.cte_stack
             .push(q.ctes.iter().map(|c| c.name.clone()).collect());
         let saved_enc = std::mem::replace(&mut self.cur_enc, child_enc.clone());
@@ -1421,8 +1520,15 @@ impl<'e> Printer<'e> {
                 // WITH ORDINALITY only accepts a column definition list inside ROWS FROM.
                 let wrap_single = *with_ordinality && coldefs.contains(&true);
                 if funcs.len() == 1 && !wrap_single {
-                    let t = self.expr(scope, &funcs[0].expr)?;
-                    self.buf.push_str(&t);
+                    let value = &funcs[0].expr;
+                    let t = self.expr(scope, value)?;
+                    if looks_like_function(value) {
+                        self.buf.push_str(&t);
+                    } else {
+                        // PG `get_rule_expr_funccall`: anything else in FROM needs function syntax.
+                        let ty = self.with_ctx(scope, |ctx| type_display_name(ctx, value.ty))?;
+                        self.buf.push_str(&format!("CAST({t} AS {ty})"));
+                    }
                 } else {
                     let all_unnest = funcs.iter().all(
                         |f| matches!(&f.expr.kind, ExprKind::FuncCall(fc) if fc.name == "unnest"),
@@ -1553,7 +1659,13 @@ impl<'e> Printer<'e> {
         enc: &[String],
     ) -> Result<()> {
         let bare = self.opts.pretty_paren;
-        if !bare {
+        let mut leaves = Vec::new();
+        collect_range_leaves(&j.left, &mut leaves);
+        collect_range_leaves(&j.right, &mut leaves);
+        let named = scope.joins.iter().find(|n| j.alias.is_some() && same_entries(&n.leaves, &leaves));
+        let outer_inside = scope.inside.replace(leaves);
+        let parens = !bare || named.is_some();
+        if parens {
             self.buf.push('(');
         }
         self.from_item(&j.left, sel, scope, enc)?;
@@ -1601,8 +1713,17 @@ impl<'e> Printer<'e> {
         } else if j.kind != JoinKind::Inner {
             self.buf.push_str(" ON TRUE");
         }
-        if !bare {
+        if parens {
             self.buf.push(')');
+        }
+        scope.inside.replace(outer_inside);
+        if let Some(named) = named {
+            self.buf.push(' ');
+            self.buf.push_str(&quote_identifier(&named.refname)?);
+            if let Some(columns) = &named.printed {
+                let quoted: Vec<String> = columns.iter().map(|c| quote_identifier(c)).collect::<Result<_>>()?;
+                self.buf.push_str(&format!("({})", quoted.join(", ")));
+            }
         }
         Ok(())
     }
@@ -3026,6 +3147,7 @@ mod tests {
             quals: None,
             using: vec![("k".to_string(), BoundExpr::new(ExprKind::Const(Datum::Null), TypeId::TEXT))],
             using_alias: None,
+            alias: None,
         };
         let (env, _) = pgarbor_catalog::testing::with_tables(&[]).unwrap();
         let cols = level_column_names(&env, &[FromItem::Join(Box::new(join)), FromItem::Range(3)], &rt);

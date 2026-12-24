@@ -351,7 +351,6 @@ const UNSUPPORTED_HEADS: &[(&[&str], &str)] = &[
     (&["DROP", "CONVERSION"], "DROP CONVERSION"),
     (&["DROP", "AGGREGATE"], "DROP AGGREGATE"),
     (&["IMPORT", "FOREIGN", "SCHEMA"], "IMPORT FOREIGN SCHEMA"),
-    (&["LOAD"], "LOAD"),
 ];
 
 /// Upper-cased unquoted words of the chunk's first significant tokens (`(` for itself, `""` for any other token),
