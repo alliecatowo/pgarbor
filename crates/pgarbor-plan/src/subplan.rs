@@ -42,6 +42,7 @@
 //!   enclosing walk then resolves in turn.
 //! * `pull_up_sublinks` does not convert anything (the contract allows it); see the function docs.
 use pgarbor_common::{PgError, Result};
+use pgarbor_types::keycodec::common_hash_type;
 use pgarbor_sql::ir::{BoundExpr, ExprKind, FrameBound, OpRef, OuterRef, SubLink, SubLinkKind, SubPlanRef};
 use pgarbor_types::catalog_data::Volatility;
 use pgarbor_types::compare::{is_hashable, is_orderable};
@@ -285,7 +286,10 @@ fn plan_one_sublink(st: &mut PlannerState, sl: SubLink, ty: TypeId) -> Result<Bo
     }
     let n_params = corr.args.len() as u32;
     let is_initplan = n_params == 0;
-    let use_hash = kind == SubLinkKind::Any && is_initplan && hash_ok(st, test.as_deref(), &ops, &root)?;
+    // PG `build_subplan` hashes when no parameter comes from the level that owns the sub-plan; one from further out
+    // has the table built again when it changes.
+    let unrelated = corr.args.iter().all(|a| matches!(&a.kind, ExprKind::Column(c) if c.levels_up > 0));
+    let use_hash = kind == SubLinkKind::Any && unrelated && hash_ok(st, test.as_deref(), &ops, &root)?;
     // PG `build_subplan`: rows read again for every outer row are kept, unless the plan's top keeps them itself.
     let kept = matches!(
         root.kind,
@@ -333,13 +337,12 @@ fn hash_ok(st: &PlannerState, test: Option<&BoundExpr>, ops: &[OpRef], root: &Pl
         ExprKind::Row(r) => r.args.iter().collect(),
         _ => vec![test],
     };
-    // The hash table keys one column (`eval_hashed_any`): a multi-column test needs per-row
-    // three-valued row comparison, so it is never hashed.
-    if lefts.len() != 1 || lefts.len() != ops.len() || lefts.len() != root.out.len() {
+    if lefts.len() != ops.len() || lefts.len() != root.out.len() {
         return Ok(false);
     }
     for (left, col) in lefts.iter().zip(root.out.iter()) {
-        if !hashes(st.ctx.env, left.ty, col.ty)? {
+        let across = left.ty != col.ty && common_hash_type(left.ty, col.ty).is_some();
+        if !across && !hashes(st.ctx.env, left.ty, col.ty)? {
             return Ok(false);
         }
     }

@@ -1,0 +1,23 @@
+//! A hashed sub-plan answers across types, and is built again when a parameter from further out changes. Expected
+//! values come from PostgreSQL 18.7.
+use crate::support::{execute, session};
+use pgarbor::{Database, StatementResult};
+
+#[test]
+fn a_hash_table_follows_outer_parameters_and_types() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE o (h int)");
+    execute(&mut s, "INSERT INTO o VALUES (1), (2)");
+    execute(&mut s, "CREATE TABLE i (v int2)");
+    execute(&mut s, "INSERT INTO i VALUES (1), (2), (NULL)");
+    execute(&mut s, "CREATE TABLE n (x bigint)");
+    execute(&mut s, "INSERT INTO n VALUES (1), (2), (70000)");
+    let sql = "SELECT concat_ws(':', o.h, s.x, s.hit, coalesce(s.miss::text, '-')) FROM o CROSS JOIN LATERAL \
+               (SELECT n.x, n.x IN (SELECT v FROM i WHERE v <= o.h) AS hit, n.x NOT IN (SELECT v FROM i WHERE v <= o.h OR v IS NULL) AS miss, \
+               random() AS r FROM n) s ORDER BY 1";
+    let out = s.simple_query(sql).expect("query");
+    let StatementResult::Rows { rows, .. } = &out[0].result else { panic!("rows") };
+    let got: Vec<_> = rows.iter().map(|r| r[0].as_str().unwrap_or("")).collect();
+    assert_eq!(got, ["1:1:t:f", "1:2:f:-", "1:70000:f:-", "2:1:t:f", "2:2:t:f", "2:70000:f:-"]);
+}

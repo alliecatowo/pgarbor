@@ -204,6 +204,8 @@ pub struct HashedRows {
     pub full: std::collections::HashSet<EncodedRow>,
     /// Rows holding a NULL: they can only make the test NULL.
     pub partial: std::collections::HashSet<EncodedRow>,
+    /// The parameters the rows were read with.
+    pub args: Vec<Datum>,
 }
 
 /// Runtime form of one `SubPlanDef`.
