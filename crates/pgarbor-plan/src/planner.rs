@@ -907,8 +907,12 @@ fn windowed(node: &LogicalPlan) -> Option<(&LogicalProject, Option<&[u32]>)> {
         }
     };
     let mut below = &project.input;
-    while let LogicalNode::Window(window) = &below.node {
-        below = &window.input;
+    loop {
+        below = match &below.node {
+            LogicalNode::Window(window) => &window.input,
+            LogicalNode::Project(project) => &project.input,
+            _ => break,
+        };
     }
     let sets = matches!(&below.node, LogicalNode::Aggregate(aggregate) if aggregate.grouping_sets.is_some());
     (!sets).then_some((project, keys))
@@ -939,9 +943,16 @@ fn goes_into(st: &PlannerState, q: &BoundExpr, rt_index: u32, node: &LogicalPlan
     };
     let mut partitions: Vec<&[BoundExpr]> = Vec::new();
     let mut below = &project.input;
-    while let LogicalNode::Window(window) = &below.node {
-        partitions.push(&window.partition_by);
-        below = &window.input;
+    // The windows may compute on a projection of their own.
+    loop {
+        below = match &below.node {
+            LogicalNode::Window(window) => {
+                partitions.push(&window.partition_by);
+                &window.input
+            }
+            LogicalNode::Project(project) => &project.input,
+            _ => break,
+        };
     }
     if !partitions.is_empty() && tells_apart() {
         return false;
