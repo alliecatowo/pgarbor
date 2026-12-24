@@ -325,8 +325,7 @@ fn current_name<'n>(env: &'n pgarbor_catalog::CatalogEnv, oid: Oid, bound: &'n s
 /// The refname of an entry: a relation's own name follows a rename, an alias stays.
 fn entry_alias(env: &pgarbor_catalog::CatalogEnv, entry: &RangeEntry) -> String {
     match &entry.kind {
-        // An alias that is not written and is not the name is one a stored text was given.
-        RangeKind::Relation { oid, name, pseudo: None, .. } if entry.alias == *name || !entry.written_alias => {
+        RangeKind::Relation { oid, name, pseudo: None, .. } if entry.alias == *name => {
             current_name(env, *oid, name).to_string()
         }
         _ => entry.alias.clone(),
