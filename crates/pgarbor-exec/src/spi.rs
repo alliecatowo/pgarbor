@@ -273,12 +273,13 @@ pub(crate) fn in_own_snapshot<T>(
                 return Err(e);
             }
         };
-        let (writes, notices) = (cx.txn.writes_so_far(), cx.se.notices.borrow().len());
-        let mark = cx.txn.mark_attempt()?;
-        let out = statement(cx);
+        let writes = cx.txn.writes_so_far();
         // Run again here, the statement is handed the sequence values and locks it took the first time.
-        let again = matches!(&out, Err(e) if crate::error::is_catalog_retry(e)) && cx.txn.writes_so_far() == writes;
-        cx.txn.end_attempt(mark, again)?;
+        let attempted = crate::restart::attempt(cx, |cx| cx.txn.writes_so_far() == writes, &mut statement);
+        let (out, again) = match attempted {
+            Ok(attempted) => attempted,
+            Err(e) => (Err(e), false),
+        };
         outer.into_iter().for_each(|o| cx.txn.pop_statement_snapshot(o));
         // What the statement itself did to the catalog stays.
         if let Some((env, followed)) = caller
@@ -289,9 +290,8 @@ pub(crate) fn in_own_snapshot<T>(
             *cx.stmt.partitions.borrow_mut() = crate::partition::PartCache::default();
         }
         match out {
-            Err(e) if crate::error::is_catalog_retry(&e) && cx.txn.writes_so_far() == writes => {
+            Err(e) if again => {
                 cx.check_interrupts()?;
-                cx.se.notices.borrow_mut().truncate(notices);
                 retry = Some(e);
             }
             out => return out,

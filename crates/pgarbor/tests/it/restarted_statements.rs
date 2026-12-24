@@ -1,7 +1,9 @@
 //! A READ COMMITTED statement that waited for a lock while others changed the catalog is run again. The attempt
 //! given up leaves nothing behind: PostgreSQL, which does not run it again, does everything once.
 use crate::support::{execute, seen, session};
-use pgarbor::{Database, Session};
+use pgarbor::{Database, PgError, Session};
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -119,6 +121,33 @@ fn a_do_block_or_procedure_changes_settings_once() {
         run_across_a_change(&db, &mut a, CHANGE_S, &statement);
         assert_eq!(seen(&mut a, "SELECT current_setting('x.seen'), (SELECT count(*) FROM log)"), ".|2", "{statement}");
     }
+}
+
+/// A statement of a function that has written nothing is run again by itself. Its settings and notices,
+/// also those already sent ahead of the lock wait, still happen once.
+#[test]
+fn a_statement_of_a_function_run_again_acts_once() {
+    let db = Database::in_memory().expect("create");
+    let mut a = writes_before_a_lock(&db);
+    for sql in [
+        "CREATE FUNCTION noisy() RETURNS int LANGUAGE plpgsql AS $$BEGIN RAISE NOTICE 'noisy'; RETURN 1; END$$",
+        "CREATE FUNCTION run() RETURNS void LANGUAGE plpgsql AS $$BEGIN
+           RAISE NOTICE 'first'; INSERT INTO later VALUES (0);
+           PERFORM noisy(), set_config('x.seen', current_setting('x.seen') || '.', false), nextval('s');
+           RAISE NOTICE 'last'; END$$",
+    ] {
+        execute(&mut a, sql);
+    }
+    let ahead = Rc::new(RefCell::new(Vec::new()));
+    let sink = ahead.clone();
+    a.set_notice_sink(Some(Rc::new(move |notices: Vec<PgError>| {
+        sink.borrow_mut().extend(notices.into_iter().map(|n| n.message))
+    })));
+    let after = run_across_a_change(&db, &mut a, CHANGE_S, "SELECT run()");
+    let mut notices = ahead.take();
+    notices.extend(after);
+    assert_eq!(notices, ["first", "noisy", "last"]);
+    assert_eq!(seen(&mut a, "SELECT current_setting('x.seen')"), ".");
 }
 
 /// PostgreSQL locks what all queries of a rewritten statement use before it runs the first. The action of an

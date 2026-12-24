@@ -35,7 +35,6 @@ use pgarbor_exec::error::is_catalog_retry;
 use pgarbor_core::attempt::Basis;
 use std::sync::Arc;
 use std::rc::Rc;
-use std::cell::Cell;
 use pgarbor_sql::printer::SqlPrinter;
 use pgarbor_common::time::{SystemTime, UNIX_EPOCH};
 
@@ -390,18 +389,20 @@ impl Session {
             let level = cx.stmt.deferred.begin_level();
             let attempt = pgarbor_exec::restart::begin(&mut cx)?;
             // Notices an abandoned attempt sent ahead of a wait are not sent again.
-            let skip = Rc::new(Cell::new(*notices_sent));
-            let sent = Rc::new(Cell::new(0));
+            let ahead = cx.stmt.sent_ahead.clone();
+            ahead.skip.set(*notices_sent);
+            *ahead.client_min.borrow_mut() = client_min.clone();
             let waiting = notice_sink.map(|sink| {
                 let queued = cx.se.notices.clone();
-                let (skip, sent) = (skip.clone(), sent.clone());
+                let ahead = ahead.clone();
                 pgarbor_common::block_hook::install(std::rc::Rc::new(move || {
                     let mut notices = queued.try_borrow_mut().map(|mut n| std::mem::take(&mut *n)).unwrap_or_default();
                     notices.retain(|n| pgarbor_exec::context::reaches_client(n.severity, &client_min));
-                    let drop = skip.get().min(notices.len());
-                    skip.set(skip.get() - drop);
+                    let drop = ahead.skip.get().min(notices.len());
+                    ahead.skip.set(ahead.skip.get() - drop);
                     notices.drain(..drop);
-                    sent.set(sent.get() + notices.len());
+                    ahead.sent.set(ahead.sent.get() + notices.len());
+                    ahead.drains.set(ahead.drains.get() + 1);
                     if !notices.is_empty() {
                         sink(notices);
                     }
@@ -423,7 +424,7 @@ impl Session {
             drop(cx);
             match abandoned {
                 true => {
-                    *notices_sent += sent.get();
+                    *notices_sent += ahead.sent.get();
                     txn.abandon_attempt(mark)?;
                     // Functions' PREPARE and DEALLOCATE run again with them.
                     prepared.queued.take();
@@ -436,11 +437,11 @@ impl Session {
                 Ok(r) => r,
                 Err(e) => {
                     // Notices raised before the error (e.g. RAISE NOTICE in a function) are still sent.
-                    pending_notices.extend(notices.split_off(skip.get().min(notices.len())));
+                    pending_notices.extend(notices.split_off(ahead.skip.get().min(notices.len())));
                     return Err(e);
                 }
             };
-            notices.drain(..skip.get().min(notices.len()));
+            notices.drain(..ahead.skip.get().min(notices.len()));
             (result, notices, catalog_changed, new_env)
         };
 
