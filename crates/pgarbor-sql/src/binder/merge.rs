@@ -188,9 +188,9 @@ fn bind_merge_in_scope(b: &mut Binder, m: &Merge) -> Result<BoundMerge> {
     // The source cannot see the target; the PG duplicate-name check below replaces checkNameSpaceConflicts.
     set_visibility(b, target_rt, false, false)?;
     let before_source = b.scope_mut()?.namespace.len();
-    virtual_wrap::allow_merge_source(b, Some(&m.to_string()))?;
+    virtual_wrap::allow_merge_source(b, true)?;
     let source_items = bind_from_clause(b, &[TableWithJoins { relation: m.source.clone(), joins: Vec::new() }])?;
-    virtual_wrap::allow_merge_source(b, None)?;
+    virtual_wrap::allow_merge_source(b, false)?;
     let source = match source_items.into_iter().next() {
         Some(item) => item,
         None => return Err(PgError::internal("binder: MERGE source produced no FROM item")),
@@ -257,10 +257,10 @@ fn bind_merge_in_scope(b: &mut Binder, m: &Merge) -> Result<BoundMerge> {
     set_visibility(b, target_rt, true, true)?;
     set_source_visibility(b, source_from, &source_names, true)?;
 
-    // Every marked table becomes a sub-select, so there are no expressions to put in place.
-    virtual_wrap::wrap_marked(b)?;
+    // Every marked table becomes a sub-select; what is left to put in place is what was moved inside it.
+    let expansions = virtual_wrap::wrap_marked(b)?;
 
-    Ok(BoundMerge {
+    let mut bound = BoundMerge {
         target,
         target_rt,
         range_table: Vec::new(),
@@ -273,7 +273,9 @@ fn bind_merge_in_scope(b: &mut Binder, m: &Merge) -> Result<BoundMerge> {
         action_rt,
         old_rt: returning.old_rt,
         new_rt: returning.new_rt,
-    })
+    };
+    virtual_wrap::expand_merge(&mut bound, &expansions)?;
+    Ok(bound)
 }
 
 /// Privileges on what a MERGE reads of its target, and the target's row-level security (PG
