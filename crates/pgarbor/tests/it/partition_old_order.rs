@@ -1,0 +1,119 @@
+//! Tables partitioned by an older PGArbor, which placed rows in byte order also under an ICU collation
+//! (amendment `catalog-partition-collation-order`). Expected rows of a new table were taken from PostgreSQL 18.6.
+use crate::support::{execute, rows, session};
+use pgarbor::{Database, OpenOptions, Session};
+use pgarbor_common::{KvRead, KvWrite};
+use pgarbor_core::{SessionRequest, TxnOptions};
+use pgarbor_types::Datum;
+use std::ops::Bound;
+
+fn texts(s: &mut Session, sql: &str) -> Vec<String> {
+    rows(s, sql)
+        .into_iter()
+        .map(|row| match row.as_slice() {
+            [Datum::Text(t)] => t.clone(),
+            other => panic!("{sql}: {other:?}"),
+        })
+        .collect()
+}
+
+/// Remove the mark of every partition key, as a file of an older build has it.
+fn forget_the_mark(db: &Database) -> usize {
+    let engine = db.engine();
+    let raw = engine.attach_session(&SessionRequest::embedded("main")).unwrap();
+    let mut txn = engine.begin(&raw, &TxnOptions::default()).unwrap();
+    txn.begin_statement().unwrap();
+    let mut kv = txn.kv("UPDATE");
+    let all: Vec<_> = kv.scan(Bound::Unbounded, Bound::Unbounded).unwrap().map(|e| e.unwrap()).collect();
+    let mark: &[u8] = b",\"placed_by_collation\":true";
+    let mut marks = 0;
+    for (key, value) in all {
+        if let Some(at) = value.windows(mark.len()).position(|w| w == mark) {
+            kv.put(&key, &[&value[..at], &value[at + mark.len()..]].concat()).unwrap();
+            marks += 1;
+        }
+    }
+    txn.commit().unwrap();
+    marks
+}
+
+const PLACED: &str = "SELECT tableoid::regclass::text || ':' || a FROM t ORDER BY a COLLATE \"C\"";
+
+fn create(s: &mut Session) {
+    for sql in [
+        "CREATE TABLE t (a text COLLATE \"en-x-icu\") PARTITION BY RANGE (a)",
+        "CREATE TABLE p PARTITION OF t FOR VALUES FROM ('a') TO ('z')",
+        "CREATE TABLE d PARTITION OF t DEFAULT",
+        "CREATE TABLE l (a text COLLATE \"en-x-icu\") PARTITION BY LIST (a)",
+        "CREATE TABLE l1 PARTITION OF l FOR VALUES IN ('b', 'B')",
+    ] {
+        execute(s, sql);
+    }
+}
+
+#[test]
+fn a_table_of_an_older_build_keeps_byte_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.pga");
+    {
+        let db = Database::create(&path, OpenOptions::default()).unwrap();
+        let mut s = session(&db, "main");
+        create(&mut s);
+        execute(&mut s, "CREATE TABLE m (a text COLLATE \"en-x-icu\") PARTITION BY RANGE (a)");
+        assert_eq!(forget_the_mark(&db), 3);
+    }
+    let db = Database::open(&path, OpenOptions::default()).unwrap();
+    let mut s = session(&db, "main");
+    // The rows go where the older build put them.
+    execute(&mut s, "INSERT INTO t VALUES ('a'), ('B'), ('b'), ('A')");
+    assert_eq!(texts(&mut s, PLACED), ["d:A", "d:B", "p:a", "p:b"]);
+    for (value, want) in [("A", "A"), ("B", "B"), ("a", "a"), ("b", "b")] {
+        assert_eq!(texts(&mut s, &format!("SELECT a FROM t WHERE a = '{value}'")), [want]);
+    }
+    // PostgreSQL's answer for these rows: the comparison itself follows the collation.
+    assert_eq!(texts(&mut s, "SELECT a FROM t WHERE a >= 'B' ORDER BY a"), ["B"]);
+    assert_eq!(texts(&mut s, "SELECT a FROM t WHERE a < 'b' ORDER BY a"), ["a", "A"]);
+    execute(&mut s, "UPDATE t SET a = 'c' WHERE a = 'B'");
+    execute(&mut s, "UPDATE t SET a = 'C' WHERE a = 'b'");
+    assert_eq!(texts(&mut s, PLACED), ["d:A", "d:C", "p:a", "p:c"]);
+    assert_eq!(
+        texts(&mut s, "SELECT pg_get_partition_constraintdef('p'::regclass)"),
+        ["((a IS NOT NULL) AND ((a)::text >= 'a'::text COLLATE \"C\") AND ((a)::text < 'z'::text COLLATE \"C\"))"]
+    );
+    // New bounds are checked in the same order, against the siblings and the rows of the default partition.
+    let error = s.simple_query("CREATE TABLE q PARTITION OF t FOR VALUES FROM ('A') TO ('B')").unwrap_err();
+    assert_eq!(error.sqlstate.code(), "23514", "{}", error.message);
+    execute(&mut s, "CREATE TABLE q PARTITION OF t FOR VALUES FROM ('D') TO ('F')");
+    execute(&mut s, "INSERT INTO t VALUES ('E')");
+    // Planning rules no partition out by the collation's order, by either form of a comparison.
+    assert_eq!(texts(&mut s, "SELECT a FROM t WHERE a = 'E'"), ["E"]);
+    assert_eq!(texts(&mut s, "SELECT a FROM t WHERE a > '9' AND a < 'd' ORDER BY a"), ["a", "A", "c", "C"]);
+    assert_eq!(texts(&mut s, "SELECT a FROM t WHERE a < 'a' COLLATE \"C\" ORDER BY a"), ["A", "C", "E"]);
+    execute(&mut s, "SET enable_partitionwise_aggregate = on; SET enable_partitionwise_join = on");
+    assert_eq!(texts(&mut s, "SELECT a FROM t GROUP BY a ORDER BY a"), ["a", "A", "c", "C", "E"]);
+    assert_eq!(texts(&mut s, "SELECT x.a FROM t x JOIN t y USING (a) ORDER BY a"), ["a", "A", "c", "C", "E"]);
+    execute(&mut s, "INSERT INTO l VALUES ('b'), ('B')");
+    assert_eq!(texts(&mut s, "SELECT a FROM l WHERE a = 'B'"), ["B"]);
+    // A bound that is empty in the collation's order.
+    execute(&mut s, "CREATE TABLE m1 PARTITION OF m FOR VALUES FROM ('Z') TO ('a')");
+    execute(&mut s, "INSERT INTO m VALUES ('_')");
+    assert_eq!(texts(&mut s, "SELECT a FROM m WHERE a = '_'"), ["_"]);
+    execute(&mut s, "ALTER TABLE m DETACH PARTITION m1 CONCURRENTLY");
+    assert_eq!(texts(&mut s, "SELECT a FROM m1"), ["_"]);
+    execute(&mut s, "ALTER TABLE m ATTACH PARTITION m1 FOR VALUES FROM ('Z') TO ('a')");
+}
+
+#[test]
+fn a_new_table_places_rows_as_postgresql_does() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    create(&mut s);
+    execute(&mut s, "INSERT INTO t VALUES ('a'), ('B'), ('b'), ('A')");
+    assert_eq!(texts(&mut s, PLACED), ["p:A", "p:B", "p:a", "p:b"]);
+    assert_eq!(
+        texts(&mut s, "SELECT pg_get_partition_constraintdef('p'::regclass)"),
+        ["((a IS NOT NULL) AND (a >= 'a'::text COLLATE \"en-x-icu\") AND (a < 'z'::text COLLATE \"en-x-icu\"))"]
+    );
+    let error = s.simple_query("CREATE TABLE q PARTITION OF t FOR VALUES FROM ('A') TO ('C')").unwrap_err();
+    assert_eq!(error.message, "partition \"q\" would overlap partition \"p\"");
+}

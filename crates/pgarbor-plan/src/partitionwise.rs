@@ -6,7 +6,7 @@
 use std::rc::Rc;
 
 use pgarbor_catalog::model::Relation;
-use pgarbor_catalog::partition::key_items;
+use pgarbor_catalog::partition::{keeps_byte_order, key_items};
 use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_sql::ir::{BoundExpr, ColumnRef, ExprKind};
@@ -136,7 +136,8 @@ pub(crate) fn merging(env: &CatalogEnv, collation: Oid) -> bool {
 /// Whether the rows that group together by the partition key columns of `rel` are in one partition: not so
 /// where the key partitions by another collation than the one a column merges values with.
 pub(crate) fn groups_stay_together(env: &CatalogEnv, rel: &Relation) -> bool {
-    key_items(env, rel).iter().all(|item| item.collation == item.type_collation || !merging(env, item.type_collation))
+    !keeps_byte_order(env, rel)
+        && key_items(env, rel).iter().all(|item| item.collation == item.type_collation || !merging(env, item.type_collation))
 }
 
 fn same(a: &BoundExpr, b: &BoundExpr) -> bool {
@@ -248,6 +249,9 @@ pub(crate) fn plan(st: &mut PlannerState, lp: &LogicalPlan, wanted: Option<&Want
         }
         let Some(rel) = snap.relation(table.oid) else { return Ok(None) };
         let Some(key) = &rel.partition_key else { return Ok(None) };
+        if keeps_byte_order(st.ctx.env, rel) {
+            return Ok(None);
+        }
         let bounds = st.partition_bounds(rel)?;
         let mut exprs = key.exprs.iter();
         let mut keys = Vec::with_capacity(key.columns.len());
