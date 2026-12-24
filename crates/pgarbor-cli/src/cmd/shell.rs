@@ -151,29 +151,36 @@ fn run_psqlrc(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings
 /// them in one transaction. The status is that of the last action; with `ON_ERROR_STOP` the run
 /// ends at the first failed action.
 fn run_sources(ctx: &mut Ctx, args: &ShellArgs, session: &mut Session, branch: &str, mut settings: ShellSettings) -> Exit {
+    let status = run_sources_with(ctx, args, session, branch, &mut settings);
+    // psql closes an open `\o` pipe when the run ends, and its command finishes first.
+    shell_meta::close_output(ctx, &mut settings);
+    status
+}
+
+fn run_sources_with(ctx: &mut Ctx, args: &ShellArgs, session: &mut Session, branch: &str, settings: &mut ShellSettings) -> Exit {
     if let Some(path) = &args.output {
         let command = format!("\\o {}", path.display());
-        if let Err(e) = shell_meta::run_meta(ctx, session, &mut settings, branch, &command) {
+        if let Err(e) = shell_meta::run_meta(ctx, session, settings, branch, &command) {
             e.render(ctx);
             return Exit::FAILURE;
         }
     }
     if args.single_transaction && !transaction_step(ctx, session, "BEGIN") {
-        return if stops_on_error(&settings) { Exit(3) } else { Exit::FAILURE };
+        return if stops_on_error(settings) { Exit(3) } else { Exit::FAILURE };
     }
     let mut status = Exit::OK;
     for source in &args.sources {
         status = match source {
-            ShellSource::Command(text) => run_action_command(ctx, session, &mut settings, branch, text),
-            ShellSource::File(path) => run_action_file(ctx, session, &mut settings, branch, path),
+            ShellSource::Command(text) => run_action_command(ctx, session, settings, branch, text),
+            ShellSource::File(path) => run_action_file(ctx, session, settings, branch, path),
         };
-        if status != Exit::OK && stops_on_error(&settings) {
+        if status != Exit::OK && stops_on_error(settings) {
             break;
         }
     }
     if args.single_transaction {
-        let end = if status != Exit::OK && stops_on_error(&settings) { "ROLLBACK" } else { "COMMIT" };
-        if !transaction_step(ctx, session, end) && stops_on_error(&settings) {
+        let end = if status != Exit::OK && stops_on_error(settings) { "ROLLBACK" } else { "COMMIT" };
+        if !transaction_step(ctx, session, end) && stops_on_error(settings) {
             return Exit(3);
         }
     }

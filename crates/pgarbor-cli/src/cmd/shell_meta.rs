@@ -191,7 +191,7 @@ pub fn run_meta(
             include_script(ctx, session, settings, branch, &target, command == "ir")
         }
         "o" => {
-            redirect_output(ctx, arg);
+            redirect_output(ctx, settings, arg);
             Ok(MetaOutcome::Continue)
         }
         "du" | "dg" | "dx" | "dT" | "dD" | "dm" | "dE" | "df" | "dp" | "z" | "ddp" | "dy" => {
@@ -231,7 +231,7 @@ pub fn run_meta(
         }
         "c" => switch_branch(ctx, session, arg),
         "!" => {
-            run_shell_command(ctx, arg);
+            run_shell_command(ctx, settings, arg);
             Ok(MetaOutcome::Continue)
         }
         "cd" => {
@@ -526,31 +526,73 @@ pub fn include_path(target: &str, relative: bool, current: Option<&Path>) -> Pat
     }
 }
 
-/// `\o FILE` sends the output that follows to FILE (created or truncated); `\o` alone returns it to
-/// the terminal. A second `\o FILE` closes the first file.
-fn redirect_output(ctx: &mut Ctx, target: &str) {
-    let _ = ctx.out.flush();
+/// `\o FILE` sends the output that follows to FILE (created or truncated); `\o |COMMAND` pipes it
+/// into `sh -c COMMAND`; `\o` alone returns it to the terminal. A new `\o` closes the one before.
+/// Closing a pipe waits for its command and sets SHELL_ERROR and SHELL_EXIT_CODE, as psql does.
+fn redirect_output(ctx: &mut Ctx, settings: &mut ShellSettings, target: &str) {
+    close_output(ctx, settings);
     if target.is_empty() {
-        if let Some(stdout) = ctx.saved_out.take() {
-            ctx.out = stdout;
+        return;
+    }
+    if let Some(command) = target.strip_prefix('|') {
+        let spawned = Command::new("sh").arg("-c").arg(command).stdin(std::process::Stdio::piped()).spawn();
+        match spawned {
+            Ok(mut child) => match child.stdin.take() {
+                Some(stdin) => {
+                    ctx.saved_out = Some(std::mem::replace(&mut ctx.out, Box::new(stdin)));
+                    ctx.pipe = Some(child);
+                }
+                None => write_diagnostic(ctx, &format!("could not open a pipe to \"{command}\"")),
+            },
+            Err(error) => write_diagnostic(ctx, &format!("could not run command \"{command}\": {}", io_reason(&error))),
         }
         return;
     }
     let path = unquote_argument(target);
     match std::fs::File::create(path) {
-        Ok(file) => {
-            let previous = std::mem::replace(&mut ctx.out, Box::new(std::io::BufWriter::new(file)));
-            if ctx.saved_out.is_none() {
-                ctx.saved_out = Some(previous);
-            }
-        }
+        Ok(file) => ctx.saved_out = Some(std::mem::replace(&mut ctx.out, Box::new(std::io::BufWriter::new(file)))),
         Err(error) => write_diagnostic(ctx, &format!("could not open file \"{path}\": {}", io_reason(&error))),
     }
 }
 
+/// Returns the output to the terminal and finishes any `\o |COMMAND` pipe: dropping its stdin lets
+/// the command end, and then its exit status is recorded.
+pub(crate) fn close_output(ctx: &mut Ctx, settings: &mut ShellSettings) {
+    let _ = ctx.out.flush();
+    if let Some(stdout) = ctx.saved_out.take() {
+        ctx.out = stdout;
+    }
+    if let Some(mut child) = ctx.pipe.take() {
+        let status = child.wait().ok();
+        set_shell_result(settings, status);
+    }
+}
+
+/// psql's SHELL_ERROR and SHELL_EXIT_CODE after a shell command (`SetShellResultVariables`): the exit
+/// status, 128 plus the signal when a signal ended it, and -1 when the command could not run.
+fn set_shell_result(settings: &mut ShellSettings, status: Option<std::process::ExitStatus>) {
+    let code = status.map_or(-1, |s| exit_code(&s));
+    settings.variables.insert("SHELL_ERROR".into(), (code != 0).to_string());
+    settings.variables.insert("SHELL_EXIT_CODE".into(), code.to_string());
+}
+
+fn exit_code(status: &std::process::ExitStatus) -> i32 {
+    if let Some(code) = status.code() {
+        return code;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return 128 + signal;
+        }
+    }
+    -1
+}
+
 /// `\! COMMAND` runs COMMAND in `sh -c` with the terminal's standard streams; `\!` alone starts the
 /// shell. Output from the command goes to the real terminal, as in psql.
-fn run_shell_command(ctx: &mut Ctx, command: &str) {
+fn run_shell_command(ctx: &mut Ctx, settings: &mut ShellSettings, command: &str) {
     let _ = ctx.out.flush();
     let mut process = if command.is_empty() {
         Command::new(std::env::var("SHELL").unwrap_or_else(|_| "sh".to_owned()))
@@ -562,9 +604,14 @@ fn run_shell_command(ctx: &mut Ctx, command: &str) {
     if !std::io::stdin().is_terminal() {
         process.stdin(std::process::Stdio::null());
     }
-    if let Err(error) = process.status() {
-        write_diagnostic(ctx, &format!("could not run command: {}", io_reason(&error)));
-    }
+    let status = match process.status() {
+        Ok(status) => Some(status),
+        Err(error) => {
+            write_diagnostic(ctx, &format!("could not run command: {}", io_reason(&error)));
+            None
+        }
+    };
+    set_shell_result(settings, status);
 }
 
 /// `\cd [DIR]` changes the working directory of the shell; without DIR it goes to `$HOME`.

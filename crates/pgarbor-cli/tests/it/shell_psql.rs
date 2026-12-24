@@ -153,3 +153,21 @@ fn variables_expand_and_result_variables_follow_each_query() {
     assert_eq!(out, "TRUE FALSE\n ?column? \n----------\n        1\n        1\n        1\n(3 rows)\n\n3 00000\n[true] [42703] [column \"nope\" does not exist]\n[:v]\n5\n");
     assert_eq!(err, "ERROR:  column \"hi there\" does not exist\nLINE 1: select 'hi there' as q, \"hi there\" as dq;\n                                ^\nERROR:  column \"nope\" does not exist\nLINE 1: select nope;\n               ^\n");
 }
+
+/// psql starts LAST_ERROR_MESSAGE and LAST_ERROR_SQLSTATE empty, and `\!` sets SHELL_ERROR and
+/// SHELL_EXIT_CODE from the command's exit status (oracle: psql 18.6 on the same input).
+#[test]
+fn last_error_and_shell_result_variables_start_and_follow_as_psql_sets_them() {
+    let (code, out, _) = shell("\\echo [:LAST_ERROR_MESSAGE] [:LAST_ERROR_SQLSTATE]\n\\! true\n\\echo [:SHELL_ERROR] [:SHELL_EXIT_CODE]\n\\! false\n\\echo [:SHELL_ERROR] [:SHELL_EXIT_CODE]\n");
+    assert_eq!(code, 0);
+    assert_eq!(out, "[] [00000]\n[false] [0]\n[true] [1]\n");
+}
+
+/// `\o |COMMAND` sends the output into the command. Closing it with `\o` waits for the command and
+/// sets SHELL_ERROR and SHELL_EXIT_CODE; a command that exits 3 gives `[true] [3]`.
+#[test]
+fn output_piped_to_a_command_reaches_its_stdin_and_sets_the_exit_status() {
+    let (code, out, _) = shell("\\o | tr a-z A-Z\nselect 'piped' as w;\n\\o\n\\echo [:SHELL_ERROR] [:SHELL_EXIT_CODE]\n\\o |cat >/dev/null; exit 3\nselect 1 as one;\n\\o\n\\echo [:SHELL_ERROR] [:SHELL_EXIT_CODE]\n");
+    assert_eq!(code, 0);
+    assert_eq!(out, "   W   \n-------\n PIPED\n(1 ROW)\n\n[false] [0]\n[true] [3]\n");
+}
