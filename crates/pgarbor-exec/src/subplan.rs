@@ -501,7 +501,9 @@ fn eval_quantified(
         })?;
     }
 
-    if cacheable {
+    // PG hashes an uncorrelated `IN` across types and over several columns too: such a sub-plan runs once.
+    let hashed_by_pg = once && !is_all && sp.ops.iter().all(|op| op.name == "=");
+    if cacheable || hashed_by_pg {
         let rows = cached_rows(ex, idx, args)?;
         for r in rows.iter() {
             if !quant_step(ex, sp, &tys, &test, r, is_all, &mut st)? {

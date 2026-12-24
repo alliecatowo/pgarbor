@@ -41,3 +41,23 @@ fn a_record_variable_prints_nested_row_values_as_their_types() {
     c.sql("main", "DO $$ DECLARE r record; v text; BEGIN SELECT * INTO r FROM tt; v := r; INSERT INTO seen VALUES (v); END $$");
     assert_eq!(c.rows("main", "SELECT v FROM seen"), json!([["(\"(2)\")"], ["(\"(2)\")"]]));
 }
+
+#[test]
+fn an_uncorrelated_quantified_sub_select_reads_a_volatile_function_once() {
+    let c = Cli::new();
+    c.init();
+    c.sql("main", "CREATE TABLE t (a int)");
+    c.sql("main", "INSERT INTO t VALUES (1), (2), (3), (4), (5)");
+    for (sql, count, calls) in [
+        ("SELECT count(*) FROM t WHERE a IN (SELECT nextval('s'))", 1, 1),
+        ("SELECT count(*) FROM t WHERE a NOT IN (SELECT nextval('s'))", 4, 1),
+        ("SELECT count(*) FROM t WHERE a < ALL (SELECT nextval('s') + 10)", 5, 1),
+        ("SELECT count(*) FROM t WHERE a IN (SELECT nextval('s') FROM generate_series(1, 3))", 3, 3),
+        ("SELECT count(*) FROM t WHERE a < ALL (SELECT nextval('s') FROM generate_series(1, 3))", 0, 5),
+    ] {
+        c.sql("main", "CREATE SEQUENCE s");
+        assert_eq!(c.rows("main", sql), json!([[count]]), "{sql}");
+        assert_eq!(c.rows("main", "SELECT last_value FROM s"), json!([[calls]]), "{sql}");
+        c.sql("main", "DROP SEQUENCE s");
+    }
+}

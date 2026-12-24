@@ -343,9 +343,10 @@ pub fn build_append(_node: &PlanNode, n: &AppendNode, b: &mut BuildCtx) -> Resul
 
 /// Builds a Materialize operator (module docs).
 pub fn build_materialize(node: &PlanNode, n: &MaterializeNode, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
+    let keeps_rows = std::mem::take(&mut b.keeps_rows);
     let store = b.store(node.out_types());
     let child = b.child(&n.input)?;
-    Ok(materialize(child, false, store))
+    Ok(materialize(child, keeps_rows, store))
 }
 
 #[cfg(test)]
