@@ -56,3 +56,16 @@ fn on_conflict_follows_a_query_with_only_a_select_list() {
     let found = rows(&mut s, "SELECT id, v FROM p ORDER BY id");
     assert_eq!(found, [[Datum::Int4(1), Datum::Text("u".into())], [Datum::Int4(2), Datum::Null], [Datum::Int4(3), Datum::Null]]);
 }
+
+#[test]
+fn a_function_puts_a_setting_back_to_its_default() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(
+        &mut s,
+        "CREATE FUNCTION f() RETURNS text LANGUAGE plpgsql AS $$ DECLARE a text; BEGIN SET work_mem = '2MB'; \
+         SET work_mem TO DEFAULT; a := current_setting('work_mem'); SET LOCAL search_path = x; RESET search_path; \
+         RETURN a || ' ' || current_setting('search_path'); END $$",
+    );
+    assert_eq!(rows(&mut s, "SELECT f()"), [[Datum::Text("4MB \"$user\", public".into())]]);
+}
