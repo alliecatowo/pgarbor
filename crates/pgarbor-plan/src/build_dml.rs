@@ -916,6 +916,17 @@ fn project_input(st: &mut PlannerState, input: PlanNode, exprs: Vec<BoundExpr>, 
 // INSERT
 // ---------------------------------------------------------------------------------------------
 
+/// PG `CheckValidResultRel` for the members of the target that the plan reads: a foreign one is a result
+/// relation whose handler cannot write. Pruned members are not opened.
+fn refuse_foreign_members(st: &PlannerState, target: Oid, node: &PlanNode, verb: &str) -> Result<()> {
+    if let NodeKind::ForeignScan(scan) = &node.kind {
+        if st.ctx.env.inheritance_members(target).contains(&scan.table.oid) {
+            return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("cannot {verb} foreign table \"{}\"", scan.table.name)));
+        }
+    }
+    node.children().into_iter().try_for_each(|child| refuse_foreign_members(st, target, child, verb))
+}
+
 fn plan_insert_inner(st: &mut PlannerState, ins: &BoundInsert) -> Result<PlanNode> {
     let target = &ins.target;
     let ncols = target.columns.len() as u32;
@@ -1157,6 +1168,10 @@ fn plan_update_inner(st: &mut PlannerState, upd: &BoundUpdate) -> Result<PlanNod
     let extras = input_extras(&upd.range_table, upd.target_rt, &upd.from, &read, &upd.returning)?;
     st.changed_scan = Some((st.current_level(), upd.target_rt));
     let (mut input, from_vars) = dml_input(st, &upd.range_table, upd.target_rt, &upd.from, &upd.policies, upd.where_.as_ref(), &extras)?;
+    // A constant false WHERE excludes every member, and none is opened.
+    if !upd.where_.as_ref().is_some_and(BoundExpr::is_false_const) {
+        refuse_foreign_members(st, target.oid, &input, "update")?;
+    }
 
     let mut assignments = Vec::new();
     for a in &upd.assignments {
@@ -1230,6 +1245,10 @@ fn plan_delete_inner(st: &mut PlannerState, del: &BoundDelete) -> Result<PlanNod
     let extras = input_extras(&del.range_table, del.target_rt, &del.using, &read, &del.returning)?;
     st.changed_scan = Some((st.current_level(), del.target_rt));
     let (mut input, from_vars) = dml_input(st, &del.range_table, del.target_rt, &del.using, &del.policies, del.where_.as_ref(), &extras)?;
+    // A constant false WHERE excludes every member, and none is opened.
+    if !del.where_.as_ref().is_some_and(BoundExpr::is_false_const) {
+        refuse_foreign_members(st, target.oid, &input, "delete from")?;
+    }
 
     let system = returning_system(&del.returning, &[del.target_rt, del.old_rt, del.new_rt])?;
     let level = st.current_level();

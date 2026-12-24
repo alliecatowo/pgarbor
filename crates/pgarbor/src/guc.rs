@@ -680,6 +680,9 @@ impl pgarbor_exec::GucAccess for GucTable {
         let level = inner.levels.len();
         inner.saved.iter().any(|e| e.level == level && !e.local && e.name.eq_ignore_ascii_case(name))
     }
+    fn reset_to_default(&self, name: &str, is_local: bool) -> Result<()> {
+        self.reset(name, if is_local { GucScope::Local } else { GucScope::Session }).map(|_| ())
+    }
     fn reset_value(&self, name: &str) -> Option<String> {
         let inner = self.inner.borrow();
         lookup(&inner, name).ok().map(|i| inner.slots[i].reset_val.clone())

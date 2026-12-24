@@ -271,6 +271,15 @@ pub(crate) static CONTROLS: &[Control] = &[
         ..NOTHING
     },
     Control {
+        name: "file_fdw",
+        versions: &["1.0"],
+        comment: "foreign-data wrapper for flat file access",
+        trusted: false,
+        scripts: scripts::file_fdw::SCRIPTS,
+        sql: &["CREATE FOREIGN DATA WRAPPER file_fdw HANDLER file_fdw_handler VALIDATOR file_fdw_validator"],
+        ..NOTHING
+    },
+    Control {
         name: "fuzzystrmatch",
         versions: &["1.1", "1.2"],
         comment: "determine similarities and distance between strings",
@@ -462,6 +471,10 @@ pub struct ExtensionPlan {
 }
 
 impl ExtensionPlan {
+    pub fn name(&self) -> &'static str {
+        self.control.name
+    }
+
     pub fn is_update(&self) -> bool {
         self.from.is_some()
     }
@@ -750,7 +763,11 @@ impl<'a> CatalogTxn<'a> {
             };
             (!before.data().ext.contains_key(o)).then(|| ObjectAddress::new(class, *o))
         });
-        let created: Vec<ObjectAddress> = functions.chain(types).chain(dictionaries).collect();
+        let wrappers = snap
+            .foreign_wrappers()
+            .filter(|w| before.foreign_wrapper(w.oid).is_none())
+            .map(|w| ObjectAddress::new(ObjClass::ForeignDataWrapper, w.oid));
+        let created: Vec<ObjectAddress> = functions.chain(types).chain(dictionaries).chain(wrappers).collect();
         let mut extension = snap
             .user_extensions()
             .find(|e| e.name == plan.control.name)

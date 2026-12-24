@@ -56,6 +56,7 @@
 //! Signature `PGCOPY\n\377\r\n\0`, i32 flags (0), i32 extension length (0); per row i16 field count then
 //! per field i32 length (-1 NULL) + `io::send` bytes; trailer i16 -1. Input uses `io::recv`.
 //! Errors: 22P04 `COPY file signature not recognized`, `invalid COPY file header`, etc.
+use std::rc::Rc;
 use std::borrow::Cow;
 use std::io::{Read, Write};
 
@@ -71,7 +72,9 @@ use pgarbor_sql::ir::{BoundCopy, BoundExpr, CopyDirection, CopyEndpoint, CopyFor
 use pgarbor_types::catalog_data::Volatility;
 use pgarbor_types::context::IoCtx;
 use pgarbor_types::io;
-use pgarbor_types::text::encoding::{check_client_encoding, encoding_id, server_bytes, server_text, TextCodec};
+use pgarbor_types::text::encoding::{
+    announced_length, check_client_encoding, encoding_id, is_server_encoding, server_bytes, server_text, TextCodec,
+};
 use pgarbor_types::{Datum, TypeId};
 
 use crate::build::open_plan;
@@ -184,6 +187,19 @@ struct Fmt<'a> {
 }
 
 impl<'a> Fmt<'a> {
+    /// The encoding of the data when only clients can have it: the later bytes of its characters can look like
+    /// a backslash, a quote or a delimiter (PG `encoding_embeds_ascii`).
+    fn embeds_ascii(&self) -> Option<i32> {
+        Some(self.codec.client).filter(|&client| client != self.codec.server && !is_server_encoding(client))
+    }
+
+    /// The bytes of the character at the start of `rest`, in data in the encoding `embeds`.
+    fn character<'b>(embeds: Option<i32>, rest: &'b [u8]) -> Option<&'b [u8]> {
+        let encoding = embeds.filter(|_| rest.first().is_some_and(|&b| b >= 0x80))?;
+        let length = announced_length(encoding, rest).clamp(1, rest.len());
+        rest.get(..length)
+    }
+
     /// `session` is the codec of the client, whose encoding the data has unless ENCODING names another.
     fn new(opts: &'a CopyOptions, session: TextCodec) -> Result<Fmt<'a>> {
         let client = match &opts.encoding {
@@ -315,7 +331,7 @@ fn check_endpoint(cx: &ExecContext, c: &BoundCopy) -> Result<()> {
 }
 
 /// File channel for `COPY ... FROM/TO 'path'` (server side).
-struct FileChannel {
+pub(crate) struct FileChannel {
     file: std::fs::File,
 }
 
@@ -328,7 +344,7 @@ fn open_error(context: &str, e: &std::io::Error) -> PgError {
 }
 
 impl FileChannel {
-    fn open(path: &str) -> Result<FileChannel> {
+    pub(crate) fn open(path: &str) -> Result<FileChannel> {
         match std::fs::File::open(path) {
             Ok(file) => Ok(FileChannel { file }),
             Err(e) => Err(open_error(&format!("could not open file \"{path}\" for reading"), &e)),
@@ -448,8 +464,8 @@ impl Reader {
         loop {
             let rest = &self.buf[self.pos..];
             let attempt = match fmt.format {
-                CopyFormat::Text => parse_text(rest, self.eof, fmt)?,
-                CopyFormat::Csv => match parse_csv(rest, self.eof, fmt) {
+                CopyFormat::Text => parse_text(rest, self.eof, fmt, fmt.embeds_ascii())?,
+                CopyFormat::Csv => match parse_csv(rest, self.eof, fmt, fmt.embeds_ascii()) {
                     Ok(attempt) => attempt,
                     Err(e) => {
                         self.record = Some(fmt.codec.decode(rest).map_or_else(|_| String::from_utf8_lossy(rest).into_owned(), Cow::into_owned));
@@ -480,8 +496,8 @@ impl Reader {
                     if *converted != *raw {
                         // Escapes in the fields stand for bytes of the database's encoding.
                         let again = match fmt.format {
-                            CopyFormat::Csv => parse_csv(&converted, true, fmt)?,
-                            _ => parse_text(&converted, true, fmt)?,
+                            CopyFormat::Csv => parse_csv(&converted, true, fmt, None)?,
+                            _ => parse_text(&converted, true, fmt, None)?,
                         };
                         (parsed, ..) = again.ok_or_else(|| PgError::internal("converted COPY line is incomplete"))?;
                     }
@@ -609,7 +625,7 @@ fn finish_text(mut fields: Vec<RawField>, raw: &[u8], used: usize, term: Option<
 }
 
 /// Text format record (module docs). `buf` starts at a record boundary.
-fn parse_text(buf: &[u8], eof: bool, fmt: &Fmt) -> Result<Parse> {
+fn parse_text(buf: &[u8], eof: bool, fmt: &Fmt, embeds: Option<i32>) -> Result<Parse> {
     let n = buf.len();
     let mut fields: Vec<RawField> = Vec::new();
     let mut raw: Vec<u8> = Vec::new();
@@ -622,6 +638,15 @@ fn parse_text(buf: &[u8], eof: bool, fmt: &Fmt) -> Result<Parse> {
             return Ok(Some(finish_text(fields, &raw, i, None, fmt)));
         }
         let c = buf[i];
+        // A character cut short by the end of a chunk waits for the rest of it.
+        if let Some(character) = Fmt::character(embeds, &buf[i..]) {
+            if character.len() == n - i && !eof {
+                return Ok(None);
+            }
+            raw.extend_from_slice(character);
+            i += character.len();
+            continue;
+        }
         match c {
             b'\\' => {
                 // `\.` ends the data, so it must be a line of its own (PG `CopyReadLineText`).
@@ -638,6 +663,9 @@ fn parse_text(buf: &[u8], eof: bool, fmt: &Fmt) -> Result<Parse> {
                     if !eof {
                         return Ok(None);
                     }
+                    raw.push(c);
+                    i += 1;
+                } else if Fmt::character(embeds, &buf[i + 1..]).is_some() {
                     raw.push(c);
                     i += 1;
                 } else {
@@ -678,7 +706,7 @@ fn finish_csv(mut fields: Vec<RawField>, cur: Vec<u8>, quoted: bool, used: usize
 }
 
 /// CSV format record (module docs). Newlines inside quotes are data.
-fn parse_csv(buf: &[u8], eof: bool, fmt: &Fmt) -> Result<Parse> {
+fn parse_csv(buf: &[u8], eof: bool, fmt: &Fmt, embeds: Option<i32>) -> Result<Parse> {
     let n = buf.len();
     let mut fields: Vec<RawField> = Vec::new();
     let mut cur: Vec<u8> = Vec::new();
@@ -696,12 +724,23 @@ fn parse_csv(buf: &[u8], eof: bool, fmt: &Fmt) -> Result<Parse> {
             return Ok(Some(finish_csv(fields, cur, quoted, i, None, fmt)));
         }
         let c = buf[i];
+        if let Some(character) = Fmt::character(embeds, &buf[i..]) {
+            if character.len() == n - i && !eof {
+                return Ok(None);
+            }
+            cur.extend_from_slice(character);
+            i += character.len();
+            continue;
+        }
         if in_quote {
             if c == fmt.escape && fmt.escape != fmt.quote {
                 if i + 1 >= n {
                     if !eof {
                         return Ok(None);
                     }
+                    cur.push(c);
+                    i += 1;
+                } else if Fmt::character(embeds, &buf[i + 1..]).is_some() {
                     cur.push(c);
                     i += 1;
                 } else {
@@ -884,7 +923,14 @@ struct OutCol {
 /// Text output escapes (PG `CopyAttributeOutText`): delimiter gets a backslash, backslash doubles,
 /// `\b \f \n \r \t \v` become letters.
 fn escape_text_into(out: &mut Vec<u8>, bytes: &[u8], fmt: &Fmt) {
-    for &c in bytes {
+    let mut at = 0;
+    while let Some(&c) = bytes.get(at) {
+        if let Some(character) = Fmt::character(fmt.embeds_ascii(), &bytes[at..]) {
+            out.extend_from_slice(character);
+            at += character.len();
+            continue;
+        }
+        at += 1;
         let letter = match c {
             8 => Some(b'b'),
             12 => Some(b'f'),
@@ -909,17 +955,29 @@ fn escape_text_into(out: &mut Vec<u8>, bytes: &[u8], fmt: &Fmt) {
 /// CSV output (PG `CopyAttributeOutCSV`): quote when forced, equal to the null string, containing
 /// the delimiter, quote, newline or carriage return, or a lone `\.` (single column).
 fn csv_field_into(out: &mut Vec<u8>, bytes: &[u8], force: bool, single: bool, fmt: &Fmt) {
-    let needs_quote = force
-        || bytes == &*fmt.null_out
-        || (single && bytes == &b"\\."[..])
-        || bytes.iter().any(|&c| c == fmt.delim || c == fmt.quote || c == b'\n' || c == b'\r');
+    let embeds = fmt.embeds_ascii();
+    let special = |c: u8| c == fmt.delim || c == fmt.quote || c == b'\n' || c == b'\r';
+    let mut at = 0;
+    let mut found = false;
+    while let Some(&c) = bytes.get(at) {
+        found |= special(c);
+        at += Fmt::character(embeds, &bytes[at..]).map_or(1, <[u8]>::len);
+    }
+    let needs_quote = force || bytes == &*fmt.null_out || (single && bytes == &b"\\."[..]) || found;
     if needs_quote {
         out.push(fmt.quote);
-        for &c in bytes {
+        let mut at = 0;
+        while let Some(&c) = bytes.get(at) {
+            if let Some(character) = Fmt::character(embeds, &bytes[at..]) {
+                out.extend_from_slice(character);
+                at += character.len();
+                continue;
+            }
             if c == fmt.quote || c == fmt.escape {
                 out.push(fmt.escape);
             }
             out.push(c);
+            at += 1;
         }
         out.push(fmt.quote);
     } else {
@@ -1451,26 +1509,116 @@ fn check_header(td: &TableDesc, attnums: &[i16], fmt: &Fmt, fields: &[RawField])
     Ok(())
 }
 
-/// One COPY FROM statement.
-struct CopyFrom<'a> {
-    td: &'a TableDesc,
-    attnums: &'a [i16],
-    spec: &'a InsertSpec,
-    /// Default expressions of the copied columns, for the DEFAULT marker.
-    marker_defaults: Vec<Option<BoundExpr>>,
-    where_expr: Option<&'a BoundExpr>,
-    fmt: &'a Fmt<'a>,
-    /// Rows skipped by `ON_ERROR ignore`.
+/// The reading half of COPY FROM, a row at a time (PG `BeginCopyFrom` / `NextCopyFrom`), for file_fdw.
+pub(crate) struct CopyRows {
+    td: Rc<TableDesc>,
+    attnums: Vec<i16>,
+    options: CopyOptions,
+    reader: Reader,
+    started: bool,
+    header: bool,
     skipped: u64,
-    /// Rows left out by the `WHERE` clause.
-    excluded: u64,
-    /// The progress entry this COPY publishes (`pg_stat_progress_copy`), without the counts.
-    progress: pgarbor_core::session::CopyProgress,
+    ticks: u32,
+    done: bool,
 }
 
-impl CopyFrom<'_> {
+impl CopyRows {
+    pub(crate) fn new(td: Rc<TableDesc>, attnums: Vec<i16>, options: CopyOptions) -> CopyRows {
+        let header = options.header && options.format != CopyFormat::Binary;
+        CopyRows { td, attnums, options, reader: Reader::new(false), started: false, header, skipped: 0, ticks: 0, done: false }
+    }
+
+    /// The columns the input holds.
+    pub(crate) fn attnums(&self) -> &[i16] {
+        &self.attnums
+    }
+
+    /// The values of the next row of `input`, one for each of [`Self::attnums`].
+    pub(crate) fn next(&mut self, ex: &mut Executor, input: &mut dyn CopyChannel) -> Result<Option<Vec<Datum>>> {
+        let fmt = Fmt::new(&self.options, session_codec(ex.cx))?;
+        let binary = fmt.format == CopyFormat::Binary;
+        if !std::mem::replace(&mut self.started, true) {
+            if binary {
+                self.reader.read_binary_header(input)?;
+            } else {
+                check_client_encoding(fmt.codec.client, fmt.codec.server)?;
+            }
+        }
+        let marker_defaults = vec![None; self.attnums.len()];
+        let from = InputColumns { td: &self.td, attnums: &self.attnums, marker_defaults: &marker_defaults, fmt: &fmt };
+        while !self.done {
+            ex.tick(&mut self.ticks)?;
+            let next = self.reader.next_record(input, &fmt, self.attnums.len());
+            let mut place = Place {
+                line: self.reader.line,
+                record: self.reader.record.take(),
+                column: None,
+                noted: ex.se().notices.borrow().len(),
+            };
+            if let Some(a) = self.reader.bad_field.and_then(|i| self.attnums.get(i)) {
+                place.column = Some((col_of(&self.td, *a)?.name.clone(), None));
+            }
+            let row = match next {
+                Ok(None | Some(Parsed::Eod)) => {
+                    self.done = true;
+                    if std::mem::take(&mut self.header) && fmt.opts.header_match {
+                        place.record.get_or_insert_with(String::new);
+                        let empty = [csv_field(Vec::new(), true, &fmt)];
+                        check_header(&self.td, &self.attnums, &fmt, &empty[..self.attnums.len().min(1)]).map(|()| None)
+                    } else {
+                        Ok(None)
+                    }
+                }
+                Ok(Some(Parsed::Row(fields))) if self.header => {
+                    self.header = false;
+                    if fmt.opts.header_match {
+                        verify_fields(&fmt, &fields)
+                            .and_then(|()| check_header(&self.td, &self.attnums, &fmt, &fields))
+                            .map(|()| None)
+                    } else {
+                        Ok(None)
+                    }
+                }
+                Ok(Some(Parsed::Row(fields))) => {
+                    let row = verify_fields(&fmt, &fields).and_then(|()| from.values(ex, &fields, &mut place, &mut self.skipped));
+                    place.note_notices(ex.se(), &self.td.name, binary);
+                    row
+                }
+                Err(e) => Err(e),
+            };
+            match row.map_err(|e| e.with_context_line(place.describe(&self.td.name, binary)))? {
+                Some(values) => return Ok(Some(values)),
+                None if self.done => {
+                    if self.skipped > 0 && fmt.opts.log_verbosity != CopyLogVerbosity::Silent {
+                        let rows = if self.skipped == 1 { "row was" } else { "rows were" };
+                        ex.cx.notice(PgError::notice(format!("{} {rows} skipped due to data type incompatibility", self.skipped)));
+                    }
+                }
+                None => {}
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// What turns the fields of one record into values: of COPY FROM, and of a file_fdw scan.
+struct InputColumns<'a> {
+    td: &'a TableDesc,
+    attnums: &'a [i16],
+    /// Default expressions of the copied columns, for the DEFAULT marker.
+    marker_defaults: &'a [Option<BoundExpr>],
+    fmt: &'a Fmt<'a>,
+}
+
+impl InputColumns<'_> {
     /// Values of the copied columns; `None` when `ON_ERROR ignore` skips the row.
-    fn row_values(&mut self, ex: &mut Executor, fields: &[RawField], place: &mut Place) -> Result<Option<Vec<Datum>>> {
+    fn values(
+        &self,
+        ex: &mut Executor,
+        fields: &[RawField],
+        place: &mut Place,
+        skipped: &mut u64,
+    ) -> Result<Option<Vec<Datum>>> {
         let opts = self.fmt.opts;
         if fields.len() > self.attnums.len() {
             return Err(bad_format("extra data after last expected column"));
@@ -1509,7 +1657,7 @@ impl CopyFrom<'_> {
             match converted {
                 Ok(v) => values.push(v),
                 Err(eval_cast::DomainCheckError::Soft(_)) if opts.on_error_ignore => {
-                    self.skipped += 1;
+                    *skipped += 1;
                     if opts.log_verbosity == CopyLogVerbosity::Verbose {
                         let value = if is_null { "null input".to_string() } else { format!("\"{}\"", printable(&shown(self.fmt, &f.bytes))) };
                         ex.cx.notice(PgError::notice(format!(
@@ -1519,7 +1667,9 @@ impl CopyFrom<'_> {
                         place.noted += 1;
                     }
                     if let Some(limit) = opts.reject_limit {
-                        if self.skipped > limit.unsigned_abs() {
+                        // PG checks the limit after the row, with no column in hand.
+                        place.column = None;
+                        if *skipped > limit.unsigned_abs() {
                             return Err(PgError::new(
                                 SqlState::INVALID_TEXT_REPRESENTATION,
                                 format!("skipped more than REJECT_LIMIT ({limit}) rows due to data type incompatibility"),
@@ -1533,6 +1683,31 @@ impl CopyFrom<'_> {
             place.column = None;
         }
         Ok(Some(values))
+    }
+}
+
+/// One COPY FROM statement.
+struct CopyFrom<'a> {
+    td: &'a TableDesc,
+    attnums: &'a [i16],
+    spec: &'a InsertSpec,
+    /// Default expressions of the copied columns, for the DEFAULT marker.
+    marker_defaults: Vec<Option<BoundExpr>>,
+    where_expr: Option<&'a BoundExpr>,
+    fmt: &'a Fmt<'a>,
+    /// Rows skipped by `ON_ERROR ignore`.
+    skipped: u64,
+    /// Rows left out by the `WHERE` clause.
+    excluded: u64,
+    /// The progress entry this COPY publishes (`pg_stat_progress_copy`), without the counts.
+    progress: pgarbor_core::session::CopyProgress,
+}
+
+impl CopyFrom<'_> {
+    /// Values of the copied columns; `None` when `ON_ERROR ignore` skips the row.
+    fn row_values(&mut self, ex: &mut Executor, fields: &[RawField], place: &mut Place) -> Result<Option<Vec<Datum>>> {
+        let from = InputColumns { td: self.td, attnums: self.attnums, marker_defaults: &self.marker_defaults, fmt: self.fmt };
+        from.values(ex, fields, place, &mut self.skipped)
     }
 
     /// PG `CopyFrom` `insertMethod == CIM_SINGLE`: a BEFORE row INSERT trigger, or a volatile default
@@ -1678,16 +1853,31 @@ mod tests {
     use super::*;
     use std::collections::VecDeque;
 
+    /// In SJIS the second byte of a character can be a backslash (PostgreSQL 18.7 converts before it splits).
+    #[test]
+    fn a_backslash_inside_a_character_is_not_one() {
+        let o = CopyOptions { encoding: Some("sjis".into()), ..opts(CopyFormat::Text) };
+        let fmt = Fmt::new(&o, TextCodec::default()).unwrap();
+        let line = b"\x95\x5c\t\x95\x5c\n";
+        let Ok(Some((Parsed::Row(fields), used, _))) = parse_text(line, true, &fmt, fmt.embeds_ascii()) else {
+            panic!("no row")
+        };
+        assert_eq!((fields.len(), used), (2, line.len()));
+        let mut out = Vec::new();
+        escape_text_into(&mut out, b"\x95\x5c\\", &fmt);
+        assert_eq!(out, b"\x95\x5c\\\\");
+    }
+
     #[test]
     fn end_marker_must_be_alone_on_its_line() {
         let o = opts(CopyFormat::Text);
         let fmt = Fmt::new(&o, TextCodec::default()).unwrap();
         for bad in [&b"\\.junk\n"[..], b"1\\.\n"] {
-            let e = parse_text(bad, true, &fmt).map(|_| ()).unwrap_err();
+            let e = parse_text(bad, true, &fmt, None).map(|_| ()).unwrap_err();
             assert_eq!(e.message, "end-of-copy marker is not alone on its line");
         }
-        assert!(matches!(parse_text(b"\\.\n", true, &fmt), Ok(Some((Parsed::Eod, 3, _)))));
-        assert!(matches!(parse_text(b"a\\\\.\n", true, &fmt), Ok(Some((Parsed::Row(_), _, _)))));
+        assert!(matches!(parse_text(b"\\.\n", true, &fmt, None), Ok(Some((Parsed::Eod, 3, _)))));
+        assert!(matches!(parse_text(b"a\\\\.\n", true, &fmt, None), Ok(Some((Parsed::Row(_), _, _)))));
     }
 
     /// Channel that hands out its input in fixed-size pieces (chunk-boundary tests).

@@ -296,6 +296,7 @@ impl PlanNode {
             NodeKind::SeqScan(scan) => scan.sample.is_none(),
             NodeKind::IndexScan(s) => s.method.as_ref().is_none_or(|m| m.backward),
             NodeKind::VirtualScan(_)
+            | NodeKind::ForeignScan(_)
             | NodeKind::ValuesScan(_)
             | NodeKind::CteScan(_)
             | NodeKind::WorkTableScan(_)
@@ -329,6 +330,7 @@ impl PlanNode {
             | NodeKind::IndexScan(_)
             | NodeKind::BitmapIndexScan(_)
             | NodeKind::VirtualScan(_)
+            | NodeKind::ForeignScan(_)
             | NodeKind::ValuesScan(_)
             | NodeKind::FunctionScan(_)
             | NodeKind::CteScan(_)
@@ -365,6 +367,7 @@ impl PlanNode {
             | NodeKind::IndexScan(_)
             | NodeKind::BitmapIndexScan(_)
             | NodeKind::VirtualScan(_)
+            | NodeKind::ForeignScan(_)
             | NodeKind::ValuesScan(_)
             | NodeKind::FunctionScan(_)
             | NodeKind::CteScan(_)
@@ -455,6 +458,22 @@ pub enum NodeKind {
     BindCtes(Box<BindCtesNode>),
     ModifyTable(Box<ModifyTableNode>),
     Gather(Box<GatherNode>),
+    ForeignScan(Box<ForeignScan>),
+}
+
+/// The scan of a foreign table, which the handler of its wrapper carries out. Output row as `SeqScan`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ForeignScan {
+    pub table: TableRef,
+    /// The output has a row identity slot before the system columns, as a scan for a row lock does.
+    pub with_rowid: bool,
+    pub system: Vec<i16>,
+    /// The quals computed here.
+    pub filter: Option<BoundExpr>,
+    /// The lines the wrapper adds to EXPLAIN.
+    pub explain: Vec<(&'static str, String)>,
+    /// The line EXPLAIN adds with costs: the size of the file.
+    pub file_size: Option<i64>,
 }
 
 /// Reference to a base table used by scan and DML nodes.

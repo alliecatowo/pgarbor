@@ -347,13 +347,26 @@ struct PrefixBounds {
     exact: bool,
 }
 
+/// PG `collate_is_c`: the C and POSIX collations, and every collation of the builtin provider (which
+/// compares code points), as the database's own may be.
+fn collates_as_c(env: &CatalogEnv, collation: Oid) -> bool {
+    if C_COLLATIONS.contains(&collation) {
+        return true;
+    }
+    if collation == pgarbor_types::oids::DEFAULT_COLLATION {
+        let database = env.snapshot().database(env.database());
+        return database.is_some_and(|d| d.locale_provider == b'b' || (d.locale_provider == b'c' && matches!(d.collate.as_str(), "C" | "POSIX")));
+    }
+    env.collation_info(collation).is_some_and(|c| c.provider == b'b')
+}
+
 /// Only a pattern operator class or the C collation orders strings by their prefixes.
 fn prefix_bounds(env: &CatalogEnv, quals: &[BoundExpr], key: &IndexKey, key_of: &KeyOf<'_>) -> Vec<PrefixBounds> {
     let deterministic = |c: Oid| env.collation_info(c).is_some_and(|c| c.deterministic);
     // Under a nondeterministic key collation only a pattern without wildcards says anything: what it matches
     // is equal to it.
     let merging = key.entry_collation != 0 && !deterministic(key.entry_collation);
-    if !merging && !PATTERN_OPCLASSES.contains(&key.opclass) && !C_COLLATIONS.contains(&key.collation) {
+    if !merging && !PATTERN_OPCLASSES.contains(&key.opclass) && !collates_as_c(env, key.collation) {
         return Vec::new();
     }
     // A `bpchar` class is another family than text's: it answers only patterns of a `bpchar` operand.
@@ -1335,7 +1348,7 @@ fn virtual_names(oid: Oid, ncols: usize) -> Result<Vec<String>> {
     Ok(names)
 }
 
-fn estimate(rows: f64, total_cost: f64, width: u32) -> Estimate {
+pub(crate) fn estimate(rows: f64, total_cost: f64, width: u32) -> Estimate {
     Estimate { startup_cost: 0.0, total_cost, rows: rows.max(1.0), width }
 }
 
@@ -1929,6 +1942,9 @@ fn choose(st: &mut PlannerState, scan: &LogicalScan, wanted: &Wanted) -> Result<
     }
     if matches!(scan.source, ScanSource::Sample { .. }) {
         return seq_scan_node(st, scan, table, out, vars, base).map(Some);
+    }
+    if let Some(n) = crate::foreign::scan_node(st, scan, table, &out, &vars, base) {
+        return Ok(Some(n));
     }
 
     if is_virtual {

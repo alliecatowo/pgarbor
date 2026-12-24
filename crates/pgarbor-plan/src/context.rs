@@ -449,6 +449,10 @@ impl<'a> PlannerState<'a> {
         let snap = self.ctx.env.snapshot();
         if snap.relation(oid).is_some_and(|r| r.kind == pgarbor_catalog::model::RelKind::ForeignTable) {
             self.ctx.env.check_foreign_table_access(oid)?;
+            if pgarbor_catalog::ddl::foreign::table_handler(snap, oid).is_some() {
+                self.note_dependency(oid);
+                return Ok(());
+            }
             return Err(pgarbor_catalog::ddl::foreign::no_access(snap, oid));
         }
         self.note_dependency(oid);
