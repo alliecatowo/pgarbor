@@ -101,7 +101,7 @@ pub fn eval(ex: &mut Executor, e: &BoundExpr, row: &[Datum]) -> Result<Datum> {
         ExprKind::Collate(c) => eval(ex, &c.arg, row),
         ExprKind::Array(a) => eval_cast::eval_array(ex, a, row),
         ExprKind::Row(r) => eval_cast::eval_row(ex, r, row),
-        ExprKind::FieldSelect(f) => eval_cast::eval_field_select(ex, f, row),
+        ExprKind::FieldSelect(f) => eval_cast::eval_field_select(ex, f, e.ty, row),
         ExprKind::Subscript(s) => eval_cast::eval_subscript(ex, s, e.ty, row),
         ExprKind::SubscriptAssign(s) => eval_cast::eval_subscript_assign(ex, s, row),
         ExprKind::FieldAssign(f) => eval_cast::eval_field_assign(ex, f, row),

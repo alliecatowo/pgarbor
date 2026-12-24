@@ -307,6 +307,11 @@ impl Rewriter<'_> {
         self.src.char_pos(t.span.start).unwrap_or(0)
     }
 
+    /// Position of the token the cursor is at: where a name that follows `AS` starts.
+    fn name_position(&self, c: &Cursor) -> u32 {
+        c.toks.get(c.at).map_or(0, |t| self.position(t))
+    }
+
     fn error_at(&self, e: PgError, t: &TokenWithSpan) -> PgError {
         match self.src.char_pos(t.span.start) {
             Some(p) => e.with_position(p),
@@ -622,6 +627,7 @@ impl Rewriter<'_> {
         pairs.push(("context", self.expr_arg(&mut args, context, name)?));
         pairs.push(("path", self.path_constant(path, name)?));
         if c.eat("AS") {
+            pairs.push(("pathname_at", num_value(u64::from(self.name_position(&c)))));
             pairs.push(("pathname", str_value(&self.identifier(&mut c, name)?)));
         }
         pairs.push(("passing", self.passing(&mut c, &mut args, name)?));
@@ -701,6 +707,7 @@ impl Rewriter<'_> {
                 let path = c.until(|c| matches!(c.word(0).as_deref(), Some("AS" | "COLUMNS")));
                 let mut pairs = vec![("k", str_value("nested")), ("path", self.path_constant(path, name)?)];
                 if c.eat("AS") {
+                    pairs.push(("pathname_at", num_value(u64::from(self.name_position(&c)))));
                     pairs.push(("pathname", str_value(&self.identifier(&mut c, name)?)));
                 }
                 if !c.eat("COLUMNS") {

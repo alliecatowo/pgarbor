@@ -104,11 +104,17 @@ pub(crate) fn footers_after_partitions(ctx: &mut Ctx, session: &mut Session, rel
     if matches!(relation.kind.as_str(), "r" | "m") {
         // psql's test: the default identity is hidden, where a catalog table's default is NOTHING.
         let catalog = relation.schema == "pg_catalog";
-        let shown = if catalog { relation.replident != "n" } else { relation.replident != "d" };
+        // An index identity ('i') is shown on the index, never here.
+        let shown = match relation.replident.as_str() {
+            "i" => false,
+            "d" => catalog,
+            "n" => !catalog,
+            _ => true,
+        };
         if shown {
             let text = match relation.replident.as_str() {
                 "f" => "FULL",
-                "d" => "NOTHING",
+                "n" => "NOTHING",
                 _ => "???",
             };
             ctx.out_line(&format!("Replica Identity: {text}"));

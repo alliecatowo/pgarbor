@@ -334,7 +334,12 @@ impl Interp {
         if read_only {
             return Ok(());
         }
-        Err(not_read_only(&stmt.tag()))
+        // PG names the statement as CreateCommandName does: a locking SELECT is "SELECT FOR UPDATE" and so on.
+        let command = match stmt {
+            BoundStatement::Query(q) => pgarbor_plan::cte::read_only_violation(q).map_or_else(|| stmt.tag(), String::from),
+            _ => stmt.tag(),
+        };
+        Err(not_read_only(&command))
     }
 
     /// Ask the execution that follows only to open its query when that is the one of a cursor or a loop, and note

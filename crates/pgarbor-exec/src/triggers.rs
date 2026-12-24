@@ -492,6 +492,7 @@ pub(crate) fn queue_after_statement(cx: &mut ExecContext, relation: Oid, event: 
                 new: None,
                 tables,
                 role,
+                slots: [None; 2],
             });
         }
     }
@@ -509,6 +510,7 @@ pub(crate) fn queue_after_row(
     old: Option<&[Datum]>,
     new: Option<&[Datum]>,
     updated: &[i16],
+    slots: [Option<u64>; 2],
 ) -> Result<()> {
     let event = match (old, new) {
         (None, _) => TriggerEvent::Insert,
@@ -526,6 +528,7 @@ pub(crate) fn queue_after_row(
                 old: old.map(<[Datum]>::to_vec),
                 new: new.map(<[Datum]>::to_vec),
                 role: cx.se.env.current_user(),
+                slots,
             });
         }
     }

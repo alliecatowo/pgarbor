@@ -412,6 +412,8 @@ fn set_slot(column: &mut ColumnStats, slot: StatSlot) -> Result<()> {
 fn attribute_stats(ex: &mut Executor, args: &Args) -> Result<bool> {
     let (schema, name) = (args.text("schemaname")?.to_string(), args.text("relname")?.to_string());
     let target = lookup_target(ex, &schema, &name)?;
+    // Reading the values can run a domain's check, which must not alter the table (PG keeps it open).
+    let _open = crate::in_use::InUse::new(ex.cx.se.services.session_key(), vec![target.table]);
     let attname = match args.name("attname") {
         Datum::Text(s) => Some(s.to_string()),
         _ => None,

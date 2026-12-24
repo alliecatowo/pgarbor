@@ -290,6 +290,10 @@ pub struct Binder<'a> {
     pub overriding: Option<crate::ir::stmt::Overriding>,
     /// The clause of the `INSERT`s that are CTE bodies (`parser::extract_cte_overriding`).
     pub cte_overriding: crate::parser::CteOverriding,
+    /// `OVERRIDING` of each MERGE `INSERT` action (`parser::RawStatement::merge_overriding`), and how many
+    /// of them the MERGE being bound has taken so far.
+    pub merge_overriding: Vec<Option<crate::ir::stmt::Overriding>>,
+    pub merge_insert_seq: usize,
     /// Clauses and positions of a CREATE TABLE / ALTER TABLE that the AST does not carry (`table_layout`).
     pub table_layout: Option<crate::table_layout::TableLayout>,
     /// Schema elements of a `CREATE SCHEMA` (`schema_elements`), taken by `ddl_objects::bind_create_schema`.
@@ -346,6 +350,8 @@ impl<'a> Binder<'a> {
             index_opclass_opts: Vec::new(),
             overriding: None,
             cte_overriding: Vec::new(),
+            merge_overriding: Vec::new(),
+            merge_insert_seq: 0,
             table_layout: None,
             schema_elements: Vec::new(),
             explained_cursor: None,

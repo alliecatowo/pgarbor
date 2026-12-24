@@ -123,6 +123,7 @@ pub mod node_window;
 pub mod perm;
 pub mod plfunc;
 mod recheck;
+mod record_check;
 mod rel_locks;
 mod relsize;
 mod currtid;

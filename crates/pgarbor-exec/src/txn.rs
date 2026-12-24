@@ -172,6 +172,12 @@ pub trait ExecTxn: KvWrite {
     fn alloc_slot_near(&mut self, relid: RelId, _page: Range<u64>, _size: u32, _reserve: u32) -> Result<u64> {
         Ok(self.alloc_slots(relid, 1)?.start)
     }
+    /// Keep the pages of these slots from being pruned until the mark returned here is given to
+    /// `unpin_pages` (core `Txn::pin_pages`).
+    fn pin_pages(&mut self, _relid: RelId, _slots: [Option<u64>; 2]) -> usize {
+        0
+    }
+    fn unpin_pages(&mut self, _mark: usize) {}
     /// VACUUM is going to look for slots without a version (core `Txn::begin_free_slots`).
     fn begin_free_slots(&mut self, _relid: RelId) -> Result<Option<(u64, Vec<Range<u64>>)>> {
         Ok(None)
@@ -1003,6 +1009,12 @@ impl ExecTxn for TxnKv<'_> {
     }
     fn alloc_slot_near(&mut self, relid: RelId, page: Range<u64>, size: u32, reserve: u32) -> Result<u64> {
         self.txn_mut().alloc_slot_near(relid, page, size, reserve)
+    }
+    fn pin_pages(&mut self, relid: RelId, slots: [Option<u64>; 2]) -> usize {
+        self.txn_mut().pin_pages(relid, slots)
+    }
+    fn unpin_pages(&mut self, mark: usize) {
+        self.txn_mut().unpin_pages(mark);
     }
     fn begin_free_slots(&mut self, relid: RelId) -> Result<Option<(u64, Vec<Range<u64>>)>> {
         self.txn_mut().begin_free_slots(relid)
