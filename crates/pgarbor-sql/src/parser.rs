@@ -3638,7 +3638,7 @@ fn mark_variadic_args(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec<Tok
     Ok(out)
 }
 
-/// The comma or closing parenthesis that ends the argument at `from`.
+/// The comma, closing parenthesis or `ORDER BY` that ends the argument at `from`.
 fn argument_end(toks: &[TokenWithSpan], from: usize) -> Option<usize> {
     let mut depth = 0usize;
     for (i, t) in toks.iter().enumerate().skip(from) {
@@ -3647,6 +3647,13 @@ fn argument_end(toks: &[TokenWithSpan], from: usize) -> Option<usize> {
             Token::RParen | Token::Comma if depth == 0 => return Some(i),
             Token::RParen | Token::RBracket => depth = depth.saturating_sub(1),
             Token::SemiColon => return None,
+            // The sort keys are not arguments. After a dot the word names a column instead.
+            _ if depth == 0
+                && bare_word(&t.token).as_deref() == Some("ORDER")
+                && next_significant(toks, i + 1).is_some_and(|n| bare_word(&toks[n].token).as_deref() == Some("BY")) =>
+            {
+                return Some(i);
+            }
             _ => {}
         }
     }

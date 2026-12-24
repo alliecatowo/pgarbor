@@ -168,3 +168,14 @@ fn a_deferred_key_freed_before_the_check_is_no_duplicate() {
     execute(&mut old, "COMMIT");
     assert_eq!(rows(&mut old, "SELECT k FROM u"), [[Datum::Int4(1)]]);
 }
+
+#[test]
+fn order_by_may_have_several_keys_after_a_variadic_argument() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    // The keys are parsed, and the name is then found to be no aggregate.
+    let error = s.simple_query("SELECT concat(VARIADIC ARRAY[1, 2] ORDER BY 1, 2)").expect_err("not an aggregate");
+    assert_eq!(error.sqlstate, SqlState::WRONG_OBJECT_TYPE);
+    let error = s.simple_query("SELECT concat(VARIADIC ARRAY[1, 2], 3)").expect_err("an argument after VARIADIC");
+    assert_eq!(error.sqlstate, SqlState::SYNTAX_ERROR);
+}
