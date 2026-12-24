@@ -151,9 +151,9 @@ pub(super) fn construct(ctx: &DeparseCtx, x: &XmlExpr, ty: TypeId, out: &mut Str
             out.push_str(&super::expr::type_display_name(ctx, ty)?);
             out.push_str(if *indent { " INDENT" } else { " NO INDENT" });
             if cast {
-                out.push(')');
-                out.push_str("::");
+                out.push_str("))::");
                 out.push_str(&super::expr::type_display_name(ctx, ty)?);
+                return Ok(());
             }
         }
         XmlOp::IsDocument { negated } => {
