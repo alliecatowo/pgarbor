@@ -1,19 +1,31 @@
 //! One test binary for this crate: each linked binary costs about 60 MB. Add new tests as a module here.
 
+mod group_key_unique_index;
+mod pushdown_below_windows;
+mod set_operation_column_names;
 mod sorted_group_key_text;
 #[path = "../support/mod.rs"]
 mod support;
 mod rescanned_functions;
+mod review_215_queries;
 
+mod dml_dummy_relation;
+mod merge_on_pushdown;
 mod after_trigger_role;
 mod plpgsql_raise_legacy_strings;
 mod plpgsql_body_escape_warnings;
 mod epq_sublinks;
 mod numa_shmem_view;
 mod activity_query_id;
+mod catalog_lock_waits;
+mod view_limit_all;
+mod update_waits_members;
 mod currtid_relation_kinds;
 mod review_215_sessions;
+||||||| 5aa733395
+mod gist_nan_points;
 mod json_table_name_position;
+mod view_renamed_values;
 mod merge_insert_overriding;
 mod vacuum_full_toast_only;
 mod subscription_conninfo;
@@ -21,6 +33,7 @@ mod subscription_stats_reset;
 mod indeterminate_collation_hashing;
 mod infinite_series_estimate;
 mod review_187;
+mod explain_subplan_under_limit;
 mod composite_sort_with_cast;
 mod foreign_key_cast_rights;
 mod inherited_update_result;
@@ -56,6 +69,7 @@ mod snapshot_review_204;
 mod function_scan_rescan;
 mod aggregate_input_order;
 mod alter_type_merges_check;
+mod alter_column_type_dependents;
 mod cascade_statement_trigger_tables;
 mod returning_routed_system;
 mod semijoin_param_path;
@@ -196,6 +210,7 @@ mod record_shape_reassign;
 mod rename_stored_text;
 mod view_stored_columns;
 mod server_files;
+mod server_version;
 mod database_locale;
 mod shared_catalog_ddl;
 mod shared_catalog_read;

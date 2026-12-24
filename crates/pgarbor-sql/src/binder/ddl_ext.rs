@@ -464,6 +464,18 @@ fn statistics_expression(b: &mut Binder, relation: Oid, e: &Expr) -> Result<Stat
     columns.sort_unstable();
     columns.dedup();
     let env = b.env;
+    // PG `CheckAttributeType(NULL, exprType(expr), exprCollation(expr), ...)`: a collatable expression
+    // whose collation is indeterminate (conflicting explicit collations) is refused.
+    let collation_of = |a: i16| env.snapshot().relation(relation).and_then(|r| r.column(a)).map(|c| c.collation);
+    let collatable = pgarbor_types::TypeEnv::type_info(b.env, bound.ty.oid).is_some_and(|t| t.is_collatable());
+    if collatable && super::order::table_expr_collation(b, &bound, &collation_of)?.is_none() {
+        let msg = format!(
+            "no collation was derived for expression with collatable type {}",
+            b.type_name(bound.ty)
+        );
+        return Err(PgError::new(SqlState::INVALID_TABLE_DEFINITION, msg)
+            .with_hint("Use the COLLATE clause to set the collation explicitly."));
+    }
     let names = |a: i16| env.snapshot().relation(relation).and_then(|r| r.column(a)).map(|c| c.name.clone());
     let expr = stored::store_expr(b, &bound, Some(relation), &names)?;
     Ok(StatisticsKey::Expr { expr, ty: bound.ty, columns })

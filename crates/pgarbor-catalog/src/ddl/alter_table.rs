@@ -330,27 +330,30 @@ impl<'a> CatalogTxn<'a> {
     /// A change of `composite` that rewrites its rows is refused while a column stores such rows, whether or
     /// not there are any. For a table PostgreSQL finds this out when it rewrites the table.
     pub(crate) fn refuse_row_type_use(&mut self, composite: &Relation) -> Result<()> {
-        let Some(column) = self.row_type_use(composite)? else { return self.refuse_row_type_in_expression(composite) };
+        let Some(refusal) = self.row_type_refusal(composite)? else { return Ok(()) };
         if composite.kind == RelKind::CompositeType {
-            return Err(errors::cannot_alter_type_column_uses_it(&composite.name, &column));
+            return Err(refusal);
         }
-        let refusal = errors::cannot_alter_table_column_uses_row_type(&composite.name, &column);
         self.follow_up(FollowUp::Refuse(Box::new(refusal)));
         Ok(())
     }
 
-    /// A stored expression over rows of `composite` was built for its present columns, so changing them is
-    /// refused too (18.7 `check_composite_type_dependency`).
-    fn refuse_row_type_in_expression(&mut self, composite: &Relation) -> Result<()> {
-        let Some(object) = self.row_type_expression_use(composite)? else { return Ok(()) };
-        let name = &composite.name;
-        if composite.kind == RelKind::CompositeType {
-            let message = format!("cannot alter type \"{name}\" because {object} uses it");
-            return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, message));
+    /// Why the rows of `composite` cannot change: a column stores them, or a stored expression over them was
+    /// built for the present columns (18.7 `check_composite_type_dependency`).
+    fn row_type_refusal(&mut self, composite: &Relation) -> Result<Option<PgError>> {
+        let (name, is_type) = (&composite.name, composite.kind == RelKind::CompositeType);
+        if let Some(column) = self.row_type_use(composite)? {
+            return Ok(Some(match is_type {
+                true => errors::cannot_alter_type_column_uses_it(name, &column),
+                false => errors::cannot_alter_table_column_uses_row_type(name, &column),
+            }));
         }
-        let message = format!("cannot alter table \"{name}\" because {object} uses its row type");
-        self.follow_up(FollowUp::Refuse(Box::new(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, message))));
-        Ok(())
+        let Some(object) = self.row_type_expression_use(composite)? else { return Ok(None) };
+        let message = match is_type {
+            true => format!("cannot alter type \"{name}\" because {object} uses it"),
+            false => format!("cannot alter table \"{name}\" because {object} uses its row type"),
+        };
+        Ok(Some(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, message)))
     }
 
     /// The description of the first object with an expression that depends on a type that holds rows of
@@ -408,7 +411,49 @@ impl<'a> CatalogTxn<'a> {
                 }
             }
         }
+        // PG `find_missing_composite_type_dependencies`: a partition key, or a statistics object, whose expression
+        // yields one of these types is not in the dependency graph as a use of it.
+        for &ty in &containing {
+            let partitioned = snapshot.user_relations().filter(|r| {
+                r.partition_key.as_ref().is_some_and(|k| k.expr_types.iter().any(|t| t.oid == ty))
+            });
+            if let Some(r) = partitioned.map(|r| r.oid).next() {
+                if let Some(object) = crate::describe::describe(&env, &ObjectAddress::relation(r))? {
+                    return Ok(Some(object));
+                }
+            }
+            let statistic = self.data().statistics_objects().find(|s| s.expr_types.iter().any(|t| t.oid == ty));
+            if let Some(s) = statistic {
+                if let Some(object) = crate::describe::describe(&env, &ObjectAddress::new(ObjClass::Statistic, s.oid))? {
+                    return Ok(Some(object));
+                }
+            }
+        }
         Ok(None)
+    }
+
+    /// A relation other than an index or sequence that depends directly on `column` (a partition key reading a
+    /// field of it). PG `RememberAllDependentForRebuilding` cannot rebuild such a relation, so it fails with an
+    /// internal error rather than a refusal. Indexes are rebuilt and sequences do not care.
+    fn refuse_column_relation_dependents(&mut self, column: &ObjectAddress) -> Result<()> {
+        let env = self.env()?;
+        let graph = crate::depend::graph_for(&env)?;
+        let snapshot = env.snapshot();
+        for edge in graph.dependents_of(column) {
+            let dependent = edge.dependent;
+            if dependent.class != ObjClass::Relation || dependent.sub_id != 0 {
+                continue;
+            }
+            // Indexes and sequences are not relations of the snapshot's table map; only tables and views are.
+            let Some(r) = snapshot.relation(dependent.oid) else { continue };
+            if matches!(r.kind, RelKind::Index | RelKind::Sequence) {
+                continue;
+            }
+            if let Some(object) = crate::describe::describe(&env, &dependent)? {
+                return Err(PgError::internal(format!("unexpected object depending on column: {object}")));
+            }
+        }
+        Ok(())
     }
 
     /// `ty`, the type of a column of `rel`, may not hold rows of `rel` (PG `CheckAttributeType`).
@@ -658,7 +703,11 @@ impl<'a> CatalogTxn<'a> {
             self.follow_up(FollowUp::ValidateNotNull { table, attnum });
         }
         // ADD ATTRIBUTE on a composite leaves stored values alone (oracle: succeeds with rows present).
-        if !composite && (rewrite || column.fast_default.is_some() || column.generated.is_some() || plain_default) {
+        // PG `ATRewriteTables` passes over a relation without storage, so a partitioned table is not checked here.
+        if !composite
+            && rel.kind.has_storage()
+            && (rewrite || column.fast_default.is_some() || column.generated.is_some() || plain_default)
+        {
             self.refuse_row_type_use(&rel)?;
         }
         self.queue_composite_conform(&rel)?;
@@ -933,9 +982,12 @@ impl<'a> CatalogTxn<'a> {
         let snap = self.snapshot()?;
         let env = self.env()?;
 
-        // PG looks for what holds values of a composite type before it looks at what reads the attribute.
-        if rel.kind == RelKind::CompositeType {
-            self.refuse_row_type_use(&rel)?;
+        // Where nothing is stored PG looks for users of the row type before it looks at what reads the column;
+        // a table with rows is checked when it is rewritten (PG `ATPrepAlterColumnType`).
+        if !rel.kind.has_storage() || old_col.generated == Some(GeneratedKind::Virtual) {
+            if let Some(refusal) = self.row_type_refusal(&rel)? {
+                return Err(refusal);
+            }
         }
         // Views / matviews reading the column.
         for r in snap.user_relations() {
@@ -960,6 +1012,8 @@ impl<'a> CatalogTxn<'a> {
             }
         }
 
+
+        self.refuse_column_relation_dependents(&addr)?;
 
         // New type metadata.
         let info = env

@@ -636,6 +636,9 @@ pub struct BoundQuery {
     pub offset: Option<BoundExpr>,
     /// `FETCH FIRST n ROWS WITH TIES`.
     pub limit_with_ties: bool,
+    /// The clause was written `LIMIT ALL` (or `LIMIT NULL`): no limit, but PG's parse tree keeps the NULL
+    /// count, so the stored view definition prints it back.
+    pub limit_all: bool,
     pub locking: Vec<LockingClause>,
 }
 

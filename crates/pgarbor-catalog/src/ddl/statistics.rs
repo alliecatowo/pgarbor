@@ -212,6 +212,7 @@ impl CatalogTxn<'_> {
         }
         let mut keys: Vec<i16> = Vec::new();
         let mut exprs: Vec<StoredExpr> = Vec::new();
+        let mut expr_types: Vec<TypeId> = Vec::new();
         for key in &spec.keys {
             match key {
                 StatisticsKey::Name(n) => {
@@ -249,11 +250,13 @@ impl CatalogTxn<'_> {
                         }
                         inner = info.elem;
                     }
+                    check_pseudo_within(&env, inner)?;
                     // A lone expression may have any type: only its own statistics are collected.
                     if spec.keys.len() > 1 {
                         check_expression_type(&env, *ty)?;
                     }
                     exprs.push(expr.clone());
+                    expr_types.push(*ty);
                 }
             }
         }
@@ -309,6 +312,7 @@ impl CatalogTxn<'_> {
             keys,
             kinds,
             exprs,
+            expr_types,
             target: None,
         }))?;
         self.record_created(address(oid));
@@ -323,6 +327,7 @@ impl CatalogTxn<'_> {
         kinds: &[u8],
         columns: &[String],
         exprs: &[StoredExpr],
+        expr_types: &[TypeId],
     ) -> Result<ObjectAddress> {
         let snap = self.snapshot()?;
         let rel = snap.relation(table).ok_or_else(|| errors::cache_lookup_failed("relation", table))?;
@@ -347,6 +352,7 @@ impl CatalogTxn<'_> {
             keys,
             kinds: kinds.to_vec(),
             exprs: exprs.to_vec(),
+            expr_types: expr_types.to_vec(),
             target: None,
         }))?;
         self.record_created(address(oid));
@@ -517,6 +523,7 @@ impl CatalogTxn<'_> {
                 check_expression_type(&env, *ty)?;
             }
         }
+        updated.expr_types = exprs.iter().map(|(_, ty)| *ty).collect();
         updated.exprs = exprs.into_iter().map(|(e, _)| e).collect();
         // The object is made again from its definition, which carries no statistics target.
         updated.target = None;
@@ -543,6 +550,32 @@ fn virtual_columns() -> PgError {
 
 fn errors_invalid_definition(message: &str) -> PgError {
     PgError::new(SqlState::INVALID_OBJECT_DEFINITION, message)
+}
+
+/// PG `CheckAttributeType` (flags 0) below a statistics expression's type: a composite's attributes, a
+/// domain's base type, an array's element. Any pseudo-type found is named by the attribute holding it.
+fn check_pseudo_within(env: &CatalogEnv, ty: Oid) -> Result<()> {
+    let info = pgarbor_types::registry::type_info(env, ty)?;
+    if info.typtype == b'd' {
+        return check_pseudo_within(env, info.basetype);
+    }
+    if info.typtype == b'c' {
+        if let Some(rel) = env.snapshot().relation(info.relid) {
+            for col in rel.visible_columns() {
+                let cinfo = pgarbor_types::registry::type_info(env, col.type_id.oid)?;
+                if cinfo.is_pseudo() {
+                    let name = format_type(env, col.type_id.oid, -1)?;
+                    let message = format!("column \"{}\" has pseudo-type {name}", col.name);
+                    return Err(PgError::new(SqlState::INVALID_TABLE_DEFINITION, message));
+                }
+                check_pseudo_within(env, col.type_id.oid)?;
+            }
+        }
+    }
+    if info.is_array() && info.elem != 0 && info.elem != ty {
+        return check_pseudo_within(env, info.elem);
+    }
+    Ok(())
 }
 
 /// An expression of a multivariate object needs a type with a default btree operator class.

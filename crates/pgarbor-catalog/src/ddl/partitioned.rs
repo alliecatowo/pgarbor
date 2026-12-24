@@ -104,7 +104,11 @@ impl<'a> CatalogTxn<'a> {
                     (None, Some(e)) => {
                         columns.push(0);
                         exprs.push(Self::bind_self_deps(e, table));
-                        expr_types.push(item.expr_type.unwrap_or(pgarbor_types::TypeId::TEXT));
+                        let ty = match item.expr_type {
+                            Some(_) if item.self_row => pgarbor_types::TypeId::of(rel.rowtype),
+                            ty => ty.unwrap_or(pgarbor_types::TypeId::TEXT),
+                        };
+                        expr_types.push(ty);
                         expr_collations.push(item.expr_collation);
                     }
                     (None, None) => return Err(PgError::internal("empty partition key item")),

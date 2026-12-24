@@ -17,6 +17,9 @@ use pgarbor_common::{Oid, RelId, Result, TxnId};
 use crate::overlay::OverlayMark;
 use crate::savepoint::NewStorage;
 use crate::txn::Txn;
+use crate::locks::mode::LockMode;
+use crate::locks::table::LockScope;
+use crate::locks::tag::LockTag;
 use crate::types::SubXactId;
 use crate::versions::VersionsMark;
 
@@ -47,7 +50,19 @@ pub(crate) struct Attempts {
     basis: Option<Basis>,
     /// See [`Txn::output_left`].
     pub(crate) output_left: bool,
+    /// Table locks of schema changes taken under an open attempt, one entry for each grant.
+    schema_locks: Vec<(RelId, LockMode, SubXactId)>,
+    /// Where in `schema_locks` each open attempt starts.
+    starts: Vec<usize>,
+    /// Where the attempt that runs an abandoned one again starts: the abandoned one kept its locks.
+    restart_from: Option<usize>,
+    /// How often the running statement gave its table locks back.
+    yields: u32,
 }
+
+/// A statement that has given its table locks back this often waits with them: a catalog lock that is
+/// always taken again would otherwise keep it from ever running.
+const MAX_YIELDS: u32 = 10;
 
 /// The catalog a statement was bound against, as the layer above knows it.
 #[derive(Clone)]
@@ -97,6 +112,8 @@ impl Txn {
             Some(self.overlay.mark())
         };
         self.attempts.open += 1;
+        let start = self.attempts.restart_from.take().unwrap_or(self.attempts.schema_locks.len());
+        self.attempts.starts.push(start);
         Ok(AttemptMark {
             txn: self.id,
             overlay,
@@ -127,7 +144,11 @@ impl Txn {
             return Ok(());
         }
         self.attempts.open = self.attempts.open.saturating_sub(1);
+        self.attempts.starts.pop();
+        self.attempts.restart_from = None;
         if self.attempts.open == 0 {
+            self.attempts.schema_locks.clear();
+            self.attempts.yields = 0;
             self.attempts.rewritten.clear();
             for sequence in self.attempts.sequences.values_mut() {
                 sequence.calls.drain(..sequence.done);
@@ -151,6 +172,7 @@ impl Txn {
             self.engine.locks().reassign_subxacts(self.session.id, self.id, opened, parent)?;
             self.held_keys.values_mut().filter(|h| h.subxact >= opened).for_each(|h| h.subxact = parent);
             self.savepoints.truncate(mark.savepoints);
+            self.attempts.schema_locks.iter_mut().filter(|l| l.2 >= opened).for_each(|l| l.2 = parent);
         }
         match mark.overlay {
             Some(at) => self.overlay.rollback_to(at)?,
@@ -175,8 +197,40 @@ impl Txn {
         self.attempts.rewritten = mark.rewritten;
         self.engine.locks().advisory_rewind(self.session.id, mark.advisory);
         self.attempts.open = self.attempts.open.saturating_sub(1);
+        self.attempts.restart_from = self.attempts.starts.pop();
         if !mark.was_logging && self.savepoints.is_empty() {
             self.overlay.set_logging(false)?;
+        }
+        Ok(())
+    }
+
+    /// A schema change took a table lock. A statement that can be run again may give it back
+    /// ([`Txn::yield_schema_locks`]).
+    pub fn note_schema_lock(&mut self, relid: RelId, mode: LockMode) {
+        if self.attempts.open > 0 {
+            let subxact = self.current_subxact();
+            self.attempts.schema_locks.push((relid, mode, subxact));
+        }
+    }
+
+    /// Whether the innermost attempt has table locks of a schema change that it may give back: nothing
+    /// has left the statement, and it has not done this too often.
+    pub fn can_yield_schema_locks(&self) -> bool {
+        let attempts = &self.attempts;
+        !attempts.output_left
+            && attempts.yields < MAX_YIELDS
+            && attempts.starts.last().is_some_and(|&from| from < attempts.schema_locks.len())
+    }
+
+    /// Give back the table locks of the innermost attempt, which the caller then abandons: before it
+    /// waits for something whose holder may want one of those tables. Locks held before stay.
+    pub fn yield_schema_locks(&mut self) -> Result<()> {
+        let Some(&from) = self.attempts.starts.last() else { return Ok(()) };
+        self.attempts.yields += 1;
+        for (relid, mode, subxact) in self.attempts.schema_locks.split_off(from.min(self.attempts.schema_locks.len())) {
+            let tag = LockTag::Relation { branch: self.branch, database: self.database, relid };
+            let scope = LockScope::Transaction { txn: self.id, subxact };
+            self.engine.locks().release_one(self.session.id, scope, &tag, mode)?;
         }
         Ok(())
     }

@@ -426,6 +426,8 @@ pub fn exec_create_view(cx: &mut ExecContext, v: &BoundCreateView) -> Result<Exe
             spec.to_mut().access_method = Some(name);
         }
     }
+    // Analysis locks what the query names; filling a materialized view reads through views as well.
+    crate::rel_locks::lock_queried(cx, &spec.query.depends_on, spec.materialized)?;
     // PG `DefineVirtualRelation` locks the view it replaces.
     if spec.or_replace && !spec.materialized {
         let env = cx.se.env.clone();
@@ -478,6 +480,9 @@ pub fn exec_create_function(cx: &mut ExecContext, f: &BoundCreateFunction) -> Re
             }
         }
     }
+    if let Some(body) = &function.sql_body {
+        crate::rel_locks::lock_queried(cx, &body.depends_on, false)?;
+    }
     let mut made = 0;
     let result = ddl_command(cx, function_tag(&function.kind), |ddl| {
         if let Some(shell) = &f.new_shell_return {
@@ -492,6 +497,8 @@ pub fn exec_create_function(cx: &mut ExecContext, f: &BoundCreateFunction) -> Re
     }
     if let Some(validator) = f.validator {
         crate::plfunc::validate_function(cx, validator, made)?;
+    } else if function.language == pgarbor_catalog::builtin::LANG_PLPGSQL && cx.se.env.check_function_bodies() {
+        crate::plfunc::note_compiled_name(cx, made)?;
     }
     Ok(result)
 }
@@ -698,11 +705,21 @@ pub fn pristine_database(oid: Oid) -> Result<WriteBatch> {
 }
 
 pub fn exec_comment(cx: &mut ExecContext, addr: &ObjectAddress, text: Option<&str>) -> Result<ExecResult> {
+    if let Some(relation) = crate::rel_locks::owning_relation(cx.se.env.snapshot(), addr) {
+        crate::rel_locks::lock_relation(cx, relation, pgarbor_core::locks::LockMode::ShareUpdateExclusive)?;
+    }
     ddl_command(cx, "COMMENT", |ddl| ddl.comment_on(addr, text))
 }
 
 pub fn exec_grant(cx: &mut ExecContext, specs: &[GrantSpec], revoke: bool) -> Result<ExecResult> {
     let tag = if revoke { "REVOKE" } else { "GRANT" };
+    for spec in specs {
+        if let pgarbor_catalog::ddl::spec::GrantTarget::Object(address) = &spec.target
+            && address.class == pgarbor_catalog::model::ObjClass::Relation
+        {
+            crate::rel_locks::lock_relation(cx, address.oid, pgarbor_core::locks::LockMode::AccessShare)?;
+        }
+    }
     ddl_command(cx, tag, |ddl| {
         for spec in specs {
             ddl.grant_object_privileges(spec, revoke)?;
@@ -777,6 +794,11 @@ pub fn exec_refresh_matview(cx: &mut ExecContext, view: Oid, with_data: bool, co
     // The new contents are computed with the snapshot taken before any lock wait.
     cx.txn.pin_snapshot();
     lock_for_refresh(cx, view, with_data, concurrently)?;
+    // The query's tables too, before the catalog lock that the refresh takes.
+    let env = cx.se.env.clone();
+    if let Some(query) = env.snapshot().relation(view).and_then(|r| r.view.as_ref()).map(|v| &v.query) {
+        crate::rel_locks::lock_queried(cx, &query.depends_on, true)?;
+    }
     crate::after::check_not_in_use(cx, cx.se.env.snapshot(), view, "REFRESH MATERIALIZED VIEW")?;
     let (_, outcome) = run_ddl(cx, |ddl| {
         if concurrently {

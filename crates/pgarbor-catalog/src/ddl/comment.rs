@@ -57,6 +57,7 @@ use crate::depend::{self, SharedDepKind};
 use crate::errors;
 use crate::model::*;
 use crate::snapshot::{CatalogSnapshot, ClassRef};
+use crate::drop::{plan_drop, DropPlan};
 use crate::txn::CatalogTxn;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use std::collections::BTreeSet;
@@ -360,42 +361,9 @@ impl<'a> CatalogTxn<'a> {
         self.drop_owned_default_acls(roles)?;
 
         // 1. Owned objects. Databases and tablespaces are never dropped (PG only removes local objects and role grants).
-        let mut targets: BTreeSet<ObjectAddress> = BTreeSet::new();
-        {
-            let env = self.env()?;
-            let snapshot = env.snapshot();
-            for &role in roles {
-                for dep in depend::role_dependencies(snapshot, role)? {
-                    let object = dep.object;
-                    // Subscriptions, databases and tablespaces are shared objects, which stay (PG `shdepDropOwned`).
-                    let shared = matches!(object.class, ObjClass::Database | ObjClass::Tablespace | ObjClass::Subscription);
-                    if dep.kind != SharedDepKind::Owner || shared {
-                        continue;
-                    }
-                    // PostgreSQL indexes have no pg_shdepend ownership entry. They are
-                    // dropped through their table or constraint in the regular dependency graph.
-                    if object.class == ObjClass::Relation && snapshot.index(object.oid).is_some() {
-                        continue;
-                    }
-                    // A composite type's row goes with its relation: PG performDeletion of the pg_type
-                    // row finds the INTERNAL dependency on the relation and deletes that instead.
-                    let object = match object.class {
-                        ObjClass::Type => snapshot
-                            .user_relations()
-                            .find(|r| r.kind == RelKind::CompositeType && r.rowtype == object.oid)
-                            .map_or(object, |r| ObjectAddress::relation(r.oid)),
-                        _ => object,
-                    };
-                    targets.insert(object.whole());
-                }
-            }
-        }
+        let targets = self.owned_objects(roles)?;
         if !targets.is_empty() {
-            // Newest first (PG `sort_object_addresses`): the order decides which object a refusal
-            // names and the order of its DETAIL and NOTICE lines.
-            let mut list: Vec<ObjectAddress> = targets.into_iter().collect();
-            list.sort_by_key(|a| std::cmp::Reverse(a.oid));
-            self.drop_objects(&list, behavior)?;
+            self.drop_objects(&targets, behavior)?;
         }
 
         // 1b. Policies whose TO list names the roles lose them; a policy left without roles is dropped.
@@ -433,6 +401,59 @@ impl<'a> CatalogTxn<'a> {
             self.remove(ObjKind::RoleMembership, oid)?;
         }
         Ok(())
+    }
+
+    /// The objects `DROP OWNED` drops, newest first (PG `sort_object_addresses`): the order decides which object a
+    /// refusal names and the order of its DETAIL and NOTICE lines.
+    fn owned_objects(&mut self, roles: &[Oid]) -> Result<Vec<ObjectAddress>> {
+        let mut targets: BTreeSet<ObjectAddress> = BTreeSet::new();
+        {
+            let env = self.env()?;
+            let snapshot = env.snapshot();
+            for &role in roles {
+                for dep in depend::role_dependencies(snapshot, role)? {
+                    let object = dep.object;
+                    // Subscriptions, databases and tablespaces are shared objects, which stay (PG `shdepDropOwned`).
+                    let shared = matches!(object.class, ObjClass::Database | ObjClass::Tablespace | ObjClass::Subscription);
+                    if dep.kind != SharedDepKind::Owner || shared {
+                        continue;
+                    }
+                    // PostgreSQL indexes have no pg_shdepend ownership entry. They are
+                    // dropped through their table or constraint in the regular dependency graph.
+                    if object.class == ObjClass::Relation && snapshot.index(object.oid).is_some() {
+                        continue;
+                    }
+                    // A composite type's row goes with its relation: PG performDeletion of the pg_type
+                    // row finds the INTERNAL dependency on the relation and deletes that instead.
+                    let object = match object.class {
+                        ObjClass::Type => snapshot
+                            .user_relations()
+                            .find(|r| r.kind == RelKind::CompositeType && r.rowtype == object.oid)
+                            .map_or(object, |r| ObjectAddress::relation(r.oid)),
+                        _ => object,
+                    };
+                    targets.insert(object.whole());
+                }
+            }
+        }
+        let mut list: Vec<ObjectAddress> = targets.into_iter().collect();
+        list.sort_by_key(|a| std::cmp::Reverse(a.oid));
+        Ok(list)
+    }
+
+    /// What [`Self::drop_owned`] would remove, and the tables whose policies name the roles, without writing
+    /// anything: the caller locks the tables before it takes the catalog lock.
+    pub fn plan_owned(&mut self, roles: &[Oid], behavior: DropBehavior) -> Result<(DropPlan, Vec<Oid>)> {
+        self.check_reassign_permission(roles, None)?;
+        let targets = self.owned_objects(roles)?;
+        let env = self.env()?;
+        let policy_tables = env
+            .snapshot()
+            .user_relations()
+            .filter(|r| r.policies.iter().any(|p| p.roles.iter().any(|role| roles.contains(role))))
+            .map(|r| r.oid)
+            .collect();
+        Ok((plan_drop(&env, &targets, behavior)?, policy_tables))
     }
 
     // ------------------------------------------------------------------ private helpers

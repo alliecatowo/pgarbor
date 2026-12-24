@@ -56,6 +56,7 @@
 //! [`bind_query_statement`] wraps `bind_query` in `BoundStatement::Query`, and turns
 //! `SELECT ... INTO [TEMP] t` into `BoundStatement::CreateTableAs` via
 //! `ddl_table::bind_select_into` (TEMP: 0A000).
+use crate::source::SourceMap;
 use pgarbor_catalog::model::RelKind;
 use pgarbor_common::{PgError, Result, SqlState};
 use sqlparser::ast::{
@@ -337,7 +338,7 @@ fn bind_plain_body(b: &mut Binder, q: &Query, qctx: &QueryCtx, order_items: &[Or
     match &*q.body {
         SetExpr::Select(sel) => {
             let block = bind_select_block(b, sel, order_items, qctx.keep_unknown_outputs, &q.locks)?;
-            let (limit, offset, with_ties) = bind_tail(b, q, !block.order_by.is_empty())?;
+            let (limit, offset, with_ties, limit_all) = bind_tail(b, q, !block.order_by.is_empty())?;
             let locking = bind_locking(b, &q.locks, LockSite::Select(&block.select, &block.join_aliases))?;
             let mut block = block;
             lock_entries(b, &mut block.select, &locking)?;
@@ -348,7 +349,7 @@ fn bind_plain_body(b: &mut Binder, q: &Query, qctx: &QueryCtx, order_items: &[Or
                 order_by: block.order_by,
                 limit,
                 offset,
-                limit_with_ties: with_ties,
+                limit_with_ties: with_ties, limit_all,
                 locking,
             })
         }
@@ -356,7 +357,7 @@ fn bind_plain_body(b: &mut Binder, q: &Query, qctx: &QueryCtx, order_items: &[Or
             let bv = with_scope(b, ScopeKind::Empty, |b| values::bind_values_body(b, v, None))?;
             let output = values::values_output_columns(&bv, &[]);
             let order_by = order::bind_order_by_output(b, order_items, &output, &[])?;
-            let (limit, offset, with_ties) = bind_tail(b, q, !order_by.is_empty())?;
+            let (limit, offset, with_ties, limit_all) = bind_tail(b, q, !order_by.is_empty())?;
             let locking = bind_locking(b, &q.locks, LockSite::Values)?;
             Ok(BoundQuery {
                 ctes: Vec::new(),
@@ -365,7 +366,7 @@ fn bind_plain_body(b: &mut Binder, q: &Query, qctx: &QueryCtx, order_items: &[Or
                 order_by,
                 limit,
                 offset,
-                limit_with_ties: with_ties,
+                limit_with_ties: with_ties, limit_all,
                 locking,
             })
         }
@@ -377,14 +378,14 @@ fn bind_plain_body(b: &mut Binder, q: &Query, qctx: &QueryCtx, order_items: &[Or
             let leaves = setop_leaf_outputs(&body);
             let order_by = order::bind_order_by_output(b, order_items, &output, &leaves)?;
             order::check_setop_sort_collations(b, &body, &order_by)?;
-            let (limit, offset, with_ties) = bind_tail(b, q, !order_by.is_empty())?;
+            let (limit, offset, with_ties, limit_all) = bind_tail(b, q, !order_by.is_empty())?;
             let locking = bind_locking(b, &q.locks, LockSite::SetOp)?;
-            Ok(BoundQuery { ctes: Vec::new(), body, output, order_by, limit, offset, limit_with_ties: with_ties, locking })
+            Ok(BoundQuery { ctes: Vec::new(), body, output, order_by, limit, offset, limit_with_ties: with_ties, limit_all, locking })
         }
         SetExpr::Table(t) => {
             let (body, output) = bind_table_body(b, t)?;
             let order_by = order::bind_order_by_output(b, order_items, &output, &[])?;
-            let (limit, offset, with_ties) = bind_tail(b, q, !order_by.is_empty())?;
+            let (limit, offset, with_ties, limit_all) = bind_tail(b, q, !order_by.is_empty())?;
             let site = match &body {
                 QueryBody::Select(s) => LockSite::Select(&**s, &[]),
                 _ => LockSite::SetOp,
@@ -394,7 +395,7 @@ fn bind_plain_body(b: &mut Binder, q: &Query, qctx: &QueryCtx, order_items: &[Or
             if let QueryBody::Select(s) = &mut body {
                 lock_entries(b, s, &locking)?;
             }
-            Ok(BoundQuery { ctes: Vec::new(), body, output, order_by, limit, offset, limit_with_ties: with_ties, locking })
+            Ok(BoundQuery { ctes: Vec::new(), body, output, order_by, limit, offset, limit_with_ties: with_ties, limit_all, locking })
         }
         SetExpr::Query(_) => Err(PgError::internal("binder: parenthesized query reached the plain query body")),
         SetExpr::Insert(s) => Err(dml_in_query_body(b, s, "INSERT")),
@@ -405,7 +406,7 @@ fn bind_plain_body(b: &mut Binder, q: &Query, qctx: &QueryCtx, order_items: &[Or
 }
 
 /// `LIMIT` / `OFFSET` / `FETCH`, bound without any column namespace.
-fn bind_tail(b: &mut Binder, q: &Query, has_order: bool) -> Result<(Option<BoundExpr>, Option<BoundExpr>, bool)> {
+fn bind_tail(b: &mut Binder, q: &Query, has_order: bool) -> Result<(Option<BoundExpr>, Option<BoundExpr>, bool, bool)> {
     let (limit, offset, with_ties) =
         with_scope(b, ScopeKind::Empty, |b| order::bind_limit_clause(b, q.limit_clause.as_ref(), q.fetch.as_ref()))?;
     if with_ties && !has_order {
@@ -414,7 +415,47 @@ fn bind_tail(b: &mut Binder, q: &Query, has_order: bool) -> Result<(Option<Bound
             fetch_with_ties_position(b, q),
         ));
     }
-    Ok((limit, offset, with_ties))
+    // `LIMIT ALL` and `LIMIT NULL` bind to no count, but the clause was written.
+    // A `FETCH FIRST NULL ROWS` binds to no count too (PG keeps the NULL as well).
+    let written = match (&q.fetch, &q.limit_clause) {
+        (Some(fetch), _) => fetch.quantity.is_some(),
+        (None, Some(LimitClause::LimitOffset { limit: Some(_), .. })) => true,
+        (None, _) => limit_all_written(b.src, q),
+    };
+    let limit_all = limit.is_none() && written;
+    Ok((limit, offset, with_ties, limit_all))
+}
+
+/// Whether the tail of `q` has a top-level `LIMIT ALL` or `LIMIT NULL`. sqlparser drops a bare `LIMIT ALL`
+/// from the tree, so the source tokens after the body decide it (as [`fetch_with_ties_position`] does).
+pub(super) fn limit_all_written(src: &SourceMap, q: &Query) -> bool {
+    if !src.text().as_bytes().windows(5).any(|w| w.eq_ignore_ascii_case(b"limit")) {
+        return false;
+    }
+    let Some(start) = src.pos_of_span(q.body.span()) else { return false };
+    let Ok(tokens) = Tokenizer::new(&PostgreSqlDialect {}, src.text()).tokenize_with_location() else { return false };
+    let tokens: Vec<_> = tokens
+        .iter()
+        .skip_while(|t| src.char_pos(t.span.start).is_some_and(|pos| pos < start))
+        .take_while(|t| t.token != Token::SemiColon)
+        .filter(|t| !matches!(t.token, Token::Whitespace(_)))
+        .collect();
+    let word_is = |token: &Token, keyword: &str| {
+        matches!(token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(keyword))
+    };
+    let mut depth = 0usize;
+    for window in tokens.windows(2) {
+        let [limit, count] = window else { continue };
+        match limit.token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if depth == 0 && word_is(&limit.token, "LIMIT") && (word_is(&count.token, "ALL") || word_is(&count.token, "NULL")) {
+            return true;
+        }
+    }
+    false
 }
 
 /// PostgreSQL's insertSelectOptions reports the WITH token. sqlparser's Fetch span
