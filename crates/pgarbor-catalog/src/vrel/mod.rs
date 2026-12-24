@@ -221,6 +221,16 @@ pub fn all() -> impl Iterator<Item = &'static dyn VirtualRelation> {
     registry().values().copied()
 }
 
+thread_local! {
+    static PRODUCED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The rows [`scan`] has produced on this thread. A lookup by key is to cost what it touches and not
+/// the size of the catalog, which tests tell by this number.
+pub fn rows_produced_on_this_thread() -> u64 {
+    PRODUCED.get()
+}
+
 /// Scan a system relation by OID and verify the row shape (every row has exactly the schema's
 /// column count; a mismatch is XX000 `virtual relation <name> produced a row with N columns,
 /// expected M`). Unknown OID -> XX000 `no virtual relation with OID n`.
@@ -228,6 +238,7 @@ pub fn scan(ctx: &ScanContext, oid: Oid, req: &ScanRequest) -> Result<Vec<Row>> 
     let rel = lookup(oid).ok_or_else(|| PgError::internal(format!("no virtual relation with OID {oid}")))?;
     let schema = rel.schema()?;
     let rows = rel.scan(ctx, req)?;
+    PRODUCED.set(PRODUCED.get().wrapping_add(rows.len() as u64));
     for r in &rows {
         if r.len() != schema.columns.len() {
             return Err(PgError::internal(format!(

@@ -31,6 +31,7 @@ mod cross_type_join_keys;
 mod gating_result;
 mod partial_index_proof;
 mod system_catalog_index;
+mod system_catalog_lookup;
 mod plan_costs;
 mod range_support;
 mod check_constraint_datestyle;
