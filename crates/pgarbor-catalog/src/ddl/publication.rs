@@ -4,6 +4,8 @@
 
 use super::ext_spec::{AlterExt, DefItem, DefVal};
 use super::range_type::conflicting_options;
+use super::schema::{check_can_set_role, check_database_create};
+use crate::acl::RoleGraph;
 use crate::errors;
 use crate::model::ext::{ExtObject, Publication};
 use crate::model::{ObjClass, ObjectAddress};
@@ -135,6 +137,12 @@ fn does_not_exist(name: &str) -> PgError {
     PgError::new(SqlState::UNDEFINED_OBJECT, format!("publication \"{name}\" does not exist"))
 }
 
+fn not_superuser_owner(publication: &Publication) -> PgError {
+    let message = format!("permission denied to change owner of publication \"{}\"", publication.name);
+    PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, message)
+        .with_hint("The owner of a FOR ALL TABLES publication must be a superuser.")
+}
+
 impl CatalogTxn<'_> {
     fn publication_by_name(&mut self, name: &str) -> Result<Option<Publication>> {
         Ok(self.snapshot()?.publications().into_iter().find(|p| p.name == name).cloned())
@@ -151,6 +159,10 @@ impl CatalogTxn<'_> {
 
     /// CREATE PUBLICATION name [FOR ALL TABLES] [WITH (options)] (`CreatePublication`).
     pub fn create_publication(&mut self, name: &str, all_tables: bool, defs: &[DefItem]) -> Result<ObjectAddress> {
+        let snap = self.snapshot()?;
+        let database = self.session_database()?;
+        let graph = RoleGraph::build(&snap, database)?;
+        check_database_create(&snap, &graph, database, self.current_user())?;
         if all_tables && !self.current_is_superuser_ext()? {
             return Err(PgError::new(
                 SqlState::INSUFFICIENT_PRIVILEGE,
@@ -223,12 +235,21 @@ impl CatalogTxn<'_> {
         if publication.owner == owner {
             return Ok(());
         }
+        // PG `AlterPublicationOwner_internal` checks nothing when a superuser makes the change.
+        if self.current_is_superuser_ext()? {
+            if publication.all_tables && !self.is_superuser(owner)? {
+                return Err(not_superuser_owner(publication));
+            }
+            publication.owner = owner;
+            return Ok(());
+        }
+        let snap = self.snapshot()?;
+        let database = self.session_database()?;
+        let graph = RoleGraph::build(&snap, database)?;
+        check_can_set_role(&snap, &graph, self.current_user(), owner)?;
+        check_database_create(&snap, &graph, database, owner)?;
         if publication.all_tables && !self.is_superuser(owner)? {
-            return Err(PgError::new(
-                SqlState::INSUFFICIENT_PRIVILEGE,
-                format!("permission denied to change owner of publication \"{}\"", publication.name),
-            )
-            .with_hint("The owner of a FOR ALL TABLES publication must be a superuser."));
+            return Err(not_superuser_owner(publication));
         }
         publication.owner = owner;
         Ok(())
