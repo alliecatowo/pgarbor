@@ -751,6 +751,9 @@ fn dml_input(
     let where_ = joins.sel.where_.as_ref();
     let mut scan = build::build_range_scan(st, entries, target_rt, extras)?;
     scan.policies = crate::qual_order::policies(st, policies.to_vec())?;
+    if let ScanSource::Table { table, .. } = &scan.source {
+        st.stat_readers.iter_mut().filter(|r| r.table == table.oid).for_each(|r| r.secured |= !policies.is_empty());
+    }
     // The rows of a system catalog have no rowid either: the executor finds them by OID.
     let catalog = matches!(scan.source, ScanSource::Table { is_virtual: true, .. });
     scan.with_rowid &= !catalog;

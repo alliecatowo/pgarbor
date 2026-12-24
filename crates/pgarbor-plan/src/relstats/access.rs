@@ -15,12 +15,14 @@ pub struct StatReader {
     pub table: Oid,
     pub check_as: Option<Oid>,
     pub secured: bool,
+    /// For a table scanned as a child of this one, whose privileges count in its place (PG `examine_variable`).
+    pub root: Option<Oid>,
 }
 
 /// Whether every scan of `table` may read `attnum` of all its rows; an expression (negative number) needs
 /// `SELECT` on the whole table. A table no scan was noted for is read as the current user.
 pub(super) fn readable(env: &CatalogEnv, readers: &[StatReader], table: Oid, attnum: i16) -> bool {
-    let current = StatReader { table, check_as: None, secured: false };
+    let current = StatReader { table, check_as: None, secured: false, root: None };
     let mut noted = readers.iter().filter(|r| r.table == table).peekable();
     if noted.peek().is_none() {
         return may_read(env, &current, attnum);
@@ -31,7 +33,18 @@ pub(super) fn readable(env: &CatalogEnv, readers: &[StatReader], table: Oid, att
 /// An error in a stored ACL counts as no permission: the statistics then stay unused.
 fn may_read(env: &CatalogEnv, reader: &StatReader, attnum: i16) -> bool {
     let snap = env.snapshot();
-    let Some(rel) = snap.relation(reader.table) else { return false };
+    let Some(mut rel) = snap.relation(reader.table) else { return false };
+    let mut attnum = attnum;
+    if let Some(root) = reader.root.and_then(|oid| snap.relation(oid)) {
+        // A column goes by its name; an expression keeps its number, which asks for the whole table.
+        if attnum > 0 {
+            let child = usize::try_from(attnum - 1).ok().and_then(|i| rel.columns.get(i));
+            let found = child.and_then(|c| root.columns.iter().find(|r| !r.dropped && r.name == c.name));
+            let Some(found) = found else { return false };
+            attnum = found.attnum;
+        }
+        rel = root;
+    }
     let user = reader.check_as.unwrap_or_else(|| env.current_user());
     if reader.secured {
         return false;

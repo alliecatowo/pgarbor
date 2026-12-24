@@ -22,6 +22,7 @@ use pgarbor_sql::ir::{BoundExpr, ExprKind, RowExpr};
 use pgarbor_types::catalog_data::Volatility;
 use pgarbor_types::{Datum, TypeId};
 
+use crate::relstats::StatReader;
 use crate::bitmap::key_expr;
 use crate::context::{ConstraintExclusion, PlannerState};
 use crate::cost;
@@ -195,6 +196,7 @@ fn expand(st: &mut PlannerState, rel: &Relation, rt: u32, quals: &[BoundExpr], p
     for (place, table) in tables {
         let Some(child) = snap.relation(table) else { continue };
         st.note_relation(table)?;
+        note_reader(st, rel.oid, table);
         let map = attribute_map(rel, child);
         let own = Translation { from: rt, to: member_entry(st, rt, child, &map), map };
         let mut member = Member {
@@ -301,6 +303,17 @@ pub(crate) fn member_scan(st: &PlannerState, scan: &LogicalScan, parent: &TableR
 }
 
 /// The members that the scan `scan` of the tree of `parent` reads.
+/// The statistics of `child`, scanned as part of `parent`, are read with what may be read of the table the query names.
+fn note_reader(st: &mut PlannerState, parent: Oid, child: Oid) {
+    let of_parent: Vec<_> = st.stat_readers.iter().filter(|r| r.table == parent).copied().collect();
+    for reader in of_parent {
+        let reader = StatReader { table: child, root: reader.root.or(Some(parent)).filter(|root| *root != child), ..reader };
+        if !st.stat_readers.contains(&reader) {
+            st.stat_readers.push(reader);
+        }
+    }
+}
+
 pub(crate) fn members(st: &mut PlannerState, scan: &LogicalScan, parent: &TableRef) -> Result<Vec<Member>> {
     Ok(members_and_conditions(st, scan, parent)?.0)
 }
