@@ -805,7 +805,7 @@ pub(crate) fn target_system(vars: &[BoundExpr], first: u32, target_rt: u32) -> V
 fn project_input(st: &mut PlannerState, input: PlanNode, exprs: Vec<BoundExpr>, out: Vec<OutCol>) -> PlanNode {
     let est = input.est;
     let ordering = input.ordering.clone();
-    let mut projected = st.new_node(NodeKind::Project(Box::new(ProjectNode { input, exprs: exprs.clone() })), out);
+    let mut projected = st.new_node(NodeKind::Project(Box::new(ProjectNode::new(input, exprs.clone()))), out);
     projected.vars = exprs;
     projected.est = est;
     projected.ordering = ordering;
@@ -877,6 +877,7 @@ fn plan_insert_inner(st: &mut PlannerState, ins: &BoundInsert) -> Result<PlanNod
                         pairs.extend(lower_assignment(st, target, a)?);
                     }
                     let excluded_rt = oc.excluded_rt;
+                    st.dml_rows.entry(st.current_level()).or_default().excluded_rt = excluded_rt;
                     let map = |c: &ColumnRef| conflict_slot(c, excluded_rt, ncols, &conflict_system);
                     let rows = WholeRows { target, versions: &[(1, false), (excluded_rt, false)], input: &[] };
                     let mut mapped = Vec::with_capacity(pairs.len());
@@ -908,6 +909,8 @@ fn plan_insert_inner(st: &mut PlannerState, ins: &BoundInsert) -> Result<PlanNod
     // `tableoid` reads the slot the executor appends after the RETURNING input (the relation
     // that stored the row, e.g. the leaf partition; amendment pgarbor-plan-05).
     let system = returning_system(&ins.returning, &[1, ins.old_rt, ins.new_rt])?;
+    let level = st.current_level();
+    st.dml_rows.entry(level).or_default().returning(1, ins.old_rt, ins.new_rt, Vec::new(), &system);
     let ret_map = |c: &ColumnRef| {
         let base = ncols + 1 + system.len() as u32;
         if let Some(slot) = version_slot(c, ins.old_rt, ins.new_rt, base, ncols, &system) {
@@ -1023,7 +1026,7 @@ fn query_input(st: &mut PlannerState, q: &BoundQuery, ins: &BoundInsert, kept: &
         exprs.push(BoundExpr::input_ref(p as u32, c.ty));
         out.push(c.clone());
     }
-    Ok(st.new_node(NodeKind::Project(Box::new(ProjectNode { input: root, exprs })), out))
+    Ok(st.new_node(NodeKind::Project(Box::new(ProjectNode::new(root, exprs))), out))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1055,6 +1058,8 @@ fn plan_update_inner(st: &mut PlannerState, upd: &BoundUpdate) -> Result<PlanNod
     let generated = generated_exprs(st, target)?;
 
     let system = returning_system(&upd.returning, &[upd.target_rt, upd.old_rt, upd.new_rt])?;
+    let level = st.current_level();
+    st.dml_rows.entry(level).or_default().returning(upd.target_rt, upd.old_rt, upd.new_rt, from_vars.clone(), &system);
     let ret_map = |c: &ColumnRef| {
         let base = ncols + from_vars.len() as u32 + 1 + system.len() as u32;
         version_slot(c, upd.old_rt, upd.new_rt, base, ncols, &system)
@@ -1091,6 +1096,8 @@ fn plan_delete_inner(st: &mut PlannerState, del: &BoundDelete) -> Result<PlanNod
     let (mut input, from_vars) = dml_input(st, &del.range_table, del.target_rt, &del.using, &del.policies, del.where_.as_ref(), &extras)?;
 
     let system = returning_system(&del.returning, &[del.target_rt, del.old_rt, del.new_rt])?;
+    let level = st.current_level();
+    st.dml_rows.entry(level).or_default().returning(del.target_rt, del.old_rt, del.new_rt, from_vars.clone(), &system);
     let ret_map = |c: &ColumnRef| {
         let base = ncols + from_vars.len() as u32 + 1 + system.len() as u32;
         version_slot(c, del.old_rt, del.new_rt, base, ncols, &system)

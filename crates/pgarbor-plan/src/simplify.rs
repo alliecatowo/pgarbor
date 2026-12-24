@@ -75,11 +75,29 @@ pub fn simplify_quals(st: &mut PlannerState, quals: Vec<BoundExpr>) -> Result<Ve
                 if part.is_false_const() || part.is_null_const() {
                     return Ok(vec![BoundExpr::bool_const(false)]);
                 }
-                out.push(part);
+                match without_unmet_arms(part) {
+                    Some(part) => out.push(part),
+                    None => return Ok(vec![BoundExpr::bool_const(false)]),
+                }
             }
         }
     }
     Ok(out)
+}
+
+/// A condition without the arms of its OR that are never TRUE, `None` if that is all of them. FALSE and NULL do the
+/// same in a condition (PG `canonicalize_qual`).
+fn without_unmet_arms(mut q: BoundExpr) -> Option<BoundExpr> {
+    use pgarbor_sql::ir::{BoolOp, ExprKind};
+    if let ExprKind::Bool(b) = &mut q.kind {
+        if b.op == BoolOp::Or {
+            b.args.retain(|a| !a.is_false_const() && !a.is_null_const());
+            if b.args.len() < 2 {
+                return b.args.pop();
+            }
+        }
+    }
+    Some(q)
 }
 
 /// Split an expression into its top-level AND conjuncts (`a AND (b AND c)` -> `[a, b, c]`; any other
@@ -168,6 +186,9 @@ fn simp_node(ctx: &PlanContext, e: BoundExpr, case_val: Option<&Datum>) -> Resul
             }
             if let ExprKind::Op(op) = &e.kind {
                 if let Some(value) = crate::inline::simplify_operator(ctx, op, ty, e.collation)? {
+                    return Ok(value);
+                }
+                if let Some(value) = crate::range_support::simplify_containment(ctx, op)? {
                     return Ok(value);
                 }
             }

@@ -44,7 +44,7 @@
 use pgarbor_common::{PgError, Result};
 use pgarbor_sql::ir::{BoundExpr, ExprKind, FrameBound, OpRef, OuterRef, SubLink, SubLinkKind, SubPlanRef};
 use pgarbor_types::catalog_data::Volatility;
-use pgarbor_types::compare::{has_equality_key, is_orderable};
+use pgarbor_types::compare::{is_hashable, is_orderable};
 use pgarbor_types::{oids, TypeId};
 
 use crate::context::{PlannerState, OUTER_AGG_RT};
@@ -113,9 +113,9 @@ pub fn compute_keys<'k>(st: &mut PlannerState, child: PlanNode, keys: impl Itera
     }
     let mut out = child.out.clone();
     out.extend(vars[child.vars.len()..].iter().map(|v| OutCol { name: "?column?".to_string(), ty: v.ty }));
-    let (mut est, ordering, level) = (child.est, child.ordering.clone(), child.level);
+    let (mut est, ordering, level) = (child.est, child.ordering.clone(), child.vars_level());
     est.total_cost += crate::cost::projection_cost(st, &exprs, est.rows);
-    let mut node = st.new_node(NodeKind::Project(Box::new(ProjectNode { input: child, exprs })), out);
+    let mut node = st.new_node(NodeKind::Project(Box::new(ProjectNode::new(child, exprs))), out);
     (node.vars, node.est, node.ordering, node.level) = (vars, est, ordering, level);
     Ok(node)
 }
@@ -239,7 +239,7 @@ fn hash_ok(st: &PlannerState, test: Option<&BoundExpr>, ops: &[OpRef], root: &Pl
         if left.ty.oid != col.ty.oid || left.ty.oid == oids::RECORD {
             return Ok(false);
         }
-        if !is_orderable(st.ctx.env, left.ty)? || !has_equality_key(st.ctx.env, left.ty)? {
+        if !is_orderable(st.ctx.env, left.ty)? || !is_hashable(st.ctx.env, left.ty)? {
             return Ok(false);
         }
     }
@@ -406,6 +406,12 @@ fn visit_kind_exprs_mut(kind: &mut NodeKind, f: &mut dyn FnMut(&mut BoundExpr) -
             }
             if let Some(r) = &mut n.bounds.upper {
                 f(&mut r.value)?;
+            }
+            if let Some(m) = &mut n.method {
+                for value in m.values_mut() {
+                    f(value)?;
+                }
+                visit_vec(&mut m.order_by, f)?;
             }
             visit_vec(&mut n.index_cond, f)?;
             visit_opt(&mut n.filter, f)?;

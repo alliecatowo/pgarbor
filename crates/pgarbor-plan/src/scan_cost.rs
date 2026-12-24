@@ -227,12 +227,19 @@ pub(crate) fn btree_search(rel: &RelEstimate, idx: &Index, predicate: &[BoundExp
 
 /// Search of an index of another method than btree for the rows that pass `conds` (`gincostestimate`,
 /// `gistcostestimate`, `spgcostestimate`, `hashcostestimate`, `brincostestimate`).
-pub(crate) fn method_search(rel: &RelEstimate, idx: &Index, predicate: &[BoundExpr], conds: &[BoundExpr]) -> IndexSearch {
+/// `distances` counts the ordering operators evaluated per entry.
+pub(crate) fn method_search(
+    rel: &RelEstimate,
+    idx: &Index,
+    predicate: &[BoundExpr],
+    conds: &[BoundExpr],
+    distances: usize,
+) -> IndexSearch {
     let predicate_sel = if predicate.is_empty() { 1.0 } else { rel.conjunction(predicate) };
-    let new: Vec<BoundExpr> = conds.iter().filter(|c| !implied_by(predicate, c)).cloned().collect();
-    let selectivity = predicate_sel * rel.conjunction(&new);
+    // PG `add_predicate_to_index_quals`: the predicate conjuncts the conditions do not imply join the conditions.
+    let selectivity = rel.conjunction(&with_predicate(predicate, conds));
     let (pages, tuples) = rel.index_size(idx, predicate_sel);
-    let test = conds.len() as f64 * CPU_OPERATOR_COST;
+    let test = (conds.len() + distances) as f64 * CPU_OPERATOR_COST;
     let searches: f64 = conds
         .iter()
         .map(|c| if let ExprKind::ScalarArrayOp(s) = &c.kind { array_length(&s.right).max(1.0) } else { 1.0 })

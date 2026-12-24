@@ -238,6 +238,11 @@ impl Key<'_> {
         if op >= pgarbor_common::FIRST_NORMAL_OID || !usual || (item.collation != 0 && collation != item.collation) {
             return None;
         }
+        // A table of an older build has its rows in byte order (`placed_by_collation`), so what a comparison
+        // of the collation says tells nothing about the partition that holds a row.
+        if self.orders.get(i).is_some_and(|&(_, placed)| placed != item.collation) {
+            return None;
+        }
         let whole = match value {
             Datum::Int2(n) => Some(i64::from(*n)),
             Datum::Int4(n) => Some(i64::from(*n)),

@@ -46,6 +46,9 @@ const QUERY_PLAN_COLUMN: &str = "QUERY PLAN";
 /// Command tag of EXPLAIN (PG: `CreateCommandTag` for `T_ExplainStmt`).
 const EXPLAIN_TAG: &str = "EXPLAIN";
 
+/// Command tag of CREATE TABLE AS (the tag of the `Noop` an existing `IF NOT EXISTS` target binds to).
+const CREATE_TABLE_AS_TAG: &str = "CREATE TABLE AS";
+
 pub fn exec_explain(cx: &mut ExecContext, explain: &BoundExplain) -> Result<ExecResult> {
     let opts = &explain.options;
     let lines = match explain.statement.as_ref() {
@@ -56,6 +59,14 @@ pub fn exec_explain(cx: &mut ExecContext, explain: &BoundExplain) -> Result<Exec
                 documents.push(explain_lines(cx, query, opts)?);
             }
             merge_documents(opts.format, documents)
+        }
+        // CREATE TABLE AS IF NOT EXISTS on a relation that exists creates nothing, so there is no plan to show:
+        // PG notices the skip and returns no rows.
+        BoundStatement::Noop { tag, notices } if tag == CREATE_TABLE_AS_TAG => {
+            for n in notices {
+                cx.notice(n.clone());
+            }
+            Vec::new()
         }
         stmt => explain_lines(cx, stmt, opts)?,
     };

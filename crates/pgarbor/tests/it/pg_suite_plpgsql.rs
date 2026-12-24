@@ -3,6 +3,21 @@ use crate::support::*;
 use pgarbor::Database;
 
 #[test]
+fn a_kept_plan_is_dropped_with_the_view_or_regclass_it_names() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t(a int); INSERT INTO t VALUES (2)");
+    execute(&mut s, "CREATE VIEW v AS SELECT a FROM t; PREPARE pv AS SELECT * FROM v");
+    assert_eq!(seen(&mut s, "EXECUTE pv"), "2");
+    execute(&mut s, "CREATE OR REPLACE VIEW v AS SELECT a / 2 AS a FROM t");
+    assert_eq!(seen(&mut s, "EXECUTE pv"), "1");
+    execute(&mut s, "CREATE SEQUENCE q; PREPARE pq AS SELECT nextval('q')");
+    assert_eq!(seen(&mut s, "EXECUTE pq"), "1");
+    execute(&mut s, "DROP SEQUENCE q; CREATE SEQUENCE q");
+    assert_eq!(seen(&mut s, "EXECUTE pq"), "1");
+}
+
+#[test]
 fn a_cursor_of_its_transaction_runs_its_query_as_it_is_fetched() {
     let db = Database::in_memory().expect("create");
     let mut s = session(&db, "main");

@@ -36,6 +36,23 @@ pub fn attribute_map(parent: &Relation, member: &Relation) -> Vec<Option<i16>> {
         .collect()
 }
 
+/// PG `expand_single_inheritance_child`: a member's columns are called what the query calls the parent's, wherever they
+/// stand in the member.
+fn name_member(st: &mut PlannerState<'_>, rt: u32, member: Oid, mrel: &Relation, map: &[Option<i16>]) {
+    let level = st.current_level();
+    let entry = (rt as usize).checked_sub(1).and_then(|i| st.range_names.get(level as usize)?.get(i));
+    let Some((_, parents)) = entry else { return };
+    let mut names: Vec<String> = mrel.columns.iter().map(|c| c.name.clone()).collect();
+    for (attnum, name) in map.iter().zip(parents) {
+        if let Some(own) = attnum.and_then(|a| names.get_mut(usize::try_from(a - 1).ok()?)) {
+            own.clone_from(name);
+        }
+    }
+    if names != *parents {
+        st.member_names.insert((level, member), names);
+    }
+}
+
 /// Rewrite `Column{levels_up: 0, rt_index: rt, attnum > 0}` through `map` (parent attnum -> member attnum).
 pub fn map_columns(e: BoundExpr, rt: u32, map: &[Option<i16>]) -> Result<BoundExpr> {
     e.transform(&mut |x: BoundExpr| -> Result<BoundExpr> {
@@ -91,6 +108,9 @@ pub fn plan_inherited_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &Logic
         }
         st.note_relation(member)?;
         let map = attribute_map(&prel, mrel);
+        if st.ctx.options.for_explain {
+            name_member(st, rt, member, mrel, &map);
+        }
         let schema = snap.namespace(mrel.namespace).map(|n| n.name.clone()).unwrap_or_default();
         let col_types: Vec<TypeId> = mrel.columns.iter().map(|c| if c.dropped { TypeId::of(0) } else { c.type_id }).collect();
         let mref = TableRef {
@@ -108,7 +128,7 @@ pub fn plan_inherited_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &Logic
         for q in &quals {
             mquals.push(map_columns(q.clone(), rt, &map)?);
         }
-        let mscan = LogicalScan {
+        let mut mscan = LogicalScan {
             rt_index: rt,
             source: match &scan.source {
                 ScanSource::Sample { sample, .. } => ScanSource::Sample { table: mref, sample: sample.clone() },
@@ -126,6 +146,12 @@ pub fn plan_inherited_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &Logic
                 None => None,
             },
         };
+        let mut mquals = std::mem::take(&mut mscan.quals);
+        crate::planner::drop_null_tests(st, &mscan, &mut mquals);
+        mscan.quals = mquals;
+        if mscan.quals.iter().any(BoundExpr::is_false_const) {
+            continue;
+        }
         let mut node = index::choose_scan(st, &mscan, &Wanted::default())?;
         narrow::set_scan_width(st, &mut node, member, &mscan)?;
         node.vars = mrel
@@ -172,7 +198,7 @@ pub fn plan_inherited_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &Logic
             }
         }
         let est = node.est;
-        let mut projected = st.new_node(NodeKind::Project(Box::new(ProjectNode { input: node, exprs })), out_cols.clone());
+        let mut projected = st.new_node(NodeKind::Project(Box::new(ProjectNode::new(node, exprs))), out_cols.clone());
         projected.vars = out_vars.clone();
         projected.est = est;
         children.push(projected);

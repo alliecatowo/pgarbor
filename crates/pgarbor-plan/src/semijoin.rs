@@ -11,7 +11,6 @@ use pgarbor_sql::ir::{
     BoolOp, BoundExpr, BoundQuery, BoundSelect, DistinctSpec, ExprKind, FromItem, OpExpr, QueryBody, RangeKind, SubLink, SubLinkKind,
 };
 
-use crate::pushdown::is_volatile;
 use crate::simplify::split_conjuncts;
 
 /// The sub-query of a condition as an input of a join.
@@ -50,7 +49,7 @@ pub(crate) fn pull_up(sel: &BoundSelect) -> Result<Option<(BoundSelect, Vec<Pull
     let mut rels = Vec::new();
     sel.from.iter().for_each(|item| ranges_of(item, &mut rels));
     for q in split_conjuncts(where_.clone()) {
-        match pull(&q, &rels, &mut out)? {
+        match pull(&q, &rels, &mut out, &mut pulled)? {
             Some(p) => pulled.push(p),
             None => rest.push(q),
         }
@@ -62,11 +61,23 @@ pub(crate) fn pull_up(sel: &BoundSelect) -> Result<Option<(BoundSelect, Vec<Pull
     Ok(Some((out, pulled)))
 }
 
+/// Whether one of `terms`, or of the sub-queries in them, is volatile.
+fn any_volatile<'a>(terms: impl Iterator<Item = &'a BoundExpr>) -> Result<bool> {
+    let mut found = false;
+    for term in terms {
+        walk_expr(&mut term.clone(), 0, &mut |e, _| {
+            found |= e.is_volatile_around_sublinks();
+            Ok(false)
+        })?;
+    }
+    Ok(found)
+}
+
 pub(crate) fn conjunction(mut quals: Vec<BoundExpr>) -> Option<BoundExpr> {
     if quals.len() > 1 { Some(BoundExpr::and_all(quals)) } else { quals.pop() }
 }
 
-fn ranges_of(item: &FromItem, out: &mut Vec<u32>) {
+pub(crate) fn ranges_of(item: &FromItem, out: &mut Vec<u32>) {
     match item {
         FromItem::Range(rt) => out.push(*rt),
         FromItem::Join(j) => {
@@ -77,7 +88,9 @@ fn ranges_of(item: &FromItem, out: &mut Vec<u32>) {
 }
 
 /// The join `q` stands for, with the range entries it needs added to `sel`. `rels` are the entries its other side has.
-fn pull(q: &BoundExpr, rels: &[u32], sel: &mut BoundSelect) -> Result<Option<PulledUp>> {
+/// A condition inside an `EXISTS` or `IN` that reads only those entries is a join of that side, which goes to `beside`.
+fn pull(q: &BoundExpr, rels: &[u32], sel: &mut BoundSelect, beside: &mut Vec<PulledUp>) -> Result<Option<PulledUp>> {
+    pgarbor_common::stack::check()?;
     let (anti, link) = match &q.kind {
         ExprKind::SubLink(link) => (false, link),
         ExprKind::Bool(b) if b.op == BoolOp::Not => match b.args.as_slice() {
@@ -100,7 +113,7 @@ fn pull(q: &BoundExpr, rels: &[u32], sel: &mut BoundSelect) -> Result<Option<Pul
     }
     let mut inner = sub.clone();
     let conditions: Vec<BoundExpr> = inner.where_.take().map(split_conjuncts).unwrap_or_default();
-    if conditions.iter().chain(&tests).any(is_volatile) {
+    if any_volatile(conditions.iter().chain(&tests))? {
         return Ok(None);
     }
     // Only the conditions may refer to the query around it. A sub-query that does not is computed once.
@@ -183,15 +196,20 @@ fn pull(q: &BoundExpr, rels: &[u32], sel: &mut BoundSelect) -> Result<Option<Pul
     from.iter().for_each(|item| ranges_of(item, &mut own));
     let (mut below, mut rest) = (Vec::new(), Vec::new());
     for q in quals {
-        match pull(&q, &own, sel)? {
-            Some(p) => below.push(p),
+        if let Some(p) = pull(&q, &own, sel, &mut below)? {
+            below.push(p);
+            continue;
+        }
+        // `EXISTS (.. AND c)` with `c` about the outer rows only is `c AND EXISTS (..)`; `NOT EXISTS` is not.
+        match if anti { None } else { pull(&q, rels, sel, beside)? } {
+            Some(p) => beside.push(p),
             None => rest.push(q),
         }
     }
     Ok(Some(PulledUp { anti, from, quals: rest, below }))
 }
 
-fn shift_ranges(item: &mut FromItem, by: u32) {
+pub(crate) fn shift_ranges(item: &mut FromItem, by: u32) {
     match item {
         FromItem::Range(rt) => *rt += by,
         FromItem::Join(j) => {
@@ -248,9 +266,14 @@ fn simple(q: &BoundQuery, exists: bool) -> Option<&BoundSelect> {
 
 /// A `LIMIT` that leaves a row if there is one.
 fn keeps_a_row(limit: &BoundExpr) -> bool {
+    use pgarbor_types::Datum;
     match &limit.kind {
-        ExprKind::Const(pgarbor_types::Datum::Null) => true,
-        ExprKind::Const(pgarbor_types::Datum::Int8(n)) => *n > 0,
+        // `LIMIT 1` is an integer widened to the type a limit has.
+        ExprKind::Cast(cast) => keeps_a_row(&cast.arg),
+        ExprKind::Const(Datum::Null) => true,
+        ExprKind::Const(Datum::Int2(n)) => *n > 0,
+        ExprKind::Const(Datum::Int4(n)) => *n > 0,
+        ExprKind::Const(Datum::Int8(n)) => *n > 0,
         _ => false,
     }
 }

@@ -22,7 +22,7 @@ use crate::perm;
 use crate::row_order::has_moved_rows;
 use crate::rowstore::{get_row_for_query, HeapCursor};
 use crate::runtime::{Executor, Row, RowPosition, RowSource};
-use crate::tabledesc::TableDesc;
+use crate::tabledesc::{IndexDesc, TableDesc};
 
 fn span_row(s: &Span) -> Row {
     vec![Datum::Int8(s.lo as i64), Datum::Int8(s.hi as i64), Datum::Bool(s.recheck)]
@@ -58,23 +58,7 @@ enum Producer {
 impl Producer {
     fn compute(&mut self, ex: &mut Executor) -> Result<Bitmap> {
         match self {
-            Producer::Index { td, index, probes } => {
-                let idx = &td.indexes[*index];
-                let mut conds = Vec::with_capacity(probes.len());
-                for p in probes.iter() {
-                    let column = usize::from(p.column);
-                    let ty = idx.key_cols.get(column).map(|k| k.ty).ok_or_else(|| {
-                        PgError::internal(format!("index \"{}\" has no key column {column}", idx.name))
-                    })?;
-                    // These methods store the key itself (or its hash), so values are compared in its type.
-                    let by_key = matches!(index_method::rule(idx, column)?, KeyRule::Hash | KeyRule::HashBy | KeyRule::MinMax);
-                    match search_test(ex, &p.test, by_key.then_some(ty))? {
-                        Some(test) => conds.push(Search { column, test }),
-                        None => return Ok(Bitmap::default()),
-                    }
-                }
-                index_method::search(ex, idx, &conds)
-            }
+            Producer::Index { td, index, probes } => probed(ex, &td.indexes[*index], probes),
             Producer::Range(source) => Ok(Bitmap::from_sorted(source.rowids(ex)?, false)),
             Producer::Or(inputs) => {
                 let mut all = Bitmap::default();
@@ -96,6 +80,28 @@ impl Producer {
             }
         }
     }
+}
+
+/// The rows of `idx` that pass `probes`, whose values are evaluated now.
+pub(crate) fn probed(ex: &mut Executor, idx: &IndexDesc, probes: &[IndexProbe]) -> Result<Bitmap> {
+    // Planned for an index that is read whole, which only GiST and SP-GiST are.
+    if probes.is_empty() {
+        return index_method::everything(ex, idx);
+    }
+    let mut conds = Vec::with_capacity(probes.len());
+    for p in probes {
+        let column = usize::from(p.column);
+        let ty = idx.key_cols.get(column).map(|k| k.ty).ok_or_else(|| {
+            PgError::internal(format!("index \"{}\" has no key column {column}", idx.name))
+        })?;
+        // These methods store the key itself (or its hash), so values are compared in its type.
+        let by_key = matches!(index_method::rule(idx, column)?, KeyRule::Hash | KeyRule::HashBy | KeyRule::MinMax);
+        match search_test(ex, &p.test, by_key.then_some(ty))? {
+            Some(test) => conds.push(Search { column, test }),
+            None => return Ok(Bitmap::default()),
+        }
+    }
+    index_method::search(ex, idx, &conds)
 }
 
 /// Everything a bitmap producer has.
@@ -301,7 +307,7 @@ impl BitmapHeapSource {
     }
 }
 
-fn passes(ex: &mut Executor, conds: &[BoundExpr], row: &[Datum]) -> Result<bool> {
+pub(crate) fn passes(ex: &mut Executor, conds: &[BoundExpr], row: &[Datum]) -> Result<bool> {
     for c in conds {
         if !eval_qual(ex, c, row)? {
             return Ok(false);

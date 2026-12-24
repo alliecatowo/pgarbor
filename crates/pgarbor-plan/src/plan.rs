@@ -208,6 +208,13 @@ impl PlanNode {
     pub fn new(kind: NodeKind, out: Vec<OutCol>) -> PlanNode {
         PlanNode { kind, out, est: Estimate::default(), props: Vec::new(), vars: Vec::new(), ordering: Vec::new(), level: 0 }
     }
+    /// The query level whose range table names the columns in `vars`.
+    pub fn vars_level(&self) -> u32 {
+        match &self.kind {
+            NodeKind::Project(p) => p.scan.as_ref().map_or(self.level, |scan| scan.level),
+            _ => self.level,
+        }
+    }
     /// Number of produced slots.
     pub fn width(&self) -> usize {
         self.out.len()
@@ -224,8 +231,8 @@ impl PlanNode {
         match &self.kind {
             // A sample scan cannot go back.
             NodeKind::SeqScan(scan) => scan.sample.is_none(),
-            NodeKind::IndexScan(_)
-            | NodeKind::VirtualScan(_)
+            NodeKind::IndexScan(s) => s.method.as_ref().is_none_or(|m| m.backward),
+            NodeKind::VirtualScan(_)
             | NodeKind::ValuesScan(_)
             | NodeKind::FunctionScan(_)
             | NodeKind::CteScan(_)
@@ -586,6 +593,32 @@ pub struct IndexScan {
     pub needed: Vec<bool>,
     /// `Index Only Scan`: nothing above the scan or in its quals reads a column outside the index.
     pub index_only: Option<IndexOnly>,
+    /// How to search an index of another method than btree, which has no `bounds`.
+    pub method: Option<MethodSearch>,
+}
+
+/// Index scan of a method that returns rows one at a time (`amgettuple`) but keeps them in no order of its own:
+/// hash, GiST and SP-GiST.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub struct MethodSearch {
+    /// The conditions behind `index_cond`; the whole index is read without any.
+    pub probes: Vec<IndexProbe>,
+    /// `key OP value` over the table row (EXPLAIN `Order By`). The rows come by ascending result, NULL last, the
+    /// first expression before the others; in no particular order when empty.
+    pub order_by: Vec<BoundExpr>,
+    /// PG `amcanbackward`: hash indexes, not GiST or SP-GiST.
+    pub backward: bool,
+}
+
+impl MethodSearch {
+    /// The values of the conditions, evaluated before the scan.
+    pub fn values(&self) -> impl Iterator<Item = &BoundExpr> {
+        self.probes.iter().filter_map(|p| p.test.value())
+    }
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut BoundExpr> {
+        self.probes.iter_mut().filter_map(|p| p.test.value_mut())
+    }
 }
 
 /// What an index-only scan reads.
@@ -812,6 +845,40 @@ pub struct FilterNode {
 pub struct ProjectNode {
     pub input: PlanNode,
     pub exprs: Vec<BoundExpr>,
+    /// Set if this is the boundary of a sub-select in FROM.
+    pub scan: Option<Box<SubqueryScan>>,
+    /// How EXPLAIN shows it; `None` makes it part of the node below, and leaves the executor free to drop it.
+    pub shown: Option<ShownProject>,
+}
+
+impl ProjectNode {
+    pub fn new(input: PlanNode, exprs: Vec<BoundExpr>) -> ProjectNode {
+        ProjectNode { input, exprs, scan: None, shown: None }
+    }
+}
+
+/// The boundary between a sub-select in FROM and the query around it (PG `SubqueryScan`). The projection evaluates the
+/// sub-select's terms; its `vars` are the columns of the range entry, terms of the query around it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SubqueryScan {
+    /// Query level of the range entry, and its number there.
+    pub level: u32,
+    pub rt_index: u32,
+    /// Columns of the sub-select's plan, with those it only sorts by.
+    pub width: usize,
+    /// PostgreSQL makes a sub-select like this one part of the query around it.
+    pub merged: bool,
+    /// The parent takes the rows as they are, whatever columns it reads (PG `use_physical_tlist`).
+    pub whole: bool,
+}
+
+/// The node PostgreSQL has where a projection of ours stands.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ShownProject {
+    /// `Subquery Scan on alias`.
+    Subquery { alias: String },
+    /// `Result`: a projection on a node that cannot project itself.
+    Result,
 }
 
 /// Projection with set-returning functions. For each input row evaluate all `exprs`; an expression

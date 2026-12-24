@@ -77,7 +77,7 @@ pub fn insert(ex: &mut Executor, idx: &IndexDesc, rowid: u64, row: &[Datum]) -> 
     }
     let Some(keys) = keys_of(ex, idx, row)? else { return Ok(()) };
     match idx.method {
-        IndexMethod::Hash | IndexMethod::Gin | IndexMethod::Gist | IndexMethod::SpGist => entries::insert(ex, idx, rowid, &keys),
+        IndexMethod::Hash | IndexMethod::Gin | IndexMethod::Gist | IndexMethod::SpGist => entries::insert(ex, idx, rowid, (&keys, row)),
         IndexMethod::Brin => brin::put_row(ex, idx, rowid, &keys, true),
         _ => Err(not_here(idx)),
     }
@@ -104,7 +104,9 @@ pub fn update(ex: &mut Executor, idx: &IndexDesc, rowid: u64, old_row: &[Datum],
     let old = keys_of(ex, idx, old_row)?;
     let new = keys_of(ex, idx, new_row)?;
     match idx.method {
-        IndexMethod::Hash | IndexMethod::Gin | IndexMethod::Gist | IndexMethod::SpGist => entries::update(ex, idx, rowid, old.as_deref(), new.as_deref()),
+        IndexMethod::Hash | IndexMethod::Gin | IndexMethod::Gist | IndexMethod::SpGist => {
+            entries::update(ex, idx, rowid, old.as_deref().map(|k| (k, old_row)), new.as_deref().map(|k| (k, new_row)))
+        }
         IndexMethod::Brin => match new {
             Some(keys) => brin::put_row(ex, idx, rowid, &keys, false),
             None => brin::remove_row(ex, idx, rowid),
@@ -120,7 +122,7 @@ pub(crate) fn row_entries(ex: &mut Executor, idx: &IndexDesc, rowid: u64, row: &
         return Ok(vec![compared::entry(ex, idx, rowid, row, &keys)?]);
     }
     match idx.method {
-        IndexMethod::Hash | IndexMethod::Gin | IndexMethod::Gist | IndexMethod::SpGist => entries::row_entries(ex, idx, rowid, &keys),
+        IndexMethod::Hash | IndexMethod::Gin | IndexMethod::Gist | IndexMethod::SpGist => entries::row_entries(ex, idx, rowid, (&keys, row)),
         IndexMethod::Brin => Ok(brin::row_entry(ex, idx, rowid, &keys)?.into_iter().collect()),
         _ => Err(not_here(idx)),
     }
@@ -153,6 +155,13 @@ pub fn build(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<u64> 
         IndexMethod::Brin => brin::build(ex, td, idx),
         _ => Err(not_here(idx)),
     }
+}
+
+/// Every row a GiST or SP-GiST index has.
+pub fn everything(ex: &mut Executor, idx: &IndexDesc) -> Result<Bitmap> {
+    let with = search(ex, idx, &[Search { column: 0, test: SearchTest::Null(false) }])?;
+    let without = search(ex, idx, &[Search { column: 0, test: SearchTest::Null(true) }])?;
+    Ok(with.union(&without))
 }
 
 /// Rows that pass every condition. Without conditions the search is a planner error.

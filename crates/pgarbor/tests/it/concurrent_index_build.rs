@@ -237,6 +237,27 @@ fn a_rebuild_has_the_rows_written_meanwhile() {
     assert_eq!(e.message, "duplicate key value violates unique constraint \"z_b_key\"");
 }
 
+#[test]
+fn catalog_changes_of_other_sessions_do_not_stop_a_build() {
+    let db = Database::in_memory().expect("create");
+    let mut other = session(&db, "main");
+    execute(&mut other, "CREATE TABLE w (a int); INSERT INTO w SELECT generate_series(1, 300)");
+    for sql in [
+        "CREATE INDEX CONCURRENTLY w_a ON w (a)",
+        "REINDEX INDEX CONCURRENTLY w_a",
+        "REINDEX TABLE CONCURRENTLY w",
+    ] {
+        let built = beside(&db, sql, || {
+            for _ in 0..60 {
+                execute(&mut other, "CREATE TABLE passing (a int); DROP TABLE passing");
+            }
+        });
+        built.expect(sql);
+        assert_eq!(indexes(&mut other, "w"), ["w_a true true"], "{sql}");
+        assert_complete(&mut other, "w", "w_a", "a");
+    }
+}
+
 /// Integers that are equal when their absolute values are, which only the comparison function knows.
 const ABS_CLASS: &str = "CREATE FUNCTION abs_cmp(int, int) RETURNS int IMMUTABLE LANGUAGE sql AS \
                          'SELECT btint4cmp(abs($1), abs($2))'; \
