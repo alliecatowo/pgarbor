@@ -243,19 +243,19 @@ impl Planning<'_> {
         let mut disabled = below.disabled;
         let nothing = Cost { startup: 0.0, total: 0.0 };
         let (mut rows, mut groups_in_all, mut first_sorted) = (0.0, 0.0, true);
+        let mixed = way.rollups.iter().any(|(_, hashed)| !*hashed);
         for (at, (chain, hashed)) in way.rollups.iter().enumerate() {
             let groups: f64 = chain.groups.iter().sum();
             let width = chain.keys.len();
             let from = if at == 0 { below.cost } else { nothing };
             let step = if *hashed {
                 disabled += u32::from(!st.ctx.options.enable_hashagg);
-                from.hashed(self.input_rows, groups, width, self.work).spilled(
-                    self.input_rows,
-                    below.width,
-                    groups,
-                    self.a.aggrefs.len(),
-                    st.ctx.options.hash_mem,
-                )
+                let mut step = from.hashed(self.input_rows, groups, width, self.work);
+                // A MixedAggregate hands out its sorted groups as its input comes (PG costs AGG_MIXED so).
+                if at == 0 && mixed {
+                    step.startup = from.startup;
+                }
+                step.spilled(self.input_rows, below.width, groups, self.a.aggrefs.len(), st.ctx.options.hash_mem)
             } else if at == 0 || first_sorted {
                 from.grouped(self.input_rows, groups, width, self.work, !self.a.aggrefs.is_empty())
             } else {
