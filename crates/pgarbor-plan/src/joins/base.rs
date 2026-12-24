@@ -485,7 +485,7 @@ impl Search {
         };
         let Some(node) = node else { return Ok(()) };
         let checks = if needs.is_empty() { Vec::new() } else { self.checks(st, id, needs) };
-        if matches!(&node.kind, NodeKind::Result(r) if r.one_time_filter.as_ref().is_some_and(BoundExpr::is_false_const)) {
+        if returns_nothing(&node) {
             self.nothing(at, node);
             return Ok(());
         }
@@ -914,3 +914,14 @@ pub(crate) fn read(st: &mut PlannerState, plan: &LogicalPlan, s: &Scanned) -> Re
     st.wanted = Some(Wanted { keys: s.names.clone(), loops: s.loops, pick: Some(s.pick.clone()), ..Wanted::default() });
     crate::planner::plan_logical(st, &plan)
 }
+
+/// PG `is_dummy_rel`: a `Result` that never runs, also with set-returning functions computed over it.
+fn returns_nothing(node: &PlanNode) -> bool {
+    match &node.kind {
+        NodeKind::Result(r) => r.one_time_filter.as_ref().is_some_and(BoundExpr::is_false_const),
+        NodeKind::ProjectSet(p) => returns_nothing(&p.input),
+        NodeKind::Project(p) => returns_nothing(&p.input),
+        _ => false,
+    }
+}
+

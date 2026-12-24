@@ -612,6 +612,12 @@ pub fn btree_strategy(op: Oid) -> Option<i16> {
     builtin::ext_rows::AMOPS.iter().find(|r| r.7 == btree && r.6 == op && r.5 == b's').map(|r| r.4)
 }
 
+/// The built-in btree operator families that hold `op` as a search operator, each with its strategy there.
+pub fn btree_interpretations(op: Oid) -> impl Iterator<Item = (Oid, i16)> {
+    let btree = IndexMethod::Btree.am_oid();
+    builtin::ext_rows::AMOPS.iter().filter(move |r| r.7 == btree && r.6 == op && r.5 == b's').map(|r| (r.1, r.4))
+}
+
 /// The member of `strategy` that stands beside the built-in btree operator `op`: same family, same
 /// operand types (PG `get_opfamily_member`).
 pub fn btree_sibling(op: Oid, strategy: i16) -> Option<Oid> {

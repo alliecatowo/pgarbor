@@ -506,6 +506,8 @@ fn simplify_select_exprs(st: &mut PlannerState, sel: &BoundSelect) -> Result<Bou
 /// Leaf scan for range entry `rt_index` (1-based) of `sel.range_table`.
 pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index: u32, extras: &ScanExtras) -> Result<LogicalScan> {
     let entry = entry_at(entries, rt_index)?;
+    // Any policy at all, also one that is always true, bars what is not leakproof from the statistics.
+    let has_policies = entry.access.rls_wrapper;
     let secured;
     let (entry, policies) = match secured_table(entry, rt_index)? {
         Some((table, levels)) => {
@@ -568,6 +570,10 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
                 .iter()
                 .map(|c| if c.dropped { TypeId::of(0) } else { c.type_id })
                 .collect();
+            let reader = crate::relstats::StatReader { table: *oid, check_as: entry.access.check_as, secured: has_policies, root: None };
+            if !st.stat_readers.contains(&reader) {
+                st.stat_readers.push(reader);
+            }
             ScanSource::Table {
                 table: TableRef {
                     check_as: entry.access.check_as,
@@ -659,7 +665,7 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
     Ok(LogicalScan {
         rt_index,
         source,
-        quals: Vec::new(),
+        quals: without_rows(st, entry),
         with_rowid: is_table && extras.rowid.contains(&rt_index),
         system,
         reads: match extras.columns_known {
@@ -1488,4 +1494,10 @@ mod tests {
         }
         Ok(())
     }
+}
+
+/// `ONLY` on a partitioned table, which stores nothing itself, reads no row: a condition that says so.
+fn without_rows(st: &PlannerState, entry: &RangeEntry) -> Vec<BoundExpr> {
+    let RangeKind::Relation { oid, only: true, .. } = &entry.kind else { return Vec::new() };
+    if st.ctx.env.snapshot().is_partitioned(*oid) { vec![BoundExpr::bool_const(false)] } else { Vec::new() }
 }

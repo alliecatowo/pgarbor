@@ -439,8 +439,9 @@ fn join_ways(
     // Hash joins.
     if (nkeys > 0 && hashable(st, inner.keys)?) || (nkeys == 0 && join == JoinType::Full) {
         let (buckets, batches) = hash_table(i.rows, i.width, hash_mem);
-        let mut bucket = 1.0f64;
-        for key in inner.keys {
+        let keys: Vec<Option<&BoundExpr>> = inner.keys.iter().map(Some).collect();
+        let (mut bucket, joint) = join_size::joint_bucket(st, inner.plan.level, &keys, |rt| crate::narrow::scan_of(inner.plan, rt))?;
+        for (key, _) in inner.keys.iter().zip(joint).filter(|(_, joint)| !joint) {
             bucket = bucket.min(join_size::bucket_share(st, inner.plan, key, i.rows, buckets * batches)?);
         }
         let cost = hashed(o, i, pairs, nkeys, bucket, filter, hash_mem);

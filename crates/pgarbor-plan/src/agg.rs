@@ -810,7 +810,11 @@ fn group_sort_keys(groups: &[&BoundExpr], order: &[SortKeySpec]) -> Vec<SortKeyS
         order.iter().take_while(|k| k.using_op.is_none() && groups.contains(&&k.expr)).cloned().collect();
     for &g in groups {
         if !keys.iter().any(|k| k.expr == *g) {
-            keys.push(SortKeySpec { expr: g.clone(), descending: false, nulls_first: false, collation: 0, using_op: None });
+            // A grouping expression that `ORDER BY` names anywhere takes its direction (PG `addTargetToGroupList`).
+            let asked = order.iter().find(|k| k.using_op.is_none() && k.expr == *g);
+            keys.push(asked.cloned().unwrap_or_else(|| {
+                SortKeySpec { expr: g.clone(), descending: false, nulls_first: false, collation: 0, using_op: None }
+            }));
         }
     }
     keys
