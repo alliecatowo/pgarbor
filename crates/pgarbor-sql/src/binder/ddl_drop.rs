@@ -948,7 +948,10 @@ mod tests {
     #[test]
     fn drop_group_is_drop_role() -> Result<()> {
         let (_kv, env) = testing::bootstrapped()?;
-        let out = with_binder(&env, "drop group r", bind_drop)?;
+        // `DROP GROUP` is a spelling the parser front end rewrites, so the statement goes through it.
+        let parsed = crate::parser::parse("drop group r")?;
+        let statement = parsed[0].as_ast().expect("an AST statement").clone();
+        let out = with_binder(&env, "drop role r", |b, _| bind_drop(b, &statement))?;
         let BoundStatement::Drop(d) = out else { panic!("expected a Drop statement") };
         assert_eq!(d.kind, DropKind::Role);
         assert_eq!(d.targets, vec![DropTarget::simple("r")]);

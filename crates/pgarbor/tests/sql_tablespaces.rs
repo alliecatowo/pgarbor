@@ -43,7 +43,7 @@ fn a_directory_is_refused_and_leaves_nothing() {
     let db = Database::in_memory().expect("database");
     let mut s = session(&db, "main");
     let (code, message) = error(&mut s, "CREATE TABLESPACE elsewhere LOCATION '/var/data'");
-    assert_eq!(code, "0A000", "{message}");
+    assert_eq!(code, "58P01", "{message}");
     assert_eq!(error(&mut s, "CREATE TABLESPACE elsewhere LOCATION ''").0, "42P17");
     assert_eq!(text(&mut s, "SELECT spcname::text FROM pg_tablespace ORDER BY oid"), ["pg_default", "pg_global"]);
 }

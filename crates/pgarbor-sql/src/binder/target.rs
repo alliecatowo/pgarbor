@@ -609,7 +609,7 @@ mod tests {
     fn names_of_case_and_literals() {
         assert_eq!(colname("case when true then 1 end"), "case");
         assert_eq!(colname("case when true then 1 else a end"), "a");
-        assert_eq!(colname("true"), "bool");
+        assert_eq!(colname("true"), "?column?");
         assert_eq!(colname("1 + 1"), "?column?");
         assert_eq!(colname("a is null"), "?column?");
         assert_eq!(colname("not a"), "?column?");

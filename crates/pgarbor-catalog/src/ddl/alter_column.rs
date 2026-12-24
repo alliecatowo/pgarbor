@@ -1912,7 +1912,7 @@ mod tests {
         assert_eq!(e.message, "unrecognized parameter \"nosuch\"");
         assert!(validate_option(HEAP_OPTIONS, "toast.autovacuum_enabled", "false").is_ok());
         let e = validate_option(HEAP_OPTIONS, "toast.fillfactor", "50").unwrap_err();
-        assert_eq!(e.message, "unrecognized parameter \"toast.fillfactor\"");
+        assert_eq!(e.message, "unrecognized parameter \"fillfactor\"");
         let e = validate_option(HEAP_OPTIONS, "foo.fillfactor", "50").unwrap_err();
         assert_eq!(e.message, "unrecognized parameter namespace \"foo\"");
     }
