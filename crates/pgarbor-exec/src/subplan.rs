@@ -35,7 +35,7 @@
 use std::rc::Rc;
 
 use pgarbor_common::{PgError, Result};
-use pgarbor_sql::ir::{OpRef, SubLinkKind, SubPlanRef};
+use pgarbor_sql::ir::{BoundExpr, ExprKind, OpRef, SubLinkKind, SubPlanRef};
 use pgarbor_types::catalog_data::Volatility;
 use pgarbor_types::keycodec::{common_hash_type, encode_key_vec, KeyColumn};
 use pgarbor_types::logic::{and3, or3};
@@ -403,13 +403,30 @@ fn cached_rows(ex: &mut Executor, idx: usize, args: Vec<Datum>) -> Result<Rc<Vec
     Ok(rc)
 }
 
+/// The epochs of the parameter frames that `args` are read from.
+fn frames_read(ex: &Executor, args: &[BoundExpr]) -> Vec<u64> {
+    let mut frames = Vec::new();
+    for arg in args {
+        arg.any(&mut |e| {
+            if let ExprKind::OuterRef(o) = &e.kind {
+                let epochs = &ex.rt.outer_epochs;
+                frames.extend(epochs.len().checked_sub(o.levels_up as usize + 1).and_then(|i| epochs.get(i)));
+            }
+            false
+        });
+    }
+    frames
+}
+
 /// Hashed `x IN (subquery)` (module docs): the distinct encoded rows of the sub-plan, built once per
-/// execution.
-fn eval_hashed_any(ex: &mut Executor, idx: usize, args: Vec<Datum>, test: &[Datum], cols: &[KeyColumn]) -> Result<Datum> {
+/// execution, and again whenever the query that owns it is rescanned with its parameters (PG `chgParam`), whether or
+/// not their values are others: -0 is equal to 0, and a volatile sub-select gives other rows anyway.
+fn eval_hashed_any(ex: &mut Executor, sp: &SubPlanRef, args: Vec<Datum>, test: &[Datum], cols: &[KeyColumn]) -> Result<Datum> {
+    let idx = sp.plan_id as usize;
     let n = test.len();
-    // A table built from parameters of queries further out holds only as long as they do.
-    if !matches!(get_cache(ex, idx), Some(SubPlanCache::Hashed(rows)) if rows.args == args) {
-        let mut rows = HashedRows { args: args.clone(), ..HashedRows::default() };
+    let frames = frames_read(ex, &sp.args);
+    if !matches!(get_cache(ex, idx), Some(SubPlanCache::Hashed(rows)) if rows.frames == frames) {
+        let mut rows = HashedRows { frames, ..HashedRows::default() };
         drive_subplan(ex, idx, args, |ex, r| {
             let key = encode_row(ex, cols, &widened(cols, r.get(..n).unwrap_or_default()))?;
             if key.iter().any(Option::is_none) {
@@ -490,7 +507,7 @@ fn eval_quantified(
     // The hash table of an uncorrelated sub-plan is built once, volatile or not (`ExecHashSubPlan`).
     if sp.use_hash && !is_all && (once || !args.is_empty()) {
         let tested: Vec<TypeId> = match &test_expr.kind {
-            pgarbor_sql::ir::ExprKind::Row(row) if n > 1 => row.args.iter().map(|a| a.ty).collect(),
+            ExprKind::Row(row) if n > 1 => row.args.iter().map(|a| a.ty).collect(),
             _ if n > 1 => tys.clone(),
             _ => vec![test_expr.ty],
         };
@@ -502,12 +519,12 @@ fn eval_quantified(
             .zip(&sp.ops)
             .map(|(ty, op)| KeyColumn::asc(ty).collated(op.collation))
             .collect();
-        return eval_hashed_any(ex, idx, args, &test, &cols);
+        return eval_hashed_any(ex, sp, args, &test, &cols);
     }
 
     // The operators of a comparison across types take the tested value's type on the left.
     let lefts: Vec<TypeId> = match &test_expr.kind {
-        pgarbor_sql::ir::ExprKind::Row(row) if n > 1 => row.args.iter().map(|a| a.ty).collect(),
+        ExprKind::Row(row) if n > 1 => row.args.iter().map(|a| a.ty).collect(),
         // A row folded to one value: each column is compared as the type it is compared with.
         _ if n > 1 => tys.clone(),
         _ => vec![test_expr.ty],
@@ -547,7 +564,7 @@ mod tests {
 
     use pgarbor_common::SqlState;
     use pgarbor_plan::plan::OutCol;
-    use pgarbor_sql::ir::{BoundExpr, ExprKind};
+
     use pgarbor_types::context::IoConfig;
 
     use crate::context::{ExecContext, NoGuc, NoServices, SessionEnv};
