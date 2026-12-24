@@ -856,19 +856,23 @@ fn prop_list(key: &str, items: Vec<String>) -> Prop {
 /// A predicate is constant when it references no column, aggregate, window, sub-plan or parameter of a
 /// row (PG puts such quals on a Result as `One-Time Filter`).
 fn is_constant(e: &BoundExpr) -> bool {
-    !e.any(&mut |x: &BoundExpr| {
-        matches!(
+    !e.any(&mut |x: &BoundExpr| matches!(x.kind, ExprKind::OuterRef(_)) || is_of_this_level(x))
+}
+
+/// Whether `x` itself reads a row of its own query level, or runs a sub-select.
+fn is_of_this_level(x: &BoundExpr) -> bool {
+        match &x.kind {
+            ExprKind::Column(c) => c.levels_up == 0,
+            _ => matches!(
             x.kind,
-            ExprKind::Column(_)
-                | ExprKind::InputRef(_)
-                | ExprKind::OuterRef(_)
+            ExprKind::InputRef(_)
                 | ExprKind::Aggref(_)
                 | ExprKind::WindowFunc(_)
                 | ExprKind::SubPlan(_)
                 | ExprKind::SubLink(_)
                 | ExprKind::Grouping(_)
-        )
-    })
+            ),
+        }
 }
 
 /// Appends one `key: value` property whose value is `own AND pending...` (nothing when both are empty). Each pending
@@ -1549,7 +1553,11 @@ fn node_props(
         }
     }
     let pend_all = &pend.filters;
-    let (pend_const, pend_var): (Vec<_>, Vec<_>) = pend_all.iter().cloned().partition(|(e, _)| is_constant(e));
+    let (pend_const, pend_var): (Vec<_>, Vec<_>) = pend_all.iter().cloned().partition(|(e, _)| match &node.kind {
+        // PG: a pseudoconstant qual may read the levels above (they are parameters here), but nothing volatile.
+        NodeKind::Result(_) => !e.any(&mut |x: &BoundExpr| is_of_this_level(x)) && !crate::cte::expr_volatile(e),
+        _ => is_constant(e),
+    });
     let unique = match &node.kind {
         NodeKind::NestedLoop(n) => Some(n.inner_unique),
         NodeKind::HashJoin(n) => Some(n.inner_unique),
