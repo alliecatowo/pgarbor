@@ -270,7 +270,16 @@ fn level_events(ctx: &BindContext, chain: &ViewChain, i: usize, include_triggers
     };
     let auto = if updatable { UPDATE | INSERT | DELETE } else { DELETE };
     if i + 1 < chain.levels.len() {
-        events |= auto & level_events(ctx, chain, i + 1, include_triggers, mapped);
+        // The view underneath is asked about the columns that are updatable here (PG `include_cols`).
+        let inner = match mapped {
+            Some(mapped) => level_events(ctx, chain, i + 1, include_triggers, Some(mapped)),
+            None => {
+                let columns = level.col_map.iter().copied().filter(Option::is_some);
+                let none = level_events(ctx, chain, i + 1, include_triggers, Some(None));
+                columns.fold(none, |all, c| all | level_events(ctx, chain, i + 1, include_triggers, Some(c)))
+            }
+        };
+        events |= auto & inner;
     } else if chain.base.is_some() {
         events |= auto;
     }
