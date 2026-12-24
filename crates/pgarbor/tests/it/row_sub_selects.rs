@@ -39,3 +39,18 @@ fn a_parenthesized_sub_select_may_start_an_in_list() {
         assert_eq!(rows(&mut s, &query), vec![vec![Datum::Text(expected.into())]], "{query}");
     }
 }
+
+#[test]
+fn a_correlated_in_is_a_semijoin() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(
+        &mut s,
+        "CREATE TABLE o (a int, b int); INSERT INTO o VALUES (1, 1), (2, 1), (3, 3), (null, 1);
+         CREATE TABLE i (c int, d int); INSERT INTO i VALUES (1, 1), (1, 1), (2, 3), (3, 3), (null, 1)",
+    );
+    let query = "SELECT string_agg(a::text, ',' ORDER BY a) FROM o WHERE a IN (SELECT c FROM i WHERE i.d = o.b)";
+    assert_eq!(rows(&mut s, query), vec![vec![Datum::Text("1,3".into())]]);
+    let plan = rows(&mut s, &format!("EXPLAIN (COSTS OFF) {query}"));
+    assert!(plan.iter().all(|line| !matches!(line.as_slice(), [Datum::Text(text)] if text.contains("SubPlan"))), "{plan:?}");
+}
