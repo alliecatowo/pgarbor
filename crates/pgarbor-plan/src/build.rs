@@ -95,6 +95,11 @@ pub fn build_query(st: &mut PlannerState, q: &BoundQuery) -> Result<LogicalPlan>
         q
     } else {
         locked = row_marks::spread(st, q)?;
+        if let QueryBody::Select(sel) = &locked.body {
+            let level = st.current_level();
+            let marked = |rt: &u32| locked.locking.iter().any(|clause| clause.of.contains(rt));
+            st.copied_scans.extend(row_marks::ranges(&sel.from).into_iter().filter(|rt| !marked(rt)).map(|rt| (level, rt)));
+        }
         &locked
     };
     let pulled;

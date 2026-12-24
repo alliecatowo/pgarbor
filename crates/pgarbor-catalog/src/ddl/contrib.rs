@@ -267,6 +267,13 @@ pub(crate) static CONTROLS: &[Control] = &[
         ..NOTHING
     },
     Control {
+        name: "fuzzystrmatch",
+        versions: &["1.1", "1.2"],
+        comment: "determine similarities and distance between strings",
+        scripts: scripts::fuzzystrmatch::SCRIPTS,
+        ..NOTHING
+    },
+    Control {
         name: "hstore",
         versions: &["1.4", "1.5", "1.6", "1.7", "1.8"],
         comment: "data type for storing sets of (key, value) pairs",
