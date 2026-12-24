@@ -101,6 +101,11 @@ pub struct BaseTypeDef {
     pub typmod_in: Oid,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub typmod_out: Oid,
+    /// `typanalyze` and `typsubscript` (amendment pgarbor-catalog-base-type-support).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub analyze: Oid,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub subscript: Oid,
     pub len: i16,
     pub byval: bool,
     pub category: u8,

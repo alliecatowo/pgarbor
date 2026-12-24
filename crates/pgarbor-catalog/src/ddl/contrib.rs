@@ -1113,6 +1113,8 @@ impl<'a> CatalogTxn<'a> {
         let base = BaseTypeDef {
             typmod_in: 0,
             typmod_out: 0,
+            analyze: 0,
+            subscript: 0,
             input,
             output,
             receive,

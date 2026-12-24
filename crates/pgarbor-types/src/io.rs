@@ -108,7 +108,15 @@ fn info_for(ctx: &IoCtx, ty: TypeId) -> Result<(TypeInfo, TypeId)> {
     }
     let physical = builtin_with_input(info.input)
         .ok_or_else(|| PgError::internal(format!("type {} has unknown input function {}", ty.oid, info.input)))?;
-    Ok((info, TypeId::of(physical.oid)))
+    if (info.len, info.byval) != (physical.len, physical.byval) {
+        return Err(PgError::unimplemented(
+            "CAT-18",
+            format!("values of a base type whose layout differs from the values of its input function \"{}\"", info.input),
+        ));
+    }
+    // The input function reads the modifier when the type takes it from that function's own type.
+    let typmod = if ctx.env.typmod_like(ty.oid) == physical.oid { ty.typmod } else { -1 };
+    Ok((info, TypeId::new(physical.oid, typmod)))
 }
 
 /// The builtin base type, not an array, whose `typinput` is `input`.

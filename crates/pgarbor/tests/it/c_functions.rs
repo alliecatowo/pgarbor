@@ -106,16 +106,73 @@ fn a_type_over_native_input_and_output_takes_modifiers_and_refuses_bad_text_outr
     assert_eq!(e.message, "invalid input syntax for type widget: \"(1,2)\"");
 }
 
-/// A builtin input function reads the modifier, which a user type does not hand on yet.
+/// PG hands the modifier to the input function where a column or a row says it (COPY, record input), not for
+/// literals and casts. Every outcome is PostgreSQL 18.7's.
 #[test]
-fn a_type_over_a_builtin_input_takes_no_modifier_functions() {
+fn a_type_over_a_builtin_input_takes_its_modifier_functions() {
     let db = Database::in_memory().expect("create");
     let mut s = session(&db, "main");
-    execute(&mut s, "CREATE TYPE money2");
-    execute(&mut s, "CREATE FUNCTION money2_in(cstring) RETURNS money2 LANGUAGE internal STRICT IMMUTABLE AS 'numeric_in'");
-    execute(&mut s, "CREATE FUNCTION money2_out(money2) RETURNS cstring LANGUAGE internal STRICT IMMUTABLE AS 'numeric_out'");
-    let sql = "CREATE TYPE money2 (input = money2_in, output = money2_out, \
-               typmod_in = numerictypmodin, typmod_out = numerictypmodout)";
-    let e = s.simple_query(sql).expect_err(sql);
-    assert_eq!((e.sqlstate.code(), e.message.as_str()), ("0A000", "CREATE TYPE option typmod_in is not supported by PGArbor yet"));
+    for sql in [
+        "create type mv",
+        "create function mvin(cstring, oid, integer) returns mv language internal strict immutable as 'varcharin'",
+        "create function mvout(mv) returns cstring language internal strict immutable as 'varcharout'",
+        "create type mv (input = mvin, output = mvout)",
+        "alter type mv set (typmod_in = varchartypmodin, typmod_out = varchartypmodout)",
+        "create table w(v mv(3))",
+        "insert into w select 'abcdefg'",
+        "create domain mvd as mv",
+    ] {
+        execute(&mut s, sql);
+    }
+    for (sql, expected) in [
+        ("select 'abcdef'::mv(3)", "abcdef"),
+        ("select v, format_type(atttypid, atttypmod) from w, pg_attribute where attrelid = 'w'::regclass and attname = 'v'", "abcdefg|mv(3)"),
+        ("select '(abcdef)'::w", "22001 value too long for type character varying(3)"),
+        (
+            "select typinput::text, typoutput::text, typreceive::text, typmodin::text from pg_type where typname = 'mvd'",
+            "domain_in|mvout|domain_recv|-",
+        ),
+        ("alter type mv set (typmod_in = varcharin)", "42883 function varcharin(cstring[]) does not exist"),
+        (
+            "alter type mv set (subscript = array_subscript_handler)",
+            "42P17 user-defined types cannot use subscripting function array_subscript_handler",
+        ),
+    ] {
+        assert_eq!(crate::support::seen(&mut s, sql), expected, "{sql}");
+    }
+    execute(&mut s, "create type sh");
+    assert_eq!(
+        crate::support::seen(&mut s, "create table v(x sh(3))"),
+        "42601 type modifier cannot be specified for shell type \"sh\""
+    );
+}
+
+/// ELEMENT on a fixed-size type, and a definition whose layout is not that of its input function: both can
+/// be declared, as in PostgreSQL. What PGArbor cannot do with them is refused.
+#[cfg(feature = "regress-library")]
+#[test]
+fn element_types_and_mismatched_layouts_are_declared() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    for sql in [
+        "create type cb",
+        "create function int44in(cstring) returns cb as 'regress' language c strict immutable",
+        "create function int44out(cb) returns cstring as 'regress' language c strict immutable",
+        "create type cb (internallength = 16, input = int44in, output = int44out, element = int4)",
+        "create table c(b cb)",
+        "insert into c values ('1,2,3,4')",
+        "create type bt",
+        "create function bt_in(cstring) returns bt as 'boolin' language internal immutable strict",
+        "create function bt_out(bt) returns cstring as 'boolout' language internal immutable strict",
+        "create type bt (input = bt_in, output = bt_out)",
+    ] {
+        execute(&mut s, sql);
+    }
+    assert_eq!(
+        crate::support::seen(&mut s, "select typelem::regtype::text, typsubscript::text from pg_type where typname = 'cb'"),
+        "integer|raw_array_subscript_handler"
+    );
+    for sql in ["select b[0] from c", "update c set b[0] = 1", "select 't'::bt"] {
+        assert!(crate::support::seen(&mut s, sql).starts_with("0A000 "), "{sql}");
+    }
 }
