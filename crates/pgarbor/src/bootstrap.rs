@@ -40,7 +40,9 @@ use pgarbor_catalog::{Database as CatDatabase, Role as CatRole};
 use pgarbor_common::{BranchId, Oid, PgError, Result, Severity, SqlState};
 use pgarbor_core::session::random_bytes;
 use pgarbor_core::{SessionHandle, SessionRequest, TxnKind, TxnOptions};
+use pgarbor_core::txn::DatabaseSource;
 use pgarbor_exec::context::{GucAccess, ParameterRights};
+use pgarbor_exec::ddl_objects::{pristine_database, TEMPLATE1_DATABASE};
 use pgarbor_types::text::encoding::name_of;
 
 use crate::database::Database;
@@ -63,6 +65,20 @@ pub(crate) fn bootstrap_branch(db: &Database, branch: &BranchRef) -> Result<bool
     let created = persist::bootstrap(&mut txn.kv("BOOTSTRAP"))?;
     txn.commit()?;
     Ok(created)
+}
+
+/// Give `branch` an empty `template1`, which another connection may be doing at the same time.
+fn create_template1(db: &Database, branch: &BranchRef) -> Result<()> {
+    let engine = &db.inner.engine;
+    let handle = engine.attach_session(&SessionRequest { branch: branch.clone(), ..SessionRequest::embedded("") })?;
+    let mut txn = engine.begin(&handle, &TxnOptions { kind: TxnKind::Explicit, ..TxnOptions::default() })?;
+    txn.begin_statement()?;
+    let source = DatabaseSource::Fresh(pristine_database(TEMPLATE1_DATABASE)?);
+    let made = txn.create_database(TEMPLATE1_DATABASE, source).and_then(|()| txn.commit().map(|_| ()));
+    match made {
+        Err(e) if engine.branch_head(&engine.branches().get(branch)?.id, TEMPLATE1_DATABASE).is_err() => Err(e),
+        _ => Ok(()),
+    }
 }
 
 /// Build a connected session (module docs).
@@ -142,8 +158,14 @@ fn attach(db: &Database, branch: &BranchRef, mut opts: SessionOptions, login: Lo
             ))
         }
     };
-    // The compiled-in templates have no tree to connect to.
-    if database.oid != POSTGRES_DATABASE_OID && database.oid < pgarbor_common::FIRST_NORMAL_OID {
+    // Of the compiled-in templates only template1 takes connections: its tree is made by the first.
+    if database.oid == TEMPLATE1_DATABASE && !engine.is_read_only() && engine.branch_head(&branch_id, database.oid).is_err() {
+        create_template1(db, &BranchRef::id(branch_id)).map_err(fatal)?;
+    }
+    if database.oid != POSTGRES_DATABASE_OID
+        && database.oid < pgarbor_common::FIRST_NORMAL_OID
+        && engine.branch_head(&branch_id, database.oid).is_err()
+    {
         return Err(fatal_err(
             SqlState::FEATURE_NOT_SUPPORTED,
             format!("database \"{}\" is not supported: connecting to a built-in template database", database.name),

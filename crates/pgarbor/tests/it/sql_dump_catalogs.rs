@@ -78,3 +78,22 @@ fn rule_and_domain_texts_as_pg_dump_writes_them() {
         text(&["CHECK (((VALUE)[1] < (VALUE)[2]))"])
     );
 }
+
+#[test]
+fn template1_takes_connections_and_new_databases_copy_it() {
+    let db = Database::in_memory().expect("create");
+    let connect = |name: &str| {
+        let options = pgarbor::SessionOptions { database: name.to_string(), ..Default::default() };
+        db.session("main", options).expect("connect")
+    };
+    let mut t = connect("template1");
+    assert_eq!(rows(&mut t, "SELECT current_database()::text"), text(&["template1"]));
+    execute(&mut t, "CREATE TABLE seed (a text)");
+    execute(&mut t, "INSERT INTO seed VALUES ('x')");
+    drop(t);
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE DATABASE made");
+    execute(&mut s, "CREATE DATABASE bare TEMPLATE template0");
+    assert_eq!(rows(&mut connect("made"), "SELECT a FROM seed"), text(&["x"]));
+    assert_eq!(rows(&mut connect("bare"), "SELECT count(*)::text FROM pg_class WHERE relname = 'seed'"), text(&["0"]));
+}
