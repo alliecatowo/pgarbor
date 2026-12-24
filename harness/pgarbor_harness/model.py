@@ -37,8 +37,8 @@ Example expected file (abridged)::
       "case_id": "smoke.create-insert-select",
       "case_sha256": "9f2c...",
       "format": "pgarbor-expected/1",
-      "reference": {"fingerprint_sha256": "...", "image_digest": "sha256:7493...",
-                    "server_version": "18.6 (Debian 18.6-1.pgdg13+2)"},
+      "reference": {"fingerprint_sha256": "...", "image_digest": "sha256:ee42...",
+                    "server_version": "18.7 (Debian 18.7-1.pgdg13+5)"},
       "transcript": {
         "case_id": "smoke.create-insert-select", "endpoint": "reference",
         "setup": [],

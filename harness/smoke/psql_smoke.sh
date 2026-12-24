@@ -12,7 +12,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 PGARBOR_BIN="${PGARBOR_BIN:-${ROOT_DIR}/target/debug/pgarbor}"
 PSQL_BIN="${PSQL_BIN:-psql}"
-PINNED_PG_IMAGE="docker.io/library/postgres@sha256:74935e72241653ca55e0414067e6d8763aceb8a810eb51b452253ec3dcfc4336"
+PINNED_PG_IMAGE="docker.io/library/postgres@sha256:ee424c089b6914364967a22e5a14775073126c4ac9e6b4b2e377d48dfea46f4f"
 
 if ! command -v "${PGARBOR_BIN}" >/dev/null 2>&1; then
   echo "ERROR: pgarbor binary not found or not executable: ${PGARBOR_BIN}" >&2
@@ -24,7 +24,7 @@ if ! command -v "${PSQL_BIN}" >/dev/null 2>&1; then
   cat >&2 <<EOF
 ERROR: local psql client not found (PSQL_BIN=${PSQL_BIN}).
 Refusing to skip silently (fail-closed exit 2).
-Install postgresql-client locally or run disposable psql via the exact pinned PG 18.6 image:
+Install postgresql-client locally or run disposable psql via the exact pinned PG 18.7 image:
   docker run --rm -i --security-opt no-new-privileges --network host \\
     ${PINNED_PG_IMAGE} \\
     psql "postgres://postgres@127.0.0.1:<PORT>/postgres?sslmode=disable" -v ON_ERROR_STOP=1
