@@ -4,12 +4,14 @@
 //! below `freeze_limit` are. `relfrozenxid` is then the oldest id of a row that is not, else the
 //! oldest transaction running when VACUUM looked. `vacuum_freeze_table_age` only makes PostgreSQL
 //! read pages it would otherwise skip, which has no effect on either value here.
+use pgarbor_catalog::acl::RoleGraph;
 use pgarbor_common::xid_horizon::FIRST_NORMAL_XID;
 use pgarbor_common::{Oid, Result};
 use pgarbor_sql::ir::BoundVacuum;
 
 use crate::context::ExecContext;
 use crate::heap_space;
+use crate::utility::PG_MAINTAIN_ROLE;
 use crate::rowstore::HeapCursor;
 use crate::runtime::{Executor, Runtime};
 use crate::tabledesc::TableDesc;
@@ -69,8 +71,15 @@ pub(crate) fn finish(cx: &mut ExecContext, v: &BoundVacuum) -> Result<()> {
     let database: Oid = cx.se.env.database();
     let oldest = cx.txn.oldest_xid();
     let oldest_running = cx.txn.removable_before(false);
-    let whole = v.targets.is_empty() && !v.only_database_stats && freeze_min_age(cx, v) == 0;
+    let mut whole = v.targets.is_empty() && !v.only_database_stats && freeze_min_age(cx, v) == 0;
     let snap = cx.se.env.snapshot();
+    // The catalogs are frozen only by a role that may vacuum all of them, the shared ones included
+    // (PG `vacuum_is_permitted_for_relation`).
+    if whole {
+        let graph = RoleGraph::build(snap, database)?;
+        let user = cx.se.env.current_user();
+        whole = graph.is_superuser(user) || graph.has_privs_of_role(user, PG_MAINTAIN_ROLE)?;
+    }
     let before = (snap.catalog_relfrozenxid(database, oldest), snap.datfrozenxid(database, oldest));
     let catalogs = if whole { oldest_running.max(before.0) } else { before.0 };
     let all = snap.oldest_relfrozenxid(catalogs, oldest).max(before.1);

@@ -129,3 +129,18 @@ fn new_storage_is_frozen_up_to_the_oldest_running_transaction() {
     execute(&mut a, "COMMIT");
     assert_eq!(number(&mut b, "SELECT xmin::text FROM c"), older);
 }
+
+/// A role that may not vacuum the catalogs leaves them, and with them `datfrozenxid`, where they were.
+#[test]
+fn vacuum_freeze_of_a_role_without_rights_leaves_the_catalogs() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t (a int)");
+    execute(&mut s, "CREATE ROLE bob");
+    let catalog = "SELECT relfrozenxid::text FROM pg_class WHERE relname = 'pg_class'";
+    let before = (value(&mut s, catalog), value(&mut s, DATFROZEN));
+    execute(&mut s, "SET ROLE bob");
+    execute(&mut s, "VACUUM FREEZE");
+    execute(&mut s, "RESET ROLE");
+    assert_eq!((value(&mut s, catalog), value(&mut s, DATFROZEN)), before);
+}
