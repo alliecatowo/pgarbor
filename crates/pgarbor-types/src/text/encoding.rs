@@ -73,13 +73,7 @@ fn hex_bytes(bytes: &[u8]) -> String {
 
 fn invalid_sequence(encoding: i32, rest: &[u8]) -> PgError {
     // The reported bytes are those of the character the lead byte announces.
-    let announced = match rest.first() {
-        Some(b) if encoding == UTF8 && b & 0xe0 == 0xc0 => 2,
-        Some(b) if encoding == UTF8 && b & 0xf0 == 0xe0 => 3,
-        Some(b) if encoding == UTF8 && b & 0xf8 == 0xf0 => 4,
-        Some(_) if encoding_mb::is_multibyte(encoding) => encoding_mb::mblen(encoding, rest),
-        _ => 1,
-    };
+    let announced = announced_length(encoding, rest);
     PgError::new(
         SqlState::CHARACTER_NOT_IN_REPERTOIRE,
         format!(
@@ -300,6 +294,61 @@ fn verify(bytes: &[u8], encoding: i32) -> Result<usize> {
         return Ok(bytes.len());
     }
     Err(multibyte_unsupported(encoding))
+}
+
+/// Convert as far as the input is good, which is what a conversion function reports when it may not fail:
+/// the bytes consumed, their conversion and the error that stopped it. `Err` when there is no conversion.
+pub fn convert_prefix(bytes: &[u8], from: i32, to: i32) -> Result<(usize, Vec<u8>, Option<PgError>)> {
+    transcode(&[], from, to)?;
+    // The encoding whose characters the input holds.
+    let source = if from == SQL_ASCII { to } else { from };
+    let (mut at, mut out) = (0, Vec::new());
+    while let Some(&lead) = bytes.get(at) {
+        let length = match lead {
+            0..=0x7f => 1,
+            0xc0..=0xdf if source == UTF8 => 2,
+            0xe0..=0xef if source == UTF8 => 3,
+            0xf0..=0xf7 if source == UTF8 => 4,
+            _ if encoding_mb::is_multibyte(source) => encoding_mb::mblen(source, &bytes[at..]),
+            _ => 1,
+        };
+        let end = bytes.len().min(at + length.max(1));
+        let one = &bytes[at..end];
+        match verify(one, from).and_then(|_| transcode(one, from, to)) {
+            Ok(converted) => out.extend_from_slice(&converted),
+            // Only bad input stops a conversion; a table that is missing here is no result.
+            Err(e) if matches!(e.sqlstate, SqlState::CHARACTER_NOT_IN_REPERTOIRE | SqlState::UNTRANSLATABLE_CHARACTER) => {
+                return Ok((at, out, Some(e)))
+            }
+            Err(e) => return Err(e),
+        }
+        at = end;
+    }
+    Ok((at, out, None))
+}
+
+/// PG `pg_encoding_mblen`: the length the first character announces.
+pub fn announced_length(encoding: i32, bytes: &[u8]) -> usize {
+    match bytes.first() {
+        Some(b) if encoding == UTF8 && b & 0xe0 == 0xc0 => 2,
+        Some(b) if encoding == UTF8 && b & 0xf0 == 0xe0 => 3,
+        Some(b) if encoding == UTF8 && b & 0xf8 == 0xf0 => 4,
+        Some(_) if encoding_mb::is_multibyte(encoding) => encoding_mb::mblen(encoding, bytes),
+        _ => 1,
+    }
+}
+
+/// The error for a character that `bytes` does not hold whole.
+pub fn invalid_character(encoding: i32, bytes: &[u8]) -> PgError {
+    invalid_sequence(encoding, bytes)
+}
+
+/// PG `pg_verify_mbstr` with `noError`: whether the bytes are good, and how many are before the first bad one.
+pub fn valid_prefix(encoding: i32, bytes: &[u8]) -> usize {
+    match convert_prefix(bytes, encoding, encoding) {
+        Ok((good, _, _)) => good,
+        Err(_) => 0,
+    }
 }
 
 /// Convert bytes already verified as `from` into `to`.

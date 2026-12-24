@@ -55,6 +55,7 @@ pub mod index_am;
 pub mod invalidation;
 pub mod large_object;
 pub mod model;
+pub mod native;
 pub mod naming;
 pub mod ownership;
 pub mod partition;

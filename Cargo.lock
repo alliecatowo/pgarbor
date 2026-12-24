@@ -756,6 +756,7 @@ dependencies = [
  "pgarbor-exec",
  "pgarbor-fault",
  "pgarbor-plan",
+ "pgarbor-regress",
  "pgarbor-sql",
  "pgarbor-storage",
  "pgarbor-types",
@@ -877,6 +878,16 @@ dependencies = [
  "pgarbor-catalog",
  "pgarbor-common",
  "pgarbor-sql",
+ "pgarbor-types",
+]
+
+[[package]]
+name = "pgarbor-regress"
+version = "0.1.0"
+dependencies = [
+ "pgarbor-catalog",
+ "pgarbor-common",
+ "pgarbor-exec",
  "pgarbor-types",
 ]
 

@@ -412,7 +412,9 @@ fn user_proc_row(env: &CatalogEnv, schema: &'static SystemRel, f: &Function) -> 
         Some(e) => d::text(&env.list_stored(TextOwner::Routine(f), e)),
         None => Datum::Null,
     };
-    let module = (f.language == builtin::LANG_C).then(|| crate::ddl::contrib::module_of(&f.body)).flatten();
+    let module = f.probin.clone().or_else(|| {
+        (f.language == builtin::LANG_C).then(|| crate::ddl::contrib::module_of(&f.body)).flatten()
+    });
     let mut b = RowBuilder::new(schema);
     b.set("oid", d::oid(f.oid))
         .set("proname", d::name(&f.name))
@@ -559,6 +561,7 @@ mod tests {
 
     fn user_fn(oid: Oid, name: &str, args: Vec<FuncArg>) -> Function {
         Function {
+            probin: None,
             oid,
             name: name.to_string(),
             namespace: 2200,

@@ -1,0 +1,17 @@
+[package]
+name = "pgarbor-regress"
+description = "PostgreSQL's C test library (src/test/regress/regress.c) in Rust, for its regression suite"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+pgarbor-common = { workspace = true }
+pgarbor-types = { workspace = true }
+pgarbor-catalog = { workspace = true }
+pgarbor-exec = { workspace = true }
+
+[lints]
+workspace = true
