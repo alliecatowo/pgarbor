@@ -1,11 +1,11 @@
 {
   "case_id": "cmd-alter-materialized-view.multi-action-atomic",
-  "case_sha256": "98f2958e9c26c1e9bf6bbabcb93c95d0a2314e8a03e8590a1fcbbe921783f60b",
+  "case_sha256": "22704dffcfa3451879b6fd12b25fafb090682b05bd7e172a6a304320f6969fe9",
   "format": "pgarbor-expected/1",
   "reference": {
-    "fingerprint_sha256": "a5e824bf315f4edbd08adcbfb5b67a1baab6ee2362116cafd8ae9536187ecaf2",
-    "image_digest": "sha256:74935e72241653ca55e0414067e6d8763aceb8a810eb51b452253ec3dcfc4336",
-    "server_version": "18.6 (Debian 18.6-1.pgdg13+2)"
+    "fingerprint_sha256": "82a9a7e194943a12cfaa7f6ee9cd7b14f94708926ebc2a1ff02c75f6b68e7f0e",
+    "image_digest": "sha256:ee424c089b6914364967a22e5a14775073126c4ac9e6b4b2e377d48dfea46f4f",
+    "server_version": "18.7 (Debian 18.7-1.pgdg13+5)"
   },
   "transcript": {
     "case_id": "cmd-alter-materialized-view.multi-action-atomic",
@@ -240,10 +240,10 @@
           {
             "columns": [
               {
-                "column_attnum": 23,
+                "column_attnum": 0,
                 "format": 0,
                 "name": "attoptions",
-                "table_oid": 1249,
+                "table_oid": 0,
                 "type_oid": 1009,
                 "typmod": -1
               }
@@ -254,7 +254,7 @@
             "param_type_oids": null,
             "rows": [
               [
-                "{n_distinct=7}"
+                "{pg_attver=N,n_distinct=7}"
               ]
             ]
           }

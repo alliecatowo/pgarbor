@@ -1,4 +1,5 @@
-# ALTER COLUMN SET/RESET (attribute_option): n_distinct is accepted, unknown options are rejected, RESET clears them.
+# ALTER COLUMN SET/RESET (attribute_option): n_distinct is accepted, unknown options are rejected, RESET clears the named one.
+# pg_attver is a WAL position, another one in every run: only its digits are replaced by N.
 id: cmd-alter-materialized-view.attribute-options-n-distinct
 title: "ALTER COLUMN SET and RESET attribute options on a materialized view column"
 family: cmd-alter-materialized-view
@@ -18,7 +19,8 @@ steps:
       ALTER MATERIALIZED VIEW amv_ao_mv ALTER COLUMN tag SET (n_distinct = 5)
     expect: ok
   - sql: |
-      SELECT attoptions FROM pg_attribute WHERE attrelid = 'amv_ao_mv'::regclass AND attname = 'tag'
+      SELECT regexp_replace(attoptions::text, '([{,]pg_attver=)[0-9]+([,}])', '\1N\2')::text[] AS attoptions
+        FROM pg_attribute WHERE attrelid = 'amv_ao_mv'::regclass AND attname = 'tag'
     expect: rows
     order: ordered
   - sql: |
@@ -30,6 +32,7 @@ steps:
       ALTER MATERIALIZED VIEW amv_ao_mv ALTER COLUMN tag RESET (n_distinct)
     expect: ok
   - sql: |
-      SELECT attoptions IS NULL AS no_options FROM pg_attribute WHERE attrelid = 'amv_ao_mv'::regclass AND attname = 'tag'
+      SELECT regexp_replace(attoptions::text, '([{,]pg_attver=)[0-9]+([,}])', '\1N\2')::text[] AS attoptions
+        FROM pg_attribute WHERE attrelid = 'amv_ao_mv'::regclass AND attname = 'tag'
     expect: rows
     order: ordered
