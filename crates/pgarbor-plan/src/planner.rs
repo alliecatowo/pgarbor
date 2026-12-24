@@ -221,7 +221,11 @@ pub(crate) fn project_paths(st: &mut PlannerState, lp: &LogicalPlan, p: &Logical
             costed.push(e.clone());
         }
     }
-    let target = Rc::new(Target { costed, exprs: p.exprs.clone(), has_srf: p.has_srf, vars: lp.vars.clone(), out: lp.out.clone() });
+    // A Sort, Unique or set operation computes nothing, so what is computed above one takes a Result node,
+    // which hands every row on once more (PG `create_projection_path`).
+    let sorted = matches!(p.input.node, LogicalNode::Sort(_) | LogicalNode::Distinct(_) | LogicalNode::SetOp(_));
+    let fresh = sorted && !p.has_srf && p.exprs.iter().any(|e| !p.input.vars.contains(e));
+    let target = Rc::new(Target { fresh, costed, exprs: p.exprs.clone(), has_srf: p.has_srf, vars: lp.vars.clone(), out: lp.out.clone() });
     let width = f64::from(cost::output_width(&lp.out));
     input.map(|path| {
         let mut parts = Vec::with_capacity(path.parts.len());
@@ -249,7 +253,8 @@ fn project(st: &PlannerState, path: &Path, target: &Rc<Target>) -> Path {
     let (rows, added) = if target.has_srf {
         crate::srf_cost::set_projection(st, &target.costed, path.rows)
     } else {
-        (path.rows, cost::projection_cost(st, &target.costed, path.rows))
+        let handed = if target.fresh { cost::CPU_TUPLE_COST * path.rows } else { 0.0 };
+        (path.rows, handed + cost::projection_cost(st, &target.costed, path.rows))
     };
     let cost = Cost { total: path.cost.total + added, ..path.cost };
     let target = Rc::clone(target);
@@ -269,6 +274,8 @@ fn project(st: &PlannerState, path: &Path, target: &Rc<Target>) -> Path {
 }
 
 struct Target {
+    /// The list takes a node of its own.
+    fresh: bool,
     exprs: Vec<BoundExpr>,
     /// The expressions with their sub-links planned, which is what a row of them costs.
     costed: Vec<BoundExpr>,
