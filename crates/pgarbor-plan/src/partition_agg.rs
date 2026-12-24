@@ -159,12 +159,14 @@ fn full(st: &mut PlannerState, mut node: PlanNode, tree: &PartNode) -> Result<Pl
     // Nor is it pruned when the query runs (PG prunes only the Append of a table or join).
     append.rels.clear();
     append.prune = None;
-    append.merge = merge;
+    // The input of the aggregates may be sorted further, for an aggregate with ORDER BY or DISTINCT. Their results
+    // have only the grouping keys to be merged by.
+    append.merge = merge.iter().take_while(|k| aggregate.group_keys.contains(&k.expr)).cloned().collect();
     let share = 1.0 / append.children.len().max(1) as f64;
     aggregate.expected_groups.iter_mut().for_each(|g| *g = (*g * share).max(1.0));
     let mut children = std::mem::take(&mut append.children);
     let mut ests = Vec::with_capacity(children.len());
-    let shell = Template { aggregate, sort, node: node.clone_without_children(NodeKind::Append(AppendNode::default())), share, merge: append.merge.clone() };
+    let shell = Template { aggregate, sort, node: node.clone_without_children(NodeKind::Append(AppendNode::default())), share, merge };
     if tree.parts.iter().any(|p| !p.parts.is_empty() && !p.all_covered(&shell.aggregate.group_keys)) {
         for part in &tree.parts {
             shell.part(st, part, &mut children, &mut append.children, &mut ests)?;

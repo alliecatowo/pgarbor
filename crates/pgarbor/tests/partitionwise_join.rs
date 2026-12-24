@@ -121,3 +121,38 @@ fn partitions_with_other_bounds_are_matched() {
     assert_eq!(plan, want.map(Datum::text));
     assert_eq!(rows(&mut s, query), vec![vec![Datum::Int8(600)]]);
 }
+
+/// The input of each partition is sorted for the aggregate's own order too, while the partitions' groups are merged
+/// by the grouping key alone. The plan is PostgreSQL 18.6's.
+#[test]
+fn sorted_groups_with_ordered_aggregates_are_merged_by_the_group_key() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE g (a int, b int) PARTITION BY LIST (a);
+        CREATE TABLE g1 PARTITION OF g FOR VALUES IN (1, 3);
+        CREATE TABLE g2 PARTITION OF g FOR VALUES IN (2, 4);
+        INSERT INTO g SELECT i % 4 + 1, i % 3 FROM generate_series(0, 999) i;
+        ANALYZE g;
+        SET enable_partitionwise_aggregate = on;
+        SET max_parallel_workers_per_gather = 0");
+    let query = "SELECT a, string_agg(b::text, '' ORDER BY b DESC) FROM g GROUP BY a ORDER BY a";
+    let plan: Vec<Datum> = rows(&mut s, &format!("EXPLAIN (COSTS OFF) {query}")).into_iter().flatten().collect();
+    let want = [
+        "Merge Append",
+        "  Sort Key: g.a",
+        "  ->  GroupAggregate",
+        "        Group Key: g.a",
+        "        ->  Sort",
+        "              Sort Key: g.a, g.b DESC",
+        "              ->  Seq Scan on g1 g",
+        "  ->  GroupAggregate",
+        "        Group Key: g_1.a",
+        "        ->  Sort",
+        "              Sort Key: g_1.a, g_1.b DESC",
+        "              ->  Seq Scan on g2 g_1",
+    ];
+    assert_eq!(plan, want.map(Datum::text));
+    let found = rows(&mut s, query);
+    let keys: Vec<&Datum> = found.iter().map(|row| &row[0]).collect();
+    assert_eq!(keys, [&Datum::Int4(1), &Datum::Int4(2), &Datum::Int4(3), &Datum::Int4(4)]);
+}
