@@ -582,7 +582,7 @@ fn finish_query(b: &mut Binder, i: usize, name: &str, bq: BoundQuery, recursive:
         in_progress: false,
         no_returning: false,
         ref_count: 0,
-        record_fields: super::record_fields::of_outputs(b, &bq),
+        record_fields: super::record_fields::of_outputs(b, &shared),
         body: Some(shared.clone()),
     };
     publish(b, i, entry)?;

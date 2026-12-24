@@ -74,6 +74,8 @@ pub struct ActivityRow {
     pub datid: Oid,
     pub datname: String,
     pub pid: i32,
+    /// `ProcNumber` (`pg_stat_get_backend_idset`).
+    pub number: i32,
     pub leader_pid: Option<i32>,
     pub usesysid: Oid,
     pub usename: String,

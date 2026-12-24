@@ -53,13 +53,13 @@ const TEMP_ITEM: &str = "pg_temp";
 
 /// One parsed search_path element.
 // CONTRACT
-/// First OID of the range reserved for per-session temporary namespaces. The namespace of backend
-/// `pid` has a fixed OID, so names resolve to it before the first temporary object creates it.
+/// First OID of the range reserved for per-session temporary namespaces. The namespace of session
+/// number `n` has a fixed OID, so names resolve to it before the first temporary object creates it.
 pub const TEMP_NAMESPACE_BASE: Oid = 0x8000_0000;
 
-/// OID of the temporary namespace of the backend `pid`.
-pub fn temp_namespace_oid(pid: i32) -> Oid {
-    TEMP_NAMESPACE_BASE.wrapping_add(pid.unsigned_abs())
+/// OID of the temporary namespace of the session with `ProcNumber` `number`.
+pub fn temp_namespace_oid(number: i32) -> Oid {
+    TEMP_NAMESPACE_BASE.wrapping_add(number.unsigned_abs())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
