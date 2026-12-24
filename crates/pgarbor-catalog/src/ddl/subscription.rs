@@ -210,29 +210,70 @@ fn create_options(defs: &[DefItem]) -> Result<Options> {
     Ok(o)
 }
 
+/// Every keyword of libpq 18's connection options (`PQconninfoOptions`).
+const LIBPQ_KEYWORDS: &[&str] = &[
+    "service", "user", "password", "passfile", "channel_binding", "connect_timeout", "dbname", "host", "hostaddr",
+    "port", "client_encoding", "options", "application_name", "fallback_application_name", "keepalives",
+    "keepalives_idle", "keepalives_interval", "keepalives_count", "tcp_user_timeout", "sslmode", "sslnegotiation",
+    "sslcompression", "sslcert", "sslkey", "sslcertmode", "sslpassword", "sslrootcert", "sslcrl", "sslcrldir",
+    "sslsni", "requirepeer", "require_auth", "min_protocol_version", "max_protocol_version",
+    "ssl_min_protocol_version", "ssl_max_protocol_version", "gssencmode", "krbsrvname", "gsslib", "gssdelegation",
+    "replication", "target_session_attrs", "load_balance_hosts", "scram_client_key", "scram_server_key",
+    "oauth_issuer", "oauth_client_id", "oauth_client_secret", "oauth_scope", "sslkeylogfile",
+];
+
+/// The keywords `libpqsrv_is_valid_proxy_option` accepts (`backend/libpq/be-fe-helpers.c`). Not in it:
+/// `sslkeylogfile` (it writes to arbitrary files) and the `oauth_*` options.
+const PROXY_SAFE_KEYWORDS: &[&str] = &[
+    "application_name", "channel_binding", "client_encoding", "connect_timeout", "dbname",
+    "fallback_application_name", "gssdelegation", "gssencmode", "gsslib", "host", "hostaddr", "keepalives",
+    "keepalives_count", "keepalives_idle", "keepalives_interval", "krbsrvname", "load_balance_hosts",
+    "max_protocol_version", "min_protocol_version", "options", "passfile", "password", "port", "replication",
+    "require_auth", "requirepeer", "scram_client_key", "scram_server_key", "service", "ssl_max_protocol_version",
+    "ssl_min_protocol_version", "sslcert", "sslcertmode", "sslcompression", "sslcrl", "sslcrldir", "sslkey",
+    "sslmode", "sslnegotiation", "sslpassword", "sslrootcert", "sslsni", "target_session_attrs",
+    "tcp_user_timeout", "user",
+];
+
+/// What libpq's `PQconninfoParse` finds in a connection string: the `port`, whether a password is given,
+/// and every keyword that is given (in order).
+struct ConnInfo {
+    port: Option<String>,
+    password: bool,
+    keywords: Vec<String>,
+}
+
 /// The settings of a libpq connection string (`PQconninfoParse`), checked as
 /// `walrcv_check_conninfo` checks them. Returns the `port` and whether a password is given.
 fn check_conninfo(conninfo: &str) -> Result<(Option<String>, bool)> {
-    const KNOWN: &[&str] = &[
-        "host", "hostaddr", "port", "dbname", "user", "password", "passfile", "connect_timeout", "client_encoding",
-        "options", "application_name", "fallback_application_name", "keepalives", "keepalives_idle",
-        "keepalives_interval", "keepalives_count", "tcp_user_timeout", "sslmode", "sslnegotiation", "sslcompression",
-        "sslcert", "sslkey", "sslpassword", "sslcertmode", "sslrootcert", "sslcrl", "sslcrldir", "sslsni",
-        "requirepeer", "require_auth", "channel_binding", "ssl_min_protocol_version", "ssl_max_protocol_version",
-        "gssencmode", "krbsrvname", "gsslib", "gssdelegation", "replication", "target_session_attrs",
-        "load_balance_hosts", "service",
-    ];
+    let info = parse_conninfo(conninfo)?;
+    Ok((info.port, info.password))
+}
+
+/// `PQconninfoParse`: a `key=value` string or a URI. Every keyword must be one libpq 18 knows.
+fn parse_conninfo(conninfo: &str) -> Result<ConnInfo> {
     // libpq ends its messages with a newline, which PG passes on.
     let bad = |msg: String| PgError::new(SqlState::SYNTAX_ERROR, format!("invalid connection string syntax: {msg}\n"));
     if conninfo.starts_with("postgresql://") || conninfo.starts_with("postgres://") {
-        return Ok((None, conninfo.contains('@') && conninfo.split('@').next().is_some_and(|s| s.matches(':').count() > 1)));
+        // The query parameters of a URI are keywords too; the authority and path are the safe ones.
+        let query = conninfo.split_once('?').map_or("", |(_, q)| q);
+        let mut keywords = Vec::new();
+        for pair in query.split('&').filter(|p| !p.is_empty()) {
+            let key = pair.split('=').next().unwrap_or_default();
+            if !LIBPQ_KEYWORDS.contains(&key) {
+                return Err(bad(format!("invalid URI query parameter: \"{key}\"")));
+            }
+            keywords.push(key.to_string());
+        }
+        let password = conninfo.contains('@') && conninfo.split('@').next().is_some_and(|s| s.matches(':').count() > 1);
+        return Ok(ConnInfo { port: None, password, keywords });
     }
     let mut chars = conninfo.chars().peekable();
-    let (mut port, mut password) = (None, false);
+    let mut info = ConnInfo { port: None, password: false, keywords: Vec::new() };
     loop {
         while chars.next_if(|c| c.is_ascii_whitespace()).is_some() {}
         if chars.peek().is_none() {
-            return Ok((port, password));
+            return Ok(info);
         }
         let mut key = String::new();
         while let Some(c) = chars.next_if(|c| *c != '=' && !c.is_ascii_whitespace()) {
@@ -255,14 +296,37 @@ fn check_conninfo(conninfo: &str) -> Result<(Option<String>, bool)> {
                 Some(c) => value.push(c),
             }
         }
-        if !KNOWN.contains(&key.as_str()) {
+        if !LIBPQ_KEYWORDS.contains(&key.as_str()) {
             return Err(bad(format!("invalid connection option \"{key}\"")));
         }
-        password |= key == "password" && !value.is_empty();
+        info.password |= key == "password" && !value.is_empty();
         if key == "port" {
-            port = Some(value);
+            info.port = Some(value);
+        }
+        info.keywords.push(key);
+    }
+}
+
+/// `libpqsrv_check_proxy_conninfo`: a connection that a subscription makes may set only the libpq options
+/// that are safe for an unprivileged role. `libpqrcv_connect` checks this before libpq connects, so it runs
+/// before any other error of the connection. Returns the `port` of the string.
+fn check_proxy_conninfo(conninfo: &str) -> Result<Option<String>> {
+    let info = parse_conninfo(conninfo)?;
+    for key in &info.keywords {
+        if !PROXY_SAFE_KEYWORDS.contains(&key.as_str()) {
+            return Err(PgError::new(
+                SqlState::INSUFFICIENT_PRIVILEGE,
+                format!("permission denied to set connection option \"{key}\""),
+            ));
         }
     }
+    Ok(info.port)
+}
+
+/// A connection to the publisher: the checks that come before libpq connects. PGArbor cannot connect.
+fn connect_publisher(conninfo: &str) -> Result<()> {
+    check_proxy_conninfo(conninfo)?;
+    Err(unreachable_publisher())
 }
 
 fn require_password(needed: bool, given: bool) -> Result<()> {
@@ -386,6 +450,7 @@ impl CatalogTxn<'_> {
         require_password(password_required && !superuser, password)?;
         let connect = o.connect.unwrap_or(true);
         if connect {
+            check_proxy_conninfo(conninfo)?;
             if let Some(port) = port.filter(|p| !p.parse::<u16>().is_ok_and(|n| n > 0)) {
                 return Err(PgError::new(
                     SqlState::CONNECTION_FAILURE,
@@ -490,7 +555,7 @@ impl CatalogTxn<'_> {
                 // PG changes the slot on the publisher too (`walrcv_alter_slot`), so the change is refused before it
                 // is stored: a catalog that said `failover` while the publisher's slot did not would be wrong.
                 if o.two_phase.is_some() || o.failover.is_some() {
-                    return Err(unreachable_publisher());
+                    return connect_publisher(&sub.conninfo);
                 }
                 sub.binary = o.binary.unwrap_or(sub.binary);
                 sub.streaming = o.streaming.unwrap_or(sub.streaming);
@@ -564,7 +629,7 @@ impl CatalogTxn<'_> {
                         )
                         .with_hint(format!("Use ALTER SUBSCRIPTION ... {form} WITH (refresh = false).").replace("... ...", "...")));
                     }
-                    return Err(unreachable_publisher());
+                    return connect_publisher(&sub.conninfo);
                 }
             }
             AlterSubscription::Refresh { options } => {
@@ -575,7 +640,7 @@ impl CatalogTxn<'_> {
                     ));
                 }
                 parse_options(options, &["copy_data"])?;
-                return Err(unreachable_publisher());
+                return connect_publisher(&sub.conninfo);
             }
             AlterSubscription::Skip(defs) => {
                 let o = parse_options(defs, &["lsn"])?;
@@ -619,7 +684,7 @@ impl CatalogTxn<'_> {
         }
         let sub = self.owned_subscription(name)?;
         if sub.slot_name.is_some() {
-            return Err(unreachable_publisher());
+            return connect_publisher(&sub.conninfo);
         }
         self.drop_objects(&[ObjectAddress::new(ObjClass::Subscription, sub.oid)], DropBehavior::Restrict)
     }
@@ -641,6 +706,20 @@ mod tests {
         assert_eq!(e.message, "invalid connection string syntax: missing \"=\" after \"testconn\" in connection info string\n");
         assert!(check_conninfo("dbname=db i_dont_exist=x").is_err());
         assert_eq!(check_conninfo("port=-1 password='a b'").unwrap(), (Some("-1".into()), true));
+    }
+
+    #[test]
+    fn libpq_18_options_parse_and_only_the_safe_ones_may_connect() {
+        // PG `PQconninfoOptions` knows these, so the string is valid; `sslkeylogfile` is not proxy-safe.
+        assert!(check_conninfo("dbname=db sslkeylogfile=./log oauth_client_id=abcd").is_ok());
+        let e = check_proxy_conninfo("password=foo sslkeylogfile=./noexist/log").unwrap_err();
+        assert_eq!(e.message, "permission denied to set connection option \"sslkeylogfile\"");
+        assert_eq!(e.sqlstate, SqlState::INSUFFICIENT_PRIVILEGE);
+        let e = check_proxy_conninfo("password=foo oauth_client_id=abcd").unwrap_err();
+        assert_eq!(e.message, "permission denied to set connection option \"oauth_client_id\"");
+        assert!(check_proxy_conninfo("host=h port=5432 sslmode=require").is_ok());
+        assert!(check_conninfo("postgresql://u@h/db?sslkeylogfile=x").is_ok());
+        assert!(check_conninfo("postgresql://u@h/db?bogus=x").is_err());
     }
 
     #[test]
