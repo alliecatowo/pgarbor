@@ -5,7 +5,7 @@ Current numbers and lanes are in `docs/PARITY.md`. Open work lives in Taskwarrio
 `task project:pgarbor list` (modify tasks by UUID; never put secrets in tasks).
 
 ## Hard rules
-- PostgreSQL 18.6 is the truth. `tests/expected/**` is recorded only from the pinned oracle:
+- PostgreSQL 18.7 is the truth. `tests/expected/**` is recorded only from the pinned oracle:
   `cd harness && PGARBOR_ORACLE_REVIEW=1 uv run python -m pgarbor_harness record [--family F] [--rerecord] --jobs 8`.
   Never hand-edit expected outputs, and never change a case to make PGArbor pass.
 - Unsupported behavior returns `PgError::unimplemented("FEATURE-ID", ...)` (0A000). No `todo!`,
