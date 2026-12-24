@@ -391,6 +391,9 @@ pub struct PartitionKey {
 pub struct ToastTable {
     pub table: Oid,
     pub index: Oid,
+    /// `relfilenode` of the table after a VACUUM FULL that rewrote only the TOAST table, otherwise 0: its OID.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub table_filenode: Oid,
     /// `relfilenode` of the index after a rebuild, otherwise 0: its OID.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub index_filenode: Oid,
@@ -469,7 +472,7 @@ impl Relation {
             citext_by_ctype: true,
             keys_by_opclass: true,
         };
-        let table = Relation { filenode: 0,
+        let table = Relation { filenode: toast.table_filenode,
             oid: toast.table,
             name: toast.name.clone().unwrap_or_else(|| format!("pg_toast_{}", self.oid)),
             namespace,

@@ -442,6 +442,20 @@ impl<'a> CatalogTxn<'a> {
         }
     }
 
+    /// VACUUM FULL rewrote the TOAST table of `table` (and its index) into new files, the table itself is kept.
+    pub fn rewritten_toast(&mut self, table: Oid) -> Result<()> {
+        if !self.data.relations.get(&table).is_some_and(|r| r.toast.is_some()) {
+            return Ok(());
+        }
+        let (new_table, new_index) = (self.new_oid()?, self.new_oid()?);
+        self.update_relation(table, |r| {
+            if let Some(toast) = &mut r.toast {
+                (toast.table_filenode, toast.index_filenode) = (new_table, new_index);
+            }
+            Ok(())
+        })
+    }
+
     /// REINDEX TABLE rebuilt the index of the TOAST table of `table`, if it has one: in a new file, or when
     /// that went on `concurrently`, as a copy that took its place.
     pub fn rebuilt_toast_index(&mut self, table: Oid, concurrently: bool) -> Result<()> {

@@ -792,6 +792,10 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<(
         crate::utility::rebuild_after_rewrite(cx, oid)?;
         crate::utility::rewritten(cx, oid)?;
     }
+    // VACUUM FULL with PROCESS_MAIN FALSE rewrites only the TOAST table: it gets new file nodes.
+    if rel.toast.is_some() && v.vacuum && v.full && v.process_toast && !v.process_main && !partitioned {
+        crate::utility::rewritten_toast(cx, oid)?;
+    }
     // After the catalog: taking its lock may restart the statement, which must not have written yet.
     match space {
         SpaceChange::None => {}

@@ -50,7 +50,7 @@ static TOASTS: &[(Oid, ToastTable)] = &[
 ];
 
 const fn toast(catalog: Oid, table: Oid, index: Oid) -> (Oid, ToastTable) {
-    (catalog, ToastTable { table, index, index_filenode: 0, name: None, index_name: None })
+    (catalog, ToastTable { table, index, table_filenode: 0, index_filenode: 0, name: None, index_name: None })
 }
 
 /// The TOAST table of a system relation.
