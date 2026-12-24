@@ -286,3 +286,14 @@ fn old_values_follow_attributes_added_and_dropped_in_one_statement() {
     execute(&mut s, "ALTER TABLE tb ADD COLUMN c int, DROP COLUMN a");
     assert_eq!(seen(&mut s, "SELECT v::text FROM htb"), "(3,)");
 }
+
+#[test]
+fn a_row_goes_into_a_variable_that_holds_none_after_its_type_changed() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TYPE t AS (a int, b text); CREATE TYPE u AS (a int, b int)");
+    execute(&mut s, "CREATE FUNCTION f() RETURNS text LANGUAGE plpgsql AS $$ DECLARE v t; w t; BEGIN v := row(1,'x'); EXECUTE 'ALTER TYPE t ADD ATTRIBUTE e int'; w := v; RETURN w::text; END $$");
+    assert_eq!(seen(&mut s, "SELECT f()"), "(1,x,)");
+    execute(&mut s, "CREATE FUNCTION g() RETURNS text LANGUAGE plpgsql AS $$ DECLARE v u; n u; BEGIN v := row(1,2); EXECUTE 'ALTER TYPE u DROP ATTRIBUTE a'; n := v; RETURN n::text; END $$");
+    assert_eq!(seen(&mut s, "SELECT g()"), "(2)");
+}

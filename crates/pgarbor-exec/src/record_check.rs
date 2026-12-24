@@ -89,10 +89,13 @@ impl RowLayout {
         self.dropped == other.dropped
     }
 
-    /// Whether the type still has the definition this was made from.
+    /// Whether the type still has the definition this was made from. A dropped attribute keeps its place and
+    /// renews no version.
     pub(crate) fn is_current(&self, cx: &ExecContext) -> bool {
-        let now = cx.se.env.row_version(self.stamp.type_oid(), usize::MAX);
-        now.is_some_and(|now| now.version == self.stamp.version && now.natts == self.dropped.len())
+        let type_oid = self.stamp.type_oid();
+        let now = cx.se.env.row_version(type_oid, usize::MAX);
+        now.is_some_and(|now| now.version == self.stamp.version)
+            && cx.se.env.composite_fields(type_oid).is_some_and(|f| f.iter().map(|f| f.dropped).eq(self.dropped.iter().copied()))
     }
 }
 

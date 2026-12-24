@@ -446,6 +446,7 @@ impl Interp {
             (Some(l), Some(f), Datum::Record(_)) if l.type_oid() == type_oid => Some((l.clone(), f.clone())),
             _ => None,
         };
+        let retained = kept.is_some();
         let Some((known, known_fields)) =
             kept.or_else(|| Some((RowLayout::of_type(cx, type_oid)?, plfunc::composite_fields(cx, type_oid)?)))
         else {
@@ -453,6 +454,10 @@ impl Interp {
         };
         let same_type = |(a, b): (&TypeId, &TypeId)| a.oid == b.oid && (b.typmod < 0 || a.typmod == b.typmod);
         if !layout.same_places(&known) || !fields.iter().map(|f| &f.1).zip(known_fields.iter().map(|f| &f.1)).all(same_type) {
+            // A variable that holds no row has no definition to keep: the row is assigned as any value is.
+            if !retained {
+                return Ok(false);
+            }
             return Err(PgError::new(
                 SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
                 "assigned value is incompatible with the variable's type",
