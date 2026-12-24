@@ -408,6 +408,25 @@ fn eval_soft_default(ex: &mut Executor, d: &BoundExpr, row: &[Datum]) -> std::re
     let arg = match &d.kind {
         ExprKind::Cast(c) => &c.arg,
         ExprKind::CoerceToDomain(c) => &c.arg,
+        // PG compiles the arguments of a function under the same error-save context, so a soft error in an
+        // argument is saved while the function's own errors stay hard. Every argument is evaluated, as PG does.
+        ExprKind::FuncCall(_) | ExprKind::Op(_) => {
+            let mut node = d.clone();
+            let mut failure = None;
+            node.for_each_child_mut(&mut |child| {
+                if failure.is_some() {
+                    return;
+                }
+                match eval_soft_default(ex, child, row) {
+                    Ok(value) => child.kind = ExprKind::Const(value),
+                    Err(err) => failure = Some(err),
+                }
+            });
+            if let Some(err) = failure {
+                return Err(err);
+            }
+            return eval(ex, &node, row).map_err(|err| (err, false));
+        }
         _ => return eval(ex, d, row).map_err(|err| (err, false)),
     };
     let value = eval_soft_default(ex, arg, row)?;
