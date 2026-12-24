@@ -105,7 +105,10 @@ fn import_items(ctx: &mut Ctx, args: &ImportArgs, session: &mut pgarbor::Session
                     }
                 }
             }
-            ItemKind::CopyFromStdin { .. } | ItemKind::Statement => {
+            ItemKind::Sent { command } if command.as_str() != "\\g" => {
+                Err(crate::ctx::CliError::from(pgarbor_common::PgError::unimplemented("CLI-09", &format!("{command} in import"))))
+            }
+            ItemKind::CopyFromStdin { .. } | ItemKind::Statement | ItemKind::Sent { .. } => {
                 let copy = crate::copy_io::install(session, &item);
                 let out = session.simple_query_raw(&item.text);
                 session.set_copy_channel(None);

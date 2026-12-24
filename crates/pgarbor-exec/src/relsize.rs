@@ -432,11 +432,23 @@ fn tablespace_size(ex: &mut Executor, args: &[Datum]) -> Result<Datum> {
         }
         return Ok(bytes(total));
     }
-    // PG adds up every database, and another one's size cannot be told here.
-    let others = snap.data().databases.values().map(|d| d.oid);
-    let mut others = others.filter(|&oid| oid != current && oid >= pgarbor_common::FIRST_NORMAL_OID);
-    if space.oid == builtin::DEFAULT_TABLESPACE && others.next().is_some() {
-        return Err(PgError::unimplemented("CAT-49", "size of a tablespace that another database uses"));
+    // PG adds up the databases whose files are in pg_default. Another database's files are not read here, so one
+    // whose own tablespace is elsewhere and that has no relation in pg_default contributes nothing and does not block.
+    if space.oid == builtin::DEFAULT_TABLESPACE {
+        let databases: Vec<(Oid, Oid)> = snap.indexes().databases.values().map(|d| (d.oid, d.tablespace)).collect();
+        for (oid, home) in databases {
+            if oid == current || oid < pgarbor_common::FIRST_NORMAL_OID {
+                continue;
+            }
+            let in_default = home == builtin::DEFAULT_TABLESPACE
+                || match crate::tablespace::committed_catalog(ex.cx, oid)? {
+                    Some(data) => pgarbor_catalog::ddl::tablespace::holds_relations_in(&data, builtin::DEFAULT_TABLESPACE),
+                    None => true,
+                };
+            if in_default {
+                return Err(PgError::unimplemented("CAT-49", "size of a tablespace that another database uses"));
+            }
+        }
     }
     if space.oid >= pgarbor_common::FIRST_NORMAL_OID {
         let elsewhere = crate::tablespace::databases_in(ex.cx, space.oid)?;

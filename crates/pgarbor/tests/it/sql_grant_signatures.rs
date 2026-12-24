@@ -30,3 +30,17 @@ fn modes_and_names_do_not_change_which_routine_is_meant() {
         .collect();
     assert_eq!(acls, want);
 }
+
+#[test]
+fn malformed_arguments_are_syntax_errors_and_do_not_grant_the_empty_signature() {
+    // PostgreSQL 18.6: `f(IN)` is a syntax error at ")"; the zero-argument `f()` keeps its ACL.
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'select 1'");
+    execute(&mut s, "CREATE FUNCTION f(a int) RETURNS int LANGUAGE sql AS 'select 1'");
+    let err = s.simple_query("GRANT EXECUTE ON FUNCTION f(IN) TO public").unwrap_err();
+    assert_eq!((err.sqlstate.code(), err.message.as_str()), ("42601", "syntax error at or near \")\""));
+    let acls = rows(&mut s, "SELECT proname::text || pronargs::text || ' ' || coalesce(proacl::text, '-') FROM pg_proc WHERE proname = 'f' ORDER BY pronargs");
+    let want: Vec<Vec<Datum>> = ["f0 -", "f1 -"].iter().map(|t| vec![Datum::Text((*t).into())]).collect();
+    assert_eq!(acls, want);
+}

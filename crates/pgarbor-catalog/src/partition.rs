@@ -85,18 +85,20 @@ pub fn io_config() -> IoConfig {
 }
 
 /// True for types whose literals PG prints without quotes in a partition bound.
-fn unquoted_type(oid: Oid) -> bool {
-    matches!(oid, 20 | 21 | 23 | 700 | 701 | 1700 | 16 | 26)
-}
-
 fn quote_literal(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
-/// Text of one bound value.
+/// Text of one bound value (PG `get_const_expr` without a type label): only `integer`, `numeric`
+/// and `boolean` print bare.
 fn value_sql(ty: TypeId, v: &str) -> String {
-    let negative = v.starts_with('-');
-    if unquoted_type(ty.oid) && !negative && v.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '-')) {
+    let bare = match ty.oid {
+        23 | 1700 => v.starts_with(|c: char| c.is_ascii_digit()) && v.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '+' | '-' | 'e' | 'E')),
+        // The stored text is the boolean's output form.
+        16 => return if v.starts_with('t') { "true" } else { "false" }.to_string(),
+        _ => false,
+    };
+    if bare {
         v.to_string()
     } else {
         quote_literal(v)
@@ -554,7 +556,22 @@ pub fn key_items(env: &CatalogEnv, rel: &Relation) -> Vec<KeyItem> {
 
 /// The type and collation of each key item, which the order of bounds and rows depends on.
 pub fn key_orders(env: &CatalogEnv, rel: &Relation) -> Vec<(TypeId, Oid)> {
-    key_items(env, rel).iter().map(|item| (item.ty, item.collation)).collect()
+    key_items(env, rel).iter().map(|item| (item.ty, placement_collation(env, rel, item.collation))).collect()
+}
+
+/// Whether `rel` is a table of an older build whose rows are not where a collation of its key orders them.
+pub fn keeps_byte_order(env: &CatalogEnv, rel: &Relation) -> bool {
+    key_items(env, rel).iter().any(|item| placement_collation(env, rel, item.collation) != item.collation)
+}
+
+/// The collation that decides where the rows of `rel` go: the key's own `collation`, except in a table of an
+/// older build, whose rows were placed in byte order. Those keep it (`C`) where the collation is an ICU one,
+/// since rows are not moved.
+pub fn placement_collation(env: &CatalogEnv, rel: &Relation, collation: Oid) -> Oid {
+    match &rel.partition_key {
+        Some(key) if !key.placed_by_collation && env.is_icu_collation(collation) => oids::C_COLLATION,
+        _ => collation,
+    }
 }
 
 /// Display names of the key items (column names; expression text for expressions).
@@ -804,7 +821,9 @@ fn partition_terms(env: &CatalogEnv, parent: Oid, child: Oid, out: &mut Vec<Stri
     let bound = PartitionBound::parse(text)?;
     let mut exprs = key.exprs.iter();
     let mut keys = Vec::new();
-    for (attnum, item) in key.columns.iter().zip(key_items(env, prel)) {
+    for (attnum, mut item) in key.columns.iter().zip(key_items(env, prel)) {
+        // The constraint says where the rows are: of an older table, in byte order.
+        item.collation = placement_collation(env, prel, item.collation);
         let name = match prel.column(*attnum) {
             Some(column) => quote_identifier(&column.name)?,
             None => {

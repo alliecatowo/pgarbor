@@ -56,6 +56,8 @@ fn scan_alias(node: &mut PlanNode) -> Option<&mut String> {
         NodeKind::IndexScan(s) => Some(&mut s.table.alias),
         NodeKind::BitmapHeapScan(s) => Some(&mut s.table.alias),
         NodeKind::VirtualScan(s) => Some(&mut s.table.alias),
+        NodeKind::ValuesScan(v) => Some(&mut v.alias),
+        NodeKind::FunctionScan(f) => Some(&mut f.alias),
         NodeKind::CteScan(c) => Some(&mut c.alias),
         NodeKind::WorkTableScan(w) => Some(&mut w.alias),
         NodeKind::Project(p) => match &mut p.shown {

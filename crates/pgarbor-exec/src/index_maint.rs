@@ -303,7 +303,13 @@ fn recheck(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, rowid: u64, row: 
     let upper = prefix_upper_bound(probe);
     let upper = upper.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
     // `own` is there, so a second entry is another row's.
-    if owned || kv_scan_vec(&*ex.txn(), Bound::Included(probe.as_slice()), upper, 2)?.len() > 1 {
+    // Entries of rows deleted meanwhile are in this transaction's snapshot only, so what is committed now is
+    // read. What it keeps for its own scans ([`put_owner`]) is no row's entry either.
+    let taken = owned || {
+        let entries = ex.txn().latest_scan_vec(Bound::Included(probe.as_slice()), upper, usize::MAX)?;
+        entries.iter().filter(|(key, _)| !ex.txn().is_private(key)).count() > 1
+    };
+    if taken {
         return Err(taken_probe(ex, &td, idx, probe, &e.values)?);
     }
     ex.txn().delete(&own)?;
@@ -700,13 +706,16 @@ fn probe_arbiters(
                 compared::Look::Wait(writer) => return Ok(Probe::Wait(writer)),
                 compared::Look::Conflict(entry, _) => entry,
             };
+            // Before the locks go: until then the version that conflicts is the newest one.
+            if lock.is_none() {
+                crate::exclusion::check_newest_visible(ex, td, entry.rowid)?;
+            }
             crate::exclusion::release_all(ex, td)?;
             // No insert follows. The holder of the row may need any of these locks before it ends.
             for key in probed.drain(..) {
                 ex.txn().release_key(&key)?;
             }
             let Some(mode) = lock else {
-                crate::exclusion::check_newest_visible(ex, td, entry.rowid)?;
                 return Ok(Probe::Done(Some(ConflictRow { index: idx.oid, rowid: entry.rowid, row: Vec::new(), changed: false })));
             };
             let row_key = rowstore::row_key(td.oid, entry.rowid);
@@ -746,12 +755,15 @@ fn probe_arbiters(
         };
         // A conflict: no insert follows. The row may be locked by someone who then needs the key, so the
         // row alone is locked, which keeps the key where it is too.
+        // Before the locks go, as above.
+        if lock.is_none() {
+            crate::exclusion::check_newest_visible(ex, td, rowid)?;
+        }
         crate::exclusion::release_all(ex, td)?;
         if !held {
             ex.txn().release_key(&probe)?;
         }
         let Some(mode) = lock else {
-            crate::exclusion::check_newest_visible(ex, td, rowid)?;
             return Ok(Probe::Done(Some(ConflictRow { index: idx.oid, rowid, row: Vec::new(), changed: false })));
         };
         return Ok(match conflicting_row(ex, td, idx, rowid, Some(&probe), mode)? {

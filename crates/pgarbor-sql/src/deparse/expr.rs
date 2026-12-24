@@ -586,10 +586,12 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
         ExprKind::NullTest(n) => {
             own_paren(ctx, '(', out);
             operand(ctx, &n.arg, Parent::Other, true, out)?;
-            // A scalar test of a composite value has no `IS NULL` spelling (PG `get_rule_expr`).
+            // A scalar test of a composite value has no `IS NULL` spelling (PG `get_rule_expr`). PG's
+            // `type_is_rowtype` also counts a domain over a composite, so the base type decides.
+            let base = pgarbor_types::registry::base_type(ctx.env, n.arg.ty.oid);
             let composite = !n.row_semantics
-                && (n.arg.ty.oid == pgarbor_types::oids::RECORD
-                    || pgarbor_types::registry::type_info(ctx.env, n.arg.ty.oid).is_ok_and(|t| t.is_composite()));
+                && (base == pgarbor_types::oids::RECORD
+                    || pgarbor_types::registry::type_info(ctx.env, base).is_ok_and(|t| t.is_composite()));
             out.push_str(match (composite, n.is_null) {
                 (false, true) => " IS NULL",
                 (false, false) => " IS NOT NULL",
@@ -731,8 +733,11 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
             // An implicit domain coercion of the container is not written, so a domain-typed column
             // subscripts without parentheses (PG prints the Var itself).
             let array = implicit_coercion_operand(&s.array);
+            // A domain CHECK's `VALUE` is no column reference to PostgreSQL, so it takes parentheses (a
+            // column of that name prints quoted).
+            let domain_value = matches!(&array.kind, ExprKind::Column(c) if ctx.namer.column(c).as_deref() == Some("VALUE"));
             let need_parens =
-                !matches!(array.kind, ExprKind::Column(_) | ExprKind::InputRef(_) | ExprKind::FieldSelect(_));
+                domain_value || !matches!(array.kind, ExprKind::Column(_) | ExprKind::InputRef(_) | ExprKind::FieldSelect(_));
             if need_parens {
                 out.push('(');
             }

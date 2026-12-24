@@ -105,6 +105,8 @@ pub mod node_mergejoin;
 mod node_method_scan;
 pub mod node_scan;
 pub mod node_setops;
+pub mod node_incremental_sort;
+pub mod node_merge_append;
 pub mod node_sort;
 mod tablesample;
 mod toast;

@@ -1059,8 +1059,9 @@ fn bind_column_def(b: &mut Binder, cd: &ColumnDef, ev: &Evolving) -> Result<Boun
                             "identity column type must be smallint, integer, or bigint",
                         ));
                     }
-                    let (opts, sequence_name) = identity_option_list(b, sequence_options.as_deref())?;
-                    let options = seq_options(&opts)?;
+                    let (opts, sequence_name, logged) = identity_option_list(b, sequence_options.as_deref())?;
+                    let mut options = seq_options(&opts)?;
+                    options.logged = logged;
                     spec.identity = Some(IdentitySpec { kind, options, sequence_name });
                     is_identity = true;
                 }
@@ -1555,8 +1556,9 @@ fn cmd_alter_column(
                 Some(GeneratedAs::ByDefault) => IdentityKind::ByDefault,
                 _ => return Err(syntax_at("AS")),
             };
-            let (opts, sequence_name) = identity_option_list(b, sequence_options.as_deref())?;
-            let options = seq_options(&opts)?;
+            let (opts, sequence_name, logged) = identity_option_list(b, sequence_options.as_deref())?;
+            let mut options = seq_options(&opts)?;
+            options.logged = logged;
             out.push(AlterTableCmd::AddIdentity {
                 column: col,
                 identity: IdentitySpec { kind, options, sequence_name },
@@ -1991,19 +1993,19 @@ fn bind_op(
             Ok(())
         }
         AlterTableOperation::EnableRule { name } => {
-            out.push(AlterTableCmd::SetRuleEnabled { name: name.value.clone(), mode: TriggerEnabled::Origin });
+            out.push(AlterTableCmd::SetRuleEnabled { name: b.ident(name), mode: TriggerEnabled::Origin });
             Ok(())
         }
         AlterTableOperation::DisableRule { name } => {
-            out.push(AlterTableCmd::SetRuleEnabled { name: name.value.clone(), mode: TriggerEnabled::Disabled });
+            out.push(AlterTableCmd::SetRuleEnabled { name: b.ident(name), mode: TriggerEnabled::Disabled });
             Ok(())
         }
         AlterTableOperation::EnableAlwaysRule { name } => {
-            out.push(AlterTableCmd::SetRuleEnabled { name: name.value.clone(), mode: TriggerEnabled::Always });
+            out.push(AlterTableCmd::SetRuleEnabled { name: b.ident(name), mode: TriggerEnabled::Always });
             Ok(())
         }
         AlterTableOperation::EnableReplicaRule { name } => {
-            out.push(AlterTableCmd::SetRuleEnabled { name: name.value.clone(), mode: TriggerEnabled::Replica });
+            out.push(AlterTableCmd::SetRuleEnabled { name: b.ident(name), mode: TriggerEnabled::Replica });
             Ok(())
         }
         AlterTableOperation::RenameTable { .. } | AlterTableOperation::OwnerTo { .. } => Err(

@@ -2,6 +2,9 @@
 //! finished plan: the serial plan's shape and join order stay, and `Gather` or `Gather Merge` goes above the part
 //! that several threads can run when PostgreSQL's cost parameters make that the cheaper way.
 //!
+//! A `Gather` mixes up the rows of its participants. Where a step above reads the order of its input, or the statement
+//! has an `ORDER BY`, only `Gather Merge` over a sort goes in.
+//!
 //! What runs in the participants: the driving scan ([`PlanNode::driving_scans`]) hands each row to one of them,
 //! the other inputs of joins are read by each. Aggregates are split into a partial and a final step.
 
@@ -14,7 +17,7 @@ use pgarbor_types::catalog_data::Volatility;
 
 use crate::context::PlannerState;
 use crate::plan::{
-    AggSplit, AggStrategy, Estimate, GatherNode, JoinType, NodeKind, Plan, PlanKind, PlanNode, Prop, PropValue, SortKeySpec, SubPlanDef,
+    AggSplit, AggStrategy, DistinctStrategy, Estimate, GatherNode, JoinType, NodeKind, Plan, PlanKind, PlanNode, Prop, PropValue, SortKeySpec, SubPlanDef,
 };
 use crate::relstats::RelEstimate;
 
@@ -107,11 +110,11 @@ pub(crate) fn parallelize(st: &PlannerState<'_>, plan: &mut Plan) -> Result<()> 
     let cx = Cx { st, subplans: &subplans };
     let mut gathered = false;
     for def in plan.subplans.iter_mut().filter(|def| def.is_initplan) {
-        gathered |= descend(cx, &mut def.plan)?;
+        gathered |= descend(cx, &mut def.plan, st.orders_rows)?;
     }
     let subplans = plan.subplans.clone();
     let cx = Cx { st, subplans: &subplans };
-    gathered |= descend(cx, &mut plan.root)?;
+    gathered |= descend(cx, &mut plan.root, st.orders_rows)?;
     if !gathered && p.debug != DebugParallel::Off && plan.subplans.is_empty() && runs_in_worker(cx, &plan.root) {
         let hidden = p.debug == DebugParallel::Regress;
         let child = take(&mut plan.root);
@@ -280,7 +283,8 @@ fn splits(node: &PlanNode) -> bool {
         NodeKind::MergeJoin(n) => {
             matches!(n.join_type, JoinType::Inner | JoinType::Left | JoinType::Semi | JoinType::Anti) && splits(&n.left)
         }
-        NodeKind::Append(n) => n.prune.is_none() && !n.children.is_empty() && n.children.iter().all(splits),
+        // A Merge Append reads its members in turn by their keys, which shared out rows would not allow.
+        NodeKind::Append(n) => n.prune.is_none() && n.merge.is_empty() && !n.children.is_empty() && n.children.iter().all(splits),
         _ => false,
     }
 }
@@ -360,14 +364,14 @@ fn inner_cost(node: &PlanNode) -> f64 {
 }
 
 fn take(node: &mut PlanNode) -> PlanNode {
-    let empty = NodeKind::ValuesScan(crate::plan::ValuesScan { rows: Vec::new(), filter: None });
+    let empty = NodeKind::ValuesScan(crate::plan::ValuesScan::new(Vec::new(), None));
     let mut placeholder = node.clone_without_children(empty);
     std::mem::swap(node, &mut placeholder);
     placeholder
 }
 
 fn gather(input: PlanNode, workers: u32, single_copy: bool, merge: Vec<SortKeySpec>, hidden: bool) -> PlanNode {
-    let mut node = input.clone_without_children(NodeKind::ValuesScan(crate::plan::ValuesScan { rows: Vec::new(), filter: None }));
+    let mut node = input.clone_without_children(NodeKind::ValuesScan(crate::plan::ValuesScan::new(Vec::new(), None)));
     node.props = input.props.iter().filter(|p| p.key == "Output").cloned().collect();
     node.props.push(Prop { key: "Workers Planned".to_string(), value: PropValue::Int(i64::from(workers)) });
     if single_copy {
@@ -377,11 +381,19 @@ fn gather(input: PlanNode, workers: u32, single_copy: bool, merge: Vec<SortKeySp
     node
 }
 
-/// Look for the highest node from which work can be shared out. True if a `Gather` went in.
-fn descend(cx: Cx<'_, '_>, node: &mut PlanNode) -> Result<bool> {
+/// Whether the rows of the subtree come in an order that a plain `Gather` would lose.
+fn has_order(node: &PlanNode) -> bool {
+    let mut scans = Vec::new();
+    node.driving_scans(&mut scans);
+    !node.ordering.is_empty() || scans.iter().any(|scan| matches!(scan.kind, NodeKind::IndexScan(_)))
+}
+
+/// Look for the highest node from which work can be shared out. True if a `Gather` went in. `ordered`: a step above may
+/// read the order of these rows.
+fn descend(cx: Cx<'_, '_>, node: &mut PlanNode, ordered: bool) -> Result<bool> {
     let p = cx.st.ctx.options.parallel.clone();
     // What cannot run in a worker may still have an input that can.
-    if let Some(shared) = if splits(node) { partial(cx, node)? } else { None } {
+    if let Some(shared) = if splits(node) && !(ordered && has_order(node)) { partial(cx, node)? } else { None } {
         let est = node.est;
         let total = shared.cost(est.total_cost) + p.setup_cost + p.tuple_cost * est.rows;
         if total >= est.total_cost {
@@ -404,18 +416,33 @@ fn descend(cx: Cx<'_, '_>, node: &mut PlanNode) -> Result<bool> {
             return Ok(true);
         }
     }
+    // What the inputs of this step are read for.
+    let ordered = match &node.kind {
+        NodeKind::Sort(s) => s.presorted > 0,
+        NodeKind::Aggregate(a) => {
+            matches!(a.strategy, AggStrategy::Sorted)
+                // What such an aggregate gives depends on the order it reads its rows in.
+                || a.aggs.iter().any(|c| !pgarbor_types::agg::combinable(&c.name))
+        }
+        NodeKind::Distinct(d) => matches!(d.strategy, DistinctStrategy::Sorted),
+        NodeKind::SetOp(s) => s.sorted,
+        // Without keys a window takes its rows as they come.
+        NodeKind::WindowAgg(w) => !w.partition_by.is_empty() || !w.order_by.is_empty(),
+        NodeKind::Append(n) => !n.merge.is_empty(),
+        _ => ordered,
+    };
     Ok(match &mut node.kind {
         // A limit stops early, which a gathered input would not.
-        NodeKind::Limit(n) if matches!(n.input.kind, NodeKind::Sort(_) | NodeKind::Aggregate(_)) => descend(cx, &mut n.input)?,
+        NodeKind::Limit(n) if matches!(n.input.kind, NodeKind::Sort(_) | NodeKind::Aggregate(_)) => descend(cx, &mut n.input, ordered)?,
         NodeKind::Limit(_) => false,
         // The inner side of a nested loop starts over for each outer row.
-        NodeKind::NestedLoop(n) => descend(cx, &mut n.outer)?,
+        NodeKind::NestedLoop(n) => descend(cx, &mut n.outer, ordered)?,
         // Its input is read only as far as the first row each needs.
         NodeKind::MergeJoin(_) | NodeKind::Memoize(_) => false,
         _ => {
             let mut any = false;
             for child in node.children_mut() {
-                any |= descend(cx, child)?;
+                any |= descend(cx, child, ordered)?;
             }
             any
         }
@@ -455,7 +482,7 @@ fn split_aggregate(cx: Cx<'_, '_>, node: &mut PlanNode) -> Result<bool> {
         return Ok(false);
     }
     let mut partial_node = take(node);
-    let mut final_node = partial_node.clone_without_children(NodeKind::ValuesScan(crate::plan::ValuesScan { rows: Vec::new(), filter: None }));
+    let mut final_node = partial_node.clone_without_children(NodeKind::ValuesScan(crate::plan::ValuesScan::new(Vec::new(), None)));
     let NodeKind::Aggregate(a) = &mut partial_node.kind else { return Ok(false) };
     let mut combine = a.clone();
     combine.split = AggSplit::Final;

@@ -10,6 +10,10 @@ use pgarbor_types::{Datum, TypeId};
 
 use crate::context::PlanContext;
 
+/// The procedures of the built-in `<@` (`elem_contained_by_range`) and `@>` (`range_contains_elem`) operators.
+const ELEM_CONTAINED_BY_RANGE: Oid = 3860;
+const RANGE_CONTAINS_ELEM: Oid = 3858;
+
 /// Btree strategy numbers.
 const LESS: i16 = 1;
 const LESS_EQUAL: i16 = 2;
@@ -20,9 +24,11 @@ const GREATER: i16 = 5;
 /// call stays as it is.
 pub(crate) fn simplify_containment(ctx: &PlanContext, op: &OpExpr) -> Result<Option<BoundExpr>> {
     let [left, right] = op.args.as_slice() else { return Ok(None) };
-    let (elem, range) = match op.op.name.as_str() {
-        "<@" => (left, right),
-        "@>" => (right, left),
+    // PG attaches the support function to the implementing procedure: an operator of the same name over another
+    // procedure, such as one in a user's schema, keeps its meaning.
+    let (elem, range) = match (op.op.proc, op.op.name.as_str()) {
+        (ELEM_CONTAINED_BY_RANGE, "<@") => (left, right),
+        (RANGE_CONTAINS_ELEM, "@>") => (right, left),
         _ => return Ok(None),
     };
     let ExprKind::Const(Datum::Range(value)) = &range.kind else { return Ok(None) };

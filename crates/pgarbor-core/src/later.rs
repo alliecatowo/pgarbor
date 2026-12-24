@@ -13,18 +13,29 @@ use pgarbor_common::{BranchId, CommitSeq, KvIter, Oid, RelId, Result, SpaceId, T
 use pgarbor_storage::TreeSnapshot;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// What a relation holds for the snapshots taken before the change.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StorageChange {
     /// Nothing: TRUNCATE, or a rewrite whose rows are new row versions (ALTER TABLE).
     Emptied,
     /// The new rows, as PostgreSQL writes them frozen (REFRESH MATERIALIZED VIEW).
     Frozen,
+    /// The entries a frozen refresh left, kept when the same transaction goes on to change them.
+    Kept(Arc<BTreeMap<Vec<u8>, Vec<u8>>>),
 }
 
 type Changed = BTreeMap<RelId, Change>;
+
+/// The key ranges `[low, high)` of a relation: its rows or entries, and where moved rows are.
+pub(crate) fn relation_ranges(relid: RelId) -> [(Vec<u8>, Vec<u8>); 2] {
+    [relid.to_be_bytes().to_vec(), positions_key(relid)].map(|first| {
+        let mut end = if first.len() == 4 { [&first[..], &[0xff; 9]].concat() } else { position_key(relid, u64::MAX) };
+        end.push(0);
+        (first, end)
+    })
+}
 
 /// The last storage change of a relation.
 #[derive(Clone, Debug)]
@@ -38,7 +49,7 @@ pub(crate) struct Change {
 
 impl PartialEq for Change {
     fn eq(&self, other: &Change) -> bool {
-        (self.at, self.kind) == (other.at, other.kind)
+        (self.at, &self.kind) == (other.at, &other.kind)
     }
 }
 
@@ -46,6 +57,8 @@ impl PartialEq for Change {
 struct Inner {
     /// Transactions with a snapshot of their own, by id, and when it was taken (0: about to be).
     readers: HashMap<TxnId, CommitSeq>,
+    /// Snapshots that outlive the statement that took them (exported or imported ones).
+    kept: HashMap<TxnId, CommitSeq>,
     changes: HashMap<(BranchId, Oid, RelId), Change>,
 }
 
@@ -66,16 +79,17 @@ impl StorageChanges {
     /// Transaction `txn` has to know the changes after `taken` until it ends.
     pub(crate) fn keep_since(&self, txn: TxnId, taken: CommitSeq) {
         let mut inner = self.inner();
-        let kept = inner.readers.entry(txn).or_insert(taken);
+        let kept = inner.kept.entry(txn).or_insert(taken);
         *kept = (*kept).min(taken);
     }
 
     pub(crate) fn remove_reader(&self, txn: TxnId) {
         let mut inner = self.inner();
-        if inner.readers.remove(&txn).is_none() {
+        let (read, kept) = (inner.readers.remove(&txn), inner.kept.remove(&txn));
+        if read.is_none() && kept.is_none() {
             return;
         }
-        match inner.readers.values().min().copied() {
+        match inner.readers.values().chain(inner.kept.values()).min().copied() {
             None => inner.changes.clear(),
             Some(oldest) => inner.changes.retain(|_, change| change.at > oldest),
         }
@@ -92,13 +106,13 @@ impl StorageChanges {
         head: impl FnOnce() -> Option<(TreeSnapshot, Option<TreeSnapshot>)>,
     ) {
         let mut inner = self.inner();
-        if inner.readers.is_empty() {
+        if inner.readers.is_empty() && inner.kept.is_empty() {
             return;
         }
         let head = changes.iter().any(|c| c.2 == StorageChange::Frozen).then(head).flatten();
         for (_, relid, kind) in changes {
             let tree = head.clone().filter(|_| *kind == StorageChange::Frozen);
-            inner.changes.insert((branch, database, *relid), Change { at: seq, kind: *kind, tree });
+            inner.changes.insert((branch, database, *relid), Change { at: seq, kind: kind.clone(), tree });
         }
     }
 
@@ -115,6 +129,7 @@ enum Source {
     Nowhere,
     /// The trees as one commit left them.
     At(TreeSnapshot, Option<TreeSnapshot>),
+    Kept(Arc<BTreeMap<Vec<u8>, Vec<u8>>>),
 }
 
 /// Committed data newer than a transaction's snapshot, and the keys that are read from it.
@@ -138,25 +153,24 @@ impl LaterCatalog {
         let version = |end: &[u8]| [&SpaceId::BRANCH_META.prefix()[..], end].concat();
         let mut ranges = vec![(latest.0, latest.1, Source::Later), (version(b"cat:"), version(b"cat;"), Source::Later)];
         let committed = changed.iter().filter(|(relid, _)| !own.contains_key(relid)).map(|(relid, change)| {
-            let source = match (change.kind, &change.tree) {
+            let source = match (&change.kind, &change.tree) {
                 (StorageChange::Emptied, _) => Source::Nowhere,
                 (StorageChange::Frozen, Some((tree, shared))) => Source::At(tree.clone(), shared.clone()),
                 (StorageChange::Frozen, None) => Source::Later,
+                (StorageChange::Kept(entries), _) => Source::Kept(Arc::clone(entries)),
             };
             (relid, source)
         });
         let mine = own.iter().map(|(relid, kind)| {
             let source = match kind {
                 StorageChange::Emptied => Source::Nowhere,
-                StorageChange::Frozen => Source::Later,
+                StorageChange::Frozen | StorageChange::Kept(_) => Source::Later,
             };
             (relid, source)
         });
         for (relid, source) in committed.chain(mine) {
             // The rows or entries, and where moved rows are.
-            for first in [relid.to_be_bytes().to_vec(), positions_key(*relid)] {
-                let mut end = if first.len() == 4 { [&first[..], &[0xff; 9]].concat() } else { position_key(*relid, u64::MAX) };
-                end.push(0);
+            for (first, end) in relation_ranges(*relid) {
                 ranges.push((first, end, source.clone()));
             }
         }
@@ -184,6 +198,7 @@ impl LaterCatalog {
             Some((_, _, Source::Nowhere)) => Ok(Some(None)),
             Some((_, _, Source::Later)) => crate::txn::base_get(&self.tree, self.shared.as_ref(), key).map(Some),
             Some((_, _, Source::At(tree, shared))) => crate::txn::base_get(tree, shared.as_ref(), key).map(Some),
+            Some((_, _, Source::Kept(entries))) => Ok(Some(entries.get(key).cloned())),
         }
     }
 
@@ -203,6 +218,15 @@ impl LaterCatalog {
             let there = match source {
                 Source::Later => Some((&self.tree, self.shared.as_ref())),
                 Source::Nowhere => None,
+                Source::Kept(entries) => {
+                    if let Some((lower, upper)) = shared_keys::clip(lower, upper, low, high)
+                        && !matches!((lower, upper), (Bound::Included(a) | Bound::Excluded(a), Bound::Included(b) | Bound::Excluded(b)) if a >= b && !(a == b && matches!((lower, upper), (Bound::Included(_), Bound::Included(_)))))
+                    {
+                        let found = entries.range::<[u8], _>((lower, upper));
+                        out.push(Box::new(found.map(|(key, value)| Ok((key.clone(), value.clone())))));
+                    }
+                    None
+                }
                 Source::At(tree, shared) => Some((tree, shared.as_ref())),
             };
             if let Some((lower, upper)) = shared_keys::clip(lower, upper, low, high)

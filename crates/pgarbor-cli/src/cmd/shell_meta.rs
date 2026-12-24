@@ -11,6 +11,7 @@ use crate::suggest::closest;
 use pgarbor::Session;
 
 use crate::cli::FormatArg;
+use crate::cmd::shell_echo;
 use crate::cmd::shell_tools;
 use crate::ctx::{CliError, Ctx};
 use crate::display::Display;
@@ -49,6 +50,21 @@ pub struct ShellSettings {
     pub last_sql: Option<String>,
     /// The result of the most recent statement, for `\export`.
     pub last_result: Option<pgarbor::StatementResult>,
+    /// psql `-q`: the messages of `\pset` and the other settings are not printed.
+    pub quiet: bool,
+    /// psql `-e`: each query is printed before it is sent.
+    pub echo_queries: bool,
+    /// psql `-a`: each input line is printed as it is read.
+    pub echo_all: bool,
+    /// psql `-b`: a failed command is printed after its error.
+    pub echo_errors: bool,
+    /// `\setenv` values: `Some` sets the variable, `None` unsets it, for `\getenv` and `\!`.
+    pub env: BTreeMap<String, Option<String>>,
+    /// psql `-s`: each query waits for a line on standard input before it is sent.
+    pub single_step: bool,
+    /// The query most recently sent, as psql keeps it: a send command with no statement before it
+    /// sends this again.
+    pub previous_query: Option<String>,
 }
 
 /// One open `\if` block: whether its current branch runs, and whether a branch of it has run
@@ -84,6 +100,17 @@ pub fn run_meta(
     }
     let (command, plus, arg) = crate::meta::parse(line);
     let arg = arg.trim();
+    // psql evaluates backticks in the argument before anything reads it, but not in a skipped branch.
+    let substituted;
+    let arg = if arg.contains('`') && !settings.skipping() {
+        substituted = substitute_backticks(ctx, settings, arg);
+        substituted.as_str()
+    } else {
+        arg
+    };
+    // The `S` modifier (system objects too) follows the kind letters: `\dtS`, `\dS`.
+    let system = command.len() >= 2 && command.len() <= 3 && command.starts_with('d') && command.ends_with('S');
+    let command = if system { command[..command.len() - 1].to_owned() } else { command };
     if matches!(command.as_str(), "if" | "elif" | "else" | "endif") {
         conditional(ctx, settings, &command, &interpolate(arg, &settings.variables));
         return Ok(MetaOutcome::Continue);
@@ -92,7 +119,10 @@ pub fn run_meta(
         return Ok(MetaOutcome::Continue);
     }
     // The `+` modifier (extra columns) is only implemented for `\du` and `\dg`; elsewhere it is refused.
-    if plus && !matches!(command.as_str(), "du" | "dg") {
+    if system && (!matches!(command.as_str(), "dt" | "dv" | "di" | "ds" | "dm" | "d") || (command == "d" && !arg.is_empty())) {
+        return Err(CliError::from(pgarbor_common::PgError::unimplemented("CLI-09", "the S modifier on this command")));
+    }
+    if plus && !matches!(command.as_str(), "du" | "dg" | "d" | "dt" | "dv" | "di" | "ds" | "dm" | "dn" | "dy") {
         return Err(CliError::from(pgarbor_common::PgError::unimplemented("CLI-09", &format!("\\{command}+"))));
     }
     match command.as_str() {
@@ -114,8 +144,42 @@ pub fn run_meta(
             shell_display::run(ctx, settings, &command, arg);
             Ok(MetaOutcome::Continue)
         }
-        "echo" => {
-            ctx.out_line(&interpolate(arg, &settings.variables));
+        "echo" | "qecho" => {
+            // \qecho writes to the query output (\o), \echo to standard output.
+            let (text, newline) = shell_echo::echo_text(&interpolate(arg, &settings.variables));
+            let _ = write!(ctx.out, "{text}{}", if newline { "\n" } else { "" });
+            let _ = ctx.out.flush();
+            Ok(MetaOutcome::Continue)
+        }
+        "warn" => {
+            let (text, newline) = shell_echo::echo_text(&interpolate(arg, &settings.variables));
+            let _ = write!(ctx.err, "{text}{}", if newline { "\n" } else { "" });
+            Ok(MetaOutcome::Continue)
+        }
+        "setenv" => {
+            let words = shell_echo::words(&interpolate(arg, &settings.variables));
+            match words.as_slice() {
+                [] => write_diagnostic(ctx, "\\setenv: missing required argument"),
+                [name] => { settings.env.insert(name.clone(), None); }
+                [name, value] => { settings.env.insert(name.clone(), Some(value.clone())); }
+                _ => write_diagnostic(ctx, "\\setenv: too many arguments"),
+            }
+            Ok(MetaOutcome::Continue)
+        }
+        "getenv" => {
+            let words = shell_echo::words(&interpolate(arg, &settings.variables));
+            match words.as_slice() {
+                [var, env] => {
+                    let value = match settings.env.get(env) {
+                        Some(value) => value.clone(),
+                        None => std::env::var(env).ok(),
+                    };
+                    if let Some(value) = value {
+                        settings.variables.insert(var.clone(), value);
+                    }
+                }
+                _ => write_diagnostic(ctx, "\\getenv: missing required argument"),
+            }
             Ok(MetaOutcome::Continue)
         }
         "set" => {
@@ -135,10 +199,10 @@ pub fn run_meta(
             include_script(ctx, session, settings, branch, &target, command == "ir")
         }
         "o" => {
-            redirect_output(ctx, arg);
+            redirect_output(ctx, settings, arg);
             Ok(MetaOutcome::Continue)
         }
-        "du" | "dg" | "dx" | "dT" | "dD" | "dm" | "dE" | "df" => {
+        "du" | "dg" | "dx" | "dT" | "dD" | "dm" | "dE" | "df" | "dp" | "z" | "ddp" | "dy" => {
             use crate::cmd::shell_describe::{run_listing, Listing};
             let listing = match command.as_str() {
                 "du" | "dg" => Listing::Roles,
@@ -146,10 +210,13 @@ pub fn run_meta(
                 "dT" => Listing::Types,
                 "dD" => Listing::Domains,
                 "dm" => Listing::MaterializedViews,
+                "dp" | "z" => Listing::Privileges,
+                "ddp" => Listing::DefaultPrivileges,
+                "dy" => Listing::EventTriggers,
                 "dE" => Listing::ForeignTables,
                 _ => Listing::Functions,
             };
-            run_listing(ctx, session, settings, listing, plus, arg)?;
+            run_listing(ctx, session, settings, listing, plus, system, arg)?;
             Ok(MetaOutcome::Continue)
         }
         "sf" | "sv" => {
@@ -172,7 +239,7 @@ pub fn run_meta(
         }
         "c" => switch_branch(ctx, session, arg),
         "!" => {
-            run_shell_command(ctx, arg);
+            run_shell_command(ctx, settings, arg);
             Ok(MetaOutcome::Continue)
         }
         "cd" => {
@@ -194,7 +261,7 @@ pub fn run_meta(
         "l" | "dn" | "dt" | "di" | "dv" | "ds" | "d" => {
             use crate::cmd::shell_describe::{describe_relation, run_listing, Listing};
             if command == "d" && !arg.is_empty() {
-                describe_relation(ctx, session, arg)?;
+                describe_relation(ctx, session, arg, plus)?;
                 return Ok(MetaOutcome::Continue);
             }
             let listing = match command.as_str() {
@@ -206,7 +273,7 @@ pub fn run_meta(
                 "ds" => Listing::Sequences,
                 _ => Listing::Relations,
             };
-            run_listing(ctx, session, settings, listing, plus, arg)?;
+            run_listing(ctx, session, settings, listing, plus, system, arg)?;
             Ok(MetaOutcome::Continue)
         }
         "e" | "ef" | "save" | "run" | "saved" | "watch" | "export" => {
@@ -405,10 +472,19 @@ fn set_variable(ctx: &mut Ctx, settings: &mut ShellSettings, arg: &str) {
         return;
     }
     let (name, value) = match arg.split_once(char::is_whitespace) {
-        Some((name, value)) => (name, value.trim()),
+        Some((name, value)) => (name, value.trim_start()),
         None => (arg, ""),
     };
-    settings.variables.insert(name.to_owned(), value.to_owned());
+    settings.variables.insert(name.to_owned(), unquote_value(value));
+}
+
+/// The value of `\set`: a single-quoted value is taken without its quotes, with `''` for a quote,
+/// as psql reads it.
+fn unquote_value(value: &str) -> String {
+    match value.strip_prefix('\'').and_then(|rest| rest.strip_suffix('\'')) {
+        Some(inner) => inner.replace("''", "'"),
+        None => value.to_owned(),
+    }
 }
 
 /// `\i FILE` runs the commands of FILE as if they were typed here; `\ir` resolves a relative FILE
@@ -458,31 +534,73 @@ pub fn include_path(target: &str, relative: bool, current: Option<&Path>) -> Pat
     }
 }
 
-/// `\o FILE` sends the output that follows to FILE (created or truncated); `\o` alone returns it to
-/// the terminal. A second `\o FILE` closes the first file.
-fn redirect_output(ctx: &mut Ctx, target: &str) {
-    let _ = ctx.out.flush();
+/// `\o FILE` sends the output that follows to FILE (created or truncated); `\o |COMMAND` pipes it
+/// into `sh -c COMMAND`; `\o` alone returns it to the terminal. A new `\o` closes the one before.
+/// Closing a pipe waits for its command and sets SHELL_ERROR and SHELL_EXIT_CODE, as psql does.
+fn redirect_output(ctx: &mut Ctx, settings: &mut ShellSettings, target: &str) {
+    close_output(ctx, settings);
     if target.is_empty() {
-        if let Some(stdout) = ctx.saved_out.take() {
-            ctx.out = stdout;
+        return;
+    }
+    if let Some(command) = target.strip_prefix('|') {
+        let spawned = Command::new("sh").arg("-c").arg(command).stdin(std::process::Stdio::piped()).spawn();
+        match spawned {
+            Ok(mut child) => match child.stdin.take() {
+                Some(stdin) => {
+                    ctx.saved_out = Some(std::mem::replace(&mut ctx.out, Box::new(stdin)));
+                    ctx.pipe = Some(child);
+                }
+                None => write_diagnostic(ctx, &format!("could not open a pipe to \"{command}\"")),
+            },
+            Err(error) => write_diagnostic(ctx, &format!("could not run command \"{command}\": {}", io_reason(&error))),
         }
         return;
     }
     let path = unquote_argument(target);
     match std::fs::File::create(path) {
-        Ok(file) => {
-            let previous = std::mem::replace(&mut ctx.out, Box::new(std::io::BufWriter::new(file)));
-            if ctx.saved_out.is_none() {
-                ctx.saved_out = Some(previous);
-            }
-        }
+        Ok(file) => ctx.saved_out = Some(std::mem::replace(&mut ctx.out, Box::new(std::io::BufWriter::new(file)))),
         Err(error) => write_diagnostic(ctx, &format!("could not open file \"{path}\": {}", io_reason(&error))),
     }
 }
 
+/// Returns the output to the terminal and finishes any `\o |COMMAND` pipe: dropping its stdin lets
+/// the command end, and then its exit status is recorded.
+pub(crate) fn close_output(ctx: &mut Ctx, settings: &mut ShellSettings) {
+    let _ = ctx.out.flush();
+    if let Some(stdout) = ctx.saved_out.take() {
+        ctx.out = stdout;
+    }
+    if let Some(mut child) = ctx.pipe.take() {
+        let status = child.wait().ok();
+        set_shell_result(settings, status);
+    }
+}
+
+/// psql's SHELL_ERROR and SHELL_EXIT_CODE after a shell command (`SetShellResultVariables`): the exit
+/// status, 128 plus the signal when a signal ended it, and -1 when the command could not run.
+fn set_shell_result(settings: &mut ShellSettings, status: Option<std::process::ExitStatus>) {
+    let code = status.map_or(-1, |s| exit_code(&s));
+    settings.variables.insert("SHELL_ERROR".into(), (code != 0).to_string());
+    settings.variables.insert("SHELL_EXIT_CODE".into(), code.to_string());
+}
+
+fn exit_code(status: &std::process::ExitStatus) -> i32 {
+    if let Some(code) = status.code() {
+        return code;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return 128 + signal;
+        }
+    }
+    -1
+}
+
 /// `\! COMMAND` runs COMMAND in `sh -c` with the terminal's standard streams; `\!` alone starts the
 /// shell. Output from the command goes to the real terminal, as in psql.
-fn run_shell_command(ctx: &mut Ctx, command: &str) {
+fn run_shell_command(ctx: &mut Ctx, settings: &mut ShellSettings, command: &str) {
     let _ = ctx.out.flush();
     let mut process = if command.is_empty() {
         Command::new(std::env::var("SHELL").unwrap_or_else(|_| "sh".to_owned()))
@@ -494,8 +612,69 @@ fn run_shell_command(ctx: &mut Ctx, command: &str) {
     if !std::io::stdin().is_terminal() {
         process.stdin(std::process::Stdio::null());
     }
-    if let Err(error) = process.status() {
-        write_diagnostic(ctx, &format!("could not run command: {}", io_reason(&error)));
+    let status = match process.status() {
+        Ok(status) => Some(status),
+        Err(error) => {
+            write_diagnostic(ctx, &format!("could not run command: {}", io_reason(&error)));
+            None
+        }
+    };
+    set_shell_result(settings, status);
+}
+
+/// psql's backtick substitution in a backslash argument (`psqlscanslash.l`): the text between two
+/// backticks, outside single quotes, runs in `sh -c` and is replaced by its output without one
+/// final newline. Each run sets SHELL_ERROR and SHELL_EXIT_CODE as `\!` does. A command that cannot
+/// run leaves nothing in its place.
+fn substitute_backticks(ctx: &mut Ctx, settings: &mut ShellSettings, text: &str) -> String {
+    let mut out = String::new();
+    let mut copied = 0;
+    let mut quoted = false;
+    let mut open: Option<usize> = None;
+    for (index, c) in text.char_indices() {
+        if let Some(start) = open {
+            if c == '`' {
+                out.push_str(&run_for_output(ctx, settings, &text[start..index]));
+                open = None;
+                copied = index + 1;
+            }
+        } else if c == '\'' {
+            quoted = !quoted;
+        } else if c == '`' && !quoted {
+            out.push_str(&text[copied..index]);
+            open = Some(index + 1);
+        }
+    }
+    match open {
+        // An unclosed backtick stays as typed.
+        Some(start) => out.push_str(&text[start - 1..]),
+        None => out.push_str(&text[copied..]),
+    }
+    out
+}
+
+fn run_for_output(ctx: &mut Ctx, settings: &mut ShellSettings, command: &str) -> String {
+    let _ = ctx.out.flush();
+    let run = Command::new("sh")
+        .arg("-c")
+        .arg(command)
+        .stdin(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit())
+        .output();
+    match run {
+        Ok(output) => {
+            set_shell_result(settings, Some(output.status));
+            let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+            if text.ends_with('\n') {
+                text.pop();
+            }
+            text
+        }
+        Err(error) => {
+            write_diagnostic(ctx, &format!("could not run command \"{command}\": {}", io_reason(&error)));
+            set_shell_result(settings, None);
+            String::new()
+        }
     }
 }
 
@@ -534,7 +713,7 @@ fn switch_branch(ctx: &mut Ctx, session: &mut Session, target: &str) -> Result<M
 }
 
 /// Strips one pair of matching surrounding quotes from a file argument.
-fn unquote_argument(text: &str) -> &str {
+pub(crate) fn unquote_argument(text: &str) -> &str {
     for quote in ['"', '\''] {
         if let Some(inner) = text.strip_prefix(quote).and_then(|rest| rest.strip_suffix(quote)) {
             return inner;
@@ -544,7 +723,7 @@ fn unquote_argument(text: &str) -> &str {
 }
 
 /// An I/O error without Rust's `(os error N)` suffix, the way psql prints `strerror` text.
-fn io_reason(error: &std::io::Error) -> String {
+pub(crate) fn io_reason(error: &std::io::Error) -> String {
     let text = error.to_string();
     match text.find(" (os error") {
         Some(index) => text[..index].to_owned(),
@@ -565,8 +744,9 @@ pub fn interpolate(text: &str, variables: &BTreeMap<String, String>) -> String {
         let next = chars.get(at + 1).copied();
         let end = match (c, next) {
             ('\'' | '"', _) => Some(find_closing(&chars, at + 1, c)),
+            ('e' | 'E', Some('\'')) if at == 0 || !is_word(chars[at - 1]) => Some(escape_string_end(&chars, at + 1)),
             ('-', Some('-')) => Some(chars[at..].iter().position(|&ch| ch == '\n').map_or(chars.len(), |p| at + p)),
-            ('/', Some('*')) => Some(find_text(&chars, at + 2, "*/").map_or(chars.len(), |p| p + 2)),
+            ('/', Some('*')) => Some(block_comment_end(&chars, at)),
             ('$', _) => dollar_quote_end(&chars, at),
             (':', Some(':')) => {
                 out.push_str("::");
@@ -602,15 +782,54 @@ fn find_closing(chars: &[char], from: usize, quote: char) -> usize {
     chars[from..].iter().position(|&ch| ch == quote).map_or(chars.len(), |p| from + p + 1)
 }
 
+fn is_word(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
 /// Index of the first occurrence of `needle` at or after `from`.
 fn find_text(chars: &[char], from: usize, needle: &str) -> Option<usize> {
     let needle: Vec<char> = needle.chars().collect();
     (from..chars.len()).find(|&i| chars[i..].starts_with(&needle))
 }
 
+/// The index just past the escape string (`E'...'`) whose opening quote is at `quote`: a backslash takes the
+/// next character with it, so `E'it\'s'` does not close at the escaped quote.
+fn escape_string_end(chars: &[char], quote: usize) -> usize {
+    let mut i = quote + 1;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => i += 2,
+            '\'' if chars.get(i + 1) == Some(&'\'') => i += 2,
+            '\'' => return i + 1,
+            _ => i += 1,
+        }
+    }
+    chars.len()
+}
+
+/// The index just past the block comment that opens at `at`. Block comments nest, as in PostgreSQL.
+fn block_comment_end(chars: &[char], at: usize) -> usize {
+    let mut depth = 0usize;
+    let mut i = at;
+    while i < chars.len() {
+        if chars[i..].starts_with(&['/', '*']) {
+            depth += 1;
+            i += 2;
+        } else if chars[i..].starts_with(&['*', '/']) {
+            depth -= 1;
+            i += 2;
+            if depth == 0 {
+                return i;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    chars.len()
+}
+
 /// If a dollar quote (`$$` or `$tag$`) opens at `at`, the index just past its closing delimiter.
 fn dollar_quote_end(chars: &[char], at: usize) -> Option<usize> {
-    let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
     if at > 0 && is_word(chars[at - 1]) {
         return None;
     }
@@ -738,7 +957,14 @@ mod tests {
             "\\dv",
             "\\du",
             "\\dx",
+            "\\dp",
+            "\\ddp",
+            "\\dy",
             "\\echo",
+            "\\qecho",
+            "\\warn",
+            "\\setenv",
+            "\\getenv",
             "\\h",
             "\\i",
             "\\if",
@@ -788,5 +1014,22 @@ mod tests {
         assert_eq!(closest("dtt", &all_names()).as_deref(), Some("dt"));
         assert_eq!(closest("conninfo", &all_names()), None);
         assert_eq!(closest("qq", &all_names()).as_deref(), Some("q"));
+    }
+}
+
+#[cfg(test)]
+mod interpolation_tests {
+    use super::interpolate;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn an_escape_string_and_a_nested_comment_keep_their_variables_as_psql_does() {
+        // PostgreSQL 18.6, psql with \set v 1: the backslash-quote does not close E'...', and the comment
+        // nests, so :v is substituted only after the comment has closed.
+        let vars = BTreeMap::from([("v".to_owned(), "1".to_owned())]);
+        assert_eq!(interpolate("SELECT E'it\\'s :v' AS s, :v AS n", &vars), "SELECT E'it\\'s :v' AS s, 1 AS n");
+        assert_eq!(interpolate("/* outer /* inner */ :v */ SELECT :v", &vars), "/* outer /* inner */ :v */ SELECT 1");
+        // A name that ends in e is an identifier, so the quote after it is a standard string.
+        assert_eq!(interpolate("SELECT ne':v', :v", &vars), "SELECT ne':v', 1");
     }
 }

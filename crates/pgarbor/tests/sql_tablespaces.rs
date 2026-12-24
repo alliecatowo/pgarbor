@@ -165,3 +165,26 @@ fn shared_catalog_indexes_are_reported_in_global() {
     let mut s = session(&db, "main");
     assert_eq!(text(&mut s, "SELECT (pg_relation_filepath('pg_authid_rolname_index') LIKE 'global/%')::text"), vec!["true"]);
 }
+
+/// PG adds up the databases whose files are in pg_default. A database whose default tablespace is elsewhere, and
+/// that holds no relation in pg_default, adds nothing, so its presence does not block the size of pg_default.
+/// The size is the current database's, as before this rule (PG also adds the template databases).
+#[test]
+fn a_database_in_another_default_tablespace_does_not_block_pg_default_size() {
+    let db = Database::in_memory().expect("database");
+    let mut main = with_spaces(&db);
+    execute(&mut main, "CREATE DATABASE app TABLESPACE one");
+    assert_eq!(rows(&mut main, "SELECT pg_tablespace_size('pg_default') = pg_database_size(current_database())"), [[Datum::Bool(true)]]);
+}
+
+/// The same database refuses once it holds a relation in pg_default, whose size is not read here.
+#[test]
+fn a_database_with_a_relation_in_pg_default_blocks_pg_default_size() {
+    let db = Database::in_memory().expect("database");
+    let mut main = with_spaces(&db);
+    execute(&mut main, "CREATE DATABASE app TABLESPACE one");
+    let mut app = connect(&db, "app");
+    execute(&mut app, "CREATE TABLE away (a int) TABLESPACE pg_default");
+    drop(app);
+    assert_eq!(error(&mut main, "SELECT pg_tablespace_size('pg_default')").0, "0A000");
+}

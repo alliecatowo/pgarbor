@@ -88,11 +88,13 @@ pub(crate) fn drop_index(cx: &mut ExecContext, table: Oid, index: Oid, d: &Bound
     let address = ObjectAddress { class: ObjClass::Relation, oid: index, sub_id: 0 };
     pgarbor_catalog::drop::plan_drop(&cx.se.env, &[address], DropBehavior::Restrict)?;
     let mut held = SessionLocks::default();
-    let dropped = drop_under(cx, table, index, d, &mut held);
+    let dropped = drop_under(cx, table, index, &mut held);
     held.release(cx).and(dropped)
 }
 
-fn drop_under(cx: &mut ExecContext, table: Oid, index: Oid, d: &BoundDrop, held: &mut SessionLocks) -> Result<()> {
+fn drop_under(cx: &mut ExecContext, table: Oid, index: Oid, held: &mut SessionLocks) -> Result<()> {
+    // The index is named by OID from here on: the name may come to mean another index while the locks wait.
+    let address = ObjectAddress { class: ObjClass::Relation, oid: index, sub_id: 0 };
     held.lock(cx, table)?;
     held.lock(cx, index)?;
     change_catalog(cx, |ddl| ddl.clear_index_valid(index))?;
@@ -105,7 +107,7 @@ fn drop_under(cx: &mut ExecContext, table: Oid, index: Oid, d: &BoundDrop, held:
     let outcome = loop {
         cx.txn.check_interrupts()?;
         match cx.txn.lock_ddl() {
-            Ok(()) => break run_ddl(cx, |ddl| ddl.drop_by_names(d.kind, &d.targets, d.if_exists, DropBehavior::Restrict))?.1,
+            Ok(()) => break run_ddl(cx, |ddl| ddl.drop_objects(&[address], DropBehavior::Restrict))?.1,
             Err(e) if is_catalog_retry(&e) => refresh(cx)?,
             Err(e) => return Err(e),
         }
@@ -481,7 +483,10 @@ fn correct_row(
                 Holder::Unsettled(key) => return Ok(Outcome::Unsettled(key)),
             }
         } else if let (Some(row), true, false) = (&row, idx.is_compared(), idx.deferrable) {
-            index_unfinished::check_compared(ex, td, idx, rowid, row)?;
+            // Waiting here would hold this batch's row locks, which the writer of the other row may need.
+            if let Some(key) = index_unfinished::compared_undecided(ex, td, idx, rowid, row)? {
+                return Ok(Outcome::Unsettled(key));
+            }
         }
         ex.txn().write_if_unchanged(&e.key, Some(&e.value), &[&at])?;
         written.keys.insert(e.key.clone());

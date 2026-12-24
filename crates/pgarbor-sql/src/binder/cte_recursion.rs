@@ -209,16 +209,43 @@ fn walk<'a, 'b, 'e>(b: &'a mut Binder<'e>, name: &'b str, strict: bool) -> Walk<
 
 /// Whether a data-modifying item names itself anywhere.
 pub(super) fn reads(b: &mut Binder, query: &Query, name: &str) -> bool {
-    let mut relations = Vec::new();
-    let _ = sqlparser::ast::visit_relations(query, |relation| {
-        relations.push(relation.clone());
-        ControlFlow::<()>::Continue(())
-    });
+    // The relations the statement names itself; those of its sub-queries depend on their WITH clauses.
+    let mut direct = DirectRelations::default();
+    let _ = query.body.visit(&mut direct);
     let mut walk = walk(b, name, false);
-    relations.iter().for_each(|r| {
+    let _ = walk.query(query, Context::Plain);
+    for cte in query.with.iter().flat_map(|w| &w.cte_tables) {
+        let hidden = walk.name_of(&cte.alias.name);
+        walk.hidden.push(hidden);
+    }
+    direct.found.iter().for_each(|r| {
         let _ = walk.relation(r, Context::Plain);
     });
     walk.references > 0
+}
+
+#[derive(Default)]
+struct DirectRelations {
+    depth: usize,
+    found: Vec<ObjectName>,
+}
+
+impl Visitor for DirectRelations {
+    type Break = ();
+    fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+        self.depth += 1;
+        ControlFlow::Continue(())
+    }
+    fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+        self.depth -= 1;
+        ControlFlow::Continue(())
+    }
+    fn pre_visit_relation(&mut self, relation: &ObjectName) -> ControlFlow<()> {
+        if self.depth == 0 {
+            self.found.push(relation.clone());
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 /// Check the query of the item `name` of a WITH RECURSIVE clause, defined at `def_pos`. `clauses`

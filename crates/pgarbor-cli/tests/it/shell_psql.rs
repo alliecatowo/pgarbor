@@ -104,12 +104,111 @@ fn dump_keeps_schema_and_function_privileges_and_round_trips() {
     assert_eq!(std::fs::read_to_string(&second).unwrap(), text);
 }
 
+/// A column grant on a view is dumped as PostgreSQL 18.6 `pg_dump` writes it: `GRANT SELECT(a) ON TABLE`
+/// for the view (oracle: `pg_dump` of `grant select (a) on v to public`).
 #[test]
-fn dump_refuses_a_column_grant_on_a_view_rather_than_losing_it() {
+fn dump_writes_a_column_grant_on_a_view_as_pg_dump_does() {
     let c = Cli::new();
     c.init();
     c.sql("main", "create view v as select 1 as a; grant select (a) on v to public");
     let out = c.run(&["dump", path(&c.db)]);
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("column privileges of a view"));
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("GRANT SELECT(a) ON TABLE public.v TO PUBLIC;"));
+}
+
+/// `\g`, `\gx`, `\gset` and `\gexec` end their statements; `\g` alone sends the previous query
+/// again; the expected bytes are psql 18.6's for the same input.
+#[test]
+fn send_commands_end_statements_and_store_or_run_their_results() {
+    let (code, out, err) = shell("select 1 as a \\gset p_\n\\echo :p_a\nselect 'select 7 as z' \\gexec\nselect 1 where false \\gset\nselect 2 \\gx\n\\g\nselect 3 as c, null as n \\gset q_\n\\echo [:q_c] [:q_n]\nselect 4 \\gset x_\ncreate temp table tg(x int) \\gset\nselect 'select 5' \\gexec\n");
+    assert_eq!(code, 0);
+    assert_eq!(out, "1\n z \n---\n 7\n(1 row)\n\n-[ RECORD 1 ]\n?column? | 2\n\n ?column? \n----------\n        2\n(1 row)\n\n[3] [:q_n]\nCREATE TABLE\n ?column? \n----------\n        5\n(1 row)\n\n");
+    assert_eq!(err, "no rows returned for \\gset\ninvalid variable name: \"x_?column?\"\n");
+}
+
+/// `\gdesc` lists the columns of a result without running the statement, or says there are none.
+#[test]
+fn gdesc_lists_columns_without_running_the_statement() {
+    let (code, out, err) = shell("select 1 as a, 'x'::text as bb \\gdesc\nselect nope \\gdesc\n\\echo next\ncreate temp table td(x int) \\gdesc\nselect 1 where false \\gdesc\n");
+    assert_eq!(code, 0);
+    assert_eq!(out, " Column |  Type   \n--------+---------\n a      | integer\n bb     | text\n(2 rows)\n\nnext\nThe command has no result, or the result has no columns.\n  Column  |  Type   \n----------+---------\n ?column? | integer\n(1 row)\n\n");
+    assert_eq!(err, "ERROR:  column \"nope\" does not exist\nLINE 1: select nope \n               ^\n");
+}
+
+/// `\;` inside a line separates statements, each with its own result; the expected bytes are
+/// psql 18.6's for the same input.
+#[test]
+fn backslash_semicolon_runs_each_part_with_its_own_result() {
+    let (code, out, err) = shell("select 1 as a \\; select 2 as b;\nselect 3 \\; select 4 \\g\n\\echo done\n");
+    assert_eq!(code, 0);
+    assert_eq!(out, " a \n---\n 1\n(1 row)\n\n b \n---\n 2\n(1 row)\n\n ?column? \n----------\n        3\n(1 row)\n\n ?column? \n----------\n        4\n(1 row)\n\ndone\n");
+    assert_eq!(err, "");
+}
+
+/// `\set` takes a quoted value without its quotes; `:'name'`, `:"name"` and `:{?name}` expand; the
+/// result variables ERROR, SQLSTATE, ROW_COUNT and LAST_ERROR_MESSAGE follow each query. The expected
+/// bytes are psql 18.6's for the same input.
+#[test]
+fn variables_expand_and_result_variables_follow_each_query() {
+    let (code, out, err) = shell("\\set v 'hi there'\nselect :'v' as q, :\"v\" as dq;\n\\echo :{?v} :{?nope}\nselect 1 from generate_series(1,3);\n\\echo :ROW_COUNT :SQLSTATE\nselect nope;\n\\echo [:ERROR] [:SQLSTATE] [:LAST_ERROR_MESSAGE]\n\\unset v\n\\echo [:v]\n\\set n 5\n\\echo :n\n");
+    assert_eq!(code, 0);
+    assert_eq!(out, "TRUE FALSE\n ?column? \n----------\n        1\n        1\n        1\n(3 rows)\n\n3 00000\n[true] [42703] [column \"nope\" does not exist]\n[:v]\n5\n");
+    assert_eq!(err, "ERROR:  column \"hi there\" does not exist\nLINE 1: select 'hi there' as q, \"hi there\" as dq;\n                                ^\nERROR:  column \"nope\" does not exist\nLINE 1: select nope;\n               ^\n");
+}
+
+/// psql starts LAST_ERROR_MESSAGE and LAST_ERROR_SQLSTATE empty, and `\!` sets SHELL_ERROR and
+/// SHELL_EXIT_CODE from the command's exit status (oracle: psql 18.6 on the same input).
+#[test]
+fn last_error_and_shell_result_variables_start_and_follow_as_psql_sets_them() {
+    let (code, out, _) = shell("\\echo [:LAST_ERROR_MESSAGE] [:LAST_ERROR_SQLSTATE]\n\\! true\n\\echo [:SHELL_ERROR] [:SHELL_EXIT_CODE]\n\\! false\n\\echo [:SHELL_ERROR] [:SHELL_EXIT_CODE]\n");
+    assert_eq!(code, 0);
+    assert_eq!(out, "[] [00000]\n[false] [0]\n[true] [1]\n");
+}
+
+/// `\o |COMMAND` sends the output into the command. Closing it with `\o` waits for the command and
+/// sets SHELL_ERROR and SHELL_EXIT_CODE; a command that exits 3 gives `[true] [3]`.
+#[test]
+fn output_piped_to_a_command_reaches_its_stdin_and_sets_the_exit_status() {
+    let (code, out, _) = shell("\\o | tr a-z A-Z\nselect 'piped' as w;\n\\o\n\\echo [:SHELL_ERROR] [:SHELL_EXIT_CODE]\n\\o |cat >/dev/null; exit 3\nselect 1 as one;\n\\o\n\\echo [:SHELL_ERROR] [:SHELL_EXIT_CODE]\n");
+    assert_eq!(code, 0);
+    assert_eq!(out, "   W   \n-------\n PIPED\n(1 ROW)\n\n[false] [0]\n[true] [3]\n");
+}
+
+/// A backtick in a backslash argument runs its command and takes the output without one final
+/// newline; the exit status sets SHELL_ERROR and SHELL_EXIT_CODE. Backticks inside single quotes
+/// stay as typed (oracle: psql 18.6 on the same input).
+#[test]
+fn backticks_in_a_backslash_argument_take_the_command_output() {
+    let (code, out, _) = shell("\\set bt `echo hi`\n\\echo [:bt]\n\\set n `echo 5; exit 2`\n\\echo [:n] [:SHELL_ERROR] [:SHELL_EXIT_CODE]\n\\set q 'a`b`c'\n\\echo [:q]\n");
+    assert_eq!(code, 0);
+    assert_eq!(out, "[hi]\n[5] [true] [2]\n[a`b`c]\n");
+}
+
+/// Each `-c` is its own input source: a bare `\g` in a later one has no previous query, so it sends
+/// nothing and prints nothing (oracle: psql 18.6, `-c 'select 7 as seven' -c '\g'`).
+#[test]
+fn a_bare_send_command_in_its_own_command_string_sends_nothing() {
+    let c = Cli::new();
+    c.init();
+    let out = c.run(&["shell", path(&c.db), "-X", "-c", "select 7 as seven", "-c", "\\g"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), " seven \n-------\n     7\n(1 row)\n\n");
+    assert!(out.stderr.is_empty());
+}
+
+#[test]
+fn an_if_that_an_included_file_leaves_open_does_not_skip_its_caller() {
+    // psql 18.6 keeps a conditional stack per input: the included file reports its own open \if at its end,
+    // and the including file goes on.
+    let c = Cli::new();
+    c.init();
+    let inner = c.dir.path().join("inner.sql");
+    std::fs::write(&inner, "\\if false\nselect 'skipped';\n").unwrap();
+    let outer = c.dir.path().join("outer.sql");
+    std::fs::write(&outer, format!("\\i {}\nselect 2;\n", path(&inner))).unwrap();
+    let out = c.run(&["shell", path(&c.db), "-f", path(&outer)]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), " ?column? \n----------\n        2\n(1 row)\n\n");
+    let expected = format!("psql:{}:2: error: reached EOF without finding closing \\endif(s)\n", path(&inner));
+    assert_eq!(String::from_utf8_lossy(&out.stderr), expected);
 }

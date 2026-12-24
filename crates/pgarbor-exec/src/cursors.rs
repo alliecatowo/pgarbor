@@ -278,6 +278,12 @@ impl Motion<'_, '_> {
 
     /// PG `DoPortalRunFetch`: the rows go to `out` (FETCH), or nowhere (MOVE). Returns the processed count.
     fn run(&mut self, dir: Direction, count: i64, mut out: Option<&mut Vec<Row>>) -> Result<u64> {
+        // A query that changes data runs all of its rows at its first motion, even one that fetches none (PG
+        // `PORTAL_ONE_RETURNING` materializes before the fetch count is applied). The rows then start at the beginning.
+        if matches!(self.source, Source::Unstarted { .. }) {
+            let rows = self.source.read(self.cx.as_deref_mut(), true, None)?;
+            self.source = Source::rows(rows);
+        }
         let (mut forward, mut count) = match dir {
             Direction::Forward if count < 0 => (false, count.saturating_neg()),
             Direction::Forward => (true, count),

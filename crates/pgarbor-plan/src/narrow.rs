@@ -401,12 +401,15 @@ impl Cutter<'_, '_> {
                 (pass(node, cut), if mode == Mode::Exact { mode } else { Mode::Projects })
             }
             NodeKind::Append(n) => {
-                let mut widths = vec![0f64; need.len()];
+                // The keys it merges by come from the children, too, behind the columns that are wanted.
+                let mut read = need.to_vec();
+                read.extend(marks.own.0.iter().filter(|s| !need.contains(s)));
+                let mut widths = vec![0f64; read.len()];
                 for child in &mut n.children {
-                    let cut = self.cut(child, need, Mode::Exact)?;
+                    let cut = self.cut(child, &read, Mode::Exact)?;
                     widths.iter_mut().zip(&cut.widths).for_each(|(w, c)| *w = w.max(*c));
                 }
-                (retarget(node, need, widths), mode)
+                (retarget(node, &read, widths), mode)
             }
             NodeKind::SetOp(n) => {
                 for child in [&mut n.left, &mut n.right] {
@@ -536,7 +539,10 @@ fn pick<T: Clone>(all: &[T], slots: &[usize]) -> Vec<T> {
 fn kept_targets(exprs: &[BoundExpr], need: &[usize]) -> Vec<usize> {
     let mut kept = Slots::of(need);
     kept.add_all(exprs.iter().enumerate().filter(|(_, e)| e.contains_srf() || is_volatile(e)).map(|(i, _)| i));
-    kept.0
+    // The kept targets stay in their list order: a volatile one runs in that order, as PostgreSQL runs it.
+    let mut kept = kept.0;
+    kept.sort_unstable();
+    kept
 }
 
 /// `node` returns the targets `kept` now.

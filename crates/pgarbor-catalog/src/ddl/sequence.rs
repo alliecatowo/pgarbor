@@ -438,6 +438,11 @@ impl<'a> CatalogTxn<'a> {
         identity: bool,
     ) -> Result<Oid> {
         let resolved = resolve_sequence_options(options, None, Some(type_oid))?;
+        let persistence = match options.logged {
+            Some(true) if persistence != Persistence::Temp => Persistence::Permanent,
+            Some(false) if persistence != Persistence::Temp => Persistence::Unlogged,
+            _ => persistence,
+        };
         let seq = build_sequence(oid, name, namespace, owner, persistence, &resolved, Some(owned_by), identity);
         self.put(CatalogObject::Sequence(seq))?;
         self.record_created(ObjectAddress::relation(oid));

@@ -13,7 +13,7 @@ use pgarbor_catalog::model::stats::{
 use pgarbor_catalog::{CatalogEnv, Index};
 use pgarbor_catalog::Relation;
 use pgarbor_common::{Oid, Result};
-use pgarbor_sql::ir::{BoolOp, BoundExpr, ExprKind, OpExpr};
+use pgarbor_sql::ir::{BoolTestKind, BoolOp, BoundExpr, ExprKind, OpExpr};
 use pgarbor_types::physical::{rows_of_width, rows_per_page, typical_width};
 use pgarbor_types::{tid, Datum};
 
@@ -249,6 +249,18 @@ impl<'a> RelEstimate<'a> {
                 },
                 _ => cost::sel_of(e),
             },
+            // `V` is `V = true` (`boolvarsel`).
+            ExprKind::Column(c) => match self.column(c.attnum) {
+                Some(_) => self.equal(c.attnum, Some(&Datum::Bool(true))),
+                None => cost::sel_of(e),
+            },
+            ExprKind::BooleanTest(t) => match &strip_relabel(&t.arg).kind {
+                ExprKind::Column(c) => match self.column(c.attnum) {
+                    Some(s) => self.boolean_test(t.test, s),
+                    None => cost::sel_of(e),
+                },
+                _ => cost::boolean_test(t.test, self.clause(&t.arg)),
+            },
             // By the first column alone (`rowcomparesel`).
             ExprKind::RowCompare(r) => match (r.ops.first(), r.left.first(), r.right.first()) {
                 (Some(op), Some(l), Some(r)) => {
@@ -263,6 +275,25 @@ impl<'a> RelEstimate<'a> {
             },
         };
         sel.clamp(0.0, 1.0)
+    }
+
+    /// Selectivity of a test of a boolean column (`booltestsel`).
+    fn boolean_test(&self, test: BoolTestKind, stats: &ColumnStats) -> f64 {
+        let unknown = f64::from(stats.null_frac);
+        let most = stats.slot(KIND_MCV).and_then(|s| s.values.first().zip(s.numbers.first()));
+        let is_true = match most {
+            Some((Datum::Bool(true), share)) => f64::from(*share),
+            Some((_, share)) => 1.0 - f64::from(*share) - unknown,
+            None => (1.0 - unknown) / 2.0,
+        };
+        match test {
+            BoolTestKind::IsUnknown => unknown,
+            BoolTestKind::IsNotUnknown => 1.0 - unknown,
+            BoolTestKind::IsTrue => is_true,
+            BoolTestKind::IsNotTrue => 1.0 - is_true,
+            BoolTestKind::IsFalse => 1.0 - is_true - unknown,
+            BoolTestKind::IsNotFalse => is_true + unknown,
+        }
     }
 
     /// Selectivity of `column @> array` and `column && array` by the frequency of the elements (`arraycontsel`).
@@ -338,8 +369,14 @@ impl<'a> RelEstimate<'a> {
         match self.column(attnum).map(|c| f64::from(c.distinct)) {
             Some(n) if n > 0.0 => n.min(whole),
             Some(n) if n < 0.0 => (-n * whole).round().max(1.0),
+            _ if self.is_bool(attnum) => whole.min(2.0),
             _ => whole.min(DEFAULT_DISTINCT),
         }
+    }
+
+    fn is_bool(&self, attnum: i16) -> bool {
+        let rel = self.env.snapshot().relation(self.table);
+        rel.is_some_and(|r| r.columns.iter().any(|c| c.attnum == attnum && c.type_id == pgarbor_types::TypeId::BOOL))
     }
 
     /// Number of distinct values, unless it would only be the default for a column nobody counted.

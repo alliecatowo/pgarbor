@@ -107,13 +107,15 @@ fn a_drop_of_the_original_deadlocks_and_the_rebuild_goes_on() {
         // wake-up does not turn the order of the two deadlock checks around.
         let longest = "SELECT max(clock_timestamp() - waitstart) > interval '300 ms' FROM pg_locks WHERE mode = 'AccessExclusiveLock' AND NOT granted";
         let start = Instant::now();
-        while rows(&mut writer, longest) != [[Datum::Bool(true)]] {
-            assert!(start.elapsed() < Duration::from_secs(20), "the drop does not wait");
+        let mut drop_aged = false;
+        while drop_waited && !drop_aged && start.elapsed() < Duration::from_secs(20) {
+            drop_aged = rows(&mut writer, longest) == [[Datum::Bool(true)]];
             std::thread::sleep(Duration::from_millis(5));
         }
         execute(&mut writer, "COMMIT");
         assert!(reindex_waited, "REINDEX did not wait for the writer");
         assert!(drop_waited, "DROP INDEX did not wait behind REINDEX");
+        assert!(drop_aged, "the drop does not wait");
         assert_eq!(reindex.join().expect("reindex thread"), Ok(()));
         // The rebuild then waits for the snapshot of the drop, which waits for the rebuild's lock. PG 18.6 ends the
         // drop, whose wait is the older one.

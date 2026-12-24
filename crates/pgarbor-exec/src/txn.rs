@@ -273,6 +273,16 @@ pub trait ExecTxn: KvWrite {
         self.scan(lower, upper)?.collect()
     }
 
+    /// Whether `key` holds what only this transaction reads and no commit applies.
+    /// `Txn::keep_frozen_contents`.
+    fn keep_frozen_contents(&mut self, _relation: RelId) -> Result<()> {
+        Ok(())
+    }
+
+    fn is_private(&self, _key: &[u8]) -> bool {
+        false
+    }
+
     /// Entries as of the latest commit, merged with this transaction's writes. For constraint checks
     /// that hold a lock excluding concurrent writers of what they read.
     fn latest_scan_vec(
@@ -721,6 +731,10 @@ macro_rules! read_methods {
         upper: std::ops::Bound<&[u8]>,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         self.inner().scan_frozen(at, lower, upper)
+    }
+
+    fn is_private(&self, key: &[u8]) -> bool {
+        self.txn().is_private(key)
     }
 
     fn latest_scan_vec(
@@ -1200,6 +1214,9 @@ impl ExecTxn for TxnKv<'_> {
     fn note_temp_drop(&mut self) {
         self.txn_mut().note_temp_drop();
     }
+    fn keep_frozen_contents(&mut self, relation: RelId) -> Result<()> {
+        self.txn_mut().keep_frozen_contents(relation)
+    }
     fn note_storage_change(&mut self, relation: RelId, change: StorageChange) {
         self.txn_mut().note_storage_change(relation, change);
     }
@@ -1321,14 +1338,40 @@ impl ExecTxn for Reader<'_> {
     fn ensure_rewrite_snapshot(&mut self, _tables: &[RelId]) -> Result<()> {
         Err(read_only_worker())
     }
-    fn advisory_lock(&mut self, _key: AdvisoryKey, _mode: AdvisoryMode, _scope: AdvisoryScope, _wait: bool) -> Result<bool> {
-        Err(read_only_worker())
+    fn advisory_lock(&mut self, key: AdvisoryKey, mode: AdvisoryMode, scope: AdvisoryScope, wait: bool) -> Result<bool> {
+        let taken = pgarbor_core::locks::advisory::lock(self.txn(), key, mode, scope, wait)?;
+        if taken && self.worker {
+            self.held.push((key, mode, scope));
+        }
+        Ok(taken)
     }
-    fn advisory_unlock(&mut self, _key: AdvisoryKey, _mode: AdvisoryMode) -> Result<UnlockResult> {
-        Err(read_only_worker())
+    fn advisory_unlock(&mut self, key: AdvisoryKey, mode: AdvisoryMode) -> Result<UnlockResult> {
+        if !self.worker {
+            return pgarbor_core::locks::advisory::unlock(self.txn(), key, mode);
+        }
+        // A worker can give up only what it took itself.
+        let own = (key, mode, AdvisoryScope::Session);
+        let Some(found) = self.held.iter().rposition(|held| *held == own) else {
+            return Ok(pgarbor_core::locks::advisory::not_owned(mode));
+        };
+        self.held.remove(found);
+        pgarbor_core::locks::advisory::unlock(self.txn(), key, mode)
     }
     fn advisory_unlock_all(&mut self) -> Result<()> {
-        Err(read_only_worker())
+        if !self.worker {
+            return pgarbor_core::locks::advisory::unlock_all(self.txn());
+        }
+        let mut found = 0;
+        while found < self.held.len() {
+            match self.held[found] {
+                (key, mode, AdvisoryScope::Session) => {
+                    pgarbor_core::locks::advisory::unlock(self.txn(), key, mode)?;
+                    self.held.remove(found);
+                }
+                _ => found += 1,
+            }
+        }
+        Ok(())
     }
     fn alloc_oid(&mut self, _seed: &dyn Fn(&dyn KvRead) -> Result<Oid>) -> Result<Oid> {
         Err(read_only_worker())
@@ -1357,11 +1400,25 @@ pub(crate) struct Reader<'t> {
     stop: &'t AtomicBool,
     /// This participant gave up because of `stop`: its error is not the statement's.
     stopped: &'t Cell<bool>,
+    /// Whether this is a worker and not the leader's own share of the work.
+    worker: bool,
+    /// The advisory locks a worker has taken. It holds them in its leader's name, as PG's lock group does, and gives
+    /// them up when it ends.
+    held: Vec<(AdvisoryKey, AdvisoryMode, AdvisoryScope)>,
+}
+
+impl Drop for Reader<'_> {
+    fn drop(&mut self) {
+        for (key, mode, scope) in std::mem::take(&mut self.held) {
+            // Nothing is left to do for a lock that is gone already.
+            let _ = pgarbor_core::locks::advisory::release(self.kv.txn(), key, mode, scope);
+        }
+    }
 }
 
 impl<'t> Reader<'t> {
-    pub(crate) fn new(txn: &'t pgarbor_core::txn::Txn, stop: &'t AtomicBool, stopped: &'t Cell<bool>) -> Reader<'t> {
-        Reader { kv: txn.reader(), stop, stopped }
+    pub(crate) fn new(txn: &'t pgarbor_core::txn::Txn, stop: &'t AtomicBool, stopped: &'t Cell<bool>, worker: bool) -> Reader<'t> {
+        Reader { kv: txn.reader(), stop, stopped, worker, held: Vec::new() }
     }
     fn txn(&self) -> &pgarbor_core::txn::Txn {
         self.kv.txn()

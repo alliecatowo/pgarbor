@@ -39,14 +39,30 @@ pub(crate) struct SortSize {
 }
 
 impl SortSize {
-    pub fn keeping(self, kept: Option<f64>) -> SortSize {
-        SortSize { kept, ..self }
-    }
 }
 
 impl Cost {
-    /// With the rows sorted afterwards (`cost_tuplesort`).
+    /// With the rows sorted afterwards (`cost_sort`).
     pub fn sorted(self, size: SortSize) -> Cost {
+        let sort = Cost::of_sort(size);
+        Cost { startup: self.total + sort.startup, total: self.total + sort.total }
+    }
+
+    /// With the rows sorted afterwards that are equal on keys by which they are sorted already, in `groups` batches
+    /// (`cost_incremental_sort`).
+    pub fn sorted_by_groups(self, size: SortSize, groups: f64) -> Cost {
+        let rows = size.rows.max(2.0);
+        let groups = groups.clamp(1.0, rows);
+        let read = (self.total - self.startup) / groups;
+        let sort = Cost::of_sort(SortSize { rows: rows / groups, ..size });
+        let startup = sort.startup + self.startup + read;
+        let run = (sort.total - sort.startup) + (sort.total + read) * (groups - 1.0);
+        // Rows are copied and compared to find the end of a batch, and the sort is set up anew for each.
+        Cost { startup, total: startup + run + CPU_TUPLE_COST * rows + 2.0 * CPU_TUPLE_COST * groups }
+    }
+
+    /// `cost_tuplesort`.
+    fn of_sort(size: SortSize) -> Cost {
         const PAGE: f64 = 8192.0;
         let rows = size.rows.max(2.0);
         let bytes = |rows: f64| rows * (24.0 + (size.width / 8.0).ceil() * 8.0);
@@ -64,8 +80,7 @@ impl Cost {
         } else {
             2.0 * CPU_OPERATOR_COST * rows * rows.log2()
         };
-        let startup = self.total + compared;
-        Cost { startup, total: startup + CPU_OPERATOR_COST * rows }
+        Cost { startup: compared, total: compared + CPU_OPERATOR_COST * rows }
     }
 
     /// With the sorted rows grouped on `keys` keys (`cost_agg`, or `cost_group` without aggregates).
@@ -80,15 +95,35 @@ impl Cost {
         let startup = self.total + CPU_OPERATOR_COST * (keys as f64 + transitions) * rows;
         Cost { startup, total: startup + CPU_TUPLE_COST * groups }
     }
-}
 
-/// Whether grouping the rows of `size` into `groups` groups on `keys` keys sorts them first rather than hashing
-/// them (`cost_agg`, `add_path`). `transitions` counts the operators the aggregates evaluate per row.
-/// The sorted groups come out in a useful order, so they win unless hashing is clearly cheaper.
-pub(crate) fn sorts_to_group(input: Cost, size: SortSize, groups: f64, keys: usize, transitions: f64) -> bool {
-    let sorted = input.sorted(size).grouped(size.rows, groups, keys, transitions, true);
-    let hashed = input.hashed(size.rows, groups, keys, transitions);
-    sorted.total < hashed.total || (sorted.total <= hashed.total * FUZZ && sorted.startup <= hashed.startup * FUZZ)
+    /// Of the first part `fraction` of the rows.
+    pub fn part(self, fraction: f64) -> f64 {
+        self.startup + fraction * (self.total - self.startup)
+    }
+
+    /// With the part of the `rows` rows written out for which `groups` groups leave no room in `memory` bytes (`cost_agg`).
+    /// The table keeps `states` transition values for each.
+    pub fn spilled(self, rows: f64, width: f64, groups: f64, states: usize, memory: f64) -> Cost {
+        const PAGE: f64 = 8192.0;
+        // An entry of the table, the tuple with the keys and the states (`hash_agg_entry_size`). At least 4 partitions are
+        // written, each through a buffer of a page (`hash_agg_set_limits`).
+        let aligned = |bytes: f64| (bytes / 8.0).ceil() * 8.0;
+        let entry = 16.0 + aligned(16.0 + width) + 8.0 * states as f64;
+        let within = |partitions: f64| {
+            let buffers = (partitions + 1.0) * PAGE;
+            if memory > 4.0 * buffers { memory - buffers } else { memory * 0.75 }
+        };
+        if groups * entry <= memory {
+            return self;
+        }
+        let partitions = (1.0 + 1.5 * groups * entry / memory).min(memory * 0.25 / PAGE - 1.0).clamp(4.0, 1024.0).floor().log2().ceil().exp2();
+        let limit = within(partitions);
+        let batches = (groups * entry / limit).max(groups / (limit / entry).max(1.0)).ceil().max(1.0);
+        let depth = (batches.ln() / partitions.max(2.0).ln()).ceil();
+        let pages = rows * (24.0 + aligned(width)) / PAGE * depth;
+        let written = pages * 2.0 * RANDOM_PAGE_COST + depth * rows * 2.0 * CPU_TUPLE_COST;
+        Cost { startup: self.startup + written, total: self.total + written + pages * 2.0 * SEQ_PAGE_COST }
+    }
 }
 
 /// Search of a btree index, without the table rows it leads to.
