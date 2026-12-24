@@ -171,6 +171,7 @@ mod tests {
     #[test]
     fn row_fields_preserve_metadata_and_use_text_for_simple_query() {
         let columns = vec![ColumnInfo {
+            record_shape: -1,
             name: "answer".to_string(),
             type_oid: 23,
             type_mod: -1,

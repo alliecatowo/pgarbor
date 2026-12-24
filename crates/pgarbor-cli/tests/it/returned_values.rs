@@ -137,3 +137,19 @@ fn a_generic_plan_is_not_planned_with_null_for_its_parameters() {
     let rows = c.rows("main", "EXPLAIN (GENERIC_PLAN, COSTS OFF) SELECT * FROM pp WHERE a = $1");
     assert_eq!(rows.as_array().map(Vec::len), Some(5), "{rows}");
 }
+
+#[test]
+fn a_record_holding_a_composite_value_prints_no_dropped_attributes() {
+    let c = Cli::new();
+    c.init();
+    c.sql("main", "CREATE TYPE inr AS (p int, q text, r int)");
+    c.sql("main", "ALTER TYPE inr DROP ATTRIBUTE q");
+    c.sql("main", "CREATE FUNCTION p2(OUT i inr, OUT n int) LANGUAGE plpgsql AS 'begin i := row(1,2); n := 3; end'");
+    c.sql("main", "CREATE FUNCTION rr() RETURNS record LANGUAGE plpgsql AS 'declare v inr; begin v := row(1,2); return row(row(v,7), 8); end'");
+    c.sql("main", "CREATE FUNCTION rt() RETURNS TABLE (i inr, n int) LANGUAGE plpgsql AS 'declare v inr; begin v := row(1,2); return query select v, 1; i := v; n := 2; return next; end'");
+    assert_eq!(c.rows("main", "SELECT p2()"), json!([["(\"(1,2)\",3)"]]));
+    assert_eq!(c.rows("main", "SELECT rr()"), json!([["(\"(\"\"(1,2)\"\",7)\",8)"]]));
+    assert_eq!(c.rows("main", "SELECT rt()"), json!([["(\"(1,2)\",1)"], ["(\"(1,2)\",2)"]]));
+    assert_eq!(c.rows("main", "SELECT row(row(1,2)::inr, 7)"), json!([["(\"(1,2)\",7)"]]));
+    assert_eq!(c.rows("main", "SELECT r FROM (SELECT row(row(1,2)::inr, 7) r OFFSET 0) s"), json!([["(\"(1,2)\",7)"]]));
+}

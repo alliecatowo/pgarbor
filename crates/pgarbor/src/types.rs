@@ -70,6 +70,17 @@ pub struct ColumnInfo {
     pub table_oid: Oid,
     /// Attribute number in `table_oid` or 0.
     pub column_attnum: i16,
+    /// The typmod naming the field types of an anonymous `record` (or `record[]`) column, else -1.
+    /// It is internal: RowDescription reports `type_mod`, values are printed with this.
+    pub record_shape: i32,
+}
+
+impl ColumnInfo {
+    /// The type to print and send the column's values as.
+    pub fn value_type(&self) -> pgarbor_types::TypeId {
+        let typmod = if self.record_shape >= 0 { self.record_shape } else { self.type_mod };
+        pgarbor_types::TypeId { oid: self.type_oid, typmod }
+    }
 }
 
 /// Result of one statement.
