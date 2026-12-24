@@ -574,8 +574,7 @@ fn conform_composite(ex: &mut Executor, table: Oid, attnum: i16, shape: &Composi
             rowstore::store_version(ex, &td, rowid, &version, &row)?;
         }
     }
-    index_maint::rebuild_all(ex, &td)?;
-    Ok(())
+    index_maint::rebuild_unchecked(ex, &td)
 }
 
 /// Parameters of a sequence from the snapshot of the session environment.

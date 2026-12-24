@@ -85,6 +85,39 @@ fn an_index_on_a_composite_type_follows_its_attributes() {
     assert_eq!(seen(&mut s, "INSERT INTO h VALUES (4, ROW(3, null))"), twice);
 }
 
+/// PostgreSQL does not check an index when a dropped attribute makes keys equal.
+#[test]
+fn keys_made_equal_by_a_dropped_attribute_stay_and_later_ones_are_refused() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TYPE c AS (a int, b int); CREATE TABLE r (v c PRIMARY KEY, n int); CREATE TABLE l (v c[] UNIQUE)");
+    execute(&mut s, "INSERT INTO r VALUES (ROW(1,1), 1), (ROW(1,2), 2), (ROW(1,3), 3)");
+    execute(&mut s, "INSERT INTO l VALUES (ARRAY[ROW(1,1)::c]), (ARRAY[ROW(1,2)::c])");
+    execute(&mut s, "ALTER TYPE c DROP ATTRIBUTE b");
+    let taken = "23505 duplicate key value violates unique constraint \"r_pkey\"";
+    let unbuilt = "23505 could not create unique index \"r_pkey\"";
+    assert_eq!(seen(&mut s, "SELECT count(*) FROM r WHERE v = ROW(1)::c"), "3");
+    assert_eq!(seen(&mut s, "REINDEX TABLE r"), unbuilt);
+    // The row that was first under the key goes; the others still have it.
+    execute(&mut s, "DELETE FROM r WHERE n = 1");
+    assert_eq!(seen(&mut s, "INSERT INTO r VALUES (ROW(1), 9)"), taken);
+    execute(&mut s, "INSERT INTO r VALUES (ROW(1), 9) ON CONFLICT DO NOTHING");
+    execute(&mut s, "INSERT INTO r VALUES (ROW(1), 9) ON CONFLICT (v) DO UPDATE SET n = 77");
+    execute(&mut s, "UPDATE r SET n = n + 100");
+    assert_eq!(seen(&mut s, "SELECT string_agg(n::text, ',' ORDER BY n) FROM r"), "103,177");
+    execute(&mut s, "DELETE FROM l WHERE ctid = (SELECT min(ctid) FROM l)");
+    assert_eq!(seen(&mut s, "INSERT INTO l VALUES (ARRAY[ROW(1)::c])"), "23505 duplicate key value violates unique constraint \"l_v_key\"");
+    // Writing the indexes again, as these do, does not check them either.
+    execute(&mut s, "ALTER TYPE c ADD ATTRIBUTE z int; CLUSTER r USING r_pkey");
+    execute(&mut s, "VACUUM FULL r");
+    assert_eq!(seen(&mut s, "SELECT count(*) FROM r WHERE v = ROW(1, null)::c"), "2");
+    execute(&mut s, "DELETE FROM r WHERE n = 103");
+    assert_eq!(seen(&mut s, "INSERT INTO r VALUES (ROW(1, null), 9)"), taken);
+    execute(&mut s, "DELETE FROM r");
+    execute(&mut s, "INSERT INTO r VALUES (ROW(1, null), 9)");
+    assert_eq!(seen(&mut s, "INSERT INTO r VALUES (ROW(1, null), 10)"), taken);
+}
+
 #[test]
 fn a_row_made_by_an_earlier_plan_has_the_version_of_the_plan() {
     let db = Database::in_memory().expect("create");

@@ -39,6 +39,9 @@ composite datums with it (`src/backend/catalog/README.attver.md`). A value its t
   file instead of misreading it. A file that was only read, or holds no composite values, stays open to older builds.
 - ALTER TYPE ADD / DROP ATTRIBUTE rebuilds the indexes of the tables that store the type, whose keys have a part for
   each attribute. Stored values are rewritten only when they have no stamp and an attribute was dropped.
+- Such a rebuild, like the ones of CLUSTER and VACUUM FULL, checks no constraint, as in PostgreSQL: a drop can make
+  keys of a unique index equal. The index keeps the other rows of a key under `[key][rowid]`, the form deferrable
+  indexes use, and a unique index on a type of the database looks for such entries before it calls a key free.
 
 ## Not covered
 
