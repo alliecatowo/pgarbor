@@ -294,13 +294,18 @@ pub enum OnCommitAction {
     Drop,
 }
 
+/// `expr_type` of a whole-row partition key (`PARTITION BY LIST (t)`): the table's own rowtype, which
+/// does not exist until the table is created. The catalog stores it as the table's rowtype
+/// (amendment pgarbor-catalog-partition-key-self-rowtype).
+pub const SELF_ROWTYPE: TypeId = TypeId::RECORD;
+
 /// One item of `PARTITION BY strategy (item, ...)`.
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
 pub struct PartitionKeyItemSpec {
     /// Plain column key (folded name).
     pub column: Option<String>,
-    /// Expression key (canonical text + dependencies) and its type.
+    /// Expression key (canonical text + dependencies) and its type; [`SELF_ROWTYPE`] for a whole-row key.
     pub expr: Option<StoredExpr>,
     pub expr_type: Option<TypeId>,
     /// Collation of the expression itself (0 when its type is not collatable).
