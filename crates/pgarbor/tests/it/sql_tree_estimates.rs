@@ -71,3 +71,20 @@ fn numeric_histograms_and_null_array_elements_are_counted_as_postgresql_does() {
     drop(db);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn a_constant_among_the_elements_of_a_column_is_estimated_by_element_frequencies() {
+    let dir = std::env::temp_dir().join(format!("pgarbor-element-estimates-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = Database::create(&dir.join("db.pga"), OpenOptions::default()).unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE m(ia int[])");
+    execute(&mut s, "INSERT INTO m SELECT array[mod(i,25)] FROM generate_series(1,5000) i");
+    execute(&mut s, "ANALYZE m");
+    assert_eq!(estimate(&mut s, "SELECT * FROM m WHERE 4 = ANY(ia)"), "200");
+    assert_eq!(estimate(&mut s, "SELECT * FROM m WHERE 4 <> ALL(ia)"), "4800");
+    drop(s);
+    db.close().unwrap();
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

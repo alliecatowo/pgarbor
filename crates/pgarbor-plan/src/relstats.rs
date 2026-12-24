@@ -30,6 +30,7 @@ const DEFAULT_PAGES: f64 = 10.0;
 const DEFAULT_DISTINCT: f64 = 200.0;
 const DEFAULT_INEQ_SEL: f64 = 1.0 / 3.0;
 pub(crate) const DEFAULT_RANGE_INEQ_SEL: f64 = 0.005;
+const DEFAULT_CONTAIN_SEL: f64 = 0.005;
 const DEFAULT_EQ_SEL: f64 = 0.005;
 
 pub(crate) struct RelEstimate<'a> {
@@ -287,7 +288,7 @@ impl<'a> RelEstimate<'a> {
                 },
                 _ => cost::sel_of(e),
             },
-            ExprKind::ScalarArrayOp(s) => self.array_selectivity(s).unwrap_or_else(|| cost::sel_of(e)),
+            ExprKind::ScalarArrayOp(s) => self.element_of_column(s).or_else(|| self.array_selectivity(s)).unwrap_or_else(|| cost::sel_of(e)),
             // `V` is `V = true` (`boolvarsel`).
             ExprKind::Column(c) => match self.column(c.attnum) {
                 Some(_) => self.equal(c.attnum, Some(&Datum::Bool(true))),
@@ -400,7 +401,6 @@ impl<'a> RelEstimate<'a> {
 
     /// Selectivity of `column @> array` and `column && array` by the frequency of the elements (`arraycontsel`).
     fn contained(&self, e: &BoundExpr) -> Option<f64> {
-        const DEFAULT_CONTAIN_SEL: f64 = 0.005;
         let ExprKind::Op(o) = &e.kind else { return None };
         let [l, r] = o.args.as_slice() else { return None };
         let (l, r) = (strip_relabel(l), strip_relabel(r));
@@ -420,13 +420,7 @@ impl<'a> RelEstimate<'a> {
             return Some(0.0);
         }
         let stats = self.column(column.attnum);
-        let known = stats.and_then(|s| s.slot(KIND_MCELEM));
-        // The list of frequencies ends with the least and the greatest of them.
-        let least = known.and_then(|s| s.numbers.get(s.values.len())).map(|f| f64::from(*f));
-        let frequency = |v: &Datum| {
-            let at = known.and_then(|s| s.values.iter().position(|k| order(k, v) == Some(Ordering::Equal)).and_then(|i| s.numbers.get(i)));
-            at.map_or(least.map_or(DEFAULT_CONTAIN_SEL, |f| (f / 2.0).min(DEFAULT_CONTAIN_SEL)), |f| f64::from(*f))
-        };
+        let frequency = |v: &Datum| self.element_frequency(column.attnum, v);
         let mut distinct: Vec<&Datum> = Vec::new();
         for v in elements.into_iter().filter(|v| !v.is_null()) {
             if !distinct.contains(&v) {
@@ -439,6 +433,31 @@ impl<'a> RelEstimate<'a> {
             1.0 - distinct.into_iter().map(|v| 1.0 - frequency(v)).product::<f64>()
         };
         Some(sel * (1.0 - stats.map_or(0.0, |s| f64::from(s.null_frac))))
+    }
+
+    /// The share of the arrays of a column that hold `v`, by the frequencies of their elements.
+    fn element_frequency(&self, attnum: i16, v: &Datum) -> f64 {
+        let known = self.column(attnum).and_then(|s| s.slot(KIND_MCELEM));
+        // The list of frequencies ends with the least and the greatest of them.
+        let least = known.and_then(|s| s.numbers.get(s.values.len())).map(|f| f64::from(*f));
+        let at = known.and_then(|s| s.values.iter().position(|k| order(k, v) == Some(Ordering::Equal)).and_then(|i| s.numbers.get(i)));
+        at.map_or(least.map_or(DEFAULT_CONTAIN_SEL, |f| (f / 2.0).min(DEFAULT_CONTAIN_SEL)), |f| f64::from(*f))
+    }
+
+    /// `scalararraysel_containment`: `value = ANY (column)` passes the arrays that hold the value, and
+    /// `value <> ALL (column)` the others.
+    fn element_of_column(&self, s: &ScalarArrayOp) -> Option<f64> {
+        let ExprKind::Column(c) = &strip_relabel(&s.right).kind else { return None };
+        let value = self.value(&s.left)?;
+        if !matches!((s.use_or, s.op.name.as_str()), (true, "=") | (false, "<>")) {
+            return None;
+        }
+        if value.is_null() {
+            return Some(0.0);
+        }
+        let not_null = 1.0 - self.column(c.attnum).map_or(0.0, |x| f64::from(x.null_frac));
+        let held = self.element_frequency(c.attnum, value) * not_null;
+        Some(if s.use_or { held } else { 1.0 - held })
     }
 
     fn comparison(&self, e: &BoundExpr) -> f64 {
