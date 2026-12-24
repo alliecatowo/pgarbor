@@ -56,7 +56,7 @@ use std::collections::HashSet;
 use pgarbor_catalog::ddl::common::{is_system_column_name, validate_column_specs};
 use pgarbor_catalog::ddl::spec::{
     ColumnSpec, ConstraintSpec, ConstraintSpecKind, CreateTableSpec, GeneratedSpec, IdentitySpec, LikeClauseParts, LikeComment,
-    SerialKind,
+    PartitionKeySpec, SerialKind,
 };
 use pgarbor_catalog::errors;
 use pgarbor_catalog::model::{GeneratedKind, IdentityKind, Persistence, RelKind};
@@ -273,7 +273,7 @@ fn bind_create_table_plain(b: &mut Binder, ct: &CreateTable) -> Result<BoundStat
     let mut columns = list.columns;
     let scope: Vec<(String, TypeId)> = hierarchy.scope(&columns);
     let schema = b.env.snapshot().namespace(namespace).map(|n| n.name.clone());
-    let tctx = ConstraintTableCtx { table_name: table.clone(), table_oid: None, columns: scope.clone(), schema };
+    let tctx = ConstraintTableCtx { table_name: table.clone(), table_oid: None, columns: scope.clone(), schema: schema.clone() };
     let pending = pending_constraints(ct, &layout, &columns, &list.written);
     let mut constraints = bind_key_constraints(b, &pending, &tctx)?;
 
@@ -307,7 +307,7 @@ fn bind_create_table_plain(b: &mut Binder, ct: &CreateTable) -> Result<BoundStat
         }
     }
     // Defaults and generation expressions, in the scope of all columns (a generated column may use later ones).
-    stored::table_row_scope(b, &table, &scope, None)?;
+    stored::table_row_scope_in(b, schema.as_deref(), &table, &scope, None)?;
     let outcome = bind_column_exprs(b, ct, &likes, &mut columns, &list.written, &list.like_of, &scope);
     b.scopes.pop();
     outcome?;
@@ -320,10 +320,15 @@ fn bind_create_table_plain(b: &mut Binder, ct: &CreateTable) -> Result<BoundStat
         _ => None,
     };
     if let Some(by) = &ct.partition_by {
-        stored::table_row_scope(b, &table, &scope, None)?;
+        stored::table_row_scope_in(b, schema.as_deref(), &table, &scope, None)?;
         let key = ddl_partition::bind_partition_by(b, by, &scope, &columns, &hierarchy, &layout);
         b.scopes.pop();
         spec.extra.partition_key = Some(key?);
+    }
+    // DefineRelation checks the partition key of each unique key before the REFERENCES targets are resolved
+    // (PostgreSQL resolves those after the table is defined), so that error comes first.
+    if let Some(key) = &spec.extra.partition_key {
+        check_unique_keys_cover_partition_key(&constraints, key, &table)?;
     }
     for fk in [false, true] {
         for p in pending.iter().filter(|p| !p.is_key() && p.is_foreign_key() == fk) {
@@ -807,6 +812,31 @@ fn pending_constraints<'a>(
     out
 }
 
+/// Every PRIMARY KEY and UNIQUE constraint of a partitioned table names each partition key column (the
+/// catalog's `check_partitioned_unique` makes the same check for every index; this is the early copy that
+/// keeps CREATE TABLE's order). Expression keys are left to the catalog check.
+fn check_unique_keys_cover_partition_key(constraints: &[ConstraintSpec], key: &PartitionKeySpec, table: &str) -> Result<()> {
+    for c in constraints {
+        let (what, columns) = match &c.kind {
+            ConstraintSpecKind::PrimaryKey { columns, .. } => ("PRIMARY KEY", columns),
+            ConstraintSpecKind::Unique { columns, .. } => ("UNIQUE", columns),
+            _ => continue,
+        };
+        for column in key.items.iter().filter_map(|item| item.column.as_ref()) {
+            if !columns.contains(column) {
+                return Err(PgError::new(
+                    SqlState::FEATURE_NOT_SUPPORTED,
+                    "unique constraint on partitioned table must include all partitioning columns",
+                )
+                .with_detail(format!(
+                    "{what} constraint on table \"{table}\" lacks column \"{column}\" which is part of the partition key."
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// PRIMARY KEY and UNIQUE constraints (`transformIndexConstraints`); errors point at the constraint.
 fn bind_key_constraints(
     b: &mut Binder,
@@ -1104,7 +1134,7 @@ fn bind_create_table_as_plain(b: &mut Binder, ct: &CreateTable) -> Result<BoundS
         query,
         &QueryCtx { column_aliases: Vec::new(), top_level: false, keep_unknown_outputs: false },
     )?;
-    let columns = ctas_columns(&bq, &aliases)?;
+    let columns = ctas_columns(b, &bq, &aliases)?;
     order::check_ctas_collations(b, &bq, &columns)?;
     // PG checks the target name after analysis and before the query runs. A relation that exists is
     // either skipped (IF NOT EXISTS) or refused (42P07) here, so the planner never folds the query
@@ -1204,7 +1234,7 @@ pub fn bind_select_into(b: &mut Binder, q: &Query, into: &SelectInto) -> Result<
     if b.env.snapshot().class_in_namespace(namespace, &qn.name).is_some() {
         return Err(pgarbor_catalog::errors::relation_already_exists(&qn.name));
     }
-    let columns = ctas_columns(&bq, &[])?;
+    let columns = ctas_columns(b, &bq, &[])?;
     order::check_ctas_collations(b, &bq, &columns)?;
     let table = CreateTableSpec {
         namespace,
@@ -1391,10 +1421,11 @@ pub(super) fn remember_identity_table(b: &mut Binder, namespace: Oid, relname: &
     b.scratch.insert("identity_relname", relname.to_string());
 }
 
+/// The schema and persistence a CREATE TABLE AS / SELECT INTO creates in. The CREATE privilege on the schema is
+/// not checked here: PG checks it when the table is created, after the query is planned and after the target name
+/// is found taken (`ExecCreateTableAs`), so `exec_create_table_as` makes that check.
 fn ctas_creation_target(b: &Binder, qn: &QualName, persistence: Persistence) -> Result<(Oid, Persistence)> {
-    let (ns, persistence) = b.env.relation_creation_target(qn.schema.as_deref(), &qn.name, persistence)?;
-    b.env.check_schema_create(ns)?;
-    Ok((ns, persistence))
+    b.env.relation_creation_target(qn.schema.as_deref(), &qn.name, persistence)
 }
 
 /// Target of `SELECT ... INTO name`: one to three identifiers.
@@ -1426,14 +1457,16 @@ fn set_implied_not_null(col: &mut ColumnSpec) {
 // ---------------------------------------------------------------------------------------------
 
 /// Output columns of a query, renamed by the optional column list (42601 when there are more names
-/// than columns; 42701 for duplicate output names).
-pub fn ctas_columns(bq: &BoundQuery, aliases: &[String]) -> Result<Vec<ColumnSpec>> {
+/// than columns; 42701 for duplicate output names). Each column keeps the collation the query derives
+/// for its output, as PG `create_ctas_internal` copies `exprCollation` into the new column.
+pub fn ctas_columns(b: &Binder, bq: &BoundQuery, aliases: &[String]) -> Result<Vec<ColumnSpec>> {
     if aliases.len() > bq.output.len() {
         return Err(PgError::new(SqlState::SYNTAX_ERROR, "too many column names were specified"));
     }
     let mut seen: HashSet<&str> = HashSet::with_capacity(bq.output.len());
     let mut columns: Vec<ColumnSpec> = Vec::with_capacity(bq.output.len());
-    for (i, out) in bq.output.iter().enumerate() {
+    let collations = order::output_collations(b, bq);
+    for ((i, out), collation) in bq.output.iter().enumerate().zip(collations) {
         let name: &str = match aliases.get(i) {
             Some(alias) => alias.as_str(),
             None => out.name.as_str(),
@@ -1441,9 +1474,18 @@ pub fn ctas_columns(bq: &BoundQuery, aliases: &[String]) -> Result<Vec<ColumnSpe
         if !seen.insert(name) {
             return Err(PgError::new(SqlState::DUPLICATE_COLUMN, format!("column \"{name}\" specified more than once")));
         }
-        columns.push(ColumnSpec::new(name, out.ty.clone()));
+        let mut column = ColumnSpec::new(name, out.ty.clone());
+        column.collation = (collation != 0 && collation != oids::INDETERMINATE_COLLATION).then_some(collation);
+        columns.push(column);
     }
     Ok(columns)
+}
+
+/// [`ctas_columns`] for a query bound outside a statement binder (`CREATE TABLE AS EXECUTE`).
+pub fn ctas_columns_in(ctx: &super::context::BindContext<'_>, bq: &BoundQuery, aliases: &[String]) -> Result<Vec<ColumnSpec>> {
+    let src = crate::SourceMap::new("");
+    let b = Binder::new(ctx, &src);
+    ctas_columns(&b, bq, aliases)
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -383,13 +383,18 @@ pub struct PartitionKey {
 
 /// OIDs of the TOAST table of a relation and of its index. Long values are stored with their row, so these
 /// relations exist in the catalogs only: `snapshot::build` derives them from their owner.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToastTable {
     pub table: Oid,
     pub index: Oid,
     /// `relfilenode` of the index after a rebuild, otherwise 0: its OID.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub index_filenode: Oid,
+    /// Names given by `ALTER ... RENAME`; otherwise they follow the OID of the owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_name: Option<String>,
 }
 
 fn is_zero(oid: &Oid) -> bool {
@@ -407,7 +412,7 @@ impl Relation {
         const BYTEA: Oid = 17;
         const OID_OPS: Oid = 1981;
         const INT4_OPS: Oid = 1978;
-        let toast = self.toast?;
+        let toast = self.toast.as_ref()?;
         let column = |attnum, name: &str, ty| Column {
             storage: Some(b'p'),
             ..Column::new(attnum, name, TypeId::of(ty), 0)
@@ -429,7 +434,7 @@ impl Relation {
         };
         let index = Index { filenode: toast.index_filenode,
             oid: toast.index,
-            name: format!("pg_toast_{}_index", self.oid),
+            name: toast.index_name.clone().unwrap_or_else(|| format!("pg_toast_{}_index", self.oid)),
             namespace: PG_TOAST_NAMESPACE,
             table: toast.table,
             owner: self.owner,
@@ -452,10 +457,11 @@ impl Relation {
             persistence: self.persistence,
             parent: 0,
             tablespace: self.tablespace,
+            citext_by_ctype: true,
         };
         let table = Relation { filenode: 0,
             oid: toast.table,
-            name: format!("pg_toast_{}", self.oid),
+            name: toast.name.clone().unwrap_or_else(|| format!("pg_toast_{}", self.oid)),
             namespace: PG_TOAST_NAMESPACE,
             kind: RelKind::Toast,
             owner: self.owner,

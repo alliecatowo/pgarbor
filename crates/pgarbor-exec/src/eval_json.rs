@@ -137,7 +137,8 @@ fn apply(
         let ctype = ex.se().io_ctx().env.database_text().ctype;
         let zone = Zone { io: &ex.cx.se.io, use_tz: false, ctype };
         let evaluate = if e.op == SqlJsonOp::Exists { execute_exists } else { execute };
-        evaluate(path, Item::Json(Cow::Borrowed(context)), &vars, zone, !raise).and_then(|mut found| {
+        let encoding = ex.se().io_ctx().env.database_text().encoding;
+        evaluate(path, Item::Json(Cow::Borrowed(context)), &vars, zone, encoding, !raise).and_then(|mut found| {
             warnings.append(&mut found.warnings);
             select(e, path.strict, found)
         })
@@ -417,7 +418,8 @@ fn path_items(ex: &mut Executor, level: &JsonTableLevel, context: &Jsonb, vars: 
     let vars = Vars { named: vars.clone() };
     let ctype = ex.se().io_ctx().env.database_text().ctype;
     let zone = Zone { io: &ex.cx.se.io, use_tz: false, ctype };
-    let mut found = execute(&path, Item::Json(Cow::Borrowed(context)), &vars, zone, !raise)?;
+    let encoding = ex.se().io_ctx().env.database_text().encoding;
+    let mut found = execute(&path, Item::Json(Cow::Borrowed(context)), &vars, zone, encoding, !raise)?;
     for warning in found.warnings.drain(..) {
         ex.cx.notice(warning);
     }

@@ -89,6 +89,10 @@ pub trait RowSource {
     fn affected_rows(&self) -> Option<u64> {
         None
     }
+    /// Run a partial aggregation and hand on its states, one set per participant; `None` for other operators.
+    fn take_partial(&mut self, _ex: &mut Executor) -> Result<Option<Vec<crate::node_agg::PartialGroups>>> {
+        Ok(None)
+    }
     /// The other work of a scan so far (EXPLAIN ANALYZE).
     fn scan_counters(&self) -> ScanCounters {
         ScanCounters::default()
@@ -324,6 +328,8 @@ pub struct Runtime {
     pub ctes: Vec<CteRt>,
     /// The CTEs whose bodies are running, by index into `ctes`, innermost last.
     pub running_ctes: Vec<usize>,
+    /// Where each sub-plan's nodes start in the actuals.
+    pub(crate) subplan_actuals: Vec<usize>,
     /// EXPLAIN ANALYZE actuals by pre-order node index (see [`Instrumented`]).
     pub stats: Option<Rc<RefCell<Vec<NodeActual>>>>,
     /// Stores whose space the nodes report, by node index. Several nodes can share one.
@@ -497,6 +503,28 @@ impl Instrumented {
 }
 
 impl RowSource for Instrumented {
+    fn take_partial(&mut self, ex: &mut Executor) -> Result<Option<Vec<crate::node_agg::PartialGroups>>> {
+        let t0 = pgarbor_common::time::Instant::now();
+        let groups = self.inner.take_partial(ex)?;
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if let Some(a) = self.stats.borrow_mut().get_mut(self.index) {
+            // A Gather's participants have added their own runs; a participant counts itself here.
+            let gathered = self.inner.scan_counters().workers_launched.is_some_and(|n| n > 0);
+            if !std::mem::replace(&mut self.started, true) {
+                a.loops += 1;
+                a.startup_ms += ms;
+            }
+            a.total_ms += ms;
+            a.removed_by_filter = self.inner.removed_by_filter().map(|n| n as f64);
+            a.scan = self.inner.scan_counters();
+            if gathered {
+                a.rows += groups.iter().flatten().map(crate::node_agg::PartialGroups::len).sum::<usize>() as f64;
+            } else if let Some([only]) = groups.as_deref() {
+                a.rows += only.len() as f64;
+            }
+        }
+        Ok(groups)
+    }
     fn read_both_ways(&mut self) -> bool {
         self.inner.read_both_ways()
     }

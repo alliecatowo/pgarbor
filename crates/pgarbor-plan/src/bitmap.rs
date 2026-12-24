@@ -222,6 +222,7 @@ fn candidates<'c>(st: &mut PlannerState<'c>, table: &TableRef, rt: u32, quals: &
     'next: for index in env.snapshot().indexes_of(table.oid) {
         if !index.valid
             || !env.index_covers_snapshot(index)
+            || index.stale_citext_fold(env)
             || index.method == IndexMethod::Btree
             || index.key_columns().iter().any(|k| key_rule(env, k.opclass).is_none_or(|r| r == KeyRule::Ordered))
         {
@@ -319,7 +320,7 @@ fn best_match(env: &CatalogEnv, all: &[Candidate], quals: &[BoundExpr], rt: u32)
             continue;
         }
         hits.sort_by_key(|(k, _, _)| k.column);
-        let score = (hits.iter().any(|(k, _, _)| k.rule != KeyRule::MinMax), hits.len());
+        let score = (hits.iter().any(|(k, _, _)| !k.rule.summarizes_values()), hits.len());
         if best.as_ref().is_some_and(|(s, _)| score <= *s) {
             continue;
         }
@@ -377,7 +378,7 @@ fn probe(env: &CatalogEnv, k: &Key, q: &BoundExpr, rt: u32) -> Option<Hit> {
                 // A minmax summary holds the key's own values. A value of another type is compared by the operator
                 // of the family, which the search does not evaluate: it keeps every range that has values, and the
                 // filter still checks each row.
-                None if k.rule == KeyRule::MinMax => value.clone(),
+                None if k.rule.summarizes_values() => value.clone(),
                 None => return None,
             };
             let cond = OpExpr { op: op.clone(), args: vec![key.clone(), value.clone()] };
@@ -390,7 +391,7 @@ fn probe(env: &CatalogEnv, k: &Key, q: &BoundExpr, rt: u32) -> Option<Hit> {
         ExprKind::ScalarArrayOp(s) if s.use_or && is_key(&s.left) && reads_code_point_order(env, &s.op) => any_probe(env, k, s, rt).map(|test| Hit {
             test,
             cond: q.clone(),
-            per_element: k.rule != KeyRule::MinMax,
+            per_element: !k.rule.summarizes_values(),
         }),
         ExprKind::NullTest(n) if !n.row_semantics && is_key(&n.arg) && k.rule.answers_null_tests() => {
             Some(Hit { test: ProbeTest::Null(n.is_null), cond: q.clone(), per_element: false })
@@ -413,7 +414,7 @@ fn any_probe(env: &CatalogEnv, k: &Key, s: &ScalarArrayOp, rt: u32) -> Option<Pr
 fn takes_operand(env: &CatalogEnv, k: &Key, ty: Oid) -> bool {
     match k.rule {
         KeyRule::Ordered | KeyRule::Compared => false,
-        KeyRule::Hash | KeyRule::HashBy | KeyRule::MinMax => same_encoding(env, ty, k.ty.oid),
+        KeyRule::Hash | KeyRule::HashBy | KeyRule::MinMax | KeyRule::MinMaxMulti | KeyRule::Bloom => same_encoding(env, ty, k.ty.oid),
         KeyRule::GinArray => {
             let elem = |oid: Oid| env.type_info(registry::base_type(env, oid)).map(|i| i.elem).filter(|e| *e != 0);
             elem(ty).zip(elem(k.ty.oid)).is_some_and(|(v, key)| same_encoding(env, v, key))
@@ -433,7 +434,7 @@ fn probe_value(env: &CatalogEnv, k: &Key, value: &BoundExpr) -> Option<BoundExpr
         return Some(value.clone());
     }
     match k.rule {
-        KeyRule::Hash | KeyRule::MinMax => coerce_value(env, value, TypeId::of(registry::base_type(env, k.ty.oid))),
+        KeyRule::Hash | KeyRule::MinMax | KeyRule::MinMaxMulti | KeyRule::Bloom => coerce_value(env, value, TypeId::of(registry::base_type(env, k.ty.oid))),
         _ => None,
     }
 }

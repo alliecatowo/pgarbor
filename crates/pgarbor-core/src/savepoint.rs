@@ -85,6 +85,27 @@ impl Txn {
         tables.insert(table, subxact);
     }
 
+    /// An index of `table` is being built from newer rows than the transaction's snapshot shows, so it
+    /// may not lead to all of those (PG `indcheckxmin`).
+    pub fn note_indexed_later(&mut self, table: RelId) {
+        self.indexed_later.insert(table);
+    }
+
+    pub fn indexed_later(&self) -> impl Iterator<Item = RelId> + '_ {
+        self.indexed_later.iter().copied()
+    }
+
+    /// The transaction dropped a temporary relation: no catalog shows any more that it used one. A rollback
+    /// to a savepoint does not undo that, as PG's `XACT_FLAGS_ACCESSEDTEMPNAMESPACE` stays.
+    pub fn note_temp_drop(&mut self) {
+        self.dropped_temp = true;
+    }
+
+    /// Whether [`Txn::note_temp_drop`] was called.
+    pub fn has_dropped_temp(&self) -> bool {
+        self.dropped_temp
+    }
+
     /// What the relation holds for older snapshots changes when the current subtransaction commits.
     pub fn note_storage_change(&mut self, relation: RelId, change: StorageChange) {
         self.storage_changes.push((self.current_subxact(), relation, change));
@@ -126,6 +147,7 @@ impl Txn {
         let parent = if idx > 0 { self.savepoints[idx - 1].subxact } else { SubXactId::TOP };
         self.engine.locks().reassign_subxacts(self.session.id, self.id, from, parent)?;
         self.new_storage.release(from, parent);
+        self.stats.release_subxacts(from.0, parent.0);
         self.storage_changes.iter_mut().filter(|c| c.0 >= from).for_each(|c| c.0 = parent);
         for h in self.held_keys.values_mut() {
             if h.subxact >= from {
@@ -160,6 +182,7 @@ impl Txn {
         self.held_keys.retain(|_, h| h.subxact < from);
         self.forget_announced(from);
         self.new_storage.rollback(from);
+        self.stats.rollback_subxacts(from.0);
         self.storage_changes.retain(|c| c.0 < from);
         self.read_only = self.savepoints[idx].read_only;
         // Pop everything above the target; keep the target, re-armed with a fresh subxact id.
@@ -201,6 +224,7 @@ impl Txn {
         let parent = if idx > 0 { self.savepoints[idx - 1].subxact } else { SubXactId::TOP };
         self.engine.locks().reassign_subxacts(self.session.id, self.id, from, parent)?;
         self.new_storage.release(from, parent);
+        self.stats.release_subxacts(from.0, parent.0);
         self.storage_changes.iter_mut().filter(|c| c.0 >= from).for_each(|c| c.0 = parent);
         for h in self.held_keys.values_mut() {
             if h.subxact >= from {
@@ -229,6 +253,7 @@ impl Txn {
         self.held_keys.retain(|_, h| h.subxact < from);
         self.forget_announced(from);
         self.new_storage.rollback(from);
+        self.stats.rollback_subxacts(from.0);
         self.storage_changes.retain(|c| c.0 < from);
         self.read_only = self.savepoints[idx].read_only;
         self.savepoints.truncate(idx);

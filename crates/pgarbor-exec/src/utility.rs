@@ -57,7 +57,7 @@ pub fn exec_lock(cx: &mut ExecContext, l: &BoundLock) -> Result<ExecResult> {
     let core_mode = core_lock_mode(l.mode);
     let mask = lock_acl_mask(l.mode);
     let policy = if l.nowait { WaitPolicy::NoWait } else { WaitPolicy::Block };
-    for &oid in &l.tables {
+    for (&oid, (schema, written)) in l.tables.iter().zip(&l.names) {
         let name = {
             let rel = cx.se.env.snapshot().relation(oid).ok_or_else(|| error::relation_vanished(oid))?;
             if !lockable_kind(&rel.kind) {
@@ -74,7 +74,7 @@ pub fn exec_lock(cx: &mut ExecContext, l: &BoundLock) -> Result<ExecResult> {
         if !cx.txn.lock_named_relation(oid, core_mode, policy)? {
             return Err(error::relation_lock_not_available(&name));
         }
-        if !still_meant(cx, oid)? {
+        if !still_meant(cx, oid, schema.as_deref(), written)? {
             cx.txn.unlock_relation(oid, core_mode)?;
             return Err(error::catalog_retry());
         }
@@ -87,14 +87,16 @@ pub fn exec_lock(cx: &mut ExecContext, l: &BoundLock) -> Result<ExecResult> {
 }
 
 /// Whether the relation just locked is still what the statement's name stands for (PG
-/// `RangeVarGetRelidExtended`): while this one waited, another transaction may have dropped or renamed it.
-fn still_meant(cx: &ExecContext, oid: Oid) -> Result<bool> {
+/// `RangeVarGetRelidExtended`): while this one waited, another transaction may have dropped or renamed it,
+/// or created one of that name earlier in the search path.
+fn still_meant(cx: &ExecContext, oid: Oid, schema: Option<&str>, name: &str) -> Result<bool> {
     if !cx.txn.catalog_moved_on()? {
         return Ok(true);
     }
-    let latest = latest_catalog(cx)?;
-    let (Some(bound), Some(now)) = (cx.se.env.snapshot().relation(oid), latest.relation(oid)) else { return Ok(false) };
-    Ok((&bound.name, bound.namespace, &bound.view) == (&now.name, now.namespace, &now.view))
+    let latest = cx.se.env.with_snapshot(latest_catalog(cx)?);
+    let named = latest.lookup_class(schema, name)? == Some(ClassRef::Relation(oid));
+    let (Some(bound), Some(now)) = (cx.se.env.snapshot().relation(oid), latest.snapshot().relation(oid)) else { return Ok(false) };
+    Ok(named && bound.view == now.view)
 }
 
 /// PG `LockViewRecurse`: locking a view locks the tables and views its query reads.
@@ -1025,16 +1027,22 @@ fn reindex(
     multiple: bool,
     tablespace: Option<&str>,
 ) -> Result<ExecResult> {
+    // PG `ExecReindex` looks the tablespace up and checks its CREATE right before it looks at the targets.
+    let space = reindex_tablespace(cx, tablespace)?;
     if !multiple {
         check_system_targets(cx.se.env.snapshot(), targets, concurrently, tablespace.is_some())?;
     }
-    let space = reindex_tablespace(cx, tablespace)?;
     let items = reindex_plan(cx.se.env.snapshot(), targets)?;
     // An index the command names is rebuilt alone, without that of the TOAST table.
     let whole = targets.iter().all(|target| cx.se.env.snapshot().index(*target).is_none());
     // The one table REINDEX TABLE names; it says when there was nothing to do.
     let named_table = targets.first().copied().filter(|_| !multiple);
     let mut catalog_warned = false;
+    if concurrently {
+        for &target in targets {
+            reindex_toast(cx, target)?;
+        }
+    }
     for item in &items {
         cx.txn.check_interrupts()?;
         // A catalog table is skipped by a multi-table REINDEX CONCURRENTLY, with one warning (PG ReindexMultipleTables).
@@ -1115,7 +1123,7 @@ fn move_indexes(cx: &mut ExecContext, indexes: &[Oid], space: Option<Oid>) -> Re
 }
 
 /// Record that the storage of each of `objects` was replaced.
-fn new_filenodes(cx: &mut ExecContext, objects: Vec<Oid>) -> Result<()> {
+pub(crate) fn new_filenodes(cx: &mut ExecContext, objects: Vec<Oid>) -> Result<()> {
     if objects.is_empty() {
         return Ok(());
     }
@@ -1169,6 +1177,22 @@ fn nothing_to_reindex(cx: &mut ExecContext, item: &ReindexItem, what: &str) -> R
     Ok(())
 }
 
+/// REINDEX CONCURRENTLY of a TOAST table or its index that is not of a system catalog; nothing for any
+/// other `target`.
+fn reindex_toast(cx: &mut ExecContext, target: Oid) -> Result<()> {
+    let snap = cx.se.env.snapshot().clone();
+    let toast = snap.toast_indexes().find(|i| i.oid == target).map_or(target, |i| i.table);
+    if !snap.relation(toast).is_some_and(|r| r.kind == RelKind::Toast) || toast < builtin::FIRST_UNPINNED_OID {
+        return Ok(());
+    }
+    concurrent_index::lock_table(cx, toast)?;
+    concurrent_index::refresh(cx)?;
+    let Some(owner) = cx.se.env.snapshot().toast_owner(toast).map(|r| r.oid) else {
+        return Err(error::relation_vanished(target));
+    };
+    concurrent_index::rebuild_toast(cx, owner, toast)
+}
+
 fn lock_for_reindex(cx: &mut ExecContext, item: &ReindexItem) -> Result<()> {
     if !cx.txn.lock_relation(item.table, CoreLockMode::Share, WaitPolicy::Block)? {
         return Err(error::relation_lock_not_available(&item.name));
@@ -1187,7 +1211,8 @@ fn build_indexes(cx: &mut ExecContext, table: Oid, indexes: &[Oid]) -> Result<Ve
     for &index in indexes {
         let env = &ex.cx.se.env;
         let keys = env.snapshot().index(index).map_or(&[][..], |i| &i.keys);
-        if keys.iter().any(|k| k.collation != 0 && k.entry_collation == 0 && env.is_icu_collation(k.collation)) {
+        let stale = env.snapshot().index(index).is_some_and(|i| i.stale_citext_fold(env));
+        if stale || keys.iter().any(|k| k.collation != 0 && k.entry_collation == 0 && env.is_icu_collation(k.collation)) {
             crate::ddl_driver::run_ddl(ex.cx, |ddl| ddl.refresh_entry_order(index))?;
         }
     }
@@ -1364,7 +1389,7 @@ mod tests {
         let s = NoServices;
         let se = SessionEnv::new(env, IoConfig::default(), &g, &s, &cell, 0, 0);
         let mut cx = ExecContext::new(&mut txn, se);
-        let stmt = BoundLock { tables: vec![999_999], recursive: Vec::new(), mode: LockMode::AccessShare, nowait: false };
+        let stmt = BoundLock { tables: vec![999_999], names: vec![(None, "gone".into())], recursive: Vec::new(), mode: LockMode::AccessShare, nowait: false };
         assert!(exec_lock(&mut cx, &stmt).is_err());
     }
 
@@ -1378,7 +1403,7 @@ mod tests {
         let se = SessionEnv::new(env, IoConfig::default(), &g, &s, &cell, 0, 0);
         let mut cx = ExecContext::new(&mut txn, se);
         // pg_class is OID 1259 and readable by everyone.
-        let stmt = BoundLock { tables: vec![1259], recursive: Vec::new(), mode: LockMode::AccessShare, nowait: true };
+        let stmt = BoundLock { tables: vec![1259], names: vec![(None, "pg_class".into())], recursive: Vec::new(), mode: LockMode::AccessShare, nowait: true };
         assert_eq!(exec_lock(&mut cx, &stmt).unwrap().tag(), "LOCK TABLE");
     }
 

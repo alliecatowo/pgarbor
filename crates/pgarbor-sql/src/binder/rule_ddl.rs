@@ -24,6 +24,7 @@ use crate::ir::{
     BoundExpr, BoundQuery, BoundSelect, BoundStatement, ExprKind, InsertSource, QueryBody, RangeEntry, RangeKind,
     RuleStmt, TargetEntry,
 };
+use crate::ir::CteBody;
 use crate::nesting;
 use crate::parser::{self, parse, parse_expr_text, Parsed};
 use crate::rule_syntax::{RuleEvent, RuleSyntax};
@@ -404,6 +405,37 @@ pub(crate) fn reprint_rule(
     Ok(out)
 }
 
+/// A WITH query of an action runs apart from the rows the rule is about, so it cannot read them (PG
+/// `transformRuleStmt`). Like its statement it is one level below OLD and NEW.
+fn check_with_queries(actions: &mut [BoundStatement]) -> Result<()> {
+    let mut use_of = RowUse::default();
+    for action in actions {
+        let ctes = match action {
+            BoundStatement::Query(q) => &mut q.ctes,
+            BoundStatement::Insert(i) => &mut i.ctes,
+            BoundStatement::Update(u) => &mut u.ctes,
+            BoundStatement::Delete(d) => &mut d.ctes,
+            _ => continue,
+        };
+        for cte in ctes {
+            let mut note = |e: &mut BoundExpr, depth| {
+                use_of.note(e, depth, 1);
+                Ok(false)
+            };
+            match &mut cte.body {
+                CteBody::Query(q) => rule_walk::walk_query(std::sync::Arc::make_mut(q), 0, &mut note)?,
+                CteBody::Modify(stmt) => rule_walk::walk_stmt(stmt, 0, &mut note)?,
+            }
+        }
+    }
+    for (used, row) in [(use_of.old, "OLD"), (use_of.new, "NEW")] {
+        if used {
+            return Err(unsupported_definition(&format!("cannot refer to {row} within WITH query")));
+        }
+    }
+    Ok(())
+}
+
 /// Bind one rule command.
 pub fn bind_rule(b: &mut Binder, rule: &RuleSyntax) -> Result<BoundStatement> {
     match rule {
@@ -500,6 +532,7 @@ fn bind_create(
         None => None,
     };
     use_of.check(event)?;
+    check_with_queries(&mut bound_actions)?;
     if bound_qual.is_some() && bound_actions.iter().any(|a| matches!(a, BoundStatement::Notify { .. })) {
         return Err(invalid_definition(
             "rules with WHERE conditions can only have SELECT, INSERT, UPDATE, or DELETE actions",

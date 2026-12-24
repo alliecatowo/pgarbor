@@ -45,6 +45,7 @@
 //! `ColumnDesc { name, type_id, table_oid, column_attnum }` from `BoundQuery::output` (`origin`).
 use pgarbor_catalog::invalidation::PlanDeps;
 use pgarbor_common::{PgError, Result, FIRST_NORMAL_OID};
+use pgarbor_sql::binder::rule_walk::walk_expr;
 use pgarbor_sql::ir::{BoolOp, BoundExpr, BoundQuery, BoundStatement, ExprKind, FrameBound, FrameExclusion, FrameUnits, OpExpr, OpRef, TargetEntry};
 use pgarbor_types::resolve::oper::resolve_builtin_operator;
 use pgarbor_types::TypeId;
@@ -156,6 +157,7 @@ pub fn plan_statement(stmt: &BoundStatement, ctx: &PlanContext) -> Result<Plan> 
     setrefs::note_function_deps(&mut plan);
     // A plan also depends on the functions whose bodies it has in place of a call.
     plan.deps.functions.extend(ctx.functions.used.take());
+    crate::parallel::parallelize(&st, &mut plan)?;
     Ok(plan)
 }
 
@@ -229,7 +231,14 @@ pub fn plan_project(st: &mut PlannerState, p: &LogicalProject) -> Result<PlanNod
         let child = project_inner_srfs(st, child, &exprs);
         let child_est = child.est;
         let est = cost::cost_node("project", child_est.rows, width, &[child_est])?;
-        let mut n = st.new_node(NodeKind::ProjectSet(Box::new(ProjectSetNode { input: child, exprs })), outs);
+        // What is computed from the results of the calls is projected above them.
+        let remaining = exprs.iter().any(|e| e.any(&mut |part| is_set_call(part) && !child.vars.contains(part)));
+        let kind = if remaining {
+            NodeKind::ProjectSet(Box::new(ProjectSetNode { input: child, exprs }))
+        } else {
+            NodeKind::Project(Box::new(ProjectNode::new(child, exprs)))
+        };
+        let mut n = st.new_node(kind, outs);
         n.est = est;
         n
     } else {
@@ -244,11 +253,17 @@ pub fn plan_project(st: &mut PlannerState, p: &LogicalProject) -> Result<PlanNod
     Ok(node)
 }
 
+fn is_set_call(e: &BoundExpr) -> bool {
+    matches!(&e.kind, ExprKind::FuncCall(f) if f.retset)
+}
+
 /// PG `split_pathtarget_at_srfs`: a set-returning call with set-returning calls in its arguments
 /// runs over their rows, so each inner level is a `ProjectSet` of its own below. That level passes the
-/// input through and computes every call that has no set in its arguments, siblings included.
+/// input through and computes every call that has no set in its arguments, siblings included. Where an
+/// expression computes something from a call's result, the last level is below as well.
 fn project_inner_srfs(st: &mut PlannerState, mut input: PlanNode, exprs: &[BoundExpr]) -> PlanNode {
-    let is_srf = |e: &BoundExpr| matches!(&e.kind, ExprKind::FuncCall(f) if f.retset);
+    let is_srf = is_set_call;
+    let over = exprs.iter().any(|e| !is_srf(e) && e.any(&mut |n| is_srf(n)));
     let takes_set = |e: &BoundExpr| match &e.kind {
         ExprKind::FuncCall(f) => f.retset && f.args.iter().any(BoundExpr::contains_srf),
         _ => false,
@@ -274,13 +289,13 @@ fn project_inner_srfs(st: &mut PlannerState, mut input: PlanNode, exprs: &[Bound
             }
             false
         };
-        if !exprs.iter().any(|e| e.any(&mut |n| takes_set(n) && !done.contains(n))) {
+        if !over && !exprs.iter().any(|e| e.any(&mut |n| takes_set(n) && !done.contains(n))) {
             return input;
         }
         for e in exprs {
             e.any(&mut visit);
         }
-        if !nested || ready.is_empty() {
+        if (!nested && !over) || ready.is_empty() {
             return input;
         }
         let mut vars = input.vars.clone();
@@ -730,6 +745,11 @@ fn push_into_subquery(
         return Ok(None);
     }
     let env = st.ctx.env;
+    let grouped = keys.is_some()
+        || !partitions.is_empty()
+        || matches!(&below.node, LogicalNode::Aggregate(_))
+        || matches!(&child.node, LogicalNode::Distinct(_));
+    let output = |e: &BoundExpr| matches!(&e.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == scan.1);
     let barrier = st.barrier_scans.contains(&scan);
     let movable = |q: &BoundExpr| {
         let fixed = |e: &BoundExpr| {
@@ -749,10 +769,28 @@ fn push_into_subquery(
             && !q.contains_sublink()
             && !crate::cte::expr_volatile(q)
             && !q.any(&mut |e| fixed(e))
+            && !(grouped && crate::pushdown::splits_groups(env, q, &output))
     };
     let (down, rest): (Vec<_>, Vec<_>) = std::mem::take(quals).into_iter().partition(movable);
     *quals = rest;
-    if down.is_empty() {
+    // Of the rest, a comparison with the result of a window function that only rises or falls along its
+    // partition also says where the window can stop (PG `check_and_push_window_quals`).
+    let mut run = Vec::new();
+    quals.retain(|q| {
+        // Below `DISTINCT ON`, only a column it keeps apart may be filtered on.
+        let distinct_on = keys.is_some_and(|keys| {
+            q.any(&mut |e| matches!(&e.kind, ExprKind::Column(c) if output(e) && !keys.iter().any(|k| i32::from(*k as i16) + 1 == i32::from(c.attnum))))
+        });
+        let safe = !distinct_on && (!barrier || qual_order::leakproof(env, q)) && !crate::cte::expr_volatile(q);
+        match safe.then(|| window::run_condition(env, &project.input, &project.exprs, scan.1, q)).flatten() {
+            Some((condition, keep)) => {
+                run.push(condition);
+                keep
+            }
+            None => true,
+        }
+    });
+    if down.is_empty() && run.is_empty() {
         return Ok(None);
     }
     let mut values = Vec::with_capacity(down.len());
@@ -765,7 +803,21 @@ fn push_into_subquery(
         })?);
     }
     let mut restricted = child.clone();
-    restrict(st, &mut restricted, values)?;
+    if !values.is_empty() {
+        restrict(st, &mut restricted, values)?;
+    }
+    for mut condition in run {
+        // The condition goes one query level down, so what it reads from around this query is one level further.
+        walk_expr(&mut condition, 0, &mut |e, depth| {
+            if let ExprKind::Column(c) = &mut e.kind {
+                if c.levels_up >= depth.max(1) {
+                    c.levels_up += 1;
+                }
+            }
+            Ok(false)
+        })?;
+        window::attach_run_condition(&mut restricted, condition);
+    }
     Ok(Some(restricted))
 }
 
@@ -964,11 +1016,21 @@ fn plan_lock_rows(st: &mut PlannerState, l: &LogicalLockRows) -> Result<PlanNode
     let child = plan_logical(st, &l.input)?;
     let mut targets = Vec::with_capacity(l.tables.len());
     for LockedTable { table, rt_index, strength, wait, check_as } in &l.tables {
-        match find_rowid_slot(&child, *rt_index) {
+        // A row of `pg_class` is known by its `oid`, its first column.
+        let found = if *table == crate::build::PG_CLASS {
+            let oid = |v: &BoundExpr| matches!(&v.kind, ExprKind::Column(c) if c.rt_index == *rt_index && c.attnum == 1);
+            child.vars.iter().position(oid).map(|slot| slot as u32)
+        } else {
+            find_rowid_slot(&child, *rt_index)
+        };
+        match found {
             Some(rowid_slot) => {
                 let system = crate::build_dml::target_system(&child.vars, 0, *rt_index);
                 let inherited = st.is_inherit_scan(st.cur_level, *rt_index);
-                let start = first_column_slot(st, &child, *table, rowid_slot)?;
+                let start = match *table {
+                    crate::build::PG_CLASS => rowid_slot,
+                    _ => first_column_slot(st, &child, *table, rowid_slot)?,
+                };
                 targets.push(LockTarget {
                     table_oid: *table,
                     rowid_slot,

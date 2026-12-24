@@ -519,6 +519,19 @@ impl<'a> CatalogTxn<'a> {
         Ok(())
     }
 
+    /// After `table` or its children gained or lost a column: print the queries over them again, so that
+    /// a column alias list in their text covers the columns there are now (PG prints it on every read).
+    pub fn reprint_queries_over(
+        &mut self,
+        old: &crate::env::CatalogEnv,
+        table: Oid,
+        rewriter: &dyn ExprRewriter,
+    ) -> Result<()> {
+        let tables = self.snapshot()?.inheritance_tree(table);
+        let over = |_, on: &[ObjectAddress]| on.iter().any(|d| d.class == ObjClass::Relation && tables.contains(&d.oid));
+        self.rewrite_dependent_queries(old, &over, rewriter)
+    }
+
     /// Re-deparse every stored expression that depends on one of `targets` (any sub-id) through
     /// `rewriter`, against the catalog AFTER the change was applied. Policies, rules and routine bodies are
     /// printed again by [`CatalogTxn::rewrite_dependent_queries`] or [`CatalogTxn::rewrite_statement_texts`]
@@ -1142,6 +1155,9 @@ impl<'a> CatalogTxn<'a> {
             return self.rename_index(rel, new_name);
         }
         self.require_owner(&ObjectAddress::relation(rel))?;
+        if kind == RelKind::Toast && self.system_table_mods {
+            return self.rename_toast(rel, new_name, false);
+        }
         if self.is_system_class(rel) {
             return Err(errors::system_catalog_permission(&old_name));
         }
@@ -1714,6 +1730,8 @@ impl<'a> CatalogTxn<'a> {
                 Ok(())
             })?;
         }
+        // PG rewrites the table (`AT_REWRITE_ALTER_PERSISTENCE`): its rows become new row versions.
+        self.follow_up(FollowUp::RewriteTable { table });
         Ok(())
     }
 

@@ -258,7 +258,15 @@ fn custom_type_name(b: &mut Binder, name: &ObjectName, mods: &[String], pos: Opt
         let v = m.trim().parse::<i32>().map_err(|_| diag::syntax_error_near(m, pos))?;
         typmods.push(v);
     }
-    Ok(TypeName { schema: qn.schema, name: qn.name, quoted, typmods, array_dims: 0, interval_range: None })
+    Ok(TypeName {
+        schema: qn.schema,
+        name: qn.name,
+        quoted,
+        typmods,
+        array_dims: 0,
+        interval_range: None,
+        deferred_typmod: None,
+    })
 }
 
 /// `elem[]`, `elem ARRAY`, `elem ARRAY[n]`, `ARRAY<elem>`: the element name with one more dimension.

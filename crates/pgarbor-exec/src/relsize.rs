@@ -450,9 +450,12 @@ fn tablespace_size(ex: &mut Executor, args: &[Datum]) -> Result<Datum> {
         if r.tablespace == 0 && !data.indexes.values().any(|i| i.table == r.oid && i.tablespace != 0) {
             continue;
         }
+        // The init forks of an unlogged relation are counted in `database_pages`, so they move with it.
         let pages = table_pages(ex, r.oid, Indexes::All)?;
-        let table = (r.tablespace, u64::from(pages.heap) + u64::from(pages.toast_total()));
-        let indexes = pages.indexes.iter().map(|(i, n)| (data.indexes.get(i).map_or(0, |i| i.tablespace), u64::from(*n)));
+        let init = init_fork(&ex.cx.se.env, r.oid) + toast_init_fork(ex, r.oid)?;
+        let table = (r.tablespace, u64::from(pages.heap) + u64::from(pages.toast_total()) + init);
+        let env = &ex.cx.se.env;
+        let indexes = pages.indexes.iter().map(|(i, n)| (data.indexes.get(i).map_or(0, |i| i.tablespace), u64::from(*n) + init_fork(env, *i)));
         for (at, pages) in std::iter::once(table).chain(indexes) {
             if space.oid == home && at != 0 {
                 total = total.saturating_sub(pages);

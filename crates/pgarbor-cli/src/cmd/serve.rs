@@ -54,13 +54,44 @@ pub fn run(ctx: &mut Ctx, args: &ServeArgs) -> CliResult<Exit> {
 pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
     crate::signals::install()?;
     let opts = &params.opts;
+    // `-c` settings override the dedicated options, and are validated before the database is opened.
+    let settings = command_line_settings(&opts.settings)?;
+    let mut host = opts.host.clone();
+    let mut max_connections = opts.max_connections;
+    let mut max_prepared_transactions = opts.max_prepared_transactions;
+    for (name, value) in &settings {
+        match name.to_ascii_lowercase().as_str() {
+            "max_connections" => {
+                max_connections = value.parse().map_err(|_| CliError::internal("max_connections out of range"))?;
+            }
+            "max_prepared_transactions" => {
+                max_prepared_transactions =
+                    value.parse().map_err(|_| CliError::internal("max_prepared_transactions out of range"))?;
+            }
+            "listen_addresses" => {
+                if value == "*" || value.contains(',') {
+                    return Err(CliError::from(pgarbor_common::PgError::unimplemented(
+                        "SERVE-LISTEN-LIST",
+                        "listen_addresses must name one host: a list or \"*\" is not supported, serve binds one address",
+                    )));
+                }
+                host = value.clone();
+            }
+            _ => {}
+        }
+    }
     let db = crate::open::open_database(
         &params.target.db_path,
-        &crate::open::OpenSpec { read_only: opts.read_only, ..crate::open::OpenSpec::existing() },
+        &crate::open::OpenSpec {
+            read_only: opts.read_only,
+            max_prepared_transactions,
+            ..crate::open::OpenSpec::existing()
+        },
     )?;
     let crate::paths::BoundBranch { id: branch_id, name: branch } = crate::paths::bind_listener_branch(&db, &params.target)?;
     let mut cfg = pgarbor_wire::ServerConfig::loopback(&branch).with_branch_id(branch_id);
-    cfg.listen = vec![pgarbor_wire::ListenAddr::Tcp { host: opts.host.clone(), port: opts.port }];
+    cfg.command_line_gucs = settings;
+    cfg.listen = vec![pgarbor_wire::ListenAddr::Tcp { host: host.clone(), port: opts.port }];
     if let Some(dir) = &opts.socket_dir {
         cfg.listen.push(pgarbor_wire::ListenAddr::Unix { dir: dir.clone(), port: opts.port });
     }
@@ -71,7 +102,7 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
         crate::cli::AuthArg::Md5 => pgarbor_wire::AuthPolicy::Md5,
         crate::cli::AuthArg::ScramSha256 => pgarbor_wire::AuthPolicy::ScramSha256,
     };
-    cfg.max_connections = opts.max_connections;
+    cfg.max_connections = max_connections;
     cfg.allow_nonloopback = opts.allow_nonloopback;
     if let Some(value) = &opts.statement_timeout {
         cfg.default_gucs.push(("statement_timeout".into(), value.clone()));
@@ -103,7 +134,7 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
             listeners: vec![crate::reports::ListenerInfo {
                 branch: branch.clone(),
                 branch_id: Some(branch_id.to_hyphenated()),
-                host: opts.host.clone(),
+                host: host.clone(),
                 port: addr.port(),
                 socket_dir: socket_dir.clone(),
                 on_demand: false,
@@ -119,7 +150,7 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
                     db_path: params.target.db_path.clone(),
                     primary_branch: branch.clone(),
                     primary_branch_id: branch_id,
-                    primary_host: opts.host.clone(),
+                    primary_host: host.clone(),
                     primary_port: addr.port(),
                     template: cfg,
                 },
@@ -132,7 +163,7 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
     if ctx.json {
         ctx.emit_json_line(&crate::reports::ListeningEvent {
             event: "listening",
-            host: opts.host.clone(),
+            host: host.clone(),
             port: addr.port(),
             url: url.clone(),
             socket_dir,
@@ -141,7 +172,7 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
             db_path: params.target.db_path.display().to_string(),
         })?;
     } else {
-        ctx.out_line(&format!("pgarbor: listening on {}:{}", opts.host, addr.port()));
+        ctx.out_line(&format!("pgarbor: listening on {}:{}", host, addr.port()));
         ctx.info(&format!("pgarbor: url: {url}"));
     }
     let closing = std::cell::Cell::new(0);
@@ -163,4 +194,32 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
         })?;
     }
     Ok(Exit::OK)
+}
+
+/// Server-level settings that serve applies itself (`command_line_settings`, `run_serve`).
+const SERVED_SERVER_SETTINGS: &[&str] = &["max_connections", "max_prepared_transactions", "listen_addresses"];
+
+/// Validate `-c name=value` settings the way the server applies them at start, and return them in
+/// their SHOW form.
+fn command_line_settings(raw: &[String]) -> CliResult<Vec<(String, String)>> {
+    let table = pgarbor::GucTable::new(true);
+    let mut out = Vec::with_capacity(raw.len());
+    for item in raw {
+        let Some((name, value)) = item.split_once('=') else {
+            return Err(CliError::refused(format!("invalid -c setting \"{item}\": expected name=value")));
+        };
+        table.apply_command_line(name, value)?;
+        // A server-level setting is reported only where serve applies it; the session settings
+        // (SET-able by clients) take effect in every session.
+        let session_level = pgarbor::guc_def::find_def(name)
+            .is_some_and(|d| matches!(d.context, pgarbor::guc_def::GucContext::User | pgarbor::guc_def::GucContext::Superuser));
+        if !session_level && !SERVED_SERVER_SETTINGS.iter().any(|s| s.eq_ignore_ascii_case(name)) {
+            return Err(CliError::from(pgarbor_common::PgError::unimplemented(
+                "SERVE-SERVER-SETTING",
+                format!("server setting \"{name}\" at start"),
+            )));
+        }
+        out.push((name.to_string(), table.show(name)?));
+    }
+    Ok(out)
 }

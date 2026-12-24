@@ -513,7 +513,7 @@ fn relation_class_cols(snap: &CatalogSnapshot, rel: &Relation) -> ClassCols {
     c.relacl = d::acl_array(rel.acl.as_ref());
     let own: Vec<String> = rel.options.iter().filter(|o| !o.starts_with(TOAST_OPTION)).cloned().collect();
     c.reloptions = text_or_null(&own);
-    c.reltoastrelid = rel.toast.map_or(0, |t| t.table);
+    c.reltoastrelid = rel.toast.as_ref().map_or(0, |t| t.table);
     c.reloftype = rel.of_type.unwrap_or(0);
     c
 }
@@ -573,6 +573,10 @@ fn class_row(snap: &CatalogSnapshot, ctx: &ScanContext, entry: &ClassEntry<'_>, 
             let mut c = system_class_cols(r);
             if let Some(rel) = snap.relation(r.oid) {
                 c.relacl = d::acl_array(rel.acl.as_ref());
+                // A built-in table that ALTER ... SET TABLESPACE moved (shared catalogs stay in pg_global).
+                if !c.relisshared {
+                    c.reltablespace = rel.tablespace;
+                }
             }
             c
         }
@@ -865,6 +869,7 @@ mod tests {
             options: Vec::new(),
             persistence: Persistence::Permanent,
             parent: 0,
+            citext_by_ctype: true,
         };
         let seq = Sequence {
             oid: 16389,

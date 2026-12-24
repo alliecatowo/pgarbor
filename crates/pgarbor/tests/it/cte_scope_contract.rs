@@ -106,3 +106,14 @@ fn the_cycle_mark_takes_the_common_type_of_both_values() {
     assert_eq!(e.sqlstate.0, *b"42804");
     assert_eq!(e.message, "CYCLE types integer and boolean cannot be matched");
 }
+
+/// A correlated EXISTS over a UNION ALL that reads the outer WITH keeps its CTE references when the semijoin
+/// is pulled up: PostgreSQL returns the one row whose value the union has.
+#[test]
+fn a_semijoin_over_a_set_operation_that_reads_an_outer_cte() {
+    let r = rows(
+        "WITH c AS (SELECT 1 AS x) SELECT t.a::text FROM (VALUES (1), (2)) t(a) \
+         WHERE EXISTS (SELECT 1 FROM (SELECT x FROM c UNION ALL SELECT x FROM c) u WHERE u.x = t.a)",
+    );
+    assert_eq!(r.len(), 1);
+}

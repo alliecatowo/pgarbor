@@ -67,7 +67,14 @@ pub(crate) fn changed_input(
     rowid: u64,
     mode: LockMode,
 ) -> Result<Option<Vec<Datum>>> {
-    let quals = policy.member(mtd.oid).ok_or_else(concurrent_update)?;
+    let Some(quals) = policy.member(mtd.oid) else {
+        let join = policy.join.as_ref().ok_or_else(concurrent_update)?;
+        rowstore::mark_locked(ex, mtd.oid, rowid, mode)?;
+        let mut row = partition::convert_row(mtd, td, latest);
+        row.extend_from_slice(input.get(td.ncols()..).unwrap_or_default());
+        ex.refresh_system_columns(&mut row, mtd.oid, rowid, &policy.system)?;
+        return join.run(ex, &row);
+    };
     rowstore::mark_locked(ex, mtd.oid, rowid, mode)?;
     let mut scanned = latest.to_vec();
     scanned.push(tid::from_rowid(rowid)?);
@@ -101,16 +108,17 @@ fn lock_member(
     policy: &EpqPolicy,
     input: &[Datum],
     rowid: u64,
+    mode: LockMode,
 ) -> Result<Option<(Vec<Datum>, Option<Vec<Datum>>)>> {
     ex.txn().write_xid();
-    match rowstore::lock_row(ex, mtd, rowid, LockMode::ForUpdate, WaitPolicy::Block)
+    match rowstore::lock_row(ex, mtd, rowid, mode, WaitPolicy::Block)
         .map_err(|e| rowstore::wait_context(ex, e, mtd, rowid, "updating"))?
     {
         RowLock::Gone => rowstore::check_not_moved(ex, mtd.oid, rowid).map(|()| None),
         RowLock::Current(img) => Ok(Some((img, None))),
         RowLock::NotAvailable => Err(error::row_lock_not_available(&mtd.name)),
         RowLock::Changed(latest) => {
-            let again = changed_input(ex, td, mtd, policy, &latest, input, rowid, LockMode::ForUpdate)?;
+            let again = changed_input(ex, td, mtd, policy, &latest, input, rowid, mode)?;
             Ok(again.map(|row| (latest, Some(row))))
         }
     }
@@ -131,7 +139,8 @@ pub fn update_member(
 ) -> Result<Option<(Oid, Vec<Datum>, Oid, Vec<Datum>)>> {
     let mtd = table_desc(&*ex.cx, member)?;
     rowstore::check_not_self_modified(ex, member, rowid, "updated")?;
-    let Some((old_member, changed)) = lock_member(ex, td, &mtd, policy, input, rowid)? else { return Ok(None) };
+    let mode = dml_update::member_lock_mode(ex, td, &mtd, target, spec, Some(input))?;
+    let Some((old_member, changed)) = lock_member(ex, td, &mtd, policy, input, rowid, mode)? else { return Ok(None) };
     update_locked_member(ex, td, target, spec, changed.as_deref().unwrap_or(input), &mtd, rowid, old_member, None)
 }
 
@@ -212,6 +221,9 @@ pub(crate) fn update_or_move(
         }
         // Cross-partition UPDATE: delete here, insert through the target's routing.
         let queued = ex.cx.stmt.after.len();
+        // A move deletes the row, which takes the strongest lock.
+        rowstore::lock_row(ex, mtd, rowid, LockMode::ForUpdate, WaitPolicy::Block)
+            .map_err(|e| rowstore::wait_context(ex, e, mtd, rowid, "deleting"))?;
         if !dml_delete::apply_delete(ex, mtd, rowid, old, "deleted")? {
             return Ok(None);
         }
@@ -243,7 +255,8 @@ pub fn delete_member(
 ) -> Result<Option<(Oid, Vec<Datum>)>> {
     let mtd = table_desc(&*ex.cx, member)?;
     dml_delete::check_before_delete(ex, &mtd, rowid, "deleted")?;
-    let Some((old_member, _)) = lock_member(ex, td, &mtd, policy, input, rowid)? else { return Ok(None) };
+    let lock = lock_member(ex, td, &mtd, policy, input, rowid, LockMode::ForUpdate)?;
+    let Some((old_member, _)) = lock else { return Ok(None) };
     delete_locked_member(ex, td, &mtd, rowid, &old_member, None)
 }
 

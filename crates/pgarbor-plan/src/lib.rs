@@ -45,6 +45,7 @@ mod joins;
 pub mod logical;
 mod minmax;
 mod narrow;
+pub mod parallel;
 pub mod plan;
 pub mod planner;
 mod join_cost;

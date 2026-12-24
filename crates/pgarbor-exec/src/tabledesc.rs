@@ -63,6 +63,8 @@ pub struct ColDesc {
     pub storage: Option<u8>,
     /// `attcompression`, `None` for `default_toast_compression`.
     pub compression: Option<Compression>,
+    /// `attcollation`.
+    pub collation: Oid,
 }
 
 impl From<&ColDesc> for StoredColumn {
@@ -119,6 +121,9 @@ pub struct IndexDesc {
     pub method: IndexMethod,
     /// How entries are made from each key, parallel to `keys` (`pgarbor_catalog::index_am`).
     pub rules: Vec<KeyRule>,
+    /// Parameters of the operator class of each key, `name=value`, parallel to `keys`; empty when no key
+    /// has any.
+    pub key_options: Vec<Vec<String>>,
     /// Support function 1 of the user operator class of each key whose rule calls it (`Compared`,
     /// `HashBy`), parallel to `keys`.
     pub support: Vec<Option<OpRef>>,
@@ -131,9 +136,24 @@ pub struct IndexDesc {
     pub options: Vec<String>,
     /// Operators of the exclusion constraint this index backs, parallel to `keys`; else empty.
     pub exclusion: Vec<OpRef>,
+    /// [`Index::stale_citext_fold`]: the entries must not be read or written until the index is rebuilt.
+    pub stale: bool,
 }
 
 impl IndexDesc {
+    /// Refuse to use entries that an older PGArbor folded differently.
+    pub fn check_usable(&self) -> Result<()> {
+        if !self.stale {
+            return Ok(());
+        }
+        let name = pgarbor_types::text::format::quote_identifier(&self.name)?;
+        Err(PgError::new(
+            SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            format!("index \"{}\" holds citext keys of an older PGArbor and has to be rebuilt", self.name),
+        )
+        .with_hint(format!("Run REINDEX INDEX {name}.")))
+    }
+
     /// Name PG reports in unique violations: the constraint name if the index backs one, else the
     /// index name.
     pub fn violation_name(&self) -> &str {
@@ -571,6 +591,7 @@ fn col_desc(se: &SessionEnv, c: &Column) -> Result<ColDesc> {
         missing,
         storage: c.storage,
         compression: c.compression.and_then(Compression::from_char),
+        collation: c.collation,
     })
 }
 
@@ -651,6 +672,7 @@ fn index_desc(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid, i: &Index) ->
     }
     Ok(IndexDesc {
         checks,
+        stale: i.stale_citext_fold(&se.env),
         exclusion,
         oid: i.oid,
         name: i.name.clone(),
@@ -667,6 +689,10 @@ fn index_desc(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid, i: &Index) ->
         constraint,
         method: i.method,
         rules,
+        key_options: match i.key_columns().iter().all(|k| k.opclass_options.is_empty()) {
+            true => Vec::new(),
+            false => i.key_columns().iter().map(|k| k.option_texts()).collect(),
+        },
         support,
         returned,
         options: i.options.clone(),

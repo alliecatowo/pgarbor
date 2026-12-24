@@ -325,6 +325,14 @@ fn comment_address(b: &mut Binder, o: &ObjectRef) -> Result<ObjectAddress> {
                     .lookup_ts_config(&q)?
                     .map(|c| ObjectAddress::new(ObjClass::TsConfig, c.oid))
                     .ok_or_else(|| undefined(format!("text search configuration \"{shown}\" does not exist"))),
+                "TEXT SEARCH PARSER" => env
+                    .lookup_ts_parser(&q)?
+                    .map(|p| ObjectAddress::new(ObjClass::TsParser, p.oid))
+                    .ok_or_else(|| undefined(format!("text search parser \"{shown}\" does not exist"))),
+                "TEXT SEARCH TEMPLATE" => env
+                    .lookup_ts_template(&q)?
+                    .map(|t| ObjectAddress::new(ObjClass::TsTemplate, t.oid))
+                    .ok_or_else(|| undefined(format!("text search template \"{shown}\" does not exist"))),
                 "LANGUAGE" => env
                     .snapshot()
                     .language_by_name(&q.name)
@@ -571,8 +579,19 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
             if_exists: *if_exists,
             cascade: *cascade,
         })),
-        ExtStmt::DropTsParsers { template, names, if_exists } => Ok(ext(ExtDdl::DropTsParsers {
+        ExtStmt::CreateTsSupport { template, name, defs } => {
+            let name = qname(b, name)?;
+            let defs = ts_args(b, defs);
+            Ok(ext(ExtDdl::CreateTsSupport { template: *template, name, defs }))
+        }
+        ExtStmt::AlterTsSupport { template, name, action } => Ok(ext(ExtDdl::AlterTsSupport {
             template: *template,
+            name: qname(b, name)?,
+            action: alter_ext(b, action)?,
+        })),
+        ExtStmt::DropTsParsers { template, names, if_exists, cascade } => Ok(ext(ExtDdl::DropTsParsers {
+            template: *template,
+            cascade: *cascade,
             names: names.iter().map(|n| qname(b, n)).collect::<Result<_>>()?,
             if_exists: *if_exists,
         })),
@@ -951,8 +970,58 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
             let names = names.iter().map(|n| b.ident(n)).collect();
             Ok(ext(ExtDdl::DropExtensions { if_exists: *if_exists, names, cascade: *cascade }))
         }
-        ExtStmt::SecurityLabel { provider } => {
-            Ok(ext(ExtDdl::SecurityLabel { provider: provider.as_ref().map(|p| b.ident(p)) }))
+        ExtStmt::SecurityLabel { provider, object, label } => {
+            // The lookups come after the provider check (PG `ExecSecLabelStmt`), so a failed lookup is
+            // carried as `Unresolved` and reported by the catalog in the same order.
+            let object = match object {
+                ObjectRef::Relation { keyword, name }
+                    if matches!(keyword.as_str(), "TABLE" | "VIEW" | "MATERIALIZED VIEW" | "SEQUENCE" | "FOREIGN TABLE") =>
+                {
+                    match qname(b, name) {
+                        Ok(name) => ExtObjRef::Relation { keyword: keyword.to_ascii_lowercase(), name },
+                        Err(e) => ExtObjRef::Unresolved(Box::new(e)),
+                    }
+                }
+                ObjectRef::Schema(name) => ExtObjRef::Schema(b.ident(name)),
+                // A tablespace resolves like COMMENT ON; a failed lookup waits for the provider check.
+                // Roles and databases resolve through COMMENT ON's own binder, which is not shared yet.
+                ObjectRef::Named { keyword, .. } if keyword == "TABLESPACE" => {
+                    match comment_address(b, object) {
+                        Ok(addr) => ExtObjRef::Address(addr),
+                        Err(e) => ExtObjRef::Unresolved(Box::new(e)),
+                    }
+                }
+                ObjectRef::Type { keyword, ty } => match tn(b, ty) {
+                    Ok(name) if keyword == "DOMAIN" => ExtObjRef::Domain(name),
+                    Ok(name) => ExtObjRef::Type { domain: false, name },
+                    Err(e) => ExtObjRef::Unresolved(Box::new(e)),
+                },
+                ObjectRef::Column(name) => {
+                    // An unqualified column name fails after the provider check, as in PG's get_object_address.
+                    let mut parts = name.0.clone();
+                    let column = match parts.pop() {
+                        Some(ObjectNamePart::Identifier(column)) if !parts.is_empty() => Some(column),
+                        _ => None,
+                    };
+                    match (column, qname(b, &ObjectName(parts))) {
+                        (Some(column), Ok(table)) => ExtObjRef::Column { table, column: b.ident(&column) },
+                        (None, _) => ExtObjRef::Unresolved(Box::new(PgError::new(
+                            SqlState::SYNTAX_ERROR,
+                            "column name must be qualified",
+                        ))),
+                        (Some(_), Err(e)) => ExtObjRef::Unresolved(Box::new(e)),
+                    }
+                }
+                _ => ExtObjRef::Unresolved(Box::new(PgError::unimplemented(
+                    "SEC-LABEL-KIND",
+                    "SECURITY LABEL on this kind of object",
+                ))),
+            };
+            Ok(ext(ExtDdl::SecurityLabel {
+                provider: provider.as_ref().map(|p| b.ident(p)),
+                object,
+                label: label.clone(),
+            }))
         }
         ExtStmt::Comment { object, text } => {
             let text = match text {

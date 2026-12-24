@@ -94,6 +94,15 @@ pub struct ServeOpts {
     /// Maximum number of simultaneous sessions.
     #[arg(long, default_value_t = 100)]
     pub max_connections: usize,
+    /// Most transactions that may be prepared for two-phase commit at once (PostgreSQL's
+    /// max_prepared_transactions); 0 disables PREPARE TRANSACTION.
+    #[arg(long, default_value_t = 0)]
+    pub max_prepared_transactions: usize,
+    /// Server setting as PostgreSQL's `-c name=value` (repeatable): SHOW reports it and every session
+    /// starts with it. `max_connections` sets the session limit, `max_prepared_transactions` the two-phase
+    /// limit, `listen_addresses` one bind host; these override their dedicated options.
+    #[arg(short = 'c', long = "set", value_name = "NAME=VALUE")]
+    pub settings: Vec<String>,
     /// Allow non-loopback `--host` (requires --auth password|md5|scram-sha-256; there is no TLS yet).
     #[arg(long)]
     pub allow_nonloopback: bool,

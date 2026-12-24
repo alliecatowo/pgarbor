@@ -117,6 +117,8 @@ pub enum CastMethodAst {
 pub enum ObjectRef {
     /// TABLE / SEQUENCE / VIEW / MATERIALIZED VIEW / FOREIGN TABLE / INDEX (keyword upper-case).
     Relation { keyword: String, name: ObjectName },
+    /// COLUMN table.column (SECURITY LABEL only; COMMENT ON COLUMN is bound by its own path).
+    Column(ObjectName),
     /// TYPE / DOMAIN.
     Type { keyword: String, ty: DataType },
     Schema(Ident),
@@ -166,7 +168,9 @@ pub enum ExtStmt {
     AlterTsDictionary { name: ObjectName, action: AlterAct },
     DropTsDictionaries { names: Vec<ObjectName>, if_exists: bool, cascade: bool },
     /// `DROP TEXT SEARCH PARSER | TEMPLATE`: only the built-in ones can exist.
-    DropTsParsers { template: bool, names: Vec<ObjectName>, if_exists: bool },
+    CreateTsSupport { template: bool, name: ObjectName, defs: Vec<DefElem> },
+    AlterTsSupport { template: bool, name: ObjectName, action: AlterAct },
+    DropTsParsers { template: bool, names: Vec<ObjectName>, if_exists: bool, cascade: bool },
     CreateOperator { name: OperName, defs: Vec<DefElem> },
     AlterOperator { sig: OperSig, action: AlterOperatorAction },
     DropOperator { if_exists: bool, sigs: Vec<OperSig>, cascade: bool },
@@ -252,10 +256,9 @@ pub enum ExtStmt {
 
     Comment { object: ObjectRef, text: Option<String> },
 
-    /// `SECURITY LABEL [FOR provider] ON object IS {'label' | NULL}`. The object and the label are
-    /// checked for syntax only: PG looks for the label provider before it resolves the object, and
-    /// a server without loadable modules never has one.
-    SecurityLabel { provider: Option<Ident> },
+    /// `SECURITY LABEL [FOR provider] ON object IS {'label' | NULL}`. PG looks for the label provider
+    /// before it resolves the object; the binder keeps the object unresolved until then.
+    SecurityLabel { provider: Option<Ident>, object: ObjectRef, label: Option<String> },
     CreateType { name: ObjectName, body: CreateTypeBody },
     /// `ALTER TYPE name SET (option = value, ...)`.
     AlterTypeSet { name: ObjectName, defs: Vec<DefElem> },

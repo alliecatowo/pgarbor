@@ -998,17 +998,38 @@ fn written_values(q: &BoundQuery) -> Option<BoundQuery> {
             Some(BoundQuery { body: QueryBody::Values(values.clone()), ..q.clone() })
         }
         // `(VALUES ... ORDER BY 1)` keeps its tail inside.
+        // Removing the wrapper moves the VALUES one level out, so a child that reads an outer
+        // column (or nests a sub-link) keeps the wrapper: its `levels_up` would be off by one.
         RangeKind::Subquery { query }
             if matches!(entry.alias.as_str(), "*VALUES*" | "unnamed_subquery")
                 && matches!(query.body, QueryBody::Values(_))
                 && q.order_by.is_empty()
                 && q.limit.is_none()
-                && q.offset.is_none() =>
+                && q.offset.is_none()
+                && !reads_outside(query) =>
         {
             Some((**query).clone())
         }
         _ => None,
     }
+}
+
+/// Whether a `VALUES` query reads a column of an enclosing query, or nests a sub-link or an aggregate
+/// of one (their levels are relative to the query that holds them).
+fn reads_outside(q: &BoundQuery) -> bool {
+    let QueryBody::Values(values) = &q.body else { return true };
+    let outside = |e: &BoundExpr| {
+        e.any(&mut |x| match &x.kind {
+            ExprKind::Column(c) => c.levels_up > 0,
+            ExprKind::Aggref(a) => a.levels_up > 0,
+            ExprKind::SubLink(_) | ExprKind::SubPlan(_) => true,
+            _ => false,
+        })
+    };
+    !q.ctes.is_empty()
+        || values.rows.iter().flatten().any(outside)
+        || q.limit.as_ref().is_some_and(outside)
+        || q.offset.as_ref().is_some_and(outside)
 }
 
 fn sublink_expr(ctx: &DeparseCtx, s: &SubLink, out: &mut String) -> Result<()> {
@@ -1032,9 +1053,23 @@ fn sublink_expr(ctx: &DeparseCtx, s: &SubLink, out: &mut String) -> Result<()> {
             let test = s.test.as_deref().ok_or_else(|| PgError::internal("ANY/ALL sub-select without a test"))?;
             let op = s.ops.first().ok_or_else(|| PgError::internal("ANY/ALL sub-select without an operator"))?;
             out.push('(');
-            argument(ctx, test, out)?;
             let right = s.subquery.output.first().map_or(0, |c| c.ty.oid);
             let name = op_name(ctx, op, Some(tested_type(test)), right)?;
+            // PG `get_sublink_expr`: a row tested for equality is a conjunction of column tests, printed as
+            // the bare column list `(a, c) IN (...)`, not as `ROW(a, c) IN (...)`.
+            match (&test.kind, s.kind == SubLinkKind::Any, &*name) {
+                (ExprKind::Row(r), true, "=") => {
+                    out.push('(');
+                    for (i, field) in r.args.iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(", ");
+                        }
+                        argument(ctx, field, out)?;
+                    }
+                    out.push(')');
+                }
+                _ => argument(ctx, test, out)?,
+            }
             match (s.kind == SubLinkKind::Any, &*name) {
                 (true, "=") => out.push_str(" IN ("),
                 (any, name) => {

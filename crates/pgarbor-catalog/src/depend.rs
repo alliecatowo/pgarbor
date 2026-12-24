@@ -242,6 +242,7 @@ pub fn role_dependencies(snapshot: &CatalogSnapshot, role: Oid) -> Result<Vec<Sh
             ExtObject::Statistic(s) => (ObjClass::Statistic, s.oid, s.owner, None),
             ExtObject::TsDict(d) => (ObjClass::TsDictionary, d.oid, d.owner, None),
             ExtObject::Language(l) => (ObjClass::Language, l.oid, l.owner, l.acl.as_ref()),
+            ExtObject::TsParser(_) | ExtObject::TsTemplate(_) => continue,
             ExtObject::BuiltinRoutineAcl(a) => {
                 note(ObjectAddress::proc(a.oid), None, a.acl.as_ref());
                 continue;
@@ -375,7 +376,14 @@ fn derive_relation(snapshot: &CatalogSnapshot, r: &Relation, out: &mut Vec<DepEn
                 column.is_some_and(|c| c.type_id.oid == ty)
             })
         };
-        for d in v.query.depends_on.iter().filter(|d| !(d.class == ObjClass::Type && through_column(d.oid))) {
+        // PG `eliminate_duplicate_dependencies`: a whole-table reference gives way to the column references of
+        // the same table (a view over `select *` depends on each column, not on the table).
+        let whole_covered = |d: &crate::model::ObjectAddress| {
+            d.class == ObjClass::Relation
+                && d.sub_id == 0
+                && v.query.depends_on.iter().any(|x| x.class == ObjClass::Relation && x.oid == d.oid && x.sub_id != 0)
+        };
+        for d in v.query.depends_on.iter().filter(|d| !(d.class == ObjClass::Type && through_column(d.oid)) && !whole_covered(d)) {
             push(out, me, *d, DepType::Normal);
         }
     }
@@ -861,10 +869,24 @@ fn derive_ext(snapshot: &CatalogSnapshot, e: &ExtObject, out: &mut Vec<DepEntry>
             for dictionary in dictionaries {
                 push(out, me, ObjectAddress::new(ObjClass::TsDictionary, dictionary), DepType::Normal);
             }
+            if c.parser >= pgarbor_common::FIRST_NORMAL_OID {
+                push(out, me, ObjectAddress::new(ObjClass::TsParser, c.parser), DepType::Normal);
+            }
         }
         ExtObject::TsDict(d) => {
             let me = ObjectAddress::new(ObjClass::TsDictionary, d.oid);
             push(out, me, ObjectAddress::namespace(d.namespace), DepType::Normal);
+            if d.template >= pgarbor_common::FIRST_NORMAL_OID {
+                push(out, me, ObjectAddress::new(ObjClass::TsTemplate, d.template), DepType::Normal);
+            }
+        }
+        ExtObject::TsParser(p) => {
+            let me = ObjectAddress::new(ObjClass::TsParser, p.oid);
+            push(out, me, ObjectAddress::namespace(p.namespace), DepType::Normal);
+        }
+        ExtObject::TsTemplate(t) => {
+            let me = ObjectAddress::new(ObjClass::TsTemplate, t.oid);
+            push(out, me, ObjectAddress::namespace(t.namespace), DepType::Normal);
         }
         ExtObject::Statistic(s) => {
             let me = ObjectAddress::new(ObjClass::Statistic, s.oid);
@@ -1111,6 +1133,7 @@ mod derive_tests {
                 options: vec![],
                 persistence: Persistence::Permanent,
                 parent: 0,
+                citext_by_ctype: true,
             },
         );
         data
@@ -1189,10 +1212,21 @@ mod derive_tests {
             populated: true,
         });
         data.relations.insert(16410, v);
+        // A view that reads no column (`SELECT 1 FROM t`) keeps the whole-table reference.
+        let mut w = rel(16411, "w", vec![Column::new(1, "one", TypeId::INT4, 0)]);
+        w.kind = RelKind::View;
+        w.view = Some(ViewDef {
+            query: StoredExpr::new(" SELECT 1 AS one\n   FROM t;").with_deps(vec![ObjectAddress::relation(T)]),
+            check_option: None,
+            populated: true,
+        });
+        data.relations.insert(16411, w);
         let g = DepGraph::build(&snapshot_of(data)).expect("graph");
         let va = ObjectAddress::relation(16410);
         assert!(has(&g, va, ObjectAddress::column(T, 2), DepType::Normal));
-        assert!(has(&g, va, ObjectAddress::relation(T), DepType::Normal));
+        // PostgreSQL's pg_depend lists only the column for a view that reads one.
+        assert!(!has(&g, va, ObjectAddress::relation(T), DepType::Normal));
+        assert!(has(&g, ObjectAddress::relation(16411), ObjectAddress::relation(T), DepType::Normal));
     }
 
     #[test]

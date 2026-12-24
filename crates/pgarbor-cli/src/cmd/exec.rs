@@ -108,7 +108,6 @@ fn execute_items(ctx: &mut Ctx, args: &ExecArgs, session: &mut Session, branch: 
     let mut restricted = RestrictedMode::default();
     for item in items {
         match &item.kind {
-            ItemKind::Meta if item.text.trim() == "\\." => continue,
             ItemKind::Meta => match restricted.command(&item.text) {
                 Ok(true) => {}
                 Ok(false) => ctx.info(&format!("ignoring psql meta-command {}", item.text.trim())),
@@ -159,13 +158,16 @@ fn execute_items(ctx: &mut Ctx, args: &ExecArgs, session: &mut Session, branch: 
                 }
                 if let Some(error) = output.error {
                     failed = true;
+                    // Notices raised by the failing statement before it failed come before its error (PG sends them first).
                     if ctx.json {
                         report.statements.push(ExecStatementJson {
                             index: report.statements.len() + 1,
-                            sql: item.text.clone(), tag: None, earlier: Vec::new(), columns: None, rows: None, notices: Vec::new(), copy_data: None,
+                            sql: item.text.clone(), tag: None, earlier: Vec::new(), columns: None, rows: None,
+                            notices: output.error_notices.iter().map(|n| n.message.clone()).collect(), copy_data: None,
                             error: Some(ErrorJson::from(&error)),
                         });
                     } else {
+                        crate::render::print_notices(ctx, &output.error_notices);
                         crate::render::print_error_in(ctx, session, &item.text, &error)?;
                     }
                     if !args.continue_on_error { break; }

@@ -130,6 +130,57 @@ pub enum PropValue {
 /// One EXPLAIN property line of a node (`Filter: (a = 1)`, `Index Cond: (a = 1)`, `Sort Key: b, a DESC`,
 /// `Group Key: b`, `Hash Cond: (t.a = u.a)`). Filled by `explain::annotate_plan` BEFORE `setrefs`
 /// (while expressions can still be rendered with bind-time names).
+/// Which part of an aggregation a node does (PG `AggSplit`).
+// CONTRACT
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AggSplit {
+    #[default]
+    Simple,
+    /// Runs in each participant of a `Gather` and hands on its transition states.
+    Partial,
+    /// Combines the transition states of the `Partial` node below.
+    Final,
+}
+
+/// Runs its input in parallel threads (PG `Gather`, and `Gather Merge` with `merge` keys). The scans that
+/// [`PlanNode::driving_scans`] finds hand each of their rows to one participant; all else runs in each.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub struct GatherNode {
+    pub input: PlanNode,
+    /// Workers planned.
+    pub workers: u32,
+    /// One worker runs the whole input and the leader takes no part (`debug_parallel_query`).
+    pub single_copy: bool,
+    /// The input of each participant is sorted by these keys, and the output keeps that order.
+    pub merge: Vec<SortKeySpec>,
+    /// `debug_parallel_query = regress`: EXPLAIN leaves the node out.
+    pub hidden: bool,
+}
+
+impl PlanNode {
+    /// A node that has all of this one but what it does.
+    pub(crate) fn clone_without_children(&self, kind: NodeKind) -> PlanNode {
+        PlanNode { kind, out: self.out.clone(), est: self.est, props: self.props.clone(), vars: self.vars.clone(), ordering: self.ordering.clone(), level: self.level }
+    }
+
+    /// The scans whose rows the participants of a `Gather` above this node share out among them: those on
+    /// the outer side all the way down.
+    pub fn driving_scans<'a>(&'a self, found: &mut Vec<&'a PlanNode>) {
+        match &self.kind {
+            NodeKind::SeqScan(_) | NodeKind::IndexScan(_) => found.push(self),
+            NodeKind::HashJoin(n) => n.outer.driving_scans(found),
+            NodeKind::NestedLoop(n) => n.outer.driving_scans(found),
+            NodeKind::MergeJoin(n) => n.left.driving_scans(found),
+            NodeKind::Append(_) => self.children().into_iter().for_each(|c| c.driving_scans(found)),
+            NodeKind::Project(_) | NodeKind::Filter(_) | NodeKind::Sort(_) | NodeKind::Aggregate(_) => {
+                self.children().into_iter().for_each(|c| c.driving_scans(found))
+            }
+            _ => {}
+        }
+    }
+}
+
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
 pub struct Prop {
@@ -289,6 +340,7 @@ impl PlanNode {
             NodeKind::SetOp(n) => vec![&n.left, &n.right],
             NodeKind::Append(n) => n.children.iter().collect(),
             NodeKind::Materialize(n) => vec![&n.input],
+            NodeKind::Gather(n) => vec![&n.input],
             NodeKind::Memoize(n) => vec![&n.input],
             NodeKind::LockRows(n) => vec![&n.input],
             NodeKind::BindCtes(n) => vec![&n.input],
@@ -324,6 +376,7 @@ impl PlanNode {
             NodeKind::SetOp(n) => vec![&mut n.left, &mut n.right],
             NodeKind::Append(n) => n.children.iter_mut().collect(),
             NodeKind::Materialize(n) => vec![&mut n.input],
+            NodeKind::Gather(n) => vec![&mut n.input],
             NodeKind::Memoize(n) => vec![&mut n.input],
             NodeKind::LockRows(n) => vec![&mut n.input],
             NodeKind::BindCtes(n) => vec![&mut n.input],
@@ -391,6 +444,7 @@ pub enum NodeKind {
     /// Gives the WITH queries of a level the outer columns they read.
     BindCtes(Box<BindCtesNode>),
     ModifyTable(Box<ModifyTableNode>),
+    Gather(Box<GatherNode>),
 }
 
 /// Reference to a base table used by scan and DML nodes.
@@ -1023,6 +1077,7 @@ pub struct AggregateNode {
     /// Groups expected for each grouping set, or for the one there is without them. Hash tables are made for so many.
     pub expected_groups: Vec<f64>,
     pub having: Option<BoundExpr>,
+    pub split: AggSplit,
 }
 
 /// A window function call.
@@ -1067,6 +1122,14 @@ pub struct WindowAggNode {
     /// Name for EXPLAIN (`w1`, or the WINDOW clause name).
     pub window_name: String,
     pub funcs: Vec<WindowCall>,
+    /// Holds for the first rows of a partition only: at the first row where it fails no later row of
+    /// the partition can pass, so the functions are not computed any further. Reads the output row.
+    pub run_condition: Option<BoundExpr>,
+    /// The run conditions of the windows below, checked by the topmost one over its output row.
+    pub filter: Option<BoundExpr>,
+    /// The topmost window drops the rows its run condition ends; one below another passes them on,
+    /// with NULL results.
+    pub top: bool,
 }
 
 /// One sort key.
@@ -1104,6 +1167,9 @@ pub struct SortNode {
     pub input: PlanNode,
     pub keys: Vec<SortKeySpec>,
     pub limit: Option<u64>,
+    /// How many of the first `keys` the input is sorted by already: each run of equal values is sorted
+    /// by itself (PG's Incremental Sort). 0 sorts the whole input.
+    pub presorted: usize,
 }
 
 /// LIMIT/OFFSET/FETCH. `count`/`offset` are evaluated once at start (`Param`/`Const`/stable): NULL =

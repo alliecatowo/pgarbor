@@ -16,6 +16,7 @@ mod import_failures;
 mod process_lifecycle;
 mod serve_branch_commands_e2e;
 mod serve_branch_exec_e2e;
+mod serve_settings;
 mod sql_roundtrip;
 mod dump_objects;
 mod stored_expr_text;

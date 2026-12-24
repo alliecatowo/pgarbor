@@ -22,7 +22,7 @@
 //! | `pg_describe_object(oid, oid, int)` | `describe::describe(ObjectAddress{class from classid, oid, sub_id})`; unknown -> NULL |
 //! | `pg_identify_object(oid, oid, int)` | record `(type text, schema text, name text, identity text)` using `describe::type_description` and the PG identity text (`public.t`, `public.t.col`, `postgres`) |
 //! | `pg_identify_object_as_address(oid, oid, int)` | record `(type, object_names text[], object_args text[])` |
-//! | `pg_get_object_address(text, text[], text[])` | `Err(unimplemented)` |
+//! | `pg_get_object_address(text, text[], text[])` | `super::object_address` |
 //! | `obj_description(oid, name)`, `obj_description(oid)`, `col_description(oid, int)`, `shobj_description(oid, name)` | `snapshot.description(DescriptionKey{..})` with classoid from the catalog NAME (`pg_class` 1259, `pg_type` 1247, `pg_proc` 1255, `pg_namespace` 2615, `pg_constraint` 2606, `pg_database` 1262, `pg_authid` 1260); one-arg `obj_description` is deprecated and returns NULL; missing -> NULL |
 use crate::model::FuncArg;
 use crate::printer::{PrintStyle, TextOwner};
@@ -173,6 +173,21 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
                 None => Datum::Null,
             })
         }
+        // Large objects and role memberships are no `ObjClass`; neither has an object with OID 0.
+        "pg_describe_object" | "pg_identify_object" | "pg_identify_object_as_address"
+            if matches!(arg_oid(args, 0), Some(crate::large_object::CLASS_ID | PG_AUTH_MEMBERS))
+                && arg_oid(args, 1) == Some(0) =>
+        {
+            let word = Datum::text(match arg_oid(args, 0) {
+                Some(PG_AUTH_MEMBERS) => "role membership",
+                _ => "large object",
+            });
+            Ok(match proc.name {
+                "pg_describe_object" => Datum::Null,
+                "pg_identify_object" => Datum::Record(vec![word, Datum::Null, Datum::Null, Datum::Null]),
+                _ => Datum::Record(vec![word, Datum::Null, Datum::Null]),
+            })
+        }
         "pg_describe_object" => {
             let Some(addr) = address_args(args)? else { return Ok(Datum::Null) };
             Ok(opt_text(describe::describe(env, &addr)?))
@@ -191,7 +206,7 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
                     opt_text(i.name.map(|n| qi(&n)).transpose()?),
                     Datum::Text(i.identity),
                 ]),
-                _ => Datum::Record(vec![Datum::text(missing_type_word(addr.class)), Datum::Null, Datum::Null, Datum::Null]),
+                (ty, _) => Datum::Record(vec![Datum::text(ty.unwrap_or(missing_type_word(addr.class))), Datum::Null, Datum::Null, Datum::Null]),
             })
         }
         "pg_identify_object_as_address" => {
@@ -203,14 +218,23 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
             };
             Ok(match (ty, ident) {
                 (Some(t), Some(i)) => Datum::Record(vec![Datum::text(t), text_array(i.names), text_array(i.args)]),
-                _ => Datum::Record(vec![Datum::text(missing_type_word(addr.class)), Datum::Null, Datum::Null]),
+                (ty, _) => Datum::Record(vec![Datum::text(ty.unwrap_or(missing_type_word(addr.class))), Datum::Null, Datum::Null]),
             })
         }
-        "pg_get_object_address" => object_address_record(env, args),
+        "pg_get_object_address" => {
+            // The executor answers for large objects, which it can read.
+            super::object_address::object_address(env, args, &|_| {
+                Err(PgError::unimplemented("CAT-46", "pg_get_object_address for a large object here"))
+            })
+        }
         "obj_description" => {
             if args.len() < 2 {
-                // Deprecated one-argument form: searched every catalog; PGArbor returns NULL.
-                return Ok(Datum::Null);
+                // Deprecated one-argument form: any catalog's object-level row for this oid.
+                let Some(oid) = arg_oid(args, 0) else { return Ok(Datum::Null) };
+                return Ok(match env.snapshot().description_of_object(oid) {
+                    Some(s) => Datum::Text(s.to_string()),
+                    None => Datum::Null,
+                });
             }
             let (Some(oid), Some(cat)) = (arg_oid(args, 0), args[1].as_str()) else { return Ok(Datum::Null) };
             Ok(match catalog_classoid(cat) {
@@ -311,7 +335,7 @@ fn nsname_or_temp(env: &CatalogEnv, ns: Oid) -> String {
 
 /// `(classid, objid, objsubid)` argument triple. Unknown class -> XX000 like `getObjectDescription`.
 /// Object type words PG accepts (`ObjectTypeMap` in `catalog/objectaddress.c`).
-const OBJECT_TYPE_WORDS: &[&str] = &[
+pub(super) const OBJECT_TYPE_WORDS: &[&str] = &[
     "table", "index", "sequence", "view", "materialized view", "foreign table", "table column",
     "foreign table column", "aggregate", "function", "procedure", "type", "cast", "collation",
     "table constraint", "domain constraint", "conversion", "default value", "language", "large object",
@@ -323,66 +347,7 @@ const OBJECT_TYPE_WORDS: &[&str] = &[
     "transform", "statistics object",
 ];
 
-/// `pg_get_object_address(type, names, args)` (PG `pg_get_object_address`, `get_object_address_unqualified`).
-/// Only the types named by a one-element name list that PGArbor models are resolved here; the args array
-/// is not used by these types, as in PG. Other known types stay CAT-46 work and are unimplemented.
-fn object_address_record(env: &CatalogEnv, args: &[Datum]) -> Result<Datum> {
-    let (Some(Datum::Text(ttype)), Some(Datum::Array(names))) = (args.first(), args.get(1)) else {
-        return Ok(Datum::Null);
-    };
-    if !OBJECT_TYPE_WORDS.contains(&ttype.as_str()) {
-        return Err(PgError::new(
-            SqlState::INVALID_PARAMETER_VALUE,
-            format!("unrecognized object type \"{ttype}\""),
-        ));
-    }
-    if names.items.iter().any(Datum::is_null) {
-        return Err(PgError::new(
-            SqlState::INVALID_PARAMETER_VALUE,
-            "name or argument lists may not contain nulls",
-        ));
-    }
-    if names.items.is_empty() {
-        return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "name list length must be at least 1"));
-    }
-    let [Datum::Text(name)] = names.items.as_slice() else {
-        if names.items.len() != 1 && matches!(ttype.as_str(), "event trigger" | "role" | "database" | "schema") {
-            return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "name list length must be exactly 1"));
-        }
-        return Err(PgError::unimplemented("CAT-46", format!("pg_get_object_address for {ttype}")));
-    };
-    let snap = env.snapshot();
-    let (class, oid) = match ttype.as_str() {
-        "event trigger" => match snap.event_triggers().find(|t| t.name == *name) {
-            Some(t) => (ObjClass::EventTrigger, t.oid),
-            None => {
-                return Err(PgError::new(
-                    SqlState::UNDEFINED_OBJECT,
-                    format!("event trigger \"{name}\" does not exist"),
-                ))
-            }
-        },
-        "role" => match snap.role_by_name(name) {
-            Some(r) => (ObjClass::Role, r.oid),
-            None => return Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("role \"{name}\" does not exist"))),
-        },
-        "database" => match snap.database_by_name(name) {
-            Some(d) => (ObjClass::Database, d.oid),
-            None => {
-                return Err(PgError::new(
-                    SqlState(*b"3D000"),
-                    format!("database \"{name}\" does not exist"),
-                ))
-            }
-        },
-        "schema" => match snap.namespace_by_name(name) {
-            Some(n) => (ObjClass::Namespace, n.oid),
-            None => return Err(PgError::new(SqlState(*b"3F000"), format!("schema \"{name}\" does not exist"))),
-        },
-        _ => return Err(PgError::unimplemented("CAT-46", format!("pg_get_object_address for {ttype}"))),
-    };
-    Ok(Datum::Record(vec![Datum::Oid(class.classid()), Datum::Oid(oid), Datum::Int4(0)]))
-}
+const PG_AUTH_MEMBERS: Oid = 1261;
 
 fn address_args(args: &[Datum]) -> Result<Option<ObjectAddress>> {
     let (Some(classid), Some(objid), Some(sub)) = (arg_oid(args, 0), arg_oid(args, 1), arg_int(args, 2)) else {
@@ -479,6 +444,9 @@ fn pg_get_expr(env: &CatalogEnv, args: &[Datum]) -> Result<Datum> {
     let snap = env.snapshot();
     if rel != 0 && snap.class_identity(rel).is_none() {
         return Ok(Datum::Null);
+    }
+    if rel != 0 {
+        env.check_expr_relations(text)?;
     }
     // A partition bound holds constants only.
     if !pretty_arg(args, 2) || text.starts_with("FOR VALUES") || text == "DEFAULT" {
@@ -771,6 +739,8 @@ fn missing_type_word(class: ObjClass) -> &'static str {
         ObjClass::Subscription => "subscription",
         ObjClass::Statistic => "statistics object",
         ObjClass::TsDictionary => "text search dictionary",
+        ObjClass::TsParser => "text search parser",
+        ObjClass::TsTemplate => "text search template",
         ObjClass::Transform => "transform",
         ObjClass::ForeignDataWrapper => "foreign-data wrapper",
         ObjClass::ForeignServer => "server",
@@ -785,7 +755,28 @@ fn type_identity(env: &CatalogEnv, oid: Oid) -> Result<String> {
         return Ok(format!("{}[]", type_identity(env, info.elem)?));
     }
     if info.namespace == crate::builtin::PG_CATALOG_NAMESPACE {
-        return pgarbor_types::names::format_type(env, oid, -1);
+        // `format_type_be_qualified`: only the SQL-standard spellings stay unqualified.
+        const SPELLED: [&str; 16] = [
+            "bit", "bool", "bpchar", "float4", "float8", "int2", "int4", "int8", "numeric", "interval", "time",
+            "timestamp", "timestamptz", "timetz", "varbit", "varchar",
+        ];
+        if SPELLED.contains(&&*info.name) {
+            return pgarbor_types::names::format_type(env, oid, -1);
+        }
+        return qual("pg_catalog", &info.name);
+    }
+    qual(&nsname_or_temp(env, info.namespace), &info.name)
+}
+
+/// A cast's type in its identity: built-in types are always schema-qualified (`pg_catalog.date`), keyword
+/// types keep their keyword (`integer`).
+fn cast_type_identity(env: &CatalogEnv, oid: Oid) -> Result<String> {
+    let Some(info) = env.type_info(oid) else { return Ok(oid.to_string()) };
+    if info.namespace == crate::builtin::PG_CATALOG_NAMESPACE {
+        return pgarbor_types::names::format_type_be_qualified(env, oid);
+    }
+    if info.is_array() {
+        return Ok(format!("{}[]", cast_type_identity(env, info.elem)?));
     }
     qual(&nsname_or_temp(env, info.namespace), &info.name)
 }
@@ -1090,6 +1081,8 @@ fn identify(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Ident>> {
                 args: Vec::new(),
             }))
         }
+        ObjClass::TsParser => env.ts_parser_by_oid(addr.oid).map(|p| schema_ident(env, p.namespace, &p.name)).transpose(),
+        ObjClass::TsTemplate => env.ts_template_by_oid(addr.oid).map(|t| schema_ident(env, t.namespace, &t.name)).transpose(),
         ObjClass::TsDictionary => {
             let Some(dict) = env.ts_dict_by_oid(addr.oid) else { return Ok(None) };
             let schema = nsname_or_temp(env, dict.namespace);
@@ -1160,7 +1153,8 @@ fn identify(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Ident>> {
         }
         ObjClass::Cast => {
             let Some(cast) = env.cast_info(addr.oid) else { return Ok(None) };
-            let (source, target) = (type_identity(env, cast.source)?, type_identity(env, cast.target)?);
+            // PG `getObjectIdentity` for a cast formats both types with format_type_be_qualified.
+            let (source, target) = (cast_type_identity(env, cast.source)?, cast_type_identity(env, cast.target)?);
             Ok(Some(Ident {
                 schema: None,
                 name: None,

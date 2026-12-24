@@ -107,6 +107,8 @@ pub struct ServerConfig {
     /// GUCs applied to every session as startup defaults BEFORE the client's own `-c` options
     /// (e.g. `statement_timeout`).
     pub default_gucs: Vec<(String, String)>,
+    /// Server-start settings (`-c name=value`, source `command line`) applied to every session.
+    pub command_line_gucs: Vec<(String, String)>,
     /// Tee of all messages for WIRE-12 diagnostics.
     pub transcript: Option<TranscriptHandle>,
     /// How long `shutdown` waits for sessions to end before closing their sockets.
@@ -131,6 +133,7 @@ impl ServerConfig {
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
             unix_socket_mode: 0o700,
             default_gucs: Vec::new(),
+            command_line_gucs: Vec::new(),
             transcript: None,
             shutdown_grace: Duration::from_secs(5),
             allow_nonloopback: false,

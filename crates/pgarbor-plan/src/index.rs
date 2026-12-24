@@ -300,7 +300,11 @@ struct PrefixBounds {
 
 /// Only a pattern operator class or the C collation orders strings by their prefixes.
 fn prefix_bounds(env: &CatalogEnv, quals: &[BoundExpr], key: &IndexKey, key_of: &KeyOf<'_>) -> Vec<PrefixBounds> {
-    if !PATTERN_OPCLASSES.contains(&key.opclass) && !C_COLLATIONS.contains(&key.collation) {
+    let deterministic = |c: Oid| env.collation_info(c).is_some_and(|c| c.deterministic);
+    // Under a nondeterministic key collation only a pattern without wildcards says anything: what it matches
+    // is equal to it.
+    let merging = key.entry_collation != 0 && !deterministic(key.entry_collation);
+    if !merging && !PATTERN_OPCLASSES.contains(&key.opclass) && !C_COLLATIONS.contains(&key.collation) {
         return Vec::new();
     }
     let bounds = |(pos, q): (usize, &BoundExpr)| {
@@ -308,14 +312,14 @@ fn prefix_bounds(env: &CatalogEnv, quals: &[BoundExpr], key: &IndexKey, key_of: 
         let ExprKind::Op(o) = &implied.as_ref().unwrap_or(q).kind else { return None };
         let [l, r] = o.args.as_slice() else { return None };
         // A nondeterministic collation may match strings with another prefix.
-        if o.op.collation != 0 && !env.collation_info(o.op.collation).is_some_and(|c| c.deterministic) {
+        if o.op.collation != 0 && o.op.collation != key.entry_collation && !deterministic(o.op.collation) {
             return None;
         }
         let (_, key_ty) = key_of(l)?;
         if !matches!(key_ty.oid, oids::TEXT | oids::VARCHAR) {
             return None;
         }
-        let ExprKind::Const(Datum::Text(pattern)) = &strip_relabel(r).kind else { return None };
+        let ExprKind::Const(Datum::Text(pattern)) = &strip_relabel(strip_collate(strip_relabel(r))).kind else { return None };
         // Only PostgreSQL's own operators mean what their names say.
         if o.op.op >= pgarbor_common::FIRST_NORMAL_OID {
             return None;
@@ -330,6 +334,10 @@ fn prefix_bounds(env: &CatalogEnv, quals: &[BoundExpr], key: &IndexKey, key_of: 
             if prefix.is_empty() {
                 return None;
             }
+        }
+        let own = o.op.collation != 0 && !deterministic(o.op.collation);
+        if (merging && !exact) || (!merging && own) {
+            return None;
         }
         Some(PrefixBounds { pos, key: l.clone(), prefix, exact })
     };
@@ -805,7 +813,7 @@ fn index_usable(
     rt: u32,
     quals: &[BoundExpr],
 ) -> Result<Option<Usable>> {
-    if idx.table != table_oid || !idx.valid || idx.method != IndexMethod::Btree {
+    if idx.table != table_oid || !idx.valid || idx.method != IndexMethod::Btree || idx.stale_citext_fold(st.ctx.env) {
         return Ok(None);
     }
     let mut predicate = Vec::new();
@@ -866,7 +874,12 @@ fn prefix_tests(p: &PrefixBounds, key: &IndexKey) -> Vec<(BoundExpr, Test)> {
     let mut out = Vec::new();
     if p.exact {
         // A pattern without wildcards pins the key to one value.
-        out.extend(prefix_cond(&p.key, "=", &value).map(|c| (c, Test::Equal(KeyEq::Value(value)))));
+        out.extend(prefix_cond(&p.key, "=", &value).map(|mut c| {
+            if let ExprKind::Op(o) = &mut c.kind {
+                o.op.collation = key.entry_collation;
+            }
+            (c, Test::Equal(KeyEq::Value(value)))
+        }));
         return out;
     }
     let (ge, lt) = if PATTERN_OPCLASSES.contains(&key.opclass) { ("~>=~", "~<~") } else { (">=", "<") };

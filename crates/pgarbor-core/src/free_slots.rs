@@ -65,7 +65,7 @@ impl Txn {
     /// none can make room yet.
     pub fn begin_free_slots(&mut self, relid: RelId) -> Result<Option<(u64, Vec<Range<u64>>)>> {
         let own = self.session.id;
-        if self.engine.sessions().all().iter().any(|s| s.id != own && s.activity().txn.is_some()) {
+        if self.engine.transaction_sessions().iter().any(|s| s.id != own && s.activity().txn.is_some()) {
             return Ok(None);
         }
         // Nobody can see the ended versions, whose marks would outlive the next use of their slots.

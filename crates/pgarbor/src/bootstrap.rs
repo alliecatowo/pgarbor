@@ -242,6 +242,10 @@ fn build_session(
     database: &CatDatabase,
 ) -> Result<Session> {
     let guc = GucTable::new(role.superuser);
+    let prepared = db.inner.opts.max_prepared_transactions;
+    if prepared != 0 {
+        guc.set_connection_value("max_prepared_transactions", &prepared.to_string(), GucSource::ConfigurationFile).map_err(fatal)?;
+    }
     guc.set_parameter_rights(ParameterRights::of_role(snapshot, database.oid, role.oid).map_err(fatal)?);
     let collation = database.collation_version_warning().map_err(fatal)?;
     let mut notices = apply_startup_gucs(&guc, &opts, snapshot, role, database).map_err(fatal)?;
@@ -331,6 +335,11 @@ fn apply_startup_gucs(
     guc.set_connection_value("server_encoding", encoding, GucSource::Override)?;
     if opts.converts_text {
         guc.set_connection_value("client_encoding", encoding, GucSource::Default)?;
+    }
+    // Server-start settings are the weakest of these (PG `PGC_S_ARGV`): what ALTER ROLE and ALTER
+    // DATABASE store overrides them, and RESET returns to whichever is left on top.
+    for (name, value) in &opts.command_line_gucs {
+        guc.apply_command_line(name, value)?;
     }
     let mut warnings = Vec::new();
     for (source, entries) in levels {

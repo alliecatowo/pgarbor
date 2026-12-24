@@ -90,6 +90,8 @@ pub struct CteFrame {
     /// Every item name of the WITH clause, in written order (PG `p_future_ctes` source). Items past
     /// `entries.len()` are not visible yet.
     pub names: Vec<String>,
+    /// Index in `Binder::scopes` of the query that owns the clause.
+    pub scope: usize,
 }
 
 /// PG `p_future_ctes`: `name` is a WITH item of an enclosing clause that is not visible yet (written
@@ -386,7 +388,8 @@ pub fn bind_with(b: &mut Binder, with: &With, top_level: bool) -> Result<Vec<Bou
         let with = reordered.as_ref().unwrap_or(written);
         let names: Vec<String> = order.iter().map(|&i| written_names[i].clone()).collect();
         let mark = take_mark(b);
-        b.cte_frames.push(CteFrame { names: names.clone(), ..CteFrame::default() });
+        let scope = b.scopes.len();
+        b.cte_frames.push(CteFrame { names: names.clone(), scope, ..CteFrame::default() });
         let frame = b.cte_frames.len() - 1;
         if with.recursive {
             if let Some(f) = b.cte_frames.last_mut() {
@@ -520,7 +523,7 @@ fn analyze_dml(
     let bound = dispatch::bind_inner_statement(b, st, false);
     scratch_restore(b, KEY_MODIFYING, saved);
     let bound = bound?;
-    super::rule_rewrite::check_nested(b, &bound)?;
+    let (bound, requires) = super::rule_rewrite::rewrite_nested(b, bound)?;
     let mut columns = match &bound {
         BoundStatement::Insert(x) => output_columns(&x.returning),
         BoundStatement::Update(x) => output_columns(&x.returning),
@@ -550,6 +553,7 @@ fn analyze_dml(
         ref_count: 0,
         search_cycle: None,
         aliases: 0,
+        requires,
     })
 }
 
@@ -576,6 +580,7 @@ fn finish_query(b: &mut Binder, i: usize, name: &str, bq: BoundQuery, recursive:
         ref_count: 0,
         search_cycle: None,
         aliases: 0,
+        requires: Vec::new(),
     })
 }
 
@@ -755,6 +760,7 @@ pub fn find_cte(b: &mut Binder, name: &str, pos: Option<u32>) -> Result<Option<C
     let nframes = b.cte_frames.len();
     let Some((f, e)) = visible_cte(b, name) else { return Ok(None) };
     let levels_up = (nframes - 1 - f) as u32;
+    b.cte_uses.push((b.cte_frames[f].scope, name.to_string()));
     let (in_progress, recursive, pending) = {
         let en = &b.cte_frames[f].entries[e];
         (en.in_progress, en.recursive, en.index == PENDING)

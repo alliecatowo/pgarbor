@@ -92,6 +92,7 @@ pub fn reset(
 ) -> Result<ResetReport> {
     // Everything that can fail is evaluated before the first write.
     let mut rec = directory::resolve(&*dir, branch)?;
+    directory::require_no_prepared(&*dir, &rec.id, &rec.name)?;
     let previous_fork = rec.known_fork();
     let (new_root, new_extra, new_fork) = resolve_target(&*dir, ctx, &rec, target)?;
     let recovery_label = match opts.recovery_snapshot.as_deref() {

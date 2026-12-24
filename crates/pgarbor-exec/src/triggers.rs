@@ -238,7 +238,9 @@ fn call_function(
     if let Some(config) = crate::tsvector_trigger::ConfigSource::of(trigger.function) {
         return crate::tsvector_trigger::run(cx, config, trigger, td, event, new, updated);
     }
-    crate::plpgsql::call_trigger(cx, trigger, td, event, old, new, tables)
+    crate::stat_counts::call(cx, trigger.function, true, |cx| {
+        crate::plpgsql::call_trigger(cx, trigger, td, event, old, new, tables)
+    })
 }
 
 /// `suppress_redundant_updates_trigger`: only a row-level BEFORE UPDATE trigger may call it. It

@@ -221,13 +221,18 @@ pub fn virtual_generation_exprs(b: &mut Binder, rel_oid: Oid, rt_index: u32) -> 
 /// Push a `TableExpr` scope over a synthetic relation (module docs). `columns` = (name, type) in attnum
 /// order; dropped/system columns not representable here.
 pub fn table_expr_scope(b: &mut Binder, table_name: &str, columns: &[(String, TypeId)]) -> Result<()> {
+    table_expr_scope_in(b, None, table_name, columns)
+}
+
+/// [`table_expr_scope`] for a relation in namespace `schema`: `schema.table.column` names the table's columns.
+pub fn table_expr_scope_in(b: &mut Binder, schema: Option<&str>, table_name: &str, columns: &[(String, TypeId)]) -> Result<()> {
     let cols: Vec<RangeColumn> = columns
         .iter()
         .map(|(name, ty)| RangeColumn { name: name.clone(), ty: *ty, dropped: ty.oid == 0 })
         .collect();
     let kind = RangeKind::Relation {
         oid: 0,
-        schema: String::new(),
+        schema: schema.unwrap_or_default().to_string(),
         name: table_name.to_string(),
         rel_kind: RelKind::Table,
         only: false,
@@ -240,7 +245,18 @@ pub fn table_expr_scope(b: &mut Binder, table_name: &str, columns: &[(String, Ty
 /// [`table_expr_scope`] for a table whose expressions may read the whole row (CHECK, index and partition
 /// key expressions): `row` is the table's composite type, `None` for a table that is being created.
 pub fn table_row_scope(b: &mut Binder, table_name: &str, columns: &[(String, TypeId)], row: Option<TypeId>) -> Result<()> {
-    table_expr_scope(b, table_name, columns)?;
+    table_row_scope_in(b, None, table_name, columns, row)
+}
+
+/// [`table_row_scope`] for a relation in namespace `schema`.
+pub fn table_row_scope_in(
+    b: &mut Binder,
+    schema: Option<&str>,
+    table_name: &str,
+    columns: &[(String, TypeId)],
+    row: Option<TypeId>,
+) -> Result<()> {
+    table_expr_scope_in(b, schema, table_name, columns)?;
     b.scope_mut()?.row_type = Some(row.unwrap_or(TypeId::RECORD));
     Ok(())
 }

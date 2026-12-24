@@ -64,7 +64,6 @@ pub fn rows_to_json(session: &Session, columns: &[ColumnInfo], rows: &[Vec<Datum
     Ok(objects)
 }
 
-/// Print one statement's result and notices (module docs), plain output.
 pub fn print_result(ctx: &mut Ctx, session: &Session, out: &StatementOutput, fmt: FormatArg) -> Result<(), CliError> {
     print_result_with(ctx, session, out, fmt, &Display::plain())
 }

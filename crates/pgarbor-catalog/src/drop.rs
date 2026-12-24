@@ -583,6 +583,7 @@ impl<'a> CatalogTxn<'a> {
                         self.remove(ObjKind::Ext, a.oid)?;
                     }
                     self.clear_descriptions(class_oid::PG_PROC, a.oid)?;
+                    self.follow_up(FollowUp::DropStats { function: true, oid: a.oid });
                     true
                 }
                 ObjClass::Namespace => {
@@ -632,6 +633,8 @@ impl<'a> CatalogTxn<'a> {
                 | ObjClass::EventTrigger
                 | ObjClass::Statistic
                 | ObjClass::TsDictionary
+                | ObjClass::TsParser
+                | ObjClass::TsTemplate
                 | ObjClass::OpClass
                 | ObjClass::OpFamily
                 | ObjClass::AmOp
@@ -678,7 +681,7 @@ impl<'a> CatalogTxn<'a> {
     /// Delete a pg_class entry: relation, index or sequence.
     fn drop_pg_class(&mut self, oid: Oid) -> Result<()> {
         if let Some((kind, rowtype, array)) = self.data.relations.get(&oid).map(|r| (r.kind, r.rowtype, r.array_type)) {
-            let toast = self.data.relations.get(&oid).and_then(|r| r.toast);
+            let toast = self.data.relations.get(&oid).and_then(|r| r.toast.clone());
             self.remove(ObjKind::Relation, oid)?;
             self.forget_relation_stats(oid)?;
             if let Some(toast) = toast {
@@ -688,6 +691,7 @@ impl<'a> CatalogTxn<'a> {
             }
             if matches!(kind, RelKind::Table | RelKind::MatView) {
                 self.follow_up(FollowUp::DropRelationData { relation: oid });
+            self.follow_up(FollowUp::DropStats { function: false, oid });
             }
             for ty in [rowtype, array] {
                 if ty != 0 {
@@ -698,6 +702,7 @@ impl<'a> CatalogTxn<'a> {
             self.remove(ObjKind::Index, oid)?;
             self.forget_index_stats(table, oid)?;
             self.follow_up(FollowUp::DropRelationData { relation: oid });
+            self.follow_up(FollowUp::DropStats { function: false, oid });
         } else if self.data.sequences.contains_key(&oid) {
             self.remove(ObjKind::Sequence, oid)?;
             self.follow_up(FollowUp::DropSequenceState { sequence: oid });
@@ -751,6 +756,11 @@ impl<'a> CatalogTxn<'a> {
         let key = DescriptionKey { objoid: rel, classoid: class_oid::PG_CLASS, objsubid: attnum as i32 };
         if self.data.descriptions.contains_key(&key) {
             self.set_description(key, None)?;
+        }
+        // PG `DeleteSecurityLabel` in `deleteOneObject`.
+        let labels: Vec<_> = self.data.seclabels.keys().filter(|label| label.target == key).cloned().collect();
+        for label in labels {
+            self.set_seclabel(&label, None)?;
         }
         Ok(true)
     }
@@ -923,6 +933,7 @@ mod tests {
             options: Vec::new(),
             persistence: Persistence::Permanent,
             parent: 0,
+            citext_by_ctype: true,
         }
     }
 
@@ -1192,7 +1203,10 @@ mod tests {
         };
         let (res, _env) = testing::run(&mut kv, &env, |t| t.apply_plan(&plan))?;
         assert!(res.snapshot.index(IDX).is_none() && res.snapshot.constraint(UQ).is_none());
-        assert_eq!(res.outcome.follow_ups, vec![FollowUp::DropRelationData { relation: IDX }]);
+        assert_eq!(
+            res.outcome.follow_ups,
+            vec![FollowUp::DropRelationData { relation: IDX }, FollowUp::DropStats { function: false, oid: IDX }]
+        );
         assert_eq!(res.outcome.dropped, vec![ObjectAddress::relation(IDX), ObjectAddress::constraint(UQ)]);
         Ok(())
     }

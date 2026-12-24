@@ -152,7 +152,9 @@ fn analyze_statement(b: &mut Binder, f: &Function, call: &FuncCallExpr) -> Resul
         (env.enter_stored(&body.sql, &body.depends_on), env.enter_stored_casts(body))
     });
     // PG gives a call whose arguments conflict no collation: its parameters have that of their type.
-    let collation = if call.input_collation == oids::INDETERMINATE_COLLATION { 0 } else { call.input_collation };
+    // A SQL-standard body was analyzed when the function was created, so the caller's collation is not its own.
+    let none = f.sql_body.is_some() || call.input_collation == oids::INDETERMINATE_COLLATION;
+    let collation = if none { 0 } else { call.input_collation };
     bind_called_statement(b, &actual, statement, false, collation).map(Some)
 }
 

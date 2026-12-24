@@ -479,6 +479,7 @@ impl Installing {
             typmods: Vec::new(),
             array_dims: dims,
             interval_range: None,
+            deferred_typmod: None,
         }
     }
 }
@@ -654,7 +655,11 @@ impl<'a> CatalogTxn<'a> {
     pub fn adopt_script_objects(&mut self, plan: &ExtensionPlan, before: &CatalogSnapshot) -> Result<()> {
         let snap = self.snapshot()?;
         let functions = snap.data().functions.keys().filter(|o| before.function(**o).is_none()).map(|o| ObjectAddress::proc(*o));
-        let types = snap.data().types.keys().filter(|o| before.type_obj(**o).is_none()).map(|o| ObjectAddress::type_(*o));
+        // A type's array type is created with it, so it is a member too (PG `recordDependencyOnCurrentExtension`).
+        let types = snap.data().types.iter().filter(|(o, _)| before.type_obj(**o).is_none()).flat_map(|(o, t)| {
+            let array = (t.array_type != 0).then_some(t.array_type);
+            std::iter::once(*o).chain(array).map(ObjectAddress::type_)
+        });
         let created: Vec<ObjectAddress> = functions.chain(types).collect();
         let mut extension = snap
             .user_extensions()

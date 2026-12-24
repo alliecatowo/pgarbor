@@ -12,7 +12,7 @@
 //!    * `Gone` -> skip the row (concurrently deleted); returns `None`.
 //!    * `Current(img)` -> old image `img`.
 //!    * `Changed(latest)` (READ COMMITTED) -> EvalPlanQual per [`EpqPolicy`]: if `policy.quals` is `None`
-//!      (joins / FROM) return the 40001 error `could not serialize access due to concurrent update`;
+//!      (joins / FROM) run the plan again ([`rerun_input`]), or return 40001 if it cannot;
 //!      else evaluate every qual over `latest` (`eval::eval_qual`); any false -> skip the row (`None`);
 //!      otherwise rebuild the input row as `latest ++ rowid ++ <extra columns unchanged>` and continue
 //!      with `latest` as the old image (assignments are re-evaluated against it).
@@ -26,6 +26,8 @@
 //!    `index_maint::update_entries(.., modified_cols)` -> `after::queue_row_events`. Returns the new image.
 //! A target row matched by SEVERAL input rows is updated once (first match): the caller
 //! (`modify`) dedups by rowid before calling.
+use std::rc::Rc;
+
 use pgarbor_sql::ir::WcoKind;
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_core::locks::LockMode;
@@ -41,6 +43,7 @@ use crate::after;
 use crate::index_maint;
 use crate::rowstore::{self, RowLock};
 use crate::context::ExecContext;
+use crate::recheck::Recheck;
 use crate::runtime::Executor;
 use crate::tabledesc::TableDesc;
 
@@ -49,7 +52,7 @@ use crate::tabledesc::TableDesc;
 #[derive(Clone, Debug, Default)]
 pub struct EpqPolicy {
     /// Qualifications to re-check against the latest row version (expressions over a TABLE row,
-    /// `InputRef(attnum-1)`); `None` = EPQ unsupported for this plan shape (joins): 40001.
+    /// `InputRef(attnum-1)`); `None` for joins, which use `again`, else 40001.
     pub quals: Option<Vec<BoundExpr>>,
     /// The writer is a MERGE, which names its change differently in 27000 errors.
     pub merge: bool,
@@ -58,6 +61,9 @@ pub struct EpqPolicy {
     /// Instead of `quals` for a target whose rows are read from several tables: the conditions on the rows
     /// of each, by table. A table that is not listed is one EPQ does not support.
     pub members: Vec<(pgarbor_common::Oid, MemberQuals)>,
+    /// For a target that is joined, which `quals` and `members` do not describe: the plan below, to run
+    /// again with the latest version of the target row.
+    pub join: Option<std::rc::Rc<crate::recheck::Recheck>>,
 }
 
 /// The conditions of a scan of one inheritance member (or of the target itself, among its members).
@@ -88,7 +94,28 @@ pub fn update_lock_mode(
     spec: &UpdateSpec,
     old: Option<&[Datum]>,
 ) -> Result<LockMode> {
-    let is_key = |c: i16| td.key_columns().any(|k| k == c) || td.fks_in.iter().any(|f| f.ref_cols.contains(&c));
+    member_lock_mode(ex, td, td, target, spec, old)
+}
+
+/// [`update_lock_mode`] for a row that `mtd` stores, a member of the target `td` (or `td` itself): the keys are
+/// those of the relation that stores the row. `spec` and `old` are in the target's layout.
+pub(crate) fn member_lock_mode(
+    ex: &mut Executor,
+    td: &TableDesc,
+    mtd: &TableDesc,
+    target: &ModifyTarget,
+    spec: &UpdateSpec,
+    old: Option<&[Datum]>,
+) -> Result<LockMode> {
+    let is_key = |c: i16| {
+        let stored = if mtd.oid == td.oid {
+            Some(c)
+        } else {
+            let column = usize::try_from(c - 1).ok().and_then(|i| td.cols.get(i));
+            column.and_then(|column| mtd.col_by_name(&column.name)).map(|column| column.attnum)
+        };
+        stored.is_some_and(|c| mtd.key_columns().any(|k| k == c) || mtd.fks_in.iter().any(|f| f.ref_cols.contains(&c)))
+    };
     if spec.generated.iter().any(|(c, _)| is_key(*c)) {
         return Ok(LockMode::ForUpdate);
     }
@@ -134,6 +161,12 @@ pub fn update_one(
                 if policy.member(td.oid).is_some() {
                     let again = crate::dml_inherit::changed_input(ex, td, td, policy, &latest, input, rowid, mode)?;
                     let Some(rebuilt) = again else { return Ok(None) };
+                    return update_locked(ex, td, target, spec, &rebuilt, rowid, latest, change);
+                }
+                if let (None, Some(join)) = (&policy.quals, &policy.join) {
+                    rowstore::mark_locked(ex, td.oid, rowid, mode)?;
+                    let rebuilt = latest_input(ex, td, &policy.system, &latest, input, rowid)?;
+                    let Some(rebuilt) = join.run(ex, &rebuilt)? else { return Ok(None) };
                     return update_locked(ex, td, target, spec, &rebuilt, rowid, latest, change);
                 }
                 let quals = match &policy.quals {
@@ -318,6 +351,11 @@ fn update_in_place(
             .with_detail("The result tuple would appear in a different partition than the original tuple."));
     }
     let written = assigned.and_then(|cols| written_columns(ex.cx, td, cols));
+    // A part of this statement that its expressions ran (a WITH query read by SET) wrote the row in the meantime:
+    // it is left as that wrote it (PG `TM_SelfModified` by the statement's own command).
+    if crate::modify::written_by_statement(ex, td.oid, rowid, change)? {
+        return Ok(None);
+    }
     store_update(ex, td, rowid, old_row, new_row, written.as_deref(), updated, computed, change).map(Some)
 }
 
@@ -357,6 +395,7 @@ pub(crate) fn store_update(
     rowstore::write_row_locked(ex, td, rowid, &new_row, mode, update.placement(), computed)?;
     let rechecks = index_maint::update_entries(ex, td, rowid, old_row, &new_row, modified_cols)?;
     crate::heap_space::updated(ex, td, rowid, old_row, &update)?;
+    crate::stat_counts::changed(ex, td.oid, [0, 1, 0]);
     after::queue_row_events(ex, td, rowid, Some(old_row), Some(&new_row), &rechecks, updated)?;
     constraints::check_rls_wco(ex, td, &new_row, WcoKind::ViewCheck)?;
     Ok(new_row)

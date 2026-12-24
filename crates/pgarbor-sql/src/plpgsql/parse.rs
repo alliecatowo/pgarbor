@@ -488,11 +488,19 @@ impl<'a> Parser<'a> {
                 self.pos += 2 * names.len() - 1;
                 let (schema, collation) = match names.as_slice() {
                     [name] => (None, name),
-                    [.., schema, name] => (Some(schema.as_str()), name),
-                    [] => return Err(self.syntax_here()),
+                    [schema, name] => (Some(schema.as_str()), name),
+                    [database, schema, name] => {
+                        let current = self.env.snapshot().database(self.env.database()).map(|db| db.name.as_str());
+                        if current != Some(database.as_str()) {
+                            let message = format!("cross-database references are not implemented: {}", names.join("."));
+                            return Err(self.nopos(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, message)));
+                        }
+                        (Some(schema.as_str()), name)
+                    }
+                    _ => return Err(self.syntax_here()),
                 };
                 self.env.collation_oid(schema, collation).map_err(|e| self.nopos(e))?;
-                collate = Some(names.join("."));
+                collate = Some((schema.map(str::to_owned), collation.clone()));
             }
             let mut not_null = false;
             let not_null_at = self.peek().map_or(self.eof_offset(), |t| t.start);

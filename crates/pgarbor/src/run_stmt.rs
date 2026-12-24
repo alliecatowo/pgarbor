@@ -203,7 +203,7 @@ impl Session {
     /// ACCESS SHARE on the views a statement reads, held to the end of the transaction, so DROP and
     /// ALTER of a view wait for its readers. A wait means the statement was bound against a catalog
     /// the lock holder may have changed: bind it again.
-    fn lock_views(&mut self, views: &[pgarbor_common::Oid]) -> Result<()> {
+    pub(crate) fn lock_views(&mut self, views: &[pgarbor_common::Oid]) -> Result<()> {
         self.lock_named(views.iter().map(|view| (*view, LockMode::AccessShare)).collect())
     }
 
@@ -645,7 +645,14 @@ impl Session {
         let BoundStatement::Query(query) = inner else {
             return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, "prepared statement is not a SELECT"));
         };
-        ctas.table.columns = pgarbor_sql::binder::ddl_table::ctas_columns(&query, &aliases)?;
+        ctas.table.columns = {
+            let env = self
+                .env
+                .as_ref()
+                .ok_or_else(|| PgError::internal("CREATE TABLE AS EXECUTE without a catalog environment"))?;
+            let ctx = self.bind_context(env, Vec::new())?;
+            pgarbor_sql::binder::ddl_table::ctas_columns_in(&ctx, &query, &aliases)?
+        };
         ctas.query = query;
         ctas.from_execute = true;
         Ok(Some((values, types)))
@@ -749,6 +756,7 @@ fn command_name(stmt: &BoundStatement) -> &'static str {
         S::Update(_) => "UPDATE",
         S::Delete(_) => "DELETE",
         S::Merge(_) => "MERGE",
+        S::CreateTableAs(c) if c.select_into => "SELECT INTO",
         S::CreateTableAs(_) => "CREATE TABLE AS",
         S::Truncate(_) => "TRUNCATE",
         S::CreateSchema { .. } => "CREATE SCHEMA",

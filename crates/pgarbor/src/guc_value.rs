@@ -323,7 +323,7 @@ fn invalid_value(def: &GucDef, text: &str, hint: Option<&str>) -> PgError {
 }
 
 /// `%g`-style rendering with 6 significant digits (C `printf`, as `ShowGUCOption` uses).
-fn format_g(v: f64) -> String {
+pub fn format_g(v: f64) -> String {
     if v.is_nan() {
         return "nan".to_string();
     }
@@ -475,6 +475,24 @@ pub fn format_int(def: &GucDef, base_value: i64) -> Result<String> {
     Ok(base_value.to_string())
 }
 
+/// PostgreSQL `show_hook`s: GUCs whose SHOW form is computed from more than the stored value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShowHook {
+    /// Numeric file or socket mode, shown as a zero-padded octal (`%04o`).
+    Octal,
+    /// Shows `(disabled)` unless `archive_mode` is `on` or `always`.
+    ArchiveCommand,
+}
+
+/// The show hook of `def`, if PostgreSQL 18 installs one for it.
+pub fn show_hook(def: &GucDef) -> Option<ShowHook> {
+    match def.name {
+        "data_directory_mode" | "log_file_mode" | "unix_socket_permissions" => Some(ShowHook::Octal),
+        "archive_command" => Some(ShowHook::ArchiveCommand),
+        _ => None,
+    }
+}
+
 /// Display form of a real (PG prints with up to 17 significant digits trimmed: `0.1`, `100`, `1.5`).
 pub fn format_real(def: &GucDef, value: f64) -> Result<String> {
     let base = match base_unit(def) {
@@ -546,6 +564,9 @@ pub fn parse_enum(def: &GucDef, text: &str) -> Result<&'static str> {
 /// Validate `text` for `def` and return the canonical SHOW-form string to store: bool -> `on`/`off`,
 /// int -> `format_int(parse_int(..))`, real -> `format_real`, enum -> canonical label, string -> `text`.
 pub fn normalize(def: &GucDef, text: &str) -> Result<String> {
+    if let Some(ShowHook::Octal) = show_hook(def) {
+        return Ok(format!("{:04o}", parse_int(def, text)?));
+    }
     match def.vartype {
         GucType::Bool => match parse_bool(text)? {
             Some(true) => Ok("on".to_string()),
@@ -569,14 +590,6 @@ pub fn normalize(def: &GucDef, text: &str) -> Result<String> {
 }
 
 /// A plain lower-case identifier that needs no quoting in a list value.
-fn is_plain_identifier(s: &str) -> bool {
-    let mut chars = s.chars();
-    match chars.next() {
-        Some(c) if c.is_ascii_lowercase() || c == '_' => {}
-        _ => return false,
-    }
-    chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-}
 
 /// A numeric literal (`[+-]digits[.digits]`), which passes through unquoted.
 fn is_numeric_literal(s: &str) -> bool {
@@ -589,21 +602,10 @@ fn is_numeric_literal(s: &str) -> bool {
     (!int_part.is_empty() || !frac_part.is_empty()) && all_digits(int_part) && all_digits(frac_part)
 }
 
-fn push_quoted_identifier(out: &mut String, s: &str) {
-    out.push('"');
-    for c in s.chars() {
-        if c == '"' {
-            out.push('"');
-        }
-        out.push(c);
-    }
-    out.push('"');
-}
-
 /// `SET name = v1, v2` values joined the way PG stores a list value: elements separated by `, `;
 /// for `search_path`-style list-quote parameters (`search_path`, `temp_tablespaces`,
 /// `session_preload_libraries`, ...) an element that is not a plain lower-case identifier is
-/// double-quoted (`a, "B", "$user"` - `$user` stays unquoted as `"$user"` with quotes, exactly as PG
+/// double-quoted by `quote_identifier` (`a, "B", "$user"`, and keywords such as `"user"`, as PG
 /// prints the default `"$user", public`). Numbers/booleans pass through.
 pub fn join_set_values(def: &GucDef, values: &[String]) -> Result<String> {
     let list_quote = LIST_QUOTE_PARAMS.iter().any(|p| p.eq_ignore_ascii_case(def.name));
@@ -612,8 +614,9 @@ pub fn join_set_values(def: &GucDef, values: &[String]) -> Result<String> {
         if i > 0 {
             out.push_str(", ");
         }
-        if list_quote && !is_plain_identifier(v) && !is_numeric_literal(v) {
-            push_quoted_identifier(&mut out, v);
+        if list_quote && !is_numeric_literal(v) {
+            // PG flatten_set_variable_args: quote_identifier, which also quotes keywords (`"user"`)
+            out.push_str(&pgarbor_types::text::format::quote_identifier(v)?);
         } else {
             out.push_str(v);
         }
@@ -779,6 +782,11 @@ mod tests {
         assert_eq!(join_set_values(sp, &vals).unwrap(), "\"we\"\"ird\"");
         let vals: Vec<String> = Vec::new();
         assert_eq!(join_set_values(sp, &vals).unwrap(), "");
+        // keywords are quoted too (quote_identifier), as PG prints SET search_path = 'user'
+        let vals: Vec<String> = vec!["user".into()];
+        assert_eq!(join_set_values(sp, &vals).unwrap(), "\"user\"");
+        let vals: Vec<String> = vec!["default".into()];
+        assert_eq!(join_set_values(sp, &vals).unwrap(), "\"default\"");
     }
 
     #[test]

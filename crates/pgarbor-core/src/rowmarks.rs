@@ -114,6 +114,17 @@ pub(crate) struct EndedRun {
     pub last: u64,
 }
 
+/// One transaction's mark on a run of slots; `ended` is the command that deleted or replaced them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Marked {
+    pub key: StorageKey,
+    pub first: u64,
+    pub last: u64,
+    pub xid: u64,
+    pub mode: LockMode,
+    pub ended: Option<u32>,
+}
+
 // CONTRACT
 #[derive(Debug, Default)]
 pub struct RowMarks {
@@ -380,6 +391,25 @@ impl RowMarks {
 
     /// `xids` rolled back or committed. `ended` are the versions a commit made unreachable for
     /// transactions from `horizon` on.
+    /// The marks the running transactions `own` made, so that they can be made again after a restart.
+    pub(crate) fn marks_of(&self, own: &dyn Fn(u64) -> bool) -> Vec<Marked> {
+        let inner = self.lock();
+        let mut out = Vec::new();
+        for (key, runs) in &inner.rows {
+            for (&first, run) in runs {
+                for (xid, mode) in inner.holders(Some(*run)) {
+                    if own(xid) {
+                        let ended = run.mark.cid.filter(|_| strength(mode) >= strength(LockMode::ForNoKeyUpdate));
+                        out.push(Marked { key: *key, first, last: run.last, xid, mode, ended });
+                    }
+                }
+            }
+        }
+        // Locks come before the commands that end a version.
+        out.sort_by_key(|m| (m.key, m.first, m.ended.is_some(), m.xid));
+        out
+    }
+
     pub(crate) fn finish(&self, xids: &[u64], horizon: u64, ended: Vec<EndedRun>) {
         let mut inner = self.lock();
         for xid in xids {

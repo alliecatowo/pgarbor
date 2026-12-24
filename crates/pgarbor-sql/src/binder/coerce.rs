@@ -326,7 +326,11 @@ fn coerce_unknown(
         ExprKind::Const(Datum::Null) => BoundExpr::null(base),
         ExprKind::Const(Datum::Text(s)) => {
             let ctx = b.io_ctx();
-            let datum = io::input(&ctx, input_ty, s).map_err(|e| diag::with_position(e, arg.pos))?;
+            // PG `setup_parser_errposition_callback`: the literal's place replaces one inside its text.
+            let datum = io::input(&ctx, input_ty, s).map_err(|mut e| {
+                e.position = arg.pos.or(e.position);
+                e
+            })?;
             if let Datum::TsQuery(q) = &datum {
                 if let Some(n) = pgarbor_types::tsearch::input_notice(q, s) {
                     b.notice(n);

@@ -323,6 +323,7 @@ fn within(ex: &mut Executor, idx: &IndexDesc, keys: &[Datum], bounds: &Bounds<'_
 
 /// The entries within `bounds` that the running query sees, in index order.
 pub(crate) fn search(ex: &mut Executor, idx: &IndexDesc, bounds: &Bounds<'_>) -> Result<Vec<Entry>> {
+    idx.check_usable()?;
     let prefix = index_prefix(idx.oid);
     let upper = prefix_upper_bound(&prefix);
     let mut last: Option<Vec<u8>> = None;

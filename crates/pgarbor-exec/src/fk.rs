@@ -52,6 +52,7 @@ use pgarbor_types::compare::{not_distinct, sql_eq};
 use pgarbor_types::context::TypeEnv;
 use pgarbor_types::keycodec;
 use pgarbor_types::range::period;
+use pgarbor_types::text::collate::with_collation;
 use pgarbor_types::record::values_image_eq;
 use pgarbor_types::{Datum, TypeId};
 
@@ -537,24 +538,33 @@ fn needs_new_parent(env: &dyn TypeEnv, td: &TableDesc, fk: &FkDesc, old: &[Datum
 
 /// `key` matches the row's values of `attnums`: the last one overlaps, the others are equal. The row's
 /// period, if so.
-fn matching_period(env: &dyn TypeEnv, row: &[Datum], attnums: &[i16], types: &[TypeId], key: &[Datum]) -> Result<Option<Datum>> {
+fn matching_period(
+    env: &dyn TypeEnv,
+    td: &TableDesc,
+    row: &[Datum],
+    attnums: &[i16],
+    types: &[TypeId],
+    key: &[Datum],
+) -> Result<Option<Datum>> {
     let (Some((attnum, equal)), Some((_, types)), Some((period, key))) = (attnums.split_last(), types.split_last(), key.split_last())
     else {
         return Err(PgError::internal("foreign key without columns"));
     };
     let value = col_val(row, *attnum)?;
-    let matches = key_matches(env, row, equal, types, key)? && !value.is_null() && period::overlap(env, &value, period)?;
+    let matches = key_matches(env, td, row, equal, types, key)? && !value.is_null() && period::overlap(env, &value, period)?;
     Ok(matches.then_some(value))
 }
 
-/// `key` (values of `attnums`) equals the row's values under SQL `=` (NULL never matches).
-fn key_matches(env: &dyn TypeEnv, row: &[Datum], attnums: &[i16], types: &[TypeId], key: &[Datum]) -> Result<bool> {
+/// `key` (values of `attnums`) equals the values of this row of `td` under SQL `=` (NULL never matches), with
+/// the collations of the columns: a key pair that differs in them has deterministic ones only.
+fn key_matches(env: &dyn TypeEnv, td: &TableDesc, row: &[Datum], attnums: &[i16], types: &[TypeId], key: &[Datum]) -> Result<bool> {
     if attnums.len() != types.len() || attnums.len() != key.len() {
         return Err(PgError::internal("foreign key arity mismatch"));
     }
     for ((a, t), k) in attnums.iter().zip(types.iter()).zip(key.iter()) {
         let v = col_val(row, *a)?;
-        if sql_eq(env, *t, &v, k)? != Some(true) {
+        let collation = td.cols.iter().find(|c| c.attnum == *a).map_or(0, |c| c.collation);
+        if with_collation(env, collation, |env| sql_eq(env, *t, &v, k))? != Some(true) {
             return Ok(false);
         }
     }
@@ -754,7 +764,7 @@ fn overlapping_rowids(ex: &mut Executor, td: &TableDesc, attnums: &[i16], types:
     let mut found = Vec::new();
     while let Some((rowid, row)) = cursor.next(ex, td, None)? {
         ex.tick(&mut ticks)?;
-        if matching_period(&ex.cx.se.env, &row, attnums, types, key)?.is_some() {
+        if matching_period(&ex.cx.se.env, td, &row, attnums, types, key)?.is_some() {
             found.push(rowid);
         }
     }
@@ -801,7 +811,7 @@ fn referenced_periods(ex: &mut Executor, fk: &FkDesc, ref_types: &[TypeId], key:
         };
         for rowid in rowids {
             let Some(row) = share_row(ex, td, rowid, latest)? else { continue };
-            periods.extend(matching_period(&ex.cx.se.env, &row, cols, ref_types, key)?);
+            periods.extend(matching_period(&ex.cx.se.env, td, &row, cols, ref_types, key)?);
         }
     }
     Ok(periods)
@@ -816,7 +826,7 @@ fn check_period_gone(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, old_key:
     let Some(fk_key) = referencing_key(ex, old_key, &ref_types, &fk_types)? else { return Ok(()) };
     let uncovered = |ex: &Executor, row: &[Datum]| -> Result<bool> {
         let env = &ex.cx.se.env;
-        match matching_period(env, row, &fk.cols, &fk_types, &fk_key)? {
+        match matching_period(env, fk_td, row, &fk.cols, &fk_types, &fk_key)? {
             Some(period) => Ok(!period::is_covered(env, &period, fk_key.last(), &cover)?),
             None => Ok(false),
         }
@@ -931,6 +941,10 @@ fn referenced_row_exists(
     } else {
         index_maint::lookup_unique(ex, idx, &probe)?
     };
+    // PG looks the key up in the partition it routes to alone.
+    if found.is_some() || !partitioned {
+        crate::stat_counts::index_probe(ex, idx.oid, found.is_some());
+    }
     // A row the transaction snapshot shows is locked like any other, so that a concurrent delete of
     // it waits, and one that committed since the snapshot is a serialization failure.
     let found = match partitioned && !renews {
@@ -943,7 +957,7 @@ fn referenced_row_exists(
     if partitioned && !renews {
         let Some(rowid) = found else { return Ok(false) };
         let Some(img) = share_row(ex, ref_td, rowid, true)? else { return Ok(false) };
-        return key_matches(&ex.cx.se.env, &img, &fk.ref_cols, ref_types, probe_ref);
+        return key_matches(&ex.cx.se.env, ref_td, &img, &fk.ref_cols, ref_types, probe_ref);
     }
     lock_referenced(ex, ref_td, fk, ref_types, probe_ref, found)
 }
@@ -971,7 +985,7 @@ fn lock_referenced(
                 // PG runs `SELECT ... FOR KEY SHARE` for every row it checks.
                 ex.txn().next_command()?;
                 rowstore::mark_locked(ex, ref_td.oid, rowid, LockMode::ForKeyShare)?;
-                key_matches(&ex.cx.se.env, &img, &fk.ref_cols, ref_types, probe_ref)?
+                key_matches(&ex.cx.se.env, ref_td, &img, &fk.ref_cols, ref_types, probe_ref)?
             }
         },
     })
@@ -1004,7 +1018,9 @@ fn check_parent_gone(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, old_key:
         })?;
         let probe = reorder(old_key, &index_order(idx, &side.ref_cols)?)?;
         lock_checked_table(ex, side_td.oid, LockMode::RowShare)?;
-        if with_latest_read(ex, |ex| index_maint::lookup_unique(ex, idx, &probe))?.is_some() {
+        let found = with_latest_read(ex, |ex| index_maint::lookup_unique(ex, idx, &probe))?.is_some();
+        crate::stat_counts::index_probe(ex, idx.oid, found);
+        if found {
             return Ok(());
         }
     }
@@ -1038,6 +1054,7 @@ fn referencing_rowids(ex: &mut Executor, idx: &IndexDesc, n: usize, key: &[Datum
         .key_cols
         .get(..n)
         .ok_or_else(|| PgError::internal("index key description is shorter than the foreign key"))?;
+    idx.check_usable()?;
     let mut prefix = index_prefix(idx.oid).to_vec();
     let enc = keycodec::encode_key_vec(&ex.cx.se.env, cols, key)?;
     prefix.extend_from_slice(&enc);
@@ -1079,23 +1096,31 @@ fn scan_referencing(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, fk_key: &
     let fk_types = col_types(fk_td, &fk.cols)?;
     let mut found: Vec<u64> = Vec::new();
     if let Some(idx) = fk_td.indexes.iter().find(|i| index_leads_with(i, &fk.cols)) {
-        for rowid in referencing_rowids(ex, idx, fk.cols.len(), fk_key)? {
+        let rowids = referencing_rowids(ex, idx, fk.cols.len(), fk_key)?;
+        let counter = crate::stat_counts::reads(ex, idx.oid);
+        crate::stat_counts::add(&counter, |c| &c.scans);
+        for rowid in rowids {
             if found.len() >= limit {
                 break;
             }
+            crate::stat_counts::add(&counter, |c| &c.returned);
             if let Some(row) = rowstore::get_row(ex, fk_td, rowid)? {
-                if key_matches(&ex.cx.se.env, &row, &fk.cols, &fk_types, fk_key)? {
+                crate::stat_counts::add(&counter, |c| &c.fetched);
+                if key_matches(&ex.cx.se.env, fk_td, &row, &fk.cols, &fk_types, fk_key)? {
                     found.push(rowid);
                 }
             }
         }
     } else {
         let mut cursor = HeapCursor::new(fk_td.oid);
+        let counter = crate::stat_counts::reads(ex, fk_td.oid);
+        crate::stat_counts::add(&counter, |c| &c.scans);
         while found.len() < limit {
             let Some((rowid, row)) = cursor.next(ex, fk_td, None)? else {
                 break;
             };
-            if key_matches(&ex.cx.se.env, &row, &fk.cols, &fk_types, fk_key)? {
+            crate::stat_counts::add(&counter, |c| &c.returned);
+            if key_matches(&ex.cx.se.env, fk_td, &row, &fk.cols, &fk_types, fk_key)? {
                 found.push(rowid);
             }
         }
@@ -1118,7 +1143,7 @@ fn lock_matching(
         RowLock::NotAvailable => return Err(row_lock_not_available(&fk_td.name)),
         RowLock::Current(img) | RowLock::Changed(img) => img,
     };
-    if key_matches(&ex.cx.se.env, &img, &fk.cols, &fk_types, fk_key)? {
+    if key_matches(&ex.cx.se.env, fk_td, &img, &fk.cols, &fk_types, fk_key)? {
         Ok(Some(img))
     } else {
         Ok(None)
@@ -1406,6 +1431,7 @@ mod tests {
         };
         let idx = IndexDesc {
             valid: true,
+            stale: false,
             exclusion: Vec::new(),
             without_overlaps: false,
             oid: 4000,
@@ -1422,6 +1448,7 @@ mod tests {
             method: IndexMethod::Btree,
             checks: Vec::new(),
             rules: Vec::new(),
+            key_options: Vec::new(),
             returned: Vec::new(),
             support: Vec::new(),
             options: Vec::new(),

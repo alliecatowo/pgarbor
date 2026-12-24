@@ -28,8 +28,9 @@ fn unread_outputs_of_a_sub_query_are_not_computed() {
     assert!(s.simple_query(sorted).is_err());
     let made = "SELECT q.i FROM (SELECT i, row_number() OVER (ORDER BY t) AS r, generate_series(1, 2) AS g FROM es WHERE i < 3) q ORDER BY 1";
     assert_eq!(rows(&mut s, made), ints(&[1, 1, 2, 2]));
-    let distinct = "SELECT count(*) FROM (SELECT DISTINCT j, i / 100 AS z FROM es) q";
-    assert_eq!(rows(&mut s, distinct), [[Datum::Int8(10)]]);
+    // Each (j, z) pair is distinct, so dropping either key of the DISTINCT changes the count.
+    let distinct = "SELECT count(*) FROM (SELECT DISTINCT j, i / 10 AS z FROM es) q";
+    assert_eq!(rows(&mut s, distinct), [[Datum::Int8(50)]]);
 }
 
 #[test]

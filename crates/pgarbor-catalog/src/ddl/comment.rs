@@ -103,7 +103,13 @@ fn ensure_exists(snap: &CatalogSnapshot, addr: &ObjectAddress) -> Result<()> {
 /// 42703 for a column address whose attnum is not a live column of the relation.
 fn ensure_column_live(snap: &CatalogSnapshot, addr: &ObjectAddress) -> Result<()> {
     let attnum = addr.sub_id as i16;
-    let live = snap.relation(addr.oid).and_then(|r| r.column(attnum)).is_some_and(|c| !c.dropped);
+    let live = if attnum < 0 {
+        // A system column (ctid, xmin, ...) is commentable where the relation has rows of its own (PG 18.6).
+        snap.relation(addr.oid).is_some_and(|r| r.kind.has_system_columns())
+            && SYSTEM_COLUMNS.iter().any(|(n, _)| *n == attnum)
+    } else {
+        snap.relation(addr.oid).and_then(|r| r.column(attnum)).is_some_and(|c| !c.dropped)
+    };
     if live {
         Ok(())
     } else {
@@ -137,7 +143,7 @@ impl<'a> CatalogTxn<'a> {
             ObjClass::Relation | ObjClass::Type | ObjClass::Proc | ObjClass::Namespace | ObjClass::Constraint
             | ObjClass::Role | ObjClass::Database | ObjClass::Trigger | ObjClass::EventTrigger | ObjClass::Publication | ObjClass::Subscription
             | ObjClass::Conversion | ObjClass::Rewrite | ObjClass::Policy | ObjClass::AccessMethod
-            | ObjClass::TsConfig | ObjClass::TsDictionary | ObjClass::Language | ObjClass::ForeignDataWrapper
+            | ObjClass::TsConfig | ObjClass::TsDictionary | ObjClass::TsParser | ObjClass::TsTemplate | ObjClass::Language | ObjClass::ForeignDataWrapper
             | ObjClass::ForeignServer | ObjClass::Tablespace | ObjClass::Statistic => addr.class.classid(),
             _ => return None,
         };
@@ -278,6 +284,8 @@ impl<'a> CatalogTxn<'a> {
                     | ExtObject::Cast(_)
                     | ExtObject::Statistic(_)
                     | ExtObject::Transform(_)
+                    | ExtObject::TsParser(_)
+                    | ExtObject::TsTemplate(_)
                     | ExtObject::AccessMethod(_)
                     // REASSIGN OWNED leaves default privileges and user mappings to DROP OWNED.
                     | ExtObject::UserMapping(_)
@@ -496,7 +504,7 @@ impl<'a> CatalogTxn<'a> {
     // ------------------------------------------------------------------ private helpers
 
     /// True when the current role is a superuser (per the snapshot's role row).
-    fn current_is_superuser(&self, snap: &CatalogSnapshot) -> bool {
+    pub(crate) fn current_is_superuser(&self, snap: &CatalogSnapshot) -> bool {
         snap.role(self.current_user()).is_some_and(|r| r.superuser)
     }
 

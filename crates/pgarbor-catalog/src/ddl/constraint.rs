@@ -506,12 +506,6 @@ impl<'a> CatalogTxn<'a> {
         creating: bool,
     ) -> Result<Vec<Oid>> {
         let rel = self.con_rel(table)?;
-        if rel.kind == RelKind::PartitionedTable {
-            return Err(PgError::new(
-                SqlState::FEATURE_NOT_SUPPORTED,
-                "ALTER TABLE / ADD CONSTRAINT USING INDEX is not supported on partitioned tables",
-            ));
-        }
         let snap = self.snapshot()?;
         let env = self.env()?;
         // PG `transformIndexConstraint` reports every check on the index at the constraint's location.
@@ -575,6 +569,13 @@ impl<'a> CatalogTxn<'a> {
                 )));
             }
             columns.push(column.name.clone());
+        }
+        // PG checks the index in the parser (above) before ATExecAddIndexConstraint refuses partitioned tables.
+        if rel.kind == RelKind::PartitionedTable {
+            return Err(PgError::new(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                "ALTER TABLE / ADD CONSTRAINT USING INDEX is not supported on partitioned tables",
+            ));
         }
         let (index, nulls_not_distinct) = (idx.oid, idx.nulls_not_distinct);
         self.con_add_index_constraint(table, spec, &columns, &include, primary, nulls_not_distinct, Some(index), creating)
@@ -1254,6 +1255,22 @@ impl<'a> CatalogTxn<'a> {
                 let pk_name = p.ref_columns.get(i).map(|s| s.as_str()).unwrap_or(pkc.name.as_str());
                 Ok(errors::fk_cannot_be_implemented(&name, fk_name, pk_name, &fk_type, &pk_type))
             };
+            // PG `ATAddForeignKeyConstraint`: equality under a nondeterministic collation is that collation's own.
+            let merges = |c: Oid| env.collation_info(c).is_some_and(|i| !i.builtin && !i.deterministic);
+            if fkc.collation != pkc.collation && (merges(fkc.collation) || merges(pkc.collation)) {
+                let shown = |c: Oid| env.format_collation(c).unwrap_or_default();
+                let fk_name = p.columns.get(i).map(|s| s.as_str()).unwrap_or(fkc.name.as_str());
+                let pk_name = p.ref_columns.get(i).map(|s| s.as_str()).unwrap_or(pkc.name.as_str());
+                return Err(PgError::new(
+                    SqlState::COLLATION_MISMATCH,
+                    format!("foreign key constraint \"{name}\" cannot be implemented"),
+                )
+                .with_detail(format!(
+                    "Key columns \"{fk_name}\" of the referencing table and \"{pk_name}\" of the referenced table have incompatible collations: \"{}\" and \"{}\".  If either collation is nondeterministic, then both collations have to be the same.",
+                    shown(fkc.collation),
+                    shown(pkc.collation)
+                )));
+            }
             if spec.period && i + 1 == fk_attnums.len() {
                 let overlaps = period_operator(&env, ref_idx.as_ref(), *pa)?;
                 if fk_base != pk_base {
@@ -2233,6 +2250,7 @@ mod tests {
             options: Vec::new(),
             persistence: Persistence::Permanent,
             parent: 0,
+            citext_by_ctype: true,
         };
         data.indexes.insert(20010, mk(20010, &[1, 2], false, true));
         data.indexes.insert(20011, mk(20011, &[2, 1], true, true));

@@ -88,7 +88,6 @@ fn import_items(ctx: &mut Ctx, args: &ImportArgs, session: &mut pgarbor::Session
                        failed: &mut bool| -> CliResult<bool> {
         match item.kind {
             ItemKind::Meta => {
-                if item.text.trim() == "\\." { return Ok(true); }
                 match restricted.command(&item.text) {
                     Ok(true) => Ok(true),
                     Ok(false) => {

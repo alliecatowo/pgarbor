@@ -5,6 +5,7 @@
 use std::rc::Rc;
 
 use pgarbor_catalog::acl::RoleGraph;
+use pgarbor_catalog::index_am::bool_option;
 use pgarbor_catalog::model::{IndexMethod, RelKind};
 use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_common::{Oid, PgError, Result, SqlState};

@@ -312,8 +312,17 @@ pub(crate) fn write_row_locked(
         ex.rt.versions.wrote(td.oid, rowid, header);
         return Ok(());
     };
-    if placement.heap_only && page.is_some_and(|page| page.contains(&slot)) {
+    let same_page = page.is_some_and(|page| page.contains(&slot));
+    if placement.heap_only && same_page {
         header.root = old.root;
+    }
+    if let Some(stats) = ex.txn().stats() {
+        let counter = stats.reads(td.oid);
+        if !same_page {
+            counter.newpage_updated.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else if placement.heap_only {
+            counter.hot_updated.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
     // Both writes take the same lock: a plain `put` would raise a no-key-update lock.
     let put = |ex: &mut Executor, value: &[u8]| match mode {
@@ -445,6 +454,7 @@ pub fn store_version(ex: &mut Executor, td: &TableDesc, rowid: u64, version: &Ro
 pub fn delete_heap(ex: &mut Executor, relid: Oid, rowid: u64) -> Result<bool> {
     let old = current_version(ex, relid, rowid)?;
     let cid = ex.output_command()?;
+    toast::lock_for_dropped(ex, relid, &row_key(relid, rowid), 0)?;
     let existed = ex.txn().delete(&row_key(relid, rowid))?;
     if let Some(old) = old {
         row_order::leave(ex.cx, relid, &old)?;
@@ -710,6 +720,8 @@ pub struct HeapCursor {
     pub long_values: Vec<LongValue>,
     /// The rows that are not where their row id is, which `buf` then leaves out; `None` = order by row id.
     moved: Option<MovedRows>,
+    /// The rows come from a scan shared with other participants of a parallel plan.
+    share: Option<crate::node_gather::Share>,
 }
 
 impl HeapCursor {
@@ -723,6 +735,7 @@ impl HeapCursor {
             last_rowid: None,
             moved: Some(MovedRows::default()),
             long_values: Vec::new(),
+            share: None,
         }
     }
 
@@ -796,19 +809,55 @@ impl HeapCursor {
         Ok(Some((row.rowid, row.version, values)))
     }
 
-    fn next_stored(&mut self, ex: &Executor) -> Result<Option<StoredRow>> {
-        while self.buf.is_empty() && !self.exhausted {
-            self.refill(ex)?;
+    /// Move the next `n` rows of this cursor, which other scans share, into the buffer of `to`. False at the end.
+    pub(crate) fn hand_over(&mut self, ex: &Executor, to: &mut HeapCursor, n: usize) -> Result<bool> {
+        for _ in 0..n {
+            match self.next_stored(ex)? {
+                Some(row) => to.buf.push_back(row),
+                None => break,
+            }
         }
-        let in_place = self.buf.front().map(|row| row.version.slot);
-        Ok(match &mut self.moved {
-            Some(moved) => match (moved.peek(ex, self.relid, self.query)?.map(|row| row.version.slot), in_place) {
-                (Some(slot), Some(other)) if slot > other => self.buf.pop_front(),
-                (Some(_), _) => moved.pop(),
-                (None, _) => self.buf.pop_front(),
-            },
-            None => self.buf.pop_front(),
-        })
+        Ok(!to.buf.is_empty())
+    }
+
+    /// Read a part of a scan that several participants share.
+    pub(crate) fn share(&mut self, share: crate::node_gather::Share) {
+        self.share = Some(share);
+        self.moved = None;
+    }
+
+    fn next_stored(&mut self, ex: &Executor) -> Result<Option<StoredRow>> {
+        if let Some(share) = &self.share {
+            if self.buf.is_empty() && !self.exhausted {
+                let share = share.clone();
+                self.exhausted = !share.take(ex, self)?;
+            }
+            return Ok(self.buf.pop_front());
+        }
+        if self.moved.is_none() {
+            while self.buf.is_empty() && !self.exhausted {
+                self.refill(ex)?;
+            }
+            return Ok(self.buf.pop_front());
+        }
+        let (relid, query) = (self.relid, self.query);
+        loop {
+            let Some(moved) = &mut self.moved else { return Ok(None) };
+            let next = moved.peek(ex, relid, query)?.map(|row| row.version.slot);
+            match (self.buf.front().map(|row| row.version.slot), next) {
+                (Some(in_place), Some(slot)) if slot <= in_place => return Ok(moved.pop()),
+                (Some(in_place), _) => {
+                    moved.passed(in_place);
+                    return Ok(self.buf.pop_front());
+                }
+                // Read on only if a row in place may come first.
+                (None, Some(slot)) if self.exhausted || moved.none_in_place_below(ex, relid, query, slot)? => {
+                    return Ok(moved.pop());
+                }
+                (None, None) if self.exhausted => return Ok(None),
+                (None, _) => self.refill(ex)?,
+            }
+        }
     }
 
     /// Fetch the next batch into `buf`.
@@ -871,6 +920,7 @@ mod tests {
             missing,
             storage: None,
             compression: None,
+            collation: 0,
         }
     }
 

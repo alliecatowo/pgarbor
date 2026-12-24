@@ -195,6 +195,10 @@ pub struct LogicalWindow {
     pub between: bool,
     /// Distinct `WindowFunc` expressions using this window.
     pub funcs: Vec<BoundExpr>,
+    /// Conditions on those functions taken from the query around (`WindowAggNode::run_condition`).
+    pub run_condition: Vec<BoundExpr>,
+    /// Whether no other window reads this one.
+    pub top: bool,
 }
 
 /// Projection (target list evaluation). Output vars = `exprs`.
