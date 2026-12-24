@@ -403,3 +403,16 @@ fn cascade_triggers_during_replay_leave_sequences_alone() {
         assert_eq!(rows(&mut main, "SELECT count(*) FROM child"), vec![vec![Datum::Int8(1)]]);
     }
 }
+
+#[test]
+fn a_column_altered_to_its_own_type_on_the_branch_does_not_stop_apply() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create(dir.path().join("apply.pga"), OpenOptions::default()).unwrap();
+    let mut main = session(&db, "main");
+    execute(&mut main, "CREATE TABLE t(k int PRIMARY KEY, a int); INSERT INTO t VALUES (1,1)");
+    db.create_branch("feat", "main").unwrap();
+    execute(&mut session(&db, "feat"), "ALTER TABLE t ALTER a TYPE int; UPDATE t SET a=2");
+    let report = db.apply_branch("feat", false).unwrap();
+    assert!(report.applied, "{:?}", report.conflicts);
+    assert_eq!(rows(&mut main, "SELECT a FROM t"), vec![vec![Datum::Int4(2)]]);
+}

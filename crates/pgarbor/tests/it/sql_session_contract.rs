@@ -391,8 +391,8 @@ fn whole_row_materializes_virtual_columns_and_preserves_nulls() {
                 assert_ne!(columns[0].table_oid, 0);
                 assert_eq!(columns[0].column_attnum, 0);
                 assert_eq!(rows, &vec![
-                    vec![Datum::Record(vec![Datum::Int4(expected), Datum::Int4(expected * 2)])],
-                    vec![Datum::Record(vec![Datum::Null, Datum::Null])],
+                    vec![Datum::record(vec![Datum::Int4(expected), Datum::Int4(expected * 2)])],
+                    vec![Datum::record(vec![Datum::Null, Datum::Null])],
                 ]);
             }
             other => panic!("expected rows: {other:?}"),

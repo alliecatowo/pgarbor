@@ -123,7 +123,7 @@ pub(super) fn wrap_marked(b: &mut Binder) -> Result<Expansions> {
                 let own = targets.iter().take(columns).zip(&entry.columns);
                 let args = own.map(|(t, c)| if c.dropped { BoundExpr::null(TypeId::TEXT) } else { t.expr.clone() }).collect();
                 let names = entry.columns.iter().map(|c| c.name.clone()).collect();
-                BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false, join_alias: None })), ty)
+                BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false, join_alias: None, version: None })), ty)
             } else {
                 BoundExpr::column(0, 1, attnum, ty)
             };

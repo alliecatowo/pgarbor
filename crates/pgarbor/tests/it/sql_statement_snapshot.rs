@@ -132,3 +132,13 @@ fn merge_rejects_a_row_the_statement_already_wrote() {
     assert_eq!(err.sqlstate.code(), "21000");
     assert_eq!(ints(&mut s, "SELECT v FROM t ORDER BY id"), vec![vec![100], vec![200]]);
 }
+
+/// The recorded cases mask this column through an expression, which hides where it comes from.
+#[test]
+fn attoptions_reports_pg_attribute_as_its_source() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, SETUP);
+    let out = s.simple_query("SELECT attoptions FROM pg_attribute WHERE false").expect("query");
+    let StatementResult::Rows { columns, .. } = &out[0].result else { panic!("expected rows") };
+    assert_eq!((columns[0].table_oid, columns[0].column_attnum), (1249, 23));
+}

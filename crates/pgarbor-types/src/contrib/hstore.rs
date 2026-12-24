@@ -424,7 +424,7 @@ pub(super) fn call(encoding: i32, symbol: &str, args: &[Datum]) -> Result<Option
         "hstore_skeys" => return Ok(Some(Output::Set(h.pairs().map(|(k, _)| Datum::text(k)).collect()))),
         "hstore_svals" => return Ok(Some(Output::Set(h.pairs().map(|(_, v)| optional(v)).collect()))),
         "hstore_each" => {
-            let rows = h.pairs().map(|(k, v)| Datum::Record(vec![Datum::text(k), optional(v)])).collect();
+            let rows = h.pairs().map(|(k, v)| Datum::record(vec![Datum::text(k), optional(v)])).collect();
             return Ok(Some(Output::Set(rows)));
         }
         "hstore_to_array" => text_array(h.pairs().flat_map(|(k, v)| [Datum::text(k), optional(v)]).collect()),

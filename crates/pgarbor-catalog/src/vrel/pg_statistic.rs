@@ -271,7 +271,7 @@ fn pg_statistic_ext_data(ctx: &ScanContext, rel: &dyn VirtualRelation) -> Result
                 let mut rows = Vec::with_capacity(exprs.len());
                 for c in exprs {
                     rows.push(match c {
-                        Some(c) => Datum::Record(statistic_row(pg_statistic, 0, c)?),
+                        Some(c) => Datum::record(statistic_row(pg_statistic, 0, c)?),
                         None => Datum::Null,
                     });
                 }
