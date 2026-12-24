@@ -634,14 +634,18 @@ impl Search {
     /// PG `select_mergejoin_clauses`.
     fn merge_clauses(&mut self, st: &PlannerState, relids: Relids, (x, y): (Relids, Relids), how: Match, clauses: &[usize]) -> (Vec<usize>, bool) {
         let mut out = Vec::new();
-        let mut others = false;
+        // An equality of two types is no key here, and still lets a RIGHT or FULL join run (`join::two_types`).
+        let (mut others, mut hashed) = (false, false);
         for id in clauses {
             let c = &self.p.clauses[*id];
             if how.is_outer() && c.filters_in(relids) {
                 continue;
             }
             if !c.joins || c.families.is_empty() || !super::make::can_compare(st, c) {
-                others |= !matches!(c.expr.kind, ExprKind::Const(_));
+                match c.sides(x, y).and_then(|_| crate::join::equality_of_two_types(&c.expr)) {
+                    Some(op) => (others, hashed) = (others || !op.can_merge, hashed || op.can_hash),
+                    None => others |= !matches!(c.expr.kind, ExprKind::Const(_)),
+                }
                 continue;
             }
             let fixed = |class: Option<usize>| class.is_none_or(|id| self.p.classes.get(id).has_const);
@@ -651,7 +655,7 @@ impl Search {
             }
             out.push(*id);
         }
-        (out, !others || !matches!(how, Match::Right | Match::Full))
+        (out, !others || hashed || !matches!(how, Match::Right | Match::Full))
     }
 
     /// The classes of the operands of `clause` for these sides, the outer one first.
