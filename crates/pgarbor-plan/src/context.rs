@@ -288,6 +288,9 @@ pub struct PlannerState<'a> {
     pub(crate) scan_terms: crate::explain_scan::ScanTerms,
     /// By query level of a data-modifying statement: how its rows of more than one version are laid out. Only for EXPLAIN.
     pub(crate) dml_rows: std::collections::HashMap<u32, crate::explain_rows::DmlRows>,
+    /// Query level and range entry of the table an UPDATE or DELETE being planned changes. Its scan becomes the
+    /// dummy relation like any other when it can have no rows, unlike the scan of a row lock.
+    pub(crate) changed_scan: Option<(u32, u32)>,
     /// By query level and range entry of a sub-select without FROM: its outputs that read no column, by
     /// attnum-1. It runs as a bare `Result`, and EXPLAIN shows a reference to one as `(expression)`.
     pub result_outputs: std::collections::HashMap<(u32, u32), Vec<Option<pgarbor_sql::ir::BoundExpr>>>,
@@ -353,6 +356,7 @@ impl<'a> PlannerState<'a> {
             barrier_scans: Default::default(),
             scan_terms: Default::default(),
             dml_rows: Default::default(),
+            changed_scan: None,
         }
     }
     /// The bounds of the partitions of `rel`.

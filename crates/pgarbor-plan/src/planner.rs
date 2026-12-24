@@ -553,9 +553,9 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
             }
             node.vars.extend_from_slice(&lp.vars[width..shown]);
             node.out.extend_from_slice(&lp.out[width..shown]);
-            // A relation that is provably empty is never scanned. Row-identity scans (DML, row locks)
-            // keep their scan: the nodes above locate the table through it.
-            if never && !scan.with_rowid {
+            // A relation that is provably empty is never scanned. The scans of row locks keep their scan: the
+            // nodes above locate the table through it.
+            if never && (!scan.with_rowid || st.changed_scan == Some((lp.level, scan.rt_index))) {
                 node = dummy_result(st, node);
             }
             if identity {
@@ -933,8 +933,14 @@ fn windowed(node: &LogicalPlan) -> Option<(&LogicalProject, Option<&[u32]>)> {
         }
     };
     let mut below = &project.input;
-    while let LogicalNode::Window(window) = &below.node {
-        below = &window.input;
+    loop {
+        below = match &below.node {
+            LogicalNode::Window(window) => &window.input,
+            LogicalNode::Project(project) => &project.input,
+            LogicalNode::Sort(sort) => &sort.input,
+            LogicalNode::Distinct(distinct) => &distinct.input,
+            _ => break,
+        };
     }
     let sets = matches!(&below.node, LogicalNode::Aggregate(aggregate) if aggregate.grouping_sets.is_some());
     (!sets).then_some((project, keys))
@@ -965,9 +971,20 @@ fn goes_into(st: &PlannerState, q: &BoundExpr, rt_index: u32, node: &LogicalPlan
     };
     let mut partitions: Vec<&[BoundExpr]> = Vec::new();
     let mut below = &project.input;
-    while let LogicalNode::Window(window) = &below.node {
-        partitions.push(&window.partition_by);
-        below = &window.input;
+    // The windows may compute on a projection of their own.
+    loop {
+        below = match &below.node {
+            LogicalNode::Window(window) => {
+                partitions.push(&window.partition_by);
+                &window.input
+            }
+            LogicalNode::Project(project) => &project.input,
+            LogicalNode::Sort(sort) => &sort.input,
+            // Its keys are slots of a projection further down: nothing is moved past them.
+            LogicalNode::Distinct(distinct) if distinct.on => return false,
+            LogicalNode::Distinct(distinct) => &distinct.input,
+            _ => break,
+        };
     }
     if !partitions.is_empty() && tells_apart() {
         return false;
