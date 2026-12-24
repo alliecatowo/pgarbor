@@ -861,10 +861,18 @@ fn replace_text(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     if from.is_empty() {
         return Ok(Datum::Text(s.to_string()));
     }
-    Ok(Datum::Text(match nondeterministic(ctx.env)? {
-        Some(c) => c.split(s, from).join(to),
-        None => s.replace(from, to),
-    }))
+    let parts: Vec<&str> = match nondeterministic(ctx.env)? {
+        Some(c) => c.split(s, from),
+        None => s.split(from).collect(),
+    };
+    let mut out = String::new();
+    for (i, part) in parts.into_iter().enumerate() {
+        if i > 0 {
+            crate::text::format::push_checked(&mut out, to)?;
+        }
+        crate::text::format::push_checked(&mut out, part)?;
+    }
+    Ok(Datum::Text(out))
 }
 
 /// PG `split_part`: field numbers are 1-based, negative counts from the end.

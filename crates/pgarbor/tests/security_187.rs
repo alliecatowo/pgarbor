@@ -296,6 +296,8 @@ fn built_strings_stop_at_the_limit() {
         "SELECT length(string_agg('x', repeat(',', 100000))) FROM generate_series(1, 20000)",
         "SELECT length(regexp_replace(repeat('a', 20000), 'a', repeat('b', 100000), 'g'))",
         "SELECT length(format(repeat('%1$s', 20000), repeat('b', 100000)))",
+        "SELECT length(replace(repeat('a', 2000000), 'a', repeat('b', 600)))",
+        "SELECT length(regexp_replace(repeat('a', 2000000), '^.*$', repeat('\\&', 600)))",
     ] {
         let shown = seen(&mut s, sql);
         assert!(shown.starts_with("54000 string buffer exceeds maximum allowed length (1073741823 bytes)"), "{sql}: {shown}");

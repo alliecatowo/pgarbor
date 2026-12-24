@@ -2322,8 +2322,7 @@ fn replace_core(s: &str, p: &str, r: &str, flags: RegexFlags, search_start: usiz
         if so > data_pos {
             crate::text::format::push_checked(&mut out, subj.slice(data_pos, so))?;
         }
-        crate::text::format::check_room(out.len(), r.len())?;
-        append_replacement(&mut out, &rc, &subj, &slots);
+        append_replacement(&mut out, &rc, &subj, &slots)?;
         data_pos = eo;
         if n > 0 {
             break;
@@ -2339,7 +2338,8 @@ fn replace_core(s: &str, p: &str, r: &str, flags: RegexFlags, search_start: usiz
     Ok(out)
 }
 
-fn append_replacement(out: &mut String, rc: &[char], subj: &Subj, slots: &[usize]) {
+fn append_replacement(out: &mut String, rc: &[char], subj: &Subj, slots: &[usize]) -> Result<()> {
+    use crate::text::format::push_checked;
     let group = |idx: usize| -> Option<(usize, usize)> {
         if 2 * idx + 1 >= slots.len() {
             return None;
@@ -2355,13 +2355,15 @@ fn append_replacement(out: &mut String, rc: &[char], subj: &Subj, slots: &[usize
     while k < rc.len() {
         let ch = rc[k];
         if ch != '\\' {
-            out.push(ch);
-            k += 1;
+            // A run of plain text is appended at once.
+            let end = rc[k..].iter().position(|c| *c == '\\').map_or(rc.len(), |i| k + i);
+            push_checked(out, &rc[k..end].iter().collect::<String>())?;
+            k = end;
             continue;
         }
         k += 1;
         if k >= rc.len() {
-            out.push('\\');
+            push_checked(out, "\\")?;
             break;
         }
         let d = rc[k];
@@ -2375,19 +2377,20 @@ fn append_replacement(out: &mut String, rc: &[char], subj: &Subj, slots: &[usize
                 group(0)
             }
             '\\' => {
-                out.push('\\');
+                push_checked(out, "\\")?;
                 k += 1;
                 continue;
             }
             _ => {
-                out.push('\\');
+                push_checked(out, "\\")?;
                 continue;
             }
         };
         if let Some((a, b)) = span {
-            out.push_str(subj.slice(a, b));
+            push_checked(out, subj.slice(a, b))?;
         }
     }
+    Ok(())
 }
 
 fn regexp_replace(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
