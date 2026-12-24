@@ -91,8 +91,9 @@ pub fn push_down_quals(
     let mut sources = conj.clone();
     collect_implied_sources(&plan, false, &mut sources);
     let derived = derive_constant_quals(st, &sources)?;
-    // Over one table the contradiction is all that is left to test. Above more, the conditions stay, for pruning.
-    if matches!(plan.node, LogicalNode::Scan(_)) && derived.iter().any(BoundExpr::is_false_const) {
+    // Over one table the contradiction is all that is left to test. Above more, and above a table with partitions or
+    // children, the conditions stay: pruning leaves those out unplanned.
+    if matches!(&plan.node, LogicalNode::Scan(s) if !st.is_inherit_scan(plan.level, s.rt_index)) && derived.iter().any(BoundExpr::is_false_const) {
         conj = derived;
     } else {
         conj.extend(derived);
