@@ -1,8 +1,10 @@
 //! The fast-path interface (PG `tcop/fastpath.c`): a FunctionCall message runs one function by OID
 //! with its arguments on the wire. libpq's large-object calls (`psql \lo_import`, `pg_dump`) use it.
-//! The call runs as `SELECT schema.function($1, ...)`, so privileges and errors are those of SQL.
+//! The call runs as `SELECT schema.function($1, ...)`, so privileges and errors are those of SQL. For a user's
+//! function the schema name pins the OID, so no overload can take the call.
 
 use pgarbor_catalog::model::function::ArgMode;
+use pgarbor_catalog::resolve::PINNED_FUNCTION;
 use pgarbor_common::{stack, Oid, PgError, Result, SqlState};
 use pgarbor_types::text::format::quote_identifier;
 
@@ -102,17 +104,23 @@ impl Session {
                 ),
             ));
         }
-        let schema = snap
-            .namespace(namespace)
-            .map(|n| n.name.clone())
-            .ok_or_else(|| PgError::internal(format!("cache lookup failed for schema {namespace}")))?;
+        let schema = match pgarbor_types::catalog_data::builtin_proc(function) {
+            // A built-in's own argument types match it exactly, and some are bound by name.
+            Some(_) => {
+                let name = snap
+                    .namespace(namespace)
+                    .map(|n| n.name.clone())
+                    .ok_or_else(|| PgError::internal(format!("cache lookup failed for schema {namespace}")))?;
+                quote_identifier(&name)?.to_string()
+            }
+            None => format!("\"{PINNED_FUNCTION}{function}\""),
+        };
         // The array of a variadic function is passed as it is: `VARIADIC` keeps it from being read as one element.
         let placeholders: Vec<String> = (1..=args.len())
             .map(|n| if variadic && n == args.len() { format!("VARIADIC ${n}") } else { format!("${n}") })
             .collect();
         let sql = format!(
-            "SELECT {}.{}({})",
-            quote_identifier(&schema)?,
+            "SELECT {schema}.{}({})",
             quote_identifier(&fname)?,
             placeholders.join(", ")
         );
@@ -137,6 +145,37 @@ mod tests {
         let args = vec![Some(br#"{"a":{"b":1}}"#.to_vec()), Some(b"{a,b}".to_vec())];
         let out = s.function_call(3217, &[FormatCode::Text], &args, FormatCode::Text).unwrap();
         assert_eq!(out.rows, vec![vec![Some(b"1".to_vec())]]);
+    }
+
+    /// The requested OID runs, though its name and argument types also fit an overload with a default.
+    #[test]
+    fn a_user_function_is_called_by_its_oid() {
+        let db = Database::in_memory().unwrap();
+        let mut s = db.session("main", SessionOptions::default()).unwrap();
+        s.simple_query(
+            "CREATE FUNCTION f(a int) RETURNS text LANGUAGE sql AS $$ SELECT 'one ' || a $$;
+             CREATE FUNCTION f(a int, b int DEFAULT 0) RETURNS text LANGUAGE sql AS $$ SELECT 'two ' || a $$;
+             CREATE FUNCTION g(VARIADIC v int[]) RETURNS int LANGUAGE sql STRICT AS $$ SELECT cardinality(v) $$",
+        )
+        .unwrap();
+        let oid = |s: &mut Session, signature: &str| {
+            let out = s.simple_query(&format!("SELECT '{signature}'::regprocedure::oid")).unwrap();
+            match &out[0].result {
+                crate::types::StatementResult::Rows { rows, .. } => match rows[0][0] {
+                    pgarbor_types::Datum::Oid(oid) => oid,
+                    ref other => panic!("not an OID: {other:?}"),
+                },
+                other => panic!("no rows: {other:?}"),
+            }
+        };
+        let f = oid(&mut s, "f(int)");
+        let out = s.function_call(f, &[FormatCode::Text], &[Some(b"7".to_vec())], FormatCode::Text).unwrap();
+        assert_eq!(out.rows, vec![vec![Some(b"one 7".to_vec())]]);
+        let g = oid(&mut s, "g(int[])");
+        let out = s.function_call(g, &[FormatCode::Text], &[Some(b"{1,2,3}".to_vec())], FormatCode::Text).unwrap();
+        assert_eq!(out.rows, vec![vec![Some(b"3".to_vec())]]);
+        let out = s.function_call(g, &[FormatCode::Text], &[None], FormatCode::Text).unwrap();
+        assert_eq!(out.rows, vec![vec![None]]);
     }
 
     /// A call leaves the client's own statements and portals alone, even under the internal prefix.

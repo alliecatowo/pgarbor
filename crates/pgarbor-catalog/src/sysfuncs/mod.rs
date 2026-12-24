@@ -25,9 +25,11 @@
 //! PGArbor (see `vrel`). `pg_get_expr(node_tree, relid [, pretty])` finds the expression of the relation with that
 //! text and prints it for the current search_path; any other text it returns unchanged.
 mod amvalidate;
+mod backends;
 mod catalog_fk;
 pub mod info;
 pub mod object_address;
+pub mod index_progress;
 pub mod introspect;
 pub mod mcv;
 pub mod privs;
@@ -59,11 +61,14 @@ pub fn handles(proc: &BuiltinProc) -> bool {
         || introspect::NAMES.contains(&proc.name)
         || privs::NAMES.contains(&proc.name)
         || session_fns::NAMES.contains(&proc.name)
+        || backends::NAMES.contains(&proc.name)
+        || backends::SET_NAMES.contains(&proc.name)
         || text_search::NAMES.contains(&proc.name)
         || mcv::NAMES.contains(&proc.name)
         || server_files::NAMES.contains(&proc.name)
         || stats::NAMES.contains(&proc.name)
         || server_stats::NAMES.contains(&proc.name)
+        || index_progress::NAMES.contains(&proc.name)
 }
 
 /// True if `proc` is set-returning and implemented here (then use [`call_set`]).
@@ -83,8 +88,12 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
         privs::call(ctx, proc, args)
     } else if session_fns::NAMES.contains(&proc.name) {
         session_fns::call(ctx, proc, args)
+    } else if backends::NAMES.contains(&proc.name) {
+        backends::call(ctx, proc, args)
     } else if text_search::NAMES.contains(&proc.name) {
         text_search::call(ctx, proc, args)
+    } else if index_progress::NAMES.contains(&proc.name) {
+        index_progress::call(ctx, proc, args)
     } else if server_stats::NAMES.contains(&proc.name) {
         server_stats::call(ctx, proc, args)
     } else if stats::NAMES.contains(&proc.name) {
@@ -104,6 +113,8 @@ pub fn call_set(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Res
         introspect::call_set(ctx, proc, args)
     } else if session_fns::SET_NAMES.contains(&proc.name) {
         session_fns::call_set(ctx, proc, args)
+    } else if backends::SET_NAMES.contains(&proc.name) {
+        backends::call_set(ctx)
     } else if text_search::SET_NAMES.contains(&proc.name) {
         text_search::call_set(ctx, proc, args)
     } else if mcv::SET_NAMES.contains(&proc.name) {

@@ -156,10 +156,10 @@ fn check_publications(se: &crate::context::SessionEnv, n: &ModifyTableNode) -> R
     }
     let snap = se.env.snapshot();
     // An upsert changes rows of the table it names only: an inheritance child is not a result relation of
-    // INSERT (PG `ExecInitModifyTable`). A partitioned table routes each row to a leaf, which this check does not
-    // follow, so its partitions are still checked up front.
+    // INSERT (PG `ExecInitModifyTable`). A partitioned target stores nothing itself; each leaf is checked when a
+    // row is routed to it (`dml_insert`).
     let mut tables = vec![n.target.table.oid];
-    let descend = !matches!(n.op, ModifyOp::Insert) || snap.is_partitioned(n.target.table.oid);
+    let descend = !matches!(n.op, ModifyOp::Insert);
     let mut next = 0;
     while let Some(&table) = tables.get(next).filter(|_| descend) {
         next += 1;
@@ -440,11 +440,12 @@ impl ModifyTableOp {
         let pull = matches!(self.op, ModifyOp::Update | ModifyOp::Delete)
             && ex.cx.stmt.view.is_some()
             && td.kind == pgarbor_catalog::model::RelKind::Table;
-        while !pull {
-            let Some(row) = self.input.next(ex)? else { break };
-            ex.tick(&mut ticks)?;
-            input_rows.push(row);
-            marks.push(ex.cx.stmt.after.len());
+        if !pull {
+            while let Some(row) = self.input.next(ex)? {
+                ex.tick(&mut ticks)?;
+                input_rows.push(row);
+                marks.push(ex.cx.stmt.after.len());
+            }
         }
         let order = (ex.cx.stmt.after.len() > queued).then(|| EventOrder { marks: marks.into_iter(), moved: 0 });
 

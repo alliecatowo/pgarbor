@@ -506,6 +506,8 @@ fn simplify_select_exprs(st: &mut PlannerState, sel: &BoundSelect) -> Result<Bou
 /// Leaf scan for range entry `rt_index` (1-based) of `sel.range_table`.
 pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index: u32, extras: &ScanExtras) -> Result<LogicalScan> {
     let entry = entry_at(entries, rt_index)?;
+    // Any policy at all, also one that is always true, bars what is not leakproof from the statistics.
+    let has_policies = entry.access.rls_wrapper;
     let secured;
     let (entry, policies) = match secured_table(entry, rt_index)? {
         Some((table, levels)) => {
@@ -568,7 +570,7 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
                 .iter()
                 .map(|c| if c.dropped { TypeId::of(0) } else { c.type_id })
                 .collect();
-            let reader = crate::relstats::StatReader { table: *oid, check_as: entry.access.check_as, secured: !policies.is_empty() };
+            let reader = crate::relstats::StatReader { table: *oid, check_as: entry.access.check_as, secured: has_policies, root: None };
             if !st.stat_readers.contains(&reader) {
                 st.stat_readers.push(reader);
             }

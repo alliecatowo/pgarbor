@@ -287,10 +287,20 @@ struct Target {
 /// Target-list projection (module docs).
 fn project_node(st: &mut PlannerState, child: PlanNode, p_exprs: &[BoundExpr], has_srf: bool) -> Result<PlanNode> {
     let mut simplified = Vec::with_capacity(p_exprs.len());
+    // Volatile targets that are written alike have each their own value: the Nth of them reads the Nth such column.
+    let mut taken: Vec<usize> = Vec::new();
     for e in p_exprs {
         // Junk-column removal and other upper projections reuse computed expressions. In
         // particular, do not plan a second SubLink above a projection that consumed its inputs.
-        if let Some(slot) = child.vars.iter().position(|v| v == e) {
+        let places: Vec<usize> = child.vars.iter().enumerate().filter(|(_, v)| *v == e).map(|(i, _)| i).collect();
+        let slot = if places.len() > 1 && crate::pushdown::is_volatile(e) {
+            let free = places.iter().copied().find(|i| !taken.contains(i));
+            taken.extend(free);
+            free.or(places.last().copied())
+        } else {
+            places.first().copied()
+        };
+        if let Some(slot) = slot {
             simplified.push(BoundExpr::input_ref(slot as u32, e.ty));
         } else {
             let e = simplify::simplify_expr(st, e.clone())?;
@@ -1147,9 +1157,11 @@ fn collect_never_nulled(st: &PlannerState, plan: &LogicalPlan, out: &mut Vec<(u3
 pub(crate) fn decide_null_tests(st: &PlannerState, tables: &[(u32, pgarbor_common::Oid)], quals: &mut Vec<BoundExpr>) {
     let never_null = |e: &BoundExpr| match &e.kind {
         ExprKind::Column(c) if c.levels_up == 0 => tables.iter().any(|&(rt, oid)| {
+            let snap = st.ctx.env.snapshot();
             c.rt_index == rt
-                && st.ctx.env.snapshot().relation(oid).is_some_and(|rel| {
-                    c.attnum < 0 || rel.columns.iter().any(|k| k.attnum == c.attnum && k.not_null)
+                && snap.relation(oid).is_some_and(|rel| {
+                    c.attnum < 0
+                        || rel.columns.iter().any(|k| k.attnum == c.attnum && k.not_null && snap.not_null_proven(oid, k.attnum))
                 })
         }),
         _ => false,

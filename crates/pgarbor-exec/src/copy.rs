@@ -1358,9 +1358,10 @@ fn field_datum(ctx: &IoCtx<'_>, fmt: &Fmt, ty: TypeId, f: &RawField) -> Result<D
 }
 
 /// Would PostgreSQL's input function report this error softly, so that `ON_ERROR ignore` can skip the row?
-/// Those are errors about the value: data exceptions, domain constraints and unknown object names.
+/// Those are errors about the value: data exceptions, domain constraints, unknown object and schema
+/// names (3F000) and the size limits of a type (54000; the stack depth limit 54001 stays an error).
 fn is_soft_input_error(e: &PgError) -> bool {
-    matches!(e.sqlstate.class(), "22" | "23" | "42")
+    matches!(e.sqlstate.class(), "22" | "23" | "42") || matches!(&e.sqlstate.0, b"54000" | b"3F000")
 }
 
 /// Values in error contexts are cut like PG's `limit_printout_length`.

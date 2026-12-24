@@ -102,6 +102,11 @@ fn file_result(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSetting
 /// Runs the statement without printing its rows: the notices and the errors are printed, and a
 /// last result that is not a row set is printed as psql prints it.
 fn run_quiet(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, item: &ScriptItem, sql: &str) -> CliResult<Option<Vec<StatementOutput>>> {
+    if settings.disconnected {
+        writeln!(ctx.err, "{}", shell_meta::NOT_CONNECTED).map_err(CliError::from)?;
+        ctx.failed = true;
+        return Ok(None);
+    }
     let run = shell::run_text(session, settings, sql);
     session.set_copy_channel(None);
     shell::set_result_variables(settings, &run);

@@ -8,6 +8,7 @@
 //! prints `routine.name` (some enclosing query level has a range table). Both read back as parameter `n`,
 //! and `pgarbor_catalog::routine_body::display` puts the names in when the definition is shown, so the
 //! stored text does not change when the routine is renamed.
+use pgarbor_types::Datum;
 use super::*;
 use pgarbor_catalog::model::StoredCast;
 use crate::deparse::join_alias::join_names;
@@ -169,7 +170,7 @@ impl<'e> Printer<'e> {
     }
 
     /// The target relation of a DML statement, with its alias when one is needed (PG `get_rte_alias`).
-    fn dml_target(&mut self, range_table: &[RangeEntry], rt: u32, scope: &ScopeNamer<'_>, as_word: bool) -> Result<()> {
+    fn dml_target(&mut self, range_table: &[RangeEntry], rt: u32, scope: &ScopeNamer<'_>) -> Result<()> {
         let i = (rt as usize).checked_sub(1).ok_or_else(|| PgError::internal("DML target is range table entry 0"))?;
         let (Some(entry), Some(refname)) = (range_table.get(i), scope.names.get(i)) else {
             return Err(PgError::internal("DML target is missing from the range table"));
@@ -184,9 +185,7 @@ impl<'e> Printer<'e> {
         let rel = if self.opts.qualify_non_visible { self.env.qualified_class_name(*oid)? } else { quote_identifier(&now)? };
         self.buf.push_str(&rel);
         if *refname != now {
-            if as_word {
-                self.buf.push_str(" AS");
-            }
+            self.buf.push_str(" AS");
             self.push_alias(refname)?;
         }
         Ok(())
@@ -194,7 +193,7 @@ impl<'e> Printer<'e> {
 
     fn insert_def(&mut self, ins: &BoundInsert, scope: &ScopeNamer<'_>, enc: &[String]) -> Result<()> {
         self.buf.push_str("INSERT INTO ");
-        self.dml_target(&ins.range_table, 1, scope, true)?;
+        self.dml_target(&ins.range_table, 1, scope)?;
         self.buf.push(' ');
         if let Some(written) = &ins.written {
             self.push_written_targets(&ins.target, &written.targets, scope)?;
@@ -228,7 +227,7 @@ impl<'e> Printer<'e> {
 
     fn update_def(&mut self, u: &BoundUpdate, scope: &ScopeNamer<'_>, enc: &[String]) -> Result<()> {
         self.buf.push_str("UPDATE ");
-        self.dml_target(&u.range_table, u.target_rt, scope, false)?;
+        self.dml_target(&u.range_table, u.target_rt, scope)?;
         self.buf.push_str(" SET ");
         self.assignments(&u.target, &u.assignments, scope)?;
         self.dml_from(" FROM ", &u.range_table, &u.from, scope, enc)?;
@@ -238,7 +237,7 @@ impl<'e> Printer<'e> {
 
     fn delete_def(&mut self, d: &BoundDelete, scope: &ScopeNamer<'_>, enc: &[String]) -> Result<()> {
         self.buf.push_str("DELETE FROM ");
-        self.dml_target(&d.range_table, d.target_rt, scope, false)?;
+        self.dml_target(&d.range_table, d.target_rt, scope)?;
         self.dml_from(" USING ", &d.range_table, &d.using, scope, enc)?;
         self.where_clause(d.where_.as_ref(), scope)?;
         self.returning(&d.range_table, [d.old_rt, d.new_rt], &d.returning, scope)
@@ -246,7 +245,7 @@ impl<'e> Printer<'e> {
 
     fn merge_def(&mut self, m: &BoundMerge, scope: &ScopeNamer<'_>, enc: &[String]) -> Result<()> {
         self.buf.push_str("MERGE INTO ");
-        self.dml_target(&m.range_table, m.target_rt, scope, false)?;
+        self.dml_target(&m.range_table, m.target_rt, scope)?;
         self.dml_from(" USING ", &m.range_table, std::slice::from_ref(&m.source), scope, enc)?;
         self.keyword(" ON ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 2);
         let on = self.expr(scope, &m.join_condition)?;
@@ -275,9 +274,9 @@ impl<'e> Printer<'e> {
                 MergeActionKind::DoNothing => self.buf.push_str("DO NOTHING"),
                 MergeActionKind::Insert { columns, values, overriding } => {
                     self.buf.push_str("INSERT");
-                    if !columns.is_empty() {
-                        self.buf.push(' ');
-                        self.push_target_columns(&m.target, columns)?;
+                    let (names, values) = self.folded_insert(&m.target, columns, values, scope)?;
+                    if !names.is_empty() {
+                        self.buf.push_str(&format!(" ({})", names.join(", ")));
                     }
                     if overriding.is_some() {
                         self.buf.push(' ');
@@ -288,13 +287,41 @@ impl<'e> Printer<'e> {
                         self.buf.push_str(" DEFAULT VALUES");
                     } else {
                         self.keyword(" VALUES (", -PRETTYINDENT_STD, PRETTYINDENT_STD, 4);
-                        self.expr_list(values, scope)?;
+                        self.expr_list(&values, scope)?;
                         self.buf.push(')');
                     }
                 }
             }
         }
         self.returning(&m.range_table, [m.old_rt, m.new_rt], &m.returning, scope)
+    }
+
+    /// The column list and values of a MERGE INSERT, whose values are folded by column: a part of a
+    /// column that is assigned is a list entry of its own, as written.
+    fn folded_insert(
+        &mut self,
+        target: &TargetTable,
+        columns: &[i16],
+        values: &[BoundExpr],
+        scope: &ScopeNamer<'_>,
+    ) -> Result<(Vec<String>, Vec<BoundExpr>)> {
+        let (mut names, mut leaves) = (Vec::new(), Vec::new());
+        for (attnum, value) in columns.iter().zip(values) {
+            let column = target_column(self.env, target, *attnum)?;
+            match indirect_target(value) {
+                Some(items) => {
+                    for (steps, leaf) in items {
+                        names.push(self.indirected(&quote_identifier(&column)?, &steps, scope)?);
+                        leaves.push(leaf.clone());
+                    }
+                }
+                None => {
+                    names.push(quote_identifier(&column)?);
+                    leaves.push(value.clone());
+                }
+            }
+        }
+        Ok((names, leaves))
     }
 
     fn push_target_columns(&mut self, target: &TargetTable, attnums: &[i16]) -> Result<()> {
@@ -422,6 +449,19 @@ impl<'e> Printer<'e> {
                 ExprKind::Row(r) if names.len() > 1 && r.args.len() == names.len() => &r.args,
                 _ => single,
             };
+            if let Some((source, order)) = multiassign(&names, values) {
+                if !first {
+                    self.buf.push_str(", ");
+                }
+                first = false;
+                let mut targets = Vec::with_capacity(order.len());
+                for (name, steps) in order {
+                    targets.push(self.indirected(name, &steps, scope)?);
+                }
+                let t = self.expr(scope, source)?;
+                self.buf.push_str(&format!("({}) = {t}", targets.join(", ")));
+                continue;
+            }
             if names.len() > 1 && values.len() == 1 {
                 if !first {
                     self.buf.push_str(", ");
@@ -442,30 +482,7 @@ impl<'e> Printer<'e> {
                         if idx > 0 {
                             self.buf.push_str(", ");
                         }
-                        let mut target = name.clone();
-                        for step in steps {
-                            match step {
-                                IndirectStep::Field(field) => {
-                                    target.push('.');
-                                    target.push_str(&quote_identifier(field)?);
-                                }
-                                IndirectStep::Subscript(items, is_slice) => {
-                                    for item in items.iter() {
-                                        target.push('[');
-                                        if let Some(lo) = &item.lower {
-                                            target.push_str(&self.expr(scope, lo)?);
-                                        }
-                                        if *is_slice {
-                                            target.push(':');
-                                            if let Some(hi) = &item.upper {
-                                                target.push_str(&self.expr(scope, hi)?);
-                                            }
-                                        }
-                                        target.push(']');
-                                    }
-                                }
-                            }
-                        }
+                        let target = self.indirected(name, steps, scope)?;
                         let t = self.expr(scope, leaf)?;
                         self.buf.push_str(&format!("{target} = {t}"));
                     }
@@ -476,6 +493,35 @@ impl<'e> Printer<'e> {
             }
         }
         Ok(())
+    }
+
+    /// A column with the field and element path below it, as `col.field[i]`.
+    fn indirected(&mut self, name: &str, steps: &[IndirectStep<'_>], scope: &ScopeNamer<'_>) -> Result<String> {
+        let mut target = name.to_string();
+        for step in steps {
+            match step {
+                IndirectStep::Field(field) => {
+                    target.push('.');
+                    target.push_str(&quote_identifier(field)?);
+                }
+                IndirectStep::Subscript(items, is_slice) => {
+                    for item in items.iter() {
+                        target.push('[');
+                        if let Some(lo) = &item.lower {
+                            target.push_str(&self.expr(scope, lo)?);
+                        }
+                        if *is_slice {
+                            target.push(':');
+                            if let Some(hi) = &item.upper {
+                                target.push_str(&self.expr(scope, hi)?);
+                            }
+                        }
+                        target.push(']');
+                    }
+                }
+            }
+        }
+        Ok(target)
     }
 
     fn on_conflict(&mut self, target: &TargetTable, oc: &BoundOnConflict, scope: &ScopeNamer<'_>) -> Result<()> {
@@ -568,13 +614,39 @@ fn indirect_target(value: &BoundExpr) -> Option<Vec<Assigned<'_>>> {
     Some(items)
 }
 
+/// The targets of a multiple-column item in the order of the sub-SELECT's columns, and that sub-SELECT:
+/// `values` are the new column values, each a field of it or an assignment of such fields.
+type Multiassign<'a> = (&'a BoundExpr, Vec<(&'a str, Vec<IndirectStep<'a>>)>);
+
+fn multiassign<'a>(names: &'a [String], values: &'a [BoundExpr]) -> Option<Multiassign<'a>> {
+    fn field(e: &BoundExpr) -> Option<(&BoundExpr, i16)> {
+        let ExprKind::FieldSelect(sel) = &strip_coercions(e).kind else { return None };
+        matches!(sel.arg.kind, ExprKind::SubLink(_)).then_some((&sel.arg, sel.field))
+    }
+    let mut found = Vec::new();
+    let mut source = None;
+    for (name, value) in names.iter().zip(values) {
+        let items = match field(value) {
+            Some(_) => vec![(Vec::new(), value)],
+            None => indirect_target(value)?,
+        };
+        for (steps, leaf) in items {
+            let (arg, number) = field(leaf)?;
+            source = Some(arg);
+            found.push((number, name.as_str(), steps));
+        }
+    }
+    found.sort_by_key(|f| f.0);
+    Some((source?, found.into_iter().map(|(_, name, steps)| (name, steps)).collect()))
+}
+
 fn flatten_links<'a>(link: &'a BoundExpr, items: &mut Vec<Assigned<'a>>) -> Option<()> {
     let (container, step, mut nested, mut next) = link_parts(link)?;
     // The container is the column itself, or the value left by an earlier assignment to it.
     let base = strip_coercions(container);
     if link_parts(base).is_some() {
         flatten_links(base, items)?;
-    } else if !matches!(base.kind, ExprKind::Column(_)) {
+    } else if !matches!(base.kind, ExprKind::Column(_) | ExprKind::Const(Datum::Null)) {
         return None;
     }
     let mut steps = vec![step];

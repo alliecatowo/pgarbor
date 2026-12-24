@@ -102,3 +102,78 @@ fn self_join_keeps_rows_that_a_unique_index_tells_apart_by_another_equality() {
         assert!(out.contains(&format!("Int8({want})")), "{sql}: {out}");
     }
 }
+
+#[test]
+fn self_join_removal_leaves_an_equality_that_can_fail() {
+    let db = pgarbor::Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(
+        &mut s,
+        "CREATE TABLE t (id int PRIMARY KEY);
+         CREATE TYPE rj AS (j json);
+         CREATE TYPE ri AS (i int);
+         CREATE TABLE c (pj rj, aj json[], pi ri, n int);
+         INSERT INTO t VALUES (1);
+         INSERT INTO c VALUES (row('{}'), ARRAY['{}'::json], row(1), 1)",
+    );
+    // Rows and arrays of json compare only when run, and the run fails.
+    for column in ["pj", "aj"] {
+        let sql = format!("SELECT count(*) FROM t x JOIN t y ON x.id = y.id, c WHERE c.{column} = c.{column}");
+        assert_eq!(seen(&mut s, &sql), "42883 could not identify an equality operator for type json", "{sql}");
+    }
+    let plan = seen(&mut s, "EXPLAIN (COSTS OFF) SELECT * FROM t x JOIN t y ON x.id = y.id, c WHERE c.pj = c.pj AND c.pi = c.pi AND c.n = c.n");
+    for filter in ["(pj = pj)", "(pi IS DISTINCT FROM NULL)", "(n IS NOT NULL)"] {
+        assert!(plan.contains(filter), "no {filter} in {plan}");
+    }
+    // A user's operator answers for itself, strict and merge joinable as it says it is, in any join.
+    execute(
+        &mut s,
+        "CREATE FUNCTION never(int, int) RETURNS bool LANGUAGE sql IMMUTABLE STRICT AS 'select false';
+         CREATE OPERATOR === (leftarg = int, rightarg = int, function = never, commutator = ===, merges)",
+    );
+    for sql in [
+        "SELECT count(*) FROM t x, c WHERE c.n === c.n",
+        "SELECT count(*) FROM t x JOIN t y ON x.id = y.id, c WHERE c.n === c.n",
+    ] {
+        assert_eq!(seen(&mut s, sql), "0", "{sql}");
+    }
+}
+
+#[test]
+fn only_the_select_rule_of_a_view_is_named_return() {
+    let db = pgarbor::Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t (a int); CREATE VIEW v AS SELECT 1 AS a");
+    for (relation, rule) in [("t", "ON INSERT TO t DO ALSO NOTHING"), ("v", "ON INSERT TO v DO INSTEAD NOTHING")] {
+        let sql = format!("CREATE OR REPLACE RULE \"_RETURN\" AS {rule}");
+        let want = format!("42P17 non-view rule for \"{relation}\" must not be named \"_RETURN\"");
+        assert_eq!(seen(&mut s, &sql), want, "{sql}");
+    }
+}
+
+#[test]
+fn self_join_removal_merges_volatile_conditions_as_postgresql_does() {
+    let db = pgarbor::Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE SEQUENCE q; CREATE TABLE t (id int PRIMARY KEY); CREATE TABLE u (k int); INSERT INTO t VALUES (1); INSERT INTO u VALUES (1)");
+    // PostgreSQL merges equal conditions that need the same tables once one of the pair is gone. Others it runs each.
+    const N: &str = "nextval('q') > 0";
+    for (from, calls) in [
+        ("t a JOIN t b ON a.id = b.id AND {n} JOIN u ON u.k = a.id AND {n}", "2"),
+        ("u JOIN (t a JOIN t b ON a.id = b.id AND {n}) ON u.k = a.id AND {n}", "2"),
+        ("t a JOIN t b ON a.id = b.id AND {n}, u WHERE {n}", "2"),
+        ("t a JOIN t b ON a.id = b.id WHERE {n} AND {n}", "1"),
+        ("t a JOIN t b ON a.id = b.id AND {n} WHERE {n}", "1"),
+        ("t a JOIN t b ON a.id = b.id JOIN u ON u.k = a.id AND {n} AND {n}", "1"),
+        ("t a JOIN u ON u.k = a.id AND {n} JOIN t b ON a.id = b.id AND {n}", "1"),
+        ("t a JOIN t b ON a.id = b.id AND nextval('q') > a.id - 100 JOIN u ON u.k = a.id AND nextval('q') > b.id - 100", "1"),
+        // No table is removed here.
+        ("u, t a WHERE u.k = a.id AND {n} AND {n}", "2"),
+        ("u JOIN t a ON u.k = a.id AND nextval('q') > u.k - 9 AND nextval('q') > u.k - 9", "2"),
+    ] {
+        execute(&mut s, "SELECT setval('q', 1, false)");
+        let sql = format!("SELECT count(*) FROM {}", from.replace("{n}", N));
+        assert_eq!(seen(&mut s, &sql), "1", "{sql}");
+        assert_eq!(seen(&mut s, "SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM q"), calls, "{sql}");
+    }
+}

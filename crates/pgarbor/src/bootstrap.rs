@@ -16,8 +16,8 @@
 //!      `can_login`: FATAL 28000 `role "x" is not permitted to log in`; `valid_until` in the past: FATAL
 //!      28000 `role "x" password has expired`? (only when a password was used; skip in trust mode);
 //!   4. database: `snapshot.database_by_name(name)` - missing: FATAL 3D000 `database "x" does not exist`;
-//!      oid != 5: 0A000 (core amendment 02); `allow_conn == false`: FATAL 42501 `database "x" is not
-//!      currently accepting connections`;
+//!      oid != 5: 0A000 (core amendment 02); `allow_conn == false`: FATAL 55000 `database "x" is not
+//!      currently accepting connections`, for superusers too; no CONNECT privilege: FATAL 42501;
 //!   5. `engine.attach_session(&SessionRequest{branch, database_oid: 5, database_name, user,
 //!      application_name, client_addr, client_port, cancel_key_len})`; 53300 FATAL when full;
 //!   6. `NotifyHub::register(pid, (branch, database), None)`; GUC table `GucTable::new(role.superuser)`;
@@ -84,6 +84,7 @@ fn create_template1(db: &Database, branch: &BranchRef) -> Result<()> {
 /// Build a connected session (module docs).
 pub(crate) fn connect_session(db: &Database, branch: &BranchRef, opts: SessionOptions) -> Result<Session> {
     let mut session = attach(db, branch, opts, Login::Client)?;
+    crate::rebuild_keys::rebuild_old_keys(db, &session).map_err(fatal)?;
     session.run_login_triggers().map_err(fatal)?;
     Ok(session)
 }

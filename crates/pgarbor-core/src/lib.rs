@@ -39,6 +39,7 @@ pub mod rowmarks;
 pub mod savepoint;
 pub mod sequence;
 pub mod session;
+mod session_numbers;
 pub mod shared_keys;
 pub mod ssi;
 pub mod txn;

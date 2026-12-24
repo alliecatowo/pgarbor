@@ -25,7 +25,7 @@
 //! | reltablespace | that of the object; 1664 for the shared catalogs |
 //! | relpages / reltuples | tables, matviews: 0 / -1.0; indexes: 1 / 0.0 (partitioned: 0 / 0.0); sequences: 1 / 1.0; views, composite: 0 / -1.0 (`Float4`) |
 //! | relallvisible, relallfrozen | the stored statistics, else 0 |
-//! | reltoastrelid | the catalog-only TOAST table (`Relation::toast`); 0 for temporary tables; a system catalog that PG gives a TOAST table reports it (`builtin::system_toasts`) |
+//! | reltoastrelid | the catalog-only TOAST table (`Relation::toast`); a system catalog that PG gives a TOAST table reports it (`builtin::system_toasts`) |
 //! | relhasindex | `!snapshot.indexes_of(oid).is_empty()` for tables (partitioned too) and matviews; false otherwise. System catalogs: `system_objects::has_index` |
 //! | relisshared | true only for the shared catalogs `pg_authid, pg_auth_members, pg_database, pg_tablespace, pg_shdepend, pg_shdescription, pg_db_role_setting, pg_replication_origin, pg_subscription, pg_parameter_acl, pg_shseclabel` and their indexes |
 //! | relpersistence | `Persistence::as_char`; system 'p' |
@@ -851,7 +851,7 @@ mod tests {
         });
         let mut unlogged = relation(16387, "u", RelKind::Table, 1);
         unlogged.persistence = Persistence::Unlogged;
-        let index = Index { filenode: 0,
+        let index = Index { checked_with: 0, filenode: 0,
             tablespace: 0,
             oid: 16388,
             name: "t_c1_idx".to_string(),
@@ -890,6 +890,7 @@ mod tests {
             persistence: Persistence::Permanent,
             parent: 0,
             citext_by_ctype: true,
+            keys_by_opclass: true,
         };
         let seq = Sequence {
             oid: 16389,

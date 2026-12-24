@@ -8,7 +8,9 @@
 //! value        := key_len u32 LE | key | value
 //! ```
 //! The functions here take and return whole keys. Keys that share the first [`shared_len`] bytes with a
-//! long one are not in the tree in their own order; [`KeyIter`] reads such a group whole and sorts it.
+//! long one are not in the tree in their own order. Only the stand-ins are out of place, so [`KeyIter`]
+//! first looks through the keys of such a group for them, and then merges them into the other pairs as it
+//! streams those. It keeps the whole keys of the long ones and no other part of the group.
 //! `gc`, `doctor` and the page-level compare work on the stored form.
 use std::borrow::Cow;
 use std::ops::Bound;
@@ -219,15 +221,32 @@ impl Iterator for StoredOrder<'_> {
 
 /// The pairs of a tree within bounds, in the order of their whole keys.
 pub struct KeyIter<'a> {
+    src: &'a dyn PageSource,
+    root: PageId,
     page_size: u32,
     shared: usize,
+    /// The pairs outside a group of keys that share their first `shared` bytes.
     pairs: RangeIter<'a>,
-    /// Pairs that share their first `shared` bytes, last one first.
-    group: Vec<Pair>,
-    /// The pair after the group.
-    next: Option<Pair>,
+    /// The group being read.
+    group: Option<Group<'a>>,
     lower: Bound<Vec<u8>>,
     upper: Bound<Vec<u8>>,
+    /// Where `pairs` ends.
+    end: Bound<Vec<u8>>,
+}
+
+/// The pairs of one group that are still to come.
+struct Group<'a> {
+    /// Over the stored pairs of the group; the stand-ins among them are passed over.
+    ordinary: RangeIter<'a>,
+    /// The next ordinary pair.
+    next: Option<Pair>,
+    /// The whole keys of the long ones, last one first.
+    long: Vec<Vec<u8>>,
+}
+
+fn borrowed(bound: &Bound<Vec<u8>>) -> Bound<&[u8]> {
+    bound.as_ref().map(Vec::as_slice)
 }
 
 impl<'a> KeyIter<'a> {
@@ -239,65 +258,107 @@ impl<'a> KeyIter<'a> {
             Bound::Included(b) | Bound::Excluded(b) if b.len() >= shared => Bound::Included(&b[..shared]),
             other => other,
         };
+        let owned = |bound: Bound<&[u8]>| bound.map(<[u8]>::to_vec);
         let end = match upper {
             Bound::Included(b) | Bound::Excluded(b) if b.len() >= shared => {
-                Some(prefix_upper_bound(&b[..shared]).map_or(Bound::Unbounded, Bound::Excluded))
+                prefix_upper_bound(&b[..shared]).map_or(Bound::Unbounded, Bound::Excluded)
             }
-            _ => None,
+            other => owned(other),
         };
-        let to = match &end {
-            Some(end) => end.as_ref().map(Vec::as_slice),
-            None => upper,
-        };
-        let pairs = RangeIter::new(src, root, from, to)?;
-        let owned = |bound: Bound<&[u8]>| bound.map(<[u8]>::to_vec);
-        Ok(KeyIter { page_size, shared, pairs, group: Vec::new(), next: None, lower: owned(lower), upper: owned(upper) })
+        let pairs = RangeIter::new(src, root, from, borrowed(&end))?;
+        Ok(KeyIter { src, root, page_size, shared, pairs, group: None, lower: owned(lower), upper: owned(upper), end })
     }
 
-    fn within(&self, key: &[u8]) -> bool {
-        let after = match &self.lower {
+    fn after_lower(&self, key: &[u8]) -> bool {
+        match &self.lower {
             Bound::Included(b) => key >= b.as_slice(),
             Bound::Excluded(b) => key > b.as_slice(),
             Bound::Unbounded => true,
-        };
-        after
-            && match &self.upper {
-                Bound::Included(b) => key <= b.as_slice(),
-                Bound::Excluded(b) => key < b.as_slice(),
-                Bound::Unbounded => true,
-            }
+        }
     }
 
-    fn pull(&mut self) -> Result<Option<Pair>> {
-        match self.next.take() {
-            Some(pair) => Ok(Some(pair)),
-            None => self.pairs.next().transpose(),
+    fn before_upper(&self, key: &[u8]) -> bool {
+        match &self.upper {
+            Bound::Included(b) => key <= b.as_slice(),
+            Bound::Excluded(b) => key < b.as_slice(),
+            Bound::Unbounded => true,
         }
+    }
+
+    /// Start on the group of the keys that begin with `start`, and move `pairs` past it.
+    fn enter(&mut self, start: &[u8]) -> Result<()> {
+        let page_size = self.page_size;
+        let past = prefix_upper_bound(start);
+        let group_end = past.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+        let mut long = Vec::new();
+        let mut all = RangeIter::new(self.src, self.root, Bound::Included(start), group_end)?;
+        while let Some(found) = all.advance_loading(&|key| is_long(page_size, key))? {
+            if is_long(page_size, &found.0) {
+                let (key, _) = whole_pair(page_size, found)?;
+                if self.after_lower(&key) && self.before_upper(&key) {
+                    long.push(key);
+                }
+            }
+        }
+        long.sort_unstable_by(|a, b| b.cmp(a));
+        // An ordinary key is stored as it is, so those below the lower bound can be left out at once.
+        let from = match &self.lower {
+            Bound::Included(b) | Bound::Excluded(b) if !is_long(page_size, b) && b.as_slice() > start => borrowed(&self.lower),
+            _ => Bound::Included(start),
+        };
+        let ordinary = RangeIter::new(self.src, self.root, from, group_end)?;
+        match past {
+            Some(past) => self.pairs = RangeIter::new(self.src, self.root, Bound::Included(&past), borrowed(&self.end))?,
+            None => self.pairs.done = true,
+        }
+        let mut group = Group { ordinary, next: None, long };
+        group.next = self.ordinary(&mut group.ordinary)?;
+        self.group = Some(group);
+        Ok(())
+    }
+
+    /// The next ordinary pair of a group within the bounds.
+    fn ordinary(&self, group: &mut RangeIter<'a>) -> Result<Option<Pair>> {
+        let page_size = self.page_size;
+        while let Some(pair) = group.advance_loading(&|key| !is_long(page_size, key))? {
+            if is_long(page_size, &pair.0) || !self.after_lower(&pair.0) {
+                continue;
+            }
+            return Ok(self.before_upper(&pair.0).then_some(pair));
+        }
+        Ok(None)
+    }
+
+    /// The next pair of `group`, in the order of the whole keys.
+    fn merge(&self, group: &mut Group<'a>) -> Result<Option<Pair>> {
+        let long_first = match (group.long.last(), &group.next) {
+            (Some(long), Some((key, _))) => long < key,
+            (long, _) => long.is_some(),
+        };
+        if long_first {
+            let Some(key) = group.long.pop() else { return Ok(None) };
+            let value = get(self.src, self.root, &key)?.ok_or_else(|| error::corrupt("invalid entry of a long key"))?;
+            return Ok(Some((key, value)));
+        }
+        let Some(pair) = group.next.take() else { return Ok(None) };
+        group.next = self.ordinary(&mut group.ordinary)?;
+        Ok(Some(pair))
     }
 
     fn fill(&mut self) -> Result<Option<Pair>> {
         loop {
-            if let Some(pair) = self.group.pop() {
-                return Ok(Some(pair));
-            }
-            let Some(first) = self.pull()? else { return Ok(None) };
-            if first.0.len() < self.shared {
-                return Ok(Some(first));
-            }
-            let start = first.0[..self.shared].to_vec();
-            let mut pair = Some(first);
-            while let Some(found) = pair {
-                if !found.0.starts_with(&start) {
-                    self.next = Some(found);
-                    break;
+            if let Some(mut group) = self.group.take() {
+                if let Some(pair) = self.merge(&mut group)? {
+                    self.group = Some(group);
+                    return Ok(Some(pair));
                 }
-                let whole = whole_pair(self.page_size, found)?;
-                if self.within(&whole.0) {
-                    self.group.push(whole);
-                }
-                pair = self.pairs.next().transpose()?;
             }
-            self.group.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            let shared = self.shared;
+            let Some(found) = self.pairs.advance_loading(&|key| key.len() < shared)? else { return Ok(None) };
+            if found.0.len() < shared {
+                return Ok(Some(found));
+            }
+            self.enter(&found.0[..shared])?;
         }
     }
 }
@@ -401,5 +462,36 @@ mod tests {
         check(&sink, root, &changed);
         let mut unordered = vec![Ok((vec![7; 5000], Vec::new())), Ok((vec![6; 5000], Vec::new()))].into_iter();
         assert!(build(&mut MemSink::new(PS), &mut unordered, &mut long).is_err());
+    }
+
+    /// Counts the pages read from a tree.
+    struct Counted<'a>(&'a MemSink, std::sync::atomic::AtomicUsize);
+
+    impl PageSource for Counted<'_> {
+        fn page_size(&self) -> u32 {
+            self.0.page_size()
+        }
+        fn read_page(&self, id: PageId) -> Result<crate::format::page::PageRef> {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.0.read_page(id)
+        }
+    }
+
+    #[test]
+    fn the_first_pair_of_a_group_does_not_load_the_values_of_the_others() {
+        let mut sink = MemSink::new(PS);
+        let mut root = PageId::NONE;
+        let mut long = false;
+        let key = |i: u8| [vec![1; shared_len(PS)], vec![i]].concat();
+        for i in 0..100 {
+            root = put(&mut sink, root, &key(i), &vec![i; 65_536], &mut long).expect("put").root;
+        }
+        assert!(!long);
+        let counted = Counted(&sink, Default::default());
+        let first = KeyIter::new(&counted, root, Bound::Unbounded, Bound::Unbounded).expect("scan").next();
+        assert!(first.expect("a pair").expect("read").0 == key(0));
+        // One value takes 17 pages, all of them 1700.
+        let read = counted.1.into_inner();
+        assert!(read < 300, "{read} pages read");
     }
 }

@@ -141,8 +141,8 @@ pub(crate) fn plan_range_function(st: &mut PlannerState, funcs: &[RangeFunction]
         }
     }
     let Some(body) = inlined_query(&bind_context(ctx, settings()?), f, &call, columns)? else { return Ok(None) };
-    ctx.notices.borrow_mut().extend(body.notices);
     st.depends_on_role |= body.depends_on_role;
+    ctx.notices.borrow_mut().extend(body.notices);
     functions.active.borrow_mut().push(call.func);
     let planned = build_query(st, &body.query);
     functions.active.borrow_mut().pop();

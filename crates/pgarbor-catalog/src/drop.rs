@@ -444,6 +444,21 @@ impl<'a> CatalogTxn<'a> {
         Ok(())
     }
 
+    /// [`Self::drop_quietly`] for everything in a schema, which stays (PG `PERFORM_DELETION_SKIP_ORIGINAL`).
+    pub fn drop_schema_contents_quietly(&mut self, schema: Oid) -> Result<()> {
+        let target = ObjectAddress::new(ObjClass::Namespace, schema);
+        let env = self.env()?;
+        let mut plan = plan_drop(&env, &[target], DropBehavior::Cascade)?;
+        plan.items.retain(|item| item.address != target);
+        plan.notices.clear();
+        let told = [&self.outcome.dropped, &self.outcome.dropped_original, &self.outcome.dropped_normal].map(Vec::len);
+        self.apply_plan(&plan)?;
+        self.outcome.dropped.truncate(told[0]);
+        self.outcome.dropped_original.truncate(told[1]);
+        self.outcome.dropped_normal.truncate(told[2]);
+        Ok(())
+    }
+
     /// [`Self::drop_objects`] for what goes as a side effect of a command that is no DROP: event triggers
     /// do not hear of it (PG `PERFORM_DELETION_INTERNAL`).
     pub(crate) fn drop_internally(&mut self, targets: &[ObjectAddress], behavior: DropBehavior) -> Result<()> {
@@ -896,7 +911,7 @@ mod tests {
     }
 
     fn index() -> Index {
-        Index { filenode: 0,
+        Index { checked_with: 0, filenode: 0,
             tablespace: 0,
             oid: IDX,
             name: "t_a_key".to_string(),
@@ -935,6 +950,7 @@ mod tests {
             persistence: Persistence::Permanent,
             parent: 0,
             citext_by_ctype: true,
+            keys_by_opclass: true,
         }
     }
 

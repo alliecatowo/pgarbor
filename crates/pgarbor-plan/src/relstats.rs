@@ -59,6 +59,8 @@ pub(crate) struct RelEstimate<'a> {
 
 /// `column OP value`, or the same condition written the other way round.
 struct ColumnTest<'e> {
+    /// The operator orders as the histogram of the column does.
+    sorted: bool,
     attnum: i16,
     /// The function of the operator.
     proc: Oid,
@@ -339,10 +341,14 @@ impl<'a> RelEstimate<'a> {
             ExprKind::Column(c) => Some(c.attnum),
             _ => None,
         };
-        let op = comparison_name(&s.op.name);
-        if !matches!(op, "=" | "<>" | "<" | "<=" | ">" | ">=") {
+        let (op, fixed) = match access::estimator(self.env, &s.op) {
+            access::Estimator::Comparison(name) => (comparison_name(name), None),
+            access::Estimator::Fixed(share) => ("", Some(share)),
+        };
+        if fixed.is_none() && !matches!(op, "=" | "<>" | "<" | "<=" | ">" | ">=") {
             return None;
         }
+        let sorted = access::follows_histogram(self.env, s.op.op);
         let elements: Vec<Option<&Datum>> = match &s.right.kind {
             ExprKind::Array(a) => a.elements.iter().map(|v| self.value(v)).collect(),
             _ => match self.value(&s.right) {
@@ -355,6 +361,9 @@ impl<'a> RelEstimate<'a> {
             if value.is_some_and(Datum::is_null) {
                 return 0.0;
             }
+            if let Some(share) = fixed {
+                return share;
+            }
             let Some(attnum) = column else {
                 return match op {
                     "=" => DEFAULT_EQ_SEL,
@@ -362,12 +371,18 @@ impl<'a> RelEstimate<'a> {
                     _ => DEFAULT_INEQ_SEL,
                 };
             };
+            let open = self.may_call(attnum, s.op.proc);
+            let equal = || if open { self.equal(attnum, value) } else { 1.0 / self.distinct(attnum) };
             match op {
-                "=" => self.equal(attnum, value),
-                "<>" => 1.0 - self.equal(attnum, value) - self.column(attnum).map_or(0.0, |x| f64::from(x.null_frac)),
+                "=" => equal(),
+                "<>" => 1.0 - equal() - self.column(attnum).map_or(0.0, |x| f64::from(x.null_frac)),
                 _ => match value {
                     Some(v) if v.is_null() => 0.0,
-                    Some(v) => self.against(attnum, op, v).unwrap_or(DEFAULT_INEQ_SEL),
+                    Some(v) => {
+                        let v = BoundExpr::constant(v.clone(), pgarbor_types::TypeId::UNKNOWN);
+                        let test = ColumnTest { sorted, attnum, proc: s.op.proc, op, value: &v };
+                        self.ordered(&test).unwrap_or(DEFAULT_INEQ_SEL)
+                    }
                     None => DEFAULT_INEQ_SEL,
                 },
             }
@@ -477,10 +492,19 @@ impl<'a> RelEstimate<'a> {
     }
 
     fn comparison(&self, e: &BoundExpr) -> f64 {
+        eprintln!("CMP {:?}", match &e.kind { ExprKind::Op(o) => format!("{:?}", o.args[0].kind), _ => String::new() });
         let Some(t) = column_test(self.env, e) else {
-            // PG `restriction_selectivity`: a user's operator without an estimator selects half of the rows.
+            // Not a column against a value: a user's estimator then has its default to give.
             return match &e.kind {
-                ExprKind::Op(o) if o.op.op >= pgarbor_common::FIRST_NORMAL_OID && o.args.len() == 2 && access::estimated_as(self.env, &o.op).is_none() => 0.5,
+                ExprKind::Op(o) if o.op.op >= pgarbor_common::FIRST_NORMAL_OID && o.args.len() == 2 => {
+                    match access::estimator(self.env, &o.op) {
+                        access::Estimator::Fixed(share) => share,
+                        access::Estimator::Comparison("=") => DEFAULT_EQ_SEL,
+                        access::Estimator::Comparison("<>") => 1.0 - DEFAULT_EQ_SEL,
+                        access::Estimator::Comparison("<" | "<=" | ">" | ">=") => DEFAULT_INEQ_SEL,
+                        access::Estimator::Comparison(_) => cost::sel_of(e),
+                    }
+                }
                 _ => cost::sel_of(e),
             };
         };
@@ -493,8 +517,7 @@ impl<'a> RelEstimate<'a> {
                 let equal = if open { self.equal(t.attnum, self.value(t.value)) } else { 1.0 / self.distinct(t.attnum) };
                 1.0 - equal - nulls
             }
-            _ if open => self.inequality(&t).unwrap_or(DEFAULT_INEQ_SEL),
-            _ => DEFAULT_INEQ_SEL,
+            _ => self.ordered(&t).unwrap_or(DEFAULT_INEQ_SEL),
         }
     }
 
@@ -639,12 +662,17 @@ impl<'a> RelEstimate<'a> {
 
     /// Share of the rows whose column compares as `op` (`<`, `<=`, `>`, `>=`) with the constant `value`.
     pub fn compared(&self, attnum: i16, op: &str, value: &BoundExpr) -> Option<f64> {
-        self.inequality(&ColumnTest { attnum, proc: 0, op, value })
+        self.inequality(&ColumnTest { sorted: true, attnum, proc: 0, op, value })
     }
 
-    fn against(&self, attnum: i16, op: &str, value: &Datum) -> Option<f64> {
-        let value = BoundExpr::new(ExprKind::Const(value.clone()), pgarbor_types::TypeId::UNKNOWN);
-        self.compared(attnum, op, &value)
+    /// `scalarineqsel` as the reader of the table sees it: an operator that may not be shown the values takes
+    /// half of the rows that are not NULL, if the column has statistics at all.
+    fn ordered(&self, t: &ColumnTest) -> Option<f64> {
+        eprintln!("ORD attnum={} call={} col={} sorted={}", t.attnum, self.may_call(t.attnum, t.proc), self.column(t.attnum).is_some(), t.sorted);
+        if self.may_call(t.attnum, t.proc) {
+            return self.inequality(t);
+        }
+        self.column(t.attnum).map(|c| (1.0 - f64::from(c.null_frac)) * 0.5)
     }
 
     /// Selectivity of `column < value` and the like (`scalarineqsel`); `None` without usable statistics.
@@ -676,6 +704,15 @@ impl<'a> RelEstimate<'a> {
         let known = stats.slot(KIND_MCV).map_or(0, |m| m.values.len()) as f64;
         let one = 1.0 / (self.distinct(t.attnum) - known).max(1.0);
         let share = match stats.slot(KIND_HISTOGRAM) {
+            // In another order than the operator's, the values of the histogram that pass are counted.
+            Some(h) if h.values.len() > 1 && !t.sorted => {
+                let mut passing = 0;
+                for v in &h.values {
+                    passing += usize::from(passes(order(v, value)?));
+                }
+                let cutoff = 0.01 / (h.values.len() - 1) as f64;
+                (passing as f64 / h.values.len() as f64).clamp(cutoff, 1.0 - cutoff)
+            }
             Some(h) if h.values.len() > 1 => {
                 let below = share_up_to(&h.values, value, one)?;
                 // `below` counts the rows equal to the value, which `<` and `>=` treat the other way.
@@ -709,7 +746,7 @@ impl<'a> RelEstimate<'a> {
     /// One end of a range on a column: `(column, is lower end, selectivity, from statistics)`.
     fn range_end(&self, e: &BoundExpr) -> Option<(i16, bool, f64, bool)> {
         let t = column_test(self.env, e).filter(|t| matches!(t.op, "<" | "<=" | ">" | ">="))?;
-        let sel = if self.may_call(t.attnum, t.proc) { self.inequality(&t) } else { None };
+        let sel = self.ordered(&t);
         Some((t.attnum, t.op.starts_with('>'), sel.unwrap_or(DEFAULT_INEQ_SEL), sel.is_some()))
     }
 }
@@ -734,7 +771,9 @@ fn flatten<'e>(quals: &'e [BoundExpr], out: &mut Vec<&'e BoundExpr>) {
 fn column_test<'e>(env: &CatalogEnv, e: &'e BoundExpr) -> Option<ColumnTest<'e>> {
     let ExprKind::Op(o) = &e.kind else { return None };
     let [l, r] = o.args.as_slice() else { return None };
-    let op = comparison_name(access::estimated_as(env, &o.op)?);
+    let access::Estimator::Comparison(name) = access::estimator(env, &o.op) else { return None };
+    let op = comparison_name(name);
+    let sorted = access::follows_histogram(env, o.op.op);
     let proc = o.op.proc;
     let flipped = match op {
         "=" | "<>" => op,
@@ -749,8 +788,8 @@ fn column_test<'e>(env: &CatalogEnv, e: &'e BoundExpr) -> Option<ColumnTest<'e>>
         _ => None,
     };
     match (column(l), column(r)) {
-        (Some(attnum), None) => Some(ColumnTest { attnum, proc, op, value: r }),
-        (None, Some(attnum)) => Some(ColumnTest { attnum, proc, op: flipped, value: l }),
+        (Some(attnum), None) => Some(ColumnTest { sorted, attnum, proc, op, value: r }),
+        (None, Some(attnum)) => Some(ColumnTest { sorted, attnum, proc, op: flipped, value: l }),
         _ => None,
     }
 }

@@ -120,6 +120,13 @@ pub(super) fn read_triggered_view(
     if !has_instead_of_trigger(b, view, kind) || replaced {
         return Ok(());
     }
+    read_view(b, view, range_table, target_rt)
+}
+
+/// Make the target's range-table entry the query of view `view`.
+pub(super) fn read_view(b: &mut Binder, view: Oid, range_table: &mut [RangeEntry], target_rt: u32) -> Result<()> {
+    let env = b.env;
+    let Some(rel) = env.snapshot().relation(view).filter(|r| r.kind == RelKind::View) else { return Ok(()) };
     let query = super::from::bind_view_query(b, rel, None)?;
     let entry = (target_rt as usize)
         .checked_sub(1)
@@ -127,10 +134,6 @@ pub(super) fn read_triggered_view(
         .ok_or_else(|| PgError::internal("target of a view statement is not in its range table"))?;
     entry.kind = RangeKind::Subquery { query: Box::new(query) };
     Ok(())
-}
-
-pub(super) fn unsupported_instead_of() -> PgError {
-    PgError::unimplemented("SQL-04", "MERGE into a view with INSTEAD OF triggers")
 }
 
 /// Called before a `kind` statement is retargeted through the views of `info`. A conditional INSTEAD rule
@@ -724,12 +727,27 @@ struct Source {
     system: Vec<i16>,
 }
 
-/// The value an UPDATE assigns to column `attnum`; `None` when a sub-SELECT yields it with other columns.
+/// The new value of column `attnum` as one expression of its own (PG `ReplaceVarFromTargetList`, which
+/// refuses a column whose value reads the output of a multiple assignment's sub-select).
 fn assigned_value(a: &Assignment, attnum: i16) -> Option<&BoundExpr> {
-    match &a.value.kind {
+    let value = match &a.value.kind {
         _ if a.targets.len() == 1 => Some(&a.value),
         ExprKind::Row(row) => a.targets.iter().position(|t| t.attnum == attnum).and_then(|i| row.args.get(i)),
         _ => None,
+    };
+    value.filter(|v| !reads_row_source(v))
+}
+
+/// Whether `value` stores output of a `(..) = (SELECT ..)` item, as a whole or into a part of the column.
+/// A comparison of a row with a sub-select reads its sub-select's fields too, but stores none of them.
+fn reads_row_source(value: &BoundExpr) -> bool {
+    match &value.kind {
+        ExprKind::SubLink(link) => link.kind == crate::ir::SubLinkKind::Row,
+        ExprKind::FieldSelect(select) => reads_row_source(&select.arg),
+        ExprKind::SubscriptAssign(s) => reads_row_source(&s.value) || reads_row_source(&s.container),
+        ExprKind::FieldAssign(f) => reads_row_source(&f.value) || reads_row_source(&f.container),
+        ExprKind::Row(row) => row.args.iter().any(reads_row_source),
+        _ => false,
     }
 }
 
@@ -825,7 +843,7 @@ impl Source {
             return Err(set_together_error());
         }
         let skip = if new { self.width } else { 0 };
-        let mut row = RowExpr { args: Vec::new(), names: Vec::new(), explicit_cast: false };
+        let mut row = RowExpr { args: Vec::new(), names: Vec::new(), explicit_cast: false, join_alias: None };
         for (i, _) in (1..=self.width).zip(&self.dropped).filter(|(_, dropped)| !**dropped) {
             let attnum = skip + i;
             let column = usize::try_from(attnum - 1)

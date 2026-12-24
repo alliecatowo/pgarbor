@@ -2331,6 +2331,20 @@ pub fn bind_alter_table(b: &mut Binder, at: &AlterTable) -> Result<BoundStatemen
         .with_hint("Use ALTER TYPE instead."));
     }
 
+    // RENAME is a statement of its own in PostgreSQL's grammar, never one of a list of actions.
+    let renames = |op: &AlterTableOperation| {
+        matches!(
+            op,
+            AlterTableOperation::RenameTable { .. }
+                | AlterTableOperation::RenameColumn { .. }
+                | AlterTableOperation::RenameConstraint { .. }
+        )
+    };
+    if at.operations.len() > 1 {
+        if let Some(at_rename) = at.operations.iter().position(renames) {
+            return Err(syntax_at(if at_rename == 0 { "," } else { "RENAME" }));
+        }
+    }
     let standalone = at.operations.iter().any(|op| {
         matches!(
             op,

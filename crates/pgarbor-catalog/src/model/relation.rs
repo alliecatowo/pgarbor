@@ -417,6 +417,11 @@ impl Relation {
         const OID_OPS: Oid = 1981;
         const INT4_OPS: Oid = 1978;
         let toast = self.toast.as_ref()?;
+        // Those of temporary tables are in the session's own TOAST schema.
+        let namespace = match self.persistence {
+            Persistence::Temp => crate::temp_schema::toast_namespace_of_temp(self.namespace),
+            _ => PG_TOAST_NAMESPACE,
+        };
         let column = |attnum, name: &str, ty| Column {
             storage: Some(b'p'),
             ..Column::new(attnum, name, TypeId::of(ty), 0)
@@ -436,10 +441,10 @@ impl Relation {
             stat_target: None,
             opclass_options: Vec::new(),
         };
-        let index = Index { filenode: toast.index_filenode,
+        let index = Index { checked_with: 0, filenode: toast.index_filenode,
             oid: toast.index,
             name: toast.index_name.clone().unwrap_or_else(|| format!("pg_toast_{}_index", self.oid)),
-            namespace: PG_TOAST_NAMESPACE,
+            namespace,
             table: toast.table,
             owner: self.owner,
             method: IndexMethod::Btree,
@@ -462,11 +467,12 @@ impl Relation {
             parent: 0,
             tablespace: self.tablespace,
             citext_by_ctype: true,
+            keys_by_opclass: true,
         };
         let table = Relation { filenode: 0,
             oid: toast.table,
             name: toast.name.clone().unwrap_or_else(|| format!("pg_toast_{}", self.oid)),
-            namespace: PG_TOAST_NAMESPACE,
+            namespace,
             kind: RelKind::Toast,
             owner: self.owner,
             persistence: self.persistence,

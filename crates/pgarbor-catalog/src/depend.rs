@@ -1110,7 +1110,7 @@ mod derive_tests {
         data.constraints.insert(CHK, chk);
         data.indexes.insert(
             IDX,
-            Index { filenode: 0,
+            Index { checked_with: 0, filenode: 0,
                 tablespace: 0,
                 oid: IDX,
                 name: "t_pkey".into(),
@@ -1149,6 +1149,7 @@ mod derive_tests {
                 persistence: Persistence::Permanent,
                 parent: 0,
                 citext_by_ctype: true,
+                keys_by_opclass: true,
             },
         );
         data

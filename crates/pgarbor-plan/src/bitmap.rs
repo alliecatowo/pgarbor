@@ -222,7 +222,7 @@ fn candidates<'c>(st: &mut PlannerState<'c>, table: &TableRef, rt: u32, quals: &
     'next: for index in crate::system_index::indexes_of(env, table.oid) {
         if !index.valid
             || !env.index_covers_snapshot(index)
-            || index.stale_citext_fold(env)
+            || index.stale_keys(env).is_some()
             || index.method == IndexMethod::Btree
             || index.key_columns().iter().any(|k| key_rule(env, k.opclass).is_none_or(|r| r == KeyRule::Ordered))
         {

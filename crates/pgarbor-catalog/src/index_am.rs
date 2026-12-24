@@ -683,6 +683,19 @@ pub fn opclass_input_type(env: &CatalogEnv, opclass: Oid) -> Option<Oid> {
         .or_else(|| env.snapshot().user_opclass(opclass).map(|c| c.input_type))
 }
 
+/// The type whose encoding orders and matches the keys of an index column. PostgreSQL compares by the
+/// operator class, so `bpchar_ops` on a text column keys the values as bpchar does (trailing spaces
+/// ignored), and `text_ops` on a bpchar column keeps them. Both types hold the same `Datum::Text`.
+pub fn key_encoding_type(env: &CatalogEnv, column: TypeId, opclass: Oid) -> TypeId {
+    use pgarbor_types::oids;
+    let text_like = |oid: Oid| matches!(oid, oids::TEXT | oids::VARCHAR | oids::BPCHAR);
+    let base = pgarbor_types::registry::base_type(env, column.oid);
+    match opclass_input_type(env, opclass) {
+        Some(input) if input != base && text_like(input) && text_like(base) => TypeId::of(input),
+        _ => column,
+    }
+}
+
 /// The operator of `strategy` over the input type of `opclass` (PG `get_opfamily_member`).
 pub fn strategy_operator(env: &CatalogEnv, opclass: Oid, strategy: i16) -> Option<Oid> {
     let input = opclass_input_type(env, opclass)?;

@@ -327,6 +327,8 @@ pub struct Runtime {
     /// The same for support functions of user aggregates, which are checked against the aggregate's owner.
     pub support_funcs: HashMap<Oid, FuncHandle>,
     pub subplans: Vec<SubPlanRt>,
+    /// Results of correlated `Row` sub-plans by plan id, while the new values of one row are computed.
+    pub row_memo: Option<Vec<(u32, Datum)>>,
     pub ctes: Vec<CteRt>,
     /// The CTEs whose bodies are running, by index into `ctes`, innermost last.
     pub running_ctes: Vec<usize>,
@@ -350,6 +352,8 @@ pub struct Runtime {
     pub(crate) checked_tables: Vec<(Oid, LockMode)>,
     /// The partitions the statement has routed rows to or through, which it has locked.
     pub(crate) routed: std::collections::HashSet<Oid>,
+    /// The leaf partitions an upsert has checked for their replica identity.
+    pub(crate) upsert_leaves: std::collections::HashSet<Oid>,
     /// Command id and row versions of the statement ([`crate::rowver`]).
     pub(crate) versions: crate::rowver::StatementVersions,
 }
