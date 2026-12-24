@@ -1,5 +1,6 @@
 //! What conditions cost, which of them may see a row before row security has passed it, and the order in which they are
 //! evaluated (PG `cost_qual_eval`, `contain_leaked_vars`, `order_qual_clauses`).
+use pgarbor_types::TypeEnv;
 use pgarbor_catalog::model::Relation;
 use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{Oid, Result};
@@ -51,6 +52,8 @@ pub(crate) fn per_row(env: &CatalogEnv, subplans: &[SubPlanDef], e: &BoundExpr) 
                     one * elements * 0.5
                 }
             }
+            // PG `cost_qual_eval_walker` charges nothing to convert a row to a row type it inherits from.
+            ExprKind::Cast(c) if TypeEnv::rowtype_inherits(env, c.plan.from.oid, c.plan.to.oid) => 0.0,
             ExprKind::Cast(c) => c
                 .plan
                 .steps
