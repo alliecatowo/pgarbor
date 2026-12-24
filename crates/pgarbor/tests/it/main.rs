@@ -178,6 +178,7 @@ mod sql_trigger_rows;
 mod sql_where_current_of;
 mod sql_ddl_c;
 mod sql_typed_tables;
+mod alter_column_self_member;
 mod sql_user_casts;
 mod column_size_compressed;
 mod long_index_keys;
