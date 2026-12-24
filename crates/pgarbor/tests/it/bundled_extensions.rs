@@ -712,3 +712,51 @@ fn tablefunc_turns_rows_into_columns_and_walks_trees() {
     );
     check(&["CREATE EXTENSION tablefunc", "DROP EXTENSION tablefunc", "CREATE EXTENSION tablefunc"], &[], &[]);
 }
+
+/// PostgreSQL 18.7: `file_fdw` reads a file and a program's output as COPY FROM does, for a role that
+/// only holds SELECT, and refuses every write.
+#[test]
+fn file_fdw_reads_files_and_programs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("agg.csv");
+    std::fs::write(&path, "a,b\n100,99.097\nbad,1\n42,324.78\n").expect("write");
+    let path = path.display().to_string().replace('\'', "''");
+    let table = format!(
+        "CREATE FOREIGN TABLE t (a int, b float4) SERVER s \
+         OPTIONS (filename '{path}', format 'csv', header 'match', on_error 'ignore')"
+    );
+    check(
+        &[
+            "CREATE EXTENSION file_fdw",
+            "CREATE SERVER s FOREIGN DATA WRAPPER file_fdw",
+            &table,
+            "CREATE FOREIGN TABLE p (line text) SERVER s OPTIONS (program 'printf \"x\\ny\\n\"')",
+        ],
+        &[
+            ("SELECT string_agg(a::text, ',') FROM t", "100,42"),
+            ("SELECT string_agg(line, ',' ORDER BY line DESC) FROM p", "y,x"),
+            ("SELECT string_agg(a::text || line, ' ' ORDER BY a, line) FROM t, p WHERE a = 42", "42x 42y"),
+        ],
+        &[
+            ("INSERT INTO t VALUES (1, 2)", "0A000 cannot insert into foreign table \"t\""),
+            ("TRUNCATE t", "0A000 cannot truncate foreign table \"t\""),
+            (
+                "CREATE FOREIGN TABLE q (a int) SERVER s OPTIONS (format 'csv')",
+                "HV002 either filename or program is required for file_fdw foreign tables",
+            ),
+            ("ALTER FOREIGN TABLE t OPTIONS (ADD foo 'x')", "HV00D invalid option \"foo\""),
+        ],
+    );
+    check(
+        &[
+            "CREATE EXTENSION file_fdw",
+            "CREATE SERVER s FOREIGN DATA WRAPPER file_fdw",
+            "CREATE ROLE u",
+            "GRANT USAGE ON FOREIGN SERVER s TO u",
+            "GRANT CREATE ON SCHEMA public TO u",
+            "SET ROLE u",
+        ],
+        &[],
+        &[(&table, "42501 permission denied to set the \"filename\" option of a file_fdw foreign table")],
+    );
+}

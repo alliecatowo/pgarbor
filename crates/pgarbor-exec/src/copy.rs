@@ -56,6 +56,7 @@
 //! Signature `PGCOPY\n\377\r\n\0`, i32 flags (0), i32 extension length (0); per row i16 field count then
 //! per field i32 length (-1 NULL) + `io::send` bytes; trailer i16 -1. Input uses `io::recv`.
 //! Errors: 22P04 `COPY file signature not recognized`, `invalid COPY file header`, etc.
+use std::rc::Rc;
 use std::borrow::Cow;
 use std::io::{Read, Write};
 
@@ -330,7 +331,7 @@ fn check_endpoint(cx: &ExecContext, c: &BoundCopy) -> Result<()> {
 }
 
 /// File channel for `COPY ... FROM/TO 'path'` (server side).
-struct FileChannel {
+pub(crate) struct FileChannel {
     file: std::fs::File,
 }
 
@@ -343,7 +344,7 @@ fn open_error(context: &str, e: &std::io::Error) -> PgError {
 }
 
 impl FileChannel {
-    fn open(path: &str) -> Result<FileChannel> {
+    pub(crate) fn open(path: &str) -> Result<FileChannel> {
         match std::fs::File::open(path) {
             Ok(file) => Ok(FileChannel { file }),
             Err(e) => Err(open_error(&format!("could not open file \"{path}\" for reading"), &e)),
@@ -1508,26 +1509,116 @@ fn check_header(td: &TableDesc, attnums: &[i16], fmt: &Fmt, fields: &[RawField])
     Ok(())
 }
 
-/// One COPY FROM statement.
-struct CopyFrom<'a> {
-    td: &'a TableDesc,
-    attnums: &'a [i16],
-    spec: &'a InsertSpec,
-    /// Default expressions of the copied columns, for the DEFAULT marker.
-    marker_defaults: Vec<Option<BoundExpr>>,
-    where_expr: Option<&'a BoundExpr>,
-    fmt: &'a Fmt<'a>,
-    /// Rows skipped by `ON_ERROR ignore`.
+/// The reading half of COPY FROM, a row at a time (PG `BeginCopyFrom` / `NextCopyFrom`), for file_fdw.
+pub(crate) struct CopyRows {
+    td: Rc<TableDesc>,
+    attnums: Vec<i16>,
+    options: CopyOptions,
+    reader: Reader,
+    started: bool,
+    header: bool,
     skipped: u64,
-    /// Rows left out by the `WHERE` clause.
-    excluded: u64,
-    /// The progress entry this COPY publishes (`pg_stat_progress_copy`), without the counts.
-    progress: pgarbor_core::session::CopyProgress,
+    ticks: u32,
+    done: bool,
 }
 
-impl CopyFrom<'_> {
+impl CopyRows {
+    pub(crate) fn new(td: Rc<TableDesc>, attnums: Vec<i16>, options: CopyOptions) -> CopyRows {
+        let header = options.header && options.format != CopyFormat::Binary;
+        CopyRows { td, attnums, options, reader: Reader::new(false), started: false, header, skipped: 0, ticks: 0, done: false }
+    }
+
+    /// The columns the input holds.
+    pub(crate) fn attnums(&self) -> &[i16] {
+        &self.attnums
+    }
+
+    /// The values of the next row of `input`, one for each of [`Self::attnums`].
+    pub(crate) fn next(&mut self, ex: &mut Executor, input: &mut dyn CopyChannel) -> Result<Option<Vec<Datum>>> {
+        let fmt = Fmt::new(&self.options, session_codec(ex.cx))?;
+        let binary = fmt.format == CopyFormat::Binary;
+        if !std::mem::replace(&mut self.started, true) {
+            if binary {
+                self.reader.read_binary_header(input)?;
+            } else {
+                check_client_encoding(fmt.codec.client, fmt.codec.server)?;
+            }
+        }
+        let marker_defaults = vec![None; self.attnums.len()];
+        let from = InputColumns { td: &self.td, attnums: &self.attnums, marker_defaults: &marker_defaults, fmt: &fmt };
+        while !self.done {
+            ex.tick(&mut self.ticks)?;
+            let next = self.reader.next_record(input, &fmt, self.attnums.len());
+            let mut place = Place {
+                line: self.reader.line,
+                record: self.reader.record.take(),
+                column: None,
+                noted: ex.se().notices.borrow().len(),
+            };
+            if let Some(a) = self.reader.bad_field.and_then(|i| self.attnums.get(i)) {
+                place.column = Some((col_of(&self.td, *a)?.name.clone(), None));
+            }
+            let row = match next {
+                Ok(None | Some(Parsed::Eod)) => {
+                    self.done = true;
+                    if std::mem::take(&mut self.header) && fmt.opts.header_match {
+                        place.record.get_or_insert_with(String::new);
+                        let empty = [csv_field(Vec::new(), true, &fmt)];
+                        check_header(&self.td, &self.attnums, &fmt, &empty[..self.attnums.len().min(1)]).map(|()| None)
+                    } else {
+                        Ok(None)
+                    }
+                }
+                Ok(Some(Parsed::Row(fields))) if self.header => {
+                    self.header = false;
+                    if fmt.opts.header_match {
+                        verify_fields(&fmt, &fields)
+                            .and_then(|()| check_header(&self.td, &self.attnums, &fmt, &fields))
+                            .map(|()| None)
+                    } else {
+                        Ok(None)
+                    }
+                }
+                Ok(Some(Parsed::Row(fields))) => {
+                    let row = verify_fields(&fmt, &fields).and_then(|()| from.values(ex, &fields, &mut place, &mut self.skipped));
+                    place.note_notices(ex.se(), &self.td.name, binary);
+                    row
+                }
+                Err(e) => Err(e),
+            };
+            match row.map_err(|e| e.with_context_line(place.describe(&self.td.name, binary)))? {
+                Some(values) => return Ok(Some(values)),
+                None if self.done => {
+                    if self.skipped > 0 && fmt.opts.log_verbosity != CopyLogVerbosity::Silent {
+                        let rows = if self.skipped == 1 { "row was" } else { "rows were" };
+                        ex.cx.notice(PgError::notice(format!("{} {rows} skipped due to data type incompatibility", self.skipped)));
+                    }
+                }
+                None => {}
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// What turns the fields of one record into values: of COPY FROM, and of a file_fdw scan.
+struct InputColumns<'a> {
+    td: &'a TableDesc,
+    attnums: &'a [i16],
+    /// Default expressions of the copied columns, for the DEFAULT marker.
+    marker_defaults: &'a [Option<BoundExpr>],
+    fmt: &'a Fmt<'a>,
+}
+
+impl InputColumns<'_> {
     /// Values of the copied columns; `None` when `ON_ERROR ignore` skips the row.
-    fn row_values(&mut self, ex: &mut Executor, fields: &[RawField], place: &mut Place) -> Result<Option<Vec<Datum>>> {
+    fn values(
+        &self,
+        ex: &mut Executor,
+        fields: &[RawField],
+        place: &mut Place,
+        skipped: &mut u64,
+    ) -> Result<Option<Vec<Datum>>> {
         let opts = self.fmt.opts;
         if fields.len() > self.attnums.len() {
             return Err(bad_format("extra data after last expected column"));
@@ -1566,7 +1657,7 @@ impl CopyFrom<'_> {
             match converted {
                 Ok(v) => values.push(v),
                 Err(eval_cast::DomainCheckError::Soft(_)) if opts.on_error_ignore => {
-                    self.skipped += 1;
+                    *skipped += 1;
                     if opts.log_verbosity == CopyLogVerbosity::Verbose {
                         let value = if is_null { "null input".to_string() } else { format!("\"{}\"", printable(&shown(self.fmt, &f.bytes))) };
                         ex.cx.notice(PgError::notice(format!(
@@ -1576,7 +1667,9 @@ impl CopyFrom<'_> {
                         place.noted += 1;
                     }
                     if let Some(limit) = opts.reject_limit {
-                        if self.skipped > limit.unsigned_abs() {
+                        // PG checks the limit after the row, with no column in hand.
+                        place.column = None;
+                        if *skipped > limit.unsigned_abs() {
                             return Err(PgError::new(
                                 SqlState::INVALID_TEXT_REPRESENTATION,
                                 format!("skipped more than REJECT_LIMIT ({limit}) rows due to data type incompatibility"),
@@ -1590,6 +1683,31 @@ impl CopyFrom<'_> {
             place.column = None;
         }
         Ok(Some(values))
+    }
+}
+
+/// One COPY FROM statement.
+struct CopyFrom<'a> {
+    td: &'a TableDesc,
+    attnums: &'a [i16],
+    spec: &'a InsertSpec,
+    /// Default expressions of the copied columns, for the DEFAULT marker.
+    marker_defaults: Vec<Option<BoundExpr>>,
+    where_expr: Option<&'a BoundExpr>,
+    fmt: &'a Fmt<'a>,
+    /// Rows skipped by `ON_ERROR ignore`.
+    skipped: u64,
+    /// Rows left out by the `WHERE` clause.
+    excluded: u64,
+    /// The progress entry this COPY publishes (`pg_stat_progress_copy`), without the counts.
+    progress: pgarbor_core::session::CopyProgress,
+}
+
+impl CopyFrom<'_> {
+    /// Values of the copied columns; `None` when `ON_ERROR ignore` skips the row.
+    fn row_values(&mut self, ex: &mut Executor, fields: &[RawField], place: &mut Place) -> Result<Option<Vec<Datum>>> {
+        let from = InputColumns { td: self.td, attnums: self.attnums, marker_defaults: &self.marker_defaults, fmt: self.fmt };
+        from.values(ex, fields, place, &mut self.skipped)
     }
 
     /// PG `CopyFrom` `insertMethod == CIM_SINGLE`: a BEFORE row INSERT trigger, or a volatile default

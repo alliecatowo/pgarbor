@@ -6,6 +6,7 @@ pub(super) mod btree_gist;
 pub(super) mod citext;
 pub(super) mod cube;
 pub(super) mod earthdistance;
+pub(super) mod file_fdw;
 pub(super) mod fuzzystrmatch;
 pub(super) mod hstore;
 pub(super) mod intarray;

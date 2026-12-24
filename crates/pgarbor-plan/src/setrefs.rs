@@ -526,6 +526,7 @@ pub(crate) fn for_each_expr_mut(kind: &mut NodeKind, f: &mut ExprFn<'_>) -> Resu
             each_vec(&mut n.index_cond, Scope::Own, f)?;
         }
         NodeKind::BitmapAnd(_) | NodeKind::BitmapOr(_) => {}
+        NodeKind::ForeignScan(n) => each_opt(&mut n.filter, Scope::Own, f)?,
         NodeKind::VirtualScan(n) => {
             for (_, e) in n.eq_filters.iter_mut() {
                 f(e, Scope::NoRow)?;
@@ -764,6 +765,7 @@ pub(crate) fn collect_exprs<'a>(kind: &'a NodeKind, out: &mut Vec<&'a BoundExpr>
             out.extend(n.index_cond.iter());
         }
         NodeKind::BitmapAnd(_) | NodeKind::BitmapOr(_) => {}
+        NodeKind::ForeignScan(n) => out.extend(n.filter.iter()),
         NodeKind::VirtualScan(n) => {
             for (_, e) in &n.eq_filters {
                 out.push(e);
@@ -974,6 +976,7 @@ fn fix_node(node: &mut PlanNode) -> Result<()> {
         NodeKind::IndexScan(s) => Some(scan_info(&s.table, &node.out)),
         NodeKind::BitmapHeapScan(s) => Some(scan_info(&s.table, &node.out)),
         NodeKind::BitmapIndexScan(s) => Some(scan_info(&s.table, &[])),
+        NodeKind::ForeignScan(s) => Some(scan_info(&s.table, &node.out)),
         NodeKind::VirtualScan(s) => Some(scan_info(&s.table, &node.out)),
         NodeKind::TransitionScan(s) => Some(ScanInfo {
             oid: s.table.relation,

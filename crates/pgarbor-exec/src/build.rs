@@ -168,6 +168,7 @@ pub fn build_node(b: &mut BuildCtx, node: &PlanNode) -> Result<Box<dyn RowSource
     pgarbor_common::stack::check()?;
     match &node.kind {
         NodeKind::SeqScan(n) => b.relations.push(n.table.oid),
+        NodeKind::ForeignScan(n) => b.relations.push(n.table.oid),
         NodeKind::IndexScan(n) => b.relations.extend([n.table.oid, n.index.oid]),
         NodeKind::BitmapHeapScan(n) => b.relations.push(n.table.oid),
         NodeKind::BitmapIndexScan(n) => b.relations.push(n.index.oid),
@@ -186,6 +187,7 @@ pub fn build_node(b: &mut BuildCtx, node: &PlanNode) -> Result<Box<dyn RowSource
         NodeKind::BitmapAnd(inputs) => node_bitmap::build_bitmap_and(inputs, b),
         NodeKind::BitmapOr(inputs) => node_bitmap::build_bitmap_or(inputs, b),
         NodeKind::VirtualScan(n) => node_scan::build_virtual_scan(node, n, b),
+        NodeKind::ForeignScan(n) => crate::fdw::build_scan(n, b),
         NodeKind::ValuesScan(n) => node_scan::build_values_scan(node, n, b),
         NodeKind::FunctionScan(n) => node_func::build_function_scan(node, n, b),
         NodeKind::CteScan(n) => node_cte::build_cte_scan(node, n, b),

@@ -164,7 +164,16 @@ pub fn open_target_table(
         }
         RelKind::ForeignTable => {
             // Without the wrapper's callbacks PostgreSQL's planner cannot open the table at all.
-            return Err(pgarbor_catalog::ddl::foreign::no_access(b.env.snapshot(), rel.oid));
+            if pgarbor_catalog::ddl::foreign::table_handler(b.env.snapshot(), rel.oid).is_none() {
+                return Err(pgarbor_catalog::ddl::foreign::no_access(b.env.snapshot(), rel.oid));
+            }
+            // PG `CheckValidResultRel`: the handler has nothing to write with.
+            let verb = match kind {
+                DmlKind::Update => "update",
+                DmlKind::Delete => "delete from",
+                DmlKind::Insert | DmlKind::Copy => "insert into",
+            };
+            return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("cannot {verb} foreign table \"{}\"", rel.name)));
         }
         RelKind::Toast => {
             return Err(reject(SqlState::WRONG_OBJECT_TYPE, format!("cannot change TOAST relation \"{}\"", rel.name), None));

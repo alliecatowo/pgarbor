@@ -288,6 +288,7 @@ impl Cutter<'_, '_> {
             }
             NodeKind::Result(_)
             | NodeKind::VirtualScan(_)
+            | NodeKind::ForeignScan(_)
             | NodeKind::ValuesScan(_)
             | NodeKind::FunctionScan(_)
             | NodeKind::CteScan(_)
