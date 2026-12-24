@@ -138,3 +138,18 @@ fn set_unlogged_rewrites_the_latest_rows_under_a_transaction_snapshot() {
     execute(&mut a, "COMMIT");
     assert_eq!(rows(&mut b, "SELECT * FROM t ORDER BY id"), latest);
 }
+
+#[test]
+fn a_type_string_error_is_placed_as_the_call_is_made() {
+    let db = Database::in_memory().expect("db");
+    let mut s = session(&db, "main");
+    // At run time the offset inside the string; for a literal of the statement, the literal.
+    for (sql, position) in [
+        ("SELECT      to_regtype('syntax error ((')", 8),
+        ("SELECT      'syntax error (('::regtype", 13),
+        ("SELECT      CAST('int x' AS regtype)", 18),
+    ] {
+        let error = s.simple_query(sql).expect_err(sql);
+        assert_eq!(error.position, Some(position), "{sql}");
+    }
+}

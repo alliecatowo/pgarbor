@@ -723,12 +723,10 @@ pub fn parse_type_string(env: &dyn TypeEnv, s: &str) -> Result<TypeId> {
     if is_no_type_string(s) {
         return Err(PgError::new(SqlState::SYNTAX_ERROR, format!("invalid type name \"{s}\"")));
     }
-    // PG reports a syntax error in the type string with the string as context.
-    let tn = parse_type_name(s).map_err(|mut e| {
+    // PG reports a syntax error in the type string with the string as context, at its offset inside the
+    // string when the call is made while the statement runs.
+    let tn = parse_type_name(s).map_err(|e| {
         if e.sqlstate == SqlState::SYNTAX_ERROR && !e.message.starts_with("improper qualified name") {
-            // The offset inside the type string is not a position in the statement: the caller places the
-            // error at the string it was given (PG `setup_parser_errposition_callback`).
-            e.position = None;
             e.with_context_line(format!("invalid type name \"{s}\""))
         } else {
             e
@@ -941,8 +939,7 @@ mod tests {
         let env = builtin_env();
         let e = parse_type_string(env, "syntax error ((").expect_err("syntax error expected");
         assert_eq!(e.sqlstate, SqlState::SYNTAX_ERROR);
-        // The offset inside the string is not a statement position: the caller places the error.
-        assert_eq!(e.position, None);
+        assert_eq!(e.position, Some(8));
         assert_eq!(e.context.as_deref(), Some("invalid type name \"syntax error ((\""));
     }
 
