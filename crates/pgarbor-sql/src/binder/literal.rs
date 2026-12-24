@@ -223,7 +223,7 @@ fn string_value(b: &Binder, v: &ValueWithSpan) -> Result<String> {
                 parts
                     .into_iter()
                     .try_for_each(|body| decode_escape_bytes(body, encoding, &mut bytes))
-                    .and_then(|()| escaped_text(bytes, encoding))
+                    .and_then(|()| escaped_text(&bytes, encoding))
                     // PostgreSQL gives no position for bytes that are not text in the encoding.
                     .map_err(|e| {
                         let at = pos.filter(|_| e.sqlstate != SqlState::CHARACTER_NOT_IN_REPERTOIRE);
