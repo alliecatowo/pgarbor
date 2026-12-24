@@ -853,17 +853,20 @@ pub(super) fn schema_privileges(s: &mut pgarbor::Session, blockers: &mut Vec<Str
 /// `ALTER ... OWNER TO` of the functions, procedures and aggregates whose owner is not the bootstrap
 /// superuser. PostgreSQL states it with the routine, so a statement that calls the routine later (a CHECK
 /// constraint, say) sees the owner that the source had.
-/// `deferred` names the routines that are written after the aggregates and operators: their owner is
-/// set after them, when `after_aggregates` is true. The others have theirs set when it is false.
+/// `deferred` names the routines that are written after the aggregates and operators, and aggregates
+/// are written with them: their owner is set after them, when `after_aggregates` is true. The others
+/// have theirs set when it is false.
 pub(super) fn routine_owners(s: &mut pgarbor::Session, deferred: &std::collections::HashSet<String>, after_aggregates: bool) -> CliResult<Vec<String>> {
     let roles = role_names(s)?;
     let mut statements = Vec::new();
     for r in text_rows(s, "SELECT p.oid, n.nspname, p.proname, p.prokind, p.proowner, pg_get_function_identity_arguments(p.oid) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE p.oid >= 16384 AND n.nspname NOT IN ('pg_catalog','information_schema') AND p.prokind IN ('f','p','a') AND p.proowner <> 10 ORDER BY p.oid")? {
-        if deferred.contains(required(&r, 0)?) != after_aggregates {
+        // An aggregate is named with ALTER AGGREGATE, and written with the aggregates.
+        let aggregate = required(&r, 3)? == "a";
+        if (aggregate || deferred.contains(required(&r, 0)?)) != after_aggregates {
             continue;
         }
         let object = format!("{}({})", qualified_name(required(&r, 1)?, required(&r, 2)?)?, required(&r, 5)?);
-        let kind = if required(&r, 3)? == "p" { "PROCEDURE" } else { "FUNCTION" };
+        let kind = match required(&r, 3)? { "p" => "PROCEDURE", "a" => "AGGREGATE", _ => "FUNCTION" };
         let name = roles.get(required(&r, 4)?).ok_or_else(|| CliError::internal("routine names a missing owner"))?;
         statements.push(format!("ALTER {kind} {object} OWNER TO {};\n", quote_ident(name)?));
     }

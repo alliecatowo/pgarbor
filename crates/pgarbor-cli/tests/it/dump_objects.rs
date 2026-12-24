@@ -491,3 +491,15 @@ fn a_reload_sets_the_owner_of_a_routine_that_calls_a_user_operator_after_creatin
         &["SELECT s_power(2)", "SELECT p.proowner::regrole::text FROM pg_proc p WHERE p.proname = 's_power'"],
     );
 }
+
+/// An aggregate is owned with `ALTER AGGREGATE`, after it is created: `ALTER FUNCTION` names no aggregate.
+#[test]
+fn a_reload_sets_the_owner_of_an_aggregate_after_creating_it() {
+    reloads_alike_into(
+        "CREATE ROLE s_owner",
+        "CREATE FUNCTION s_add(int,int) RETURNS int LANGUAGE sql IMMUTABLE AS $$ SELECT $1 + $2 $$; \
+         CREATE AGGREGATE s_sum(int) (SFUNC = s_add, STYPE = int, INITCOND = '0'); \
+         ALTER AGGREGATE s_sum(int) OWNER TO s_owner",
+        &["SELECT p.proowner::regrole::text FROM pg_proc p WHERE p.proname = 's_sum'"],
+    );
+}
