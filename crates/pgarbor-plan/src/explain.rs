@@ -826,7 +826,7 @@ fn agg_key_props(st: &PlannerState<'_>, props: &mut Vec<Prop>, a: &AggregateNode
         }
     } else if !a.group_keys.is_empty() {
         let mut items: Vec<String> = Vec::with_capacity(a.group_keys.len());
-        for e in &a.group_keys {
+        for (_, e) in a.group_keys.iter().enumerate().filter(|(i, _)| !a.dependent.contains(i)) {
             items.push(render_one(st, e, sc)?);
         }
         props.push(prop_list("Group Key", items));
@@ -1968,6 +1968,7 @@ mod tests {
             aggs: Vec::new(),
             grouping_sets: None,
             rollups: Vec::new(),
+            dependent: Vec::new(),
             expected_groups: vec![1.0],
             having: None,
         };

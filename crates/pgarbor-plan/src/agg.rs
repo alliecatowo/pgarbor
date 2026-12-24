@@ -35,6 +35,7 @@
 //!   `cost::estimate_groups`).
 //! * `ordering`: `Sorted` -> the group keys; `Hashed` -> none.
 mod rollup;
+mod useless;
 
 use std::rc::Rc;
 
@@ -424,11 +425,23 @@ pub(crate) fn aggregate_paths(st: &mut PlannerState, lp: &LogicalPlan, a: &Logic
 
     // One of several keys that are always equal tells the groups apart.
     let equal = Equal::in_rows_of(&a.input);
-    let keys = group_sort_keys(&equal.distinct(&a.group_exprs), &goal.order_by);
+    let dependent = useless::dependent_keys(st, a);
+    let deciding: Vec<BoundExpr> =
+        a.group_exprs.iter().enumerate().filter(|(i, _)| !dependent.contains(i)).map(|(_, e)| e.clone()).collect();
+    let distinct = equal.distinct(&deciding);
+    let keys = group_sort_keys(&distinct, &goal.order_by);
+    // PostgreSQL drops the keys that are always equal to others from the grouping itself.
+    let dependent: Vec<usize> = if distinct.is_empty() {
+        dependent
+    } else {
+        (0..a.group_exprs.len())
+            .filter(|&i| !distinct.contains(&&a.group_exprs[i]) || a.group_exprs[..i].contains(&a.group_exprs[i]))
+            .collect()
+    };
     let wanted = if only_hashed { Vec::new() } else { keys.clone() };
     let input = crate::upper::paths(st, &a.input, goal.ordered(wanted, true))?;
     let input_rows = input.cheapest()?.rows.max(1.0);
-    let expected_groups = vec![join_size::groups(st, &a.input, &a.group_exprs, input_rows)?.0];
+    let expected_groups = vec![join_size::groups(st, &a.input, &deciding, input_rows)?.0];
     let groups = expected_groups.iter().sum::<f64>();
     let mut rows = groups;
     let mut test = 0.0;
@@ -446,6 +459,7 @@ pub(crate) fn aggregate_paths(st: &mut PlannerState, lp: &LogicalPlan, a: &Logic
         having: a.having.clone(),
         expected_groups,
         rollups: Vec::new(),
+        dependent,
     });
     // The conditions on the groups are evaluated for each.
     let tested = |cost: Cost| Cost { total: cost.total + test * cost::CPU_OPERATOR_COST * groups, ..cost };
@@ -502,6 +516,7 @@ fn grouping_set_paths(
         having: a.having.clone(),
         expected_groups: Vec::new(),
         rollups: Vec::new(),
+        dependent: Vec::new(),
     };
     let work = transitions(st, a);
     let width = f64::from(cost::output_width(&lp.out));
@@ -537,6 +552,7 @@ struct Parts {
     having: Vec<BoundExpr>,
     expected_groups: Vec<f64>,
     rollups: Vec<Rollup>,
+    dependent: Vec<usize>,
 }
 
 impl Parts {
@@ -588,6 +604,7 @@ impl Parts {
             grouping_sets: self.grouping_sets.clone(),
             expected_groups: self.expected_groups.clone(),
             rollups: self.rollups.clone(),
+            dependent: self.dependent.clone(),
             having,
         }));
         let mut node = st.new_node(kind, out);
@@ -608,6 +625,7 @@ fn plan_one_group(st: &mut PlannerState, a: &LogicalAggregate, goal: Goal) -> Re
         having: a.having.clone(),
         expected_groups: vec![1.0; a.grouping_sets.as_ref().map_or(1, Vec::len)],
         rollups: Vec::new(),
+        dependent: Vec::new(),
     };
     let having = parts.having(st)?;
     let child = crate::planner::plan_goal(st, &a.input, Goal { fraction: 0.0, ..goal.ordered(Vec::new(), false) })?;

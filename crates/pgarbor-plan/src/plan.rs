@@ -1091,6 +1091,8 @@ pub struct AggregateNode {
     pub split: AggSplit,
     /// With grouping sets over keys: how `grouping_sets` is computed, in runs of consecutive sets.
     pub rollups: Vec<Rollup>,
+    /// Positions in `group_keys` of keys that the others determine: they are not sorted by, nor printed.
+    pub dependent: Vec<usize>,
 }
 
 /// A run of grouping sets computed in one way. `Hashed` if any is hashed, else `Sorted`, is the strategy of the node.
