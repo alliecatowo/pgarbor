@@ -5,6 +5,7 @@ mod group_key_unique_index;
 mod pushdown_below_windows;
 mod set_operation_column_names;
 mod sorted_group_key_text;
+mod populate_variable_record;
 #[path = "../support/mod.rs"]
 mod support;
 mod rescanned_functions;
