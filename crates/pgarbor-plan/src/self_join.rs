@@ -3,13 +3,14 @@
 //! `SELECT * FROM t a, t b WHERE a.id = b.id` gives each row of `t` once, so `a` is left out: what read it reads `b`,
 //! and the condition that tied the two becomes `b.id IS NOT NULL`. Only tables of one inner join are paired. An
 //! `EXISTS` that asks for the same row by its key is such a join too (PG `reduce_unique_semijoins` comes first).
-use pgarbor_catalog::model::RelKind;
+use pgarbor_catalog::index_am::opclass_family;
+use pgarbor_catalog::model::{IndexKey, RelKind};
 use pgarbor_common::{Oid, Result};
 use pgarbor_sql::binder::rule_walk::{walk_expr, walk_from, walk_range, walk_select};
 use pgarbor_sql::ir::{BoolOp, BoundExpr, BoundSelect, ExprKind, FromItem, JoinKind, NullTest, RangeKind};
 
 use crate::context::PlannerState;
-use crate::join::collations_agree;
+use crate::join::{collations_agree, equality_families};
 use crate::pull_up::put;
 use crate::pushdown::{expr_relids, is_strict_for_rels, is_volatile};
 use crate::semijoin::{conjunction, ranges_of, PulledUp};
@@ -108,8 +109,8 @@ fn equality(q: &BoundExpr) -> Option<(&BoundExpr, &BoundExpr)> {
     }
 }
 
-/// The constants the conditions compare the columns of `rt` with, and the collation each is compared under.
-fn constants(quals: &[BoundExpr], rt: u32) -> Vec<(i16, Oid, &BoundExpr)> {
+/// The constants the conditions compare the columns of `rt` with, and the collation and operator of each comparison.
+fn constants(quals: &[BoundExpr], rt: u32) -> Vec<(i16, Oid, &BoundExpr, Oid)> {
     let constant = |e: &BoundExpr| expr_relids(e).is_empty() && !is_volatile(e) && !e.contains_sublink();
     quals
         .iter()
@@ -117,8 +118,8 @@ fn constants(quals: &[BoundExpr], rt: u32) -> Vec<(i16, Oid, &BoundExpr)> {
             let (a, b) = equality(q)?;
             let ExprKind::Op(o) = &q.kind else { return None };
             match (column_of(a, rt), column_of(b, rt)) {
-                (Some(n), _) if constant(b) => Some((n, o.op.collation, b)),
-                (_, Some(n)) if constant(a) => Some((n, o.op.collation, a)),
+                (Some(n), _) if constant(b) => Some((n, o.op.collation, b, o.op.op)),
+                (_, Some(n)) if constant(a) => Some((n, o.op.collation, a, o.op.op)),
                 _ => None,
             }
         })
@@ -155,34 +156,36 @@ fn is_same_row(st: &PlannerState, sel: &BoundSelect, a: u32, b: u32, quals: &[Bo
     if oid < pgarbor_common::FIRST_NORMAL_OID || !plain || !only && !snapshot.inheritance_children(oid).is_empty() {
         return Ok(false);
     }
-    let joined: Vec<(i16, Oid)> = quals
+    let joined: Vec<(i16, Oid, Oid)> = quals
         .iter()
         .filter_map(|q| {
             let (l, r) = equality(q)?;
             let same = |l, r| column_of(l, a).filter(|n| column_of(r, b) == Some(*n));
             let ExprKind::Op(o) = &q.kind else { return None };
-            same(l, r).or_else(|| same(r, l)).map(|n| (n, o.op.collation))
+            same(l, r).or_else(|| same(r, l)).map(|n| (n, o.op.collation, o.op.op))
         })
         .collect();
     if joined.is_empty() {
         return Ok(false);
     }
     let (of_a, of_b) = (constants(quals, a), constants(quals, b));
-    // PG takes the first index that shows one row of `b`, and then asks `a` for the constants that index needed.
+    // PG takes the first index that shows one row of `b`, and then asks `a` for the constants that index needed. An
+    // index shows nothing about an equality of another operator family than its key's (`relation_has_unique_index_for`).
+    let agrees = |k: &IndexKey, collation: Oid, op: Oid| {
+        collations_agree(st, k.collation, collation) && opclass_family(st.ctx.env, k.opclass).is_some_and(|f| equality_families(st, op).contains(&f))
+    };
+    let equated = |k: &IndexKey, n: i16| joined.iter().any(|j| j.0 == n && agrees(k, j.1, j.2));
     let indexes = snapshot.indexes_of(oid);
     let proof = indexes.iter().find(|i| {
         let keys = i.key_columns();
         i.unique && i.valid && i.immediate && i.predicate.is_none() && !keys.is_empty()
-            && keys.iter().all(|k| {
-                let agrees = |c| collations_agree(st, k.collation, c);
-                k.column.is_some_and(|n| joined.iter().any(|j| j.0 == n && agrees(j.1)) || of_b.iter().any(|c| c.0 == n && agrees(c.1)))
-            })
+            && keys.iter().all(|k| k.column.is_some_and(|n| equated(k, n) || of_b.iter().any(|c| c.0 == n && agrees(k, c.1, c.3))))
     });
     let unique = proof.is_some_and(|i| {
-        // A key that the join equates under the index's collation needs nothing from `a`. Any other key is proved by a
-        // constant on `b`, and `a` must then have the same constant under the same collation.
-        i.key_columns().iter().filter_map(|k| k.column.map(|n| (n, k.collation))).filter(|(n, kc)| !joined.iter().any(|j| j.0 == *n && collations_agree(st, *kc, j.1))).all(|(n, _)| {
-            of_b.iter().filter(|c| c.0 == n).all(|(_, c, v)| of_a.iter().any(|(m, d, w)| *m == n && c == d && w.kind == v.kind))
+        // A key that the join equates as the index does needs nothing from `a`. Any other key is proved by a constant on
+        // `b`, and `a` must then have the same constant under the same comparison.
+        i.key_columns().iter().filter_map(|k| k.column.map(|n| (k, n))).filter(|(k, n)| !equated(k, *n)).all(|(_, n)| {
+            of_b.iter().filter(|c| c.0 == n).all(|(_, c, v, o)| of_a.iter().any(|(m, d, w, p)| *m == n && c == d && o == p && w.kind == v.kind))
         })
     });
     if !unique {

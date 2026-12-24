@@ -70,3 +70,35 @@ fn a_filter_on_grouping_in_a_plain_group_by_is_applied_above_the_aggregate() {
     execute(&mut s, "CREATE TABLE gt (a int, b int); INSERT INTO gt VALUES (1, 1), (1, 2), (2, 3)");
     assert_eq!(seen(&mut s, "SELECT * FROM (SELECT a, GROUPING(a) AS g FROM gt GROUP BY a) s WHERE g = 0 ORDER BY a"), "1|0; 2|0");
 }
+
+#[test]
+fn self_join_keeps_rows_that_a_unique_index_tells_apart_by_another_equality() {
+    let db = pgarbor::Database::in_memory().expect("create");
+    let mut s = db.session("main", pgarbor::SessionOptions::default()).expect("session");
+    let mut run = |sql: &str| s.simple_query(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    for (name, body) in [
+        ("s_lt", "$1 < $2 or ($1 = $2 and scale($1) < scale($2))"),
+        ("s_le", "$1 < $2 or ($1 = $2 and scale($1) <= scale($2))"),
+        ("s_eq", "$1 = $2 and scale($1) = scale($2)"),
+        ("s_ge", "$1 > $2 or ($1 = $2 and scale($1) >= scale($2))"),
+        ("s_gt", "$1 > $2 or ($1 = $2 and scale($1) > scale($2))"),
+    ] {
+        run(&format!("CREATE FUNCTION {name}(numeric, numeric) RETURNS bool LANGUAGE sql IMMUTABLE AS 'select {body}'"));
+    }
+    run("CREATE FUNCTION s_cmp(numeric, numeric) RETURNS int LANGUAGE sql IMMUTABLE AS 'select case when $1 < $2 then -1 when $1 > $2 then 1 else sign(scale($1) - scale($2))::int end'");
+    for (op, name) in [("<<<", "s_lt"), ("<<=", "s_le"), ("===", "s_eq"), (">>=", "s_ge"), (">>>", "s_gt")] {
+        run(&format!("CREATE OPERATOR {op} (leftarg = numeric, rightarg = numeric, function = {name})"));
+    }
+    run("CREATE OPERATOR CLASS s_ops FOR TYPE numeric USING btree AS OPERATOR 1 <<<, OPERATOR 2 <<=, OPERATOR 3 ===, OPERATOR 4 >>=, OPERATOR 5 >>>, FUNCTION 1 s_cmp(numeric, numeric)");
+    run("CREATE TABLE r (y numeric NOT NULL)");
+    run("CREATE UNIQUE INDEX ON r (y s_ops)");
+    run("INSERT INTO r VALUES (1.0), (1.00)");
+    // `=` matches both rows with both.
+    for (sql, want) in [
+        ("SELECT count(*) FROM r a, r b WHERE a.y = b.y", "4"),
+        ("SELECT count(*) FROM r a WHERE EXISTS (SELECT 1 FROM r b WHERE b.y = a.y AND b.y::text = '1.00')", "2"),
+    ] {
+        let out = format!("{:?}", run(sql));
+        assert!(out.contains(&format!("Int8({want})")), "{sql}: {out}");
+    }
+}
