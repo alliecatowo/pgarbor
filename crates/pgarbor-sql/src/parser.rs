@@ -5079,6 +5079,10 @@ fn misplaced_key_enforced(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()>
             Some("PRIMARY") if word(k + 1).as_deref() == Some("KEY") => k + 2,
             _ => continue,
         };
+        // `t.unique enforced` is a column and its alias.
+        if k > 0 && (matches!(toks[sig[k - 1]].token, Token::Period) || word(k - 1).as_deref() == Some("AS")) {
+            continue;
+        }
         let (what, at) = match word(key_end).as_deref() {
             Some("ENFORCED") => ("ENFORCED", key_end),
             Some("NOT") if word(key_end + 1).as_deref() == Some("ENFORCED") => ("NOT ENFORCED", key_end),
@@ -5107,8 +5111,16 @@ fn not_valid_last(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     // Each (start, end) pair in significant tokens: `NOT VALID` at start, the action's end token at end.
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
     let mut k = 0;
+    // Constraint attributes stand outside every parenthesis; `NOT valid` inside one is an expression.
+    let mut level = 0i32;
     while k + 2 < sig.len() {
-        if word(k).as_deref() == Some("NOT") && word(k + 1).as_deref() == Some("VALID") && attribute_after(k + 2) {
+        match toks[sig[k]].token {
+            Token::LParen => level += 1,
+            Token::RParen => level -= 1,
+            _ => {}
+        }
+        let not_valid = word(k).as_deref() == Some("NOT") && word(k + 1).as_deref() == Some("VALID");
+        if level == 0 && not_valid && attribute_after(k + 2) {
             let mut depth = 0i32;
             let mut end = k + 2;
             while end < sig.len() {
