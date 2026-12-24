@@ -748,18 +748,15 @@ impl Txn {
                 xids = Some(in_flight);
                 Ok(snapshot)
             };
-            let keeps = !self.isolation.uses_statement_snapshot();
-            if keeps {
-                self.engine.storage_changes.add_reader(self.id, CommitSeq(0));
-            }
+            // A statement's snapshot counts too: the statement may export it, and whoever imports it has to
+            // know what changed since it was taken.
+            self.engine.storage_changes.add_reader(self.id, CommitSeq(0));
             let snapshot = if self.isolation == IsolationLevel::Serializable {
                 self.engine.ssi().begin(self, &mut take)?
             } else {
                 take()?
             };
-            if keeps {
-                self.engine.storage_changes.add_reader(self.id, snapshot.commit_seq);
-            }
+            self.engine.storage_changes.add_reader(self.id, snapshot.commit_seq);
             self.snapshot = Some(snapshot);
             self.publish_snapshot();
             self.xid_snapshot = xids;

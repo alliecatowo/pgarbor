@@ -46,6 +46,8 @@ impl PartialEq for Change {
 struct Inner {
     /// Transactions with a snapshot of their own, by id, and when it was taken (0: about to be).
     readers: HashMap<TxnId, CommitSeq>,
+    /// Snapshots that outlive the statement that took them (exported or imported ones).
+    kept: HashMap<TxnId, CommitSeq>,
     changes: HashMap<(BranchId, Oid, RelId), Change>,
 }
 
@@ -66,16 +68,17 @@ impl StorageChanges {
     /// Transaction `txn` has to know the changes after `taken` until it ends.
     pub(crate) fn keep_since(&self, txn: TxnId, taken: CommitSeq) {
         let mut inner = self.inner();
-        let kept = inner.readers.entry(txn).or_insert(taken);
+        let kept = inner.kept.entry(txn).or_insert(taken);
         *kept = (*kept).min(taken);
     }
 
     pub(crate) fn remove_reader(&self, txn: TxnId) {
         let mut inner = self.inner();
-        if inner.readers.remove(&txn).is_none() {
+        let (read, kept) = (inner.readers.remove(&txn), inner.kept.remove(&txn));
+        if read.is_none() && kept.is_none() {
             return;
         }
-        match inner.readers.values().min().copied() {
+        match inner.readers.values().chain(inner.kept.values()).min().copied() {
             None => inner.changes.clear(),
             Some(oldest) => inner.changes.retain(|_, change| change.at > oldest),
         }
@@ -92,7 +95,7 @@ impl StorageChanges {
         head: impl FnOnce() -> Option<(TreeSnapshot, Option<TreeSnapshot>)>,
     ) {
         let mut inner = self.inner();
-        if inner.readers.is_empty() {
+        if inner.readers.is_empty() && inner.kept.is_empty() {
             return;
         }
         let head = changes.iter().any(|c| c.2 == StorageChange::Frozen).then(head).flatten();
