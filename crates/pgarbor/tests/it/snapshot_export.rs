@@ -103,12 +103,15 @@ fn a_wait_for_a_safe_snapshot_names_its_blockers() {
              pg_isolation_test_session_is_blocked({waiting}, '{{}}')"
         );
         let start = Instant::now();
-        while rows(&mut watcher, &blocked) != [[Datum::Bool(true), Datum::Bool(true)]] {
-            assert!(start.elapsed() < Duration::from_secs(20), "the reader never waited");
+        let mut shown = false;
+        while !shown && start.elapsed() < Duration::from_secs(20) {
+            shown = rows(&mut watcher, &blocked) == [[Datum::Bool(true), Datum::Bool(true)]];
             std::thread::sleep(Duration::from_millis(5));
         }
+        // Before any assertion: the scope joins the reader, which waits for this transaction.
         execute(&mut writer, "COMMIT");
         reader.join().expect("reader");
+        assert!(shown, "the reader never waited");
         assert_eq!(rows(&mut watcher, &blocked), [[Datum::Bool(false), Datum::Bool(false)]]);
     });
 }
