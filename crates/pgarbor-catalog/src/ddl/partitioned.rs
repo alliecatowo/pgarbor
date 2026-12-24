@@ -718,11 +718,11 @@ mod tests {
             or_replace: false,
             materialized: false,
             access_method: None,
-            tablespace: None,
             populated: true,
             check_option: None,
             if_not_exists: false,
             options: Vec::new(),
+            tablespace: None,
         };
         let (_, env) = testing::run(&mut kv, &env, |t| {
             t.create_table(&table("par", RelKind::PartitionedTable))?;

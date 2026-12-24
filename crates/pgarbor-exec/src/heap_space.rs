@@ -142,11 +142,11 @@ struct DeadRow {
     entries: u64,
     /// TOAST chunks of dead versions, and the bytes they and their line pointers take.
     chunks: u64,
+    chunk_bytes: u64,
     /// Index entries of versions that VACUUM left behind on a page the row has since moved off, and
     /// that page. Their line pointers are all that is left there.
     left: u64,
     left_page: u64,
-    chunk_bytes: u64,
 }
 
 /// Bytes a row of a TOAST table takes on its page.
@@ -170,9 +170,9 @@ impl DeadRow {
             stubs: n.next()?,
             entries: n.next()?,
             chunks: n.next()?,
+            chunk_bytes: 0,
             left: 0,
             left_page: 0,
-            chunk_bytes: 0,
         };
         // Records of older files end here or after one of the two later additions.
         let rest = n.0.iter().filter(|&&byte| byte & 0x80 == 0).count();
@@ -486,9 +486,6 @@ pub(crate) struct Survey {
     later: Vec<Later>,
     /// Pages with a dead tuple or line pointer an index references.
     referenced: Vec<bool>,
-    /// Rows whose dead version needs an index entry only because the row moved off its page, and
-    /// that page, in row id order.
-    moved: Vec<(u64, u32)>,
     /// Rows with a lower id were on all-visible pages after the last VACUUM
     /// (`RelationStats::visible_below`), and the pages that changed since.
     visible_below: u64,
@@ -499,6 +496,9 @@ pub(crate) struct Survey {
     recent: Vec<bool>,
     /// The first row one of those transactions inserted: VACUUM marks no page all-visible that has it or a later one.
     fresh_from: Option<u64>,
+    /// Rows whose dead version needs an index entry only because the row moved off its page, and
+    /// that page, in row id order.
+    moved: Vec<(u64, u32)>,
     /// Pages of the live rows ([`SpaceMap::runs`]). A run also starts after each row in `later`.
     runs: Vec<(u64, u32)>,
     after_gap: bool,
@@ -554,12 +554,12 @@ impl Survey {
             },
             later: Vec::new(),
             referenced: Vec::new(),
-            moved: Vec::new(),
             visible_below,
             changed: Vec::new(),
             recent_from,
             recent: Vec::new(),
             fresh_from: None,
+            moved: Vec::new(),
             runs: Vec::new(),
             after_gap: false,
             last_live: None,
@@ -751,12 +751,12 @@ impl Survey {
             last_live: self.last_live,
             runs,
             referenced: self.referenced,
-            moved: self.moved,
             visible_below: self.visible_below,
             changed: self.changed,
             recent_from: self.recent_from,
             recent: self.recent,
             fresh_from: self.fresh_from,
+            moved: self.moved,
             compact: self.is_compact.then(|| self.compact.pages()),
             compact_pages: self.compact.pages(),
             horizon: self.last_rowid.saturating_add(1),
@@ -885,12 +885,12 @@ pub(crate) struct HeapSpace {
     last_live: Option<u32>,
     runs: Vec<(u64, u32)>,
     referenced: Vec<bool>,
-    moved: Vec<(u64, u32)>,
     visible_below: u64,
     changed: Vec<bool>,
     recent_from: u64,
     recent: Vec<bool>,
     fresh_from: Option<u64>,
+    moved: Vec<(u64, u32)>,
     /// First row id no row of the table has had.
     pub horizon: u64,
     toast: ToastSpace,

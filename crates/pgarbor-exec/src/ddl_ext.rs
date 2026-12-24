@@ -100,19 +100,6 @@ pub fn exec_ext(cx: &mut ExecContext, stmt: &ExtDdl) -> Result<ExecResult> {
     Ok(ExecResult::command(tag))
 }
 
-/// Call the user-defined validator for the options of a CREATE or ALTER, then store the row with exactly those.
-/// The validator may run statements: if one of them wrote the row to alter, the statement fails.
-fn store_validated(cx: &mut ExecContext, change: ForeignChange) -> Result<DdlOutcome> {
-    let view = cx.txn.open_read_view();
-    if let Some(check) = &change.check {
-        crate::plfunc::validate_options(cx, check)?;
-    }
-    if change.replaced_key().is_some_and(|key| view.is_some_and(|view| view.written(&key))) {
-        return Err(PgError::new(SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE, "attempted to update invisible tuple"));
-    }
-    Ok(run_ddl(cx, |ddl| ddl.store_foreign(change))?.1)
-}
-
 /// The command a subscription statement is named by when it cannot run inside a transaction block
 /// or a function: it would have to make or drop a slot at the publisher.
 pub fn subscription_outside_block(env: &CatalogEnv, stmt: &ExtDdl) -> Option<&'static str> {
@@ -125,6 +112,19 @@ pub fn subscription_outside_block(env: &CatalogEnv, stmt: &ExtDdl) -> Option<&'s
         ExtDdl::DropSubscription { name, .. } => outside_block_only(env.snapshot(), env.database(), name, None),
         _ => None,
     }
+}
+
+/// Call the user-defined validator for the options of a CREATE or ALTER, then store the row with exactly those.
+/// The validator may run statements: if one of them wrote the row to alter, the statement fails.
+fn store_validated(cx: &mut ExecContext, change: ForeignChange) -> Result<DdlOutcome> {
+    let view = cx.txn.open_read_view();
+    if let Some(check) = &change.check {
+        crate::plfunc::validate_options(cx, check)?;
+    }
+    if change.replaced_key().is_some_and(|key| view.is_some_and(|view| view.written(&key))) {
+        return Err(PgError::new(SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE, "attempted to update invisible tuple"));
+    }
+    Ok(run_ddl(cx, |ddl| ddl.store_foreign(change))?.1)
 }
 
 /// Call the user-defined option validator for the options of a new foreign table and of its columns. A failure

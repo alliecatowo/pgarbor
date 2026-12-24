@@ -273,15 +273,6 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
     if mode != 0 {
         perm::require_columns(&b.cx.se, oid, mode, &columns, as_user)?;
     }
-    if n.op == ModifyOp::Insert {
-        perm::require_scan_select(&b.cx.se, &n.target.table)?;
-    } else if b.cx.se.env.snapshot().relation(oid).is_some_and(|r| r.kind == pgarbor_catalog::model::RelKind::View) {
-    let read = &n.target.table.select_cols;
-    if !read.is_empty() {
-        let whole = read.iter().any(|a| *a <= 0);
-        perm::require_relation_privilege_as(&b.cx.se, oid, acl_mode::SELECT, if whole { &[] } else { read }, as_user)?;
-        }
-    }
     check_publications(&b.cx.se, n)?;
     if let Some(spec) = &n.insert {
         if let Some(conflict) = &spec.on_conflict {

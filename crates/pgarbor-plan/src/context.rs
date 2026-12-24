@@ -187,7 +187,6 @@ pub struct PlannerState<'a> {
     pub view_access: Vec<crate::plan::ViewAccess>,
     /// See `Plan::depends_on_role`.
     pub depends_on_role: bool,
-    /// Relations the plan reads (for `PlanDeps`).
     pub dep_relations: Vec<Oid>,
     pub dep_types: Vec<Oid>,
     pub dep_functions: Vec<Oid>,
@@ -261,8 +260,8 @@ impl<'a> PlannerState<'a> {
             cte_scopes: Vec::new(),
             level_cte_scopes: Vec::new(),
             partitioned: Vec::new(),
-            unscanned: Vec::new(),
             view_access: Vec::new(),
+            unscanned: Vec::new(),
             depends_on_role: false,
             dep_relations: Vec::new(),
             dep_types: Vec::new(),
