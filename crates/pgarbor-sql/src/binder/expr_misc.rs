@@ -602,14 +602,10 @@ pub fn bind_collation_for(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<Bound
         }
         _ => TypeEnv::type_info(b.env, arg_ty.oid).map_or(0, |ty| ty.collation),
     };
-    if collation == 0 {
-        return Ok(BoundExpr::null(TypeId::TEXT));
-    }
-    let name = b
-        .env
-        .format_collation(collation)
-        .ok_or_else(|| PgError::internal(format!("cache lookup failed for collation {collation}")))?;
-    Ok(BoundExpr::constant(Datum::Text(name), TypeId::TEXT))
+    // Kept as a call that reads its input collation at run time, as PG does (the deparser shows it).
+    let mut call = collation_for_call(arg.expr);
+    call.input_collation = collation;
+    Ok(BoundExpr::new(ExprKind::FuncCall(Box::new(call)), TypeId::TEXT))
 }
 
 /// `Expr::Interval`.

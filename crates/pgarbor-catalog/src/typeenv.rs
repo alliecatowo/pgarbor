@@ -928,6 +928,9 @@ impl TypeEnv for CatalogEnv {
     fn database_text(&self) -> DatabaseText {
         self.collations.database_text(|| self.read_database_text())
     }
+    fn collation_name(&self, oid: Oid) -> Option<String> {
+        self.format_collation(oid)
+    }
     fn collation_ctype(&self, oid: Oid) -> Ctype {
         let info = self.collation_info(oid);
         info.map_or(Ctype::Unicode, |c| provider_ctype(c.provider, c.locale.as_deref(), c.ctype.as_deref()))
