@@ -369,6 +369,7 @@ pub fn type_default_of(snap: &pgarbor_catalog::CatalogSnapshot, ty: Oid) -> Opti
             depends_on: Vec::new(),
             casts: Default::default(),
             xml_names: Default::default(),
+            shapes: Default::default(),
             null_const: false,
         }),
         _ => None,

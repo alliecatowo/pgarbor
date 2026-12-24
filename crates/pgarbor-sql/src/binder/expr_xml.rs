@@ -146,7 +146,7 @@ pub(super) fn bind_table(b: &mut Binder, f: &Function) -> Result<(BoundExpr, Vec
         let not_null = letters.contains('n');
         columns.push(XmlColumn { name: name.to_string(), ty, ordinality, not_null, has_path, has_default });
     }
-    let range = columns.iter().map(|c| RangeColumn { name: c.name.clone(), ty: c.ty, dropped: false }).collect();
+    let range = columns.iter().map(|c| RangeColumn { name: c.name.clone(), ty: c.ty, dropped: false, mark: Default::default() }).collect();
     let node = XmlExpr { op: XmlOp::Table { namespaces, columns }, args: bound };
     Ok((BoundExpr::new(ExprKind::Xml(Box::new(node)), TypeId::RECORD), range))
 }

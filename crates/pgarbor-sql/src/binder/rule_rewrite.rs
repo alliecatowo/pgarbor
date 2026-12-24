@@ -717,7 +717,7 @@ impl Source {
             let name = super::scope::system_name(attnum).unwrap_or_default().to_string();
             sel.target_list.push(output(expr, name.clone()));
             query.output.push(OutputColumn { name: name.clone(), ty, origin: None });
-            self.entry.columns.push(RangeColumn { name, ty, dropped: false });
+            self.entry.columns.push(RangeColumn { name, ty, dropped: false, mark: Default::default() });
             self.system.push(attnum);
         }
         Ok(())
@@ -882,7 +882,7 @@ impl Source {
             .iter()
             .map(|t| OutputColumn { name: t.name.clone(), ty: t.expr.ty, origin: None })
             .collect();
-        let columns = output.iter().map(|c| RangeColumn { name: c.name.clone(), ty: c.ty, dropped: false }).collect();
+        let columns = output.iter().map(|c| RangeColumn { name: c.name.clone(), ty: c.ty, dropped: false, mark: Default::default() }).collect();
         // The statement's WITH list goes with the rows it produces: references from `sel` keep their
         // level, and the action that reads the rows runs each CTE once.
         let mut rows = query_of(QueryBody::Select(Box::new(sel)), output);
@@ -1036,7 +1036,7 @@ fn insert_rows(ins: &BoundInsert, sel: &mut BoundSelect) -> Result<()> {
         let columns = query
             .output
             .iter()
-            .map(|c| RangeColumn { name: c.name.clone(), ty: c.ty, dropped: false })
+            .map(|c| RangeColumn { name: c.name.clone(), ty: c.ty, dropped: false, mark: Default::default() })
             .collect();
         sel.range_table.push(RangeEntry {
             kind: RangeKind::Subquery { query: Box::new(query) },
@@ -1175,7 +1175,7 @@ fn as_query_source(ins: &mut BoundInsert) -> Result<()> {
             for (n, (ty, a)) in (1i16..).zip(types.iter().zip(&ins.columns)) {
                 let name = ins.target.column(*a).map_or_else(String::new, |c| c.name.clone());
                 sel.target_list.push(output(BoundExpr::column(0, 1, n, *ty), name.clone()));
-                columns.push(RangeColumn { name, ty: *ty, dropped: false });
+                columns.push(RangeColumn { name, ty: *ty, dropped: false, mark: Default::default() });
             }
             let output = types.iter().map(|t| OutputColumn { name: "column".into(), ty: *t, origin: None }).collect();
             let values = query_of(QueryBody::Values(BoundValues { types, rows }), output);

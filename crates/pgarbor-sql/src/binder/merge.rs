@@ -210,7 +210,7 @@ fn bind_merge_in_scope(b: &mut Binder, m: &Merge) -> Result<BoundMerge> {
     let join_condition = bind_boolean(b, &m.on, ExprCtx::join_on(), "JOIN/ON")?;
 
     // RETURNING with `merge_action()`.
-    let action_rt = add_pseudo_entry(b, "*MERGE ACTION*", vec![RangeColumn { name: "merge_action".into(), ty: TypeId::TEXT, dropped: false }])?;
+    let action_rt = add_pseudo_entry(b, "*MERGE ACTION*", vec![RangeColumn { name: "merge_action".into(), ty: TypeId::TEXT, dropped: false, mark: Default::default() }])?;
     let returning = match &m.output {
         Some(OutputClause::Returning { select_items, .. }) => {
             let level = b.scopes.len().saturating_sub(1);

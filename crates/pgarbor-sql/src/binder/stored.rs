@@ -172,7 +172,7 @@ fn with_relation_scope<T>(b: &mut Binder, rel_oid: Oid, f: impl FnOnce(&mut Bind
 /// The range entry kind and columns of a stored relation.
 fn relation_range(rel: &Relation) -> (RangeKind, Vec<RangeColumn>) {
     let columns =
-        rel.columns.iter().map(|c| RangeColumn { name: c.name.clone(), ty: c.type_id, dropped: c.dropped }).collect();
+        rel.columns.iter().map(|c| RangeColumn { name: c.name.clone(), ty: c.type_id, dropped: c.dropped, mark: Default::default() }).collect();
     let kind = RangeKind::Relation {
         oid: rel.oid,
         schema: String::new(),
@@ -228,7 +228,7 @@ pub fn table_expr_scope(b: &mut Binder, table_name: &str, columns: &[(String, Ty
 pub fn table_expr_scope_in(b: &mut Binder, schema: Option<&str>, table_name: &str, columns: &[(String, TypeId)]) -> Result<()> {
     let cols: Vec<RangeColumn> = columns
         .iter()
-        .map(|(name, ty)| RangeColumn { name: name.clone(), ty: *ty, dropped: ty.oid == 0 })
+        .map(|(name, ty)| RangeColumn { name: name.clone(), ty: *ty, dropped: ty.oid == 0, mark: Default::default() })
         .collect();
     let kind = RangeKind::Relation {
         oid: 0,
@@ -332,7 +332,7 @@ pub(crate) fn store_expr_as(
         }
         true
     });
-    Ok(StoredExpr { sql, bound: None, depends_on, casts, xml_names: xml_name_record(&xml)?, null_const: false })
+    Ok(StoredExpr { sql, bound: None, depends_on, casts, xml_names: xml_name_record(&xml)?, shapes: Vec::new(), null_const: false })
 }
 
 /// Add the conversions `plan` makes that a later CREATE or DROP CAST could change: those without a

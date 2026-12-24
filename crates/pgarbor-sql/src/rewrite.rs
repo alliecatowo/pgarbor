@@ -88,7 +88,7 @@ impl ExprRewriter for SqlExprRewriter {
 
     fn rewrite_query(&self, owner: Oid, expr: &StoredExpr, old: &CatalogEnv, new: &CatalogEnv) -> Result<StoredExpr> {
         let (sql, _) = reprint(owner, expr, old, new, false)?;
-        Ok(StoredExpr { sql, bound: None, ..expr.clone() })
+        Ok(StoredExpr { sql, bound: None, shapes: new.shapes_of_reprinted(&expr.shapes), ..expr.clone() })
     }
 
     fn rewrite_routine_body(
@@ -230,7 +230,7 @@ pub fn rewrite_stored_expr(expr: &StoredExpr, change: &NameChange, env: &Catalog
     } else {
         rewrite_expression(&expr.sql, change, env, &expr.depends_on)?
     };
-    Ok(StoredExpr { sql, bound: None, depends_on: expr.depends_on.clone(), casts: expr.casts.clone(), xml_names: expr.xml_names.clone(), null_const: expr.null_const })
+    Ok(StoredExpr { sql, bound: None, depends_on: expr.depends_on.clone(), casts: expr.casts.clone(), xml_names: expr.xml_names.clone(), shapes: expr.shapes.clone(), null_const: expr.null_const })
 }
 
 // ---------------------------------------------------------------------------------------------
