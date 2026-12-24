@@ -12,6 +12,8 @@ Supersedes more of pgarbor-catalog-07-statistics-fail-closed: `pg_stat_database`
 - A checkpoint is what `CHECKPOINT` asks for; it writes nothing, as commits are durable already.
 - There is no background writer, archiver, SLRU, recovery, temporary file or I/O timing: those numbers are
   what PostgreSQL shows when nothing happened.
+- Sessions that share a thread keep their own counts: `SessionShared::io` holds what no statistics took yet, and
+  `iocounts::give_back` returns it to the thread when the session runs again.
 - Work of parallel workers' threads is not counted.
 - Counts of a prepared transaction are kept until it is committed or rolled back, not across a restart.
 - `pg_stat_recovery_prefetch` shows one row of zeros. `pg_wait_events` lists PostgreSQL's events.

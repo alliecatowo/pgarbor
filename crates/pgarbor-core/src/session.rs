@@ -216,7 +216,7 @@ pub struct SessionShared {
     /// What other sessions can wait for (`Txn::wait_for_lockers`, `Txn::wait_for_older_snapshots`).
     pub running: Mutex<Option<Running>>,
     /// File work of this session that no statistics have taken over yet.
-    io: Mutex<pgarbor_common::iocounts::IoCounts>,
+    pub io: Mutex<pgarbor_common::iocounts::IoCounts>,
 }
 
 /// The transaction a session is in.
