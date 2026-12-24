@@ -446,6 +446,13 @@ impl CatalogEnv {
     /// User type named `name` among the recorded dependencies (or the element of a recorded array).
     pub(crate) fn stored_type(&self, name: &str) -> Result<Option<Oid>> {
         let Some(mut deps) = self.stored_deps(ObjClass::Type) else { return Ok(None) };
+        // A whole row prints its relation's row type, or the composite a function it calls returns.
+        for relid in self.stored_deps(ObjClass::Relation).unwrap_or_default() {
+            deps.extend(self.snapshot().relation(relid).map(|r| r.rowtype).filter(|t| *t != 0));
+        }
+        for proc in self.stored_deps(ObjClass::Proc).unwrap_or_default() {
+            deps.extend(self.snapshot().function(proc).map(|f| f.ret));
+        }
         let elements: Vec<Oid> = deps
             .iter()
             .filter_map(|oid| pgarbor_types::registry::element_type_of(self, *oid))

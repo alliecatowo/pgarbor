@@ -765,7 +765,7 @@ fn visit_deps(env: &pgarbor_catalog::CatalogEnv, e: &BoundExpr, table: Option<Oi
     }
     // User types of any non-column node (casts, constants, arrays, enum/domain/composite results).
     // Column types are already owned by the table's own column entry, so columns add no edge here.
-    if !matches!(e.kind, ExprKind::Column(_)) && user(e.ty.oid) {
+    if crate::deparse::query::records_result_type(&e.kind) && user(e.ty.oid) {
         push_dep(out, ObjectAddress::type_(e.ty.oid));
     }
     let mut failure = None;

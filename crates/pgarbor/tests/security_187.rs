@@ -41,6 +41,30 @@ fn composite_type_is_not_altered_under_a_stored_expression() {
     check(&mut s, &[("ALTER TYPE e ALTER ATTRIBUTE x TYPE bigint", ""), ("ALTER TABLE tt ALTER COLUMN x TYPE bigint", "")]);
 }
 
+/// A variable or a function's result gives a view no dependency on the row type, as in 18.7.
+#[test]
+fn a_view_of_whole_rows_does_not_block_its_table() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE a(i int, j varchar(10)); INSERT INTO a VALUES (1, 'x')");
+    execute(&mut s, "CREATE VIEW va AS SELECT count(a.*) AS n FROM a; CREATE VIEW vj AS SELECT to_jsonb(a) AS d FROM a");
+    execute(&mut s, "CREATE VIEW vr AS SELECT a AS r FROM a; CREATE MATERIALIZED VIEW m AS SELECT a::text AS d FROM a");
+    check(
+        &mut s,
+        &[
+            ("ALTER TABLE a ADD COLUMN k int DEFAULT 1", ""),
+            ("ALTER TABLE a ALTER COLUMN j TYPE varchar(20)", ""),
+            ("ALTER TABLE a RENAME TO b", ""),
+        ],
+    );
+    check(&mut s, &[("SELECT n FROM va", "1"), ("SELECT r::text FROM vr", "(1,x,1)")]);
+    // Columns of a function that returns a composite type are attributes of it.
+    execute(&mut s, "CREATE TYPE t AS (i int, j int); CREATE FUNCTION f() RETURNS t LANGUAGE sql AS 'SELECT 1, 2'");
+    execute(&mut s, "CREATE VIEW w AS SELECT * FROM f(); CREATE VIEW w1 AS SELECT (f()).i AS i");
+    let used = "0A000 cannot alter type of a column used by a view or rule";
+    check(&mut s, &[("ALTER TYPE t ALTER ATTRIBUTE j TYPE bigint", used)]);
+}
+
 /// CVE-2026-16237: `ON CONFLICT DO UPDATE` through a view does not touch a row the view hides.
 #[test]
 fn on_conflict_through_a_view_needs_a_visible_row() {
