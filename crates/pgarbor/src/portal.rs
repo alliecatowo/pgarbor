@@ -43,7 +43,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
-use pgarbor_catalog::{CatalogEnv, CatalogVersion};
+use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_exec::error::is_catalog_retry;
 use pgarbor_exec::{open_plan, PlanStream, Row};
@@ -91,13 +91,8 @@ pub struct Portal {
     /// Number of savepoints open when the portal was bound.
     pub(crate) depth: usize,
     /// The tree parsed at Parse (the lexing settings may differ by the time of Execute), run by a statement
-    /// without a plan and bound again when the catalog changes before the first Execute. `None` for an empty
-    /// query.
+    /// without a plan. `None` for an empty query.
     pub(crate) raw: Option<RawStatement>,
-    /// The statement is the query of a SQL PREPARE, which `raw` holds whole.
-    pub(crate) from_sql: bool,
-    /// Version of the catalog that `plan` was made with.
-    pub(crate) catalog_version: CatalogVersion,
 }
 
 /// Open portals by name (`""` = unnamed).
@@ -307,7 +302,6 @@ impl Session {
             column_formats(columns.len(), &result_formats)?;
         }
         let plan = self.plan_for(&ps, &params.values)?;
-        let catalog_version = ps.catalog_version;
         let portal = Portal {
             name: portal_name.to_string(),
             stmt_name: stmt_name.to_string(),
@@ -321,8 +315,6 @@ impl Session {
             state: PortalState::Ready,
             depth: self.portals.cursor_savepoints.len(),
             raw: ps.raw,
-            from_sql: ps.from_sql,
-            catalog_version,
         };
         self.portals.insert(portal);
         Ok(())
@@ -476,20 +468,6 @@ impl Session {
         }
     }
 
-    /// Bind and plan the statement of `portal` again if the catalog is not the one it was planned with.
-    fn replan_portal(&mut self, portal: &mut Portal, env: &CatalogEnv) -> Result<()> {
-        let version = env.snapshot().version();
-        let Some(raw) = portal.raw.as_ref().filter(|_| portal.catalog_version != version) else { return Ok(()) };
-        let types = portal.params.types.clone();
-        let (statement, columns) = self.rebind(env, raw, types.clone(), portal.from_sql, portal.columns.as_deref())?;
-        let values = Some(portal.params.values.clone()).filter(|values| !values.is_empty());
-        portal.plan = Some(self.build_plan(&statement.statement, types, values)?.plan);
-        portal.statement = Some(statement.statement);
-        portal.columns = columns;
-        portal.catalog_version = version;
-        Ok(())
-    }
-
     /// Start the plan of `portal`. `suspendable`: other statements may run before its last row is read.
     fn open_stream(
         &mut self,
@@ -500,7 +478,6 @@ impl Session {
         let txn = self.txn.as_mut().ok_or_else(|| PgError::internal("portal executed outside a transaction"))?;
         txn.begin_statement()?;
         let env = self.refresh_env()?;
-        self.replan_portal(portal, &env)?;
         let plan = portal.plan.clone().ok_or_else(|| PgError::internal("the portal has no plan"))?;
         let plan = plan.as_ref();
         let (stream, side) = self.with_exec(
