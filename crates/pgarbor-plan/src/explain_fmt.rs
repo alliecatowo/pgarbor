@@ -1042,6 +1042,9 @@ impl<'a> Builder<'a> {
             NodeKind::VirtualScan(s) => ("Seq Scan", table_extra(&s.table, verbose)),
             NodeKind::ValuesScan(v) => ("Values Scan", vec![("Alias", vstr(&v.alias))]),
             NodeKind::FunctionScan(s) => {
+                if let Some(name) = crate::explain::table_function_name(s) {
+                    ("Table Function Scan", vec![("Table Function Name", vstr(name)), ("Alias", vstr(&s.alias))])
+                } else {
                 let mut x = Vec::new();
                 if let Some(name) = s.function_name() {
                     x.push(("Function Name", vstr(name)));
@@ -1051,6 +1054,7 @@ impl<'a> Builder<'a> {
                 }
                 x.push(("Alias", vstr(&s.alias)));
                 ("Function Scan", x)
+                }
             }
             NodeKind::CteScan(s) => ("CTE Scan", vec![("CTE Name", vstr(&self.cte_name(s.cte_id)?))]),
             NodeKind::WorkTableScan(s) => ("WorkTable Scan", vec![("CTE Name", vstr(&self.cte_name(s.cte_id)?))]),
