@@ -413,6 +413,7 @@ mod index_build_statistics;
 
 mod vacuum_cost_delay;
 mod view_only;
+mod view_function_row_columns;
 mod procedural_execute;
 mod update_array_targets;
 mod sql_function_shape_context;
