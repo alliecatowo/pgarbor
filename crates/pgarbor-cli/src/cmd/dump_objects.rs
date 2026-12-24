@@ -174,11 +174,12 @@ pub(super) fn views(s: &mut pgarbor::Session, relations: &[Row], blockers: &mut 
             ids.insert(required(&row, slot)?.to_owned(), view.to_owned());
         }
     }
+    // (The internal dependency of a view's `_RETURN` rule on its view is left out below.)
     // The relation that each column default belongs to. A view's default depends on that view itself.
     let default_owner: HashMap<String, String> = text_rows(s, "SELECT oid, adrelid FROM pg_attrdef")?
         .into_iter().map(|r| Ok((required(&r, 0)?.to_owned(), required(&r, 1)?.to_owned()))).collect::<CliResult<_>>()?;
     let mut needs: HashMap<String, Vec<String>> = HashMap::new();
-    for row in text_rows(s, "SELECT classid, objid, refobjid FROM pg_depend WHERE refclassid IN (1259, 1247)")? {
+    for row in text_rows(s, "SELECT classid, objid, refobjid FROM pg_depend WHERE refclassid IN (1259, 1247) AND deptype <> 'i'")? {
         let (class, object, referenced) = (required(&row, 0)?, required(&row, 1)?, required(&row, 2)?);
         let Some(view) = ids.get(referenced) else { continue };
         if matches!(class, "1259" | "2618") && is_view(object) {
