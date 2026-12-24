@@ -497,7 +497,10 @@ impl Ispell {
         let mut probed = vec![false; bytes.len()];
         while level < bytes.len() {
             let mut next = 0;
-            while level > start {
+            loop {
+                if level <= start {
+                    break;
+                }
                 let Some(more) = self.compound_affix(&mut next, &bytes[level..], in_trie) else { break };
                 let end = level + more;
                 if end == start || probed[end - 1] || end - 1 <= min || end - start >= MAX_WORD_BYTES {
