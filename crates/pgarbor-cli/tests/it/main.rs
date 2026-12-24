@@ -21,6 +21,7 @@ mod sql_roundtrip;
 mod dump_objects;
 mod stored_expr_text;
 mod view_join_alias;
+mod view_record_fields;
 mod sqljson;
 mod shell_psql;
 mod shell_pty;

@@ -80,6 +80,8 @@ pub struct CteEntry {
     pub no_returning: bool,
     /// References seen so far (incremented by `find_cte`); copied into `BoundCte::ref_count`.
     pub ref_count: u32,
+    /// The fields of its `record` columns, by column position (`binder::record_fields`).
+    pub record_fields: Vec<(usize, super::record_fields::Fields)>,
 }
 
 /// The CTEs of one WITH clause (one frame per `bind_with` call; innermost last on the Binder).
@@ -255,6 +257,7 @@ fn pending_entry(name: &str) -> CteEntry {
         in_progress: false,
         no_returning: false,
         ref_count: 0,
+        record_fields: Vec::new(),
     }
 }
 
@@ -542,6 +545,7 @@ fn analyze_dml(
         in_progress: false,
         no_returning,
         ref_count: 0,
+        record_fields: Vec::new(),
     };
     publish(b, i, entry)?;
     Ok(BoundCte {
@@ -569,6 +573,7 @@ fn finish_query(b: &mut Binder, i: usize, name: &str, bq: BoundQuery, recursive:
         in_progress: false,
         no_returning: false,
         ref_count: 0,
+        record_fields: super::record_fields::of_outputs(b, &bq),
     };
     publish(b, i, entry)?;
     Ok(BoundCte {
