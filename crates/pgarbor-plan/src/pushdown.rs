@@ -91,8 +91,12 @@ pub fn push_down_quals(
     let mut sources = conj.clone();
     collect_implied_sources(&plan, false, &mut sources);
     let derived = derive_constant_quals(st, &sources)?;
-    conj.extend(derived);
-    drop_implied_equalities(&mut conj);
+    if derived.iter().any(BoundExpr::is_false_const) {
+        conj = derived;
+    } else {
+        conj.extend(derived);
+        drop_implied_equalities(&mut conj);
+    }
 
     // Constant quals (and quals referencing relations outside this tree) stay at the top.
     let mut top: Vec<BoundExpr> = Vec::new();
@@ -120,7 +124,6 @@ pub fn push_down_quals(
 
 /// Derive implied constant quals from equalities (module docs); returns the extra quals only.
 pub fn derive_constant_quals(st: &mut PlannerState, quals: &[BoundExpr]) -> Result<Vec<BoundExpr>> {
-    let _ = &*st;
     let mut flat: Vec<&BoundExpr> = Vec::new();
     for q in quals {
         flatten_and(q, &mut flat);
@@ -167,6 +170,18 @@ pub fn derive_constant_quals(st: &mut PlannerState, quals: &[BoundExpr]) -> Resu
     let mut roots: Vec<usize> = Vec::with_capacity(keys.len());
     for i in 0..keys.len() {
         roots.push(find(&mut parent, i));
+    }
+
+    // Two constants of one class that are not equal leave no row (PG derives `constant = constant` from the class).
+    for (i, (ak, a, op)) in binds.iter().enumerate() {
+        for (bk, b, _) in &binds[..i] {
+            if roots[*ak] == roots[*bk] && a.ty.oid == b.ty.oid && a != b {
+                let equal = crate::simplify::simplify_expr(st, make_eq(op.clone(), a.clone(), b.clone()))?;
+                if matches!(equal.kind, ExprKind::Const(Datum::Bool(false))) {
+                    return Ok(vec![equal]);
+                }
+            }
+        }
     }
 
     // Every member of a class that holds a constant gets `member = constant`.

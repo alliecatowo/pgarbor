@@ -31,3 +31,14 @@ fn on_looks_at_a_table_the_query_names() {
     assert_eq!(lines(&mut s, "EXPLAIN (COSTS OFF) SELECT * FROM l1 WHERE a = 2"), never);
     assert_eq!(lines(&mut s, "EXPLAIN (COSTS OFF) SELECT * FROM n WHERE b = 6"), never);
 }
+
+/// Two constants of one equivalence class that differ leave no row, whatever the setting.
+#[test]
+fn contradicting_constants_make_a_result_without_rows() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t (a int, b int); INSERT INTO t VALUES (1, 1), (2, 2)");
+    let never = ["Result", "  One-Time Filter: false"].map(Datum::text);
+    assert_eq!(lines(&mut s, "EXPLAIN (COSTS OFF) SELECT * FROM t WHERE a = 1 AND a = 2"), never);
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM t WHERE a = 1 AND a = 2"), [vec![Datum::Int8(0)]]);
+}
