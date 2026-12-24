@@ -2056,7 +2056,7 @@ pub fn annotate_plan(st: &mut PlannerState<'_>, root: &mut PlanNode) -> Result<(
     let mut marked = Ok(());
     each_tree(st, root, &mut |tree| {
         if marked.is_ok() {
-            marked = mark_shown(&names, tree, false, None);
+            marked = mark_shown(&names, tree, false, None, None);
         }
     });
     marked?;

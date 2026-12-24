@@ -135,6 +135,27 @@ fn a_rollup_sorts_by_a_repeated_grouping_expression_once() {
 }
 
 #[test]
+fn a_column_that_only_orders_the_result_keeps_the_scan_of_a_sub_select() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE d (x int, y int, z int)");
+    let sql = "EXPLAIN (COSTS OFF) SELECT x, y FROM (SELECT * FROM d ORDER BY x, z, y) s ORDER BY y, x, z";
+    let plan = text(rows(&mut s, sql));
+    // PostgreSQL 18.7: `z` is resjunk here and not in the sub-select, so the scan is not trivial.
+    assert_eq!(
+        plan.iter().map(|line| line.trim()).collect::<Vec<_>>(),
+        [
+            "Sort",
+            "Sort Key: s.y, s.x, s.z",
+            "->  Subquery Scan on s",
+            "->  Sort",
+            "Sort Key: d.x, d.z, d.y",
+            "->  Seq Scan on d",
+        ]
+    );
+}
+
+#[test]
 fn init_plans_of_a_sub_select_are_shown_inside_its_scan() {
     let db = Database::in_memory().unwrap();
     let mut s = session(&db, "main");
