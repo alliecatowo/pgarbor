@@ -526,7 +526,7 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
                 columns,
                 lateral: false,
                 visible: true,
-                written_alias: false,
+                written_alias: alias.is_some(),
                 access: AccessNeeded { check_as: b.check_as, ..select_access() },
             };
             if let Some(a) = alias {

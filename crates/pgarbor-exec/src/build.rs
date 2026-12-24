@@ -171,6 +171,8 @@ pub fn build_node(b: &mut BuildCtx, node: &PlanNode) -> Result<Box<dyn RowSource
         NodeKind::IndexScan(n) => b.relations.extend([n.table.oid, n.index.oid]),
         NodeKind::BitmapHeapScan(n) => b.relations.push(n.table.oid),
         NodeKind::BitmapIndexScan(n) => b.relations.push(n.index.oid),
+        // A sequence read in FROM is open like a table (the other virtual relations are never dropped).
+        NodeKind::VirtualScan(n) => b.relations.push(n.table.oid),
         NodeKind::ModifyTable(n) => b.relations.push(n.target.table.oid),
         _ => {}
     }

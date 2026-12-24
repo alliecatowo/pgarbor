@@ -406,6 +406,7 @@ fn monotonic(w: &LogicalWindow, f: &WindowFunc) -> (bool, bool) {
 /// the sub-select, which is range table entry `rt_index`.
 pub(crate) fn run_condition(
     env: &CatalogEnv,
+    pulled: &[BoundExpr],
     input: &LogicalPlan,
     exprs: &[BoundExpr],
     rt_index: u32,
@@ -431,7 +432,7 @@ pub(crate) fn run_condition(
         let value = exprs.get(usize::try_from(c.attnum).ok()?.checked_sub(1)?)?;
         let ExprKind::WindowFunc(f) = &value.kind else { return None };
         // PG `check_output_expressions` and `find_window_run_conditions`.
-        if crate::cte::expr_volatile(value) || value.contains_sublink() || correlated_sublink(other) {
+        if crate::cte::expr_volatile(value) || own_sublink(value, pulled) || correlated_sublink(other) {
             return None;
         }
         let mut node = input;
@@ -463,6 +464,15 @@ pub(crate) fn run_condition(
         let args = if func_left { vec![value.clone(), other.clone()] } else { vec![other.clone(), value.clone()] };
         let kind = ExprKind::Op(Box::new(OpExpr { op, args }));
         Some((BoundExpr { kind, ty: q.ty, collation: q.collation }, keep))
+    })
+}
+
+/// Whether `value` has a sub-select written in it, not one that came with a pulled-up column (see `pulled_sublinks`).
+fn own_sublink(value: &BoundExpr, pulled: &[BoundExpr]) -> bool {
+    value.any(&mut |e| match &e.kind {
+        ExprKind::SubLink(_) => !pulled.contains(e),
+        ExprKind::SubPlan(_) => true,
+        _ => false,
     })
 }
 

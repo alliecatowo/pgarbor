@@ -157,9 +157,7 @@ impl Session {
     ) -> Result<StatementOutput> {
         let shared = Arc::clone(self.handle.shared());
         let text = raw.source.text().to_string();
-        let setting = |name| self.guc.show(name).ok();
-        let identified = matches!(setting("compute_query_id").as_deref(), Some("on" | "regress"))
-            && setting("track_activities").as_deref() != Some("off");
+        let identified = self.identifies_queries();
         let query_id = identified.then(|| crate::query_id::query_id(&text));
         shared.update_activity(|a| {
             a.query_id = query_id;
@@ -185,6 +183,13 @@ impl Session {
             a.wait = None;
         });
         outcome
+    }
+
+    /// Whether `pg_stat_activity.query_id` is reported for the statements of this session.
+    fn identifies_queries(&self) -> bool {
+        let setting = |name| self.guc.show(name).ok();
+        matches!(setting("compute_query_id").as_deref(), Some("on" | "regress"))
+            && setting("track_activities").as_deref() != Some("off")
     }
 
     /// The settings a client's query string is lexed under.
@@ -429,6 +434,19 @@ impl Session {
         };
         let BindOutput { mut statement, param_types, notices: bind_notices, views, .. } = bound;
         notices.extend(bind_notices);
+        // What the analysis of a plannable statement shares with equal ones replaces the hash of its text.
+        if matches!(
+            statement,
+            BoundStatement::Query(_)
+                | BoundStatement::Insert(_)
+                | BoundStatement::Update(_)
+                | BoundStatement::Delete(_)
+                | BoundStatement::Merge(_)
+        ) && self.identifies_queries()
+        {
+            let query_id = Some(pgarbor_sql::jumble::query_id(&statement));
+            self.handle.shared().update_activity(|a| a.query_id = query_id);
+        }
         if let BoundStatement::Explain(explain) = &statement {
             if let Some((n, position)) = explain.options.unbound_param {
                 if n as usize > params.values.len() {

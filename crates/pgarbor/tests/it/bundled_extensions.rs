@@ -614,3 +614,37 @@ fn intarray_searches_sets_of_integers() {
         ],
     );
 }
+
+#[test]
+fn the_dictionaries_of_extensions_work_in_text_search() {
+    check(
+        &[
+            "CREATE EXTENSION unaccent",
+            "CREATE EXTENSION dict_int",
+            "CREATE EXTENSION dict_xsyn",
+            "CREATE TEXT SEARCH CONFIGURATION fr (COPY = french)",
+            "ALTER TEXT SEARCH CONFIGURATION fr ALTER MAPPING FOR hword, hword_part, word WITH unaccent, french_stem",
+            "ALTER TEXT SEARCH DICTIONARY intdict (MAXLEN = 4, REJECTLONG = true)",
+            "ALTER TEXT SEARCH DICTIONARY xsyn (RULES = 'xsyn_sample', KEEPORIG = false)",
+            "CREATE FUNCTION f_unaccent(text) RETURNS text LANGUAGE sql IMMUTABLE STRICT \
+             AS $$ SELECT public.unaccent('public.unaccent', $1) $$",
+            "CREATE TABLE names (n text)",
+            "CREATE INDEX names_u ON names (f_unaccent(n))",
+            "INSERT INTO names VALUES ('Hôtel'), ('Ærø')",
+        ],
+        &[
+            ("SELECT unaccent('Ærøskøbing ℃ 1½')", "AEroskobing °C 1 1/2"),
+            ("SELECT n FROM names WHERE f_unaccent(n) = 'AEro'", "Ærø"),
+            ("SELECT to_tsvector('fr', 'Hôtels de la Mer')::text", "'hotel':1 'mer':4"),
+            ("SELECT ts_lexize('intdict', '12')::text || ts_lexize('intdict', '12345')::text", "{12}{}"),
+            ("SELECT ts_lexize('xsyn', 'SuperNova')::text", "{sn,sne,1987a}"),
+        ],
+        &[
+            ("CREATE TEXT SEARCH DICTIONARY bad (TEMPLATE = unaccent)", "22023 missing Rules parameter"),
+            (
+                "DROP TEXT SEARCH DICTIONARY unaccent",
+                "2BP01 cannot drop text search dictionary unaccent because extension unaccent requires it",
+            ),
+        ],
+    );
+}
