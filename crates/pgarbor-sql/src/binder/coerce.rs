@@ -305,13 +305,13 @@ pub fn make_cast_node(arg: BoundExpr, plan: pgarbor_types::cast::CastPlan, form:
 // ---------------------------------------------------------------------------------------------
 
 /// Is `oid` a domain type (`typtype = 'd'`)?
-fn is_domain(env: &dyn TypeEnv, oid: Oid) -> bool {
+pub(super) fn is_domain(env: &dyn TypeEnv, oid: Oid) -> bool {
     env.type_info(oid).map(|t| t.typtype == b'd').unwrap_or(false)
 }
 
 /// Base type of a domain target, carrying the domain's typmod unless the target supplies one
 /// (same rule as `io::domain_base` and `plan_cast`).
-fn domain_base(env: &dyn TypeEnv, target: TypeId) -> TypeId {
+pub(super) fn domain_base(env: &dyn TypeEnv, target: TypeId) -> TypeId {
     let (base, tm) = base_type_and_typmod(env, target.oid, -1);
     TypeId::new(base, if target.typmod >= 0 { target.typmod } else { tm })
 }

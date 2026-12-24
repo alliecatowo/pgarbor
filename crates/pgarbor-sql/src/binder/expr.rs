@@ -585,7 +585,7 @@ pub fn bind_cast(
         Some(fields) => {
             let target = types::resolve_data_type(b, data_type, type_pos_after(b.src, operand).or(pos))?.id;
             if pgarbor_types::TypeEnv::composite_fields(b.env, target.oid).is_some() {
-                expr_misc::bind_composite_row_literal(b, &fields, ec)?
+                expr_misc::bind_row_literal_as(b, &fields, target, ec)?
             } else {
                 bind_expr(b, operand, ec)?
             }

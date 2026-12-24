@@ -150,3 +150,19 @@ fn a_sub_select_of_the_wrong_type_for_a_part_names_the_part() {
         assert_eq!((error.sqlstate.0, error.message.as_str()), (*b"42804", message), "{sql}");
     }
 }
+
+#[test]
+fn a_bad_literal_in_a_row_cast_to_a_composite_is_reported_at_the_literal() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    s.simple_query("CREATE TYPE cp AS (a int, b int)").unwrap();
+    for (sql, position) in [
+        ("SELECT ROW('a','b')::cp", 12),
+        ("SELECT ROW(1,'b')::cp", 14),
+        ("SELECT (ROW('a','b')) = ROW('a','b')::cp", 29),
+        ("CREATE VIEW v AS SELECT ROW('a','b')::cp", 29),
+    ] {
+        let error = s.simple_query(sql).expect_err(sql);
+        assert_eq!((error.sqlstate.0, error.position), (*b"22P02", Some(position)), "{sql}");
+    }
+}
