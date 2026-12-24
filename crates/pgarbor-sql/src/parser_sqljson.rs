@@ -695,6 +695,11 @@ impl Rewriter<'_> {
             return Err(self.near(c, name));
         };
         let body = &c.toks[c.at + 1..end];
+        // An empty column list is a syntax error at its closing parenthesis, as the grammar reports it.
+        if body.is_empty() {
+            let close = c.toks.get(end).unwrap_or(name);
+            return Err(self.error_at(PgError::syntax("syntax error at or near \")\"", None), close));
+        }
         c.at = end + 1;
         let mut list = Vec::new();
         let mut ordinality = false;

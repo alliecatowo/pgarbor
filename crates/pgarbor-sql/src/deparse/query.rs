@@ -1098,7 +1098,12 @@ impl<'e> Printer<'e> {
                     self.level += PRETTYINDENT_STD;
                     self.buf.push(' ');
                 }
-                self.values_rows(v, scope)?;
+                // PG `get_simple_values_rte`: VALUES stands alone only while its columns keep their names.
+                let natural = natural_output_names(q);
+                match result_names.filter(|names| names.iter().zip(&natural).any(|(a, b)| a != b)) {
+                    Some(names) => self.renamed_values(v, scope, &natural, names)?,
+                    None => self.values_rows(v, scope)?,
+                }
                 self.tail_clauses(q, None, scope, None)
             }
             QueryBody::SetOp(s) => {
@@ -1106,6 +1111,28 @@ impl<'e> Printer<'e> {
                 self.tail_clauses(q, None, scope, None)
             }
         }
+    }
+
+    /// The select over a VALUES list whose columns were given other names.
+    fn renamed_values(&mut self, v: &BoundValues, scope: &ScopeNamer<'_>, natural: &[String], names: &[String]) -> Result<()> {
+        self.buf.push_str("SELECT");
+        for (i, own) in natural.iter().enumerate() {
+            let mut target = own.clone();
+            if let Some(name) = names.get(i).filter(|name| *name != own) {
+                target.push_str(" AS ");
+                target.push_str(&quote_identifier(name)?);
+            }
+            self.buf.push_str(if i == 0 { " " } else { ", " });
+            if self.pretty && i > 0 && self.overflows(&target) {
+                self.keyword("", -PRETTYINDENT_STD, PRETTYINDENT_STD, PRETTYINDENT_VAR);
+            }
+            self.buf.push_str(&target);
+        }
+        self.keyword(" FROM ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 2);
+        self.buf.push('(');
+        self.values_rows(v, scope)?;
+        self.buf.push_str(") \"*VALUES*\"");
+        Ok(())
     }
 
     /// `get_with_clause`.
@@ -1648,7 +1675,8 @@ impl<'e> Printer<'e> {
                 }
             }
             RangeKind::Values { values } => {
-                self.buf.push_str(if self.pretty { "( " } else { "(" });
+                // `*VALUES*` is PG's VALUES range entry, printed closed up; a written one is a sub-query.
+                self.buf.push_str(if self.pretty && entry.alias != "*VALUES*" { "( " } else { "(" });
                 self.values_rows(values, scope)?;
                 self.buf.push(')');
                 self.push_alias(&refname)?;
@@ -1865,6 +1893,7 @@ impl<'e> Printer<'e> {
         let need_paren = !node.ctes.is_empty()
             || !node.order_by.is_empty()
             || node.limit.is_some()
+            || node.limit_all
             || node.offset.is_some()
             || !node.locking.is_empty()
             || matches!(node.body, QueryBody::SetOp(_));
@@ -1935,6 +1964,9 @@ impl<'e> Printer<'e> {
                     self.buf.push_str(&t);
                 }
             }
+        } else if q.limit_all {
+            self.keyword(" LIMIT ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 0);
+            self.buf.push_str("ALL");
         }
         if let Some(s) = sel {
             for lc in &q.locking {
@@ -2977,6 +3009,7 @@ mod tests {
             limit: None,
             offset: None,
             limit_with_ties: false,
+            limit_all: false,
             locking: Vec::new(),
         }
     }
@@ -3142,6 +3175,7 @@ mod tests {
             limit: None,
             offset: None,
             limit_with_ties: false,
+            limit_all: false,
             locking: Vec::new(),
         };
         let text = deparse_viewdef(

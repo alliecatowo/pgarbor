@@ -59,6 +59,7 @@
 //! in argument order, then the existing ones are dropped.
 use crate::builtin::{INFORMATION_SCHEMA_NAMESPACE, PG_CATALOG_NAMESPACE};
 use crate::ddl::function::format_signature;
+use crate::drop::{plan_drop, DropPlan};
 use crate::env::CatalogEnv;
 use crate::errors;
 use crate::model::*;
@@ -304,16 +305,47 @@ impl<'a> CatalogTxn<'a> {
         if kind == DropKind::Role {
             return self.drop_role_names(&env, targets, if_exists);
         }
+        let addrs = self.resolve_drop_targets(&env, kind, targets, if_exists)?;
+        if addrs.is_empty() {
+            return Ok(());
+        }
+        self.drop_objects(&addrs, behavior)
+    }
+
+    /// What [`Self::drop_by_names`] would remove, without writing anything: the caller locks the tables
+    /// before it takes the catalog lock. Roles have none.
+    pub fn plan_by_names(
+        &mut self,
+        kind: DropKind,
+        targets: &[DropTarget],
+        if_exists: bool,
+        behavior: DropBehavior,
+    ) -> Result<DropPlan> {
+        let env = self.env()?;
+        let addrs = match kind {
+            DropKind::Role => Vec::new(),
+            _ => self.resolve_drop_targets(&env, kind, targets, if_exists)?,
+        };
+        plan_drop(&env, &addrs, behavior)
+    }
+
+    fn resolve_drop_targets(
+        &mut self,
+        env: &CatalogEnv,
+        kind: DropKind,
+        targets: &[DropTarget],
+        if_exists: bool,
+    ) -> Result<Vec<ObjectAddress>> {
         let mut addrs: Vec<ObjectAddress> = Vec::with_capacity(targets.len());
         let mut seen: HashSet<ObjectAddress> = HashSet::with_capacity(targets.len());
         for t in targets {
             let found = match kind {
-                DropKind::Schema => self.resolve_schema_target(&env, t, if_exists)?,
-                DropKind::Type | DropKind::Domain => self.resolve_type_target(&env, kind, t, if_exists)?,
+                DropKind::Schema => self.resolve_schema_target(env, t, if_exists)?,
+                DropKind::Type | DropKind::Domain => self.resolve_type_target(env, kind, t, if_exists)?,
                 DropKind::Function | DropKind::Procedure | DropKind::Routine | DropKind::Aggregate => {
-                    self.resolve_routine_target(&env, kind, t, if_exists)?
+                    self.resolve_routine_target(env, kind, t, if_exists)?
                 }
-                _ => self.resolve_relation_target(&env, kind, t, if_exists)?,
+                _ => self.resolve_relation_target(env, kind, t, if_exists)?,
             };
             if let Some(addr) = found {
                 if seen.insert(addr) {
@@ -321,10 +353,7 @@ impl<'a> CatalogTxn<'a> {
                 }
             }
         }
-        if addrs.is_empty() {
-            return Ok(());
-        }
-        self.drop_objects(&addrs, behavior)
+        Ok(addrs)
     }
 
     /// Qualifier check of a possibly-qualified target: a missing schema is 3F000, or with IF EXISTS

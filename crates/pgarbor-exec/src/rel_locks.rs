@@ -13,6 +13,11 @@ use pgarbor_common::{Oid, Result};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use pgarbor_sql::ir::stmt::{AlterTableCmd, DetachMode};
+use pgarbor_catalog::txn::CatalogTxn;
+use pgarbor_catalog::DropBehavior;
+use pgarbor_catalog::drop::DropPlan;
+
+use crate::txn::ExecCatalogStore;
 
 use crate::context::ExecContext;
 use crate::error;
@@ -44,6 +49,7 @@ fn wait_for(cx: &mut ExecContext, snap: &CatalogSnapshot, oid: Oid, mode: LockMo
         let name = snap.relation(oid).map_or_else(|| oid.to_string(), |r| r.name.clone());
         return Err(error::relation_lock_not_available(&name));
     }
+    cx.txn.note_schema_lock(oid, mode);
     Ok(())
 }
 
@@ -113,6 +119,98 @@ pub(crate) fn lock_dropped(cx: &mut ExecContext, before: &CatalogSnapshot, dropp
     Ok(())
 }
 
+/// Lock the tables a drop will remove or change, its dependents too, before the catalog lock is taken:
+/// whoever waits there for a table must not keep unrelated schema changes waiting. The plan is made
+/// without writing; the drop itself plans again and reports whatever is wrong with the statement. A
+/// catalog change committed during a wait starts the statement again.
+pub(crate) fn lock_drop_plan(
+    cx: &mut ExecContext,
+    kind: DropKind,
+    targets: &[DropTarget],
+    if_exists: bool,
+    behavior: DropBehavior,
+) -> Result<()> {
+    let env = cx.se.env.clone();
+    let plan = {
+        let mut store = ExecCatalogStore::new(&mut *cx.txn);
+        CatalogTxn::begin(&mut store, &env).and_then(|mut ddl| ddl.plan_by_names(kind, targets, if_exists, behavior))
+    };
+    let Ok(plan) = plan else { return Ok(()) };
+    lock_planned(cx, env.snapshot(), &plan)
+}
+
+/// [`lock_drop_plan`] for `DROP OWNED`, which also changes the policies that name the roles (PG
+/// `RemoveRoleFromObjectPolicy` locks their tables as a drop does).
+pub(crate) fn lock_drop_owned_plan(cx: &mut ExecContext, roles: &[Oid], behavior: DropBehavior) -> Result<()> {
+    let env = cx.se.env.clone();
+    let plan = {
+        let mut store = ExecCatalogStore::new(&mut *cx.txn);
+        CatalogTxn::begin(&mut store, &env).and_then(|mut ddl| ddl.plan_owned(roles, behavior))
+    };
+    let Ok((plan, policy_tables)) = plan else { return Ok(()) };
+    lock_planned(cx, env.snapshot(), &plan)?;
+    policy_tables.into_iter().try_for_each(|table| lock_relation(cx, table, LockMode::AccessExclusive))
+}
+
+fn lock_planned(cx: &mut ExecContext, snapshot: &CatalogSnapshot, plan: &DropPlan) -> Result<()> {
+    let dropped: Vec<ObjectAddress> = plan.items.iter().map(|item| item.address).collect();
+    // Tables before their indexes, as in every other statement.
+    for address in &dropped {
+        let table = match address.class {
+            ObjClass::Relation if address.sub_id == 0 => {
+                snapshot.index(address.oid).map(|i| i.table).or_else(|| snapshot.relation(address.oid).map(|r| r.oid))
+            }
+            ObjClass::Relation | ObjClass::Trigger | ObjClass::Policy | ObjClass::Rewrite => {
+                owning_relation(snapshot, address)
+            }
+            _ => None,
+        };
+        if let Some(table) = table {
+            lock_relation(cx, table, LockMode::AccessExclusive)?;
+        }
+    }
+    lock_dropped(cx, snapshot, &dropped)
+}
+
+/// The relation that PostgreSQL locks to change the object: the relation itself (a column's too), or the
+/// table of a constraint, trigger, policy or rule.
+pub(crate) fn owning_relation(snapshot: &CatalogSnapshot, address: &ObjectAddress) -> Option<Oid> {
+    match address.class {
+        ObjClass::Relation => Some(address.oid),
+        ObjClass::Constraint => snapshot.constraint(address.oid).map(|c| c.table).filter(|t| *t != 0),
+        ObjClass::Trigger => snapshot.trigger(address.oid).map(|t| t.relation),
+        ObjClass::Policy => {
+            snapshot.user_relations().find(|r| r.policies.iter().any(|p| p.oid == address.oid)).map(|r| r.oid)
+        }
+        ObjClass::Rewrite => {
+            let owner = snapshot.user_relations().find(|r| r.rules.iter().any(|x| x.oid == address.oid));
+            // The `_RETURN` rule of a view is addressed by the view itself.
+            owner.map(|r| r.oid).or_else(|| snapshot.relation(address.oid).map(|r| r.oid))
+        }
+        _ => None,
+    }
+}
+
+/// ACCESS SHARE on the relations a stored query reads, as analysing it does in PostgreSQL. With
+/// `through_views`, for a query that is going to run, also on what the views among them read.
+pub(crate) fn lock_queried(cx: &mut ExecContext, depends_on: &[ObjectAddress], through_views: bool) -> Result<()> {
+    let env = cx.se.env.clone();
+    let snapshot = env.snapshot();
+    let mut pending: Vec<Oid> = depends_on.iter().filter(|a| a.class == ObjClass::Relation).map(|a| a.oid).collect();
+    let mut seen = std::collections::HashSet::new();
+    while let Some(oid) = pending.pop() {
+        let Some(relation) = snapshot.relation(oid) else { continue };
+        if !seen.insert(oid) {
+            continue;
+        }
+        lock_relation(cx, oid, LockMode::AccessShare)?;
+        if let Some(view) = relation.view.as_ref().filter(|_| through_views && relation.kind == RelKind::View) {
+            pending.extend(view.query.depends_on.iter().filter(|a| a.class == ObjClass::Relation).map(|a| a.oid));
+        }
+    }
+    Ok(())
+}
+
 /// The default partition of `parent`.
 pub(crate) fn default_partition(snap: &CatalogSnapshot, parent: Oid) -> Result<Option<Oid>> {
     let partitions = pgarbor_catalog::partition::partitions_of(snap, parent)?;
@@ -138,6 +236,9 @@ pub(crate) fn lock_create_table(cx: &mut ExecContext, spec: &CreateTableSpec) ->
         lock_relation(cx, of.parent, LockMode::AccessExclusive)?;
         lock_default_partition(cx, of.parent)?;
         lock_cloned_key_tables(cx, of.parent)?;
+    }
+    for like in &spec.extra.like_clauses {
+        lock_relation(cx, like.source, LockMode::AccessShare)?;
     }
     for &parent in &spec.inherits {
         lock_relation(cx, parent, LockMode::ShareUpdateExclusive)?;

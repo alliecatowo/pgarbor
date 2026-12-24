@@ -30,7 +30,7 @@ server.shutdown()?;                                     // idempotent graceful s
 | `client::WireClient` | minimal test/diagnostic client (startup incl. cleartext/md5/SCRAM, simple + extended query, raw frames, cancel) |
 | `scram::{ScramServer, ScramClient, make_verifier, parse_verifier}` | SCRAM-SHA-256 building blocks |
 
-## Protocol support (byte-exact per PG 18.6 `protocol.sgml`)
+## Protocol support (byte-exact per PG 18.7 `protocol.sgml`)
 
 * **Versions:** 3.0 (4-byte cancel secret) and 3.2 (32-byte secret, variable-length CancelRequest 16..=264 bytes) natively; minor > 2 or
   any `_pq_.*` option -> `NegotiateProtocolVersion(newest_minor, unrecognized names)`; major != 3 -> FATAL `0A000`

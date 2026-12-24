@@ -298,7 +298,8 @@ fn int4_or_null(v: Option<i32>) -> Datum {
 /// `version()`.
 fn version_sql(_args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     Ok(Datum::Text(format!(
-        "PostgreSQL 18.7 (PGArbor {}) on {}-{}, compiled by rustc, 64-bit",
+        "PostgreSQL {} (PGArbor {}) on {}-{}, compiled by rustc, 64-bit",
+        pgarbor_common::PG_VERSION,
         env!("CARGO_PKG_VERSION"),
         std::env::consts::ARCH,
         std::env::consts::OS

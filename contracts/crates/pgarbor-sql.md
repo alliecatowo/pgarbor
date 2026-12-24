@@ -83,7 +83,7 @@ deparse/    expr  query        rewrite.rs
 
 ## Error conventions
 
-PG 18.6 wording, verified against the oracle, lives in `diag.rs` (frozen) and in each module's docs. Typical:
+PG 18.7 wording, verified against the oracle, lives in `diag.rs` (frozen) and in each module's docs. Typical:
 `syntax error at or near "X"` 42601 (position), `column "x" does not exist` 42703, `column reference "a" is
 ambiguous` 42702, `relation "t" does not exist` 42P01, `column "t.b" must appear in the GROUP BY clause or be used
 in an aggregate function` 42803, `operator does not exist: integer + boolean` 42883, `invalid input syntax for type

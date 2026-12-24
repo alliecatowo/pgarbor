@@ -8,7 +8,7 @@ use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::BuiltinProc;
 use pgarbor_types::{Datum, Numeric};
 
-use super::stats::collected;
+use super::stats::{collected, consistency};
 use super::CatalogCallCtx;
 
 pub(super) const NAMES: &[&str] = &[
@@ -225,13 +225,17 @@ pub(crate) fn io_rows(ctx: &CatalogCallCtx) -> Result<Vec<Vec<Datum>>> {
 
 /// `pg_stat_get_slru()`.
 pub(crate) fn slru_rows(ctx: &CatalogCallCtx) -> Result<Vec<Vec<Datum>>> {
-    let server = collected(ctx)?.server().server();
+    let stats = collected(ctx)?;
+    let zeroed = stats.slru_zeroed(consistency(ctx)?);
+    let server = stats.server().server();
     Ok(SLRU_NAMES
         .iter()
         .zip(server.slru_reset)
-        .map(|(name, reset)| {
+        .zip(zeroed)
+        .map(|((name, reset), zeroed)| {
             let mut row = vec![Datum::text(*name)];
-            row.extend(std::iter::repeat_n(Datum::Int8(0), 7));
+            row.push(Datum::Int8(zeroed));
+            row.extend(std::iter::repeat_n(Datum::Int8(0), 6));
             row.push(Datum::TimestampTz(reset));
             row
         })

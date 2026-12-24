@@ -28,14 +28,14 @@ db.create_branch("feature", "main")?;                                    // O(1)
 | `Database` (`Clone`, `Send + Sync`) | open/create/in-memory, `session`/`connect`, `role_auth` (for SCRAM/MD5), `cancel_request(pid, secret)`, `notify_hub()`, `engine()`, `close`; branches: `create_branch`, `create_branch_from_snapshot`, `list_branches`, `delete_branch(name, force)`, `rename_branch`, `reset_branch`, `restore_branch`, `purge_deleted`, `create_snapshot`/`drop_snapshot`, `set_default_branch`, `compare_branches`, `export_branch`, `detach_branch`, `compact` |
 | `Session` (`!Send`) | `simple_query`, `simple_query_raw`, `query(sql, &[Datum])`, `prepare`/`execute_prepared`, `parse`/`bind`/`describe_statement`/`describe_portal`/`execute`/`close_statement`/`close_portal`/`sync`, `txn_status()`, `backend_key()`, `cancel_token()`, `initial ParameterStatus` via `guc`, `take_notices`, `take_notifications`, `encode_value`/`encode_row`/`decode_param`, `set_copy_channel`, `setting(name)`, `close` |
 | `types::*` | `StatementResult`, `StatementOutput` (notices + result + ParameterStatus changes), `SimpleQueryOutput`, `ColumnInfo` (name, type oid/mod/len, table oid, attnum), `FormatCode`, `StatementDescription`, `PortalOutput`/`PortalStatus`, `TxnStatus` (`I`/`T`/`E`), `OpenOptions` (+`vfs` for WASM/in-memory), `SessionOptions`, `RoleAuth`, `BranchInfo`, `CancelToken`, `Notification` |
-| `guc::GucTable`, `guc_def` | complete PG 18.6 parameter table (399 rows generated from the oracle by `gen/gen_guc.py`), SET/RESET/SHOW/SET LOCAL semantics |
+| `guc::GucTable`, `guc_def` | complete PG 18.7 parameter table (400 rows generated from the oracle by `gen/gen_guc.py`), SET/RESET/SHOW/SET LOCAL semantics |
 | `ffi::*` | handle-based flat API (thread-local handle table, text results, JSON serializer); seam for C/Python/Node/WASM shims |
 
 What the wire layer needs, and where it is: startup parameters (`SessionOptions`: user, database, application_name, `options -c`
 GUCs via `startup_gucs`, client addr/port, cancel key length), authentication data (`Database::role_auth`), BackendKeyData
 (`backend_key`), the initial ParameterStatus set (`GucTable::startup_report`: in_hot_standby, integer_datetimes, TimeZone,
 IntervalStyle, search_path, is_superuser, application_name, default_transaction_read_only, scram_iterations, DateStyle,
-standard_conforming_strings, session_authorization, client_encoding, server_version `18.6`, server_encoding), per-statement
+standard_conforming_strings, session_authorization, client_encoding, server_version `18.7`, server_encoding), per-statement
 ParameterStatus changes and notices inside `StatementOutput`/`PortalOutput`, ReadyForQuery byte (`TxnStatus::byte`),
 RowDescription (`ColumnInfo`), DataRow encoding (`encode_row`), CancelRequest (`Database::cancel_request`), async notifications
 (`take_notifications` + `NotifyHub::set_waker`), COPY (`set_copy_channel` with a channel that wraps CopyData messages).
@@ -75,7 +75,7 @@ States `Idle`, `Started` (autocommit), `ImplicitBlock` (multi-statement string /
 
 ## Error conventions
 
-PG 18.6 wording throughout, e.g. 42704 `unrecognized configuration parameter "x"`, 55P02 `parameter "x" cannot be changed`,
+PG 18.7 wording throughout, e.g. 42704 `unrecognized configuration parameter "x"`, 55P02 `parameter "x" cannot be changed`,
 22023 `invalid value for parameter "x": "v"` (+ HINT `Available values: ...`), 26000 `prepared statement "x" does not exist`,
 42P05 `prepared statement "x" already exists`, 34000 `portal "x" does not exist`, 08P01 `bind message supplies N parameters, but
 prepared statement "x" requires M`, 28000 `role "x" does not exist`, 3D000 `database "x" does not exist`, 25001/25P01/25P02 as above.

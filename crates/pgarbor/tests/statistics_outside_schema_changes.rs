@@ -255,3 +255,26 @@ fn indexes_built_at_the_same_time_both_keep_their_size() {
     execute(a, "TRUNCATE y");
     same(a, sizes, "VALUES (-1::int8)");
 }
+
+/// PostgreSQL 18.7: the in-place update of a catalog row waits for a GRANT that is changing the row.
+#[test]
+fn analyze_and_vacuum_wait_for_an_uncommitted_grant_on_the_row_they_update() {
+    let db = Database::in_memory().unwrap();
+    let mut a = session(&db, "main");
+    execute(&mut a, "CREATE TABLE y(a int)");
+    execute(&mut a, "CREATE ROLE reader");
+    for (grant, command) in [
+        ("GRANT SELECT ON y TO reader", "ANALYZE y"),
+        ("GRANT TEMP ON DATABASE postgres TO reader", "VACUUM (FREEZE)"),
+    ] {
+        execute(&mut a, "BEGIN");
+        execute(&mut a, grant);
+        std::thread::scope(|scope| {
+            let waits = scope.spawn(|| execute(&mut session(&db, "main"), command));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(!waits.is_finished(), "{command}");
+            execute(&mut a, "COMMIT");
+            waits.join().unwrap();
+        });
+    }
+}
