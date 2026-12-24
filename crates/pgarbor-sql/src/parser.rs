@@ -6403,7 +6403,10 @@ fn merge_insert_forms(toks: Vec<TokenWithSpan>) -> (Vec<TokenWithSpan>, Vec<Opti
                 .iter()
                 .rev()
                 .find(|t| !matches!(t.token, Token::Whitespace(_)))
-                .is_some_and(|t| bare_word(&t.token).as_deref() == Some("THEN"));
+                .is_some_and(|t| bare_word(&t.token).as_deref() == Some("THEN"))
+            && next_significant(&toks, i + 1).is_some_and(|n| {
+                matches!(toks[n].token, Token::LParen) || matches!(bare_word(&toks[n].token).as_deref(), Some("DEFAULT" | "OVERRIDING" | "VALUES"))
+            });
         if !is_insert {
             out.push(toks[i].clone());
             i += 1;
@@ -6482,13 +6485,26 @@ fn merge_insert_forms(toks: Vec<TokenWithSpan>) -> (Vec<TokenWithSpan>, Vec<Opti
 }
 
 /// The `OVERRIDING` of each `INSERT` action of the MERGE that starts at `merge_at` in `text`, in order: the
-/// actions up to the next MERGE keyword. Empty if `text` does not tokenize.
+/// actions up to the end of that statement, a `;` or the parenthesis that closes around it. Empty if `text`
+/// does not tokenize.
 pub(crate) fn merge_insert_overriding(text: &str, merge_at: sqlparser::tokenizer::Location) -> Vec<Option<crate::ir::stmt::Overriding>> {
     let Ok(toks) = Tokenizer::new(&PostgreSqlDialect {}, text).tokenize_with_location() else { return Vec::new() };
     let at = |t: &TokenWithSpan| (t.span.start.line, t.span.start.column);
     let start = (merge_at.line, merge_at.column);
-    let end = toks.iter().filter(|t| bare_word(&t.token).as_deref() == Some("MERGE")).map(at).find(|p| *p > start);
-    let own: Vec<TokenWithSpan> = toks.into_iter().filter(|t| at(t) >= start && end.is_none_or(|e| at(t) < e)).collect();
+    let mut depth = 0usize;
+    let own: Vec<TokenWithSpan> = toks
+        .into_iter()
+        .skip_while(|t| at(t) < start)
+        .take_while(|t| match t.token {
+            Token::LParen => {
+                depth += 1;
+                true
+            }
+            Token::RParen => depth.checked_sub(1).map(|d| depth = d).is_some(),
+            Token::SemiColon => depth > 0,
+            _ => true,
+        })
+        .collect();
     merge_insert_forms(own).1
 }
 

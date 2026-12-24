@@ -151,7 +151,6 @@ pub(super) fn relkind_detail(kind: RelKind) -> &'static str {
 fn bind_merge_in_scope(b: &mut Binder, m: &Merge) -> Result<BoundMerge> {
     b.merge_overriding = crate::parser::merge_insert_overriding(b.src.text(), m.merge_token.0.span.start);
     b.merge_insert_seq = 0;
-    b.merge_insert_seq = 0;
     let (name, alias) = match &m.table {
         TableFactor::Table { name, alias, args: None, .. } => (name, alias.as_ref().map(|a| &a.name)),
         other => plain_table_target(other)?,
