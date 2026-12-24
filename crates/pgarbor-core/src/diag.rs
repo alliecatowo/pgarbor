@@ -7,11 +7,13 @@
 use crate::engine::Engine;
 use crate::locks::table::LockTagInfo;
 use crate::locks::{KeyWait, LockMode};
+use crate::ssi::SireadHolder;
 use crate::session::{BackendState, SessionShared};
 use crate::types::SessionId;
 use pgarbor_common::rowver::RowHeader;
 use pgarbor_common::{Result, TxnId};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
+use std::ops::Bound;
 
 /// `pg_authid` OID of the bootstrap superuser `postgres` (every v1 session runs as it).
 const BOOTSTRAP_SUPERUSER_OID: u32 = 10;
@@ -171,8 +173,13 @@ pub fn activity_rows(engine: &Engine, branch_filter: Option<pgarbor_common::Bran
 /// Slot of the committed version of the row under `key`, which `session` waits for; `None` for the entry of a unique
 /// index, where PG waits for the transaction that wrote it and locks no tuple.
 fn row_slot(engine: &Engine, session: &SessionShared, key: &[u8]) -> Option<u64> {
+    row_slot_in(engine, &session.branch, session.database_oid, key)
+}
+
+/// [`row_slot`] for a branch and database, without a session.
+fn row_slot_in(engine: &Engine, branch: &pgarbor_common::BranchId, database: u32, key: &[u8]) -> Option<u64> {
     let rowid = u64::from_be_bytes(key.get(4..)?.try_into().ok()?);
-    let head = engine.branch_head(&session.branch, session.database_oid).ok()?;
+    let head = engine.branch_head(branch, database).ok()?;
     let value = crate::txn::base_get(&head.tree, head.shared.as_ref(), key).ok()??;
     Some(RowHeader::split(rowid, &value).ok()?.0.slot)
 }
@@ -265,6 +272,13 @@ pub fn lock_rows(engine: &Engine, branch_filter: Option<pgarbor_common::BranchId
         }
     }
 
+    // SIREAD locks of the serializable transactions the engine still retains.
+    for holder in engine.ssi().siread_holders() {
+        if branch_filter.is_none_or(|f| f == holder.scope.0) {
+            siread_rows(engine, &holder, &mut rows);
+        }
+    }
+
     // PG holds both as ExclusiveLock for the transaction's lifetime.
     for s in engine.transaction_sessions() {
         if !in_scope(&s, branch_filter) {
@@ -284,6 +298,61 @@ pub fn lock_rows(engine: &Engine, branch_filter: Option<pgarbor_common::BranchId
     // Stable sort: equal (pid, locktype) keep snapshot order.
     rows.sort_by(|x, y| (x.pid, x.locktype.as_str()).cmp(&(y.pid, y.locktype.as_str())));
     Ok(rows)
+}
+
+/// `pg_locks` rows (mode SIReadLock) of the SIREAD ranges of one serializable transaction. A range that is one row key
+/// is a `tuple` lock on that row, as PG takes it for a row read by key; any other range is a `relation` lock of the
+/// relation its keys belong to. PGArbor keeps no pages, so PG's page locks of index scans are not shown, and PG's
+/// promotion of many tuple locks to a page or relation lock happens only for a relation scan. A relation lock of the
+/// transaction replaces its tuple locks of that relation, as PG does not take a finer lock under a coarser one.
+fn siread_rows(engine: &Engine, holder: &SireadHolder, rows: &mut Vec<LockRow>) {
+    let (branch, database) = &holder.scope;
+    let mut relations: BTreeSet<u32> = BTreeSet::new();
+    let mut tuples: BTreeSet<(u32, u64)> = BTreeSet::new();
+    for range in &holder.reads {
+        let relid = match (&range.lo, &range.hi) {
+            (Bound::Included(k) | Bound::Excluded(k), _) | (_, Bound::Included(k) | Bound::Excluded(k)) => {
+                k.get(..4).and_then(|b| Some(u32::from_be_bytes(b.try_into().ok()?)))
+            }
+            _ => None,
+        };
+        let Some(relid) = relid else { continue };
+        match (&range.lo, &range.hi) {
+            (Bound::Included(lo), Bound::Included(hi)) if lo == hi => match row_slot_in(engine, branch, *database, lo) {
+                Some(slot) => {
+                    tuples.insert((relid, slot));
+                }
+                None => {
+                    relations.insert(relid);
+                }
+            },
+            _ => {
+                relations.insert(relid);
+            }
+        }
+    }
+    let vxid = vxid_of(holder.session, Some(holder.txn));
+    // PG shows the pid of the backend only; a prepared transaction has none.
+    let pid = (holder.session.0 > 0).then_some(holder.session.0);
+    let row = |locktype: &str, relation: u32, slot: Option<u64>| LockRow {
+        locktype: locktype.to_string(),
+        database: Some(*database),
+        relation: Some(relation),
+        slot,
+        virtualxid: None,
+        transactionid: None,
+        classid: None,
+        objid: None,
+        objsubid: None,
+        virtualtransaction: Some(vxid.clone()),
+        pid,
+        mode: "SIReadLock".to_string(),
+        granted: true,
+        fastpath: false,
+        waitstart_ms: None,
+    };
+    rows.extend(relations.iter().map(|relid| row("relation", *relid, None)));
+    rows.extend(tuples.iter().filter(|(relid, _)| !relations.contains(relid)).map(|(relid, slot)| row("tuple", *relid, Some(*slot))));
 }
 
 /// The first session that waits for a row holds the lock of its tuple and waits for the transaction that has the
