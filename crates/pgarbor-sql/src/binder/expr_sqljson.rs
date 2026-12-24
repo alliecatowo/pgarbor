@@ -499,12 +499,12 @@ fn level(
         let name = text(column, "name").ok_or_else(broken)?.to_string();
         claim(names, &name, number(column, "at"))?;
         if kind == "ordinality" {
-            out.push(RangeColumn { name: name.clone(), ty: TypeId::of(oids::INT4), dropped: false });
+            out.push(RangeColumn { name: name.clone(), ty: TypeId::of(oids::INT4), dropped: false, mark: Default::default() });
             columns.push(JsonTableColumn::Ordinality { name });
             continue;
         }
         let ty = call.returning(b, number(column, "type"))?;
-        out.push(RangeColumn { name: name.clone(), ty, dropped: false });
+        out.push(RangeColumn { name: name.clone(), ty, dropped: false, mark: Default::default() });
         let format_json = matches!(column.get_key("format"), Some(Jsonb::Bool(true)));
         let env: &dyn TypeEnv = b.env;
         let base = base_type_and_typmod(env, ty.oid, -1).0;

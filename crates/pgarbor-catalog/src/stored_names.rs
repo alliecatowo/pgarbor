@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 
 use crate::env::CatalogEnv;
-use crate::model::{ObjClass, ObjectAddress, StoredCast, StoredExpr};
+use crate::snapshot::UserTypeRef;
+use crate::model::{ObjClass, ObjectAddress, RelKind, RelShape, StoredCast, StoredExpr};
 
 #[derive(Clone, Debug)]
 pub(crate) struct Frame {
@@ -62,7 +63,7 @@ impl Drop for StoredScope {
 }
 
 /// The recorded casts and XML name lists of one stored expression.
-type CastFrame = (Vec<StoredCast>, Vec<Vec<String>>);
+type CastFrame = (Vec<StoredCast>, Vec<Vec<String>>, Vec<RelShape>);
 
 /// Conversions and XML names of the stored expressions being re-bound. A clone starts from a copy, so an env never
 /// sees the frames of another one.
@@ -346,8 +347,62 @@ impl CatalogEnv {
     /// Until the result is dropped, the conversions a stored expression recorded (`StoredExpr::casts`)
     /// take the place of the `pg_cast` rows for the same types, and its `xml_names` are in force.
     pub fn enter_stored_casts(&self, stored: &StoredExpr) -> StoredCastScope<'_> {
-        self.stored_casts.lock().push((stored.casts.clone(), stored.xml_names.clone()));
+        self.stored_casts.lock().push((stored.casts.clone(), stored.xml_names.clone(), stored.shapes.clone()));
         StoredCastScope(&self.stored_casts)
+    }
+
+    /// The columns `rel` had when the innermost stored text being re-bound was written.
+    pub fn stored_shape(&self, rel: Oid) -> Option<RelShape> {
+        self.stored_casts.lock().last()?.2.iter().find(|s| s.rel == rel).cloned()
+    }
+
+    /// `StoredExpr::shapes` for a text that depends on `deps`: the relations it names, and the composite
+    /// types it reads rows of.
+    pub fn shapes_of(&self, deps: &[ObjectAddress]) -> Vec<RelShape> {
+        let snapshot = self.snapshot();
+        let row_type = |oid: Oid| match snapshot.user_type(oid) {
+            Some(UserTypeRef::RowType(relid)) => Some(relid),
+            _ => None,
+        };
+        let mut out: Vec<RelShape> = Vec::new();
+        for dep in deps {
+            let relid = match dep.class {
+                ObjClass::Relation => Some(dep.oid),
+                ObjClass::Type => row_type(dep.oid),
+                ObjClass::Proc => snapshot.function(dep.oid).and_then(|f| row_type(f.ret)),
+                _ => None,
+            };
+            let Some(rel) = relid.and_then(|oid| snapshot.relation(oid)) else { continue };
+            if out.iter().any(|s| s.rel == rel.oid) {
+                continue;
+            }
+            out.push(RelShape {
+                rel: rel.oid,
+                natts: rel.columns.iter().map(|c| c.attnum).max().unwrap_or(0),
+                dropped: rel.columns.iter().filter(|c| c.dropped).map(|c| c.attnum).collect(),
+            });
+        }
+        out
+    }
+
+    /// The shapes to record for a text printed again for this catalog: it names (in its column alias
+    /// lists) every column a relation has now. A composite type keeps its width, because the alias list of
+    /// a function does not take the attributes the type gained.
+    pub fn shapes_of_reprinted(&self, recorded: &[RelShape]) -> Vec<RelShape> {
+        recorded
+            .iter()
+            .map(|old| match self.snapshot().relation(old.rel) {
+                Some(rel) => RelShape {
+                    rel: old.rel,
+                    natts: match rel.kind {
+                        RelKind::CompositeType => old.natts,
+                        _ => rel.columns.iter().map(|c| c.attnum).max().unwrap_or(0),
+                    },
+                    dropped: rel.columns.iter().filter(|c| c.dropped).map(|c| c.attnum).collect(),
+                },
+                None => old.clone(),
+            })
+            .collect()
     }
 
     /// `StoredExpr::xml_names` of the innermost stored expression being re-bound.

@@ -137,7 +137,7 @@ impl<'e> Printer<'e> {
         let scope = ScopeNamer {
             outer,
             names: make_names(range_table, |e| entry_alias(self.env, e), enclosing),
-            cols: range_table.iter().map(|e| entry_cols(self.env, e, &[])).collect(),
+            cols: range_table.iter().map(|e| entry_cols(self.env, e)).collect(),
             qualify: true,
             transparent: false,
             has_range_table: true,

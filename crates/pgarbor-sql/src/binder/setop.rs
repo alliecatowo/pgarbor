@@ -226,7 +226,7 @@ fn derived_select(mut child: BoundQuery) -> Result<BoundQuery> {
     let columns: Vec<RangeColumn> = child
         .output
         .iter()
-        .map(|col| RangeColumn { name: col.name.clone(), ty: col.ty, dropped: false })
+        .map(|col| RangeColumn { name: col.name.clone(), ty: col.ty, dropped: false, mark: Default::default() })
         .collect();
     let mut select = BoundSelect::empty();
     select.range_table.push(RangeEntry {
