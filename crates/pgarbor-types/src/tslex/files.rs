@@ -37,6 +37,9 @@ files![
     "hunspell_sample_long.dict",
     "hunspell_sample_num.affix",
     "hunspell_sample_num.dict",
+    // Of the unaccent and dict_xsyn extensions.
+    "unaccent.rules",
+    "xsyn_sample.rules",
 ];
 
 /// The contents of `<base>.<extension>`, as `get_tsearch_config_filename` finds it.

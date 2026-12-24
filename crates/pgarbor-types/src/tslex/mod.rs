@@ -6,6 +6,7 @@
 
 mod analyze;
 mod chartab;
+mod contrib;
 mod dict;
 mod files;
 mod ispell;

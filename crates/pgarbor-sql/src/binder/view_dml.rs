@@ -539,6 +539,7 @@ pub fn open_view_target(
         Some(base) => relation_range_entry(b, base, Some(&alias_name), false)?,
         None => relation_range_entry(b, rel, Some(&alias_name), false)?,
     };
+    entry.written_alias = alias.is_some();
     entry.visible = true;
     entry.access.select = false;
     entry.access.insert = matches!(kind, DmlKind::Insert | DmlKind::Copy);

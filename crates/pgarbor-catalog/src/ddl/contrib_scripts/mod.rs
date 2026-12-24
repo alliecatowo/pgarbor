@@ -13,3 +13,6 @@ pub(super) mod pg_trgm;
 pub(super) mod pgcrypto;
 pub(super) mod uuid_ossp;
 pub(super) mod xml2;
+pub(super) mod dict_int;
+pub(super) mod dict_xsyn;
+pub(super) mod unaccent;

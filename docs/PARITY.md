@@ -13,6 +13,7 @@ pass every file in the same setup, because some need its C test library or anoth
 |---|---|---|---|
 | | PostgreSQL 18.7 itself | 203 / 235 | 128 / 130 |
 | 2026-12-24 | `45f85f6c3` (`main`) | 163 / 235 | 120 / 130 |
+| 2026-12-24 | `90511f270` | 176 / 235 | 123 / 130 |
 
 The files that still differ are listed in issue #188.
 

@@ -240,6 +240,23 @@ pub(crate) static CONTROLS: &[Control] = &[
         ..NOTHING
     },
     Control {
+        name: "dict_int",
+        versions: &["1.0"],
+        comment: "text search dictionary template for integers",
+        scripts: scripts::dict_int::SCRIPTS,
+        sql: super::contrib_sql::DICT_INT,
+        ..NOTHING
+    },
+    Control {
+        name: "dict_xsyn",
+        versions: &["1.0"],
+        comment: "text search dictionary template for extended synonym processing",
+        scripts: scripts::dict_xsyn::SCRIPTS,
+        trusted: false,
+        sql: super::contrib_sql::DICT_XSYN,
+        ..NOTHING
+    },
+    Control {
         name: "earthdistance",
         versions: &["1.1", "1.2"],
         comment: "calculate great-circle distances on the surface of the Earth",
@@ -291,6 +308,14 @@ pub(crate) static CONTROLS: &[Control] = &[
         comment: "PL/pgSQL procedural language",
         relocatable: false,
         schema: Some("pg_catalog"),
+        ..NOTHING
+    },
+    Control {
+        name: "unaccent",
+        versions: &["1.1"],
+        comment: "text search dictionary that removes accents",
+        scripts: scripts::unaccent::SCRIPTS,
+        sql: super::contrib_sql::UNACCENT,
         ..NOTHING
     },
     Control {
@@ -694,7 +719,15 @@ impl<'a> CatalogTxn<'a> {
             let array = (t.array_type != 0).then_some(t.array_type);
             std::iter::once(*o).chain(array).map(ObjectAddress::type_)
         });
-        let created: Vec<ObjectAddress> = functions.chain(types).collect();
+        let dictionaries = snap.data().ext.iter().filter_map(|(o, object)| {
+            let class = match object {
+                ExtObject::TsDict(_) => ObjClass::TsDictionary,
+                ExtObject::TsTemplate(_) => ObjClass::TsTemplate,
+                _ => return None,
+            };
+            (!before.data().ext.contains_key(o)).then(|| ObjectAddress::new(class, *o))
+        });
+        let created: Vec<ObjectAddress> = functions.chain(types).chain(dictionaries).collect();
         let mut extension = snap
             .user_extensions()
             .find(|e| e.name == plan.control.name)
