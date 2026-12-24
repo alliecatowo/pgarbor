@@ -207,3 +207,20 @@ fn cursors_over_transition_tables_end_with_the_trigger() {
     execute(&mut s, "BEGIN; INSERT INTO m VALUES (1)");
     check(&mut s, &[("FETCH ALL FROM kc", "34000 cursor \"kc\" does not exist")]);
 }
+
+/// Release note item 37: a string past PostgreSQL's limit is its error, not an allocation of any size.
+#[test]
+fn built_strings_stop_at_the_limit() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    for sql in [
+        "SELECT length(concat_ws(repeat(',', 100000), VARIADIC array_fill('x'::text, array[20000])))",
+        "SELECT length(array_to_string(array_fill('x'::text, array[20000]), repeat(',', 100000)))",
+        "SELECT length(string_agg('x', repeat(',', 100000))) FROM generate_series(1, 20000)",
+        "SELECT length(regexp_replace(repeat('a', 20000), 'a', repeat('b', 100000), 'g'))",
+        "SELECT length(format(repeat('%1$s', 20000), repeat('b', 100000)))",
+    ] {
+        let shown = seen(&mut s, sql);
+        assert!(shown.starts_with("54000 string buffer exceeds maximum allowed length (1073741823 bytes)"), "{sql}: {shown}");
+    }
+}

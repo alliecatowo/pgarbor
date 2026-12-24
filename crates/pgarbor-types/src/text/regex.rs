@@ -2320,8 +2320,9 @@ fn replace_core(s: &str, p: &str, r: &str, flags: RegexFlags, search_start: usiz
             continue;
         }
         if so > data_pos {
-            out.push_str(subj.slice(data_pos, so));
+            crate::text::format::push_checked(&mut out, subj.slice(data_pos, so))?;
         }
+        crate::text::format::check_room(out.len(), r.len())?;
         append_replacement(&mut out, &rc, &subj, &slots);
         data_pos = eo;
         if n > 0 {
@@ -2333,7 +2334,7 @@ fn replace_core(s: &str, p: &str, r: &str, flags: RegexFlags, search_start: usiz
         }
     }
     if data_pos < len {
-        out.push_str(subj.slice(data_pos, len));
+        crate::text::format::push_checked(&mut out, subj.slice(data_pos, len))?;
     }
     Ok(out)
 }
