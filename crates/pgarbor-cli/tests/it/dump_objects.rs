@@ -128,6 +128,44 @@ fn a_schema_only_dump_creates_the_large_object_its_comment_names() {
 }
 
 #[test]
+fn a_schema_dump_and_a_data_dump_load_one_large_object_into_one_target() {
+    // PostgreSQL 18.6: the data section creates a large object only when the schema has not, so the schema
+    // and the data of one database load one after the other, and the object keeps its contents and comment.
+    let c = Cli::new();
+    c.init();
+    json_ok(c.sql("main", "SELECT lo_from_bytea(43, '\\x0102'); COMMENT ON LARGE OBJECT 43 IS 'kept'"));
+    let schema = c.dir.path().join("schema.sql");
+    let data = c.dir.path().join("data.sql");
+    ok(c.run(&["dump", path(&c.db), "--schema-only", "--output", path(&schema)]));
+    ok(c.run(&["dump", path(&c.db), "--data-only", "--output", path(&data)]));
+    let copy = c.dir.path().join("copy.pgarbor");
+    ok(c.run(&["init", path(&copy)]));
+    ok(c.run(&["import", path(&schema), "--db", path(&copy)]));
+    ok(c.run(&["import", path(&data), "--db", path(&copy)]));
+    let ask = |db: &std::path::Path| {
+        let question = "SELECT m.oid, encode(lo_get(m.oid), 'hex'), d.description FROM pg_largeobject_metadata m LEFT JOIN pg_description d ON d.objoid = m.oid AND d.classoid = 'pg_largeobject'::regclass";
+        json_ok(c.run(&["--json", "exec", path(db), "--branch", "main", "-c", question]))["statements"][0]["rows"].clone()
+    };
+    assert_eq!(ask(&c.db), ask(&copy), "{}", std::fs::read_to_string(&data).unwrap());
+}
+
+#[test]
+fn a_data_only_dump_loads_into_an_empty_target_with_its_large_object() {
+    // PostgreSQL 18.6 writes the large object's lo_create in the data section, so the data alone creates it.
+    let c = Cli::new();
+    c.init();
+    json_ok(c.sql("main", "SELECT lo_from_bytea(43, '\\x0102')"));
+    let data = c.dir.path().join("data.sql");
+    ok(c.run(&["dump", path(&c.db), "--data-only", "--output", path(&data)]));
+    let copy = c.dir.path().join("copy.pgarbor");
+    ok(c.run(&["init", path(&copy)]));
+    ok(c.run(&["import", path(&data), "--db", path(&copy)]));
+    let question = "SELECT m.oid, encode(lo_get(m.oid), 'hex') FROM pg_largeobject_metadata m";
+    let ask = |db: &std::path::Path| json_ok(c.run(&["--json", "exec", path(db), "--branch", "main", "-c", question]))["statements"][0]["rows"].clone();
+    assert_eq!(ask(&c.db), ask(&copy), "{}", std::fs::read_to_string(&data).unwrap());
+}
+
+#[test]
 fn a_reload_loads_the_identity_values_of_a_partition_that_inherits_always() {
     // PostgreSQL 18.6: the partition's id is GENERATED ALWAYS (inherited, not local), so a row with a saved
     // value needs OVERRIDING SYSTEM VALUE.

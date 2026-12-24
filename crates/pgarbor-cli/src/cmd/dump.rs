@@ -529,7 +529,7 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
     relation_privileges.extend(super::dump_extras::relation_privileges(s,&mut blockers)?);
     relation_privileges.extend(super::dump_extras::routine_privileges(s,&mut blockers)?);
     relation_privileges.extend(super::dump_extras::language_privileges(s,&mut blockers)?);
-    let (large_creates,large_contents,large_definitions)=super::dump_extras::large_objects(s,&mut blockers)?;
+    let (large_creates,large_contents,large_definitions)=super::dump_extras::large_objects(s,&mut blockers,args.data_only)?;
     // A sequence outside the inventory is not created, so nothing that names it can be reloaded.
     if !args.data_only {
         let listed=|oid:&str|relations.iter().find(|r|r.first().and_then(|v|v.as_deref())==Some(oid));

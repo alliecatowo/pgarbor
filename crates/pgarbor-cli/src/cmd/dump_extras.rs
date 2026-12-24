@@ -537,15 +537,20 @@ pub(super) fn routine_privileges(s: &mut pgarbor::Session, blockers: &mut Vec<St
 }
 
 /// The large objects: their `lo_create` (the schema, which the definitions name), their contents as `lo_put`
-/// (the data), and their owner, comment and privileges (the definitions).
-pub(super) fn large_objects(s: &mut pgarbor::Session, blockers: &mut Vec<String>) -> CliResult<(String, String, Vec<String>)> {
+/// (the data), and their owner, comment and privileges (the definitions). A data-only dump creates an object
+/// only if it does not exist, since a schema restored first has created it already.
+pub(super) fn large_objects(s: &mut pgarbor::Session, blockers: &mut Vec<String>, data_only: bool) -> CliResult<(String, String, Vec<String>)> {
     let roles = role_names(s)?;
     let mut creates = String::new();
     let mut contents = String::new();
     let mut definitions = Vec::new();
     for r in text_rows(s, "SELECT m.oid, m.lomowner FROM pg_largeobject_metadata m ORDER BY m.oid")? {
         let oid = required(&r, 0)?;
-        creates.push_str(&format!("SELECT pg_catalog.lo_create({oid});\n"));
+        if data_only {
+            creates.push_str(&format!("SELECT pg_catalog.lo_create({oid}) WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_largeobject_metadata WHERE oid = {oid});\n"));
+        } else {
+            creates.push_str(&format!("SELECT pg_catalog.lo_create({oid});\n"));
+        }
         if let Some(hex) = text_rows(s, &format!("SELECT encode(lo_get({oid}), 'hex')"))?.first().and_then(|row| row.first()).and_then(|v| v.as_deref()).filter(|h| !h.is_empty()) {
             contents.push_str(&format!("SELECT pg_catalog.lo_put({oid}, 0, {});\n", quote_literal(&format!("\\x{hex}"))?));
         }
