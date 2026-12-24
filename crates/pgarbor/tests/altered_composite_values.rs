@@ -7,15 +7,12 @@ use support::{execute, seen, session};
 const STALE: &str = "22P07 row type of datum tuple was altered after the datum's creation";
 
 #[test]
-fn a_cursor_row_is_refused_once_a_field_changed_type() {
+fn a_variable_is_refused_once_a_field_of_its_type_changed() {
     let db = Database::in_memory().expect("create");
     let mut s = session(&db, "main");
     execute(&mut s, "CREATE TYPE t AS (a int, b bytea)");
-    execute(&mut s, "BEGIN");
-    execute(&mut s, "DECLARE c CURSOR FOR SELECT '(1,\\\\x41)'::t FROM generate_series(1, 2)");
-    execute(&mut s, "ALTER TYPE t ALTER ATTRIBUTE b TYPE text");
-    assert_eq!(seen(&mut s, "FETCH ALL FROM c"), STALE);
-    execute(&mut s, "ROLLBACK");
+    execute(&mut s, "CREATE FUNCTION f() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r t; BEGIN r := ROW(1, 'x'::bytea)::t; ALTER TYPE t ALTER ATTRIBUTE b TYPE text; RETURN r::text; END $$");
+    assert_eq!(seen(&mut s, "SELECT f()"), STALE);
 }
 
 #[test]
@@ -34,10 +31,24 @@ fn an_index_is_not_dropped_while_it_is_rebuilt_concurrently() {
     let db = Database::in_memory().expect("create");
     let mut s = session(&db, "main");
     execute(&mut s, "CREATE TABLE t (i int); INSERT INTO t VALUES (1)");
-    execute(&mut s, "CREATE FUNCTION f(int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'begin drop index if exists public.other; return $1; end'");
+    execute(&mut s, "CREATE FUNCTION g() RETURNS void LANGUAGE plpgsql AS 'begin drop index if exists public.other; end'");
+    execute(&mut s, "CREATE FUNCTION f(int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'begin perform public.g(); return $1; end'");
     execute(&mut s, "CREATE INDEX one ON t (f(i)); CREATE INDEX other ON t (i)");
     assert_eq!(
         seen(&mut s, "REINDEX TABLE CONCURRENTLY t"),
         "55006 cannot DROP INDEX \"other\" because it is being used by active queries in this session"
+    );
+}
+
+#[test]
+fn a_domain_check_cannot_alter_the_table_whose_statistics_are_restored() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE r (id uuid)");
+    execute(&mut s, "CREATE FUNCTION f(uuid) RETURNS boolean LANGUAGE plpgsql AS 'begin alter table public.r alter column id type text; return true; end'");
+    execute(&mut s, "CREATE DOMAIN d AS uuid CHECK (f(VALUE)); ALTER TABLE r ALTER COLUMN id TYPE d");
+    assert_eq!(
+        seen(&mut s, "SELECT pg_restore_attribute_stats('schemaname', 'public', 'relname', 'r', 'attname', 'id', 'inherited', false, 'most_common_vals', '{00000000-0000-0000-0000-000000000000}'::text, 'most_common_freqs', '{1}'::real[])"),
+        "55006 cannot ALTER TABLE \"r\" because it is being used by active queries in this session"
     );
 }
