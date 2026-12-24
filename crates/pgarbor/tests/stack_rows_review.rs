@@ -22,3 +22,36 @@ fn sort_keys_written_alike_keep_their_own_values() {
     assert_eq!(got, int8s(&[[1, 2], [3, 4]]));
     assert_eq!(rows(&mut s, "SELECT last_value, currval('n') FROM other"), int8s(&[[2, 4]]));
 }
+
+#[test]
+fn a_unique_index_under_another_equality_does_not_make_a_join_unique() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    for (name, body) in [
+        ("s_lt", "$1 < $2 or ($1 = $2 and scale($1) < scale($2))"),
+        ("s_le", "$1 < $2 or ($1 = $2 and scale($1) <= scale($2))"),
+        ("s_eq", "$1 = $2 and scale($1) = scale($2)"),
+        ("s_ge", "$1 > $2 or ($1 = $2 and scale($1) >= scale($2))"),
+        ("s_gt", "$1 > $2 or ($1 = $2 and scale($1) > scale($2))"),
+    ] {
+        execute(&mut s, &format!("CREATE FUNCTION {name}(numeric, numeric) RETURNS bool LANGUAGE sql IMMUTABLE AS 'select {body}'"));
+    }
+    execute(&mut s, "CREATE FUNCTION s_cmp(numeric, numeric) RETURNS int LANGUAGE sql IMMUTABLE AS 'select case when $1 < $2 then -1 when $1 > $2 then 1 else sign(scale($1) - scale($2))::int end'");
+    for (op, name) in [("<<<", "s_lt"), ("<<=", "s_le"), ("===", "s_eq"), (">>=", "s_ge"), (">>>", "s_gt")] {
+        execute(&mut s, &format!("CREATE OPERATOR {op} (leftarg = numeric, rightarg = numeric, function = {name})"));
+    }
+    execute(&mut s, "CREATE OPERATOR CLASS s_ops FOR TYPE numeric USING btree AS OPERATOR 1 <<<, OPERATOR 2 <<=, OPERATOR 3 ===, OPERATOR 4 >>=, OPERATOR 5 >>>, FUNCTION 1 s_cmp(numeric, numeric)");
+    execute(&mut s, "CREATE TABLE l (x numeric)");
+    execute(&mut s, "CREATE TABLE r (y numeric)");
+    execute(&mut s, "CREATE UNIQUE INDEX ON r (y s_ops)");
+    execute(&mut s, "INSERT INTO l VALUES (1)");
+    execute(&mut s, "INSERT INTO r VALUES (1.0), (1.00)");
+    // `=` matches both rows of `r`.
+    for sql in [
+        "SELECT count(*) FROM (SELECT l.x FROM l LEFT JOIN r ON r.y = l.x) q",
+        "SELECT count(*) FROM (SELECT l.x FROM l LEFT JOIN r ON r.y = 1) q",
+        "SELECT count(*) FROM l JOIN r ON r.y = l.x",
+    ] {
+        assert_eq!(rows(&mut s, sql), vec![vec![Datum::Int8(2)]], "{sql}");
+    }
+}
