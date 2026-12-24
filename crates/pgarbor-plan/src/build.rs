@@ -1220,6 +1220,7 @@ mod tests {
             name: name.to_string(),
             ty: TypeId::INT4,
             dropped: false,
+            mark: Default::default(),
         }
     }
 
