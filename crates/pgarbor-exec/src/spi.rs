@@ -271,15 +271,18 @@ pub(crate) fn in_own_snapshot<T>(
         if let (Some(e), None) = (retry.take(), &outer) {
             return Err(e);
         }
-        let caller = match outer.is_some().then(|| follow_catalog(cx)).transpose() {
+        let behind = std::mem::take(&mut cx.stmt.catalog_behind);
+        let caller = match (outer.is_some() || behind).then(|| follow_catalog(cx)).transpose() {
             Ok(caller) => caller.flatten(),
             Err(e) => {
+                cx.stmt.catalog_behind = behind;
                 outer.map_or(Ok(()), |o| cx.txn.pop_statement_snapshot(o))?;
                 return Err(e);
             }
         };
         let (writes, notices) = (cx.txn.writes_so_far(), cx.se.notices.borrow().len());
         let out = statement(cx);
+        cx.stmt.catalog_behind = behind;
         let popped = outer.map_or(Ok(()), |o| cx.txn.pop_statement_snapshot(o));
         let out = out.and_then(|value| popped.map(|()| value));
         // What the statement itself did to the catalog stays.

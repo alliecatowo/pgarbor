@@ -2188,6 +2188,24 @@ mod tests {
     }
 
     #[test]
+    fn not_valid_not_null_is_not_a_fact_until_validated() -> Result<()> {
+        // PG 18.7: attnotnull is set by a NOT VALID NOT NULL, but only a validated constraint
+        // proves that no row holds NULL (the planner and replica identity ask not_null_proven).
+        let (mut kv, env) = setup()?;
+        let t = rel_oid(&env, "t");
+        let mut nn = ConstraintSpec::new(ConstraintSpecKind::NotNull { column: "a".to_string(), no_inherit: false });
+        nn.not_valid = true;
+        let (_, env) = testing::run(&mut kv, &env, |tx| tx.add_constraint(t, &nn).map(|_| ()))?;
+        let snap = env.snapshot();
+        assert_eq!(snap.relation(t).and_then(|r| r.column_by_name("a")).map(|c| c.not_null), Some(true));
+        assert!(snap.not_null_constraint(t, 2).is_some_and(|c| !c.validated));
+        assert!(!snap.not_null_proven(t, 2));
+        let (_, env) = testing::run(&mut kv, &env, |tx| tx.validate_constraint(t, "t_a_not_null"))?;
+        assert!(env.snapshot().not_null_proven(t, 2));
+        Ok(())
+    }
+
+    #[test]
     fn not_null_reuse_and_drop() -> Result<()> {
         let (mut kv, env) = setup()?;
         let t = rel_oid(&env, "t");
@@ -2237,7 +2255,7 @@ mod tests {
             opclass_options: Vec::new(),
             entry_collation: 0,
         };
-        let mk = |oid: Oid, cols: &[i16], primary: bool, unique: bool| Index { filenode: 0,
+        let mk = |oid: Oid, cols: &[i16], primary: bool, unique: bool| Index { checked_with: 0, filenode: 0,
             tablespace: 0,
             oid,
             name: format!("i{oid}"),
@@ -2263,6 +2281,7 @@ mod tests {
             persistence: Persistence::Permanent,
             parent: 0,
             citext_by_ctype: true,
+            keys_by_opclass: true,
         };
         data.indexes.insert(20010, mk(20010, &[1, 2], false, true));
         data.indexes.insert(20011, mk(20011, &[2, 1], true, true));

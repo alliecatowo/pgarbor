@@ -848,7 +848,7 @@ mod tests {
         });
         let mut unlogged = relation(16387, "u", RelKind::Table, 1);
         unlogged.persistence = Persistence::Unlogged;
-        let index = Index { filenode: 0,
+        let index = Index { checked_with: 0, filenode: 0,
             tablespace: 0,
             oid: 16388,
             name: "t_c1_idx".to_string(),
@@ -887,6 +887,7 @@ mod tests {
             persistence: Persistence::Permanent,
             parent: 0,
             citext_by_ctype: true,
+            keys_by_opclass: true,
         };
         let seq = Sequence {
             oid: 16389,

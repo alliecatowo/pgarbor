@@ -60,7 +60,7 @@ pub(crate) fn problem(st: &mut PlannerState, lp: &LogicalPlan) -> Result<Option<
     p.entries.resize_with(most as usize + 1, || None);
     p.base = ids.iter().copied().collect();
     let mut next = most + 1;
-    let (mut tree, visible) = p.convert(st, lp, &mut next)?;
+    let (mut tree, visible) = p.convert(st, lp, &mut next, &Visible::default())?;
     p.reduce_to_anti(&mut tree, &mut Vec::new())?;
     Ok(Some((p, tree, visible)))
 }
@@ -78,15 +78,18 @@ fn entries_of(lp: &LogicalPlan, out: &mut Vec<u32>) {
 }
 
 impl Problem {
-    fn convert(&mut self, st: &mut PlannerState, lp: &LogicalPlan, next: &mut u32) -> Result<(Tree, Visible)> {
+    /// `outer` is how the entries to the left of this part read, which a LATERAL item inside it may name.
+    fn convert(&mut self, st: &mut PlannerState, lp: &LogicalPlan, next: &mut u32, outer: &Visible) -> Result<(Tree, Visible)> {
         pgarbor_common::stack::check()?;
         match &lp.node {
             LogicalNode::Join(j) => {
                 let (kind, reversed) = kind_of(j.join_type);
                 let (left, right) = if reversed { (&j.right, &j.left) } else { (&j.left, &j.right) };
-                let (left, mut visible) = self.convert(st, left, next)?;
-                let (right, others) = self.convert(st, right, next)?;
-                let mut both = visible.clone();
+                let (left, mut visible) = self.convert(st, left, next, outer)?;
+                let mut beside = outer.clone();
+                beside.extend(visible.iter().map(|(k, v)| (*k, *v)));
+                let (right, others) = self.convert(st, right, next, &beside)?;
+                let mut both = beside;
                 both.extend(others.iter().map(|(k, v)| (*k, *v)));
                 let quals = subplan::process_sublinks_in(st, j.quals.clone())?;
                 let quals = self.place_all(quals, &both)?;
@@ -105,9 +108,11 @@ impl Problem {
             }
             LogicalNode::Filter(f) => {
                 let LogicalFilter { input, quals } = f.as_ref();
-                let (input, visible) = self.convert(st, input, next)?;
+                let (input, visible) = self.convert(st, input, next, outer)?;
                 let quals = subplan::process_sublinks_in(st, quals.clone())?;
-                let quals = self.place_all(quals, &visible)?;
+                let mut named = outer.clone();
+                named.extend(visible.iter().map(|(k, v)| (*k, *v)));
+                let quals = self.place_all(quals, &named)?;
                 Ok((Tree::Where { input: Box::new(input), quals }, visible))
             }
             LogicalNode::Scan(scan) => {
@@ -122,8 +127,11 @@ impl Problem {
                     }
                     quals.retain(|q| !own.policies.iter().any(|p| p.qual == *q));
                     if let ScanSource::Table { table, .. } = &own.source {
-                        let columns = st.ctx.env.snapshot().relation(table.oid).map(|r| r.columns.as_slice()).unwrap_or_default();
-                        self.classes.not_null.extend(columns.iter().filter(|c| c.not_null).map(|c| (id, c.attnum)));
+                        let snap = st.ctx.env.snapshot();
+                        let columns = snap.relation(table.oid).map(|r| r.columns.as_slice()).unwrap_or_default();
+                        self.classes.not_null.extend(
+                            columns.iter().filter(|c| c.not_null && snap.not_null_proven(table.oid, c.attnum)).map(|c| (id, c.attnum)),
+                        );
                     }
                 }
                 let entry = Entry {
@@ -144,6 +152,9 @@ impl Problem {
                 }
                 let mut tree = Tree::Entry(id);
                 if !quals.is_empty() {
+                    let mut named = outer.clone();
+                    named.insert(id, Relids::EMPTY);
+                    let quals = self.place_all(quals, &named)?;
                     tree = Tree::Where { input: Box::new(tree), quals };
                 }
                 Ok((tree, Visible::from([(id, Relids::EMPTY)])))
@@ -474,7 +485,7 @@ impl Search {
         };
         let Some(node) = node else { return Ok(()) };
         let checks = if needs.is_empty() { Vec::new() } else { self.checks(st, id, needs) };
-        if matches!(&node.kind, NodeKind::Result(r) if r.one_time_filter.as_ref().is_some_and(BoundExpr::is_false_const)) {
+        if returns_nothing(&node) {
             self.nothing(at, node);
             return Ok(());
         }
@@ -903,3 +914,14 @@ pub(crate) fn read(st: &mut PlannerState, plan: &LogicalPlan, s: &Scanned) -> Re
     st.wanted = Some(Wanted { keys: s.names.clone(), loops: s.loops, pick: Some(s.pick.clone()), ..Wanted::default() });
     crate::planner::plan_logical(st, &plan)
 }
+
+/// PG `is_dummy_rel`: a `Result` that never runs, also with set-returning functions computed over it.
+fn returns_nothing(node: &PlanNode) -> bool {
+    match &node.kind {
+        NodeKind::Result(r) => r.one_time_filter.as_ref().is_some_and(BoundExpr::is_false_const),
+        NodeKind::ProjectSet(p) => returns_nothing(&p.input),
+        NodeKind::Project(p) => returns_nothing(&p.input),
+        _ => false,
+    }
+}
+

@@ -302,6 +302,9 @@ fn bind_parse(b: &mut Binder, f: &Function, unique: bool, ec: ExprCtx) -> Result
         }
     } else if formatted {
         arg.expr
+    } else if pgarbor_types::TypeEnv::user_cast(b.env, arg.ty().oid, oids::JSON).is_some() {
+        // A type with its own cast to json is converted by that cast.
+        coerce::coerce_strict(b, &arg, TypeId::JSON, CastContext::Explicit, CoercionForm::Implicit)?
     } else {
         let at = arg.pos;
         if !matches!(arg.ty().oid, oids::JSON | oids::JSONB | oids::BYTEA) && category(b, arg.ty()) != b'S' {

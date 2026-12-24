@@ -44,7 +44,7 @@ static INDEXES: LazyLock<Vec<Index>> = LazyLock::new(|| {
                     })
                 })
                 .collect::<Vec<_>>();
-            Some(Index { filenode: 0,
+            Some(Index { checked_with: 0, filenode: 0,
                 oid: system.oid,
                 name: index.name.to_string(),
                 namespace: PG_CATALOG,
@@ -70,6 +70,7 @@ static INDEXES: LazyLock<Vec<Index>> = LazyLock::new(|| {
                 parent: 0,
                 tablespace: if crate::builtin::is_shared_relation(system.table) { crate::builtin::GLOBAL_TABLESPACE } else { 0 },
                 citext_by_ctype: true,
+                keys_by_opclass: true,
             })
         })
         .collect()

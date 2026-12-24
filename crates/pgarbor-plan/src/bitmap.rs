@@ -28,7 +28,7 @@ use pgarbor_types::{oids, registry, TypeEnv, TypeId};
 
 use crate::context::PlannerState;
 use crate::cost;
-use pgarbor_sql::predicate::implied_by;
+use crate::proof::implied;
 use crate::index::{coerce_value, implied_prefix_test, index_ref, value_ok};
 use crate::plan::{
     BitmapIndexScan, Estimate, IndexProbe, MethodSearch, NodeKind, OutCol, PlanNode, ProbeTest, SortKeySpec, TableRef,
@@ -159,7 +159,7 @@ pub(crate) fn direct_scans<'c>(
             Some(m) => (m.probes, m.conds, m.used.iter().filter_map(|&pos| quals.get(pos).cloned()).collect()),
             None => (Vec::new(), Vec::new(), Vec::new()),
         };
-        let left = all.iter().filter(|q| !matched.contains(q) && !implied_by(&c.predicate, q)).cloned().collect();
+        let left = all.iter().filter(|q| !matched.contains(q) && !implied(env, &c.predicate, q)).cloned().collect();
         out.push(Direct { index: c.index, search: MethodSearch { probes, order_by, backward: c.index.method == IndexMethod::Hash }, conds, predicate: c.predicate, left });
     }
     Ok(out)
@@ -222,7 +222,7 @@ fn candidates<'c>(st: &mut PlannerState<'c>, table: &TableRef, rt: u32, quals: &
     'next: for index in env.snapshot().indexes_of(table.oid) {
         if !index.valid
             || !env.index_covers_snapshot(index)
-            || index.stale_citext_fold(env)
+            || index.stale_keys(env).is_some()
             || index.method == IndexMethod::Btree
             || index.key_columns().iter().any(|k| key_rule(env, k.opclass).is_none_or(|r| r == KeyRule::Ordered))
         {
@@ -232,7 +232,7 @@ fn candidates<'c>(st: &mut PlannerState<'c>, table: &TableRef, rt: u32, quals: &
         if let Some(pred) = &index.predicate {
             let Some(pred) = key_expr(st, pred, table.oid, rt)? else { continue };
             predicate = split_conjuncts(pred);
-            if !predicate.iter().all(|p| implied_by(quals, p)) {
+            if !predicate.iter().all(|p| implied(env, quals, p)) {
                 continue;
             }
         }
@@ -333,7 +333,7 @@ fn best_match(env: &CatalogEnv, all: &[Candidate], quals: &[BoundExpr], rt: u32)
                 m.used.push(pos);
             }
         }
-        let unproven: Vec<BoundExpr> = c.predicate.iter().filter(|p| !implied_by(&m.recheck, p)).cloned().collect();
+        let unproven: Vec<BoundExpr> = c.predicate.iter().filter(|p| !implied(env, &m.recheck, p)).cloned().collect();
         m.recheck.extend(unproven);
         best = Some((score, m));
     }

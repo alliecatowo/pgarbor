@@ -168,13 +168,13 @@ fn call_result(f: &Function, value: &BoundExpr) -> Oid {
 }
 
 /// A strict function is inlined only if its body is NULL whenever any of the `params` arguments is.
-fn is_strict_in_all(body: &BoundExpr, params: usize) -> bool {
+pub(super) fn is_strict_in_all(body: &BoundExpr, params: usize) -> bool {
     let mut strict = true;
     let mut seen = vec![false; params];
     body.walk(&mut |e| {
         strict &= match &e.kind {
             // PostgreSQL does not count `CURRENT_DATE` and its like among the calls that are not strict.
-            ExprKind::Param(_) | ExprKind::Const(_) | ExprKind::SqlValue(_) => true,
+            ExprKind::Param(_) | ExprKind::Column(_) | ExprKind::Const(_) | ExprKind::SqlValue(_) => true,
             ExprKind::Cast(c) => c.plan.steps.iter().all(|step| match step {
                 CastStep::Func { proc, .. } => builtin_proc(*proc).is_some_and(|p| p.strict),
                 _ => true,

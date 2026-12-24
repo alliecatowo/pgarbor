@@ -1,8 +1,9 @@
 //! SQL/JSON query functions, `JSON_TABLE`, `IS JSON` and the constructors (PG `ExecEvalJsonExpr`,
 //! `ExecEvalJsonConstructor`, `nodeTableFuncscan.c` / `JsonTable*`).
+use crate::json_casts::{self, JsonArgs};
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_sql::ir::{
-    BoundExpr, CastExpr, ExprKind, IsJsonExpr, IsJsonKind, JsonBehavior, JsonCtorExpr, JsonCtorKind, JsonTableColumn, JsonTableExpr, JsonTableLevel,
+    BoundExpr, ExprKind, IsJsonExpr, IsJsonKind, JsonBehavior, JsonCtorExpr, JsonCtorKind, JsonTableColumn, JsonTableExpr, JsonTableLevel,
     JsonWrapper, SqlJsonExpr, SqlJsonOp,
 };
 use pgarbor_types::text::encoding::{TextCodec, UTF8};
@@ -69,6 +70,9 @@ fn passing(ex: &mut Executor, list: &[(String, BoundExpr)], row: &[Datum]) -> Re
                         // Any other type passes as its `to_jsonb` value (PG `transformJsonPassingArgs` gives
                         // such an argument FORMAT JSON), so an array or a point is a JSON value too.
                         None => {
+                            let args = std::slice::from_ref(other);
+                            let converted = json_casts::convert_args(ex.cx, JsonArgs::Values, args, &[e.ty])?;
+                            let other = converted.first().unwrap_or(other);
                             let json = with_func_ctx(&*ex.cx, &[], e.ty, |f| {
                                 pgarbor_types::json::build::datum_to_jsonb(other, e.ty, f)
                             })?;
@@ -378,36 +382,54 @@ fn default_value(ex: &mut Executor, e: &SqlJsonExpr, empty: bool, d: &BoundExpr,
         };
         return coerce_item(ex, e, Some(Item::Json(Cow::Owned(json))), row).map_err(|err| coercion_error(err, empty, "DEFAULT"));
     }
-    ex.cx.stmt.soft_failed = None;
-    let value = eval(ex, d, row);
-    // With ERROR ON ERROR nothing here is a soft error. Otherwise PG `ExecInitJsonExpr` collects the soft
-    // errors of the default and rethrows them, naming the clause, only when its top node is an I/O
-    // conversion, a domain check or a coercion it runs itself: a boolean default of a type other than
-    // integer (`transformJsonBehavior`). Under any other node the default is silently NULL.
+    // With ERROR ON ERROR nothing here is a soft error.
     if matches!(e.on_error, Some(JsonBehavior::Error)) {
-        return value;
+        return eval(ex, d, row);
     }
-    let Err(err) = value else { return value };
-    // An immutable conversion is folded by PG's planner, so its error is raised as it is.
-    let stable = d.volatility() != pgarbor_types::catalog_data::Volatility::Immutable;
-    let rethrown = match &d.kind {
-        ExprKind::CoerceToDomain(_) => true,
+    eval_soft_default(ex, d, row).map_err(|(err, soft)| if soft { coercion_error(err, empty, "DEFAULT") } else { err })
+}
+
+/// Evaluate a DEFAULT behavior value the way PG does with an error-save context: the input function of
+/// a conversion and a domain's checks, at any level of the coercions on top of the value, report their
+/// errors softly; a function that raises does not. The flag of an error says which of the two it is.
+fn eval_soft_default(ex: &mut Executor, d: &BoundExpr, row: &[Datum]) -> std::result::Result<Datum, (PgError, bool)> {
+    let arg = match &d.kind {
+        ExprKind::Cast(c) => &c.arg,
+        ExprKind::CoerceToDomain(c) => &c.arg,
+        _ => return eval(ex, d, row).map_err(|err| (err, false)),
+    };
+    let value = eval_soft_default(ex, arg, row)?;
+    let mut node = d.clone();
+    let soft = match &mut node.kind {
+        ExprKind::CoerceToDomain(c) => {
+            c.arg.kind = ExprKind::Const(value);
+            true
+        }
         ExprKind::Cast(c) => {
-            let env: &dyn TypeEnv = &ex.cx.se.env;
-            err.sqlstate == SqlState::CHECK_VIOLATION
-                || (stable && matches!(c.plan.steps.last(), Some(CastStep::ViaIo { .. } | CastStep::DomainCheck { .. })))
-                || (c.arg.ty.oid == oids::BOOL && pgarbor_types::registry::base_type(env, d.ty.oid) != oids::INT4)
+            // PG converts a constant through an immutable input function while planning: a hard error.
+            let folded = matches!(c.arg.kind, ExprKind::Const(_)) && immutable_input(&ex.cx.se.env, d.ty.oid);
+            c.arg.kind = ExprKind::Const(value);
+            let via_io = c.plan.steps.iter().any(|step| matches!(step, CastStep::ViaIo { .. }));
+            // PG coerces a boolean default at run time (`json_populate_type`) unless the type is integer.
+            let boolean = c.arg.ty.oid == oids::BOOL
+                && pgarbor_types::registry::base_type(&ex.cx.se.env, d.ty.oid) != oids::INT4;
+            boolean || (via_io && !folded)
         }
         _ => false,
     };
-    if rethrown {
-        return Err(coercion_error(err, empty, "DEFAULT"));
-    }
-    let failed = ex.cx.stmt.soft_failed.take();
-    let soft = stable
-        && catchable(&err)
-        && d.any(&mut |x| matches!(&x.kind, ExprKind::Cast(c) if Some(std::ptr::from_ref::<CastExpr>(c) as usize) == failed));
-    if soft { Ok(Datum::Null) } else { Err(err) }
+    eval(ex, &node, row).map_err(|err| {
+        let soft = soft || (matches!(d.kind, ExprKind::Cast(_)) && err.sqlstate == SqlState::CHECK_VIOLATION);
+        (err, soft)
+    })
+}
+
+/// Whether the input function of `ty` is immutable, among the types a JSON value is commonly read as.
+fn immutable_input(env: &dyn TypeEnv, ty: u32) -> bool {
+    matches!(
+        pgarbor_types::registry::base_type(env, ty),
+        oids::BOOL | oids::INT2 | oids::INT4 | oids::INT8 | oids::FLOAT4 | oids::FLOAT8 | oids::NUMERIC
+            | oids::TEXT | oids::VARCHAR | oids::JSON | oids::JSONB | oids::UUID | oids::BYTEA
+    )
 }
 
 /// A bound expression that is the NULL constant (possibly under a cast).
@@ -564,6 +586,17 @@ pub fn eval_json_ctor(ex: &mut Executor, e: &JsonCtorExpr, ty: TypeId, row: &[Da
     for a in &e.args {
         args.push(eval(ex, a, row)?);
         types.push(a.ty);
+    }
+    // The constructors and JSON_SCALAR build JSON from arbitrary values.
+    let layout = match e.kind {
+        JsonCtorKind::Object => Some(JsonArgs::Pairs),
+        JsonCtorKind::Array | JsonCtorKind::Scalar | JsonCtorKind::Format { .. } => Some(JsonArgs::Values),
+        _ => None,
+    };
+    if let Some(layout) = layout {
+        if let std::borrow::Cow::Owned(converted) = json_casts::convert_args(ex.cx, layout, &args, &types)? {
+            args = converted;
+        }
     }
     match e.kind {
         JsonCtorKind::Object | JsonCtorKind::Array => {}

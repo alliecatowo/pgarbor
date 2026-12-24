@@ -277,13 +277,13 @@ pub fn fire_unique_recheck(ex: &mut Executor, table: Oid, index: Oid, rowid: u64
         Some(idx) => recheck(ex, &td, idx, rowid, &row)?,
         // REINDEX CONCURRENTLY has given the constraint its new index since.
         None if index_unfinished::is_unfinished(&td, index) => {
-            for idx in td.indexes.iter().filter(|i| i.deferrable) {
+            if let Some(idx) = td.index(index_unfinished::checked_with(ex, index)) {
                 recheck(ex, &td, idx, rowid, &row)?;
             }
         }
         None => return Err(PgError::internal(format!("cache lookup failed for index {index}"))),
     }
-    index_unfinished::settle(ex, &td, rowid, &row)
+    index_unfinished::settle(ex, &td, index, rowid, &row)
 }
 
 /// [`fire_unique_recheck`] in one finished index, for the stored image `row`.
@@ -601,6 +601,12 @@ pub(crate) fn find_conflict_holding(
                 if let Some(conflict) = &found {
                     let counter = crate::stat_counts::reads(ex, conflict.index);
                     crate::stat_counts::found_by_probe(&counter);
+                    // The row decides what the statement does, so SERIALIZABLE counts it as read even when
+                    // nothing is written: DO UPDATE locks the newest image, which records no read (PG 18.7
+                    // `check_exclusion_or_unique_constraint`).
+                    if !ex.txn().isolation().uses_statement_snapshot() {
+                        ex.txn().get(&rowstore::row_key(td.oid, conflict.rowid))?;
+                    }
                 }
                 if found.is_none() && !hold {
                     for key in probed {
@@ -1107,7 +1113,7 @@ mod tests {
             unfinished: Vec::new(),
             indexes: vec![IndexDesc {
                 valid: true,
-                stale: false,
+                stale: None,
                 oid: 16401,
                 name: "t_a_key".into(),
                 unique: true,

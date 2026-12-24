@@ -1082,10 +1082,15 @@ impl Search {
         let rest: Vec<usize> = clauses.iter().copied().filter(|c| !keys.contains(c)).collect();
         let (memory, off) = (st.ctx.options.hash_mem, u32::from(!st.ctx.options.enable_hashjoin));
         let (buckets, batches) = hash_table(i.rows, i.width, memory);
-        let mut bucket = 1.0f64;
-        for c in keys.iter().map(|c| &self.p.clauses[*c]) {
-            let Some((a, b)) = c.operands() else { continue };
-            let key = if c.sides(o.relids, i.relids) == Some(false) { a } else { b };
+        let hashed_keys: Vec<Option<&BoundExpr>> = keys
+            .iter()
+            .map(|c| &self.p.clauses[*c])
+            .map(|c| c.operands().map(|(a, b)| if c.sides(o.relids, i.relids) == Some(false) { a } else { b }))
+            .collect();
+        let of_entry = |rt| self.p.entry(crate::joins::relids::NullSets::entry(rt)).and_then(|e| e.scan());
+        let (mut bucket, joint) = join_size::joint_bucket(st, self.p.level, &hashed_keys, of_entry)?;
+        for (key, _) in hashed_keys.iter().zip(joint).filter(|(_, joint)| !joint) {
+            let Some(key) = *key else { continue };
             // Rows made unique come once each.
             let share = if matches!(i.what, What::Unique { .. }) {
                 1.0 / (buckets * batches)

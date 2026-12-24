@@ -3457,13 +3457,15 @@ fn int4_to_char(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     } else {
         let mut v = value;
         if num.is_multi() {
+            // PostgreSQL 18.7 multiplies with int4mul after dtoi4(10^V): both steps raise
+            // "integer out of range" instead of wrapping.
             let p = 10f64.powi(num.multi);
-            let factor = if p >= 2_147_483_648.0 {
-                i32::MIN
-            } else {
-                p as i32
-            };
-            v = v.wrapping_mul(factor);
+            if p >= 2_147_483_648.0 {
+                return Err(PgError::new(SqlState::NUMERIC_VALUE_OUT_OF_RANGE, "integer out of range"));
+            }
+            v = v
+                .checked_mul(p as i32)
+                .ok_or_else(|| PgError::new(SqlState::NUMERIC_VALUE_OUT_OF_RANGE, "integer out of range"))?;
             num.pre += num.multi;
         }
         finish_integer(v.to_string(), &num)
@@ -3834,6 +3836,15 @@ mod tests {
         assert_eq!(e.sqlstate, SqlState::SYNTAX_ERROR);
         let e = call(int4_to_char, &[Datum::Int4(1), Datum::text("RN9PR")]).unwrap_err();
         assert_eq!(e.sqlstate, SqlState::SYNTAX_ERROR);
+    }
+
+    #[test]
+    fn multiplying_by_a_power_of_ten_detects_overflow() {
+        // Values from PostgreSQL 18.7: the V scaling raises "integer out of range" instead of wrapping.
+        let e = call(int4_to_char, &[Datum::Int4(i32::MAX), Datum::text("V9")]).unwrap_err();
+        assert_eq!(e.sqlstate, SqlState::NUMERIC_VALUE_OUT_OF_RANGE);
+        assert_eq!(e.message, "integer out of range");
+        assert_eq!(ic(12, "V99"), " ##");
     }
 
     #[test]

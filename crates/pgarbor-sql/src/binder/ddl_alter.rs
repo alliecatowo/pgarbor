@@ -2331,6 +2331,20 @@ pub fn bind_alter_table(b: &mut Binder, at: &AlterTable) -> Result<BoundStatemen
         .with_hint("Use ALTER TYPE instead."));
     }
 
+    // RENAME is a statement of its own in PostgreSQL's grammar, never one of a list of actions.
+    let renames = |op: &AlterTableOperation| {
+        matches!(
+            op,
+            AlterTableOperation::RenameTable { .. }
+                | AlterTableOperation::RenameColumn { .. }
+                | AlterTableOperation::RenameConstraint { .. }
+        )
+    };
+    if at.operations.len() > 1 {
+        if let Some(at_rename) = at.operations.iter().position(renames) {
+            return Err(syntax_at(if at_rename == 0 { "," } else { "RENAME" }));
+        }
+    }
     let standalone = at.operations.iter().any(|op| {
         matches!(
             op,
@@ -2551,7 +2565,8 @@ pub fn bind_alter_index_column_options(
 ) -> Result<BoundStatement> {
     let qn = qualify(b, name)?;
     match alter_target(b, &qn)? {
-        Some((_, kind @ (RelKind::Index | RelKind::PartitionedIndex))) => {
+        Some((oid, kind @ (RelKind::Index | RelKind::PartitionedIndex))) => {
+            let kind = b.env.snapshot().class_identity(oid).map_or(kind, |(_, _, kind)| kind);
             let verb = if set { "SET" } else { "RESET" };
             Err(PgError::new(
                 SqlState::WRONG_OBJECT_TYPE,

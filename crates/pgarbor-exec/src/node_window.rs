@@ -356,7 +356,13 @@ fn row_args(ex: &mut Executor, call: &WindowCall, row: &Row) -> Result<Option<Ve
     if !eval_opt_qual(ex, &call.filter, row)? {
         return Ok(None);
     }
-    Ok(Some(if call.star { Vec::new() } else { eval_exprs(ex, &call.args, row)? }))
+    let mut args = if call.star { Vec::new() } else { eval_exprs(ex, &call.args, row)? };
+    if let Some(layout) = crate::json_casts::builder(&call.name).filter(|_| call.func < pgarbor_common::ids::FIRST_NORMAL_OID) {
+        if let Cow::Owned(converted) = crate::json_casts::convert_args(ex.cx, layout, &args, &call.arg_types)? {
+            args = converted;
+        }
+    }
+    Ok(Some(args))
 }
 
 fn call_arg_values(ex: &mut Executor, call: &WindowCall, rows: &[Row]) -> Result<Vec<Option<Vec<Datum>>>> {

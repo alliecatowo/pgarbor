@@ -1,4 +1,5 @@
 //! How many rows conditions leave (PG `clausesel.c` and the join part of `costsize.c`).
+use crate::pushdown::is_volatile;
 use pgarbor_common::Result;
 use pgarbor_sql::ir::{BoolOp, BoundExpr, ExprKind};
 use pgarbor_sql::predicate::strip_relabel;
@@ -25,7 +26,7 @@ impl Problem {
         if let ExprKind::Column(c) = &strip_relabel(e).kind {
             let scan = self.entry(NullSets::entry(c.rt_index)).filter(|_| c.levels_up == 0).and_then(|e| e.scan());
             if let Some(scan) = scan {
-                return values_of_scan(st, scan, c.attnum);
+                return values_of_scan(st, self.level, scan, c.attnum);
             }
         }
         Ok(Values { column: None, tuples: rows, rows, unique: false })
@@ -39,6 +40,11 @@ impl Problem {
             let clause = &self.clauses[*id];
             if let Some(known) = clause.selectivity {
                 all *= known;
+                continue;
+            }
+            // PG `clause_selectivity`: a condition that reads no relation of this level and is not a constant passes
+            // all rows or none, and counts as passing all.
+            if clause.relids.and(self.base).is_empty() && !matches!(clause.expr.kind, ExprKind::Const(_)) && !is_volatile(&clause.expr) {
                 continue;
             }
             match clause.relids.and(self.base).single().filter(|_| !clause.constant) {

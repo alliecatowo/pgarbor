@@ -269,7 +269,7 @@ pub(super) fn bind_tuple(
         1 => values.pop().ok_or_else(|| PgError::internal("empty multiple-column item"))?,
         _ => {
             let names: Vec<String> = targets.iter().map(|c| c.name.clone()).collect();
-            let row = RowExpr { args: values, names, explicit_cast: false };
+            let row = RowExpr { args: values, names, explicit_cast: false, join_alias: None };
             BoundExpr::new(ExprKind::Row(Box::new(row)), TypeId::of(pgarbor_types::oids::RECORD))
         }
     };

@@ -53,7 +53,8 @@ use pgarbor_catalog::index_am::{self, builtin_opclass, KeyRule};
 use pgarbor_catalog::model::{IndexKey, IndexMethod};
 use pgarbor_catalog::{CatalogEnv, Index};
 use pgarbor_common::{Oid, PgError, Result, FIRST_NORMAL_OID};
-use pgarbor_sql::predicate::{implied_by, strip_relabel};
+use crate::proof::implied;
+use pgarbor_sql::predicate::strip_relabel;
 use pgarbor_sql::ir::{
     ArrayExpr, BoolOp, BoolTestKind, BoundExpr, CastExpr, CoercionForm, ColumnRef, ExprKind, OpExpr, OpRef, RowCompare, RowCompareKind, ScalarArrayOp, BoolExpr, CaseArm, CaseExpr,
     SubLinkKind,
@@ -145,6 +146,9 @@ struct QualInfo {
     key: KeyIdentity,
     /// Type of the key column.
     key_ty: TypeId,
+    /// Type of the key side as the operator sees it: `col::bpchar` is a relabel of a text column, and the
+    /// operator (`bpchar = bpchar`) belongs to another operator family than `text = text`.
+    operand: Oid,
     /// What the builtin operator classes take the operator for; `None` for any other operator, which
     /// only a user operator class can know ([`key_cmp`]).
     cmp: Option<Cmp>,
@@ -188,6 +192,13 @@ fn key_cmp(env: &CatalogEnv, q: &QualInfo, key: &IndexKey, column_collation: Opt
     }
     if builtin_opclass(key.opclass).is_none() {
         return user_class_cmp(env, q, key.opclass);
+    }
+    // The text types have operators of their own families: `text = text` is not `bpchar_ops`'s equality
+    // (which ignores trailing spaces), so a text-like key only takes the operators of its own class.
+    let text_like = |oid: Oid| matches!(oid, oids::TEXT | oids::VARCHAR | oids::BPCHAR);
+    let input = builtin_opclass(key.opclass).map(|c| c.input_type)?;
+    if text_like(input) && text_like(q.operand) && q.operand != input {
+        return None;
     }
     let range = matches!(q.cmp?, Cmp::Lt | Cmp::Le | Cmp::Gt | Cmp::Ge);
     q.cmp.filter(|_| !range || q.pattern_op == PATTERN_OPCLASSES.contains(&key.opclass))
@@ -306,6 +317,10 @@ fn prefix_bounds(env: &CatalogEnv, quals: &[BoundExpr], key: &IndexKey, key_of: 
     // is equal to it.
     let merging = key.entry_collation != 0 && !deterministic(key.entry_collation);
     if !merging && !PATTERN_OPCLASSES.contains(&key.opclass) && !C_COLLATIONS.contains(&key.collation) {
+        return Vec::new();
+    }
+    // The bounds compare as text does, which a `bpchar` class of another family does not.
+    if index_am::opclass_input_type(env, key.opclass) == Some(oids::BPCHAR) {
         return Vec::new();
     }
     let bounds = |(pos, q): (usize, &BoundExpr)| {
@@ -552,7 +567,7 @@ fn classify(
         let op = builtin_op("=", oids::BOOL)?;
         let (cmp, id) = (Some(Cmp::Eq), op.op);
         let cond = BoundExpr::new(ExprKind::Op(Box::new(OpExpr { op, args: vec![arg.clone(), value.clone()] })), TypeId::BOOL);
-        return Some(QualInfo { pos, key, key_ty, cmp, op: id, commuted: false, value, pattern_op: false, collation: None, icu_collation: 0, cond, exact });
+        return Some(QualInfo { pos, key, key_ty, operand: key_ty.oid, cmp, op: id, commuted: false, value, pattern_op: false, collation: None, icu_collation: 0, cond, exact });
     }
     match &e.kind {
         ExprKind::Op(o) if o.args.len() == 2 => {
@@ -577,6 +592,7 @@ fn classify(
                 pos,
                 key,
                 key_ty,
+                operand: key_side.ty.oid,
                 cmp: if commuted { cmp.map(Cmp::commute) } else { cmp },
                 op: o.op.op,
                 commuted,
@@ -606,7 +622,7 @@ fn classify(
             let value = s.right.clone();
             let (cmp, op) = (Some(Cmp::AnyEq), s.op.op);
             let icu_collation = s.op.collation;
-            Some(QualInfo { pos, key, key_ty, cmp, op, commuted: false, value, pattern_op: false, collation, icu_collation, cond: e.clone(), exact: true })
+            Some(QualInfo { pos, key, key_ty, operand: s.left.ty.oid, cmp, op, commuted: false, value, pattern_op: false, collation, icu_collation, cond: e.clone(), exact: true })
         }
         // `key < ANY (array)` is the comparison with the greatest element, `>` with the least.
         ExprKind::ScalarArrayOp(s) if s.use_or && s.op.op < pgarbor_common::FIRST_NORMAL_OID => {
@@ -635,7 +651,7 @@ fn classify(
             };
             let value = BoundExpr::constant(end?.1.clone(), TypeId::of(elem_type));
             let (cmp, op) = (Some(cmp), s.op.op);
-            Some(QualInfo { pos, key, key_ty, cmp, op, commuted: false, value, pattern_op: false, collation: None, icu_collation: 0, cond: e.clone(), exact: true })
+            Some(QualInfo { pos, key, key_ty, operand: key_ty.oid, cmp, op, commuted: false, value, pattern_op: false, collation: None, icu_collation: 0, cond: e.clone(), exact: true })
         }
         ExprKind::Bool(b) if b.op == BoolOp::Or => {
             let any = any_of_arms(env, &b.args, rt, key_of)?;
@@ -645,7 +661,7 @@ fn classify(
             let (key, key_ty) = key_of(&t.arg)?;
             let value = BoundExpr::constant(Datum::Null, key_ty);
             let cmp = Some(if t.is_null { Cmp::IsNull } else { Cmp::NotNull });
-            Some(QualInfo { pos, key, key_ty, cmp, op: 0, commuted: false, value, pattern_op: false, collation: None, icu_collation: 0, cond: e.clone(), exact: true })
+            Some(QualInfo { pos, key, key_ty, operand: key_ty.oid, cmp, op: 0, commuted: false, value, pattern_op: false, collation: None, icu_collation: 0, cond: e.clone(), exact: true })
         }
         _ => None,
     }
@@ -821,14 +837,14 @@ fn index_usable(
     rt: u32,
     quals: &[BoundExpr],
 ) -> Result<Option<Usable>> {
-    if idx.table != table_oid || !idx.valid || idx.method != IndexMethod::Btree || idx.stale_citext_fold(st.ctx.env) {
+    if idx.table != table_oid || !idx.valid || idx.method != IndexMethod::Btree || idx.stale_keys(st.ctx.env).is_some() {
         return Ok(None);
     }
     let mut predicate = Vec::new();
     if let Some(stored) = &idx.predicate {
         let Some(bound) = key_expr(st, stored, table_oid, rt)? else { return Ok(None) };
         predicate = split_conjuncts(bound);
-        if !predicate.iter().all(|p| implied_by(quals, p)) {
+        if !predicate.iter().all(|p| implied(st.ctx.env, quals, p)) {
             return Ok(None);
         }
     }
@@ -1156,7 +1172,7 @@ fn build_match(
     // A row that passes the index conditions passes every condition they imply.
     let remaining = quals
         .iter()
-        .filter(|q| !covered.contains(q) && (q.volatility() != Volatility::Immutable || !implied_by(&conds, q)))
+        .filter(|q| !covered.contains(q) && (q.volatility() != Volatility::Immutable || !implied(env, &conds, q)))
         .cloned()
         .collect();
     Some(IndexMatch {
@@ -1424,7 +1440,7 @@ fn direct_scan_node(
     let width = cost::output_width(&out);
     // Rows that will be locked or changed keep the conditions of a partial predicate, since they are checked again
     // against newer row versions.
-    let guaranteed = scan.quals.iter().filter(|q| scan.with_rowid && !d.left.contains(q) && implied_by(&d.predicate, q));
+    let guaranteed = scan.quals.iter().filter(|q| scan.with_rowid && !d.left.contains(q) && implied(st.ctx.env, &d.predicate, q));
     let filter = d.left.iter().chain(guaranteed).cloned().collect();
     let node = IndexScan {
         table: table.clone(),
@@ -1479,9 +1495,9 @@ pub(crate) struct Candidate<'c> {
 
 impl Candidate<'_> {
     /// The conditions a scan of the index still has to test. The partial predicate guarantees some.
-    fn left<'q>(&'q self, quals: &'q [BoundExpr]) -> impl Iterator<Item = &'q BoundExpr> {
+    fn left<'q>(&'q self, env: &'q CatalogEnv, quals: &'q [BoundExpr]) -> impl Iterator<Item = &'q BoundExpr> {
         let left = self.m.as_ref().map_or(quals, |m| &m.remaining);
-        left.iter().filter(|q| !implied_by(&self.predicate, q))
+        left.iter().filter(|q| !implied(env, &self.predicate, q))
     }
 }
 
@@ -1595,7 +1611,7 @@ pub(crate) fn index_only(st: &PlannerState, scan: &LogicalScan, idx: &Index, pre
     }
     let tested_here = !predicate.is_empty() && reads.tested_by.iter().all(|q| scan.quals.contains(q));
     let mut tested: Vec<ColumnRef> = Vec::new();
-    for q in scan.quals.iter().filter(|q| !implied_by(predicate, q)) {
+    for q in scan.quals.iter().filter(|q| !implied(st.ctx.env, predicate, q)) {
         q.collect_columns(0, &mut tested);
     }
     let read = reads.columns.iter().filter(|a| !(tested_here && reads.only_tested.contains(a)));
@@ -1657,6 +1673,7 @@ enum Way<'c> {
 
 /// The cheapest way to read the table for what is `wanted` of its rows, `None` if there is none.
 fn best_way<'c>(
+    env: &CatalogEnv,
     options: &PlanOptions,
     scan: &LogicalScan,
     wanted: &Wanted,
@@ -1688,7 +1705,7 @@ fn best_way<'c>(
     }
     for (i, c) in all.iter().enumerate() {
         let search = scan_cost::btree_search(rel, c.idx, &c.predicate, c.m.as_ref());
-        let cost = scan_cost::index_scan(rel, &search, c.left(quals), c.only.is_some());
+        let cost = scan_cost::index_scan(rel, &search, c.left(env, quals), c.only.is_some());
         offer(options.enable_indexscan, cost, c.ordered, Way::Index(i));
     }
     for (i, (d, only)) in direct.iter().enumerate() {
@@ -1758,7 +1775,7 @@ pub(crate) fn choices(st: &mut PlannerState, scan: &LogicalScan, table: &TableRe
     let all = candidates(st, scan, table, &wanted)?;
     for c in &all {
         let search = scan_cost::btree_search(&rel, c.idx, &c.predicate, c.m.as_ref());
-        let cost = scan_cost::index_scan(&rel, &search, c.left(quals), c.only.is_some());
+        let cost = scan_cost::index_scan(&rel, &search, c.left(st.ctx.env, quals), c.only.is_some());
         let by = c.m.iter().flat_map(|m| m.matched.iter().map(|q| q.qual.clone())).collect();
         let narrows = c.m.is_some() || c.only.is_some() || !c.predicate.is_empty();
         out.push(Choice { order: c.ordering.clone(), by, narrows, ..plain(Pick::Index(c.idx.oid, c.dir), by_index, cost) });
@@ -1867,7 +1884,7 @@ fn choose(st: &mut PlannerState, scan: &LogicalScan, wanted: &Wanted) -> Result<
             match &wanted.pick {
                 None => {
                     let bitmap = bitmap()?;
-                    best_way(options, scan, wanted, rel, &all, &direct, bitmap, tids)
+                    best_way(st.ctx.env, options, scan, wanted, rel, &all, &direct, bitmap, tids)
                 }
                 Some(Pick::Seq) => Some(Way::Seq),
                 Some(Pick::Index(oid, dir)) => all.iter().position(|c| c.idx.oid == *oid && c.dir == *dir).map(Way::Index),
@@ -1897,7 +1914,7 @@ fn choose(st: &mut PlannerState, scan: &LogicalScan, wanted: &Wanted) -> Result<
     };
     let c = all.swap_remove(i);
     let search = rel.as_ref().map(|r| scan_cost::btree_search(r, c.idx, &c.predicate, c.m.as_ref()));
-    let cost = rel.as_ref().zip(search.as_ref()).map(|(rel, search)| scan_cost::index_scan(rel, search, c.left(quals), c.only.is_some()));
+    let cost = rel.as_ref().zip(search.as_ref()).map(|(rel, search)| scan_cost::index_scan(rel, search, c.left(st.ctx.env, quals), c.only.is_some()));
     // A condition the partial predicate already guarantees needs no filter. Rows that will be locked or
     // changed keep it, since it is rechecked against newer row versions.
     let Candidate { idx, predicate, mut m, dir, ordering, only, .. } = c;
@@ -1905,8 +1922,8 @@ fn choose(st: &mut PlannerState, scan: &LogicalScan, wanted: &Wanted) -> Result<
     let mut scan = scan.clone();
     if !scan.with_rowid && !predicate.is_empty() {
         match &mut m {
-            Some(m) => m.remaining.retain(|q| !implied_by(&predicate, q)),
-            None => scan.quals.retain(|q| !implied_by(&predicate, q)),
+            Some(m) => m.remaining.retain(|q| !implied(st.ctx.env, &predicate, q)),
+            None => scan.quals.retain(|q| !implied(st.ctx.env, &predicate, q)),
         }
     }
     let mut n = index_scan_node(st, &scan, table, idx, m, dir, ordering, only, out, vars, base);

@@ -20,6 +20,7 @@ pub(crate) mod compared;
 pub mod entries;
 pub mod functions;
 mod jsonpath;
+mod tsquery;
 pub(crate) mod serializable;
 
 use std::ops::Bound;

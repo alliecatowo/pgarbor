@@ -722,7 +722,7 @@ impl WholeRows<'_> {
                 names = (1..=args.len()).map(|i| format!("f{i}")).collect();
             }
         }
-        let row = BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false })), ty);
+        let row = BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false, join_alias: None })), ty);
         let Some(arg) = identity else { return Some(row) };
         let missing = NullTest { arg, is_null: true, row_semantics: false };
         let cond = BoundExpr::new(ExprKind::NullTest(Box::new(missing)), TypeId::BOOL);
@@ -796,6 +796,9 @@ fn dml_input(
     let where_ = joins.sel.where_.as_ref();
     let mut scan = build::build_range_scan(st, entries, target_rt, extras)?;
     scan.policies = crate::qual_order::policies(st, policies.to_vec())?;
+    if let ScanSource::Table { table, .. } = &scan.source {
+        st.stat_readers.iter_mut().filter(|r| r.table == table.oid).for_each(|r| r.secured |= !policies.is_empty());
+    }
     // The rows of a system catalog have no rowid either: the executor finds them by OID.
     let catalog = matches!(scan.source, ScanSource::Table { is_virtual: true, .. });
     scan.with_rowid &= !catalog;

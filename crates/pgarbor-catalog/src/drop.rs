@@ -896,7 +896,7 @@ mod tests {
     }
 
     fn index() -> Index {
-        Index { filenode: 0,
+        Index { checked_with: 0, filenode: 0,
             tablespace: 0,
             oid: IDX,
             name: "t_a_key".to_string(),
@@ -935,6 +935,7 @@ mod tests {
             persistence: Persistence::Permanent,
             parent: 0,
             citext_by_ctype: true,
+            keys_by_opclass: true,
         }
     }
 

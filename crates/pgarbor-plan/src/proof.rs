@@ -2,7 +2,9 @@
 //! others. `false` means "not proven". Only constants take part.
 use std::cmp::Ordering;
 
+use crate::pushdown::strict_cast;
 use pgarbor_catalog::{index_am, CatalogEnv};
+use pgarbor_sql::predicate::implied_by;
 use pgarbor_sql::ir::{BoolOp, BoolTestKind, BoundExpr, ExprKind, OpExpr, OpRef};
 use pgarbor_sql::predicate::strip_relabel;
 use pgarbor_types::compare::cmp_datums;
@@ -13,6 +15,10 @@ use pgarbor_types::{Datum, TypeId};
 const MOST_ELEMENTS: usize = 100;
 /// `<>`, the negation of the strategy for equality.
 const NOT_EQUAL: i16 = 6;
+const RECORD_IMAGE_OPS: u32 = 3194;
+/// `text_pattern_ops` and `bpchar_pattern_ops`, which order by bytes whatever the collation.
+const PATTERN_OPS: [u32; 2] = [2095, 2097];
+const C_COLLATION: u32 = 950;
 
 /// A condition seen as a list of others.
 enum Parts {
@@ -77,6 +83,12 @@ fn refutes(env: &CatalogEnv, clause: &BoundExpr, predicate: &BoundExpr, weak: bo
     }
 }
 
+/// Whether every row passing all of `quals` also passes `clause` (PG `predicate_implied_by`), as used for partial
+/// indexes. Comparisons with constants are proven through the btree operator families, whatever the type.
+pub(crate) fn implied(env: &CatalogEnv, quals: &[BoundExpr], clause: &BoundExpr) -> bool {
+    implied_by(quals, clause) || (!quals.is_empty() && implies(env, &BoundExpr::and_all(quals.to_vec()), clause, false))
+}
+
 /// Whether `predicate` is true where `clause` is true, or if `weak`, not false where `clause` is not false.
 fn implies(env: &CatalogEnv, clause: &BoundExpr, predicate: &BoundExpr, weak: bool) -> bool {
     if pgarbor_common::stack::check().is_err() {
@@ -96,7 +108,7 @@ fn implies(env: &CatalogEnv, clause: &BoundExpr, predicate: &BoundExpr, weak: bo
                 return true;
             }
             if let ExprKind::NullTest(t) = &predicate.kind {
-                return !t.is_null && !t.row_semantics && !weak && strict_for(clause, &t.arg, true);
+                return !t.is_null && !t.row_semantics && !weak && strict_for(env, clause, &t.arg, true);
             }
             operators(env, clause, predicate, false, weak)
         }
@@ -123,40 +135,54 @@ fn refutes_simply(env: &CatalogEnv, clause: &BoundExpr, predicate: &BoundExpr, w
     if let ExprKind::NullTest(t) = &predicate.kind {
         if t.is_null {
             let not_null = matches!(&clause.kind, ExprKind::NullTest(c) if !c.is_null && !c.row_semantics && c.arg == t.arg);
-            return !t.row_semantics && (not_null || strict_for(clause, &t.arg, true));
+            return !t.row_semantics && (not_null || strict_for(env, clause, &t.arg, true));
         }
     }
     if let ExprKind::NullTest(t) = &clause.kind {
         if t.is_null {
             let not_null = matches!(&predicate.kind, ExprKind::NullTest(p) if !p.is_null && !p.row_semantics && p.arg == t.arg);
-            return !t.row_semantics && (not_null || (weak && strict_for(predicate, &t.arg, true)));
+            return !t.row_semantics && (not_null || (weak && strict_for(env, predicate, &t.arg, true)));
         }
     }
     operators(env, clause, predicate, true, weak)
 }
 
 /// Whether `e` is NULL, or with `or_false` maybe false, where `part` is NULL.
-fn strict_for(e: &BoundExpr, part: &BoundExpr, or_false: bool) -> bool {
+fn strict_for(env: &CatalogEnv, e: &BoundExpr, part: &BoundExpr, or_false: bool) -> bool {
     let (e, part) = (strip_relabel(e), strip_relabel(part));
     if e == part {
         return true;
     }
     match &e.kind {
-        ExprKind::Op(o) => o.op.strict && o.args.iter().any(|a| strict_for(a, part, false)),
-        ExprKind::FuncCall(f) => f.strict && f.args.iter().any(|a| strict_for(a, part, false)),
-        ExprKind::Cast(c) => strict_for(&c.arg, part, false),
+        ExprKind::Op(o) => o.op.strict && o.args.iter().any(|a| strict_for(env, a, part, false)),
+        ExprKind::FuncCall(f) => f.strict && f.args.iter().any(|a| strict_for(env, a, part, false)),
+        ExprKind::Cast(c) => {
+            let user = |proc| env.snapshot().function(proc).is_some_and(|f| f.strict);
+            strict_cast(&c.plan, user) && strict_for(env, &c.arg, part, false)
+        }
         ExprKind::ScalarArrayOp(s) => {
             // Without elements the result is known whatever the operand is: false for ANY.
             let filled = matches!(&s.right.kind, ExprKind::Const(Datum::Array(a)) if !a.items.is_empty())
                 || matches!(&s.right.kind, ExprKind::Array(a) if !a.multidims && !a.elements.is_empty());
-            s.op.strict && (filled || (or_false && s.use_or)) && strict_for(&s.left, part, false)
+            s.op.strict && (filled || (or_false && s.use_or)) && strict_for(env, &s.left, part, false)
         }
         ExprKind::BooleanTest(t) if or_false => {
-            matches!(t.test, BoolTestKind::IsTrue | BoolTestKind::IsFalse | BoolTestKind::IsNotUnknown) && strict_for(&t.arg, part, false)
+            matches!(t.test, BoolTestKind::IsTrue | BoolTestKind::IsFalse | BoolTestKind::IsNotUnknown) && strict_for(env, &t.arg, part, false)
         }
         ExprKind::Const(d) => d.is_null(),
         _ => false,
     }
+}
+
+/// A constant without the relabelings around it.
+fn bare(e: &BoundExpr) -> &BoundExpr {
+    Some(strip_relabel(e)).filter(|s| matches!(s.kind, ExprKind::Const(_))).unwrap_or(e)
+}
+
+/// Whether two operands are one expression (PG `equal`): relabeled to different types they are not, as their
+/// comparisons differ (`bpchar` ignores trailing blanks, `oid` is unsigned).
+fn same(a: &BoundExpr, b: &BoundExpr) -> bool {
+    a.ty.oid == b.ty.oid && strip_relabel(a) == strip_relabel(b)
 }
 
 /// `clause` and `predicate` as comparisons of the same expression with constants.
@@ -166,10 +192,10 @@ fn operators(env: &CatalogEnv, clause: &BoundExpr, predicate: &BoundExpr, refute
         return false;
     }
     let ([c1, c2], [p1, p2]) = (c.args.as_slice(), p.args.as_slice()) else { return false };
-    let (c1, c2, p1, p2) = (strip_relabel(c1), strip_relabel(c2), strip_relabel(p1), strip_relabel(p2));
+    let (c1, c2, p1, p2) = (bare(c1), bare(c2), bare(p1), bare(p2));
     let turned = |op: &OpRef| env.operator_info(op.op).map(|o| o.commutator).filter(|o| *o != 0);
-    if (c1 == p1 && c2 == p2) || (c1 == p2 && c2 == p1) {
-        let Some(over) = (if c1 == p1 && c2 == p2 { Some(c.op.op) } else { turned(&c.op) }) else { return false };
+    if (same(c1, p1) && same(c2, p2)) || (same(c1, p2) && same(c2, p1)) {
+        let Some(over) = (if same(c1, p1) && same(c2, p2) { Some(c.op.op) } else { turned(&c.op) }) else { return false };
         return same_operands(env, over, p.op.op, refute, weak);
     }
     // The constant to the right.
@@ -179,7 +205,7 @@ fn operators(env: &CatalogEnv, clause: &BoundExpr, predicate: &BoundExpr, refute
         _ => None,
     };
     let (Some((x, cop, cv, cty)), Some((y, pop, pv, pty))) = (side(c1, c2, &c.op), side(p1, p2, &p.op)) else { return false };
-    if x != y {
+    if !same(&x, &y) {
         return false;
     }
     if cv.is_null() {
@@ -189,8 +215,12 @@ fn operators(env: &CatalogEnv, clause: &BoundExpr, predicate: &BoundExpr, refute
     if pv.is_null() {
         return p.op.strict && refute && weak;
     }
-    let (Some(cs), Some(ps)) = (strategy(env, cop), strategy(env, pop)) else { return false };
-    let Some(order) = compare(env, &pv, pty, &cv, cty, c.op.collation) else { return false };
+    let Some((family, cs, ps)) = common_family(env, cop, pop) else { return false };
+    if family == RECORD_IMAGE_OPS {
+        return false;
+    }
+    let collation = if PATTERN_OPS.contains(&family) { C_COLLATION } else { c.op.collation };
+    let Some(order) = compare(env, &pv, pty, &cv, cty, collation) else { return false };
     let (above, below) = (order == Ordering::Greater, order == Ordering::Less);
     // `order` is that of the predicate's constant against the clause's.
     if refute {
@@ -223,7 +253,10 @@ fn same_operands(env: &CatalogEnv, clause: u32, predicate: u32, refute: bool, _w
     if refute && env.operator_info(predicate).is_some_and(|o| o.negator == clause) {
         return true;
     }
-    let (Some(c), Some(p)) = (strategy(env, clause), strategy(env, predicate)) else { return false };
+    if !refute && clause == predicate {
+        return true;
+    }
+    let Some((_, c, p)) = common_family(env, clause, predicate) else { return false };
     if refute {
         matches!(
             (c, p),
@@ -234,15 +267,25 @@ fn same_operands(env: &CatalogEnv, clause: u32, predicate: u32, refute: bool, _w
     }
 }
 
-/// Strategy of a built-in operator in the btree classes.
-fn strategy(env: &CatalogEnv, op: u32) -> Option<i16> {
+/// The first btree operator family that holds both operators, with their strategies there. Only its operators agree
+/// on one order (PG `lookup_proof_cache`).
+fn common_family(env: &CatalogEnv, a: u32, b: u32) -> Option<(u32, i16, i16)> {
+    let of_b = strategies(env, b);
+    let both = strategies(env, a).into_iter().filter_map(|(f, s)| of_b.iter().find(|o| o.0 == f).map(|o| (f, s, o.1)));
+    both.min_by_key(|t| t.0)
+}
+
+/// The families of a built-in operator in the btree classes; `<>` belongs where its negator is equality.
+fn strategies(env: &CatalogEnv, op: u32) -> Vec<(u32, i16)> {
     if op >= pgarbor_common::FIRST_NORMAL_OID {
-        return None;
+        return Vec::new();
     }
-    index_am::btree_strategy(op).or_else(|| {
-        let negator = env.operator_info(op)?.negator;
-        index_am::btree_strategy(negator).filter(|s| *s == 3).map(|_| NOT_EQUAL)
-    })
+    let own: Vec<_> = index_am::btree_interpretations(op).collect();
+    if !own.is_empty() {
+        return own;
+    }
+    let Some(negator) = env.operator_info(op).map(|o| o.negator) else { return Vec::new() };
+    index_am::btree_interpretations(negator).filter(|(_, s)| *s == 3).map(|(f, _)| (f, NOT_EQUAL)).collect()
 }
 
 /// The order of two constants, if their types have one in common.

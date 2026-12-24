@@ -436,7 +436,7 @@ impl Relation {
             stat_target: None,
             opclass_options: Vec::new(),
         };
-        let index = Index { filenode: toast.index_filenode,
+        let index = Index { checked_with: 0, filenode: toast.index_filenode,
             oid: toast.index,
             name: toast.index_name.clone().unwrap_or_else(|| format!("pg_toast_{}_index", self.oid)),
             namespace: PG_TOAST_NAMESPACE,
@@ -462,6 +462,7 @@ impl Relation {
             parent: 0,
             tablespace: self.tablespace,
             citext_by_ctype: true,
+            keys_by_opclass: true,
         };
         let table = Relation { filenode: 0,
             oid: toast.table,

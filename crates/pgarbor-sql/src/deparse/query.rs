@@ -243,6 +243,13 @@ impl ScopeNamer<'_> {
 }
 
 impl ColumnNamer for ScopeNamer<'_> {
+    fn join_refname(&self, alias: &str) -> Option<String> {
+        match self.joins.iter().rev().find(|j| j.alias == alias) {
+            Some(join) => quote_identifier(&join.refname).ok(),
+            None => self.outer?.join_refname(alias),
+        }
+    }
+
     fn merged_column(&self, e: &BoundExpr) -> Option<String> {
         let Some((_, name)) = self.merged.iter().find(|(value, _)| value == e) else {
             // A merged column of an enclosing level, read from below it. This is asked of every node, so

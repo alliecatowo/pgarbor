@@ -612,6 +612,12 @@ pub fn btree_strategy(op: Oid) -> Option<i16> {
     builtin::ext_rows::AMOPS.iter().find(|r| r.7 == btree && r.6 == op && r.5 == b's').map(|r| r.4)
 }
 
+/// The built-in btree operator families that hold `op` as a search operator, each with its strategy there.
+pub fn btree_interpretations(op: Oid) -> impl Iterator<Item = (Oid, i16)> {
+    let btree = IndexMethod::Btree.am_oid();
+    builtin::ext_rows::AMOPS.iter().filter(move |r| r.7 == btree && r.6 == op && r.5 == b's').map(|r| (r.1, r.4))
+}
+
 /// The member of `strategy` that stands beside the built-in btree operator `op`: same family, same
 /// operand types (PG `get_opfamily_member`).
 pub fn btree_sibling(op: Oid, strategy: i16) -> Option<Oid> {
@@ -675,6 +681,19 @@ pub fn opclass_input_type(env: &CatalogEnv, opclass: Oid) -> Option<Oid> {
     builtin_opclass(opclass)
         .map(|c| c.input_type)
         .or_else(|| env.snapshot().user_opclass(opclass).map(|c| c.input_type))
+}
+
+/// The type whose encoding orders and matches the keys of an index column. PostgreSQL compares by the
+/// operator class, so `bpchar_ops` on a text column keys the values as bpchar does (trailing spaces
+/// ignored), and `text_ops` on a bpchar column keeps them. Both types hold the same `Datum::Text`.
+pub fn key_encoding_type(env: &CatalogEnv, column: TypeId, opclass: Oid) -> TypeId {
+    use pgarbor_types::oids;
+    let text_like = |oid: Oid| matches!(oid, oids::TEXT | oids::VARCHAR | oids::BPCHAR);
+    let base = pgarbor_types::registry::base_type(env, column.oid);
+    match opclass_input_type(env, opclass) {
+        Some(input) if input != base && text_like(input) && text_like(base) => TypeId::of(input),
+        _ => column,
+    }
 }
 
 /// The operator of `strategy` over the input type of `opclass` (PG `get_opfamily_member`).

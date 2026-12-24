@@ -427,7 +427,7 @@ fn try_fold(ctx: &PlanContext, e: &BoundExpr) -> Result<Option<Datum>> {
                 Some(v) => v,
                 None => return Ok(None),
             };
-            if !cast_foldable(&c.plan) {
+            if !cast_foldable(&c.plan) || element_rights_withdrawn(ctx, &c.plan) {
                 return Ok(None);
             }
             with_ctx(ctx, &[c.arg.ty], e.ty, |fc| apply_cast(&c.plan, v.clone(), fc)).map(Some)
@@ -444,12 +444,7 @@ fn try_fold(ctx: &PlanContext, e: &BoundExpr) -> Result<Option<Datum>> {
             let arr = subscript::construct(a.elem_type, items, a.multidims)?;
             Ok(Some(Datum::Array(Box::new(arr))))
         }
-        ExprKind::Row(r) => {
-            if e.ty.oid != TypeId::RECORD.oid {
-                return Ok(None);
-            }
-            Ok(const_values(&r.args).map(Datum::Record))
-        }
+        ExprKind::Row(r) => Ok(const_values(&r.args).map(Datum::Record)),
         ExprKind::FieldSelect(f) => match f.arg.as_const() {
             None => Ok(None),
             Some(Datum::Null) => Ok(Some(Datum::Null)),
@@ -668,6 +663,21 @@ fn invoke(
     with_ctx(ctx, arg_types, result_type, |fc| h.call(args, fc))
 }
 
+/// An array coercion over functions whose EXECUTE privilege somebody has changed is left to the executor,
+/// which checks it (`ExecInitFunc`).
+fn element_rights_withdrawn(ctx: &PlanContext, plan: &CastPlan) -> bool {
+    if !plan.steps.iter().any(|s| matches!(s, CastStep::ArrayCoerce { .. })) {
+        return false;
+    }
+    let mut withdrawn = false;
+    plan.for_each_step(&mut |_, step| {
+        if let CastStep::Func { proc, .. } = step {
+            withdrawn |= ctx.env.snapshot().builtin_routine_acl(*proc).is_some();
+        }
+    });
+    withdrawn
+}
+
 /// A cast can be folded when evaluating it at plan time cannot differ from run time: every
 /// function is immutable, no domain constraint is pending, and no text-to-clock input (which reads
 /// the transaction clock for 'now', 'today', ...) is involved.
@@ -696,9 +706,7 @@ fn step_foldable(step: &CastStep) -> bool {
                 && !is_array(from.oid)
                 && !is_array(to.oid)
         }
-        // PG eval_const_expressions simplifies an ArrayCoerceExpr's arguments but never evaluates it, so the
-        // element function's EXECUTE check runs when the executor starts (see `require_element_functions`).
-        CastStep::ArrayCoerce { .. } => false,
+        CastStep::ArrayCoerce { elem_plan } => cast_foldable(elem_plan),
     }
 }
 

@@ -59,6 +59,7 @@ use super::context::{Binder, BoundArg, ExprCtx};
 use super::expr::{bind_arg, bind_boolean};
 use super::expr_sublink::bind_nested_query;
 use super::from::bind_from_clause;
+use super::virtual_wrap;
 use super::returning::{bind_returning, BoundReturning};
 use super::scope::{mark_access, AccessKind, QueryScope, ScopeKind};
 use super::target_table::{open_target_table, DmlKind};
@@ -244,7 +245,9 @@ fn bind_beside_target(b: &mut Binder, items: &[TableWithJoins]) -> Result<Vec<Fr
         Ok(())
     };
     hide(b, true)?;
+    virtual_wrap::allow_beside_target(b, items, true)?;
     let from = bind_from_clause(b, items)?;
+    virtual_wrap::allow_beside_target(b, items, false)?;
     hide(b, false)?;
     Ok(from)
 }
@@ -263,10 +266,12 @@ fn bind_update_in_scope(b: &mut Binder, u: &Update, name: &ObjectName, alias: Op
         None => None,
     };
     let returning = bind_returning(b, u.returning.as_deref(), target_rt)?;
+    let expansions = virtual_wrap::wrap_marked(b)?;
     let range_table = std::mem::take(&mut b.scope_mut()?.range_table);
     let BoundReturning { items: returning, old_rt, new_rt } = returning;
     let mut upd =
         BoundUpdate { target, target_rt, policies: Vec::new(), range_table, ctes: Vec::new(), from, assignments, where_, returning, old_rt, new_rt };
+    virtual_wrap::expand_update(&mut upd, &expansions)?;
     if b.storing_definition {
         return Ok(BoundStatement::Update(Box::new(upd)));
     }
@@ -293,9 +298,11 @@ fn bind_delete_in_scope(b: &mut Binder, d: &Delete, name: &ObjectName, alias: Op
         None => None,
     };
     let returning = bind_returning(b, d.returning.as_deref(), target_rt)?;
+    let expansions = virtual_wrap::wrap_marked(b)?;
     let range_table = std::mem::take(&mut b.scope_mut()?.range_table);
     let BoundReturning { items: returning, old_rt, new_rt } = returning;
     let mut del = BoundDelete { target, target_rt, policies: Vec::new(), range_table, ctes: Vec::new(), using, where_, returning, old_rt, new_rt };
+    virtual_wrap::expand_delete(&mut del, &expansions)?;
     if b.storing_definition {
         return Ok(BoundStatement::Delete(Box::new(del)));
     }
@@ -585,7 +592,7 @@ fn bind_row_items(b: &mut Binder, items: &[&Expr], cols: &[SetCol], pos: Option<
         }
     }
     let names: Vec<String> = cols.iter().map(|c| c.name.clone()).collect();
-    Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false })), TypeId::of(oids::RECORD)))
+    Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false, join_alias: None })), TypeId::of(oids::RECORD)))
 }
 
 /// Sub-SELECT source: `SubLink{kind: Row}`. An output that is not of its column's type is

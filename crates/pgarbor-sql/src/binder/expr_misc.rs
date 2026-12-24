@@ -315,7 +315,7 @@ pub fn bind_row(b: &mut Binder, elems: &[Expr], ec: ExprCtx) -> Result<BoundExpr
 /// A `ROW` constructor over bound fields, each kept as bound (no unknown-literal resolution).
 pub fn row_keep_unknown(args: Vec<BoundExpr>) -> BoundExpr {
     let names: Vec<String> = (1..=args.len()).map(|i| format!("f{i}")).collect();
-    BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false })), TypeId::of(oids::RECORD))
+    BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false, join_alias: None })), TypeId::of(oids::RECORD))
 }
 
 /// The members of a written row, `(a, b)` or `ROW(a, b)`. `None` for anything else, including a
@@ -351,7 +351,7 @@ pub fn bind_composite_row_literal(b: &mut Binder, elems: &[Expr], ec: ExprCtx) -
         args.push(arg);
     }
     let names: Vec<String> = (1..=args.len()).map(|i| format!("f{i}")).collect();
-    Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false })), TypeId::of(oids::RECORD)))
+    Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false, join_alias: None })), TypeId::of(oids::RECORD)))
 }
 
 /// A `ROW` constructor over already bound arguments. As in PostgreSQL an unknown literal stays

@@ -84,6 +84,7 @@ fn create_template1(db: &Database, branch: &BranchRef) -> Result<()> {
 /// Build a connected session (module docs).
 pub(crate) fn connect_session(db: &Database, branch: &BranchRef, opts: SessionOptions) -> Result<Session> {
     let mut session = attach(db, branch, opts, Login::Client)?;
+    crate::rebuild_keys::rebuild_old_keys(db, &session).map_err(fatal)?;
     session.run_login_triggers().map_err(fatal)?;
     Ok(session)
 }
