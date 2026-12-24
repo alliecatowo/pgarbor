@@ -54,7 +54,7 @@ use pgarbor_common::time::{Instant, SystemTime, UNIX_EPOCH};
 use pgarbor_catalog::ddl::drop_stmt::DropKind;
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_core::attempt::Basis;
-use pgarbor_core::types::{IsolationLevel, TxnState};
+use pgarbor_core::types::{IsolationLevel, TxnState, WaitLimits};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::{AcquireResult, BackendState, Txn, WaitPolicy};
 use pgarbor_catalog::model::{ObjClass, Persistence, RelKind};
@@ -306,11 +306,18 @@ impl Session {
         self.notices_sent = 0;
         let outcome = self.run_attempts(raw, params);
         if let Some(txn) = self.txn.as_mut() {
-            txn.set_statement_basis(None);
-            txn.forget_replay(|_| true);
             txn.end_passing_statement();
         }
-        outcome
+        self.settle_attempts(outcome, &limits)
+    }
+
+    /// No attempt follows: what abandoned ones left to account for is settled.
+    pub(crate) fn settle_attempts<T>(&mut self, outcome: Result<T>, limits: &WaitLimits) -> Result<T> {
+        if let Some(txn) = self.txn.as_mut() {
+            txn.forget_attempts();
+        }
+        let settled = self.db.engine().locks().advisory_settle(self.handle.shared(), outcome.is_ok(), limits);
+        outcome.and_then(|done| settled.map(|()| done))
     }
 
     /// Steps 1-8 with the restarts of step 7.

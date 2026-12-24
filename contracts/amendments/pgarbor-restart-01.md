@@ -12,8 +12,15 @@ a transaction that has ended meanwhile does nothing. While a mark is open the ov
 transaction that had written nothing needs none (abandoning forgets every write). Otherwise the log grows with
 the statement's writes, as it does under a savepoint.
 
-`nextval` and session-level advisory lock/unlock are not undone by PostgreSQL's rollback either. Their results
-are recorded, and the next attempt is handed them instead of doing them again.
+`nextval`, `setval` and session-level advisory lock/unlock are not undone by PostgreSQL's rollback either.
+Sequence calls are remembered per sequence in the order made (`Txn`), and the next attempt is handed their
+results; a call that differs drops the rest. `Txn::forget_attempts` ends this with the statement.
+
+Advisory locks are counted by the lock manager (`locks::balance`, new field `LockTable::advisory`): per key,
+how many more times the session holds it than PostgreSQL would. A spare one is handed to the next call, a
+release already made answers the next unlock, and `LockManager::advisory_settle` releases or retakes the rest
+when the statement ends. A lock the abandoned attempt took and released is taken again, waiting if need be.
+Transaction-level advisory locks of an abandoned attempt are released when the statement ends.
 
 `Txn::storage_matches_head`: no TRUNCATE or rewrite of one relation was committed since the snapshot.
 
@@ -30,7 +37,8 @@ There are no per-table statistics counters to undo.
 * All queries of a rewritten statement are locked before the first runs.
 * A write lock (and the binding check after `lock_views` / `lock_prepared`) restarts the statement only if
   `invalidation::writes_differ` for that relation, or its storage changed. Other relations coming and going do
-  not count. After a wait, the checks are as before.
+  not count. Records are compared, not counted: domain constraints, types, row types used as column types,
+  schema rights and parameter rights among them. After a wait, the checks are as before.
 
 ## Callers of `catalog_retry` / `is_catalog_retry`
 

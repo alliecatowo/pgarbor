@@ -52,7 +52,7 @@
 //! entries remain valid and no value is skipped.
 //! `flush_all(engine)`: clean shutdown writes visible states of all branches in one commit (PG's
 //! shutdown checkpoint), so a clean reopen shows `log_cnt` as before.
-use crate::attempt::Effect;
+use crate::attempt::SequenceCall;
 use crate::engine::Engine;
 use crate::error as core_error;
 use crate::sequence::state::{self, seq_key, Advance, SequenceParams, SequenceState};
@@ -382,8 +382,8 @@ impl Txn {
 
 /// `nextval(regclass)`.
 pub fn nextval(txn: &mut Txn, relid: RelId, params: &SequenceParams) -> Result<i64> {
-    let replayed = txn.replay_effect(|e| matches!(e, Effect::NextValue { relid: of, .. } if *of == relid));
-    if let Some(Effect::NextValue { value, .. }) = replayed {
+    let repeated = txn.repeat_sequence_call(relid, |c| matches!(c, SequenceCall::Next(_)));
+    if let Some(SequenceCall::Next(value)) = repeated {
         let skey = (txn.database, relid);
         let mut s = lock_session(txn);
         s.last.insert(skey, value);
@@ -391,7 +391,7 @@ pub fn nextval(txn: &mut Txn, relid: RelId, params: &SequenceParams) -> Result<i
         return Ok(value);
     }
     let value = advance(txn, relid, params)?;
-    txn.record_effect(Effect::NextValue { relid, value });
+    txn.record_sequence_call(relid, SequenceCall::Next(value));
     Ok(value)
 }
 
@@ -458,8 +458,6 @@ fn advance(txn: &mut Txn, relid: RelId, params: &SequenceParams) -> Result<i64> 
 
 /// `setval(regclass, bigint [, boolean])`; returns `value`.
 pub fn setval(txn: &mut Txn, relid: RelId, params: &SequenceParams, value: i64, is_called: bool) -> Result<i64> {
-    // What an abandoned attempt drew is no longer what comes next.
-    txn.forget_replay(|e| matches!(e, Effect::NextValue { relid: of, .. } if *of == relid));
     txn.check_not_failed()?;
     // The caller sets `temp_writes` for a temporary sequence, which read-only transactions may advance.
     if !txn.temp_writes {
@@ -468,8 +466,12 @@ pub fn setval(txn: &mut Txn, relid: RelId, params: &SequenceParams, value: i64, 
     let new_state = state::validate_setval(params, value, is_called)?;
     let skey = (txn.database, relid);
 
-    if detached_state(txn, relid)?.is_some() {
+    let call = SequenceCall::Set { value, is_called };
+    // An abandoned attempt that set it has moved it on since: that is not set back.
+    let repeated = txn.repeat_sequence_call(relid, |c| c == call).is_some();
+    if !repeated && detached_state(txn, relid)?.is_some() {
         keep_detached(txn, relid, new_state);
+    } else if repeated {
     } else if overlay_state(txn, relid)?.is_some() {
         txn.overlay.put_unlogged(&seq_key(relid), &new_state.encode()?)?;
     } else {
@@ -484,6 +486,9 @@ pub fn setval(txn: &mut Txn, relid: RelId, params: &SequenceParams, value: i64, 
         entries.insert(ckey, SeqEntry { state: new_state });
     }
 
+    if !repeated {
+        txn.record_sequence_call(relid, call);
+    }
     let mut guard = lock_session(txn);
     let s = &mut *guard;
     s.cached.remove(&skey);

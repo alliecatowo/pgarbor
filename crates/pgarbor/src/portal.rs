@@ -474,10 +474,8 @@ impl Session {
                 other => break other,
             }
         };
-        if let Some(txn) = self.txn.as_mut() {
-            txn.forget_replay(|_| true);
-        }
-        outcome
+        let limits = guc_derive::wait_limits(&self.guc, pgarbor_common::time::Instant::now())?;
+        self.settle_attempts(outcome, &limits)
     }
 
     /// The bound plan stays, whatever names mean by now. Only if an object it uses was changed since Bind,

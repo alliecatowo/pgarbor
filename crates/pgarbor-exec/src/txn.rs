@@ -18,7 +18,7 @@
 //! 3. **Sequences and OIDs are non-transactional** (core `alloc`/`sequence::store`).
 //! 4. Every write method fails with 25P02 in a failed transaction and 25006 in a read-only one.
 use pgarbor_catalog::CatalogSnapshot;
-use pgarbor_core::attempt::{AttemptMark, Effect};
+use pgarbor_core::attempt::AttemptMark;
 use pgarbor_core::later::StorageChange;
 use pgarbor_core::ssi::{IndexItem, IndexItems};
 use pgarbor_core::txn::DatabaseSource;
@@ -1146,29 +1146,12 @@ impl ExecTxn for TxnKv<'_> {
     }
 
     fn advisory_lock(&mut self, key: AdvisoryKey, mode: AdvisoryMode, scope: AdvisoryScope, wait: bool) -> Result<bool> {
-        // A session lock is not given back when a statement is undone: the next attempt has it already.
-        let session = scope == AdvisoryScope::Session;
-        let wanted = |e: &Effect| matches!(e, Effect::AdvisoryLocked { key: k, mode: m } if *k == key && *m == mode);
-        if session && self.txn_mut().replay_effect(wanted).is_some() {
-            return Ok(true);
-        }
-        let got = pgarbor_core::locks::advisory::lock(self.txn(), key, mode, scope, wait)?;
-        if session && got {
-            self.txn_mut().record_effect(Effect::AdvisoryLocked { key, mode });
-        }
-        Ok(got)
+        pgarbor_core::locks::advisory::lock(self.txn(), key, mode, scope, wait)
     }
     fn advisory_unlock(&mut self, key: AdvisoryKey, mode: AdvisoryMode) -> Result<UnlockResult> {
-        let wanted = |e: &Effect| matches!(e, Effect::AdvisoryUnlocked { key: k, mode: m, .. } if *k == key && *m == mode);
-        if let Some(Effect::AdvisoryUnlocked { result, .. }) = self.txn_mut().replay_effect(wanted) {
-            return Ok(result);
-        }
-        let result = pgarbor_core::locks::advisory::unlock(self.txn(), key, mode)?;
-        self.txn_mut().record_effect(Effect::AdvisoryUnlocked { key, mode, result: result.clone() });
-        Ok(result)
+        pgarbor_core::locks::advisory::unlock(self.txn(), key, mode)
     }
     fn advisory_unlock_all(&mut self) -> Result<()> {
-        self.txn_mut().forget_replay(|e| !matches!(e, Effect::NextValue { .. }));
         pgarbor_core::locks::advisory::unlock_all(self.txn())
     }
 

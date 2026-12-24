@@ -3,37 +3,42 @@
 //! A mark is taken before a statement writes. Giving the attempt up undoes what it wrote and keeps every
 //! lock. It takes no subtransaction id, so the rows the statement writes are stamped as they would be without.
 //!
-//! What PostgreSQL does not undo with a transaction (`nextval`, session advisory locks) stays done. The next
-//! attempt is handed the recorded results instead of doing it again.
+//! What PostgreSQL does not undo with a transaction stays done. Sequence calls are remembered in the order
+//! they were made, and the next attempt is handed their results instead of making them again. Session
+//! advisory locks are counted by the lock manager (`locks::balance`).
 
 use std::any::Any;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use pgarbor_common::{Oid, Result, TxnId};
 
-use crate::locks::advisory::{AdvisoryKey, AdvisoryMode, UnlockResult};
 use crate::overlay::OverlayMark;
 use crate::savepoint::NewStorage;
 use crate::txn::Txn;
 use crate::types::SubXactId;
 use crate::versions::VersionsMark;
 
-/// Something an attempt did that undoing it leaves in place.
-#[derive(Clone, Debug)]
-pub enum Effect {
-    NextValue { relid: Oid, value: i64 },
-    AdvisoryLocked { key: AdvisoryKey, mode: AdvisoryMode },
-    AdvisoryUnlocked { key: AdvisoryKey, mode: AdvisoryMode, result: UnlockResult },
+/// A call that moved a sequence, with its result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SequenceCall {
+    Next(i64),
+    Set { value: i64, is_called: bool },
+}
+
+/// The calls on one sequence. The first `done` are those of the attempts that stand so far; the rest were
+/// made by abandoned attempts and are still to be asked for again.
+#[derive(Debug, Default)]
+pub(crate) struct SequenceCalls {
+    calls: Vec<SequenceCall>,
+    done: usize,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct Attempts {
     /// Marks that are neither kept nor abandoned. The undo log stays while there is one.
     pub(crate) open: u32,
-    /// Effects of the open attempts.
-    made: Vec<Effect>,
-    /// Effects of abandoned attempts that the next one has not asked for yet.
-    replay: Vec<Effect>,
+    sequences: HashMap<Oid, SequenceCalls>,
     /// The catalog the statement was bound against (opaque to core).
     basis: Option<Basis>,
 }
@@ -64,7 +69,9 @@ pub struct AttemptMark {
     features: u64,
     read_only: bool,
     wrote: bool,
-    made: usize,
+    /// `done` of each sequence.
+    sequences: Vec<(Oid, usize)>,
+    advisory: usize,
 }
 
 impl Txn {
@@ -90,7 +97,8 @@ impl Txn {
             features: self.features,
             read_only: self.read_only,
             wrote: self.wrote,
-            made: self.attempts.made.len(),
+            sequences: self.attempts.sequences.iter().map(|(relid, s)| (*relid, s.done)).collect(),
+            advisory: self.engine.locks().advisory_mark(self.session.id),
         })
     }
 
@@ -101,7 +109,10 @@ impl Txn {
         }
         self.attempts.open = self.attempts.open.saturating_sub(1);
         if self.attempts.open == 0 {
-            self.attempts.made.clear();
+            for sequence in self.attempts.sequences.values_mut() {
+                sequence.calls.drain(..sequence.done);
+                sequence.done = 0;
+            }
         }
         if !mark.was_logging && self.savepoints.is_empty() {
             self.overlay.set_logging(false)?;
@@ -133,8 +144,10 @@ impl Txn {
         self.features = mark.features;
         self.read_only = mark.read_only;
         self.wrote = mark.wrote;
-        let undone = self.attempts.made.split_off(mark.made.min(self.attempts.made.len()));
-        self.attempts.replay.extend(undone);
+        for (relid, sequence) in &mut self.attempts.sequences {
+            sequence.done = mark.sequences.iter().find(|(of, _)| of == relid).map_or(0, |(_, done)| *done);
+        }
+        self.engine.locks().advisory_rewind(self.session.id, mark.advisory);
         self.attempts.open = self.attempts.open.saturating_sub(1);
         if !mark.was_logging && self.savepoints.is_empty() {
             self.overlay.set_logging(false)?;
@@ -142,25 +155,35 @@ impl Txn {
         Ok(())
     }
 
-    /// Note an effect of the statement that is running.
-    pub fn record_effect(&mut self, effect: Effect) {
-        if self.attempts.open > 0 {
-            self.attempts.made.push(effect);
+    /// Whether the next call on `relid` an abandoned attempt made is `wanted`: the caller then takes its
+    /// result instead of making it again. Any other call takes another path from here on, so the rest of
+    /// what was remembered is dropped.
+    pub(crate) fn repeat_sequence_call(&mut self, relid: Oid, wanted: impl Fn(SequenceCall) -> bool) -> Option<SequenceCall> {
+        let sequence = self.attempts.sequences.get_mut(&relid)?;
+        match sequence.calls.get(sequence.done) {
+            Some(&call) if wanted(call) => {
+                sequence.done += 1;
+                Some(call)
+            }
+            _ => {
+                sequence.calls.truncate(sequence.done);
+                None
+            }
         }
     }
 
-    /// The effect an abandoned attempt already had that `wanted` picks: the caller takes its result
-    /// instead of doing it again.
-    pub fn replay_effect(&mut self, wanted: impl Fn(&Effect) -> bool) -> Option<Effect> {
-        let at = self.attempts.replay.iter().position(wanted)?;
-        let effect = self.attempts.replay.remove(at);
-        self.record_effect(effect.clone());
-        Some(effect)
+    pub(crate) fn record_sequence_call(&mut self, relid: Oid, call: SequenceCall) {
+        if self.attempts.open > 0 {
+            let sequence = self.attempts.sequences.entry(relid).or_default();
+            sequence.calls.push(call);
+            sequence.done = sequence.calls.len();
+        }
     }
 
-    /// Effects of abandoned attempts that no longer describe what a later call would return.
-    pub fn forget_replay(&mut self, stale: impl Fn(&Effect) -> bool) {
-        self.attempts.replay.retain(|e| !stale(e));
+    /// The statement ended: nothing is run again.
+    pub fn forget_attempts(&mut self) {
+        self.attempts.sequences.clear();
+        self.attempts.basis = None;
     }
 
     pub fn set_statement_basis(&mut self, basis: Option<Basis>) {

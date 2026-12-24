@@ -193,6 +193,11 @@ fn forget_held_if_none(table: &mut LockTable, tag: &LockTag, session: SessionId)
 
 /// Drop one count of (session, scope, mode); returns whether such a grant existed. The caller runs
 /// `grant_waiters` afterwards.
+fn held_count(table: &LockTable, session: SessionId, tag: &LockTag, mode: LockMode, scope: LockScope) -> u32 {
+    let grants = table.entries.get(tag).into_iter().flat_map(|e| &e.granted);
+    grants.filter(|g| g.session == session && g.mode == mode && g.scope == scope).map(|g| g.count).sum()
+}
+
 fn release_one_in(table: &mut LockTable, session: SessionId, scope: LockScope, tag: &LockTag, mode: LockMode) -> bool {
     let Some(entry) = table.entries.get_mut(tag) else { return false };
     let Some(pos) = entry.granted.iter().position(|g| g.session == session && g.scope == scope && g.mode == mode)
@@ -612,6 +617,9 @@ impl LockManager {
         if t.session_txn.get(&session) == Some(&txn) {
             t.session_txn.remove(&session);
         }
+        if let Some(balance) = t.advisory.get_mut(&session) {
+            balance.levels_ended(txn, SubXactId::TOP, None);
+        }
         release_matching(t, session, &|_, g| matches!(g.scope, LockScope::Transaction { txn: x, .. } if x == txn))?;
         Ok(())
     }
@@ -620,6 +628,9 @@ impl LockManager {
     pub fn release_subxacts(&self, session: SessionId, txn: TxnId, from: SubXactId) -> Result<()> {
         let mut guard = self.lock();
         let t: &mut LockTable = &mut guard;
+        if let Some(balance) = t.advisory.get_mut(&session) {
+            balance.levels_ended(txn, from, None);
+        }
         release_matching(t, session, &|_, g| {
             matches!(g.scope, LockScope::Transaction { txn: x, subxact } if x == txn && subxact >= from)
         })?;
@@ -632,6 +643,9 @@ impl LockManager {
     pub fn reassign_subxacts(&self, session: SessionId, txn: TxnId, from: SubXactId, into: SubXactId) -> Result<()> {
         let mut guard = self.lock();
         let t: &mut LockTable = &mut guard;
+        if let Some(balance) = t.advisory.get_mut(&session) {
+            balance.levels_ended(txn, from, Some(into));
+        }
         let tags: Vec<LockTag> = t.held_by.get(&session).map(|s| s.iter().cloned().collect()).unwrap_or_default();
         for tag in &tags {
             let Some(e) = t.entries.get_mut(tag) else { continue };
@@ -671,6 +685,7 @@ impl LockManager {
     pub fn release_session(&self, session: SessionId) -> Result<usize> {
         let mut guard = self.lock();
         let t: &mut LockTable = &mut guard;
+        t.advisory.remove(&session);
         let mut dequeued: Option<LockTag> = None;
         if let Some(tag) = t.waiting_on.remove(&session) {
             if let Some(e) = t.entries.get_mut(&tag) {
@@ -686,6 +701,119 @@ impl LockManager {
             grant_waiters(t, &tag)?;
         }
         Ok(n)
+    }
+
+    /// Before a session-level advisory lock: whether an abandoned attempt left one to hand out instead.
+    pub fn advisory_spare(&self, session: SessionId, tag: &LockTag, mode: LockMode) -> bool {
+        let mut guard = self.lock();
+        let Some(balance) = guard.advisory.get_mut(&session) else { return false };
+        let key = (tag.clone(), mode, LockScope::Session);
+        let spare = balance.get(&key) > 0;
+        if spare {
+            balance.add(key, -1);
+        }
+        spare
+    }
+
+    /// Note a lock call of a statement that may be run again.
+    pub fn advisory_locked(&self, session: SessionId, scope: LockScope, tag: &LockTag, mode: LockMode) {
+        self.lock().advisory.entry(session).or_default().calls.push(((tag.clone(), mode, scope), 1));
+    }
+
+    /// `pg_advisory_unlock[_shared]`: [`Self::release_one`] at session level, as PostgreSQL counts the
+    /// locks. `note`: the statement may be run again.
+    pub fn advisory_release(&self, session: SessionId, tag: &LockTag, mode: LockMode, note: bool) -> Result<bool> {
+        let mut guard = self.lock();
+        let t: &mut LockTable = &mut guard;
+        let key = (tag.clone(), mode, LockScope::Session);
+        let balance = t.advisory.get(&session).map_or(0, |b| b.get(&key));
+        if balance < 0 {
+            // An abandoned attempt released it already.
+            t.advisory.entry(session).or_default().add(key.clone(), 1);
+        } else {
+            // What is left over from an abandoned attempt is not the statement's to release.
+            if balance > 0 && i64::from(held_count(t, session, tag, mode, LockScope::Session)) <= balance {
+                return Ok(false);
+            }
+            if !release_one_in(t, session, LockScope::Session, tag, mode) {
+                return Ok(false);
+            }
+            grant_waiters(t, tag)?;
+        }
+        if note {
+            t.advisory.entry(session).or_default().calls.push((key, -1));
+        }
+        Ok(true)
+    }
+
+    /// `pg_advisory_unlock_all()`. `note`: the statement may be run again.
+    pub fn advisory_release_all(&self, session: SessionId, note: bool) -> Result<()> {
+        let mut guard = self.lock();
+        let t: &mut LockTable = &mut guard;
+        let is_advisory = |tag: &LockTag| matches!(tag, LockTag::Advisory { .. });
+        if note {
+            let mut keys: BTreeSet<(LockTag, LockMode)> = BTreeSet::new();
+            for tag in t.held_by.get(&session).into_iter().flatten().filter(|tag| is_advisory(tag)) {
+                let grants = t.entries.get(tag).into_iter().flat_map(|e| &e.granted);
+                keys.extend(grants.filter(|g| g.session == session && g.scope == LockScope::Session).map(|g| (tag.clone(), g.mode)));
+            }
+            let owed = t.advisory.get(&session).into_iter().flat_map(|b| b.keys.keys());
+            keys.extend(owed.filter(|k| k.2 == LockScope::Session).map(|k| (k.0.clone(), k.1)));
+            let mut calls = Vec::new();
+            for (tag, mode) in keys {
+                let held = i64::from(held_count(t, session, &tag, mode, LockScope::Session));
+                let key = (tag, mode, LockScope::Session);
+                let virtual_count = held - t.advisory.get(&session).map_or(0, |b| b.get(&key));
+                calls.push((key, -virtual_count));
+            }
+            t.advisory.entry(session).or_default().calls.extend(calls);
+        }
+        if let Some(balance) = t.advisory.get_mut(&session) {
+            balance.keys.retain(|k, _| k.2 != LockScope::Session);
+        }
+        release_matching(t, session, &|tag, g| g.scope == LockScope::Session && is_advisory(tag))?;
+        Ok(())
+    }
+
+    /// Where the advisory calls of `session` stand, for [`Self::advisory_rewind`].
+    pub fn advisory_mark(&self, session: SessionId) -> usize {
+        self.lock().advisory.get(&session).map_or(0, |b| b.calls.len())
+    }
+
+    /// The calls since `mark` are given up with their attempt. No lock is released or taken.
+    pub fn advisory_rewind(&self, session: SessionId, mark: usize) {
+        if let Some(balance) = self.lock().advisory.get_mut(&session) {
+            balance.rewind(mark);
+        }
+    }
+
+    /// The statement ended: release what abandoned attempts left over, and take again what they released
+    /// and no call accounted for, waiting for it only if `wait`.
+    pub fn advisory_settle(&self, session: &SessionShared, wait: bool, limits: &WaitLimits) -> Result<()> {
+        let owed = {
+            let mut guard = self.lock();
+            let t: &mut LockTable = &mut guard;
+            let Some(balance) = t.advisory.remove(&session.id) else { return Ok(()) };
+            let mut owed = Vec::new();
+            for ((tag, mode, scope), n) in balance.keys {
+                if n < 0 {
+                    owed.push((tag, mode, scope, n.unsigned_abs()));
+                    continue;
+                }
+                for _ in 0..n {
+                    release_one_in(t, session.id, scope, &tag, mode);
+                }
+                grant_waiters(t, &tag)?;
+            }
+            owed
+        };
+        let policy = if wait { WaitPolicy::Block } else { WaitPolicy::NoWait };
+        for (tag, mode, scope, n) in owed {
+            for _ in 0..n {
+                self.acquire(session, scope, &tag, mode, policy, limits)?;
+            }
+        }
+        Ok(())
     }
 
     /// Release Session-scope grants matching `filter` (used by `pg_advisory_unlock_all`, which only

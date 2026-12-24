@@ -186,3 +186,181 @@ fn a_rule_action_runs_once() {
     }
     assert_eq!(seen(&mut a, "SELECT count(*) FROM src WHERE v = 2"), "2");
 }
+
+/// Wait until `watcher` sees a request for `wanted` (a condition on `pg_locks`) that is not granted.
+fn waits_for(watcher: &mut Session, done: &AtomicBool, wanted: &str) -> bool {
+    let waiting = format!("SELECT count(*) FROM pg_locks WHERE NOT granted AND {wanted}");
+    let start = Instant::now();
+    while seen(watcher, &waiting) == "0" {
+        if done.load(Ordering::Relaxed) || start.elapsed() > Duration::from_secs(20) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    true
+}
+
+/// How often the session holds the lock `unlock` releases.
+fn held(s: &mut Session, unlock: &str) -> usize {
+    (0..).take_while(|_| seen(s, &format!("SELECT {unlock}")) == "t").count()
+}
+
+/// Calls `work()`, writes its result and only then locks the sequence `s`.
+const WORK_THEN_LOCK: &str = "WITH w AS (INSERT INTO log (p) VALUES (work()) RETURNING p)
+                              INSERT INTO out SELECT nextval('s') FROM w";
+
+fn work(body: &str) -> (Database, Session) {
+    let db = Database::in_memory().expect("create");
+    let mut a = session(&db, "main");
+    for sql in ["CREATE SEQUENCE s", "CREATE TABLE log (p int)", "CREATE TABLE out (m bigint)", "CREATE TABLE flag (f int)"] {
+        execute(&mut a, sql);
+    }
+    execute(&mut a, &format!("CREATE FUNCTION work() RETURNS int LANGUAGE plpgsql AS $$BEGIN {body}; RETURN 1; END$$"));
+    (db, a)
+}
+
+/// A lock the attempt given up took and released again can be another session's by now: it is taken again.
+#[test]
+fn a_released_advisory_lock_is_taken_again() {
+    for lock in ["PERFORM pg_advisory_lock(8)", "IF NOT pg_try_advisory_lock(8) THEN PERFORM pg_advisory_lock(8); END IF"] {
+        let (db, mut a) = work(&format!(
+            "{lock}; INSERT INTO flag SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND granted
+               AND pid = pg_backend_pid(); PERFORM pg_advisory_unlock(8)"
+        ));
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let (locked, ready) = std::sync::mpsc::channel();
+            let (db, done) = (&db, &done);
+            scope.spawn(move || {
+                let mut b = session(db, "main");
+                let mut watcher = session(db, "main");
+                execute(&mut b, "BEGIN");
+                execute(&mut b, CHANGE_S);
+                locked.send(()).expect("statement");
+                let first = waits_for(&mut watcher, done, "locktype = 'relation'");
+                execute(&mut b, "SELECT pg_advisory_lock(8)");
+                execute(&mut b, "COMMIT");
+                let again = waits_for(&mut watcher, done, "locktype = 'advisory'");
+                execute(&mut b, "SELECT pg_advisory_unlock(8)");
+                assert!(first, "the statement does not wait");
+                assert!(again, "the lock is not asked for again");
+            });
+            ready.recv().expect("lock");
+            let outcome = a.simple_query(WORK_THEN_LOCK);
+            done.store(true, Ordering::Relaxed);
+            outcome.expect("statement");
+        });
+        assert_eq!(seen(&mut a, "SELECT string_agg(f::text, ',') FROM flag"), "1", "{lock}");
+        assert_eq!(held(&mut a, "pg_advisory_unlock(8)"), 0, "{lock}");
+    }
+}
+
+/// What the session holds afterwards is what one execution would leave it: counts, both modes, locks held
+/// before the statement, and `pg_advisory_unlock_all`.
+#[test]
+fn a_statement_run_again_counts_advisory_locks_once() {
+    let body = "INSERT INTO flag VALUES (pg_advisory_unlock(1)::int);
+                PERFORM pg_advisory_lock(1), pg_advisory_lock(1), pg_advisory_lock(2), pg_advisory_lock_shared(3);
+                INSERT INTO flag VALUES (pg_advisory_unlock(1)::int);
+                PERFORM pg_try_advisory_lock(1), pg_advisory_lock(4), pg_advisory_xact_lock(5);
+                INSERT INTO flag VALUES (pg_advisory_unlock(4)::int)";
+    let everything = "PERFORM pg_advisory_unlock_all(), pg_advisory_lock(1), pg_advisory_lock(4)";
+    for (body, expected, flags) in [(body, [2, 1, 1, 0], "111"), (everything, [1, 0, 0, 1], "")] {
+        for block in [false, true] {
+            let (db, mut a) = work(body);
+            execute(&mut a, "SELECT pg_advisory_lock(1), pg_advisory_lock(9)");
+            if block {
+                execute(&mut a, "BEGIN");
+            }
+            run_across_a_change(&db, &mut a, CHANGE_S, WORK_THEN_LOCK);
+            if block {
+                execute(&mut a, "COMMIT");
+            }
+            let counts = [
+                held(&mut a, "pg_advisory_unlock(1)"),
+                held(&mut a, "pg_advisory_unlock(2)"),
+                held(&mut a, "pg_advisory_unlock_shared(3)"),
+                held(&mut a, "pg_advisory_unlock(4)"),
+            ];
+            assert_eq!(counts, expected, "{body} {block}");
+            assert_eq!(held(&mut a, "pg_advisory_unlock(9)"), usize::from(!body.contains("unlock_all")), "{body}");
+            assert_eq!(seen(&mut a, "SELECT coalesce(string_agg(f::text, ''), '') FROM flag"), flags);
+            assert_eq!(seen(&mut a, "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'"), "0");
+        }
+    }
+}
+
+/// The second attempt takes another path. What only the first asked for is not held afterwards, what it
+/// released and the second keeps is held again, and its spare lock is not the second's to release.
+#[test]
+fn an_advisory_lock_only_the_abandoned_attempt_took_is_not_kept() {
+    let body = "IF EXISTS (SELECT FROM flag) THEN
+                  IF pg_advisory_unlock(10) THEN RAISE EXCEPTION 'released a lock it does not have'; END IF;
+                ELSE
+                  PERFORM pg_advisory_lock(10), pg_advisory_lock_shared(11), pg_advisory_xact_lock(12),
+                          pg_advisory_unlock(13);
+                END IF";
+    let change = format!("{CHANGE_S}; INSERT INTO flag VALUES (1)");
+    for block in [false, true] {
+        let (db, mut a) = work(body);
+        execute(&mut a, "SELECT pg_advisory_lock(13)");
+        if block {
+            execute(&mut a, "BEGIN");
+        }
+        run_across_a_change(&db, &mut a, &change, WORK_THEN_LOCK);
+        assert_eq!(seen(&mut a, "SELECT string_agg(objid::text, ',') FROM pg_locks WHERE locktype = 'advisory'"), "13");
+        if block {
+            execute(&mut a, "COMMIT");
+        }
+        assert_eq!(held(&mut a, "pg_advisory_unlock(13)"), 1, "{block}");
+    }
+}
+
+/// An attempt that replays only part of what the one before it drew leaves the order of the rest alone.
+#[test]
+fn sequences_keep_their_order_over_three_attempts() {
+    let (db, mut a) = work(
+        "INSERT INTO got VALUES (nextval('x')), (nextval('y'));
+         PERFORM nextval('z'), setval('z', 50);
+         INSERT INTO got VALUES (nextval('z'));
+         IF EXISTS (SELECT FROM flag) THEN PERFORM pg_advisory_xact_lock(99); WITH o AS (INSERT INTO other VALUES (1) RETURNING p)
+           INSERT INTO other SELECT nextval('first') FROM o; END IF;
+         INSERT INTO got VALUES (nextval('x')), (nextval('y')), (nextval('x')), (currval('x')), (currval('y')), (lastval())",
+    );
+    for sql in ["CREATE SEQUENCE x", "CREATE SEQUENCE y START 100", "CREATE SEQUENCE z", "CREATE SEQUENCE first", "CREATE TABLE other (p int)", "CREATE TABLE got (v bigint)"] {
+        execute(&mut a, sql);
+    }
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let (locked, ready) = std::sync::mpsc::channel();
+        let (db, done) = (&db, &done);
+        scope.spawn(move || {
+            // The first attempt waits for `s`, at the end. The second is stopped half way, while `first` changes.
+            let mut b = session(db, "main");
+            let mut gate = session(db, "main");
+            let mut watcher = session(db, "main");
+            execute(&mut gate, "SELECT pg_advisory_lock(99)");
+            execute(&mut b, "BEGIN");
+            execute(&mut b, &format!("{CHANGE_S}; INSERT INTO flag VALUES (1)"));
+            locked.send(()).expect("statement");
+            let first = waits_for(&mut watcher, done, "relation = 's'::regclass");
+            execute(&mut b, "COMMIT");
+            let second = waits_for(&mut watcher, done, "locktype = 'advisory'");
+            execute(&mut b, "BEGIN");
+            execute(&mut b, "ALTER SEQUENCE first INCREMENT BY 10");
+            execute(&mut gate, "SELECT pg_advisory_unlock(99)");
+            let third = waits_for(&mut watcher, done, "relation = 'first'::regclass");
+            execute(&mut b, "COMMIT");
+            assert!(first && second && third, "{first} {second} {third}");
+        });
+        ready.recv().expect("lock");
+        let outcome = a.simple_query(WORK_THEN_LOCK);
+        done.store(true, Ordering::Relaxed);
+        outcome.expect("statement");
+    });
+    let got = seen(&mut a, "SELECT string_agg(v::text, ' ') FROM got");
+    assert_eq!(got, "1 100 51 2 101 3 3 101 3");
+    // The last sequence moved is `s`, after the function returned.
+    let after = "SELECT currval('x'), currval('y'), currval('z'), lastval(), nextval('x'), nextval('y'), nextval('z')";
+    assert_eq!(seen(&mut a, after), "3|101|51|1|4|102|52");
+}
