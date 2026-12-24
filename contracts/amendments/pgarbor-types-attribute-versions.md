@@ -14,6 +14,10 @@ composite datums with it (`src/backend/catalog/README.attver.md`). A value its t
 - `OidSource::next_attribute_version(above)` gives them out for the whole file. The number is larger than any given
   before, than the commit position and than `above`, and is not rolled back. The meta record `attribute_version` keeps
   it with each commit and prepared transaction; exports and detached branches take it along.
+- A version above `i64::MAX` was written into the catalog by hand; counting past it is XX000 "version of attribute is
+  not increasing".
+- `branch apply` disregards a difference in versions alone, unless a column, domain or range is made of the row type
+  (rows of the branch would then carry versions the parent does not know).
 - PGArbor is never in binary upgrade mode: all `binary_upgrade_*` functions raise PostgreSQL's 55P02 for that.
 
 ## Values
@@ -24,12 +28,14 @@ composite datums with it (`src/backend/catalog/README.attver.md`). A value its t
 - A value **with** a stamp has a field for every attribute by position, dropped ones included, and possibly fewer than
   there are now. It keeps its type where it is seen as `record` or as a domain (`record_version::own_type`).
 - A value **without** one is an anonymous row, or comes from a file of an older build. Only such a value is still judged
-  by its field types (`fit_by_types`), so nothing is refused that was read before.
+  by its field types (`fit_by_types`), so nothing is refused that was read before. Where its type stops being named (an
+  aggregate over `record`) it gets a stamp (`record_version::named`).
 - `record_version::{stamped, planned}` make values, `check_fields` / `readable` check them, `attributes` pairs fields
   with the live attributes. `RowExpr.version` is the version at the time the row was bound, so a row that an earlier
   plan makes after an ALTER is refused like in PostgreSQL. Equality of `Record` compares the fields only.
 - PL/pgSQL variables hold live fields and a `RowLayout`, the definition they were assigned under. A variable goes into
-  another without a version check if both know the same attributes, else 55000.
+  another without a version check if both know the same attributes, else 55000. One that holds no row takes it as
+  any value.
 
 ## File format
 
