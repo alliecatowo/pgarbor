@@ -578,7 +578,8 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
         if !tablespaces.is_empty() {text.push_str(&format!("SET allow_in_place_tablespaces = on;\n{tablespaces}RESET allow_in_place_tablespaces;\n"));}
         text.push_str(&collations);text.push_str(&types);text.push_str(&foreign_servers);
 }
-    let text_search=super::dump_extras::text_search(s,&mut blockers)?;
+    // A data-only dump writes none of these objects, so they must not block it either.
+    let text_search=if args.data_only {String::new()} else {super::dump_extras::text_search(s,&mut blockers)?};
     if !args.data_only {text.push_str(&text_search);}
     // A string body may name what a later statement creates, so it is not checked on reload.
     if !args.data_only && !routines.is_empty() {text.push_str("SET check_function_bodies = false;\n");}
@@ -766,7 +767,8 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
             }
             if local {ddl_columns.push(ColumnDdl {def,attnum,needs,needs_complete,row_type,reads,identity:identity_ddl.filter(|_|!args.data_only)});}
         }
-        delayed_defaults.extend(super::dump_extras::column_settings(s,oid,&qualified,&mut blockers)?);
+        // Column statistics, storage and privileges are written only by a full dump.
+        if !args.data_only {delayed_defaults.extend(super::dump_extras::column_settings(s,oid,&qualified,&mut blockers)?);}
         let zero_columns=ddl_columns.is_empty();
         let parents=inherits.get(&oid.to_string()).cloned().unwrap_or_default();
         let mut clauses=String::new();
@@ -854,7 +856,7 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
         };
         indexes.push(format!("ALTER INDEX {} ATTACH PARTITION {};\n",name(required(&row,0)?)?,name(required(&row,1)?)?));
     }
-    let statistics=super::dump_extras::extended_statistics(s,&mut blockers)?;
+    let statistics=if args.data_only {Vec::new()} else {super::dump_extras::extended_statistics(s,&mut blockers)?};
     let index_settings=super::dump_extras::index_settings(s)?;
     if args.data_only {routines.clear();}
     let views=super::dump_objects::views(s,&relations,&mut blockers)?;
