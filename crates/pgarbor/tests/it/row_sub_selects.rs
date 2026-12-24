@@ -23,3 +23,19 @@ fn a_row_sub_select_runs_once_per_row() {
         assert_eq!(rows(&mut s, query), text(expected), "{query}");
     }
 }
+
+#[test]
+fn a_parenthesized_sub_select_may_start_an_in_list() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t (a int); INSERT INTO t VALUES (1), (2), (3)");
+    for (condition, expected) in [
+        ("a IN ((SELECT 1), (SELECT 2))", "1,2"),
+        ("a NOT IN ((SELECT 1) + 1, 3)", "1"),
+        ("a IN ((SELECT 1) UNION SELECT 3)", "1,3"),
+        ("a IN ((SELECT 1) + 1)", "2"),
+    ] {
+        let query = format!("SELECT string_agg(a::text, ',' ORDER BY a) FROM t WHERE {condition}");
+        assert_eq!(rows(&mut s, &query), vec![vec![Datum::Text(expected.into())]], "{query}");
+    }
+}
