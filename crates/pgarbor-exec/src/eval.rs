@@ -54,6 +54,7 @@ use pgarbor_sql::ir::{
 use pgarbor_types::cast::{cast_datum, CastContext};
 use pgarbor_types::compare::{cmp_datums, has_default_comparison};
 use pgarbor_types::names::display_name;
+use pgarbor_types::record_version;
 use pgarbor_types::text::collate::with_collation;
 use pgarbor_types::logic::{and3, bool3_to_datum, datum_to_bool3, is_false, is_true, is_unknown, not3, or3, qualifies};
 use pgarbor_types::{Datum, TypeId};
@@ -178,12 +179,16 @@ fn eval_null_test(ex: &mut Executor, n: &NullTest, row: &[Datum]) -> Result<Datu
         match &v {
             Datum::Record(fields) => {
                 // A composite value keeps a slot for each dropped attribute of its type, which the
-                // test skips. The names of those slots are ordinary names, so ask the catalog.
+                // test skips, and has none for an attribute added after it was made, which is NULL.
                 let env = &ex.cx.se.env;
                 let ty = pgarbor_types::registry::base_type(env, n.arg.ty.oid);
-                let attrs = pgarbor_types::TypeEnv::composite_fields(env, ty);
-                let dropped = |i: usize| attrs.as_ref().and_then(|a| a.get(i)).is_some_and(|a| a.dropped);
-                let mut live = fields.iter().enumerate().filter(|(i, _)| !dropped(*i)).map(|(_, f)| f);
+                let ty = record_version::own_type(ty, fields);
+                let live: Vec<&Datum> = if pgarbor_types::TypeEnv::composite_fields(env, ty).is_some() {
+                    record_version::attributes_as(env, ty, fields, |_| ())?.into_iter().map(|(_, v)| v).collect()
+                } else {
+                    fields.iter().collect()
+                };
+                let mut live = live.into_iter();
                 if n.is_null {
                     live.all(|f| f.is_null())
                 } else {

@@ -308,3 +308,12 @@ fn an_old_value_seen_as_a_record_has_the_attributes_added_since() {
     execute(&mut s, "CREATE FUNCTION f() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN SELECT max(v) INTO r FROM hm; RETURN r::text; END $$");
     assert_eq!(seen(&mut s, "SELECT f()"), r#"("(300,2,)")"#);
 }
+
+#[test]
+fn an_attribute_added_after_a_value_was_made_is_null_in_it() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TYPE t AS (a int, b int); CREATE TABLE h (v t); INSERT INTO h VALUES (ROW(1, 2))");
+    execute(&mut s, "ALTER TYPE t ADD ATTRIBUTE c int");
+    assert_eq!(seen(&mut s, "SELECT (v IS NULL)::text || (v IS NOT NULL)::text || v::text FROM h"), "falsefalse(1,2,)");
+}
