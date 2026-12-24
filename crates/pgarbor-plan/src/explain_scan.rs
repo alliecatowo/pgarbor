@@ -80,7 +80,7 @@ pub(crate) fn mark_shown(
                     // The rows a rule's action reads are a sub-query of the rewriter here only. PG puts OLD and NEW
                     // into the action's own query, so without a condition on them there is no scan to name.
                     let rewritten = alias(names, scan) == pgarbor_sql::ir::RULE_ROWS_ALIAS;
-                    if filtered || other && !rewritten {
+                    if filtered || scan.copied || other && !rewritten {
                         *shown = Some(ShownProject::Subquery { alias: alias(names, scan) });
                     }
                     None

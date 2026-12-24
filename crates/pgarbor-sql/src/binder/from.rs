@@ -655,6 +655,10 @@ pub(super) fn bind_view_query(b: &mut Binder, rel: &Relation, pos: Option<u32>) 
             b.deps.push(dep);
         }
     }
+    // Only a statement that would run the view is refused, not one that stores a reference to it.
+    if !b.storing_definition {
+        b.env.check_view_access(rel.oid, &rel.name)?;
+    }
     if !b.views.contains(&rel.oid) {
         b.views.push(rel.oid);
     }

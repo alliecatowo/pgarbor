@@ -225,8 +225,10 @@ pub(crate) fn call_checked_function(
                 crate::internal_fn::call(cx, &f, &args, &arg_types, result_type, want_set, collation)
             }
             Some(LanguageEngine::C) => match &f.probin {
-                Some(file) => crate::native::call(cx, file, &f.body, &args, &arg_types, result_type, want_set, collation),
-                None => crate::internal_fn::call_extension(cx, &f, &args, want_set, collation),
+                Some(file) if pgarbor_catalog::native::bundled(file).is_none() => {
+                    crate::native::call(cx, file, &f.body, &args, &arg_types, result_type, want_set, collation)
+                }
+                _ => crate::internal_fn::call_extension(cx, &f, &args, want_set, collation),
             },
             Some(LanguageEngine::Unknown) | None => {
                 Err(PgError::unimplemented("EXE-06", format!("functions in language with OID {}", f.language)))

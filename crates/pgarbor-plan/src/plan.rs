@@ -958,6 +958,9 @@ pub struct SubqueryScan {
     pub merged: bool,
     /// The parent takes the rows as they are, whatever columns it reads (PG `use_physical_tlist`).
     pub whole: bool,
+    /// Beside `FOR UPDATE` and its like, a sub-select that is not locked has its row copied (PG `ROW_MARK_COPY`): the
+    /// scan returns that row too.
+    pub copied: bool,
 }
 
 /// The node PostgreSQL has where a projection of ours stands.

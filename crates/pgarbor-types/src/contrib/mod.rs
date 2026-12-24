@@ -7,7 +7,10 @@
 pub mod btree_gist;
 pub mod citext;
 pub mod cube;
+mod daitch_mokotoff_table;
+mod dmetaphone;
 pub mod earthdistance;
+pub mod fuzzystrmatch;
 pub mod hstore;
 pub mod intarray;
 pub mod ltree;
@@ -201,6 +204,9 @@ fn call_io(session: &Session, symbol: &str, args: &[Datum]) -> Result<Option<Out
 /// Run the extension function `symbol`; strictness is the caller's.
 pub fn call(session: &Session, symbol: &str, args: &[Datum]) -> Result<Output> {
     if let Some(out) = call_io(session, symbol, args)? {
+        return Ok(out);
+    }
+    if let Some(out) = fuzzystrmatch::call(symbol, args)? {
         return Ok(out);
     }
     let found = match symbol.split_once('_') {

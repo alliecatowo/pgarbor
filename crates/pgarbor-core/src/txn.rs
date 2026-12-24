@@ -861,12 +861,27 @@ impl Txn {
         if temporary {
             return own;
         }
+        self.needed_by_others(own.min(self.xid_snapshot().xmin))
+    }
+
+    /// [`Txn::removable_before`] for VACUUM, whose own snapshot holds nothing back (PG `PROC_IN_VACUUM`):
+    /// transactions of other databases, which that snapshot counts, cost no table its room.
+    pub fn vacuum_removable_before(&self, temporary: bool) -> u64 {
+        if temporary {
+            return self.removable_before(true);
+        }
+        // Read first: an importer is listed before the exporter it copies is dropped.
+        let exported = self.engine.exported.horizon().unwrap_or(u64::MAX);
+        self.needed_by_others(self.engine.peek_next_txn_id().min(exported))
+    }
+
+    fn needed_by_others(&self, newest: u64) -> u64 {
         let sessions = self.engine.transaction_sessions();
         let others = sessions.iter().filter(|s| s.id != self.session.id && s.branch == self.branch && s.database_oid == self.database);
         // As PG `ComputeXidHorizons` passes over vacuums (`PROC_IN_VACUUM`): a worker that waits for one
         // table's lock keeps no dead rows of another.
         let others = others.filter(|s| !s.autovacuum);
-        others.filter_map(|s| s.oldest_needed_xid()).fold(own.min(self.xid_snapshot().xmin), u64::min)
+        others.filter_map(|s| s.oldest_needed_xid()).fold(newest, u64::min)
     }
 
     /// The entries of `index` of rows that transactions with a lower id deleted are marked: a scan passes over
@@ -1465,11 +1480,16 @@ impl Txn {
         res
     }
 
+    /// This transaction keeps no dead row from VACUUM any more (PG `ProcArrayEndTransaction`). That comes
+    /// before its counts are told: the autovacuum they call for would still find it running.
+    pub(crate) fn stop_needing_rows(&self) {
+        self.stop_running();
+        self.session.update_activity(|a| a.backend_xid = None);
+    }
+
     /// Discard the overlay and release all transaction-scope locks (`locks.release_txn`).
     /// Idempotent; sets `finished = true`. Used by rollback, commit (after durability) and Drop.
     pub fn release_all(&mut self) -> Result<()> {
-        // A commit has flushed its counts already: these are those of a transaction that did not commit.
-        self.stats.finish(false);
         self.finish_versions(None);
         self.overlay.clear();
         self.guarded.clear();
@@ -1484,7 +1504,9 @@ impl Txn {
         // Before the locks go: a waiter must not see the announcements of an ended transaction.
         self.forget_announced(SubXactId::TOP);
         self.announced_keys.clear();
-        self.stop_running();
+        self.stop_needing_rows();
+        // A commit has flushed its counts already: these are those of a transaction that did not commit.
+        self.stats.finish(false);
         // In this order: an importer that still finds the snapshot registers while the changes are kept.
         self.engine.exported.forget(self.id);
         self.engine.storage_changes.remove_reader(self.id);
