@@ -77,6 +77,7 @@ mod rule_enable;
 mod view_virtual_columns;
 mod partition_key_collation;
 mod partitionwise_key_match;
+mod catalog_join_generator;
 mod partition_bound_folding;
 mod rule_set_operation_actions;
 mod sqljson_default_position;

@@ -7,7 +7,11 @@ use super::paths::{Joined, Key, Match, Path, Unique, What};
 use super::problem::{Clause, Problem, UniqueBy};
 use super::relids::Relids;
 use super::search::{join_type, Search};
+use pgarbor_catalog::index_am::default_opclass;
+use pgarbor_catalog::model::IndexMethod;
+use pgarbor_sql::predicate::strip_relabel;
 use pgarbor_types::compare::{has_equality_key, is_orderable};
+use pgarbor_types::TypeId;
 
 use crate::pushdown::is_volatile;
 use crate::context::PlannerState;
@@ -166,8 +170,9 @@ impl Search {
         match how {
             Unique::Already => Ok(input),
             Unique::Hashed => {
-                let mut group_keys = exprs;
-                for e in self.plain_all(&by.same)? {
+                // PG's plan returns the columns a key only renames the type of, and what is above can read them.
+                let mut group_keys: Vec<BoundExpr> = Vec::new();
+                for e in exprs.into_iter().chain(self.plain_all(&by.same)?).map(|e| renamed_column(st, e)) {
                     if !group_keys.contains(&e) {
                         group_keys.push(e);
                     }
@@ -262,12 +267,14 @@ impl Search {
         let outer = self.make(st, &join.outer)?;
         let mut inner = self.make(st, &join.inner)?;
         let (own, above) = self.split(join)?;
-        let mut params = Vec::new();
+        let mut inner_params = Vec::new();
         if join.inner.needs.meets(join.outer.relids) {
             let rels: Vec<u32> = join.outer.relids.and(self.p.base).iter().collect();
-            crate::join::rewrite_lateral_tree(st, &mut inner, 0, self.p.level, &rels, &mut params)?;
+            // Columns that rows made unique by an expression have only inside it: `x` of `x + 1`.
+            let lost = |v: &&BoundExpr| v.any(&mut |e| matches!(e.kind, ExprKind::Column(_)) && !outer.vars.contains(e));
+            let computed: Vec<BoundExpr> = outer.vars.iter().filter(lost).cloned().collect();
+            crate::join::rewrite_lateral_tree(st, &mut inner, 0, self.p.level, &rels, &computed, &mut inner_params)?;
         }
-        let inner_params = params.into_iter().map(|(c, ty)| BoundExpr::new(ExprKind::Column(c), ty)).collect();
         let how = join_type(join.how);
         let layout = crate::join::join_layout(&outer, &inner, crate::join::is_semi(how));
         let qual = crate::qual_order::filter(st, own);
@@ -343,6 +350,16 @@ impl Search {
         let kind = MergeJoinNode { join_type: how, inner_unique: join.unique, left: outer, right: inner, left_keys, right_keys, qual };
         Ok(self.finish(st, NodeKind::MergeJoin(Box::new(kind)), layout, padding, above, path))
     }
+}
+
+/// The column that `e` only gives another type, where rows are grouped alike by either: `regclass` as `oid`.
+fn renamed_column(st: &PlannerState, e: BoundExpr) -> BoundExpr {
+    let column = strip_relabel(&e);
+    let class = |ty: TypeId| default_opclass(st.ctx.env, ty.oid, IndexMethod::Hash);
+    if matches!(column.kind, ExprKind::Column(_)) && column.ty != e.ty && class(column.ty).is_some() && class(column.ty) == class(e.ty) {
+        return column.clone();
+    }
+    e
 }
 
 /// `input` with a sort on top.

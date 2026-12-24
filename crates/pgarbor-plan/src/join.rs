@@ -1004,12 +1004,8 @@ fn plan_lateral_join(st: &mut PlannerState, j: &LogicalJoin, quals: Vec<BoundExp
     }
     let left = planner::plan_logical(st, &j.left)?;
     let mut right = planner::plan_logical(st, &j.right)?;
-    let mut params: Vec<(ColumnRef, TypeId)> = Vec::new();
-    rewrite_lateral_tree(st, &mut right, 0, j.right.level, &j.left.rels, &mut params)?;
-    let param_exprs: Vec<BoundExpr> = params
-        .iter()
-        .map(|(c, ty)| BoundExpr::new(ExprKind::Column(*c), *ty))
-        .collect();
+    let mut param_exprs: Vec<BoundExpr> = Vec::new();
+    rewrite_lateral_tree(st, &mut right, 0, j.right.level, &j.left.rels, &[], &mut param_exprs)?;
     let nother = quals.len();
     let qual = crate::qual_order::filter(st, quals);
     let (outer, inner) = (Input::of(&left), Input::of(&right));
@@ -1049,37 +1045,60 @@ fn plan_lateral_join(st: &mut PlannerState, j: &LogicalJoin, quals: Vec<BoundExp
 /// A derived table starts a query level: its local Column(0, ...) variables must remain local.
 /// Only references to the owning FROM level are parameters of this nested loop. `loops` counts the
 /// nested loops inside the right side whose inner side holds `node`: their parameters come first.
+///
+/// `computed` are the columns of the outer rows that are expressions, such as the key `relid::oid` that rows were
+/// made unique by. Such an expression is read from its column: what it was computed from may not be in the rows.
 pub(crate) fn rewrite_lateral_tree(
     st: &PlannerState,
     node: &mut PlanNode,
     loops: u32,
     owner: u32,
     rels: &[u32],
-    params: &mut Vec<(ColumnRef, TypeId)>,
+    computed: &[BoundExpr],
+    params: &mut Vec<BoundExpr>,
 ) -> Result<()> {
     let level = node.level;
     {
-        let mut rewrite = |x: BoundExpr| -> Result<BoundExpr> {
-            match &x.kind {
-                ExprKind::Column(c) if (c.levels_up >= MARK_LEVEL || st.level_above(level, c.levels_up) == Some(owner)) && rels.contains(&c.rt_index) => {
-                    let local = BoundExpr::new(ExprKind::Column(ColumnRef { levels_up: 0, ..*c }), x.ty);
-                    Ok(lateral_rewrite(local, loops, rels, params))
-                }
-                _ => Ok(x),
+        // `x` as the outer rows name it, if it is a column of theirs.
+        let local = |x: &BoundExpr| match &x.kind {
+            ExprKind::Column(c) if (c.levels_up >= MARK_LEVEL || st.level_above(level, c.levels_up) == Some(owner)) && rels.contains(&c.rt_index) => {
+                Some(BoundExpr::new(ExprKind::Column(ColumnRef { levels_up: 0, ..*c }), x.ty))
             }
+            _ => None,
+        };
+        let mut rewrite = |x: BoundExpr| -> Result<BoundExpr> {
+            x.transform_down(&mut |x| {
+                if !computed.is_empty() {
+                    let as_outer = x.clone().transform(&mut |e| Ok(local(&e).unwrap_or(e)))?;
+                    // An index condition takes a value without the casts that only rename its type.
+                    let value = computed.iter().find(|v| **v == as_outer).or_else(|| computed.iter().find(|v| *pgarbor_sql::predicate::strip_relabel(v) == as_outer));
+                    if let Some(value) = value {
+                        let index = params.iter().position(|p| p == value).unwrap_or_else(|| {
+                            params.push(value.clone());
+                            params.len() - 1
+                        });
+                        let value_ref = ExprKind::OuterRef(OuterRef { levels_up: loops, index: index as u32 });
+                        return Ok((BoundExpr::new(value_ref, x.ty), false));
+                    }
+                }
+                Ok(match local(&x) {
+                    Some(column) => (lateral_rewrite(column, loops, rels, params), false),
+                    None => (x, true),
+                })
+            })
         };
         for v in &mut node.vars { map_in_place(v, &mut rewrite)?; }
         map_kind_exprs(&mut node.kind, &mut rewrite)?;
     }
     for (c, loops) in node.children_mut_in_loops(loops) {
-        rewrite_lateral_tree(st, c, loops, owner, rels, params)?;
+        rewrite_lateral_tree(st, c, loops, owner, rels, computed, params)?;
     }
     Ok(())
 }
 
 /// Rewrite one outer column reference of a LATERAL right side into `OuterRef`, registering it as a
 /// parameter (deduplicated by column).
-fn lateral_rewrite(x: BoundExpr, loops: u32, left_rels: &[u32], params: &mut Vec<(ColumnRef, TypeId)>) -> BoundExpr {
+fn lateral_rewrite(x: BoundExpr, loops: u32, left_rels: &[u32], params: &mut Vec<BoundExpr>) -> BoundExpr {
     let ty = x.ty;
     let found: Option<ColumnRef> = if let ExprKind::Column(c) = &x.kind {
         if c.levels_up == 0 && left_rels.contains(&c.rt_index) {
@@ -1094,10 +1113,10 @@ fn lateral_rewrite(x: BoundExpr, loops: u32, left_rels: &[u32], params: &mut Vec
         Some(c) => c,
         None => return x,
     };
-    let index = match params.iter().position(|(p, _)| *p == c) {
+    let index = match params.iter().position(|p| matches!(&p.kind, ExprKind::Column(p) if *p == c)) {
         Some(i) => i,
         None => {
-            params.push((c, ty));
+            params.push(x);
             params.len() - 1
         }
     };
@@ -1111,10 +1130,11 @@ fn lateral_rewrite(x: BoundExpr, loops: u32, left_rels: &[u32], params: &mut Vec
 /// Apply `f` (bottom-up) to every expression of `node` and its children, including planner scratch
 /// `vars`.
 fn map_exprs_in_node(node: &mut PlanNode, f: &mut dyn FnMut(BoundExpr) -> Result<BoundExpr>) -> Result<()> {
+    let mut whole = |x: BoundExpr| x.transform(&mut *f);
     for v in node.vars.iter_mut() {
-        map_in_place(v, f)?;
+        map_in_place(v, &mut whole)?;
     }
-    map_kind_exprs(&mut node.kind, f)?;
+    map_kind_exprs(&mut node.kind, &mut whole)?;
     for c in node.children_mut() {
         map_exprs_in_node(c, f)?;
     }
@@ -1123,7 +1143,7 @@ fn map_exprs_in_node(node: &mut PlanNode, f: &mut dyn FnMut(BoundExpr) -> Result
 
 fn map_in_place(e: &mut BoundExpr, f: &mut dyn FnMut(BoundExpr) -> Result<BoundExpr>) -> Result<()> {
     let old = std::mem::replace(e, BoundExpr::bool_const(false));
-    *e = old.transform(&mut *f)?;
+    *e = f(old)?;
     Ok(())
 }
 
@@ -1445,7 +1465,7 @@ mod tests {
     #[test]
     fn lateral_rewrite_deduplicates_outer_columns() {
         let left_rels = [1u32];
-        let mut params: Vec<(ColumnRef, TypeId)> = Vec::new();
+        let mut params: Vec<BoundExpr> = Vec::new();
         let a = lateral_rewrite(col(1, 1), 0, &left_rels, &mut params);
         let b = lateral_rewrite(col(1, 1), 0, &left_rels, &mut params);
         let c = lateral_rewrite(col(2, 1), 0, &left_rels, &mut params);
