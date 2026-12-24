@@ -261,6 +261,54 @@ pub fn decode_free_slots(mut value: &[u8]) -> Result<Vec<Range<u64>>> {
     Ok(runs)
 }
 
+/// Room VACUUM found on one page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageRoom {
+    pub block: u64,
+    /// Free bytes, without line pointers.
+    pub free: u32,
+    /// The lowest line pointer above all that are in use.
+    pub next: u16,
+    /// Unused line pointers below `next`, ascending.
+    pub holes: Vec<Range<u16>>,
+}
+
+/// Key of the [`PageRoom`]s of table `relid`. It lies between [`positions_key`] and the slot keys.
+pub fn page_room_key(relid: u32) -> Vec<u8> {
+    let mut key = positions_key(relid);
+    key.push(0);
+    key
+}
+
+pub fn encode_page_room(rooms: &[PageRoom]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for room in rooms {
+        let holes: Vec<Range<u64>> = room.holes.iter().map(|r| u64::from(r.start)..u64::from(r.end)).collect();
+        let holes = encode_free_slots(&holes);
+        for number in [room.block, u64::from(room.free), u64::from(room.next), holes.len() as u64] {
+            put_varint(&mut out, number);
+        }
+        out.extend_from_slice(&holes);
+    }
+    out
+}
+
+pub fn decode_page_room(mut value: &[u8]) -> Result<Vec<PageRoom>> {
+    let mut rooms = Vec::new();
+    while !value.is_empty() {
+        let block = take_varint(&mut value)?;
+        let free = u32::try_from(take_varint(&mut value)?).map_err(|_| bad_position())?;
+        let next = u16::try_from(take_varint(&mut value)?).map_err(|_| bad_position())?;
+        let len = usize::try_from(take_varint(&mut value)?).map_err(|_| bad_position())?;
+        let (runs, rest) = value.split_at_checked(len).ok_or_else(bad_position)?;
+        value = rest;
+        let narrow = |n: u64| u16::try_from(n).ok().filter(|n| *n <= 292).ok_or_else(bad_position);
+        let holes = decode_free_slots(runs)?.into_iter().map(|r| Ok(narrow(r.start)?..narrow(r.end)?)).collect::<Result<_>>()?;
+        rooms.push(PageRoom { block, free, next, holes });
+    }
+    Ok(rooms)
+}
+
 fn bad_position() -> PgError {
     PgError::corruption("invalid row position record")
 }

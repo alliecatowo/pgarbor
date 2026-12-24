@@ -17,6 +17,7 @@
 //!    * brand-new heap rows use [`ExecTxn::alloc_rowids`] + [`ExecTxn::put_fresh`] (no lock).
 //! 3. **Sequences and OIDs are non-transactional** (core `alloc`/`sequence::store`).
 //! 4. Every write method fails with 25P02 in a failed transaction and 25006 in a read-only one.
+use pgarbor_common::rowver::PageRoom;
 use pgarbor_core::later::StorageChange;
 use pgarbor_core::ssi::{IndexItem, IndexItems};
 use pgarbor_core::txn::DatabaseSource;
@@ -168,7 +169,7 @@ pub trait ExecTxn: KvWrite {
         Ok(None)
     }
     /// It found these, given as ranges (core `Txn::free_slots`).
-    fn free_slots(&mut self, _relid: RelId, _runs: &[Range<u64>]) {}
+    fn free_slots(&mut self, _relid: RelId, _runs: &[Range<u64>], _rooms: &[PageRoom]) {}
     /// The table is about to be written again from empty: its slots start at 1.
     fn new_storage(&mut self, _relid: RelId) {}
     /// Id of the current (sub)transaction, which stamps the rows it writes.
@@ -967,8 +968,8 @@ impl ExecTxn for TxnKv<'_> {
     fn begin_free_slots(&mut self, relid: RelId) -> Result<Option<(u64, Vec<Range<u64>>)>> {
         self.txn_mut().begin_free_slots(relid)
     }
-    fn free_slots(&mut self, relid: RelId, runs: &[Range<u64>]) {
-        self.txn_mut().free_slots(relid, runs);
+    fn free_slots(&mut self, relid: RelId, runs: &[Range<u64>], rooms: &[PageRoom]) {
+        self.txn_mut().free_slots(relid, runs, rooms);
     }
     fn alloc_slots(&mut self, relid: RelId, n: u64) -> Result<Range<u64>> {
         self.txn_mut().alloc_slots(relid, n)

@@ -17,9 +17,11 @@
 //!
 //! Rows an older PGArbor updated have a slot but no mark. They stay where their row id is until they are
 //! written again.
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::ops::{Bound, Range};
 
+use pgarbor_common::page::{block_of, offset_of, slot_at, CAPACITY, LINE_POINTER, ROWS_PER_BLOCK};
+use pgarbor_common::rowver::{encode_page_room, page_room_key, PageRoom};
 use pgarbor_common::rowver::{
     decode_free_slots, encode_free_slots, position_key, position_value, positions_key, split_position, split_vacated,
     vacated_key,
@@ -155,7 +157,7 @@ impl MovedRows {
 
     fn refill(&mut self, ex: &Executor, relid: Oid, query: bool) -> Result<()> {
         ex.check_interrupts()?;
-        let (start, end) = (positions_key(relid), position_key(relid, u64::MAX));
+        let (start, end) = (position_key(relid, 0), position_key(relid, u64::MAX));
         // The key of the table alone holds its free slots.
         let lower = Bound::Excluded(self.last.as_deref().unwrap_or(&start));
         let batch = read_range(ex, query, lower, Bound::Included(&end), SCAN_BATCH)?;
@@ -202,7 +204,7 @@ fn run_length(places: &[(u64, u64)]) -> usize {
 
 /// Whether a row of the table is out of place for the running query.
 pub(crate) fn has_moved_rows(ex: &Executor, relid: Oid) -> Result<bool> {
-    let (start, end) = (positions_key(relid), position_key(relid, u64::MAX));
+    let (start, end) = (position_key(relid, 0), position_key(relid, u64::MAX));
     Ok(!read_range(ex, true, Bound::Excluded(&start), Bound::Included(&end), 1)?.is_empty())
 }
 
@@ -248,6 +250,8 @@ pub(crate) fn delete_range(cx: &mut ExecContext, mut lower: Bound<Vec<u8>>, uppe
 /// Finds the slots of a table that no row uses, for VACUUM: give it every row.
 #[derive(Debug)]
 pub(crate) struct UsedSlots {
+    /// Tuple bytes of the versions on each page.
+    bytes: BTreeMap<u64, u32>,
     /// The slots from here on are of versions written since VACUUM started.
     end: u64,
     runs: Vec<Range<u64>>,
@@ -265,7 +269,7 @@ impl UsedSlots {
         }
         let begun = (|| {
             let Some((end, free)) = cx.txn.begin_free_slots(relid)? else { return Ok(None) };
-            Ok(Some((UsedSlots { end, runs: Vec::new(), free }, cx.txn.begin_latest_read()?)))
+            Ok(Some((UsedSlots { bytes: BTreeMap::new(), end, runs: Vec::new(), free }, cx.txn.begin_latest_read()?)))
         })();
         cx.txn.unlock_relation(relid, LockMode::Share)?;
         begun
@@ -273,7 +277,9 @@ impl UsedSlots {
 
     /// A version occupies its own slot and, as the start of a chain of heap-only updates, that of its root
     /// (PG keeps a redirecting line pointer there).
-    pub(crate) fn add(&mut self, version: &RowHeader) {
+    pub(crate) fn add(&mut self, version: &RowHeader, size: usize) {
+        let bytes = self.bytes.entry(block_of(version.slot)).or_default();
+        *bytes = bytes.saturating_add(u32::try_from(size.next_multiple_of(8)).unwrap_or(CAPACITY));
         for slot in [version.root, version.slot] {
             match self.runs.last_mut() {
                 Some(run) if run.end == slot => run.end += 1,
@@ -285,12 +291,53 @@ impl UsedSlots {
 
     /// The other slots, ascending. `keep_dead`: VACUUM left the line pointers of dead rows because indexes
     /// still refer to them, so only slots that were free before are.
-    pub(crate) fn free(mut self, keep_dead: bool) -> Vec<Range<u64>> {
+    pub(crate) fn free(mut self, keep_dead: bool) -> Room {
         if keep_dead {
             self.runs.extend(gaps(self.free, self.end));
         }
-        gaps(self.runs, self.end)
+        let runs = gaps(self.runs, self.end);
+        let pages = page_room(&runs, self.end, &self.bytes);
+        Room { runs, pages }
     }
+}
+
+/// What VACUUM found: the empty slots, and the pages with room.
+pub(crate) struct Room {
+    pub(crate) runs: Vec<Range<u64>>,
+    pub(crate) pages: Vec<PageRoom>,
+}
+
+/// The pages up to the one of slot `end - 1` that have room, given the empty slots and the bytes in use.
+fn page_room(runs: &[Range<u64>], end: u64, bytes: &BTreeMap<u64, u32>) -> Vec<PageRoom> {
+    let mut rooms = Vec::new();
+    if end <= 1 {
+        return rooms;
+    }
+    let mut at = 0;
+    for block in 0..=block_of(end - 1) {
+        let (first, limit) = (slot_at(block, 1), slot_at(block + 1, 1).min(end));
+        while runs.get(at).is_some_and(|run| run.end <= first) {
+            at += 1;
+        }
+        let mut holes = Vec::new();
+        let mut next = limit;
+        for run in runs.iter().skip(at).take_while(|run| run.start < limit) {
+            let (start, stop) = (run.start.max(first), run.end.min(limit));
+            if stop == limit {
+                next = start;
+            } else {
+                holes.push(offset_of(start)..offset_of(stop - 1) + 1);
+            }
+        }
+        // PG truncates the unused line pointers at the end of the array.
+        let next = u16::try_from(next - first + 1).unwrap_or(u16::MAX);
+        let taken = bytes.get(&block).copied().unwrap_or(0).saturating_add(u32::from(next - 1) * LINE_POINTER);
+        let free = CAPACITY.saturating_sub(taken);
+        if free >= 32 && u64::from(next) <= ROWS_PER_BLOCK + 1 {
+            rooms.push(PageRoom { block, free, next, holes });
+        }
+    }
+    rooms
 }
 
 /// The slots from 1 to `end` outside `runs`.
@@ -309,18 +356,25 @@ fn gaps(mut runs: Vec<Range<u64>>, end: u64) -> Vec<Range<u64>> {
 }
 
 /// VACUUM is done with `relid`: new versions fill these slots first.
-pub(crate) fn reuse(cx: &mut ExecContext, relid: Oid, free: &[Range<u64>]) -> Result<()> {
+pub(crate) fn reuse(cx: &mut ExecContext, relid: Oid, room: &Room) -> Result<()> {
+    let free = room.runs.as_slice();
     let key = positions_key(relid);
     if !free.is_empty() {
         cx.txn.put(&key, &encode_free_slots(free))?;
     } else if cx.txn.get(&key)?.is_some() {
         cx.txn.delete(&key)?;
     }
+    let pages = page_room_key(relid);
+    if !free.is_empty() || !room.pages.is_empty() {
+        cx.txn.put(&pages, &encode_page_room(&room.pages))?;
+    } else if cx.txn.get(&pages)?.is_some() {
+        cx.txn.delete(&pages)?;
+    }
     // The list now says what their records said.
     for run in free {
         delete_range(cx, Bound::Included(vacated_key(relid, run.start)), Bound::Excluded(vacated_key(relid, run.end)), true)?;
     }
-    cx.txn.free_slots(relid, free);
+    cx.txn.free_slots(relid, free, &room.pages);
     Ok(())
 }
 

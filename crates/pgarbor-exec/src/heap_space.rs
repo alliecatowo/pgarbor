@@ -813,7 +813,7 @@ pub(crate) fn survey(
     ex: &mut Executor,
     td: &TableDesc,
     recent_from: u64,
-    mut each: impl FnMut(&RowHeader, Vec<Datum>),
+    mut each: impl FnMut(&RowHeader, Vec<Datum>, usize),
 ) -> Result<HeapSpace> {
     let columns = stored_columns(td);
     let mut survey = Survey::open(ex.cx, td, recent_from)?;
@@ -824,7 +824,7 @@ pub(crate) fn survey(
         let written = columns_as_written(&columns, &cursor.long_values);
         let (size, external) = stored_row(&ex.se().env, &written, &row)?;
         survey.row(ex.cx, rowid, version.xmin, size, &external)?;
-        each(&version, row);
+        each(&version, row, size);
     }
     survey.finish(ex.cx)
 }
@@ -855,7 +855,7 @@ impl Visibility {
                 }
             }
             let marked = ex.txn().dead_entries_marked_before(index);
-            Ok(Visibility::Surveyed(Box::new(survey(ex, td, marked, |_, _| {})?)))
+            Ok(Visibility::Surveyed(Box::new(survey(ex, td, marked, |_, _, _| {})?)))
         })
     }
 
@@ -1205,7 +1205,7 @@ pub(crate) fn dead_entries(cx: &mut ExecContext, table: Oid) -> Result<u64> {
     let recent_from = removable_before(cx, table);
     let mut rt = Runtime::default();
     let mut ex = Executor::new(&mut rt, cx);
-    let found = survey(&mut ex, &td, recent_from, |_, _| {})?.found;
+    let found = survey(&mut ex, &td, recent_from, |_, _, _| {})?.found;
     Ok(found.dead_entries.saturating_sub(found.recent_entries))
 }
 

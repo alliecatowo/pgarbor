@@ -268,9 +268,9 @@ fn read_rows(
 ) -> Result<HeapSpace> {
     sampler.tables += 1;
     let removable_before = heap_space::removable_before(ex.cx, td.oid);
-    heap_space::survey(ex, td, removable_before, |version, row| {
+    heap_space::survey(ex, td, removable_before, |version, row, size| {
         if let Some(used) = &mut used {
-            used.add(version);
+            used.add(version, size);
         }
         sampler.push(version.slot, row, map);
     })
@@ -854,7 +854,7 @@ fn analyze_report(
 enum SpaceChange {
     None,
     /// With the slots new rows can fill, if VACUUM could tell.
-    Vacuumed(Vacuumed, Vec<IndexSize>, Option<Vec<Range<u64>>>),
+    Vacuumed(Vacuumed, Vec<IndexSize>, Option<row_order::Room>),
     /// New storage for the table and these indexes.
     Rewritten(Vec<Oid>),
 }

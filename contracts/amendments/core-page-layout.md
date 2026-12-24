@@ -9,10 +9,5 @@ Changes `pgarbor-common-row-versions` (position of a version) and the `ExecTxn` 
   BRIN blocks, `TABLESAMPLE` and relation sizes read the same blocks.
 - `ExecTxn::alloc_rows(relid, sizes, reserve)` returns `NewRows { rows: Vec<(rowid, slot, moved)> }`;
   `alloc_slot_near(relid, page, size, reserve)`; new `alloc_placed_slots(relid, sizes, reserve)`.
-- The file format does not change. The fill of the last page is not stored: after a reopen it is estimated from
+- The layout itself does not change the file format (room per page: `core-page-space`). The fill of the last page is not stored: after a reopen it is estimated from
   the next tuple's size, and space of rolled back inserts past the last row is forgotten.
-
-## Known differences from PostgreSQL 18.6
-
-- A row that does not fit the last page is not put into room left on an earlier one (free space map).
-- An UPDATE does not reuse room that page pruning frees on the old row's page.
