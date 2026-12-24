@@ -172,12 +172,16 @@ fn resolve_conflict(
     let system: Vec<(u32, i16)> = (first..).zip(conflict.system.iter().copied()).collect();
     eval_row.resize(eval_row.len() + system.len(), Datum::Null);
     ex.refresh_system_columns(&mut eval_row, td.oid, rowid, &system)?;
+    // The existing row must pass the policies, then the views, before the statement's own WHERE may see it
+    // (PG `ExecOnConflictUpdate`).
+    for kind in [pgarbor_sql::ir::WcoKind::RlsConflict, pgarbor_sql::ir::WcoKind::ViewConflict] {
+        crate::constraints::check_rls_wco(ex, td, &existing, kind)?;
+    }
     if let Some(w) = where_ {
         if !eval::eval_qual(ex, w, &eval_row)? {
             return Ok(ConflictOutcome::Skipped);
         }
     }
-    crate::constraints::check_rls_wco(ex, td, &existing, pgarbor_sql::ir::WcoKind::RlsConflict)?;
     let mut new_row = target;
     for (attnum, expr) in assignments.iter() {
         let value = eval::eval(ex, expr, &eval_row)?;

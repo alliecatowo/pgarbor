@@ -33,3 +33,46 @@ fn composite_type_is_not_altered_under_a_stored_expression() {
         ],
     );
 }
+
+/// CVE-2026-16237: `ON CONFLICT DO UPDATE` through a view does not touch a row the view hides.
+#[test]
+fn on_conflict_through_a_view_needs_a_visible_row() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE b(id int PRIMARY KEY, pub bool, note text)");
+    execute(&mut s, "INSERT INTO b VALUES (1, true, 'x'), (2, false, 'hidden')");
+    execute(&mut s, "CREATE VIEW v AS SELECT * FROM b WHERE pub");
+    execute(&mut s, "CREATE VIEW outer_v WITH (security_barrier) AS SELECT * FROM v WHERE 1 / (length(note) - 6) < 9");
+    let hidden = "55000 conflicting row is not visible through view \"v\"";
+    check(
+        &mut s,
+        &[
+            ("INSERT INTO v VALUES (2, true, 'n') ON CONFLICT (id) DO UPDATE SET note = 'changed'", hidden),
+            ("INSERT INTO v VALUES (2, true, 'n') ON CONFLICT (id) DO UPDATE SET note = 'changed' WHERE false", hidden),
+            // The inner view decides first: the outer one would divide by zero on this row.
+            ("INSERT INTO outer_v VALUES (2, true, 'n') ON CONFLICT (id) DO UPDATE SET note = 'changed'", hidden),
+            ("INSERT INTO v VALUES (2, true, 'n') ON CONFLICT DO NOTHING", ""),
+            ("INSERT INTO v VALUES (1, true, 'n') ON CONFLICT (id) DO UPDATE SET note = 'y' RETURNING note", "y"),
+            ("SELECT note FROM b ORDER BY id", "y; hidden"),
+        ],
+    );
+}
+
+/// CVE-2026-120154: the policies see the conflicting row before the statement's own WHERE does.
+#[test]
+fn on_conflict_checks_policies_before_the_where_clause() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE ROLE u; CREATE TABLE c(id int PRIMARY KEY, owner text, secret text)");
+    execute(&mut s, "INSERT INTO c VALUES (2, 'other', 'hidden'); GRANT ALL ON c TO u");
+    execute(&mut s, "ALTER TABLE c ENABLE ROW LEVEL SECURITY");
+    execute(&mut s, "CREATE POLICY s ON c FOR SELECT USING (owner = current_user)");
+    execute(&mut s, "CREATE POLICY w ON c FOR UPDATE USING (owner = current_user) WITH CHECK (true)");
+    execute(&mut s, "CREATE POLICY i ON c FOR INSERT WITH CHECK (true); SET ROLE u");
+    let refused = "42501 new row violates row-level security policy (USING expression) for table \"c\"";
+    let insert = "INSERT INTO c VALUES (2, 'u', 'n') ON CONFLICT (id) DO UPDATE SET secret = 'x' WHERE";
+    check(
+        &mut s,
+        &[(&format!("{insert} false"), refused), (&format!("{insert} 1 / (length(c.secret) - 6) > 0"), refused)],
+    );
+}

@@ -659,6 +659,15 @@ pub fn view_wcos(info: &ViewInfo) -> Vec<TargetWco> {
     out
 }
 
+/// What the existing row of an `ON CONFLICT DO UPDATE` must satisfy: every view's condition, innermost
+/// first, with or without a check option.
+fn view_conflict_wcos(info: &ViewInfo) -> impl Iterator<Item = TargetWco> + '_ {
+    info.levels.iter().rev().filter_map(|level| {
+        let expr = level.qual.clone()?;
+        Some(TargetWco { kind: WcoKind::ViewConflict, relname: level.view_name.clone(), polname: None, expr })
+    })
+}
+
 /// The conditions of the views, over rt `rt`.
 #[derive(Default)]
 struct ViewQuals {
@@ -920,6 +929,7 @@ pub fn rewrite_insert(b: &mut Binder, ins: &mut BoundInsert) -> Result<()> {
         }
     }
     let mut kinds = vec![DmlKind::Insert];
+    let do_update = arbitration(ins).is_some();
     if let Some(Arbitration { assigned, .. }) = arbitration(ins) {
         kinds.push(DmlKind::Update);
         modified.extend(assigned);
@@ -927,6 +937,9 @@ pub fn rewrite_insert(b: &mut Binder, ins: &mut BoundInsert) -> Result<()> {
     check_updatable(&info, &kinds, false, &modified)?;
     let mut tt = base_target(b, &info, &ins.target, true)?;
     tt.wco = view_wcos(&info);
+    if do_update {
+        tt.wco.extend(view_conflict_wcos(&info));
+    }
     let mut writes = vec![(acl_mode::INSERT, ins.columns.clone())];
     if let Some(Arbitration { assigned }) = arbitration(ins) {
         writes.push((acl_mode::UPDATE, assigned));
