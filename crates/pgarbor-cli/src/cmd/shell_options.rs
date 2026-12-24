@@ -39,7 +39,7 @@ pub fn settings_for(args: &ShellArgs, quiet: bool) -> CliResult<ShellSettings> {
     } else {
         (false, false, args.echo_queries)
     };
-    let mut settings = ShellSettings { quiet, echo_queries, echo_all, echo_errors, single_step: args.single_step, ..ShellSettings::default() };
+    let mut settings = ShellSettings { quiet, echo_queries, echo_all, echo_errors, single_step: args.single_step, ..crate::cmd::shell::startup_settings() };
     // Flags whose meaning PGArbor does not implement yet are refused, not ignored.
     let refused = [
         (args.html, "-H (HTML output)"),

@@ -66,8 +66,16 @@ fn load_config(ctx: &mut Ctx) -> Config {
 }
 
 /// The settings a new interactive session starts with.
+/// Settings as psql starts them (`startup.c`): the last-error variables exist before any query.
+pub(crate) fn startup_settings() -> ShellSettings {
+    let mut settings = ShellSettings::default();
+    settings.variables.insert("LAST_ERROR_MESSAGE".into(), String::new());
+    settings.variables.insert("LAST_ERROR_SQLSTATE".into(), "00000".into());
+    settings
+}
+
 fn initial_settings(config: &Config) -> ShellSettings {
-    let mut settings = ShellSettings { timing: config.timing, interactive: true, ..ShellSettings::default() };
+    let mut settings = ShellSettings { timing: config.timing, interactive: true, ..startup_settings() };
     settings.display.pager = config.pager;
     settings.display.style.null = config.null.clone();
     if config.expanded {
@@ -245,7 +253,7 @@ fn close_after(result: CliResult<Exit>, close: impl FnOnce() -> CliResult<()>) -
 
 /// Runs `-c`: a backslash command, or the whole string sent as one query, as psql does.
 fn run_command(ctx: &mut Ctx, session: &mut Session, text: &str, branch: &str) -> Exit {
-    let mut settings = ShellSettings::default();
+    let mut settings = startup_settings();
     ctx.failed = false;
     if text.trim_start().starts_with('\\') {
         if let Err(e) = shell_meta::run_meta(ctx, session, &mut settings, branch, text) {
