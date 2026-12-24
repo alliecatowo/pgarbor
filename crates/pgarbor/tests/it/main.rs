@@ -60,6 +60,7 @@ mod rule_set_operation_actions;
 mod sqljson_passing_values;
 mod partition_move_concurrency;
 mod partition_old_order;
+mod scan_pruning_review;
 mod agg_user_moving;
 mod sql_access_paths;
 mod atomic_body;

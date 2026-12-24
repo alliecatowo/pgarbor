@@ -179,7 +179,8 @@ impl PruneStep {
 
 /// How a step gets at values and support functions.
 pub trait PruneCalls {
-    fn value(&mut self, e: &BoundExpr) -> Result<Datum>;
+    /// The value of `e`, or `None` when it cannot be known yet (a stable function of a parameter, at planning time).
+    fn value(&mut self, e: &BoundExpr) -> Result<Option<Datum>>;
     /// Call support function `proc`, which takes no NULL.
     fn call(&mut self, proc: Oid, collation: Oid, args: [(Datum, TypeId); 2], result: TypeId) -> Result<Datum>;
 }
@@ -389,7 +390,10 @@ impl PartitionBounds {
     fn compare(&self, env: &CatalogEnv, strategy: Option<i16>, values: &[PruneValue], nulls: &[usize], calls: &mut dyn PruneCalls) -> Result<Found> {
         let mut known = Vec::with_capacity(values.len());
         for v in values {
-            let value = calls.value(&v.expr)?;
+            // A value that is not known yet keeps every partition: the executor prunes once it is.
+            let Some(value) = calls.value(&v.expr)? else {
+                return Ok(Found { at: (0..self.len()).collect(), null: self.null.is_some(), default: self.default.is_some() });
+            };
             // Every operator here is strict.
             if value.is_null() {
                 return Ok(Found::default());
