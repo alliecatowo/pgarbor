@@ -1114,6 +1114,10 @@ pub fn rewrite_merge(b: &mut Binder, m: &mut crate::ir::BoundMerge) -> Result<()
         if !kinds.iter().any(triggered) {
             continue;
         }
+        // PG first asks whether the view is updatable at all, for the first action that no trigger takes.
+        if let (Some(d), Some(k)) = (level.stmt_detail, kinds.iter().copied().find(|k| !triggered(k))) {
+            return Err(view_error(k, true, &level.view_name, d));
+        }
         return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("cannot merge into view \"{}\"", level.view_name))
             .with_detail("MERGE is not supported for views with INSTEAD OF triggers for some actions but not all.")
             .with_hint("To enable merging into the view, either provide a full set of INSTEAD OF triggers or drop the existing INSTEAD OF triggers."));
