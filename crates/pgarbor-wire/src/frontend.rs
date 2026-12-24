@@ -43,10 +43,13 @@ fn invalid_format<T>() -> Result<T> {
     Err(PgError::new(SqlState::PROTOCOL_VIOLATION, "invalid message format"))
 }
 
+/// An Int16 count, which PostgreSQL reads unsigned (`pq_getmsgint`): up to 65535 parameters.
+fn read_count(r: &mut MsgReader<'_>) -> Result<usize> {
+    Ok(usize::from(r.read_i16()? as u16))
+}
+
 fn read_codes(r: &mut MsgReader<'_>) -> Result<Vec<i16>> {
-    let n = r.read_i16()?;
-    if n < 0 { return invalid_format(); }
-    let n = n as usize;
+    let n = read_count(r)?;
     if n > r.remaining() / 2 { return invalid_format(); }
     let mut values = Vec::new();
     for _ in 0..n { values.push(r.read_i16()?); }
@@ -133,9 +136,7 @@ pub fn decode_frontend(tag: u8, body: &[u8], codec: TextCodec) -> Result<Fronten
         b'P' => {
             let name = r.read_text(codec)?;
             let query = r.read_text(codec)?;
-            let n = r.read_i16()?;
-            if n < 0 { return invalid_format(); }
-            let n = n as usize;
+            let n = read_count(&mut r)?;
             if n > r.remaining() / 4 { return invalid_format(); }
             let mut param_oids = Vec::new();
             for _ in 0..n { param_oids.push(r.read_u32()?); }
@@ -145,9 +146,7 @@ pub fn decode_frontend(tag: u8, body: &[u8], codec: TextCodec) -> Result<Fronten
             let portal = r.read_text(codec)?;
             let statement = r.read_text(codec)?;
             let param_formats = read_codes(&mut r)?;
-            let n = r.read_i16()?;
-            if n < 0 { return invalid_format(); }
-            let n = n as usize;
+            let n = read_count(&mut r)?;
             if n > r.remaining() / 4 { return invalid_format(); }
             let mut params = Vec::new();
             for _ in 0..n {
@@ -211,6 +210,17 @@ pub fn parse_sasl_initial(body: &[u8]) -> Result<(String, Option<Vec<u8>>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counts_are_unsigned() {
+        let mut body = b"\0\0".to_vec();
+        body.extend_from_slice(&0u16.to_be_bytes());
+        body.extend_from_slice(&40000u16.to_be_bytes());
+        body.extend((0..40000).flat_map(|_| (-1i32).to_be_bytes()));
+        body.extend_from_slice(&0u16.to_be_bytes());
+        let Frontend::Bind { params, .. } = decode_frontend(b'B', &body, TextCodec::default()).unwrap() else { panic!("not a Bind") };
+        assert_eq!(params.len(), 40000);
+    }
 
     #[test]
     fn decodes_frontend_message_shapes() {
