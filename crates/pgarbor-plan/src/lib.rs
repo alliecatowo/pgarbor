@@ -67,6 +67,7 @@ mod partitionwise;
 mod self_join;
 pub mod partprune;
 mod proof;
+mod regex_prefix;
 mod prune;
 pub mod pushdown;
 mod result_joins;

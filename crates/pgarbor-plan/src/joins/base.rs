@@ -678,7 +678,11 @@ impl Search {
             return Ok(());
         }
         let names = self.names(id);
-        let choices = index::choices(st, &scan, &table, &names, None)?;
+        let catalog = self.p.entries.iter().flatten().count() == 1 && crate::system_index::scans_by_index(&scan, &table);
+        let choices = match catalog {
+            true => index::catalog_choices(st, &scan, &table, &names)?,
+            false => index::choices(st, &scan, &table, &names, None)?,
+        };
         let current = matches!(choices.as_slice(), [only] if matches!(only.pick, Pick::Tid(_)));
         let rows = self.rels[at].rows;
         for choice in choices {

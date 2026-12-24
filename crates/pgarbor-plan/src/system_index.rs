@@ -8,6 +8,8 @@ use pgarbor_catalog::model::Index;
 use pgarbor_common::{Oid, FIRST_NORMAL_OID};
 
 use crate::context::PlannerState;
+use crate::logical::LogicalScan;
+use crate::plan::TableRef;
 use crate::relstats::RelEstimate;
 
 /// Whether `table` is a system catalog that has indexes to scan.
@@ -16,6 +18,12 @@ pub fn is_indexed_catalog(table: Oid) -> bool {
         && builtin::system_rel(table).is_some_and(|r| r.kind == b'r')
         && pgarbor_catalog::vrel::lookup(table).is_some()
         && pgarbor_catalog::system_objects::has_index(table)
+}
+
+/// Whether an index may answer `scan` of the catalog `table`. Row ids and system columns are numbered
+/// over the whole catalog, which only a sequential scan reads.
+pub(crate) fn scans_by_index(scan: &LogicalScan, table: &TableRef) -> bool {
+    !scan.with_rowid && scan.system.is_empty() && is_indexed_catalog(table.oid)
 }
 
 /// The indexes of `table`, of the user's or of a system catalog.
