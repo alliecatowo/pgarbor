@@ -43,7 +43,7 @@ mod alter_type_merges_check;
 mod cascade_statement_trigger_tables;
 mod returning_routed_system;
 mod semijoin_param_path;
-mod partition_agg_order;
+mod grouped_order_review;
 mod semijoin_order;
 mod sqljson_default_coercion;
 mod agg_distinct_order;
