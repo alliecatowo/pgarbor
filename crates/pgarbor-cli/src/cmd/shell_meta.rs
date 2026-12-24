@@ -47,6 +47,8 @@ pub struct ShellSettings {
     pub conditionals: Vec<Conditional>,
     /// Output format set by `\pset format` or `\csv`; `None` keeps the format the caller chose.
     pub format: Option<FormatArg>,
+    /// Set when `\c` could not connect in a script: the script ends (psql's non-interactive rule).
+    pub connect_failed: bool,
     /// The most recent statement text (`\e`, `\save`, `\watch` use it).
     pub last_sql: Option<String>,
     /// The result of the most recent statement, for `\export`.
@@ -174,7 +176,7 @@ pub fn run_meta(
             sql_help(ctx, arg);
             Ok(MetaOutcome::Continue)
         }
-        "c" => switch_branch(ctx, session, arg),
+        "c" => switch_branch(ctx, session, settings, arg),
         "!" => {
             run_shell_command(ctx, arg);
             Ok(MetaOutcome::Continue)
@@ -519,7 +521,7 @@ fn change_directory(ctx: &mut Ctx, target: &str) {
 /// `\c BRANCH` (`\c` alone reconnects to the current branch): the session moves to another branch
 /// of this file, and the old session is closed. A branch that cannot be opened is reported and the
 /// shell keeps the current session.
-fn switch_branch(ctx: &mut Ctx, session: &mut Session, target: &str) -> Result<MetaOutcome, CliError> {
+fn switch_branch(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, target: &str) -> Result<MetaOutcome, CliError> {
     let target = if target.is_empty() { session.branch_name() } else { unquote_argument(target).to_owned() };
     let options = pgarbor::SessionOptions {
         user: session.user_name().to_owned(),
@@ -533,7 +535,15 @@ fn switch_branch(ctx: &mut Ctx, session: &mut Session, target: &str) -> Result<M
             previous.close();
             ctx.out_line(&format!("You are now connected to branch \"{target}\"."));
         }
-        Err(error) => CliError::from(error).render(ctx),
+        Err(error) => {
+            CliError::from(error).render(ctx);
+            // As in psql: a script ends when `\c` cannot connect, and nothing after it runs on the old
+            // connection. An interactive session keeps the connection it has.
+            if !settings.interactive {
+                ctx.failed = true;
+                settings.connect_failed = true;
+            }
+        }
     }
     Ok(MetaOutcome::Continue)
 }

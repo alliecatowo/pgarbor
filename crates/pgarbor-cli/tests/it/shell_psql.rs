@@ -253,3 +253,15 @@ fn export_does_not_write_into_a_name_that_is_taken() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("already exists"), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(!target.exists());
 }
+
+/// psql ends a script when `\c` cannot connect, so no later statement runs on the old connection:
+/// exit 2 without `ON_ERROR_STOP`, and 3 with it (checked against psql 18.6 for the same input).
+#[test]
+fn a_script_whose_connect_fails_stops_and_runs_nothing_after_it() {
+    let (code, out, err) = shell("select 1 as before;\n\\c no_such_branch\nselect 2 as after;\n");
+    assert_eq!(code, 2, "{err}");
+    assert!(out.contains("before") && !out.contains("after"), "{out}");
+    let (code, out, _) = shell("\\set ON_ERROR_STOP 1\nselect 1 as before;\n\\c no_such_branch\nselect 2 as after;\n");
+    assert_eq!(code, 3);
+    assert!(out.contains("before") && !out.contains("after"), "{out}");
+}

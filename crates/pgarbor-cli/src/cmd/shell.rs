@@ -147,6 +147,9 @@ fn run_command(ctx: &mut Ctx, session: &mut Session, text: &str, branch: &str) -
             e.render(ctx);
             return e.exit;
         }
+        if settings.connect_failed {
+            return script_exit(Flow::Abort, &settings);
+        }
     } else {
         let item = ScriptItem { kind: ItemKind::Statement, text: text.to_string(), line: 1, index: 1 };
         if let Err(e) = run_statement(ctx, session, &mut settings, &item, text) {
@@ -171,6 +174,8 @@ pub(crate) enum Flow {
     Quit,
     /// An error with `ON_ERROR_STOP` set.
     Stop,
+    /// A `\c` in the script could not connect: psql ends the script there, whatever `ON_ERROR_STOP` says.
+    Abort,
 }
 
 /// Runs a script (a file, `\i` or piped input) line by line as psql reads it. `file` names the
@@ -237,6 +242,9 @@ fn run_input(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings,
                     Err(e) => { e.render(ctx); ctx.failed = true; }
                 },
             }
+            if settings.connect_failed {
+                break 'script Flow::Abort;
+            }
             if ctx.failed && stops_on_error(settings) {
                 break 'script Flow::Stop;
             }
@@ -258,7 +266,18 @@ fn run_script(ctx: &mut Ctx, session: &mut Session, text: &str, branch: &str, sc
         Ok(flow) => flow,
         Err(e) => { e.render(ctx); return e.exit; }
     };
-    if flow == Flow::Stop { Exit(3) } else { Exit::OK }
+    script_exit(flow, &settings)
+}
+
+/// The status of a script that ended as `flow` says: 3 when `ON_ERROR_STOP` ended it, and 2 when a
+/// failed `\c` did (psql's bad-connection status), with 3 instead when `ON_ERROR_STOP` is set.
+pub(crate) fn script_exit(flow: Flow, settings: &ShellSettings) -> Exit {
+    match flow {
+        Flow::Stop => Exit(3),
+        Flow::Abort if stops_on_error(settings) => Exit(3),
+        Flow::Abort => Exit(2),
+        Flow::Done | Flow::Quit => Exit::OK,
+    }
 }
 
 /// Runs a statement typed at a prompt: Ctrl-C cancels it, as in psql, and the shell goes on.
@@ -463,6 +482,9 @@ pub(crate) fn process_items(ctx: &mut Ctx, session: &mut Session, settings: &mut
                 run_statement(ctx, session, settings, &item, &query)?;
             }
             ItemKind::Meta => if shell_meta::run_meta(ctx, session, settings, branch, &item.text)? == MetaOutcome::Quit { return Ok(true); },
+        }
+        if settings.connect_failed {
+            return Ok(true);
         }
     }
     Ok(false)
