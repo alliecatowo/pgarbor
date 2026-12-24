@@ -139,9 +139,14 @@ pub trait ExecTxn: KvWrite {
     fn alloc_rowids(&mut self, relid: RelId, n: u64) -> Result<Range<u64>>;
     /// Row ids and slots (`ctid`) of `n` new rows (amendment pgarbor-common-row-versions). The defaults
     /// of the version methods describe a view without other transactions.
-    fn alloc_rows(&mut self, relid: RelId, n: u64) -> Result<NewRows> {
-        let rowids = self.alloc_rowids(relid, n)?;
-        Ok(NewRows { slots: rowids.clone(), reused: Vec::new(), rowids })
+    fn alloc_rows(&mut self, relid: RelId, sizes: &[u32], _reserve: u32) -> Result<NewRows> {
+        let rowids = self.alloc_rowids(relid, sizes.len() as u64)?;
+        Ok(NewRows { rows: rowids.map(|r| (r, r, false)).collect() })
+    }
+    /// Slots in the table's new storage for the versions of `sizes` bytes that are rewritten into it
+    /// (core `Txn::alloc_placed_slots`).
+    fn alloc_placed_slots(&mut self, relid: RelId, sizes: &[u32], _reserve: u32) -> Result<Vec<u64>> {
+        Ok(self.alloc_slots(relid, sizes.len() as u64)?.collect())
     }
     /// What was written to `relid` so far (core `Txn::rows_written`); `None` if nobody counts.
     fn rows_written(&self, _relid: RelId) -> Result<Option<RowsWritten>> {
@@ -155,7 +160,7 @@ pub trait ExecTxn: KvWrite {
     fn alloc_slots(&mut self, relid: RelId, n: u64) -> Result<Range<u64>>;
     /// The slot of the new version of one existing row, whose old version is on the page with the slots
     /// `page` (core `Txn::alloc_slot_near`).
-    fn alloc_slot_near(&mut self, relid: RelId, _page: Range<u64>) -> Result<u64> {
+    fn alloc_slot_near(&mut self, relid: RelId, _page: Range<u64>, _size: u32, _reserve: u32) -> Result<u64> {
         Ok(self.alloc_slots(relid, 1)?.start)
     }
     /// VACUUM is going to look for slots without a version (core `Txn::begin_free_slots`).
@@ -899,11 +904,14 @@ impl ExecTxn for TxnKv<'_> {
     fn alloc_rowids(&mut self, relid: RelId, n: u64) -> Result<Range<u64>> {
         pgarbor_core::alloc::next_rowids(self.txn(), relid, n)
     }
-    fn alloc_rows(&mut self, relid: RelId, n: u64) -> Result<NewRows> {
-        self.txn_mut().alloc_rows(relid, n)
+    fn alloc_rows(&mut self, relid: RelId, sizes: &[u32], reserve: u32) -> Result<NewRows> {
+        self.txn_mut().alloc_rows(relid, sizes, reserve)
     }
-    fn alloc_slot_near(&mut self, relid: RelId, page: Range<u64>) -> Result<u64> {
-        self.txn_mut().alloc_slot_near(relid, page)
+    fn alloc_placed_slots(&mut self, relid: RelId, sizes: &[u32], reserve: u32) -> Result<Vec<u64>> {
+        self.txn_mut().alloc_placed_slots(relid, sizes, reserve)
+    }
+    fn alloc_slot_near(&mut self, relid: RelId, page: Range<u64>, size: u32, reserve: u32) -> Result<u64> {
+        self.txn_mut().alloc_slot_near(relid, page, size, reserve)
     }
     fn begin_free_slots(&mut self, relid: RelId) -> Result<Option<(u64, Vec<Range<u64>>)>> {
         self.txn_mut().begin_free_slots(relid)
