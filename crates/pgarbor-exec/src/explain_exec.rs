@@ -168,9 +168,12 @@ fn explain_lines(cx: &mut ExecContext, stmt: &BoundStatement, opts: &ExplainOpti
 
     // Step 3: render, running the plan first when ANALYZE was requested.
     let settings = if opts.settings { cx.se.guc.explain_settings()? } else { Vec::new() };
+    // PostgreSQL computes one only while asked to (`auto` waits for a module), and `regress` hides it.
+    let identified = opts.verbose && cx.se.guc.get("compute_query_id").as_deref() == Some("on");
     let session = ExplainSession {
         planner,
         settings,
+        query_id: identified.then(|| pgarbor_sql::jumble::query_id(stmt)),
         planning: PlanningUsage { ms: planning_ms, buffers: planning_buffers, memory },
         io_timing: cx.se.guc.get_bool("track_io_timing"),
     };
