@@ -50,6 +50,7 @@ pub fn run(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, b
         Ok(outcome) => Ok(outcome),
         Err(error) => {
             error.render(ctx);
+            ctx.failed = true;
             Ok(MetaOutcome::Continue)
         }
     }

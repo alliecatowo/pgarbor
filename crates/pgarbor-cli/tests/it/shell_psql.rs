@@ -191,3 +191,23 @@ fn what_the_editor_does_not_save_is_not_run() {
     let out = run("f() { cp \"$1\" \"$1.c\" && sleep 1 && cp \"$1.c\" \"$1\"; }; f");
     assert!(out.contains(" n \n---\n 4\n"), "{out}");
 }
+
+#[test]
+fn a_failed_copy_and_a_misplaced_else_stop_a_script_that_stops_on_errors() {
+    for (lines, message) in [
+        ("\\copy", "\\copy: arguments required"),
+        ("\\copy t from", "\\copy: "),
+        ("\\copy t from '/nonexistent/x'", "/nonexistent/x: No such file or directory"),
+        ("\\copy (select 1) to '/nonexistent/x'", "/nonexistent/x: No such file or directory"),
+        ("\\if false\n\\else\n\\else\n\\endif", "\\else: cannot occur after \\else"),
+        ("\\if true\n\\else\n\\elif true\n\\endif", "\\elif: cannot occur after \\else"),
+        ("\\e /nonexistent/x", "needs an interactive terminal"),
+    ] {
+        let (code, out, err) = shell(&format!("\\set ON_ERROR_STOP on\ncreate table t(a int);\n{lines}\nselect 99 as after;\n"));
+        assert_eq!(code, 3, "{lines}: {err}");
+        assert!(err.contains(message) && !out.contains("after"), "{lines}: {err}{out}");
+    }
+    // Without ON_ERROR_STOP the second `\else` changes nothing: the first branch after `\else` goes on.
+    let (code, out, _) = shell("\\if false\n\\else\n\\else\nselect 1 as a;\n\\endif\n");
+    assert_eq!((code, out.as_str()), (0, " a \n---\n 1\n(1 row)\n\n"));
+}
