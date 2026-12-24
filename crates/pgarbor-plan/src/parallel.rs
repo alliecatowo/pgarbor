@@ -16,10 +16,12 @@ use pgarbor_types::catalog_data::proc_costs::builtin_parallel;
 use pgarbor_types::catalog_data::Volatility;
 
 use crate::context::PlannerState;
-use crate::plan::{
+use crate::plan::{AggregateNode, 
     AggSplit, AggStrategy, DistinctStrategy, Estimate, GatherNode, JoinType, NodeKind, Plan, PlanKind, PlanNode, Prop, PropValue, SortKeySpec, SubPlanDef,
 };
 use crate::relstats::RelEstimate;
+
+mod distinct;
 
 /// The settings that rule parallel plans.
 // CONTRACT
@@ -32,6 +34,8 @@ pub struct ParallelOptions {
     /// `min_parallel_table_scan_size`, in pages.
     pub min_table_scan_pages: f64,
     pub leader_participation: bool,
+    /// `enable_parallel_append`.
+    pub append: bool,
     pub debug: DebugParallel,
 }
 
@@ -62,6 +66,7 @@ impl ParallelOptions {
             tuple_cost: number("parallel_tuple_cost").unwrap_or(standard.tuple_cost),
             min_table_scan_pages: pages.unwrap_or(standard.min_table_scan_pages),
             leader_participation: get("parallel_leader_participation").is_none_or(|v| v == "on"),
+            append: get("enable_parallel_append").is_none_or(|v| v == "on"),
             debug,
         }
     }
@@ -86,6 +91,7 @@ impl Default for ParallelOptions {
             tuple_cost: 0.1,
             min_table_scan_pages: 1024.0,
             leader_participation: true,
+            append: true,
             debug: DebugParallel::Off,
         }
     }
@@ -115,11 +121,12 @@ pub(crate) fn parallelize(st: &PlannerState<'_>, plan: &mut Plan) -> Result<()> 
     let subplans = plan.subplans.clone();
     let cx = Cx { st, subplans: &subplans };
     gathered |= descend(cx, &mut plan.root, st.orders_rows)?;
+    mark_serial(cx, &mut plan.root);
     if !gathered && p.debug != DebugParallel::Off && plan.subplans.is_empty() && runs_in_worker(cx, &plan.root) {
         let hidden = p.debug == DebugParallel::Regress;
         let child = take(&mut plan.root);
         let est = child.est;
-        plan.root = gather(child, 1, true, Vec::new(), hidden);
+        plan.root = gather(child, 1, true, Vec::new(), hidden, p.append);
         plan.root.est = Estimate { startup_cost: est.startup_cost + p.setup_cost, total_cost: est.total_cost + p.setup_cost + p.tuple_cost * est.rows, ..est };
     }
     Ok(())
@@ -322,12 +329,12 @@ fn partial(cx: Cx<'_, '_>, node: &PlanNode) -> Result<Option<Partial>> {
         let pages = if index { (rel.pages * (scan.est.rows / rel.tuples.max(1.0)).min(1.0)).ceil() } else { rel.pages };
         // What reading costs, the part that is not shared out, is no more than the scan's cost without its rows.
         io += pages.min((scan.est.total_cost - scan.est.rows * 0.01).max(0.0));
-        let option = cx.st.ctx.env.snapshot().relation(table.oid).and_then(|r| {
-            r.options.iter().find_map(|o| o.strip_prefix("parallel_workers=")?.parse::<u32>().ok())
-        });
+        let option = workers_option(cx, table.oid);
+        // A member of an Append is worth a worker however small it is (PG `compute_parallel_worker`).
+        let member = matches!(node.kind, NodeKind::Append(_));
         workers = workers.max(match option {
             Some(n) => n,
-            None if pages < p.min_table_scan_pages => 0,
+            None if pages < p.min_table_scan_pages && !member => 0,
             None => {
                 let (mut n, mut threshold) = (1, p.min_table_scan_pages.max(1.0));
                 while pages >= threshold * 3.0 && n < p.workers_per_gather {
@@ -339,7 +346,17 @@ fn partial(cx: Cx<'_, '_>, node: &PlanNode) -> Result<Option<Partial>> {
         });
     }
     // PG gives a parallel Append more workers the more members it has.
-    if matches!(node.kind, NodeKind::Append(_)) && workers > 0 {
+    if matches!(node.kind, NodeKind::Append(_)) && !p.append {
+        // Without a parallel Append every member needs a partial path of its own.
+        let off = |scan: &&PlanNode| match &scan.kind {
+            NodeKind::SeqScan(s) => workers_option(cx, s.table.oid) == Some(0),
+            NodeKind::IndexScan(s) => workers_option(cx, s.table.oid) == Some(0),
+            _ => false,
+        };
+        if scans.iter().any(off) {
+            return Ok(None);
+        }
+    } else if matches!(node.kind, NodeKind::Append(_)) && !scans.is_empty() {
         workers = workers.max((scans.len() as u32).max(1).ilog2() + 1);
     }
     let workers = workers.min(p.workers_per_gather);
@@ -351,6 +368,44 @@ fn partial(cx: Cx<'_, '_>, node: &PlanNode) -> Result<Option<Partial>> {
         divisor += (1.0 - 0.3 * f64::from(workers)).max(0.0);
     }
     Ok(Some(Partial { workers, divisor, fixed_cost: io + inner_cost(node) }))
+}
+
+fn workers_option(cx: Cx<'_, '_>, table: Oid) -> Option<u32> {
+    let relation = cx.st.ctx.env.snapshot().relation(table)?;
+    relation.options.iter().find_map(|o| o.strip_prefix("parallel_workers=")?.parse::<u32>().ok())
+}
+
+/// Note for each `Gather` which members of its parallel Append have no partial path, and put those first
+/// (PG `create_append_path`).
+fn mark_serial(cx: Cx<'_, '_>, node: &mut PlanNode) {
+    if let NodeKind::Gather(g) = &mut node.kind {
+        let serial = |scan: &PlanNode| match &scan.kind {
+            NodeKind::SeqScan(s) => workers_option(cx, s.table.oid) == Some(0),
+            NodeKind::IndexScan(s) => workers_option(cx, s.table.oid) == Some(0),
+            _ => false,
+        };
+        if g.append_aware && !g.single_copy {
+            serial_first(&mut g.input, &serial);
+        }
+        let mut scans = Vec::new();
+        g.input.driving_scans(&mut scans);
+        g.serial = scans.iter().enumerate().filter(|(_, scan)| serial(scan)).map(|(at, _)| at).collect();
+    }
+    node.children_mut().into_iter().for_each(|child| mark_serial(cx, child));
+}
+
+fn serial_first(node: &mut PlanNode, serial: &dyn Fn(&PlanNode) -> bool) {
+    if let NodeKind::Append(n) = &mut node.kind {
+        if n.prune.is_none() && n.merge.is_empty() {
+            n.children.sort_by_key(|child| {
+                let mut scans = Vec::new();
+                child.driving_scans(&mut scans);
+                !scans.iter().all(|&scan| serial(scan))
+            });
+        }
+    } else {
+        node.children_mut().into_iter().for_each(|child| serial_first(child, serial));
+    }
 }
 
 /// The cost of the join inputs that every participant reads for itself.
@@ -370,8 +425,9 @@ fn take(node: &mut PlanNode) -> PlanNode {
     placeholder
 }
 
-fn gather(mut input: PlanNode, workers: u32, single_copy: bool, merge: Vec<SortKeySpec>, hidden: bool) -> PlanNode {
-    if !single_copy {
+fn gather(mut input: PlanNode, workers: u32, single_copy: bool, merge: Vec<SortKeySpec>, hidden: bool, append: bool) -> PlanNode {
+    // Only a parallel Append takes its members in another order than a serial one.
+    if !single_copy && append {
         dearest_first(&mut input);
     }
     let mut node = input.clone_without_children(NodeKind::ValuesScan(crate::plan::ValuesScan::new(Vec::new(), None)));
@@ -380,7 +436,7 @@ fn gather(mut input: PlanNode, workers: u32, single_copy: bool, merge: Vec<SortK
     if single_copy {
         node.props.push(Prop { key: "Single Copy".to_string(), value: PropValue::Bool(true) });
     }
-    node.kind = NodeKind::Gather(Box::new(GatherNode { input, workers, single_copy, merge, hidden }));
+    node.kind = NodeKind::Gather(Box::new(GatherNode { input, workers, single_copy, merge, hidden, serial: Vec::new(), append_aware: append }));
     node
 }
 
@@ -422,12 +478,17 @@ fn descend(cx: Cx<'_, '_>, node: &mut PlanNode, ordered: bool) -> Result<bool> {
         let mut child = take(node);
         per_worker(&mut child, shared.divisor);
         child.est.total_cost = shared.cost(est.total_cost);
-        *node = gather(child, shared.workers, false, Vec::new(), false);
+        *node = gather(child, shared.workers, false, Vec::new(), false, p.append);
         node.est = Estimate { startup_cost: est.startup_cost + p.setup_cost, total_cost: total, ..est };
         return Ok(true);
     }
     if let NodeKind::Aggregate(_) = node.kind {
         if split_aggregate(cx, node)? {
+            return Ok(true);
+        }
+    }
+    if let NodeKind::Distinct(_) = node.kind {
+        if distinct::split_distinct(cx, node)? {
             return Ok(true);
         }
     }
@@ -460,8 +521,14 @@ fn descend(cx: Cx<'_, '_>, node: &mut PlanNode, ordered: bool) -> Result<bool> {
         // Its input is read only as far as the first row each needs.
         NodeKind::MergeJoin(_) | NodeKind::Memoize(_) => false,
         _ => {
+            // PG gathers nothing for a member of an appendrel (`set_rel_pathlist`), so an aggregate of one that
+            // cannot be split into partial and final steps reads its rows without workers.
+            let members = matches!(&node.kind, NodeKind::Append(n) if n.partitionwise);
             let mut any = false;
             for child in node.children_mut() {
+                if members && whole_aggregate(child) {
+                    continue;
+                }
                 any |= descend(cx, child, ordered)?;
             }
             any
@@ -473,15 +540,28 @@ fn per_worker(node: &mut PlanNode, divisor: f64) {
     node.est.rows = (node.est.rows / divisor).round().max(1.0);
 }
 
+/// Whether `node` computes, perhaps under a projection, an aggregate that cannot be split.
+fn whole_aggregate(node: &PlanNode) -> bool {
+    match &node.kind {
+        NodeKind::Aggregate(a) => !splittable(a),
+        NodeKind::Project(p) => whole_aggregate(&p.input),
+        _ => false,
+    }
+}
+
+/// Whether each call of `a` can be computed in partial and final steps.
+fn splittable(a: &AggregateNode) -> bool {
+    a.aggs.iter().all(|c| {
+        c.agg < 16384 && !c.distinct && c.order_by.is_empty() && c.direct_args.is_empty() && pgarbor_types::agg::combinable(&c.name)
+    })
+}
+
 fn split_aggregate(cx: Cx<'_, '_>, node: &mut PlanNode) -> Result<bool> {
     let p = cx.st.ctx.options.parallel.clone();
     let NodeKind::Aggregate(a) = &node.kind else { return Ok(false) };
-    let combinable = a.aggs.iter().all(|c| {
-        c.agg < 16384 && !c.distinct && c.order_by.is_empty() && c.direct_args.is_empty() && pgarbor_types::agg::combinable(&c.name)
-    });
     // PG computes a correlated sub-select of an aggregate or a group key above the Gather.
     let correlated = a.group_keys.iter().chain(a.aggs.iter().flat_map(|c| c.args.iter().chain(c.filter.iter()))).any(correlated);
-    if correlated || a.split != AggSplit::Simple || a.grouping_sets.is_some() || !combinable || !runs_in_worker(cx, node) {
+    if correlated || a.split != AggSplit::Simple || a.grouping_sets.is_some() || !splittable(a) || !runs_in_worker(cx, node) {
         return Ok(false);
     }
     // A sorted aggregate reads a sort, which each participant does for its own rows.
@@ -513,7 +593,9 @@ fn split_aggregate(cx: Cx<'_, '_>, node: &mut PlanNode) -> Result<bool> {
         per_worker(&mut s.input, shared.divisor);
     }
     partial_node.props.retain(|prop| prop.key != "Filter");
-    partial_node.est = Estimate { total_cost: partial_cost, rows: (groups / shared.divisor).round().max(1.0), ..est };
+    // Groups come out of a sorted input as it is read; a plain or hashed step reads all of it first.
+    let startup_cost = if sorted { est.startup_cost.min(partial_cost) } else { partial_cost };
+    partial_node.est = Estimate { startup_cost, total_cost: partial_cost, rows: (groups / shared.divisor).round().max(1.0), ..est };
     // The final step names the group keys as columns of what it reads.
     for prop in &mut final_node.props {
         if prop.key == "Group Key" {
@@ -524,7 +606,7 @@ fn split_aggregate(cx: Cx<'_, '_>, node: &mut PlanNode) -> Result<bool> {
             }
         }
     }
-    let mut gathered = gather(partial_node, shared.workers, false, merge, false);
+    let mut gathered = gather(partial_node, shared.workers, false, merge, false, p.append);
     gathered.est = Estimate { startup_cost: p.setup_cost, total_cost: gather_cost, rows: groups.round(), ..est };
     combine.input = gathered;
     final_node.kind = NodeKind::Aggregate(combine);
@@ -555,7 +637,7 @@ fn merge_sorted(cx: Cx<'_, '_>, node: &mut PlanNode) -> Result<bool> {
     if let NodeKind::Sort(s) = &mut child.kind {
         per_worker(&mut s.input, shared.divisor);
     }
-    *node = gather(child, shared.workers, false, keys, false);
+    *node = gather(child, shared.workers, false, keys, false, p.append);
     node.est = Estimate { startup_cost: worker_cost + p.setup_cost, total_cost: total, ..est };
     Ok(true)
 }

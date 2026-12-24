@@ -154,6 +154,15 @@ impl CatalogSnapshot {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
 
+    /// This catalog with new statistics of one relation, written by the transaction that reads it under `stamp`.
+    pub fn with_statistics(&self, stats: RelationStats, stamp: u64) -> CatalogSnapshot {
+        let mut data = self.inner.data.clone();
+        data.stats.insert(stats.relation, Arc::new(stats));
+        data.stats_stamp.1 = stamp;
+        let inner = SnapshotInner { version: self.inner.version, data, idx: self.inner.idx.clone(), type_orders: Default::default() };
+        CatalogSnapshot { inner: Arc::new(inner), still_read: self.still_read.clone() }
+    }
+
     /// This catalog for a transaction that reads its rows as of an older snapshot, when the catalog was
     /// `then`: a partition whose detach was not pending yet is still one it reads (PG
     /// `find_inheritance_children_extended`, which looks at the snapshot).

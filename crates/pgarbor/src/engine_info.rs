@@ -216,11 +216,12 @@ impl EngineServices for SessionServices<'_> {
     }
     fn prepared_statement(&self, name: &str) -> Option<SessionPrepared> {
         if let Some(ps) = self.prepared.get(name).filter(|_| !self.prepared.dropped.borrow().contains(name)) {
-            return Some(SessionPrepared { statement: ps.raw.clone(), param_types: ps.param_types.clone() });
+            let columns = ps.columns.as_ref().map(|c| c.iter().map(|c| pgarbor_types::TypeId { oid: c.type_oid, typmod: c.type_mod }).collect());
+            return Some(SessionPrepared { statement: ps.raw.clone(), param_types: ps.param_types.clone(), columns });
         }
         let queued = self.prepared.queued.borrow();
         let p = queued.iter().find(|p| p.name == name)?;
-        Some(SessionPrepared { statement: pgarbor_sql::parse_one(&p.text).ok(), param_types: p.param_types.clone() })
+        Some(SessionPrepared { statement: pgarbor_sql::parse_one(&p.text).ok(), param_types: p.param_types.clone(), columns: None })
     }
     fn prepare_statement(&self, prepare: pgarbor_sql::ir::BoundPrepare) -> Result<()> {
         if self.prepared_statement(&prepare.name).is_some() {

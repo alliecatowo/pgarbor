@@ -175,6 +175,10 @@ impl ExecTxn for MemTxn {
         Ok(true)
     }
     fn ensure_rewrite_snapshot(&mut self, _tables: &[RelId]) -> Result<()> { Ok(()) }
+    fn try_lock_ddl(&mut self, _shared_catalogs: bool) -> Result<bool> {
+        Ok(true)
+    }
+
     fn lock_ddl(&mut self) -> Result<()> {
         Ok(())
     }

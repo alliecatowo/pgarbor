@@ -252,8 +252,7 @@ fn lookup_target(ex: &mut Executor, schema: &str, name: &str) -> Result<Target> 
 }
 
 fn store(ex: &mut Executor, table: Oid, f: impl FnOnce(&mut RelationStats)) -> Result<()> {
-    crate::ddl_driver::run_ddl(ex.cx, move |d| d.update_stats(table, f))?;
-    Ok(())
+    crate::analyze::store::store(ex.cx, table, f)
 }
 
 fn relation_stats(ex: &mut Executor, args: &Args) -> Result<bool> {

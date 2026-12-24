@@ -102,6 +102,8 @@ pub struct CatalogTxn<'a> {
     pub(crate) dirty: bool,
     pub(crate) base_version: CatalogVersion,
     pub(crate) changed: bool,
+    /// Statistics rows changed (`persist::stats`).
+    pub(crate) stats_changed: bool,
     /// A role, membership, database or one of their comments changed.
     pub(crate) changed_shared: bool,
     pub(crate) outcome: DdlOutcome,
@@ -136,6 +138,7 @@ impl<'a> CatalogTxn<'a> {
             dirty: false,
             base_version: cur,
             changed: false,
+            stats_changed: false,
             changed_shared: false,
             outcome: DdlOutcome::default(),
             tablespaces: Default::default(),
@@ -200,7 +203,20 @@ impl<'a> CatalogTxn<'a> {
     }
 
     /// Insert or replace an object (write-through).
+    /// The statistics of `relation` as the store shows them, which can be newer than `data`.
+    pub(crate) fn stored_stats(&self, relation: Oid) -> Result<Option<std::sync::Arc<crate::model::RelationStats>>> {
+        let indexes = self.data.indexes.values().filter(|i| i.table == relation).map(|i| i.oid);
+        persist::stats::read_table_stats(&*self.store, relation, indexes)
+    }
+
     pub fn put(&mut self, obj: CatalogObject) -> Result<()> {
+        // Statistics are no part of the schema: no version of the catalog changes with them.
+        if matches!(obj, CatalogObject::Stats(_)) {
+            persist::put_object_version(&mut *self.store, &obj, None)?;
+            self.data.insert(obj);
+            self.stats_changed = true;
+            return Ok(());
+        }
         let lost = match &obj {
             CatalogObject::Relation(new) => self.data.relations.get(&new.oid).map(|old| {
                 let kept = parents(new);
@@ -255,6 +271,12 @@ impl<'a> CatalogTxn<'a> {
 
     /// Delete an object (write-through); error `cache lookup failed` if it did not exist.
     pub fn remove(&mut self, kind: ObjKind, oid: Oid) -> Result<()> {
+        if kind == ObjKind::Stats {
+            persist::delete_object(&mut *self.store, kind, oid)?;
+            self.data.remove(kind, oid);
+            self.stats_changed = true;
+            return Ok(());
+        }
         // The ACL of a relation's row type goes with the relation.
         let rowtype = match kind {
             ObjKind::Relation => self.data.relations.get(&oid).map(|r| r.rowtype),
@@ -577,7 +599,12 @@ impl<'a> CatalogTxn<'a> {
     pub fn finish_statement(mut self, stamp: u64) -> Result<DdlResult> {
         self.apply_default_acls()?;
         self.record_new_storage_horizon()?;
-        let CatalogTxn { store, data, outcome, changed, changed_shared, base_version, .. } = self;
+        let CatalogTxn { store, mut data, outcome, changed, stats_changed, changed_shared, base_version, .. } = self;
+        if stats_changed {
+            // Random, so two writers never leave the same one; a commit stamps its number instead.
+            store.put(&persist::stats::own_stats_stamp_key(), &stamp.to_be_bytes())?;
+            data.stats_stamp.1 = stamp;
+        }
         if changed_shared {
             persist::bump_shared_version(&mut *store, stamp)?;
         }
@@ -592,3 +619,17 @@ pub(crate) fn parents(rel: &Relation) -> Vec<Oid> {
     rel.inherits.iter().copied().chain(rel.partition_of.as_ref().map(|(p, _)| *p)).collect()
 }
 
+
+impl CatalogSnapshot {
+    /// Whether [`CatalogTxn::clear_sticky_flags`] would change what `pg_class` shows for `relation`: a flag
+    /// is set and nothing is left that sets it.
+    pub fn has_stale_class_flags(&self, relation: Oid) -> bool {
+        let Some(rel) = self.relation(relation) else { return false };
+        rel.had_index && self.indexes_of(relation).is_empty()
+            || rel.had_trigger && !self.has_triggers(relation)
+            || rel.had_subclass
+                && !self.data().relations.values().any(|r| {
+                    r.inherits.contains(&relation) || r.partition_of.as_ref().is_some_and(|(p, _)| *p == relation)
+                })
+    }
+}

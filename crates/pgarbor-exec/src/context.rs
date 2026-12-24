@@ -248,6 +248,8 @@ pub struct SessionPrepared {
     /// The statement's parse tree; `None` for an empty query.
     pub statement: Option<pgarbor_sql::RawStatement>,
     pub param_types: Vec<pgarbor_types::TypeId>,
+    /// The types of the columns it returned when prepared, which an `EXECUTE` must still return.
+    pub columns: Option<Vec<pgarbor_types::TypeId>>,
 }
 
 /// [`EngineServices::session_key`].

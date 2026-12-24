@@ -7,18 +7,21 @@ use std::rc::Rc;
 
 use pgarbor_catalog::index_am;
 use pgarbor_catalog::model::Relation;
+use pgarbor_types::{oids::DEFAULT_COLLATION, TypeEnv};
 use pgarbor_catalog::partition::{keeps_byte_order, key_items, key_orders};
 use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_sql::ir::{BoundExpr, ColumnRef, ExprKind};
 
+use crate::append::{Input, Shape};
 use crate::context::PlannerState;
+use crate::wanted::Equal as Equivalence;
 use crate::inherit::{self, Member, Translation};
 use crate::logical::{LogicalNode, LogicalPlan, LogicalScan, ScanSource};
 use crate::partition_agg::PartNode;
 use crate::partprune::{PartitionBounds, Side};
-use crate::paths::Goal;
-use crate::plan::{JoinType, NodeKind, PlanNode, ProjectNode, TableRef};
+use crate::paths::{Goal, Path, Rel};
+use crate::plan::{JoinType, NodeKind, OutCol, ProjectNode, SortKeySpec, TableRef};
 
 /// The access methods (btree, hash) whose operators say two keys are equal, with the strategy that does.
 const EQUALITIES: [(u32, i16); 2] = [(403, 3), (405, 1)];
@@ -99,6 +102,20 @@ impl Equal {
     }
 }
 
+/// The key position and table of which `e` is the value. The column that `FULL JOIN ... USING` makes of the keys of its
+/// sides is a key as well, also when a side is such a column itself.
+fn key_of(tables: &[Table], e: &BoundExpr) -> Option<(usize, usize)> {
+    let e = bare(e);
+    match &e.kind {
+        ExprKind::Coalesce(args) => {
+            let mut found = args.iter().map(|a| key_of(tables, a));
+            let first = found.next().flatten()?;
+            found.all(|other| other.is_some_and(|(i, _)| i == first.0)).then_some(first)
+        }
+        _ => tables.iter().enumerate().find_map(|(t, table)| Some((table.keys.iter().position(|k| same(bare(k), e))?, t))),
+    }
+}
+
 /// The pairs of (key position, table, table) that the conjuncts of `quals` say are equal.
 fn equalities(st: &PlannerState, tables: &[Table], quals: &[BoundExpr], out: &mut Vec<(usize, usize, usize)>) {
     for q in quals {
@@ -113,23 +130,15 @@ fn equalities(st: &PlannerState, tables: &[Table], quals: &[BoundExpr], out: &mu
         if !EQUALITIES.iter().any(|(am, strategy)| !st.ctx.env.families_of(o.op.op, *am, *strategy).is_empty()) {
             continue;
         }
-        let column = |e: &BoundExpr| {
-            let e = bare(e);
-            tables.iter().enumerate().find_map(|(t, table)| Some((table.keys.iter().position(|k| same(bare(k), e))?, t)))
-        };
-        // The column that `FULL JOIN ... USING` makes of the keys of both sides is a key as well.
-        let of = |e: &BoundExpr| match &bare(e).kind {
-            ExprKind::Coalesce(args) => {
-                let mut found = args.iter().map(column);
-                let first = found.next().flatten()?;
-                found.all(|other| other.is_some_and(|(i, _)| i == first.0)).then_some(first)
-            }
-            _ => column(e),
-        };
-        if let (Some((i, a)), Some((j, b))) = (of(a), of(b)) {
+        if let (Some((i, a)), Some((j, b))) = (key_of(tables, a), key_of(tables, b)) {
             // PG `have_partkey_equi_join`: the clause's collation is the key's `partcollation`, and its operator
             // belongs to the key's operator family. Rows the clause calls equal then share a partition.
             let families: Vec<Oid> = EQUALITIES.iter().flat_map(|(am, s)| st.ctx.env.families_of(o.op.op, *am, *s)).collect();
+            // An operator over columns of the database's default collation may name none.
+            let clause = match o.op.collation {
+                0 if o.args.iter().any(|a| st.ctx.env.type_info(a.ty.oid).is_some_and(|t| t.collation != 0)) => DEFAULT_COLLATION,
+                named => named,
+            };
             let agrees = |t: usize| {
                 let Some(rel) = tables.get(t).and_then(|table| st.ctx.env.snapshot().relation(table.table.oid)) else {
                     return false;
@@ -139,7 +148,7 @@ fn equalities(st: &PlannerState, tables: &[Table], quals: &[BoundExpr], out: &mu
                 let placed = key_orders(st.ctx.env, rel);
                 key_items(st.ctx.env, rel).get(i).zip(placed.get(i)).is_some_and(|(item, &(_, placed))| {
                     item.collation == placed
-                        && item.collation == o.op.collation
+                        && item.collation == clause
                         && index_am::opclass_family(st.ctx.env, item.opclass).is_some_and(|f| families.contains(&f))
                 })
             };
@@ -299,8 +308,8 @@ fn restate(st: &PlannerState, lp: &mut LogicalPlan, parts: &[(&Table, &Member)],
     })
 }
 
-/// The plan of `lp` partition by partition, if that can be done.
-pub(crate) fn plan(st: &mut PlannerState, lp: &LogicalPlan, goal: &Goal) -> Result<Option<PlanNode>> {
+/// The ways to get the rows of `lp` partition by partition, if that can be done.
+pub(crate) fn paths(st: &mut PlannerState, lp: &LogicalPlan, goal: &Goal) -> Result<Option<Rel>> {
     if !st.ctx.options.enable_partitionwise_join || !matches!(lp.node, LogicalNode::Join(_) | LogicalNode::Filter(_)) {
         return Ok(None);
     }
@@ -372,10 +381,11 @@ pub(crate) fn plan(st: &mut PlannerState, lp: &LogicalPlan, goal: &Goal) -> Resu
     if joins.is_empty() {
         return Ok(None);
     }
-    let mut children = Vec::with_capacity(joins.len());
+    let mut inputs = Vec::with_capacity(joins.len());
     // Set when a nested join was split again: its parts became children of this one, so the rows of a top-level
     // partition no longer share a child and no grouping by its key is done part by part.
     let mut flattened = false;
+    let equal = Rc::new(Equivalence::in_rows_of(lp));
     for parts in joins {
         let to: Vec<(u32, &Translation)> = parts.iter().map(|(t, m)| (t.scan.rt_index, &m.columns)).collect();
         let mut one = lp.clone();
@@ -387,26 +397,42 @@ pub(crate) fn plan(st: &mut PlannerState, lp: &LogicalPlan, goal: &Goal) -> Resu
                 st.note_inherit_scan(lp.level, m.rt);
             }
         }
-        // Where only the first rows are asked for, each part is joined the way that gives them soonest.
-        let part = Goal::part(if goal.order.is_empty() { goal.fraction } else { 0.0 });
-        let mut node = crate::planner::plan_goal(st, &one, part)?;
-        // A join of partitions that are partitioned in turn was split again: its parts are parts of this one.
-        if let NodeKind::Append(inner) = &mut node.kind {
-            if inner.prune.is_none() && !inner.rels.is_empty() && inner.rels.iter().all(|rt| one.rels.contains(rt)) {
-                for mut part in inner.children.drain(..) {
-                    part.vars.clone_from(&lp.vars);
-                    children.push(part);
-                }
-                flattened = true;
-                continue;
+        // The order that is wanted of all rows, in the terms of this part.
+        let mut order = Vec::with_capacity(goal.order.len());
+        for key in &goal.order {
+            match translate(&key.expr, &to)? {
+                Some(expr) => order.push(SortKeySpec { expr, ..key.clone() }),
+                None => break,
             }
         }
-        // A join has its columns in the order it pleases; the parts of an Append have the same order.
-        let est = node.est;
-        let mut part = st.new_node(NodeKind::Project(Box::new(ProjectNode::new(node, one.vars))), lp.out.clone());
-        part.vars.clone_from(&lp.vars);
-        part.est = est;
-        children.push(part);
+        let keys = goal.order[..order.len()].to_vec();
+        let wanted = Goal { order: order.clone(), any_sequence: goal.any_sequence, fraction: goal.fraction, ..Goal::default() };
+        let rel = crate::upper::paths(st, &one, wanted)?;
+        let columns = Rc::new((one.vars.clone(), lp.vars.clone(), lp.out.clone()));
+        // Each way to get the rows of this part, with the columns in the order of the whole.
+        let mut of_part = Rel::new(goal.first_rows(), Rc::clone(&equal));
+        for path in &rel.paths {
+            let length = if goal.any_sequence {
+                0
+            } else {
+                rel.equal.leading(&path.order, &order)
+            };
+            let in_whole = if goal.any_sequence {
+                rel.equal.leading_in_any_sequence(&path.order, &order).into_iter().filter_map(|i| keys.get(i).cloned()).collect()
+            } else {
+                keys.iter().take(length).cloned().collect()
+            };
+            // A join of partitions that are partitioned in turn was split again: its parts are parts of this one.
+            let made = if path.parts.is_empty() {
+                of_columns(st, path, &columns)
+            } else {
+                flattened = true;
+                let parts = path.parts.iter().map(|p| Rc::new(of_columns(st, p, &columns))).collect();
+                Path { parts, prune: path.prune.clone(), ..of_columns(st, path, &columns) }
+            };
+            of_part.add(Path { order: in_whole, ..made });
+        }
+        inputs.push(Input { rel: of_part, keys });
     }
     // Whose key all rows of a part have in its partition: a grouping by it can be done part by part. For the other
     // tables the parts are aggregated only as far as their states.
@@ -420,5 +446,22 @@ pub(crate) fn plan(st: &mut PlannerState, lp: &LogicalPlan, goal: &Goal) -> Resu
         st.partitioned_scans.insert((lp.level, t.scan.rt_index), PartNode::join(by_key.then(|| t.keys.clone())));
     }
     let rels = found.iter().map(|t| t.scan.rt_index).collect();
-    Ok(Some(inherit::append(st, children, rels, lp.vars.clone(), lp.out.clone())?))
+    let shape = Shape { vars: lp.vars.clone(), out: lp.out.clone(), rels, ..Shape::default() };
+    Ok(Some(crate::append::paths(st, &inputs, goal, shape)?.with_equal(equal)))
+}
+
+/// The columns of a part and of the whole, which are the same rows.
+type Columns = (Vec<BoundExpr>, Vec<BoundExpr>, Vec<OutCol>);
+
+/// `path` with its columns in the order of the whole: a join has them in the order it pleases.
+fn of_columns(st: &PlannerState, path: &Path, columns: &Rc<Columns>) -> Path {
+    let columns = Rc::clone(columns);
+    path.above(st, path.cost, move |st, node| {
+        let (of_part, of_whole, out) = &*columns;
+        let est = node.est;
+        let mut part = st.new_node(NodeKind::Project(Box::new(ProjectNode::new(node, of_part.clone()))), out.clone());
+        part.vars.clone_from(of_whole);
+        part.est = est;
+        Ok(part)
+    })
 }

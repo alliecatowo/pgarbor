@@ -139,12 +139,18 @@ fn pull(env: &pgarbor_catalog::CatalogEnv, q: &BoundExpr, rels: &[u32], sel: &mu
     if exists && !refs.any {
         return Ok(None);
     }
-    if !exists && refs.any {
-        return Ok(None);
+    // `IN` is about the query around it: its tested values must be. Its sub-query may refer there as well (PG
+    // makes it `LATERAL`, and flattens a simple one into the join).
+    for t in &tests {
+        let ExprKind::Op(o) = &t.kind else { continue };
+        if let Some(column) = o.args.get(1) {
+            walk_expr(&mut column.clone(), 0, &mut |e, depth| refs.note(e, depth))?;
+        }
     }
     if refs.stuck {
         return Ok(None);
     }
+    let mut tested = exists;
     for t in &tests {
         let ExprKind::Op(o) = &t.kind else { continue };
         let Some(outer) = o.args.first() else { continue };
@@ -152,13 +158,14 @@ fn pull(env: &pgarbor_catalog::CatalogEnv, q: &BoundExpr, rels: &[u32], sel: &mu
             if let ExprKind::Column(c) = &e.kind {
                 if c.levels_up == depth {
                     refs.any = true;
+                    tested = true;
                     refs.rels.push(c.rt_index);
                 }
             }
             Ok(false)
         })?;
     }
-    if !refs.any || refs.rels.iter().any(|r| !rels.contains(r)) {
+    if !tested || !refs.any || refs.rels.iter().any(|r| !rels.contains(r)) {
         return Ok(None);
     }
 

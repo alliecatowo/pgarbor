@@ -786,6 +786,16 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
             Ok(())
         }
         ExprKind::FieldSelect(f) => {
+            // A column of the row a sub-plan returns is named by its place there.
+            if let ExprKind::SubPlan(p) = &f.arg.kind {
+                if p.kind == SubLinkKind::Row {
+                    require_explain(ctx)?;
+                    ctx.namer.subplan(p.plan_id).ok_or_else(|| PgError::internal("could not deparse subplan"))?;
+                    let what = if p.args.is_empty() { "InitPlan" } else { "SubPlan" };
+                    out.push_str(&format!("({what} {}).col{}", p.plan_id + 1, f.field));
+                    return Ok(());
+                }
+            }
             let need_parens = !matches!(f.arg.kind, ExprKind::Subscript(_) | ExprKind::FieldSelect(_));
             if need_parens {
                 out.push('(');
@@ -1180,13 +1190,60 @@ fn sublink_expr(ctx: &DeparseCtx, s: &SubLink, out: &mut String) -> Result<()> {
             push_query(ctx, &s.subquery, out)?;
             out.push_str("))");
         }
-        // Only `(a, b) = (SELECT ..)` of an UPDATE holds one.
-        SubLinkKind::Row => {
+        // Without a comparison it is `(a, b) = (SELECT ..)` of an UPDATE.
+        SubLinkKind::Row if s.test.is_none() => {
             out.push('(');
             push_query(ctx, &s.subquery, out)?;
             out.push(')');
         }
+        SubLinkKind::Row => row_comparison_sublink(ctx, s, out)?,
     }
+    Ok(())
+}
+
+/// A row compared with a sub-select (PG `ROWCOMPARE_SUBLINK`): the binder's `test` is the comparison of each
+/// column with a field of the sub-select's row, and what is printed is the row, the operator and the sub-select.
+fn row_comparison_sublink(ctx: &DeparseCtx, s: &SubLink, out: &mut String) -> Result<()> {
+    let unsupported = || PgError::unimplemented("SQL-43", "row sub-select deparse");
+    let Some(test) = s.test.as_deref() else { return Err(unsupported()) };
+    let (left, name): (Vec<&BoundExpr>, String) = match &test.kind {
+        ExprKind::RowCompare(compare) => {
+            let name = match compare.kind {
+                RowCompareKind::Lt => "<",
+                RowCompareKind::Le => "<=",
+                RowCompareKind::Gt => ">",
+                RowCompareKind::Ge => ">=",
+            };
+            (compare.left.iter().collect(), name.to_string())
+        }
+        _ => {
+            let columns: Vec<&BoundExpr> = match &test.kind {
+                ExprKind::Bool(b) => b.args.iter().collect(),
+                _ => vec![test],
+            };
+            let mut left = Vec::with_capacity(columns.len());
+            let mut name = String::new();
+            for column in columns {
+                let ExprKind::Op(o) = &column.kind else { return Err(unsupported()) };
+                let [own, selected] = o.args.as_slice() else { return Err(unsupported()) };
+                left.push(own);
+                name = op_name(ctx, &o.op, Some(tested_type(own)), selected.ty.oid)?.to_string();
+            }
+            (left, name)
+        }
+    };
+    out.push_str(if left.len() > 1 { "((" } else { "(ROW(" });
+    for (i, column) in left.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        argument(ctx, column, out)?;
+    }
+    out.push_str(&format!(") {name} ( "));
+    let mut query = String::new();
+    push_query(ctx, &s.subquery, &mut query)?;
+    out.push_str(query.trim_start());
+    out.push_str("))");
     Ok(())
 }
 
@@ -1200,6 +1257,13 @@ fn subplan_expr(ctx: &DeparseCtx, p: &SubPlanRef, out: &mut String) -> Result<()
     // A sub-query with one result that reads nothing of the query around it runs once, as an init plan.
     let initplan = !tested && p.args.is_empty();
     let plan = format!("{}SubPlan {number}", if p.use_hash { "hashed " } else { "" });
+    // A row comparison shows what it compares (PG `ROWCOMPARE_SUBLINK`).
+    if let (SubLinkKind::Row, Some(compared)) = (p.kind, &p.test) {
+        out.push('(');
+        expr(ctx, compared, out)?;
+        out.push(')');
+        return Ok(());
+    }
     if tested {
         let test = p.test.as_deref().ok_or_else(|| PgError::internal("ANY/ALL subplan without a test"))?;
         let left: Vec<&BoundExpr> = match &test.kind {

@@ -1510,7 +1510,7 @@ impl<'e> Printer<'e> {
                     }
                     differs.then_some(list)
                 });
-                if refname != current_name(self.env, *oid, name) || renamed.is_some() {
+                if entry.written_alias || refname != current_name(self.env, *oid, name) || renamed.is_some() {
                     self.push_alias(&refname)?;
                 }
                 if let Some(cols) = &renamed {
@@ -1535,7 +1535,7 @@ impl<'e> Printer<'e> {
                     quote_identifier(&name)?
                 };
                 self.buf.push_str(&rel);
-                if refname != name {
+                if entry.written_alias || refname != name {
                     self.push_alias(&refname)?;
                 }
             }
@@ -2765,6 +2765,7 @@ fn collect_expr<'q>(
                 }
             }
             ExprKind::Column(c) => {
+                add_function_row_type(c, node.ty.oid, stack, d);
                 if let Err(err) = add_column_dep(c, stack, d) {
                     failure = Some(err);
                     return false;
@@ -2836,6 +2837,22 @@ pub(crate) fn records_result_type(kind: &ExprKind) -> bool {
         ExprKind::Column(_) | ExprKind::Op(_) | ExprKind::Aggref(_) | ExprKind::WindowFunc(_) => false,
         ExprKind::FuncCall(f) => f.is_cast_call,
         _ => true,
+    }
+}
+
+/// The whole row of a `FROM` function has the type the function returns, and the stored text names it
+/// (`q.*::tt`). No range table entry records that type, so record it here: renaming it, or the table it
+/// is the row type of, then rewrites the text.
+fn add_function_row_type(c: &ColumnRef, ty: Oid, stack: &[&[RangeEntry]], d: &mut DepCollector) {
+    let entry = stack
+        .len()
+        .checked_sub(1 + c.levels_up as usize)
+        .zip((c.rt_index as usize).checked_sub(1))
+        .and_then(|(level, idx)| stack[level].get(idx));
+    if c.attnum == 0 && entry.is_some_and(|e| matches!(e.kind, RangeKind::Function { .. })) {
+        if ty >= FIRST_NORMAL_OBJECT_ID {
+            d.add(ObjAddr::type_in_text(ty));
+        }
     }
 }
 

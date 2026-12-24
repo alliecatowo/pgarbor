@@ -724,8 +724,18 @@ pub fn compare_operator(env: &CatalogEnv, opclass: Oid, compare: Compare) -> Res
         Compare::ContainedBy => (8, 8, "a contained-by"),
     };
     let procs = opclass_family(env, opclass).map(|f| env.family_procs(f)).unwrap_or_default();
-    let translates = procs.iter().any(|p| p.lefttype == ANY && p.righttype == ANY && p.procnum == TRANSLATE_CMPTYPE);
-    let operator = translates.then(|| strategy_operator(env, opclass, strategy)).flatten();
+    let translate = procs.iter().find(|p| p.lefttype == ANY && p.righttype == ANY && p.procnum == TRANSLATE_CMPTYPE);
+    let translates = translate.is_some();
+    // The function of `btree_gist` answers with btree strategy numbers, and only for what btree can compare.
+    let of_btree = translate.is_some_and(|p| {
+        env.snapshot().function(p.proc).is_some_and(|f| f.name == "gist_translate_cmptype_btree")
+    });
+    let strategy = match (of_btree, compare) {
+        (false, _) => Some(strategy),
+        (true, Compare::Equal) => Some(3),
+        (true, _) => None,
+    };
+    let operator = strategy.filter(|_| translates).and_then(|strategy| strategy_operator(env, opclass, strategy));
     if let Some(operator) = operator {
         return Ok(operator);
     }

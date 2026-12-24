@@ -575,6 +575,7 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
         b.inherited.push(rel.oid);
     }
     let mut entry = relation_range_entry(b, rel, alias_name.as_deref(), only)?;
+    entry.written_alias = alias.is_some();
     if let Some(a) = alias {
         apply_column_aliases(b, &mut entry, a)?;
     }
@@ -606,7 +607,7 @@ fn expand_view(
         columns,
         lateral: false,
         visible: true,
-        written_alias: false,
+        written_alias: alias.is_some(),
         access: AccessNeeded { check_as: b.check_as, view: Some(rel.oid), ..select_access() },
     };
     if let Some(a) = alias {

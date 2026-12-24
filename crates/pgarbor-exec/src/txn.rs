@@ -484,6 +484,10 @@ pub trait ExecTxn: KvWrite {
     /// snapshot, fails with [`crate::error::catalog_retry`] (the session re-snapshots and re-binds
     /// under READ COMMITTED; under REPEATABLE READ / SERIALIZABLE that is the final 40001).
     fn lock_ddl(&mut self) -> Result<()>;
+    /// [`ExecTxn::lock_ddl`] for a change that can also be left to a later run: it neither waits nor asks
+    /// for a restart. False when another transaction holds the lock or has changed the catalog since the
+    /// statement's snapshot. `shared_catalogs` takes their lock as well.
+    fn try_lock_ddl(&mut self, shared_catalogs: bool) -> Result<bool>;
     /// Make the following [`ExecTxn::lock_ddl`] calls share the lock with other parallel DDL (or not).
     /// Returns the previous setting.
     fn set_parallel_ddl(&mut self, _on: bool) -> bool {
@@ -1300,6 +1304,24 @@ impl ExecTxn for TxnKv<'_> {
         lock_catalog_version(self, &pgarbor_catalog::ddl_lock_key(), mode)
     }
 
+    fn try_lock_ddl(&mut self, shared_catalogs: bool) -> Result<bool> {
+        self.txn().check_not_failed()?;
+        // A transaction that will not write keeps nobody's schema change waiting.
+        if self.catalog_moved_on()? {
+            return Ok(false);
+        }
+        let mode = if self.txn().parallel_ddl() { LockMode::ForShare } else { LockMode::ForUpdate };
+        let key = pgarbor_catalog::ddl_lock_key();
+        if self.txn_mut().lock_key(&key, mode, WaitPolicy::SkipLocked)? != LockOutcome::Unchanged {
+            return Ok(false);
+        }
+        if !shared_catalogs {
+            return Ok(true);
+        }
+        let key = pgarbor_catalog::shared_ddl_lock_key();
+        Ok(self.txn_mut().lock_key(&key, LockMode::ForUpdate, WaitPolicy::SkipLocked)? == LockOutcome::Unchanged)
+    }
+
     fn create_database(&mut self, oid: Oid, source: DatabaseSource) -> Result<()> {
         self.txn_mut().create_database(oid, source)
     }
@@ -1458,6 +1480,9 @@ impl ExecTxn for Reader<'_> {
     fn unlock_relation_session(&mut self, _relid: RelId, _mode: LockMode) -> Result<()> {
         Err(read_only_worker())
     }
+    fn try_lock_ddl(&mut self, _shared_catalogs: bool) -> Result<bool> {
+        Err(read_only_worker())
+    }
     fn lock_ddl(&mut self) -> Result<()> {
         Err(read_only_worker())
     }
@@ -1606,6 +1631,11 @@ impl<'a> ExecCatalogStore<'a> {
 
 impl KvRead for ExecCatalogStore<'_> {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        // ANALYZE writes statistics without the lock of the schema: the row can be newer than the snapshot.
+        if pgarbor_common::stats_keys::is_stats_row_key(key) {
+            let at = std::ops::Bound::Included(key);
+            return Ok(self.txn.latest_scan_vec(at, at, 1)?.pop().map(|(_, value)| value));
+        }
         self.txn.get(key)
     }
     fn committed_get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -1629,6 +1659,11 @@ fn class_name(object: &CatalogObject) -> Option<(&str, Oid)> {
 impl KvWrite for ExecCatalogStore<'_> {
     fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
         self.before_write(key)?;
+        // Whoever writes statistics holds the lock of the table; the row itself is not locked, so one that
+        // changed since the snapshot is no serialization failure.
+        if pgarbor_common::stats_keys::is_stats_key(key) {
+            return self.txn.put_fresh(key, value);
+        }
         // The record of a relation is its `pg_class` row: a change that leaves its OID, name and schema,
         // the columns of the unique indexes, does not wait for FOR KEY SHARE (PG `heap_update`).
         match pgarbor_catalog::persist::keys::decode_key(key) {
@@ -1647,6 +1682,11 @@ impl KvWrite for ExecCatalogStore<'_> {
     }
     fn delete(&mut self, key: &[u8]) -> Result<bool> {
         self.before_write(key)?;
+        if pgarbor_common::stats_keys::is_stats_row_key(key) {
+            let existed = self.get(key)?.is_some();
+            self.txn.delete_fresh(key)?;
+            return Ok(existed);
+        }
         self.txn.delete(key)
     }
 }

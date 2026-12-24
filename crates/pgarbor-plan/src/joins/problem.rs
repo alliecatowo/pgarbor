@@ -84,6 +84,8 @@ pub(crate) struct Special {
     pub id: u32,
     /// What has to be joined on either side before.
     pub min_left: Relids,
+    /// The entries of the left side that the condition reads. `min_left` is the whole side where it reads none.
+    pub read_left: Relids,
     pub min_right: Relids,
     /// What the statement has on either side.
     pub left: Relids,
@@ -618,6 +620,7 @@ impl Problem {
             kind,
             id,
             min_left: left,
+            read_left: Relids::EMPTY,
             min_right: right,
             left,
             right,
@@ -638,6 +641,7 @@ impl Problem {
         let strict = self.not_all_null(quals)?;
         out.strict = strict.meets(left);
         let mut min_left = named.and(left);
+        out.read_left = min_left;
         let mut min_right = named.or(inner).and(right);
         let (mut below_left, mut below_right) = (Relids::EMPTY, Relids::EMPTY);
         let half = matches!(kind, Kind::Semi | Kind::Anti);
@@ -775,7 +779,8 @@ impl Problem {
             clause.joins = !left.is_empty() && !right.is_empty() && !left.meets(right);
             (clause.left, clause.right) = (left, right);
             if let ExprKind::Op(o) = &clause.expr.kind {
-                let volatile = is_volatile(&clause.expr);
+                // PG `check_hashjoinable`: what a sub-plan runs is not looked into.
+                let volatile = clause.expr.is_volatile_around_sublinks();
                 if let Some(facts) = self.ops.facts(st, o.op.op).filter(|_| !volatile) {
                     clause.families = facts.families.clone();
                     clause.hashes = facts.hashes && clause.joins;
@@ -1026,7 +1031,8 @@ pub(crate) fn is_known(lp: &LogicalPlan, level: u32, seen: &mut Vec<u32>) -> boo
             // The right rows of a semijoin are gone above it.
             lp.level == level && is_known(&j.left, level, seen) && is_known(&j.right, level, seen)
         }
-        LogicalNode::Filter(f) => lp.level == level && is_known(&f.input, level, seen),
+        // A gate stays above the joins: the search plans what is below it.
+        LogicalNode::Filter(f) => lp.level == level && !f.quals.iter().all(crate::gating::is_gate) && is_known(&f.input, level, seen),
         LogicalNode::Scan(scan) => {
             let rt = scan.rt_index;
             let known = rt != 0 && !seen.contains(&rt) && !matches!(scan.source, ScanSource::OneRow);

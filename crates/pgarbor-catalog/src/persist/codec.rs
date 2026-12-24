@@ -190,6 +190,14 @@ pub fn load_data(kv: &dyn KvRead) -> Result<CatalogData> {
             }
         }
     }
+    let indexes: Vec<(pgarbor_common::Oid, pgarbor_common::Oid)> = data.indexes.values().map(|i| (i.oid, i.table)).collect();
+    for (index, table) in indexes {
+        if let Some(own) = data.stats.remove(&index) {
+            let row = data.stats.entry(table).or_insert_with(|| std::sync::Arc::new(RelationStats::new(table)));
+            super::stats::put_index_size(std::sync::Arc::make_mut(row), index, &own);
+        }
+    }
+    data.stats_stamp = super::stats::read_stats_stamp(kv)?;
     Ok(data)
 }
 
