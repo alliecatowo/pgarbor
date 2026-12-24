@@ -418,6 +418,14 @@ fn coerce_plain(
     if from.oid == target.oid && (target.typmod < 0 || target.typmod == from.typmod) {
         return Ok(Some(expr.clone()));
     }
+    // PG `coerce_record_to_complex` takes apart a `ROW(..)` or a whole-row reference, not a column
+    // that happens to hold a record.
+    if from.oid == oids::RECORD
+        && matches!(&expr.kind, ExprKind::Column(c) if c.attnum > 0)
+        && env.type_info(target.oid).is_some_and(|t| t.typtype == b'c')
+    {
+        return Ok(None);
+    }
     if pgarbor_types::cast::find_cast(env, from.oid, target.oid, cctx)?.is_none() {
         return Ok(None);
     }
