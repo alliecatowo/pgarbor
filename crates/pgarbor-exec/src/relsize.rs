@@ -253,7 +253,7 @@ fn table_pages(ex: &mut Executor, oid: Oid, indexes: Indexes) -> Result<Pages> {
         ex.tick(&mut ticks)?;
         let written = crate::toast::columns_as_written(&columns, &cursor.long_values);
         let (size, external) = stored_row(&ex.se().env, &written, &row)?;
-        survey.row(ex.cx, rowid, version.xmin, size, &external)?;
+        survey.row(ex.cx, rowid, &version, size, &external)?;
         for ((&i, total), stored) in measured.iter().zip(&mut keys).zip(&stored) {
             let idx = &td.indexes[i];
             let entries = stored.as_ref().and_then(|s| s.get(&rowid));

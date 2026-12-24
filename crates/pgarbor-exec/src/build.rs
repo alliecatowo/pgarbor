@@ -47,7 +47,7 @@ pub struct BuildCtx<'p, 'c, 'a> {
     pub(crate) stores: NodeStores,
     cte_stores: Vec<(u32, SharedStore)>,
     /// The relations of the nodes built so far.
-    relations: Vec<pgarbor_common::Oid>,
+    pub(crate) relations: Vec<pgarbor_common::Oid>,
     /// A `LockRows` node was built.
     pub locks_rows: bool,
     /// A recheck runs a side of a semijoin again to find the partner a row had.
@@ -122,14 +122,20 @@ impl<'p, 'c, 'a> BuildCtx<'p, 'c, 'a> {
         Some(store)
     }
 
-    /// Build the operator for `node`, numbering it and wrapping it in `Instrumented` when
-    /// collecting statistics.
-    pub fn child(&mut self, node: &PlanNode) -> Result<Box<dyn RowSource>> {
+    /// The number of the next node in plan order, whose measurements it is.
+    pub(crate) fn number(&mut self) -> usize {
         let idx = self.counter;
         self.counter += 1;
         if let Some(s) = &self.stats {
             s.borrow_mut().push(NodeActual::default());
         }
+        idx
+    }
+
+    /// Build the operator for `node`, numbering it and wrapping it in `Instrumented` when
+    /// collecting statistics.
+    pub fn child(&mut self, node: &PlanNode) -> Result<Box<dyn RowSource>> {
+        let idx = self.number();
         if !matches!(node.kind, NodeKind::Project(_) | NodeKind::Filter(_) | NodeKind::Limit(_) | NodeKind::Sort(_)) {
             self.rewinds = false;
         }
@@ -157,6 +163,7 @@ pub fn build_node(b: &mut BuildCtx, node: &PlanNode) -> Result<Box<dyn RowSource
         NodeKind::Result(n) => node_scan::build_result(node, n, b),
         NodeKind::SeqScan(n) => node_scan::build_seq_scan(node, n, b),
         NodeKind::IndexScan(n) => node_scan::build_index_scan(node, n, b),
+        NodeKind::BitmapHeapScan(n) if pgarbor_plan::system_index::is_indexed_catalog(n.table.oid) => node_scan::build_catalog_bitmap_scan(node, n, b),
         NodeKind::BitmapHeapScan(n) => node_bitmap::build_bitmap_heap_scan(n, b),
         NodeKind::BitmapIndexScan(n) => node_bitmap::build_bitmap_index_scan(n, b),
         NodeKind::BitmapAnd(inputs) => node_bitmap::build_bitmap_and(inputs, b),

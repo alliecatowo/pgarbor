@@ -35,6 +35,7 @@ use pgarbor_common::{stack, PgError, Result};
 use pgarbor_core::Engine;
 use pgarbor_sql::rewrite::qualify_stored_definitions;
 
+use crate::server_config::{self, ServerSettings};
 use crate::bootstrap;
 use crate::notify::NotifyHub;
 use crate::session::Session;
@@ -55,6 +56,8 @@ pub(crate) struct DbInner {
     pub(crate) rebuilt_keys: Mutex<crate::rebuild_keys::Seen>,
     /// When the configuration was last loaded, same unit (`pg_conf_load_time()`).
     pub(crate) conf_load_time_us: AtomicI64,
+    /// The server settings in force.
+    pub(crate) server: ServerSettings,
 }
 
 /// Called after a branch was renamed; returns whether to stay registered.
@@ -91,6 +94,7 @@ impl Database {
                 rename_hooks: Mutex::new(Vec::new()),
                 rebuilt_keys: Mutex::default(),
                 conf_load_time_us: AtomicI64::new(now_us - PG_EPOCH_OFFSET_US),
+                server: ServerSettings::default(),
             }),
         }
     }
@@ -131,6 +135,7 @@ impl Database {
     pub fn create(path: impl AsRef<Path>, opts: OpenOptions) -> Result<Database> {
         stack::deep(|| {
             let path: PathBuf = path.as_ref().to_path_buf();
+            server_config::check_start_settings(&opts.settings)?;
             let engine = Engine::create(&path, &opts.to_engine_options())?;
             let db = Database::from_engine(engine, opts, path);
             let initial = db.inner.opts.initial_branch.clone();
@@ -145,8 +150,10 @@ impl Database {
     pub fn open(path: impl AsRef<Path>, opts: OpenOptions) -> Result<Database> {
         stack::deep(|| {
             let path: PathBuf = path.as_ref().to_path_buf();
+            server_config::check_start_settings(&opts.settings)?;
             let engine = Engine::open(&path, &opts.to_engine_options())?;
             let db = Database::from_engine(engine, opts, path);
+            db.inner.server.load(&db.inner.engine)?;
             if !db.inner.opts.read_only {
                 bootstrap_initial_branch_if_needed(&db)?;
             }

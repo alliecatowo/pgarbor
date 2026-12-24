@@ -213,6 +213,9 @@ pub struct OpenOptions {
     /// `max_prepared_transactions`; 0, PostgreSQL's default, disables `PREPARE TRANSACTION`. Those prepared
     /// by an earlier run can be committed or rolled back whatever it is.
     pub max_prepared_transactions: usize,
+    /// Server settings given at start, as PostgreSQL's `-c name=value`. They outrank what `ALTER SYSTEM`
+    /// stored.
+    pub settings: Vec<(String, String)>,
 }
 
 impl Default for OpenOptions {
@@ -227,6 +230,7 @@ impl Default for OpenOptions {
             initial_branch: "main".to_string(),
             max_sessions: 100,
             max_prepared_transactions: 0,
+            settings: Vec::new(),
         }
     }
 }

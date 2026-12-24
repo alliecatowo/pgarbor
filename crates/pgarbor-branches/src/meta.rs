@@ -25,6 +25,8 @@ pub const META_NEXT_XID: &str = "next_xid";
 /// The oldest transaction id of the file (u64 LE), written when the file is created. Files without it
 /// are as old as `FirstNormalTransactionId`.
 pub const META_OLDEST_XID: &str = "oldest_xid";
+/// Settings written by `ALTER SYSTEM`, for the whole file (JSON array of `[name, value]`).
+pub const META_AUTO_CONF: &str = "auto_conf";
 
 pub fn encode_format(version: u32) -> Vec<u8> {
     version.to_le_bytes().to_vec()
