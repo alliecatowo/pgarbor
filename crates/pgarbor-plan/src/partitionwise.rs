@@ -5,6 +5,7 @@
 //! so are joins of tables where a partition of one can have the keys of two partitions of another.
 use std::rc::Rc;
 
+use pgarbor_catalog::index_am;
 use pgarbor_catalog::model::Relation;
 use pgarbor_catalog::partition::key_items;
 use pgarbor_catalog::CatalogEnv;
@@ -116,10 +117,18 @@ fn equalities(st: &PlannerState, tables: &[Table], quals: &[BoundExpr], out: &mu
             tables.iter().enumerate().find_map(|(t, table)| Some((table.keys.iter().position(|k| same(bare(k), e))?, t)))
         };
         if let (Some((i, a)), Some((j, b))) = (of(a), of(b)) {
-            // Rows the comparison calls equal have to be rows the partitioning keeps together.
+            // Rows the comparison calls equal have to be rows the partitioning keeps together. PG
+            // `have_partkey_equi_join` also needs the clause's operator to belong to the key's operator family.
+            let families: Vec<Oid> = EQUALITIES.iter().flat_map(|(am, s)| st.ctx.env.families_of(o.op.op, *am, *s)).collect();
             let agrees = |t: usize| {
                 let by = tables.get(t).and_then(|table| table.collations.get(i)).copied().unwrap_or(0);
-                by == o.op.collation || !(merging(st.ctx.env, by) || merging(st.ctx.env, o.op.collation))
+                let same_family = tables
+                    .get(t)
+                    .and_then(|table| st.ctx.env.snapshot().relation(table.table.oid))
+                    .and_then(|rel| key_items(st.ctx.env, rel).get(i).copied())
+                    .and_then(|item| index_am::opclass_family(st.ctx.env, item.opclass))
+                    .is_some_and(|f| families.contains(&f));
+                same_family && (by == o.op.collation || !(merging(st.ctx.env, by) || merging(st.ctx.env, o.op.collation)))
             };
             if i == j && a != b && agrees(a) && agrees(b) {
                 out.push((i, a, b));
