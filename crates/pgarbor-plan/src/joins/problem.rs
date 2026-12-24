@@ -877,6 +877,11 @@ impl Problem {
         self.specials.iter().any(|s| s.kind == Kind::Anti && s.id != 0 && joins.has(s.id))
     }
 
+    /// Whether the join of `outer` and `inner` into `joined` is where an antijoin that was written as a left join is made.
+    pub fn from_left_join(&self, joined: Relids, outer: Relids, inner: Relids) -> bool {
+        self.specials.iter().any(|s| s.kind == Kind::Anti && s.id != 0 && joined.has(s.id) && !outer.has(s.id) && !inner.has(s.id))
+    }
+
     /// Give a condition to the entries it needs (PG `distribute_restrictinfo_to_rels`).
     pub fn assign(&mut self, clause: Clause) -> Result<()> {
         self.clauses.push(clause);

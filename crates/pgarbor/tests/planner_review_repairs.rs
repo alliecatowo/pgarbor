@@ -29,3 +29,14 @@ fn a_limit_over_inheritance_breaks_ties_by_every_key() {
     execute(s, "INSERT INTO t2 VALUES (2011, 1, 2), (2006, 4, 2)");
     assert_eq!(seen(s, "SELECT id, k, v FROM t1 ORDER BY v, id LIMIT 1"), "2006|4|2");
 }
+
+#[test]
+fn an_antijoin_made_of_a_left_join_gives_nulls_for_the_missing_side() {
+    let db = Database::in_memory().unwrap();
+    let s = &mut session(&db, "main");
+    execute(s, "CREATE TABLE u (k int, id int); INSERT INTO u VALUES (1,1),(NULL,2),(3,3); ANALYZE u");
+    let from = "FROM u a LEFT JOIN u b ON a.k = b.k WHERE b.k IS NULL";
+    assert_eq!(seen(s, &format!("SELECT a.k, b.k, b.id, b {from}")), "NULL|NULL|NULL|NULL");
+    assert_eq!(seen(s, &format!("SELECT a.k, b.k, coalesce(b.id, 7) {from}")), "NULL|NULL|7");
+    assert_eq!(seen(s, &format!("SELECT count(b.k), count(*) {from}")), "0|1");
+}

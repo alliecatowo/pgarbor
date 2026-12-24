@@ -3,7 +3,7 @@ use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_sql::ir::{BoundExpr, ExprKind, OpRef};
 
 use super::base;
-use super::paths::{Joined, Key, Path, Unique, What};
+use super::paths::{Joined, Key, Match, Path, Unique, What};
 use super::problem::{Clause, Problem, UniqueBy};
 use super::relids::Relids;
 use super::search::{join_type, Search};
@@ -228,9 +228,25 @@ impl Search {
         Ok((own, above))
     }
 
-    fn finish(&self, st: &PlannerState, kind: NodeKind, layout: (Vec<BoundExpr>, Vec<OutCol>), above: Vec<BoundExpr>, path: &Path) -> PlanNode {
+    /// The columns an antijoin made of a left join gives as NULL above it: those of the side that has no partner. An
+    /// antijoin written as `NOT EXISTS` has none that are read.
+    fn padding(&self, join: &Joined, inner: &PlanNode) -> Option<(Vec<BoundExpr>, Vec<OutCol>)> {
+        (join.how.plain() == Match::Anti && self.p.from_left_join(join.relids, join.outer.relids, join.inner.relids))
+            .then(|| (inner.vars.clone(), inner.out.clone()))
+    }
+
+    fn finish(&self, st: &PlannerState, kind: NodeKind, layout: (Vec<BoundExpr>, Vec<OutCol>), padding: Option<(Vec<BoundExpr>, Vec<OutCol>)>, above: Vec<BoundExpr>, path: &Path) -> PlanNode {
         let mut node = st.new_node(kind, layout.1);
         (node.vars, node.est) = (layout.0, estimate(path));
+        if let Some((vars, out)) = padding {
+            let mut exprs: Vec<BoundExpr> = node.out.iter().enumerate().map(|(i, c)| BoundExpr::input_ref(i as u32, c.ty)).collect();
+            exprs.extend(out.iter().map(|c| BoundExpr::null(c.ty)));
+            let (mut all_vars, mut all_out, est) = (node.vars.clone(), node.out.clone(), node.est);
+            all_vars.extend(vars);
+            all_out.extend(out);
+            node = st.new_node(NodeKind::Project(Box::new(ProjectNode::new(node, exprs))), all_out);
+            (node.vars, node.est) = (all_vars, est);
+        }
         let Some(predicate) = crate::qual_order::filter(st, above) else { return node };
         let of = (node.out.clone(), node.vars.clone(), node.est);
         let mut node = st.new_node(NodeKind::Filter(Box::new(FilterNode { input: node, predicate })), of.0);
@@ -251,8 +267,9 @@ impl Search {
         let how = join_type(join.how);
         let layout = crate::join::join_layout(&outer, &inner, crate::join::is_semi(how));
         let qual = crate::qual_order::filter(st, own);
+        let padding = self.padding(join, &inner);
         let kind = NestedLoopNode { join_type: how, inner_unique: join.unique, outer, inner, qual, inner_params };
-        Ok(self.finish(st, NodeKind::NestedLoop(Box::new(kind)), layout, above, path))
+        Ok(self.finish(st, NodeKind::NestedLoop(Box::new(kind)), layout, padding, above, path))
     }
 
     /// The operands of the keys, those of the outer side first, with the operator for this order.
@@ -281,8 +298,9 @@ impl Search {
         let how = join_type(join.how);
         let layout = crate::join::join_layout(&outer, &inner, crate::join::is_semi(how));
         let qual = crate::qual_order::filter(st, own);
+        let padding = self.padding(join, &inner);
         let kind = HashJoinNode { join_type: how, inner_unique: join.unique, outer, inner, outer_keys, inner_keys, eq_ops, qual };
-        Ok(self.finish(st, NodeKind::HashJoin(Box::new(kind)), layout, above, path))
+        Ok(self.finish(st, NodeKind::HashJoin(Box::new(kind)), layout, padding, above, path))
     }
 
     fn merged(&mut self, st: &mut PlannerState, join: &Joined, keys: &[usize], by: &[Key], sorts: &[Option<Vec<Key>>; 2], kept: bool, path: &Path) -> Result<PlanNode> {
@@ -316,8 +334,9 @@ impl Search {
         let how = join_type(join.how);
         let layout = crate::join::join_layout(&outer, &inner, crate::join::is_semi(how));
         let qual = crate::qual_order::filter(st, own);
+        let padding = self.padding(join, &inner);
         let kind = MergeJoinNode { join_type: how, inner_unique: join.unique, left: outer, right: inner, left_keys, right_keys, qual };
-        Ok(self.finish(st, NodeKind::MergeJoin(Box::new(kind)), layout, above, path))
+        Ok(self.finish(st, NodeKind::MergeJoin(Box::new(kind)), layout, padding, above, path))
     }
 }
 
