@@ -865,6 +865,13 @@ fn reindex_plan(snap: &CatalogSnapshot, targets: &[Oid]) -> Result<Vec<ReindexIt
 /// delete its entry data and rebuild it from the heap. `multiple`: REINDEX SCHEMA, DATABASE or SYSTEM.
 fn reindex(cx: &mut ExecContext, targets: &[Oid], concurrently: bool, multiple: bool) -> Result<ExecResult> {
     cx.txn.check_writable("REINDEX")?;
+    // REINDEX TABLE and REINDEX INDEX need MAINTAIN on the table; SCHEMA and DATABASE skip the tables
+    // the role may not maintain instead.
+    if !multiple {
+        for &oid in targets {
+            perm::require_reindex_maintain(&cx.se, oid)?;
+        }
+    }
     let items = reindex_plan(cx.se.env.snapshot(), targets)?;
     // The one table REINDEX TABLE names; it says when there was nothing to do.
     let named_table = targets.first().copied().filter(|_| !multiple);

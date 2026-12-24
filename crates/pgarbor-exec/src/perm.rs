@@ -66,6 +66,26 @@ pub(crate) fn require_language_use(se: &SessionEnv, language: &str) -> Result<()
     }
 }
 
+/// MAINTAIN for REINDEX TABLE `target` (PG `RangeVarCallbackMaintainsTable`) and for REINDEX INDEX
+/// `target` (PG `RangeVarCallbackForReindexIndex`: the MAINTAIN check is on the index's table, and its
+/// 42501 names the index). Both checks are the same privilege test; only the 42501 wording differs.
+pub(crate) fn require_reindex_maintain(se: &SessionEnv, target: Oid) -> Result<()> {
+    let snap = se.env.snapshot();
+    let (table, word, name) = match snap.index(target) {
+        Some(index) => (index.table, "index", index.name.clone()),
+        None => match snap.relation(target) {
+            Some(rel) => (target, relation_word(rel.kind), rel.name.clone()),
+            None => return Ok(()),
+        },
+    };
+    match require_relation_privilege(se, table, acl_mode::MAINTAIN, &[]) {
+        Err(e) if e.sqlstate.code() == SqlState::INSUFFICIENT_PRIVILEGE.code() => {
+            Err(permission_denied_for(word, &name))
+        }
+        other => other,
+    }
+}
+
 /// 42P01 for an OID that names no relation or sequence (should not happen after binding).
 fn missing_relation(oid: Oid) -> PgError {
     PgError::new(SqlState::UNDEFINED_TABLE, format!("relation with OID {oid} does not exist"))
