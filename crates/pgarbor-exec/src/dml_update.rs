@@ -291,6 +291,12 @@ pub fn build_new_row(
         let value = assignment_value(ex, target, expr, input)?;
         row[idx] = value;
     }
+    ex.rt.carried.clear();
+    for (attnum, expr) in &spec.carried {
+        let method = assignment_value(ex, target, expr, input)?;
+        let value = row.get(slot(*attnum, n)?);
+        crate::carried::note(&mut ex.rt.carried, td, *attnum, value, &method);
+    }
     Ok(row)
 }
 

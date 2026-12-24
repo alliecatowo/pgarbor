@@ -23,7 +23,7 @@
 //! - `to_regtype(text)`, `to_regtypemod(text)` (NULL when not found; uses `names::parse_type_string`).
 //! - `timeofday()` → text like `Thu Feb 29 13:01:02.500000 2024 UTC` from `ctx.session.clock_timestamp()`.
 //! - `parse_ident(text, strict bool)`, `unicode_version` (`16.0`), `icu_unicode_version` (NULL),
-//!   `pg_collation_for(any)` (`"default"` for collatable types, NULL otherwise), `pg_settings_get_flags` (NULL).
+//!   `pg_collation_for(any)` (`"default"` for collatable types, NULL otherwise), `pg_settings_get_flags` (`guc_flags`).
 //! - SQL-language information_schema helpers, matched by OID (pure functions of (typid, typmod)):
 //!   `_pg_char_max_length` (13298), `_pg_char_octet_length` (13299), `_pg_numeric_precision` (13301),
 //!   `_pg_numeric_precision_radix` (13302), `_pg_numeric_scale` (13303), `_pg_datetime_precision` (13304),
@@ -871,9 +871,13 @@ fn icu_unicode_version_sql(_args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     Ok(Datum::Null)
 }
 
-/// `pg_settings_get_flags(text)`: PGArbor exposes no GUC flag table, so NULL (the documented answer).
-fn settings_get_flags_sql(_args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
-    Ok(Datum::Null)
+/// `pg_settings_get_flags(text)`: NULL for a name that is no parameter.
+fn settings_get_flags_sql(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+    let Some(Datum::Text(name)) = args.first() else { return Ok(Datum::Null) };
+    Ok(match crate::guc_flags::flags(name) {
+        Some(flags) => Datum::array(Array::from_vec(oids::TEXT, flags.iter().map(|f| Datum::Text((*f).to_string())).collect())),
+        None => Datum::Null,
+    })
 }
 
 // ---------------------------------------------------------------------------------------------

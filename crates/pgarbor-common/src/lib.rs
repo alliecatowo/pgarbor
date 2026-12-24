@@ -14,6 +14,7 @@ pub mod rowver;
 pub mod serverstats;
 pub mod shared_keys;
 pub mod stack;
+pub mod xid_horizon;
 
 pub use error::{PgError, Result, Severity, SqlState};
 pub use ids::{BranchId, CommitSeq, DatabaseUuid, Oid, PageId, RelId, TxnId, FIRST_NORMAL_OID};

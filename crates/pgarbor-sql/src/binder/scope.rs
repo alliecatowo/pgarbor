@@ -269,7 +269,7 @@ pub fn add_namespace_item(b: &mut Binder, rt_index: u32, rel_visible: bool, cols
                 .namespace
                 .iter()
                 .skip(scope.alias_floor)
-                .any(|ns| ns.rel_visible && (ns.cols_visible || ns.using_alias) && ns.alias.as_deref() == Some(alias));
+                .any(|ns| ns.rel_visible && ns.alias.as_deref() == Some(alias));
             if clash {
                 return Err(diag::duplicate_alias(alias, None));
             }

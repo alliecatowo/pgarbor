@@ -226,6 +226,8 @@ pub(crate) fn cluster(cx: &mut ExecContext, table: Oid) -> Result<()> {
         full: true,
         skip_locked: false,
         only_database_stats: false,
+        freeze: false,
+        skip_database_stats: true,
         process_main: true,
         process_toast: true,
         truncate: None,

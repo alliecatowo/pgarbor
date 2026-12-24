@@ -199,7 +199,8 @@ fn write_export(
     }
     // 6. Directory tree.
     let next_xid = crate::directory::next_xid(&snap.directory())?;
-    let entries = standalone_directory_entries(&new_rec, origin, next_xid)?;
+    let oldest_xid = crate::directory::oldest_xid(&snap.directory())?;
+    let entries = standalone_directory_entries(&new_rec, origin, next_xid, oldest_xid)?;
     let dir = b.build_tree(&mut entries.into_iter().map(Ok))?;
     b.finish(dir)?;
     Ok(new_rec)
@@ -210,13 +211,14 @@ fn dest_exists(vfs: &Arc<dyn Vfs>, dest: &Path) -> Result<bool> {
 }
 
 /// Directory entries of a standalone file holding exactly `rec`, in ascending key order:
-/// `B`+id → `rec.encode()`, `Mdefault_branch` → id, `Mformat` → 1, `Mnext_xid` → the source's, if it has
-/// one, `Morigin` → origin JSON, `N`+name → id. (Bytes: `B`=0x42 < `M`=0x4D < `N`=0x4E;
+/// `B`+id → `rec.encode()`, `Mdefault_branch` → id, `Mformat` → 1, `Mnext_xid` and `Moldest_xid` → the source's,
+/// if it has them, `Morigin` → origin JSON, `N`+name → id. (Bytes: `B`=0x42 < `M`=0x4D < `N`=0x4E;
 /// `default_branch` < `format` < `next_xid` < `origin`.)
 pub fn standalone_directory_entries(
     rec: &BranchRecord,
     origin: &ExportOrigin,
     next_xid: Option<u64>,
+    oldest_xid: Option<u64>,
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
     let mut entries = vec![
         (keys::branch_key(&rec.id), rec.encode()?),
@@ -225,6 +227,9 @@ pub fn standalone_directory_entries(
     ];
     if let Some(next) = next_xid {
         entries.push((keys::meta_key(meta::META_NEXT_XID), next.to_le_bytes().to_vec()));
+    }
+    if let Some(oldest) = oldest_xid {
+        entries.push((keys::meta_key(meta::META_OLDEST_XID), oldest.to_le_bytes().to_vec()));
     }
     entries.push((keys::meta_key(meta::META_ORIGIN), origin.to_json()));
     entries.push((keys::name_key(&rec.name), rec.id.as_bytes().to_vec()));
@@ -362,7 +367,7 @@ mod tests {
         };
         // Encoding is another lease; tolerate its absence but check ordering when it works.
         for next_xid in [None, Some(77)] {
-            if let Ok(e) = standalone_directory_entries(&rec, &origin, next_xid) {
+            if let Ok(e) = standalone_directory_entries(&rec, &origin, next_xid, None) {
                 assert_eq!(e.len(), 5 + usize::from(next_xid.is_some()));
                 assert!(e.windows(2).all(|w| w[0].0 < w[1].0));
                 assert_eq!(e.last().map(|(k, _)| k.as_slice()), Some(&b"Nmain"[..]));

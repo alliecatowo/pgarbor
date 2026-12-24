@@ -308,6 +308,17 @@ pub struct JoinItem {
     pub using: Vec<(String, BoundExpr)>,
     /// `USING (...) AS alias`.
     pub using_alias: Option<String>,
+    /// `(...) AS alias`. References are bound to the input columns; only the deparser needs this.
+    pub alias: Option<JoinAlias>,
+}
+
+/// The alias of a parenthesized join.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub struct JoinAlias {
+    pub name: String,
+    /// The column alias list, each name with the `(rt_index, attnum)` its column reads.
+    pub columns: Vec<((u32, u32), String)>,
 }
 
 /// FROM-clause tree. PG `FromExpr`/`JoinExpr`/`RangeTblRef`.

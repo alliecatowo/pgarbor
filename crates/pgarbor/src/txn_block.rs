@@ -580,7 +580,7 @@ impl Session {
         let used = env.snapshot().user_relations().any(|r| r.namespace == temp && (created(r.oid) || locked(r.oid)));
         // PG marks the transaction when it creates or drops any object in the temporary namespace
         // (functions, types, sequences, views, ...), not only relations.
-        let changed = env.committed().is_some_and(|c| temp_objects(c.data(), temp) != temp_objects(env.snapshot().data(), temp));
+        let changed = env.committed().is_some_and(|c| (c.namespace(temp).is_none() && env.snapshot().namespace(temp).is_some()) || temp_objects(c.data(), temp) != temp_objects(env.snapshot().data(), temp));
         Ok(used || changed)
     }
 
