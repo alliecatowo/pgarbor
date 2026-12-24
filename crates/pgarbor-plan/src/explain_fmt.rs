@@ -1067,7 +1067,7 @@ impl<'a> Builder<'a> {
                 };
                 let strategy = match &a.strategy {
                     AggStrategy::Plain => "Plain",
-                    AggStrategy::Hashed if a.grouping_sets.iter().flatten().any(Vec::is_empty) => "Mixed",
+                    AggStrategy::Hashed if a.rollups.iter().any(|r| !r.hashed) => "Mixed",
                     AggStrategy::Hashed => "Hashed",
                     AggStrategy::Sorted => "Sorted",
                 };
