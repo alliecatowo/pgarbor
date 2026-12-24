@@ -294,6 +294,9 @@ pub(crate) fn plan(st: &mut PlannerState, lp: &LogicalPlan, wanted: Option<&Want
         return Ok(None);
     }
     let mut children = Vec::with_capacity(joins.len());
+    // Set when a nested join was split again: its parts became children of this one, so the rows of a top-level
+    // partition no longer share a child and no grouping by its key is done part by part.
+    let mut flattened = false;
     for parts in joins {
         let to: Vec<(u32, &Translation)> = parts.iter().map(|(t, m)| (t.scan.rt_index, &m.columns)).collect();
         let mut one = lp.clone();
@@ -315,6 +318,7 @@ pub(crate) fn plan(st: &mut PlannerState, lp: &LogicalPlan, wanted: Option<&Want
                     part.vars.clone_from(&lp.vars);
                     children.push(part);
                 }
+                flattened = true;
                 continue;
             }
         }
@@ -328,7 +332,7 @@ pub(crate) fn plan(st: &mut PlannerState, lp: &LogicalPlan, wanted: Option<&Want
     // Whose key all rows of a part have in its partition: a grouping by it can be done part by part.
     for t in found.iter().filter(|t| !t.nullable) {
         let Some(key) = snap.relation(t.table.oid).and_then(|r| r.partition_key.as_ref()) else { continue };
-        if key.columns.iter().all(|a| *a > 0) {
+        if key.columns.iter().all(|a| *a > 0) && !flattened {
             st.partitioned_scans.insert((lp.level, t.scan.rt_index), key.columns.clone());
         }
     }
