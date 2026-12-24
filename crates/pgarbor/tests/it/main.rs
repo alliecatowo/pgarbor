@@ -320,6 +320,7 @@ mod multi_session;
 mod barrier_views;
 mod pg_suite_plpgsql;
 mod publication_rights;
+mod like_noinherit_partitioned;
 mod sql_form_reading;
 mod cursor_execution;
 mod review_joins;
