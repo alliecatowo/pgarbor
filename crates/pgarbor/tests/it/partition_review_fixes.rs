@@ -84,7 +84,7 @@ fn a_column_named_merge_and_a_type_named_generated_are_no_keywords() {
 }
 
 #[test]
-fn rule_names_fold_as_identifiers_do() {
+fn rule_names_fold_and_drop_routine_keeps_its_tag() {
     let db = Database::in_memory().expect("database");
     let mut s = session(&db);
     ok(&mut s, "CREATE TABLE t (a int); CREATE TABLE log (a int)");
@@ -93,4 +93,6 @@ fn rule_names_fold_as_identifiers_do() {
     assert_eq!(ok(&mut s, "SELECT ev_enabled::text FROM pg_rewrite WHERE rulename = 'my_rule'"), ["D"]);
     let quoted = run(&mut s, "ALTER TABLE t ENABLE RULE \"MY_RULE\"");
     assert_eq!(quoted, Err("42704 rule \"MY_RULE\" for relation \"t\" does not exist".to_string()));
+    let out = s.simple_query("DROP ROUTINE IF EXISTS nope(nosuchtype)").expect("drop");
+    assert_eq!(out[0].result, StatementResult::Command { tag: "DROP ROUTINE".to_string() });
 }
