@@ -195,7 +195,7 @@ fn reads_refreshable(
     })
 }
 
-pub(super) fn views(s: &mut pgarbor::Session, relations: &[Row], blockers: &mut Vec<String>) -> CliResult<Views> {
+pub(super) fn views(s: &mut pgarbor::Session, relations: &[Row], owners: &HashMap<String, String>, blockers: &mut Vec<String>) -> CliResult<Views> {
     let mut kinds = HashMap::new();
     for r in relations {
         kinds.insert(required(r, 0)?.to_owned(), required(r, 3)?.to_owned());
@@ -269,6 +269,10 @@ pub(super) fn views(s: &mut pgarbor::Session, relations: &[Row], blockers: &mut 
         let item = &items[index];
         out.definitions.push_str(&item.ddl);
         let oid = &item.oid;
+        // Before the indexes, whose expressions run as the owner.
+        if let Some(owner) = owners.get(oid) {
+            out.definitions.push_str(owner);
+        }
         for i in text_rows(s, &format!("SELECT pg_get_indexdef(indexrelid) FROM pg_index WHERE indrelid={oid} ORDER BY indexrelid"))? {
             out.definitions.push_str(&format!("{};\n", required(&i, 0)?));
         }
