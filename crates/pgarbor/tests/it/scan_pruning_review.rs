@@ -39,6 +39,18 @@ fn a_stable_function_of_a_parameter_prunes_the_explained_generic_plan() {
             "        Filter: (k = probe_p23_scans_f(5))",
         ]
     );
+    // The generic plan, which the test is named for: the stable call is evaluated when the plan starts.
+    execute(&mut s, "SET plan_cache_mode = force_generic_plan");
+    // PostgreSQL 18.6 output for the same EXPLAIN as a generic plan.
+    assert_eq!(
+        lines(&mut s, "EXPLAIN (COSTS OFF) EXECUTE probe_p23_scans_q(5)"),
+        [
+            "Append",
+            "  Subplans Removed: 1",
+            "  ->  Seq Scan on probe_p23_scans_t1 probe_p23_scans_t_1",
+            "        Filter: (k = probe_p23_scans_f($1))",
+        ]
+    );
 }
 
 #[test]
