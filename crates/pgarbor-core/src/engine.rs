@@ -353,6 +353,12 @@ impl Engine {
     /// administrator command`; resolve `req.branch` (active only); v1: `req.database_oid` must have
     /// a root in the branch (`database_not_in_branch`); `sessions.register(..)`.
     pub fn attach_session(self: &Arc<Self>, req: &SessionRequest) -> Result<SessionHandle> {
+        self.attach_session_avoiding(req, &[])
+    }
+
+    /// [`Engine::attach_session`] that gives the session a session number in `avoid_numbers` only
+    /// when no other is free.
+    pub fn attach_session_avoiding(self: &Arc<Self>, req: &SessionRequest, avoid_numbers: &[i32]) -> Result<SessionHandle> {
         if self.is_closed() {
             return Err(error::terminated_by_administrator());
         }
@@ -360,7 +366,7 @@ impl Engine {
         if rec.database_root(req.database_oid).is_none() {
             return Err(error::database_not_in_branch(req.database_oid, &rec.name));
         }
-        let shared = self.sessions.register(rec.id, &rec.name, req, self.options.max_sessions, now_unix_ms())?;
+        let shared = self.sessions.register(rec.id, &rec.name, req, self.options.max_sessions, avoid_numbers, now_unix_ms())?;
         if !req.internal {
             // The counts of a session are those of its database on its branch.
             pgarbor_common::relstats::TxnStats::new(Arc::clone(&self.stats), (rec.id, req.database_oid))

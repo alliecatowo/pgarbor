@@ -255,6 +255,12 @@ impl CatalogEnv {
         });
         tables
     }
+    /// PG `get_namespace_name_or_temp`: the session's own temporary schema is named `pg_temp` in deparsed
+    /// text (function, operator, type and relation names), whatever its number.
+    pub fn namespace_name_or_temp(&self, namespace: Oid, name: &str) -> String {
+        if Some(namespace) == self.path.temp_namespace { "pg_temp".to_string() } else { name.to_string() }
+    }
+
     pub fn existing_temp_namespace(&self) -> Option<Oid> {
         self.path.temp_namespace.filter(|t| self.snapshot.namespace(*t).is_some())
     }

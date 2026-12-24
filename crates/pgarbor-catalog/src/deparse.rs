@@ -294,7 +294,7 @@ fn fmt_g(v: f64) -> String {
 
 fn namespace_name(env: &CatalogEnv, oid: Oid) -> Result<String> {
     if let Some(n) = env.snapshot().namespace(oid) {
-        return Ok(n.name.clone());
+        return Ok(env.namespace_name_or_temp(oid, &n.name));
     }
     if let Some(n) = builtin::builtin_namespace(oid) {
         return Ok(n.name.to_string());

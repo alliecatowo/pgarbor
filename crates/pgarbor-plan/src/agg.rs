@@ -531,11 +531,25 @@ pub(crate) fn aggregate_paths(st: &mut PlannerState, lp: &LogicalPlan, a: &Logic
         expected_groups,
         rollups: Vec::new(),
         dependent,
+        key_order: Vec::new(),
     });
     // The conditions on the groups are evaluated for each.
     let tested = |cost: Cost| Cost { total: cost.total + test * cost::CPU_OPERATOR_COST * groups, ..cost };
     let grouped = |st: &PlannerState, below: &Path, strategy: AggStrategy, cost: Cost, order: Vec<SortKeySpec>| {
-        let (parts, input) = (Rc::clone(&parts), below.clone());
+        // The keys in the sequence in which they are sorted by or, for a hash table, wanted.
+        let sequence = if order.is_empty() { &keys } else { &order };
+        let mut key_order: Vec<usize> = Vec::with_capacity(parts.group_exprs.len());
+        for key in sequence {
+            if let Some(i) = parts.group_exprs.iter().position(|g| key.orders(g)) {
+                if !key_order.contains(&i) {
+                    key_order.push(i);
+                }
+            }
+        }
+        let left: Vec<usize> = (0..parts.group_exprs.len()).filter(|i| !key_order.contains(i)).collect();
+        key_order.extend(left);
+        let parts = Rc::new(Parts { key_order, ..(*parts).clone() });
+        let input = below.clone();
         let path = Path::new(st, tested(cost), rows, width, move |st| parts.node(st, strategy, |st| input.build(st)));
         Path { order, disabled: below.disabled, ..path }
     };
@@ -589,6 +603,7 @@ fn grouping_set_paths(
         expected_groups: Vec::new(),
         rollups: Vec::new(),
         dependent: Vec::new(),
+        key_order: Vec::new(),
     };
     let work = transitions(st, a);
     let width = f64::from(cost::output_width(&lp.out));
@@ -625,6 +640,7 @@ struct Parts {
     expected_groups: Vec<f64>,
     rollups: Vec<Rollup>,
     dependent: Vec<usize>,
+    key_order: Vec<usize>,
 }
 
 impl Parts {
@@ -683,6 +699,7 @@ impl Parts {
                 rollups
             },
             dependent: self.dependent.clone(),
+            key_order: self.key_order.clone(),
             having,
         }));
         let mut node = st.new_node(kind, out);
@@ -704,6 +721,7 @@ fn plan_one_group(st: &mut PlannerState, a: &LogicalAggregate, goal: Goal) -> Re
         expected_groups: vec![1.0; a.grouping_sets.as_ref().map_or(1, Vec::len)],
         rollups: Vec::new(),
         dependent: Vec::new(),
+        key_order: Vec::new(),
     };
     let having = parts.having(st)?;
     let extra = presorted::extra_keys(st, a, &[]);
