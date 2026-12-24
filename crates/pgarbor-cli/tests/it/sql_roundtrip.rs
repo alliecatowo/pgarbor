@@ -558,8 +558,8 @@ fn dump_import_restores_statistics_text_search_and_column_settings() {
     let rows=|sql:&str| json_ok(c.run(&["--json","exec",path(&dest),"-c",sql]))["statements"][0]["rows"].clone();
     assert_eq!(rows("SELECT stxname::text, stxstattarget::text, stxkind::text FROM pg_statistic_ext ORDER BY 1"),json!([["St2",null,"{d,f,m,e}"],["st","77","{d}"]]));
     assert_eq!(rows("SELECT mapdict::regdictionary::text FROM pg_ts_config_map WHERE mapcfg='cfg'::regconfig AND maptokentype=1 ORDER BY mapseqno"),json!([["simp"],["s2.\"Syn\""],["english_stem"]]));
-    assert_eq!(rows("SELECT attname::text, attstattarget::text, attstorage::text, attcompression::text, attoptions::text FROM pg_attribute WHERE attrelid='t'::regclass AND attname IN ('a','c') ORDER BY 1"),
-        json!([["a","55","p","","{n_distinct=5}"],["c",null,"e","p",null]]));
+    assert_eq!(rows("SELECT attname::text, attstattarget::text, attstorage::text, attcompression::text, regexp_replace(attoptions::text, 'pg_attver=[0-9]+', 'pg_attver=N') FROM pg_attribute WHERE attrelid='t'::regclass AND attname IN ('a','c') ORDER BY 1"),
+        json!([["a","55","p","","{pg_attver=N,n_distinct=5}"],["c",null,"e","p","{pg_attver=N}"]]));
     let again=c.dir.path().join("again.sql");
     ok(c.run(&["dump",path(&dest),"--output",path(&again)]));
     assert_eq!(std::fs::read_to_string(&again).expect("second dump"),std::fs::read_to_string(&dump).expect("first dump"));

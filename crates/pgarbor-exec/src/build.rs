@@ -54,8 +54,14 @@ pub struct BuildCtx<'p, 'c, 'a> {
     pub(crate) looks_again: bool,
     /// The parent reads the result of the next node more than once (PG `EXEC_FLAG_REWIND`, `EXEC_FLAG_MARK`).
     rewinds: bool,
+    /// The node being built may run more than once: it is inside the inner side of a nested loop, a
+    /// sub-plan run per row, or a recursive term.
+    pub(crate) again: bool,
     /// Set in a participant of a parallel plan: which scans it shares.
     pub(crate) participant: Option<crate::node_gather::Participant>,
+    /// Set while the root of an uncorrelated sub-plan is built: a `Materialize` there keeps its rows for
+    /// every later read, as nothing it depends on changes (PG rescans it only for changed parameters).
+    pub(crate) keeps_rows: bool,
     /// Operators built so far that change a table.
     pub(crate) changes: usize,
 }
@@ -63,7 +69,7 @@ pub struct BuildCtx<'p, 'c, 'a> {
 impl<'p, 'c, 'a> BuildCtx<'p, 'c, 'a> {
     pub fn new(plan: &'p Plan, cx: &'c ExecContext<'a>) -> BuildCtx<'p, 'c, 'a> {
         let stats = if cx.se.options.collect_stats { Some(Rc::new(RefCell::new(Vec::new()))) } else { None };
-        BuildCtx { plan, cx, stats, counter: 0, stores: Vec::new(), cte_stores: Vec::new(), relations: Vec::new(), locks_rows: false, looks_again: false, rewinds: false, participant: None, changes: 0 }
+        BuildCtx { plan, cx, stats, counter: 0, stores: Vec::new(), cte_stores: Vec::new(), relations: Vec::new(), locks_rows: false, looks_again: false, rewinds: false, again: false, participant: None, changes: 0, keeps_rows: false }
     }
 
     /// Cached table description (`tabledesc::table_desc`).
@@ -75,6 +81,15 @@ impl<'p, 'c, 'a> BuildCtx<'p, 'c, 'a> {
     pub fn rewound_child(&mut self, node: &PlanNode) -> Result<Box<dyn RowSource>> {
         self.rewinds = true;
         self.child(node)
+    }
+
+    /// [`BuildCtx::child`] for a part of the plan that may run more than once if `again`.
+    pub(crate) fn repeated<T>(&mut self, again: bool, build: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let outer = self.again;
+        self.again |= again;
+        let built = build(self);
+        self.again = outer;
+        built
     }
 
     pub fn take_rewinds(&mut self) -> bool {
@@ -267,7 +282,11 @@ pub fn open_plan(plan: &Plan, cx: &mut ExecContext) -> Result<PlanStream> {
         crate::perm::require_select(&cx.se, v.view, &v.select_cols, v.check_as)?;
     }
     lock_partitioned(plan, cx)?;
-    let pruned = crate::part_prune::at_start(cx, plan)?;
+    let pruned = match crate::part_prune::at_start(cx, plan) {
+        // A generic plan that is only explained has no values to prune by.
+        Err(_) if cx.se.options.explain_only && cx.se.params.is_empty() => std::borrow::Cow::Borrowed(plan),
+        pruned => pruned?,
+    };
     let plan: &Plan = &pruned;
     let (root, mut rt, relations, locks_rows, looks_again) = {
         let mut b = BuildCtx::new(plan, cx);
@@ -275,7 +294,8 @@ pub fn open_plan(plan: &Plan, cx: &mut ExecContext) -> Result<PlanStream> {
         let mut rt = Runtime::default();
         for def in &plan.subplans {
             rt.subplan_actuals.push(b.counter);
-            let op = b.child(&def.plan)?;
+            b.keeps_rows = def.is_initplan && matches!(def.plan.kind, NodeKind::Materialize(_));
+            let op = b.repeated(!def.is_initplan, |b| b.child(&def.plan))?;
             rt.subplans.push(SubPlanRt {
                 id: def.id,
                 kind: def.kind,

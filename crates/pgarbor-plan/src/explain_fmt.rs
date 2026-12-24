@@ -65,6 +65,7 @@
 //! (note the trailing space after `Plan:`).
 use crate::explain::HASH_OUTPUT;
 use pgarbor_common::iocounts::IoCounts;
+use pgarbor_common::memcount::MemoryUse;
 use pgarbor_sql::ir::SubLinkKind;
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_sql::ir::{BoundExpr, ExplainFormat, ExplainOptions, ExplainSerialize, ExprKind, FrameBound};
@@ -97,9 +98,7 @@ fn first_nodes(plan: &Plan) -> Vec<usize> {
 pub struct ActualStats {
     pub nodes: Vec<NodeActual>,
     pub triggers: TriggerReport,
-    pub planning_ms: f64,
     /// The pages planning used.
-    pub planning_buffers: IoCounts,
     pub execution_ms: f64,
     /// What `SERIALIZE` measured; `None` when the option is off.
     pub serialization: Option<Serialization>,
@@ -456,6 +455,20 @@ pub struct ExplainSession {
     /// `EXPLAIN (SETTINGS)`: planner-relevant parameters that differ from their built-in defaults, with
     /// their `SHOW` values.
     pub settings: Vec<(String, String)>,
+    /// What planning took, for `BUFFERS` and `MEMORY`.
+    pub planning: PlanningUsage,
+    /// `track_io_timing`: show the time spent on the file.
+    pub io_timing: bool,
+}
+
+/// What planning a statement took.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PlanningUsage {
+    /// Shown with `SUMMARY`, with and without `ANALYZE`.
+    pub ms: f64,
+    pub buffers: IoCounts,
+    /// Set with `MEMORY`.
+    pub memory: Option<MemoryUse>,
 }
 
 /// Render the plan (module docs). Dispatches on `options.format`.
@@ -545,6 +558,7 @@ fn build_and_emit(
         aware: Vec::new(),
         printed: vec![false; plan.subplans.len()],
         below_top: Default::default(),
+        inherited: Vec::new(),
     };
     let root = builder.build_root()?;
     match options.format {
@@ -555,10 +569,21 @@ fn build_and_emit(
                 let list: Vec<String> = session.settings.iter().map(|(name, value)| format!("{name} = '{value}'")).collect();
                 lines.push(format!("Settings: {}", list.join(", ")));
             }
+            let mut planning = Vec::new();
+            if options.buffers {
+                planning.extend(buffer_lines(session.planning.buffers, session.io_timing).map(|(k, v)| format!("{k}: {v}")));
+            }
+            if let Some(m) = session.planning.memory {
+                planning.push(format!("Memory: used={}kB  allocated={}kB", m.used.div_ceil(1024), m.allocated.div_ceil(1024)));
+            }
+            if !planning.is_empty() {
+                lines.push("Planning:".to_string());
+                lines.extend(planning.into_iter().map(|line| format!("  {line}")));
+            }
+            if options.summary {
+                lines.push(format!("Planning Time: {:.3} ms", session.planning.ms));
+            }
             if let Some(a) = actual {
-                if options.summary {
-                    lines.push(format!("Planning Time: {:.3} ms", a.planning_ms));
-                }
                 lines.extend(a.triggers.triggers.iter().map(|t| t.line(options, a.triggers.name_tables)));
                 if let (Some(format), Some(s)) = (options.serialize, a.serialization) {
                     let time = if options.timing { format!("time={:.3} ms  ", s.time_ms) } else { String::new() };
@@ -613,14 +638,21 @@ fn top_entries(
         let entries = session.settings.iter().map(|(name, value)| (name.clone(), vstr(value))).collect();
         top.push(("Settings".to_string(), Val::Obj(entries)));
     }
+    let mut planning = Vec::new();
+    if options.buffers {
+        planning.extend(buffer_entries(session.planning.buffers, session.io_timing));
+    }
+    if let Some(m) = session.planning.memory {
+        planning.push(("Memory Used".to_string(), vnum(m.used.div_ceil(1024) as f64, 0)));
+        planning.push(("Memory Allocated".to_string(), vnum(m.allocated.div_ceil(1024) as f64, 0)));
+    }
+    if !planning.is_empty() {
+        top.push(("Planning".to_string(), Val::Obj(planning)));
+    }
+    if options.summary {
+        top.push(("Planning Time".to_string(), vnum(session.planning.ms, 3)));
+    }
     if let Some(a) = actual {
-        if options.buffers {
-            let entries = buffer_props(a.planning_buffers).into_iter().map(|(k, v)| (k.to_string(), vnum(v as f64, 0))).collect();
-            top.push(("Planning".to_string(), Val::Obj(entries)));
-        }
-        if options.summary {
-            top.push(("Planning Time".to_string(), vnum(a.planning_ms, 3)));
-        }
         let triggers: Vec<Val> = a.triggers.triggers.iter().map(|t| t.entries(options)).collect();
         top.push(("Triggers".to_string(), if triggers.is_empty() { Val::EmptyGroup } else { Val::Arr(triggers) }));
         if let (Some(format), Some(s)) = (options.serialize, a.serialization) {
@@ -633,8 +665,7 @@ fn top_entries(
             entries.push(("Format".to_string(), vstr(serialize_name(format))));
             // Serializing reads no pages.
             if options.buffers {
-                let none = buffer_props(IoCounts::default());
-                entries.extend(none.into_iter().map(|(k, v)| (k.to_string(), vnum(v as f64, 0))));
+                entries.extend(buffer_entries(IoCounts::default(), session.io_timing));
             }
             top.push(("Serialization".to_string(), Val::Obj(entries)));
         }
@@ -689,6 +720,8 @@ struct Builder<'a> {
     printed: Vec<bool>,
     /// Nodes under the top node of their query level, which prints their init plans.
     below_top: std::collections::HashSet<*const PlanNode>,
+    /// Sub-plans that the new values of an UPDATE compute in its input: the input owns them, as PG's target list does.
+    inherited: Vec<u32>,
 }
 
 impl<'a> Builder<'a> {
@@ -793,11 +826,35 @@ impl<'a> Builder<'a> {
         self.actual.and_then(|stats| stats.nodes.get(self.next_index - 1).copied())
     }
 
+    /// Correlated sub-plans in the new values of an UPDATE, which PG evaluates in the input of the ModifyTable (its target
+    /// list); the input shows them. Init plans stay with the ModifyTable.
+    fn input_subplans(&self, node: &PlanNode) -> Vec<u32> {
+        let NodeKind::ModifyTable(m) = &node.kind else { return Vec::new() };
+        let Some(update) = &m.update else { return Vec::new() };
+        let mut ids = Vec::new();
+        for (_, e) in &update.assignments {
+            e.walk(&mut |x: &BoundExpr| {
+                if let ExprKind::SubPlan(sp) = &x.kind {
+                    ids.push(sp.plan_id);
+                }
+                true
+            });
+        }
+        ids.retain(|id| self.plan.subplans.get(*id as usize).is_some_and(|d| !d.is_initplan));
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
     /// Sub-plan blocks owned by `node` (referenced by its own expressions): initplans, correlated subplans.
     fn owned_blocks(&mut self, node: &PlanNode) -> Result<(Vec<TNode>, Vec<TNode>)> {
         let mut inits = Vec::new();
         let mut subs = Vec::new();
         let mut ids = owned_subplan_ids(node);
+        // The sub-plans of the new values belong to the input of the UPDATE (see `input_subplans`).
+        let moved = self.input_subplans(node);
+        ids.retain(|id| !moved.contains(id));
+        ids.extend(std::mem::take(&mut self.inherited));
         // PG `SS_attach_initplans`: the top node of a query level has the init plans of the whole level.
         if !self.below_top.contains(&std::ptr::from_ref(node)) {
             let under = |parent| PlanNode::children(parent).into_iter().map(move |child| (parent, child));
@@ -885,6 +942,9 @@ impl<'a> Builder<'a> {
         let is_subquery = matches!(&node.kind, NodeKind::Project(p) if matches!(p.shown, Some(ShownProject::Subquery { .. })));
         let mut children = init_blocks;
         for (i, kid) in node.children().into_iter().enumerate() {
+            if i == 0 {
+                self.inherited = self.input_subplans(node);
+            }
             if is_hash && i == 1 {
                 // PG shows the inner side of a hash join under a `Hash` node.
                 let inner = self.build_node(kid, "Outer", None)?;
@@ -939,7 +999,11 @@ impl<'a> Builder<'a> {
         let mut members = Vec::new();
         if let NodeKind::ModifyTable(m) = &node.kind {
             let verb = label.split(' ').next().unwrap_or_default();
-            for table in m.target.members.iter().map(|m| &m.table) {
+            // PG leaves the result relations of subplans pruned when the plan starts out too.
+            let (mut scanned, mut removed) = (Vec::new(), false);
+            scans_below(node, &mut scanned, &mut removed);
+            let shown = m.target.members.iter().map(|m| &m.table).filter(|t| !removed || scanned.contains(&t.oid));
+            for table in shown {
                 members.push(format!("{verb} on {}", crate::explain::rel_display(table, self.opts.verbose)?));
             }
         }
@@ -996,11 +1060,17 @@ impl<'a> Builder<'a> {
         let at = props.iter().position(|p| p.key == "Filter").map_or(props.len(), |i| i + 1);
         props.splice(at..at, hash);
         props.extend(actual.iter().flat_map(|a| space_props(&a.scan, text)));
-        if let Some(used) = actual.filter(|_| self.opts.buffers).map(|a| a.buffers) {
+        // Without ANALYZE a node has used nothing: the text shows no line, the other formats zeros.
+        if self.opts.buffers {
+            let used = actual.map(|a| a.buffers).unwrap_or_default();
             if !text {
-                props.extend(buffer_props(used).into_iter().map(|(key, n)| int(key, n)));
-            } else if let Some(line) = buffer_line(used) {
-                props.push(Prop { key: "Buffers".to_string(), value: PropValue::Text(line) });
+                props.extend(buffer_entries(used, self.session.io_timing).into_iter().map(|(key, value)| {
+                    let Val::Num(n) = value else { return Prop { key, value: PropValue::Text(String::new()) } };
+                    Prop { key, value: PropValue::Number(n) }
+                }));
+            } else {
+                let lines = buffer_lines(used, self.session.io_timing);
+                props.extend(lines.map(|(key, v)| Prop { key: key.to_string(), value: PropValue::Text(v) }));
             }
         }
         props
@@ -1446,30 +1516,54 @@ fn text_node(out: &mut Vec<String>, t: &TNode, arrow: Option<usize>, opts: &Expl
 }
 
 /// The buffer counts of a node under their names (PG `show_buffer_usage`). Pages are written when a
-/// transaction commits, never dirtied by a plan node, and there are no local or temporary buffers.
-fn buffer_props(use_: IoCounts) -> [(&'static str, u64); 10] {
-    [
+/// transaction commits, never dirtied by a plan node, and nothing is spilled to temporary files. Local buffers are those of temporary tables.
+fn buffer_entries(use_: IoCounts, io_timing: bool) -> Vec<(String, Val)> {
+    let mut out: Vec<(String, Val)> = [
         ("Shared Hit Blocks", use_.hits),
         ("Shared Read Blocks", use_.reads),
         ("Shared Dirtied Blocks", 0),
         ("Shared Written Blocks", use_.writes),
-        ("Local Hit Blocks", 0),
-        ("Local Read Blocks", 0),
+        ("Local Hit Blocks", use_.local_hits),
+        ("Local Read Blocks", use_.local_reads),
         ("Local Dirtied Blocks", 0),
         ("Local Written Blocks", 0),
         ("Temp Read Blocks", 0),
         ("Temp Written Blocks", 0),
     ]
+    .into_iter()
+    .map(|(key, n)| (key.to_string(), vnum(n as f64, 0)))
+    .collect();
+    if io_timing {
+        for (of, read_ns, write_ns) in [("Shared", use_.read_ns, use_.write_ns), ("Local", 0, 0), ("Temp", 0, 0)] {
+            out.push((format!("{of} I/O Read Time"), vnum(read_ns as f64 / 1e6, 3)));
+            out.push((format!("{of} I/O Write Time"), vnum(write_ns as f64 / 1e6, 3)));
+        }
+    }
+    out
 }
 
-/// The `Buffers` line of the text format: what is not zero, `None` if all is.
-fn buffer_line(use_: IoCounts) -> Option<String> {
-    let parts: Vec<String> = [("hit", use_.hits), ("read", use_.reads), ("written", use_.writes)]
+/// The `Buffers` and `I/O Timings` lines of the text format, each only with what is not zero.
+fn buffer_lines(use_: IoCounts, io_timing: bool) -> impl Iterator<Item = (&'static str, String)> {
+    let pools: [(&str, &[(&str, u64)]); 2] = [
+        ("shared", &[("hit", use_.hits), ("read", use_.reads), ("written", use_.writes)]),
+        ("local", &[("hit", use_.local_hits), ("read", use_.local_reads)]),
+    ];
+    let shown: Vec<String> = pools
         .iter()
-        .filter(|(_, n)| *n > 0)
-        .map(|(name, n)| format!("{name}={n}"))
+        .filter_map(|(pool, counts)| {
+            let parts: Vec<String> =
+                counts.iter().filter(|(_, n)| *n > 0).map(|(name, n)| format!("{name}={n}")).collect();
+            (!parts.is_empty()).then(|| format!("{pool} {}", parts.join(" ")))
+        })
         .collect();
-    (!parts.is_empty()).then(|| format!("shared {}", parts.join(" ")))
+    let buffers = (!shown.is_empty()).then(|| ("Buffers", shown.join(", ")));
+    let times: Vec<String> = [("read", use_.read_ns), ("write", use_.write_ns)]
+        .iter()
+        .filter(|(_, ns)| io_timing && *ns > 0)
+        .map(|(name, ns)| format!("{name}={:.3}", *ns as f64 / 1e6))
+        .collect();
+    let timings = (!times.is_empty()).then(|| ("I/O Timings", format!("shared {}", times.join(" "))));
+    buffers.into_iter().chain(timings)
 }
 
 /// EXPLAIN ANALYZE: a scan with a `Filter` shows `Rows Removed by Filter` right after it (PG:
@@ -1534,6 +1628,7 @@ fn prop_text(v: &PropValue) -> String {
         PropValue::Text(s) => s.clone(),
         PropValue::List(items) => items.join(", "),
         PropValue::Int(i) => i.to_string(),
+        PropValue::Number(n) => n.clone(),
         PropValue::Bool(b) => b.to_string(),
         PropValue::Group(props) => props.iter().map(|p| format!("{}: {}", p.key, prop_text(&p.value))).collect::<Vec<_>>().join("  "),
     }
@@ -1544,6 +1639,7 @@ fn prop_val(v: &PropValue) -> Val {
         PropValue::Text(s) => Val::Str(s.clone()),
         PropValue::List(items) => Val::Arr(items.iter().map(|s| Val::Str(s.clone())).collect()),
         PropValue::Int(i) => Val::Num(i.to_string()),
+        PropValue::Number(n) => Val::Num(n.clone()),
         PropValue::Bool(b) => Val::Bool(*b),
         PropValue::Group(props) => Val::Obj(props.iter().map(|p| (p.key.clone(), prop_val(&p.value))).collect()),
     }
@@ -1778,6 +1874,15 @@ fn yaml_scalar(v: &Val) -> String {
 // Tests
 // ---------------------------------------------------------------------------------------------
 
+/// The tables that the scans under `node` read, and whether an `Append` there lost children when the plan started.
+fn scans_below(node: &PlanNode, tables: &mut Vec<pgarbor_common::Oid>, removed: &mut bool) {
+    tables.extend(crate::explain_names::scanned_table(node).map(|(table, _)| table.oid));
+    *removed |= matches!(&node.kind, NodeKind::Append(a) if a.removed > 0);
+    for child in node.children() {
+        scans_below(child, tables, removed);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1859,10 +1964,8 @@ mod tests {
     fn serialization_line_rounds_up_to_kilobytes() {
         let o = ExplainOptions { analyze: true, serialize: Some(ExplainSerialize::Text), ..opts(false) };
         let actual = ActualStats {
-            planning_buffers: Default::default(),
             nodes: Vec::new(),
             triggers: TriggerReport::default(),
-            planning_ms: 0.0,
             execution_ms: 0.0,
             serialization: Some(Serialization { bytes: 1025, time_ms: 0.0 }),
         };
@@ -1980,11 +2083,9 @@ mod tests {
     #[test]
     fn analyze_footer_times_need_summary() {
         let actual = ActualStats {
-            planning_buffers: Default::default(),
             serialization: None,
             triggers: TriggerReport::default(),
             nodes: vec![NodeActual { rows: 2.0, loops: 1, startup_ms: 0.0, total_ms: 0.0, removed_by_filter: None, scan: ScanCounters::default(), buffers: Default::default() }],
-            planning_ms: 0.1,
             execution_ms: 0.2,
         };
         let off = ExplainOptions { analyze: true, summary: false, timing: false, ..opts(false) };

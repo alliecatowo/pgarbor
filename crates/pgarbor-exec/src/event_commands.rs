@@ -541,7 +541,8 @@ fn extensibility(
                 let class = after.lookup_class(table.schema.as_deref(), &table.name)?;
                 list(class.map(|c| ObjectAddress::relation(class_oid(c))))
             }
-            ForeignDdl::DropMapping { .. } | ForeignDdl::Drop { .. } => Some(Vec::new()),
+            // IMPORT FOREIGN SCHEMA creates nothing: its handler is the only way to get tables.
+            ForeignDdl::DropMapping { .. } | ForeignDdl::Drop { .. } | ForeignDdl::ImportSchema { .. } => Some(Vec::new()),
         },
         E::CreateLanguage { .. } => made(ObjClass::Language),
         E::AlterLanguage { name, .. } => list(named(&ExtObjRef::Language(name.clone()))?),

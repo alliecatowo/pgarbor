@@ -790,6 +790,9 @@ pub enum FollowUp {
     /// in column `attnum` of `table`. The flags are "is dropped" per attribute, before and after.
     /// Once an attribute is dropped, stored values carry every attribute position.
     ConformComposite { table: Oid, attnum: i16, type_oid: Oid, old_dropped: Vec<bool>, new_dropped: Vec<bool> },
+    /// A table that stores no row of an altered composite type has an index whose key expressions make
+    /// them: write its indexes again, without checking them.
+    RebuildIndexes { table: Oid },
     /// Partitioning (amendment pgarbor-catalog-09): every row of `table` (and of its partitions,
     /// when partitioned) must satisfy `table`'s partition constraint as the catalog now describes it.
     /// Violation -> 23514 `updated partition constraint for default partition "t" would be

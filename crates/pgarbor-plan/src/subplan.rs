@@ -41,8 +41,11 @@
 //!   reference to two levels out must become a parameter of the nested sub-plan (its `args`), which the
 //!   enclosing walk then resolves in turn.
 //! * `pull_up_sublinks` does not convert anything (the contract allows it); see the function docs.
+use pgarbor_catalog::model::IndexMethod;
 use pgarbor_common::{PgError, Result};
-use pgarbor_sql::ir::{BoundExpr, ExprKind, FrameBound, OpRef, OuterRef, SubLink, SubLinkKind, SubPlanRef};
+use crate::semijoin::keeps_a_row;
+use pgarbor_types::keycodec::common_hash_type;
+use pgarbor_sql::ir::{BoundExpr, BoundQuery, DistinctSpec, QueryBody, ExprKind, FrameBound, OpRef, OuterRef, SubLink, SubLinkKind, SubPlanRef};
 use pgarbor_types::catalog_data::Volatility;
 use pgarbor_types::compare::{is_hashable, is_orderable};
 use pgarbor_types::{oids, TypeId};
@@ -253,6 +256,30 @@ fn plan_sublink(st: &mut PlannerState, mut sl: SubLink, ty: TypeId) -> Result<Bo
     Ok(BoundExpr::new(ExprKind::SubPlan(Box::new(sub)), ty))
 }
 
+/// The query of an `EXISTS` without what only says which rows it returns, when that does not change whether there
+/// is one (PG `simplify_EXISTS_query`): its target list is never computed, volatile functions in it included.
+fn without_output(query: &BoundQuery) -> Option<BoundQuery> {
+    let QueryBody::Select(select) = &query.body else { return None };
+    if select.has_aggs || select.has_windows || select.has_target_srfs || select.having.is_some() || select.group_by.sets.is_some() {
+        return None;
+    }
+    if query.offset.is_some() || !query.locking.is_empty() || query.limit.as_ref().is_some_and(|limit| !keeps_a_row(limit)) {
+        return None;
+    }
+    let mut query = query.clone();
+    query.output.clear();
+    query.order_by.clear();
+    query.limit = None;
+    query.limit_with_ties = false;
+    if let QueryBody::Select(select) = &mut query.body {
+        select.target_list.clear();
+        select.group_by.exprs.clear();
+        select.distinct = DistinctSpec::None;
+        select.windows.clear();
+    }
+    Some(query)
+}
+
 fn plan_one_sublink(st: &mut PlannerState, sl: SubLink, ty: TypeId) -> Result<BoundExpr> {
     let SubLink { kind, test, ops, eq_ops, subquery } = sl;
     // Nested planning: registers the sub-query's own level and plans its body (no setrefs).
@@ -268,7 +295,8 @@ fn plan_one_sublink(st: &mut PlannerState, sl: SubLink, ty: TypeId) -> Result<Bo
     if around.last() != Some(&st.cur_level) {
         st.level_stack.push(st.cur_level);
     }
-    let planned = planner::plan_query_share(&mut *st, &subquery, fraction);
+    let tested = (kind == SubLinkKind::Exists).then(|| without_output(&subquery)).flatten();
+    let planned = planner::plan_query_share(&mut *st, tested.as_ref().unwrap_or(&*subquery), fraction);
     st.level_stack = around;
     let mut root = planned?;
     let mut corr = Correlation::default();
@@ -285,10 +313,18 @@ fn plan_one_sublink(st: &mut PlannerState, sl: SubLink, ty: TypeId) -> Result<Bo
     }
     let n_params = corr.args.len() as u32;
     let is_initplan = n_params == 0;
-    let use_hash = kind == SubLinkKind::Any && is_initplan && hash_ok(st, test.as_deref(), &ops, &root)?;
+    // PG `build_subplan` hashes when no parameter comes from the level that owns the sub-plan; one from further out
+    // has the table built again when it changes.
+    let unrelated = corr.args.iter().all(|a| matches!(&a.kind, ExprKind::Column(c) if c.levels_up > 0));
+    let use_hash = kind == SubLinkKind::Any && unrelated && hash_ok(st, test.as_deref(), &ops, &root)?;
     // PG `build_subplan`: rows read again for every outer row are kept, unless the plan's top keeps them itself.
+    // A scan computes its target list itself in PostgreSQL: a projection over one computes anew over the kept rows.
+    let top = match &root.kind {
+        NodeKind::Project(p) if matches!(p.input.kind, NodeKind::FunctionScan(_) | NodeKind::CteScan(_) | NodeKind::WorkTableScan(_)) => &p.input.kind,
+        kind => kind,
+    };
     let kept = matches!(
-        root.kind,
+        top,
         NodeKind::Materialize(_) | NodeKind::FunctionScan(_) | NodeKind::CteScan(_) | NodeKind::WorkTableScan(_) | NodeKind::Sort(_)
     );
     if is_initplan && !use_hash && !kept && matches!(kind, SubLinkKind::Any | SubLinkKind::All) {
@@ -326,20 +362,24 @@ fn hash_ok(st: &PlannerState, test: Option<&BoundExpr>, ops: &[OpRef], root: &Pl
         Some(t) => t,
         None => return Ok(false),
     };
-    if ops.is_empty() || ops.iter().any(|o| o.name != "=") {
+    // Equal keys answer for an operator only if it is the equality of an operator class: any other is called.
+    let equality = |o: &OpRef| {
+        let member = |method: IndexMethod, strategy| !st.ctx.env.families_of(o.op, method.am_oid(), strategy).is_empty();
+        o.name == "=" && (member(IndexMethod::Btree, 3) || member(IndexMethod::Hash, 1))
+    };
+    if ops.is_empty() || !ops.iter().all(equality) {
         return Ok(false);
     }
     let lefts: Vec<&BoundExpr> = match &test.kind {
         ExprKind::Row(r) => r.args.iter().collect(),
         _ => vec![test],
     };
-    // The hash table keys one column (`eval_hashed_any`): a multi-column test needs per-row
-    // three-valued row comparison, so it is never hashed.
-    if lefts.len() != 1 || lefts.len() != ops.len() || lefts.len() != root.out.len() {
+    if lefts.len() != ops.len() || lefts.len() != root.out.len() {
         return Ok(false);
     }
     for (left, col) in lefts.iter().zip(root.out.iter()) {
-        if !hashes(st.ctx.env, left.ty, col.ty)? {
+        let across = left.ty != col.ty && common_hash_type(left.ty, col.ty).is_some();
+        if !across && !hashes(st.ctx.env, left.ty, col.ty)? {
             return Ok(false);
         }
     }
@@ -363,7 +403,7 @@ pub(crate) struct Correlation {
     /// Parameter values, in the owning level's terms (`Column{levels_up: k - 1}` for `Column{levels_up: k}`).
     pub(crate) args: Vec<BoundExpr>,
     /// Worst volatility of the body's expressions.
-    volatility: Volatility,
+    pub(crate) volatility: Volatility,
 }
 
 impl Default for Correlation {

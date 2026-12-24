@@ -51,7 +51,8 @@ pub(crate) fn problem(st: &mut PlannerState, lp: &LogicalPlan) -> Result<Option<
         security: 0,
         last_serial: 0,
         waiting: Default::default(),
-        limits: (8, 8),
+        shares: None,
+        limits: (st.ctx.options.from_collapse_limit, st.ctx.options.join_collapse_limit),
     };
     let mut ids = Vec::new();
     entries_of(lp, &mut ids);
@@ -118,7 +119,7 @@ impl Problem {
                 } else if kind == Kind::Inner {
                     visible.extend(others);
                 }
-                Ok((Tree::Join { kind, left: Box::new(left), right: Box::new(right), quals, id }, visible))
+                Ok((Tree::Join { kind, left: Box::new(left), right: Box::new(right), quals, id, list: j.from_list }, visible))
             }
             LogicalNode::Filter(f) => {
                 let LogicalFilter { input, quals } = f.as_ref();
@@ -142,10 +143,12 @@ impl Problem {
                     quals.retain(|q| !own.policies.iter().any(|p| p.qual == *q));
                     if let ScanSource::Table { table, .. } = &own.source {
                         let snap = st.ctx.env.snapshot();
-                        let columns = snap.relation(table.oid).map(|r| r.columns.as_slice()).unwrap_or_default();
-                        self.classes.not_null.extend(
-                            columns.iter().filter(|c| c.not_null && snap.not_null_proven(table.oid, c.attnum)).map(|c| (id, c.attnum)),
-                        );
+                        // The members of an inheritance tree need not have the constraints of their parent; partitions
+                        // have them.
+                        let rel = snap.relation(table.oid);
+                        if let Some(rel) = rel.filter(|r| r.partition_key.is_some() || !st.is_inherit_scan(lp.level, scan.rt_index)) {
+                            self.classes.not_null.extend(crate::planner::not_null_columns(snap, rel).map(|attnum| (id, attnum)));
+                        }
                     }
                 }
                 let entry = Entry {
@@ -360,7 +363,7 @@ impl Problem {
                             scan.quals.push(restriction);
                         }
                     }
-                    let (policies, all) = crate::planner::scan_conditions(st, scan)?;
+                    let (policies, all) = crate::planner::scan_conditions(st, plan.level, scan)?;
                     (scan.policies, scan.quals) = (policies, all);
                 }
             }

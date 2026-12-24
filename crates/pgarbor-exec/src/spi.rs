@@ -30,7 +30,6 @@ use pgarbor_sql::{BindContext, BindOutput, BindSession, RawStatement};
 use pgarbor_types::{Datum, TypeId};
 
 use crate::context::{ExecContext, ParameterRights};
-use crate::error::is_catalog_retry;
 use crate::execute::execute;
 use crate::result::ExecResult;
 
@@ -192,6 +191,9 @@ pub fn plan_options(cx: &ExecContext) -> PlanOptions {
         enable_distinct_reordering: on("enable_distinct_reordering"),
         enable_material: on("enable_material"),
         enable_memoize: on("enable_memoize"),
+        from_collapse_limit: g.get("from_collapse_limit").and_then(|v| v.parse().ok()).unwrap_or(standard.from_collapse_limit),
+        join_collapse_limit: g.get("join_collapse_limit").and_then(|v| v.parse().ok()).unwrap_or(standard.join_collapse_limit),
+        geqo_threshold: if on("geqo") { g.get("geqo_threshold").and_then(|v| v.parse().ok()).unwrap_or(standard.geqo_threshold) } else { usize::MAX },
         enable_partition_pruning: on("enable_partition_pruning"),
         enable_partitionwise_join: on("enable_partitionwise_join"),
         enable_partitionwise_aggregate: on("enable_partitionwise_aggregate"),
@@ -280,11 +282,16 @@ pub(crate) fn in_own_snapshot<T>(
                 return Err(e);
             }
         };
-        let notices = cx.se.notices.borrow().len();
-        let caller_point = cx.txn.mark_restart_point();
-        let out = statement(cx);
-        let restartable = cx.txn.may_restart_statement();
-        cx.txn.set_restart_point(caller_point);
+        // Run again here, the statement is handed the sequence values and locks it took the first time.
+        // Where rows have left the query around it, only this statement can be run again.
+        let left = cx.txn.set_output_left(false);
+        let writes = cx.txn.writes_so_far();
+        let attempted = crate::restart::attempt(cx, |cx| left || cx.txn.writes_so_far() == writes, &mut statement);
+        cx.txn.set_output_left(left);
+        let (out, again) = match attempted {
+            Ok(attempted) => attempted,
+            Err(e) => (Err(e), false),
+        };
         cx.stmt.catalog_behind = behind;
         let popped = outer.map_or(Ok(()), |o| cx.txn.pop_statement_snapshot(o));
         let out = out.and_then(|value| popped.map(|()| value));
@@ -297,9 +304,8 @@ pub(crate) fn in_own_snapshot<T>(
             *cx.stmt.partitions.borrow_mut() = crate::partition::PartCache::default();
         }
         match out {
-            Err(e) if crate::error::is_catalog_retry(&e) && restartable => {
+            Err(e) if again => {
                 cx.check_interrupts()?;
-                cx.se.notices.borrow_mut().truncate(notices);
                 retry = Some(e);
             }
             out => return out,
@@ -370,21 +376,18 @@ pub fn execute_bound(
 }
 
 /// Run one statement of a procedure or DO block. Once that has ended a transaction it cannot start again as a whole
-/// when another session has changed the catalog, so this statement does, if it has not written anything.
+/// when another session has changed the catalog, so this statement does, undone first.
 pub(crate) fn run_current<T>(cx: &mut ExecContext, run: &mut dyn FnMut(&mut ExecContext) -> Result<T>) -> Result<T> {
     loop {
-        let notices = cx.se.notices.borrow().len();
-        let caller_point = cx.txn.mark_restart_point();
-        let result = run(cx);
-        let restartable = cx.txn.may_restart_statement();
-        cx.txn.set_restart_point(caller_point);
-        match result {
-            Err(e) if is_catalog_retry(&e) && cx.stmt.ended_transaction && restartable => {
+        if !cx.stmt.ended_transaction {
+            return run(cx);
+        }
+        match crate::restart::attempt(cx, |_| true, &mut *run)? {
+            (_, true) => {
                 cx.txn.check_interrupts()?;
-                cx.se.notices.borrow_mut().truncate(notices);
                 crate::concurrent_index::refresh(cx)?;
             }
-            result => return result,
+            (result, false) => return result,
         }
     }
 }
@@ -471,6 +474,14 @@ pub fn merged_types(declared: &[TypeId], bound: &[TypeId]) -> Vec<TypeId> {
         }
     }
     out
+}
+
+/// Give every `$n` of `stmt` up to `len` a value. EXPLAIN is left with those it was handed: only GENERIC_PLAN
+/// has parameters without a value, and a NULL in their place would be planned as that constant.
+pub fn pad_params(stmt: &BoundStatement, values: &mut Vec<Datum>, len: usize) {
+    if values.len() < len && !matches!(stmt, BoundStatement::Explain(_)) {
+        values.resize(len, Datum::Null);
+    }
 }
 
 /// Transaction-control statements are not executed here; `None` for anything else.

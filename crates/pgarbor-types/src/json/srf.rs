@@ -421,7 +421,7 @@ fn each_set(d: &Datum, src: Src, as_text: bool, name: &str) -> Result<SetIter> {
     let mut rows = Vec::with_capacity(members.len());
     for (key, value) in members {
         let v = value_datum(&value, src, as_text)?;
-        rows.push(Datum::Record(vec![Datum::Text(key), v]));
+        rows.push(Datum::record(vec![Datum::Text(key), v]));
     }
     into_set(rows)
 }
@@ -578,23 +578,23 @@ fn target_fields(
     Ok(own.into_iter().map(field).collect())
 }
 
-fn record_of(base: Option<&Datum>) -> Option<&[Datum]> {
-    match base {
-        Some(Datum::Record(v)) => Some(v.as_slice()),
-        _ => None,
-    }
-}
-
-/// `populate_record_worker` for one object: a row of field values in attribute order.
+/// `populate_record_worker` for one object: a row of type `ty` with a value for each of `fields`.
 fn populate_row(
     ctx: &FuncCtx,
+    ty: TypeId,
     fields: &[CompositeField],
-    base: Option<&[Datum]>,
+    base: Option<&Datum>,
     obj: &[(String, Node<'_>)],
-) -> Result<Vec<Datum>> {
-    if let Some(b) = base {
+) -> Result<crate::datum::Record> {
+    let base = match base {
+        Some(Datum::Record(base)) => {
+            Some(crate::record_version::readable(ctx.env, ctx.io.composite_mismatch, ty.oid, base)?)
+        }
+        _ => None,
+    };
+    if let Some(b) = &base {
         if obj.is_empty() {
-            return Ok(b.to_vec());
+            return Ok(b.clone().into_owned());
         }
     }
     let mut out = Vec::with_capacity(fields.len());
@@ -603,14 +603,14 @@ fn populate_row(
             out.push(Datum::Null);
             continue;
         }
-        let bval = base.and_then(|b| b.get(i));
+        let bval = base.as_ref().and_then(|b| b.get(i));
         let found = obj.iter().rev().find(|(k, _)| k.as_str() == f.name.as_str()).map(|(_, v)| v);
         match found {
             Some(node) => out.push(populate_field(ctx, f.type_id, node, bval, Some(f.name.as_str()), false)?),
             None => out.push(bval.cloned().unwrap_or(Datum::Null)),
         }
     }
-    Ok(out)
+    Ok(crate::record_version::stamped(ctx.env, ty.oid, out))
 }
 
 fn is_json_type(oid: Oid) -> bool {
@@ -657,7 +657,7 @@ fn populate_field(
         if let Some(fields) = env.composite_fields(base_oid) {
             return match node {
                 Node::Object { members, .. } => {
-                    Ok(Datum::Record(populate_row(ctx, &fields, record_of(base), members)?))
+                    Ok(Datum::Record(populate_row(ctx, TypeId::of(base_oid), &fields, base, members)?))
                 }
                 Node::Array { .. } => Err(bad_arg("cannot call populate_composite on an array")),
                 _ => Err(bad_arg("cannot call populate_composite on a scalar")),
@@ -817,7 +817,7 @@ fn populate_one(
     let text = source_text(json, src)?;
     match parse_root(&text)? {
         Node::Object { members, .. } => {
-            Ok(Datum::Record(populate_row(ctx, &fields, record_of(base), &members)?))
+            Ok(Datum::Record(populate_row(ctx, row_ty, &fields, base, &members)?))
         }
         Node::Array { .. } => Err(bad_arg("cannot call populate_composite on an array")),
         _ => Err(bad_arg("cannot call populate_composite on a scalar")),
@@ -857,7 +857,7 @@ fn populate_recordset_one(
     for item in &items {
         match item {
             Node::Object { members, .. } => {
-                rows.push(Datum::Record(populate_row(ctx, &fields, record_of(base), members)?))
+                rows.push(Datum::Record(populate_row(ctx, row_ty, &fields, base, members)?))
             }
             _ => return Err(bad_arg(format!("argument of {name} must be an array of objects"))),
         }

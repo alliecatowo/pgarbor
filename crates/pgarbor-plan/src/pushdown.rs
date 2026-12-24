@@ -37,7 +37,7 @@
 //! The helper predicates below are used by `index`, `join` and `subplan` as well.
 use pgarbor_types::cast::{CastPlan, CastStep};
 use pgarbor_types::catalog_data::builtin_proc;
-use pgarbor_common::{Oid, Result};
+use pgarbor_common::{Oid, Result, FIRST_NORMAL_OID};
 use pgarbor_sql::ir::{BoolOp, BoolTestKind, BoundExpr, ColumnRef, ExprKind, OpExpr, OpRef};
 use pgarbor_types::{Datum, TypeId};
 
@@ -91,8 +91,14 @@ pub fn push_down_quals(
     let mut sources = conj.clone();
     collect_implied_sources(&plan, false, &mut sources);
     let derived = derive_constant_quals(st, &sources)?;
-    conj.extend(derived);
-    drop_implied_equalities(&mut conj);
+    // Over one table the contradiction is all that is left to test. Above more, and above a table with partitions or
+    // children, the conditions stay: pruning leaves those out unplanned.
+    if matches!(&plan.node, LogicalNode::Scan(s) if !st.is_inherit_scan(plan.level, s.rt_index)) && derived.iter().any(BoundExpr::is_false_const) {
+        conj = derived;
+    } else {
+        conj.extend(derived);
+        drop_implied_equalities(st.ctx.env, &mut conj);
+    }
 
     // Constant quals (and quals referencing relations outside this tree) stay at the top.
     let mut top: Vec<BoundExpr> = Vec::new();
@@ -120,7 +126,7 @@ pub fn push_down_quals(
 
 /// Derive implied constant quals from equalities (module docs); returns the extra quals only.
 pub fn derive_constant_quals(st: &mut PlannerState, quals: &[BoundExpr]) -> Result<Vec<BoundExpr>> {
-    let _ = &*st;
+    let env = st.ctx.env;
     let mut flat: Vec<&BoundExpr> = Vec::new();
     for q in quals {
         flatten_and(q, &mut flat);
@@ -140,7 +146,8 @@ pub fn derive_constant_quals(st: &mut PlannerState, quals: &[BoundExpr]) -> Resu
         }
         let a = &o.args[0];
         let b = &o.args[1];
-        if a.ty.oid != b.ty.oid {
+        // Operands of two types are linked only by an equality that a user added to a btree family.
+        if a.ty.oid != b.ty.oid && added_equality_family(env, o.op.op).is_none() {
             continue;
         }
         match (plain_column(a), plain_column(b)) {
@@ -169,6 +176,18 @@ pub fn derive_constant_quals(st: &mut PlannerState, quals: &[BoundExpr]) -> Resu
         roots.push(find(&mut parent, i));
     }
 
+    // Two constants of one class that are not equal leave no row (PG derives `constant = constant` from the class).
+    for (i, (ak, a, op)) in binds.iter().enumerate() {
+        for (bk, b, _) in &binds[..i] {
+            if roots[*ak] == roots[*bk] && a.ty.oid == b.ty.oid && a != b {
+                let equal = crate::simplify::simplify_expr(st, make_eq(op.clone(), a.clone(), b.clone()))?;
+                if matches!(equal.kind, ExprKind::Const(Datum::Bool(false))) {
+                    return Ok(vec![equal]);
+                }
+            }
+        }
+    }
+
     // Every member of a class that holds a constant gets `member = constant`.
     let mut out: Vec<BoundExpr> = Vec::new();
     for (bk, cexpr, op) in binds.iter() {
@@ -178,7 +197,13 @@ pub fn derive_constant_quals(st: &mut PlannerState, quals: &[BoundExpr]) -> Resu
                 continue;
             }
             let col = BoundExpr::column(0, key.col.rt_index, key.col.attnum, key.ty);
-            let cand = make_eq(op.clone(), col, cexpr.clone());
+            let cand = if keys.get(*bk).is_some_and(|bound| bound.ty.oid == key.ty.oid) {
+                make_eq(op.clone(), col, cexpr.clone())
+            } else {
+                // PG `select_equality_operator`: the family's equality for the two types, if it has one.
+                let Some(cand) = family_equality(env, op.op, col, cexpr.clone()) else { continue };
+                cand
+            };
             if flat.iter().any(|&q| is_same_eq(q, &cand))
                 || out.iter().any(|q| is_same_eq(q, &cand))
             {
@@ -190,9 +215,24 @@ pub fn derive_constant_quals(st: &mut PlannerState, quals: &[BoundExpr]) -> Resu
     Ok(out)
 }
 
+/// The btree family that has `op` as an equality, if a user added `op` to it.
+fn added_equality_family(env: &CatalogEnv, op: Oid) -> Option<Oid> {
+    let btree = pgarbor_catalog::model::IndexMethod::Btree.am_oid();
+    (op >= FIRST_NORMAL_OID).then(|| env.families_of(op, btree, 3).first().copied()).flatten()
+}
+
+/// `left = right` by the equality that the btree family of the equality `like` has for their types.
+fn family_equality(env: &CatalogEnv, like: Oid, left: BoundExpr, right: BoundExpr) -> Option<BoundExpr> {
+    let btree = pgarbor_catalog::model::IndexMethod::Btree.am_oid();
+    let family = *env.families_of(like, btree, 3).first()?;
+    let types = (left.ty.oid, right.ty.oid);
+    let member = env.family_operators(family).into_iter().find(|m| m.purpose == b's' && m.strategy == 3 && (m.lefttype, m.righttype) == types)?;
+    crate::joins::classes::operation(env, member.operator, 0, left, right)
+}
+
 /// Remove `a = b` among conjuncts that already compare `a` and `b` with the same constant, which leaves nothing for
 /// it to decide (PG generates no join clause from an equivalence class that holds a constant).
-fn drop_implied_equalities(conj: &mut Vec<BoundExpr>) {
+fn drop_implied_equalities(env: &CatalogEnv, conj: &mut Vec<BoundExpr>) {
     let equality = |q: &BoundExpr| match &q.kind {
         ExprKind::Op(o) if o.op.name == "=" && o.op.strict && o.op.collation == 0 && o.args.len() == 2 => {
             Some((o.args[0].clone(), o.args[1].clone(), o.op.clone()))
@@ -203,13 +243,23 @@ fn drop_implied_equalities(conj: &mut Vec<BoundExpr>) {
         .iter()
         .map(|q| {
             let Some((a, b, op)) = equality(q) else { return false };
-            if a.ty.oid != b.ty.oid || plain_column(&a).is_none() || plain_column(&b).is_none() {
+            if plain_column(&a).is_none() || plain_column(&b).is_none() {
                 return false;
             }
+            if a.ty.oid != b.ty.oid && added_equality_family(env, op.op).is_none() {
+                return false;
+            }
+            let compared = |column: &BoundExpr, value: &BoundExpr| {
+                conj.iter().filter_map(equality).any(|(left, right, _)| left == *column && right == *value)
+            };
             conj.iter().filter_map(equality).any(|(left, value, _)| {
                 left == a && is_nonnull_const(&value) && {
-                    let other = make_eq(op.clone(), b.clone(), value);
-                    conj.iter().any(|q| is_same_eq(q, &other))
+                    if a.ty.oid == b.ty.oid && value.ty.oid == b.ty.oid {
+                        let other = make_eq(op.clone(), b.clone(), value);
+                        conj.iter().any(|q| is_same_eq(q, &other))
+                    } else {
+                        compared(&b, &value)
+                    }
                 }
             })
         })
@@ -305,8 +355,8 @@ fn null_rejected(st: &PlannerState, level: u32, ctx: &[BoundExpr], rels: &[u32])
 }
 
 /// Reduce outer joins that are null-rejected by a qual applied above them (module docs). `ctx` holds
-/// the quals that filter every row of `plan` (WHERE conjuncts, quals of enclosing inner joins and of
-/// enclosing filters). Top-down: a join reduced to INNER contributes its own quals to its children.
+/// the quals that a row of `plan` must pass to count (WHERE conjuncts, quals of enclosing filters and
+/// of enclosing joins of which `plan` is not a preserved side). Top-down.
 pub(crate) fn reduce_outer_joins(st: &PlannerState, plan: &mut LogicalPlan, ctx: &mut Vec<BoundExpr>) {
     match &mut plan.node {
         LogicalNode::Filter(f) => {
@@ -329,19 +379,23 @@ pub(crate) fn reduce_outer_joins(st: &PlannerState, plan: &mut LogicalPlan, ctx:
                 },
                 other => other,
             };
-            // The condition of a join also rejects rows of a side that the join does not keep (PG
-            // `reduce_outer_joins_pass2` passes its strict relations down there).
+            // The join's own condition filters the rows of an inner side as a WHERE does. A side that is
+            // only matched against the condition loses nothing but partners, so it holds for that side too.
+            // A side whose every row is kept is not filtered by it.
+            let (for_left, for_right) = match j.join_type {
+                JoinType::Inner | JoinType::Semi => (true, true),
+                JoinType::Left | JoinType::Anti => (false, true),
+                JoinType::Right => (true, false),
+                JoinType::Full => (false, false),
+            };
             let mark = ctx.len();
-            if matches!(j.join_type, JoinType::Inner | JoinType::Right) {
-                ctx.extend(j.quals.iter().cloned());
+            for (child, own) in [(&mut j.left, for_left), (&mut j.right, for_right)] {
+                if own {
+                    ctx.extend(j.quals.iter().cloned());
+                }
+                reduce_outer_joins(st, child, ctx);
+                ctx.truncate(mark);
             }
-            reduce_outer_joins(st, &mut j.left, ctx);
-            ctx.truncate(mark);
-            if matches!(j.join_type, JoinType::Inner | JoinType::Left) {
-                ctx.extend(j.quals.iter().cloned());
-            }
-            reduce_outer_joins(st, &mut j.right, ctx);
-            ctx.truncate(mark);
         }
         // Leaves and every other node are boundaries: sub-plans are separate query levels.
         _ => {}
@@ -425,6 +479,7 @@ fn distribute_join(j: LogicalJoin, quals: Vec<BoundExpr>) -> Result<(LogicalJoin
         quals: own,
         lateral,
         above,
+        from_list,
     } = j;
     let lrels = left.rels.clone();
     let rrels = right.rels.clone();
@@ -490,6 +545,7 @@ fn distribute_join(j: LogicalJoin, quals: Vec<BoundExpr>) -> Result<(LogicalJoin
             quals: keep,
             lateral,
             above,
+            from_list,
         },
         residual,
     ))
@@ -736,6 +792,7 @@ mod tests {
                 quals,
                 lateral: false,
                 above: None,
+                from_list: None,
             })),
             vars,
             out,

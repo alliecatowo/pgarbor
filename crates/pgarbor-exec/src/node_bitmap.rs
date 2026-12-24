@@ -167,18 +167,30 @@ impl RowSource for BitmapSource {
         let out = match &mut self.out {
             Some(out) => out,
             None => {
+                let index = match &self.kind {
+                    Producer::Index { td, index, .. } => crate::stat_counts::reads(ex, td.indexes[*index].oid),
+                    _ => None,
+                };
+                let pages = crate::stat_counts::mark_pages();
                 let spans = self.kind.compute(ex)?.spans().to_vec();
+                let td = match &self.kind {
+                    Producer::Index { td, .. } => Some(&**td),
+                    _ => None,
+                };
+                pages.count(&index, td);
                 match &self.kind {
                     Producer::Range(source) => self.searches = source.searches(),
                     Producer::Index { .. } => self.searches += 1,
                     Producer::And(_) | Producer::Or(_) => {}
                 }
-                self.found += match &self.kind {
+                // A span of a lossy index can be open-ended, so the count stops at the largest number.
+                let found = match &self.kind {
                     Producer::Index { td, index, .. } if td.indexes[*index].method == IndexMethod::Brin => {
                         brin::found_rows(ex, td, &td.indexes[*index], &spans)?
                     }
-                    _ => spans.iter().map(|s| (s.hi - s.lo).saturating_add(1)).sum::<u64>(),
+                    _ => spans.iter().fold(0u64, |n, s| n.saturating_add((s.hi - s.lo).saturating_add(1))),
                 };
+                self.found = self.found.saturating_add(found);
                 self.out.insert(spans.into_iter())
             }
         };
@@ -300,7 +312,10 @@ impl BitmapHeapSource {
             ex.tick(&mut self.counter)?;
             if let Some(placed) = &mut self.placed {
                 let Some((rowid, recheck)) = placed.next() else { return Ok(None) };
-                let Some((version, row)) = get_row_for_query(ex, &self.td, rowid)? else { continue };
+                let pages = crate::stat_counts::mark_pages();
+                let found = get_row_for_query(ex, &self.td, rowid)?;
+                pages.count(&self.reads, Some(&self.td));
+                let Some((version, row)) = found else { continue };
                 crate::stat_counts::add(&self.reads, |c| &c.fetched);
                 return Ok(Some((rowid, version, row, recheck)));
             }
@@ -311,7 +326,10 @@ impl BitmapHeapSource {
                     *self.current.insert(recheck)
                 }
             };
-            match self.cursor.next_version(ex, &self.td, self.needed.as_deref())? {
+            let pages = crate::stat_counts::mark_pages();
+            let next = self.cursor.next_version(ex, &self.td, self.needed.as_deref())?;
+            pages.count(&self.reads, Some(&self.td));
+            match next {
                 Some((rowid, version, row)) => {
                     crate::stat_counts::add(&self.reads, |c| &c.fetched);
                     return Ok(Some((rowid, version, row, recheck)));

@@ -59,7 +59,7 @@ use pgarbor_sql::ir::{
     ArrayExpr, BoolOp, BoolTestKind, BoundExpr, CastExpr, CoercionForm, ColumnRef, ExprKind, OpExpr, OpRef, RowCompare, RowCompareKind, ScalarArrayOp, BoolExpr, CaseArm, CaseExpr,
     SubLinkKind,
 };
-use pgarbor_types::cast::{plan_cast, CastPlan};
+use pgarbor_types::cast::{find_cast, plan_cast, CastPathway, CastPlan, CastStep};
 use pgarbor_types::catalog_data::{builtin_proc, operators_named, CastContext, Volatility};
 use pgarbor_types::array::subscript::construct;
 use pgarbor_types::registry::{array_type_of, element_type_of};
@@ -197,11 +197,52 @@ fn key_cmp(env: &CatalogEnv, q: &QualInfo, key: &IndexKey, column_collation: Opt
     // (which ignores trailing spaces), so a text-like key only takes the operators of its own class.
     let text_like = |oid: Oid| matches!(oid, oids::TEXT | oids::VARCHAR | oids::BPCHAR);
     let input = builtin_opclass(key.opclass).map(|c| c.input_type)?;
+    if q.cmp.is_none() {
+        return added_member_cmp(env, q, key.opclass);
+    }
     if text_like(input) && text_like(q.operand) && q.operand != input {
         return None;
     }
     let range = matches!(q.cmp?, Cmp::Lt | Cmp::Le | Cmp::Gt | Cmp::Ge);
     q.cmp.filter(|_| !range || q.pattern_op == PATTERN_OPCLASSES.contains(&key.opclass))
+}
+
+/// [`key_cmp`] for an operator that a user added to the family of a builtin class, between the class's input type and
+/// another. The key encoding serves it only if the comparison the family has for the two types is the class's own: the
+/// same internal function, which reads the value as one of the input type. The operator's function has to be that of
+/// the class's operator of the same strategy, since the rows the index finds are not tested with it again.
+fn added_member_cmp(env: &CatalogEnv, q: &QualInfo, opclass: Oid) -> Option<Cmp> {
+    let op = if q.commuted { env.operator_info(q.op)?.commutator } else { q.op };
+    let input = index_am::opclass_input_type(env, opclass)?;
+    let family = index_am::opclass_family(env, opclass)?;
+    let member = env
+        .family_operators(family)
+        .into_iter()
+        .find(|m| m.operator == op && m.purpose == b's' && m.lefttype == input && m.righttype != input)?;
+    let procs = env.family_procs(family);
+    let compare = |right: Oid| procs.iter().find(|p| p.procnum == 1 && p.lefttype == input && p.righttype == right);
+    let symbol = |right: Oid| env.internal_symbol(compare(right)?.proc);
+    // The value has to be one of the input type already: a cast between the two that calls nothing says so.
+    let same_values = matches!(find_cast(env, member.righttype, input, CastContext::Explicit), Ok(Some(CastPathway::Relabel)));
+    if !same_values || symbol(member.righttype)? != symbol(input)? {
+        return None;
+    }
+    let own = env
+        .family_operators(family)
+        .into_iter()
+        .find(|m| m.purpose == b's' && m.lefttype == input && m.righttype == input && m.strategy == member.strategy)?;
+    let tested = |op: Oid| env.internal_symbol(env.operator_info(op)?.proc).map(str::to_owned);
+    if tested(member.operator)? != tested(own.operator)? {
+        return None;
+    }
+    match member.strategy {
+        1 => Some(Cmp::Lt),
+        2 => Some(Cmp::Le),
+        3 => Some(Cmp::Eq),
+        4 => Some(Cmp::Ge),
+        5 => Some(Cmp::Gt),
+        _ => None,
+    }
 }
 
 /// [`key_cmp`] for a user operator class: the strategy its family gives the operator, over the input
@@ -874,6 +915,14 @@ enum Test {
 /// What `q`, which compares as `cmp` in the operator class of `key`, means for the range; `None` when its value
 /// cannot be compared with the entries.
 fn range_test(env: &CatalogEnv, cmp: Cmp, q: &QualInfo, key: &IndexKey) -> Option<Test> {
+    // The value of a member that a user added is read as the key's type (`added_member_cmp`).
+    let added = (q.cmp.is_none() && builtin_opclass(key.opclass).is_some()).then(|| {
+        let mut read = q.clone();
+        let steps = vec![CastStep::Relabel];
+        read.value = cast_node(&q.value, CastPlan { from: q.value.ty, to: q.key_ty, context: CastContext::Explicit, steps });
+        read
+    });
+    let q = added.as_ref().unwrap_or(q);
     let end = |inclusive| range_value(env, q).map(|value| RangeEnd { value, inclusive });
     Some(match cmp {
         Cmp::Eq => Test::Equal(KeyEq::Value(coerce_value(env, &q.value, q.key_ty).or_else(|| narrowed(env, &q.value, q.key_ty))?)),

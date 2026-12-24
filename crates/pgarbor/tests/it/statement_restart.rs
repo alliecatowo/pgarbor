@@ -1,5 +1,5 @@
-//! A statement that has written does not start again when the catalog changes under it: each statement
-//! applies once, as in PostgreSQL.
+//! A statement that is run again because the catalog changed under it has written nothing the first time:
+//! each statement applies once, as in PostgreSQL.
 use std::time::{Duration, Instant};
 
 use crate::support::*;

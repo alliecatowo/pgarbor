@@ -125,7 +125,7 @@ use crate::agg::key_expr;
 use crate::explain_scan::{mark_shown, only_reads, over_input, terms_level, Term, over_row};
 use crate::plan::{AggSplit, MergePlanActionKind,
     AggCall, AggStrategy, AggregateNode, AppendNode, CteBodyPlan, ConflictPlanAction, DistinctStrategy, FrameSpec,
-    HashJoinNode, IndexScan, JoinType, MergeJoinNode, ModifyOp, NodeKind, Plan, PlanNode, ProjectNode, Prop, PropValue, ScanDirection, SeqScan,
+    HashJoinNode, IndexScan, InsertSpec, JoinType, MergeJoinNode, ModifyOp, NodeKind, Plan, PlanNode, ProjectNode, Prop, PropValue, ScanDirection, SeqScan,
     FunctionItem, FunctionScan, SetOpCmd, ShownProject, SortKeySpec, TableRef, WindowAggNode,
 };
 
@@ -958,7 +958,12 @@ fn multi_relation(st: &PlannerState<'_>) -> bool {
     // PostgreSQL reads a VALUES list in FROM as a sub-query, so its range table has an entry for each of the two.
     st.range_names.iter().flatten().map(|(alias, _)| 1 + usize::from(alias == "*VALUES*")).sum::<usize>() > 1
         || !st.inherit_scans.is_empty()
+        || st.scratch.contains_key(INSERTS_ROWS)
 }
+
+/// Set in `PlannerState::scratch` for an INSERT of a list of rows: PostgreSQL's range table has the list beside the
+/// table written, and `range_names` has neither.
+const INSERTS_ROWS: &str = "explain.inserts_rows";
 
 /// Every expression a node owns (not its children's), used to find the sub-plans it references.
 fn owned_subplan_refs(node: &PlanNode) -> Vec<SubPlanRef> {
@@ -1123,6 +1128,8 @@ struct Pending {
     scans: Vec<HiddenScan>,
     /// The node is the target list of a sub-select that is part of the query around it. The nodes there compute it.
     merged: bool,
+    /// `output` is the target list of the input of an UPDATE or DELETE.
+    row_change: bool,
 }
 
 /// A sub-select's scan that is not shown: its columns `vars` have the values `exprs`, terms of the level `within`.
@@ -1138,6 +1145,9 @@ struct HiddenScan {
 /// Annotate the whole plan: the root, the sub-plans it references, every CTE body, and any sub-plan no
 /// node references. Each sub-plan is annotated once, with the parameter values of its first reference.
 fn annotate_all(st: &mut PlannerState<'_>, root: &mut PlanNode) -> Result<()> {
+    if matches!(&root.kind, NodeKind::ModifyTable(m) if m.op == ModifyOp::Insert && matches!(m.input.kind, NodeKind::ValuesScan(_))) {
+        st.scratch.insert(INSERTS_ROWS, 1);
+    }
     let n = st.subplans.len();
     let mut visited = vec![false; n];
     let mut outer: Vec<Vec<String>> = Vec::new();
@@ -1446,7 +1456,10 @@ pub(crate) fn drops_junk(node: &PlanNode) -> bool {
 
 /// The output of the scan under a DELETE or UPDATE, as PostgreSQL's target list has it: a DELETE reads back the
 /// row by its row identity alone; an UPDATE computes the new values of the columns it sets, then the row identity.
-fn dml_scan_output(op: ModifyOp, slot: Option<u32>, assigns: &[(i16, BoundExpr)], child: &PlanNode) -> Option<(Vec<BoundExpr>, u32)> {
+fn dml_scan_output(op: ModifyOp, slot: Option<u32>, assigns: &[(i16, BoundExpr)], insert: Option<&InsertSpec>, child: &PlanNode) -> Option<(Vec<BoundExpr>, u32)> {
+    if matches!(op, ModifyOp::Insert) {
+        return insert.and_then(|spec| insert_output(spec, child));
+    }
     if !is_plain_scan(child) {
         return None;
     }
@@ -1464,11 +1477,47 @@ fn dml_scan_output(op: ModifyOp, slot: Option<u32>, assigns: &[(i16, BoundExpr)]
     Some((exprs, terms_level(child)))
 }
 
+/// The output of the input of an INSERT, as PostgreSQL's target list has it: every column of the table in order, the
+/// values the statement supplies and the defaults of the others (`NULL` for a column with none).
+fn insert_output(ins: &InsertSpec, child: &PlanNode) -> Option<(Vec<BoundExpr>, u32)> {
+    if !ins.generated.is_empty() || !ins.supplied_checks.is_empty() {
+        return None;
+    }
+    let last = ins.columns.iter().chain(ins.defaults.iter().map(|(attnum, _)| attnum)).copied().max()?;
+    // The values the input gives: a single row is a `Result` with them as expressions, a list of rows is a VALUES scan
+    // whose columns are `"*VALUES*".columnN`.
+    let value = |pos: usize| -> Option<BoundExpr> {
+        match &child.kind {
+            NodeKind::Result(single) => single.exprs.get(pos).cloned(),
+            NodeKind::ValuesScan(_) => Some(BoundExpr::column(0, 0, i16::try_from(pos + 1).ok()?, child.out.get(pos)?.ty)),
+            _ => None,
+        }
+    };
+    let mut exprs = Vec::new();
+    for attnum in 1..=last {
+        if let Some((_, value)) = ins.defaults.iter().find(|(a, _)| *a == attnum) {
+            exprs.push(value.clone());
+        } else if let Some(pos) = ins.columns.iter().position(|a| *a == attnum) {
+            exprs.push(value(pos)?);
+        }
+    }
+    Some((exprs, terms_level(child)))
+}
+
+/// The columns of `scan` that `exprs` read, in the order of the table. The executor reads the whole row and decides
+/// what it needs from it later, so this only shows in EXPLAIN.
+fn read_by(exprs: &[BoundExpr], scan: &PlanNode) -> Vec<BoundExpr> {
+    let read = |var: &&BoundExpr| exprs.iter().any(|e| e.any(&mut |x| x == *var));
+    scan.vars.iter().filter(read).cloned().collect()
+}
+
 /// A table scan, possibly under filters: its output is the table row.
 fn is_plain_scan(node: &PlanNode) -> bool {
     match &node.kind {
         NodeKind::SeqScan(_) | NodeKind::IndexScan(_) | NodeKind::BitmapHeapScan(_) => true,
         NodeKind::Filter(f) => is_plain_scan(&f.input),
+        // A scan cut down to the columns the statement reads (narrow.rs) is the table row still: its projection only picks.
+        NodeKind::Project(p) => p.scan.is_none() && p.exprs.iter().all(|e| p.input.vars.contains(e)) && is_plain_scan(&p.input),
         _ => false,
     }
 }
@@ -1489,9 +1538,10 @@ fn ann_shown(
         _ => None,
     };
     let dml = match &node.kind {
-        NodeKind::ModifyTable(m) => Some((m.op, m.rowid_slot, m.update.as_ref().map(|u| u.assignments.clone()).unwrap_or_default())),
+        NodeKind::ModifyTable(m) => Some((m.op, m.rowid_slot, m.update.as_ref().map(|u| u.assignments.clone()).unwrap_or_default(), m.insert.clone())),
         _ => None,
     };
+    let gate = matches!(&node.kind, NodeKind::Filter(f) if f.gate);
     let mut under: Vec<Known> = Vec::new();
     let mut input = Given::default();
     for (i, child) in node.children_mut().into_iter().enumerate() {
@@ -1503,7 +1553,12 @@ fn ann_shown(
         }
         let mut child_pend = Pending::default();
         if i == 0 {
-            child_pend.output = dml.as_ref().and_then(|(op, slot, assigns)| dml_scan_output(*op, *slot, assigns, child));
+            child_pend.output = dml.as_ref().and_then(|(op, slot, assigns, insert)| dml_scan_output(*op, *slot, assigns, insert.as_ref(), child));
+            child_pend.row_change = matches!(dml, Some((ModifyOp::Update | ModifyOp::Delete, ..))) && child_pend.output.is_some();
+            // PG's gating `Result` computes that target list, and the scan below it returns the columns it reads.
+            if gate && pend.row_change && is_plain_scan(child) {
+                child_pend.output = pend.output.as_ref().map(|(exprs, _)| (read_by(exprs, child), terms_level(child)));
+            }
         }
         let given = ann(st, child, child_pend, outer, visited);
         if params.is_some() {

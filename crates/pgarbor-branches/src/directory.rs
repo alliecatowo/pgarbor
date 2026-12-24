@@ -216,6 +216,22 @@ pub fn oldest_xid(dir: &dyn KvRead) -> Result<Option<u64>> {
     dir.get(&keys::meta_key(meta::META_OLDEST_XID))?.map(|v| meta::decode_next_xid(&v)).transpose()
 }
 
+/// `Mattribute_version` decoded; `None` in files that never gave one out.
+pub fn attribute_version(dir: &dyn KvRead) -> Result<Option<u64>> {
+    let value = dir.get(&keys::meta_key(meta::META_ATTRIBUTE_VERSION))?;
+    value
+        .map(|v| v.try_into().map(u64::from_le_bytes).map_err(|_| crate::error::directory_corrupt("bad attribute version marker")))
+        .transpose()
+}
+
+/// Raise `Mattribute_version` to `version`, if it is below.
+pub fn raise_attribute_version(dir: &mut dyn KvWrite, version: u64) -> Result<()> {
+    if attribute_version(dir)?.is_some_and(|stored| stored >= version) {
+        return Ok(());
+    }
+    dir.put(&keys::meta_key(meta::META_ATTRIBUTE_VERSION), &version.to_le_bytes())
+}
+
 /// Write `Moldest_xid`.
 pub fn store_oldest_xid(dir: &mut dyn KvWrite, oldest: u64) -> Result<()> {
     dir.put(&keys::meta_key(meta::META_OLDEST_XID), &oldest.to_le_bytes())

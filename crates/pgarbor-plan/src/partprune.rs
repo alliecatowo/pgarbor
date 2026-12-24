@@ -304,7 +304,7 @@ pub struct PartitionBounds {
     pub default: Option<usize>,
     /// The list partition that takes NULL.
     null: Option<usize>,
-    keys: Vec<(TypeId, Oid)>,
+    keys: Vec<partition::KeyOrder>,
     bounds: Bounds,
 }
 
@@ -359,7 +359,7 @@ impl PartitionBounds {
 
     pub fn of(env: &CatalogEnv, snap: &CatalogSnapshot, rel: &Relation) -> Result<PartitionBounds> {
         let keys = partition::key_orders(env, rel);
-        let types: Vec<TypeId> = keys.iter().map(|k| k.0).collect();
+        let types: Vec<TypeId> = keys.iter().map(|k| k.ty).collect();
         let mut parts = Vec::new();
         let mut resolved = Vec::new();
         for child in snap.ordered_children(rel.oid) {
@@ -447,9 +447,14 @@ impl PartitionBounds {
         }
     }
 
+    /// Whether every key is ordered as its type orders it: an `oid_ops` key over `int4` is not.
+    pub(crate) fn by_type(&self) -> bool {
+        self.keys.iter().all(|k| k.by == k.ty)
+    }
+
     /// The collation that each column of the key places rows by.
     pub(crate) fn collations(&self) -> impl Iterator<Item = Oid> + '_ {
-        self.keys.iter().map(|k| k.1)
+        self.keys.iter().map(|k| k.collation)
     }
 
     /// The partitions, by their place in `parts`, that `steps` leave.
@@ -555,7 +560,8 @@ impl PartitionBounds {
         }
         let mut hash = 0u64;
         let columns = self.keys.iter().enumerate().filter(|(i, _)| !nulls.contains(i));
-        for ((_, (_, collation)), (value, ty, proc)) in columns.zip(lookup.values) {
+        for ((_, key), (value, ty, proc)) in columns.zip(lookup.values) {
+            let collation = &key.collation;
             let seed = Datum::Int8(partition::HASH_PARTITION_SEED as i64);
             let Datum::Int8(h) = calls.call(*proc, *collation, [(value.clone(), *ty), (seed, TypeId::INT8)], TypeId::INT8)? else {
                 return Err(PgError::internal("extended hash function did not return bigint"));
@@ -571,7 +577,7 @@ impl PartitionBounds {
         if *proc == 0 {
             return partition::cmp_key(env, &self.keys, i, bound, value);
         }
-        let (key, collation) = self.keys.get(i).copied().unwrap_or((TypeId::TEXT, 0));
+        let (key, collation) = self.keys.get(i).map_or((TypeId::TEXT, 0), |k| (k.by, k.collation));
         match calls.call(*proc, collation, [(bound.clone(), key), (value.clone(), *ty)], TypeId::INT4)? {
             Datum::Int4(n) => Ok(n.cmp(&0)),
             _ => Err(PgError::internal("comparison function did not return integer")),

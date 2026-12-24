@@ -193,7 +193,15 @@ impl CatalogTxn<'_> {
     // CONTRACT
     pub fn drop_tablespace(&mut self, name: &str, others: &[(Oid, CatalogData)]) -> Result<()> {
         let snap = self.snapshot()?;
-        let space = find(&snap, name)?;
+        let space = find(&snap, name)?.oid;
+        self.drop_tablespace_of(space, name, others)
+    }
+
+    /// [`Self::drop_tablespace`] of the tablespace `oid`, which the statement found as `name`: it stays the one that
+    /// is dropped when another transaction renames it while this one waits (PG `DropTableSpace`).
+    pub fn drop_tablespace_of(&mut self, oid: Oid, name: &str, others: &[(Oid, CatalogData)]) -> Result<()> {
+        let snap = self.snapshot()?;
+        let space = snap.tablespace(oid).ok_or_else(|| errors::tablespace_does_not_exist(name))?;
         let address = ObjectAddress::new(ObjClass::Tablespace, space.oid);
         self.require_owner(&address)?;
         if address.is_pinned() {

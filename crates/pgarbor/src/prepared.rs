@@ -818,6 +818,11 @@ impl Session {
             }
             None => (stmt, self.plan_for(&ps, &params.values)?, params.values.clone(), ps.param_types.clone()),
         };
+        if let BoundStatement::Rewritten(rewritten) = stmt {
+            for query in &rewritten.queries {
+                self.lock_prepared(query)?;
+            }
+        }
         let env = self.refresh_env()?;
         let command = command_name(stmt);
         let mut chan = self.copy_channel.take();
@@ -913,6 +918,7 @@ mod tests {
             type_len: 4,
             table_oid: 0,
             column_attnum: 0,
+            record_shape: -1,
         }
     }
 

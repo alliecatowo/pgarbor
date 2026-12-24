@@ -1024,6 +1024,7 @@ fn build_from_clause(st: &mut PlannerState, sel: &BoundSelect, extras: &ScanExtr
             for item in &sel.from {
                 items.push(build_from_item(st, &sel.range_table, item, extras)?);
             }
+            let items = merged_lists(st, &sel.range_table, items)?;
             let (mut plan, leftover) = join::order_join_tree(st, items, Vec::new())?;
             crate::placeholder::add_to(&sel.range_table, &mut plan);
             if leftover.is_empty() {
@@ -1033,6 +1034,32 @@ fn build_from_clause(st: &mut PlannerState, sel: &BoundSelect, extras: &ScanExtr
             }
         }
     }
+}
+
+/// The items that came from the FROM list of one merged sub-query stay a list of their own, as its `FromExpr` does in
+/// PostgreSQL, so that `from_collapse_limit` can keep them together.
+fn merged_lists(st: &mut PlannerState, entries: &[RangeEntry], mut items: Vec<LogicalPlan>) -> Result<Vec<LogicalPlan>> {
+    let mut lists: Vec<&Vec<u32>> = entries
+        .iter()
+        .filter_map(|e| match &e.kind {
+            RangeKind::Computed { members, .. } => Some(members),
+            _ => None,
+        })
+        .collect();
+    // Inner lists first.
+    lists.sort_by_key(|members| members.len());
+    for members in lists {
+        let inside = |p: &LogicalPlan| !p.rels.is_empty() && p.rels.iter().all(|r| members.contains(r));
+        let Some(start) = items.iter().position(inside) else { continue };
+        let count = items.iter().skip(start).take_while(|p| inside(p)).count();
+        if count < 2 || count == items.len() {
+            continue;
+        }
+        let part: Vec<LogicalPlan> = items.drain(start..start + count).collect();
+        let (plan, _) = join::order_join_tree(st, part, Vec::new())?;
+        items.insert(start, plan);
+    }
+    Ok(items)
 }
 
 /// A set-returning function in a grouping key (`SELECT unnest(tags), count(*) .. GROUP BY 1`) runs
@@ -1280,6 +1307,7 @@ fn make_join(
             quals,
             lateral,
             above: None,
+            from_list: None,
         })),
         vars,
         out,

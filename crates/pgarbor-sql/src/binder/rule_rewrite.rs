@@ -843,7 +843,7 @@ impl Source {
             return Err(set_together_error());
         }
         let skip = if new { self.width } else { 0 };
-        let mut row = RowExpr { args: Vec::new(), names: Vec::new(), explicit_cast: false, join_alias: None };
+        let mut row = RowExpr { args: Vec::new(), names: Vec::new(), explicit_cast: false, join_alias: None, version: None };
         for (i, _) in (1..=self.width).zip(&self.dropped).filter(|(_, dropped)| !**dropped) {
             let attnum = skip + i;
             let column = usize::try_from(attnum - 1)

@@ -66,11 +66,22 @@ pub fn exec_drop_tablespace(cx: &mut ExecContext, name: &str, if_exists: bool) -
         cx.notice(PgError::new(SqlState::SUCCESSFUL_COMPLETION, e).with_severity(Severity::Notice));
         return done;
     }
+    // The name means what it meant before the wait: a rename by a transaction that commits meanwhile changes nothing.
+    // A statement that had to wait starts again (`catalog_retry`), and keeps what it found before.
+    let before = cx.txn.take_named_before_restart().filter(|(named, _)| named == name).map(|(_, oid)| oid);
+    let found = before.or_else(|| cx.se.env.snapshot().tablespace_by_name(name).map(|space| space.oid));
     // Under the shared lock no session can put anything into a tablespace, so what is committed now decides.
-    cx.txn.lock_ddl()?;
-    cx.txn.lock_shared_ddl()?;
+    if let Err(e) = cx.txn.lock_ddl().and_then(|()| cx.txn.lock_shared_ddl()) {
+        if crate::error::is_catalog_retry(&e) {
+            cx.txn.set_named_before_restart(found.map(|oid| (name.to_string(), oid)));
+        }
+        return Err(e);
+    }
     let others = other_catalogs(cx)?;
-    run_ddl(cx, |ddl| ddl.drop_tablespace(name, &others))?;
+    run_ddl(cx, |ddl| match found {
+        Some(space) => ddl.drop_tablespace_of(space, name, &others),
+        None => ddl.drop_tablespace(name, &others),
+    })?;
     done
 }
 

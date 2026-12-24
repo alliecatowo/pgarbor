@@ -330,7 +330,7 @@ fn merge(sel: &mut BoundSelect, part: Part, place: &Place) -> Result<()> {
         let (mut output, stays) = match usize::try_from(attnum).ok().map(|n| n.checked_sub(1)) {
             // All columns: what an outer join adds is no row at all, not one of NULLs.
             Some(None) => {
-                let row = RowExpr { args: outputs.clone(), names: names.clone(), explicit_cast: false, join_alias: None };
+                let row = RowExpr { args: outputs.clone(), names: names.clone(), explicit_cast: false, join_alias: None, version: None };
                 (BoundExpr::new(ExprKind::Row(Box::new(row)), e.ty), at != Seen::Plain || by_name.always.contains(&true))
             }
             Some(Some(i)) => {
@@ -451,8 +451,8 @@ pub(crate) fn put(item: FromItem, rt: u32, new: &mut Option<(Vec<FromItem>, Vec<
             let left = put(left, rt, new, &mut of_left);
             let right = put(right, rt, new, &mut of_right);
             let mut own: Vec<BoundExpr> = quals.map(split_conjuncts).unwrap_or_default();
-            // An outer join keeps the rows of one side that match nothing, so that side is tested above it.
-            if kind == JoinKind::Left { above.append(&mut of_left) } else { own.append(&mut of_left) }
+            // An outer or anti join keeps the rows of one side that match nothing, so that side is tested above it.
+            if matches!(kind, JoinKind::Left | JoinKind::Anti) { above.append(&mut of_left) } else { own.append(&mut of_left) }
             if kind == JoinKind::Right { above.append(&mut of_right) } else { own.append(&mut of_right) }
             match (left, right) {
                 (Some(left), Some(right)) => {

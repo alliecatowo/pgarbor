@@ -521,7 +521,7 @@ pub fn bind_trigger_condition(b: &mut Binder, stored: &StoredExpr, rel_oid: Oid)
         match c.attnum {
             0 => {
                 let args = (0..width).map(|i| read(c.rt_index, i)).collect::<Result<Vec<_>>>()?;
-                Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names: column_names(rel), explicit_cast: false, join_alias: None })), e.ty))
+                Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names: column_names(rel), explicit_cast: false, join_alias: None, version: None })), e.ty))
             }
             n if n > 0 => read(c.rt_index, n as usize - 1),
             _ => Ok(BoundExpr::constant(Datum::Oid(rel_oid), e.ty)),

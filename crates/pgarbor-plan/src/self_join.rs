@@ -81,8 +81,17 @@ fn reduce(item: &mut FromItem, above: &[BoundExpr]) -> Result<()> {
     if j.kind == JoinKind::Full {
         return Ok(());
     }
-    reduce(&mut j.left, above)?;
-    reduce(&mut j.right, above)
+    // The condition of a join also rejects rows of a side that the join does not keep (PG `reduce_outer_joins_pass2`).
+    let own = j.quals.clone().map(split_conjuncts).unwrap_or_default();
+    let with_own: Vec<BoundExpr> = above.iter().chain(&own).cloned().collect();
+    let (left, right): (&[BoundExpr], &[BoundExpr]) = match j.kind {
+        JoinKind::Inner | JoinKind::Semi => (&with_own, &with_own),
+        JoinKind::Left | JoinKind::Anti => (above, &with_own),
+        JoinKind::Right => (&with_own, above),
+        JoinKind::Full => (above, above),
+    };
+    reduce(&mut j.left, left)?;
+    reduce(&mut j.right, right)
 }
 
 fn groups_of(sel: &BoundSelect) -> Vec<Group> {
@@ -401,15 +410,48 @@ fn next_pair(st: &PlannerState, sel: &BoundSelect, pulled: &[PulledUp]) -> Resul
     Ok(None)
 }
 
+/// `quals` and the equalities of one column of two relations that follow from both being equal to the same column of a
+/// third one (PG's equivalence classes, from which `remove_self_joins_one_group` takes its join clauses).
+fn with_derived(quals: &[BoundExpr]) -> Vec<BoundExpr> {
+    let column = |e: &BoundExpr| match &e.kind {
+        ExprKind::Column(c) if c.levels_up == 0 => Some((c.rt_index, c.attnum)),
+        _ => None,
+    };
+    // Both ways round: `(third column, the other one, the condition)`.
+    let mut sides = Vec::new();
+    for q in quals {
+        let (Some((a, b)), ExprKind::Op(o)) = (equality(q), &q.kind) else { continue };
+        let (Some(x), Some(y)) = (column(a), column(b)) else { continue };
+        if x.0 != y.0 && a.ty == b.ty {
+            sides.push((x, y, b, q, (o.op.op, o.op.collation)));
+            sides.push((y, x, a, q, (o.op.op, o.op.collation)));
+        }
+    }
+    let mut all = quals.to_vec();
+    for (i, (third, x, a, like, op)) in sides.iter().enumerate() {
+        for (_, y, b, _, _) in sides.iter().skip(i + 1).filter(|s| s.0 == *third && s.4 == *op) {
+            if x.1 == y.1 && x.0 != y.0 {
+                let mut derived = (*like).clone();
+                if let ExprKind::Op(o) = &mut derived.kind {
+                    o.args = vec![(*a).clone(), (*b).clone()];
+                    all.push(derived);
+                }
+            }
+        }
+    }
+    all
+}
+
 /// A pair to make one among the groups of the joins `from`.
 fn pair_of(st: &PlannerState, sel: &BoundSelect, from: &[FromItem], groups: Vec<Group>) -> Result<Option<(u32, u32)>> {
     for group in groups {
         let mut members = group.members;
         members.sort_unstable();
+        let quals = with_derived(&group.quals);
         for (i, a) in members.iter().enumerate() {
             for b in members.iter().skip(i + 1) {
                 pgarbor_common::stack::check()?;
-                if from.iter().all(|item| same_side(item, *a, *b)) && is_same_row(st, sel, *a, *b, &group.quals)? {
+                if from.iter().all(|item| same_side(item, *a, *b)) && is_same_row(st, sel, *a, *b, &quals)? {
                     return Ok(Some((*a, *b)));
                 }
             }

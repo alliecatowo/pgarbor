@@ -25,6 +25,7 @@ use std::rc::Rc;
 use pgarbor_catalog::model::object::{Trigger, TriggerEvent};
 use pgarbor_catalog::model::{ArgMode, FuncKind, Function};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_types::datum::Record;
 use pgarbor_types::context::TypeEnv;
 use pgarbor_sql::plpgsql::{compile_body, Compile, PlFunction, Routine};
 use pgarbor_types::{oids, Datum, TypeId};
@@ -325,8 +326,7 @@ fn run_trigger_function(
         Some(_) if !trigger.row => Ok(None),
         Some((Datum::Record(values), ty)) => {
             let var_fields = interp.retval_fields.take();
-            let value = Datum::Record(values);
-            crate::record_check::readable(cx, ty.oid, value)
+            crate::record_check::readable(cx, ty.oid, Datum::Record(values))
                 .and_then(|value| match value {
                     Datum::Record(values) => returned_trigger_row(cx, td, rowtype, values, ty, var_fields.as_deref()),
                     _ => Err(PgError::internal("trigger function returned a scalar")),
@@ -345,19 +345,18 @@ fn returned_trigger_row(
     cx: &mut ExecContext,
     td: &TableDesc,
     rowtype: TypeId,
-    mut values: Vec<Datum>,
+    values: Record,
     ty: TypeId,
     var_fields: Option<&[(String, TypeId)]>,
 ) -> Result<Vec<Datum>> {
     let expected: Vec<&crate::tabledesc::ColDesc> = td.live_cols().collect();
-    if ty == rowtype && values.len() == expected.len() {
+    let own = pgarbor_types::record_version::own_type(ty.oid, &values);
+    let values = match crate::record_check::live_values(cx, ty.oid, Datum::Record(values)) {
+        Datum::Record(values) => values.into_fields(),
+        _ => Vec::new(),
+    };
+    if own == rowtype.oid && values.len() == expected.len() {
         return Ok(values);
-    }
-    if let Some(fields) = cx.se.env.composite_fields(ty.oid) {
-        // Named composites can carry slots for dropped attributes.
-        if values.len() == fields.len() {
-            values = values.into_iter().zip(fields.iter()).filter(|(_, f)| !f.dropped).map(|(v, _)| v).collect();
-        }
     }
     let want: Vec<(String, TypeId)> = expected.iter().map(|c| (c.name.clone(), c.ty)).collect();
     let got = rowmatch::RowColumns::of(cx, ty, var_fields);

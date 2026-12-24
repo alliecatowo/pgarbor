@@ -23,6 +23,10 @@ sessions, protocol steps or a restart). 9 are quarantined as invalid as recorded
 that one scratch database on the reference server does not have, and the `quarantine` entry in its file says what.
 All 20 cases that do not pass count as open.
 
+The numbers above are from before the move to 18.7. Since these two cases were recorded from 18.7, they do not pass
+until PGArbor writes `pg_attver` in `pg_attribute.attoptions`: `cmd-alter-materialized-view.attribute-options-n-distinct`
+and `cmd-alter-materialized-view.multi-action-atomic`.
+
 ## How work lands
 
 1. Each lane works in its own worktree on `lane/<name>`.

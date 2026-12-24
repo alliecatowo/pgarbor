@@ -278,12 +278,13 @@ pub struct Txn {
     /// Statements that took a snapshot so far.
     pub(crate) statements: u64,
     /// The statement (`statements`) that last wrote a catalog row.
-    catalog_written_in: Option<u64>,
-    /// `writes_so_far` when the running statement began: see [`Txn::may_restart_statement`].
-    pub(crate) restart_point: u64,
+    pub(crate) catalog_written_in: Option<u64>,
+    /// An object a statement named before it had to start again: the name and what it was then.
+    named_before_restart: Option<(String, u32)>,
     /// The running statement changes only objects that other catalog writers cannot touch.
     parallel_ddl: bool,
     pub(crate) overlay: Overlay,
+    pub(crate) attempts: crate::attempt::Attempts,
     /// Writes that depend on what is committed by then ([`Txn::write_if_unchanged`]).
     pub(crate) guarded: Vec<GuardedWrite>,
     /// Other sessions do not wait for this transaction's snapshot ([`Txn::hide_snapshot`]).
@@ -425,12 +426,13 @@ impl Txn {
             pinned_snapshot: None,
             indexed_later: Default::default(),
             statements: 0,
-            restart_point: 0,
+            named_before_restart: None,
             catalog_written_in: None,
             parallel_ddl: false,
             database_ops: Vec::new(),
             detached_sequences: None,
             overlay: Overlay::new(),
+            attempts: Default::default(),
             guarded: Vec::new(),
             snapshot_hidden: false,
             cursors: Default::default(),
@@ -985,21 +987,24 @@ impl Txn {
         OwnView { view, overlay: &self.overlay }
     }
 
-    /// Whether the running statement can still be begun again, because it has written nothing. A restart
-    /// does not undo writes, so a statement that has made one goes on with the snapshot and catalog it has.
-    /// (The relations it wrote are locked, so their definitions cannot have changed.)
-    pub fn may_restart_statement(&self) -> bool {
-        self.overlay.writes == self.restart_point
+    /// Keep what `name` meant to a statement that is about to start again, or take it back.
+    pub fn set_named_before_restart(&mut self, named: Option<(String, u32)>) {
+        self.named_before_restart = named;
     }
 
-    /// A statement that can be restarted on its own begins here. Returns the point of the calling
-    /// statement, to give back to [`Txn::set_restart_point`] when this one is over.
-    pub fn mark_restart_point(&mut self) -> u64 {
-        std::mem::replace(&mut self.restart_point, self.overlay.writes)
+    pub fn take_named_before_restart(&mut self) -> Option<(String, u32)> {
+        self.named_before_restart.take()
     }
 
-    pub fn set_restart_point(&mut self, point: u64) {
-        self.restart_point = point;
+    /// Whether rows or COPY data of the running statement have reached the client. It cannot be run again
+    /// then: it keeps the locks it gets and goes on, as PostgreSQL does.
+    pub fn output_left(&self) -> bool {
+        self.attempts.output_left
+    }
+
+    /// Returns what it was, to restore around a statement that can be run again by itself.
+    pub fn set_output_left(&mut self, left: bool) -> bool {
+        std::mem::replace(&mut self.attempts.output_left, left)
     }
 
     /// Whether the running statement has written catalog rows: then it goes on although another transaction
@@ -1038,6 +1043,16 @@ impl Txn {
 
     /// Whether what this statement knows of the catalog, by its version `keys`, and of truncated tables is
     /// still true. For transactions that keep their snapshot.
+    /// Whether `relid` has the storage this statement's snapshot reads (no TRUNCATE or rewrite committed since).
+    pub fn storage_matches_head(&self, relid: RelId) -> bool {
+        let Some(snapshot) = self.snapshot.as_ref() else { return true };
+        let changed = self.engine.storage_changes.since(self.branch, self.database, snapshot.commit_seq);
+        match &snapshot.later {
+            Some(later) => later.changed().get(&relid) == changed.get(&relid),
+            None => !changed.contains_key(&relid),
+        }
+    }
+
     pub fn catalog_matches_head(&self, keys: &[&[u8]]) -> Result<bool> {
         let Some(snapshot) = self.snapshot.as_ref() else { return Ok(true) };
         let changed = self.engine.storage_changes.since(self.branch, self.database, snapshot.commit_seq);

@@ -11,7 +11,7 @@ use pgarbor_common::{ids::FIRST_NORMAL_OID, Oid, PgError, Result};
 use pgarbor_types::catalog_data::CastMethod;
 use pgarbor_types::context::TypeEnv;
 use pgarbor_types::array::Array;
-use pgarbor_types::datum::{Datum, TypeId};
+use pgarbor_types::datum::{Datum, Record, TypeId};
 use pgarbor_types::{cast::CastContext, oids, registry};
 use std::borrow::Cow;
 
@@ -84,8 +84,10 @@ fn convert(cx: &mut ExecContext, value: &Datum, ty: TypeId) -> Result<Option<Dat
             }))
         }
         Datum::Record(values) => {
-            let types = field_types(&cx.se.env, ty, values.len());
-            Ok(convert_all(cx, values, types.into_iter())?.map(Datum::Record))
+            let own = TypeId::new(pgarbor_types::record_version::own_type(ty.oid, values), ty.typmod);
+            let types = field_types(&cx.se.env, if own.oid == ty.oid { ty } else { own }, values.len());
+            let stamp = values.stamp();
+            Ok(convert_all(cx, values, types.into_iter())?.map(|fields| Datum::Record(Record::with_stamp(fields, stamp))))
         }
         _ => {
             let base = registry::base_type(&cx.se.env, ty.oid);

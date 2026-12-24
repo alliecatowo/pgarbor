@@ -208,7 +208,8 @@ impl VirtualRelation for PgAmop {
             rows.push(b.finish()?);
             Ok(())
         };
-        for r in builtin::ext_rows::AMOPS {
+        // A built-in family with a stored copy is listed from that copy.
+        for r in builtin::ext_rows::AMOPS.iter().filter(|r| ctx.env.snapshot().user_opfamily(r.1).is_none()) {
             push(r.0, r.1, r.2, r.3, r.4, r.5, r.6, r.7, r.8)?;
         }
         let mut user: Vec<(Oid, Oid, AmOpEntry)> = Vec::new();
@@ -252,7 +253,7 @@ impl VirtualRelation for PgAmproc {
             rows.push(b.finish()?);
             Ok(())
         };
-        for r in builtin::ext_rows::AMPROCS {
+        for r in builtin::ext_rows::AMPROCS.iter().filter(|r| ctx.env.snapshot().user_opfamily(r.1).is_none()) {
             push(r.0, r.1, r.2, r.3, r.4, r.5)?;
         }
         let mut user: Vec<(Oid, AmProcEntry)> = Vec::new();
