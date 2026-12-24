@@ -480,7 +480,7 @@ impl<'a> RowVersions<'a> {
 
 impl CatalogVersions {
     /// The version that created the object `oid`.
-    fn created(&self, oid: Oid) -> RowVersion {
+    pub(crate) fn created(&self, oid: Oid) -> RowVersion {
         let objects = self.objects.range((oid, ObjKind::Namespace)..=(oid, ObjKind::ParameterAcl));
         objects.map(|(_, versions)| versions.created).min().unwrap_or(unrecorded(oid))
     }

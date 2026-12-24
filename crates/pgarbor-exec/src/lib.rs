@@ -44,6 +44,7 @@ mod heap_space;
 mod concurrent_index;
 mod index_unfinished;
 mod row_order;
+mod carried;
 mod catalog_update;
 pub mod constraints;
 pub mod context;
@@ -137,7 +138,7 @@ pub mod utility;
 mod visible;
 pub mod window_funcs;
 
-pub use analyze::{vacuum_relation, vacuum_work_list, VacuumWork};
+pub use analyze::{vacuum_relation, finish_vacuum, vacuum_work_list, VacuumWork};
 pub use build::{open_plan, BuildCtx};
 pub use context::{EngineServices, ExecContext, ExecOptions, GucAccess, NoGuc, NoServices, SessionEnv, StmtState};
 pub use execute::{execute, execute_plan, execute_with_channel};

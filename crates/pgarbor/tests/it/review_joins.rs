@@ -42,3 +42,29 @@ fn what_is_unique_under_one_collation_need_not_be_under_another() {
     assert_eq!(seen(&mut s, distinct), "2");
     assert_eq!(seen(&mut s, "SELECT count(*) FROM m a, m b WHERE a.x = b.x"), "4");
 }
+
+fn refused(tables: &[&str], cases: &[(&str, &str, &str)]) {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    for table in tables {
+        execute(&mut s, &format!("CREATE TABLE {table} (a int)"));
+    }
+    for (from, state, message) in cases {
+        let e = s.simple_query(&format!("SELECT * FROM {from}")).expect_err(from);
+        assert_eq!((e.sqlstate.code(), e.message.as_str()), (*state, *message), "{from}");
+    }
+}
+
+#[test]
+fn a_table_named_twice_is_refused_across_parenthesized_joins() {
+    let cases = [
+        ("(t1 JOIN t2 ON true), t2", "t2"),
+        ("t2, (t1 JOIN t2 ON true)", "t2"),
+        ("(t1 NATURAL JOIN t2) NATURAL JOIN (t3 NATURAL JOIN t2)", "t2"),
+        ("t1 JOIN (t2 JOIN t3 USING (a)) ON true, t3", "t3"),
+    ];
+    for (from, table) in cases {
+        let message = format!("table name \"{table}\" specified more than once");
+        refused(&["t1", "t2", "t3"], &[(from, "42712", &message)]);
+    }
+}
