@@ -270,6 +270,8 @@ pub struct Txn {
     pub(crate) detached_sequences: Option<HashMap<RelId, SequenceState>>,
     pub(crate) savepoints: Vec<Savepoint>,
     pub(crate) new_storage: crate::savepoint::NewStorage,
+    /// See [`Txn::note_temp_drop`].
+    pub(crate) dropped_temp: bool,
     /// See [`Txn::note_storage_change`].
     pub(crate) storage_changes: Vec<(SubXactId, RelId, crate::later::StorageChange)>,
     /// Format features of the data written ([`Txn::require_feature`]).
@@ -391,6 +393,7 @@ impl Txn {
             savepoints: Vec::new(),
             new_storage: Default::default(),
             storage_changes: Vec::new(),
+            dropped_temp: false,
             features: 0,
             last_subxact: 0,
             held_keys: HashMap::new(),
