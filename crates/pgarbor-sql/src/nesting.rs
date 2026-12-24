@@ -11,7 +11,7 @@ use std::ops::ControlFlow;
 
 use pgarbor_common::stack::{depth_error, heavy_use, scaled};
 use pgarbor_common::{Result, SqlState};
-use sqlparser::ast::{BinaryOperator, Expr, ObjectNamePart, Query, Select, SetExpr, TableFactor, TableWithJoins, Value, VisitMut, VisitorMut};
+use sqlparser::ast::{BinaryOperator, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectNamePart, Query, Select, SetExpr, TableFactor, TableWithJoins, Value, VisitMut, VisitorMut};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser;
@@ -34,9 +34,74 @@ const SHORT_CHAIN: usize = 64;
 
 /// A parser over `tokens`. 54001 when they could nest too deeply for it.
 pub(crate) fn parser<'a>(dialect: &'a PostgreSqlDialect, tokens: Vec<TokenWithSpan>) -> Result<Parser<'a>> {
-    let tokens = spell_table_queries(tokens);
+    let tokens = mark_listed_sub_selects(spell_table_queries(tokens));
     check_tokens(&tokens)?;
     Ok(Parser::new(dialect).with_recursion_limit(scaled(MAX_RECURSION)).with_tokens_with_locations(tokens))
+}
+
+/// The call that [`mark_listed_sub_selects`] wraps a sub-select in and [`limit`] takes away again. No SQL
+/// identifier holds a NUL character, so no statement can name it.
+const PARENTHESIZED: &str = "\0parenthesized";
+
+/// `x IN ((SELECT 1), 2)` is a list whose first item is a sub-select, but sqlparser takes what follows `IN (`
+/// for the query of `IN (query)` as soon as a query can be read there. PostgreSQL's grammar reads a query only
+/// if it is all there is between the parentheses, so a parenthesized query with anything else after it (but
+/// what continues a query) is wrapped in a call, which cannot start a query.
+fn mark_listed_sub_selects(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let mut i = 0;
+    while i < tokens.len() {
+        if is_keyword(&tokens[i].token, Keyword::IN) {
+            if let Some((open, close)) = listed_sub_select(&tokens, i) {
+                let span = tokens[open].span;
+                let name = Token::Word(Word { value: PARENTHESIZED.to_string(), quote_style: Some('"'), keyword: Keyword::NoKeyword });
+                let end = TokenWithSpan { token: Token::RParen, span: tokens[close].span };
+                tokens.insert(close + 1, end);
+                tokens.splice(open..open, [TokenWithSpan { token: name, span }, TokenWithSpan { token: Token::LParen, span }]);
+            }
+        }
+        i += 1;
+    }
+    tokens
+}
+
+/// The parentheses of the first item of the list after the `IN` at `at`, if it is such a sub-select.
+fn listed_sub_select(tokens: &[TokenWithSpan], at: usize) -> Option<(usize, usize)> {
+    let list = next_significant(tokens, at + 1).filter(|&k| tokens[k].token == Token::LParen)?;
+    let open = next_significant(tokens, list + 1).filter(|&k| tokens[k].token == Token::LParen)?;
+    let mut word = open;
+    while tokens[word].token == Token::LParen {
+        word = next_significant(tokens, word + 1)?;
+    }
+    if ![Keyword::SELECT, Keyword::WITH, Keyword::VALUES].iter().any(|k| is_keyword(&tokens[word].token, *k)) {
+        return None;
+    }
+    let mut depth = 0usize;
+    let close = (open..tokens.len()).find(|&k| {
+        match tokens[k].token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        depth == 0
+    })?;
+    let after = &tokens[next_significant(tokens, close + 1)?].token;
+    let continues = [Keyword::UNION, Keyword::INTERSECT, Keyword::EXCEPT, Keyword::ORDER, Keyword::LIMIT, Keyword::OFFSET, Keyword::FETCH, Keyword::FOR]
+        .iter()
+        .any(|k| is_keyword(after, *k));
+    (*after != Token::RParen && !continues).then_some((open, close))
+}
+
+/// The sub-select out of the call of [`mark_listed_sub_selects`].
+fn unwrap_parenthesized(e: &mut Expr) {
+    let Expr::Function(call) = e else { return };
+    let marked = matches!(call.name.0.as_slice(), [ObjectNamePart::Identifier(name)] if name.value == PARENTHESIZED);
+    let FunctionArguments::List(list) = &mut call.args else { return };
+    if !marked || list.args.len() != 1 {
+        return;
+    }
+    if let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(inner))) = list.args.pop() {
+        *e = inner;
+    }
 }
 
 /// Spells `TABLE name` as `SELECT * FROM name` where it is a query inside parentheses or the operand of
@@ -378,6 +443,7 @@ impl VisitorMut for Limiter {
     type Break = TooDeep;
 
     fn pre_visit_expr(&mut self, e: &mut Expr) -> ControlFlow<TooDeep> {
+        unwrap_parenthesized(e);
         regroup(e);
         self.enter()
     }
