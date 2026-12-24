@@ -27,7 +27,20 @@ def test_volatile_parts_compare_equal(reference: str, target: str) -> None:
     assert _redact_volatile(_redact_volatile(reference)) == _redact_volatile(reference)
 
 
+def test_verbose_report_measurements_are_masked() -> None:
+    report = ('finished {} "postgres.public.t"{}\n'
+              "tuples: 10 live\navg read rate: {} MB/s, avg write rate: {} MB/s\n"
+              "buffer usage: {} hits, 0 reads, {} dirtied\nWAL usage: {} records\n"
+              "system usage: CPU: user: 0.00 s, system: 0.00 s, elapsed: {} s")
+    for verb, tail in (("analyzing table", ""), ("vacuuming", ": index scans: 0")):
+        quiet = report.format(verb, tail, "0.000", "0.000", 200, 0, 5, "0.00")
+        busy = report.format(verb, tail, "0.000", "7.812", 203, 1, 3, "0.01")
+        assert _redact_volatile(quiet) == _redact_volatile(busy)
+        assert "tuples: 10 live" in _redact_volatile(busy)
+
+
 @pytest.mark.parametrize("text", [
+    "buffer usage: 200 hits",
     "Key (id)=(49155) already exists.",
     'database "other" does not exist',
     'relation "postgres" does not exist',
