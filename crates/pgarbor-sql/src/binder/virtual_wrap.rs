@@ -47,7 +47,9 @@ pub(super) fn allow_merge_source(b: &mut Binder, statement: Option<&str>) -> Res
             !["ctid", "xmin", "xmax", "cmin", "cmax", "tableoid"].iter().any(|name| text.contains(name))
         });
     let wrap = &mut b.scope_mut()?.virtual_wrap;
-    (wrap.allowed, wrap.all) = (allowed, allowed);
+    wrap.allowed = allowed;
+    // Stays set after the source is bound: `wrap_marked` reads it.
+    wrap.all |= allowed;
     Ok(())
 }
 
