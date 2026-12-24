@@ -730,7 +730,7 @@ mod tests {
         let mut st = PlannerState::new(&ctx);
         register_ctes(&mut st, &[query_cte(1, None)])?;
         assert!(st.ctes.is_empty());
-        let (source, columns) = plan_cte_reference(&mut st, &RangeKind::Cte { cte_index: 0, levels_up: 0, recursive_self: false, collations: Vec::new() })?;
+        let (source, columns) = plan_cte_reference(&mut st, &RangeKind::Cte { cte_index: 0, levels_up: 0, recursive_self: false, collations: Vec::new(), frame: 0 })?;
         assert!(matches!(source, ScanSource::Subquery(_)));
         assert!(columns.is_empty());
         unregister_ctes(&mut st);

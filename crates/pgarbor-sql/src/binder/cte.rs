@@ -114,6 +114,8 @@ pub struct CteRef {
     pub recursive_self: bool,
     pub columns: Vec<OutputColumn>,
     pub collations: Vec<pgarbor_common::Oid>,
+    /// Index of the owning frame in `Binder::cte_frames` (amendment p22-cte-frame-index).
+    pub frame: usize,
 }
 
 /// `CteEntry::index` of a RECURSIVE WITH item that has not been analyzed yet.
@@ -806,6 +808,7 @@ pub fn find_cte(b: &mut Binder, name: &str, pos: Option<u32>) -> Result<Option<C
             recursive_self: true,
             columns: en.columns.clone(),
             collations: en.collations.clone(),
+            frame: f,
         }));
     }
     let en = &mut b.cte_frames[f].entries[e];
@@ -820,6 +823,7 @@ pub fn find_cte(b: &mut Binder, name: &str, pos: Option<u32>) -> Result<Option<C
         recursive_self: false,
         columns: en.columns.clone(),
             collations: en.collations.clone(),
+            frame: f,
     }))
 }
 
@@ -1013,7 +1017,7 @@ mod tests {
 
     #[test]
     fn range_kind_variant_is_matchable() {
-        let k = RangeKind::Cte { cte_index: 0, levels_up: 0, recursive_self: true, collations: Vec::new() };
+        let k = RangeKind::Cte { cte_index: 0, levels_up: 0, recursive_self: true, collations: Vec::new(), frame: 0 };
         assert!(matches!(k, RangeKind::Cte { recursive_self: true, .. }));
     }
 }

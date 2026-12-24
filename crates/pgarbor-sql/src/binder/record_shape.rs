@@ -51,8 +51,8 @@ fn var_fields<'a>(
             inner.push(Level::Query(query.as_ref()));
             output_fields(b, &inner, query.as_ref(), var.attnum, depth)
         }
-        RangeKind::Cte { cte_index, levels_up, .. } => {
-            let body = cte_body(b, levels[owner], *cte_index, *levels_up)?;
+        RangeKind::Cte { cte_index, levels_up, frame, .. } => {
+            let body = cte_body(b, levels[owner], *cte_index, *levels_up, *frame)?;
             let mut inner = levels[..=owner].to_vec();
             inner.push(Level::Query(body));
             output_fields(b, &inner, body, var.attnum, depth)
@@ -74,10 +74,17 @@ fn range_entry<'a>(b: &'a Binder<'_>, level: Level<'a>, rt_index: u32) -> Option
     table.get(index)
 }
 
-/// The bound body of the CTE `cte_index` that a reference with `levels_up` names, made from the
-/// level `level`. A query that owns a WITH clause (a bound sub-query) answers for its own CTEs; any
-/// other reference counts WITH frames from the innermost one, as `find_cte` does while binding.
-fn cte_body<'a>(b: &'a Binder<'_>, level: Level<'a>, cte_index: u32, levels_up: u32) -> Option<&'a BoundQuery> {
+/// The bound body of the CTE `cte_index` that a reference names, made from the level `level`. A
+/// reference to the WITH clause of a bound sub-query (`levels_up` 0) reads that query's own CTEs; any
+/// other reference reads the WITH frame it recorded when bound (`frame`, amendment p22-cte-frame-index):
+/// the frames open now are deeper than those the reference was bound under.
+fn cte_body<'a>(
+    b: &'a Binder<'_>,
+    level: Level<'a>,
+    cte_index: u32,
+    levels_up: u32,
+    frame: usize,
+) -> Option<&'a BoundQuery> {
     if let Level::Query(q) = level {
         if levels_up == 0 && !q.ctes.is_empty() {
             return match &q.ctes.get(cte_index as usize)?.body {
@@ -86,8 +93,7 @@ fn cte_body<'a>(b: &'a Binder<'_>, level: Level<'a>, cte_index: u32, levels_up: 
             };
         }
     }
-    let frame = b.cte_frames.len().checked_sub(1 + levels_up as usize)?;
-    b.cte_frames[frame].entries.iter().find(|e| e.index == cte_index)?.body.as_deref()
+    b.cte_frames.get(frame)?.entries.iter().find(|e| e.index == cte_index)?.body.as_deref()
 }
 
 /// Fields of the output column `attnum` of `query`, whose level is the innermost of `levels`.

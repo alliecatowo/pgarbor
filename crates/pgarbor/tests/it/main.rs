@@ -72,6 +72,7 @@ mod correlated_joins;
 mod create_table_like;
 mod ctid;
 mod cte_scope_contract;
+mod record_field_frames;
 mod dml_privileges;
 mod enum_array_hash;
 mod enum_rename_persistence;
