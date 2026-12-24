@@ -94,6 +94,7 @@ mod explain_settings;
 mod lock_table_snapshot;
 mod locking_cursor;
 mod conflict_concurrency;
+mod unique_probe_waits;
 mod index_only_scan;
 mod index_paths;
 mod join_methods;
