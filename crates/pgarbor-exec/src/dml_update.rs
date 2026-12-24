@@ -473,7 +473,7 @@ pub(crate) fn trigger_columns(spec: &UpdateSpec) -> Vec<i16> {
 }
 
 /// Map a 1-based attnum to a slot of a row with `n` slots.
-fn slot(attnum: i16, n: usize) -> Result<usize> {
+pub(crate) fn slot(attnum: i16, n: usize) -> Result<usize> {
     if attnum < 1 || attnum as usize > n {
         return Err(PgError::internal(format!("attribute number {attnum} out of range for {n} attributes")));
     }

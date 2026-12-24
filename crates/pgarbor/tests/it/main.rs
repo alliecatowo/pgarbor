@@ -10,6 +10,7 @@ mod epq_sublinks;
 mod numa_shmem_view;
 mod activity_query_id;
 mod catalog_lock_waits;
+mod update_waits_members;
 mod currtid_relation_kinds;
 mod gist_nan_points;
 mod json_table_name_position;
