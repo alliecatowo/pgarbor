@@ -530,6 +530,8 @@ pub struct RowExpr {
     /// The row was written with an explicit cast to the named composite type, which deparses as
     /// `ROW(...)::type` (PG `RowExpr.row_format` = `COERCE_EXPLICIT_CAST`).
     pub explicit_cast: bool,
+    /// The row is the whole row of the aliased join of this name, which deparses as `alias.*`.
+    pub join_alias: Option<String>,
 }
 
 /// `(composite).field` (PG `FieldSelect`). `ty` is the field type.

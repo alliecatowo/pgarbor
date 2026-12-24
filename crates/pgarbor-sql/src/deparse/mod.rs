@@ -51,6 +51,10 @@ pub trait ColumnNamer {
     fn refnames(&self) -> Vec<String> {
         Vec::new()
     }
+    /// The quoted name this level or one around it prints for the aliased join `alias`.
+    fn join_refname(&self, _alias: &str) -> Option<String> {
+        None
+    }
     /// The size of the largest merged column of this level and those around it: nothing larger can be one.
     fn merged_size(&self) -> usize {
         0

@@ -601,6 +601,12 @@ pub(crate) fn find_conflict_holding(
                 if let Some(conflict) = &found {
                     let counter = crate::stat_counts::reads(ex, conflict.index);
                     crate::stat_counts::found_by_probe(&counter);
+                    // The row decides what the statement does, so SERIALIZABLE counts it as read even when
+                    // nothing is written: DO UPDATE locks the newest image, which records no read (PG 18.7
+                    // `check_exclusion_or_unique_constraint`).
+                    if !ex.txn().isolation().uses_statement_snapshot() {
+                        ex.txn().get(&rowstore::row_key(td.oid, conflict.rowid))?;
+                    }
                 }
                 if found.is_none() && !hold {
                     for key in probed {
@@ -1107,7 +1113,7 @@ mod tests {
             unfinished: Vec::new(),
             indexes: vec![IndexDesc {
                 valid: true,
-                stale: false,
+                stale: None,
                 oid: 16401,
                 name: "t_a_key".into(),
                 unique: true,

@@ -56,13 +56,11 @@ use crate::oids;
 use crate::text::collate::{nondeterministic, refuse_nondeterministic, TextOrder};
 use crate::text::encoding::{server_bytes, server_length, server_text, unicode_to_server, UTF8};
 use crate::text::io::{bpchar_trimmed, truncate_name};
+use super::size_limit::MAX_ALLOC_SIZE;
 use pgarbor_common::{PgError, Result, SqlState};
 
 /// `ERRCODE_SUBSTRING_ERROR` (class 22, `negative substring length not allowed`).
 const SUBSTRING_ERROR: SqlState = SqlState(*b"22011");
-
-/// PG `MaxAllocSize` minus one: the largest allocation whose size check passes.
-const MAX_ALLOC_SIZE: usize = 0x3FFF_FFFF;
 
 /// Function registry hook (see `crate::func`).
 pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
@@ -793,9 +791,7 @@ fn pad_impl(s: &str, len: i32, fill: &str, left: bool) -> Result<String> {
     if fill.is_empty() {
         return Ok(base.to_string());
     }
-    if target > MAX_ALLOC_SIZE / 4 {
-        return Err(requested_length_too_large());
-    }
+    super::size_limit::padded_result_check(target)?;
     let m = target - base.chars().count();
     let fill_chars: Vec<char> = fill.chars().collect();
     let mut pad = String::with_capacity(m);
@@ -849,9 +845,7 @@ fn repeat(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     }
     let count = n as usize;
     let total = s.len().checked_mul(count).ok_or_else(requested_length_too_large)?;
-    if check_value_size(total).is_err() {
-        return Err(requested_length_too_large());
-    }
+    super::size_limit::text_result_check(total)?;
     Ok(Datum::Text(s.repeat(count)))
 }
 
@@ -900,6 +894,7 @@ fn translate(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     let s = text_arg(a, 0)?;
     let from: Vec<char> = text_arg(a, 1)?.chars().collect();
     let to: Vec<char> = text_arg(a, 2)?.chars().collect();
+    super::size_limit::translate_result_check(s.len())?;
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match from.iter().position(|&f| f == c) {
@@ -940,8 +935,8 @@ fn text_right(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     let s = text_arg(a, 0)?;
     let n = int4_arg(a, 1)? as i64;
     let skip: usize = if n < 0 {
-        // PostgreSQL negates in int4: the smallest value stays negative and skips nothing.
-        (n as i32).wrapping_neg().max(0) as usize
+        // The negation is done in 64 bits, so the smallest int4 skips every character (18.7).
+        (-n) as usize
     } else {
         let len = s.chars().count() as i64;
         if n >= len {
@@ -1223,7 +1218,8 @@ mod tests {
         assert_eq!(call(3061, &[t("abcd"), i(2)], &[]).unwrap(), t("cd"));
         assert_eq!(call(3061, &[t("abcd"), i(-1)], &[]).unwrap(), t("bcd"));
         assert_eq!(call(3061, &[t("abc"), i(5)], &[]).unwrap(), t("abc"));
-        assert_eq!(call(3061, &[t("abc"), i(i32::MIN)], &[]).unwrap(), t("abc"));
+        // Value from PostgreSQL 18.7: the negation of INT_MIN no longer wraps, so it skips everything.
+        assert_eq!(call(3061, &[t("abc"), i(i32::MIN)], &[]).unwrap(), t(""));
         assert_eq!(call(3061, &[t("abc"), i(i32::MIN + 1)], &[]).unwrap(), t(""));
     }
 

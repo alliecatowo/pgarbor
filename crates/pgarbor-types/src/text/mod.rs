@@ -19,3 +19,4 @@ pub mod io;
 pub mod like;
 pub mod locale;
 pub mod regex;
+pub(crate) mod size_limit;
