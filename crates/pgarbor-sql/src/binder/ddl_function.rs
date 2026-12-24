@@ -42,7 +42,7 @@ use crate::diag::{syntax_error_near, ExprClause};
 use super::expr_func::{add_arg_name, is_variadic_marker, variadic_arg_name, variadic_call};
 use crate::diag;
 use crate::ir::{ArrayExpr, BoundCall, BoundCreateFunction, BoundDo, BoundExpr, BoundStatement, CoercionForm, ExprKind, OutputColumn};
-use crate::plpgsql::{compile_body, Compile, Routine};
+use crate::plpgsql::{compile_body, Compile, PlParseError, Routine};
 use crate::parser::{parse, parse_expr_text, Parsed, RawStatement, UNNAMED_PARAM_MARKER};
 
 /// `pg_language` OIDs (builtin::LANGUAGES).
@@ -147,16 +147,20 @@ pub(super) fn check_plpgsql_body(b: &mut Binder<'_>, f: &Function) -> Result<()>
 
 fn check_plpgsql(b: &mut Binder<'_>, routine: &Routine, body: &str) -> Result<()> {
     let cx = Compile { env: b.env, routine, check_syntax: b.env.check_function_bodies() };
+    let warning = |w: PlParseError, b: &mut Binder<'_>| {
+        let n = w.report(body, &routine.name, Some(b.src.text())).with_severity(pgarbor_common::Severity::Warning);
+        b.notice(n);
+    };
     match compile_body(body, &cx) {
         Ok(f) => {
             // The warnings of plpgsql.extra_warnings are sent by the validator (PG `plpgsql_validator`).
-            for w in f.warnings {
-                let n = w.report(body, &routine.name, Some(b.src.text())).with_severity(pgarbor_common::Severity::Warning);
-                b.notice(n);
-            }
+            f.warnings.into_iter().for_each(|w| warning(w, b));
             Ok(())
         }
-        Err(e) => Err(e.report(body, &routine.name, Some(b.src.text()))),
+        Err(mut e) => {
+            std::mem::take(&mut e.earlier).into_iter().for_each(|w| warning(w, b));
+            Err(e.report(body, &routine.name, Some(b.src.text())))
+        }
     }
 }
 

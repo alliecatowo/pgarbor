@@ -140,6 +140,10 @@ pub fn standard_conforming_strings(g: &GucTable) -> Result<bool> {
     bool_setting(g, "standard_conforming_strings")
 }
 
+pub fn escape_string_warning(g: &GucTable) -> Result<bool> {
+    bool_setting(g, "escape_string_warning")
+}
+
 /// `session_replication_role` is `replica`.
 pub fn replica_role(g: &GucTable) -> Result<bool> {
     Ok(g.show("session_replication_role")? == "replica")
