@@ -699,7 +699,7 @@ impl pgarbor_exec::GucAccess for GucTable {
         }
         inner.reserved_prefixes.push(prefix.to_string());
         let under = format!("{}.", prefix.to_ascii_lowercase());
-        let removed: Vec<String> = inner.placeholders.keys().filter(|k| k.starts_with(&under)).cloned().collect();
+        let removed: Vec<String> = inner.placeholders.keys().filter(|k| k.starts_with(&under) && !is_library_setting(k)).cloned().collect();
         inner.saved.retain(|e| !removed.contains(&e.name));
         removed
             .iter()
@@ -781,10 +781,23 @@ fn check_new_custom_name(inner: &GucInner, name: &str) -> Result<()> {
     let Some((prefix, _)) = name.split_once('.') else { return Ok(()) };
     let reserved = inner.reserved_prefixes.iter().find(|p| p.eq_ignore_ascii_case(prefix));
     match reserved {
-        Some(reserved) if !inner.placeholders.contains_key(&name.to_ascii_lowercase()) => Err(invalid_reserved_name(name)
+        Some(reserved) if !inner.placeholders.contains_key(&name.to_ascii_lowercase()) && !is_library_setting(name) => Err(invalid_reserved_name(name)
             .with_detail(format!("\"{reserved}\" is a reserved prefix."))),
         _ => Ok(()),
     }
+}
+
+/// The settings PL/pgSQL defines (PG `_PG_init` of `pl_handler.c`): reserving its prefix keeps their values,
+/// and they can still be set.
+fn is_library_setting(name: &str) -> bool {
+    const PLPGSQL: [&str; 5] = [
+        "plpgsql.check_asserts",
+        "plpgsql.extra_errors",
+        "plpgsql.extra_warnings",
+        "plpgsql.print_strict_params",
+        "plpgsql.variable_conflict",
+    ];
+    PLPGSQL.iter().any(|known| known.eq_ignore_ascii_case(name))
 }
 
 fn invalid_reserved_name(name: &str) -> PgError {

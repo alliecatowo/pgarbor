@@ -36,6 +36,18 @@ fn load_reserves_the_prefix_of_plpgsql() {
     is_error(&mut s, "LOAD 'plpgsql'", "42501", "access to library \"plpgsql\" is not allowed");
 }
 
+/// The settings PL/pgSQL defines keep their values when it is loaded, and are set as before.
+#[test]
+fn loading_plpgsql_keeps_the_settings_it_defines() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "SET plpgsql.print_strict_params = on");
+    execute(&mut s, "LOAD 'plpgsql'");
+    execute(&mut s, "SET plpgsql.extra_errors = 'too_many_rows'");
+    let found = rows(&mut s, "SELECT current_setting('plpgsql.print_strict_params'), current_setting('plpgsql.extra_errors')");
+    assert_eq!(found, [[Datum::Text("on".into()), Datum::Text("too_many_rows".into())]]);
+}
+
 #[test]
 fn running_plpgsql_reserves_its_prefix() {
     let db = Database::in_memory().expect("create");
