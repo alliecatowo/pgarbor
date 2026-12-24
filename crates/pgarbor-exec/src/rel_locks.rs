@@ -83,6 +83,14 @@ pub(crate) fn lock_drop_targets(cx: &mut ExecContext, kind: DropKind, targets: &
 /// removal is not committed yet, so waiting here still keeps readers of the old state safe.
 pub(crate) fn lock_dropped(cx: &mut ExecContext, before: &CatalogSnapshot, dropped: &[ObjectAddress]) -> Result<()> {
     for address in dropped {
+        // A foreign key that goes takes its triggers off both tables (PG `RemoveTriggerById`).
+        if address.class == ObjClass::Constraint
+            && let Some(c) = before.constraint(address.oid).filter(|c| c.parent == 0)
+            && let Some(fk) = c.fk.as_ref()
+        {
+            wait_for(cx, before, fk.ref_table, LockMode::AccessExclusive)?;
+            wait_for(cx, before, c.table, LockMode::AccessExclusive)?;
+        }
         if address.class == ObjClass::Relation && address.sub_id == 0 {
             wait_for(cx, before, address.oid, LockMode::AccessExclusive)?;
             // The default partition takes over the rows of a partition that goes (PG
@@ -121,6 +129,7 @@ pub(crate) fn lock_create_table(cx: &mut ExecContext, spec: &CreateTableSpec) ->
     if let Some(of) = &spec.extra.partition_of {
         lock_relation(cx, of.parent, LockMode::AccessExclusive)?;
         lock_default_partition(cx, of.parent)?;
+        lock_cloned_key_tables(cx, of.parent)?;
     }
     for &parent in &spec.inherits {
         lock_relation(cx, parent, LockMode::ShareUpdateExclusive)?;
@@ -153,6 +162,35 @@ fn lock_cloned_key_tables(cx: &mut ExecContext, table: Oid) -> Result<()> {
         }
     }
     others.into_iter().try_for_each(|other| lock_relation(cx, other, LockMode::ShareRowExclusive))
+}
+
+/// The partition that leaves `parent` gets foreign keys of its own for those declared on `parent` or above
+/// it. PG locks each table they reference, and its partitions, in SHARE ROW EXCLUSIVE mode.
+pub(crate) fn lock_referenced_tables(cx: &mut ExecContext, parent: Oid) -> Result<()> {
+    let env = cx.se.env.clone();
+    let snapshot = env.snapshot();
+    let mut others = Vec::new();
+    for owner in std::iter::once(parent).chain(snapshot.partition_ancestors(parent)) {
+        for c in snapshot.constraints_of(owner) {
+            if let Some(fk) = c.fk.as_ref().filter(|_| c.kind == ConstraintKind::ForeignKey) {
+                others.extend(snapshot.inheritance_tree(fk.ref_table));
+            }
+        }
+    }
+    others.into_iter().try_for_each(|other| lock_relation(cx, other, LockMode::ShareRowExclusive))
+}
+
+/// The tables that a foreign key over column `name` of `table` ties to it.
+fn keyed_through(snapshot: &CatalogSnapshot, table: Oid, name: &str) -> Vec<Oid> {
+    let columns = snapshot.relation(table).map(|r| &r.columns);
+    let Some(attnum) = columns.and_then(|c| c.iter().find(|c| !c.dropped && c.name == name)).map(|c| c.attnum) else {
+        return Vec::new();
+    };
+    let own = snapshot.constraints_of(table).into_iter().filter(|c| c.columns.contains(&attnum));
+    let own = own.filter_map(|c| c.fk.as_ref().map(|f| f.ref_table));
+    let incoming = snapshot.foreign_keys_referencing(table).into_iter();
+    let incoming = incoming.filter(|c| c.fk.as_ref().is_some_and(|f| f.ref_columns.contains(&attnum))).map(|c| c.table);
+    own.chain(incoming).filter(|other| *other != table).collect()
 }
 
 /// PG `AlterTableGetLockLevel` for one command.
@@ -255,6 +293,9 @@ fn lock_detach(cx: &mut ExecContext, parent: Oid, partition: Oid, mode: DetachMo
             lock_relation(cx, default, LockMode::AccessExclusive)?;
         }
     }
+    if mode == DetachMode::Plain {
+        lock_referenced_tables(cx, parent)?;
+    }
     let own = if mode == DetachMode::Concurrently { LockMode::ShareUpdateExclusive } else { LockMode::AccessExclusive };
     lock_relation(cx, partition, own)?;
     if mode != DetachMode::Finalize {
@@ -296,6 +337,21 @@ pub(crate) fn lock_alter_table(cx: &mut ExecContext, table: Oid, commands: &[Alt
         }
         if let AlterTableCmd::DetachPartition { partition, mode } = cmd {
             lock_detach(cx, table, *partition, *mode)?;
+        }
+        // Dropping a foreign key removes its triggers from the referenced table (PG `ATExecDropConstraint`).
+        if let AlterTableCmd::DropConstraint { name, .. } = cmd {
+            let env = cx.se.env.clone();
+            let referenced = env.snapshot().constraints_of(table).into_iter().find(|c| c.name == *name);
+            if let Some(fk) = referenced.and_then(|c| c.fk.as_ref()) {
+                lock_relation(cx, fk.ref_table, LockMode::AccessExclusive)?;
+            }
+        }
+        // A column that goes or changes its type takes the foreign keys on it along, to be removed or made
+        // again: the table at the other end of each is locked (PG `ATExecAlterColumnType`, `RemoveTriggerById`).
+        if let AlterTableCmd::DropColumn { name, .. } | AlterTableCmd::AlterColumnType { column: name, .. } = cmd {
+            for other in keyed_through(cx.se.env.clone().snapshot(), table, name) {
+                lock_relation(cx, other, LockMode::AccessExclusive)?;
+            }
         }
         let AlterTableCmd::AddConstraint(spec) = cmd else { continue };
         if let ConstraintSpecKind::ForeignKey { ref_table, .. } = &spec.kind {
