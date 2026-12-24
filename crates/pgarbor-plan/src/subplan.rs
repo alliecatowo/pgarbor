@@ -363,7 +363,7 @@ pub(crate) struct Correlation {
     /// Parameter values, in the owning level's terms (`Column{levels_up: k - 1}` for `Column{levels_up: k}`).
     pub(crate) args: Vec<BoundExpr>,
     /// Worst volatility of the body's expressions.
-    volatility: Volatility,
+    pub(crate) volatility: Volatility,
 }
 
 impl Default for Correlation {

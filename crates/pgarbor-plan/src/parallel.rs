@@ -115,7 +115,7 @@ pub(crate) fn parallelize(st: &PlannerState<'_>, plan: &mut Plan) -> Result<()> 
     let subplans = plan.subplans.clone();
     let cx = Cx { st, subplans: &subplans };
     let mut gathered = false;
-    for def in plan.subplans.iter_mut().filter(|def| def.is_initplan) {
+    for def in plan.subplans.iter_mut().filter(|def| def.is_initplan && def.n_params == 0) {
         gathered |= descend(cx, &mut def.plan, st.orders_rows)?;
     }
     let subplans = plan.subplans.clone();

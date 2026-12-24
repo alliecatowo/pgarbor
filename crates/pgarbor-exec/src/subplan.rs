@@ -53,8 +53,9 @@ use crate::runtime::{EncodedRow, Executor, HashedRows, Row, SubPlanCache};
 /// sub-plan inside one `OuterRef` frame.
 pub fn eval_subplan(ex: &mut Executor, sp: &SubPlanRef, row: &[Datum]) -> Result<Datum> {
     let idx = sp.plan_id as usize;
+    // An InitPlan with parameters (the MIN/MAX lookup inside a correlated sub-query) runs on every evaluation.
     let (volatile, is_initplan) = match ex.rt.subplans.get(idx) {
-        Some(s) => (matches!(s.volatility, Volatility::Volatile), s.is_initplan),
+        Some(s) => (matches!(s.volatility, Volatility::Volatile), s.is_initplan && s.n_params == 0),
         None => return Err(PgError::internal(format!("sub-plan {} is not in the runtime", sp.plan_id))),
     };
     // Uncorrelated sub-plans (PG InitPlan) are executed once per execution. `ANY` and `ALL` are never

@@ -10,6 +10,7 @@ use crate::logical::{LogicalAggregate, LogicalNode, LogicalPlan, LogicalScan, Sc
 use crate::plan::{Estimate, LimitNode, NodeKind, OutCol, PlanNode, ProjectNode, ResultNode, SortKeySpec, SubPlanDef};
 use crate::scan_cost::{Cost, FUZZ};
 use crate::sort_limit::columns_of;
+use crate::subplan::Correlation;
 use crate::wanted::{RowCount, Share};
 
 /// One aggregate and the way to its row.
@@ -49,10 +50,8 @@ pub(crate) fn by_index(
     }
     let LogicalNode::Scan(scan) = &a.input.node else { return Ok(None) };
     let ScanSource::Table { is_virtual: false, .. } = &scan.source else { return Ok(None) };
-    let foreign = |q: &BoundExpr| {
-        q.contains_sublink() || q.any(&mut |e| matches!(&e.kind, ExprKind::Column(c) if c.levels_up > 0))
-    };
-    if scan.with_rowid || !scan.system.is_empty() || scan.policies.iter().map(|p| &p.qual).chain(&scan.quals).any(foreign) {
+    let has_sublink = scan.policies.iter().map(|p| &p.qual).chain(&scan.quals).any(BoundExpr::contains_sublink);
+    if scan.with_rowid || !scan.system.is_empty() || has_sublink {
         return Ok(None);
     }
     let Some(calls) = a.aggrefs.iter().map(as_first).collect::<Option<Vec<_>>>() else { return Ok(None) };
@@ -71,9 +70,8 @@ pub(crate) fn by_index(
     let lookups: f64 = found.iter().map(|f| cost_of(&f.scan).total).sum();
     let per_row = crate::cost::CPU_OPERATOR_COST * transitions;
     let whole = child.est.total_cost + per_row * child.est.rows;
-    // The other plan was found first and wins when both cost the same.
     let (indexed, all) = (lookups + crate::cost::CPU_TUPLE_COST, whole + crate::cost::CPU_TUPLE_COST);
-    if indexed > all || (all <= indexed * FUZZ && whole <= lookups * FUZZ) {
+    if reading_all_wins(Cost { startup: whole, total: all }, Cost { startup: lookups, total: indexed }) {
         return Ok(None);
     }
 
@@ -81,7 +79,6 @@ pub(crate) fn by_index(
     for First { call, scan: plan } in &found {
         let names = st.range_names.get(a.input.level as usize).cloned().unwrap_or_default();
         let level = st.enter_level(names);
-        st.leave_level();
         let mut plan = plan.clone();
         // The members of a tree are read once for each aggregate, and each time under names of their own.
         at_level(&mut plan, a.input.level, level);
@@ -99,14 +96,21 @@ pub(crate) fn by_index(
         limit.vars = vec![arg.clone()];
         limit.est = est;
         limit.level = level;
+        // Columns of enclosing queries become parameters. PostgreSQL still calls such a plan an InitPlan: it runs
+        // once for every run of the query it belongs to.
+        let mut corr = Correlation::default();
+        let correlated = crate::subplan::correlate_body(st, &mut limit, &mut corr);
+        st.leave_level();
+        correlated?;
         let plan_id = st.subplans.len() as u32;
-        let volatility = Volatility::Stable;
-        st.subplans.push(SubPlanDef { id: plan_id, kind: SubLinkKind::Scalar, plan: limit, n_params: 0, is_initplan: true, volatility });
-        results.push((*call, plan_id));
+        let n_params = corr.args.len() as u32;
+        let volatility = corr.volatility.max(Volatility::Stable);
+        st.subplans.push(SubPlanDef { id: plan_id, kind: SubLinkKind::Scalar, plan: limit, n_params, is_initplan: true, volatility });
+        results.push((*call, plan_id, corr.args));
     }
     let value_of = |call: &Aggref, ty: TypeId, collation| {
-        let (_, plan_id) = results.iter().find(|(c, _)| c.agg == call.agg && c.args == call.args)?;
-        let sub = SubPlanRef { plan_id: *plan_id, kind: SubLinkKind::Scalar, test: None, ops: Vec::new(), eq_ops: Vec::new(), args: Vec::new(), use_hash: false };
+        let (_, plan_id, args) = results.iter().find(|(c, ..)| c.agg == call.agg && c.args == call.args)?;
+        let sub = SubPlanRef { plan_id: *plan_id, kind: SubLinkKind::Scalar, test: None, ops: Vec::new(), eq_ops: Vec::new(), args: args.clone(), use_hash: false };
         Some(BoundExpr { collation, ..BoundExpr::new(ExprKind::SubPlan(Box::new(sub)), ty) })
     };
     let replaced = |e: BoundExpr| {
@@ -133,6 +137,8 @@ fn first_row(st: &mut PlannerState, input: &LogicalPlan, scan: &LogicalScan, arg
     let mut quals = vec![BoundExpr::new(ExprKind::NullTest(Box::new(test)), TypeId::BOOL)];
     quals.extend(scan.policies.iter().map(|p| &p.qual).chain(&scan.quals).filter(|q| **q != quals[0]).cloned().collect::<Vec<_>>());
     crate::planner::drop_null_tests(st, scan, &mut quals);
+    // The plan is a query level below this one: what is outside is one level further out.
+    let quals = quals.into_iter().map(one_level_down).collect::<Result<Vec<_>>>()?;
     let reads = scan.reads.as_ref().map(|_| ScanReads { columns: columns_of(std::slice::from_ref(arg)), ..ScanReads::default() });
     let scan = LogicalScan { quals, reads, ..scan.clone() };
     let expr = arg.clone();
@@ -149,6 +155,40 @@ fn first_row(st: &mut PlannerState, input: &LogicalPlan, scan: &LogicalScan, arg
         }
     }
     Ok(None)
+}
+
+/// Whether the plan that reads all rows replaces the index lookups, which were found first (PG `add_path`,
+/// `compare_path_costs_fuzzily`).
+fn reading_all_wins(all: Cost, indexed: Cost) -> bool {
+    if indexed.total > all.total * FUZZ {
+        return true;
+    }
+    if all.total > indexed.total * FUZZ {
+        return false;
+    }
+    if indexed.startup > all.startup * FUZZ {
+        return true;
+    }
+    if all.startup > indexed.startup * FUZZ {
+        return false;
+    }
+    // The same within the fuzz: only what is really cheaper replaces the older one.
+    const EXACT: f64 = 1.0000000001;
+    if indexed.total > all.total * EXACT {
+        return true;
+    }
+    all.total <= indexed.total * EXACT && indexed.startup > all.startup * EXACT
+}
+
+fn one_level_down(e: BoundExpr) -> Result<BoundExpr> {
+    e.transform(&mut |mut n: BoundExpr| {
+        if let ExprKind::Column(c) = &mut n.kind {
+            if c.levels_up > 0 {
+                c.levels_up += 1;
+            }
+        }
+        Ok(n)
+    })
 }
 
 /// Move the nodes of the query level `from` in `node` to the level `to`.
