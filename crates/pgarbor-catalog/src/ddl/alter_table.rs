@@ -908,6 +908,10 @@ impl<'a> CatalogTxn<'a> {
         let snap = self.snapshot()?;
         let env = self.env()?;
 
+        // PG looks for what holds values of a composite type before it looks at what reads the attribute.
+        if rel.kind == RelKind::CompositeType {
+            self.refuse_row_type_use(&rel)?;
+        }
         // Views / matviews reading the column.
         for r in snap.user_relations() {
             if let Some(v) = &r.view {
