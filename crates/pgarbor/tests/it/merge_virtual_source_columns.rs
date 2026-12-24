@@ -86,6 +86,8 @@ fn a_join_as_the_source_has_whole_rows_of_its_columns() {
         (merge("JOIN", update, "ROW(w.id, x, y)"), r#"(1,"(,,9)","(,,3)") (3,"(,,9)","(,,3)")"#),
         (merge("LEFT JOIN", update, "ROW(w.id, x, y, x.ctid)"), r#"(1,"(,,9)",,)"#),
         (merge("FULL JOIN", update, "ROW(w.id, x, y)"), "(1,,)"),
+        // The names inside the join stay visible to the actions that have no row of it.
+        (merge("JOIN", "AND NOT x IS NULL AND x.k = 9 THEN UPDATE SET c = x::text", "ROW(w.id, w.c, x IS NULL)"), r#"(1,"(,,9)",f) (3,"(,,9)",f)"#),
     ] {
         assert_eq!(rows(&mut s, &sql), expected, "{sql}");
         execute(&mut s, "ROLLBACK");

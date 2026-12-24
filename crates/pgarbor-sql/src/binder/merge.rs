@@ -453,9 +453,13 @@ fn set_visibility(b: &mut Binder, rt: u32, rel_visible: bool, cols_visible: bool
 /// Shows or hides the namespace items of the source, which start at `from`; `shown` is what each of them
 /// shows when the source is visible.
 fn set_source_visibility(b: &mut Binder, from: usize, shown: &[(bool, bool)], visible: bool) -> Result<()> {
-    for (item, (rel, cols)) in b.scope_mut()?.namespace.iter_mut().skip(from).zip(shown) {
-        item.rel_visible = visible && *rel;
-        item.cols_visible = visible && *cols;
+    // PG `setNamespaceForMergeWhen` hides only the source itself. Of a join that is its own item, the last one, and
+    // its `USING` alias; the tables inside keep their names.
+    let last = shown.len().saturating_sub(1);
+    for (at, (item, (rel, cols))) in b.scope_mut()?.namespace.iter_mut().skip(from).zip(shown).enumerate() {
+        let own = at == last || (at + 1 == last && item.using_alias);
+        item.rel_visible = (visible || !own) && *rel;
+        item.cols_visible = (visible || !own) && *cols;
     }
     Ok(())
 }
