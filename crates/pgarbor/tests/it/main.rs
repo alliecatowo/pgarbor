@@ -263,6 +263,7 @@ mod time_and_text_output;
 mod functions_a_b;
 mod outer_with_queries;
 mod grouped_sub_selects;
+mod row_sub_selects;
 mod lock_partitioned_rows;
 mod secured_system_columns;
 mod lock_sub_selects;

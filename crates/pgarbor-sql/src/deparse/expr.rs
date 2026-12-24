@@ -763,6 +763,16 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
             Ok(())
         }
         ExprKind::FieldSelect(f) => {
+            // A column of the row a sub-plan returns is named by its place there.
+            if let ExprKind::SubPlan(p) = &f.arg.kind {
+                if p.kind == SubLinkKind::Row {
+                    require_explain(ctx)?;
+                    ctx.namer.subplan(p.plan_id).ok_or_else(|| PgError::internal("could not deparse subplan"))?;
+                    let what = if p.args.is_empty() { "InitPlan" } else { "SubPlan" };
+                    out.push_str(&format!("({what} {}).col{}", p.plan_id + 1, f.field));
+                    return Ok(());
+                }
+            }
             let need_parens = !matches!(f.arg.kind, ExprKind::Subscript(_) | ExprKind::FieldSelect(_));
             if need_parens {
                 out.push('(');
@@ -1169,6 +1179,13 @@ fn subplan_expr(ctx: &DeparseCtx, p: &SubPlanRef, out: &mut String) -> Result<()
     // A sub-query with one result that reads nothing of the query around it runs once, as an init plan.
     let initplan = !tested && p.args.is_empty();
     let plan = format!("{}SubPlan {number}", if p.use_hash { "hashed " } else { "" });
+    // A row comparison shows what it compares (PG `ROWCOMPARE_SUBLINK`).
+    if let (SubLinkKind::Row, Some(compared)) = (p.kind, &p.test) {
+        out.push('(');
+        expr(ctx, compared, out)?;
+        out.push(')');
+        return Ok(());
+    }
     if tested {
         let test = p.test.as_deref().ok_or_else(|| PgError::internal("ANY/ALL subplan without a test"))?;
         let left: Vec<&BoundExpr> = match &test.kind {
