@@ -98,3 +98,41 @@ fn the_whole_row_of_an_unmatched_join_alias_is_null() {
                RIGHT JOIN (VALUES (0)) AS l(x) ON false";
     assert_eq!(rows(&mut s, sql), vec![vec![Datum::Bool(true)]]);
 }
+
+#[test]
+fn a_condition_that_reads_no_relation_of_a_join_still_filters_it() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE b (id int4)");
+    execute(&mut s, "CREATE TABLE t (x int4)");
+    execute(&mut s, "INSERT INTO b VALUES (1)");
+    execute(&mut s, "INSERT INTO t VALUES (1), (2)");
+    let got = rows(&mut s, "SELECT (SELECT count(*) FROM b b1, b b2 WHERE t.x = 1) FROM t ORDER BY x");
+    assert_eq!(got, vec![vec![Datum::Int8(1)], vec![Datum::Int8(0)]]);
+    execute(&mut s, "CREATE FUNCTION f(admin bool) RETURNS int8 LANGUAGE plpgsql AS 'BEGIN RETURN (SELECT count(*) FROM b b1, b b2 WHERE admin = true); END'");
+    assert_eq!(rows(&mut s, "SELECT f(false), f(true)"), vec![vec![Datum::Int8(0), Datum::Int8(1)]]);
+    execute(&mut s, "CREATE ROLE reader");
+    execute(&mut s, "GRANT SELECT ON b TO reader");
+    execute(&mut s, "ALTER TABLE b ENABLE ROW LEVEL SECURITY");
+    execute(&mut s, "CREATE POLICY p ON b USING (current_setting('app.admin', true) = 'on')");
+    execute(&mut s, "SET ROLE reader");
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM b b1, b b2"), vec![vec![Datum::Int8(0)]]);
+}
+
+#[test]
+fn in_over_a_volatile_sort_does_not_run_it_for_each_outer_row() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE su (x int4, y int4)");
+    execute(&mut s, "CREATE TABLE tt (x int8, y int4)");
+    execute(&mut s, "INSERT INTO su VALUES (1, 1), (2, 2)");
+    execute(&mut s, "INSERT INTO tt VALUES (1, 1), (2, 2), (3, 3), (4, 4)");
+    execute(&mut s, "CREATE SEQUENCE s");
+    // A test that no hash table answers: PostgreSQL still reads the sub-query once, so at most one value per row of it.
+    for test in ["x IN (SELECT su.x", "(y, y) IN (SELECT su.x, su.y"] {
+        execute(&mut s, "SELECT setval('s', 1, false)");
+        let got = rows(&mut s, &format!("SELECT count(*) FROM tt WHERE {test} FROM su ORDER BY nextval('s'))"));
+        assert_eq!(got, vec![vec![Datum::Int8(2)]], "{test}");
+        assert!(matches!(rows(&mut s, "SELECT last_value FROM s")[0][0], Datum::Int8(v) if v <= 2), "{test}");
+    }
+}

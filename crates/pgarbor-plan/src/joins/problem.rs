@@ -836,7 +836,9 @@ impl Problem {
             let expr = clause.expr.clone();
             self.note_needed(&expr, at);
         }
-        if clause.families.is_empty() {
+        // A condition that reads nothing of this level gates the join as it stands: a class of two such values would
+        // have no relation left to compare them at.
+        if clause.families.is_empty() || named.is_empty() {
             return self.assign(clause);
         }
         if !of_outer {
