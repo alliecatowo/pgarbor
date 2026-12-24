@@ -113,3 +113,43 @@ fn dump_refuses_a_column_grant_on_a_view_rather_than_losing_it() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("column privileges of a view"));
 }
+
+/// `\g`, `\gx`, `\gset` and `\gexec` end their statements; `\g` alone sends the previous query
+/// again; the expected bytes are psql 18.6's for the same input.
+#[test]
+fn send_commands_end_statements_and_store_or_run_their_results() {
+    let (code, out, err) = shell("select 1 as a \\gset p_\n\\echo :p_a\nselect 'select 7 as z' \\gexec\nselect 1 where false \\gset\nselect 2 \\gx\n\\g\nselect 3 as c, null as n \\gset q_\n\\echo [:q_c] [:q_n]\nselect 4 \\gset x_\ncreate temp table tg(x int) \\gset\nselect 'select 5' \\gexec\n");
+    assert_eq!(code, 0);
+    assert_eq!(out, "1\n z \n---\n 7\n(1 row)\n\n-[ RECORD 1 ]\n?column? | 2\n\n ?column? \n----------\n        2\n(1 row)\n\n[3] [:q_n]\nCREATE TABLE\n ?column? \n----------\n        5\n(1 row)\n\n");
+    assert_eq!(err, "no rows returned for \\gset\ninvalid variable name: \"x_?column?\"\n");
+}
+
+/// `\gdesc` lists the columns of a result without running the statement, or says there are none.
+#[test]
+fn gdesc_lists_columns_without_running_the_statement() {
+    let (code, out, err) = shell("select 1 as a, 'x'::text as bb \\gdesc\nselect nope \\gdesc\n\\echo next\ncreate temp table td(x int) \\gdesc\nselect 1 where false \\gdesc\n");
+    assert_eq!(code, 0);
+    assert_eq!(out, " Column |  Type   \n--------+---------\n a      | integer\n bb     | text\n(2 rows)\n\nnext\nThe command has no result, or the result has no columns.\n  Column  |  Type   \n----------+---------\n ?column? | integer\n(1 row)\n\n");
+    assert_eq!(err, "ERROR:  column \"nope\" does not exist\nLINE 1: select nope \n               ^\n");
+}
+
+/// `\;` inside a line separates statements, each with its own result; the expected bytes are
+/// psql 18.6's for the same input.
+#[test]
+fn backslash_semicolon_runs_each_part_with_its_own_result() {
+    let (code, out, err) = shell("select 1 as a \\; select 2 as b;\nselect 3 \\; select 4 \\g\n\\echo done\n");
+    assert_eq!(code, 0);
+    assert_eq!(out, " a \n---\n 1\n(1 row)\n\n b \n---\n 2\n(1 row)\n\n ?column? \n----------\n        3\n(1 row)\n\n ?column? \n----------\n        4\n(1 row)\n\ndone\n");
+    assert_eq!(err, "");
+}
+
+/// `\set` takes a quoted value without its quotes; `:'name'`, `:"name"` and `:{?name}` expand; the
+/// result variables ERROR, SQLSTATE, ROW_COUNT and LAST_ERROR_MESSAGE follow each query. The expected
+/// bytes are psql 18.6's for the same input.
+#[test]
+fn variables_expand_and_result_variables_follow_each_query() {
+    let (code, out, err) = shell("\\set v 'hi there'\nselect :'v' as q, :\"v\" as dq;\n\\echo :{?v} :{?nope}\nselect 1 from generate_series(1,3);\n\\echo :ROW_COUNT :SQLSTATE\nselect nope;\n\\echo [:ERROR] [:SQLSTATE] [:LAST_ERROR_MESSAGE]\n\\unset v\n\\echo [:v]\n\\set n 5\n\\echo :n\n");
+    assert_eq!(code, 0);
+    assert_eq!(out, "TRUE FALSE\n ?column? \n----------\n        1\n        1\n        1\n(3 rows)\n\n3 00000\n[true] [42703] [column \"nope\" does not exist]\n[:v]\n5\n");
+    assert_eq!(err, "ERROR:  column \"hi there\" does not exist\nLINE 1: select 'hi there' as q, \"hi there\" as dq;\n                                ^\nERROR:  column \"nope\" does not exist\nLINE 1: select nope;\n               ^\n");
+}

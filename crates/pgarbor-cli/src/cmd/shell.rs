@@ -16,6 +16,7 @@ use crate::exit::Exit;
 use crate::{open, paths, render, sql_script};
 use rustyline::error::ReadlineError;
 use crate::cmd::shell_meta::{self, MetaOutcome, ShellSettings};
+use crate::cmd::shell_send;
 use crate::cmd::shell_tools;
 use crate::sql_script::{ItemKind, ScriptItem, ScriptSplitter, SplitState};
 
@@ -262,7 +263,7 @@ fn run_command(ctx: &mut Ctx, session: &mut Session, text: &str, branch: &str) -
 }
 
 /// psql's `ON_ERROR_STOP`: off unless set to something other than a false value.
-fn stops_on_error(settings: &ShellSettings) -> bool {
+pub(crate) fn stops_on_error(settings: &ShellSettings) -> bool {
     settings.variables.get("ON_ERROR_STOP").is_some_and(|value| {
         !matches!(value.to_ascii_lowercase().as_str(), "off" | "false" | "no" | "0")
     })
@@ -319,6 +320,10 @@ pub(crate) fn run_lines(ctx: &mut Ctx, session: &mut Session, settings: &mut She
                 ItemKind::Statement | ItemKind::CopyFromStdin { .. } => {
                     let query = if terminated && item.kind == ItemKind::Statement { sql_script::query_text(&item.text) } else { item.text.clone() };
                     run_statement(ctx, session, settings, &item, &query)?;
+                }
+                ItemKind::Sent { .. } if settings.skipping() => {}
+                ItemKind::Sent { ref command } => {
+                    if let Err(e) = shell_send::run_sent(ctx, session, settings, &item, command) { e.render(ctx); ctx.failed = true; }
                 }
                 ItemKind::Meta => match shell_meta::run_meta(ctx, session, settings, branch, &item.text) {
                     Ok(MetaOutcome::Continue) => (),
@@ -417,22 +422,59 @@ pub(crate) fn timing_line(ms: f64) -> String {
 
 /// Runs one statement and prints what it returned.
 fn run_statement(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, item: &ScriptItem, query: &str) -> CliResult<()> {
+    let text = shell_meta::interpolate(query, &settings.variables);
+    if matches!(item.kind, ItemKind::Statement) { settings.previous_query = Some(text.clone()); }
+    print_query(ctx, session, settings, item, &text, true)
+}
+
+/// psql's result variables after a query the user entered: ERROR, SQLSTATE, ROW_COUNT, and for an
+/// error LAST_ERROR_SQLSTATE and LAST_ERROR_MESSAGE. Only the last result counts.
+pub(crate) fn set_result_variables(settings: &mut ShellSettings, out: &pgarbor::SimpleQueryOutput) {
+    let variables = &mut settings.variables;
+    match &out.error {
+        None => {
+            let rows = match out.statements.last().map(|s| &s.result) {
+                Some(result) => result.tag().split_whitespace().last().and_then(|n| n.parse::<u64>().ok()).unwrap_or(0),
+                None => 0,
+            };
+            variables.insert("ERROR".into(), "false".into());
+            variables.insert("SQLSTATE".into(), "00000".into());
+            variables.insert("ROW_COUNT".into(), rows.to_string());
+        }
+        Some(err) => {
+            let code = err.sqlstate.code().to_owned();
+            variables.insert("ERROR".into(), "true".into());
+            variables.insert("SQLSTATE".into(), code.clone());
+            variables.insert("ROW_COUNT".into(), "0".into());
+            variables.insert("LAST_ERROR_SQLSTATE".into(), code);
+            variables.insert("LAST_ERROR_MESSAGE".into(), err.message.clone());
+        }
+    }
+}
+
+/// Sends `text` as it is, and gives the outcome. Interactive use cancels it on Ctrl-C.
+pub(crate) fn run_text(session: &mut Session, settings: &ShellSettings, text: &str) -> pgarbor::SimpleQueryOutput {
+    if settings.interactive {
+        query_until_interrupted(session, text)
+    } else {
+        session.simple_query_raw(text)
+    }
+}
+
+/// Sends `text` (already with its variables substituted) and prints its results, timing and errors.
+pub(crate) fn print_query(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, item: &ScriptItem, text: &str, user: bool) -> CliResult<()> {
     let start = Instant::now();
     let copy = crate::copy_io::install(session, item);
-    let text = shell_meta::interpolate(query, &settings.variables);
-    if settings.single_step && !single_step_confirmed(ctx, &text) {
+    if settings.single_step && !single_step_confirmed(ctx, text) {
         return Ok(());
     }
     if settings.echo_queries {
-        ctx.out_line(&text);
+        ctx.out_line(text);
     }
-    let mut out = if settings.interactive {
-        query_until_interrupted(session, &text)
-    } else {
-        session.simple_query_raw(&text)
-    };
+    let mut out = run_text(session, settings, text);
     session.set_copy_channel(None);
-    crate::copy_io::hide_stdout_tags(&text, &mut out);
+    crate::copy_io::hide_stdout_tags(text, &mut out);
+    if user { set_result_variables(settings, &out); }
     ctx.out.write_all(&copy.take()).map_err(|e| CliError::io("could not write COPY data", &e))?;
     let format = settings.format.unwrap_or(crate::cli::FormatArg::Table);
     for statement in &out.statements {
@@ -443,11 +485,11 @@ fn run_statement(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSetti
         }
         render::print_result_with(ctx, session, statement, format, &settings.display)?;
     }
-    if matches!(item.kind, ItemKind::Statement) {
+    if matches!(item.kind, ItemKind::Statement | ItemKind::Sent { .. }) {
         shell_tools::remember(settings, &item.text, out.statements);
     }
     if let Some(err) = out.error {
-        render::print_error_in(ctx, session, &text, &err)?;
+        render::print_error_in(ctx, session, text, &err)?;
         if settings.echo_errors {
             let _ = writeln!(ctx.err, "{}STATEMENT:  {text}", ctx.at);
         }
@@ -585,6 +627,8 @@ pub(crate) fn process_items(ctx: &mut Ctx, session: &mut Session, settings: &mut
                 let query = if item.kind == ItemKind::Statement { sql_script::query_text(&item.text) } else { item.text.clone() };
                 run_statement(ctx, session, settings, &item, &query)?;
             }
+            ItemKind::Sent { .. } if settings.skipping() => {}
+            ItemKind::Sent { ref command } => shell_send::run_sent(ctx, session, settings, &item, command)?,
             ItemKind::Meta => if shell_meta::run_meta(ctx, session, settings, branch, &item.text)? == MetaOutcome::Quit { return Ok(true); },
         }
     }

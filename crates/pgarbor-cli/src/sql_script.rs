@@ -22,16 +22,26 @@ pub enum ItemKind {
     CopyFromStdin { data: Vec<u8> },
     /// A backslash command line.
     Meta,
+    /// A statement that a `\g`-family command ends and sends (`\g`, `\gx`, `\gset`, `\gexec`, ...).
+    /// `text` is the SQL before the command, which has no `;`; `command` is the backslash command
+    /// with its argument, without the newline.
+    Sent { command: String },
 }
 
 /// The query psql sends for a statement ended by `;`: the blank and `--` comment lines before it are
 /// not part of the query, and the `;` is.
 pub fn query_text(statement: &str) -> String {
+    format!("{};", sent_query_text(statement))
+}
+
+/// The query psql sends for a statement that a `\g`-family command ends: the same text without the
+/// `;`, which psql does not add.
+pub fn sent_query_text(statement: &str) -> String {
     let mut rest = statement.trim_start();
     while rest.starts_with("--") {
         rest = rest.split_once('\n').map_or("", |(_, after)| after).trim_start();
     }
-    format!("{rest};")
+    rest.to_owned()
 }
 
 /// psql's restricted mode. `pg_dump` opens it at the start of a script with `\restrict KEY` and
@@ -97,6 +107,15 @@ enum LexState {
     Dollar(String),
     Block(u32),
     LineComment,
+}
+
+/// Backslash commands that end a statement and send it (psql's query-sending commands).
+const SEND_COMMANDS: [&str; 6] = ["g", "gx", "gset", "gexec", "gdesc", "crosstabview"];
+
+/// The name of the send command that `text` starts with (`\g`, `\gset`, ...), if it starts with one.
+fn send_command_word(text: &str) -> Option<&'static str> {
+    let word: String = text.strip_prefix('\\')?.chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
+    SEND_COMMANDS.iter().copied().find(|name| *name == word)
 }
 
 fn identifier_char(c: char) -> bool { c.is_ascii_alphanumeric() || c == '_' || c == '$' }
@@ -271,13 +290,51 @@ impl ScriptSplitter {
                 self.copy_sql = Some(sql);
                 return Ok(Vec::new());
             }
+            if send_command_word(line.trim_start()).is_some() {
+                return self.end_with_send("", line.trim_start());
+            }
             self.buf.clear();
             self.item_no += 1;
             return Ok(vec![ScriptItem { kind: ItemKind::Meta, text: line.trim_end_matches(['\n', '\r']).to_owned(), line: self.line_no, index: self.item_no }]);
         }
+        if let Some(at) = self.send_command_at(line) {
+            return self.end_with_send(&line[..at], &line[at..]);
+        }
         if self.buf.is_empty() { self.start_line = self.line_no; }
         self.buf.push_str(line);
         Ok(self.drain_statements())
+    }
+
+    /// Byte offset in `line` of a `\g`-family command that ends the statement being typed. Only a
+    /// backslash outside quotes and comments counts.
+    fn send_command_at(&self, line: &str) -> Option<usize> {
+        for (at, _) in line.match_indices('\\') {
+            if send_command_word(&line[at..]).is_none() { continue; }
+            let (_, state, _, _) = lex(&format!("{}{}", self.buf, &line[..at]));
+            if state == LexState::Normal { return Some(at); }
+        }
+        None
+    }
+
+    /// Ends the statement with a `\g`-family command: the statements `head` completes with `;` run
+    /// as usual, and what is left of `head` is sent with `command` (the rest of the line).
+    fn end_with_send(&mut self, head: &str, command: &str) -> Result<Vec<ScriptItem>, CliError> {
+        if self.buf.is_empty() { self.start_line = self.line_no; }
+        self.buf.push_str(head);
+        let mut items = self.drain_statements();
+        if self.copy_data.is_some() {
+            return Err(CliError::from(pgarbor_common::PgError::unimplemented("PSQL-SEND-COPY", "a \\g command after COPY FROM stdin on the same line")));
+        }
+        let text = std::mem::take(&mut self.buf);
+        self.item_no += 1;
+        items.push(ScriptItem {
+            kind: ItemKind::Sent { command: command.trim_end_matches(['\n', '\r']).to_owned() },
+            text,
+            line: self.start_line,
+            index: self.item_no,
+        });
+        self.start_line = self.line_no;
+        Ok(items)
     }
 
     /// True when `buf` holds nothing but white space and finished comments, as between the
@@ -295,7 +352,9 @@ impl ScriptSplitter {
         let mut items = Vec::new();
         let mut consumed_chars = 0usize;
         for semi in semis {
-            let prefix: String = self.buf.chars().take(semi).skip(consumed_chars).collect();
+            let mut prefix: String = self.buf.chars().take(semi).skip(consumed_chars).collect();
+            // `\;` is psql's own statement separator: the backslash is not part of the statement.
+            if prefix.ends_with('\\') { prefix.pop(); }
             let (_, _, _, meaningful) = lex(&prefix);
             if meaningful {
                 // Only the leading blanks go: psql sends the blanks before the `;` too, and an
@@ -428,6 +487,39 @@ mod tests {
         // Inside a comment or a string a backslash is text.
         let items = split_script("/* a\n\\restrict k\n*/ select '\n\\echo';").expect("valid script");
         assert_eq!(items.len(), 1);
+    }
+
+    #[test]
+    fn a_backslash_semicolon_separates_statements_without_its_backslash() {
+        let items = split_script("select 1 as a \\; select 2 as b;\n").expect("valid script");
+        let texts: Vec<_> = items.iter().map(|i| i.text.as_str()).collect();
+        assert_eq!(texts, ["select 1 as a", "select 2 as b"], "{items:?}");
+    }
+
+    #[test]
+    fn a_send_command_ends_the_statement_it_follows() {
+        let items = split_script("select 1 as a \\gset p_\nselect 2 \\g | cat\nselect 3 \\gx\n").expect("valid script");
+        assert_eq!(items.len(), 3, "{items:?}");
+        assert_eq!(items[0].text, "select 1 as a ");
+        assert_eq!(items[0].kind, ItemKind::Sent { command: "\\gset p_".into() });
+        assert_eq!(items[1].kind, ItemKind::Sent { command: "\\g | cat".into() });
+        assert_eq!(items[2].kind, ItemKind::Sent { command: "\\gx".into() });
+        assert_eq!(sent_query_text(&items[0].text), "select 1 as a ");
+    }
+
+    #[test]
+    fn a_send_command_inside_a_string_or_comment_is_text() {
+        let items = split_script("select 'a\\g';\nselect 2 -- \\g\n;\n").expect("valid script");
+        assert_eq!(items.len(), 2, "{items:?}");
+        assert!(items.iter().all(|i| i.kind == ItemKind::Statement));
+    }
+
+    #[test]
+    fn a_send_command_on_its_own_line_with_nothing_pending_has_empty_text() {
+        let items = split_script("select 1;\n\\g\n").expect("valid script");
+        assert_eq!(items.len(), 2, "{items:?}");
+        assert_eq!(items[1].kind, ItemKind::Sent { command: "\\g".into() });
+        assert_eq!(items[1].text, "");
     }
 
     /// Texts from psql 18.6.

@@ -62,6 +62,9 @@ pub struct ShellSettings {
     pub env: BTreeMap<String, Option<String>>,
     /// psql `-s`: each query waits for a line on standard input before it is sent.
     pub single_step: bool,
+    /// The query most recently sent, as psql keeps it: a send command with no statement before it
+    /// sends this again.
+    pub previous_query: Option<String>,
 }
 
 /// One open `\if` block: whether its current branch runs, and whether a branch of it has run
@@ -464,7 +467,16 @@ fn set_variable(ctx: &mut Ctx, settings: &mut ShellSettings, arg: &str) {
         Some((name, value)) => (name, value.trim()),
         None => (arg, ""),
     };
-    settings.variables.insert(name.to_owned(), value.to_owned());
+    settings.variables.insert(name.to_owned(), unquote_value(value));
+}
+
+/// The value of `\set`: a single-quoted value is taken without its quotes, with `''` for a quote,
+/// as psql reads it.
+fn unquote_value(value: &str) -> String {
+    match value.strip_prefix('\'').and_then(|rest| rest.strip_suffix('\'')) {
+        Some(inner) => inner.replace("''", "'"),
+        None => value.to_owned(),
+    }
 }
 
 /// `\i FILE` runs the commands of FILE as if they were typed here; `\ir` resolves a relative FILE
@@ -590,7 +602,7 @@ fn switch_branch(ctx: &mut Ctx, session: &mut Session, target: &str) -> Result<M
 }
 
 /// Strips one pair of matching surrounding quotes from a file argument.
-fn unquote_argument(text: &str) -> &str {
+pub(crate) fn unquote_argument(text: &str) -> &str {
     for quote in ['"', '\''] {
         if let Some(inner) = text.strip_prefix(quote).and_then(|rest| rest.strip_suffix(quote)) {
             return inner;

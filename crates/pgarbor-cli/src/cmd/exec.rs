@@ -125,7 +125,10 @@ fn execute_items(ctx: &mut Ctx, args: &ExecArgs, session: &mut Session, branch: 
                     if !args.continue_on_error { break; }
                 }
             },
-            ItemKind::CopyFromStdin { .. } | ItemKind::Statement => {
+            ItemKind::Sent { command } if command.as_str() != "\\g" => {
+                return Err(crate::ctx::CliError::from(pgarbor_common::PgError::unimplemented("CLI-09", &format!("{command} in exec"))));
+            }
+            ItemKind::CopyFromStdin { .. } | ItemKind::Statement | ItemKind::Sent { .. } => {
                 let copy = crate::copy_io::install(session, item);
                 // Under --watch the loop owns Ctrl-C, so a Ctrl-C cancels the run in progress.
                 let mut output = if args.watch.is_some() {
