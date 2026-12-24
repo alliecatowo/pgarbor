@@ -20,6 +20,17 @@ fn load_reserves_the_prefix_of_plpgsql() {
     let reserved = "invalid configuration parameter name \"plpgsql.extra_foo_warnings\"";
     is_error(&mut s, "SET plpgsql.extra_foo_warnings = true", "42602", reserved);
     is_error(&mut s, "LOAD 'nosuch'", "58P01", "could not access file \"nosuch\": No such file or directory");
+    // A file that is there is not reported as missing: PostgreSQL fails in the loader, PGArbor has none.
+    let dir = tempfile::tempdir().expect("dir");
+    let library = dir.path().join("lib.so");
+    std::fs::write(&library, "not a library").expect("write");
+    for path in [library.clone(), library.with_extension("")] {
+        let e = s.simple_query(&format!("LOAD '{}'", path.display())).expect_err("load");
+        assert_eq!(e.sqlstate.code(), "0A000");
+    }
+    let gone = dir.path().join("gone");
+    let message = format!("could not access file \"{}\": No such file or directory", gone.display());
+    is_error(&mut s, &format!("LOAD '{}'", gone.display()), "58P01", &message);
     execute(&mut s, "CREATE ROLE loader");
     execute(&mut s, "SET ROLE loader");
     is_error(&mut s, "LOAD 'plpgsql'", "42501", "access to library \"plpgsql\" is not allowed");
