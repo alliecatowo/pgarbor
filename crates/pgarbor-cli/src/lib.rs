@@ -37,6 +37,8 @@ pub mod line_edit;
 pub mod meta;
 pub mod open;
 pub mod paths;
+pub mod pset;
+pub mod printer;
 pub mod render;
 pub mod reports;
 pub mod serve_registry;
@@ -64,7 +66,14 @@ where
 {
     let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
     let command = Cli::command().color(style::clap_choice(style::when_from_args(&args))).styles(style::help_styles());
-    let cli = match command.try_get_matches_from(args.clone()).and_then(|m| Cli::from_arg_matches(&m)) {
+    let cli = match command.try_get_matches_from(args.clone()).and_then(|m| {
+        let mut cli = Cli::from_arg_matches(&m)?;
+        // `-c` and `-f` are separate flags; their order on the line is read from the matches.
+        if let cli::Command::Shell(shell) = &mut cli.command {
+            shell.sources = cmd::shell_options::sources_in_order(&m);
+        }
+        Ok(cli)
+    }) {
         Ok(c) => c,
         Err(e) => {
             use clap::error::ErrorKind;

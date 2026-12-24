@@ -755,6 +755,7 @@ mod tests {
             restart: None,
             cache: None,
             cycle: None,
+            logged: None,
         }
     }
 

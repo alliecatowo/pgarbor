@@ -139,7 +139,8 @@ pub fn rule_definition(ctx_env: &crate::env::CatalogEnv, rel: &Relation, rule: &
     match rule.actions.as_slice() {
         [] => s.push_str(" NOTHING;"),
         [one] => {
-            // A pretty-printed action starts on its own line, as PG's NOTIFY does: no space before it.
+            // A pretty-printed action or a utility command starts on its own line, as PG's NOTIFY
+            // and `removeStringInfoSpaces` do: no space before it.
             if !one.starts_with('\n') {
                 s.push(' ');
             }

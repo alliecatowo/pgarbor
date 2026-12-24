@@ -186,3 +186,57 @@ fn a_dump_refuses_a_column_expression_that_uses_a_user_operator() {
     assert!(String::from_utf8_lossy(&refused.stderr).contains("user-defined operator"), "{refused:?}");
     assert!(!dump.exists());
 }
+
+/// The rights and comments a reload needs: a column privilege, a default privilege, and comments on
+/// a function, a constraint and a enum type. The lines are what PostgreSQL 18.6 writes for them.
+#[test]
+fn dump_writes_column_rights_default_rights_and_comments() {
+    let c=Cli::new(); c.init();
+    json_ok(c.sql("main","CREATE ROLE s2r; CREATE TABLE t(a int, b int, CONSTRAINT t_pos CHECK (a > 0)); GRANT SELECT(a) ON t TO s2r; CREATE FUNCTION f(int) RETURNS int LANGUAGE sql AS 'select $1'; COMMENT ON FUNCTION f(int) IS 'fn'; COMMENT ON CONSTRAINT t_pos ON t IS 'ck'; CREATE TYPE e AS ENUM ('x'); COMMENT ON TYPE e IS 'en'; ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO s2r;"));
+    let dump=c.dir.path().join("dump.sql");
+    ok(c.run(&["dump",path(&c.db),"--output",path(&dump)]));
+    let text=std::fs::read_to_string(&dump).unwrap();
+    for line in [
+        "GRANT SELECT(a) ON TABLE public.t TO s2r;",
+        "COMMENT ON FUNCTION public.f(integer) IS 'fn';",
+        "COMMENT ON CONSTRAINT t_pos ON public.t IS 'ck';",
+        "COMMENT ON TYPE public.e IS 'en';",
+        "GRANT SELECT ON TABLES TO s2r;",
+    ] {
+        assert!(text.contains(line), "missing `{line}` in:\n{text}");
+    }
+}
+
+/// An ordered-set aggregate defaults to READ_WRITE final functions, so only a READ_ONLY one is
+/// written. PostgreSQL 18.6 `pg_dump` writes `FINALFUNC_MODIFY = READ_ONLY` for it and omits the
+/// default; the reloaded catalog then stores `aggfinalmodify = 'r'`.
+#[test]
+fn dump_writes_a_non_default_final_modify_for_ordered_set_aggregates() {
+    let c=Cli::new(); c.init();
+    json_ok(c.sql("main","CREATE FUNCTION s2sf(int,int) RETURNS int LANGUAGE sql AS 'SELECT $1'; CREATE FUNCTION s2ff(int,int) RETURNS int LANGUAGE sql AS 'SELECT $1'; CREATE AGGREGATE s2os(int ORDER BY int) (SFUNC = s2sf, STYPE = int, FINALFUNC = s2ff, FINALFUNC_MODIFY = READ_ONLY); CREATE AGGREGATE s2ow(int ORDER BY int) (SFUNC = s2sf, STYPE = int, FINALFUNC = s2ff, FINALFUNC_MODIFY = READ_WRITE)"));
+    let dump=c.dir.path().join("dump.sql");
+    ok(c.run(&["dump",path(&c.db),"--output",path(&dump)]));
+    let text=std::fs::read_to_string(&dump).unwrap();
+    assert_eq!(text.matches("FINALFUNC_MODIFY").count(), 1, "only the READ_ONLY aggregate differs:\n{text}");
+    let block = text.split("CREATE AGGREGATE public.s2os").nth(1).expect("s2os written");
+    assert!(block.contains("FINALFUNC_MODIFY = READ_ONLY"), "{block}");
+}
+
+/// A column grant, a default privilege and a function comment are written as PostgreSQL 18.6
+/// `pg_dump` writes them (oracle, same statements).
+#[test]
+fn dump_writes_column_grants_default_privileges_and_function_comments_as_pg_dump_does() {
+    let c=Cli::new(); c.init();
+    json_ok(c.sql("main","CREATE TABLE t(a int); GRANT SELECT (a) ON t TO PUBLIC; ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO PUBLIC; CREATE FUNCTION f() RETURNS int LANGUAGE sql RETURN 1; COMMENT ON FUNCTION f() IS 'one'"));
+    let dump=c.dir.path().join("dump.sql");
+    ok(c.run(&["dump",path(&c.db),"--output",path(&dump)]));
+    let text=std::fs::read_to_string(&dump).unwrap();
+    for line in [
+        "GRANT SELECT(a) ON TABLE public.t TO PUBLIC;",
+        "ALTER DEFAULT PRIVILEGES FOR ROLE postgres GRANT SELECT ON TABLES TO PUBLIC;",
+        "COMMENT ON FUNCTION public.f() IS 'one';",
+    ] {
+        assert!(text.contains(line), "missing `{line}` in:\n{text}");
+    }
+}
+

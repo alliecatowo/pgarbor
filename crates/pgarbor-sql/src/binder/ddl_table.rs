@@ -626,8 +626,9 @@ fn transform_column(
                     GeneratedAs::ByDefault => IdentityKind::ByDefault,
                     GeneratedAs::ExpStored => return Err(syntax_near("GENERATED", pos)),
                 };
-                let (seq, sequence_name) = identity_option_list(b, sequence_options.as_deref())?;
-                let options = bind_sequence_options(b, &seq, oid, None)?;
+                let (seq, sequence_name, logged) = identity_option_list(b, sequence_options.as_deref())?;
+                let mut options = bind_sequence_options(b, &seq, oid, None)?;
+                options.logged = logged;
                 column.identity = Some(IdentitySpec { kind, options, sequence_name });
             }
             ColumnOption::PrimaryKey(_) => {
@@ -1064,7 +1065,7 @@ fn bind_generated(
 pub(super) fn identity_option_list(
     b: &mut Binder,
     ast_options: Option<&[AstSequenceOption]>,
-) -> Result<(Vec<AstSequenceOption>, Option<String>)> {
+) -> Result<(Vec<AstSequenceOption>, Option<String>, Option<bool>)> {
     match b.identity_groups.pop_front() {
         Some(g) => {
             if g.sequence_name_multipart {
@@ -1079,9 +1080,9 @@ pub(super) fn identity_option_list(
                     return Err(pgarbor_catalog::errors::relation_does_not_exist(Some(schema), &table));
                 }
             }
-            Ok((g.options, g.sequence_name))
+            Ok((g.options, g.sequence_name, g.logged))
         }
-        None => Ok((ast_options.map(|o| o.to_vec()).unwrap_or_default(), None)),
+        None => Ok((ast_options.map(|o| o.to_vec()).unwrap_or_default(), None, None)),
     }
 }
 

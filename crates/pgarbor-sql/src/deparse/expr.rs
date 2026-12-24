@@ -720,8 +720,11 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
             Ok(())
         }
         ExprKind::Subscript(s) => {
-            let need_parens =
-                !matches!(s.array.kind, ExprKind::Column(_) | ExprKind::InputRef(_) | ExprKind::FieldSelect(_));
+            // A domain CHECK's `VALUE` is no column reference to PostgreSQL, so it takes parentheses (a
+            // column of that name prints quoted).
+            let domain_value = matches!(&s.array.kind, ExprKind::Column(c) if ctx.namer.column(c).as_deref() == Some("VALUE"));
+            let need_parens = domain_value
+                || !matches!(s.array.kind, ExprKind::Column(_) | ExprKind::InputRef(_) | ExprKind::FieldSelect(_));
             if need_parens {
                 out.push('(');
             }

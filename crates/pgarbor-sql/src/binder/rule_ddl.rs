@@ -18,8 +18,7 @@ use super::rule_rewrite::{bind_levels, Levels};
 use super::rule_walk;
 use super::scope::{add_namespace_for_range, add_range_entry, QueryScope, ScopeKind};
 use super::select::bind_subselect;
-use crate::deparse::expr::deparse_expr;
-use crate::deparse::query::{deparse_rule_action, deparse_viewdef, query_dependencies};
+use crate::deparse::query::{deparse_expr_avoiding, deparse_rule_action, deparse_viewdef, query_dependencies};
 use crate::deparse::{DeparseCtx, DeparseOptions, RangeColumns};
 use crate::ir::{
     BoundExpr, BoundQuery, BoundSelect, BoundStatement, ExprKind, InsertSource, QueryBody, RangeEntry, RangeKind,
@@ -342,13 +341,28 @@ fn dependencies(
     Ok(deps)
 }
 
-fn deparse_qual(env: &CatalogEnv, rows: &[String], qual: &BoundExpr, opts: DeparseOptions) -> Result<String> {
+fn deparse_qual(
+    env: &CatalogEnv,
+    rows: &[String],
+    actions: &[BoundStatement],
+    qual: &BoundExpr,
+    opts: DeparseOptions,
+) -> Result<String> {
+    // PG `make_ruledef` prints the condition in the scope of the first action, whose target relation
+    // therefore takes its name.
+    let target = match actions.first() {
+        Some(BoundStatement::Insert(i)) => Some(i.target.oid),
+        Some(BoundStatement::Update(u)) => Some(u.target.oid),
+        Some(BoundStatement::Delete(d)) => Some(d.target.oid),
+        _ => None,
+    };
+    let taken: Vec<String> = target.and_then(|oid| env.snapshot().relation(oid)).map(|r| r.name.clone()).into_iter().collect();
     let namer = RangeColumns {
         scopes: vec![vec![("old".to_string(), rows.to_vec()), ("new".to_string(), rows.to_vec())]],
         qualify: true,
     };
     let ctx = DeparseCtx { env, catalog: env, namer: &namer, opts, io: &pgarbor_types::IoConfig::default() };
-    nesting::readable(deparse_expr(&ctx, qual)?, parse_expr_text)
+    nesting::readable(deparse_expr_avoiding(&ctx, qual, &taken, crate::deparse::query::PRETTYINDENT_STD)?, parse_expr_text)
 }
 
 /// The stored texts of `rule` on relation `table` after a rename: bound against `old`, where the old
@@ -374,17 +388,19 @@ pub(crate) fn reprint_rule(
         transform_null_equals: false,
     };
     let mut out = rule.clone();
-    if let Some(text) = &rule.exec_qual {
-        let part = bind_qual(&ctx, rel, None, text)?;
-        out.qual = Some(deparse_qual(new, &row_names, &part.bound, opts)?);
-        out.exec_qual = Some(deparse_qual(&qualified, &row_names, &part.bound, DeparseOptions::default())?);
-    }
     out.actions.clear();
     out.exec_actions.clear();
+    let mut bound_actions = Vec::new();
     for text in &rule.exec_actions {
         let part = bind_action(&ctx, rel, text, true)?;
         out.actions.push(deparse_rule_action(new, &part.bound.stmt, &row_names, opts, &pgarbor_types::IoConfig::default())?);
         out.exec_actions.push(deparse_rule_action(&qualified, &part.bound.stmt, &row_names, DeparseOptions::default(), &pgarbor_types::IoConfig::default())?);
+        bound_actions.push(part.bound.stmt.clone());
+    }
+    if let Some(text) = &rule.exec_qual {
+        let part = bind_qual(&ctx, rel, None, text)?;
+        out.qual = Some(deparse_qual(new, &row_names, &bound_actions, &part.bound, opts)?);
+        out.exec_qual = Some(deparse_qual(&qualified, &row_names, &bound_actions, &part.bound, DeparseOptions::default())?);
     }
     Ok(out)
 }
@@ -542,8 +558,8 @@ fn bind_create(
         depends_on: dependencies(b.env, &rows, bound_qual.as_ref(), &bound_actions)?,
     };
     if let Some(q) = &bound_qual {
-        stored.qual = Some(deparse_qual(b.env, &row_names, q, DeparseOptions::default())?);
-        stored.exec_qual = Some(deparse_qual(&qualified, &row_names, q, DeparseOptions::default())?);
+        stored.qual = Some(deparse_qual(b.env, &row_names, &bound_actions, q, DeparseOptions::default())?);
+        stored.exec_qual = Some(deparse_qual(&qualified, &row_names, &bound_actions, q, DeparseOptions::default())?);
     }
     for action in &bound_actions {
         stored.actions.push(nesting::readable(deparse_rule_action(b.env, action, &row_names, DeparseOptions::default(), &b.ctx.io_config)?, parse)?);
