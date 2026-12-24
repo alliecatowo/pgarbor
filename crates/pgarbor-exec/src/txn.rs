@@ -1216,8 +1216,9 @@ impl ExecTxn for TxnKv<'_> {
         } else {
             mode == LockMode::RowExclusive && catalog_change_concerns(self, relid)?
         };
-        // A statement that has written catalog rows goes on, and so does one whose output has left.
-        if (stale_reader || stale_writer) && !self.txn().catalog_written_this_statement() && !self.txn().output_left() {
+        // The attempt is undone, so what it wrote, the catalog too, does not keep it from being run again.
+        // Only output that has left does.
+        if (stale_reader || stale_writer) && !self.txn().output_left() {
             return Err(crate::error::catalog_retry());
         }
         let utility = matches!(

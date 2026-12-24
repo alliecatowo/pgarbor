@@ -60,6 +60,11 @@ are not sent again. PL/pgSQL handlers, `WHEN others` included, never catch `cata
 | `txn::ExecCatalogStore` | after a row was written: XX000 `tuple concurrently updated` |
 | raised by `txn.rs` locks, `node_scan`, `analyze`, `utility` LOCK TABLE, `partition` routing | handled by the loops above |
 
+## Catalog rows the statement has written
+
+A statement that waited for a table lock is run again also when it has written the catalog itself (CTAS,
+SELECT INTO, a DO block or function that creates a table): the attempt is undone, the catalog rows with it.
+
 ## Output that has left
 
 Rows sent while the query runs, and COPY data, cannot be taken back. The first of either sets
