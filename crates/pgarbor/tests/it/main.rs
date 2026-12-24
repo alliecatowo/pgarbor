@@ -4,6 +4,7 @@
 mod support;
 mod rescanned_functions;
 
+mod merge_on_pushdown;
 mod after_trigger_role;
 mod plpgsql_raise_legacy_strings;
 mod plpgsql_body_escape_warnings;
