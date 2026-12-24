@@ -247,7 +247,8 @@ fn run_script(ctx: &mut Ctx, session: &mut Session, text: &str, branch: &str, sc
 }
 
 /// Runs a statement typed at a prompt: Ctrl-C cancels it, as in psql, and the shell goes on.
-fn query_until_interrupted(session: &mut Session, sql: &str) -> pgarbor::SimpleQueryOutput {
+/// Runs `sql`; a Ctrl-C while it runs cancels it on the server instead of waiting for its end.
+pub(crate) fn query_until_interrupted(session: &mut Session, sql: &str) -> pgarbor::SimpleQueryOutput {
     use std::sync::atomic::{AtomicBool, Ordering};
     // Without a handler Ctrl-C keeps its default, so a failure to install one is not fatal.
     let Ok(_guard) = crate::signals::guard_interrupt() else { return session.simple_query_raw(sql) };

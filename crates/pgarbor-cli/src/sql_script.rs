@@ -290,7 +290,9 @@ impl ScriptSplitter {
             let prefix: String = self.buf.chars().take(semi).skip(consumed_chars).collect();
             let (_, _, _, meaningful) = lex(&prefix);
             if meaningful {
-                let sql = prefix.trim().to_owned();
+                // Only the leading blanks go: psql sends the blanks before the `;` too, and an
+                // error's LINE shows them.
+                let sql = prefix.trim_start().to_owned();
                 if copy_from_stdin(&sql) {
                     let chars: Vec<char> = self.buf.chars().collect();
                     let before_copy = chars.iter().take(consumed_chars).filter(|c| **c == '\n').count()
@@ -377,11 +379,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_query_keeps_the_blanks_before_its_semicolon() {
+        // psql sends "select 1 + ;" as typed, so an error's LINE shows the space before the `;`.
+        let items = split_script("select 1 + ;\n").unwrap();
+        assert_eq!(query_text(&items[0].text), "select 1 + ;");
+        let items = split_script("select 1 +\n;\n").unwrap();
+        assert_eq!(query_text(&items[0].text), "select 1 +\n;");
+    }
+
+    #[test]
     fn splits_boundaries_and_quoted_semicolons() {
         let items = split_script("select ';'; select 2 -- ;\n; select $$;$$; select (1; 2);").expect("valid script");
         assert_eq!(items.len(), 4);
         assert_eq!(items[0].text, "select ';'");
-        assert_eq!(items[1].text, "select 2 -- ;");
+        // The blank line before the `;` is part of the query psql sends.
+        assert_eq!(items[1].text, "select 2 -- ;\n");
         assert_eq!(items[2].text, "select $$;$$");
         assert_eq!(items[3].text, "select (1; 2)");
     }
