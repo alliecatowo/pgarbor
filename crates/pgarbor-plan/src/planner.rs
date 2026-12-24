@@ -287,10 +287,20 @@ struct Target {
 /// Target-list projection (module docs).
 fn project_node(st: &mut PlannerState, child: PlanNode, p_exprs: &[BoundExpr], has_srf: bool) -> Result<PlanNode> {
     let mut simplified = Vec::with_capacity(p_exprs.len());
+    // Volatile targets that are written alike have each their own value: the Nth of them reads the Nth such column.
+    let mut taken: Vec<usize> = Vec::new();
     for e in p_exprs {
         // Junk-column removal and other upper projections reuse computed expressions. In
         // particular, do not plan a second SubLink above a projection that consumed its inputs.
-        if let Some(slot) = child.vars.iter().position(|v| v == e) {
+        let places: Vec<usize> = child.vars.iter().enumerate().filter(|(_, v)| *v == e).map(|(i, _)| i).collect();
+        let slot = if places.len() > 1 && crate::pushdown::is_volatile(e) {
+            let free = places.iter().copied().find(|i| !taken.contains(i));
+            taken.extend(free);
+            free.or(places.last().copied())
+        } else {
+            places.first().copied()
+        };
+        if let Some(slot) = slot {
             simplified.push(BoundExpr::input_ref(slot as u32, e.ty));
         } else {
             let e = simplify::simplify_expr(st, e.clone())?;

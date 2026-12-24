@@ -212,3 +212,24 @@ fn an_if_that_an_included_file_leaves_open_does_not_skip_its_caller() {
     let expected = format!("psql:{}:2: error: reached EOF without finding closing \\endif(s)\n", path(&inner));
     assert_eq!(String::from_utf8_lossy(&out.stderr), expected);
 }
+
+#[test]
+fn run_refuses_a_saved_query_that_is_already_running() {
+    let c = Cli::new();
+    c.init();
+    let script = c.dir.path().join("in.sql");
+    std::fs::write(
+        &script,
+        "\\save loop \\run loop\n\\run loop\n\\save a \\run b\n\\save b \\run a\n\\run a\n\\save two select 2 as t;\n\\run two\n\\run two\n",
+    )
+    .unwrap();
+    let out = c.command().env("PGARBOR_QUERIES", c.dir.path().join("queries.json"))
+        .args(["shell", path(&c.db), "-f", path(&script)]).output().unwrap();
+    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    for name in ["loop", "a"] {
+        assert!(stderr.contains(&format!("saved query \"{name}\" is already running")), "{stderr}");
+    }
+    // The session goes on, and a query that has ended may run again.
+    assert_eq!(stdout.matches(" t \n---\n 2\n").count(), 2, "{stdout}");
+}

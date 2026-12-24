@@ -285,6 +285,7 @@ impl Search {
             let Some((a, b)) = clause.operands() else { continue };
             let swapped = clause.sides(join.outer.relids, join.inner.relids) == Some(false);
             let (a, b) = if swapped { (b, a) } else { (a, b) };
+            // The operator's collation wraps the operand: an operand that has a collation of its own keeps it.
             outer.push(crate::join::sort_key(&self.p.plain(a)?, o.op.collation));
             inner.push(crate::join::sort_key(&self.p.plain(b)?, o.op.collation));
             let commuted = if swapped { self.p.ops.facts(st, o.op.op).map(|f| f.commutator).filter(|c| *c != o.op.op) } else { None };

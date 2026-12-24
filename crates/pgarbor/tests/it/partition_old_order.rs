@@ -117,3 +117,80 @@ fn a_new_table_places_rows_as_postgresql_does() {
     let error = s.simple_query("CREATE TABLE q PARTITION OF t FOR VALUES FROM ('A') TO ('C')").unwrap_err();
     assert_eq!(error.message, "partition \"q\" would overlap partition \"p\"");
 }
+
+#[test]
+fn a_table_of_an_older_build_is_not_pruned_by_the_collation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.pga");
+    {
+        let db = Database::create(&path, OpenOptions::default()).unwrap();
+        let mut s = session(&db, "main");
+        for sql in [
+            "CREATE TABLE r (a text COLLATE \"en-x-icu\") PARTITION BY RANGE (a)",
+            "CREATE TABLE r1 PARTITION OF r FOR VALUES FROM ('a') TO ('c')",
+            "CREATE TABLE r2 PARTITION OF r FOR VALUES FROM ('D') TO ('F')",
+        ] {
+            execute(&mut s, sql);
+        }
+        assert_eq!(forget_the_mark(&db), 1);
+    }
+    let db = Database::open(&path, OpenOptions::default()).unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "INSERT INTO r VALUES ('a'), ('b'), ('D'), ('E')");
+    // 'D' and 'E' come after 'c' in the collation and before it in bytes, where their partition was chosen.
+    assert_eq!(texts(&mut s, "SELECT a FROM r WHERE a > 'c' ORDER BY a"), ["D", "E"]);
+    assert_eq!(texts(&mut s, "SELECT a FROM r WHERE a < 'c' ORDER BY a"), ["a", "b"]);
+    assert_eq!(texts(&mut s, "SELECT a FROM r WHERE a = 'E'"), ["E"]);
+}
+
+#[test]
+fn a_table_of_an_older_build_is_not_planned_partition_by_partition() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.pga");
+    {
+        let db = Database::create(&path, OpenOptions::default()).unwrap();
+        let mut s = session(&db, "main");
+        for sql in [
+            "CREATE TABLE r (a text COLLATE \"en-x-icu\") PARTITION BY RANGE (a)",
+            "CREATE TABLE r1 PARTITION OF r FOR VALUES FROM ('a') TO ('c')",
+            "CREATE TABLE r2 PARTITION OF r FOR VALUES FROM ('D') TO ('F')",
+        ] {
+            execute(&mut s, sql);
+        }
+        assert_eq!(forget_the_mark(&db), 1);
+    }
+    let db = Database::open(&path, OpenOptions::default()).unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "INSERT INTO r VALUES ('a'), ('b'), ('D'), ('E')");
+    execute(&mut s, "SET enable_partitionwise_aggregate = on");
+    let plan = texts(&mut s, "EXPLAIN (COSTS OFF) SELECT a, count(*) FROM r GROUP BY a");
+    assert_eq!(plan.iter().filter(|line| line.contains("Aggregate")).count(), 1, "{plan:?}");
+    // The same while the statement runs, when the value compared with is a parameter.
+    execute(&mut s, "SET plan_cache_mode = force_generic_plan");
+    execute(&mut s, "PREPARE after(text) AS SELECT a FROM r WHERE a > $1 ORDER BY a");
+    assert_eq!(texts(&mut s, "EXECUTE after('c')"), ["D", "E"]);
+}
+
+#[test]
+fn a_table_of_an_older_build_is_not_joined_partition_by_partition() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.pga");
+    {
+        let db = Database::create(&path, OpenOptions::default()).unwrap();
+        let mut s = session(&db, "main");
+        execute(&mut s, "CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)");
+        for table in ["o", "p"] {
+            execute(&mut s, &format!("CREATE TABLE {table} (a text COLLATE ci) PARTITION BY RANGE (a)"));
+            execute(&mut s, &format!("CREATE TABLE {table}1 PARTITION OF {table} FOR VALUES FROM ('a') TO ('c')"));
+            execute(&mut s, &format!("CREATE TABLE {table}d PARTITION OF {table} DEFAULT"));
+        }
+        assert_eq!(forget_the_mark(&db), 2);
+    }
+    let db = Database::open(&path, OpenOptions::default()).unwrap();
+    let mut s = session(&db, "main");
+    // Equal under the collation, but the older build put 'B' in od and 'b' in p1.
+    execute(&mut s, "INSERT INTO o VALUES ('B')");
+    execute(&mut s, "INSERT INTO p VALUES ('b')");
+    execute(&mut s, "SET enable_partitionwise_join = on");
+    assert_eq!(texts(&mut s, "SELECT o.a FROM o JOIN p ON o.a = p.a"), ["B"]);
+}

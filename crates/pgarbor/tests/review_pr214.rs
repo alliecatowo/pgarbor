@@ -102,3 +102,39 @@ fn self_join_keeps_rows_that_a_unique_index_tells_apart_by_another_equality() {
         assert!(out.contains(&format!("Int8({want})")), "{sql}: {out}");
     }
 }
+
+#[test]
+fn self_join_removal_leaves_an_equality_that_can_fail() {
+    let db = pgarbor::Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(
+        &mut s,
+        "CREATE TABLE t (id int PRIMARY KEY);
+         CREATE TYPE rj AS (j json);
+         CREATE TYPE ri AS (i int);
+         CREATE TABLE c (pj rj, aj json[], pi ri, n int);
+         INSERT INTO t VALUES (1);
+         INSERT INTO c VALUES (row('{}'), ARRAY['{}'::json], row(1), 1)",
+    );
+    // Rows and arrays of json compare only when run, and the run fails.
+    for column in ["pj", "aj"] {
+        let sql = format!("SELECT count(*) FROM t x JOIN t y ON x.id = y.id, c WHERE c.{column} = c.{column}");
+        assert_eq!(seen(&mut s, &sql), "42883 could not identify an equality operator for type json", "{sql}");
+    }
+    let plan = seen(&mut s, "EXPLAIN (COSTS OFF) SELECT * FROM t x JOIN t y ON x.id = y.id, c WHERE c.pj = c.pj AND c.pi = c.pi AND c.n = c.n");
+    for filter in ["(pj = pj)", "(pi IS DISTINCT FROM NULL)", "(n IS NOT NULL)"] {
+        assert!(plan.contains(filter), "no {filter} in {plan}");
+    }
+    // A user's operator answers for itself, strict and merge joinable as it says it is, in any join.
+    execute(
+        &mut s,
+        "CREATE FUNCTION never(int, int) RETURNS bool LANGUAGE sql IMMUTABLE STRICT AS 'select false';
+         CREATE OPERATOR === (leftarg = int, rightarg = int, function = never, commutator = ===, merges)",
+    );
+    for sql in [
+        "SELECT count(*) FROM t x, c WHERE c.n === c.n",
+        "SELECT count(*) FROM t x JOIN t y ON x.id = y.id, c WHERE c.n === c.n",
+    ] {
+        assert_eq!(seen(&mut s, sql), "0", "{sql}");
+    }
+}

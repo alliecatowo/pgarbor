@@ -238,6 +238,7 @@ impl Session {
                 && old.icu_validation_level() == icu_validation
                 && old.io_config() == &io
                 && old.follows(&sp)
+                && old.icu_validation_level() == icu_validation
             {
                 let catalogs = crate::table_at::catalogs(&self.db, &sp, user, database);
                 let env = old

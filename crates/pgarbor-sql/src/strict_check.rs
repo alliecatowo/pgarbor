@@ -221,8 +221,8 @@ pub fn check(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
             k += 2;
         }
     }
-    // gram.y `into_clause` / `insert_target`: the relation name after `INTO [TEMP] [TABLE]` is a
-    // qualified name, which a reserved word cannot begin (`MERGE INTO ONLY t` is the exception).
+    // gram.y `into_clause` / `insert_target`: the relation name after `INTO` (for `SELECT INTO`, after
+    // `[TEMP] [TABLE]`) is a qualified name, which a reserved word cannot begin (`MERGE INTO ONLY t` is the exception).
     for i in 0..sig.len() {
         // After AS or a period, `into` is a label.
         let label = i > 0 && (word(i - 1) == "AS" || matches!(sig[i - 1].token, Token::Period));

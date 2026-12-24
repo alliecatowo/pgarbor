@@ -11,6 +11,7 @@ use pgarbor_sql::ir::{BoolOp, BoundExpr, BoundSelect, ExprKind, FromItem, JoinKi
 
 use crate::context::PlannerState;
 use crate::join::{collations_agree, equality_families};
+use crate::joins::classes::may_test_null;
 use crate::pull_up::put;
 use crate::pushdown::{expr_relids, is_strict_for_rels, is_volatile};
 use crate::semijoin::{conjunction, ranges_of, PulledUp};
@@ -206,7 +207,7 @@ fn is_same_row(st: &PlannerState, sel: &BoundSelect, a: u32, b: u32, quals: &[Bo
 
 /// `q`, or `x IS NOT NULL` for the `x = x` that joining a table to itself leaves. A constant goes to the right, so that
 /// a condition of both tables is seen to be one.
-fn tested(mut q: BoundExpr) -> BoundExpr {
+fn tested(st: &PlannerState, mut q: BoundExpr) -> BoundExpr {
     if let ExprKind::Op(o) = &mut q.kind
         && o.op.name == "="
         && o.op.op < pgarbor_common::FIRST_NORMAL_OID
@@ -218,7 +219,7 @@ fn tested(mut q: BoundExpr) -> BoundExpr {
         std::mem::swap(a, b);
     }
     match equality(&q) {
-        Some((a, b)) if a.kind == b.kind && !expr_relids(a).is_empty() && !is_volatile(a) => {
+        Some((a, b)) if a.kind == b.kind && !expr_relids(a).is_empty() && !is_volatile(a) && matches!(&q.kind, ExprKind::Op(o) if may_test_null(st.ctx.env, o)) => {
             let test = NullTest { arg: a.clone(), is_null: false, row_semantics: false };
             BoundExpr::new(ExprKind::NullTest(Box::new(test)), q.ty)
         }
@@ -227,10 +228,10 @@ fn tested(mut q: BoundExpr) -> BoundExpr {
 }
 
 /// Rewrite the conditions of one place: the tied columns are tested, and a condition is not said twice.
-fn tidy(quals: Option<BoundExpr>, seen: &mut Vec<ExprKind>) -> Option<BoundExpr> {
+fn tidy(st: &PlannerState, quals: Option<BoundExpr>, seen: &mut Vec<ExprKind>) -> Option<BoundExpr> {
     let mut out = Vec::new();
     for q in quals.map(split_conjuncts).unwrap_or_default() {
-        let q = tested(q);
+        let q = tested(st, q);
         let repeats = matches!(&q.kind, ExprKind::Bool(b) if b.op == BoolOp::And);
         if repeats || !seen.contains(&q.kind) {
             seen.push(q.kind.clone());
@@ -240,22 +241,22 @@ fn tidy(quals: Option<BoundExpr>, seen: &mut Vec<ExprKind>) -> Option<BoundExpr>
     conjunction(out)
 }
 
-fn tidy_item(item: &mut FromItem, seen: &mut Vec<ExprKind>) {
+fn tidy_item(st: &PlannerState, item: &mut FromItem, seen: &mut Vec<ExprKind>) {
     let FromItem::Join(j) = item else { return };
     if j.kind == JoinKind::Inner {
-        tidy_item(&mut j.left, seen);
-        tidy_item(&mut j.right, seen);
-        j.quals = tidy(j.quals.take(), seen);
+        tidy_item(st, &mut j.left, seen);
+        tidy_item(st, &mut j.right, seen);
+        j.quals = tidy(st, j.quals.take(), seen);
     } else {
         // What one side of an outer join says is not said for the other places.
-        tidy_item(&mut j.left, &mut Vec::new());
-        tidy_item(&mut j.right, &mut Vec::new());
-        j.quals = tidy(j.quals.take(), &mut Vec::new());
+        tidy_item(st, &mut j.left, &mut Vec::new());
+        tidy_item(st, &mut j.right, &mut Vec::new());
+        j.quals = tidy(st, j.quals.take(), &mut Vec::new());
     }
 }
 
 /// Leave `a` out of `sel`, whose readers read `b` instead.
-fn replace(sel: &mut BoundSelect, pulled: &mut [PulledUp], a: u32, b: u32) -> Result<()> {
+fn replace(st: &PlannerState, sel: &mut BoundSelect, pulled: &mut [PulledUp], a: u32, b: u32) -> Result<()> {
     let mut rename = |e: &mut BoundExpr, depth: u32| {
         if let ExprKind::Column(c) = &mut e.kind
             && c.levels_up == depth
@@ -279,14 +280,14 @@ fn replace(sel: &mut BoundSelect, pulled: &mut [PulledUp], a: u32, b: u32) -> Re
     let mut above: Vec<BoundExpr> = sel.where_.take().map(split_conjuncts).unwrap_or_default();
     sel.from = std::mem::take(&mut sel.from).into_iter().filter_map(|item| put(item, a, &mut new, &mut above)).collect();
     let mut seen = Vec::new();
-    sel.where_ = tidy(conjunction(above), &mut seen);
-    sel.from.iter_mut().for_each(|item| tidy_item(item, &mut seen));
-    leave_out(pulled, a);
+    sel.where_ = tidy(st, conjunction(above), &mut seen);
+    sel.from.iter_mut().for_each(|item| tidy_item(st, item, &mut seen));
+    leave_out(st, pulled, a);
     Ok(())
 }
 
 /// Take `a` out of the sub-selects that joined it, its conditions staying with them.
-fn leave_out(pulled: &mut [PulledUp], a: u32) {
+fn leave_out(st: &PlannerState, pulled: &mut [PulledUp], a: u32) {
     for p in pulled {
         let mut ranges = Vec::new();
         p.from.iter().for_each(|item| ranges_of(item, &mut ranges));
@@ -295,10 +296,10 @@ fn leave_out(pulled: &mut [PulledUp], a: u32) {
             let mut above = std::mem::take(&mut p.quals);
             p.from = std::mem::take(&mut p.from).into_iter().filter_map(|item| put(item, a, &mut new, &mut above)).collect();
             let mut seen = Vec::new();
-            p.quals = tidy(conjunction(above), &mut seen).map(split_conjuncts).unwrap_or_default();
-            p.from.iter_mut().for_each(|item| tidy_item(item, &mut seen));
+            p.quals = tidy(st, conjunction(above), &mut seen).map(split_conjuncts).unwrap_or_default();
+            p.from.iter_mut().for_each(|item| tidy_item(st, item, &mut seen));
         }
-        leave_out(&mut p.below, a);
+        leave_out(st, &mut p.below, a);
     }
 }
 
@@ -386,7 +387,7 @@ pub(crate) fn remove_self_joins(st: &PlannerState, sel: &BoundSelect, pulled: &m
             changed = true;
         }
         let Some((a, b)) = next_pair(st, &out, pulled)? else { break };
-        replace(&mut out, pulled, a, b)?;
+        replace(st, &mut out, pulled, a, b)?;
         changed = true;
     }
     Ok(changed.then_some(out))

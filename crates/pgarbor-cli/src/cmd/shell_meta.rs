@@ -42,6 +42,8 @@ pub struct ShellSettings {
     pub current_script: Option<PathBuf>,
     /// How many `\i` / `\ir` levels are running.
     pub include_depth: u32,
+    /// The saved queries that `\run` is inside of, so that none re-enters itself.
+    pub running_saved: Vec<String>,
     /// Open `\if` blocks, innermost last.
     pub conditionals: Vec<Conditional>,
     /// Output format set by `\pset format` or `\csv`; `None` keeps the format the caller chose.

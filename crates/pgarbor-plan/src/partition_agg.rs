@@ -3,7 +3,7 @@
 //! results are appended, level by level of a partitioned partition (`PARTITIONWISE_AGGREGATE_FULL`). Otherwise each
 //! partition is aggregated as far as transition states, the results are appended, and a final step combines the states
 //! (`PARTITIONWISE_AGGREGATE_PARTIAL`).
-use pgarbor_catalog::partition::key_items;
+use pgarbor_catalog::partition::{keeps_byte_order, key_items};
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_sql::ir::{BoundExpr, ExprKind};
 
@@ -42,6 +42,12 @@ impl PartNode {
 
 /// Note how the scan `rt` of the partitioned table `root` divides its rows among `members`.
 pub(crate) fn note_scan(st: &mut PlannerState, level: u32, rt: u32, root: Oid, members: &[Member]) -> Result<()> {
+    // A table of an older build, placed in byte order, is not aggregated partition by partition, not even in
+    // part (amendment `catalog-partition-collation-order`).
+    let snap = st.ctx.env.snapshot().clone();
+    if snap.relation(root).is_some_and(|rel| keeps_byte_order(st.ctx.env, rel)) {
+        return Ok(());
+    }
     let node = part_node(st, rt, root, root, members)?;
     st.partitioned_scans.insert((level, rt), node);
     Ok(())
