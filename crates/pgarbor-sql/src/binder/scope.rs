@@ -155,6 +155,11 @@ pub struct VirtualWrap {
     pub marked: Vec<u32>,
     /// Those of them whose whole row is read, which only the sub-select can give.
     pub whole: Vec<u32>,
+    /// What is being bound is a source of `MERGE` that is a join.
+    pub in_merge_join: bool,
+    /// The tables of such a source that are not wrapped. `MERGE` can still find no row for them, and their whole row
+    /// is then built from the columns, as PostgreSQL expands it.
+    pub expanded_in_merge_join: Vec<u32>,
 }
 
 /// One query level under construction.
@@ -274,6 +279,8 @@ pub fn add_namespace_item(b: &mut Binder, rt_index: u32, rel_visible: bool, cols
         if !generated.is_empty() && wrap.allowed && (wrap.all || wrap.nullable) {
             wrap.marked.push(rt_index);
             generated.clear();
+        } else if !generated.is_empty() && wrap.in_merge_join {
+            wrap.expanded_in_merge_join.push(rt_index);
         }
         for (slot, mut expr) in generated {
             // A generation expression that is just another column would be indistinguishable from
@@ -907,14 +914,18 @@ fn null_unless_join_row(row: BoundExpr, present: &[u32]) -> BoundExpr {
 /// A null-extended row from an outer join must stay NULL even if a generated expression
 /// returns a constant. Real rows with only NULL fields still have a tableoid.
 fn virtual_whole_row(item: &NsItem, rt: u32, ty: TypeId) -> BoundExpr {
+    super::returning::null_unless_row(row_of_columns(item, ty), rt)
+}
+
+/// A row of the columns of an item, which is not NULL where the item has no row.
+fn row_of_columns(item: &NsItem, ty: TypeId) -> BoundExpr {
     use crate::ir::RowExpr;
 
     let args = item.columns.iter().map(|c| {
         if c.dropped { BoundExpr::null(TypeId::TEXT) } else { c.expr.clone() }
     }).collect();
     let names = item.columns.iter().map(|c| c.name.clone()).collect();
-    let row = BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false, join_alias: None })), ty);
-    super::returning::null_unless_row(row, rt)
+    BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false, join_alias: None })), ty)
 }
 
 /// Whole-row reference `t` (attnum 0 unless virtual columns require expansion) to a relation item visible by name.
@@ -967,6 +978,10 @@ pub(super) fn whole_row_qualified(b: &mut Binder, schema: Option<&str>, name: &s
                 let columns = item.columns.iter().map(|c| (c.name.clone(), c.expr.ty));
                 let ty = pgarbor_types::TypeEnv::record_shapes(b.env).named_record_type(columns)?;
                 (BoundExpr::column(0, rt, 0, ty), None)
+            }
+            _ if scope.virtual_wrap.expanded_in_merge_join.contains(&rt) => {
+                let origin = entry.table_oid().map(|table| crate::ir::ColumnOrigin { table, attnum: 0 });
+                (row_of_columns(item, ty), origin)
             }
             _ => match entry.table_oid() {
                 Some(table) if whole_of_wrapped.is_none() && scope.virtual_origins.iter().any(|(_, origin)| origin.table == table) => {

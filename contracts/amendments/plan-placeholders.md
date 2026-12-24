@@ -32,15 +32,14 @@ name like a column of a table.
 
 `MERGE` computes the VIRTUAL columns of a single source table in a sub-select, which now also returns the system columns and
 the whole row that the statement reads. The tables of a source that is a join are NULL only as that join makes them, as in
-PostgreSQL.
+PostgreSQL. Their whole rows are built from their columns, so without a partner of the source each is a row of NULLs
+and of what the VIRTUAL columns make of them.
 
 ## Not covered
 
 - Partitionwise joins are not tried where the value is a whole row, or a side is not a partitioned table.
 - The output columns of a join are listed in the order of its inputs in `EXPLAIN VERBOSE`, where PostgreSQL has the order of
   the first pair of inputs that it tried.
-- In `MERGE`, a whole row of a table inside a source that is a join is NULL without a partner; PostgreSQL gives a row of
-  NULLs with the VIRTUAL columns computed from them.
 - A semijoin whose inner side is provably unique is not made a plain join before the search (`reduce_unique_semijoins`), so
   it shows as `Semi Join` where PostgreSQL may show a plain join, also with the sides exchanged.
 - UPDATE, DELETE and MERGE do not merge the sub-queries of their `FROM` clause.

@@ -46,6 +46,7 @@ pub(super) fn allow_merge_source(b: &mut Binder, source: Option<&TableFactor>) -
     wrap.allowed = allowed;
     // Stays set after the source is bound: `wrap_marked` reads it.
     wrap.all |= allowed && matches!(source, Some(TableFactor::Table { .. }));
+    wrap.in_merge_join = allowed && matches!(source, Some(TableFactor::NestedJoin { .. }));
     Ok(())
 }
 

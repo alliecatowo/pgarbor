@@ -67,3 +67,27 @@ fn a_join_as_the_source_nulls_its_own_tables_only() {
         ),
     ]);
 }
+
+/// PostgreSQL expands the whole row of a table inside such a source to a row of its columns, so it is a row of NULLs
+/// and of what the VIRTUAL columns make of them, unless the join itself has no row of the table.
+#[test]
+fn a_join_as_the_source_has_whole_rows_of_its_columns() {
+    const Y: &str = "CREATE TABLE y (id int, b int, v int GENERATED ALWAYS AS (coalesce(b, 3)) VIRTUAL);
+                     INSERT INTO y (id, b) VALUES (2, 1), (4, NULL), (5, 5)";
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, TABLES);
+    execute(&mut s, Y);
+    let merge = |join: &str, when: &str, returning: &str| {
+        format!("BEGIN; MERGE INTO w USING x {join} y ON x.id = y.id ON w.id = x.id WHEN NOT MATCHED BY SOURCE {when} RETURNING {returning}::text")
+    };
+    let update = "THEN UPDATE SET c = 'n'";
+    for (sql, expected) in [
+        (merge("JOIN", update, "ROW(w.id, x, y)"), r#"(1,"(,,9)","(,,3)") (3,"(,,9)","(,,3)")"#),
+        (merge("LEFT JOIN", update, "ROW(w.id, x, y, x.ctid)"), r#"(1,"(,,9)",,)"#),
+        (merge("FULL JOIN", update, "ROW(w.id, x, y)"), "(1,,)"),
+    ] {
+        assert_eq!(rows(&mut s, &sql), expected, "{sql}");
+        execute(&mut s, "ROLLBACK");
+    }
+}
