@@ -63,6 +63,7 @@
 //!     Filter: "(a = 5)"
 //! ```
 //! (note the trailing space after `Plan:`).
+use crate::explain::HASH_OUTPUT;
 use pgarbor_common::iocounts::IoCounts;
 use pgarbor_sql::ir::SubLinkKind;
 use pgarbor_common::{PgError, Result, SqlState};
@@ -913,8 +914,8 @@ impl<'a> Builder<'a> {
                     aware: false,
                     disabled: false,
                     members: Vec::new(),
-                    // It returns the rows of its input as they are.
-                    props: inner.props.iter().filter(|p| p.key == "Output").cloned().chain(table.map(|t| t.props(text)).unwrap_or_default()).collect(),
+                    // It returns the rows of its input as they are, named as the values that this one computed.
+                    props: node.props.iter().filter(|p| p.key == HASH_OUTPUT).map(|p| Prop { key: "Output".into(), ..p.clone() }).chain(table.map(|t| t.props(text)).unwrap_or_default()).collect(),
                     children: vec![inner],
                 });
             } else {
@@ -962,6 +963,7 @@ impl<'a> Builder<'a> {
     fn runtime_props(&self, node: &PlanNode, actual: Option<NodeActual>) -> Vec<Prop> {
         let text = self.opts.format == ExplainFormat::Text;
         let mut props = with_removed_by_filter(&node.props, actual, text);
+        props.retain(|p| p.key != HASH_OUTPUT);
         if let NodeKind::Append(a) = &node.kind {
             if a.removed > 0 {
                 props.push(int_prop("Subplans Removed", a.removed as u64));

@@ -44,6 +44,8 @@ pub(crate) fn problem(st: &mut PlannerState, lp: &LogicalPlan) -> Result<Option<
         classes: Classes::default(),
         ops: Operators::default(),
         computed: Vec::new(),
+        join_scopes: Vec::new(),
+        seen: Visible::default(),
         needed: Default::default(),
         needed_order: Vec::new(),
         security: 0,
@@ -53,7 +55,8 @@ pub(crate) fn problem(st: &mut PlannerState, lp: &LogicalPlan) -> Result<Option<
     };
     let mut ids = Vec::new();
     entries_of(lp, &mut ids);
-    let most = ids.iter().copied().max().unwrap_or(0);
+    // The entries of merged sub-queries have no rows, but the numbers of joins are none of theirs.
+    let most = ids.iter().chain(&lp.rels).copied().max().unwrap_or(0);
     if most + ids.len() as u32 + 1 >= LIMIT {
         return Ok(None);
     }
@@ -61,6 +64,8 @@ pub(crate) fn problem(st: &mut PlannerState, lp: &LogicalPlan) -> Result<Option<
     p.base = ids.iter().copied().collect();
     let mut next = most + 1;
     let (mut tree, visible) = p.convert(st, lp, &mut next, &Visible::default())?;
+    let seen = std::mem::take(&mut p.seen);
+    p.settle_computed(&seen)?;
     p.reduce_to_anti(&mut tree, &mut Vec::new())?;
     Ok(Some((p, tree, visible)))
 }
@@ -73,6 +78,7 @@ fn entries_of(lp: &LogicalPlan, out: &mut Vec<u32>) {
         }
         LogicalNode::Filter(f) => entries_of(&f.input, out),
         LogicalNode::Scan(s) => out.push(s.rt_index),
+        LogicalNode::Project(_) => out.extend(crate::build::marked_scan(lp).map(|s| s.rt_index)),
         _ => {}
     }
 }
@@ -80,6 +86,13 @@ fn entries_of(lp: &LogicalPlan, out: &mut Vec<u32>) {
 impl Problem {
     /// `outer` is how the entries to the left of this part read, which a LATERAL item inside it may name.
     fn convert(&mut self, st: &mut PlannerState, lp: &LogicalPlan, next: &mut u32, outer: &Visible) -> Result<(Tree, Visible)> {
+        let (tree, mut visible) = self.convert_node(st, lp, next, outer)?;
+        self.meet_computed(st, lp, outer, &mut visible);
+        self.seen.extend(visible.iter().map(|(k, v)| (*k, *v)));
+        Ok((tree, visible))
+    }
+
+    fn convert_node(&mut self, st: &mut PlannerState, lp: &LogicalPlan, next: &mut u32, outer: &Visible) -> Result<(Tree, Visible)> {
         pgarbor_common::stack::check()?;
         match &lp.node {
             LogicalNode::Join(j) => {
@@ -97,6 +110,7 @@ impl Problem {
                 if matches!(kind, Kind::Left | Kind::Full) {
                     id = *next;
                     *next += 1;
+                    self.join_scopes.push((lp.rels.iter().copied().collect::<Relids>().and(self.base), id));
                     visible.extend(others.iter().map(|(k, v)| (*k, v.with(id))));
                     if kind == Kind::Full {
                         visible.values_mut().for_each(|v| *v = v.with(id));
@@ -158,6 +172,17 @@ impl Problem {
                     tree = Tree::Where { input: Box::new(tree), quals };
                 }
                 Ok((tree, Visible::from([(id, Relids::EMPTY)])))
+            }
+            LogicalNode::Project(project) if let Some(scan) = crate::build::marked_scan(lp) => {
+                let (tree, visible) = self.convert_node(st, &project.input, next, outer)?;
+                if let Some(entry) = self.entry_mut(scan.rt_index) {
+                    let mut plan = lp.clone();
+                    if let LogicalNode::Project(p) = &mut plan.node {
+                        p.input = entry.plan.clone();
+                    }
+                    entry.plan = plan;
+                }
+                Ok((tree, visible))
             }
             _ => Err(pgarbor_common::PgError::internal("a FROM clause with an unknown part")),
         }
@@ -234,12 +259,13 @@ impl Problem {
     }
 
     /// Bytes of a joined row, of the columns that are read above.
-    pub fn width(&self, relids: Relids) -> f64 {
+    pub fn width(&self, st: &PlannerState, relids: Relids) -> f64 {
         let read = self.needed_order.iter().filter(|(e, a)| {
             let at = self.needed.get(&(*e, *a)).copied().unwrap_or_default();
             relids.has(*e) && !at.minus(relids).is_empty()
         });
-        read.map(|(e, a)| self.entry(*e).map_or(0.0, |entry| entry.column_width(*a))).sum()
+        let columns: f64 = read.map(|(e, a)| self.entry(*e).map_or(0.0, |entry| entry.column_width(*a))).sum();
+        columns + self.computed_width(st, relids)
     }
 
     /// The columns of `relids` that are read above, the first one named first.
@@ -303,7 +329,7 @@ impl Problem {
             let Some(entry) = self.entry(id) else { continue };
             let mut quals = Vec::with_capacity(entry.quals.len());
             for c in &entry.quals {
-                let q = self.plain(&self.clauses[*c].expr)?;
+                let q = self.spread(&self.clauses[*c].expr, &|_| false)?;
                 if is_volatile(&q) || !quals.contains(&q) {
                     quals.push(q);
                 }
@@ -311,6 +337,8 @@ impl Problem {
             let derived = self.restrictions_from_ors(st, id)?;
             let Some(entry) = self.entry(id) else { continue };
             let mut plan = entry.plan.clone();
+            // Its values are computed over the paths made here.
+            plan.rels.retain(|rt| *rt == id);
             let mut table = false;
             if let LogicalNode::Scan(scan) = &mut plan.node {
                 table = match &scan.source {
@@ -350,7 +378,14 @@ impl Problem {
                     _ => 1.0,
                 };
             } else {
+                // The members of an inheritance tree test what a value read from other rows is compared with, too.
+                let members = matches!(plan.node, LogicalNode::Scan(_)) && st.is_inherit_scan(plan.level, id);
+                let (of_others, quals): (Vec<_>, Vec<_>) = quals.into_iter().partition(|q| members && crate::pushdown::expr_relids(q).iter().any(|r| *r != id));
                 plan = crate::pushdown::push_down_quals(st, plan, quals)?;
+                match &mut plan.node {
+                    LogicalNode::Scan(scan) => scan.quals.extend(of_others),
+                    _ => plan = crate::pushdown::push_down_quals(st, plan, of_others)?,
+                }
                 let goal = Goal { every_order: true, ..Goal::default() };
                 let rel = crate::planner::at_level(st, plan.level, |st| crate::upper::paths(st, &plan, goal))?;
                 let best = Rc::clone(rel.cheapest()?);
@@ -361,7 +396,7 @@ impl Problem {
             }
             let mut reads = Vec::new();
             if let Some(node) = &node {
-                outer_columns(st, node, self.level, self.base.without(id), &mut reads);
+                outer_columns(st, node, self.level, &|rt| rt != id && (self.base.has(rt) || self.computed.iter().any(|c| c.entry == rt)), &mut reads);
             }
             if let Some(entry) = self.entry_mut(id) {
                 (entry.plan, entry.rows, entry.node, entry.reads) = (plan, clamp_rows(rows), node, reads);
@@ -373,6 +408,7 @@ impl Problem {
                 self.note_needed(&read, Relids::one(id));
             }
         }
+        self.note_sources();
         self.note_lateral();
         Ok(())
     }
@@ -390,10 +426,11 @@ impl Problem {
         let columns = listed.unwrap_or_else(|| {
             let of = |e: &Entry| e.scan().map(|s| (s.rt_index, s.reads.as_ref().map(|r| r.columns.clone())));
             let all = self.entries.iter().flatten().filter_map(of);
-            all.flat_map(|(id, columns)| columns.unwrap_or_default().into_iter().map(move |a| (id, a))).collect()
+            let named = self.computed.iter().map(|c| (c.entry, c.attnum));
+            all.flat_map(|(id, columns)| columns.unwrap_or_default().into_iter().map(move |a| (id, a))).chain(named).collect()
         });
         for (id, attnum) in columns {
-            if self.base.has(id) {
+            if self.base.has(id) || self.computed(id, attnum).is_some() {
                 self.note_needed(&BoundExpr::column(0, id, attnum, TypeId::of(0)), above());
             }
         }
@@ -415,13 +452,23 @@ fn members(tree: &Tree) -> Relids {
 }
 
 /// The columns of `of` at query level `owner` that the nodes of the plan of another range entry read.
-fn outer_columns(st: &PlannerState, node: &PlanNode, owner: u32, of: Relids, out: &mut Vec<BoundExpr>) {
+/// The scan of the plan of a range entry, below what is put on it.
+fn scan_within(plan: &mut LogicalPlan) -> Option<&mut crate::logical::LogicalScan> {
+    match &mut plan.node {
+        LogicalNode::Scan(scan) => Some(scan),
+        LogicalNode::Filter(f) => scan_within(&mut f.input),
+        LogicalNode::Project(p) => scan_within(&mut p.input),
+        _ => None,
+    }
+}
+
+fn outer_columns(st: &PlannerState, node: &PlanNode, owner: u32, of: &dyn Fn(u32) -> bool, out: &mut Vec<BoundExpr>) {
     let mut exprs = Vec::new();
     crate::setrefs::collect_exprs(&node.kind, &mut exprs);
     for e in exprs {
         e.any(&mut |x| {
             if let ExprKind::Column(c) = &x.kind {
-                if st.level_above(node.level, c.levels_up) == Some(owner) && c.rt_index < LIMIT && of.has(c.rt_index) {
+                if st.level_above(node.level, c.levels_up) == Some(owner) && c.rt_index < LIMIT && of(c.rt_index) {
                     let column = BoundExpr { kind: ExprKind::Column(ColumnRef { levels_up: 0, ..*c }), ..x.clone() };
                     if !out.contains(&column) {
                         out.push(column);
@@ -457,12 +504,13 @@ impl Search {
         for id in self.p.base.iter() {
             let relids = Relids::one(id);
             let Some(entry) = self.p.entry(id) else { continue };
-            let mut width = self.p.width(relids);
+            let mut width = self.p.width(st, relids);
             if let Some(rel) = entry.table().map(|t| RelEstimate::of(st, t.oid)).transpose()?.flatten() {
                 let read: Vec<i16> = self.p.columns_of(relids).filter(|c| !self.p.needed.get(c).copied().unwrap_or_default().minus(relids).is_empty()).map(|c| c.1).collect();
-                width = rel.width(Some(&read));
+                width = rel.width(Some(&read)) + self.p.computed_width(st, relids);
             }
             let mut rel = Rel::new(relids, entry.rows, width);
+            rel.computes = self.p.computed_cost(st, relids, &[]);
             rel.joins = entry.joins.clone();
             rel.reads = entry.reads_all;
             rel.reads_directly = entry.reads_directly;
@@ -633,7 +681,7 @@ impl Search {
         let Input { cost, again, .. } = Input::of(&node);
         let rel = &mut self.rels[at];
         rel.rows = 0.0;
-        let (relids, width) = (rel.relids, rel.width);
+        let (relids, width, needs) = (rel.relids, rel.width, rel.reads);
         rel.paths = vec![Rc::new(Path {
             what: What::Nothing,
             relids,
@@ -643,7 +691,8 @@ impl Search {
             disabled: 0,
             width,
             keys: Vec::new(),
-            needs: Relids::EMPTY,
+            // What is computed over the rows that are not there may still read others.
+            needs,
             checks: Vec::new(),
             searches: false,
             keeps_rows: true,
@@ -669,16 +718,19 @@ impl Search {
             Some(e) => e.plan.clone(),
             None => return Err(pgarbor_common::PgError::internal("an unknown range entry")),
         };
-        if let LogicalNode::Scan(scan) = &mut plan.node {
+        // A join leaves out what an entry checks, so every one of these has to be in the scan.
+        if let Some(scan) = scan_within(&mut plan) {
             for c in &checks {
-                scan.quals.push(self.marked(*c, id)?);
+                scan.quals.push(self.marked(*c, id, needs)?);
             }
+        } else if !checks.is_empty() {
+            return Err(pgarbor_common::PgError::internal("a range entry without a scan to check a condition in"));
         }
         Ok((plan, checks))
     }
 
-    fn marked(&self, clause: usize, id: u32) -> Result<BoundExpr> {
-        self.p.plain(&self.p.clauses[clause].expr)?.transform(&mut |mut e: BoundExpr| {
+    fn marked(&self, clause: usize, id: u32, needs: Relids) -> Result<BoundExpr> {
+        self.p.spread(&self.p.clauses[clause].expr, &|c| c.at.within(needs))?.transform(&mut |mut e: BoundExpr| {
             if let ExprKind::Column(c) = &mut e.kind {
                 if c.levels_up == 0 && c.rt_index != id {
                     c.levels_up = MARK_LEVEL;
@@ -699,15 +751,22 @@ impl Search {
             return Ok(());
         }
         let names = self.names(id);
+        let lateral = self.p.entry(id).map(|e| e.reads_all).unwrap_or_default();
         let catalog = crate::system_index::scans_by_index(&scan, &table);
-        let choices = match catalog {
-            true => index::catalog_choices(st, &scan, &table, &names, None)?,
-            false => index::choices(st, &scan, &table, &names, None)?,
-        };
-        let current = matches!(choices.as_slice(), [only] if matches!(only.pick, Pick::Tid(_)));
-        let rows = self.rels[at].rows;
-        for choice in choices {
-            self.offer_scan(st, at, id, &scan.quals, &names, None, choice, rows, Relids::EMPTY, &[], true)?;
+        let mut current = false;
+        if lateral.is_empty() {
+            let choices = match catalog {
+                true => index::catalog_choices(st, &scan, &table, &names, None)?,
+                false => index::choices(st, &scan, &table, &names, None)?,
+            };
+            current = matches!(choices.as_slice(), [only] if matches!(only.pick, Pick::Tid(_)));
+            let rows = self.rels[at].rows;
+            for choice in choices {
+                self.offer_scan(st, at, id, &scan.quals, &names, None, choice, rows, Relids::EMPTY, &[], true)?;
+            }
+        } else {
+            // What is computed over its rows reads others, so these come first in any case.
+            self.searches(st, id, at, &names, lateral)?;
         }
         // A catalog whose row ids or system columns are read has only its sequential scan.
         if current || (!catalog && crate::system_index::is_indexed_catalog(table.oid)) {
@@ -717,7 +776,9 @@ impl Search {
         let banned = self.p.entry(id).map(|e| e.read_by).unwrap_or_default();
         let equal = self.column_searches(st, id, &table, banned);
         for needs in self.outer_sets(id, &equal) {
-            self.searches(st, id, at, &names, needs)?;
+            if lateral.is_empty() || !needs.within(lateral) {
+                self.searches(st, id, at, &names, needs.or(lateral))?;
+            }
         }
         Ok(())
     }
@@ -806,6 +867,7 @@ impl Search {
     /// The indexes that find the rows of entry `id` by the values of outer rows (PG `get_join_index_paths`).
     fn searches(&mut self, st: &mut PlannerState, id: u32, at: usize, names: &[SortKeySpec], needs: Relids) -> Result<()> {
         let own = Relids::one(id);
+        let lateral = self.p.entry(id).map(|e| e.reads_all).unwrap_or_default();
         let (plan, checks) = self.with_checks(st, id, needs)?;
         let LogicalNode::Scan(scan) = &plan.node else { return Ok(()) };
         let ScanSource::Table { table, .. } = &scan.source else { return Ok(()) };
@@ -827,10 +889,10 @@ impl Search {
         for choice in choices {
             let mut used = Vec::with_capacity(checks.len());
             for c in &checks {
-                used.push(choice.by.contains(&self.marked(*c, id)?));
+                used.push(choice.by.contains(&self.marked(*c, id, needs)?));
             }
             let by_outer = checks.iter().zip(&used).filter(|(_, used)| **used).fold(Relids::EMPTY, |all, (c, _)| all.or(self.p.clauses[*c].relids));
-            if !choice.by.iter().any(marked) || by_outer.minus(own) != needs {
+            if needs != lateral && (!choice.by.iter().any(marked) || by_outer.minus(own).or(lateral) != needs) {
                 continue;
             }
             let one = match &choice.pick {

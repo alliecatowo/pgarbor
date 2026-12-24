@@ -190,9 +190,9 @@ fn bind_merge_in_scope(b: &mut Binder, m: &Merge) -> Result<BoundMerge> {
     // The source cannot see the target; the PG duplicate-name check below replaces checkNameSpaceConflicts.
     set_visibility(b, target_rt, false, false)?;
     let before_source = b.scope_mut()?.namespace.len();
-    virtual_wrap::allow_merge_source(b, true)?;
+    virtual_wrap::allow_merge_source(b, Some(&m.source))?;
     let source_items = bind_from_clause(b, &[TableWithJoins { relation: m.source.clone(), joins: Vec::new() }])?;
-    virtual_wrap::allow_merge_source(b, false)?;
+    virtual_wrap::allow_merge_source(b, None)?;
     let source = match source_items.into_iter().next() {
         Some(item) => item,
         None => return Err(PgError::internal("binder: MERGE source produced no FROM item")),
@@ -259,10 +259,8 @@ fn bind_merge_in_scope(b: &mut Binder, m: &Merge) -> Result<BoundMerge> {
     set_visibility(b, target_rt, true, true)?;
     set_source_visibility(b, source_from, &source_names, true)?;
 
-    // Every marked table becomes a sub-select; what is left to put in place is what was moved inside it.
     let expansions = virtual_wrap::wrap_marked(b)?;
-
-    let mut bound = BoundMerge {
+    let mut merge = BoundMerge {
         target,
         target_rt,
         range_table: Vec::new(),
@@ -276,8 +274,11 @@ fn bind_merge_in_scope(b: &mut Binder, m: &Merge) -> Result<BoundMerge> {
         old_rt: returning.old_rt,
         new_rt: returning.new_rt,
     };
-    virtual_wrap::expand_merge(&mut bound, &expansions)?;
-    Ok(bound)
+    let mut range_table = std::mem::take(&mut b.scope_mut()?.range_table);
+    let expanded = virtual_wrap::expand_merge(&mut merge, &mut range_table, &expansions);
+    b.scope_mut()?.range_table = range_table;
+    expanded?;
+    Ok(merge)
 }
 
 /// Privileges on what a MERGE reads of its target, and the target's row-level security (PG
@@ -456,9 +457,13 @@ fn set_visibility(b: &mut Binder, rt: u32, rel_visible: bool, cols_visible: bool
 /// Shows or hides the namespace items of the source, which start at `from`; `shown` is what each of them
 /// shows when the source is visible.
 fn set_source_visibility(b: &mut Binder, from: usize, shown: &[(bool, bool)], visible: bool) -> Result<()> {
-    for (item, (rel, cols)) in b.scope_mut()?.namespace.iter_mut().skip(from).zip(shown) {
-        item.rel_visible = visible && *rel;
-        item.cols_visible = visible && *cols;
+    // PG `setNamespaceForMergeWhen` hides only the source itself. Of a join that is its own item, the last one, and
+    // its `USING` alias; the tables inside keep their names.
+    let last = shown.len().saturating_sub(1);
+    for (at, (item, (rel, cols))) in b.scope_mut()?.namespace.iter_mut().skip(from).zip(shown).enumerate() {
+        let own = at == last || (at + 1 == last && item.using_alias);
+        item.rel_visible = (visible || !own) && *rel;
+        item.cols_visible = (visible || !own) && *cols;
     }
     Ok(())
 }

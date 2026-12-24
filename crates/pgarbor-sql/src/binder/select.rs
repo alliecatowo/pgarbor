@@ -851,7 +851,7 @@ fn bind_locking(b: &mut Binder, locks: &[LockClause], site: LockSite<'_>) -> Res
                             RangeKind::Cte { .. } => return Err(refused("a WITH query")),
                             RangeKind::Transition { .. } => return Err(refused("a named tuplestore")),
                             // `(VALUES ...) x` is a sub-select in PostgreSQL.
-                            RangeKind::Relation { .. } | RangeKind::Subquery { .. } | RangeKind::Values { .. } => {}
+                            RangeKind::Relation { .. } | RangeKind::Subquery { .. } | RangeKind::Values { .. } | RangeKind::Computed { .. } => {}
                         }
                         of.push(idx as u32 + 1)
                     }
