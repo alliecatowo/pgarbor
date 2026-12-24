@@ -132,9 +132,9 @@ impl<'a> Cursor<'a> {
         Some(String::from_utf8_lossy(&self.bytes[start..end]).into_owned())
     }
     fn rule_day(&mut self) -> Option<(RuleDay, i64)> {
-        let day = if self.eat(b'J') {
+        let day = if self.eat(b'J') || self.eat(b'j') {
             RuleDay::Julian(i32::try_from(self.number()?).ok().filter(|d| (1..=365).contains(d))?)
-        } else if self.eat(b'M') {
+        } else if self.eat(b'M') || self.eat(b'm') {
             let month = self.number()?;
             self.eat(b'.').then_some(())?;
             let week = self.number()?;
@@ -437,6 +437,22 @@ mod tests {
         }
     }
 
+    /// Values checked against the PostgreSQL 18.7 server, whose image carries tzdata 2026f.
+    #[test]
+    fn tzdata_2026f_changes() {
+        assert_eq!(TZDATA_VERSION, "2026f");
+        // Cuba stays on daylight time into November 2026.
+        assert_eq!(zone("america/havana").unwrap().at(unix(2026, 11, 2, 12)).east, -4 * 3600);
+        // Northwest Territories and Manitoba are on year-round offsets from November 2026.
+        assert_eq!(zone("america/inuvik").unwrap().at(unix(2027, 1, 15, 12)).east, -6 * 3600);
+        assert_eq!(zone("america/winnipeg").unwrap().at(unix(2027, 1, 15, 12)).east, -5 * 3600);
+        // Historical offsets that 2026c had wrong.
+        assert_eq!(zone("asia/tehran").unwrap().at(unix(1979, 5, 26, 12)).east, 16_200);
+        assert_eq!(zone("america/bogota").unwrap().at(unix(1992, 5, 2, 12)).east, -4 * 3600);
+        assert_eq!(zone("america/sao_paulo").unwrap().at(unix(1965, 3, 31, 2)).east, -2 * 3600);
+        assert_eq!(zone("europe/dublin").unwrap().at(unix(1925, 9, 20, 12)).east, 0);
+    }
+
     #[test]
     fn transitions_and_rules() {
         let ny = zone("america/new_york").unwrap();
@@ -451,5 +467,16 @@ mod tests {
         assert_eq!(ny.at_local(unix(2024, 11, 3, 1) + 1800).abbrev, "EST");
         let custom = Zone::posix("XYZ3ABC,M3.2.0,M11.1.0").unwrap();
         assert_eq!(custom.at(unix(2024, 7, 1, 0)).east, -2 * 3600);
+        // The rule markers J and M match in either case, as PostgreSQL's zone parser does.
+        for spec in ["EST5EDT,J60,J300", "est5edt,j60,j300", "EST5EDT,j60,J300"] {
+            let zone = Zone::posix(spec).unwrap();
+            assert_eq!(zone.at(unix(2024, 3, 5, 12)).east, -4 * 3600, "{spec}");
+            assert_eq!(zone.at(unix(2024, 10, 30, 12)).east, -5 * 3600, "{spec}");
+        }
+        for spec in ["EST5EDT,M3.2.0,M11.1.0", "est5edt,m3.2.0,m11.1.0"] {
+            let zone = Zone::posix(spec).unwrap();
+            assert_eq!(zone.at(unix(2024, 3, 5, 12)).east, -5 * 3600, "{spec}");
+            assert_eq!(zone.at(unix(2024, 10, 30, 12)).east, -4 * 3600, "{spec}");
+        }
     }
 }

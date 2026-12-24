@@ -142,6 +142,10 @@ pub(crate) fn row_entry_keys(ex: &mut Executor, idx: &IndexDesc, rowid: u64, old
     if idx.method == IndexMethod::Brin {
         return Ok(brin::row_entry_key(ex, idx, rowid)?.into_iter().collect());
     }
+    // A compared entry is keyed by its row ID alone: its size is checked by the write that makes it.
+    if idx.is_compared() {
+        return compared::entry_keys(ex, idx, rowid, old_row);
+    }
     Ok(row_entries(ex, idx, rowid, old_row)?.into_iter().map(|(key, _)| key).collect())
 }
 

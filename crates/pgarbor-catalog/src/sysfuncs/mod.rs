@@ -28,6 +28,7 @@ mod amvalidate;
 mod catalog_fk;
 pub mod info;
 pub mod object_address;
+pub mod index_progress;
 pub mod introspect;
 pub mod mcv;
 pub mod privs;
@@ -64,6 +65,7 @@ pub fn handles(proc: &BuiltinProc) -> bool {
         || server_files::NAMES.contains(&proc.name)
         || stats::NAMES.contains(&proc.name)
         || server_stats::NAMES.contains(&proc.name)
+        || index_progress::NAMES.contains(&proc.name)
 }
 
 /// True if `proc` is set-returning and implemented here (then use [`call_set`]).
@@ -85,6 +87,8 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
         session_fns::call(ctx, proc, args)
     } else if text_search::NAMES.contains(&proc.name) {
         text_search::call(ctx, proc, args)
+    } else if index_progress::NAMES.contains(&proc.name) {
+        index_progress::call(ctx, proc, args)
     } else if server_stats::NAMES.contains(&proc.name) {
         server_stats::call(ctx, proc, args)
     } else if stats::NAMES.contains(&proc.name) {

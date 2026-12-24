@@ -306,7 +306,7 @@ fn pull_up(sel: &mut BoundSelect, rt: u32) -> Result<Vec<u32>> {
         }
         let mut value = match usize::try_from(c.attnum) {
             Ok(0) => {
-                let row = RowExpr { args: outputs.clone(), names: names.clone(), explicit_cast: false };
+                let row = RowExpr { args: outputs.clone(), names: names.clone(), explicit_cast: false, join_alias: None };
                 BoundExpr::new(ExprKind::Row(Box::new(row)), e.ty)
             }
             Ok(n) if n <= outputs.len() => outputs[n - 1].clone(),
@@ -337,6 +337,7 @@ fn renumber(item: &FromItem, offset: u32) -> FromItem {
             quals: j.quals.clone(),
             using: j.using.clone(),
             using_alias: j.using_alias.clone(),
+            alias: j.alias.clone(),
         })),
     }
 }
@@ -345,14 +346,14 @@ fn renumber(item: &FromItem, offset: u32) -> FromItem {
 fn replace_range(item: FromItem, rt: u32, from: &[FromItem]) -> FromItem {
     match item {
         FromItem::Range(i) if i == rt => {
-            let cross = |left, right| FromItem::Join(Box::new(JoinItem { kind: JoinKind::Inner, left, right, quals: None, using: Vec::new(), using_alias: None }));
+            let cross = |left, right| FromItem::Join(Box::new(JoinItem { kind: JoinKind::Inner, left, right, quals: None, using: Vec::new(), using_alias: None, alias: None }));
             from.iter().cloned().reduce(cross).unwrap_or(FromItem::Range(i))
         }
         FromItem::Range(i) => FromItem::Range(i),
         FromItem::Join(j) => {
-            let JoinItem { kind, left, right, quals, using, using_alias } = *j;
+            let JoinItem { kind, left, right, quals, using, using_alias, alias } = *j;
             let (left, right) = (replace_range(left, rt, from), replace_range(right, rt, from));
-            FromItem::Join(Box::new(JoinItem { kind, left, right, quals, using, using_alias }))
+            FromItem::Join(Box::new(JoinItem { kind, left, right, quals, using, using_alias, alias }))
         }
     }
 }

@@ -172,8 +172,8 @@ pub struct FuncCallExpr {
     /// PG `COERCE_SQL_SYNTAX` `EXTRACT(field FROM src)` (`date_part`/`extract` with a text field
     /// constant as first arg): deparsed as `EXTRACT(field FROM src)`, not as a function call.
     pub sql_extract: bool,
-    /// PG `COERCE_SQL_SYNTAX` `NORMALIZE(src, form)` (the grammar's `unicode_normal_form` call, bound
-    /// as `normalize(src, 'NFC'::text)`): deparsed as `NORMALIZE(src, NFC)`, not as a function call.
+    /// The call was written in SQL syntax other than the flags around this one (`NORMALIZE`, `TRIM`,
+    /// `OVERLAY`, ...; `deparse::sql_syntax`), and prints that way again.
     pub sql_normalize: bool,
     /// PG `COERCE_SQL_SYNTAX` `timezone` written as `ts AT TIME ZONE zone` (args: zone, ts): deparsed in that form.
     pub sql_at_time_zone: bool,
@@ -530,6 +530,8 @@ pub struct RowExpr {
     /// The row was written with an explicit cast to the named composite type, which deparses as
     /// `ROW(...)::type` (PG `RowExpr.row_format` = `COERCE_EXPLICIT_CAST`).
     pub explicit_cast: bool,
+    /// The row is the whole row of the aliased join of this name, which deparses as `alias.*`.
+    pub join_alias: Option<String>,
 }
 
 /// `(composite).field` (PG `FieldSelect`). `ty` is the field type.

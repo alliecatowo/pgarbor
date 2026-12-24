@@ -24,7 +24,7 @@
 use crate::plfunc::{LANG_C, LANG_INTERNAL};
 use std::rc::Rc;
 
-use pgarbor_catalog::index_am::{key_rule, support_proc, KeyRule, key_check, KeyCheck, returnable};
+use pgarbor_catalog::index_am::{key_encoding_type, key_rule, support_proc, KeyRule, key_check, KeyCheck, returnable};
 use pgarbor_catalog::model::{
     Column, Constraint, ConstraintKind, FkAction, FkMatch, GeneratedKind, IdentityKind, Index, IndexKey, IndexMethod,
     RelKind, StoredExpr,
@@ -41,7 +41,7 @@ use pgarbor_sql::source::SourceMap;
 use pgarbor_types::keycodec::KeyColumn;
 use pgarbor_types::varlena::Compression;
 use pgarbor_types::physical::StoredColumn;
-use pgarbor_types::{enum_type, Datum, TypeId};
+use pgarbor_types::{enum_type, oids, Datum, TypeId};
 
 use crate::context::{ExecContext, SessionEnv};
 use crate::error::relation_vanished;
@@ -136,20 +136,20 @@ pub struct IndexDesc {
     pub options: Vec<String>,
     /// Operators of the exclusion constraint this index backs, parallel to `keys`; else empty.
     pub exclusion: Vec<OpRef>,
-    /// [`Index::stale_citext_fold`]: the entries must not be read or written until the index is rebuilt.
-    pub stale: bool,
+    /// [`Index::stale_keys`]: the entries must not be read or written until the index is rebuilt.
+    pub stale: Option<&'static str>,
 }
 
 impl IndexDesc {
-    /// Refuse to use entries that an older PGArbor folded differently.
+    /// Refuse to use entries that an older PGArbor encoded differently.
     pub fn check_usable(&self) -> Result<()> {
-        if !self.stale {
+        let Some(keys) = self.stale else {
             return Ok(());
-        }
+        };
         let name = pgarbor_types::text::format::quote_identifier(&self.name)?;
         Err(PgError::new(
             SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
-            format!("index \"{}\" holds citext keys of an older PGArbor and has to be rebuilt", self.name),
+            format!("index \"{}\" holds {keys} keys of an older PGArbor and has to be rebuilt", self.name),
         )
         .with_hint(format!("Run REINDEX INDEX {name}.")))
     }
@@ -651,7 +651,12 @@ fn index_desc(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid, i: &Index) ->
         });
         checks.push(key_check(&se.env, k.opclass));
         keys.push(index_key_desc(se, table, k)?);
-        key_cols.push(KeyColumn { ty: k.type_id, desc: k.descending, nulls_first: k.nulls_first, collation: k.entry_collation });
+        key_cols.push(KeyColumn {
+            ty: key_encoding_type(&se.env, k.type_id, k.opclass),
+            desc: k.descending,
+            nulls_first: k.nulls_first,
+            collation: k.entry_collation,
+        });
     }
     let mut include = Vec::with_capacity(i.include_columns().len());
     for k in i.include_columns() {
@@ -681,7 +686,7 @@ fn index_desc(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid, i: &Index) ->
     }
     Ok(IndexDesc {
         checks,
-        stale: i.stale_citext_fold(&se.env),
+        stale: i.stale_keys(&se.env),
         exclusion,
         oid: i.oid,
         name: i.name.clone(),

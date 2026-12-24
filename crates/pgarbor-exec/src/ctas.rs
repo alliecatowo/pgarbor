@@ -44,6 +44,7 @@ use pgarbor_sql::{BindContext, BindSession};
 use pgarbor_types::{tuple, Datum, TypeId};
 use tempfile::SpooledTempFile;
 
+use crate::carried;
 use crate::build::open_plan;
 use crate::analyze::sizes::BuiltIndex;
 use crate::context::ExecContext;
@@ -118,7 +119,7 @@ pub fn exec_create_table_as(cx: &mut ExecContext, bound: &BoundCreateTableAs, pl
     };
     let td = tabledesc::table_desc(&*cx, oid)?;
     let n = match spooled {
-        Some(mut spool) => insert_batches(&mut *cx, &td, None, |_| spool.next_batch(FETCH_BATCH))?,
+        Some(mut spool) => insert_batches(&mut *cx, &td, None, &carried::slots(&plan.root.out), |_| spool.next_batch(FETCH_BATCH))?,
         None => insert_query_rows(&mut *cx, plan, &td, None)?.0,
     };
     Ok(ExecResult::command(format!("SELECT {n}")))
@@ -318,7 +319,18 @@ fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<(
                 notices: Default::default(),
                 functions: FunctionInlining::new(|| Ok(crate::spi::bind_context(cx, &cx.se.env, &[], false).into())),
             };
-            let plan = pgarbor_plan::plan(&bound.statement, &pctx)?;
+            // A plain REFRESH keeps the methods of the values the view's query passes through.
+            let carried = match &bound.statement {
+                pgarbor_sql::ir::BoundStatement::Query(q) if !concurrently => {
+                    let declared = cx.se.env.snapshot().relation(relation).map(|r| r.columns.clone()).unwrap_or_default();
+                    let targets: Vec<(i16, Option<u8>)> =
+                        (1..).zip(&declared).map(|(attnum, c)| (attnum, c.compression)).collect();
+                    pgarbor_plan::carried_query(&cx.se.env, q, &targets)?
+                        .map(|q| pgarbor_sql::ir::BoundStatement::Query(Box::new(q)))
+                }
+                _ => None,
+            };
+            let plan = pgarbor_plan::plan(carried.as_ref().unwrap_or(&bound.statement), &pctx)?;
             pctx.notices.take().into_iter().for_each(|n| cx.se.notice(n));
             plan
         };
@@ -379,7 +391,7 @@ fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<(
             load.indexes.clear();
         }
         let (n, _) = match pinned_rows {
-            Some(mut rows) => insert_batches(cx, &load, distinct, |_| rows.next_batch(FETCH_BATCH)).map(|n| (n, None))?,
+            Some(mut rows) => insert_batches(cx, &load, distinct, &carried::slots(&plan.root.out), |_| rows.next_batch(FETCH_BATCH)).map(|n| (n, None))?,
             None => insert_query_rows(cx, &plan, &load, distinct)?,
         };
         // BRIN summarizes ranges of finished rows even when the others were kept row by row.
@@ -478,7 +490,7 @@ fn insert_query_rows(
     distinct: Option<HashSet<Vec<u8>>>,
 ) -> Result<(u64, Option<Vec<NodeActual>>)> {
     let mut stream = open_plan(plan, &mut *cx)?;
-    let inserted = insert_batches(cx, td, distinct, |cx| stream.fetch(cx, Some(FETCH_BATCH)))?;
+    let inserted = insert_batches(cx, td, distinct, &carried::slots(&plan.root.out), |cx| stream.fetch(cx, Some(FETCH_BATCH)))?;
     Ok((inserted, stream.actuals()))
 }
 
@@ -550,6 +562,7 @@ fn insert_batches(
     cx: &mut ExecContext,
     td: &TableDesc,
     mut distinct: Option<HashSet<Vec<u8>>>,
+    carried: &[(usize, i16)],
     mut fetch: impl FnMut(&mut ExecContext) -> Result<Vec<Vec<Datum>>>,
 ) -> Result<u64> {
     let dropped = live_mask(td);
@@ -580,12 +593,12 @@ fn insert_batches(
                 staged.push(row);
                 continue;
             }
-            insert_output_row(cx, &mut rt, td, &dropped, inserted, row)?;
+            insert_output_row(cx, &mut rt, td, &dropped, carried, inserted, row)?;
             inserted += 1;
         }
     }
     for row in staged {
-        insert_output_row(cx, &mut rt, td, &dropped, inserted, row)?;
+        insert_output_row(cx, &mut rt, td, &dropped, carried, inserted, row)?;
         inserted += 1;
     }
     Ok(inserted)
@@ -596,11 +609,23 @@ fn insert_output_row(
     rt: &mut Runtime,
     td: &TableDesc,
     dropped: &[bool],
+    carried: &[(usize, i16)],
     inserted: u64,
-    row: Vec<Datum>,
+    mut row: Vec<Datum>,
 ) -> Result<()> {
     if inserted % INTERRUPT_EVERY == 0 {
         cx.check_interrupts()?;
+    }
+    // The columns that tell a method follow those of the table.
+    rt.carried.clear();
+    for &(slot, attnum) in carried {
+        let value = usize::try_from(attnum).ok().and_then(|a| a.checked_sub(1)).and_then(|i| row.get(i));
+        if let Some(method) = row.get(slot) {
+            crate::carried::note(&mut rt.carried, td, attnum, value, method);
+        }
+    }
+    if let Some(&(first, _)) = carried.first() {
+        row.truncate(first);
     }
     let full = expand_row(dropped, &td.name, row)?;
     let mut ex = Executor::new(rt, cx);

@@ -329,7 +329,7 @@ pub fn bind_row_keep_unknown(b: &mut Binder, elems: &[Expr], ec: ExprCtx) -> Res
 /// A `ROW` constructor over bound fields, each kept as bound (no unknown-literal resolution).
 pub fn row_keep_unknown(args: Vec<BoundExpr>) -> BoundExpr {
     let names: Vec<String> = (1..=args.len()).map(|i| format!("f{i}")).collect();
-    BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false })), TypeId::of(oids::RECORD))
+    BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false, join_alias: None })), TypeId::of(oids::RECORD))
 }
 
 /// The members of a written row, `(a, b)` or `ROW(a, b)`. `None` for anything else, including a
@@ -365,7 +365,7 @@ pub fn bind_composite_row_literal(b: &mut Binder, elems: &[Expr], ec: ExprCtx) -
         args.push(arg);
     }
     let names: Vec<String> = (1..=args.len()).map(|i| format!("f{i}")).collect();
-    Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false })), TypeId::of(oids::RECORD)))
+    Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false, join_alias: None })), TypeId::of(oids::RECORD)))
 }
 
 /// A `ROW` constructor over already bound arguments (unknown literals resolve to text).
@@ -382,7 +382,7 @@ pub fn row_from_args(b: &mut Binder, bound: Vec<BoundArg>) -> Result<BoundExpr> 
         args.push(expr);
     }
     let names: Vec<String> = (1..=args.len()).map(|i| format!("f{i}")).collect();
-    Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false })), ty))
+    Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false, join_alias: None })), ty))
 }
 
 /// `Expr::CompoundFieldAccess` (subscripts and `.field` chains) and `Expr::Subscript`-like forms.
@@ -584,15 +584,8 @@ fn collation_for_call(arg: BoundExpr) -> crate::ir::FuncCallExpr {
 /// column or an expression over one, the collation pass replaces the call this returns.
 pub fn bind_collation_for(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
     let arg = bind_arg(b, e, ec)?;
+    // PG refuses a non-collatable operand when the call runs (`pg_collation_for`), not when it is bound.
     let arg_ty = arg.ty();
-    let collatable = arg_ty.oid == oids::UNKNOWN || {
-        let env: &dyn TypeEnv = b.env;
-        env.type_info(arg_ty.oid).map(|t| t.is_collatable()).unwrap_or(false)
-    };
-    if !collatable {
-        let msg = format!("collations are not supported by type {}", b.type_name(arg_ty));
-        return Err(PgError::new(SqlState::DATATYPE_MISMATCH, msg));
-    }
     let collation = match &arg.expr.kind {
         ExprKind::Collate(c) => c.collation,
         // A subquery's output may have a collation of its own.
@@ -602,14 +595,10 @@ pub fn bind_collation_for(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<Bound
         }
         _ => TypeEnv::type_info(b.env, arg_ty.oid).map_or(0, |ty| ty.collation),
     };
-    if collation == 0 {
-        return Ok(BoundExpr::null(TypeId::TEXT));
-    }
-    let name = b
-        .env
-        .format_collation(collation)
-        .ok_or_else(|| PgError::internal(format!("cache lookup failed for collation {collation}")))?;
-    Ok(BoundExpr::constant(Datum::Text(name), TypeId::TEXT))
+    // Kept as a call that reads its input collation at run time, as PG does (the deparser shows it).
+    let mut call = collation_for_call(arg.expr);
+    call.input_collation = collation;
+    Ok(BoundExpr::new(ExprKind::FuncCall(Box::new(call)), TypeId::TEXT))
 }
 
 /// `Expr::Interval`.
@@ -826,6 +815,9 @@ fn composite_attrs(b: &Binder<'_>, arg: &BoundExpr, what: &str, pos: Option<u32>
                     .map(|(name, ty)| CompositeAttr { name, ty: TypeId::of(ty), dropped: false })
                     .collect());
             }
+        }
+        if let Some(fields) = super::record_fields::fields_of(b, arg) {
+            return Ok(fields.into_iter().map(|(name, ty)| CompositeAttr { name, ty, dropped: false }).collect());
         }
         if let Some(fields) = super::record_shape::record_fields(b, arg) {
             return Ok(fields
@@ -1150,9 +1142,15 @@ mod tests {
             unreachable!("expected a query");
         };
         let targets = &query.as_select().expect("expected SELECT").target_list;
-        assert_eq!(targets[0].expr.kind, ExprKind::Const(Datum::Text(r#""default""#.into())));
-        assert_eq!(targets[1].expr.kind, ExprKind::Const(Datum::Text(r#""C""#.into())));
-        assert_eq!(targets[2].expr.kind, ExprKind::Const(Datum::Null));
+        // The call reads its collation when it runs, so the binder records the input collation of each call:
+        // the default collation, "C", and none for an untyped literal (PostgreSQL 18.6 gives "default", "C", NULL).
+        let input = |i: usize| match &targets[i].expr.kind {
+            ExprKind::FuncCall(f) if f.func == PG_COLLATION_FOR => Some(f.input_collation),
+            _ => None,
+        };
+        assert_eq!(input(0), Some(oids::DEFAULT_COLLATION));
+        assert_eq!(input(1), Some(oids::C_COLLATION));
+        assert_eq!(input(2), Some(0));
         Ok(())
     }
 

@@ -10,6 +10,7 @@
 //! stored text does not change when the routine is renamed.
 use super::*;
 use pgarbor_catalog::model::StoredCast;
+use crate::deparse::join_alias::join_names;
 use crate::ir::{
     ArbiterSpec, Assignment, BoundCte, BoundDelete, BoundInsert, BoundMerge, BoundOnConflict, BoundStatement,
     BoundUpdate, ConflictAction, InsertSource, MergeActionKind, MergeMatchKind, Overriding, TargetEntry,
@@ -98,16 +99,16 @@ impl<'e> Printer<'e> {
         match stmt {
             BoundStatement::Query(q) => self.query_def(q, outer, enclosing, true, None, false),
             BoundStatement::Insert(i) => {
-                self.dml(&i.range_table, &i.ctes, outer, enclosing, 0, |p, scope, enc| p.insert_def(i, scope, enc))
+                self.dml(&i.range_table, &[], &i.ctes, outer, enclosing, 0, |p, scope, enc| p.insert_def(i, scope, enc))
             }
             BoundStatement::Update(u) => {
-                self.dml(&u.range_table, &u.ctes, outer, enclosing, 0, |p, scope, enc| p.update_def(u, scope, enc))
+                self.dml(&u.range_table, &u.from, &u.ctes, outer, enclosing, 0, |p, scope, enc| p.update_def(u, scope, enc))
             }
             BoundStatement::Delete(d) => {
-                self.dml(&d.range_table, &d.ctes, outer, enclosing, 0, |p, scope, enc| p.delete_def(d, scope, enc))
+                self.dml(&d.range_table, &d.using, &d.ctes, outer, enclosing, 0, |p, scope, enc| p.delete_def(d, scope, enc))
             }
             BoundStatement::Merge(m) => self
-                .dml(&m.range_table, &m.ctes, outer, enclosing, m.action_rt, |p, scope, enc| p.merge_def(m, scope, enc)),
+                .dml(&m.range_table, std::slice::from_ref(&m.source), &m.ctes, outer, enclosing, m.action_rt, |p, scope, enc| p.merge_def(m, scope, enc)),
             BoundStatement::Notify { channel, payload } => {
                 // `get_utility_query_def`
                 self.keyword("", 0, PRETTYINDENT_STD, 1);
@@ -127,6 +128,7 @@ impl<'e> Printer<'e> {
     fn dml(
         &mut self,
         range_table: &[RangeEntry],
+        from: &[FromItem],
         ctes: &[BoundCte],
         outer: Option<&dyn ColumnNamer>,
         enclosing: &[String],
@@ -134,15 +136,20 @@ impl<'e> Printer<'e> {
         body: impl FnOnce(&mut Self, &ScopeNamer<'_>, &[String]) -> Result<()>,
     ) -> Result<()> {
         let saved_level = self.level;
+        let cols: Vec<Vec<String>> = range_table.iter().map(|e| entry_cols(self.env, e)).collect();
+        let mut joins = join_names(from, range_table, &cols);
+        let names = make_names_with_joins(range_table, |e| entry_alias(self.env, e), enclosing, &mut joins);
         let scope = ScopeNamer {
             outer,
-            names: make_names(range_table, |e| entry_alias(self.env, e), enclosing),
-            cols: range_table.iter().map(|e| entry_cols(self.env, e)).collect(),
+            names,
+            cols,
             qualify: true,
             transparent: false,
             has_range_table: true,
             merge_action_rt,
             merged: Vec::new(),
+            joins,
+            inside: Default::default(),
         };
         let mut child_enc: Vec<String> = enclosing.to_vec();
         child_enc.extend(scope.names.iter().cloned());
@@ -162,7 +169,7 @@ impl<'e> Printer<'e> {
     }
 
     /// The target relation of a DML statement, with its alias when one is needed (PG `get_rte_alias`).
-    fn dml_target(&mut self, range_table: &[RangeEntry], rt: u32, scope: &ScopeNamer<'_>, as_word: bool) -> Result<()> {
+    fn dml_target(&mut self, range_table: &[RangeEntry], rt: u32, scope: &ScopeNamer<'_>) -> Result<()> {
         let i = (rt as usize).checked_sub(1).ok_or_else(|| PgError::internal("DML target is range table entry 0"))?;
         let (Some(entry), Some(refname)) = (range_table.get(i), scope.names.get(i)) else {
             return Err(PgError::internal("DML target is missing from the range table"));
@@ -177,9 +184,7 @@ impl<'e> Printer<'e> {
         let rel = if self.opts.qualify_non_visible { self.env.qualified_class_name(*oid)? } else { quote_identifier(&now)? };
         self.buf.push_str(&rel);
         if *refname != now {
-            if as_word {
-                self.buf.push_str(" AS");
-            }
+            self.buf.push_str(" AS");
             self.push_alias(refname)?;
         }
         Ok(())
@@ -187,7 +192,7 @@ impl<'e> Printer<'e> {
 
     fn insert_def(&mut self, ins: &BoundInsert, scope: &ScopeNamer<'_>, enc: &[String]) -> Result<()> {
         self.buf.push_str("INSERT INTO ");
-        self.dml_target(&ins.range_table, 1, scope, true)?;
+        self.dml_target(&ins.range_table, 1, scope)?;
         self.buf.push(' ');
         if let Some(written) = &ins.written {
             self.push_written_targets(&ins.target, &written.targets, scope)?;
@@ -221,7 +226,7 @@ impl<'e> Printer<'e> {
 
     fn update_def(&mut self, u: &BoundUpdate, scope: &ScopeNamer<'_>, enc: &[String]) -> Result<()> {
         self.buf.push_str("UPDATE ");
-        self.dml_target(&u.range_table, u.target_rt, scope, false)?;
+        self.dml_target(&u.range_table, u.target_rt, scope)?;
         self.buf.push_str(" SET ");
         self.assignments(&u.target, &u.assignments, scope)?;
         self.dml_from(" FROM ", &u.range_table, &u.from, scope, enc)?;
@@ -231,7 +236,7 @@ impl<'e> Printer<'e> {
 
     fn delete_def(&mut self, d: &BoundDelete, scope: &ScopeNamer<'_>, enc: &[String]) -> Result<()> {
         self.buf.push_str("DELETE FROM ");
-        self.dml_target(&d.range_table, d.target_rt, scope, false)?;
+        self.dml_target(&d.range_table, d.target_rt, scope)?;
         self.dml_from(" USING ", &d.range_table, &d.using, scope, enc)?;
         self.where_clause(d.where_.as_ref(), scope)?;
         self.returning(&d.range_table, [d.old_rt, d.new_rt], &d.returning, scope)
@@ -239,7 +244,7 @@ impl<'e> Printer<'e> {
 
     fn merge_def(&mut self, m: &BoundMerge, scope: &ScopeNamer<'_>, enc: &[String]) -> Result<()> {
         self.buf.push_str("MERGE INTO ");
-        self.dml_target(&m.range_table, m.target_rt, scope, false)?;
+        self.dml_target(&m.range_table, m.target_rt, scope)?;
         self.dml_from(" USING ", &m.range_table, std::slice::from_ref(&m.source), scope, enc)?;
         self.keyword(" ON ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 2);
         let on = self.expr(scope, &m.join_condition)?;
@@ -490,6 +495,8 @@ impl<'e> Printer<'e> {
                     has_range_table: true,
                     merge_action_rt: 0,
             merged: Vec::new(),
+                    joins: Vec::new(),
+                    inside: Default::default(),
                 };
                 self.buf.push('(');
                 for (i, element) in elements.iter().enumerate() {
@@ -664,9 +671,18 @@ fn collect_dml<'q>(
                 match &oc.arbiter.spec {
                     ArbiterSpec::Any => {},
                     ArbiterSpec::Constraint { oid, .. } => d.add(ObjAddr::new(ObjClass::Constraint, *oid)),
-                    ArbiterSpec::Inferred { elements, predicate, .. } => {
+                    ArbiterSpec::Inferred { elements, predicate, quals } => {
                         for e in elements.iter().chain(predicate) {
                             collect_expr(e, stack, d)?;
+                        }
+                        // The COLLATE and operator class written on an element are stored with the action too.
+                        for q in quals {
+                            if q.collation != 0 {
+                                d.add(ObjAddr::new(ObjClass::Collation, q.collation));
+                            }
+                            if q.opclass != 0 {
+                                d.add(ObjAddr::new(ObjClass::OpClass, q.opclass));
+                            }
                         }
                     }
                 }

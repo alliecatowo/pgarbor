@@ -466,6 +466,7 @@ fn require_maintenance_rights(cx: &ExecContext, kind: MaintenanceKind, targets: 
 /// processed.
 fn cluster(cx: &mut ExecContext, targets: &[Oid], verbose: bool) -> Result<ExecResult> {
     if let Some(&table) = targets.first() {
+        crate::temp::check_not_other_temp(&cx.se.env, table, "cluster")?;
         crate::after::check_not_in_use(cx, cx.se.env.snapshot(), table, "CLUSTER")?;
     }
     // The leaf partitions of a partitioned table that the role may MAINTAIN.
@@ -522,6 +523,10 @@ fn cluster(cx: &mut ExecContext, targets: &[Oid], verbose: bool) -> Result<ExecR
         (None, None) => clustered_tables(cx, &snap)?,
     };
     for table in tables {
+        // CLUSTER of every clustered table passes over those of other sessions.
+        if crate::temp::is_other_temp(&cx.se.env, table) {
+            continue;
+        }
         crate::rel_locks::lock_relation(cx, table, CoreLockMode::AccessExclusive)?;
         cx.txn.ensure_rewrite_snapshot(&[table])?;
         cluster_table(cx, table, verbose)?;
@@ -798,7 +803,7 @@ const INDEX_BATCH: usize = 1024;
 const PG_CHECKPOINT_ROLE: Oid = 4544;
 
 /// `pg_maintain` predefined role (builtin oid 6337).
-const PG_MAINTAIN_ROLE: Oid = 6337;
+pub(crate) const PG_MAINTAIN_ROLE: Oid = 6337;
 
 /// utility.c `CHECKPOINT`: only superusers and roles with the privileges of `pg_checkpoint` may run it.
 fn require_checkpoint_privilege(cx: &ExecContext) -> Result<()> {
@@ -1070,6 +1075,13 @@ fn reindex(
             }
             continue;
         }
+        // A multi-table REINDEX passes over the temporary tables of other sessions.
+        if crate::temp::is_other_temp(&cx.se.env, item.table) {
+            if multiple {
+                continue;
+            }
+            crate::temp::check_not_other_temp(&cx.se.env, item.table, "reindex")?;
+        }
         let temporary =
             cx.se.env.snapshot().relation(item.table).is_some_and(|r| r.persistence == Persistence::Temp);
         if concurrently && !temporary {
@@ -1143,7 +1155,21 @@ pub(crate) fn new_filenodes(cx: &mut ExecContext, objects: Vec<Oid>) -> Result<(
     if objects.is_empty() {
         return Ok(());
     }
-    run_ddl(cx, move |d| objects.iter().try_for_each(|&oid| d.new_filenode(oid))).map(|_| ())
+    let tables: Vec<Oid> = {
+        let snap = cx.se.env.snapshot();
+        objects.iter().copied().filter(|oid| snap.relation(*oid).is_some_and(|r| matches!(r.kind, RelKind::Table | RelKind::MatView))).collect()
+    };
+    run_ddl(cx, move |d| objects.iter().try_for_each(|&oid| d.new_filenode(oid)))?;
+    if tables.is_empty() {
+        return Ok(());
+    }
+    // A table in new storage holds nothing older than the oldest transaction still running, which may
+    // write to it (PG `heapam_relation_set_new_filelocator`).
+    let xid = cx.txn.recent_xmin();
+    run_ddl(cx, move |d| {
+        tables.iter().try_for_each(|&oid| d.update_stats(oid, |s| (s.frozen_xid, s.freeze_limit) = (xid, xid)))
+    })
+    .map(|_| ())
 }
 
 /// Fill the indexes of a table that CLUSTER or VACUUM FULL has rewritten. PG `reindex_relation` builds
@@ -1227,7 +1253,7 @@ fn build_indexes(cx: &mut ExecContext, table: Oid, indexes: &[Oid]) -> Result<Ve
     for &index in indexes {
         let env = &ex.cx.se.env;
         let keys = env.snapshot().index(index).map_or(&[][..], |i| &i.keys);
-        let stale = env.snapshot().index(index).is_some_and(|i| i.stale_citext_fold(env));
+        let stale = env.snapshot().index(index).is_some_and(|i| i.stale_keys(env).is_some());
         if stale || keys.iter().any(|k| k.collation != 0 && k.entry_collation == 0 && env.is_icu_collation(k.collation)) {
             crate::ddl_driver::run_ddl(ex.cx, |ddl| ddl.refresh_entry_order(index))?;
         }

@@ -1048,6 +1048,7 @@ fn exec_copy_to(cx: &mut ExecContext, c: &BoundCopy, plan: Option<&Plan>, chan: 
                 col_of(&td, *a)?;
             }
             perm::require_relation_privilege(&cx.se, td.oid, acl_mode::SELECT, &attnums)?;
+            crate::temp::check_not_other_temp(&cx.se.env, td.oid, "access")?;
             Some((td, attnums))
         }
         CopyTarget::Query(_) => None,

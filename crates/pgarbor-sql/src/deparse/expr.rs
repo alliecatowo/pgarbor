@@ -81,6 +81,9 @@ use crate::ir::{DistinctSpec, QueryBody, RangeKind, WindowFunc,
 };
 use super::query::deparse_query_inline;
 
+/// `pg_collation_for(any)`, the call `COLLATION FOR (expr)` becomes (`binder::expr_misc::PG_COLLATION_FOR`).
+const PG_COLLATION_FOR: Oid = 3162;
+
 /// Deparse one expression (module docs).
 pub fn deparse_expr(ctx: &DeparseCtx, e: &BoundExpr) -> Result<String> {
     let mut out = String::new();
@@ -302,6 +305,7 @@ fn is_simple(ctx: &DeparseCtx, e: &BoundExpr, parent: Parent) -> bool {
         },
         ExprKind::DistinctFrom(d) if d.negated => bool_is_simple(BoolOp::Not, parent),
         ExprKind::IsJson(j) if j.negated => bool_is_simple(BoolOp::Not, parent),
+        ExprKind::Xml(x) if matches!(x.op, crate::ir::XmlOp::IsDocument { negated: true }) => bool_is_simple(BoolOp::Not, parent),
         ExprKind::SubLink(_)
         | ExprKind::NullTest(_)
         | ExprKind::BooleanTest(_)
@@ -373,6 +377,28 @@ pub(super) fn sort_key(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Res
 
 fn expr_list(ctx: &DeparseCtx, args: &[BoundExpr], out: &mut String) -> Result<()> {
     push_args(ctx, args, false, out)
+}
+
+/// The fields of a `ROW(..)`.
+/// The name to print for `e` when it is the whole row of an aliased join.
+fn join_row_name(ctx: &DeparseCtx, e: Option<&BoundExpr>) -> Option<String> {
+    let ExprKind::Row(row) = &e?.kind else { return None };
+    ctx.namer.join_refname(row.join_alias.as_deref()?)
+}
+
+fn row_fields(ctx: &DeparseCtx, fields: &[BoundExpr], out: &mut String) -> Result<()> {
+    for (i, field) in fields.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        expr(ctx, field, out)?;
+        // PG `get_rule_expr_toplevel`: a bare `t.*` in a row would expand to the columns of `t`.
+        if matches!(&field.kind, ExprKind::Column(c) if c.attnum == 0) {
+            out.push_str("::");
+            out.push_str(&type_display_name(ctx, field.ty)?);
+        }
+    }
+    Ok(())
 }
 
 /// `ORDER BY` / `WITHIN GROUP` keys (PG `get_rule_orderby`): `DESC` and non-default NULLS placement.
@@ -504,6 +530,10 @@ fn const_expr(ctx: &DeparseCtx, d: &Datum, ty: TypeId, showtype: i32, out: &mut 
             out.push_str(if matches!(d, Datum::Bool(true)) { "true" } else { "false" });
             false
         }
+        oids::UNKNOWN => {
+            simple_quote_literal(out, &text);
+            false
+        }
         _ => {
             simple_quote_literal(out, &text);
             true
@@ -631,7 +661,15 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
             own_paren(ctx, ')', out);
             Ok(())
         }
-        ExprKind::Case(c) => case_expr(ctx, e, c, out),
+        ExprKind::Case(c) => match join_row_name(ctx, c.default.as_deref()) {
+            // The NULL test around the row of an outer join is what `alias.*` means.
+            Some(name) if c.arg.is_none() => {
+                out.push_str(&name);
+                out.push_str(".*");
+                Ok(())
+            }
+            _ => case_expr(ctx, e, c, out),
+        },
         ExprKind::CaseTestValue => Err(PgError::internal("CaseTestValue outside a simple CASE")),
         ExprKind::Coalesce(args) => {
             out.push_str("COALESCE(");
@@ -692,6 +730,11 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
             Ok(())
         }
         ExprKind::Row(r) => {
+            if let Some(name) = join_row_name(ctx, Some(e)) {
+                out.push_str(&name);
+                out.push_str(".*");
+                return Ok(());
+            }
             out.push_str("ROW(");
             // The fields of a row of a named type are those of its attributes: a dropped one is not
             // written, and one that the type gained since is a bare NULL (PG `get_rule_expr`).
@@ -783,14 +826,20 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
             let element = ctx.env.type_info(s.right.ty.oid).map_or(0, |t| t.elem);
             out.push_str(&op_name(ctx, &s.op, Some(s.left.ty.oid), element)?);
             out.push_str(if s.use_or { " ANY (" } else { " ALL (" });
+            // PG: a bare sub-SELECT here would read back as `op ANY (SELECT ...)`.
+            let scalar = matches!(&s.right.kind, ExprKind::SubLink(link) if link.kind == SubLinkKind::Scalar);
             operand(ctx, &s.right, Parent::Other, true, out)?;
+            if scalar {
+                out.push_str("::");
+                out.push_str(&type_display_name(ctx, s.right.ty)?);
+            }
             out.push(')');
             own_paren(ctx, ')', out);
             Ok(())
         }
         ExprKind::RowCompare(r) => {
             out.push_str("(ROW(");
-            expr_list(ctx, &r.left, out)?;
+            row_fields(ctx, &r.left, out)?;
             out.push_str(") ");
             out.push_str(match r.kind {
                 RowCompareKind::Lt => "<",
@@ -799,7 +848,7 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
                 RowCompareKind::Ge => ">=",
             });
             out.push_str(" ROW(");
-            expr_list(ctx, &r.right, out)?;
+            row_fields(ctx, &r.right, out)?;
             out.push_str("))");
             Ok(())
         }
@@ -861,6 +910,20 @@ fn func_call(ctx: &DeparseCtx, f: &FuncCallExpr, ty: TypeId, out: &mut String) -
     if f.is_cast_call && f.args.len() == 1 {
         return coercion(ctx, &f.args[0], ty, false, out);
     }
+    // PG `COERCE_SQL_SYNTAX` `COLLATION FOR (expr)`: the call `pg_collation_for(expr)` (oid 3162).
+    if f.func == PG_COLLATION_FOR && f.args.len() == 1 {
+        out.push_str("COLLATION FOR (");
+        expr(ctx, &f.args[0], out)?;
+        out.push(')');
+        return Ok(());
+    }
+    if f.func == 6311 && f.args.is_empty() {
+        out.push_str("SYSTEM_USER");
+        return Ok(());
+    }
+    if f.sql_normalize && super::sql_syntax::call(ctx, f, out)? {
+        return Ok(());
+    }
     // PG `COERCE_SQL_SYNTAX`: `EXTRACT(field FROM src)`; the field is the constant the binder put first.
     if f.sql_extract && f.args.len() == 2 {
         if let ExprKind::Const(field) = &f.args[0].kind {
@@ -869,19 +932,6 @@ fn func_call(ctx: &DeparseCtx, f: &FuncCallExpr, ty: TypeId, out: &mut String) -
                 out.push_str(field);
                 out.push_str(" FROM ");
                 expr(ctx, &f.args[1], out)?;
-                out.push(')');
-                return Ok(());
-            }
-        }
-    }
-    // PG `COERCE_SQL_SYNTAX` `NORMALIZE(src, form)`: the form is the text constant the binder put second.
-    if f.sql_normalize && f.args.len() == 2 {
-        if let ExprKind::Const(form) = &f.args[1].kind {
-            if let Some(form) = form.as_str() {
-                out.push_str("NORMALIZE(");
-                expr(ctx, &f.args[0], out)?;
-                out.push_str(", ");
-                out.push_str(form);
                 out.push(')');
                 return Ok(());
             }
@@ -1078,10 +1128,10 @@ fn sublink_expr(ctx: &DeparseCtx, s: &SubLink, out: &mut String) -> Result<()> {
             out.push('(');
             let right = s.subquery.output.first().map_or(0, |c| c.ty.oid);
             let name = op_name(ctx, op, Some(tested_type(test)), right)?;
-            // PG `get_sublink_expr`: a row tested for equality is a conjunction of column tests, printed as
-            // the bare column list `(a, c) IN (...)`, not as `ROW(a, c) IN (...)`.
-            match (&test.kind, s.kind == SubLinkKind::Any, &*name) {
-                (ExprKind::Row(r), true, "=") => {
+            // PG `get_sublink_expr`: a row tested against several columns is a comparison per column,
+            // printed as the bare list `(a, c) IN (...)`, not as `ROW(a, c) IN (...)`.
+            match &test.kind {
+                ExprKind::Row(r) if s.subquery.output.len() > 1 => {
                     out.push('(');
                     for (i, field) in r.args.iter().enumerate() {
                         if i > 0 {

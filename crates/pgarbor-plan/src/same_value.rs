@@ -26,25 +26,33 @@ fn agrees(env: &CatalogEnv, op: Oid, ty: Oid) -> bool {
     families(env, op).any(|f| own.contains(&f))
 }
 
-fn is_grouped(e: &BoundExpr, grouped: &dyn Fn(&ColumnRef) -> bool) -> bool {
-    matches!(&strip_relabel(e).kind, ExprKind::Column(c) if grouped(c))
-}
-
 /// Whether `e`, a part of a condition, could differ between equal values of the columns that `grouped` names.
 pub(crate) fn tells_apart(st: &PlannerState, e: &BoundExpr, grouped: &dyn Fn(&ColumnRef) -> bool) -> bool {
+    walk(st, e, grouped, None)
+}
+
+/// `tested` is the column that the placeholders of the simple `CASE` around `e` stand for.
+fn walk(st: &PlannerState, e: &BoundExpr, grouped: &dyn Fn(&ColumnRef) -> bool, tested: Option<&BoundExpr>) -> bool {
     let env = st.ctx.env;
     // Under such a collation, equal strings can differ in their bytes.
     let loose = |collation: Oid| env.collation_info(collation).is_some_and(|c| !c.deterministic);
-    let operand = |arg: &BoundExpr, op: Oid, collation: Oid| match &strip_relabel(arg).kind {
-        ExprKind::Column(c) if grouped(c) => {
-            let column = strip_relabel(arg);
-            !agrees(env, op, column.ty.oid) || loose(column.collation) && collation != column.collation
+    let operand = |arg: &BoundExpr, op: Oid, collation: Oid| {
+        let column = strip_relabel(arg);
+        let column = match (&column.kind, tested) {
+            (ExprKind::CaseTestValue, Some(tested)) => tested,
+            _ => column,
+        };
+        match &column.kind {
+            ExprKind::Column(c) if grouped(c) => {
+                !agrees(env, op, column.ty.oid) || loose(column.collation) && collation != column.collation
+            }
+            _ => walk(st, arg, grouped, tested),
         }
-        _ => tells_apart(st, arg, grouped),
     };
     let compares = |op: Oid| families(env, op).next().is_some();
     match &e.kind {
         ExprKind::Column(c) => grouped(c) && loose(e.collation),
+        ExprKind::CaseTestValue => tested.is_some_and(|column| walk(st, column, grouped, None)),
         ExprKind::Op(o) if compares(o.op.op) => o.args.iter().any(|a| operand(a, o.op.op, o.op.collation)),
         ExprKind::ScalarArrayOp(o) if compares(o.op.op) => {
             operand(&o.left, o.op.op, o.op.collation) || operand(&o.right, o.op.op, o.op.collation)
@@ -53,18 +61,17 @@ pub(crate) fn tells_apart(st: &PlannerState, e: &BoundExpr, grouped: &dyn Fn(&Co
             let pairs = r.left.iter().zip(&r.right).zip(&r.ops);
             pairs.into_iter().any(|((l, r), op)| operand(l, op.op, op.collation) || operand(r, op.op, op.collation))
         }
-        // `CASE x WHEN v` compares `x` as each of its arms does: only another collation tells strings apart.
-        ExprKind::Case(c) if c.arg.as_deref().is_some_and(|x| is_grouped(x, grouped)) => {
-            let tested = c.arg.as_deref().map(strip_relabel);
-            let collation = tested.map_or(0, |x| x.collation);
-            let other = |cond: &BoundExpr| matches!(&cond.kind, ExprKind::Op(o) if o.op.collation != 0 && o.op.collation != collation);
-            loose(collation) && c.arms.iter().any(|arm| other(&arm.cond))
-                || c.arms.iter().any(|arm| tells_apart(st, &arm.cond, grouped) || tells_apart(st, &arm.result, grouped))
-                || c.default.as_deref().is_some_and(|d| tells_apart(st, d, grouped))
+        // `CASE x WHEN v` compares `x` as each of its arms does (PG 18.7 `grouping_conflict_walker`).
+        ExprKind::Case(c) if c.arg.is_some() => {
+            let arg = c.arg.as_deref().map(strip_relabel);
+            let column = arg.filter(|a| matches!(a.kind, ExprKind::Column(_)));
+            column.is_none() && arg.is_some_and(|a| walk(st, a, grouped, tested))
+                || c.arms.iter().any(|arm| walk(st, &arm.cond, grouped, column) || walk(st, &arm.result, grouped, tested))
+                || c.default.as_deref().is_some_and(|d| walk(st, d, grouped, tested))
         }
         _ => {
             let mut found = false;
-            e.for_each_child(&mut |child| found = found || tells_apart(st, child, grouped));
+            e.for_each_child(&mut |child| found = found || walk(st, child, grouped, tested));
             found
         }
     }

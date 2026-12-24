@@ -13,7 +13,7 @@ use crate::config::{self, Config};
 use crate::line_edit;
 use crate::ctx::{CliError, CliResult, Ctx};
 use crate::exit::Exit;
-use crate::{open, paths, render, sql_script};
+use crate::{open, paths, pset, render, sql_script};
 use rustyline::error::ReadlineError;
 use crate::cmd::shell_meta::{self, MetaOutcome, ShellSettings};
 use crate::cmd::shell_send;
@@ -96,20 +96,14 @@ fn run_startup(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSetting
             return Ok(false);
         }
     };
-    match sql_script::split_script(&text) {
-        Ok(items) => {
-            // A startup file is a file like any other: a failed `\c` ends it, not the shell.
-            settings.include_depth += 1;
-            let quit = process_items(ctx, session, settings, branch, items);
-            settings.include_depth -= 1;
-            settings.connect_failed = false;
-            quit
-        }
-        Err(e) => {
-            e.render(ctx);
-            Ok(false)
-        }
-    }
+    // Run as `\i` runs a file: `ON_ERROR_STOP` ends the startup file, and `\q` ends the shell. A failed `\c`
+    // ends the file too, not the shell.
+    let name = path.display().to_string();
+    settings.include_depth += 1;
+    let flow = run_lines(ctx, session, settings, branch, &text, Some(&name));
+    settings.include_depth -= 1;
+    settings.connect_failed = false;
+    Ok(flow? == Flow::Quit)
 }
 
 fn run_mode(ctx: &mut Ctx, args: &ShellArgs, session: &mut Session, branch: &str, interactive: bool, config: &Config) -> CliResult<Exit> {
@@ -303,11 +297,10 @@ fn run_command(ctx: &mut Ctx, session: &mut Session, text: &str, branch: &str) -
     if ctx.failed || settings.connect_failed { Exit::FAILURE } else { Exit::OK }
 }
 
-/// psql's `ON_ERROR_STOP`: off unless set to something other than a false value.
+/// psql's `ON_ERROR_STOP`: off unless it holds a true value. `\set` refuses values that are not
+/// booleans, so the stored value is one `pset::parse_bool` reads; anything else counts as off.
 pub(crate) fn stops_on_error(settings: &ShellSettings) -> bool {
-    settings.variables.get("ON_ERROR_STOP").is_some_and(|value| {
-        !matches!(value.to_ascii_lowercase().as_str(), "off" | "false" | "no" | "0")
-    })
+    settings.variables.get("ON_ERROR_STOP").is_some_and(|value| pset::parse_bool(value, None).unwrap_or(false))
 }
 
 /// How [`run_lines`] ended.
@@ -583,11 +576,18 @@ pub(crate) fn print_query(ctx: &mut Ctx, session: &mut Session, settings: &mut S
 }
 
 fn interactive_loop(ctx: &mut Ctx, session: &mut Session, database: &str, branch: &str, config: &Config) -> CliResult<Exit> {
+    let mut settings = initial_settings(config);
+    let result = interactive_turns(ctx, session, &mut settings, database, branch);
+    // A `\o` redirection still open when the session ends is finished here, as psql closes it at exit.
+    shell_meta::close_output(ctx, &mut settings);
+    result
+}
+
+fn interactive_turns(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, database: &str, branch: &str) -> CliResult<Exit> {
     let stdin = std::io::stdin();
     let mut input = stdin.lock();
     let mut splitter = ScriptSplitter::new();
-    let mut settings = initial_settings(config);
-    if run_startup(ctx, session, &mut settings, branch)? { return Ok(Exit::OK); }
+    if run_startup(ctx, session, settings, branch)? { return Ok(Exit::OK); }
     let mut line = String::new();
     loop {
         let superuser = session.setting("is_superuser").map(|s| s != "off").unwrap_or(true);
@@ -602,7 +602,7 @@ fn interactive_loop(ctx: &mut Ctx, session: &mut Session, database: &str, branch
         let count = input.read_line(&mut line).map_err(CliError::from)?;
         if count == 0 {
             match splitter.finish() {
-                Ok(items) => if process_items(ctx, session, &mut settings, branch, items)? { return Ok(Exit::OK); },
+                Ok(items) => if process_items(ctx, session, settings, branch, items)? { return Ok(Exit::OK); },
                 Err(e) => { e.render(ctx); return Ok(e.exit); }
             }
             writeln!(ctx.err).map_err(CliError::from)?;
@@ -612,13 +612,21 @@ fn interactive_loop(ctx: &mut Ctx, session: &mut Session, database: &str, branch
             Ok(v) => v,
             Err(e) => { e.render(ctx); return Ok(e.exit); }
         };
-        if process_items(ctx, session, &mut settings, branch, items)? { return Ok(Exit::OK); }
+        if process_items(ctx, session, settings, branch, items)? { return Ok(Exit::OK); }
     }
 }
 
 /// Interactive input through the line editor (terminals only): same splitting and execution as
 /// [`interactive_loop`], plus history, highlighting and completion.
 fn edit_loop(ctx: &mut Ctx, session: &mut Session, database: &str, branch: &str, config: &Config) -> CliResult<Exit> {
+    let mut settings = initial_settings(config);
+    let result = edit_turns(ctx, session, &mut settings, database, branch, config);
+    // A `\o` redirection still open when the session ends is finished here, as psql closes it at exit.
+    shell_meta::close_output(ctx, &mut settings);
+    result
+}
+
+fn edit_turns(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, database: &str, branch: &str, config: &Config) -> CliResult<Exit> {
     let mut editor = line_edit::editor(config, ctx.color_out)?;
     let history = line_edit::history_path();
     if let Some(path) = &history {
@@ -626,8 +634,7 @@ fn edit_loop(ctx: &mut Ctx, session: &mut Session, database: &str, branch: &str,
         let _ = editor.load_history(path);
     }
     let mut splitter = ScriptSplitter::new();
-    let mut settings = initial_settings(config);
-    if run_startup(ctx, session, &mut settings, branch)? { return Ok(Exit::OK); }
+    if run_startup(ctx, session, settings, branch)? { return Ok(Exit::OK); }
     let mut names = line_edit::Names::default();
     // Lines of the statement being typed, stored as one history entry like psql.
     let mut entry = String::new();
@@ -657,7 +664,7 @@ fn edit_loop(ctx: &mut Ctx, session: &mut Session, database: &str, branch: &str,
                 // Leave the prompt line, as the plain loop does.
                 writeln!(ctx.err).map_err(CliError::from)?;
                 break match splitter.finish() {
-                Ok(items) => process_items(ctx, session, &mut settings, branch, items).map(|_| Exit::OK),
+                Ok(items) => process_items(ctx, session, settings, branch, items).map(|_| Exit::OK),
                     Err(e) => { e.render(ctx); Ok(e.exit) }
                 };
             }
@@ -676,7 +683,7 @@ fn edit_loop(ctx: &mut Ctx, session: &mut Session, database: &str, branch: &str,
                 // Losing a history entry must not stop the session.
                 let _ = editor.add_history_entry(done);
             }
-            match process_items(ctx, session, &mut settings, branch, items) {
+            match process_items(ctx, session, settings, branch, items) {
                 Ok(true) => { stop = Some(Ok(Exit::OK)); break; }
                 Ok(false) => (),
                 Err(e) => { stop = Some(Err(e)); break; }
@@ -767,6 +774,16 @@ fn prompt_styled(state: SplitState, database: &str, branch: &str, txn_status: Tx
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn on_error_stop_reads_psql_booleans() {
+        // psql: `\set ON_ERROR_STOP f` turns it off; `\set ON_ERROR_STOP x` is refused.
+        let mut settings = ShellSettings::default();
+        settings.variables.insert("ON_ERROR_STOP".into(), "f".into());
+        assert!(!stops_on_error(&settings));
+        settings.variables.insert("ON_ERROR_STOP".into(), "on".into());
+        assert!(stops_on_error(&settings));
+    }
 
     #[test]
     fn timing_lines_are_psqls() {

@@ -127,8 +127,21 @@ impl PruneTree {
         }
     }
 
+    /// Number the children that stay and forget the others, and the start steps too.
     pub fn keep(&mut self, kept: &BTreeSet<usize>) {
-        self.start.clear();
+        self.keep_with(kept, true);
+    }
+
+    /// `keep` for a pass in which some value was not known yet: the start steps stay for the executor, which
+    /// runs them when the plan starts.
+    pub fn keep_undecided(&mut self, kept: &BTreeSet<usize>) {
+        self.keep_with(kept, false);
+    }
+
+    fn keep_with(&mut self, kept: &BTreeSet<usize>, forget_start: bool) {
+        if forget_start {
+            self.start.clear();
+        }
         self.members.retain_mut(|(_, member)| match member {
             PruneMember::Child(i) => {
                 let at = kept.range(..*i).count();
@@ -137,7 +150,7 @@ impl PruneTree {
                 stays
             }
             PruneMember::Below(tree) => {
-                tree.keep(kept);
+                tree.keep_with(kept, forget_start);
                 true
             }
         });
@@ -179,9 +192,14 @@ impl PruneStep {
 
 /// How a step gets at values and support functions.
 pub trait PruneCalls {
-    fn value(&mut self, e: &BoundExpr) -> Result<Datum>;
+    /// The value of `e`, or `None` when it cannot be known yet (a stable function of a parameter, at planning time).
+    fn value(&mut self, e: &BoundExpr) -> Result<Option<Datum>>;
     /// Call support function `proc`, which takes no NULL.
     fn call(&mut self, proc: Oid, collation: Oid, args: [(Datum, TypeId); 2], result: TypeId) -> Result<Datum>;
+    /// Whether a value was unknown in this pass, so that the start steps have to stay for the executor.
+    fn left_unknown(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -425,7 +443,15 @@ impl PartitionBounds {
     fn compare(&self, env: &CatalogEnv, strategy: Option<i16>, values: &[PruneValue], nulls: &[usize], calls: &mut dyn PruneCalls) -> Result<Found> {
         let mut known = Vec::with_capacity(values.len());
         for v in values {
-            let value = calls.value(&v.expr)?;
+            // A value that is not known yet keeps every partition: the executor prunes once it is.
+            let Some(value) = calls.value(&v.expr)? else {
+                return Ok(Found {
+                    at: (0..self.len()).collect(),
+                    every: matches!(self.bounds, Bounds::Hash(_)),
+                    null: self.null.is_some(),
+                    default: self.default.is_some(),
+                });
+            };
             // Every operator here is strict.
             if value.is_null() {
                 return Ok(Found::default());
@@ -543,10 +569,10 @@ impl PartitionBounds {
         };
         let (at, same) = last_not_above(bounds.len(), &mut cmp)?;
         // With values for the first columns only, several bounds in a row may begin with them. `at` is one of these.
-        let mut walk = |from: usize, up: bool, stop: bool| -> Result<usize> {
+        // Walks over the bounds that begin with the values, one way, and returns the last one reached.
+        let mut walk = |from: usize, up: bool| -> Result<usize> {
             let mut i = from;
-            // As in PostgreSQL a search for one end of a range does not leave the first or the last bound.
-            while !stop || (i >= 1 && i + 1 < bounds.len()) {
+            loop {
                 let next = if up { Some(i + 1).filter(|n| *n < bounds.len()) } else { i.checked_sub(1) };
                 match next {
                     Some(n) if cmp(n)? == Ordering::Equal => i = n,
@@ -557,7 +583,7 @@ impl PartitionBounds {
         };
         match (lookup.strategy, at) {
             (Some(EQUAL), Some(i)) if same && partial => {
-                let (low, high) = (walk(i, false, false)?, walk(i, true, false)?);
+                let (low, high) = (walk(i, false)?, walk(i, true)?);
                 // The keys below the first of these bounds do not begin with the values if it is the least such key.
                 let least = matches!(bounds[low].get(values.len()), Some(RangeDatum::MinValue));
                 let at = (low + usize::from(least)..=high + 1).collect();
@@ -566,22 +592,30 @@ impl PartitionBounds {
             (Some(EQUAL), at) => {
                 return Ok(Found { at: BTreeSet::from([at.map_or(0, |i| i + 1)]), default: partial && default, ..Found::default() });
             }
-            (Some(GREATER_EQUAL), Some(i)) if same && partial => first = walk(i, false, true)?,
-            (Some(GREATER), Some(i)) if same && partial => first = walk(i, true, true)? + 1,
+            // The least bound that begins with the values is the upper bound of the partition that may hold them, even
+            // when it is exactly (prefix, MINVALUE) (PostgreSQL `get_matching_range_bounds`, BTGreaterEqualStrategyNumber).
+            (Some(GREATER_EQUAL), Some(i)) if same && partial => first = walk(i, false)?,
+            (Some(GREATER), Some(i)) if same && partial => first = walk(i, true)? + 1,
             (Some(GREATER | GREATER_EQUAL), at) => first = at.map_or(0, |i| i + 1),
-            (Some(LESS_EQUAL), Some(i)) if same && partial => last = walk(i, true, true)? + 1,
-            (Some(LESS), Some(i)) if same && partial => last = walk(i, false, true)?,
+            (Some(LESS_EQUAL), Some(i)) if same && partial => {
+                let high = walk(i, true)?;
+                // A bound that is exactly (prefix, MAXVALUE) leaves nothing above it that begins with the values.
+                last = if matches!(bounds[high].get(values.len()), Some(RangeDatum::MaxValue)) { high } else { high + 1 };
+            }
+            (Some(LESS), Some(i)) if same && partial => last = walk(i, false)?,
             (Some(LESS), Some(i)) if same => last = i,
             (Some(LESS | LESS_EQUAL), at) => last = at.map_or(0, |i| i + 1),
             _ => return Err(PgError::internal("invalid strategy number for range partitions")),
         }
-        // No key is below MINVALUE or above MAXVALUE: that is no room for the default partition.
-        let column = values.len() - 1;
-        if first < bounds.len() && owners[first].is_none() && matches!(bounds[first].get(column), Some(RangeDatum::MinValue)) {
-            first += 1;
-        }
-        if last >= 1 && owners[last].is_none() && matches!(bounds[last - 1].get(column), Some(RangeDatum::MaxValue)) {
-            last -= 1;
+        // No key is below MINVALUE or above MAXVALUE: that is no room for the default partition. As in PostgreSQL this
+        // is only known from the first key: with more values a gap may still hold rows that the bound does not cover.
+        if values.len() == 1 {
+            if first < bounds.len() && owners[first].is_none() && matches!(bounds[first].first(), Some(RangeDatum::MinValue)) {
+                first += 1;
+            }
+            if last >= 1 && owners[last].is_none() && matches!(bounds[last - 1].first(), Some(RangeDatum::MaxValue)) {
+                last -= 1;
+            }
         }
         Ok(Found { at: (first..=last).collect(), default: partial && default, ..Found::default() })
     }

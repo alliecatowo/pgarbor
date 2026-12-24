@@ -18,7 +18,7 @@ fn texts(s: &mut Session, sql: &str) -> Vec<String> {
 }
 
 /// Remove the mark of every partition key, as a file of an older build has it.
-fn forget_the_mark(db: &Database) -> usize {
+pub(crate) fn forget_the_mark(db: &Database) -> usize {
     let engine = db.engine();
     let raw = engine.attach_session(&SessionRequest::embedded("main")).unwrap();
     let mut txn = engine.begin(&raw, &TxnOptions::default()).unwrap();

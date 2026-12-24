@@ -427,6 +427,12 @@ pub fn parse_bool(value: &str, _name: Option<&str>) -> Option<bool> {
     }
 }
 
+/// psql `bool_substitute_hook` (startup.c): an empty value of ON_ERROR_STOP, as in `\set ON_ERROR_STOP` or
+/// `-v ON_ERROR_STOP=`, is `on` before the hook parses it, and the variable holds `on`.
+pub fn bool_substitute(name: &str, value: String) -> String {
+    if name == "ON_ERROR_STOP" && value.is_empty() { "on".to_owned() } else { value }
+}
+
 fn bool_error(param: &str, value: &str) -> String {
     format!("unrecognized value \"{value}\" for \"{param}\": Boolean expected")
 }
@@ -464,4 +470,17 @@ fn parse_int(value: &str) -> Option<i32> {
     let number = i64::from_str_radix(digits, radix).ok()?;
     let number = if negative { -number } else { number };
     i32::try_from(number).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_on_error_stop_is_on_as_psql_substitutes_it() {
+        // psql: `\set ON_ERROR_STOP ''` and `-v ON_ERROR_STOP=` stop on the first error (exit 3).
+        assert_eq!(bool_substitute("ON_ERROR_STOP", String::new()), "on");
+        assert_eq!(parse_bool(&bool_substitute("ON_ERROR_STOP", String::new()), None), Some(true));
+        assert_eq!(bool_substitute("ON_ERROR_STOP", "x".into()), "x");
+    }
 }

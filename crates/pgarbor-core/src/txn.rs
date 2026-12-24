@@ -842,6 +842,12 @@ impl Txn {
         }
     }
 
+    /// PG `RecentXmin`: the oldest transaction id in flight now, this one's included, or the next one to be
+    /// assigned. New storage holds no row of an older transaction.
+    pub fn recent_xmin(&self) -> u64 {
+        self.current_xids(self.engine.container().snapshot().commit_seq()).xmin
+    }
+
     /// Rows that transactions with a lower id deleted are gone for every session (PG
     /// `GetOldestNonRemovableTransactionId`). A temporary table has no other readers, and its rows are gone with
     /// the end of the transaction that deleted them.
