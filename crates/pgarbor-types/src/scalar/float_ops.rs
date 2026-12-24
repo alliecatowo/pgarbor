@@ -1353,10 +1353,10 @@ fn setseed(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
 /// C `printf("%g", v)` with the default precision of 6.
 fn fmt_g(v: f64) -> String {
     if v.is_nan() {
-        return if v.is_sign_negative() { "-nan".into() } else { "nan".into() };
+        return "NaN".into();
     }
     if v.is_infinite() {
-        return if v < 0.0 { "-inf".into() } else { "inf".into() };
+        return if v < 0.0 { "-Infinity".into() } else { "Infinity".into() };
     }
     if v == 0.0 {
         return if v.is_sign_negative() { "-0".into() } else { "0".into() };

@@ -51,6 +51,7 @@
 //! `(limit, offset, with_ties)`.
 use pgarbor_catalog::{index_am, CatalogEnv};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_types::compare;
 use pgarbor_types::{oids, registry, Datum, TypeEnv, TypeId};
 use sqlparser::ast::{
     Distinct, Expr, Fetch, LimitClause, ObjectName, ObjectNamePart, OrderByExpr, OrderBySort, SelectItem, UnaryOperator, Value,
@@ -667,7 +668,7 @@ pub(super) fn default_sort_op(b: &mut Binder, ty: TypeId, descending: bool, pos:
 fn check_default_sort_ops(b: &mut Binder, ty: TypeId, descending: bool, pos: Option<u32>) -> Result<()> {
     let lt = if descending { ">" } else { "<" };
     let op_ty = sort_group_type(b.env, ty);
-    if lookup_op(b, lt, op_ty, pos)?.is_none() {
+    if lookup_op(b, lt, op_ty, pos)?.is_none() || !compare::has_default_comparison(b.env, op_ty.oid) {
         return Err(no_ordering_op(b.type_name(ty), pos));
     }
     check_equality_op(b, ty, pos)
@@ -680,7 +681,8 @@ pub(super) fn require_equality_op(b: &mut Binder, ty: TypeId, pos: Option<u32>) 
 
 fn check_equality_op(b: &mut Binder, ty: TypeId, pos: Option<u32>) -> Result<()> {
     let op_ty = sort_group_type(b.env, ty);
-    if lookup_op(b, "=", op_ty, pos)?.is_none() {
+    // `=` on an array or composite resolves whatever it holds; the type has equality only if that does.
+    if lookup_op(b, "=", op_ty, pos)?.is_none() || !compare::has_equality(b.env, op_ty.oid) {
         return Err(no_equality_op(b.type_name(ty), pos));
     }
     Ok(())
@@ -688,6 +690,20 @@ fn check_equality_op(b: &mut Binder, ty: TypeId, pos: Option<u32>) -> Result<()>
 
 /// Last identifier of a (possibly qualified) operator name.
 /// Index of the set-operation output column an ORDER BY name refers to (module docs).
+/// The result of a set operation is no range entry, so `ORDER BY t.col` finds no `t` unless an
+/// enclosing query has one, and then the key is an expression.
+pub fn check_setop_order_qualifiers(b: &mut Binder, order_by: &[OrderByExpr]) -> Result<()> {
+    for item in order_by {
+        let Expr::CompoundIdentifier(parts) = strip_nested(&item.expr) else { continue };
+        let [table, _] = parts.as_slice() else { continue };
+        let name = b.ident(table);
+        let outer = b.scopes.iter().any(|s| s.namespace.iter().any(|n| n.alias.as_deref() == Some(name.as_str())));
+        let pos = b.pos(&item.expr);
+        return Err(if outer { diag::setop_order_by_expression(pos) } else { diag::missing_from_entry(&name, pos) });
+    }
+    Ok(())
+}
+
 fn output_index_for_name(b: &mut Binder, inner: &Expr, output: &[OutputColumn], pos: Option<u32>) -> Result<usize> {
     let (name, qualified) = match inner {
         Expr::Identifier(id) => (b.ident(id), false),

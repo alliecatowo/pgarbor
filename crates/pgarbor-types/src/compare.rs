@@ -33,6 +33,8 @@
 //! Oracle fixtures: `hashint4(1)` = -1905060026, `hashint8(1)` = -1905060026, `hashtext('abc')` =
 //! -785388649, `hashint4extended(1, 0)` = -3670598878359251130, `hashfloat8(0.0)` = `hashfloat8(-0.0)` = 0.
 use crate::array::Array;
+use crate::keycodec;
+use crate::names;
 use crate::context::TypeEnv;
 use crate::datum::{type_mismatch, Datum, TypeId};
 use crate::anon_record;
@@ -389,9 +391,7 @@ fn cmp_kind(env: &dyn TypeEnv, kind: &Kind, a: &Datum, b: &Datum, eq: bool) -> R
 
 /// PG `array_cmp`: elements first (NULLs last, equal to each other), then item count, ndims, dims, lbounds.
 fn array_cmp(env: &dyn TypeEnv, elem: &Kind, x: &Array, y: &Array, eq: bool) -> Result<Ordering> {
-    if matches!(elem, Kind::Json) {
-        return Err(json_err(eq));
-    }
+    require_comparable(env, x.elem, eq)?;
     let n = x.items.len().min(y.items.len());
     for i in 0..n {
         let o = cmp_nullable(env, elem, &x.items[i], &y.items[i], eq)?;
@@ -506,11 +506,12 @@ fn record_cmp(env: &dyn TypeEnv, kind: &Kind, x: &[Datum], y: &[Datum], eq: bool
         let px = composite_pairs(env, *oid, x)?;
         let py = composite_pairs(env, *oid, y)?;
         for (column, (((toid, collation), a), (_, b))) in px.iter().zip(py.iter()).enumerate() {
+            // The other side can be an anonymous row kept as it is, with its own column types.
+            check_similar_columns(a, b, column)?;
+            require_comparable(env, *toid, eq)?;
             if a.is_null() && b.is_null() {
                 continue;
             }
-            // The other side can be an anonymous row kept as it is, with its own column types.
-            check_similar_columns(a, b, column)?;
             let k = classify(env, *toid)?;
             let o = with_collation(env, *collation, |env| cmp_nullable(env, &k, a, b, eq))?;
             if o != Ordering::Equal {
@@ -553,6 +554,21 @@ fn check_comparison_function(d: &Datum) -> Result<()> {
         _ => return Ok(()),
     };
     Err(PgError::new(SqlState::UNDEFINED_FUNCTION, format!("could not identify a comparison function for type {name}")))
+}
+
+/// The value `memcmp` returns for the first difference over the common length, which SQL comparison
+/// functions expose; 0 when one input is a prefix of the other. The pinned server's libc (glibc on
+/// aarch64) compares pairs of bytes and more as big-endian words, giving -1 or 1; only a byte left over
+/// at the end of a comparison shorter than four bytes gives the difference of the two bytes.
+pub(crate) fn pg_memcmp(a: &[u8], b: &[u8]) -> i32 {
+    let n = a.len().min(b.len());
+    let Some(i) = a.iter().zip(b).position(|(x, y)| x != y) else { return 0 };
+    let difference = i32::from(a[i]) - i32::from(b[i]);
+    if n < 4 && n % 2 == 1 && i == n - 1 {
+        difference
+    } else {
+        difference.signum()
+    }
 }
 
 /// Total order of two values of type `ty` (NULLS LAST, NULL = NULL).
@@ -855,6 +871,30 @@ fn kind_orderable(env: &dyn TypeEnv, kind: &Kind) -> Result<bool> {
     })
 }
 
+/// Whether PG finds a default equality operator for type `oid` (the type cache's `eq_opr`).
+pub fn has_equality(env: &dyn TypeEnv, oid: Oid) -> bool {
+    keycodec::has_comparison(env, oid, true, &mut HashSet::new())
+}
+
+/// Whether PG finds a default btree comparison for type `oid` (the type cache's `cmp_proc`).
+pub fn has_default_comparison(env: &dyn TypeEnv, oid: Oid) -> bool {
+    keycodec::has_comparison(env, oid, false, &mut HashSet::new())
+}
+
+/// The 42883 that `array_eq` and `record_eq` (`eq`), or `array_cmp` and `record_cmp`, raise before
+/// they look at any value of an element or column of type `oid`. A type cache lookup: `xid` passes an
+/// ordering here only through the key order of the engine's own grouping.
+pub fn require_comparable(env: &dyn TypeEnv, oid: Oid, eq: bool) -> Result<()> {
+    if has_equality(env, oid) {
+        return Ok(());
+    }
+    let what = if eq { "an equality operator" } else { "a comparison function" };
+    Err(PgError::new(
+        SqlState::UNDEFINED_FUNCTION,
+        format!("could not identify {what} for type {}", names::display_name(env, oid)),
+    ))
+}
+
 /// True if values of `ty` can be ordered (default btree opclass exists: false for json, xml, point...).
 // CONTRACT
 pub fn is_orderable(env: &dyn TypeEnv, ty: TypeId) -> Result<bool> {
@@ -1085,6 +1125,17 @@ mod tests {
         let mut s = DefaultHasher::new();
         hash_datum(env(), ty, d, &mut s).unwrap();
         s.finish()
+    }
+
+    #[test]
+    fn containers_have_equality_only_when_their_elements_do() {
+        assert!(has_equality(env(), TypeId::INT4.oid));
+        assert!(has_equality(env(), oids::XID));
+        assert!(!has_default_comparison(env(), oids::XID));
+        assert!(!has_equality(env(), oids::POINT));
+        assert!(!has_equality(env(), TypeId::JSON.oid));
+        let e = require_comparable(env(), oids::BOX, true).unwrap_err();
+        assert_eq!(e.message, "could not identify an equality operator for type box");
     }
 
     #[test]

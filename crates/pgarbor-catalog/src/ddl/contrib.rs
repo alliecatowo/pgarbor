@@ -4,7 +4,7 @@
 //! (`pgarbor_types::contrib`). Lease CAT-EXT-05.
 use super::ext_spec::{AggArgSpec, AggArgsSpec, DefItem, DefVal, FuncRef, QName};
 use super::contrib_scripts as scripts;
-use super::ext_spec::OpClassItemSpec;
+use super::ext_spec::{OpClassItemSpec, OpFamilyDropSpec, OperRef};
 use super::function::FunctionChanges;
 use crate::acl::RoleGraph;
 use crate::env::CatalogEnv;
@@ -257,6 +257,14 @@ pub(crate) static CONTROLS: &[Control] = &[
         ..NOTHING
     },
     Control {
+        name: "intarray",
+        versions: &["1.2", "1.3", "1.4", "1.5"],
+        comment: "functions, operators, and index support for 1-D arrays of integers",
+        scripts: scripts::intarray::SCRIPTS,
+        sql: super::contrib_sql::INTARRAY,
+        ..NOTHING
+    },
+    Control {
         name: "ltree",
         versions: &["1.1", "1.2", "1.3"],
         comment: "data type for hierarchical tree-like structures",
@@ -299,6 +307,7 @@ pub(crate) fn module_of(symbol: &str) -> Option<String> {
     let has = |c: &&Control| c.scripts.iter().flat_map(|s| s.functions).any(|f| !f.internal && f.symbol == symbol);
     let module = match CONTROLS.iter().find(has)?.name {
         "xml2" => "pgxml",
+        "intarray" => "_int",
         name => name,
     };
     Some(format!("$libdir/{module}"))
@@ -316,12 +325,22 @@ struct Contents {
     parallel: bool,
 }
 
-/// What an update adds to an operator family.
-struct FamilyAddition {
+/// What an update changes in an operator family.
+struct FamilyChange {
     name: &'static str,
     method: &'static str,
     operators: Vec<&'static ClassOperator>,
     functions: Vec<&'static ClassFunction>,
+    /// Operator members that the new version no longer has.
+    removed: Vec<&'static ClassOperator>,
+}
+
+/// What an update does.
+struct Changes {
+    add: Contents,
+    families: Vec<FamilyChange>,
+    /// Operators that the new version drops.
+    dropped: Vec<&'static OperatorSpec>,
 }
 
 /// What `new` has that `old` has not. `None` if something of `old` is gone.
@@ -335,17 +354,18 @@ fn added<T: PartialEq>(old: &[&'static T], new: &[&'static T]) -> Option<Vec<&'s
 impl Contents {
     /// What an update from here to `new` creates, and what it adds to families that exist. `None` if it
     /// also changes or drops something else.
-    fn additions(&self, new: &Contents) -> Option<(Contents, Vec<FamilyAddition>)> {
+    fn changes(&self, new: &Contents) -> Option<Changes> {
         let mut families = Vec::new();
         for old in &self.opclasses {
             let new = new.opclasses.iter().find(|n| n.name == old.name && n.method == old.method)?;
             if (new.ty, new.default, new.storage) != (old.ty, old.default, old.storage) {
                 return None;
             }
-            let operators = added(&old.operators.iter().collect::<Vec<_>>(), &new.operators.iter().collect::<Vec<_>>())?;
+            let operators: Vec<_> = new.operators.iter().filter(|o| !old.operators.contains(o)).collect();
+            let removed: Vec<_> = old.operators.iter().filter(|o| !new.operators.contains(o)).collect();
             let functions = added(&old.functions.iter().collect::<Vec<_>>(), &new.functions.iter().collect::<Vec<_>>())?;
-            if !operators.is_empty() || !functions.is_empty() {
-                families.push(FamilyAddition { name: old.name, method: old.method, operators, functions });
+            if !operators.is_empty() || !functions.is_empty() || !removed.is_empty() {
+                families.push(FamilyChange { name: old.name, method: old.method, operators, functions, removed });
             }
         }
         let is_new = |n: &&'static OpClassSpec| !self.opclasses.iter().any(|o| o.name == n.name && o.method == n.method);
@@ -353,12 +373,13 @@ impl Contents {
             types: added(&self.types, &new.types)?,
             functions: added(&self.functions, &new.functions)?,
             aggregates: added(&self.aggregates, &new.aggregates)?,
-            operators: added(&self.operators, &new.operators)?,
+            operators: new.operators.iter().copied().filter(|o| !self.operators.contains(o)).collect(),
             casts: added(&self.casts, &new.casts)?,
             opclasses: new.opclasses.iter().copied().filter(is_new).collect(),
             parallel: new.parallel,
         };
-        Some((contents, families))
+        let dropped = self.operators.iter().copied().filter(|o| !new.operators.contains(o)).collect();
+        Some(Changes { add: contents, families, dropped })
     }
 }
 
@@ -463,12 +484,16 @@ impl Installing {
 }
 
 /// The CREATE OPERATOR clauses of `o`.
-fn operator_definition(x: &Installing, o: &OperatorSpec) -> Vec<DefItem> {
+fn operator_definition(x: &Installing, o: &OperatorSpec, all: &Contents) -> Vec<DefItem> {
     let function = |n: &str| DefVal::Type { tn: x.type_name(o.right), setof: false, qname: Some(x.qname(n)) };
     let estimator = |n: &str| DefVal::Type {
         tn: x.type_name(o.right),
         setof: false,
-        qname: Some(QName { schema: Some("pg_catalog".to_string()), name: n.to_string() }),
+        qname: Some(if all.functions.iter().any(|f| f.name == n) {
+            x.qname(n)
+        } else {
+            QName { schema: Some("pg_catalog".to_string()), name: n.to_string() }
+        }),
     };
     let typed = |n: &str| DefVal::Type { tn: x.type_name(n), setof: false, qname: None };
     let mut defs = vec![def("function", function(o.function)), def("rightarg", typed(o.right))];
@@ -735,7 +760,7 @@ impl<'a> CatalogTxn<'a> {
         let control = plan.control;
         let from = plan.from.ok_or_else(|| PgError::internal("extension update without a version to start from"))?;
         let (old, all) = (control.contents(from), control.contents(plan.version));
-        let Some((add, families)) = old.additions(&all) else {
+        let Some(Changes { add, families, dropped }) = old.changes(&all) else {
             let (from, to) = (control.versions[from], control.versions[plan.version]);
             let what = format!("updating extension \"{}\" from version \"{from}\" to version \"{to}\"", control.name);
             return Err(PgError::unimplemented(LEASE, what));
@@ -761,13 +786,37 @@ impl<'a> CatalogTxn<'a> {
         }
         self.install_contents(&mut x, &add, &all)?;
         for family in &families {
+            if !family.removed.is_empty() {
+                let items: Vec<_> = family
+                    .removed
+                    .iter()
+                    .map(|(number, _, left, right, _)| OpFamilyDropSpec { is_operator: true, number: *number, types: vec![x.type_name(left), x.type_name(right)] })
+                    .collect();
+                self.alter_opfamily_drop(&x.qname(family.name), family.method, &items)?;
+            }
             let items = family_items(&x, &family.operators, &family.functions, &all);
             self.alter_opfamily_add(&x.qname(family.name), family.method, &items)?;
         }
         extension.members.append(&mut x.members);
         extension.version = control.versions[plan.version].to_string();
         extension.relocatable = control.relocatable;
-        self.put_ext(ExtObject::Extension(extension))
+        let mut targets = Vec::new();
+        for o in dropped {
+            let typed = |n: &str| (!n.is_empty()).then(|| x.type_name(n));
+            targets.push(OperRef { name: x.qname(o.name), left: typed(o.left), right: typed(o.right) });
+        }
+        if targets.is_empty() {
+            return self.put_ext(ExtObject::Extension(extension));
+        }
+        // They stop being members first: a member cannot be dropped by itself.
+        let env = self.env()?;
+        let mut gone = Vec::new();
+        for target in &targets {
+            gone.extend(super::ext_operator::lookup_oper_with_args(&env, target, false)?);
+        }
+        extension.members.retain(|m| m.class != ObjClass::Operator || !gone.contains(&m.oid));
+        self.put_ext(ExtObject::Extension(extension))?;
+        self.drop_operators(false, &targets, false)
     }
 
     /// The function of the extension's schema that an update script names as `spec` declares it: by name
@@ -812,7 +861,7 @@ impl<'a> CatalogTxn<'a> {
             self.install_function(x, spec, all.parallel)?;
         }
         for o in operators {
-            let oid = self.create_operator(&x.qname(o.name), &operator_definition(x, o))?;
+            let oid = self.create_operator(&x.qname(o.name), &operator_definition(x, o, all))?;
             x.members.push(ObjectAddress::new(ObjClass::Operator, oid));
         }
         for a in &add.aggregates {

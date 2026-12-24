@@ -61,6 +61,14 @@ pub fn apply_char_typmod(s: String, typmod: i32, is_bpchar: bool, explicit: bool
     if is_bpchar {
         let len = s.chars().count();
         if len < max {
+            // PostgreSQL refuses the padded value's allocation beyond `MaxAllocSize`.
+            let request = s.len() + (max - len) + 4;
+            if request > 0x3FFF_FFFF || s.try_reserve_exact(max - len).is_err() {
+                return Err(PgError::new(
+                    SqlState::INTERNAL_ERROR,
+                    format!("invalid memory alloc request size {request}"),
+                ));
+            }
             s.extend(std::iter::repeat(' ').take(max - len));
         }
     }

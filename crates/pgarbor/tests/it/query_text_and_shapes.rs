@@ -1,0 +1,41 @@
+//! View definitions and a few query shapes, with the text PostgreSQL 18.6 prints.
+use crate::support::{execute, rows, session};
+use pgarbor::{Database, Datum, Session};
+
+fn definition(s: &mut Session, query: &str) -> String {
+    execute(s, "DROP VIEW IF EXISTS v");
+    execute(s, &format!("CREATE VIEW v AS {query}"));
+    match rows(s, "SELECT pg_get_viewdef('v')").into_iter().flatten().next() {
+        Some(Datum::Text(text)) => text.split_whitespace().collect::<Vec<_>>().join(" "),
+        other => panic!("no definition: {other:?}"),
+    }
+}
+
+#[test]
+fn view_definitions_keep_the_written_shape() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TABLE t(a int)");
+    execute(s, "CREATE TABLE u(a int)");
+    for (query, printed) in [
+        ("SELECT a FROM t FULL JOIN u USING (a)", "SELECT a FROM (t FULL JOIN u USING (a));"),
+        ("SELECT count(*) OVER (w ORDER BY a) AS n FROM t WINDOW w AS ()", "SELECT count(*) OVER (w ORDER BY a) AS n FROM t WINDOW w AS ();"),
+        ("SELECT a FROM t GROUP BY GROUPING SETS (ROLLUP (a), ())", "SELECT a FROM t GROUP BY GROUPING SETS (ROLLUP(a), ());"),
+        ("SELECT a FROM t WHERE a IN (VALUES (1))", "SELECT a FROM t WHERE (a IN ( VALUES (1)));"),
+    ] {
+        assert_eq!(definition(s, query), printed, "{query}");
+    }
+}
+
+#[test]
+fn distinct_on_picks_rows_before_unsorted_functions_expand() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TABLE t(a int)");
+    execute(s, "INSERT INTO t VALUES (0), (1), (1)");
+    assert_eq!(rows(s, "SELECT DISTINCT ON (a) generate_series(1, 2), a FROM t ORDER BY a").len(), 4);
+    assert_eq!(rows(s, "SELECT DISTINCT ON (a) generate_series(1, 2), a FROM t").len(), 2);
+    assert_eq!(rows(s, "TABLE ONLY t").len(), 3);
+}

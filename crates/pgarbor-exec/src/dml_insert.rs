@@ -120,19 +120,11 @@ pub(crate) fn before_insert(ex: &mut Executor, td: &TableDesc, row: Vec<Datum>) 
     crate::triggers::before_row_computing(ex.cx, td, TriggerEvent::Insert, None, row, &[])
 }
 
-/// The BEFORE ROW INSERT triggers of the partition a row was routed to, which may not move it, then its
-/// stored generated columns, by the partition's own expressions.
+/// The BEFORE ROW INSERT triggers of the partition a row was routed to, then its stored generated columns,
+/// by the partition's own expressions. A row they moved fails the partition constraint when it is stored.
 pub(crate) fn before_routed_insert(ex: &mut Executor, leaf: &TableDesc, row: Vec<Datum>) -> Result<Option<Vec<Datum>>> {
     let row = crate::triggers::before_row_computing(ex.cx, leaf, TriggerEvent::Insert, None, row, &[])?;
     let Some(row) = row else { return Ok(None) };
-    if crate::triggers::has_row_before(ex.cx, leaf.oid, TriggerEvent::Insert)
-        && !crate::partition::check_partition_constraint(ex, leaf, &row)?
-    {
-        return Err(PgError::new(
-            pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED,
-            "moving row to another partition during a BEFORE FOR EACH ROW trigger is not supported",
-        ));
-    }
     Ok(Some(row))
 }
 
@@ -195,6 +187,8 @@ pub fn insert_input_row(
         let back = |r: &[Datum]| crate::partition::convert_row(&leaf, td, r);
         if spec.on_conflict.is_some() {
             crate::constraints::check_rls_wco(ex, &leaf, &leaf_row, WcoKind::RlsInsert)?;
+            // Before the speculative insertion, which may store nothing (PG `ExecInsert`).
+            crate::partition::check_direct_insert(ex, &leaf, &leaf_row)?;
         }
         return match &spec.on_conflict {
             Some(conflict) => match dml_conflict::insert_or_resolve(

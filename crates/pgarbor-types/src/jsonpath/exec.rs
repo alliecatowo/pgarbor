@@ -190,6 +190,10 @@ struct Walker<'v, 'a> {
     /// Number of objects `.keyvalue()` has generated, for their ids.
     generated: i64,
     /// Only whether the path yields an item matters (lax existence checks).
+    /// Nesting depth of an existence check's own path, whose items nothing collects; 0 if none.
+    exists_at: u32,
+    /// Soft errors are not reported: a silent call, or inside a predicate.
+    quiet: bool,
     first_only: bool,
     /// How many `eval` calls are active; the path's own result list is filled at depth one.
     nesting: u32,
@@ -245,6 +249,10 @@ impl<'v, 'a> Walker<'v, 'a> {
                 let minus = matches!(node, Node::Minus(_));
                 for item in self.unwrapped(a, cur)? {
                     let Some(n) = item.number() else {
+                        // PG: a lax existence check that collects no list skips non-numbers.
+                        if self.nesting == self.exists_at {
+                            continue;
+                        }
                         let op = if minus { '-' } else { '+' };
                         return Err(soft(b"2203B", format!("operand of unary jsonpath operator {op} is not a numeric value")));
                     };
@@ -307,7 +315,10 @@ impl<'v, 'a> Walker<'v, 'a> {
 
     /// Run a predicate; soft errors make it unknown.
     fn test(&mut self, node: &Node, cur: &Item<'a>) -> Exec<Tri> {
-        match self.test_inner(node, cur) {
+        let quiet = std::mem::replace(&mut self.quiet, true);
+        let result = self.test_inner(node, cur);
+        self.quiet = quiet;
+        match result {
             Err(Fail::Soft(_)) => Ok(Tri::Unknown),
             other => other,
         }
@@ -346,7 +357,10 @@ impl<'v, 'a> Walker<'v, 'a> {
             }
             Node::Exists(a) => {
                 let mut seq = Vec::new();
+                let outer = self.exists_at;
+                self.exists_at = if self.lax() { self.nesting + 1 } else { 0 };
                 let done = self.eval(a, cur, &mut seq);
+                self.exists_at = outer;
                 match done {
                     Ok(()) if seq.is_empty() => Tri::False,
                     Ok(()) => Tri::True,
@@ -528,7 +542,12 @@ impl<'v, 'a> Walker<'v, 'a> {
         // `**{last}` selects the scalars at the bottom of every branch.
         let selected = if first == u32::MAX { !container && level > 0 } else { level >= first && level <= last };
         if selected {
-            self.walk(rest, item.clone(), cur, out, depth)?;
+            match self.walk(rest, item.clone(), cur, out, depth) {
+                // PG drops the error of the item `**` starts from when errors are not raised: the
+                // search of its descendants replaces that result.
+                Err(Fail::Soft(_)) if level == 0 && container && self.quiet => {}
+                done => done?,
+            }
         }
         if container && level < last {
             if depth > MAX_DEPTH {
@@ -902,6 +921,8 @@ fn evaluate<'a>(path: &JsonPath, root: Item<'a>, vars: &Vars<'a>, zone: Zone<'_>
         last: None,
         generated: vars.named.len() as i64,
         first_only,
+        exists_at: u32::from(first_only),
+        quiet: silent,
         nesting: 0,
     };
     let mut items = Vec::new();

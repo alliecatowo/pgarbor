@@ -114,9 +114,11 @@ fn index_rows(env: &CatalogEnv, rel: &'static SystemRel, req: &ScanRequest) -> R
 
 fn index_row(env: &CatalogEnv, rel: &'static SystemRel, idx: &Index, partitioned: bool) -> Result<Row> {
     let keys = &idx.keys;
-    let collations: Vec<Oid> = keys.iter().map(|k| k.collation).collect();
-    let classes: Vec<Oid> = keys.iter().map(|k| k.opclass).collect();
-    let options: Vec<i16> = keys.iter().map(|k| k.indoption()).collect();
+    // One entry per key column; INCLUDE columns have none.
+    let key_columns = idx.key_columns();
+    let collations: Vec<Oid> = key_columns.iter().map(|k| k.collation).collect();
+    let classes: Vec<Oid> = key_columns.iter().map(|k| k.opclass).collect();
+    let options: Vec<i16> = key_columns.iter().map(|k| k.indoption()).collect();
 
     let mut b = RowBuilder::new(rel);
     b.set("indexrelid", d::oid(idx.oid))
@@ -189,7 +191,7 @@ fn constraint_row(env: &CatalogEnv, rel: &'static SystemRel, c: &Constraint, par
     // The constraint a partition got from its parent's index is inheritable; one it had before is not.
     let no_inherit = c.no_inherit
         || match c.kind {
-            ConstraintKind::PrimaryKey | ConstraintKind::Unique | ConstraintKind::Exclusion => c.parent == 0,
+            ConstraintKind::PrimaryKey | ConstraintKind::Unique | ConstraintKind::Exclusion => c.parent == 0 && !c.detached,
             // Foreign keys pass to partitions, never to inheritance children.
             ConstraintKind::ForeignKey => c.parent == 0 && !partitioned,
             _ => false,

@@ -352,6 +352,7 @@ impl<'a> CatalogTxn<'a> {
             is_local: true,
             inh_count: 0,
             exclusion_ops: Vec::new(),
+            detached: false,
             no_inherit: false,
             period: false,
             fk: None,
@@ -939,7 +940,7 @@ impl<'a> CatalogTxn<'a> {
         let array_type = self.new_oid()?;
         let arr = naming::choose_array_type_name(env.snapshot(), ns, &spec.name, &[])?;
         let rel = Relation {
-    had_subclass: false, had_index: false,
+    had_subclass: false, had_index: false, had_trigger: false,
             oid,
             name: spec.name.clone(),
             namespace: ns,
@@ -1157,6 +1158,10 @@ impl<'a> CatalogTxn<'a> {
                     }
                 }
                 let old_owner = t.owner;
+                // The multirange type follows its range type (PG `AlterTypeOwnerInternal`).
+                if let TypeDef::Range(range) = &t.def {
+                    self.change_type_owner(range.multirange, new_owner, schema_create)?;
+                }
                 self.update_type(ty, |t| {
                     t.owner = new_owner;
                     let new_acl = match t.acl.as_ref() {

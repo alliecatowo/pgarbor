@@ -144,7 +144,7 @@ use pgarbor_types::{TypeEnv, TypeId};
 use super::expr::{deparse_expr, sort_key, type_display_name};
 use super::{ColumnNamer, DeparseCtx, DeparseOptions, RangeColumns};
 use crate::binder::stored::record_casts;
-use crate::ir::{XmlOp,
+use crate::ir::{GroupingNode, XmlOp,
     BoundCte, BoundExpr, BoundQuery, BoundSelect, BoundStatement, BoundValues, ColumnRef, CteBody, SearchCycle, DistinctSpec,
     ExprKind, FrameBound, FrameExclusion, FrameUnits, FromItem, JoinItem, JoinKind, LockStrength,
     LockWait, OpRef, OuterRef, PseudoRelation, QueryBody, RangeColumn, RangeEntry, RangeKind, SetOpBody, SetOpKind, WindowDef,
@@ -182,6 +182,8 @@ struct ScopeNamer<'a> {
     has_range_table: bool,
     /// Range-table index of the `merge_action()` pseudo entry of a MERGE, else 0.
     merge_action_rt: u32,
+    /// Merged `USING` columns of this level's joins.
+    merged: Vec<(BoundExpr, String)>,
 }
 
 impl ScopeNamer<'_> {
@@ -213,6 +215,11 @@ impl ScopeNamer<'_> {
 }
 
 impl ColumnNamer for ScopeNamer<'_> {
+    fn merged_column(&self, e: &BoundExpr) -> Option<String> {
+        let (_, name) = self.merged.iter().find(|(value, _)| value == e)?;
+        quote_identifier(name).ok()
+    }
+
     fn column(&self, col: &ColumnRef) -> Option<String> {
         self.reference(col, self.qualify)
     }
@@ -332,6 +339,18 @@ fn entry_cols(env: &pgarbor_catalog::CatalogEnv, entry: &RangeEntry) -> Vec<Stri
 
 /// Plain set operation without ORDER BY / LIMIT / OFFSET / locking / WITH: PG `SetOperationStmt`.
 /// Output column names a query body produces before any alias list (PG `targetList` resnames).
+fn merged_columns(from: &[FromItem]) -> Vec<(BoundExpr, String)> {
+    let mut out = Vec::new();
+    let mut items: Vec<&FromItem> = from.iter().collect();
+    while let Some(item) = items.pop() {
+        if let FromItem::Join(j) = item {
+            out.extend(j.using.iter().map(|(name, value)| (value.clone(), name.clone())));
+            items.extend([&j.left, &j.right]);
+        }
+    }
+    out
+}
+
 fn natural_output_names(q: &BoundQuery) -> Vec<String> {
     match &q.body {
         QueryBody::Select(s) => s.target_list.iter().filter(|t| !t.junk).map(|t| t.name.clone()).collect(),
@@ -713,6 +732,10 @@ impl<'e> Printer<'e> {
             transparent,
             has_range_table: rt_size > 0,
             merge_action_rt: 0,
+            merged: match &q.body {
+                QueryBody::Select(sel) => merged_columns(&sel.from),
+                _ => Vec::new(),
+            },
         };
         let mut child_enc: Vec<String> = enclosing.to_vec();
         child_enc.extend(scope.names.iter().cloned());
@@ -980,6 +1003,9 @@ impl<'e> Printer<'e> {
             if let Some(text) = scope.column(c) {
                 return Ok((text, scope.column_name(c)));
             }
+        }
+        if let Some(name) = scope.merged.iter().find(|(value, _)| value == e).map(|(_, name)| name.clone()) {
+            return Ok((self.toplevel_expr(scope, e)?, Some(name)));
         }
         let non_var_attname = if col_names_visible {
             None
@@ -1340,7 +1366,13 @@ impl<'e> Printer<'e> {
         if right_parens {
             self.buf.push(')');
         }
-        if let Some(q) = &j.quals {
+        if !j.using.is_empty() {
+            let names: Vec<String> = j.using.iter().map(|(name, _)| quote_identifier(name)).collect::<Result<_>>()?;
+            self.buf.push_str(&format!(" USING ({})", names.join(", ")));
+            if let Some(alias) = &j.using_alias {
+                self.buf.push_str(&format!(" AS {}", quote_identifier(alias)?));
+            }
+        } else if let Some(q) = &j.quals {
             self.buf.push_str(" ON ");
             let t = self.expr(scope, q)?;
             if bare {
@@ -1557,7 +1589,7 @@ impl<'e> Printer<'e> {
         Ok(())
     }
 
-    /// `GROUP BY` clause (grouping sets are printed as `GROUPING SETS`).
+    /// `GROUP BY` clause (grouping sets are printed as written).
     fn group_clause(&mut self, sel: &BoundSelect, scope: &ScopeNamer<'_>) -> Result<()> {
         let gb = &sel.group_by;
         if gb.exprs.is_empty() && gb.sets.is_none() {
@@ -1571,6 +1603,15 @@ impl<'e> Printer<'e> {
                         self.buf.push_str(", ");
                     }
                     let t = self.target_ref_text(sel, scope, *idx)?;
+                    self.buf.push_str(&t);
+                }
+            }
+            Some(_) if !gb.written.is_empty() => {
+                for (i, node) in gb.written.iter().enumerate() {
+                    if i > 0 {
+                        self.buf.push_str(", ");
+                    }
+                    let t = self.grouping_node(sel, scope, node, true)?;
                     self.buf.push_str(&t);
                 }
             }
@@ -1603,6 +1644,35 @@ impl<'e> Printer<'e> {
         Ok(())
     }
 
+    /// PG `get_rule_groupingset`.
+    fn grouping_node(&self, sel: &BoundSelect, scope: &ScopeNamer<'_>, node: &GroupingNode, omit_parens: bool) -> Result<String> {
+        let list = |members: &[usize], omit_parens: bool| -> Result<String> {
+            let mut parts = Vec::with_capacity(members.len());
+            for &idx in members {
+                let key = *sel.group_by.exprs.get(idx).ok_or_else(|| PgError::internal("grouping set refers to a missing key"))?;
+                parts.push(self.target_ref_text(sel, scope, key)?);
+            }
+            let text = parts.join(", ");
+            Ok(if omit_parens && parts.len() == 1 { text } else { format!("({text})") })
+        };
+        let units = |units: &[Vec<usize>]| -> Result<String> {
+            Ok(units.iter().map(|u| list(u, true)).collect::<Result<Vec<_>>>()?.join(", "))
+        };
+        Ok(match node {
+            GroupingNode::Simple(members) => list(members, omit_parens)?,
+            GroupingNode::Rollup(u) => format!("ROLLUP({})", units(u)?),
+            GroupingNode::Cube(u) => format!("CUBE({})", units(u)?),
+            GroupingNode::Sets(nodes) => {
+                let mut parts = Vec::with_capacity(nodes.len());
+                for n in nodes {
+                    pgarbor_common::stack::check()?;
+                    parts.push(self.grouping_node(sel, scope, n, false)?);
+                }
+                format!("GROUPING SETS ({})", parts.join(", "))
+            }
+        })
+    }
+
     /// `WINDOW name AS (...)` clause for the named window definitions.
     fn window_clause(&mut self, sel: &BoundSelect, scope: &ScopeNamer<'_>) -> Result<()> {
         let mut first = true;
@@ -1628,7 +1698,14 @@ impl<'e> Printer<'e> {
     fn window_spec(&self, w: &WindowDef, scope: &ScopeNamer<'_>) -> Result<String> {
         let mut out = String::from("(");
         let mut needspace = false;
-        if !w.partition_by.is_empty() {
+        if let Some(copied) = &w.copies {
+            out.push_str(&quote_identifier(copied)?);
+            needspace = true;
+        }
+        if !w.partition_by.is_empty() && w.copies.is_none() {
+            if needspace {
+                out.push(' ');
+            }
             out.push_str("PARTITION BY ");
             for (i, e) in w.partition_by.iter().enumerate() {
                 if i > 0 {
@@ -1639,7 +1716,7 @@ impl<'e> Printer<'e> {
             }
             needspace = true;
         }
-        if !w.order_by.is_empty() {
+        if !w.order_by.is_empty() && !w.copied_order {
             if needspace {
                 out.push(' ');
             }
@@ -1993,6 +2070,11 @@ fn collect_query<'q>(
     let pushed = match &q.body {
         QueryBody::Select(s) => {
             stack.push(&s.range_table[..]);
+            true
+        }
+        // A VALUES query is a level of its own (PG's `*VALUES*` query), with no range table to read.
+        QueryBody::Values(_) => {
+            stack.push(&[]);
             true
         }
         _ => false,
@@ -2356,14 +2438,14 @@ fn add_column_dep(c: &ColumnRef, stack: &[&[RangeEntry]], d: &mut DepCollector) 
         }
     }
     if let Some(entry) = stack[level].get(idx) {
-        if let RangeKind::Relation { oid, .. } = &entry.kind {
-            if *oid >= FIRST_NORMAL_OBJECT_ID {
-                d.add(ObjAddr {
-                    class: ObjClass::Relation,
-                    oid: *oid,
-                    sub_id: c.attnum as i32,
-                });
-            }
+        // A view is bound as the sub-select it expands to; the columns read are still its own.
+        let oid = match &entry.kind {
+            RangeKind::Relation { oid, .. } => Some(*oid),
+            RangeKind::Subquery { .. } => entry.access.view,
+            _ => None,
+        };
+        if let Some(oid) = oid.filter(|oid| *oid >= FIRST_NORMAL_OBJECT_ID) {
+            d.add(ObjAddr { class: ObjClass::Relation, oid, sub_id: i32::from(c.attnum) });
         }
     }
     Ok(())

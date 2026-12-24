@@ -53,16 +53,22 @@ use crate::plan::{ConflictPlanAction, KeyEq, NodeKind, OutCol, PlanNode, Project
 use crate::planner;
 
 /// Replace every `SubLink` inside `e` by a `SubPlan` (module docs, steps 1-4).
+///
+/// The inside of an aggregate or window function call is left alone: the call is a result of its own
+/// plan node, which finds it by equality and plans the sub-links of its arguments itself.
 pub fn process_sublinks(st: &mut PlannerState, e: BoundExpr) -> Result<BoundExpr> {
-    // `transform` is bottom-up: the `test` expression of a sub-link is already processed when the
-    // sub-link itself is turned into a sub-plan (`map_children` visits `SubLink::test`).
-    e.transform(&mut |node: BoundExpr| -> Result<BoundExpr> {
-        let BoundExpr { kind, ty, collation } = node;
-        match kind {
-            ExprKind::SubLink(sl) => Ok(make_subplan(&mut *st, *sl, ty)?.collated(collation)),
-            other => Ok(BoundExpr { kind: other, ty, collation }),
-        }
-    })
+    if matches!(e.kind, ExprKind::Aggref(_) | ExprKind::WindowFunc(_)) {
+        return Ok(e);
+    }
+    // Bottom-up: the `test` expression of a sub-link is already processed when the sub-link itself
+    // is turned into a sub-plan (`map_children` visits `SubLink::test`).
+    let collation = e.collation;
+    let BoundExpr { kind, ty, collation: own } = e.map_children(&mut |c| process_sublinks(&mut *st, c))?;
+    let done = match kind {
+        ExprKind::SubLink(sl) => make_subplan(st, *sl, ty)?,
+        other => BoundExpr { kind: other, ty, collation: own },
+    };
+    Ok(done.keep_collation(collation))
 }
 
 /// Does `e` hold a sub-select that is not a sub-plan yet?

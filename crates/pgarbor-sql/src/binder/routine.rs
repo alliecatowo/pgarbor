@@ -706,6 +706,9 @@ pub fn bind_create_routine(b: &mut Binder<'_>, cr: &CreateRoutine) -> Result<Bou
     // ProcedureCreate.
     let in_types = function.in_arg_types();
     check_polymorphic_result(ret, &in_types)?;
+    for out in function.args.iter().filter(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut | ArgMode::Table)) {
+        check_polymorphic_result(out.type_oid, &in_types)?;
+    }
     // PG `check_valid_internal_signature`.
     let out_internal = function.args.iter().any(|a| matches!(a.mode, ArgMode::Out | ArgMode::Table) && a.type_oid == oids::INTERNAL);
     if (ret == oids::INTERNAL || out_internal) && !in_types.contains(&oids::INTERNAL) {

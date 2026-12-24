@@ -775,10 +775,10 @@ pub fn sequence_schema_mismatch() -> PgError {
     PgError::new(SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE, "sequence must be in same schema as table it is linked to")
 }
 
-/// 55000 `cannot change ownership of identity sequence` + DETAIL
+/// 0A000 `cannot change ownership of identity sequence` + DETAIL
 /// `Sequence "t_id_seq" is linked to table "t".` (ALTER SEQUENCE OWNER/SET SCHEMA/OWNED BY on identity sequence).
 pub fn cannot_alter_identity_sequence(what: &str, seq: &str, table: &str) -> PgError {
-    PgError::new(SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE, format!("cannot {what} of identity sequence"))
+    PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("cannot {what} of identity sequence"))
         .with_detail(format!("Sequence \"{seq}\" is linked to table \"{table}\"."))
 }
 

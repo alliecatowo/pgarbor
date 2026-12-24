@@ -269,6 +269,7 @@ pub(crate) fn resolve_table_opclass(b: &mut Binder, n: &ObjectName, key_type: Oi
 
 fn bind_key(b: &mut Binder, rel: &Relation, ic: &IndexColumn, am: IndexAm) -> Result<IndexKeySpec> {
     let (descending, nulls_first) = sort_options(b, &ic.column)?;
+    let sort_written = ic.column.options.sort.is_some();
     let (base, collation) = match &ic.column.expr {
         Expr::Collate { expr, collation } => (&**expr, Some(collation)),
         other => (other, None),
@@ -292,8 +293,7 @@ fn bind_key(b: &mut Binder, rel: &Relation, ic: &IndexColumn, am: IndexAm) -> Re
             Some(n) => Some(resolve_opclass(b, n, key_type, am)?),
             None => None,
         };
-        check_sort_options(b, &ic.column, am)?;
-        return Ok(IndexKeySpec {
+            return Ok(IndexKeySpec {
             column: Some(name),
             expr: None,
             expr_func_name: None,
@@ -302,6 +302,7 @@ fn bind_key(b: &mut Binder, rel: &Relation, ic: &IndexColumn, am: IndexAm) -> Re
             collation: collation_oid,
             expr_collation: 0,
             descending,
+            sort_written,
             nulls_first,
         });
     }
@@ -355,7 +356,6 @@ fn bind_key(b: &mut Binder, rel: &Relation, ic: &IndexColumn, am: IndexAm) -> Re
                 Some(n) => Some(resolve_opclass(b, n, Some(bound.ty.oid), am)?),
                 None => None,
             };
-            check_sort_options(b, &ic.column, am)?;
             return Ok(IndexKeySpec {
                 column: Some(name),
                 expr: None,
@@ -366,6 +366,7 @@ fn bind_key(b: &mut Binder, rel: &Relation, ic: &IndexColumn, am: IndexAm) -> Re
                 collation: key_collation,
                 expr_collation: 0,
                 descending,
+                sort_written,
                 nulls_first,
             });
         }
@@ -377,7 +378,6 @@ fn bind_key(b: &mut Binder, rel: &Relation, ic: &IndexColumn, am: IndexAm) -> Re
         Some(n) => Some(resolve_opclass(b, n, Some(expr_type.oid), am)?),
         None => None,
     };
-    check_sort_options(b, &ic.column, am)?;
     if key_collation.is_none() && expr_collation == oids::INDETERMINATE_COLLATION {
         let message = "could not determine which collation to use for index expression";
         return Err(PgError::new(SqlState::INDETERMINATE_COLLATION, message)
@@ -393,6 +393,7 @@ fn bind_key(b: &mut Binder, rel: &Relation, ic: &IndexColumn, am: IndexAm) -> Re
         collation: key_collation,
         expr_collation,
         descending,
+        sort_written,
         nulls_first,
     })
 }
@@ -407,21 +408,6 @@ fn sort_options(b: &Binder, oe: &OrderByExpr) -> Result<(bool, Option<bool>)> {
         }
     };
     Ok((descending, oe.options.nulls_first))
-}
-
-/// An access method without an order has no use for ASC/DESC or NULLS FIRST/LAST, even when they name
-/// the default (`ComputeIndexAttrs`).
-fn check_sort_options(b: &Binder, oe: &OrderByExpr, am: IndexAm) -> Result<()> {
-    if am.method.can_order() {
-        return Ok(());
-    }
-    if oe.options.sort.is_some() {
-        return Err(index_am::unsupported(&am.name(b), "ASC/DESC options"));
-    }
-    if oe.options.nulls_first.is_some() {
-        return Err(index_am::unsupported(&am.name(b), "NULLS FIRST/LAST options"));
-    }
-    Ok(())
 }
 
 /// `COLLATE name` -> collation OID (42704 `collation "x" for encoding "UTF8" does not exist` via the catalog).

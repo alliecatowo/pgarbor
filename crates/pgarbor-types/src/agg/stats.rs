@@ -22,13 +22,17 @@
 //! variants compute the same values (their sums are integers, dscale 0).
 //!
 //! Float family (`float8_accum`/`float4_accum`): Youngs-Cramer updates in f64, in the same operation
-//! order as float.c so results match bit for bit.
+//! order as float.c so results match bit for bit. The pinned PostgreSQL build (aarch64) contracts
+//! `a * b + c` into one fused operation, so those steps use `mul_add`.
 //!
 //! Regression family (`float8_regr_accum`): Youngs-Cramer on X, Y and the cross term; the first argument
 //! is Y and the second is X, as in `regr_slope(y, x)`.
 //!
 //! `retract` (moving-window inverse) is not provided: the default `Ok(false)` makes the executor
 //! recompute frames from scratch, which gives the same results.
+use crate::func::ScalarFn;
+use crate::array::Array;
+use crate::oids;
 use super::{AggSpec, AggState};
 use crate::catalog_data::BuiltinAggregate;
 use crate::context::FuncCtx;
@@ -300,7 +304,7 @@ impl AggState for FloatStats {
         let sx = self.sx + newval;
         let mut sxx = self.sxx;
         if old_n > 0.0 {
-            let tmp = newval * n - sx;
+            let tmp = newval.mul_add(n, -sx);
             sxx += tmp * tmp / (n * old_n);
             if sx.is_infinite() || sxx.is_infinite() {
                 if !self.sx.is_infinite() && !newval.is_infinite() {
@@ -392,12 +396,13 @@ impl AggState for RegrStats {
         let mut syy = self.syy;
         let mut sxy = self.sxy;
         if old_n > 0.0 {
-            let tmp_x = x * n - sx;
-            let tmp_y = y * n - sy;
+            // Fused as in the reference build (see the module docs).
+            let tmp_x = x.mul_add(n, -sx);
+            let tmp_y = y.mul_add(n, -sy);
             let scale = 1.0 / (n * old_n);
-            sxx += tmp_x * tmp_x * scale;
-            syy += tmp_y * tmp_y * scale;
-            sxy += tmp_x * tmp_y * scale;
+            sxx = (tmp_x * tmp_x).mul_add(scale, sxx);
+            syy = (tmp_y * tmp_y).mul_add(scale, syy);
+            sxy = (tmp_x * tmp_y).mul_add(scale, sxy);
             if sx.is_infinite() || sxx.is_infinite() || sy.is_infinite() || syy.is_infinite() || sxy.is_infinite() {
                 let x_overflow = (sx.is_infinite() || sxx.is_infinite()) && !self.sx.is_infinite() && !x.is_infinite();
                 let y_overflow = (sy.is_infinite() || syy.is_infinite()) && !self.sy.is_infinite() && !y.is_infinite();
@@ -469,6 +474,138 @@ impl AggState for RegrStats {
         };
         Ok(v.map_or(Datum::Null, Datum::Float8))
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The float transition, combine and final functions called by name, over their array states.
+// ---------------------------------------------------------------------------------------------
+
+/// The `N` elements of a float8 state array, or PostgreSQL's `check_float8_array` error.
+fn float_state<const N: usize>(d: &Datum, caller: &str) -> Result<[f64; N]> {
+    let wrong = || PgError::internal(format!("{caller}: expected {N}-element float8 array"));
+    let Datum::Array(a) = d else { return Err(wrong()) };
+    if a.dims.len() != 1 || a.items.len() != N {
+        return Err(wrong());
+    }
+    let mut out = [0.0; N];
+    for (slot, item) in out.iter_mut().zip(&a.items) {
+        let Datum::Float8(v) = item else { return Err(wrong()) };
+        *slot = *v;
+    }
+    Ok(out)
+}
+
+fn float_array(values: &[f64]) -> Datum {
+    Datum::array(Array::from_vec(oids::FLOAT8, values.iter().map(|v| Datum::Float8(*v)).collect()))
+}
+
+fn accum(args: &[Datum], ctx: &FuncCtx, caller: &str) -> Result<Datum> {
+    let [n, sx, sxx] = float_state::<3>(&args[0], caller)?;
+    let mut state = FloatStats { stddev: false, sample: false, n, sx, sxx };
+    state.transition(&args[1..], ctx)?;
+    Ok(float_array(&[state.n, state.sx, state.sxx]))
+}
+
+fn regr_accum(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    let [n, sx, sxx, sy, syy, sxy] = float_state::<6>(&args[0], "float8_regr_accum")?;
+    let mut state = RegrStats { f: RegrFn::Sxx, n, sx, sxx, sy, syy, sxy };
+    state.transition(&args[1..], ctx)?;
+    Ok(float_array(&[state.n, state.sx, state.sxx, state.sy, state.syy, state.sxy]))
+}
+
+/// `float8_pl`: a sum of finite values must stay finite.
+fn sum(a: f64, b: f64) -> Result<f64> {
+    let total = a + b;
+    if total.is_infinite() && !a.is_infinite() && !b.is_infinite() {
+        return Err(float_overflow());
+    }
+    Ok(total)
+}
+
+fn combine(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+    let [n1, sx1, sxx1] = float_state::<3>(&args[0], "float8_combine")?;
+    let [n2, sx2, sxx2] = float_state::<3>(&args[1], "float8_combine")?;
+    if n1 == 0.0 {
+        return Ok(float_array(&[n2, sx2, sxx2]));
+    }
+    if n2 == 0.0 {
+        return Ok(float_array(&[n1, sx1, sxx1]));
+    }
+    let n = n1 + n2;
+    let sx = sum(sx1, sx2)?;
+    let tmp = sx1 / n1 - sx2 / n2;
+    let sxx = sxx1 + sxx2 + n1 * n2 * tmp * tmp / n;
+    if sxx.is_infinite() && !sxx1.is_infinite() && !sxx2.is_infinite() {
+        return Err(float_overflow());
+    }
+    Ok(float_array(&[n, sx, sxx]))
+}
+
+fn regr_combine(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+    let first = float_state::<6>(&args[0], "float8_regr_combine")?;
+    let second = float_state::<6>(&args[1], "float8_regr_combine")?;
+    let [n1, sx1, sxx1, sy1, syy1, sxy1] = first;
+    let [n2, sx2, sxx2, sy2, syy2, sxy2] = second;
+    if n1 == 0.0 {
+        return Ok(float_array(&second));
+    }
+    if n2 == 0.0 {
+        return Ok(float_array(&first));
+    }
+    let n = n1 + n2;
+    let (sx, sy) = (sum(sx1, sx2)?, sum(sy1, sy2)?);
+    let (dx, dy) = (sx1 / n1 - sx2 / n2, sy1 / n1 - sy2 / n2);
+    let cross = |a: f64, b: f64, x: f64, y: f64| {
+        let total = a + b + n1 * n2 * x * y / n;
+        if total.is_infinite() && !a.is_infinite() && !b.is_infinite() {
+            return Err(float_overflow());
+        }
+        Ok(total)
+    };
+    let (sxx, syy, sxy) = (cross(sxx1, sxx2, dx, dx)?, cross(syy1, syy2, dy, dy)?, cross(sxy1, sxy2, dx, dy)?);
+    Ok(float_array(&[n, sx, sxx, sy, syy, sxy]))
+}
+
+fn variance(args: &[Datum], ctx: &FuncCtx, caller: &str, stddev: bool, sample: bool) -> Result<Datum> {
+    let [n, sx, sxx] = float_state::<3>(&args[0], caller)?;
+    FloatStats { stddev, sample, n, sx, sxx }.finalize(ctx)
+}
+
+fn average(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+    let [n, sx, _] = float_state::<3>(&args[0], "float8_avg")?;
+    Ok(if n == 0.0 { Datum::Null } else { Datum::Float8(sx / n) })
+}
+
+fn regression(args: &[Datum], ctx: &FuncCtx, caller: &str, f: RegrFn) -> Result<Datum> {
+    let [n, sx, sxx, sy, syy, sxy] = float_state::<6>(&args[0], caller)?;
+    RegrStats { f, n, sx, sxx, sy, syy, sxy }.finalize(ctx)
+}
+
+pub(crate) fn support_lookup(prosrc: &str) -> Option<ScalarFn> {
+    Some(match prosrc {
+        "float4_accum" => |a, c| accum(a, c, "float4_accum"),
+        "float8_accum" => |a, c| accum(a, c, "float8_accum"),
+        "float8_regr_accum" => regr_accum,
+        "float8_combine" => combine,
+        "float8_regr_combine" => regr_combine,
+        "float8_avg" => average,
+        "float8_var_pop" => |a, c| variance(a, c, "float8_var_pop", false, false),
+        "float8_var_samp" => |a, c| variance(a, c, "float8_var_samp", false, true),
+        "float8_stddev_pop" => |a, c| variance(a, c, "float8_stddev_pop", true, false),
+        "float8_stddev_samp" => |a, c| variance(a, c, "float8_stddev_samp", true, true),
+        "float8_regr_sxx" => |a, c| regression(a, c, "float8_regr_sxx", RegrFn::Sxx),
+        "float8_regr_syy" => |a, c| regression(a, c, "float8_regr_syy", RegrFn::Syy),
+        "float8_regr_sxy" => |a, c| regression(a, c, "float8_regr_sxy", RegrFn::Sxy),
+        "float8_regr_avgx" => |a, c| regression(a, c, "float8_regr_avgx", RegrFn::AvgX),
+        "float8_regr_avgy" => |a, c| regression(a, c, "float8_regr_avgy", RegrFn::AvgY),
+        "float8_covar_pop" => |a, c| regression(a, c, "float8_covar_pop", RegrFn::CovarPop),
+        "float8_covar_samp" => |a, c| regression(a, c, "float8_covar_samp", RegrFn::CovarSamp),
+        "float8_corr" => |a, c| regression(a, c, "float8_corr", RegrFn::Corr),
+        "float8_regr_r2" => |a, c| regression(a, c, "float8_regr_r2", RegrFn::R2),
+        "float8_regr_slope" => |a, c| regression(a, c, "float8_regr_slope", RegrFn::Slope),
+        "float8_regr_intercept" => |a, c| regression(a, c, "float8_regr_intercept", RegrFn::Intercept),
+        _ => return None,
+    })
 }
 
 #[cfg(test)]

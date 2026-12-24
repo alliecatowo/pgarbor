@@ -10,6 +10,7 @@ use pgarbor_sql::plpgsql::{
     RaiseOption, RaiseWhat,
 };
 use pgarbor_sql::plpgsql::lex::tokenize;
+use pgarbor_sql::plpgsql::ReturnShape;
 use pgarbor_types::registry::base_type;
 use pgarbor_types::context::TypeEnv;
 use pgarbor_types::{anon_record, oids, Datum, TypeId};
@@ -264,7 +265,14 @@ impl Interp {
             PlStmtKind::Assign { target, expr, full } => {
                 let (v, t) = self.eval_expr(cx, expr, Some(full))?;
                 self.check_constant(target)?;
-                self.assign_target(cx, target, v, t)?;
+                self.assign_target(cx, target, v, t).map_err(|e| {
+                    // An unassigned record has no field to type the assignment by: PG fails while it
+                    // prepares the assignment, under that statement's context.
+                    match e.sqlstate == SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE && target.name.len() > 1 {
+                        true => e.with_context_line(format!("PL/pgSQL assignment \"{}\"", full.text)),
+                        false => e,
+                    }
+                })?;
                 Ok(Flow::Normal)
             }
             PlStmtKind::If { arms, else_body } => {
@@ -939,7 +947,8 @@ impl Interp {
             return Ok(Flow::Return);
         };
         let is_void = self.ret_type.oid == oids::VOID;
-        if let Some(msg) = super::return_value_rejection(self.retset, !self.out_vars.is_empty(), self.is_procedure, is_void) {
+        let shape = ReturnShape { retset: self.retset, has_out: !self.out_vars.is_empty(), is_procedure: self.is_procedure, is_void };
+        if let Some(msg) = shape.value_rejection() {
             return Err(PgError::new(SqlState::DATATYPE_MISMATCH, msg));
         }
         let (v, t) = self.eval_expr(cx, e, None)?;
@@ -1236,7 +1245,8 @@ impl Interp {
             }
         }
         let is_error = level == RaiseLevel::Exception;
-        let code = match code {
+        // `00000` packs to zero, which PG cannot tell from no SQLSTATE at all.
+        let code = match code.filter(|c| c != "00000") {
             Some(c) => c,
             None if is_error => "P0001".to_string(),
             None if level == RaiseLevel::Warning => "01000".to_string(),

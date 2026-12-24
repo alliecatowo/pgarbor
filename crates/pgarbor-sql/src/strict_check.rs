@@ -48,6 +48,44 @@ pub(crate) fn is_reserved(lower: &str) -> bool {
 }
 
 /// Run the checks for one statement chunk (`toks` ends with `Token::EOF`).
+/// The index after the `AexprConst` that starts at `at`, if one does.
+fn constant_end(sig: &[&TokenWithSpan], at: usize) -> Option<usize> {
+    let is_string = |t: &Token| {
+        matches!(
+            t,
+            Token::SingleQuotedString(_)
+                | Token::EscapedStringLiteral(_)
+                | Token::DollarQuotedString(_)
+                | Token::UnicodeStringLiteral(_)
+                | Token::NationalStringLiteral(_)
+                | Token::SingleQuotedByteStringLiteral(_)
+                | Token::HexStringLiteral(_)
+        )
+    };
+    match &sig.get(at)?.token {
+        t if is_string(t) => Some(at + 1),
+        Token::Number(..) => Some(at + 1),
+        Token::Word(w) if matches!(w.value.to_ascii_uppercase().as_str(), "TRUE" | "FALSE" | "NULL") => Some(at + 1),
+        // `typename 'string'` (and `INTERVAL '1' DAY`): the words of the type, then the literal.
+        Token::Word(w) => {
+            let interval = w.value.eq_ignore_ascii_case("INTERVAL");
+            let string = (at + 1..sig.len()).find(|&k| is_string(&sig[k].token))?;
+            let ends = |k: usize| {
+                matches!(&sig.get(k).map(|t| &t.token), Some(Token::Word(w)) if w.value.eq_ignore_ascii_case("DEFAULT") || w.value.eq_ignore_ascii_case("USING"))
+            };
+            if (at + 1..string).any(ends) {
+                return None;
+            }
+            let mut end = string + 1;
+            while interval && end < sig.len() && !ends(end) {
+                end += 1;
+            }
+            Some(end)
+        }
+        _ => None,
+    }
+}
+
 pub fn check(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
     numeric_junk(toks, src)?;
     param_junk(toks, src)?;
@@ -84,6 +122,27 @@ pub fn check(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
     for i in 0..sig.len().saturating_sub(2) {
         if word(i) == "WITH" && matches!(sig[i + 1].token, Token::LParen) && matches!(sig[i + 2].token, Token::RParen) {
             return Err(at_token(sig[i + 2], src));
+        }
+    }
+    // gram.y `opt_cycle_clause`: `SET mark TO AexprConst DEFAULT AexprConst`, where a constant is a
+    // literal or `typename 'string'`, never a cast, a sign or a parenthesis.
+    for i in 0..sig.len() {
+        if word(i) != "CYCLE" {
+            continue;
+        }
+        let Some(set) = (i + 2..sig.len()).find(|&k| word(k) == "SET") else { continue };
+        if word(set + 2) != "TO" || !matches!(sig[set - 1].token, Token::Word(_)) {
+            continue;
+        }
+        let mut at = set + 3;
+        for next in ["DEFAULT", "USING"] {
+            let Some(end) = constant_end(&sig, at) else {
+                return Err(at_token(sig[at.min(sig.len() - 1)], src));
+            };
+            if word(end) != next {
+                return Err(at_token(sig[end.min(sig.len() - 1)], src));
+            }
+            at = end + 1;
         }
     }
     // gram.y `relation_expr`: `ONLY` takes a relation name, never a function call.

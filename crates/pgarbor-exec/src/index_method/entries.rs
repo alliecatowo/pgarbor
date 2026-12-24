@@ -25,8 +25,9 @@ use std::collections::BTreeSet;
 use std::ops::Bound;
 
 use pgarbor_catalog::index_am::KeyRule;
+use pgarbor_catalog::index_am::KeyCheck;
 use pgarbor_common::kv::prefix_upper_bound;
-use pgarbor_common::{PgError, Result};
+use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::compare::pg_hash_bytes_extended;
 use pgarbor_types::context::TypeEnv;
 use pgarbor_types::json::Jsonb;
@@ -224,6 +225,9 @@ fn entry_keys(ex: &mut Executor, idx: &IndexDesc, rowid: u64, keys: &[Datum]) ->
             KeyRule::HashBy if !v.is_null() => Some(hashed_by(ex, idx, column, v)?),
             _ => None,
         };
+        if let Some(Some(check)) = idx.checks.get(column) {
+            check_key(*check, v)?;
+        }
         let env: &dyn TypeEnv = &ex.cx.se.env;
         let (mut items, _) = match v {
             Datum::Null if rule == KeyRule::Scan => (Items::from([ABSENT.to_vec()]), false),
@@ -238,6 +242,24 @@ fn entry_keys(ex: &mut Executor, idx: &IndexDesc, rowid: u64, keys: &[Datum]) ->
         out.extend(items.iter().map(|item| entry_key(&prefix, item, rowid)));
     }
     Ok(out)
+}
+
+/// What the compress function of the key's operator class would refuse.
+fn check_key(check: KeyCheck, key: &Datum) -> Result<()> {
+    let KeyCheck::IntArray { most } = check;
+    let Some(array) = key.as_array() else { return Ok(()) };
+    if array.has_nulls() {
+        return Err(PgError::new(SqlState::NULL_VALUE_NOT_ALLOWED, "array must not contain nulls"));
+    }
+    let Some(most) = most else { return Ok(()) };
+    let distinct: BTreeSet<i32> = array.items.iter().filter_map(|d| if let Datum::Int4(n) = d { Some(*n) } else { None }).collect();
+    if distinct.len() > most {
+        return Err(PgError::new(
+            SqlState::PROGRAM_LIMIT_EXCEEDED,
+            format!("input array is too big ({most} maximum allowed, {} current), use gist__intbig_ops opclass instead", distinct.len()),
+        ));
+    }
+    Ok(())
 }
 
 fn column_prefix(idx: &IndexDesc, column: usize) -> Result<Vec<u8>> {

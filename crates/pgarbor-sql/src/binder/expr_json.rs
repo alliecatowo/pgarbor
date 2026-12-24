@@ -34,7 +34,7 @@ use super::expr_func::bind_function_call;
 use super::types;
 use crate::diag;
 use crate::ir::{JsonCtorExpr, JsonCtorKind};
-use crate::ir::{BoundExpr, CoercionForm};
+use crate::ir::{BoundExpr, CoercionForm, ExprKind};
 use crate::parser::JSON_UNIQUE_KEYS_MARKER;
 
 /// `(lower-case name, WITH UNIQUE KEYS was written)` of an unqualified, unquoted SQL/JSON constructor
@@ -176,10 +176,33 @@ pub fn bind_json_constructor(b: &mut Binder, f: &Function, ec: ExprCtx) -> Resul
         "json_scalar" => rewrite_scalar(b, f)?,
         _ => None,
     };
-    match rewrite {
-        Some(g) => bind_function_call(b, &g, ec).map(Some),
-        None => Ok(None),
+    let Some(g) = rewrite else {
+        return Ok(None);
+    };
+    let bound = bind_function_call(b, &g, ec)?;
+    // Without RETURNING, an aggregate of jsonb input returns jsonb (PG
+    // `transformJsonConstructorOutput`): the same call again, to the jsonb aggregate.
+    if matches!(name.as_str(), "json_arrayagg" | "json_objectagg") && lacks_returning(f) && has_jsonb_argument(&bound) {
+        let mut jsonb = g.clone();
+        if let Some(ObjectNamePart::Identifier(id)) = jsonb.name.0.last_mut() {
+            id.value = id.value.replacen("json_", "jsonb_", 1);
+        }
+        return bind_function_call(b, &jsonb, ec).map(Some);
     }
+    Ok(Some(bound))
+}
+
+fn lacks_returning(f: &Function) -> bool {
+    argument_list(f).is_some_and(|list| split_clauses(list).1.is_none())
+}
+
+fn has_jsonb_argument(call: &BoundExpr) -> bool {
+    let args = match &call.kind {
+        ExprKind::Aggref(a) => &a.args,
+        ExprKind::WindowFunc(w) => &w.args,
+        _ => return false,
+    };
+    args.iter().any(|a| a.ty.oid == oids::JSONB)
 }
 
 fn is_json_ctor(f: &Function) -> bool {
@@ -420,7 +443,7 @@ fn bind_serialize(b: &mut Binder, f: &Function, pos: Option<u32>, ec: ExprCtx) -
     };
     if ret.oid == oids::BYTEA {
         let ctor = JsonCtorExpr { kind: JsonCtorKind::Encode, args: vec![as_json.expr], absent_on_null: false, unique_keys: false };
-        return Ok(BoundExpr::new(crate::ir::ExprKind::JsonCtor(Box::new(ctor)), ret));
+        return Ok(BoundExpr::new(ExprKind::JsonCtor(Box::new(ctor)), ret));
     }
     coerce::coerce_strict(b, &as_json, ret, CastContext::Explicit, CoercionForm::Explicit)
 }

@@ -45,8 +45,54 @@ fn from_like(clause: Option<&str>) -> bool {
     matches!(clause, Some("FROM" | "JOIN" | "ON" | "USING"))
 }
 
+/// `TABLE ONLY name` and `TABLE name *` become `SELECT * FROM ...`, which the marking below handles:
+/// sqlparser's `TABLE` command takes a bare name only.
+fn expand_table_commands(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    // Words after which `TABLE` names an object kind instead of starting a query.
+    const DDL: &[&str] = &[
+        "CREATE", "DROP", "ALTER", "LOCK", "TRUNCATE", "FOR", "ADD", "SET", "TEMP", "TEMPORARY", "UNLOGGED",
+        "FOREIGN", "ON", "COMMENT",
+    ];
+    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
+    let token = |k: usize| sig.get(k).map(|&i| &toks[i].token);
+    let commands: Vec<usize> = (0..sig.len())
+        .filter(|&k| {
+            if token(k).and_then(bare).as_deref() != Some("TABLE") {
+                return false;
+            }
+            if k > 0 && token(k - 1).and_then(bare).is_some_and(|w| DDL.contains(&w.as_str())) {
+                return false;
+            }
+            if token(k + 1).and_then(bare).as_deref() == Some("ONLY") {
+                return matches!(token(k + 2), Some(Token::Word(_) | Token::LParen));
+            }
+            let mut end = k + 1;
+            while matches!(token(end + 1), Some(Token::Period)) {
+                end += 2;
+            }
+            matches!(token(k + 1), Some(Token::Word(_))) && matches!(token(end + 1), Some(Token::Mul))
+        })
+        .map(|k| sig[k])
+        .collect();
+    if commands.is_empty() {
+        return toks;
+    }
+    let mut out = Vec::with_capacity(toks.len() + 4 * commands.len());
+    for (i, t) in toks.into_iter().enumerate() {
+        if commands.contains(&i) {
+            out.push(TokenWithSpan::new(Token::make_keyword("SELECT"), t.span));
+            out.push(TokenWithSpan::new(Token::Mul, t.span));
+            out.push(TokenWithSpan::new(Token::make_keyword("FROM"), t.span));
+        } else {
+            out.push(t);
+        }
+    }
+    out
+}
+
 /// `ONLY` and `name *` rewrites (module docs).
 pub fn mark_only_relations(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let toks = expand_table_commands(toks);
     let has_only = toks.iter().any(|t| bare(&t.token).as_deref() == Some("ONLY"));
     let has_star = toks.iter().any(|t| matches!(t.token, Token::Mul));
     if !has_only && !has_star {

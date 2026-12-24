@@ -584,3 +584,33 @@ fn no_btree_index_on_values_holding_a_cube() {
         ],
     );
 }
+
+#[test]
+fn intarray_searches_sets_of_integers() {
+    check(
+        &[
+            "CREATE EXTENSION intarray VERSION '1.2'",
+            "ALTER EXTENSION intarray UPDATE",
+            "CREATE TABLE held (id int, a int[])",
+            "INSERT INTO held VALUES (1, '{1,2}'), (2, '{2,5}'), (3, '{}')",
+            "CREATE INDEX ON held USING gin (a gin__int_ops)",
+            "CREATE INDEX held_gist ON held USING gist (a gist__int_ops)",
+            "SET enable_seqscan = off",
+        ],
+        &[
+            ("SELECT string_agg(id::text, ' ' ORDER BY id) FROM held WHERE a && '{2}'", "1 2"),
+            ("SELECT string_agg(id::text, ' ' ORDER BY id) FROM held WHERE a @@ '2&!1'", "2"),
+            ("SELECT string_agg(id::text, ' ' ORDER BY id) FROM held WHERE a <@ '{1,2,3}'", "1 3"),
+            ("SELECT '(1|2)|3'::query_int::text", "( 1 | 2 ) | 3"),
+            ("SELECT subarray('{1,2,3,4,5}', 0, 2)::text", "{1,2}"),
+            ("SELECT sort('{3,1,2}', 'desc')::text", "{3,2,1}"),
+        ],
+        &[
+            ("INSERT INTO held VALUES (4, '{1,NULL}')", "22004 array must not contain nulls"),
+            (
+                "INSERT INTO held SELECT 5, array_agg(g) FROM generate_series(1, 200) g",
+                "54000 input array is too big (199 maximum allowed, 200 current), use gist__intbig_ops opclass instead",
+            ),
+        ],
+    );
+}
