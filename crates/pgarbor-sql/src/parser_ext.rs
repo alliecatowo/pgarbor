@@ -51,7 +51,7 @@ pub(super) fn is_ext_statement(tokens: &[TokenWithSpan]) -> bool {
     if (at(0, "CREATE") || at(0, "ALTER") || at(0, "DROP")) && (at(1, "PUBLICATION") || at(1, "SUBSCRIPTION")) {
         return true;
     }
-    if is_foreign_object(&h) || alters_table_options(tokens) {
+    if is_foreign_object(&h) || alters_table_options(tokens) || is_import_foreign_schema(&h) {
         return true;
     }
     if is_depends_on_extension(tokens) {
@@ -287,6 +287,11 @@ pub(super) fn parse(cx: &mut Cx<'_>) -> Result<ExtStmt> {
         let cascade = parse_drop_behavior(cx);
         cx.finish()?;
         return Ok(ExtStmt::DropAccessMethod { if_exists, names, cascade });
+    }
+    if is_import_foreign_schema(&h) {
+        let stmt = parse_import_foreign_schema(cx)?;
+        cx.finish()?;
+        return Ok(ExtStmt::Foreign(stmt));
     }
     if is_foreign_object(&h) || alters_table_options(&cx.tokens) {
         let stmt = parse_foreign_object(cx)?;
@@ -1102,6 +1107,41 @@ fn alter_table_options(cx: &mut Cx<'_>, foreign: bool) -> Result<ForeignStmt> {
         Ok((Some(column), alter_options(c)?))
     })?;
     Ok(ForeignStmt::TableOptions { foreign, if_exists, table, actions })
+}
+
+/// `IMPORT FOREIGN SCHEMA`.
+fn is_import_foreign_schema(h: &[String]) -> bool {
+    let at = |i: usize, w: &str| h.get(i).is_some_and(|x| x == w);
+    at(0, "IMPORT") && at(1, "FOREIGN") && at(2, "SCHEMA")
+}
+
+/// `IMPORT FOREIGN SCHEMA remote [LIMIT TO (..) | EXCEPT (..)] FROM SERVER server INTO local [OPTIONS (..)]`.
+fn parse_import_foreign_schema(cx: &mut Cx<'_>) -> Result<ForeignStmt> {
+    cx.expect_word("IMPORT")?;
+    cx.expect_word("FOREIGN")?;
+    cx.expect_word("SCHEMA")?;
+    let remote_schema = cx.ident()?;
+    let names = |cx: &mut Cx<'_>| -> Result<Vec<Ident>> {
+        cx.expect_token(&Token::LParen)?;
+        let names = cx.comma_list(|c| c.ident())?;
+        cx.expect_token(&Token::RParen)?;
+        Ok(names)
+    };
+    let limit = if cx.word("LIMIT") {
+        cx.expect_word("TO")?;
+        ImportLimit::Only(names(cx)?)
+    } else if cx.word("EXCEPT") {
+        ImportLimit::Except(names(cx)?)
+    } else {
+        ImportLimit::All
+    };
+    cx.expect_word("FROM")?;
+    cx.expect_word("SERVER")?;
+    let server = cx.ident()?;
+    cx.expect_word("INTO")?;
+    let local_schema = cx.ident()?;
+    let options = create_options(cx)?;
+    Ok(ForeignStmt::ImportSchema { server, remote_schema, limit, local_schema, options })
 }
 
 fn parse_foreign_object(cx: &mut Cx<'_>) -> Result<ForeignStmt> {

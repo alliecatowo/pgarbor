@@ -191,6 +191,8 @@ impl VirtualRelation for PgOpfamily {
     }
     fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
         let mut rows = text_rows(ctx, &builtin::OPFAMILIES, req)?;
+        // A built-in family that has a stored copy (after ALTER ... ADD/DROP) is listed from that copy.
+        rows.retain(|row| !matches!(row.first(), Some(&Datum::Oid(oid)) if ctx.env.snapshot().user_opfamily(oid).is_some()));
         apply_builtin_names(ctx, &mut rows);
         rows.extend(super::pg_ext::opfamily_user_rows(ctx, req)?);
         Ok(rows)

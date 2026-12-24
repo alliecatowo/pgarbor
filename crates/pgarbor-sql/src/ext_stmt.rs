@@ -371,6 +371,16 @@ pub enum ForeignStmt {
     Drop { server: bool, if_exists: bool, names: Vec<Ident>, cascade: bool },
     /// `ALTER [FOREIGN] TABLE t OPTIONS (...), ALTER c OPTIONS (...)`; `None` is the table itself.
     TableOptions { foreign: bool, if_exists: bool, table: ObjectName, actions: Vec<(Option<Ident>, Vec<OptionElem>)> },
+    /// `IMPORT FOREIGN SCHEMA remote [LIMIT TO (..) | EXCEPT (..)] FROM SERVER server INTO local [OPTIONS (..)]`.
+    ImportSchema { server: Ident, remote_schema: Ident, limit: ImportLimit, local_schema: Ident, options: Vec<OptionElem> },
+}
+
+/// The table filter of IMPORT FOREIGN SCHEMA.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ImportLimit {
+    All,
+    Only(Vec<Ident>),
+    Except(Vec<Ident>),
 }
 
 /// What an ALTER SUBSCRIPTION changes.

@@ -37,7 +37,7 @@
 //! The helper predicates below are used by `index`, `join` and `subplan` as well.
 use pgarbor_types::cast::{CastPlan, CastStep};
 use pgarbor_types::catalog_data::builtin_proc;
-use pgarbor_common::{Oid, Result};
+use pgarbor_common::{Oid, Result, FIRST_NORMAL_OID};
 use pgarbor_sql::ir::{BoolOp, BoolTestKind, BoundExpr, ColumnRef, ExprKind, OpExpr, OpRef};
 use pgarbor_types::{Datum, TypeId};
 
@@ -92,7 +92,7 @@ pub fn push_down_quals(
     collect_implied_sources(&plan, false, &mut sources);
     let derived = derive_constant_quals(st, &sources)?;
     conj.extend(derived);
-    drop_implied_equalities(&mut conj);
+    drop_implied_equalities(st.ctx.env, &mut conj);
 
     // Constant quals (and quals referencing relations outside this tree) stay at the top.
     let mut top: Vec<BoundExpr> = Vec::new();
@@ -120,7 +120,7 @@ pub fn push_down_quals(
 
 /// Derive implied constant quals from equalities (module docs); returns the extra quals only.
 pub fn derive_constant_quals(st: &mut PlannerState, quals: &[BoundExpr]) -> Result<Vec<BoundExpr>> {
-    let _ = &*st;
+    let env = st.ctx.env;
     let mut flat: Vec<&BoundExpr> = Vec::new();
     for q in quals {
         flatten_and(q, &mut flat);
@@ -140,7 +140,8 @@ pub fn derive_constant_quals(st: &mut PlannerState, quals: &[BoundExpr]) -> Resu
         }
         let a = &o.args[0];
         let b = &o.args[1];
-        if a.ty.oid != b.ty.oid {
+        // Operands of two types are linked only by an equality that a user added to a btree family.
+        if a.ty.oid != b.ty.oid && added_equality_family(env, o.op.op).is_none() {
             continue;
         }
         match (plain_column(a), plain_column(b)) {
@@ -178,7 +179,13 @@ pub fn derive_constant_quals(st: &mut PlannerState, quals: &[BoundExpr]) -> Resu
                 continue;
             }
             let col = BoundExpr::column(0, key.col.rt_index, key.col.attnum, key.ty);
-            let cand = make_eq(op.clone(), col, cexpr.clone());
+            let cand = if keys.get(*bk).is_some_and(|bound| bound.ty.oid == key.ty.oid) {
+                make_eq(op.clone(), col, cexpr.clone())
+            } else {
+                // PG `select_equality_operator`: the family's equality for the two types, if it has one.
+                let Some(cand) = family_equality(env, op.op, col, cexpr.clone()) else { continue };
+                cand
+            };
             if flat.iter().any(|&q| is_same_eq(q, &cand))
                 || out.iter().any(|q| is_same_eq(q, &cand))
             {
@@ -190,9 +197,24 @@ pub fn derive_constant_quals(st: &mut PlannerState, quals: &[BoundExpr]) -> Resu
     Ok(out)
 }
 
+/// The btree family that has `op` as an equality, if a user added `op` to it.
+fn added_equality_family(env: &CatalogEnv, op: Oid) -> Option<Oid> {
+    let btree = pgarbor_catalog::model::IndexMethod::Btree.am_oid();
+    (op >= FIRST_NORMAL_OID).then(|| env.families_of(op, btree, 3).first().copied()).flatten()
+}
+
+/// `left = right` by the equality that the btree family of the equality `like` has for their types.
+fn family_equality(env: &CatalogEnv, like: Oid, left: BoundExpr, right: BoundExpr) -> Option<BoundExpr> {
+    let btree = pgarbor_catalog::model::IndexMethod::Btree.am_oid();
+    let family = *env.families_of(like, btree, 3).first()?;
+    let types = (left.ty.oid, right.ty.oid);
+    let member = env.family_operators(family).into_iter().find(|m| m.purpose == b's' && m.strategy == 3 && (m.lefttype, m.righttype) == types)?;
+    crate::joins::classes::operation(env, member.operator, 0, left, right)
+}
+
 /// Remove `a = b` among conjuncts that already compare `a` and `b` with the same constant, which leaves nothing for
 /// it to decide (PG generates no join clause from an equivalence class that holds a constant).
-fn drop_implied_equalities(conj: &mut Vec<BoundExpr>) {
+fn drop_implied_equalities(env: &CatalogEnv, conj: &mut Vec<BoundExpr>) {
     let equality = |q: &BoundExpr| match &q.kind {
         ExprKind::Op(o) if o.op.name == "=" && o.op.strict && o.op.collation == 0 && o.args.len() == 2 => {
             Some((o.args[0].clone(), o.args[1].clone(), o.op.clone()))
@@ -203,13 +225,23 @@ fn drop_implied_equalities(conj: &mut Vec<BoundExpr>) {
         .iter()
         .map(|q| {
             let Some((a, b, op)) = equality(q) else { return false };
-            if a.ty.oid != b.ty.oid || plain_column(&a).is_none() || plain_column(&b).is_none() {
+            if plain_column(&a).is_none() || plain_column(&b).is_none() {
                 return false;
             }
+            if a.ty.oid != b.ty.oid && added_equality_family(env, op.op).is_none() {
+                return false;
+            }
+            let compared = |column: &BoundExpr, value: &BoundExpr| {
+                conj.iter().filter_map(equality).any(|(left, right, _)| left == *column && right == *value)
+            };
             conj.iter().filter_map(equality).any(|(left, value, _)| {
                 left == a && is_nonnull_const(&value) && {
-                    let other = make_eq(op.clone(), b.clone(), value);
-                    conj.iter().any(|q| is_same_eq(q, &other))
+                    if a.ty.oid == b.ty.oid && value.ty.oid == b.ty.oid {
+                        let other = make_eq(op.clone(), b.clone(), value);
+                        conj.iter().any(|q| is_same_eq(q, &other))
+                    } else {
+                        compared(&b, &value)
+                    }
                 }
             })
         })

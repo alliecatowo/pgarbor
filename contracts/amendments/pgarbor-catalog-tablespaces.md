@@ -24,6 +24,7 @@ placement and removal apply. Where the pages are in the file does not depend on 
   `target_tablespace`, `alter_relation_tablespace`, `set_relation_tablespace` and `relations_to_move`. A new relation
   is placed by the clause of its statement, its parent, then `TablespaceSettings` (`default_tablespace` and
   `temp_tablespaces`, which the executor reads for each statement).
+* `drop_tablespace_of` drops by OID, for a DROP TABLESPACE that looked the name up before it waited.
 * `create_database` takes the catalog of its template, to refuse a move that PostgreSQL refuses.
   `alter_database_tablespace` is now `check_move_database`, then `move_database` with the catalog of the database.
 

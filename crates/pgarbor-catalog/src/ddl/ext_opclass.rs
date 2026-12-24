@@ -462,8 +462,22 @@ impl<'a> CatalogTxn<'a> {
     /// `storeOperators` + `storeProcedures`.
     fn store_members(&mut self, family: Oid, family_name: &str, ops: &[Member], procs: &[Member], is_add: bool) -> Result<()> {
         let env = self.env()?;
-        let Some(ExtObject::OpFamily(mut f)) = self.ext_object(family) else {
-            return Err(PgError::unimplemented("CAT-EXT-02", "adding members to a built-in operator family"));
+        let mut f = match self.ext_object(family) {
+            Some(ExtObject::OpFamily(f)) => f,
+            // A built-in family gets a stored copy of its compiled-in members on its first change.
+            None | Some(ExtObject::BuiltinNamed(_)) if family < pgarbor_common::FIRST_NORMAL_OID => {
+                let info = env.opfamily_info(family).ok_or_else(|| errors::cache_lookup_failed("operator family", family))?;
+                OpFamily {
+                    oid: info.oid,
+                    method: info.method,
+                    name: info.name,
+                    namespace: info.namespace,
+                    owner: info.owner,
+                    operators: env.family_operators(family),
+                    procs: env.family_procs(family),
+                }
+            }
+            _ => return Err(errors::cache_lookup_failed("operator family", family)),
         };
         for m in ops {
             let exists = f.operators.iter().any(|o| o.lefttype == m.lefttype && o.righttype == m.righttype && o.strategy as i32 == m.number);
