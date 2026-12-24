@@ -89,7 +89,9 @@ pub(super) fn bind(
     let container = match previous.and_then(|at| out.get(at)) {
         Some(assignment) => assignment.value.clone(),
         None => {
-            claim(seen, &col)?;
+            if !b.storing_definition {
+                claim(seen, &col)?;
+            }
             check_default_only(&col, false)?;
             let base = registry::base_type(b.env, col.ty.oid);
             container_column(b, &col, base, target_rt, pos)?

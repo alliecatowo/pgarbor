@@ -1189,7 +1189,8 @@ pub enum MaintenanceKind {
     /// block under the given command name.
     ReindexMultiple(&'static str),
     /// `REINDEX SCHEMA` of a schema with nothing to rebuild: the same transaction-block rule, no work.
-    ReindexEmptySchema { concurrently: bool },
+    /// `catalogs`: the schema holds system tables, which a concurrent REINDEX skips with one warning.
+    ReindexEmptySchema { concurrently: bool, catalogs: bool },
     /// `REINDEX SCHEMA`, or `REINDEX DATABASE | SYSTEM` without `schema`, by a role that does not own it. The
     /// error is raised at execution, after the transaction-block check under the name `command`.
     ReindexNotOwner { schema: Option<Oid>, command: &'static str },

@@ -568,6 +568,11 @@ pub fn call_sql_function(
             if early_analysis && e.sqlstate != SqlState::INSUFFICIENT_PRIVILEGE { body_error(e, f, Purpose::Inline) } else { in_statement(e) }
         };
         let mut run = |cx: &mut ExecContext| -> Result<spi::SpiResult> {
+            // DECLARE, FETCH, MOVE and CLOSE are cursor commands of the session, run as PL/pgSQL EXECUTE runs them.
+            if let Some(command) = crate::cursor_commands::parse(cx, &raw.text).map_err(&in_statement)? {
+                let using: Vec<(Datum, TypeId)> = args.iter().cloned().zip(arg_types.iter().copied()).collect();
+                return crate::cursor_commands::run(cx, &command, &raw.text, Rc::clone(&hook), &using).map_err(&in_statement);
+            }
             let bound = {
                 // A SQL-standard body was analyzed when the function was created: it keeps the objects it
                 // named then, whatever the caller's search_path.

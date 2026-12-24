@@ -219,6 +219,16 @@ fn push_args(ctx: &DeparseCtx, args: &[BoundExpr], variadic: bool, out: &mut Str
     Ok(())
 }
 
+/// The operand under the domain coercions that a domain-typed column needs to read as its base type.
+/// PG reads such a Var directly, so no coercion is written around it.
+fn implicit_coercion_operand(e: &BoundExpr) -> &BoundExpr {
+    match &e.kind {
+        ExprKind::CoerceToDomain(c) => implicit_coercion_operand(&c.arg),
+        ExprKind::Cast(c) if c.form == CoercionForm::Implicit => implicit_coercion_operand(&c.arg),
+        _ => e,
+    }
+}
+
 /// An operand of an operator or an argument of a function or list construct. PG deparses these with
 /// `showimplicit`, so an implicit conversion to another type is written out (`(0)::numeric`,
 /// `(name)::text`); elsewhere only the converted expression shows.
@@ -720,15 +730,18 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
             Ok(())
         }
         ExprKind::Subscript(s) => {
+            // An implicit domain coercion of the container is not written, so a domain-typed column
+            // subscripts without parentheses (PG prints the Var itself).
+            let array = implicit_coercion_operand(&s.array);
             // A domain CHECK's `VALUE` is no column reference to PostgreSQL, so it takes parentheses (a
             // column of that name prints quoted).
-            let domain_value = matches!(&s.array.kind, ExprKind::Column(c) if ctx.namer.column(c).as_deref() == Some("VALUE"));
-            let need_parens = domain_value
-                || !matches!(s.array.kind, ExprKind::Column(_) | ExprKind::InputRef(_) | ExprKind::FieldSelect(_));
+            let domain_value = matches!(&array.kind, ExprKind::Column(c) if ctx.namer.column(c).as_deref() == Some("VALUE"));
+            let need_parens =
+                domain_value || !matches!(array.kind, ExprKind::Column(_) | ExprKind::InputRef(_) | ExprKind::FieldSelect(_));
             if need_parens {
                 out.push('(');
             }
-            expr(ctx, &s.array, out)?;
+            expr(ctx, array, out)?;
             if need_parens {
                 out.push(')');
             }

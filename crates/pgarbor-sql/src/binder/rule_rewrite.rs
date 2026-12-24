@@ -337,6 +337,32 @@ pub(super) fn rewrite_copy_query(b: &mut Binder, levels: Levels) -> Result<(Boun
 /// What `stmt` itself needs on its target, whatever its rules replace it with. PG keeps the original
 /// range table in every query it produces, so these checks stay with the invoking role.
 fn privileges_of(stmt: &BoundStatement) -> Vec<RulePrivilege> {
+    let mut needs = target_privileges(stmt);
+    // PG checks the whole range table of the statement as written, in order: the FROM relations that
+    // a rule replaces away still need SELECT before anything a rule action needs.
+    let (range_table, target_rt) = match stmt {
+        BoundStatement::Update(u) => (&u.range_table, u.target_rt),
+        BoundStatement::Delete(d) => (&d.range_table, d.target_rt),
+        _ => return needs,
+    };
+    for (at, entry) in (1u32..).zip(range_table) {
+        if at == target_rt || !entry.access.select {
+            continue;
+        }
+        if let RangeKind::Relation { oid, pseudo: None, .. } = &entry.kind {
+            needs.push(RulePrivilege {
+                table: *oid,
+                mode: acl_mode::SELECT,
+                columns: entry.access.select_cols.clone(),
+                check_as: entry.access.check_as,
+            });
+        }
+    }
+    needs
+}
+
+/// The target's own privileges, and what it requires of its relation first.
+fn target_privileges(stmt: &BoundStatement) -> Vec<RulePrivilege> {
     let (target, mode, columns) = match stmt {
         BoundStatement::Insert(i) => (&i.target, acl_mode::INSERT, i.columns.clone()),
         BoundStatement::Update(u) => {
@@ -472,6 +498,19 @@ fn rewrite_one(
             }
             None => None,
         };
+        // A set-operation action takes no condition, and the target is joined into it only when the
+        // statement has a jointree of its own: a WHERE, FROM or USING list, or an INSERT whose rows come
+        // from a query or from several VALUES rows (PG `AddQual` and `rewriteRuleAction`).
+        let statement_refuses_set_op = match &stmt {
+            BoundStatement::Update(u) => u.where_.is_some() || !u.from.is_empty(),
+            BoundStatement::Delete(d) => d.where_.is_some() || !d.using.is_empty(),
+            BoundStatement::Insert(i) => match &i.source {
+                InsertSource::Values(rows) => rows.len() > 1,
+                InsertSource::Query(_) => true,
+                InsertSource::DefaultValues => false,
+            },
+            _ => false,
+        };
         for text in &rule.exec_actions {
             let mut action = bind_action(&ctx, rel, text, false).map_err(without_position)?.bound;
             insert_select |= matches!(&action.stmt, BoundStatement::Insert(i) if matches!(i.source, InsertSource::Query(_)));
@@ -484,8 +523,12 @@ fn rewrite_one(
                     Ok(false)
                 })?;
                 source.carry_system(&system)?;
+                if matches!(level, BoundStatement::Query(q) if matches!(q.body, QueryBody::SetOp(_))) {
+                    if statement_refuses_set_op || qual.is_some() {
+                        return Err(feature("conditional UNION/INTERSECT/EXCEPT statements are not implemented"));
+                    }
                 // A utility action such as NOTIFY reads no rows (and cannot have a condition).
-                if !matches!(level, BoundStatement::Notify { .. }) {
+                } else if !matches!(level, BoundStatement::Notify { .. }) {
                     match &unread {
                         Some(unread) if !reads_rows(qual.as_ref(), level)? => {
                             attach(level, unread.source.as_ref(), [unread.where_.as_ref(), qual.as_ref()])?;
@@ -1092,6 +1135,11 @@ fn conjoin(where_: Option<BoundExpr>, extra: BoundExpr) -> BoundExpr {
 
 /// Join an action with the affected rows, if there are any to join, and apply conditions to it.
 fn attach(action: &mut BoundStatement, source: Option<&Source>, quals: [Option<&BoundExpr>; 2]) -> Result<()> {
+    if let BoundStatement::Query(q) = action {
+        if matches!(q.body, QueryBody::Values(_)) {
+            wrap_set_body(q)?;
+        }
+    }
     let join = |range_table: &mut Vec<RangeEntry>, from: &mut Vec<FromItem>| -> Result<u32> {
         let Some(source) = source else { return Ok(0) };
         range_table.push(source.entry.clone());
@@ -1120,11 +1168,16 @@ fn attach(action: &mut BoundStatement, source: Option<&Source>, quals: [Option<&
         BoundStatement::Query(q) => match &mut q.body {
             QueryBody::Select(s) => {
                 let rt = join(&mut s.range_table, &mut s.from)?;
+                // The rows of a wrapped VALUES or set operation read OLD and NEW laterally, so those come first.
+                if source.is_some() && s.range_table.first().is_some_and(|r| r.alias == ACTION_VALUES) {
+                    s.from.rotate_right(1);
+                }
                 filter(&mut s.where_);
                 s.has_sublinks = true;
                 (rt, 0)
             }
-            _ => return Err(unsupported("a set operation or VALUES as a rule action")),
+            // Only a SELECT is left here: `wrap_set_body` made a VALUES or set operation one.
+            _ => return Err(PgError::internal("rule action query without a SELECT body")),
         },
         BoundStatement::Insert(ins) => {
             as_query_source(ins)?;
@@ -1146,6 +1199,34 @@ fn attach(action: &mut BoundStatement, source: Option<&Source>, quals: [Option<&
         _ => return Err(unsupported("this rule action")),
     };
     source.map_or(Ok(()), |source| source.resolve(action, rt, home))
+}
+
+/// Make a VALUES rule action a SELECT over one lateral subquery, so that it can read the affected rows
+/// as an action's OLD and NEW do. PG keeps such an action a query too; its rows are discarded, and only
+/// its evaluation has effects. A set-operation action is never joined (see `rewrite_one`).
+fn wrap_set_body(q: &mut BoundQuery) -> Result<()> {
+    if !q.ctes.is_empty() || !q.order_by.is_empty() || q.limit.is_some() || q.offset.is_some() {
+        return Err(unsupported("a VALUES or set operation rule action with WITH, ORDER BY, LIMIT or OFFSET"));
+    }
+    let mut sel = BoundSelect::empty();
+    let mut columns = Vec::new();
+    for (n, c) in (1i16..).zip(&q.output) {
+        sel.target_list.push(output(BoundExpr::column(0, 1, n, c.ty), c.name.clone()));
+        columns.push(RangeColumn { name: c.name.clone(), ty: c.ty, dropped: false });
+    }
+    let output = q.output.clone();
+    let body = std::mem::replace(&mut q.body, QueryBody::Select(Box::new(BoundSelect::empty())));
+    sel.range_table.push(RangeEntry {
+        kind: RangeKind::Subquery { query: Box::new(query_of(body, output)) },
+        alias: ACTION_VALUES.to_string(),
+        columns,
+        lateral: true,
+        visible: false,
+        access: AccessNeeded::default(),
+    });
+    sel.from.push(FromItem::Range(1));
+    q.body = QueryBody::Select(Box::new(sel));
+    Ok(())
 }
 
 /// Turn a single-row `VALUES` / `DEFAULT VALUES` insert into `INSERT ... SELECT`, which can join.

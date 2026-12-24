@@ -1218,7 +1218,9 @@ fn bind_reindex(
                 if tablespace.is_some() && ns == pgarbor_catalog::builtin::PG_CATALOG_NAMESPACE {
                     b.notice(super::ddl_alter::system_relations_stay());
                 }
-                let kind = MaintenanceKind::ReindexEmptySchema { concurrently };
+                // indexcmds.c `ReindexMultipleInternal`: a catalog table is skipped by a concurrent REINDEX.
+                let catalogs = pgarbor_catalog::builtin::SYSTEM_RELS.iter().any(|r| r.namespace == ns && r.kind == b'r');
+                let kind = MaintenanceKind::ReindexEmptySchema { concurrently, catalogs };
                 return Ok(BoundStatement::Maintenance { kind, targets: Vec::new(), tablespace });
             }
             tables

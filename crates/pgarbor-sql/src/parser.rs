@@ -648,7 +648,12 @@ pub(crate) struct Staged {
 
 impl Staged {
     fn finish(self, src: &Arc<SourceMap>, index: usize) -> Result<RawStatement> {
-        classify::check_supported(&self.parsed, &self.first_text, Some(self.pos))?;
+        // A DECLARE is a cursor command: the session and PL/pgSQL run it (`cursor.rs`, `cursor_commands`), and a
+        // SQL-language body runs it the same way. Only the binder refuses one, so a stray DECLARE stays 0A000 there.
+        let is_declare = matches!(&self.parsed, Parsed::Ast(ast) if matches!(**ast, Statement::Declare { .. }));
+        if !is_declare {
+            classify::check_supported(&self.parsed, &self.first_text, Some(self.pos))?;
+        }
         Ok(RawStatement {
             parsed: self.parsed,
             identity_groups: self.identity_groups,

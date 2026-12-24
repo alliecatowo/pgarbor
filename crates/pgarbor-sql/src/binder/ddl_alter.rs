@@ -68,7 +68,7 @@ use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::registry;
-use pgarbor_types::cast::apply_cast;
+use pgarbor_types::cast::{apply_cast, cast_datum};
 use pgarbor_types::catalog_data::{builtin_proc, CastContext, ImplModule, Volatility};
 use pgarbor_types::context::{FuncCtx, TestSession, TypeEnv};
 use pgarbor_types::io::output_opt;
@@ -88,7 +88,7 @@ use crate::ext_stmt::{AttributeAction, AttributeChange};
 use crate::extra_stmt::RelOptionAction;
 use crate::ir::{
     AlterAction, AlterRelKeyword, AlterTableCmd, BoundAlterTable, BoundExpr, BoundStatement,
-    CoercionForm, ExprKind,
+    CoercionForm, ExprKind, SqlValueOp,
 };
 use crate::names::QualName;
 use crate::table_layout::{ConstraintAttrs, TableElement};
@@ -685,6 +685,7 @@ fn fold_ctx<'x>(
 fn fold_call(
     b: &Binder,
     ts: &TestSession,
+    stable: bool,
     proc_oid: Oid,
     args: &[BoundExpr],
     result: TypeId,
@@ -692,7 +693,7 @@ fn fold_call(
     let mut vals: Vec<Datum> = Vec::with_capacity(args.len());
     let mut tys: Vec<TypeId> = Vec::with_capacity(args.len());
     for a in args {
-        match fold_const(b, ts, a)? {
+        match fold_const(b, ts, stable, a)? {
             Some(v) => vals.push(v),
             None => return Ok(None),
         }
@@ -702,14 +703,28 @@ fn fold_call(
     Ok(Some(pgarbor_types::func::call(proc_oid, &vals, &ctx)?))
 }
 
+/// Whether a call of volatility `v` may be folded: immutable ones always, stable ones when the
+/// caller evaluates at statement time (a partition bound is evaluated once, by DDL).
+fn foldable(v: Volatility, stable: bool) -> bool {
+    matches!(v, Volatility::Immutable) || (stable && matches!(v, Volatility::Stable))
+}
+
+/// Evaluates a partition bound expression at DDL time (PG `transformPartitionBoundValue` runs
+/// `evaluate_expr`): constants, built-in functions and operators, including stable ones such as
+/// `current_timestamp`, which see the statement's time. `None` when a row or a volatile call is needed.
+pub(super) fn fold_bound_value(b: &Binder, e: &BoundExpr) -> Result<Option<Datum>> {
+    let ts = TestSession { now: b.ctx.statement_timestamp, ..TestSession::default() };
+    fold_const(b, &ts, true, e)
+}
+
 /// Evaluates a bound expression that needs no row, when it is built from constants, immutable
 /// built-in functions and casts. `None` when it cannot be folded here (the default is then
 /// evaluated per row by the executor).
-fn fold_const(b: &Binder, ts: &TestSession, e: &BoundExpr) -> Result<Option<Datum>> {
+fn fold_const(b: &Binder, ts: &TestSession, stable: bool, e: &BoundExpr) -> Result<Option<Datum>> {
     match &e.kind {
         ExprKind::Const(d) => Ok(Some(d.clone())),
         ExprKind::Cast(c) => {
-            let v = match fold_const(b, ts, &c.arg)? {
+            let v = match fold_const(b, ts, stable, &c.arg)? {
                 Some(v) => v,
                 None => return Ok(None),
             };
@@ -721,24 +736,35 @@ fn fold_const(b: &Binder, ts: &TestSession, e: &BoundExpr) -> Result<Option<Datu
             Ok(Some(apply_cast(&c.plan, v, &ctx)?))
         }
         ExprKind::FuncCall(f) => {
-            if !matches!(f.volatility, Volatility::Immutable)
+            if !foldable(f.volatility, stable)
                 || f.retset
                 || !is_builtin_callable(f.func)
             {
                 return Ok(None);
             }
-            fold_call(b, ts, f.func, &f.args, e.ty)
+            fold_call(b, ts, stable, f.func, &f.args, e.ty)
         }
         ExprKind::Op(o) => {
-            if !matches!(o.op.volatility, Volatility::Immutable) || !is_builtin_callable(o.op.proc)
+            if !foldable(o.op.volatility, stable) || !is_builtin_callable(o.op.proc)
             {
                 return Ok(None);
             }
-            fold_call(b, ts, o.op.proc, &o.args, e.ty)
+            fold_call(b, ts, stable, o.op.proc, &o.args, e.ty)
         }
         // A domain without constraints adds nothing to check (PG `DomainHasConstraints`), so its
         // value is still a constant missing value; a constrained one is rewritten per row.
-        ExprKind::CoerceToDomain(c) if !domain_has_constraints(b, c.domain) => fold_const(b, ts, &c.arg),
+        // The statement's time, cast to the value function's type (PG `ExecEvalSQLValueFunction`).
+        ExprKind::SqlValue(
+            SqlValueOp::CurrentDate
+            | SqlValueOp::CurrentTime
+            | SqlValueOp::CurrentTimestamp
+            | SqlValueOp::LocalTime
+            | SqlValueOp::LocalTimestamp,
+        ) if stable => {
+            let ctx = fold_ctx(b, ts, &[TypeId::TIMESTAMPTZ], e.ty);
+            Ok(Some(cast_datum(Datum::TimestampTz(ts.now), TypeId::TIMESTAMPTZ, e.ty, CastContext::Explicit, &ctx)?))
+        }
+        ExprKind::CoerceToDomain(c) if !domain_has_constraints(b, c.domain) => fold_const(b, ts, stable, &c.arg),
         _ => Ok(None),
     }
 }
@@ -790,7 +816,7 @@ fn fast_default_of(b: &Binder, e: &BoundExpr) -> Result<(Option<String>, bool)> 
         now: b.ctx.statement_timestamp,
         ..TestSession::default()
     };
-    match fold_const(b, &ts, e)? {
+    match fold_const(b, &ts, false, e)? {
         None => Ok((None, true)),
         Some(Datum::Null) => Ok((None, false)),
         Some(d) => {

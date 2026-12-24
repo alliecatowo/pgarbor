@@ -150,7 +150,10 @@ pub fn bind_assignments(b: &mut Binder, assignments: &[Assignment], target: &Tar
             }
             AssignmentTarget::ColumnName(name) => {
                 let col = resolve_set_column(b, target, target_rt, name)?;
-                claim(&mut seen, &col)?;
+                // A stored rule action keeps a repeated column: PG raises it when the action runs.
+                if !b.storing_definition {
+                    claim(&mut seen, &col)?;
+                }
                 let is_default = is_default_keyword(&a.value);
                 let value = bind_set_value(b, &a.value, &col)?;
                 check_default_only(&col, is_default)?;
@@ -162,7 +165,9 @@ pub fn bind_assignments(b: &mut Binder, assignments: &[Assignment], target: &Tar
                 for n in names {
                     reject_indirected_target(n)?;
                     let col = resolve_set_column(b, target, target_rt, n)?;
-                    claim(&mut seen, &col)?;
+                    if !b.storing_definition {
+                        claim(&mut seen, &col)?;
+                    }
                     cols.push(col);
                 }
                 let value = bind_multi_source(b, a, &cols)?;

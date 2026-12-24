@@ -35,13 +35,23 @@ fn passing(ex: &mut Executor, list: &[(String, BoundExpr)], row: &[Datum]) -> Re
         let value = eval(ex, e, row)?;
         let ctype = ex.se().io_ctx().env.database_text().ctype;
         let zone = Zone { io: &ex.cx.se.io, use_tz: false, ctype };
+        let env = ex.se().io_ctx().env;
+        // PG JsonItemFromDatum takes text and varchar as strings; other string-category types
+        // (character, name, domains over text) have no item.
+        if !value.is_null()
+            && pgarbor_types::registry::type_category(env, e.ty.oid) == b'S'
+            && !matches!(e.ty.oid, oids::TEXT | oids::VARCHAR)
+        {
+            let name = pgarbor_types::names::display_name(env, e.ty.oid);
+            return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("could not convert value of type {name} to jsonpath")));
+        }
         let item = match &value {
             Datum::Null => Item::owned(Jsonb::Null),
             Datum::Bool(b) => Item::owned(Jsonb::Bool(*b)),
             Datum::Jsonb(j) => Item::owned(j.clone()),
             Datum::Json(s) => Item::owned(parse::parse_jsonb_in(ex.cx.se.io_ctx().env.database_text().encoding, ex.cx.se.io.max_stack_depth_kb, s)?),
             Datum::Text(s) => Item::owned(Jsonb::String(s.clone())),
-            other => match Dt::from_datum(other, &zone)? {
+            other => match Dt::from_datum(other)? {
                 Some(dt) => Item::Datetime(dt),
                 None => {
                     let number = match other {
@@ -82,6 +92,12 @@ fn path_of(value: &Datum) -> Result<JsonPath> {
 /// Errors `ON ERROR` catches: data exceptions and constraint violations, not engine failures.
 fn catchable(e: &PgError) -> bool {
     matches!(&e.sqlstate.code().get(..2), Some("22" | "23"))
+}
+
+/// The error of a jsonpath input that a coerced item fails to parse. PG `jsonpath_in` reports its syntax
+/// errors softly (`ereturn` with the escontext of `json_populate_type`), so `ON ERROR` catches them too.
+fn soft_jsonpath_input(e: &SqlJsonExpr, err: &PgError) -> bool {
+    e.coerce_from.oid == oids::JSONPATH && err.sqlstate == SqlState::SYNTAX_ERROR
 }
 
 pub fn eval_sql_json(ex: &mut Executor, e: &SqlJsonExpr, ty: TypeId, row: &[Datum]) -> Result<Datum> {
@@ -154,7 +170,7 @@ fn apply(
         Err(err) => Err(err),
     };
     match result {
-        Err(err) if !raise && catchable(&err) => on_behavior(ex, e, false, &e.on_error, Some(err), row),
+        Err(err) if !raise && (catchable(&err) || soft_jsonpath_input(e, &err)) => on_behavior(ex, e, false, &e.on_error, Some(err), row),
         other => other,
     }
 }

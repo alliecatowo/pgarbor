@@ -1121,7 +1121,7 @@ enum Single {
     Set(Arc<CharSet>),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Inst {
     One(Single),
     /// Repetition of a single-character matcher; `max == u32::MAX` means unbounded.
@@ -1161,7 +1161,7 @@ fn preference(n: &Node) -> Option<bool> {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Program {
     ctype: Ctype,
     insts: Vec<Inst>,
@@ -1173,6 +1173,8 @@ struct Program {
     longest: bool,
     first_char: Option<char>,
     anchored: bool,
+    /// The search-pass program for a pattern with back references (`None` otherwise).
+    approx: Option<Box<Program>>,
 }
 
 const MAX_INSTS: usize = 400_000;
@@ -1497,6 +1499,28 @@ fn build(pattern: &str, flags: RegexFlags) -> PResult<Program> {
     let first_char = if icase { None } else { fc };
     let anchored = anch && !nlanch;
     let longest = preference(&node) != Some(false) && has_choice(&node);
+    let approx = if em.insts.iter().any(|i| matches!(i, Inst::Backref(_))) {
+        let mut groups = Vec::new();
+        let search = expand_backrefs(&node, &mut groups)?;
+        let mut sem = Emitter { insts: Vec::new(), ngroups, nregs: 0 };
+        sem.emit(&search, None)?;
+        sem.insts.push(Inst::Match);
+        Some(Box::new(Program {
+            insts: sem.insts,
+            nslots: 2 * (ngroups + 1) + sem.nregs,
+            ngroups,
+            ctype: flags.ctype,
+            icase,
+            nlstop,
+            nlanch,
+            longest: false,
+            first_char: None,
+            anchored: false,
+            approx: None,
+        }))
+    } else {
+        None
+    };
     Ok(Program {
         insts: em.insts,
         nslots: 2 * (ngroups + 1) + em.nregs,
@@ -1508,6 +1532,7 @@ fn build(pattern: &str, flags: RegexFlags) -> PResult<Program> {
         longest,
         first_char,
         anchored,
+        approx,
     })
 }
 
@@ -1535,6 +1560,8 @@ struct Vm<'a> {
     steps: u64,
     best: Option<(usize, Vec<usize>)>,
     longest: bool,
+    /// When set, only a match that ends here counts.
+    target: Option<usize>,
 }
 
 impl<'a> Vm<'a> {
@@ -1726,7 +1753,9 @@ impl<'a> Vm<'a> {
                     None => ok = false,
                 },
                 Inst::Match => {
-                    if self.longest {
+                    if self.target.is_some_and(|t| t != pos) {
+                        ok = false;
+                    } else if self.longest {
                         let better = match &self.best {
                             None => true,
                             Some((e, _)) => pos > *e,
@@ -1807,6 +1836,92 @@ impl<'a> Vm<'a> {
     }
 }
 
+/// PostgreSQL's search-pass copy of a back reference: `dupnfa` copies the referenced group, and
+/// `removeconstraints` drops every constraint in the copy (anchors and lookarounds alike).
+fn search_copy_of(g: &Node) -> Node {
+    match g {
+        Node::Assert(_) | Node::Look { .. } => Node::Empty,
+        Node::Group(b, k) => Node::Group(Box::new(search_copy_of(b)), *k),
+        Node::Cat(v) => Node::Cat(v.iter().map(search_copy_of).collect()),
+        Node::Alt(v) => Node::Alt(v.iter().map(search_copy_of).collect()),
+        Node::Repeat(x, min, max, greedy) => Node::Repeat(Box::new(search_copy_of(x)), *min, *max, *greedy),
+        Node::Shortest(x) => Node::Shortest(Box::new(search_copy_of(x))),
+        Node::Longest(x) => Node::Longest(Box::new(search_copy_of(x))),
+        other => other.clone(),
+    }
+}
+
+/// `n` with each back reference replaced by the search copy of its group, the way PostgreSQL's
+/// `makesearch` builds the search NFA. `groups[k]` holds group k as already expanded.
+fn expand_backrefs(n: &Node, groups: &mut Vec<Option<Node>>) -> PResult<Node> {
+    Ok(match n {
+        // A group the parser dropped (`(x){0}`) is no group to copy: a back reference to it never
+        // matches in the real search, so the approximation may read it as empty.
+        Node::Backref(k) => match groups.get(*k).and_then(|g| g.as_ref()) {
+            Some(g) => search_copy_of(g),
+            None => Node::Empty,
+        },
+        Node::Group(b, k) => {
+            let e = expand_backrefs(b, groups)?;
+            if groups.len() <= *k {
+                groups.resize(*k + 1, None);
+            }
+            groups[*k] = Some(e.clone());
+            Node::Group(Box::new(e), *k)
+        }
+        Node::Cat(v) => Node::Cat(v.iter().map(|x| expand_backrefs(x, groups)).collect::<PResult<_>>()?),
+        Node::Alt(v) => Node::Alt(v.iter().map(|x| expand_backrefs(x, groups)).collect::<PResult<_>>()?),
+        Node::Repeat(x, min, max, greedy) => Node::Repeat(Box::new(expand_backrefs(x, groups)?), *min, *max, *greedy),
+        Node::Shortest(x) => Node::Shortest(Box::new(expand_backrefs(x, groups)?)),
+        Node::Longest(x) => Node::Longest(Box::new(expand_backrefs(x, groups)?)),
+        Node::Look { ahead, neg, node } => {
+            Node::Look { ahead: *ahead, neg: *neg, node: Box::new(expand_backrefs(node, groups)?) }
+        }
+        other => other.clone(),
+    })
+}
+
+/// Whether `prog` matches exactly `s[from..end]` when back references read as any text.
+fn approx_matches(prog: &Program, s: &[char], from: usize, end: usize) -> Result<bool> {
+    let mut vm = Vm {
+        p: prog,
+        s,
+        slots: vec![UNSET; prog.nslots],
+        steps: 0,
+        best: None,
+        longest: false,
+        target: Some(end),
+    };
+    vm.run(0, from, None).map_err(exec_error)
+}
+
+/// PostgreSQL's search loop (`cfindloop`) tries a start at the end of the subject only when the
+/// earliest match of its search pass (back references read as any text) ends there, reached by
+/// stepping past each earlier match end. A real match at the end is otherwise not reported.
+fn end_start_reached(approx: &Program, s: &[char], from: usize) -> Result<bool> {
+    let n = s.len();
+    let mut cur = from;
+    loop {
+        let mut close = None;
+        'search: for e in cur..=n {
+            for b in cur..=e {
+                if approx_matches(approx, s, b, e)? {
+                    close = Some(e);
+                    break 'search;
+                }
+            }
+        }
+        let Some(close) = close else { return Ok(false) };
+        if close == n {
+            return Ok(true);
+        }
+        cur = close + 1;
+        if cur >= n {
+            return Ok(false);
+        }
+    }
+}
+
 /// Search `s` for `prog` starting at char index `from`. Returns capture slots (char indices).
 fn exec_slots(prog: &Program, s: &[char], from: usize, first_only: bool) -> Result<Option<Vec<usize>>> {
     let n = s.len();
@@ -1820,6 +1935,7 @@ fn exec_slots(prog: &Program, s: &[char], from: usize, first_only: bool) -> Resu
         steps: 0,
         best: None,
         longest: prog.longest && !first_only,
+        target: None,
     };
     let mut st = from;
     while st <= n {
@@ -1839,6 +1955,13 @@ fn exec_slots(prog: &Program, s: &[char], from: usize, first_only: bool) -> Resu
         }
         vm.best = None;
         let hit = vm.run(0, st, None).map_err(exec_error)?;
+        if hit && st == n {
+            if let Some(approx) = prog.approx.as_deref() {
+                if !end_start_reached(approx, s, from)? {
+                    break;
+                }
+            }
+        }
         if hit {
             if let Some((end, mut slots)) = vm.best.take() {
                 slots[0] = st;
@@ -2609,6 +2732,35 @@ mod tests {
         assert!(!m("(\\w)\\1", "ab"));
         assert!(m("(a)\\1", "aa"));
         assert!(is_match(&rei("(a)\\1"), "aA").unwrap());
+    }
+
+    #[test]
+    fn backref_search_loop_tries_end_start_like_postgres() {
+        // PostgreSQL's search pass reads `\1` as any text, finds its first match at 0, and then
+        // never tries the end of the subject, so the match at the end is not reported.
+        assert!(!m("$()|^\\1", "a"));
+        assert!(m("$()|^\\1", ""));
+        assert!(m("$()|^\\1", "ab"));
+        assert!(m("()\\1|$", "a"));
+        assert!(m("$()|b\\1", "ab"));
+    }
+
+    #[test]
+    fn backref_search_copy_reaches_the_end() {
+        // PostgreSQL's search pass copies group 1 for `\1` (not "any text"), so `(a)\1` finds the
+        // end of the subject through `$`. Oracle: 'ab' ~ '(a)\1|$' is true, and so are the rest.
+        assert!(m("(a)\\1|$", "ab"));
+        assert!(m("(a)\\1|$", "a"));
+        assert!(m("(a)\\1|$", "abab"));
+        assert!(m("x*$|(a)\\1", "abab"));
+        assert!(m("(a)(b)\\2|$", "ab"));
+        assert!(!m("(a)(b)\\2|x", "ab"));
+        // Oracle (PostgreSQL 18.6): groups dropped by {0} and back references to them.
+        assert!(!m("(.){0}(\\1)", "xxx"));
+        assert!(!m("((.)){0}(\\2)", "xxx"));
+        assert!(m("((.)){0}(\\2){0}", "xyz"));
+        assert!(!m("^(.)\\1|\\1.", "abcdef"));
+        assert!(!m("^((.)\\2|..)\\2", "abadef"));
     }
 
     #[test]
