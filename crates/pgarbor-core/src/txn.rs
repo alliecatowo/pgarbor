@@ -1140,11 +1140,20 @@ impl Txn {
 
     /// The statement [`Txn::push_statement_snapshot`] started is over. Nothing goes back once the routine has
     /// ended the transaction the snapshot belonged to.
-    pub fn pop_statement_snapshot(&mut self, outer: OuterSnapshot) {
-        if outer.txn == self.id && self.snapshot.is_some() {
-            self.snapshot = Some(outer.snapshot);
-            self.xid_snapshot = outer.xids;
+    ///
+    /// A transaction that has written one of the catalog's version `catalog_keys` goes on reading the catalog as
+    /// of now: its changes were made to that one. Beside the older catalog of `outer` they would pass for the
+    /// whole catalog of their version, without what others had committed in between.
+    pub fn pop_statement_snapshot(&mut self, outer: OuterSnapshot, catalog_keys: &[&[u8]]) -> Result<()> {
+        if outer.txn != self.id || self.snapshot.is_none() {
+            return Ok(());
         }
+        self.snapshot = Some(outer.snapshot);
+        self.xid_snapshot = outer.xids;
+        if catalog_keys.iter().any(|key| self.has_written_key(key)) {
+            self.renew_catalog()?;
+        }
+        Ok(())
     }
 
     /// How many writes this transaction has made so far, rolled-back ones included.

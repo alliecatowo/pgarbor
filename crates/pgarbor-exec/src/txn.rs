@@ -469,7 +469,9 @@ pub trait ExecTxn: KvWrite {
         Ok(None)
     }
     /// See `Txn::pop_statement_snapshot`.
-    fn pop_statement_snapshot(&mut self, _outer: OuterSnapshot) {}
+    fn pop_statement_snapshot(&mut self, _outer: OuterSnapshot) -> Result<()> {
+        Ok(())
+    }
     /// See `Txn::writes_so_far`.
     fn writes_so_far(&self) -> u64 {
         0
@@ -1122,8 +1124,9 @@ impl ExecTxn for TxnKv<'_> {
         self.txn_mut().push_statement_snapshot()
     }
 
-    fn pop_statement_snapshot(&mut self, outer: OuterSnapshot) {
-        self.txn_mut().pop_statement_snapshot(outer);
+    fn pop_statement_snapshot(&mut self, outer: OuterSnapshot) -> Result<()> {
+        let keys = [&pgarbor_catalog::ddl_lock_key()[..], &pgarbor_catalog::shared_ddl_lock_key()[..]];
+        self.txn_mut().pop_statement_snapshot(outer, &keys)
     }
 
     fn hide_snapshot(&mut self) {

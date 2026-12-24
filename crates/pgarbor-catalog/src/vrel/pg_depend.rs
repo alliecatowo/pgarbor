@@ -201,12 +201,12 @@ fn depend_rows(snapshot: &CatalogSnapshot, req: &ScanRequest, schema: &'static S
     // OID), and the rule depends on the view itself (internal). Relation-level edges of a view are the former.
     let mut found = Vec::with_capacity(edges.len());
     for e in edges {
-        // The relation's own namespace edge stays on the relation.
+        // The relation's own namespace and access method stay on the relation.
         // A column's edge to its type stays on the column.
         let rule_of_view = e.dependent.class == ObjClass::Relation
             && e.dependent.sub_id == 0
             && e.deptype == DepType::Normal
-            && e.referenced.class != ObjClass::Namespace
+            && !matches!(e.referenced.class, ObjClass::Namespace | ObjClass::AccessMethod)
             && snapshot.relation(e.dependent.oid).is_some_and(|r| r.view.is_some());
         let (classid, sub_id) = match rule_of_view {
             true => (class_oid::PG_REWRITE, 0),

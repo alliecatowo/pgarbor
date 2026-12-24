@@ -256,7 +256,9 @@ pub fn exec_truncate(cx: &mut ExecContext, t: &BoundTruncate) -> Result<ExecResu
         check_fk_restrict(snap, &rels)?;
     }
 
-    // Before anything is written: this may take the catalog lock.
+    // The new files are recorded in the catalog. Its lock is taken before anything is written, so that a
+    // statement that finds the catalog changed can start again.
+    cx.txn.lock_ddl()?;
     crate::analyze::sizes::before_truncate(cx, &rels)?;
     for &oid in &rels {
         crate::triggers::before_statement(cx, oid, TriggerEvent::Truncate, &[])?;
