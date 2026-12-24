@@ -34,6 +34,7 @@ pub mod locking;
 mod nesting;
 pub mod names;
 mod operator_cuts;
+mod added_column_options;
 pub mod parser;
 pub mod parser_extra;
 mod parser_from_expr;

@@ -349,3 +349,4 @@ mod update_array_targets;
 mod sql_function_shape_context;
 mod function_whole_rows;
 mod temporal_key_btree_gist;
+mod added_foreign_column_options;

@@ -7614,6 +7614,7 @@ fn mark_expression_alters(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec
     if !matches!(head.as_slice(), [a, b] if a == "ALTER" && b == "TABLE") {
         return Ok(toks.to_vec());
     }
+    let toks = &crate::added_column_options::mark(toks, src)?;
     let mut out = Vec::with_capacity(toks.len());
     let mut i = 0;
     while i < toks.len() {

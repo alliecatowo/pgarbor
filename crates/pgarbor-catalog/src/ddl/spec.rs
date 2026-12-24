@@ -125,6 +125,8 @@ pub struct ColumnSpec {
     pub default_is_volatile: bool,
     /// The default is not volatile but only the executor can evaluate it, once, to the missing value.
     pub default_is_stable: bool,
+    /// ADD COLUMN only: `OPTIONS (..)`, which only a column of a foreign table takes.
+    pub fdw_options: Vec<crate::ddl::foreign::OptionChange>,
 }
 
 impl ColumnSpec {
@@ -146,6 +148,7 @@ impl ColumnSpec {
             fast_default: None,
             default_is_volatile: false,
             default_is_stable: false,
+            fdw_options: Vec::new(),
         }
     }
 }

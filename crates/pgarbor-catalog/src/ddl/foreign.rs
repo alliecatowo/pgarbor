@@ -769,6 +769,18 @@ impl<'a> CatalogTxn<'a> {
         foreign_table_checks(&self.env()?, table).map(|_| ())
     }
 
+    /// `OPTIONS (..)` of a column ALTER TABLE has just added, which only a foreign table takes.
+    pub(crate) fn set_added_column_options(&mut self, table: Oid, attnum: i16, changes: &[OptionChange]) -> Result<()> {
+        let options = apply_option_changes(&[], changes)?;
+        self.update_relation(table, |r| {
+            let Some(foreign) = r.foreign.as_mut() else {
+                return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("\"{}\" is not a foreign table", r.name)));
+            };
+            foreign.columns.insert(attnum, options);
+            Ok(())
+        })
+    }
+
     fn alter_foreign_options(
         &mut self,
         foreign: bool,
