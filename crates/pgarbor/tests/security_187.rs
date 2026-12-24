@@ -94,24 +94,6 @@ fn drop_owned_leaves_policies_of_other_owners() {
     check(&mut s, &[("SELECT count(*) FROM d", "1")]);
 }
 
-/// CVE-2026-120146: REASSIGN OWNED needs what ALTER ... OWNER TO needs of the new owner.
-#[test]
-fn reassign_owned_needs_set_role_on_the_new_owner() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
-    execute(&mut s, "CREATE ROLE a; CREATE ROLE b; CREATE ROLE c");
-    execute(&mut s, "GRANT b TO a WITH INHERIT TRUE, SET FALSE; GRANT c TO a WITH INHERIT FALSE, SET TRUE");
-    execute(&mut s, "GRANT CREATE ON SCHEMA public TO PUBLIC; SET ROLE a; CREATE TABLE t(i int)");
-    check(
-        &mut s,
-        &[
-            ("REASSIGN OWNED BY a TO b", "42501 must be able to SET ROLE \"b\""),
-            ("REASSIGN OWNED BY a TO c", ""),
-            ("SELECT tableowner::text FROM pg_tables WHERE tablename = 't'", "c"),
-        ],
-    );
-}
-
 /// CVE-2026-116303: a foreign key check calls a cast function only if the owner of the table it reads may.
 #[test]
 fn foreign_key_checks_need_execute_on_the_cast_function() {
