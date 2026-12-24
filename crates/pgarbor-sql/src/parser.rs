@@ -3323,7 +3323,9 @@ fn further_routines(toks: &[TokenWithSpan]) -> Vec<std::ops::Range<usize>> {
         return found;
     }
     let Some(on) = (1..sig.len()).find(|&k| word(k).as_deref() == Some("ON")) else { return found };
-    if !matches!(word(on + 1).as_deref(), Some("FUNCTION" | "PROCEDURE" | "ROUTINE")) {
+    // `ON routine.t` and `ON function, u` name tables: the keyword is an object kind only before a name.
+    let name_follows = sig.get(on + 2).is_some_and(|&i| matches!(toks[i].token, Token::Word(_)));
+    if !name_follows || !matches!(word(on + 1).as_deref(), Some("FUNCTION" | "PROCEDURE" | "ROUTINE")) {
         return found;
     }
     let mut depth = 0usize;
@@ -10160,6 +10162,16 @@ mod tests {
         let col = parse_one("GRANT DELETE (a) ON t TO r").err().map(|e| (e.sqlstate.code().to_string(), e.message));
         assert_eq!(col, Some(("0LP01".to_string(), "invalid privilege type DELETE for column".to_string())));
         assert!(parse_one("GRANT TEMP ON SCHEMA s TO r").is_ok());
+    }
+
+    #[test]
+    fn tables_named_like_routine_keywords_keep_every_target() {
+        // PG gram.y: `routine`, `function` and `procedure` are unreserved; before `.` or `,` they name a table.
+        assert!(parse_one("GRANT SELECT ON routine.t, public.u TO r").is_ok());
+        assert!(grant_further_routines("GRANT SELECT ON routine.t, public.u TO r").is_empty());
+        assert!(grant_further_routines("REVOKE SELECT ON function, public.u FROM r").is_empty());
+        assert!(grant_further_routines("GRANT SELECT ON procedure TO r").is_empty());
+        assert_eq!(grant_further_routines("GRANT EXECUTE ON ROUTINE routine.f(), public.g TO r").len(), 1);
     }
 
     #[test]
