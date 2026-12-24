@@ -288,14 +288,16 @@ fn verify(bytes: &[u8], encoding: i32) -> Result<usize> {
             (at, _) => Err(bad_from(at.unwrap_or(0))),
         };
     }
+    // A multibyte check reports a NUL where PostgreSQL does: at a character boundary it is the
+    // invalid byte itself, and inside a character the error starts at the character's lead byte.
+    if encoding_mb::is_multibyte(encoding) {
+        return encoding_mb::check(encoding, bytes).map_err(bad_from);
+    }
     if let Some(at) = nul {
         return Err(bad_from(at));
     }
     if encoding == SQL_ASCII || single_byte(encoding).is_some() || bytes.is_ascii() {
         return Ok(bytes.len());
-    }
-    if encoding_mb::is_multibyte(encoding) {
-        return encoding_mb::check(encoding, bytes).map_err(bad_from);
     }
     Err(multibyte_unsupported(encoding))
 }
@@ -529,6 +531,18 @@ mod tests {
     fn direct_cyrillic_mapping_is_not_the_unicode_round_trip() {
         // Through Unicode, KOI8R 0xA4 would become WIN866 0xD6; PostgreSQL maps it to 0xF3.
         assert_eq!(converted(&[0xa4], id("koi8r"), id("win866")).unwrap(), vec![0xf3]);
+    }
+
+    #[test]
+    fn a_nul_inside_a_multibyte_character_is_reported_from_its_lead_byte() {
+        // Oracle (PostgreSQL 18.6): convert('\xa100', 'EUC_KR', 'UTF8') reports 0xa1 0x00, and a
+        // NUL at a character boundary is reported alone.
+        let msg = |bytes: &[u8]| match converted(bytes, id("EUC_KR"), id("UTF8")) {
+            Ok(_) => String::from("ok"),
+            Err(e) => e.message.to_string(),
+        };
+        assert_eq!(msg(&[0xa1, 0x00]), "invalid byte sequence for encoding \"EUC_KR\": 0xa1 0x00");
+        assert_eq!(msg(&[0x41, 0x00]), "invalid byte sequence for encoding \"EUC_KR\": 0x00");
     }
 
     #[test]
