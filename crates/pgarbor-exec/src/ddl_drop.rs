@@ -174,6 +174,7 @@ fn parallel_drop(cx: &ExecContext, d: &BoundDrop) -> Result<bool> {
 
 fn drop_relations(cx: &mut ExecContext, d: &BoundDrop, behavior: DropBehavior, tag: String) -> Result<ExecResult> {
     crate::rel_locks::lock_drop_targets(cx, d.kind, &d.targets)?;
+    crate::rel_locks::lock_drop_plan(cx, d.kind, &d.targets, d.if_exists, behavior)?;
     let before = cx.se.env.clone();
     let (_, outcome) = run_ddl(cx, |ddl| ddl.drop_by_names(d.kind, &d.targets, d.if_exists, behavior))?;
     crate::rel_locks::lock_dropped(cx, before.snapshot(), &outcome.dropped)?;

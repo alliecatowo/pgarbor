@@ -9,6 +9,7 @@ mod plpgsql_raise_legacy_strings;
 mod epq_sublinks;
 mod numa_shmem_view;
 mod activity_query_id;
+mod catalog_lock_waits;
 mod currtid_relation_kinds;
 mod json_table_name_position;
 mod merge_insert_overriding;
