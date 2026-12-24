@@ -861,18 +861,23 @@ fn replace_text(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     if from.is_empty() {
         return Ok(Datum::Text(s.to_string()));
     }
-    let parts: Vec<&str> = match nondeterministic(ctx.env)? {
-        Some(c) => c.split(s, from),
-        None => s.split(from).collect(),
-    };
+    Ok(Datum::Text(match nondeterministic(ctx.env)? {
+        Some(c) => join_pieces(c.split(s, from), to)?,
+        // Gone over as they are found: a list of them can take many times the memory of the value.
+        None => join_pieces(s.split(from), to)?,
+    }))
+}
+
+/// `pieces` with `between` between them, within PostgreSQL's limit on the size of a string.
+fn join_pieces<'a>(pieces: impl IntoIterator<Item = &'a str>, between: &str) -> Result<String> {
     let mut out = String::new();
-    for (i, part) in parts.into_iter().enumerate() {
+    for (i, piece) in pieces.into_iter().enumerate() {
         if i > 0 {
-            crate::text::format::push_checked(&mut out, to)?;
+            crate::text::format::push_checked(&mut out, between)?;
         }
-        crate::text::format::push_checked(&mut out, part)?;
+        crate::text::format::push_checked(&mut out, piece)?;
     }
-    Ok(Datum::Text(out))
+    Ok(out)
 }
 
 /// PG `split_part`: field numbers are 1-based, negative counts from the end.
