@@ -115,7 +115,7 @@ fn xml_literals_and_is_document_print_as_postgres_prints_them() {
          (xml '<a/>' IS DOCUMENT) OR false AS o, xmlforest('z' AS f, NULL AS g)",
     );
     for (pretty, n, o) in [
-        (false, "(NOT 'q'::xml IS DOCUMENT)", "('<a/>'::xml IS DOCUMENT OR false)"),
+        (false, "(NOT ('q'::xml IS DOCUMENT))", "(('<a/>'::xml IS DOCUMENT) OR false)"),
         (true, "NOT 'q'::xml IS DOCUMENT", "'<a/>'::xml IS DOCUMENT OR false"),
     ] {
         let text = crate::support::rows(&mut s, &format!("SELECT pg_get_viewdef('v', {pretty})"));
