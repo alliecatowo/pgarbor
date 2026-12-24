@@ -129,10 +129,6 @@ pub(super) fn read_triggered_view(
     Ok(())
 }
 
-pub(super) fn unsupported_instead_of() -> PgError {
-    PgError::unimplemented("SQL-04", "MERGE into a view with INSTEAD OF triggers")
-}
-
 /// Called before a `kind` statement is retargeted through the views of `info`. A conditional INSTEAD rule
 /// makes a view not updatable; when other rules have to fire on the way, the views are remembered for
 /// [`bind_levels`].

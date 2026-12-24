@@ -1059,11 +1059,27 @@ pub fn rewrite_delete(b: &mut Binder, del: &mut BoundDelete) -> Result<()> {
 pub fn rewrite_merge(b: &mut Binder, m: &mut crate::ir::BoundMerge) -> Result<()> {
     use crate::ir::MergeActionKind;
     let view = view_relation(b, m.target.oid)?.clone();
-    let info = analyze_view(b, &view, None)?;
     // PG refuses a MERGE into any relation of the chain that has rules, the outer view first.
-    for level in info.levels.iter() {
+    for level in view_chain(b, &view, None)?.levels {
         super::rule_rewrite::reject_merge(b, level.view_oid)?;
     }
+    // A view underneath whose triggers carry out every change of the statement takes it, so the chain
+    // ends there.
+    let changes: Vec<DmlKind> = m
+        .whens
+        .iter()
+        .filter_map(|w| match w.action {
+            MergeActionKind::Update { .. } => Some(DmlKind::Update),
+            MergeActionKind::Insert { .. } => Some(DmlKind::Insert),
+            MergeActionKind::Delete => Some(DmlKind::Delete),
+            MergeActionKind::DoNothing => None,
+        })
+        .collect();
+    let first = changes.first().copied();
+    let saved = std::mem::replace(&mut b.merge_kinds, Some(changes));
+    let info = analyze_view(b, &view, first);
+    b.merge_kinds = saved;
+    let info = info?;
     let mut kinds: Vec<DmlKind> = Vec::new();
     let mut modified: Vec<i16> = Vec::new();
     let mut writes: Vec<(u32, Vec<i16>)> = Vec::new();
@@ -1091,10 +1107,6 @@ pub fn rewrite_merge(b: &mut Binder, m: &mut crate::ir::BoundMerge) -> Result<()
         let triggered = |k: &DmlKind| super::rule_rewrite::has_instead_of_trigger(b, level.view_oid, *k);
         if !kinds.iter().any(triggered) {
             continue;
-        }
-        if kinds.iter().all(triggered) {
-            // A view underneath the target: MERGE does not retarget onto triggers yet.
-            return Err(super::rule_rewrite::unsupported_instead_of());
         }
         return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("cannot merge into view \"{}\"", level.view_name))
             .with_detail("MERGE is not supported for views with INSTEAD OF triggers for some actions but not all.")

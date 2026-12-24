@@ -64,7 +64,13 @@ pub fn bind_merge(b: &mut Binder, m: &Merge) -> Result<BoundStatement> {
             Some(kind) if super::rule_rewrite::triggers_handle_merge(b, oid, &kinds) => {
                 super::rule_rewrite::read_triggered_view(b, oid, *kind, &mut merge.range_table, merge.target_rt)?;
             }
-            _ => super::view_dml::rewrite_merge(b, &mut merge)?,
+            first => {
+                super::view_dml::rewrite_merge(b, &mut merge)?;
+                // The rewrite may have ended at a view underneath whose triggers take the changes.
+                if let Some(kind) = first.filter(|_| merge.target.kind == RelKind::View) {
+                    super::rule_rewrite::read_triggered_view(b, merge.target.oid, *kind, &mut merge.range_table, merge.target_rt)?;
+                }
+            }
         }
     }
     apply_rls(b, &mut merge)?;
