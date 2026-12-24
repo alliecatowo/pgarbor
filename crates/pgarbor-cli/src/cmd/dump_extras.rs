@@ -533,15 +533,16 @@ pub(super) fn routine_privileges(s: &mut pgarbor::Session, blockers: &mut Vec<St
     Ok(statements)
 }
 
-/// The large objects: their contents as `lo_create` and `lo_put` (for the data), and their owner,
-/// comment and privileges (for the definitions). The contents come first in the returned pair.
-pub(super) fn large_objects(s: &mut pgarbor::Session, blockers: &mut Vec<String>) -> CliResult<(String, Vec<String>)> {
+/// The large objects: their `lo_create` (the schema, which the definitions name), their contents as `lo_put`
+/// (the data), and their owner, comment and privileges (the definitions).
+pub(super) fn large_objects(s: &mut pgarbor::Session, blockers: &mut Vec<String>) -> CliResult<(String, String, Vec<String>)> {
     let roles = role_names(s)?;
+    let mut creates = String::new();
     let mut contents = String::new();
     let mut definitions = Vec::new();
     for r in text_rows(s, "SELECT m.oid, m.lomowner FROM pg_largeobject_metadata m ORDER BY m.oid")? {
         let oid = required(&r, 0)?;
-        contents.push_str(&format!("SELECT pg_catalog.lo_create({oid});\n"));
+        creates.push_str(&format!("SELECT pg_catalog.lo_create({oid});\n"));
         if let Some(hex) = text_rows(s, &format!("SELECT encode(lo_get({oid}), 'hex')"))?.first().and_then(|row| row.first()).and_then(|v| v.as_deref()).filter(|h| !h.is_empty()) {
             contents.push_str(&format!("SELECT pg_catalog.lo_put({oid}, 0, {});\n", quote_literal(&format!("\\x{hex}"))?));
         }
@@ -559,7 +560,7 @@ pub(super) fn large_objects(s: &mut pgarbor::Session, blockers: &mut Vec<String>
             definitions.extend(acl_statements(s, &roles, &source, &object, owner, "LARGE OBJECT", "large object", blockers)?);
         }
     }
-    Ok((contents, definitions))
+    Ok((creates, contents, definitions))
 }
 
 /// What an index is told after it is made: that its table is clustered on it, and the statistics targets of its
