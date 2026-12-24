@@ -112,11 +112,30 @@ pub fn execute_with_channel(
     cx: &mut ExecContext,
     chan: &mut dyn CopyChannel,
 ) -> Result<ExecResult> {
+    prevent_in_read_only(stmt, cx)?;
     // A statement a function runs fires its triggers for itself, not for the query that called the function.
     let outer = cx.stmt.trigger_stats.take();
     let done = crate::event_trigger::around(cx, stmt, |cx| dispatch(stmt, plan, cx, chan));
     cx.stmt.trigger_stats = outer;
     done
+}
+
+/// PG `ProcessUtility` (`PreventCommandIfReadOnly`): a statement that changes the schema, ownership or privileges
+/// is refused in a read-only transaction before it locks, looks up or fires anything.
+fn prevent_in_read_only(stmt: &BoundStatement, cx: &ExecContext) -> Result<()> {
+    use BoundStatement as S;
+    match stmt {
+        S::Truncate(_) | S::CreateSchema { .. } | S::CreateTable(_) | S::CreateIndex(_) | S::CreateView(_)
+        | S::CreateSequence(_) | S::CreateEnum(_) | S::CreateDomain(_) | S::CreateComposite(_) | S::Trigger(_)
+        | S::CreateFunction(_) | S::CreateRole(_) | S::CreateDatabase(_) | S::AlterTable(_) | S::Alter(_)
+        | S::Drop(_) | S::CreateTablespace(_) | S::DropTablespace { .. } | S::DropDatabase { .. }
+        | S::Comment { .. } | S::LargeObject { .. } | S::Ext(_) | S::Grant { .. } | S::GrantRole(_)
+        | S::AlterDefaultPrivileges(_) | S::ParameterGrant(_) | S::RevokeRole { .. } | S::ReassignOwned { .. }
+        | S::DropOwned { .. } | S::RefreshMatView { .. } | S::Policy(_) | S::Rule(_) => {
+            cx.txn.check_writable(&stmt.tag())
+        }
+        _ => Ok(()),
+    }
 }
 
 fn dispatch(

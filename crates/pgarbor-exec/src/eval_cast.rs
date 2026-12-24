@@ -260,6 +260,31 @@ pub(crate) fn check_domain_input(ex: &mut Executor, ty: TypeId, value: &Datum) -
     check_value_domains(ex, ty.oid, value)
 }
 
+/// Whether a value of type `ty` is, or can hold, a value of a domain.
+pub fn holds_domain(env: &dyn TypeEnv, ty: Oid) -> bool {
+    let Some(info) = env.type_info(ty) else { return false };
+    if info.is_domain() {
+        return true;
+    }
+    if info.is_array() {
+        return holds_domain(env, info.elem);
+    }
+    if info.is_composite() {
+        return env
+            .composite_fields(ty)
+            .is_some_and(|cols| cols.iter().any(|col| !col.dropped && holds_domain(env, col.type_id.oid)));
+    }
+    pgarbor_types::range::range_subtype_of(env, ty).is_some_and(|sub| holds_domain(env, sub))
+}
+
+/// The domain constraints on a parameter value read as type `ty` (PG `exec_bind_message`, which applies
+/// them in the type's input or receive function, NULL included).
+pub fn check_param_domains(cx: &mut ExecContext, ty: TypeId, value: &Datum) -> Result<()> {
+    let mut rt = crate::runtime::Runtime::default();
+    let mut ex = Executor::new(&mut rt, cx);
+    Ok(check_domain_input(&mut ex, ty, value)?)
+}
+
 /// Checks every domain value held by `value`, of type `ty`: `ty` itself when it is a domain (its
 /// constraints, then the base type's parts), and the elements and fields of arrays and composites at
 /// any depth. PG checks these while building the value, so NULL elements and fields are checked too.
