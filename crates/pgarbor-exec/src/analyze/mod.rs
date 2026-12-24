@@ -775,10 +775,6 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<(
             *s = stats;
             (s.frozen_xid, s.freeze_limit) = frozen.map_or(kept, |f| (f.frozen_xid, f.freeze_limit));
         })?;
-        // A change of the schema, and only then under its lock.
-        if cx.se.env.snapshot().relation(oid).is_some_and(|r| r.had_subclass || r.had_index || r.had_trigger) {
-            crate::ddl_driver::run_ddl(cx, move |d| d.clear_sticky_flags(oid))?;
-        }
     }
     if let Some(toast) = toast {
         store::store(cx, toast.relation, |s| {
@@ -792,7 +788,7 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<(
         crate::utility::rebuild_after_rewrite(cx, oid)?;
         crate::utility::rewritten(cx, oid)?;
     }
-    // After the catalog: taking its lock may restart the statement, which must not have written yet.
+    // After the catalog: the rebuild of VACUUM FULL takes its lock, which may restart the statement.
     match space {
         SpaceChange::None => {}
         SpaceChange::Vacuumed(outcome, indexes, free) => {
@@ -825,6 +821,14 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<(
         if v.analyze {
             stats.analyzed(oid, live, dead, elapsed);
         }
+    }
+    // Last, so that the lock of the schema is held only until the commit. PostgreSQL never waits here; when
+    // the lock is taken, the flags stay for the next run.
+    if (v.analyze || v.process_main)
+        && cx.se.env.snapshot().has_stale_class_flags(oid)
+        && cx.txn.try_lock_ddl(false)?
+    {
+        crate::ddl_driver::run_ddl(cx, move |d| d.clear_sticky_flags(oid))?;
     }
     Ok(())
 }

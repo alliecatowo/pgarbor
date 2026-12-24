@@ -604,3 +604,17 @@ pub(crate) fn parents(rel: &Relation) -> Vec<Oid> {
     rel.inherits.iter().copied().chain(rel.partition_of.as_ref().map(|(p, _)| *p)).collect()
 }
 
+
+impl CatalogSnapshot {
+    /// Whether [`CatalogTxn::clear_sticky_flags`] would change what `pg_class` shows for `relation`: a flag
+    /// is set and nothing is left that sets it.
+    pub fn has_stale_class_flags(&self, relation: Oid) -> bool {
+        let Some(rel) = self.relation(relation) else { return false };
+        rel.had_index && self.indexes_of(relation).is_empty()
+            || rel.had_trigger && !self.has_triggers(relation)
+            || rel.had_subclass
+                && !self.data().relations.values().any(|r| {
+                    r.inherits.contains(&relation) || r.partition_of.as_ref().is_some_and(|(p, _)| *p == relation)
+                })
+    }
+}

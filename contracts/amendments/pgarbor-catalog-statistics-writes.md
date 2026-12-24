@@ -16,6 +16,13 @@ Planner statistics are written without the schema-change lock and are no change 
 - **Older files** have no `cat:stats` (stamp 0). **Older builds** read a new file correctly: they ignore the
   stamp and load the rows with the catalog, so no feature bit is needed.
 
-Differences from PostgreSQL that remain: the sizes in `pg_class` roll back with the transaction (PostgreSQL
-updates them in place); a run of autovacuum is a commit of the branch, which moves its commit number.
-VACUUM still takes the schema lock to move `datfrozenxid` or to clear a sticky flag of `pg_class`.
+**The lock of the schema.** VACUUM and ANALYZE take it only to clear a flag of `pg_class` that nothing sets any
+more, and VACUUM to move `datfrozenxid`. Both come last, and neither waits (`ExecTxn::try_lock_ddl`): when
+another transaction holds the lock or has changed the catalog since the snapshot, the next run does it.
+
+Differences from PostgreSQL that remain:
+- The sizes in `pg_class` roll back with the transaction; PostgreSQL updates them in place. Here they are fields
+  of the statistics row, which is an ordinary row. To keep them past a rollback they would need storage that is
+  written outside the transaction, with its own rules for branches, reset, history and crash, or a second commit
+  after every rollback. This amendment has neither.
+- A run of autovacuum is a commit of the branch, which moves its commit number.

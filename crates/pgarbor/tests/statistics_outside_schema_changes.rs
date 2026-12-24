@@ -142,3 +142,45 @@ fn analyze_again_of_a_column_with_nan() {
     execute(a, "VACUUM ANALYZE y");
     same(a, SIZE, "SELECT 4::int8");
 }
+
+#[test]
+fn vacuum_leaves_a_stale_flag_of_pg_class_to_a_later_run_while_the_schema_is_locked() {
+    const FLAGS: &str = "SELECT relhasindex FROM pg_class WHERE relname = 'y'";
+    let db = Database::in_memory().unwrap();
+    let mut a = session(&db, "main");
+    let mut h = session(&db, "main");
+    let (a, h) = (&mut a, &mut h);
+    execute(a, "CREATE TABLE y(a int)");
+    execute(a, "CREATE INDEX y_a ON y(a)");
+    execute(a, "DROP INDEX y_a");
+    execute(a, "SET lock_timeout = '3s'");
+    same(a, FLAGS, "SELECT true");
+    execute(h, "BEGIN");
+    execute(h, "CREATE TABLE held(i int)");
+    execute(a, "ANALYZE y");
+    execute(a, "VACUUM y");
+    execute(h, "COMMIT");
+    execute(a, "VACUUM y");
+    same(a, FLAGS, "SELECT false");
+}
+
+#[test]
+fn vacuum_leaves_datfrozenxid_to_a_later_run_while_the_schema_is_locked() {
+    const MOVED: &str = "SELECT age(datfrozenxid) < 3 FROM pg_database WHERE datname = current_database()";
+    let db = Database::in_memory().unwrap();
+    let mut a = session(&db, "main");
+    let mut h = session(&db, "main");
+    let (a, h) = (&mut a, &mut h);
+    execute(a, "CREATE TABLE y(a int)");
+    for i in 0..5 {
+        execute(a, &format!("INSERT INTO y VALUES ({i})"));
+    }
+    execute(a, "SET lock_timeout = '3s'");
+    execute(h, "BEGIN");
+    execute(h, "CREATE TABLE held(i int)");
+    execute(a, "VACUUM (FREEZE)");
+    execute(h, "ROLLBACK");
+    same(a, MOVED, "SELECT false");
+    execute(a, "VACUUM (FREEZE)");
+    same(a, MOVED, "SELECT true");
+}

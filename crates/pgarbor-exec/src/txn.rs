@@ -478,6 +478,10 @@ pub trait ExecTxn: KvWrite {
     /// snapshot, fails with [`crate::error::catalog_retry`] (the session re-snapshots and re-binds
     /// under READ COMMITTED; under REPEATABLE READ / SERIALIZABLE that is the final 40001).
     fn lock_ddl(&mut self) -> Result<()>;
+    /// [`ExecTxn::lock_ddl`] for a change that can also be left to a later run: it neither waits nor asks
+    /// for a restart. False when another transaction holds the lock or has changed the catalog since the
+    /// statement's snapshot. `shared_catalogs` takes their lock as well.
+    fn try_lock_ddl(&mut self, shared_catalogs: bool) -> Result<bool>;
     /// Make the following [`ExecTxn::lock_ddl`] calls share the lock with other parallel DDL (or not).
     /// Returns the previous setting.
     fn set_parallel_ddl(&mut self, _on: bool) -> bool {
@@ -1288,6 +1292,24 @@ impl ExecTxn for TxnKv<'_> {
         lock_catalog_version(self, &pgarbor_catalog::ddl_lock_key(), mode)
     }
 
+    fn try_lock_ddl(&mut self, shared_catalogs: bool) -> Result<bool> {
+        self.txn().check_not_failed()?;
+        // A transaction that will not write keeps nobody's schema change waiting.
+        if self.catalog_moved_on()? {
+            return Ok(false);
+        }
+        let mode = if self.txn().parallel_ddl() { LockMode::ForShare } else { LockMode::ForUpdate };
+        let key = pgarbor_catalog::ddl_lock_key();
+        if self.txn_mut().lock_key(&key, mode, WaitPolicy::SkipLocked)? != LockOutcome::Unchanged {
+            return Ok(false);
+        }
+        if !shared_catalogs {
+            return Ok(true);
+        }
+        let key = pgarbor_catalog::shared_ddl_lock_key();
+        Ok(self.txn_mut().lock_key(&key, LockMode::ForUpdate, WaitPolicy::SkipLocked)? == LockOutcome::Unchanged)
+    }
+
     fn create_database(&mut self, oid: Oid, source: DatabaseSource) -> Result<()> {
         self.txn_mut().create_database(oid, source)
     }
@@ -1444,6 +1466,9 @@ impl ExecTxn for Reader<'_> {
         Err(read_only_worker())
     }
     fn unlock_relation_session(&mut self, _relid: RelId, _mode: LockMode) -> Result<()> {
+        Err(read_only_worker())
+    }
+    fn try_lock_ddl(&mut self, _shared_catalogs: bool) -> Result<bool> {
         Err(read_only_worker())
     }
     fn lock_ddl(&mut self) -> Result<()> {

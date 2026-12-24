@@ -83,9 +83,13 @@ pub(crate) fn finish(cx: &mut ExecContext, v: &BoundVacuum) -> Result<()> {
     let before = (snap.catalog_relfrozenxid(database, oldest), snap.datfrozenxid(database, oldest));
     let catalogs = if whole { oldest_running.max(before.0) } else { before.0 };
     let all = snap.oldest_relfrozenxid(catalogs, oldest).max(before.1);
-    if (catalogs, all) == before {
+    // A database without a stored row has nothing to move.
+    if (catalogs, all) == before || !snap.data().databases.contains_key(&database) {
         return Ok(());
     }
-    crate::ddl_driver::run_ddl(cx, move |d| d.set_database_frozen_xids(database, catalogs, all))?;
+    // PostgreSQL does not wait here either: what another session keeps, the next VACUUM records.
+    if cx.txn.try_lock_ddl(true)? {
+        crate::ddl_driver::run_ddl(cx, move |d| d.set_database_frozen_xids(database, catalogs, all))?;
+    }
     Ok(())
 }
