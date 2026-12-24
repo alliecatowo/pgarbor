@@ -138,3 +138,14 @@ fn a_reload_loads_the_identity_values_of_a_partition_that_inherits_always() {
         &["SELECT tableoid::regclass::text, id, v FROM ip ORDER BY 1, 2"],
     );
 }
+
+#[test]
+fn a_reload_gives_a_serial_sequence_the_owner_and_grants_of_its_table() {
+    // PostgreSQL 18.6: the owner of an owned sequence cannot be changed alone, and changing the table's owner
+    // changes its sequences' owner too.
+    reloads_alike(
+        "CREATE ROLE ow; CREATE TABLE st(id serial, v int); ALTER TABLE st OWNER TO ow; \
+         GRANT USAGE ON SEQUENCE st_id_seq TO PUBLIC",
+        &["SELECT relname, pg_get_userbyid(relowner), relacl::text FROM pg_class WHERE relname LIKE 'st%' ORDER BY 1"],
+    );
+}
