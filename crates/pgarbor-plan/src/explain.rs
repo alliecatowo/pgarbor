@@ -1821,7 +1821,12 @@ fn node_props(
                     Some((projected.as_slice(), level))
                 }
                 NodeKind::IndexScan(IndexScan { index_only: Some(only), .. }) => {
-                    in_index = entry_columns(&node.vars, &only.columns);
+                    let read = |a: &i16| {
+                        let listed = |l: &Vec<bool>| usize::try_from(a - 1).ok().is_some_and(|i| l.get(i) == Some(&true));
+                        only.listed.as_ref().is_none_or(listed)
+                    };
+                    let columns: Vec<i16> = only.columns.iter().copied().filter(read).collect();
+                    in_index = entry_columns(&node.vars, &columns);
                     Some((in_index.as_slice(), level))
                 }
                 _ if node.vars.is_empty() => None,

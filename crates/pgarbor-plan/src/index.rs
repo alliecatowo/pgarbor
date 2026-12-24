@@ -1683,7 +1683,10 @@ pub(crate) fn index_only(st: &PlannerState, scan: &LogicalScan, idx: &Index, pre
     let read = reads.columns.iter().filter(|a| !(tested_here && reads.only_tested.contains(a)));
     let tested = tested.iter().filter(|c| c.rt_index == scan.rt_index).map(|c| &c.attnum);
     let covered = read.chain(tested).all(|a| columns.contains(a));
-    covered.then_some(IndexOnly { columns })
+    // A key that is an expression comes back only from a btree.
+    let all_returnable = idx.method == IndexMethod::Btree
+        || idx.keys.iter().all(|k| k.column.is_some_and(|c| columns.contains(&c)));
+    covered.then_some(IndexOnly { columns, all_returnable, listed: None })
 }
 
 /// Attribute number of the variable that stands for column `attnum` where an index-only scan leaves it

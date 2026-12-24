@@ -699,6 +699,11 @@ impl MethodSearch {
 pub struct IndexOnly {
     /// Table columns the entries hold, in index order: key columns, then INCLUDE columns.
     pub columns: Vec<i16>,
+    /// Every column of the index can be returned. PG lists them all then, and otherwise only those the
+    /// nodes above read (`use_physical_tlist`).
+    pub all_returnable: bool,
+    /// The table's columns the nodes above read, where that is what EXPLAIN lists.
+    pub listed: Option<Vec<bool>>,
 }
 
 impl IndexBounds {

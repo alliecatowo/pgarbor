@@ -35,6 +35,7 @@ mod view_renamed_values;
 mod merge_insert_overriding;
 mod vacuum_full_toast_only;
 mod subscription_conninfo;
+mod index_only_output;
 mod subscription_stats_reset;
 mod indeterminate_collation_hashing;
 mod infinite_series_estimate;
