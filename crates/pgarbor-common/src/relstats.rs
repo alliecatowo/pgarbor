@@ -102,6 +102,11 @@ impl StatsStore {
         }
     }
 
+    /// What is counted of a relation now.
+    pub fn relation(&self, scope: StatScope, rel: Oid) -> Option<RelStats> {
+        lock(&self.data).relations.get(&(scope, rel)).copied()
+    }
+
     /// The relations with changes that no VACUUM or ANALYZE has taken in yet, by database.
     pub fn changed_relations(&self) -> HashMap<StatScope, Vec<(Oid, RelStats)>> {
         let data = lock(&self.data);

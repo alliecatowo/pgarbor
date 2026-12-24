@@ -7,9 +7,11 @@ use pgarbor_branches::BranchRef;
 use pgarbor_catalog::model::{Persistence, RelKind};
 use pgarbor_common::relstats::{RelStats, StatScope};
 use pgarbor_common::time::Instant;
-use pgarbor_common::{Oid, Result};
+use pgarbor_common::{Oid, Result, SqlState};
+use std::sync::atomic::Ordering;
 
 use super::choose::{needs, Size, Thresholds, Work};
+use super::log::Subject;
 use super::Shared;
 use crate::bootstrap;
 use crate::database::{Database, DbInner};
@@ -17,12 +19,15 @@ use crate::guc::GucTable;
 use crate::guc_def::find_def;
 use crate::guc_value::{parse_int, parse_real};
 use crate::session::Session;
+use pgarbor_catalog::session::ActivityRow;
+use pgarbor_core::session::FIRST_PID;
 use crate::types::SessionOptions;
 
 struct Settings {
     enabled: bool,
     naptime: Duration,
     thresholds: Thresholds,
+    log_min_duration_ms: i64,
 }
 
 /// The server's settings as they are now.
@@ -38,6 +43,7 @@ fn settings(db: &Database) -> Result<Settings> {
     let number = |name: &str| int(name).map(|v| v as f64);
     Ok(Settings {
         enabled: guc.show("autovacuum")? == "on" && guc.show("track_counts")? == "on",
+        log_min_duration_ms: int("log_autovacuum_min_duration")?,
         naptime: Duration::from_secs(int("autovacuum_naptime")?.max(1) as u64),
         thresholds: Thresholds {
             vacuum_threshold: number("autovacuum_vacuum_threshold")?,
@@ -50,6 +56,22 @@ fn settings(db: &Database) -> Result<Settings> {
             freeze_max_age: int("autovacuum_freeze_max_age")?.max(0) as u64,
         },
     })
+}
+
+/// The launcher's row of `pg_stat_activity`, listed while it would start workers: it has no
+/// session, database or role.
+pub(crate) fn launcher_row(db: &Database) -> Result<Option<ActivityRow>> {
+    if !db.inner.autovacuum_runs.load(Ordering::Relaxed) || !settings(db)?.enabled {
+        return Ok(None);
+    }
+    Ok(Some(ActivityRow {
+        pid: FIRST_PID - 1,
+        backend_start: Some(db.inner.start_time_us),
+        wait_event_type: Some("Activity".into()),
+        wait_event: Some("AutovacuumMain".into()),
+        backend_type: "autovacuum launcher".into(),
+        ..ActivityRow::default()
+    }))
 }
 
 /// Wait out `autovacuum_naptime`; false when the database closes.
@@ -79,8 +101,11 @@ fn nap(shared: &Shared, db: &Weak<DbInner>) -> bool {
 pub(super) fn run(shared: &Shared, db: &Weak<DbInner>) {
     while nap(shared, db) {
         let Some(inner) = db.upgrade() else { return };
-        // What fails is left as it was and looked at again after the next nap.
-        let _ = pgarbor_common::stack::deep(|| round(shared, &Database::background(inner)));
+        // What fails is left as it was, logged, and looked at again after the next nap.
+        let db = Database::background(inner);
+        if let Err(e) = pgarbor_common::stack::deep(|| round(shared, &db)) {
+            db.server_log(&format!("ERROR:  {}\nCONTEXT:  autovacuum", e.message));
+        }
     }
 }
 
@@ -98,16 +123,25 @@ fn round(shared: &Shared, db: &Database) -> Result<()> {
         if shared.stopping() {
             break;
         }
-        // A deleted branch or a dropped database fails here or at the connection, and costs no others.
-        let _ = one_database(shared, db, &settings, &BranchRef::id(branch), database, changed);
+        // A failure costs no other database its turn. A branch deleted or a database dropped
+        // meanwhile is none.
+        if let Err(e) = one_database(shared, db, &settings, &BranchRef::id(branch), database, changed) {
+            let gone = e.sqlstate == SqlState::INVALID_CATALOG_NAME
+                || db.list_branches(false).is_ok_and(|all| all.iter().all(|b| b.id != branch.to_string()));
+            if !gone && !shared.stopping() {
+                db.server_log(&format!("ERROR:  {}\nCONTEXT:  autovacuum of database {database}", e.message));
+            }
+        }
     }
     Ok(())
 }
 
 struct Table {
+    oid: Oid,
     schema: String,
     name: String,
     work: Work,
+    log_min_duration_ms: i64,
 }
 
 fn one_database(
@@ -122,7 +156,7 @@ fn one_database(
     let (_, snapshot) = bootstrap::read_catalog_of(db, branch, database)?;
     let changed: HashMap<Oid, RelStats> = changed.into_iter().collect();
     let (next_xid, oldest) = (engine.peek_next_txn_id(), engine.oldest_xid());
-    let mut tables: Vec<(Oid, Table)> = Vec::new();
+    let mut tables: Vec<Table> = Vec::new();
     for rel in snapshot.user_relations() {
         if !matches!(rel.kind, RelKind::Table | RelKind::MatView) || rel.persistence == Persistence::Temp {
             continue;
@@ -138,15 +172,20 @@ fn one_database(
         let work = needs(&settings.thresholds, settings.enabled, &rel.options, size, &counts);
         if work.vacuum || work.analyze {
             let schema = snapshot.namespace(rel.namespace).map(|n| n.name.clone()).unwrap_or_default();
-            tables.push((rel.oid, Table { schema, name: rel.name.clone(), work }));
+            let log_min_duration_ms = rel
+                .options
+                .iter()
+                .find_map(|o| o.strip_prefix("log_autovacuum_min_duration=")?.parse().ok())
+                .unwrap_or(settings.log_min_duration_ms);
+            tables.push(Table { oid: rel.oid, schema, name: rel.name.clone(), work, log_min_duration_ms });
         }
     }
     if tables.is_empty() {
         return Ok(());
     }
-    tables.sort_unstable_by_key(|(oid, _)| *oid);
+    tables.sort_unstable_by_key(|t| t.oid);
     let Some(database_name) = snapshot.database(database).map(|d| d.name.clone()) else { return Ok(()) };
-    let mut options = SessionOptions { database: database_name, ..SessionOptions::default() };
+    let mut options = SessionOptions { database: database_name.clone(), ..SessionOptions::default() };
     for (name, value) in [
         ("statement_timeout", "0"),
         ("transaction_timeout", "0"),
@@ -156,11 +195,11 @@ fn one_database(
         options.startup_gucs.push((name.to_string(), value.to_string()));
     }
     let mut session = bootstrap::connect_autovacuum(db, branch, options)?;
-    for (_, table) in tables {
+    for table in tables {
         if shared.stopping() || session.handle.shared().interrupts.is_terminating() {
             break;
         }
-        work_on(shared, db, &mut session, &table);
+        work_on(shared, db, &mut session, &database_name, &table);
     }
     Ok(())
 }
@@ -169,7 +208,7 @@ fn quoted(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-fn work_on(shared: &Shared, db: &Database, session: &mut Session, table: &Table) {
+fn work_on(shared: &Shared, db: &Database, session: &mut Session, database: &str, table: &Table) {
     let Work { vacuum, analyze, wraparound } = table.work;
     let (schema, name) = (&table.schema, &table.name);
     let verb = match (vacuum, analyze) {
@@ -209,8 +248,18 @@ fn work_on(shared: &Shared, db: &Database, session: &mut Session, table: &Table)
     // transaction that changed the schema keeps. The worker does not queue behind it.
     let patience = if wraparound { "0" } else { "200ms" };
     let _ = session.simple_query(&format!("SET lock_timeout = '{patience}'"));
-    let _ = session.simple_query(&sql);
+    let counts = || engine.stats().relation((worker.branch, worker.database_oid), table.oid).unwrap_or_default();
+    let before = counts();
+    let result = session.simple_query(&sql);
     shared.state().running = None;
+    let full_name = format!("{database}.{schema}.{name}");
+    let subject = Subject { table: &full_name, min_duration_ms: table.log_min_duration_ms, wraparound };
+    match result {
+        Ok(outputs) => subject.done(db, before, counts(), &outputs),
+        // A close stops the worker without a word.
+        Err(e) if !shared.stopping() => subject.failed(db, vacuum, &e),
+        Err(_) => {}
+    }
     engine.locks().set_yielding(&worker, false);
     engine.stats().set_autovacuum_backend(pid, false);
 }

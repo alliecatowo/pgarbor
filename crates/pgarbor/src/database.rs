@@ -25,7 +25,7 @@
 //! * [`Database::close`]: `Engine::close` (flush sequence state); sessions fail afterwards with 57P01.
 //! Branch administration is in `branches.rs` (same type, more `impl` blocks).
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicI64;
+use std::sync::atomic::{AtomicBool, AtomicI64};
 use std::sync::{Arc, Mutex};
 
 use pgarbor_branches::{BranchRef, POSTGRES_DATABASE_OID};
@@ -59,7 +59,13 @@ pub(crate) struct DbInner {
     pub(crate) conf_load_time_us: AtomicI64,
     /// The server settings in force.
     pub(crate) server: ServerSettings,
+    /// Whether the autovacuum thread was started.
+    pub(crate) autovacuum_runs: AtomicBool,
+    /// See [`Database::on_server_log`].
+    log_sink: Mutex<Option<ServerLog>>,
 }
+
+type ServerLog = Box<dyn Fn(&str) + Send + Sync>;
 
 /// Called after a branch was renamed; returns whether to stay registered.
 pub(crate) type BranchRenameHook = Box<dyn Fn() -> bool + Send + Sync>;
@@ -99,6 +105,8 @@ impl Database {
                 rebuilt_keys: Mutex::default(),
                 conf_load_time_us: AtomicI64::new(now_us - PG_EPOCH_OFFSET_US),
                 server: ServerSettings::default(),
+                autovacuum_runs: AtomicBool::new(false),
+                log_sink: Mutex::default(),
             }),
             autovacuum: Some(Arc::default()),
         }
@@ -107,6 +115,23 @@ impl Database {
     /// The handle of the autovacuum thread.
     pub(crate) fn background(inner: Arc<DbInner>) -> Database {
         Database { inner, autovacuum: None }
+    }
+
+    /// Receive what the server logs, a message at a time (`LOG:  ...`, `ERROR:  ...`), in place of
+    /// standard error. The function must not use the database.
+    pub fn on_server_log(&self, sink: impl Fn(&str) + Send + Sync + 'static) {
+        *self.inner.log_sink.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(sink));
+    }
+
+    pub(crate) fn server_log(&self, message: &str) {
+        match self.inner.log_sink.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            Some(sink) => sink(message),
+            // A closed standard error loses the message, no more.
+            None => {
+                use std::io::Write as _;
+                let _ = writeln!(std::io::stderr(), "{message}");
+            }
+        }
     }
 
     /// The core engine (advanced use: wire server, tooling).

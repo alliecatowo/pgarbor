@@ -6,13 +6,16 @@
 //!
 //! The browser build has no threads and runs no autovacuum.
 mod choose;
+mod log;
 mod round;
 
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use pgarbor_core::session::SessionShared;
 
 use crate::database::Database;
+pub(crate) use round::launcher_row;
 
 /// What the thread and the database tell each other.
 #[derive(Default)]
@@ -65,6 +68,7 @@ impl Autovacuum {
             .name("pgarbor-autovacuum".into())
             .spawn(move || round::run(&shared, &inner))
             .ok();
+        db.inner.autovacuum_runs.store(thread.is_some(), Ordering::Relaxed);
     }
 
     pub(crate) fn reloaded(&self) {

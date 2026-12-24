@@ -1,4 +1,5 @@
 //! Background autovacuum and autoanalyze: what runs, what gives way, and what no vacuum may take.
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::support::*;
@@ -130,4 +131,105 @@ fn a_worker_does_not_queue_behind_an_open_schema_change() {
     execute(&mut s, "ALTER TABLE t ADD COLUMN b int");
     execute(&mut s, "COMMIT");
     wait_for(&mut s, "SELECT autoanalyze_count FROM pg_stat_user_tables WHERE relname = 't'");
+}
+
+/// A database that keeps what the server logs.
+fn logged() -> (Database, Arc<Mutex<Vec<String>>>) {
+    let db = open();
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&lines);
+    db.on_server_log(move |line| sink.lock().unwrap().push(line.to_string()));
+    (db, lines)
+}
+
+fn wait_for_lines(lines: &Mutex<Vec<String>>, part: &str, at_least: usize) {
+    let start = Instant::now();
+    while lines.lock().unwrap().iter().filter(|l| l.contains(part)).count() < at_least {
+        assert!(start.elapsed() < Duration::from_secs(30), "no {part:?} in {:?}", lines.lock().unwrap());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn what_autovacuum_did_is_logged_as_the_tables_min_duration_says() {
+    let (db, lines) = logged();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE quiet (a int) WITH (log_autovacuum_min_duration = -1)");
+    execute(&mut s, "CREATE TABLE t (a int) WITH (log_autovacuum_min_duration = 0)");
+    execute(&mut s, "INSERT INTO quiet SELECT generate_series(1, 2000)");
+    execute(&mut s, "INSERT INTO t SELECT generate_series(1, 2000)");
+    wait_for_lines(&lines, "automatic vacuum of table \"postgres.public.t\"", 1);
+    wait_for_lines(&lines, "automatic analyze of table \"postgres.public.t\"", 1);
+    wait_for(&mut s, "SELECT autoanalyze_count FROM pg_stat_user_tables WHERE relname = 'quiet'");
+    assert!(!lines.lock().unwrap().iter().any(|l| l.contains("quiet")));
+}
+
+#[test]
+fn a_table_that_autovacuum_fails_on_is_logged_each_time() {
+    let (db, lines) = logged();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE gate (x int)");
+    execute(
+        &mut s,
+        "CREATE FUNCTION public.checked(a int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS \
+         $$ BEGIN IF EXISTS (SELECT FROM public.gate) THEN RAISE 'the gate is shut'; END IF; RETURN a; END $$",
+    );
+    execute(&mut s, "CREATE TABLE t (a int)");
+    execute(&mut s, "CREATE INDEX ON t (public.checked(a))");
+    execute(&mut s, "BEGIN");
+    execute(&mut s, "INSERT INTO t SELECT generate_series(1, 2000)");
+    execute(&mut s, "INSERT INTO gate VALUES (1)");
+    execute(&mut s, "COMMIT");
+    wait_for_lines(&lines, "ERROR:  the gate is shut", 2);
+    wait_for_lines(&lines, "of table \"postgres.public.t\"", 2);
+}
+
+#[test]
+fn a_deleted_branch_and_a_dropped_database_are_no_errors() {
+    let (db, lines) = logged();
+    let mut s = session(&db, "main");
+    db.create_branch("side", "main").unwrap();
+    let mut side = session(&db, "side");
+    execute(&mut side, "CREATE TABLE t (a int)");
+    execute(&mut side, "INSERT INTO t SELECT generate_series(1, 2000)");
+    drop(side);
+    db.delete_branch("side", false).unwrap();
+    execute(&mut s, "CREATE DATABASE other");
+    let options = SessionOptions { database: "other".into(), ..SessionOptions::default() };
+    let mut there = db.session("main", options).unwrap();
+    execute(&mut there, "CREATE TABLE t (a int)");
+    execute(&mut there, "INSERT INTO t SELECT generate_series(1, 2000)");
+    drop(there);
+    execute(&mut s, "DROP DATABASE other");
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(*lines.lock().unwrap(), Vec::<String>::new());
+}
+
+#[test]
+fn the_launcher_is_listed_while_autovacuum_is_on() {
+    let row = "SELECT concat_ws('|', datname, usename, state, wait_event_type, wait_event, query) \
+               FROM pg_stat_activity WHERE backend_type = 'autovacuum launcher'";
+    let db = open();
+    let mut s = session(&db, "main");
+    assert_eq!(rows(&mut s, row), vec![vec![Datum::text("Activity|AutovacuumMain|")]]);
+    execute(&mut s, "ALTER SYSTEM SET autovacuum = off");
+    execute(&mut s, "SELECT pg_reload_conf()");
+    assert!(rows(&mut s, row).is_empty());
+}
+
+/// Vacuumed rows leave room that the next rows take, as the pages record it.
+#[test]
+fn rows_inserted_after_an_autovacuum_take_the_room_it_freed() {
+    let db = open();
+    let mut s = session(&db, "main");
+    let size = "SELECT pg_relation_size('t')";
+    execute(&mut s, "CREATE TABLE t (a int, b text)");
+    execute(&mut s, "INSERT INTO t SELECT i, repeat('x', 100) FROM generate_series(1, 4000) i");
+    wait_for(&mut s, VACUUMED);
+    let full = count(&mut s, size);
+    let vacuums = count(&mut s, VACUUMED);
+    execute(&mut s, "DELETE FROM t WHERE a % 2 = 0");
+    wait_for(&mut s, &format!("{VACUUMED} AND autovacuum_count > {vacuums}"));
+    execute(&mut s, "INSERT INTO t SELECT i, repeat('x', 100) FROM generate_series(1, 1900) i");
+    assert_eq!(count(&mut s, size), full);
 }

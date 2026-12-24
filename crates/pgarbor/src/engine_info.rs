@@ -256,7 +256,9 @@ impl EngineServices for SessionServices<'_> {
     fn activity(&self) -> Result<Vec<ActivityRow>> {
         let engine: &Engine = self.db.engine();
         let rows = diag::activity_rows(engine, Some(self.shared.branch))?;
-        Ok(rows.into_iter().map(activity_from_diag).collect())
+        let mut rows: Vec<ActivityRow> = rows.into_iter().map(activity_from_diag).collect();
+        rows.extend(crate::autovacuum::launcher_row(self.db)?);
+        Ok(rows)
     }
     fn copy_progress(&self) -> Result<Vec<CopyProgressRow>> {
         let engine: &Engine = self.db.engine();
