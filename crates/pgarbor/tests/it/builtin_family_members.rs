@@ -82,3 +82,42 @@ fn built_in_members_cannot_be_dropped() {
         )
     );
 }
+
+/// A second name for `int8` whose equality with `int8` a user added to `integer_ops`, with `int8`'s own comparison.
+const ALIAS: &str = "
+    CREATE TYPE int8alias1;
+    CREATE FUNCTION int8alias1in(cstring) RETURNS int8alias1 STRICT IMMUTABLE LANGUAGE internal AS 'int8in';
+    CREATE FUNCTION int8alias1out(int8alias1) RETURNS cstring STRICT IMMUTABLE LANGUAGE internal AS 'int8out';
+    CREATE TYPE int8alias1 (input = int8alias1in, output = int8alias1out, like = int8);
+    CREATE CAST (int8 AS int8alias1) WITHOUT FUNCTION;
+    CREATE CAST (int8alias1 AS int8) WITHOUT FUNCTION;
+    CREATE FUNCTION int8alias1eq(int8, int8alias1) RETURNS bool STRICT IMMUTABLE LANGUAGE internal AS 'int8eq';
+    CREATE OPERATOR = (procedure = int8alias1eq, leftarg = int8, rightarg = int8alias1, restrict = eqsel, join = eqjoinsel, merges);
+    ALTER OPERATOR FAMILY integer_ops USING btree ADD OPERATOR 3 = (int8, int8alias1);
+    CREATE FUNCTION int8alias1cmp(int8, int8alias1) RETURNS int STRICT IMMUTABLE LANGUAGE internal AS 'btint8cmp';
+    ALTER OPERATOR FAMILY integer_ops USING btree ADD FUNCTION 1 int8alias1cmp(int8, int8alias1);
+    CREATE TABLE ec0 (ff int8 PRIMARY KEY, f1 int8);
+    INSERT INTO ec0 VALUES (42, 42), (43, 42), (7, 7);
+    SET enable_seqscan = off";
+
+#[test]
+fn added_equality_derives_and_searches_the_index() {
+    let db = Database::in_memory().expect("create");
+    let mut s = crate::support::session(&db, "main");
+    execute(&mut s, ALIAS);
+    let lines = |s: &mut pgarbor::Session, sql: &str| -> Vec<String> {
+        rows(s, sql).into_iter().map(|r| format!("{:?}", r[0])).collect()
+    };
+    let text = |line: &str| format!("{:?}", pgarbor_types::Datum::Text(line.into()));
+    let plan = lines(&mut s, "EXPLAIN (COSTS OFF) SELECT * FROM ec0 WHERE ff = f1 AND f1 = '42'::int8alias1");
+    assert_eq!(
+        plan,
+        [
+            text("Index Scan using ec0_pkey on ec0"),
+            text("  Index Cond: (ff = '42'::int8alias1)"),
+            text("  Filter: (f1 = '42'::int8alias1)"),
+        ]
+    );
+    assert_eq!(rows(&mut s, "SELECT * FROM ec0 WHERE ff = f1 AND f1 = '42'::int8alias1").len(), 1);
+    assert_eq!(rows(&mut s, "SELECT * FROM ec0 WHERE ff = '43'::int8alias1").len(), 1);
+}
