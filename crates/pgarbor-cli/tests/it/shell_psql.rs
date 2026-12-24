@@ -281,6 +281,18 @@ fn a_failed_connect_in_a_saved_query_ends_the_script_that_ran_it() {
 }
 
 #[test]
+fn a_failed_connect_given_to_c_exits_one() {
+    let c = Cli::new();
+    c.init();
+    let script = c.dir.path().join("s.sql");
+    std::fs::write(&script, "\\c no_such_branch\n").unwrap();
+    for command in ["\\c no_such_branch".to_owned(), format!("\\i {}", path(&script))] {
+        let out = c.run(&["shell", path(&c.db), "-c", &command]);
+        assert_eq!(out.status.code(), Some(1), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+}
+
+#[test]
 fn a_failed_connect_inside_an_open_if_keeps_its_exit_status() {
     let (code, _, err) = shell("\\if true\n\\c no_such_branch\n\\endif\n");
     assert_eq!(code, 2, "{err}");

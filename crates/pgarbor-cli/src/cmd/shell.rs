@@ -147,9 +147,6 @@ fn run_command(ctx: &mut Ctx, session: &mut Session, text: &str, branch: &str) -
             e.render(ctx);
             return e.exit;
         }
-        if settings.connect_failed {
-            return script_exit(Flow::Abort, &settings);
-        }
     } else {
         let item = ScriptItem { kind: ItemKind::Statement, text: text.to_string(), line: 1, index: 1 };
         if let Err(e) = run_statement(ctx, session, &mut settings, &item, text) {
@@ -157,7 +154,8 @@ fn run_command(ctx: &mut Ctx, session: &mut Session, text: &str, branch: &str) -
             return e.exit;
         }
     }
-    if ctx.failed { Exit::FAILURE } else { Exit::OK }
+    // As in psql, `-c` exits 1 when its command fails, also when a `\c` in an included file did.
+    if ctx.failed || settings.connect_failed { Exit::FAILURE } else { Exit::OK }
 }
 
 /// psql's `ON_ERROR_STOP`: off unless set to something other than a false value.
