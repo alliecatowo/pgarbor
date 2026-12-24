@@ -41,7 +41,7 @@ fn passing(ex: &mut Executor, list: &[(String, BoundExpr)], row: &[Datum]) -> Re
             Datum::Jsonb(j) => Item::owned(j.clone()),
             Datum::Json(s) => Item::owned(parse::parse_jsonb_in(ex.cx.se.io_ctx().env.database_text().encoding, ex.cx.se.io.max_stack_depth_kb, s)?),
             Datum::Text(s) => Item::owned(Jsonb::String(s.clone())),
-            other => match Dt::from_datum(other, &zone)? {
+            other => match Dt::from_datum(other)? {
                 Some(dt) => Item::Datetime(dt),
                 None => {
                     let number = match other {
