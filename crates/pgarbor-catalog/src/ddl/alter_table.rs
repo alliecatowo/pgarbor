@@ -342,16 +342,21 @@ impl<'a> CatalogTxn<'a> {
     /// built for the present columns (18.7 `check_composite_type_dependency`).
     fn row_type_refusal(&mut self, composite: &Relation) -> Result<Option<PgError>> {
         let (name, is_type) = (&composite.name, composite.kind == RelKind::CompositeType);
+        // 18.7 `find_composite_type_dependencies` names the kind of a foreign table.
+        let table = match composite.kind {
+            RelKind::ForeignTable => "foreign table",
+            _ => "table",
+        };
         if let Some(column) = self.row_type_use(composite)? {
             return Ok(Some(match is_type {
                 true => errors::cannot_alter_type_column_uses_it(name, &column),
-                false => errors::cannot_alter_table_column_uses_row_type(name, &column),
+                false => errors::cannot_alter_table_column_uses_row_type(table, name, &column),
             }));
         }
         let Some(object) = self.row_type_expression_use(composite)? else { return Ok(None) };
         let message = match is_type {
             true => format!("cannot alter type \"{name}\" because {object} uses it"),
-            false => format!("cannot alter table \"{name}\" because {object} uses its row type"),
+            false => format!("cannot alter {table} \"{name}\" because {object} uses its row type"),
         };
         Ok(Some(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, message)))
     }

@@ -366,17 +366,6 @@ fn comment_address(b: &mut Binder, o: &ObjectRef) -> Result<ObjectAddress> {
     }
 }
 
-/// The error of `COMMENT ON FOREIGN TABLE`: PGArbor cannot create foreign tables, so the name is
-/// either missing (42P01) or another kind of relation (42809).
-fn comment_foreign_table(b: &mut Binder, name: &ObjectName) -> Result<PgError> {
-    let q = qname(b, name)?;
-    let env = b.env;
-    Ok(match env.lookup_class(q.schema.as_deref(), &q.name)? {
-        Some(_) => PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("\"{}\" is not a foreign table", q.name)),
-        None => super::ddl_drop::drop_comment_position(env.missing_relation(q.schema.as_deref(), &q.name)),
-    })
-}
-
 fn alter_extension_member_ref(b: &mut Binder, o: &ObjectRef) -> Result<ExtObjRef> {
     if let Some(r) = ext_obj_ref(b, o)? {
         return Ok(r);
@@ -1048,7 +1037,7 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
             };
             let resolved = match object {
                 ObjectRef::Relation { keyword, name } if keyword == "FOREIGN TABLE" => {
-                    return Err(comment_foreign_table(b, name)?);
+                    return super::ddl_drop::comment_foreign_table(b, name, text);
                 }
                 ObjectRef::Policy { .. } => Some(ExtObjRef::Address(comment_address(b, object)?)),
                 ObjectRef::Named { name, .. } => {

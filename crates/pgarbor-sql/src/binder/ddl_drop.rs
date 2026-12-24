@@ -415,6 +415,14 @@ enum RelWant {
     ForeignTable,
 }
 
+/// COMMENT ON FOREIGN TABLE, which the parser keeps as an object reference.
+pub(super) fn comment_foreign_table(b: &mut Binder, name: &ObjectName, text: Option<String>) -> Result<BoundStatement> {
+    Ok(match comment_relation(b, name, RelWant::ForeignTable, false).map_err(drop_comment_position)? {
+        Resolved::Addr(addr) => BoundStatement::Comment { addr, text },
+        Resolved::Skip(n) => BoundStatement::Noop { tag: "COMMENT".to_string(), notices: vec![n] },
+    })
+}
+
 /// COMMENT ON TABLE / VIEW / MATERIALIZED VIEW / INDEX / SEQUENCE (PG `get_object_address_relobject`:
 /// `"t" is not a table` for a kind mismatch).
 fn comment_relation(b: &mut Binder, name: &ObjectName, want: RelWant, if_exists: bool) -> Result<Resolved> {

@@ -940,8 +940,8 @@ pub fn cannot_alter_type_column_uses_it(type_name: &str, column: &str) -> PgErro
 
 /// 0A000 `cannot alter table "t" because column "u.c" uses its row type` (ALTER TABLE on `t` whose
 /// row type a table column uses; `column` is `table.column`).
-pub fn cannot_alter_table_column_uses_row_type(table_name: &str, column: &str) -> PgError {
-    PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("cannot alter table \"{table_name}\" because column \"{column}\" uses its row type"))
+pub fn cannot_alter_table_column_uses_row_type(kind: &str, table_name: &str, column: &str) -> PgError {
+    PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("cannot alter {kind} \"{table_name}\" because column \"{column}\" uses its row type"))
 }
 
 #[cfg(test)]
