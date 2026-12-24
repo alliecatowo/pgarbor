@@ -42,7 +42,7 @@ pub(crate) fn hash_mem(cx: &ExecContext) -> usize {
 /// A memory setting as SHOW prints it.
 pub(crate) fn bytes(shown: &str) -> Option<usize> {
     let digits = shown.trim_end_matches(|c: char| c.is_ascii_alphabetic());
-    let unit = match &shown[digits.len()..] {
+    let unit: u64 = match &shown[digits.len()..] {
         "B" => 1,
         "" | "kB" => 1 << 10,
         "MB" => 1 << 20,
@@ -50,7 +50,7 @@ pub(crate) fn bytes(shown: &str) -> Option<usize> {
         "TB" => 1 << 40,
         _ => return None,
     };
-    digits.parse::<usize>().ok()?.checked_mul(unit)
+    usize::try_from(digits.parse::<u64>().ok()?.checked_mul(unit)?).ok()
 }
 
 /// The first block of a memory context, and the one after it.
