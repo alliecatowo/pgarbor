@@ -66,6 +66,16 @@ fn entry_key(idx: &IndexDesc, rowid: u64) -> Vec<u8> {
     [&index_prefix(idx.oid)[..], &rowid.to_be_bytes()].concat()
 }
 
+/// The key of the entry of row `rowid`, as [`entry`] would make it, if the index holds one for `row`. Unlike
+/// [`entry`] this builds no value, so an oversized row, which no write stores, does not fail here.
+pub(super) fn entry_keys(ex: &mut Executor, idx: &IndexDesc, rowid: u64, row: &[Datum]) -> Result<Vec<Vec<u8>>> {
+    if index_key::row_in_index(ex, idx, row)? {
+        Ok(vec![entry_key(idx, rowid)])
+    } else {
+        Ok(Vec::new())
+    }
+}
+
 pub(crate) fn decode(value: &[u8]) -> Result<Entry> {
     let (rowid, keys) = value
         .split_at_checked(8)

@@ -611,13 +611,17 @@ fn analyze_query(
 ) -> Result<BoundCte> {
     let aliases = column_aliases(b, cte);
     let clauses = cte_search::Clauses::of(cte)?;
-    if let Some(c) = &clauses {
-        if !recursive_with || !matches!(cte.query.body.as_ref(), SetExpr::SetOperation { op: SetOperator::Union, .. }) {
+    if let (Some(c), true) = (&clauses, recursive_with) {
+        if !matches!(cte.query.body.as_ref(), SetExpr::SetOperation { op: SetOperator::Union, .. }) {
             return Err(err_at(SqlState::SYNTAX_ERROR, "WITH query is not recursive".to_string(), c.position()));
         }
     }
     if !recursive_with {
+        // PG analyzes the body first: a self reference that is not recursive is 42P01 before the clause is refused.
         let mut bq = select::bind_subselect(b, &cte.query, &[])?;
+        if let Some(c) = &clauses {
+            return Err(err_at(SqlState::SYNTAX_ERROR, "WITH query is not recursive".to_string(), c.position()));
+        }
         apply_aliases(&mut bq.output, &aliases, name, def_pos)?;
         return finish_query(b, i, name, bq, false, materialized);
     }

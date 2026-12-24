@@ -1449,7 +1449,7 @@ mod tests {
         };
         let idx = IndexDesc {
             valid: true,
-            stale: false,
+            stale: None,
             exclusion: Vec::new(),
             without_overlaps: false,
             oid: 4000,

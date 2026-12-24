@@ -21,7 +21,7 @@ pub mod operators;
 mod pgarbor_procs;
 pub mod proc_costs;
 pub mod sql_bodies;
-mod procs;
+pub mod procs;
 pub mod types;
 
 pub use aggregates::AGGREGATES;

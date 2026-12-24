@@ -72,7 +72,7 @@ pub fn settings_for(args: &ShellArgs, quiet: bool) -> CliResult<ShellSettings> {
     for item in &args.variables {
         // `-v NAME` without a value unsets the variable, as psql does.
         match item.split_once('=') {
-            Some((name, value)) => settings.variables.insert(name.to_string(), value.to_string()),
+            Some((name, value)) => settings.variables.insert(name.to_string(), crate::pset::bool_substitute(name, value.to_string())),
             None => settings.variables.remove(item.as_str()),
         };
     }

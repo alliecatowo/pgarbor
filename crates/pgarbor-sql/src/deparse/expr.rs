@@ -81,6 +81,9 @@ use crate::ir::{DistinctSpec, QueryBody, RangeKind, WindowFunc,
 };
 use super::query::deparse_query_inline;
 
+/// `pg_collation_for(any)`, the call `COLLATION FOR (expr)` becomes (`binder::expr_misc::PG_COLLATION_FOR`).
+const PG_COLLATION_FOR: Oid = 3162;
+
 /// Deparse one expression (module docs).
 pub fn deparse_expr(ctx: &DeparseCtx, e: &BoundExpr) -> Result<String> {
     let mut out = String::new();
@@ -377,6 +380,12 @@ fn expr_list(ctx: &DeparseCtx, args: &[BoundExpr], out: &mut String) -> Result<(
 }
 
 /// The fields of a `ROW(..)`.
+/// The name to print for `e` when it is the whole row of an aliased join.
+fn join_row_name(ctx: &DeparseCtx, e: Option<&BoundExpr>) -> Option<String> {
+    let ExprKind::Row(row) = &e?.kind else { return None };
+    ctx.namer.join_refname(row.join_alias.as_deref()?)
+}
+
 fn row_fields(ctx: &DeparseCtx, fields: &[BoundExpr], out: &mut String) -> Result<()> {
     for (i, field) in fields.iter().enumerate() {
         if i > 0 {
@@ -653,7 +662,15 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
             own_paren(ctx, ')', out);
             Ok(())
         }
-        ExprKind::Case(c) => case_expr(ctx, e, c, out),
+        ExprKind::Case(c) => match join_row_name(ctx, c.default.as_deref()) {
+            // The NULL test around the row of an outer join is what `alias.*` means.
+            Some(name) if c.arg.is_none() => {
+                out.push_str(&name);
+                out.push_str(".*");
+                Ok(())
+            }
+            _ => case_expr(ctx, e, c, out),
+        },
         ExprKind::CaseTestValue => Err(PgError::internal("CaseTestValue outside a simple CASE")),
         ExprKind::Coalesce(args) => {
             out.push_str("COALESCE(");
@@ -714,6 +731,11 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
             Ok(())
         }
         ExprKind::Row(r) => {
+            if let Some(name) = join_row_name(ctx, Some(e)) {
+                out.push_str(&name);
+                out.push_str(".*");
+                return Ok(());
+            }
             out.push_str("ROW(");
             // The fields of a row of a named type are those of its attributes: a dropped one is not
             // written, and one that the type gained since is a bare NULL (PG `get_rule_expr`).
@@ -888,6 +910,13 @@ fn func_call(ctx: &DeparseCtx, f: &FuncCallExpr, ty: TypeId, out: &mut String) -
     }
     if f.is_cast_call && f.args.len() == 1 {
         return coercion(ctx, &f.args[0], ty, false, out);
+    }
+    // PG `COERCE_SQL_SYNTAX` `COLLATION FOR (expr)`: the call `pg_collation_for(expr)` (oid 3162).
+    if f.func == PG_COLLATION_FOR && f.args.len() == 1 {
+        out.push_str("COLLATION FOR (");
+        expr(ctx, &f.args[0], out)?;
+        out.push(')');
+        return Ok(());
     }
     if f.func == 6311 && f.args.is_empty() {
         out.push_str("SYSTEM_USER");

@@ -33,7 +33,9 @@ pub(super) fn dependent_keys(st: &PlannerState, a: &LogicalAggregate) -> Vec<usi
         if st.is_inherit_scan(a.input.level, rt) && relation.kind != RelKind::PartitionedTable {
             continue;
         }
-        let not_null = |n: i16| relation.columns.iter().any(|c| c.attnum == n && c.not_null);
+        let not_null = |n: i16| {
+            relation.columns.iter().any(|c| c.attnum == n && c.not_null) && snapshot.not_null_proven(table.oid, n)
+        };
         let grouped = |n: i16| of_table().any(|c| c.2 == n);
         let determines = snapshot
             .indexes_of(table.oid)

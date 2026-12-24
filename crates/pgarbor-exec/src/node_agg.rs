@@ -618,6 +618,33 @@ fn builtin_equivalent(cx: &ExecContext, agg: Oid) -> Result<Option<Oid>> {
     Ok(Some(found.oid))
 }
 
+impl AggCallRt {
+    /// Whether a sort key of this call has an operator of its own (`ORDER BY x USING <op>`).
+    fn sorts_by_operator(&self) -> bool {
+        self.sort_keys.iter().any(|k| k.using_op.is_some())
+    }
+}
+
+/// The rows of a sorted DISTINCT aggregate without the repeats: a row repeats the one before it when every
+/// sort key compares equal and the arguments are equal under the DISTINCT columns (PG `process_ordered_aggregate_multi`
+/// compares the sorted rows with the equality operator of each sort key).
+fn drop_repeats(ex: &mut Executor, c: &AggCallRt, sorted: Vec<(Vec<Datum>, Vec<Datum>)>) -> Result<Vec<(Vec<Datum>, Vec<Datum>)>> {
+    let mut kept: Vec<(Vec<Datum>, Vec<Datum>)> = Vec::with_capacity(sorted.len());
+    for item in sorted {
+        let repeat = match kept.last() {
+            Some(prev) => {
+                crate::sortutil::compare_keys(ex, &c.sort_keys, &prev.0, &item.0)? == std::cmp::Ordering::Equal
+                    && encode_key_vec(&ex.se().env, &c.distinct_cols, &prev.1)? == encode_key_vec(&ex.se().env, &c.distinct_cols, &item.1)?
+            }
+            None => false,
+        };
+        if !repeat {
+            kept.push(item);
+        }
+    }
+    Ok(kept)
+}
+
 /// Static information of one aggregate call.
 fn build_call(c: &AggCall) -> AggCallRt {
     let mut order_exprs: Vec<KeySource> = c
@@ -809,7 +836,9 @@ fn feed_row(
             }
         }
         let args: Vec<Datum> = if c.call.star { Vec::new() } else { eval_exprs(ex, &c.call.args, row)? };
-        if c.call.distinct {
+        // A sort key with its own operator can tell apart values that `=` does not (`USING *<` against `<`), so
+        // the repeats of such a call are found after the sort (`drop_repeats`), not as the rows come.
+        if c.call.distinct && !c.sorts_by_operator() {
             let key = encode_key_vec(&ex.se().env, &c.distinct_cols, &args)?;
             if !inst.seen.insert(key) {
                 continue;
@@ -845,6 +874,9 @@ fn finish_instance(ex: &mut Executor, c: &AggCallRt, inst: &mut AggInstance) -> 
         let items = std::mem::take(&mut inst.buf);
         let mut sorted = items;
         sort_pairs(ex, &c.sort_keys, &mut sorted)?;
+        if c.call.distinct && c.sorts_by_operator() {
+            sorted = drop_repeats(ex, c, sorted)?;
+        }
         for (_, args) in sorted.iter() {
             inst.transition(ex, c, args)?;
         }

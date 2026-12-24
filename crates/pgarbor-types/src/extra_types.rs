@@ -210,13 +210,7 @@ pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
             }
             Ok(Datum::TsVector(Box::new(vector)))
         }
-        "tsqueryrecv" => {
-            // No nodes at all has no root operand, which PostgreSQL's operand search refuses.
-            if pg_io::fixed::<4>(buf.get(..4).unwrap_or(buf))? == [0; 4] {
-                return Err(PgError::internal("malformed tsquery: operand not found"));
-            }
-            TsQuery::recv(buf).map(|q| Datum::TsQuery(Box::new(q))).ok_or_else(|| pg_io::invalid_binary(""))
-        }
+        "tsqueryrecv" => TsQuery::recv(buf).map(|q| Datum::TsQuery(Box::new(q))),
         "point_recv" | "line_recv" | "lseg_recv" | "box_recv" | "path_recv" | "poly_recv" | "circle_recv" => {
             geometry::recv(ty, buf)
         }

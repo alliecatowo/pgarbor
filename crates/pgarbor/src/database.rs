@@ -51,6 +51,8 @@ pub(crate) struct DbInner {
     pub(crate) start_time_us: i64,
     /// See [`Database::on_branch_renamed`].
     pub(crate) rename_hooks: Mutex<Vec<BranchRenameHook>>,
+    /// The (branch, database) pairs whose indexes of an older build this process has seen to.
+    pub(crate) rebuilt_keys: Mutex<crate::rebuild_keys::Seen>,
     /// When the configuration was last loaded, same unit (`pg_conf_load_time()`).
     pub(crate) conf_load_time_us: AtomicI64,
 }
@@ -87,6 +89,7 @@ impl Database {
                 path,
                 start_time_us: now_us - PG_EPOCH_OFFSET_US,
                 rename_hooks: Mutex::new(Vec::new()),
+                rebuilt_keys: Mutex::default(),
                 conf_load_time_us: AtomicI64::new(now_us - PG_EPOCH_OFFSET_US),
             }),
         }

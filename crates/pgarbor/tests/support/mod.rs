@@ -2,6 +2,19 @@
 use pgarbor::{Database, Session, SessionOptions, StatementResult};
 use pgarbor_types::Datum;
 
+/// Polls until some session waits for a lock. False after 20 s, so the caller can still end the other sessions.
+/// Unlike a fixed sleep, this does not depend on how fast the waiter starts on a loaded machine.
+pub fn until_someone_waits(watcher: &mut Session) -> bool {
+    let start = std::time::Instant::now();
+    while rows(watcher, "SELECT count(*) FROM pg_locks WHERE NOT granted") == [[Datum::Int8(0)]] {
+        if start.elapsed() >= std::time::Duration::from_secs(20) {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    true
+}
+
 pub fn session(db: &Database, branch: &str) -> Session {
     db.session(branch, SessionOptions::default()).expect("connect SQL session")
 }

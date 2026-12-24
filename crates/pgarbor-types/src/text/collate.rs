@@ -336,6 +336,9 @@ impl TypeEnv for CollatedEnv<'_> {
     fn collation_ctype(&self, oid: Oid) -> super::locale::Ctype {
         self.env.collation_ctype(oid)
     }
+    fn collation_name(&self, oid: Oid) -> Option<String> {
+        self.env.collation_name(oid)
+    }
     fn record_shapes(&self) -> &crate::anon_record::RecordShapes {
         self.env.record_shapes()
     }

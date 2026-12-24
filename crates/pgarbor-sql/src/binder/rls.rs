@@ -177,7 +177,7 @@ fn compute_virtual_columns(b: &mut Binder, rel: &Relation, e: &mut BoundExpr) ->
         if c.attnum == 0 {
             let args = (0..rel.columns.len()).map(|slot| read(slot, depth)).collect::<Result<Vec<_>>>()?;
             let names = rel.columns.iter().map(|c| c.name.clone()).collect();
-            *e = BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false })), e.ty);
+            *e = BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false, join_alias: None })), e.ty);
             return Ok(true);
         }
         let slot = c.attnum as usize - 1;
