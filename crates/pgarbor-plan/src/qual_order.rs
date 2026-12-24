@@ -188,12 +188,16 @@ pub(crate) fn policies(st: &mut PlannerState, levels: Vec<BoundExpr>) -> Result<
     Ok(out)
 }
 
-/// The filter of a node whose first `barrier` conditions are those of a security barrier: the others run after them,
-/// however cheap they are.
-pub(crate) fn behind_barrier(st: &PlannerState, mut quals: Vec<BoundExpr>, barrier: usize) -> Option<BoundExpr> {
-    let after = quals.split_off(barrier.min(quals.len()));
-    let mut all = in_order(st, &[], quals);
-    all.extend(in_order(st, &[], after));
+/// The filter of a node whose first conditions are those of security levels, `levels` saying how many each has: a
+/// level runs after the ones before it, and the other conditions after all of them, however cheap they are.
+pub(crate) fn behind_barrier(st: &PlannerState, mut quals: Vec<BoundExpr>, levels: &[usize]) -> Option<BoundExpr> {
+    let mut all = Vec::with_capacity(quals.len());
+    for &n in levels {
+        let after = quals.split_off(n.min(quals.len()));
+        all.extend(in_order(st, &[], quals));
+        quals = after;
+    }
+    all.extend(in_order(st, &[], quals));
     make_and(all)
 }
 

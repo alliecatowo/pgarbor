@@ -47,3 +47,23 @@ fn changes_reach_only_the_rows_of_the_view() {
         }
     }
 }
+
+#[test]
+fn a_leaky_condition_of_an_upper_view_runs_after_the_views_below() {
+    let db = Database::in_memory().expect("create");
+    let mut s = crate::support::session(&db, "main");
+    setup(&mut s);
+    for sql in [
+        "CREATE FUNCTION small(int) RETURNS bool LANGUAGE plpgsql STABLE COST 10000 AS $$ BEGIN RETURN $1 < 10; END $$",
+        "CREATE VIEW costly WITH (security_barrier) AS SELECT * FROM v1 WHERE small(a)",
+        "CREATE VIEW over_listed WITH (security_barrier) AS SELECT * FROM listed WHERE leak(a)",
+        "CREATE VIEW over_costly WITH (security_barrier) AS SELECT * FROM costly WHERE leak(a)",
+        "CREATE VIEW plain_over_listed AS SELECT * FROM listed WHERE leak(a)",
+    ] {
+        execute(&mut s, sql);
+    }
+    for view in ["over_listed", "over_costly", "plain_over_listed"] {
+        execute(&mut s, &format!("DELETE FROM {view}"));
+        execute(&mut s, &format!("MERGE INTO {view} t USING bt s ON t.a = s.a WHEN MATCHED THEN DELETE"));
+    }
+}
