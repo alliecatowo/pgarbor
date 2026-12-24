@@ -11,6 +11,7 @@ mod review_215_queries;
 
 mod dml_dummy_relation;
 mod merge_on_pushdown;
+mod view_over_trigger_view;
 mod after_trigger_role;
 mod plpgsql_raise_legacy_strings;
 mod plpgsql_body_escape_warnings;
