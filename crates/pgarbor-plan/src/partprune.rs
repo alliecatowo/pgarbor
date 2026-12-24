@@ -127,8 +127,21 @@ impl PruneTree {
         }
     }
 
+    /// Number the children that stay and forget the others, and the start steps too.
     pub fn keep(&mut self, kept: &BTreeSet<usize>) {
-        self.start.clear();
+        self.keep_with(kept, true);
+    }
+
+    /// `keep` for a pass in which some value was not known yet: the start steps stay for the executor, which
+    /// runs them when the plan starts.
+    pub fn keep_undecided(&mut self, kept: &BTreeSet<usize>) {
+        self.keep_with(kept, false);
+    }
+
+    fn keep_with(&mut self, kept: &BTreeSet<usize>, forget_start: bool) {
+        if forget_start {
+            self.start.clear();
+        }
         self.members.retain_mut(|(_, member)| match member {
             PruneMember::Child(i) => {
                 let at = kept.range(..*i).count();
@@ -137,7 +150,7 @@ impl PruneTree {
                 stays
             }
             PruneMember::Below(tree) => {
-                tree.keep(kept);
+                tree.keep_with(kept, forget_start);
                 true
             }
         });
@@ -183,6 +196,10 @@ pub trait PruneCalls {
     fn value(&mut self, e: &BoundExpr) -> Result<Option<Datum>>;
     /// Call support function `proc`, which takes no NULL.
     fn call(&mut self, proc: Oid, collation: Oid, args: [(Datum, TypeId); 2], result: TypeId) -> Result<Datum>;
+    /// Whether a value was unknown in this pass, so that the start steps have to stay for the executor.
+    fn left_unknown(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

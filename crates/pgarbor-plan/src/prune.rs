@@ -624,7 +624,11 @@ pub fn prune_at_start(env: &CatalogEnv, node: &mut PlanNode, calls: &mut dyn Pru
         if let Some(tree) = a.prune.as_mut().filter(|p| p.any_steps(true)) {
             let mut kept = BTreeSet::new();
             tree.matching(env, true, calls, &mut kept)?;
-            tree.keep(&kept);
+            if calls.left_unknown() {
+                tree.keep_undecided(&kept);
+            } else {
+                tree.keep(&kept);
+            }
             a.removed += a.children.len() - kept.len();
             let mut i = 0;
             a.children.retain(|_| {
@@ -643,6 +647,8 @@ pub fn prune_at_start(env: &CatalogEnv, node: &mut PlanNode, calls: &mut dyn Pru
 pub(crate) struct Parameters<'a, 'c> {
     pub ctx: &'a PlanContext<'c>,
     pub values: &'a [Datum],
+    /// A value was not known: a stable function is not called while planning.
+    pub unknown: bool,
 }
 
 impl PruneCalls for Parameters<'_, '_> {
@@ -656,11 +662,17 @@ impl PruneCalls for Parameters<'_, '_> {
             simplify_node(self.ctx, x)
         })?;
         // Not constant when a function that is not folded (a stable one) takes it: left to the executor.
-        Ok(strip(&known).as_const().cloned())
+        let value = strip(&known).as_const().cloned();
+        self.unknown |= value.is_none();
+        Ok(value)
     }
 
     fn call(&mut self, proc: Oid, collation: Oid, args: [(Datum, TypeId); 2], result: TypeId) -> Result<Datum> {
         Constants { ctx: self.ctx, unknown: false }.call(proc, collation, args, result)
+    }
+
+    fn left_unknown(&self) -> bool {
+        self.unknown
     }
 }
 

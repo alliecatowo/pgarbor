@@ -29,7 +29,7 @@ fn a_stable_function_of_a_parameter_prunes_the_explained_generic_plan() {
     ] {
         execute(&mut s, sql);
     }
-    // PostgreSQL 18.6 output for `EXPLAIN (COSTS OFF) EXECUTE probe_p23_scans_q(5)`.
+    // PostgreSQL 18.6 output for `EXPLAIN (COSTS OFF) EXECUTE probe_p23_scans_q(5)` as a custom plan.
     assert_eq!(
         lines(&mut s, "EXPLAIN (COSTS OFF) EXECUTE probe_p23_scans_q(5)"),
         [
@@ -37,6 +37,33 @@ fn a_stable_function_of_a_parameter_prunes_the_explained_generic_plan() {
             "  Subplans Removed: 1",
             "  ->  Seq Scan on probe_p23_scans_t1 probe_p23_scans_t_1",
             "        Filter: (k = probe_p23_scans_f(5))",
+        ]
+    );
+}
+
+#[test]
+fn an_unknown_stable_value_keeps_the_known_key_pruning_of_a_generic_plan() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE TABLE probe_p23_scans_h (k int, j int) PARTITION BY RANGE (k, j)",
+        "CREATE TABLE probe_p23_scans_h1 PARTITION OF probe_p23_scans_h FOR VALUES FROM (0, 0) TO (10, 10)",
+        "CREATE TABLE probe_p23_scans_h2 PARTITION OF probe_p23_scans_h FOR VALUES FROM (10, 10) TO (20, 20)",
+        "CREATE FUNCTION probe_p23_scans_g(int) RETURNS int LANGUAGE plpgsql STABLE AS $$ BEGIN RETURN $1; END $$",
+        "SET plan_cache_mode = force_generic_plan",
+        "PREPARE probe_p23_scans_hp(int, int) AS SELECT * FROM probe_p23_scans_h WHERE k = $1 AND j = probe_p23_scans_g($2)",
+    ] {
+        execute(&mut s, sql);
+    }
+    // PostgreSQL 18.6 output for `EXPLAIN (COSTS OFF) EXECUTE probe_p23_scans_hp(10, 5)`: the key `k` alone cannot
+    // choose a partition here, so the stable value of `j` does, and the parameter of the other key does not hide it.
+    assert_eq!(
+        lines(&mut s, "EXPLAIN (COSTS OFF) EXECUTE probe_p23_scans_hp(10, 5)"),
+        [
+            "Append",
+            "  Subplans Removed: 1",
+            "  ->  Seq Scan on probe_p23_scans_h1 probe_p23_scans_h_1",
+            "        Filter: ((k = $1) AND (j = probe_p23_scans_g($2)))",
         ]
     );
 }

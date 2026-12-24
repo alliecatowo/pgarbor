@@ -131,7 +131,7 @@ pub fn plan_statement(stmt: &BoundStatement, ctx: &PlanContext) -> Result<Plan> 
     }
     if ctx.options.for_explain {
         if let Some(values) = &ctx.options.start_params {
-            prune::prune_at_start(ctx.env, &mut root, &mut prune::Parameters { ctx, values })?;
+            prune::prune_at_start(ctx.env, &mut root, &mut prune::Parameters { ctx, values, unknown: false })?;
         }
         explain::annotate_plan(&mut st, &mut root)?;
     }
