@@ -149,3 +149,13 @@ fn a_reload_gives_a_serial_sequence_the_owner_and_grants_of_its_table() {
         &["SELECT relname, pg_get_userbyid(relowner), relacl::text FROM pg_class WHERE relname LIKE 'st%' ORDER BY 1"],
     );
 }
+
+#[test]
+fn a_reload_sets_the_statistics_of_an_index_on_a_materialized_view_after_the_view() {
+    // PostgreSQL 18.6: the expression column of the index has the statistics target 50.
+    reloads_alike(
+        "CREATE TABLE mt(a int); CREATE MATERIALIZED VIEW mv AS SELECT a FROM mt; \
+         CREATE INDEX mvi ON mv ((a + 1)); ALTER INDEX mvi ALTER COLUMN 1 SET STATISTICS 50",
+        &["SELECT c.relname, a.attnum, a.attstattarget FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relname = 'mvi' ORDER BY 1, 2"],
+    );
+}

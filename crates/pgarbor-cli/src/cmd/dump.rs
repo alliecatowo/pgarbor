@@ -898,8 +898,9 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
         text.push_str(&String::from_utf8(data).map_err(|_|CliError::internal("dump text is not UTF8"))?);
     }
     // Foreign keys go last so forward, self and mutual references find their target unique index. Statistics
-    // follow the views, since one may be on a materialized view that must exist first.
-    if !args.data_only {for ddl in after_rows.into_iter().chain(index_settings).chain(foreign_keys).chain(index_defaults).chain([views.definitions, view_defaults, moves]).chain(statistics).chain(triggers) {text.push_str(&ddl);}}
+    // follow the views, since one may be on a materialized view that must exist first. So do the index settings:
+    // a materialized view's indexes are created with it.
+    if !args.data_only {for ddl in after_rows.into_iter().chain(foreign_keys).chain(index_defaults).chain([views.definitions, view_defaults, moves]).chain(index_settings).chain(statistics).chain(triggers) {text.push_str(&ddl);}}
     if !args.schema_only {text.push_str(&views.refreshes);}
     // Positions are restored after everything else, so that nothing moves a restored sequence.
     // By name, so that a restored database, which numbers its objects anew, dumps the same text.
