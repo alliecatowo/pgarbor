@@ -80,3 +80,15 @@ fn a_reload_keeps_settings_of_tables_rules_and_indexes() {
         ],
     );
 }
+
+#[test]
+fn a_reload_keeps_the_privileges_of_an_aggregate() {
+    // PostgreSQL 18.6: the revoked EXECUTE leaves proacl as {postgres=X/postgres}, and an aggregate's ACL is
+    // read like a function's.
+    reloads_alike(
+        "CREATE FUNCTION sf(a int, b int) RETURNS int LANGUAGE sql AS 'SELECT a + b'; \
+         CREATE AGGREGATE agg(int) (SFUNC = sf, STYPE = int, INITCOND = '0'); \
+         REVOKE EXECUTE ON FUNCTION agg(int) FROM PUBLIC",
+        &["SELECT proname, proacl::text FROM pg_proc WHERE proname IN ('agg', 'sf') ORDER BY 1"],
+    );
+}
