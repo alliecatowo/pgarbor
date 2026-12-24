@@ -1073,7 +1073,7 @@ fn builtin_functiondef(env: &CatalogEnv, p: &BuiltinProc) -> Result<String> {
     if p.lang == builtin::LANG_SQL {
         return Err(PgError::unimplemented("SQL-34", "pg_get_functiondef of a built-in SQL function"));
     }
-    let pv = proc_view(env, p.oid)?.ok_or_else(|| errors::cache_lookup_failed("function", p.oid))?;
+    let pv = proc_view(env, p.oid, true)?.ok_or_else(|| errors::cache_lookup_failed("function", p.oid))?;
     let mut buf = String::from("CREATE OR REPLACE FUNCTION ");
     buf.push_str(&quote_qualified(&namespace_name(env, p.namespace)?, p.name)?);
     buf.push('(');
