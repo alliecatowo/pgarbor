@@ -76,3 +76,18 @@ fn distinct_removes_duplicates_in_the_workers_and_above_the_merge() {
     );
     assert_eq!(rows(&mut s, "SELECT DISTINCT four FROM d").len(), 4);
 }
+
+#[test]
+fn a_parallel_append_takes_small_members_and_reads_those_without_workers_first() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE a (x int)");
+    execute(&mut s, "CREATE TABLE b () INHERITS (a)");
+    execute(&mut s, "ALTER TABLE b SET (parallel_workers = 0)");
+    for setting in ["parallel_setup_cost=0", "parallel_tuple_cost=0", "min_parallel_table_scan_size=0"] {
+        execute(&mut s, &format!("SET {setting}"));
+    }
+    let got = plan(&mut s, "SELECT count(*) FROM a");
+    let members: Vec<&String> = got.iter().filter(|line| line.contains("Seq Scan")).collect();
+    assert_eq!(members, ["->  Seq Scan on b a_2", "->  Parallel Seq Scan on a a_1"], "{got:?}");
+}

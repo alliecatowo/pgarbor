@@ -93,7 +93,7 @@ pub(super) fn split_distinct(cx: Cx<'_, '_>, node: &mut PlanNode) -> Result<bool
         sorted_input.props.push(sort_key);
         shape(unique(DistinctStrategy::Sorted, sorted_input), kept, worker_cost)
     };
-    let mut gathered = gather(partial_node, shared.workers, false, keys, false);
+    let mut gathered = gather(partial_node, shared.workers, false, keys, false, p.append);
     gathered.est = Estimate { startup_cost: gather_cost - merge, total_cost: gather_cost, rows: gathered_rows.round(), ..est };
     let mut top = template.clone_without_children(unique(DistinctStrategy::Sorted, gathered));
     top.props.retain(|prop| prop.key != "Group Key");
