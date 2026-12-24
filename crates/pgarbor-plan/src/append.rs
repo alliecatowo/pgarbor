@@ -12,6 +12,7 @@ use pgarbor_sql::ir::{BoundExpr, ExprKind};
 use crate::context::PlannerState;
 use crate::cost::{CPU_OPERATOR_COST, CPU_TUPLE_COST};
 use crate::logical::{LogicalNode, LogicalPlan, LogicalSetKind, ScanSource};
+use crate::ordered_append::PartitionOrder;
 use crate::partprune::PruneTree;
 use crate::paths::{Goal, Path, Rel};
 use crate::plan::{AppendNode, NodeKind, OutCol, SortKeySpec};
@@ -25,6 +26,19 @@ pub(crate) struct Shape {
     /// Range entries that the rows stand for ([`AppendNode::rels`]).
     pub rels: Vec<u32>,
     pub prune: Option<Box<PruneTree>>,
+    /// Set for the partitions of a table that follow each other in the order of its key.
+    pub partition_order: Option<PartitionOrder>,
+}
+
+impl Shape {
+    /// The shape of the node that reads its `count` inputs from the last one.
+    fn reversed(&self, count: usize) -> Shape {
+        let mut prune = self.prune.clone();
+        if let Some(prune) = &mut prune {
+            prune.reverse(count);
+        }
+        Shape { vars: self.vars.clone(), out: self.out.clone(), rels: self.rels.clone(), prune, partition_order: None }
+    }
 }
 
 /// An input and the order wanted of all rows, in the terms of the columns of the input: as many keys as it can be sorted by.
@@ -100,7 +114,15 @@ pub(crate) fn paths(st: &PlannerState, inputs: &[Input], goal: &Goal, shape: Sha
                     None => Rc::new(crate::paths::sort(st, rel.cheapest()?, own, 0, 1.0, kept)),
                 });
             }
-            out.add(append(st, sorted, order.clone(), &shape));
+            out.add(match shape.partition_order.as_ref().and_then(|p| p.direction(&order)) {
+                Some(false) => ordered(st, sorted, order.clone(), &shape),
+                Some(true) => {
+                    let shape = Rc::new(shape.reversed(sorted.len()));
+                    sorted.reverse();
+                    ordered(st, sorted, order.clone(), &shape)
+                }
+                None => append(st, sorted, order.clone(), &shape),
+            });
         }
     }
     Ok(out)
@@ -115,12 +137,25 @@ pub(crate) fn append(st: &PlannerState, inputs: Vec<Rc<Path>>, keys: Vec<SortKey
         let flat = if input.parts.is_empty() { std::slice::from_ref(input) } else { &input.parts };
         parts.extend(flat.iter().cloned());
     }
-    if let ([_], [only]) = (inputs.as_slice(), parts.as_slice()) {
-        return Path { order: keys, parts: Vec::new(), ..renamed(st, only, &shape) };
+    node(st, &inputs, parts, keys.clone(), keys, (cost, rows), shape)
+}
+
+/// An `Append` of inputs that are each sorted by `keys` and follow each other in that order.
+fn ordered(st: &PlannerState, inputs: Vec<Rc<Path>>, keys: Vec<SortKeySpec>, shape: &Rc<Shape>) -> Path {
+    let (mut cost, rows) = append_cost(&inputs, false);
+    // All inputs are asked for their first row (PG `cost_append`): a LIMIT may need more than the first one.
+    cost.startup = inputs.iter().map(|p| p.cost.startup).sum();
+    // An input of several stays a node of its own: its rows are in order only as it merges them.
+    node(st, &inputs, inputs.clone(), keys, Vec::new(), (cost, rows), shape)
+}
+
+/// The node over `inputs`, whose rows come in the order `order`. It merges by `keys`.
+fn node(st: &PlannerState, inputs: &[Rc<Path>], parts: Vec<Rc<Path>>, order: Vec<SortKeySpec>, keys: Vec<SortKeySpec>, (cost, rows): (Cost, f64), shape: &Rc<Shape>) -> Path {
+    if let ([_], [only]) = (inputs, parts.as_slice()) {
+        return Path { order, parts: Vec::new(), ..renamed(st, only, &shape) };
     }
     let width = inputs.iter().map(|p| p.width).fold(0.0, f64::max);
     let disabled = inputs.iter().map(|p| p.disabled).sum();
-    let order = keys.clone();
     // The keys are found in the row by their expressions.
     let named = |k: SortKeySpec| match shape.vars.iter().find(|v| k.orders(v)) {
         Some(v) => SortKeySpec { expr: v.clone(), ..k },

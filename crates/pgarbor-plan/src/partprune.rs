@@ -115,6 +115,15 @@ impl PruneTree {
     }
 
     /// Forget the start steps and the children not in `kept`, and number the others anew.
+    /// The `count` children of a node whose members are all children are read from the last to the first.
+    pub(crate) fn reverse(&mut self, count: usize) {
+        for (_, member) in &mut self.members {
+            if let PruneMember::Child(at) = member {
+                *at = count.saturating_sub(*at + 1);
+            }
+        }
+    }
+
     pub fn keep(&mut self, kept: &BTreeSet<usize>) {
         self.start.clear();
         self.members.retain_mut(|(_, member)| match member {
@@ -388,6 +397,32 @@ impl PartitionBounds {
             }
         };
         Ok(PartitionBounds { parts, default, null, keys, bounds })
+    }
+
+    /// Whether all keys of one of the partitions `live` come before those of the next one (PG `partitions_are_ordered`).
+    pub(crate) fn in_order(&self, live: &[usize]) -> bool {
+        if self.default.is_some_and(|d| live.contains(&d)) {
+            return false;
+        }
+        match &self.bounds {
+            Bounds::Range { .. } => true,
+            Bounds::Hash(_) => false,
+            Bounds::List(values) => {
+                // A partition with a value behind one of a later partition, or with NULL and other values.
+                let mut last = 0;
+                let interleaved = values.iter().any(|(_, part)| {
+                    let back = *part < last;
+                    last = *part;
+                    (back || self.null == Some(*part)) && live.contains(part)
+                });
+                !interleaved
+            }
+        }
+    }
+
+    /// The collation that each column of the key places rows by.
+    pub(crate) fn collations(&self) -> impl Iterator<Item = Oid> + '_ {
+        self.keys.iter().map(|k| k.1)
     }
 
     /// The partitions, by their place in `parts`, that `steps` leave.

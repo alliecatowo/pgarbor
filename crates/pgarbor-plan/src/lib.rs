@@ -47,6 +47,7 @@ mod joins;
 pub mod logical;
 mod minmax;
 mod narrow;
+mod ordered_append;
 pub mod parallel;
 pub mod plan;
 pub(crate) mod paths;
