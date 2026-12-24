@@ -460,6 +460,7 @@ fn add_pseudo_entry(b: &mut Binder, alias: &str, columns: Vec<RangeColumn>) -> R
         columns,
         lateral: false,
         visible: false,
+        written_alias: false,
         access: AccessNeeded::default(),
     };
     super::scope::add_range_entry(b, entry)

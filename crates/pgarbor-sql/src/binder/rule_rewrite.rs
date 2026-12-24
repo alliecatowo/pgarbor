@@ -965,6 +965,7 @@ impl Source {
             columns,
             lateral: false,
             visible: false,
+            written_alias: false,
             access: AccessNeeded::default(),
         };
         let dropped = rel.columns.iter().map(|c| c.dropped).collect();
@@ -1116,6 +1117,7 @@ fn insert_rows(ins: &BoundInsert, sel: &mut BoundSelect) -> Result<()> {
             columns,
             lateral: false,
             visible: false,
+            written_alias: false,
             access: AccessNeeded::default(),
         });
         sel.from.push(FromItem::Range(1));
@@ -1251,6 +1253,7 @@ fn wrap_set_body(q: &mut BoundQuery) -> Result<()> {
         columns,
         lateral: true,
         visible: false,
+        written_alias: false,
         access: AccessNeeded::default(),
     });
     sel.from.push(FromItem::Range(1));
@@ -1295,6 +1298,7 @@ fn as_query_source(ins: &mut BoundInsert) -> Result<()> {
                 columns,
                 lateral: true,
                 visible: false,
+                written_alias: false,
                 access: AccessNeeded::default(),
             });
             sel.from.push(FromItem::Range(1));

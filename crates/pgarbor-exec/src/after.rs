@@ -388,8 +388,8 @@ fn drain_query(cx: &mut ExecContext) -> Result<()> {
             ex.tick(&mut ticks)?;
             fire(&mut ex, event)?;
             // A referential action writing the same table again cancels the calls not yet fired.
-            for (table, kind) in std::mem::take(&mut cx.stmt.requeued_after) {
-                due.retain(|queued| !crate::triggers::is_after_statement(queued, table, kind));
+            for (table, kind, entry) in std::mem::take(&mut cx.stmt.requeued_after) {
+                due.retain(|queued| !crate::triggers::is_after_statement(queued, table, kind, entry));
             }
         }
     }

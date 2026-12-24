@@ -374,7 +374,7 @@ pub fn make_op(
             sql_at_local: false,
             input_collation: 0,
             packed_arg: false,
-            identity_next: false,
+            identity_next: false, written_args: None,
         };
         return Ok(BoundExpr::new(ExprKind::FuncCall(Box::new(call)), result));
     }

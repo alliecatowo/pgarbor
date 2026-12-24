@@ -224,6 +224,11 @@ enum Indexes {
     All,
 }
 
+/// The pages of a table's main fork.
+pub(crate) fn heap_pages(ex: &mut Executor, oid: Oid) -> Result<u32> {
+    Ok(table_pages(ex, oid, Indexes::None)?.heap)
+}
+
 fn table_pages(ex: &mut Executor, oid: Oid, indexes: Indexes) -> Result<Pages> {
     if builtin::system_rel(oid).is_some() {
         return catalog_pages(ex, oid);

@@ -29,6 +29,7 @@ use std::net::IpAddr;
 use super::CatalogCallCtx;
 use crate::ddl::contrib::CONTROLS;
 use crate::acl::RoleGraph;
+use crate::vrel::runtime::{may_read_stats, HIDDEN_QUERY, PRIVATE_ACTIVITY};
 use crate::session::{
     ActivityRow, BranchOp, BranchRow, BranchRows, BranchTable, CursorRow, LockRow, PreparedStatementRow, SessionInfo,
     SettingRow,
@@ -292,11 +293,12 @@ pub fn call_set(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Res
         | "pg_get_aios"
         | "pg_get_backend_memory_contexts"
         | "pg_get_shmem_allocations"
-        | "pg_get_shmem_allocations_numa"
         | "pg_get_wait_events"
         | "pg_get_replication_slots"
         | "pg_get_multixact_members"
         | "pg_get_wal_resource_managers" => Err(PgError::unimplemented("CAT-48", proc.name)),
+        // PG: pg_numa_init() fails without libnuma, and the function raises elog(ERROR) before any row.
+        "pg_get_shmem_allocations_numa" => Err(PgError::internal(crate::vrel::shmem::NUMA_UNAVAILABLE)),
         other => Err(PgError::internal(format!("function {other} is not a set-returning session function"))),
     }
 }
@@ -518,11 +520,17 @@ fn activity_column(row: &ActivityRow, name: &str) -> Datum {
 fn activity_records(ctx: &CatalogCallCtx, proc: &BuiltinProc, pid_filter: Option<i32>) -> Result<Vec<Datum>> {
     let columns = proc.out_columns();
     let mut out = Vec::new();
-    for row in ctx.session.activity()? {
-        if pid_filter.is_some_and(|pid| pid != row.pid) {
-            continue;
-        }
-        out.push(Datum::Record(columns.iter().map(|&(name, _)| activity_column(&row, name)).collect()));
+    let mut activity = ctx.session.activity()?;
+    activity.retain(|row| pid_filter.is_none_or(|pid| pid == row.pid));
+    let owners = activity.iter().map(|row| row.usesysid);
+    let visible = may_read_stats(ctx.env.snapshot(), ctx.env.database(), ctx.env.current_user(), owners)?;
+    for (row, visible) in activity.iter().zip(visible) {
+        let column = |name| match name {
+            "query" if !visible => Datum::text(HIDDEN_QUERY),
+            name if !visible && PRIVATE_ACTIVITY.contains(&name) => Datum::Null,
+            name => activity_column(row, name),
+        };
+        out.push(Datum::Record(columns.iter().map(|&(name, _)| column(name)).collect()));
     }
     Ok(out)
 }

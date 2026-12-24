@@ -82,7 +82,7 @@ pub(crate) fn simplify_operator(ctx: &PlanContext, op: &OpExpr, result: TypeId, 
         sql_at_local: false,
         identity_next: false,
         input_collation: op.op.collation,
-        packed_arg: false,
+        packed_arg: false, written_args: None,
     };
     simplify_call(ctx, &call, result, collation)
 }

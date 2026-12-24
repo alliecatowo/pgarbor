@@ -541,7 +541,7 @@ pub struct StmtState {
     pub record_desc: Option<Vec<(String, pgarbor_types::TypeId)>>,
     /// AFTER STATEMENT calls queued since the last event fired, by table and event: they replace the
     /// ones still waiting (PG `cancel_prior_stmt_triggers`). Each query level has its own.
-    pub(crate) requeued_after: Vec<(Oid, pgarbor_catalog::model::TriggerEvent)>,
+    pub(crate) requeued_after: Vec<(Oid, pgarbor_catalog::model::TriggerEvent, usize)>,
     /// `TableDesc` cache for this statement (see `tabledesc::table_desc`). Invalidated when the
     /// catalog snapshot is replaced (DDL clears it).
     pub tables: RefCell<HashMap<Oid, Rc<TableDesc>>>,
@@ -552,6 +552,8 @@ pub struct StmtState {
     /// `cursor_source`.
     pub for_cursor: bool,
     pub cursor_source: Option<crate::cursors::Source>,
+    /// Takes the rows of the client's query while it runs ([`crate::outlet`]).
+    pub outlet: Option<crate::outlet::SharedOutlet>,
     /// Whether the plan of the PL/pgSQL cursor being opened can be read backwards.
     pub cursor_backward: bool,
     /// `EXPLAIN EXECUTE` shows the generic plan: plan without the parameter values, which ANALYZE

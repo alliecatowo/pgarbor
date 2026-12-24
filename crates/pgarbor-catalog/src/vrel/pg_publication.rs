@@ -281,8 +281,11 @@ impl VirtualRelation for PgStatSubscriptionStats {
         let schema = self.schema()?;
         let mut out = Vec::new();
         for s in ctx.env.snapshot().subscriptions() {
+            let reset = ctx.session.statistics().and_then(|stats| stats.server().subscription_reset(stats.scope(), s.oid));
             let mut b = RowBuilder::new(schema);
-            b.set("subid", d::oid(s.oid)).set("subname", d::name(&s.name)).set("stats_reset", Datum::Null);
+            b.set("subid", d::oid(s.oid))
+                .set("subname", d::name(&s.name))
+                .set("stats_reset", reset.map_or(Datum::Null, Datum::TimestampTz));
             for counter in [
                 "apply_error_count",
                 "sync_error_count",

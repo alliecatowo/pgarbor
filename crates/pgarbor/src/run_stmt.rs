@@ -129,7 +129,12 @@ impl Session {
     ) -> Result<StatementOutput> {
         let shared = Arc::clone(self.handle.shared());
         let text = raw.source.text().to_string();
+        let setting = |name| self.guc.show(name).ok();
+        let identified = matches!(setting("compute_query_id").as_deref(), Some("on" | "regress"))
+            && setting("track_activities").as_deref() != Some("off");
+        let query_id = identified.then(|| crate::query_id::query_id(&text));
         shared.update_activity(|a| {
+            a.query_id = query_id;
             a.state = BackendState::Active;
             a.query = text;
             a.query_start_us = Some(started);
@@ -278,6 +283,7 @@ impl Session {
         let mut notices: Vec<PgError> = Vec::new();
         let mut attempt: u32 = 0;
         self.mid_statement_commit = false;
+        self.rows_left = false;
         let queued = self.pending_notices.len();
         let result = loop {
             attempt += 1;
@@ -289,7 +295,8 @@ impl Session {
                 Err(e)
                     if attempt < MAX_CATALOG_ATTEMPTS
                         && is_catalog_retry(&e)
-                        && !self.mid_statement_commit => continue,
+                        && !self.mid_statement_commit
+                        && !self.rows_left => continue,
                 Err(e) => {
                     if let Some(txn) = self.txn.as_mut() {
                         txn.unpin_snapshot();
@@ -501,7 +508,13 @@ impl Session {
         let command = command_name(&statement);
         // COPY sends data while it runs, so it also gets the notices that come before that data.
         let mut earlier: Vec<PgError> = Vec::new();
-        if matches!(statement, BoundStatement::Copy(_)) {
+        let outlet = match (&statement, plan.as_ref()) {
+            (BoundStatement::Query(_), Some(plan)) if self.declaring.is_none() && self.row_sink.is_some() => {
+                self.row_outlet(self.column_infos(&env, &plan.output)?, &[], true)?
+            }
+            _ => None,
+        };
+        if matches!(statement, BoundStatement::Copy(_)) || outlet.is_some() {
             earlier.append(notices);
             earlier.append(&mut self.pending_notices);
         }
@@ -516,16 +529,19 @@ impl Session {
             cx.stmt.rule_rows = rule_rows.take();
             cx.stmt.generic_plan = generic_explain;
             cx.se.notices.borrow_mut().append(&mut earlier);
-            let result = match channel.as_deref_mut() {
+            cx.stmt.outlet = outlet.as_ref().map(crate::row_stream::as_exec);
+            let mut result = match channel.as_deref_mut() {
                 Some(chan) => execute_with_channel(&statement, plan.as_ref(), cx, chan),
                 None => execute_with_channel(&statement, plan.as_ref(), cx, &mut NoCopyChannel),
             };
+            crate::row_stream::put_last(outlet.as_ref(), cx, &mut result);
             source = cx.stmt.cursor_source.take();
             rule_rows = cx.stmt.rule_rows.take();
             result
         });
         // Put the COPY channel back on success and on error alike.
         self.copy_channel = channel;
+        self.rows_left |= outlet.as_ref().is_some_and(|o| o.borrow().sent);
         notices.append(&mut earlier);
         let (exec_result, side) = executed?;
         notices.extend(side.notices);

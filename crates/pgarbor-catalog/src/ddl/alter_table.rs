@@ -1164,6 +1164,13 @@ impl<'a> CatalogTxn<'a> {
             })?;
         }
         self.retype_exclusion_operators(table, attnum, new_type.oid)?;
+        // PG adds each CHECK constraint on the column again, down the inheritance tree: what a child declares
+        // itself and also inherits is merged into the parent's once more.
+        for c in snap.constraints_of(table) {
+            if c.kind == ConstraintKind::Check && c.columns.contains(&attnum) && c.is_local && c.inh_count > 0 {
+                self.notice(PgError::notice(format!("merging constraint \"{}\" with inherited definition", c.name)));
+            }
+        }
         for (coid, pf, pp, ff) in fk_updates {
             self.update_constraint(coid, move |c| {
                 if let Some(fk) = c.fk.as_mut() {

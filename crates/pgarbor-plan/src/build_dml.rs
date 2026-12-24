@@ -317,6 +317,12 @@ pub(crate) fn returning_system(entries: &[TargetEntry], rows: &[u32]) -> Result<
     Ok(attrs)
 }
 
+/// `ModifyTableNode::returning_routed_system` for an INSERT into `target`, `rows` being the entries that name
+/// the inserted row.
+pub(crate) fn reads_routed_system(st: &PlannerState, target: Oid, entries: &[TargetEntry], rows: &[u32]) -> Result<bool> {
+    Ok(st.ctx.env.snapshot().is_partitioned(target) && returning_system(entries, rows)?.iter().any(|a| *a <= -2))
+}
+
 /// INSERT ON CONFLICT: `existing row (ncols) ++ excluded row (ncols) ++ system` (of the existing row).
 fn conflict_slot(c: &ColumnRef, excluded_rt: u32, ncols: u32, system: &[i16]) -> Result<u32> {
     if c.levels_up != 0 {
@@ -1025,6 +1031,8 @@ fn plan_insert_inner(st: &mut PlannerState, ins: &BoundInsert) -> Result<PlanNod
         target_system: Vec::new(),
         returning_system: system,
         returning_versions: ins.old_rt != 0 || ins.new_rt != 0,
+        returning_routed_system: reads_routed_system(st, ins.target.oid, &ins.returning, &[1, ins.new_rt])?,
+        returning_routed_old_system: false,
         merge: None,
     };
     Ok(st.new_node(NodeKind::ModifyTable(Box::new(node)), out))
@@ -1186,6 +1194,8 @@ fn plan_update_inner(st: &mut PlannerState, upd: &BoundUpdate) -> Result<PlanNod
         target_system: target_system(&from_vars, ncols + 1, upd.target_rt),
         returning_system: system,
         returning_versions: upd.old_rt != 0 || upd.new_rt != 0,
+        returning_routed_system: reads_routed_system(st, upd.target.oid, &upd.returning, &[upd.target_rt, upd.new_rt])?,
+        returning_routed_old_system: reads_routed_system(st, upd.target.oid, &upd.returning, &[upd.old_rt])?,
         merge: None,
     };
     Ok(st.new_node(NodeKind::ModifyTable(Box::new(node)), out))
@@ -1239,6 +1249,8 @@ fn plan_delete_inner(st: &mut PlannerState, del: &BoundDelete) -> Result<PlanNod
         target_system: target_system(&from_vars, ncols + 1, del.target_rt),
         returning_system: system,
         returning_versions: del.old_rt != 0 || del.new_rt != 0,
+        returning_routed_system: false,
+        returning_routed_old_system: false,
         merge: None,
     };
     Ok(st.new_node(NodeKind::ModifyTable(Box::new(node)), out))
