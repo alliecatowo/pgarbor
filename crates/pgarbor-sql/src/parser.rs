@@ -3109,16 +3109,16 @@ pub const NO_ARGUMENTS_TYPE: &str = "pgarbor no arguments";
 /// `GRANT | REVOKE ... ON FUNCTION | PROCEDURE | ROUTINE f([argmode] [argname] type, ...)`: only the
 /// types of the input arguments identify a routine (gram.y `function_with_argtypes`), and sqlparser
 /// reads nothing but types, so modes, names and OUT arguments are removed.
-fn grant_signature_types(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
+fn grant_signature_types(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
     let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
     if !matches!(word(0).as_deref(), Some("GRANT" | "REVOKE")) {
-        return toks.to_vec();
+        return Ok(toks.to_vec());
     }
     let Some(on) = (1..sig.len()).find(|&k| {
         word(k).as_deref() == Some("ON") && matches!(word(k + 1).as_deref(), Some("FUNCTION" | "PROCEDURE" | "ROUTINE"))
     }) else {
-        return toks.to_vec();
+        return Ok(toks.to_vec());
     };
     let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len());
     let mut copied = 0;
@@ -3129,41 +3129,38 @@ fn grant_signature_types(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
             continue;
         }
         let Some(close) = closing_paren(toks, sig[k]) else { break };
+        let next = sig.partition_point(|&i| i <= close);
+        let list = &toks[sig[k] + 1..close];
         // An empty entry in a list (`f(, int)`) is a syntax error: leave the text as written.
-        if has_empty_entry(&toks[sig[k] + 1..close]) {
-            k = sig.partition_point(|&i| i <= close);
+        if has_empty_entry(list) {
+            k = next;
             continue;
         }
+        let kept = match signature_types(list, sig[k] + 1) {
+            Ok(kept) => kept,
+            Err(at) => {
+                let err = PgError::new(pgarbor_common::SqlState::SYNTAX_ERROR, format!("syntax error at or near \"{}\"", toks[at].token));
+                return Err(match src.char_pos(toks[at].span.start) {
+                    Some(pos) => err.with_position(pos),
+                    None => err,
+                });
+            }
+        };
         out.extend_from_slice(&toks[copied..=sig[k]]);
-        let mut kept = 0;
-        let mut depth = 0usize;
-        let mut start = sig[k] + 1;
-        for i in sig[k] + 1..=close {
-            match toks[i].token {
-                Token::LParen | Token::LBracket => depth += 1,
-                Token::RParen | Token::RBracket if i < close => depth = depth.saturating_sub(1),
-                _ => {}
+        for (n, arg) in kept.iter().enumerate() {
+            if n > 0 {
+                out.push(TokenWithSpan::new(Token::Comma, toks[close].span));
             }
-            if i < close && !(depth == 0 && toks[i].token == Token::Comma) {
-                continue;
-            }
-            if let Some(arg) = signature_type(&toks[start..i]) {
-                if kept > 0 {
-                    out.push(TokenWithSpan::new(Token::Comma, toks[start].span));
-                }
-                out.extend_from_slice(arg);
-                kept += 1;
-            }
-            start = i + 1;
+            out.extend_from_slice(arg);
         }
-        if kept == 0 {
+        if kept.is_empty() {
             out.push(TokenWithSpan::new(Token::make_word(NO_ARGUMENTS_TYPE, Some('"')), toks[close].span));
         }
         copied = close;
-        k = sig.partition_point(|&i| i <= close);
+        k = next;
     }
     out.extend_from_slice(&toks[copied..]);
-    out
+    Ok(out)
 }
 
 /// True when a comma-delimited argument list has an empty entry and more than one entry. `f()` has
@@ -3193,8 +3190,49 @@ fn has_empty_entry(list: &[TokenWithSpan]) -> bool {
     entries > 1 && any_empty
 }
 
-/// The type tokens of one argument of a routine signature; None for an OUT argument or no argument.
-fn signature_type(mut arg: &[TokenWithSpan]) -> Option<&[TokenWithSpan]> {
+/// The input argument types of a routine signature list, in order. `base` is the index of the list's
+/// first token; Err holds the index of the token where PostgreSQL reports the syntax error. An all-blank
+/// list is `f()`, which has no types.
+fn signature_types(list: &[TokenWithSpan], base: usize) -> std::result::Result<Vec<&[TokenWithSpan]>, usize> {
+    if list.iter().all(|t| matches!(t.token, Token::Whitespace(_))) {
+        return Ok(Vec::new());
+    }
+    let mut kept = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0;
+    for i in 0..=list.len() {
+        let end = i == list.len();
+        if !end {
+            match list[i].token {
+                Token::LParen | Token::LBracket => depth += 1,
+                Token::RParen | Token::RBracket => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            if !(depth == 0 && list[i].token == Token::Comma) {
+                continue;
+            }
+        }
+        match signature_arg(&list[start..i]) {
+            SignatureArg::Out => {}
+            SignatureArg::Input(arg) => kept.push(arg),
+            SignatureArg::Malformed(offset) => return Err(base + start + offset),
+        }
+        start = i + 1;
+    }
+    Ok(kept)
+}
+
+/// One entry of a routine signature: an OUT argument, an input argument's type, or a malformed entry
+/// (the offset of the token where PostgreSQL reports the error).
+enum SignatureArg<'a> {
+    Out,
+    Input(&'a [TokenWithSpan]),
+    Malformed(usize),
+}
+
+/// The type tokens of one argument of a routine signature; a malformed entry has a mode or name with no type.
+fn signature_arg(mut arg: &[TokenWithSpan]) -> SignatureArg<'_> {
+    let total = arg.len();
     fn skip_space(mut t: &[TokenWithSpan]) -> &[TokenWithSpan] {
         while t.first().is_some_and(|t| matches!(t.token, Token::Whitespace(_))) {
             t = &t[1..];
@@ -3210,17 +3248,23 @@ fn signature_type(mut arg: &[TokenWithSpan]) -> Option<&[TokenWithSpan]> {
     let mut named = false;
     loop {
         arg = skip_space(arg);
-        let first = arg.first()?;
+        // A mode or name with no type ends at the separator after it, which is where PostgreSQL stops.
+        let Some(first) = arg.first() else { return SignatureArg::Malformed(total) };
         match bare_word(&first.token).as_deref() {
             Some("OUT") => out = true,
             Some("IN" | "INOUT" | "VARIADIC") => {}
-            // A second word that is not part of the type makes the first the argument's name.
-            _ if !named && !is_type(arg) && skip_space(&arg[1..]).first().is_some() => named = true,
+            // A second word that is not part of the type makes the first the argument's name, which must be an identifier.
+            _ if !named && !is_type(arg) && skip_space(&arg[1..]).first().is_some() => {
+                if !matches!(first.token, Token::Word(_)) {
+                    return SignatureArg::Malformed(total - arg.len());
+                }
+                named = true;
+            }
             _ => break,
         }
         arg = &arg[1..];
     }
-    (!out).then_some(arg)
+    if out { SignatureArg::Out } else { SignatureArg::Input(arg) }
 }
 
 /// Joins schema and name in the one identifier sqlparser allows after `CREATE DOMAIN ... COLLATE`.
@@ -8983,7 +9027,7 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
     let toks = substring_similar_args(&toks);
     let toks = crate::parser_from_expr::mark(&toks);
     let toks = crate::parser_xml::rewrite(&toks, src)?.unwrap_or(toks);
-    let toks = grant_signature_types(&toks);
+    let toks = grant_signature_types(&toks, src)?;
     let toks = mark_variadic_args(&toks, src)?;
     let toks = mark_between_symmetric(&toks);
     let toks = trim_list_forms(&toks);
@@ -10178,6 +10222,22 @@ mod tests {
         assert_eq!(err("GRANT EXECUTE ON FUNCTION f(int,) TO r"), syntax(")"));
         assert!(parse_one("GRANT EXECUTE ON FUNCTION f() TO r").is_ok());
         assert!(parse_one("GRANT EXECUTE ON FUNCTION f(OUT x int, int) TO r").is_ok());
+    }
+
+    #[test]
+    fn malformed_routine_signature_entry_is_not_the_empty_signature() {
+        // PostgreSQL 18.6: `f(IN)` and `f(OUT)` are syntax errors at ")"; `f(1 int)` at "1". `f(OUT int)` is `f()`.
+        let err = |sql: &str| parse_one(sql).err().map(|e| (e.sqlstate.code().to_string(), e.message));
+        let syntax = |at: &str| Some(("42601".to_string(), format!("syntax error at or near \"{at}\"")));
+        assert_eq!(err("GRANT EXECUTE ON FUNCTION f(IN) TO r"), syntax(")"));
+        assert_eq!(err("GRANT EXECUTE ON FUNCTION f(OUT) TO r"), syntax(")"));
+        assert_eq!(err("GRANT EXECUTE ON FUNCTION f(1 int) TO r"), syntax("1"));
+        assert_eq!(err("REVOKE EXECUTE ON FUNCTION f(IN) FROM r"), syntax(")"));
+        assert_eq!(err("GRANT EXECUTE ON FUNCTION f(IN, int) TO r"), syntax(","));
+        assert_eq!(err("GRANT EXECUTE ON FUNCTION f(int, OUT) TO r"), syntax(")"));
+        assert_eq!(err("GRANT EXECUTE ON FUNCTION f(int, 2 text) TO r"), syntax("2"));
+        assert!(parse_one("GRANT EXECUTE ON FUNCTION f(OUT int) TO r").is_ok());
+        assert!(parse_one("GRANT EXECUTE ON FUNCTION f(IN int) TO r").is_ok());
     }
 
     #[test]
