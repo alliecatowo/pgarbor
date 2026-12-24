@@ -1517,7 +1517,7 @@ mod tests {
             assert_eq!(got.0.to_ascii_lowercase(), want.to_ascii_lowercase());
         }
         let server_version = report.iter().find(|(n, _)| n == "server_version").map(|(_, v)| v.as_str());
-        assert_eq!(server_version, Some("18.6"));
+        assert_eq!(server_version, Some("18.7"));
     }
 
     #[test]

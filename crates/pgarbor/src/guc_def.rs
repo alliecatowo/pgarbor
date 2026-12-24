@@ -2,7 +2,7 @@
 //! table generated from the oracle (`guc_table.rs`, produced by `gen/gen_guc.py`). Fully implemented,
 //! frozen (v1).
 //!
-//! The generated table contains EVERY GUC of PG 18.6 (399 rows) with exact names (mixed case such as
+//! The generated table contains EVERY GUC of PG 18.7 (400 rows) with exact names (mixed case such as
 //! `DateStyle`, `TimeZone`, `IntervalStyle`), categories, descriptions, contexts, types, ranges, enum
 //! values and boot values. PGArbor overrides a few defaults (see `gen/gen_guc.py`): `server_version`
 //! `18.6`, `application_name` empty, `client_encoding` `UTF8`, `TimeZone` `UTC`, `server_encoding`

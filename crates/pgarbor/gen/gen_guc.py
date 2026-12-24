@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate crates/pgarbor/src/guc_table.rs from gen/pg_settings_full.csv.
 
-pg_settings_full.csv was dumped from the pinned PG18.6 oracle with:
+pg_settings_full.csv was dumped from the pinned PG18.7 oracle with:
   podman exec -i pgarbor-oracle psql -U postgres -X -c "\\copy (select name, setting, unit, category,
     short_desc, extra_desc, context, vartype, source, min_val, max_val, enumvals, boot_val, reset_val
     from pg_settings order by name) to stdout csv header"
@@ -21,7 +21,7 @@ REPORT = {
 
 # PGArbor default overrides (SHOW form): name -> value
 OVERRIDE = {
-    "server_version": "18.6",
+    "server_version": "18.7",
     "application_name": "",
     "client_encoding": "UTF8",
     "TimeZone": "UTC",
