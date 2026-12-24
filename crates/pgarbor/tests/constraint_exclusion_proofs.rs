@@ -42,3 +42,30 @@ fn contradicting_constants_make_a_result_without_rows() {
     assert_eq!(lines(&mut s, "EXPLAIN (COSTS OFF) SELECT * FROM t WHERE a = 1 AND a = 2"), never);
     assert_eq!(rows(&mut s, "SELECT count(*) FROM t WHERE a = 1 AND a = 2"), [vec![Datum::Int8(0)]]);
 }
+
+/// Above a join the other conditions stay beside the contradiction, so the partitions of the side that has it are
+/// pruned and the join is one empty result, not an `Append` of empty ones.
+#[test]
+fn a_contradiction_above_a_partitionwise_join_leaves_one_result() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE l (a int, b int) PARTITION BY RANGE (a);
+        CREATE TABLE l1 PARTITION OF l FOR VALUES FROM (0) TO (10);
+        CREATE TABLE l2 PARTITION OF l FOR VALUES FROM (10) TO (20);
+        CREATE TABLE r (a int, b int) PARTITION BY RANGE (b);
+        CREATE TABLE r1 PARTITION OF r FOR VALUES FROM (0) TO (10);
+        CREATE TABLE r2 PARTITION OF r FOR VALUES FROM (10) TO (20);
+        SET enable_partitionwise_join = on");
+    let sql = "EXPLAIN (COSTS OFF) SELECT * FROM (SELECT * FROM l WHERE a = 1 AND a = 2) t1 LEFT JOIN r t2 ON t1.a = t2.b";
+    assert_eq!(lines(&mut s, sql), ["Result", "  One-Time Filter: false"].map(Datum::text));
+}
+
+/// The value of an uncorrelated sub-query is a parameter, so its equality is evaluated after the other conditions.
+#[test]
+fn an_equality_with_an_initplan_value_is_evaluated_last() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t (a int, b int)");
+    let plan = lines(&mut s, "EXPLAIN (COSTS OFF) SELECT * FROM t WHERE a = (SELECT 1) AND b > 0");
+    assert_eq!(plan[..2], ["Seq Scan on t", "  Filter: ((b > 0) AND (a = (InitPlan 1).col1))"].map(Datum::text));
+}
