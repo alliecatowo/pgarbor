@@ -32,6 +32,10 @@ fn composite_type_is_not_altered_under_a_stored_expression() {
             ("ALTER TYPE b ADD ATTRIBUTE y int", ""),
         ],
     );
+    // A check of a domain over the type does not use it by being there.
+    execute(&mut s, "CREATE TYPE e AS (x int); CREATE DOMAIN de AS e CHECK (VALUE IS NOT NULL)");
+    execute(&mut s, "CREATE TABLE tt(x int); CREATE DOMAIN dt AS tt CHECK (VALUE IS NOT NULL)");
+    check(&mut s, &[("ALTER TYPE e ALTER ATTRIBUTE x TYPE bigint", ""), ("ALTER TABLE tt ALTER COLUMN x TYPE bigint", "")]);
 }
 
 /// CVE-2026-16237: `ON CONFLICT DO UPDATE` through a view does not touch a row the view hides.
