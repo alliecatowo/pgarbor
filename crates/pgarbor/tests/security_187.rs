@@ -712,3 +712,20 @@ fn drop_owned_revokes_as_the_current_user() {
     execute(&mut s, "DROP OWNED BY u");
     check(&mut s, &[(held, "f|f|f")]);
 }
+
+/// The byte counts in the DETAIL are PostgreSQL's: a delimiter and its value are asked for in one piece
+/// with a terminator, and `string_agg` counts the delimiter of its first row.
+#[test]
+fn joined_strings_report_the_sizes_postgresql_reports() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    for (sql, len, more) in [
+        ("SELECT length(concat_ws(repeat(',', 100000), VARIADIC array_fill('x'::text, array[20000])))", 1073710738, 100002),
+        ("SELECT length(array_to_string(array_fill('x'::text, array[20000]), repeat(',', 100000)))", 1073710738, 100002),
+        ("SELECT length(string_agg('x', repeat(',', 100000))) FROM generate_series(1, 20000)", 1073710737, 100000),
+    ] {
+        let error = s.simple_query(sql).expect_err(sql);
+        let detail = format!("Cannot enlarge string buffer containing {len} bytes by {more} more bytes.");
+        assert_eq!(error.detail.as_deref(), Some(detail.as_str()), "{sql}");
+    }
+}
