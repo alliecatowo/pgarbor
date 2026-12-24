@@ -274,7 +274,14 @@ impl Session {
         let result = match raw {
             SimpleStatement::Ordinary(stmt) => {
                 self.rule_results = Some(Vec::new());
-                let result = self.run_statement_started(stmt, &ParamValues::default(), started);
+                // A Query message has no parameters: a `$n` in an analyzed statement is 42P02 at once.
+                let result = if pgarbor_sql::binder::plhook::is_analyzed(&stmt.parsed) {
+                    pgarbor_sql::binder::plhook::no_parameters(&stmt.source, || {
+                        self.run_statement_started(stmt, &ParamValues::default(), started)
+                    })
+                } else {
+                    self.run_statement_started(stmt, &ParamValues::default(), started)
+                };
                 let added = self.rule_results.take().unwrap_or_default();
                 result.map(|output| with_rule_results(output, added))
             }

@@ -150,6 +150,15 @@ pub(crate) fn without_variables<T>(src: &SourceMap, f: impl FnOnce() -> T) -> T 
     f()
 }
 
+/// Run `f` for a statement of a simple Query message, which PostgreSQL analyzes with no parameter
+/// types and no values (`pg_analyze_and_rewrite_fixedparams` with zero parameters): every `$n` is
+/// 42P02 `there is no parameter $n` at parse analysis. The frame has no hook, so no name is a variable.
+pub fn no_parameters<T>(src: &SourceMap, f: impl FnOnce() -> T) -> T {
+    ACTIVE.with(|a| a.borrow_mut().push(Active { src, hook: None }));
+    let _guard = Guard;
+    f()
+}
+
 /// No name is a variable until the result is dropped: stored text is being bound
 /// ([`super::context::Binder::in_stored_text`]).
 pub(super) fn suspend() -> Guard {
