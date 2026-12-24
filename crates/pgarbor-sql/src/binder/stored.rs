@@ -575,6 +575,7 @@ fn push_range(b: &mut Binder, alias: &str, kind: RangeKind, columns: Vec<RangeCo
         columns,
         lateral: false,
         visible: true,
+        written_alias: false,
         access: AccessNeeded::default(),
     };
     add_range_entry(b, entry)?;
@@ -619,7 +620,7 @@ pub(crate) fn deparse_domain_check(env: &CatalogEnv, bound: &BoundExpr, opts: De
             None
         }
     }
-    let ctx = DeparseCtx { env: env as &dyn TypeEnv, catalog: env, namer: &DomainValue, opts, io: &pgarbor_types::IoConfig::default() };
+    let ctx = DeparseCtx { env: env as &dyn TypeEnv, catalog: env, namer: &DomainValue, opts, io: env.io_config() };
     nesting::readable(deparse_expr(&ctx, bound)?, parse_expr_text)
 }
 
@@ -633,7 +634,7 @@ pub(crate) fn print_relation_expr(
     let names = |attnum: i16| rel.and_then(|r| r.column(attnum)).map(|c| c.name.clone());
     let table = rel.map(|r| r.name.as_str());
     let namer = StoredColumnNamer { table, names: &names, row: table.map(quote_identifier).transpose()? };
-    let ctx = DeparseCtx { env: env as &dyn TypeEnv, catalog: env, namer: &namer, opts, io: &pgarbor_types::IoConfig::default() };
+    let ctx = DeparseCtx { env: env as &dyn TypeEnv, catalog: env, namer: &namer, opts, io: env.io_config() };
     nesting::readable(crate::deparse::query::deparse_expr_in_lines(&ctx, bound)?, parse_expr_text)
 }
 
@@ -643,7 +644,7 @@ pub(crate) fn print_converted_expr(env: &CatalogEnv, bound: &BoundExpr, rel: &Re
     let text = print_relation_expr(env, bound, Some(rel), opts)?;
     let names = |attnum: i16| rel.column(attnum).map(|c| c.name.clone());
     let namer = StoredColumnNamer { table: Some(&rel.name), names: &names, row: Some(quote_identifier(&rel.name)?) };
-    let ctx = DeparseCtx { env: env as &dyn TypeEnv, catalog: env, namer: &namer, opts, io: &pgarbor_types::IoConfig::default() };
+    let ctx = DeparseCtx { env: env as &dyn TypeEnv, catalog: env, namer: &namer, opts, io: env.io_config() };
     Ok(if wrapped_under_conversion(&ctx, bound) { format!("({text})") } else { text })
 }
 
@@ -819,7 +820,7 @@ mod tests {
                 sql_at_local: false,
                 identity_next: false,
                 input_collation: 0,
-                packed_arg: false,
+                packed_arg: false, written_args: None,
             })),
             TypeId::INT4,
         )

@@ -1617,7 +1617,7 @@ impl<'e> Printer<'e> {
                     let own = &entry.columns[..entry.columns.len().saturating_sub(usize::from(*with_ordinality))];
                     let names: Vec<String> = own.iter().filter(|c| !c.dropped).map(|c| c.name.clone()).collect();
                     // A column list can only follow an alias, whatever the alias is called.
-                    if refname != default_name || declared != names {
+                    if entry.written_alias || refname != default_name || declared != names {
                         self.push_alias(&refname)?;
                     }
                     if declared != names {
@@ -2891,6 +2891,7 @@ mod tests {
                 .collect(),
             lateral: false,
             visible: true,
+            written_alias: false,
             access: AccessNeeded::default(),
         }
     }
@@ -3012,7 +3013,7 @@ mod tests {
                 sql_at_local: false,
                 identity_next: false,
                 input_collation: 0,
-                packed_arg: false,
+                packed_arg: false, written_args: None,
             })),
             TypeId::TEXT,
         );
@@ -3171,6 +3172,7 @@ mod tests {
             }],
             lateral: false,
             visible: true,
+            written_alias: false,
             access: AccessNeeded::default(),
         });
         sel.from.push(FromItem::Range(1));

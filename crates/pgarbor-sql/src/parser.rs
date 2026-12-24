@@ -6076,7 +6076,12 @@ fn statement_head(toks: &[TokenWithSpan]) -> Option<usize> {
 /// is returned as it is.
 fn mark_subscript_targets(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
     let mut found: Vec<IndirectedTarget> = Vec::new();
-    if let Some(head) = statement_head(toks) {
+    // `PREPARE name [(types)] AS statement` writes its targets as the statement itself would.
+    let prepared = statement_head(toks).and_then(|head| match bare_word(&toks[head].token).as_deref() {
+        Some("PREPARE") => next_significant(toks, find_depth0_word(toks, head + 1, "AS")? + 1),
+        _ => Some(head),
+    });
+    if let Some(head) = prepared {
         match bare_word(&toks[head].token).as_deref() {
             Some("UPDATE") => {
                 if let Some(set) = find_depth0_word(toks, head + 1, "SET") {
@@ -6097,6 +6102,22 @@ fn mark_subscript_targets(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec
                     }
                 }
             }
+            Some("MERGE") => {
+                let mut at = head + 1;
+                while let Some(upd) = find_depth0_word(toks, at, "UPDATE") {
+                    if let Some(set) = next_significant(toks, upd + 1).filter(|&set| bare_word(&toks[set].token).as_deref() == Some("SET")) {
+                        scan_target_list(toks, set + 1, &["RETURNING"], false, &mut found);
+                    }
+                    at = upd + 1;
+                }
+                let mut at = head + 1;
+                while let Some(ins) = find_depth0_word(toks, at, "INSERT") {
+                    if let Some(open) = next_significant(toks, ins + 1).filter(|&k| toks[k].token == Token::LParen) {
+                        scan_target_list(toks, open + 1, &[], true, &mut found);
+                    }
+                    at = ins + 1;
+                }
+            }
             _ => {}
         }
     }
@@ -6104,6 +6125,8 @@ fn mark_subscript_targets(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec
         return Ok(toks.to_vec());
     }
     found.sort_unstable();
+    // A MERGE list runs on into the clauses after it, which are scanned again.
+    found.dedup();
     let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len() + 2 * found.len());
     let mut at = 0usize;
     for (name, first, last, whole_entry) in found {
@@ -6143,6 +6166,7 @@ fn assigned_value_extent(toks: &[TokenWithSpan], last: usize) -> Option<(usize, 
     let mut depth = 0usize;
     let mut previous: Option<String> = None;
     let mut end = eq + 1;
+    let mut cases = 0usize;
     while let Some(t) = toks.get(end) {
         match &t.token {
             Token::EOF => break,
@@ -6155,8 +6179,15 @@ fn assigned_value_extent(toks: &[TokenWithSpan], last: usize) -> Option<(usize, 
         if !matches!(t.token, Token::Whitespace(_)) {
             let word = bare_word(&t.token);
             // `IS [NOT] DISTINCT FROM` is an operator, not the FROM clause.
+            match word.as_deref() {
+                Some("CASE") => cases += 1,
+                Some("END") => cases = cases.saturating_sub(1),
+                _ => {}
+            }
             let clause = match word.as_deref() {
                 Some("WHERE" | "RETURNING") => true,
+                // The next clause of a MERGE, as opposed to a branch of CASE.
+                Some("WHEN") => cases == 0,
                 Some("FROM") => previous.as_deref() != Some("DISTINCT"),
                 _ => false,
             };
@@ -6202,6 +6233,13 @@ fn scan_target_list(
                 // subscript anywhere in its path (`c.tags[2]`, `l[1].z`) needs the rewrite.
                 let subscripted =
                     |&(first, last): &(usize, usize)| toks[first..=last].iter().any(|t| t.token == Token::LBracket);
+                // `(a[1], b) = ..`: a subscripted entry of a multiple-column item travels as its text.
+                if !insert_list && matches!(t, Token::LParen) {
+                    let mut inner = Vec::new();
+                    scan_target_list(toks, i + 1, &[], true, &mut inner);
+                    inner.retain(|&(_, first, last, _)| subscripted(&(first, last)));
+                    found.append(&mut inner);
+                }
                 if let Some((first, last)) = indirection_extent(toks, i).filter(|e| insert_list || subscripted(e)) {
                     found.push((i, first, last, insert_list));
                     i = last + 1;
@@ -9142,7 +9180,7 @@ fn cast_operand_start(toks: &[TokenWithSpan], sig: &[usize], end: usize) -> Opti
     const NOT_CALL: &[&str] = &[
         "AND", "OR", "NOT", "IN", "ON", "WHERE", "SELECT", "WHEN", "THEN", "ELSE", "BY", "FROM", "AS", "IS", "LIKE", "ILIKE",
         "BETWEEN", "ANY", "ALL", "SOME", "EXISTS", "JOIN", "USING", "HAVING", "LIMIT", "OFFSET", "SET", "RETURNING",
-        "VALUES", "DISTINCT", "UNION", "EXCEPT", "INTERSECT", "ESCAPE", "SIMILAR", "OVER", "WITH", "DO", "INTO", "CASE",
+        "VALUES", "DISTINCT", "UNION", "EXCEPT", "INTERSECT", "ESCAPE", "SIMILAR", "OVER", "WITH", "DO", "INTO", "CASE", "DEFAULT",
     ];
     let tok = |k: usize| &toks[sig[k]].token;
     // Start of the open bracket matching the closing one at `close`.

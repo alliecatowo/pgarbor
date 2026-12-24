@@ -246,7 +246,7 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
                     }
                     number += 1;
                     let whole = if reads_last_row(a, last, &row, number)? { &row } else { own.as_ref().unwrap_or(&row) };
-                    pairs.extend(assign_fields(a, whole));
+                    pairs.extend(assign_fields(st, target, a, whole)?);
                 }
                 let mut mapped = Vec::with_capacity(pairs.len());
                 for (attnum, e) in pairs {
@@ -350,6 +350,8 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
         target_system: crate::build_dml::target_system(&in_vars, 0, m.target_rt),
         returning_system: system,
         returning_versions: false,
+        returning_routed_system: crate::build_dml::reads_routed_system(st, m.target.oid, &m.returning, &[target_rt, new_rt])?,
+        returning_routed_old_system: crate::build_dml::reads_routed_system(st, m.target.oid, &m.returning, &[old_rt])?,
         merge: Some(MergeSpec { source_marker_slot: marker_slot, target_slots, on_condition, actions }),
     };
     Ok(st.new_node(NodeKind::ModifyTable(Box::new(node)), out))

@@ -464,22 +464,25 @@ pub(crate) fn before_statement_once(cx: &mut ExecContext, relation: Oid, event: 
 }
 
 /// Whether `queued` is an AFTER STATEMENT call for this table and event.
-pub(crate) fn is_after_statement(queued: &AfterEvent, relation: Oid, event: TriggerEvent) -> bool {
-    matches!(queued, AfterEvent::Trigger { table, event: e, old: None, new: None, .. }
-        if (*table, *e) == (relation, event))
+pub(crate) fn is_after_statement(queued: &AfterEvent, relation: Oid, event: TriggerEvent, entry: usize) -> bool {
+    matches!(queued, AfterEvent::Trigger { table, event: e, old: None, new: None, tables, .. }
+        if (*table, *e, *tables) == (relation, event, Some(entry)))
 }
 
 /// Queue the AFTER STATEMENT triggers of one event behind the row events queued so far. A later part
 /// of the statement that writes the same table with the same event replaces the earlier calls, also
 /// with a different set of triggers or none (PG `cancel_prior_stmt_triggers`).
 pub(crate) fn queue_after_statement(cx: &mut ExecContext, relation: Oid, event: TriggerEvent, updated: &[i16]) -> Result<()> {
-    cx.stmt.after.retain(|queued| !is_after_statement(queued, relation, event));
-    cx.stmt.requeued_after.push((relation, event));
+    // Only calls made for the same transition tables are replaced: once a trigger has read them, a later
+    // part collects its rows afresh and has calls of its own.
+    let entry = change_entry(cx, relation, event);
+    cx.stmt.after.retain(|queued| !is_after_statement(queued, relation, event, entry));
+    cx.stmt.requeued_after.push((relation, event, entry));
     let triggers = select(cx, relation, TriggerTiming::After, false, event, updated);
     for trigger in triggers {
         let width = table_desc(cx, relation)?.ncols();
         if condition_holds(cx, &trigger, width, None, None)? {
-            let tables = has_transition_tables(&trigger).then(|| change_entry(cx, relation, event));
+            let tables = Some(entry);
             let role = cx.se.env.current_user();
             cx.stmt.after.push(AfterEvent::Trigger {
                 trigger: trigger.oid,
@@ -543,7 +546,7 @@ pub(crate) fn fire_after(
     let Some(trigger) = found else { return Ok(()) };
     let td = table_desc(cx, table)?;
     let mut readable = TransitionTables::default();
-    if let Some(change) = tables.and_then(|i| cx.stmt.changes.get_mut(i)) {
+    if let Some(change) = tables.and_then(|i| cx.stmt.changes.get_mut(i)).filter(|_| has_transition_tables(&trigger)) {
         change.closed = true;
         for (name, rows) in [(&trigger.old_table, &change.old), (&trigger.new_table, &change.new)] {
             if let Some(name) = name {

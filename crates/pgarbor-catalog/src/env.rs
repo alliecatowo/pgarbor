@@ -27,6 +27,8 @@ pub struct CatalogEnv {
     replica_role: bool,
     /// The `check_function_bodies` GUC; `false` skips SQL and PL/pgSQL body validation at CREATE FUNCTION.
     check_function_bodies: bool,
+    /// The `standard_conforming_strings` GUC; `false` lexes plain `'...'` literals of PL/pgSQL bodies with backslash escapes.
+    standard_strings: bool,
     /// The `icu_validation_level` GUC; `None` = `disabled`.
     icu_validation_level: Option<Severity>,
     /// `plpgsql.extra_errors` and `plpgsql.extra_warnings` as bits (`CatalogEnv::XCHECK_*`).
@@ -169,6 +171,7 @@ impl CatalogEnv {
             row_security: true,
             replica_role: false,
             check_function_bodies: true,
+            standard_strings: true,
             icu_validation_level: Some(Severity::Warning),
             plpgsql_extra_errors: 0,
             plpgsql_extra_warnings: 0,
@@ -323,6 +326,17 @@ impl CatalogEnv {
     /// The `check_function_bodies` GUC as of statement start.
     pub fn check_function_bodies(&self) -> bool {
         self.check_function_bodies
+    }
+
+    /// Same env with the `standard_conforming_strings` setting.
+    pub fn with_standard_strings(mut self, on: bool) -> CatalogEnv {
+        self.standard_strings = on;
+        self
+    }
+
+    /// The `standard_conforming_strings` GUC as of statement start.
+    pub fn standard_strings(&self) -> bool {
+        self.standard_strings
     }
 
     /// Same env with the `row_security` setting.

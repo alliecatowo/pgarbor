@@ -57,8 +57,8 @@ use pgarbor_common::{KvRead, Oid, PgError, Result, RowHeader, SqlState};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use crate::tablesample::Sampler;
-use pgarbor_plan::explain_fmt::ScanCounters;
-use pgarbor_plan::plan::{BitmapIndexScan, IndexBounds, IndexScan, KeyEq, PlanNode, RangeEnd, ResultNode, ScanDirection, SeqScan, TableRef, TidSearch, TidTest, TransitionScan, ValuesScan, VirtualScan};
+use pgarbor_plan::explain_fmt::{NodeActual, ScanCounters};
+use pgarbor_plan::plan::{BitmapIndexScan, IndexBounds, IndexScan, KeyEq, NodeKind, PlanNode, RangeEnd, ResultNode, ScanDirection, SeqScan, TableRef, TidSearch, TidTest, TransitionScan, ValuesScan, VirtualScan};
 use pgarbor_sql::ir::BoundExpr;
 use pgarbor_types::cast::CastContext;
 use pgarbor_types::compare::cmp_datums;
@@ -1210,6 +1210,8 @@ struct VirtualScanSource {
     index: Option<crate::catalog_index::CatalogIndex>,
     /// System columns after them.
     system: Vec<i16>,
+    /// What `EXPLAIN ANALYZE` measures of the nodes below a bitmap scan of a catalog.
+    bitmap: Option<BitmapCounts>,
     eq_filters: Vec<(i16, BoundExpr)>,
     filter: Option<BoundExpr>,
     locked: bool,
@@ -1229,7 +1231,9 @@ impl VirtualScanSource {
         let mut eq: Vec<(usize, Datum)> = Vec::with_capacity(self.eq_filters.len());
         // The position of a row is its place among all rows.
         let numbered = self.system.contains(&CTID);
-        for (attnum, expr) in self.eq_filters.iter().filter(|_| !numbered) {
+        // Every row of the catalog is looked at to count what each index of a bitmap finds.
+        let all_rows = numbered || self.bitmap.is_some();
+        for (attnum, expr) in self.eq_filters.iter().filter(|_| !all_rows) {
             let value = eval(ex, expr, &[])?;
             // A NULL hint can never match; the complete `filter` is re-applied anyway, so skip it.
             if matches!(value, Datum::Null) {
@@ -1256,6 +1260,9 @@ impl VirtualScanSource {
         };
         if !self.system.is_empty() {
             self.add_system_columns(ex, &mut rows, is_sequence)?;
+        }
+        if let Some(bitmap) = &self.bitmap {
+            bitmap.add(ex, &rows)?;
         }
         if let Some(index) = &self.index {
             index.apply(ex, &mut rows)?;
@@ -1355,17 +1362,64 @@ impl RowSource for VirtualScanSource {
     }
 }
 
+/// The nodes below a bitmap scan of a catalog, which answers from the catalog's rows and not from them:
+/// the number of each, and the conditions of those that search an index.
+struct BitmapCounts {
+    stats: Rc<std::cell::RefCell<Vec<NodeActual>>>,
+    nodes: Vec<(usize, Option<Vec<BoundExpr>>)>,
+}
+
+impl BitmapCounts {
+    /// Numbers the nodes under `source` in plan order, and keeps them where statistics are collected.
+    fn of(b: &mut BuildCtx, source: &PlanNode) -> Option<BitmapCounts> {
+        fn number(b: &mut BuildCtx, node: &PlanNode, out: &mut Vec<(usize, Option<Vec<BoundExpr>>)>) {
+            let at = b.number();
+            let conditions = match &node.kind {
+                NodeKind::BitmapIndexScan(n) => {
+                    b.relations.push(n.index.oid);
+                    Some(n.index_cond.clone())
+                }
+                _ => None,
+            };
+            out.push((at, conditions));
+            node.children().into_iter().for_each(|child| number(b, child, out));
+        }
+        let mut nodes = Vec::new();
+        number(b, source, &mut nodes);
+        b.stats.clone().map(|stats| BitmapCounts { stats, nodes })
+    }
+
+    /// One search of each, for the catalog's `rows`. As in PostgreSQL, a `BitmapAnd` or `BitmapOr` counts none.
+    fn add(&self, ex: &mut Executor, rows: &[Row]) -> Result<()> {
+        for (at, conditions) in &self.nodes {
+            let mut found = 0u32;
+            if let Some(conditions) = conditions {
+                for row in rows {
+                    ex.check_interrupts()?;
+                    found += u32::from(passes(ex, conditions, row)?);
+                }
+            }
+            if let Some(node) = self.stats.borrow_mut().get_mut(*at) {
+                node.loops += 1;
+                node.rows += f64::from(found);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The rows of a system catalog that a bitmap of its indexes finds, in the order of a sequential scan.
 pub(crate) fn build_catalog_bitmap_scan(node: &PlanNode, n: &pgarbor_plan::plan::BitmapHeapScan, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
     require_virtual_select(b, &n.table)?;
     // The conditions to recheck say what the bitmap finds.
-    let conditions = n.recheck.iter().chain(&n.filter).cloned().collect();
+    let conditions: Vec<BoundExpr> = n.recheck.iter().chain(&n.filter).cloned().collect();
     Ok(Box::new(VirtualScanSource {
         oid: n.table.oid,
         index: None,
         width: node.width(),
         system: Vec::new(),
-        eq_filters: Vec::new(),
+        bitmap: BitmapCounts::of(b, &n.source),
+        eq_filters: pgarbor_plan::system_index::equality_hints(&b.cx.se.env, &conditions),
         filter: pgarbor_plan::system_index::all_of(conditions),
         locked: false,
         loaded: false,
@@ -1378,12 +1432,14 @@ pub(crate) fn build_catalog_bitmap_scan(node: &PlanNode, n: &pgarbor_plan::plan:
 /// The rows of a system catalog through one of its indexes.
 fn build_catalog_index_scan(node: &PlanNode, n: &IndexScan, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
     require_virtual_select(b, &n.table)?;
+    let conditions: Vec<BoundExpr> = n.index_cond.iter().chain(&n.filter).cloned().collect();
     Ok(Box::new(VirtualScanSource {
         oid: n.table.oid,
         index: Some(crate::catalog_index::CatalogIndex::new(n)),
         width: node.width(),
         system: Vec::new(),
-        eq_filters: crate::catalog_index::equalities(n),
+        bitmap: None,
+        eq_filters: pgarbor_plan::system_index::equality_hints(&b.cx.se.env, &conditions),
         filter: n.filter.clone(),
         locked: false,
         loaded: false,
@@ -1411,6 +1467,7 @@ pub fn build_virtual_scan(node: &PlanNode, n: &VirtualScan, b: &mut BuildCtx) ->
         index: None,
         width: node.width().saturating_sub(n.system.len()),
         system: n.system.clone(),
+        bitmap: None,
         eq_filters: n.eq_filters.clone(),
         filter: n.filter.clone(),
         locked: false,

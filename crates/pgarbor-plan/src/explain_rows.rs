@@ -1,6 +1,6 @@
 //! The rows that the expressions of a data-modifying node read by position, as terms EXPLAIN can write. The executor
 //! lays them out as `build_dml` says.
-use pgarbor_sql::ir::BoundExpr;
+use pgarbor_sql::ir::{BoundExpr, ExprKind};
 
 use crate::build_dml::TABLEOID_ATTNUM;
 use crate::plan::ModifyTarget;
@@ -49,6 +49,28 @@ impl DmlRows {
         }
         row
     }
+}
+
+/// `e` with the row constructors that stand for a whole row of one of the `columns` wide versions of the target named
+/// as that row again: PG prints `t.*`.
+pub(crate) fn name_whole_rows(e: BoundExpr, columns: usize) -> BoundExpr {
+    let whole = e.clone().transform(&mut |x: BoundExpr| {
+        let ExprKind::Row(row) = &x.kind else { return Ok(x) };
+        if row.explicit_cast || x.ty.oid == pgarbor_types::oids::RECORD || row.args.len() != columns {
+            return Ok(x);
+        }
+        let column = |a: &BoundExpr| match &a.kind {
+            ExprKind::Column(c) if c.levels_up == 0 && c.attnum > 0 => Some((c.rt_index, c.attnum)),
+            _ => None,
+        };
+        let Some(read) = row.args.iter().map(column).collect::<Option<Vec<_>>>() else { return Ok(x) };
+        let in_order = read.windows(2).all(|w| w[0].0 == w[1].0 && w[0].1 < w[1].1);
+        Ok(match read.first() {
+            Some((rt, _)) if in_order => BoundExpr::column(0, *rt, 0, x.ty),
+            _ => x,
+        })
+    });
+    whole.unwrap_or(e)
 }
 
 fn version(target: &ModifyTarget, rt: u32) -> Vec<BoundExpr> {

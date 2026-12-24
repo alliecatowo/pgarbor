@@ -371,6 +371,7 @@ fn eval_key(ex: &mut Executor, exprs: &[BoundExpr], cols: &[KeyColumn], row: &[D
     if has_null {
         return Ok(None);
     }
+    pgarbor_types::keycodec::refuse_indeterminate_hash(cols, &values)?;
     let bytes = encode_key_vec(&ex.se().env, cols, &values)?;
     Ok(Some(bytes))
 }

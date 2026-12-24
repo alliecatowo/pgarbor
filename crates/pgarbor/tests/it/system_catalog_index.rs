@@ -53,3 +53,91 @@ fn a_plain_role_gets_the_same_catalog_plan() {
     s.simple_query("CREATE ROLE plain; SET ROLE plain").expect("setup");
     assert_eq!(lines(&mut s, sql), superuser);
 }
+
+/// A locked row of `pg_class` is known by its `oid`, so no index-only scan answers it.
+#[test]
+fn rows_of_pg_class_are_locked_through_an_index_scan() {
+    let db = Database::in_memory().expect("create");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    s.simple_query("CREATE TABLE t5 (a int)").expect("setup");
+    for (lock, name) in [("FOR UPDATE", "pg_type"), ("FOR SHARE", "t5")] {
+        let sql = format!("SELECT relname::text FROM pg_class WHERE relname = '{name}' {lock}");
+        assert_eq!(lines(&mut s, &sql), [name]);
+        assert_eq!(
+            lines(&mut s, &format!("EXPLAIN (COSTS OFF) {sql}")),
+            [
+                "LockRows".to_string(),
+                "  ->  Index Scan using pg_class_relname_nsp_index on pg_class".to_string(),
+                format!("        Index Cond: (relname = '{name}'::name)"),
+            ]
+        );
+    }
+    assert_eq!(
+        lines(&mut s, "EXPLAIN (COSTS OFF) SELECT oid FROM pg_class WHERE oid = 1259 FOR UPDATE"),
+        ["LockRows", "  ->  Index Scan using pg_class_oid_index on pg_class", "        Index Cond: (oid = '1259'::oid)"]
+    );
+    s.simple_query("CREATE ROLE plain; SET ROLE plain").expect("role");
+    let refused = s.simple_query("SELECT relname FROM pg_class WHERE relname = 't5' FOR UPDATE").expect_err("no privilege");
+    assert_eq!(refused.to_string(), "ERROR: permission denied for table pg_class (42501)");
+}
+
+/// Catalogs joined to a few rows are searched by the values of those rows, through their indexes.
+#[test]
+fn joined_catalogs_are_searched_by_the_values_of_outer_rows() {
+    let db = Database::in_memory().expect("create");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let plan = lines(
+        &mut s,
+        "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) \
+         SELECT typ.typname, cls.relkind, proc.proname FROM pg_type typ LEFT JOIN pg_class cls ON cls.oid = typ.typrelid \
+         LEFT JOIN pg_proc proc ON proc.oid = typ.typreceive WHERE typ.typname IN ('int4', 'pg_class')",
+    );
+    assert_eq!(
+        plan,
+        [
+            "Nested Loop Left Join (actual rows=2.00 loops=1)",
+            "  ->  Nested Loop Left Join (actual rows=2.00 loops=1)",
+            "        ->  Bitmap Heap Scan on pg_type typ (actual rows=2.00 loops=1)",
+            "              Recheck Cond: (typname = ANY ('{int4,pg_class}'::name[]))",
+            "              ->  Bitmap Index Scan on pg_type_typname_nsp_index (actual rows=2.00 loops=1)",
+            "                    Index Cond: (typname = ANY ('{int4,pg_class}'::name[]))",
+            "        ->  Index Scan using pg_class_oid_index on pg_class cls (actual rows=0.50 loops=2)",
+            "              Index Cond: (oid = typ.typrelid)",
+            "  ->  Index Scan using pg_proc_oid_index on pg_proc proc (actual rows=1.00 loops=2)",
+            "        Index Cond: (oid = (typ.typreceive)::oid)",
+        ]
+    );
+    let plan = lines(
+        &mut s,
+        "EXPLAIN (COSTS OFF) SELECT c.relname, a.attname FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid \
+         WHERE c.relname = 'pg_class' AND a.attnum > 0",
+    );
+    assert_eq!(
+        plan,
+        [
+            "Nested Loop",
+            "  ->  Index Scan using pg_class_relname_nsp_index on pg_class c",
+            "        Index Cond: (relname = 'pg_class'::name)",
+            "  ->  Index Scan using pg_attribute_relid_attnum_index on pg_attribute a",
+            "        Index Cond: ((attrelid = c.oid) AND (attnum > 0))",
+        ]
+    );
+}
+
+/// Zero is the domain of every table constraint, whichever way the rows are found. The counts are
+/// PostgreSQL 18.6's.
+#[test]
+fn constraints_of_no_domain_are_found_by_every_scan() {
+    let db = Database::in_memory().expect("create");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    s.simple_query("CREATE DOMAIN d AS int CONSTRAINT dc CHECK (value > 0); CREATE TABLE k (a int PRIMARY KEY, b d CHECK (b > 1))")
+        .expect("setup");
+    for settings in ["SET enable_indexscan = on", "SET enable_indexscan = off; SET enable_bitmapscan = off"] {
+        s.simple_query(settings).expect("settings");
+        for zero in ["0", "'0'::oid", "0::int8"] {
+            assert_eq!(lines(&mut s, &format!("SELECT count(*)::text FROM pg_constraint WHERE contypid = {zero}")), ["195"]);
+        }
+        let domain = "SELECT conname::text FROM pg_constraint WHERE contypid = 'd'::regtype";
+        assert_eq!(lines(&mut s, domain), ["dc"]);
+    }
+}

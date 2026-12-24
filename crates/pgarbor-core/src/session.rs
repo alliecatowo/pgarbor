@@ -9,6 +9,7 @@
 use crate::engine::Engine;
 use crate::error;
 use crate::sequence::SessionSequences;
+use crate::session_numbers::SessionNumbers;
 use crate::types::{SessionId, TxnState};
 use pgarbor_common::{BranchId, CommitSeq, Oid, PgError, Result, Severity, SqlState, TxnId};
 use std::collections::hash_map::RandomState;
@@ -153,6 +154,8 @@ pub struct Activity {
     pub query: String,
     /// Unix microseconds: `statement_timestamp()` and `now()` are read back from these.
     pub query_start_us: Option<u64>,
+    /// The identifier of the current or last statement, while identifiers are computed.
+    pub query_id: Option<i64>,
     pub xact_start_us: Option<u64>,
     pub state_change_ms: u64,
     /// Set once the current transaction has written (PG assigns an xid on first write).
@@ -190,6 +193,8 @@ pub struct CopyProgress {
 #[derive(Debug)]
 pub struct SessionShared {
     pub id: SessionId,
+    /// PostgreSQL's `ProcNumber` (see `session_numbers`); -1 for a prepared transaction's stand-in.
+    pub number: i32,
     pub branch: BranchId,
     /// Branch name at attach time (refreshed by `Engine::rename_branch`; display only).
     pub branch_name: Mutex<String>,
@@ -265,6 +270,7 @@ impl SessionShared {
     pub(crate) fn detached(id: SessionId, branch: BranchId, branch_name: &str, database_oid: Oid) -> Arc<SessionShared> {
         Arc::new(SessionShared {
             id,
+            number: -1,
             branch,
             branch_name: Mutex::new(branch_name.to_string()),
             database_oid,
@@ -286,6 +292,7 @@ impl SessionShared {
                 state: BackendState::Idle,
                 query: String::new(),
                 query_start_us: None,
+                query_id: None,
                 xact_start_us: None,
                 state_change_ms: 0,
                 backend_xid: None,
@@ -377,6 +384,8 @@ pub struct SessionRegistry {
     pub(crate) sessions: RwLock<HashMap<SessionId, Arc<SessionShared>>>,
     /// Next pid candidate.
     pub(crate) next_pid: Mutex<i32>,
+    /// Session numbers. Locked after `sessions`.
+    numbers: Mutex<SessionNumbers>,
     /// Databases being dropped or copied from, which admit no session until that transaction ends
     /// (PG's lock on the database object). Locked before `sessions`.
     closed: Mutex<Vec<(TxnId, BranchId, Oid)>>,
@@ -388,6 +397,7 @@ impl SessionRegistry {
         SessionRegistry {
             sessions: RwLock::new(HashMap::new()),
             next_pid: Mutex::new(FIRST_PID),
+            numbers: Mutex::default(),
             closed: Mutex::new(Vec::new()),
             reopened: Condvar::new(),
         }
@@ -441,8 +451,13 @@ impl SessionRegistry {
             found
         };
         let cancel_key = random_bytes(req.cancel_key_len.clamp(4, 256))?;
+        // Fewer than `max_sessions` sessions are live, so one of as many numbers is free.
+        let limit = i32::try_from(max_sessions).unwrap_or(i32::MAX);
+        let number = self.numbers.lock().unwrap_or_else(|e| e.into_inner()).take(limit)
+            .ok_or_else(|| PgError::internal("no free session number"))?;
         let shared = Arc::new(SessionShared {
             id,
+            number,
             branch,
             branch_name: Mutex::new(branch_name.to_string()),
             database_oid: req.database_oid,
@@ -464,6 +479,7 @@ impl SessionRegistry {
                 state: BackendState::Idle,
                 query: String::new(),
                 query_start_us: None,
+                query_id: None,
                 xact_start_us: None,
                 state_change_ms: now_ms,
                 backend_xid: None,
@@ -513,7 +529,16 @@ impl SessionRegistry {
     /// Remove a session; returns whether it was registered.
     pub fn unregister(&self, id: SessionId) -> Result<bool> {
         let mut sessions = self.sessions.write().unwrap_or_else(|e| e.into_inner());
-        Ok(sessions.remove(&id).is_some())
+        let removed = sessions.remove(&id);
+        if let Some(session) = &removed {
+            self.numbers.lock().unwrap_or_else(|e| e.into_inner()).give_back(session.number);
+        }
+        Ok(removed.is_some())
+    }
+
+    /// The live session with PostgreSQL's `ProcNumber` `number`.
+    pub fn by_number(&self, number: i32) -> Option<Arc<SessionShared>> {
+        self.sessions.read().unwrap_or_else(|e| e.into_inner()).values().find(|s| s.number == number).cloned()
     }
 
     pub fn get(&self, id: SessionId) -> Option<Arc<SessionShared>> {

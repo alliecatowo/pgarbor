@@ -102,6 +102,9 @@ impl<'a> RelEstimate<'a> {
     /// `None` for a relation without stored rows (or, in tests, without a catalog entry).
     pub fn of(st: &PlannerState<'a>, table: Oid) -> Result<Option<RelEstimate<'a>>> {
         let env = st.ctx.env;
+        if let Some(catalog) = crate::system_index::estimate(st, table) {
+            return Ok(Some(catalog));
+        }
         let Some(rel) = env.snapshot().relation(table).filter(|r| r.kind.has_storage()) else { return Ok(None) };
         let stats = env.snapshot().relation_stats(table).map(|s| &**s);
         let written = st.ctx.rows_written.as_ref().map_or(Ok(None), |of| of(table))?;
@@ -492,7 +495,6 @@ impl<'a> RelEstimate<'a> {
     }
 
     fn comparison(&self, e: &BoundExpr) -> f64 {
-        eprintln!("CMP {:?}", match &e.kind { ExprKind::Op(o) => format!("{:?}", o.args[0].kind), _ => String::new() });
         let Some(t) = column_test(self.env, e) else {
             // Not a column against a value: a user's estimator then has its default to give.
             return match &e.kind {
@@ -668,7 +670,6 @@ impl<'a> RelEstimate<'a> {
     /// `scalarineqsel` as the reader of the table sees it: an operator that may not be shown the values takes
     /// half of the rows that are not NULL, if the column has statistics at all.
     fn ordered(&self, t: &ColumnTest) -> Option<f64> {
-        eprintln!("ORD attnum={} call={} col={} sorted={}", t.attnum, self.may_call(t.attnum, t.proc), self.column(t.attnum).is_some(), t.sorted);
         if self.may_call(t.attnum, t.proc) {
             return self.inequality(t);
         }

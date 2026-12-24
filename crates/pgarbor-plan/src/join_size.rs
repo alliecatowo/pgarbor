@@ -12,6 +12,7 @@ use crate::context::PlannerState;
 use crate::cost;
 use crate::join_cost::Span;
 use crate::logical::{LogicalNode, LogicalPlan, LogicalScan, ScanSource};
+use crate::plan::TableRef;
 use crate::narrow::scan_of;
 use crate::plan::JoinType;
 use crate::pushdown::is_volatile;
@@ -125,7 +126,7 @@ pub(crate) fn values_of_scan<'a>(st: &PlannerState<'a>, level: u32, scan: &Logic
     if let Some(rel) = tree_of(st, level, scan)? {
         return Ok(Values { tuples: rel.tuples, rows, unique: false, column: Some((rel, attnum)) });
     }
-    if let ScanSource::Table { table, is_virtual: false } | ScanSource::Sample { table, .. } = &scan.source {
+    if let Some(table) = estimated_table(scan) {
         if let Some(rel) = RelEstimate::of(st, table.oid)? {
             return Ok(Values { tuples: rel.tuples, rows, unique: false, column: Some((rel, attnum)) });
         }
@@ -295,11 +296,10 @@ pub(crate) fn joint_bucket<'p>(
         let Some(scan) = scan_of(rt).filter(|_| vars.len() > 1) else { continue };
         let rel = match (tree_of(st, level, scan)?, &scan.source) {
             (Some(rel), _) => rel,
-            (None, ScanSource::Table { table, is_virtual: false }) => match RelEstimate::of(st, table.oid)? {
+            (None, _) => match estimated_table(scan).map(|table| RelEstimate::of(st, table.oid)).transpose()?.flatten() {
                 Some(rel) => rel,
                 None => continue,
             },
-            _ => continue,
         };
         while let Some((counted, n)) = rel.counted_together(&vars) {
             if n > 0.0 {
@@ -381,9 +381,16 @@ fn stored_of<'a>(st: &PlannerState<'a>, input: &LogicalPlan, rt: u32) -> Result<
     if let Some(rel) = tree_of(st, input.level, scan)? {
         return Ok(Some(rel));
     }
+    estimated_table(scan).map_or(Ok(None), |table| RelEstimate::of(st, table.oid))
+}
+
+/// The table `scan` reads, if something may be known of its size and values: a stored table or a system
+/// catalog with indexes.
+fn estimated_table(scan: &LogicalScan) -> Option<&TableRef> {
     match &scan.source {
-        ScanSource::Table { table, is_virtual: false } | ScanSource::Sample { table, .. } => RelEstimate::of(st, table.oid),
-        _ => Ok(None),
+        ScanSource::Table { table, is_virtual } if !is_virtual || crate::system_index::is_indexed_catalog(table.oid) => Some(table),
+        ScanSource::Sample { table, .. } => Some(table),
+        _ => None,
     }
 }
 

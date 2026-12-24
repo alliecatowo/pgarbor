@@ -90,6 +90,10 @@ pub struct Session {
     /// COPY endpoint installed by the wire layer / embedder for `COPY ... STDIN/STDOUT` statements
     /// (see [`Session::set_copy_channel`]); `None` = `pgarbor_exec::execute::NoCopyChannel` (0A000 on use).
     pub(crate) copy_channel: Option<Box<dyn pgarbor_exec::copy::CopyChannel>>,
+    /// Takes the rows of a running query ([`Session::set_row_sink`]).
+    pub(crate) row_sink: Option<std::rc::Rc<std::cell::RefCell<dyn crate::row_stream::RowSink>>>,
+    /// The running statement has sent rows to the client, so it cannot be run again.
+    pub(crate) rows_left: bool,
     /// Sends notices while their statement is still running (see [`Session::set_notice_sink`]).
     pub(crate) notice_sink: Option<NoticeSink>,
     /// Constraint checks the current transaction postponed to its commit, and its `SET CONSTRAINTS`
@@ -102,7 +106,7 @@ pub struct Session {
 impl Session {
     /// The OID of this session's temporary namespace, whether or not it exists yet.
     pub(crate) fn temp_namespace_oid(&self) -> pgarbor_common::Oid {
-        pgarbor_catalog::search_path::temp_namespace_oid(self.pid())
+        pgarbor_catalog::search_path::temp_namespace_oid(self.handle.shared().number)
     }
 
     /// Backend process id (`pg_backend_pid()`, BackendKeyData).

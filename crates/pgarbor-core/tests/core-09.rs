@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 fn sess(id: i32) -> Arc<SessionShared> {
     Arc::new(SessionShared {
         id: SessionId(id),
+        number: id,
         branch: BranchId([1; 16]),
         branch_name: Mutex::new("main".into()),
         database_oid: 5,
@@ -32,6 +33,7 @@ fn sess(id: i32) -> Arc<SessionShared> {
             state: BackendState::Idle,
             query: String::new(),
             query_start_us: None,
+            query_id: None,
             xact_start_us: None,
             state_change_ms: 0,
             backend_xid: None,

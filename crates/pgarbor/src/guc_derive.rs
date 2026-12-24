@@ -126,6 +126,11 @@ pub fn row_security(g: &GucTable) -> Result<bool> {
     bool_setting(g, "row_security")
 }
 
+/// `standard_conforming_strings`: plain literals of PL/pgSQL bodies keep their backslashes when on.
+pub fn standard_conforming_strings(g: &GucTable) -> Result<bool> {
+    bool_setting(g, "standard_conforming_strings")
+}
+
 /// `session_replication_role` is `replica`.
 pub fn replica_role(g: &GucTable) -> Result<bool> {
     Ok(g.show("session_replication_role")? == "replica")

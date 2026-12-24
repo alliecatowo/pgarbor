@@ -109,6 +109,7 @@ impl Session {
             .with_row_security(guc_derive::row_security(&self.guc)?)
             .with_replica_role(guc_derive::replica_role(&self.guc)?)
             .with_check_function_bodies(guc_derive::check_function_bodies(&self.guc)?)
+            .with_standard_strings(guc_derive::standard_conforming_strings(&self.guc)?)
             .with_icu_validation_level(guc_derive::icu_validation_level(&self.guc)?)
             .with_io_config(guc_derive::io_config(&self.guc)?)
             .with_plpgsql_extra_checks(
@@ -154,6 +155,7 @@ impl Session {
                 .with_row_security(guc_derive::row_security(&self.guc)?)
             .with_replica_role(guc_derive::replica_role(&self.guc)?)
                 .with_check_function_bodies(guc_derive::check_function_bodies(&self.guc)?)
+                .with_standard_strings(guc_derive::standard_conforming_strings(&self.guc)?)
                 .with_plpgsql_extra_checks(
                     guc_derive::plpgsql_extra_checks(&self.guc, "plpgsql.extra_errors"),
                     guc_derive::plpgsql_extra_checks(&self.guc, "plpgsql.extra_warnings"),

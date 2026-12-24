@@ -100,6 +100,7 @@ fn activity_from_diag(r: pgarbor_core::diag::ActivityRow) -> ActivityRow {
         datid: r.datid,
         datname: r.datname,
         pid: r.pid,
+        number: r.number,
         leader_pid: r.leader_pid,
         usesysid: r.usesysid,
         usename: r.usename,
@@ -271,7 +272,7 @@ impl EngineServices for SessionServices<'_> {
                     pid: r.pid,
                     datid: r.datid,
                     datname: r.datname,
-                    usename: r.usename,
+                    usesysid: r.usesysid,
                     relid: p.relid,
                     from: p.from,
                     from_file: p.from_file,
@@ -449,9 +450,9 @@ impl EngineServices for SessionServices<'_> {
     fn current_query(&self) -> Option<String> {
         Some(self.shared.activity().query)
     }
-    fn backend_role(&self, pid: i32) -> Option<String> {
+    fn backend_role(&self, pid: i32) -> Option<Oid> {
         // A backend of another branch is not in this session's pg_stat_activity, so it is unknown here.
-        self.db.engine().sessions().get(SessionId(pid)).filter(|s| s.branch == self.shared.branch).map(|s| s.user.clone())
+        self.db.engine().sessions().get(SessionId(pid)).filter(|s| s.branch == self.shared.branch).map(|s| s.authenticated_role)
     }
     fn cancel_backend(&self, pid: i32, terminate: bool) -> Result<bool> {
         if self.backend_role(pid).is_none() {

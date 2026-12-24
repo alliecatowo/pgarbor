@@ -327,6 +327,8 @@ pub struct Runtime {
     /// The same for support functions of user aggregates, which are checked against the aggregate's owner.
     pub support_funcs: HashMap<Oid, FuncHandle>,
     pub subplans: Vec<SubPlanRt>,
+    /// Results of correlated `Row` sub-plans by plan id, while the new values of one row are computed.
+    pub row_memo: Option<Vec<(u32, Datum)>>,
     pub ctes: Vec<CteRt>,
     /// The CTEs whose bodies are running, by index into `ctes`, innermost last.
     pub running_ctes: Vec<usize>,
@@ -590,6 +592,11 @@ pub struct PlanStream {
     pub(crate) rt: Runtime,
     /// Statement kind (command tag).
     pub kind: PlanKind,
+    /// The rows a fetch had produced when it failed.
+    partial: Vec<Row>,
+    /// Where the last fetch's notices were raised: `(n, r)` = the statement's first `n` queued
+    /// notices were there before its row `r`.
+    notice_marks: Vec<(usize, usize)>,
     /// Result columns (RowDescription); empty for DML without RETURNING.
     pub desc: Vec<ColumnDesc>,
     pub(crate) done: bool,
@@ -678,7 +685,7 @@ fn lock_tables(ex: &mut Executor, node: &pgarbor_plan::plan::PlanNode) -> Result
 
 impl PlanStream {
     pub(crate) fn from_parts(root: Box<dyn RowSource>, rt: Runtime, kind: PlanKind, desc: Vec<ColumnDesc>) -> PlanStream {
-        PlanStream { root, rt, in_use: None, functions: Rc::default(), trigger_stats: None, kind, desc, done: false, returned: 0, affected: None, view: None, both_ways: false, hold_after: false, after_view: None, after: Vec::new(), changes: Vec::new(), writes: false, locks_rows: false, ran: false }
+        PlanStream { partial: Vec::new(), notice_marks: Vec::new(), root, rt, in_use: None, functions: Rc::default(), trigger_stats: None, kind, desc, done: false, returned: 0, affected: None, view: None, both_ways: false, hold_after: false, after_view: None, after: Vec::new(), changes: Vec::new(), writes: false, locks_rows: false, ran: false }
     }
 
     /// Fetch up to `max_rows` rows (`None` = all). Sets `is_done()` when the operator returned
@@ -688,6 +695,15 @@ impl PlanStream {
     /// Safe to call again after completion (returns nothing).
     pub fn fetch(&mut self, cx: &mut ExecContext, max_rows: Option<usize>) -> Result<Vec<Row>> {
         self.fetch_with(cx, max_rows, true)
+    }
+
+    /// What the failed [`Self::fetch`] had produced before its error.
+    pub(crate) fn take_partial(&mut self) -> Vec<Row> {
+        std::mem::take(&mut self.partial)
+    }
+
+    pub(crate) fn take_notice_marks(&mut self) -> Vec<(usize, usize)> {
+        std::mem::take(&mut self.notice_marks)
     }
 
     /// `fetch` for a caller that writes each row out before the statement's row events fire: PG streams
@@ -849,15 +865,30 @@ impl PlanStream {
         if std::mem::take(&mut self.writes) {
             self.run_to_completion(cx)?;
         }
-        let PlanStream { root, rt, .. } = self;
+        let PlanStream { root, rt, notice_marks, .. } = self;
         let mut ex = Executor::new(rt, cx);
+        notice_marks.clear();
+        let mut seen = ex.cx.se.notices.borrow().len();
         loop {
             if let Some(m) = max_rows {
                 if out.len() >= m {
                     break;
                 }
             }
-            match root.next(&mut ex)? {
+            let next = root.next(&mut ex);
+            let raised = ex.cx.se.notices.borrow().len();
+            if raised > seen {
+                notice_marks.push((raised, out.len()));
+                seen = raised;
+            }
+            let next = match next {
+                Ok(next) => next,
+                Err(error) => {
+                    self.partial = out;
+                    return Err(error);
+                }
+            };
+            match next {
                 Some(r) => out.push(r),
                 None => {
                     self.done = true;

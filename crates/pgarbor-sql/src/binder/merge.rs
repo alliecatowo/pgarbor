@@ -61,10 +61,18 @@ pub fn bind_merge(b: &mut Binder, m: &Merge) -> Result<BoundStatement> {
         let kinds = change_kinds(m);
         let oid = merge.target.oid;
         match kinds.first() {
+            // Only DO NOTHING actions: no view has to be updatable, and the target is only read.
+            None => super::rule_rewrite::read_view(b, oid, &mut merge.range_table, merge.target_rt)?,
             Some(kind) if super::rule_rewrite::triggers_handle_merge(b, oid, &kinds) => {
                 super::rule_rewrite::read_triggered_view(b, oid, *kind, &mut merge.range_table, merge.target_rt)?;
             }
-            _ => super::view_dml::rewrite_merge(b, &mut merge)?,
+            first => {
+                super::view_dml::rewrite_merge(b, &mut merge)?;
+                // The rewrite may have ended at a view underneath whose triggers take the changes.
+                if let Some(kind) = first.filter(|_| merge.target.kind == RelKind::View) {
+                    super::rule_rewrite::read_triggered_view(b, merge.target.oid, *kind, &mut merge.range_table, merge.target_rt)?;
+                }
+            }
         }
     }
     apply_rls(b, &mut merge)?;
@@ -330,8 +338,10 @@ fn bind_action(b: &mut Binder, action: &MergeAction, target: &TargetTable, targe
                 MergeInsertKind::Row => return Err(diag::syntax_error_near("ROW", b.pos_span(ins.kind_token.0.span))),
                 MergeInsertKind::Wildcard => return Err(diag::syntax_error_near("*", b.pos_span(ins.kind_token.0.span))),
             };
-            if vals.rows.len() > 1 {
-                return Err(diag::syntax_error_near(",", None));
+            if let [first, _, ..] = vals.rows.as_slice() {
+                // The comma follows the first row's closing parenthesis.
+                let comma = b.pos_span(first.closing_token.0.span).map(|p| p + 1);
+                return Err(diag::syntax_error_near(",", comma));
             }
             let overriding = b.overriding;
             let explicit = !ins.columns.is_empty();
@@ -340,24 +350,28 @@ fn bind_action(b: &mut Binder, action: &MergeAction, target: &TargetTable, targe
             } else {
                 insert::implicit_column_list(target).into_iter().map(InsertCol::whole).collect()
             };
-            if let Some(part) = entries.iter().find(|e| !e.path.is_empty()) {
-                return Err(diag::unsupported_construct("assignment to a field or subscript of a column in MERGE INSERT", part.pos));
-            }
-            let cols: Vec<(i16, Option<u32>)> = entries.iter().map(|e| (e.attnum, e.pos)).collect();
             let row_len = vals.rows.first().map(|r| r.content.len()).unwrap_or(0);
-            let used: &[(i16, Option<u32>)] = if !explicit && row_len < cols.len() { &cols[..row_len] } else { &cols };
-            let attnums: Vec<i16> = used.iter().map(|(a, _)| *a).collect();
-            let mut targets: Vec<InsertTargetCol> = Vec::with_capacity(attnums.len());
-            for (attnum, pos) in used.iter().copied() {
-                let col = insert::col_of(target, attnum)?;
-                targets.push(InsertTargetCol { attnum, name: col.name.clone(), ty: col.ty, indirect: None, pos });
+            let used: &[InsertCol] = if !explicit && row_len < entries.len() { &entries[..row_len] } else { &entries };
+            let attnums = super::insert_target::distinct_attnums(used);
+            let mut targets: Vec<InsertTargetCol> = Vec::with_capacity(used.len());
+            for entry in used {
+                let col = insert::col_of(target, entry.attnum)?;
+                targets.push(InsertTargetCol {
+                    attnum: entry.attnum,
+                    name: col.name.clone(),
+                    ty: entry.value_ty(col.ty),
+                    indirect: entry.indirect(),
+                    pos: entry.pos,
+                });
             }
             let bound = values::bind_values_body(b, vals, Some(targets.as_slice()))?;
             let row = bound.rows.into_iter().next().unwrap_or_default();
-            let mut out: Vec<BoundExpr> = Vec::with_capacity(row.len());
-            for (cell, &attnum) in row.into_iter().zip(attnums.iter()) {
-                out.push(insert::bind_value_cell(target, attnum, cell, overriding)?);
+            let mut cells: Vec<BoundExpr> = Vec::with_capacity(row.len());
+            for (cell, entry) in row.into_iter().zip(used) {
+                cells.push(insert::bind_entry_cell(target, entry, cell, overriding)?);
             }
+            // A row of another width than the column list was refused above.
+            let out = if cells.len() == used.len() { insert::fold_cells(b, target, used, &attnums, &cells)? } else { cells };
             insert::mark_insert_columns(b, target_rt, &attnums)?;
             Ok(MergeActionKind::Insert { columns: attnums, values: out, overriding })
         }
@@ -446,6 +460,7 @@ fn add_pseudo_entry(b: &mut Binder, alias: &str, columns: Vec<RangeColumn>) -> R
         columns,
         lateral: false,
         visible: false,
+        written_alias: false,
         access: AccessNeeded::default(),
     };
     super::scope::add_range_entry(b, entry)

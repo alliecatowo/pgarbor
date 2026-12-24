@@ -585,7 +585,7 @@ pub fn bind_cast(
         Some(fields) => {
             let target = types::resolve_data_type(b, data_type, type_pos_after(b.src, operand).or(pos))?.id;
             if pgarbor_types::TypeEnv::composite_fields(b.env, target.oid).is_some() {
-                expr_misc::bind_composite_row_literal(b, &fields, ec)?
+                expr_misc::bind_row_literal_as(b, &fields, target, ec)?
             } else {
                 bind_expr(b, operand, ec)?
             }
@@ -617,8 +617,9 @@ pub fn bind_cast(
         coerce::try_coerce(b, &arg, resolved.id, CastContext::Explicit, CoercionForm::Explicit)?
     };
     // PG `coerce_type_typmod`: a cast naming no type modifier still forgets the operand's one, with a
-    // `RelabelType`, so `numeric(18,3)` cast to `numeric` is a plain `numeric`.
-    if resolved.id.typmod < 0 && !arg.is_unknown() && arg.ty().oid == resolved.id.oid && arg.ty().typmod >= 0 {
+    // `RelabelType`, so `numeric(18,3)` cast to `numeric` is a plain `numeric`. The typmod of a
+    // `record` names its column types, which a cast to `record` keeps.
+    if resolved.id.typmod < 0 && resolved.id.oid != pgarbor_types::oids::RECORD && !arg.is_unknown() && arg.ty().oid == resolved.id.oid && arg.ty().typmod >= 0 {
         if let Some(e) = coerced.as_ref().filter(|e| e.ty == arg.ty()) {
             let env = b.env as &dyn pgarbor_types::TypeEnv;
             let plan = pgarbor_types::cast::plan_cast(env, e.ty, resolved.id, CastContext::Explicit)?;
@@ -697,6 +698,10 @@ fn arg_pos(b: &Binder, e: &Expr) -> Option<u32> {
     let mut inner = e;
     while let Expr::Nested(x) = inner {
         inner = &**x;
+    }
+    // The span of `ARRAY[..]` begins after its keyword.
+    if matches!(inner, Expr::Array(array) if array.named) {
+        return operand_start(b.src, inner).map(|at| b.src.pos_of_byte(at));
     }
     b.pos(inner)
 }
@@ -887,7 +892,19 @@ fn operand_start(src: &SourceMap, operand: &Expr) -> Option<usize> {
         // The span of `ARRAY[..]` may begin at the bracket or at an element.
         Expr::Array(array) if array.named => {
             let at = src.byte_offset(operand.span().start)?.min(bytes.len());
-            let before = bytes[..at].windows(5).rposition(|w| w.eq_ignore_ascii_case(b"array"));
+            let mut before = bytes[..at].windows(5).rposition(|w| w.eq_ignore_ascii_case(b"array"));
+            // Each array written as the first element has its own keyword, nearer than the outer one.
+            let mut first = array.elem.first();
+            while let Some(element) = first {
+                first = match element {
+                    Expr::Array(inner) if inner.named => {
+                        before = before.and_then(|near| bytes[..near].windows(5).rposition(|w| w.eq_ignore_ascii_case(b"array")));
+                        inner.elem.first()
+                    }
+                    Expr::Cast { expr, .. } => Some(expr),
+                    _ => None,
+                };
+            }
             return Some(before.filter(|_| !bytes[at..].get(..5).is_some_and(|w| w.eq_ignore_ascii_case(b"array"))).unwrap_or(at));
         }
         _ => return Some(src.byte_offset(operand.span().start)?.min(bytes.len())),

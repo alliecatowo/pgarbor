@@ -75,6 +75,9 @@ impl Session {
         }
         // Custom parameters (`extension.name`) have no definition and are stored as given.
         let def = find_def(name);
+        if def.is_some_and(|d| NOT_IN_FILES.contains(&d.name)) {
+            return Err(PgError::new(SqlState(*b"55P02"), format!("parameter \"{name}\" cannot be changed")));
+        }
         match def.map(|d| d.context) {
             Some(GucContext::Internal) => {
                 return Err(PgError::new(
@@ -105,6 +108,20 @@ impl Session {
         })
     }
 }
+
+/// The parameters that are set in a session and never in a configuration file: those `guc_tables.c`
+/// marks `GUC_DISALLOW_IN_FILE` or `GUC_DISALLOW_IN_AUTO_FILE`, besides the internal ones.
+const NOT_IN_FILES: &[&str] = &[
+    "allow_alter_system",
+    "config_file",
+    "data_directory",
+    "role",
+    "seed",
+    "session_authorization",
+    "transaction_deferrable",
+    "transaction_isolation",
+    "transaction_read_only",
+];
 
 fn denied(message: String) -> PgError {
     PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, message)

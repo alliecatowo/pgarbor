@@ -5,7 +5,7 @@ use pgarbor_sql::ir::{BoundExpr, ExprKind};
 use pgarbor_types::catalog_data::{AggKind, Volatility};
 
 use crate::context::PlannerState;
-use crate::logical::LogicalAggregate;
+use crate::logical::{LogicalAggregate, LogicalNode, LogicalPlan, ScanSource};
 use crate::plan::SortKeySpec;
 
 use super::{sort_expr_spec, key_expr};
@@ -15,7 +15,7 @@ pub(super) fn extra_keys(st: &PlannerState, a: &LogicalAggregate, grouped: &[Sor
     if !st.ctx.options.enable_presorted_aggregate || a.grouping_sets.is_some() {
         return Vec::new();
     }
-    let mut waiting: Vec<Vec<SortKeySpec>> = a.aggrefs.iter().filter_map(|e| wanted(st, e, grouped)).collect();
+    let mut waiting: Vec<Vec<SortKeySpec>> = a.aggrefs.iter().filter_map(|e| wanted(st, e, grouped, &a.input)).collect();
     let mut best: (usize, Vec<SortKeySpec>) = (0, Vec::new());
     while waiting.len() > best.0 {
         let mut keys: Vec<SortKeySpec> = Vec::new();
@@ -40,7 +40,7 @@ pub(super) fn extra_keys(st: &PlannerState, a: &LogicalAggregate, grouped: &[Sor
 }
 
 /// What one aggregate wants beyond the group keys, if it sorts at all and may be served.
-fn wanted(st: &PlannerState, e: &BoundExpr, grouped: &[SortKeySpec]) -> Option<Vec<SortKeySpec>> {
+fn wanted(st: &PlannerState, e: &BoundExpr, grouped: &[SortKeySpec], input: &LogicalPlan) -> Option<Vec<SortKeySpec>> {
     let ExprKind::Aggref(call) = &e.kind else { return None };
     if call.kind != AggKind::Normal || !(call.distinct || !call.order_by.is_empty()) {
         return None;
@@ -53,7 +53,11 @@ fn wanted(st: &PlannerState, e: &BoundExpr, grouped: &[SortKeySpec]) -> Option<V
             }
             x = &cast.arg;
         }
-        matches!(x.kind, ExprKind::Column(_) | ExprKind::Const(_))
+        match &x.kind {
+            // PG has replaced the whole row of a sub-SELECT it pulls up with a `ROW(...)` of its columns.
+            ExprKind::Column(col) => col.attnum != 0 || col.levels_up != 0 || !pulled_up(input, col.rt_index),
+            other => matches!(other, ExprKind::Const(_)),
+        }
     };
     if call.filter.is_some() && !call.args.iter().all(plain) {
         return None;
@@ -79,4 +83,29 @@ fn wanted(st: &PlannerState, e: &BoundExpr, grouped: &[SortKeySpec]) -> Option<V
         seen.push(&key.expr);
     }
     Some(out)
+}
+
+/// Whether `plan` reads range entry `rt_index` from a sub-SELECT that PG merges into the query around it.
+fn pulled_up(plan: &LogicalPlan, rt_index: u32) -> bool {
+    match &plan.node {
+        LogicalNode::Scan(scan) if scan.rt_index == rt_index => match &scan.source {
+            ScanSource::Values { .. } => true,
+            ScanSource::Subquery(query) => is_simple(query),
+            _ => false,
+        },
+        LogicalNode::Join(join) => pulled_up(&join.left, rt_index) || pulled_up(&join.right, rt_index),
+        LogicalNode::Filter(filter) => pulled_up(&filter.input, rt_index),
+        LogicalNode::BindCtes(bind) => pulled_up(&bind.input, rt_index),
+        _ => false,
+    }
+}
+
+/// Only a selection and projection of its sources (PG `is_simple_subquery`).
+fn is_simple(plan: &LogicalPlan) -> bool {
+    match &plan.node {
+        LogicalNode::Scan(_) | LogicalNode::Join(_) => true,
+        LogicalNode::Filter(filter) => is_simple(&filter.input),
+        LogicalNode::Project(project) => is_simple(&project.input),
+        _ => false,
+    }
 }

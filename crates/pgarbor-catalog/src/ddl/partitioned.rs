@@ -412,8 +412,10 @@ impl<'a> CatalogTxn<'a> {
             .map(|c| c.oid)
             .collect();
         referencing.sort_unstable();
+        // PG names the copies on the referencing side first, so the rows added here avoid those names.
+        let reserved = self.referencing_copy_names(parent, partition)?;
         for key in referencing {
-            self.add_referenced_rows(key, Some(partition))?;
+            self.add_referenced_rows_avoiding(key, Some(partition), reserved.clone())?;
         }
         let mut keys: Vec<Constraint> = self
             .data()
@@ -432,10 +434,40 @@ impl<'a> CatalogTxn<'a> {
 
     /// Give foreign key row `key` its rows for the partitions of the table it references.
     pub(crate) fn add_referenced_rows(&mut self, key: Oid, only: Option<Oid>) -> Result<()> {
+        self.add_referenced_rows_avoiding(key, only, Vec::new())
+    }
+
+    /// The new names that the copies of `parent`'s foreign keys will need on `partition`, where the keys' own names are
+    /// in use. A key the partition already has is adopted and keeps its name.
+    fn referencing_copy_names(&mut self, parent: Oid, partition: Oid) -> Result<Vec<String>> {
+        let snap = self.snapshot()?;
+        let Some(to) = snap.relation(partition) else { return Ok(Vec::new()) };
+        let constraints = &snap.data().constraints;
+        let mut keys: Vec<&Constraint> = constraints
+            .values()
+            .filter(|c| c.table == parent && c.kind == ConstraintKind::ForeignKey && !c.referenced_side)
+            .collect();
+        keys.sort_by_key(|c| c.oid);
+        let mut names: Vec<String> = Vec::new();
+        for key in keys {
+            let adopted = constraints.values().any(|c| {
+                c.table == partition
+                    && c.kind == ConstraintKind::ForeignKey
+                    && c.fk.as_ref().map(|f| f.ref_table) == key.fk.as_ref().map(|f| f.ref_table)
+            });
+            if !adopted && constraints.values().any(|c| c.table == partition && c.name == key.name) {
+                let name = crate::naming::choose_constraint_name(&snap, to.namespace, &key.name, None, "", &names)?;
+                names.push(name);
+            }
+        }
+        Ok(names)
+    }
+
+    fn add_referenced_rows_avoiding(&mut self, key: Oid, only: Option<Oid>, taken: Vec<String>) -> Result<()> {
         let Some(key) = self.data().constraints.get(&key).cloned() else { return Ok(()) };
         let snap = self.snapshot()?;
         let mut alloc = || self.new_oid();
-        let mut maker = crate::ri_rows::RowMaker { snap: &snap, taken: Vec::new(), alloc: &mut alloc, made: Vec::new() };
+        let mut maker = crate::ri_rows::RowMaker { snap: &snap, taken, alloc: &mut alloc, made: Vec::new() };
         maker.referenced_rows(&key, &key.name, only)?;
         for row in maker.made {
             let oid = row.oid;

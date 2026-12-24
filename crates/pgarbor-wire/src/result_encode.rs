@@ -96,6 +96,16 @@ pub fn send_prepared_statement_output(io: &mut ConnIo, reporter: &mut ParamRepor
     send_prepared_result(io, reporter, out, encoded_rows)
 }
 
+/// The end of a result whose rows were sent while the statement ran ([`crate::row_sink`]).
+pub fn send_streamed_end(io: &mut ConnIo, reporter: &mut ParamReporter, out: &StatementOutput) -> WireResult<()> {
+    send_notices(io, &out.notices)?;
+    if let StatementResult::Rows { tag, .. } = &out.result {
+        io.send(&Backend::CommandComplete { tag: tag.clone() })?;
+    }
+    reporter.note_all(&out.param_status);
+    Ok(())
+}
+
 fn send_prepared_result(io: &mut ConnIo, reporter: &mut ParamReporter, out: &StatementOutput, encoded_rows: EncodedRows) -> WireResult<()> {
     for (result, rows) in out.earlier.iter().chain([&out.result]).zip(encoded_rows) {
         if let StatementResult::Rows { columns, .. } = result {

@@ -6,8 +6,8 @@ use pgarbor_sql::ir::{
     BoundExpr, ExprKind, IsJsonExpr, IsJsonKind, JsonBehavior, JsonCtorExpr, JsonCtorKind, JsonTableColumn, JsonTableExpr, JsonTableLevel,
     JsonWrapper, SqlJsonExpr, SqlJsonOp,
 };
-use pgarbor_types::cast::CastStep;
 use pgarbor_types::text::encoding::{TextCodec, UTF8};
+use pgarbor_types::cast::CastStep;
 use pgarbor_types::json::parse::{self, JsonValue};
 use pgarbor_types::json::Jsonb;
 use pgarbor_types::jsonpath::datetime::{Dt, Zone};
