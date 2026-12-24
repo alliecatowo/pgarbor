@@ -38,15 +38,32 @@ pub(crate) fn terms_level(node: &PlanNode) -> u32 {
 
 /// Decide which projections under `node` are shown. `filtered`: a condition above `node` is shown on the next node, and
 /// `output` what is evaluated there, if that is not what the node itself returns. `names` are the range tables by level.
-pub(crate) fn mark_shown(names: &[Vec<(String, Vec<String>)>], node: &mut PlanNode, filtered: bool, output: Option<Vec<BoundExpr>>) -> Result<()> {
+/// `returned`: how many of the node's columns its query returns, if the others are resjunk and only nodes that pass rows
+/// on as they are stand between.
+pub(crate) fn mark_shown(
+    names: &[Vec<(String, Vec<String>)>],
+    node: &mut PlanNode,
+    filtered: bool,
+    output: Option<Vec<BoundExpr>>,
+    returned: Option<usize>,
+) -> Result<()> {
     stack::check()?;
     let passes_on = drops_junk(node);
     match &mut node.kind {
-        NodeKind::Filter(f) => mark_shown(names, &mut f.input, true, output),
-        NodeKind::BindCtes(b) => mark_shown(names, &mut b.input, filtered, output),
-        NodeKind::Project(p) if passes_on => mark_shown(names, &mut p.input, filtered, output),
+        NodeKind::Filter(f) => mark_shown(names, &mut f.input, true, output, returned),
+        NodeKind::BindCtes(b) => mark_shown(names, &mut b.input, filtered, output, returned),
+        NodeKind::Project(p) if passes_on => {
+            let returned = Some(p.exprs.len());
+            mark_shown(names, &mut p.input, filtered, output, returned)
+        }
+        NodeKind::Sort(s) => mark_shown(names, &mut s.input, false, None, returned),
+        NodeKind::Limit(l) => mark_shown(names, &mut l.input, false, None, returned),
+        NodeKind::Distinct(d) => mark_shown(names, &mut d.input, false, None, returned),
         NodeKind::Project(p) => {
             let ProjectNode { input, exprs, scan, shown } = p.as_mut();
+            // A projection that hands every column on passes the resjunk ones on too.
+            let same = |(at, e): (usize, &BoundExpr)| matches!(&e.kind, ExprKind::InputRef(slot) if *slot as usize == at);
+            let through = returned.filter(|_| scan.is_none() && exprs.len() == input.width() && exprs.iter().enumerate().all(same));
             let below = match scan {
                 Some(scan) if scan.merged => {
                     let value = |e: BoundExpr| match node.vars.iter().position(|v| *v == e) {
@@ -57,7 +74,9 @@ pub(crate) fn mark_shown(names: &[Vec<(String, Vec<String>)>], node: &mut PlanNo
                     Some(output.unwrap_or_else(|| exprs.clone()))
                 }
                 Some(scan) => {
-                    if filtered || !hands_on(scan, output.as_deref().unwrap_or(&node.vars), output.is_none()) {
+                    // PG `trivial_subqueryscan`: a column that is resjunk here and not in the sub-select keeps the scan.
+                    let junk = returned.is_some_and(|n| n < scan.width);
+                    if filtered || junk || !hands_on(scan, output.as_deref().unwrap_or(&node.vars), output.is_none()) {
                         *shown = Some(ShownProject::Subquery { alias: alias(names, scan) });
                     }
                     None
@@ -68,11 +87,11 @@ pub(crate) fn mark_shown(names: &[Vec<(String, Vec<String>)>], node: &mut PlanNo
                 }
                 None => Some(output.unwrap_or_else(|| exprs.iter().map(|e| over_input(e, input)).collect())),
             };
-            mark_shown(names, input, filtered && shown.is_none(), below)
+            mark_shown(names, input, filtered && shown.is_none(), below, through)
         }
         _ => {
             for child in node.children_mut() {
-                mark_shown(names, child, false, None)?;
+                mark_shown(names, child, false, None, None)?;
             }
             Ok(())
         }
