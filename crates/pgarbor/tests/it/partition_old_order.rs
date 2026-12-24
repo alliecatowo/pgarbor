@@ -109,3 +109,28 @@ fn a_new_table_places_rows_as_postgresql_does() {
     let error = s.simple_query("CREATE TABLE q PARTITION OF t FOR VALUES FROM ('A') TO ('C')").unwrap_err();
     assert_eq!(error.message, "partition \"q\" would overlap partition \"p\"");
 }
+
+#[test]
+fn a_table_of_an_older_build_is_not_pruned_by_the_collation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.pga");
+    {
+        let db = Database::create(&path, OpenOptions::default()).unwrap();
+        let mut s = session(&db, "main");
+        for sql in [
+            "CREATE TABLE r (a text COLLATE \"en-x-icu\") PARTITION BY RANGE (a)",
+            "CREATE TABLE r1 PARTITION OF r FOR VALUES FROM ('a') TO ('c')",
+            "CREATE TABLE r2 PARTITION OF r FOR VALUES FROM ('D') TO ('F')",
+        ] {
+            execute(&mut s, sql);
+        }
+        assert_eq!(forget_the_mark(&db), 1);
+    }
+    let db = Database::open(&path, OpenOptions::default()).unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "INSERT INTO r VALUES ('a'), ('b'), ('D'), ('E')");
+    // 'D' and 'E' come after 'c' in the collation and before it in bytes, where their partition was chosen.
+    assert_eq!(texts(&mut s, "SELECT a FROM r WHERE a > 'c' ORDER BY a"), ["D", "E"]);
+    assert_eq!(texts(&mut s, "SELECT a FROM r WHERE a < 'c' ORDER BY a"), ["a", "b"]);
+    assert_eq!(texts(&mut s, "SELECT a FROM r WHERE a = 'E'"), ["E"]);
+}
