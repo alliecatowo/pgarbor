@@ -26,6 +26,7 @@ mod snapshot_export;
 mod snapshot_review_204;
 mod function_scan_rescan;
 mod aggregate_input_order;
+mod alter_type_merges_check;
 mod returning_routed_system;
 mod semijoin_param_path;
 mod sqljson_default_coercion;
