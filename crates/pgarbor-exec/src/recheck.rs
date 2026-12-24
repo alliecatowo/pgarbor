@@ -242,6 +242,7 @@ impl Recheck {
             Recheck::Members { members, .. } => members.iter().try_for_each(|(_, m)| m.open(b)),
             Recheck::Join(join) => {
                 if let Some(lookup) = &join.lookup {
+                    b.looks_again = true;
                     let (counter, stats) = (b.counter, b.stats.take());
                     let op = b.child(&lookup.plan);
                     (b.counter, b.stats) = (counter, stats);

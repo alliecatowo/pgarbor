@@ -54,3 +54,42 @@ fn a_nested_semijoin_is_joined_by_columns_its_rows_have() {
     let query = "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM s WHERE s.k = t.k AND EXISTS (SELECT 1 FROM u WHERE u.k = s.k)) ORDER BY id";
     assert_eq!(rows(&mut s, query), vec![vec![Datum::Int4(1)], vec![Datum::Int4(2)]]);
 }
+
+/// `setup`, then `statement` in a second session while a first one holds `change` uncommitted. The statement's rows
+/// and the table afterwards.
+fn run_beside(setup: &[&str], change: &str, statement: &str) -> (Vec<Vec<Datum>>, Vec<Vec<Datum>>) {
+    let db = Database::in_memory().expect("create");
+    let mut a = session(&db, "main");
+    for sql in setup {
+        execute(&mut a, sql);
+    }
+    execute(&mut a, "BEGIN");
+    execute(&mut a, change);
+    let out = std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| rows(&mut session(&db, "main"), statement));
+        std::thread::sleep(Duration::from_millis(200));
+        execute(&mut a, "COMMIT");
+        waiting.join().expect("the waiting statement")
+    });
+    (out, rows(&mut a, "SELECT id, k, v FROM t ORDER BY id"))
+}
+
+fn triples(values: &[(i32, i32, i32)]) -> Vec<Vec<Datum>> {
+    values.iter().map(|r| vec![Datum::Int4(r.0), Datum::Int4(r.1), Datum::Int4(r.2)]).collect()
+}
+
+#[test]
+fn the_partner_is_found_as_it_was_before_the_statement_wrote_it() {
+    let setup = ["CREATE TABLE t (id int PRIMARY KEY, k int, v int)", "INSERT INTO t VALUES (1, 1, 10), (2, 1, 10), (3, 1, 10)"];
+    let updated: &[(i32, i32, i32)] = &[(1, 1, 11), (2, 1, 11), (3, 1, 51)];
+    let cases: [(&str, &[(i32, i32, i32)]); 4] = [
+        ("UPDATE t SET v = v + 1 WHERE k IN (SELECT id FROM t WHERE v = 10)", updated),
+        ("UPDATE t SET v = v + 1 WHERE EXISTS (SELECT 1 FROM t o WHERE o.id = t.k AND o.v = 10)", updated),
+        ("DELETE FROM t WHERE EXISTS (SELECT 1 FROM t o WHERE o.id = t.k)", &[]),
+        ("UPDATE t SET v = v + 1, id = id + 100 WHERE k IN (SELECT id FROM t)", &[(101, 1, 11), (102, 1, 11), (103, 1, 51)]),
+    ];
+    for (statement, expected) in cases {
+        let (_, table) = run_beside(&setup, "UPDATE t SET v = 50 WHERE id = 3", &format!("{statement} RETURNING *"));
+        assert_eq!(table, triples(expected), "{statement}");
+    }
+}
