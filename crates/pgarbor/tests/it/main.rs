@@ -50,6 +50,7 @@ mod user_opclass_index;
 mod rule_enable;
 mod view_virtual_columns;
 mod partition_key_collation;
+mod partition_bound_folding;
 mod partition_move_concurrency;
 mod agg_user_moving;
 mod sql_access_paths;
