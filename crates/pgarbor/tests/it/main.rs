@@ -260,6 +260,7 @@ mod joined_whole_rows;
 mod sql_grouped_queries;
 mod sql_conflict_row_checks;
 mod barrier_view_writes;
+mod merge_view_rules;
 mod schema_create_rights;
 mod object_rights;
 mod system_column_rights;
