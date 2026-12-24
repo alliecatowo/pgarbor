@@ -25,7 +25,7 @@
 //! A plain failing row is an `Err` (the statement fails).
 use pgarbor_catalog::model::TriggerEvent;
 use pgarbor_common::{Oid, PgError, Result};
-use pgarbor_plan::plan::{ConflictSpec, InsertSpec};
+use pgarbor_plan::plan::{ConflictPlanAction, ConflictSpec, InsertSpec};
 use pgarbor_sql::ir::WcoKind;
 use pgarbor_types::Datum;
 
@@ -231,6 +231,18 @@ fn leaf_conflict(ex: &Executor, leaf: &TableDesc, conflict: &ConflictSpec) -> Co
     leaf_plan
 }
 
+/// An upsert may update rows of the leaf a row is routed to, so that leaf must be able to replicate an update.
+/// PG `ExecInitPartitionInfo` checks a partition when the first row is routed to it, not before.
+fn check_upsert_leaf(ex: &mut Executor, leaf: Oid, spec: &InsertSpec) -> Result<()> {
+    use pgarbor_catalog::publication_dml::{check_replica_identity, RowChange};
+    let updates = spec.on_conflict.as_ref().is_some_and(|c| matches!(c.action, ConflictPlanAction::DoUpdate { .. }));
+    if updates && !ex.rt.upsert_leaves.contains(&leaf) {
+        check_replica_identity(ex.cx.se.env.snapshot(), leaf, RowChange::Update)?;
+        ex.rt.upsert_leaves.insert(leaf);
+    }
+    Ok(())
+}
+
 /// INSERT driver for one input row (module docs, "insert_input_row").
 pub fn insert_input_row(
     ex: &mut Executor,
@@ -244,6 +256,7 @@ pub fn insert_input_row(
     if td.kind == pgarbor_catalog::model::RelKind::PartitionedTable {
         let rtd = crate::tabledesc::table_desc(&*ex.cx, td.oid)?;
         let (leaf, leaf_row) = crate::partition::route(ex, rtd, row)?;
+        check_upsert_leaf(ex, leaf.oid, spec)?;
         let Some(leaf_row) = before_routed_insert(ex, &leaf, leaf_row)? else { return Ok(None) };
         let back = |r: &[Datum]| crate::partition::convert_row(&leaf, td, r);
         return match &spec.on_conflict {

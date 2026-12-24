@@ -60,6 +60,10 @@ use pgarbor_types::resolve::func::FuncCandidate;
 /// `any` pseudo-type (VARIADIC "any" keeps 2276 as its element type).
 const ANY_OID: Oid = 2276;
 
+/// Start of a schema name that pins a call to one function, followed by its OID (the wire's fast path). The zero
+/// byte keeps it apart from every name a client can send.
+pub const PINNED_FUNCTION: &str = "\0oid ";
+
 impl CatalogEnv {
     /// Schema OID by name, or None (PG `get_namespace_oid`: `pg_temp` is no schema's name; see
     /// `explicit_namespace` for references to objects inside one).
@@ -393,9 +397,22 @@ impl CatalogEnv {
         Ok(self.path().routine_path().find_map(|ns| self.type_in_ns(ns, typname)))
     }
 
+    /// The one candidate that a schema name made of [`PINNED_FUNCTION`] and an OID stands for: the user function
+    /// of that OID, whatever else has its name. USAGE on its schema is checked as for a call that names it.
+    fn pinned_candidate(&self, oid: Oid, name: &str) -> Result<Vec<FuncCandidate>> {
+        let schema = self.snapshot().function(oid).and_then(|f| self.snapshot().namespace(f.namespace));
+        let Some(schema) = schema.map(|n| n.name.clone()) else { return Ok(Vec::new()) };
+        let mut candidates = self.function_candidates(Some(&schema), name)?;
+        candidates.retain(|c| c.oid == oid);
+        Ok(candidates)
+    }
+
     /// Candidate functions/procedures/aggregates named `name` (module docs).
     // CONTRACT
     pub fn function_candidates(&self, schema: Option<&str>, name: &str) -> Result<Vec<FuncCandidate>> {
+        if let Some(oid) = schema.and_then(|s| s.strip_prefix(PINNED_FUNCTION)).and_then(|s| s.parse::<Oid>().ok()) {
+            return self.pinned_candidate(oid, name);
+        }
         // (namespace, path_pos) pairs to search.
         let searched: Vec<(Oid, u32)> = match schema {
             Some(s) => {
