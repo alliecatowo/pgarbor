@@ -25,6 +25,7 @@ mod append;
 mod same_value;
 pub mod bitmap;
 mod bitmap_paths;
+mod carried;
 pub mod build;
 pub mod build_dml;
 pub mod build_merge;
@@ -79,6 +80,7 @@ pub mod window;
 pub use context::{PlanContext, PlanOptions};
 pub use plan::{ColumnDesc, Plan, PlanKind, PlanNode};
 pub use prune::{prune_at_start, support_call};
+pub use carried::{carried_query, CARRIED_PREFIX};
 pub use planner::{PG_COLUMN_COMPRESSION, PG_COLUMN_SIZE, PG_COLUMN_TOAST_CHUNK_ID, STORED_FORMS_ATTNUM};
 
 use pgarbor_common::Result;
