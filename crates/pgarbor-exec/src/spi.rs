@@ -182,6 +182,8 @@ pub fn plan_options(cx: &ExecContext) -> PlanOptions {
         enable_hashagg: on("enable_hashagg"),
         enable_sort: on("enable_sort"),
         enable_material: on("enable_material"),
+        enable_memoize: on("enable_memoize"),
+        hash_mem: crate::memory_model::hash_mem(cx) as f64,
         work_mem: g.get("work_mem").and_then(|v| crate::memory_model::bytes(&v)).map_or(standard.work_mem, |b| b as f64),
         ..standard
     }
@@ -375,6 +377,9 @@ pub fn set_setting(cx: &mut ExecContext, name: &str, value: &str, local: bool) -
     if name.eq_ignore_ascii_case("default_table_access_method") {
         cx.se.env.check_default_table_access_method(value)?;
     }
+    if name.eq_ignore_ascii_case("temp_tablespaces") {
+        cx.se.env.check_temp_tablespace_list(value)?;
+    }
     if !name.eq_ignore_ascii_case("role") {
         let rights = ParameterRights::of(&cx.se.env)?;
         cx.se.guc.set_parameter_rights(rights);
@@ -515,6 +520,12 @@ fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> Result<Opti
         }
         S::CreateDatabase(_) => Err(PgError::new(SqlState::ACTIVE_SQL_TRANSACTION, "CREATE DATABASE cannot be executed from a function")),
         S::DropDatabase { .. } => Err(PgError::new(SqlState::ACTIVE_SQL_TRANSACTION, "DROP DATABASE cannot be executed from a function")),
+        S::CreateTablespace(_) => {
+            Err(PgError::new(SqlState::ACTIVE_SQL_TRANSACTION, "CREATE TABLESPACE cannot be executed from a function"))
+        }
+        S::DropTablespace { .. } => {
+            Err(PgError::new(SqlState::ACTIVE_SQL_TRANSACTION, "DROP TABLESPACE cannot be executed from a function"))
+        }
         S::Maintenance { kind: pgarbor_sql::ir::MaintenanceKind::ReindexMultiple(command), .. } => Err(PgError::new(
             SqlState::ACTIVE_SQL_TRANSACTION,
             format!("{command} cannot be executed from a function"),

@@ -129,3 +129,92 @@ fn merge_returns_system_columns_of_the_row_inserted_after_the_target_stops_joini
         other => panic!("wrong result: {other:?}"),
     }
 }
+
+fn text(s: &mut Session, sql: &str) -> String {
+    match &s.simple_query(sql).expect(sql)[0].result {
+        StatementResult::Rows { rows, .. } => match &rows[0][0] { Datum::Text(v) => v.clone(), other => panic!("{sql}: {other:?}") },
+        other => panic!("{sql}: {other:?}"),
+    }
+}
+
+/// PostgreSQL 18.6: a statement that locks a table works on the rows committed while it waited for the
+/// lock, although it began before them.
+#[test]
+fn ddl_sees_the_rows_committed_while_it_waited() {
+    for (ddl, left) in [
+        ("TRUNCATE t", "0 -"),
+        ("CREATE INDEX ix ON t(b)", "2 2"),
+        ("ALTER TABLE t ALTER a TYPE bigint", "2 2"),
+        ("ALTER TABLE t ADD c float8 DEFAULT random()", "2 2"),
+        ("VACUUM FULL t", "2 2"),
+        ("CLUSTER t USING t_pkey", "2 2"),
+        ("REINDEX TABLE t", "2 2"),
+    ] {
+        for isolation in ["read committed", "repeatable read"] {
+            let db = Database::in_memory().expect("database");
+            let mut writer = db.session("main", SessionOptions::default()).expect("writer");
+            writer.simple_query("CREATE TABLE t(a int PRIMARY KEY, b text); INSERT INTO t VALUES (1, 'x')").expect("setup");
+            writer.simple_query("BEGIN; INSERT INTO t VALUES (2, 'y')").expect("insert");
+            std::thread::scope(|scope| {
+                let waiting = scope.spawn(|| {
+                    let mut s = db.session("main", SessionOptions::default()).expect("session");
+                    s.simple_query(&format!("SET default_transaction_isolation = '{isolation}'")).expect("isolation");
+                    s.simple_query(ddl).map(|_| ())
+                });
+                // Wait until the statement blocks on the writer's lock. A statement rejected before it locks
+                // finishes instead, and the deadline keeps a stuck run from spinning forever.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                while !waiting.is_finished()
+                    && std::time::Instant::now() < deadline
+                    && text(&mut writer, "SELECT count(*)::text FROM pg_locks WHERE NOT granted") == "0"
+                {
+                    std::thread::yield_now();
+                }
+                // Whether the statement waited is seen before the writer releases its lock.
+                let waited = text(&mut writer, "SELECT count(*)::text FROM pg_locks WHERE NOT granted") != "0";
+                // Release the writer before joining, so that a failed wait cannot block the join.
+                let committed = writer.simple_query("COMMIT").map(drop);
+                let result = waiting.join().expect("thread");
+                committed.expect("commit");
+                result.unwrap_or_else(|e| panic!("{ddl} ({isolation}): {e:?}"));
+                assert!(waited, "{ddl} ({isolation}): the statement did not wait for the writer");
+            });
+            let rows = "SELECT count(*) || ' ' || coalesce(max(a)::text, '-') FROM t WHERE a > 0";
+            assert_eq!(text(&mut writer, rows), left, "{ddl} ({isolation})");
+            writer.simple_query("SET enable_seqscan = off").expect("setting");
+            assert_eq!(text(&mut writer, rows), left, "{ddl} ({isolation}), by index");
+            if ddl.starts_with("CREATE INDEX") {
+                // The index on b must hold the row committed during the wait, so look up that row through it.
+                let plan = match &writer.simple_query("EXPLAIN (COSTS OFF) SELECT a FROM t WHERE b = 'y'").expect("plan")[0].result {
+                    StatementResult::Rows { rows, .. } => format!("{rows:?}"),
+                    other => panic!("{other:?}"),
+                };
+                assert!(plan.contains("Bitmap Index Scan on ix"), "{ddl} ({isolation}): {plan}");
+                assert_eq!(text(&mut writer, "SELECT count(*)::text FROM t WHERE b = 'y'"), "1", "{ddl} ({isolation})");
+            }
+        }
+    }
+}
+
+/// A portal bound before another session's DDL runs against the new catalog, like a statement of the
+/// simple protocol.
+#[test]
+fn a_bound_query_survives_ddl_of_another_session() {
+    let db = Database::in_memory().expect("database");
+    let mut a = db.session("main", SessionOptions::default()).expect("session a");
+    let mut b = db.session("main", SessionOptions::default()).expect("session b");
+    a.simple_query("CREATE TABLE t(a int, b int); INSERT INTO t VALUES (1, 10), (2, 20); CREATE INDEX ix ON t(b)").expect("setup");
+    for ddl in ["DROP INDEX ix", "ALTER TABLE t ADD c int DEFAULT 7", "ALTER TABLE t DROP c", "ALTER TABLE t ALTER b TYPE bigint", "VACUUM FULL t"] {
+        a.parse("", "SELECT a FROM t WHERE b = 20", &[]).expect("parse");
+        a.bind("", "", &[], &[], &[]).expect("bind");
+        b.simple_query(ddl).expect(ddl);
+        let out = a.execute("", 0).unwrap_or_else(|e| panic!("{ddl}: {e:?}"));
+        assert_eq!(out.rows, vec![vec![Some(b"2".to_vec())]], "{ddl}");
+        a.sync().expect("sync");
+    }
+    a.parse("", "SELECT b FROM t", &[]).expect("parse");
+    a.bind("", "", &[], &[], &[]).expect("bind");
+    b.simple_query("ALTER TABLE t ALTER b TYPE text").expect("ddl");
+    let error = a.execute("", 0).expect_err("another row type");
+    assert_eq!((error.sqlstate.code(), error.message.as_str()), ("0A000", "cached plan must not change result type"));
+}

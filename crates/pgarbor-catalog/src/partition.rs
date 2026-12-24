@@ -857,7 +857,7 @@ pub fn partitions_of(snap: &CatalogSnapshot, parent: Oid) -> Result<Vec<(Oid, Pa
 // ---------------------------------------------------------------------------------------------
 
 /// `a` against `b` as values of key item `i`, in the order of its collation.
-fn cmp_key(env: &dyn TypeEnv, keys: &[(TypeId, Oid)], i: usize, a: &Datum, b: &Datum) -> Result<Ordering> {
+pub fn cmp_key(env: &dyn TypeEnv, keys: &[(TypeId, Oid)], i: usize, a: &Datum, b: &Datum) -> Result<Ordering> {
     let (ty, collation) = keys.get(i).copied().unwrap_or((TypeId::TEXT, 0));
     with_collation(env, collation, |env| cmp_datums(env, ty, a, b))
 }

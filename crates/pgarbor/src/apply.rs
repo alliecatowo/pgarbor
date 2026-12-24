@@ -729,11 +729,16 @@ fn differing<V: PartialEq>(a: &BTreeMap<Oid, V>, b: &BTreeMap<Oid, V>) -> BTreeS
 }
 
 /// Names of the objects that differ between `base` and `side` and that the schema diff does not
-/// describe: triggers, policies, rules, role memberships, and operators, extensions and the like.
+/// describe: triggers, policies, rules, tablespaces, databases, role memberships, and operators, extensions and the like.
 fn other_changes(base: &CatalogSnapshot, side: &CatalogSnapshot) -> Result<BTreeSet<String>> {
     let (a, b) = (base.data(), side.data());
     let mut changed: Vec<ObjectAddress> =
         differing(&a.triggers, &b.triggers).into_iter().map(|oid| ObjectAddress::new(ObjClass::Trigger, oid)).collect();
+    let shared = [
+        (ObjClass::Tablespace, differing(&a.tablespaces, &b.tablespaces)),
+        (ObjClass::Database, differing(&a.databases, &b.databases)),
+    ];
+    changed.extend(shared.into_iter().flat_map(|(class, oids)| oids.into_iter().map(move |oid| ObjectAddress::new(class, oid))));
     let mut unaddressed = BTreeSet::new();
     for oid in differing(&a.ext, &b.ext) {
         let Some(object) = b.ext.get(&oid).or_else(|| a.ext.get(&oid)) else { continue };

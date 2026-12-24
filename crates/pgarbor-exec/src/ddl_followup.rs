@@ -10,7 +10,7 @@
 //! | `ValidateCheck{table, constraint}` | scan; evaluate the CHECK; FALSE -> `error::check_violated_by_existing` (23514); the catalog marks the constraint validated already |
 //! | `ValidateForeignKey{table, constraint}` | `fk::validate_foreign_key` |
 //! | `RewriteTable{table}` | [`rewrite_table`] with the `ColumnRewrite`s collected by the handler |
-//! | `DropRelationData{relation}` | `rowstore::delete_relation_data_latest(relation)` |
+//! | `DropRelationData{relation}` | `rowstore::delete_relation_data(relation)` |
 //! | `CreateSequenceState{sequence}` | `ExecTxn::seq_create(oid, params)` with `SequenceParams` from the new catalog row (`snapshot.sequence(oid)`; `start` value is the initial `last_value`, `is_called = false`) |
 //! | `DropSequenceState{sequence}` | `seq_drop` |
 //! | `RestartSequence{sequence, value}` | `seq_restart(oid, value)` |
@@ -105,6 +105,14 @@ pub(crate) fn run_followups_by_table(
     follow_ups: &[FollowUp],
     rewrites: &[(Oid, ColumnRewrite)],
 ) -> Result<()> {
+    // A transaction snapshot may lack rows committed since it was taken. Work that reads the whole
+    // table must not miss them.
+    let mut scanned: Vec<Oid> = follow_ups.iter().filter_map(scanned_table).collect();
+    scanned.sort_unstable();
+    scanned.dedup();
+    if !scanned.is_empty() {
+        cx.txn.ensure_rewrite_snapshot(&scanned)?;
+    }
     // Several sub-commands of one ALTER TABLE each queue a rewrite, but `rewrites` already holds
     // every column change: rewrite each table once (tablecmds.c phase 3), or the USING expressions
     // would be applied again to already converted rows.
@@ -148,6 +156,22 @@ pub(crate) fn run_followups_by_table(
         }
     }
     Ok(())
+}
+
+/// The table whose rows the follow-up reads.
+fn scanned_table(follow_up: &FollowUp) -> Option<Oid> {
+    match follow_up {
+        FollowUp::RewriteTable { table }
+        | FollowUp::BuildIndex { table, .. }
+        | FollowUp::ValidateNotNull { table, .. }
+        | FollowUp::ValidateCheck { table, .. }
+        | FollowUp::ValidateForeignKey { table, .. }
+        | FollowUp::CheckPartitionRemoval { table, .. }
+        | FollowUp::RequireEmptyTable { table, .. }
+        | FollowUp::ValidatePartitionRows { table, .. }
+        | FollowUp::ConformComposite { table, .. } => Some(*table),
+        _ => None,
+    }
 }
 
 /// Rewrite all rows of `table` (module docs, "rewrite_table") and rebuild its indexes.
@@ -214,7 +238,7 @@ fn run_one(ex: &mut Executor, fu: &FollowUp) -> Result<()> {
                 .map_err(|e| fk::partition_removal_error(e, partition, name, referencing))?;
         }
         FollowUp::DropRelationData { relation } => {
-            rowstore::delete_relation_data_latest(ex, *relation)?;
+            rowstore::delete_relation_data(ex, *relation)?;
         }
         FollowUp::CreateSequenceState { sequence } => {
             let params = sequence_params(ex.se(), *sequence)?;

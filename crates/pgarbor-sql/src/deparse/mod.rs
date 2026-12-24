@@ -59,6 +59,10 @@ pub trait ColumnNamer {
     fn window_call(&self, _call: &crate::ir::BoundExpr) -> Option<String> {
         None
     }
+    /// The text of grouping key `index`, an argument of `GROUPING`, for callers that know the keys (EXPLAIN).
+    fn grouping_key(&self, _index: usize) -> Option<String> {
+        None
+    }
     /// Text for a correlated parameter, e.g. `t.a` of the outer plan (EXPLAIN prints the outer column).
     fn outer_ref(&self, outer: &OuterRef) -> Option<String>;
     /// Text for a plan-time sub-plan reference, e.g. `(SubPlan 1)` / `(InitPlan 2).col1`.

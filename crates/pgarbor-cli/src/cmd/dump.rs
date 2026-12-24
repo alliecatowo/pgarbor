@@ -123,6 +123,9 @@ pub(super) fn text_rows(session: &mut pgarbor::Session, sql: &str) -> CliResult<
 pub(super) fn required(row: &[Option<String>], slot: usize) -> CliResult<&str> {
     row.get(slot).and_then(|v|v.as_deref()).ok_or_else(||CliError::internal("missing dump catalog field"))
 }
+/// The blockers of `build_dump` that stay in force for a data-only dump.
+const DATA_READING_BLOCKERS: [&str; 3] = ["table inheritance or partitioning", "row-level security policies", "large objects"];
+
 /// One refusal naming every blocker (`schema.object (kind)[: reason]`). Stays 0A000 (exit 8).
 fn refuse(blockers: &[String]) -> CliError {
     let plural=if blockers.len()==1 {""} else {"s"};
@@ -458,6 +461,7 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
     // Anything else the dump cannot reproduce: refuse rather than silently drop it.
     for (sql,what) in [
         ("SELECT inhrelid FROM pg_inherits","table inheritance or partitioning"),
+        ("SELECT oid FROM pg_tablespace WHERE oid >= 16384","tablespaces"),
         ("SELECT oid FROM pg_policy","row-level security policies"),
         ("SELECT oid FROM pg_event_trigger","event triggers"),
         ("SELECT oid FROM pg_rewrite WHERE ev_class >= 16384 AND rulename <> '_RETURN'","user-defined rules"),
@@ -472,12 +476,23 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
         ("SELECT oid FROM pg_am WHERE oid >= 16384","user-defined access methods"),
         ("SELECT oid FROM pg_foreign_data_wrapper","foreign-data wrappers"),
         ("SELECT oid FROM pg_foreign_server","foreign servers"),
+        ("SELECT oid FROM pg_default_acl","default privileges"),
+        ("SELECT oid FROM pg_publication","publications"),
+        ("SELECT oid FROM pg_transform WHERE oid >= 16384","user-defined transforms"),
+        ("SELECT oid FROM pg_language WHERE oid >= 16384","user-defined languages"),
+        ("SELECT objoid FROM pg_seclabel","security labels"),
     ] {
+        // A data-only dump writes no schema object, so a schema object does not block it (PG writes these in
+        // SECTION_PRE_DATA or SECTION_POST_DATA, and `--data-only` keeps only SECTION_DATA). Inheritance, row
+        // policies and large objects change which rows or values the dump reads, so they still block it.
+        if args.data_only && !DATA_READING_BLOCKERS.contains(&what) {continue;}
         if !text_rows(s,sql)?.is_empty() {blockers.push(what.to_owned());}
     }
     let schemas=text_rows(s,"SELECT nspname FROM pg_namespace WHERE nspname NOT IN ('pg_catalog','information_schema','public') AND nspname NOT LIKE 'pg_toast%' AND nspname NOT LIKE 'pg_temp%' ORDER BY nspname")?;
     let mut text=String::from("-- PGArbor plain SQL dump\nSET standard_conforming_strings = on;\n");
     if !args.data_only {for r in schemas {text.push_str(&format!("CREATE SCHEMA {};\n",quote_ident(required(&r,0)?)?));}text.push_str(&types);}
+    let text_search=super::dump_extras::text_search(s,&mut blockers)?;
+    if !args.data_only {text.push_str(&text_search);}
     // A string body may name what a later statement creates, so it is not checked on reload.
     if !args.data_only && !routines.is_empty() {text.push_str("SET check_function_bodies = false;\n");}
     let sequences=read_sequences(s,&relations)?;
@@ -604,6 +619,7 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
             }
             ddl_columns.push(ColumnDdl {def,attnum,needs,needs_complete,row_type,reads,identity:identity_ddl.filter(|_|!args.data_only)});
         }
+        delayed_defaults.extend(super::dump_extras::column_settings(s,oid,&qualified,&mut blockers)?);
         let zero_columns=ddl_columns.is_empty();
         if !args.data_only {
             table_ddl.push(TableDdl {oid:oid.to_string(),qualified:qualified.clone(),columns:ddl_columns});
@@ -642,6 +658,7 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
         }
         tables.push(super::dump_data::TableRef {schema,name,columns:names,identity_always});
     }
+    let statistics=super::dump_extras::extended_statistics(s,&mut blockers)?;
     if args.data_only {routines.clear();}
     let views=super::dump_objects::views(s,&relations,&mut blockers)?;
     blockers.extend(schedule_tables(&table_ddl,&routines,&mut text));
@@ -673,8 +690,9 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
         }
         text.push_str(&String::from_utf8(data).map_err(|_|CliError::internal("dump text is not UTF8"))?);
     }
-    // Foreign keys go last so forward, self and mutual references find their target unique index.
-    if !args.data_only {for ddl in after_rows.into_iter().chain(foreign_keys).chain(index_defaults).chain([views.definitions]).chain(triggers) {text.push_str(&ddl);}}
+    // Foreign keys go last so forward, self and mutual references find their target unique index. Statistics
+    // follow the views, since one may be on a materialized view that must exist first.
+    if !args.data_only {for ddl in after_rows.into_iter().chain(foreign_keys).chain(index_defaults).chain([views.definitions]).chain(statistics).chain(triggers) {text.push_str(&ddl);}}
     if !args.schema_only {text.push_str(&views.refreshes);}
     // Positions are restored after everything else, so that nothing moves a restored sequence.
     if !args.schema_only {for q in &sequences {text.push_str(&sequence_position(s,q)?);}}

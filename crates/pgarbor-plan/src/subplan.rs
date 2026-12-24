@@ -561,6 +561,7 @@ fn visit_kind_exprs_mut(kind: &mut NodeKind, f: &mut dyn FnMut(&mut BoundExpr) -
             }
             visit_vec(&mut n.returning, f)?;
         }
+        NodeKind::Memoize(n) => visit_vec(&mut n.keys, f)?,
         // Nodes whose only children are plan nodes (no expressions of their own).
         NodeKind::Distinct(_) | NodeKind::SetOp(_) | NodeKind::Append(_) | NodeKind::Materialize(_) | NodeKind::LockRows(_) => {}
     }
@@ -616,6 +617,7 @@ mod tests {
     fn references_under_a_nested_loop_skip_its_parameters() -> PgResult<()> {
         let nested_loop = |outer: PlanNode, inner: PlanNode| {
             let kind = NodeKind::NestedLoop(Box::new(crate::plan::NestedLoopNode {
+                inner_unique: false,
                 join_type: crate::plan::JoinType::Inner,
                 outer,
                 inner,

@@ -456,7 +456,7 @@ impl CatalogSnapshot {
     /// statement that only stores the value turns this into a notice.
     pub fn missing_setting_object(&self, name: &str, value: &str) -> Result<Option<String>> {
         if name.eq_ignore_ascii_case("default_tablespace") {
-            let exists = matches!(value, "" | "pg_default" | "pg_global");
+            let exists = value.is_empty() || self.tablespace_by_name(value).is_some();
             return Ok((!exists).then(|| format!("tablespace \"{value}\" does not exist")));
         }
         if !name.eq_ignore_ascii_case("default_table_access_method") || value == "heap" {

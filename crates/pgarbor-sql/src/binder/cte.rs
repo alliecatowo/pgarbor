@@ -755,11 +755,11 @@ fn analyze_recursive_union(
 /// the recursive term can copy them into other columns, so every record column loses its shape.
 /// Returns whether that happened, which the self reference must then see.
 fn drop_unstable_shapes(columns: &mut [OutputColumn], recursive: &[OutputColumn]) -> bool {
-    let shaped = |ty: TypeId| ty.oid == oids::RECORD && ty.typmod >= 0;
+    let shaped = |ty: TypeId| matches!(ty.oid, oids::RECORD | oids::RECORD_ARRAY) && ty.typmod >= 0;
     let unstable = columns.iter().zip(recursive).any(|(col, rec)| shaped(col.ty) && rec.ty != col.ty);
     if unstable {
         for col in columns.iter_mut().filter(|col| shaped(col.ty)) {
-            col.ty = TypeId::RECORD;
+            col.ty = TypeId::of(col.ty.oid);
         }
     }
     unstable

@@ -643,20 +643,20 @@ pub fn newest_version(ex: &mut Executor, relid: Oid, rowid: u64) -> Result<Optio
 }
 
 /// Delete EVERY key whose first four bytes equal `relid` (a table's heap rows or an index's
-/// entries) and what `heap_space` recorded for it: DROP TABLE/INDEX data, TRUNCATE, aborted index builds. Scans in `SCAN_BATCH` chunks and
-/// deletes through the transaction view. Returns the number of keys deleted.
+/// entries) and what `heap_space` recorded for it: DROP TABLE/INDEX data, TRUNCATE, REFRESH, aborted
+/// index builds. PG gives the relation a new file or none at all, whatever the snapshot of the
+/// statement shows, so rows committed since then go too: the caller's lock keeps out new ones. Scans in
+/// `SCAN_BATCH` chunks and deletes through the transaction view. Returns the number of keys deleted.
 pub fn delete_relation_data(ex: &mut Executor, relid: Oid) -> Result<u64> {
-    delete_keys_of(ex, relid, false)
+    let prior = ex.txn().begin_latest_read()?;
+    let deleted = delete_keys_of(ex, relid);
+    if let Some(prior) = prior {
+        ex.txn().end_latest_read(prior);
+    }
+    deleted
 }
 
-/// [`delete_relation_data`] over the rows as of the latest commit merged with this transaction's
-/// writes, not the statement snapshot. `REFRESH MATERIALIZED VIEW` needs it: PG replaces the old
-/// contents after its lock wait, so rows another transaction committed meanwhile must go too.
-pub fn delete_relation_data_latest(ex: &mut Executor, relid: Oid) -> Result<u64> {
-    delete_keys_of(ex, relid, true)
-}
-
-fn delete_keys_of(ex: &mut Executor, relid: Oid, latest: bool) -> Result<u64> {
+fn delete_keys_of(ex: &mut Executor, relid: Oid) -> Result<u64> {
     ex.txn().new_storage(relid);
     ex.rt.versions.forget();
     let prefix = relid.to_be_bytes();
@@ -665,8 +665,8 @@ fn delete_keys_of(ex: &mut Executor, relid: Oid, latest: bool) -> Result<u64> {
         Some(b) => Bound::Excluded(&b[..]),
         None => Bound::Unbounded,
     };
-    crate::heap_space::forget(ex.cx, relid, latest)?;
-    row_order::forget(ex.cx, relid, latest)?;
+    crate::heap_space::forget(ex.cx, relid, true)?;
+    row_order::forget(ex.cx, relid, true)?;
     let mut last: Option<Vec<u8>> = None;
     let mut deleted: u64 = 0;
     loop {
@@ -677,21 +677,13 @@ fn delete_keys_of(ex: &mut Executor, relid: Oid, latest: bool) -> Result<u64> {
                 Some(k) => Bound::Excluded(k.as_slice()),
                 None => Bound::Included(&prefix[..]),
             };
-            if latest {
-                ex.txn().latest_scan_vec(lower, upper, SCAN_BATCH)?
-            } else {
-                kv_scan_vec(&*ex.cx.txn, lower, upper, SCAN_BATCH)?
-            }
+            kv_scan_vec(&*ex.cx.txn, lower, upper, SCAN_BATCH)?
         };
         let n = batch.len();
         for (k, _) in batch {
-            if latest {
-                // Nobody else writes to the relation: the caller holds ACCESS EXCLUSIVE.
-                ex.txn().delete_fresh(&k)?;
-                deleted += 1;
-            } else if ex.txn().delete(&k)? {
-                deleted += 1;
-            }
+            // Nobody else writes to the relation: the caller holds ACCESS EXCLUSIVE.
+            ex.txn().delete_fresh(&k)?;
+            deleted += 1;
             last = Some(k);
         }
         if n < SCAN_BATCH {
@@ -1093,20 +1085,6 @@ mod tests {
         assert_eq!(deleted, 600);
         assert_eq!(txn.scan_prefix(&RELID.to_be_bytes()).unwrap().count(), 0);
         assert!(txn.get(&row_key(RELID - 1, 1)).unwrap().is_some());
-        assert!(txn.get(&row_key(RELID + 1, 1)).unwrap().is_some());
-    }
-
-    #[test]
-    fn delete_relation_data_latest_removes_same_prefix_rows() {
-        let mut txn = MemTxn::new();
-        let val = tuple::encode_row(&[Datum::Int4(1)]).unwrap();
-        for r in 1..=3u64 {
-            txn.put(&row_key(RELID, r), &val).unwrap();
-        }
-        txn.put(&row_key(RELID + 1, 1), &val).unwrap();
-        let deleted = with_ex(&mut txn, |ex| delete_relation_data_latest(ex, RELID).unwrap());
-        assert_eq!(deleted, 3);
-        assert_eq!(txn.scan_prefix(&RELID.to_be_bytes()).unwrap().count(), 0);
         assert!(txn.get(&row_key(RELID + 1, 1)).unwrap().is_some());
     }
 

@@ -114,6 +114,11 @@ fn skip_space(bytes: &[u8], mut i: usize) -> usize {
 /// PG `SplitIdentifierString(value, ',')` plus `$user` recognition. Returns `None` on any syntax
 /// error (the caller reports 22023). An empty or all-whitespace value is an empty list.
 fn split_identifiers(value: &str) -> Option<Vec<SearchPathItem>> {
+    Some(split_identifier_string(value)?.into_iter().map(classify).collect())
+}
+
+/// PG `SplitIdentifierString(value, ',')`: the names of a list setting, `None` on a syntax error.
+pub fn split_identifier_string(value: &str) -> Option<Vec<String>> {
     let bytes = value.as_bytes();
     // A NUL byte cannot appear in a GUC value (PG C strings end there); reject it as bad syntax.
     if bytes.contains(&0) {
@@ -145,7 +150,7 @@ fn split_identifiers(value: &str) -> Option<Vec<SearchPathItem>> {
             }
             value[start..i].to_ascii_lowercase()
         };
-        items.push(classify(truncate_ident(name)));
+        items.push(truncate_ident(name));
         i = skip_space(bytes, i);
         if i == n {
             return Some(items);

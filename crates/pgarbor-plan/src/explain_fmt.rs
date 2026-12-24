@@ -206,6 +206,19 @@ pub struct ScanCounters {
     pub hash_table: Option<HashTableReport>,
     /// Rows a node keeps to return them again, or until they are needed (`Storage`).
     pub storage: Option<Space>,
+    /// The cache of a `Memoize` node.
+    pub cache: Option<CacheReport>,
+}
+
+/// What a `Memoize` node did.
+// CONTRACT
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CacheReport {
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    pub overflows: u64,
+    pub kilobytes: u64,
 }
 
 /// Space PostgreSQL takes for the rows a node keeps.
@@ -318,6 +331,18 @@ fn space_props(scan: &ScanCounters, text: bool) -> Vec<Prop> {
             props.push(text_prop("Sort Space Type", space.name().to_string()));
         }
     }
+    if let Some(CacheReport { hits, misses, evictions, overflows, kilobytes }) = scan.cache {
+        if text {
+            let rest = format!("Evictions: {evictions}  Overflows: {overflows}  Memory Usage: {kilobytes}kB");
+            props.push(text_prop("Hits", format!("{hits}  Misses: {misses}  {rest}")));
+        } else {
+            props.push(int_prop("Cache Hits", hits));
+            props.push(int_prop("Cache Misses", misses));
+            props.push(int_prop("Cache Evictions", evictions));
+            props.push(int_prop("Cache Overflows", overflows));
+            props.push(int_prop("Peak Memory Usage", kilobytes));
+        }
+    }
     if let Some(space) = scan.storage {
         if text {
             props.push(text_prop("Storage", format!("{}  Maximum Storage: {}kB", space.name(), space.kilobytes)));
@@ -376,6 +401,8 @@ struct TNode {
     actual: Option<NodeActual>,
     /// The planner had to use a node of a kind that is switched off.
     disabled: bool,
+    /// Tables that are changed instead of the one the statement names, which is the head of their tree.
+    members: Vec<String>,
     props: Vec<Prop>,
     children: Vec<TNode>,
 }
@@ -593,6 +620,7 @@ impl<'a> Builder<'a> {
                         cost: first.cost,
                         actual: actual.map(NodeActual::per_loop),
                         disabled: false,
+                        members: Vec::new(),
                         props: actual.map(|a| space_props(&a.scan, text)).unwrap_or_default(),
                         children: vec![first, second],
                     }
@@ -713,7 +741,8 @@ impl<'a> Builder<'a> {
             if is_hash && i == 1 {
                 // PG shows the inner side of a hash join under a `Hash` node.
                 let inner = self.build_node(kid, "Outer", None)?;
-                let cost = inner.cost;
+                // The hash table is complete when all rows are in it.
+                let cost = inner.cost.map(|c| Estimate { startup_cost: c.total_cost, ..c });
                 // The join knows the table; the node ran as long as its input, once for each build.
                 let table = actual.and_then(|a| a.scan.hash_table);
                 let filled = inner.actual.map(|input| match table {
@@ -736,6 +765,7 @@ impl<'a> Builder<'a> {
                     cost,
                     actual: filled,
                     disabled: false,
+                    members: Vec::new(),
                     props: table.map(|t| t.props(text)).unwrap_or_default(),
                     children: vec![inner],
                 });
@@ -751,6 +781,15 @@ impl<'a> Builder<'a> {
             }
         }
         children.extend(sub_blocks);
+        let mut members = Vec::new();
+        if let NodeKind::ModifyTable(m) = &node.kind {
+            let mut tables = Vec::new();
+            crate::inherit::changed_members(&m.input, &m.target.table, &mut tables);
+            let verb = label.split(' ').next().unwrap_or_default();
+            for table in tables {
+                members.push(format!("{verb} on {}", crate::explain::rel_display(table, self.opts.verbose)?));
+            }
+        }
         Ok(TNode {
             label,
             node_type,
@@ -760,6 +799,7 @@ impl<'a> Builder<'a> {
             cost: Some(node.est),
             actual: actual.map(NodeActual::per_loop),
             disabled: is_disabled(&node.kind, &self.session.planner),
+            members,
             props: self.runtime_props(node, actual),
             children,
         })
@@ -769,6 +809,8 @@ impl<'a> Builder<'a> {
     fn runtime_props(&self, node: &PlanNode, actual: Option<NodeActual>) -> Vec<Prop> {
         let text = self.opts.format == ExplainFormat::Text;
         let mut props = with_removed_by_filter(&node.props, actual, text);
+        let shown = |p: &Prop| !text || (self.opts.verbose && matches!(p.value, PropValue::Bool(true)));
+        props.retain(|p| p.key != crate::explain::INNER_UNIQUE || shown(p));
         let int = int_prop;
         let hashed = match &node.kind {
             NodeKind::Aggregate(a) => a.strategy == AggStrategy::Hashed,
@@ -840,17 +882,14 @@ impl<'a> Builder<'a> {
             NodeKind::VirtualScan(s) => ("Seq Scan", table_extra(&s.table, verbose)),
             NodeKind::ValuesScan(_) => ("Values Scan", vec![("Alias", vstr("*VALUES*"))]),
             NodeKind::FunctionScan(s) => {
-                let single = match s.funcs.as_slice() {
-                    [only] => match &only.expr.kind {
-                        ExprKind::FuncCall(f) => Some(f.name.clone()),
-                        _ => None,
-                    },
-                    _ => None,
-                };
-                let x = match single {
-                    Some(name) => vec![("Function Name", vstr(&name))],
-                    None => Vec::new(),
-                };
+                let mut x = Vec::new();
+                if let Some(name) = s.function_name() {
+                    x.push(("Function Name", vstr(name)));
+                    if verbose {
+                        x.push(("Schema", vstr(&s.schema)));
+                    }
+                }
+                x.push(("Alias", vstr(&s.alias)));
                 ("Function Scan", x)
             }
             NodeKind::CteScan(s) => ("CTE Scan", vec![("CTE Name", vstr(&self.cte_name(s.cte_id)?))]),
@@ -889,6 +928,7 @@ impl<'a> Builder<'a> {
             }
             NodeKind::Append(_) => ("Append", Vec::new()),
             NodeKind::Materialize(_) => ("Materialize", Vec::new()),
+            NodeKind::Memoize(_) => ("Memoize", Vec::new()),
             NodeKind::LockRows(_) => ("LockRows", Vec::new()),
             NodeKind::ModifyTable(m) => {
                 let operation = match &m.op {
@@ -930,6 +970,7 @@ pub(crate) fn is_disabled(kind: &NodeKind, on: &PlanOptions) -> bool {
         NodeKind::SetOp(_) => !on.enable_hashagg,
         NodeKind::Sort(_) => !on.enable_sort,
         NodeKind::Materialize(_) => !on.enable_material,
+        NodeKind::Memoize(_) => !on.enable_memoize,
         _ => false,
     }
 }
@@ -1097,6 +1138,7 @@ fn node_exprs(kind: &NodeKind) -> Vec<&BoundExpr> {
                 v.push(e);
             }
         }
+        NodeKind::Memoize(n) => v.extend(n.keys.iter()),
         NodeKind::Distinct(_)
         | NodeKind::SetOp(_)
         | NodeKind::Append(_)
@@ -1160,6 +1202,7 @@ fn text_node(out: &mut Vec<String>, t: &TNode, arrow: Option<usize>, opts: &Expl
     if t.disabled {
         out.push(format!("{pad}Disabled: true"));
     }
+    out.extend(t.members.iter().map(|m| format!("{pad}{m}")));
     for p in &t.props {
         out.push(format!("{}{}: {}", pad, p.key, prop_text(&p.value)));
     }
@@ -1485,6 +1528,7 @@ mod tests {
             cost: None,
             actual: None,
             disabled: false,
+            members: Vec::new(),
             props: props
                 .iter()
                 .map(|(k, v)| Prop { key: k.to_string(), value: PropValue::Text(v.to_string()) })

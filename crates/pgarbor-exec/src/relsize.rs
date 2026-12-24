@@ -16,7 +16,7 @@ use pgarbor_catalog::index_am::KeyRule;
 use pgarbor_catalog::model::{GeneratedKind, IndexMethod, Persistence, RelKind};
 use pgarbor_catalog::vrel::{self, ScanContext, ScanRequest};
 use pgarbor_catalog::acl::RoleGraph;
-use pgarbor_catalog::{builtin, CatalogEnv};
+use pgarbor_catalog::{builtin, CatalogEnv, CatalogSnapshot};
 use pgarbor_common::kv::prefix_upper_bound;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::context::TypeEnv;
@@ -52,6 +52,10 @@ struct Pages {
 }
 
 impl Pages {
+    fn total(&self) -> u64 {
+        u64::from(self.heap) + u64::from(self.toast_total()) + u64::from(self.index_total())
+    }
+
     fn toast_total(&self) -> u32 {
         self.toast.0.saturating_add(self.toast.1)
     }
@@ -397,46 +401,78 @@ fn catalog_pages(ex: &mut Executor, oid: Oid) -> Result<Pages> {
     Ok(Pages { heap: layout.pages(), ..Pages::default() })
 }
 
-/// `pg_tablespace_size(name | oid)`. `pg_default` holds the whole database, and is refused when one a user
-/// created would add to it; `pg_global` holds the shared catalogs; `pg_default` and
-/// `pg_global` are the only tablespaces, and an OID that names neither gives NULL, as PG does when
-/// its directory is missing.
+/// `pg_tablespace_size(name | oid)`: `pg_global` holds the shared catalogs, any other tablespace the relations that
+/// are placed there, and the rest of a database when it is the default tablespace.
 fn tablespace_size(ex: &mut Executor, args: &[Datum]) -> Result<Datum> {
-    let oid = match args.first() {
-        Some(Datum::Oid(oid)) => *oid,
-        Some(d) => match d.as_str().ok_or_else(|| PgError::internal("tablespace name is not text"))? {
-            "pg_default" => builtin::DEFAULT_TABLESPACE,
-            "pg_global" => GLOBAL_TABLESPACE,
-            name => {
-                return Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("tablespace \"{name}\" does not exist")))
-            }
-        },
+    let snap = ex.cx.se.env.snapshot().clone();
+    let space = match args.first() {
+        Some(Datum::Oid(oid)) => snap.tablespace(*oid).ok_or_else(|| {
+            PgError::new(SqlState::UNDEFINED_OBJECT, format!("tablespace with OID {oid} does not exist"))
+        })?,
+        Some(d) => {
+            let name = d.as_str().ok_or_else(|| PgError::internal("tablespace name is not text"))?;
+            snap.tablespace_by_name(name).ok_or_else(|| pgarbor_catalog::errors::tablespace_does_not_exist(name))?
+        }
         None => return Err(PgError::internal("missing tablespace argument")),
     };
-    match oid {
-        builtin::DEFAULT_TABLESPACE => {
-            // PG adds up every database, and another one's size cannot be told here.
-            let current = ex.cx.se.env.database();
-            let others = ex.cx.se.env.snapshot().data().databases.values();
-            if others.map(|d| d.oid).any(|oid| oid != current && oid >= pgarbor_common::FIRST_NORMAL_OID) {
+    let current = ex.cx.se.env.database();
+    let home = snap.default_tablespace_of(current);
+    if space.oid != home && !snap.may_create_in_tablespace(space, current, ex.cx.se.env.current_user())? {
+        require_read_all_stats(ex, &format!("tablespace {}", space.name))?;
+    }
+    if space.oid == GLOBAL_TABLESPACE {
+        // The cluster-wide catalogs live there.
+        let mut total = 0u64;
+        for &oid in vrel::pg_class::SHARED_CATALOGS {
+            total += table_pages(ex, oid, Indexes::All)?.total();
+        }
+        return Ok(bytes(total));
+    }
+    // PG adds up the databases whose files are in pg_default. Another database's files are not read here, so one
+    // whose own tablespace is elsewhere and that has no relation in pg_default contributes nothing and does not block.
+    if space.oid == builtin::DEFAULT_TABLESPACE {
+        let databases: Vec<(Oid, Oid)> = snap.indexes().databases.values().map(|d| (d.oid, d.tablespace)).collect();
+        for (oid, home) in databases {
+            if oid == current || oid < pgarbor_common::FIRST_NORMAL_OID {
+                continue;
+            }
+            let in_default = home == builtin::DEFAULT_TABLESPACE
+                || match crate::tablespace::committed_catalog(ex.cx, oid)? {
+                    Some(data) => pgarbor_catalog::ddl::tablespace::holds_relations_in(&data, builtin::DEFAULT_TABLESPACE),
+                    None => true,
+                };
+            if in_default {
                 return Err(PgError::unimplemented("CAT-49", "size of a tablespace that another database uses"));
             }
-            let database = Datum::Oid(ex.cx.se.env.database());
-            database_size(ex, &[database])
         }
-        GLOBAL_TABLESPACE => {
-            require_read_all_stats(ex, "tablespace pg_global")?;
-            // The cluster-wide catalogs live there.
-            let mut total = 0u64;
-            for &oid in vrel::pg_class::SHARED_CATALOGS {
-                let t = table_pages(ex, oid, Indexes::All)?;
-                total += u64::from(t.heap) + u64::from(t.toast_total()) + u64::from(t.index_total());
-            }
-            Ok(bytes(total))
-        }
-        // The two built-in tablespaces are the only ones there are.
-        _ => Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("tablespace with OID {oid} does not exist"))),
     }
+    if space.oid >= pgarbor_common::FIRST_NORMAL_OID {
+        let elsewhere = crate::tablespace::databases_in(ex.cx, space.oid)?;
+        if elsewhere.iter().any(|d| d.as_oid() != Some(current)) {
+            return Err(PgError::unimplemented("CAT-49", "size of a tablespace that another database uses"));
+        }
+    }
+    let mut total = if space.oid == home { database_pages(ex, &snap)? } else { 0 };
+    let data = snap.data();
+    for r in data.relations.values().filter(|r| matches!(r.kind, RelKind::Table | RelKind::MatView)) {
+        if r.tablespace == 0 && !data.indexes.values().any(|i| i.table == r.oid && i.tablespace != 0) {
+            continue;
+        }
+        // The init forks of an unlogged relation are counted in `database_pages`, so they move with it.
+        let pages = table_pages(ex, r.oid, Indexes::All)?;
+        let init = init_fork(&ex.cx.se.env, r.oid) + toast_init_fork(ex, r.oid)?;
+        let table = (r.tablespace, u64::from(pages.heap) + u64::from(pages.toast_total()) + init);
+        let env = &ex.cx.se.env;
+        let indexes = pages.indexes.iter().map(|(i, n)| (data.indexes.get(i).map_or(0, |i| i.tablespace), u64::from(*n) + init_fork(env, *i)));
+        for (at, pages) in std::iter::once(table).chain(indexes) {
+            if space.oid == home && at != 0 {
+                total = total.saturating_sub(pages);
+            } else if at == space.oid {
+                total += pages;
+            }
+        }
+    }
+    Ok(bytes(total))
 }
 
 /// 42501 unless the current user may see the statistics of `object`.
@@ -467,6 +503,11 @@ fn database_size(ex: &mut Executor, args: &[Datum]) -> Result<Datum> {
     if db.oid != ex.cx.se.env.database() {
         return Err(PgError::unimplemented("CAT-49", "size of a database other than the current one"));
     }
+    Ok(bytes(database_pages(ex, &snap)?))
+}
+
+/// The pages of every relation of the current database, catalogs included.
+fn database_pages(ex: &mut Executor, snap: &CatalogSnapshot) -> Result<u64> {
     let data = snap.data();
     // Sequences take one page each.
     let mut total = data.sequences.len() as u64;
@@ -478,9 +519,8 @@ fn database_size(ex: &mut Executor, args: &[Datum]) -> Result<Datum> {
         .filter(|r| r.kind == b'r' && vrel::unsupported::UNSUPPORTED_RELATIONS.iter().all(|u| u.0 != r.oid))
         .map(|r| r.oid);
     for oid in tables.chain(catalogs) {
-        let t = table_pages(ex, oid, Indexes::All)?;
-        total += u64::from(t.heap) + u64::from(t.toast_total()) + u64::from(t.index_total());
+        total += table_pages(ex, oid, Indexes::All)?.total();
         total += toast_init_fork(ex, oid)? + indexes_init_forks(&ex.cx.se.env, oid);
     }
-    Ok(bytes(total))
+    Ok(total)
 }

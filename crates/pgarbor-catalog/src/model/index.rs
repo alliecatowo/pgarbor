@@ -176,6 +176,9 @@ pub struct Index {
     /// `catalog-citext-key-fold`). False in indexes of older builds, which folded as `C.UTF-8` does.
     #[serde(default)]
     pub citext_by_ctype: bool,
+    /// `reltablespace`; 0 = the default tablespace of the database.
+    #[serde(default, skip_serializing_if = "super::relation::no_tablespace")]
+    pub tablespace: Oid,
     /// `relfilenode` of storage a rewrite has replaced (REINDEX, CLUSTER, VACUUM FULL); 0 while the
     /// first one, which is the OID, remains.
     #[serde(default, skip_serializing_if = "crate::model::no_filenode")]

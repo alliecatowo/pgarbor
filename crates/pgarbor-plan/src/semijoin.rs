@@ -1,0 +1,312 @@
+//! `EXISTS`, `NOT EXISTS` and `IN` conditions become semijoins and antijoins (PG `pull_up_sublinks`).
+//!
+//! A conjunct of `WHERE` that asks whether a simple sub-query has a matching row is a join of the `FROM` clause with that
+//! of the sub-query. Its range entries go behind those of the query around it, and its conditions become those of the
+//! join. Conditions in it that ask the same of its own rows are treated alike.
+use std::sync::Arc;
+
+use pgarbor_common::Result;
+use pgarbor_sql::binder::rule_walk::{walk_expr, walk_from, walk_query, walk_range};
+use pgarbor_sql::ir::{
+    BoolOp, BoundExpr, BoundQuery, BoundSelect, DistinctSpec, ExprKind, FromItem, OpExpr, QueryBody, RangeKind, SubLink, SubLinkKind,
+};
+
+use crate::pushdown::is_volatile;
+use crate::simplify::split_conjuncts;
+
+/// The sub-query of a condition as an input of a join.
+#[derive(Clone, Debug)]
+pub(crate) struct PulledUp {
+    /// `NOT EXISTS`.
+    pub anti: bool,
+    pub from: Vec<FromItem>,
+    pub quals: Vec<BoundExpr>,
+    /// Conditions of this kind on the rows of `from`.
+    pub below: Vec<PulledUp>,
+}
+
+impl PulledUp {
+    /// Its `FROM` items and conditions, and those below.
+    pub fn collect(&self, from: &mut Vec<FromItem>, quals: &mut Vec<BoundExpr>) {
+        from.extend(self.from.iter().cloned());
+        quals.extend(self.quals.iter().cloned());
+        for p in &self.below {
+            p.collect(from, quals);
+        }
+    }
+}
+
+/// `sel` without the conditions that can be joins, but with their range entries, and what to join. `None` if there are
+/// no such conditions.
+pub(crate) fn pull_up(sel: &BoundSelect) -> Result<Option<(BoundSelect, Vec<PulledUp>)>> {
+    let Some(where_) = sel.where_.as_ref().filter(|w| sel.has_sublinks && w.any(&mut |e| matches!(e.kind, ExprKind::SubLink(_)))) else {
+        return Ok(None);
+    };
+    if sel.from.is_empty() {
+        return Ok(None);
+    }
+    let mut out = sel.clone();
+    let (mut pulled, mut rest) = (Vec::new(), Vec::new());
+    let mut rels = Vec::new();
+    sel.from.iter().for_each(|item| ranges_of(item, &mut rels));
+    for q in split_conjuncts(where_.clone()) {
+        match pull(&q, &rels, &mut out)? {
+            Some(p) => pulled.push(p),
+            None => rest.push(q),
+        }
+    }
+    if pulled.is_empty() {
+        return Ok(None);
+    }
+    out.where_ = conjunction(rest);
+    Ok(Some((out, pulled)))
+}
+
+pub(crate) fn conjunction(mut quals: Vec<BoundExpr>) -> Option<BoundExpr> {
+    if quals.len() > 1 { Some(BoundExpr::and_all(quals)) } else { quals.pop() }
+}
+
+fn ranges_of(item: &FromItem, out: &mut Vec<u32>) {
+    match item {
+        FromItem::Range(rt) => out.push(*rt),
+        FromItem::Join(j) => {
+            ranges_of(&j.left, out);
+            ranges_of(&j.right, out);
+        }
+    }
+}
+
+/// The join `q` stands for, with the range entries it needs added to `sel`. `rels` are the entries its other side has.
+fn pull(q: &BoundExpr, rels: &[u32], sel: &mut BoundSelect) -> Result<Option<PulledUp>> {
+    let (anti, link) = match &q.kind {
+        ExprKind::SubLink(link) => (false, link),
+        ExprKind::Bool(b) if b.op == BoolOp::Not => match b.args.as_slice() {
+            [BoundExpr { kind: ExprKind::SubLink(link), .. }] => (true, link),
+            _ => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    match link.kind {
+        SubLinkKind::Exists => {}
+        SubLinkKind::Any if !anti => {}
+        _ => return Ok(None),
+    }
+    let exists = link.kind == SubLinkKind::Exists;
+    let Some(sub) = simple(&link.subquery, exists) else { return Ok(None) };
+    let mut tests = Vec::new();
+    if !exists {
+        let Some(found) = equalities(link, sub) else { return Ok(None) };
+        tests = found;
+    }
+    let mut inner = sub.clone();
+    let conditions: Vec<BoundExpr> = inner.where_.take().map(split_conjuncts).unwrap_or_default();
+    if conditions.iter().chain(&tests).any(is_volatile) {
+        return Ok(None);
+    }
+    // Only the conditions may refer to the query around it. A sub-query that does not is computed once.
+    let mut inner_refs = Outside::default();
+    walk_range(&mut inner.range_table, 0, &mut |e, depth| inner_refs.note(e, depth))?;
+    for item in &mut inner.from {
+        walk_from(item, 0, &mut |e, depth| inner_refs.note(e, depth))?;
+    }
+    let mut ctes = false;
+    note_ctes(&mut (*link.subquery).clone(), &mut ctes)?;
+    if inner_refs.any || inner_refs.further || inner_refs.stuck || ctes {
+        return Ok(None);
+    }
+    let mut refs = Outside::default();
+    for e in &conditions {
+        walk_expr(&mut e.clone(), 0, &mut |e, depth| refs.note(e, depth))?;
+    }
+    if exists && !refs.any {
+        return Ok(None);
+    }
+    if !exists && refs.any {
+        return Ok(None);
+    }
+    if refs.stuck {
+        return Ok(None);
+    }
+    for t in &tests {
+        let ExprKind::Op(o) = &t.kind else { continue };
+        let Some(outer) = o.args.first() else { continue };
+        walk_expr(&mut outer.clone(), 0, &mut |e, depth| {
+            if let ExprKind::Column(c) = &e.kind {
+                if c.levels_up == depth {
+                    refs.any = true;
+                    refs.rels.push(c.rt_index);
+                }
+            }
+            Ok(false)
+        })?;
+    }
+    if !refs.any || refs.rels.iter().any(|r| !rels.contains(r)) {
+        return Ok(None);
+    }
+
+    let added = sel.range_table.len() as u32;
+    // A term of the sub-query moves to the level around it, behind the entries that are there.
+    let mut moved = |e: &mut BoundExpr, depth: u32| {
+        if let ExprKind::Column(c) = &mut e.kind {
+            if c.levels_up == depth {
+                c.rt_index += added;
+            } else if c.levels_up > depth {
+                c.levels_up -= 1;
+            }
+        }
+        Ok(false)
+    };
+    walk_range(&mut inner.range_table, 0, &mut moved)?;
+    let mut from = inner.from;
+    for item in &mut from {
+        walk_from(item, 0, &mut moved)?;
+        shift_ranges(item, added);
+    }
+    let mut quals = conditions;
+    for e in &mut quals {
+        walk_expr(e, 0, &mut moved)?;
+    }
+    for t in tests {
+        quals.push(match t.kind {
+            ExprKind::Op(mut o) => {
+                if let Some(target) = o.args.get_mut(1) {
+                    walk_expr(target, 0, &mut moved)?;
+                }
+                BoundExpr { kind: ExprKind::Op(o), ty: t.ty, collation: t.collation }
+            }
+            kind => BoundExpr { kind, ty: t.ty, collation: t.collation },
+        });
+    }
+    sel.range_table.append(&mut inner.range_table);
+
+    let mut own = Vec::new();
+    from.iter().for_each(|item| ranges_of(item, &mut own));
+    let (mut below, mut rest) = (Vec::new(), Vec::new());
+    for q in quals {
+        match pull(&q, &own, sel)? {
+            Some(p) => below.push(p),
+            None => rest.push(q),
+        }
+    }
+    Ok(Some(PulledUp { anti, from, quals: rest, below }))
+}
+
+fn shift_ranges(item: &mut FromItem, by: u32) {
+    match item {
+        FromItem::Range(rt) => *rt += by,
+        FromItem::Join(j) => {
+            shift_ranges(&mut j.left, by);
+            shift_ranges(&mut j.right, by);
+        }
+    }
+}
+
+/// What expressions read outside of their query.
+#[derive(Default)]
+struct Outside {
+    any: bool,
+    /// Range entries of the query around it.
+    rels: Vec<u32>,
+    /// Something of a query further out.
+    further: bool,
+    /// Something that belongs to a query level by its place.
+    stuck: bool,
+}
+
+impl Outside {
+    fn note(&mut self, e: &BoundExpr, depth: u32) -> Result<bool> {
+        match &e.kind {
+            ExprKind::Column(c) if c.levels_up == depth + 1 => {
+                self.any = true;
+                self.rels.push(c.rt_index);
+            }
+            ExprKind::Column(c) if c.levels_up > depth + 1 => self.further = true,
+            ExprKind::Aggref(a) if a.levels_up > depth => self.stuck = true,
+            ExprKind::Grouping(_) => self.stuck = true,
+            _ => {}
+        }
+        Ok(false)
+    }
+}
+
+/// The body of a sub-query whose rows are those of its `FROM` and `WHERE` clauses. With `exists` only whether there are
+/// any matters (`simplify_EXISTS_query`).
+fn simple(q: &BoundQuery, exists: bool) -> Option<&BoundSelect> {
+    let QueryBody::Select(sel) = &q.body else { return None };
+    let limited = |e: &Option<BoundExpr>| e.as_ref().is_some_and(|e| !(exists && keeps_a_row(e)));
+    if !q.ctes.is_empty() || !q.locking.is_empty() || limited(&q.limit) || q.offset.is_some() {
+        return None;
+    }
+    if sel.from.is_empty() || sel.has_aggs || sel.has_windows || sel.has_target_srfs || sel.having.is_some() || sel.group_by.sets.is_some() {
+        return None;
+    }
+    if !exists && (!sel.group_by.exprs.is_empty() || !matches!(sel.distinct, DistinctSpec::None)) {
+        return None;
+    }
+    Some(sel)
+}
+
+/// A `LIMIT` that leaves a row if there is one.
+fn keeps_a_row(limit: &BoundExpr) -> bool {
+    match &limit.kind {
+        ExprKind::Const(pgarbor_types::Datum::Null) => true,
+        ExprKind::Const(pgarbor_types::Datum::Int8(n)) => *n > 0,
+        _ => false,
+    }
+}
+
+/// The comparisons of `(a, b) op ANY (SELECT x, y ..)`: the first argument is a term of the query around the sub-query,
+/// the second one of `sub`.
+fn equalities(link: &SubLink, sub: &BoundSelect) -> Option<Vec<BoundExpr>> {
+    let test = link.test.as_deref()?;
+    let left: Vec<&BoundExpr> = match &test.kind {
+        ExprKind::Row(r) if link.ops.len() > 1 => r.args.iter().collect(),
+        _ => vec![test],
+    };
+    let targets: Vec<&BoundExpr> = sub.target_list.iter().filter(|t| !t.junk).map(|t| &t.expr).collect();
+    if left.len() != link.ops.len() || targets.len() != left.len() {
+        return None;
+    }
+    // Rows are the same if all columns are. Other operators do not compare them column by column.
+    if !link.eq_ops.is_empty() || (left.len() > 1 && link.ops.iter().any(|op| op.name != "=")) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(left.len());
+    for ((a, b), op) in left.into_iter().zip(targets).zip(&link.ops) {
+        let args = vec![a.clone(), b.clone()];
+        out.push(BoundExpr::new(ExprKind::Op(Box::new(OpExpr { op: op.clone(), args })), pgarbor_types::TypeId::BOOL));
+    }
+    Some(out)
+}
+
+/// Whether a WITH query is read in `q` or below. Its scope is found by the nesting of the query that reads it.
+fn note_ctes(q: &mut BoundQuery, found: &mut bool) -> Result<()> {
+    match &mut q.body {
+        QueryBody::Select(s) => {
+            for entry in &mut s.range_table {
+                match &mut entry.kind {
+                    RangeKind::Cte { .. } => *found = true,
+                    RangeKind::Subquery { query } => note_ctes(query, found)?,
+                    _ => {}
+                }
+            }
+        }
+        // Both operands of a set operation read the outer WITH the same way.
+        QueryBody::SetOp(op) => {
+            note_ctes(&mut op.left, found)?;
+            note_ctes(&mut op.right, found)?;
+        }
+        QueryBody::Values(_) => {}
+    }
+    let mut below: Vec<Arc<BoundQuery>> = Vec::new();
+    walk_query(q, 0, &mut |e, _| {
+        if let ExprKind::SubLink(link) = &e.kind {
+            below.push(Arc::clone(&link.subquery));
+        }
+        Ok(false)
+    })?;
+    for q in below {
+        note_ctes(&mut (*q).clone(), found)?;
+    }
+    Ok(())
+}

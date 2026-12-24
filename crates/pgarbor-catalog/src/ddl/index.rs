@@ -127,6 +127,7 @@ impl<'a> CatalogTxn<'a> {
         if spec.keys.len() + spec.include.len() > INDEX_MAX_KEYS {
             return Err(errors::too_many_index_columns());
         }
+        let tablespace = self.place_index(&rel, spec.tablespace.as_deref())?;
         self.require_create_for_indexes(&rel)?;
         let options = index_am::validate_options(spec.method, &spec.options)?;
         let (keys, n_key) = resolve_index_keys(&env, &rel, spec)?;
@@ -147,7 +148,7 @@ impl<'a> CatalogTxn<'a> {
                 naming::choose_index_name(snap, rel.namespace, &rel.name, &cols, false, false, &[])?
             }
         };
-        let oid = self.write_index(&rel, spec, name, keys, n_key, None, false, true, options)?;
+        let oid = self.write_index(&rel, spec, name, keys, n_key, None, false, true, options, tablespace)?;
         self.record_created(ObjectAddress::relation(oid));
         if rel.kind == RelKind::PartitionedTable && spec.only {
             self.leave_index_unpropagated(oid)?;
@@ -219,6 +220,8 @@ impl<'a> CatalogTxn<'a> {
         let env = self.env()?;
         let source = index_of(&env, index)?;
         let table = source.table;
+        // REINDEX (TABLESPACE name) has placed the copy.
+        let tablespace = self.data().indexes.get(&copy).map_or(source.tablespace, |i| i.tablespace);
         let name = naming::choose_relation_name(env.snapshot(), source.namespace, &source.name, None, "ccold", &[])?;
         self.put(CatalogObject::Index(Index {
             name,
@@ -233,7 +236,7 @@ impl<'a> CatalogTxn<'a> {
             parent: 0,
             ..source.clone()
         }))?;
-        self.put(CatalogObject::Index(Index { oid: copy, valid: true, state: IndexState::Unready, ..source }))?;
+        self.put(CatalogObject::Index(Index { oid: copy, valid: true, state: IndexState::Unready, tablespace, ..source }))?;
         // The constraint of the index, and the foreign keys that use it.
         let users: Vec<Oid> = self.data().constraints.values().filter(|c| c.index == index).map(|c| c.oid).collect();
         for constraint in users {
@@ -312,12 +315,13 @@ impl<'a> CatalogTxn<'a> {
         let env = self.env()?;
         let rel = relation_of(&env, spec.table)?;
         let name = spec.name.clone().ok_or_else(|| PgError::internal("create_index_internal requires an index name"))?;
+        let tablespace = self.place_index(&rel, spec.tablespace.as_deref())?;
         let options = index_am::validate_options(spec.method, &spec.options)?;
         let (keys, n_key) = resolve_index_keys(&env, &rel, spec)?;
         if env.snapshot().class_in_namespace(rel.namespace, &name).is_some() {
             return Err(errors::relation_already_exists(&name));
         }
-        self.write_index(&rel, spec, name, keys, n_key, constraint, primary, immediate, options)
+        self.write_index(&rel, spec, name, keys, n_key, constraint, primary, immediate, options, tablespace)
     }
 
     /// ALTER INDEX `index` RENAME TO `new_name` (module docs).
@@ -432,6 +436,11 @@ impl<'a> CatalogTxn<'a> {
         Ok(index_am::default_opclass(&env, type_oid, IndexMethod::Btree))
     }
 
+    /// `reltablespace` of a new index on `rel` that names the tablespace `written`, if any.
+    pub(crate) fn place_index(&mut self, rel: &Relation, written: Option<&str>) -> Result<Oid> {
+        self.place_relation(written, 0, rel.persistence, rel.kind == RelKind::PartitionedTable)
+    }
+
     /// Writes the `Index` object (`pg_class` relkind 'i' + `pg_index`) and returns its OID.
     #[allow(clippy::too_many_arguments)]
     fn write_index(
@@ -445,10 +454,29 @@ impl<'a> CatalogTxn<'a> {
         primary: bool,
         immediate: bool,
         options: Vec<String>,
+        tablespace: Oid,
     ) -> Result<Oid> {
         let env = self.env()?;
         for (k, attno) in keys.iter().take(usize::from(n_key)).zip(1..) {
             index_am::check_support_procs(&env, k.opclass, spec.method, attno, &name)?;
+        }
+        // A virtual generated column has no stored value to index.
+        let is_virtual = |attnum: i16| rel.column(attnum).is_some_and(|c| c.generated == Some(GeneratedKind::Virtual));
+        let in_expression = |e: &StoredExpr| {
+            e.depends_on.iter().any(|d| d.oid == rel.oid && i16::try_from(d.sub_id).is_ok_and(is_virtual))
+        };
+        let expressions = || keys.iter().filter_map(|k| k.expr.as_ref()).chain(&spec.predicate);
+        let on_column = keys.iter().filter_map(|k| k.column).any(is_virtual);
+        if on_column || expressions().any(in_expression) {
+            let what = match constraint {
+                Some(_) if on_column && primary => "primary keys",
+                Some(_) if on_column => "unique constraints",
+                _ => "indexes",
+            };
+            return Err(PgError::new(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                format!("{what} on virtual generated columns are not supported"),
+            ));
         }
         let oid = self.new_oid()?;
         let index = Index { filenode: 0,
@@ -475,6 +503,7 @@ impl<'a> CatalogTxn<'a> {
             options,
             persistence: rel.persistence,
             parent: 0,
+            tablespace,
             citext_by_ctype: true,
         };
         self.put(CatalogObject::Index(index))?;
@@ -768,6 +797,7 @@ mod tests {
 
     fn index_spec(table: Oid, keys: Vec<IndexKeySpec>) -> IndexSpec {
         IndexSpec {
+            tablespace: None,
             table,
             name: None,
             unique: false,

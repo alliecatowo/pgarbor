@@ -119,8 +119,9 @@ use pgarbor_types::text::format::quote_identifier;
 use pgarbor_types::TypeId;
 
 use crate::context::PlannerState;
+use crate::agg::key_expr;
 use crate::plan::{
-    AggStrategy, AggregateNode, AppendNode, CteBodyPlan, ConflictPlanAction, DistinctStrategy, FrameSpec,
+    AggCall, AggStrategy, AggregateNode, AppendNode, CteBodyPlan, ConflictPlanAction, DistinctStrategy, FrameSpec,
     HashJoinNode, IndexScan, JoinType, MergeJoinNode, ModifyOp, NodeKind, Plan, PlanNode, Prop, PropValue, ScanDirection, SeqScan,
     SetOpCmd, SortKeySpec, TableRef, WindowAggNode,
 };
@@ -173,7 +174,7 @@ pub fn node_label(node: &PlanNode, verbose: bool) -> Result<String> {
 
 /// `schema.name alias` for a relation (PG `ExplainTargetRel`): schema only in VERBOSE, alias only when it
 /// differs from the relation name. Every identifier is quoted with `quote_identifier`.
-fn rel_display(table: &TableRef, verbose: bool) -> Result<String> {
+pub(crate) fn rel_display(table: &TableRef, verbose: bool) -> Result<String> {
     let mut text = String::new();
     if verbose && !table.schema.is_empty() {
         text.push_str(&quote_identifier(&table.schema)?);
@@ -235,10 +236,17 @@ fn label_of(node: &PlanNode, verbose: bool) -> Result<String> {
         NodeKind::BitmapAnd(_) => "BitmapAnd".to_string(),
         NodeKind::VirtualScan(v) => format!("Seq Scan on {}", rel_display(&v.table, verbose)?),
         NodeKind::ValuesScan(_) => "Values Scan on \"*VALUES*\"".to_string(),
-        NodeKind::FunctionScan(f) => match f.funcs.first().map(|item| &item.expr.kind) {
-            Some(ExprKind::FuncCall(call)) => format!("Function Scan on {}", quote_identifier(&call.name)?),
-            _ => return Err(PgError::new(SqlState::INTERNAL_ERROR, "function scan without a function call")),
-        },
+        NodeKind::FunctionScan(f) => {
+            let mut text = "Function Scan on".to_string();
+            if let Some(name) = f.function_name() {
+                let schema = if verbose { format!("{}.", quote_identifier(&f.schema)?) } else { String::new() };
+                text.push_str(&format!(" {schema}{}", quote_identifier(name)?));
+            }
+            if f.function_name() != Some(f.alias.as_str()) {
+                text.push_str(&format!(" {}", quote_identifier(&f.alias)?));
+            }
+            text
+        }
         NodeKind::TransitionScan(_) => "Named Tuplestore Scan".to_string(),
         NodeKind::CteScan(_) | NodeKind::WorkTableScan(_) => {
             // The CTE name lives in `Plan::ctes`, which a node label cannot reach (see contract_breaks).
@@ -282,6 +290,7 @@ fn label_of(node: &PlanNode, verbose: bool) -> Result<String> {
         },
         NodeKind::Append(_) => "Append".to_string(),
         NodeKind::Materialize(_) => "Materialize".to_string(),
+        NodeKind::Memoize(_) => "Memoize".to_string(),
         NodeKind::LockRows(_) => "LockRows".to_string(),
         NodeKind::ModifyTable(m) => {
             let head = match m.op {
@@ -319,9 +328,13 @@ struct Scope<'x> {
 struct PropNamer {
     base: PlanColumnNamer,
     windows: Vec<(BoundExpr, String)>,
+    grouping_keys: Vec<String>,
 }
 
 impl ColumnNamer for PropNamer {
+    fn grouping_key(&self, index: usize) -> Option<String> {
+        self.grouping_keys.get(index).cloned()
+    }
     fn window_call(&self, call: &BoundExpr) -> Option<String> {
         self.windows.iter().find(|(e, _)| e == call).map(|(_, text)| text.clone())
     }
@@ -395,8 +408,16 @@ fn render_with_windows(
     sc: Scope<'_>,
     windows: Vec<(BoundExpr, String)>,
 ) -> Result<String> {
+    if e.any(&mut |part| !std::ptr::eq(key_expr(st, part), part)) {
+        let shown = e.clone().transform(&mut |part| Ok(key_expr(st, &part).clone()))?;
+        return render_with_windows(st, &shown, sc, windows);
+    }
     let ranges = st.range_names.get(sc.level as usize).cloned().unwrap_or_default();
-    let namer = PropNamer { base: PlanColumnNamer { ranges, qualify: sc.qualify, outer_params: sc.outer.to_vec() }, windows };
+    let grouping = e.any(&mut |part| matches!(part.kind, ExprKind::Grouping(_)));
+    let keys = st.group_keys.get(&sc.level).filter(|_| grouping).map(Vec::as_slice).unwrap_or_default();
+    let grouping_keys = keys.iter().map(|key| render_one(st, key, sc)).collect::<Result<_>>()?;
+    let base = PlanColumnNamer { ranges, qualify: sc.qualify, outer_params: sc.outer.to_vec() };
+    let namer = PropNamer { base, windows, grouping_keys };
     let ctx = DeparseCtx {
         env: st.ctx.env,
         catalog: st.ctx.env,
@@ -418,7 +439,7 @@ fn render_all(st: &PlannerState<'_>, exprs: &[BoundExpr], sc: Scope<'_>) -> Resu
 /// parenthesized, because PG reaches it through a child output that is not a `Var`.
 fn key_text(st: &PlannerState<'_>, e: &BoundExpr, sc: Scope<'_>) -> Result<String> {
     let text = render_one(st, e, sc)?;
-    Ok(match &e.kind {
+    Ok(match &key_expr(st, e).kind {
         ExprKind::Column(_) | ExprKind::InputRef(_) | ExprKind::Const(_) => text,
         _ => format!("({text})"),
     })
@@ -573,6 +594,9 @@ fn agg_key_props(st: &PlannerState<'_>, props: &mut Vec<Prop>, a: &AggregateNode
     }
     Ok(())
 }
+
+/// Text shows it only if it is true, and with VERBOSE.
+pub(crate) const INNER_UNIQUE: &str = "Inner Unique";
 
 fn prop_text(key: &str, text: String) -> Prop {
     Prop { key: key.to_string(), value: PropValue::Text(text) }
@@ -742,7 +766,8 @@ fn owned_subplan_refs(node: &PlanNode) -> Vec<SubPlanRef> {
             }
             exprs.extend(m.returning.iter());
         }
-        NodeKind::Distinct(_)
+        NodeKind::Memoize(_)
+        | NodeKind::Distinct(_)
         | NodeKind::SetOp(_)
         | NodeKind::Append(_)
         | NodeKind::Materialize(_)
@@ -928,7 +953,7 @@ fn ann(
 
 /// Whether `node` only takes the resjunk columns off its query level's result (`sort_limit`). PG leaves that to
 /// the executor, so the nodes below show them.
-fn drops_junk(node: &PlanNode) -> bool {
+pub(crate) fn drops_junk(node: &PlanNode) -> bool {
     let NodeKind::Project(p) = &node.kind else { return false };
     let result = match &p.input.kind {
         NodeKind::Sort(_) | NodeKind::Limit(_) | NodeKind::Distinct(_) => true,
@@ -984,6 +1009,8 @@ fn node_props(st: &PlannerState<'_>, node: &PlanNode, pend: &Pending, outer: &[V
     if verbose {
         let in_index: Vec<BoundExpr>;
         let src: Option<(&[BoundExpr], u32)> = match &pend.output {
+            // PG `show_plan_tlist`: "not real helpful".
+            _ if matches!(node.kind, NodeKind::Append(_)) => None,
             Some((exprs, lvl)) => Some((exprs.as_slice(), *lvl)),
             None => match &node.kind {
                 NodeKind::Result(r) => Some((r.exprs.as_slice(), level)),
@@ -1004,7 +1031,9 @@ fn node_props(st: &PlannerState<'_>, node: &PlanNode, pend: &Pending, outer: &[V
             let mut windows = Vec::new();
             window_texts(st, node, scope, true, &mut windows)?;
             let mut items = Vec::with_capacity(exprs.len());
-            for e in exprs.iter().filter(|e| !crate::index::is_unread(e)) {
+            // The mask column of grouping sets is no expression of the query.
+            let mask = crate::agg::grouping_mask();
+            for e in exprs.iter().filter(|e| !crate::index::is_unread(e) && **e != mask) {
                 items.push(render_with_windows(st, e, scope, windows.clone())?);
             }
             if !items.is_empty() {
@@ -1015,6 +1044,15 @@ fn node_props(st: &PlannerState<'_>, node: &PlanNode, pend: &Pending, outer: &[V
     let pend_all: Vec<BoundExpr> = pend.filters.iter().map(|(e, _)| e.clone()).collect();
     let pend_const: Vec<BoundExpr> = pend_all.iter().filter(|e| is_constant(e)).cloned().collect();
     let pend_var: Vec<BoundExpr> = pend_all.iter().filter(|e| !is_constant(e)).cloned().collect();
+    let unique = match &node.kind {
+        NodeKind::NestedLoop(n) => Some(n.inner_unique),
+        NodeKind::HashJoin(n) => Some(n.inner_unique),
+        NodeKind::MergeJoin(n) => Some(n.inner_unique),
+        _ => None,
+    };
+    if let Some(unique) = unique {
+        props.push(Prop { key: INNER_UNIQUE.to_string(), value: PropValue::Bool(unique) });
+    }
     match &node.kind {
         NodeKind::Result(r) => {
             let mut once: Vec<BoundExpr> = Vec::new();
@@ -1064,7 +1102,13 @@ fn node_props(st: &PlannerState<'_>, node: &PlanNode, pend: &Pending, outer: &[V
         }
         NodeKind::VirtualScan(v) => push_filter(st, &mut props, "Filter", v.filter.as_ref(), &pend_all, sc_scan)?,
         NodeKind::ValuesScan(v) => push_filter(st, &mut props, "Filter", v.filter.as_ref(), &pend_all, sc_scan)?,
-        NodeKind::FunctionScan(f) => push_filter(st, &mut props, "Filter", f.filter.as_ref(), &pend_all, sc_scan)?,
+        NodeKind::FunctionScan(f) => {
+            if verbose {
+                let calls: Vec<BoundExpr> = f.funcs.iter().map(|item| item.expr.clone()).collect();
+                props.push(prop_text("Function Call", render_all(st, &calls, sc_scan)?.join(", ")));
+            }
+            push_filter(st, &mut props, "Filter", f.filter.as_ref(), &pend_all, sc_scan)?;
+        }
         NodeKind::CteScan(c) => push_filter(st, &mut props, "Filter", c.filter.as_ref(), &pend_all, sc_scan)?,
         NodeKind::WorkTableScan(w) => push_filter(st, &mut props, "Filter", w.filter.as_ref(), &pend_all, sc_scan)?,
         NodeKind::TransitionScan(t) => push_filter(st, &mut props, "Filter", t.filter.as_ref(), &pend_all, sc_scan)?,
@@ -1099,6 +1143,13 @@ fn node_props(st: &PlannerState<'_>, node: &PlanNode, pend: &Pending, outer: &[V
         NodeKind::WindowAgg(w) => {
             props.push(prop_text("Window", window_text(st, w, sc_up)?));
             push_filter(st, &mut props, "Filter", None, &pend_all, sc_up)?;
+        }
+        NodeKind::Memoize(m) => {
+            let keys = render_all(st, &m.keys, Scope { qualify: true, ..sc_up })?;
+            // PostgreSQL shows the keys as one text in every format.
+            props.push(Prop { key: "Cache Key".to_string(), value: PropValue::Text(keys.join(", ")) });
+            let mode = if m.binary { "binary" } else { "logical" };
+            props.push(Prop { key: "Cache Mode".to_string(), value: PropValue::Text(mode.to_string()) });
         }
         NodeKind::Sort(s) => {
             if !s.keys.is_empty() {
@@ -1170,7 +1221,77 @@ pub fn annotate_plan(st: &mut PlannerState<'_>, root: &mut PlanNode) -> Result<(
     });
     named?;
     name_scans(st, root);
+    let mut result = Ok(());
+    each_tree(st, root, &mut |tree| {
+        if result.is_ok() {
+            result = show_shared_subplans(tree, &mut Vec::new());
+        }
+    });
+    result?;
     annotate_all(st, root)
+}
+
+/// A node finds what a lower node computed by the expression as it was written. Where that holds a
+/// sub-select, write the sub-plan into both, so that the node above names the sub-plan too. `known` lists
+/// `(as written, with its sub-plans)` for the nodes below, each with its query level.
+fn show_shared_subplans(node: &mut PlanNode, known: &mut Vec<(u32, BoundExpr, BoundExpr)>) -> Result<()> {
+    let outside = known.len();
+    for child in node.children_mut() {
+        show_shared_subplans(child, known)?;
+    }
+    let level = node.level;
+    let replace = |e: &mut BoundExpr, known: &[(u32, BoundExpr, BoundExpr)]| -> Result<()> {
+        if known.is_empty() || !e.contains_sublink() {
+            return Ok(());
+        }
+        let taken = std::mem::replace(e, BoundExpr::bool_const(false));
+        *e = taken.transform_down(&mut |part| {
+            Ok(match known.iter().find(|(at, written, _)| *at == level && *written == part) {
+                Some((_, _, planned)) => (planned.clone(), false),
+                None => (part, true),
+            })
+        })?;
+        Ok(())
+    };
+    let below: Vec<_> = known.split_off(outside);
+    crate::setrefs::for_each_expr_mut(&mut node.kind, &mut |e, _| replace(e, &below))?;
+    for e in node.vars.iter_mut().chain(node.ordering.iter_mut().map(|k| &mut k.expr)) {
+        replace(e, &below)?;
+    }
+    let own: Vec<BoundExpr> = match &node.kind {
+        NodeKind::Project(p) => p.exprs.clone(),
+        NodeKind::Aggregate(a) => {
+            let keys = a.group_keys.iter().cloned();
+            keys.chain(node.vars.iter().skip(a.group_keys.len()).zip(&a.aggs).map(|(v, c)| planned_aggregate(v, c))).collect()
+        }
+        _ => Vec::new(),
+    };
+    known.extend(below);
+    for (var, planned) in node.vars.iter_mut().zip(own) {
+        if var.contains_sublink() && !matches!(planned.kind, ExprKind::InputRef(_)) && *var != planned {
+            let written = std::mem::replace(var, planned.clone());
+            known.push((level, written, planned));
+        }
+    }
+    // HAVING reads the node's own columns.
+    crate::setrefs::for_each_expr_mut(&mut node.kind, &mut |e, row| match row {
+        crate::setrefs::Scope::Own => replace(e, known),
+        _ => Ok(()),
+    })
+}
+
+/// The aggregate `var` with the arguments that `call` evaluates.
+fn planned_aggregate(var: &BoundExpr, call: &AggCall) -> BoundExpr {
+    let mut planned = var.clone();
+    if let ExprKind::Aggref(a) = &mut planned.kind {
+        a.args.clone_from(&call.args);
+        a.direct_args.clone_from(&call.direct_args);
+        a.filter = call.filter.clone().map(Box::new);
+        for (sort, key) in a.order_by.iter_mut().zip(&call.order_by) {
+            sort.expr.clone_from(&key.expr);
+        }
+    }
+    planned
 }
 
 /// The range entry a leaf node reads, as `(query level, index)`.
@@ -1220,16 +1341,21 @@ fn each_node(st: &mut PlannerState<'_>, root: &mut PlanNode, f: &mut dyn FnMut(&
             walk(child, f);
         }
     }
-    walk(root, f);
+    each_tree(st, root, &mut |tree| walk(tree, f));
+}
+
+/// The root of the plan, then those of its sub-plans and WITH queries.
+fn each_tree(st: &mut PlannerState<'_>, root: &mut PlanNode, walk: &mut dyn FnMut(&mut PlanNode)) {
+    walk(root);
     for sub in &mut st.subplans {
-        walk(&mut sub.plan, f);
+        walk(&mut sub.plan);
     }
     for cte in &mut st.ctes {
         match &mut cte.body {
-            CteBodyPlan::Query(n) | CteBodyPlan::Modify(n) => walk(n, f),
+            CteBodyPlan::Query(n) | CteBodyPlan::Modify(n) => walk(n),
             CteBodyPlan::Recursive { non_recursive, recursive, .. } => {
-                walk(non_recursive, f);
-                walk(recursive, f);
+                walk(non_recursive);
+                walk(recursive);
             }
         }
     }
@@ -1358,6 +1484,7 @@ mod tests {
 
     fn hash_join(join_type: JoinType) -> PlanNode {
         let join = HashJoinNode {
+            inner_unique: false,
             join_type,
             outer: seq("u", "u"),
             inner: seq("t", "t"),
@@ -1371,6 +1498,7 @@ mod tests {
 
     fn nested_loop(join_type: JoinType) -> PlanNode {
         let join = NestedLoopNode {
+            inner_unique: false,
             join_type,
             outer: seq("u", "u"),
             inner: seq("t", "t"),
@@ -1387,6 +1515,7 @@ mod tests {
             group_keys: Vec::new(),
             aggs: Vec::new(),
             grouping_sets: None,
+            expected_groups: vec![1.0],
             having: None,
         };
         PlanNode::new(NodeKind::Aggregate(Box::new(agg)), Vec::new())
