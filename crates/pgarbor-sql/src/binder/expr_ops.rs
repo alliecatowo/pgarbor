@@ -1214,9 +1214,11 @@ pub fn bind_is_test(
     let a = bind_operand(b, e, ec)?;
     match test {
         "null" => {
+            // PG `argisrow`: a domain over a composite is a row too (`type_is_rowtype`).
+            let base = registry::base_type(b.env, a.ty().oid);
             let row_semantics = is_row(&a.expr)
-                || a.ty().oid == oids::RECORD
-                || registry::type_info(b.env, a.ty().oid)
+                || base == oids::RECORD
+                || registry::type_info(b.env, base)
                     .map(|t| t.is_composite())
                     .unwrap_or(false);
             Ok(BoundExpr::new(

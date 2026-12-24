@@ -85,6 +85,7 @@ mod join_methods;
 mod partition_pruning;
 mod unread_outputs;
 mod pretty_viewdef;
+mod composite_domain_null;
 mod stored_definitions;
 mod maintenance_rights;
 mod relation_size;
