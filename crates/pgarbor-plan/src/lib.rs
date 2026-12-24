@@ -40,6 +40,7 @@ mod explain_scan;
 mod func_rows;
 pub mod index;
 pub mod inherit;
+mod gating;
 mod initplans;
 pub mod inline;
 mod range_support;

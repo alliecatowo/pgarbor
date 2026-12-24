@@ -270,6 +270,7 @@ fn label_of(node: &PlanNode, verbose: bool) -> Result<String> {
             // The CTE name lives in `Plan::ctes`, which a node label cannot reach (see contract_breaks).
             return Err(PgError::unimplemented("PLN-15", "EXPLAIN of a CTE scan (CTE name not available to the label)"));
         }
+        NodeKind::Filter(f) if f.gate => "Result".to_string(),
         NodeKind::Filter(f) => label_of(&f.input, verbose)?,
         NodeKind::Project(p) => match &p.shown {
             Some(ShownProject::Subquery { alias }) => format!("Subquery Scan on {}", quote_identifier(alias)?),
@@ -1264,7 +1265,7 @@ fn ann(
     pgarbor_common::stack::check()?;
     let drops_junk = drops_junk(node);
     let given = match &mut node.kind {
-        NodeKind::Filter(f) => {
+        NodeKind::Filter(f) if !f.gate => {
             pend.filters.push((f.predicate.clone(), terms_level(&f.input)));
             ann(st, &mut f.input, pend, outer, visited)?
         }
@@ -1644,6 +1645,12 @@ fn node_props(
         props.push(Prop { key: INNER_UNIQUE.to_string(), value: PropValue::Bool(unique) });
     }
     match &node.kind {
+        NodeKind::Filter(f) if f.gate => {
+            if let Some(text) = all_of(st, &[(f.predicate.clone(), level)], sc_up)? {
+                props.push(prop_text("One-Time Filter", text));
+            }
+            push_filter(st, &mut props, "Filter", None, &pend_var, sc_up)?;
+        }
         NodeKind::Result(r) => {
             let once: Vec<(BoundExpr, u32)> = r.one_time_filter.iter().map(|f| (f.clone(), level)).chain(pend_const).collect();
             if let Some(text) = all_of(st, &once, sc_up)? {
@@ -1986,7 +1993,8 @@ pub fn explain_plan(
 pub fn is_shown(kind: &NodeKind) -> bool {
     match kind {
         NodeKind::Project(p) => p.shown.is_some(),
-        NodeKind::Filter(_) | NodeKind::BindCtes(_) => false,
+        NodeKind::Filter(f) => f.gate,
+        NodeKind::BindCtes(_) => false,
         _ => true,
     }
 }
@@ -2152,7 +2160,7 @@ mod tests {
 
     #[test]
     fn filter_label_is_the_child_label() {
-        let filter = FilterNode { input: seq("t", "t"), predicate: BoundExpr::bool_const(true) };
+        let filter = FilterNode { input: seq("t", "t"), predicate: BoundExpr::bool_const(true), gate: false };
         let node = PlanNode::new(NodeKind::Filter(Box::new(filter)), Vec::new());
         assert_eq!(node_label(&node, false).unwrap(), "Seq Scan on t");
     }
