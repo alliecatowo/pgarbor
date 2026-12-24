@@ -39,5 +39,5 @@ fn a_generic_plan_lists_the_partition_left_after_pruning() {
     execute(&mut s, "SET plan_cache_mode = force_generic_plan");
     execute(&mut s, "PREPARE d(int) AS DELETE FROM p WHERE a = $1");
     let lines = rows(&mut s, "EXPLAIN (COSTS OFF) EXECUTE d(2)");
-    assert_eq!(lines[1], [Datum::Text("  Delete on p2".into())]);
+    assert_eq!(lines[1], [Datum::Text("  Delete on p2 p_1".into())]);
 }
