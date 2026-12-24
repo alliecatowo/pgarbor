@@ -1363,6 +1363,7 @@ pub(crate) fn drops_junk(node: &PlanNode) -> bool {
         _ => false,
     };
     result
+        && p.scan.is_none()
         && node.level == p.input.level
         && p.exprs.len() < p.input.width()
         && p.exprs.iter().enumerate().all(|(i, e)| matches!(&e.kind, ExprKind::InputRef(slot) if *slot as usize == i))

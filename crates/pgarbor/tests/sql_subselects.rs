@@ -99,3 +99,14 @@ fn set_returning_functions_over_no_rows_make_the_join_empty() {
     let plan = text(rows(&mut s, sql));
     assert_eq!(plan.iter().map(|l| l.trim()).collect::<Vec<_>>(), ["Result", "One-Time Filter: false"]);
 }
+
+/// The scan of a sub-query that hands on fewer columns than the sub-query returns is shown, also over a sort.
+#[test]
+fn a_sub_query_scan_that_drops_columns_is_shown() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE em (empno int, salary int)");
+    let sql = "EXPLAIN (COSTS OFF) SELECT empno FROM (SELECT empno, salary FROM em ORDER BY empno OFFSET 0) e";
+    let plan = text(rows(&mut s, sql));
+    assert_eq!(plan.first().map(String::as_str), Some("Subquery Scan on e"), "{plan:?}");
+}
