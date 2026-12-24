@@ -239,3 +239,39 @@ fn full_joins_using_the_key_are_joined_by_pairs() {
     let found = rows(&mut s, &format!("SELECT count(*), sum(k), sum(a.v), sum(b.v), sum(c.v) {from}"));
     assert_eq!(found, vec![[14, 122, 90, 63, 30].map(Datum::Int8).to_vec()]);
 }
+
+/// A comparison of text columns names no collation and still matches the key's default one. The plan is
+/// PostgreSQL 18.6's.
+#[test]
+fn text_keys_of_the_default_collation_are_joined_by_pairs() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE plt1 (c text) PARTITION BY LIST (c);
+        CREATE TABLE plt1_p1 PARTITION OF plt1 FOR VALUES IN ('a');
+        CREATE TABLE plt1_p2 PARTITION OF plt1 FOR VALUES IN ('b');
+        CREATE TABLE plt2 (c text) PARTITION BY LIST (c);
+        CREATE TABLE plt2_p1 PARTITION OF plt2 FOR VALUES IN ('a');
+        CREATE TABLE plt2_p2 PARTITION OF plt2 FOR VALUES IN ('b');
+        INSERT INTO plt1 SELECT CASE WHEN i % 2 = 0 THEN 'a' ELSE 'b' END FROM generate_series(1, 100) i;
+        INSERT INTO plt2 SELECT CASE WHEN i % 2 = 0 THEN 'a' ELSE 'b' END FROM generate_series(1, 50) i;
+        ANALYZE;
+        SET enable_partitionwise_join = on");
+    let plan: Vec<Datum> = rows(&mut s, "EXPLAIN (COSTS OFF) SELECT * FROM plt1 t1, plt2 t2 WHERE t1.c = t2.c")
+        .into_iter()
+        .flatten()
+        .collect();
+    let want = [
+        "Append",
+        "  ->  Hash Join",
+        "        Hash Cond: (t1_1.c = t2_1.c)",
+        "        ->  Seq Scan on plt1_p1 t1_1",
+        "        ->  Hash",
+        "              ->  Seq Scan on plt2_p1 t2_1",
+        "  ->  Hash Join",
+        "        Hash Cond: (t1_2.c = t2_2.c)",
+        "        ->  Seq Scan on plt1_p2 t1_2",
+        "        ->  Hash",
+        "              ->  Seq Scan on plt2_p2 t2_2",
+    ];
+    assert_eq!(plan, want.map(Datum::text));
+}

@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 use pgarbor_catalog::index_am;
 use pgarbor_catalog::model::Relation;
+use pgarbor_types::{oids::DEFAULT_COLLATION, TypeEnv};
 use pgarbor_catalog::partition::{keeps_byte_order, key_items, key_orders};
 use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{Oid, PgError, Result};
@@ -133,6 +134,11 @@ fn equalities(st: &PlannerState, tables: &[Table], quals: &[BoundExpr], out: &mu
             // PG `have_partkey_equi_join`: the clause's collation is the key's `partcollation`, and its operator
             // belongs to the key's operator family. Rows the clause calls equal then share a partition.
             let families: Vec<Oid> = EQUALITIES.iter().flat_map(|(am, s)| st.ctx.env.families_of(o.op.op, *am, *s)).collect();
+            // An operator over columns of the database's default collation may name none.
+            let clause = match o.op.collation {
+                0 if o.args.iter().any(|a| st.ctx.env.type_info(a.ty.oid).is_some_and(|t| t.collation != 0)) => DEFAULT_COLLATION,
+                named => named,
+            };
             let agrees = |t: usize| {
                 let Some(rel) = tables.get(t).and_then(|table| st.ctx.env.snapshot().relation(table.table.oid)) else {
                     return false;
@@ -142,7 +148,7 @@ fn equalities(st: &PlannerState, tables: &[Table], quals: &[BoundExpr], out: &mu
                 let placed = key_orders(st.ctx.env, rel);
                 key_items(st.ctx.env, rel).get(i).zip(placed.get(i)).is_some_and(|(item, &(_, placed))| {
                     item.collation == placed
-                        && item.collation == o.op.collation
+                        && item.collation == clause
                         && index_am::opclass_family(st.ctx.env, item.opclass).is_some_and(|f| families.contains(&f))
                 })
             };
