@@ -25,6 +25,7 @@ mod session_state;
 mod snapshot_export;
 mod snapshot_review_204;
 mod function_scan_rescan;
+mod aggregate_input_order;
 mod agg_distinct_order;
 mod hypothetical_set_unify;
 mod domain_add_column;
