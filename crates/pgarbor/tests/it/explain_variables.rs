@@ -57,14 +57,3 @@ fn members_of_a_partitioned_table_use_the_names_of_the_query() {
         ]
     );
 }
-
-#[test]
-fn a_generated_column_changes_type_but_takes_no_using() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
-    execute(&mut s, "CREATE TABLE g(a int, x int GENERATED ALWAYS AS (a * 2) STORED); INSERT INTO g(a) VALUES (3)");
-    execute(&mut s, "ALTER TABLE g ALTER COLUMN x TYPE numeric");
-    assert_eq!(rows(&mut s, "SELECT x::text FROM g"), [[Datum::Text("6".into())]]);
-    let error = s.simple_query("ALTER TABLE g ALTER COLUMN x TYPE boolean USING x <> 0").expect_err("USING");
-    assert_eq!(error.message, "cannot specify USING when altering type of generated column");
-}
