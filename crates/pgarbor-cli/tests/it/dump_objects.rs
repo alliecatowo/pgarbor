@@ -224,3 +224,24 @@ fn a_dump_refuses_a_column_expression_that_uses_a_user_operator() {
     assert!(String::from_utf8_lossy(&refused.stderr).contains("user-defined operator"), "{refused:?}");
     assert!(!dump.exists());
 }
+
+#[test]
+fn a_check_that_calls_a_definer_routine_sees_the_routine_owner_the_source_had() {
+    // PostgreSQL 18.6: the owner of a routine is set when the routine is created, so a CHECK that adds it
+    // checks the rows as the saved owner would, and the dump's CHECK sees the same owner as the source.
+    // Roles are not in a dump, so the copy has the role before the dump is loaded, as a server would.
+    let c = Cli::new();
+    c.init();
+    json_ok(c.sql("main", "CREATE ROLE rt_owner; CREATE FUNCTION who() RETURNS name STABLE SECURITY DEFINER LANGUAGE sql AS 'SELECT current_user::name'; ALTER FUNCTION who() OWNER TO rt_owner; CREATE TABLE ck(v name, CONSTRAINT ck_who CHECK (who() = v)); INSERT INTO ck VALUES ('rt_owner')"));
+    let dump = c.dir.path().join("dump.sql");
+    ok(c.run(&["dump", path(&c.db), "--output", path(&dump)]));
+    let copy = c.dir.path().join("copy.pgarbor");
+    ok(c.run(&["init", path(&copy)]));
+    ok(c.run(&["--json", "exec", path(&copy), "--branch", "main", "-c", "CREATE ROLE rt_owner"]));
+    ok(c.run(&["import", path(&dump), "--db", path(&copy)]));
+    let ask = |db: &std::path::Path| {
+        let question = "SELECT p.proname, pg_get_userbyid(p.proowner), (SELECT string_agg(v, ',') FROM ck) FROM pg_proc p WHERE p.proname = 'who'";
+        json_ok(c.run(&["--json", "exec", path(db), "--branch", "main", "-c", question]))["statements"][0]["rows"].clone()
+    };
+    assert_eq!(ask(&c.db), ask(&copy), "{}", std::fs::read_to_string(&dump).unwrap());
+}

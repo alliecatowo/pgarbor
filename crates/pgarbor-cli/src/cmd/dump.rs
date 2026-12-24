@@ -878,6 +878,8 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
         blockers.push(format!("{} (table): an expression uses the user-defined operator {}",qualified_name(required(&r,0)?,required(&r,1)?)?,required(&r,2)?));
     }}
     blockers.extend(schedule_tables(&table_ddl,&routines,&mut text));
+    // The owners of the routines come before any constraint that may call one of them.
+    if !args.data_only {text.push_str(&super::dump_extras::routine_owners(s)?.concat());}
     let aggregates=super::dump_extras::aggregates(s,&mut blockers)?;
     let operators=super::dump_extras::operators(s,&mut blockers)?;
     if !args.data_only {text.push_str(&operators);text.push_str(&super::dump_extras::casts(s)?);text.push_str(&aggregates);}
