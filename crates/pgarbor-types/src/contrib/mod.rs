@@ -15,6 +15,7 @@ pub mod hstore;
 pub mod intarray;
 pub mod ltree;
 pub mod pg_trgm;
+pub mod uuid_ossp;
 pub mod xml2;
 
 use crate::text::locale::Ctype;
@@ -213,6 +214,7 @@ pub fn call(session: &Session, symbol: &str, args: &[Datum]) -> Result<Output> {
         Some(("citext", _)) => citext::call(session.env, symbol, args)?,
         Some(("cube", _)) | Some(("distance", _)) => cube::call(symbol, args)?,
         _ if symbol == "geo_distance" => earthdistance::call(args)?,
+        Some(("uuid", _)) => uuid_ossp::call(session.env.database_text().encoding, symbol, args)?,
         _ => None,
     };
     let found = match found {
@@ -232,6 +234,11 @@ pub fn call(session: &Session, symbol: &str, args: &[Datum]) -> Result<Output> {
         },
     };
     found.ok_or_else(|| PgError::unimplemented(LEASE, format!("extension function \"{symbol}\"")))
+}
+
+/// Fill `buf` with random bytes from the operating system.
+fn random(buf: &mut [u8]) -> Result<()> {
+    getrandom::fill(buf).map_err(|_| PgError::new(SqlState(*b"39000"), "could not generate a random number"))
 }
 
 fn arg(args: &[Datum], i: usize) -> Result<&Datum> {
