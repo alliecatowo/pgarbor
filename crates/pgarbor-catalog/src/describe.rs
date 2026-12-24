@@ -151,9 +151,10 @@ pub fn describe(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<String>
             },
             None => Ok(None),
         },
-        ObjClass::Trigger => match snap.trigger(addr.oid) {
+        ObjClass::Trigger => match crate::ri_rows::any_trigger(snap, addr.oid) {
             Some(t) => {
-                let name = quote_identifier(&t.name)?;
+                // PG prints the name as it is.
+                let name = if snap.trigger(addr.oid).is_some() { quote_identifier(&t.name)? } else { t.name.clone().into() };
                 Ok(relation_description(env, t.relation)?.map(|rel| format!("trigger {name} on {rel}")))
             }
             None => Ok(None),

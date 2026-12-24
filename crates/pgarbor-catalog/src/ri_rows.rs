@@ -5,7 +5,9 @@
 //! carry the triggers that act on their partition.
 
 use crate::data::CatalogData;
-use crate::model::{CatalogObject, Constraint, ConstraintKind, RelKind, TriggerEnabled};
+use crate::model::{
+    CatalogObject, Constraint, ConstraintKind, FkAction, RelKind, Trigger, TriggerEnabled, TriggerEvent, TriggerTiming,
+};
 use crate::naming::choose_constraint_name;
 use crate::persist::CatalogVersion;
 use crate::snapshot::CatalogSnapshot;
@@ -126,4 +128,83 @@ pub(crate) fn upgrade(version: CatalogVersion, snap: CatalogSnapshot) -> Result<
         data.insert(CatalogObject::Constraint(row));
     }
     CatalogSnapshot::build(version, data)
+}
+
+/// The triggers PostgreSQL has to enforce `c`: the RI triggers of a foreign key
+/// (`createForeignKeyActionTriggers`, `createForeignKeyCheckTriggers`) and the recheck trigger of a
+/// deferrable unique constraint. PGArbor enforces both without trigger objects.
+pub(crate) fn internal_triggers(snap: &CatalogSnapshot, c: &Constraint) -> Vec<Trigger> {
+    let base = |nth: usize, relation: Oid, function: Oid, events: Vec<TriggerEvent>| Trigger {
+        oid: c.trigger_oid(nth),
+        relation,
+        function,
+        name: c.trigger_name(nth),
+        events,
+        timing: TriggerTiming::After,
+        row: true,
+        columns: Vec::new(),
+        args: Vec::new(),
+        when: None,
+        old_table: None,
+        new_table: None,
+        constraint: c.oid,
+        constraint_relation: 0,
+        deferrable: c.deferrable,
+        initially_deferred: c.initially_deferred,
+        enabled: TriggerEnabled::Origin,
+        parent: 0,
+    };
+    let Some(fk) = c.fk.as_ref().filter(|_| c.kind == ConstraintKind::ForeignKey) else {
+        return match c.kind {
+            // `unique_key_recheck`. PG gives the trigger of a partition no `tgparentid`.
+            ConstraintKind::PrimaryKey | ConstraintKind::Unique | ConstraintKind::Exclusion if c.deferrable => {
+                vec![base(0, c.table, 1250, vec![TriggerEvent::Insert, TriggerEvent::Update])]
+            }
+            _ => Vec::new(),
+        };
+    };
+    c.ri_triggers()
+        .map(|nth| {
+            // 0 and 1 act on the referenced table for DELETE and UPDATE; 2 and 3 check INSERT and UPDATE.
+            let check = nth >= 2;
+            let update = nth % 2 == 1;
+            let action = if nth == 0 { fk.on_delete } else { fk.on_update };
+            // `RI_FKey_*`, each followed by its UPDATE variant.
+            let function: Oid = if check {
+                1644
+            } else {
+                match action {
+                    FkAction::Cascade => 1646,
+                    FkAction::Restrict => 1648,
+                    FkAction::SetNull => 1650,
+                    FkAction::SetDefault => 1652,
+                    FkAction::NoAction => 1654,
+                }
+            } + Oid::from(update);
+            let event = match (update, check) {
+                (true, _) => TriggerEvent::Update,
+                (false, true) => TriggerEvent::Insert,
+                (false, false) => TriggerEvent::Delete,
+            };
+            // Only checking may wait for the end of the transaction, not acting.
+            let waits = check || action == FkAction::NoAction;
+            let parent = snap.constraint(c.parent).filter(|p| p.ri_triggers().contains(&nth));
+            Trigger {
+                constraint_relation: if check { fk.ref_table } else { c.table },
+                deferrable: waits && c.deferrable,
+                initially_deferred: waits && c.initially_deferred,
+                enabled: if check { fk.check_triggers } else { fk.action_triggers },
+                parent: parent.map_or(0, |p| p.trigger_oid(nth)),
+                ..base(nth, if check { c.table } else { fk.ref_table }, function, vec![event])
+            }
+        })
+        .collect()
+}
+
+/// The trigger of `CREATE TRIGGER` or of a constraint that has OID `oid`.
+pub(crate) fn any_trigger(snap: &CatalogSnapshot, oid: Oid) -> Option<Trigger> {
+    snap.trigger(oid).cloned().or_else(|| {
+        let mut constraints = snap.data().constraints.values().filter(|c| c.triggers.contains(&oid));
+        constraints.find_map(|c| internal_triggers(snap, c).into_iter().find(|t| t.oid == oid))
+    })
 }
