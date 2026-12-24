@@ -6008,6 +6008,13 @@ fn mark_subscript_targets(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec
                     }
                     at = upd + 1;
                 }
+                let mut at = head + 1;
+                while let Some(ins) = find_depth0_word(toks, at, "INSERT") {
+                    if let Some(open) = next_significant(toks, ins + 1).filter(|&k| toks[k].token == Token::LParen) {
+                        scan_target_list(toks, open + 1, &[], true, &mut found);
+                    }
+                    at = ins + 1;
+                }
             }
             _ => {}
         }
