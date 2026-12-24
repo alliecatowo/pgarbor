@@ -58,9 +58,9 @@ pub(crate) fn pull_up_subqueries(st: &mut PlannerState, sel: &BoundSelect) -> Re
     if !sel.range_table.iter().any(candidate) {
         return Ok(None);
     }
+    let mut out = crate::result_joins::drop_result_joins(sel)?;
     let mut found = Vec::new();
-    sel.from.iter().for_each(|item| places(item, &Place::default(), &mut found));
-    let mut out: Option<BoundSelect> = None;
+    out.as_ref().unwrap_or(sel).from.iter().for_each(|item| places(item, &Place::default(), &mut found));
     for place in found {
         let Some(entry) = (place.rt as usize).checked_sub(1).and_then(|i| sel.range_table.get(i)) else {
             return Err(PgError::internal("FROM item without a range table entry"));

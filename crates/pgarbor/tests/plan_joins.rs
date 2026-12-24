@@ -44,3 +44,19 @@ fn a_self_join_inside_a_semi_join_is_removed() {
     let scans = plan.iter().flatten().filter(|line| matches!(line, Datum::Text(t) if t.contains("Scan on sj"))).count();
     assert_eq!(scans, 2);
 }
+
+/// A left join to a `SELECT` of no table is dropped, but not where an outer join above can make its column NULL.
+/// Plan and rows are PostgreSQL 18.6's.
+#[test]
+fn a_left_join_to_one_result_row_is_dropped() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t (a int); INSERT INTO t VALUES (0), (5)");
+    let query = "SELECT t.a, s.x FROM t LEFT JOIN (SELECT 1 AS x) s ON true ORDER BY 1";
+    let row = |a: i32, x: Datum| vec![Datum::Int4(a), x];
+    assert_eq!(rows(&mut s, query), vec![row(0, Datum::Int4(1)), row(5, Datum::Int4(1))]);
+    let plan = rows(&mut s, "EXPLAIN (COSTS OFF) SELECT * FROM t LEFT JOIN (SELECT 1 AS x) s ON true");
+    assert_eq!(plan, vec![vec![Datum::text("Seq Scan on t")]]);
+    let nulled = "SELECT t.a, s.x FROM t LEFT JOIN (t u LEFT JOIN (SELECT 1 AS x) s ON true) ON t.a = u.a AND u.a = 0 ORDER BY 1";
+    assert_eq!(rows(&mut s, nulled), vec![row(0, Datum::Int4(1)), row(5, Datum::Null)]);
+}
