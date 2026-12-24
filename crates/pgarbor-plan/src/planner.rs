@@ -369,40 +369,26 @@ fn is_set_call(e: &BoundExpr) -> bool {
 /// input through and computes every call that has no set in its arguments, siblings included. Where an
 /// expression computes something from a call's result, the last level is below as well.
 fn project_inner_srfs(st: &mut PlannerState, mut input: PlanNode, exprs: &[BoundExpr]) -> PlanNode {
-    let is_srf = is_set_call;
-    let exprs: Vec<BoundExpr> = exprs.iter().map(|e| crate::srf_cost::above(e, &input.vars)).collect();
-    let exprs = &exprs[..];
-    let over = exprs.iter().any(|e| !is_srf(e) && e.any(&mut |n| is_srf(n)));
-    let takes_set = |e: &BoundExpr| match &e.kind {
-        ExprKind::FuncCall(f) => f.retset && f.args.iter().any(BoundExpr::contains_srf),
-        _ => false,
-    };
-    // Calls already computed below, which no longer count as sets above.
-    let mut done: Vec<BoundExpr> = Vec::new();
+    // The calls of `e` that the rows below do not hold, outermost first. What is inside a part they hold is not
+    // one of them; `setrefs` reads that part from its column.
+    let open = |e: &BoundExpr, computed: &[BoundExpr]| crate::srf_cost::parts_above(e, computed, is_set_call);
+    let over = exprs.iter().any(|e| !is_set_call(e) && !open(e, &input.vars).is_empty());
+    let takes_set = |e: &BoundExpr| matches!(&e.kind, ExprKind::FuncCall(f) if f.args.iter().any(BoundExpr::contains_srf));
     loop {
-        let mut ready: Vec<BoundExpr> = Vec::new();
-        let mut nested = false;
-        let mut visit = |e: &BoundExpr| {
-            if is_srf(e) && !done.contains(e) {
-                let waits = match &e.kind {
-                    ExprKind::FuncCall(f) => {
-                        f.args.iter().any(|a| a.any(&mut |n| is_srf(n) && !done.contains(n)))
-                    }
-                    _ => false,
-                };
-                if waits {
-                    nested = true;
-                } else if !ready.contains(e) {
-                    ready.push(e.clone());
-                }
-            }
-            false
-        };
-        if !over && !exprs.iter().any(|e| e.any(&mut |n| takes_set(n) && !done.contains(n))) {
+        let calls: Vec<BoundExpr> = exprs.iter().flat_map(|e| open(e, &input.vars)).collect();
+        if !over && !calls.iter().any(takes_set) {
             return input;
         }
-        for e in exprs {
-            e.any(&mut visit);
+        let mut ready: Vec<BoundExpr> = Vec::new();
+        let mut nested = false;
+        for call in calls {
+            let waits = matches!(&call.kind, ExprKind::FuncCall(f)
+                if f.args.iter().any(|a| crate::srf_cost::makes_set(a, &input.vars)));
+            if waits {
+                nested = true;
+            } else if !ready.contains(&call) {
+                ready.push(call);
+            }
         }
         if (!nested && !over) || ready.is_empty() {
             return input;
@@ -421,7 +407,6 @@ fn project_inner_srfs(st: &mut PlannerState, mut input: PlanNode, exprs: &[Bound
         node.est = est;
         node.vars = vars;
         input = node;
-        done.extend(ready);
     }
 }
 

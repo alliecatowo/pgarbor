@@ -31,7 +31,8 @@ pub(crate) fn set_projection(st: &PlannerState, exprs: &[BoundExpr], input_rows:
 }
 
 /// `e` without what the node below has `computed` already (PG `search_indexed_tlist_for_non_var`): such a part
-/// is read from the row below, so a set-returning call inside it is not one of this level's.
+/// is read from the row below, so a set-returning call inside it is not one of this level's. The column that
+/// stands for such a part names no real slot: the result is for decisions and estimates, never for a plan.
 pub(crate) fn above(e: &BoundExpr, computed: &[BoundExpr]) -> BoundExpr {
     let mut e = e.clone();
     // The visitor fails on nothing, so neither does the walk.
@@ -43,6 +44,20 @@ pub(crate) fn above(e: &BoundExpr, computed: &[BoundExpr]) -> BoundExpr {
         Ok(read)
     });
     e
+}
+
+/// The parts of `e` that `wanted` picks, outermost first, leaving out what is inside a part that is `computed`.
+pub(crate) fn parts_above(e: &BoundExpr, computed: &[BoundExpr], wanted: fn(&BoundExpr) -> bool) -> Vec<BoundExpr> {
+    let mut found = Vec::new();
+    // As in `above`.
+    let _ = pgarbor_sql::binder::rule_walk::walk_expr(&mut e.clone(), 0, &mut |part, depth| {
+        let read = depth == 0 && computed.contains(part);
+        if !read && depth == 0 && wanted(part) {
+            found.push(part.clone());
+        }
+        Ok(read)
+    });
+    found
 }
 
 /// Whether `e` still expands a set over rows that hold `computed`.

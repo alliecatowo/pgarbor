@@ -101,6 +101,56 @@ const CASES: &[(&str, &str, &[&str])] = &[
         "1|2 1|2 2|2 2|2",
         &["Sort", "Result", "ProjectSet", "WindowAgg", "Window: w1 AS ()", "Seq Scan on g"],
     ),
+    (
+        "select a, generate_series(1, generate_series(2,3)) x from h group by a, generate_series(2,3) order by 1,2",
+        "1|1 1|1 1|2 1|2 1|3 2|1 2|1 2|2 2|2 2|3",
+        &[],
+    ),
+    (
+        "select a*10 as z, generate_series(1, generate_series(2,3)+0) x, count(*) from h group by a*10, generate_series(2,3)+0 order by 1,2",
+        "10|1|1 10|1|1 10|2|1 10|2|1 10|3|1 20|1|1 20|1|1 20|2|1 20|2|1 20|3|1",
+        &[],
+    ),
+    (
+        "select a, generate_series(1, generate_series(2,3))+100 x from h group by a, generate_series(2,3) order by 1,2",
+        "1|101 1|101 1|102 1|102 1|103 2|101 2|101 2|102 2|102 2|103",
+        &[],
+    ),
+    (
+        "select unnest(b) u, unnest(b)*2 d, count(*) from h group by unnest(b) order by 1",
+        "5|10|1 6|12|2 7|14|1",
+        &[],
+    ),
+    (
+        "select generate_series(1,2) s, generate_series(1,3) t, count(*) from h group by generate_series(1,2) order by 1,2",
+        "1|1|2 1|2|2 1|3|2 2|1|2 2|2|2 2|3|2",
+        &[],
+    ),
+    (
+        "select (generate_series(1,2)+0)*1 s, generate_series(1,3)*10 t, count(*) from h group by generate_series(1,2)+0 order by 1,2",
+        "1|10|2 1|20|2 1|30|2 2|10|2 2|20|2 2|30|2",
+        &[],
+    ),
+    (
+        "select a, generate_series(1,2) s, count(*) from h group by rollup(a, generate_series(1,2)) order by 1,2",
+        "1|1|1 1|2|1 1||2 2|1|1 2|2|1 2||2 ||4",
+        &[],
+    ),
+    (
+        "select generate_series(1,2) s, row_number() over (order by generate_series(1,2)) n, generate_series(1,generate_series(1,2)) m from h group by generate_series(1,2) order by 1,2,3",
+        "1|1|1 2|2|1 2|2|2",
+        &[],
+    ),
+    (
+        "select distinct (generate_series(1,2)+0)*2 s from h group by generate_series(1,2)+0, a order by 1",
+        "2 4",
+        &[],
+    ),
+    (
+        "select case when a = 1 then 'x' else 'y' end, generate_series(1,2)+a from h group by a, generate_series(1,2) order by 1,2",
+        "x|2 x|3 y|3 y|4",
+        &[],
+    ),
 ];
 
 fn cell(d: &Datum) -> String {
@@ -123,6 +173,8 @@ fn a_grouped_set_is_not_expanded_again() {
         "CREATE TABLE arr (v int[])",
         "INSERT INTO arr VALUES ('{1,2}'), ('{2,3}')",
         "CREATE TABLE sink (x int, n bigint)",
+        "CREATE TABLE h (a int, b int[])",
+        "INSERT INTO h VALUES (1, '{5,6}'), (2, '{6,7}')",
     ] {
         s.simple_query(sql).unwrap();
     }
