@@ -4,15 +4,16 @@
 //! sub-select that computes them. The planner merges that sub-select into the query where this cannot change a result.
 use pgarbor_common::Result;
 use pgarbor_types::TypeId;
-use sqlparser::ast::{GroupByExpr, JoinOperator, Select, TableWithJoins, Expr};
+use sqlparser::ast::{GroupByExpr, JoinOperator, Select, TableFactor, TableWithJoins, Expr};
 
 use super::context::Binder;
 use super::inline::is_strict_in_all;
-use super::rule_walk::{walk_expr, walk_select, walk_delete, walk_update};
+use super::rule_walk::{walk_expr, walk_from, walk_range, walk_select, walk_delete, walk_update};
 use super::scope::{system_name, system_type};
 use super::stored::virtual_generation_exprs;
 use crate::ir::{
-    AccessNeeded, BoundExpr, BoundQuery, BoundSelect, BoundDelete, BoundUpdate, ColumnOrigin, ExprKind, FromItem, OutputColumn, QueryBody, RangeKind,
+    AccessNeeded, BoundExpr, BoundQuery, BoundSelect, BoundDelete, BoundMerge, BoundUpdate, ColumnOrigin, ExprKind, FromItem, MergeActionKind,
+    OutputColumn, QueryBody, RangeEntry, RangeKind, RowExpr,
     TargetEntry, RangeColumn,
 };
 
@@ -37,19 +38,14 @@ pub(super) fn allow_beside_target(b: &mut Binder, allow: bool) -> Result<()> {
     Ok(())
 }
 
-/// Whether the tables of the source of `MERGE` are wrapped, all of them: an action or `RETURNING` can read the
-/// source where the target has no row for it, and the other way round. A statement that names a system column
-/// keeps the expansion in place.
-pub(super) fn allow_merge_source(b: &mut Binder, statement: Option<&str>) -> Result<()> {
-    let allowed = !b.storing_definition
-        && statement.is_some_and(|text| {
-            let text = text.to_ascii_lowercase();
-            !["ctid", "xmin", "xmax", "cmin", "cmax", "tableoid"].iter().any(|name| text.contains(name))
-        });
+/// Which tables of the source of `MERGE` are wrapped. An action or `RETURNING` can read the source where the target has
+/// no row for it. PostgreSQL has a single table NULL there; the tables of a join are only what that join makes of them.
+pub(super) fn allow_merge_source(b: &mut Binder, source: Option<&TableFactor>) -> Result<()> {
+    let allowed = !b.storing_definition && source.is_some();
     let wrap = &mut b.scope_mut()?.virtual_wrap;
     wrap.allowed = allowed;
     // Stays set after the source is bound: `wrap_marked` reads it.
-    wrap.all |= allowed;
+    wrap.all |= allowed && matches!(source, Some(TableFactor::Table { .. }));
     Ok(())
 }
 
@@ -95,12 +91,12 @@ pub(super) fn wrap_marked(b: &mut Binder) -> Result<Expansions> {
             continue;
         }
         // The sub-select returns the system columns that are read after those of the table, and the references are
-        // moved there. A whole row would take them in, so it keeps the expansion instead.
-        let system: Vec<i16> = read.iter().copied().filter(|attnum| *attnum < 0).collect();
-        if !system.is_empty() && whole.contains(&rt) {
-            expansions.push((rt, by_attnum(virtual_generation_exprs(b, oid, rt)?)));
-            continue;
+        // moved there. A whole row would take them in, so then it is one of the columns, too.
+        let mut added_columns: Vec<i16> = read.iter().copied().filter(|attnum| *attnum < 0).collect();
+        if !added_columns.is_empty() && (whole.contains(&rt) || read.contains(&0)) {
+            added_columns.push(0);
         }
+        let row_type = super::scope::whole_row_type(b, b.scope()?, &entry, None)?;
         let mut targets = Vec::with_capacity(entry.columns.len());
         let mut output = Vec::with_capacity(entry.columns.len());
         for (slot, column) in entry.columns.iter().enumerate() {
@@ -114,13 +110,23 @@ pub(super) fn wrap_marked(b: &mut Binder) -> Result<Expansions> {
             targets.push(TargetEntry { expr, name: column.name.clone(), junk: false, origin });
             output.push(OutputColumn { name: column.name.clone(), ty, origin });
         }
-        let mut moved = Vec::with_capacity(system.len());
-        let mut added = Vec::with_capacity(system.len());
-        for attnum in system {
-            let (ty, name) = (system_type(attnum), system_name(attnum).unwrap_or("?column?").to_string());
+        let columns = targets.len();
+        let mut moved = Vec::with_capacity(added_columns.len());
+        let mut added = Vec::with_capacity(added_columns.len());
+        for attnum in added_columns {
+            let ty = if attnum == 0 { row_type } else { system_type(attnum) };
+            let name = system_name(attnum).unwrap_or("?column?").to_string();
             let place = i16::try_from(targets.len() + 1).unwrap_or(i16::MAX);
             let origin = Some(ColumnOrigin { table: oid, attnum });
-            targets.push(TargetEntry { expr: BoundExpr::column(0, 1, attnum, ty), name: name.clone(), junk: false, origin });
+            let expr = if attnum == 0 {
+                let own = targets.iter().take(columns).zip(&entry.columns);
+                let args = own.map(|(t, c)| if c.dropped { BoundExpr::null(TypeId::TEXT) } else { t.expr.clone() }).collect();
+                let names = entry.columns.iter().map(|c| c.name.clone()).collect();
+                BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false, join_alias: None })), ty)
+            } else {
+                BoundExpr::column(0, 1, attnum, ty)
+            };
+            targets.push(TargetEntry { expr, name: name.clone(), junk: false, origin });
             output.push(OutputColumn { name: name.clone(), ty, origin });
             added.push(RangeColumn { name, ty, dropped: false, mark: Default::default() });
             moved.push((attnum, BoundExpr::column(0, rt, place, ty)));
@@ -185,6 +191,27 @@ pub(super) fn expand_update(u: &mut BoundUpdate, expansions: &Expansions) -> Res
 
 pub(super) fn expand_delete(d: &mut BoundDelete, expansions: &Expansions) -> Result<()> {
     walk_delete(d, 0, &mut |e, depth| replace(expansions, e, depth))
+}
+
+pub(super) fn expand_merge(m: &mut BoundMerge, range_table: &mut [RangeEntry], expansions: &Expansions) -> Result<()> {
+    if expansions.is_empty() {
+        return Ok(());
+    }
+    let mut put = |e: &mut BoundExpr, depth: u32| replace(expansions, e, depth);
+    walk_range(range_table, 0, &mut put)?;
+    walk_from(&mut m.source, 0, &mut put)?;
+    walk_expr(&mut m.join_condition, 0, &mut put)?;
+    for when in &mut m.whens {
+        for e in &mut when.condition {
+            walk_expr(e, 0, &mut put)?;
+        }
+        match &mut when.action {
+            MergeActionKind::Update { assignments } => assignments.iter_mut().try_for_each(|a| walk_expr(&mut a.value, 0, &mut put))?,
+            MergeActionKind::Insert { values, .. } => values.iter_mut().try_for_each(|e| walk_expr(e, 0, &mut put))?,
+            MergeActionKind::Delete | MergeActionKind::DoNothing => {}
+        }
+    }
+    m.returning.iter_mut().try_for_each(|t| walk_expr(&mut t.expr, 0, &mut put))
 }
 
 /// Put the expansion of the column that `e`, `depth` levels down, refers to in its place.

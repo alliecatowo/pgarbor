@@ -847,7 +847,7 @@ fn qualified_column(
 pub(super) const INHERITED_USING: &str = "inherited USING";
 
 /// Type of a whole-row reference: the relation's rowtype, or `record` for other range kinds.
-fn whole_row_type(b: &Binder, scope: &QueryScope, entry: &RangeEntry, pos: Option<u32>) -> Result<TypeId> {
+pub(super) fn whole_row_type(b: &Binder, scope: &QueryScope, entry: &RangeEntry, pos: Option<u32>) -> Result<TypeId> {
     // A view that was expanded still has rows of its own type.
     if let Some(view) = entry.access.view.and_then(|oid| b.env.snapshot().relation(oid)) {
         if view.rowtype != 0 && entry.columns.len() == view.columns.len() {
