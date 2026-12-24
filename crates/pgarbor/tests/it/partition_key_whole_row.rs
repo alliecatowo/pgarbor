@@ -114,3 +114,21 @@ fn the_whole_row_of_a_partition_is_read_as_a_row_of_the_table_queried() {
         "Seq Scan on p21 p;   Filter: (((p.*)::p = '(2,3)'::p) AND (a = 2))"
     );
 }
+
+#[test]
+fn a_cast_of_a_converted_whole_row_reads_the_converted_row() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "create table t(a int, b text, c int) partition by list (a)");
+    execute(&mut s, "create table t1(c int, b text, a int)");
+    execute(&mut s, "alter table t attach partition t1 for values in (1, 2)");
+    execute(&mut s, "insert into t values (1, 'x', 10)");
+    assert_eq!(seen(&mut s, "select t::text from t where t::text = '(1,x,10)'"), "(1,x,10)");
+    assert_eq!(seen(&mut s, "select a from t where t::text like '(1,%' and a = 1"), "1");
+    assert_eq!(seen(&mut s, "update t set b = 'y' where t::text like '(1,%' returning b"), "y");
+    execute(&mut s, "create table u(a int, b text)");
+    execute(&mut s, "create table u1(b text, a int)");
+    execute(&mut s, "alter table u1 inherit u");
+    execute(&mut s, "insert into u1 values ('q', 1)");
+    assert_eq!(seen(&mut s, "select a from u where u::text = '(1,q)'"), "1");
+}

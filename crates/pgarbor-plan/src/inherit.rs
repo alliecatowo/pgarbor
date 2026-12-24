@@ -21,8 +21,8 @@ use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_sql::ir::{BoolOp, BoundExpr, CastExpr, CoercionForm, ExprKind, NullTest, RowExpr};
 use pgarbor_catalog::model::relation::GeneratedKind;
 use pgarbor_types::catalog_data::Volatility;
-use pgarbor_types::cast::{lookup::plan_cast, CastContext, CastPlan};
-use pgarbor_types::{Datum, TypeId};
+use pgarbor_types::cast::{lookup::plan_cast, CastContext, CastPlan, CastStep};
+use pgarbor_types::{oids, Datum, TypeId};
 
 use crate::relstats::StatReader;
 use crate::bitmap::key_expr;
@@ -92,6 +92,12 @@ pub(crate) struct Translation {
     row: Option<CastPlan>,
 }
 
+/// Whether `c` converts a row to the row type of a table it inherits from: the only implicit conversion
+/// between two row types (a cast that names another row type converts by position).
+fn is_row_conversion(c: &CastExpr) -> bool {
+    c.form == CoercionForm::Implicit && c.plan.to.oid != oids::RECORD && matches!(c.plan.steps.as_slice(), [CastStep::RecordCoerce { .. }])
+}
+
 impl Translation {
     /// The first `columns` columns of the entry `from` as those of the entry `to`.
     pub(crate) fn renamed(from: u32, to: u32, columns: i16) -> Translation {
@@ -104,9 +110,10 @@ impl Translation {
 
     pub(crate) fn apply(&self, e: BoundExpr) -> Result<BoundExpr> {
         e.transform(&mut |mut x: BoundExpr| -> Result<BoundExpr> {
-            // A row that a level above converted: convert once, straight to that type (as PG does).
+            // A row that a level above converted: convert once, straight to that type (as PG does). Only
+            // into such a conversion: any other cast of the row (`::text`) reads the converted row.
             if let (ExprKind::Cast(outer), Some(_)) = (&mut x.kind, &self.row) {
-                if let ExprKind::Cast(inner) = &outer.arg.kind {
+                if let (true, ExprKind::Cast(inner)) = (is_row_conversion(outer), &outer.arg.kind) {
                     if matches!(&inner.arg.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == self.to && c.attnum == 0)
                         && inner.plan.to == outer.plan.from
                     {
@@ -124,7 +131,7 @@ impl Translation {
             to.rt_index = self.to;
             if let (0, Some(plan)) = (c.attnum, &self.row) {
                 let own = BoundExpr { kind: ExprKind::Column(to), ty: plan.from, ..x };
-                let cast = CastExpr { arg: own, plan: plan.clone(), form: CoercionForm::Explicit };
+                let cast = CastExpr { arg: own, plan: plan.clone(), form: CoercionForm::Implicit };
                 return Ok(BoundExpr::new(ExprKind::Cast(Box::new(cast)), plan.to));
             }
             if c.attnum > 0 {
