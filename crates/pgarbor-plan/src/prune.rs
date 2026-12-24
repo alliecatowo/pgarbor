@@ -141,7 +141,9 @@ fn matches(st: &mut PlannerState, key: &Key<'_>, bound: &ResolvedBound, all: &[(
             continue;
         }
         // Each value stands for itself, without regard to the other conditions, as PostgreSQL has it.
-        if let Some(arms) = one_by_one(q) {
+        // Only a clause on the key constrains the partitions: `nextval(...) = ANY (...)` has none.
+        let on_key = matches!(&q.kind, ExprKind::ScalarArrayOp(s) if key.position(&s.left).is_some());
+        if let Some(arms) = one_by_one(q).filter(|_| on_key) {
             let mut any = false;
             for arm in arms {
                 any = any || matches(st, key, bound, all, &[arm])?;

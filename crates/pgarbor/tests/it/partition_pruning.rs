@@ -140,3 +140,20 @@ fn a_non_strict_operator_keeps_partitions_for_a_null_array_element() {
     .expect("setup");
     assert_eq!(text(&mut s, "SELECT count(*)::text FROM nn WHERE key OPERATOR(public.===) ANY (ARRAY[NULL::int])"), vec!["2"]);
 }
+
+/// A clause that does not name the partition key constrains no partition, so `nextval(...) = ANY (empty)`
+/// prunes nothing: every row evaluates it, and the sequence ends at 2 as PostgreSQL 18.6 has it.
+#[test]
+fn an_empty_any_off_the_key_prunes_no_partition() {
+    let (_db, mut s) = open();
+    s.simple_query(
+        "CREATE SEQUENCE sq;
+         CREATE TABLE pe(key int) PARTITION BY LIST (key);
+         CREATE TABLE pe1 PARTITION OF pe FOR VALUES IN (1);
+         CREATE TABLE pe2 PARTITION OF pe FOR VALUES IN (2);
+         INSERT INTO pe VALUES (1), (2)",
+    )
+    .expect("setup");
+    assert_eq!(text(&mut s, "SELECT count(*)::text FROM pe WHERE nextval('sq') = ANY (ARRAY[]::bigint[])"), vec!["0"]);
+    assert_eq!(text(&mut s, "SELECT last_value::text FROM sq"), vec!["2"]);
+}
