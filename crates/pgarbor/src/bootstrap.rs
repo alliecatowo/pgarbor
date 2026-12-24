@@ -388,7 +388,7 @@ pub(crate) fn read_catalog_of(db: &Database, branch: &BranchRef, database: Oid) 
     let id = rec.id;
     let head = engine.branch_head(&id, database)?;
     if persist::is_bootstrapped(&head.tree)? {
-        let snapshot = db.inner.catalog_cache.snapshot(&head.tree)?;
+        let snapshot = db.inner.catalog_cache.snapshot(&head)?;
         return Ok((id, snapshot));
     }
     if engine.is_read_only() || database != POSTGRES_DATABASE_OID {
@@ -396,7 +396,7 @@ pub(crate) fn read_catalog_of(db: &Database, branch: &BranchRef, database: Oid) 
     }
     bootstrap_branch(db, &BranchRef::id(id))?;
     let head = engine.branch_head(&id, database)?;
-    let snapshot = db.inner.catalog_cache.snapshot(&head.tree)?;
+    let snapshot = db.inner.catalog_cache.snapshot(&head)?;
     Ok((id, snapshot))
 }
 
