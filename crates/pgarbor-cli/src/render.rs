@@ -79,8 +79,8 @@ pub fn print_result_with(ctx: &mut Ctx, session: &Session, out: &StatementOutput
         if let Some(hint) = &notice.hint { let _ = writeln!(ctx.err, "{}:  {hint}", hint_label(ctx)); }
     }
     for result in out.earlier.iter().chain([&out.result]) {
-        let lines = result_lines(session, result, fmt, display)?;
-        display::emit(ctx, &lines, display.pager);
+        let text = result_text(session, result, fmt, display)?;
+        display::emit_text(ctx, &text, display.pager);
     }
     let _ = ctx.err.flush();
     Ok(())
@@ -102,25 +102,26 @@ fn hint_label(ctx: &Ctx) -> String {
 }
 
 /// The stdout lines of one result (empty for `Empty`).
-fn result_lines(session: &Session, result: &StatementResult, fmt: FormatArg, display: &Display) -> Result<Vec<String>, CliError> {
+/// The text of one result as it is written: psql's bytes, so a table's own separators and
+/// blank lines are kept exactly (a zero record separator ends the text without a newline).
+fn result_text(session: &Session, result: &StatementResult, fmt: FormatArg, display: &Display) -> Result<String, CliError> {
     match result {
-        StatementResult::Empty => Ok(Vec::new()),
-        StatementResult::Command { tag } => Ok(vec![tag.clone()]),
+        StatementResult::Empty => Ok(String::new()),
+        StatementResult::Command { tag } => Ok(format!("{tag}\n")),
         StatementResult::Rows { columns, rows, .. } => match fmt {
             FormatArg::Table => {
                 let t = rows_to_table(session, columns, rows)?;
-                let width = if display.style.expanded == Expanded::Auto || display.style.wrapped { display::width_for(display) } else { 0 };
-                Ok(table::render(&t, &display.style, width)?.split_terminator('\n').map(str::to_string).collect())
+                let width = if display.style.expanded == Expanded::Auto || display.style.format == crate::table::Format::Wrapped { display::width_for(display) } else { 0 };
+                table::render(&t, &display.style, width)
             }
             FormatArg::Csv => {
                 let t = rows_to_table(session, columns, rows)?;
-                let text = if display.style.psql_csv { table::render_psql_csv(&t, &display.style) } else { table::render_csv(&t)? };
-                Ok(text.split_terminator('\n').map(str::to_string).collect())
+                table::render_csv(&t)
             }
             FormatArg::Json => {
                 let objects = rows_to_json(session, columns, rows)?;
                 let value = serde_json::to_string(&objects).map_err(|e| CliError::internal(format!("json serialization failed: {e}")))?;
-                Ok(vec![value])
+                Ok(format!("{value}\n"))
             }
         },
     }

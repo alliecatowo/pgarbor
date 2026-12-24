@@ -206,7 +206,7 @@ pub fn run_listing(ctx: &mut Ctx, session: &mut Session, settings: &ShellSetting
 fn print_listing(ctx: &mut Ctx, settings: &ShellSettings, listing: Listing, table: &Table) -> Result<(), CliError> {
     let mut style = settings.display.style.clone();
     style.footer &= listing != Listing::Roles;
-    if style.psql_csv {
+    if style.format == crate::table::Format::Csv {
         ctx.out_line(crate::table::render_psql_csv(table, &style).trim_end_matches('\n'));
         return Ok(());
     }
@@ -214,7 +214,7 @@ fn print_listing(ctx: &mut Ctx, settings: &ShellSettings, listing: Listing, tabl
     let text = crate::table::render(table, &style, width)?;
     if style.tuples_only {
         ctx.out_line(&text);
-    } else if style.unaligned {
+    } else if style.format == crate::table::Format::Unaligned {
         ctx.out_line(listing_title(listing));
         ctx.out_line(&text);
     } else {

@@ -64,43 +64,117 @@ pub enum Expanded {
     Auto,
 }
 
+/// `\pset format` (psql `printFormat`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Format {
+    #[default]
+    Aligned,
+    Unaligned,
+    Wrapped,
+    Csv,
+    Html,
+    Asciidoc,
+    Latex,
+    LatexLongtable,
+    TroffMs,
+}
+
+/// `\pset linestyle` (psql `pg_asciiformat`, `pg_asciiformat_old`, `pg_utf8format`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LineStyle {
+    #[default]
+    Ascii,
+    OldAscii,
+    Unicode,
+}
+
+/// `\pset unicode_*_linestyle`: single or double box-drawing lines.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UniRule {
+    #[default]
+    Single,
+    Double,
+}
+
+/// `\pset xheader_width` (psql `PRINT_XHEADER_*`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum XHeaderWidth {
+    #[default]
+    Full,
+    Column,
+    Page,
+    Exact(i32),
+}
+
+/// A field or record separator (psql `printTextSeparator`): text, or the zero byte.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Separator {
+    pub text: String,
+    pub zero: bool,
+}
+
 /// Display options of the terminal output (module docs). `Style::default()` is the plain output.
+/// Field names follow psql's `printTableOpt`; `\pset` sets them (see `crate::pset`).
 // CONTRACT
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Style {
-    /// `\pset border`: 0, 1 (default) or 2.
-    pub border: u8,
+    /// `\pset format`.
+    pub format: Format,
+    /// `\pset border`: psql stores the integer as an `unsigned short`; aligned output draws border 2 for 2 and above.
+    pub border: u16,
+    /// `\pset linestyle`.
+    pub line_style: LineStyle,
+    /// `\pset unicode_border_linestyle`, `unicode_column_linestyle`, `unicode_header_linestyle`.
+    pub unicode_border: UniRule,
+    pub unicode_column: UniRule,
+    pub unicode_header: UniRule,
     /// `\pset null`: text shown for NULL (empty by default).
     pub null: String,
     /// `\pset footer`: print the `(N rows)` footer.
     pub footer: bool,
     /// `\t` / `\pset tuples_only`: rows only.
     pub tuples_only: bool,
-    /// `\a` / `\pset format unaligned`.
-    pub unaligned: bool,
-    /// `\pset fieldsep`: separator of unaligned fields.
-    pub field_sep: String,
-    /// `\pset format wrapped`: cells are wrapped to fit the terminal width (border 1 only).
-    pub wrapped: bool,
+    /// `\pset fieldsep` / `fieldsep_zero`: separator of unaligned fields.
+    pub field_sep: Separator,
+    /// `\pset recordsep` / `recordsep_zero`: end of each unaligned record.
+    pub record_sep: Separator,
+    /// `\pset csv_fieldsep`: one byte.
+    pub csv_field_sep: u8,
+    /// `\pset numericlocale`.
+    pub numeric_locale: bool,
+    /// `\pset title` / `\pset C`.
+    pub title: Option<String>,
+    /// `\pset tableattr` / `\pset T`: attributes of the HTML table tag.
+    pub table_attr: Option<String>,
     /// `\x`.
     pub expanded: Expanded,
-    /// `\pset format csv` typed in the shell: CSV is printed by psql's rules ([`render_psql_csv`]),
-    /// not by those of `--format csv` ([`render_csv`]).
-    pub psql_csv: bool,
+    /// `\pset xheader_width`.
+    pub xheader_width: XHeaderWidth,
+    /// `\pset pager_min_lines`.
+    pub pager_min_lines: i32,
 }
 
 impl Default for Style {
     fn default() -> Style {
         Style {
+            format: Format::Aligned,
             border: 1,
+            line_style: LineStyle::Ascii,
+            unicode_border: UniRule::Single,
+            unicode_column: UniRule::Single,
+            unicode_header: UniRule::Single,
             null: String::new(),
             footer: true,
             tuples_only: false,
-            unaligned: false,
-            field_sep: "|".to_string(),
-            wrapped: false,
+            field_sep: Separator { text: "|".to_string(), zero: false },
+            record_sep: Separator { text: "\n".to_string(), zero: false },
+            csv_field_sep: b',',
+            numeric_locale: false,
+            title: None,
+            table_attr: None,
             expanded: Expanded::Off,
-            psql_csv: false,
+            xheader_width: XHeaderWidth::Full,
+            pager_min_lines: 0,
         }
     }
 }
@@ -111,306 +185,20 @@ pub fn display_width(text: &str) -> usize {
 }
 
 /// Render a table with the display options of `style` (module docs). `columns` is the terminal
-/// width used by `\x auto`; 0 means unknown (output is never expanded then).
+/// width used by `\x auto` and wrapping; 0 means unknown (output is never wrapped or expanded then).
 pub fn render(t: &Table, style: &Style, columns: usize) -> Result<String, CliError> {
-    let wrapped = style.wrapped && !style.unaligned;
-    let widths = if wrapped { wrapped_widths(t, style, columns) } else { column_widths(t, style) };
-    let header_widths: Vec<usize> = t.headers.iter().map(|h| cell_width(h)).collect();
-    let expand = match style.expanded {
-        Expanded::Off => false,
-        Expanded::On => true,
-        Expanded::Auto => {
-            columns > 0
-                && t.headers.len() > 1
-                && (columns < total_width(&header_widths, style.border) || columns < total_width(&widths, style.border))
-        }
-    };
-    if expand {
-        if style.unaligned {
-            Ok(render_unaligned_expanded(t, style))
-        } else {
-            Ok(ended(render_expanded_lines(t, style)))
-        }
-    } else if style.unaligned {
-        render_unaligned(t, style)
-    } else {
-        Ok(ended(render_aligned_lines(t, style, &widths, wrapped)))
-    }
+    crate::printer::print_table(t, style, columns)
 }
 
-/// Width of an aligned table with `widths` (psql's `width_total`): the cells plus the separators.
-fn total_width(widths: &[usize], border: u8) -> usize {
-    let count = widths.len();
-    let separators = match border {
-        0 => count,
-        1 => (3 * count).saturating_sub(1),
-        _ => 3 * count + 1,
-    };
-    separators + widths.iter().sum::<usize>()
-}
-
-/// Column widths of the wrapped format (psql `print_aligned_text`): when the table is wider than
-/// `columns`, the columns with the highest max/average ratio shrink one character at a time, but no
-/// column goes below its header. Without a width (`columns == 0`) nothing shrinks.
-fn wrapped_widths(t: &Table, style: &Style, columns: usize) -> Vec<usize> {
-    let max_widths = column_widths(t, style);
-    let header_widths: Vec<usize> = t.headers.iter().map(|h| cell_width(h)).collect();
-    let mut widths = max_widths.clone();
-    if columns == 0 || columns < total_width(&header_widths, style.border) {
-        return widths;
-    }
-    let rows = t.rows.len();
-    let average: Vec<usize> = (0..t.headers.len())
-        .map(|i| {
-            let sum: usize = t.rows.iter().map(|row| cell_width(cell(row, i, style))).sum();
-            if rows == 0 { 0 } else { sum / rows }
-        })
-        .collect();
-    let mut total = total_width(&widths, style.border);
-    while total > columns {
-        let mut worst = None;
-        let mut max_ratio = 0.0_f64;
-        for i in 0..widths.len() {
-            if average[i] > 0 && widths[i] > header_widths[i] {
-                let ratio = widths[i] as f64 / average[i] as f64 + max_widths[i] as f64 * 0.01;
-                if ratio > max_ratio {
-                    max_ratio = ratio;
-                    worst = Some(i);
-                }
-            }
-        }
-        let Some(i) = worst else { break };
-        widths[i] -= 1;
-        total -= 1;
-    }
-    widths
-}
-
-/// Where a wrapped piece of a cell starts: the cell itself, a new line of a newline, or the rest of a wrap.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Start {
-    First,
-    Newline,
-    Wrap,
-}
-
-/// The lines of a cell as psql shows them (`pg_wcsformat`): a newline starts a new line, a tab
-/// advances to the next multiple of eight, `\r` and other control characters are escaped.
-fn cell_lines(value: &str) -> Vec<String> {
-    value
-        .split('\n')
-        .map(|line| {
-            let mut shown = String::with_capacity(line.len());
-            for c in line.chars() {
-                match c {
-                    '\t' => loop {
-                        shown.push(' ');
-                        if display_width(&shown) % 8 == 0 {
-                            break;
-                        }
-                    },
-                    '\r' => shown.push_str("\\r"),
-                    c if c.is_ascii_control() => shown.push_str(&format!("\\x{:02X}", u32::from(c))),
-                    c if c.is_control() => shown.push_str(&format!("\\u{:04X}", u32::from(c))),
-                    c => shown.push(c),
-                }
-            }
-            shown
-        })
-        .collect()
-}
-
-/// The terminal columns of the widest line of a cell.
-fn cell_width(value: &str) -> usize {
-    cell_lines(value).iter().map(|line| display_width(line)).max().unwrap_or(0)
-}
-
-/// Lines each ended by a newline, then the empty line psql prints after a table.
-fn ended(mut lines: Vec<String>) -> String {
-    lines.push(String::new());
-    lines.push(String::new());
-    lines.join("\n")
-}
-
-/// Split a cell into the pieces printed on successive lines: newlines first, then `width` columns
-/// per line (psql `strlen_max_width`; one character is always taken so the loop advances).
-fn wrap_cell(value: &str, width: usize) -> Vec<(String, Start)> {
-    let mut pieces = Vec::new();
-    for (k, line) in cell_lines(value).iter().enumerate() {
-        let mut rest = line.as_str();
-        let mut c = 0;
-        loop {
-            let (chunk, tail) = split_width(rest, width);
-            let start = match (k, c) {
-                (0, 0) => Start::First,
-                (_, 0) => Start::Newline,
-                _ => Start::Wrap,
-            };
-            pieces.push((chunk.to_string(), start));
-            if tail.is_empty() {
-                break;
-            }
-            rest = tail;
-            c += 1;
-        }
-    }
-    pieces
-}
-
-/// The longest prefix of `text` that fits `max` columns (at least one character), and the rest.
-fn split_width(text: &str, max: usize) -> (&str, &str) {
-    let mut used = 0;
-    let mut end = 0;
-    for (i, ch) in text.char_indices() {
-        let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-        if end > 0 && used + w > max {
-            break;
-        }
-        used += w;
-        end = i + ch.len_utf8();
-    }
-    text.split_at(end)
-}
-
-/// Per column: the widest of the header and every cell (NULL cells show `style.null`).
-fn column_widths(t: &Table, style: &Style) -> Vec<usize> {
-    let mut widths: Vec<usize> = t.headers.iter().map(|s| cell_width(s)).collect();
-    for row in &t.rows {
-        for (i, width) in widths.iter_mut().enumerate() {
-            *width = (*width).max(cell_width(cell(row, i, style)));
-        }
-    }
-    widths
-}
-
-/// The text of cell `i` of `row`; NULL and missing cells show `style.null`.
-fn cell<'a>(row: &'a [Option<String>], i: usize, style: &'a Style) -> &'a str {
-    row.get(i).and_then(Option::as_deref).unwrap_or(style.null.as_str())
-}
-
-/// The rule line under the header (and, for border 2, the frame lines).
-fn rule_line(widths: &[usize], border: u8) -> String {
-    if widths.is_empty() {
-        return match border { 0 => "", 1 => "--", _ => "+--+" }.to_string();
-    }
-    match border {
-        0 => widths.iter().map(|w| "-".repeat(*w)).collect::<Vec<_>>().join(" "),
-        1 => widths.iter().map(|w| "-".repeat(w + 2)).collect::<Vec<_>>().join("+"),
-        _ => format!("+{}+", widths.iter().map(|w| "-".repeat(w + 2)).collect::<Vec<_>>().join("+")),
-    }
-}
-
-/// Aligned and wrapped output (psql `print_aligned_text`, ASCII lines). A cell of several lines ends
-/// each but its last with `+`; a wrapped piece ends with `.` and the next one starts with `.`.
-fn render_aligned_lines(t: &Table, style: &Style, widths: &[usize], wrapped: bool) -> Vec<String> {
-    let count = t.headers.len();
-    let border = style.border;
-    let mut lines: Vec<String> = Vec::new();
-    if !style.tuples_only {
-        if border >= 2 {
-            lines.push(rule_line(widths, border));
-        }
-        let headers: Vec<Vec<String>> = t.headers.iter().map(|h| cell_lines(h)).collect();
-        // A table without columns has no header line.
-        let height = headers.iter().map(Vec::len).max().unwrap_or(0);
-        for line in 0..height {
-            let mut out = String::new();
-            if border >= 2 { out.push('|'); }
-            for i in 0..count {
-                if border != 0 { out.push(' '); }
-                let text = headers[i].get(line).map_or("", String::as_str);
-                let pad = widths[i].saturating_sub(display_width(text));
-                out.push_str(&" ".repeat(pad / 2));
-                out.push_str(text);
-                out.push_str(&" ".repeat(pad - pad / 2));
-                out.push(if line + 1 < headers[i].len() { '+' } else { ' ' });
-                if border != 0 && i + 1 < count { out.push('|'); }
-            }
-            if border >= 2 { out.push('|'); }
-            lines.push(out);
-        }
-        lines.push(rule_line(widths, border));
-    }
-    for row in if count == 0 { &[][..] } else { &t.rows[..] } {
-        let pieces: Vec<Vec<(String, Start)>> = (0..count)
-            .map(|i| wrap_cell(cell(row, i, style), if wrapped { widths[i] } else { usize::MAX }))
-            .collect();
-        let height = pieces.iter().map(Vec::len).max().unwrap_or(0);
-        for line in 0..height {
-            let mut out = String::new();
-            if border >= 2 { out.push('|'); }
-            for j in 0..count {
-                let last = j + 1 == count;
-                let current = pieces[j].get(line);
-                let next = pieces[j].get(line + 1);
-                if border != 0 {
-                    out.push(if matches!(current, Some((_, Start::Wrap))) { '.' } else { ' ' });
-                }
-                // The last column is padded only when a marker or the border follows it.
-                let fill = !last || border >= 2;
-                match current {
-                    Some((text, _)) => {
-                        let pad = widths[j].saturating_sub(display_width(text));
-                        if t.right_align.get(j).copied().unwrap_or(false) {
-                            out.push_str(&" ".repeat(pad));
-                            out.push_str(text);
-                        } else {
-                            out.push_str(text);
-                            if fill || next.is_some() { out.push_str(&" ".repeat(pad)); }
-                        }
-                    }
-                    None if fill => out.push_str(&" ".repeat(widths[j])),
-                    None => {}
-                }
-                match next {
-                    Some((_, Start::Wrap)) => out.push('.'),
-                    Some((_, _)) => out.push('+'),
-                    None if fill => out.push(' '),
-                    None => {}
-                }
-                if border != 0 && !last { out.push('|'); }
-            }
-            if border >= 2 { out.push('|'); }
-            lines.push(out);
-        }
-    }
-    if border >= 2 {
-        lines.push(rule_line(widths, border));
-    }
-    if style.footer && !style.tuples_only {
-        lines.push(footer_text(t.rows.len()));
-    }
-    lines
-}
-
-fn footer_text(rows: usize) -> String {
-    format!("({rows} row{})", if rows == 1 { "" } else { "s" })
-}
-
-/// Unaligned output: `\a` (module docs). Fields are joined by `style.field_sep`.
-fn render_unaligned(t: &Table, style: &Style) -> Result<String, CliError> {
-    if t.headers.is_empty() {
-        return Ok(String::new());
-    }
-    let count = t.headers.len();
-    let mut lines: Vec<String> = Vec::new();
-    if !style.tuples_only {
-        lines.push(t.headers.join(&style.field_sep));
-    }
-    for row in &t.rows {
-        let fields: Vec<&str> = (0..count).map(|i| cell(row, i, style)).collect();
-        lines.push(fields.join(&style.field_sep));
-    }
-    if style.footer && !style.tuples_only {
-        lines.push(footer_text(t.rows.len()));
-    }
-    Ok(lines.join("\n"))
+pub(crate) fn footer_text(rows: usize) -> String {
+    if rows == 1 { "(1 row)".to_string() } else { format!("({rows} rows)") }
 }
 
 /// Aligned output without the empty line after the table, for the tool's own listings.
 pub fn render_aligned(t: &Table, footer: bool) -> Result<String, CliError> {
     let style = Style { footer, ..Style::default() };
-    Ok(render_aligned_lines(t, &style, &column_widths(t, &style), false).join("\n"))
+    let text = crate::printer::aligned(t, &style, 0);
+    Ok(text.strip_suffix("\n\n").unwrap_or(&text).to_string())
 }
 
 /// CSV output (module docs).
@@ -423,153 +211,21 @@ pub fn render_csv(t: &Table) -> Result<String, CliError> {
     Ok(out)
 }
 
-/// psql's CSV (`print.c`, `print_csv_text` and `print_csv_vertical`): NULL prints the `\pset null`
-/// text, an empty string is not quoted, `\t` drops the header, and `\x` prints `name,value` lines.
+/// psql's CSV (`\pset format csv`, [`crate::printer::csv`]).
 pub fn render_psql_csv(t: &Table, style: &Style) -> String {
-    let mut out = String::new();
-    let cell = |row: &Vec<Option<String>>, i: usize| row.get(i).and_then(Option::as_ref).unwrap_or(&style.null).clone();
-    let mut record = |fields: &[&str]| {
-        for (i, field) in fields.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            if field.contains([',', '"', '\n', '\r']) || *field == "\\." {
-                out.push('"');
-                out.push_str(&field.replace('"', "\"\""));
-                out.push('"');
-            } else {
-                out.push_str(field);
-            }
-        }
-        out.push('\n');
-    };
-    if style.expanded == Expanded::On {
-        for row in &t.rows {
-            for (i, header) in t.headers.iter().enumerate() {
-                record(&[header, &cell(row, i)]);
-            }
-        }
-    } else {
-        if !style.tuples_only {
-            record(&t.headers.iter().map(String::as_str).collect::<Vec<_>>());
-        }
-        for row in &t.rows {
-            let cells: Vec<String> = (0..t.headers.len()).map(|i| cell(row, i)).collect();
-            record(&cells.iter().map(String::as_str).collect::<Vec<_>>());
-        }
-    }
-    out
+    crate::printer::csv(t, style)
 }
 
 /// Expanded output (module docs).
 pub fn render_expanded(t: &Table) -> Result<String, CliError> {
-    render_expanded_with(t, &Style::default())
+    render_expanded_with(t, &Style { expanded: Expanded::On, ..Style::default() })
 }
 
-/// Expanded output with the options of `style`, without the empty line after the last record.
+/// Expanded output with the options of `style` (psql `print_aligned_vertical`).
 pub fn render_expanded_with(t: &Table, style: &Style) -> Result<String, CliError> {
-    Ok(render_expanded_lines(t, style).join("\n"))
-}
-
-/// Unaligned expanded output: `name|value` lines, records separated by an empty line.
-fn render_unaligned_expanded(t: &Table, style: &Style) -> String {
-    if t.rows.is_empty() || t.headers.is_empty() {
-        return String::new();
-    }
-    let record = |row: &Vec<Option<String>>| {
-        let fields: Vec<String> = t.headers.iter().enumerate()
-            .map(|(i, name)| format!("{name}{}{}", style.field_sep, cell(row, i, style)))
-            .collect();
-        fields.join("\n")
-    };
-    t.rows.iter().map(record).collect::<Vec<_>>().join("\n\n")
-}
-
-/// Expanded output (psql `print_aligned_vertical`, ASCII lines).
-fn render_expanded_lines(t: &Table, style: &Style) -> Vec<String> {
-    if t.rows.is_empty() || t.headers.is_empty() {
-        let footer = style.footer && !style.tuples_only;
-        return if footer { vec![footer_text(t.rows.len())] } else { Vec::new() };
-    }
-    let border = style.border.min(2);
-    let names: Vec<Vec<String>> = t.headers.iter().map(|h| cell_lines(h)).collect();
-    let name_width = t.headers.iter().map(|h| cell_width(h)).max().unwrap_or(0);
-    let names_multiline = names.iter().any(|n| n.len() > 1);
-    let mut value_width = 0;
-    let mut values_multiline = false;
-    for row in &t.rows {
-        for i in 0..t.headers.len() {
-            let value = cell(row, i, style);
-            value_width = value_width.max(cell_width(value));
-            values_multiline |= value.contains('\n');
-        }
-    }
-    // The record line of the last record must fit, so it sets the least width of the values.
-    let separators = match border { 0 => 1 + usize::from(values_multiline), 1 => 3, _ => 7 };
-    if !style.tuples_only {
-        let digits = t.rows.len().to_string().len();
-        let least = digits + match border { 0 => 9, 1 => 12, _ => 15 };
-        value_width += least.saturating_sub(name_width + value_width + separators);
-    }
-    // With border 0 the record line has no room for the separator.
-    let total = name_width + value_width + if border == 0 { 0 } else { separators };
-    let rule = |record: Option<usize>| {
-        let fill = if border == 0 { ' ' } else { '-' };
-        let mut line = match (record, border) {
-            (None, _) => String::new(),
-            (Some(n), 0) => format!("* Record {n}"),
-            (Some(n), 1) => format!("-[ RECORD {n} ]"),
-            (Some(n), _) => format!("+-[ RECORD {n} ]"),
-        };
-        for at in line.len()..total {
-            let joint = match border {
-                1 => at == name_width + 1,
-                2 => at == 0 || at == name_width + 3 || at + 1 == total,
-                _ => false,
-            };
-            line.push(if joint { '+' } else { fill });
-        }
-        line
-    };
-    let mut lines = Vec::new();
-    for (row_index, row) in t.rows.iter().enumerate() {
-        if !style.tuples_only {
-            lines.push(rule(Some(row_index + 1)));
-        } else if row_index > 0 || border == 2 {
-            lines.push(rule(None));
-        }
-        for (i, name) in names.iter().enumerate() {
-            let value = cell_lines(cell(row, i, style));
-            for k in 0..name.len().max(value.len()) {
-                let mut line = String::from(if border == 2 { "| " } else { "" });
-                let text = name.get(k).map_or("", String::as_str);
-                line.push_str(text);
-                line.push_str(&" ".repeat(name_width.saturating_sub(display_width(text))));
-                if border > 0 || names_multiline {
-                    line.push(if k + 1 < name.len() { '+' } else { ' ' });
-                }
-                if border > 0 {
-                    line.push('|');
-                }
-                if k < value.len() || border == 2 {
-                    line.push(' ');
-                }
-                let text = value.get(k).map_or("", String::as_str);
-                line.push_str(text);
-                let more = k + 1 < value.len();
-                if more || border == 2 {
-                    line.push_str(&" ".repeat(value_width.saturating_sub(display_width(text))));
-                }
-                if more { line.push('+'); } else if border == 2 { line.push(' '); }
-                if border == 2 { line.push('|'); }
-                lines.push(line);
-            }
-        }
-    }
-    if border == 2 {
-        lines.push(rule(None));
-    }
-    lines
+    let style = Style { expanded: Expanded::On, ..style.clone() };
+    let text = crate::printer::print_table(t, &style, 0)?;
+    Ok(text.strip_suffix("\n\n").unwrap_or(&text).to_string())
 }
 
 fn write_csv_record<'a>(out: &mut String, fields: impl Iterator<Item = Option<&'a str>>) {
@@ -654,10 +310,10 @@ mod tests {
 
     #[test]
     fn unaligned_joins_fields_and_keeps_footer() {
-        let unaligned = Style { unaligned: true, ..Style::default() };
-        assert_eq!(render(&example(), &unaligned, 0).expect("render"), "id|name|price\n1|apple|1.50\n22|pear|\n(2 rows)");
-        let semi = Style { unaligned: true, field_sep: ";".into(), footer: false, ..Style::default() };
-        assert_eq!(render(&example(), &semi, 0).expect("render"), "id;name;price\n1;apple;1.50\n22;pear;");
+        let unaligned = Style { format: Format::Unaligned, ..Style::default() };
+        assert_eq!(render(&example(), &unaligned, 0).expect("render"), "id|name|price\n1|apple|1.50\n22|pear|\n(2 rows)\n");
+        let semi = Style { format: Format::Unaligned, field_sep: Separator { text: ";".into(), zero: false }, footer: false, ..Style::default() };
+        assert_eq!(render(&example(), &semi, 0).expect("render"), "id;name;price\n1;apple;1.50\n22;pear;\n");
     }
 
     #[test]
@@ -682,7 +338,7 @@ mod tests {
             rows: vec![vec![Some("1".into()), Some("abcdefgh abcdefgh abcdefgh abcdefgh".into()), Some("x".into())],
                        vec![Some("22".into()), Some("short".into()), Some("a\\nb".into())]],
             right_align: vec![true, false, false] };
-        let wrapped = Style { wrapped: true, ..Style::default() };
+        let wrapped = Style { format: Format::Wrapped, ..Style::default() };
         assert_eq!(render(&t, &wrapped, 30).expect("render"),
             " id |        text        | y  \n----+--------------------+----\n  1 | abcdefgh abcdefgh .| x\n    |.abcdefgh abcdefgh  | \n 22 | short              | a\\.\n    |                    |.nb\n(2 rows)\n\n");
     }
@@ -702,7 +358,7 @@ mod tests {
         assert_eq!(render(&t, &Style::default(), 0).expect("render"), plain);
         let auto = Style { expanded: Expanded::Auto, ..Style::default() };
         assert_eq!(render(&t, &auto, 0).expect("render"), plain);
-        let wrapped_unknown_width = Style { wrapped: true, ..Style::default() };
+        let wrapped_unknown_width = Style { format: Format::Wrapped, ..Style::default() };
         assert_eq!(render(&t, &wrapped_unknown_width, 0).expect("render").lines().count(), plain.lines().count());
     }
 
