@@ -5,7 +5,7 @@ mod group_key_unique_index;
 mod pushdown_below_windows;
 mod set_operation_column_names;
 mod sorted_group_key_text;
-mod populate_variable_record;
+mod explain_gather_output;
 mod sqljson_domain_null;
 #[path = "../support/mod.rs"]
 mod support;
@@ -30,6 +30,7 @@ mod currtid_relation_kinds;
 mod review_215_sessions;
 mod gist_nan_points;
 mod json_table_name_position;
+mod populate_variable_record;
 mod view_renamed_values;
 mod merge_insert_overriding;
 mod vacuum_full_toast_only;
