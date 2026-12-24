@@ -170,11 +170,14 @@ fn ddl_sees_the_rows_committed_while_it_waited() {
                 {
                     std::thread::yield_now();
                 }
+                // Whether the statement waited is seen before the writer releases its lock.
+                let waited = text(&mut writer, "SELECT count(*)::text FROM pg_locks WHERE NOT granted") != "0";
                 // Release the writer before joining, so that a failed wait cannot block the join.
                 let committed = writer.simple_query("COMMIT").map(drop);
                 let result = waiting.join().expect("thread");
                 committed.expect("commit");
                 result.unwrap_or_else(|e| panic!("{ddl} ({isolation}): {e:?}"));
+                assert!(waited, "{ddl} ({isolation}): the statement did not wait for the writer");
             });
             let rows = "SELECT count(*) || ' ' || coalesce(max(a)::text, '-') FROM t WHERE a > 0";
             assert_eq!(text(&mut writer, rows), left, "{ddl} ({isolation})");
