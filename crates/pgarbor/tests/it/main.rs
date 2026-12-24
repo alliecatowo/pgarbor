@@ -61,6 +61,7 @@ mod array_constructor_cast;
 mod aggregate_subquery_args;
 mod query_text_and_shapes;
 mod amvalidate;
+mod builtin_family_members;
 mod view_privileges;
 mod sql_role_plans;
 mod sql_stored_scope;
