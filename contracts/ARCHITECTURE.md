@@ -16,8 +16,8 @@ Changing anything here or any `// CONTRACT` item in Rust requires an amendment t
    pinned oracle, and a case under `tests/cases/` never changes to suit PGArbor.
 5. **The engine is synchronous.** No async runtime inside engine crates (wasm-friendly). Only
    `pgarbor-wire`/`pgarbor-cli` use threads/sockets (std::net, thread per connection).
-6. **Reference PG18 is truth.** Pinned: `docker.io/library/postgres@sha256:74935e72241653ca55e0414067e6d8763aceb8a810eb51b452253ec3dcfc4336`
-   (PostgreSQL 18.6), initdb `--encoding=UTF8 --locale-provider=builtin --locale=C.UTF-8`,
+6. **Reference PG18 is truth.** Pinned: `docker.io/library/postgres@sha256:ee424c089b6914364967a22e5a14775073126c4ac9e6b4b2e377d48dfea46f4f`
+   (PostgreSQL 18.7), initdb `--encoding=UTF8 --locale-provider=builtin --locale=C.UTF-8`,
    `TimeZone=UTC`, `DateStyle=ISO, MDY`, `IntervalStyle=postgres`, `extra_float_digits=1`.
    Default collation is therefore codepoint order (C.UTF-8). Other collations are later work.
 

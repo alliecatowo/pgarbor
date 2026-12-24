@@ -3,9 +3,9 @@
   "case_sha256": "38c7c9a9e0762634ab7b7bb977e43c73d25a6c618452e6bfb08f0b9880de5da7",
   "format": "pgarbor-expected/1",
   "reference": {
-    "fingerprint_sha256": "a5e824bf315f4edbd08adcbfb5b67a1baab6ee2362116cafd8ae9536187ecaf2",
-    "image_digest": "sha256:74935e72241653ca55e0414067e6d8763aceb8a810eb51b452253ec3dcfc4336",
-    "server_version": "18.6 (Debian 18.6-1.pgdg13+2)"
+    "fingerprint_sha256": "82a9a7e194943a12cfaa7f6ee9cd7b14f94708926ebc2a1ff02c75f6b68e7f0e",
+    "image_digest": "sha256:ee424c089b6914364967a22e5a14775073126c4ac9e6b4b2e377d48dfea46f4f",
+    "server_version": "18.7 (Debian 18.7-1.pgdg13+5)"
   },
   "transcript": {
     "case_id": "cmd-alter-rule.schema-qualified-table",

@@ -282,7 +282,7 @@ jobs:
                       f"transcript=`{sum(xx_unexpected_transcript.values())}`, bridge=`{sum(xx_bridge.values())}`\n"
                   )
                   fh.write(
-                      f"- Expected (PG 18.6-matched PASS) XX-class errors (informational): "
+                      f"- Expected (PG 18.7-matched PASS) XX-class errors (informational): "
                       f"`{sum(xx_expected_pass_transcript.values())}` across `{len(xx_expected_pass_cases)}` PASS case(s)\n"
                   )
 

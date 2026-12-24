@@ -3009,6 +3009,7 @@ oid,proname,nspname,prokind,prorettype,proretset,provolatile,proisstrict,pronarg
 4547,binary_upgrade_set_next_toast_relfilenode,pg_catalog,f,2278,f,v,t,1,0,26,0,binary_upgrade_set_next_toast_relfilenode,12
 4548,binary_upgrade_set_next_pg_tablespace_oid,pg_catalog,f,2278,f,v,t,1,0,26,0,binary_upgrade_set_next_pg_tablespace_oid,12
 4549,unicode_version,pg_catalog,f,25,f,i,t,0,0,"",0,unicode_version,12
+4551,binary_upgrade_set_next_attribute_versions,pg_catalog,f,2278,f,v,t,1,0,3221,0,binary_upgrade_set_next_attribute_versions,12
 4566,pg_event_trigger_table_rewrite_oid,pg_catalog,f,26,f,s,t,0,0,"",0,pg_event_trigger_table_rewrite_oid,12
 4567,pg_event_trigger_table_rewrite_reason,pg_catalog,f,23,f,s,t,0,0,"",0,pg_event_trigger_table_rewrite_reason,12
 4568,pg_event_trigger_ddl_commands,pg_catalog,f,2249,t,s,t,0,0,"",0,pg_event_trigger_ddl_commands,12
