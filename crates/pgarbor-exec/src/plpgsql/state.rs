@@ -320,6 +320,7 @@ impl Interp {
     /// Assign a whole variable.
     pub fn assign_var(&mut self, cx: &mut ExecContext, idx: usize, value: Datum, from: TypeId) -> Result<()> {
         let var = self.var(idx).ok_or_else(|| PgError::internal("PL/pgSQL variable index out of range"))?;
+        crate::record_check::check_value(cx, from.oid, &value)?;
         if var.is_record() {
             // A record takes the value and its row type.
             let fields = match &value {

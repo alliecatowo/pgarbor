@@ -138,6 +138,12 @@ pub fn call_function(
             in_idx += 1;
         }
         let name = if a.name.is_empty() { format!("${}", pos + 1) } else { a.name.clone() };
+        if let Err(e) = crate::record_check::check_value(cx, ty.oid, &value) {
+            return Err(e.with_context_line(format!(
+                "PL/pgSQL function {} while storing call arguments into local variables",
+                interp.sig
+            )));
+        }
         let idx = interp.declare_var(cx, &name, ty, value)?;
         // `$n` names the n-th parameter, OUT parameters included.
         interp.param_slots.push(idx);
