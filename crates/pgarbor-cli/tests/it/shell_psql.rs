@@ -151,3 +151,43 @@ fn run_refuses_a_saved_query_that_is_already_running() {
     // The session goes on, and a query that has ended may run again.
     assert_eq!(stdout.matches(" t \n---\n 2\n").count(), 2, "{stdout}");
 }
+
+/// `\e` asks for a terminal on standard input, so the shell gets one end of a pseudo-terminal.
+#[cfg(unix)]
+#[test]
+fn what_the_editor_does_not_save_is_not_run() {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let (mut main, mut side) = (0, 0);
+    // SAFETY: openpty writes two new descriptors, which are owned from here on.
+    let (_main, side) = unsafe {
+        use std::ptr::null_mut;
+        assert_eq!(libc::openpty(&mut main, &mut side, null_mut(), null_mut(), null_mut()), 0);
+        (OwnedFd::from_raw_fd(main), OwnedFd::from_raw_fd(side))
+    };
+    let c = Cli::new();
+    c.init();
+    let file = c.dir.path().join("q.sql");
+    std::fs::write(&file, "insert into t values (100);\n").unwrap();
+    let script = c.dir.path().join("in.sql");
+    std::fs::write(
+        &script,
+        format!(
+            "create table t(a int);\ncreate function f() returns int language sql as 'select 1';\n\
+             insert into t values (1);\n\\e\n\\e {}\n\\ef f\nselect count(*) as n from t;\n",
+            path(&file)
+        ),
+    )
+    .unwrap();
+    let run = |editor: &str| {
+        let out = c.command().env("EDITOR", editor).stdin(side.try_clone().unwrap())
+            .args(["shell", path(&c.db), "-f", path(&script)]).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let out = run("true");
+    assert!(out.contains("No changes\n") && out.contains(" n \n---\n 1\n"), "{out}");
+    // A save counts even if the text is the same: `\e` inserts again, and so does the file.
+    std::fs::write(&script, format!("insert into t values (2);\n\\e\n\\e {}\nselect count(*) as n from t;\n", path(&file))).unwrap();
+    let out = run("f() { cp \"$1\" \"$1.c\" && sleep 1 && cp \"$1.c\" \"$1\"; }; f");
+    assert!(out.contains(" n \n---\n 4\n"), "{out}");
+}

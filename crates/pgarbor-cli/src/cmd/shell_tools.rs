@@ -88,15 +88,15 @@ fn edit(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, bran
         EditTarget::Query => (settings.last_sql.clone().unwrap_or_default(), None),
     };
     let edited = match file {
-        Some(path) => {
-            run_editor(&path)?;
-            read_or_empty(&path)?
+        Some(path) => edit_file(&path)?,
+        None => edit_file(&temp_file(&text)?.0)?,
+    };
+    // As in psql, what the editor did not save is not run.
+    let Some(edited) = edited else {
+        if target == EditTarget::Function {
+            ctx.out_line("No changes");
         }
-        None => {
-            let buffer = temp_file(&text)?;
-            run_editor(&buffer.0)?;
-            std::fs::read_to_string(&buffer.0).map_err(|e| CliError::io("could not read the edited buffer", &e))?
-        }
+        return Ok(MetaOutcome::Continue);
     };
     // An empty buffer runs nothing, as in psql.
     if edited.trim().is_empty() {
@@ -149,7 +149,22 @@ fn temp_file(text: &str) -> CliResult<TempFile> {
     let mut file = options.open(&path).map_err(|e| CliError::io("could not create the edit buffer", &e))?;
     let buffer = TempFile(path);
     file.write_all(text.as_bytes()).map_err(|e| CliError::io("could not write the edit buffer", &e))?;
+    // A save shortly after must change the time, also where the file system keeps whole seconds.
+    let earlier = SystemTime::now() - Duration::from_secs(5);
+    file.set_modified(earlier).map_err(|e| CliError::io("could not date the edit buffer", &e))?;
     Ok(buffer)
+}
+
+/// Run the editor on `path` and return its text if the editor saved it: the size or the time changed.
+fn edit_file(path: &Path) -> CliResult<Option<String>> {
+    let stamp = || std::fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()));
+    let before = stamp();
+    run_editor(path)?;
+    let after = std::fs::metadata(path).map_err(|e| CliError::io(&format!("could not read \"{}\"", path.display()), &e))?;
+    if before == Some((after.len(), after.modified().ok())) {
+        return Ok(None);
+    }
+    read_or_empty(path).map(Some)
 }
 
 fn read_or_empty(path: &Path) -> CliResult<String> {
