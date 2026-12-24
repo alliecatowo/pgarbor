@@ -570,7 +570,8 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
         ScanSource::Function { funcs, with_ordinality } => {
             let mut items = Vec::with_capacity(funcs.len());
             for f in funcs {
-                let expr = subplan::process_sublinks(st, f.expr.clone())?;
+                let folded = simplify_arguments(st, f.expr.clone())?;
+                let expr = subplan::process_sublinks(st, folded)?;
                 items.push(FunctionItem { expr, columns: f.columns.clone(), names: f.names.clone() });
             }
             let quals = subplan::process_sublinks_in(st, scan.quals.clone())?;
@@ -1398,6 +1399,20 @@ fn find_rowid_slot(node: &PlanNode, rt: u32) -> Option<u32> {
             .and_then(|slot| u32::try_from(slot).ok()),
         _ => None,
     }
+}
+
+/// `call`, a function in FROM, with its arguments folded as PG's `eval_const_expressions` folds them. The call itself
+/// is left alone: it returns the rows.
+fn simplify_arguments(st: &mut PlannerState, mut call: BoundExpr) -> Result<BoundExpr> {
+    let arguments: Vec<&mut BoundExpr> = match &mut call.kind {
+        ExprKind::FuncCall(f) => f.args.iter_mut().collect(),
+        ExprKind::JsonTable(t) => std::iter::once(&mut t.context).chain(t.passing.iter_mut().map(|(_, value)| value)).collect(),
+        _ => Vec::new(),
+    };
+    for argument in arguments {
+        *argument = crate::simplify::simplify_expr(st, argument.clone())?;
+    }
+    Ok(call)
 }
 
 #[cfg(test)]
