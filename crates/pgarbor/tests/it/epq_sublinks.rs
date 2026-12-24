@@ -93,3 +93,23 @@ fn the_partner_is_found_as_it_was_before_the_statement_wrote_it() {
         assert_eq!(table, triples(expected), "{statement}");
     }
 }
+
+/// A hash join reads the newest partner of its table first.
+#[test]
+fn of_several_partners_the_recheck_takes_the_one_the_join_met() {
+    let update = "UPDATE t SET v = v + 1 WHERE EXISTS (SELECT 1 FROM s WHERE s.k = t.k AND s.x < t.v) RETURNING *";
+    let lock = "SELECT * FROM t WHERE EXISTS (SELECT 1 FROM s WHERE s.k = t.k AND s.x < t.v) FOR UPDATE";
+    let cases: [(&str, &str, &[(i32, i32, i32)], i32); 4] = [
+        ("(1, 1), (1, 5)", update, &[], 3),
+        ("(1, 1), (1, 5)", lock, &[], 3),
+        ("(1, 5), (1, 1)", update, &[(1, 1, 4)], 4),
+        ("(1, 5), (1, 1)", lock, &[(1, 1, 3)], 3),
+    ];
+    for (partners, statement, returned, v) in cases {
+        let insert = format!("INSERT INTO s VALUES {partners}");
+        let setup = ["CREATE TABLE t (id int PRIMARY KEY, k int, v int)", "CREATE TABLE s (k int, x int)", "INSERT INTO t VALUES (1, 1, 10)", &insert];
+        let (out, table) = run_beside(&setup, "UPDATE t SET v = 3 WHERE id = 1", statement);
+        assert_eq!(out, triples(returned), "{partners} {statement}");
+        assert_eq!(table, triples(&[(1, 1, v)]), "{partners} {statement}");
+    }
+}

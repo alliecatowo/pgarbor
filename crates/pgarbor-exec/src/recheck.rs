@@ -58,6 +58,8 @@ pub struct Join {
     /// What the inner side of a nested loop reads of the outer row.
     params: Option<Vec<BoundExpr>>,
     keys: Vec<JoinKey>,
+    /// A hash join, which builds its table of the inner side.
+    hashed: bool,
     qual: Option<BoundExpr>,
     /// For a semijoin: how to find the row of the side whose rows go no further.
     lookup: Option<Lookup>,
@@ -101,6 +103,7 @@ impl Recheck {
                 outer_width: outer.width(),
                 params,
                 keys,
+                hashed: matches!(node.kind, NodeKind::HashJoin(_)),
                 qual: qual.clone(),
                 lookup,
             }))
@@ -492,7 +495,8 @@ impl Join {
         }
     }
 
-    /// The first row of the side that is looked up which joins `kept`, the row of the other side as it was read.
+    /// The row of the side that is looked up which joins `kept`, the row of the other side as it was read: the
+    /// first one, but the last for a hashed inner side, whose chains PostgreSQL reads newest first.
     fn find(&self, ex: &mut Executor, lookup: &Lookup, kept: &[Datum]) -> Result<Option<Row>> {
         let params = match &self.params {
             Some(params) if !lookup.outer => params.iter().map(|p| eval(ex, p, kept)).collect::<Result<Row>>()?,
@@ -500,7 +504,9 @@ impl Join {
         };
         let mut slot = lookup.op.borrow_mut();
         let Some(op) = slot.as_mut() else { return Err(PgError::internal("inner plan of a semijoin was not built")) };
+        let newest = self.hashed && !lookup.outer;
         let mut search = |ex: &mut Executor| {
+            let mut partner = None;
             op.rescan(ex, &params)?;
             while let Some(found) = op.next(ex)? {
                 let joins = if lookup.outer {
@@ -512,10 +518,13 @@ impl Join {
                     self.joins(ex, kept, &found)?
                 };
                 if joins {
-                    return Ok(Some(found));
+                    partner = Some(found);
+                    if !newest {
+                        break;
+                    }
                 }
             }
-            Ok(None)
+            Ok(partner)
         };
         match &self.params {
             Some(_) if !lookup.outer => ex.with_outer(Rc::new(params.clone()), search),
