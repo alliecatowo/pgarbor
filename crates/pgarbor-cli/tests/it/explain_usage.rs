@@ -77,3 +77,17 @@ fn gather_counts_the_pages_its_workers_asked_for() {
     assert!(hits.len() == 4 && hits[3] > 0, "{explained}");
     assert!(hits.windows(2).all(|pair| pair[0] >= pair[1]), "{explained}");
 }
+
+#[test]
+fn equality_on_a_column_nothing_counted_takes_each_row_as_distinct() {
+    let c = Cli::new();
+    c.init();
+    // PostgreSQL 18.7 (`get_variable_numdistinct`): 7 rows hold 7 values, so `<>` keeps 6 of them, and the
+    // filtered side is the outer one of the join.
+    let script = "EXPLAIN WITH v(x) AS (VALUES (0.0),(1),(-1),(4.2),(2),(3),(5)) SELECT * FROM v AS a, v AS b WHERE b.x != 0;";
+    let out = c.run(&["exec", path(&c.db), "-c", script]);
+    code(&out, 0);
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let (outer, inner) = (text.find("CTE Scan on v b"), text.find("CTE Scan on v a"));
+    assert!(text.contains("rows=42") && outer.is_some() && outer < inner, "{text}");
+}

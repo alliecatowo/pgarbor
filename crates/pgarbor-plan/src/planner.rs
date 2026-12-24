@@ -47,7 +47,7 @@ use pgarbor_common::{PgError, Result, FIRST_NORMAL_OID};
 use pgarbor_sql::binder::rule_walk::walk_expr;
 use pgarbor_sql::ir::{BoolOp, BoundExpr, BoundQuery, BoundStatement, ExprKind, FrameBound, FrameExclusion, FrameUnits, OpExpr, OpRef, TargetEntry};
 use pgarbor_types::resolve::oper::resolve_builtin_operator;
-use pgarbor_types::TypeId;
+use pgarbor_types::{oids, TypeId};
 
 use std::rc::Rc;
 
@@ -1351,11 +1351,43 @@ fn width_of(lp: &LogicalPlan) -> u32 {
 
 /// Estimated rows of a leaf scan after its (processed) quals.
 fn scan_rows(st: &PlannerState, scan: &LogicalScan, quals: &[BoundExpr]) -> Result<f64> {
-    let mut rows = cost::table_rows(st, scan)?;
+    let tuples = cost::table_rows(st, scan)?;
+    let mut rows = tuples;
     for q in quals {
-        rows *= cost::selectivity(q)?;
+        rows *= match uncounted_equality(scan, q, tuples) {
+            Some(share) => share,
+            None => cost::selectivity(q)?,
+        };
     }
     Ok(rows.round().max(1.0))
+}
+
+/// The share of `column = value` or `column <> value` over a column nothing counted: PostgreSQL's
+/// `get_variable_numdistinct` takes each row of a relation with fewer than `DEFAULT_NUM_DISTINCT` (200) rows,
+/// and each row of a VALUES list, to hold its own value. `None` leaves the defaults.
+fn uncounted_equality(scan: &LogicalScan, q: &BoundExpr, tuples: f64) -> Option<f64> {
+    let ExprKind::Op(o) = &q.kind else { return None };
+    let [a, b] = o.args.as_slice() else { return None };
+    let column = |e: &BoundExpr| matches!(&e.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == scan.rt_index && e.ty.oid != oids::BOOL);
+    let applies = match &scan.source {
+        ScanSource::Values { .. } => true,
+        ScanSource::Cte { .. } | ScanSource::Function { .. } => tuples < 200.0,
+        _ => false,
+    };
+    let other = match (column(a), column(b)) {
+        (true, false) => b,
+        (false, true) => a,
+        _ => return None,
+    };
+    if !applies || !matches!(other.kind, ExprKind::Const(_) | ExprKind::Param(_)) {
+        return None;
+    }
+    let one = 1.0 / tuples.max(1.0);
+    match o.op.name.as_str() {
+        "=" => Some(one),
+        "<>" => Some(1.0 - one),
+        _ => None,
+    }
 }
 
 /// A leaf scan node that reads its own rows (layout and bind-time vars from `lp`), with the quals
