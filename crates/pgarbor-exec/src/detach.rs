@@ -34,6 +34,7 @@ pub(crate) fn complete(cx: &mut ExecContext, parent: Oid, partition: Oid) -> Res
     if cx.se.env.snapshot().relation(partition).is_none() {
         return removed("partition", &partition_name);
     }
+    as_of_now(cx, |cx| rel_locks::lock_referenced_tables(cx, parent))?;
     as_of_now(cx, |cx| rel_locks::lock_removed_references(cx, parent))?;
     change_catalog(cx, |ddl| ddl.finalize_detach_partition(parent, partition))
 }

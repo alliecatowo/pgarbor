@@ -219,7 +219,7 @@ fn settle<'a>(st: &mut PlannerState, side: &'a LogicalPlan) -> Result<Cow<'a, Lo
     }
     let mut side = side.clone();
     if let LogicalNode::Scan(scan) = &mut side.node {
-        (scan.policies, scan.quals) = planner::scan_conditions(st, scan)?;
+        (scan.policies, scan.quals) = planner::scan_conditions(st, side.level, scan)?;
     }
     Ok(Cow::Owned(side))
 }

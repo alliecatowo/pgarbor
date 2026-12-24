@@ -1,11 +1,11 @@
-//! Which tables `constraint_exclusion` leaves out. The rows and plans are PostgreSQL 18.7's.
+//! What a constraint proves about the rows of a table. The results are PostgreSQL 18.7's.
 mod support;
-use pgarbor::Database;
+use pgarbor::{Database, Session};
 use pgarbor_types::Datum;
 use support::{execute, rows, session};
 
-fn lines(s: &mut pgarbor::Session, sql: &str) -> Vec<Datum> {
-    rows(s, sql).into_iter().flatten().collect()
+fn count(s: &mut Session, from: &str) -> Datum {
+    rows(s, &format!("SELECT count(*) FROM {from}"))[0][0].clone()
 }
 
 /// A row whose value is NULL passes a CHECK, so the CHECK does not prove that there is none.
@@ -15,57 +15,121 @@ fn a_check_does_not_exclude_the_rows_that_are_null() {
     let mut s = session(&db, "main");
     execute(&mut s, "CREATE TABLE p (a int, b int);
         CREATE TABLE ch (CHECK (a > 0)) INHERITS (p);
-        INSERT INTO ch VALUES (NULL, 1), (3, 2)");
-    assert_eq!(rows(&mut s, "SELECT * FROM p WHERE a IS NULL"), [vec![Datum::Null, Datum::Int4(1)]]);
-}
-
-#[test]
-fn on_looks_at_a_table_the_query_names() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
-    execute(&mut s, "CREATE TABLE l (a int, b int) PARTITION BY LIST (a);
+        INSERT INTO ch VALUES (NULL, 1), (3, 2);
+        CREATE TABLE l (a int, b int) PARTITION BY LIST (b);
         CREATE TABLE l1 PARTITION OF l FOR VALUES IN (1);
-        CREATE TABLE n (b int CHECK (b IS NULL OR b = 5));
-        SET constraint_exclusion = on");
-    let never = ["Result", "  One-Time Filter: false"].map(Datum::text);
-    assert_eq!(lines(&mut s, "EXPLAIN (COSTS OFF) SELECT * FROM l1 WHERE a = 2"), never);
-    assert_eq!(lines(&mut s, "EXPLAIN (COSTS OFF) SELECT * FROM n WHERE b = 6"), never);
+        ALTER TABLE l1 ADD CHECK (a > 0);
+        INSERT INTO l VALUES (NULL, 1), (3, 1)");
+    for table in ["p", "l"] {
+        for test in ["a IS NULL", "(a > 0) IS NULL", "(a > 0) IS NOT TRUE", "a IS NOT DISTINCT FROM NULL", "a < 0 OR a IS NULL"] {
+            assert_eq!(count(&mut s, &format!("{table} WHERE {test}")), Datum::Int8(1), "{table} {test}");
+        }
+    }
+    execute(&mut s, "UPDATE p SET b = 9 WHERE a IS NULL");
+    assert_eq!(count(&mut s, "p WHERE b = 9"), Datum::Int8(1));
+    execute(&mut s, "DELETE FROM p WHERE a IS NULL");
+    assert_eq!(count(&mut s, "p"), Datum::Int8(1));
 }
 
-/// Two constants of one equivalence class that differ leave no row, whatever the setting.
+/// NOT VALID says nothing about the rows that were there before.
 #[test]
-fn contradicting_constants_make_a_result_without_rows() {
+fn a_not_null_that_is_not_valid_keeps_the_null_tests() {
     let db = Database::in_memory().unwrap();
     let mut s = session(&db, "main");
-    execute(&mut s, "CREATE TABLE t (a int, b int); INSERT INTO t VALUES (1, 1), (2, 2)");
-    let never = ["Result", "  One-Time Filter: false"].map(Datum::text);
-    assert_eq!(lines(&mut s, "EXPLAIN (COSTS OFF) SELECT * FROM t WHERE a = 1 AND a = 2"), never);
-    assert_eq!(rows(&mut s, "SELECT count(*) FROM t WHERE a = 1 AND a = 2"), [vec![Datum::Int8(0)]]);
+    execute(&mut s, "CREATE TABLE v (a int, b int);
+        INSERT INTO v VALUES (NULL, 1), (1, 1);
+        ALTER TABLE v ADD CONSTRAINT n NOT NULL a NOT VALID");
+    let cases = [
+        ("v WHERE a IS NULL", 1),
+        ("v WHERE a IS NOT NULL", 1),
+        ("v x, v y WHERE x.a IS NULL AND x.b = y.b", 2),
+        ("v x, v y WHERE x.a = x.a", 2),
+        ("v WHERE a IS NULL AND b IN (SELECT b FROM v)", 1),
+    ];
+    for (from, n) in cases {
+        assert_eq!(count(&mut s, from), Datum::Int8(n), "{from}");
+    }
 }
 
-/// Above a join the other conditions stay beside the contradiction, so the partitions of the side that has it are
-/// pruned and the join is one empty result, not an `Append` of empty ones.
+/// The children of a table need not have its NO INHERIT constraint.
 #[test]
-fn a_contradiction_above_a_partitionwise_join_leaves_one_result() {
+fn a_not_null_that_is_not_inherited_keeps_the_null_tests() {
     let db = Database::in_memory().unwrap();
     let mut s = session(&db, "main");
-    execute(&mut s, "CREATE TABLE l (a int, b int) PARTITION BY RANGE (a);
-        CREATE TABLE l1 PARTITION OF l FOR VALUES FROM (0) TO (10);
-        CREATE TABLE l2 PARTITION OF l FOR VALUES FROM (10) TO (20);
-        CREATE TABLE r (a int, b int) PARTITION BY RANGE (b);
-        CREATE TABLE r1 PARTITION OF r FOR VALUES FROM (0) TO (10);
-        CREATE TABLE r2 PARTITION OF r FOR VALUES FROM (10) TO (20);
-        SET enable_partitionwise_join = on");
-    let sql = "EXPLAIN (COSTS OFF) SELECT * FROM (SELECT * FROM l WHERE a = 1 AND a = 2) t1 LEFT JOIN r t2 ON t1.a = t2.b";
-    assert_eq!(lines(&mut s, sql), ["Result", "  One-Time Filter: false"].map(Datum::text));
+    execute(&mut s, "CREATE TABLE p (a int, b int, CONSTRAINT n NOT NULL a NO INHERIT);
+        CREATE TABLE ch () INHERITS (p);
+        INSERT INTO ch VALUES (NULL, 1);
+        INSERT INTO p VALUES (1, 1)");
+    let cases = [
+        ("p x, p y WHERE x.a IS NULL AND x.b = y.b", 2),
+        ("p x LEFT JOIN p y ON y.b = x.b WHERE x.a IS NULL", 2),
+        ("p x, p y WHERE x.a = x.a", 2),
+    ];
+    for (from, n) in cases {
+        assert_eq!(count(&mut s, from), Datum::Int8(n), "{from}");
+    }
 }
 
-/// The value of an uncorrelated sub-query is a parameter, so its equality is evaluated after the other conditions.
+/// The same where the table is read below the top query level.
 #[test]
-fn an_equality_with_an_initplan_value_is_evaluated_last() {
+fn a_not_null_that_is_not_inherited_keeps_the_null_tests_below_the_top_level() {
     let db = Database::in_memory().unwrap();
     let mut s = session(&db, "main");
-    execute(&mut s, "CREATE TABLE t (a int, b int)");
-    let plan = lines(&mut s, "EXPLAIN (COSTS OFF) SELECT * FROM t WHERE a = (SELECT 1) AND b > 0");
-    assert_eq!(plan[..2], ["Seq Scan on t", "  Filter: ((b > 0) AND (a = (InitPlan 1).col1))"].map(Datum::text));
+    execute(&mut s, "CREATE TABLE p (id int, b int, NOT NULL b NO INHERIT);
+        CREATE TABLE ch () INHERITS (p);
+        INSERT INTO ch VALUES (1, NULL);
+        INSERT INTO p VALUES (2, 3);
+        CREATE TABLE t (id int);
+        INSERT INTO t VALUES (1), (2)");
+    let cases = [
+        ("(SELECT id FROM p WHERE b IS NOT NULL OFFSET 0) s", 1),
+        ("(SELECT id FROM p WHERE b IS NULL UNION ALL SELECT id FROM t) s", 3),
+        ("(WITH c AS (SELECT id FROM p WHERE b IS NULL) SELECT * FROM c) s", 1),
+        ("t WHERE EXISTS (SELECT 1 FROM p WHERE b IS NULL)", 2),
+        ("t WHERE 1 IN (SELECT id FROM p WHERE b IS NULL)", 2),
+    ];
+    for (from, n) in cases {
+        assert_eq!(count(&mut s, from), Datum::Int8(n), "{from}");
+    }
+    execute(&mut s, "DELETE FROM t USING (SELECT id FROM p WHERE b IS NOT NULL OFFSET 0) s WHERE t.id = s.id");
+    assert_eq!(rows(&mut s, "SELECT id FROM t"), [[Datum::Int4(1)]]);
+}
+
+/// DETACH CONCURRENTLY leaves the partition constraint as a CHECK unless one that is there says the same. A CHECK that
+/// is NULL for a NULL does not say IS NOT NULL.
+#[test]
+fn detach_concurrently_keeps_nulls_out() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE l (a int) PARTITION BY LIST (a);
+        CREATE TABLE l1 PARTITION OF l FOR VALUES IN (1);
+        ALTER TABLE l1 ADD CHECK (a = 1);
+        CREATE TABLE r (a int) PARTITION BY RANGE (a);
+        CREATE TABLE r1 PARTITION OF r FOR VALUES FROM (1) TO (10);
+        ALTER TABLE r1 ADD CHECK (a >= 1 AND a < 10)");
+    execute(&mut s, "ALTER TABLE l DETACH PARTITION l1 CONCURRENTLY");
+    execute(&mut s, "ALTER TABLE r DETACH PARTITION r1 CONCURRENTLY");
+    for table in ["l1", "r1"] {
+        let error = s.simple_query(&format!("INSERT INTO {table} VALUES (NULL)")).unwrap_err();
+        assert_eq!(error.sqlstate.code(), "23514", "{table}: {error:?}");
+    }
+}
+
+/// ON CONFLICT takes a partial index when the inference WHERE proves its predicate. NOT IN over some values proves
+/// IS NOT NULL; over none it is true for a NULL too.
+#[test]
+fn not_in_proves_is_not_null_for_on_conflict() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE w (a int, b int);
+        CREATE UNIQUE INDEX ON w (b) WHERE b IS NOT NULL;
+        INSERT INTO w VALUES (1, 1)");
+    let insert = |test: &str| format!("INSERT INTO w VALUES (2, 1) ON CONFLICT (b) WHERE {test} DO NOTHING");
+    for test in ["b NOT IN (5, 4)", "b >= ALL (ARRAY[5, 0])", "b <> ALL ('{1}'::int[])", "b <> ALL (NULL::int[])"] {
+        execute(&mut s, &insert(test));
+    }
+    for test in ["b <> ALL ('{}'::int[])", "b <> ALL (ARRAY[]::int[])"] {
+        assert_eq!(s.simple_query(&insert(test)).expect_err(test).sqlstate.code(), "42P10", "{test}");
+    }
+    assert_eq!(count(&mut s, "w"), Datum::Int8(1));
 }

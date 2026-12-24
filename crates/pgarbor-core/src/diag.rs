@@ -218,11 +218,15 @@ fn lock_row(engine: &Engine, locktype: &str, session: SessionId, txn: Option<Txn
 /// * for every session that waits for a row what PG shows there ([`key_wait_rows`]). Row locks that are held stand
 ///   on the rows themselves and are not shown;
 /// * for every open transaction its `virtualxid`, and its `transactionid` once it has one.
-pub fn lock_rows(engine: &Engine, branch_filter: Option<pgarbor_common::BranchId>) -> Result<Vec<LockRow>> {
+pub fn lock_rows(
+    engine: &Engine,
+    branch_filter: Option<pgarbor_common::BranchId>,
+    viewer: Option<SessionId>,
+) -> Result<Vec<LockRow>> {
     let sessions = engine.sessions();
     let mut rows = Vec::new();
 
-    let locks = engine.locks().snapshot()?;
+    let locks = engine.locks().snapshot_as(viewer)?;
     // PG moves the weak locks of a relation out of the fast path when a stronger one is asked for. A
     // relation is one of its branch: branches share oids.
     let branch_of = |session| sessions.get(session).map(|s| s.branch);
@@ -467,7 +471,7 @@ mod tests {
         assert_eq!(w.backend_type, "client backend");
         assert_eq!(w.usesysid, 10);
 
-        let locks = lock_rows(&engine, None).expect("lock rows");
+        let locks = lock_rows(&engine, None, None).expect("lock rows");
         let adv: Vec<&LockRow> = locks.iter().filter(|r| r.locktype == "advisory").collect();
         assert_eq!(adv.len(), 2);
         let granted: Vec<&&LockRow> = adv.iter().filter(|r| r.granted).collect();
@@ -499,6 +503,6 @@ mod tests {
         assert_eq!(activity_rows(&engine, None).expect("all").len(), 1);
         let other = BranchId([0xee; 16]);
         assert!(activity_rows(&engine, Some(other)).expect("other").is_empty());
-        assert!(lock_rows(&engine, Some(other)).expect("other locks").is_empty());
+        assert!(lock_rows(&engine, Some(other), None).expect("other locks").is_empty());
     }
 }

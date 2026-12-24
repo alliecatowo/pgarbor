@@ -51,7 +51,7 @@ pub fn fetch_through(
             Err(error) => {
                 let partial = stream.take_partial();
                 // A statement that is about to be run again must not have sent anything.
-                if !(partial.is_empty() && is_catalog_retry(&error)) {
+                if !is_catalog_retry(&error) {
                     outlet.borrow_mut().put(cx, partial, early, &stream.take_notice_marks())?;
                 }
                 return Err(error);

@@ -48,6 +48,58 @@ pub(crate) struct TxnVersions {
     pub(crate) pinned: Vec<(RelId, u64)>,
 }
 
+/// The end of a run list, which the next version ended may lengthen.
+struct Tail(usize, Option<EndedRun>);
+
+impl Tail {
+    fn of(runs: &[EndedRun]) -> Tail {
+        Tail(runs.len(), runs.last().copied())
+    }
+    fn restore(self, runs: &mut Vec<EndedRun>) {
+        let Tail(len, last) = self;
+        runs.truncate(len);
+        if let (Some(slot), Some(last)) = (runs.last_mut(), last) {
+            *slot = last;
+        }
+    }
+}
+
+/// [`Txn::versions_mark`].
+pub(crate) struct VersionsMark {
+    command: u32,
+    command_used: bool,
+    ended: Tail,
+    moved_away: Tail,
+    rekeyed: Tail,
+    storages: Storages,
+}
+
+impl Txn {
+    pub(crate) fn versions_mark(&self) -> VersionsMark {
+        let v = &self.versions;
+        VersionsMark {
+            command: v.command,
+            command_used: v.command_used,
+            ended: Tail::of(&v.ended),
+            moved_away: Tail::of(&v.moved_away),
+            rekeyed: Tail::of(&v.rekeyed),
+            storages: v.storages(),
+        }
+    }
+
+    /// Forget the versions ended since the mark, and the command ids and table storages taken since.
+    pub(crate) fn restore_versions(&mut self, mark: VersionsMark) {
+        // The rows of a table that was given new storage are gone with it.
+        self.rollback_versions(SubXactId(u32::MAX), mark.storages);
+        let v = &mut self.versions;
+        v.command = mark.command;
+        v.command_used = mark.command_used;
+        mark.ended.restore(&mut v.ended);
+        mark.moved_away.restore(&mut v.moved_away);
+        mark.rekeyed.restore(&mut v.rekeyed);
+    }
+}
+
 impl TxnVersions {
     /// PG `CommandCounterIncrement`: a command id no command used is not consumed.
     pub(crate) fn end_command(&mut self) -> Result<()> {

@@ -444,7 +444,13 @@ impl Session {
                 Ok((PortalState::Done { tag }, output))
             }
             PortalState::Buffered { rows, tag } => self.serve_buffered(portal, rows, tag, limit, notices, Vec::new()),
-            PortalState::Streaming(stream) => self.fetch_stream(portal, stream, limit, notices, Vec::new()),
+            PortalState::Streaming(stream) => {
+                // Its first rows have left: what it meets from here on cannot start it again.
+                self.set_output_left(true);
+                let out = self.fetch_stream(portal, stream, limit, notices, Vec::new());
+                self.set_output_left(false);
+                out
+            }
             PortalState::Ready => match (portal.plan.as_ref(), portal.statement.as_ref()) {
                 (Some(_), Some(BoundStatement::Query(_))) => self.start_stream(portal, limit, notices),
                 _ => self.run_once(portal, limit, notices),
@@ -464,14 +470,12 @@ impl Session {
         let mut attempt = 0;
         let queued = self.pending_notices.len();
         self.rows_left = false;
-        loop {
+        self.notices_sent = 0;
+        let outcome = loop {
             attempt += 1;
             // Only the last attempt's notices are reported.
             self.pending_notices.truncate(queued);
             let mut raised = notices.clone();
-            if let Some(txn) = self.txn.as_mut() {
-                txn.mark_restart_point();
-            }
             let run = self
                 .open_stream(portal, limit.is_some(), &mut raised)
                 .and_then(|stream| self.fetch_stream(portal, stream, limit, raised, Vec::new()));
@@ -481,11 +485,12 @@ impl Session {
                         && is_catalog_retry(&e)
                         && self.read_committed()
                         && !self.mid_statement_commit
-                        && !self.rows_left
-                        && self.txn.as_ref().map_or(true, |t| t.may_restart_statement()) => {}
-                other => return other,
+                        && !self.rows_left => {}
+                other => break other,
             }
-        }
+        };
+        let limits = guc_derive::wait_limits(&self.guc, pgarbor_common::time::Instant::now())?;
+        self.settle_attempts(outcome, &limits)
     }
 
     /// The bound plan stays, whatever names mean by now. Only if an object it uses was changed since Bind,
@@ -541,6 +546,12 @@ impl Session {
         )?;
         notices.extend(side.notices);
         Ok(stream)
+    }
+
+    fn set_output_left(&mut self, left: bool) {
+        if let Some(txn) = self.txn.as_mut() {
+            txn.set_output_left(left);
+        }
     }
 
     fn pull_stream(
@@ -661,7 +672,10 @@ impl Session {
                         }
                     },
                 };
-                let rows = self.pull_stream(portal, &mut stream, wanted, &mut notices, None)?;
+                self.set_output_left(true);
+                let rows = self.pull_stream(portal, &mut stream, wanted, &mut notices, None);
+                self.set_output_left(false);
+                let rows = rows?;
                 self.pending_notices.append(&mut notices);
                 if !stream.is_done() {
                     portal.state = PortalState::Streaming(stream);
