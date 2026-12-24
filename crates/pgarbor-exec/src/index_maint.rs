@@ -129,7 +129,8 @@ enum KeyState {
     /// Row `rowid`, which no other running transaction has deleted or replaced. The key is locked too.
     Taken(u64),
     /// Another transaction holds the key or is changing its row, and the caller does not want to wait.
-    Busy,
+    /// What to wait for: the key, or the row.
+    Busy(Vec<u8>),
 }
 
 /// Lock the unique key `probe` of `idx` and find out who has it (module docs, "Unique check"). With
@@ -148,7 +149,7 @@ fn lock_key_as(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, probe: &[u8],
         let mut read = ex.txn().lock_current(probe, LockMode::ForUpdate, WaitPolicy::NoWait)?;
         if matches!(read, LatestRead::NotAvailable) {
             if !wait {
-                return Ok(KeyState::Busy);
+                return Ok(KeyState::Busy(probe.to_vec()));
             }
             // An ON CONFLICT probe may have left constraint locks, which the holder may need.
             crate::exclusion::release_all(ex, td)?;
@@ -172,7 +173,7 @@ fn lock_key_as(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, probe: &[u8],
             ex.txn().release_key(probe)?;
         }
         if !wait {
-            return Ok(KeyState::Busy);
+            return Ok(KeyState::Busy(rowstore::row_key(td.oid, rowid).to_vec()));
         }
         crate::exclusion::release_all(ex, td)?;
         if let Err(e) = ex.txn().wait_for_key(&rowstore::row_key(td.oid, rowid), WaitPolicy::Block) {
@@ -231,14 +232,14 @@ fn put_entry(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, e: &EntryKey, r
     match &e.probe {
         Some(probe) if idx.deferrable => match lock_key(ex, td, idx, probe, false)? {
             KeyState::Free => put_owner(ex, probe, &e.key, value).map(|()| false),
-            KeyState::Taken(_) | KeyState::Busy => {
+            KeyState::Taken(_) | KeyState::Busy(_) => {
                 ex.txn().put(&index_key::with_rowid(probe, rowid), value)?;
                 Ok(true)
             }
         },
         Some(probe) => match lock_key_for(ex, td, idx, probe, rowid)? {
             KeyState::Free => put_owner(ex, probe, &e.key, value).map(|()| false),
-            KeyState::Taken(_) | KeyState::Busy => Err(taken_probe(ex, td, idx, probe, &e.values)?),
+            KeyState::Taken(_) | KeyState::Busy(_) => Err(taken_probe(ex, td, idx, probe, &e.values)?),
         },
         None => {
             if fresh_row {
@@ -581,7 +582,7 @@ fn blocked_insert<'a>(
                     crate::exclusion::release_all(ex, td)?;
                     return Err(taken_probe(ex, td, idx, &probe, &entry.values)?);
                 }
-                KeyState::Busy => return Ok(Some(Blocker::UniqueKey(idx, probe, entry.values))),
+                KeyState::Busy(_) => return Ok(Some(Blocker::UniqueKey(idx, probe, entry.values))),
             }
         }
     }
@@ -685,7 +686,7 @@ fn probe_arbiters(
                 }
                 continue;
             }
-            KeyState::Busy => return Ok(Probe::Wait(probe)),
+            KeyState::Busy(held_by) => return Ok(Probe::Wait(held_by)),
         };
         // A conflict: no insert follows. The row may be locked by someone who then needs the key, so the
         // row alone is locked, which keeps the key where it is too.
