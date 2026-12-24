@@ -445,7 +445,12 @@ impl PartitionBounds {
         for v in values {
             // A value that is not known yet keeps every partition: the executor prunes once it is.
             let Some(value) = calls.value(&v.expr)? else {
-                return Ok(Found { at: (0..self.len()).collect(), null: self.null.is_some(), default: self.default.is_some() });
+                return Ok(Found {
+                    at: (0..self.len()).collect(),
+                    every: matches!(self.bounds, Bounds::Hash(_)),
+                    null: self.null.is_some(),
+                    default: self.default.is_some(),
+                });
             };
             // Every operator here is strict.
             if value.is_null() {
