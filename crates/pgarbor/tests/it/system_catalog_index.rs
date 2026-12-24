@@ -42,3 +42,14 @@ fn catalog_queries_use_the_system_indexes() {
     s.simple_query("ROLLBACK").expect("rollback");
     assert!(lines(&mut s, "SELECT relname FROM pg_class WHERE relname = 'made_here'").is_empty());
 }
+
+/// PUBLIC may read `pg_proc`, so its statistics serve every role.
+#[test]
+fn a_plain_role_gets_the_same_catalog_plan() {
+    let db = Database::in_memory().expect("create");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let sql = "EXPLAIN SELECT * FROM pg_proc WHERE proname = 'int4' AND proargnames < '{b}'";
+    let superuser = lines(&mut s, sql);
+    s.simple_query("CREATE ROLE plain; SET ROLE plain").expect("setup");
+    assert_eq!(lines(&mut s, sql), superuser);
+}
