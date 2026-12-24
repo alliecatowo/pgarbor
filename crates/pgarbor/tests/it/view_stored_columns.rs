@@ -84,3 +84,21 @@ fn a_sequence_read_by_a_view_is_not_dropped_from_under_it() {
     execute(&mut s, "DROP SEQUENCE uv_seq CASCADE");
     assert!(rows(&mut s, "SELECT 1 FROM pg_class WHERE relname = 'v'").is_empty());
 }
+
+/// A reference to a WITH query keeps its column alias list in the stored view. Text as PostgreSQL 18.6 prints it.
+#[test]
+fn a_renamed_with_query_reference_is_stored_with_its_column_list() {
+    let db = pgarbor::Database::in_memory().expect("create");
+    let mut s = crate::support::session(&db, "main");
+    for (name, body) in [
+        ("v1", "WITH w AS (SELECT 1 AS n) SELECT * FROM w AS q(z)"),
+        ("v2", "WITH w(n) AS (SELECT 1) SELECT * FROM w q(z)"),
+        ("v3", "WITH w AS (SELECT 1 AS n) SELECT * FROM w AS w(z)"),
+    ] {
+        crate::support::execute(&mut s, &format!("CREATE VIEW {name} AS {body}"));
+        assert_eq!(crate::support::rows(&mut s, &format!("SELECT z FROM {name}")), [[pgarbor_types::Datum::Int4(1)]], "{name}");
+    }
+    let text = crate::support::rows(&mut s, "SELECT pg_get_viewdef('v1')");
+    let pgarbor_types::Datum::Text(text) = &text[0][0] else { panic!("no text") };
+    assert!(text.ends_with("SELECT z\n   FROM w q(z);"), "{text}");
+}

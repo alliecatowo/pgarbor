@@ -1637,8 +1637,14 @@ impl<'e> Printer<'e> {
                     .ok_or_else(|| PgError::internal("CTE reference to a missing WITH item"))?;
                 let q = quote_identifier(&cte_name)?;
                 self.buf.push_str(&q);
-                if refname != cte_name {
+                // PG `get_column_alias_list`: a reference that renames columns keeps its list.
+                let renamed = entry.columns.iter().any(|c| c.mark == ColumnMark::Aliased);
+                if refname != cte_name || renamed {
                     self.push_alias(&refname)?;
+                }
+                if renamed {
+                    let shown = scope.cols.get(i).map(|c| c.as_slice()).unwrap_or(&[]);
+                    self.push_col_list(shown)?;
                 }
             }
             RangeKind::Transition { name, .. } => {
