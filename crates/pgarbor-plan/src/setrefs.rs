@@ -52,7 +52,7 @@
 //! `Plan` (use `BoundExpr::any`); `Grouping` only with `mask_slot: Some`.
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::ir::{BoundExpr, CaseArm, CaseExpr, ColumnRef, ExprKind, FrameBound, GroupingExpr, NullTest, RowExpr};
-use pgarbor_types::{Datum, TypeId};
+use pgarbor_types::{Datum, TypeEnv, TypeId};
 
 use crate::agg::grouping_mask;
 use crate::plan::{
@@ -76,6 +76,43 @@ pub fn finalize(plan: &mut Plan) -> Result<()> {
         }
     }
     verify_executable(plan)
+}
+
+/// A row of a named composite type that no cast made (a whole-row reference) is a value of the type as it was
+/// when the query started, not as a command nested in it leaves it (PG takes the tuple descriptor at executor
+/// startup): its version is fixed here.
+pub(crate) fn stamp_rows(plan: &mut Plan, env: &dyn TypeEnv) -> Result<()> {
+    fn expr(e: &mut BoundExpr, env: &dyn TypeEnv) {
+        if let ExprKind::Row(row) = &mut e.kind {
+            if row.version.is_none() {
+                // Only a row with a field for each attribute has the layout the version describes.
+                row.version = env.row_version(e.ty.oid, usize::MAX).filter(|now| now.natts == row.args.len()).map(|now| now.version);
+            }
+        }
+        e.for_each_child_mut(&mut |child| expr(child, env));
+    }
+    fn node(n: &mut PlanNode, env: &dyn TypeEnv) -> Result<()> {
+        pgarbor_common::stack::check()?;
+        for_each_expr_mut(&mut n.kind, &mut |e, _| {
+            expr(e, env);
+            Ok(())
+        })?;
+        n.children_mut().into_iter().try_for_each(|child| node(child, env))
+    }
+    node(&mut plan.root, env)?;
+    for sp in plan.subplans.iter_mut() {
+        node(&mut sp.plan, env)?;
+    }
+    for cte in plan.ctes.iter_mut() {
+        match &mut cte.body {
+            CteBodyPlan::Query(n) | CteBodyPlan::Modify(n) => node(n, env)?,
+            CteBodyPlan::Recursive { non_recursive, recursive, .. } => {
+                node(non_recursive, env)?;
+                node(recursive, env)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Check the executable-form postconditions (module docs); returns XX000 describing the first offending

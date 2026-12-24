@@ -150,9 +150,23 @@ pub fn update_one(
     // `eval_input` is `Some` only when EvalPlanQual rebuilt the input row from the latest image.
     // PG has a transaction id before it waits.
     ex.txn().write_xid();
+    // PG computes the new row before it tries to write it (`ExecUpdate` gets the projected tuple). When another
+    // transaction is in the way the assignments therefore run over the version the statement read, and a
+    // second time over the one EvalPlanQual finds: volatile functions and errors show both.
+    let mut first: Option<Vec<Datum>> = None;
+    let mut lock = rowstore::lock_row(ex, td, rowid, mode, WaitPolicy::SkipLocked)
+        .map_err(|e| rowstore::wait_context(ex, e, td, rowid, "updating"))?;
+    if matches!(lock, RowLock::NotAvailable | RowLock::Changed(_)) {
+        if let Some(read) = input.get(..n) {
+            first = Some(build_new_row(ex, td, target, spec, read, input)?);
+        }
+    }
+    if matches!(lock, RowLock::NotAvailable) {
+        lock = rowstore::lock_row(ex, td, rowid, mode, WaitPolicy::Block)
+            .map_err(|e| rowstore::wait_context(ex, e, td, rowid, "updating"))?;
+    }
     let (old_row, eval_input): (Vec<Datum>, Option<Vec<Datum>>) =
-        match rowstore::lock_row(ex, td, rowid, mode, WaitPolicy::Block)
-            .map_err(|e| rowstore::wait_context(ex, e, td, rowid, "updating"))?
+        match lock
         {
             RowLock::Gone => return rowstore::check_not_moved(ex, td.oid, rowid).map(|()| None),
             RowLock::Current(img) => (img, None),
@@ -191,6 +205,17 @@ pub fn update_one(
             }
         };
 
+    // The row did not change after all (the other transaction only locked it, or rolled back).
+    if let (None, Some(first)) = (&eval_input, first) {
+        let mut new_row = old_row.clone();
+        for (attnum, _) in spec.assignments.iter() {
+            let idx = slot(*attnum, n)?;
+            if let (Some(to), Some(from)) = (new_row.get_mut(idx), first.get(idx)) {
+                *to = from.clone();
+            }
+        }
+        return update_built(ex, td, spec, rowid, old_row, new_row, change);
+    }
     let eval_row: &[Datum] = match &eval_input {
         Some(v) => v.as_slice(),
         None => input,
@@ -259,6 +284,19 @@ pub fn update_locked(
     change: &str,
 ) -> Result<Option<(Vec<Datum>, Vec<Datum>)>> {
     let new_row = build_new_row(ex, td, target, spec, &old_row, input)?;
+    update_built(ex, td, spec, rowid, old_row, new_row, change)
+}
+
+/// [`update_locked`] once the assignments have run.
+fn update_built(
+    ex: &mut Executor,
+    td: &TableDesc,
+    spec: &UpdateSpec,
+    rowid: u64,
+    old_row: Vec<Datum>,
+    new_row: Vec<Datum>,
+    change: &str,
+) -> Result<Option<(Vec<Datum>, Vec<Datum>)>> {
     let assigned = trigger_columns(spec);
     let computed = computed_attnums(&spec.assignments, &spec.generated);
     let stored = update_in_place(ex, td, rowid, &old_row, new_row, Some(&assigned), &computed, change, false)?;
