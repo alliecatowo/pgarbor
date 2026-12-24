@@ -616,6 +616,29 @@ fn intarray_searches_sets_of_integers() {
 }
 
 #[test]
+fn fuzzystrmatch_compares_how_words_sound() {
+    check(
+        &["CREATE EXTENSION fuzzystrmatch"],
+        &[
+            ("SELECT soundex('Ashcraft') || metaphone('Thompson', 4) || dmetaphone('gumbo') || dmetaphone_alt('schmidt')", "A2260MPSKMPSMT"),
+            ("SELECT daitch_mokotoff('Ohrbach')::text", "{097500,097400}"),
+            (
+                "SELECT concat_ws(',', levenshtein('kitten', 'sitting'), levenshtein('GUMBO', 'GAMBOL', 2, 1, 1), \
+                 difference('Anne', 'Andrew'), levenshtein_less_equal('extensive', 'exhaustive', 2))",
+                "3,3,2,3",
+            ),
+        ],
+        &[
+            ("SELECT metaphone('abc', 0)", "2200F output cannot be empty string"),
+            (
+                "SELECT levenshtein(repeat('x', 256), 'a')",
+                "22023 levenshtein argument exceeds maximum length of 255 characters",
+            ),
+        ],
+    );
+}
+
+#[test]
 fn the_dictionaries_of_extensions_work_in_text_search() {
     check(
         &[
