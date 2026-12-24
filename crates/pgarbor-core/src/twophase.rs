@@ -734,6 +734,8 @@ fn decode(gid: &str, bytes: &[u8]) -> Result<Record> {
             .collect(),
         // Forgotten by a restart: its line pointers stay until VACUUM.
         heap_only: Default::default(),
+        // No trigger runs when a transaction is prepared.
+        pinned: Default::default(),
         moved: i.many(In::u32)?.into_iter().collect(),
         command_used: false,
         combos: HashMap::new(),

@@ -44,6 +44,8 @@ pub(crate) struct TxnVersions {
     pub(crate) heap_only: BTreeSet<(RelId, u64)>,
     /// Tables that hold slots their row ids do not tell.
     pub(crate) moved: BTreeSet<RelId>,
+    /// `(table, block)` of the pages that are not to be pruned for now.
+    pub(crate) pinned: Vec<(RelId, u64)>,
 }
 
 impl TxnVersions {
@@ -186,7 +188,12 @@ impl Txn {
     pub fn alloc_slot_near(&mut self, relid: RelId, page: Range<u64>, size: u32, reserve: u32) -> Result<u64> {
         if !self.versions.storages.contains_key(&relid) {
             let block = pgarbor_common::page::block_of(page.start);
-            let (mut slot, mut freed, due) = alloc::place_on_page(self, relid, block, size, reserve, None)?;
+            let (mut slot, mut freed, mut due) = alloc::place_on_page(self, relid, block, size, reserve, None)?;
+            // PG `heap_page_prune_opt` gives up on a page that is pinned elsewhere.
+            if due && self.versions.pinned.contains(&(relid, block)) {
+                (slot, freed, _) = alloc::place_on_page(self, relid, block, size, reserve, Some(0))?;
+                due = false;
+            }
             if due {
                 let horizon = self.removable_before(false);
                 (slot, freed, _) = alloc::place_on_page(self, relid, block, size, reserve, Some(horizon))?;
@@ -200,6 +207,19 @@ impl Txn {
         }
         let slot = self.alloc_placed_slots(relid, &[size], reserve)?;
         slot.first().copied().ok_or_else(|| alloc::exhausted_rowids(relid))
+    }
+
+    /// The pages of `slots` of `relid` cannot be pruned until [`Txn::unpin_pages`] is given the mark
+    /// returned here (PG buffer pins).
+    pub fn pin_pages(&mut self, relid: RelId, slots: [Option<u64>; 2]) -> usize {
+        let mark = self.versions.pinned.len();
+        let pages = slots.into_iter().flatten().map(|slot| (relid, pgarbor_common::page::block_of(slot)));
+        self.versions.pinned.extend(pages);
+        mark
+    }
+
+    pub fn unpin_pages(&mut self, mark: usize) {
+        self.versions.pinned.truncate(mark);
     }
 
     /// Nobody sees the versions these slots held: their marks must not stay for the next ones.
