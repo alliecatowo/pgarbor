@@ -696,3 +696,19 @@ fn a_range_or_shell_type_creates_the_temporary_schema() {
         &[("CREATE MATERIALIZED VIEW mv AS SELECT mk()", "42501 cannot create a type in a temporary schema within security-restricted operation")],
     );
 }
+
+/// DROP OWNED revokes what the current user can revoke (PG runs REVOKE ALL for the role): a role does not
+/// take away what others granted to it.
+#[test]
+fn drop_owned_revokes_as_the_current_user() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE ROLE u; CREATE ROLE v; CREATE TABLE p(k int); CREATE SCHEMA sc");
+    execute(&mut s, "GRANT SELECT ON p TO u WITH GRANT OPTION; GRANT USAGE ON SCHEMA sc TO u");
+    execute(&mut s, "SET ROLE u; GRANT SELECT ON p TO v; DROP OWNED BY u; RESET ROLE");
+    let held = "SELECT has_table_privilege('u', 'p', 'select'), has_table_privilege('v', 'p', 'select'), has_schema_privilege('u', 'sc', 'usage')";
+    check(&mut s, &[(held, "t|t|t")]);
+    // The superuser acts as the owner, and what rested on the grant option goes too.
+    execute(&mut s, "DROP OWNED BY u");
+    check(&mut s, &[(held, "f|f|f")]);
+}
