@@ -14,7 +14,7 @@
 //! decodes it).
 use pgarbor_catalog::model::constraint::ConstraintKind;
 use pgarbor_catalog::model::Relation;
-use pgarbor_catalog::CatalogSnapshot;
+use pgarbor_catalog::{CatalogEnv, CatalogSnapshot};
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_sql::ir::{BoundExpr, ExprKind, RowExpr};
 use pgarbor_types::catalog_data::Volatility;
@@ -342,7 +342,7 @@ pub fn plan_inherited_scan(
     }
     if let Some(rel) = snap.relation(parent.oid) {
         if let Some(key) = rel.partition_key.as_ref().filter(|k| k.columns.iter().all(|a| *a > 0)) {
-            if tree.iter().all(|m| !snap.is_partitioned(m.table)) {
+            if groups_stay_together(st.ctx.env, rel) && tree.iter().all(|m| !snap.is_partitioned(m.table)) {
                 st.partitioned_scans.insert((lp.level, scan.rt_index), key.columns.clone());
             }
         }
@@ -476,6 +476,16 @@ pub(crate) fn append(st: &PlannerState, mut children: Vec<PlanNode>, rels: Vec<u
     node.vars = vars;
     node.est = est;
     Ok(node)
+}
+
+/// Whether the rows that group together by the partition key columns of `rel` are in one partition: not so
+/// where the key partitions by another collation than a nondeterministic one of its column, which calls
+/// different strings equal.
+fn groups_stay_together(env: &CatalogEnv, rel: &Relation) -> bool {
+    let merging = |collation| env.collation_info(collation).is_some_and(|c| !c.builtin && !c.deterministic);
+    pgarbor_catalog::partition::key_items(env, rel)
+        .iter()
+        .all(|item| item.collation == item.type_collation || !merging(item.type_collation))
 }
 
 /// The tables that a statement with the range entry `target` as its target changes, with their range entries, as `input`
