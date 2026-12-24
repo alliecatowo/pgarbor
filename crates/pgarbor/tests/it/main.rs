@@ -173,6 +173,7 @@ mod group_by_row;
 mod group_key_sequence;
 mod grouped_set_returning;
 mod rule_rows_not_scanned;
+mod run_condition_pulled_sublink;
 mod project_set_scan_output;
 mod having_over_group_keys;
 mod hash_record_array;
