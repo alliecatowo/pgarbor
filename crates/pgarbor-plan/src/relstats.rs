@@ -120,6 +120,18 @@ impl<'a> RelEstimate<'a> {
         Ok(Some(RelEstimate { extended, inherited: false, loops: 1.0, env, params: st.ctx.param_values.as_deref(), readers: st.stat_readers.clone(), table, pages, tuples, visible, entries, stats }))
     }
 
+    /// A system catalog, as large as `stats` says and grown by `added` rows since.
+    pub(crate) fn of_catalog(st: &PlannerState<'a>, table: Oid, stats: &'a pgarbor_catalog::model::stats::RelationStats, added: f64) -> RelEstimate<'a> {
+        let env = st.ctx.env;
+        let (counted_pages, counted) = (f64::from(stats.pages.max(1)), f64::from(stats.tuples.max(1.0)));
+        let tuples = counted + added;
+        let pages = (counted_pages * tuples / counted).ceil();
+        let visible = (f64::from(stats.all_visible.max(0)) / pages).min(1.0);
+        let params = st.ctx.param_values.as_deref();
+        let extended = extended::Extended::load(st.ctx, table, Some(stats), false);
+        RelEstimate { extended, inherited: false, loops: 1.0, env, params, table, pages, tuples, visible, entries: (added > 0.0).then_some(tuples), stats: Some(stats) }
+    }
+
     /// A partitioned table, which has no rows of its own but `tuples` in its partitions, with the statistics taken
     /// over all of them.
     pub fn of_partitioned(st: &PlannerState<'a>, table: Oid, tuples: f64) -> Option<RelEstimate<'a>> {
@@ -526,7 +538,7 @@ impl<'a> RelEstimate<'a> {
     }
 
     pub(crate) fn is_unique(&self, attnum: i16) -> bool {
-        attnum == CTID_ATTNUM || self.env.snapshot().indexes_of(self.table).iter().any(|i| {
+        attnum == CTID_ATTNUM || crate::system_index::indexes_of(self.env, self.table).iter().any(|i| {
             i.unique && i.predicate.is_none() && matches!(i.key_columns(), [k] if k.column == Some(attnum))
         })
     }
@@ -540,7 +552,7 @@ impl<'a> RelEstimate<'a> {
     /// Whether a unique index leaves at most one row for given values of `columns`
     /// (`relation_has_unique_index_for`).
     pub fn allows_one_row(&self, columns: &[i16]) -> bool {
-        self.env.snapshot().indexes_of(self.table).iter().any(|i| {
+        crate::system_index::indexes_of(self.env, self.table).iter().any(|i| {
             let covered = |k: &pgarbor_catalog::model::IndexKey| k.column.is_some_and(|c| columns.contains(&c));
             i.unique && i.valid && i.immediate && i.predicate.is_none() && i.key_columns().iter().all(covered)
         })

@@ -251,24 +251,20 @@ fn pattern_prefix(op: &str, pattern: &str) -> Option<(String, bool)> {
                 Some(c) => prefix.push(c),
             }
         },
-        "~" => {
-            if chars.next() != Some('^') || pattern.contains('|') {
-                return None;
+        "~" => return crate::regex_prefix::regex_prefix(pattern),
+        // Without regard to case only the characters that have none are fixed.
+        "~~*" => loop {
+            match chars.next() {
+                None => break true,
+                Some('%' | '_') => break false,
+                Some('\\') => match chars.next()? {
+                    c if c.is_alphabetic() => break false,
+                    c => prefix.push(c),
+                },
+                Some(c) if c.is_alphabetic() => break false,
+                Some(c) => prefix.push(c),
             }
-            loop {
-                match chars.next() {
-                    None => break false,
-                    Some('$') => break chars.next().is_none(),
-                    // The preceding character may be repeated zero times.
-                    Some('*' | '?' | '{') => {
-                        prefix.pop();
-                        break false;
-                    }
-                    Some('.' | '+' | '(' | ')' | '[' | ']' | '\\' | '^') => break false,
-                    Some(c) => prefix.push(c),
-                }
-            }
-        }
+        },
         _ => return None,
     };
     (exact || !prefix.is_empty()).then_some((prefix, exact))
@@ -309,10 +305,8 @@ fn prefix_bounds(env: &CatalogEnv, quals: &[BoundExpr], key: &IndexKey, key_of: 
     if !merging && !PATTERN_OPCLASSES.contains(&key.opclass) && !C_COLLATIONS.contains(&key.collation) {
         return Vec::new();
     }
-    // The bounds compare as text does, which a `bpchar` class of another family does not.
-    if index_am::opclass_input_type(env, key.opclass) == Some(oids::BPCHAR) {
-        return Vec::new();
-    }
+    // A `bpchar` class is another family than text's: it answers only patterns of a `bpchar` operand.
+    let bpchar_class = index_am::opclass_input_type(env, key.opclass) == Some(oids::BPCHAR);
     let bounds = |(pos, q): (usize, &BoundExpr)| {
         let implied = implied_prefix_test(q);
         let ExprKind::Op(o) = &implied.as_ref().unwrap_or(q).kind else { return None };
@@ -322,6 +316,9 @@ fn prefix_bounds(env: &CatalogEnv, quals: &[BoundExpr], key: &IndexKey, key_of: 
             return None;
         }
         let (_, key_ty) = key_of(l)?;
+        if bpchar_class && l.ty.oid != oids::BPCHAR {
+            return None;
+        }
         // A `name` key is compared with the text bounds by the operators of the two types.
         if !matches!(key_ty.oid, oids::TEXT | oids::VARCHAR | oids::NAME) {
             return None;
@@ -409,7 +406,7 @@ fn prefix_cond(key: &BoundExpr, name: &str, value: &BoundExpr) -> Option<BoundEx
         let op = operators_named(name).find(|o| o.left == oids::NAME && o.right == oids::TEXT)?;
         OpRef { op: op.oid, proc: op.proc, name: name.to_string(), volatility: Volatility::Immutable, strict: true, collation: 0 }
     } else {
-        builtin_op(name, oids::TEXT)?
+        builtin_op(name, if key.ty.oid == oids::BPCHAR { oids::BPCHAR } else { oids::TEXT })?
     };
     Some(BoundExpr::new(ExprKind::Op(Box::new(OpExpr { op, args })), TypeId::BOOL))
 }
@@ -745,6 +742,10 @@ pub(crate) fn coerce_value(env: &CatalogEnv, value: &BoundExpr, key_ty: TypeId) 
     if from.oid == key_ty.oid {
         return Some(value.clone());
     }
+    // The class of `name` compares it with text as well, and both are stored alike.
+    if key_ty.oid == oids::NAME && matches!(from.oid, oids::TEXT | oids::VARCHAR) {
+        return Some(value.clone());
+    }
     let fam = family(from.oid)?;
     if family(key_ty.oid)? != fam {
         return None;
@@ -882,7 +883,8 @@ fn range_test(env: &CatalogEnv, cmp: Cmp, q: &QualInfo, key: &IndexKey) -> Optio
 
 /// The conditions on `key` that a pattern with a fixed prefix implies.
 fn prefix_tests(p: &PrefixBounds, key: &IndexKey) -> Vec<(BoundExpr, Test)> {
-    let text = |s: &str| BoundExpr::constant(Datum::Text(s.into()), TypeId::of(oids::TEXT));
+    let ty = if p.key.ty.oid == oids::BPCHAR { oids::BPCHAR } else { oids::TEXT };
+    let text = |s: &str| BoundExpr::constant(Datum::Text(s.into()), TypeId::of(ty));
     let value = text(&p.prefix);
     let mut out = Vec::new();
     if p.exact {
@@ -1507,7 +1509,7 @@ pub(crate) fn candidates<'c>(
     for k in &wanted.keys {
         simplified.push(simplify_expr(st, k.expr.clone())?);
     }
-    let mut indexes: Vec<&Index> = env.snapshot().indexes_of(table.oid).into_iter().collect();
+    let mut indexes: Vec<&Index> = crate::system_index::indexes_of(env, table.oid);
     indexes.retain(|i| env.index_covers_snapshot(i));
     indexes.sort_by_key(|i| std::cmp::Reverse(i.oid));
     let mut out = Vec::new();
@@ -1739,9 +1741,26 @@ pub(crate) struct Choice {
 /// Every way to read the table of `scan`; a scan with one of them as `Wanted::pick` takes it. `names` are sort keys that an index may have as expressions. With `loops`, the
 /// scan is repeated that often, with other values in its conditions.
 pub(crate) fn choices(st: &mut PlannerState, scan: &LogicalScan, table: &TableRef, names: &[SortKeySpec], loops: Option<f64>) -> Result<Vec<Choice>> {
+    let rel = RelEstimate::of(st, table.oid)?;
+    choices_of(st, scan, table, names, loops, rel)
+}
+
+/// The ways to read a system catalog that is alone in its query. In a join it is read in one way.
+pub(crate) fn catalog_choices(st: &mut PlannerState, scan: &LogicalScan, table: &TableRef, names: &[SortKeySpec]) -> Result<Vec<Choice>> {
+    let rel = crate::system_index::estimate(st, table.oid);
+    choices_of(st, scan, table, names, None, rel)
+}
+
+fn choices_of<'c>(
+    st: &mut PlannerState<'c>,
+    scan: &LogicalScan,
+    table: &TableRef,
+    names: &[SortKeySpec],
+    loops: Option<f64>,
+    mut rel: Option<RelEstimate<'c>>,
+) -> Result<Vec<Choice>> {
     let wanted = Wanted { keys: names.to_vec(), loops, pick: Some(Pick::Seq), ..Wanted::default() };
     let quals = &scan.quals;
-    let mut rel = RelEstimate::of(st, table.oid)?;
     if let (Some(rel), Some(loops)) = (&mut rel, loops) {
         rel.loops = loops.max(1.0);
     }
@@ -1835,6 +1854,9 @@ fn choose(st: &mut PlannerState, scan: &LogicalScan, wanted: &Wanted) -> Result<
     }
 
     if is_virtual {
+        if let Some(n) = catalog_index_scan(st, scan, table, &out, &vars, wanted)? {
+            return Ok(Some(n));
+        }
         let width = cost::output_width(&out);
         let node = VirtualScan {
             table: table.clone(),
@@ -1919,6 +1941,56 @@ fn choose(st: &mut PlannerState, scan: &LogicalScan, wanted: &Wanted) -> Result<
     if let Some(c) = cost {
         n.est = Estimate { startup_cost: c.startup, total_cost: c.total, rows, width: n.est.width };
     }
+    Ok(Some(n))
+}
+
+/// The index or bitmap scan of a system catalog, where one with a condition or in the wanted order is
+/// cheapest.
+fn catalog_index_scan(
+    st: &mut PlannerState,
+    scan: &LogicalScan,
+    table: &TableRef,
+    out: &[OutCol],
+    vars: &[BoundExpr],
+    wanted: &Wanted,
+) -> Result<Option<PlanNode>> {
+    // Row ids and system columns are numbered over the whole catalog.
+    if !crate::system_index::scans_by_index(scan, table) || wanted.loops.is_some() {
+        return Ok(None);
+    }
+    let Some(rel) = crate::system_index::estimate(st, table.oid) else { return Ok(None) };
+    let mut all = candidates(st, scan, table, wanted)?;
+    let i = match &wanted.pick {
+        // The search over paths has chosen.
+        Some(Pick::Bitmap) => {
+            let bitmap = bitmap_paths::best(st, scan, table, vars, &rel, &all)?;
+            return Ok(bitmap.map(|path| path.heap_scan(st, scan, table, out.to_vec(), vars.to_vec(), &rel)));
+        }
+        Some(Pick::Index(oid, dir)) => all.iter().position(|c| c.idx.oid == *oid && c.dir == *dir).unwrap_or(all.len()),
+        Some(_) => return Ok(None),
+        None => {
+            all.retain(|c| c.ordered && !wanted.keys.is_empty() || c.m.as_ref().is_some_and(IndexMatch::narrows));
+            let bitmap = bitmap_paths::best(st, scan, table, vars, &rel, &all)?;
+            if all.is_empty() && bitmap.is_none() {
+                return Ok(None);
+            }
+            match best_way(st.ctx.env, &st.ctx.options, scan, wanted, &rel, &all, &[], bitmap, Vec::new()) {
+                Some(Way::Index(i)) => i,
+                Some(Way::Bitmap(path)) => return Ok(Some(path.heap_scan(st, scan, table, out.to_vec(), vars.to_vec(), &rel))),
+                _ => return Ok(None),
+            }
+        }
+    };
+    if i >= all.len() {
+        return Ok(None);
+    }
+    let c = all.swap_remove(i);
+    let search = scan_cost::btree_search(&rel, c.idx, &c.predicate, c.m.as_ref());
+    let cost = scan_cost::index_scan(&rel, &search, c.left(st.ctx.env, &scan.quals), c.only.is_some());
+    let rows = rel.rows(&scan.quals);
+    let Candidate { idx, m, dir, ordering, only, .. } = c;
+    let mut n = index_scan_node(st, scan, table, idx, m, dir, ordering, only, out.to_vec(), vars.to_vec(), rows);
+    n.est = Estimate { startup_cost: cost.startup, total_cost: cost.total, rows, width: n.est.width };
     Ok(Some(n))
 }
 

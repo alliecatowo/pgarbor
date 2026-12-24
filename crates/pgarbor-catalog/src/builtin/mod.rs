@@ -28,6 +28,8 @@ pub mod proc_support;
 pub mod rel_acl;
 pub mod ext_rows;
 pub mod system_indexes;
+pub mod system_statistics;
+pub mod system_stats;
 pub mod system_toasts;
 pub mod system_rels;
 

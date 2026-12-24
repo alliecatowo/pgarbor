@@ -46,6 +46,7 @@ mod index_unfinished;
 mod row_order;
 mod carried;
 mod row_size;
+mod catalog_index;
 mod catalog_update;
 pub mod constraints;
 pub mod context;
