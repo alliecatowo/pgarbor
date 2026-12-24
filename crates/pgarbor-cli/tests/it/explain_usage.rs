@@ -1,0 +1,56 @@
+//! EXPLAIN shows what planning and the nodes used.
+use crate::support;
+use support::*;
+
+#[test]
+fn explain_shows_planning_memory_and_buffers_without_analyze() {
+    let c = Cli::new();
+    c.init();
+    // PostgreSQL 18.7: `Result`, `Planning:`, `  Memory: used=NkB  allocated=NkB`.
+    let run = |sql: &str| {
+        let out = c.run(&["exec", path(&c.db), "-c", sql]);
+        code(&out, 0);
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let memory = run("EXPLAIN (MEMORY, COSTS OFF) SELECT 1");
+    assert!(memory.contains("Planning:") && memory.contains("  Memory: used="), "{memory}");
+    assert!(!memory.contains("used=0kB  allocated=0kB"), "{memory}");
+    // Without ANALYZE the other formats still list the counts, all zero for a node.
+    let json = run("EXPLAIN (BUFFERS, COSTS OFF, FORMAT JSON) SELECT 1");
+    assert_eq!(json.matches("\"Shared Hit Blocks\": 0").count(), 2, "{json}");
+    let timed = run("SET track_io_timing = on; EXPLAIN (ANALYZE, FORMAT JSON) SELECT 1");
+    assert!(timed.contains("\"Shared I/O Read Time\": 0.000"), "{timed}");
+}
+
+#[test]
+fn a_scan_counts_the_pages_of_its_table_and_index() {
+    let c = Cli::new();
+    c.init();
+    // PostgreSQL 18.7: a scanned table and a searched index have asked for pages; a table without an
+    // index has NULL in the index columns.
+    let script = "CREATE TABLE io(a int PRIMARY KEY, b text); CREATE TABLE io_plain(a int);
+        INSERT INTO io SELECT g, repeat('x', 100) FROM generate_series(1, 2000) g;
+        SELECT count(*) FROM io; SET enable_seqscan = off; SET enable_bitmapscan = off;
+        SELECT b FROM io WHERE a = 7;
+        COMMIT;
+        SELECT heap_blks_read + heap_blks_hit > 0 AS heap, idx_blks_read + idx_blks_hit > 0 AS idx
+          FROM pg_statio_user_tables WHERE relname = 'io';
+        SELECT idx_blks_read IS NULL AS no_index FROM pg_statio_user_tables WHERE relname = 'io_plain';";
+    let out = c.run(&["exec", path(&c.db), "-c", script]);
+    code(&out, 0);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains(" t    | t") && text.contains("no_index \n----------\n t"), "{text}");
+}
+
+#[test]
+fn pages_of_a_temporary_table_are_local_buffers() {
+    let c = Cli::new();
+    c.init();
+    // PostgreSQL 18.7 shows `Buffers: local hit=N` for a scan of a temporary table.
+    let script = "CREATE TEMP TABLE tmp AS SELECT g FROM generate_series(1, 2000) g; COMMIT;
+        EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT count(*) FROM tmp;";
+    let out = c.run(&["exec", path(&c.db), "-c", script]);
+    code(&out, 0);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("Buffers: local ") && !text.contains("Buffers: shared"), "{text}");
+}

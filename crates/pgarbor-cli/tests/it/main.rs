@@ -11,6 +11,7 @@ mod branch_process_e2e;
 mod cli_22;
 mod ddl_followups;
 mod exec_flags;
+mod explain_usage;
 mod help_descriptions;
 mod import_failures;
 mod process_lifecycle;
