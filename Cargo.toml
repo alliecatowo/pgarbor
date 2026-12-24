@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
   "crates/pgarbor-common",
+  "crates/pgarbor-regress",
   "crates/pgarbor-storage",
   "crates/pgarbor-fault",
   "crates/pgarbor-branches",
@@ -36,6 +37,7 @@ pgarbor-core = { path = "crates/pgarbor-core" }
 pgarbor-sql = { path = "crates/pgarbor-sql" }
 pgarbor-plan = { path = "crates/pgarbor-plan" }
 pgarbor-exec = { path = "crates/pgarbor-exec" }
+pgarbor-regress = { path = "crates/pgarbor-regress" }
 pgarbor = { path = "crates/pgarbor" }
 pgarbor-wire = { path = "crates/pgarbor-wire" }
 sqlparser = { version = "=0.63.0", default-features = false, features = ["std"] }

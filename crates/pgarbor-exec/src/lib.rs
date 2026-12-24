@@ -99,6 +99,7 @@ pub mod memtxn;
 pub mod modify;
 pub mod partition;
 pub mod dml_inherit;
+pub mod native;
 pub mod node_agg;
 pub mod node_basic;
 mod node_gather;
