@@ -21,6 +21,7 @@ mod subscription_stats_reset;
 mod indeterminate_collation_hashing;
 mod infinite_series_estimate;
 mod review_187;
+mod explain_subplan_under_limit;
 mod composite_sort_with_cast;
 mod foreign_key_cast_rights;
 mod inherited_update_result;
