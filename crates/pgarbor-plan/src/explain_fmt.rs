@@ -1117,6 +1117,7 @@ impl<'a> Builder<'a> {
                 Some(ShownProject::Result) => ("Result", Vec::new()),
                 None => return Err(hidden_node()),
             },
+            NodeKind::Filter(f) if f.gate => ("Result", Vec::new()),
             NodeKind::Filter(_) | NodeKind::BindCtes(_) => return Err(hidden_node()),
         };
         Ok((name.to_string(), extra))
@@ -1189,7 +1190,7 @@ fn hidden_node() -> PgError {
 fn hidden_input(kind: &NodeKind) -> Option<&PlanNode> {
     match kind {
         NodeKind::Project(p) if p.shown.is_none() => Some(&p.input),
-        NodeKind::Filter(f) => Some(&f.input),
+        NodeKind::Filter(f) if !f.gate => Some(&f.input),
         NodeKind::Gather(g) if g.hidden => Some(&g.input),
         NodeKind::BindCtes(b) => Some(&b.input),
         _ => None,

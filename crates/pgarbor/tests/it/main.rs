@@ -18,6 +18,7 @@ mod multirange_types;
 mod network_index;
 mod predefined_data_roles;
 mod cross_type_join_keys;
+mod gating_result;
 mod partial_index_proof;
 mod plan_costs;
 mod range_support;

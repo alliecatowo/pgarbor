@@ -1265,7 +1265,7 @@ mod tests {
 
     fn filter_over(input: PlanNode, pred: BoundExpr) -> PlanNode {
         let out = input.out.clone();
-        PlanNode::new(NodeKind::Filter(Box::new(FilterNode { input, predicate: pred })), out)
+        PlanNode::new(NodeKind::Filter(Box::new(FilterNode { input, predicate: pred, gate: false })), out)
     }
 
     #[test]

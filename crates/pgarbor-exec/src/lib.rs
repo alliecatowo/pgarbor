@@ -98,6 +98,7 @@ mod node_gather;
 pub mod node_bitmap;
 pub mod node_cte;
 pub mod node_func;
+mod node_gate;
 mod part_prune;
 pub mod node_hashjoin;
 pub mod node_join;
