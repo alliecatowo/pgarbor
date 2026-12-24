@@ -323,7 +323,10 @@ impl Session {
             txn.forget_attempts();
         }
         let settled = self.db.engine().locks().advisory_settle(self.handle.shared(), limits);
-        outcome.and_then(|done| settled.map(|()| done))
+        // A statement that has committed rows (COMMIT, or a procedure that commits) is not reported as failed:
+        // the lock stays owed.
+        let committed = self.txn.is_none() || self.mid_statement_commit;
+        outcome.and_then(|done| if committed { Ok(done) } else { settled.map(|()| done) })
     }
 
     /// Steps 1-8 with the restarts of step 7.
@@ -447,6 +450,16 @@ impl Session {
                 *completion = tag.to_string();
             }
             return Ok(result);
+        }
+
+        // PG refuses a schema change in a read-only transaction before it asks whether the command may run
+        // inside a transaction block.
+        if matches!(statement, BoundStatement::CreateIndex(_) | BoundStatement::AlterTable(_)
+            | BoundStatement::Alter(_) | BoundStatement::Ext(_) | BoundStatement::CreateDatabase(_)
+            | BoundStatement::DropDatabase { .. } | BoundStatement::CreateTablespace(_)
+            | BoundStatement::DropTablespace { .. })
+        {
+            self.txn.as_ref().map_or(Ok(()), |t| t.check_writable(&statement.tag()))?;
         }
 
         match &statement {

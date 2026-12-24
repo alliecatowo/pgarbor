@@ -14,7 +14,8 @@ pub fn exec_policy(cx: &mut ExecContext, p: &PolicyStmt) -> Result<ExecResult> {
         PolicyStmt::Alter { .. } | PolicyStmt::Rename { .. } => "ALTER POLICY",
         PolicyStmt::Drop { .. } => "DROP POLICY",
     };
-    // PG locks the table of a policy ACCESS EXCLUSIVE; a DROP IF EXISTS of one it lacks locks nothing.
+    // PG `CreatePolicy`, `AlterPolicy`, `rename_policy`: writers of the table wait, and obey it afterwards. A DROP
+    // IF EXISTS of a policy the table lacks locks nothing.
     let table = match p {
         PolicyStmt::Create(spec) => Some(spec.table),
         PolicyStmt::Alter { table, .. } | PolicyStmt::Rename { table, .. } => Some(*table),

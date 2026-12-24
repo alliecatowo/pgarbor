@@ -28,6 +28,7 @@
 //! The CHECK text refers to the domain value as `VALUE`; it is bound once per statement over a synthetic
 //! one-column scope named `value` of the domain's base type (`tabledesc::columns_to_input_refs` turns it
 //! into `InputRef(0)`), mirroring the binding recipe of `eval_cast` (module docs there).
+use pgarbor_catalog::ddl::typedef::{domain_check_locks, DomainCheck};
 use pgarbor_catalog::model::types::TypeDef;
 use pgarbor_catalog::partition::{self, PartitionBound};
 use pgarbor_catalog::CatalogEnv;
@@ -74,9 +75,32 @@ fn lock_altered(cx: &mut ExecContext, action: &AlterAction) -> Result<()> {
     crate::rel_locks::lock_relation(cx, relation, mode)
 }
 
+/// The table locks of an `ALTER DOMAIN` that checks stored values: SHARE on every table that stores the
+/// domain, held to the end of the transaction, so no writer is at work while the values are read and each later
+/// one sees the constraint. Taken before the catalog is touched: a writer waited for may change it too.
+fn lock_domain_users(cx: &mut ExecContext, action: &AlterAction) -> Result<()> {
+    use pgarbor_core::locks::LockMode;
+    let (domain, check) = match action {
+        AlterAction::DomainNotNull { domain, set: true, .. } => (*domain, DomainCheck::SetNotNull),
+        AlterAction::AddDomainConstraint { domain, spec } if !spec.not_valid => {
+            (*domain, DomainCheck::Add(spec.name.as_deref()))
+        }
+        AlterAction::ValidateDomainConstraint { domain, name } => (*domain, DomainCheck::Validate(name)),
+        _ => return Ok(()),
+    };
+    for (table, momentary) in domain_check_locks(&cx.se.env, domain, check) {
+        crate::rel_locks::lock_relation(cx, table, LockMode::Share)?;
+        if momentary {
+            cx.txn.unlock_relation(table, LockMode::Share)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResult> {
     let rw = SqlExprRewriter;
     lock_altered(cx, action)?;
+    lock_domain_users(cx, action)?;
     match action {
         AlterAction::Routine { tag, inner } => {
             exec_alter(cx, inner)?;
@@ -673,6 +697,30 @@ fn rename_stored_enum_label(cx: &mut ExecContext, enum_oid: Oid, old: &str, new:
 // Validation scans (PG `validateDomainNotNullConstraint` / `validateDomainCheckConstraint`)
 // ---------------------------------------------------------------------------------------------
 
+/// The rows of `td` as committed now, and the transaction's own, whatever its isolation level (PG scans with
+/// `GetLatestSnapshot`).
+fn each_latest_row(
+    ex: &mut Executor,
+    td: &TableDesc,
+    mut check: impl FnMut(&mut Executor, &[Datum]) -> Result<()>,
+) -> Result<()> {
+    let prior = ex.txn().begin_latest_read()?;
+    let mut read = || {
+        let mut cursor = HeapCursor::new(td.oid);
+        let mut counter = 0;
+        while let Some((_rowid, row)) = cursor.next(ex, td, None)? {
+            ex.tick(&mut counter)?;
+            check(ex, &row)?;
+        }
+        Ok(())
+    };
+    let out = read();
+    if let Some(prior) = prior {
+        ex.txn().end_latest_read(prior);
+    }
+    out
+}
+
 /// SET NOT NULL over existing rows: the first NULL in any listed column fails with 23502.
 fn validate_domain_not_null(cx: &mut ExecContext, cols: &[(Oid, i16)]) -> Result<()> {
     for &(table, attnum) in cols {
@@ -681,12 +729,10 @@ fn validate_domain_not_null(cx: &mut ExecContext, cols: &[(Oid, i16)]) -> Result
         let slot = slot_index(attnum)?;
         let mut rt = Runtime::default();
         let mut ex = Executor::new(&mut rt, &mut *cx);
-        let mut cursor = HeapCursor::new(table);
-        while let Some((_rowid, row)) = cursor.next(&mut ex, &td, None)? {
-            if is_null_at(&row, slot) {
-                return Err(not_null_error(&td.schema, &td.name, &column));
-            }
-        }
+        each_latest_row(&mut ex, &td, |_, row| match is_null_at(row, slot) {
+            true => Err(not_null_error(&td.schema, &td.name, &column)),
+            false => Ok(()),
+        })?;
     }
     Ok(())
 }
@@ -703,17 +749,16 @@ fn validate_domain_check(cx: &mut ExecContext, cols: &[(Oid, i16)], value_type: 
         let slot = slot_index(attnum)?;
         let mut rt = Runtime::default();
         let mut ex = Executor::new(&mut rt, &mut *cx);
-        let mut cursor = HeapCursor::new(table);
-        while let Some((_rowid, row)) = cursor.next(&mut ex, &td, None)? {
-            if is_null_at(&row, slot) {
-                continue;
+        each_latest_row(&mut ex, &td, |ex, row| {
+            if is_null_at(row, slot) {
+                return Ok(());
             }
             let value = row[slot].clone();
-            let verdict = eval::eval(&mut ex, &check, &[value])?;
-            if matches!(verdict, Datum::Bool(false)) {
-                return Err(domain_check_error(&td.schema, &td.name, &column));
+            match eval::eval(ex, &check, &[value])? {
+                Datum::Bool(false) => Err(domain_check_error(&td.schema, &td.name, &column)),
+                _ => Ok(()),
             }
-        }
+        })?;
     }
     Ok(())
 }

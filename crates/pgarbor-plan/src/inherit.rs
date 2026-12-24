@@ -18,7 +18,8 @@ use pgarbor_catalog::model::constraint::ConstraintKind;
 use pgarbor_catalog::model::Relation;
 use pgarbor_catalog::CatalogSnapshot;
 use pgarbor_common::{Oid, PgError, Result};
-use pgarbor_sql::ir::{BoolOp, BoundExpr, ExprKind, RowExpr};
+use pgarbor_sql::ir::{BoolOp, BoundExpr, ExprKind, NullTest, RowExpr};
+use pgarbor_catalog::model::relation::GeneratedKind;
 use pgarbor_types::catalog_data::Volatility;
 use pgarbor_types::{Datum, TypeId};
 
@@ -254,7 +255,16 @@ fn note_tree(st: &mut PlannerState, snap: &CatalogSnapshot, table: Oid) -> Resul
 /// Whether the CHECK and NOT NULL constraints of a member say that it has no row for the query (PG
 /// `relation_excluded_by_constraints`).
 fn contradicts_constraints(st: &mut PlannerState, rel: &Relation, member: &Member) -> Result<bool> {
-    if st.ctx.options.constraint_exclusion == ConstraintExclusion::Off || member.quals.is_empty() {
+    if st.ctx.options.constraint_exclusion == ConstraintExclusion::Off {
+        return Ok(false);
+    }
+    excluded(st, rel, member.rt, &member.quals, false)
+}
+
+/// Whether `quals` on `rel` as range entry `rt` contradict each other or its constraints. With `bound`, the bound of a
+/// partition is one of them: PG looks at it for a partition the query names, not for one it reaches through its parent.
+pub(crate) fn excluded(st: &mut PlannerState, rel: &Relation, rt: u32, quals: &[BoundExpr], bound: bool) -> Result<bool> {
+    if quals.is_empty() {
         return Ok(false);
     }
     // A condition that may have another result when it is evaluated proves nothing.
@@ -267,7 +277,7 @@ fn contradicts_constraints(st: &mut PlannerState, rel: &Relation, member: &Membe
             _ => false,
         })
     };
-    let asked: Vec<BoundExpr> = member.quals.iter().filter(fixed).cloned().collect();
+    let asked: Vec<BoundExpr> = quals.iter().filter(fixed).cloned().collect();
     let env = st.ctx.env;
     if proof::refuted(env, &asked, &asked, true) {
         return Ok(true);
@@ -276,10 +286,40 @@ fn contradicts_constraints(st: &mut PlannerState, rel: &Relation, member: &Membe
     let checks = snap.constraints_of(rel.oid).into_iter().filter(|c| c.kind == ConstraintKind::Check && c.validated && c.enforced);
     let mut known = Vec::new();
     for check in checks.filter_map(|c| c.check.as_ref()) {
-        known.extend(key_expr(st, check, rel.oid, member.rt)?.map(split_conjuncts).unwrap_or_default());
+        known.extend(key_expr(st, check, rel.oid, rt)?.map(split_conjuncts).unwrap_or_default());
+    }
+    if bound && rel.partition_of.is_some() {
+        known.extend(prune::partition_qual(st, rel, rt)?);
+    }
+    // A constraint names a VIRTUAL column, where the conditions of the query have its expression.
+    let mut generated = Vec::new();
+    for column in rel.columns.iter().filter(|c| !c.dropped && c.generated == Some(GeneratedKind::Virtual)) {
+        let Some(generation) = &column.default else { continue };
+        let Some(expr) = key_expr(st, &generation.expr, rel.oid, rt)? else { continue };
+        generated.push((column.attnum, column.not_null, expr));
+    }
+    if !generated.is_empty() {
+        for check in &mut known {
+            let named = std::mem::replace(check, BoundExpr::bool_const(true));
+            *check = named.transform(&mut |e: BoundExpr| -> Result<BoundExpr> {
+                if let ExprKind::Column(c) = &e.kind {
+                    if c.levels_up == 0 && c.rt_index == rt {
+                        if let Some((.., expr)) = generated.iter().find(|(attnum, ..)| *attnum == c.attnum) {
+                            return Ok(expr.clone());
+                        }
+                    }
+                }
+                Ok(e)
+            })?;
+        }
+    }
+    // NOT NULL of a VIRTUAL column says so of its expression. Plain columns are decided by their null tests.
+    for (_, _, arg) in generated.into_iter().filter(|(_, not_null, _)| *not_null) {
+        let test = NullTest { arg, is_null: false, row_semantics: false };
+        known.push(BoundExpr::new(ExprKind::NullTest(Box::new(test)), TypeId::BOOL));
     }
     known.retain(|q| fixed(&q));
-    Ok(proof::refuted(env, &known, &member.quals, false))
+    Ok(proof::refuted(env, &known, quals, false))
 }
 
 /// The scan of one member for `scan` of the table the query names.
@@ -297,7 +337,7 @@ pub(crate) fn member_scan(st: &PlannerState, scan: &LogicalScan, parent: &TableR
         ncols: rel.columns.len() as u32,
         col_types: rel.columns.iter().map(|c| if c.dropped { TypeId::of(0) } else { c.type_id }).collect(),
     };
-    Ok(LogicalScan {
+    let mut member_scan = LogicalScan {
         rt_index: member.rt,
         source: match &scan.source {
             ScanSource::Sample { sample, .. } => ScanSource::Sample { table, sample: sample.clone() },
@@ -308,7 +348,12 @@ pub(crate) fn member_scan(st: &PlannerState, scan: &LogicalScan, parent: &TableR
         system: scan.system.clone(),
         policies: member.policies.clone(),
         reads: scan.reads.as_ref().map(|reads| member_reads(reads, &member.columns)).transpose()?,
-    })
+    };
+    // A null test that the NOT NULL constraints of this member decide (PG `apply_child_basequals`).
+    let mut quals = std::mem::take(&mut member_scan.quals);
+    crate::planner::drop_null_tests(st, &member_scan, &mut quals);
+    member_scan.quals = quals;
+    Ok(member_scan)
 }
 
 /// The members that the scan `scan` of the tree of `parent` reads.

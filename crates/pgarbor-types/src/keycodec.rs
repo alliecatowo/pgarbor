@@ -126,6 +126,21 @@ pub fn refuse_indeterminate_hash(cols: &[KeyColumn], values: &[Datum]) -> Result
     }
 }
 
+/// The type whose keys stand for the values of both `a` and `b`, where their `=` across the two types holds exactly
+/// when those keys are equal.
+pub fn common_hash_type(a: TypeId, b: TypeId) -> Option<TypeId> {
+    let among = |types: &[u32]| types.contains(&a.oid) && types.contains(&b.oid);
+    if among(&[oids::INT2, oids::INT4, oids::INT8]) {
+        Some(TypeId::INT8)
+    } else if among(&[oids::FLOAT4, oids::FLOAT8]) {
+        Some(TypeId::of(oids::FLOAT8))
+    } else if among(&[oids::NAME, oids::TEXT]) {
+        Some(TypeId::of(oids::TEXT))
+    } else {
+        None
+    }
+}
+
 /// Convenience: encode into a new vector.
 pub fn encode_key_vec(env: &dyn TypeEnv, cols: &[KeyColumn], values: &[Datum]) -> Result<Vec<u8>> {
     let mut out = Vec::new();

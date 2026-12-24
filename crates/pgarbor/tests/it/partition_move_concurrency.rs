@@ -124,7 +124,9 @@ fn a_changed_row_of_an_inheritance_tree_is_tested_again() {
 fn truncate_in_an_exception_block_waits_for_other_ddl() {
     let db = Database::in_memory().unwrap();
     let mut s = session(&db, "main");
+    // The index entries are forgotten in the catalog, so this TRUNCATE has to wait for its lock.
     execute(&mut s, "CREATE TABLE t(a int)");
+    execute(&mut s, "CREATE INDEX ON t (a)");
     execute(&mut s, "INSERT INTO t VALUES (1), (2)");
     execute(
         &mut s,
@@ -139,6 +141,24 @@ fn truncate_in_an_exception_block_waits_for_other_ddl() {
         execute(&mut s, "COMMIT");
     });
     assert_eq!(shown[2..4], ["truncated", "0"]);
+}
+
+/// A table with no index and no recorded size is truncated beside another transaction's schema change, as
+/// in PostgreSQL.
+#[test]
+fn truncate_of_a_plain_table_does_not_wait_for_other_ddl() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t(a int)");
+    execute(&mut s, "INSERT INTO t VALUES (1), (2)");
+    execute(&mut s, "BEGIN");
+    execute(&mut s, "CREATE VIEW other AS SELECT 1 AS a");
+    let mut beside = session(&db, "main");
+    execute(&mut beside, "SET statement_timeout = '30s'");
+    execute(&mut beside, "TRUNCATE t");
+    assert_eq!(seen(&mut beside, "SELECT count(*) FROM t"), "0");
+    execute(&mut s, "COMMIT");
+    assert_eq!(seen(&mut s, "SELECT count(*) FROM t, other"), "0");
 }
 
 /// A function that changes the catalog after another session did, in one statement of a longer transaction:

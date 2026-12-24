@@ -550,3 +550,69 @@ fn a_statement_that_has_written_the_catalog_sees_a_truncation() {
     run_across_a_change(&db, &mut a, "TRUNCATE x", statement);
     assert_eq!(seen(&mut a, "SELECT count(*) FROM o"), "0");
 }
+
+/// An attempt given up inside a statement forgets only what it did itself. The restart the statement made
+/// before it stays known, so what is drawn from that sequence is drawn anew when the statement starts again.
+#[test]
+fn a_restarted_sequence_stays_known_when_a_statement_within_is_given_up() {
+    let db = Database::in_memory().expect("create");
+    let mut a = session(&db, "main");
+    for sql in [
+        "CREATE SEQUENCE r",
+        "CREATE TABLE first (i int)",
+        "CREATE TABLE second (i int)",
+        "CREATE TABLE late (i int)",
+        "CREATE TABLE log (i int)",
+        "CREATE TABLE which (name text)",
+        "CREATE TABLE noise (i int)",
+        "CREATE TABLE drawn (v bigint)",
+        "INSERT INTO which VALUES ('first')",
+    ] {
+        execute(&mut a, sql);
+    }
+    // The block restarts `r`, reads the table `which` names, draws, runs a statement that writes a row and only
+    // then reads `late`, and draws again.
+    let block = "DO $$DECLARE n bigint; BEGIN
+        ALTER SEQUENCE r RESTART WITH 100;
+        EXECUTE 'SELECT count(*) FROM ' || (SELECT name FROM which) INTO n;
+        INSERT INTO drawn VALUES (nextval('r'));
+        WITH w AS (INSERT INTO log VALUES (1) RETURNING i)
+        INSERT INTO noise SELECT length(query_to_xml('SELECT * FROM late', true, true, '')::text) FROM w;
+        INSERT INTO drawn VALUES (nextval('r'));
+        END$$";
+
+    let done = AtomicBool::new(false);
+    let (locked, ready) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let (db, done) = (&db, &done);
+        scope.spawn(move || {
+            // Each holds what one wait of the block is for and commits a change, so the waiter starts again:
+            // the statement in the block, then the whole block, then the statement in the block once more.
+            let held = [
+                ("first", "INSERT INTO noise VALUES (1)"),
+                ("late", "UPDATE which SET name = 'second'"),
+                ("second", "INSERT INTO noise VALUES (2)"),
+            ];
+            let mut holders = held.map(|(table, change)| {
+                let mut b = session(db, "main");
+                execute(&mut b, "BEGIN");
+                execute(&mut b, &format!("LOCK TABLE {table}"));
+                execute(&mut b, change);
+                (table, b)
+            });
+            locked.send(()).expect("statement");
+            let mut watcher = session(db, "main");
+            let waited = holders.each_mut().map(|(table, b)| {
+                let waited = waits_for(&mut watcher, done, &format!("relation = '{table}'::regclass"));
+                execute(b, "COMMIT");
+                waited
+            });
+            assert_eq!(waited, [true; 3], "the block does not wait where it should");
+        });
+        ready.recv().expect("locks");
+        let outcome = a.simple_query(block);
+        done.store(true, Ordering::Relaxed);
+        outcome.expect("block");
+    });
+    assert_eq!(seen(&mut a, "SELECT string_agg(v::text, ',' ORDER BY v) FROM drawn"), "100,101");
+}

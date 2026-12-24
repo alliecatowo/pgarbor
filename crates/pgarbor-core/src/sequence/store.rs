@@ -380,9 +380,19 @@ impl Txn {
     }
 }
 
+/// Whether the state of `relid` is one that the statement's attempt wrote and still sees: abandoning the attempt
+/// discards it, so what is drawn from it is not remembered.
+fn discarded_with_attempt(txn: &Txn, relid: RelId) -> Result<bool> {
+    Ok(txn.sequence_rewritten(relid) && overlay_state(txn, relid)?.is_some())
+}
+
 /// `nextval(regclass)`.
 pub fn nextval(txn: &mut Txn, relid: RelId, params: &SequenceParams) -> Result<i64> {
-    let repeated = txn.repeat_sequence_call(relid, |c| matches!(c, SequenceCall::Next(_)));
+    let discarded = discarded_with_attempt(txn, relid)?;
+    let repeated = match discarded {
+        true => None,
+        false => txn.repeat_sequence_call(relid, |c| matches!(c, SequenceCall::Next(_))),
+    };
     if let Some(SequenceCall::Next(value)) = repeated {
         let skey = (txn.database, relid);
         let mut s = lock_session(txn);
@@ -391,7 +401,9 @@ pub fn nextval(txn: &mut Txn, relid: RelId, params: &SequenceParams) -> Result<i
         return Ok(value);
     }
     let value = advance(txn, relid, params)?;
-    txn.record_sequence_call(relid, SequenceCall::Next(value));
+    if !discarded {
+        txn.record_sequence_call(relid, SequenceCall::Next(value));
+    }
     Ok(value)
 }
 
@@ -468,7 +480,8 @@ pub fn setval(txn: &mut Txn, relid: RelId, params: &SequenceParams, value: i64, 
 
     let call = SequenceCall::Set { value, is_called };
     // An abandoned attempt that set it has moved it on since: that is not set back.
-    let repeated = txn.repeat_sequence_call(relid, |c| c == call).is_some();
+    let discarded = discarded_with_attempt(txn, relid)?;
+    let repeated = !discarded && txn.repeat_sequence_call(relid, |c| c == call).is_some();
     if !repeated && detached_state(txn, relid)?.is_some() {
         keep_detached(txn, relid, new_state);
     } else if repeated {
@@ -486,7 +499,7 @@ pub fn setval(txn: &mut Txn, relid: RelId, params: &SequenceParams, value: i64, 
         entries.insert(ckey, SeqEntry { state: new_state });
     }
 
-    if !repeated {
+    if !repeated && !discarded {
         txn.record_sequence_call(relid, call);
     }
     let mut guard = lock_session(txn);
@@ -537,13 +550,16 @@ pub fn read_state(txn: &Txn, relid: RelId) -> Result<SequenceState> {
 /// CREATE SEQUENCE: transactional initial state (module docs).
 pub fn create(txn: &mut Txn, relid: RelId, params: &SequenceParams) -> Result<()> {
     let bytes = SequenceState::initial(params.start).encode()?;
-    txn.kv("CREATE SEQUENCE").put(&seq_key(relid), &bytes)
+    txn.kv("CREATE SEQUENCE").put(&seq_key(relid), &bytes)?;
+    txn.note_sequence_rewritten(relid);
+    Ok(())
 }
 
 /// ALTER SEQUENCE ... RESTART [WITH v]: transactional (module docs).
 pub fn restart(txn: &mut Txn, relid: RelId, value: i64) -> Result<()> {
     let bytes = SequenceState::initial(value).encode()?;
     txn.kv("ALTER SEQUENCE").put(&seq_key(relid), &bytes)?;
+    txn.note_sequence_rewritten(relid);
     // PG forgets this session's unused cached numbers on RESTART.
     let skey = (txn.database, relid);
     lock_session(txn).cached.remove(&skey);

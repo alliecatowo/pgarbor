@@ -20,8 +20,8 @@ use crate::result::ExecResult;
 use crate::spi;
 
 pub fn exec_ext(cx: &mut ExecContext, stmt: &ExtDdl) -> Result<ExecResult> {
+    crate::rel_locks::lock_ext_tables(cx, stmt)?;
     let tag = stmt.tag();
-    cx.txn.check_writable(tag)?;
     if let ExtDdl::AlterExtensionSchema { name, schema } = stmt {
         let env = cx.se.env.clone();
         let snap = env.snapshot();
@@ -36,20 +36,6 @@ pub fn exec_ext(cx: &mut ExecContext, stmt: &ExtDdl) -> Result<ExecResult> {
                 }
             }
         }
-    }
-    // Statistics objects change under SHARE UPDATE EXCLUSIVE on their table.
-    let env = cx.se.env.clone();
-    let tables: Vec<_> = match stmt {
-        ExtDdl::CreateStatistics(spec) => vec![spec.relation],
-        ExtDdl::DropStatistics { names, .. } => names
-            .iter()
-            .filter_map(|name| env.lookup_statistic(name).ok().flatten())
-            .filter_map(|oid| env.snapshot().statistic_ext(oid).map(|s| s.relation))
-            .collect(),
-        _ => Vec::new(),
-    };
-    for table in tables {
-        crate::rel_locks::lock_relation(cx, table, LockMode::ShareUpdateExclusive)?;
     }
     if let ExtDdl::CreateExtension { if_not_exists, name, schema, version, cascade } = stmt {
         create_extension(cx, *if_not_exists, name, schema.as_deref(), version.as_deref(), *cascade)?;
