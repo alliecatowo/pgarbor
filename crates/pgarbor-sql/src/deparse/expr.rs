@@ -777,14 +777,8 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
             out.push_str(if s.use_or { " ANY (" } else { " ALL (" });
             // PG: a bare sub-SELECT here would read back as `op ANY (SELECT ...)`.
             let scalar = matches!(&s.right.kind, ExprKind::SubLink(link) if link.kind == SubLinkKind::Scalar);
-            if scalar && ctx.opts.pretty_paren {
-                out.push('(');
-            }
             operand(ctx, &s.right, Parent::Other, true, out)?;
             if scalar {
-                if ctx.opts.pretty_paren {
-                    out.push(')');
-                }
                 out.push_str("::");
                 out.push_str(&type_display_name(ctx, s.right.ty)?);
             }
