@@ -439,6 +439,37 @@ pub fn composite_fields(cx: &ExecContext, oid: Oid) -> Option<Vec<(String, TypeI
     Some(fields.iter().filter(|f| !f.dropped).map(|f| (f.name.clone(), f.type_id)).collect())
 }
 
+/// A value of a named composite type keeps a place for every dropped attribute of the type, and PL
+/// variables hold the live attributes only. This is the value as a variable of type `oid` holds it.
+pub fn live_attributes(cx: &ExecContext, oid: Oid, value: Datum) -> Datum {
+    match (cx.se.env.composite_fields(oid), value) {
+        (Some(fields), Datum::Record(values)) if values.len() == fields.len() && fields.iter().any(|f| f.dropped) => {
+            Datum::Record(values.into_iter().zip(fields.iter()).filter(|(_, f)| !f.dropped).map(|(v, _)| v).collect())
+        }
+        (_, value) => value,
+    }
+}
+
+/// The reverse of [`live_attributes`], for a row of composite type `oid` (not a domain).
+pub fn all_attributes(cx: &ExecContext, oid: Oid, value: Datum) -> Datum {
+    match (cx.se.env.composite_fields(oid), value) {
+        (Some(fields), Datum::Record(values))
+            if values.len() != fields.len() && values.len() == fields.iter().filter(|f| !f.dropped).count() =>
+        {
+            let mut live = values.into_iter();
+            let all = fields.iter().map(|f| if f.dropped { Datum::Null } else { live.next().unwrap_or(Datum::Null) });
+            Datum::Record(all.collect())
+        }
+        (_, value) => value,
+    }
+}
+
+/// Which attributes of composite type `oid` are dropped; `None` when none is.
+pub fn dropped_attributes(cx: &ExecContext, oid: Oid) -> Option<Rc<[bool]>> {
+    let fields = cx.se.env.composite_fields(oid)?;
+    fields.iter().any(|f| f.dropped).then(|| fields.iter().map(|f| f.dropped).collect())
+}
+
 /// Coerce `value` of type `from` to `to` with PL assignment rules (assignment cast, else I/O
 /// conversion, then domain constraints).
 pub fn coerce_value(cx: &mut ExecContext, value: Datum, from: TypeId, to: TypeId) -> Result<Datum> {

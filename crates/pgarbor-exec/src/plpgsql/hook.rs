@@ -111,7 +111,7 @@ impl VarHook {
         let refs = self.refs.borrow();
         let extra = self.extra.borrow();
         let params: Vec<_> =
-            self.used_params.borrow().iter().map(|&i| ((VarRef::Var(i), None), (vars[i].ty, vars[i].value.clone()))).collect();
+            self.used_params.borrow().iter().map(|&i| ((VarRef::Var(i), None), (vars[i].ty, vars[i].outer_value()))).collect();
         let mut found: Vec<_> = refs.iter().zip(extra.iter()).chain(params.iter().map(|(r, v)| (r, v))).collect();
         // The binder does not resolve references in text order.
         found.sort_by_key(|((r, pos), _)| match r {
@@ -180,7 +180,7 @@ impl VarHook {
             match &r {
                 VarRef::Var(i) => {
                     let v = &vars[*i];
-                    (v.value.clone(), v.ty)
+                    (v.outer_value(), v.ty)
                 }
                 // A field that kept its literal unknown (`r := row('a')`) is read as text.
                 VarRef::Field(i, f) => match field_of(&vars[*i], f)? {
@@ -315,7 +315,7 @@ impl Interp {
         let mut v = Vec::with_capacity(self.param_slots.len());
         for &i in &self.param_slots {
             t.push(vars[i].ty);
-            v.push(vars[i].value.clone());
+            v.push(vars[i].outer_value());
         }
         (t, v)
     }

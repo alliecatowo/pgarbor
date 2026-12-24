@@ -14,3 +14,30 @@ fn a_volatile_function_without_outer_references_runs_once_beside_a_lateral_one()
     assert_eq!(rows, json!([[1, 11, 1, 1], [1, null, null, 2], [2, 11, 1, 2]]));
     assert_eq!(c.rows("main", "SELECT nextval('s1')"), json!([[2]]));
 }
+
+#[test]
+fn row_types_with_a_dropped_attribute_keep_their_values_in_their_places() {
+    let c = Cli::new();
+    c.init();
+    c.sql("main", "CREATE TABLE u (id text, gone int, enabled bool)");
+    c.sql("main", "CREATE TABLE s (r u)");
+    c.sql("main", "INSERT INTO s VALUES (ROW('a', 9, true))");
+    c.sql("main", "ALTER TABLE u DROP COLUMN gone");
+    c.sql("main", "CREATE FUNCTION f() RETURNS u LANGUAGE plpgsql AS 'declare v u; begin select id, enabled into v from (values (''b'', true)) x(id, enabled); return v; end'");
+    assert_eq!(c.rows("main", "SELECT (f()).enabled, f()"), json!([[true, "(b,t)"]]));
+    c.sql("main", "UPDATE s SET r.id = 'c'");
+    assert_eq!(c.rows("main", "SELECT r, (r).enabled FROM s"), json!([["(c,t)", true]]));
+}
+
+#[test]
+fn a_record_variable_prints_nested_row_values_as_their_types() {
+    let c = Cli::new();
+    c.init();
+    c.sql("main", "CREATE TABLE tl (t1 int, t2 text)");
+    c.sql("main", "CREATE TABLE tt (tail tl)");
+    c.sql("main", "INSERT INTO tt VALUES (ROW(2, NULL))");
+    c.sql("main", "CREATE TABLE seen (v text)");
+    c.sql("main", "DO $$ DECLARE r record; BEGIN SELECT * INTO r FROM tt; ALTER TABLE tl DROP COLUMN t2; INSERT INTO seen VALUES (format('%s', r)); END $$");
+    c.sql("main", "DO $$ DECLARE r record; v text; BEGIN SELECT * INTO r FROM tt; v := r; INSERT INTO seen VALUES (v); END $$");
+    assert_eq!(c.rows("main", "SELECT v FROM seen"), json!([["(\"(2)\")"], ["(\"(2)\")"]]));
+}

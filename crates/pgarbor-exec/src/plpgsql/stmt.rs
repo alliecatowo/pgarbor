@@ -763,7 +763,11 @@ impl Interp {
     pub fn to_text(&self, cx: &ExecContext, v: &Datum, t: TypeId) -> Result<String> {
         let io = cx.se.io_ctx();
         if let (Datum::Record(vals), true) = (v, t.oid == oids::RECORD) {
-            let types: Vec<TypeId> = vals.iter().map(|d| TypeId::of(super::state::datum_type(d))).collect();
+            // A registered row type names the fields' types, nested composites included.
+            let types: Vec<TypeId> = match pgarbor_types::anon_record::field_types(&cx.se.env, t).map(|f| f.to_vec()) {
+                Some(shape) if shape.len() == vals.len() && shape.iter().all(|t| t.oid != oids::UNKNOWN) => shape,
+                _ => vals.iter().map(|d| TypeId::of(super::state::datum_type(d))).collect(),
+            };
             return pgarbor_types::record::output_record(&io, &types, vals);
         }
         pgarbor_types::io::output(&io, t, v)
@@ -780,13 +784,6 @@ impl Interp {
                     (vars[*i].is_record(), vars[*i].rec_fields.clone())
                 };
                 if is_rec || fields.is_some() {
-                    // Single composite column assigned to a row/record target: expand it.
-                    if row.len() == 1 && (types.first().map(|t| t.oid == oids::RECORD || plfunc::composite_fields(cx, t.oid).is_some()).unwrap_or(false)) {
-                        let mut row = row;
-                        let v = row.pop().unwrap_or(Datum::Null);
-                        let ty = types[0];
-                        return self.assign_var(cx, *i, v, ty);
-                    }
                     if is_rec {
                         let rec_fields: Vec<(String, TypeId)> = names.iter().cloned().zip(types.iter().copied()).collect();
                         let ty = anon_record::record_type(&cx.se.env, types.iter().copied())?;
@@ -1094,7 +1091,7 @@ impl Interp {
         // A domain over a composite type takes a row as its base type does, then checks it.
         let base = base_type(&cx.se.env, rt.oid);
         if let Some(fields) = plfunc::composite_fields(cx, base) {
-            let row = match v {
+            let row = match plfunc::live_attributes(cx, t.oid, v) {
                 Datum::Null => Datum::Null,
                 Datum::Record(vals) if (t.oid == rt.oid || t.oid == base) && vals.len() == fields.len() => Datum::Record(vals),
                 Datum::Record(vals) => {
@@ -1103,7 +1100,7 @@ impl Interp {
                 }
                 _ => return Err(PgError::new(SqlState::DATATYPE_MISMATCH, "cannot return non-composite value from function returning composite type")),
             };
-            return plfunc::check_domain(cx, row, rt);
+            return plfunc::check_domain(cx, plfunc::all_attributes(cx, base, row), rt);
         }
         if rt.oid == oids::RECORD {
             if let (Some(desc), Datum::Record(vals)) = (&self.record_desc, &v) {
@@ -1147,7 +1144,7 @@ impl Interp {
                             return Err(mismatch(column_mismatch(cx, *st, *ft, name, k + 1)?));
                         }
                     }
-                    let record = Datum::Record(row);
+                    let record = plfunc::all_attributes(cx, base, Datum::Record(row));
                     let record = plfunc::check_domain(cx, record, rt)?;
                     self.ret_rows.push(record);
                 }
