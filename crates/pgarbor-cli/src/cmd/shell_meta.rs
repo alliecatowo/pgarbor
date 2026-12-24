@@ -84,6 +84,9 @@ pub fn run_meta(
     }
     let (command, plus, arg) = crate::meta::parse(line);
     let arg = arg.trim();
+    // The `S` modifier (system objects too) follows the kind letters: `\dtS`, `\dS`.
+    let system = command.len() >= 2 && command.len() <= 3 && command.starts_with('d') && command.ends_with('S');
+    let command = if system { command[..command.len() - 1].to_owned() } else { command };
     if matches!(command.as_str(), "if" | "elif" | "else" | "endif") {
         conditional(ctx, settings, &command, &interpolate(arg, &settings.variables));
         return Ok(MetaOutcome::Continue);
@@ -92,7 +95,10 @@ pub fn run_meta(
         return Ok(MetaOutcome::Continue);
     }
     // The `+` modifier (extra columns) is only implemented for `\du` and `\dg`; elsewhere it is refused.
-    if plus && !matches!(command.as_str(), "du" | "dg") {
+    if system && (!matches!(command.as_str(), "dt" | "dv" | "di" | "ds" | "dm" | "d") || (command == "d" && !arg.is_empty())) {
+        return Err(CliError::from(pgarbor_common::PgError::unimplemented("CLI-09", "the S modifier on this command")));
+    }
+    if plus && !matches!(command.as_str(), "du" | "dg" | "d" | "dt" | "dv" | "di" | "ds" | "dm" | "dn" | "dy") {
         return Err(CliError::from(pgarbor_common::PgError::unimplemented("CLI-09", &format!("\\{command}+"))));
     }
     match command.as_str() {
@@ -138,7 +144,7 @@ pub fn run_meta(
             redirect_output(ctx, arg);
             Ok(MetaOutcome::Continue)
         }
-        "du" | "dg" | "dx" | "dT" | "dD" | "dm" | "dE" | "df" => {
+        "du" | "dg" | "dx" | "dT" | "dD" | "dm" | "dE" | "df" | "dp" | "z" | "ddp" | "dy" => {
             use crate::cmd::shell_describe::{run_listing, Listing};
             let listing = match command.as_str() {
                 "du" | "dg" => Listing::Roles,
@@ -146,10 +152,13 @@ pub fn run_meta(
                 "dT" => Listing::Types,
                 "dD" => Listing::Domains,
                 "dm" => Listing::MaterializedViews,
+                "dp" | "z" => Listing::Privileges,
+                "ddp" => Listing::DefaultPrivileges,
+                "dy" => Listing::EventTriggers,
                 "dE" => Listing::ForeignTables,
                 _ => Listing::Functions,
             };
-            run_listing(ctx, session, settings, listing, plus, arg)?;
+            run_listing(ctx, session, settings, listing, plus, system, arg)?;
             Ok(MetaOutcome::Continue)
         }
         "sf" | "sv" => {
@@ -194,7 +203,7 @@ pub fn run_meta(
         "l" | "dn" | "dt" | "di" | "dv" | "ds" | "d" => {
             use crate::cmd::shell_describe::{describe_relation, run_listing, Listing};
             if command == "d" && !arg.is_empty() {
-                describe_relation(ctx, session, arg)?;
+                describe_relation(ctx, session, arg, plus)?;
                 return Ok(MetaOutcome::Continue);
             }
             let listing = match command.as_str() {
@@ -206,7 +215,7 @@ pub fn run_meta(
                 "ds" => Listing::Sequences,
                 _ => Listing::Relations,
             };
-            run_listing(ctx, session, settings, listing, plus, arg)?;
+            run_listing(ctx, session, settings, listing, plus, system, arg)?;
             Ok(MetaOutcome::Continue)
         }
         "e" | "ef" | "save" | "run" | "saved" | "watch" | "export" => {
@@ -738,6 +747,9 @@ mod tests {
             "\\dv",
             "\\du",
             "\\dx",
+            "\\dp",
+            "\\ddp",
+            "\\dy",
             "\\echo",
             "\\h",
             "\\i",

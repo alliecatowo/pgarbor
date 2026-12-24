@@ -9,6 +9,7 @@ use pgarbor::{Session, StatementResult};
 use pgarbor_common::PgError;
 
 use crate::cmd::shell_meta::{pattern_to_regex, sql_literal, ShellSettings};
+use crate::cmd::shell_describe_verbose;
 use crate::ctx::{CliError, Ctx};
 use crate::render;
 use crate::table::Table;
@@ -16,6 +17,9 @@ use crate::table::Table;
 /// One of the `\d` listings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Listing {
+    EventTriggers,
+    Privileges,
+    DefaultPrivileges,
     Roles,
     Extensions,
     Types,
@@ -42,19 +46,30 @@ pub enum Definition {
 
 /// Builds the SQL of a listing. `plus` is the `+` modifier (roles also show system roles).
 pub fn listing_sql(listing: Listing, plus: bool, pattern: &str) -> String {
+    listing_sql_with(listing, plus, false, pattern)
+}
+
+/// `listing_sql` with the `S` modifier: `system` also lists the system catalogs (relation listings only).
+pub fn listing_sql_with(listing: Listing, plus: bool, system: bool, pattern: &str) -> String {
     match listing {
-        Listing::Tables => relations_sql("'r', 'p'", false, pattern),
-        Listing::Indexes => relations_sql("'i', 'I'", true, pattern),
-        Listing::Views => relations_sql("'v'", false, pattern),
-        Listing::Sequences => relations_sql("'S'", false, pattern),
-        Listing::Relations => relations_sql("'r', 'p', 'v', 'm', 'S', 'f'", false, pattern),
+        Listing::Tables => relations_sql("'r', 'p'", false, pattern, plus, system),
+        Listing::Indexes => relations_sql("'i', 'I'", true, pattern, plus, system),
+        Listing::Views => relations_sql("'v'", false, pattern, plus, system),
+        Listing::Sequences => relations_sql("'S'", false, pattern, plus, system),
+        Listing::Relations => relations_sql("'r', 'p', 'v', 'm', 'S', 'f'", false, pattern, plus, system),
         Listing::Schemas => {
             let filter = if pattern.is_empty() {
                 "nspname !~ '^pg_' AND nspname <> 'information_schema'".to_string()
             } else {
                 format!("nspname ~ {}", sql_literal(&pattern_to_regex(pattern)))
             };
-            format!("SELECT nspname AS \"Name\", pg_catalog.pg_get_userbyid(nspowner) AS \"Owner\" FROM pg_catalog.pg_namespace WHERE {filter} ORDER BY 1")
+            // `+` adds the access privileges (one line per grant, as psql's printACLColumn) and the comment.
+            let extra = if plus {
+                ", CASE WHEN pg_catalog.array_length(nspacl, 1) = 0 THEN '(none)' ELSE pg_catalog.array_to_string(nspacl, E'\\n') END AS \"Access privileges\", pg_catalog.obj_description(oid, 'pg_namespace') AS \"Description\""
+            } else {
+                ""
+            };
+            format!("SELECT nspname AS \"Name\", pg_catalog.pg_get_userbyid(nspowner) AS \"Owner\"{extra} FROM pg_catalog.pg_namespace WHERE {filter} ORDER BY 1")
         }
         Listing::Databases => {
             let filter = if pattern.is_empty() { String::new() } else { format!("WHERE d.datname ~ {}", sql_literal(&pattern_to_regex(pattern))) };
@@ -126,9 +141,13 @@ pub fn listing_sql(listing: Listing, plus: bool, pattern: &str) -> String {
                  WHERE t.typtype = 'd' {filter} ORDER BY 1, 2"
             )
         }
-        Listing::MaterializedViews | Listing::ForeignTables => {
-            let kind = if listing == Listing::MaterializedViews { 'm' } else { 'f' };
-            let type_name = if listing == Listing::MaterializedViews { "materialized view" } else { "foreign table" };
+        Listing::MaterializedViews => relations_sql("'m'", false, pattern, plus, system),
+        Listing::Privileges => privileges_sql(pattern, system),
+        Listing::EventTriggers => event_triggers_sql(pattern, plus),
+        Listing::DefaultPrivileges => default_privileges_sql(pattern),
+        Listing::ForeignTables => {
+            let kind = 'f';
+            let type_name = "foreign table";
             let filter = name_clause(pattern, "n.nspname", "c.relname", "pg_catalog.pg_table_is_visible(c.oid)");
             format!(
                 "SELECT n.nspname AS \"Schema\", c.relname AS \"Name\", '{type_name}'::text AS \"Type\", \
@@ -167,14 +186,17 @@ pub fn listing_title(listing: Listing) -> &'static str {
         Listing::Relations => "List of relations",
         Listing::Schemas => "List of schemas",
         Listing::Databases => "List of databases",
+        Listing::Privileges => "Access privileges",
+        Listing::EventTriggers => "List of event triggers",
+        Listing::DefaultPrivileges => "Default access privileges",
     }
 }
 
 /// Runs a listing and prints it as psql does: a title centred over the table, then the table.
 /// Roles have no row count; the other listings end with `(N rows)`. An empty materialized view or
 /// foreign table list prints psql's "Did not find" message instead of a table.
-pub fn run_listing(ctx: &mut Ctx, session: &mut Session, settings: &ShellSettings, listing: Listing, plus: bool, pattern: &str) -> Result<(), CliError> {
-    let sql = listing_sql(listing, plus, pattern);
+pub fn run_listing(ctx: &mut Ctx, session: &mut Session, settings: &ShellSettings, listing: Listing, plus: bool, system: bool, pattern: &str) -> Result<(), CliError> {
+    let sql = listing_sql_with(listing, plus, system, pattern);
     let output = session.simple_query_raw(&sql);
     if let Some(error) = output.error {
         return render::print_error(ctx, &sql, &error);
@@ -248,7 +270,7 @@ fn fetch(ctx: &mut Ctx, session: &mut Session, sql: &str) -> Result<Option<Table
     Ok(Some(Table { headers: Vec::new(), rows: Vec::new(), right_align: Vec::new() }))
 }
 
-fn cell(row: &[Option<String>], index: usize) -> String {
+pub(crate) fn cell(row: &[Option<String>], index: usize) -> String {
     row.get(index).and_then(|value| value.clone()).unwrap_or_default()
 }
 
@@ -258,10 +280,10 @@ fn quoted(name: &str) -> String {
 
 /// `\d NAME` (psql's `describeOneTableDetails`): a title, the columns and the footer sections of a
 /// table, view, index or sequence. Verbose `\d+` is not supported yet and says so.
-pub fn describe_relation(ctx: &mut Ctx, session: &mut Session, name: &str) -> Result<(), CliError> {
+pub fn describe_relation(ctx: &mut Ctx, session: &mut Session, name: &str, plus: bool) -> Result<(), CliError> {
     let lookup = format!(
         "SELECT c.oid::text, n.nspname, c.relname, c.relkind::text, c.relpersistence::text, c.relispartition::text, \
-         c.relrowsecurity::text, c.relforcerowsecurity::text FROM pg_catalog.pg_class c \
+         c.relrowsecurity::text, c.relforcerowsecurity::text, c.relreplident::text FROM pg_catalog.pg_class c \
          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = pg_catalog.to_regclass({})::oid",
         sql_literal(name)
     );
@@ -272,11 +294,20 @@ pub fn describe_relation(ctx: &mut Ctx, session: &mut Session, name: &str) -> Re
     };
     let relation = Relation {
         oid: cell(row, 0),
+        schema: cell(row, 1),
         kind: cell(row, 3),
         partition: cell(row, 5) == "true",
         row_security: cell(row, 6) == "true",
         forced: cell(row, 7) == "true",
+        replident: cell(row, 8),
     };
+    if plus {
+        // Verbose output of these is not written yet (partition bounds, child lists, index columns).
+        let children = partition_count(ctx, session, &relation.oid)?;
+        if !shell_describe_verbose::supported_kind(&relation.kind) || relation.partition || children > 0 {
+            return Err(shell_describe_verbose::unimplemented("\\d+ of this relation kind"));
+        }
+    }
     let unlogged = cell(row, 4) == "u";
     let word = match relation.kind.as_str() {
         "r" if unlogged => "Unlogged table",
@@ -295,6 +326,7 @@ pub fn describe_relation(ctx: &mut Ctx, session: &mut Session, name: &str) -> Re
     };
     let title = format!("{word} {}", quoted(&format!("{}.{}", cell(row, 1), cell(row, 2))));
     let oid = relation.oid.as_str();
+    let extra = if plus { shell_describe_verbose::verbose_columns(&relation.kind) } else { String::new() };
     let columns = match relation.kind.as_str() {
         "S" => format!(
             "SELECT pg_catalog.format_type(seqtypid, NULL) AS \"Type\", seqstart AS \"Start\", seqmin AS \"Minimum\", \
@@ -304,7 +336,7 @@ pub fn describe_relation(ctx: &mut Ctx, session: &mut Session, name: &str) -> Re
         "i" | "I" => format!(
             "SELECT a.attname AS \"Column\", pg_catalog.format_type(a.atttypid, a.atttypmod) AS \"Type\", \
              CASE WHEN a.attnum <= i.indnkeyatts THEN 'yes' ELSE 'no' END AS \"Key?\", \
-             pg_catalog.pg_get_indexdef(a.attrelid, a.attnum, true) AS \"Definition\" \
+             pg_catalog.pg_get_indexdef(a.attrelid, a.attnum, true) AS \"Definition\"{extra} \
              FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_index i ON i.indexrelid = a.attrelid \
              WHERE a.attrelid = {oid}::oid AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum"
         ),
@@ -316,7 +348,7 @@ pub fn describe_relation(ctx: &mut Ctx, session: &mut Session, name: &str) -> Re
                   WHEN a.attidentity = 'd' THEN 'generated by default as identity' \
                   WHEN a.attgenerated = 's' THEN 'generated always as (' || pg_catalog.pg_get_expr(d.adbin, d.adrelid, true) || ') stored' \
                   WHEN a.attgenerated = 'v' THEN 'generated always as (' || pg_catalog.pg_get_expr(d.adbin, d.adrelid, true) || ')' \
-                  ELSE pg_catalog.pg_get_expr(d.adbin, d.adrelid, true) END AS \"Default\" \
+                  ELSE pg_catalog.pg_get_expr(d.adbin, d.adrelid, true) END AS \"Default\"{extra} \
              FROM pg_catalog.pg_attribute a \
              JOIN pg_catalog.pg_type t ON t.oid = a.atttypid \
              LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
@@ -328,27 +360,35 @@ pub fn describe_relation(ctx: &mut Ctx, session: &mut Session, name: &str) -> Re
     let text = crate::table::render_aligned(&table, false)?;
     print_titled(ctx, &title, &text);
     match relation.kind.as_str() {
-        "i" | "I" => describe_index(ctx, session, &relation)?,
+        "i" | "I" => describe_index(ctx, session, &relation, plus)?,
         "S" => describe_sequence(ctx, session, oid)?,
         // psql shows a view's definition only with `+`.
-        "v" | "c" => describe_triggers(ctx, session, oid)?,
-        _ => describe_sections(ctx, session, &relation)?,
+        "c" => describe_triggers(ctx, session, oid)?,
+        "v" => {
+            if plus {
+                shell_describe_verbose::footers_before_triggers(ctx, session, &relation)?;
+            }
+            describe_triggers(ctx, session, oid)?
+        }
+        _ => describe_sections(ctx, session, &relation, plus)?,
     }
     ctx.out_line("");
     Ok(())
 }
 
 /// What the footers of `\d` depend on.
-struct Relation {
-    oid: String,
-    kind: String,
+pub(crate) struct Relation {
+    pub(crate) oid: String,
+    pub(crate) schema: String,
+    pub(crate) replident: String,
+    pub(crate) kind: String,
     partition: bool,
     row_security: bool,
     forced: bool,
 }
 
 /// Runs a footer query and gives its rows; a failed query has printed its error and gives none.
-fn rows(ctx: &mut Ctx, session: &mut Session, sql: &str) -> Result<Vec<Vec<Option<String>>>, CliError> {
+pub(crate) fn rows(ctx: &mut Ctx, session: &mut Session, sql: &str) -> Result<Vec<Vec<Option<String>>>, CliError> {
     Ok(fetch(ctx, session, sql)?.map(|table| table.rows).unwrap_or_default())
 }
 
@@ -358,7 +398,7 @@ fn partition_count(ctx: &mut Ctx, session: &mut Session, oid: &str) -> Result<us
     Ok(rows(ctx, session, &sql)?.len())
 }
 
-fn describe_index(ctx: &mut Ctx, session: &mut Session, relation: &Relation) -> Result<(), CliError> {
+fn describe_index(ctx: &mut Ctx, session: &mut Session, relation: &Relation, plus: bool) -> Result<(), CliError> {
     let oid = &relation.oid;
     if relation.partition {
         let sql = format!("SELECT inhparent::pg_catalog.regclass::text FROM pg_catalog.pg_inherits WHERE inhrelid = {oid}::oid");
@@ -399,6 +439,9 @@ fn describe_index(ctx: &mut Ctx, session: &mut Session, relation: &Relation) -> 
             _ => format!("Number of partitions: {count} (Use \\d+ to list them.)"),
         });
     }
+    if plus {
+        shell_describe_verbose::options_footer(ctx, session, oid)?;
+    }
     Ok(())
 }
 
@@ -419,7 +462,7 @@ fn describe_sequence(ctx: &mut Ctx, session: &mut Session, oid: &str) -> Result<
 }
 
 /// The footer sections of a table description in psql's order, each printed only when it has entries.
-fn describe_sections(ctx: &mut Ctx, session: &mut Session, relation: &Relation) -> Result<(), CliError> {
+fn describe_sections(ctx: &mut Ctx, session: &mut Session, relation: &Relation, plus: bool) -> Result<(), CliError> {
     let oid = relation.oid.as_str();
     if relation.partition {
         let sql = format!(
@@ -504,6 +547,9 @@ fn describe_sections(ctx: &mut Ctx, session: &mut Session, relation: &Relation) 
     }
     describe_policies(ctx, session, relation)?;
     describe_statistics(ctx, session, oid)?;
+    if plus {
+        shell_describe_verbose::footers_before_triggers(ctx, session, relation)?;
+    }
     describe_triggers(ctx, session, oid)?;
     if relation.kind == "p" {
         let count = partition_count(ctx, session, oid)?;
@@ -526,6 +572,9 @@ fn describe_sections(ctx: &mut Ctx, session: &mut Session, relation: &Relation) 
         if count > 0 {
             ctx.out_line(&format!("Number of child tables: {count} (Use \\d+ to list them.)"));
         }
+    }
+    if plus {
+        shell_describe_verbose::footers_after_partitions(ctx, session, relation)?;
     }
     Ok(())
 }
@@ -652,19 +701,75 @@ pub fn show_definition(ctx: &mut Ctx, session: &mut Session, definition: Definit
 
 /// `\dt`, `\di`, `\dv`, `\ds` and `\d` (psql `listTables`). Without a pattern the system schemas are
 /// left out.
-fn relations_sql(kinds: &str, indexes: bool, pattern: &str) -> String {
-    let (table, join) = if indexes {
-        (", t.relname AS \"Table\"", "LEFT JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid LEFT JOIN pg_catalog.pg_class t ON t.oid = i.indrelid ")
+fn relations_sql(kinds: &str, indexes: bool, pattern: &str, plus: bool, system: bool) -> String {
+    let (table, mut join) = if indexes {
+        (", t.relname AS \"Table\"", "LEFT JOIN pg_catalog.pg_index i ON i.indexrelid = c.oid LEFT JOIN pg_catalog.pg_class t ON t.oid = i.indrelid ".to_string())
     } else {
-        ("", "")
+        ("", String::new())
     };
+    // The `+` columns of psql's listTables: Persistence, then Access method where tables, indexes or
+    // materialized views are listed, then Size and Description.
+    let mut extra = String::new();
+    if plus {
+        extra.push_str(", CASE c.relpersistence WHEN 'p' THEN 'permanent' WHEN 't' THEN 'temporary' WHEN 'u' THEN 'unlogged' END AS \"Persistence\"");
+        if kinds.contains("'r'") || kinds.contains("'m'") || indexes {
+            join.push_str("LEFT JOIN pg_catalog.pg_am am ON am.oid = c.relam ");
+            extra.push_str(", am.amname AS \"Access method\"");
+        }
+        extra.push_str(", pg_catalog.pg_size_pretty(pg_catalog.pg_table_size(c.oid)) AS \"Size\", pg_catalog.obj_description(c.oid, 'pg_class') AS \"Description\"");
+    }
     format!(
         "SELECT n.nspname AS \"Schema\", c.relname AS \"Name\", CASE c.relkind WHEN 'r' THEN 'table' WHEN 'v' THEN 'view' \
          WHEN 'm' THEN 'materialized view' WHEN 'i' THEN 'index' WHEN 'S' THEN 'sequence' WHEN 't' THEN 'TOAST table' \
          WHEN 'f' THEN 'foreign table' WHEN 'p' THEN 'partitioned table' WHEN 'I' THEN 'partitioned index' END AS \"Type\", \
-         pg_catalog.pg_get_userbyid(c.relowner) AS \"Owner\"{table} FROM pg_catalog.pg_class c \
+         pg_catalog.pg_get_userbyid(c.relowner) AS \"Owner\"{table}{extra} FROM pg_catalog.pg_class c \
          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace {join}WHERE c.relkind IN ({kinds}) {} ORDER BY 1, 2",
+        // `\dtS` without a pattern lists the system schemas too, but still only the visible objects.
+        if system && pattern.is_empty() {
+            "AND pg_catalog.pg_table_is_visible(c.oid)".to_string()
+        } else {
+            name_clause(pattern, "n.nspname", "c.relname", "pg_catalog.pg_table_is_visible(c.oid)")
+        }
+    )
+}
+
+/// `\dy` (psql's `listEventTriggers`): the event triggers by name; `+` adds the description.
+fn event_triggers_sql(pattern: &str, plus: bool) -> String {
+    let filter = if pattern.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE evtname ~ {}", sql_literal(&pattern_to_regex(pattern)))
+    };
+    let description = if plus { ", pg_catalog.obj_description(e.oid, 'pg_event_trigger') AS \"Description\"" } else { "" };
+    format!(
+        r#"SELECT evtname AS "Name", evtevent AS "Event", pg_catalog.pg_get_userbyid(e.evtowner) AS "Owner", CASE evtenabled WHEN 'O' THEN 'enabled' WHEN 'R' THEN 'replica' WHEN 'A' THEN 'always' WHEN 'D' THEN 'disabled' END AS "Enabled", e.evtfoid::pg_catalog.regproc AS "Function", pg_catalog.array_to_string(ARRAY(SELECT x FROM pg_catalog.unnest(evttags) AS t(x)), ', ') AS "Tags"{description} FROM pg_catalog.pg_event_trigger e{filter} ORDER BY 1"#
+    )
+}
+
+/// `\ddp` (psql's `listDefaultACLs`): the default access privileges per owner, schema and object type.
+/// A pattern matches the schema name or the owner name.
+fn default_privileges_sql(pattern: &str) -> String {
+    let filter = if pattern.is_empty() {
+        String::new()
+    } else {
+        let regex = sql_literal(&pattern_to_regex(pattern));
+        format!(" WHERE (n.nspname ~ {regex} OR pg_catalog.pg_get_userbyid(d.defaclrole) ~ {regex})")
+    };
+    format!(
+        r#"SELECT pg_catalog.pg_get_userbyid(d.defaclrole) AS "Owner", n.nspname AS "Schema", CASE d.defaclobjtype WHEN 'r' THEN 'table' WHEN 'S' THEN 'sequence' WHEN 'f' THEN 'function' WHEN 'T' THEN 'type' WHEN 'n' THEN 'schema' WHEN 'L' THEN 'large object' END AS "Type", CASE WHEN pg_catalog.array_length(d.defaclacl, 1) = 0 THEN '(none)' ELSE pg_catalog.array_to_string(d.defaclacl, E'\n') END AS "Access privileges" FROM pg_catalog.pg_default_acl d LEFT JOIN pg_catalog.pg_namespace n ON n.oid = d.defaclnamespace{filter} ORDER BY 1, 2, 3"#
+    )
+}
+
+/// `\dp` (psql's `listPrivileges`): the access privileges of the tables, views, materialized views,
+/// sequences, foreign tables and partitioned tables, with the column privileges and the policies.
+fn privileges_sql(pattern: &str, system: bool) -> String {
+    let filter = if system && pattern.is_empty() {
+        "AND pg_catalog.pg_table_is_visible(c.oid)".to_string()
+    } else {
         name_clause(pattern, "n.nspname", "c.relname", "pg_catalog.pg_table_is_visible(c.oid)")
+    };
+    format!(
+        r#"SELECT n.nspname AS "Schema", c.relname AS "Name", CASE c.relkind WHEN 'r' THEN 'table' WHEN 'v' THEN 'view' WHEN 'm' THEN 'materialized view' WHEN 'S' THEN 'sequence' WHEN 'f' THEN 'foreign table' WHEN 'p' THEN 'partitioned table' END AS "Type", CASE WHEN pg_catalog.array_length(c.relacl, 1) = 0 THEN '(none)' ELSE pg_catalog.array_to_string(c.relacl, E'\n') END AS "Access privileges", pg_catalog.array_to_string(ARRAY(SELECT a.attname || E':\n  ' || pg_catalog.array_to_string(a.attacl, E'\n  ') FROM pg_catalog.pg_attribute a WHERE a.attrelid = c.oid AND NOT a.attisdropped AND a.attacl IS NOT NULL), E'\n') AS "Column privileges", pg_catalog.array_to_string(ARRAY(SELECT pol.polname || CASE WHEN NOT pol.polpermissive THEN E' (RESTRICTIVE)' ELSE '' END || CASE WHEN pol.polcmd != '*' THEN E' (' || pol.polcmd::pg_catalog.text || E'):' ELSE E':' END || CASE WHEN pol.polqual IS NOT NULL THEN E'\n  (u): ' || pg_catalog.pg_get_expr(pol.polqual, pol.polrelid) ELSE E'' END || CASE WHEN pol.polwithcheck IS NOT NULL THEN E'\n  (c): ' || pg_catalog.pg_get_expr(pol.polwithcheck, pol.polrelid) ELSE E'' END || CASE WHEN pol.polroles <> '{{0}}' THEN E'\n  to: ' || pg_catalog.array_to_string(ARRAY(SELECT rolname FROM pg_catalog.pg_roles WHERE oid = ANY (pol.polroles) ORDER BY 1), E', ') ELSE E'' END FROM pg_catalog.pg_policy pol WHERE pol.polrelid = c.oid), E'\n') AS "Policies" FROM pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r', 'v', 'm', 'S', 'f', 'p') {filter} ORDER BY 1, 2"#
     )
 }
 
