@@ -303,7 +303,8 @@ pub fn watch_interval(seconds: f64) -> Result<Duration, String> {
 /// the loop at once (the shell's quit); the result says whether that happened. A failed run is
 /// shown by `run_once` itself and does not stop the loop.
 pub fn watch_loop(ctx: &mut Ctx, interval: Duration, mut run_once: impl FnMut(&mut Ctx) -> CliResult<bool>) -> CliResult<bool> {
-    let _guard = signals::guard().map_err(|e| CliError::io("could not install signal handlers", &e))?;
+    // Only Ctrl-C ends the watch; SIGTERM and SIGHUP keep their normal effect on the process.
+    let _guard = signals::guard_interrupt().map_err(|e| CliError::io("could not install signal handlers", &e))?;
     let mut run = 0u64;
     loop {
         run += 1;
