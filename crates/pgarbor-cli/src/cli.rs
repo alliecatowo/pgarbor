@@ -300,20 +300,103 @@ pub struct ShellArgs {
     #[command(flatten)]
     pub target: TargetFlags,
     /// Role to run the session as.
-    #[arg(long, default_value = "postgres")]
+    #[arg(short = 'U', long, default_value = "postgres")]
     pub user: String,
     /// Database name the session reports.
-    #[arg(long, default_value = "postgres")]
+    #[arg(short = 'd', long, default_value = "postgres")]
     pub database: String,
-    /// Run this SQL and exit (like psql -c).
-    #[arg(short = 'c', long, value_name = "SQL")]
-    pub command: Option<String>,
-    /// Run this script file and exit (like psql -f).
-    #[arg(short = 'f', long, value_name = "FILE")]
-    pub script: Option<PathBuf>,
+    /// Run this SQL and exit (like psql -c). Repeat it, and mix it with -f, to run several in order.
+    #[arg(short = 'c', long = "command", value_name = "SQL", action = ArgAction::Append)]
+    pub command: Vec<String>,
+    /// Run this script file and exit (like psql -f; `-` is standard input). Repeatable, in order.
+    #[arg(short = 'f', long = "file", alias = "script", value_name = "FILE", action = ArgAction::Append)]
+    pub script: Vec<PathBuf>,
+    /// The -c and -f actions in the order they were typed (set by the parser, not by a flag).
+    #[arg(skip)]
+    pub sources: Vec<ShellSource>,
+    /// Run the -c and -f actions in one transaction (psql -1).
+    #[arg(short = '1', long = "single-transaction")]
+    pub single_transaction: bool,
+    /// Set a psql variable before the run (psql -v NAME=VALUE). psql's `-v` is `--set` here: the
+    /// global `-v` (--verbose) keeps that letter.
+    #[arg(long = "set", visible_alias = "variable", value_name = "NAME=VALUE", action = ArgAction::Append)]
+    pub variables: Vec<String>,
+    /// Do not read the startup file (psql -X).
+    #[arg(short = 'X', long = "no-psqlrc")]
+    pub no_psqlrc: bool,
+    /// Unaligned table output (psql -A).
+    #[arg(short = 'A', long = "no-align")]
+    pub no_align: bool,
+    /// CSV output (psql --csv).
+    #[arg(long)]
+    pub csv: bool,
+    /// Print rows only (psql -t).
+    #[arg(short = 't', long = "tuples-only")]
+    pub tuples_only: bool,
+    /// Expanded output (psql -x).
+    #[arg(short = 'x', long = "expanded")]
+    pub expanded: bool,
+    /// Field separator for unaligned output (psql -F).
+    #[arg(short = 'F', long = "field-separator", value_name = "STRING")]
+    pub field_separator: Option<String>,
+    /// Record separator for unaligned output (psql -R).
+    #[arg(short = 'R', long = "record-separator", value_name = "STRING")]
+    pub record_separator: Option<String>,
+    /// Field separator is a zero byte (psql -z).
+    #[arg(short = 'z', long = "field-separator-zero")]
+    pub field_separator_zero: bool,
+    /// Record separator is a zero byte (psql -0).
+    #[arg(short = '0', long = "record-separator-zero")]
+    pub record_separator_zero: bool,
+    /// Set a printing option, as \pset does (psql -P VAR[=ARG]).
+    #[arg(short = 'P', long = "pset", value_name = "VAR[=ARG]", action = ArgAction::Append)]
+    pub pset: Vec<String>,
+    /// HTML table output (psql -H). Not supported yet.
+    #[arg(short = 'H', long = "html")]
+    pub html: bool,
+    /// HTML table attributes (psql -T). Used only with -H.
+    #[arg(short = 'T', long = "table-attr", value_name = "TEXT")]
+    pub table_attr: Option<String>,
+    /// Print each query before it is sent (psql -e).
+    #[arg(short = 'e', long = "echo-queries")]
+    pub echo_queries: bool,
+    /// Print the queries that internal commands send (psql -E).
+    #[arg(short = 'E', long = "echo-hidden")]
+    pub echo_hidden: bool,
+    /// Print every line of the input as it is read (psql -a).
+    #[arg(short = 'a', long = "echo-all")]
+    pub echo_all: bool,
+    /// Print a failed command before its error (psql -b).
+    #[arg(long = "echo-errors")]
+    pub echo_errors: bool,
+    /// Confirm each query before it is sent (psql -s).
+    #[arg(short = 's', long = "single-step")]
+    pub single_step: bool,
+    /// A newline ends a statement (psql -S).
+    #[arg(short = 'S', long = "single-line")]
+    pub single_line: bool,
+    /// Send query output to this file or pipe (psql -o).
+    #[arg(short = 'o', long = "output", value_name = "FILE")]
+    pub output: Option<PathBuf>,
+    /// Send the session log to this file (psql -L).
+    #[arg(short = 'L', long = "log-file", value_name = "FILE")]
+    pub log_file: Option<PathBuf>,
+    /// Do not use the line editor (psql -n).
+    #[arg(short = 'n', long = "no-readline")]
+    pub no_readline: bool,
+    /// List the databases, then exit (psql -l).
+    #[arg(short = 'l', long = "list")]
+    pub list: bool,
     /// Open the database read-only.
     #[arg(long)]
     pub read_only: bool,
+}
+
+/// One action from `-c` or `-f`, kept in the order the command line gave them.
+#[derive(Clone, Debug)]
+pub enum ShellSource {
+    Command(String),
+    File(PathBuf),
 }
 
 // CONTRACT

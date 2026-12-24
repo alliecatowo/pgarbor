@@ -7,7 +7,8 @@ use std::time::Instant;
 
 use pgarbor::{Session, SessionOptions, TxnStatus};
 
-use crate::cli::ShellArgs;
+use crate::cli::{ShellArgs, ShellSource};
+use crate::cmd::shell_options;
 use crate::config::{self, Config};
 use crate::line_edit;
 use crate::ctx::{CliError, CliResult, Ctx};
@@ -19,10 +20,7 @@ use crate::cmd::shell_tools;
 use crate::sql_script::{ItemKind, ScriptItem, ScriptSplitter, SplitState};
 
 pub fn run(ctx: &mut Ctx, args: &ShellArgs) -> CliResult<Exit> {
-    if args.command.is_some() && args.script.is_some() {
-        return Err(CliError::usage("cannot use -c and -f together"));
-    }
-    let interactive = args.command.is_none() && args.script.is_none() && std::io::stdin().is_terminal();
+    let interactive = args.sources.is_empty() && !args.list && std::io::stdin().is_terminal();
     if interactive && ctx.json {
         return Err(CliError::usage("--json is not supported for the interactive shell"));
     }
@@ -99,19 +97,16 @@ fn run_startup(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSetting
 }
 
 fn run_mode(ctx: &mut Ctx, args: &ShellArgs, session: &mut Session, branch: &str, interactive: bool, config: &Config) -> CliResult<Exit> {
-    if let Some(sql) = &args.command {
-        Ok(run_command(ctx, session, sql, branch))
-    } else if let Some(path) = &args.script {
-        Ok(match std::fs::read_to_string(path) {
-            Ok(text) => run_script(ctx, session, &text, branch, Some(path.clone())),
-            Err(e) => {
-                let err = CliError::io(&format!("could not read {}", path.display()), &e);
-                let status = err.exit;
-                err.render(ctx);
-                status
-            }
-        })
-    } else if interactive && line_edit::terminal_supports_editing() {
+    if args.list {
+        return Ok(run_command(ctx, session, "\\l", branch));
+    }
+    let mut settings = shell_options::settings_for(args, ctx.quiet)?;
+    if !args.no_psqlrc {
+        run_psqlrc(ctx, session, &mut settings, branch);
+    }
+    if !args.sources.is_empty() {
+        Ok(run_sources(ctx, args, session, branch, settings))
+    } else if interactive && line_edit::terminal_supports_editing() && !args.no_readline {
         edit_loop(ctx, session, &args.database, branch, config)
     } else if interactive {
         interactive_loop(ctx, session, &args.database, branch, config)
@@ -123,7 +118,116 @@ fn run_mode(ctx: &mut Ctx, args: &ShellArgs, session: &mut Session, branch: &str
             err.render(ctx);
             return Ok(status);
         }
-        Ok(run_script(ctx, session, &text, branch, None))
+        Ok(run_script(ctx, session, settings, &text, branch, None, None))
+    }
+}
+
+/// psql reads its startup file before the first action, unless `-X` is given. A missing file is
+/// normal; the file's own errors are printed as they are for a script.
+fn run_psqlrc(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, branch: &str) {
+    let Some(path) = shell_options::psqlrc_path() else { return };
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => {
+            let _ = writeln!(ctx.err, "psql: error: {}: {}", path.display(), crate::cmd::shell_meta::io_reason(&e));
+            return;
+        }
+    };
+    let name = path.display().to_string();
+    let _ = run_lines(ctx, session, settings, branch, &text, Some(&name));
+}
+
+/// Runs the `-c` and `-f` actions in the order they were given, as psql's main does. `-1` wraps
+/// them in one transaction. The status is that of the last action; with `ON_ERROR_STOP` the run
+/// ends at the first failed action.
+fn run_sources(ctx: &mut Ctx, args: &ShellArgs, session: &mut Session, branch: &str, mut settings: ShellSettings) -> Exit {
+    if let Some(path) = &args.output {
+        let command = format!("\\o {}", path.display());
+        if let Err(e) = shell_meta::run_meta(ctx, session, &mut settings, branch, &command) {
+            e.render(ctx);
+            return Exit::FAILURE;
+        }
+    }
+    if args.single_transaction && !transaction_step(ctx, session, "BEGIN") {
+        return if stops_on_error(&settings) { Exit(3) } else { Exit::FAILURE };
+    }
+    let mut status = Exit::OK;
+    for source in &args.sources {
+        status = match source {
+            ShellSource::Command(text) => run_action_command(ctx, session, &mut settings, branch, text),
+            ShellSource::File(path) => run_action_file(ctx, session, &mut settings, branch, path),
+        };
+        if status != Exit::OK && stops_on_error(&settings) {
+            break;
+        }
+    }
+    if args.single_transaction {
+        let end = if status != Exit::OK && stops_on_error(&settings) { "ROLLBACK" } else { "COMMIT" };
+        if !transaction_step(ctx, session, end) && stops_on_error(&settings) {
+            return Exit(3);
+        }
+    }
+    status
+}
+
+/// One `-c` action: a backslash command or a query string, sent as one query as psql sends it.
+fn run_action_command(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, branch: &str, text: &str) -> Exit {
+    ctx.failed = false;
+    if settings.echo_all {
+        ctx.out_line(text);
+    }
+    let result = if text.trim_start().starts_with('\\') {
+        shell_meta::run_meta(ctx, session, settings, branch, text).map(drop)
+    } else {
+        let item = ScriptItem { kind: ItemKind::Statement, text: text.to_string(), line: 1, index: 1 };
+        run_statement(ctx, session, settings, &item, text)
+    };
+    match result {
+        Err(e) => {
+            e.render(ctx);
+            Exit::FAILURE
+        }
+        Ok(()) if ctx.failed => Exit::FAILURE,
+        Ok(()) => Exit::OK,
+    }
+}
+
+/// One `-f` action. `-` reads standard input.
+fn run_action_file(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, branch: &str, path: &std::path::Path) -> Exit {
+    let text = if path == std::path::Path::new("-") {
+        let mut text = String::new();
+        match std::io::stdin().read_to_string(&mut text) {
+            Ok(_) => text,
+            Err(e) => {
+                CliError::io("could not read stdin", &e).render(ctx);
+                return Exit::FAILURE;
+            }
+        }
+    } else {
+        match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) => {
+                // psql's words for a file it cannot open.
+                let _ = writeln!(ctx.err, "psql: error: {}: {}", path.display(), crate::cmd::shell_meta::io_reason(&e));
+                return Exit::FAILURE;
+            }
+        }
+    };
+    let script = (path != std::path::Path::new("-")).then(|| path.to_path_buf());
+    let name = if path == std::path::Path::new("-") { "<stdin>".to_string() } else { path.display().to_string() };
+    run_script_in(ctx, session, settings, &text, branch, script, Some(&name))
+}
+
+/// Runs `BEGIN`, `COMMIT` or `ROLLBACK` for `-1`. Prints the error if there is one; false on error.
+fn transaction_step(ctx: &mut Ctx, session: &mut Session, sql: &str) -> bool {
+    let out = session.simple_query_raw(sql);
+    match out.error {
+        None => true,
+        Some(err) => {
+            let _ = render::print_error_in(ctx, session, sql, &err);
+            false
+        }
     }
 }
 
@@ -184,6 +288,10 @@ pub(crate) fn run_lines(ctx: &mut Ctx, session: &mut Session, settings: &mut She
         let (items, terminated) = match lines.next() {
             Some(line) => {
                 number += 1;
+                // psql -a prints the line as it is read, and its own newline follows it.
+                if settings.echo_all {
+                    let _ = write!(ctx.out, "{}\n", line.strip_suffix('\n').unwrap_or(line));
+                }
                 (splitter.push_line(line), true)
             }
             None => {
@@ -230,20 +338,35 @@ pub(crate) fn run_lines(ctx: &mut Ctx, session: &mut Session, settings: &mut She
     Ok(flow)
 }
 
-/// Runs piped input or `-f`. `script` is the file it was read from, if any. As in psql the status
-/// is 0 after SQL errors, and 3 when `ON_ERROR_STOP` ends the script.
-fn run_script(ctx: &mut Ctx, session: &mut Session, text: &str, branch: &str, script: Option<std::path::PathBuf>) -> Exit {
-    let file = script.as_ref().map(|path| path.display().to_string());
-    let mut settings = ShellSettings { current_script: script, ..ShellSettings::default() };
-    let flow = match run_lines(ctx, session, &mut settings, branch, text, file.as_deref()) {
+/// Runs piped input. `settings` carries the flags the run was started with.
+fn run_script(ctx: &mut Ctx, session: &mut Session, settings: ShellSettings, text: &str, branch: &str, script: Option<std::path::PathBuf>, name: Option<&str>) -> Exit {
+    let mut settings = settings;
+    run_script_in(ctx, session, &mut settings, text, branch, script, name)
+}
+
+/// Runs one script with `settings`. As in psql the status is 0 after SQL errors, and 3 when
+/// `ON_ERROR_STOP` ends the script.
+fn run_script_in(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, text: &str, branch: &str, script: Option<std::path::PathBuf>, name: Option<&str>) -> Exit {
+    settings.current_script = script;
+    let flow = match run_lines(ctx, session, settings, branch, text, name) {
         Ok(flow) => flow,
         Err(e) => { e.render(ctx); return e.exit; }
     };
     if flow == Flow::Done && !settings.conditionals.is_empty() {
         let _ = writeln!(ctx.err, "\\if: no matching \\endif");
-        if stops_on_error(&settings) { return Exit(3); }
+        if stops_on_error(settings) { return Exit(3); }
     }
     if flow == Flow::Stop { Exit(3) } else { Exit::OK }
+}
+
+/// psql `-s`: prints the query and reads one byte of standard input; `x` cancels the query.
+fn single_step_confirmed(ctx: &mut Ctx, query: &str) -> bool {
+    let _ = write!(
+        ctx.out,
+        "/**(Single step mode: verify command)******************************************/\n{query}\n/**(press return to proceed or enter x and return to cancel)*******************/\n"
+    );
+    let mut answer = [0u8; 1];
+    !matches!(std::io::stdin().read(&mut answer), Ok(1) if answer[0] == b'x')
 }
 
 /// Runs a statement typed at a prompt: Ctrl-C cancels it, as in psql, and the shell goes on.
@@ -297,6 +420,12 @@ fn run_statement(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSetti
     let start = Instant::now();
     let copy = crate::copy_io::install(session, item);
     let text = shell_meta::interpolate(query, &settings.variables);
+    if settings.single_step && !single_step_confirmed(ctx, &text) {
+        return Ok(());
+    }
+    if settings.echo_queries {
+        ctx.out_line(&text);
+    }
     let mut out = if settings.interactive {
         query_until_interrupted(session, &text)
     } else {
@@ -307,6 +436,11 @@ fn run_statement(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSetti
     ctx.out.write_all(&copy.take()).map_err(|e| CliError::io("could not write COPY data", &e))?;
     let format = settings.format.unwrap_or(crate::cli::FormatArg::Table);
     for statement in &out.statements {
+        // psql -q prints no command tag (`INSERT 0 1`); rows and notices still print.
+        let tag_only = matches!(statement.result, pgarbor::StatementResult::Command { .. } | pgarbor::StatementResult::Empty);
+        if settings.quiet && tag_only && statement.earlier.is_empty() && statement.notices.is_empty() {
+            continue;
+        }
         render::print_result_with(ctx, session, statement, format, &settings.display)?;
     }
     if matches!(item.kind, ItemKind::Statement) {
@@ -314,6 +448,9 @@ fn run_statement(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSetti
     }
     if let Some(err) = out.error {
         render::print_error_in(ctx, session, &text, &err)?;
+        if settings.echo_errors {
+            let _ = writeln!(ctx.err, "{}STATEMENT:  {text}", ctx.at);
+        }
     }
     if settings.timing { ctx.out_line(&timing_line(start.elapsed().as_secs_f64() * 1000.0)); }
     Ok(())

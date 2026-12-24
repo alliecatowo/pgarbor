@@ -94,7 +94,7 @@ pub fn emit_text(ctx: &mut Ctx, text: &str, pager: PagerMode) {
 
 /// Feed `lines` to the pager. False when no pager could be started (the caller prints instead).
 fn run_pager(lines: &[String]) -> bool {
-    let command = ["PGARBOR_PAGER", "PAGER"]
+    let command = ["PGARBOR_PAGER", "PSQL_PAGER", "PAGER"]
         .iter()
         .filter_map(|name| std::env::var(name).ok())
         .find(|value| !value.trim().is_empty())

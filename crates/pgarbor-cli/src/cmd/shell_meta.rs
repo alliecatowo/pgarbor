@@ -11,6 +11,7 @@ use crate::suggest::closest;
 use pgarbor::Session;
 
 use crate::cli::FormatArg;
+use crate::cmd::shell_echo;
 use crate::cmd::shell_tools;
 use crate::ctx::{CliError, Ctx};
 use crate::display::Display;
@@ -49,6 +50,18 @@ pub struct ShellSettings {
     pub last_sql: Option<String>,
     /// The result of the most recent statement, for `\export`.
     pub last_result: Option<pgarbor::StatementResult>,
+    /// psql `-q`: the messages of `\pset` and the other settings are not printed.
+    pub quiet: bool,
+    /// psql `-e`: each query is printed before it is sent.
+    pub echo_queries: bool,
+    /// psql `-a`: each input line is printed as it is read.
+    pub echo_all: bool,
+    /// psql `-b`: a failed command is printed after its error.
+    pub echo_errors: bool,
+    /// `\setenv` values: `Some` sets the variable, `None` unsets it, for `\getenv` and `\!`.
+    pub env: BTreeMap<String, Option<String>>,
+    /// psql `-s`: each query waits for a line on standard input before it is sent.
+    pub single_step: bool,
 }
 
 /// One open `\if` block: whether its current branch runs, and whether a branch of it has run
@@ -120,8 +133,42 @@ pub fn run_meta(
             shell_display::run(ctx, settings, &command, arg);
             Ok(MetaOutcome::Continue)
         }
-        "echo" => {
-            ctx.out_line(&interpolate(arg, &settings.variables));
+        "echo" | "qecho" => {
+            // \qecho writes to the query output (\o), \echo to standard output.
+            let (text, newline) = shell_echo::echo_text(&interpolate(arg, &settings.variables));
+            let _ = write!(ctx.out, "{text}{}", if newline { "\n" } else { "" });
+            let _ = ctx.out.flush();
+            Ok(MetaOutcome::Continue)
+        }
+        "warn" => {
+            let (text, newline) = shell_echo::echo_text(&interpolate(arg, &settings.variables));
+            let _ = write!(ctx.err, "{text}{}", if newline { "\n" } else { "" });
+            Ok(MetaOutcome::Continue)
+        }
+        "setenv" => {
+            let words = shell_echo::words(&interpolate(arg, &settings.variables));
+            match words.as_slice() {
+                [] => write_diagnostic(ctx, "\\setenv: missing required argument"),
+                [name] => { settings.env.insert(name.clone(), None); }
+                [name, value] => { settings.env.insert(name.clone(), Some(value.clone())); }
+                _ => write_diagnostic(ctx, "\\setenv: too many arguments"),
+            }
+            Ok(MetaOutcome::Continue)
+        }
+        "getenv" => {
+            let words = shell_echo::words(&interpolate(arg, &settings.variables));
+            match words.as_slice() {
+                [var, env] => {
+                    let value = match settings.env.get(env) {
+                        Some(value) => value.clone(),
+                        None => std::env::var(env).ok(),
+                    };
+                    if let Some(value) = value {
+                        settings.variables.insert(var.clone(), value);
+                    }
+                }
+                _ => write_diagnostic(ctx, "\\getenv: missing required argument"),
+            }
             Ok(MetaOutcome::Continue)
         }
         "set" => {
@@ -553,7 +600,7 @@ fn unquote_argument(text: &str) -> &str {
 }
 
 /// An I/O error without Rust's `(os error N)` suffix, the way psql prints `strerror` text.
-fn io_reason(error: &std::io::Error) -> String {
+pub(crate) fn io_reason(error: &std::io::Error) -> String {
     let text = error.to_string();
     match text.find(" (os error") {
         Some(index) => text[..index].to_owned(),
@@ -751,6 +798,10 @@ mod tests {
             "\\ddp",
             "\\dy",
             "\\echo",
+            "\\qecho",
+            "\\warn",
+            "\\setenv",
+            "\\getenv",
             "\\h",
             "\\i",
             "\\if",

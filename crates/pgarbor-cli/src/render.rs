@@ -108,15 +108,16 @@ fn result_text(session: &Session, result: &StatementResult, fmt: FormatArg, disp
     match result {
         StatementResult::Empty => Ok(String::new()),
         StatementResult::Command { tag } => Ok(format!("{tag}\n")),
-        StatementResult::Rows { columns, rows, .. } => match fmt {
+        StatementResult::Rows { columns, rows, tag } => match fmt {
             FormatArg::Table => {
                 let t = rows_to_table(session, columns, rows)?;
                 let width = if display.style.expanded == Expanded::Auto || display.style.format == crate::table::Format::Wrapped { display::width_for(display) } else { 0 };
-                table::render(&t, &display.style, width)
+                Ok(with_dml_tag(table::render(&t, &display.style, width)?, tag))
             }
             FormatArg::Csv => {
                 let t = rows_to_table(session, columns, rows)?;
-                table::render_csv(&t)
+                let text = if display.style.psql_csv { table::render_psql_csv(&t, &display.style) } else { table::render_csv(&t)? };
+                Ok(with_dml_tag(text, tag))
             }
             FormatArg::Json => {
                 let objects = rows_to_json(session, columns, rows)?;
@@ -125,6 +126,16 @@ fn result_text(session: &Session, result: &StatementResult, fmt: FormatArg, disp
             }
         },
     }
+}
+
+/// psql prints the command tag after the rows of an INSERT, UPDATE, DELETE or MERGE that has
+/// RETURNING (`INSERT 0 1`); the tag of a SELECT is not printed.
+fn with_dml_tag(mut text: String, tag: &str) -> String {
+    if ["INSERT", "UPDATE", "DELETE", "MERGE"].iter().any(|word| tag.starts_with(word)) {
+        text.push_str(tag);
+        text.push('\n');
+    }
+    text
 }
 
 /// Print an error for statement text `sql` (module docs).

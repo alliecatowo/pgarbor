@@ -38,6 +38,8 @@ pub fn run(ctx: &mut Ctx, settings: &mut ShellSettings, command: &str, arg: &str
         _ => Ok(String::new()),
     };
     match outcome {
+        // psql -q: the settings report nothing; errors are still printed.
+        Ok(message) if message.is_empty() || settings.quiet => {}
         Ok(message) => {
             for line in message.lines() {
                 ctx.out_line(line);
