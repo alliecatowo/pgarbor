@@ -21,3 +21,18 @@ fn not_valid_not_null_is_enforced_for_new_rows_until_validated() {
     assert_eq!(rows(&mut s, state), vec![vec![Datum::Bool(true)]]);
     execute(&mut s, "CREATE TABLE u (a int, NOT NULL a NOT VALID)");
 }
+
+#[test]
+fn a_duplicate_key_is_reported_before_a_null_in_a_table_not_rewritten() {
+    let db = pgarbor::Database::in_memory().expect("create");
+    let mut s = crate::support::session(&db, "main");
+    crate::support::execute(&mut s, "create table dup_null (a int, b int)");
+    crate::support::execute(&mut s, "insert into dup_null values (null, 1), (1, 1), (1, 2)");
+    for (sql, error) in [
+        ("alter table dup_null add primary key (a)", "23505 could not create unique index \"dup_null_pkey\""),
+        ("alter table dup_null add check (b > 1), add unique (a)", "23505 could not create unique index \"dup_null_a_key\""),
+        ("alter table dup_null alter a type bigint, add primary key (a)", "23502 column \"a\" of relation \"dup_null\" contains null values"),
+    ] {
+        assert_eq!(crate::support::seen(&mut s, sql), error, "{sql}");
+    }
+}
