@@ -1076,10 +1076,10 @@ fn sublink_expr(ctx: &DeparseCtx, s: &SubLink, out: &mut String) -> Result<()> {
             out.push('(');
             let right = s.subquery.output.first().map_or(0, |c| c.ty.oid);
             let name = op_name(ctx, op, Some(tested_type(test)), right)?;
-            // PG `get_sublink_expr`: a row tested for equality is a conjunction of column tests, printed as
-            // the bare column list `(a, c) IN (...)`, not as `ROW(a, c) IN (...)`.
-            match (&test.kind, s.kind == SubLinkKind::Any, &*name) {
-                (ExprKind::Row(r), true, "=") => {
+            // PG `get_sublink_expr`: a row tested against several columns is a comparison per column,
+            // printed as the bare list `(a, c) IN (...)`, not as `ROW(a, c) IN (...)`.
+            match &test.kind {
+                ExprKind::Row(r) if s.subquery.output.len() > 1 => {
                     out.push('(');
                     for (i, field) in r.args.iter().enumerate() {
                         if i > 0 {
