@@ -1449,7 +1449,19 @@ fn ann_shown(
         _ => true,
     };
     let scope = Scope { level, qualify, outer: outer.as_slice(), below: &under, reads: false };
-    let out = values_of(st, &node.vars, &under, scope, &windows, &computed)?;
+    let mut out = values_of(st, &node.vars, &under, scope, &windows, &computed)?;
+    // MIN and MAX answered by InitPlans: the nodes above name the outputs, as PostgreSQL does, not the aggregates.
+    if let NodeKind::Result(r) = &node.kind {
+        for (var, expr) in node.vars.iter().zip(&r.exprs) {
+            let aggregates = var.any(&mut |e| matches!(e.kind, ExprKind::Aggref(_)));
+            if aggregates && expr.any(&mut |e| matches!(e.kind, ExprKind::SubPlan(_))) {
+                let (bare, qualified) = both_texts(st, expr, scope, &windows)?;
+                for known in out.iter_mut().filter(|k| k.expr == *var) {
+                    (known.bare, known.qualified) = (format!("({bare})"), format!("({qualified})"));
+                }
+            }
+        }
+    }
     Ok(Given { under, out, windows, reads })
 }
 

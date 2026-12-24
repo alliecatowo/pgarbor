@@ -110,3 +110,16 @@ fn a_sub_query_scan_that_drops_columns_is_shown() {
     let plan = text(rows(&mut s, sql));
     assert_eq!(plan.first().map(String::as_str), Some("Subquery Scan on e"), "{plan:?}");
 }
+
+/// Where an InitPlan answers `max`, a sort above names its output.
+#[test]
+fn sort_keys_over_an_index_answered_max_name_the_initplan() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE mm (a int)");
+    execute(&mut s, "CREATE INDEX ON mm (a)");
+    execute(&mut s, "INSERT INTO mm SELECT g FROM generate_series(1, 3000) g");
+    execute(&mut s, "ANALYZE mm");
+    let plan = text(rows(&mut s, "EXPLAIN (COSTS OFF) SELECT max(a) FROM mm ORDER BY 1"));
+    assert!(plan.iter().any(|line| line.trim() == "Sort Key: ((InitPlan 1).col1)"), "{plan:?}");
+}
