@@ -22,28 +22,34 @@
 pub mod branch_ops;
 pub mod cli;
 pub mod cmd;
+pub mod config;
 pub mod confirm;
 pub mod control;
 pub mod control_client;
 pub mod copy_io;
 pub mod ctx;
 pub mod dispatch;
+pub mod display;
 pub mod exit;
+pub mod next_steps;
 pub mod humanize;
 pub mod line_edit;
+pub mod meta;
 pub mod open;
 pub mod paths;
 pub mod render;
 pub mod reports;
 pub mod serve_registry;
 pub mod signals;
+pub mod style;
 pub mod sql_script;
+pub mod suggest;
 pub mod table;
 pub mod transcript_file;
 
 use std::ffi::OsString;
 
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches};
 
 use crate::cli::Cli;
 use crate::ctx::Ctx;
@@ -56,10 +62,22 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
-    let cli = match Cli::try_parse_from(args) {
+    let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    let command = Cli::command().color(style::clap_choice(style::when_from_args(&args))).styles(style::help_styles());
+    let cli = match command.try_get_matches_from(args.clone()).and_then(|m| Cli::from_arg_matches(&m)) {
         Ok(c) => c,
         Err(e) => {
             use clap::error::ErrorKind;
+            // Bare `pgarbor` on a terminal: the first-run guide instead of clap's usage text. Pipes
+            // and files keep the usage text (the same bytes as before).
+            if args.len() == 1 && e.kind() == ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand && crate::suggest::extras_on(crate::line_edit::terminal_supports_editing()) {
+                let folder = std::env::current_dir().map(|dir| next_steps::databases_in(&dir)).unwrap_or_default();
+                let mut out = std::io::stdout();
+                for line in next_steps::first_run_lines(&folder) {
+                    let _ = std::io::Write::write_all(&mut out, format!("{line}\n").as_bytes());
+                }
+                return Exit::OK;
+            }
             let code = match e.kind() {
                 ErrorKind::DisplayHelp | ErrorKind::DisplayVersion | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand => 0,
                 _ => Exit::USAGE.code(),
@@ -80,6 +98,6 @@ where
 
 /// Real process entry (see `main.rs`).
 pub fn run_from_env() -> std::process::ExitCode {
-    let exit = run_with(std::env::args_os(), |cli| Ctx::stdio(cli.json, cli.quiet, cli.verbose));
+    let exit = run_with(std::env::args_os(), |cli| Ctx::stdio(cli.json, cli.quiet, cli.verbose, cli.color));
     exit.into()
 }

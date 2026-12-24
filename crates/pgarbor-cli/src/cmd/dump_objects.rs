@@ -195,7 +195,7 @@ fn reads_refreshable(
     })
 }
 
-pub(super) fn views(s: &mut pgarbor::Session, relations: &[Row], blockers: &mut Vec<String>) -> CliResult<Views> {
+pub(super) fn views(s: &mut pgarbor::Session, relations: &[Row], owners: &HashMap<String, String>, blockers: &mut Vec<String>) -> CliResult<Views> {
     let mut kinds = HashMap::new();
     for r in relations {
         kinds.insert(required(r, 0)?.to_owned(), required(r, 3)?.to_owned());
@@ -209,6 +209,9 @@ pub(super) fn views(s: &mut pgarbor::Session, relations: &[Row], blockers: &mut 
             ids.insert(required(&row, slot)?.to_owned(), view.to_owned());
         }
     }
+    // The relation that each column default belongs to. A view's default depends on that view itself.
+    let default_owner: HashMap<String, String> = text_rows(s, "SELECT oid, adrelid FROM pg_attrdef")?
+        .into_iter().map(|r| Ok((required(&r, 0)?.to_owned(), required(&r, 1)?.to_owned()))).collect::<CliResult<_>>()?;
     // `needs` orders the definitions: a row type counts too. `reads` holds the relations a definition
     // reads, which alone decide whether a materialized view can be refreshed.
     let mut needs: HashMap<String, Vec<String>> = HashMap::new();
@@ -226,13 +229,15 @@ pub(super) fn views(s: &mut pgarbor::Session, relations: &[Row], blockers: &mut 
                 // The view's definition reads the view itself. A plain CREATE VIEW cannot recreate it.
                 blockers.push(format!("view oid {object} (view): its definition reads the view itself"));
             }
-        } else if matches!(class, "1255" | "2604" | "2606") || (class == "1259" && kinds.get(object).is_some_and(|k| k == "r")) {
+        } else if matches!(class, "1255" | "2606") || (class == "2604" && default_owner.get(object).is_none_or(|owner| owner != referenced))
+            || (class == "1259" && kinds.get(object).is_some_and(|k| k == "r")) {
             blockers.push(format!("object oid {object}: uses a view, which the dump creates later"));
         }
     }
+    // A view's column defaults are set once the view exists (see dump::view_column_defaults).
     for d in text_rows(s, "SELECT adrelid FROM pg_attrdef")? {
-        if is_view(required(&d, 0)?) {
-            blockers.push(format!("view oid {} (view): column default", required(&d, 0)?));
+        if kinds.get(required(&d, 0)?).is_some_and(|k| k == "m") {
+            blockers.push(format!("view oid {} (materialized view): column default", required(&d, 0)?));
         }
     }
     let populated: HashSet<String> = text_rows(s, "SELECT oid FROM pg_class WHERE relkind='m' AND relispopulated")?
@@ -264,6 +269,10 @@ pub(super) fn views(s: &mut pgarbor::Session, relations: &[Row], blockers: &mut 
         let item = &items[index];
         out.definitions.push_str(&item.ddl);
         let oid = &item.oid;
+        // Before the indexes, whose expressions run as the owner.
+        if let Some(owner) = owners.get(oid) {
+            out.definitions.push_str(owner);
+        }
         for i in text_rows(s, &format!("SELECT pg_get_indexdef(indexrelid) FROM pg_index WHERE indrelid={oid} ORDER BY indexrelid"))? {
             out.definitions.push_str(&format!("{};\n", required(&i, 0)?));
         }

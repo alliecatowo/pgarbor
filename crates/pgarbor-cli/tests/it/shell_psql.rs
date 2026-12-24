@@ -1,0 +1,153 @@
+//! `pgarbor shell` reading a pipe or a file prints what psql 18 prints: the expected bytes below were
+//! taken from the PostgreSQL 18.6 oracle for the same input.
+
+use crate::support::*;
+
+fn shell(input: &str) -> (i32, String, String) {
+    let c = Cli::new();
+    c.init();
+    let out = c.input(&["shell", path(&c.db)], input);
+    (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+#[test]
+fn tables_wrap_lines_and_end_with_an_empty_line() {
+    let (code, out, _) = shell("select 1 as a, E'multi\\nl' as b;\nselect;\nselect true where false;\n");
+    assert_eq!(code, 0);
+    assert_eq!(out, " a |   b   \n---+-------\n 1 | multi+\n   | l\n(1 row)\n\n--\n(1 row)\n\n ?column? \n----------\n(0 rows)\n\n");
+}
+
+#[test]
+fn expanded_tables_mark_their_records() {
+    let (_, out, _) = shell("\\x\nselect E'a\\nbb' as n, 'zz' as a_very_long_column_name;\n");
+    assert_eq!(out, "Expanded display is on.\n-[ RECORD 1 ]-----------+---\nn                       | a +\n                        | bb\na_very_long_column_name | zz\n\n");
+}
+
+#[test]
+fn a_piped_script_goes_on_after_errors_and_places_them_as_psql_does() {
+    let (code, out, err) = shell("-- c\nselect\n nope;\nselect 1 as x;\n\\foo\nselect 'open\n");
+    assert_eq!(code, 0);
+    assert_eq!(out, " x \n---\n 1\n(1 row)\n\n");
+    assert_eq!(err, "ERROR:  column \"nope\" does not exist\nLINE 2:  nope;\n         ^\ninvalid command \\foo\nERROR:  unterminated quoted string at or near \"'open\"\nLINE 1: select 'open\n               ^\n");
+}
+
+#[test]
+fn a_script_file_names_its_lines_and_on_error_stop_exits_three() {
+    let c = Cli::new();
+    c.init();
+    let script = c.dir.path().join("s.sql");
+    std::fs::write(&script, "\\set ON_ERROR_STOP on\nselect nope;\nselect 2;\n").unwrap();
+    let out = c.run(&["shell", path(&c.db), "-f", path(&script)]);
+    assert_eq!(out.status.code(), Some(3));
+    assert!(out.stdout.is_empty());
+    let expected = format!("psql:{}:2: ERROR:  column \"nope\" does not exist\nLINE 1: select nope;\n               ^\n", path(&script));
+    assert_eq!(String::from_utf8_lossy(&out.stderr), expected);
+}
+
+#[test]
+fn a_command_string_is_one_query() {
+    let c = Cli::new();
+    c.init();
+    let failed = c.run(&["shell", path(&c.db), "-c", "create table q(); select 1/0"]);
+    assert_eq!(failed.status.code(), Some(1));
+    let after = c.run(&["shell", path(&c.db), "-c", "select to_regclass('q') is null as gone"]);
+    assert_eq!(String::from_utf8_lossy(&after.stdout), " gone \n------\n t\n(1 row)\n\n");
+}
+
+#[test]
+fn copy_to_stdout_prints_only_the_data() {
+    let (_, out, _) = shell("create table c(a int);\ninsert into c values (1);\ncopy c to stdout;\n\\copy c to stdout\n");
+    assert_eq!(out, "CREATE TABLE\nINSERT 0 1\n1\n1\n");
+}
+
+#[test]
+fn timing_is_printed_with_the_results() {
+    let (_, out, err) = shell("\\timing\nselect 1;\n");
+    assert!(out.contains("(1 row)\n\nTime: ") && out.ends_with(" ms\n"), "out={out}");
+    assert!(err.is_empty(), "err={err}");
+}
+
+#[test]
+fn describe_and_listings_follow_psql() {
+    let (_, out, err) = shell(concat!(
+        "create table p(k int, v text) partition by range (k);\n",
+        "create table p1 partition of p default;\n",
+        "create sequence sq;\n",
+        "\\d p\n\\d sq\n\\dt\n\\dv\n",
+    ));
+    let described = "      Partitioned table \"public.p\"\n Column |  Type   | Collation | Nullable | Default \n--------+---------+-----------+----------+---------\n k      | integer |           |          | \n v      | text    |           |          | \nPartition key: RANGE (k)\nNumber of partitions: 1 (Use \\d+ to list them.)\n\n";
+    assert!(out.contains(described), "out={out}");
+    assert!(out.contains("                             Sequence \"public.sq\"\n"), "out={out}");
+    assert!(out.contains("             List of tables\n Schema | Name |       Type        |  Owner   \n"), "out={out}");
+    assert_eq!(err, "Did not find any views.\n");
+}
+
+#[test]
+fn dump_keeps_schema_and_function_privileges_and_round_trips() {
+    let c = Cli::new();
+    c.init();
+    let setup = "create schema app; create role reader; grant usage on schema app to reader; \
+        create function app.f() returns int language sql as 'select 1'; grant execute on function app.f() to reader; \
+        create table app.a(id serial); create table app.b(id int generated always as identity)";
+    c.sql("main", setup);
+    let first = c.dir.path().join("first.sql");
+    assert!(c.run(&["dump", path(&c.db), "-o", path(&first)]).status.success());
+    let text = std::fs::read_to_string(&first).unwrap();
+    assert!(text.contains("GRANT USAGE ON SCHEMA app TO reader;"), "{text}");
+    assert!(text.contains("GRANT EXECUTE ON FUNCTION app.f() TO reader;"), "{text}");
+    let restored = Cli::new();
+    restored.init();
+    restored.sql("main", "create role reader");
+    assert!(restored.run(&["shell", path(&restored.db), "-f", path(&first)]).status.success());
+    let second = restored.dir.path().join("second.sql");
+    assert!(restored.run(&["dump", path(&restored.db), "-o", path(&second)]).status.success());
+    assert_eq!(std::fs::read_to_string(&second).unwrap(), text);
+}
+
+#[test]
+fn dump_refuses_a_column_grant_on_a_view_rather_than_losing_it() {
+    let c = Cli::new();
+    c.init();
+    c.sql("main", "create view v as select 1 as a; grant select (a) on v to public");
+    let out = c.run(&["dump", path(&c.db)]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("column privileges of a view"));
+}
+
+#[test]
+fn an_if_that_an_included_file_leaves_open_does_not_skip_its_caller() {
+    // psql 18.6 keeps a conditional stack per input: the included file reports its own open \if at its end,
+    // and the including file goes on.
+    let c = Cli::new();
+    c.init();
+    let inner = c.dir.path().join("inner.sql");
+    std::fs::write(&inner, "\\if false\nselect 'skipped';\n").unwrap();
+    let outer = c.dir.path().join("outer.sql");
+    std::fs::write(&outer, format!("\\i {}\nselect 2;\n", path(&inner))).unwrap();
+    let out = c.run(&["shell", path(&c.db), "-f", path(&outer)]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), " ?column? \n----------\n        2\n(1 row)\n\n");
+    let expected = format!("psql:{}:2: error: reached EOF without finding closing \\endif(s)\n", path(&inner));
+    assert_eq!(String::from_utf8_lossy(&out.stderr), expected);
+}
+
+#[test]
+fn run_refuses_a_saved_query_that_is_already_running() {
+    let c = Cli::new();
+    c.init();
+    let script = c.dir.path().join("in.sql");
+    std::fs::write(
+        &script,
+        "\\save loop \\run loop\n\\run loop\n\\save a \\run b\n\\save b \\run a\n\\run a\n\\save two select 2 as t;\n\\run two\n\\run two\n",
+    )
+    .unwrap();
+    let out = c.command().env("PGARBOR_QUERIES", c.dir.path().join("queries.json"))
+        .args(["shell", path(&c.db), "-f", path(&script)]).output().unwrap();
+    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    for name in ["loop", "a"] {
+        assert!(stderr.contains(&format!("saved query \"{name}\" is already running")), "{stderr}");
+    }
+    // The session goes on, and a query that has ended may run again.
+    assert_eq!(stdout.matches(" t \n---\n 2\n").count(), 2, "{stdout}");
+}

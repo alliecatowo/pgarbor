@@ -76,7 +76,9 @@
 use crate::builtin::SYSTEM_RELS;
 use crate::system_objects;
 use crate::builtin::proc_support;
-use pgarbor_types::catalog_data::{builtin_cost, builtin_leakproof, BuiltinProc};
+use pgarbor_types::catalog_data::{
+    builtin_cost, builtin_leakproof, builtin_parallel, builtin_rows, builtin_sql_body, builtin_sql_source, BuiltinProc,
+};
 use crate::builtin;
 use crate::env::CatalogEnv;
 use crate::errors;
@@ -86,7 +88,7 @@ use crate::printer::{PrintStyle, TextOwner};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::{builtin_aggregate, builtin_proc, AggKind, ProcKind};
 use pgarbor_types::context::TypeEnv;
-use pgarbor_types::names::format_type;
+use pgarbor_types::names::display_name;
 use pgarbor_types::text::format::quote_identifier;
 
 // ---------------------------------------------------------------- small text helpers
@@ -929,7 +931,7 @@ fn print_function_arguments(
             buf.push_str(&quote_identifier(&a.name)?);
             buf.push(' ');
         }
-        buf.push_str(&format_type(env, a.ty, -1)?);
+        buf.push_str(&display_name(env, a.ty));
         if print_defaults && isinput {
             if let Some(d) = &a.default {
                 buf.push_str(" DEFAULT ");
@@ -958,7 +960,7 @@ fn print_function_rettype(env: &CatalogEnv, pv: &ProcView) -> Result<String> {
         if pv.retset {
             r.push_str("SETOF ");
         }
-        r.push_str(&format_type(env, pv.ret, -1)?);
+        r.push_str(&display_name(env, pv.ret));
     }
     Ok(r)
 }
@@ -1074,9 +1076,6 @@ fn builtin_functiondef(env: &CatalogEnv, p: &BuiltinProc) -> Result<String> {
     if kind == 'a' {
         return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("\"{}\" is an aggregate function", p.name)));
     }
-    if p.lang == builtin::LANG_SQL {
-        return Err(PgError::unimplemented("SQL-34", "pg_get_functiondef of a built-in SQL function"));
-    }
     let pv = proc_view(env, p.oid, true)?.ok_or_else(|| errors::cache_lookup_failed("function", p.oid))?;
     let mut buf = String::from("CREATE OR REPLACE FUNCTION ");
     buf.push_str(&quote_qualified(&namespace_name(env, p.namespace)?, p.name)?);
@@ -1097,18 +1096,28 @@ fn builtin_functiondef(env: &CatalogEnv, p: &BuiltinProc) -> Result<String> {
         's' => buf.push_str(" STABLE"),
         _ => {}
     }
-    // As `pg_proc` reports every built-in routine.
-    buf.push_str(" PARALLEL SAFE");
+    match builtin_parallel(p.oid) {
+        b'r' => buf.push_str(" PARALLEL RESTRICTED"),
+        b'u' => {}
+        _ => buf.push_str(" PARALLEL SAFE"),
+    }
     if p.strict {
         buf.push_str(" STRICT");
     }
     if builtin_leakproof(p.oid) {
         buf.push_str(" LEAKPROOF");
     }
+    // The default cost follows the language, as functioncmds.c does.
     let cost = builtin_cost(p.oid);
-    if cost != 1.0 {
+    let default_cost: f32 = if p.lang == builtin::LANG_INTERNAL || p.lang == builtin::LANG_C { 1.0 } else { 100.0 };
+    if cost != default_cost {
         buf.push_str(" COST ");
         buf.push_str(&fmt_g(f64::from(cost)));
+    }
+    let rows = builtin_rows(p.oid, p.retset);
+    if rows > 0.0 && rows != 1000.0 {
+        buf.push_str(" ROWS ");
+        buf.push_str(&fmt_g(f64::from(rows)));
     }
     let support = proc_support::builtin(p.oid);
     if support != 0 {
@@ -1118,11 +1127,17 @@ fn builtin_functiondef(env: &CatalogEnv, p: &BuiltinProc) -> Result<String> {
     if buf.len() != oldlen {
         buf.push('\n');
     }
+    // The SQL-standard bodies are kept as the text PostgreSQL prints; the others quote `prosrc`.
+    if let Some(body) = builtin_sql_body(p.oid) {
+        buf.push_str(body);
+        return Ok(buf);
+    }
     buf.push_str("AS ");
     if builtin::PLPGSQL_HANDLERS.contains(&p.oid) {
         buf.push_str("'$libdir/plpgsql', ");
     }
-    buf.push_str(&format!("$function${}$function$\n", p.prosrc));
+    let source = builtin_sql_source(p.oid).unwrap_or(p.prosrc);
+    buf.push_str(&format!("$function${}$function$\n", source));
     Ok(buf)
 }
 

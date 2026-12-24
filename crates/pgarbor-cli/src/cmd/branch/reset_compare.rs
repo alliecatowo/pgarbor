@@ -201,7 +201,7 @@ pub fn compare(ctx: &mut Ctx, args: &BranchCompareArgs) -> CliResult<Exit> {
     if ctx.verbose > 0 {
         for diff in &report.spaces {
             for sample in &diff.samples {
-                ctx.out_line(&format!("{:?} {} {}", diff.space, sample.change, sample.key_hex));
+                ctx.out_line(&crate::style::key_change_line(ctx.color_out, &sample.change, &format!("{:?} {} {}", diff.space, sample.change, sample.key_hex)));
             }
         }
     }
@@ -242,7 +242,7 @@ fn print_since_fork(ctx: &mut Ctx, report: &SinceForkReport) -> CliResult<Exit> 
         if ctx.verbose > 0 {
             for diff in &side.spaces {
                 for sample in &diff.samples {
-                    ctx.out_line(&format!("{:?} {} {}", diff.space, sample.change, sample.key_hex));
+                    ctx.out_line(&crate::style::key_change_line(ctx.color_out, &sample.change, &format!("{:?} {} {}", diff.space, sample.change, sample.key_hex)));
                 }
             }
         }

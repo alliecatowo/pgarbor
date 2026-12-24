@@ -11,7 +11,7 @@
 //! `procost`,
 //! `prorows` (1000.0 when `retset`, else 0.0), `provariadic` = `variadic`, `prosupport` from `builtin::proc_support`, `prokind`
 //! = `ProcKind::as_char`, `prosecdef` false, `proleakproof`, `proisstrict` = `strict`,
-//! `proretset`, `provolatile` = `Volatility::as_char` ('i','s','v'), `proparallel` 's' (gap),
+//! `proretset`, `provolatile` = `Volatility::as_char` ('i','s','v'), `proparallel` from `builtin_parallel`,
 //! `pronargs` = `nargs`, `pronargdefaults` = `ndefaults`, `prorettype` = `ret`, `proargtypes` =
 //! `d::oidvector(arg_types)`, `proallargtypes` = `oid[]` of `all_arg_types` (NULL when empty),
 //! `proargmodes` = `"char"[]` of `arg_modes` (NULL when empty), `proargnames` = `text[]` of
@@ -63,8 +63,6 @@ use pgarbor_types::{registry, Datum};
 
 /// `proowner` / `oprowner` / `lanowner` of every builtin object (the bootstrap superuser).
 const BOOTSTRAP_SUPERUSER: Oid = 10;
-/// `prorows` of set-returning builtin functions.
-const SRF_PROC_ROWS: f32 = 1000.0;
 /// `prolang` of SQL-language builtins.
 const LANG_SQL: Oid = 14;
 
@@ -328,8 +326,12 @@ fn user_variadic_elem(f: &Function) -> Oid {
 fn builtin_proc_row(schema: &'static SystemRel, p: &BuiltinProc, snap: &CatalogSnapshot) -> Result<Row> {
     let is_sql = p.lang == LANG_SQL;
     let procost = catalog_data::builtin_cost(p.oid);
-    let prorows = if p.retset { SRF_PROC_ROWS } else { 0.0 };
-    let prosrc = if p.prosrc.is_empty() && is_sql { p.name } else { p.prosrc };
+    let prorows = catalog_data::builtin_rows(p.oid, p.retset);
+    let prosrc = match catalog_data::builtin_sql_source(p.oid) {
+        Some(src) if p.prosrc.is_empty() => src,
+        _ if p.prosrc.is_empty() && is_sql => p.name,
+        _ => p.prosrc,
+    };
     let acl = snap.builtin_routine_acl(p.oid);
     let mut b = RowBuilder::new(schema);
     b.set("oid", d::oid(p.oid))
@@ -347,7 +349,7 @@ fn builtin_proc_row(schema: &'static SystemRel, p: &BuiltinProc, snap: &CatalogS
         .set("proisstrict", d::bool_(p.strict))
         .set("proretset", d::bool_(p.retset))
         .set("provolatile", d::char_(p.volatility.as_char() as u8))
-        .set("proparallel", d::char_(b's'))
+        .set("proparallel", d::char_(catalog_data::builtin_parallel(p.oid)))
         .set("pronargs", d::int2(p.nargs as i16))
         .set("pronargdefaults", d::int2(p.ndefaults as i16))
         .set("prorettype", d::oid(p.ret))

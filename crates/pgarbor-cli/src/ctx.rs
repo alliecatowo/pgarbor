@@ -23,21 +23,72 @@ pub struct Ctx {
     pub verbose: u8,
     pub out: Box<dyn Write>,
     pub err: Box<dyn Write>,
+    /// The real stdout while `\o FILE` redirects `out` (shell only); restored by `\o`.
+    pub saved_out: Option<Box<dyn Write>>,
+    /// True when stdout is a terminal that can show decoration (`TERM` is not `dumb`). Only the
+    /// extras that are off for pipes and files (hints, the first-run guide) look at it.
+    pub terminal: bool,
+    /// ANSI color on stdout (`crate::style`); always false for explicit sinks unless set.
+    pub color_out: bool,
+    /// ANSI color on stderr (labels, `pgarbor: error:`).
+    pub color_err: bool,
+    /// psql's `psql:FILE:LINE: ` before the messages of a script file; empty elsewhere.
+    pub at: String,
+    /// A command of the shell reported an error since this was last cleared.
+    pub failed: bool,
+    /// Progress lines on stderr: stderr is a terminal, and not `--quiet` or `--json`.
+    pub progress: bool,
+    /// When the progress line was last drawn, and whether one is on screen now.
+    progress_at: Option<std::time::Instant>,
 }
 
 impl Ctx {
     /// Real stdout/stderr.
-    pub fn stdio(json: bool, quiet: bool, verbose: u8) -> Ctx {
-        Ctx { json, quiet, verbose, out: Box::new(std::io::stdout()), err: Box::new(std::io::stderr()) }
+    pub fn stdio(json: bool, quiet: bool, verbose: u8, when: crate::style::ColorWhen) -> Ctx {
+        use crate::style::{enabled, Stream};
+        let terminal = crate::suggest::extras_on(crate::line_edit::terminal_supports_editing());
+        let color_out = enabled(when, Stream::Stdout);
+        let color_err = enabled(when, Stream::Stderr);
+        let progress = crate::style::ansi_terminal(Stream::Stderr) && !quiet && !json;
+        Ctx { json, quiet, verbose, out: Box::new(std::io::stdout()), err: Box::new(std::io::stderr()), color_out, color_err, progress, progress_at: None, saved_out: None, terminal, at: String::new(), failed: false }
     }
-    /// Sinks supplied by a test.
+    /// Sinks supplied by a test. Never a terminal, so extras stay off.
     pub fn with_sinks(json: bool, out: Box<dyn Write>, err: Box<dyn Write>) -> Ctx {
-        Ctx { json, quiet: false, verbose: 0, out, err }
+        Ctx { json, quiet: false, verbose: 0, out, err, saved_out: None, terminal: false, color_out: false, color_err: false, progress: false, progress_at: None, at: String::new(), failed: false }
+    }
+    /// A suggested next command, printed on stdout only on a terminal (never with `--json` or
+    /// `--quiet`). Pipes and files get nothing extra.
+    pub fn hint(&mut self, line: &str) {
+        if self.terminal && !self.json && !self.quiet {
+            let _ = writeln!(self.out, "{line}");
+            let _ = self.out.flush();
+        }
     }
     /// One line on stdout (flushed: harnesses wait on lines like `pgarbor: listening on ...`).
     pub fn out_line(&mut self, line: &str) {
         let _ = writeln!(self.out, "{line}");
         let _ = self.out.flush();
+    }
+    /// Redraw the progress line on stderr (`\r` plus erase-to-end-of-line) at most every 200 ms.
+    /// `line` is only built when it will be drawn. Nothing happens unless `progress` is set.
+    pub fn progress(&mut self, line: impl FnOnce() -> String) {
+        if !self.progress {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if self.progress_at.is_some_and(|at| now.duration_since(at) < std::time::Duration::from_millis(200)) {
+            return;
+        }
+        self.progress_at = Some(now);
+        let _ = write!(self.err, "\r{}\x1b[K", line());
+        let _ = self.err.flush();
+    }
+    /// Erase the progress line, if one is on screen. Call before anything else is printed to stderr.
+    pub fn progress_clear(&mut self) {
+        if self.progress_at.take().is_some() {
+            let _ = write!(self.err, "\r\x1b[K");
+            let _ = self.err.flush();
+        }
     }
     /// Informational line on stderr unless `--quiet` or `--json`.
     pub fn info(&mut self, line: &str) {
@@ -120,6 +171,7 @@ impl CliError {
 
     /// Print per the module docs.
     pub fn render(&self, ctx: &mut Ctx) {
+        ctx.progress_clear();
         if ctx.json {
             let v = serde_json::json!({
                 "error": {
@@ -133,12 +185,14 @@ impl CliError {
             });
             let _ = writeln!(ctx.err, "{v}");
         } else {
-            let _ = writeln!(ctx.err, "pgarbor: error: {}", self.message);
+            let label = crate::style::paint(ctx.color_err, crate::style::SGR_ERROR, "error");
+            let _ = writeln!(ctx.err, "pgarbor: {label}: {}", self.message);
             if let Some(d) = &self.detail {
                 let _ = writeln!(ctx.err, "  detail: {d}");
             }
             if let Some(h) = &self.hint {
-                let _ = writeln!(ctx.err, "  hint: {h}");
+                let label = crate::style::paint(ctx.color_err, crate::style::SGR_HINT, "hint");
+                let _ = writeln!(ctx.err, "  {label}: {h}");
             }
         }
         let _ = ctx.err.flush();

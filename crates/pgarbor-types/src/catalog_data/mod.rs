@@ -19,6 +19,7 @@ pub mod casts;
 pub mod operators;
 mod pgarbor_procs;
 pub mod proc_costs;
+pub mod sql_bodies;
 mod procs;
 pub mod types;
 
@@ -359,7 +360,8 @@ impl BuiltinAggregate {
     }
 }
 
-pub use proc_costs::{builtin_cost, builtin_leakproof};
+pub use proc_costs::{builtin_cost, builtin_leakproof, builtin_parallel, builtin_rows};
+pub use sql_bodies::{builtin_sql_body, builtin_sql_source};
 
 /// Binary search a builtin type row by OID.
 pub fn builtin_type(oid: Oid) -> Option<&'static BuiltinType> {

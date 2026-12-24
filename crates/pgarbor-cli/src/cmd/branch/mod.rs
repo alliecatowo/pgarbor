@@ -23,6 +23,7 @@ pub mod hints;
 pub mod link;
 pub mod reset_compare;
 pub mod snapshot;
+pub mod tree;
 
 /// Route a `branch` subcommand.
 pub fn run(ctx: &mut Ctx, cmd: &BranchCommand) -> CliResult<Exit> {

@@ -8,6 +8,7 @@ use std::path::Path;
 use pgarbor::{PgError, Session, SessionOptions, SqlState};
 
 use crate::cli::{ExecArgs};
+use crate::cmd::shell_tools;
 use crate::ctx::{CliError, CliResult, Ctx};
 use crate::exit::Exit;
 use crate::open::{open_database, OpenSpec};
@@ -34,6 +35,10 @@ pub fn run(ctx: &mut Ctx, args: &ExecArgs) -> CliResult<Exit> {
     };
 
     let items = split_script(&sql)?;
+    let interval = match args.watch {
+        Some(seconds) => Some(shell_tools::watch_interval(seconds).map_err(CliError::usage)?),
+        None => None,
+    };
     let target = resolve_target(args.file.as_deref(), &args.target)?;
     let db = open_database(&target.db_path, &OpenSpec { read_only: args.read_only, ..OpenSpec::existing() })?;
     let branch = match bind_branch(&db, &target) {
@@ -45,10 +50,17 @@ pub fn run(ctx: &mut Ctx, args: &ExecArgs) -> CliResult<Exit> {
         SessionOptions { user: args.user.clone(), database: args.database.clone(), application_name: "pgarbor exec".into(), ..SessionOptions::default() },
     ) {
         Ok(session) => session,
-        Err(error) => { let _ = db.close(); return Err(CliError::from(error)); }
+        Err(error) => {
+            let error = crate::paths::terminal_branch_hint(&db, CliError::from(error));
+            let _ = db.close();
+            return Err(error);
+        }
     };
 
-    let result = execute_items(ctx, args, &mut session, &branch, &items);
+    let result = match interval {
+        None => execute_items(ctx, args, &mut session, &branch, &items),
+        Some(interval) => watch_items(ctx, args, &mut session, &branch, &items, interval),
+    };
     session.close();
     let close_result = db.close().map_err(CliError::from);
     match (result, close_result) {
@@ -67,6 +79,17 @@ fn read_stdin() -> CliResult<String> {
     let mut text = String::new();
     std::io::stdin().read_to_string(&mut text).map_err(|e| CliError::io("could not read stdin", &e))?;
     Ok(text)
+}
+
+/// `--watch`: run the items again every interval until Ctrl-C. A failed run does not stop it; the
+/// exit status is that of the last run.
+fn watch_items(ctx: &mut Ctx, args: &ExecArgs, session: &mut Session, branch: &str, items: &[crate::sql_script::ScriptItem], interval: std::time::Duration) -> CliResult<Exit> {
+    let mut last = Exit::OK;
+    shell_tools::watch_loop(ctx, interval, |ctx| {
+        last = execute_items(ctx, args, session, branch, items)?;
+        Ok(false)
+    })?;
+    Ok(last)
 }
 
 fn execute_items(ctx: &mut Ctx, args: &ExecArgs, session: &mut Session, branch: &str, items: &[crate::sql_script::ScriptItem]) -> CliResult<Exit> {
@@ -97,8 +120,9 @@ fn execute_items(ctx: &mut Ctx, args: &ExecArgs, session: &mut Session, branch: 
             },
             ItemKind::CopyFromStdin { .. } | ItemKind::Statement => {
                 let copy = crate::copy_io::install(session, item);
-                let output = session.simple_query_raw(&item.text);
+                let mut output = session.simple_query_raw(&item.text);
                 session.set_copy_channel(None);
+                if !ctx.json { crate::copy_io::hide_stdout_tags(&item.text, &mut output); }
                 let copied = copy.take();
                 if !ctx.json {
                     ctx.out.write_all(&copied).map_err(|e| CliError::io("could not write COPY data", &e))?;
@@ -127,7 +151,7 @@ fn execute_items(ctx: &mut Ctx, args: &ExecArgs, session: &mut Session, branch: 
                             error: Some(ErrorJson::from(&error)),
                         });
                     } else {
-                        crate::render::print_error(ctx, &item.text, &error)?;
+                        crate::render::print_error_in(ctx, session, &item.text, &error)?;
                     }
                     if !args.continue_on_error { break; }
                 }
@@ -143,7 +167,7 @@ fn execute_items(ctx: &mut Ctx, args: &ExecArgs, session: &mut Session, branch: 
                 failed = true;
                 if ctx.json {
                     report.statements.push(ExecStatementJson { index: report.statements.len() + 1, sql: "COMMIT".into(), tag: None, earlier: Vec::new(), columns: None, rows: None, notices: Vec::new(), copy_data: None, error: Some(ErrorJson::from(&error)) });
-                } else { crate::render::print_error(ctx, "COMMIT", &error)?; }
+                } else { crate::render::print_error_in(ctx, session, "COMMIT", &error)?; }
             } else if !ctx.json {
                 for output in &output.statements { crate::render::print_result(ctx, session, output, args.format)?; }
             }
@@ -163,13 +187,13 @@ mod tests {
 
     #[test]
     fn exec_command_prints_table() {
-        let args = ExecArgs { file: None, target: TargetFlags::default(), user: "postgres".into(), database: "postgres".into(), command: Some("select 1".into()), script: None, continue_on_error: false, single_transaction: false, format: FormatArg::Table, read_only: false };
+        let args = ExecArgs { file: None, target: TargetFlags::default(), user: "postgres".into(), database: "postgres".into(), command: Some("select 1".into()), script: None, continue_on_error: false, single_transaction: false, format: FormatArg::Table, read_only: false, watch: None };
         let _ = args;
     }
 
     #[test]
     fn rejects_command_and_script_together() {
-        let args = ExecArgs { file: None, target: TargetFlags::default(), user: "postgres".into(), database: "postgres".into(), command: Some("select 1".into()), script: Some("input.sql".into()), continue_on_error: false, single_transaction: false, format: FormatArg::Table, read_only: false };
+        let args = ExecArgs { file: None, target: TargetFlags::default(), user: "postgres".into(), database: "postgres".into(), command: Some("select 1".into()), script: Some("input.sql".into()), continue_on_error: false, single_transaction: false, format: FormatArg::Table, read_only: false, watch: None };
         let mut ctx = Ctx::with_sinks(false, Box::new(Cursor::new(Vec::<u8>::new())), Box::new(Cursor::new(Vec::<u8>::new())));
         let error = run(&mut ctx, &args).err();
         assert!(error.map(|e| e.exit == Exit::USAGE).unwrap_or(false));
@@ -177,7 +201,7 @@ mod tests {
 
     #[test]
     fn rejects_single_transaction_with_continue_on_error() {
-        let args = ExecArgs { file: None, target: TargetFlags::default(), user: "postgres".into(), database: "postgres".into(), command: Some("select 1/0; select 2".into()), script: None, continue_on_error: true, single_transaction: true, format: FormatArg::Table, read_only: false };
+        let args = ExecArgs { file: None, target: TargetFlags::default(), user: "postgres".into(), database: "postgres".into(), command: Some("select 1/0; select 2".into()), script: None, continue_on_error: true, single_transaction: true, format: FormatArg::Table, read_only: false, watch: None };
         let mut ctx = Ctx::with_sinks(false, Box::new(Cursor::new(Vec::<u8>::new())), Box::new(Cursor::new(Vec::<u8>::new())));
         let error = run(&mut ctx, &args).err();
         assert_eq!(error.as_ref().map(|e| e.exit), Some(Exit::USAGE));
