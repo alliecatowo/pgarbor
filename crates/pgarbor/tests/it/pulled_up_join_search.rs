@@ -47,3 +47,8 @@ fn a_semijoin_below_another_join_leaves_an_order_for_that_join() {
         ),
     ]);
 }
+
+#[test]
+fn a_full_join_tells_the_side_of_a_value_that_simplifies_to_a_constant() {
+    check(&[("SELECT count(*)::text FROM (SELECT coalesce(1, q2.a) AS k3 FROM t1 q2) q4 FULL JOIN e q7 ON q4.k3 = q7.a", "6")]);
+}

@@ -216,9 +216,8 @@ fn named(sel: &BoundSelect, rt: u32, outputs: &[BoundExpr], members: &[u32]) -> 
 #[derive(Clone, Copy, PartialEq)]
 enum Seen {
     Plain,
-    /// In the condition of a full join: an expression without columns would not tell which side it belongs to.
-    Matched,
-    /// An outer join can have made them NULL.
+    /// An outer join can have made them NULL, or they are in the condition of a full join, where the name is what tells
+    /// which side an expression belongs to after it has been simplified (PG `REPLACE_WRAP_VARFREE`).
     Nulled,
 }
 
@@ -274,7 +273,7 @@ impl References<'_> {
             FromItem::Join(j) => {
                 let below = nulled_within(&j.left, self.rt).or_else(|| nulled_within(&j.right, self.rt)).unwrap_or(around);
                 if let Some(q) = &mut j.quals {
-                    let at = if j.kind == JoinKind::Full && !below { Seen::Matched } else { seen(below) };
+                    let at = seen(below || j.kind == JoinKind::Full);
                     walk_expr(q, 0, &mut |e, depth| self.visit(e, depth, at))?;
                 }
                 self.item(&mut j.left, below, entries)?;
@@ -338,7 +337,6 @@ fn merge(sel: &mut BoundSelect, part: Part, place: &Place) -> Result<()> {
                 let output = outputs.get(i).ok_or_else(|| PgError::internal("column of a sub-query out of range"))?.clone();
                 let stays = match at {
                     Seen::Plain => false,
-                    Seen::Matched => !output.any(&mut |e| matches!(&e.kind, ExprKind::Column(c) if c.levels_up == 0)),
                     Seen::Nulled => by_name.nulled[i],
                 };
                 (output, stays || by_name.always[i])
