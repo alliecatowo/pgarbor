@@ -232,3 +232,13 @@ fn table_list_after_a_routine_keyword_named_table_grants_every_table() {
     execute(&mut s, "REVOKE SELECT ON routine.t, public.u FROM r");
     assert_eq!(one(&mut s, acl), Datum::text("t={postgres=arwdDxtm/postgres} u={postgres=arwdDxtm/postgres}"));
 }
+
+#[test]
+fn routine_list_with_a_non_name_entry_is_a_syntax_error_before_any_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_db, mut s) = new_session(&dir);
+    execute(&mut s, "CREATE ROLE r; CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'select 1'");
+    assert_eq!(error(&mut s, "GRANT EXECUTE ON FUNCTION f(), 42 TO r"), ("42601".into(), "syntax error at or near \"42\"".into()));
+    assert_eq!(one(&mut s, "SELECT proacl::text FROM pg_proc WHERE proname = 'f'"), Datum::Null);
+    execute(&mut s, "DROP FUNCTION f; DROP ROLE r");
+}
