@@ -108,7 +108,9 @@ pub(crate) fn paths(st: &PlannerState, inputs: &[Input], goal: &Goal, shape: Sha
             let mut sorted = Vec::with_capacity(inputs.len());
             for Input { rel, keys } in inputs {
                 let own = order.iter().filter_map(|o| goal.order.iter().position(|k| k == o).and_then(|i| keys.get(i)).cloned());
-                let own = rel.equal.needed(&own.collect::<Vec<_>>());
+                // Constants add nothing. Two keys that one input fills with the same value are still two keys (PG compares
+                // the pathkeys of the whole relation).
+                let own: Vec<SortKeySpec> = own.filter(|k| !rel.equal.redundant(&k.expr, &[])).collect();
                 sorted.push(match rel.sorted(&own, *by_startup) {
                     Some(path) => Rc::clone(path),
                     None => Rc::new(crate::paths::sort(st, rel.cheapest()?, own, 0, 1.0, kept)),
