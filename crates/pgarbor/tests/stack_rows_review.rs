@@ -90,3 +90,24 @@ fn in_runs_the_volatile_sort_of_its_subquery_once() {
     assert_eq!(got, vec![vec![Datum::Int4(1)], vec![Datum::Int4(2)]]);
     assert_eq!(rows(&mut s, "SELECT last_value FROM s"), vec![vec![Datum::Int8(2)]]);
 }
+
+#[test]
+fn the_whole_row_of_an_unmatched_join_alias_is_null() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    for join in ["CROSS JOIN", "FULL JOIN", "LEFT JOIN"] {
+        let on = if join == "CROSS JOIN" { "" } else { " ON true" };
+        let sql = format!(
+            "SELECT to_jsonb(j) IS NULL FROM (VALUES (0), (1)) AS l(x) \
+             LEFT JOIN ((VALUES (1)) AS a(y) {join} (VALUES (2)) AS b(z){on}) AS j ON l.x = 1 ORDER BY l.x"
+        );
+        assert_eq!(rows(&mut s, &sql), vec![vec![Datum::Bool(true)], vec![Datum::Bool(false)]], "{join}");
+    }
+    // A matched row of NULL columns is not NULL.
+    let sql = "SELECT to_jsonb(j) IS NULL FROM (VALUES (0)) AS l(x) \
+               LEFT JOIN ((VALUES (NULL::int4)) AS a(y) CROSS JOIN (VALUES (NULL::int4)) AS b(z)) AS j ON true";
+    assert_eq!(rows(&mut s, sql), vec![vec![Datum::Bool(false)]]);
+    let sql = "SELECT to_jsonb(j) IS NULL FROM ((VALUES (1)) AS a(y) CROSS JOIN (VALUES (2)) AS b(z)) AS j \
+               RIGHT JOIN (VALUES (0)) AS l(x) ON false";
+    assert_eq!(rows(&mut s, sql), vec![vec![Datum::Bool(true)]]);
+}

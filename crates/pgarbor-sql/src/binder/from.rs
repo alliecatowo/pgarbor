@@ -231,7 +231,7 @@ pub fn bind_table_factor(b: &mut Binder, tf: &TableFactor, lateral_ok: bool) -> 
             b.scope_mut()?.alias_floor = outer;
             let item = item?;
             if let Some(alias) = alias {
-                join::apply_join_alias(b, base, alias)?;
+                join::apply_join_alias(b, base, alias, &item)?;
             }
             Ok(item)
         }
