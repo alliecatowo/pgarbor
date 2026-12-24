@@ -1368,6 +1368,24 @@ pub(crate) fn drops_junk(node: &PlanNode) -> bool {
         && p.exprs.iter().enumerate().all(|(i, e)| matches!(&e.kind, ExprKind::InputRef(slot) if *slot as usize == i))
 }
 
+/// The output of the scan under a DELETE: PG's scan returns only the row identity, the deleted row is read back by it.
+fn delete_scan_output(slot: Option<u32>, child: &PlanNode) -> Option<(Vec<BoundExpr>, u32)> {
+    if !is_plain_scan(child) {
+        return None;
+    }
+    let rowid = child.vars.get(slot? as usize)?.clone();
+    Some((vec![rowid], terms_level(child)))
+}
+
+/// A table scan, possibly under filters: its output is the table row.
+fn is_plain_scan(node: &PlanNode) -> bool {
+    match &node.kind {
+        NodeKind::SeqScan(_) | NodeKind::IndexScan(_) | NodeKind::BitmapHeapScan(_) => true,
+        NodeKind::Filter(f) => is_plain_scan(&f.input),
+        _ => false,
+    }
+}
+
 /// Annotate a shown node: its children (the inner side of a nested loop runs with the rendered `inner_params` pushed),
 /// then the names of the sub-selects folded into it, then its properties.
 fn ann_shown(
@@ -1383,6 +1401,10 @@ fn ann_shown(
         NodeKind::NestedLoop(n) => Some(n.inner_params.clone()),
         _ => None,
     };
+    let delete_slot = match &node.kind {
+        NodeKind::ModifyTable(m) if m.op == ModifyOp::Delete => m.rowid_slot,
+        _ => None,
+    };
     let mut under: Vec<Known> = Vec::new();
     let mut input = Given::default();
     for (i, child) in node.children_mut().into_iter().enumerate() {
@@ -1392,7 +1414,11 @@ fn ann_shown(
             let texts = render_all(st, params, scope)?;
             outer.push(texts);
         }
-        let given = ann(st, child, Pending::default(), outer, visited);
+        let mut child_pend = Pending::default();
+        if i == 0 {
+            child_pend.output = delete_scan_output(delete_slot, child);
+        }
+        let given = ann(st, child, child_pend, outer, visited);
         if params.is_some() {
             outer.pop();
         }
