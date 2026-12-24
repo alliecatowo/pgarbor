@@ -9,6 +9,7 @@ use pgarbor_catalog::env::CatalogEnv;
 use pgarbor_common::{Oid, Result};
 use pgarbor_sql::ir::{BoundExpr, ExprKind, OpExpr};
 use pgarbor_sql::predicate::strip_relabel;
+use pgarbor_types::compare::has_default_comparison;
 use pgarbor_types::TypeId;
 
 use super::problem::{is_column, Clause, Problem, Special};
@@ -18,6 +19,19 @@ use crate::pushdown::is_volatile;
 
 const BTREE: Oid = 403;
 const EQUAL: i16 = 3;
+const ARRAY_EQ_OPERATOR: Oid = 1070;
+const RECORD_EQ_OPERATOR: Oid = 2988;
+
+/// Whether PostgreSQL may read `x = x` as `x IS NOT NULL`: only for a strict operator that merge joins
+/// (`op_mergejoinable`). Arrays and rows do only when their parts have a btree comparison. Else the operator stays, to
+/// be run, and to fail or to answer false if it does.
+pub(crate) fn may_test_null(env: &CatalogEnv, o: &OpExpr) -> bool {
+    let container = matches!(o.op.op, ARRAY_EQ_OPERATOR | RECORD_EQ_OPERATOR);
+    o.op.strict
+        && env.operator_info(o.op.op).is_some_and(|i| i.can_merge)
+        && !env.families_of(o.op.op, BTREE, EQUAL).is_empty()
+        && (!container || o.args.first().is_some_and(|a| has_default_comparison(env, a.ty.oid)))
+}
 
 /// What the catalog says about an operator that a join could use.
 #[derive(Clone, Debug)]
@@ -147,7 +161,7 @@ impl Problem {
         let (op, collation) = (o.op.op, o.op.collation);
         let Some((a, b)) = clause.operands().map(|(a, b)| (a.clone(), b.clone())) else { return Ok(Some(clause)) };
         if same(&a, &b) {
-            if o.op.strict {
+            if may_test_null(st.ctx.env, o) {
                 // `x = x` only drops the rows in which x is NULL.
                 let mut test = self.condition(st, Problem::not_null(a), clause.required);
                 (test.filters, test.constant, test.security) = (clause.filters, clause.constant, clause.security);
