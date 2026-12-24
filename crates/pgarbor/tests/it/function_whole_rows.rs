@@ -51,3 +51,20 @@ fn view_over_the_whole_row_of_a_function_follows_renames() {
     // So the table can still change its columns.
     execute(s, "ALTER TABLE tt2 ADD COLUMN y int");
 }
+
+#[test]
+fn view_over_the_whole_row_of_a_function_after_a_column_is_dropped() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TABLE u(x int, y text)");
+    execute(s, "INSERT INTO u VALUES (1, 'a')");
+    execute(s, "CREATE FUNCTION gu() RETURNS SETOF u LANGUAGE plpgsql AS $$ BEGIN RETURN QUERY SELECT * FROM u; END $$");
+    execute(s, "CREATE VIEW v AS SELECT q FROM gu() q");
+    execute(s, "ALTER TABLE u DROP COLUMN x");
+    assert_eq!(rows(s, "SELECT q::text FROM v"), [[Datum::text("(a)")]]);
+    let direct = rows(s, "SELECT q::text, (q).y, to_jsonb(q)::text FROM gu() q");
+    assert_eq!(direct, [[Datum::text("(a)"), Datum::text("a"), Datum::text("{\"y\": \"a\"}")]]);
+    execute(s, "ALTER TABLE u ADD COLUMN z int DEFAULT 5");
+    assert_eq!(rows(s, "SELECT q::text FROM v"), [[Datum::text("(a,5)")]]);
+}
