@@ -440,6 +440,7 @@ mod tests {
         let ctx = bind_ctx(&env);
         let src = SourceMap::new("delete from pg_proc");
         let mut b = Binder::new(&ctx, &src);
+        b.scopes.push(QueryScope::new(ScopeKind::Insert));
         // Whether the user may write it is the executor's check, as in PostgreSQL.
         assert!(open_target_table(&mut b, &ObjectName::from(Ident::new("pg_class")), None, DmlKind::Delete, false).is_ok());
         let name = ObjectName::from(Ident::new("pg_roles"));
