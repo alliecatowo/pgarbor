@@ -2080,8 +2080,9 @@ fn show_inherited_projection(node: &mut PlanNode) {
     let computes = m.update.as_ref().is_some_and(|u| {
         u.assignments.iter().any(|(_, value)| !matches!(value.kind, ExprKind::InputRef(_) | ExprKind::Column(_)))
     });
-    // A gate or a dummy is a `Result` already.
-    if !inherited || !computes || matches!(m.input.kind, NodeKind::Result(_) | NodeKind::Filter(_)) {
+    // A join or a scan computes the values itself, but the scans of an inheritance tree are planned apart from them.
+    let apart = matches!(m.input.kind, NodeKind::Append(_) | NodeKind::SeqScan(_) | NodeKind::IndexScan(_) | NodeKind::BitmapHeapScan(_));
+    if !inherited || !computes || !apart {
         return;
     }
     let (vars, out, est) = (m.input.vars.clone(), m.input.out.clone(), m.input.est);
