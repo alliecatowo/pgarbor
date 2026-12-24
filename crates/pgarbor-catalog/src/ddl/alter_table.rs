@@ -369,7 +369,8 @@ impl<'a> CatalogTxn<'a> {
                 match dependent.class {
                     ObjClass::Relation if dependent.sub_id != 0 => continue,
                     ObjClass::Relation => match snapshot.relation(dependent.oid) {
-                        Some(r) if r.rowtype == ty || r.kind == RelKind::CompositeType => continue,
+                        // A typed table's columns follow the type, and so does a composite's row.
+                        Some(r) if r.rowtype == ty || r.of_type == Some(ty) || r.kind == RelKind::CompositeType => continue,
                         Some(r) if matches!(r.kind, RelKind::View | RelKind::MatView) => rule = "rule _RETURN on ",
                         _ => {}
                     },
