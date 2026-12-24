@@ -8428,9 +8428,10 @@ fn column_not_null_no_inherit(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
             out.append(&mut moved);
             copied = at;
         }
+        // Brackets nest too: the comma of `DEFAULT ARRAY[1, 2]` separates array elements, not table elements.
         match toks[at].token {
-            Token::LParen => depth += 1,
-            Token::RParen => depth -= 1,
+            Token::LParen | Token::LBracket => depth += 1,
+            Token::RParen | Token::RBracket => depth -= 1,
             _ => {}
         }
         if depth == 1 && matches!(toks[at].token, Token::LParen | Token::Comma) {
@@ -10403,6 +10404,26 @@ mod tests {
     }
 
     /// A qualifier word after a period is a field of a function name in the DEFAULT, not a constraint.
+    /// The comma of `ARRAY[1, 2]` is not a table element: the NOT NULL NO INHERIT attribute moves behind column `a`.
+    #[test]
+    fn not_null_no_inherit_after_an_array_literal_names_the_column() {
+        let sql = "CREATE TABLE t (a integer[] DEFAULT ARRAY[1, 2] NOT NULL NO INHERIT, b int)";
+        let tokens = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize_with_location().expect("tokenizes");
+        let words: Vec<String> = column_not_null_no_inherit(tokens).iter().filter_map(|t| bare_word(&t.token)).collect();
+        assert!(words.windows(5).any(|w| w.join(" ") == "NOT NULL A NO INHERIT"), "{words:?}");
+    }
+
+    /// PostgreSQL 18.6 accepts a NOT NULL NO INHERIT column constraint on a column added by ALTER TABLE.
+    #[test]
+    fn alter_add_column_not_null_no_inherit_parses() {
+        for sql in [
+            "ALTER TABLE tb ADD COLUMN a integer NOT NULL NO INHERIT",
+            "ALTER TABLE tb ADD COLUMN c integer[] DEFAULT ARRAY[1, 2] NOT NULL NO INHERIT",
+        ] {
+            assert!(parse(sql).is_ok(), "{sql}");
+        }
+    }
+
     #[test]
     fn domain_default_with_a_qualified_function_keeps_the_call() {
         for sql in [
