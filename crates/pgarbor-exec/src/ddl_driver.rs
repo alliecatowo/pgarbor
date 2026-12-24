@@ -17,10 +17,13 @@
 //! On any error nothing is cleaned up here: the surrounding transaction discards the statement's
 //! writes (implicit txn) or becomes failed (explicit txn).
 use pgarbor_catalog::row_versions::RowVersion;
-use pgarbor_catalog::{CatalogTxn, DdlOutcome, FollowUp};
+use pgarbor_catalog::{CatalogSnapshot, CatalogTxn, DdlOutcome, FollowUp, ObjectAddress};
+use pgarbor_catalog::ddl::spec::{ColumnSpec, ConstraintSpecKind, CreateTableSpec};
+use pgarbor_catalog::model::{ObjClass, ObjKind, RelKind};
 use std::ops::Bound;
 
-use pgarbor_common::{KvIter, KvRead, Result};
+use pgarbor_sql::ir::AlterTableCmd;
+use pgarbor_common::{KvIter, KvRead, Oid, Result};
 
 use crate::after::check_not_in_use;
 use crate::context::ExecContext;
@@ -68,12 +71,177 @@ pub fn run_shared_ddl<T>(
     run_ddl(cx, f)
 }
 
+/// Run `f` as parallel DDL if `parallel`: its catalog writes share the catalog lock with other
+/// transactions (contracts/amendments/catalog-parallel-ddl.md). The caller must have made sure that
+/// no such transaction can change what `f` changes or drop what it comes to depend on.
+pub(crate) fn with_parallel_ddl<T>(
+    cx: &mut ExecContext,
+    parallel: bool,
+    f: impl FnOnce(&mut ExecContext) -> Result<T>,
+) -> Result<T> {
+    let before = cx.txn.set_parallel_ddl(parallel);
+    let result = f(cx);
+    cx.txn.set_parallel_ddl(before);
+    result
+}
+
+/// Whether this transaction created the relation, so no other one can see it.
+pub(crate) fn own_relation(cx: &ExecContext, relation: Oid) -> Result<bool> {
+    let key = pgarbor_catalog::persist::keys::object_key(ObjKind::Relation, relation);
+    Ok(cx.txn.committed_get(&key)?.is_none() && cx.txn.get(&key)?.is_some())
+}
+
+/// Which statements run as parallel DDL. An event trigger runs user commands within the statement,
+/// which would run as parallel DDL too.
+fn parallel_allowed(cx: &ExecContext) -> bool {
+    cx.se.env.snapshot().event_triggers().next().is_none()
+}
+
+fn uses_relation(a: &ObjectAddress) -> bool {
+    a.class == ObjClass::Relation && a.oid >= pgarbor_common::FIRST_NORMAL_OID
+}
+
+/// A column that does not make its table depend on a relation or a relation's row type, which a
+/// parallel `DROP TABLE` could remove.
+fn free_column(cx: &ExecContext, c: &ColumnSpec) -> bool {
+    let data = cx.se.env.snapshot().data();
+    let oid = c.type_id.oid;
+    // Row types of relations and their array types are not among the stored types.
+    let row_type = oid >= pgarbor_common::FIRST_NORMAL_OID
+        && !data.types.contains_key(&oid)
+        && !data.types.values().any(|t| t.array_type == oid);
+    let exprs = c.default.iter().chain(c.generated.iter().map(|g| &g.expr));
+    !row_type && !exprs.flat_map(|e| &e.depends_on).any(uses_relation)
+}
+
+fn free_constraint(c: &ConstraintSpecKind) -> bool {
+    match c {
+        ConstraintSpecKind::ForeignKey { .. } => false,
+        ConstraintSpecKind::Check { expr, .. } => !expr.depends_on.iter().any(uses_relation),
+        _ => true,
+    }
+}
+
+/// A plain `CREATE TABLE` writes only objects it creates.
+pub(crate) fn parallel_create_table(cx: &ExecContext, spec: &CreateTableSpec) -> bool {
+    parallel_allowed(cx)
+        && spec.kind == RelKind::Table
+        && spec.inherits.is_empty()
+        && spec.extra.partition_of.is_none()
+        && spec.columns.iter().all(|c| free_column(cx, c))
+        && spec.constraints.iter().all(|c| free_constraint(&c.kind))
+}
+
+/// `ALTER TABLE` of a table this transaction created, for the sub-commands that write nothing but
+/// that table and others it created.
+pub(crate) fn parallel_alter_table(cx: &ExecContext, table: Oid, commands: &[AlterTableCmd]) -> Result<bool> {
+    if !own_relation(cx, table)? || !stands_alone(cx, table)? {
+        return Ok(false);
+    }
+    for command in commands {
+        let free = match command {
+            AlterTableCmd::AddColumn { spec, .. } => free_column(cx, spec),
+            AlterTableCmd::SetDefault { expr, .. } => !expr.iter().flat_map(|e| &e.depends_on).any(uses_relation),
+            AlterTableCmd::AddConstraint(c) => match &c.kind {
+                ConstraintSpecKind::ForeignKey { ref_table, .. } => own_relation(cx, *ref_table)?,
+                kind => free_constraint(kind),
+            },
+            AlterTableCmd::DropColumn { cascade, .. } | AlterTableCmd::DropConstraint { cascade, .. } => !cascade,
+            AlterTableCmd::SetNotNull { .. } | AlterTableCmd::DropNotNull { .. } => true,
+            _ => false,
+        };
+        if !free {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// `CREATE INDEX` writes the index and flags of its table, which its `SHARE` lock keeps from every
+/// statement that would change anything else there.
+pub(crate) fn parallel_create_index(cx: &ExecContext, table: Oid) -> bool {
+    let snapshot = cx.se.env.snapshot();
+    parallel_allowed(cx)
+        && snapshot.relation(table).is_some_and(|r| matches!(r.kind, RelKind::Table | RelKind::MatView))
+}
+
+/// A table whose locks cover every row that altering, emptying or dropping it writes, and which runs
+/// no user code then: either it has no ties to other relations, or it and they are all this
+/// transaction's own.
+pub(crate) fn stands_alone(cx: &ExecContext, table: Oid) -> Result<bool> {
+    let snapshot = cx.se.env.snapshot();
+    let Some(relation) = snapshot.relation(table) else { return Ok(false) };
+    if !parallel_allowed(cx)
+        || !snapshot.publications().is_empty()
+        || relation.kind != RelKind::Table
+        || snapshot.data().triggers.values().any(|t| t.relation == table)
+    {
+        return Ok(false);
+    }
+    let mut tied: Vec<Oid> = snapshot.inheritance_tree(table);
+    tied.extend(relation.inherits.iter().copied().chain(relation.partition_of.as_ref().map(|(p, _)| *p)));
+    tied.extend(snapshot.foreign_keys_referencing(table).iter().map(|c| c.table));
+    tied.extend(snapshot.constraints_of(table).iter().filter_map(|c| c.fk.as_ref().map(|f| f.ref_table)));
+    if tied.iter().all(|&other| other == table) {
+        return Ok(true);
+    }
+    for other in tied.into_iter().chain([table]) {
+        if !own_relation(cx, other)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Before a parallel `CREATE` writes anything: wait for a transaction that is creating the same name.
+/// If one committed, the statement starts again and finds it (`ddl_objects::name_lost_wait`).
+pub(crate) fn lock_new_name(cx: &mut ExecContext, namespace: Oid, name: &str) -> Result<()> {
+    cx.txn.lock_object_name(namespace, name)?;
+    if cx.txn.catalog_moved_on()? {
+        return Err(crate::error::catalog_retry());
+    }
+    Ok(())
+}
+
+/// The names a parallel statement chose by itself (indexes, sequences, array types) saw no other
+/// transaction's uncommitted objects. Lock them, and fail as the unique index of the catalog would if
+/// one of them was committed meanwhile.
+fn check_new_names(cx: &mut ExecContext, snapshot: &CatalogSnapshot, created: &[ObjectAddress]) -> Result<()> {
+    let data = snapshot.data();
+    let mut names: Vec<(Oid, Oid, &str)> = created
+        .iter()
+        .filter_map(|a| {
+            let relation = data.relations.get(&a.oid).map(|r| (r.namespace, r.name.as_str()));
+            let index = data.indexes.get(&a.oid).map(|i| (i.namespace, i.name.as_str()));
+            relation.or(index).map(|(namespace, name)| (a.oid, namespace, name))
+        })
+        .collect();
+    names.sort();
+    names.dedup();
+    for &(_, namespace, name) in &names {
+        cx.txn.lock_object_name(namespace, name)?;
+    }
+    if names.is_empty() || !cx.txn.catalog_moved_on()? {
+        return Ok(());
+    }
+    let latest = pgarbor_catalog::persist::load_data(&LatestCatalog { txn: &*cx.txn })?;
+    for (oid, namespace, name) in names {
+        let taken = latest.relations.values().any(|r| r.oid != oid && r.namespace == namespace && r.name == name)
+            || latest.indexes.values().any(|i| i.oid != oid && i.namespace == namespace && i.name == name);
+        if taken {
+            return Err(pgarbor_catalog::errors::object_name_committed_while_waiting("pg_class", "rel", name, namespace));
+        }
+    }
+    Ok(())
+}
+
 /// Run one catalog statement (module docs).
 pub fn run_ddl<T>(
     cx: &mut ExecContext,
     f: impl FnOnce(&mut CatalogTxn) -> Result<T>,
 ) -> Result<(T, DdlOutcome)> {
     cx.txn.lock_ddl()?;
+    let parallel = cx.txn.parallel_ddl();
     let stamp = next_stamp(cx.txn.txn_id());
     let version = RowVersion { xmin: cx.txn.write_xid(), cid: cx.txn.next_command()? };
     let env = cx.se.env.clone();
@@ -96,6 +264,9 @@ pub fn run_ddl<T>(
         let res = ddl.finish_statement(stamp)?;
         (value, res)
     };
+    if parallel {
+        check_new_names(cx, &res.snapshot, &res.outcome.created)?;
+    }
     cx.set_catalog_snapshot(res.snapshot.clone());
     if !res.outcome.dropped.is_empty() {
         crate::event_trigger::note_drop();

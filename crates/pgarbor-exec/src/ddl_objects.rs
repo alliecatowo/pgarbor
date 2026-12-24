@@ -47,6 +47,7 @@ use std::ops::Bound;
 use pgarbor_sql::ir::{ConfigChange, TriggerCommand, BoundCreateDatabase, BoundCreateFunction, BoundCreateView, BoundParameterGrant};
 use pgarbor_sql::RawStatement;
 
+use crate::ddl_driver::{lock_new_name, parallel_create_index, with_parallel_ddl};
 use crate::context::{ExecContext, ParameterRights};
 use crate::ddl_driver::{run_ddl, LatestCatalog};
 use crate::runtime::{Executor, Runtime};
@@ -177,7 +178,11 @@ pub(crate) fn name_lost_wait(cx: &ExecContext, index: NameIndex, namespace: Oid,
     let new_relation = data
         .relations
         .iter()
-        .any(|(oid, r)| r.namespace == namespace && r.name == name && env.snapshot().relation(*oid).is_none());
+        .any(|(oid, r)| r.namespace == namespace && r.name == name && env.snapshot().relation(*oid).is_none())
+        || data
+            .indexes
+            .iter()
+            .any(|(oid, i)| i.namespace == namespace && i.name == name && env.snapshot().index(*oid).is_none());
     let new_type = data.types.iter().any(|(oid, t)| {
         t.namespace == namespace && t.name == name && pgarbor_types::TypeEnv::type_info(env, *oid).is_none()
     });
@@ -244,7 +249,10 @@ pub fn exec_create_index(cx: &mut ExecContext, spec: &IndexSpec) -> Result<ExecR
         return Err(crate::error::relation_lock_not_available(&spec.table.to_string()));
     }
     let read: &[pgarbor_common::Oid] = if concurrently { &[] } else { std::slice::from_ref(&spec.table) };
-    crate::ddl_followup::with_table_rows(cx, read, |cx| create_index(cx, spec, concurrently))
+    let parallel = !concurrently && parallel_create_index(cx, spec.table);
+    with_parallel_ddl(cx, parallel, |cx| {
+        crate::ddl_followup::with_table_rows(cx, read, |cx| create_index(cx, spec, concurrently))
+    })
 }
 
 fn create_index(cx: &mut ExecContext, spec: &IndexSpec, concurrently: bool) -> Result<ExecResult> {
@@ -252,6 +260,11 @@ fn create_index(cx: &mut ExecContext, spec: &IndexSpec, concurrently: bool) -> R
     evaluate_constant_calls(cx, spec)?;
     if concurrently {
         return crate::concurrent_index::create(cx, spec);
+    }
+    if let Some(name) = &spec.name {
+        if let Some(namespace) = cx.se.env.snapshot().relation(spec.table).map(|r| r.namespace) {
+            lock_new_name(cx, namespace, name).map_err(|e| name_lost_wait(cx, NameIndex::Class, namespace, name, e))?;
+        }
     }
     ddl_command(cx, "CREATE INDEX", |ddl| ddl.create_index(spec))
 }
