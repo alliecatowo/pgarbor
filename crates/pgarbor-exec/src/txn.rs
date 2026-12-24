@@ -465,6 +465,11 @@ pub trait ExecTxn: KvWrite {
     fn wait_for_key(&mut self, _key: &[u8], _policy: WaitPolicy) -> Result<bool> {
         Ok(true)
     }
+    /// [`wait_for_key`](Self::wait_for_key) before an in-place update of a catalog row: false for
+    /// an autovacuum worker when another transaction holds the row, which then skips the update.
+    fn wait_for_inplace_update(&mut self, _key: &[u8]) -> Result<bool> {
+        Ok(true)
+    }
     /// Table-level lock (DML: `RowExclusive`/`AccessShare`; DDL: `AccessExclusive`; LOCK TABLE: any).
     /// Returns false only for `NoWait`/`SkipLocked` when the lock is not available.
     fn lock_relation(&mut self, relid: RelId, mode: LockMode, policy: WaitPolicy) -> Result<bool>;
@@ -1141,6 +1146,10 @@ impl ExecTxn for TxnKv<'_> {
 
     fn wait_for_key(&mut self, key: &[u8], policy: WaitPolicy) -> Result<bool> {
         self.txn_mut().wait_for_key(key, policy)
+    }
+
+    fn wait_for_inplace_update(&mut self, key: &[u8]) -> Result<bool> {
+        self.txn_mut().wait_for_inplace_update(key)
     }
 
     fn speculative_begin(&mut self) -> Result<()> {

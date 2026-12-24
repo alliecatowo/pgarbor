@@ -15,6 +15,8 @@ use rand::{Rng, SeedableRng};
 use pgarbor_catalog::model::stats::*;
 use pgarbor_catalog::model::{acl_mode, GeneratedKind, IndexMethod, RelKind, Relation};
 use pgarbor_catalog::acl::RoleGraph;
+use pgarbor_catalog::model::ObjKind;
+use pgarbor_catalog::persist::keys::object_key;
 use pgarbor_catalog::builtin::is_shared_relation;
 use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_catalog::CatalogSnapshot;
@@ -826,7 +828,12 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<(
             stats.analyzed(oid, live, dead, elapsed);
         }
     }
-    // Last, so that the lock of the schema is held only until the commit. PostgreSQL never waits here; when
+    // PG `vac_update_relstats` updates the table's `pg_class` row in place, so it waits for a
+    // transaction that is changing that row, a GRANT for one.
+    if (v.analyze || v.process_main) && !cx.txn.wait_for_inplace_update(&object_key(ObjKind::Relation, oid))? {
+        return Ok(());
+    }
+    // Last, so that the lock of the schema is held only until the commit. It is not waited for; when
     // the lock is taken, the flags stay for the next run.
     if (v.analyze || v.process_main)
         && cx.se.env.snapshot().has_stale_class_flags(oid)
