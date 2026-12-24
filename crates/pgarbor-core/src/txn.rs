@@ -277,8 +277,8 @@ pub struct Txn {
     pub(crate) pinned_snapshot: Option<TxnSnapshot>,
     /// Statements that took a snapshot so far.
     pub(crate) statements: u64,
-    /// The statement (`statements`) that last took a catalog lock.
-    catalog_locked_in: Option<u64>,
+    /// The statement (`statements`) that last wrote a catalog row.
+    catalog_written_in: Option<u64>,
     /// The running statement changes only objects that other catalog writers cannot touch.
     parallel_ddl: bool,
     pub(crate) overlay: Overlay,
@@ -423,7 +423,7 @@ impl Txn {
             pinned_snapshot: None,
             indexed_later: Default::default(),
             statements: 0,
-            catalog_locked_in: None,
+            catalog_written_in: None,
             parallel_ddl: false,
             database_ops: Vec::new(),
             detached_sequences: None,
@@ -976,14 +976,16 @@ impl Txn {
         OwnView { view, overlay: &self.overlay }
     }
 
-    /// Whether the running statement has taken a catalog lock. It may have written catalog rows then,
-    /// which a restart would not undo.
-    pub fn catalog_locked_this_statement(&self) -> bool {
-        self.catalog_locked_in == Some(self.statements)
+    /// Whether the running statement has written catalog rows. A restart would not undo them, so only
+    /// then may a statement that found the catalog changed go on with its older snapshot. A statement that
+    /// has merely taken a catalog lock has written nothing and can still start again.
+    pub fn catalog_written_this_statement(&self) -> bool {
+        self.catalog_written_in == Some(self.statements)
     }
 
-    pub fn note_catalog_lock(&mut self) {
-        self.catalog_locked_in = Some(self.statements);
+    /// Record a catalog row written by the running statement (see [`Txn::catalog_written_this_statement`]).
+    pub fn note_catalog_write(&mut self) {
+        self.catalog_written_in = Some(self.statements);
     }
 
     /// Whether catalog writes share the catalog lock with other transactions.

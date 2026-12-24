@@ -664,20 +664,16 @@ fn renew_snapshot(kv: &mut TxnKv<'_>) -> Result<bool> {
     }
     // With the lock on this database's catalog the statement may have written rows, which a restart
     // would not undo. Only the shared catalogs can have changed then.
-    if kv.txn().catalog_locked_this_statement() { Ok(false) } else { Err(crate::error::catalog_retry()) }
+    if kv.txn().catalog_written_this_statement() { Ok(false) } else { Err(crate::error::catalog_retry()) }
 }
 
 /// Lock a catalog version key for the rest of the transaction; a version committed after this
-/// statement's snapshot makes the statement start again, unless it has the lock already and may have
-/// written. Parallel DDL shares the lock, everything else takes it alone.
+/// statement's snapshot makes the statement start again, unless it has already written catalog rows. Parallel DDL shares the lock, everything else takes it alone.
 fn lock_catalog_version(kv: &mut TxnKv<'_>, key: &[u8], mode: LockMode) -> Result<()> {
-    let locked = kv.txn().catalog_locked_this_statement();
+    let written = kv.txn().catalog_written_this_statement();
     match kv.txn_mut().lock_key(key, mode, WaitPolicy::Block)? {
-        LockOutcome::Unchanged => {
-            kv.txn_mut().note_catalog_lock();
-            Ok(())
-        }
-        LockOutcome::Changed(_) if locked => Ok(()),
+        LockOutcome::Unchanged => Ok(()),
+        LockOutcome::Changed(_) if written => Ok(()),
         LockOutcome::Changed(_) => Err(crate::error::catalog_retry()),
         LockOutcome::NotAvailable => Err(PgError::internal("DDL lock reported NotAvailable under Block policy")),
     }
@@ -1126,7 +1122,7 @@ impl ExecTxn for TxnKv<'_> {
                 &pgarbor_catalog::shared_ddl_lock_key(),
             ])?;
         // A statement that holds a catalog lock may have written, so it cannot start again.
-        if (stale_reader || stale_writer) && !self.txn().catalog_locked_this_statement() {
+        if (stale_reader || stale_writer) && !self.txn().catalog_written_this_statement() {
             return Err(crate::error::catalog_retry());
         }
         let utility = matches!(
@@ -1162,8 +1158,8 @@ impl ExecTxn for TxnKv<'_> {
         }
         for table in tables {
             if !self.txn().relation_matches_head(*table)? {
-                // A restart would not undo what the statement has written under the catalog lock.
-                return Err(match self.txn().catalog_locked_this_statement() {
+                // A restart would not undo what the statement has written to the catalog.
+                return Err(match self.txn().catalog_written_this_statement() {
                     true => PgError::new(pgarbor_common::SqlState::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update"),
                     false => crate::error::catalog_retry(),
                 });
