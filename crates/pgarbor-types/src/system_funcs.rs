@@ -406,10 +406,16 @@ fn column_compression_sql(_args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     Ok(Datum::Null)
 }
 
-/// `pg_collation_for(any)`: `"default"` when the argument type is collatable, NULL otherwise.
+/// PG `pg_collation_for`: the collation of the argument, which the call carries as its input collation
+/// (`PG_GET_COLLATION`). No collation (0, or indeterminate) gives NULL.
 fn collation_for_sql(_args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
-    let collatable = ctx.env.type_info(ctx.arg_type(0).oid).is_some_and(|t| t.is_collatable());
-    Ok(if collatable { Datum::Text("\"default\"".to_string()) } else { Datum::Null })
+    if ctx.collation == 0 || ctx.collation == oids::INDETERMINATE_COLLATION {
+        return Ok(Datum::Null);
+    }
+    match ctx.env.collation_name(ctx.collation) {
+        Some(name) => Ok(Datum::Text(name)),
+        None => Err(PgError::internal(format!("cache lookup failed for collation {}", ctx.collation))),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
