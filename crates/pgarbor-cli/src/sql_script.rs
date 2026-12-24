@@ -493,7 +493,9 @@ mod tests {
     fn a_backslash_semicolon_separates_statements_without_its_backslash() {
         let items = split_script("select 1 as a \\; select 2 as b;\n").expect("valid script");
         let texts: Vec<_> = items.iter().map(|i| i.text.as_str()).collect();
-        assert_eq!(texts, ["select 1 as a", "select 2 as b"], "{items:?}");
+        // psql keeps the blank before the `\;` as it keeps one before a `;` (its error LINE shows
+        // "select 1 + ;" for "select 1 + \;").
+        assert_eq!(texts, ["select 1 as a ", "select 2 as b"], "{items:?}");
     }
 
     #[test]
