@@ -123,3 +123,21 @@ fn joined_catalogs_are_searched_by_the_values_of_outer_rows() {
         ]
     );
 }
+
+/// Zero is the domain of every table constraint, whichever way the rows are found. The counts are
+/// PostgreSQL 18.6's.
+#[test]
+fn constraints_of_no_domain_are_found_by_every_scan() {
+    let db = Database::in_memory().expect("create");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    s.simple_query("CREATE DOMAIN d AS int CONSTRAINT dc CHECK (value > 0); CREATE TABLE k (a int PRIMARY KEY, b d CHECK (b > 1))")
+        .expect("setup");
+    for settings in ["SET enable_indexscan = on", "SET enable_indexscan = off; SET enable_bitmapscan = off"] {
+        s.simple_query(settings).expect("settings");
+        for zero in ["0", "'0'::oid", "0::int8"] {
+            assert_eq!(lines(&mut s, &format!("SELECT count(*)::text FROM pg_constraint WHERE contypid = {zero}")), ["195"]);
+        }
+        let domain = "SELECT conname::text FROM pg_constraint WHERE contypid = 'd'::regtype";
+        assert_eq!(lines(&mut s, domain), ["dc"]);
+    }
+}

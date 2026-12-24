@@ -160,9 +160,10 @@ fn constraint_rows(env: &CatalogEnv, rel: &'static SystemRel, req: &ScanRequest)
     };
     let mut candidates: Vec<&Constraint> = if let Some(o) = want_oid {
         snap.constraint(o).into_iter().collect()
-    } else if let Some(t) = want_rel {
+    } else if let Some(t) = want_rel.filter(|t| *t != 0) {
         snap.constraints_of(t)
-    } else if let Some(t) = want_type {
+    } else if let Some(t) = want_type.filter(|t| *t != 0) {
+        // Zero is the domain of every table constraint, so it narrows nothing down.
         snap.domain_constraints(t)
     } else {
         snap.data().constraints.values().collect()
@@ -170,7 +171,7 @@ fn constraint_rows(env: &CatalogEnv, rel: &'static SystemRel, req: &ScanRequest)
     // Catalogs have neither domain constraints nor constraints a user could add.
     match want_oid {
         Some(o) => candidates.extend(system_objects::system_constraint(o)),
-        None if want_type.is_none() => {
+        None if want_type.is_none_or(|t| t == 0) => {
             candidates.extend(system_objects::constraints().iter().filter(|c| want_rel.is_none_or(|t| t == c.table)));
         }
         None => {}
