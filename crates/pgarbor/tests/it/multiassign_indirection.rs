@@ -65,3 +65,25 @@ fn a_part_assigned_through_a_view_keeps_the_rest_of_its_own_base_column() {
         &[("SELECT x, y, n FROM base", "SELECT '{1,5}'::int[], '{99,77}'::int[], ROW(6, 9)::c")],
     );
 }
+
+#[test]
+fn the_sub_select_of_a_multiple_column_item_runs_once() {
+    check(
+        &[
+            "CREATE SEQUENCE s",
+            "CREATE TABLE t (k int PRIMARY KEY, a int[], b int, x int, y int)",
+            "INSERT INTO t VALUES (1, '{0,0}', 0, 0, 0), (2, '{0,0}', 0, 0, 0)",
+            // Uncorrelated: once for the statement, volatile or not.
+            "UPDATE t SET (a[1], a[2], b) = (SELECT nextval('s'), nextval('s'), nextval('s'))",
+            // Correlated: once for each row.
+            "UPDATE t SET (x, y) = (SELECT nextval('s'), nextval('s') WHERE t.k > 0)",
+            "INSERT INTO t VALUES (1) ON CONFLICT (k) DO UPDATE SET (x, y) = (SELECT nextval('s'), nextval('s') WHERE t.k > 0)",
+        ],
+        &[
+            ("SELECT a, b FROM t WHERE k = 2", "SELECT '{1,2}'::int[], 3"),
+            ("SELECT x, y FROM t WHERE k = 1", "SELECT 8, 9"),
+            ("SELECT x, y FROM t WHERE k = 2", "SELECT 6, 7"),
+            ("SELECT currval('s')", "SELECT 9::bigint"),
+        ],
+    );
+}

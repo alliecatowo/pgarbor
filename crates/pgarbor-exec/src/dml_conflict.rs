@@ -197,11 +197,14 @@ fn resolve_conflict(
         }
     }
     let mut new_row = target;
-    for (attnum, expr) in assignments.iter() {
-        let value = eval::eval(ex, expr, &eval_row)?;
-        let slot = slot_index(root.ncols(), *attnum)?;
-        new_row[slot] = value;
-    }
+    dml_update::with_row_memo(ex, |ex| {
+        for (attnum, expr) in assignments.iter() {
+            let value = eval::eval(ex, expr, &eval_row)?;
+            let slot = slot_index(root.ncols(), *attnum)?;
+            new_row[slot] = value;
+        }
+        Ok(())
+    })?;
     // SET expressions use the target layout. `apply_update` computes the stored generated columns of the
     // leaf, once, after its BEFORE UPDATE triggers.
     let new_row = partition::convert_row(root, td, &new_row);
