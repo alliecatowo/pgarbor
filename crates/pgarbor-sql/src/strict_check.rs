@@ -229,7 +229,9 @@ pub fn check(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
     // gram.y `columnDef`: `WITH` is reserved, so it begins no element of a table's column list.
     if word(0) == "CREATE" && (1..5).any(|i| word(i) == "TABLE") {
         let open = sig.iter().position(|t| matches!(t.token, Token::LParen));
-        if let Some(open) = open.filter(|&open| word(open + 1) == "WITH" && word(open.saturating_sub(1)) != "AS") {
+        // `CREATE TABLE t AS query` has no column list: its first parenthesis belongs to the query.
+        let as_query = |open: usize| (0..open).any(|j| word(j) == "AS");
+        if let Some(open) = open.filter(|&open| word(open + 1) == "WITH" && word(open.saturating_sub(1)) != "AS" && !as_query(open)) {
             return Err(at_token(sig[open + 1], src));
         }
     }
@@ -749,6 +751,12 @@ mod tests {
         }
         let (_, pos) = reject("WITH RECURSIVE t(n) AS (SELECT 1) CYCLE n SET c TO '4MB' SELECT 1");
         assert_eq!(pos, Some(58));
+    }
+
+    /// `CREATE TABLE t AS query`: a WITH inside a parenthesis of the query is a scalar subquery, not a column list.
+    #[test]
+    fn with_in_a_scalar_subquery_of_create_table_as_is_valid() {
+        assert!(parse("CREATE TABLE t AS SELECT (WITH q AS (SELECT 1 AS n) SELECT n FROM q) AS n").is_ok());
     }
 
     /// `OWNER TO RoleSpec`: `none` is a grammar error (42939, positioned at the name, no DETAIL) however
