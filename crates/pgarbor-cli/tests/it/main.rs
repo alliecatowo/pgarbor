@@ -22,6 +22,7 @@ mod dump_objects;
 mod stored_expr_text;
 mod view_join_alias;
 mod view_record_fields;
+mod shell_return_types;
 mod view_sql_syntax;
 mod sqljson;
 mod shell_base_io;

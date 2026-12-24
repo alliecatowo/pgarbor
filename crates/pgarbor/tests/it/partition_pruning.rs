@@ -157,3 +157,39 @@ fn an_empty_any_off_the_key_prunes_no_partition() {
     assert_eq!(text(&mut s, "SELECT count(*)::text FROM pe WHERE nextval('sq') = ANY (ARRAY[]::bigint[])"), vec!["0"]);
     assert_eq!(text(&mut s, "SELECT last_value::text FROM sq"), vec!["2"]);
 }
+
+/// Rows and partitions of PostgreSQL 18.7 (18.6 lost rows here): a prefix of a multi-column range key must keep every
+/// partition whose bounds hold rows with that prefix, including the one that a bound with the prefix does not end.
+#[test]
+fn a_prefix_of_a_range_key_keeps_the_partitions_between_its_bounds() {
+    let (_db, mut s) = open();
+    s.simple_query(
+        "CREATE TABLE mc(a int, b int) PARTITION BY RANGE (a, b);
+         CREATE TABLE mc1 PARTITION OF mc FOR VALUES FROM (1, 4) TO (1, 7);
+         CREATE TABLE mc2 PARTITION OF mc FOR VALUES FROM (1, 7) TO (3, 8);
+         CREATE TABLE mc3 PARTITION OF mc FOR VALUES FROM (4, 8) TO (6, 9);
+         CREATE TABLE mcd PARTITION OF mc DEFAULT;
+         INSERT INTO mc SELECT a, b FROM generate_series(-1, 8) a, generate_series(0, 10) b",
+    )
+    .expect("setup");
+    assert_eq!(text(&mut s, "SELECT count(*)::text FROM mc WHERE a <= 1"), vec!["33"]);
+    assert_eq!(text(&mut s, "SELECT count(*)::text FROM mc WHERE a < 1"), vec!["22"]);
+    assert_eq!(read(&mut s, "mc", "a <= 1"), vec!["mc1", "mc2", "mcd"]);
+}
+
+/// Rows of PostgreSQL 18.7 for a range key with MAXVALUE in a bound and a DEFAULT partition: the default partition is
+/// scanned for the values that no bound covers, and not for the values that a MAXVALUE bound covers.
+#[test]
+fn a_default_partition_next_to_a_maxvalue_bound_keeps_its_rows() {
+    let (_db, mut s) = open();
+    s.simple_query(
+        "CREATE TABLE md(a int, b int) PARTITION BY RANGE (a, b);
+         CREATE TABLE md1 PARTITION OF md FOR VALUES FROM (13, 0) TO (19, MAXVALUE);
+         CREATE TABLE mdd PARTITION OF md DEFAULT;
+         INSERT INTO md SELECT a, b FROM generate_series(10, 35) a, generate_series(-10, 10) b",
+    )
+    .expect("setup");
+    assert_eq!(text(&mut s, "SELECT count(*)::text FROM md WHERE a = 32 AND b >= -7"), vec!["18"]);
+    assert_eq!(text(&mut s, "SELECT count(*)::text FROM md WHERE a >= 19 AND b >= 5"), vec!["102"]);
+    assert_eq!(text(&mut s, "SELECT count(*)::text FROM md WHERE a <= 13 AND b <= 7"), vec!["72"]);
+}

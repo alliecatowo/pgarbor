@@ -677,7 +677,7 @@ impl WholeRows<'_> {
                 names = (1..=args.len()).map(|i| format!("f{i}")).collect();
             }
         }
-        let row = BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false })), ty);
+        let row = BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false, join_alias: None })), ty);
         let Some(arg) = identity else { return Some(row) };
         let missing = NullTest { arg, is_null: true, row_semantics: false };
         let cond = BoundExpr::new(ExprKind::NullTest(Box::new(missing)), TypeId::BOOL);

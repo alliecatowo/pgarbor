@@ -184,6 +184,15 @@ fn named_args(ex: &mut Executor, specs: &'static [Spec], args: &[Datum], types: 
     Ok((Args { specs, values }, ok))
 }
 
+/// The base type behind any chain of domains (the type itself when it is not a domain).
+fn base_type(env: &dyn TypeEnv, oid: Oid) -> Oid {
+    let mut base = oid;
+    while let Some(t) = env.type_info(base).filter(|t| t.typtype == b'd') {
+        base = t.basetype;
+    }
+    base
+}
+
 fn type_name(ex: &mut Executor, oid: Oid) -> Result<String> {
     pgarbor_types::names::format_type(&ex.se().env, oid, -1)
 }
@@ -434,19 +443,17 @@ fn attribute_stats(ex: &mut Executor, args: &Args) -> Result<bool> {
     let mut correlation = args.float4("correlation");
 
     let env = ex.cx.se.env.clone();
+    // Statistics kinds depend on the base type behind any domain, as in PostgreSQL 18.7.
+    let base = base_type(&env, att.ty.oid);
     let info = env
-        .type_info(att.ty.oid)
-        .ok_or_else(|| PgError::internal(format!("cache lookup failed for type {}", att.ty.oid)))?;
-    let collation = if att.ty.oid == oids::TSVECTOR { DEFAULT_COLLATION } else { att.collation };
+        .type_info(base)
+        .ok_or_else(|| PgError::internal(format!("cache lookup failed for type {}", base)))?;
+    let collation = if base == oids::TSVECTOR { DEFAULT_COLLATION } else { att.collation };
     let operators = default_operators(&env, att.ty.oid);
     let (eq, lt) = (operators.map_or(0, |o| o.eq), operators.and_then(|o| o.lt));
 
     let mut element = None;
     if do_elems || dechist.is_some() {
-        let mut base = att.ty.oid;
-        while let Some(t) = env.type_info(base).filter(|t| t.typtype == b'd') {
-            base = t.basetype;
-        }
         let ty = match base {
             oids::TSVECTOR => Some(oids::TEXT),
             _ => env.type_info(base).filter(|t| t.len == -1 && t.elem != 0).map(|t| t.elem),
@@ -506,7 +513,7 @@ fn attribute_stats(ex: &mut Executor, args: &Args) -> Result<bool> {
     }
     if do_bounds {
         // A multirange has the bounds of ranges.
-        let ty = pgarbor_types::range::range_of_multirange(&env, att.ty.oid).unwrap_or(att.ty.oid);
+        let ty = pgarbor_types::range::range_of_multirange(&env, base).unwrap_or(base);
         if let Some(values) = values_array(ex, args, "range_bounds_histogram", TypeId::of(ty), &mut ok)? {
             slots.push(slot(stats::KIND_BOUNDS_HISTOGRAM, 0, 0, Vec::new(), ty, values));
         }

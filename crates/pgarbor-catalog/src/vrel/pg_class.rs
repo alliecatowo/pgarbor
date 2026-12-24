@@ -887,6 +887,7 @@ mod tests {
             persistence: Persistence::Permanent,
             parent: 0,
             citext_by_ctype: true,
+            keys_by_opclass: true,
         };
         let seq = Sequence {
             oid: 16389,

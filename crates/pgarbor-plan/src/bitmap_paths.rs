@@ -333,7 +333,7 @@ impl Look<'_> {
 fn grouped_arms(env: &CatalogEnv, table: Oid, rt: u32, arms: &[BoundExpr]) -> Vec<BoundExpr> {
     let is_key = |attnum: i16| {
         let has_key = |i: &Index| i.key_columns().iter().any(|k| k.column == Some(attnum));
-        env.snapshot().indexes_of(table).iter().any(|i| i.valid && !i.stale_citext_fold(env) && i.method == IndexMethod::Btree && has_key(i))
+        env.snapshot().indexes_of(table).iter().any(|i| i.valid && i.stale_keys(env).is_none() && i.method == IndexMethod::Btree && has_key(i))
     };
     let mut groups: Vec<(Option<(i16, OpRef, Oid)>, Vec<BoundExpr>)> = Vec::new();
     for arm in arms {

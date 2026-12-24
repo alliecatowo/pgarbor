@@ -1840,6 +1840,18 @@ impl<'a> CatalogTxn<'a> {
                             ),
                         ));
                     }
+                    // PG 18.7 (tablecmds.c, index_check_replica_identity): the NOT NULL must be validated too.
+                    if let Some(con) = snap.not_null_constraint(table, attnum).filter(|c| !c.validated) {
+                        return Err(PgError::new(
+                            SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                            format!("cannot use index \"{}\" as replica identity", index.name),
+                        )
+                        .with_detail(format!(
+                            "The constraint \"{}\" on column \"{}\" is marked NOT VALID.",
+                            con.name, col.name
+                        ))
+                        .with_hint("You might need to validate it using ALTER TABLE ... VALIDATE CONSTRAINT."));
+                    }
                 }
                 (ReplicaIdentity::Index, Some(*ioid))
             }

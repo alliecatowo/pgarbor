@@ -805,7 +805,7 @@ fn read_leaf(r: &mut Reader<'_>, tag: u8) -> Result<Datum> {
         }
         T_TSQUERY => {
             let n = r.byte_len()?;
-            let q = crate::tsearch::TsQuery::recv(r.take(n)?).ok_or_else(|| bad("bad tsquery"))?;
+            let q = crate::tsearch::TsQuery::recv(r.take(n)?).map_err(|_| bad("bad tsquery"))?;
             Datum::TsQuery(Box::new(q))
         }
         T_GEO => Datum::Geo(Box::new(read_geo(r)?)),

@@ -70,6 +70,7 @@ static INDEXES: LazyLock<Vec<Index>> = LazyLock::new(|| {
                 parent: 0,
                 tablespace: if crate::builtin::is_shared_relation(system.table) { crate::builtin::GLOBAL_TABLESPACE } else { 0 },
                 citext_by_ctype: true,
+                keys_by_opclass: true,
             })
         })
         .collect()
