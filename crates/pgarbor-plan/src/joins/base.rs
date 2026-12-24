@@ -1013,4 +1013,3 @@ fn returns_nothing(node: &PlanNode) -> bool {
         _ => false,
     }
 }
-
