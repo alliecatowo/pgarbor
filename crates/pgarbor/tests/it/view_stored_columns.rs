@@ -73,3 +73,14 @@ fn a_column_added_under_an_outer_using_join_is_not_merged() {
         )]]
     );
 }
+
+#[test]
+fn a_sequence_read_by_a_view_is_not_dropped_from_under_it() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE SEQUENCE uv_seq");
+    execute(&mut s, "CREATE VIEW v AS SELECT * FROM uv_seq");
+    assert!(s.execute("DROP SEQUENCE uv_seq", &[]).is_err());
+    execute(&mut s, "DROP SEQUENCE uv_seq CASCADE");
+    assert!(rows(&mut s, "SELECT 1 FROM pg_class WHERE relname = 'v'").is_empty());
+}

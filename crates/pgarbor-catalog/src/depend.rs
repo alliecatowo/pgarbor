@@ -149,6 +149,11 @@ impl DepGraph {
                 for c in &r.columns {
                     out.extend(self.dependents_of(&ObjectAddress::column(addr.oid, c.attnum)));
                 }
+            } else if snapshot.sequence(addr.oid).is_some() {
+                // A view over `SELECT * FROM seq` depends on `last_value`, `log_cnt` and `is_called`.
+                for attnum in 1..=3 {
+                    out.extend(self.dependents_of(&ObjectAddress::column(addr.oid, attnum)));
+                }
             }
         }
         out
