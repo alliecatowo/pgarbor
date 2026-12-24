@@ -515,7 +515,7 @@ impl<'a> CatalogTxn<'a> {
         }
         if matches!(&spec.kind, ConstraintSpecKind::PrimaryKey { .. } | ConstraintSpecKind::Unique { .. } | ConstraintSpecKind::Exclusion { .. }) {
             self.require_owner(&ObjectAddress::relation(table))?;
-            self.require_create_for_indexes(&rel, only)?;
+            self.require_create_for_indexes(&rel)?;
         }
         match &spec.kind {
             ConstraintSpecKind::NotNull { column, .. } => self.not_null_recursing(table, column, only, false, |ddl| {

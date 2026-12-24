@@ -27,6 +27,8 @@ use crate::simplify::{fold_call, simplify_expr, simplify_node, split_conjuncts};
 /// `pg_collation` row `default`.
 const DEFAULT_COLLATION: Oid = 100;
 /// Operator families of boolean, btree and hash.
+/// The most pruning steps made for one comparison of a multicolumn key.
+const MAX_STEPS_PER_COMPARISON: usize = 4096;
 const BOOL_FAMILIES: [Oid; 2] = [424, 2222];
 
 /// When the steps are run, which decides what they may read.
@@ -63,7 +65,9 @@ impl Key {
         let env = st.ctx.env;
         let mut exprs = key.exprs.iter();
         let mut columns = Vec::with_capacity(key.columns.len());
-        for (attnum, item) in key.columns.iter().zip(partition::key_items(env, rel)) {
+        for (attnum, mut item) in key.columns.iter().zip(partition::key_items(env, rel)) {
+            // Only a comparison in the order the rows were placed in can rule a partition out.
+            item.collation = partition::placement_collation(env, rel, item.collation);
             let expr = match *attnum {
                 a if a > 0 => Some(BoundExpr::column(0, rt, a, item.ty)),
                 _ => match exprs.next() {
@@ -338,6 +342,12 @@ impl Builder<'_, '_> {
     /// One step for each way to choose one comparison from every list in `before`, then `last` (PG
     /// `get_steps_using_prefix`).
     fn combinations(&mut self, before: Vec<Vec<&Comparison>>, last: &Comparison, nulls: Vec<usize>) -> Vec<usize> {
+        let mut before = before;
+        // The choices multiply with every key column. Past the budget, one comparison stands for each
+        // column: fewer steps only keep partitions that the others might have excluded.
+        if before.iter().fold(1usize, |n, column| n.saturating_mul(column.len())) > MAX_STEPS_PER_COMPARISON {
+            before.iter_mut().for_each(|column| column.truncate(1));
+        }
         let mut rows: Vec<Vec<PruneValue>> = vec![Vec::new()];
         for column in before {
             let longer = |row: &Vec<PruneValue>| {
@@ -414,6 +424,10 @@ impl Builder<'_, '_> {
                 let values: Vec<BoundExpr> = match &strip(&s.right).kind {
                     ExprKind::Const(Datum::Null) => return Ok(Match::Contradiction),
                     ExprKind::Const(Datum::Array(a)) => {
+                        // No value passes ANY of no values. (ALL of none says nothing.)
+                        if s.use_or && a.items.is_empty() {
+                            return Ok(Match::Contradiction);
+                        }
                         // The operator is strict: a NULL adds nothing to ANY, and no value passes ALL with one.
                         if !s.use_or && a.items.iter().any(Datum::is_null) {
                             return Ok(Match::Contradiction);

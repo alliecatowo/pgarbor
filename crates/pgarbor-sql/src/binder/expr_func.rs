@@ -620,8 +620,14 @@ pub fn build_call(
         }
         let bound = bind_default(b, &info.arg_defaults[p - first_default])?;
         // A polymorphic parameter keeps its default as it is, but an untyped one gets the type the
-        // call resolved for the parameter.
-        if registry::is_polymorphic(declared[p]) && bound.ty.oid != oids::UNKNOWN {
+        // call resolved for the parameter, and so does one of the `anycompatible` family, whose
+        // arguments are all converted to the common type.
+        let compatible = matches!(
+            declared[p],
+            oids::ANYCOMPATIBLE | oids::ANYCOMPATIBLEARRAY | oids::ANYCOMPATIBLENONARRAY
+        );
+        let keeps = !compatible || bound.ty.oid == default_targets[p];
+        if registry::is_polymorphic(declared[p]) && bound.ty.oid != oids::UNKNOWN && keeps {
             slots[p] = Some(bound);
             continue;
         }
@@ -1032,7 +1038,10 @@ pub(super) fn whole_row_arg(b: &mut Binder, name: &ObjectName) -> Result<BoundAr
     if q.catalog.is_none() && q.schema.is_none() {
         // `rec.*` names a PL/pgSQL row or record variable's whole row before any FROM item (PG
         // `plpgsql_post_column_ref`).
-        let var = super::plhook::resolve_with_hook(b.src, std::slice::from_ref(&q.name), "*", q.pos, || Ok(None))?;
+        // The FROM whole-row lookup is the hook's column side, so the configured conflict policy sees both.
+        let var = super::plhook::resolve_with_hook(b.src, std::slice::from_ref(&q.name), "*", q.pos, || {
+            Ok(scope::whole_row_qualified(b, None, &q.name, q.pos)?.map(|row| row.expr))
+        })?;
         if let Some(e) = var {
             return Ok(BoundArg::new(e, q.pos));
         }

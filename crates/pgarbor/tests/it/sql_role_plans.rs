@@ -145,6 +145,24 @@ fn functions_follow_the_role() {
 }
 
 #[test]
+fn an_inlined_table_still_needs_the_privilege_of_the_role() {
+    let (_db, mut s) = secured();
+    check(
+        &mut s,
+        &[
+            ("CREATE TABLE b(id int)", ""),
+            ("INSERT INTO b VALUES (1)", ""),
+            ("CREATE FUNCTION h() RETURNS SETOF int LANGUAGE sql STABLE AS 'SELECT id FROM b'", ""),
+            ("SET plan_cache_mode = force_generic_plan", ""),
+            ("PREPARE q AS SELECT * FROM h()", ""),
+            ("EXECUTE q", "1"),
+            ("SET ROLE r", ""),
+            ("EXECUTE q", "42501 permission denied for table b"),
+        ],
+    );
+}
+
+#[test]
 fn a_row_lock_needs_update_through_views_and_sub_selects() {
     let (_db, mut s) = secured();
     let view = "42501 permission denied for view v";

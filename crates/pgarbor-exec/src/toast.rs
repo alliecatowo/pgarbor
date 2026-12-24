@@ -45,6 +45,7 @@ pub(crate) fn long_values(
         return Ok(Vec::new());
     }
     let mut kept: Vec<LongValue> = Vec::new();
+    let mut outside: Vec<u16> = Vec::new();
     if let Some(old) = replaces.map(|key| ex.txn().get(key)).transpose()?.flatten() {
         let values = RowHeader::long_values(&old)?;
         if !values.is_empty() {
@@ -54,11 +55,12 @@ pub(crate) fn long_values(
                     && (v.attnum as usize).checked_sub(1).is_some_and(|i| before.get(i) == row.get(i))
             };
             let stays = compressed_attnums(ex, td, &before, &values)?;
+            outside = external_attnums(ex, td, &before, &values)?;
             kept = values.into_iter().filter(same).map(|v| LongValue { compressed: stays.contains(&v.attnum), ..v }).collect();
         }
     }
     let stay = kept.len();
-    let values = with_kept_values(ex, td, row, kept)?;
+    let values = with_kept_values(ex, td, row, kept, &outside)?;
     if let Some(key) = replaces {
         lock_for_dropped(ex, td.oid, key, stay)?;
     }
@@ -112,7 +114,7 @@ pub(crate) fn moved_values(
         }
         v.storage = storage_of(ex, &columns[i]);
     }
-    with_kept_values(ex, td, row, old)
+    with_kept_values(ex, td, row, old, &[])
 }
 
 /// The columns whose values a stored row holds compressed.
@@ -125,20 +127,42 @@ fn compressed_attnums(ex: &Executor, td: &TableDesc, row: &[Datum], values: &[Lo
     Ok(values.iter().filter(compressed).map(|v| v.attnum).collect())
 }
 
-fn with_kept_values(ex: &mut Executor, td: &TableDesc, row: &[Datum], kept: Vec<LongValue>) -> Result<Vec<LongValue>> {
+/// The values of the columns of a stored row that are out of line: `values` is its list of long values.
+fn external_attnums(ex: &Executor, td: &TableDesc, row: &[Datum], values: &[LongValue]) -> Result<Vec<u16>> {
+    let (_, forms) = stored_values(&ex.se().env, &columns_as_written(&stored_columns(td), values), row)?;
+    let external = |v: &&LongValue| {
+        let form = (v.attnum as usize).checked_sub(1).and_then(|i| forms.get(i));
+        form.and_then(Option::as_ref).is_some_and(|f| f.external.is_some())
+    };
+    Ok(values.iter().filter(external).map(|v| v.attnum).collect())
+}
+
+/// The long values of `row`, where `kept` are the values of its old version. A kept value whose attnum is in
+/// `outside` was out of line in the old version: it stays so, even when the row now fits, as PostgreSQL keeps
+/// the pointer of an unchanged value on UPDATE. Its storage is then recorded as [`PINNED`].
+fn with_kept_values(ex: &mut Executor, td: &TableDesc, row: &[Datum], kept: Vec<LongValue>, outside: &[u16]) -> Result<Vec<LongValue>> {
     let Some(toast) = ex.se().env.snapshot().relation(td.oid).and_then(|r| r.toast.as_ref().map(|t| t.table)) else { return Ok(Vec::new()) };
     let columns = stored_columns(td);
     let movable = movable_columns(&ex.se().env, &columns, row)?;
-    if movable.is_empty() {
+    let pinned = |v: &LongValue| outside.contains(&v.attnum);
+    let mut wanted: Vec<usize> = movable.clone();
+    for v in kept.iter().filter(|v| pinned(v)) {
+        if let Some(i) = (v.attnum as usize).checked_sub(1).filter(|i| *i < columns.len()) {
+            if !wanted.contains(&i) {
+                wanted.push(i);
+            }
+        }
+    }
+    if wanted.is_empty() {
         return Ok(Vec::new());
     }
-    let new = movable.iter().filter(|i| !kept.iter().any(|v| v.attnum as usize == **i + 1)).count() as u64;
+    let new = wanted.iter().filter(|i| !kept.iter().any(|v| v.attnum as usize == **i + 1)).count() as u64;
     // The numbers of the TOAST table's own rows serve as identities of its values.
     let mut ids = if new > 0 { ex.txn().alloc_slots(toast, new)? } else { 0..0 };
-    let mut values = Vec::with_capacity(movable.len());
-    for i in movable {
+    let mut values = Vec::with_capacity(wanted.len());
+    for i in wanted {
         if let Some(v) = kept.iter().find(|v| v.attnum as usize == i + 1) {
-            values.push(*v);
+            values.push(if pinned(v) { LongValue { storage: PINNED, ..*v } } else { *v });
             continue;
         }
         let id = ids.next().and_then(|n| u32::try_from(n).ok()).and_then(|n| n.checked_add(FIRST_NORMAL_OID - 1));
@@ -174,11 +198,17 @@ fn too_many_values(td: &TableDesc) -> PgError {
 }
 
 /// The columns as they were when a row with these long values was written.
+/// The storage of a [`LongValue`] that stays out of line though the row fits (see [`with_kept_values`]).
+pub(crate) const PINNED: u8 = b'p';
+
+/// The columns as they were when a row with these long values was written. A value recorded as [`PINNED`]
+/// is out of line already, and its storage is that of the column now.
 pub(crate) fn columns_as_written(columns: &[StoredColumn], values: &[LongValue]) -> Vec<StoredColumn> {
     let mut columns = columns.to_vec();
     for v in values {
         if let Some(c) = (v.attnum as usize).checked_sub(1).and_then(|i| columns.get_mut(i)) {
-            c.storage = Some(v.storage);
+            c.storage = (v.storage != PINNED).then_some(v.storage);
+            c.pinned = v.storage == PINNED;
             c.compression = if v.lz4 { Compression::Lz4 } else { Compression::Pglz };
             c.compressed = v.compressed;
         }

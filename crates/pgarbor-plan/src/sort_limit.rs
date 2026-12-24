@@ -174,11 +174,12 @@ pub fn build_sort_limit_distinct(st: &mut PlannerState, projected: LogicalPlan, 
                 cur = wrap_sort(cur, keys);
             }
             // Equal expressions share one sort-group reference in PostgreSQL, so `DISTINCT a, b, a` keys on `a, b`.
+            // A volatile expression is evaluated for each entry, so each entry keys on its own value.
             let mut key_slots: Vec<u32> = Vec::with_capacity(n_visible);
             let mut seen: Vec<&BoundExpr> = Vec::with_capacity(n_visible);
             for i in 0..n_visible {
                 let e = &cur.vars[i];
-                if !seen.contains(&e) {
+                if is_volatile(e) || !seen.contains(&e) {
                     seen.push(e);
                     key_slots.push(slot_u32(i)?);
                 }

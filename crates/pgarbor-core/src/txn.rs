@@ -901,18 +901,15 @@ impl Txn {
                 xids = Some(in_flight);
                 Ok(snapshot)
             };
-            let keeps = !self.isolation.uses_statement_snapshot();
-            if keeps {
-                self.engine.storage_changes.add_reader(self.id, CommitSeq(0));
-            }
+            // A statement's snapshot counts too: the statement may export it, and whoever imports it has to
+            // know what changed since it was taken.
+            self.engine.storage_changes.add_reader(self.id, CommitSeq(0));
             let snapshot = if self.isolation == IsolationLevel::Serializable {
                 self.engine.ssi().begin(self, &mut take)?
             } else {
                 take()?
             };
-            if keeps {
-                self.engine.storage_changes.add_reader(self.id, snapshot.commit_seq);
-            }
+            self.engine.storage_changes.add_reader(self.id, snapshot.commit_seq);
             self.snapshot = Some(snapshot);
             self.xid_snapshot = xids;
             self.publish_snapshot();
@@ -935,7 +932,7 @@ impl Txn {
         // Rows this transaction emptied or rewrote are its own: whatever its snapshot had of them is gone.
         let own: std::collections::BTreeMap<_, _> = (self.storage_changes.iter())
             .filter(|(_, _, change)| *change == crate::later::StorageChange::Emptied)
-            .map(|(_, relid, change)| (*relid, *change))
+            .map(|(_, relid, change)| (*relid, change.clone()))
             .collect();
         let Some(snapshot) = self.snapshot.as_mut() else { return Ok(()) };
         if seq == snapshot.commit_seq {
@@ -1200,6 +1197,11 @@ impl Txn {
         self.snapshot = Some(prior);
     }
 
+    /// Whether `key` was written for this transaction's reads alone.
+    pub fn is_private(&self, key: &[u8]) -> bool {
+        self.overlay.is_private(key)
+    }
+
     /// Up to `limit` pairs of the latest committed data merged with this transaction's writes,
     /// whatever the statement snapshot is.
     pub fn scan_latest(
@@ -1378,9 +1380,7 @@ impl Txn {
         self.announced_keys.clear();
         self.stop_running();
         // In this order: an importer that still finds the snapshot registers while the changes are kept.
-        if self.has_exported_snapshots() {
-            self.engine.exported.forget(self.id);
-        }
+        self.engine.exported.forget(self.id);
         self.engine.storage_changes.remove_reader(self.id);
         let res = self.engine.locks().release_txn(self.session.id, self.id);
         self.engine.sessions().reopen(self.id);
