@@ -44,6 +44,8 @@ fn a_superuser_writes_catalogs_and_nobody_writes_toast_tables() {
         (SELECT reltoastrelid FROM pg_class WHERE relname = 'pg_tablespace')";
     let (oid, name) = (Datum::Oid(4185), Datum::Text("pg_toast_1213".into()));
     assert_eq!(rows(&mut s, toast), [[oid, name, Datum::Text("t".into()), Datum::Bool(true)]]);
+    let e = error(&mut s, "UPDATE pg_toast.pg_toast_1213 SET chunk_id = 1");
+    assert_eq!(e, ("42809".to_string(), "cannot change TOAST relation \"pg_toast_1213\"".to_string()));
 
     let acl = "SELECT datacl::text FROM pg_database WHERE datname = 'd'";
     execute(&mut s, "UPDATE pg_database SET datacl = array_fill(makeaclitem(10, 10, 'TEMP', false), ARRAY[2]) WHERE datname = 'd'");
