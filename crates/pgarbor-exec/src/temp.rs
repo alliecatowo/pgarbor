@@ -25,13 +25,20 @@ pub(crate) fn check_temp_creation(cx: &ExecContext, persistence: Persistence) ->
 /// PG `RELATION_IS_OTHER_TEMP`: only the session that owns a temporary relation has its contents. `what`
 /// finishes the message `cannot {what} temporary tables of other sessions`.
 pub(crate) fn check_not_other_temp(env: &CatalogEnv, relid: Oid, what: &str) -> Result<()> {
-    let Some(own) = env.path().temp_namespace else { return Ok(()) };
-    let other = env.snapshot().relation(relid).is_some_and(|r| r.persistence == Persistence::Temp && r.namespace != own);
-    if !other {
+    if !is_other_temp(env, relid) {
         return Ok(());
     }
     let preposition = if what == "create indexes" { " on" } else { "" };
     Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("cannot {what}{preposition} temporary tables of other sessions")))
+}
+
+/// Whether `relid`, a table or a sequence, is a temporary relation of another session.
+pub(crate) fn is_other_temp(env: &CatalogEnv, relid: Oid) -> bool {
+    let Some(own) = env.path().temp_namespace else { return false };
+    let snap = env.snapshot();
+    let found = snap.relation(relid).map(|r| (r.persistence, r.namespace));
+    let found = found.or_else(|| snap.sequence(relid).map(|s| (s.persistence, s.namespace)));
+    found.is_some_and(|(persistence, namespace)| persistence == Persistence::Temp && namespace != own)
 }
 
 /// Create the session's temporary namespace when `pg_temp` is where unqualified names are created and it
