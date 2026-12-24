@@ -23,6 +23,26 @@ fn dump_writes_collations_comments_and_policies_for_a_reload() {
     }
 }
 
+/// The rights and comments a reload needs: a column privilege, a default privilege, and comments on
+/// a function, a constraint and a enum type. The lines are what PostgreSQL 18.6 writes for them.
+#[test]
+fn dump_writes_column_rights_default_rights_and_comments() {
+    let c=Cli::new(); c.init();
+    json_ok(c.sql("main","CREATE ROLE s2r; CREATE TABLE t(a int, b int, CONSTRAINT t_pos CHECK (a > 0)); GRANT SELECT(a) ON t TO s2r; CREATE FUNCTION f(int) RETURNS int LANGUAGE sql AS 'select $1'; COMMENT ON FUNCTION f(int) IS 'fn'; COMMENT ON CONSTRAINT t_pos ON t IS 'ck'; CREATE TYPE e AS ENUM ('x'); COMMENT ON TYPE e IS 'en'; ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO s2r;"));
+    let dump=c.dir.path().join("dump.sql");
+    ok(c.run(&["dump",path(&c.db),"--output",path(&dump)]));
+    let text=std::fs::read_to_string(&dump).unwrap();
+    for line in [
+        "GRANT SELECT(a) ON TABLE public.t TO s2r;",
+        "COMMENT ON FUNCTION public.f(integer) IS 'fn';",
+        "COMMENT ON CONSTRAINT t_pos ON public.t IS 'ck';",
+        "COMMENT ON TYPE public.e IS 'en';",
+        "GRANT SELECT ON TABLES TO s2r;",
+    ] {
+        assert!(text.contains(line), "missing `{line}` in:\n{text}");
+    }
+}
+
 /// Dumps what `setup` makes, loads the dump into a new file, and asks both the same questions.
 fn reloads_alike(setup: &str, questions: &[&str]) {
     let c=Cli::new(); c.init();
