@@ -586,3 +586,32 @@ fn index_and_constraint_commands_leave_foreign_members_alone() {
         ["k", "k2", "par_a_not_null"]
     );
 }
+
+#[test]
+fn a_foreign_table_takes_comments_and_type_changes_like_postgresql() {
+    let db = pgarbor::Database::in_memory().expect("create");
+    let mut s = crate::support::session(&db, "main");
+    for sql in [
+        "create foreign data wrapper w18",
+        "create server s18 foreign data wrapper w18",
+        "create foreign table ft18 (c1 int, c8 text) server s18",
+        "comment on foreign table ft18 is 'x'",
+        "create view v18 as select 1",
+    ] {
+        crate::support::execute(&mut s, sql);
+    }
+    let seen = |s: &mut _, sql: &str| crate::support::seen(s, sql);
+    assert_eq!(seen(&mut s, "select obj_description('ft18'::regclass)"), "x");
+    assert_eq!(seen(&mut s, "comment on foreign table v18 is 'x'"), "42809 \"v18\" is not a foreign table");
+    crate::support::execute(&mut s, "create table use18 (x ft18)");
+    assert_eq!(
+        seen(&mut s, "alter foreign table ft18 alter column c8 type int"),
+        "0A000 cannot alter foreign table \"ft18\" because column \"use18.x\" uses its row type"
+    );
+    crate::support::execute(&mut s, "drop table use18");
+    // Nothing is stored, so no cast is looked for.
+    crate::support::execute(&mut s, "alter foreign table ft18 alter column c8 type int");
+    crate::support::execute(&mut s, "create table pt18 (c1 int, c8 text) partition by list (c1)");
+    crate::support::execute(&mut s, "create foreign table pc18 partition of pt18 for values in (1) server s18");
+    assert_eq!(seen(&mut s, "alter table pt18 alter column c8 type char(9) using '0'"), "42809 \"pc18\" is not a table");
+}

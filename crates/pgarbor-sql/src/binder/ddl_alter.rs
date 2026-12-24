@@ -1363,6 +1363,16 @@ fn cmd_alter_column_type(
     if had_using && !storage && generated != Some(GeneratedKind::Virtual) {
         return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("\"{}\" is not a table", ev.rel_name)));
     }
+    // PG prepares the same command for every inheritor, a foreign one among them.
+    if had_using && generated != Some(GeneratedKind::Virtual) {
+        let snap = b.env.snapshot();
+        let foreign = snap.inheritance_tree(ev.oid).into_iter().skip(1).filter_map(|t| snap.relation(t));
+        if let Some(child) = foreign.into_iter().find(|r| r.kind == RelKind::ForeignTable) {
+            return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("\"{}\" is not a table", child.name)));
+        }
+    }
+    // Nothing of a foreign table is converted here, so PG looks for no cast.
+    let converts = storage || generated.is_some();
     // A stored generated column is computed anew from its expression, not converted from its old value.
     let generation = match generated {
         Some(GeneratedKind::Stored) => {
@@ -1379,13 +1389,11 @@ fn cmd_alter_column_type(
         None => BoundExpr::column(0, 1, attnum, old_ty),
     };
     let arg = BoundArg::new(arg_expr, None);
-    let coerced = match try_coerce(
-        b,
-        &arg,
-        new_ty,
-        CastContext::Assignment,
-        CoercionForm::Implicit,
-    )? {
+    let coercion = match converts {
+        true => try_coerce(b, &arg, new_ty, CastContext::Assignment, CoercionForm::Implicit)?.map(Some),
+        false => Some(None),
+    };
+    let coerced = match coercion {
         Some(e) => e,
         None => {
             let tn = b.type_name(new_ty);
@@ -1411,7 +1419,7 @@ fn cmd_alter_column_type(
 
     // Nothing of a virtual column is stored.
     let needs_rewrite = generated != Some(GeneratedKind::Virtual)
-        && !super::ddl_alter_rewrite::keeps_stored_value(b, &coerced, attnum);
+        && coerced.as_ref().is_some_and(|e| !super::ddl_alter_rewrite::keeps_stored_value(b, e, attnum));
 
     // The column default is re-bound to the new type (PG `RememberAllDependentForRebuilding`), in the
     // table and in every inheritor: an inheritor may have a default of its own.
@@ -1436,7 +1444,7 @@ fn cmd_alter_column_type(
         new_type: new_ty,
         new_collation,
         new_ndims: rt.ndims,
-        using: Some(coerced),
+        using: coerced,
         new_default,
         inheritor_defaults,
         needs_rewrite,
