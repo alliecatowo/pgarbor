@@ -193,6 +193,7 @@ fn dispatch(
         | S::Execute(_)
         | S::Deallocate(_)
         | S::Discard(_)
+        | S::Load(_)
         | S::Listen(_)
         | S::Unlisten(_)
         | S::Notify { .. } => Err(PgError::internal(format!(

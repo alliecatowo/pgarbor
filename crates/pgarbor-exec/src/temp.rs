@@ -7,6 +7,7 @@ use crate::ddl_followup::run_followups;
 use crate::ddl_drop::truncate_storage;
 use pgarbor_catalog::ddl::spec::OnCommitAction;
 use pgarbor_catalog::model::{ObjClass, ObjectAddress, Persistence};
+use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 
 /// PG `DefineRelation`: maintenance code running another user's functions may not create
@@ -18,6 +19,37 @@ pub(crate) fn check_temp_creation(cx: &ExecContext, persistence: Persistence) ->
             "cannot create temporary table within security-restricted operation",
         ));
     }
+    Ok(())
+}
+
+/// PG `RELATION_IS_OTHER_TEMP`: only the session that owns a temporary relation has its contents. `what`
+/// finishes the message `cannot {what} temporary tables of other sessions`.
+pub(crate) fn check_not_other_temp(env: &CatalogEnv, relid: Oid, what: &str) -> Result<()> {
+    let Some(own) = env.path().temp_namespace else { return Ok(()) };
+    let other = env.snapshot().relation(relid).is_some_and(|r| r.persistence == Persistence::Temp && r.namespace != own);
+    if !other {
+        return Ok(());
+    }
+    let preposition = if what == "create indexes" { " on" } else { "" };
+    Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("cannot {what}{preposition} temporary tables of other sessions")))
+}
+
+/// Create the session's temporary namespace when `pg_temp` is where unqualified names are created and it
+/// does not exist yet: asking for the current schema initializes it (PG `fetch_search_path`,
+/// `activeTempCreationPending`).
+pub(crate) fn init_pending_namespace(cx: &mut ExecContext) -> Result<()> {
+    let path = cx.se.env.path();
+    let Some(temp) = path.temp_namespace else { return Ok(()) };
+    if path.creation_namespace != Some(temp) || cx.se.env.existing_temp_namespace().is_some() {
+        return Ok(());
+    }
+    if cx.txn.is_read_only() {
+        return Err(PgError::new(
+            SqlState::READ_ONLY_SQL_TRANSACTION,
+            "cannot create temporary tables during a read-only transaction",
+        ));
+    }
+    run_ddl(cx, |ddl| ddl.check_creatable_namespace(temp, ""))?;
     Ok(())
 }
 

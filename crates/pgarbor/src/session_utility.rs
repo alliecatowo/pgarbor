@@ -698,6 +698,7 @@ impl Session {
             S::SetRole { role, local } => self.exec_set_role(role.as_deref(), *local)?,
             S::SetSessionAuthorization { user, local } => self.exec_set_session_authorization(user.as_deref(), *local)?,
             S::Discard(k) => self.exec_discard(*k)?,
+            S::Load(file) => self.exec_load(file)?,
             S::Listen(c) => self.exec_listen(c)?,
             S::Unlisten(c) => self.exec_unlisten(c.as_deref())?,
             S::Notify { channel, payload } => self.exec_notify(channel, payload.as_deref())?,

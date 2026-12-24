@@ -218,6 +218,7 @@ pub fn bind_inner_statement(b: &mut Binder, stmt: &Statement, top_level: bool) -
         Statement::Set(_) | Statement::Reset(_) => utility_session::bind_set(b, stmt),
         Statement::ShowVariable { .. } => utility_session::bind_show(b, stmt),
         Statement::Discard { .. } => utility_session::bind_discard(b, stmt),
+        Statement::Load { extension_name } => utility_session::bind_load(extension_name),
 
         // --- prepared statements, EXPLAIN, LISTEN/NOTIFY, LOCK, maintenance, EXECUTE ---
         Statement::Prepare { .. } => {

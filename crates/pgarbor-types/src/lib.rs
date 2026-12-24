@@ -34,6 +34,7 @@ pub mod extra_types;
 pub mod formatting;
 pub mod func;
 pub mod geometry;
+mod guc_flags;
 pub mod io;
 pub mod json;
 pub mod jsonpath;

@@ -1143,7 +1143,18 @@ pub(crate) fn new_filenodes(cx: &mut ExecContext, objects: Vec<Oid>) -> Result<(
     if objects.is_empty() {
         return Ok(());
     }
-    run_ddl(cx, move |d| objects.iter().try_for_each(|&oid| d.new_filenode(oid))).map(|_| ())
+    let tables: Vec<Oid> = {
+        let snap = cx.se.env.snapshot();
+        objects.iter().copied().filter(|oid| snap.relation(*oid).is_some_and(|r| matches!(r.kind, RelKind::Table | RelKind::MatView))).collect()
+    };
+    run_ddl(cx, move |d| objects.iter().try_for_each(|&oid| d.new_filenode(oid)))?;
+    // A table in new storage holds nothing older than the transaction that wrote it (PG
+    // `heapam_relation_set_new_filelocator`).
+    let Some(xid) = cx.txn.xid().filter(|_| !tables.is_empty()) else { return Ok(()) };
+    run_ddl(cx, move |d| {
+        tables.iter().try_for_each(|&oid| d.update_stats(oid, |s| (s.frozen_xid, s.freeze_limit) = (xid, xid)))
+    })
+    .map(|_| ())
 }
 
 /// Fill the indexes of a table that CLUSTER or VACUUM FULL has rewritten. PG `reindex_relation` builds

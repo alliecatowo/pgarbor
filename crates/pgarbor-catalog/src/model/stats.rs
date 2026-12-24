@@ -103,6 +103,12 @@ pub struct RelationStats {
     /// table got its storage.
     #[serde(default)]
     pub visible_below: u64,
+    /// `relfrozenxid` as VACUUM or a rewrite left it; 0 for a relation that is as it was created.
+    #[serde(default)]
+    pub frozen_xid: u64,
+    /// Rows written by transactions below this id are frozen.
+    #[serde(default)]
+    pub freeze_limit: u64,
     /// What had been written when `pages` and `tuples` were counted.
     #[serde(default)]
     pub counted_at: Option<RowsWritten>,
@@ -370,6 +376,8 @@ mod tests {
             all_visible: 0,
             all_frozen: 0,
             visible_below: 0,
+            frozen_xid: 752,
+            freeze_limit: 752,
             counted_at: None,
             indexes: vec![IndexStats { index: 16390, pages: 2, tuples: 7.0, columns: vec![] }],
             columns: vec![ColumnStats {

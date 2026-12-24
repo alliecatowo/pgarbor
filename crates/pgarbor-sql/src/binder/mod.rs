@@ -57,6 +57,7 @@ pub mod expr_json;
 mod expr_sqljson;
 mod expr_xml;
 pub mod expr_misc;
+mod record_fields;
 pub mod expr_ops;
 pub mod expr_sublink;
 pub mod from;

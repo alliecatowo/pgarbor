@@ -1,0 +1,79 @@
+//! What VACUUM freezes (PG `vacuum_get_cutoffs`, `vac_update_relstats`, `vac_update_datfrozenxid`).
+//!
+//! A frozen row keeps its `xmin`, so what is frozen is kept per relation: the rows of transactions
+//! below `freeze_limit` are. `relfrozenxid` is then the oldest id of a row that is not, else the
+//! oldest transaction running when VACUUM looked. `vacuum_freeze_table_age` only makes PostgreSQL
+//! read pages it would otherwise skip, which has no effect on either value here.
+use pgarbor_common::xid_horizon::FIRST_NORMAL_XID;
+use pgarbor_common::{Oid, Result};
+use pgarbor_sql::ir::BoundVacuum;
+
+use crate::context::ExecContext;
+use crate::rowstore::HeapCursor;
+use crate::runtime::{Executor, Runtime};
+use crate::tabledesc::TableDesc;
+
+/// Half of `autovacuum_freeze_max_age`, the most `vacuum_freeze_min_age` counts for.
+const MAX_FREEZE_MIN_AGE: u64 = 100_000_000;
+
+/// How far one relation is frozen after a VACUUM.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Frozen {
+    pub frozen_xid: u64,
+    pub freeze_limit: u64,
+}
+
+/// The age a row has to have to be frozen.
+fn freeze_min_age(cx: &ExecContext, v: &BoundVacuum) -> u64 {
+    if v.freeze {
+        return 0;
+    }
+    let setting = cx.se.guc.get("vacuum_freeze_min_age").and_then(|t| t.parse::<u64>().ok());
+    setting.unwrap_or(50_000_000).min(MAX_FREEZE_MIN_AGE)
+}
+
+/// What VACUUM records for the table `td` whose rows it has just read.
+pub(super) fn table(cx: &mut ExecContext, v: &BoundVacuum, td: &TableDesc) -> Result<Frozen> {
+    let oldest_running = cx.txn.xid_snapshot().0;
+    let limit = cx.txn.next_txn_id().saturating_sub(freeze_min_age(cx, v)).max(FIRST_NORMAL_XID);
+    let snap = cx.se.env.snapshot().clone();
+    let freeze_limit = snap.relation_stats(td.oid).map_or(0, |s| s.freeze_limit).max(limit);
+    let mut oldest_unfrozen = oldest_running;
+    // With every finished transaction below the limit no row needs a look.
+    if freeze_limit < oldest_running {
+        let mut rt = Runtime::default();
+        let mut ex = Executor::new(&mut rt, cx);
+        let mut cursor = HeapCursor::by_rowid(td.oid);
+        let mut ticks = 0u32;
+        while let Some((_, version, _)) = cursor.next_version(&mut ex, td, None)? {
+            ex.tick(&mut ticks)?;
+            if version.xmin >= freeze_limit {
+                oldest_unfrozen = oldest_unfrozen.min(version.xmin);
+            }
+        }
+    }
+    let oldest = cx.txn.oldest_xid();
+    let before = snap.relation(td.oid).map_or(oldest, |r| snap.relfrozenxid(r, oldest));
+    Ok(Frozen { frozen_xid: oldest_unfrozen.max(before), freeze_limit })
+}
+
+/// The end of a VACUUM: move `datfrozenxid` of the connected database, and the `relfrozenxid` of
+/// its catalogs when the whole database was frozen.
+pub(crate) fn finish(cx: &mut ExecContext, v: &BoundVacuum) -> Result<()> {
+    if !v.vacuum || v.skip_database_stats {
+        return Ok(());
+    }
+    let database: Oid = cx.se.env.database();
+    let oldest = cx.txn.oldest_xid();
+    let oldest_running = cx.txn.xid_snapshot().0;
+    let whole = v.targets.is_empty() && !v.only_database_stats && freeze_min_age(cx, v) == 0;
+    let snap = cx.se.env.snapshot();
+    let before = (snap.catalog_relfrozenxid(database, oldest), snap.datfrozenxid(database, oldest));
+    let catalogs = if whole { oldest_running.max(before.0) } else { before.0 };
+    let all = snap.oldest_relfrozenxid(catalogs, oldest).max(before.1);
+    if (catalogs, all) == before {
+        return Ok(());
+    }
+    crate::ddl_driver::run_ddl(cx, move |d| d.set_database_frozen_xids(database, catalogs, all))?;
+    Ok(())
+}
