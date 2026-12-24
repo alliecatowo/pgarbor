@@ -69,3 +69,19 @@ fn an_or_on_one_column_is_searched_arm_by_arm_when_that_is_cheaper() {
         ]
     );
 }
+
+#[test]
+fn like_on_text_does_not_search_a_bpchar_class_and_partitioned_indexes_are_named() {
+    let db = Database::in_memory().expect("create");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    s.simple_query(
+        "CREATE TABLE c(f text COLLATE \"C\"); CREATE INDEX ON c(f bpchar_ops); SET enable_seqscan = off;
+         CREATE TABLE pt (id int) PARTITION BY RANGE (id); CREATE INDEX pt_idx ON pt(id)",
+    )
+    .expect("setup");
+    let out = s.simple_query("EXPLAIN (COSTS OFF) SELECT * FROM c WHERE f LIKE 'foo%'").expect("explain");
+    let StatementResult::Rows { rows, .. } = &out.last().expect("a statement").result else { panic!("expected rows") };
+    assert!(matches!(&rows[0][0], Datum::Text(line) if line.starts_with("Seq Scan")), "{rows:?}");
+    let e = s.simple_query("ALTER INDEX pt_idx ALTER COLUMN id SET (n_distinct = 100)").expect_err("refused");
+    assert_eq!(e.detail.as_deref(), Some("This operation is not supported for partitioned indexes."));
+}

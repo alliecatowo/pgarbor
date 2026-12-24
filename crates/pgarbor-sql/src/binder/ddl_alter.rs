@@ -2551,7 +2551,8 @@ pub fn bind_alter_index_column_options(
 ) -> Result<BoundStatement> {
     let qn = qualify(b, name)?;
     match alter_target(b, &qn)? {
-        Some((_, kind @ (RelKind::Index | RelKind::PartitionedIndex))) => {
+        Some((oid, kind @ (RelKind::Index | RelKind::PartitionedIndex))) => {
+            let kind = b.env.snapshot().class_identity(oid).map_or(kind, |(_, _, kind)| kind);
             let verb = if set { "SET" } else { "RESET" };
             Err(PgError::new(
                 SqlState::WRONG_OBJECT_TYPE,

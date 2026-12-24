@@ -309,6 +309,10 @@ fn prefix_bounds(env: &CatalogEnv, quals: &[BoundExpr], key: &IndexKey, key_of: 
     if !merging && !PATTERN_OPCLASSES.contains(&key.opclass) && !C_COLLATIONS.contains(&key.collation) {
         return Vec::new();
     }
+    // The bounds compare as text does, which a `bpchar` class of another family does not.
+    if index_am::opclass_input_type(env, key.opclass) == Some(oids::BPCHAR) {
+        return Vec::new();
+    }
     let bounds = |(pos, q): (usize, &BoundExpr)| {
         let implied = implied_prefix_test(q);
         let ExprKind::Op(o) = &implied.as_ref().unwrap_or(q).kind else { return None };
