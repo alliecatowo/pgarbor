@@ -81,6 +81,7 @@ mod cte_scope_contract;
 mod explain_json_table;
 mod explain_key_text;
 mod view_named_arguments;
+mod explain_field_assignment;
 mod explain_function_arguments;
 mod attach_partition_key_names;
 mod array_in_element_type;

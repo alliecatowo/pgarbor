@@ -1404,12 +1404,6 @@ fn dml_scan_output(op: ModifyOp, slot: Option<u32>, assigns: &[(i16, BoundExpr)]
     let mut exprs = match op {
         ModifyOp::Delete => Vec::new(),
         ModifyOp::Update => {
-            // Field and element assignments have no expression form here yet (PG merges them into one
-            // FieldStore per column): keep the input row as the output rather than refuse the EXPLAIN.
-            let assigned = |(_, v): &(i16, BoundExpr)| v.any(&mut |x| matches!(x.kind, ExprKind::FieldAssign(_) | ExprKind::SubscriptAssign(_)));
-            if assigns.iter().any(assigned) {
-                return None;
-            }
             let mut sorted: Vec<&(i16, BoundExpr)> = assigns.iter().collect();
             sorted.sort_by_key(|(attnum, _)| *attnum);
             sorted.into_iter().map(|(_, value)| over_input(value, child)).collect()
