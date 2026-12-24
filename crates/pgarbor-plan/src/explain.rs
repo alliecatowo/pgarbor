@@ -2081,7 +2081,13 @@ fn show_inherited_projection(node: &mut PlanNode) {
         u.assignments.iter().any(|(_, value)| !matches!(value.kind, ExprKind::InputRef(_) | ExprKind::Column(_)))
     });
     // A join or a scan computes the values itself, but the scans of an inheritance tree are planned apart from them.
-    let apart = matches!(m.input.kind, NodeKind::Append(_) | NodeKind::SeqScan(_) | NodeKind::IndexScan(_) | NodeKind::BitmapHeapScan(_));
+    let mut shown = &m.input;
+    while let NodeKind::Project(p) = &shown.kind
+        && p.shown.is_none()
+    {
+        shown = &p.input;
+    }
+    let apart = matches!(shown.kind, NodeKind::Append(_) | NodeKind::SeqScan(_) | NodeKind::IndexScan(_) | NodeKind::BitmapHeapScan(_));
     if !inherited || !computes || !apart {
         return;
     }
