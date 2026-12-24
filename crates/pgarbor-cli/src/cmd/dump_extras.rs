@@ -464,7 +464,7 @@ fn acl_statements(s: &mut pgarbor::Session, roles: &std::collections::HashMap<St
 pub(super) fn relation_privileges(s: &mut pgarbor::Session, blockers: &mut Vec<String>) -> CliResult<Vec<String>> {
     let roles = role_names(s)?;
     let mut statements = Vec::new();
-    for r in text_rows(s, "SELECT c.oid, n.nspname, c.relname, c.relkind, c.relowner, c.relacl IS NOT NULL FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.oid >= 16384 AND c.relkind IN ('r','p','v','m','S') AND (c.relowner <> 10 OR c.relacl IS NOT NULL) ORDER BY c.oid")? {
+    for r in text_rows(s, "SELECT c.oid, n.nspname, c.relname, c.relkind, c.relowner, c.relacl IS NOT NULL, EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid='pg_class'::regclass AND d.objid=c.oid AND d.refclassid='pg_class'::regclass AND d.deptype IN ('a','i')) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.oid >= 16384 AND c.relkind IN ('r','p','v','m','S') AND (c.relowner <> 10 OR c.relacl IS NOT NULL) ORDER BY c.oid")? {
         let object = qualified_name(required(&r, 1)?, required(&r, 2)?)?;
         let (kind, grant_kind) = match required(&r, 3)? {
             "r" | "p" => ("TABLE", "TABLE"),
@@ -473,7 +473,10 @@ pub(super) fn relation_privileges(s: &mut pgarbor::Session, blockers: &mut Vec<S
             _ => ("SEQUENCE", "SEQUENCE"),
         };
         let owner = required(&r, 4)?;
-        if owner != OWNER {
+        // A sequence that a column owns (a serial or identity one) takes the owner of its table, and PostgreSQL
+        // refuses to change it alone. The table's own ALTER ... OWNER TO carries it.
+        let owned_sequence = kind == "SEQUENCE" && required(&r, 6)? == "t";
+        if owner != OWNER && !owned_sequence {
             let name = roles.get(owner).ok_or_else(|| CliError::internal("relation names a missing owner"))?;
             statements.push(format!("ALTER {kind} {object} OWNER TO {};\n", quote_ident(name)?));
         }
