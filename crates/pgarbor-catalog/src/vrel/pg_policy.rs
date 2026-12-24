@@ -186,6 +186,20 @@ impl VirtualRelation for PgRules {
                 out.push(b.finish()?);
             }
         }
+        // System views' rules are not user relations; `pg_settings` has two that make it updatable.
+        for sys in crate::system_objects::SYSTEM_RULES {
+            let rel = crate::builtin::SYSTEM_RELS
+                .iter()
+                .find(|r| r.oid == sys.relation)
+                .ok_or_else(|| PgError::internal("system rule on a relation that is not a system relation"))?;
+            let schemaname = schema_name(snap, rel.namespace)?;
+            let mut b = RowBuilder::new(schema);
+            b.set("schemaname", d::name(&schemaname))
+                .set("tablename", d::name(rel.name))
+                .set("rulename", d::name(sys.name))
+                .set("definition", Datum::Text(sys.definition(false)));
+            out.push(b.finish()?);
+        }
         Ok(out)
     }
 }
