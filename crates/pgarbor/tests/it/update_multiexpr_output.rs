@@ -28,4 +28,12 @@ fn the_sub_select_of_a_multi_column_set_has_its_own_entry() {
         outputs(&mut s, "UPDATE t SET (a, b) = (SELECT a, b FROM s), c = 1"),
         ["Output: (InitPlan 1).col1, (InitPlan 1).col2, 1, NULL::record, t.ctid"]
     );
+    // A row comparison inside a value is no multi-column SET.
+    assert_eq!(
+        outputs(&mut s, "UPDATE t SET a = ((a, b) = (SELECT a, b FROM s WHERE s.a = t.a))::int, b = 1")
+            .iter()
+            .filter(|line| line.contains("rescan") || line.contains("NULL::record"))
+            .count(),
+        0
+    );
 }

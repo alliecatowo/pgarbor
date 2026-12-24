@@ -1484,18 +1484,31 @@ fn dml_scan_output(op: ModifyOp, slot: Option<u32>, assigns: &[(i16, BoundExpr)]
 /// (SELECT ..)`, which runs the sub-select anew for each row (`MULTIEXPR_SUBLINK`). One that reads nothing of the row
 /// is an init plan and leaves a null behind.
 fn row_sources(values: &[BoundExpr]) -> Vec<BoundExpr> {
-    let mut found: std::collections::BTreeMap<u32, BoundExpr> = std::collections::BTreeMap::new();
-    for value in values {
-        value.any(&mut |x| {
-            if let ExprKind::SubPlan(p) = &x.kind
-                && p.kind == SubLinkKind::Row
-                && p.test.is_none()
-            {
-                let entry = if p.args.is_empty() { BoundExpr::null(x.ty) } else { x.clone() };
-                found.insert(p.plan_id, entry);
+    // Only a column the new value takes from the sub-select counts: a row comparison inside a value reads the
+    // columns of its sub-plan in the same way.
+    fn find(value: &BoundExpr, found: &mut std::collections::BTreeMap<u32, BoundExpr>) {
+        match &value.kind {
+            ExprKind::FieldSelect(f) => match &f.arg.kind {
+                ExprKind::SubPlan(p) if p.kind == SubLinkKind::Row && p.test.is_none() => {
+                    let entry = if p.args.is_empty() { BoundExpr::null(f.arg.ty) } else { f.arg.clone() };
+                    found.insert(p.plan_id, entry);
+                }
+                _ => find(&f.arg, found),
+            },
+            ExprKind::FieldAssign(f) => {
+                find(&f.container, found);
+                find(&f.value, found);
             }
-            false
-        });
+            ExprKind::SubscriptAssign(s) => {
+                find(&s.container, found);
+                find(&s.value, found);
+            }
+            _ => {}
+        }
+    }
+    let mut found = std::collections::BTreeMap::new();
+    for value in values {
+        find(value, &mut found);
     }
     found.into_values().collect()
 }
