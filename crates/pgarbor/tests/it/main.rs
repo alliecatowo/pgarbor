@@ -185,6 +185,7 @@ mod strings_collate;
 mod icu_collations;
 mod values_list_operands;
 mod ctas_column_collation;
+mod range_containment_operator;
 mod nondeterministic_match;
 mod ctas_no_data;
 mod plpgsql_call_targets;
