@@ -876,9 +876,23 @@ fn agg_key_props(st: &PlannerState<'_>, props: &mut Vec<Prop>, a: &AggregateNode
         let mut items: Vec<String> = Vec::with_capacity(a.group_keys.len());
         let stored: Vec<usize> = (0..a.group_keys.len()).collect();
         let sequence = if a.key_order.is_empty() { &stored } else { &a.key_order };
+        let mut source: &PlanNode = &a.input;
+        while let NodeKind::Project(p) = &source.kind {
+            if p.shown.is_some() {
+                break;
+            }
+            source = &p.input;
+        }
+        let sorted = matches!(source.kind, NodeKind::Sort(_));
         for i in sequence.iter().filter(|i| !a.dependent.contains(i)) {
             let e = a.group_keys.get(*i).ok_or_else(|| PgError::internal("group key order names a missing key"))?;
-            items.push(render_one(st, e, sc)?);
+            let mut text = render_one(st, e, sc)?;
+            // PG deparses the key as the input has it: a `Sort` passes up what was computed below it.
+            let computed = !matches!(key_expr(st, e).kind, ExprKind::Column(_) | ExprKind::InputRef(_) | ExprKind::Const(_));
+            if sorted && computed && !sc.below.iter().any(|k| k.level == sc.level && k.expr == *e) {
+                text = format!("({text})");
+            }
+            items.push(text);
         }
         props.push(prop_list("Group Key", items));
     }
