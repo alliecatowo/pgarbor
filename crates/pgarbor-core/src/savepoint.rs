@@ -47,13 +47,11 @@ pub struct Savepoint {
     pub(crate) read_only: bool,
     /// [`Txn::require_feature`] bits at the savepoint.
     pub(crate) features: u64,
-    /// [`Txn::writes_so_far`] at the savepoint.
-    pub(crate) writes: u64,
 }
 
 /// Tables whose storage this transaction made, with the subtransaction that did (PG `rd_createSubid`
 /// and `rd_newRelfilelocatorSubid`). A committed subtransaction passes its tables on to its parent.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct NewStorage {
     created: HashMap<RelId, SubXactId>,
     replaced: HashMap<RelId, SubXactId>,
@@ -146,7 +144,7 @@ impl Txn {
         // Logging must be on before the mark is taken so the mark is meaningful.
         self.overlay.set_logging(true)?;
         self.last_subxact += 1;
-        let sp = Savepoint { name: name.to_string(), mark: self.overlay.mark(), subxact: SubXactId(self.last_subxact), storages: self.versions.storages(), read_only: self.read_only, features: self.features, writes: self.overlay.writes };
+        let sp = Savepoint { name: name.to_string(), mark: self.overlay.mark(), subxact: SubXactId(self.last_subxact), storages: self.versions.storages(), read_only: self.read_only, features: self.features };
         self.savepoints.push(sp);
         Ok(())
     }
@@ -175,7 +173,7 @@ impl Txn {
         }
         self.read_only = self.savepoints[idx].read_only;
         self.savepoints.truncate(idx);
-        if self.savepoints.is_empty() {
+        if self.savepoints.is_empty() && self.attempts.open == 0 {
             self.overlay.set_logging(false)?;
         }
         Ok(())
@@ -231,7 +229,7 @@ impl Txn {
         self.check_not_failed()?;
         self.overlay.set_logging(true)?;
         self.last_subxact += 1;
-        let sp = Savepoint { name: INTERNAL_SUBXACT.to_string(), mark: self.overlay.mark(), subxact: SubXactId(self.last_subxact), storages: self.versions.storages(), read_only: self.read_only, features: self.features, writes: self.overlay.writes };
+        let sp = Savepoint { name: INTERNAL_SUBXACT.to_string(), mark: self.overlay.mark(), subxact: SubXactId(self.last_subxact), storages: self.versions.storages(), read_only: self.read_only, features: self.features };
         self.savepoints.push(sp);
         Ok(self.savepoints.len())
     }
@@ -252,7 +250,7 @@ impl Txn {
         }
         self.read_only = self.savepoints[idx].read_only;
         self.savepoints.truncate(idx);
-        if self.savepoints.is_empty() {
+        if self.savepoints.is_empty() && self.attempts.open == 0 {
             self.overlay.set_logging(false)?;
         }
         Ok(())
@@ -265,10 +263,6 @@ impl Txn {
         let mark = self.savepoints[idx].mark;
         let from = self.savepoints[idx].subxact;
         self.overlay.rollback_to(mark)?;
-        // What is undone here does not keep the statement that began the subtransaction from restarting.
-        if self.savepoints[idx].writes == self.restart_point {
-            self.restart_point = self.overlay.writes;
-        }
         self.features = self.savepoints[idx].features;
         let storages = self.savepoints[idx].storages.clone();
         self.rollback_versions(from, storages);
@@ -280,7 +274,7 @@ impl Txn {
         self.storage_changes.retain(|c| c.0 < from);
         self.read_only = self.savepoints[idx].read_only;
         self.savepoints.truncate(idx);
-        if self.savepoints.is_empty() {
+        if self.savepoints.is_empty() && self.attempts.open == 0 {
             self.overlay.set_logging(false)?;
         }
         if self.state == TxnState::Failed {

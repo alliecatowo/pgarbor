@@ -9,6 +9,7 @@
 //! sessions.
 
 pub mod advisory;
+pub mod balance;
 pub mod deadlock;
 pub mod manager;
 pub mod mode;

@@ -48,6 +48,7 @@ pub mod types;
 pub mod versions;
 mod aborted;
 mod autovacuum;
+pub mod attempt;
 mod exported;
 
 pub use alloc::IdAllocator;
