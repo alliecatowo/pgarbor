@@ -55,6 +55,8 @@ use sqlparser::ast::{
 };
 
 use super::coerce::coerce_assignment;
+use super::insert_target;
+use super::values::Indirect;
 use super::context::{Binder, BoundArg, ExprCtx};
 use super::expr::{bind_arg, bind_boolean};
 use super::expr_sublink::bind_nested_query;
@@ -486,7 +488,7 @@ pub(super) fn bind_set_value(b: &mut Binder, value: &Expr, col: &SetCol) -> Resu
 fn bind_multi_source(b: &mut Binder, a: &Assignment, cols: &[SetCol]) -> Result<BoundExpr> {
     let pos = b.pos(&a.value);
     if let Expr::Subquery(q) = &a.value {
-        return bind_subquery_source(b, q, cols, pos);
+        return bind_subquery_source(b, q, cols, &[], pos);
     }
     match row_source_items(b, a, cols.len())? {
         Some(items) => {
@@ -591,7 +593,14 @@ fn bind_row_items(b: &mut Binder, items: &[&Expr], cols: &[SetCol], pos: Option<
 /// Sub-SELECT source: `SubLink{kind: Row}`. An output that is not of its column's type is
 /// assignment-coerced in the projection of a plain sub-SELECT. Under DISTINCT, ORDER BY or a set
 /// operation the coercion would change the rows chosen, which is 0A000.
-pub(super) fn bind_subquery_source(b: &mut Binder, q: &Query, cols: &[SetCol], pos: Option<u32>) -> Result<BoundExpr> {
+/// `parts` says, by output, which values go into a part of their column, for the wording of a mismatch.
+pub(super) fn bind_subquery_source(
+    b: &mut Binder,
+    q: &Query,
+    cols: &[SetCol],
+    parts: &[Option<&Indirect>],
+    pos: Option<u32>,
+) -> Result<BoundExpr> {
     let mut bq = bind_nested_query(b, q, ExprCtx::update_set())?;
     if bq.output.len() != cols.len() {
         return Err(diag::syntax("number of columns does not match number of values", pos));
@@ -610,7 +619,10 @@ pub(super) fn bind_subquery_source(b: &mut Binder, q: &Query, cols: &[SetCol], p
         }
         let target = select.target_list.iter_mut().filter(|t| !t.junk).nth(n).ok_or_else(unsupported)?;
         let arg = BoundArg { expr: target.expr.clone(), pos };
-        let coerced = coerce_assignment(b, &arg, &col.name, col.ty)?;
+        let coerced = match parts.get(n).copied().flatten() {
+            Some(part) => insert_target::coerce_indirect(b, &arg, &col.name, col.ty, part)?,
+            None => coerce_assignment(b, &arg, &col.name, col.ty)?,
+        };
         target.expr = coerced;
         if let Some(out) = bq.output.get_mut(n) {
             out.ty = col.ty;

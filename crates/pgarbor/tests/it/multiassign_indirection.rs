@@ -135,3 +135,18 @@ fn a_prepared_statement_may_assign_to_parts_of_columns() {
     let expected = format!("{:?}", rows(&mut s, "VALUES (1, '{5,3}'::int[]), (9, '{4}')"));
     assert_eq!(format!("{:?}", rows(&mut s, "SELECT id, a FROM t ORDER BY id")), expected);
 }
+
+#[test]
+fn a_sub_select_of_the_wrong_type_for_a_part_names_the_part() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    s.simple_query("CREATE TYPE kt AS (x int)").unwrap();
+    s.simple_query("CREATE TABLE t (k kt, a int[], id int)").unwrap();
+    for (sql, message) in [
+        ("UPDATE t SET (k.x, id) = (SELECT '5'::text, 1)", "subfield \"x\" is of type integer but expression is of type text"),
+        ("UPDATE t SET (a[1], id) = (SELECT 'x'::text, 1)", "subscripted assignment to \"a\" requires type integer but expression is of type text"),
+    ] {
+        let error = s.simple_query(sql).expect_err(sql);
+        assert_eq!((error.sqlstate.0, error.message.as_str()), (*b"42804", message), "{sql}");
+    }
+}

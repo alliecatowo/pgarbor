@@ -225,7 +225,9 @@ pub(super) fn bind_tuple(
             field
         })
         .collect();
-    let whole = bind_subquery_source(b, query, &fields, pos)?;
+    let parts: Vec<_> = items.iter().map(|it| it.entry.as_ref().and_then(InsertCol::indirect)).collect();
+    let parts: Vec<_> = parts.iter().map(Option::as_ref).collect();
+    let whole = bind_subquery_source(b, query, &fields, &parts, pos)?;
     let mut targets: Vec<SetCol> = Vec::new();
     let mut values: Vec<BoundExpr> = Vec::new();
     for ((it, field), number) in items.iter().zip(&fields).zip(1i16..) {
