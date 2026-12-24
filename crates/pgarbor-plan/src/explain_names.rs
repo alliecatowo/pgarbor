@@ -68,6 +68,16 @@ fn scan_alias(node: &mut PlanNode) -> Option<&mut String> {
     }
 }
 
+/// The range entries that the leaves under `node` read, and whether an `Append` there lost children when the plan
+/// started.
+fn entries_below(node: &PlanNode, entries: &mut Vec<u32>, removed: &mut bool) {
+    entries.extend(scanned_entry(node));
+    *removed |= matches!(&node.kind, NodeKind::Append(a) if a.removed > 0);
+    for child in node.children() {
+        entries_below(child, entries, removed);
+    }
+}
+
 /// Give every range entry the plan shows a name of its own: the alias, or if an earlier entry has that, the alias with a
 /// number. Entries are named by query level in the order the plan reaches the levels, then by their place.
 pub(crate) fn name_ranges(st: &mut PlannerState<'_>, root: &mut PlanNode) {
@@ -76,7 +86,13 @@ pub(crate) fn name_ranges(st: &mut PlannerState<'_>, root: &mut PlanNode) {
         let mut level = node.level;
         let shown: Vec<u32> = match &node.kind {
             NodeKind::Append(a) => a.rels.clone(),
-            NodeKind::ModifyTable(m) => m.target.members.iter().map(|m| m.rt).chain([m.target.rt]).collect(),
+            NodeKind::ModifyTable(m) => {
+                // A partition left out when the plan started takes no name (PG names what the plan shows).
+                let (mut scanned, mut removed) = (Vec::new(), false);
+                entries_below(node, &mut scanned, &mut removed);
+                let members = m.target.members.iter().map(|m| m.rt).filter(|rt| !removed || scanned.contains(rt));
+                members.chain([m.target.rt]).collect()
+            }
             _ => named_entry(node).map(|(of, rt)| {
                 level = of;
                 rt

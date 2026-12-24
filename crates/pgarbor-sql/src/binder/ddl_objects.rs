@@ -769,12 +769,13 @@ fn bind_domain_check(b: &mut Binder, e: &Expr, base: TypeId, domain_name: &str) 
 }
 
 /// DEFAULT expression of a domain: no column references, coerced (assignment) to the base type.
-fn bind_domain_default(b: &mut Binder, e: &Expr, base: TypeId) -> Result<StoredExpr> {
+/// `None` when the default is a bare NULL: PG `DefineDomain` treats it as no default at all, so nothing is stored.
+fn bind_domain_default(b: &mut Binder, e: &Expr, base: TypeId) -> Result<Option<StoredExpr>> {
     let mut refs: Vec<i16> = Vec::new();
     let no_names = |_: i16| -> Option<String> { None };
     let (_bound, stored_expr) =
         stored::bind_ddl_expr_with_source(b, e, ExprCtx::column_default(), Some(base), None, &mut refs, &no_names)?;
-    Ok(stored_expr)
+    Ok((!stored_expr.null_const).then_some(stored_expr))
 }
 
 /// The error `DefineDomain` raises for a qualifier that a domain cannot have, by its parser marker.
@@ -846,7 +847,7 @@ pub fn bind_create_domain(b: &mut Binder, stmt: &Statement) -> Result<BoundState
         ));
     }
     let default = match &dom.default {
-        Some(e) => Some(bind_domain_default(b, e, base.id)?),
+        Some(e) => bind_domain_default(b, e, base.id)?,
         None => None,
     };
     let mut checks: Vec<DomainConstraintSpec> = Vec::new();

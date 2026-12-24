@@ -212,6 +212,7 @@ impl CatalogTxn<'_> {
         }
         let mut keys: Vec<i16> = Vec::new();
         let mut exprs: Vec<StoredExpr> = Vec::new();
+        let mut expr_types: Vec<TypeId> = Vec::new();
         for key in &spec.keys {
             match key {
                 StatisticsKey::Name(n) => {
@@ -254,6 +255,7 @@ impl CatalogTxn<'_> {
                         check_expression_type(&env, *ty)?;
                     }
                     exprs.push(expr.clone());
+                    expr_types.push(*ty);
                 }
             }
         }
@@ -309,6 +311,7 @@ impl CatalogTxn<'_> {
             keys,
             kinds,
             exprs,
+            expr_types,
             target: None,
         }))?;
         self.record_created(address(oid));
@@ -323,6 +326,7 @@ impl CatalogTxn<'_> {
         kinds: &[u8],
         columns: &[String],
         exprs: &[StoredExpr],
+        expr_types: &[TypeId],
     ) -> Result<ObjectAddress> {
         let snap = self.snapshot()?;
         let rel = snap.relation(table).ok_or_else(|| errors::cache_lookup_failed("relation", table))?;
@@ -347,6 +351,7 @@ impl CatalogTxn<'_> {
             keys,
             kinds: kinds.to_vec(),
             exprs: exprs.to_vec(),
+            expr_types: expr_types.to_vec(),
             target: None,
         }))?;
         self.record_created(address(oid));
@@ -517,6 +522,7 @@ impl CatalogTxn<'_> {
                 check_expression_type(&env, *ty)?;
             }
         }
+        updated.expr_types = exprs.iter().map(|(_, ty)| *ty).collect();
         updated.exprs = exprs.into_iter().map(|(e, _)| e).collect();
         // The object is made again from its definition, which carries no statistics target.
         updated.target = None;

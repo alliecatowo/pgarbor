@@ -427,3 +427,79 @@ fn a_reload_gives_an_event_trigger_back_its_owner() {
         &["SELECT e.evtname, r.rolname, e.evtenabled FROM pg_event_trigger e JOIN pg_roles r ON r.oid = e.evtowner"],
     );
 }
+
+/// A SQL-standard body that calls a user aggregate or operator is written after them, as PostgreSQL
+/// requires: its body is checked when it is created.
+#[test]
+fn a_reload_writes_a_routine_after_the_user_aggregate_and_operator_it_calls() {
+    reloads_alike(
+        "CREATE FUNCTION s_add(int,int) RETURNS int LANGUAGE sql IMMUTABLE AS $$ SELECT $1 + $2 $$; \
+         CREATE AGGREGATE s_sum(int) (SFUNC = s_add, STYPE = int, INITCOND = '0'); \
+         CREATE FUNCTION s_mul(int,int) RETURNS int LANGUAGE sql IMMUTABLE AS $$ SELECT $1 * $2 $$; \
+         CREATE OPERATOR ** (LEFTARG = int, RIGHTARG = int, FUNCTION = s_mul); \
+         CREATE FUNCTION s_total(x int) RETURNS bigint LANGUAGE sql BEGIN ATOMIC SELECT s_sum(v.x) FROM (VALUES (1),(2)) v(x); END; \
+         CREATE FUNCTION s_power(x int) RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT x ** 3; END",
+        &["SELECT s_total(0)", "SELECT s_power(2)"],
+    );
+}
+
+/// PostgreSQL writes a commutator that is not created yet as a shell, and the operator that names it
+/// creates the shell on reload. A dump writes no shell of its own, so it does not stop.
+#[test]
+fn a_reload_accepts_an_operator_whose_commutator_is_only_a_shell() {
+    reloads_alike(
+        "CREATE FUNCTION s_lt(int,int) RETURNS bool LANGUAGE sql IMMUTABLE AS $$ SELECT $1 < $2 $$; \
+         CREATE OPERATOR <<< (LEFTARG = int, RIGHTARG = int, FUNCTION = s_lt, COMMUTATOR = >>>, NEGATOR = >>=)",
+        &["SELECT oprname FROM pg_operator WHERE oprname IN ('<<<', '>>>', '>>=') ORDER BY 1"],
+    );
+}
+
+/// The event trigger is written after the REFRESH of the view, so it does not refuse it on reload.
+#[test]
+fn a_reload_refreshes_a_view_before_an_event_trigger_that_refuses_ddl_is_created() {
+    reloads_alike(
+        "CREATE TABLE s_t(a int); INSERT INTO s_t VALUES (1); \
+         CREATE MATERIALIZED VIEW s_mv AS SELECT a FROM s_t; \
+         CREATE FUNCTION s_block() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'blocked'; END $$; \
+         CREATE EVENT TRIGGER s_et ON ddl_command_start EXECUTE FUNCTION s_block()",
+        &["SELECT a FROM s_mv"],
+    );
+}
+
+/// pg_dump --data-only writes no REFRESH: the rows of the views are not part of the data it writes.
+#[test]
+fn a_data_only_dump_does_not_refresh_a_view() {
+    let c=Cli::new(); c.init();
+    json_ok(c.sql("main","CREATE TABLE s_t(a int); INSERT INTO s_t VALUES (1); CREATE MATERIALIZED VIEW s_mv AS SELECT a FROM s_t"));
+    let dump=c.dir.path().join("dump.sql");
+    ok(c.run(&["dump",path(&c.db),"--data-only","--output",path(&dump)]));
+    let text=std::fs::read_to_string(&dump).unwrap();
+    assert!(text.contains("INSERT INTO public.s_t (a) VALUES (1);"), "{text}");
+    assert!(!text.contains("REFRESH"), "{text}");
+}
+
+/// The owner of a routine that is written after the aggregates and operators is set after it too:
+/// an owner statement before its CREATE would fail on reload.
+#[test]
+fn a_reload_sets_the_owner_of_a_routine_that_calls_a_user_operator_after_creating_it() {
+    reloads_alike_into(
+        "CREATE ROLE s_owner",
+        "CREATE FUNCTION s_mul(int,int) RETURNS int LANGUAGE sql IMMUTABLE AS $$ SELECT $1 * $2 $$; \
+         CREATE OPERATOR ** (LEFTARG = int, RIGHTARG = int, FUNCTION = s_mul); \
+         CREATE FUNCTION s_power(x int) RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT x ** 3; END; \
+         ALTER FUNCTION s_power(int) OWNER TO s_owner",
+        &["SELECT s_power(2)", "SELECT p.proowner::regrole::text FROM pg_proc p WHERE p.proname = 's_power'"],
+    );
+}
+
+/// An aggregate is owned with `ALTER AGGREGATE`, after it is created: `ALTER FUNCTION` names no aggregate.
+#[test]
+fn a_reload_sets_the_owner_of_an_aggregate_after_creating_it() {
+    reloads_alike_into(
+        "CREATE ROLE s_owner",
+        "CREATE FUNCTION s_add(int,int) RETURNS int LANGUAGE sql IMMUTABLE AS $$ SELECT $1 + $2 $$; \
+         CREATE AGGREGATE s_sum(int) (SFUNC = s_add, STYPE = int, INITCOND = '0'); \
+         ALTER AGGREGATE s_sum(int) OWNER TO s_owner",
+        &["SELECT p.proowner::regrole::text FROM pg_proc p WHERE p.proname = 's_sum'"],
+    );
+}
