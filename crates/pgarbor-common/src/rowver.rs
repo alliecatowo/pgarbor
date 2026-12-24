@@ -32,7 +32,8 @@ pub struct LongValue {
     pub attnum: u16,
     /// Its `chunk_id` in the TOAST table. An UPDATE that does not change the value keeps it.
     pub id: u32,
-    /// `attstorage`: `x`, `e` or `m`.
+    /// `attstorage`: `x`, `e` or `m`; `p` for a value that stays out of line whatever the size of the row
+    /// (PostgreSQL keeps the pointer of an unchanged value on UPDATE), and whose storage is not kept.
     pub storage: u8,
     /// Compressed with LZ4 if at all, not with PGLZ.
     pub lz4: bool,
@@ -41,7 +42,8 @@ pub struct LongValue {
     pub compressed: bool,
 }
 
-const STORAGES: [u8; 3] = [b'x', b'e', b'm'];
+/// `p` marks a value that stays out of line though the row fits: see `LongValue::storage`.
+const STORAGES: [u8; 4] = [b'x', b'e', b'm', b'p'];
 
 /// The header of one row version.
 // CONTRACT
@@ -318,6 +320,7 @@ mod tests {
             LongValue { attnum: 2, id: 16384, storage: b'x', lz4: false, compressed: false },
             LongValue { attnum: 1600, id: u32::MAX, storage: b'm', lz4: true, compressed: true },
             LongValue { attnum: 3, id: 1, storage: b'e', lz4: false, compressed: false },
+            LongValue { attnum: 4, id: 9, storage: b'p', lz4: false, compressed: false },
         ];
         let mut stored = Vec::new();
         header.encode_with(7, &values, &mut stored);
