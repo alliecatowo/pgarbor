@@ -81,6 +81,9 @@ use crate::ir::{DistinctSpec, QueryBody, RangeKind, WindowFunc,
 };
 use super::query::deparse_query_inline;
 
+/// `pg_collation_for(any)`, the call `COLLATION FOR (expr)` becomes (`binder::expr_misc::PG_COLLATION_FOR`).
+const PG_COLLATION_FOR: Oid = 3162;
+
 /// Deparse one expression (module docs).
 pub fn deparse_expr(ctx: &DeparseCtx, e: &BoundExpr) -> Result<String> {
     let mut out = String::new();
@@ -887,6 +890,13 @@ fn func_call(ctx: &DeparseCtx, f: &FuncCallExpr, ty: TypeId, out: &mut String) -
     }
     if f.is_cast_call && f.args.len() == 1 {
         return coercion(ctx, &f.args[0], ty, false, out);
+    }
+    // PG `COERCE_SQL_SYNTAX` `COLLATION FOR (expr)`: the call `pg_collation_for(expr)` (oid 3162).
+    if f.func == PG_COLLATION_FOR && f.args.len() == 1 {
+        out.push_str("COLLATION FOR (");
+        expr(ctx, &f.args[0], out)?;
+        out.push(')');
+        return Ok(());
     }
     if f.func == 6311 && f.args.is_empty() {
         out.push_str("SYSTEM_USER");

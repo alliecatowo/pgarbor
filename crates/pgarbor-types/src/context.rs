@@ -81,6 +81,11 @@ pub trait TypeEnv {
     fn database_text(&self) -> crate::text::locale::DatabaseText {
         crate::text::locale::DatabaseText::default()
     }
+    /// The name of collation `oid` as `regcollationout` prints it (quoted, schema-qualified when not visible),
+    /// or None when there is no such collation.
+    fn collation_name(&self, _oid: Oid) -> Option<String> {
+        None
+    }
     /// How the user-defined collation `oid` classifies characters.
     fn collation_ctype(&self, _oid: Oid) -> crate::text::locale::Ctype {
         crate::text::locale::Ctype::Unicode

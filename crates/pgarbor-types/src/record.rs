@@ -589,12 +589,15 @@ fn record_eq_value(ctx: &FuncCtx, a: &Datum, b: &Datum) -> Result<bool> {
         return Ok(order == Ordering::Equal);
     }
     let ty = rec_type(ctx);
-    if ty.oid != oids::RECORD {
+    if ty.oid != oids::RECORD && !differing_types(ctx) {
         return Ok(compare::sql_eq(ctx.env, ty, a, b)?.unwrap_or(false));
     }
     let (x, y) = record_pair(a, b)?;
     if let Some(order) = typed_record_cmp(ctx, x, y, true)? {
         return Ok(order == Ordering::Equal);
+    }
+    if ty.oid != oids::RECORD {
+        return Ok(compare::sql_eq(ctx.env, ty, a, b)?.unwrap_or(false));
     }
     if x.len() != y.len() {
         return Err(column_count_error());
@@ -618,12 +621,18 @@ fn record_eq_value(ctx: &FuncCtx, a: &Datum, b: &Datum) -> Result<bool> {
     }
 }
 
+/// The two arguments name different types. Each column is then checked against its own side's type, which
+/// PG does before it looks at NULLs, so the column types of both sides are used rather than the first's.
+fn differing_types(ctx: &FuncCtx) -> bool {
+    ctx.arg_type(0).oid != ctx.arg_type(1).oid
+}
+
 /// `record_cmp` semantics (NULL sorts after non-NULL; NULL = NULL).
 fn record_ord_value(ctx: &FuncCtx, a: &Datum, b: &Datum) -> Result<Ordering> {
     if let Some(order) = compare_uneven(ctx, a, b, false)? {
         return Ok(order);
     }
-    if !a.is_null() && !b.is_null() && rec_type(ctx).oid == oids::RECORD {
+    if !a.is_null() && !b.is_null() && (rec_type(ctx).oid == oids::RECORD || differing_types(ctx)) {
         let (x, y) = record_pair(a, b)?;
         if let Some(order) = typed_record_cmp(ctx, x, y, false)? {
             return Ok(order);

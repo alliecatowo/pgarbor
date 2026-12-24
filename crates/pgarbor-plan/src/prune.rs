@@ -46,6 +46,8 @@ struct KeyColumn {
     /// The key as conditions have it; `None` if its text no longer binds.
     expr: Option<BoundExpr>,
     item: KeyItem,
+    /// The rows were placed in byte order, not in the order of the key's collation (a table of an older build).
+    byte_placed: bool,
     /// `opcintype`.
     input: Oid,
     family: Oid,
@@ -67,7 +69,9 @@ impl Key {
         let mut columns = Vec::with_capacity(key.columns.len());
         for (attnum, mut item) in key.columns.iter().zip(partition::key_items(env, rel)) {
             // Only a comparison in the order the rows were placed in can rule a partition out.
-            item.collation = partition::placement_collation(env, rel, item.collation);
+            let placed = partition::placement_collation(env, rel, item.collation);
+            let byte_placed = placed != item.collation;
+            item.collation = placed;
             let expr = match *attnum {
                 a if a > 0 => Some(BoundExpr::column(0, rt, a, item.ty)),
                 _ => match exprs.next() {
@@ -79,6 +83,7 @@ impl Key {
             columns.push(KeyColumn {
                 expr,
                 item,
+                byte_placed,
                 input: index_am::opclass_input_type(env, item.opclass).unwrap_or(0),
                 family,
                 operators: env.family_operators(family),
@@ -387,10 +392,10 @@ impl Builder<'_, '_> {
                 } else {
                     return Ok(Match::No);
                 };
-                if !same_collation(&column.item, self.collation(&o.op, &o.args)) {
+                let Some((member, not_equal)) = self.member(column, op) else { return Ok(Match::No) };
+                if !collation_fits(column, self.collation(&o.op, &o.args), member.strategy == partprune::EQUAL && !not_equal, self.st.ctx.env) {
                     return Ok(Match::No);
                 }
-                let Some((member, not_equal)) = self.member(column, op) else { return Ok(Match::No) };
                 if !o.op.strict {
                     return Ok(Match::Never);
                 }
@@ -412,10 +417,11 @@ impl Builder<'_, '_> {
                 Ok(Match::Compare(Comparison { column: i, strategy: if hash { partprune::EQUAL } else { member.strategy }, not_equal, value }))
             }
             ExprKind::ScalarArrayOp(s) => {
-                if strip(&s.left) != strip(expr) || !same_collation(&column.item, self.collation(&s.op, [&s.left, &s.right])) {
+                if strip(&s.left) != strip(expr) {
                     return Ok(Match::No);
                 }
-                if self.member(column, s.op.op).is_none() {
+                let Some((member, not_equal)) = self.member(column, s.op.op) else { return Ok(Match::No) };
+                if !collation_fits(column, self.collation(&s.op, [&s.left, &s.right]), member.strategy == partprune::EQUAL && !not_equal, self.st.ctx.env) {
                     return Ok(Match::No);
                 }
                 if !s.op.strict || !self.usable(&s.right, &s.op) {
@@ -594,6 +600,17 @@ fn same_collation(item: &KeyItem, collation: Oid) -> bool {
     item.collation == 0 || item.collation == collation
 }
 
+/// Whether a comparison under `collation` can rule partitions of `column` out. PG asks for the key's own collation.
+/// Rows of an older build sit in byte order, and equal values under a deterministic collation are equal bytes, so an
+/// equality under any deterministic collation finds the partition of the bytes as well.
+fn collation_fits(column: &KeyColumn, collation: Oid, equality: bool, env: &CatalogEnv) -> bool {
+    if same_collation(&column.item, collation) {
+        return true;
+    }
+    let collation = if collation == 0 { DEFAULT_COLLATION } else { collation };
+    column.byte_placed && equality && env.collation_info(collation).is_some_and(|c| c.deterministic)
+}
+
 /// Values and support functions while planning.
 struct Constants<'a, 'c> {
     ctx: &'a PlanContext<'c>,
@@ -607,7 +624,11 @@ pub fn prune_at_start(env: &CatalogEnv, node: &mut PlanNode, calls: &mut dyn Pru
         if let Some(tree) = a.prune.as_mut().filter(|p| p.any_steps(true)) {
             let mut kept = BTreeSet::new();
             tree.matching(env, true, calls, &mut kept)?;
-            tree.keep(&kept);
+            if calls.left_unknown() {
+                tree.keep_undecided(&kept);
+            } else {
+                tree.keep(&kept);
+            }
             a.removed += a.children.len() - kept.len();
             let mut i = 0;
             a.children.retain(|_| {
@@ -626,10 +647,12 @@ pub fn prune_at_start(env: &CatalogEnv, node: &mut PlanNode, calls: &mut dyn Pru
 pub(crate) struct Parameters<'a, 'c> {
     pub ctx: &'a PlanContext<'c>,
     pub values: &'a [Datum],
+    /// A value was not known: a stable function is not called while planning.
+    pub unknown: bool,
 }
 
 impl PruneCalls for Parameters<'_, '_> {
-    fn value(&mut self, e: &BoundExpr) -> Result<Datum> {
+    fn value(&mut self, e: &BoundExpr) -> Result<Option<Datum>> {
         let known = e.clone().transform(&mut |x: BoundExpr| -> Result<BoundExpr> {
             if let ExprKind::Param(n) = x.kind {
                 if let Some(v) = (n as usize).checked_sub(1).and_then(|i| self.values.get(i)) {
@@ -638,11 +661,18 @@ impl PruneCalls for Parameters<'_, '_> {
             }
             simplify_node(self.ctx, x)
         })?;
-        strip(&known).as_const().cloned().ok_or_else(|| PgError::internal("a value to prune partitions with is not constant"))
+        // Not constant when a function that is not folded (a stable one) takes it: left to the executor.
+        let value = strip(&known).as_const().cloned();
+        self.unknown |= value.is_none();
+        Ok(value)
     }
 
     fn call(&mut self, proc: Oid, collation: Oid, args: [(Datum, TypeId); 2], result: TypeId) -> Result<Datum> {
         Constants { ctx: self.ctx, unknown: false }.call(proc, collation, args, result)
+    }
+
+    fn left_unknown(&self) -> bool {
+        self.unknown
     }
 }
 
@@ -671,8 +701,8 @@ pub fn support_call(env: &CatalogEnv, proc: Oid, collation: Oid, args: [(Datum, 
 }
 
 impl PruneCalls for Constants<'_, '_> {
-    fn value(&mut self, e: &BoundExpr) -> Result<Datum> {
-        strip(e).as_const().cloned().ok_or_else(|| PgError::internal("a value to prune partitions with is not constant"))
+    fn value(&mut self, e: &BoundExpr) -> Result<Option<Datum>> {
+        strip(e).as_const().cloned().map(Some).ok_or_else(|| PgError::internal("a value to prune partitions with is not constant"))
     }
 
     fn call(&mut self, proc: Oid, collation: Oid, args: [(Datum, TypeId); 2], result: TypeId) -> Result<Datum> {
