@@ -12,6 +12,7 @@ use super::problem::{Group, Kind, Problem, Special};
 use super::relids::Relids;
 use super::sizes::Partners;
 use crate::context::PlannerState;
+use crate::join_cost::Span;
 use crate::join_cost::{hash_table, hashed, merged, nested, remembered, Input, InnerRows, Pairs};
 use crate::join_size;
 use crate::logical::LogicalPlan;
@@ -31,6 +32,10 @@ pub(crate) struct Search {
     /// Rows of joined members for one set of outer rows.
     rows_by_needs: HashMap<(Relids, Relids), f64>,
     unique_by: HashMap<(Relids, Relids), bool>,
+    /// How far a merge join by a first key reads each input, and how full a hash bucket of a key gets: estimated once
+    /// for each condition, way round and size (PG keeps both in the `RestrictInfo`).
+    spans: HashMap<(usize, bool, u8), [Span; 2]>,
+    buckets: HashMap<(usize, bool, u64, u64), f64>,
 }
 
 /// What all ways to join two sets of members have in common (PG `JoinPathExtraData`).
@@ -59,6 +64,8 @@ impl Search {
             first_rows,
             rows_by_needs: HashMap::new(),
             unique_by: HashMap::new(),
+            spans: HashMap::new(),
+            buckets: HashMap::new(),
         }
     }
 
@@ -1058,11 +1065,20 @@ impl Search {
             Some(first) => {
                 let c = &self.p.clauses[*first];
                 let Some((a, b)) = c.operands() else { return Ok(()) };
-                let (a, b) = if c.sides(o.relids, i.relids) == Some(false) { (b, a) } else { (a, b) };
-                let (left, right) = (self.p.values(st, a, o.rows)?, self.p.values(st, b, i.rows)?);
-                join_size::spans_of(join, (&left, &right), (a.ty, b.ty))?
+                let reversed = c.sides(o.relids, i.relids) == Some(false);
+                let (a, b) = if reversed { (b, a) } else { (a, b) };
+                let key = (*first, reversed, join as u8);
+                match self.spans.get(&key) {
+                    Some(known) => *known,
+                    None => {
+                        let (left, right) = (self.p.values(st, a, o.rows)?, self.p.values(st, b, i.rows)?);
+                        let spans = join_size::spans_of(join, (&left, &right), (a.ty, b.ty))?;
+                        self.spans.insert(key, spans);
+                        spans
+                    }
+                }
             }
-            None => [crate::join_cost::Span { start: 0.0, end: 1.0 }; 2],
+            None => [Span { start: 0.0, end: 1.0 }; 2],
         };
         let sorted = |p: &Path, sort: &Option<Vec<Key>>| if sort.is_some() { p.input().sorted(memory) } else { p.input() };
         let (left, right) = (sorted(o, &sort_outer), sorted(i, &sort_inner));
@@ -1092,13 +1108,22 @@ impl Search {
             .collect();
         let of_entry = |rt| self.p.entry(crate::joins::relids::NullSets::entry(rt)).and_then(|e| e.scan());
         let (mut bucket, joint) = join_size::joint_bucket(st, self.p.level, &hashed_keys, of_entry)?;
-        for (key, _) in hashed_keys.iter().zip(joint).filter(|(_, joint)| !joint) {
+        for ((key, _), clause) in hashed_keys.iter().zip(joint).zip(keys).filter(|((_, joint), _)| !joint) {
             let Some(key) = *key else { continue };
             // Rows made unique come once each.
             let share = if matches!(i.what, What::Unique { .. }) {
                 1.0 / (buckets * batches)
             } else {
-                join_size::share_of_bucket(&self.p.values(st, key, i.rows)?, buckets * batches)
+                let reversed = self.p.clauses[*clause].sides(o.relids, i.relids) == Some(false);
+                let of = (*clause, reversed, (buckets * batches).to_bits(), i.rows.to_bits());
+                match self.buckets.get(&of) {
+                    Some(known) => *known,
+                    None => {
+                        let found = join_size::share_of_bucket(&self.p.values(st, key, i.rows)?, buckets * batches);
+                        self.buckets.insert(of, found);
+                        found
+                    }
+                }
             };
             bucket = bucket.min(share);
         }

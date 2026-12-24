@@ -52,7 +52,20 @@ impl Problem {
                     Some((_, quals)) => quals.push(self.plain(&clause.expr)?),
                     None => single.push((entry, vec![self.plain(&clause.expr)?])),
                 },
-                None => all *= self.share_of(st, &clause.expr, partners)?,
+                None => {
+                    let key = (*id, partners.map(|p| (p.right, p.right_rows.to_bits())));
+                    let known = self.shares.as_ref().and_then(|s| s.borrow().get(&key).copied());
+                    all *= match known {
+                        Some(known) => known,
+                        None => {
+                            let found = self.share_of(st, &clause.expr, partners)?;
+                            if let Some(s) = &self.shares {
+                                s.borrow_mut().insert(key, found);
+                            }
+                            found
+                        }
+                    };
+                }
             }
         }
         for (entry, quals) in single {

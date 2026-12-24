@@ -3,6 +3,7 @@
 //! The tree of joins as it was written becomes three lists: the range entries, the outer joins and semijoins with the
 //! members each needs on its sides, and the conditions with the members each needs to be evaluated. Any order of joins
 //! that respects these gives the same rows.
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -266,7 +267,13 @@ pub(crate) struct Problem {
     /// right, and those of full joins.
     pub waiting: [Vec<(usize, Special)>; 3],
     pub limits: (usize, usize),
+    /// The share of each join condition once the entries have their rows, so that the search estimates it once (PG
+    /// `RestrictInfo.norm_selec` and `outer_selec`). `None` before that.
+    pub shares: Option<RefCell<HashMap<ShareKey, f64>>>,
 }
+
+/// A condition, and for a semijoin or antijoin the relations on its right and their rows.
+pub(crate) type ShareKey = (usize, Option<(Relids, u64)>);
 
 /// Columns of each entry as they are at some place: made NULL by which joins.
 pub(crate) type Visible = HashMap<u32, Relids>;

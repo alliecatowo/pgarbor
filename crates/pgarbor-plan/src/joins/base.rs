@@ -51,6 +51,7 @@ pub(crate) fn problem(st: &mut PlannerState, lp: &LogicalPlan) -> Result<Option<
         security: 0,
         last_serial: 0,
         waiting: Default::default(),
+        shares: None,
         limits: (st.ctx.options.from_collapse_limit, st.ctx.options.join_collapse_limit),
     };
     let mut ids = Vec::new();
