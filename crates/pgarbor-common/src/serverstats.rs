@@ -160,8 +160,8 @@ impl ServerStats {
             lived = now - std::mem::replace(seen, now);
         }
         let db = state.databases.entry(scope).or_default();
-        db.blocks_read += io.reads as i64;
-        db.blocks_hit += io.hits as i64;
+        db.blocks_read += (io.reads + io.local_reads) as i64;
+        db.blocks_hit += (io.hits + io.local_hits) as i64;
         db.deadlocks += io.deadlocks as i64;
         db.session_us += lived.max(0);
         db.active_us += io.active_us as i64;

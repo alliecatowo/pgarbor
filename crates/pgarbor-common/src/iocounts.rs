@@ -9,6 +9,9 @@ use std::cell::Cell;
 pub struct IoCounts {
     /// Pages found in the page cache.
     pub hits: u64,
+    /// Pages of temporary tables found in the cache and read from the file, which are not among the two above.
+    pub local_hits: u64,
+    pub local_reads: u64,
     /// Pages read from the file.
     pub reads: u64,
     pub read_bytes: u64,
@@ -38,6 +41,8 @@ macro_rules! each_count {
     ($a:expr, $b:expr, $op:ident) => {
         IoCounts {
             hits: $a.hits.$op($b.hits),
+            local_hits: $a.local_hits.$op($b.local_hits),
+            local_reads: $a.local_reads.$op($b.local_reads),
             reads: $a.reads.$op($b.reads),
             read_bytes: $a.read_bytes.$op($b.read_bytes),
             writes: $a.writes.$op($b.writes),
@@ -88,7 +93,16 @@ pub fn current() -> IoCounts {
     COUNTS.with(Cell::get)
 }
 
+/// Make `hits` and `reads` pages counted as shared those of temporary tables.
+pub fn made_local(hits: u64, reads: u64) {
+    note(|c| {
+        (c.hits, c.local_hits) = (c.hits.saturating_sub(hits), c.local_hits + hits);
+        (c.reads, c.local_reads) = (c.reads.saturating_sub(reads), c.local_reads + reads);
+    });
+}
+
 /// The pages the thread has found in the cache and has read from the file so far.
+#[inline]
 pub fn pages() -> (u64, u64) {
     let counts = current();
     (counts.hits, counts.reads)

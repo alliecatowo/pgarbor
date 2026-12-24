@@ -173,7 +173,11 @@ impl RowSource for BitmapSource {
                 };
                 let pages = crate::stat_counts::mark_pages();
                 let spans = self.kind.compute(ex)?.spans().to_vec();
-                pages.count(&index);
+                let td = match &self.kind {
+                    Producer::Index { td, .. } => Some(&**td),
+                    _ => None,
+                };
+                pages.count(&index, td);
                 match &self.kind {
                     Producer::Range(source) => self.searches = source.searches(),
                     Producer::Index { .. } => self.searches += 1,
@@ -308,7 +312,7 @@ impl BitmapHeapSource {
                 let Some((rowid, recheck)) = placed.next() else { return Ok(None) };
                 let pages = crate::stat_counts::mark_pages();
                 let found = get_row_for_query(ex, &self.td, rowid)?;
-                pages.count(&self.reads);
+                pages.count(&self.reads, Some(&self.td));
                 let Some((version, row)) = found else { continue };
                 crate::stat_counts::add(&self.reads, |c| &c.fetched);
                 return Ok(Some((rowid, version, row, recheck)));
@@ -322,7 +326,7 @@ impl BitmapHeapSource {
             };
             let pages = crate::stat_counts::mark_pages();
             let next = self.cursor.next_version(ex, &self.td, self.needed.as_deref())?;
-            pages.count(&self.reads);
+            pages.count(&self.reads, Some(&self.td));
             match next {
                 Some((rowid, version, row)) => {
                     crate::stat_counts::add(&self.reads, |c| &c.fetched);

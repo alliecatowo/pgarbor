@@ -453,7 +453,7 @@ impl RowSource for SeqScanSource {
                 },
                 None => self.cursor.next_version(ex, &self.td, self.needed.as_deref())?,
             };
-            pages.count(&self.reads);
+            pages.count(&self.reads, Some(&self.td));
             let (rowid, version, row) = match item {
                 Some(item) => item,
                 None => {
@@ -811,7 +811,7 @@ impl IndexScanSource {
                 loop {
                     let pages = crate::stat_counts::mark_pages();
                     let batch = self.fetch_batch(ex)?;
-                    pages.count(&self.reads);
+                    pages.count(&self.reads, Some(&self.td));
                     let short = batch.len() < SCAN_BATCH;
                     if let Some(last) = batch.last() {
                         self.after = Some(last.0.clone());
@@ -826,7 +826,7 @@ impl IndexScanSource {
             } else {
                 let pages = crate::stat_counts::mark_pages();
                     let batch = self.fetch_batch(ex)?;
-                    pages.count(&self.reads);
+                    pages.count(&self.reads, Some(&self.td));
                 self.cur_done = batch.len() < SCAN_BATCH;
                 if let Some(last) = batch.last() {
                     self.after = Some(last.0.clone());
@@ -889,7 +889,7 @@ impl IndexScanSource {
             Some(_) => None,
             None => {
                 let found = rowstore::get_row_for_query(ex, &self.td, rowid)?;
-                pages.count(&self.table_reads);
+                pages.count(&self.table_reads, Some(&self.td));
                 found
             }
         };

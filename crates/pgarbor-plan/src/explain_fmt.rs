@@ -1480,15 +1480,15 @@ fn text_node(out: &mut Vec<String>, t: &TNode, arrow: Option<usize>, opts: &Expl
 }
 
 /// The buffer counts of a node under their names (PG `show_buffer_usage`). Pages are written when a
-/// transaction commits, never dirtied by a plan node, and there are no local or temporary buffers.
+/// transaction commits, never dirtied by a plan node, and nothing is spilled to temporary files. Local buffers are those of temporary tables.
 fn buffer_entries(use_: IoCounts, io_timing: bool) -> Vec<(String, Val)> {
     let mut out: Vec<(String, Val)> = [
         ("Shared Hit Blocks", use_.hits),
         ("Shared Read Blocks", use_.reads),
         ("Shared Dirtied Blocks", 0),
         ("Shared Written Blocks", use_.writes),
-        ("Local Hit Blocks", 0),
-        ("Local Read Blocks", 0),
+        ("Local Hit Blocks", use_.local_hits),
+        ("Local Read Blocks", use_.local_reads),
         ("Local Dirtied Blocks", 0),
         ("Local Written Blocks", 0),
         ("Temp Read Blocks", 0),
@@ -1508,12 +1508,19 @@ fn buffer_entries(use_: IoCounts, io_timing: bool) -> Vec<(String, Val)> {
 
 /// The `Buffers` and `I/O Timings` lines of the text format, each only with what is not zero.
 fn buffer_lines(use_: IoCounts, io_timing: bool) -> impl Iterator<Item = (&'static str, String)> {
-    let parts: Vec<String> = [("hit", use_.hits), ("read", use_.reads), ("written", use_.writes)]
+    let pools: [(&str, &[(&str, u64)]); 2] = [
+        ("shared", &[("hit", use_.hits), ("read", use_.reads), ("written", use_.writes)]),
+        ("local", &[("hit", use_.local_hits), ("read", use_.local_reads)]),
+    ];
+    let shown: Vec<String> = pools
         .iter()
-        .filter(|(_, n)| *n > 0)
-        .map(|(name, n)| format!("{name}={n}"))
+        .filter_map(|(pool, counts)| {
+            let parts: Vec<String> =
+                counts.iter().filter(|(_, n)| *n > 0).map(|(name, n)| format!("{name}={n}")).collect();
+            (!parts.is_empty()).then(|| format!("{pool} {}", parts.join(" ")))
+        })
         .collect();
-    let buffers = (!parts.is_empty()).then(|| ("Buffers", format!("shared {}", parts.join(" "))));
+    let buffers = (!shown.is_empty()).then(|| ("Buffers", shown.join(", ")));
     let times: Vec<String> = [("read", use_.read_ns), ("write", use_.write_ns)]
         .iter()
         .filter(|(_, ns)| io_timing && *ns > 0)

@@ -41,3 +41,16 @@ fn a_scan_counts_the_pages_of_its_table_and_index() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains(" t    | t") && text.contains("no_index \n----------\n t"), "{text}");
 }
+
+#[test]
+fn pages_of_a_temporary_table_are_local_buffers() {
+    let c = Cli::new();
+    c.init();
+    // PostgreSQL 18.7 shows `Buffers: local hit=N` for a scan of a temporary table.
+    let script = "CREATE TEMP TABLE tmp AS SELECT g FROM generate_series(1, 2000) g; COMMIT;
+        EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT count(*) FROM tmp;";
+    let out = c.run(&["exec", path(&c.db), "-c", script]);
+    code(&out, 0);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("Buffers: local ") && !text.contains("Buffers: shared"), "{text}");
+}
