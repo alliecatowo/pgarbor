@@ -775,7 +775,8 @@ impl Problem {
             clause.joins = !left.is_empty() && !right.is_empty() && !left.meets(right);
             (clause.left, clause.right) = (left, right);
             if let ExprKind::Op(o) = &clause.expr.kind {
-                let volatile = is_volatile(&clause.expr);
+                // PG `check_hashjoinable`: what a sub-plan runs is not looked into.
+                let volatile = clause.expr.is_volatile_around_sublinks();
                 if let Some(facts) = self.ops.facts(st, o.op.op).filter(|_| !volatile) {
                     clause.families = facts.families.clone();
                     clause.hashes = facts.hashes && clause.joins;
@@ -1026,7 +1027,8 @@ pub(crate) fn is_known(lp: &LogicalPlan, level: u32, seen: &mut Vec<u32>) -> boo
             // The right rows of a semijoin are gone above it.
             lp.level == level && is_known(&j.left, level, seen) && is_known(&j.right, level, seen)
         }
-        LogicalNode::Filter(f) => lp.level == level && is_known(&f.input, level, seen),
+        // A gate stays above the joins: the search plans what is below it.
+        LogicalNode::Filter(f) => lp.level == level && !f.quals.iter().all(crate::gating::is_gate) && is_known(&f.input, level, seen),
         LogicalNode::Scan(scan) => {
             let rt = scan.rt_index;
             let known = rt != 0 && !seen.contains(&rt) && !matches!(scan.source, ScanSource::OneRow);

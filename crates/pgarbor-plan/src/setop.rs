@@ -26,7 +26,7 @@
 use std::rc::Rc;
 
 use pgarbor_common::{Oid, PgError, Result};
-use pgarbor_sql::ir::{BoundExpr, CastExpr, CoercionForm, ExprKind, SetOpBody, SetOpKind};
+use pgarbor_sql::ir::{BoundExpr, BoundQuery, CastExpr, CoercionForm, ExprKind, FromItem, QueryBody, SetOpBody, SetOpKind};
 use pgarbor_types::cast::{CastContext, CastPlan, CastStep};
 use pgarbor_types::TypeId;
 
@@ -43,9 +43,19 @@ use crate::wanted::Equal;
 
 /// Logical plan of a set-operation body.
 pub fn build_setop(st: &mut PlannerState, body: &SetOpBody) -> Result<LogicalPlan> {
-    let left = build::build_query(st, &body.left)?;
-    let right = build::build_query(st, &body.right)?;
+    let left = input(st, &body.left)?;
+    let right = input(st, &body.right)?;
     wrap_setop(body.op, body.all, &body.types, &body.collations, left, right)
+}
+
+/// The plan of one input, noting what it is made of ([`PlannerState::setop_inputs`]).
+fn input(st: &mut PlannerState, q: &BoundQuery) -> Result<LogicalPlan> {
+    let plan = build::build_query(st, q)?;
+    if let QueryBody::Select(sel) = &q.body {
+        let bare = sel.where_.is_none() && matches!(sel.from.as_slice(), [FromItem::Range(_)]);
+        st.setop_inputs.insert(plan.level, bare);
+    }
+    Ok(plan)
 }
 
 /// The paths of a `LogicalSetOp`.
@@ -205,7 +215,13 @@ fn union_all_paths(st: &mut PlannerState, s: &LogicalSetOp, leaves: &[&LogicalPl
         let key = |(slot, k): (&usize, &SortKeySpec)| own.get(*slot).map(|expr| SortKeySpec { expr: expr.clone(), ..k.clone() });
         let keys: Vec<SortKeySpec> = slots.iter().zip(&goal.order).filter_map(key).collect();
         let below = Goal { order: keys.clone(), order_by: Vec::new(), every_order: false, ..goal.clone() };
-        inputs.push(Input { rel: crate::upper::paths(st, lp, below)?, keys });
+        let mut rel = crate::upper::paths(st, lp, below)?;
+        if st.setop_inputs.get(&lp.level) == Some(&false) {
+            for path in &mut rel.paths {
+                *path = Rc::new(Path { parts: Vec::new(), prune: None, ..Path::clone(path) });
+            }
+        }
+        inputs.push(Input { rel, keys });
     }
     crate::append::paths(st, &inputs, goal, shape)
 }
@@ -478,7 +494,7 @@ mod tests {
 
     fn path(cost: Cost, rows: f64, width: f64) -> Rc<Path> {
         let make = Rc::new(|_: &mut PlannerState<'_>| Err(PgError::internal("not to be built")));
-        Rc::new(Path { disabled: 0, cost, rows, width, order: Vec::new(), level: 0, parts: Vec::new(), make })
+        Rc::new(Path { disabled: 0, cost, rows, width, order: Vec::new(), level: 0, parts: Vec::new(), prune: None, make })
     }
 
     /// PostgreSQL 18.6: `SELECT unique1 FROM tenk1 UNION ALL SELECT fivethous FROM tenk1` costs 0.29..815.29, and merging the

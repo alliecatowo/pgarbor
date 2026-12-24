@@ -1551,6 +1551,15 @@ pub(crate) fn candidates<'c>(
             m.remaining.extend(scan.quals.iter().filter(|q| !allowed.contains(q)).cloned());
         }
         let fixed = m.as_ref().map_or(0, |m| m.bounds.eq.iter().take_while(|e| matches!(e, KeyEq::Value(_))).count());
+        // A boolean column that a condition fixes is no member of a class with a constant, so it stays part of the order
+        // when rows are wanted in its order (PG `indexcol_is_bool_constant_for_query`).
+        let sorted_by = |key: &IndexKey| {
+            key.column.is_some_and(|attnum| {
+                usize::try_from(attnum - 1).is_ok_and(|i| col_type(table, i) == TypeId::BOOL)
+                    && wanted.keys.iter().any(|w| matches!(&w.expr.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == rt && c.attnum == attnum))
+            })
+        };
+        let fixed = idx.key_columns().iter().take(fixed).position(sorted_by).unwrap_or(fixed);
         let ordering =
             |dir| index_ordering(env, idx.key_columns(), &usable.exprs, fixed, rt, dir, table, &wanted.keys, &simplified);
         let only = index_only(st, scan, idx, &usable.predicate);

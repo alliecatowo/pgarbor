@@ -175,10 +175,13 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
         select_extras(&BoundSelect { from, where_: semijoin::conjunction(quals), ..sel.clone() })?
     };
     let extras = ScanExtras { rowid: rowid_range_indexes(sel, q), columns_known: true, class_locks: locked_class_indexes(sel, q), ..extras };
+    let mut gates = Vec::new();
     let mut plan = build_from_clause(st, sel, &extras)?;
     add_table_identity(&mut plan, &extras.identity, false);
     if let Some(where_expr) = &sel.where_ {
         let quals = simplify::simplify_quals(st, simplify::split_conjuncts(where_expr.clone()))?;
+        let (once, quals): (Vec<_>, Vec<_>) = quals.into_iter().partition(crate::gating::is_gate);
+        gates = once;
         if !quals.is_empty() {
             plan = pushdown::push_down_quals(st, plan, quals)?;
         }
@@ -192,6 +195,7 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
     plan = join_pulled(st, plan, sel, &pulled, &extras)?;
     let outside = extras.columns.get(..extras.outside_conditions).unwrap_or_default();
     crate::join_removal::remove_useless_joins(st, &mut plan, outside)?;
+    plan = crate::gating::gated(plan, gates);
     // ORDER BY sorts below LockRows, so SKIP LOCKED skips held rows before LIMIT counts them.
     // Locking clauses sit above the FROM/WHERE tree. The binder rejects them together with
     // aggregation, windows, DISTINCT and set operations, so the target list is the only thing above.
@@ -880,7 +884,12 @@ fn build_select_block(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) 
 }
 
 fn build_values_block(st: &mut PlannerState, bv: &BoundValues, q: &BoundQuery) -> Result<LogicalPlan> {
-    in_level(st, Vec::new(), |st| {
+    // As the body of a view or sub-query the list is a range table entry of its own to EXPLAIN, beside the sub-query's.
+    let names = match st.range_names.is_empty() {
+        true => Vec::new(),
+        false => vec![("*VALUES*".to_string(), (1..=bv.types.len()).map(|n| format!("column{n}")).collect())],
+    };
+    in_level(st, names, |st| {
         note_merged(st, q)?;
         let rows = simplify_rows(st, &bv.rows)?;
         let vars: Vec<BoundExpr> = bv

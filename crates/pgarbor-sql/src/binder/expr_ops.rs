@@ -530,16 +530,24 @@ fn bind_plain_binary(
     ec: ExprCtx,
 ) -> Result<BoundExpr> {
     let l = bind_cmp_operand(b, left, ec)?;
+    let mut row_link = None;
     let r = match (&l, strip_nested(right)) {
         (CmpOperand::Row(fields, _), Expr::Subquery(q)) => {
             // PG `transformAExprOp`: a row constructor beside a sub-select is `ROWCOMPARE_SUBLINK`.
             let row = expr_sublink::bind_row_operand_subquery(b, q, fields.len(), op_pos, ec)?;
+            row_link = row.first().and_then(expr_sublink::selected_row_link);
             CmpOperand::Row(row.into_iter().map(|x| BoundArg::new(x, op_pos)).collect(), op_pos)
         }
         _ => bind_cmp_operand(b, right, ec)?,
     };
     let (l, r) = match (l, r) {
-        (CmpOperand::Row(l, _), CmpOperand::Row(r, _)) => return row_comparison(b, name, l, r, op_pos),
+        (CmpOperand::Row(l, _), CmpOperand::Row(r, _)) => {
+            let compared = row_comparison(b, name, l, r, op_pos)?;
+            return Ok(match row_link {
+                Some(link) => expr_sublink::row_compare_link(link, compared),
+                None => compared,
+            });
+        }
         (l, r) => (l.into_arg(b)?, r.into_arg(b)?),
     };
     check_operator_collations(b, &l, &r, right)?;

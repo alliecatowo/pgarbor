@@ -36,6 +36,7 @@ pub mod func;
 pub mod geometry;
 mod guc_flags;
 pub mod io;
+pub mod join_key;
 pub mod json;
 pub mod jsonpath;
 pub mod keycodec;
