@@ -3075,6 +3075,11 @@ fn grant_signature_types(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
             continue;
         }
         let Some(close) = closing_paren(toks, sig[k]) else { break };
+        // An empty entry in a list (`f(, int)`) is a syntax error: leave the text as written.
+        if has_empty_entry(&toks[sig[k] + 1..close]) {
+            k = sig.partition_point(|&i| i <= close);
+            continue;
+        }
         out.extend_from_slice(&toks[copied..=sig[k]]);
         let mut kept = 0;
         let mut depth = 0usize;
@@ -3105,6 +3110,33 @@ fn grant_signature_types(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
     }
     out.extend_from_slice(&toks[copied..]);
     out
+}
+
+/// True when a comma-delimited argument list has an empty entry and more than one entry. `f()` has
+/// one entry with no tokens and is allowed; `f(, int)` and `f(int,)` are not.
+fn has_empty_entry(list: &[TokenWithSpan]) -> bool {
+    let mut depth = 0usize;
+    let mut entries = 1usize;
+    let mut empty = true;
+    let mut any_empty = false;
+    for t in list {
+        match t.token {
+            Token::LParen | Token::LBracket => depth += 1,
+            Token::RParen | Token::RBracket => depth = depth.saturating_sub(1),
+            Token::Comma if depth == 0 => {
+                any_empty |= empty;
+                entries += 1;
+                empty = true;
+                continue;
+            }
+            _ => {}
+        }
+        if !matches!(t.token, Token::Whitespace(_)) {
+            empty = false;
+        }
+    }
+    any_empty |= empty;
+    entries > 1 && any_empty
 }
 
 /// The type tokens of one argument of a routine signature; None for an OUT argument or no argument.
@@ -9903,6 +9935,17 @@ mod tests {
         let col = parse_one("GRANT DELETE (a) ON t TO r").err().map(|e| (e.sqlstate.code().to_string(), e.message));
         assert_eq!(col, Some(("0LP01".to_string(), "invalid privilege type DELETE for column".to_string())));
         assert!(parse_one("GRANT TEMP ON SCHEMA s TO r").is_ok());
+    }
+
+    #[test]
+    fn empty_routine_signature_entry_is_a_syntax_error() {
+        // PG gram.y: `func_args` takes no empty entries; only `f()` names a routine with no arguments.
+        let err = |sql: &str| parse_one(sql).err().map(|e| (e.sqlstate.code().to_string(), e.message));
+        let syntax = |at: &str| Some(("42601".to_string(), format!("syntax error at or near \"{at}\"")));
+        assert_eq!(err("GRANT EXECUTE ON FUNCTION f(, int) TO r"), syntax(","));
+        assert_eq!(err("GRANT EXECUTE ON FUNCTION f(int,) TO r"), syntax(")"));
+        assert!(parse_one("GRANT EXECUTE ON FUNCTION f() TO r").is_ok());
+        assert!(parse_one("GRANT EXECUTE ON FUNCTION f(OUT x int, int) TO r").is_ok());
     }
 
     #[test]
