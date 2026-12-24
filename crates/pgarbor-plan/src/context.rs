@@ -235,7 +235,7 @@ pub struct PlannerState<'a> {
     /// The bounds of the partitioned tables of the plan.
     /// Partitioned tables scanned partition by partition: by query level and range entry, the columns of the
     /// partition key. Only those with one level of partitions and plain columns as keys.
-    pub(crate) partitioned_scans: HashMap<(u32, u32), Vec<i16>>,
+    pub(crate) partitioned_scans: HashMap<(u32, u32), crate::partition_agg::PartNode>,
     bounds: HashMap<Oid, std::rc::Rc<crate::partprune::PartitionBounds>>,
     /// For EXPLAIN: see `explain_names::stand_ins`, for the node that is shown next.
     pub(crate) stand_ins: HashMap<(u32, u32), u32>,

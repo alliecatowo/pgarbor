@@ -15,6 +15,7 @@ use pgarbor_sql::ir::{BoundExpr, ColumnRef, ExprKind};
 use crate::context::PlannerState;
 use crate::inherit::{self, Member, Translation};
 use crate::logical::{LogicalNode, LogicalPlan, LogicalScan, ScanSource};
+use crate::partition_agg::PartNode;
 use crate::partprune::PartitionBounds;
 use crate::paths::Goal;
 use crate::plan::{JoinType, NodeKind, PlanNode, ProjectNode, TableRef};
@@ -149,7 +150,7 @@ pub(crate) fn groups_stay_together(env: &CatalogEnv, rel: &Relation) -> bool {
         && key_items(env, rel).iter().all(|item| item.collation == item.type_collation || !merging(env, item.type_collation))
 }
 
-fn same(a: &BoundExpr, b: &BoundExpr) -> bool {
+pub(crate) fn same(a: &BoundExpr, b: &BoundExpr) -> bool {
     match (&a.kind, &b.kind) {
         (ExprKind::Column(a), ExprKind::Column(b)) => a.levels_up == b.levels_up && a.rt_index == b.rt_index && a.attnum == b.attnum,
         _ => a == b,
@@ -359,7 +360,7 @@ pub(crate) fn plan(st: &mut PlannerState, lp: &LogicalPlan, goal: &Goal) -> Resu
             && !flattened
             && key.columns.iter().all(|a| *a > 0)
             && relation.is_some_and(|rel| groups_stay_together(st.ctx.env, rel));
-        st.partitioned_scans.insert((lp.level, t.scan.rt_index), if by_key { key.columns.clone() } else { Vec::new() });
+        st.partitioned_scans.insert((lp.level, t.scan.rt_index), PartNode::join(by_key.then(|| t.keys.clone())));
     }
     let rels = found.iter().map(|t| t.scan.rt_index).collect();
     Ok(Some(inherit::append(st, children, rels, lp.vars.clone(), lp.out.clone())?))
