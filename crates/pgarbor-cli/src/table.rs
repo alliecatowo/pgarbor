@@ -201,19 +201,23 @@ fn cell_lines(value: &str) -> Vec<String> {
         .split('\n')
         .map(|line| {
             let mut shown = String::with_capacity(line.len());
+            // The display width of `shown`, kept as it grows, so that a tab costs its own spaces only.
+            let mut width = 0;
             for c in line.chars() {
-                match c {
-                    '\t' => loop {
-                        shown.push(' ');
-                        if display_width(&shown) % 8 == 0 {
-                            break;
-                        }
-                    },
-                    '\r' => shown.push_str("\\r"),
-                    c if c.is_ascii_control() => shown.push_str(&format!("\\x{:02X}", u32::from(c))),
-                    c if c.is_control() => shown.push_str(&format!("\\u{:04X}", u32::from(c))),
-                    c => shown.push(c),
+                if c == '\t' {
+                    let fill = 8 - width % 8;
+                    shown.extend(std::iter::repeat_n(' ', fill));
+                    width += fill;
+                    continue;
                 }
+                let piece = match c {
+                    '\r' => "\\r".to_owned(),
+                    c if c.is_ascii_control() => format!("\\x{:02X}", u32::from(c)),
+                    c if c.is_control() => format!("\\u{:04X}", u32::from(c)),
+                    c => c.to_string(),
+                };
+                width += display_width(&piece);
+                shown.push_str(&piece);
             }
             shown
         })
@@ -722,5 +726,25 @@ mod tests {
             rows: vec![vec![Some("1".into()), Some("apple".into())], vec![Some("2".into()), Some("pear".into())]],
             right_align: vec![] };
         assert_eq!(render_expanded(&t).expect("render"), "-[ RECORD 1 ]\nid   | 1\nname | apple\n-[ RECORD 2 ]\nid   | 2\nname | pear");
+    }
+}
+
+#[cfg(test)]
+mod tab_tests {
+    use super::cell_lines;
+
+    #[test]
+    fn a_tab_advances_to_the_next_multiple_of_eight_columns() {
+        // PostgreSQL 18.6, psql: E'a\tb' is shown as "a", seven spaces, "b"; a tab at a stop takes eight.
+        assert_eq!(cell_lines("a\tb"), vec!["a       b".to_owned()]);
+        assert_eq!(cell_lines("\t"), vec![" ".repeat(8)]);
+        assert_eq!(cell_lines("12345678\tx"), vec![format!("12345678{}x", " ".repeat(8))]);
+        assert_eq!(cell_lines("\u{e9}\tx"), vec!["\u{e9}       x".to_owned()]);
+    }
+
+    #[test]
+    fn a_cell_of_many_tabs_is_expanded_in_linear_time() {
+        let shown = cell_lines(&"\t".repeat(50_000)).pop().unwrap();
+        assert_eq!(shown.len(), 8 * 50_000);
     }
 }
