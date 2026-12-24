@@ -74,6 +74,8 @@ pub struct AttemptMark {
     wrote: bool,
     /// `done` of each sequence.
     sequences: Vec<(Oid, usize)>,
+    /// The sequences the attempts around this one had written.
+    rewritten: HashSet<Oid>,
     advisory: usize,
 }
 
@@ -101,6 +103,7 @@ impl Txn {
             read_only: self.read_only,
             wrote: self.wrote,
             sequences: self.attempts.sequences.iter().map(|(relid, s)| (*relid, s.done)).collect(),
+            rewritten: self.attempts.rewritten.clone(),
             advisory: self.engine.locks().advisory_mark(self.session.id),
         })
     }
@@ -151,7 +154,7 @@ impl Txn {
         for (relid, sequence) in &mut self.attempts.sequences {
             sequence.done = mark.sequences.iter().find(|(of, _)| of == relid).map_or(0, |(_, done)| *done);
         }
-        self.attempts.rewritten.clear();
+        self.attempts.rewritten = mark.rewritten;
         self.engine.locks().advisory_rewind(self.session.id, mark.advisory);
         self.attempts.open = self.attempts.open.saturating_sub(1);
         if !mark.was_logging && self.savepoints.is_empty() {
