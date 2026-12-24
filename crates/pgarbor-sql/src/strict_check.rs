@@ -121,11 +121,30 @@ pub fn check(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
             }
             depth == 0
         });
+        // A FROM or JOIN keyword inside the argument list of a call (`extract(epoch FROM max(x) OVER (..))`) is not
+        // a clause of the query: the innermost open parenthesis around it must open a subquery.
+        let in_query_level = |k: usize| {
+            let mut depth = 0usize;
+            let outer = (0..k).rev().find(|&j| match sig[j].token {
+                Token::RParen => {
+                    depth += 1;
+                    false
+                }
+                Token::LParen if depth == 0 => true,
+                Token::LParen => {
+                    depth -= 1;
+                    false
+                }
+                _ => false,
+            });
+            outer.is_none_or(|j| matches!(word(j + 1).as_str(), "SELECT" | "WITH" | "VALUES" | "TABLE"))
+        };
         // `IS DISTINCT FROM f() OVER (..)` compares with a window function.
         if let Some(open) = open
             && open >= 2
             && matches!(word(open - 2).as_str(), "FROM" | "JOIN")
             && (open < 3 || word(open - 3) != "DISTINCT")
+            && in_query_level(open - 2)
         {
             return Err(at_token(sig[i + 2], src));
         }
