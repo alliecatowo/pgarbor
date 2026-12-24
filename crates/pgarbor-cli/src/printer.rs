@@ -7,7 +7,6 @@
 //! wrap widths, then prints the header lines and the data lines with the same marks psql uses for
 //! wrapped (`…`, `.`) and continued (`↵`, `+`) cells.
 use crate::ctx::CliError;
-use pgarbor_common::PgError;
 use crate::table::{display_width, Expanded, Format, LineStyle, Separator, Style, Table, UniRule, XHeaderWidth};
 
 /// psql `printTextRule`: which horizontal rule a [`LineRule`] describes.
@@ -407,7 +406,8 @@ pub fn aligned(t: &Table, style: &Style, columns: usize) -> String {
         horizontal_line(&mut out, &width_wrap, border, MIDDLE, &format);
     }
 
-    for row in &cell_lines {
+    // With no columns there are no cells, so psql prints no data line at all.
+    for row in cell_lines.iter().filter(|_| ncol > 0) {
         let mut curr_nl = vec![0usize; ncol];
         let mut bytes_output = vec![0usize; ncol];
         loop {
@@ -563,7 +563,6 @@ pub fn unaligned(t: &Table, style: &Style) -> String {
     if let Some(footer) = footer_line(t.rows.len(), style).filter(|_| !tuples_only) {
         if need_recordsep {
             push_separator(&mut out, &style.record_sep);
-            need_recordsep = false;
         }
         out.push_str(&footer);
         need_recordsep = true;
@@ -674,9 +673,9 @@ pub fn aligned_vertical(t: &Table, style: &Style, output_columns: usize) -> Stri
     let tuples_only = style.tuples_only;
     let null = style.null.as_str();
     let mut out = String::new();
-    if t.rows.is_empty() {
+    if t.rows.is_empty() || ncol == 0 {
         if !tuples_only {
-            if let Some(footer) = footer_line(0, style) {
+            if let Some(footer) = footer_line(t.rows.len(), style) {
                 out.push_str(&footer);
                 out.push('\n');
             }
@@ -704,8 +703,8 @@ pub fn aligned_vertical(t: &Table, style: &Style, output_columns: usize) -> Stri
         out.push('\n');
     }
 
-    let mut output_columns = output_columns;
-    let mut swidth: i64 = 0;
+    let output_columns = output_columns;
+    let mut swidth: i64;
     let mut dwidth_final = dwidth as i64;
     // The widths of the record layout (psql `print_aligned_vertical`, aligned and wrapped only).
     if style.format == Format::Wrapped || style.format == Format::Aligned {
@@ -1620,4 +1619,26 @@ fn with_numeric_locale(t: &Table) -> Table {
         }
     }
     localized
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numeric_locale_groups_integer_digits_from_the_left() {
+        assert_eq!(format_numeric_locale("1234567"), "1,234,567");
+        assert_eq!(format_numeric_locale("-1234.5"), "-1,234.5");
+        assert_eq!(format_numeric_locale("1e7"), "1e7");
+        assert_eq!(format_numeric_locale("abc"), "abc");
+    }
+
+    #[test]
+    fn csv_quotes_a_field_with_the_separator_and_doubles_quotes() {
+        let mut out = String::new();
+        csv_field(&mut out, "a;b", b';');
+        out.push(';');
+        csv_field(&mut out, "say \"hi\"", b';');
+        assert_eq!(out, "\"a;b\";\"say \"\"hi\"\"\"");
+    }
 }

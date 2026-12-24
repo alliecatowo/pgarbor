@@ -7,7 +7,7 @@
 
 use crate::cmd::shell_meta::{parse_bool, ShellSettings};
 use crate::ctx::Ctx;
-use crate::display::{expanded_message, PagerMode};
+use crate::display::expanded_message;
 use crate::table::{Expanded, Format};
 
 /// Run one display command. `command` is the backslash name without the slash; `arg` is the rest.
