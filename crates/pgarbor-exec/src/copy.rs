@@ -1500,7 +1500,9 @@ impl CopyFrom<'_> {
             let raw = if is_null { Ok(Datum::Null) } else { field_datum(&ex.se().io_ctx(), self.fmt, col.ty, f) };
             let converted = match raw {
                 Ok(v) => eval_cast::check_domain_input(ex, col.ty, &v).map(|()| v),
-                Err(e) if is_soft_input_error(&e) => Err(eval_cast::DomainCheckError::Soft(e)),
+                Err(e) if is_soft_input_error(&e) && !pgarbor_types::native_io::reports_hard(&e) => {
+                    Err(eval_cast::DomainCheckError::Soft(e))
+                }
                 Err(e) => Err(eval_cast::DomainCheckError::Hard(e)),
             };
             place.note_notices(ex.se(), &self.td.name, self.fmt.format == CopyFormat::Binary);

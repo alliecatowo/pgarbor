@@ -103,6 +103,9 @@ fn info_for(ctx: &IoCtx, ty: TypeId) -> Result<(TypeInfo, TypeId)> {
     if crate::contrib::io_name(info.input).is_some() {
         return Ok((info, TypeId::of(crate::oids::TEXT)));
     }
+    if let Some(native) = crate::native_io::by_input(info.input) {
+        return Ok((info, TypeId::of(native.physical)));
+    }
     let physical = builtin_with_input(info.input)
         .ok_or_else(|| PgError::internal(format!("type {} has unknown input function {}", ty.oid, info.input)))?;
     Ok((info, TypeId::of(physical.oid)))
@@ -130,6 +133,9 @@ fn null_error(what: &str) -> PgError {
 /// Domain constraints (NOT NULL / CHECK) are NOT checked here: the executor checks them.
 pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
     let (info, ty) = info_for(ctx, ty)?;
+    if let Some(native) = crate::native_io::by_input(info.input) {
+        return (native.parse)(s);
+    }
     if crate::contrib::io_name(info.input).is_some() {
         return crate::contrib::input(info.input, &info.name, s);
     }
@@ -165,6 +171,9 @@ pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
         return Err(null_error("type output"));
     }
     let (info, ty) = info_for(ctx, ty)?;
+    if let Some(native) = crate::native_io::by_input(info.input) {
+        return (native.print)(d);
+    }
     if let (Some(symbol), Datum::Text(value)) = (crate::contrib::io_name(info.input), d) {
         return crate::contrib::output(symbol, value, ctx.config);
     }

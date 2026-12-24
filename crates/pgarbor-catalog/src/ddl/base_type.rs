@@ -181,7 +181,11 @@ impl<'a> CatalogTxn<'a> {
                     .with_severity(Severity::Warning),
             );
         }
-        let symbol = env.internal_symbol(f).ok_or_else(|| {
+        // A function of a native library will do where its type's values are known.
+        let native = env.snapshot().function(f).filter(|f| f.probin.is_some()).and_then(|f| {
+            pgarbor_types::native_io::symbol_name(&f.body)
+        });
+        let symbol = env.internal_symbol(f).or(native).ok_or_else(|| {
             PgError::unimplemented(LEASE, format!("base type whose {} function is not LANGUAGE internal", role.word()))
         })?;
         Ok(IoFunction { oid: f, symbol: symbol.to_string() })
@@ -247,6 +251,8 @@ impl<'a> CatalogTxn<'a> {
             output_symbol: String::new(),
             receive_symbol: String::new(),
             send_symbol: String::new(),
+            typmod_in: 0,
+            typmod_out: 0,
             len,
             byval,
             category: option("category").map(category).transpose()?.unwrap_or(b'U'),
@@ -301,7 +307,14 @@ impl<'a> CatalogTxn<'a> {
             Some(n) => self.type_io_function(&env, Role::Send, n, shell.oid)?,
             None => IoFunction::default(),
         };
-        for unsupported in ["typmod_in", "analyze", "subscript"] {
+        // Of the modifier functions, numeric's pair is the one a user type can take over.
+        if let Some(name) = &typmod_in {
+            (base.typmod_in, base.typmod_out) =
+                numeric_modifier_functions(&env, name, typmod_out.as_ref()).ok_or_else(|| {
+                    PgError::unimplemented(LEASE, "CREATE TYPE option typmod_in")
+                })?;
+        }
+        for unsupported in ["analyze", "subscript"] {
             if option(unsupported).is_some() {
                 return Err(PgError::unimplemented(LEASE, format!("CREATE TYPE option {unsupported}")));
             }
@@ -415,8 +428,25 @@ impl<'a> CatalogTxn<'a> {
     }
 }
 
+/// `numerictypmodin` and `numerictypmodout`, when that is what the two names mean.
+fn numeric_modifier_functions(env: &CatalogEnv, input: &QName, output: Option<&QName>) -> Option<(Oid, Oid)> {
+    let found = |name: &QName, arg: Oid, symbol: &str| {
+        let f = lookup_func_exact(env, name, &[arg], true).ok().flatten()?;
+        (env.internal_symbol(f) == Some(symbol) && f < pgarbor_common::FIRST_NORMAL_OID).then_some(f)
+    };
+    let input = found(input, oids::CSTRING_ARRAY, "numerictypmodin")?;
+    Some((input, found(output?, oids::INT4, "numerictypmodout")?))
+}
+
 /// The I/O functions must all belong to one builtin type, whose layout the definition declares.
 fn check_physical_type(base: &BaseTypeDef) -> Result<()> {
+    if let Some(native) = pgarbor_types::native_io::by_input(&base.input_symbol) {
+        let alone = base.receive_symbol.is_empty() && base.send_symbol.is_empty();
+        if base.output_symbol != native.output || !alone || base.len != native.len || base.byval {
+            return Err(PgError::unimplemented(LEASE, "this definition of a native library's type"));
+        }
+        return Ok(());
+    }
     let Some(physical) = pgarbor_types::io::builtin_with_input(&base.input_symbol) else {
         return Err(PgError::unimplemented(LEASE, format!("base type with input function \"{}\"", base.input_symbol)));
     };

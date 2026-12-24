@@ -78,6 +78,10 @@ pub struct RangeTypeDef {
     pub constructors: Vec<Oid>,
 }
 
+fn is_zero(oid: &Oid) -> bool {
+    *oid == 0
+}
+
 /// A user base type. Its I/O functions are `LANGUAGE internal`, so its values are those of the
 /// builtin type that `input_symbol` belongs to.
 // CONTRACT
@@ -93,6 +97,10 @@ pub struct BaseTypeDef {
     pub output_symbol: String,
     pub receive_symbol: String,
     pub send_symbol: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub typmod_in: Oid,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub typmod_out: Oid,
     pub len: i16,
     pub byval: bool,
     pub category: u8,
