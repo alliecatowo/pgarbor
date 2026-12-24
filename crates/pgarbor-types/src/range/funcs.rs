@@ -392,8 +392,28 @@ fn subtype_diff(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     }))
 }
 
+/// `numrange_subdiff` (PostgreSQL 18.7): a difference beyond the numeric range saturates to an
+/// infinity of its sign, rather than raising an error.
 fn numeric_diff(a: &Numeric, b: &Numeric) -> Result<f64> {
-    crate::numeric::funcs::to_f64(&crate::numeric::arith::sub(a, b)?)
+    match crate::numeric::arith::sub(a, b) {
+        Ok(d) => numeric_to_f64_no_overflow(&d),
+        Err(e) if e.sqlstate == SqlState::NUMERIC_VALUE_OUT_OF_RANGE => {
+            Ok(if a.pg_cmp(b).is_lt() { f64::NEG_INFINITY } else { f64::INFINITY })
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// `numeric_float8_no_overflow`: the double nearest to the value, infinite beyond the range and
+/// zero below it, as strtod gives.
+fn numeric_to_f64_no_overflow(d: &Numeric) -> Result<f64> {
+    match d {
+        Numeric::Finite(_) => {
+            let text = crate::numeric::io::format_numeric(d)?;
+            text.parse::<f64>().map_err(|_| PgError::internal(format!("cannot parse numeric text {text} as double precision")))
+        }
+        _ => crate::numeric::funcs::to_f64(d),
+    }
 }
 
 /// PostgreSQL's hash value (`hash_range`, `hash_multirange`), or the seeded 64-bit variant.
