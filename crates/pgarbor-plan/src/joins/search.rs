@@ -29,6 +29,8 @@ pub(crate) struct Search {
     pub keys: Vec<Key>,
     pub any_order: bool,
     pub first_rows: bool,
+    /// The relations that the search in progress combines (PG `initial_rels`).
+    initial: Vec<usize>,
     /// Rows of joined members for one set of outer rows.
     rows_by_needs: HashMap<(Relids, Relids), f64>,
     unique_by: HashMap<(Relids, Relids), bool>,
@@ -62,6 +64,7 @@ impl Search {
             keys: Vec::new(),
             any_order: false,
             first_rows,
+            initial: Vec::new(),
             rows_by_needs: HashMap::new(),
             unique_by: HashMap::new(),
             spans: HashMap::new(),
@@ -79,6 +82,7 @@ impl Search {
                 Group::Of(inner) => self.join_all(st, inner)?,
             });
         }
+        self.initial.clone_from(&initial);
         match initial.as_slice() {
             [] => Err(PgError::internal("nothing to join")),
             [one] => Ok(*one),
@@ -306,6 +310,8 @@ impl Search {
             let mut all = both;
             loop {
                 let more = self.p.specials.iter().filter(|s| s.kind != Kind::Full && s.min_left.meets(all)).fold(all, |all, s| all.or(s.min_right));
+                // What reads one of these from outside cannot give the join a value, and is joined as a whole.
+                let more = self.initial.iter().map(|r| &self.rels[*r]).filter(|r| r.reads.meets(more)).fold(more, |all, r| all.or(r.relids));
                 if more == all {
                     break;
                 }
