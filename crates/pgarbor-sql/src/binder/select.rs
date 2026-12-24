@@ -67,7 +67,7 @@ use sqlparser::tokenizer::{Token, Tokenizer};
 
 use super::context::{Binder, BoundArg, ExprCtx, QUERY_FRAME};
 use super::scope::{QueryScope, ScopeKind};
-use super::{coerce, cte, ddl_table, expr, from, group, order, scope, setop, target, values, window};
+use super::{coerce, cte, ddl_table, expr, from, group, order, scope, setop, target, values, window, virtual_wrap};
 use crate::diag;
 use crate::locking;
 use crate::ir::{
@@ -695,6 +695,7 @@ fn bind_select_in_scope(
     locks: &[LockClause],
 ) -> Result<SelectBlock> {
     reject_select_extensions(b, sel)?;
+    virtual_wrap::begin_select(b, sel)?;
     let from_items = from::bind_from_clause(b, &sel.from)?;
     // Named WINDOW definitions are bound after FROM (their PARTITION BY / ORDER BY reference its
     // columns) and before the target list, so that `OVER w` can refer to them.
@@ -742,11 +743,12 @@ fn bind_select_in_scope(
         .filter(|t| !t.junk)
         .map(|t| OutputColumn { name: t.name.clone(), ty: t.expr.ty, origin: t.origin })
         .collect();
+    let expansions = virtual_wrap::wrap_marked(b)?;
     let sc = b.scope_mut()?;
     let joins = sc.namespace.iter().filter(|item| item.rel_visible && item.rt_index.is_none() && item.view.is_none());
     let join_aliases = joins.filter_map(|item| item.alias.clone()).collect();
     let range_table = std::mem::take(&mut sc.range_table);
-    let select = BoundSelect {
+    let mut select = BoundSelect {
         range_table,
         from: from_items,
         where_,
@@ -760,6 +762,7 @@ fn bind_select_in_scope(
         has_target_srfs: sc.has_target_srfs,
         has_sublinks: sc.has_sublinks,
     };
+    virtual_wrap::expand(&mut select, expansions)?;
     Ok(SelectBlock { select, order_by: sort_keys, output, join_aliases })
 }
 

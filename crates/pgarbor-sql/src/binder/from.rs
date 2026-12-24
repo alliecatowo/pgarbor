@@ -69,7 +69,7 @@ use sqlparser::ast::{
 };
 
 use super::context::{Binder, ExprCtx};
-use super::{coerce, cte, expr, expr_func, join, scope, select, types, values};
+use super::{coerce, cte, expr, expr_func, join, scope, select, types, values, virtual_wrap};
 use crate::diag;
 use crate::ir::{AccessNeeded, BoundExpr, ExprKind, FromItem, OutputColumn, QueryBody, RangeColumn, RangeEntry, RangeFunction, RangeKind, SampleMethod, TableSample, ColumnMark};
 use crate::names::QualName;
@@ -111,9 +111,15 @@ const JOIN_FRAME: u32 = 336;
 fn bind_joined(b: &mut Binder, twj: &TableWithJoins, lateral_ok: bool) -> Result<FromItem> {
     let frames = u32::try_from(twj.joins.len()).unwrap_or(u32::MAX).saturating_mul(JOIN_FRAME);
     b.enter(frames)?;
+    let nullable = virtual_wrap::nullable_factors(twj);
+    let outer = b.scope()?.virtual_wrap.nullable;
+    let mut factors = nullable.iter().map(|n| *n || outer);
+    b.scope_mut()?.virtual_wrap.nullable = factors.next().unwrap_or(outer);
     let mut item = bind_table_factor(b, &twj.relation, lateral_ok)?;
     for j in &twj.joins {
+        b.scope_mut()?.virtual_wrap.nullable = factors.next().unwrap_or(outer);
         item = join::bind_join(b, item, j)?;
+        b.scope_mut()?.virtual_wrap.nullable = outer;
         b.leave(JOIN_FRAME);
     }
     Ok(item)

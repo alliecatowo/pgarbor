@@ -568,6 +568,10 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
                 .iter()
                 .map(|c| if c.dropped { TypeId::of(0) } else { c.type_id })
                 .collect();
+            let reader = crate::relstats::StatReader { table: *oid, check_as: entry.access.check_as, secured: !policies.is_empty() };
+            if !st.stat_readers.contains(&reader) {
+                st.stat_readers.push(reader);
+            }
             ScanSource::Table {
                 table: TableRef {
                     check_as: entry.access.check_as,
@@ -659,7 +663,7 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
     Ok(LogicalScan {
         rt_index,
         source,
-        quals: Vec::new(),
+        quals: without_rows(st, entry),
         with_rowid: is_table && extras.rowid.contains(&rt_index),
         system,
         reads: match extras.columns_known {
@@ -1488,4 +1492,10 @@ mod tests {
         }
         Ok(())
     }
+}
+
+/// `ONLY` on a partitioned table, which stores nothing itself, reads no row: a condition that says so.
+fn without_rows(st: &PlannerState, entry: &RangeEntry) -> Vec<BoundExpr> {
+    let RangeKind::Relation { oid, only: true, .. } = &entry.kind else { return Vec::new() };
+    if st.ctx.env.snapshot().is_partitioned(*oid) { vec![BoundExpr::bool_const(false)] } else { Vec::new() }
 }

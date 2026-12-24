@@ -25,7 +25,7 @@ use pgarbor_sql::ir::{BoolTestKind, BoolOp, BoundExpr, ColumnRef, ExprKind, OpEx
 use pgarbor_types::{oids, Datum};
 
 use crate::context::PlannerState;
-use crate::relstats::RelEstimate;
+use crate::relstats::{comparison_name, RelEstimate};
 use crate::logical::{LogicalNode, LogicalPlan, LogicalScan, LogicalSetKind, ScanSource};
 use crate::plan::{Estimate, JoinType, SetOpCmd};
 
@@ -187,7 +187,7 @@ fn op_selectivity(o: &OpExpr) -> f64 {
     if let Some(sel) = geometric_selectivity(o) {
         return sel;
     }
-    match o.op.name.as_str() {
+    match comparison_name(&o.op.name) {
         "=" => DEFAULT_EQ_SEL,
         "<>" => NOT_EQ_SEL,
         "<" | "<=" | ">" | ">=" => DEFAULT_INEQ_SEL,
@@ -234,7 +234,7 @@ fn range_bound(e: &BoundExpr) -> Option<(ColumnRef, Bound)> {
         ExprKind::Op(o) => o,
         _ => return None,
     };
-    let dir = match o.op.name.as_str() {
+    let dir = match comparison_name(&o.op.name) {
         ">" | ">=" => Bound::Lower,
         "<" | "<=" => Bound::Upper,
         _ => return None,

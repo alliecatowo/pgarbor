@@ -197,7 +197,14 @@ pub(super) struct Planning<'a> {
 /// The keys of a rollup as the sort below computes them: those that vary, each by what it computes from an input row.
 fn sorted_keys(st: &PlannerState, keys: &[SortKeySpec]) -> Vec<SortKeySpec> {
     let computed = keys.iter().map(|k| SortKeySpec { expr: key_expr(st, &k.expr).clone(), ..k.clone() });
-    computed.filter(|k| varies(&k.expr)).collect()
+    let mut out: Vec<SortKeySpec> = Vec::new();
+    for key in computed.filter(|k| varies(&k.expr)) {
+        // Rows sorted by an expression are sorted by it (PG `pathkey_is_redundant`).
+        if !out.iter().any(|k| k.expr == key.expr && k.using_op == key.using_op) {
+            out.push(key);
+        }
+    }
+    out
 }
 
 impl Planning<'_> {

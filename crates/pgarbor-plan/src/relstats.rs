@@ -22,7 +22,10 @@ use crate::planner::CTID_ATTNUM;
 use crate::scan_cost::SMALL_INDEX_PAGES;
 use pgarbor_sql::predicate::strip_relabel;
 
+mod access;
 mod extended;
+
+pub use access::StatReader;
 
 /// Pages assumed for a table without statistics.
 const DEFAULT_PAGES: f64 = 10.0;
@@ -30,6 +33,7 @@ const DEFAULT_PAGES: f64 = 10.0;
 const DEFAULT_DISTINCT: f64 = 200.0;
 const DEFAULT_INEQ_SEL: f64 = 1.0 / 3.0;
 pub(crate) const DEFAULT_RANGE_INEQ_SEL: f64 = 0.005;
+const DEFAULT_CONTAIN_SEL: f64 = 0.005;
 const DEFAULT_EQ_SEL: f64 = 0.005;
 
 pub(crate) struct RelEstimate<'a> {
@@ -48,11 +52,15 @@ pub(crate) struct RelEstimate<'a> {
     entries: Option<f64>,
     stats: Option<&'a RelationStats>,
     extended: extended::Extended<'a>,
+    /// The scans of the plan's tables, for who may see their statistics.
+    readers: Vec<StatReader>,
 }
 
 /// `column OP value`, or the same condition written the other way round.
 struct ColumnTest<'e> {
     attnum: i16,
+    /// The function of the operator.
+    proc: Oid,
     op: &'e str,
     value: &'e BoundExpr,
 }
@@ -112,7 +120,7 @@ impl<'a> RelEstimate<'a> {
         let visible = stats.map_or(0.0, |s| f64::from(s.all_visible.max(0)));
         let visible = if pages > 0.0 { (visible / pages).min(1.0) } else { 0.0 };
         let extended = extended::Extended::load(st.ctx, table, stats, false);
-        Ok(Some(RelEstimate { extended, inherited: false, loops: 1.0, env, params: st.ctx.param_values.as_deref(), table, pages, tuples, visible, entries, stats }))
+        Ok(Some(RelEstimate { extended, inherited: false, loops: 1.0, env, params: st.ctx.param_values.as_deref(), readers: st.stat_readers.clone(), table, pages, tuples, visible, entries, stats }))
     }
 
     /// A partitioned table, which has no rows of its own but `tuples` in its partitions, with the statistics taken
@@ -125,7 +133,23 @@ impl<'a> RelEstimate<'a> {
         let stats = env.snapshot().relation_stats(table).map(|s| &**s)?;
         let params = st.ctx.param_values.as_deref();
         let extended = extended::Extended::load(st.ctx, table, Some(stats), true);
-        Some(RelEstimate { extended, inherited: true, loops: 1.0, env, params, table, pages: 0.0, tuples, visible: 0.0, entries: None, stats: Some(stats) })
+        Some(RelEstimate { extended, inherited: true, loops: 1.0, env, params, readers: st.stat_readers.clone(), table, pages: 0.0, tuples, visible: 0.0, entries: None, stats: Some(stats) })
+    }
+
+    /// The parent of a scan of an inheritance or partition tree, with the statistics taken over the whole
+    /// tree (`examine_variable` reads `stainherit` for an appendrel parent). `None` if none were collected.
+    pub fn of_tree(st: &PlannerState<'a>, table: Oid) -> Result<Option<RelEstimate<'a>>> {
+        let env = st.ctx.env;
+        let snap = env.snapshot();
+        let analyzed = |s: &&RelationStats| s.columns.iter().any(|c| c.inherited) || s.extended.iter().any(|e| e.inherited);
+        let Some(stats) = snap.relation_stats(table).map(|s| &**s).filter(analyzed) else { return Ok(None) };
+        let mut tuples = 0.0;
+        for member in env.without_other_temp(snap.inheritance_tree(table)) {
+            tuples += RelEstimate::of(st, member)?.map_or(0.0, |r| r.tuples);
+        }
+        let params = st.ctx.param_values.as_deref();
+        let extended = extended::Extended::load(st.ctx, table, Some(stats), true);
+        Ok(Some(RelEstimate { extended, inherited: true, loops: 1.0, env, params, readers: st.stat_readers.clone(), table, pages: 0.0, tuples, visible: 0.0, entries: None, stats: Some(stats) }))
     }
 
     /// Pages and entries of a btree index whose predicate selects the share `selected` of the rows.
@@ -271,7 +295,7 @@ impl<'a> RelEstimate<'a> {
                 },
                 _ => cost::sel_of(e),
             },
-            ExprKind::ScalarArrayOp(s) => self.array_selectivity(s).unwrap_or_else(|| cost::sel_of(e)),
+            ExprKind::ScalarArrayOp(s) => self.element_of_column(s).or_else(|| self.array_selectivity(s)).unwrap_or_else(|| cost::sel_of(e)),
             // `V` is `V = true` (`boolvarsel`).
             ExprKind::Column(c) => match self.column(c.attnum) {
                 Some(_) => self.equal(c.attnum, Some(&Datum::Bool(true))),
@@ -306,7 +330,7 @@ impl<'a> RelEstimate<'a> {
             ExprKind::Column(c) => Some(c.attnum),
             _ => None,
         };
-        let op = s.op.name.as_str();
+        let op = comparison_name(&s.op.name);
         if !matches!(op, "=" | "<>" | "<" | "<=" | ">" | ">=") {
             return None;
         }
@@ -318,6 +342,10 @@ impl<'a> RelEstimate<'a> {
             },
         };
         let each = |value: Option<&Datum>| {
+            // The operators are strict: no row passes a comparison with a null element.
+            if value.is_some_and(Datum::is_null) {
+                return 0.0;
+            }
             let Some(attnum) = column else {
                 return match op {
                     "=" => DEFAULT_EQ_SEL,
@@ -380,7 +408,6 @@ impl<'a> RelEstimate<'a> {
 
     /// Selectivity of `column @> array` and `column && array` by the frequency of the elements (`arraycontsel`).
     fn contained(&self, e: &BoundExpr) -> Option<f64> {
-        const DEFAULT_CONTAIN_SEL: f64 = 0.005;
         let ExprKind::Op(o) = &e.kind else { return None };
         let [l, r] = o.args.as_slice() else { return None };
         let (l, r) = (strip_relabel(l), strip_relabel(r));
@@ -400,13 +427,7 @@ impl<'a> RelEstimate<'a> {
             return Some(0.0);
         }
         let stats = self.column(column.attnum);
-        let known = stats.and_then(|s| s.slot(KIND_MCELEM));
-        // The list of frequencies ends with the least and the greatest of them.
-        let least = known.and_then(|s| s.numbers.get(s.values.len())).map(|f| f64::from(*f));
-        let frequency = |v: &Datum| {
-            let at = known.and_then(|s| s.values.iter().position(|k| order(k, v) == Some(Ordering::Equal)).and_then(|i| s.numbers.get(i)));
-            at.map_or(least.map_or(DEFAULT_CONTAIN_SEL, |f| (f / 2.0).min(DEFAULT_CONTAIN_SEL)), |f| f64::from(*f))
-        };
+        let frequency = |v: &Datum| self.element_frequency(column.attnum, v);
         let mut distinct: Vec<&Datum> = Vec::new();
         for v in elements.into_iter().filter(|v| !v.is_null()) {
             if !distinct.contains(&v) {
@@ -421,16 +442,56 @@ impl<'a> RelEstimate<'a> {
         Some(sel * (1.0 - stats.map_or(0.0, |s| f64::from(s.null_frac))))
     }
 
-    fn comparison(&self, e: &BoundExpr) -> f64 {
-        match column_test(e) {
-            Some(t) if t.op == "=" => self.equal(t.attnum, self.value(t.value)),
-            Some(t) if t.op == "<>" => {
-                let nulls = self.column(t.attnum).map_or(0.0, |c| f64::from(c.null_frac));
-                1.0 - self.equal(t.attnum, self.value(t.value)) - nulls
-            }
-            Some(t) => self.inequality(&t).unwrap_or(DEFAULT_INEQ_SEL),
-            None => cost::sel_of(e),
+    /// The share of the arrays of a column that hold `v`, by the frequencies of their elements.
+    fn element_frequency(&self, attnum: i16, v: &Datum) -> f64 {
+        let known = self.column(attnum).and_then(|s| s.slot(KIND_MCELEM));
+        // The list of frequencies ends with the least and the greatest of them.
+        let least = known.and_then(|s| s.numbers.get(s.values.len())).map(|f| f64::from(*f));
+        let at = known.and_then(|s| s.values.iter().position(|k| order(k, v) == Some(Ordering::Equal)).and_then(|i| s.numbers.get(i)));
+        at.map_or(least.map_or(DEFAULT_CONTAIN_SEL, |f| (f / 2.0).min(DEFAULT_CONTAIN_SEL)), |f| f64::from(*f))
+    }
+
+    /// `scalararraysel_containment`: `value = ANY (column)` passes the arrays that hold the value, and
+    /// `value <> ALL (column)` the others.
+    fn element_of_column(&self, s: &ScalarArrayOp) -> Option<f64> {
+        let ExprKind::Column(c) = &strip_relabel(&s.right).kind else { return None };
+        let value = self.value(&s.left)?;
+        if !matches!((s.use_or, s.op.name.as_str()), (true, "=") | (false, "<>")) {
+            return None;
         }
+        if value.is_null() {
+            return Some(0.0);
+        }
+        let not_null = 1.0 - self.column(c.attnum).map_or(0.0, |x| f64::from(x.null_frac));
+        let held = self.element_frequency(c.attnum, value) * not_null;
+        Some(if s.use_or { held } else { 1.0 - held })
+    }
+
+    fn comparison(&self, e: &BoundExpr) -> f64 {
+        let Some(t) = column_test(self.env, e) else {
+            // PG `restriction_selectivity`: a user's operator without an estimator selects half of the rows.
+            return match &e.kind {
+                ExprKind::Op(o) if o.op.op >= pgarbor_common::FIRST_NORMAL_OID && o.args.len() == 2 && access::estimated_as(self.env, &o.op).is_none() => 0.5,
+                _ => cost::sel_of(e),
+            };
+        };
+        let open = self.may_call(t.attnum, t.proc);
+        match t.op {
+            "=" if open => self.equal(t.attnum, self.value(t.value)),
+            "=" => 1.0 / self.distinct(t.attnum),
+            "<>" => {
+                let nulls = self.column(t.attnum).map_or(0.0, |c| f64::from(c.null_frac));
+                let equal = if open { self.equal(t.attnum, self.value(t.value)) } else { 1.0 / self.distinct(t.attnum) };
+                1.0 - equal - nulls
+            }
+            _ if open => self.inequality(&t).unwrap_or(DEFAULT_INEQ_SEL),
+            _ => DEFAULT_INEQ_SEL,
+        }
+    }
+
+    /// Whether `proc` may be shown values from the statistics of `attnum`.
+    fn may_call(&self, attnum: i16, proc: Oid) -> bool {
+        crate::qual_order::function_leakproof(self.env, proc) || access::readable(self.env, &self.readers, self.table, attnum)
     }
 
     /// The value of a constant or of a parameter known at planning time.
@@ -569,7 +630,7 @@ impl<'a> RelEstimate<'a> {
 
     /// Share of the rows whose column compares as `op` (`<`, `<=`, `>`, `>=`) with the constant `value`.
     pub fn compared(&self, attnum: i16, op: &str, value: &BoundExpr) -> Option<f64> {
-        self.inequality(&ColumnTest { attnum, op, value })
+        self.inequality(&ColumnTest { attnum, proc: 0, op, value })
     }
 
     fn against(&self, attnum: i16, op: &str, value: &Datum) -> Option<f64> {
@@ -638,8 +699,8 @@ impl<'a> RelEstimate<'a> {
 
     /// One end of a range on a column: `(column, is lower end, selectivity, from statistics)`.
     fn range_end(&self, e: &BoundExpr) -> Option<(i16, bool, f64, bool)> {
-        let t = column_test(e).filter(|t| matches!(t.op, "<" | "<=" | ">" | ">="))?;
-        let sel = self.inequality(&t);
+        let t = column_test(self.env, e).filter(|t| matches!(t.op, "<" | "<=" | ">" | ">="))?;
+        let sel = if self.may_call(t.attnum, t.proc) { self.inequality(&t) } else { None };
         Some((t.attnum, t.op.starts_with('>'), sel.unwrap_or(DEFAULT_INEQ_SEL), sel.is_some()))
     }
 }
@@ -661,10 +722,11 @@ fn flatten<'e>(quals: &'e [BoundExpr], out: &mut Vec<&'e BoundExpr>) {
     }
 }
 
-fn column_test(e: &BoundExpr) -> Option<ColumnTest<'_>> {
+fn column_test<'e>(env: &CatalogEnv, e: &'e BoundExpr) -> Option<ColumnTest<'e>> {
     let ExprKind::Op(o) = &e.kind else { return None };
     let [l, r] = o.args.as_slice() else { return None };
-    let op = o.op.name.as_str();
+    let op = comparison_name(access::estimated_as(env, &o.op)?);
+    let proc = o.op.proc;
     let flipped = match op {
         "=" | "<>" => op,
         "<" => ">",
@@ -678,9 +740,21 @@ fn column_test(e: &BoundExpr) -> Option<ColumnTest<'_>> {
         _ => None,
     };
     match (column(l), column(r)) {
-        (Some(attnum), None) => Some(ColumnTest { attnum, op, value: r }),
-        (None, Some(attnum)) => Some(ColumnTest { attnum, op: flipped, value: l }),
+        (Some(attnum), None) => Some(ColumnTest { attnum, proc, op, value: r }),
+        (None, Some(attnum)) => Some(ColumnTest { attnum, proc, op: flipped, value: l }),
         _ => None,
+    }
+}
+
+/// The comparison an operator estimates as. The pattern operators (`text_pattern_ops`, `bpchar_pattern_ops`) compare
+/// byte by byte and have the estimators of `<` and the like.
+pub(crate) fn comparison_name(op: &str) -> &str {
+    match op {
+        "~<~" => "<",
+        "~<=~" => "<=",
+        "~>~" => ">",
+        "~>=~" => ">=",
+        other => other,
     }
 }
 
@@ -694,6 +768,7 @@ fn scalar(d: &Datum) -> Option<f64> {
         Datum::Oid(v) => f64::from(*v),
         Datum::Float4(v) => f64::from(*v),
         Datum::Float8(v) => *v,
+        Datum::Numeric(v) => pgarbor_types::numeric::funcs::to_f64(v).ok()?,
         Datum::Date(v) => f64::from(*v),
         Datum::Timestamp(v) | Datum::TimestampTz(v) => *v as f64,
         _ => return None,
