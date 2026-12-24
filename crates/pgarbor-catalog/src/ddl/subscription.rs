@@ -487,6 +487,11 @@ impl CatalogTxn<'_> {
                         format!("cannot set option \"{option}\" for {why}"),
                     ));
                 }
+                // PG changes the slot on the publisher too (`walrcv_alter_slot`), so the change is refused before it
+                // is stored: a catalog that said `failover` while the publisher's slot did not would be wrong.
+                if o.two_phase.is_some() || o.failover.is_some() {
+                    return Err(unreachable_publisher());
+                }
                 sub.binary = o.binary.unwrap_or(sub.binary);
                 sub.streaming = o.streaming.unwrap_or(sub.streaming);
                 sub.two_phase = o.two_phase.unwrap_or(sub.two_phase);
