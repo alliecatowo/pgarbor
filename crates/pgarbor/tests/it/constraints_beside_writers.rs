@@ -257,3 +257,87 @@ fn a_routed_row_obeys_what_its_partition_got_meanwhile() {
         }
     }
 }
+
+/// A statement that changes a sequence and draws from it is started again: the values drawn before the change
+/// are kept, those drawn from the changed sequence are drawn anew, as the change is made anew.
+#[test]
+fn a_statement_run_again_draws_from_the_sequence_it_changes() {
+    for before in ["", "ALTER SEQUENCE s RESTART WITH 50"] {
+        let (db, mut s) = database(&[
+            "CREATE SEQUENCE s",
+            "CREATE TABLE out (n serial, v bigint)",
+            "CREATE TABLE other (n serial)",
+        ]);
+        execute(&mut s, "BEGIN");
+        if !before.is_empty() {
+            execute(&mut s, before);
+        }
+        // The statement has written a row when it waits for the sequence of `other`.
+        let statement = "DO $$BEGIN
+            INSERT INTO out (v) VALUES (nextval('s'));
+            ALTER SEQUENCE s RESTART WITH 100;
+            INSERT INTO out (v) VALUES (nextval('s'));
+            WITH w AS (INSERT INTO out (v) VALUES (0) RETURNING n)
+                INSERT INTO out (v) SELECT nextval('other_n_seq') FROM w;
+            INSERT INTO out (v) VALUES (nextval('s'));
+        END$$";
+        let (waited, error) = beside(&db, &mut s, &["TRUNCATE other RESTART IDENTITY"], &[], statement);
+        assert!(waited);
+        assert_eq!(error, None);
+        execute(&mut s, "INSERT INTO out (v) VALUES (nextval('s'))");
+        let drawn = seen(&mut s, "SELECT string_agg(v::text, ',' ORDER BY n) FROM out");
+        let first = if before.is_empty() { "1" } else { "50" };
+        assert_eq!(drawn, format!("{first},100,0,1,101,102"), "{before}");
+    }
+}
+
+/// The statement has committed when the lock that an abandoned attempt released cannot be taken back.
+#[test]
+fn a_committed_statement_does_not_fail_for_an_advisory_lock() {
+    let (db, mut s) = database(&[
+        "CREATE TABLE flag (on_ boolean)",
+        "INSERT INTO flag VALUES (true)",
+        "CREATE TABLE out (v bigint)",
+        "CREATE TABLE other (n serial)",
+        // Run again after the procedure's commit, the statement reads the flag as cleared and does not give the
+        // lock back.
+        "CREATE PROCEDURE p() LANGUAGE plpgsql AS $$BEGIN
+            INSERT INTO out VALUES (0);
+            COMMIT;
+            INSERT INTO out SELECT nextval('other_n_seq')
+                FROM (SELECT CASE WHEN on_ THEN pg_advisory_unlock(7) END AS released FROM flag) f
+                WHERE released IS DISTINCT FROM false;
+        END$$",
+        "SELECT pg_advisory_lock(7)",
+    ]);
+    execute(&mut s, "SET lock_timeout = '200ms'");
+    let (ready, started) = mpsc::channel();
+    let (done, ended) = mpsc::channel::<()>();
+    let result = std::thread::scope(|scope| {
+        let db = &db;
+        let holder = scope.spawn(move || {
+            let mut other = session(db, "main");
+            let mut watcher = session(db, "main");
+            execute(&mut other, "BEGIN");
+            execute(&mut other, "UPDATE flag SET on_ = false");
+            execute(&mut other, "TRUNCATE other RESTART IDENTITY");
+            ready.send(()).expect("the test thread");
+            let start = Instant::now();
+            while seen(&mut watcher, "SELECT count(*) FROM pg_locks WHERE NOT granted") == "0" {
+                assert!(start.elapsed() < Duration::from_secs(20), "no wait");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            execute(&mut other, "SELECT pg_advisory_lock(7)");
+            execute(&mut other, "COMMIT");
+            // Held until the statement has ended.
+            ended.recv().ok();
+        });
+        started.recv().expect("the second session");
+        let result = s.simple_query("CALL p()");
+        drop(done);
+        holder.join().expect("the second session");
+        result.map(|_| ()).map_err(|e| e.message)
+    });
+    assert_eq!(result, Ok(()));
+    assert_eq!(seen(&mut s, "SELECT count(*) FROM out"), "2");
+}

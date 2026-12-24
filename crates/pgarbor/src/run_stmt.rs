@@ -317,7 +317,10 @@ impl Session {
             txn.forget_attempts();
         }
         let settled = self.db.engine().locks().advisory_settle(self.handle.shared(), limits);
-        outcome.and_then(|done| settled.map(|()| done))
+        // A statement that has committed rows (COMMIT, or a procedure that commits) is not reported as failed:
+        // the lock stays owed.
+        let committed = self.txn.is_none() || self.mid_statement_commit;
+        outcome.and_then(|done| if committed { Ok(done) } else { settled.map(|()| done) })
     }
 
     /// Steps 1-8 with the restarts of step 7.
