@@ -490,6 +490,9 @@ pub trait ExecTxn: KvWrite {
     /// conflicting holders; the statement gives it back with `unlock_relation_session`, on failure too.
     fn lock_relation_session(&mut self, relid: RelId, mode: LockMode) -> Result<()>;
     fn unlock_relation_session(&mut self, relid: RelId, mode: LockMode) -> Result<()>;
+    /// A schema change took a table lock with [`ExecTxn::lock_relation`]. [`ExecTxn::lock_ddl`] gives
+    /// these back, and restarts the statement, rather than wait for the catalog lock while holding them.
+    fn note_schema_lock(&mut self, _relid: RelId, _mode: LockMode) {}
     /// Take the per-branch catalog write lock (`pgarbor_catalog::ddl_lock_key()`), protocol step 1 of
     /// the catalog contract. If another transaction committed catalog changes after this statement's
     /// snapshot, fails with [`crate::error::catalog_retry`] (the session re-snapshots and re-binds
@@ -1206,6 +1209,10 @@ impl ExecTxn for TxnKv<'_> {
         self.txn_mut().unlock_relation(relid, mode)
     }
 
+    fn note_schema_lock(&mut self, relid: RelId, mode: LockMode) {
+        self.txn_mut().note_schema_lock(relid, mode)
+    }
+
     fn lock_relation_session(&mut self, relid: RelId, mode: LockMode) -> Result<()> {
         self.txn_mut().lock_relation_session(relid, mode, WaitPolicy::Block)?;
         Ok(())
@@ -1385,7 +1392,26 @@ impl ExecTxn for TxnKv<'_> {
     fn lock_ddl(&mut self) -> Result<()> {
         self.txn().check_not_failed()?;
         let mode = if self.txn().parallel_ddl() { LockMode::ForShare } else { LockMode::ForUpdate };
-        lock_catalog_version(self, &pgarbor_catalog::ddl_lock_key(), mode)
+        let key = pgarbor_catalog::ddl_lock_key();
+        // The holder of the catalog lock may go on to lock a table this statement has locked. Sleeping
+        // with the table lock would deadlock the two, where PostgreSQL, without a catalog lock, has
+        // neither wait for the other.
+        if !self.txn().holds_key(&key) && self.txn().can_yield_schema_locks() {
+            let written = self.txn().catalog_written_this_statement();
+            match self.txn_mut().lock_key(&key, mode, WaitPolicy::SkipLocked)? {
+                LockOutcome::Unchanged => return Ok(()),
+                LockOutcome::Changed(_) if written => return Ok(()),
+                LockOutcome::Changed(_) => return Err(crate::error::catalog_retry()),
+                LockOutcome::NotAvailable => {
+                    self.txn_mut().yield_schema_locks()?;
+                    // In `mode`, not just until no writer is left: parallel DDL shares the lock.
+                    self.txn_mut().lock_key(&key, mode, WaitPolicy::Block)?;
+                    self.txn_mut().release_key(&key)?;
+                    return Err(crate::error::catalog_retry());
+                }
+            }
+        }
+        lock_catalog_version(self, &key, mode)
     }
 
     fn lock_ddl_if_free(&mut self) -> Result<bool> {

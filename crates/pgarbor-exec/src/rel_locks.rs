@@ -49,6 +49,7 @@ fn wait_for(cx: &mut ExecContext, snap: &CatalogSnapshot, oid: Oid, mode: LockMo
         let name = snap.relation(oid).map_or_else(|| oid.to_string(), |r| r.name.clone());
         return Err(error::relation_lock_not_available(&name));
     }
+    cx.txn.note_schema_lock(oid, mode);
     Ok(())
 }
 
