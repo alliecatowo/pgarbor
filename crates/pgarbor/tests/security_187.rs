@@ -165,3 +165,19 @@ fn statistics_refuse_transient_types() {
         ],
     );
 }
+
+/// CVE-2026-18447: no argument of a SQL function, in or out, is "any".
+#[test]
+fn sql_functions_have_no_pseudo_type_arguments() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    let refused = "42P13 SQL functions cannot have arguments of type \"any\"";
+    check(
+        &mut s,
+        &[
+            ("CREATE FUNCTION a(OUT x \"any\", OUT y int) LANGUAGE sql AS 'select 1, 1'", refused),
+            ("CREATE FUNCTION b(x int) RETURNS TABLE(y \"any\", z int) LANGUAGE sql AS 'select 1, 1'", refused),
+            ("CREATE FUNCTION c(OUT x record, OUT y int) LANGUAGE sql AS 'select row(1), 1'", ""),
+        ],
+    );
+}
