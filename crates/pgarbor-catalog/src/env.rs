@@ -29,6 +29,7 @@ pub struct CatalogEnv {
     check_function_bodies: bool,
     /// The `standard_conforming_strings` GUC; `false` lexes plain `'...'` literals of PL/pgSQL bodies with backslash escapes.
     standard_strings: bool,
+    escape_string_warning: bool,
     /// The `icu_validation_level` GUC; `None` = `disabled`.
     icu_validation_level: Option<Severity>,
     /// `plpgsql.extra_errors` and `plpgsql.extra_warnings` as bits (`CatalogEnv::XCHECK_*`).
@@ -172,6 +173,7 @@ impl CatalogEnv {
             replica_role: false,
             check_function_bodies: true,
             standard_strings: true,
+            escape_string_warning: true,
             icu_validation_level: Some(Severity::Warning),
             plpgsql_extra_errors: 0,
             plpgsql_extra_warnings: 0,
@@ -338,6 +340,17 @@ impl CatalogEnv {
     pub fn with_standard_strings(mut self, on: bool) -> CatalogEnv {
         self.standard_strings = on;
         self
+    }
+
+    /// Same env with the `escape_string_warning` setting.
+    pub fn with_escape_string_warning(mut self, on: bool) -> CatalogEnv {
+        self.escape_string_warning = on;
+        self
+    }
+
+    /// The `escape_string_warning` GUC as of statement start.
+    pub fn escape_string_warning(&self) -> bool {
+        self.escape_string_warning
     }
 
     /// The `standard_conforming_strings` GUC as of statement start.
