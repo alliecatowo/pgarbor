@@ -208,8 +208,8 @@ impl AggState for StringAgg {
         };
         let next = match self.buf.take() {
             Some(mut buf) => {
-                buf.push_str(delim);
-                buf.push_str(value);
+                crate::text::format::push_checked(&mut buf, delim)?;
+                crate::text::format::push_checked(&mut buf, value)?;
                 buf
             }
             None => value.clone(),

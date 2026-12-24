@@ -419,25 +419,21 @@ impl<'a> CatalogTxn<'a> {
         }
         let env = self.env()?;
         let result = func_rettype(&env, proc);
-        validate_params(
-            left,
-            right,
-            result,
-            commutator.is_some(),
-            negator.is_some(),
-            restrict_oid != 0,
-            join_oid != 0,
-            can_merge,
-            can_hash,
-        )?;
         let existing = env.operator_in_namespace(ns, &name.name, left, right);
         let existing_info = existing.and_then(|o| env.operator_info(o));
         if let Some(info) = &existing_info {
             if info.proc != 0 {
                 return Err(PgError::new(SqlState::DUPLICATE_FUNCTION, format!("operator {} already exists", name.name)));
             }
-            self.require_operator_owner(info.oid, &name.name)?;
+            // Exactly the role that made the shell may fill it in, a superuser included: the shell carries
+            // that role's commutator and negator links (18.7 `OperatorCreate`).
+            if self.snapshot()?.user_operator(info.oid).is_some_and(|o| o.owner != cur) {
+                return Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("must be owner of operator {}", name.name)));
+            }
         }
+        let shell = self.snapshot()?;
+        let shell = existing.and_then(|o| shell.user_operator(o));
+        let (old_commutator, old_negator) = shell.map_or((0, 0), |o| (o.commutator, o.negator));
         let oid = match &existing_info {
             Some(i) => i.oid,
             None => self.new_oid()?,
@@ -471,6 +467,32 @@ impl<'a> CatalogTxn<'a> {
             }
             None => 0,
         };
+        // The links of a shell stay, or its partners would be left pointing at an operator that does not
+        // point back.
+        let mut commutator_oid = if self_commutator { oid } else { commutator_oid };
+        let mut negator_oid = negator_oid;
+        for (old, new, what) in [(old_commutator, &mut commutator_oid, "commutator"), (old_negator, &mut negator_oid, "negator")] {
+            if old == 0 {
+                continue;
+            }
+            if *new != 0 && *new != old {
+                let other = self.env()?.operator_info(old).map_or_else(|| old.to_string(), |o| o.name);
+                let message = format!("{what} operator {other} is already the {what} of operator {}", name.name);
+                return Err(PgError::new(INVALID_FUNCTION_DEFINITION, message));
+            }
+            *new = old;
+        }
+        validate_params(
+            left,
+            right,
+            result,
+            commutator_oid != 0,
+            negator_oid != 0,
+            restrict_oid != 0,
+            join_oid != 0,
+            can_merge,
+            can_hash,
+        )?;
         let op = Operator {
             oid,
             name: name.name.clone(),
@@ -482,7 +504,7 @@ impl<'a> CatalogTxn<'a> {
             left,
             right,
             result,
-            commutator: if self_commutator { oid } else { commutator_oid },
+            commutator: commutator_oid,
             negator: negator_oid,
             proc,
             restrict: restrict_oid,
@@ -492,9 +514,8 @@ impl<'a> CatalogTxn<'a> {
         if existing_info.is_none() {
             self.record_created(ObjectAddress::new(ObjClass::Operator, oid));
         }
-        let comm = if self_commutator { oid } else { commutator_oid };
-        if comm != 0 || negator_oid != 0 {
-            self.operator_upd(oid, comm, negator_oid)?;
+        if commutator_oid != 0 || negator_oid != 0 {
+            self.operator_upd(oid, commutator_oid, negator_oid)?;
         }
         Ok(oid)
     }
@@ -557,16 +578,29 @@ impl<'a> CatalogTxn<'a> {
             let current = if is_comm { info.commutator } else { info.negator };
             let refreshed = self.snapshot()?.user_operator(other).cloned();
             let current = refreshed.as_ref().map(|o| if is_comm { o.commutator } else { o.negator }).unwrap_or(current);
-            if current == base {
-                continue;
-            }
-            if current != 0 {
+            if current != 0 && current != base {
                 let third = env.operator_info(current).map(|o| o.name).unwrap_or_else(|| current.to_string());
                 let (what, which) = if is_comm { ("commutator", "commutator") } else { ("negator", "negator") };
                 return Err(PgError::new(
                     INVALID_FUNCTION_DEFINITION,
                     format!("{what} operator {} is already the {which} of operator {third}", info.name),
                 ));
+            }
+            // The planner puts a partner in the operator's place, so both return one type. A shell has no
+            // result yet and is checked when it is filled in (18.7 `UpdateOperatorLinks`).
+            let result = refreshed.as_ref().map_or(info.result, |o| o.result);
+            let base_operator = self.env()?.operator_info(base);
+            let base_operator = base_operator.ok_or_else(|| errors::cache_lookup_failed("operator", base))?;
+            if result != 0 && base_operator.result != 0 && result != base_operator.result {
+                let what = if is_comm { "commutator" } else { "negator" };
+                let message = format!(
+                    "{what} operator {} does not return the same data type as operator {}",
+                    info.name, base_operator.name
+                );
+                return Err(PgError::new(INVALID_FUNCTION_DEFINITION, message));
+            }
+            if current == base {
+                continue;
             }
             match refreshed {
                 Some(mut o) => {

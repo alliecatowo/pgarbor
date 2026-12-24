@@ -495,7 +495,7 @@ fn record_field_dependency(b: &mut Binder, type_oid: Oid, field: i16) {
 }
 
 /// The composite column that selecting field `field` of a `type_oid` value reads.
-pub(super) fn field_dependency(env: &dyn TypeEnv, type_oid: Oid, field: i16) -> Option<ObjectAddress> {
+pub(crate) fn field_dependency(env: &dyn TypeEnv, type_oid: Oid, field: i16) -> Option<ObjectAddress> {
     let base = registry::base_type(env, type_oid);
     let relid = env.type_info(base).map(|t| t.relid).filter(|r| *r >= pgarbor_common::ids::FIRST_NORMAL_OID)?;
     Some(ObjectAddress::column(relid, field))

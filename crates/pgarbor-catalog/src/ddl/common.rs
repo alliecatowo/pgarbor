@@ -267,7 +267,7 @@ impl<'a> CatalogTxn<'a> {
             return Ok(());
         }
         self.env()?.check_temp_create(self.current_user(), ns)?;
-        let name = format!("pg_temp_{}", ns.wrapping_sub(crate::search_path::TEMP_NAMESPACE_BASE));
+        let name = crate::search_path::temp_namespace_name(ns);
         self.put(CatalogObject::Namespace(Namespace { oid: ns, name, owner: BOOTSTRAP_SUPERUSER, acl: None }))
     }
 

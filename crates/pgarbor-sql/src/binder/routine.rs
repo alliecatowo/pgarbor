@@ -972,15 +972,18 @@ fn validate_sql(
     if f.ret == oids::EVENT_TRIGGER {
         return Err(invalid_fn_def("SQL functions cannot return type event_trigger"));
     }
-    let in_types = f.in_arg_types();
-    for ty in &in_types {
-        if !is_polymorphic(*ty) && is_pseudo(b, *ty)? {
+    // IN and OUT arguments alike; only a record may be a pseudo-type, and only as an output column (18.7
+    // `fmgr_sql_validator`, CVE-2026-18447).
+    for arg in &f.args {
+        let output_record = matches!(arg.mode, ArgMode::Out | ArgMode::Table) && matches!(arg.type_oid, oids::RECORD | oids::RECORD_ARRAY);
+        if !output_record && !is_polymorphic(arg.type_oid) && is_pseudo(b, arg.type_oid)? {
             return Err(invalid_fn_def(format!(
                 "SQL functions cannot have arguments of type {}",
-                b.type_name(TypeId::of(*ty))
+                b.type_name(TypeId::of(arg.type_oid))
             )));
         }
     }
+    let in_types = f.in_arg_types();
     let context = format!("SQL function \"{}\"", f.name);
     let stmts = match (analyzed, source) {
         (Some(stmts), _) => stmts.into_iter().map(Some).collect(),
@@ -1198,7 +1201,8 @@ fn standard_body(b: &mut Binder<'_>, f: &mut Function, body: &RoutineBody) -> Re
             }
         }
     }
-    f.sql_body = Some(StoredExpr { sql, bound: None, depends_on, casts, xml_names: xml_name_record(&xml)?, shapes: Vec::new(), null_const: false });
+    let shapes = b.env.shapes_of(&depends_on);
+    f.sql_body = Some(StoredExpr { sql, bound: None, depends_on, casts, xml_names: xml_name_record(&xml)?, shapes, null_const: false });
     Ok(stmts.into_iter().map(|(s, _)| s).collect())
 }
 
@@ -1322,7 +1326,9 @@ fn declared_fields(b: &Binder<'_>, f: &Function) -> Option<Vec<Oid>> {
             .filter(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut | ArgMode::Table))
             .map(|a| a.type_oid)
             .collect();
-        return (!outs.is_empty()).then_some(outs);
+        // A function's only output parameter of type record says no more than `RETURNS record`.
+        let bare = f.kind != FuncKind::Procedure && outs == [oids::RECORD];
+        return (!bare && !outs.is_empty()).then_some(outs);
     }
     let base = pgarbor_types::registry::base_type(b.env, f.ret);
     let fields = b.env.composite_fields(base)?;
