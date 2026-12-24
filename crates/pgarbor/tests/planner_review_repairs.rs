@@ -65,3 +65,22 @@ fn a_window_key_has_the_parentheses_of_the_node_that_computes_it() {
     let got = plan(s, "EXPLAIN (COSTS OFF) SELECT rank() OVER (PARTITION BY a+1 ORDER BY -a) FROM g");
     assert!(got.contains("Window: w1 AS (PARTITION BY ((a + 1)) ORDER BY ((- a)) ROWS UNBOUNDED PRECEDING)"), "{got}");
 }
+
+#[test]
+fn a_parallel_worker_takes_advisory_locks_and_gives_them_up_when_it_ends() {
+    let db = Database::in_memory().unwrap();
+    let s = &mut session(&db, "main");
+    for (name, lock) in [("lk", "pg_advisory_xact_lock"), ("lks", "pg_advisory_lock")] {
+        execute(s, &format!("CREATE FUNCTION {name}(int) RETURNS int LANGUAGE plpgsql PARALLEL SAFE AS 'begin perform {lock}($1); return $1; end'"));
+    }
+    execute(s, "CREATE TABLE n (i int); INSERT INTO n SELECT generate_series(1,5)");
+    let held = "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'";
+    execute(s, "BEGIN; SELECT pg_advisory_xact_lock(1); SET debug_parallel_query = on");
+    assert_eq!(seen(s, "SELECT sum(lk(i)) FROM n"), "15");
+    assert_eq!(seen(s, "SELECT sum(lks(i + 100)) FROM n"), "515");
+    execute(s, "SET debug_parallel_query = off");
+    // Only the leader's own lock is left.
+    assert_eq!(seen(s, held), "1");
+    execute(s, "COMMIT");
+    assert_eq!(seen(s, held), "0");
+}

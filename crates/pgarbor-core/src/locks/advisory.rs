@@ -108,8 +108,24 @@ pub fn unlock(txn: &Txn, key: AdvisoryKey, mode: AdvisoryMode) -> Result<UnlockR
     if released {
         Ok(UnlockResult { released: true, warning: None })
     } else {
-        Ok(UnlockResult { released: false, warning: Some(error::advisory_not_owned(mode_name(mode))) })
+        Ok(not_owned(mode))
     }
+}
+
+/// What an unlock of a lock that is not held answers.
+pub fn not_owned(mode: AdvisoryMode) -> UnlockResult {
+    UnlockResult { released: false, warning: Some(error::advisory_not_owned(mode_name(mode))) }
+}
+
+/// Give up one hold of a lock that [`lock`] took with the same arguments in the current subtransaction.
+pub fn release(txn: &Txn, key: AdvisoryKey, mode: AdvisoryMode, scope: AdvisoryScope) -> Result<()> {
+    let tag = advisory_tag(txn, key);
+    let lock_scope = match scope {
+        AdvisoryScope::Session => LockScope::Session,
+        AdvisoryScope::Transaction => LockScope::Transaction { txn: txn.id(), subxact: txn.current_subxact() },
+    };
+    txn.engine().locks().release_one(txn.session().id, lock_scope, &tag, lock_mode(mode))?;
+    Ok(())
 }
 
 /// `pg_advisory_unlock_all()`: release every Session-scope ADVISORY grant of the session
