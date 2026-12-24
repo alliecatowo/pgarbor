@@ -64,3 +64,31 @@ fn long_keys_are_found_ordered_and_unique() {
     let db = Database::open(&path, Default::default()).expect("open again");
     check(&mut db.session("main", SessionOptions::default()).expect("session"));
 }
+
+/// PostgreSQL forms the index tuple over the INCLUDE columns as well, so a small key does not spare an
+/// oversized INCLUDE value from the btree limit.
+#[test]
+fn an_include_column_counts_toward_the_entry_size() {
+    let db = Database::in_memory().expect("database");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    s.simple_query("CREATE TABLE t(a int, c text); CREATE INDEX i ON t(a) INCLUDE (c)").expect("setup");
+    let error = s.simple_query(&format!("INSERT INTO t VALUES (1, {})", noise(4160))).expect_err("too long");
+    assert_eq!(error.sqlstate.code(), "54000");
+    assert_eq!(error.message, "index row size 4176 exceeds btree version 4 maximum 2704 for index \"i\"");
+    assert_eq!(error.detail.as_deref(), Some("Index row references tuple (0,1) in relation \"t\"."));
+}
+
+/// PostgreSQL's grammar puts TABLESPACE after INCLUDE and WITH and before WHERE.
+#[test]
+fn tablespace_stands_after_include_and_with_in_create_index() {
+    let db = Database::in_memory().expect("database");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    s.simple_query("CREATE TABLE ti(a int, b int)").expect("setup");
+    let error = s.simple_query("CREATE INDEX ON ti (a) TABLESPACE pg_default INCLUDE (b)").expect_err("misplaced include");
+    assert_eq!(error.sqlstate.code(), "42601");
+    assert_eq!(error.message, "syntax error at or near \"INCLUDE\"");
+    let error = s.simple_query("CREATE INDEX ON ti (a) TABLESPACE pg_default WITH (fillfactor = 50)").expect_err("misplaced with");
+    assert_eq!(error.message, "syntax error at or near \"WITH\"");
+    s.simple_query("CREATE INDEX ON ti (a) INCLUDE (b) WITH (fillfactor = 50) TABLESPACE pg_default WHERE b > 0").expect("grammar order");
+    s.simple_query("CREATE INDEX ON ti (a) TABLESPACE pg_default WHERE b > 0").expect("tablespace before where");
+}
