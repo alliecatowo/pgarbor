@@ -447,6 +447,10 @@ fn check_physical_type(base: &BaseTypeDef) -> Result<()> {
         }
         return Ok(());
     }
+    // A builtin input function would get the modifier in PostgreSQL; here it gets none.
+    if base.typmod_in != 0 {
+        return Err(PgError::unimplemented(LEASE, "CREATE TYPE option typmod_in"));
+    }
     let Some(physical) = pgarbor_types::io::builtin_with_input(&base.input_symbol) else {
         return Err(PgError::unimplemented(LEASE, format!("base type with input function \"{}\"", base.input_symbol)));
     };
